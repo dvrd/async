@@ -62,10 +62,17 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 	return head, consumed, {}
 }
 
+// status-line = HTTP-version SP status-code SP [ reason-phrase ] (RFC 9112
+// section 4). A line that ends after the status code, without the second SP,
+// is taken as an empty reason phrase, as most clients do.
 response_status_decode :: proc(line: string) -> (int, http.Error) {
-	if len(line) < 13 || (line[:8] != "HTTP/1.1" && line[:8] != "HTTP/1.0") || line[8] != ' ' || line[12] != ' ' {
+	if len(line) < 12 || (line[:8] != "HTTP/1.1" && line[:8] != "HTTP/1.0") || line[8] != ' ' {
 		return 0, .Invalid_Status
 	}
+	if len(line) > 12 && line[12] != ' ' {
+		return 0, .Invalid_Status
+	}
+	reason := line[13:] if len(line) > 13 else ""
 
 	for c in line[9:12] {
 		if !is_digit(c) {
@@ -75,7 +82,7 @@ response_status_decode :: proc(line: string) -> (int, http.Error) {
 
 	status := cast(int)(line[9] - '0') * 100 + cast(int)(line[10] - '0') * 10 + cast(int)(line[11] - '0')
 
-	if status < 100 || status > 599 || !http.header_value_valid(line[13:]) {
+	if status < 100 || status > 599 || !http.header_value_valid(reason) {
 		return 0, .Invalid_Status
 	}
 

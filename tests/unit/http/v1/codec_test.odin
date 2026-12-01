@@ -233,6 +233,17 @@ h1_gate_response_frames :: proc(t: ^testing.T) {
 	_, consumed, err = response_header_decode(malformed)
 	testing.expect(t, err == .Invalid_Status && consumed == 0, "malformed status accepted")
 
+	// An empty reason phrase, with or without its space (RFC 9112 section 4
+	// requires the space; senders that drop it are common).
+	for line in ([]string{"HTTP/1.1 200\r\n\r\n", "HTTP/1.1 200 \r\n\r\n"}) {
+		bare, bare_consumed, bare_err := response_header_decode(transmute([]u8)line)
+		testing.expectf(t, bare_err == nil && bare_consumed == len(line) && bare.status == 200, "%q: %v", line, bare_err)
+	}
+	for line in ([]string{"HTTP/1.1 20\r\n\r\n", "HTTP/1.1 2000\r\n\r\n", "HTTP/1.1 200x\r\n\r\n"}) {
+		_, _, bad_err := response_header_decode(transmute([]u8)line)
+		testing.expectf(t, bad_err == .Invalid_Status, "%q: %v", line, bad_err)
+	}
+
 	ok := transmute([]u8)string("HTTP/1.1 204 No Content\r\n\r\n")
 	head: Response_Head
 	head, consumed, err = response_header_decode(ok)
