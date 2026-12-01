@@ -105,7 +105,9 @@ brotli_decompress_honours_its_limits :: proc(t: ^testing.T) {
 		{len(data) - 1, core_compress.COMPRESS_OUTPUT_ALLOCATE_MAX, core_compress.General_Error.Output_Too_Short},
 		{-1, len(data) - 1, core_compress.General_Error.Output_Too_Short},
 		{-1, len(data) / 2, core_compress.General_Error.Output_Too_Short},
-		{-1, 0, core_compress.General_Error.Output_Too_Short},
+		// Zero is the default limit, as in core:compress.
+		{-1, 0, nil},
+		{len(data) - 1, 0, core_compress.General_Error.Output_Too_Short},
 		{len(data), len(data) - 1, core_compress.General_Error.Output_Too_Short},
 		{-1, -1, core_compress.General_Error.Incompatible_Options},
 	}
@@ -114,6 +116,7 @@ brotli_decompress_honours_its_limits :: proc(t: ^testing.T) {
 	defer delete(output)
 
 	for limit in limits {
+		clear(&output)
 		append(&output, "stale")
 		err := brotli_decompress(&output, packed, limit.expected, limit.limit)
 
@@ -125,7 +128,8 @@ brotli_decompress_honours_its_limits :: proc(t: ^testing.T) {
 			continue
 		}
 
-		testing.expectf(t, len(output) <= limit.limit, "expected %d limit %d: %d bytes out", limit.expected, limit.limit, len(output))
+		bound := limit.limit if limit.limit > 0 else BROTLI_DEFAULT_MAX_OUTPUT_SIZE
+		testing.expectf(t, len(output) <= bound, "expected %d limit %d: %d bytes out", limit.expected, limit.limit, len(output))
 
 		if err == nil {
 			testing.expectf(t, bytes.equal(output[:], data), "expected %d limit %d: output differs", limit.expected, limit.limit)
