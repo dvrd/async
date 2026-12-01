@@ -1128,6 +1128,10 @@ h1_exchange_decode_head :: proc(x: ^H1_Exchange) -> (decoded: bool, error: Error
 			x._in_used += n
 			continue
 		}
+		if failure == .Header_Oversized {
+			// Past http.MAX_HEADER_SIZE, the most max_head_bytes can be.
+			return false, h1_exchange_fail(x, .Capacity, .Header_Oversized)
+		}
 		if failure != nil {
 			return false, h1_exchange_fail(x, protocol_failed(), failure)
 		}

@@ -187,3 +187,24 @@ h1_client_exchange_state_follows_its_record :: proc(t: ^testing.T) {
 	h1_exchange_destroy(nil)
 	testing.expect(t, stream._self == nil, "the Stream was not touched")
 }
+
+// A response head that fills the largest buffer without ending is over the
+// limit: .Capacity with .Header_Oversized, as h1_exchange_head says, not a
+// protocol failure.
+@(test)
+h1_client_oversized_head_is_capacity :: proc(t: ^testing.T) {
+	x: H1_Exchange
+	x._config.max_head_bytes = http.MAX_HEADER_SIZE
+	x._in = make([]u8, http.MAX_HEADER_SIZE)
+	defer delete(x._in)
+	head := "HTTP/1.1 200 OK\r\nX-Long: "
+	copy(x._in, head)
+	for i in len(head) ..< len(x._in) {
+		x._in[i] = 'a'
+	}
+	x._in_used = len(x._in)
+	decoded, error := h1_exchange_decode_head(&x)
+	testing.expect(t, !decoded)
+	testing.expect_value(t, error, General_Error.Capacity)
+	testing.expect_value(t, x._failure, http.Error(http.HTTP_Error.Header_Oversized))
+}
