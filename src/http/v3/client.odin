@@ -2974,19 +2974,9 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 				}
 			}
 
-			// A 2xx answer to CONNECT that states a content length is
-			// malformed (RFC 9114 section 4.4): the tunnel fails.
-			if status >= 200 && status < 300 {
-				for field in t.headers[:count] {
-					if field.name == "content-length" {
-						t.stream.failed = true
-						connect_reset(&t.stream)
-						s.discard = true
-						s.parsed = s.n
-						return true, true
-					}
-				}
-			}
+			// A 2xx answer to CONNECT turns the stream into the tunnel: a
+			// client MUST ignore any Content-Length or Transfer-Encoding it
+			// carries (RFC 9110 section 9.3.6), so neither fails the tunnel.
 
 			if status >= 200 {
 				t.status = status

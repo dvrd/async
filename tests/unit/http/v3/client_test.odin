@@ -1270,3 +1270,42 @@ h3_tunnel_write_without_room_for_content_waits :: proc(t: ^testing.T) {
 	n, st := connect_write(&c, []u8{1, 2, 3})
 	testing.expectf(t, !(n == 0 && st == .None), "n %v status %v output grew by %v", n, st, c.output_n - (CONNECT_BUFFER - 4))
 }
+
+// A 2xx answer to CONNECT opens the tunnel even when it carries a
+// Content-Length: the client MUST ignore it (RFC 9110 section 9.3.6).
+@(test)
+h3_client_tunnel_ignores_content_length_in_a_2xx_connect_response :: proc(t: ^testing.T) {
+	for field in ([]Field{{"content-length", "0", false}, {"content-length", "12", false}}) {
+		c := new(Client)
+		defer free(c)
+		assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+		defer qpack_transport_destroy(&c.qpack)
+		tunnel := new(Client_Connect)
+		defer free(tunnel)
+		tunnel.owner = c
+		c.tunnels[0] = tunnel
+		s := &c.streams[0]
+		s.used = true
+		s.message.class = .Request
+		block: [256]u8
+		fields := []Field{{":status", "200", false}, field}
+		bn, be, _ := headers_encode(&c.enc, 0, block[:], fields, .Response)
+		assert(be == nil)
+		n, fe := frame_encode(s.buf[:], FRAME_HEADERS, block[:bn])
+		assert(fe == nil)
+		s.n = n
+		handled, ok := extended_client_receive(c, s)
+		testing.expectf(t, handled && ok && !c.dead, "%s: the connection ended", field.name)
+		testing.expectf(
+			t,
+			tunnel.ready && tunnel.status == 200 && tunnel.stream.accepted && !tunnel.stream.failed && !tunnel.stream.cancelled,
+			"%s: tunnel ready %v status %d accepted %v failed %v cancelled %v",
+			field.name,
+			tunnel.ready,
+			tunnel.status,
+			tunnel.stream.accepted,
+			tunnel.stream.failed,
+			tunnel.stream.cancelled,
+		)
+	}
+}
