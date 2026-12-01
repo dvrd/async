@@ -46,6 +46,10 @@ Fixture :: struct {
 	streaming:   bool,
 	// on_cancel returns h1_server_cancel.
 	use_cancel:  bool,
+	// Call h1_respond_upgrade once before the body is read, keeping its error.
+	try_early:   bool,
+	early_tried: bool,
+	early_error: Error,
 	// Per request.
 	x:           Exchange_Body,
 	in_request:  bool,
@@ -102,6 +106,10 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 			f.paths[f.requests] = string(f.path_text[f.requests][:m])
 		}
 		f.requests += 1
+	}
+	if f.try_early && !f.early_tried && request.upgrade != "" {
+		f.early_tried = true
+		f.early_error = h1_respond_upgrade(c, {{"Upgrade", request.upgrade}})
 	}
 	if f.hold {
 		sync.atomic_store(&f.holding, true)
@@ -642,6 +650,34 @@ h1_server_upgrade_keeps_prefetched :: proc(t: ^testing.T) {
 	testing.expect(t, f.upgraded)
 	testing.expect_value(t, string(f.prefetched[:f.prefetched_n]), "frame-bytes")
 	testing.expect_value(t, f.stats.requests, u64(1))
+}
+
+// An upgrade request with a chunked body: h1_respond_upgrade before the body
+// was read is refused with .Wrong_Phase; once the handler read it to its end
+// the 101 goes out, and the bytes after the last chunk are handed over.
+@(test)
+h1_server_upgrade_after_a_chunked_body :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.upgrade, f.read_body, f.try_early = true, true, true
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(
+			client,
+			"POST /chat HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: example/1\r\n" +
+			"Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\nframe-bytes",
+		)
+		expect_bytes(
+			t,
+			client,
+			"HTTP/1.1 101 Switching Protocols\r\nUpgrade: example/1\r\nConnection: Upgrade\r\n\r\n",
+		)
+	})
+	testing.expect(t, f.early_tried, "the handler tried to upgrade before reading")
+	testing.expect_value(t, f.early_error, General_Error.Wrong_Phase)
+	testing.expect_value(t, string(f.received[:f.received_n]), "abcde")
+	testing.expect(t, f.upgraded)
+	testing.expect_value(t, string(f.prefetched[:f.prefetched_n]), "frame-bytes")
 }
 
 // An HTTP/1.0 request's Upgrade field is ignored (RFC 9110 section 7.8): the
