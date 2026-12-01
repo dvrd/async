@@ -383,6 +383,25 @@ dns_only_plain_address_literals_skip_resolution :: proc(t: ^testing.T) {
 	}
 }
 
+// RFC 6761 section 6.3: "localhost" and the names under it, in any case and
+// with or without the root's dot; not a name that only starts or ends with it.
+@(test)
+dns_localhost_names_match_the_localhost_domain :: proc(t: ^testing.T) {
+	name: DNS_Name
+	for host in ([]string{"localhost", "localhost.", "LOCALHOST", "LocalHost.", "foo.localhost", "a.b.localhost.", "x.LOCALHOST"}) {
+		testing.expectf(t, dns_host(host, &name) && dns_localhost(&name), "%q is localhost", host)
+	}
+
+	for host in ([]string{"localhostx", "xlocalhost", "foo-localhost", "localhost.example", "localhost.localdomain", "local", "host"}) {
+		testing.expectf(t, dns_host(host, &name) && !dns_localhost(&name), "%q is not localhost", host)
+	}
+
+	// Not names at all: begin_dns refuses them before the localhost check.
+	for host in ([]string{".localhost", "foo..localhost", "localhost..", ""}) {
+		testing.expectf(t, !dns_host(host, &name), "%q is not a host name", host)
+	}
+}
+
 @(test)
 dns_header_only_refusal_moves_to_the_next_server :: proc(t: ^testing.T) {
 	s: DNS_Test_State

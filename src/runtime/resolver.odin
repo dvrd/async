@@ -186,7 +186,9 @@ dns_workspace_valid :: proc(q: ^DNS_Query, c: DNS_Config, w: DNS_Workspace) -> b
 }
 
 // Stable Query and exclusive backing storage are borrowed until terminal/close.
-// Numeric addresses use results only and require no nameservers or entropy.
+// Numeric addresses, and "localhost" and the names under it (RFC 6761 section
+// 6.3: 127.0.0.1 and ::1 by the family, the preferred first), use results only
+// and require no nameservers or entropy.
 // Both_A_First and Both_AAAA_First ask A and AAAA at once, each on its own
 // socket (two reactor slots; with one free, the second family waits for the
 // first's to close) and over its own walk of the servers and rounds, as RFC
@@ -232,7 +234,8 @@ begin_dns :: proc(
 	if !ip4 && !ip6 && !dns_host(host, &name) {
 		return {status = .Invalid_Config}
 	}
-	if !ip4 && !ip6 {
+	localhost := !ip4 && !ip6 && dns_localhost(&name)
+	if !ip4 && !ip6 && !localhost {
 		if len(config.nameservers) < 1 || len(config.nameservers) > 8 || config.rounds < 1 || config.rounds > 4 || config.max_queries < 1 || config.max_queries > 576 || len(config.ids) < config.max_queries || config.max_messages < 1 || config.max_messages > 1024 || config.attempt_timeout <= 0 || config.resolution_delay < 0 {
 			return {status = .Invalid_Config}
 		}
@@ -308,6 +311,25 @@ begin_dns :: proc(
 		q._count = 1
 		return {}
 	}
+	if localhost {
+		// RFC 6761 section 6.3: loopback, never asked of a nameserver. Both
+		// families give both addresses, the preferred first, as many as the
+		// results hold.
+		q._phase = .Done
+		v4 := net.Endpoint{net.IP4_Loopback, port}
+		v6 := net.Endpoint{net.IP6_Loopback, port}
+		first, second := v4, v6
+		if family == .AAAA_Only || family == .Both_AAAA_First {
+			first, second = v6, v4
+		}
+		q._work.results[0] = first
+		q._count = 1
+		if (family == .Both_A_First || family == .Both_AAAA_First) && len(q._work.results) > 1 {
+			q._work.results[1] = second
+			q._count = 2
+		}
+		return {}
+	}
 	copy(q._servers[:], config.nameservers)
 	q._work.aliases[0] = name
 	q._alias_count = 1
@@ -369,6 +391,18 @@ dns_literal4 :: proc(host: string) -> (net.IP4_Address, bool) {
 	}
 
 	return net.parse_ip4_address(host)
+}
+
+// RFC 6761 section 6.3: "localhost" and every name under it are loopback.
+// name is as dns_host leaves it: lower case, without the root's dot.
+dns_localhost :: proc(name: ^DNS_Name) -> bool {
+	LOCALHOST :: "localhost"
+	n := name.count
+	if n < len(LOCALHOST) || string(name.bytes[n - len(LOCALHOST):n]) != LOCALHOST {
+		return false
+	}
+
+	return n == len(LOCALHOST) || name.bytes[n - len(LOCALHOST) - 1] == '.'
 }
 
 dns_literal6 :: proc(host: string) -> (net.IP6_Address, bool) {

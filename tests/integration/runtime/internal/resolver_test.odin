@@ -1118,3 +1118,68 @@ dns_close_and_cancel_close_a_family_on_tcp :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// RFC 6761 section 6.3: "localhost" and the names under it are loopback,
+// answered at once by family without a question to the nameserver, a socket
+// or a reactor slot. A results workspace of one keeps the preferred address.
+@(test)
+dns_localhost_is_loopback_without_a_query :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		fake, opened := dns_fake_open()
+		if !opened {
+			testing.fail_now(t, "no fake nameserver")
+		}
+		defer net.close(fake.socket)
+		assert(net.set_option(fake.socket, .Receive_Timeout, 100 * time.Millisecond) == nil)
+		r: Runtime
+		assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 2}) == nil)
+		defer destroy(&r)
+		task := Task {
+			resume = proc(_: rawptr) -> Resume_Result {return .Done},
+		}
+		assert(register(&r, &task) == nil)
+		s: DNS_Test_State
+		config := DNS_Config {
+			nameservers     = []net.Endpoint{fake.endpoint},
+			ids             = s.ids[:],
+			max_queries     = 4,
+			rounds          = 1,
+			attempt_timeout = time.Second,
+			max_messages    = 4,
+		}
+		v4, v6 := net.Endpoint{net.IP4_Loopback, 443}, net.Endpoint{net.IP6_Loopback, 443}
+		Case :: struct {
+			family:   DNS_Family,
+			capacity: int,
+			want:     []net.Endpoint,
+		}
+		cases := []Case {
+			{.A_Only, 8, {v4}},
+			{.AAAA_Only, 8, {v6}},
+			{.Both_A_First, 8, {v4, v6}},
+			{.Both_AAAA_First, 8, {v6, v4}},
+			{.Both_A_First, 1, {v4}},
+			{.Both_AAAA_First, 1, {v6}},
+		}
+
+		for host in ([]string{"localhost", "LocalHost.", "foo.localhost", "a.b.LOCALHOST."}) {
+			for c in cases {
+				work := DNS_Workspace{s.tx[:], s.rx[:], s.aliases[:], s.results[:c.capacity]}
+				e := begin_dns(&r, &task, &s.q, host, 443, c.family, config, work, deadline_after(&r, time.Second))
+				testing.expectf(t, e.status == .Success, "%q %v: %v", host, c.family, e.status)
+				testing.expect_value(t, r.reactor.free_count, 2)
+				results := dns_results(&s.q)
+				testing.expectf(t, len(results) == len(c.want), "%q %v: %v", host, c.family, results)
+				for want, i in c.want {
+					if i < len(results) {
+						testing.expectf(t, results[i] == want, "%q %v: result %d is %v", host, c.family, i, results[i])
+					}
+				}
+				testing.expect_value(t, close_dns(&s.q).status, DNS_Status.Success)
+			}
+		}
+
+		question: DNS_Fake_Question
+		testing.expect(t, !dns_fake_receive(&fake, &question))
+	}
+}
