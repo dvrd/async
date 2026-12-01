@@ -612,7 +612,8 @@ handshake_application_activate :: proc(
 
 @(private)
 handshake_sni_offered :: proc(server_name: string) -> bool {
-	return transport.parse_address(server_name) == nil
+	// The ClientHello encoders leave SNI out for an IP literal and for no name.
+	return len(server_name) > 0 && transport.parse_address(server_name) == nil
 }
 
 @(private)

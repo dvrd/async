@@ -1229,7 +1229,7 @@ client_hello_retry_request_extension_matrix :: proc(t: ^testing.T) {
 
 // RFC 8446 §4.2: EncryptedExtensions answers only what the ClientHello
 // offered. An empty server_name ack is allowed only after an SNI went out
-// (none goes out for an IP literal), key_share belongs in
+// (none goes out for an IP literal or an empty name), key_share belongs in
 // the ServerHello, and early_data only answers an early_data offer.
 @(test)
 encrypted_extensions_rejects_unsolicited_answers :: proc(t: ^testing.T) {
@@ -1244,6 +1244,7 @@ encrypted_extensions_rejects_unsolicited_answers :: proc(t: ^testing.T) {
 		{"server_name ack after a trailing-dot SNI", "example.com.", false, {0, 0, 0, 0}, nil},
 		{"server_name ack, IPv4 literal", "127.0.0.1", false, {0, 0, 0, 0}, .Malformed_Message},
 		{"server_name ack, IPv6 literal", "::1", false, {0, 0, 0, 0}, .Malformed_Message},
+		{"server_name ack, no name", "", false, {0, 0, 0, 0}, .Malformed_Message},
 		{"key_share", "example.com", false, {0, 51, 0, 2, 0, 29}, .Unexpected_Extension},
 		{"early_data not offered", "example.com", false, {0, 42, 0, 0}, .Early_Data_Disabled},
 		{"early_data offered", "example.com", true, {0, 42, 0, 0}, nil},
