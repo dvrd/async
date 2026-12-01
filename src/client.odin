@@ -39,9 +39,10 @@ CLIENT_DEFAULT_CONNECTIONS :: 6
 // Bounds a dial (DNS, connect, TLS) when Client_Config.dial_timeout is zero.
 CLIENT_DEFAULT_DIAL_TIMEOUT :: 10 * time.Second
 // Bounds an exchange begun without a deadline (client_exchange_begin) from
-// that call until its final response head arrived, over HTTP/1.1 and HTTP/2,
-// when Client_Config.head_timeout is zero: the dial, the request and the wait
-// for the head. The body then has no bound but the caller's own.
+// that call, or from its fallback to TCP after HTTP/3 failed, until its final
+// response head arrived, over HTTP/1.1 and HTTP/2, when
+// Client_Config.head_timeout is zero: the dial, the request and the wait for
+// the head. The body then has no bound but the caller's own.
 CLIENT_DEFAULT_TIMEOUT :: 30 * time.Second
 // client_exchange_begin's deadline for an exchange with no bound at all, not
 // even CLIENT_DEFAULT_TIMEOUT before its head (HTTP/1.1 and HTTP/2; an HTTP/3
@@ -70,8 +71,8 @@ Client_Config :: struct {
 	// Bounds each dial. Zero is CLIENT_DEFAULT_DIAL_TIMEOUT.
 	dial_timeout:    time.Duration,
 	// Bounds an exchange begun without a deadline, over HTTP/1.1 and HTTP/2,
-	// from client_exchange_begin until its final response head arrived (see
-	// CLIENT_DEFAULT_TIMEOUT). Zero is CLIENT_DEFAULT_TIMEOUT; an HTTP/3
+	// from client_exchange_begin (or from its fallback after HTTP/3 failed)
+	// until its final response head arrived (see CLIENT_DEFAULT_TIMEOUT). Zero is CLIENT_DEFAULT_TIMEOUT; an HTTP/3
 	// attempt keeps its own 30 s.
 	head_timeout:    time.Duration,
 	// What the client speaks. Empty is {.HTTP1, .H2}. Cleartext HTTP/2 is
@@ -194,9 +195,9 @@ Client_Exchange :: struct {
 	_request:        ^HTTP_Request,
 	_content_length: i64,
 	// The caller's deadline (zero for none or CLIENT_NO_DEADLINE), and the
-	// one the request keeps over TCP: the caller's, else CLIENT_DEFAULT_TIMEOUT
-	// from client_exchange_begin until the head arrived (_head_bound), else
-	// none.
+	// one the request keeps over TCP: the caller's, else head_timeout from
+	// client_exchange_begin, or from the fallback after HTTP/3 failed, until
+	// the head arrived (_head_bound), else none.
 	_deadline:       Deadline,
 	_tcp_deadline:   Deadline,
 	_head_bound:     bool,
@@ -541,8 +542,8 @@ client_destroy :: proc(c: ^Client) {
 // empty; request is borrowed until client_exchange_destroy. deadline bounds
 // the whole exchange. Zero bounds it over HTTP/1.1 and HTTP/2 by
 // Client_Config.head_timeout (CLIENT_DEFAULT_TIMEOUT unless set) from this
-// call until the final response head
-// arrived, then not at all, so a long download needs no deadline of its own;
+// call, or from the fallback after HTTP/3 failed, until the final response
+// head arrived, then not at all, so a long download needs no deadline of its own;
 // CLIENT_NO_DEADLINE bounds nothing, the head's wait included. An exchange
 // past its bound fails with .Deadline_Exceeded.
 //
@@ -1238,7 +1239,9 @@ client_h3_begin :: proc(c: ^Client, x: ^Client_Exchange) -> Error {
 	return {}
 }
 
-// surf's rule for sending a request again over TCP after HTTP/3 failed.
+// surf's rule for sending a request again over TCP after HTTP/3 failed. A
+// request without a caller's deadline gets head_timeout afresh for TCP
+// (client_h3_fallback), so its first one having passed does not refuse it.
 @(private)
 client_fallback_allowed :: proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) -> bool {
 	method := x._request.method
@@ -1254,7 +1257,7 @@ client_fallback_allowed :: proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) 
 		!c._cancelled &&
 		!c._closing &&
 		client_tcp(c) &&
-		!deadline_expired(c._runtime, x._tcp_deadline) \
+		(x._head_bound || !deadline_expired(c._runtime, x._tcp_deadline)) \
 	)
 }
 
@@ -1275,6 +1278,12 @@ client_h3_fallback :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 	x._fell_back = true
 	x._replay = x._finished
 	x._state = .Queued
+	if x._head_bound {
+		// Without a caller's deadline, head_timeout bounds the TCP attempt from
+		// here: HTTP/3 may have spent its own 30 s (a UDP path that drops
+		// everything), which would leave the fallback no time at all.
+		x._tcp_deadline = client_tcp_deadline(c, {})
+	}
 
 	return true
 }

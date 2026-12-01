@@ -149,6 +149,50 @@ client_tcp_gets_the_default_deadline :: proc(t: ^testing.T) {
 	testing.expect(t, !valid, "a negative head_timeout is refused")
 }
 
+// A request without a deadline that HTTP/3 failed after its 30 s (a UDP path
+// that drops everything) still falls back: head_timeout bounds the TCP
+// attempt from the fallback, not from client_exchange_begin. A caller's
+// deadline that passed still refuses it.
+@(test)
+client_falls_back_after_a_slow_h3_failure_without_a_deadline :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	settings, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 443}, protocols = {.HTTP1, .H3}, h3_pool = cast(^H3_Pool)uintptr(1)})
+	testing.expect(t, valid)
+	c := Client {
+		_runtime = &r,
+		_config  = settings,
+	}
+	get := HTTP_Request {
+		method = .GET,
+	}
+	passed := Deadline{at = 1, epoch = r.epoch}
+	x := Client_Exchange {
+		_request        = &get,
+		_content_length = -1,
+		_state          = .H3,
+		_tcp_deadline   = passed,
+		_head_bound     = true,
+	}
+	x._h3._error = .Deadline_Exceeded
+	testing.expect(t, client_h3_fallback(&c, &x), "the request fell back to TCP")
+	testing.expect_value(t, x._state, Client_Exchange_State.Queued)
+	left := time.Duration(x._tcp_deadline.at - deadline_after(&r, 0).at)
+	testing.expectf(t, left > CLIENT_DEFAULT_TIMEOUT - time.Second, "TCP gets head_timeout from the fallback: %v", left)
+
+	given := Client_Exchange {
+		_request        = &get,
+		_content_length = -1,
+		_state          = .H3,
+		_deadline       = passed,
+		_tcp_deadline   = passed,
+	}
+	given._h3._error = .Deadline_Exceeded
+	testing.expect(t, !client_h3_fallback(&c, &given), "not past the caller's deadline")
+	testing.expect_value(t, given._tcp_deadline, passed)
+}
+
 // client_cancel waits only when every connection still tearing down armed a
 // wait: a .Yield from an HTTP/2 connection's teardown (h2_client_cancel
 // returns stream_teardown's) arms none, and a .Waiting for it would stall the
