@@ -1972,7 +1972,10 @@ h2_server_tunnel_outlives_the_request_timeouts :: proc(t: ^testing.T) {
 // An extended CONNECT whose :protocol is well formed but not websocket
 // (RFC 9298's connect-udp) is the handler's to judge, as in Go's net/http: it
 // reaches the handler with that protocol, and the handler, which does not
-// support it, answers 501 (RFC 9110 section 15.6.2). The connection goes on.
+// support it, answers 501 (RFC 9110 section 15.6.2). The request never
+// ended, so once the complete answer has left the server resets the stream
+// with NO_ERROR (RFC 9113 section 8.1): a reset after the answer, with that
+// code, is the answer's end, not a refusal. The connection goes on.
 @(test)
 h2_server_extended_connect_other_protocol_reaches_the_handler :: proc(t: ^testing.T) {
 	r: async.Runtime
@@ -1995,7 +1998,14 @@ h2_server_extended_connect_other_protocol_reaches_the_handler :: proc(t: ^testin
 		testing.expect(t, h2e_client_until(&cl, st, h2e_headed), "/udp answered")
 		testing.expect_value(t, st.status, 501)
 		testing.expect(t, h2e_client_until(&cl, st, h2e_ended), "the answer ended")
-		testing.expect(t, !st.reset, "answered, not reset")
+		testing.expect(t, st.ended, "answered to its end, not cut short by a reset")
+		// The NO_ERROR reset follows the complete answer, in the same read
+		// or a later one.
+		reset :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+			return st.reset
+		}
+		testing.expect(t, h2e_client_until(&cl, st, reset), "the unfinished request was reset after the answer")
+		testing.expect_value(t, st.reset_code, http2.Error_Code.No_Error)
 	}
 	after := h2e_client_open(&cl, "GET", "/hello", true)
 	if testing.expect(t, after != nil, "/hello opened") {
