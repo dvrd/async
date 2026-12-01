@@ -658,10 +658,11 @@ socket_handshake_error :: proc(failure: Error) -> Error {
 		return Protocol_Error.Decode_Error
 	case .Unknown_Content_Type, .Unexpected_Content_Type, .Invalid_Alert_Length, .Invalid_Change_Cipher_Spec_Length,
 	     .Invalid_Header, .Unprotected_Alert, .Too_Many_Change_Cipher_Specs, .Interleaved_Record,
-	     .Record_Boundary_Violation:
+	     .Record_Boundary_Violation, .Invalid_Change_Cipher_Spec:
+		// RFC 8446 section 5: a change_cipher_spec other than the one byte
+		// 1 is unexpected_message, inside the flight as before the
+		// ServerHello (Invalid_Compatibility_Record).
 		return Protocol_Error.Unexpected_Message
-	case .Invalid_Change_Cipher_Spec:
-		return Protocol_Error.Illegal_Parameter
 
 	// A record of the flight that did not open.
 	case .Key_Usage_Limit, .Overlapping_Buffers, .Header_Incomplete, .Unexpected_Outer_Content_Type,
