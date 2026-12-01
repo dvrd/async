@@ -179,37 +179,51 @@ h2_server_blocked_tls_output_waits :: proc(t: ^testing.T) {
 // fills and its write stalls, and once the write has made no progress for
 // close_timeout (response_timeout) the connection ends. Requests run with
 // the default limits, the refusals past the stream limit spending the
-// budget. Either way the connection ends and its memory stays bounded.
+// budget, and again with the budget off: nothing then fails the connection
+// for the flood itself. The peer answers no PING, so the engine cannot
+// retire the refused streams, and its responses wait for credit the peer
+// never grants (its connection window is spent), bounded by
+// response_idle_timeout; once they are reset the idle connection closes
+// with a GOAWAY, or by the write stall if the socket filled first. Every
+// way the connection ends and its memory stays bounded.
 @(test)
 h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	defer free_all(context.temp_allocator)
-	for requests in ([2]bool{false, true}) {
+	rows := [?]struct {
+		requests, budget: bool,
+	}{{false, false}, {true, true}, {true, false}}
+	for row in rows {
+		requests, budget := row.requests, row.budget
 		m := new(H2M_Tracker, runtime.heap_allocator())
 		mem.tracking_allocator_init(&m.track, runtime.heap_allocator())
 		r: async.Runtime
 		h2e_runtime(&r)
 		app: H2E_App
 		limits := async.H2_SERVER_DEFAULT_LIMITS
-		if !requests {
-			// PINGs alone: the write stall must end the connection, not
-			// the unproductive budget.
+		if !budget {
+			// The output bounds alone must end the connection, not the
+			// unproductive budget.
 			limits.unproductive_frames = 0
 		}
-		h2e_app_start(
-			&app,
-			&r,
-			{
-				allocator = h2m_allocator(m),
-				limits = limits,
-				idle_timeout = time.Minute,
-				response_timeout = time.Second,
-				response_rate_grace = time.Minute,
-			},
-		)
+		config := async.H2_Server_Config {
+			allocator           = h2m_allocator(m),
+			limits              = limits,
+			idle_timeout        = time.Minute,
+			response_timeout    = time.Second,
+			response_rate_grace = time.Minute,
+		}
+		if requests && !budget {
+			// The responses wait for credit, then the connection is idle.
+			config.response_idle_timeout = time.Second
+			config.idle_timeout = time.Second
+		}
+		h2e_app_start(&app, &r, config)
 		p := h2i_dial(app.port)
 		_ = net.set_option(p.socket, .Receive_Buffer_Size, 4096)
-		_ = net.set_option(p.socket, .Send_Timeout, 100 * time.Millisecond)
+		// A send that blocks a whole second is the server no longer reading;
+		// a pause of a few hundred milliseconds in its task is not.
+		_ = net.set_option(p.socket, .Send_Timeout, time.Second)
 		assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS))
 		began := time.tick_now()
 		for p.frames[4] == 0 && time.tick_since(began) < 5 * time.Second {
@@ -238,17 +252,25 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 		}
 		ended := time.tick_since(stalled)
 		log.infof(
-			"an outbound flood (requests %v): %d frames sent, peak %d bytes, ended %v after the flood stalled: %v",
+			"an outbound flood (requests %v, budget %v): %d frames sent, peak %d bytes, ended %v after the flood stalled: %v",
 			requests,
+			budget,
 			sent,
 			peak,
 			ended,
 			app.failures[0],
 		)
-		testing.expectf(t, retired, "requests %v: the connection never ended", requests)
-		testing.expectf(t, ended < 10 * time.Second, "requests %v: ended %v after the flood stalled", requests, ended)
-		testing.expectf(t, app.failures[0] != nil, "requests %v: the connection ended without a failure", requests)
-		testing.expectf(t, peak < 4 * 1024 * 1024, "requests %v: %d bytes at the peak", requests, peak)
+		testing.expectf(t, retired, "requests %v, budget %v: the connection never ended", requests, budget)
+		testing.expectf(t, ended < 10 * time.Second, "requests %v, budget %v: ended %v after the flood stalled", requests, budget, ended)
+		if requests && !budget {
+			// The idle close (its GOAWAY written, no failure), or the write
+			// stall if the socket's buffers filled first; never the budget.
+			failure := app.failures[0]
+			testing.expectf(t, failure == nil || failure == .Deadline_Exceeded, "requests %v, budget %v: the connection ended with %v", requests, budget, failure)
+		} else {
+			testing.expectf(t, app.failures[0] != nil, "requests %v, budget %v: the connection ended without a failure", requests, budget)
+		}
+		testing.expectf(t, peak < 4 * 1024 * 1024, "requests %v, budget %v: %d bytes at the peak", requests, budget, peak)
 		if retired {
 			sync.post(&app.retired)
 		}
@@ -298,4 +320,79 @@ h2_server_write_failure_mid_response_ends_the_connection :: proc(t: ^testing.T) 
 	end_runtime(t, &r)
 	testing.expectf(t, app.failures[0] != nil, "the connection ended without a failure")
 	testing.expectf(t, app.cancels[0] == 0, "%d cancels", app.cancels[0])
+}
+
+// The request flood with every timeout a minute, so nothing ends the
+// connection, and enough requests to spend the peer's connection window on
+// the short bodies: the send pool then holds its chunks for responses the
+// peer grants no credit, and the next response's DATA has no room. The task
+// waits for the room to come back with whatever progress brings it, instead
+// of asking the engine every pass and yielding on the refusal, which resumed
+// it about ten thousand times a second for as long as the peer stayed.
+@(test)
+h2_server_waits_while_its_send_pool_is_full :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	limits := async.H2_SERVER_DEFAULT_LIMITS
+	limits.unproductive_frames = 0
+	h2e_app_start(
+		&app,
+		&r,
+		{
+			limits = limits,
+			idle_timeout = time.Minute,
+			response_timeout = time.Minute,
+			response_idle_timeout = time.Minute,
+			response_rate_grace = time.Minute,
+		},
+	)
+	p := h2i_dial(app.port)
+	_ = net.set_option(p.socket, .Receive_Buffer_Size, 4096)
+	_ = net.set_option(p.socket, .Send_Timeout, time.Second)
+	assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS))
+	began := time.tick_now()
+	for p.frames[4] == 0 && time.tick_since(began) < 5 * time.Second {
+		h2i_pump(p)
+	}
+	server := h2e_first_server(&app, 10 * time.Second)
+	sent := 0
+	for sent < 20000 && time.tick_since(began) < 30 * time.Second {
+		if !h2i_send(p, h2i_get(u32(2 * sent + 1), "/hello")) {
+			break
+		}
+		sent += 1
+		if sent % 256 == 0 {
+			free_all(context.temp_allocator)
+		}
+	}
+	if testing.expect(t, server != nil, "the connection serves") {
+		// What the peer sent is read for a while yet, in bursts: the measure
+		// starts once half a second passes with few resumes, if one does
+		// within ten seconds.
+		settled := false
+		quiet := 0
+		for _ in 0 ..< 100 {
+			a := async.h2_server_stats(server)
+			time.sleep(100 * time.Millisecond)
+			b := async.h2_server_stats(server)
+			quiet = quiet + 1 if b.resumes - a.resumes < 20 else 0
+			if quiet == 5 {
+				settled = true
+				break
+			}
+		}
+		before := async.h2_server_stats(server)
+		time.sleep(2 * time.Second)
+		after := async.h2_server_stats(server)
+		resumes := after.resumes - before.resumes
+		log.infof("a full send pool and nothing moving: %d requests sent, settled %v, %d resumes in 2 s", sent, settled, resumes)
+		testing.expect(t, settled, "the task came to rest once the input was read")
+		testing.expectf(t, resumes < 400, "%d resumes in 2 s", resumes)
+	}
+	h2i_close(p)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
 }

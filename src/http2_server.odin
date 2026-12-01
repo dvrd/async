@@ -3529,6 +3529,16 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 	}
 
 	if body, have := exchange_body(x); have && len(body) > st.offset {
+		if !output.room {
+			// The send pool holds every chunk it may: other streams' DATA
+			// waits to be framed or written. Asking the engine would only be
+			// refused, and yielding for that would resume the task at once
+			// to be refused again; the pool's room comes back with the
+			// progress (a write, a WINDOW_UPDATE, a stream's deadline) that
+			// resumes the task anyway.
+			refused^ = true
+			return false
+		}
 		source := body[st.offset:]
 		amount := min(len(source), d.limits.frame_payload_bytes)
 		chunk, copied := owned.copy_bounded(source[:amount], amount, d.allocator)

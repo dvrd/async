@@ -571,10 +571,19 @@ lifecycle_command_turn :: proc(s: ^Connection_State) -> bool {
 			continue
 		}
 
-		if !reset.barrier_queued && lifecycle_barrier_after(s, life.close_wire_watermark) == nil {
-			reset.barrier_queued = true
+		if !reset.barrier_queued {
+			if lifecycle_barrier_after(s, life.close_wire_watermark) == nil {
+				reset.barrier_queued = true
+				lifecycle_unhold(s, runtime)
+				return true
+			}
+			// The RST_STREAM is queued, so live output can no longer overtake
+			// it; only its checkpoint waits, for a barrier slot that an
+			// acknowledgement frees. A hold kept until then would hold every
+			// DATA frame back for as long as the peer does not answer. The
+			// checkpoint is queued by lifecycle_reset_progress once a slot
+			// is free.
 			lifecycle_unhold(s, runtime)
-			return true
 		}
 	}
 
@@ -686,20 +695,18 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 		return {work_used = 1, status = .Ready}
 	}
 
-	// A local reset whose checkpoint could not be queued yet. A hold taken
-	// here is never kept without its barrier: that would keep every DATA
-	// frame waiting for acknowledgements.
+	// A local reset whose checkpoint could not be queued yet. Its RST_STREAM
+	// is on the wire (the first step above), so no hold is kept without its
+	// barrier, whether taken here or when the reset was recorded: that would
+	// keep every DATA frame waiting for acknowledgements a peer may never
+	// send.
 	if info.grace && !reset.barrier_queued {
-		held := life.mandatory_hold
-
 		if error := lifecycle_hold(s, runtime); error != nil {
 			return {status = .Backpressure, reason = .Control}
 		}
 
 		if error := lifecycle_barrier_after(s, life.close_wire_watermark); error != nil {
-			if !held {
-				lifecycle_unhold(s, runtime)
-			}
+			lifecycle_unhold(s, runtime)
 
 			return {status = .Backpressure, reason = .Control}
 		}

@@ -154,6 +154,70 @@ h2_resets_recorded_together_share_one_barrier :: proc(t: ^testing.T) {
 	_ = connection_destroy(&c)
 }
 
+// Resets recorded one after another each need a checkpoint of their own, and
+// a peer that never reads acknowledges neither a PING nor a SETTINGS: once
+// every barrier slot is taken, no later reset can queue its checkpoint. Its
+// RST_STREAM is on the wire by then, so the hold that kept it ahead of live
+// output is released rather than kept for an acknowledgement that may never
+// come, and other streams' DATA still flushes. The checkpoint waits for a slot.
+@(test)
+h2_reset_without_a_barrier_slot_does_not_hold_the_output :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()) == nil)
+	test_send_start(t, &c, .Client)
+	test_local_ack(t, &c)
+	fields := test_send_fields()
+	tape: Test_Send_Tape
+	live_fields := test_send_fields("POST", "10")
+	live, lo := connection_open(&c, live_fields[:], false)
+	assert(lo == nil)
+	test_send_output(t, &c, &tape)
+	// One PING and two SETTINGS slots (crossing_config): the first three
+	// resets each take one, written before the next is recorded so that no
+	// barrier covers a later RST_STREAM; the fourth finds none.
+	for _ in 0 ..< 4 {
+		h, e := connection_open(&c, fields[:], true)
+		assert(e == nil)
+		test_send_output(t, &c, &tape)
+		assert(connection_reset(&c, h, .Cancel) == nil)
+		for _ in 0 ..< 64 {
+			r := connection_lifecycle(&c, 8)
+			assert(r.error == nil)
+			f := connection_flush(&c, 64)
+			assert(f.error == nil)
+			test_send_output(t, &c, &tape)
+		}
+	}
+	testing.expect_value(t, c._state._output._submission._mandatory_holds, 0)
+	chunk := owned_test_chunk(1)
+	assert(connection_send_data(&c, live, &chunk, false) == nil)
+	flushed := connection_flush(&c, 64)
+	testing.expect(t, flushed.error == nil && flushed.status != .Backpressure, "the live stream's DATA is framed")
+	from := tape.n
+	test_send_output(t, &c, &tape)
+	data, resets, barriers := 0, 0, 0
+	at := 0
+	for {
+		frame, ok := test_send_frame(&tape, &at)
+		if !ok {
+			break
+		}
+		if frame.kind == 3 {
+			resets += 1
+		}
+		if (frame.kind == 6 || frame.kind == 4) && frame.flags & 1 == 0 {
+			barriers += 1
+		}
+		if at > from && frame.kind == 0 && frame.id == live.stream_id {
+			data += 1
+		}
+	}
+	testing.expect_value(t, resets, 4)
+	testing.expect_value(t, barriers, 3)
+	testing.expect_value(t, data, 1)
+	_ = connection_destroy(&c)
+}
+
 // An RST_STREAM from the peer that crosses a local reset is ignored. The local
 // reset here still waits for a barrier slot, which only the PING and SETTINGS
 // acknowledgements behind that RST_STREAM can free: completing the reset from
