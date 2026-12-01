@@ -1848,6 +1848,12 @@ H2C_Script_Mode :: enum {
 	Limit_One,
 	// Closes the connection as soon as it accepted it: no SETTINGS.
 	Close_At_Once,
+	// Wide stream windows (SETTINGS_INITIAL_WINDOW_SIZE 2^31-1); once the
+	// first request arrived it reads nothing more, until H2C_Script.stop.
+	Stop_Reading,
+	// Wide stream windows; once 64 KiB of the upload arrived it resets the
+	// TCP connection (SO_LINGER 0).
+	Reset_Mid_Upload,
 }
 
 H2C_Script :: struct {
@@ -1874,6 +1880,8 @@ H2C_Script :: struct {
 	change_to:    u32,
 	changed:      bool,
 	max_changed:  int,
+	// Stop_Reading: the test is done with the peer.
+	stop:         bool,
 }
 
 h2c_script_send :: proc(conn: net.TCP_Socket, kind, flags: u8, stream: u32, payload: []u8) {
@@ -1919,6 +1927,9 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 		limit := max(p.limit, 1)
 		one := [6]u8{0, 3, u8(limit >> 24), u8(limit >> 16), u8(limit >> 8), u8(limit)}
 		h2c_script_send(conn, 4, 0, 0, one[:])
+	case .Stop_Reading, .Reset_Mid_Upload:
+		wide := [6]u8{0, 4, 0x7f, 0xff, 0xff, 0xff}
+		h2c_script_send(conn, 4, 0, 0, wide[:])
 	case .Answer_Then_Reset, .Answer, .Reset_Before_End, .Informational, .Refuse, .Ping_Flood, .Trailers_Then_Reset,
 	     .Extra_After_End, .Continue_Then_Close, .No_Settings_Ack:
 		h2c_script_send(conn, 4, 0, 0, nil)
@@ -1994,6 +2005,10 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 				if stream == 1 {
 					p.uploaded += length
 				}
+				if p.mode == .Reset_Mid_Upload && p.uploaded >= 65536 {
+					_ = net.set_option(conn, .Linger, time.Duration(0))
+					return
+				}
 			case 1:
 				p.requests += 1
 				if p.mode == .Limit_One {
@@ -2005,8 +2020,14 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 					append(&p.held, stream)
 					continue
 				}
-				if p.mode == .No_Settings_Ack || p.mode == .Http1 {
+				if p.mode == .No_Settings_Ack || p.mode == .Http1 || p.mode == .Reset_Mid_Upload {
 					continue
+				}
+				if p.mode == .Stop_Reading {
+					for !sync.atomic_load(&p.stop) {
+						time.sleep(20 * time.Millisecond)
+					}
+					return
 				}
 				if p.mode == .Continue_Then_Close && stream == 1 {
 					h2c_script_status(conn, stream, 100, false)
@@ -2072,7 +2093,7 @@ h2c_script_answer :: proc(p: ^H2C_Script, conn: net.TCP_Socket, stream: u32) {
 			h2c_script_send(conn, 0, 0, stream, ok)
 			h2c_script_status(conn, stream, 200, true)
 		}
-	case .Continue_Then_Close, .No_Settings_Ack, .Http1, .Limit_One, .Close_At_Once:
+	case .Continue_Then_Close, .No_Settings_Ack, .Http1, .Limit_One, .Close_At_Once, .Stop_Reading, .Reset_Mid_Upload:
 		h2c_script_status(conn, stream, 200, true)
 	}
 }
@@ -2585,4 +2606,53 @@ h2_client_sends_trailers_after_a_body_held_by_the_window :: proc(t: ^testing.T) 
 	h2c_fetch_free(f)
 	h2c_fetch_free(&run.second)
 	free(client, runtime.heap_allocator())
+}
+
+// The client's write bounds during an upload (the server side is pinned by
+// http2_blocked_test.odin): against a server that stops reading, the
+// upload's write stalls and the exchange fails .Deadline_Exceeded once it
+// made no progress for the client's close timeout (10 s); against a server
+// that resets the TCP connection mid-upload, the exchange fails at once.
+// Neither leaves the caller waiting for its own deadline.
+@(test)
+h2_client_bounds_a_stalled_or_reset_upload :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	upload := make([]u8, 64 << 20, context.temp_allocator)
+	for mode in ([2]H2C_Script_Mode{.Reset_Mid_Upload, .Stop_Reading}) {
+		r: async.Runtime
+		h2c_runtime(&r)
+		listener, port := loopback_listener()
+		peer := new(H2C_Script, runtime.heap_allocator())
+		peer^ = {mode = mode, listener = listener}
+		peer.worker = thread.create_and_start_with_poly_data(peer, h2c_script_serve)
+		run: H2C_Script_Run
+		h2c_fetch_init(&run.first, .POST, fmt.tprintf("http://127.0.0.1:%d/upload", port))
+		run.first.upload = upload
+		run.first.content_length = i64(len(upload))
+		h2c_fetch_init(&run.second, .GET, "")
+		client := new(H2C, runtime.heap_allocator())
+		start := time.tick_now()
+		h2c_run(t, &r, client, port, {}, h2c_script_step, &run, 60 * time.Second)
+		elapsed := time.tick_since(start)
+		sync.atomic_store(&peer.stop, true)
+		thread.join(peer.worker)
+		thread.destroy(peer.worker)
+		net.close(listener)
+		end_runtime(t, &r)
+
+		f := &run.first
+		log.infof("%v: the upload ended %v after %d of %d octets: %v %v", mode, elapsed, f.uploaded, len(upload), f.end, f.failure)
+		testing.expectf(t, f.done && f.error != nil && !f.finished, "%v: the exchange: %v %v", mode, f.end, f.failure)
+		if mode == .Stop_Reading {
+			testing.expectf(t, f.error == .Deadline_Exceeded, "%v: %v", mode, f.error)
+			testing.expectf(t, elapsed >= 9 * time.Second && elapsed < 30 * time.Second, "%v: ended after %v", mode, elapsed)
+		} else {
+			testing.expectf(t, elapsed < 5 * time.Second, "%v: ended after %v", mode, elapsed)
+		}
+		h2c_fetch_free(f)
+		h2c_fetch_free(&run.second)
+		free(client, runtime.heap_allocator())
+		free(peer, runtime.heap_allocator())
+	}
 }
