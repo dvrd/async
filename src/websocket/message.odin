@@ -1,7 +1,6 @@
 package websocket
 
 import "core:mem"
-import "core:unicode/utf8"
 
 // What the message path refuses.
 Message_Error :: enum {
@@ -26,10 +25,89 @@ Error :: union #shared_nil {
 // Caller-owned state, bounded by the configured message limit. Prepare reserves
 // one frame's destination; finish is called only after that destination is filled.
 // Control frames do not touch this state. Release on connection termination.
+//
+// A text message is checked for UTF-8 as each frame finishes: utf8_state
+// carries a code point split across frames and utf8_checked counts the bytes
+// already scanned, so the message fails at the first frame that holds a bad
+// byte rather than at its last (RFC 6455 §8.1).
 Message_State :: struct {
 	message:                   [dynamic]u8,
 	message_opcode:            Opcode,
 	message_ready, fragmented: bool,
+	utf8_state:                UTF8_State,
+	utf8_checked:              int,
+}
+
+// Where an incremental UTF-8 scan stands (RFC 3629 §4): .Accept between code
+// points, .Reject after an ill-formed byte, and otherwise the bytes the
+// current code point still needs. Overlong forms, surrogates and code points
+// above U+10FFFF are refused; noncharacters are well-formed.
+UTF8_State :: enum u8 {
+	Accept,
+	Reject,
+	Need_1,      // one continuation byte, 80..BF
+	Need_2,      // two continuation bytes
+	Need_3,      // three continuation bytes
+	After_E0,    // A0..BF, then one more: no overlong three-byte form
+	After_ED,    // 80..9F, then one more: no surrogate
+	After_F0,    // 90..BF, then two more: no overlong four-byte form
+	After_F4,    // 80..8F, then two more: nothing above U+10FFFF
+}
+
+// Advances the scan over bytes and stops at the first ill-formed byte. The
+// input is complete UTF-8 only when the result is .Accept; any other state
+// but .Reject is a code point still open at the end of bytes.
+utf8_scan :: proc(state: UTF8_State, bytes: []u8) -> UTF8_State {
+	state := state
+
+	for b in bytes {
+		switch state {
+		case .Reject:
+			return .Reject
+		case .Accept:
+			switch b {
+			case 0x00 ..= 0x7f:
+				state = .Accept
+			case 0xc2 ..= 0xdf:
+				state = .Need_1
+			case 0xe0:
+				state = .After_E0
+			case 0xe1 ..= 0xec, 0xee, 0xef:
+				state = .Need_2
+			case 0xed:
+				state = .After_ED
+			case 0xf0:
+				state = .After_F0
+			case 0xf1 ..= 0xf3:
+				state = .Need_3
+			case 0xf4:
+				state = .After_F4
+			case:
+				state = .Reject
+			}
+		case .Need_1:
+			state = .Accept if 0x80 <= b && b <= 0xbf else .Reject
+		case .Need_2:
+			state = .Need_1 if 0x80 <= b && b <= 0xbf else .Reject
+		case .Need_3:
+			state = .Need_2 if 0x80 <= b && b <= 0xbf else .Reject
+		case .After_E0:
+			state = .Need_1 if 0xa0 <= b && b <= 0xbf else .Reject
+		case .After_ED:
+			state = .Need_1 if 0x80 <= b && b <= 0x9f else .Reject
+		case .After_F0:
+			state = .Need_2 if 0x90 <= b && b <= 0xbf else .Reject
+		case .After_F4:
+			state = .Need_2 if 0x80 <= b && b <= 0x8f else .Reject
+		}
+	}
+
+	return state
+}
+
+// Whether bytes are complete, well-formed UTF-8.
+utf8_well_formed :: proc(bytes: []u8) -> bool {
+	return utf8_scan(.Accept, bytes) == .Accept
 }
 
 message_prepare :: proc(
@@ -54,6 +132,8 @@ message_prepare :: proc(
 		}
 
 		state.message_opcode = header.opcode
+		state.utf8_state = .Accept
+		state.utf8_checked = len(state.message)
 	case .Close, .Ping, .Pong:
 		return nil, .Invalid_Message_Type
 	}
@@ -97,10 +177,16 @@ message_prepare :: proc(
 message_finish :: proc(state: ^Message_State, final: bool) -> Error {
 	assert(state != nil && !state.message_ready)
 
-	if final && state.message_opcode == .Text && !utf8.valid_string(cast(string)state.message[:]) {
-		clear(&state.message)
-		state.fragmented = false
-		return .Invalid_UTF8
+	if state.message_opcode == .Text {
+		state.utf8_state = utf8_scan(state.utf8_state, state.message[state.utf8_checked:])
+		state.utf8_checked = len(state.message)
+		if state.utf8_state == .Reject || final && state.utf8_state != .Accept {
+			clear(&state.message)
+			state.fragmented = false
+			state.utf8_state = .Accept
+			state.utf8_checked = 0
+			return .Invalid_UTF8
+		}
 	}
 
 	state.fragmented = !final
@@ -144,7 +230,7 @@ message_validate :: proc(opcode: Opcode, payload: []u8, limit: int) -> Error {
 		return .Message_Oversized
 	}
 
-	if opcode == .Text && !utf8.valid_string(cast(string)payload) {
+	if opcode == .Text && !utf8_well_formed(payload) {
 		return .Invalid_UTF8
 	}
 

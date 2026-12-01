@@ -273,26 +273,32 @@ message_finish_drops_bad_utf8 :: proc(t: ^testing.T) {
 
 // Text must be well-formed UTF-8 (RFC 6455 §8.1, RFC 3629 §3): overlong
 // forms, surrogates and code points above U+10FFFF are refused, whole or split
-// across fragments; noncharacters are well-formed and pass.
+// across fragments; noncharacters are well-formed and pass. A split message
+// fails at the first fragment that holds the bad byte (D16), and a code point
+// left open fails only at the final fragment.
 @(test)
 message_text_utf8_well_formed :: proc(t: ^testing.T) {
 	cases := [?]struct {
-		name:  string,
-		bytes: []u8,
-		want:  Error,
+		name:   string,
+		bytes:  []u8,
+		want:   Error,
+		bad_at: int, // index of the first ill-formed byte; len(bytes) when only truncated
 	} {
-		{"overlong NUL in two bytes", {0xc0, 0x80}, .Invalid_UTF8},
-		{"overlong NUL in three bytes", {0xe0, 0x80, 0x80}, .Invalid_UTF8},
-		{"overlong slash in four bytes", {0xf0, 0x80, 0x80, 0xaf}, .Invalid_UTF8},
-		{"high surrogate U+D800", {0xed, 0xa0, 0x80}, .Invalid_UTF8},
-		{"low surrogate U+DFFF", {0xed, 0xbf, 0xbf}, .Invalid_UTF8},
-		{"U+110000", {0xf4, 0x90, 0x80, 0x80}, .Invalid_UTF8},
-		{"lead byte F5", {0xf5, 0x80, 0x80, 0x80}, .Invalid_UTF8},
-		{"truncated sequence", {0xe2, 0x82}, .Invalid_UTF8},
-		{"noncharacter U+FFFF", {0xef, 0xbf, 0xbf}, nil},
-		{"noncharacter U+FDD0", {0xef, 0xb7, 0x90}, nil},
-		{"last code point U+10FFFF", {0xf4, 0x8f, 0xbf, 0xbf}, nil},
-		{"last before surrogates U+D7FF", {0xed, 0x9f, 0xbf}, nil},
+		{"overlong NUL in two bytes", {0xc0, 0x80}, .Invalid_UTF8, 0},
+		{"overlong NUL in three bytes", {0xe0, 0x80, 0x80}, .Invalid_UTF8, 1},
+		{"overlong slash in four bytes", {0xf0, 0x80, 0x80, 0xaf}, .Invalid_UTF8, 1},
+		{"high surrogate U+D800", {0xed, 0xa0, 0x80}, .Invalid_UTF8, 1},
+		{"low surrogate U+DFFF", {0xed, 0xbf, 0xbf}, .Invalid_UTF8, 1},
+		{"U+110000", {0xf4, 0x90, 0x80, 0x80}, .Invalid_UTF8, 1},
+		{"lead byte F5", {0xf5, 0x80, 0x80, 0x80}, .Invalid_UTF8, 0},
+		{"stray continuation", {0x61, 0x80, 0x61}, .Invalid_UTF8, 1},
+		{"lead byte cut by ASCII", {0xe2, 0x82, 0x41}, .Invalid_UTF8, 2},
+		{"truncated sequence", {0xe2, 0x82}, .Invalid_UTF8, 2},
+		{"noncharacter U+FFFF", {0xef, 0xbf, 0xbf}, nil, 0},
+		{"noncharacter U+FDD0", {0xef, 0xb7, 0x90}, nil, 0},
+		{"last code point U+10FFFF", {0xf4, 0x8f, 0xbf, 0xbf}, nil, 0},
+		{"last before surrogates U+D7FF", {0xed, 0x9f, 0xbf}, nil, 0},
+		{"euro sign U+20AC", {0xe2, 0x82, 0xac}, nil, 0},
 	}
 	for row in cases {
 		testing.expectf(t, message_validate(.Text, row.bytes, 16) == row.want, "%s: message_validate", row.name)
@@ -305,23 +311,78 @@ message_text_utf8_well_formed :: proc(t: ^testing.T) {
 		testing.expectf(t, whole.message_ready == (row.want == nil), "%s: one frame is ready only when valid", row.name)
 		message_release(&whole)
 
-		// The code point split after its first byte. Whether a bad first byte
-		// fails at once or at the end of the message is left open (D16).
-		split: Message_State
-		prepared, err = message_prepare(&split, {opcode = .Text, payload_length = 1}, 16)
-		testing.expect_value(t, err, nil)
-		copy(prepared, row.bytes[:1])
-		if early := message_finish(&split, false); early != nil {
-			testing.expectf(t, early == row.want, "%s: the first fragment fails only when invalid", row.name)
+		// Split at every point: the first fragment fails exactly when it holds
+		// the first ill-formed byte, before any continuation arrives.
+		for cut in 1 ..< len(row.bytes) {
+			split: Message_State
+			prepared, err = message_prepare(&split, {opcode = .Text, payload_length = u64(cut)}, 16)
+			testing.expect_value(t, err, nil)
+			copy(prepared, row.bytes[:cut])
+			early := message_finish(&split, false)
+			fails_early := row.want != nil && row.bad_at < cut
+			testing.expectf(
+				t,
+				early == (fails_early ? Error(Message_Error.Invalid_UTF8) : nil),
+				"%s: cut at %d, first fragment",
+				row.name,
+				cut,
+			)
+			if early != nil {
+				testing.expectf(t, !split.fragmented && len(split.message) == 0, "%s: cut at %d, dropped", row.name, cut)
+				message_release(&split)
+				continue
+			}
+			rest := row.bytes[cut:]
+			prepared, err = message_prepare(&split, {fin = true, opcode = .Continuation, payload_length = u64(len(rest))}, 16)
+			testing.expect_value(t, err, nil)
+			copy(prepared, rest)
+			testing.expectf(t, message_finish(&split, true) == row.want, "%s: cut at %d, final fragment", row.name, cut)
+			testing.expectf(t, split.message_ready == (row.want == nil), "%s: cut at %d, ready only when valid", row.name, cut)
 			message_release(&split)
-			continue
 		}
-		rest := row.bytes[1:]
-		prepared, err = message_prepare(&split, {fin = true, opcode = .Continuation, payload_length = u64(len(rest))}, 16)
-		testing.expect_value(t, err, nil)
-		copy(prepared, rest)
-		testing.expectf(t, message_finish(&split, true) == row.want, "%s: split across fragments", row.name)
-		testing.expectf(t, split.message_ready == (row.want == nil), "%s: split is ready only when valid", row.name)
-		message_release(&split)
 	}
+
+	// A code point spread one byte per fragment is carried across all of them.
+	state: Message_State
+	defer message_release(&state)
+	euro := [?]u8{0xe2, 0x82, 0xac}
+	for b, i in euro {
+		opcode: Opcode = .Text if i == 0 else .Continuation
+		prepared, err := message_prepare(&state, {fin = i == len(euro) - 1, opcode = opcode, payload_length = 1}, 16)
+		testing.expect_value(t, err, nil)
+		prepared[0] = b
+		testing.expect_value(t, message_finish(&state, i == len(euro) - 1), nil)
+	}
+	testing.expect(t, state.message_ready)
+	testing.expect_value(t, string(state.message[:]), "€")
+
+	// A fresh message after a refused one starts its scan over.
+	reused: Message_State
+	defer message_release(&reused)
+	prepared, err := message_prepare(&reused, {opcode = .Text, payload_length = 1}, 16)
+	testing.expect_value(t, err, nil)
+	prepared[0] = 0xe2
+	testing.expect_value(t, message_finish(&reused, false), nil)
+	prepared, err = message_prepare(&reused, {fin = true, opcode = .Continuation, payload_length = 1}, 16)
+	testing.expect_value(t, err, nil)
+	prepared[0] = 0x41
+	testing.expect_value(t, message_finish(&reused, true), Error(Message_Error.Invalid_UTF8))
+	prepared, err = message_prepare(&reused, {fin = true, opcode = .Text, payload_length = 2}, 16)
+	testing.expect_value(t, err, nil)
+	copy(prepared, "ok")
+	testing.expect_value(t, message_finish(&reused, true), nil)
+}
+
+// The scan stops at the first ill-formed byte and reports a code point left
+// open, so a caller can carry it across buffers.
+@(test)
+message_utf8_scan_states :: proc(t: ^testing.T) {
+	testing.expect_value(t, utf8_scan(.Accept, {}), UTF8_State.Accept)
+	testing.expect_value(t, utf8_scan(.Accept, {0xf0}), UTF8_State.After_F0)
+	testing.expect_value(t, utf8_scan(.After_F0, {0x9f}), UTF8_State.Need_2)
+	testing.expect_value(t, utf8_scan(.Need_2, {0x98, 0x80}), UTF8_State.Accept)
+	testing.expect_value(t, utf8_scan(.Accept, {0xff, 0x41}), UTF8_State.Reject)
+	testing.expect_value(t, utf8_scan(.Reject, {0x41}), UTF8_State.Reject)
+	testing.expect(t, utf8_well_formed(transmute([]u8)string("héllo €")))
+	testing.expect(t, !utf8_well_formed({0xe2, 0x82}))
 }

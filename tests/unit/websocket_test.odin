@@ -410,6 +410,31 @@ ws_session_invalid_utf8_closes_1007 :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.close.code, 1007)
 }
 
+// A first Text fragment that holds an ill-formed byte closes with 1007 at
+// once, before any continuation arrives (RFC 6455 §8.1, D16).
+@(test)
+ws_session_invalid_utf8_fragment_closes_1007 :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {})
+	defer ws_session_destroy(&s)
+
+	ws_memory_send(&m, false, .Text, []u8{'o', 'k', 0xed, 0xa0, 0x80})
+	_ = ws_session_resume(&s)
+	ws_expect_close_code(t, &m, 1007)
+	testing.expect_value(t, len(m.messages), 0)
+	ws_memory_send(&m, true, .Close, []u8{0x03, 0xef})
+	m.inbound_end = true
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
+	testing.expect_value(t, m.close.reason, WS_Close_Reason.Invalid_Data)
+	testing.expect_value(t, m.close.message, websocket.Message_Error.Invalid_UTF8)
+	testing.expect_value(t, m.close.code, 1007)
+}
+
 // A message above max_message_bytes, a frame above max_frame_bytes and too
 // many fragments each close with 1009.
 @(test)
