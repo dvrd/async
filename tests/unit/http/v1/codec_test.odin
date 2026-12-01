@@ -18,6 +18,49 @@ request_corpus_preserves_framing_and_host_rules :: proc(t: ^testing.T) {
 	}
 }
 
+// RFC 9112 section 6.3 item 4: a request whose final transfer coding is not
+// chunked is a 400, and the connection closes; a list that ends in chunked
+// after codings the server does not implement is a 501 (section 6.1).
+@(test)
+request_transfer_coding_must_end_in_chunked :: proc(t: ^testing.T) {
+	for sample in ([]struct {
+			coding:  string,
+			status:  http.HTTP_Status,
+			chunked: bool,
+		} {
+			{"chunked", .None, true},
+			{"Chunked", .None, true},
+			{"\tchunked", .None, true},
+			{"chunked ", .None, true},
+			{"gzip, chunked", .Not_Implemented, false},
+			{"gzip,chunked", .Not_Implemented, false},
+			{"chunked, gzip", .Bad_Request, false},
+			{"gzip", .Bad_Request, false},
+			{"identity", .Bad_Request, false},
+			{"xchunked", .Bad_Request, false},
+			{"chunked;x=1", .Bad_Request, false},
+			{"", .Bad_Request, false},
+			{",", .Bad_Request, false},
+			{"chunked, chunked", .Bad_Request, false},
+			{"chunked, gzip, chunked", .Bad_Request, false},
+		}) {
+		wire := strings.concatenate(
+			{"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: ", sample.coding, "\r\n\r\n"},
+			context.temp_allocator,
+		)
+		storage: [http.MAX_HEADERS]http.Header
+		head, status := request_head_decode_framed(wire, storage[:])
+		testing.expectf(t, status == sample.status, "%q: %v, want %v", sample.coding, status, sample.status)
+		testing.expectf(t, head.chunked == sample.chunked, "%q: chunked %v", sample.coding, head.chunked)
+
+		// A decoder that frames no chunked body still answers 400 first.
+		_, status = request_head_decode(wire, storage[:])
+		want := sample.status == .Bad_Request ? http.HTTP_Status.Bad_Request : .Not_Implemented
+		testing.expectf(t, status == want, "%q unframed: %v, want %v", sample.coding, status, want)
+	}
+	free_all(context.temp_allocator)
+}
+
 @(test)
 request_head_reports_version_expectation_and_length :: proc(t: ^testing.T) {
 	storage: [http.MAX_HEADERS]http.Header

@@ -798,7 +798,18 @@ request_fields_decode_framed :: proc(
 				return status
 			}
 			has_transfer_encoding = true
-			request.chunked = strings.equal_fold(value, "chunked")
+
+			// RFC 9112 section 6.3 item 4: a request whose final transfer
+			// coding is not chunked has no knowable length, which is a 400;
+			// chunked applied twice breaks section 6.1. Only a list that ends
+			// in chunked reaches the 501 below for the codings before it.
+			final_chunked, only_chunked := request_transfer_codings(value)
+
+			if !final_chunked {
+				return status
+			}
+
+			request.chunked = only_chunked
 		}
 
 		// RFC 9110 section 10.1.1: 100-continue is the only defined expectation,
@@ -835,6 +846,36 @@ request_fields_decode_framed :: proc(
 	status = .None
 
 	return status
+}
+
+// Reads a Transfer-Encoding list (RFC 9110 section 5.6.1, empty elements
+// skipped). final_chunked: the last coding is chunked, compared
+// case-insensitively, and no earlier one is. only_chunked: chunked is the
+// sole coding.
+@(private)
+request_transfer_codings :: proc(value: string) -> (final_chunked, only_chunked: bool) {
+	remaining := value
+	codings := 0
+	last := ""
+
+	for element in strings.split_iterator(&remaining, ",") {
+		coding := strings.trim(element, " \t")
+
+		if coding == "" {
+			continue
+		}
+
+		if strings.equal_fold(last, "chunked") {
+			return false, false
+		}
+
+		last = coding
+		codings += 1
+	}
+
+	final_chunked = strings.equal_fold(last, "chunked")
+
+	return final_chunked, final_chunked && codings == 1
 }
 
 // RFC 9112 section 3.2 requires exactly one Host field. Apply the same bounded
