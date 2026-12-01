@@ -1327,3 +1327,30 @@ h3_client_fail_code_sends_nothing_on_a_dead_or_unadopted_lane :: proc(t: ^testin
 	testing.expect_value(t, error_code_or(HTTP3_Error.Limit_Exceeded, .Connection, .H3_Frame_Error), Error_Code.H3_Excessive_Load)
 	testing.expect_value(t, error_code_or(HTTP3_Error.Invalid_Input, .None, .H3_Frame_Error), Error_Code.H3_Frame_Error)
 }
+
+
+// An exchange in flight holds its lane whether or not it was begun with a
+// holder: a second exchange for the origin never shares it (it would take
+// over the first's request and response), while a tunnel may.
+@(test)
+h3_pool_pick_never_shares_a_lane_with_an_exchange_in_flight :: proc(t: ^testing.T) {
+	pool := new(Pool)
+	defer free(pool)
+	busy := new(Client)
+	defer free(busy)
+	busy.authed = true
+	busy.request_queued = true
+	slot := &pool.slots[0]
+	slot.used = true
+	slot.port = 443
+	slot.origin_len = copy(slot.origin[:], "a.example")
+	slot.client = busy
+	index, reuse := pool_pick(pool, "a.example", 443)
+	testing.expectf(t, !(index == 0 && reuse), "a second exchange took the busy lane")
+	testing.expect(t, !busy.shutdown.local_draining, "the busy lane was drained")
+	index, reuse = pool_pick(pool, "a.example", 443, tunnel = true)
+	testing.expect(t, index == 0 && reuse, "a tunnel may share a lane with an exchange")
+	busy.request_queued = false
+	index, reuse = pool_pick(pool, "a.example", 443)
+	testing.expect(t, index == 0 && reuse, "the lane is reused once its exchange ended")
+}

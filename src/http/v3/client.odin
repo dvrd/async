@@ -361,8 +361,11 @@ pool_pick :: proc(
 
 		c := slot.client
 
-		// One exchange at a time on a lane: its request is one field.
-		if slot.holds > 0 && !tunnel && c != nil && c.request_queued {
+		// One exchange at a time on a lane, held or not: its request is one
+		// field, and a second exchange would take over the first's response
+		// (pool_lookup does not count such a lane either). A busy lane is left
+		// alone, neither reused nor drained.
+		if !tunnel && c != nil && c.request_queued {
 			continue
 		}
 
