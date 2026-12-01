@@ -96,6 +96,9 @@ Receive_State :: struct {
 	_unproductive_left:                                                                int,
 	_completed_seen:                                                                   u64,
 	_priority_left:                                                                    int,
+	// WINDOW_UPDATEs received for stream 0 or an open stream
+	// (receive_window_update_free).
+	_window_updates:                                                                   u64,
 	// Frames received whole, a header block once (connection_receive_progress).
 	_frames_received:                                                                  u64,
 }
@@ -1388,6 +1391,10 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 			return {work_used = 1, error = error, scope = scope}
 		}
 		if r._header.stream_id == 0 {
+			if receive_window_update_spend(s) {
+				return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
+			}
+
 			next, update_error, update_error_scope := flow_window_update(r._send_window, payload.increment, 0)
 
 			if update_error != nil {
@@ -1420,6 +1427,10 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 					return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
 				}
 				return {work_used = 1}
+			}
+
+			if receive_window_update_spend(s) {
+				return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
 			}
 
 			runtime := receive_runtime(s, handle)
@@ -1559,7 +1570,8 @@ PRIORITY_UPDATE_LIMIT :: 1024
 // Frames a peer can send without limit and without advancing any request.
 // PING and SETTINGS replies are already bounded by the control queue; this
 // bounds the work of reading them. WINDOW_UPDATE is excluded: a receiver
-// legitimately sends one per DATA frame it consumes.
+// legitimately sends one per DATA frame it consumes, so it has an allowance
+// of its own (receive_window_update_free).
 @(private)
 receive_frame_unproductive :: proc(header: Frame_Header) -> bool {
 	#partial switch header.kind {
@@ -1572,6 +1584,34 @@ receive_frame_unproductive :: proc(header: Frame_Header) -> bool {
 	}
 
 	return u8(header.kind) > u8(Frame_Type.Continuation)
+}
+// WINDOW_UPDATEs for stream 0 or an open stream a peer may send for free,
+// as Envoy's max_inbound_window_update_frames_per_data_frame_sent rule:
+// WINDOW_UPDATE_FREE, WINDOW_UPDATE_PER_STREAM for every stream opened, and
+// WINDOW_UPDATE_PER_DATA_FRAME for every DATA frame this side sent (a frame
+// over 16384 octets counts once per 16384, so a peer that allows large
+// frames and returns credit in smaller steps is not taken for a flood). Past
+// it each spends an unproductive token (Limits.unproductive_frames), so a
+// peer that sends credit no DATA uses ends with ENHANCE_YOUR_CALM.
+WINDOW_UPDATE_FREE :: 5
+WINDOW_UPDATE_PER_STREAM :: 2
+WINDOW_UPDATE_PER_DATA_FRAME :: 20
+
+@(private)
+receive_window_update_free :: proc(s: ^Connection_State) -> u64 {
+	return WINDOW_UPDATE_FREE + WINDOW_UPDATE_PER_STREAM * s._streams._opened + WINDOW_UPDATE_PER_DATA_FRAME * s._send.data_frames
+}
+// Counts a WINDOW_UPDATE for stream 0 or an open stream: true when it is past
+// receive_window_update_free and the unproductive budget is exhausted.
+@(private)
+receive_window_update_spend :: proc(s: ^Connection_State) -> bool {
+	s._inbound._window_updates += 1
+
+	if s._inbound._window_updates <= receive_window_update_free(s) {
+		return false
+	}
+
+	return receive_unproductive_spend(s)
 }
 // True when Limits.unproductive_frames is enabled and exhausted.
 @(private)

@@ -1285,6 +1285,8 @@ Stream_Map :: struct {
 	_last_local, _last_remote:     u32,
 	// Streams closed by END_STREAM in both directions, ever.
 	_completed:                    u64,
+	// Streams opened or reserved, ever (receive_window_update_free).
+	_opened:                       u64,
 }
 stream_owner_mutex: sync.Mutex
 stream_owner_serial: u64
@@ -1724,6 +1726,7 @@ stream_map_admit :: proc(registry: ^Stream_Map, id: u32, state: Stream_State) ->
 
 		slot.occupied = true
 		registry._occupied += 1
+		registry._opened += 1
 
 		if stream_active(state) {
 			registry._active += 1

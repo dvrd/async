@@ -4315,6 +4315,84 @@ h2_provoked_stream_errors_and_resets_spend_the_budget :: proc(t: ^testing.T) {
 	assert(connection_destroy(&off) == nil)
 }
 
+// WINDOW_UPDATEs for stream 0 and open streams are free up to 5, 2 more for
+// each stream opened and 20 for each DATA frame sent (Envoy's rule); past
+// that each spends an unproductive token. A peer that floods credit while the
+// server sends no DATA is ended with ENHANCE_YOUR_CALM.
+@(test)
+h2_window_update_flood_without_data_spends_the_budget :: proc(t: ^testing.T) {
+	c: Connection
+	capture: Test_Receive_Capture
+	test_unproductive_server(t, &c, &capture, 3)
+	block: [64]u8
+	n := test_receive_request(block[:])
+	wire: Test_Receive_Wire
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, block[:n])
+	// 5 + 2 * 1: free.
+	for id in ([7]u32{0, 1, 0, 1, 0, 1, 0}) {
+		test_receive_frame(&wire, 8, 0, id, []u8{0, 0, 0, 1})
+	}
+	result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+	stats, _ := connection_stats(&c)
+	testing.expect(t, result.error == nil && capture.terminals == 0 && capture.headers == 1)
+	testing.expect_value(t, stats.unproductive_left, 3)
+
+	// Three more spend the budget; the next ends the connection.
+	flood: Test_Receive_Wire
+	for id in ([4]u32{1, 0, 1, 0}) {
+		test_receive_frame(&flood, 8, 0, id, []u8{0, 0, 0, 1})
+	}
+	result = test_receive_drive(t, &c, &capture, flood.bytes[:flood.n])
+	testing.expect(
+		t,
+		result.scope == .Connection && result.error == Error_Code.Enhance_Your_Calm && capture.terminals == 1,
+	)
+	code, _ := test_goaway_code(&capture)
+	testing.expect_value(t, code, int(Error_Code.Enhance_Your_Calm))
+	assert(connection_destroy(&c) == nil)
+}
+
+// A peer that returns the credit of what it received, here 4 KiB at a time
+// for the stream and the connection both, stays within the allowance however
+// long the upload: no token is spent.
+@(test)
+h2_window_updates_that_return_sent_data_are_free :: proc(t: ^testing.T) {
+	config := test_receive_config(.Client)
+	limits, _ := config.limits.?
+	limits.unproductive_frames = 1
+	limits.retained_body_bytes = 1 << 20
+	config.limits = limits
+	c: Connection
+	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+	defer assert(connection_destroy(&c) == nil)
+	test_send_start(t, &c, .Client)
+	fields := test_send_fields("CUSTOM", "327680")
+	stream, error := connection_open(&c, fields[:], false)
+	assert(error == nil)
+	tape := new(Test_Send_Tape, rt.heap_allocator())
+	defer free(tape, rt.heap_allocator())
+	sent := 0
+	for round in 0 ..< 20 {
+		source, allocation := owned_send_fixture(16384)
+		assert(allocation)
+		assert(connection_send_data(&c, stream, &source, round == 19) == nil)
+		tape.n = 0
+		test_send_drain(t, &c, tape, 1 << 20)
+		sent += test_send_data_bytes(tape, stream.stream_id)
+		wire: Test_Receive_Wire
+		for _ in 0 ..< 4 {
+			test_receive_frame(&wire, 8, 0, stream.stream_id, []u8{0, 0, 0x10, 0})
+			test_receive_frame(&wire, 8, 0, 0, []u8{0, 0, 0x10, 0})
+		}
+		capture: Test_Receive_Capture
+		result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+		testing.expect(t, result.error == nil && capture.terminals == 0)
+	}
+	testing.expect_value(t, sent, 327680)
+	stats, _ := connection_stats(&c)
+	testing.expect_value(t, stats.unproductive_left, 1)
+}
+
 // Streams over the concurrency limit are refused one RST_STREAM at a time;
 // a peer that keeps opening them is ended instead.
 @(test)

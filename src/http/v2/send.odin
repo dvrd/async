@@ -23,6 +23,10 @@ Send_State :: struct {
 	// The last sweep stopped at the control gate or at a full output queue:
 	// it may have DATA to write and is offered a slot by output_turn.
 	blocked:                   bool,
+	// DATA frames cut, a frame over INITIAL_MAX_FRAME_SIZE counted once per
+	// 16384 octets it carries: the WINDOW_UPDATEs they earn the peer
+	// (receive_window_update_free).
+	data_frames:               u64,
 }
 @(private)
 Send_Stream_State :: struct {
@@ -1316,6 +1320,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		output._count += 1
 		runtime._send.offset += payload
 		runtime._send.framed += i64(payload)
+		send.data_frames += u64(max(1, (payload + int(INITIAL_MAX_FRAME_SIZE) - 1) / int(INITIAL_MAX_FRAME_SIZE)))
 
 		if end_stream {
 			runtime._send.final_queued = false
