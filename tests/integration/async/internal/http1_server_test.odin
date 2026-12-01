@@ -537,6 +537,18 @@ h1_server_answers_errors :: proc(t: ^testing.T) {
 			"HTTP/1.1 414 URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 			.Header_Oversized,
 		},
+		{
+			// RFC 9112 section 6.3 item 4: a final coding other than chunked
+			// leaves the length unknown, a 400 and close.
+			"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n",
+			"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			.Invalid_Header,
+		},
+		{
+			"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
+			"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			.Invalid_Header,
+		},
 	}
 	for test in cases {
 		f := new(Fixture, runtime.heap_allocator())
@@ -854,6 +866,27 @@ h1_server_answers_bare_lf_at_once :: proc(t: ^testing.T) {
 		testing.expect_value(t, f.ended, protocol_failed())
 		testing.expect_value(t, f.failure, http.HTTP_Error.Invalid_Header)
 	}
+}
+
+// Methods are case-sensitive (RFC 9110 section 9.1): the handler sees a
+// lowercase or extension method as sent, and "head" is not HEAD, so its
+// response keeps its body.
+@(test)
+h1_server_passes_methods_verbatim :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "ok"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		ok :: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+		for method in ([]string{"get", "PURGE", "PROPFIND", "head"}) {
+			send_all(client, strings.concatenate({method, " / HTTP/1.1\r\nHost: a\r\n\r\n"}, context.temp_allocator))
+			expect_bytes(t, client, ok)
+		}
+	})
+	testing.expect_value(t, f.requests, 4)
+	testing.expect_value(t, f.methods, [4]string{"get", "PURGE", "PROPFIND", "head"})
+	free_all(context.temp_allocator)
 }
 
 // Between keep-alive requests the connection waits idle_timeout for the next
