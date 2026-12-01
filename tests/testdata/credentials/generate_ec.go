@@ -8,6 +8,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"time"
@@ -46,5 +47,15 @@ func main() {
 			panic(e)
 		}
 		write(".pem", "PRIVATE KEY", a)
+		if n == "p256" {
+			// The same key for 127.0.0.1 alone: an iPAddress SAN and no dNSName.
+			t.SerialNumber, t.DNSNames = big.NewInt(159), nil
+			t.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1)}
+			der, e = x509.CreateCertificate(rand.Reader, t, t, &k.PublicKey, k)
+			if e != nil {
+				panic(e)
+			}
+			write("-ip-valid.pem", "CERTIFICATE", der)
+		}
 	}
 }

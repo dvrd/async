@@ -17,6 +17,8 @@ P-256 fixtures use deliberately public scalar 1 (`p256`) and scalar 2
 certificates valid 2020–2030. P-384 is an explicit unsupported-profile fixture
 for a local credential; `task interop:tls-offer` serves it from OpenSSL to
 check the client's ECDSA P-384 verification.
+`p256-ip-valid.pem` is the same scalar-1 key, self-signed for the iPAddress
+SAN 127.0.0.1 alone (no dNSName), for dialing an IP literal without SNI.
 Regenerate only these EC fixtures with `go run generate_ec.go /destination` using
 an installed matching Go standard library. These keys must never be used for
 service identities. Certificate signatures use the independent Go implementation.
