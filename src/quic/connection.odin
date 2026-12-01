@@ -792,7 +792,15 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 			stream_off  = f.offset,
 			stream_data = f.data,
 		}
-		if !stream_fits_recv(c, p, &recv_blocks) {
+		fits, beyond_credit := stream_fits_recv(c, p, &recv_blocks)
+		if beyond_credit {
+			// Bytes past the MAX_STREAM_DATA this endpoint granted (RFC 9000
+			// section 4.1). Credit never exceeds the receive window, so a
+			// retransmission within the credit is never here.
+			fail(c, "stream flow control", 0x3)
+			return .Flow_Control
+		}
+		if !fits {
 			return .Discarded
 		}
 	}
@@ -1584,11 +1592,13 @@ shadow_from_parsed :: proc(parsed: Parsed) -> Recovery_Emit {
 }
 
 // Whether the stream window and the pool can take this frame. need carries the
-// blocks earlier frames of the same packet already claimed.
+// blocks earlier frames of the same packet already claimed. beyond_credit is
+// set when the frame ends past the stream data limit this endpoint has
+// granted, which no retransmission can do.
 @(private)
-stream_fits_recv :: proc(c: ^Connection, p: Parsed, need: ^int) -> bool {
+stream_fits_recv :: proc(c: ^Connection, p: Parsed, need: ^int) -> (fits: bool, beyond_credit: bool) {
 	if u64(len(p.stream_data)) > max(u64) - p.stream_off {
-		return false
+		return false, false
 	}
 	buf := find_buf(c, p.stream_id)
 	base: u64
@@ -1597,13 +1607,26 @@ stream_fits_recv :: proc(c: ^Connection, p: Parsed, need: ^int) -> bool {
 	}
 	end := p.stream_off + u64(len(p.stream_data))
 	if end <= base || buf != nil && buf.recv_reset || stream_closed(c, p.stream_id) {
-		return true
+		return true, false
+	}
+	// A send-only stream of this endpoint has no receive credit; receive_stream
+	// refuses the frame as a stream state error.
+	if !(p.stream_id % 2 == u64(c.role) && p.stream_id & 2 != 0) {
+		// recv_credit is what read has released so far; MAX_STREAM_DATA
+		// advertises it later, so the peer's limit is never above it.
+		credit := c.model.max_stream_data_recv
+		if buf != nil && buf.recv_credit != 0 {
+			credit = buf.recv_credit
+		}
+		if end > credit {
+			return false, true
+		}
 	}
 	if end - base > u64(c.streams.window[.Recv]) {
-		return false
+		return false, false
 	}
 	need^ += win_missing(c, buf, .Recv, max(p.stream_off, base), end)
-	return need^ <= pool_room(c, .Recv)
+	return need^ <= pool_room(c, .Recv), false
 }
 
 @(private)

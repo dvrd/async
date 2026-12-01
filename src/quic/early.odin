@@ -355,11 +355,16 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 	recv_blocks := 0
 	for i in 0 ..< parsed.stream_n {
 		stream := parsed.streams[i]
-		if !stream_fits_recv(
+		fits, beyond_credit := stream_fits_recv(
 			c,
 			{stream_id = stream.id, stream_off = stream.offset, stream_data = stream.data},
 			&recv_blocks,
-		) {
+		)
+		if beyond_credit {
+			fail(c, "early stream flow control", 0x3)
+			return .Flow_Control
+		}
+		if !fits {
 			return .Capacity
 		}
 	}
