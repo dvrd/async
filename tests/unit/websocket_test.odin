@@ -1011,3 +1011,48 @@ ws_session_message_send_names_a_budget_refusal :: proc(t: ^testing.T) {
 	closed, _ = ws_session_closed(&s)
 	testing.expect_value(t, closed.budget, Budget_Scope_Error.Limit_Exceeded)
 }
+
+// The accept policy's refusals (RFC 6455 section 4.2.1): an Origin the policy
+// rejects, or any Origin without an origin callback, is 403; a subprotocol
+// choice that refuses, or names a subprotocol the client did not offer, is
+// 400. A request without Origin passes without a callback, and the choice
+// returned is the offered string.
+@(test)
+ws_policy_apply_refusals :: proc(t: ^testing.T) {
+	loopback :: proc(origin: string, user: rawptr) -> bool {
+		return origin == "http://127.0.0.1"
+	}
+	refuse :: proc(offered: []string, user: rawptr) -> (string, bool) {
+		return "", false
+	}
+	unoffered :: proc(offered: []string, user: rawptr) -> (string, bool) {
+		return "mqtt", true
+	}
+	first :: proc(offered: []string, user: rawptr) -> (string, bool) {
+		return "chat", true
+	}
+	offered := []string{"chat", "superchat"}
+	rows := []struct {
+		policy:  WS_Accept_Policy,
+		request: websocket.Upgrade_Request,
+		status:  int,
+		upgrade: websocket.Upgrade_Error,
+		chosen:  string,
+	} {
+		{{origin = loopback}, {origin = "http://evil.example", has_origin = true}, 403, .Invalid_Origin, ""},
+		{{}, {origin = "http://127.0.0.1", has_origin = true}, 403, .Invalid_Origin, ""},
+		{{}, {}, 0, .None, ""},
+		{{origin = loopback}, {origin = "http://127.0.0.1", has_origin = true}, 0, .None, ""},
+		{{choose_subprotocol = refuse}, {subprotocols = offered}, 400, .Unoffered_Subprotocol, ""},
+		{{choose_subprotocol = unoffered}, {subprotocols = offered}, 400, .Unoffered_Subprotocol, ""},
+		{{choose_subprotocol = first}, {subprotocols = offered}, 0, .None, "chat"},
+	}
+	for row, i in rows {
+		chosen, refusal := ws_policy_apply(row.policy, row.request)
+		testing.expectf(t, refusal.status == row.status && refusal.upgrade == row.upgrade, "row %d: %d %v", i, refusal.status, refusal.upgrade)
+		testing.expectf(t, chosen == row.chosen, "row %d: chose %q", i, chosen)
+		if row.chosen != "" {
+			testing.expectf(t, raw_data(chosen) == raw_data(offered[0]), "row %d: the choice is the offered string", i)
+		}
+	}
+}
