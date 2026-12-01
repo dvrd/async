@@ -2538,7 +2538,8 @@ server_client_auth_feed :: proc(
 			empty := len(message) == 8 && message[4] == 0 && authentication_u24(message, 5) == 0
 			if empty {
 				if owner._config.client_auth.client_auth == .Require_And_Verify_Client_Cert {
-					// certificate_required (RFC 8446 section 4.4.2.4).
+					// certificate_required (RFC 8446 section 4.4.2.4), as Go's
+					// crypto/tls answers it.
 					server_handshake_fail(owner, Authentication_Error.Empty_Certificate_List)
 					return consumed, .Terminal, Authentication_Error.Empty_Certificate_List
 				}

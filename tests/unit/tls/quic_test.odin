@@ -205,3 +205,63 @@ quic_keys_clear_erases_and_takes_nil :: proc(t: ^testing.T) {
 	quic_application_keys_clear(&application)
 	testing.expect_value(t, application, Quic_Application_Keys{})
 }
+
+// A failed QUIC handshake is reported as CRYPTO_ERROR, 0x0100 plus the TLS
+// alert (RFC 9001 section 4.8), whichever layer of the package reported it.
+@(test)
+quic_crypto_error_is_0x100_plus_the_alert :: proc(t: ^testing.T) {
+	Case :: struct {
+		failure: Error,
+		want:    u64,
+	}
+	cases := [?]Case {
+		{Protocol_Error.Certificate_Required, 0x174},
+		{Protocol_Error.Bad_Certificate, 0x12a},
+		{Protocol_Error.Unknown_Ca, 0x130},
+		{Protocol_Error.No_Application_Protocol, 0x178},
+		{Protocol_Error.Missing_Extension, 0x16d},
+		{Protocol_Error.Unexpected_Message, 0x10a},
+		{Server_Handshake_Error.No_Common_Protocol, 0x178},
+		{Server_Handshake_Error.Client_Authentication_Failed, 0x12a},
+		{Server_Handshake_Error.Finished_Failed, 0x133},
+		{Server_Handshake_Error.Unsupported_Offer, 0x128},
+		{Handshake_Error.Parameters_Missing, 0x16d},
+		{Handshake_Error.Malformed_Message, 0x132},
+		{Handshake_Error.Verification_Failed, 0x133},
+		// No alert of its own: internal_error.
+		{General_Error.Invalid_State, 0x150},
+	}
+	for c in cases {
+		testing.expectf(t, quic_crypto_error(c.failure) == c.want, "%v: 0x%x, want 0x%x", c.failure, quic_crypto_error(c.failure), c.want)
+	}
+}
+
+// A server's EncryptedExtensions that does not choose h3, or names no
+// protocol, failed ALPN negotiation: no_application_protocol, which a QUIC
+// client reports as 0x0178 (RFC 9001 section 8.1).
+@(test)
+quic_encrypted_extensions_without_h3_is_no_application_protocol :: proc(t: ^testing.T) {
+	params := []u8{0x0f, 0x00}
+	ee :: proc(dst: []u8, params: []u8, alpn: []u8) -> []u8 {
+		at := 6
+		dst[at], dst[at + 1], dst[at + 2], dst[at + 3] = 0, 57, 0, u8(len(params))
+		at += 4
+		at += copy(dst[at:], params)
+		if alpn != nil {
+			dst[at], dst[at + 1], dst[at + 2], dst[at + 3] = 0, 16, 0, u8(len(alpn))
+			at += 4
+			at += copy(dst[at:], alpn)
+		}
+		dst[0] = 8
+		dst[1], dst[2], dst[3] = 0, 0, u8(at - 4)
+		dst[4], dst[5] = 0, u8(at - 6)
+		return dst[:at]
+	}
+	buf: [64]u8
+	testing.expect_value(t, quic_encrypted_extensions_policy(ee(buf[:], params, {0, 3, 2, 'h', '3'}), params), nil)
+	failure := quic_encrypted_extensions_policy(ee(buf[:], params, {0, 3, 2, 'h', '2'}), params)
+	testing.expect_value(t, failure, Error(Protocol_Error.No_Application_Protocol))
+	testing.expect_value(t, quic_crypto_error(quic_secret_error(failure)), u64(0x178))
+	failure = quic_encrypted_extensions_policy(ee(buf[:], params, nil), params)
+	testing.expect_value(t, failure, Error(Protocol_Error.No_Application_Protocol))
+}

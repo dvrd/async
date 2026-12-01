@@ -216,11 +216,30 @@ alpn_transport_offers :: proc(transport: ALPN_Transport, protocols: []string) ->
 	return client_error(engine_alpn_transport_offers(transport, protocols))
 }
 
+// quic_crypto_error is the QUIC error code that tells the peer why a TLS
+// handshake failed with failure: CRYPTO_ERROR, 0x0100 plus the TLS alert
+// (RFC 9001 section 4.8), sent in a CONNECTION_CLOSE of type 0x1c. A failure
+// that names no alert is internal_error (0x0150).
+@(require_results)
+quic_crypto_error :: proc(failure: Error) -> u64 {
+	mapped := failure
+	#partial switch _ in failure {
+	case Protocol_Error:
+	case Server_Handshake_Error:
+		mapped = server_handshake_error(failure)
+	case:
+		mapped = quic_secret_error(failure)
+	}
+	return 0x100 + u64(error_to_alert(mapped))
+}
+
 @(private, require_results)
 quic_secret_error :: proc(failure: Error) -> Error {
 	#partial switch _ in failure {
 	case nil:
 		return nil
+	case Protocol_Error:
+		return failure
 	case Authentication_Error, x509.Error:
 		return failed(socket_authentication_error(failure))
 	}
@@ -763,6 +782,11 @@ quic_scan_extensions :: proc(data, parameters: []u8, offer: bool, allow_early: b
 			have_parameters = true
 		case u16(Extension_Type.Application_Layer_Protocol_Negotiation):
 			if refused := quic_alpn_exact_h3(payload, offer); refused != nil {
+				// A server that did not choose h3 failed ALPN negotiation:
+				// no_application_protocol (RFC 9001 section 8.1).
+				if !offer && refused == .Invalid_ALPN {
+					return Protocol_Error.No_Application_Protocol
+				}
 				return refused
 			}
 			have_alpn = true
@@ -772,7 +796,7 @@ quic_scan_extensions :: proc(data, parameters: []u8, offer: bool, allow_early: b
 		return .Parameters_Missing
 	}
 	if !have_alpn {
-		return .Invalid_ALPN
+		return .Invalid_ALPN if offer else Protocol_Error.No_Application_Protocol
 	}
 	return {}
 }
