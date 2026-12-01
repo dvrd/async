@@ -199,8 +199,8 @@ Brotli_Decoder :: struct {
 }
 
 // Fails with Invalid_Config when `window` is shorter than BROTLI_DECODER_WINDOW_MIN.
-// A stream whose WBITS needs more than len(window) - 15 bytes of history ends
-// with Invalid_Config in brotli_decoder_step. Reinitializing keeps the table storage
+// A stream whose window, (1 << WBITS) - 16 bytes of history, is longer than
+// len(window) ends with Invalid_Config in brotli_decoder_step. Reinitializing keeps the table storage
 // (and its allocator) of an initialized decoder.
 //
 // A meta-block whose prefix codes need more than `max_table_bytes` of tables
