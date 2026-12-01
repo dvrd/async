@@ -363,7 +363,12 @@ dns_open_server :: proc(q: ^DNS_Query) -> (error: DNS_Error, skip: bool) {
 	socket, bind_error := bind_udp(q._runtime, q._owner, bind)
 	if bind_error != nil {
 		// For example no IPv6 on this host: a server of the other family may work.
-		return {status = .Network, cause = bind_error}, dns_server_failure(bind_error)
+		// Any other failure (the task cancelled, the runtime without a reactor)
+		// ends the query, as the admission check above does.
+		if dns_server_failure(bind_error) {
+			return {status = .Network, cause = bind_error}, true
+		}
+		return dns_terminal(q, {status = .Network, cause = bind_error}), false
 	}
 	q._socket = socket
 	now := reactor_now(&q._runtime.reactor)

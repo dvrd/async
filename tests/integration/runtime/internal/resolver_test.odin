@@ -70,3 +70,42 @@ dns_socket_generations_close_exactly_once_without_heap :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// A socket failure that is not the server's (here a runtime whose reactor is
+// off) ends the query: its error is kept, and the handle can begin again.
+@(test)
+dns_open_failure_that_is_not_the_servers_ends_the_query :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		r: Runtime
+		assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+		defer destroy(&r)
+		task := Task {
+			resume = proc(_: rawptr) -> Resume_Result {return .Done},
+		}
+
+		assert(register(&r, &task) == nil)
+		s: DNS_Test_State
+		config := DNS_Config {
+			nameservers     = []net.Endpoint{{net.IP4_Loopback, 53001}, {net.IP4_Loopback, 53002}},
+			ids             = s.ids[:],
+			max_queries     = 4,
+			rounds          = 1,
+			attempt_timeout = time.Second,
+			max_messages    = 4,
+		}
+		work := DNS_Workspace{s.tx[:], s.rx[:], s.aliases[:], s.results[:]}
+
+		r.reactor.enabled = false
+		e := begin_dns(&r, &task, &s.q, "test.invalid", 443, .A_Only, config, work, deadline_after(&r, time.Second))
+		r.reactor.enabled = true
+		testing.expect_value(t, e.status, DNS_Status.Network)
+		testing.expect_value(t, e.cause, Error(General_Error.Unsupported_Operation))
+		testing.expect(t, s.q._phase == .Done)
+		testing.expect_value(t, s.q._error.status, DNS_Status.Network)
+		testing.expect_value(t, r.reactor.free_count, 1)
+
+		again := begin_dns(&r, &task, &s.q, "test.invalid", 443, .A_Only, config, work, deadline_after(&r, time.Second))
+		testing.expect_value(t, again.status, DNS_Status.Success)
+		testing.expect_value(t, close_dns(&s.q).status, DNS_Status.Cancelled)
+	}
+}
