@@ -229,6 +229,42 @@ operations_time_out_or_return_before_touching_the_descriptor :: proc(t: ^testing
 	testing.expect(t, n == 0 && error == Platform_Error.EBADF)
 }
 
+// accept and send_udp take a deadline as read does: a passed one times out
+// before the descriptor is used and consumes the recorded expiry of that
+// direction. The descriptor is -1, so a system call would fail with EBADF.
+@(test)
+accept_and_send_udp_time_out_on_a_passed_deadline :: proc(t: ^testing.T) {
+	f: Slot_Fixture
+	slot_fixture_init(&f)
+	defer slot_fixture_destroy(&f)
+	previous := _current_task
+	defer _current_task = previous
+	_current_task = &f.task
+	passed := Deadline {
+		epoch = f.r.epoch,
+		at    = 1,
+	}
+
+	f.slot.kind = .Listener
+	f.slot.expired = {.Read}
+	_, error := accept(f.live, passed)
+	testing.expect_value(t, error, Error(General_Error.Deadline_Exceeded))
+	testing.expect_value(t, f.slot.expired, Directions{})
+	_, error = accept(f.live, passed)
+	testing.expect_value(t, error, Error(General_Error.Deadline_Exceeded))
+	_, error = accept(f.live, {epoch = f.r.epoch + 1, at = 1})
+	testing.expect_value(t, error, Error(General_Error.Invalid_Config))
+
+	f.slot.kind = .Datagram
+	f.slot.expired = {.Write, .Read}
+	datagram := Datagram_Socket{f.live}
+	payload: [4]u8
+	n: int
+	n, error = send_udp(datagram, {net.IP4_Loopback, 53}, payload[:], passed)
+	testing.expect(t, n == 0 && error == General_Error.Deadline_Exceeded)
+	testing.expect_value(t, f.slot.expired, Directions{.Read})
+}
+
 // wait_stream arms every named direction with one cutoff, reports a ready
 // direction at once and consumes an expiry; wait_datagram needs a datagram.
 @(test)
