@@ -640,6 +640,9 @@ connection_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
 		return {}
 	}
 	got := recovery_loss_detection_timer(&c.model, now, application_pto_confirmed(c))
+	if at, armed := recovery_pacing_timer(&c.model); armed && (!got.armed || at < got.at) {
+		got = {armed = true, at = at, kind = .Pacing, space = .Application}
+	}
 	if at, armed := idle_deadline(&c.idle, recovery_base_pto(&c.model)); armed && (!got.armed || at < got.at) {
 		return {armed = true, at = at, idle = true}
 	}
@@ -673,6 +676,11 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 		return 0, .Closed
 	}
 	due := recovery_loss_detection_timer(&c.model, now, application_pto_confirmed(c))
+	// The pacer's timer only lets the next packet go: no loss, no probe.
+	if at, armed := recovery_pacing_timer(&c.model); armed && now >= at && (!due.armed || now < due.at) {
+		c.model.pacer_blocked = false
+		return pump(c, now, dst)
+	}
 	lost: [CONNECTION_PACKETS]u64
 	_, _, err := recovery_on_timeout(&c.model, now, lost[:], application_pto_confirmed(c))
 	if err == .Invalid_Input || err == .Invalid_State {

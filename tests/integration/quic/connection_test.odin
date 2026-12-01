@@ -379,21 +379,23 @@ deliver :: proc(p: ^Pair, until: i64) -> quic.Connection_Error {
 }
 
 settle :: proc(t: ^testing.T, p: ^Pair) {
-	for _ in 0 ..< 48 {
+	// .Congestion: the pacer holds the rest back until its timer.
+	sent_ok :: proc(e: quic.Connection_Error) -> bool {return e == .None || e == .Congestion}
+	for _ in 0 ..< 256 {
 		if quic.established(p.client) && quic.established(p.server) && p.link.stats.packets == 0 {
 			cn, ce := post(p, p.client, {})
 			sn, se := post(p, p.server, {})
-			if ce != .None || se != .None {
+			if !sent_ok(ce) || !sent_ok(se) {
 				testing.expect(t, false, p.client.reason)
 				return
 			}
-			if cn == 0 && sn == 0 {
+			if cn == 0 && sn == 0 && !pace(p) {
 				return
 			}
 		} else {
 			_, ce := post(p, p.client, {})
 			_, se := post(p, p.server, {})
-			if ce != .None || se != .None {
+			if !sent_ok(ce) || !sent_ok(se) {
 				testing.expect(t, false, p.client.reason)
 				return
 			}
@@ -405,6 +407,31 @@ settle :: proc(t: ^testing.T, p: ^Pair) {
 		}
 	}
 	testing.expect(t, false, "settle")
+}
+
+// Moves the link's clock to the earliest pacing timer and lets that side send
+// what its pacer held back. False when no pacer holds anything.
+pace :: proc(p: ^Pair) -> bool {
+	first: ^quic.Connection
+	at: i64
+	for c in ([2]^quic.Connection{p.client, p.server}) {
+		timer := quic.connection_timer(c, i64(p.link.now))
+		if timer.armed && timer.kind == .Pacing && (first == nil || timer.at < at) {
+			first = c
+			at = timer.at
+		}
+	}
+	if first == nil {
+		return false
+	}
+	p.link.now = max(p.link.now, sim.Tick(at))
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+	n, e := quic.connection_on_timeout(first, i64(p.link.now), buf[:])
+	if e == .None && n > 0 {
+		src, dst := endpoint(first, p)
+		_ = sim.send(&p.link, src, dst, buf[:n], {})
+	}
+	return true
 }
 
 @(test)
@@ -2487,4 +2514,47 @@ conn_failed_connection_resends_its_lost_close :: proc(t: ^testing.T) {
 	testing.expect_value(t, quic.ingest(p.client, timer.at, 2, ping[:pn]), quic.Connection_Error.Failed)
 	n, e = quic.pump(p.client, timer.at, out[:])
 	testing.expect(t, n == 0 && e == .Failed)
+}
+
+// RFC 9002 section 7.7: "Senders MUST either use pacing or limit such bursts.
+// Senders SHOULD limit bursts to the initial congestion window". With a
+// window far past the initial one and plenty of data, the client sends ten
+// full datagrams at once, then one more each time its pacing timer fires.
+@(test)
+conn_burst_is_limited_to_the_initial_window :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), true, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	m := &p.client.model
+	m.congestion_window = 64 * 1200
+	m.ssthresh = i64(m.congestion_window)
+	// Idle for a while: the bucket is full again.
+	p.link.now += 5000
+	data: [32 * 1024]u8
+	n, e := quic.write(p.client, 0, data[:], false)
+	testing.expect(t, n == len(data) && e == .None)
+	now := i64(p.link.now)
+	out: [quic.CONNECTION_MAX_DATAGRAM]u8
+	burst := 0
+	for _ in 0 ..< 64 {
+		sn, se := quic.pump(p.client, now, out[:])
+		if se != .None || sn == 0 {
+			testing.expect_value(t, se, quic.Connection_Error.Congestion)
+			break
+		}
+		testing.expect_value(t, sn, 1200)
+		burst += 1
+	}
+	testing.expect_value(t, burst, 10)
+	testing.expect(t, quic.connection_stats(p.client).bytes_in_flight < m.congestion_window)
+	timer := quic.connection_timer(p.client, now)
+	testing.expect(t, timer.armed && timer.kind == .Pacing)
+	testing.expect(t, timer.at > now && timer.at <= now + max(m.smoothed_rtt, 1))
+	sn, se := quic.pump(p.client, timer.at - 1, out[:])
+	testing.expect(t, sn == 0 && se == .Congestion)
+	sn, se = quic.connection_on_timeout(p.client, timer.at, out[:])
+	testing.expect(t, sn == 1200 && se == .None)
+	// The timer let one packet go; it neither probed nor declared a loss.
+	testing.expect_value(t, m.pto_count, 0)
+	testing.expect(t, !p.client.force_probe)
 }

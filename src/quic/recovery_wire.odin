@@ -280,6 +280,15 @@ recovery_emit :: proc(m: ^Recovery, now: i64, dst: []u8, req: Recovery_Emit) -> 
 	if in_flight && !req.probe && m.bytes_in_flight + target > m.congestion_window {
 		return 0, .Congestion_Limited
 	}
+	// A probe and the CONNECTION_CLOSE are not paced; every other packet in
+	// flight waits for the pacer.
+	if in_flight && !req.probe && !req.connection_close {
+		pacer_refill(m, now)
+		if target > m.pacer_tokens {
+			m.pacer_blocked = true
+			return 0, .Congestion_Limited
+		}
+	}
 	if m.role == .Server && !m.address_validated && target > recovery_amplification_budget(m) {
 		return 0, .Anti_Amplification
 	}
@@ -362,6 +371,8 @@ recovery_emit :: proc(m: ^Recovery, now: i64, dst: []u8, req: Recovery_Emit) -> 
 		}
 		m.live_packets += 1
 		m.bytes_in_flight += target
+		m.pacer_tokens = max(m.pacer_tokens - target, 0)
+		m.pacer_blocked = false
 		if eliciting {
 			sp.ack_eliciting_flight += 1
 			sp.last_ack_eliciting_at = now

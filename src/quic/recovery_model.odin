@@ -173,6 +173,14 @@ Recovery :: struct {
 	has_timer_anchor:         bool,
 	congestion_window:        int,
 	bytes_in_flight:          int,
+	// The pacer (RFC 9002 section 7.7): a token bucket of bytes that holds at
+	// most the initial window, so no burst is larger, and refills at 5/4 of
+	// the congestion window per smoothed RTT. pacer_at is when it was last
+	// refilled (-1 before the first packet); pacer_blocked is set while a
+	// packet waits for it.
+	pacer_tokens:             int,
+	pacer_at:                 i64,
+	pacer_blocked:            bool,
 	ssthresh:                 i64,
 	in_recovery:              bool,
 	recovery_start:           i64,
@@ -251,6 +259,9 @@ Recovery_Timer_Kind :: enum u8 {
 	Probe,
 	Anti_Deadlock_Initial,
 	Anti_Deadlock_Handshake,
+	// The pacer holds a packet back (RFC 9002 section 7.7): nothing is lost
+	// or probed, the connection only sends again.
+	Pacing,
 }
 Recovery_Timer :: struct {
 	armed: bool,
@@ -322,6 +333,8 @@ recovery_init :: proc(
 		rttvar            = K_INITIAL_RTT_MS / 2,
 		ssthresh          = -1,
 		congestion_window = cwnd,
+		pacer_tokens      = cwnd,
+		pacer_at          = -1,
 		next_send_stream  = 0 if role == .Client else 1,
 		next_recv_stream  = 1 if role == .Client else 0,
 	}

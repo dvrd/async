@@ -538,6 +538,56 @@ recovery_reject_zero_rtt :: proc(m: ^Recovery) -> Recovery_Error {
 	return .None
 }
 
+// RFC 9002 section 7.7: "Senders MUST either use pacing or limit such bursts.
+// Senders SHOULD limit bursts to the initial congestion window". The pacer is
+// a token bucket that holds the initial window and refills at N = 5/4 times
+// the congestion window per smoothed RTT, the rate section 7.7 suggests. A
+// sender that has been idle starts with a full bucket, one initial window.
+@(private)
+pacer_refill :: proc(m: ^Recovery, now: i64) {
+	if m.pacer_at < 0 || now < m.pacer_at {
+		m.pacer_at = max(m.pacer_at, now)
+		return
+	}
+	capacity := initial_window(m.max_datagram_size)
+	elapsed := now - m.pacer_at
+	srtt := max(m.smoothed_rtt, 1)
+	cwnd := i64(max(m.congestion_window, 1))
+	// From 4/5 of an RTT on the refill is at least one window, so the bucket
+	// is full whatever the arithmetic would say.
+	if elapsed >= srtt || elapsed > max(i64) / (5 * cwnd) {
+		m.pacer_tokens = capacity
+		m.pacer_at = now
+		return
+	}
+	add := elapsed * 5 * cwnd / (4 * srtt)
+	if add <= 0 {
+		// Keep the elapsed time: a slow rate still adds up.
+		return
+	}
+	m.pacer_tokens = int(min(i64(m.pacer_tokens) + add, i64(capacity)))
+	m.pacer_at = now
+}
+
+// When a packet the pacer held back may go: once a full datagram's worth of
+// tokens has come in. Not armed while nothing waits for the pacer.
+recovery_pacing_timer :: proc(m: ^Recovery) -> (at: i64, armed: bool) {
+	if m == nil || !m.initialized || m.closed || !m.pacer_blocked || m.pacer_at < 0 {
+		return 0, false
+	}
+	need := i64(m.max_datagram_size - m.pacer_tokens)
+	if need <= 0 {
+		return m.pacer_at, true
+	}
+	srtt := max(m.smoothed_rtt, 1)
+	cwnd := i64(max(m.congestion_window, 1))
+	wait := srtt
+	if need <= max(i64) / 4 / srtt {
+		wait = min((need * 4 * srtt + 5 * cwnd - 1) / (5 * cwnd), srtt)
+	}
+	return recovery_saturating_add(m.pacer_at, max(wait, 1)), true
+}
+
 // The idle floor uses the current RTT-based PTO, independently of loss backoff.
 recovery_base_pto :: proc(m: ^Recovery, space: Space = .Application) -> i64 {
 	if m == nil || !m.initialized {

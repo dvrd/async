@@ -699,3 +699,59 @@ rtt_sample_from_the_future_is_ignored :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.smoothed_rtt, i64(40))
 	testing.expect_value(t, m.min_rtt, i64(40))
 }
+
+// RFC 9002 section 7.7: the pacer refills at N = 5/4 times the congestion
+// window per smoothed RTT and holds at most the initial window.
+@(test)
+pacer_refills_at_five_quarters_of_the_window_per_rtt :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	testing.expect_value(t, m.pacer_tokens, 12000) // a fresh sender has one initial window
+	pacer_refill(m, 300)
+	testing.expect(t, m.pacer_at == 300 && m.pacer_tokens == 12000)
+	m.smoothed_rtt = 100
+	m.pacer_tokens = 0
+	pacer_refill(m, 310)
+	testing.expect_value(t, m.pacer_tokens, 10 * 5 * 12000 / 400)
+	testing.expect_value(t, m.pacer_at, i64(310))
+	pacer_refill(m, 310)
+	testing.expect_value(t, m.pacer_tokens, 1500)
+	pacer_refill(m, 300) // time never runs back
+	testing.expect(t, m.pacer_tokens == 1500 && m.pacer_at == 310)
+	pacer_refill(m, 410)
+	testing.expect_value(t, m.pacer_tokens, 12000) // an RTT refills it
+	// A large window refills fast, but the bucket stays one initial window.
+	m.congestion_window = 120000
+	m.pacer_tokens = 0
+	pacer_refill(m, 460)
+	testing.expect_value(t, m.pacer_tokens, 12000)
+	// A slow rate is not lost to rounding: the time keeps adding up.
+	m.congestion_window = 2400
+	m.smoothed_rtt = 100000
+	m.pacer_tokens = 0
+	m.pacer_at = 0
+	pacer_refill(m, 1)
+	testing.expect(t, m.pacer_tokens == 0 && m.pacer_at == 0)
+	pacer_refill(m, 40)
+	testing.expect(t, m.pacer_tokens == 1 && m.pacer_at == 40)
+
+	// The timer is armed only while a packet waits, for one datagram's tokens.
+	m.congestion_window = 12000
+	m.smoothed_rtt = 100
+	m.pacer_tokens = 0
+	m.pacer_at = 1000
+	_, armed := recovery_pacing_timer(m)
+	testing.expect(t, !armed)
+	m.pacer_blocked = true
+	at: i64
+	at, armed = recovery_pacing_timer(m)
+	// 1200 * 4 * 100 / (5 * 12000) = 8 ms.
+	testing.expect(t, armed && at == 1008)
+	m.pacer_tokens = 1200
+	at, armed = recovery_pacing_timer(m)
+	testing.expect(t, armed && at == 1000)
+	m.closed = true
+	_, armed = recovery_pacing_timer(m)
+	testing.expect(t, !armed)
+}
