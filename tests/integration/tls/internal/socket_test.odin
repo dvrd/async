@@ -803,3 +803,39 @@ dials_open_close_on_exec_sockets :: proc(t: ^testing.T) {
 		socket_test_join(&server)
 	}
 }
+
+// A second close does nothing. After a failed handshake the first close
+// closes the descriptor and zeroes fd; a second one that went on would close
+// descriptor 0, the process's stdin, which here is a pipe the test watches.
+@(test)
+socket_close_twice_closes_one_descriptor :: proc(t: ^testing.T) {
+	fds: [2]posix.FD
+	if !testing.expect(t, posix.pipe(&fds) == .OK) {
+		return
+	}
+	saved := posix.dup(0)
+	assert(posix.dup2(fds[0], 0) == 0)
+	defer {
+		if saved >= 0 {
+			posix.dup2(saved, 0)
+			posix.close(saved)
+		} else {
+			posix.close(0)
+		}
+		posix.close(fds[0])
+		posix.close(fds[1])
+	}
+
+	created, create_error := net.create_socket(.IP4, .TCP)
+	if !testing.expect_value(t, create_error, nil) {
+		return
+	}
+	socket: Socket
+	socket.fd = created.(net.TCP_Socket)
+	// What a failed handshake leaves: an error that is not the close.
+	socket_set_error(&socket, Protocol_Error.Handshake_Failure)
+	close(&socket)
+	close(&socket)
+	testing.expect_value(t, socket_error(&socket), Error(Protocol_Error.Handshake_Failure))
+	testing.expect(t, posix.fcntl(0, .GETFD) != -1)
+}

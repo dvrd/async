@@ -86,6 +86,7 @@ socket_engine_handshake :: proc(
 	state.rx_closed = false
 	state.conn = nil
 	sync.atomic_store(&state.closing, false)
+	sync.atomic_store(&state.closed, false)
 	sync.atomic_store(&state.key_update_owed, false)
 	sync.atomic_store(&state.rx_dead, false)
 	sync.atomic_store(&state.tx_dead, false)

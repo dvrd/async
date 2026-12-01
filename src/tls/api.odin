@@ -376,6 +376,8 @@ Socket_State :: struct {
 
 	rx_closed:  bool,
 	handshaked: bool,
+	// Set by the first socket_close; every later one returns at once.
+	closed:     bool,
 	// Set by close before it shuts the connection down: what a blocked
 	// send or recv then fails with is the close, not an error.
 	closing:    bool,
@@ -413,6 +415,11 @@ close :: proc{socket_close, conn_close}
 // Warning: Once a Socket is successfully initialized, close MUST be
 // called to free resources and sanitize secrets.
 socket_close :: proc(socket: ^Socket, max_close_wait := 100 * time.Millisecond) {
+	// Only the first close closes the descriptor: a later one finds fd
+	// zeroed, and net.close on it would close the process's stdin.
+	if sync.atomic_exchange(&socket._state.closed, true) {
+		return
+	}
 	orig_err := socket_error(socket)
 	switch orig_err {
 	case nil:
