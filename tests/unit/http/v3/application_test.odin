@@ -2721,3 +2721,16 @@ h3_request_stream_ending_without_headers_is_incomplete :: proc(t: ^testing.T) {
 		bench_close(b, slot)
 	}
 }
+
+// A HEADERS frame with no payload holds no field section prefix: the request
+// stream cannot be decoded and the connection closes with
+// QPACK_DECOMPRESSION_FAILED (RFC 9204 section 2.2; RFC 9114 section 7.1 would
+// name it H3_FRAME_ERROR, also a connection error).
+@(test)
+h3_request_with_an_empty_headers_frame_closes_the_connection :: proc(t: ^testing.T) {
+	b := bench_open()
+	slot := bench_feed(b, 0, []u8{0x01, 0x00}, 2)
+	testing.expect(t, b.s.dead && !slot.dispatched)
+	testing.expectf(t, strings.contains(b.s.reason, "Qpack_Decompression_Failed"), "closed for %q", b.s.reason)
+	bench_close(b, slot)
+}
