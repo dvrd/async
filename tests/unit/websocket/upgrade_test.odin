@@ -403,3 +403,24 @@ upgrade_header_builders_round_trip :: proc(t: ^testing.T) {
 	_, error = upgrade_request_headers(key, "not an origin", nil, false, storage[:], fields[:])
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Origin)
 }
+
+// Over HTTP/2 and HTTP/3 (extended CONNECT) any 2xx accepts the websocket
+// (RFC 9110 section 9.3.6: a 2xx switches to tunnel mode; RFC 8441 section 5
+// shows 200); a 101 belongs to HTTP/1.1 and any other status refuses it.
+// Over HTTP/1.1 only 101 accepts.
+@(test)
+upgrade_response_headers_validate_takes_any_2xx_for_extended_connect :: proc(t: ^testing.T) {
+	key: [16]u8
+	for status in ([]int{200, 201, 204, 299}) {
+		_, error := upgrade_response_headers_validate(status, nil, key, nil, true)
+		testing.expectf(t, error == .None, "%d: %v", status, error)
+	}
+	for status in ([]int{101, 199, 300, 301, 404, 500}) {
+		_, error := upgrade_response_headers_validate(status, nil, key, nil, true)
+		testing.expectf(t, error == .Invalid_Status, "%d: %v", status, error)
+	}
+	for status in ([]int{200, 201}) {
+		_, error := upgrade_response_headers_validate(status, nil, key, nil, false)
+		testing.expectf(t, error == .Invalid_Status, "HTTP/1.1 %d: %v", status, error)
+	}
+}
