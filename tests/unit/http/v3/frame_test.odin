@@ -349,6 +349,43 @@ extended_connect_settings_and_explicit_directional_codec :: proc(t: ^testing.T) 
 	ordinary := [2]Field{{":method", "CONNECT", false}, {":authority", "example.invalid:443", false}}
 	testing.expect_value(t, test_error(section_check(ordinary[:], .Request)), nil)
 
+	// An extended CONNECT carries :scheme, :path and :authority, a path that
+	// starts with "/", and one :protocol (RFC 9220 section 3, RFC 8441
+	// section 4); each lack is a malformed request.
+	fields[1].value = "websocket"
+
+	for missing in 2 ..< 5 {
+		short: [4]Field
+		at := 0
+
+		for field, i in fields {
+			if i != missing {
+				short[at] = field
+				at += 1
+			}
+		}
+
+		error, scope := section_check(short[:], .Request, true)
+		testing.expectf(t, error == Error_Code.H3_Message_Error && scope == .Stream, "without %s", fields[missing].name)
+	}
+
+	for path in ([]string{"socket", "", "*"}) {
+		fields[4].value = path
+		testing.expectf(t, test_error(section_check(fields[:], .Request, true)) == Error_Code.H3_Message_Error, "%q", path)
+	}
+
+	fields[4].value = "/socket"
+	twice := [6]Field{fields[0], fields[1], fields[2], fields[3], fields[4], {":protocol", "websocket", false}}
+	testing.expect_value(t, test_error(section_check(twice[:], .Request, true)), Error_Code.H3_Message_Error)
+
+	for method in ([]string{"GET", "POST", "connect"}) {
+		fields[0].value = method
+		testing.expectf(t, test_error(section_check(fields[:], .Request, true)) == Error_Code.H3_Message_Error, "%q", method)
+	}
+
+	fields[0].value = "CONNECT"
+	testing.expect_value(t, test_error(section_check(fields[:], .Request, true)), nil)
+
 	for value in 0 ..< 3 {
 		settings := [1]Setting{{SETTING_ENABLE_CONNECT_PROTOCOL, u64(value)}}
 		_, e, _ := settings_apply(settings[:])

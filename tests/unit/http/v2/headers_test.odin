@@ -65,6 +65,37 @@ h2_headers_requests :: proc(t: ^testing.T) {
 	_, e = headers_validate(extended[:], .Request); testing.expect_value(t, e, Error_Code.Protocol_Error)
 	options := DEFAULT_HEADER_OPTIONS; options.extended_connect_enabled = true
 	_, e = headers_validate(extended[:], .Request, options); testing.expect_value(t, e, nil)
+
+	// An extended CONNECT carries :scheme, :path and :authority, a path that
+	// starts with "/", and one :protocol (RFC 8441 section 4); each lack is a
+	// malformed request.
+	for missing in 1 ..< 4 {
+		short: [4]hpack.Field
+		at := 0
+
+		for field, i in extended {
+			if i != missing {
+				short[at] = field; at += 1
+			}
+		}
+
+		_, error := headers_validate(short[:], .Request, options)
+		testing.expectf(t, error == Error_Code.Protocol_Error, "without %s", extended[missing].name)
+	}
+
+	for path in ([3]string{"chat", "", "*"}) {
+		extended[3].value = path; _, error := headers_validate(extended[:], .Request, options)
+		testing.expectf(t, error == Error_Code.Protocol_Error, "%q", path)
+	}
+
+	extended[3].value = "/chat"
+	twice := [6]hpack.Field{extended[0], extended[1], extended[2], extended[3], extended[4], {":protocol", "websocket", false}}
+	_, e = headers_validate(twice[:], .Request, options); testing.expect_value(t, e, Error_Code.Protocol_Error)
+
+	for method in ([3]string{"GET", "POST", "connect"}) {
+		extended[0].value = method; _, error := headers_validate(extended[:], .Request, options)
+		testing.expectf(t, error == Error_Code.Protocol_Error, "%q", method)
+	}
 }
 
 @(test)
