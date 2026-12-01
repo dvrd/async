@@ -354,3 +354,63 @@ h3_exchange_finish_owns_its_trailer_values :: proc(t: ^testing.T) {
 		delete(x._trailer_names, x._allocator)
 	})
 }
+
+@(private = "file")
+H3_Open_Probe :: struct {
+	r:       ^Runtime,
+	task:    Task,
+	pool:    ^H3_Pool,
+	opened:  Error,
+	failure: Error,
+	freed:   bool,
+	done:    sync.Sema,
+}
+
+// h3_tunnel_open whose name resolution cannot begin (a host longer than a DNS
+// name, under a short TLS server name) frees the tunnel but keeps why:
+// h3_tunnel_failure returns it, as after every other failed open.
+@(test)
+h3_tunnel_open_keeps_a_resolve_failure :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 2, io_capacity = 2}) == nil)
+	testing.expect(t, start(&r) == nil)
+	pool := new(H3_Pool)
+	defer free(pool)
+	testing.expect(t, h3_pool_init(pool, {}) == nil)
+	p := new(H3_Open_Probe)
+	defer free(p)
+	p.r, p.pool = &r, pool
+	p.task = {
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^H3_Open_Probe)data
+			host: [DIAL_HOST_MAX + 1]u8
+			for &c in host {
+				c = 'a'
+			}
+			dial := Dial_Config {
+				host     = string(host[:]),
+				port     = 443,
+				deadline = deadline_after(p.r, 30 * time.Second),
+				tls      = Dial_TLS{server_name = "example.invalid"},
+			}
+			tunnel := new(H3_Client_Tunnel)
+			defer free(tunnel)
+			p.opened = h3_tunnel_open(p.pool, tunnel, &p.task, "example.invalid", "/chat", "websocket", nil, dial)
+			p.freed = tunnel._self == nil
+			p.failure = h3_tunnel_failure(tunnel)
+			return .Done
+		},
+		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Open_Probe)data).done)},
+	}
+	testing.expect(t, spawn(&r, &p.task) == nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 60 * time.Second), "the task finished")
+	testing.expect_value(t, p.opened, General_Error.Invalid_Config)
+	testing.expect(t, p.freed, "the failed open freed the tunnel")
+	testing.expect_value(t, p.failure, General_Error.Invalid_Config)
+	testing.expect_value(t, h3_pool_destroy(pool), nil)
+	testing.expect(t, wait_idle(&r) == nil)
+	shutdown(&r)
+	testing.expect(t, join(&r) == nil)
+	testing.expect(t, destroy(&r) == nil)
+}

@@ -878,7 +878,10 @@ h3_tunnel_open :: proc(
 		} else if e != .Capacity {
 			sync.unlock(&p._mutex)
 			h3_tunnel_free(t)
-			return h3_client_error(e)
+			// t holds nothing, but h3_tunnel_failure still says why.
+			t._error = h3_client_error(e)
+			t._failure.client = e
+			return t._error
 		}
 	}
 	sync.unlock(&p._mutex)
@@ -888,6 +891,7 @@ h3_tunnel_open :: proc(
 
 	if error := resolve_begin(&t._resolve, task, dial); error != nil {
 		h3_tunnel_free(t)
+		t._error = error
 		return error
 	}
 	t._resolving = true
