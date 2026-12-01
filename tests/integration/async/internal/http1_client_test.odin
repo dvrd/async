@@ -447,6 +447,19 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "101 unasked", response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n", error = protocol_failed(), failure = .Invalid_Status},
 		{name = "coding not offered", response = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx", status = 200, length = 1, body = "x", reusable = true},
 		{name = "upgrade", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\nframes", status = 101, length = 0, prefetch = "frames"},
+		// A 204 or 304 ends at its head whatever framing it names (RFC 9112
+		// section 6.3 items 1 and 2): what follows is not its body, and bytes
+		// the server had no right to send end reuse.
+		{name = "204 with length and bytes", response = "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\nhello", status = 204, length = 0, prefetch = "hello"},
+		{name = "204 chunked with bytes", response = "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", status = 204, length = 0, prefetch = "0\r\n\r\n"},
+		{name = "304 with length and bytes", response = "HTTP/1.1 304 Not Modified\r\nContent-Length: 3\r\n\r\nabc", status = 304, length = 0, prefetch = "abc"},
+		// A 1xx has no body either: the field is ignored and the final
+		// response follows its head.
+		{name = "1xx with length", response = "HTTP/1.1 103 Early Hints\r\nContent-Length: 4\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
+		{name = "1xx chunked", response = "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
+		// Trailers end a chunked body (RFC 9112 section 7.1.2); the client
+		// reads them off the wire, so the connection is clean for reuse.
+		{name = "chunked trailers", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-T, X-U\r\n\r\n3\r\nabc\r\n0\r\nX-T: 1\r\nX-U: two\r\n\r\n", status = 200, length = -1, body = "abc", reusable = true},
 	}
 	for test in cases {
 		c := new(Client, runtime.heap_allocator())
