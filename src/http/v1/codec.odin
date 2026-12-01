@@ -123,7 +123,7 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 		head.header_count += 1
 		at += n + 2
 
-		if strings.equal_fold(h.name, "Content-Length") {
+		if http.ascii_equal_fold(h.name, "Content-Length") {
 			if has_length {
 				return .Conflicting_Framing
 			}
@@ -149,14 +149,14 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 			head.content_length, head.framing = v, .Length
 		}
 
-		if strings.equal_fold(h.name, "Transfer-Encoding") {
+		if http.ascii_equal_fold(h.name, "Transfer-Encoding") {
 			if has_transfer {
 				return .Conflicting_Framing
 			}
 
 			has_transfer = true
 
-			if !strings.equal_fold(h.value, "chunked") {
+			if !http.ascii_equal_fold(h.value, "chunked") {
 				return .Unsupported_Transfer_Encoding
 			}
 
@@ -207,8 +207,8 @@ request_validate_profile :: proc(request: http.Request, upgrade: bool) -> http.E
 			return .Invalid_Header
 		}
 
-		if upgrade && strings.equal_fold(h.name, "Upgrade") {
-			if strings.trim_space(h.value) == "" {
+		if upgrade && http.ascii_equal_fold(h.name, "Upgrade") {
+			if http.trim_ows(h.value) == "" {
 				return .Invalid_Header
 			}
 			upgrades += 1
@@ -217,7 +217,7 @@ request_validate_profile :: proc(request: http.Request, upgrade: bool) -> http.E
 		}
 
 		for previous in request.headers[:i] {
-			if strings.equal_fold(previous.name, h.name) {
+			if http.ascii_equal_fold(previous.name, h.name) {
 				return .Invalid_Header
 			}
 		}
@@ -546,7 +546,7 @@ reserved_header :: proc(s: string) -> bool {
 			"Trailer",
 			"TE",
 		}) {
-		if strings.equal_fold(s, name) {
+		if http.ascii_equal_fold(s, name) {
 			return true
 		}
 	}
@@ -730,7 +730,7 @@ request_head_decode_framed :: proc(
 		rest := ""
 
 		for scheme in ([?]string{"http://", "https://"}) {
-			if len(target) > len(scheme) && strings.equal_fold(target[:len(scheme)], scheme) {
+			if len(target) > len(scheme) && http.ascii_equal_fold(target[:len(scheme)], scheme) {
 				rest = target[len(scheme):]
 			}
 		}
@@ -811,7 +811,7 @@ request_fields_decode_framed :: proc(
 		}
 
 		// The authority of an absolute-form target replaces Host.
-		if request.authority == "" && strings.equal_fold(name, "Host") {
+		if request.authority == "" && http.ascii_equal_fold(name, "Host") {
 			request.authority = value
 		}
 
@@ -824,7 +824,7 @@ request_fields_decode_framed :: proc(
 		header_storage[count] = {name, value}
 		count += 1
 
-		if strings.equal_fold(name, "Content-Length") {
+		if http.ascii_equal_fold(name, "Content-Length") {
 			if request.has_content_length || value == "" {
 				return status
 			}
@@ -839,7 +839,7 @@ request_fields_decode_framed :: proc(
 			request.has_content_length = true
 		}
 
-		if strings.equal_fold(name, "Transfer-Encoding") {
+		if http.ascii_equal_fold(name, "Transfer-Encoding") {
 			if has_transfer_encoding {
 				return status
 			}
@@ -860,8 +860,8 @@ request_fields_decode_framed :: proc(
 
 		// RFC 9110 section 10.1.1: 100-continue is the only defined expectation,
 		// and one arriving in an HTTP/1.0 request is ignored.
-		if strings.equal_fold(name, "Expect") && value != "" && !legacy {
-			if strings.equal_fold(value, "100-continue") {
+		if http.ascii_equal_fold(name, "Expect") && value != "" && !legacy {
+			if http.ascii_equal_fold(value, "100-continue") {
 				request.expect_continue = true
 			} else {
 				has_expect = true
@@ -911,7 +911,7 @@ request_transfer_codings :: proc(value: string) -> (final_chunked, only_chunked:
 			continue
 		}
 
-		if strings.equal_fold(last, "chunked") {
+		if http.ascii_equal_fold(last, "chunked") {
 			return false, false
 		}
 
@@ -919,7 +919,7 @@ request_transfer_codings :: proc(value: string) -> (final_chunked, only_chunked:
 		codings += 1
 	}
 
-	final_chunked = strings.equal_fold(last, "chunked")
+	final_chunked = http.ascii_equal_fold(last, "chunked")
 
 	return final_chunked, final_chunked && codings == 1
 }
@@ -927,7 +927,7 @@ request_transfer_codings :: proc(value: string) -> (final_chunked, only_chunked:
 // RFC 9112 section 3.2 requires exactly one Host field. Apply the same bounded
 // ASCII DNS/IPv6 authority profile as outbound URLs; userinfo is never a host.
 request_host_accept :: proc(name, value: string, present: ^bool) -> bool {
-	if !strings.equal_fold(name, "Host") {
+	if !http.ascii_equal_fold(name, "Host") {
 		return true
 	}
 
@@ -1019,7 +1019,7 @@ response_head_encode :: proc(
 		named := false
 
 		for header in head.headers {
-			named = named || strings.equal_fold(header.name, "Upgrade")
+			named = named || http.ascii_equal_fold(header.name, "Upgrade")
 		}
 
 		if !named {

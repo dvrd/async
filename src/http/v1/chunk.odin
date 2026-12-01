@@ -1,7 +1,6 @@
 package v1
 
 import http "shared:async/http"
-import "core:strings"
 import "core:strconv"
 import "core:bytes"
 
@@ -151,7 +150,7 @@ forbidden_trailer :: proc(name: string) -> bool {
 			"Cookie",
 			"Set-Cookie",
 		}) {
-		if strings.equal_fold(forbidden, name) {
+		if http.ascii_equal_fold(forbidden, name) {
 			return true
 		}
 	}

@@ -78,3 +78,42 @@ ascii_target_refuses_fragment_backslash_and_controls :: proc(t: ^testing.T) {
 	testing.expect(t, !is_target_forbidden('?'))
 	testing.expect(t, !is_target_forbidden('/'))
 }
+
+// Wire tokens compare under ASCII case folding only. Unicode simple folding
+// maps U+212A KELVIN SIGN to 'k' and U+017F LATIN SMALL LETTER LONG S to 's',
+// which would let "chunKed" or "cloſe" pass as a token an
+// ASCII-only peer does not recognise.
+@(test)
+ascii_equal_fold_folds_ascii_letters_only :: proc(t: ^testing.T) {
+	testing.expect(t, ascii_equal_fold("chunked", "CHUNKED"))
+	testing.expect(t, ascii_equal_fold("Keep-Alive", "keep-alive"))
+	testing.expect(t, ascii_equal_fold("", ""))
+	testing.expect(t, !ascii_equal_fold("chunKed", "chunked"))
+	testing.expect(t, !ascii_equal_fold("cloſe", "close"))
+	testing.expect(t, !ascii_equal_fold("chunked", "chunke"))
+	// '@' + 32 is '`' and '[' + 32 is '{': only A-Z fold.
+	testing.expect(t, !ascii_equal_fold("@", "`"))
+	testing.expect(t, !ascii_equal_fold("[", "{"))
+	for c in 0 ..< 256 {
+		for d in 0 ..< 256 {
+			x, y := u8(c), u8(d)
+			lx := x + 32 if x >= 'A' && x <= 'Z' else x
+			ly := y + 32 if y >= 'A' && y <= 'Z' else y
+			a := string([]u8{x})
+			b := string([]u8{y})
+			testing.expectf(t, ascii_equal_fold(a, b) == (lx == ly), "%d %d", c, d)
+		}
+	}
+}
+
+// OWS is SP and HTAB (RFC 9110 section 5.6.3); U+00A0 and U+0085 are
+// obs-text bytes in a field value, not whitespace.
+@(test)
+trim_ows_removes_sp_and_htab_only :: proc(t: ^testing.T) {
+	testing.expect_value(t, trim_ows(" \tclose\t "), "close")
+	testing.expect_value(t, trim_ows("a b"), "a b")
+	testing.expect_value(t, trim_ows(" \t "), "")
+	testing.expect_value(t, trim_ows("close "), "close ")
+	testing.expect_value(t, trim_ows("\u0085close"), "\u0085close")
+	testing.expect_value(t, trim_ows("\vclose\f"), "\vclose\f")
+}

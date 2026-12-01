@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### Wire tokens compare under ASCII case folding only
+
+Field names, transfer codings, `Connection`, `Upgrade`, `Expect`, `TE` and content-coding tokens, and URL schemes were compared with `strings.equal_fold`, which folds Unicode: `Transfer-Encoding: chunKed` (U+212A KELVIN SIGN) framed a request as chunked, while a front proxy that compares ASCII-only sees an unknown coding, so the two disagreed on where the body ends (request smuggling, RFC 9112 section 6.3 item 4). Every such comparison in `http`, `http/v1`, `websocket` and the HTTP/1 and HTTP/2 servers now folds A-Z only (the new `http.ascii_equal_fold`), and the whitespace around list members is trimmed as OWS, SP and HTAB only (the new `http.trim_ows`), not as Unicode space: `chunked ` is not `chunked`. Such a request now gets 400 and a response such as `.Unsupported_Transfer_Encoding`. **Hosts check:** nothing; only tokens spelled with non-ASCII bytes change meaning.
+
 ### HTTP/3 takes the authority from Host when :authority is absent
 
 An HTTP/3 request may name its authority in a Host field instead of `:authority` (RFC 9114 section 4.3.1), and the server accepted such a request, but `request_authority` (and `H3_Request.authority`, the capsule's `Server_Request.authority`) was empty for it. It now carries the Host value, as HTTP/1.1's does; when both are present they must agree, as before, and `:authority` is the one given. **Hosts check:** a handler that routed by authority now routes such requests by their Host instead of treating them as having none.

@@ -1,7 +1,6 @@
 package http
 
 import "core:strconv"
-import "core:strings"
 
 // Maps request to the field section of an HTTP/2 or HTTP/3 request (RFC 9113
 // section 8.3.1, RFC 9114 section 4.3.1) without allocating. out receives the
@@ -120,11 +119,11 @@ request_fields :: proc(
 		if !header_name_valid(header.name) || !header_value_valid(value) {
 			return 0, .Invalid_Header
 		}
-		if strings.equal_fold(header.name, "host") || strings.equal_fold(header.name, "content-length") {
+		if ascii_equal_fold(header.name, "host") || ascii_equal_fold(header.name, "content-length") {
 			continue
 		}
 		if response_header_forbidden_h2_h3(header.name) &&
-		   !(strings.equal_fold(header.name, "te") && strings.equal_fold(value, "trailers")) {
+		   !(ascii_equal_fold(header.name, "te") && ascii_equal_fold(value, "trailers")) {
 			return 0, .Reserved_Header
 		}
 		if len(header.name) > len(scratch) - used {

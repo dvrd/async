@@ -43,6 +43,13 @@ request_transfer_coding_must_end_in_chunked :: proc(t: ^testing.T) {
 			{",", .Bad_Request, false},
 			{"chunked, chunked", .Bad_Request, false},
 			{"chunked, gzip, chunked", .Bad_Request, false},
+			// Codings compare under ASCII case folding only: U+212A KELVIN
+			// SIGN folds to 'k' in Unicode, and a front proxy that compares
+			// ASCII-only would frame this request differently.
+			{"chun\u212Aed", .Bad_Request, false},
+			{"gzip, chun\u212Aed", .Bad_Request, false},
+			// U+00A0 is not OWS: the value is not "chunked" after trimming.
+			{"chunked\u00A0", .Bad_Request, false},
 		}) {
 		wire := strings.concatenate(
 			{"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: ", sample.coding, "\r\n\r\n"},
@@ -215,6 +222,8 @@ response_framing_rejects_ambiguity_and_preserves_partial_input :: proc(t: ^testi
 			{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n", .Conflicting_Framing},
 			{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", .Conflicting_Framing},
 			{"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", .Unsupported_Transfer_Encoding},
+			// ASCII case folding only (U+212A KELVIN SIGN is not 'k').
+			{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chun\u212Aed\r\n\r\n", .Unsupported_Transfer_Encoding},
 			{"HTTP/1.1 200 OK\r\n folded\r\n\r\n", .Invalid_Header},
 			{"HTTP/1.1 200 OK\r\n", .Header_Incomplete},
 			// Content-Length is one decimal number: a list fails even when its

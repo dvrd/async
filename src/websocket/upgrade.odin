@@ -104,7 +104,7 @@ upgrade_request_validate :: proc(
 	for header in headers {
 		name, value := header.name, upgrade_trim_ows(header.value)
 		switch {
-		case strings.equal_fold(name, "host"):
+		case http.ascii_equal_fold(name, "host"):
 			if fields.host_seen {
 				return {}, .Duplicate_Host
 			}
@@ -112,19 +112,19 @@ upgrade_request_validate :: proc(
 			if !upgrade_host_valid(value) {
 				return {}, .Invalid_Host
 			}
-		case strings.equal_fold(name, "upgrade"):
+		case http.ascii_equal_fold(name, "upgrade"):
 			found, valid := upgrade_list_contains(value, "websocket", true)
 			if !valid {
 				return {}, .Malformed_Header
 			}
 			fields.upgrade_seen = fields.upgrade_seen || found
-		case strings.equal_fold(name, "connection"):
+		case http.ascii_equal_fold(name, "connection"):
 			found, valid := upgrade_list_contains(value, "upgrade", false)
 			if !valid {
 				return {}, .Malformed_Header
 			}
 			fields.connection_seen = fields.connection_seen || found
-		case strings.equal_fold(name, "sec-websocket-key"):
+		case http.ascii_equal_fold(name, "sec-websocket-key"):
 			if fields.key_seen {
 				return {}, .Duplicate_Key
 			}
@@ -178,7 +178,7 @@ extended_connect_validate :: proc(
 	if method != "CONNECT" {
 		return {}, .Invalid_Method
 	}
-	if !strings.equal_fold(protocol, "websocket") {
+	if !http.ascii_equal_fold(protocol, "websocket") {
 		return {}, .Invalid_Protocol
 	}
 	if authority == "" {
@@ -196,9 +196,9 @@ extended_connect_validate :: proc(
 	for header in headers {
 		name, value := header.name, upgrade_trim_ows(header.value)
 		switch {
-		case strings.equal_fold(name, "sec-websocket-key"),
-		     strings.equal_fold(name, "upgrade"),
-		     strings.equal_fold(name, "connection"):
+		case http.ascii_equal_fold(name, "sec-websocket-key"),
+		     http.ascii_equal_fold(name, "upgrade"),
+		     http.ascii_equal_fold(name, "connection"):
 			return {}, .Unexpected_Field
 		case:
 			if error := upgrade_request_common_field(&fields, name, value); error != .None {
@@ -368,8 +368,8 @@ upgrade_response_headers_validate :: proc(
 	for header in headers {
 		name, value := header.name, upgrade_trim_ows(header.value)
 		if extended &&
-		   !strings.equal_fold(name, "sec-websocket-protocol") &&
-		   !strings.equal_fold(name, "sec-websocket-extensions") {
+		   !http.ascii_equal_fold(name, "sec-websocket-protocol") &&
+		   !http.ascii_equal_fold(name, "sec-websocket-extensions") {
 			continue
 		}
 		if error := upgrade_response_field_validate(&fields, name, value); error != .None {
@@ -405,13 +405,13 @@ Upgrade_Request_Fields :: struct {
 @(private)
 upgrade_request_common_field :: proc(fields: ^Upgrade_Request_Fields, name, value: string) -> Upgrade_Error {
 	switch {
-	case strings.equal_fold(name, "sec-websocket-version"):
+	case http.ascii_equal_fold(name, "sec-websocket-version"):
 		if fields.version_seen {
 			return .Duplicate_Version
 		}
 		fields.version_seen = true
 		fields.version_13 = value == "13"
-	case strings.equal_fold(name, "origin"):
+	case http.ascii_equal_fold(name, "origin"):
 		if fields.request.has_origin {
 			return .Duplicate_Origin
 		}
@@ -419,7 +419,7 @@ upgrade_request_common_field :: proc(fields: ^Upgrade_Request_Fields, name, valu
 			return .Invalid_Origin
 		}
 		fields.request.origin, fields.request.has_origin = value, true
-	case strings.equal_fold(name, "sec-websocket-protocol"):
+	case http.ascii_equal_fold(name, "sec-websocket-protocol"):
 		count, error := subprotocols_parse_into(value, fields.offered, fields.offered_count)
 		if error != .None {
 			return error
@@ -750,21 +750,21 @@ upgrade_response_field_validate :: proc(
 	name, value: string,
 ) -> Upgrade_Error {
 	switch {
-	case strings.equal_fold(name, "upgrade"):
+	case http.ascii_equal_fold(name, "upgrade"):
 		found, valid := upgrade_list_contains(value, "websocket", true)
 		if !valid {
 			return .Malformed_Header
 		}
 
 		fields.upgrade_seen = fields.upgrade_seen || found
-	case strings.equal_fold(name, "connection"):
+	case http.ascii_equal_fold(name, "connection"):
 		found, valid := upgrade_list_contains(value, "upgrade", false)
 		if !valid {
 			return .Malformed_Header
 		}
 
 		fields.connection_seen = fields.connection_seen || found
-	case strings.equal_fold(name, "sec-websocket-accept"):
+	case http.ascii_equal_fold(name, "sec-websocket-accept"):
 		if fields.accept_seen {
 			return .Duplicate_Accept
 		}
@@ -775,7 +775,7 @@ upgrade_response_field_validate :: proc(
 			return .Invalid_Accept
 		}
 
-	case strings.equal_fold(name, "sec-websocket-protocol"):
+	case http.ascii_equal_fold(name, "sec-websocket-protocol"):
 		if fields.protocol_seen {
 			return .Duplicate_Subprotocol
 		}
@@ -799,7 +799,7 @@ upgrade_response_field_validate :: proc(
 		}
 
 		fields.response.subprotocol = value
-	case strings.equal_fold(name, "sec-websocket-extensions"):
+	case http.ascii_equal_fold(name, "sec-websocket-extensions"):
 		return .Unsupported_Extensions
 	}
 
@@ -860,7 +860,7 @@ upgrade_list_contains :: proc(value, wanted: string, versions: bool) -> (found, 
 				}
 			}
 
-			if strings.equal_fold(token, wanted) {
+			if http.ascii_equal_fold(token, wanted) {
 				found = true
 			}
 		}

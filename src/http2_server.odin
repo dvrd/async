@@ -25,7 +25,6 @@ package async
 import "base:intrinsics"
 import "core:mem"
 import "core:strconv"
-import "core:strings"
 import "core:time"
 import budget "budget"
 import http "http"
@@ -2901,7 +2900,7 @@ h2_server_resources :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 @(private)
 h2_expects_continue :: proc(headers: []http.Header) -> bool {
 	for header in headers {
-		if header.name == "expect" && strings.equal_fold(header.value, "100-continue") {
+		if header.name == "expect" && http.ascii_equal_fold(header.value, "100-continue") {
 			return true
 		}
 	}

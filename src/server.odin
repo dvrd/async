@@ -28,7 +28,6 @@ package async
 
 import "core:mem"
 import "core:net"
-import "core:strings"
 import "core:sync"
 import "core:time"
 import "budget"
@@ -801,7 +800,7 @@ request_peer :: proc(r: ^Server_Request) -> Peer_Identity {
 // with "; " as RFC 9113 section 8.2.3 and RFC 9114 section 4.2.1 require.
 request_header :: proc(r: ^Server_Request, name: string) -> (string, bool) {
 	for header in server_request_headers(r) {
-		if strings.equal_fold(header.name, name) {
+		if http_api.ascii_equal_fold(header.name, name) {
 			return header.value, true
 		}
 	}

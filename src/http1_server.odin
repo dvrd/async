@@ -1762,15 +1762,15 @@ h1_request_upgrade :: proc(version: string, headers: []http.Header) -> string {
 	value := ""
 
 	for header in headers {
-		if strings.equal_fold(header.name, "Upgrade") {
-			value = strings.trim_space(header.value)
+		if http.ascii_equal_fold(header.name, "Upgrade") {
+			value = http.trim_ows(header.value)
 		}
-		if !strings.equal_fold(header.name, "Connection") {
+		if !http.ascii_equal_fold(header.name, "Connection") {
 			continue
 		}
 		remaining := header.value
 		for token in strings.split_iterator(&remaining, ",") {
-			listed = listed || strings.equal_fold(strings.trim_space(token), "upgrade")
+			listed = listed || http.ascii_equal_fold(http.trim_ows(token), "upgrade")
 		}
 	}
 
@@ -1786,20 +1786,20 @@ h1_request_wants_close :: proc(request: ^H1_Request) -> bool {
 	keep_alive := false
 
 	for header in request.headers {
-		if !strings.equal_fold(header.name, "Connection") {
+		if !http.ascii_equal_fold(header.name, "Connection") {
 			continue
 		}
-		remaining := strings.trim_space(header.value)
+		remaining := http.trim_ows(header.value)
 		if remaining == "" || strings.has_suffix(remaining, ",") {
 			return true
 		}
 
 		for token in strings.split_iterator(&remaining, ",") {
-			value := strings.trim_space(token)
-			if !http.header_name_valid(value) || strings.equal_fold(value, "close") {
+			value := http.trim_ows(token)
+			if !http.header_name_valid(value) || http.ascii_equal_fold(value, "close") {
 				return true
 			}
-			keep_alive = keep_alive || strings.equal_fold(value, "keep-alive")
+			keep_alive = keep_alive || http.ascii_equal_fold(value, "keep-alive")
 		}
 	}
 

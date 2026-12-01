@@ -42,7 +42,7 @@ accept_encoding_from_value :: proc(value: string) -> Accept_Encoding {
 accept_encoding_from_headers :: proc(headers: []Header) -> Accept_Encoding {
 	choice := accept_encoding_empty()
 	for header in headers {
-		if !strings.equal_fold(header.name, "Accept-Encoding") do continue
+		if !ascii_equal_fold(header.name, "Accept-Encoding") do continue
 		choice.present = true
 		if !accept_encoding_parse(&choice, header.value) do return accept_encoding_malformed()
 	}
@@ -72,11 +72,11 @@ accept_encoding_negotiate :: proc(
 content_encoding_parse :: proc(value: string) -> (coding: Content_Coding, ok: bool) {
 	name := strings.trim(value, " \t")
 	switch {
-	case strings.equal_fold(name, "identity"):
+	case ascii_equal_fold(name, "identity"):
 		return .Identity, true
-	case strings.equal_fold(name, "gzip"), strings.equal_fold(name, "x-gzip"):
+	case ascii_equal_fold(name, "gzip"), ascii_equal_fold(name, "x-gzip"):
 		return .Gzip, true
-	case strings.equal_fold(name, "br"):
+	case ascii_equal_fold(name, "br"):
 		return .Brotli, true
 	}
 	return .Identity, false
@@ -193,11 +193,11 @@ accept_encoding_record :: proc(choice: ^Accept_Encoding, name: string, q: int) {
 	switch {
 	case name == "*":
 		slot = &choice.star
-	case strings.equal_fold(name, "gzip"), strings.equal_fold(name, "x-gzip"):
+	case ascii_equal_fold(name, "gzip"), ascii_equal_fold(name, "x-gzip"):
 		slot = &choice.gzip
-	case strings.equal_fold(name, "br"):
+	case ascii_equal_fold(name, "br"):
 		slot = &choice.brotli
-	case strings.equal_fold(name, "identity"):
+	case ascii_equal_fold(name, "identity"):
 		slot = &choice.identity
 	case:
 		return

@@ -58,11 +58,11 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 		// An HTTP/1.0 message with Transfer-Encoding has faulty framing: the
 		// connection closes after it (RFC 9112 section 6.1). The field is
 		// checked itself, since HEAD and 304 carry it without chunked framing.
-		if strings.equal_fold(header.name, "Transfer-Encoding") && head.version != "HTTP/1.1" {
+		if http.ascii_equal_fold(header.name, "Transfer-Encoding") && head.version != "HTTP/1.1" {
 			close = true
 		}
 
-		if !strings.equal_fold(header.name, "Connection") {
+		if !http.ascii_equal_fold(header.name, "Connection") {
 			continue
 		}
 
@@ -86,11 +86,11 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 				return false, .Invalid_Header
 			}
 
-			if strings.equal_fold(token, "close") {
+			if http.ascii_equal_fold(token, "close") {
 				close = true
 			}
 
-			if strings.equal_fold(token, "keep-alive") {
+			if http.ascii_equal_fold(token, "keep-alive") {
 				keep_alive = true
 			}
 		}
@@ -200,7 +200,7 @@ response_field_fault :: proc(
 		return .Invalid_Value
 	}
 
-	if strings.equal_fold(field.name, "Content-Length") {
+	if http.ascii_equal_fold(field.name, "Content-Length") {
 		if (content_length < 0 && !representation) || len(field_value) == 0 {
 			return .Content_Length_Mismatch
 		}
@@ -221,16 +221,16 @@ response_field_fault :: proc(
 	}
 
 	for reserved in ([?]string{"Transfer-Encoding", "Connection", "Keep-Alive", "Proxy-Connection", "Trailer", "TE"}) {
-		if strings.equal_fold(field.name, reserved) {
+		if http.ascii_equal_fold(field.name, reserved) {
 			return .Reserved
 		}
 	}
 
-	if strings.equal_fold(field.name, "Upgrade") {
+	if http.ascii_equal_fold(field.name, "Upgrade") {
 		if profile != .Upgrade && status != 426 {
 			return .Upgrade_Outside_101
 		}
-		if strings.trim_space(field_value) == "" {
+		if http.trim_ows(field_value) == "" {
 			return .Upgrade_Empty
 		}
 	}
@@ -257,7 +257,7 @@ response_fields_fault :: proc(
 		}
 
 		// A representation length is stated once.
-		if representation && strings.equal_fold(field.name, "Content-Length") {
+		if representation && http.ascii_equal_fold(field.name, "Content-Length") {
 			if stated {
 				return index, .Content_Length_Mismatch
 			}
@@ -321,7 +321,7 @@ response_profile_encode :: proc(
 		named := false
 
 		for field in head.headers {
-			named = named || strings.equal_fold(field.name, "Upgrade")
+			named = named || http.ascii_equal_fold(field.name, "Upgrade")
 		}
 
 		if !named {
@@ -344,7 +344,7 @@ response_profile_encode :: proc(
 
 	if representation {
 		for field in head.headers {
-			if strings.equal_fold(field.name, "Content-Length") {
+			if http.ascii_equal_fold(field.name, "Content-Length") {
 				if stated {
 					return 0, .Reserved_Header
 				}
@@ -382,11 +382,11 @@ response_profile_encode :: proc(
 			return 0, .Reserved_Header
 		}
 
-		if !stated && strings.equal_fold(field.name, "Content-Length") {
+		if !stated && http.ascii_equal_fold(field.name, "Content-Length") {
 			continue
 		}
 
-		if strings.equal_fold(field.name, "Upgrade") {
+		if http.ascii_equal_fold(field.name, "Upgrade") {
 			upgrade_present = true
 		}
 
@@ -426,7 +426,7 @@ response_profile_encode :: proc(
 		written += copy(dst[written:], part)
 	}
 	for field in head.headers {
-		if !stated && strings.equal_fold(field.name, "Content-Length") {
+		if !stated && http.ascii_equal_fold(field.name, "Content-Length") {
 			continue
 		}
 

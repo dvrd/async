@@ -139,7 +139,7 @@ response_header_forbidden_h2_h3 :: proc(name: string) -> bool {
 	}
 
 	for forbidden in ([?]string{"connection", "proxy-connection", "keep-alive", "upgrade", "transfer-encoding", "te"}) {
-		if strings.equal_fold(name, forbidden) {
+		if ascii_equal_fold(name, forbidden) {
 			return true
 		}
 	}
@@ -227,7 +227,7 @@ byte_range :: proc(raw_value: string, size: i64) -> Byte_Range {
 	}
 	value := strings.trim(raw_value, " \t")
 	equal := strings.index_byte(value, '=')
-	if equal < 0 || !strings.equal_fold(value[:equal], "bytes") {
+	if equal < 0 || !ascii_equal_fold(value[:equal], "bytes") {
 		return {}
 	}
 	spec := value[equal + 1:]
@@ -359,8 +359,8 @@ response_head_validate :: proc(
 				"Trailer",
 				"TE",
 			}) {
-			if strings.equal_fold(header.name, name) {
-				if upgrade && name == "Upgrade" && strings.trim_space(header.value) != "" {
+			if ascii_equal_fold(header.name, name) {
+				if upgrade && name == "Upgrade" && trim_ows(header.value) != "" {
 					continue
 				}
 
@@ -560,9 +560,9 @@ url_parse :: proc(src: string) -> (url: URL, err: Error) {
 
 	url.scheme = src[:separator]
 
-	if strings.equal_fold(url.scheme, "https") || strings.equal_fold(url.scheme, "wss") {
+	if ascii_equal_fold(url.scheme, "https") || ascii_equal_fold(url.scheme, "wss") {
 		url.secure, url.port = true, 443
-	} else if strings.equal_fold(url.scheme, "http") || strings.equal_fold(url.scheme, "ws") {
+	} else if ascii_equal_fold(url.scheme, "http") || ascii_equal_fold(url.scheme, "ws") {
 		url.port = 80
 	} else {
 		return {}, .Invalid_URL
@@ -591,7 +591,7 @@ url_parse :: proc(src: string) -> (url: URL, err: Error) {
 // request: the unified, HTTP/1.1, HTTP/2 and HTTP/3 clients refuse it for a
 // request with .Invalid_URL.
 url_is_websocket :: proc(url: URL) -> bool {
-	return strings.equal_fold(url.scheme, "ws") || strings.equal_fold(url.scheme, "wss")
+	return ascii_equal_fold(url.scheme, "ws") || ascii_equal_fold(url.scheme, "wss")
 }
 
 // Exactly four dec-octets separated by dots (RFC 3986 IPv4address).

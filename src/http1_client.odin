@@ -21,7 +21,6 @@ package async
 
 import "budget"
 import "core:mem"
-import "core:strings"
 import "core:time"
 import "http"
 import v1 "http/v1"
@@ -974,7 +973,7 @@ h1_client_config :: proc(r: ^Runtime, config: H1_Exchange_Config) -> (H1_Exchang
 @(private)
 h1_request_profile :: proc(request: ^http.Request, close: bool) -> v1.Request_Profile {
 	for header in request.headers {
-		if strings.equal_fold(header.name, "Upgrade") {
+		if http.ascii_equal_fold(header.name, "Upgrade") {
 			return .Upgrade
 		}
 	}
@@ -1234,7 +1233,7 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 		// and HTTP/3 do. The field stays in the headers either way.
 		encodings := 0
 		for field in h.headers[:h.header_count] {
-			if !strings.equal_fold(field.name, "Content-Encoding") {
+			if !http.ascii_equal_fold(field.name, "Content-Encoding") {
 				continue
 			}
 			encodings += 1
