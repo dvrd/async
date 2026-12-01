@@ -1196,3 +1196,52 @@ one_rtt_key_update :: proc(t: ^testing.T) {
 	testing.expect_value(t, packet_keys_advance(&chacha), .None)
 	testing.expect(t, chacha.phase == 0 && chacha.update_pending && chacha.hp == a5_hp && !bytes.equal(chacha.secret[:], ku))
 }
+
+// RFC 9001 section 6.3: the next 1-RTT keys exist before any packet flips the
+// key phase, a forged flipped packet leaves them as they are (once generated
+// they are kept), and while an update is pending a flipped packet is still
+// refused, after an AEAD open, with the next keys untouched.
+@(test)
+one_rtt_next_keys_are_precomputed_and_retained :: proc(t: ^testing.T) {
+	traffic: [32]u8
+	for &b, i in traffic {
+		b = u8(i * 7)
+	}
+	read: Packet_Keys
+	defer packet_keys_clear(&read)
+	testing.expect_value(t, packet_keys_from_tls(&read, traffic, .Application), .None)
+	testing.expect(t, read.has_next)
+	want_secret, want_key: [32]u8
+	want_iv: [12]u8
+	testing.expect_value(t, packet_keys_next(&read, &want_secret, &want_key, &want_iv), .None)
+	testing.expect(t, read.next_secret == want_secret && read.next_key == want_key && read.next_iv == want_iv)
+
+	header := [?]u8{0x44, 0x01}
+	forged: [20]u8
+	forged[0] = 1
+	out: [4]u8
+	_, e := payload_open(out[:], header[:], forged[:], &read, 1)
+	testing.expect_value(t, e, .Authentication_Failed)
+	testing.expect(t, read.phase == 0 && !read.update_pending && read.has_next)
+	testing.expect(t, read.next_secret == want_secret && read.next_key == want_key && read.next_iv == want_iv)
+
+	// A genuine packet of the next phase installs the prepared keys and
+	// prepares the generation after them.
+	write := read
+	testing.expect_value(t, packet_keys_advance(&write), .None)
+	sealed: [20]u8
+	plain := [?]u8{1, 2, 3, 4}
+	n, se := payload_seal(sealed[:], header[:], plain[:], &write, 1)
+	testing.expect(t, se == .None && n == 20)
+	got, oe := payload_open(out[:], header[:], sealed[:], &read, 1)
+	testing.expect(t, oe == .None && got == 4 && out == plain)
+	testing.expect(t, read.phase == 1 && read.update_pending && read.secret == want_secret && read.has_next)
+	following := read.next_secret
+
+	// Pending: a packet back in phase 0 is refused and changes nothing.
+	header[0] = 0x40
+	_, e = payload_open(out[:], header[:], forged[:], &read, 1)
+	testing.expect_value(t, e, .Key_Update_Disabled)
+	testing.expect(t, out == [4]u8{})
+	testing.expect(t, read.phase == 1 && read.update_pending && read.has_next && read.next_secret == following)
+}
