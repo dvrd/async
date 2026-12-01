@@ -219,3 +219,81 @@ body_decoder_refuses_negative_limits :: proc(t: ^testing.T) {
 	testing.expect(t, !d._initialized)
 	testing.expect_value(t, CODING_DEFAULT_GZIP_LEVEL, 6)
 }
+
+// Decodes all of input in one final step into a fresh buffer.
+coding_decode_all :: proc(d: ^Body_Decoder, input: []u8, allocator: mem.Allocator) -> ([]u8, Coding_Decode_Result) {
+	output := make([]u8, 1 << 16, allocator)
+	consumed, produced := 0, 0
+	result: Coding_Decode_Result
+	for _ in 0 ..< 1 << 16 {
+		result = body_decoder_step(d, input[consumed:], output[produced:], true, compress_api.DECODE_MAX_WORK)
+		consumed += result.consumed
+		produced += result.produced
+		if result.err != .None || result.status == .Done {
+			break
+		}
+	}
+	return output[:produced], result
+}
+
+// A gzip body of several members decodes to their concatenation (RFC 1952
+// section 2.2, section 1.4: a compliant decompressor accepts any conforming
+// file); past BODY_DECODER_GZIP_MEMBERS it fails .Member_Limit, the limits
+// count all members, and a byte that starts no member is .Trailing_Data.
+@(test)
+body_decoder_gzip_takes_several_members :: proc(t: ^testing.T) {
+	allocator := runtime.heap_allocator()
+	FIRST :: "the first member of a gzip body, "
+	SECOND :: "and the second member of the same body."
+	a := coding_encode_smaller(.Gzip, transmute([]u8)string(FIRST + FIRST + FIRST), allocator)
+	b := coding_encode_smaller(.Gzip, transmute([]u8)string(SECOND + SECOND + SECOND), allocator)
+	defer delete(a, allocator)
+	defer delete(b, allocator)
+	testing.expect(t, a != nil && b != nil)
+	body := make([dynamic]u8, allocator)
+	defer delete(body)
+	append(&body, ..a)
+	append(&body, ..b)
+
+	d: Body_Decoder
+	testing.expect(t, body_decoder_init(&d, {coding = .Gzip}) == nil)
+	output, result := coding_decode_all(&d, body[:], allocator)
+	testing.expect(t, result.err == .None && result.status == .Done, "two members decode")
+	testing.expect_value(t, string(output), FIRST + FIRST + FIRST + SECOND + SECOND + SECOND)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	// The decoded limit counts both members.
+	testing.expect(t, body_decoder_init(&d, {coding = .Gzip, max_decoded_bytes = i64(len(FIRST) * 3 + 1)}) == nil)
+	output, result = coding_decode_all(&d, body[:], allocator)
+	testing.expect_value(t, result.err, Coding_Decode_Error.Decoded_Limit)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	// A byte after the last member that starts no member.
+	append(&body, 0x00)
+	testing.expect(t, body_decoder_init(&d, {coding = .Gzip}) == nil)
+	output, result = coding_decode_all(&d, body[:], allocator)
+	testing.expect_value(t, result.err, Coding_Decode_Error.Trailing_Data)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	// The member ceiling, with empty members.
+	empty := #load("../tests/testdata/compress/empty.gz")
+	many := make([dynamic]u8, allocator)
+	defer delete(many)
+	for _ in 0 ..< BODY_DECODER_GZIP_MEMBERS {
+		append(&many, ..empty)
+	}
+	testing.expect(t, body_decoder_init(&d, {coding = .Gzip}) == nil)
+	output, result = coding_decode_all(&d, many[:], allocator)
+	testing.expect(t, result.err == .None && result.status == .Done, "the ceiling's count of members decodes")
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+	append(&many, ..empty)
+	testing.expect(t, body_decoder_init(&d, {coding = .Gzip}) == nil)
+	output, result = coding_decode_all(&d, many[:], allocator)
+	testing.expect_value(t, result.err, Coding_Decode_Error.Member_Limit)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+}

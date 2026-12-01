@@ -10,6 +10,7 @@ Accept_TLS_Config	struct	struct
 Address_Policy	alias	tls_api.Address_Policy
 BODY_DECODER_BROTLI_WINDOW	const	1 << 22 - 16
 BODY_DECODER_DEFAULT_LIMIT	const	64 << 20
+BODY_DECODER_GZIP_MEMBERS	alias	compress_api.GZIP_DECODER_MEMBERS_MAX
 BUDGET_MAX_DEPTH	alias	budget.MAX_DEPTH
 Body_Decoder	struct	struct
 Body_Decoder_Config	struct	struct

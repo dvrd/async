@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### A gzip body may hold several members
+
+`Body_Decoder` (and so every client's response decoding and the server's request decoding) refused a gzip body after its first member with `.Member_Limit`, though RFC 1952 section 2.2 defines a gzip file as a series of members and `cat a.gz b.gz`, pigz and some streaming servers write several. It now takes up to `BODY_DECODER_GZIP_MEMBERS` (1024, `compress.GZIP_DECODER_MEMBERS_MAX`) and returns their concatenation. `max_encoded_bytes` and `max_decoded_bytes` count all members together, as before, and a byte after the last member that starts no member is still `.Trailing_Data`. `compress.GZIP_DECODER_DEFAULT_CONFIG` keeps `max_members = 1` for callers of the compress layer. **Hosts check:** nothing, unless a test expected a two-member body to fail.
+
 ### The HTTP/1.1 client reports no length for a body it decodes
 
 `H1_Response.content_length` (and so `Client_Response.content_length` over HTTP/1.1) was the response's Content-Length even when the exchange decodes the body (`coding` other than `.Identity`). That field counts the coded octets (RFC 9110 section 8.6), not the ones `h1_exchange_read` returns, while `H2_Response`, `H3_Response` and the `Client_Response` contract already said -1 for a decoded body. It is now -1 there too, over every protocol. **Hosts check:** a caller that sized a buffer or a progress bar from `content_length` of a decoded HTTP/1.1 response now sees -1 and reads to EOF; one that wants the wire length reads the Content-Length field from `headers`.

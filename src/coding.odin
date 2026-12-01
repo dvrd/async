@@ -296,6 +296,12 @@ body_encoder_destroy :: proc(e: ^Body_Encoder) {
 
 // The size limit a Body_Decoder_Config takes when it leaves one zero.
 BODY_DECODER_DEFAULT_LIMIT :: 64 << 20
+// The gzip members a Body_Decoder takes in one body (RFC 1952 section 2.2: a
+// gzip file is a series of members, as `cat a.gz b.gz` and pigz write). The
+// encoded and decoded limits count every member together and nothing is
+// allocated per member, so the count only bounds header parsing; a next
+// member past it fails with .Member_Limit.
+BODY_DECODER_GZIP_MEMBERS :: compress_api.GZIP_DECODER_MEMBERS_MAX
 // The brotli history a Body_Decoder keeps when Body_Decoder_Config leaves
 // brotli_window zero: enough for streams with a window of 22 bits, the brotli
 // encoder's default. A stream declaring a larger window fails with
@@ -378,6 +384,7 @@ body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Erro
 		}
 		gzip := compress_api.GZIP_DECODER_DEFAULT_CONFIG
 		gzip.max_encoded_bytes, gzip.max_decoded_bytes = max_encoded, max_decoded
+		gzip.max_members = BODY_DECODER_GZIP_MEMBERS
 		if failure := compress_api.inflate_gzip_decoder_init(decoder, gzip); failure != .None {
 			free(decoder, allocator)
 			return General_Error.Invalid_Config
