@@ -270,3 +270,58 @@ message_finish_drops_bad_utf8 :: proc(t: ^testing.T) {
 	testing.expect_value(t, count, 2)
 	testing.expect_value(t, string(text_out[:2]), "ok")
 }
+
+// Text must be well-formed UTF-8 (RFC 6455 §8.1, RFC 3629 §3): overlong
+// forms, surrogates and code points above U+10FFFF are refused, whole or split
+// across fragments; noncharacters are well-formed and pass.
+@(test)
+message_text_utf8_well_formed :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		name:  string,
+		bytes: []u8,
+		want:  Error,
+	} {
+		{"overlong NUL in two bytes", {0xc0, 0x80}, .Invalid_UTF8},
+		{"overlong NUL in three bytes", {0xe0, 0x80, 0x80}, .Invalid_UTF8},
+		{"overlong slash in four bytes", {0xf0, 0x80, 0x80, 0xaf}, .Invalid_UTF8},
+		{"high surrogate U+D800", {0xed, 0xa0, 0x80}, .Invalid_UTF8},
+		{"low surrogate U+DFFF", {0xed, 0xbf, 0xbf}, .Invalid_UTF8},
+		{"U+110000", {0xf4, 0x90, 0x80, 0x80}, .Invalid_UTF8},
+		{"lead byte F5", {0xf5, 0x80, 0x80, 0x80}, .Invalid_UTF8},
+		{"truncated sequence", {0xe2, 0x82}, .Invalid_UTF8},
+		{"noncharacter U+FFFF", {0xef, 0xbf, 0xbf}, nil},
+		{"noncharacter U+FDD0", {0xef, 0xb7, 0x90}, nil},
+		{"last code point U+10FFFF", {0xf4, 0x8f, 0xbf, 0xbf}, nil},
+		{"last before surrogates U+D7FF", {0xed, 0x9f, 0xbf}, nil},
+	}
+	for row in cases {
+		testing.expectf(t, message_validate(.Text, row.bytes, 16) == row.want, "%s: message_validate", row.name)
+
+		whole: Message_State
+		prepared, err := message_prepare(&whole, {fin = true, opcode = .Text, payload_length = u64(len(row.bytes))}, 16)
+		testing.expect_value(t, err, nil)
+		copy(prepared, row.bytes)
+		testing.expectf(t, message_finish(&whole, true) == row.want, "%s: one frame", row.name)
+		testing.expectf(t, whole.message_ready == (row.want == nil), "%s: one frame is ready only when valid", row.name)
+		message_release(&whole)
+
+		// The code point split after its first byte. Whether a bad first byte
+		// fails at once or at the end of the message is left open (D16).
+		split: Message_State
+		prepared, err = message_prepare(&split, {opcode = .Text, payload_length = 1}, 16)
+		testing.expect_value(t, err, nil)
+		copy(prepared, row.bytes[:1])
+		if early := message_finish(&split, false); early != nil {
+			testing.expectf(t, early == row.want, "%s: the first fragment fails only when invalid", row.name)
+			message_release(&split)
+			continue
+		}
+		rest := row.bytes[1:]
+		prepared, err = message_prepare(&split, {fin = true, opcode = .Continuation, payload_length = u64(len(rest))}, 16)
+		testing.expect_value(t, err, nil)
+		copy(prepared, rest)
+		testing.expectf(t, message_finish(&split, true) == row.want, "%s: split across fragments", row.name)
+		testing.expectf(t, split.message_ready == (row.want == nil), "%s: split is ready only when valid", row.name)
+		message_release(&split)
+	}
+}
