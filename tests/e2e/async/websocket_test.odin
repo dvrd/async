@@ -581,7 +581,7 @@ ws_h1_facade_client_against_facade_server :: proc(t: ^testing.T) {
 
 // One upgrade request and a masked text frame in one send; returns the
 // response head and what followed it.
-wse_raw_upgrade :: proc(port: int, version: string, frame_text: string) -> (head: string, rest: []u8, ok: bool) {
+wse_raw_upgrade :: proc(port: int, version: string, frame_text: string, extra := "") -> (head: string, rest: []u8, ok: bool) {
 	socket, error := net.dial_tcp({net.IP4_Loopback, port})
 	if error != nil {
 		return
@@ -590,9 +590,10 @@ wse_raw_upgrade :: proc(port: int, version: string, frame_text: string) -> (head
 	_ = net.set_option(socket, .Receive_Timeout, 5 * time.Second)
 	request := fmt.tprintf(
 		"GET /echo HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
-		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: %s\r\n\r\n",
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: %s\r\n%s",
 		port,
 		version,
+		extra if extra != "" else "\r\n",
 	)
 	segment: [512]u8
 	n := copy(segment[:], request)
@@ -613,8 +614,10 @@ wse_raw_upgrade :: proc(port: int, version: string, frame_text: string) -> (head
 		}
 		used += got
 		if split := bytes.index(wire[:used], {'\r', '\n', '\r', '\n'}); split >= 0 {
-			// The 101 is followed by an echo of two header bytes and the text.
-			if version != "13" || used >= split + 4 + 2 + len(frame_text) {
+			// The 101 is followed by an echo of two header bytes and the text;
+			// a refusal (another version, a request with a body) by nothing
+			// read here.
+			if version != "13" || extra != "" || used >= split + 4 + 2 + len(frame_text) {
 				break
 			}
 		}
@@ -662,6 +665,40 @@ ws_h1_prefetched_first_frame_and_refusal :: proc(t: ^testing.T) {
 		testing.expect(t, len(first.seen.texts) == 1 && first.seen.texts[0] == "early bird", "the server read the prefetched frame")
 		testing.expect_value(t, site.conns[1].refusal.status, 426)
 		testing.expect_value(t, site.conns[1].refusal.upgrade, websocket.Upgrade_Error.Unsupported_Version)
+	}
+	wse_site_free(site)
+	wse_end_runtime(t, r)
+}
+
+// An upgrade request that carries a body, by Content-Length or chunked, is
+// refused with 400 and no 101: the handshake is a GET (RFC 6455 section 4.1),
+// whose content has no defined semantics (RFC 9110 section 9.3.1), and bytes
+// after the head would be read as frames.
+@(test)
+ws_h1_upgrade_with_a_body_is_refused :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	allocator := runtime.heap_allocator()
+	r := wse_runtime()
+	site := new(WSE_Site, allocator)
+	defer free(site, allocator)
+	if !wse_site_start(t, site, r, {}) {
+		return
+	}
+	bodies := []string {
+		"Content-Length: 5\r\n\r\nhello",
+		"Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+	}
+	for body in bodies {
+		head, _, answered := wse_raw_upgrade(site.port, "13", "", body)
+		testing.expectf(t, answered, "%q: answered", body)
+		testing.expectf(t, strings.has_prefix(head, "HTTP/1.1 400 "), "%q: %q", body, head)
+	}
+	wse_site_stop(t, site)
+	testing.expect_value(t, site.accepted, len(bodies))
+	for i in 0 ..< min(site.accepted, len(bodies)) {
+		testing.expect_value(t, site.conns[i].refusal.status, 400)
+		testing.expect_value(t, site.conns[i].refusal.upgrade, websocket.Upgrade_Error.Unexpected_Field)
 	}
 	wse_site_free(site)
 	wse_end_runtime(t, r)

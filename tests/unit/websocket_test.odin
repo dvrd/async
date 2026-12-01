@@ -722,6 +722,40 @@ ws_session_idle_timeout_via_wake :: proc(t: ^testing.T) {
 	testing.expect(t, !m.close.clean)
 }
 
+// Every received byte starts the idle timeout again, a byte that does not
+// yet complete a frame included: input at two thirds of the timeout keeps the
+// session open past the first deadline, and silence after it closes with 1001.
+@(test)
+ws_session_idle_timeout_restarts_on_input :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 150 * time.Millisecond, ping_interval = -1})
+	defer ws_session_destroy(&s)
+
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	first := m.armed
+	testing.expect(t, first != {} && first == s._idle)
+	time.sleep(100 * time.Millisecond)
+	// One octet of a Ping frame's header.
+	at := len(m.inbound)
+	ws_memory_send(&m, true, .Ping, transmute([]u8)string("x"))
+	resize(&m.inbound, at + 1)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect(t, s._idle != first, "the octet moved the idle deadline")
+	time.sleep(100 * time.Millisecond)
+	// Past the first deadline, within the second.
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect_value(t, len(m.outbound), 0)
+	testing.expect_value(t, s._phase, WS_Phase.Open)
+	time.sleep(100 * time.Millisecond)
+	_ = ws_session_resume(&s)
+	ws_expect_close_code(t, &m, 1001)
+}
+
 // A ping interval sends a Ping when nothing arrived for that long.
 @(test)
 ws_session_pings_a_quiet_peer :: proc(t: ^testing.T) {
