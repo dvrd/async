@@ -512,3 +512,53 @@ ack_frame_takes_one_rtt_sample_from_its_largest_packet :: proc(t: ^testing.T) {
 	_, err = recovery_acknowledge_ranges(&again.m, 400, .Initial, bad, 0, false, 0, nil)
 	testing.expect_value(t, err, Recovery_Error.Invalid_Input)
 }
+
+// RFC 9002 section 6.2.1 resets the PTO backoff when an acknowledgment is
+// received, and Appendix A.7 leaves OnAckReceived before that reset when the
+// frame newly acknowledges nothing. A peer repeating an old ACK must not hold
+// this endpoint at the base PTO.
+@(test)
+stale_ack_does_not_reset_pto_backoff :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.handshake_confirmed = true
+	h.ip[1] = {active = true, number = 1, in_flight = true, ack_eliciting = true, sent_at = 10, sent_bytes = 100, stream_slot = -1}
+	m.live_packets = 1
+	m.bytes_in_flight = 100
+	m.spaces[0].ack_eliciting_flight = 1
+	m.spaces[0].next_send = 2
+	m.pto_count = 3
+	// Packet 0 was acknowledged long ago; this ACK repeats it.
+	_, err := recovery_acknowledge(m, 20, .Initial, 0, 0, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, m.pto_count, 3)
+	_, err = recovery_acknowledge(m, 30, .Initial, 0, 1, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, m.pto_count, 0)
+}
+
+// RFC 9002 section 6.2.2.1: a server at the anti-amplification limit arms no
+// PTO, since a probe could not be sent anyway; the timer comes back when the
+// client's next datagram raises the budget.
+@(test)
+loss_detection_timer_is_disarmed_at_the_amplification_limit :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Server)
+	m := &h.m
+	m.spaces[0].ack_eliciting_flight = 1
+	m.spaces[0].last_ack_eliciting_at = 10
+	m.path_received = 1200
+	m.path_sent = 3600
+	testing.expect(t, server_at_amp_limit(m))
+	testing.expect(t, !recovery_loss_detection_timer(m, 20).armed)
+	m.path_received = 2400
+	timer := recovery_loss_detection_timer(m, 20)
+	testing.expect(t, timer.armed && timer.kind == .Probe && timer.space == .Initial)
+	// A loss deadline is not a send, so the limit does not hold it back.
+	m.path_received = 1200
+	m.spaces[0].has_loss_at = true
+	m.spaces[0].loss_at = 40
+	timer = recovery_loss_detection_timer(m, 20)
+	testing.expect(t, timer.armed && timer.kind == .Loss && timer.at == 40)
+}

@@ -387,11 +387,10 @@ recovery_acknowledge_ranges :: proc(
 		}
 	}
 	if acked_n == 0 {
-		lost_n, err = detect_lost(m, now, si, lost_out)
-		if err == .None && peer_completed(m) {
-			m.pto_count = 0
-		}
-		return lost_n, err
+		// A frame that newly acknowledges nothing keeps the PTO backoff (RFC
+		// 9002 Appendix A.7 returns before the reset), so a repeated old ACK
+		// cannot hold this endpoint at the base PTO.
+		return detect_lost(m, now, si, lost_out)
 	}
 	largest_i := 0
 	eliciting := false
