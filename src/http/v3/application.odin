@@ -2568,7 +2568,9 @@ client_application_uni :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 	}
 
 	for s.parsed < s.n {
-		f, used, e, e_scope := frame_decode(s.buf[s.parsed:s.n], 8192)
+		// Unknown frames are skipped as they arrive, whatever their size;
+		// frame_remaining holds what is left of the one being skipped.
+		f, used, whole, e, e_scope := control_next(s.buf[s.parsed:s.n], &s.message, .Server, &s.frame_remaining)
 
 		if e == .Need_Input {
 			return true
@@ -2578,10 +2580,10 @@ client_application_uni :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 			return client_control_failure(c, e, e_scope)
 		}
 
-		trial := s.message
+		s.parsed += used
 
-		if e, e_scope = stream_frame(&trial, .Server, f.type); e != nil {
-			return client_fail(c, .Protocol, "control sequence")
+		if !whole {
+			continue
 		}
 
 		if f.type == FRAME_GOAWAY {
@@ -2614,9 +2616,6 @@ client_application_uni :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 				return client_fail(c, .Protocol, "qpack settings")
 			}
 		}
-
-		s.message = trial
-		s.parsed += used
 	}
 
 	return true

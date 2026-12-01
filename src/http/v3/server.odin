@@ -2165,7 +2165,9 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 				return true
 			}
 
-			frame, consumed, error, scope := frame_decode(rest, u64(len(slot.buf)))
+			// Unknown frames are skipped as they arrive, whatever their size;
+			// frame_remaining holds what is left of the one being skipped.
+			frame, consumed, whole, error, scope := control_next(rest, &slot.msg, .Client, &slot.frame_remaining)
 
 			if error == .Need_Input {
 				return true
@@ -2175,11 +2177,10 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 				return server_control_failure(state, error, scope)
 			}
 
-			trial := slot.msg
+			slot.parsed += consumed
 
-			if error, scope = stream_frame(&trial, .Client, frame.type); error != nil {
-				die_h3(state, "control admit", error, scope)
-				return false
+			if !whole {
+				continue
 			}
 
 			if frame.type == FRAME_GOAWAY {
@@ -2209,9 +2210,6 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 					return false
 				}
 			}
-
-			slot.msg = trial
-			slot.parsed += consumed
 		}
 
 		return true

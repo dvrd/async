@@ -1,6 +1,7 @@
 package http3
 
 import "core:bytes"
+import "core:strings"
 import "core:testing"
 import "core:time"
 import "shared:async/quic"
@@ -419,4 +420,46 @@ h3_full_table_keeps_a_validated_handshake_in_progress :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener_evict_candidate(s), 1)
 	peers[0].retry.validated = false
 	testing.expect_value(t, listener_evict_candidate(s), 0)
+}
+
+
+// The client's control stream may carry an unknown frame larger than the
+// stream buffer: it is skipped as it arrives and the frames after it are
+// read.
+@(test)
+h3_server_control_stream_skips_large_unknown_frames :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	slot := live_in_stream(s, 2)
+	assert(live_slot_buffer(s, slot))
+	defer live_slot_free(s, slot)
+	size := 4 * len(slot.buf)
+	at := copy(slot.buf, []u8{u8(STREAM_CONTROL), 0x04, 0x00})
+	n, _ := varint_encode(slot.buf[at:], 0x21)
+	at += n
+	n, _ = varint_encode(slot.buf[at:], u64(size))
+	at += n
+	slot.contig = at
+	testing.expect(t, live_h3_stream(s, slot) && !s.dead && slot.parsed == slot.contig)
+	left := size
+
+	for left > 0 {
+		slot.parsed = 0
+		slot.contig = min(left, len(slot.buf))
+		testing.expect(t, live_h3_stream(s, slot) && !s.dead)
+
+		if s.dead || slot.parsed != slot.contig {
+			return
+		}
+
+		left -= slot.contig
+	}
+
+	// The frames after it are read: a second SETTINGS is unexpected.
+	slot.parsed = 0
+	slot.contig = copy(slot.buf, []u8{0x04, 0x00})
+	testing.expect(t, !live_h3_stream(s, slot) && s.dead)
+	testing.expectf(t, strings.contains(s.reason, "H3_Frame_Unexpected"), "closed for %q", s.reason)
 }

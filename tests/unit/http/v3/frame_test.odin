@@ -707,3 +707,74 @@ h3_varint_rfc9000 :: proc(t: ^testing.T) {
 	_, overflow := varint_encode(short[:], MAX_VARINT + 1)
 	testing.expect(t, overflow == .Integer_Overflow && short == before)
 }
+
+
+// A control stream skips an unknown frame as its octets arrive, whatever its
+// size, and still decodes the known frames around it whole. Known frames keep
+// a bound of their own, and the first frame must still be SETTINGS.
+@(test)
+h3_control_stream_skips_unknown_frames_of_any_size :: proc(t: ^testing.T) {
+	stream := Stream {
+		class = .Control,
+	}
+	skip: u64
+	settings := [?]u8{0x04, 0x00}
+	frame, consumed, whole, error, _ := control_next(settings[:], &stream, .Client, &skip)
+	testing.expect(t, error == nil && whole && consumed == 2 && frame.type == FRAME_SETTINGS)
+
+	// A grease frame (0x21) of 100000 octets, larger than any stream buffer.
+	SIZE :: 100000
+	header: [16]u8
+	at, _ := varint_encode(header[:], 0x21)
+	n, _ := varint_encode(header[at:], SIZE)
+	at += n
+	piece: [4096]u8
+	copy(piece[:], header[:at])
+	_, consumed, whole, error, _ = control_next(piece[:at], &stream, .Client, &skip)
+	testing.expect(t, error == nil && !whole && consumed == at && skip == SIZE)
+	left := SIZE
+
+	for left > 0 {
+		_, consumed, whole, error, _ = control_next(piece[:min(left, len(piece))], &stream, .Client, &skip)
+		testing.expect(t, error == nil && !whole && consumed > 0)
+
+		if error != nil || consumed == 0 {
+			return
+		}
+
+		left -= consumed
+	}
+
+	testing.expect_value(t, skip, 0)
+	goaway := [?]u8{0x07, 0x01, 0x00}
+	frame, consumed, whole, error, _ = control_next(goaway[:2], &stream, .Client, &skip)
+	testing.expect(t, error == .Need_Input && consumed == 0)
+	frame, consumed, whole, error, _ = control_next(goaway[:], &stream, .Client, &skip)
+	testing.expect(t, error == nil && whole && consumed == 3 && frame.type == FRAME_GOAWAY)
+
+	// A known frame over MAX_CONTROL_FRAME_PAYLOAD fails as soon as its
+	// length is known, without waiting for the payload.
+	big: [16]u8
+	at, _ = varint_encode(big[:], FRAME_GOAWAY)
+	n, _ = varint_encode(big[at:], MAX_CONTROL_FRAME_PAYLOAD + 1)
+	big_scope: Error_Scope
+	_, _, _, error, big_scope = control_next(big[:at + n], &stream, .Client, &skip)
+	testing.expect_value(t, error_code(error, big_scope), Error_Code.H3_Excessive_Load)
+
+	// The admission of a type comes before its payload: a second SETTINGS
+	// is H3_FRAME_UNEXPECTED even with a malformed payload, DATA too.
+	bad_settings := [?]u8{0x04, 0x04, 0x01, 0x01, 0x01, 0x02}
+	_, _, _, error, _ = control_next(bad_settings[:], &stream, .Client, &skip)
+	testing.expect(t, error == Error_Code.H3_Frame_Unexpected)
+	data := [?]u8{0x00, 0x01, 0x00}
+	_, _, _, error, _ = control_next(data[:], &stream, .Client, &skip)
+	testing.expect(t, error == Error_Code.H3_Frame_Unexpected)
+
+	// An unknown frame before SETTINGS is still H3_MISSING_SETTINGS.
+	fresh := Stream {
+		class = .Control,
+	}
+	grease := [?]u8{0x21, 0x00}
+	_, _, _, error, _ = control_next(grease[:], &fresh, .Client, &skip)
+	testing.expect(t, error == Error_Code.H3_Missing_Settings)
+}

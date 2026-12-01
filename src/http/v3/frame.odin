@@ -1352,6 +1352,70 @@ control_frame :: proc(stream: ^Stream, sender: Role, frame_type: u64) -> (Error,
 	return {}, .None
 }
 
+// The largest payload of a known frame on a control stream (SETTINGS, GOAWAY,
+// MAX_PUSH_ID, CANCEL_PUSH). A SETTINGS frame this large already carries
+// hundreds of identifiers; the others are one varint.
+MAX_CONTROL_FRAME_PAYLOAD :: u64(4096)
+
+// One step of a control stream. A known frame is returned whole (whole is
+// true) once all of it is in src; an unknown one is skipped as its octets
+// arrive, with skip holding what is left of it, because unknown frames must
+// be ignored whatever their size (RFC 9114 sections 7.2.8 and 9). Each frame
+// type is admitted by stream_frame before its payload is read, so a frame
+// the stream may not carry is H3_FRAME_UNEXPECTED whatever its payload. On
+// .Need_Input nothing is consumed.
+control_next :: proc(
+	src: []u8,
+	stream: ^Stream,
+	sender: Role,
+	skip: ^u64,
+) -> (
+	frame: Frame,
+	consumed: int,
+	whole: bool,
+	error: Error,
+	scope: Error_Scope,
+) {
+	if skip^ > 0 {
+		amount := int(min(skip^, u64(len(src))))
+		skip^ -= u64(amount)
+		return {}, amount, false, {}, .None
+	}
+
+	kind, length, header, header_error := normal_frame_header(src)
+
+	if header_error != nil {
+		return {}, 0, false, header_error, .None
+	}
+
+	trial := stream^
+
+	if error, scope = stream_frame(&trial, sender, kind); error != nil {
+		return {}, 0, false, error, scope
+	}
+
+	if normal_incremental(kind) {
+		stream^ = trial
+		amount := int(min(length, u64(len(src) - header)))
+		skip^ = length - u64(amount)
+		return {}, header + amount, false, {}, .None
+	}
+
+	if length > MAX_CONTROL_FRAME_PAYLOAD {
+		return {}, 0, false, .Limit_Exceeded, .Connection
+	}
+
+	frame, consumed, error, scope = frame_decode(src, MAX_CONTROL_FRAME_PAYLOAD)
+
+	if error != nil {
+		return {}, 0, false, error, scope
+	}
+
+	stream^ = trial
+
+	return frame, consumed, true, {}, .None
+}
+
 message_frame :: proc(stream: ^Stream, sender: Role, frame_type: u64, allow_push: bool) -> (Error, Error_Scope) {
 	switch frame_type {
 	case FRAME_SETTINGS, FRAME_GOAWAY, FRAME_CANCEL_PUSH, FRAME_MAX_PUSH_ID:
