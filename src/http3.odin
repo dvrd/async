@@ -1472,7 +1472,7 @@ h3_record_fields :: proc(
 }
 
 // The field section of a response into fields, each lowercased name and its
-// value copied into names (which holds every header name and value and 20
+// value (without the SP and HTAB at either end) copied into names (which holds every header name and value and 20
 // octets more), so no field points into headers. False for an invalid name or
 // value, or more fields than fields holds.
 @(private)
@@ -1503,11 +1503,14 @@ h3_response_fields :: proc(
 			used = start
 			continue
 		}
-		if !http.header_name_valid(lower) || !http.header_value_valid(header.value) || count == len(fields) {
+		// A padded value would be malformed (RFC 9114 section 4.2); the SP and
+		// HTAB at either end are not part of it (RFC 9110 section 5.5).
+		value := http.header_value_trim(header.value)
+		if !http.header_name_valid(lower) || !http.header_value_valid(value) || count == len(fields) {
 			return 0, false
 		}
 		value_at := used
-		used += copy(names[used:], header.value)
+		used += copy(names[used:], value)
 		fields[count] = {lower, string(names[value_at:used]), false}
 		count += 1
 	}

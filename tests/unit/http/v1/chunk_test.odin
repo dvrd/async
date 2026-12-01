@@ -409,3 +409,18 @@ chunk_decoder_survives_mutated_bodies :: proc(t: ^testing.T) {
 
 	testing.expectf(t, finished > FUZZ_ROUNDS / 20, "too few mutated bodies finished: %d", finished)
 }
+
+// Trailer values go out without the SP and HTAB at either end (RFC 9110
+// section 5.5), and chunk_last_size counts what is written.
+@(test)
+chunk_last_encode_trims_padded_trailer_values :: proc(t: ^testing.T) {
+	wire: [128]u8
+	trailers := []http.Header{{"X-Checksum", " abc\t"}, {"X-Empty", " \t "}}
+	n, error := chunk_last_encode(wire[:], trailers)
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, n, chunk_last_size(trailers))
+	testing.expect_value(t, string(wire[:n]), "0\r\nX-Checksum: abc\r\nX-Empty: \r\n\r\n")
+	_, fits := chunk_last_encode(wire[:n], trailers)
+	testing.expect_value(t, fits, nil)
+	testing.expect_value(t, request_trailers_validate({{"X", " a\x00 "}}), http.HTTP_Error.Invalid_Header)
+}

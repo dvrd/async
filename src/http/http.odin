@@ -157,6 +157,25 @@ header_value_valid :: proc(s: string) -> bool {
 	return true
 }
 
+// value without the SP and HTAB at either end, which are optional whitespace
+// around a field value and not part of it (RFC 9110 section 5.5). The result
+// is a subslice of value: nothing is copied. Every encoder of an outgoing
+// field section sends this form, so a padded value that a handler or a
+// client sets goes out the same over HTTP/1.1, HTTP/2 and HTTP/3, where a
+// padded value would be malformed (RFC 9113 section 8.2.1, RFC 9114 section
+// 4.2). Other bytes are left for header_value_valid to judge.
+header_value_trim :: proc(value: string) -> string {
+	start, end := 0, len(value)
+	for start < end && (value[start] == ' ' || value[start] == '\t') {
+		start += 1
+	}
+	for end > start && (value[end - 1] == ' ' || value[end - 1] == '\t') {
+		end -= 1
+	}
+
+	return value[start:end]
+}
+
 method_text :: proc(method: Method) -> string {
 	switch method {
 	case .GET:

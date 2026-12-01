@@ -19,9 +19,10 @@ import "core:strings"
 // - the caller's headers, names validated and lowercased into scratch, host
 //   and content-length dropped. A name response_header_forbidden_h2_h3
 //   refuses is .Reserved_Header, except te with the value trailers
-//   (RFC 9113 section 8.2.2). A value that starts or ends with SP or HTAB
-//   would be malformed (RFC 9113 section 8.2.1, RFC 9114 section 4.2) and is
-//   .Invalid_Header.
+//   (RFC 9113 section 8.2.2). Each value is sent without the SP and HTAB at
+//   either end (header_value_trim), which would make it malformed (RFC 9113
+//   section 8.2.1, RFC 9114 section 4.2); a value with another control byte
+//   is .Invalid_Header.
 //
 // Names, the content-length digits and a rewritten path live in scratch;
 // values borrow request. request.body and request.trailers are ignored. Errors:
@@ -115,14 +116,15 @@ request_fields :: proc(
 	}
 
 	for header in request.headers {
-		if !header_name_valid(header.name) || !header_value_valid(header.value) || request_field_value_padded(header.value) {
+		value := header_value_trim(header.value)
+		if !header_name_valid(header.name) || !header_value_valid(value) {
 			return 0, .Invalid_Header
 		}
 		if strings.equal_fold(header.name, "host") || strings.equal_fold(header.name, "content-length") {
 			continue
 		}
 		if response_header_forbidden_h2_h3(header.name) &&
-		   !(strings.equal_fold(header.name, "te") && strings.equal_fold(strings.trim(header.value, " \t"), "trailers")) {
+		   !(strings.equal_fold(header.name, "te") && strings.equal_fold(value, "trailers")) {
 			return 0, .Reserved_Header
 		}
 		if len(header.name) > len(scratch) - used {
@@ -133,22 +135,10 @@ request_fields :: proc(
 			scratch[used] = c + 32 if c >= 'A' && c <= 'Z' else c
 			used += 1
 		}
-		if !push(out, &count, string(scratch[start:used]), header.value) {
+		if !push(out, &count, string(scratch[start:used]), value) {
 			return 0, .Header_Limit
 		}
 	}
 
 	return count, {}
-}
-
-// True when value starts or ends with SP or HTAB, which an HTTP/2 or HTTP/3
-// field value must not (RFC 9113 section 8.2.1, RFC 9114 section 4.2).
-@(private)
-request_field_value_padded :: proc(value: string) -> bool {
-	if len(value) == 0 {
-		return false
-	}
-	first, last := value[0], value[len(value) - 1]
-
-	return first == ' ' || first == '\t' || last == ' ' || last == '\t'
 }

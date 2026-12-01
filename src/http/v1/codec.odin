@@ -203,7 +203,7 @@ request_validate_profile :: proc(request: http.Request, upgrade: bool) -> http.E
 	upgrades := 0
 
 	for h, i in request.headers {
-		if !http.header_name_valid(h.name) || !http.header_value_valid(h.value) {
+		if !http.header_name_valid(h.name) || !http.header_value_valid(http.header_value_trim(h.value)) {
 			return .Invalid_Header
 		}
 
@@ -288,7 +288,7 @@ request_header_size_connection :: proc(
 		}
 	}
 	for header in request.headers {
-		for part in ([?]string{header.name, ": ", header.value, "\r\n"}) {
+		for part in ([?]string{header.name, ": ", http.header_value_trim(header.value), "\r\n"}) {
 			if len(part) > http.MAX_HEADER_SIZE - required {
 				return http.MAX_HEADER_SIZE + 1
 			}
@@ -512,7 +512,7 @@ request_encode_framed :: proc(
 	for h in request.headers {
 		written += copy(dst[written:], transmute([]u8)h.name)
 		written += copy(dst[written:], []u8{':', ' '})
-		written += copy(dst[written:], transmute([]u8)h.value)
+		written += copy(dst[written:], http.header_value_trim(h.value))
 		written += copy(dst[written:], []u8{13, 10})
 	}
 	written += copy(dst[written:], []u8{13, 10})

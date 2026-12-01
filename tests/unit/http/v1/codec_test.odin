@@ -1537,3 +1537,38 @@ buffered_default_keeps_existing_request_bytes :: proc(t: ^testing.T) {
 	_, error = request_encode(buffer[:], request, 1)
 	testing.expect_value(t, error, .Header_Oversized)
 }
+
+// SP and HTAB at either end of a field value are not part of it (RFC 9110
+// section 5.5): the request encoder and the trailer encoder write each value
+// without them, as HTTP/2 and HTTP/3 send it. Other control bytes stay refused.
+@(test)
+request_encoders_trim_padded_field_values :: proc(t: ^testing.T) {
+	storage: [512]u8
+	request := http.Request {
+		method  = .GET,
+		url     = "http://example.test/",
+		headers = {{"X-A", " a"}, {"X-B", "b \t"}, {"X-C", "\t c d "}},
+	}
+	n, error := request_encode(storage[:], request)
+	testing.expect_value(t, error, nil)
+	wire := string(storage[:n])
+	testing.expectf(t, strings.has_suffix(wire, "\r\nX-A: a\r\nX-B: b\r\nX-C: c d\r\n\r\n"), "%q", wire)
+	// The encoded length is the trimmed one: it fits exactly.
+	fit, fit_error := request_encode(storage[:n], request)
+	testing.expect_value(t, fit_error, nil)
+	testing.expect_value(t, fit, n)
+
+	upgrade := http.Request {
+		method  = .GET,
+		url     = "http://example.test/",
+		headers = {{"Upgrade", " websocket\t"}},
+	}
+	n, error = request_encode_profile(storage[:], upgrade, .Upgrade, {})
+	testing.expect_value(t, error, nil)
+	testing.expect(t, strings.contains(string(storage[:n]), "\r\nUpgrade: websocket\r\n"))
+
+	for value in ([]string{" a\r\n", "\x00 ", " \x7f"}) {
+		_, refused := request_encode(storage[:], {method = .GET, url = "http://example.test/", headers = {{"X-A", value}}})
+		testing.expectf(t, refused == http.HTTP_Error.Invalid_Header, "%q: %v", value, refused)
+	}
+}

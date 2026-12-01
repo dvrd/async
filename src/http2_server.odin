@@ -3589,9 +3589,11 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 
 // Builds a response field section in fields and names (Saba 1239-1290,
 // 1807-1865): :status when status is nonzero, then the headers lowercased
-// without the fields HTTP/2 forbids or content-length, then content-length
-// from the head when with_length and the response may carry one (also for
-// HEAD). False when the section does not fit.
+// without the fields HTTP/2 forbids or content-length, each value without the
+// SP and HTAB at either end (http.header_value_trim: a padded value would be
+// malformed, RFC 9113 section 8.2.1), then content-length from the head when
+// with_length and the response may carry one (also for HEAD). False when the
+// section does not fit.
 @(private)
 h2_response_fields :: proc(
 	fields: []hpack.Field,
@@ -3631,7 +3633,7 @@ h2_response_fields :: proc(
 			used = start
 			continue
 		}
-		fields[count] = {lower, header.value, false}
+		fields[count] = {lower, http.header_value_trim(header.value), false}
 		count += 1
 	}
 	if with_length &&

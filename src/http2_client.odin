@@ -685,7 +685,8 @@ h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 }
 
 // Ends the request body: trailers as a final HEADERS with END_STREAM (names
-// lowercased, the fields HTTP/2 forbids dropped), or an empty DATA with
+// lowercased, values without the SP and HTAB at either end, the fields HTTP/2
+// forbids dropped), or an empty DATA with
 // END_STREAM. .Pending until the last chunk left: h2_client_resume sends it,
 // so call again on a later resume. A request that already ended is not an
 // error.

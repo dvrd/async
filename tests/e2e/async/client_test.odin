@@ -10,6 +10,7 @@ import "core:fmt"
 import "core:log"
 import "core:mem"
 import "core:net"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -42,6 +43,8 @@ UC_Job :: struct {
 	delay:    time.Duration,
 	// Request trailers client_exchange_finish sends.
 	trailers: []async.HTTP_Header,
+	// Request header fields.
+	headers:  []async.HTTP_Header,
 	ready_at: async.Deadline,
 	// Progress.
 	request:  async.HTTP_Request,
@@ -76,6 +79,10 @@ UC_Job :: struct {
 	trailer_count: int,
 	trailer_text:  [96]u8,
 	trailer_len:   int,
+	// The response's x-padded value, and whether it had one.
+	padded:        [64]u8,
+	padded_len:    int,
+	padded_seen:   bool,
 }
 
 // Samples client_exchange_sent in the states a caller can see it in.
@@ -225,8 +232,9 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 	if !j.begun {
 		base := "http://127.0.0.1" if run.cleartext else "https://synthetic.invalid"
 		j.request = {
-			method = j.method,
-			url    = fmt.bprintf(j.url[:], "%s:%d%s", base, run.port, j.path),
+			method  = j.method,
+			url     = fmt.bprintf(j.url[:], "%s:%d%s", base, run.port, j.path),
+			headers = j.headers,
 		}
 		length := i64(len(j.body)) if j.method == .POST else -1
 		timeout := j.timeout if j.timeout > 0 else 15 * time.Second
@@ -280,6 +288,12 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 		}
 		j.head = true
 		j.status = head.status
+		for field in head.headers {
+			if strings.equal_fold(field.name, "x-padded") {
+				j.padded_len = copy(j.padded[:], field.value)
+				j.padded_seen = true
+			}
+		}
 		uc_sample(j)
 	}
 	if j.read_after > 0 && !run.jobs[j.read_after - 1].done {
@@ -411,6 +425,52 @@ client_picks_the_protocol :: proc(t: ^testing.T) {
 		} else {
 			testing.expectf(t, string(j.received[:]) == string(body), "client %d: echoed %d bytes", j.client, len(j.received))
 		}
+	}
+	uc_free(&run)
+	uc_site_stop(t, site)
+}
+
+// A request field value with SP and HTAB at either end goes out without them
+// over each protocol (RFC 9110 section 5.5), where HTTP/2 and HTTP/3 would
+// otherwise make it malformed (RFC 9113 section 8.2.1, RFC 9114 section 4.2):
+// the server's handler reads "v w", and the client reads the trimmed value of
+// the padded field the handler set on its response.
+@(test)
+client_trims_padded_request_values_on_each_protocol :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.H2}},
+		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+	}
+	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
+	padded := []async.HTTP_Header{{"X-Padded", "\t v w \t"}}
+	jobs: [len(configs)]UC_Job
+	for i in 0 ..< len(configs) {
+		jobs[i] = {client = i, method = .GET, path = "/padded", headers = padded}
+	}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	for &j in jobs {
+		want := expected[j.client]
+		testing.expectf(t, j.error == nil && j.status == 200, "%v: %v %v %d", want, j.error, j.failure, j.status)
+		testing.expectf(t, j.bound && j.protocol == want, "ran on %v (want %v)", j.protocol, want)
+		testing.expectf(t, string(j.received[:]) == "[v w]", "%v: the handler read %q", want, string(j.received[:]))
+		testing.expectf(t, j.padded_seen && string(j.padded[:j.padded_len]) == "padded value", "%v: the response field %q", want, string(j.padded[:j.padded_len]))
 	}
 	uc_free(&run)
 	uc_site_stop(t, site)

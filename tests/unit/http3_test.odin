@@ -144,6 +144,32 @@ h3_response_fields_filter_and_check :: proc(t: ^testing.T) {
 	testing.expect(t, !ok, "a value past the room in names")
 }
 
+// A padded field value is malformed over HTTP/3 (RFC 9114 section 4.2), and
+// the SP and HTAB at either end are not part of it (RFC 9110 section 5.5): the
+// response and tunnel fields carry each value without them. Other control
+// bytes stay refused.
+@(test)
+h3_response_fields_trim_padded_values :: proc(t: ^testing.T) {
+	fields: [8]http3.Field
+	names: [128]u8
+	headers := []http.Header{{"X-A", " a"}, {"X-B", "b\t"}, {"X-C", " \tc d\t "}, {"X-E", " "}}
+	count, ok := h3_response_fields(fields[:], names[:], headers, 3, 200, "GET", true)
+	testing.expect(t, ok)
+	testing.expect_value(t, count, 5)
+	for want, i in ([]string{"a", "b", "c d", ""}) {
+		testing.expectf(t, fields[i].value == want, "%s sent as %q", fields[i].name, fields[i].value)
+	}
+	section: [6]http3.Field
+	section[0] = {":status", "200", false}
+	copy(section[1:], fields[:count])
+	checked, _ := http3.section_check(section[:count + 1], .Response)
+	testing.expect_value(t, checked, nil)
+	for bad in ([]string{" a\r\n", "\x00 ", " \x7f"}) {
+		_, refused := h3_response_fields(fields[:], names[:], []http.Header{{"x-a", bad}}, -1, 200, "GET", true)
+		testing.expectf(t, !refused, "refused %q", bad)
+	}
+}
+
 // The record's fields hold at most http.MAX_HEADER_SIZE octets of names and
 // values: a longer head is .Capacity and leaves the record as it was.
 @(test)

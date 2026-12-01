@@ -123,7 +123,8 @@ Response_Profile :: enum {
 	Upgrade,
 }
 
-// Bounded server head encoding. Custom fields precede generated framing fields. Keep_Alive requires known length; 101 Upgrade needs a nonempty Upgrade field and may omit length; no profile permits caller-managed framing.
+// Bounded server head encoding. Custom fields precede generated framing fields,
+// each value written without the SP and HTAB at either end (http.header_value_trim). Keep_Alive requires known length; 101 Upgrade needs a nonempty Upgrade field and may omit length; no profile permits caller-managed framing.
 // Validation and alias checks finish before any destination write. Body-forbidden statuses omit Content-Length; HEAD keeps representation length. response_head_encode keeps its close-profile ordering.
 response_head_encode_profile :: proc(
 	dst: []u8,
@@ -171,7 +172,9 @@ Response_Field_Fault :: enum {
 	Upgrade_Empty,
 }
 
-// The rule the profile encoders apply to each caller field. content_length is
+// The rule the profile encoders apply to each caller field, to its value
+// without the SP and HTAB at either end (http.header_value_trim), which is the
+// value they write (RFC 9110 section 5.5). content_length is
 // the head's declared length (negative when unknown). A Content-Length field
 // that restates it is accepted and not written twice.
 //
@@ -192,22 +195,23 @@ response_field_fault :: proc(
 	if !http.header_name_valid(field.name) {
 		return .Invalid_Name
 	}
-	if !http.header_value_valid(field.value) {
+	field_value := http.header_value_trim(field.value)
+	if !http.header_value_valid(field_value) {
 		return .Invalid_Value
 	}
 
 	if strings.equal_fold(field.name, "Content-Length") {
-		if (content_length < 0 && !representation) || len(field.value) == 0 {
+		if (content_length < 0 && !representation) || len(field_value) == 0 {
 			return .Content_Length_Mismatch
 		}
 
-		for character in transmute([]u8)field.value {
+		for character in transmute([]u8)field_value {
 			if !is_digit(character) {
 				return .Content_Length_Mismatch
 			}
 		}
 
-		value, valid := strconv.parse_u64_of_base(field.value, 10)
+		value, valid := strconv.parse_u64_of_base(field_value, 10)
 
 		if !valid || (!representation && value != u64(content_length)) {
 			return .Content_Length_Mismatch
@@ -226,7 +230,7 @@ response_field_fault :: proc(
 		if profile != .Upgrade && status != 426 {
 			return .Upgrade_Outside_101
 		}
-		if strings.trim_space(field.value) == "" {
+		if strings.trim_space(field_value) == "" {
 			return .Upgrade_Empty
 		}
 	}
@@ -392,11 +396,12 @@ response_profile_encode :: proc(
 
 		remaining -= len(field.name)
 
-		if len(field.value) > remaining {
+		value := http.header_value_trim(field.value)
+		if len(value) > remaining {
 			return 0, .Header_Oversized
 		}
 
-		remaining -= len(field.value)
+		remaining -= len(value)
 
 		if remaining < 4 {
 			return 0, .Header_Oversized
@@ -427,7 +432,7 @@ response_profile_encode :: proc(
 
 		written += copy(dst[written:], field.name)
 		written += copy(dst[written:], ": ")
-		written += copy(dst[written:], field.value)
+		written += copy(dst[written:], http.header_value_trim(field.value))
 		written += copy(dst[written:], "\r\n")
 	}
 	if emit_length {

@@ -239,3 +239,31 @@ response_body_allowed_keys_on_exact_head :: proc(t: ^testing.T) {
 		testing.expectf(t, response_body_allowed(200, method), "%q", method)
 	}
 }
+
+// Optional whitespace at either end is not part of a field value (RFC 9110
+// section 5.5); header_value_trim drops it and nothing else.
+@(test)
+header_value_trim_drops_sp_and_htab_at_either_end :: proc(t: ^testing.T) {
+	for item in ([]struct {
+			value, trimmed: string,
+		} {
+			{"", ""},
+			{" ", ""},
+			{"\t \t", ""},
+			{"x", "x"},
+			{" x", "x"},
+			{"x\t", "x"},
+			{" \tx y\t ", "x y"},
+			{"a \t b", "a \t b"},
+			{"\r x \n", "\r x \n"},
+			{"\x00 x", "\x00 x"},
+		}) {
+		trimmed := header_value_trim(item.value)
+		testing.expectf(t, trimmed == item.trimmed, "%q trimmed to %q", item.value, trimmed)
+		if len(trimmed) > 0 {
+			// A subslice of the value, not a copy.
+			offset := int(uintptr(raw_data(trimmed)) - uintptr(raw_data(item.value)))
+			testing.expect(t, offset >= 0 && offset + len(trimmed) <= len(item.value))
+		}
+	}
+}

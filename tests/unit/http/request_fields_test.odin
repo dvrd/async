@@ -170,15 +170,43 @@ request_fields_reports_each_error :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, HTTP_Error.Invalid_Header)
 	_, error = request_fields({method = .GET, url = "https://h/", headers = {{"x", "a\r\nb"}}}, scratch[:], out[:])
 	testing.expect_value(t, error, HTTP_Error.Invalid_Header)
-	// HTTP/2 and HTTP/3 field values carry no leading or trailing SP or HTAB.
-	for value in ([]string{" x", "x ", "\tx", "x\t", " "}) {
-		_, error = request_fields({method = .GET, url = "https://h/", headers = {{"x", value}}}, scratch[:], out[:])
-		testing.expectf(t, error == HTTP_Error.Invalid_Header, "%q: %v", value, error)
-	}
+	// Trimming leaves the other control bytes refused.
+	_, error = request_fields({method = .GET, url = "https://h/", headers = {{"x", " a\x00 "}}}, scratch[:], out[:])
+	testing.expect_value(t, error, HTTP_Error.Invalid_Header)
 	_, error = request_fields({method = .GET, url = "https://h/", headers = {{"x", "a b"}, {"y", ""}}}, scratch[:], out[:])
 	testing.expect_value(t, error, nil)
 	_, error = request_fields({method = .GET, url = "https://h/"}, scratch[:], out[:3])
 	testing.expect_value(t, error, HTTP_Error.Header_Limit)
 	_, error = request_fields({method = .GET, url = "https://h/", headers = {{"x-long-name", "v"}}}, scratch[:4], out[:])
 	testing.expect_value(t, error, HTTP_Error.Destination_Undersized)
+}
+
+// HTTP/2 and HTTP/3 field values carry no leading or trailing SP or HTAB
+// (RFC 9113 section 8.2.1, RFC 9114 section 4.2): they are not part of the
+// value (RFC 9110 section 5.5), so request_fields sends the value without
+// them, a subslice of the caller's.
+@(test)
+request_fields_trims_padded_values :: proc(t: ^testing.T) {
+	scratch: [128]u8
+	out: [16]Header
+	for item in ([]struct {
+			value, sent: string,
+		}{{" x", "x"}, {"x ", "x"}, {"\tx", "x"}, {"x\t", "x"}, {" \t a b \t ", "a b"}, {" ", ""}, {"\t\t", ""}, {"a b", "a b"}}) {
+		request := Request {
+			method  = .GET,
+			url     = "https://h/",
+			headers = {{"X-Padded", item.value}},
+		}
+		count, error := request_fields(request, scratch[:], out[:])
+		testing.expectf(t, error == nil, "%q: %v", item.value, error)
+		if error != nil {
+			continue
+		}
+		testing.expect_value(t, out[count - 1].name, "x-padded")
+		testing.expectf(t, out[count - 1].value == item.sent, "%q sent as %q", item.value, out[count - 1].value)
+	}
+	// te stays allowed with a padded trailers value, and goes out trimmed.
+	count, error := request_fields({method = .GET, url = "https://h/", headers = {{"TE", " trailers\t"}}}, scratch[:], out[:])
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, out[count - 1].value, "trailers")
 }

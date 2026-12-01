@@ -597,3 +597,44 @@ stream_response_framing_is_explicit_and_bounded :: proc(t: ^testing.T) {
 		testing.expect_value(t, buffer[0], u8(42))
 	}
 }
+
+// SP and HTAB at either end of a field value are not part of it (RFC 9110
+// section 5.5): the encoder writes each value without them, so a handler's
+// padded value goes out as HTTP/2 and HTTP/3 send it. Other control bytes
+// stay refused.
+@(test)
+server_profile_trims_padded_field_values :: proc(t: ^testing.T) {
+	buffer: [512]u8
+	head := http.Response_Head {
+		status         = 200,
+		content_length = 2,
+		headers        = {{"X-A", " a"}, {"X-B", "b\t"}, {"X-C", " \tc d \t"}, {"X-E", "  "}, {"Content-Length", " 2 "}},
+	}
+	n, error := response_head_encode_profile(buffer[:], head, .Keep_Alive)
+	testing.expect_value(t, error, nil)
+	testing.expect_value(
+		t,
+		string(buffer[:n]),
+		"HTTP/1.1 200 OK\r\nX-A: a\r\nX-B: b\r\nX-C: c d\r\nX-E: \r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n",
+	)
+	// The bound counts the trimmed value.
+	fit, fit_error := response_head_encode_profile(buffer[:n], head, .Keep_Alive, max_bytes = n)
+	testing.expect_value(t, fit_error, nil)
+	testing.expect_value(t, fit, n)
+
+	streamed, stream_error := response_stream_head_encode(buffer[:], {status = 200, content_length = -1, headers = {{"X-A", "\ta "}}}, .Keep_Alive)
+	testing.expect_value(t, stream_error, nil)
+	testing.expect(t, strings.contains(string(buffer[:streamed]), "\r\nX-A: a\r\n"))
+
+	upgraded, upgrade_error := response_head_encode_profile(buffer[:], {status = 101, content_length = -1, headers = {{"Upgrade", " websocket "}}}, .Upgrade)
+	testing.expect_value(t, upgrade_error, nil)
+	testing.expect(t, strings.contains(string(buffer[:upgraded]), "\r\nUpgrade: websocket\r\n"))
+
+	for value in ([]string{" a\r\n", "\x00 ", " a\x7f", "\nX"}) {
+		_, refused := response_head_encode_profile(buffer[:], {status = 200, content_length = 0, headers = {{"X-A", value}}}, .Close)
+		testing.expectf(t, refused == http.HTTP_Error.Invalid_Header, "%q: %v", value, refused)
+	}
+	testing.expect_value(t, response_field_fault({"Content-Length", "\t7 "}, .Close, 7), Response_Field_Fault.None)
+	testing.expect_value(t, response_field_fault({"Upgrade", " \t "}, .Upgrade, -1), Response_Field_Fault.Upgrade_Empty)
+	testing.expect_value(t, response_field_fault({"X", " \r "}, .Close, -1), Response_Field_Fault.Invalid_Value)
+}

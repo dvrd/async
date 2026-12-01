@@ -59,7 +59,14 @@ US_Route :: enum {
 	Poll,
 	// The value request_header gives for cookie.
 	Cookie,
+	// The request's x-padded value in brackets, answered with the field
+	// x-padded set to US_PADDED, which carries SP and HTAB at either end.
+	Padded,
 }
+
+// The value /padded sets on its response; the peer receives "padded value".
+US_PADDED :: " \tpadded value\t "
+
 
 // A unified server on its accept task, and what its handler saw.
 US_App :: struct {
@@ -163,6 +170,8 @@ us_route :: proc(path: string) -> US_Route {
 		return .Poll
 	case "/cookie":
 		return .Cookie
+	case "/padded":
+		return .Padded
 	}
 
 	return .Missing
@@ -497,6 +506,22 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		value, _ := async.request_header(r, "cookie")
 		text := fmt.bprintf(q.out[:], "%s", value)
 		us_answer(w, q, 200, transmute([]u8)text)
+	case .Padded:
+		value, _ := async.request_header(r, "x-padded")
+		text := fmt.bprintf(q.out[:], "[%s]", value)
+		assert(async.response_exchange_init(w, &q.x) == nil)
+		head := async.HTTP_Response_Head {
+			status         = 200,
+			content_length = i64(len(text)),
+			headers        = {{"X-Padded", US_PADDED}},
+		}
+		assert(async.exchange_respond(&q.x, head) == nil)
+		chunk, copied := async.owned_copy_bounded(transmute([]u8)text, len(text))
+		assert(copied == nil)
+		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
+		assert(async.exchange_finish(&q.x) == nil)
+		assert(async.response_send(w, &q.x) == nil)
+		q.answered = true
 	case .Missing, .Bytes, .Big, .Huge:
 		us_answer(w, q, 404, transmute([]u8)string("missing"))
 	}
@@ -526,7 +551,7 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, 200, app.big)
 	case .Huge:
 		error = async.response_bytes(w, 200, app.huge)
-	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll, .Cookie:
+	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll, .Cookie, .Padded:
 		error = async.response_text(w, 404, "missing")
 	}
 	if error != nil {
@@ -684,6 +709,52 @@ server_joins_split_cookie_fields :: proc(t: ^testing.T) {
 		testing.expectf(t, output == "a=1; b=2", "%v: one cookie value: %q", p, output)
 	}
 	us_stop(t, app)
+	us_end(t, app)
+}
+
+// A field value a handler sets with SP and HTAB at either end goes out
+// without them over each protocol (RFC 9110 section 5.5), where HTTP/2 and
+// HTTP/3 would otherwise make it malformed (RFC 9113 section 8.2.1, RFC 9114
+// section 4.2): curl receives "padded value" and the response itself.
+@(test)
+server_trims_padded_response_values_over_each_protocol :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	curl, has_curl := interop_curl(t, .Curl_HTTP3)
+	if !has_curl {
+		return
+	}
+
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2, .H3}}) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	flags := [async.Protocol]string {
+		.HTTP1 = "--http1.1",
+		.H2    = "--http2",
+		.H3    = "--http3-only",
+	}
+	for p in async.Protocol {
+		port := app.quic_port if p == .H3 else app.port
+		command := [?]string {
+			curl, flags[p], "-k", "-sS", "--max-time", "15", "-D", "-",
+			"-H", "x-padded: v", fmt.tprintf("https://127.0.0.1:%d/padded", port),
+		}
+		code, output, ok := h3e_execute(command[:])
+		testing.expectf(t, ok && code == 0, "%v curl: %d %s", p, code, output)
+		lower := strings.to_lower(output, context.temp_allocator)
+		testing.expectf(t, strings.contains(lower, "\r\nx-padded: padded value\r\n"), "%v: the value went out trimmed: %q", p, output)
+		testing.expectf(t, strings.has_suffix(output, "\r\n\r\n[v]"), "%v: answered: %q", p, output)
+	}
+	us_stop(t, app)
+	for p in async.Protocol {
+		testing.expectf(t, us_count(&app.resets, p) == 0, "%v: none reset (%d)", p, us_count(&app.resets, p))
+	}
 	us_end(t, app)
 }
 

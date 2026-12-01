@@ -1144,3 +1144,32 @@ h2_expects_continue_matches_the_one_expectation :: proc(t: ^testing.T) {
 	testing.expect(t, !h2_expects_continue({{"x-expect", "100-continue"}}))
 	testing.expect(t, !h2_expects_continue(nil))
 }
+
+// A padded field value is malformed over HTTP/2 (RFC 9113 section 8.2.1), and
+// the SP and HTAB at either end are not part of it (RFC 9110 section 5.5): the
+// response, trailer and tunnel fields go out without them, as subslices of the
+// handler's values. Other control bytes are left for the engine to refuse.
+@(test)
+h2_response_fields_trim_padded_values :: proc(t: ^testing.T) {
+	fields: [8]hpack.Field
+	names: [128]u8
+	headers := []http.Header{{"X-A", " a"}, {"X-B", "b\t"}, {"X-C", " \tc d\t "}, {"X-E", " "}}
+	built, ok := h2_response_fields(fields[:], names[:], 200, headers, 3, true)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(built), 6)
+	if len(built) != 6 {
+		return
+	}
+	for want, i in ([]string{"a", "b", "c d", ""}) {
+		testing.expectf(t, built[i + 1].value == want, "%s sent as %q", built[i + 1].name, built[i + 1].value)
+	}
+	at := uintptr(raw_data(built[3].value))
+	testing.expect(t, at == uintptr(raw_data(headers[2].value)) + 2, "the value is a subslice of the handler's")
+	// The section passes the engine's own field check.
+	_, invalid := http2.headers_validate(built, .Response)
+	testing.expect_value(t, invalid, nil)
+
+	// Trailers (status 0) are trimmed the same way.
+	trailers, trailed := h2_response_fields(fields[:], names[:], 0, []http.Header{{"X-Sum", "\tabc "}}, -1, false)
+	testing.expect(t, trailed && len(trailers) == 1 && trailers[0].value == "abc")
+}

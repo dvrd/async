@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### Field values are sent without SP and HTAB at either end
+
+A field value that a handler or a client set with leading or trailing SP or HTAB went out as given over HTTP/1.1, while over HTTP/2 and HTTP/3 the server reset the stream with INTERNAL_ERROR (the encoder refused the malformed section, RFC 9113 section 8.2.1, RFC 9114 section 4.2) and the clients refused the request with `.Invalid_Header`. That whitespace is not part of a field value (RFC 9110 section 5.5), so every protocol now sends the value without it: response heads, the 101 of a websocket upgrade, tunnel heads, HTTP/2 response trailers, request heads (`http.request_fields`, the HTTP/1 request encoders) and request trailers on every protocol (`v1.chunk_last_encode`, `h2_exchange_finish`, `h3_exchange_finish`). The new `http.header_value_trim` gives that form; it is a subslice, so nothing is copied. A value with another control byte (CR, LF, NUL, DEL) is refused as before; the capsules' wire-level checks (`http2.headers_validate`, `http3.section_check`) still refuse a padded value handed to them directly. **Hosts check:** a handler that set `" x"` now answers HTTP/2 and HTTP/3 requests where they were reset; nothing to change.
+
 ### The TLS Socket counts KeyUpdates toward its limit of records without data
 
 A read on the TLS `Socket` gives up with `io.Error.No_Progress` after 16 records in a row that carry no application data, but KeyUpdate messages did not count, so a peer that sent nothing but KeyUpdates kept the read busy without end. They count now, as every other client of the library counts them and as Go's crypto/tls does. **Hosts check:** nothing; a peer that sends 16 KeyUpdates in a row without data now fails the read.

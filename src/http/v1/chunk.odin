@@ -401,13 +401,14 @@ request_trailers_validate :: proc(trailers: []http.Header) -> http.Error {
 	}
 	section := 2
 	for field in trailers {
-		if !http.header_name_valid(field.name) || !http.header_value_valid(field.value) {
+		value := http.header_value_trim(field.value)
+		if !http.header_name_valid(field.name) || !http.header_value_valid(value) {
 			return .Invalid_Header
 		}
 		if forbidden_trailer(field.name) {
 			return .Reserved_Header
 		}
-		line := len(field.name) + len(field.value) + 4
+		line := len(field.name) + len(value) + 4
 		section += line
 		if line > CHUNK_LINE_LIMIT || section > CHUNK_TRAILER_LIMIT {
 			return .Header_Oversized
@@ -422,14 +423,15 @@ request_trailers_validate :: proc(trailers: []http.Header) -> http.Error {
 chunk_last_size :: proc(trailers: []http.Header) -> int {
 	n := len("0\r\n\r\n")
 	for field in trailers {
-		n += len(field.name) + len(field.value) + 4
+		n += len(field.name) + len(http.header_value_trim(field.value)) + 4
 	}
 
 	return n
 }
 
 // Writes the end of a chunked body: the last chunk ("0" CRLF), the trailer
-// fields and the CRLF that closes them (RFC 9112 section 7.1.2). Trailers
+// fields (each value without the SP and HTAB at either end,
+// http.header_value_trim) and the CRLF that closes them (RFC 9112 section 7.1.2). Trailers
 // request_trailers_validate refuses are refused with its error; a dst shorter
 // than chunk_last_size is .Destination_Undersized.
 chunk_last_encode :: proc(dst: []u8, trailers: []http.Header = nil) -> (int, http.Error) {
@@ -443,7 +445,7 @@ chunk_last_encode :: proc(dst: []u8, trailers: []http.Header = nil) -> (int, htt
 	for field in trailers {
 		n += copy(dst[n:], field.name)
 		n += copy(dst[n:], ": ")
-		n += copy(dst[n:], field.value)
+		n += copy(dst[n:], http.header_value_trim(field.value))
 		n += copy(dst[n:], "\r\n")
 	}
 	n += copy(dst[n:], "\r\n")

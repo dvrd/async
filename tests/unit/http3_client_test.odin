@@ -357,6 +357,31 @@ h3_exchange_finish_owns_its_trailer_values :: proc(t: ^testing.T) {
 	})
 }
 
+// h3_exchange_finish sends each trailer value without the SP and HTAB at
+// either end, which would make it malformed (RFC 9114 section 4.2), and still
+// refuses one with another control byte.
+@(test)
+h3_exchange_finish_trims_padded_trailer_values :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		x := new(H3_Exchange)
+		defer free(x)
+		x._self = x
+		x._task = &p.task
+		x._allocator = context.allocator
+		x._content_length = -1
+		testing.expect_value(t, h3_exchange_finish(x, []http.Header{{"X-Bad", " a\x00 "}}), General_Error.Invalid_Config)
+		testing.expect_value(t, h3_exchange_finish(x, []http.Header{{"X-Digest", " \tsum \t"}, {"X-Empty", " "}}), nil)
+		fields := h3_upload_trailers(x)
+		if testing.expect_value(t, len(fields), 2) {
+			testing.expect_value(t, fields[0].value, "sum")
+			testing.expect_value(t, fields[1].value, "")
+		}
+		delete(x._request_trailers, x._allocator)
+		delete(x._trailer_names, x._allocator)
+	})
+}
+
 @(private = "file")
 H3_Open_Probe :: struct {
 	r:       ^Runtime,
