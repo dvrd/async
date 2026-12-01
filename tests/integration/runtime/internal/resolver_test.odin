@@ -1032,6 +1032,57 @@ dns_connect_fails_when_every_address_fails :: proc(t: ^testing.T) {
 	}
 }
 
+// A connect that fails at once, inside begin_connect (the limited broadcast
+// address, a multicast one: no TCP connection can go there), counts as that
+// address's failure and starts the next attempt without the Connection
+// Attempt Delay (RFC 8305 section 5); it leaves no reactor slot behind.
+@(test)
+dns_connect_synchronous_failure_moves_to_the_next_address :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+		Case :: struct {
+			bad:      net.Address,
+			loopback: net.Address,
+		}
+		cases := []Case {
+			{net.IP4_Address{255, 255, 255, 255}, net.IP4_Loopback},
+			{net.IP4_Address{224, 0, 0, 1}, net.IP4_Loopback},
+			{net.IP6_Address{0xff00, 0, 0, 0, 0, 0, 0, 1}, net.IP6_Loopback},
+		}
+		for c in cases {
+			listener, listen_error := net.listen_tcp({c.loopback, 0})
+			if listen_error != nil {
+				testing.fail_now(t, "no loopback listener")
+			}
+			defer net.close(listener)
+			live, _ := net.bound_endpoint(listener)
+			s := new(DNS_Connect_Run)
+			defer free(s)
+			r: Runtime
+			assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 8}) == nil)
+			defer destroy(&r)
+			addresses := []net.Endpoint{{c.bad, live.port}, live}
+			started := dns_race_start(s, &r, .A_Only, addresses, 10 * time.Second, 2 * time.Second)
+			start(&r)
+			testing.expect(t, dns_race_wait(s, &r, 8 * time.Second))
+			testing.expectf(t, s.error.status == .Success, "%v: %v %v", c.bad, s.error.status, s.error.cause)
+			testing.expect_value(t, s.dial._index, 2)
+			testing.expect_value(t, s.in_use, 1)
+			elapsed := time.tick_diff(started, s.finished)
+			testing.expectf(t, elapsed < time.Second, "%v: connected %v after the dial began", c.bad, elapsed)
+			if s.error.status == .Success {
+				accepted, _, accept_error := net.accept_tcp(listener)
+				if accept_error == nil {
+					net.close(accepted)
+				}
+				_ = close(s.stream)
+			}
+			wait_idle(&r)
+			testing.expect_value(t, dns_race_slots(&r), 0)
+		}
+	}
+}
+
 // At most DNS_CONNECT_RACE attempts are in flight: with five silent
 // addresses, the fifth does not start a delay after the fourth.
 @(test)
