@@ -145,13 +145,12 @@ Run these commands separately from `task test`. The harness stages this checkout
 interop-autobahn: 301 cases, 298 passed, 3 expected failures, 0 unexpected failures
 ```
 
-An h2spec case fails when h2spec reports an error for it; an Autobahn case fails when its behavior or its close behavior is anything but `OK`, `NON-STRICT` or `INFORMATIONAL`, Autobahn's own passing verdicts. A failing case fails the command unless the suite's expected list names it: `tests/interop/conform/h2spec.expected` (ids as h2spec takes them, `http2/5.3.1/1`) and `tests/interop/conform/autobahn.expected` (`9.3.1`). Each entry has a comment that gives the reason, and only a failure that is right for the library goes there: a behaviour that RFC 9113 or RFC 6455 allows, or a limit the library sets on purpose. A failure that shows a library defect is fixed, not listed. A listed case that passes is reported and does not fail the command, since some depend on timing. The lists today:
+An h2spec case fails when h2spec reports an error for it; an Autobahn case fails when its behavior or its close behavior is anything but `OK`, `NON-STRICT` or `INFORMATIONAL`, Autobahn's own passing verdicts. A failing case fails the command unless the suite's expected list names it: `tests/interop/conform/h2spec.expected` (ids as h2spec takes them, `http2/5.3.1/1`) and `tests/interop/conform/autobahn.expected` (`2.10`). Each entry has a comment that gives the reason, and only a failure that is right for the library goes there: a behaviour that RFC 9113 or RFC 6455 allows, or a limit the library sets on purpose. A failure that shows a library defect is fixed, not listed. A listed case that passes is reported and does not fail the command, since some depend on timing. The lists today:
 
 | Case | Why it fails |
 | --- | --- |
 | h2spec `http2/5.3.1/1`, `http2/5.3.1/2` | A stream that depends on itself. RFC 7540 made it a PROTOCOL_ERROR; RFC 9113 dropped the rule with the priority scheme, and the library reads the dependency like any other (`frame_priority_read`, `src/http/v2/frame.odin`). |
 | Autobahn `2.10`, `2.11` | Ten Pings back to back. A session keeps one pending Pong and answers the latest Ping, which RFC 6455 section 5.5.3 allows; Autobahn notes the check is not required by the spec. |
-| Autobahn `9.3.1`, `9.4.1` | A 4 MiB message in 65537 frames, above the 65536-fragment ceiling of `WS_Session_Config.max_fragments`; the session closes with 1009. |
 
 CI runs both in the `conformance` job on Ubuntu 24.04.
 

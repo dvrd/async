@@ -48,10 +48,10 @@ H2_BODY :: "conformance response body: h2spec reads this over HTTP/2.\n"
 
 // Autobahn's largest case (9.x) sends 16 MiB in one message and in one
 // frame; the echo holds one such message queued. 9.3.1 and 9.4.1 split a
-// 4 MiB message into 64-octet fragments: 65536 of them, the most a session
-// takes.
+// 4 MiB message into 64-octet fragments, 65537 frames in all; max_fragments
+// may reach max_message_bytes, so the program allows one per byte.
 WS_BYTES :: 16 * mem.Megabyte + 64 * mem.Kilobyte
-WS_FRAGMENTS :: 65536
+WS_FRAGMENTS :: WS_BYTES
 
 handle_h2 :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	if async.request_closed(r) {

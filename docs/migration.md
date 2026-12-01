@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### HTTP/2 answers frames on closed and skipped streams, and its GOAWAY survives a connection error
+
+A peer's DATA or HEADERS on a stream it reset itself, or on a stream that was opened and has since been closed and reaped, is now a STREAM_CLOSED connection error (RFC 9113 section 5.1), as nghttp2 and Go answer it; it used to be dropped without an answer. A HEADERS frame on an identifier lower than the highest one seen that was never opened is a PROTOCOL_ERROR (section 5.1.1). Frames that arrive for a stream this side reset are still tolerated within their grace window, and streams refused without tracking still drop theirs against the unproductive-frame budget. The connection remembers the last 1024 identifiers a peer opened (256 bytes); older identifiers are treated as before. After a connection error the server and client now close with the lingering close, so the peer reads the GOAWAY instead of a TCP reset. **Hosts check:** a peer that kept sending on closed streams now loses its connection with a GOAWAY; such a peer was already out of spec.
+
 ### HTTP/2 and HTTP/3 refuse an empty port and port 0 in :authority
 
 An HTTP/1.1 request whose Host (or absolute-form target) has an empty port (`a:`) or port 0 (`a:0`, `a:00`) is answered 400, but HTTP/2 and HTTP/3 took the same authority in `:authority`, or in a Host field they check, and the request reached the handler. Neither names a service, so `http.field_authority_parse` now refuses both, IPv6 literals included (`[::1]:`, `[::1]:0`), whatever its flags: an HTTP/2 request is malformed (stream error PROTOCOL_ERROR) and an HTTP/3 one too (H3_MESSAGE_ERROR), and no handler runs. A nonzero port with leading zeros (`a:0443`) stays valid; the port's upper bound is still not checked there. **Hosts check:** a handler that read `request_authority` and handled an empty port or port 0 itself no longer sees those requests over HTTP/2 and HTTP/3.

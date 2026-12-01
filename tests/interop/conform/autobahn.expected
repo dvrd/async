@@ -13,12 +13,3 @@
 # so either case may pass.
 2.10  # 10 Pings with payload
 2.11  # 10 Pings with payload, sent octet by octet
-
-# A 4 MiB message in 64-octet fragments: Autobahn sends one Text or Binary
-# frame and 65536 continuation frames, 65537 in all (one of them empty). WS_Session_Config.max_fragments
-# is at most 65536, a bound on the per-message bookkeeping a peer can force, so
-# the session closes with 1009 (message too big), which RFC 6455 section 7.4.1
-# defines for a message too big to process. The 64 KiB-and-larger fragment
-# sizes of the same message (9.3.2 to 9.3.9, 9.4.2 to 9.4.9) pass.
-9.3.1  # text message, 64-octet fragments
-9.4.1  # binary message, 64-octet fragments
