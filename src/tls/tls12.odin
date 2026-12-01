@@ -64,6 +64,11 @@ tls12_server_hello_cipher :: proc(message: []u8) -> (u16, bool) {
 
 @(private)
 tls12_server_hello_accept :: proc(conn: ^Conn, message: []u8) -> Error {
+	// RFC 8446 section 4.1.4: the ServerHello after a HelloRetryRequest
+	// negotiates the version the retry did, TLS 1.3.
+	if conn.retry_transcript_size != 0 {
+		return server_hello_fail(conn, .Unsupported_TLS_Version)
+	}
 	if len(message) > len(conn.tls12.server_hello) {
 		return server_hello_fail(conn, .Message_Oversized)
 	}

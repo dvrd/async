@@ -1139,3 +1139,30 @@ tls12_auth_insecure_skip_verify_skips_the_chain_only :: proc(t: ^testing.T) {
 	_, forged := tls12_authenticate_server_key_exchange(&f.certs, f.ske, insecure, f.client, f.server, f.cipher, groups[:], schemes[:], f.now)
 	testing.expect_value(t, forged, Error(Authentication_Error.Invalid_Signature))
 }
+
+// A HelloRetryRequest settles TLS 1.3: a TLS 1.2 ServerHello after it is
+// refused (RFC 8446 section 4.1.4).
+@(test)
+tls12_server_hello_after_retry_is_refused :: proc(t: ^testing.T) {
+	storage: [512]u8
+	exts := [?]u8{0, 23, 0, 0, 0xff, 1, 0, 1, 0}
+	wire := tls12_test_server_hello(storage[:], exts[:])
+	for retried in ([]bool{false, true}) {
+		conn := new(Conn)
+		defer free(conn)
+		conn.phase = .Awaiting_Server_Hello
+		conn.config.server_name = "fixture.test"
+		if retried {
+			conn.retry_transcript_size = 36 + 8
+		}
+		e := tls12_server_hello_accept(conn, wire)
+		if retried {
+			testing.expect_value(t, e, Error(Hello_Error.Unsupported_TLS_Version))
+			testing.expect_value(t, conn.phase, Conn_Phase.Failed)
+			testing.expect(t, !conn.tls12.negotiated)
+		} else {
+			testing.expect_value(t, e, nil)
+			testing.expect(t, conn.tls12.negotiated)
+		}
+	}
+}
