@@ -186,3 +186,49 @@ jobs:
             echo "::error::failed under the address sanitizer:$failed"
             exit 1
           fi
+
+  # The conformance suites (docs/testing.md): h2spec against the HTTP/2 server
+  # facade and Autobahn|Testsuite (Docker) against the websocket echo, each
+  # failing on a case its expected list in tests/interop/conform does not name.
+  conformance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ASYNC_STRICT_ODIN: "1"
+      TASK_VERSION: v3.40.1
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned Odin fork commit
+        run: echo "ODIN_COMMIT=$(cat ODIN_COMMIT)" >> "$GITHUB_ENV"
+
+      - name: Check out the Odin fork
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ vars.ODIN_FORK_REPOSITORY }}
+          ref: ${{ env.ODIN_COMMIT }}
+          path: odin
+          token: ${{ secrets.ODIN_FORK_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm llvm-dev lld golang-go
+
+      - name: Install task
+        run: |
+          GOBIN="$RUNNER_TEMP/bin" go install "github.com/go-task/task/v3/cmd/task@$TASK_VERSION"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Build the Odin compiler
+        run: cd odin && ./build_odin.sh release
+
+      - name: Run h2spec
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:h2spec -- --report "$RUNNER_TEMP/h2spec.json"
+
+      - name: Run Autobahn|Testsuite
+        if: ${{ !cancelled() }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:autobahn -- --report "$RUNNER_TEMP/autobahn.json"
