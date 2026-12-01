@@ -1785,7 +1785,8 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Error {
 			kind      = .Early_Traffic_Secret,
 			level     = .Application,
 			direction = .Read,
-			cipher    = .TLS_AES_128_GCM_SHA256,
+			// 0-RTT is accepted only under the ticket's own suite.
+			cipher    = Cipher_Suite(state.claims.cipher),
 			secret    = state.early_secret[:],
 		}
 		return nil
@@ -2453,6 +2454,9 @@ Server_Resumption :: struct {
 	wire_size:                        int,
 	early_accepted, early_event_sent: bool,
 	early_secret:                     [32]u8,
+	// The handshake's clock (start_flight's now): tickets are opened and
+	// issued at the one time the caller gave, never at another clock's.
+	now:                              time.Time,
 }
 
 @(private)
@@ -2506,10 +2510,13 @@ server_resumption_prepare :: proc(owner: ^Server_Handshake, now: time.Time) -> E
 	}
 	state := cast(^Server_Resumption)raw_data(grant)
 	owner._resumption = state
+	state.now = now
 	state.claims.sni = ticket_hash(owner._hello.server_name)
 	state.claims.alpn = ticket_hash(owner._parameters.value.alpn)
 	state.claims.policy = server_resumption_policy(owner)
 	state.claims.policy_epoch = config.policy_epoch
+	// The selection is released with the ClientHello: the claim keeps it.
+	state.claims.cipher = u16(owner._selection.cipher)
 	credential, be := certificate_borrow(owner._flight.certificate, owner._flight.lease)
 	if be != nil {
 		return be
@@ -2604,6 +2611,8 @@ server_resumption_prepare :: proc(owner: ^Server_Handshake, now: time.Time) -> E
 		   index == 1 &&
 		   early != nil &&
 		   opened.early_capable &&
+		   // RFC 8446 section 4.2.10: the suite of the PSK's connection.
+		   opened.cipher == state.claims.cipher &&
 		   owner._parameters.value.mode == .QUIC &&
 		   !owner._retried {
 			sec := time.to_unix_seconds(now)
@@ -2653,7 +2662,7 @@ server_resumption_issue :: proc(owner: ^Server_Handshake, finished: []u8) -> boo
 	nonce: [16]u8
 	crypto.rand_bytes(nonce[:])
 	state.claims.psk = session_psk(master, nonce[:])
-	now := time.now()
+	now := state.now
 	state.claims.issued = time.to_unix_seconds(now)
 	lifetime := u32(owner._config.tickets.lifetime / time.Second)
 	state.claims.expires = state.claims.issued + i64(lifetime)
@@ -2771,7 +2780,9 @@ engine_server_ticket_keys_init :: proc(
 	keys._current.valid = true
 	keys._current.id = 1
 	crypto.rand_bytes(keys._current.secret[:])
-	keys._last_now = time.to_unix_seconds(time.now())
+	// The first ticket or rotation sets the clock: the keys read none of
+	// their own, so a caller's fixed current_time is the only time they see.
+	keys._last_now = min(i64)
 	return .None
 }
 
@@ -2791,9 +2802,10 @@ engine_server_ticket_keys_rotate :: proc(keys: ^Server_Ticket_Keys, now: time.Ti
 		return .Closed
 	}
 	sec := time.to_unix_seconds(now)
-	if sec < keys._last_now || sec > max(i64) - keys._max_age || keys._current.id == max(u64) {
+	if !server_ticket_clock_advance(keys, sec) || keys._current.id == max(u64) {
 		return .Clock
 	}
+	sec = keys._last_now
 	crypto.zero_explicit(&keys._previous, size_of(keys._previous))
 	keys._previous = keys._current
 	keys._previous.expires = sec + keys._max_age
@@ -2802,8 +2814,28 @@ engine_server_ticket_keys_rotate :: proc(keys: ^Server_Ticket_Keys, now: time.Ti
 		id    = keys._previous.id + 1,
 	}
 	crypto.rand_bytes(keys._current.secret[:])
-	keys._last_now = sec
 	return .None
+}
+
+// How far a time may run behind the latest the keys have seen: two
+// handshakes that read the clock in one order and take the lock in the
+// other, or a small step of the system clock. Further back is a clock that
+// ran backwards, which could reopen expired tickets, and is refused.
+@(private)
+SERVER_TICKET_CLOCK_SKEW :: i64(60)
+
+// Called under keys._mutex. Moves the keys' clock to sec unless sec is
+// further than the skew behind it; the clock itself never runs backwards.
+@(private)
+server_ticket_clock_advance :: proc(keys: ^Server_Ticket_Keys, sec: i64) -> bool {
+	if sec > max(i64) - keys._max_age {
+		return false
+	}
+	if keys._last_now != min(i64) && sec < keys._last_now - SERVER_TICKET_CLOCK_SKEW {
+		return false
+	}
+	keys._last_now = max(keys._last_now, sec)
+	return true
 }
 
 server_ticket_keys_close :: proc(keys: ^Server_Ticket_Keys) {
@@ -2834,10 +2866,14 @@ server_ticket_config_valid :: proc(config: ^Server_Ticket_Config) -> bool {
 }
 
 @(private)
-TICKET_PLAIN_SIZE :: 8 * 5 + 32 * 6 + 1 + 4 + 2 + SERVER_EARLY_CONTEXT_MAX + 1
+TICKET_PLAIN_SIZE :: 8 * 5 + 32 * 6 + 1 + 4 + 2 + SERVER_EARLY_CONTEXT_MAX + 1 + 2
 
 @(private)
 TICKET_WIRE_SIZE :: 8 + 12 + TICKET_PLAIN_SIZE + 16
+
+// A ticket of another size (one sealed before the cipher suite was a claim)
+// is skipped unopened. The NewSessionTicket fits Server_Resumption.wire.
+#assert(4 + 4 + 4 + 1 + 16 + 2 + TICKET_WIRE_SIZE + 2 + 8 <= 512)
 
 @(private)
 Server_Ticket_Claims :: struct {
@@ -2849,6 +2885,8 @@ Server_Ticket_Claims :: struct {
 	early_context:                            [SERVER_EARLY_CONTEXT_MAX]u8,
 	early_context_len:                        int,
 	early_capable:                            bool,
+	// The cipher suite of the connection that issued the ticket.
+	cipher:                                   u16,
 }
 
 @(private)
@@ -2882,11 +2920,10 @@ server_ticket_crypt :: proc(
 	keys := config.keys
 	sec := time.to_unix_seconds(now)
 	sync.mutex_lock(&keys._mutex)
-	if !keys._initialized || keys._closed || sec < keys._last_now {
+	if !keys._initialized || keys._closed || !server_ticket_clock_advance(keys, sec) {
 		sync.mutex_unlock(&keys._mutex)
 		return false
 	}
-	keys._last_now = sec
 	if seal {
 		key = keys._current
 	} else {
@@ -2933,6 +2970,8 @@ server_ticket_crypt :: proc(
 		copy(plain[at:], claims.early_context[:])
 		at += SERVER_EARLY_CONTEXT_MAX
 		plain[at] = 1 if claims.early_capable else 0
+		at += 1
+		plain[at], plain[at + 1] = u8(claims.cipher >> 8), u8(claims.cipher)
 		aes.seal_gcm(
 			&cipher,
 			wire[20:20 + TICKET_PLAIN_SIZE],
@@ -2974,7 +3013,10 @@ server_ticket_crypt :: proc(
 	copy(claims.early_context[:], plain[at:at + SERVER_EARLY_CONTEXT_MAX])
 	at += SERVER_EARLY_CONTEXT_MAX
 	claims.early_capable = plain[at] == 1
-	return claims.issued <= sec &&
+	at += 1
+	claims.cipher = u16(plain[at]) << 8 | u16(plain[at + 1])
+	// A ticket issued by a handshake whose clock read up to the skew later.
+	return claims.issued <= sec + SERVER_TICKET_CLOCK_SKEW &&
 		sec < claims.expires &&
 		claims.expires - claims.issued <= keys._max_age &&
 		(!claims.authenticated || sec < claims.peer_expires)

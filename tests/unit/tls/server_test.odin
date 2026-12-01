@@ -3272,3 +3272,146 @@ server_get_certificate_chooses_from_the_client_hello :: proc(t: ^testing.T) {
 		owner_test_clean(t, &a)
 	}
 }
+
+// A ticket records the cipher suite of the connection that issued it, and
+// 0-RTT is accepted only under that suite (RFC 8446 section 4.2.10). The same
+// ticket under another SHA-256 suite still resumes, without early data.
+@(test)
+server_accepts_early_data_only_under_the_tickets_cipher_suite :: proc(t: ^testing.T) {
+	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
+	defer certificate_destroy(identity)
+	for other_suite in ([]bool{false, true}) {
+		keys: Server_Ticket_Keys
+		assert(engine_server_ticket_keys_init(&keys) == .None)
+		defer server_ticket_keys_close(&keys)
+		replay: Anti_Replay
+		assert(engine_anti_replay_init(&replay, 1) == .None)
+		defer anti_replay_close(&replay)
+		profile := [1]u8{1}
+		early := Server_Early_Data_Config {
+			replay     = &replay,
+			profile    = profile[:],
+			compatible = early_test_compatible,
+			max_age    = time.Minute,
+		}
+		tickets := Server_Ticket_Config {
+			keys         = &keys,
+			lifetime     = time.Hour,
+			policy_epoch = 1,
+			early_data   = &early,
+		}
+		config := SERVER_HANDSHAKE_DEFAULT_CONFIG
+		config.tickets = &tickets
+		scope := Quic_Session_Scope {
+			server_name = "localhost",
+			profile     = profile[:],
+		}
+		session := early_test_ticket(identity, config, scope)
+		defer session_clear(&session)
+		testing.expect_value(t, session.ticket_len, TICKET_WIRE_SIZE)
+		now := time.now()
+		claims: Server_Ticket_Claims
+		defer crypto.zero_explicit(&claims, size_of(claims))
+		testing.expect(t, server_ticket_crypt(&tickets, &claims, session.ticket[:TICKET_WIRE_SIZE], false, now))
+		testing.expect_value(t, claims.cipher, u16(Cipher_Suite.TLS_AES_128_GCM_SHA256))
+		if other_suite {
+			// As if a ChaCha20-Poly1305 connection had issued it.
+			claims.cipher = u16(Cipher_Suite.TLS_CHACHA20_POLY1305_SHA256)
+			testing.expect(t, server_ticket_crypt(&tickets, &claims, session.ticket[:TICKET_WIRE_SIZE], true, now))
+		}
+		storage: [4096]u8
+		hello := early_test_hello(storage[:], &session, scope, true)
+		owner: Server_Handshake
+		testing.expect_value(t, early_test_admit(&owner, config, identity, hello, now), nil)
+		testing.expect(t, owner._resumed)
+		testing.expect_value(t, server_handshake_early_accepted(&owner), !other_suite)
+		if !other_suite {
+			event, _ := engine_server_handshake_peek(&owner)
+			testing.expect_value(t, event.kind, .Early_Traffic_Secret)
+			testing.expect_value(t, event.cipher, Cipher_Suite.TLS_AES_128_GCM_SHA256)
+		}
+		engine_server_handshake_abort(&owner)
+		engine_server_handshake_destroy(&owner)
+	}
+}
+
+// Tickets are sealed and opened at the time the caller gives, which may be a
+// fixed current_time far from the system clock, and tolerate a time a little
+// behind the latest seen (two handshakes that read the clock in one order and
+// take the keys' lock in the other). A clock further back is refused.
+@(test)
+server_tickets_follow_the_callers_clock :: proc(t: ^testing.T) {
+	keys: Server_Ticket_Keys
+	assert(engine_server_ticket_keys_init(&keys) == .None)
+	defer server_ticket_keys_close(&keys)
+	config := Server_Ticket_Config {
+		keys     = &keys,
+		lifetime = time.Hour,
+	}
+	fixed := time.time_add(time.now(), -365 * 24 * time.Hour)
+	claims := Server_Ticket_Claims {
+		issued  = time.to_unix_seconds(fixed),
+		expires = time.to_unix_seconds(fixed) + 3600,
+		cipher  = u16(Cipher_Suite.TLS_CHACHA20_POLY1305_SHA256),
+	}
+	wire: [TICKET_WIRE_SIZE]u8
+	testing.expect(t, server_ticket_crypt(&config, &claims, wire[:], true, fixed))
+	opened: Server_Ticket_Claims
+	testing.expect(t, server_ticket_crypt(&config, &opened, wire[:], false, fixed))
+	testing.expect_value(t, opened.cipher, claims.cipher)
+	testing.expect_value(t, opened.issued, claims.issued)
+
+	behind := time.time_add(fixed, -30 * time.Second)
+	testing.expect(t, server_ticket_crypt(&config, &opened, wire[:], false, behind))
+	testing.expect(t, server_ticket_crypt(&config, &opened, wire[:], false, fixed))
+	far_behind := time.time_add(fixed, -2 * time.Minute)
+	testing.expect(t, !server_ticket_crypt(&config, &opened, wire[:], false, far_behind))
+	testing.expect_value(t, engine_server_ticket_keys_rotate(&keys, far_behind), Server_Ticket_Error.Clock)
+	testing.expect_value(t, engine_server_ticket_keys_rotate(&keys, behind), Server_Ticket_Error.None)
+	// The rotated key still opens the ticket it sealed.
+	testing.expect(t, server_ticket_crypt(&config, &opened, wire[:], false, fixed))
+}
+
+// The NewSessionTicket carries the handshake's own time (start_flight's now),
+// not the system clock's, so a host with a fixed current_time can resume.
+@(test)
+server_issues_tickets_at_the_handshakes_time :: proc(t: ^testing.T) {
+	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
+	defer certificate_destroy(identity)
+	keys: Server_Ticket_Keys
+	assert(engine_server_ticket_keys_init(&keys) == .None)
+	defer server_ticket_keys_close(&keys)
+	tickets := Server_Ticket_Config {
+		keys         = &keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+	}
+	config := SERVER_HANDSHAKE_DEFAULT_CONFIG
+	config.tickets = &tickets
+	scope := Quic_Session_Scope {
+		server_name = "localhost",
+	}
+	// Inside the mtls fixtures' validity, years from the system clock.
+	fixed := time.from_nanoseconds(1790000000 * 1000000000)
+	owner: Server_Handshake
+	defer engine_server_handshake_destroy(&owner)
+	storage: [4096]u8
+	hello := early_test_hello(storage[:], nil, scope, false)
+	testing.expect_value(t, early_test_admit(&owner, config, identity, hello, fixed), nil)
+	for _ in 0 ..< 100 {
+		event, _ := engine_server_handshake_peek(&owner)
+		if event.kind == .None {
+			break
+		}
+		testing.expect(t, event.kind != .Fatal)
+		assert(engine_server_handshake_accept(&owner, event.id) == nil)
+	}
+	finished: [36]u8
+	_, e := finished_encode(finished[:], server_test_client_secret(&owner), transcript_snapshot(&owner._transcript))
+	assert(e == nil)
+	_, _, fe := engine_server_handshake_feed(&owner, .Handshake, finished[:])
+	testing.expect_value(t, fe, nil)
+	event, _ := engine_server_handshake_peek(&owner)
+	testing.expect(t, event.kind == .Handshake_Bytes && event.level == .Application)
+	testing.expect_value(t, owner._resumption.claims.issued, time.to_unix_seconds(fixed))
+}
