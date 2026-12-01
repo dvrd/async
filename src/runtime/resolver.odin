@@ -740,7 +740,7 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 	#partial switch status {
 	case .Ignore:
 	case .Retry:
-		dns_lane_retry(q, i)
+		dns_lane_retry(q, i, dns_retry_error(q._work.rx[:n]))
 	case .Follow_Alias:
 		_ = close(l._socket)
 		l._socket = {}
@@ -756,6 +756,18 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 	}
 
 	return true
+}
+
+// What a family that this answer moved past ends with if no server is left: a
+// SERVFAIL or REFUSED is the servers' trouble, reported as Timeout; any other
+// rcode (FORMERR, NOTIMP, ...) is Response_Error.
+dns_retry_error :: proc(p: []u8) -> DNS_Error {
+	rcode := int(p[3]) & 15 if len(p) >= 4 else 0
+	if rcode == 2 || rcode == 5 {
+		return {status = .Timeout}
+	}
+
+	return {status = .Response_Error}
 }
 
 // Family i's wait ran out. At the Resolution Delay that is the query's to
@@ -1057,17 +1069,20 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 	if flags & 0x8000 == 0 || flags & 0x7800 != 0 || flags & 0x0040 != 0 {
 		return .Malformed
 	}
-	// Some servers and rate limiters refuse without the question, with the
-	// header alone or with an EDNS OPT record after it. That says nothing about
-	// the name: try the next server, as for a full refusal.
-	refused := flags & 15 == 2 || flags & 15 == 5
+	// Every rcode but NOERROR and NXDOMAIN (SERVFAIL, REFUSED, FORMERR, NOTIMP
+	// and the rest) says this server cannot answer, not that the name lacks an
+	// address: try the next server (RFC 1034 section 5.3.3 step 4). Some
+	// servers and rate limiters answer so without the question, with the header
+	// alone or with an EDNS OPT record after it.
+	rcode := flags & 15
+	failed := rcode != 0 && rcode != 3
 	if dns_u16(p, 4) != 1 {
-		return .Retry if refused else .Malformed
+		return .Retry if failed else .Malformed
 	}
 	question: DNS_Name
 	n, ok := dns_read_name(p, 12, &question)
 	if !ok || len(p) - 12 - n < 4 {
-		return .Retry if refused else .Malformed
+		return .Retry if failed else .Malformed
 	}
 	if !dns_equal(&question, &q._work.aliases[l._aliases - 1]) || dns_u16(p, 12 + n) != l._type || dns_u16(p, 14 + n) != 1 {
 		return .Ignore
@@ -1075,15 +1090,11 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 	if flags & 0x200 != 0 {
 		return .Truncated
 	}
-	rcode := flags & 15
 	if rcode == 3 {
 		return .Name_Error
 	}
-	if refused {
+	if failed {
 		return .Retry
-	}
-	if rcode != 0 {
-		return .Response_Error
 	}
 	answers := dns_u16(p, 6)
 	total := answers + dns_u16(p, 8) + dns_u16(p, 10)

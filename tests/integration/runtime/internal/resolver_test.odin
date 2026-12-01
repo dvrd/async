@@ -205,7 +205,14 @@ DNS_Run :: struct {
 	done:        int,
 }
 
-dns_run_begin :: proc(s: ^DNS_Run, family: DNS_Family, attempt: time.Duration, delay: time.Duration = 0) -> bool {
+// next, when set, is a second nameserver the query asks after the fake one.
+dns_run_begin :: proc(
+	s: ^DNS_Run,
+	family: DNS_Family,
+	attempt: time.Duration,
+	delay: time.Duration = 0,
+	next: ^DNS_Fake = nil,
+) -> bool {
 	fake, ok := dns_fake_open()
 	if !ok {
 		return false
@@ -228,8 +235,14 @@ dns_run_begin :: proc(s: ^DNS_Run, family: DNS_Family, attempt: time.Duration, d
 		on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^DNS_Run)p).done, 1)},
 	}
 	assert(register(&s.runtime, &s.task) == nil)
+	servers := [2]net.Endpoint{s.fake.endpoint, {}}
+	count := 1
+	if next != nil {
+		servers[1] = next.endpoint
+		count = 2
+	}
 	config := DNS_Config {
-		nameservers      = []net.Endpoint{s.fake.endpoint},
+		nameservers      = servers[:count],
 		ids              = s.ids[:],
 		max_queries      = 4,
 		rounds           = 1,
@@ -514,6 +527,55 @@ dns_both_families_close_both_sockets_on_cancel :: proc(t: ^testing.T) {
 				testing.expect_value(t, len(dns_run_results(s)), 0)
 			}
 			dns_run_end(t, s, ok)
+		}
+	}
+}
+
+// A first nameserver that answers FORMERR or NOTIMP cannot answer this query,
+// which says nothing about the name: the family asks the next one and takes
+// its answer. With every server answering so, the query fails with
+// Response_Error.
+@(test)
+dns_server_failure_rcode_moves_to_the_next_server :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+
+		for rcode in ([]int{1, 4}) {
+			for second_answers in ([]bool{true, false}) {
+				s := new(DNS_Run)
+				defer free(s)
+				next, opened := dns_fake_open()
+				if !opened {
+					testing.fail_now(t, "no second fake nameserver")
+				}
+				defer net.close(next.socket)
+				if !dns_run_begin(s, .A_Only, 2 * time.Second, 0, &next) {
+					testing.fail_now(t, "no fake nameserver")
+				}
+				first, second: DNS_Fake_Question
+				ok := dns_fake_receive(&s.fake, &first) && dns_fake_answer(&s.fake, &first, rcode, false)
+				ok = ok && dns_fake_receive(&next, &second)
+				if second_answers {
+					ok = ok && dns_fake_answer(&next, &second, 0, true)
+				} else {
+					ok = ok && dns_fake_answer(&next, &second, rcode, false)
+				}
+				if ok {
+					dns_run_wait(s)
+					results := dns_run_results(s)
+					if second_answers {
+						testing.expect_value(t, s.status, DNS_Status.Success)
+						testing.expect_value(t, len(results), 1)
+						if len(results) == 1 {
+							testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V4, 443})
+						}
+					} else {
+						testing.expect_value(t, s.status, DNS_Status.Response_Error)
+						testing.expect_value(t, len(results), 0)
+					}
+				}
+				dns_run_end(t, s, ok)
+			}
 		}
 	}
 }

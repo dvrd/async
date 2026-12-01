@@ -427,17 +427,42 @@ dns_refusal_with_records_but_no_question_moves_to_the_next_server :: proc(t: ^te
 		reply[5] = 0
 	}
 
-	// The same reply as a success or another error is malformed, and one that
-	// is not a response, or not for this query, is not accepted.
+	// Any other server failure moves on the same way (NOTIMP here). The same
+	// reply as a success or NXDOMAIN is malformed, and one that is not a
+	// response, or not for this query, is not accepted.
+	reply[2], reply[3] = 0x81, 0x84
+	testing.expect_value(t, dns_decode(&s.q, reply[:], 0), DNS_Status.Retry)
 	reply[3] = 0x80
 	testing.expect_value(t, dns_decode(&s.q, reply[:], 0), DNS_Status.Malformed)
-	reply[3] = 0x84
+	reply[3] = 0x83
 	testing.expect_value(t, dns_decode(&s.q, reply[:], 0), DNS_Status.Malformed)
 	reply[2], reply[3] = 0x01, 0x82
 	testing.expect_value(t, dns_decode(&s.q, reply[:], 0), DNS_Status.Malformed)
 	reply[2] = 0x81
 	reply[1] ~= 1
 	testing.expect_value(t, dns_decode(&s.q, reply[:], 0), DNS_Status.Ignore)
+}
+
+// With the question present, NXDOMAIN says the name does not exist, and
+// every rcode but NOERROR and NXDOMAIN says only that this server cannot
+// answer: the family moves to the next server (RFC 1034 section 5.3.3).
+// Running out of servers after SERVFAIL or REFUSED is a timeout, after any
+// other rcode a response error.
+@(test)
+dns_rcode_with_the_question_names_the_next_step :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+
+	for rcode in 1 ..< 16 {
+		dns_test_init(&s)
+		n := dns_test_response(&s, 0)
+		dns_put16(s.rx[:], 2, 0x8180 | rcode)
+		want := DNS_Status.Name_Error if rcode == 3 else .Retry
+		testing.expectf(t, dns_decode(&s.q, s.rx[:n], 0) == want, "rcode %d: want %v", rcode, want)
+		testing.expect_value(t, s.q._count, 0)
+
+		exhausted := DNS_Status.Timeout if rcode == 2 || rcode == 5 else .Response_Error
+		testing.expectf(t, dns_retry_error(s.rx[:n]).status == exhausted, "rcode %d: exhausted %v", rcode, exhausted)
+	}
 }
 
 // Both families follow one CNAME chain in the workspace: the second family to
