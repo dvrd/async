@@ -50,6 +50,9 @@ DNS_Connect :: rt.DNS_Connect
 begin_dns_connect :: rt.begin_dns_connect
 finish_dns_connect :: rt.finish_dns_connect
 close_dns_connect :: rt.close_dns_connect
+DNS_CONNECT_ATTEMPT_DELAY :: rt.DNS_CONNECT_ATTEMPT_DELAY
+DNS_CONNECT_MIN_ATTEMPT_DELAY :: rt.DNS_CONNECT_MIN_ATTEMPT_DELAY
+DNS_CONNECT_RACE :: rt.DNS_CONNECT_RACE
 
 // runtime/runtime.odin
 // The runtime's own causes, which are the facades' too: the root's Error

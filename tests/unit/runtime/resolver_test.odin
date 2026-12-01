@@ -665,3 +665,68 @@ dns_connect_attempts_share_the_deadline :: proc(t: ^testing.T) {
 	deadline.at = now - second
 	testing.expect_value(t, dns_connect_deadline(now, deadline, 2), deadline)
 }
+
+// RFC 8305 section 4: the connect attempts take the two families in turn, one
+// address each (a First Address Family Count of 1), the preferred family
+// first; the larger family's rest follows, each family in its own order.
+@(test)
+dns_connect_order_interleaves_the_families :: proc(t: ^testing.T) {
+	a1 := net.Endpoint{net.IP4_Address{192, 0, 2, 1}, 443}
+	a2 := net.Endpoint{net.IP4_Address{192, 0, 2, 2}, 443}
+	a3 := net.Endpoint{net.IP4_Address{192, 0, 2, 3}, 443}
+	b1 := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 0, 0, 0, 0, 0, 1}, 443}
+	b2 := net.Endpoint{net.IP6_Address{0x2001, 0xdb8, 0, 0, 0, 0, 0, 2}, 443}
+	Case :: struct {
+		addresses:  []net.Endpoint,
+		prefer_ip6: bool,
+		want:       []net.Endpoint,
+	}
+	for c in ([]Case {
+			{{a1, a2, a3, b1, b2}, false, {a1, b1, a2, b2, a3}},
+			{{b1, b2, a1, a2, a3}, true, {b1, a1, b2, a2, a3}},
+			// The preferred family comes first wherever it sits in the list.
+			{{a1, a2, a3, b1, b2}, true, {b1, a1, b2, a2, a3}},
+			{{a1, b1, b2}, false, {a1, b1, b2}},
+			{{a1, b1, b2}, true, {b1, a1, b2}},
+			// No address of the preferred family: the other one in order.
+			{{a1, a2}, true, {a1, a2}},
+			{{b1, b2}, false, {b1, b2}},
+			{{a1}, false, {a1}},
+		}) {
+		for want, k in c.want {
+			i := dns_connect_order(c.addresses, c.prefer_ip6, k)
+			testing.expectf(t, i >= 0 && c.addresses[i] == want, "%v prefer_ip6=%v, attempt %d: index %d", c.addresses, c.prefer_ip6, k, i)
+		}
+		testing.expect_value(t, dns_connect_order(c.addresses, c.prefer_ip6, len(c.addresses)), -1)
+		testing.expect_value(t, dns_connect_order(c.addresses, c.prefer_ip6, -1), -1)
+	}
+	testing.expect_value(t, dns_connect_order(nil, false, 0), -1)
+}
+
+// The Connection Attempt Delay: zero is the RFC 8305 default of 250 ms, a
+// shorter one than 10 ms is raised to that floor, and a negative one is
+// refused.
+@(test)
+dns_connect_attempt_delay_defaults_and_floor :: proc(t: ^testing.T) {
+	s := new(DNS_Test_State)
+	defer free(s)
+	dns_test_init(s)
+	s.q._self = &s.q
+	d: DNS_Connect
+	Case :: struct {
+		delay, want: time.Duration,
+	}
+	for c in ([]Case {
+			{0, DNS_CONNECT_ATTEMPT_DELAY},
+			{time.Millisecond, DNS_CONNECT_MIN_ATTEMPT_DELAY},
+			{100 * time.Millisecond, 100 * time.Millisecond},
+			{2 * time.Second, 2 * time.Second},
+		}) {
+		d = {}
+		testing.expect_value(t, begin_dns_connect(&d, &s.q, c.delay).status, DNS_Status.Success)
+		testing.expect_value(t, d._delay, c.want)
+	}
+	d = {}
+	testing.expect_value(t, begin_dns_connect(&d, &s.q, -time.Millisecond).status, DNS_Status.Invalid_Config)
+	testing.expect_value(t, DNS_CONNECT_ATTEMPT_DELAY, 250 * time.Millisecond)
+}

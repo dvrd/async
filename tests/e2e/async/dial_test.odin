@@ -148,6 +148,107 @@ resolve_both_families_waits_the_resolution_delay :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
+// A nameserver that answers the next two questions: A with two TEST-NET-1
+// addresses (RFC 5737; they drop every SYN) and AAAA with ::1.
+dial_fake_answers_silent_a_and_loopback_aaaa :: proc(socket: net.UDP_Socket) {
+	for _ in 0 ..< 2 {
+		packet: [512]u8
+		n, from, error := net.recv_udp(socket, packet[:])
+		if error != nil || n < 17 {
+			return
+		}
+		at := 12
+		for at < n && packet[at] != 0 {
+			at += int(packet[at]) + 1
+		}
+		if at + 5 > n {
+			continue
+		}
+		type := int(packet[at + 1]) << 8 | int(packet[at + 2])
+		size := at + 5
+		packet[2], packet[3] = 0x81, 0x80
+		if type == 1 {
+			packet[7] = 2
+			for last in ([]u8{1, 2}) {
+				answer := [16]u8{0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 192, 0, 2, last}
+				size += copy(packet[size:], answer[:])
+			}
+		} else {
+			packet[7] = 1
+			answer := [12]u8{0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 0, 0, 16}
+			size += copy(packet[size:], answer[:])
+			// ::1
+			packet[size + 15] = 1
+			size += 16
+		}
+		_, _ = net.send_udp(socket, packet[:size], from)
+	}
+}
+
+// A name resolves to two silent IPv4 addresses and a listening ::1. The dial
+// races them as RFC 8305 asks: the families interleaved, so ::1 is the second
+// attempt, started 250 ms after the first while that one is still pending.
+// It connects well before the first attempt's share of the deadline (5 s of
+// 10 s) would have run out. A negative connect_attempt_delay is invalid.
+@(test)
+dial_races_past_a_silent_address :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	r: async.Runtime
+	new_runtime(&r)
+	listener, listen_error := net.listen_tcp({net.IP6_Loopback, 0})
+	if listen_error != nil {
+		testing.fail_now(t, "no IPv6 loopback listener")
+	}
+	defer net.close(listener)
+	live, _ := net.bound_endpoint(listener)
+	nameserver, bound := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	assert(bound == nil)
+	defer net.close(nameserver)
+	assert(net.set_option(nameserver, .Receive_Timeout, 5 * time.Second) == nil)
+	endpoint, named := net.bound_endpoint(nameserver)
+	assert(named == nil)
+	worker := thread.create_and_start_with_poly_data(nameserver, dial_fake_answers_silent_a_and_loopback_aaaa)
+
+	client := new(Peer, allocator)
+	defer free(client, allocator)
+	client.client = true
+	client.dial = {
+		host        = "race.test",
+		port        = live.port,
+		nameservers = []net.Endpoint{endpoint},
+		dns_rounds  = 1,
+	}
+	start := time.tick_now()
+	peer_dial(client, &r)
+
+	accepted, _, accept_error := net.accept_tcp(listener)
+	elapsed := time.tick_since(start)
+	testing.expect_value(t, accept_error, net.Accept_Error.None)
+	if accept_error == .None {
+		net.close(accepted)
+	}
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
+	peer_expect_no_error(t, "client", client)
+	testing.expect_value(t, client.handshakes, 1)
+	testing.expectf(t, elapsed < 2 * time.Second, "connected %v after the dial began", elapsed)
+
+	invalid := new(Peer, allocator)
+	defer free(invalid, allocator)
+	invalid.dial = {
+		host                  = "127.0.0.1",
+		port                  = live.port,
+		connect_attempt_delay = -1,
+	}
+	peer_dial(invalid, &r)
+	testing.expect(t, sync.sema_wait_with_timeout(&invalid.finished, 10 * time.Second))
+	testing.expect_value(t, invalid.begin_error, async.Error(async.General_Error.Invalid_Config))
+
+	end_runtime(t, &r)
+}
+
 // A client and a server Stream in one runtime: the dial resolves the literal,
 // connects, and both ends negotiate h2 before the client's payload echoes back.
 @(test)

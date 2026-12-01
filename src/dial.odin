@@ -43,25 +43,25 @@ Dial_TLS :: struct {
 
 Dial_Config :: struct {
 	// A DNS name or an IP literal, and the TCP port.
-	host:                 string,
-	port:                 int,
+	host:                  string,
+	port:                  int,
 	// Bounds DNS, connect and the TLS handshake together. Required.
-	deadline:             Deadline,
+	deadline:              Deadline,
 	// For a name: 1 to 8 nameservers. dns_ids are the query IDs, prepared
 	// beforehand with prepare_dns_ids (which may block, so not from a
 	// callback) and borrowed until the dial completes. Empty: the dial draws
 	// DIAL_DNS_IDS fresh IDs of its own from the system's CSPRNG, as a TLS
 	// handshake draws its random. Not needed for an IP literal.
-	nameservers:          []net.Endpoint,
-	dns_ids:              []u16,
+	nameservers:           []net.Endpoint,
+	dns_ids:               []u16,
 	// Rounds over the nameservers, and the wait for one answer. Zero is
 	// DIAL_DNS_ROUNDS and DIAL_DNS_ATTEMPT_TIMEOUT.
-	dns_rounds:           int,
-	dns_attempt_timeout:  time.Duration,
+	dns_rounds:            int,
+	dns_attempt_timeout:   time.Duration,
 	// With both families: how long the lookup waits for the second family
 	// once the first has answered with addresses. Zero is DNS_RESOLUTION_DELAY
 	// (50 ms, RFC 8305 section 3).
-	dns_resolution_delay: time.Duration,
+	dns_resolution_delay:  time.Duration,
 	// Which address families to resolve. Nil means .Both_A_First; a caller who
 	// wants one family only says so (DNS_Family's own zero value is A_Only, so
 	// the field is a Maybe). .Both_A_First and .Both_AAAA_First ask A and AAAA
@@ -69,15 +69,24 @@ Dial_Config :: struct {
 	// with whichever families answered with addresses, the named family's
 	// first, and one family's failure (a timeout, SERVFAIL, a truncated answer)
 	// no longer fails it while the other has addresses. NXDOMAIN from either
-	// fails it. The connect tries the addresses in that order once the lookup
-	// is done. An address policy sees every resolved family.
-	family:               Maybe(DNS_Family),
+	// fails it. An address policy sees every resolved family.
+	family:                Maybe(DNS_Family),
+	// The TCP connect races the resolved addresses as RFC 8305 (Happy
+	// Eyeballs v2) sections 4 and 5 do: the families interleaved, the
+	// preferred one first; each next attempt starts once the one before has
+	// been pending for this delay, or at once when it fails; the first
+	// connection wins and the others are closed. Zero is
+	// DNS_CONNECT_ATTEMPT_DELAY (250 ms); below DNS_CONNECT_MIN_ATTEMPT_DELAY
+	// (10 ms) is raised to it; negative is invalid. A dial holds up to
+	// DNS_CONNECT_RACE sockets (reactor slots) while it races; the TLS
+	// handshake runs over the winner alone.
+	connect_attempt_delay: time.Duration,
 	// Refuses resolved addresses before any connect. Nil allows all.
-	address_policy:       Address_Policy,
-	policy_user:          rawptr,
+	address_policy:        Address_Policy,
+	policy_user:           rawptr,
 	// Nil dials plain TCP.
-	tls:                  Maybe(Dial_TLS),
-	stream:               Stream_Config,
+	tls:                   Maybe(Dial_TLS),
+	stream:                Stream_Config,
 }
 
 // Backs the empty, non-nil root_cas that asks the TLS capsule for the platform's
@@ -141,6 +150,7 @@ Stream_Dial :: struct {
 	connect:     DNS_Connect,
 	resolving:   bool,
 	connecting:  bool,
+	delay:       time.Duration,
 	tls:         Maybe(Dial_TLS),
 	deadline:    Deadline,
 	server_name: [DIAL_HOST_MAX]u8,
@@ -158,7 +168,7 @@ dial_begin :: proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error {
 	r := task.runtime
 	settings, valid := stream_config(r, config.stream)
 	_, secure := config.tls.?
-	if !valid || (secure && task.on_cancel == nil) {
+	if !valid || (secure && task.on_cancel == nil) || config.connect_attempt_delay < 0 {
 		return General_Error.Invalid_Config
 	}
 	s^ = {
@@ -178,7 +188,7 @@ dial_begin :: proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error {
 		return stream_unwind(s, allocation)
 	}
 	s._dial = d
-	d.tls, d.deadline = config.tls, config.deadline
+	d.tls, d.deadline, d.delay = config.tls, config.deadline, config.connect_attempt_delay
 
 	if options, ok := config.tls.?; ok {
 		name := options.server_name if options.server_name != "" else config.host
@@ -231,8 +241,8 @@ dial_finish :: proc(s: ^Stream) -> Error {
 			stream_dial_release(s)
 			return stream_fail(s, error)
 		}
-		// Connect to the very set the policy accepted.
-		if begin := begin_dns_connect(&d.connect, &d.resolve._query); begin.status != .Success {
+		// Connect to the very set the policy accepted, racing its addresses.
+		if begin := begin_dns_connect(&d.connect, &d.resolve._query, d.delay); begin.status != .Success {
 			s._dns_error = begin
 			stream_dial_release(s)
 			return stream_fail(s, error_from_dns(begin))
@@ -405,7 +415,7 @@ stream_client_handshake_done :: proc(op: ^tls_api.Async_Handshake_Operation) {
 	}
 }
 
-// Ends the dial's DNS query and connect attempt, if any, and frees the
+// Ends the dial's DNS query and connect attempts, if any, and frees the
 // resolver workspace. The Stream keeps its dial state for the server name.
 @(private)
 stream_dial_release :: proc(s: ^Stream) {

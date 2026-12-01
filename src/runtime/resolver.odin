@@ -1417,31 +1417,65 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 }
 
 // Borrows Query and its workspace through completion. Only numeric connect
-// attempts are retried. No application reads/writes occur in this helper.
-// The addresses are tried in turn, each within its share of the query's
-// deadline (dns_connect_deadline), so one that never answers leaves time for
-// the next.
+// attempts are made. No application reads/writes occur in this helper.
+//
+// The addresses race as RFC 8305 (Happy Eyeballs v2) sections 4 and 5 ask:
+// in the order dns_connect_order gives (the families interleaved, the
+// preferred one first), the first attempt starts at once and each next one a
+// Connection Attempt Delay after the one before, while the earlier ones are
+// still pending; a failed attempt starts the next at once. The first connect
+// to succeed wins, and every other attempt still in flight is closed. At most
+// DNS_CONNECT_RACE attempts are in flight together, so a dial holds up to that
+// many reactor slots (fewer when the runtime has fewer free: the next attempt
+// then waits for one of this dial's own to end). Each attempt is also bounded
+// by its share of the query's deadline (dns_connect_deadline), so a silent
+// address frees its slot for the next when the race cannot hold both.
 DNS_Connect :: struct {
 	_self:             ^DNS_Connect,
 	_query:            ^DNS_Query,
-	_connecting:       Connecting_Socket,
-	_attempt:          Deadline,
+	_attempts:         [DNS_CONNECT_RACE]DNS_Connect_Attempt,
+	// When the next attempt may start while others are pending.
+	_next:             Deadline,
+	_delay:            time.Duration,
+	// The attempts started (or that failed to start), in dns_connect_order.
 	_index:            int,
 	_query_generation: u64,
-	_active, _done:    bool,
+	_done:             bool,
 	_error:            DNS_Error,
 }
+
+// One connect attempt of a DNS_Connect race.
+DNS_Connect_Attempt :: struct {
+	_connecting: Connecting_Socket,
+	_deadline:   Deadline,
+	_active:     bool,
+}
+
+// RFC 8305 section 5's recommended Connection Attempt Delay: how long an
+// attempt is pending before the next address is tried beside it.
+DNS_CONNECT_ATTEMPT_DELAY :: 250 * time.Millisecond
+
+// The shortest Connection Attempt Delay; a shorter one is raised to it (RFC
+// 8305 section 5: the delay MUST have a lower bound, which SHOULD be no less
+// than 10 ms).
+DNS_CONNECT_MIN_ATTEMPT_DELAY :: 10 * time.Millisecond
+
+// The most connect attempts one DNS_Connect has in flight at once, and so the
+// most reactor slots it holds.
+DNS_CONNECT_RACE :: 4
 
 // The shortest share of the deadline one connect attempt gets, unless less
 // than that is left.
 DNS_CONNECT_MIN_ATTEMPT :: 2 * time.Second
 
-// The deadline of a connect attempt made at now with remaining addresses left
-// to try, the current one included: an even share of what is left of deadline,
-// but at least DNS_CONNECT_MIN_ATTEMPT (all that is left when it is less), as
-// Go's partialDeadline gives. An address whose SYNs are dropped (a broken IPv6
-// route, a firewall) so ends its attempt before the next must start (RFC 8305
-// section 5) instead of spending the whole deadline.
+// The deadline of a connect attempt started at now with remaining addresses
+// left to start, the current one included: an even share of what is left of
+// deadline, but at least DNS_CONNECT_MIN_ATTEMPT (all that is left when it is
+// less), as Go's partialDeadline gives. Racing does not need it while slots
+// are free, but an address whose SYNs are dropped (a broken IPv6 route, a
+// firewall) so ends its attempt and frees its slot for the next when the race
+// is full or the runtime has a single free slot, instead of spending the whole
+// deadline.
 dns_connect_deadline :: proc(now: i64, deadline: Deadline, remaining: int) -> Deadline {
 	left := deadline.at - now
 	if left <= 0 {
@@ -1455,8 +1489,53 @@ dns_connect_deadline :: proc(now: i64, deadline: Deadline, remaining: int) -> De
 	return {epoch = deadline.epoch, at = now + share}
 }
 
-begin_dns_connect :: proc(d: ^DNS_Connect, q: ^DNS_Query) -> DNS_Error {
-	if d == nil || q == nil || q._self != q {
+// The index in addresses of the k-th address to try, RFC 8305 section 4: the
+// two families interleaved, one address of each in turn (a First Address
+// Family Count of 1), the preferred family (IPv6 with prefer_ip6, else IPv4)
+// first, each family in its own order; the rest of the larger family follows.
+// -1 when k is past the end.
+dns_connect_order :: proc(addresses: []net.Endpoint, prefer_ip6: bool, k: int) -> int {
+	preferred :: proc(e: net.Endpoint, prefer_ip6: bool) -> bool {
+		_, ip6 := e.address.(net.IP6_Address)
+		return ip6 == prefer_ip6
+	}
+	if k < 0 || k >= len(addresses) {
+		return -1
+	}
+	first := 0
+	for e in addresses {
+		if preferred(e, prefer_ip6) {
+			first += 1
+		}
+	}
+	second := len(addresses) - first
+	pairs := min(first, second)
+	// The family and the rank within it of the k-th attempt.
+	from_first: bool
+	rank: int
+	if k < 2 * pairs {
+		from_first, rank = k % 2 == 0, k / 2
+	} else {
+		from_first, rank = first > second, k - pairs
+	}
+	for e, i in addresses {
+		if preferred(e, prefer_ip6) != from_first {
+			continue
+		}
+		if rank == 0 {
+			return i
+		}
+		rank -= 1
+	}
+
+	return -1
+}
+
+// attempt_delay is the Connection Attempt Delay: zero is
+// DNS_CONNECT_ATTEMPT_DELAY, a value below DNS_CONNECT_MIN_ATTEMPT_DELAY is
+// raised to it, and a negative one is invalid.
+begin_dns_connect :: proc(d: ^DNS_Connect, q: ^DNS_Query, attempt_delay: time.Duration = 0) -> DNS_Error {
+	if d == nil || q == nil || q._self != q || attempt_delay < 0 {
 		return {status = .Invalid_Config}
 	}
 	if d._self != nil && !d._done {
@@ -1477,11 +1556,16 @@ begin_dns_connect :: proc(d: ^DNS_Connect, q: ^DNS_Query) -> DNS_Error {
 			return {status = .Invalid_Config}
 		}
 	}
+	delay := attempt_delay
+	if delay == 0 {
+		delay = DNS_CONNECT_ATTEMPT_DELAY
+	}
 
 	d^ = DNS_Connect {
 		_self             = d,
 		_query            = q,
 		_query_generation = q._generation,
+		_delay            = max(delay, DNS_CONNECT_MIN_ATTEMPT_DELAY),
 	}; return {}
 }
 
@@ -1513,54 +1597,111 @@ finish_dns_connect :: proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error
 		}
 	}
 
+	r := q._runtime
 	results := dns_results(q)
+	prefer_ip6 := q._family == .AAAA_Only || q._family == .Both_AAAA_First
 
-	if d._index >= len(results) {
-		d._done = true
+	if cancelled(q._owner) {
+		return dns_connect_end(d, {status = .Cancelled})
+	}
 
-		if q._error.status != .Success {
-			d._error = q._error
-		} else if d._error.status == .Success {
-			d._error = {
-				status = .No_Data,
+	for {
+		// Every attempt in flight is polled, which arms its socket again: the
+		// scheduler clears the waits before each run.
+		active := 0
+		for &a in d._attempts {
+			if !a._active {
+				continue
+			}
+			socket, error := finish_connect(a._connecting, a._deadline)
+			if error == .Pending {
+				active += 1
+				continue
+			}
+			if error == nil {
+				a._active = false
+				d._error = {}
+				dns_connect_end(d, {})
+				return socket, .Done, {}
+			}
+			// finish_connect closed it on a timeout or a refusal; any other
+			// failure leaves it to close here.
+			_ = close_connect(a._connecting)
+			a._active = false
+			if _, result, failure := dns_connect_failure(d, error); result == .Done {
+				return {}, result, failure
 			}
 		}
 
-		return {}, .Done, d._error
-	}
-
-	if !d._active {
-		d._attempt = dns_connect_deadline(reactor_now(&q._runtime.reactor), q._deadline, len(results) - d._index)
-		connecting, error := begin_connect(q._runtime, q._owner, results[d._index], d._attempt)
-
-		if error != nil {
-			return dns_connect_failure(d, error)
+		now := reactor_now(&r.reactor)
+		if now >= q._deadline.at {
+			return dns_connect_end(d, {status = .Timeout})
 		}
 
-		d._connecting = connecting
-		d._active = true
-	}
+		// The next address, once the one before has been pending for the
+		// delay, or at once when none is pending.
+		blocked := false
+		if d._index < len(results) && active < DNS_CONNECT_RACE && (active == 0 || now >= d._next.at) {
+			address := results[dns_connect_order(results, prefer_ip6, d._index)]
+			attempt := dns_connect_deadline(now, q._deadline, len(results) - d._index)
+			connecting, error := begin_connect(r, q._owner, address, attempt)
 
-	socket, error := finish_connect(d._connecting, d._attempt)
-	if error == .Pending {
+			if error == General_Error.Capacity && active > 0 {
+				// No free reactor slot: wait for one of this dial's attempts
+				// to end.
+				blocked = true
+			} else {
+				d._index += 1
+				if error != nil {
+					if _, result, failure := dns_connect_failure(d, error); result == .Done {
+						return {}, result, failure
+					}
+					continue
+				}
+				for &a in d._attempts {
+					if !a._active {
+						a = {
+							_connecting = connecting,
+							_deadline   = attempt,
+							_active     = true,
+						}
+						break
+					}
+				}
+				d._next = {
+					epoch = q._epoch,
+					at    = min(q._deadline.at, now + min(i64(d._delay), max(i64) - now)),
+				}
+				continue
+			}
+		}
+
+		if active == 0 {
+			// Every address was tried and failed: the last failure.
+			if d._error.status == .Success {
+				d._error = {status = .No_Data}
+			}
+			return dns_connect_end(d, d._error)
+		}
+		if !blocked && d._index < len(results) && active < DNS_CONNECT_RACE {
+			switch error := sleep_until_earlier(r, d._next); error {
+			case nil:
+				continue
+			case .Pending:
+			case:
+				return dns_connect_end(d, {status = .Network, cause = error})
+			}
+		}
+
 		return {}, .Waiting, {status = .Pending}
 	}
-	if error != nil {
-		return dns_connect_failure(d, error)
-	}
-	d._active = false
-	d._done = true
-	d._error = {}
-
-	return socket, .Done, {}
 }
 
+// Records a failed attempt. A refused or unreachable address, or one whose
+// share of the deadline ran out while the query's has not, gives way to the
+// next at once: the result is .Yield while the dial goes on. Any other
+// failure ends the dial (.Done), closing every attempt still in flight.
 dns_connect_failure :: proc(d: ^DNS_Connect, error: Error) -> (Socket, Resume_Result, DNS_Error) {
-	if d._active {
-		_ = close_connect(d._connecting)
-		d._active = false
-	}
-
 	d._error = {
 		status = .Network,
 		cause  = error,
@@ -1572,19 +1713,31 @@ dns_connect_failure :: proc(d: ^DNS_Connect, error: Error) -> (Socket, Resume_Re
 		d._error.status = .Cancelled
 	}
 
-	// A refused or unreachable address, or one whose share of the deadline ran
-	// out while the query's has not, gives way to the next.
 	q := d._query
-	if is_network_error(error) || (is_timeout(error) && reactor_now(&q._runtime.reactor) < q._deadline.at) {
-		d._index += 1
-		if d._index < len(dns_results(q)) {
-			return {}, .Yield, {status = .Pending}
+	now := reactor_now(&q._runtime.reactor)
+	if is_network_error(error) || (is_timeout(error) && now < q._deadline.at) {
+		d._next = {
+			epoch = q._epoch,
+			at    = now,
 		}
+		return {}, .Yield, {status = .Pending}
 	}
 
-	d._done = true
+	return dns_connect_end(d, d._error)
+}
 
-	return {}, .Done, d._error
+// Ends the dial with error: every attempt still in flight is closed.
+dns_connect_end :: proc(d: ^DNS_Connect, error: DNS_Error) -> (Socket, Resume_Result, DNS_Error) {
+	for &a in d._attempts {
+		if a._active {
+			_ = close_connect(a._connecting)
+			a._active = false
+		}
+	}
+	d._done = true
+	d._error = error
+
+	return {}, .Done, error
 }
 
 close_dns_connect :: proc(d: ^DNS_Connect) -> DNS_Error {
@@ -1609,12 +1762,15 @@ close_dns_connect :: proc(d: ^DNS_Connect) -> DNS_Error {
 	if d._done {
 		return d._error
 	}
-	index := 0
+	slots: [DNS_CONNECT_RACE]int
+	count := 0
 	waiting := false
-	exists := false
 
-	if d._active {
-		slot, slot_index, error := lookup_socket_locked(d._connecting._socket)
+	for a in d._attempts {
+		if !a._active {
+			continue
+		}
+		slot, slot_index, error := lookup_socket_locked(a._connecting._socket)
 		if error != nil && error != .Handle_Closed {
 			return {status = .Network, cause = error}
 		}
@@ -1623,20 +1779,22 @@ close_dns_connect :: proc(d: ^DNS_Connect) -> DNS_Error {
 			if slot.kind != .Connecting || slot.task != q._owner {
 				return {status = .Network, cause = .Bad_Socket}
 			}
-			index = slot_index
-			waiting = slot.waiting != {}
-			exists = true
+			slots[count] = slot_index
+			count += 1
+			waiting ||= slot.waiting != {}
 		}
 	}
 
 	// Publish dial state before either descriptor close can make the task runnable.
 	d._done = true
-	d._active = false
+	for &a in d._attempts {
+		a._active = false
+	}
 	d._error = {
 		status = .Cancelled,
 	}
 
-	if exists {
+	for index in slots[:count] {
 		close_slot_locked(&r.reactor, index)
 	}
 	e := dns_close_locked(q)

@@ -3,6 +3,7 @@ package async_runtime
 import "base:intrinsics"
 import "core:mem"
 import "core:net"
+import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -694,12 +695,15 @@ DNS_Connect_Run :: struct {
 	error:       DNS_Error,
 	finished:    time.Tick,
 	done:        int,
+	// The reactor slots in use when the dial ended, from its own task.
+	in_use:      int,
 }
 
 // The first address drops every SYN (192.0.2.1 is TEST-NET-1, RFC 5737, which
-// is never routed) and the second listens. The first attempt ends at its share
-// of the deadline and the dial reaches the second address well before the
-// deadline, instead of timing out on the first (RFC 8305 section 5).
+// is never routed) and the second listens. With one reactor slot the race
+// cannot hold both: the second attempt waits for the first, which ends at its
+// share of the deadline, and the dial reaches the second address well before
+// the deadline instead of timing out on the first (RFC 8305 section 5).
 @(test)
 dns_connect_gives_a_silent_address_only_its_share_of_the_deadline :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -747,7 +751,7 @@ dns_connect_gives_a_silent_address_only_its_share_of_the_deadline :: proc(t: ^te
 		wait_idle(&r)
 		testing.expect_value(t, intrinsics.atomic_load(&s.done), 1)
 		testing.expect_value(t, s.error.status, DNS_Status.Success)
-		testing.expect_value(t, s.dial._index, 1)
+		testing.expect_value(t, s.dial._index, 2)
 		elapsed := time.tick_diff(started, s.finished)
 		// The first attempt's share is 2.25 s; the deadline is 4.5 s.
 		testing.expectf(t, elapsed < 4 * time.Second, "connected %v after the dial began", elapsed)
@@ -757,6 +761,256 @@ dns_connect_gives_a_silent_address_only_its_share_of_the_deadline :: proc(t: ^te
 				net.close(accepted)
 			}
 			_ = close(s.stream)
+		}
+	}
+}
+
+// The reactor slots in use.
+dns_race_slots :: proc(r: ^Runtime) -> int {
+	sync.lock(&r.reactor.mu)
+	defer sync.unlock(&r.reactor.mu)
+
+	return len(r.reactor.slots) - r.reactor.free_count
+}
+
+// Drives the dial, and ends it when the task is cancelled; records what the
+// dial left open when it ended, before the task's own release closes the rest.
+dns_race_resume :: proc(p: rawptr) -> Resume_Result {
+	s := cast(^DNS_Connect_Run)p
+	stream, result, error := finish_dns_connect(&s.dial)
+	if result == .Done {
+		s.stream, s.error = stream, error
+		s.finished = time.tick_now()
+		s.in_use = dns_race_slots(s.q._runtime)
+	}
+
+	return result
+}
+
+// Starts a dial that races addresses (as a lookup of family would have
+// returned them) until deadline from now, on r. Returns when it started.
+dns_race_start :: proc(
+	s: ^DNS_Connect_Run,
+	r: ^Runtime,
+	family: DNS_Family,
+	addresses: []net.Endpoint,
+	deadline: time.Duration,
+	attempt_delay: time.Duration = 0,
+) -> time.Tick {
+	s.task = Task {
+		data      = s,
+		resume    = dns_race_resume,
+		on_cancel = dns_race_resume,
+		on_done   = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^DNS_Connect_Run)p).done, 1)},
+	}
+	assert(register(r, &s.task) == nil)
+	work := DNS_Workspace{s.tx[:], s.rx[:], s.aliases[:], s.results[:]}
+	e := begin_dns(r, &s.task, &s.q, "192.0.2.1", 443, family, {}, work, deadline_after(r, deadline))
+	assert(e.status == .Success)
+	s.q._count = copy(s.results[:], addresses)
+	assert(begin_dns_connect(&s.dial, &s.q, attempt_delay).status == .Success)
+	started := time.tick_now()
+	wake(r, &s.task)
+
+	return started
+}
+
+// Waits up to limit for the dial's task to finish.
+dns_race_wait :: proc(s: ^DNS_Connect_Run, r: ^Runtime, limit: time.Duration) -> bool {
+	started := time.tick_now()
+	for intrinsics.atomic_load(&s.done) == 0 && time.tick_since(started) < limit {
+		thread.yield()
+	}
+	wait_idle(r)
+
+	return intrinsics.atomic_load(&s.done) == 1
+}
+
+// Two silent IPv4 addresses (TEST-NET-1) and a listening IPv6 one, resolved
+// A first: the attempts interleave the families (RFC 8305 section 4), so the
+// IPv6 address is the second attempt, started a Connection Attempt Delay
+// (250 ms) after the first while that one is still pending (section 5). The
+// dial connects then, not after the first attempt's share of the deadline
+// (5 s here), and the pending first attempt is closed: only the winner holds a
+// reactor slot when the dial ends.
+@(test)
+dns_connect_races_the_next_address_after_the_attempt_delay :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+		listener, listen_error := net.listen_tcp({net.IP6_Loopback, 0})
+		if listen_error != nil {
+			testing.fail_now(t, "no IPv6 loopback listener")
+		}
+		defer net.close(listener)
+		live, _ := net.bound_endpoint(listener)
+		s := new(DNS_Connect_Run)
+		defer free(s)
+		r: Runtime
+		assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 8}) == nil)
+		defer destroy(&r)
+		addresses := []net.Endpoint{{net.IP4_Address{192, 0, 2, 1}, 443}, {net.IP4_Address{192, 0, 2, 2}, 443}, live}
+		started := dns_race_start(s, &r, .Both_A_First, addresses, 10 * time.Second)
+		start(&r)
+		testing.expect(t, dns_race_wait(s, &r, 8 * time.Second))
+		testing.expect_value(t, s.error.status, DNS_Status.Success)
+		// 192.0.2.1, then ::1; 192.0.2.2 was never tried.
+		testing.expect_value(t, s.dial._index, 2)
+		testing.expect_value(t, s.in_use, 1)
+		elapsed := time.tick_diff(started, s.finished)
+		testing.expectf(t, elapsed < 2 * time.Second, "connected %v after the dial began", elapsed)
+		if s.error.status == .Success {
+			accepted, _, accept_error := net.accept_tcp(listener)
+			if accept_error == nil {
+				net.close(accepted)
+			}
+		}
+		testing.expect_value(t, dns_race_slots(&r), 0)
+	}
+}
+
+// An attempt that fails starts the next at once, even while an earlier one
+// is still pending: with a 1 s Connection Attempt Delay, a silent address, a
+// refused one and a listening one connect about 1 s after the dial began,
+// not 2 s.
+@(test)
+dns_connect_failed_attempt_starts_the_next_at_once :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+		refusing, refusing_error := net.listen_tcp({net.IP4_Loopback, 0})
+		assert(refusing_error == nil)
+		refused, _ := net.bound_endpoint(refusing)
+		net.close(refusing)
+		listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+		assert(listen_error == nil)
+		defer net.close(listener)
+		live, _ := net.bound_endpoint(listener)
+		s := new(DNS_Connect_Run)
+		defer free(s)
+		r: Runtime
+		assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 8}) == nil)
+		defer destroy(&r)
+		addresses := []net.Endpoint{{net.IP4_Address{192, 0, 2, 1}, 443}, refused, live}
+		started := dns_race_start(s, &r, .A_Only, addresses, 10 * time.Second, time.Second)
+		start(&r)
+		testing.expect(t, dns_race_wait(s, &r, 8 * time.Second))
+		testing.expect_value(t, s.error.status, DNS_Status.Success)
+		testing.expect_value(t, s.dial._index, 3)
+		testing.expect_value(t, s.in_use, 1)
+		elapsed := time.tick_diff(started, s.finished)
+		testing.expectf(t, elapsed >= 900 * time.Millisecond && elapsed < 1800 * time.Millisecond, "connected %v after the dial began", elapsed)
+		accepted, _, accept_error := net.accept_tcp(listener)
+		if accept_error == nil {
+			net.close(accepted)
+		}
+	}
+}
+
+// Every address fails. Refused ones fail at once, each starting the next
+// without the delay, and the dial ends with the last refusal; silent ones
+// race until the deadline, and the dial ends with Timeout. Either way no
+// attempt is left open.
+@(test)
+dns_connect_fails_when_every_address_fails :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+		// Ports of listeners closed again: a connect is refused.
+		addresses: [3]net.Endpoint
+		for &a in addresses {
+			listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+			assert(listen_error == nil)
+			a, _ = net.bound_endpoint(listener)
+			net.close(listener)
+		}
+		{
+			s := new(DNS_Connect_Run)
+			defer free(s)
+			r: Runtime
+			assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 8}) == nil)
+			defer destroy(&r)
+			started := dns_race_start(s, &r, .A_Only, addresses[:], 10 * time.Second)
+			start(&r)
+			testing.expect(t, dns_race_wait(s, &r, 8 * time.Second))
+			testing.expect_value(t, s.error.status, DNS_Status.Network)
+			testing.expect_value(t, s.error.cause, Error(net.Dial_Error.Refused))
+			testing.expect_value(t, s.dial._index, 3)
+			testing.expect_value(t, s.in_use, 0)
+			// Three delays would be 750 ms.
+			elapsed := time.tick_diff(started, s.finished)
+			testing.expectf(t, elapsed < 500 * time.Millisecond, "failed %v after the dial began", elapsed)
+		}
+		{
+			s := new(DNS_Connect_Run)
+			defer free(s)
+			r: Runtime
+			assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 8}) == nil)
+			defer destroy(&r)
+			silent := []net.Endpoint{{net.IP4_Address{192, 0, 2, 1}, 443}, {net.IP4_Address{192, 0, 2, 2}, 443}}
+			started := dns_race_start(s, &r, .A_Only, silent, 800 * time.Millisecond)
+			start(&r)
+			testing.expect(t, dns_race_wait(s, &r, 8 * time.Second))
+			testing.expect_value(t, s.error.status, DNS_Status.Timeout)
+			testing.expect_value(t, s.dial._index, 2)
+			testing.expect_value(t, s.in_use, 0)
+			elapsed := time.tick_diff(started, s.finished)
+			testing.expectf(t, elapsed >= 700 * time.Millisecond && elapsed < 4 * time.Second, "failed %v after the dial began", elapsed)
+		}
+	}
+}
+
+// At most DNS_CONNECT_RACE attempts are in flight: with five silent
+// addresses, the fifth does not start a delay after the fourth.
+@(test)
+dns_connect_bounds_the_attempts_in_flight :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+		s := new(DNS_Connect_Run)
+		defer free(s)
+		r: Runtime
+		assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 8}) == nil)
+		defer destroy(&r)
+		silent: [5]net.Endpoint
+		for &e, i in silent {
+			e = {net.IP4_Address{192, 0, 2, u8(i + 1)}, 443}
+		}
+		// Every attempt's share is at least 2 s; the fifth would start at 1 s.
+		started := dns_race_start(s, &r, .A_Only, silent[:], 2500 * time.Millisecond)
+		start(&r)
+		time.sleep(1500 * time.Millisecond - time.tick_since(started))
+		testing.expect_value(t, dns_race_slots(&r), DNS_CONNECT_RACE)
+		testing.expect(t, dns_race_wait(s, &r, 8 * time.Second))
+		testing.expect_value(t, s.error.status, DNS_Status.Timeout)
+		testing.expect_value(t, s.in_use, 0)
+	}
+}
+
+// Cancelled mid-race, the task's finish_dns_connect closes every attempt in
+// flight; close_dns_connect from outside the parked task does too.
+@(test)
+dns_connect_cancel_closes_every_attempt :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+		silent := []net.Endpoint{{net.IP4_Address{192, 0, 2, 1}, 443}, {net.IP4_Address{192, 0, 2, 2}, 443}}
+		for outside in ([]bool{false, true}) {
+			s := new(DNS_Connect_Run)
+			defer free(s)
+			r: Runtime
+			assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 8}) == nil)
+			defer destroy(&r)
+			started := dns_race_start(s, &r, .A_Only, silent, 10 * time.Second)
+			start(&r)
+			time.sleep(600 * time.Millisecond - time.tick_since(started))
+			wait_idle(&r)
+			testing.expect_value(t, dns_race_slots(&r), 2)
+			if outside {
+				testing.expect_value(t, close_dns_connect(&s.dial).status, DNS_Status.Cancelled)
+				testing.expect_value(t, dns_race_slots(&r), 0)
+			} else {
+				assert(cancel(&r, &s.task) == nil)
+			}
+			testing.expect(t, dns_race_wait(s, &r, 8 * time.Second))
+			testing.expect_value(t, s.error.status, DNS_Status.Cancelled)
+			testing.expect_value(t, s.dial._index, 2)
+			testing.expect_value(t, s.in_use, 0)
 		}
 	}
 }
