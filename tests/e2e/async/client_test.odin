@@ -1512,3 +1512,54 @@ client_drops_an_idle_tls_connection_the_server_closed :: proc(t: ^testing.T) {
 	uc_free(&run)
 	uc_site_stop(t, site)
 }
+
+// Eight requests begun at once to a new origin over TLS: the Client dials
+// one connection, learns h2 by ALPN, and multiplexes all eight on it (RFC
+// 9113 section 9.1: one HTTP/2 connection per origin), never a second dial
+// while the first one's protocol is unknown.
+@(test)
+client_shares_one_http2_connection_among_its_first_requests :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	allocator := runtime.heap_allocator()
+	store, store_error := async.certificate_from_pem(H3E_CERT, H3E_KEY, allocator)
+	assert(store_error == nil)
+	roots: async.Cert_Pool
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	alpn := []string{async.ALPN_H2}
+	tls := async.Accept_TLS_Config {
+		certificates = {store},
+		next_protos  = alpn,
+	}
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	app.tls = &tls
+	h2e_app_start(&app, &r, {})
+	configs := [?]async.Client_Config{{dial = uc_dial(app.port, &roots)}}
+	jobs: [8]UC_Job
+	for &j in jobs {
+		j = {client = 0, method = .GET, path = "/hello", timeout = 10 * time.Second}
+	}
+	run := UC_Runner {
+		port    = app.port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	for &j, i in jobs {
+		testing.expectf(t, j.error == nil && j.status == 200, "request %d: %v %d (%v)", i, j.error, j.status, j.failure)
+		testing.expectf(t, j.bound && j.protocol == .H2, "request %d ran on %v", i, j.protocol)
+	}
+	uc_free(&run)
+	sync.lock(&app.mu)
+	conns := app.conn_count
+	sync.unlock(&app.mu)
+	testing.expect_value(t, conns, 1)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	async.cert_pool_destroy(&roots)
+	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")
+}
