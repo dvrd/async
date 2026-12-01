@@ -895,7 +895,7 @@ client_close :: proc(c: ^Client) {
 		return
 	}
 
-	extended_client_detach(c)
+	extended_client_detach(c, c.err)
 
 	// A connection given up while it is alive says so, so that the server
 	// releases it and its handlers now and not at its idle timeout. One that
@@ -927,15 +927,21 @@ client_close :: proc(c: ^Client) {
 	c.dead = true
 }
 
+// Ends the lane: the first failure is kept as its error and reason. Its
+// tunnels leave it with that error (client_connect_poll reports it), so a
+// dead lane holds no tunnel and can be retired. Nothing is sent: a lane that
+// died of its socket, its idle timeout or its peer's close has nobody to tell.
+// A protocol error the client found in the peer's input goes through
+// client_fail_code instead, which tells the server.
 client_fail :: proc(c: ^Client, err: Client_Error, reason: string) -> bool {
 	failure_error := err
 	failure_reason := reason
+	idle := c.transport.idle_expired
 
-	if c.transport.idle_expired {
+	if idle {
 		c.last_timing = quic.timing_stats(&c.transport, transport_now())
 		failure_error = .Deadline
 		failure_reason = "idle timeout"
-		client_close(c)
 	}
 
 	if c.err == .None {
@@ -946,7 +952,12 @@ client_fail :: proc(c: ^Client, err: Client_Error, reason: string) -> bool {
 		c.reason_len = copy(c.reason_buf[:], failure_reason)
 	}
 
+	if idle {
+		client_close(c)
+	}
+
 	c.dead = true
+	extended_client_detach(c, c.err)
 
 	return false
 }
@@ -1029,10 +1040,13 @@ client_peer_draining :: proc(c: ^Client) -> bool {
 // that. The server cannot see that pace, so it may close a quiet connection
 // while they sit in the buffer.
 client_peer_closed :: proc(c: ^Client) -> bool {
-	extended_client_detach(c)
+	// A clean close leaves each tunnel what it received, as it leaves a
+	// response: its data, then its end (connect_read).
+	clean := client_clean_close(c)
+	extended_client_detach(c, .Peer_Closed if clean else .Network, keep = clean)
 
 	if !c.response_ready {
-		if !client_clean_close(c) {
+		if !clean {
 			return client_fail(c, .Network, "peer closed")
 		}
 		if client_response_buffered(c) {
@@ -2718,16 +2732,47 @@ client_connect_find :: proc(c: ^Client, id: u64) -> ^Client_Connect {
 
 	return nil
 }
-extended_client_detach :: proc(c: ^Client) {
+// Detaches every tunnel from a lane that ends. failure, unless None, becomes
+// each tunnel's error, which client_connect_poll reports from then on. keep:
+// the peer closed the connection cleanly, and a tunnel it answered keeps what
+// it received for connect_read (its data, then End when the peer's FIN came)
+// instead of being cancelled.
+extended_client_detach :: proc(c: ^Client, failure := Client_Error.None, keep := false) {
 	for &t in c.tunnels {
 		if t != nil {
-			t.stream.cancelled = true
+			kept :=
+				keep &&
+				t.ready &&
+				t.stream.accepted &&
+				!t.stream.cancelled &&
+				!t.stream.failed &&
+				(t.stream.input_n > 0 || t.stream.remote_fin)
+			if !kept {
+				t.stream.cancelled = true
+			}
+			if failure != .None {
+				_ = client_connect_record_failure(t, failure)
+			}
 			t.stream.transport = nil
 			t.owner = nil
 			client_connect_release(t)
 			t = nil
 		}
 	}
+}
+
+// A tunnel its lane's clean close detached with data still to read:
+// client_connect_poll and client_connect_step report nothing until
+// connect_read has taken it.
+client_connect_draining :: proc(t: ^Client_Connect) -> bool {
+	return(
+		t.owner == nil &&
+		t.error == .Peer_Closed &&
+		t.ready &&
+		!t.stream.cancelled &&
+		!t.stream.failed &&
+		t.stream.input_n > 0 \
+	)
 }
 
 // Gives back the tunnel's hold on its lane.
@@ -2752,6 +2797,10 @@ client_connect_abort :: proc(t: ^Client_Connect) {
 	client_connect_detach(t)
 }
 client_connect_step :: proc(t: ^Client_Connect, deadline: time.Time) -> Client_Error {
+	if t != nil && client_connect_draining(t) {
+		return .None
+	}
+
 	if t == nil || t.owner == nil {
 		return .Cancelled
 	}
@@ -2762,9 +2811,7 @@ client_connect_step :: proc(t: ^Client_Connect, deadline: time.Time) -> Client_E
 	}
 
 	c := t.owner
-	c.deadline = time.time_add(time.now(), time.Second)
-	c.request.cancel = nil
-	c.request.cancel_data = nil
+	client_connect_lane_timer(c)
 
 	if !client_pump(c) {
 		return c.err
@@ -3358,12 +3405,19 @@ Connect_Stream :: struct {
 	closing_deadline:                                             time.Time,
 }
 connect_read :: proc(s: ^Connect_Stream, dst: []u8) -> (int, Connect_IO_Status) {
-	if s == nil || s.cancelled || s.transport == nil {
+	if s == nil || s.cancelled {
 		return 0, .Cancelled
 	}
 
 	if s.failed {
 		return 0, .Failed
+	}
+
+	// A stream that left its connection without a reset (a clean close of
+	// the peer's) still hands over what it received, then its end; with
+	// nothing left it is gone.
+	if s.transport == nil && s.input_n == 0 && !s.remote_fin {
+		return 0, .Cancelled
 	}
 
 	if len(dst) == 0 {
@@ -3471,9 +3525,11 @@ connect_stream_status :: proc(s: ^Connect_Stream) -> (readable, writable: int, r
 
 	readable = s.input_n
 	remote_fin = s.remote_fin
-	cancelled = s.cancelled || s.transport == nil
+	// A stream detached by a clean close reads as cancelled once its
+	// input is taken (connect_read).
+	cancelled = s.cancelled || s.transport == nil && s.input_n == 0
 
-	if cancelled || s.failed || s.local_fin {
+	if cancelled || s.failed || s.local_fin || s.transport == nil {
 		return
 	}
 

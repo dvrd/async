@@ -1310,25 +1310,6 @@ h3_client_tunnel_ignores_content_length_in_a_2xx_connect_response :: proc(t: ^te
 	}
 }
 
-// A lane that already failed sends nothing more when a protocol error is
-// found: client_fail_code tells the server only on a live, adopted lane.
-@(test)
-h3_client_fail_code_sends_nothing_on_a_dead_or_unadopted_lane :: proc(t: ^testing.T) {
-	for dead in ([]bool{true, false}) {
-		c := new(Client)
-		defer free(c)
-		c.dead = dead
-		c.err = .Network if dead else .None
-		testing.expect(t, !client_fail_code(c, .Protocol, "settings", .H3_Settings_Error))
-		testing.expect(t, c.dead && !c.transport.close_sent && c.pending_output.n == 0)
-		testing.expect_value(t, c.err, Client_Error.Network if dead else Client_Error.Protocol)
-	}
-	testing.expect_value(t, error_code_or(Error_Code.H3_Id_Error, .Connection, .H3_Frame_Error), Error_Code.H3_Id_Error)
-	testing.expect_value(t, error_code_or(HTTP3_Error.Limit_Exceeded, .Connection, .H3_Frame_Error), Error_Code.H3_Excessive_Load)
-	testing.expect_value(t, error_code_or(HTTP3_Error.Invalid_Input, .None, .H3_Frame_Error), Error_Code.H3_Frame_Error)
-}
-
-
 // An exchange in flight holds its lane whether or not it was begun with a
 // holder: a second exchange for the origin never shares it (it would take
 // over the first's request and response), while a tunnel may.
@@ -1353,4 +1334,101 @@ h3_pool_pick_never_shares_a_lane_with_an_exchange_in_flight :: proc(t: ^testing.
 	busy.request_queued = false
 	index, reuse = pool_pick(pool, "a.example", 443)
 	testing.expect(t, index == 0 && reuse, "the lane is reused once its exchange ended")
+}
+
+// A lane that fails takes its tunnels with it, each with the lane's error,
+// so that the dead lane holds none and can be retired.
+@(test)
+h3_client_fail_detaches_tunnels_with_the_lane_error :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	holder: int
+	slot := Pool_Slot {
+		client = c,
+		holder = &holder,
+		holds  = 1,
+	}
+	tunnel := new(Client_Connect)
+	defer free(tunnel)
+	tunnel^ = {
+		owner  = c,
+		ready  = true,
+		slot   = &slot,
+		holder = &holder,
+	}
+	tunnel.stream.transport = &c.transport
+	tunnel.stream.accepted = true
+	tunnel.stream.input_n = 4
+	c.tunnels[0] = tunnel
+	testing.expect(t, !client_fail(c, .Protocol, "tunnel frame"))
+	testing.expect(t, c.dead && c.err == .Protocol)
+	testing.expect(t, tunnel.owner == nil && tunnel.error == .Protocol && tunnel.stream.cancelled, "the tunnel kept its lane")
+	testing.expect(t, slot.holds == 0 && slot.holder == nil, "the tunnel's hold was kept")
+	testing.expect(t, client_retire_ready(c), "the dead lane cannot be retired")
+	buffer: [8]u8
+	_, status := connect_read(&tunnel.stream, buffer[:])
+	testing.expect_value(t, status, Connect_IO_Status.Cancelled)
+}
+
+// A clean close of the peer's in the flight that carried a tunnel's last
+// data and FIN leaves the tunnel that data, then its end, as a response is
+// left its body; an error close ends the tunnel at once.
+@(test)
+h3_client_peer_close_leaves_a_tunnel_its_received_data :: proc(t: ^testing.T) {
+	for clean in ([]bool{true, false}) {
+		for fin in ([]bool{true, false}) {
+			c := new(Client)
+			defer free(c)
+			c.transport.initialized = true
+			c.transport.peer_closed = true
+			c.transport.peer_close_application = true
+			c.transport.peer_close_error = u64(Error_Code.H3_No_Error) if clean else u64(Error_Code.H3_Internal_Error)
+			tunnel := new(Client_Connect)
+			defer free(tunnel)
+			tunnel.owner = c
+			tunnel.ready = true
+			tunnel.status = 200
+			tunnel.stream.transport = &c.transport
+			tunnel.stream.accepted = true
+			tunnel.stream.remote_fin = fin
+			tunnel.stream.input_n = copy(tunnel.stream.input[:], "\x88\x00")
+			c.tunnels[0] = tunnel
+			_ = client_peer_closed(c)
+			testing.expect(t, c.dead && tunnel.owner == nil && !client_has_tunnels(c))
+			buffer: [8]u8
+			n, status := connect_read(&tunnel.stream, buffer[:])
+
+			if !clean {
+				testing.expectf(t, status == .Cancelled && tunnel.error == .Network, "fin %v: read %v error %v", fin, status, tunnel.error)
+				continue
+			}
+
+			testing.expectf(t, n == 2 && status == .None, "fin %v: read %d %v", fin, n, status)
+			readable, writable, _, cancelled := connect_stream_status(&tunnel.stream)
+			testing.expectf(t, readable == 0 && writable == 0 && cancelled, "fin %v: status after the data: %d %d %v", fin, readable, writable, cancelled)
+			_, status = connect_read(&tunnel.stream, buffer[:])
+			testing.expect_value(t, status, Connect_IO_Status.End if fin else Connect_IO_Status.Cancelled)
+			_, status = connect_write(&tunnel.stream, buffer[:])
+			testing.expect_value(t, status, Connect_IO_Status.Cancelled)
+			testing.expect_value(t, tunnel.error, Client_Error.Peer_Closed)
+		}
+	}
+}
+
+// A lane that already failed sends nothing more when a protocol error is
+// found: client_fail_code tells the server only on a live, adopted lane.
+@(test)
+h3_client_fail_code_sends_nothing_on_a_dead_or_unadopted_lane :: proc(t: ^testing.T) {
+	for dead in ([]bool{true, false}) {
+		c := new(Client)
+		defer free(c)
+		c.dead = dead
+		c.err = .Network if dead else .None
+		testing.expect(t, !client_fail_code(c, .Protocol, "settings", .H3_Settings_Error))
+		testing.expect(t, c.dead && !c.transport.close_sent && c.pending_output.n == 0)
+		testing.expect_value(t, c.err, Client_Error.Network if dead else Client_Error.Protocol)
+	}
+	testing.expect_value(t, error_code_or(Error_Code.H3_Id_Error, .Connection, .H3_Frame_Error), Error_Code.H3_Id_Error)
+	testing.expect_value(t, error_code_or(HTTP3_Error.Limit_Exceeded, .Connection, .H3_Frame_Error), Error_Code.H3_Excessive_Load)
+	testing.expect_value(t, error_code_or(HTTP3_Error.Invalid_Input, .None, .H3_Frame_Error), Error_Code.H3_Frame_Error)
 }

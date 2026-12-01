@@ -405,7 +405,8 @@ pool_connect_begin :: proc(
 			tunnel^ = {}
 			return error
 		}
-	} else {
+	} else if !c.request_queued {
+		// An exchange in flight on the lane keeps its own deadline.
 		c.deadline = deadline
 	}
 
@@ -436,10 +437,7 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 		return false, true, .Invalid_Request
 	}
 	if t.owner == nil {
-		if t.error != .None {
-			return t.ready, true, t.error
-		}
-		return t.ready, true, .Cancelled
+		return client_connect_left(t)
 	}
 	c := t.owner
 
@@ -450,7 +448,7 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 	}
 
 	if t.opening {
-		if c.authed {
+		if c.authed && !c.request_queued {
 			c.deadline = time.time_add(time.now(), time.Second)
 		}
 		alive, quiet := client_pump_once(c)
@@ -482,10 +480,20 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 		return false, false, .None
 	}
 
-	c.deadline = time.time_add(time.now(), time.Second)
-	c.request.cancel = nil
-	c.request.cancel_data = nil
+	client_connect_lane_timer(c)
 	alive, quiet := client_pump_once(c)
+
+	// The lane died under the tunnel: client_fail detached it with the
+	// lane's error, or, if it was not detached, it leaves now with that
+	// error, as client_connect_step reports c.err.
+	if t.owner == nil {
+		return client_connect_left(t)
+	}
+	if !alive {
+		failure := client_connect_record_failure(t, client_record_failure(c, .Network))
+		client_connect_abort(t)
+		return t.ready, true, failure
+	}
 
 	if !t.ready {
 		if !alive {
@@ -517,5 +525,32 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 		return true, true, failure
 	}
 
-	return true, quiet || !alive, .None
+	return true, quiet, .None
+}
+
+// What client_connect_poll reports for a tunnel that left its lane: nothing
+// while a clean close left it data to read (client_connect_draining), then
+// its error, or Cancelled when it has none.
+client_connect_left :: proc(t: ^Client_Connect) -> (ready, idle: bool, error: Client_Error) {
+	if client_connect_draining(t) {
+		return true, true, .None
+	}
+	if t.error != .None {
+		return t.ready, true, t.error
+	}
+	return t.ready, true, .Cancelled
+}
+
+// Keeps a lane that carries open tunnels from timing out on a request's
+// deadline or cancel: the lane's own deadline is moved a second ahead and a
+// finished request's cancel is dropped. An exchange in flight on the lane
+// (pool_exchange_begin) keeps its own deadline and cancel, which end only
+// that exchange (client_pump), never the tunnels beside it.
+client_connect_lane_timer :: proc(c: ^Client) {
+	if c.request_queued {
+		return
+	}
+	c.deadline = time.time_add(time.now(), time.Second)
+	c.request.cancel = nil
+	c.request.cancel_data = nil
 }

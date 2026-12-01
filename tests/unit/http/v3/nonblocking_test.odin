@@ -5,6 +5,7 @@ import "core:net"
 import "core:strings"
 import "core:testing"
 import "core:time"
+import "shared:async/tls"
 
 // Neither a missing nor a dead lane is pumped.
 @(test)
@@ -416,4 +417,131 @@ client_connect_poll_keeps_the_first_failure :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, tunnel.owner == nil && c.tunnels[0] == nil)
 	}
+}
+
+// A tunnel already answered whose lane dies under it fails with the lane's
+// error and leaves the lane, on that poll and on every later one, as the
+// blocking client_connect_step reports c.err. Before, the poll kept
+// reporting the tunnel open on a lane that no timer would wake again.
+@(test)
+client_connect_poll_fails_a_ready_tunnel_on_a_dead_lane :: proc(t: ^testing.T) {
+	later := time.time_add(time.now(), time.Minute)
+
+	for lane_error in ([]Client_Error{.None, .Protocol, .Peer_Closed}) {
+		c := new(Client)
+		defer free(c)
+		c.dead = true
+		c.err = lane_error
+		tunnel := new(Client_Connect)
+		defer free(tunnel)
+		tunnel.owner = c
+		tunnel.ready = true
+		tunnel.status = 200
+		tunnel.stream.accepted = true
+		tunnel.stream.id = 0
+		c.tunnels[0] = tunnel
+		want := lane_error if lane_error != .None else Client_Error.Network
+
+		for call in 0 ..< 3 {
+			ready, idle, error := client_connect_poll(tunnel, later)
+			testing.expectf(t, ready && idle && error == want, "lane error %v, call %d: ready %v idle %v error %v", lane_error, call, ready, idle, error)
+		}
+		testing.expect(t, tunnel.owner == nil && !client_has_tunnels(c), "the tunnel kept its dead lane")
+		testing.expect(t, client_retire_ready(c), "a dead lane without tunnels is retired")
+	}
+}
+
+@(private = "file")
+nonblocking_test_never :: proc(data: rawptr) -> bool {
+	return false
+}
+
+// A tunnel polled beside an exchange in flight on its lane leaves the
+// exchange's deadline and cancel alone; on a lane with no exchange it keeps
+// the lane's timer a second ahead and drops a finished request's cancel.
+// pool_connect_begin on such a lane leaves the exchange's deadline too.
+@(test)
+client_connect_poll_leaves_an_exchange_s_deadline_and_cancel :: proc(t: ^testing.T) {
+	later := time.time_add(time.now(), time.Minute)
+	exchange_deadline := time.time_add(time.now(), 30 * time.Second)
+
+	for queued in ([]bool{true, false}) {
+		c := new(Client)
+		defer free(c)
+		c.dead = true
+		c.request_queued = queued
+		c.deadline = exchange_deadline
+		c.request.cancel = nonblocking_test_never
+		tunnel := new(Client_Connect)
+		defer free(tunnel)
+		tunnel.owner = c
+		tunnel.ready = true
+		c.tunnels[0] = tunnel
+		_, _, _ = client_connect_poll(tunnel, later)
+
+		if queued {
+			testing.expect(t, c.deadline == exchange_deadline, "the tunnel moved the exchange's deadline")
+			testing.expect(t, c.request.cancel != nil, "the tunnel dropped the exchange's cancel")
+		} else {
+			testing.expect(t, c.deadline != exchange_deadline && time.diff(time.now(), c.deadline) <= time.Second, "the lane's timer was not moved ahead")
+			testing.expect(t, c.request.cancel == nil, "a finished request's cancel was kept")
+		}
+	}
+
+	pool := new(Pool)
+	defer free(pool)
+	pool.config.nonblocking = true
+	c := new(Client)
+	defer free(c)
+	c.authed = true
+	c.request_queued = true
+	c.deadline = exchange_deadline
+	slot := &pool.slots[0]
+	slot.used = true
+	slot.port = 443
+	slot.origin_len = copy(slot.origin[:], "example.test")
+	slot.roots_identity = tls.quic_roots_identity(nil)
+	slot.client = c
+	request := Client_Request {
+		method    = "CONNECT",
+		protocol  = "websocket",
+		target    = "/chat",
+		authority = "example.test",
+	}
+	tunnel: Client_Connect
+	error := pool_connect_begin(pool, {net.IP4_Loopback, 443}, "example.test", request, nil, later, &tunnel, true, nil)
+	testing.expect_value(t, error, Client_Error.None)
+	testing.expect(t, tunnel.owner == c, "the tunnel did not take the lane")
+	testing.expect(t, c.deadline == exchange_deadline, "pool_connect_begin moved the exchange's deadline")
+	client_connect_detach(&tunnel)
+}
+
+// A tunnel its lane's clean close detached with data left to read is not
+// reported ended until connect_read has taken the data; then the poll
+// reports the clean close.
+@(test)
+client_connect_poll_lets_a_clean_close_s_data_be_read :: proc(t: ^testing.T) {
+	later := time.time_add(time.now(), time.Minute)
+	tunnel: Client_Connect
+	tunnel.ready = true
+	tunnel.error = .Peer_Closed
+	tunnel.stream.accepted = true
+	tunnel.stream.remote_fin = true
+	tunnel.stream.input_n = copy(tunnel.stream.input[:], "bye")
+	ready, idle, error := client_connect_poll(&tunnel, later)
+	testing.expect(t, ready && idle && error == .None, "data left to read")
+	testing.expect_value(t, client_connect_step(&tunnel, later), Client_Error.None)
+	buffer: [8]u8
+	n, status := connect_read(&tunnel.stream, buffer[:])
+	testing.expect(t, n == 3 && status == .None && string(buffer[:n]) == "bye")
+	_, status = connect_read(&tunnel.stream, buffer[:])
+	testing.expect_value(t, status, Connect_IO_Status.End)
+	ready, idle, error = client_connect_poll(&tunnel, later)
+	testing.expect(t, ready && idle && error == .Peer_Closed, "the clean close once the data was read")
+
+	// A reset tunnel's data is not delivered.
+	tunnel.stream.input_n = 1
+	tunnel.stream.cancelled = true
+	_, _, error = client_connect_poll(&tunnel, later)
+	testing.expect_value(t, error, Client_Error.Peer_Closed)
 }
