@@ -471,3 +471,46 @@ record_open_refuses_change_cipher_spec_after_the_handshake :: proc(t: ^testing.T
 	testing.expect_value(t, err, Error(.Unexpected_Outer_Content_Type))
 	testing.expect(t, !state.initialized)
 }
+
+// engine_record_seal with any legacy_record_version in the header, which the
+// AEAD authenticates with the rest of it: a peer that sets the field to
+// something other than 0x0303.
+record_test_seal_version :: proc(
+	state: ^Record_Protection,
+	dst: []u8,
+	version: u16,
+	kind: TLS_Content_Type,
+	body: []u8,
+) -> int {
+	n, e := engine_record_seal(state, dst, kind, body)
+	assert(e == nil)
+	state.seq -= 1
+	inner_size := len(body) + 1
+	dst[1], dst[2] = u8(version >> 8), u8(version)
+	copy(dst[RECORD_HEADER_SIZE:][:inner_size], body)
+	dst[RECORD_HEADER_SIZE + inner_size - 1] = u8(kind)
+	nonce := protection_nonce(state)
+	aead.seal_ctx(&state.ctx, dst[RECORD_HEADER_SIZE:][:inner_size], dst[RECORD_HEADER_SIZE + inner_size:n], nonce[:], dst[:RECORD_HEADER_SIZE], dst[RECORD_HEADER_SIZE:][:inner_size])
+	state.seq += 1
+	return n
+}
+
+// RFC 8446 section 5.1: legacy_record_version MUST be ignored for all
+// purposes. A protected record whose header carries another value opens
+// as one with 0x0303, for the client and the server alike.
+@(test)
+record_open_ignores_the_legacy_record_version :: proc(t: ^testing.T) {
+	sender, receiver: Record_Protection
+	record_protection_init(&sender, [16]u8{7 = 1}, [12]u8{3 = 2})
+	record_protection_init(&receiver, [16]u8{7 = 1}, [12]u8{3 = 2})
+	for version in ([?]u16{0x0304, 0x0301, 0x1234, 0x0000, 0x0303}) {
+		wire: [RECORD_HEADER_SIZE + 64]u8
+		plain: [64]u8
+		n := record_test_seal_version(&sender, wire[:], version, .Application_Data, []u8{1, 2, 3})
+		kind, body, err := engine_record_open(&receiver, plain[:], wire[:n])
+		testing.expect_value(t, err, nil)
+		testing.expect_value(t, kind, TLS_Content_Type.Application_Data)
+		testing.expect_value(t, string(body), "\x01\x02\x03")
+	}
+	testing.expect(t, receiver.initialized && receiver.failure == nil)
+}

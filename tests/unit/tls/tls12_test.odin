@@ -993,6 +993,26 @@ tls12_record_malformed_length_and_oversize :: proc(t: ^testing.T) {
 	}
 }
 
+// RFC 5246 section 6.2.1: a TLS 1.2 record carries the negotiated version.
+// Unlike TLS 1.3 (RFC 8446 section 5.1), a protected record with another
+// version fails and poisons the direction.
+@(test)
+tls12_record_open_rejects_another_record_version :: proc(t: ^testing.T) {
+	for version in ([?]u16{0x0304, 0x0301, 0x1234}) {
+		tx, rx: TLS12_Record_Protection
+		tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})
+		tls12_record_protection_init(&rx, [16]u8{}, [4]u8{})
+		wire: [RECORD_HEADER_SIZE + TLS12_GCM_OVERHEAD + 8]u8
+		output: [8]u8
+		n, se := tls12_record_seal(&tx, wire[:], .Application_Data, []u8{1, 2, 3})
+		testing.expect_value(t, se, nil)
+		wire[1], wire[2] = u8(version >> 8), u8(version)
+		_, body, e := tls12_record_open(&rx, output[:], wire[:n])
+		testing.expect_value(t, e, Error(.Invalid_Record_Version))
+		testing.expect(t, len(body) == 0 && !rx.initialized)
+	}
+}
+
 tls12_test_bytes :: proc(text: string) -> []u8 {
 	data, err := hex.decode(transmute([]u8)text)
 	assert(err == nil)

@@ -1070,14 +1070,8 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 			server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 			return {}, false
 		}
-		if h.legacy_version != LEGACY_TLS_1_2 &&
-		   !(s._phase == .Handshaking &&
-				   !s._ccs_allowed &&
-				   h.content_type == .Handshake &&
-				   h.legacy_version == LEGACY_TLS_1_0) {
-			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Record_Version)
-			return {}, false
-		}
+		// legacy_record_version is not checked: RFC 8446 section 5.1 says it
+		// MUST be ignored for all purposes, and this server speaks only TLS 1.3.
 		if h.content_type == .Application_Data {
 			// 0-RTT records that follow a HelloRetryRequest are skipped unread.
 			if !s._read_keys && !(s._phase == .Handshaking && s._early_skip && server_retry_active(&s._engine)) {

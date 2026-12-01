@@ -485,9 +485,9 @@ record_open_inner_size :: proc(
 		return 0, protection_fail(state, .Unexpected_Outer_Content_Type)
 	}
 
-	if wire[1] != 3 || wire[2] != 3 {
-		return 0, protection_fail(state, .Invalid_Record_Version)
-	}
+	// legacy_record_version (wire[1:3]) is not checked: RFC 8446 section 5.1
+	// says it MUST be ignored for all purposes. It is still authenticated as
+	// part of the additional data.
 
 	encrypted_size := cast(int)wire[3] << 8 | cast(int)wire[4]
 	if encrypted_size > MAX_CIPHERTEXT_SIZE {

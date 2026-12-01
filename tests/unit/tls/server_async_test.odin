@@ -324,6 +324,8 @@ tcp_test_establish :: proc(
 	// (the client's 0-RTT records) right after the ClientHello.
 	offer_early := false,
 	early: []u8 = nil,
+	// legacy_record_version of the record that carries the ClientHello.
+	hello_version: u16 = 0x0303,
 ) -> (
 	write: Record_Protection,
 	read: Record_Protection,
@@ -335,7 +337,9 @@ tcp_test_establish :: proc(
 	if offer_early {
 		hello, private = tcp_test_early_hello(storage[:])
 	}
+	hello_at := len(stream.input)
 	tcp_test_plain(stream, .Handshake, hello)
+	stream.input[hello_at + 1], stream.input[hello_at + 2] = u8(hello_version >> 8), u8(hello_version)
 	append(&stream.input, ..early)
 	result: TCP_Test_Result
 	op := Server_Async_Handshake_Operation {
@@ -1563,6 +1567,40 @@ server_async_client_hello_sharing_its_record_is_terminal :: proc(t: ^testing.T) 
 			testing.expect(t, len(stream.output) == 0 || stream.output[0] == 21)
 		}
 		tcp_test_clean(t, &s, &a)
+		tcp_test_close(t, &s, &stream, &a)
+	}
+}
+
+// RFC 8446 section 5.1: legacy_record_version MUST be ignored for all
+// purposes, in the ClientHello's record and in every protected record after
+// it.
+@(test)
+server_async_ignores_the_legacy_record_version :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	for hello_version in ([?]u16{0x0301, 0x0304, 0x1234}) {
+		stream: TCP_Test_Stream
+		defer tcp_test_destroy(&stream)
+		a := TCP_Test_Audit {
+			backing = context.allocator,
+		}
+		s: Server_Async_Conn
+		peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, hello_version = hello_version)
+		testing.expect(t, server_async_connection_state(&s).handshake_complete)
+		for version in ([?]u16{0x0304, 0x0301, 0x1234}) {
+			result: TCP_Test_Result
+			op := tcp_test_op(&result)
+			buffer: [8]u8
+			testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+			wire: [RECORD_HEADER_SIZE + 64]u8
+			n := record_test_seal_version(&peer, wire[:], version, .Application_Data, []u8{4, 5, 6})
+			append(&stream.input, ..wire[:n])
+			tcp_test_wake(&stream)
+			tcp_test_run(&stream)
+			testing.expect_value(t, result.calls, 1)
+			testing.expect_value(t, result.error, nil)
+			testing.expect_value(t, string(buffer[:result.count]), "\x04\x05\x06")
+		}
 		tcp_test_close(t, &s, &stream, &a)
 	}
 }
