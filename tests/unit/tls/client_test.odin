@@ -1137,3 +1137,18 @@ client_post_handshake_takes_a_ticket_split_across_records :: proc(t: ^testing.T)
 		testing.expect_value(t, conn.application.post_used, 0)
 	}
 }
+
+// A change_cipher_spec record after the TLS 1.3 handshake ends an async
+// read (RFC 8446 section 5).
+@(test)
+async_read_refuses_change_cipher_spec_after_the_handshake :: proc(t: ^testing.T) {
+	stream := new(TCP_Test_Stream)
+	defer free(stream)
+	defer tcp_test_destroy(stream)
+	c := write_split_conn(stream)
+	defer free(c)
+	tcp_test_plain(stream, .Change_Cipher_Spec, []u8{1})
+	write_split_read(t, c, stream, "", net.Connection_Error.Protocol_Failed)
+	testing.expect_value(t, engine_async_failure(c), Error(.Unexpected_Content_Type))
+	write_split_close(t, c, stream)
+}

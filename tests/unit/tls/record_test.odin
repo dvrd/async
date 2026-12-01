@@ -456,3 +456,18 @@ transcript_public_validation_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, zero_error, .Invalid_Shared_Secret)
 	testing.expect_value(t, zero, Handshake_Secrets{})
 }
+
+// RFC 8446 section 5: change_cipher_spec is ignored only during the
+// handshake. Under the application key every record is application_data on
+// the outside, so a plaintext change_cipher_spec record fails, and the key
+// is poisoned.
+@(test)
+record_open_refuses_change_cipher_spec_after_the_handshake :: proc(t: ^testing.T) {
+	state: Record_Protection
+	record_protection_init(&state, [16]u8{}, [12]u8{})
+	plain: [MAX_CIPHERTEXT_SIZE]u8
+	ccs := []u8{20, 3, 3, 0, 1, 1}
+	_, _, err := engine_record_open(&state, plain[:], ccs)
+	testing.expect_value(t, err, Error(.Unexpected_Outer_Content_Type))
+	testing.expect(t, !state.initialized)
+}
