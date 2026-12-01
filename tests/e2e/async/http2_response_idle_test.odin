@@ -7,7 +7,7 @@ package async_e2e
 // both for one request (zero: none), as Go's
 // http.ResponseController.SetWriteDeadline. A client that grants no
 // flow-control credit holds a stream at most response_idle_timeout; one that
-// lets a chunk out every half timeout holds it as long as it likes.
+// lets octets out every half timeout holds it as long as it likes.
 
 import "base:intrinsics"
 import "core:strings"
@@ -195,17 +195,13 @@ h2_server_resets_a_response_that_flow_control_holds_past_the_idle_timeout :: pro
 	testing.expect_value(t, app.quiet_read, async.Error(.Deadline_Exceeded))
 }
 
-// A response whose chunks leave every half response_idle_timeout, here as the
-// client grants its stream one frame of credit at a time, is never reset
-// however long it lasts: each chunk the Stream takes restarts the timer. Over
-// three timeouts of trickling it is not reset, and it then ends whole.
-@(test)
-h2_server_keeps_a_response_whose_chunks_keep_coming :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
-	defer free_all(context.temp_allocator)
+// A response whose body leaves every half response_idle_timeout, as the
+// client grants its stream piece octets of credit at a time, is never reset
+// however long it lasts: each grant lets octets out and so restarts the
+// timer. Over three timeouts of trickling it is not reset, and it then ends
+// whole.
+h2q_trickle :: proc(t: ^testing.T, piece: int) {
 	IDLE :: 400 * time.Millisecond
-	// One DATA frame, and one of /big's chunks (H2E_CHUNK).
-	PIECE :: 16384
 	r: async.Runtime
 	h2e_runtime(&r)
 	app: H2E_App
@@ -216,7 +212,7 @@ h2_server_keeps_a_response_whose_chunks_keep_coming :: proc(t: ^testing.T) {
 	began := time.tick_now()
 	rounds := 0
 	for time.tick_since(began) < 3 * IDLE + IDLE / 2 && !p.eof && !h2i_ended(p, 1) {
-		assert(h2i_send(p, h2q_window_update(1, PIECE)))
+		assert(h2i_send(p, h2q_window_update(1, u32(piece))))
 		rounds += 1
 		wait := time.tick_now()
 		for time.tick_since(wait) < IDLE / 2 {
@@ -224,8 +220,8 @@ h2_server_keeps_a_response_whose_chunks_keep_coming :: proc(t: ^testing.T) {
 		}
 	}
 	trickled := p.data
-	testing.expectf(t, !h2i_ended(p, 1) && p.frames[3] == 0, "not reset while its chunks kept coming (%d octets)", trickled)
-	testing.expectf(t, trickled == rounds * PIECE, "each grant let a frame out: %d octets over %d grants", trickled, rounds)
+	testing.expectf(t, !h2i_ended(p, 1) && p.frames[3] == 0, "%d: not reset while its body kept coming (%d octets)", piece, trickled)
+	testing.expectf(t, trickled == rounds * piece, "%d: each grant let its octets out: %d octets over %d grants", piece, trickled, rounds)
 
 	assert(h2i_send(p, h2q_window_update(1, u32(H2E_BIG))))
 	for !h2i_ended(p, 1) && !p.eof && time.tick_since(began) < 20 * time.Second {
@@ -238,4 +234,23 @@ h2_server_keeps_a_response_whose_chunks_keep_coming :: proc(t: ^testing.T) {
 
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
+}
+
+// Credit of one DATA frame, one of /big's chunks (H2E_CHUNK), at a time: each
+// chunk the Stream takes restarts the timer.
+@(test)
+h2_server_keeps_a_response_whose_chunks_keep_coming :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	h2q_trickle(t, 16384)
+}
+
+// Credit of less than a chunk at a time: the engine sends parts of one chunk,
+// its chunks and frames held stay the same from pass to pass, and the octets
+// it lets out restart the timer.
+@(test)
+h2_server_keeps_a_response_whose_frames_keep_coming :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	h2q_trickle(t, 2000)
 }

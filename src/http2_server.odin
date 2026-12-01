@@ -194,14 +194,14 @@ H2_Server_Config :: struct {
 	response_timeout:        time.Duration,
 	// Reset a request (CANCEL, .Deadline_Exceeded) whose response head was
 	// sent once nothing has moved on its stream for this long: every frame
-	// the response queues or the Stream takes, and every DATA the request
-	// receives, restarts it, so a response that streams by design (server-
-	// sent events, a long poll that answered its head) may stay silent up
-	// to this long between frames, and a client that grants no flow-control
-	// credit holds the stream at most this long. h2_response_deadline
-	// replaces it for one request. Zero is H2_DEFAULT_RESPONSE_IDLE_TIMEOUT
-	// (5 minutes, as Envoy's stream_idle_timeout); negative is
-	// .Invalid_Config.
+	// the response queues or the Stream takes, every octet of its body flow
+	// control lets out, and every DATA the request receives, restarts it,
+	// so a response that streams by design (server-sent events, a long poll
+	// that answered its head) may stay silent up to this long between
+	// frames, and a client that grants no flow-control credit holds the
+	// stream at most this long. h2_response_deadline replaces it for one
+	// request. Zero is H2_DEFAULT_RESPONSE_IDLE_TIMEOUT (5 minutes, as
+	// Envoy's stream_idle_timeout); negative is .Invalid_Config.
 	response_idle_timeout:   time.Duration,
 	// Allocates the engine, the buffers and every request's storage. It must
 	// be usable from any worker. Zero is context.allocator at h2_server_begin.
@@ -2454,9 +2454,11 @@ H2_Server_Stream :: struct {
 	// timeouts (zero: none), and nothing the stream does moves it.
 	deadline_set:             bool,
 	deadline_fixed:           Deadline,
-	// The response's chunks and frames the engine held at the last output
-	// pass: fewer now means the Stream took a frame (response_idle_timeout).
+	// The response's chunks and frames the engine held, and the DATA octets
+	// it had framed, at the last output pass: fewer held or more framed now
+	// means the response moved (response_idle_timeout).
 	output_held:              int,
+	output_sent:              i64,
 	// The minimum-progress rule (body_min_rate): the time the body was
 	// measured, the last sample, and when it fails if nothing more arrives.
 	rate_debt:                time.Duration,
@@ -3342,10 +3344,11 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 	return progress
 }
 
-// Restarts the response idle timeout of a stream whose head was sent when the
-// Stream took one of its frames since the last pass: fewer of its chunks and
-// frames are held now than then. A flow-control stall the client's
-// WINDOW_UPDATE ends shows here too, once the frames it lets out are written.
+// Restarts the response idle timeout of a stream whose head was sent when its
+// response moved since the last pass: the Stream took one of its frames
+// (fewer of its chunks and frames are held now than then), or flow control
+// let more of its body be framed (data_sent grew, as when the client grants
+// less than a chunk and each grant lets part of one chunk out).
 @(private)
 h2_server_output_moved :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	if !st.head_sent || st.deadline_set {
@@ -3356,10 +3359,11 @@ h2_server_output_moved :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 		return
 	}
 	held := output.chunks + output.frames
-	if held < st.output_held {
+	if held < st.output_held || output.data_sent > st.output_sent {
 		st.deadline = h2_server_stream_deadline(s, st)
 	}
 	st.output_held = held
+	st.output_sent = output.data_sent
 }
 
 // One step of one stream's response. True on progress. refused is set when

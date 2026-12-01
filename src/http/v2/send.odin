@@ -28,6 +28,8 @@ Send_State :: struct {
 Send_Stream_State :: struct {
 	offset:       int,
 	final_queued: bool,
+	// DATA payload octets cut into frames for the stream (Stream_Output.data_sent).
+	framed:       i64,
 }
 
 connection_send_stats :: proc(c: ^Connection) -> (Send_Stats, bool) {
@@ -1291,6 +1293,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 
 		output._count += 1
 		runtime._send.offset += payload
+		runtime._send.framed += i64(payload)
 
 		if end_stream {
 			runtime._send.final_queued = false
@@ -1326,6 +1329,11 @@ Stream_Output :: struct {
 	chunks: int,
 	end:    bool,
 	frames: int,
+	// DATA payload octets cut into frames for the stream so far: it grows
+	// whenever flow control lets the stream's body move, even when chunks
+	// and frames stay the same (a chunk sent in several frames, each written
+	// before the next is cut).
+	data_sent: i64,
 	// The send pool has room for one more chunk on top of one for every
 	// active stream (lookahead): a producer may queue a stream's next chunk
 	// behind a frame still queued without taking the room another stream's
@@ -1360,8 +1368,9 @@ connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stre
 	}
 
 	result := Stream_Output {
-		chunks = runtime._send_queue._count,
-		end    = runtime._send.final_queued && runtime._handle == handle,
+		chunks    = runtime._send_queue._count,
+		end       = runtime._send.final_queued && runtime._handle == handle,
+		data_sent = runtime._send.framed,
 	}
 
 	if pool, valid := send_pool_stats(s._send._pool); valid {

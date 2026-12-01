@@ -587,6 +587,16 @@ The root names do not change: `Body_Encoder`, `Body_Decoder`, `coding_*` and `Co
 
 **Hosts check**: replace `import "shared:async/tls/credentials"` and `import "shared:async/tls/credentials/store"` with `shared:async/tls` and the names above; where the code only loads one PEM chain and key into a store and destroys it, the root's `credential_store_from_pem` and `credential_store_destroy` need no `tls` import at all. Saba imports the store 33 times (src/core and its tests) and uses `Store`, `Error_Kind`, `create`, `replace`, `acquire`, `release`, `fingerprint`, `stats`, `close` and `destroy`; it imports `credentials` 22 times (tests only) for `create` and `Error`. surf imports neither any more. A `switch` over `credentials.Error` values compiles unchanged once the type is `tls.Credential_Fault`.
 
+### HTTP/2 flow control
+
+Behaviour fixes of the HTTP/2 engine (`shared:async/http/v2`) and the HTTP/2 server. Additions: `http2.Stream_Output.data_sent`.
+
+| Before | Now |
+| --- | --- |
+| The server's `response_idle_timeout` restarted when the stream's held chunks and frames fell: a client that granted less than a chunk at a time let parts of one chunk out, the count never fell, and the steadily read stream was reset | It also restarts whenever more of the body is framed (`Stream_Output.data_sent` grew) |
+
+**Hosts check**: nothing to change. A direct engine user that tracks progress through `connection_stream_output` can compare `data_sent`.
+
 ### A failed non-blocking HTTP/3 exchange or tunnel keeps reporting its failure
 
 A behaviour fix of the non-blocking HTTP/3 client in `shared:async/http/v3` (`pool_exchange_step`, `client_connect_poll`). The root `H3_Exchange` and `Client` over HTTP/3 were not affected: they end the exchange or close the tunnel on the first failure and keep that error.
