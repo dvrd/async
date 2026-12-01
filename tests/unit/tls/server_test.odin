@@ -3058,12 +3058,18 @@ server_flight_signing_cost :: proc(t: ^testing.T) {
 	}
 }
 
-// A ClientHello naming server (SNI, none when empty) and offering protos (ALPN).
-select_test_hello :: proc(dst: []u8, server: string, protos: []string) -> []u8 {
+// A ClientHello naming server (SNI, none when empty) and offering protos (ALPN)
+// and, when given, the signature_algorithms list schemes (length included)
+// instead of hello_test_signatures.
+select_test_hello :: proc(dst: []u8, server: string, protos: []string, schemes: []u8 = nil) -> []u8 {
 	share := hello_test_share()
 	base := hello_test_extensions(share[:])
 	extensions: [8]Hello_Test_Extension
 	copy(extensions[:], base[:])
+	if schemes != nil {
+		assert(extensions[2].kind == 13)
+		extensions[2].data = schemes
+	}
 	// The chain's signatures: RSA PKCS#1 SHA-256, as flight_test_hello.
 	signatures := [4]u8{0, 2, 4, 1}
 	extensions[len(base)] = {50, signatures[:]}
@@ -3166,6 +3172,112 @@ server_selects_the_certificate_that_names_the_server :: proc(t: ^testing.T) {
 	testing.expect(t, server_handshake_select_certificate(&o, certificates[:1], nil, nil) == synthetic)
 	engine_server_handshake_destroy(&o)
 	owner_test_clean(t, &a)
+}
+
+// RFC 8446 section 4.4.2.2: among the certificates that name the server, the
+// one whose key signs with a scheme the client offers is served (Go's
+// SupportsCertificate); configuration order breaks a tie, and with none usable
+// the first that names the server is chosen and its flight fails.
+@(test)
+server_selects_the_certificate_the_client_can_verify :: proc(t: ^testing.T) {
+	// Both name synthetic.invalid.
+	ecdsa := select_test_certificate(
+		#load("../../tests/testdata/credentials/p256-valid.pem"),
+		#load("../../tests/testdata/credentials/p256.pem"),
+	)
+	defer certificate_destroy(ecdsa)
+	rsa := select_test_certificate(
+		#load("../../tests/testdata/credentials/rsa2048-valid.pem"),
+		#load("../../tests/testdata/credentials/rsa2048.pem"),
+	)
+	defer certificate_destroy(rsa)
+	// localhost, RSA 2048.
+	localhost := select_test_certificate(
+		#load("../../tests/testdata/mtls/server.pem"),
+		#load("../../tests/testdata/mtls/server-key.pem"),
+	)
+	defer certificate_destroy(localhost)
+	// synthetic.invalid, a second P-256 key.
+	other := select_test_certificate(
+		#load("../../tests/testdata/credentials/p256-other-valid.pem"),
+		#load("../../tests/testdata/credentials/p256-other.pem"),
+	)
+	defer certificate_destroy(other)
+	pss := [?]u8{0, 2, 0x08, 0x04}
+	p256 := [?]u8{0, 2, 0x04, 0x03}
+	both := [?]u8{0, 4, 0x04, 0x03, 0x08, 0x04}
+	now := time.from_nanoseconds(1790000000 * 1000000000)
+	cases := [?]struct {
+		name:         string,
+		server:       string,
+		certificates: []^Certificate,
+		schemes:      []u8,
+		expected:     ^Certificate,
+		flight:       Error,
+	}{
+		{"ECDSA first, client offers PSS", "synthetic.invalid", {ecdsa, rsa}, pss[:], rsa, nil},
+		{"RSA first, client offers P-256", "synthetic.invalid", {rsa, ecdsa}, p256[:], ecdsa, nil},
+		{"both offered, configuration order", "synthetic.invalid", {ecdsa, rsa}, both[:], ecdsa, nil},
+		{"both offered, configuration order reversed", "synthetic.invalid", {rsa, ecdsa}, both[:], rsa, nil},
+		{"no SNI, client offers PSS", "", {ecdsa, rsa}, pss[:], rsa, nil},
+		{"no SNI, client offers P-256", "", {rsa, ecdsa}, p256[:], ecdsa, nil},
+		// The usable key does not name the server: the name wins the fallback.
+		{"name over scheme", "synthetic.invalid", {localhost, ecdsa}, pss[:], ecdsa, Server_Handshake_Error.Unsupported_Offer},
+		{"neither usable", "synthetic.invalid", {ecdsa, other}, pss[:], ecdsa, Server_Handshake_Error.Unsupported_Offer},
+		{"neither usable, no SNI", "", {other, ecdsa}, pss[:], other, Server_Handshake_Error.Unsupported_Offer},
+	}
+	for c in cases {
+		a := Owner_Test_Audit {
+			backing = context.allocator,
+		}
+		o: Server_Handshake
+		storage: [1024]u8
+		owner_test_ready(t, &o, &a, select_test_hello(storage[:], c.server, nil, c.schemes))
+		selected := server_handshake_select_certificate(&o, c.certificates, nil, nil)
+		testing.expectf(t, selected == c.expected, "%s", c.name)
+		e := engine_server_handshake_start_flight(&o, selected, now)
+		testing.expectf(t, e == c.flight, "%s: %v", c.name, e)
+		if c.flight == nil {
+			testing.expectf(t, select_test_served(t, &o, c.expected), "%s", c.name)
+		}
+		engine_server_handshake_destroy(&o)
+		owner_test_clean(t, &a)
+	}
+}
+
+// client_hello_supports_certificate: the name (when the client gave one) and
+// the CertificateVerify scheme must both fit.
+@(test)
+client_hello_supports_certificate_checks_the_name_and_the_scheme :: proc(t: ^testing.T) {
+	ecdsa := select_test_certificate(
+		#load("../../tests/testdata/credentials/p256-valid.pem"),
+		#load("../../tests/testdata/credentials/p256.pem"),
+	)
+	defer certificate_destroy(ecdsa)
+	rsa := select_test_certificate(
+		#load("../../tests/testdata/credentials/rsa2048-valid.pem"),
+		#load("../../tests/testdata/credentials/rsa2048.pem"),
+	)
+	defer certificate_destroy(rsa)
+	pss := []u16{0x0804}
+	p256 := []u16{0x0403}
+	hello := Client_Hello_Info {
+		server_name       = "synthetic.invalid",
+		signature_schemes = pss,
+	}
+	testing.expect(t, client_hello_supports_certificate(&hello, rsa))
+	testing.expect(t, !client_hello_supports_certificate(&hello, ecdsa))
+	hello.signature_schemes = p256
+	testing.expect(t, client_hello_supports_certificate(&hello, ecdsa))
+	testing.expect(t, !client_hello_supports_certificate(&hello, rsa))
+	hello.server_name = "other.example"
+	testing.expect(t, !client_hello_supports_certificate(&hello, ecdsa))
+	hello.server_name = ""
+	testing.expect(t, client_hello_supports_certificate(&hello, ecdsa))
+	hello.signature_schemes = nil
+	testing.expect(t, !client_hello_supports_certificate(&hello, ecdsa))
+	testing.expect(t, !client_hello_supports_certificate(&hello, nil))
+	testing.expect(t, !client_hello_supports_certificate(nil, ecdsa))
 }
 
 Select_Test_Chooser :: struct {

@@ -187,6 +187,7 @@ certificate_stats :: tls_api.certificate_stats
 // tls/server.odin, tls/handshake.odin
 Client_Hello_Info :: tls_api.Client_Hello_Info
 Get_Certificate :: tls_api.Get_Certificate
+client_hello_supports_certificate :: tls_api.client_hello_supports_certificate
 Certificate_Request_Info :: tls_api.Certificate_Request_Info
 Get_Client_Certificate :: tls_api.Get_Client_Certificate
 

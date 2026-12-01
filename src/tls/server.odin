@@ -105,9 +105,12 @@ server_handshake_start_flight :: proc(
 // server_handshake_select_certificate chooses the certificate to answer the
 // ClientHello of the pending flight with, as Go's Config.getCertificate:
 // get_certificate's choice when it is set (with certificates empty or the
-// client naming a server); otherwise the only certificate, or the first whose
-// leaf names the server the client asked for, else the first. Nil when there
-// is none to serve: start_flight then fails with Certificate_Error.No_Certificates.
+// client naming a server); otherwise the only certificate, or the first that
+// client_hello_supports_certificate accepts (its leaf names the server the
+// client asked for and its key signs with a scheme the client offers); when
+// none does, the first whose leaf names the server, else the first. Nil when
+// there is none to serve: start_flight then fails with
+// Certificate_Error.No_Certificates.
 @(require_results)
 server_handshake_select_certificate :: proc(
 	owner: ^Server_Handshake,
@@ -331,8 +334,11 @@ server_client_hello_info :: proc(owner: ^Server_Handshake, hello: ^Client_Hello_
 	hello.signature_schemes = hello._schemes[:schemes]
 }
 
-// Go's Config.getCertificate, with a certificate's leaf naming the server as
-// what makes it the client's choice among several.
+// Go's Config.getCertificate: get_certificate's choice when it makes one, the
+// only certificate, else the first the client can use
+// (client_hello_supports_certificate). When none is, the first whose leaf
+// names the server, else the first: its handshake then fails on what the
+// client cannot verify.
 @(private)
 certificate_select :: proc(
 	certificates: []^Certificate,
@@ -348,15 +354,59 @@ certificate_select :: proc(
 	if len(certificates) == 0 {
 		return nil
 	}
-	if len(certificates) == 1 || len(hello.server_name) == 0 {
+	if len(certificates) == 1 {
 		return certificates[0]
 	}
 	for cert in certificates {
-		if certificate_names(cert, hello.server_name) {
+		if client_hello_supports_certificate(hello, cert) {
 			return cert
 		}
 	}
+	if len(hello.server_name) > 0 {
+		for cert in certificates {
+			if certificate_names(cert, hello.server_name) {
+				return cert
+			}
+		}
+	}
 	return certificates[0]
+}
+
+// client_hello_supports_certificate reports whether cert can answer hello, as
+// Go's ClientHelloInfo.SupportsCertificate: its current leaf names the server
+// the client asked for (when it named one), and the client's
+// signature_algorithms list the scheme its key signs CertificateVerify with
+// (RFC 8446 section 4.4.2.2). As in Go, signature_algorithms_cert and the
+// signatures on the chain are not checked: the client's verification decides
+// those. A Get_Certificate callback can use it to choose among its own.
+client_hello_supports_certificate :: proc(hello: ^Client_Hello_Info, cert: ^Certificate) -> bool {
+	if hello == nil || cert == nil {
+		return false
+	}
+	lease, credential, error := certificate_pin(cert)
+	if error != nil {
+		return false
+	}
+	defer _ = certificate_release(cert, &lease)
+	scheme := credential_signature_scheme(credential)
+	if scheme == .None {
+		return false
+	}
+	offered := false
+	for s in hello.signature_schemes {
+		if s == u16(scheme) {
+			offered = true
+			break
+		}
+	}
+	if !offered {
+		return false
+	}
+	if len(hello.server_name) > 0 {
+		leaf := &(cast(^Credential_Owner)credential).certs[0]
+		return x509.verify_hostname(leaf, hello.server_name) == .None
+	}
+	return true
 }
 
 // Whether the current leaf of cert names host (its SAN, RFC 6125).

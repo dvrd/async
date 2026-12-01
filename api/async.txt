@@ -350,6 +350,7 @@ client_exchange_read	proc	proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error
 client_exchange_sent	proc	proc(x: ^Client_Exchange) -> (on_wire: bool, response_started: bool)
 client_exchange_trailers	proc	proc(x: ^Client_Exchange) -> []HTTP_Header
 client_exchange_write	proc	proc(x: ^Client_Exchange, data: []u8) -> (int, Error)
+client_hello_supports_certificate	alias	tls_api.client_hello_supports_certificate
 client_resume	proc	proc(c: ^Client) -> Resume_Result
 client_shutdown	proc	proc(c: ^Client, deadline: Deadline) -> Error
 close	alias	rt.close

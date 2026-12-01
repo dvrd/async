@@ -17,7 +17,8 @@ ACCEPT_DEFAULT_HANDSHAKE_RECORDS :: 4096
 Accept_TLS_Config :: struct {
 	// The certificates to serve, from certificate_from_pem (Go's
 	// Certificates): the only one, or the first whose leaf names the server
-	// the client asks for (SNI), else the first. certificate_replace rotates
+	// the client asks for (SNI) and whose key signs with a scheme it offers;
+	// when none does, the first that names it, else the first. certificate_replace rotates
 	// one while Streams run.
 	certificates:                           []^Certificate,
 	// Chooses the certificate instead (Go's GetCertificate), called with the

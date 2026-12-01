@@ -30,7 +30,9 @@ Server_Async_Init_Error :: enum {
 
 Server_Async_Config :: struct {
 	// The certificates to serve (Go's Certificates): the only one, or the
-	// first whose leaf names the server the client asks for, else the first.
+	// first whose leaf names the server the client asks for and whose key
+	// signs with a scheme it offers (client_hello_supports_certificate); when
+	// none does, the first that names it, else the first.
 	// Borrowed until the connection closes.
 	certificates:                           []^Certificate,
 	// Chooses the certificate instead (Go's GetCertificate); nil from it falls
