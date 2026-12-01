@@ -19,7 +19,9 @@ import "core:strings"
 // - the caller's headers, names validated and lowercased into scratch, host
 //   and content-length dropped. A name response_header_forbidden_h2_h3
 //   refuses is .Reserved_Header, except te with the value trailers
-//   (RFC 9113 section 8.2.2).
+//   (RFC 9113 section 8.2.2). A value that starts or ends with SP or HTAB
+//   would be malformed (RFC 9113 section 8.2.1, RFC 9114 section 4.2) and is
+//   .Invalid_Header.
 //
 // Names, the content-length digits and a rewritten path live in scratch;
 // values borrow request. request.body and request.trailers are ignored. Errors:
@@ -113,7 +115,7 @@ request_fields :: proc(
 	}
 
 	for header in request.headers {
-		if !header_name_valid(header.name) || !header_value_valid(header.value) {
+		if !header_name_valid(header.name) || !header_value_valid(header.value) || request_field_value_padded(header.value) {
 			return 0, .Invalid_Header
 		}
 		if strings.equal_fold(header.name, "host") || strings.equal_fold(header.name, "content-length") {
@@ -137,4 +139,16 @@ request_fields :: proc(
 	}
 
 	return count, {}
+}
+
+// True when value starts or ends with SP or HTAB, which an HTTP/2 or HTTP/3
+// field value must not (RFC 9113 section 8.2.1, RFC 9114 section 4.2).
+@(private)
+request_field_value_padded :: proc(value: string) -> bool {
+	if len(value) == 0 {
+		return false
+	}
+	first, last := value[0], value[len(value) - 1]
+
+	return first == ' ' || first == '\t' || last == ' ' || last == '\t'
 }
