@@ -465,6 +465,74 @@ dns_rcode_with_the_question_names_the_next_step :: proc(t: ^testing.T) {
 	}
 }
 
+// An authority-section record of kind (NS 2, SOA 6) owned by the question
+// name, with rdata of size zero bytes; returns the end.
+dns_test_authority :: proc(p: []u8, at, kind, size: int) -> int {
+	p[at], p[at + 1] = 0xc0, 12
+	dns_put16(p, at + 2, kind)
+	dns_put16(p, at + 4, 1)
+	for i in at + 6 ..< at + 10 {
+		p[i] = 0
+	}
+	dns_put16(p, at + 10, size)
+	for i in at + 12 ..< at + 12 + size {
+		p[i] = 0
+	}
+
+	return at + 12 + size
+}
+
+// No answer from a server that is neither authoritative nor recursive, and no
+// SOA, is a referral elsewhere (a lame server in the list), not NODATA: the
+// family moves to the next server. An SOA in the authority section, the AA
+// bit or the RA bit makes it NODATA (RFC 2308 section 2.2).
+@(test)
+dns_lame_referral_moves_to_the_next_server :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+	Case :: struct {
+		flags:    int,
+		ns, soa:  bool,
+		want:     DNS_Status,
+	}
+	for c in ([]Case {
+			{0x8100, true, false, .Retry},
+			{0x8100, false, false, .Retry},
+			{0x8100, true, true, .No_Data},
+			{0x8100, false, true, .No_Data},
+			{0x8500, true, false, .No_Data},
+			{0x8180, true, false, .No_Data},
+			{0x8180, false, false, .No_Data},
+		}) {
+		dns_test_init(&s)
+		n := dns_test_response(&s, 0)
+		dns_put16(s.rx[:], 2, c.flags)
+		authority := 0
+		if c.ns {
+			n = dns_test_authority(s.rx[:], n, 2, 4)
+			authority += 1
+		}
+		if c.soa {
+			n = dns_test_authority(s.rx[:], n, 6, 22)
+			authority += 1
+		}
+		dns_put16(s.rx[:], 8, authority)
+		testing.expectf(t, dns_decode(&s.q, s.rx[:n], 0) == c.want, "%v: want %v", c, c.want)
+	}
+
+	// A referral that moved past every server fails as a response error.
+	dns_test_init(&s)
+	n := dns_test_response(&s, 0)
+	dns_put16(s.rx[:], 2, 0x8100)
+	testing.expect_value(t, dns_retry_error(s.rx[:n]).status, DNS_Status.Response_Error)
+
+	// An answer from the same kind of server is still taken.
+	dns_test_init(&s)
+	n = dns_test_response(&s, 1)
+	dns_put16(s.rx[:], 2, 0x8100)
+	n = dns_test_address(s.rx[:], n)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
+}
+
 // Both families follow one CNAME chain in the workspace: the second family to
 // meet a link reads it from there, and a different link is malformed for that
 // family alone.

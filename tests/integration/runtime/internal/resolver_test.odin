@@ -164,9 +164,10 @@ dns_fake_receive :: proc(f: ^DNS_Fake, q: ^DNS_Fake_Question) -> bool {
 }
 
 // Answers q with rcode, and with one address of its type when address is set.
-dns_fake_answer :: proc(f: ^DNS_Fake, q: ^DNS_Fake_Question, rcode: int, address: bool) -> bool {
+// flags are the header's other bits: a recursive server's by default.
+dns_fake_answer :: proc(f: ^DNS_Fake, q: ^DNS_Fake_Question, rcode: int, address: bool, flags := 0x8180) -> bool {
 	p := q.packet[:]
-	dns_put16(p, 2, 0x8180 | rcode)
+	dns_put16(p, 2, flags | rcode)
 	dns_put16(p, 6, 1 if address else 0)
 	at := q.size
 
@@ -577,5 +578,38 @@ dns_server_failure_rcode_moves_to_the_next_server :: proc(t: ^testing.T) {
 				dns_run_end(t, s, ok)
 			}
 		}
+	}
+}
+
+// A first nameserver that is neither authoritative nor recursive answers with
+// no records: a lame referral, so the family asks the next server rather than
+// reporting that the name has no address.
+@(test)
+dns_lame_referral_moves_to_the_next_server :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+		s := new(DNS_Run)
+		defer free(s)
+		next, opened := dns_fake_open()
+		if !opened {
+			testing.fail_now(t, "no second fake nameserver")
+		}
+		defer net.close(next.socket)
+		if !dns_run_begin(s, .A_Only, 2 * time.Second, 0, &next) {
+			testing.fail_now(t, "no fake nameserver")
+		}
+		first, second: DNS_Fake_Question
+		ok := dns_fake_receive(&s.fake, &first) && dns_fake_answer(&s.fake, &first, 0, false, 0x8100)
+		ok = ok && dns_fake_receive(&next, &second) && dns_fake_answer(&next, &second, 0, true)
+		if ok {
+			dns_run_wait(s)
+			testing.expect_value(t, s.status, DNS_Status.Success)
+			results := dns_run_results(s)
+			testing.expect_value(t, len(results), 1)
+			if len(results) == 1 {
+				testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V4, 443})
+			}
+		}
+		dns_run_end(t, s, ok)
 	}
 }

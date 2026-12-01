@@ -760,7 +760,7 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 
 // What a family that this answer moved past ends with if no server is left: a
 // SERVFAIL or REFUSED is the servers' trouble, reported as Timeout; any other
-// rcode (FORMERR, NOTIMP, ...) is Response_Error.
+// rcode (FORMERR, NOTIMP, ...) and a lame referral are Response_Error.
 dns_retry_error :: proc(p: []u8) -> DNS_Error {
 	rcode := int(p[3]) & 15 if len(p) >= 4 else 0
 	if rcode == 2 || rcode == 5 {
@@ -1096,19 +1096,23 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 	if failed {
 		return .Retry
 	}
-	answers := dns_u16(p, 6)
-	total := answers + dns_u16(p, 8) + dns_u16(p, 10)
+	answers, authority := dns_u16(p, 6), dns_u16(p, 8)
+	total := answers + authority + dns_u16(p, 10)
 	if total > 64 {
 		return .Limit
 	}
 	start := 16 + n
 	cur := start
+	soa := false
 
-	for _ in 0 ..< total {
+	for k in 0 ..< total {
 		rr, valid := dns_rr(p, cur)
 
 		if !valid {
 			return .Malformed
+		}
+		if k >= answers && k < answers + authority && rr.kind == 6 {
+			soa = true
 		}
 
 		cur = rr.end
@@ -1116,6 +1120,13 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 
 	if cur != len(p) {
 		return .Malformed
+	}
+	// No answer from a server that is neither authoritative (AA) nor recursive
+	// (RA), and no SOA to say the name has no record of this type: a lame
+	// referral to other servers, not NODATA (RFC 2308 section 2.2). Try the
+	// next server, as Go and libresolv do.
+	if answers == 0 && flags & 0x0480 == 0 && !soa {
+		return .Retry
 	}
 	// Re-scan the bounded answer section for each link: answer ordering is not
 	// trusted and no record table allocation is needed.
