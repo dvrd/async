@@ -77,6 +77,8 @@ H2E_Route :: enum {
 	// Reads the request body to its end, records the request's trailers
 	// (H2E_App.trailers_in) and answers 204.
 	Trailers_In,
+	// Declares 10 octets and finishes after 4.
+	Short,
 }
 
 // What /events and /poll do with h2_response_deadline before they answer.
@@ -277,6 +279,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Trailers_Bad
 	case "/trailers-in":
 		return .Trailers_In
+	case "/short":
+		return .Short
 	}
 
 	return .Unknown
@@ -625,6 +629,11 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			}
 		}
 		_ = h2e_submit(q, 0, nil)
+	case .Short:
+		if !q.responded && !h2e_respond(server, request, q, 200, 10) {
+			return .Done
+		}
+		_ = h2e_submit(q, 4, transmute([]u8)string("four"))
 	case .Trailers_In:
 		if !q.responded {
 			if !h2e_read_body(server, request, q) {
@@ -2107,6 +2116,36 @@ h2_server_peer_loss_mid_request_reaches_the_handler :: proc(t: ^testing.T) {
 		end_runtime(t, &r)
 		testing.expectf(t, app.hold_read != nil && app.hold_read != .Pending, "close %v: a read after the end said %v", close_socket, app.hold_read)
 	}
+}
+
+// A handler that declared 10 octets and finishes after 4 never ends the
+// stream as if the response were whole (RFC 9113 section 8.1.1): the client
+// gets at most the 4 octets and a reset, no END_STREAM, and the connection
+// serves the next request.
+@(test)
+h2_server_resets_a_response_short_of_its_length :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	short := h2e_client_open(&cl, "GET", "/short", true)
+	if testing.expect(t, short != nil, "/short opened") {
+		testing.expect(t, h2e_client_until(&cl, short, h2e_ended), "/short ended")
+		testing.expect(t, short.reset && !short.data_end, "the short response ended as if it were whole")
+		testing.expectf(t, len(short.data) <= 4, "%d octets", len(short.data))
+	}
+	after := h2e_client_open(&cl, "GET", "/hello", true)
+	if testing.expect(t, after != nil, "/hello opened") {
+		testing.expect(t, h2e_client_until(&cl, after, h2e_ended), "/hello answered")
+		testing.expect_value(t, after.status, 200)
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
 }
 
 // h2_tunnel_wake_at on a server tunnel whose step does nothing else: a
