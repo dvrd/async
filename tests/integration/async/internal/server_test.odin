@@ -308,6 +308,88 @@ server_accepts_a_bounded_batch_per_resume :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.after_again, QUEUED)
 }
 
+// After an accept failed for want of a resource (EMFILE, ENFILE, ENOBUFS:
+// .Backoff, server_accept_action's unit test) server_accept arms s._retry.
+// While it holds, the task sleeps instead of calling accept again, though the
+// listener stays readable with a client queued: no busy loop. Once it passes,
+// the queued client is accepted, and the listener stays open throughout.
+@(test)
+server_accept_backs_off_without_accepting_then_resumes :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	Probe :: struct {
+		r:         Runtime,
+		task:      Task,
+		s:         Server,
+		probe:     Server_Admit_Probe,
+		resumes:   int,
+		started:   time.Tick,
+		first:     Resume_Result,
+		waited:    int,
+		accepted:  time.Duration,
+		listening: bool,
+		done:      sync.Sema,
+	}
+	p := new(Probe)
+	defer free(p)
+	assert(init(&p.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&p.r)
+	p.s._runtime = &p.r
+	p.s._allocator = {procedure = server_admit_probe, data = &p.probe}
+	p.s._max = 16
+	p.task = {
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^Probe)data
+			p.resumes += 1
+			if p.resumes == 1 {
+				p.started = time.tick_now()
+				p.s._retry = deadline_after(&p.r, SERVER_ACCEPT_RETRY)
+				p.first = server_accept(&p.s)
+				// Nothing was accepted while the pause holds.
+				p.waited = p.probe.allocs
+				return p.first
+			}
+			result := server_accept(&p.s)
+			if p.probe.allocs == 0 {
+				return result
+			}
+			p.accepted = time.tick_since(p.started)
+			p.listening = p.s._retry == {}
+			_ = close(p.s._listener)
+			return .Done
+		},
+		on_done = proc(data: rawptr) {sync.sema_post(&(cast(^Probe)data).done)},
+	}
+	assert(register(&p.r, &p.task) == nil)
+	listener, error := listen(&p.r, &p.task, {net.IP4_Loopback, 0})
+	if !testing.expect_value(t, error, nil) {
+		return
+	}
+	p.s._listener = listener
+	endpoint, bound := bound_endpoint(listener)
+	if !testing.expect_value(t, bound, nil) {
+		return
+	}
+	client, dial_error := net.dial_tcp(endpoint)
+	if !testing.expectf(t, dial_error == nil, "dial: %v", dial_error) {
+		return
+	}
+	defer net.close(client)
+	assert(wake(&p.r, &p.task) && start(&p.r) == nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 10 * time.Second), "the accept task ended")
+	assert(wait_idle(&p.r) == nil)
+	testing.expect_value(t, p.first, Resume_Result.Waiting)
+	testing.expect_value(t, p.waited, 0)
+	testing.expect_value(t, p.probe.allocs, 1)
+	testing.expectf(t, p.accepted >= SERVER_ACCEPT_RETRY - 5 * time.Millisecond, "accepted after %v, within the pause", p.accepted)
+	testing.expectf(t, p.accepted < SERVER_ACCEPT_RETRY + 2 * time.Second, "accepted after %v", p.accepted)
+	// A sleeping task is resumed by its timer, not spun by the readable
+	// listener.
+	testing.expectf(t, p.resumes <= 4, "%d resumes during the pause", p.resumes)
+	testing.expect(t, p.listening, "the pause was cleared")
+	testing.expect(t, p.s._failure == nil, "the backoff closed the listener")
+}
+
 // memory_limit zero does not shed and does not refuse. At 95% an idle
 // connection is shed and a connection serving a request is not, and the
 // accept still proceeds. At 98% the socket is closed before a connection is
