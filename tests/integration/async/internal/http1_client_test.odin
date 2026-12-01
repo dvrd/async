@@ -1118,3 +1118,35 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// A response head with more field lines than http.MAX_HEADERS fails the
+// exchange with .Header_Limit, and the connection is not reused; one with
+// exactly http.MAX_HEADERS is read. (Whether the bound reads as a capacity or
+// a protocol failure is left unpinned.)
+@(test)
+h1_client_response_field_count_bound :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	for count in ([]int{http.MAX_HEADERS, http.MAX_HEADERS + 1}) {
+		builder := strings.builder_make(context.temp_allocator)
+		strings.write_string(&builder, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n")
+		for _ in 1 ..< count {
+			strings.write_string(&builder, "X: y\r\n")
+		}
+		strings.write_string(&builder, "\r\nok")
+		c := new(Client, runtime.heap_allocator())
+		defer free(c, runtime.heap_allocator())
+		c.request = {method = .GET, url = "http://example.test/"}
+		script := Server_Script {
+			response = strings.to_string(builder),
+		}
+		run_client(t, c, &script)
+		if count <= http.MAX_HEADERS {
+			testing.expectf(t, c.error == nil && c.status == 200, "%d fields: %v %v", count, c.error, c.failure)
+			testing.expect_value(t, string(c.received[:c.received_n]), "ok")
+		} else {
+			testing.expectf(t, c.failure == http.HTTP_Error.Header_Limit, "%d fields: %v %v", count, c.error, c.failure)
+			testing.expect(t, !c.reusable)
+		}
+	}
+	free_all(context.temp_allocator)
+}
