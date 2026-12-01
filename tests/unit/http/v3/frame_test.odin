@@ -1,5 +1,7 @@
 package http3
 
+import "core:fmt"
+import "core:strings"
 import "core:testing"
 
 @(test)
@@ -1287,4 +1289,183 @@ h3_client_response_settings_frame_is_unexpected_before_its_payload :: proc(t: ^t
 	client_parse_response(c, s)
 	testing.expect(t, c.dead)
 	testing.expect_value(t, string(c.reason_buf[:c.reason_len]), "control error")
+}
+
+// One frame of a response stream: a field section when type is
+// FRAME_HEADERS, payload for DATA, length zero octets for any other type.
+Response_Frame :: struct {
+	type:    u64,
+	fields:  []Field,
+	payload: string,
+	length:  int,
+}
+
+// Writes the frames to the client's response stream and ends it, the field
+// sections encoded without the sender's own checks.
+@(private)
+response_wire :: proc(c: ^Client, stream: ^Client_Stream, frames: []Response_Frame) {
+	for frame in frames {
+		payload: []u8
+		block: [2048]u8
+		zeros: [64]u8
+
+		switch frame.type {
+		case FRAME_HEADERS:
+			n, encoded := block_encode(&c.enc, 0, block[:], frame.fields)
+			assert(encoded == nil)
+			payload = block[:n]
+		case FRAME_DATA:
+			payload = transmute([]u8)frame.payload
+		case:
+			payload = zeros[:frame.length]
+		}
+
+		n, e := varint_encode(stream.buf[stream.n:], frame.type)
+		assert(e == nil)
+		stream.n += n
+		n, e = varint_encode(stream.buf[stream.n:], u64(len(payload)))
+		assert(e == nil)
+		stream.n += n
+		stream.n += copy(stream.buf[stream.n:], payload)
+	}
+
+	stream.used = true
+	stream.fin = true
+}
+
+@(private)
+client_saved_header :: proc(c: ^Client, name: string) -> bool {
+	for i in 0 ..< c.header_count {
+		h := c.header_offsets[i]
+
+		if string(c.header_storage[h.name:h.name + h.length_name]) == name {
+			return true
+		}
+	}
+
+	return false
+}
+
+// Interim responses (1xx but 101) before the final one are skipped (RFC 9114
+// section 4.1): the final status, fields and body are delivered, no field of
+// an interim head among them. Up to MAX_INFORMATIONAL heads in all are
+// followed; one more fails the exchange and not the connection.
+@(test)
+h3_client_skips_interim_responses_before_the_final_one :: proc(t: ^testing.T) {
+	final := Response_Frame {
+		type   = FRAME_HEADERS,
+		fields = {{":status", "200", false}, {"content-length", "2", false}},
+	}
+	body := Response_Frame {
+		type    = FRAME_DATA,
+		payload = "ab",
+	}
+	early := Response_Frame {
+		type   = FRAME_HEADERS,
+		fields = {{":status", "103", false}, {"link", "</style.css>; rel=preload", false}},
+	}
+	Case :: struct {
+		statuses: []string,
+		repeat:   int,
+		valid:    bool,
+	}
+
+	for sample in ([]Case {
+			{{"100"}, 1, true},
+			{{"103"}, 1, true},
+			{{"102", "104", "103", "100"}, 1, true},
+			{{"103"}, MAX_INFORMATIONAL - 1, true},
+			{{"103"}, MAX_INFORMATIONAL, false},
+		}) {
+		client := new(Client)
+		assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
+		client.request.method = "GET"
+		frames: [dynamic]Response_Frame
+		defer delete(frames)
+		heads := make([][2]Field, sample.repeat * len(sample.statuses))
+		defer delete(heads)
+
+		for i in 0 ..< len(heads) {
+			heads[i] = {{":status", sample.statuses[i % len(sample.statuses)], false}, early.fields[1]}
+			append(&frames, Response_Frame{type = FRAME_HEADERS, fields = heads[i][:]})
+		}
+
+		append(&frames, final, body)
+		stream := &client.streams[0]
+		response_wire(client, stream, frames[:])
+		client_parse_response(client, stream)
+		reason := string(client.reason_buf[:client.reason_len])
+		label := fmt.tprintf("%v x%d", sample.statuses, sample.repeat)
+		testing.expectf(t, !client.dead && client.response_ready, "%s: dead %v (%q)", label, client.dead, reason)
+
+		if sample.valid {
+			testing.expectf(t, client.err == .None && client.status == 200, "%s: %v %d %q", label, client.err, client.status, reason)
+			testing.expect_value(t, string(client.body[:client.body_len]), "ab")
+			testing.expectf(t, !client_saved_header(client, "link") && client_saved_header(client, "content-length"), "%s: interim fields kept", label)
+		} else {
+			testing.expectf(t, client.err == .Protocol, "%s: %v %q", label, client.err, reason)
+		}
+
+		qpack_transport_destroy(&client.qpack)
+		free(client)
+	}
+}
+
+// A response head the client cannot accept is malformed (RFC 9114 section
+// 4.1.2) and fails its exchange, the connection living on: 101, which HTTP/3
+// does not support (section 4.5), a head without :status or with one that is
+// not three digits from 100 (section 4.3.2), DATA before the final head
+// (section 4.1), and content on a response that has none (HEAD, 204, 304).
+// Whether :status 600..999 is accepted is left to the owner.
+@(test)
+h3_client_refuses_malformed_response_heads :: proc(t: ^testing.T) {
+	ok := Response_Frame {
+		type   = FRAME_HEADERS,
+		fields = {{":status", "200", false}},
+	}
+	data := Response_Frame {
+		type    = FRAME_DATA,
+		payload = "ab",
+	}
+	digits := strings.repeat("1", 65)
+	defer delete(digits)
+	statuses := [?]string{"101", digits, "20", "2000", "abc", "099", "103", "304", "204"}
+	status_fields: [len(statuses)][1]Field
+	heads: [len(statuses)]Response_Frame
+
+	for status, i in statuses {
+		status_fields[i] = {{":status", status, false}}
+		heads[i] = {type = FRAME_HEADERS, fields = status_fields[i][:]}
+	}
+	Case :: struct {
+		label:  string,
+		method: string,
+		frames: []Response_Frame,
+	}
+
+	for sample in ([]Case {
+			{"101", "GET", {heads[0], ok, data}},
+			{"no status", "GET", {{type = FRAME_HEADERS, fields = {{"content-type", "text/plain", false}}}, data}},
+			{"65 digits", "GET", {heads[1], data}},
+			{"two digits", "GET", {heads[2], data}},
+			{"four digits", "GET", {heads[3], data}},
+			{"letters", "GET", {heads[4], data}},
+			{"below 100", "GET", {heads[5], data}},
+			{"DATA after an interim head", "GET", {heads[6], data, ok}},
+			{"304 with content", "GET", {heads[7], data}},
+			{"204 with content", "GET", {heads[8], data}},
+			{"HEAD with content", "HEAD", {ok, data}},
+		}) {
+		client := new(Client)
+		assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
+		client.request.method = sample.method
+		stream := &client.streams[0]
+		response_wire(client, stream, sample.frames)
+		client_parse_response(client, stream)
+		reason := string(client.reason_buf[:client.reason_len])
+		testing.expectf(t, !client.dead && client.response_ready, "%s: dead %v (%q)", sample.label, client.dead, reason)
+		testing.expectf(t, client.err == .Protocol, "%s: %v %q", sample.label, client.err, reason)
+		qpack_transport_destroy(&client.qpack)
+		free(client)
+	}
 }
