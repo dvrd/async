@@ -198,6 +198,46 @@ server_closes_a_handshake_past_the_cap :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._handshakes, 1)
 }
 
+// max_connections closes the accepted socket at once when the server holds
+// that many connections: before a connection is allocated and before a
+// handshake slot is taken. One connection fewer and the socket gets as far as
+// the allocation, which the probe refuses here.
+@(test)
+server_closes_a_socket_past_max_connections :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	probe: Server_Admit_Probe
+	s._allocator = {procedure = server_admit_probe, data = &probe}
+	s._max = 1
+	s._config.max_handshakes = 4
+	s._config.tls = Accept_TLS_Config{}
+	held := new(Server_Connection)
+	defer free(held)
+	s._connections = make([dynamic]^Server_Connection)
+	defer delete(s._connections)
+	append(&s._connections, held)
+
+	past, past_client, ok := server_accepted(t)
+	if !ok {
+		return
+	}
+	testing.expect(t, server_admit_closed(s, past, past_client), "a socket past max_connections was closed")
+	testing.expect_value(t, probe.allocs, 0)
+	testing.expect_value(t, s._handshakes, 0)
+
+	// The held connection ends: the next socket is admitted up to its
+	// allocation, and its handshake slot is given back when that fails.
+	clear(&s._connections)
+	freed, freed_client: net.TCP_Socket
+	freed, freed_client, ok = server_accepted(t)
+	if !ok {
+		return
+	}
+	testing.expect(t, server_admit_closed(s, freed, freed_client), "the probe closed the socket")
+	testing.expect_value(t, probe.allocs, 1)
+	testing.expect_value(t, s._handshakes, 0)
+}
+
 // memory_limit zero does not shed and does not refuse. At 95% an idle
 // connection is shed and a connection serving a request is not, and the
 // accept still proceeds. At 98% the socket is closed before a connection is
