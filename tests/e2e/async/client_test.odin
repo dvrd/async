@@ -1475,3 +1475,40 @@ uc_tls_cause :: proc(e: async.Error) -> bool {
 
 	return false
 }
+
+// An idle pooled HTTP/1.1 connection over TLS that the server closed (its
+// idle_timeout sends close_notify and closes) is not reused: the next
+// request, a POST the client never retries, goes out on a new connection and
+// succeeds (RFC 9112 section 9.3.1). The TCP case is pinned in-package.
+@(test)
+client_drops_an_idle_tls_connection_the_server_closed :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !uc_site_start(t, site, &r, {.HTTP1}, http1 = {idle_timeout = 100 * time.Millisecond}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	configs := [?]async.Client_Config{{dial = uc_dial(port, &site.roots), protocols = {.HTTP1}}}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/hello"},
+		{client = 0, method = .POST, path = "/echo", body = transmute([]u8)string("posted"), after = 1},
+	}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+		gap     = 400 * time.Millisecond,
+	}
+	uc_run(t, &run, &r)
+	for &j in jobs {
+		testing.expectf(t, j.error == nil && j.status == 200, "%s: %v %d (%v)", j.path, j.error, j.status, j.failure)
+	}
+	testing.expect_value(t, string(jobs[1].received[:]), "posted")
+	testing.expect_value(t, us_count(&site.app.requests, .HTTP1), 2)
+	uc_free(&run)
+	uc_site_stop(t, site)
+}
