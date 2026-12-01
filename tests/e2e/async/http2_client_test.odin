@@ -1071,7 +1071,9 @@ h2_client_retries_a_tunnel_once_settings_arrive :: proc(t: ^testing.T) {
 H2C_GZIP_BYTES :: 100000
 
 // A one-connection server of this file: /gzip answers with a gzip body and
-// records the request's accept-encoding.
+// records the request's accept-encoding; /gzip-short leaves out the body's
+// last four octets (ISIZE) and /gzip-corrupt flips an octet of its CRC32,
+// each within its content-length.
 H2C_Server :: struct {
 	task:     async.Task,
 	socket:   async.Socket,
@@ -1164,20 +1166,31 @@ h2c_server_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request,
 		source := h2c_gzip_source()
 		defer delete(source, runtime.heap_allocator())
 		encoded := async.coding_encode_smaller(.Gzip, source, q.allocator)
-		if encoded == nil || async.exchange_init(&q.x, .GET, {}, q.allocator) != nil {
+		method := http.Method.HEAD if request.method == "HEAD" else .GET
+		if encoded == nil || async.exchange_init(&q.x, method, {}, q.allocator) != nil {
 			return .Done
 		}
+		body := encoded
+		switch request.path {
+		case "/gzip-short":
+			body = encoded[:len(encoded) - 4]
+		case "/gzip-corrupt":
+			encoded[len(encoded) - 8] ~= 0xff
+		}
 		headers := []http.Header{{"Content-Encoding", "gzip"}, {"Content-Type", "text/plain"}}
-		if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = i64(len(encoded))}) != nil {
+		if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = i64(len(body))}) != nil {
 			delete(encoded, q.allocator)
 			return .Done
 		}
-		chunk, error := owned.copy_bounded(encoded, len(encoded), q.allocator)
-		delete(encoded, q.allocator)
-		if error != nil || async.exchange_submit(&q.x, &chunk) != .Accepted {
-			owned.destroy(&chunk)
-			return .Done
+		if method != .HEAD {
+			chunk, error := owned.copy_bounded(body, len(body), q.allocator)
+			if error != nil || async.exchange_submit(&q.x, &chunk) != .Accepted {
+				owned.destroy(&chunk)
+				delete(encoded, q.allocator)
+				return .Done
+			}
 		}
+		delete(encoded, q.allocator)
 		_ = async.exchange_finish(&q.x)
 		if async.h2_respond(server, request.id, &q.x) != nil {
 			return .Done
@@ -1191,14 +1204,21 @@ h2c_server_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request,
 // Fetches /gzip with config from the file's one-connection server; f holds
 // what the fetch saw, and the result is the request's accept-encoding. gap,
 // when given, receives how long the server retired after the client did.
-h2c_gzip_fetch :: proc(t: ^testing.T, config: async.H2_Client_Config, f: ^H2C_Fetch, gap: ^time.Duration = nil) -> string {
+h2c_gzip_fetch :: proc(
+	t: ^testing.T,
+	config: async.H2_Client_Config,
+	f: ^H2C_Fetch,
+	gap: ^time.Duration = nil,
+	path := "/gzip",
+	method := http.Method.GET,
+) -> string {
 	r: async.Runtime
 	h2c_runtime(&r)
 	listener, port := loopback_listener()
 	defer net.close(listener)
 
 	fetches := []H2C_Fetch{f^}
-	h2c_fetch_init(&fetches[0], .GET, fmt.tprintf("http://127.0.0.1:%d/gzip", port))
+	h2c_fetch_init(&fetches[0], method, fmt.tprintf("http://127.0.0.1:%d%s", port, path))
 	scenario := H2C_Fetches {
 		fetches = fetches,
 	}
@@ -1291,6 +1311,39 @@ h2_client_bounds_the_decoded_body :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.error, .Capacity)
 	testing.expect_value(t, f.failure, async.Coding_Decode_Error.Decoded_Limit)
 	testing.expect(t, len(f.body) <= 1000, "no more than max_decoded_bytes was read")
+	h2c_fetch_free(&f)
+}
+
+// A gzip body cut short of its trailer fails the read with .Truncated, one
+// whose CRC32 does not match with .Checksum_Mismatch (RFC 1952 section
+// 2.3.1); a HEAD of the coded resource reads no body and no error (RFC 9110
+// section 9.3.2).
+@(test)
+h2_client_gzip_failures_and_head :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	rows := []struct {
+		path:  string,
+		cause: async.Coding_Decode_Error,
+	} {
+		{"/gzip-short", .Truncated},
+		{"/gzip-corrupt", .Checksum_Mismatch},
+	}
+	for row in rows {
+		f: H2C_Fetch
+		_ = h2c_gzip_fetch(t, {decode = {.Gzip}}, &f, nil, row.path)
+		testing.expectf(t, f.done && f.status == 200 && f.coding == .Gzip, "%s: status %d, coding %v", row.path, f.status, f.coding)
+		testing.expectf(t, f.error != nil, "%s: the read failed", row.path)
+		testing.expectf(t, f.failure == row.cause, "%s: failure %v", row.path, f.failure)
+		h2c_fetch_free(&f)
+	}
+
+	f: H2C_Fetch
+	_ = h2c_gzip_fetch(t, {decode = {.Gzip}}, &f, nil, "/gzip", .HEAD)
+	testing.expectf(t, f.done && f.status == 200, "HEAD: status %d", f.status)
+	testing.expectf(t, f.error == nil, "HEAD: %v %v", f.error, f.failure)
+	testing.expect_value(t, len(f.body), 0)
+	testing.expect_value(t, f.coding, async.Coding.Identity)
 	h2c_fetch_free(&f)
 }
 

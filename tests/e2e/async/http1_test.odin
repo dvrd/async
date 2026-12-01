@@ -362,6 +362,10 @@ h1_site_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user
 		h1_site_respond(conn, c, request, {string(encoded)}, i64(len(encoded)), {{"Content-Encoding", "gzip"}})
 		return .Done
 	}
+	if strings.has_prefix(path, "/gzip-") {
+		h1_site_gzip(conn, c, request, path)
+		return .Done
+	}
 	if path == "/early" {
 		h1_site_early(conn, c)
 		return .Done
@@ -375,6 +379,55 @@ h1_site_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user
 	h1_site_respond(conn, c, request, {path}, i64(len(path)))
 
 	return .Done
+}
+
+// The /gzip- routes, each H1_GZIP_TEXT gzip-coded with Content-Encoding:
+// gzip: -chunked in two chunks; -twice coded twice under one coding (the
+// client decodes once and reads the inner gzip); -short without its last
+// four octets (ISIZE), within its Content-Length; -corrupt with a CRC32
+// octet flipped.
+h1_site_gzip :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_Request, path: string) {
+	allocator := runtime.heap_allocator()
+	encoded := h1_gzip(transmute([]u8)string(H1_GZIP_TEXT))
+	defer delete(encoded, allocator)
+	headers := []http.Header{{"Content-Encoding", "gzip"}}
+	switch path {
+	case "/gzip-chunked":
+		half := len(encoded) / 2
+		h1_site_respond(conn, c, request, {string(encoded[:half]), string(encoded[half:])}, -1, headers)
+	case "/gzip-twice":
+		twice := h1_gzip(encoded)
+		defer delete(twice, allocator)
+		h1_site_respond(conn, c, request, {string(twice)}, i64(len(twice)), headers)
+	case "/gzip-short":
+		short := encoded[:len(encoded) - 4]
+		h1_site_respond(conn, c, request, {string(short)}, i64(len(short)), headers)
+	case "/gzip-corrupt":
+		encoded[len(encoded) - 8] ~= 0xff
+		h1_site_respond(conn, c, request, {string(encoded)}, i64(len(encoded)), headers)
+	case:
+		h1_site_respond(conn, c, request, {path}, i64(len(path)))
+	}
+}
+
+// input gzip-coded by a Body_Encoder, smaller or not, on the process heap.
+h1_gzip :: proc(input: []u8) -> []u8 {
+	output := make([dynamic]u8, runtime.heap_allocator())
+	e: async.Body_Encoder
+	assert(async.body_encoder_init(&e, {coding = .Gzip}) == nil)
+	defer async.body_encoder_destroy(&e)
+	assert(async.body_encoder_write(&e, input) == len(input))
+	buffer: [256]u8
+	for _ in 0 ..< 10_000 {
+		finished := async.body_encoder_finish(&e) == nil
+		count := async.body_encoder_pull(&e, buffer[:])
+		append(&output, ..buffer[:count])
+		if finished && async.body_encoder_pending(&e) == 0 {
+			break
+		}
+	}
+	assert(async.body_encoder_finished(&e))
+	return output[:]
 }
 
 H1_GZIP_TEXT :: "a gzip body, decoded by the client facade; " + "a gzip body, decoded by the client facade; " + "a gzip body, decoded by the client facade; " + "a gzip body, decoded by the client facade."
@@ -1087,6 +1140,82 @@ h1_client_run :: proc(t: ^testing.T, c: ^H1_Client, r: ^async.Runtime) {
 	}
 	assert(async.spawn(r, &c.task) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&c.finished, 30 * time.Second))
+}
+
+// The client's gzip paths on the wire. A HEAD of a coded resource reads no
+// body (RFC 9110 section 9.3.2); a body coded twice under one Content-Encoding
+// is decoded once; a chunked coded body decodes and leaves the connection
+// reusable for the next request. A body cut short of its trailer fails
+// .Truncated and a CRC32 that does not match fails .Checksum_Mismatch (RFC
+// 1952 section 2.3.1), each as Content_Decoding_Failed with the connection
+// not reused.
+@(test)
+h1_client_gzip_bodies :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	r := h1_new_runtime()
+	site := new(H1_Site, allocator)
+	defer free(site, allocator)
+	if !h1_site_start(t, site, r) {
+		return
+	}
+	inner := h1_gzip(transmute([]u8)string(H1_GZIP_TEXT))
+	defer delete(inner, allocator)
+	decode := bit_set[async.Coding]{.Gzip}
+	good := []H1_Spec {
+		{method = .HEAD, path = "/gzip", decode = decode},
+		{method = .GET, path = "/gzip-twice", decode = decode},
+		{method = .GET, path = "/gzip-chunked", decode = decode},
+		{method = .GET, path = "/a", decode = decode},
+	}
+	c := new(H1_Client, allocator)
+	defer free(c, allocator)
+	c.port, c.specs = site.port, good
+	h1_client_run(t, c, r)
+	testing.expect_value(t, c.error, nil)
+	testing.expect_value(t, c.index, len(good))
+	expected := []struct {
+		length:   i64,
+		coding:   async.Coding,
+		body:     string,
+	} {
+		{0, .Identity, ""},
+		{-1, .Gzip, string(inner)},
+		{-1, .Gzip, H1_GZIP_TEXT},
+		{2, .Identity, "/a"},
+	}
+	for want, i in expected {
+		got := &c.results[i]
+		testing.expectf(t, got.error == nil && got.status == 200, "%s: %v %v, status %d", good[i].path, got.error, got.failure, got.status)
+		testing.expectf(t, got.length == want.length && got.coding == want.coding, "%s: length %d, coding %v", good[i].path, got.length, got.coding)
+		testing.expectf(t, string(got.body[:got.body_n]) == want.body, "%s: body %q", good[i].path, string(got.body[:got.body_n]))
+		testing.expectf(t, got.reusable, "%s: the connection is reusable", good[i].path)
+	}
+
+	bad := []struct {
+		path:  string,
+		cause: async.Coding_Decode_Error,
+	} {
+		{"/gzip-short", .Truncated},
+		{"/gzip-corrupt", .Checksum_Mismatch},
+	}
+	for row in bad {
+		failing := new(H1_Client, allocator)
+		defer free(failing, allocator)
+		specs := []H1_Spec{{method = .GET, path = row.path, decode = decode}}
+		failing.port, failing.specs = site.port, specs
+		h1_client_run(t, failing, r)
+		got := &failing.results[0]
+		testing.expectf(t, got.status == 200 && got.coding == .Gzip, "%s: status %d, coding %v", row.path, got.status, got.coding)
+		testing.expectf(t, got.error != nil, "%s: the read failed", row.path)
+		testing.expectf(t, got.failure == row.cause, "%s: failure %v", row.path, got.failure)
+		testing.expectf(t, !got.reusable, "%s: the connection is not reused", row.path)
+	}
+
+	h1_site_stop(t, site)
+	testing.expect_value(t, site.accepted, 3)
+	h1_site_free(site)
+	h1_end_runtime(t, r)
 }
 
 // The client facade against the server facade: a length response, a chunked
