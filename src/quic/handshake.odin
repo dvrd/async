@@ -53,6 +53,8 @@ Handshake :: struct {
 	have_resumption_master: bool,
 	early_accepted:         bool,
 	resumed:                bool,
+	// When the server's verified leaf expires; tickets remembered carry it.
+	peer_not_after:         time.Time,
 	have_zero_rtt:          bool,
 	handshake_secret:       [32]u8,
 	client_finished:        [tls.FINISHED_MESSAGE_SIZE]u8,
@@ -270,6 +272,7 @@ handshake_authenticate_server :: proc(
 	h.resumption_master = keys.resumption_master
 	h.have_resumption_master = e == nil
 	h.early_accepted = keys.early_accepted
+	h.peer_not_after = keys.peer_not_after
 	retained := false
 	defer if !retained && raw_data(finished) != nil {
 		crypto.zero_explicit(raw_data(finished), len(finished))
@@ -954,6 +957,8 @@ handshake_remember_ticket :: proc(
 	if h == nil || h.failed || !h.peer_authenticated || !h.have_resumption_master {
 		return tls.General_Error.Invalid_Config
 	}
+	scope := scope
+	scope.peer_not_after = h.peer_not_after
 	return tls.quic_session_remember(session, h.resumption_master, message, scope, now)
 }
 

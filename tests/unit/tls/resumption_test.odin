@@ -10,6 +10,12 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
+// A leaf expiry long after any clock these tests run under.
+@(private)
+resumption_test_not_after :: proc() -> time.Time {
+	return time.from_nanoseconds(4102444800 * 1000000000)
+}
+
 @(private)
 resumption_test_session :: proc(name: string) -> Session {
 	session := Session {
@@ -23,6 +29,7 @@ resumption_test_session :: proc(name: string) -> Session {
 		saw_early_data = true,
 		early_data_max = 4096,
 		verified = true,
+		peer_not_after = resumption_test_not_after(),
 	}
 	copy(session.name[:], name)
 	session.ticket[0], session.ticket[1], session.ticket[2], session.ticket[3] = 9, 8, 7, 6
@@ -494,6 +501,8 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 	stored.config.server_name = "example.com"
 	stored.config.client_session_cache = &cache
 	stored.config.remember_tickets = true
+	// As a connection that verified a leaf expiring long after this test.
+	stored.peer_not_after = resumption_test_not_after()
 	stored.application.have_resumption = true
 	copy(stored.application.resumption_secret[:], master[:])
 	stored.application.resumption_secret_size = len(master)
@@ -524,6 +533,9 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 	resumed := engine_handshake_server_flight_verify(resume, flight)
 	testing.expect_value(t, resumed, nil)
 	testing.expect(t, !resume.early_offered && !resume.early_accepted)
+	// A resumed connection sees no certificate: the session vouches for the
+	// one it verified, and the tickets it remembers carry the same expiry.
+	testing.expect(t, resume.peer_not_after == found.peer_not_after)
 
 	other := resumption_test_pending("other.example", &cache, nil)
 	defer free(other)
@@ -583,6 +595,7 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 		temp: Session
 		testing.expect(t, session_remember(&temp, master, message, names[i], time.now()))
 		temp.verified = true
+		temp.peer_not_after = resumption_test_not_after()
 		testing.expect(t, session_cache_put(&bound, &temp))
 		session_clear(&temp)
 		testing.expect(t, !temp.usable)
@@ -620,6 +633,7 @@ resumption_rejected_early_data_does_not_apply_twice :: proc(t: ^testing.T) {
 	testing.expect(t, session_remember(&session, master, nst, "example.com", time.now()))
 	testing.expect(t, session.saw_early_data && session.early_data_max == 4096)
 	session.verified = true
+	session.peer_not_after = resumption_test_not_after()
 
 	plain := resumption_test_pending("example.com", nil, &session)
 	defer free(plain)
@@ -859,6 +873,10 @@ early_test_ticket :: proc(
 	event, _ := engine_server_handshake_peek(&owner)
 	assert(event.kind == .Handshake_Bytes && event.level == .Application)
 	session: Session
+	scope := scope
+	if time.to_unix_nanoseconds(scope.peer_not_after) == 0 {
+		scope.peer_not_after = resumption_test_not_after()
+	}
 	assert(engine_quic_session_remember(&session, secret, event.bytes, scope, time.now()) == nil)
 	assert(engine_server_handshake_accept(&owner, event.id) == nil)
 	event, _ = engine_server_handshake_peek(&owner)
@@ -985,7 +1003,8 @@ mutual_tls_rejects_nil_certificates_and_anonymous_resumption_cache :: proc(t: ^t
 		ticket_len   = 1,
 		lifetime_sec = 3600,
 		received     = time.now(),
-		verified     = true,
+		verified       = true,
+		peer_not_after = resumption_test_not_after(),
 	}
 	copy(session.name[:], "localhost")
 	session.ticket[0] = 0x44
@@ -1146,12 +1165,21 @@ resumption_unverified_session_is_not_resumed_by_a_verifying_client :: proc(t: ^t
 		stored.config.client_session_cache = &cache
 		stored.config.remember_tickets = true
 		stored.config.insecure_skip_verify = stored_skips
+		stored.peer_not_after = resumption_test_not_after()
 		stored.application.have_resumption = true
 		copy(stored.application.resumption_secret[:], master[:])
 		stored.application.resumption_secret_size = len(master)
 		testing.expect_value(t, application_post_message(stored, nst, true), nil)
 		found := session_cache_lookup(&cache, "example.com", time.now())
 		testing.expect(t, found != nil && found.verified == !stored_skips)
+		// Only a verified session carries the leaf's expiry.
+		if found != nil {
+			expected_not_after: time.Time
+			if !stored_skips {
+				expected_not_after = resumption_test_not_after()
+			}
+			testing.expect(t, found.peer_not_after == expected_not_after)
+		}
 
 		verifying := resumption_test_pending("example.com", &cache, nil)
 		defer free(verifying)
@@ -1192,6 +1220,7 @@ resumption_is_not_offered_under_other_root_cas :: proc(t: ^testing.T) {
 	defer free(stored)
 	stored.config.server_name = "example.com"
 	stored.config.root_cas = roots_a
+	stored.peer_not_after = resumption_test_not_after()
 	stored.config.client_session_cache = &cache
 	stored.config.remember_tickets = true
 	testing.expect(t, session_resume_candidate(stored, time.now()) == nil)
@@ -1211,4 +1240,101 @@ resumption_is_not_offered_under_other_root_cas :: proc(t: ^testing.T) {
 		hello := conn.client_hello[:conn.client_hello_size]
 		testing.expect_value(t, resumption_extension_offset(hello, EXTENSION_PRE_SHARED_KEY) >= 0, i == 0)
 	}
+}
+
+// Like Go's client, a session is not offered once the server certificate its
+// connection verified has expired: resuming would accept a server whose
+// certificate no longer verifies. A cache drops such a session like a stale one.
+@(test)
+resumption_is_not_offered_once_the_server_certificate_expired :: proc(t: ^testing.T) {
+	session := resumption_test_session("example.com")
+	defer session_clear(&session)
+	// A day's ticket, so that only the certificate ends it below.
+	session.lifetime_sec = 86400
+	now := time.now()
+
+	session.peer_not_after = time.time_add(now, time.Hour)
+	testing.expect(t, session_offerable(&session, "example.com", now))
+	fresh := resumption_test_pending("example.com", nil, &session)
+	defer free(fresh)
+	defer handshake_keys_clear(fresh)
+	testing.expect_value(t, engine_client_hello_prepare(fresh), nil)
+	testing.expect(t, fresh.psk_offered)
+
+	session.peer_not_after = time.time_add(now, -time.Second)
+	testing.expect(t, !session_offerable(&session, "example.com", now))
+	expired := resumption_test_pending("example.com", nil, &session)
+	defer free(expired)
+	defer handshake_keys_clear(expired)
+	testing.expect_value(t, engine_client_hello_prepare(expired), nil)
+	testing.expect(t, !expired.psk_offered && expired.offered_session == nil)
+
+	// A verified session that names no certificate is never offered.
+	session.peer_not_after = {}
+	testing.expect(t, !session_offerable(&session, "example.com", now))
+
+	// An unverified session carries no expiry, and a client that skips
+	// verification still resumes it, as Go's does.
+	session.verified = false
+	testing.expect(t, session_offerable(&session, "example.com", now))
+	skipping := resumption_test_pending("example.com", nil, &session)
+	defer free(skipping)
+	defer handshake_keys_clear(skipping)
+	skipping.config.insecure_skip_verify = true
+	testing.expect_value(t, engine_client_hello_prepare(skipping), nil)
+	testing.expect(t, skipping.psk_offered)
+	session.verified = true
+
+	// The cache refuses an expired session, and erases one that expires
+	// while stored.
+	cache: Session_Cache
+	defer session_cache_clear(&cache)
+	testing.expect(t, !session_cache_put(&cache, &session))
+	session.peer_not_after = time.time_add(time.now(), -time.Second)
+	testing.expect(t, !session_cache_put(&cache, &session))
+	testing.expect(t, session_cache_lookup(&cache, "example.com", time.now()) == nil)
+	session.peer_not_after = time.time_add(time.now(), time.Hour)
+	testing.expect(t, session_cache_put(&cache, &session))
+	testing.expect(t, session_cache_lookup(&cache, "example.com", time.now()) != nil)
+	later := time.time_add(time.now(), 2 * time.Hour)
+	copied: Session
+	defer session_clear(&copied)
+	testing.expect(t, !session_cache_get(&cache, "example.com", later, &copied))
+	testing.expect(t, !cache.live[0] && !cache.slots[0].usable)
+}
+
+// The QUIC scope applies the same rule. A QUIC session always comes from a
+// connection that verified the chain, so remembering one needs the leaf's
+// expiry.
+@(test)
+resumption_quic_session_is_not_offered_once_the_server_certificate_expired :: proc(t: ^testing.T) {
+	master: [32]u8
+	for i in 0 ..< 32 {
+		master[i] = 0x5a
+	}
+	defer crypto.zero_explicit(&master, size_of(master))
+	nst_buf: [128]u8
+	// A day's ticket, so that only the certificate ends it below.
+	nst := resumption_test_nst(nst_buf[:], 86400, []u8{1, 2, 3, 4}, 0)
+	testing.expect(t, nst != nil)
+	now := time.now()
+	scope := Quic_Session_Scope {
+		server_name = "example.com",
+		port        = 443,
+	}
+	session: Session
+	defer session_clear(&session)
+	testing.expect_value(t, engine_quic_session_remember(&session, master, nst, scope, now), Error(General_Error.Invalid_Input))
+	testing.expect(t, !session.usable)
+
+	scope.peer_not_after = time.time_add(now, time.Hour)
+	testing.expect_value(t, engine_quic_session_remember(&session, master, nst, scope, now), nil)
+	testing.expect(t, session.peer_not_after == scope.peer_not_after)
+	testing.expect(t, quic_session_scope_matches(&session, scope, now))
+
+	later := time.time_add(now, 2 * time.Hour)
+	testing.expect(t, !quic_session_scope_matches(&session, scope, later))
+	hello: [MAX_CLIENT_HELLO_SIZE]u8
+	_, offer_err := engine_quic_client_hello_offer(hello[:], 0, &session, scope, later)
+	testing.expect_value(t, offer_err, Error(General_Error.Invalid_Input))
 }

@@ -778,6 +778,14 @@ A behaviour change of the HTTP/2 server (`H2_Server_Config`, and `Server_Config.
 | --- | --- |
 | Once the request body ended or the handler answered, `response_timeout` (5 s) reset a stream whose response queued no frame for that long, whether its head had been sent or not. Server-sent events with a pause over 5 s between events, and a long poll or `h2_request_defer` work answering after 5 s, were reset with CANCEL (`.Deadline_Exceeded`) | `response_timeout` bounds only the wait for the response head. Once the head was sent, `response_idle_timeout` (zero: 5 minutes, as Envoy's `stream_idle_timeout`; negative: `.Invalid_Config`) bounds the silence on the stream: each frame the response queues or the Stream takes, and each DATA the request receives, restarts it. A client that grants no flow-control credit therefore holds a stream up to `response_idle_timeout`, not `response_timeout`. `h2_response_deadline` (`response_deadline` in the unified server) sets one request's own deadline in place of both, or none with a zero `Deadline`, as Go's `http.ResponseController.SetWriteDeadline`; it changes nothing over HTTP/1.1, which never resets a silent handler, or HTTP/3, whose `request_timeout` bounds the wait for the head. **Hosts check:** a handler that answers its head later than `response_timeout` (a long poll) calls `response_deadline` before it waits; a host that relied on 5 s to cut a response that stalls after its head sets `response_idle_timeout` |
 
+### A client stops resuming once the server certificate has expired
+
+A behaviour fix of TLS and HTTP/3 session resumption, and an addition to `shared:async/tls`: `Session.peer_not_after`, `Quic_Session_Scope.peer_not_after` and `Quic_Application_Keys.peer_not_after`. No names change.
+
+| Before | Now |
+| --- | --- |
+| A cached session was offered until its ticket lifetime ran out, even after the server certificate its connection verified had expired, so a resumed connection accepted a server whose certificate no longer verified | A session records the verified leaf's `not_after`, and is not offered after it; a client cache erases it like an expired ticket. As in Go's client, a session from a connection that skipped verification carries none and is checked by nothing but its lifetime. **Hosts check:** nothing for the root's clients. A caller that builds a verified `tls.Session` itself, or calls `tls.quic_session_remember` directly, sets `peer_not_after` (in the session, or in the scope from `Quic_Application_Keys.peer_not_after`): a verified or QUIC session without it is never offered, and `quic_session_remember` refuses a scope without it with `.Invalid_Input` |
+
 ## v0.10.0
 
 `v0.10.0` carries every section below, down to the `v0.9.1` heading, so a consumer moving its pin from `v0.9.1` to `v0.10.0` needs all of them. The sections run newest first.

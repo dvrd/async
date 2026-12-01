@@ -56,6 +56,13 @@ Session :: struct {
 	// (Config.insecure_skip_verify was off). A verifying connection resumes
 	// only such a session, as Go's client does.
 	verified:            bool,
+	// When the server certificate that connection verified (the leaf) expires.
+	// A verified session, and every QUIC session (QUIC always verifies), is
+	// not offered after this time, nor without it, as Go's client stops
+	// resuming once the leaf has expired. An unverified session carries none:
+	// only a client that skips verification resumes it, and such a client
+	// checks no expiry.
+	peer_not_after:      time.Time,
 }
 
 // Caller-owned. Slots are copies, so clearing the source session does not
@@ -303,6 +310,13 @@ session_offerable :: proc(session: ^Session, server_name: string, now: time.Time
 	if i64(age) >= i64(session.lifetime_sec) * i64(time.Second) {
 		return false
 	}
+	// The certificate the session vouches for has expired: a new handshake
+	// must present and verify a current one.
+	// QUIC always verifies the chain, so a QUIC session always carries one.
+	if (session.verified || session.is_quic) &&
+	   time.to_unix_nanoseconds(now) > time.to_unix_nanoseconds(session.peer_not_after) {
+		return false
+	}
 	return true
 }
 
@@ -311,7 +325,8 @@ session_offerable :: proc(session: ^Session, server_name: string, now: time.Time
 // ticket is recorded and then refused by session_early_keys. The session is
 // not verified: a connection that remembers its tickets marks the ones it got
 // after verifying the chain, and a caller that remembers one itself sets
-// verified only when its connection did.
+// verified only when its connection did, together with peer_not_after, the
+// verified leaf's expiry (a verified session without it is never offered).
 session_remember :: proc(
 	session: ^Session,
 	resumption_master: [32]u8,
@@ -954,6 +969,12 @@ resumption_scope_bind :: proc(conn: ^Conn, session: ^Session) {
 	session.roots_identity = conn.session_roots_identity
 	// A resumed connection that verifies resumed a verified session.
 	session.verified = !conn.config.insecure_skip_verify
+	// The leaf this connection verified, or the one the session it resumed
+	// had verified; none when verification was skipped.
+	session.peer_not_after = {}
+	if session.verified {
+		session.peer_not_after = conn.peer_not_after
+	}
 	session.client_identity = identity
 	session.has_client_identity = present
 	session.alpn_len = copy(session.alpn[:], conn.alpn_selected[:conn.alpn_selected_size])

@@ -941,6 +941,7 @@ handshake_accepted_early_data_ends_with_end_of_early_data :: proc(t: ^testing.T)
 	defer session_clear(&session)
 	testing.expect(t, session_remember(&session, master, nst, "example.com", time.now()))
 	session.verified = true
+	session.peer_not_after = resumption_test_not_after()
 
 	for accept in ([]bool{true, false}) {
 		record: Recording_Transport

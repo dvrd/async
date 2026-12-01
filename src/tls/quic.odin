@@ -341,6 +341,9 @@ Quic_Application_Keys :: struct {
 	client, server:    Quic_Direction_Keys,
 	resumption_master: [32]u8,
 	early_accepted:    bool,
+	// When the server's verified leaf expires: from its Certificate, or from
+	// the resumed session. Give it to quic_session_remember in the scope.
+	peer_not_after:    time.Time,
 }
 
 @(private)
@@ -583,6 +586,7 @@ engine_quic_application_secrets :: proc(
 	}
 	local.client = client
 	local.server = server
+	local.peer_not_after = certs.chain[0].not_after
 	// The resumption master secret covers the transcript through the
 	// client's Finished, which is the message this call just produced.
 	through_client_finished := quic_hash(
@@ -899,7 +903,11 @@ engine_quic_application_secrets_mutual :: proc(
 	cert_at := 1
 	schemes: [32]u16
 	scheme_count := 0
-	if !resumed {
+	peer_not_after: time.Time
+	if resumed {
+		// The resumed session vouches for the certificate it verified.
+		peer_not_after = session.peer_not_after
+	} else {
 		if requested {
 			request := messages[1]
 			parsed, e := client_certificate_request_schemes(request)
@@ -922,6 +930,7 @@ engine_quic_application_secrets_mutual :: proc(
 		if ae = engine_verify_server_certificates(&certs, server_name, roots, now, allocator); ae != nil {
 			return {}, nil, ae
 		}
+		peer_not_after = certs.chain[0].not_after
 		transcript_update(&transcript, messages[cert_at])
 		if ae = engine_verify_server_certificate_signature(&certs, messages[cert_at + 1], transcript_snapshot(&transcript));
 		   ae != nil {
@@ -957,8 +966,9 @@ engine_quic_application_secrets_mutual :: proc(
 		return {}, nil, se
 	}
 	local = {
-		client = client,
-		server = server,
+		client         = client,
+		server         = server,
+		peer_not_after = peer_not_after,
 	}
 	auth: []u8
 	if requested {
@@ -1044,6 +1054,10 @@ Quic_Session_Scope :: struct {
 	port:                        u16,
 	roots_identity:              [32]u8,
 	has_roots_identity:          bool,
+	// For quic_session_remember: when the server certificate the connection
+	// verified expires (Quic_Application_Keys.peer_not_after). The session
+	// is not offered after it; a scope without it remembers no session.
+	peer_not_after:              time.Time,
 }
 
 @(private)
@@ -1157,11 +1171,12 @@ engine_quic_session_remember :: proc(
 		return .Malformed_Message
 	}
 	identity, present, valid := quic_scope_identity(scope)
-	if !valid {
+	if !valid || time.to_unix_nanoseconds(scope.peer_not_after) == 0 {
 		session_clear(&next)
 		return .Invalid_Input
 	}
 	next.is_quic = true
+	next.peer_not_after = scope.peer_not_after
 	next.quic_port = scope.port
 	next.quic_local_profile = ticket_hash(scope.local_profile)
 	next.alpn_len = 2

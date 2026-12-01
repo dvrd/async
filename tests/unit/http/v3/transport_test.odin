@@ -502,6 +502,7 @@ early_choose_offers_a_copy_the_cache_cannot_change :: proc(t: ^testing.T) {
 	session.ticket_len = 1
 	session.lifetime_sec = 3600
 	session.received = time.now()
+	session.peer_not_after = time.time_add(time.now(), time.Hour)
 	testing.expect(t, tls.session_cache_put(&cache, &session))
 
 	c: Client
@@ -532,6 +533,7 @@ early_choose_clears_a_session_out_of_scope :: proc(t: ^testing.T) {
 	session.ticket_len = 1
 	session.lifetime_sec = 3600
 	session.received = time.now()
+	session.peer_not_after = time.time_add(time.now(), time.Hour)
 	testing.expect(t, tls.session_cache_put(&cache, &session))
 
 	c: Client

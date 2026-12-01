@@ -290,6 +290,9 @@ engine_handshake_server_flight_verify :: proc(conn: ^Conn, flight: []u8) -> Erro
 		if cert_error := handshake_flight_certificates_verify(conn, flight, &at, &transcript); cert_error != nil {
 			return cert_error
 		}
+	} else {
+		// The resumed session vouches for the certificate it verified.
+		conn.peer_not_after = bound_session.peer_not_after
 	}
 
 	if finished_error := handshake_flight_finished_verify(conn, flight, &at, &transcript); finished_error != nil {
@@ -358,6 +361,9 @@ handshake_flight_certificates_verify :: proc(
 		if err != nil {
 			return handshake_fail(conn, err)
 		}
+	}
+	if certs.count > 0 {
+		conn.peer_not_after = certs.chain[0].not_after
 	}
 
 	transcript_update(transcript, certificate)
@@ -873,6 +879,7 @@ engine_client_hello_prepare :: proc(conn: ^Conn) -> Error {
 	conn.psk_selected = false
 	conn.offered_session = nil
 	session_clear(&conn.offered)
+	conn.peer_not_after = {}
 	conn.early_offered = false
 	conn.early_accepted = false
 	conn.early_rejected = false

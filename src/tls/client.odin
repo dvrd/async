@@ -182,6 +182,10 @@ Conn :: struct {
 	// client_session_cache can change while the handshake runs.
 	offered_session:              ^Session,
 	offered:                      Session,
+	// When the server's verified leaf expires: from the Certificate of a full
+	// handshake, or from the resumed session. Sessions this connection
+	// remembers carry it.
+	peer_not_after:               time.Time,
  session_identity:[32]u8,
  session_roots_identity:[32]u8,
  session_identity_present,session_identity_valid:bool,
