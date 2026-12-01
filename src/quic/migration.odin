@@ -288,8 +288,11 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 	if p.new_id_n > 0 && c.peer_cid_len == 0 || p.retire_id_n > 0 && c.local_cid_len == 0 {
 		return .Protocol
 	}
-	for i in 0 ..< p.new_id_n {
-		f := p.new_ids[i]
+	new_ids_walk := Parsed_Walk {
+		chunk = p,
+	}
+	for frame in walk_new_ids(&new_ids_walk) {
+		f := frame
 		declined := &m.declined_preferred
 		if f.sequence == 1 &&
 		   declined.used &&
@@ -358,8 +361,10 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 		}
 	}
 	ensure_current_peer_id(c)
-	for i in 0 ..< p.retire_id_n {
-		seq := p.retire_ids[i]
+	retire_ids_walk := Parsed_Walk {
+		chunk = p,
+	}
+	for seq in walk_retire_ids(&retire_ids_walk) {
 		if seq >= m.local_next {
 			return .Protocol
 		}
@@ -685,8 +690,11 @@ migration_receive :: proc(
 			}
 		}
 	}
-	for i in 0 ..< p.path_n {
-		f := p.paths[i]
+	paths_walk := Parsed_Walk {
+		chunk = p,
+	}
+	for frame in walk_paths(&paths_walk) {
+		f := frame
 		if !f.response {
 			path.response_pending = true
 			path.response = f.token

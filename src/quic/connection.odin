@@ -867,8 +867,10 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		return .Protocol
 	}
 	recv_blocks := 0
-	for si in 0 ..< parsed.stream_n {
-		f := parsed.streams[si]
+	streams_walk := Parsed_Walk {
+		chunk = parsed,
+	}
+	for f in walk_streams(&streams_walk) {
 		p := Parsed {
 			stream_id   = f.id,
 			stream_off  = f.offset,
@@ -1302,13 +1304,18 @@ stream_limit_exceeded :: proc(c: ^Connection, parsed: Parsed) -> bool {
 	beyond :: proc(c: ^Connection, id: u64) -> bool {
 		return id % 2 != u64(c.role) && id >> 2 >= c.recv_streams[id >> 1 & 1] && find_buf(c, id) == nil
 	}
-	parsed := parsed
-	for f in parsed.streams[:parsed.stream_n] {
+	streams_walk := Parsed_Walk {
+		chunk = parsed,
+	}
+	for f in walk_streams(&streams_walk) {
 		if beyond(c, f.id) {
 			return true
 		}
 	}
-	for f in parsed.resets[:parsed.reset_n] {
+	resets_walk := Parsed_Walk {
+		chunk = parsed,
+	}
+	for f in walk_resets(&resets_walk) {
 		if beyond(c, f.id) {
 			return true
 		}
@@ -1316,12 +1323,18 @@ stream_limit_exceeded :: proc(c: ^Connection, parsed: Parsed) -> bool {
 	// STOP_SENDING and MAX_STREAM_DATA address this endpoint's sending
 	// side: for a stream of the peer only a bidirectional one has one (on a
 	// unidirectional one they are a stream state error, not a limit).
-	for f in parsed.stops[:parsed.stop_n] {
+	stops_walk := Parsed_Walk {
+		chunk = parsed,
+	}
+	for f in walk_stops(&stops_walk) {
 		if f.id & 2 == 0 && beyond(c, f.id) {
 			return true
 		}
 	}
-	for f in parsed.credits[:parsed.credit_n] {
+	credits_walk := Parsed_Walk {
+		chunk = parsed,
+	}
+	for f in walk_credits(&credits_walk) {
 		if f.id & 2 == 0 && beyond(c, f.id) {
 			return true
 		}
@@ -1767,8 +1780,10 @@ stream_fits_recv :: proc(c: ^Connection, p: Parsed, need: ^int) -> (fits: bool, 
 
 @(private)
 apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) -> Connection_Error {
-	for si in 0 ..< parsed.stream_n {
-		f := parsed.streams[si]
+	streams_walk := Parsed_Walk {
+		chunk = parsed,
+	}
+	for f in walk_streams(&streams_walk) {
 		p := Parsed {
 			stream_id   = f.id,
 			stream_off  = f.offset,
@@ -1799,8 +1814,10 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 	if parsed.max_data {
 		c.model.max_data = max(c.model.max_data, parsed.max_data_v)
 	}
-	for ci in 0 ..< parsed.credit_n {
-		credit := parsed.credits[ci]
+	credits_walk := Parsed_Walk {
+		chunk = parsed,
+	}
+	for credit in walk_credits(&credits_walk) {
 		buf, closed, err := sending_record(c, credit.id, false)
 		if err != .None {
 			return err
@@ -1815,8 +1832,10 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 	if parsed.max_streams_uni {
 		c.peer_uni_streams = max(c.peer_uni_streams, parsed.max_streams_uni_value)
 	}
-	for fi in 0 ..< parsed.crypto_n {
-		f := parsed.cryptos[fi]
+	cryptos_walk := Parsed_Walk {
+		chunk = parsed,
+	}
+	for f in walk_cryptos(&cryptos_walk) {
 		if level == .One_RTT {
 			if e := post_handshake_received(c, f.off, f.data); e != .None {
 				// CRYPTO_BUFFER_EXCEEDED, or PROTOCOL_VIOLATION for bytes that
@@ -1832,8 +1851,10 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 		}
 	}
 
-	for ri in 0 ..< parsed.reset_n {
-		f := parsed.resets[ri]
+	resets_walk := Parsed_Walk {
+		chunk = parsed,
+	}
+	for f in walk_resets(&resets_walk) {
 		// A stream this endpoint only sends on has no receive side to reset.
 		if f.id % 2 == u64(c.role) && f.id & 2 != 0 {
 			fail(c, "RESET_STREAM for a send-only stream", 0x5)
@@ -1869,8 +1890,10 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 			win_clear(c, buf, .Recv)
 		}
 	}
-	for bi in 0 ..< parsed.data_blocked_n {
-		id := parsed.data_blocked[bi]
+	blocked_walk := Parsed_Walk {
+		chunk = parsed,
+	}
+	for id in walk_data_blocked(&blocked_walk) {
 		// STREAM_DATA_BLOCKED names a receiving part: a stream this endpoint
 		// only sends on has none (RFC 9000 section 19.13). For a stream of the
 		// peer not seen yet it opens the stream, as STREAM would (section 3.2).
@@ -1888,8 +1911,10 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 			return err
 		}
 	}
-	for si in 0 ..< parsed.stop_n {
-		f := parsed.stops[si]
+	stops_walk := Parsed_Walk {
+		chunk = parsed,
+	}
+	for f in walk_stops(&stops_walk) {
 		// STOP_SENDING implicitly opens a bidirectional stream of the peer
 		// (RFC 9000 section 3.2).
 		buf, closed, err := sending_record(c, f.id, true)

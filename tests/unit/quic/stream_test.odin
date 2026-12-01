@@ -429,3 +429,145 @@ lost_blocked_frames_are_due_only_while_the_limit_holds :: proc(t: ^testing.T) {
 	mark_retry(c, {data_blocked = true, max_data = true})
 	testing.expect(t, c.max_data_dirty && !c.data_blocked_dirty)
 }
+
+// RFC 9000 section 12.4 puts no limit on how many frames of one kind a packet
+// carries. Frames past a full list stay in the payload, and the walk reads
+// every one of them in order.
+@(test)
+parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
+	frame: [2048]u8
+	at := 0
+	ok: bool
+	for i in 0 ..< 100 {
+		at, ok = encode_stream(frame[:], at, 4, u64(i), []u8{u8(i)}, false)
+		testing.expect(t, ok)
+		if i < 40 {
+			frame[at] = 0x11
+			at, _ = put_varint(frame[:], at + 1, 0)
+			at, _ = put_varint(frame[:], at, u64(1000 + i))
+		}
+		if i < 33 {
+			at, ok = encode_crypto(frame[:], at, u64(i), []u8{u8(i)})
+			testing.expect(t, ok)
+			at, ok = encode_reset(frame[:], at, u64(4 * i), u64(i), u64(i))
+			testing.expect(t, ok)
+			frame[at] = 0x05
+			at, _ = put_varint(frame[:], at + 1, u64(4 * i))
+			at, _ = put_varint(frame[:], at, u64(i))
+			frame[at] = 0x15
+			at, _ = put_varint(frame[:], at + 1, u64(4 * i))
+			at, _ = put_varint(frame[:], at, u64(i))
+		}
+		if i < 17 {
+			frame[at] = 0x19
+			at, _ = put_varint(frame[:], at + 1, u64(i))
+			frame[at] = 0x1a if i % 2 == 0 else 0x1b
+			for b in 0 ..< 8 {
+				frame[at + 1 + b] = u8(i)
+			}
+			at += 9
+			frame[at] = 0x18
+			at, _ = put_varint(frame[:], at + 1, u64(i))
+			at, _ = put_varint(frame[:], at, 0)
+			frame[at] = 8
+			for b in 0 ..< 8 + 16 {
+				frame[at + 1 + b] = u8(i)
+			}
+			at += 1 + 8 + 16
+		}
+	}
+	p: Parsed
+	p, ok = parse_frames(frame[:at])
+	testing.expect(t, ok)
+	testing.expect_value(t, p.stream_n, len(p.streams))
+	testing.expect_value(t, p.credit_n, len(p.credits))
+	testing.expect_value(t, p.retire_id_n, len(p.retire_ids))
+
+	n := 0
+	streams := Parsed_Walk {
+		chunk = p,
+	}
+	for f in walk_streams(&streams) {
+		testing.expect(t, f.id == 4 && f.offset == u64(n) && len(f.data) == 1 && f.data[0] == u8(n))
+		n += 1
+	}
+	testing.expect_value(t, n, 100)
+	n = 0
+	credits := Parsed_Walk {
+		chunk = p,
+	}
+	for f in walk_credits(&credits) {
+		testing.expect_value(t, f.value, u64(1000 + n))
+		n += 1
+	}
+	testing.expect_value(t, n, 40)
+	n = 0
+	cryptos := Parsed_Walk {
+		chunk = p,
+	}
+	for f in walk_cryptos(&cryptos) {
+		testing.expect(t, f.off == u64(n) && f.data[0] == u8(n))
+		n += 1
+	}
+	testing.expect_value(t, n, 33)
+	n = 0
+	resets := Parsed_Walk {
+		chunk = p,
+	}
+	for f in walk_resets(&resets) {
+		testing.expect(t, f.id == u64(4 * n) && f.final == u64(n) && f.error == u64(n))
+		n += 1
+	}
+	testing.expect_value(t, n, 33)
+	n = 0
+	stops := Parsed_Walk {
+		chunk = p,
+	}
+	for f in walk_stops(&stops) {
+		testing.expect(t, f.id == u64(4 * n) && f.error == u64(n))
+		n += 1
+	}
+	testing.expect_value(t, n, 33)
+	n = 0
+	blocked := Parsed_Walk {
+		chunk = p,
+	}
+	for id in walk_data_blocked(&blocked) {
+		testing.expect_value(t, id, u64(4 * n))
+		n += 1
+	}
+	testing.expect_value(t, n, 33)
+	n = 0
+	retires := Parsed_Walk {
+		chunk = p,
+	}
+	for sequence in walk_retire_ids(&retires) {
+		testing.expect_value(t, sequence, u64(n))
+		n += 1
+	}
+	testing.expect_value(t, n, 17)
+	n = 0
+	paths := Parsed_Walk {
+		chunk = p,
+	}
+	for f in walk_paths(&paths) {
+		testing.expect(t, f.response == (n % 2 == 1) && f.token[7] == u8(n))
+		n += 1
+	}
+	testing.expect_value(t, n, 17)
+	n = 0
+	ids := Parsed_Walk {
+		chunk = p,
+	}
+	for f in walk_new_ids(&ids) {
+		testing.expect(t, f.sequence == u64(n) && len(f.id) == 8 && f.id[0] == u8(n) && f.token[15] == u8(n))
+		n += 1
+	}
+	testing.expect_value(t, n, 17)
+
+	// A frame with a real encoding error past a full list still fails the
+	// whole payload.
+	frame[at] = 0x11
+	_, ok = parse_frames(frame[:at + 1])
+	testing.expect(t, !ok)
+}

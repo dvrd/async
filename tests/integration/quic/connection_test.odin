@@ -2747,3 +2747,45 @@ conn_flow_blocked_sender_reports_blocked :: proc(t: ^testing.T) {
 	// STREAM_DATA_BLOCKED was acknowledged and is not sent again.
 	testing.expect_value(t, len(seen.stream), 1)
 }
+
+// One authenticated packet carrying 100 STREAM frames (fragments of one
+// stream) and 40 MAX_STREAM_DATA frames is processed whole: RFC 9000 section
+// 12.4 sets no limit on frames of one kind in a packet.
+@(test)
+conn_packet_with_many_frames_of_one_kind_is_processed :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	frame: [1100]u8
+	at := 0
+	ok: bool
+	for i in 0 ..< 100 {
+		at, ok = quic.encode_stream(frame[:], at, 0, u64(i), []u8{u8(i)}, i == 99)
+		assert(ok)
+	}
+	for i in 0 ..< 40 {
+		frame[at] = 0x11
+		at, ok = quic.put_varint(frame[:], at + 1, 0)
+		assert(ok)
+		at, ok = quic.put_varint(frame[:], at, u64(2000 + i))
+		assert(ok)
+	}
+	packet := raw_application_packet(t, p, frame[:at])
+	defer delete(packet)
+	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet), .None)
+	testing.expect(t, quic.established(p.server), p.server.reason)
+	got: [128]u8
+	rn, fin, e := quic.read(p.server, 0, got[:])
+	testing.expect(t, rn == 100 && fin && e == .None)
+	for i in 0 ..< rn {
+		testing.expect_value(t, got[i], u8(i))
+	}
+	limit: u64
+	for b in p.server.bufs {
+		if b.used && b.id == 0 {
+			limit = b.send_limit
+		}
+	}
+	testing.expect_value(t, limit, u64(2039))
+}

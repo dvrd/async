@@ -1436,7 +1436,25 @@ Path_Frame :: struct {
 	token:    [8]u8,
 }
 
+// The kinds of frame Parsed keeps in a fixed-size list.
+Parsed_List :: enum u8 {
+	New_ID,
+	Retire_ID,
+	Path,
+	Stream,
+	Credit,
+	Crypto,
+	Reset,
+	Stop,
+	Data_Blocked,
+}
+
 Parsed :: struct {
+	// The payload the frames came from, and for each list the offset in it of
+	// the first frame of that kind the list had no room for (0 when the list
+	// holds every one). parsed_next reads the frames past a full list.
+	payload:                                       []u8,
+	rest:                                          [Parsed_List]int,
 	new_token:                                     bool,
 	new_ids:                                       [16]CID_Frame,
 	new_id_n:                                      int,
@@ -1454,8 +1472,7 @@ Parsed :: struct {
 	reset_n:                                       int,
 	stops:                                         [32]Stop_Frame,
 	stop_n:                                        int,
-	// Streams named by STREAM_DATA_BLOCKED. The frame is advisory: past the
-	// first 32 in a packet the rest are not checked.
+	// Streams named by STREAM_DATA_BLOCKED.
 	data_blocked:                                  [32]u64,
 	data_blocked_n:                                int,
 	control_eliciting:                             bool,
@@ -1644,10 +1661,16 @@ encode_ping :: proc(dst: []u8, at: int) -> (int, bool) {
 	return at + 1, true
 }
 
+// parse_frames validates every frame of a packet payload. A packet may carry
+// any number of frames of one kind (RFC 9000 section 12.4): those past a full
+// list are left in the payload for parsed_next, so parsing stays free of
+// allocation.
 parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
+	parsed.payload = src
 	at := 0
 	for at < len(src) {
 		ok = true
+		start := at
 		kind := src[at]
 		if kind == 0x00 {
 			at += 1
@@ -1737,11 +1760,15 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			final, at, ok = take_varint(src, at)
-			if !ok || parsed.reset_n == len(parsed.resets) {
+			if !ok {
 				return {}, false
 			}
-			parsed.resets[parsed.reset_n] = {id, final, app}
-			parsed.reset_n += 1
+			if parsed.reset_n < len(parsed.resets) {
+				parsed.resets[parsed.reset_n] = {id, final, app}
+				parsed.reset_n += 1
+			} else if parsed.rest[.Reset] == 0 {
+				parsed.rest[.Reset] = start
+			}
 			if !parsed.reset {
 				parsed.reset = true
 				parsed.reset_id = id
@@ -1756,11 +1783,15 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			app, at, ok = take_varint(src, at)
-			if !ok || parsed.stop_n == len(parsed.stops) {
+			if !ok {
 				return {}, false
 			}
-			parsed.stops[parsed.stop_n] = {id, app}
-			parsed.stop_n += 1
+			if parsed.stop_n < len(parsed.stops) {
+				parsed.stops[parsed.stop_n] = {id, app}
+				parsed.stop_n += 1
+			} else if parsed.rest[.Stop] == 0 {
+				parsed.rest[.Stop] = start
+			}
 			if !parsed.stop {
 				parsed.stop = true
 				parsed.stop_id = id
@@ -1774,12 +1805,16 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			n, at, ok = take_varint(src, at)
-			if !ok || n > u64(len(src) - at) || parsed.crypto_n == len(parsed.cryptos) {
+			if !ok || n > u64(len(src) - at) {
 				return {}, false
 			}
 			data := src[at:at + int(n)]
-			parsed.cryptos[parsed.crypto_n] = {off, data}
-			parsed.crypto_n += 1
+			if parsed.crypto_n < len(parsed.cryptos) {
+				parsed.cryptos[parsed.crypto_n] = {off, data}
+				parsed.crypto_n += 1
+			} else if parsed.rest[.Crypto] == 0 {
+				parsed.rest[.Crypto] = start
+			}
 			if !parsed.crypto {
 				parsed.crypto = true
 				parsed.crypto_off = off
@@ -1814,11 +1849,12 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				data = src[at:]
 				at = len(src)
 			}
-			if parsed.stream_n == len(parsed.streams) {
-				return {}, false
+			if parsed.stream_n < len(parsed.streams) {
+				parsed.streams[parsed.stream_n] = {id, off, data, fin}
+				parsed.stream_n += 1
+			} else if parsed.rest[.Stream] == 0 {
+				parsed.rest[.Stream] = start
 			}
-			parsed.streams[parsed.stream_n] = {id, off, data, fin}
-			parsed.stream_n += 1
 			if !parsed.stream {
 				parsed.stream_id = id
 				parsed.stream_off = off
@@ -1871,6 +1907,8 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 			if parsed.data_blocked_n < len(parsed.data_blocked) {
 				parsed.data_blocked[parsed.data_blocked_n] = id
 				parsed.data_blocked_n += 1
+			} else if parsed.rest[.Data_Blocked] == 0 {
+				parsed.rest[.Data_Blocked] = start
 			}
 			parsed.control_eliciting = true
 		case 0x18:
@@ -1889,36 +1927,47 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 			if n == 0 || n > 20 || n + 16 > len(src) - at {
 				return {}, false
 			}
-			if parsed.new_id_n == len(parsed.new_ids) {
-				return {}, false
+			if parsed.new_id_n < len(parsed.new_ids) {
+				f := &parsed.new_ids[parsed.new_id_n]
+				parsed.new_id_n += 1
+				f.sequence = seq
+				f.retire_prior_to = prior
+				f.id = src[at:at + n]
+				copy(f.token[:], src[at + n:at + n + 16])
+			} else if parsed.rest[.New_ID] == 0 {
+				parsed.rest[.New_ID] = start
 			}
-			f := &parsed.new_ids[parsed.new_id_n]
-			parsed.new_id_n += 1
-			f.sequence = seq
-			f.retire_prior_to = prior
-			f.id = src[at:at + n]
-			copy(f.token[:], src[at + n:at + n + 16])
 			at += n + 16
 			parsed.control_eliciting = true
 		case 0x19:
 			at += 1
 			seq: u64
 			seq, at, ok = take_varint(src, at)
-			if !ok || parsed.retire_id_n == len(parsed.retire_ids) {
+			if !ok {
 				return {}, false
 			}
-			parsed.retire_ids[parsed.retire_id_n] = seq
-			parsed.retire_id_n += 1
+			if parsed.retire_id_n < len(parsed.retire_ids) {
+				parsed.retire_ids[parsed.retire_id_n] = seq
+				parsed.retire_id_n += 1
+			} else if parsed.rest[.Retire_ID] == 0 {
+				parsed.rest[.Retire_ID] = start
+			}
 			parsed.control_eliciting = true
 		case 0x1a, 0x1b:
 			at += 1
-			if len(src) - at < 8 || parsed.path_n == len(parsed.paths) {
+			if len(src) - at < 8 {
 				return {}, false
 			}
-			f := &parsed.paths[parsed.path_n]
-			parsed.path_n += 1
-			f.response = kind == 0x1b
+			f := Path_Frame {
+				response = kind == 0x1b,
+			}
 			copy(f.token[:], src[at:at + 8])
+			if parsed.path_n < len(parsed.paths) {
+				parsed.paths[parsed.path_n] = f
+				parsed.path_n += 1
+			} else if parsed.rest[.Path] == 0 {
+				parsed.rest[.Path] = start
+			}
 			if !f.response {
 				parsed.path_challenge = true
 				parsed.path_token = f.token
@@ -1933,11 +1982,15 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			value, at, ok = take_varint(src, at)
-			if !ok || parsed.credit_n == len(parsed.credits) {
+			if !ok {
 				return {}, false
 			}
-			parsed.credits[parsed.credit_n] = {id, value}
-			parsed.credit_n += 1
+			if parsed.credit_n < len(parsed.credits) {
+				parsed.credits[parsed.credit_n] = {id, value}
+				parsed.credit_n += 1
+			} else if parsed.rest[.Credit] == 0 {
+				parsed.rest[.Credit] = start
+			}
 			parsed.max_stream_data = true
 			parsed.max_stream_id = id
 			parsed.max_stream_value = value
@@ -1988,6 +2041,131 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 		}
 	}
 	return parsed, true
+}
+
+// Parsed_Walk reads every frame of one kind of a parsed payload, those past
+// the full list included: `walk := Parsed_Walk{chunk = parsed}` then
+// `for f in walk_streams(&walk)`.
+Parsed_Walk :: struct {
+	chunk: Parsed,
+	i:     int,
+}
+
+walk_new_ids :: proc(walk: ^Parsed_Walk) -> (CID_Frame, bool) {
+	for walk.i >= walk.chunk.new_id_n {
+		if !parsed_next(&walk.chunk, .New_ID) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.new_ids[walk.i - 1], true
+}
+
+walk_retire_ids :: proc(walk: ^Parsed_Walk) -> (u64, bool) {
+	for walk.i >= walk.chunk.retire_id_n {
+		if !parsed_next(&walk.chunk, .Retire_ID) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.retire_ids[walk.i - 1], true
+}
+
+walk_paths :: proc(walk: ^Parsed_Walk) -> (Path_Frame, bool) {
+	for walk.i >= walk.chunk.path_n {
+		if !parsed_next(&walk.chunk, .Path) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.paths[walk.i - 1], true
+}
+
+walk_streams :: proc(walk: ^Parsed_Walk) -> (Stream_Frame, bool) {
+	for walk.i >= walk.chunk.stream_n {
+		if !parsed_next(&walk.chunk, .Stream) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.streams[walk.i - 1], true
+}
+
+walk_credits :: proc(walk: ^Parsed_Walk) -> (Credit_Frame, bool) {
+	for walk.i >= walk.chunk.credit_n {
+		if !parsed_next(&walk.chunk, .Credit) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.credits[walk.i - 1], true
+}
+
+walk_cryptos :: proc(walk: ^Parsed_Walk) -> (Crypto_Frame, bool) {
+	for walk.i >= walk.chunk.crypto_n {
+		if !parsed_next(&walk.chunk, .Crypto) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.cryptos[walk.i - 1], true
+}
+
+walk_resets :: proc(walk: ^Parsed_Walk) -> (Reset_Frame, bool) {
+	for walk.i >= walk.chunk.reset_n {
+		if !parsed_next(&walk.chunk, .Reset) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.resets[walk.i - 1], true
+}
+
+walk_stops :: proc(walk: ^Parsed_Walk) -> (Stop_Frame, bool) {
+	for walk.i >= walk.chunk.stop_n {
+		if !parsed_next(&walk.chunk, .Stop) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.stops[walk.i - 1], true
+}
+
+walk_data_blocked :: proc(walk: ^Parsed_Walk) -> (u64, bool) {
+	for walk.i >= walk.chunk.data_blocked_n {
+		if !parsed_next(&walk.chunk, .Data_Blocked) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.data_blocked[walk.i - 1], true
+}
+
+// parsed_next replaces chunk with the frames of its payload from the first
+// one of kind list that chunk's list had no room for, so a caller reads every
+// frame of a kind by walking chunk's list and then calling parsed_next until
+// it returns false.
+parsed_next :: proc(chunk: ^Parsed, list: Parsed_List) -> bool {
+	at := chunk.rest[list]
+	if at <= 0 || at >= len(chunk.payload) {
+		return false
+	}
+	// The suffix starts at a frame and the whole payload parsed, so it does too.
+	next, ok := parse_frames(chunk.payload[at:])
+	if !ok {
+		return false
+	}
+	chunk^ = next
+	return true
 }
 
 encode_credit :: proc(dst: []u8, at: int, id, stream_limit, data_limit: u64) -> (int, bool) {

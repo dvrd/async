@@ -342,8 +342,11 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 		return .Discarded
 	}
 	parsed, ok := parse_frames(plain[:n])
-	for i in 0 ..< parsed.path_n {
-		if parsed.paths[i].response {
+	paths_walk := Parsed_Walk {
+		chunk = parsed,
+	}
+	for frame in walk_paths(&paths_walk) {
+		if frame.response {
 			ok = false
 		}
 	}
@@ -353,8 +356,10 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 	}
 	duplicate := already_received(sp, full)
 	recv_blocks := 0
-	for i in 0 ..< parsed.stream_n {
-		stream := parsed.streams[i]
+	streams_walk := Parsed_Walk {
+		chunk = parsed,
+	}
+	for stream in walk_streams(&streams_walk) {
 		fits, beyond_credit := stream_fits_recv(
 			c,
 			{stream_id = stream.id, stream_off = stream.offset, stream_data = stream.data},
@@ -479,27 +484,36 @@ early_defer_control :: proc(c: ^Connection, p: Parsed, destination: []u8) -> Con
 	state := &c.early_state
 	pending := state.controls
 	n := state.control_n
-	for i in 0 ..< p.new_id_n + p.retire_id_n + p.path_n {
+	new_ids_walk := Parsed_Walk {
+		chunk = p,
+	}
+	retire_ids_walk := Parsed_Walk {
+		chunk = p,
+	}
+	paths_walk := Parsed_Walk {
+		chunk = p,
+	}
+	for {
 		item := Early_Control {
 			destination_n = len(destination),
 			origin        = state.incoming,
 		}
 		copy(item.destination[:], destination)
-		if i < p.new_id_n {
-			f := p.new_ids[i]
+		if f, more := walk_new_ids(&new_ids_walk); more {
 			item.kind = .New_ID
 			item.sequence = f.sequence
 			item.prior = f.retire_prior_to
 			item.id_n = len(f.id)
 			item.token = f.token
 			copy(item.id[:], f.id)
-		} else if i < p.new_id_n + p.retire_id_n {
+		} else if sequence, more_retire := walk_retire_ids(&retire_ids_walk); more_retire {
 			item.kind = .Retire_ID
-			item.sequence = p.retire_ids[i - p.new_id_n]
-		} else {
+			item.sequence = sequence
+		} else if path, more_path := walk_paths(&paths_walk); more_path {
 			item.kind = .Challenge
-			path := p.paths[i - p.new_id_n - p.retire_id_n]
 			copy(item.token[:], path.token[:])
+		} else {
+			break
 		}
 		duplicate := false
 		for j in 0 ..< n {
