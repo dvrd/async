@@ -30,7 +30,8 @@ put_padding :: proc(w: ^Test_Bit_Writer) {
 }
 
 // Streams were produced by the reference `brotli` CLI (generate/main.go)
-// at qualities 0, 1, 5, 9, 11 and lgwin 10, 16, 22 from six inputs.
+// at qualities 0, 1, 5, 9, 11 and lgwin 10, 16, 22 from six inputs, and at
+// quality 5 and lgwin 24, the largest window.
 BROTLI_VECTORS := #load_directory("../../tests/testdata/compress/brotli")
 
 Brotli_Run :: struct {

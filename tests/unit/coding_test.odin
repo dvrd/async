@@ -297,3 +297,51 @@ body_decoder_gzip_takes_several_members :: proc(t: ^testing.T) {
 	delete(output, allocator)
 	body_decoder_destroy(&d)
 }
+
+// A brotli stream may declare any window up to WBITS 24 (RFC 7932 section
+// 9.1), and a compliant decoder takes it (section 1.4): the default history
+// decodes the lgwin 24 vectors. The decoder allocates only what the stream
+// declares, and a stream declaring more than brotli_window fails with
+// .Invalid_Config before anything is allocated.
+@(test)
+body_decoder_brotli_takes_the_largest_window :: proc(t: ^testing.T) {
+	allocator := runtime.heap_allocator()
+	text := #load("../tests/testdata/compress/brotli/text.bin")
+	wide := #load("../tests/testdata/compress/brotli/text.q5.w24.br")
+	narrow := #load("../tests/testdata/compress/brotli/text.q5.w16.br")
+	testing.expect_value(t, BODY_DECODER_BROTLI_WINDOW, compress_api.BROTLI_DECODER_WINDOW_MAX)
+
+	d: Body_Decoder
+	testing.expect(t, body_decoder_init(&d, {coding = .Brotli}) == nil)
+	testing.expect(t, d._window == nil, "no history before the stream's first byte")
+	output, result := coding_decode_all(&d, wide, allocator)
+	testing.expect(t, result.err == .None && result.status == .Done, "the lgwin 24 stream decodes")
+	testing.expect(t, string(output) == string(text), "the lgwin 24 stream decodes to its input")
+	testing.expect_value(t, len(d._window), 1 << 24 - 16)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	testing.expect(t, body_decoder_init(&d, {coding = .Brotli}) == nil)
+	output, result = coding_decode_all(&d, narrow, allocator)
+	testing.expect(t, result.err == .None && string(output) == string(text), "the lgwin 16 stream decodes")
+	testing.expect_value(t, len(d._window), 1 << 16 - 16)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	testing.expect(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = 1 << 22 - 16}) == nil)
+	output, result = coding_decode_all(&d, wide, allocator)
+	testing.expect_value(t, result.err, Coding_Decode_Error.Invalid_Config)
+	testing.expect(t, d._window == nil, "nothing allocated for a window above the ceiling")
+	testing.expect_value(t, body_decoder_step(&d, wide, output, true).err, Coding_Decode_Error.Invalid_Config)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	// Without input the decoder waits, and an empty final body is the
+	// stream's own error.
+	testing.expect(t, body_decoder_init(&d, {coding = .Brotli}) == nil)
+	scratch: [16]u8
+	testing.expect_value(t, body_decoder_step(&d, nil, scratch[:], false).status, Coding_Decode_Status.Need_Input)
+	testing.expect(t, d._window == nil)
+	testing.expect_value(t, body_decoder_step(&d, nil, scratch[:], true).err, Coding_Decode_Error.Truncated)
+	body_decoder_destroy(&d)
+}

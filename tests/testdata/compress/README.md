@@ -19,7 +19,8 @@ both the current Go diagnostic and the historical Python zlib diagnostic.
 
 The generator reproduces the original seeded Brotli inputs and writes
 `brotli/`. It compresses six inputs (empty, one byte, text,
-binary, repetitive and mixed) at qualities 0/1/5/9/11 and lgwin 10/16/22.
+binary, repetitive and mixed) at qualities 0/1/5/9/11 and lgwin 10/16/22,
+and at quality 5 with lgwin 24, the largest window RFC 7932 defines.
 The manifest records the CLI version, sizes and hashes.
 Qualities 0/1 emit WBITS 18 for small lgwin, so the
 tests size each window from the stream header. The `brotli_*` tests of `tests/unit/compress/brotli_decoder_test.odin` check them

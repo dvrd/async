@@ -16,7 +16,7 @@ structs and one private one:
 | `Dial_Config` | src/dial.odin:33 | `dial_begin` |
 | `Accept_TLS_Config` | src/accept.odin:14 | `accept_tls_begin` |
 | `Body_Encoder_Config` | src/coding.odin:76 | `body_encoder_init` |
-| `Body_Decoder_Config` | src/coding.odin:302 | `body_decoder_init` |
+| `Body_Decoder_Config` | src/coding.odin:313 | `body_decoder_init` |
 | `H1_Exchange_Config` | src/http1_client.odin:36 | `h1_exchange_begin` |
 | `H1_Server_Config` | src/http1_server.odin:55 | `h1_server_begin` |
 | `H2_Client_Config` | src/http2_client.odin:76 | `h2_client_begin` |

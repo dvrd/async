@@ -302,11 +302,13 @@ BODY_DECODER_DEFAULT_LIMIT :: 64 << 20
 // allocated per member, so the count only bounds header parsing; a next
 // member past it fails with .Member_Limit.
 BODY_DECODER_GZIP_MEMBERS :: compress_api.GZIP_DECODER_MEMBERS_MAX
-// The brotli history a Body_Decoder keeps when Body_Decoder_Config leaves
-// brotli_window zero: enough for streams with a window of 22 bits, the brotli
-// encoder's default. A stream declaring a larger window fails with
-// .Invalid_Config.
-BODY_DECODER_BROTLI_WINDOW :: 1 << 22 - 16
+// The most brotli history a Body_Decoder takes when Body_Decoder_Config
+// leaves brotli_window zero: the window of WBITS 24, the largest RFC 7932
+// section 9.1 defines, so every conforming stream decodes (section 1.4). The
+// decoder allocates only what a stream declares in its first byte, (1 <<
+// WBITS) - 16 bytes: 4 MiB for the brotli encoder's default of 22 bits, 16
+// MiB for 24.
+BODY_DECODER_BROTLI_WINDOW :: 1 << 24 - 16
 
 Body_Decoder_Config :: struct {
 	// .Identity copies the body through the same limits.
@@ -316,8 +318,12 @@ Body_Decoder_Config :: struct {
 	// BODY_DECODER_DEFAULT_LIMIT.
 	max_encoded_bytes: i64,
 	max_decoded_bytes: i64,
-	// Bytes of brotli history, from compress.BROTLI_DECODER_WINDOW_MIN (1008) to
-	// compress.BROTLI_DECODER_WINDOW_MAX. Zero is BODY_DECODER_BROTLI_WINDOW.
+	// The most brotli history a stream may declare, from
+	// compress.BROTLI_DECODER_WINDOW_MIN (1008) to
+	// compress.BROTLI_DECODER_WINDOW_MAX. The decoder allocates the window the
+	// stream declares at its first step with input, and fails with
+	// .Invalid_Config, allocating nothing, when that is larger. Zero is
+	// BODY_DECODER_BROTLI_WINDOW.
 	brotli_window:     int,
 	// Holds the decoder's state and window until body_decoder_destroy. Zero is
 	// the process heap, as for Body_Encoder_Config.
@@ -332,7 +338,10 @@ Body_Decoder :: struct {
 	_coding:             Coding,
 	_gzip:               ^compress_api.Gzip_Decoder,
 	_brotli:             ^compress_api.Brotli_Decoder,
+	// The brotli history, allocated at the first step to the size the stream
+	// declares, at most _window_max.
 	_window:             []u8,
+	_window_max:         int,
 	_allocator:          mem.Allocator,
 	_max_encoded:        u64,
 	_max_decoded:        u64,
@@ -395,17 +404,8 @@ body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Erro
 		if allocation != nil || decoder == nil {
 			return allocation if allocation != nil else mem.Allocator_Error.Out_Of_Memory
 		}
-		history, history_error := make([]u8, window, allocator)
-		if history_error != nil || raw_data(history) == nil {
-			free(decoder, allocator)
-			return history_error if history_error != nil else mem.Allocator_Error.Out_Of_Memory
-		}
-		if failure := compress_api.brotli_decoder_init(decoder, history, max_encoded, max_decoded, allocator); failure != .None {
-			delete(history, allocator)
-			free(decoder, allocator)
-			return General_Error.Invalid_Config
-		}
-		d._brotli, d._window = decoder, history
+		// The window waits for the stream's first byte (body_decoder_brotli_begin).
+		d._brotli, d._window_max = decoder, window
 	case .Identity:
 	}
 	d._coding, d._allocator = config.coding, allocator
@@ -432,6 +432,18 @@ body_decoder_step :: proc(
 	case d._gzip != nil:
 		return compress_api.inflate_gzip_decoder_step(d._gzip, input, output, final_input, work_limit)
 	case d._brotli != nil:
+		if d._window == nil {
+			if d._error != .None {
+				return {err = d._error}
+			}
+			if len(input) == 0 && !final_input {
+				return {status = .Need_Input}
+			}
+			if error := body_decoder_brotli_begin(d, input); error != .None {
+				d._error = error
+				return {err = error}
+			}
+		}
 		return compress_api.brotli_decoder_step(d._brotli, input, output, final_input, work_limit)
 	}
 	return body_decoder_identity(d, input, output, final_input, work_limit)
@@ -453,6 +465,45 @@ body_decoder_destroy :: proc(d: ^Body_Decoder) {
 		delete(d._window, d._allocator)
 	}
 	d^ = {}
+}
+
+// Allocates the brotli history the stream declares in its first byte (WBITS,
+// RFC 7932 section 9.1) and starts the decoder over it. A first byte that
+// declares no valid window, or no byte at all, gets the smallest history:
+// the decoder then reports the stream's own error.
+@(private)
+body_decoder_brotli_begin :: proc(d: ^Body_Decoder, input: []u8) -> Coding_Decode_Error {
+	bits := 0
+	if len(input) > 0 {
+		b := input[0]
+		switch {
+		case b & 1 == 0:
+			bits = 16
+		case (b >> 1) & 7 != 0:
+			bits = 17 + int((b >> 1) & 7)
+		case (b >> 4) & 7 == 0:
+			bits = 17
+		case (b >> 4) & 7 != 1:
+			bits = 8 + int((b >> 4) & 7)
+		}
+	}
+	size := compress_api.BROTLI_DECODER_WINDOW_MIN
+	if bits > 0 {
+		size = 1 << uint(bits) - 16
+	}
+	if size > d._window_max {
+		return .Invalid_Config
+	}
+	history, refused := make([]u8, size, d._allocator)
+	if refused != nil || raw_data(history) == nil {
+		return .Allocation_Failed
+	}
+	if failure := compress_api.brotli_decoder_init(d._brotli, history, d._max_encoded, d._max_decoded, d._allocator); failure != .None {
+		delete(history, d._allocator)
+		return failure
+	}
+	d._window = history
+	return .None
 }
 
 // Identity: a bounded copy. Encoded and decoded bytes are the same bytes, so
