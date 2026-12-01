@@ -4,7 +4,9 @@ import "core:sync"
 import "core:thread"
 import "core:testing"
 import "core:time"
+import "core:strings"
 import "http"
+import v1 "http/v1"
 
 @(test)
 h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
@@ -137,4 +139,61 @@ h1_server_stats_from_another_thread :: proc(t: ^testing.T) {
 	thread.destroy(destroyer)
 	testing.expect(t, sync.atomic_load(&p.destroyed))
 	testing.expect_value(t, h1_server_stats(&p.c), H1_Server_Stats{})
+}
+
+// A 100 Continue the Stream took only part of is finished ahead of the final
+// response committed after it, whether the handler's (h1_respond, a 101) or
+// the connection's error answer, and the interim's write wait ends with it.
+@(test)
+h1_server_finishes_a_partial_continue_before_the_response :: proc(t: ^testing.T) {
+	interim := v1.RESPONSE_CONTINUE
+	Commit :: enum {
+		Respond,
+		Upgrade,
+		Answer,
+	}
+	for commit in Commit {
+		c := new(H1_Server)
+		defer free(c)
+		c._self = c
+		c._out = make([]u8, http.MAX_HEADER_SIZE + len(interim))
+		defer delete(c._out)
+		c._phase = .Request
+		c._request = {method = "PUT", version = "HTTP/1.1", upgrade = "websocket"}
+		c._body_done = true
+		c._keep_alive = true
+		c._continue = true
+		c._continue_sent = 7
+		c._continue_blocked = true
+
+		x: Exchange_Body
+		switch commit {
+		case .Respond:
+			testing.expect_value(t, exchange_init(&x, .PUT), nil)
+			testing.expect_value(t, exchange_respond(&x, {status = 413, content_length = 0}), nil)
+			testing.expect_value(t, h1_respond(c, &x), nil)
+		case .Upgrade:
+			testing.expect_value(t, h1_respond_upgrade(c, {{"Upgrade", "websocket"}}), nil)
+		case .Answer:
+			h1_answer(c, .Content_Too_Large, .Capacity, .Body_Oversized)
+		}
+		wire := string(c._out[c._out_at:c._out_used])
+		testing.expectf(t, strings.has_prefix(wire, interim[7:]), "%v: %q", commit, wire)
+		testing.expectf(t, strings.has_prefix(wire[len(interim) - 7:], "HTTP/1.1 "), "%v: %q", commit, wire)
+		testing.expectf(t, !c._continue && !c._continue_blocked, "%v: the interim's wait ended", commit)
+		if commit == .Respond {
+			exchange_destroy(&x)
+		}
+	}
+
+	// Nothing of it written: the final response goes alone.
+	c := new(H1_Server)
+	defer free(c)
+	c._self = c
+	c._out = make([]u8, http.MAX_HEADER_SIZE + len(interim))
+	defer delete(c._out)
+	c._phase = .Request
+	c._continue = true
+	h1_answer(c, .Request_Timeout, .Deadline_Exceeded, .Deadline_Failed)
+	testing.expect(t, strings.has_prefix(string(c._out[:c._out_used]), "HTTP/1.1 408"))
 }

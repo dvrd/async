@@ -378,7 +378,8 @@ h1_server_begin :: proc(
 		candidate._staging, error = make([]u8, resolved.max_head_bytes, allocator)
 	}
 	if error == nil {
-		candidate._out, error = make([]u8, http.MAX_HEADER_SIZE, allocator)
+		// Room for the rest of a 100 Continue ahead of the largest head.
+		candidate._out, error = make([]u8, http.MAX_HEADER_SIZE + len(v1.RESPONSE_CONTINUE), allocator)
 	}
 	if error != nil {
 		failure, refusal := allocation_failure_budget(allocator, error, rejected)
@@ -581,23 +582,24 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 	n: int
 	failure: http.Error
 
+	interim := h1_continue_rest(c)
 	if legacy && head.content_length < 0 {
 		// No chunked framing for HTTP/1.0: the close ends the body.
-		n, failure = v1.response_head_encode_profile(c._out, head, .Close, method)
+		n, failure = v1.response_head_encode_profile(c._out[len(interim):], head, .Close, method)
 	} else {
-		n, failure = v1.response_stream_head_encode(c._out, head, profile, method)
+		n, failure = v1.response_stream_head_encode(c._out[len(interim):], head, profile, method)
 	}
 	if failure != nil {
 		// The handler's head: its answer, not the connection's end.
 		return General_Error.Invalid_Config
 	}
+	n += h1_continue_settle(c, interim)
 	c._body_allowed = http.response_body_allowed(head.status, request.method)
 	c._chunked = c._body_allowed && head.content_length < 0 && !legacy
 	c._close_after = close
 	c._out_at, c._out_used = 0, n
 	c._exchange = x
 	c._responded = true
-	c._continue = false
 	h1_transfer_begin(&c._write, c._config.write_timeout)
 
 	return {}
@@ -664,13 +666,14 @@ h1_respond_upgrade :: proc(c: ^H1_Server, headers: []http.Header) -> Error {
 	if c._request.upgrade == "" || !c._body_done {
 		return .Wrong_Phase
 	}
-	n, failure := v1.response_head_encode_profile(c._out, {status = 101, headers = headers, content_length = -1}, .Upgrade)
+	interim := h1_continue_rest(c)
+	n, failure := v1.response_head_encode_profile(c._out[len(interim):], {status = 101, headers = headers, content_length = -1}, .Upgrade)
 	if failure != nil {
 		return General_Error.Invalid_Config
 	}
+	n += h1_continue_settle(c, interim)
 	c._out_at, c._out_used = 0, n
 	c._responded = true
-	c._continue = false
 	c._phase = .Upgrade
 	h1_transfer_begin(&c._write, c._config.write_timeout)
 
@@ -1297,14 +1300,41 @@ h1_answer :: proc(c: ^H1_Server, status: http.HTTP_Status, error: Error, failure
 		c._out_at, c._out_used = 0, 0
 		return
 	}
-	n, error := v1.response_head_encode_profile(c._out, {status = int(status), content_length = 0}, .Close)
+	interim := h1_continue_rest(c)
+	n, error := v1.response_head_encode_profile(c._out[len(interim):], {status = int(status), content_length = 0}, .Close)
 	if error != nil {
 		n = 0
 	}
+	n += h1_continue_settle(c, interim)
 	c._out_at, c._out_used = 0, n
 	c._responded = true
 	c._phase = .Answer
 	h1_transfer_begin(&c._write, c._config.write_timeout)
+}
+
+// The part of a 100 Continue the Stream has not taken, when it took some: a
+// final response committed now must finish that line first.
+@(private)
+h1_continue_rest :: proc(c: ^H1_Server) -> string {
+	interim := v1.RESPONSE_CONTINUE
+	if !c._continue || c._continue_sent <= 0 || c._continue_sent >= len(interim) {
+		return ""
+	}
+
+	return interim[c._continue_sent:]
+}
+
+// Ends the 100 Continue as a final response is committed: puts rest (from
+// h1_continue_rest) at the front of c._out, ahead of the head encoded after
+// it, and drops the interim's wait, which the response's own write wait
+// replaces. Returns len(rest).
+@(private)
+h1_continue_settle :: proc(c: ^H1_Server, rest: string) -> int {
+	n := copy(c._out, rest)
+	c._continue = false
+	c._continue_blocked = false
+
+	return n
 }
 
 // Writes 100 Continue. .Pending until it is all out.
