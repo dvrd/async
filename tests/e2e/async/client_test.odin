@@ -1623,3 +1623,129 @@ client_keeps_set_cookie_fields_apart_on_each_protocol :: proc(t: ^testing.T) {
 	uc_free(&run)
 	uc_site_stop(t, site)
 }
+
+// Two requests waiting on one dial, the first cancelled (and destroyed)
+// before the dial completed.
+UC_Queued :: struct {
+	r:          ^async.Runtime,
+	task:       async.Task,
+	client:     async.Client,
+	port:       int,
+	first:      async.Client_Exchange,
+	second:     async.Client_Exchange,
+	requests:   [2]async.HTTP_Request,
+	begun:      bool,
+	second_up:  bool,
+	status:     int,
+	body:       [dynamic]u8,
+	error:      async.Error,
+	ended:      bool,
+	shut:       bool,
+	done:       sync.Sema,
+}
+
+uc_queued_resume :: proc(data: rawptr) -> async.Resume_Result {
+	q := cast(^UC_Queued)data
+	if !q.begun {
+		q.begun = true
+		config := async.Client_Config {
+			dial      = {host = "127.0.0.1", port = q.port},
+			protocols = {.H2},
+		}
+		if q.error = async.client_begin(&q.client, &q.task, config); q.error != nil {
+			return .Done
+		}
+		deadline := async.deadline_after(q.r, 10 * time.Second)
+		if q.error = async.client_exchange_begin(&q.client, &q.first, &q.requests[0], -1, deadline); q.error != nil {
+			q.ended = true
+		}
+		if q.error == nil {
+			q.error = async.client_exchange_begin(&q.client, &q.second, &q.requests[1], -1, deadline)
+			q.second_up = q.error == nil
+			q.ended = !q.second_up
+		}
+		// The dial has not completed: the first one is given up while it
+		// waits for it.
+		async.client_exchange_cancel(&q.first)
+		async.client_exchange_destroy(&q.first)
+	}
+	for !q.ended {
+		if q.status == 0 {
+			head, error := async.client_exchange_head(&q.second)
+			if error == .Pending {
+				return async.client_resume(&q.client)
+			}
+			if error != nil {
+				q.error, q.ended = error, true
+				break
+			}
+			q.status = head.status
+		}
+		buffer: [256]u8
+		n, error := async.client_exchange_read(&q.second, buffer[:])
+		if n > 0 {
+			append(&q.body, ..buffer[:n])
+			continue
+		}
+		if error == .Pending {
+			return async.client_resume(&q.client)
+		}
+		if error != .EOF {
+			q.error = error
+		}
+		q.ended = true
+	}
+	if !q.shut {
+		q.shut = true
+		if q.second_up {
+			async.client_exchange_destroy(&q.second)
+		}
+		_ = async.client_shutdown(&q.client, async.deadline_after(q.r, time.Second))
+	}
+	return async.client_resume(&q.client)
+}
+
+// Cancelling the first of two requests that wait on one dial does not abort
+// the dial: the second still gets the connection, and only one is made.
+@(test)
+client_cancelling_the_first_queued_request_keeps_the_dial :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	q := new(UC_Queued, runtime.heap_allocator())
+	q.r, q.port = &r, app.port
+	q.body = make([dynamic]u8, runtime.heap_allocator())
+	url := fmt.tprintf("http://127.0.0.1:%d/hello", app.port)
+	q.requests = {{method = .GET, url = url}, {method = .GET, url = url}}
+	q.task = {
+		data = q,
+		resume = uc_queued_resume,
+		on_cancel = proc(data: rawptr) -> async.Resume_Result {
+			return async.client_cancel(&(cast(^UC_Queued)data).client)
+		},
+		on_done = proc(data: rawptr) {
+			q := cast(^UC_Queued)data
+			async.client_destroy(&q.client)
+			sync.post(&q.done)
+		},
+	}
+	assert(async.spawn(&r, &q.task) == nil)
+	if !sync.sema_wait_with_timeout(&q.done, 20 * time.Second) {
+		testing.expect(t, false, "the client retired in time")
+		async.cancel(&r, &q.task)
+		sync.wait(&q.done)
+	}
+	testing.expectf(t, q.error == nil && q.status == 200, "the second request: %v %d", q.error, q.status)
+	testing.expect_value(t, string(q.body[:]), "hello\n")
+	sync.lock(&app.mu)
+	conns := app.conn_count
+	sync.unlock(&app.mu)
+	testing.expect_value(t, conns, 1)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	delete(q.body)
+	free(q, runtime.heap_allocator())
+}
