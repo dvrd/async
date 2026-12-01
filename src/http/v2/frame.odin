@@ -619,6 +619,10 @@ frame_unpad :: proc(frame: Frame_View) -> ([]u8, Maybe(u8), Error, Error_Scope) 
 
 	return frame.payload[1:len(frame.payload) - int(padding)], padding, {}, .Local
 }
+// The deprecated RFC 7540 priority fields. A dependency on the stream
+// itself is read like any other: RFC 9113 keeps the fields only for
+// interoperability (sections 5.3.2, 6.3) and dropped RFC 7540's rule that
+// made it a stream error, so a self-dependency is no fault.
 @(private)
 frame_priority_read :: proc(src: []u8) -> Priority_Payload {
 	value := frame_u32(src, 0)
