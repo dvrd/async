@@ -948,7 +948,11 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		h1_request_begin(c, length)
 		return .Yield, true
 	}
-	if c._used == 0 && (sync.atomic_load(&c._shutdown) || h1_server_aged(c)) {
+	// Empty lines before a request line are ignored (RFC 9112 section 2.2), so
+	// they leave the connection waiting idle: head_timeout starts with the
+	// first octet of a request line, not with a stray CRLF.
+	idle := h1_head_not_started(raw)
+	if idle && (sync.atomic_load(&c._shutdown) || h1_server_aged(c)) {
 		return h1_server_close(c), false
 	}
 	if c._used == len(c._input) {
@@ -963,8 +967,8 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		h1_answer(c, status, .Capacity, .Header_Oversized)
 		return .Yield, true
 	}
-	deadline := c._idle if c._used == 0 else c._head
-	if c._used == 0 {
+	deadline := c._idle if idle else c._head
+	if idle {
 		// An idle connection also closes when max_connection_duration ends.
 		deadline = h2_earlier(deadline, c._aged_at)
 	}
@@ -972,7 +976,7 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 
 	switch error {
 	case nil:
-		if n > 0 && c._used == 0 {
+		if n > 0 && idle && !h1_head_not_started(string(c._input[:c._used + n])) {
 			c._head = deadline_after(c._runtime, c._config.head_timeout)
 		}
 		c._used += n
@@ -981,14 +985,14 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	case .Pending:
 		return h1_server_wait(c, true, false, deadline), false
 	case .Deadline_Exceeded:
-		if c._used == 0 {
+		if idle {
 			// An idle connection that times out has no request to answer.
 			return h1_server_close(c), false
 		}
 		h1_answer(c, .Request_Timeout, .Deadline_Exceeded, .Deadline_Failed)
 		return .Yield, true
 	case .EOF:
-		if c._used > 0 {
+		if !idle {
 			// A head cut off by the peer's close is invalid peer data.
 			h1_server_record(c, protocol_failed(), .Header_Incomplete)
 		}
@@ -996,6 +1000,16 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	}
 
 	return h1_server_fail(c, error), false
+}
+
+// Whether raw holds no octet of a request line yet: nothing, or only empty
+// lines (and the CR of one more), which a server ignores before a request
+// line (RFC 9112 section 2.2).
+@(private)
+h1_head_not_started :: proc(raw: string) -> bool {
+	rest := raw[v1.request_leading_empty(raw):]
+
+	return rest == "" || rest == "\r"
 }
 
 // Decodes the head that ends at length and starts the request, or an error
@@ -1387,7 +1401,7 @@ h1_request_end :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	}
 	c._at, c._staged_at, c._staged_used = 0, 0, 0
 	c._idle = deadline_after(c._runtime, c._config.idle_timeout)
-	if c._used > 0 {
+	if !h1_head_not_started(string(c._input[:c._used])) {
 		c._head = deadline_after(c._runtime, c._config.head_timeout)
 	}
 

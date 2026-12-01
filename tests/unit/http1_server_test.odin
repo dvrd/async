@@ -75,6 +75,15 @@ h1_server_request_helpers :: proc(t: ^testing.T) {
 	}
 	free_all(context.temp_allocator)
 
+	// Empty lines before a request line, and the CR of one more, start no
+	// head (RFC 9112 section 2.2).
+	for raw in ([]string{"", "\r", "\r\n", "\r\n\r\n", "\r\n\r"}) {
+		testing.expectf(t, h1_head_not_started(raw), "%q started a head", raw)
+	}
+	for raw in ([]string{"G", "\r\nG", "\n", "\r\r", "\r\n\n", " "}) {
+		testing.expectf(t, !h1_head_not_started(raw), "%q started no head", raw)
+	}
+
 	close_cases := []struct {
 		version: string,
 		headers: []http.Header,

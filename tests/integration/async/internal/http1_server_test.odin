@@ -1737,3 +1737,40 @@ h1_server_idle_and_head_timers_pause_during_a_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.requests, 1)
 	testing.expect_value(t, f.failure, nil)
 }
+
+// RFC 9112 section 2.2: a server SHOULD ignore at least one empty line before
+// a request line. A stray CRLF, on a fresh connection or after a response,
+// leaves the connection waiting idle: it closes silently at idle_timeout
+// instead of answering an unrequested 408 at head_timeout, and a request
+// that follows the CRLF is served.
+@(test)
+h1_server_stray_crlf_keeps_the_idle_wait :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	for after_request in ([]bool{false, true}) {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.status, f.length, f.body = 200, -2, "ok"
+		f.config = {idle_timeout = 400 * time.Millisecond, head_timeout = 100 * time.Millisecond}
+		@(static) elapsed: time.Duration
+		@(static) after: bool
+		after = after_request
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			response := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+			if after {
+				send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n\r\n")
+			} else {
+				send_all(client, "\r\n")
+				time.sleep(200 * time.Millisecond)
+				send_all(client, "\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n\r")
+			}
+			expect_bytes(t, client, response)
+			start := time.tick_now()
+			buffer: [256]u8
+			testing.expect_value(t, read_to_end(client, buffer[:]), "")
+			elapsed = time.tick_since(start)
+		})
+		testing.expectf(t, elapsed >= 250 * time.Millisecond && elapsed < 3 * time.Second, "after request %v: closed after %v", after_request, elapsed)
+		testing.expect_value(t, f.requests, 1)
+		testing.expect_value(t, f.failure, nil)
+	}
+}

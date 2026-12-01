@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### A stray CRLF no longer starts the HTTP/1.1 head timeout
+
+A client that sent an empty line (CRLF) after its request, as some clients do after a body, or on a fresh connection, and then stayed silent got an unrequested `408 Request Timeout` at `head_timeout`, because any octet armed the head timer. Empty lines before a request line are ignored (RFC 9112 section 2.2), so they now leave the connection waiting idle: it closes silently at `idle_timeout` (or `max_connection_duration`), and `head_timeout` starts with the first octet of a request line. **Hosts check:** nothing; a log of 408s from such clients goes quiet.
+
 ### An absolute-form target gives the handler its path, not the whole URI
 
 `GET http://host/admin?q HTTP/1.1` reached the handler with `request_path` (and `H1_Request.path`) set to `http://host/admin?q`, so a handler that guards the `/admin` prefix was bypassed over HTTP/1.1 only; HTTP/2 and HTTP/3 give `/admin?q`. The HTTP/1 server now hands the absolute-form's path and query in origin-form, as `:path` carries them, and `/` when the target has no path (`http://host` gives `/`, `http://host?q` gives `/?q`); the authority stays in `request_authority` as before (RFC 9112 section 3.2.2). **Hosts check:** a handler that parsed a scheme and authority out of `request_path` reads `request_authority` instead.
