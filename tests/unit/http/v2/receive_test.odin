@@ -5629,3 +5629,87 @@ h2_continuation_reserved_flags_do_not_end_the_stream :: proc(t: ^testing.T) {
 	testing.expect_value(t, capture.header_ends, 1)
 	testing.expect_value(t, capture.terminals, 0)
 }
+
+// A peer that allows 1 MiB frames and returns their credit 16 KiB at a time,
+// for the stream and the connection both, is a realistic client, not a
+// WINDOW_UPDATE flood: each DATA frame earns allowance by its size, so no
+// token is spent however many rounds go by.
+@(test)
+h2_small_window_updates_for_large_frames_are_free :: proc(t: ^testing.T) {
+	FRAME :: 1 << 20
+	config := test_receive_config(.Client)
+	limits, _ := config.limits.?
+	limits.unproductive_frames = 1
+	limits.retained_body_bytes = FRAME
+	limits.frame_payload_bytes = FRAME
+	config.limits = limits
+	c: Connection
+	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+	defer assert(connection_destroy(&c) == nil)
+	// SETTINGS_MAX_FRAME_SIZE 1 MiB and the wide stream window, then a
+	// connection window of 1 MiB.
+	test_send_start(t, &c, .Client, []u8{0, 5, 0, 0x10, 0, 0, 0, 4, 0x7f, 0xff, 0xff, 0xff})
+	window: Test_Receive_Wire
+	test_receive_frame(&window, 8, 0, 0, []u8{0, 0x0f, 0xff, 0xff})
+	capture: Test_Receive_Capture
+	assert(test_receive_drive(t, &c, &capture, window.bytes[:window.n]).error == nil)
+	ROUNDS :: 4
+	length: [16]u8
+	fields := test_send_fields("CUSTOM", fmt.bprint(length[:], ROUNDS * FRAME))
+	stream, error := connection_open(&c, fields[:], false)
+	assert(error == nil)
+	sent, frames := 0, 0
+	pending: [dynamic]u8
+	defer delete(pending)
+	for round in 0 ..< ROUNDS {
+		source, allocation := owned_send_fixture(FRAME)
+		assert(allocation)
+		assert(connection_send_data(&c, stream, &source, round == ROUNDS - 1) == nil)
+		for _ in 0 ..< 10000 {
+			result := connection_flush(&c, 1 << 20)
+			assert(result.error == nil)
+			moved := false
+			for {
+				view, ok := connection_output_front(&c)
+				if !ok {
+					break
+				}
+				append(&pending, ..view.bytes)
+				assert(connection_output_advance(&c, view.token, len(view.bytes)) == nil)
+				moved = true
+			}
+			if !moved {
+				break
+			}
+		}
+		at := 0
+		for len(pending) - at >= 9 {
+			n := int(pending[at]) << 16 | int(pending[at + 1]) << 8 | int(pending[at + 2])
+			if len(pending) - at < 9 + n {
+				break
+			}
+			if pending[at + 3] == 0 {
+				sent += n
+				frames += 1
+			}
+			at += 9 + n
+		}
+		remove_range(&pending, 0, at)
+		wire: Test_Receive_Wire
+		for _ in 0 ..< 64 {
+			test_receive_frame(&wire, 8, 0, stream.stream_id, []u8{0, 0, 0x40, 0})
+			test_receive_frame(&wire, 8, 0, 0, []u8{0, 0, 0x40, 0})
+			if wire.n > len(wire.bytes) - 32 {
+				result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+				testing.expect(t, result.error == nil && capture.terminals == 0)
+				wire.n = 0
+			}
+		}
+		result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+		testing.expect(t, result.error == nil && capture.terminals == 0)
+	}
+	testing.expect_value(t, sent, ROUNDS * FRAME)
+	testing.expectf(t, frames <= ROUNDS + 1, "%d DATA frames for %d MiB", frames, ROUNDS)
+	stats, _ := connection_stats(&c)
+	testing.expect_value(t, stats.unproductive_left, 1)
+}

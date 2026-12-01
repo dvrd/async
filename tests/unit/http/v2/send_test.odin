@@ -2004,3 +2004,222 @@ h2_local_settings_preface_frame_limit :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// A peer's SETTINGS_MAX_HEADER_LIST_SIZE bounds what this side sends (RFC
+// 9113 section 10.5.1): a request head or trailer section over it is refused
+// before anything is written and spends no stream identifier; one within it
+// goes out, and the connection stays usable.
+@(test)
+h2_send_sections_over_the_peer_header_list_size_are_refused :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
+	defer assert(connection_destroy(&c) == nil)
+	// SETTINGS_MAX_HEADER_LIST_SIZE 200, the wide window.
+	test_send_start(t, &c, .Client, []u8{0, 6, 0, 0, 0, 200, 0, 4, 0x7f, 0xff, 0xff, 0xff})
+	tape := new(Test_Send_Tape, rt.heap_allocator())
+	defer free(tape, rt.heap_allocator())
+	test_send_output(t, &c, tape)
+	tape.n = 0
+
+	// GET 42, https 44, example.test 54, / 38: 178 octets; x with ten
+	// octets adds 43.
+	fields := [5]hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.test", false},
+		{":path", "/", false},
+		{"x", "0123456789", false},
+	}
+	_, error := connection_open(&c, fields[:], true)
+	testing.expect(t, error != nil, "a 221 octet head went out to a peer that takes 200")
+	stats, _ := stream_map_stats(&c._state._streams)
+	testing.expect_value(t, stats.last_local_id, u32(0))
+	test_send_output(t, &c, tape)
+	testing.expect_value(t, tape.n, 0)
+
+	fields[0].value = "POST"
+	stream, opened := connection_open(&c, fields[:4], false)
+	testing.expect(t, opened == nil && stream.stream_id == 1, "a 179 octet head was refused")
+	test_send_output(t, &c, tape)
+
+	trailers := [2]hpack.Field{{"x-checksum", "0123456789abcdef0123456789abcdef", false}, {"x-more", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false}}
+	testing.expect(t, connection_send_trailers(&c, stream, trailers[:]) != nil, "a 208 octet trailer section went out")
+	testing.expect_value(t, connection_send_trailers(&c, stream, trailers[:1]), nil)
+	test_send_drain(t, &c, tape)
+	at := 0
+	headers, ends := 0, 0
+	for {
+		frame, ok := test_send_frame(tape, &at)
+		if !ok {
+			break
+		}
+		if frame.kind == 1 && frame.id == 1 {
+			headers += 1
+			if frame.flags & 1 != 0 {
+				ends += 1
+			}
+		}
+	}
+	testing.expect(t, headers == 2 && ends == 1, "the head and the trailers that fit went out")
+}
+
+// The HPACK encoder follows the peer's SETTINGS_HEADER_TABLE_SIZE, capped by
+// its own hpack_table_bytes: a SETTINGS frame that takes the table to 0 and
+// then to 8192 makes the next header block start with the smallest size (0)
+// and the final one, 4096, since the encoder never grows past its own limit
+// (RFC 7541 section 4.2). A peer that allows more than the encoder has
+// changes nothing, and no update is signalled.
+@(test)
+h2_send_encoder_follows_the_peer_header_table_size :: proc(t: ^testing.T) {
+	Case :: struct {
+		settings: []u8,
+		prefix:   []u8,
+	}
+	cases := [2]Case {
+		{[]u8{0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0x20, 0}, []u8{0x20, 0x3f, 0xe1, 0x1f}},
+		{[]u8{0, 1, 0, 1, 0, 0}, nil},
+	}
+	for sample in cases {
+		config := test_receive_config(.Client)
+		limits, _ := config.limits.?
+		testing.expect_value(t, limits.hpack_table_bytes, 4096)
+		c: Connection
+		assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+		test_send_start(t, &c, .Client, sample.settings)
+		tape := new(Test_Send_Tape, rt.heap_allocator())
+		test_send_output(t, &c, tape)
+		tape.n = 0
+		fields := test_send_fields("GET")
+		_, error := connection_open(&c, fields[:], true)
+		assert(error == nil)
+		test_send_output(t, &c, tape)
+		at := 0
+		frame, ok := test_send_frame(tape, &at)
+		if testing.expect(t, ok && frame.kind == 1, "a HEADERS frame went out") {
+			if sample.prefix != nil {
+				testing.expectf(
+					t,
+					len(frame.payload) > len(sample.prefix) && slice.equal(frame.payload[:len(sample.prefix)], sample.prefix),
+					"block starts %x",
+					frame.payload[:min(len(frame.payload), 4)],
+				)
+			} else {
+				testing.expectf(t, frame.payload[0] & 0xe0 != 0x20, "a size update was signalled: %x", frame.payload[0])
+			}
+		}
+		testing.expect(t, c._state._encoder._table._maximum <= 4096, "the encoder grew past hpack_table_bytes")
+		free(tape, rt.heap_allocator())
+		assert(connection_destroy(&c) == nil)
+	}
+}
+
+// A body longer than its declared content-length is refused on send (RFC
+// 9113 section 8.1.1): the excess never reaches the wire, whether it comes
+// in one chunk or after a chunk that fit.
+@(test)
+h2_send_body_past_its_content_length_is_refused :: proc(t: ^testing.T) {
+	for split in ([2]bool{false, true}) {
+		config := test_receive_config(.Client)
+		limits, _ := config.limits.?
+		limits.retained_body_bytes = 1 << 16
+		config.limits = limits
+		c: Connection
+		assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+		test_send_start(t, &c, .Client, TEST_SEND_WIDE)
+		fields := test_send_fields("POST", "3")
+		stream, error := connection_open(&c, fields[:], false)
+		assert(error == nil)
+		tape := new(Test_Send_Tape, rt.heap_allocator())
+		test_send_output(t, &c, tape)
+		if split {
+			first, _ := owned_send_fixture(2)
+			assert(connection_send_data(&c, stream, &first, false) == nil)
+			second, _ := owned_send_fixture(2)
+			refused := connection_send_data(&c, stream, &second, false)
+			testing.expectf(t, refused != nil, "split: 4 octets went out under content-length 3")
+			if refused != nil {
+				owned.destroy(&second)
+			}
+		} else {
+			chunk, _ := owned_send_fixture(4)
+			refused := connection_send_data(&c, stream, &chunk, true)
+			testing.expectf(t, refused != nil, "4 octets went out under content-length 3")
+			if refused != nil {
+				owned.destroy(&chunk)
+			}
+		}
+		test_send_drain(t, &c, tape)
+		sent := test_send_data_bytes(tape, stream.stream_id)
+		testing.expectf(t, sent == (2 if split else 0), "split %v: %d octets of DATA", split, sent)
+		free(tape, rt.heap_allocator())
+		assert(connection_destroy(&c) == nil)
+	}
+}
+
+// DATA is sent round-robin across streams with credit, one frame per stream
+// per turn: four streams with one to four frames of body queued go out as
+// 1, 3, 5, 7, 3, 5, 7, 5, 7, 7, never one stream drained before the next
+// starts (RFC 9218 section 10, bandwidth shared among responses).
+@(test)
+h2_send_data_round_robin_across_streams :: proc(t: ^testing.T) {
+	config := test_receive_config(.Client)
+	limits, _ := config.limits.?
+	limits.streams = 4
+	limits.retained_body_bytes = 1 << 20
+	limits.body_chunks = 8
+	config.limits = limits
+	config.initial_stream_capacity = 4
+	c: Connection
+	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+	defer assert(connection_destroy(&c) == nil)
+	test_send_start(t, &c, .Client, TEST_SEND_WIDE)
+	test_local_ack(t, &c)
+	credit: Test_Receive_Wire
+	test_receive_frame(&credit, 8, 0, 0, []u8{0, 0x10, 0, 0})
+	capture: Test_Receive_Capture
+	assert(test_receive_drive(t, &c, &capture, credit.bytes[:credit.n]).error == nil)
+	tape := new(Test_Send_Tape, rt.heap_allocator())
+	defer free(tape, rt.heap_allocator())
+
+	streams: [4]Stream_Handle
+	for i in 0 ..< 4 {
+		length: [16]u8
+		fields := test_send_fields("POST", fmt.bprint(length[:], 16384 * (i + 1)))
+		stream, error := connection_open(&c, fields[:], false)
+		assert(error == nil)
+		streams[i] = stream
+		test_send_output(t, &c, tape)
+	}
+	for i in 0 ..< 4 {
+		chunk, allocated := owned_send_fixture(16384 * (i + 1))
+		assert(allocated)
+		assert(connection_send_data(&c, streams[i], &chunk, true) == nil)
+	}
+
+	order: [16]u32
+	count := 0
+	for _ in 0 ..< 1000 {
+		tape.n = 0
+		result := connection_flush(&c, 1)
+		assert(result.error == nil)
+		output := test_send_output(t, &c, tape)
+		at := 0
+		for {
+			frame, ok := test_send_frame(tape, &at)
+			if !ok {
+				break
+			}
+			if frame.kind == 0 {
+				if count < len(order) {
+					order[count] = frame.id
+				}
+				count += 1
+			}
+		}
+		if !output && result.status == .Ready {
+			break
+		}
+	}
+	want := []u32{1, 3, 5, 7, 3, 5, 7, 5, 7, 7}
+	testing.expectf(t, count == len(want) && slice.equal(order[:len(want)], want), "DATA order: %v", order[:min(count, len(order))])
+}
