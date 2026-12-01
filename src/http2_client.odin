@@ -837,11 +837,13 @@ h2_exchange_cancel :: proc(x: ^H2_Exchange) {
 	h2_exchange_fail(x, .Host_Cancelled, {}, true)
 }
 
-// Releases the exchange: resets its stream when it is still open, drops
-// unread input, closes its tunnel and frees its head and trailers. A tunnel
-// that ended both ways (h2_tunnel_finish called and the server's END_STREAM
-// read, as after a websocket's clean close) is never reset: the END_STREAM it
-// queued still goes out, and the connection does not close before it left.
+// Releases the exchange: resets its stream when it is still open (NO_ERROR
+// once the whole response arrived and only the upload is left, CANCEL
+// otherwise), drops unread input, closes its tunnel and frees its head and
+// trailers. A tunnel that ended both ways (h2_tunnel_finish called and the
+// server's END_STREAM read, as after a websocket's clean close) is never
+// reset: the END_STREAM it queued still goes out, and the connection does not
+// close before it left.
 // The engine reaps the stream later (surf's retired requests,
 // src/http2.odin:1947-2004).
 // x is zero after it and may begin again. Call it on the client's task or on
@@ -861,6 +863,18 @@ h2_exchange_destroy :: proc(x: ^H2_Exchange) {
 			// A tunnel that ended both ways: the END_STREAM it queued still
 			// goes out and closes the stream. A reset now would cancel a
 			// stream the server saw end cleanly.
+			h2_exchange_close(x)
+		}
+		if !x._closed && x._error == nil && x._tunnel == nil && x._input.end {
+			// The response ended but the upload did not: the exchange
+			// succeeded and only its request body is left, so the stream
+			// stops with NO_ERROR (as a server stops an upload it no longer
+			// needs, RFC 9113 section 8.1), not CANCEL. A server's own
+			// RST_STREAM(NO_ERROR) may still be on its way.
+			if !x._reset_sent && d.engine_ready && !d.aborted {
+				_ = http2.connection_reset(&d.engine, x._handle, .No_Error)
+				x._reset_sent = true
+			}
 			h2_exchange_close(x)
 		}
 		if !x._closed {

@@ -1699,6 +1699,9 @@ H2C_Script_Mode :: enum {
 	// while the client still uploads (RFC 9113 section 8.1). Later streams:
 	// a head with END_STREAM.
 	Answer_Then_Reset,
+	// Every stream: a head, DATA "ok" with END_STREAM, and nothing more, so
+	// a client still uploading on stream 1 stays blocked on its stream window.
+	Answer,
 	// Stream 1: a head and DATA "ok" without END_STREAM, then
 	// RST_STREAM(NO_ERROR): the response never ended.
 	Reset_Before_End,
@@ -1814,6 +1817,9 @@ h2c_script_answer :: proc(p: ^H2C_Script, conn: net.TCP_Socket, stream: u32) {
 	ok := transmute([]u8)string("ok")
 	no_error := [4]u8{}
 	switch p.mode {
+	case .Answer:
+		h2c_script_status(conn, stream, 200, false)
+		h2c_script_send(conn, 0, 1, stream, ok)
 	case .Answer_Then_Reset, .Reset_Before_End:
 		if stream != 1 {
 			h2c_script_status(conn, stream, 200, true)
@@ -1903,8 +1909,10 @@ h2c_script_run :: proc(
 
 // RFC 9113 section 8.1: a server that sent a whole response may reset the
 // stream with NO_ERROR to stop the request body it does not want. The client
-// delivers the response as a success, gives up its upload without a reset of
-// its own, and the connection takes the next request.
+// delivers the response as a success, gives up its upload, and the connection
+// takes the next request. Whether the server's reset or the client's
+// destroy of the ended exchange comes first is a race: the client then
+// resets the stream with NO_ERROR, never CANCEL, or not at all.
 @(test)
 h2_client_takes_a_complete_response_then_reset_no_error :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1922,7 +1930,42 @@ h2_client_takes_a_complete_response_then_reset_no_error :: proc(t: ^testing.T) {
 	testing.expectf(t, second.done && second.error == nil, "the next request: %v %v", second.end, second.failure)
 	testing.expect_value(t, second.status, 200)
 	testing.expect_value(t, peer.requests, 2)
-	testing.expectf(t, peer.resets == 0, "the client reset stream %d (code %d)", peer.reset_stream, peer.reset_code)
+	testing.expectf(
+		t,
+		peer.resets == 0 || (peer.resets == 1 && peer.reset_stream == 1 && peer.reset_code == 0),
+		"the client reset stream %d (code %d), %d resets",
+		peer.reset_stream,
+		peer.reset_code,
+		peer.resets,
+	)
+	h2c_fetch_free(f)
+	h2c_fetch_free(second)
+}
+
+// A whole response arrived while the upload is blocked on the stream window:
+// destroying the ended exchange stops the upload with RST_STREAM(NO_ERROR),
+// as a server stops one it no longer needs (RFC 9113 section 8.1), not
+// CANCEL: the exchange succeeded. The connection takes the next request.
+@(test)
+h2_client_stops_its_upload_with_no_error_after_a_complete_response :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	upload := make([]u8, 4 << 20, context.temp_allocator)
+	peer := H2C_Script{mode = .Answer}
+	run: H2C_Script_Run
+	h2c_script_run(t, &peer, &run, upload, true)
+	f := &run.first
+	testing.expectf(t, f.done && f.error == nil && f.end == .EOF, "the exchange: %v %v", f.end, f.failure)
+	testing.expect_value(t, f.status, 200)
+	testing.expect_value(t, string(f.body[:]), "ok")
+	testing.expectf(t, f.uploaded < len(upload) && !f.finished, "the upload stopped (%d of %d octets)", f.uploaded, len(upload))
+	second := &run.second
+	testing.expectf(t, second.done && second.error == nil, "the next request: %v %v", second.end, second.failure)
+	testing.expect_value(t, second.status, 200)
+	testing.expect_value(t, peer.requests, 2)
+	testing.expect_value(t, peer.resets, 1)
+	testing.expect_value(t, peer.reset_stream, u32(1))
+	testing.expect_value(t, peer.reset_code, u32(0))
 	h2c_fetch_free(f)
 	h2c_fetch_free(second)
 }
