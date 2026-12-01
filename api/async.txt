@@ -15,15 +15,19 @@ Body_Decoder	struct	struct
 Body_Decoder_Config	struct	struct
 Body_Encoder	struct	struct
 Body_Encoder_Config	struct	struct
+Budget_Allocation_Info	alias	budget.Allocation_Info
 Budget_Allocator_Error	alias	budget.Allocator_Error
 Budget_Binding	alias	budget.Binding
+Budget_Binding_Config	alias	budget.Config
 Budget_Cost	alias	budget.Cost
 Budget_Error	alias	budget.Error
+Budget_Job_Phase	alias	budget.Job_Phase
 Budget_Lease	alias	budget.Lease
 Budget_Limits	alias	budget.Limits
 Budget_Scope	alias	budget.Scope
 Budget_Scope_Error	alias	budget.Scope_Error
 Budget_Snapshot	alias	budget.Snapshot
+Budget_Stats	alias	budget.Stats
 CLIENT_DEFAULT_CONNECTIONS	const	6
 CLIENT_DEFAULT_DIAL_TIMEOUT	const	10 * time.Second
 CLIENT_DEFAULT_TIMEOUT	const	30 * time.Second

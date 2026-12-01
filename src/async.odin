@@ -197,6 +197,7 @@ Budget_Lease :: budget.Lease
 Budget_Limits :: budget.Limits
 Budget_Cost :: budget.Cost
 Budget_Snapshot :: budget.Snapshot
+Budget_Job_Phase :: budget.Job_Phase
 BUDGET_MAX_DEPTH :: budget.MAX_DEPTH
 budget_close :: budget.close
 budget_cost_of :: budget.cost_of
@@ -218,6 +219,9 @@ budget_managed :: budget.managed
 Budget_Binding :: budget.Binding
 Budget_Error :: budget.Error
 Budget_Allocator_Error :: budget.Allocator_Error
+Budget_Binding_Config :: budget.Config
+Budget_Stats :: budget.Stats
+Budget_Allocation_Info :: budget.Allocation_Info
 budget_allocate :: budget.allocate
 budget_allocation_info :: budget.allocation_info
 budget_allocator :: budget.allocator
