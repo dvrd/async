@@ -1124,3 +1124,91 @@ h3_qpack_encoder_stream_takes_inserts_up_to_the_configured_field_bytes :: proc(t
 	testing.expect(t, e == nil)
 	testing.expect_value(t, dec.table.insert_count, 1)
 }
+
+// Each invalid reference names the error RFC 9204 gives it and leaves the
+// dynamic table as it was. In a field section (section 2.2.3, 4.5.1.2): an
+// evicted entry, an absolute index at or above the Required Insert Count by
+// relative or post-base index, a relative index below zero, and a Delta Base
+// with its Sign bit set that is not below the Required Insert Count are
+// QPACK_DECOMPRESSION_FAILED. On the encoder stream (sections 3.2.2, 4.3):
+// a static index past the table, a relative index past the dynamic table, a
+// Duplicate of an evicted entry and an entry larger than the capacity are
+// QPACK_ENCODER_STREAM_ERROR. On the decoder stream (section 4.4.3): an
+// Insert Count Increment past the inserts sent is QPACK_DECODER_STREAM_ERROR.
+@(test)
+qpack_invalid_references_name_their_error :: proc(t: ^testing.T) {
+	entries: [8]Entry
+	storage: [256]u8
+	blocked: [1]Blocked_Stream
+	dec: Decoder
+	testing.expect(t, decoder_init(&dec, entries[:], storage[:], blocked[:], 220, nil, DEFAULT_LIMITS) == nil)
+	scratch: [256]u8
+	raw: [16]u8
+	// Capacity 220, the maximum: six entries of 34 octets, then seven
+	// inserts of a: b, which evict absolute index 0.
+	testing.expect(t, qpack_feed(&dec.table, codec_hex("3fbd01", raw[:]), scratch[:], dec.limits) == nil)
+
+	for _ in 0 ..< 7 {
+		testing.expect(t, qpack_feed(&dec.table, []u8{0x41, 'a', 0x01, 'b'}, scratch[:], dec.limits) == nil)
+	}
+
+	testing.expect(t, dec.table.insert_count == 7 && dec.table.live == 6)
+	// Encoded Required Insert Count for a count r is r % 12 + 1 here; with
+	// seven inserts it names a count from 2 to 13.
+	sections := [?]string {
+		"0800" + "86", // RIC 7, Base 7, relative 6: absolute 0, evicted
+		"0300" + "10", // RIC 2, Base 2, post-base 0: absolute 2 >= RIC
+		"0381" + "12", // RIC 2, Base 0, post-base 2: absolute 2 >= RIC
+		"0300" + "82", // RIC 2, Base 2, relative 2: absolute below zero
+		"0802" + "80", // RIC 7, Base 9, relative 0: absolute 8 >= RIC
+		"0382", // RIC 2, Sign set, Delta Base 2: Base below zero
+		"0887", // RIC 7, Sign set, Delta Base 7
+	}
+	fields: [4]Field
+	field_storage: [64]u8
+
+	for hex in sections {
+		before := table_state(&dec.table)
+		section := codec_hex(hex, raw[:])
+		_, _, _, _, decoded, scope := block_decode(&dec, 4, section, fields[:], field_storage[:], true)
+		testing.expectf(t, error_code(decoded, scope) == .Qpack_Decompression_Failed && scope == .Connection, "section %s: %v %v", hex, decoded, scope)
+		testing.expectf(t, table_state(&dec.table) == before, "section %s changed the table", hex)
+	}
+
+	long: [208]u8
+	long[0], long[1], long[2], long[3], long[4] = 0x41, 'a', 0x7f, 0x49, 'v'
+	instructions := [?][]u8 {
+		{0xff, 0x24, 0x01, 'b'}, // name from static index 99
+		{0x86, 0x01, 'b'}, // name from relative index 6 of six entries
+		{0x06}, // Duplicate relative 6: absolute 0, evicted
+		long[:], // a: 200 octets, 233 > 220
+	}
+
+	for instruction, i in instructions {
+		before := table_state(&dec.table)
+		_, streamed, scope := encoder_stream_decode(&dec.table, instruction, scratch[:], dec.limits, true)
+		testing.expectf(t, error_code(streamed, scope) == .Qpack_Encoder_Stream_Error && scope == .Connection, "instruction %d: %v %v", i, streamed, scope)
+		testing.expectf(t, table_state(&dec.table) == before, "instruction %d changed the table", i)
+	}
+
+	enc: Encoder
+	ee: [8]Entry
+	es: [256]u8
+	refs: [4]Section_Ref
+	testing.expect(t, encoder_init(&enc, ee[:], es[:], refs[:], 220, 1, DEFAULT_LIMITS) == nil)
+	inst: [32]u8
+	n, set := encoder_set_capacity(&enc, inst[:], 220)
+	testing.expect(t, set == nil && n > 0)
+	n, set = encoder_insert(&enc, inst[:], scratch[:], "a", "b")
+	testing.expect(t, set == nil && n > 0)
+	_, increment, scope := decoder_instruction(&enc, []u8{0x02}, true)
+	testing.expectf(t, error_code(increment, scope) == .Qpack_Decoder_Stream_Error && enc.known_received == 0, "increment past the inserts: %v %v", increment, scope)
+	_, increment, scope = decoder_instruction(&enc, []u8{0x01}, true)
+	testing.expect(t, increment == nil && enc.known_received == 1)
+}
+
+// What an instruction or section may change in a dynamic table.
+@(private = "file")
+table_state :: proc(table: ^Table) -> [6]u64 {
+	return {table.insert_count, u64(table.live), u64(table.size), u64(table.capacity), u64(table.oldest), u64(table.used)}
+}
