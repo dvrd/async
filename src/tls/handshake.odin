@@ -62,6 +62,15 @@ handshake_until_internal :: proc(conn: ^Conn, deadline: time.Time) -> Error {
 		return .Invalid_State
 	}
 
+	// A verifying client needs the name the chain must carry: path
+	// validation checks no name for an empty one. Go refuses the same
+	// configuration ("either ServerName or InsecureSkipVerify must be
+	// specified"). A Config passed validation with a name; a Socket takes its
+	// host name as given, so this is where an empty one stops, before any I/O.
+	if len(conn.config.server_name) == 0 && !conn.config.insecure_skip_verify {
+		return handshake_fail(conn, .Invalid_SNI_Hostname)
+	}
+
 	deadlines_set, deadline_error := handshake_deadline_start_until(conn, deadline)
 	if deadline_error != nil do return deadline_error
 
@@ -333,6 +342,9 @@ handshake_flight_certificates_verify :: proc(
 		// Upstream's client verifies the chain for the name exactly as given.
 		err: Error
 		if conn.upstream_client {
+			if len(conn.config.server_name) == 0 {
+				return handshake_fail(conn, .Invalid_SNI_Hostname)
+			}
 			err = verify_server_chain(&certs, conn.config.server_name, conn.config.root_cas, time.now(), conn.allocator)
 		} else {
 			err = engine_verify_server_certificates(

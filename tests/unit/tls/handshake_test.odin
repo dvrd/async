@@ -871,7 +871,7 @@ socket_offers_upstreams_client_hello :: proc(t: ^testing.T) {
 }
 
 Recording_Transport :: struct {
-	written: [1024]u8,
+	written: [4096]u8,
 	size:    int,
 	writes:  int,
 }
@@ -889,6 +889,8 @@ recording_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
 recording_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {return 0, net.Connection_Error.Peer_Closed}
 
 recording_close :: proc(data: rawptr) -> net.Network_Error {return {}}
+
+recording_deadline :: proc(data: rawptr, deadline: time.Time) -> net.Network_Error {return {}}
 
 // The early traffic key of psk over client_hello, derived here from RFC 8446
 // section 7.1 and not through the client's code.
@@ -976,5 +978,40 @@ handshake_accepted_early_data_ends_with_end_of_early_data :: proc(t: ^testing.T)
 		expected_hash := transcript_snapshot(&expected_finished)
 		testing.expect(t, conn.have_client_finished_hash)
 		testing.expect(t, bytes.equal(conn.client_finished_hash[:32], expected_hash[:]))
+	}
+}
+
+// A verifying client without a server name would accept any valid chain:
+// path validation checks no name for an empty one. The Socket takes its host
+// name as given, so the engine refuses it before the ClientHello, as Go
+// refuses a Config with neither ServerName nor InsecureSkipVerify.
+@(test)
+handshake_without_server_name_requires_insecure_skip_verify :: proc(t: ^testing.T) {
+	for skip in ([]bool{false, true}) {
+		record: Recording_Transport
+		conn := new(Conn)
+		defer free(conn)
+		conn.phase = .Handshake_Pending
+		conn.upstream_client = true
+		conn.config = {offer = .Upstream, insecure_skip_verify = skip, no_system_roots = true}
+		conn.transport = {
+			data               = &record,
+			read               = recording_read,
+			write              = recording_write,
+			close              = recording_close,
+			set_read_deadline  = recording_deadline,
+			set_write_deadline = recording_deadline,
+		}
+		err := engine_handshake(conn)
+		testing.expect_value(t, conn.phase, Conn_Phase.Failed)
+		if skip {
+			// The handshake went on and failed on the closed transport.
+			testing.expectf(t, record.writes > 0, "%v", err)
+			testing.expect(t, err != Error(General_Error.Invalid_SNI_Hostname))
+		} else {
+			testing.expect_value(t, err, Error(General_Error.Invalid_SNI_Hostname))
+			testing.expect_value(t, record.writes, 0)
+			testing.expect_value(t, socket_handshake_error(err), Error(General_Error.Invalid_SNI_Hostname))
+		}
 	}
 }
