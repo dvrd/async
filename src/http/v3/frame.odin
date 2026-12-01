@@ -246,15 +246,32 @@ varint_decode :: proc(src: []u8) -> (value: u64, consumed: int, error: Error) {
 // SETTINGS payload: identifier and value are QUIC varints (RFC 9114 section
 // 7.2.4). HTTP/2 identifiers 0x2..0x5 are connection errors. Duplicates are
 // connection errors. Unknown identifiers are preserved, not applied.
+//
+// Unknown identifiers (grease among them) must be ignored, so their number is
+// no reason to fail: the first MAX_SETTINGS - KNOWN_SETTINGS of them are kept,
+// the rest are skipped, and the known identifiers always find room. What
+// bounds the work is the frame: a control stream admits a SETTINGS payload of
+// at most MAX_CONTROL_FRAME_PAYLOAD octets. Duplicates are detected among the
+// settings kept; RFC 9114 makes the check of any other one optional.
+
+KNOWN_SETTINGS :: 4
+
+setting_known :: proc(id: u64) -> bool {
+	switch id {
+	case SETTING_QPACK_MAX_TABLE_CAPACITY,
+	     SETTING_MAX_FIELD_SECTION_SIZE,
+	     SETTING_QPACK_BLOCKED_STREAMS,
+	     SETTING_ENABLE_CONNECT_PROTOCOL:
+		return true
+	}
+
+	return false
+}
 
 settings_scan :: proc(payload: []u8) -> (count: int, settings: [MAX_SETTINGS]Setting, error: Error, scope: Error_Scope) {
 	rest := payload
 
 	for len(rest) > 0 {
-		if count >= MAX_SETTINGS {
-			return 0, settings, connection_error(.H3_Excessive_Load)
-		}
-
 		id, id_n, id_error := varint_decode(rest)
 
 		if id_error == .Need_Input {
@@ -290,9 +307,16 @@ settings_scan :: proc(payload: []u8) -> (count: int, settings: [MAX_SETTINGS]Set
 			return 0, settings, validation, validation_scope
 		}
 
+		rest = rest[value_n:]
+
+		// A known identifier always fits: there are KNOWN_SETTINGS of them
+		// and a second instance of one is an error above.
+		if !setting_known(id) && count >= MAX_SETTINGS - KNOWN_SETTINGS {
+			continue
+		}
+
 		settings[count] = Setting{id, value}
 		count += 1
-		rest = rest[value_n:]
 	}
 
 	return count, settings, {}, .None

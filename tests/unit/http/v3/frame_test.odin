@@ -779,6 +779,40 @@ h3_control_stream_skips_unknown_frames_of_any_size :: proc(t: ^testing.T) {
 	testing.expect(t, error == Error_Code.H3_Missing_Settings)
 }
 
+// Unknown settings are ignored however many there are; known ones are still
+// kept and checked after them.
+@(test)
+h3_settings_ignore_any_number_of_unknown_identifiers :: proc(t: ^testing.T) {
+	payload: [1024]u8
+	at := 0
+
+	for i in 0 ..< 200 {
+		// Reserved grease identifiers 0x1f * N + 0x21.
+		n, _ := varint_encode(payload[at:], 0x1f * u64(i) + 0x21)
+		at += n
+		payload[at] = 0
+		at += 1
+	}
+
+	n, _ := varint_encode(payload[at:], SETTING_QPACK_BLOCKED_STREAMS)
+	at += n
+	payload[at] = 9
+	at += 1
+	dst: [MAX_SETTINGS]Setting
+	count, error, _ := settings_decode(payload[:at], dst[:])
+	testing.expect(t, error == nil && count == MAX_SETTINGS - KNOWN_SETTINGS + 1)
+	applied, applied_error, _ := settings_apply(dst[:count])
+	testing.expect(t, applied_error == nil && applied.qpack_blocked_streams == 9)
+
+	// A known identifier twice is still an error after many unknown ones.
+	n, _ = varint_encode(payload[at:], SETTING_QPACK_BLOCKED_STREAMS)
+	at += n
+	payload[at] = 9
+	at += 1
+	_, error, _ = settings_decode(payload[:at], dst[:])
+	testing.expect(t, error == Error_Code.H3_Settings_Error)
+}
+
 // MAX_PUSH_ID may raise the limit and repeat it, never lower it.
 @(test)
 h3_max_push_id_cannot_decrease :: proc(t: ^testing.T) {
