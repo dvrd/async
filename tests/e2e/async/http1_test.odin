@@ -731,6 +731,33 @@ h1_server_serves_an_h2c_upgrade_request_as_http_1_1 :: proc(t: ^testing.T) {
 	h1_end_runtime(t, r)
 }
 
+// Garbage ahead of a request line is answered 400 and closes that connection
+// alone: the listener goes on serving the next one.
+@(test)
+h1_server_survives_garbage_before_a_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r := h1_new_runtime()
+	site := new(H1_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !h1_site_start(t, site, r) {
+		return
+	}
+	testing.expect_value(
+		t,
+		h1_raw_round(t, site.port, "\x00\x00GET /a HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+		"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+	)
+	testing.expect_value(
+		t,
+		h1_raw_round(t, site.port, "GET /b HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+		"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n/b",
+	)
+	h1_site_stop(t, site)
+	testing.expect_value(t, site.accepted, 2)
+	h1_site_free(site)
+	h1_end_runtime(t, r)
+}
+
 // curl uploads a chunked body, then one behind Expect: 100-continue, which the
 // server releases with a 100 at its first body read.
 @(test)
