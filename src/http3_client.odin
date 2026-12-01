@@ -173,6 +173,7 @@ H3_Exchange :: struct {
 	_out:             []u8,
 	_out_n:           int,
 	_request_trailers: []http3.Field,
+	// The bytes of _request_trailers' names and values.
 	_trailer_names:   []u8,
 	_in:              []u8,
 	_in_at, _in_n:    int,
@@ -574,8 +575,10 @@ h3_exchange_write :: proc(x: ^H3_Exchange, data: []u8) -> (int, Error) {
 }
 
 // Ends the request body, with trailers (names lowercased, checked as HTTP
-// fields; nil for none). .Wrong_Phase when the body is shorter than the
-// declared content length; .Invalid_Config when a trailer is invalid.
+// fields; nil for none). Names and values are copied into the exchange, which
+// sends them later: the caller may free what it passed as soon as the call
+// returns. .Wrong_Phase when the body is shorter than the declared content
+// length; .Invalid_Config when a trailer is invalid.
 h3_exchange_finish :: proc(x: ^H3_Exchange, trailers: []http.Header = nil) -> Error {
 	if error := h3_exchange_check(x); error != nil {
 		return error
@@ -592,7 +595,7 @@ h3_exchange_finish :: proc(x: ^H3_Exchange, trailers: []http.Header = nil) -> Er
 	if len(trailers) > 0 {
 		bytes := 0
 		for header in trailers {
-			bytes += len(header.name)
+			bytes += len(header.name) + len(header.value)
 		}
 		fields, fields_error := make([]http3.Field, len(trailers), x._allocator)
 		names, names_error := make([]u8, bytes, x._allocator)
@@ -615,7 +618,9 @@ h3_exchange_finish :: proc(x: ^H3_Exchange, trailers: []http.Header = nil) -> Er
 				delete(names, x._allocator)
 				return General_Error.Invalid_Config
 			}
-			fields[i] = {name, header.value, false}
+			value_start := used
+			used += copy(names[used:], header.value)
+			fields[i] = {name, string(names[value_start:used]), false}
 		}
 		x._request_trailers, x._trailer_names = fields, names
 	}

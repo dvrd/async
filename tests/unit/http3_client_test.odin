@@ -326,3 +326,31 @@ h3_wait_reports_a_failed_wait :: proc(t: ^testing.T) {
 	testing.expect_value(t, yields, 0)
 	testing.expect(t, error != nil, "the wait's error is returned")
 }
+
+// h3_exchange_finish copies trailer values as well as names: the capsule reads
+// them on a later resume, after the caller may have reused what it passed.
+@(test)
+h3_exchange_finish_owns_its_trailer_values :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		x := new(H3_Exchange)
+		defer free(x)
+		x._self = x
+		x._task = &p.task
+		x._allocator = context.allocator
+		x._content_length = -1
+		value := make([]u8, 8)
+		copy(value, "checksum")
+		trailers := []http.Header{{"X-Digest", string(value)}}
+		testing.expect_value(t, h3_exchange_finish(x, trailers), nil)
+		copy(value, "XXXXXXXX")
+		delete(value)
+		fields := h3_upload_trailers(x)
+		if testing.expect_value(t, len(fields), 1) {
+			testing.expect_value(t, fields[0].name, "x-digest")
+			testing.expect_value(t, fields[0].value, "checksum")
+		}
+		delete(x._request_trailers, x._allocator)
+		delete(x._trailer_names, x._allocator)
+	})
+}
