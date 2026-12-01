@@ -1844,6 +1844,8 @@ H2C_Script_Mode :: enum {
 	// been silent for 100 ms, so a client past the limit would show in
 	// H2C_Script.max_open.
 	Limit_One,
+	// Closes the connection as soon as it accepted it: no SETTINGS.
+	Close_At_Once,
 }
 
 H2C_Script :: struct {
@@ -1898,8 +1900,12 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 		return
 	}
 	defer net.close(conn)
+	if p.mode == .Close_At_Once {
+		return
+	}
 	_ = net.set_option(conn, .Receive_Timeout, 10 * time.Second)
 	switch p.mode {
+	case .Close_At_Once:
 	case .Http1:
 		_, _ = net.send_tcp(conn, transmute([]u8)string("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"))
 	case .Limit_One:
@@ -2050,7 +2056,7 @@ h2c_script_answer :: proc(p: ^H2C_Script, conn: net.TCP_Socket, stream: u32) {
 			h2c_script_send(conn, 0, 0, stream, ok)
 			h2c_script_status(conn, stream, 200, true)
 		}
-	case .Continue_Then_Close, .No_Settings_Ack, .Http1, .Limit_One:
+	case .Continue_Then_Close, .No_Settings_Ack, .Http1, .Limit_One, .Close_At_Once:
 		h2c_script_status(conn, stream, 200, true)
 	}
 }
@@ -2455,5 +2461,55 @@ h2_client_shutdown_lets_an_open_exchange_finish :: proc(t: ^testing.T) {
 			testing.expectf(t, elapsed < 5 * time.Second, "the shutdown took %v", elapsed)
 		}
 		h2c_fetch_free(f)
+	}
+}
+
+// An extended CONNECT needs the server's SETTINGS_ENABLE_CONNECT_PROTOCOL
+// (RFC 8441 section 3): against a server that did not send it,
+// h2_tunnel_open is .Unsupported_Operation and no CONNECT goes out. A
+// connection that ends before the server's SETTINGS arrived, while
+// h2_tunnel_open is .Pending on them, does not leave the caller waiting: the
+// client fails at once and its task retires.
+@(test)
+h2_client_tunnel_open_without_the_server_setting :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	{
+		r: async.Runtime
+		h2e_runtime(&r)
+		app: H2E_App
+		h2e_app_start(&app, &r, {})
+		s: H2C_Lone
+		s.local.echoed = make([dynamic]u8, runtime.heap_allocator())
+		client := new(H2C, runtime.heap_allocator())
+		h2c_run(t, &r, client, app.port, {}, h2c_lone_step, &s, 10 * time.Second)
+		h2e_app_stop(t, &app)
+		end_runtime(t, &r)
+		testing.expectf(t, s.local.done && s.local.open_err == .Unsupported_Operation, "tunnel: %v", s.local.open_err)
+		testing.expect_value(t, int(app.handled), 0)
+		delete(s.local.echoed)
+		free(client, runtime.heap_allocator())
+	}
+	{
+		r: async.Runtime
+		h2c_runtime(&r)
+		listener, port := loopback_listener()
+		peer := H2C_Script{mode = .Close_At_Once, listener = listener}
+		peer.worker = thread.create_and_start_with_poly_data(&peer, h2c_script_serve)
+		s: H2C_Lone
+		s.local.echoed = make([dynamic]u8, runtime.heap_allocator())
+		client := new(H2C, runtime.heap_allocator())
+		start := time.tick_now()
+		h2c_run(t, &r, client, port, {}, h2c_lone_step, &s, 10 * time.Second)
+		elapsed := time.tick_since(start)
+		thread.join(peer.worker)
+		thread.destroy(peer.worker)
+		net.close(listener)
+		end_runtime(t, &r)
+		testing.expectf(t, !s.local.opened, "the tunnel opened")
+		testing.expectf(t, client.final.failure != nil, "the client retired without a failure")
+		testing.expectf(t, elapsed < 5 * time.Second, "the client retired after %v", elapsed)
+		delete(s.local.echoed)
+		free(client, runtime.heap_allocator())
 	}
 }
