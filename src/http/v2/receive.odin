@@ -296,8 +296,24 @@ connection_read_advance :: proc(c: ^Connection, handle: Stream_Handle, octets: i
 		return {}
 	}
 	receive_buffer_advance(s, &runtime._receive_buffer, octets)
+	receive_buffer_settle(s, runtime)
 	receive_credit_read(s, runtime, i64(octets))
 	return {}
+}
+
+// Frees the chunk an emptied buffer keeps for the next frame once the peer
+// can send no more on the stream.
+@(private)
+receive_buffer_settle :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) {
+	buffer := &runtime._receive_buffer
+	if buffer._bytes > 0 || buffer._allocated == 0 {
+		return
+	}
+	if info, found := stream_map_get(&s._streams, runtime._handle);
+	   found && info.state != .Half_Closed_Remote && info.state != .Closed {
+		return
+	}
+	receive_buffer_clear(s, buffer)
 }
 
 // Copies up to len(buffer) unread octets of the stream into buffer, returns
@@ -323,6 +339,7 @@ connection_read :: proc(c: ^Connection, handle: Stream_Handle, buffer: []u8) -> 
 		read += n
 	}
 	if read > 0 {
+		receive_buffer_settle(s, runtime)
 		receive_credit_read(s, runtime, i64(read))
 	}
 	return read, {}

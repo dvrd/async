@@ -3502,8 +3502,9 @@ h2_receive_data_credit :: proc(t: ^testing.T) {
 	testing.expect_value(t, test_receive_credit_total(&connection, &capture, .Server, 1), u64(7))
 	// Below half a window the credit is held, not yet written.
 	testing.expect_value(t, test_receive_window_total(&capture, .Server, 0), u64(0))
+	// The emptied buffer keeps its one chunk for the stream's next frame.
 	receive, _ = connection_stream_receive(&connection, capture.data_stream)
-	testing.expect(t, receive.unread == 0 && receive.allocated == 0)
+	testing.expect(t, receive.unread == 0 && receive.allocated == size_of(Receive_Chunk) + RECEIVE_CHUNK_MIN)
 	ending: Test_Receive_Wire
 	test_receive_frame(&ending, 0, 1, 1, nil)
 	result = test_receive_drive(t, &connection, &capture, ending.bytes[:ending.n])
