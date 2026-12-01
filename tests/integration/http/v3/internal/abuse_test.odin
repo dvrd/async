@@ -1520,3 +1520,131 @@ h3_client_reports_a_clean_close_before_the_response :: proc(t: ^testing.T) {
 		testing.expectf(t, r.error == want, "%v close: %v %q, want %v", code, r.error, string(r.reason[:r.reason_len]), want)
 	}
 }
+
+// Writes the head of POST /upload with Content-Length 5 on stream id and
+// leaves the stream open: the body is still to come.
+@(private = "file")
+abuse_post_head :: proc(c: ^Client, id: u64) -> bool {
+	block := [?]u8 {
+		0x00, 0x00, // Required Insert Count 0, Base 0
+		0xd4, // :method POST
+		0xd7, // :scheme https
+		0x51, 7, '/', 'u', 'p', 'l', 'o', 'a', 'd', // :path
+		0x50, 1, 'a', // :authority
+		0x54, 1, '5', // content-length
+	}
+	frame: [2 + len(block)]u8
+	frame[0] = 0x01
+	frame[1] = u8(len(block))
+	copy(frame[2:], block[:])
+	n, e := quic.write(&c.transport, id, frame[:], false)
+	return e == .None && n == len(frame)
+}
+
+// A client that resets only its sending side of a request stream (RESET_STREAM
+// without STOP_SENDING) while the body is still to come cancels that request
+// alone: the server answers RESET_STREAM H3_REQUEST_CANCELLED on the response
+// side (RFC 9114 section 4.1.1), never calls the handler, gives the slot back
+// and serves the next request on the same connection. A reset is a glitch:
+// enough of them close the connection.
+@(test)
+h3_reset_without_stop_sending_cancels_only_its_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = abuse_handler,
+		on_request_user      = server,
+		on_request_release   = abuse_release,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	c := abuse_connect(t, server, pool, port, roots)
+	sync.atomic_store(&server.calls, 0)
+	sync.atomic_store(&server.releases, 0)
+	scratch: [256]u8
+
+	// Step both ends until done says so, or two seconds pass.
+	settle :: proc(c: ^Client, server: ^Abuse_Server, done: proc(c: ^Client, server: ^Abuse_Server, id: u64) -> bool, id: u64) -> bool {
+		start := time.now()
+		for time.since(start) < 2 * time.Second {
+			abuse_drive(c, false)
+			listener_step(&server.listener)
+			if done(c, server, id) {
+				return true
+			}
+			thread.yield()
+		}
+		return false
+	}
+	head_arrived :: proc(c: ^Client, server: ^Abuse_Server, id: u64) -> bool {
+		held, _ := abuse_slot_held(&server.listener, id)
+		return held
+	}
+	reset_arrived :: proc(c: ^Client, server: ^Abuse_Server, id: u64) -> bool {
+		_, reset := quic.receive_reset_error(&c.transport, id)
+		return reset
+	}
+
+	testing.expect(t, abuse_post_head(c, 4))
+	testing.expect(t, settle(c, server, head_arrived, 4), "the request head never took a slot")
+	testing.expect_value(t, quic.reset_stream_with_error(&c.transport, 4, u64(Error_Code.H3_Request_Cancelled)), quic.Connection_Error.None)
+	testing.expect(t, settle(c, server, reset_arrived, 4), "no RESET_STREAM answered the reset")
+	code, _ := quic.receive_reset_error(&c.transport, 4)
+	testing.expect_value(t, code, u64(Error_Code.H3_Request_Cancelled))
+	_, _, _ = quic.read(&c.transport, 4, scratch[:])
+	held, alive := abuse_slot_held(&server.listener, 4)
+	testing.expect(t, !held && alive, "the cancelled request kept its slot, or the connection ended")
+	testing.expect_value(t, sync.atomic_load(&server.calls), 0)
+	testing.expect_value(t, sync.atomic_load(&server.releases), 0)
+
+	// The next request on the connection is served.
+	answered :: proc(c: ^Client, server: ^Abuse_Server, id: u64) -> bool {
+		scratch: [256]u8
+		_, fin, _ := quic.read(&c.transport, id, scratch[:])
+		return fin
+	}
+	testing.expect(t, abuse_get(c, 8, "/"))
+	testing.expect(t, settle(c, server, answered, 8), "the next request was not answered")
+	testing.expect_value(t, sync.atomic_load(&server.calls), 1)
+	_, reset := quic.receive_reset_error(&c.transport, 8)
+	testing.expect(t, !reset, "the next request was reset")
+
+	// Each reset spends the glitch budget: past its burst the connection
+	// closes.
+	next: u64 = 12
+	start := time.now()
+	for time.since(start) < 20 * time.Second && abuse_held(&server.listener) > 0 {
+		if abuse_post_head(c, next) {
+			id := next
+			next += 4
+			for spin := 0; spin < 50; spin += 1 {
+				if held, _ := abuse_slot_held(&server.listener, id); held {
+					break
+				}
+				abuse_drive(c, false)
+				listener_step(&server.listener)
+			}
+			_ = quic.reset_stream_with_error(&c.transport, id, u64(Error_Code.H3_Request_Cancelled))
+		}
+		abuse_drive(c, false)
+		listener_step(&server.listener)
+		for id: u64 = 12; id < next; id += 4 {
+			_, _, _ = quic.read(&c.transport, id, scratch[:])
+		}
+	}
+	testing.expectf(t, abuse_held(&server.listener) == 0, "the connection survived %d resets", (next - 12) / 4)
+	testing.expect_value(t, sync.atomic_load(&server.calls), 1)
+	testing.expect_value(t, sync.atomic_load(&server.releases), 1)
+}
