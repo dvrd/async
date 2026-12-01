@@ -340,8 +340,15 @@ peer_delay :: proc(stop: ^bool, ms: int) -> bool {
 
 	return !intrinsics.atomic_load(stop)
 }
+// The longest a DNS peer serves: past the run timeout of a fixture, so that a
+// slow fixture (a sanitizer build) still gets its answer. dns_stop ends it
+// sooner, once the cell is over.
+DNS_SERVE_MAX :: 60 * time.Second
+
 dns_serve :: proc(p: ^DNS_Peer) {
-	for _ in 0 ..< 8 {
+	start := time.tick_now()
+
+	for time.tick_since(start) < DNS_SERVE_MAX {
 		if intrinsics.atomic_load(&p.stop) {
 			return
 		}
