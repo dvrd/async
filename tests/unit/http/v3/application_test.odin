@@ -2136,6 +2136,85 @@ w4_release_without_on_request :: proc(t: ^testing.T) {
 }
 
 
+// A request whose content is shorter or longer than its Content-Length is
+// malformed (RFC 9114 section 4.1.2): its stream fails with H3_MESSAGE_ERROR,
+// it is never dispatched, and the connection lives on. The same length
+// repeated in two fields is one length, and the request is served.
+@(test)
+h3_request_body_must_match_its_content_length :: proc(t: ^testing.T) {
+	Case :: struct {
+		lengths: []string,
+		body:    string,
+		valid:   bool,
+	}
+
+	for sample in ([]Case {
+			{{"5"}, "abcd", false},
+			{{"5"}, "abcdef", false},
+			{{"5"}, "", false},
+			{{"0"}, "a", false},
+			{{"5", "6"}, "abcde", false},
+			{{"5"}, "abcde", true},
+			{{"5", "5"}, "abcde", true},
+		}) {
+		s := new(Live)
+		assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+		peer: Qpack_Transport
+		peer_enc: Encoder
+		peer_dec: Decoder
+		assert(qpack_transport_init(&peer, &peer_enc, &peer_dec, {}) == nil)
+		fields := [6]Field {
+			0 = {":method", "POST", false},
+			1 = {":scheme", "https", false},
+			2 = {":authority", "example.org", false},
+			3 = {":path", "/upload", false},
+		}
+		count := 4
+
+		for length in sample.lengths {
+			fields[count] = {"content-length", length, false}
+			count += 1
+		}
+
+		block: [256]u8
+		n, encoded, _ := headers_encode(&peer_enc, 0, block[:], fields[:count], .Request)
+		assert(encoded == nil)
+		slot := live_in_stream(s, 0)
+		assert(live_slot_buffer(s, slot))
+		at, framed := frame_encode(slot.buf, FRAME_HEADERS, block[:n])
+		assert(framed == nil)
+
+		// The body in two DATA frames, so a longer body passes its length
+		// within the second.
+		half := len(sample.body) / 2
+
+		for part in ([2]string{sample.body[:half], sample.body[half:]}) {
+			if len(part) > 0 {
+				written, data_error := frame_encode(slot.buf[at:], FRAME_DATA, transmute([]u8)part)
+				assert(data_error == nil)
+				at += written
+			}
+		}
+
+		slot.contig = at
+		slot.fin = true
+		live_request_frames(s, slot)
+		testing.expectf(t, !s.dead, "%v %q: closed for %q", sample.lengths, sample.body, s.reason)
+		testing.expectf(t, slot.dispatched == sample.valid, "%v %q: dispatched %v", sample.lengths, sample.body, slot.dispatched)
+		testing.expectf(t, slot.discard == !sample.valid, "%v %q: discarded %v", sample.lengths, sample.body, slot.discard)
+
+		if sample.valid {
+			testing.expect_value(t, string(slot.request.body), sample.body)
+		}
+
+		live_release(s, slot)
+		live_slot_free(s, slot)
+		qpack_transport_destroy(&peer)
+		qpack_transport_destroy(&s.qpack)
+		free(s)
+	}
+}
+
 // A request stream that ends inside a frame is H3_FRAME_ERROR (RFC 9114
 // section 7.1), not an internal error.
 @(test)

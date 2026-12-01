@@ -688,6 +688,52 @@ h3_response_trailers_with_and_without_data_preserve_final_headers :: proc(t: ^te
 	}
 }
 
+// A response whose content is longer or shorter than its Content-Length is
+// malformed (RFC 9114 section 4.1.2): the exchange fails with a protocol
+// error, and the connection lives on for the next one.
+@(test)
+h3_client_response_body_must_match_its_content_length :: proc(t: ^testing.T) {
+	for body in ([]string{"abcdef", "abcd", "ab", "", "abc"}) {
+		client := new(Client)
+		assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
+		stream := &client.streams[0]
+		stream.used = true
+		stream.fin = true
+		stream.n = trailer_test_frame(
+			client,
+			stream.buf[:],
+			[]Field{{":status", "200", false}, {"content-length", "3", false}},
+			.Response,
+		)
+
+		// Two DATA frames, so a longer body passes its length within the
+		// second.
+		half := len(body) / 2
+
+		for part in ([2]string{body[:half], body[half:]}) {
+			if len(part) > 0 {
+				n, e := frame_encode(stream.buf[stream.n:], FRAME_DATA, transmute([]u8)part)
+				assert(e == nil)
+				stream.n += n
+			}
+		}
+
+		client_parse_response(client, stream)
+		reason := string(client.reason_buf[:client.reason_len])
+		testing.expectf(t, !client.dead && client.response_ready, "%q: dead %v (%q)", body, client.dead, reason)
+
+		if len(body) == 3 {
+			testing.expectf(t, client.err == .None, "%q: %v %q", body, client.err, reason)
+			testing.expect_value(t, string(client.body[:client.body_len]), body)
+		} else {
+			testing.expectf(t, client.err == .Protocol, "%q: %v %q", body, client.err, reason)
+		}
+
+		qpack_transport_destroy(&client.qpack)
+		free(client)
+	}
+}
+
 @(test)
 h3_trailers_forbid_redefining_processed_message_fields :: proc(t: ^testing.T) {
 	for name in ([]string{":status", "content-length", "host", "authorization", "content-encoding", "set-cookie"}) {
