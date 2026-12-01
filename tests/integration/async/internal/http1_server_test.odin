@@ -1529,3 +1529,117 @@ h1_server_stats_while_serving :: proc(t: ^testing.T) {
 	testing.expect_value(t, join(r), nil)
 	testing.expect_value(t, destroy(r), nil)
 }
+
+// A malformed chunk or trailer section leaves the body's end unknown, so the
+// bytes after it are never read as a request (RFC 9112 section 7.1): the
+// request pipelined behind it is not served, whether the handler reads the
+// body (400 and close) or answers without reading it (the drain fails and
+// the connection closes after the response).
+@(test)
+h1_server_serves_nothing_after_a_bad_chunk_or_trailer :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	Case :: struct {
+		request:  string,
+		read:     bool,
+		response: string,
+	}
+	NEXT :: "GET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n"
+	for test in ([]Case {
+			{"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n" + NEXT, true, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"},
+			{"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nNo colon\r\n\r\n" + NEXT, true, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"},
+			{"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n" + NEXT, false, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"},
+			{"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nNo colon\r\n\r\n" + NEXT, false, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"},
+		}) {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.status, f.length, f.body, f.read_body = 200, -2, "ok", test.read
+		@(static) current: string
+		@(static) expected: string
+		current, expected = test.request, test.response
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			send_all(client, current)
+			buffer: [512]u8
+			testing.expect_value(t, read_to_end(client, buffer[:]), expected)
+		})
+		testing.expectf(t, f.requests == 1, "%q (read %v): %d requests served", test.request, test.read, f.requests)
+		testing.expect_value(t, f.paths[0], "/")
+	}
+}
+
+// RFC 9112 section 9.6: after a request with "Connection: close" the server
+// MUST NOT process further requests on the connection; the same holds past
+// max_requests, whose last response says "Connection: close".
+@(test)
+h1_server_serves_nothing_after_a_close_decision :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "ok"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n")
+		buffer: [512]u8
+		testing.expect_value(t, read_to_end(client, buffer[:]), "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+	})
+	testing.expect_value(t, f.requests, 1)
+	testing.expect_value(t, f.paths[0], "/a")
+
+	g := new(Fixture, runtime.heap_allocator())
+	defer free(g, runtime.heap_allocator())
+	g.status, g.length, g.body = 200, -2, "ok"
+	g.config = {max_requests = 2}
+	with_server(t, g, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\nGET /c HTTP/1.1\r\nHost: a\r\n\r\n")
+		buffer: [512]u8
+		testing.expect_value(
+			t,
+			read_to_end(client, buffer[:]),
+			"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok" +
+			"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+		)
+	})
+	testing.expect_value(t, g.requests, 2)
+	testing.expect_value(t, g.paths[1], "/b")
+}
+
+// A response that finishes after h1_server_shutdown says "Connection: close"
+// (RFC 9112 section 9.6: the server SHOULD send close in its final response).
+@(test)
+h1_server_response_under_shutdown_says_close :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body, f.hold = 200, -2, "ok", true
+	@(static) fixture: ^Fixture
+	fixture = f
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /held HTTP/1.1\r\nHost: a\r\n\r\n")
+		for !sync.atomic_load(&fixture.holding) {
+			time.sleep(time.Millisecond)
+		}
+		h1_server_shutdown(&fixture.conn, deadline_after(fixture.r, 10 * time.Second))
+		sync.atomic_store(&fixture.hold, false)
+		testing.expect(t, wake(fixture.r, &fixture.task))
+		buffer: [256]u8
+		testing.expect_value(t, read_to_end(client, buffer[:]), "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+	})
+	testing.expect_value(t, f.requests, 1)
+}
+
+// A connection that never sends a request closes at max_connection_duration
+// although idle_timeout is far off, with no response.
+@(test)
+h1_server_unused_connection_ends_at_max_connection_duration :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.config = {idle_timeout = 20 * time.Second, max_connection_duration = 150 * time.Millisecond}
+	@(static) elapsed: time.Duration
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		start := time.tick_now()
+		buffer: [64]u8
+		testing.expect_value(t, read_to_end(client, buffer[:]), "")
+		elapsed = time.tick_since(start)
+	})
+	testing.expectf(t, elapsed >= 100 * time.Millisecond && elapsed < 3 * time.Second, "closed after %v", elapsed)
+	testing.expect_value(t, f.requests, 0)
+}
