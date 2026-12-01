@@ -895,9 +895,13 @@ client_close :: proc(c: ^Client) {
 	extended_client_detach(c)
 
 	// A connection given up while it is alive says so, so that the server
-	// releases it and its handlers now and not at its idle timeout.
+	// releases it and its handlers now and not at its idle timeout. One that
+	// already closed with an error (client_fail_code) sends the close the
+	// socket held back, if it did.
 	if c.adopted && !c.dead && c.have_socket {
 		client_close_application(c, .H3_No_Error)
+		_ = udp_flush(c.socket, &c.pending_output)
+	} else if c.adopted && c.have_socket && c.transport.close_sent && !c.transport.idle_expired {
 		_ = udp_flush(c.socket, &c.pending_output)
 	}
 
@@ -942,6 +946,32 @@ client_fail :: proc(c: ^Client, err: Client_Error, reason: string) -> bool {
 	c.dead = true
 
 	return false
+}
+
+// Ends the lane for a connection error the client found in the peer's input
+// (RFC 9114 section 8): an established connection is closed with code
+// (H3_GENERAL_PROTOCOL_ERROR when code is None), so the server learns why
+// and releases the connection now, as the server's live_die tells a client.
+// The transport refuses a connection that already failed, closed or drains,
+// and one whose idle period ran out is never answered: nothing is sent then.
+client_fail_code :: proc(c: ^Client, err: Client_Error, reason: string, code: Error_Code) -> bool {
+	if c.adopted && !c.dead && c.have_socket && !c.transport.idle_expired {
+		// A datagram the socket held goes first: the close takes its place.
+		_ = udp_flush(c.socket, &c.pending_output)
+		client_close_application(c, code if code != .None else .H3_General_Protocol_Error)
+	}
+
+	return client_fail(c, err, reason)
+}
+
+// The code that closes a connection for error (error_code), or fallback when
+// the error carries none.
+error_code_or :: proc(error: Error, scope: Error_Scope, fallback: Error_Code) -> Error_Code {
+	if code := error_code(error, scope); code != .None {
+		return code
+	}
+
+	return fallback
 }
 
 // The request still holds response bytes the application has not taken: in
@@ -2845,7 +2875,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 			s.connect_backpressure = blocked
 
 			if !ok {
-				return true, client_fail(c, .Protocol, "tunnel frame")
+				return true, client_fail_code(c, .Protocol, "tunnel frame", .H3_Frame_Error)
 			}
 
 			// A stream that ends cleanly inside a frame, or inside a frame
@@ -2853,7 +2883,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 			// H3_FRAME_ERROR (RFC 9114 section 7.1).
 			if s.fin && (s.parsed == s.n || !blocked) {
 				if t.stream.frame_remaining != 0 || s.parsed != s.n {
-					return true, client_fail(c, .Protocol, "truncated frame")
+					return true, client_fail_code(c, .Protocol, "truncated frame", .H3_Frame_Error)
 				}
 
 				t.stream.remote_fin = true
@@ -2866,7 +2896,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 
 		if e == .Need_Input {
 			if s.fin {
-				return true, client_fail(c, .Protocol, "truncated frame")
+				return true, client_fail_code(c, .Protocol, "truncated frame", .H3_Frame_Error)
 			}
 
 			return true, true
@@ -2878,7 +2908,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 		// whatever scope the decoder stamps on its limits.
 		if e != nil {
 			if e_scope == .Connection && e != .Limit_Exceeded && e != .Destination_Undersized {
-				return true, client_fail(c, .Protocol, "tunnel frame")
+				return true, client_fail_code(c, .Protocol, "tunnel frame", error_code_or(e, e_scope, .H3_Frame_Error))
 			}
 
 			t.stream.failed = true
@@ -2893,7 +2923,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 
 		if e, e_scope = stream_frame(&trial, .Server, frame.type); e != nil {
 			if e_scope == .Connection {
-				return true, client_fail(c, .Protocol, "tunnel sequence")
+				return true, client_fail_code(c, .Protocol, "tunnel sequence", error_code_or(e, e_scope, .H3_Frame_Unexpected))
 			}
 
 			t.stream.failed = true
@@ -2904,8 +2934,10 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 			return true, true
 		}
 
+		// This client never sends MAX_PUSH_ID, so every push ID is above the
+		// limit (RFC 9114 section 7.2.5).
 		if frame.type == FRAME_PUSH_PROMISE {
-			return true, client_fail(c, .Protocol, "push promise")
+			return true, client_fail_code(c, .Protocol, "push promise", .H3_Id_Error)
 		}
 
 		switch frame.type {
@@ -2951,7 +2983,12 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 
 			if he != nil {
 				if he_scope == .Connection && he != .Limit_Exceeded && he != .Destination_Undersized {
-					return true, client_fail(c, .Protocol, "tunnel compression")
+					return true, client_fail_code(
+						c,
+						.Protocol,
+						"tunnel compression",
+						error_code_or(he, he_scope, .Qpack_Decompression_Failed),
+					)
 				}
 
 				t.stream.failed = true
@@ -3011,7 +3048,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 
 	if s.fin {
 		if t.stream.frame_remaining != 0 {
-			return true, client_fail(c, .Protocol, "truncated frame")
+			return true, client_fail_code(c, .Protocol, "truncated frame", .H3_Frame_Error)
 		}
 
 		t.stream.remote_fin = true

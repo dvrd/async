@@ -1023,7 +1023,7 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 		}
 
 		if he != nil {
-			client_fail(c, .Protocol, "frame header")
+			client_fail_code(c, .Protocol, "frame header", error_code_or(he, .Connection, .H3_Frame_Error))
 			return
 		}
 
@@ -1044,7 +1044,7 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 					return
 				}
 
-				client_fail(c, .Protocol, "response sequence")
+				client_fail_code(c, .Protocol, "response sequence", error_code_or(e, e_scope, .H3_Frame_Unexpected))
 				return
 			}
 
@@ -1090,7 +1090,7 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 		}
 
 		if decoded != nil {
-			client_fail(c, .Protocol, "http frame")
+			client_fail_code(c, .Protocol, "http frame", error_code_or(decoded, .Connection, .H3_Frame_Error))
 			return
 		}
 
@@ -1102,14 +1102,14 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 				return
 			}
 
-			client_fail(c, .Protocol, "response sequence")
+			client_fail_code(c, .Protocol, "response sequence", error_code_or(sequence, sequence_scope, .H3_Frame_Unexpected))
 			return
 		}
 
 		// This client never sends MAX_PUSH_ID, so every push ID is above the
 		// limit: a promise is a connection error (RFC 9114 section 7.2.5).
 		if frame.type == FRAME_PUSH_PROMISE {
-			client_fail(c, .Protocol, "push promise")
+			client_fail_code(c, .Protocol, "push promise", .H3_Id_Error)
 			return
 		}
 
@@ -1160,7 +1160,12 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 					// changed no shared state: only this exchange fails.
 					client_message_error(c, stream, "response header limit")
 				} else {
-					client_fail(c, .Protocol, "response compression")
+					client_fail_code(
+						c,
+						.Protocol,
+						"response compression",
+						error_code_or(header_error, header_error_scope, .Qpack_Decompression_Failed),
+					)
 				}
 
 				return
@@ -1226,7 +1231,7 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 	// A stream that ends cleanly inside a frame carries a truncated frame: a
 	// connection error of type H3_FRAME_ERROR (RFC 9114 section 7.1).
 	if stream.frame_active || stream.parsed != stream.n {
-		client_fail(c, .Protocol, "truncated frame")
+		client_fail_code(c, .Protocol, "truncated frame", .H3_Frame_Error)
 		return
 	}
 

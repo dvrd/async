@@ -1309,3 +1309,21 @@ h3_client_tunnel_ignores_content_length_in_a_2xx_connect_response :: proc(t: ^te
 		)
 	}
 }
+
+// A lane that already failed sends nothing more when a protocol error is
+// found: client_fail_code tells the server only on a live, adopted lane.
+@(test)
+h3_client_fail_code_sends_nothing_on_a_dead_or_unadopted_lane :: proc(t: ^testing.T) {
+	for dead in ([]bool{true, false}) {
+		c := new(Client)
+		defer free(c)
+		c.dead = dead
+		c.err = .Network if dead else .None
+		testing.expect(t, !client_fail_code(c, .Protocol, "settings", .H3_Settings_Error))
+		testing.expect(t, c.dead && !c.transport.close_sent && c.pending_output.n == 0)
+		testing.expect_value(t, c.err, Client_Error.Network if dead else Client_Error.Protocol)
+	}
+	testing.expect_value(t, error_code_or(Error_Code.H3_Id_Error, .Connection, .H3_Frame_Error), Error_Code.H3_Id_Error)
+	testing.expect_value(t, error_code_or(HTTP3_Error.Limit_Exceeded, .Connection, .H3_Frame_Error), Error_Code.H3_Excessive_Load)
+	testing.expect_value(t, error_code_or(HTTP3_Error.Invalid_Input, .None, .H3_Frame_Error), Error_Code.H3_Frame_Error)
+}

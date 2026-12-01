@@ -1969,7 +1969,7 @@ client_application_receive :: proc(c: ^Client) -> bool {
 		after = id
 
 		if id & 3 == 1 {
-			return client_fail(c, .Protocol, "server bidirectional stream")
+			return client_fail_code(c, .Protocol, "server bidirectional stream", .H3_Stream_Creation_Error)
 		}
 
 		if id & 3 == 0 && id != c.want_id && client_connect_find(c, id) == nil {
@@ -2058,7 +2058,7 @@ client_application_receive :: proc(c: ^Client) -> bool {
 				continue
 			}
 
-			return client_fail(c, .Protocol, "critical stream reset")
+			return client_fail_code(c, .Protocol, "critical stream reset", .H3_Closed_Critical_Stream)
 		}
 
 		for {
@@ -2124,8 +2124,8 @@ client_application_receive :: proc(c: ^Client) -> bool {
 		}
 	}
 
-	if _, e, _ := qpack_feed_encoder(&c.qpack, &c.dec, &c.decoder_out, nil); e != nil {
-		return client_fail(c, .Protocol, "encoder feedback")
+	if _, e, e_scope := qpack_feed_encoder(&c.qpack, &c.dec, &c.decoder_out, nil); e != nil {
+		return client_fail_code(c, .Protocol, "encoder feedback", error_code_or(e, e_scope, .Qpack_Encoder_Stream_Error))
 	}
 
 	for &stream in c.streams {
@@ -2532,15 +2532,15 @@ client_application_uni :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 		}
 
 		if e != nil {
-			return client_fail(c, .Protocol, "uni preface")
+			return client_fail_code(c, .Protocol, "uni preface", error_code_or(e, .Connection, .H3_Frame_Error))
 		}
 
 		if e, _ = uni_accept(&c.ends, class); e != nil {
-			return client_fail(c, .Protocol, "duplicate critical stream")
+			return client_fail_code(c, .Protocol, "duplicate critical stream", error_code_or(e, .Connection, .H3_Stream_Creation_Error))
 		}
 
 		if class == .Push {
-			return client_fail(c, .Protocol, "push without grant")
+			return client_fail_code(c, .Protocol, "push without grant", .H3_Id_Error)
 		}
 
 		s.class = class
@@ -2559,26 +2559,26 @@ client_application_uni :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 	}
 
 	if s.fin {
-		return client_fail(c, .Protocol, "critical stream closed")
+		return client_fail_code(c, .Protocol, "critical stream closed", .H3_Closed_Critical_Stream)
 	}
 
 	if s.class == .Encoder {
-		n, e, _ := qpack_feed_encoder(&c.qpack, &c.dec, &c.decoder_out, s.buf[s.parsed:s.n])
+		n, e, e_scope := qpack_feed_encoder(&c.qpack, &c.dec, &c.decoder_out, s.buf[s.parsed:s.n])
 		s.parsed += n
 
 		if e != nil {
-			return client_fail(c, .Protocol, "encoder stream")
+			return client_fail_code(c, .Protocol, "encoder stream", error_code_or(e, e_scope, .Qpack_Encoder_Stream_Error))
 		}
 
 		return true
 	}
 
 	if s.class == .Decoder {
-		n, e, _ := qpack_feed_decoder(&c.qpack, &c.enc, s.buf[s.parsed:s.n])
+		n, e, e_scope := qpack_feed_decoder(&c.qpack, &c.enc, s.buf[s.parsed:s.n])
 		s.parsed += n
 
 		if e != nil {
-			return client_fail(c, .Protocol, "decoder stream")
+			return client_fail_code(c, .Protocol, "decoder stream", error_code_or(e, e_scope, .Qpack_Decoder_Stream_Error))
 		}
 
 		return true
@@ -2611,16 +2611,16 @@ client_application_uni :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 
 		if f.type == FRAME_SETTINGS {
 			settings: [64]Setting
-			count, settings_error, _ := settings_decode(f.payload, settings[:])
+			count, settings_error, settings_scope := settings_decode(f.payload, settings[:])
 
 			if settings_error != nil {
-				return client_fail(c, .Protocol, "settings")
+				return client_fail_code(c, .Protocol, "settings", error_code_or(settings_error, settings_scope, .H3_Settings_Error))
 			}
 
-			peer, apply_error, _ := settings_apply(settings[:count])
+			peer, apply_error, apply_scope := settings_apply(settings[:count])
 
 			if apply_error != nil {
-				return client_fail(c, .Protocol, "settings values")
+				return client_fail_code(c, .Protocol, "settings values", error_code_or(apply_error, apply_scope, .H3_Settings_Error))
 			}
 
 			if !early_client_peer_settings(c, peer) {
@@ -2630,7 +2630,7 @@ client_application_uni :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 			c.connect_allowed = peer.enable_connect_protocol
 
 			if e, e_scope = qpack_peer_settings(&c.qpack, &c.enc, &c.encoder_out, peer); e != nil {
-				return client_fail(c, .Protocol, "qpack settings")
+				return client_fail_code(c, .Protocol, "qpack settings", error_code_or(e, e_scope, .H3_Settings_Error))
 			}
 		}
 	}
@@ -3184,9 +3184,7 @@ client_control_failure :: proc(c: ^Client, error: Error, scope: Error_Scope) -> 
 		code = .H3_Frame_Error
 	}
 
-	client_close_application(c, code)
-
-	return client_fail(c, .Protocol, "control error")
+	return client_fail_code(c, .Protocol, "control error", code)
 }
 server_control_failure :: proc(s: ^Live, error: Error, scope: Error_Scope) -> bool {
 	code := error_code(error, scope)
