@@ -656,6 +656,8 @@ note_persistent :: proc(m: ^Recovery, lost: []Recovery_Packet) {
 		if order[i].sent_at - order[start].sent_at > duration {
 			m.congestion_window = minimum_window(m.max_datagram_size)
 			m.in_recovery = false
+			// RFC 9002 section 5.2: min_rtt restarts from the newest sample.
+			m.min_rtt = m.latest_rtt
 			return
 		}
 	}

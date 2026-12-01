@@ -656,3 +656,27 @@ persistent_congestion_ignores_packets_that_are_not_ack_eliciting :: proc(t: ^tes
 	note_persistent(m, lost)
 	testing.expect_value(t, m.congestion_window, 2400)
 }
+
+// RFC 9002 section 5.2: "Endpoints SHOULD set the min_rtt to the newest RTT
+// sample after persistent congestion is established."
+@(test)
+min_rtt_restarts_from_the_newest_sample_after_persistent_congestion :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	persistent_boot(t, &h)
+	h.m.min_rtt = 15
+	only := [][2]u64{{7, 7}}
+	_, err := recovery_acknowledge_ranges(&h.m, 1420, .Application, only, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, h.m.congestion_window, 2400 + 1200)
+	testing.expect_value(t, h.m.latest_rtt, i64(20))
+	testing.expect_value(t, h.m.min_rtt, i64(20))
+
+	// Without persistent congestion min_rtt keeps its lowest sample.
+	kept: Unit_Hold
+	persistent_boot(t, &kept)
+	kept.m.min_rtt = 15
+	split := [][2]u64{{7, 7}, {3, 3}}
+	_, err = recovery_acknowledge_ranges(&kept.m, 1420, .Application, split, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, kept.m.min_rtt, i64(15))
+}
