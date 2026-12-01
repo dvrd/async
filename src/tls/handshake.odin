@@ -239,6 +239,12 @@ engine_handshake_server_flight_verify :: proc(conn: ^Conn, flight: []u8) -> Erro
 		return handshake_fail(conn, extension_error)
 	}
 
+	// RFC 8446 section 4.2.10: a server accepts early data only with the
+	// first PSK, whose key protects it.
+	if early_accepted && !conn.psk_selected {
+		return handshake_fail(conn, .Unsolicited_Extension)
+	}
+
 	transcript_update(&transcript, encrypted_extensions)
 	if at < len(flight) && flight[at] == u8(Handshake_Type.Certificate_Request) {
 		request, e := handshake_next_message(flight, &at, .Certificate_Request)
@@ -451,15 +457,83 @@ handshake_client_finished_encode :: proc(
 	return written, {}
 }
 
+// The client's EndOfEarlyData record (RFC 8446 section 4.5): owed once the
+// server accepted 0-RTT, that is answered early_data in its
+// EncryptedExtensions. It is sealed under the client early traffic key of the
+// PSK and the first ClientHello, ends the early data (none, or what the
+// caller sent), and precedes every record under the handshake key. The
+// message enters the transcript of the client's second flight and Finished,
+// not the application secrets, which end at server Finished. QUIC never sends
+// it (RFC 9001 section 8.3) and does not come here. Returns 0 when nothing is
+// owed.
+@(private)
+handshake_end_of_early_data_encode :: proc(conn: ^Conn, wire: []u8) -> (int, Error) {
+	if !conn.early_accepted {
+		return 0, nil
+	}
+
+	// Early data is only offered in the first ClientHello and is refused by
+	// a retry, so the early secret binds that ClientHello.
+	psk := handshake_selected_psk(conn, conn.psk_selected)
+	if len(psk) != 32 || conn.retry_client_hello_size != 0 || !conn.have_server_finished_transcript {
+		return 0, handshake_fail(conn, .Invalid_State)
+	}
+
+	bound: Session
+	bound.usable = true
+	copy(bound.psk[:], psk)
+	early_secret, ok := session_early_secret(&bound)
+	crypto.zero_explicit(&bound, size_of(bound))
+	defer crypto.zero_explicit(&early_secret, size_of(early_secret))
+	if !ok {
+		return 0, handshake_fail(conn, .Invalid_State)
+	}
+
+	hello: Handshake_Transcript
+	transcript_init(&hello)
+	transcript_update(&hello, conn.client_hello[:conn.client_hello_size])
+	hello_hash := transcript_snapshot(&hello)
+	traffic: [32]u8
+	defer crypto.zero_explicit(&traffic, size_of(traffic))
+	schedule_expand(.SHA256, early_secret[:], "c e traffic", hello_hash[:], traffic[:])
+
+	protection: Record_Protection
+	defer record_protection_clear(&protection)
+	record_protection_init(&protection, conn.server_parameters.cipher_suite, traffic[:])
+
+	message := END_OF_EARLY_DATA_MESSAGE
+	written, seal_error := engine_record_seal(&protection, wire, .Handshake, message[:])
+	if seal_error != nil {
+		return 0, handshake_fail(conn, .Seal_Failed)
+	}
+
+	transcript_update(&conn.server_finished_transcript, message[:])
+	return written, nil
+}
+
+END_OF_EARLY_DATA_MESSAGE :: [4]u8{u8(Handshake_Type.End_Of_Early_Data), 0, 0, 0}
+
 @(private)
 handshake_client_finished_send :: proc(conn: ^Conn) -> Error {
+	wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
+	early_end: [RECORD_HEADER_SIZE + 4 + 1 + GCM_TAG_SIZE]u8
+	early_end_size, early_end_error := handshake_end_of_early_data_encode(conn, early_end[:])
+	if early_end_error != nil {
+		return early_end_error
+	}
+
 	if e := client_auth_prepare(conn); e != nil {
 		return handshake_fail(conn, e)
 	}
 
-	wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
 	if size := handshake_ccs_encode(conn, wire[:]); size > 0 {
 		if _, write_error := transport.write_all(conn.transport, wire[:size]); write_error != nil {
+			return handshake_fail(conn, write_error)
+		}
+	}
+
+	if early_end_size > 0 {
+		if _, write_error := transport.write_all(conn.transport, early_end[:early_end_size]); write_error != nil {
 			return handshake_fail(conn, write_error)
 		}
 	}
@@ -1932,6 +2006,16 @@ async_handshake_drive :: proc(conn: ^Async_Conn) {
 				return
 			}
 
+			// EndOfEarlyData goes out first, after the compatibility
+			// ChangeCipherSpec, and enters the transcript the client
+			// authentication flight signs.
+			prefix := handshake_ccs_encode(p, conn.tx_wire[:])
+			early_end, early_end_error := handshake_end_of_early_data_encode(p, conn.tx_wire[prefix:])
+			if early_end_error != nil {
+				async_handshake_fail(conn, early_end_error)
+				return
+			}
+
 			if e := client_auth_prepare(p); e != nil {
 				async_handshake_fail(conn, e)
 				return
@@ -1941,6 +2025,10 @@ async_handshake_drive :: proc(conn: ^Async_Conn) {
 			delete(conn.flight, conn.allocator)
 			conn.flight = nil
 			conn.finishing = true
+			if prefix + early_end > 0 {
+				async_send_start(conn, .Client_Auth, prefix + early_end, conn.handshake_deadline)
+				return
+			}
 		}
 
 		if p.client_auth_offset < len(p.client_auth_flight) {

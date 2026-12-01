@@ -3,6 +3,7 @@ package tls
 import "core:bytes"
 import "core:crypto/ecdsa"
 import "core:crypto/ed25519"
+import "core:crypto/hkdf"
 import "core:crypto/hash"
 import "core:crypto/rsa"
 import "core:crypto/sha2"
@@ -867,4 +868,113 @@ socket_offers_upstreams_client_hello :: proc(t: ^testing.T) {
 	storage: [8]u8
 	testing.expect_value(t, handshake_ccs_encode(compatible, storage[:]), 0)
 	testing.expect_value(t, handshake_ccs_encode(conn, storage[:]), len(CHANGE_CIPHER_SPEC_RECORD))
+}
+
+Recording_Transport :: struct {
+	written: [1024]u8,
+	size:    int,
+	writes:  int,
+}
+
+recording_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
+	s := cast(^Recording_Transport)data
+	if len(src) > len(s.written) - s.size {
+		return 0, net.Connection_Error.Peer_Closed
+	}
+	s.size += copy(s.written[s.size:], src)
+	s.writes += 1
+	return len(src), nil
+}
+
+recording_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {return 0, net.Connection_Error.Peer_Closed}
+
+recording_close :: proc(data: rawptr) -> net.Network_Error {return {}}
+
+// The early traffic key of psk over client_hello, derived here from RFC 8446
+// section 7.1 and not through the client's code.
+@(private)
+end_of_early_data_test_protection :: proc(state: ^Record_Protection, psk: [32]u8, client_hello: []u8) {
+	salt, ikm := [32]u8{}, psk
+	early: [32]u8
+	hkdf.extract(.SHA256, salt[:], ikm[:], early[:])
+	hello_hash: [sha2.DIGEST_SIZE_256]u8
+	h: sha2.Context_256
+	sha2.init_256(&h)
+	sha2.update(&h, client_hello)
+	sha2.final(&h, hello_hash[:])
+	traffic, key: [32]u8
+	iv: [12]u8
+	assert(engine_hkdf_expand_label(early[:], "c e traffic", hello_hash[:], traffic[:]) == nil)
+	assert(engine_hkdf_expand_label(traffic[:], "key", nil, key[:16]) == nil)
+	assert(engine_hkdf_expand_label(traffic[:], "iv", nil, iv[:]) == nil)
+	key16: [16]u8
+	copy(key16[:], key[:16])
+	record_protection_init_key(state, key16, iv)
+}
+
+// RFC 8446 section 4.5: a server that accepted 0-RTT reads early records until
+// EndOfEarlyData, so the client sends it under the early traffic key before
+// its Finished, and its Finished covers it.
+@(test)
+handshake_accepted_early_data_ends_with_end_of_early_data :: proc(t: ^testing.T) {
+	policy := Early_Data_Policy {
+		allow = resumption_test_allow_get,
+	}
+	master: [32]u8
+	for i in 0 ..< 32 {
+		master[i] = 0x61
+	}
+	nst_buf: [128]u8
+	nst := resumption_test_nst(nst_buf[:], 3600, []u8{4, 5, 6, 7}, 4096)
+	session: Session
+	defer session_clear(&session)
+	testing.expect(t, session_remember(&session, master, nst, "example.com", time.now()))
+
+	for accept in ([]bool{true, false}) {
+		record: Recording_Transport
+		conn := resumption_test_pending("example.com", nil, &session)
+		defer free(conn)
+		defer handshake_keys_clear(conn)
+		conn.config.early_data = &policy
+		conn.transport = {data = &record, read = recording_read, write = recording_write, close = recording_close}
+		testing.expect_value(t, engine_client_hello_prepare(conn), nil)
+		testing.expect(t, conn.early_offered)
+		flight_buf: [80]u8
+		flight := resumption_test_arm_flight(conn, flight_buf[:], session.psk[:], accept)
+		testing.expect(t, flight != nil)
+		testing.expect_value(t, engine_handshake_server_flight_verify(conn, flight), nil)
+		testing.expect_value(t, conn.early_accepted, accept)
+		through_server_finished := conn.server_finished_transcript
+
+		testing.expect_value(t, handshake_client_finished_send(conn), nil)
+		finished_record := RECORD_HEADER_SIZE + FINISHED_MESSAGE_SIZE + 1 + GCM_TAG_SIZE
+		end_record := RECORD_HEADER_SIZE + 4 + 1 + GCM_TAG_SIZE
+		expected_finished := through_server_finished
+		if !accept {
+			testing.expect_value(t, record.writes, 1)
+			testing.expect_value(t, record.size, finished_record)
+		} else {
+			testing.expect_value(t, record.writes, 2)
+			testing.expect_value(t, record.size, end_record + finished_record)
+			early: Record_Protection
+			defer record_protection_clear(&early)
+			end_of_early_data_test_protection(&early, session.psk, conn.client_hello[:conn.client_hello_size])
+			plain: [64]u8
+			kind, body, open_error := engine_record_open(&early, plain[:], record.written[:end_record])
+			testing.expect_value(t, open_error, nil)
+			testing.expect_value(t, kind, TLS_Content_Type.Handshake)
+			testing.expect(t, bytes.equal(body, []u8{5, 0, 0, 0}))
+			transcript_update(&expected_finished, []u8{5, 0, 0, 0})
+		}
+
+		// The Finished the client sent is the one over the transcript with
+		// EndOfEarlyData, when it was owed.
+		verify: [4 + 32]u8
+		finished_header_encode(verify[:], 32)
+		derive_connection_finished(&conn.secrets, &expected_finished, verify[4:], true)
+		transcript_update(&expected_finished, verify[:])
+		expected_hash := transcript_snapshot(&expected_finished)
+		testing.expect(t, conn.have_client_finished_hash)
+		testing.expect(t, bytes.equal(conn.client_finished_hash[:32], expected_hash[:]))
+	}
 }
