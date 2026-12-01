@@ -1107,13 +1107,11 @@ application_read_records :: proc(conn: ^Conn, dst: []u8) -> (received: int, erro
 				return 0, alert_error
 			}
 		case .Handshake:
+			// A post-handshake message counts toward the limit in every mode,
+			// KeyUpdates included, as Go's handlePostHandshakeMessage counts
+			// them: a peer that sends only KeyUpdates makes no progress.
 			if err := application_post_handshake(conn, content); err != nil {
 				return 0, err
-			}
-
-			// Upstream counts empty records and user_canceled, not KeyUpdates.
-			if conn.upstream_client {
-				useless -= 1
 			}
 		case:
 			return 0, .Unexpected_Content_Type

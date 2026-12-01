@@ -1152,3 +1152,57 @@ async_read_refuses_change_cipher_spec_after_the_handshake :: proc(t: ^testing.T)
 	testing.expect_value(t, engine_async_failure(c), Error(.Unexpected_Content_Type))
 	write_split_close(t, c, stream)
 }
+
+// The blocking client's read with `key_updates` KeyUpdates (update_not_requested)
+// ahead of one application_data record, each in its own record.
+key_update_spam_read :: proc(upstream: bool, key_updates: int) -> (received: int, data: string, err: Error) {
+	secrets, peer_secrets: Connection_Secrets
+	defer clear_connection_secrets(&secrets)
+	defer clear_connection_secrets(&peer_secrets)
+	internal_test_secrets(&secrets, true)
+	internal_test_secrets(&peer_secrets, true)
+	peer: Record_Protection
+	record_protection_init(&peer, &peer_secrets.server_aead)
+
+	input: [dynamic]u8
+	defer delete(input)
+	wire: [RECORD_HEADER_SIZE + 64]u8
+	for _ in 0 ..< key_updates {
+		n, e := engine_record_seal(&peer, wire[:], .Handshake, []u8{u8(Handshake_Type.Key_Update), 0, 0, 1, 0})
+		assert(e == nil)
+		append(&input, ..wire[:n])
+		update_connection_secret(&peer_secrets, false)
+		record_protection_init(&peer, &peer_secrets.server_aead)
+	}
+	n, e := engine_record_seal(&peer, wire[:], .Application_Data, []u8{'o', 'k'})
+	assert(e == nil)
+	append(&input, ..wire[:n])
+
+	conn := new(Conn)
+	defer free(conn)
+	defer application_clear(&conn.application)
+	conn.upstream_client = upstream
+	application_init(&conn.application, &secrets)
+	transport := Bytes_Test_Transport {
+		input = input[:],
+	}
+	bytes_test_conn(conn, &transport)
+	@(static) storage: [8]u8
+	received, err = application_read_records(conn, storage[:])
+	return received, string(storage[:received]), err
+}
+
+// A peer that sends only KeyUpdates makes no progress: like Go's
+// handlePostHandshakeMessage, every mode counts them toward its limit of
+// non-advancing records, the upstream mode's included, and fails the read
+// with No_Progress past it.
+@(test)
+blocking_read_counts_key_updates_as_non_advancing_records :: proc(t: ^testing.T) {
+	for upstream in ([?]bool{false, true}) {
+		limit := UPSTREAM_MAX_USELESS_RECORDS if upstream else MAX_NON_APPLICATION_RECORDS
+		received, data, err := key_update_spam_read(upstream, limit - 1)
+		testing.expectf(t, err == nil && received == 2 && data == "ok", "upstream=%v: %v %v", upstream, received, err)
+		received, _, err = key_update_spam_read(upstream, limit)
+		testing.expectf(t, err == Error(io.Error.No_Progress) && received == 0, "upstream=%v: %v %v", upstream, received, err)
+	}
+}

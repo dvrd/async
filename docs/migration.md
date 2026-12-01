@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### The TLS Socket counts KeyUpdates toward its limit of records without data
+
+A read on the TLS `Socket` gives up with `io.Error.No_Progress` after 16 records in a row that carry no application data, but KeyUpdate messages did not count, so a peer that sent nothing but KeyUpdates kept the read busy without end. They count now, as every other client of the library counts them and as Go's crypto/tls does. **Hosts check:** nothing; a peer that sends 16 KeyUpdates in a row without data now fails the read.
+
 ### TLS 1.3 records with another legacy_record_version are read
 
 A TLS 1.3 record whose `legacy_record_version` is not 0x0303 failed with `.Invalid_Record_Version`: on the client and the blocking server once records were protected, and on the async server for every record but a ClientHello's in 0x0301. RFC 8446 section 5.1 says the field MUST be ignored for all purposes, so it is now ignored in every TLS 1.3 record, the ClientHello's included (it is still authenticated as part of a protected record's header). TLS 1.2 records still carry the negotiated version (RFC 5246), and one that does not fails with `.Invalid_Record_Version` as before. **Hosts check:** nothing.
