@@ -528,6 +528,39 @@ h1_server_answers_errors :: proc(t: ^testing.T) {
 	}
 }
 
+// A client that ends its side inside a request body, declared or chunked: the
+// read fails as a truncated message (.Unexpected_EOF), never as the body's end
+// (.EOF), and the connection answers 400 and closes.
+@(test)
+h1_server_peer_close_inside_the_body_fails_the_read :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	for request in ([]string {
+			"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc",
+			"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n",
+		}) {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.status, f.length, f.read_body = 200, 0, true
+		@(static) current: string
+		current = request
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			send_all(client, current)
+			testing.expect_value(t, net.shutdown(client, .Send), nil)
+			buffer: [256]u8
+			testing.expect_value(
+				t,
+				read_to_end(client, buffer[:]),
+				"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			)
+		})
+		testing.expectf(t, !f.body_read, "%q: the truncated body read as complete", request)
+		testing.expect_value(t, f.received_n, 3)
+		testing.expect_value(t, f.read_error, protocol_failed())
+		testing.expect_value(t, f.failure, http.HTTP_Error.Unexpected_EOF)
+		testing.expect_value(t, f.requests, 1)
+	}
+}
+
 // A malformed chunked body fails the read; the handler gives up without a
 // response and the connection answers 400 and closes.
 @(test)
