@@ -1211,6 +1211,57 @@ h3_retry_malformed_packets_are_discarded_before_state_changes :: proc(t: ^testin
 	}
 }
 
+// A correctly tagged Retry is still discarded, with no state change, after
+// the client processed a server Initial, and when its token is empty (RFC
+// 9000 section 17.2.5.2: at most one Retry, none after progress, and never a
+// zero-length Retry Token).
+@(test)
+h3_retry_after_progress_or_without_a_token_is_discarded :: proc(t: ^testing.T) {
+	// A Retry to the client's source connection ID, tagged for odcid.
+	retry :: proc(dst: []u8, scid, odcid, token: string) -> []u8 {
+		at := 0
+		header := [5]u8{0xf0, 0, 0, 0, 1}
+		at += copy(dst[at:], header[:])
+		dst[at] = u8(len(scid))
+		at += 1
+		at += copy(dst[at:], scid)
+		source := "retry-source"
+		dst[at] = u8(len(source))
+		at += 1
+		at += copy(dst[at:], source)
+		at += copy(dst[at:], token)
+		tag: [16]u8
+		assert(quic.retry_integrity_tag(tag[:], transmute([]u8)odcid, dst[:at]) == .None)
+		at += copy(dst[at:], tag[:])
+		return dst[:at]
+	}
+	for progress in ([2]bool{true, false}) {
+		c := new(Client)
+		defer free(c)
+		c.scid_len = copy(c.scid[:], "clientid")
+		c.odcid_len = copy(c.odcid[:], "original")
+		token := "" if !progress else "a-token"
+		if progress {
+			c.hs.have_largest[0] = true
+		}
+		buf: [128]u8
+		packet := retry(buf[:], "clientid", "original", token)
+		testing.expect(t, client_ingest(c, packet))
+		testing.expectf(t, !c.dead && !c.retry.accepted && !c.have_dcid, "progress %v: the Retry was taken", progress)
+		testing.expect_value(t, c.err, Client_Error.None)
+		testing.expect_value(t, c.dcid_len, 0)
+	}
+	// The same Retry with a token and before any progress is taken.
+	c := new(Client)
+	defer free(c)
+	defer quic.handshake_fail(&c.hs)
+	c.scid_len = copy(c.scid[:], "clientid")
+	c.odcid_len = copy(c.odcid[:], "original")
+	buf: [128]u8
+	_ = client_ingest(c, retry(buf[:], "clientid", "original", "a-token"))
+	testing.expect(t, c.retry.accepted && string(c.dcid[:c.dcid_len]) == "retry-source")
+}
+
 // A frame over the client's own size cap on a tunnel stream is that tunnel's
 // failure. The connection and the other tunnels it carries live on.
 @(test)
