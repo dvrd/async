@@ -388,6 +388,32 @@ request_target_forms :: proc(t: ^testing.T) {
 	testing.expect(t, status == .None && head.authority == "")
 }
 
+// CONNECT asks for a tunnel the server does not open: 501 Not Implemented
+// (RFC 9110 sections 9.3.6 and 15.6.2), whatever its target or version, and
+// never a 400 for an authority-form it does not parse. The method is
+// case-sensitive: "connect" is another method, and its target is checked.
+@(test)
+request_connect_is_not_implemented :: proc(t: ^testing.T) {
+	storage: [8]http.Header
+	for wire in ([]string {
+			"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+			"CONNECT example.com:443 HTTP/1.1\r\n\r\n",
+			"CONNECT [::1]:8443 HTTP/1.1\r\nHost: [::1]:8443\r\n\r\n",
+			"CONNECT / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			"CONNECT example.com:443 HTTP/1.0\r\n\r\n",
+		}) {
+		_, status := request_head_decode(wire, storage[:])
+		testing.expectf(t, status == .Not_Implemented, "%q: %v", wire, status)
+		_, status = request_head_decode_framed(wire, storage[:])
+		testing.expectf(t, status == .Not_Implemented, "%q framed: %v", wire, status)
+	}
+	_, status := request_head_decode("connect example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n", storage[:])
+	testing.expect_value(t, status, http.HTTP_Status.Bad_Request)
+	// A version the server does not speak is still a 505 first.
+	_, status = request_head_decode("CONNECT example.com:443 HTTP/2.0\r\n\r\n", storage[:])
+	testing.expect_value(t, status, http.HTTP_Status.HTTP_Version_Not_Supported)
+}
+
 // A frame is accepted only when decode completes it. Truncation stays incomplete
 // or fails closed; an oversize length is an error, never a successful head/chunk.
 @(test)

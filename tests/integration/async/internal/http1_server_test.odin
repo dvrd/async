@@ -498,7 +498,7 @@ h1_server_continue_and_unread_body :: proc(t: ^testing.T) {
 
 // Heads and bodies the server refuses: 413 for a declared body over the limit,
 // 400 for a malformed head, 431 for a head over the limit, 414 for a request
-// line over it, each with close.
+// line over it, 501 for CONNECT, each with close.
 @(test)
 h1_server_answers_errors :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -547,6 +547,13 @@ h1_server_answers_errors :: proc(t: ^testing.T) {
 		{
 			"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
 			"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			.Invalid_Header,
+		},
+		{
+			// CONNECT asks for a tunnel the server does not open: 501 (RFC 9110
+			// section 15.6.2), before any handler runs.
+			"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+			"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 			.Invalid_Header,
 		},
 	}

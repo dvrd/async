@@ -709,9 +709,17 @@ request_head_decode_framed :: proc(
 		return
 	}
 
+	// CONNECT asks for a tunnel, which no HTTP/1 server here opens: 501, the
+	// status for a method the server does not support (RFC 9110 sections
+	// 9.3.6 and 15.6.2), whatever its target. Its authority-form (RFC 9112
+	// section 3.2.3) is not parsed.
+	if line[:first_space] == "CONNECT" {
+		status = .Not_Implemented
+		return
+	}
+
 	// RFC 9112 section 3.2: origin-form, the absolute-form every server must
-	// accept (3.2.2), and the asterisk-form of OPTIONS (3.2.4). CONNECT's
-	// authority-form is not served.
+	// accept (3.2.2), and the asterisk-form of OPTIONS (3.2.4).
 	target := line[first_space + 1:last_space]
 
 	if target == "*" {
