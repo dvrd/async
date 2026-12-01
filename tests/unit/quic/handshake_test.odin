@@ -600,6 +600,15 @@ quic_transcript_authentication_discards_keys :: proc(t: ^testing.T) {
 	en, ee2 := tls.finished_encode(encoded[:], hs.client.secret, expect_finished)
 	testing.expect(t, ee2 == nil && en == len(encoded) && bytes.equal(encoded[:], client_finished[:]))
 	testing.expect(t, crypto.is_zero_constant_time(app.client.key[:]) == 0)
+	// The resumption master secret is derived, and is the one the variant
+	// for client authentication derives from the same flight.
+	testing.expect(t, crypto.is_zero_constant_time(app.resumption_master[:]) == 0)
+	mutual, mutual_flight, me := tls.quic_application_secrets_mutual(hs.handshake_secret, ch, sh, flight, "localhost", roots, now, params[:], params[:], nil, context.allocator)
+	defer tls.quic_application_keys_clear(&mutual)
+	defer delete(mutual_flight)
+	testing.expect_value(t, me, nil)
+	testing.expect(t, bytes.equal(mutual_flight, client_finished[:]))
+	testing.expect(t, mutual.resumption_master == app.resumption_master)
 
 	_, _, wrong_params := tls.quic_application_secrets(hs.handshake_secret, ch, sh, flight, "localhost", roots, now, params[:], []u8{9, 9, 9})
 	testing.expect_value(t, wrong_params, tls.Error(tls.Protocol_Error.Illegal_Parameter))

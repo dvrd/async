@@ -583,6 +583,19 @@ engine_quic_application_secrets :: proc(
 	}
 	local.client = client
 	local.server = server
+	// The resumption master secret covers the transcript through the
+	// client's Finished, which is the message this call just produced.
+	through_client_finished := quic_hash(
+		client_hello,
+		server_hello,
+		messages[0],
+		messages[1],
+		messages[2],
+		messages[3],
+		finished_message[:],
+	)
+	defer crypto.zero_explicit(&through_client_finished, size_of(through_client_finished))
+	schedule_expand(.SHA256, application.master_secret[:], "res master", through_client_finished[:], local.resumption_master[:])
 	return local, finished_message, {}
 }
 
