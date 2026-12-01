@@ -475,7 +475,8 @@ h1_server_continue_and_unread_body :: proc(t: ^testing.T) {
 }
 
 // Heads and bodies the server refuses: 413 for a declared body over the limit,
-// 400 for a malformed head, 431 for a head over the limit, each with close.
+// 400 for a malformed head, 431 for a head over the limit, 414 for a request
+// line over it, each with close.
 @(test)
 h1_server_answers_errors :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -499,6 +500,13 @@ h1_server_answers_errors :: proc(t: ^testing.T) {
 			// unread when the server closes.
 			"GET / HTTP/1.1\r\nHost: a\r\nX-Long: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			.Header_Oversized,
+		},
+		{
+			// Exactly max_head_bytes of a request line that does not end: its target
+			// is longer than the server parses (RFC 9112 section 3).
+			"GET /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			"HTTP/1.1 414 URI Too Long\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 			.Header_Oversized,
 		},
 	}

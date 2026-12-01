@@ -66,7 +66,8 @@ H1_Server_Config :: struct {
 	// no child: the connection charges scope, and a request the connection's
 	// scope.
 	connection_limits, request_limits: Budget_Limits,
-	// A request head, leading empty lines included; above it a 431. Zero is
+	// A request head, leading empty lines included; above it a 431, or a 414
+	// when the request line itself does not end within it. Zero is
 	// H1_DEFAULT_HEAD_BYTES; at most http.MAX_HEADER_SIZE.
 	max_head_bytes:                     int,
 	// Header fields of one request, at most HTTP_MAX_HEADERS; above it a 431.
@@ -902,7 +903,15 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		return h1_server_close(c), false
 	}
 	if c._used == len(c._input) {
-		h1_answer(c, .Request_Header_Fields_Too_Large, .Capacity, .Header_Oversized)
+		// A request line that does not end within the limit is a target longer
+		// than the server parses (RFC 9112 section 3): 414. Fields that overflow
+		// it are 431.
+		line := raw[v1.request_leading_empty(raw):]
+		status := http.HTTP_Status.Request_Header_Fields_Too_Large
+		if len(line) > 0 && !strings.contains(line, v1.CRLF) {
+			status = .URI_Too_Long
+		}
+		h1_answer(c, status, .Capacity, .Header_Oversized)
 		return .Yield, true
 	}
 	deadline := c._idle if c._used == 0 else c._head
