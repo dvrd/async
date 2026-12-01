@@ -165,7 +165,11 @@ client_does_not_retry_on_a_fresh_connection :: proc(t: ^testing.T) {
 }
 
 // An HTTP/2 server that refuses (REFUSED_STREAM) the first request it sees
-// and answers 200 to every other.
+// and answers 200 to every other. It refuses the first only once that
+// request has ended (END_STREAM on its HEADERS or on a DATA frame), so a
+// body the client sent is on the wire, and counted as written by the client,
+// before the refusal reaches it: a refusal that overtook the body would be
+// retried, rightly, and a test of the body case would see two requests.
 UR_H2_Peer :: struct {
 	listener: net.TCP_Socket,
 	worker:   ^thread.Thread,
@@ -185,6 +189,8 @@ ur_h2_serve :: proc(p: ^UR_H2_Peer) {
 	have := 0
 	PREFACE :: 24
 	skipped := false
+	// The first request's stream, refused once it ends.
+	first: u32
 	for {
 		n, error := net.recv_tcp(conn, input[have:])
 		if error != nil || n <= 0 {
@@ -214,18 +220,31 @@ ur_h2_serve :: proc(p: ^UR_H2_Peer) {
 			case 1:
 				count := sync.atomic_add(&p.requests, 1) + 1
 				if count == 1 {
-					// REFUSED_STREAM (0x7): not processed.
-					code := [4]u8{0, 0, 0, 7}
-					h2c_script_send(conn, 3, 0, stream, code[:])
-					sync.atomic_add(&p.refused, 1)
+					// Refused once the request ends: here, or on the DATA
+					// frame that ends it.
+					first = stream
+					if flags & 1 != 0 {
+						ur_h2_refuse(p, conn, stream)
+					}
 				} else {
 					h2c_script_status(conn, stream, 200, true)
+				}
+			case 0:
+				if stream == first && flags & 1 != 0 {
+					ur_h2_refuse(p, conn, stream)
 				}
 			}
 		}
 		copy(input[:], input[at:have])
 		have -= at
 	}
+}
+
+// REFUSED_STREAM (0x7): not processed.
+ur_h2_refuse :: proc(p: ^UR_H2_Peer, conn: net.TCP_Socket, stream: u32) {
+	code := [4]u8{0, 0, 0, 7}
+	h2c_script_send(conn, 3, 0, stream, code[:])
+	sync.atomic_add(&p.refused, 1)
 }
 
 ur_h2_run :: proc(t: ^testing.T, method: async.HTTP_Method, body: []u8) -> (job: UC_Job, requests: int) {
