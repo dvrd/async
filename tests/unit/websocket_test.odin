@@ -4,6 +4,7 @@ package async
 // what the peer sends is queued in inbound, what the session writes lands in
 // outbound, and each step is driven by hand.
 
+import "base:builtin"
 import "core:log"
 import "core:net"
 import "core:testing"
@@ -172,7 +173,10 @@ ws_config_defaults_and_bounds :: proc(t: ^testing.T) {
 			{max_frame_bytes = WS_MAX_MESSAGE_BYTES + 1},
 			{max_message_bytes = -1},
 			{max_output_bytes = WS_MAX_MESSAGE_BYTES + 1},
-			{max_fragments = 65537},
+			{max_message_bytes = 16, max_fragments = 65537},
+			{max_fragments = WS_DEFAULT_MESSAGE_BYTES + 1},
+			{max_message_bytes = 16 * 1024 * 1024, max_fragments = 16 * 1024 * 1024 + 1},
+			{max_fragments = -1},
 			{idle_timeout = -time.Second},
 			{close_timeout = 25 * time.Hour},
 			{ping_interval = 25 * time.Hour},
@@ -182,6 +186,84 @@ ws_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	}
 	disabled, ok := ws_session_config_resolve({ping_interval = -1})
 	testing.expect(t, ok && disabled.ping_interval < 0)
+
+	// max_fragments reaches max(65536, max_message_bytes).
+	for fine in ([]WS_Session_Config {
+			{max_fragments = 65536},
+			{max_fragments = 65537},
+			{max_fragments = WS_DEFAULT_MESSAGE_BYTES},
+			{max_message_bytes = 16, max_fragments = 65536},
+			{max_message_bytes = 16 * 1024 * 1024, max_fragments = 70_000},
+			{max_message_bytes = 16 * 1024 * 1024, max_fragments = 16 * 1024 * 1024},
+		}) {
+		_, fine_ok := ws_session_config_resolve(fine)
+		testing.expectf(t, fine_ok, "%v is valid", fine)
+	}
+}
+
+// A 4 MiB message in 64-byte fragments, as Autobahn 9.3.1 sends it, then an
+// empty last one: 65,537 frames, past the old ceiling of 65536. With
+// max_fragments raised it arrives whole; with the default 1024 the session
+// closes with 1009 at the 1025th.
+@(test)
+ws_session_many_fragments :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	FRAGMENT :: 64
+	MESSAGE :: 4 * 1024 * 1024
+	chunk: [FRAGMENT]u8
+	for &b, i in chunk {
+		b = u8(i)
+	}
+	for raised in ([]bool{true, false}) {
+		config := WS_Session_Config{max_message_bytes = 16 * 1024 * 1024}
+		if raised {
+			config.max_fragments = 70_000
+		}
+		m: WS_Memory
+		s: WS_Session
+		ws_memory_session(t, &s, &r, &m, .Server, config)
+		builtin.reserve(&m.inbound, (MESSAGE / FRAGMENT + 1) * (FRAGMENT + 8))
+		for i in 0 ..< MESSAGE / FRAGMENT {
+			ws_memory_send(&m, false, .Binary if i == 0 else .Continuation, chunk[:])
+		}
+		ws_memory_send(&m, true, .Continuation, nil)
+		for _ in 0 ..< 100_000 {
+			if len(m.messages) > 0 || m.closes > 0 || len(m.outbound) > 0 {
+				break
+			}
+			_ = ws_session_resume(&s)
+		}
+		if raised {
+			testing.expect_value(t, m.in_at, len(m.inbound))
+			testing.expect_value(t, len(m.messages), 1)
+			testing.expect_value(t, len(m.outbound), 0)
+			if len(m.messages) == 1 {
+				message := m.messages[0]
+				testing.expect_value(t, message.kind, WS_Message_Kind.Binary)
+				testing.expect_value(t, len(message.payload), MESSAGE)
+				same := true
+				for b, i in message.payload {
+					if b != u8(i % FRAGMENT) {
+						same = false
+						break
+					}
+				}
+				testing.expect(t, same)
+			}
+		} else {
+			ws_expect_close_code(t, &m, 1009)
+			testing.expect_value(t, len(m.messages), 0)
+			ws_memory_send(&m, true, .Close, nil)
+			m.inbound_end = true
+			_ = ws_session_resume(&s)
+			closed, done := ws_session_closed(&s)
+			testing.expectf(t, done && closed.reason == .Too_Big && closed.error == .Capacity, "%v", closed)
+		}
+		ws_session_destroy(&s)
+		ws_memory_free(&m)
+	}
 }
 
 // A fragmented text message arrives whole; a long message is written in

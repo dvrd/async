@@ -165,8 +165,10 @@ WS_Session_Config :: struct {
 	// Above it ws_session_message_send returns .Capacity. Zero is
 	// WS_DEFAULT_OUTPUT_BYTES.
 	max_output_bytes:  int,
-	// Fragments of one received message, at most 65536. Zero is
-	// WS_DEFAULT_FRAGMENTS.
+	// Fragments of one received message, a guard against a flood of tiny
+	// or empty fragments. At most 65536 or max_message_bytes, whichever is
+	// larger: past one fragment per message byte the bound no longer guards
+	// anything max_message_bytes does not. Zero is WS_DEFAULT_FRAGMENTS.
 	max_fragments:     int,
 	// Without any received byte; one frame from its first byte; one
 	// fragmented message from its first fragment; one written frame without
@@ -812,9 +814,9 @@ ws_session_valid :: proc(s: ^WS_Session) -> bool {
 // Returns the configuration with every zero field replaced by its default
 // (WS_DEFAULT_*, ping_interval half of idle_timeout, allocator
 // context.allocator), and whether the result is within bounds: sizes positive
-// and at most WS_MAX_MESSAGE_BYTES, at most 65536 fragments, every timeout
-// positive and at most WS_MAX_TIMEOUT, ping_interval WS_PING_OFF or in
-// [0, WS_MAX_TIMEOUT]. ws_connect_*, ws_dial_* and ws_accept_* run it
+// and at most WS_MAX_MESSAGE_BYTES, at most max(65536, max_message_bytes)
+// fragments, every timeout positive and at most WS_MAX_TIMEOUT, ping_interval
+// WS_PING_OFF or in [0, WS_MAX_TIMEOUT]. ws_connect_*, ws_dial_* and ws_accept_* run it
 // themselves; call it to validate a configuration early.
 ws_session_config_resolve :: proc(config: WS_Session_Config) -> (WS_Session_Config, bool) {
 	result := config
@@ -859,7 +861,7 @@ ws_session_config_resolve :: proc(config: WS_Session_Config) -> (WS_Session_Conf
 		result.max_output_bytes > 0 &&
 		result.max_output_bytes <= WS_MAX_MESSAGE_BYTES &&
 		result.max_fragments > 0 &&
-		result.max_fragments <= 65536 &&
+		result.max_fragments <= max(65536, result.max_message_bytes) &&
 		(result.ping_interval >= 0 || result.ping_interval == WS_PING_OFF) &&
 		result.ping_interval <= WS_MAX_TIMEOUT
 

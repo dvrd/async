@@ -317,6 +317,7 @@ test that fails first (step 2).
 | `WS_Session_Config` | sizes | defaults inline ("64 KiB and 1 MiB") | "Zero is `WS_DEFAULT_FRAME_BYTES`." etc. (constants exist) | none | - |
 | `WS_Session_Config` | timeouts | literal defaults | section 3 | none | - |
 | `WS_Session_Config` | `ping_interval` | negative = off | `WS_PING_OFF` = off; other negatives `.Invalid_Config` | **yes** for negatives other than -1 | tests/unit/websocket_test.odin:175-176, 488; tests/e2e/async/websocket_test.odin:1103, 1106, 1346, 1349 (all use -1, unchanged in value); surf src/websocket_async.odin:842 passes its own value through (surf validates it at 228; a negative there would now be refused) |
+| `WS_Session_Config` | `max_fragments` | at most 65536 | zero still `WS_DEFAULT_FRAGMENTS` (1024), the flood guard; at most `max(65536, max_message_bytes)`, larger is `.Invalid_Config` at `ws_session_config_resolve` (every `ws_accept_*`, `ws_connect_*` and `ws_dial_*` session goes through it). The count is a counter: nothing is allocated per fragment | **yes**: a config above 65536 that was refused is valid when `max_message_bytes` reaches it | tests/unit/websocket_test.odin (`ws_config_defaults_and_bounds`, `ws_session_many_fragments`) |
 | `WS_Dial_Config` | `dial.tls.alpn` | overwritten | rejected (section 4) | **yes** | new test |
 
 ### 5.7 Unified server and client
