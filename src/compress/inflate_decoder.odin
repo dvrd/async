@@ -750,9 +750,14 @@ inflate_build :: proc(table: []Inflate_Entry, lengths: []u8, $ROOT: uint, alphab
 	for length in lengths {
 		counts[length] += 1
 	}
-	// A hole is known to be one only with all the bits of its level in hand.
+	// A root entry no code fills is a hole of an allowed incomplete code: one
+	// code of one bit, or none. With zero padding, a hole is found only once
+	// the bit that rules out the one code is in hand, and no later bit can
+	// make it valid, so it claims no bits: inflate_code returns it at once and
+	// the stream is malformed rather than waiting for input. (A complete code
+	// fills every root entry.)
 	for &e in table[:1 << ROOT] {
-		e = inflate_entry(.Invalid, 0) | Inflate_Entry(ROOT)
+		e = inflate_entry(.Invalid, 0)
 	}
 	if counts[0] == len(lengths) {
 		return alphabet == .Distance

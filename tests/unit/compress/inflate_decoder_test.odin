@@ -391,3 +391,93 @@ zero_output_resumes_literal_and_history_copy_without_loss :: proc(t: ^testing.T)
 	r = inflate_gzip_decoder_step(&d, empty_gzip, nil, true)
 	testing.expect(t, r.err == .None && r.status == .Done && d.decoded_bytes == 0)
 }
+
+@(private = "file")
+Test_Bits :: struct {
+	bytes: [dynamic]u8,
+	count: uint,
+}
+
+@(private = "file")
+test_bits_put :: proc(w: ^Test_Bits, value: u32, n: uint) {
+	for i in 0 ..< n {
+		if w.count % 8 == 0 {
+			append(&w.bytes, 0)
+		}
+		w.bytes[len(w.bytes) - 1] |= u8((value >> i) & 1) << (w.count % 8)
+		w.count += 1
+	}
+}
+
+// A Huffman code goes out from its most significant bit.
+@(private = "file")
+test_bits_code :: proc(w: ^Test_Bits, code: u32, n: uint) {
+	for i := int(n) - 1; i >= 0; i -= 1 {
+		test_bits_put(w, (code >> uint(i)) & 1, 1)
+	}
+}
+
+// One dynamic block: 'a' (code 0), end (10) and length 3 (11) for literals,
+// and a distance code with the single one-bit code 0 (distance 1), which
+// leaves the code 1 a hole. `hole` follows the length with that hole and ends
+// the input; otherwise the distance and the end code follow.
+@(private = "file")
+single_distance_code_stream :: proc(hole: bool) -> [dynamic]u8 {
+	w: Test_Bits
+	test_bits_put(&w, 1, 1) // BFINAL
+	test_bits_put(&w, 2, 2) // dynamic
+	test_bits_put(&w, 258 - 257, 5)
+	test_bits_put(&w, 1 - 1, 5)
+	test_bits_put(&w, 18 - 4, 4)
+	// Code-length code lengths in RFC 1951 order: 18, 0, 2 and 1 take two bits.
+	for symbol in ([]int{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1}) {
+		test_bits_put(&w, 2 if symbol == 18 || symbol == 0 || symbol == 2 || symbol == 1 else 0, 3)
+	}
+	// Code-length codes: 0 is 00, 1 is 01, 2 is 10, 18 is 11.
+	test_bits_code(&w, 3, 2); test_bits_put(&w, 97 - 11, 7) // literals 0..96 unused
+	test_bits_code(&w, 1, 2) // 'a': 1
+	test_bits_code(&w, 3, 2); test_bits_put(&w, 138 - 11, 7)
+	test_bits_code(&w, 3, 2); test_bits_put(&w, 20 - 11, 7) // literals 98..255 unused
+	test_bits_code(&w, 2, 2) // end: 2
+	test_bits_code(&w, 2, 2) // length 3: 2
+	test_bits_code(&w, 1, 2) // distance 1: 1
+	test_bits_code(&w, 0, 1) // 'a'
+	test_bits_code(&w, 3, 2) // length 3
+	if hole {
+		test_bits_code(&w, 1, 1)
+	} else {
+		test_bits_code(&w, 0, 1)
+		test_bits_code(&w, 2, 2)
+	}
+	return w.bytes
+}
+
+@(test)
+a_hole_of_an_incomplete_distance_code_is_malformed_however_few_bits_remain :: proc(t: ^testing.T) {
+	for hole in ([]bool{false, true}) {
+		wire := single_distance_code_stream(hole)
+		defer delete(wire)
+		for partition in ([2]int{1, len(wire)}) {
+			d: Inflate_Decoder
+			_ = inflate_decoder_init(&d, u64(len(wire)), 1024)
+			at, produced := 0, 0
+			output: [16]u8
+			err := Decode_Error.None
+			done := false
+			for _ in 0 ..< 4096 {
+				end := min(at + partition, len(wire))
+				r := inflate_decoder_step(&d, wire[at:end], output[produced:], end == len(wire), 64)
+				at += r.consumed
+				produced += r.produced
+				if r.err != .None {err = r.err; break}
+				if r.status == .Done {done = true; break}
+			}
+			if hole {
+				testing.expectf(t, err == .Malformed, "partition %d: %v, not Malformed", partition, err)
+			} else {
+				testing.expectf(t, done && err == .None, "partition %d: %v", partition, err)
+				testing.expect(t, string(output[:produced]) == "aaaa")
+			}
+		}
+	}
+}
