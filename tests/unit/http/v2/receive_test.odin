@@ -3284,6 +3284,8 @@ Test_Receive_Capture :: struct {
 	output:                                                                                     [4096]u8,
 	output_n:                                                                                   int,
 	ready, settings, headers, data, resets, terminals, ends, ping_acks, goaways, not_processed: int,
+	// Headers_Events that ended their stream.
+	header_ends:                                                                                int,
 	last_cutoff:                                                                                u32,
 	method:                                                                                     [32]u8,
 	method_n:                                                                                   int,
@@ -4645,10 +4647,14 @@ h2_stream_error_on_a_finished_stream_keeps_the_connection :: proc(t: ^testing.T)
 	late: Test_Receive_Wire
 	test_receive_frame(&late, 8, 0, 1, []u8{0, 0, 0, 0})
 	test_receive_frame(&late, 2, 0, 1, []u8{0, 0, 0, 0})
+	// A RST_STREAM for a stream both sides ended may still arrive (RFC 9113
+	// section 5.1, closed): ignored.
+	test_receive_frame(&late, 3, 0, 1, []u8{0, 0, 0, 8})
 	result := test_receive_drive(t, &c, &capture, late.bytes[:late.n])
 	code, _ := test_goaway_code(&capture)
 	testing.expectf(t, result.error == nil && capture.terminals == 0, "connection ended: %v", result.error)
 	testing.expect_value(t, code, -1)
+	testing.expect_value(t, capture.resets, 0)
 	testing.expect(t, connection_reap(&c, handle) == nil)
 	assert(connection_destroy(&c) == nil)
 }
@@ -5188,6 +5194,209 @@ h2_empty_headers_flood_spends_the_unproductive_budget :: proc(t: ^testing.T) {
 	}
 }
 
+// An empty DATA frame without END_STREAM moves nothing forward (RFC 9113
+// section 10.5): it spends an unproductive token, as padding-only DATA does.
+// The empty DATA that ends a stream is legitimate and free.
+@(test)
+h2_empty_data_spends_the_budget :: proc(t: ^testing.T) {
+	c: Connection
+	capture: Test_Receive_Capture
+	test_unproductive_server(t, &c, &capture, 2)
+	defer assert(connection_destroy(&c) == nil)
+	block: [64]u8
+	n := test_receive_request(block[:], '0')
+	wire: Test_Receive_Wire
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, block[:n])
+	test_receive_frame(&wire, 0, 0, 1, nil)
+	result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+	stats, _ := connection_stats(&c)
+	testing.expect(t, result.error == nil && capture.terminals == 0)
+	testing.expect_value(t, stats.unproductive_left, 1)
+
+	ending: Test_Receive_Wire
+	test_receive_frame(&ending, 0, FLAG_END_STREAM, 1, nil)
+	result = test_receive_drive(t, &c, &capture, ending.bytes[:ending.n])
+	stats, _ = connection_stats(&c)
+	testing.expect(t, result.error == nil && capture.terminals == 0)
+	testing.expect_value(t, stats.unproductive_left, 1)
+
+	flood: Test_Receive_Wire
+	test_receive_frame(&flood, 1, FLAG_END_HEADERS, 3, block[:n])
+	test_receive_frame(&flood, 0, 0, 3, nil)
+	test_receive_frame(&flood, 0, 0, 3, nil)
+	result = test_receive_drive(t, &c, &capture, flood.bytes[:flood.n])
+	testing.expect(t, result.scope == .Connection && result.error == Error_Code.Enhance_Your_Calm)
+	testing.expect_value(t, capture.terminals, 1)
+	code, _ := test_goaway_code(&capture)
+	testing.expect_value(t, code, int(Error_Code.Enhance_Your_Calm))
+}
+
+// A client connection with an unproductive budget, past the server's
+// SETTINGS and the ACK of its own, with stream 1 open: its request sent
+// whole when end_request, its response head (:status 200) received unless
+// head is false.
+@(private)
+test_unproductive_client :: proc(
+	t: ^testing.T,
+	c: ^Connection,
+	budget: int,
+	end_request: bool = true,
+	head: bool = true,
+) -> Stream_Handle {
+	config := test_receive_config(.Client)
+	limits, _ := config.limits.?
+	limits.unproductive_frames = budget
+	config.limits = limits
+	assert(connection_init(c, config, {header_sections = 2}, rt.heap_allocator()) == nil)
+	test_send_start(t, c, .Client)
+	test_local_ack(t, c)
+	fields := test_send_fields("GET", "0" if end_request else "5")
+	stream, error := connection_open(c, fields[:], end_request)
+	assert(error == nil && stream.stream_id == 1)
+	if head {
+		wire: Test_Receive_Wire
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, []u8{0x88})
+		capture: Test_Receive_Capture
+		assert(test_receive_drive(t, c, &capture, wire.bytes[:wire.n]).error == nil && capture.headers == 1)
+	}
+	return stream
+}
+
+// The flood budgets are role-independent (RFC 9113 section 10.5 applies to
+// either side): a server that floods a client with PINGs, SETTINGS,
+// PRIORITY frames, unknown frames or empty DATA ends the client's connection
+// with ENHANCE_YOUR_CALM once the budget is spent, and a budget's worth does
+// not.
+@(test)
+h2_client_flood_budgets :: proc(t: ^testing.T) {
+	BUDGET :: 3
+	Flood :: enum {
+		Ping,
+		Settings,
+		Priority,
+		Unknown,
+		Empty_Data,
+	}
+	for kind in Flood {
+		for frames in ([2]int{BUDGET, BUDGET + 1}) {
+			c: Connection
+			test_unproductive_client(t, &c, BUDGET)
+			wire: Test_Receive_Wire
+			for i in 0 ..< frames {
+				switch kind {
+				case .Ping:
+					test_receive_frame(&wire, 6, 0, 0, []u8{1, 2, 3, 4, 5, 6, 7, u8(i)})
+				case .Settings:
+					test_receive_frame(&wire, 4, 0, 0, nil)
+				case .Priority:
+					test_receive_frame(&wire, 2, 0, 1, []u8{0, 0, 0, 0, 15})
+				case .Unknown:
+					test_receive_frame(&wire, 0xfa, 0, 0, []u8{1})
+				case .Empty_Data:
+					test_receive_frame(&wire, 0, 0, 1, nil)
+				}
+			}
+			capture: Test_Receive_Capture
+			result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+			code, _ := test_goaway_code(&capture)
+			if frames == BUDGET {
+				testing.expectf(t, result.error == nil && capture.terminals == 0, "%v x%d: %v", kind, frames, result.error)
+				testing.expectf(t, code == -1, "%v x%d: GOAWAY %d", kind, frames, code)
+			} else {
+				testing.expectf(
+					t,
+					result.scope == .Connection && result.error == Error_Code.Enhance_Your_Calm,
+					"%v x%d: %v %v",
+					kind,
+					frames,
+					result.error,
+					result.scope,
+				)
+				testing.expectf(t, code == int(Error_Code.Enhance_Your_Calm), "%v x%d: GOAWAY %d", kind, frames, code)
+			}
+			assert(connection_destroy(&c) == nil)
+		}
+	}
+}
+
+// A server that splits a response head over more CONTINUATION frames than
+// the client allows ends the client's connection with ENHANCE_YOUR_CALM; the
+// last frame the limit allows may still end the block.
+@(test)
+h2_client_continuation_flood_past_the_limit_ends_the_connection :: proc(t: ^testing.T) {
+	config := test_receive_config(.Client)
+	limits, _ := config.limits.?
+	for flood in ([2]bool{false, true}) {
+		c: Connection
+		test_unproductive_client(t, &c, 0, head = false)
+		wire: Test_Receive_Wire
+		test_receive_frame(&wire, 1, FLAG_END_STREAM, 1, nil)
+		if flood {
+			for _ in 0 ..< limits.continuation_frames + 1 {
+				test_receive_frame(&wire, 9, 0, 1, nil)
+			}
+		} else {
+			for _ in 0 ..< limits.continuation_frames - 1 {
+				test_receive_frame(&wire, 9, 0, 1, nil)
+			}
+			test_receive_frame(&wire, 9, FLAG_END_HEADERS, 1, []u8{0x88})
+		}
+		capture: Test_Receive_Capture
+		result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+		code, _ := test_goaway_code(&capture)
+		if flood {
+			testing.expect(t, result.scope == .Connection && result.error == Error_Code.Enhance_Your_Calm)
+			testing.expect(t, capture.terminals == 1 && capture.headers == 0)
+			testing.expect_value(t, code, int(Error_Code.Enhance_Your_Calm))
+		} else {
+			testing.expect_value(t, result.error, nil)
+			testing.expect(t, capture.terminals == 0 && capture.headers == 1)
+			testing.expect_value(t, code, -1)
+		}
+		assert(connection_destroy(&c) == nil)
+	}
+}
+
+// A server that goes on sending on a stream whose response it already ended
+// (half-closed remote for the client: its request body is still owed) is
+// answered with RST_STREAM STREAM_CLOSED (RFC 9113 section 5.1), and the
+// extra frame reaches the host as no event: the response stays as it was,
+// and the connection lives.
+@(test)
+h2_client_frames_after_the_response_ended_are_stream_closed :: proc(t: ^testing.T) {
+	Extra :: enum {
+		Data,
+		Headers,
+	}
+	for extra in Extra {
+		c: Connection
+		stream := test_unproductive_client(t, &c, 0, end_request = false, head = false)
+		wire: Test_Receive_Wire
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, []u8{0x88, 0x0f, 0x0d, 1, '0'})
+		capture: Test_Receive_Capture
+		result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+		testing.expect(t, result.error == nil && capture.headers == 1)
+
+		late: Test_Receive_Wire
+		switch extra {
+		case .Data:
+			test_receive_frame(&late, 0, 0, 1, []u8{'x'})
+		case .Headers:
+			test_receive_frame(&late, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, []u8{0x88})
+		}
+		after: Test_Receive_Capture
+		result = test_receive_drive(t, &c, &after, late.bytes[:late.n])
+		testing.expectf(t, after.terminals == 0, "%v: the connection ended: %v", extra, after.terminal)
+		testing.expectf(t, after.headers == 0 && after.data == 0, "%v: the extra frame became an event", extra)
+		rst := test_rst_code(&after, 1)
+		testing.expectf(t, rst == int(Error_Code.Stream_Closed), "%v: RST_STREAM %d", extra, rst)
+		code, _ := test_goaway_code(&after)
+		testing.expectf(t, code == -1, "%v: GOAWAY %d", extra, code)
+		_ = stream
+		assert(connection_destroy(&c) == nil)
+	}
+}
+
 // The connection preface is followed by a SETTINGS frame (RFC 9113 section
 // 3.4); any other first frame, a SETTINGS ACK among them, or bytes that are
 // no frame at all (a server that answers in HTTP/1.1) are an invalid preface:
@@ -5228,4 +5437,35 @@ h2_first_frame_must_be_settings :: proc(t: ^testing.T) {
 			assert(connection_destroy(&c) == nil)
 		}
 	}
+}
+
+// Unused flags are ignored (RFC 9113 section 4.1): a CONTINUATION frame with
+// END_HEADERS and the 0x1 bit, which CONTINUATION does not define, ends the
+// block and not the stream. The stream ends with the trailers after it.
+@(test)
+h2_continuation_reserved_flags_do_not_end_the_stream :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, test_receive_config(.Server), {header_sections = 2}, rt.heap_allocator()) == nil)
+	defer assert(connection_destroy(&c) == nil)
+	test_send_start(t, &c, .Server)
+	test_local_ack(t, &c)
+	block: [64]u8
+	n := test_receive_request(block[:], '0')
+	wire: Test_Receive_Wire
+	test_receive_frame(&wire, 1, 0, 1, block[:4])
+	test_receive_frame(&wire, 9, FLAG_END_HEADERS | 0x1, 1, block[4:n])
+	capture: Test_Receive_Capture
+	result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+	testing.expect_value(t, result.error, nil)
+	testing.expect_value(t, capture.headers, 1)
+	testing.expect_value(t, capture.header_ends, 0)
+	testing.expect_value(t, capture.ends, 0)
+
+	trailers: Test_Receive_Wire
+	test_receive_frame(&trailers, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, []u8{0x00, 1, 'x', 1, 'y'})
+	result = test_receive_drive(t, &c, &capture, trailers.bytes[:trailers.n])
+	testing.expect_value(t, result.error, nil)
+	testing.expect_value(t, capture.headers, 2)
+	testing.expect_value(t, capture.header_ends, 1)
+	testing.expect_value(t, capture.terminals, 0)
 }

@@ -1667,6 +1667,9 @@ test_receive_events :: proc(c: ^Connection, capture: ^Test_Receive_Capture) -> b
 			capture.settings += 1
 		case Headers_Event:
 			capture.headers += 1
+			if event.end_stream {
+				capture.header_ends += 1
+			}
 			capture.method_n = copy(capture.method[:], transmute([]u8)event.summary.method)
 			capture.field_count = len(event.summary.fields)
 			capture.never_indexed = 0
