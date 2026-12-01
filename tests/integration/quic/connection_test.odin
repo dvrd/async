@@ -2265,3 +2265,39 @@ conn_data_after_reset_within_final_size_is_ignored :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
 	testing.expect_value(t, p.server.fail_code, u64(0x6))
 }
+
+// RFC 9000 section 13.1: "An endpoint SHOULD treat receipt of an
+// acknowledgment for a packet it did not send as a connection error of type
+// PROTOCOL_VIOLATION".
+@(test)
+conn_ack_of_unsent_packet_is_protocol_violation :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	frame: [32]u8
+	at, ok := quic.encode_ack(frame[:], 0, p.server.model.spaces[2].next_send + 5, 0)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), quic.Connection_Error.Protocol)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0xa))
+}
+
+// RFC 9000 section 7.5: an endpoint that cannot buffer the CRYPTO data it is
+// sent "MUST close the connection with a CRYPTO_BUFFER_EXCEEDED error code".
+// After the handshake this endpoint holds POST_HANDSHAKE_CAP bytes.
+@(test)
+conn_post_handshake_crypto_past_the_cap_is_crypto_buffer_exceeded :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	frame: [32]u8
+	at, ok := quic.encode_crypto(frame[:], 0, quic.POST_HANDSHAKE_CAP - 1, []u8{1})
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), quic.Connection_Error.None)
+	testing.expect(t, p.server.phase != .Failed)
+	at, ok = quic.encode_crypto(frame[:], 0, quic.POST_HANDSHAKE_CAP, []u8{1})
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), quic.Connection_Error.Capacity)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0xd))
+}

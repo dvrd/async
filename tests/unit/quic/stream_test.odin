@@ -337,3 +337,45 @@ parse_keeps_the_stream_of_stream_data_blocked :: proc(t: ^testing.T) {
 	_, ok = parse_frames([]u8{0x15, 0x04})
 	testing.expect(t, !ok, "STREAM_DATA_BLOCKED without its limit")
 }
+
+// RFC 9000 section 19.3.1: ACK ranges are computed downward from the largest
+// acknowledged; a range or gap that would make a packet number negative is
+// FRAME_ENCODING_ERROR, as is a frame that ends inside a field.
+@(test)
+parse_rejects_bad_ack_ranges_and_truncation :: proc(t: ^testing.T) {
+	// Largest 10, delay 0, one more range, first range 2: [8, 10]; gap 1,
+	// range 3: [2, 5].
+	valid := []u8{0x02, 10, 0, 1, 2, 1, 3}
+	p, ok := parse_frames(valid)
+	testing.expect(t, ok && p.ack)
+	testing.expect_value(t, p.ack_n, 2)
+	testing.expect_value(t, p.ack_ranges[0], [2]u64{8, 10})
+	testing.expect_value(t, p.ack_ranges[1], [2]u64{2, 5})
+	for i in 1 ..< len(valid) {
+		_, ok = parse_frames(valid[:i])
+		testing.expect(t, !ok, "an ACK frame cut inside a field")
+	}
+	// The gap reaches packet 0 exactly, with a range of one packet.
+	p, ok = parse_frames([]u8{0x02, 10, 0, 1, 2, 6, 0})
+	testing.expect(t, ok)
+	testing.expect_value(t, p.ack_ranges[1], [2]u64{0, 0})
+	cases := [?][]u8 {
+		{0x02, 5, 0, 0, 6}, // first range past the largest
+		{0x02, 10, 0, 1, 2, 7, 0}, // gap below packet 0
+		{0x02, 10, 0, 1, 2, 1, 6}, // range below packet 0
+		{0x02, 1, 0, 1, 0, 0, 0}, // no room for any gap under packet 1
+	}
+	for c in cases {
+		_, ok = parse_frames(c)
+		testing.expect(t, !ok, "an ACK range below packet 0")
+	}
+	// ACK_ECN carries three counts after the ranges; each must be present.
+	ecn := []u8{0x03, 10, 0, 0, 2, 1, 2, 3}
+	p, ok = parse_frames(ecn)
+	testing.expect(t, ok && p.ack_ecn)
+	testing.expect_value(t, p.ecn_counts, ECN_Counts{ect0 = 1, ect1 = 2, ce = 3})
+	for i in 5 ..< len(ecn) {
+		_, ok = parse_frames(ecn[:i])
+		testing.expect(t, !ok, "an ACK_ECN frame without all three counts")
+	}
+}

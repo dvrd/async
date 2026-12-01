@@ -680,3 +680,22 @@ min_rtt_restarts_from_the_newest_sample_after_persistent_congestion :: proc(t: ^
 	testing.expect_value(t, err, Recovery_Error.None)
 	testing.expect_value(t, kept.m.min_rtt, i64(15))
 }
+
+// An ACK that arrives "before" the packet it acknowledges was sent would give
+// a negative RTT; such a sample is dropped and the estimate left as it was.
+@(test)
+rtt_sample_from_the_future_is_ignored :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	update_rtt(m, 100, 0, 200)
+	testing.expect(t, !m.has_first_rtt)
+	testing.expect_value(t, m.smoothed_rtt, K_INITIAL_RTT_MS)
+	update_rtt(m, 100, 0, 60)
+	testing.expect(t, m.has_first_rtt)
+	testing.expect_value(t, m.latest_rtt, i64(40))
+	update_rtt(m, 120, 0, 130)
+	testing.expect_value(t, m.latest_rtt, i64(40))
+	testing.expect_value(t, m.smoothed_rtt, i64(40))
+	testing.expect_value(t, m.min_rtt, i64(40))
+}
