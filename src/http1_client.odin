@@ -74,8 +74,10 @@ H1_Response :: struct {
 	status:         int,
 	version:        string,
 	headers:        []http.Header,
-	// The body's length on the wire: -1 unknown (chunked, or until the close),
-	// 0 for a response that carries none (HEAD, 204, 304, 101).
+	// The body's length: -1 when unknown (chunked, or until the close) or
+	// when it is decoded (coding is not .Identity: Content-Length counts the
+	// coded octets, not the ones h1_exchange_read returns), 0 for a response
+	// that carries none (HEAD, 204, 304, 101). As H2_Response and H3_Response.
 	content_length: i64,
 	// The Content-Encoding h1_exchange_read decodes; .Identity when the body
 	// arrives as sent.
@@ -1281,7 +1283,8 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 	case .None:
 		length = 0
 	case .Length:
-		length = i64(h.content_length)
+		// A decoded body's length is not known before it is decoded.
+		length = i64(h.content_length) if coding == .Identity else -1
 		x._remaining = h.content_length
 	case .Chunked, .EOF:
 	}

@@ -62,6 +62,8 @@ US_Route :: enum {
 	// The request's x-padded value in brackets, answered with the field
 	// x-padded set to US_PADDED, which carries SP and HTAB at either end.
 	Padded,
+	// H1_GZIP_TEXT gzip-coded, with Content-Length and Content-Encoding.
+	Gzip,
 }
 
 // The value /padded sets on its response; the peer receives "padded value".
@@ -172,6 +174,8 @@ us_route :: proc(path: string) -> US_Route {
 		return .Cookie
 	case "/padded":
 		return .Padded
+	case "/gzip":
+		return .Gzip
 	}
 
 	return .Missing
@@ -522,6 +526,21 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		assert(async.exchange_finish(&q.x) == nil)
 		assert(async.response_send(w, &q.x) == nil)
 		q.answered = true
+	case .Gzip:
+		encoded := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), context.temp_allocator)
+		assert(async.response_exchange_init(w, &q.x) == nil)
+		head := async.HTTP_Response_Head {
+			status         = 200,
+			content_length = i64(len(encoded)),
+			headers        = {{"Content-Encoding", "gzip"}},
+		}
+		assert(async.exchange_respond(&q.x, head) == nil)
+		chunk, copied := async.owned_copy_bounded(encoded, len(encoded))
+		assert(copied == nil)
+		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
+		assert(async.exchange_finish(&q.x) == nil)
+		assert(async.response_send(w, &q.x) == nil)
+		q.answered = true
 	case .Missing, .Bytes, .Big, .Huge:
 		us_answer(w, q, 404, transmute([]u8)string("missing"))
 	}
@@ -551,7 +570,7 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, 200, app.big)
 	case .Huge:
 		error = async.response_bytes(w, 200, app.huge)
-	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll, .Cookie, .Padded:
+	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip:
 		error = async.response_text(w, 404, "missing")
 	}
 	if error != nil {

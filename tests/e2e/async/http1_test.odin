@@ -831,6 +831,7 @@ H1_Spec :: struct {
 H1_Result :: struct {
 	status:   int,
 	length:   i64,
+	coding:   async.Coding,
 	body:     [512]u8,
 	body_n:   int,
 	reusable: bool,
@@ -970,7 +971,7 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 		case .Head:
 			response: async.H1_Response
 			if response, error = async.h1_exchange_head(&c.x); error == nil {
-				result.status, result.length = response.status, response.content_length
+				result.status, result.length, result.coding = response.status, response.content_length, response.coding
 				c.step = .Body
 				continue
 			}
@@ -1118,18 +1119,22 @@ h1_client_against_server :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, c.error, nil)
 	testing.expect_value(t, c.index, len(specs))
+	upload_answer := fmt.tprintf("%d %d", len(payload), h1_checksum(0, payload))
 	expected := []struct {
 		status:   int,
 		length:   i64,
 		body:     string,
 		reusable: bool,
+		coding:   async.Coding,
 	} {
-		{200, 2, "/a", true},
-		{200, -1, "chunked response body", true},
-		{200, -1, fmt.tprintf("%d %d", len(payload), h1_checksum(0, payload)), true},
-		{200, -2, H1_GZIP_TEXT, true},
-		{200, i64(len(H1_DEFERRED_ANSWER)), H1_DEFERRED_ANSWER, true},
-		{101, 0, "", false},
+		{200, 2, "/a", true, .Identity},
+		{200, -1, "chunked response body", true, .Identity},
+		{200, i64(len(upload_answer)), upload_answer, true, .Identity},
+		// Content-Length counts the gzip octets: a decoded body's length is
+		// unknown, as over HTTP/2 and HTTP/3.
+		{200, -1, H1_GZIP_TEXT, true, .Gzip},
+		{200, i64(len(H1_DEFERRED_ANSWER)), H1_DEFERRED_ANSWER, true, .Identity},
+		{101, 0, "", false, .Identity},
 	}
 	for want, i in expected {
 		got := &c.results[i]
@@ -1137,9 +1142,8 @@ h1_client_against_server :: proc(t: ^testing.T) {
 		testing.expectf(t, got.status == want.status, "exchange %d: status %d", i, got.status)
 		testing.expectf(t, string(got.body[:got.body_n]) == want.body, "exchange %d: body %q", i, string(got.body[:got.body_n]))
 		testing.expectf(t, got.reusable == want.reusable, "exchange %d: reusable %v", i, got.reusable)
-		if want.length >= 0 {
-			testing.expectf(t, got.length == want.length, "exchange %d: length %d", i, got.length)
-		}
+		testing.expectf(t, got.length == want.length, "exchange %d: length %d", i, got.length)
+		testing.expectf(t, got.coding == want.coding, "exchange %d: coding %v", i, got.coding)
 	}
 	testing.expect_value(t, string(c.tunnel[:c.tunnel_in]), "pong")
 

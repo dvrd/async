@@ -59,6 +59,9 @@ UC_Job :: struct {
 	ended:    time.Tick,
 	// Results.
 	status:   int,
+	// The head's content_length and coding.
+	length:   i64,
+	coding:   async.Coding,
 	protocol: async.Protocol,
 	bound:    bool,
 	received: [dynamic]u8,
@@ -287,7 +290,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 			return
 		}
 		j.head = true
-		j.status = head.status
+		j.status, j.length, j.coding = head.status, head.content_length, head.coding
 		for field in head.headers {
 			if strings.equal_fold(field.name, "x-padded") {
 				j.padded_len = copy(j.padded[:], field.value)
@@ -425,6 +428,51 @@ client_picks_the_protocol :: proc(t: ^testing.T) {
 		} else {
 			testing.expectf(t, string(j.received[:]) == string(body), "client %d: echoed %d bytes", j.client, len(j.received))
 		}
+	}
+	uc_free(&run)
+	uc_site_stop(t, site)
+}
+
+// A gzip body the client decodes has no known length on any protocol: the
+// server's Content-Length counts the coded octets (RFC 9110 section 8.6), so
+// the head reports -1 and the coding, as Client_Response documents, and the
+// body reads decoded.
+@(test)
+client_reports_no_length_for_a_decoded_body :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !uc_site_start(t, site, &r, {.HTTP1, .H2}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}, http1 = {decode = {.Gzip}}},
+		{dial = dial, protocols = {.H2}, http2 = {decode = {.Gzip}}},
+	}
+	expected := [?]async.Protocol{.HTTP1, .H2}
+	jobs: [len(configs)]UC_Job
+	for i in 0 ..< len(configs) {
+		jobs[i] = {client = i, method = .GET, path = "/gzip"}
+	}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	for &j in jobs {
+		want := expected[j.client]
+		testing.expectf(t, j.error == nil, "%v: %v %v", want, j.error, j.failure)
+		testing.expectf(t, j.bound && j.protocol == want, "ran on %v (want %v)", j.protocol, want)
+		testing.expectf(t, j.status == 200, "%v: status %d", want, j.status)
+		testing.expectf(t, j.length == -1, "%v: content_length %d", want, j.length)
+		testing.expectf(t, j.coding == .Gzip, "%v: coding %v", want, j.coding)
+		testing.expectf(t, string(j.received[:]) == H1_GZIP_TEXT, "%v: body %q", want, string(j.received[:]))
 	}
 	uc_free(&run)
 	uc_site_stop(t, site)
