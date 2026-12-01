@@ -702,6 +702,51 @@ qpack_only_known_critical_stream_resets_are_connection_errors :: proc(t: ^testin
 	}
 }
 
+// A control, QPACK encoder or QPACK decoder stream the server ends with FIN
+// fails the client's connection as H3_CLOSED_CRITICAL_STREAM (RFC 9114
+// section 6.2.1, RFC 9204 section 4.2); a reserved (grease) stream that ends
+// is dropped quietly.
+@(test)
+h3_client_critical_stream_closed_with_fin :: proc(t: ^testing.T) {
+	Case :: struct {
+		wire:     []u8,
+		critical: bool,
+	}
+
+	for sample in ([]Case {
+			{{u8(STREAM_CONTROL)}, true},
+			{{u8(STREAM_CONTROL), 0x04, 0x00}, true},
+			{{u8(STREAM_ENCODER)}, true},
+			{{u8(STREAM_ENCODER), 0x20}, true},
+			{{u8(STREAM_DECODER)}, true},
+			{{u8(STREAM_DECODER), 0x40}, true},
+			{{0x21}, false},
+			{{0x21, 0x01, 0x02}, false},
+		}) {
+		c := new(Client)
+		assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+		stream := &c.streams[0]
+		stream^ = {
+			used = true,
+			id   = 3,
+			fin  = true,
+		}
+		stream.n = copy(stream.buf[:], sample.wire)
+		accepted := client_application_uni(c, stream)
+		reason := string(c.reason_buf[:c.reason_len])
+		testing.expectf(t, accepted != sample.critical && c.dead == sample.critical, "% x: dead %v (%q)", sample.wire, c.dead, reason)
+
+		if sample.critical {
+			testing.expectf(t, c.err == .Protocol && reason == "critical stream closed", "% x: %v %q", sample.wire, c.err, reason)
+		} else {
+			testing.expect(t, stream.discard && stream.parsed == stream.n)
+		}
+
+		qpack_transport_destroy(&c.qpack)
+		free(c)
+	}
+}
+
 Qpack_Cancel_Probe :: struct {
 	released, dropped, handled: int,
 }

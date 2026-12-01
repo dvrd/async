@@ -468,6 +468,48 @@ h3_server_control_stream_skips_large_unknown_frames :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.contains(s.reason, "H3_Id_Error"), "closed for %q", s.reason)
 }
 
+// A control, QPACK encoder or QPACK decoder stream the client ends with FIN
+// is a connection error H3_CLOSED_CRITICAL_STREAM (RFC 9114 section 6.2.1,
+// RFC 9204 section 4.2), whether it ends right after its type or after a
+// frame. A reserved (grease) stream that ends is dropped quietly.
+@(test)
+h3_server_critical_stream_closed_with_fin :: proc(t: ^testing.T) {
+	Case :: struct {
+		wire:     []u8,
+		critical: bool,
+	}
+
+	for sample in ([]Case {
+			{{u8(STREAM_CONTROL)}, true},
+			{{u8(STREAM_CONTROL), 0x04, 0x00}, true},
+			{{u8(STREAM_ENCODER)}, true},
+			{{u8(STREAM_ENCODER), 0x20}, true},
+			{{u8(STREAM_DECODER)}, true},
+			{{u8(STREAM_DECODER), 0x40}, true},
+			{{0x21}, false},
+			{{0x21, 0x01, 0x02}, false},
+		}) {
+		s := new(Live)
+		assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+		slot := live_in_stream(s, 2)
+		assert(live_slot_buffer(s, slot))
+		slot.contig = copy(slot.buf, sample.wire)
+		slot.fin = true
+		live_h3_stream(s, slot)
+		testing.expectf(t, s.dead == sample.critical, "% x: dead %v (%q)", sample.wire, s.dead, s.reason)
+
+		if sample.critical {
+			testing.expectf(t, strings.contains(s.reason, "H3_Closed_Critical_Stream"), "% x: closed for %q", sample.wire, s.reason)
+		} else {
+			testing.expect(t, slot.discard && slot.parsed == slot.contig)
+		}
+
+		live_slot_free(s, slot)
+		qpack_transport_destroy(&s.qpack)
+		free(s)
+	}
+}
+
 // An expired receive timeout is reported as .Would_Block (EAGAIN) by the
 // fork: live_step must take it, like .Timeout, as a quiet turn.
 @(test)
