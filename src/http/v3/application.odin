@@ -873,8 +873,10 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	}
 
 	if slot.fin {
+		// A stream that ends inside a frame is H3_FRAME_ERROR (RFC 9114
+		// section 7.1), as the CONNECT path above reports it.
 		if slot.frame_active || slot.parsed != slot.contig {
-			die(s, "incomplete request")
+			die_h3(s, "incomplete request", connection_error(.H3_Frame_Error))
 			return false
 		}
 

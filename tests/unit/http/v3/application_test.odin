@@ -2090,6 +2090,26 @@ w4_release_without_on_request :: proc(t: ^testing.T) {
 	testing.expectf(t, probe.calls[1] > 0 || probe.releases[1] == 0, "request b: on_request %d, on_request_release %d", probe.calls[1], probe.releases[1])
 }
 
+
+// A request stream that ends inside a frame is H3_FRAME_ERROR (RFC 9114
+// section 7.1), not an internal error.
+@(test)
+h3_request_ending_inside_a_frame_is_a_frame_error :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	slot := live_in_stream(s, 0)
+	assert(live_slot_buffer(s, slot))
+	defer live_slot_free(s, slot)
+	// An unknown frame of 10 octets of which 2 arrive before the end.
+	slot.contig = copy(slot.buf, []u8{0x21, 0x0a, 1, 2})
+	slot.fin = true
+	testing.expect(t, !live_request_frames(s, slot) && s.dead)
+	testing.expectf(t, strings.contains(s.reason, "H3_Frame_Error"), "closed for %q", s.reason)
+	live_release(s, slot)
+}
+
 // SETTINGS on a request stream is H3_FRAME_UNEXPECTED, even when its payload
 // is malformed: the type is admitted before the payload is validated.
 @(test)
