@@ -793,12 +793,17 @@ socket_authentication_error :: proc(failure: Error) -> Error {
 	return Protocol_Error.Internal_Error
 }
 
-// Upstream's translation of a chain verification failure into its alert.
+// A chain verification failure as its alert (RFC 8446 section 6.2): a
+// signature that does not verify is bad_certificate, a signature algorithm
+// this side cannot verify unsupported_certificate, and only a validity
+// period that excludes now certificate_expired.
 @(private, require_results)
 socket_chain_error :: proc(failure: x509.Error) -> Error {
 	alert: Alert_Description
 	#partial switch failure {
-	case .Signature_Invalid, .Unsupported_Algorithm, .Not_Yet_Valid, .Expired:
+	case .Unsupported_Algorithm:
+		alert = .Unsupported_Certificate
+	case .Not_Yet_Valid, .Expired:
 		alert = .Certificate_Expired
 	case .Unknown_Authority:
 		alert = .Unknown_Ca
