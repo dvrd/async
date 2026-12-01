@@ -185,6 +185,12 @@ H3_Listener_Config :: struct {
 	// Advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 9220), so a client may
 	// open tunnels with :protocol (h3_tunnel_accept).
 	enable_connect_protocol:     bool,
+	// Never send 100 (Continue), as H1_Server_Config.no_continue. The zero
+	// value sends it as soon as the head of a request that carries expect:
+	// 100-continue is decoded, since the handler sees the request only once
+	// its body is whole, unless the body or a response came first (RFC 9110
+	// section 10.1.1).
+	no_continue:                 bool,
 	// Allocates the facade's request records; the capsule takes the same
 	// allocator. It must be usable from any worker. Zero is context.allocator
 	// at h3_listener_begin.
@@ -1148,6 +1154,7 @@ h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Conf
 	live.qpack = config.qpack
 	live.ecn = config.ecn
 	live.enable_connect_protocol = config.enable_connect_protocol
+	live.no_continue = config.no_continue
 	live.handshake_admit = config.handshake_admit
 	live.handshake_release = config.handshake_release
 	live.handshake_user = config.handshake_user

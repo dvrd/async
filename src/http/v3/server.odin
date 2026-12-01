@@ -122,6 +122,11 @@ Live_Config :: struct {
 	early_request_data:      rawptr,
 	reset:                   ^quic.Reset_Secrets,
 	enable_connect_protocol: bool,
+	// Never send 100 (Continue). The zero value queues it as soon as the head
+	// of a request that carries expect: 100-continue is decoded (the handler
+	// sees the request once its body is whole), and drops it when the body
+	// or a response came before any of it was written.
+	no_continue:             bool,
 	tickets:                 ^tls.Server_Ticket_Config,
 	ecn:                     bool,
 	client_auth:             ^tls.Client_Auth_Config,

@@ -814,7 +814,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			// The handler sees the request once its body is whole, so a client
 			// that waits for 100 (Continue) before it sends the body is told to
 			// send it now (RFC 9110 section 10.1.1).
-			if slot.request.protocol == "" && !slot.fin && request_expects_continue(slot.request.headers) {
+			if live_owes_continue(s, slot) {
 				if !live_interim_continue(s, slot) {
 					return false
 				}
@@ -1176,6 +1176,18 @@ request_expects_continue :: proc(headers: []Field) -> bool {
 	}
 
 	return false
+}
+
+// Whether slot's request, whose head was just decoded, gets a 100 (Continue):
+// it carries expect: 100-continue, its body has not ended with the head, it
+// is no tunnel, and the listener sends 100 (Live_Config.no_continue).
+live_owes_continue :: proc(s: ^Live, slot: ^In_Stream) -> bool {
+	return(
+		!s.config.no_continue &&
+		slot.request.protocol == "" &&
+		!slot.fin &&
+		request_expects_continue(slot.request.headers)
+	)
 }
 
 // Encodes the 100 (Continue) head of slot's request into slot.interim, which

@@ -116,6 +116,11 @@ H2_Server_Config :: struct {
 	// Advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441), so a client may
 	// open tunnels with :protocol (h2_tunnel_accept).
 	enable_connect_protocol: bool,
+	// Never send 100 (Continue), as H1_Server_Config.no_continue. The zero
+	// value sends it at the handler's first body read of a request that
+	// carries expect: 100-continue, unless a response was committed or body
+	// octets already came (RFC 9110 section 10.1.1).
+	no_continue:             bool,
 	// Bytes read from the Stream before the engine takes them. Zero is
 	// H2_DEFAULT_INGRESS.
 	ingress_bytes:           int,
@@ -2818,7 +2823,8 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 		st.request.content_length = i64(length)
 	}
 	st.input.end = event.end_stream
-	st.expects_continue = !event.end_stream && st.request.protocol == "" && h2_expects_continue(st.request.headers)
+	st.expects_continue =
+		!s._config.no_continue && !event.end_stream && st.request.protocol == "" && h2_expects_continue(st.request.headers)
 	st.dirty = true
 	st.deadline = h2_server_stream_deadline(s, st)
 	if st.request.content_length > s._config.max_request_body_bytes && st.request.protocol == "" {

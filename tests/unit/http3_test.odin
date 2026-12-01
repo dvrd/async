@@ -51,6 +51,7 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 			qpack = {table_capacity = 4096, blocked_streams = 8},
 			ecn = true,
 			enable_connect_protocol = true,
+			no_continue = true,
 			receive_buffer_bytes = 1 << 20,
 			request_idle_timeout = 7 * time.Second,
 			response_min_rate = 2048,
@@ -67,6 +68,7 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 	testing.expect(t, live.max_connections == 8 && live.max_connections_per_address == 2 && live.retry_above == 4)
 	testing.expect(t, live.max_request_body == 1 << 20 && live.max_request_fields == 64 && live.max_request_field_bytes == 8192)
 	testing.expect(t, live.qpack.table_capacity == 4096 && live.ecn && live.enable_connect_protocol)
+	testing.expect(t, live.no_continue, "no_continue reaches the capsule")
 	live, valid = h3_listen_config_resolve({endpoint = endpoint, certificates = certs, receive_buffer_bytes = H3_RECEIVE_BUFFER_OFF})
 	testing.expect(t, valid, "the receive buffer left to the system")
 	testing.expect_value(t, http3.listener_receive_buffer(live), 0)

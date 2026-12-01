@@ -2271,3 +2271,35 @@ h2_server_sends_100_continue_at_the_first_body_read :: proc(t: ^testing.T) {
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
 }
+
+// H2_Server_Config.no_continue: a request with expect: 100-continue whose
+// handler reads its body gets no 100 (Continue) head, only its answer once
+// the client sent the body on its own.
+@(test)
+h2_server_no_continue_sends_no_interim :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {no_continue = true})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+	expect := []hpack.Field{{"expect", "100-continue", false}}
+
+	echo := h2e_client_open(&cl, "POST", "/echo", false, extra = expect)
+	if testing.expect(t, echo != nil, "opened the POST") {
+		// The handler reads at once; a 100 would come well within this.
+		testing.expect(t, !h2e_client_until(&cl, echo, h2e_interim, 500 * time.Millisecond), "no head came")
+		testing.expect_value(t, echo.interims, 0)
+		testing.expect(t, h2e_client_send(&cl, echo, "body", true), "sent the body")
+		testing.expect(t, h2e_client_until(&cl, echo, h2e_ended, 10 * time.Second), "answered")
+		testing.expect_value(t, echo.status, 200)
+		testing.expect_value(t, string(echo.data[:]), "body")
+		testing.expect_value(t, echo.interims, 0)
+	}
+	testing.expect(t, !cl.eof && !cl.goaway, "the connection stayed open")
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}

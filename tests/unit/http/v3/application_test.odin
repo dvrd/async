@@ -2290,3 +2290,30 @@ h3_request_expects_continue_matches_the_one_expectation :: proc(t: ^testing.T) {
 	testing.expect(t, !request_expects_continue({{"x-expect", "100-continue", false}}))
 	testing.expect(t, !request_expects_continue(nil))
 }
+
+// A request whose head carries expect: 100-continue gets a 100 (Continue)
+// unless the listener's no_continue is set, its body ended with the head, or
+// it opens a tunnel.
+@(test)
+h3_live_owes_continue_unless_turned_off :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	slot := new(In_Stream)
+	defer free(slot)
+	expect := []Field{{"expect", "100-continue", false}}
+	slot.request.headers = expect
+	testing.expect(t, live_owes_continue(s, slot), "a request that waits for 100")
+
+	s.config.no_continue = true
+	testing.expect(t, !live_owes_continue(s, slot), "no_continue")
+	s.config.no_continue = false
+
+	slot.fin = true
+	testing.expect(t, !live_owes_continue(s, slot), "a body that ended with the head")
+	slot.fin = false
+	slot.request.protocol = "websocket"
+	testing.expect(t, !live_owes_continue(s, slot), "a tunnel")
+	slot.request.protocol = ""
+	slot.request.headers = nil
+	testing.expect(t, !live_owes_continue(s, slot), "no expectation")
+}

@@ -400,6 +400,22 @@ server_holds_a_request_it_answered :: proc(t: ^testing.T) {
 	testing.expect(t, !conn.active && seen.calls == 1, "released when the connection ended")
 }
 
+// Server_Config.no_continue turns the automatic 100 (Continue) off over every
+// protocol; a protocol's own setting stays when the server's is off.
+@(test)
+server_no_continue_reaches_every_protocol :: proc(t: ^testing.T) {
+	resolved, valid := server_config_resolve(nil, {no_continue = true})
+	testing.expect(t, valid, "valid")
+	testing.expect(t, resolved.http1.no_continue, "HTTP/1.1 sends no 100")
+	testing.expect(t, resolved.http2.no_continue, "HTTP/2 sends no 100")
+	testing.expect(t, resolved.http3.no_continue, "HTTP/3 sends no 100")
+	resolved, _ = server_config_resolve(nil, {})
+	testing.expect(t, !resolved.http1.no_continue && !resolved.http2.no_continue && !resolved.http3.no_continue, "off by default")
+	resolved, _ = server_config_resolve(nil, {http2 = {no_continue = true}})
+	testing.expect(t, resolved.http2.no_continue, "a protocol's own setting stays")
+	testing.expect(t, !resolved.http1.no_continue && !resolved.http3.no_continue, "and reaches no other protocol")
+}
+
 // Server_Config.websocket advertises extended CONNECT on HTTP/2 and HTTP/3,
 // and ws_accept refuses what is not a request record.
 @(test)

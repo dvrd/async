@@ -126,6 +126,12 @@ Server_Config :: struct {
 	// (each stays set when the caller set it), so the server advertises
 	// extended CONNECT (RFC 8441, RFC 9220). HTTP/1.1 upgrades need nothing.
 	websocket:         bool,
+	// Never send 100 (Continue) to a request that carries expect:
+	// 100-continue, over any protocol: sets http1.no_continue,
+	// http2.no_continue and http3.no_continue (each stays set when the
+	// caller set it). The zero value sends it as each protocol's no_continue
+	// describes.
+	no_continue:       bool,
 	// Allocates connection records, connection tasks and request records. Zero
 	// is context.allocator at server_begin. It must be usable from any worker.
 	allocator:         mem.Allocator,
@@ -1418,6 +1424,11 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	if result.websocket {
 		result.http2.enable_connect_protocol = true
 		result.http3.enable_connect_protocol = true
+	}
+	if result.no_continue {
+		result.http1.no_continue = true
+		result.http2.no_continue = true
+		result.http3.no_continue = true
 	}
 	result.http1.scope = result.scope
 	result.http1.connection_limits = result.connection_limits

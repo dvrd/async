@@ -746,6 +746,64 @@ server_answers_expect_continue_over_each_protocol :: proc(t: ^testing.T) {
 	us_end(t, app)
 }
 
+// Server_Config.no_continue reaches every protocol: no 100 (Continue) comes,
+// so curl sends the body only once its --expect100-timeout (2 s) ran out, and
+// the POST is still answered.
+@(test)
+server_no_continue_sends_no_100_over_each_protocol :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	curl, has_curl := interop_curl(t, .Curl_HTTP3)
+	if !has_curl {
+		return
+	}
+	work, made := os.make_directory_temp("", "async-server-no-continue-*", context.temp_allocator)
+	if !testing.expect(t, made == nil, "work directory") {
+		return
+	}
+	defer os.remove_all(work)
+	upload := make([]u8, US_ECHO_BYTES, context.temp_allocator)
+	for &c, i in upload {
+		c = u8('a' + (i * 7) % 26)
+	}
+	upload_path := strings.concatenate({work, "/upload"}, context.temp_allocator)
+	testing.expect(t, os.write_entire_file(upload_path, upload) == nil, "upload file")
+
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2, .H3}, no_continue = true}) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	flags := [async.Protocol]string {
+		.HTTP1 = "--http1.1",
+		.H2    = "--http2",
+		.H3    = "--http3-only",
+	}
+	for p in async.Protocol {
+		port := app.quic_port if p == .H3 else app.port
+		echoed_path := strings.concatenate({work, "/echoed"}, context.temp_allocator)
+		post := [?]string {
+			curl, flags[p], "-k", "-sS", "--max-time", "60", "--expect100-timeout", "2",
+			"-H", "Expect: 100-continue", "-w", "%{response_code}",
+			"--data-binary", strings.concatenate({"@", upload_path}, context.temp_allocator),
+			"-o", echoed_path, fmt.tprintf("https://127.0.0.1:%d/echo", port),
+		}
+		start := time.tick_now()
+		code, output, ok := h3e_execute(post[:])
+		elapsed := time.tick_since(start)
+		testing.expectf(t, ok && code == 0 && output == "200", "%v POST: %d %s", p, code, output)
+		testing.expectf(t, elapsed >= 1900 * time.Millisecond, "%v: the body waited out the client's timer (%v)", p, elapsed)
+		echoed, read_error := os.read_entire_file_from_path(echoed_path, context.temp_allocator)
+		testing.expectf(t, read_error == nil && string(echoed) == string(upload), "%v echoed the body (%d bytes)", p, len(echoed))
+	}
+	us_stop(t, app)
+	us_end(t, app)
+}
+
 // Cleartext: HTTP/1.1 with keep-alive, where each request sees request_closed
 // after its response, and HTTP/2 with prior knowledge when the server speaks
 // nothing else.
