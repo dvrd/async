@@ -4760,6 +4760,53 @@ h2_a_skipped_lower_stream_is_a_protocol_error :: proc(t: ^testing.T) {
 	}
 }
 
+// A stream that ended both ways and was reaped is closed: DATA or HEADERS on
+// it is a connection error of type STREAM_CLOSED (RFC 9113 section 5.1;
+// h2spec 5.1/11 and 5.1/12), as on a stream still tracked and as nghttp2 and
+// Go answer it, not a frame silently dropped. Reaping waits for the grace of
+// a reset of ours, so the peer had no frame of it in flight.
+@(test)
+h2_frames_on_a_reaped_stream_are_stream_closed :: proc(t: ^testing.T) {
+	block: [64]u8
+	n := test_receive_request(block[:], '0')
+	for data in ([2]bool{false, true}) {
+		c: Connection
+		capture: Test_Receive_Capture
+		test_unproductive_server(t, &c, &capture, 8)
+		wire: Test_Receive_Wire
+		test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block[:n])
+		assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error == nil)
+		handle, found := stream_map_find(&c._state._streams, 1)
+		assert(found)
+		response := [1]hpack.Field{{":status", "204", false}}
+		assert(connection_send_headers(&c, handle, response[:], true) == nil)
+		capture = {}
+		test_lifecycle_pump(t, &c, &capture)
+		assert(connection_reap(&c, handle) == nil)
+		capture = {}
+		late: Test_Receive_Wire
+		if data {
+			test_receive_frame(&late, 0, 0, 1, []u8{'x'})
+		} else {
+			test_receive_frame(&late, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block[:n])
+		}
+		result := test_receive_drive(t, &c, &capture, late.bytes[:late.n])
+		code, _ := test_goaway_code(&capture)
+		testing.expectf(
+			t,
+			result.scope == .Connection && result.error == Error_Code.Stream_Closed,
+			"DATA %v: %v %v",
+			data,
+			result.error,
+			result.scope,
+		)
+		testing.expectf(t, code == int(Error_Code.Stream_Closed), "DATA %v: GOAWAY %d", data, code)
+		testing.expect_value(t, capture.headers, 0)
+		assert(connection_destroy(&c) == nil)
+	}
+}
+
 // DATA that is nothing but padding makes no request progress and is charged.
 @(test)
 h2_padding_only_data_spends_the_budget :: proc(t: ^testing.T) {
@@ -4942,10 +4989,13 @@ h2_faulty_frames_on_a_refused_stream_are_not_reset_again :: proc(t: ^testing.T) 
 	testing.expect(t, !found)
 
 	// WINDOW_UPDATE with a zero increment, a short PRIORITY: both are stream
-	// errors, and both name a stream that was already reset.
+	// errors, and both name a stream that was already reset. DATA and
+	// trailers the peer sent before it read the refusal are dropped.
 	wire = {}
 	test_receive_frame(&wire, 8, 0, 3, []u8{0, 0, 0, 0})
 	test_receive_frame(&wire, 2, 0, 3, []u8{0, 0, 0, 0})
+	test_receive_frame(&wire, 0, 0, 3, []u8{'x'})
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 3, []u8{0x40, 1, 'a', 1, 'b'})
 	test_receive_frame(&wire, 6, 0, 0, []u8{1, 2, 3, 4, 5, 6, 7, 8})
 	result = test_receive_drive(t, &c, &capture, wire.bytes[:wire.n], 64)
 	testing.expect_value(t, result.error, nil)

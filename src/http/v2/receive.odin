@@ -1012,11 +1012,17 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 				// A new stream's identifier must be above every one the peer
 				// used (RFC 9113 section 5.1.1): this one never opened.
 				return {}, {work_used = 1, error = .Protocol_Error, scope = .Connection}
-			case .Opened, .Refused, .Unknown:
+			case .Opened:
+				// HEADERS on a stream that closed and was reaped: STREAM_CLOSED
+				// (section 5.1), as nghttp2 and Go answer it. A reaped stream
+				// is past the grace of any reset of ours.
+				return {}, {work_used = 1, error = .Stream_Closed, scope = .Connection}
+			case .Refused, .Unknown:
 			}
 			// No retained slot does not mean no compression effects. A stream
-			// that was opened stays closed; minimally process in-flight field
-			// blocks without reopening a stream or sending another reset.
+			// refused or ignored untracked, or too old to be remembered,
+			// stays closed; minimally process in-flight field blocks without
+			// reopening a stream or sending another reset.
 			input.disposition = .Decode_And_Discard
 			return input, {}
 		}
@@ -1161,7 +1167,11 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				case .Skipped:
 					// DATA on a stream that never opened (RFC 9113 section 5.1).
 					return {work_used = 1, error = .Protocol_Error, scope = .Connection}
-				case .Opened, .Refused, .Unknown:
+				case .Opened:
+					// DATA on a stream that closed and was reaped, past the grace
+					// of any reset of ours: STREAM_CLOSED (section 5.1).
+					return {work_used = 1, error = .Stream_Closed, scope = .Connection}
+				case .Refused, .Unknown:
 				}
 				// DATA for a stream that is gone advances nothing.
 				if receive_unproductive_spend(s) {
