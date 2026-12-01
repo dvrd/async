@@ -12,7 +12,9 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 
-ROLE :: h2.Role.Client
+// One program plays either side of the interop suite: the server curl drives,
+// or the client of the nghttp2 peer. The suite builds it once per role.
+ROLE :: h2.Role.Client when #config(HTTP2_CLIENT, false) else h2.Role.Server
 Record :: struct {
 	handle:       h2.Stream_Handle,
 	method:       [64]u8,
@@ -112,6 +114,20 @@ finish_record :: proc(s: ^State, r: ^Record) {
 			s.cheap_done_ms = r.done_ms
 		}
 	}
+}
+// stream_gone reports a send refused because the peer already ended the
+// stream: curl resets a stream at --max-filesize, so a send racing that reset
+// finds the stream closed. The Reset_Event follows and finds the record done.
+// Only the server meets it: the nghttp2 peer never resets a stream mid-body.
+stream_gone :: proc(error: h2.Error) -> bool {
+	return ROLE == .Server && (error == h2.HTTP2_Error.Closed || error == .Invalid_State || error == .Invalid_Input)
+}
+// abandon_record drops what a record still holds once its stream is gone.
+abandon_record :: proc(s: ^State, r: ^Record) {
+	r.reset_sent = true
+	owned.destroy(&r.chunk)
+	_ = h2.connection_read_drop(&s.c, r.handle)
+	finish_record(s, r)
 }
 // Reads what a client record's stream holds, unless it is held, checking
 // the body's pattern.
@@ -352,6 +368,11 @@ server_headers :: proc(s: ^State, r: ^Record) -> bool {
 
 	if error == h2.HTTP2_Error.Limit_Exceeded {
 		return false
+	}
+
+	if stream_gone(error) {
+		abandon_record(s, r)
+		return true
 	}; assert(error == nil); r.headers_sent = true; return true
 }
 submit_chunk :: proc(s: ^State, r: ^Record, amount: int) -> bool {
@@ -366,6 +387,11 @@ submit_chunk :: proc(s: ^State, r: ^Record, amount: int) -> bool {
 
 	if error == h2.HTTP2_Error.Limit_Exceeded {
 		return false
+	}
+
+	if stream_gone(error) {
+		abandon_record(s, r)
+		return true
 	}; assert(error == nil); r.body_at += amount; return true
 }
 app_step :: proc(s: ^State) -> bool {
@@ -443,6 +469,12 @@ app_step :: proc(s: ^State) -> bool {
 						continue
 					}
 
+					if stream_gone(error) {
+						abandon_record(s, &r)
+						progress = true
+						continue
+					}
+
 					assert(error == nil)
 					r.body_at += n
 				}
@@ -480,6 +512,12 @@ app_step :: proc(s: ^State) -> bool {
 					continue
 				}
 
+				if stream_gone(error) {
+					abandon_record(s, &r)
+					progress = true
+					continue
+				}
+
 				assert(error == nil)
 				r.trailers_sent = true
 				finish_record(s, &r)
@@ -494,7 +532,7 @@ write_output :: proc(s: ^State) -> bool {
 	progress := false
 	widths := [3]int{997, 4093, 257}
 
-	for i in 0 ..< 64 {
+	for _ in 0 ..< 64 {
 		view, ok := h2.connection_output_front(&s.c)
 
 		if !ok {
@@ -758,12 +796,10 @@ main :: proc() {
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	allocator := mem.tracking_allocator(&track)
 	socket: net.TCP_Socket
-	listener: net.TCP_Socket
 
 	when ROLE == .Server {
-		bound, e := net.listen_tcp({net.IP4_Loopback, port})
+		listener, e := net.listen_tcp({net.IP4_Loopback, port})
 		assert(e == nil)
-		listener = bound
 		endpoint, be := net.bound_endpoint(listener)
 		assert(be == .None)
 		fmt.printf("{{\"event\":\"ready\",\"role\":\"server\",\"address\":\"127.0.0.1:%d\"}}\n", endpoint.port)

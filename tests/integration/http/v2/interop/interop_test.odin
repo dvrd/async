@@ -9,8 +9,9 @@ import "core:testing"
 import "core:time"
 
 // The engine against HTTP/2 implementations this package did not write: curl
-// (libcurl on nghttp2) as the client of tests/v2/server, and a libnghttp2
-// server (tests/v2/peer_nghttp2.c) for tests/v2/client. Both run cleartext
+// (libcurl on nghttp2) as the client of tests/integration/http/v2/endpoint
+// built as a server, and a libnghttp2 server (peer_nghttp2.c) for the same
+// program built as a client. Both run cleartext
 // HTTP/2 with prior knowledge on loopback, so no TLS stands between the codecs.
 //
 // The suite needs a curl built with nghttp2, clang and libnghttp2;
@@ -43,15 +44,16 @@ execute :: proc(command: []string) -> (exit: int, output: string, ok: bool) {
 	return state.exit_code, strings.concatenate({string(stdout), string(stderr)}, context.temp_allocator), true
 }
 
-// Builds one of the native programs beside this suite. The runner's compiler
-// wrapper supplies the staged shared collection.
+// Builds the endpoint program beside this suite in one role. The runner's
+// compiler wrapper supplies the staged shared collection.
 @(private)
 build_native :: proc(t: ^testing.T, role, binary: string) -> bool {
-	source := strings.concatenate({#directory, "/../", role}, context.temp_allocator)
+	source := strings.concatenate({#directory, "/../endpoint"}, context.temp_allocator)
+	define := "-define:HTTP2_CLIENT=true" if role == "client" else "-define:HTTP2_CLIENT=false"
 	out := strings.concatenate({"-out:", binary}, context.temp_allocator)
-	exit, output, ok := execute({setting("ODIN", "odin"), "build", source, "-thread-count:1", "-warnings-as-errors", out})
+	exit, output, ok := execute({setting("ODIN", "odin"), "build", source, "-thread-count:1", "-vet", "-warnings-as-errors", define, out})
 
-	return testing.expectf(t, ok && exit == 0, "building tests/integration/http/v2/%s: %s", role, output)
+	return testing.expectf(t, ok && exit == 0, "building tests/integration/http/v2/endpoint as the %s: %s", role, output)
 }
 
 // Starts a peer whose stdout, one JSON event per line, goes to log_path.
