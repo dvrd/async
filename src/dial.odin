@@ -610,14 +610,22 @@ error_from_dns :: proc(e: DNS_Error) -> Error {
 	return net.Resolve_Error.Unable_To_Resolve
 }
 
-// An address policy that refuses loopback, private, link-local, shared,
-// multicast, reserved and unspecified addresses, IPv4 and IPv6 (with
-// IPv4-mapped and NAT64 forms), so a dial reaches only the public internet. One
+// An address policy that refuses every address the IANA special-purpose
+// registries do not mark globally reachable, and the forms that embed or
+// route to one, IPv4 and IPv6, so a dial reaches only the public internet. One
 // refused address refuses the whole set, and so does an empty set.
 //
 // IPv4: 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
-// 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 and 240.0.0.0/4. IPv6: ::, ::1,
-// fe80::/10, fc00::/7, ff00::/8 and 64:ff9b::/96, as surf's public-only policy does.
+// 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24 (6to4 relays),
+// 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4
+// and 240.0.0.0/4.
+//
+// IPv6: ::/96 (unspecified, loopback and IPv4-compatible), ::ffff:0:0/96
+// (IPv4-mapped) and 2002::/16 (6to4) by the IPv4 address they carry,
+// ::ffff:0:0:0/96 (IPv4-translated), 64:ff9b::/96 and 64:ff9b:1::/48 (NAT64),
+// 100::/64 (discard), 100:0:0:1::/64 (dummy), 2001::/32 (Teredo), 2001:2::/48
+// (benchmarking), 2001:db8::/32 and 3fff::/20 (documentation), 5f00::/16
+// (SRv6), fc00::/7, fe80::/10, fec0::/10 and ff00::/8.
 address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool {
 	ip4_refused :: proc(ip: net.IP4_Address) -> bool {
 		switch {
@@ -629,7 +637,17 @@ address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawpt
 			return true
 		case ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31:
 			return true
+		case ip[0] == 192 && ip[1] == 0 && (ip[2] == 0 || ip[2] == 2):
+			return true
+		case ip[0] == 192 && ip[1] == 88 && ip[2] == 99:
+			return true
 		case ip[0] == 192 && ip[1] == 168:
+			return true
+		case ip[0] == 198 && (ip[1] == 18 || ip[1] == 19):
+			return true
+		case ip[0] == 198 && ip[1] == 51 && ip[2] == 100:
+			return true
+		case ip[0] == 203 && ip[1] == 0 && ip[2] == 113:
 			return true
 		case ip[0] >= 224:
 			return true
@@ -638,20 +656,42 @@ address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawpt
 	}
 
 	ip6_refused :: proc(ip: net.IP6_Address) -> bool {
-		if ip == {} || ip == net.IP6_Loopback {
-			return true
+		w: [8]u16
+		for word, i in ip {
+			w[i] = u16(word)
 		}
-		first := u16(ip[0])
-		if first & 0xffc0 == 0xfe80 || first & 0xfe00 == 0xfc00 || first & 0xff00 == 0xff00 {
-			return true
+		embedded :: proc(hi, lo: u16) -> net.IP4_Address {
+			return {u8(hi >> 8), u8(hi), u8(lo >> 8), u8(lo)}
 		}
-		zero_prefix := u16(ip[2]) == 0 && u16(ip[3]) == 0 && u16(ip[4]) == 0 && u16(ip[5]) == 0
-		if first == 0x0064 && u16(ip[1]) == 0xff9b && zero_prefix {
+		switch {
+		case w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0:
+			switch w[5] {
+			case 0:
+				// ::/96: unspecified, loopback, IPv4-compatible.
+				return true
+			case 0xffff:
+				return ip4_refused(embedded(w[6], w[7]))
+			}
+			return false
+		case w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0xffff && w[5] == 0:
 			return true
-		}
-		if first == 0 && u16(ip[1]) == 0 && u16(ip[2]) == 0 && u16(ip[3]) == 0 && u16(ip[4]) == 0 && u16(ip[5]) == 0xffff {
-			hi, lo := u16(ip[6]), u16(ip[7])
-			return ip4_refused({u8(hi >> 8), u8(hi), u8(lo >> 8), u8(lo)})
+		case w[0] == 0x0064 && w[1] == 0xff9b && w[2] == 0 && w[3] == 0 && w[4] == 0 && w[5] == 0:
+			return true
+		case w[0] == 0x0064 && w[1] == 0xff9b && w[2] == 1:
+			return true
+		case w[0] == 0x0100 && w[1] == 0 && w[2] == 0 && (w[3] == 0 || w[3] == 1):
+			return true
+		case w[0] == 0x2001 && (w[1] == 0 || w[1] == 0x0db8):
+			return true
+		case w[0] == 0x2001 && w[1] == 2 && w[2] == 0:
+			return true
+		case w[0] == 0x2002:
+			return ip4_refused(embedded(w[1], w[2]))
+		case w[0] & 0xfff0 == 0x3ff0 || w[0] == 0x5f00:
+			return true
+		case w[0] & 0xfe00 == 0xfc00 || w[0] & 0xff80 == 0xfe80 || w[0] & 0xff00 == 0xff00:
+			// fc00::/7; fe80::/10 and fec0::/10; ff00::/8.
+			return true
 		}
 		return false
 	}
