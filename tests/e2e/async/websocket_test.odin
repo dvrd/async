@@ -212,6 +212,11 @@ WSE_Conn :: struct {
 	accepted: bool,
 	refusal:  async.WS_Refusal,
 	seen:     WSE_Seen,
+	// The upgrade request's target and its X-Test field.
+	target:   [64]u8,
+	target_n: int,
+	x_test:   [16]u8,
+	x_test_n: int,
 	finished: sync.Sema,
 }
 
@@ -397,6 +402,12 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 wse_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user: rawptr) -> async.Resume_Result {
 	c := cast(^WSE_Conn)user
 	c.greet = request.path == "/greet"
+	c.target_n = copy(c.target[:], request.path)
+	for field in request.headers {
+		if strings.equal_fold(field.name, "X-Test") {
+			c.x_test_n = copy(c.x_test[:], field.value)
+		}
+	}
 	config := c.site.config
 	config.events = wse_echo_events(&c.seen)
 	refusal, error := async.ws_accept_h1(conn, request, WSE_POLICY, &c.session, config)
@@ -459,6 +470,7 @@ wse_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 						path         = c.path,
 						origin       = "http://127.0.0.1",
 						subprotocols = {"chat", "superchat"},
+						headers      = {{"X-Test", "1"}},
 					},
 					session = {max_frame_bytes = WSE_FRAME, events = wse_client_events(&c.seen)},
 				}
@@ -548,7 +560,9 @@ wse_client_run :: proc(t: ^testing.T, c: ^WSE_Client, r: ^async.Runtime, port: i
 
 // The facade client against the facade server over HTTP/1.1: text, binary, a
 // fragmented 100 KB binary each way, a Ping answered with a Pong, the
-// subprotocol, and the client's close handshake.
+// subprotocol, and the client's close handshake. The request target keeps
+// its query (RFC 6455 section 4.1: the resource name is path and query), and
+// the extra fields of WS_Client_Options.headers reach the server.
 @(test)
 ws_h1_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -561,12 +575,15 @@ ws_h1_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	}
 	c := new(WSE_Client, allocator)
 	defer free(c, allocator)
-	wse_client_run(t, c, r, site.port, "/echo")
+	wse_client_run(t, c, r, site.port, "/echo?room=1")
 	wse_site_stop(t, site)
 
 	testing.expectf(t, c.error == nil, "the client ran: %v", c.error)
 	testing.expect_value(t, site.accepted, 1)
 	if site.accepted == 1 {
+		conn := site.conns[0]
+		testing.expect_value(t, string(conn.target[:conn.target_n]), "/echo?room=1")
+		testing.expect_value(t, string(conn.x_test[:conn.x_test_n]), "1")
 		server := &site.conns[0].seen
 		wse_expect_script(t, "HTTP/1.1", &c.seen, server)
 		testing.expect_value(t, len(server.texts), 1)
