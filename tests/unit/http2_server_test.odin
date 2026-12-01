@@ -244,6 +244,27 @@ h2_server_shutdown_keeps_the_first_deadline :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._drain, first)
 }
 
+// A zero deadline drains without one, as h1_server_shutdown's and
+// server_shutdown's: the open requests are not reset after response_timeout.
+@(test)
+h2_server_shutdown_without_a_deadline_waits_for_the_requests :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	s := new(H2_Server)
+	defer free(s)
+	s._self = s
+	s._driver.runtime = &r
+	s._config.response_timeout = time.Nanosecond
+	h2_server_shutdown(s, {})
+	testing.expect(t, h2_server_check_shutdown(s), "the shutdown is seen")
+	testing.expect(t, s._draining, "the server drains")
+	testing.expect_value(t, s._drain, Deadline{})
+	time.sleep(time.Millisecond)
+	testing.expect(t, !h2_server_check_shutdown(s), "nothing is reset after response_timeout")
+	testing.expect_value(t, h2_server_next_deadline(s), Deadline{})
+}
+
 // Two first calls of h2_server_shutdown at once: one call's deadline stands
 // whole, never the instant of one with the epoch of the other.
 @(test)

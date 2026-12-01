@@ -180,8 +180,7 @@ H2_Server_Config :: struct {
 	response_min_rate:       int,
 	response_rate_grace:     time.Duration,
 	// Reset a request whose response has not moved for this long once its
-	// body ended; also bounds the GOAWAY flush, a stalled write and the drain
-	// of h2_server_shutdown with a zero deadline. Zero is
+	// body ended; also bounds the GOAWAY flush and a stalled write. Zero is
 	// H2_DEFAULT_RESPONSE_TIMEOUT.
 	response_timeout:        time.Duration,
 	// Allocates the engine, the buffers and every request's storage. It must
@@ -507,8 +506,9 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 // Starts a graceful shutdown from any thread: the server sends one GOAWAY
 // (NO_ERROR, last stream ID = the highest request it processed) with no PING
 // barrier, as Go's server does, takes no new request, lets open ones finish
-// until deadline (zero: the response timeout from when the task sees it),
-// resets those still open then and closes the connection once none is left.
+// until deadline, resets those still open then and closes the connection once
+// none is left. Zero: no deadline, as h1_server_shutdown's; each request's own
+// timeouts (response_timeout among them) bound it.
 // A stream the client opens after the GOAWAY is ignored, so a request racing
 // the shutdown comes back not processed and may be retried. A websocket
 // session over one of its tunnels is closed with 1001 at once. The first
@@ -3467,7 +3467,7 @@ h2_server_pass :: proc(s: ^H2_Server) -> bool {
 	return progress
 }
 
-// Acts on h2_server_shutdown: GOAWAY now, and the drain deadline.
+// Acts on h2_server_shutdown: GOAWAY now, and the drain deadline, if any.
 @(private)
 h2_server_check_shutdown :: proc(s: ^H2_Server) -> bool {
 	d := &s._driver
@@ -3478,11 +3478,9 @@ h2_server_check_shutdown :: proc(s: ^H2_Server) -> bool {
 		at := intrinsics.atomic_load_explicit(&s._shutdown_at, .Relaxed)
 		epoch := intrinsics.atomic_load_explicit(&s._shutdown_epoch, .Relaxed)
 		s._draining = true
-		if at != 0 {
-			s._drain = {at = at, epoch = epoch}
-		} else {
-			s._drain = deadline_after(d.runtime, s._config.response_timeout)
-		}
+		// Zero: no drain deadline; the open requests finish however long
+		// their own timeouts let them take.
+		s._drain = {at = at, epoch = epoch} if at != 0 else {}
 		h2_driver_shutdown(d)
 		// Every tunnel steps in this pass: a websocket session sees the
 		// shutdown there and closes with 1001 (h2_tunnel_server_draining).
