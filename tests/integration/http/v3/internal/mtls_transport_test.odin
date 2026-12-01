@@ -435,3 +435,60 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 		}
 	}
 }
+
+// A server that requires a client certificate tells a client that sent none
+// why it is refused: CONNECTION_CLOSE with CRYPTO_ERROR 0x0174
+// (certificate_required, RFC 9001 section 4.8). The client reads it at once,
+// long before its deadline, instead of waiting out its handshake timeout.
+@(test)
+h3_mutual_tls_missing_identity_is_closed_with_certificate_required :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	server := h3_mutual_store(#load("../../../tests/testdata/mtls/server.pem"), #load("../../../tests/testdata/mtls/server-key.pem"))
+	defer tls.certificate_destroy(server)
+	roots: tls.Cert_Pool
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/mtls/root.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer tls.cert_pool_destroy(&roots)
+	probe: H3_Mutual_Probe
+	policy := tls.Client_Auth_Config {
+		client_auth = .Require_And_Verify_Client_Cert,
+		client_cas  = roots.roots[:roots.count],
+	}
+	state := new(Application_Server)
+	defer free(state)
+	state.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = server,
+		client_auth          = &policy,
+		on_request           = h3_mutual_handler,
+		on_request_user      = &probe,
+	}
+	port, ok := listener_listen(&state.listener)
+	assert(ok)
+	worker := thread.create_and_start_with_poly_data(
+		state,
+		proc(s: ^Application_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener)}},
+	)
+	pool: Pool
+	start := time.tick_now()
+	result := pool_exchange_request(
+		&pool,
+		{net.IP4_Loopback, port},
+		"localhost",
+		{method = "GET", target = "/private", authority = "localhost"},
+		roots.roots[:roots.count],
+		time.time_add(time.now(), 8 * time.Second),
+	)
+	elapsed := time.tick_since(start)
+	pool_close(&pool)
+	sync.atomic_store(&state.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+	listener_close(&state.listener)
+	testing.expect_value(t, result.error, Client_Error.Protocol)
+	testing.expect_value(t, string(result.reason[:result.reason_len]), "peer close 372")
+	testing.expectf(t, elapsed < 3 * time.Second, "the client waited %v", elapsed)
+	testing.expect_value(t, probe.calls, 0)
+}

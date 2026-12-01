@@ -2805,3 +2805,40 @@ conn_empty_one_rtt_payload_is_a_protocol_violation :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.server.fail_code, u64(0xa))
 	testing.expect_value(t, p.server.reason, "packet without frames")
 }
+
+// A client that refuses the server's certificate closes with CRYPTO_ERROR,
+// 0x0100 plus the TLS alert (RFC 9001 section 4.8), in a packet the server
+// can read, so the server learns why instead of timing out.
+@(test)
+conn_refused_server_certificate_is_closed_with_crypto_error :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	other: tls.Cert_Pool
+	defer tls.cert_pool_destroy(&other)
+	if added, roots_error := tls.cert_pool_parse(&other, #load("../../testdata/mtls/root.pem")); !added || roots_error != nil {
+		testing.expect(t, false, "the other roots did not load")
+		return
+	}
+	p.client.material.roots = other.roots[:other.count]
+	for _ in 0 ..< 16 {
+		if p.client.phase == .Failed {
+			break
+		}
+		_, _ = post(p, p.client, {})
+		_, _ = post(p, p.server, {})
+		_ = deliver(p, i64(p.link.now))
+	}
+	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.client.reason, "authenticate")
+	testing.expect_value(t, p.client.fail_code, u64(0x100 + 48))
+	out: [1500]u8
+	m, e := quic.pump(p.client, i64(p.link.now), out[:])
+	testing.expect_value(t, e, quic.Connection_Error.None)
+	if testing.expect(t, m > 0) {
+		_ = quic.ingest(p.server, i64(p.link.now), 1, out[:m])
+		code, application, closed := quic.peer_close(p.server)
+		testing.expect(t, closed && !application)
+		testing.expect_value(t, code, u64(0x100 + 48))
+	}
+}

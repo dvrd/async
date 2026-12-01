@@ -1415,7 +1415,7 @@ live_feed :: proc(state: ^Live, level: Live_Level) -> bool {
 		consumed, status, err := tls.server_handshake_feed(&state.owner, live_tls_level(level), slice)
 
 		if err != nil {
-			die(state, "tls feed")
+			live_crypto_error(state, "tls feed", tls.quic_crypto_error(err))
 			return false
 		}
 
@@ -1446,7 +1446,7 @@ live_feed :: proc(state: ^Live, level: Live_Level) -> bool {
 		}
 
 		if status == .Terminal {
-			die(state, "tls terminal")
+			live_crypto_error(state, "tls terminal", tls.quic_crypto_error(err))
 			return false
 		}
 
@@ -1471,6 +1471,12 @@ live_drain :: proc(state: ^Live) -> bool {
 		case .None:
 			return true
 		case .Peer_Parameters:
+			// A ClientHello without quic_transport_parameters is refused with
+			// missing_extension (RFC 9001 section 8.2).
+			if !event.peer.has_quic_transport_parameters {
+				live_crypto_error(state, "transport parameters missing", 0x100 + 109)
+				return false
+			}
 			if !live_accept_peer_parameters(state, event.peer.quic_transport_parameters) {
 				return false
 			}
@@ -1489,7 +1495,7 @@ live_drain :: proc(state: ^Live) -> bool {
 				{mode = .QUIC, next_protos = []string{"h3"}, quic_transport_parameters = params[:n]},
 			)
 			if se != nil {
-				die(state, "parameters")
+				live_crypto_error(state, "parameters", tls.quic_crypto_error(se))
 				return false
 			}
 			cert := tls.server_handshake_select_certificate(
@@ -1500,7 +1506,7 @@ live_drain :: proc(state: ^Live) -> bool {
 			)
 			fe := tls.server_handshake_start_flight(&state.owner, cert, time.now())
 			if fe != nil {
-				die(state, "flight")
+				live_crypto_error(state, "flight", tls.quic_crypto_error(fe))
 				return false
 			}
 		case .Handshake_Bytes:
@@ -1540,7 +1546,7 @@ live_drain :: proc(state: ^Live) -> bool {
 				return false
 			}
 		case .Fatal:
-			die(state, "tls fatal")
+			live_crypto_error(state, "tls fatal", tls.quic_crypto_error(event.error))
 			return false
 		}
 	}

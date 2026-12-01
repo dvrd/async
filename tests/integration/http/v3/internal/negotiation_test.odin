@@ -170,3 +170,200 @@ h3_parameter_errors_emit_protected_transport_close_before_teardown :: proc(t: ^t
 	parameter_test_close(t, packet[:rn], &s.hs.initial.server)
 	testing.expect_value(t, s.bytes_out, 1200)
 }
+
+// The frames of the first packet of datagram, at level, opened with h's keys
+// (the server's Initial keys for an Initial packet); the length of that packet.
+@(private)
+crypto_close_open :: proc(t: ^testing.T, h: ^quic.Handshake, keys: ^quic.Initial_Keys, datagram: []u8, plain: []u8) -> (frames: []u8, used: int) {
+	view, consumed, de := quic.packet_decode_v1(datagram)
+	if !testing.expect_value(t, de, quic.Error.None) {
+		return
+	}
+	packet: [1200]u8
+	n := copy(packet[:], datagram[:consumed])
+	if view.kind == .Initial {
+		assert(quic.initial_header_protection_remove(packet[:n], keys) == .None)
+	} else {
+		assert(quic.handshake_header_protection_remove(h, packet[:n], .Handshake) == .None)
+	}
+	opened, _, oe := quic.packet_decode_v1(packet[:n])
+	assert(oe == .None)
+	fields, fe := quic.unprotected_fields_decode(opened, packet[:n])
+	assert(fe == .None)
+	header := opened.packet_number_offset + fields.packet_number_length
+	got: int
+	pe: quic.Protection_Error
+	if view.kind == .Initial {
+		got, pe = quic.initial_payload_open(plain, packet[:header], packet[header:n], keys, u64(fields.packet_number))
+	} else {
+		got, pe = quic.handshake_payload_open(h, plain, packet[:header], packet[header:n], .Handshake, u64(fields.packet_number))
+	}
+	testing.expect_value(t, pe, quic.Protection_Error.None)
+	return plain[:got], consumed
+}
+
+// A handshake TLS refused is closed with CRYPTO_ERROR, 0x0100 plus the alert
+// (RFC 9001 section 4.8). Until a Handshake packet of the client arrived, the
+// server sends it in an Initial and a Handshake packet of one datagram, padded
+// to 1200 bytes, since it cannot know which keys the client has (RFC 9000
+// section 10.2.3); afterwards in a Handshake packet alone. The client sends it
+// at the level it has keys for.
+@(test)
+h3_tls_failure_closes_with_crypto_error_at_each_level_the_peer_reads :: proc(t: ^testing.T) {
+	receiver, re := net.make_unbound_udp_socket(.IP4)
+	assert(re == nil)
+	defer net.close(receiver)
+	assert(net.bind(receiver, {net.IP4_Loopback, 0}) == .None)
+	assert(net.set_option(receiver, .Receive_Timeout, 100 * time.Millisecond) == nil)
+	endpoint, be := net.bound_endpoint(receiver)
+	assert(be == .None)
+	sender, se := net.make_unbound_udp_socket(.IP4)
+	assert(se == nil)
+	defer net.close(sender)
+	assert(net.bind(sender, {net.IP4_Loopback, 0}) == .None)
+	odcid := "original"
+	want := [?]u8{0x1c, 0x41, 0x74, 0x06, 0x00}
+
+	for seen in ([2]bool{false, true}) {
+		s := grammar_test_live()
+		defer free(s)
+		defer quic.handshake_fail(&s.hs)
+		pe, qe := quic.handshake_install_initial(&s.hs, transmute([]u8)odcid)
+		assert(pe == .None && qe == .None)
+		s.have_peer = true
+		s.peer = endpoint
+		s.socket = sender
+		s.bytes_in = 1200
+		s.handshake_seen = seen
+		s.validated = seen
+		live_crypto_error(s, "tls fatal", 0x174)
+		testing.expect(t, s.dead)
+		datagram: [1500]u8
+		rn, _, error := net.recv_udp(receiver, datagram[:])
+		if !testing.expect(t, error == nil && rn > 0) {
+			continue
+		}
+		plain: [1200]u8
+		frames, used := crypto_close_open(t, &s.hs, &s.hs.initial.server, datagram[:rn], plain[:])
+		if !seen {
+			testing.expect_value(t, rn, 1200)
+			view, _, _ := quic.packet_decode_v1(datagram[:rn])
+			testing.expect_value(t, view.kind, quic.Packet_Kind.Initial)
+			testing.expect(t, len(frames) >= len(want) && string(frames[:len(want)]) == string(want[:]))
+			frames, used = crypto_close_open(t, &s.hs, nil, datagram[used:rn], plain[:])
+		} else {
+			testing.expect(t, rn < 1200)
+		}
+		testing.expect_value(t, string(frames), string(want[:]))
+	}
+
+	// A client with Initial keys only closes in an Initial packet.
+	c := new(Client)
+	defer free(c)
+	c.scid_len = copy(c.scid[:], "clientid")
+	c.odcid_len = copy(c.odcid[:], odcid)
+	c.dcid_len = copy(c.dcid[:], "serverid")
+	c.have_dcid = true
+	assert(
+		quic.handshake_init(&c.hs, .Client, []string{"h3"}, c.crypto_buf[0][:], c.crypto_buf[1][:], c.crypto_buf[2][:]) ==
+		.None,
+	)
+	defer quic.handshake_fail(&c.hs)
+	pe, qe := quic.handshake_install_initial(&c.hs, c.odcid[:c.odcid_len])
+	assert(pe == .None && qe == .None)
+	c.socket = sender
+	c.have_socket = true
+	c.peer = endpoint
+	client_crypto_error(c, .Protocol, "server hello", 0x132)
+	testing.expect(t, c.dead)
+	datagram: [1500]u8
+	rn, _, error := net.recv_udp(receiver, datagram[:])
+	assert(error == nil && rn == 1200)
+	plain: [1200]u8
+	frames, _ := crypto_close_open(t, &c.hs, &c.hs.initial.client, datagram[:rn], plain[:])
+	expected := [?]u8{0x1c, 0x41, 0x32, 0x06, 0x00}
+	testing.expect(t, len(frames) >= len(expected) && string(frames[:len(expected)]) == string(expected[:]))
+}
+
+// A ClientHello without quic_transport_parameters is refused with
+// missing_extension, CRYPTO_ERROR 0x016d (RFC 9001 section 8.2), in an Initial
+// packet the client can read; the listener keeps no state for it.
+@(test)
+h3_client_hello_without_transport_parameters_is_refused :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	server := new(Listener)
+	defer free(server)
+	server.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+	}
+	port, ok := listener_listen(server)
+	assert(ok)
+	defer listener_close(server)
+	socket, e := net.make_unbound_udp_socket(.IP4)
+	assert(e == nil)
+	defer net.close(socket)
+	assert(net.bind(socket, {net.IP4_Loopback, 0}) == .None)
+	assert(net.set_option(socket, .Receive_Timeout, 10 * time.Millisecond) == nil)
+
+	hello_buf: [1024]u8
+	hello: tls.Client_Hello
+	hello.random[0] = 1
+	hello.x25519_public_key[0] = 9
+	hello.server_name = "localhost"
+	hello.alpn_protocols = []string{"h3"}
+	hello_len, he := tls.client_hello_encode(hello_buf[:], hello)
+	assert(he == nil && hello_len > 0)
+
+	odcid := "original-dcid"
+	h: quic.Handshake
+	crypto_mem: [3][4096]u8
+	assert(quic.handshake_init(&h, .Client, []string{"h3"}, crypto_mem[0][:], crypto_mem[1][:], crypto_mem[2][:]) == .None)
+	defer quic.handshake_fail(&h)
+	pe, qe := quic.handshake_install_initial(&h, transmute([]u8)odcid)
+	assert(pe == .None && qe == .None)
+	plain: [1200]u8
+	_ = live_write_crypto(plain[:], 0, hello_buf[:hello_len])
+	// A 1200-byte datagram: the header (type, version, both connection IDs, an
+	// empty token, a 2-byte Length, a 4-byte packet number) and the rest
+	// sealed, PADDING after the CRYPTO frame.
+	header_size := 7 + len(odcid) + 8 + 1 + 2 + 4
+	packet: [1200]u8
+	header_len, _, ee := quic.long_header_encode_v1(
+		packet[:],
+		{
+			kind = .Initial,
+			destination_id = transmute([]u8)odcid,
+			source_id = transmute([]u8)string("clientid"),
+			packet_number_length = 4,
+			token_length_width = 1,
+			length_width = 2,
+			ciphertext_length = u64(1200 - header_size),
+		},
+	)
+	assert(ee == .None)
+	body := 1200 - header_len - 16
+	sealed, se := quic.handshake_payload_seal(&h, packet[header_len:], packet[:header_len], plain[:body], .Initial, 0)
+	assert(se == .None && header_len + sealed == 1200)
+	assert(quic.handshake_header_protection_apply(&h, packet[:], .Initial) == .None)
+	sent, sende := net.send_udp(socket, packet[:], {net.IP4_Loopback, port})
+	assert(sende == nil && sent == 1200)
+
+	received: [1500]u8
+	rn, re := retry_test_poll(server, socket, received[:])
+	if !testing.expect(t, re == nil && rn > 0, "the listener sent nothing") {
+		return
+	}
+	frames: [1200]u8
+	got, _ := crypto_close_open(t, &h, &h.initial.server, received[:rn], frames[:])
+	want := [?]u8{0x1c, 0x41, 0x6d, 0x06, 0x00}
+	testing.expect(t, len(got) >= len(want) && string(got[:len(want)]) == string(want[:]))
+	for _ in 0 ..< 4 {
+		listener_step(server)
+	}
+	for p in server.peers {
+		testing.expect(t, p == nil || p.dead)
+	}
+}

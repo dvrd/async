@@ -342,32 +342,72 @@ client_send_close :: proc(c: ^Client, code, frame_type: u64) {
 	}
 }
 
+// live_send_close sends frames, a CONNECTION_CLOSE, before the connection is
+// adopted. Until a Handshake packet of the client arrives the server cannot
+// know whether the client has Handshake keys yet, so a server that has them
+// sends the close in both an Initial and a Handshake packet, coalesced in one
+// datagram (RFC 9000 section 10.2.3); afterwards in a Handshake packet alone.
+// The Initial packet pads the datagram to 1200 bytes when the
+// anti-amplification budget allows.
 live_send_close :: proc(s: ^Live, frames: []u8) -> bool {
 	if len(frames) == 0 {
 		return false
 	}
 
-	kind := quic.Packet_Kind.Initial
-	level := 0
-	target := 1200
+	budget := max(int) if s.validated else s.bytes_in * 3 - s.bytes_out
+	handshake: [1200]u8
+	hn := 0
 
 	if s.have_handshake {
-		kind = .Handshake
-		level = 1
-		target = 0
+		hn = live_seal_long(s, handshake[:], .Handshake, frames, 0)
+
+		if hn <= 0 {
+			return false
+		}
 	}
 
 	packet: [1200]u8
-	n := live_seal_long(s, packet[:], kind, frames, target)
-	budget := max(int) if s.validated else s.bytes_in * 3 - s.bytes_out
+	n := 0
 
-	if n <= 0 || n > budget {
+	if !s.handshake_seen && s.hs.have_initial {
+		room := len(packet) - hn
+		n = live_seal_long(s, packet[:room], .Initial, frames, room if budget >= len(packet) else 0)
+
+		if n <= 0 {
+			return false
+		}
+	}
+
+	if n + hn == 0 || n + hn > budget {
 		return false
 	}
 
-	s.next_pn[level] += 1
+	if n > 0 {
+		s.next_pn[0] += 1
+	}
+
+	if hn > 0 {
+		s.next_pn[1] += 1
+	}
+
+	n += copy(packet[n:], handshake[:hn])
 
 	return live_send_datagram(s, packet[:n], &budget)
+}
+
+// live_crypto_error ends a handshake that TLS refused, and tells the client
+// why: CRYPTO_ERROR, 0x0100 plus the TLS alert (RFC 9001 section 4.8), in a
+// CONNECTION_CLOSE at each level it may read. The client then reports
+// certificate_required, no_application_protocol and the like at once instead
+// of waiting out its handshake timeout.
+live_crypto_error :: proc(s: ^Live, reason: string, code: u64) {
+	if !s.dead && !s.adopted && s.installed && s.have_peer {
+		frames: [32]u8
+		n := handshake_close_encode(frames[:], code, 0x06)
+		_ = live_send_close(s, frames[:n])
+	}
+
+	die(s, reason)
 }
 
 live_handshake_error :: proc(s: ^Live, check: Handshake_Frame_Check) {

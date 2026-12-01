@@ -1579,6 +1579,11 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 	if c.role == .Client && !c.accepted {
 		got, err := handshake_crypto_bytes(&c.hs, .Initial)
 		if err == .None && prefix_ok(got, c.material.server_hello) {
+			// A refusal discards every key; the CONNECTION_CLOSE that reports
+			// it as CRYPTO_ERROR (RFC 9001 section 4.8) is sealed with the keys
+			// held before the call.
+			keys_before := c.hs
+			defer crypto.zero_explicit(&keys_before, size_of(keys_before))
 			he := handshake_accept_client_hello(
 				&c.hs,
 				c.shared,
@@ -1587,7 +1592,8 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 				c.material.params,
 			)
 			if he != nil {
-				fail(c, "client hello")
+				c.hs = keys_before
+				fail(c, "client hello", tls.quic_crypto_error(he))
 				return .Handshake
 			}
 			if recovery_arm_handshake(&c.model) != .None {
@@ -1600,6 +1606,8 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 	if c.role == .Client && c.accepted && !c.authed {
 		got, err := handshake_crypto_bytes(&c.hs, .Handshake)
 		if err == .None && prefix_ok(got, c.material.server_flight) {
+			keys_before := c.hs
+			defer crypto.zero_explicit(&keys_before, size_of(keys_before))
 			ae := handshake_authenticate_server(
 				&c.hs,
 				c.material.client_hello,
@@ -1611,7 +1619,8 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 				c.material.params,
 			)
 			if ae != nil {
-				fail(c, "authenticate")
+				c.hs = keys_before
+				fail(c, "authenticate", tls.quic_crypto_error(ae))
 				return .Handshake
 			}
 			c.authed = true

@@ -1046,6 +1046,12 @@ client_peer_closed :: proc(c: ^Client) -> bool {
 	extended_client_detach(c, .Peer_Closed if clean else .Network, keep = clean)
 
 	if !c.response_ready {
+		// CRYPTO_ERROR (0x0100 plus a TLS alert, RFC 9001 section 4.8): the
+		// server refused the handshake, as a close read before adoption says.
+		if code, application, _ := quic.peer_close(&c.transport); !application && code >= 0x100 && code <= 0x1ff {
+			note: [32]u8
+			return client_fail(c, .Protocol, fmt.bprintf(note[:], "peer close %d", code))
+		}
 		if !clean {
 			return client_fail(c, .Network, "peer closed")
 		}
@@ -2372,6 +2378,9 @@ client_progress :: proc(c: ^Client) {
 		return
 	}
 
+	keys_before: quic.Handshake
+	defer crypto.zero_explicit(&keys_before, size_of(keys_before))
+
 	if !c.accepted {
 		bytes, err := quic.handshake_crypto_bytes(&c.hs, .Initial)
 
@@ -2388,7 +2397,7 @@ client_progress :: proc(c: ^Client) {
 		sh, serr := tls.server_hello_decode(bytes[:msg], c.have_session)
 
 		if serr != nil {
-			client_fail(c, .Protocol, "server hello")
+			client_crypto_error(c, .Protocol, "server hello", tls.quic_crypto_error(serr))
 			return
 		}
 
@@ -2396,6 +2405,9 @@ client_progress :: proc(c: ^Client) {
 		x25519.scalarmult(shared[:], c.private_key[:], sh.x25519_public_key[:])
 		defer crypto.zero_explicit(&shared, size_of(shared))
 		c.server_hello_len = copy(c.server_hello[:], bytes[:msg])
+		// A refusal discards every key of c.hs; the close that reports it is
+		// sealed with the keys held before the call.
+		keys_before = c.hs
 		qerr := quic.handshake_accept_client_hello(
 			&c.hs,
 			shared,
@@ -2407,7 +2419,9 @@ client_progress :: proc(c: ^Client) {
 		)
 
 		if qerr != nil {
-			client_fail(c, .Protocol, "accept")
+			c.hs = keys_before
+			client_crypto_error(c, .Protocol, "accept", tls.quic_crypto_error(qerr))
+			quic.handshake_fail(&c.hs)
 			return
 		}
 
@@ -2420,10 +2434,14 @@ client_progress :: proc(c: ^Client) {
 		return
 	}
 
-	peer, pok := client_ee_params(bytes)
+	peer, pok, well_formed := client_ee_params(bytes)
 
 	if !pok {
-		client_fail(c, .Protocol, "peer params")
+		// EncryptedExtensions without quic_transport_parameters is
+		// missing_extension (RFC 9001 section 8.2); a malformed one is
+		// decode_error.
+		code: u64 = 0x100 + 109 if well_formed else 0x100 + 50
+		client_crypto_error(c, .Protocol, "peer params", code)
 		return
 	}
 
@@ -2432,6 +2450,7 @@ client_progress :: proc(c: ^Client) {
 	}
 
 	c.early_parameters_n = copy(c.early_parameters[:], peer)
+	keys_before = c.hs
 	qerr := quic.handshake_authenticate_server(
 		&c.hs,
 		c.hello[:c.hello_len],
@@ -2467,7 +2486,9 @@ client_progress :: proc(c: ^Client) {
 			}
 		}
 
-		client_fail(c, kind, "authenticate")
+		c.hs = keys_before
+		client_crypto_error(c, kind, "authenticate", tls.quic_crypto_error(qerr))
+		quic.handshake_fail(&c.hs)
 		return
 	}
 
@@ -2514,17 +2535,20 @@ client_four_messages :: proc(src: []u8) -> bool {
 	return (count == 2 || count == 4 || count == 5) && last == 20
 }
 
-client_ee_params :: proc(src: []u8) -> ([]u8, bool) {
+// The quic_transport_parameters of the EncryptedExtensions that src starts
+// with. well_formed: the message parsed, so a false found means the extension
+// is missing.
+client_ee_params :: proc(src: []u8) -> (params: []u8, found: bool, well_formed: bool) {
 	n := client_message_len(src)
 
 	if n < 6 || src[0] != 8 {
-		return nil, false
+		return nil, false, false
 	}
 
 	ext := int(src[4]) << 8 | int(src[5])
 
 	if 6 + ext != n {
-		return nil, false
+		return nil, false, false
 	}
 
 	at := 6
@@ -2535,17 +2559,26 @@ client_ee_params :: proc(src: []u8) -> ([]u8, bool) {
 		at += 4
 
 		if at + size > n {
-			return nil, false
+			return nil, false, false
 		}
 
 		if kind == 57 {
-			return src[at:at + size], true
+			return src[at:at + size], true, true
 		}
 
 		at += size
 	}
 
-	return nil, false
+	return nil, false, at == n
+}
+
+// Ends a handshake that TLS refused and tells the server why: CRYPTO_ERROR,
+// 0x0100 plus the TLS alert (RFC 9001 section 4.8), in a CONNECTION_CLOSE at
+// the highest level the client has keys for.
+client_crypto_error :: proc(c: ^Client, err: Client_Error, reason: string, code: u64) -> bool {
+	client_send_close(c, code, 0x06)
+
+	return client_fail(c, err, reason)
 }
 
 client_check_peer_params :: proc(c: ^Client, src: []u8) -> bool {
