@@ -97,10 +97,10 @@ flush_udp :: proc(
 		n, err := send_hold(c, socket, peer, deadline, now)
 		return n, err != .None, err
 	}
+	// A closing connection sends only the CONNECTION_CLOSE it owes.
 	if len(send_buf) == 0 ||
-	   c.phase == .Draining ||
 	   c.phase == .Closed ||
-	   c.phase == .Failed && !c.fail_close_pending {
+	   (c.phase == .Draining || c.phase == .Failed && !c.fail_close_pending) && !c.closing_due {
 		return 0, false, .None
 	}
 	target := peer

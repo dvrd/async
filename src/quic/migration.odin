@@ -773,9 +773,10 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 	}
 	m := &c.migration
 	if c.phase == .Draining {
-		return 0, m.paths[m.active].endpoint, .None
+		n, _ := closing_resend(c, now, dst)
+		return n, m.paths[m.active].endpoint, .None
 	}
-	if c.phase == .Failed && c.fail_close_pending {
+	if c.phase == .Failed && (c.fail_close_pending || c.closing_due) {
 		n, e := pump(c, now, dst)
 		return n, m.paths[m.active].endpoint, e
 	}

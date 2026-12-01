@@ -213,6 +213,14 @@ Connection :: struct {
 	cancelled:                                   bool,
 	force_probe:                                 bool,
 	draining_until:                              i64,
+	// The closing state (RFC 9000 section 10.2.1): the datagram that carried
+	// this endpoint's CONNECTION_CLOSE, sent again in answer to the peer's
+	// packets until draining_until; the datagrams received since it went
+	// out; and whether an answer is owed.
+	closing_packet:                              [CONNECTION_MAX_DATAGRAM]u8,
+	closing_len:                                 int,
+	closing_received:                            int,
+	closing_due:                                 bool,
 	pings:                                       int,
 	update_from:                                 u64,
 	await_update:                                bool,
@@ -609,6 +617,7 @@ cancel :: proc(c: ^Connection) {
 	c.phase = .Closed
 	c.model.closed = true
 	c.udp_hold_len = 0
+	closing_end(c)
 	handshake_fail(&c.hs)
 	crypto.zero_explicit(&c.shared, size_of(c.shared))
 	for &buf in c.bufs {
@@ -618,6 +627,9 @@ cancel :: proc(c: ^Connection) {
 }
 
 connection_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
+	if c != nil && c.initialized && !c.cancelled && c.phase == .Failed && c.closing_len > 0 {
+		return {armed = now < c.draining_until, at = c.draining_until}
+	}
 	if c == nil || !c.initialized || c.cancelled || c.phase == .Closed || c.phase == .Failed {
 		return {}
 	}
@@ -642,6 +654,9 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 		return 0, .Cancelled
 	}
 	if c.phase == .Failed {
+		if c.closing_len > 0 && now >= c.draining_until {
+			closing_end(c)
+		}
 		return 0, .Failed
 	}
 	if c.phase == .Closed {
@@ -650,6 +665,7 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 	if c.phase == .Draining {
 		if now >= c.draining_until {
 			c.phase = .Closed
+			closing_end(c)
 		}
 		return 0, .None
 	}
@@ -689,6 +705,10 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		return .Cancelled
 	}
 	if c.phase == .Failed {
+		if c.closing_len > 0 && len(datagram) > 0 {
+			note_unparsed(c, path, len(datagram))
+			closing_received(c, now)
+		}
 		return .Failed
 	}
 	if c.phase == .Closed {
@@ -699,6 +719,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	}
 	if c.phase == .Draining {
 		note_unparsed(c, path, len(datagram))
+		closing_received(c, now)
 		return .None
 	}
 	inv, ierr := invariant_decode(datagram, c.local_cid_len)
@@ -996,6 +1017,9 @@ pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 	}
 	if c.phase == .Failed {
 		if !c.fail_close_pending {
+			if n, sent := closing_resend(c, now, dst); sent {
+				return n, .None
+			}
 			return 0, .Failed
 		}
 		// One CONNECTION_CLOSE tells the peer why; then the model closes for good.
@@ -1008,6 +1032,11 @@ pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 			return 0, .Failed
 		}
 		return n, .None
+	}
+	if c.phase == .Draining {
+		if n, sent := closing_resend(c, now, dst); sent {
+			return n, .None
+		}
 	}
 	if c.phase == .Closed || c.model.closed && c.close_sent {
 		return 0, .Closed
@@ -1402,26 +1431,70 @@ enter_drain :: proc(c: ^Connection, now: i64) {
 		return
 	}
 	c.phase = .Draining
-	base := c.model.smoothed_rtt
-	varied := c.model.rttvar * 4
-	if varied < c.model.granularity {
-		varied = c.model.granularity
-	}
-	if base > max(i64) - varied {
-		base = max(i64) / 4
-	} else {
-		base += varied
-	}
-	if base < 1 {
-		base = 1
-	}
-	if base > max(i64) / 3 {
-		base = max(i64) / 3
-	}
-	until := now + 3 * base
+	until := closing_deadline(c, now)
 	if c.draining_until == 0 || until < c.draining_until {
 		c.draining_until = until
 	}
+}
+
+// The end of the closing or draining period: three times the current PTO,
+// the peer's max_ack_delay included (RFC 9000 section 10.2).
+@(private)
+closing_deadline :: proc(c: ^Connection, now: i64) -> i64 {
+	pto := recovery_base_pto(&c.model, .Application)
+	period := pto * 3 if pto <= max(i64) / 3 else max(i64)
+	return recovery_saturating_add(now, period)
+}
+
+// A datagram for a closing connection. The answers are rate-limited (RFC
+// 9000 section 10.2.1): the 1st, 2nd, 4th, 8th, ... datagram since the
+// close went out is answered, so a peer that keeps sending gets fewer.
+@(private)
+closing_received :: proc(c: ^Connection, now: i64) {
+	if c.closing_len == 0 || now >= c.draining_until {
+		return
+	}
+	if c.closing_received < max(int) {
+		c.closing_received += 1
+	}
+	if c.closing_received & (c.closing_received - 1) == 0 {
+		c.closing_due = true
+	}
+}
+
+// Writes the retained CONNECTION_CLOSE datagram again when an answer is
+// owed. RFC 9000 section 10.2.1 allows the same packet, packet number
+// included, to be sent again. A server that has not validated the
+// client's address stays within the anti-amplification limit.
+@(private)
+closing_resend :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, bool) {
+	if !c.closing_due || c.closing_len == 0 {
+		return 0, false
+	}
+	if now >= c.draining_until {
+		closing_end(c)
+		return 0, false
+	}
+	if len(dst) < c.closing_len {
+		return 0, false
+	}
+	c.closing_due = false
+	m := &c.model
+	if m.role == .Server && !m.address_validated {
+		if recovery_amplification_budget(m) < c.closing_len {
+			return 0, false
+		}
+		m.path_sent += c.closing_len
+	}
+	c.output_eliciting = false
+	return copy(dst, c.closing_packet[:c.closing_len]), true
+}
+
+@(private)
+closing_end :: proc(c: ^Connection) {
+	crypto.zero_explicit(&c.closing_packet, size_of(c.closing_packet))
+	c.closing_len = 0
+	c.closing_due = false
 }
 
 @(private)
@@ -2064,7 +2137,15 @@ send_close_with :: proc(c: ^Connection, now: i64, dst: []u8, code: u64, applicat
 		return 0, err
 	}
 	c.close_sent = true
-	enter_drain(c, now)
+	// Kept for the closing state, which a failed connection enters too.
+	c.closing_len = copy(c.closing_packet[:], dst[:n])
+	c.closing_received = 0
+	c.closing_due = false
+	if c.phase == .Failed {
+		c.draining_until = closing_deadline(c, now)
+	} else {
+		enter_drain(c, now)
+	}
 	return n, .None
 }
 
@@ -2454,9 +2535,13 @@ close_with_application_error :: proc(c: ^Connection, code: u64) -> Connection_Er
 
 // Read-only terminal deadline query for event loops that poll at/after expiry.
 drain_complete :: proc(c: ^Connection, now: i64) -> bool {
-	return c != nil &&
+	return(
+		c != nil &&
 		c.initialized &&
-		(c.phase == .Closed || c.phase == .Failed || c.phase == .Draining && now >= c.draining_until)
+		(c.phase == .Closed ||
+				c.phase == .Failed && (c.closing_len == 0 || now >= c.draining_until) ||
+				c.phase == .Draining && now >= c.draining_until) \
+	)
 }
 
 stop_sending_with_error :: proc(c: ^Connection, id, code: u64) -> Connection_Error {

@@ -649,3 +649,24 @@ smaller_limits_are_ignored :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.peer_bidi_streams, u64(20))
 	testing.expect_value(t, c.peer_uni_streams, u64(20))
 }
+
+// RFC 9000 section 10.2: the closing and draining states "SHOULD persist for
+// at least three times the current PTO interval". After the handshake the
+// PTO includes the peer's max_ack_delay.
+@(test)
+drain_lasts_three_ptos_with_the_ack_delay :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.model.initialized = true
+	c.model.smoothed_rtt = 100
+	c.model.rttvar = 10
+	c.model.granularity = 1
+	c.model.max_ack_delay = 25
+	testing.expect_value(t, recovery_base_pto(&c.model, .Application), i64(165))
+	enter_drain(c, 1000)
+	testing.expect_value(t, c.phase, Connection_Phase.Draining)
+	testing.expect_value(t, c.draining_until, i64(1000 + 3 * 165))
+	timer := connection_timer(c, 1000)
+	testing.expect(t, timer.armed && timer.at == 1000 + 3 * 165)
+}

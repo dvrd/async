@@ -2375,3 +2375,116 @@ conn_reset_of_a_flow_blocked_stream_carries_the_written_size :: proc(t: ^testing
 	}
 	testing.expect_value(t, final, u64(100))
 }
+
+// Feeds one datagram of the server to the client count times and records
+// after which arrivals the client answered.
+closing_replies :: proc(t: ^testing.T, p: ^Pair, datagram: []u8, count: int, replies: ^[dynamic]int, last: []u8) -> int {
+	out: [quic.CONNECTION_MAX_DATAGRAM]u8
+	last_n := 0
+	for i in 1 ..= count {
+		e := quic.ingest(p.client, i64(p.link.now), 2, datagram)
+		testing.expect(t, e == .None || e == .Failed, "a closing endpoint takes packets in")
+		n, _ := quic.pump(p.client, i64(p.link.now), out[:])
+		if n > 0 {
+			append(replies, i)
+			last_n = copy(last, out[:n])
+		}
+	}
+	return last_n
+}
+
+// RFC 9000 section 10.2.1: "An endpoint in the closing state sends a packet
+// containing a CONNECTION_CLOSE frame in response to any incoming packet that
+// it attributes to the connection", and "SHOULD limit the rate at which it
+// generates packets in the closing state". A client whose only
+// CONNECTION_CLOSE is lost sends it again when the server's next packet
+// arrives, then on the 2nd, 4th, 8th and 16th, until the closing period of
+// three PTOs ends.
+@(test)
+conn_lost_close_is_resent_on_peer_packets :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	testing.expect_value(t, quic.close_with_application_error(p.client, 0x10c), quic.Connection_Error.None)
+	sent, se := post(p, p.client, {drop = true})
+	testing.expect(t, sent > 0 && se == .None)
+	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Draining)
+	testing.expect_value(t, quic.queue_ping(p.server), quic.Connection_Error.None)
+	ping: [quic.CONNECTION_MAX_DATAGRAM]u8
+	pn, pe := quic.pump(p.server, i64(p.link.now), ping[:])
+	testing.expect(t, pn > 0 && pe == .None)
+	replies: [dynamic]int
+	defer delete(replies)
+	again: [quic.CONNECTION_MAX_DATAGRAM]u8
+	an := closing_replies(t, p, ping[:pn], 20, &replies, again[:])
+	testing.expect_value(t, len(replies), 5)
+	if len(replies) == 5 {
+		testing.expect_value(t, [5]int{replies[0], replies[1], replies[2], replies[3], replies[4]}, [5]int{1, 2, 4, 8, 16})
+	}
+	// The repeat is the close the server never saw.
+	testing.expect(t, an > 0)
+	_ = quic.ingest(p.server, i64(p.link.now), 1, again[:an])
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Draining)
+	code, application, closed := quic.peer_close(p.server)
+	testing.expect(t, closed && application && code == 0x10c)
+	// The closing period is three PTOs, max_ack_delay included (RFC 9000
+	// section 10.2); past it the client answers nothing.
+	timer := quic.connection_timer(p.client, i64(p.link.now))
+	testing.expect(t, timer.armed)
+	testing.expect(t, timer.at >= i64(p.link.now) + 3 * quic.recovery_base_pto(&p.client.model, .Application) - 1)
+	out: [quic.CONNECTION_MAX_DATAGRAM]u8
+	_, te := quic.connection_on_timeout(p.client, timer.at, out[:])
+	testing.expect_value(t, te, quic.Connection_Error.None)
+	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Closed)
+	testing.expect_value(t, quic.ingest(p.client, timer.at, 2, ping[:pn]), quic.Connection_Error.Closed)
+	n, e := quic.pump(p.client, timer.at, out[:])
+	testing.expect(t, n == 0 && e == .Closed)
+}
+
+// A connection that fails with a transport error enters the same closing
+// state after its one CONNECTION_CLOSE (RFC 9000 section 10.2): it keeps the
+// close and answers the peer's packets until the closing period ends, and
+// tells its owner the state may not be dropped before then.
+@(test)
+conn_failed_connection_resends_its_lost_close :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	// 0x40 starts a two-byte frame type that never arrives: FRAME_ENCODING_ERROR.
+	bad: [128]u8
+	bn := migration_peer_packet(p, bad[:], []u8{0x40}, p.server.model.spaces[2].next_send + 8)
+	testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, bad[:bn]), quic.Connection_Error.Protocol)
+	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Failed)
+	sent, se := post(p, p.client, {drop = true})
+	testing.expect(t, sent > 0 && se == .None)
+	now := i64(p.link.now)
+	testing.expect(t, !quic.drain_complete(p.client, now))
+	timer := quic.connection_timer(p.client, now)
+	testing.expect(t, timer.armed && timer.at >= now + 3 * quic.recovery_base_pto(&p.client.model, .Application) - 1)
+	testing.expect_value(t, quic.queue_ping(p.server), quic.Connection_Error.None)
+	ping: [quic.CONNECTION_MAX_DATAGRAM]u8
+	pn, pe := quic.pump(p.server, now, ping[:])
+	testing.expect(t, pn > 0 && pe == .None)
+	replies: [dynamic]int
+	defer delete(replies)
+	again: [quic.CONNECTION_MAX_DATAGRAM]u8
+	an := closing_replies(t, p, ping[:pn], 4, &replies, again[:])
+	testing.expect_value(t, len(replies), 3)
+	testing.expect(t, an > 0)
+	_ = quic.ingest(p.server, now, 1, again[:an])
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Draining)
+	code, application, closed := quic.peer_close(p.server)
+	testing.expect(t, closed && !application && code == 0x7)
+	// The phase and the errors the owner sees stay those of a failed connection.
+	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Failed)
+	out: [quic.CONNECTION_MAX_DATAGRAM]u8
+	n, e := quic.pump(p.client, now, out[:])
+	testing.expect(t, n == 0 && e == .Failed)
+	_, te := quic.connection_on_timeout(p.client, timer.at, out[:])
+	testing.expect_value(t, te, quic.Connection_Error.Failed)
+	testing.expect(t, quic.drain_complete(p.client, timer.at))
+	testing.expect(t, !quic.connection_timer(p.client, timer.at).armed)
+	testing.expect_value(t, quic.ingest(p.client, timer.at, 2, ping[:pn]), quic.Connection_Error.Failed)
+	n, e = quic.pump(p.client, timer.at, out[:])
+	testing.expect(t, n == 0 && e == .Failed)
+}
