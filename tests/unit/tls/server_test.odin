@@ -3415,3 +3415,168 @@ server_issues_tickets_at_the_handshakes_time :: proc(t: ^testing.T) {
 	testing.expect(t, event.kind == .Handshake_Bytes && event.level == .Application)
 	testing.expect_value(t, owner._resumption.claims.issued, time.to_unix_seconds(fixed))
 }
+
+// A server with tickets and 0-RTT, and a session it issued for "localhost".
+Psk_Test_Server :: struct {
+	keys:    Server_Ticket_Keys,
+	replay:  Anti_Replay,
+	profile: [1]u8,
+	early:   Server_Early_Data_Config,
+	tickets: Server_Ticket_Config,
+	config:  Server_Handshake_Config,
+	scope:   Quic_Session_Scope,
+	session: Session,
+}
+
+psk_test_server :: proc(s: ^Psk_Test_Server, identity: ^Certificate) {
+	assert(engine_server_ticket_keys_init(&s.keys) == .None)
+	assert(engine_anti_replay_init(&s.replay, 4) == .None)
+	s.profile = {1}
+	s.early = {
+		replay     = &s.replay,
+		profile    = s.profile[:],
+		compatible = early_test_compatible,
+		max_age    = time.Minute,
+	}
+	s.tickets = {
+		keys         = &s.keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+		early_data   = &s.early,
+	}
+	s.config = SERVER_HANDSHAKE_DEFAULT_CONFIG
+	s.config.tickets = &s.tickets
+	s.scope = {
+		server_name = "localhost",
+		profile     = s.profile[:],
+	}
+	s.session = early_test_ticket(identity, s.config, s.scope)
+}
+
+psk_test_server_close :: proc(s: ^Psk_Test_Server) {
+	session_clear(&s.session)
+	anti_replay_close(&s.replay)
+	server_ticket_keys_close(&s.keys)
+}
+
+// Admits hello at now and reports whether it resumed and accepted 0-RTT.
+psk_test_admit :: proc(
+	t: ^testing.T,
+	s: ^Psk_Test_Server,
+	identity: ^Certificate,
+	hello: []u8,
+	now: time.Time,
+) -> (
+	resumed, early: bool,
+	index: u16,
+) {
+	owner: Server_Handshake
+	defer engine_server_handshake_destroy(&owner)
+	defer engine_server_handshake_abort(&owner)
+	testing.expect_value(t, early_test_admit(&owner, s.config, identity, hello, now), nil)
+	return owner._resumed, server_handshake_early_accepted(&owner), owner._resumption.selected_index
+}
+
+// RFC 8446 §4.2.9: a PSK is usable only in a mode the client offers, and the
+// server supports psk_dhe_ke alone. A ClientHello that offers only psk_ke
+// gets a full handshake (no binder is checked, so the edited mode needs none).
+@(test)
+server_psk_ke_only_falls_back_to_a_full_handshake :: proc(t: ^testing.T) {
+	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
+	defer certificate_destroy(identity)
+	s := new(Psk_Test_Server)
+	defer free(s)
+	psk_test_server(s, identity)
+	defer psk_test_server_close(s)
+	for mode in ([]u8{PSK_DHE_KE, 0}) {
+		bytes: [4096]u8
+		hello := early_test_hello(bytes[:], &s.session, s.scope, false)
+		at := resumption_extension_offset(hello, EXTENSION_PSK_MODES)
+		testing.expect(t, at >= 0 && hello_u16(hello, at + 2) == 2 && hello[at + 4] == 1)
+		hello[at + 5] = mode
+		resumed, _, _ := psk_test_admit(t, s, identity, hello, time.now())
+		testing.expectf(t, resumed == (mode == PSK_DHE_KE), "mode %d: resumed %v", mode, resumed)
+	}
+}
+
+// RFC 8446 §8.3: 0-RTT needs the ticket age the client reports to agree with
+// the server's view. Past the 10 s window the PSK still resumes, without
+// early data; inside it early data is accepted.
+@(test)
+server_ticket_age_skew_refuses_early_data_but_resumes :: proc(t: ^testing.T) {
+	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
+	defer certificate_destroy(identity)
+	for skew in ([]time.Duration{8 * time.Second, 11 * time.Second}) {
+		s := new(Psk_Test_Server)
+		defer free(s)
+		psk_test_server(s, identity)
+		defer psk_test_server_close(s)
+		bytes: [4096]u8
+		hello := early_test_hello(bytes[:], &s.session, s.scope, true)
+		resumed, early, _ := psk_test_admit(t, s, identity, hello, time.time_add(time.now(), skew))
+		testing.expectf(t, resumed, "skew %v: not resumed", skew)
+		testing.expectf(t, early == (skew < 10 * time.Second), "skew %v: early data %v", skew, early)
+	}
+}
+
+// Rebuilds hello's pre_shared_key with an unknown identity in front of the
+// real one and signs the real one's binder over the new truncated hello.
+psk_test_second_identity :: proc(dst, hello: []u8, psk: [32]u8) -> []u8 {
+	layout, valid := client_hello_layout_decode(hello)
+	assert(valid)
+	psk_at := resumption_last_extension_offset(hello)
+	assert(psk_at >= 0 && hello_u16(hello, psk_at) == EXTENSION_PRE_SHARED_KEY)
+	identities := hello[psk_at + 6:][:hello_u16(hello, psk_at + 4)]
+	bogus := [?]u8{0, 16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0, 0}
+	at := psk_at
+	copy(dst, hello[:psk_at])
+	ids := len(bogus) + len(identities)
+	binders := 2 * (1 + RESUMPTION_BINDER_LEN)
+	resumption_put_u16(dst, &at, EXTENSION_PRE_SHARED_KEY)
+	resumption_put_u16(dst, &at, u16(2 + ids + 2 + binders))
+	resumption_put_u16(dst, &at, u16(ids))
+	at += copy(dst[at:], bogus[:])
+	at += copy(dst[at:], identities)
+	resumption_put_u16(dst, &at, u16(binders))
+	dst[at] = RESUMPTION_BINDER_LEN
+	at += 1
+	for i in 0 ..< RESUMPTION_BINDER_LEN {dst[at + i] = 0xee}
+	at += RESUMPTION_BINDER_LEN
+	dst[at] = RESUMPTION_BINDER_LEN
+	at += 1
+	at += RESUMPTION_BINDER_LEN
+	retry_put_u24(dst, 1, at - 4)
+	retry_put_u16(dst, layout.extensions_length_offset, u16(at - layout.extensions_offset))
+	// The binder transcript stops before the binders vector.
+	transcript: Handshake_Transcript
+	transcript_init(&transcript)
+	transcript_update(&transcript, dst[:at - 2 - binders])
+	digest := transcript_snapshot(&transcript)
+	key := resumption_binder_key(psk)
+	defer crypto.zero_explicit(&key, size_of(key))
+	schedule_finished_mac(.SHA256, key[:], digest[:], dst[at - RESUMPTION_BINDER_LEN:at])
+	return dst[:at]
+}
+
+// RFC 8446 §4.2.10: 0-RTT uses the first PSK identity. A valid ticket offered
+// second resumes the connection but never admits early data.
+@(test)
+server_early_data_needs_the_first_psk_identity :: proc(t: ^testing.T) {
+	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
+	defer certificate_destroy(identity)
+	for second in ([]bool{false, true}) {
+		s := new(Psk_Test_Server)
+		defer free(s)
+		psk_test_server(s, identity)
+		defer psk_test_server_close(s)
+		bytes, rebuilt: [4096]u8
+		hello := early_test_hello(bytes[:], &s.session, s.scope, true)
+		if second {
+			hello = psk_test_second_identity(rebuilt[:], hello, s.session.psk)
+		}
+		resumed, early, index := psk_test_admit(t, s, identity, hello, time.now())
+		testing.expectf(t, resumed, "second %v: not resumed", second)
+		testing.expectf(t, index == (1 if second else 0), "second %v: selected %d", second, index)
+		testing.expectf(t, early == !second, "second %v: early data %v", second, early)
+	}
+}
