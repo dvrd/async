@@ -52,6 +52,10 @@ Session :: struct {
 	received:            time.Time,
 	saw_early_data:      bool,
 	early_data_max:      u32,
+	// The connection that received the ticket verified the server's chain
+	// (Config.insecure_skip_verify was off). A verifying connection resumes
+	// only such a session, as Go's client does.
+	verified:            bool,
 }
 
 // Caller-owned. Slots are copies, so clearing the source session does not
@@ -906,6 +910,11 @@ resumption_scope_matches :: proc(conn: ^Conn, session: ^Session) -> bool {
 	if session == nil {
 		return false
 	}
+	// A session whose chain was never verified would let this connection
+	// skip a verification it asked for.
+	if !conn.config.insecure_skip_verify && !session.verified {
+		return false
+	}
 	identity, present, valid := resumption_client_identity(conn)
 	if session.roots_identity != resumption_roots_identity(conn) {
 		return false
@@ -940,6 +949,8 @@ resumption_scope_bind :: proc(conn: ^Conn, session: ^Session) {
 		return
 	}
 	session.roots_identity = conn.session_roots_identity
+	// A resumed connection that verifies resumed a verified session.
+	session.verified = !conn.config.insecure_skip_verify
 	session.client_identity = identity
 	session.has_client_identity = present
 	session.alpn_len = copy(session.alpn[:], conn.alpn_selected[:conn.alpn_selected_size])

@@ -21,6 +21,7 @@ resumption_test_session :: proc(name: string) -> Session {
 		received = time.now(),
 		saw_early_data = true,
 		early_data_max = 4096,
+		verified = true,
 	}
 	copy(session.name[:], name)
 	session.ticket[0], session.ticket[1], session.ticket[2], session.ticket[3] = 9, 8, 7, 6
@@ -580,6 +581,7 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 		message := resumption_test_nst(nst_buf[:], 3600, ticket[:], 0)
 		temp: Session
 		testing.expect(t, session_remember(&temp, master, message, names[i], time.now()))
+		temp.verified = true
 		testing.expect(t, session_cache_put(&bound, &temp))
 		session_clear(&temp)
 		testing.expect(t, !temp.usable)
@@ -616,6 +618,7 @@ resumption_rejected_early_data_does_not_apply_twice :: proc(t: ^testing.T) {
 	defer session_clear(&session)
 	testing.expect(t, session_remember(&session, master, nst, "example.com", time.now()))
 	testing.expect(t, session.saw_early_data && session.early_data_max == 4096)
+	session.verified = true
 
 	plain := resumption_test_pending("example.com", nil, &session)
 	defer free(plain)
@@ -981,6 +984,7 @@ mutual_tls_rejects_nil_certificates_and_anonymous_resumption_cache :: proc(t: ^t
 		ticket_len   = 1,
 		lifetime_sec = 3600,
 		received     = time.now(),
+		verified     = true,
 	}
 	copy(session.name[:], "localhost")
 	session.ticket[0] = 0x44
@@ -1119,4 +1123,46 @@ resumption_cache_is_safe_for_concurrent_use :: proc(t: ^testing.T) {
 	missing: Session
 	testing.expect(t, !session_cache_get(&cache, "other.example", time.now(), &missing))
 	testing.expect(t, !missing.usable)
+}
+
+// A ticket from a connection that skipped verification is never resumed by
+// one that verifies, which would otherwise accept a server it never checked.
+// The other way round is allowed, as in Go.
+@(test)
+resumption_unverified_session_is_not_resumed_by_a_verifying_client :: proc(t: ^testing.T) {
+	master: [32]u8
+	for i in 0 ..< 32 {
+		master[i] = 0x37
+	}
+	nst_buf: [128]u8
+	nst := resumption_test_nst(nst_buf[:], 3600, []u8{1, 2, 3, 4}, 0)
+	for stored_skips in ([]bool{true, false}) {
+		cache: Session_Cache
+		defer session_cache_clear(&cache)
+		stored := new(Conn)
+		defer free(stored)
+		stored.config.server_name = "example.com"
+		stored.config.client_session_cache = &cache
+		stored.config.remember_tickets = true
+		stored.config.insecure_skip_verify = stored_skips
+		stored.application.have_resumption = true
+		copy(stored.application.resumption_secret[:], master[:])
+		stored.application.resumption_secret_size = len(master)
+		testing.expect_value(t, application_post_message(stored, nst, true), nil)
+		found := session_cache_lookup(&cache, "example.com", time.now())
+		testing.expect(t, found != nil && found.verified == !stored_skips)
+
+		verifying := resumption_test_pending("example.com", &cache, nil)
+		defer free(verifying)
+		defer handshake_keys_clear(verifying)
+		testing.expect_value(t, engine_client_hello_prepare(verifying), nil)
+		testing.expect_value(t, verifying.psk_offered, !stored_skips)
+
+		skipping := resumption_test_pending("example.com", &cache, nil)
+		defer free(skipping)
+		defer handshake_keys_clear(skipping)
+		skipping.config.insecure_skip_verify = true
+		testing.expect_value(t, engine_client_hello_prepare(skipping), nil)
+		testing.expect(t, skipping.psk_offered)
+	}
 }
