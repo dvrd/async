@@ -160,6 +160,9 @@ Tx_Packet :: struct {
 	max_data:                       bool,
 	max_streams:                    [2]bool,
 	credit_value:                   u64,
+	// DATA_BLOCKED, STREAMS_BLOCKED of each kind, or STREAM_DATA_BLOCKED for id.
+	data_blocked, stream_blocked:   bool,
+	streams_blocked:                [2]bool,
 }
 
 @(private)
@@ -323,6 +326,24 @@ mark_retry :: proc(c: ^Connection, t: Tx_Packet) {
 		c.done_sent = false
 		return
 	}
+	// A lost BLOCKED frame is sent again only while the limit it reported
+	// still holds (RFC 9000 section 13.3).
+	if t.data_blocked || t.streams_blocked != {} || t.stream_blocked {
+		if t.data_blocked && c.data_blocked && c.model.max_data == c.data_blocked_at {
+			c.data_blocked_dirty = true
+		}
+		for lost, kind in t.streams_blocked {
+			if lost && c.streams_blocked[kind] && streams_limit(c, kind) == c.streams_blocked_at[kind] {
+				c.streams_blocked_dirty[kind] = true
+			}
+		}
+		if b := find_buf(c, t.id); t.stream_blocked && b != nil && b.blocked && stream_send_limit(c, b) == b.blocked_at {
+			b.blocked_dirty = true
+		}
+		if !t.max_data && t.max_streams == {} {
+			return
+		}
+	}
 	// A lost credit frame also carried MAX_DATA; its stream may be gone.
 	if t.max_data || t.max_streams != {} || t.credit && find_buf(c, t.id) == nil {
 		c.max_data_dirty ||= t.max_data || t.credit
@@ -457,6 +478,42 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 	for &b in c.bufs {
 		if !b.used {
 			continue
+		}
+		if b.blocked_dirty && (b.reset || stream_send_limit(c, &b) != b.blocked_at) {
+			// The limit rose, or the stream was reset: nothing to report.
+			b.blocked_dirty = false
+		}
+		if b.blocked_dirty {
+			req := Recovery_Emit {
+				space     = .Application,
+				ping      = true,
+				more_data = true,
+				probe     = c.force_probe,
+			}
+			attach_ack(c, &req, .Application, now)
+			frame: [64]u8
+			at, ok := encode_ack_if(c, frame[:], 0, req)
+			if ok {
+				at, ok = encode_limit(frame[:], at, 0x15, b.id)
+			}
+			if ok {
+				at, ok = put_varint(frame[:], at, b.blocked_at)
+			}
+			if !ok {
+				return 0, .Capacity, true
+			}
+			pn := c.model.spaces[2].next_send
+			amount, e := seal_and_emit(c, now, dst, req, frame[:at], 0)
+			if e != .None {
+				return amount, e, true
+			}
+			if !record_tx(c, {pn = pn, id = b.id, stream_blocked = true}) {
+				fail(c, "retention journal full", 0x1)
+				return 0, .Failed, true
+			}
+			b.blocked_dirty = false
+			c.force_probe = false
+			return amount, .None, true
 		}
 		if b.credit_dirty {
 			// A probe after a PTO is not held back by the congestion window.
@@ -630,7 +687,17 @@ stream_frame_room :: proc(c: ^Connection, dst, used: int, id, offset: u64) -> in
 // limit, which is never lower.
 @(private)
 send_connection_limits :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
-	if !c.max_data_dirty && c.max_streams_dirty == {} || !journal_room(c) {
+	// A BLOCKED frame whose limit has since risen reports nothing.
+	if c.data_blocked_dirty && c.model.max_data != c.data_blocked_at {
+		c.data_blocked_dirty = false
+	}
+	for &due, kind in c.streams_blocked_dirty {
+		if due && streams_limit(c, kind) != c.streams_blocked_at[kind] {
+			due = false
+		}
+	}
+	if !c.max_data_dirty && c.max_streams_dirty == {} && !c.data_blocked_dirty && c.streams_blocked_dirty == {} ||
+	   !journal_room(c) {
 		return 0, .None, false
 	}
 	// Like stream credit, the limits leave application-limited as it is.
@@ -641,7 +708,7 @@ send_connection_limits :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Con
 		probe     = c.force_probe,
 	}
 	attach_ack(c, &req, .Application, now)
-	frame: [96]u8
+	frame: [128]u8
 	at, ok := encode_ack_if(c, frame[:], 0, req)
 	if ok && c.max_data_dirty {
 		at, ok = encode_limit(frame[:], at, 0x10, c.model.recv_max_data)
@@ -649,6 +716,14 @@ send_connection_limits :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Con
 	for due, kind in c.max_streams_dirty {
 		if ok && due {
 			at, ok = encode_limit(frame[:], at, 0x12 + u8(kind), c.recv_streams[kind])
+		}
+	}
+	if ok && c.data_blocked_dirty {
+		at, ok = encode_limit(frame[:], at, 0x14, c.data_blocked_at)
+	}
+	for due, kind in c.streams_blocked_dirty {
+		if ok && due {
+			at, ok = encode_limit(frame[:], at, 0x16 + u8(kind), c.streams_blocked_at[kind])
 		}
 	}
 	if !ok {
@@ -659,14 +734,76 @@ send_connection_limits :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Con
 	if e != .None {
 		return n, e, true
 	}
-	if !record_tx(c, {pn = pn, max_data = c.max_data_dirty, max_streams = c.max_streams_dirty}) {
+	sent := Tx_Packet {
+		pn              = pn,
+		max_data        = c.max_data_dirty,
+		max_streams     = c.max_streams_dirty,
+		data_blocked    = c.data_blocked_dirty,
+		streams_blocked = c.streams_blocked_dirty,
+	}
+	if !record_tx(c, sent) {
 		fail(c, "retention journal full", 0x1)
 		return 0, .Failed, true
 	}
 	c.max_data_dirty = false
 	c.max_streams_dirty = {}
+	c.data_blocked_dirty = false
+	c.streams_blocked_dirty = {}
 	c.force_probe = false
 	return n, .None, true
+}
+
+// The peer's limit on streams of this endpoint of one kind (0 bidirectional,
+// 1 unidirectional).
+@(private)
+streams_limit :: proc(c: ^Connection, kind: int) -> u64 {
+	_, count := send_limits(c, u64(kind) << 1 | u64(c.role))
+	return count
+}
+
+// The peer's limit on the bytes of one stream, as write applies it.
+@(private)
+stream_send_limit :: proc(c: ^Connection, b: ^Buf) -> u64 {
+	limit, _ := send_limits(c, b.id)
+	return max(limit, b.send_limit)
+}
+
+// A write of n bytes at offset end was refused for flow control. RFC 9000
+// section 4.1: "A sender SHOULD send a STREAM_DATA_BLOCKED or DATA_BLOCKED
+// frame to indicate to the receiver that it has data to write but is blocked
+// by flow control limits". One frame goes out for each limit value.
+@(private)
+note_blocked :: proc(c: ^Connection, b: ^Buf, end: u64, n: int, limit: u64) {
+	if u64(n) > limit || end > limit - u64(n) {
+		if !b.blocked || b.blocked_at != limit {
+			b.blocked = true
+			b.blocked_at = limit
+			b.blocked_dirty = true
+		}
+	}
+	m := &c.model
+	if u64(n) > m.max_data || m.data_sent > m.max_data - u64(n) {
+		if !c.data_blocked || c.data_blocked_at != m.max_data {
+			c.data_blocked = true
+			c.data_blocked_at = m.max_data
+			c.data_blocked_dirty = true
+		}
+	}
+}
+
+// Opening stream id was refused at the peer's stream limit (RFC 9000 section
+// 19.14): one STREAMS_BLOCKED goes out for each limit value.
+@(private)
+note_streams_blocked :: proc(c: ^Connection, id, limit: u64) {
+	if id % 2 != u64(c.role) {
+		return
+	}
+	kind := int(id >> 1 & 1)
+	if !c.streams_blocked[kind] || c.streams_blocked_at[kind] != limit {
+		c.streams_blocked[kind] = true
+		c.streams_blocked_at[kind] = limit
+		c.streams_blocked_dirty[kind] = true
+	}
 }
 
 // MAX_DATA (0x10) or MAX_STREAMS (0x12 bidirectional, 0x13 unidirectional).

@@ -148,6 +148,10 @@ Buf :: struct {
 	send_limit:                                                     u64,
 	recv_credit:                                                    u64,
 	credit_dirty:                                                   bool,
+	// The stream's send limit at which a write was refused, and whether
+	// STREAM_DATA_BLOCKED for it is still to be sent (RFC 9000 section 4.1).
+	blocked_at:                                                     u64,
+	blocked, blocked_dirty:                                         bool,
 	// The application has been handed the end of the receive side.
 	fin_read, reset_read:                                           bool,
 }
@@ -252,6 +256,14 @@ Connection :: struct {
 	raise_stream_limits:                         bool,
 	recv_streams:                                [2]u64,
 	max_streams_dirty:                           [2]bool,
+	// The peer's limits at which a write or a new stream was refused: the
+	// connection's data and each kind's stream count (bidirectional, then
+	// unidirectional), and whether DATA_BLOCKED or STREAMS_BLOCKED for each
+	// is still to be sent (RFC 9000 sections 4.1 and 19.14).
+	data_blocked_at:                             u64,
+	data_blocked, data_blocked_dirty:            bool,
+	streams_blocked_at:                          [2]u64,
+	streams_blocked, streams_blocked_dirty:      [2]bool,
 }
 
 connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> Connection_Error {
@@ -439,6 +451,7 @@ write :: proc(c: ^Connection, id: u64, data: []u8, fin: bool) -> (int, Connectio
 		if id >> 2 > c.opened[id & 3] {
 			return 0, .Stream_Order
 		}
+		note_streams_blocked(c, id, count)
 		return 0, .Flow_Control
 	}
 	buf, e := open_local(c, id)
@@ -461,6 +474,9 @@ write :: proc(c: ^Connection, id: u64, data: []u8, fin: bool) -> (int, Connectio
 		limit = buf.send_limit
 	}
 	if e := recovery_stream_send_admit(&c.model, id, len(data), fin, limit, count); e != .None {
+		if e == .Flow_Control {
+			note_blocked(c, buf, end, len(data), limit)
+		}
 		// A stream that only waits for flow-control credit stays open, so the
 		// caller's next stream of this kind is still in order.
 		if fresh && e != .Flow_Control {
@@ -2520,6 +2536,7 @@ stream_admission :: proc(c: ^Connection, id: u64) -> Connection_Error {
 	}
 	_, limit := send_limits(c, id)
 	if id / 4 >= limit {
+		note_streams_blocked(c, id, limit)
 		return .Flow_Control
 	}
 	if find_buf(c, id) == nil && remaining_stream_records(c) <= 0 {

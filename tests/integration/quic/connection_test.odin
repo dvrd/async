@@ -2558,3 +2558,192 @@ conn_burst_is_limited_to_the_initial_window :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.pto_count, 0)
 	testing.expect(t, !p.client.force_probe)
 }
+
+Blocked_Frames :: struct {
+	data:    [dynamic]u64,
+	streams: [dynamic][2]u64, // kind (0 bidirectional, 1 unidirectional), limit
+	stream:  [dynamic][2]u64, // stream ID, limit
+}
+
+blocked_frames_destroy :: proc(b: ^Blocked_Frames) {
+	delete(b.data)
+	delete(b.streams)
+	delete(b.stream)
+}
+
+// Opens a 1-RTT datagram of the client with the server's keys and collects
+// its BLOCKED frames. Only the frames a control packet of this library
+// carries are walked: PADDING, PING, ACK, MAX_* and *_BLOCKED.
+collect_blocked :: proc(t: ^testing.T, p: ^Pair, datagram: []u8, into: ^Blocked_Frames) {
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	n := copy(packet[:], datagram)
+	dcid := p.server.local_cid_len
+	if quic.handshake_header_protection_remove(&p.server.hs, packet[:n], .One_RTT, dcid) != .None {
+		testing.expect(t, false, "header protection")
+		return
+	}
+	view, _, verr := quic.packet_decode_v1(packet[:n], dcid)
+	fields, ferr := quic.unprotected_fields_decode(view, packet[:n])
+	if verr != .None || ferr != .None {
+		testing.expect(t, false, "packet header")
+		return
+	}
+	sp := p.server.model.spaces[2]
+	full, _ := quic.pn_decode(sp.has_largest_recv, sp.largest_recv, u64(fields.packet_number), fields.packet_number_length * 8)
+	header := view.packet_number_offset + fields.packet_number_length
+	plain: [quic.CONNECTION_MAX_DATAGRAM]u8
+	pn, oerr := quic.handshake_payload_open(&p.server.hs, plain[:], packet[:header], packet[header:n], .One_RTT, full)
+	if oerr != .None {
+		testing.expect(t, false, "packet protection")
+		return
+	}
+	src := plain[:pn]
+	next :: proc(src: []u8, at: ^int) -> u64 {
+		v, used, err := quic.varint_decode(src[at^:])
+		assert(err == .None)
+		at^ += used
+		return v
+	}
+	at := 0
+	for at < len(src) {
+		kind := src[at]
+		at += 1
+		switch kind {
+		case 0x00, 0x01:
+		case 0x02:
+			_ = next(src, &at)
+			_ = next(src, &at)
+			count := next(src, &at)
+			_ = next(src, &at)
+			for _ in 0 ..< count {
+				_ = next(src, &at)
+				_ = next(src, &at)
+			}
+		case 0x10, 0x12, 0x13:
+			_ = next(src, &at)
+		case 0x11:
+			_ = next(src, &at)
+			_ = next(src, &at)
+		case 0x14:
+			append(&into.data, next(src, &at))
+		case 0x15:
+			id := next(src, &at)
+			append(&into.stream, [2]u64{id, next(src, &at)})
+		case 0x16, 0x17:
+			append(&into.streams, [2]u64{u64(kind - 0x16), next(src, &at)})
+		case:
+			// A STREAM or other frame: no BLOCKED frame shares its packet.
+			return
+		}
+	}
+}
+
+// Pumps the client until it has nothing to send, collecting its BLOCKED
+// frames, and hands every datagram to the server unless drop is set.
+drain_blocked :: proc(t: ^testing.T, p: ^Pair, into: ^Blocked_Frames, drop := false) {
+	out: [quic.CONNECTION_MAX_DATAGRAM]u8
+	for _ in 0 ..< 32 {
+		n, e := quic.pump(p.client, i64(p.link.now), out[:])
+		if n == 0 || e != .None {
+			return
+		}
+		collect_blocked(t, p, out[:n], into)
+		if !drop {
+			_ = quic.ingest(p.server, i64(p.link.now), 1, out[:n])
+			server_answers(p)
+		}
+	}
+}
+
+// Hands everything the server has to send (its ACKs) to the client.
+server_answers :: proc(p: ^Pair) {
+	out: [quic.CONNECTION_MAX_DATAGRAM]u8
+	for _ in 0 ..< 32 {
+		n, e := quic.pump(p.server, i64(p.link.now), out[:])
+		if n == 0 || e != .None {
+			return
+		}
+		_ = quic.ingest(p.client, i64(p.link.now), 2, out[:n])
+	}
+}
+
+// RFC 9000 section 4.1: "A sender SHOULD send a STREAM_DATA_BLOCKED or
+// DATA_BLOCKED frame to indicate to the receiver that it has data to write
+// but is blocked by flow control limits", and section 19.14: "A sender
+// SHOULD send a STREAMS_BLOCKED frame (type=0x16 or 0x17) when it wishes to
+// open a stream but is unable to do so due to the maximum stream limit".
+// One frame goes out per limit value; a lost one is sent again only while
+// that limit still holds.
+@(test)
+conn_flow_blocked_sender_reports_blocked :: proc(t: ^testing.T) {
+	limits := wide_limits()
+	limits.max_data = 1000
+	limits.max_stream_data = 600
+	limits.max_streams = 2
+	p := open_pair(t, limits, false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	seen: Blocked_Frames
+	defer blocked_frames_destroy(&seen)
+	data: [600]u8
+	n, e := quic.write(p.client, 0, data[:], false)
+	testing.expect(t, n == 600 && e == .None)
+	n, e = quic.write(p.client, 0, data[:1], false)
+	testing.expect(t, n == 0 && e == .Flow_Control)
+	drain_blocked(t, p, &seen)
+	testing.expect_value(t, len(seen.stream), 1)
+	if len(seen.stream) == 1 {
+		testing.expect_value(t, seen.stream[0], [2]u64{0, 600})
+	}
+	testing.expect(t, len(seen.data) == 0 && len(seen.streams) == 0)
+	// Refused again at the same limit: no second frame.
+	n, e = quic.write(p.client, 0, data[:1], false)
+	testing.expect(t, n == 0 && e == .Flow_Control)
+	drain_blocked(t, p, &seen)
+	testing.expect_value(t, len(seen.stream), 1)
+
+	// Stream 4 runs into the connection's limit, not its own.
+	n, e = quic.write(p.client, 4, data[:400], false)
+	testing.expect(t, n == 400 && e == .None)
+	n, e = quic.write(p.client, 4, data[:1], false)
+	testing.expect(t, n == 0 && e == .Flow_Control)
+	// A third bidirectional stream is past the peer's limit of two.
+	testing.expect_value(t, quic.stream_admission(p.client, 8), quic.Connection_Error.Flow_Control)
+	n, e = quic.write(p.client, 8, data[:1], false)
+	testing.expect(t, n == 0 && e == .Flow_Control)
+	// The first DATA_BLOCKED and STREAMS_BLOCKED are lost.
+	drain_blocked(t, p, &seen, drop = true)
+	testing.expect_value(t, len(seen.data), 1)
+	testing.expect_value(t, len(seen.streams), 1)
+	if len(seen.data) == 1 && len(seen.streams) == 1 {
+		testing.expect_value(t, seen.data[0], u64(1000))
+		testing.expect_value(t, seen.streams[0], [2]u64{0, 2})
+	}
+	testing.expect_value(t, len(seen.stream), 1)
+	// Each PTO probes with whatever is due; the lost frames go again.
+	out: [quic.CONNECTION_MAX_DATAGRAM]u8
+	for round := 0; round < 8 && (len(seen.data) < 2 || len(seen.streams) < 2); round += 1 {
+		timer := quic.connection_timer(p.client, i64(p.link.now))
+		if !timer.armed || timer.idle {
+			break
+		}
+		p.link.now = max(p.link.now, sim.Tick(timer.at))
+		tn, te := quic.connection_on_timeout(p.client, i64(p.link.now), out[:])
+		if te == .None && tn > 0 {
+			collect_blocked(t, p, out[:tn], &seen)
+			_ = quic.ingest(p.server, i64(p.link.now), 1, out[:tn])
+			server_answers(p)
+		}
+		drain_blocked(t, p, &seen)
+	}
+	// The probe and the later loss of the first copy may each send it.
+	testing.expect(t, len(seen.data) >= 2 && len(seen.streams) >= 2)
+	for v in seen.data {
+		testing.expect_value(t, v, u64(1000))
+	}
+	for v in seen.streams {
+		testing.expect_value(t, v, [2]u64{0, 2})
+	}
+	// STREAM_DATA_BLOCKED was acknowledged and is not sent again.
+	testing.expect_value(t, len(seen.stream), 1)
+}

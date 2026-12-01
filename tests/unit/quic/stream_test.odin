@@ -379,3 +379,53 @@ parse_rejects_bad_ack_ranges_and_truncation :: proc(t: ^testing.T) {
 		testing.expect(t, !ok, "an ACK_ECN frame without all three counts")
 	}
 }
+
+// RFC 9000 section 13.3: a lost BLOCKED frame is sent again only while the
+// limit it reported still holds; once the peer raised it there is nothing
+// to report.
+@(test)
+lost_blocked_frames_are_due_only_while_the_limit_holds :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.role = .Client
+	c.model.max_data = 1000
+	c.data_blocked = true
+	c.data_blocked_at = 1000
+	mark_retry(c, {data_blocked = true})
+	testing.expect(t, c.data_blocked_dirty)
+	c.data_blocked_dirty = false
+	c.model.max_data = 2000
+	mark_retry(c, {data_blocked = true})
+	testing.expect(t, !c.data_blocked_dirty)
+
+	c.peer_bidi_streams = 2
+	c.streams_blocked[0] = true
+	c.streams_blocked_at[0] = streams_limit(c, 0)
+	testing.expect_value(t, c.streams_blocked_at[0], u64(2))
+	mark_retry(c, {streams_blocked = {true, false}})
+	testing.expect(t, c.streams_blocked_dirty == [2]bool{true, false})
+	c.streams_blocked_dirty = {}
+	c.peer_bidi_streams = 3
+	mark_retry(c, {streams_blocked = {true, false}})
+	testing.expect(t, c.streams_blocked_dirty == [2]bool{})
+
+	buf, oe := open_local(c, 0)
+	testing.expect_value(t, oe, Connection_Error.None)
+	if buf == nil {
+		return
+	}
+	buf.send_limit = 600
+	buf.blocked = true
+	buf.blocked_at = stream_send_limit(c, buf)
+	testing.expect_value(t, buf.blocked_at, u64(600))
+	mark_retry(c, {id = 0, stream_blocked = true})
+	testing.expect(t, buf.blocked_dirty)
+	buf.blocked_dirty = false
+	buf.send_limit = 900
+	mark_retry(c, {id = 0, stream_blocked = true})
+	testing.expect(t, !buf.blocked_dirty)
+	// A packet that carried a BLOCKED frame and MAX_DATA still resends MAX_DATA.
+	mark_retry(c, {data_blocked = true, max_data = true})
+	testing.expect(t, c.max_data_dirty && !c.data_blocked_dirty)
+}
