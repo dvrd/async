@@ -22,16 +22,29 @@ CONFORM_SOURCE :: ROOT + "/tests/interop/conform"
 AUTOBAHN_IMAGE :: "crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074"
 
 // Runs in the Autobahn container: the spec comes on stdin, and one JSON object
-// with every case's verdict and texts goes to stdout.
+// goes to stdout: "expected", every case id the spec selects (wstest's own
+// selection), and "cases", every case's verdict and texts.
 AUTOBAHN_SCRIPT :: `cat > /tmp/spec.json && wstest -m fuzzingclient -s /tmp/spec.json >&2 && python -c '
-import json
-cases = json.load(open("/tmp/reports/index.json"))["async"]
+import json, os
+from autobahntestsuite.case import Cases, CaseCategories, CaseSubCategories, CaseSetname, CaseBasename
+from autobahntestsuite.caseset import CaseSet
+spec = json.load(open("/tmp/spec.json"))
+expected = CaseSet(CaseSetname, CaseBasename, Cases, CaseCategories, CaseSubCategories).parseSpecCases(spec)
+cases = {}
+if os.path.exists("/tmp/reports/index.json"):
+    cases = json.load(open("/tmp/reports/index.json")).get("async", {})
 out = {}
 for name, case in cases.items():
     report = json.load(open("/tmp/reports/" + case["reportfile"]))
     out[name] = {"behavior": case["behavior"], "behaviorClose": case["behaviorClose"], "description": report["description"], "expectation": report["expectation"], "result": report["result"], "resultClose": report["resultClose"]}
-print(json.dumps(out))
+print(json.dumps({"expected": expected, "cases": out}))
 '`
+
+// The Autobahn runs after the first one that may run the cases it left out.
+// wstest opens one connection per case and abandons every case after the
+// first connection that fails to open; through Colima's user-mode network
+// such an open is occasionally lost before it reaches the server.
+AUTOBAHN_RETRIES :: 2
 
 Conform_Case :: struct {
 	id, outcome, detail: string,
@@ -247,29 +260,48 @@ conform_autobahn :: proc(work, binary: string) -> []Conform_Case {
 	host = option("--autobahn-host", host)
 	server, port := conform_server(work, binary, "ws", "127.0.0.1")
 	// 12.* and 13.* are permessage-deflate (RFC 7692), which the library
-	// does not negotiate. fmt reads {{ and }} as literal braces.
-	spec := fmt.tprintf(
-		`{{"outdir": "/tmp/reports", "servers": [{{"agent": "async", "url": "ws://%s:%s/ws"}}], "cases": ["*"], "exclude-cases": ["12.*", "13.*"], "exclude-agent-cases": {{}}}}`,
-		host,
-		port,
-	)
-	feed := interop_feed(work, "autobahn-spec", spec)
-	command := make([dynamic]string)
-	append(&command, docker, "run", "-i", "--rm", "--platform", "linux/amd64")
-	append(&command, ..network)
-	append(&command, image, "sh", "-c", AUTOBAHN_SCRIPT)
-	label := interop_label("autobahn")
-	run_child := child_start(command[:], work, label, feed)
-	output, code := child_drain(run_child, 1800 * time.Second)
-	os.close(feed)
-	conform_server_stop(work, server)
-	if code != 0 {
-		log, _ := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", label)), context.temp_allocator)
-		require(false, fmt.tprintf("Autobahn exited %d: %s", code, string(log)))
+	// does not negotiate.
+	selection := `"cases": ["*"], "exclude-cases": ["12.*", "13.*"]`
+	results := make(map[string]j.Value)
+	expected: []string
+	missing: [dynamic]string
+	for attempt in 0 ..= AUTOBAHN_RETRIES {
+		label := interop_label("autobahn" if attempt == 0 else fmt.tprintf("autobahn-retry%d", attempt))
+		run_expected, run_cases := conform_autobahn_run(work, docker, image, network, host, port, selection, label, server)
+		if attempt == 0 {
+			expected = run_expected
+		}
+		for id, result in run_cases {
+			results[id] = result
+		}
+		clear(&missing)
+		for id in expected {
+			if id not_in results {
+				append(&missing, id)
+			}
+		}
+		if len(missing) == 0 {
+			break
+		}
+		fmt.printfln(
+			"Autobahn ran %d of its %d cases (%s); missing: %s",
+			len(expected) - len(missing),
+			len(expected),
+			conform_autobahn_stop_reason(work, label),
+			strings.join(missing[:], " ", context.temp_allocator),
+		)
+		if attempt < AUTOBAHN_RETRIES {
+			// The cases it left out, by id, on fresh connections.
+			quoted := make([dynamic]string, context.temp_allocator)
+			for id in missing {
+				append(&quoted, fmt.tprintf(`"%s"`, id))
+			}
+			selection = fmt.tprintf(`"cases": [%s]`, strings.join(quoted[:], ", ", context.temp_allocator))
+		}
 	}
+	conform_server_stop(work, server)
+	require(len(missing) == 0, fmt.tprintf("Autobahn never ran %s", strings.join(missing[:], " ", context.temp_allocator)))
 
-	results, valid := value_json(strings.trim_space(output)).(j.Object)
-	require(valid, "Autobahn printed no result object")
 	ids := make([dynamic]string)
 	for id in results {
 		append(&ids, id)
@@ -296,6 +328,61 @@ conform_autobahn :: proc(work, binary: string) -> []Conform_Case {
 		append(&cases, c)
 	}
 	return cases[:]
+}
+
+// Runs the Autobahn container once over the cases that selection names and
+// returns the ids it selected and the result of each case it ran.
+conform_autobahn_run :: proc(
+	work, docker, image: string,
+	network: []string,
+	host, port, selection, label: string,
+	server: ^Child,
+) -> (
+	expected: []string,
+	cases: j.Object,
+) {
+	// fmt reads {{ and }} as literal braces.
+	spec := fmt.tprintf(
+		`{{"outdir": "/tmp/reports", "servers": [{{"agent": "async", "url": "ws://%s:%s/ws"}}], %s, "exclude-agent-cases": {{}}}}`,
+		host,
+		port,
+		selection,
+	)
+	feed := interop_feed(work, fmt.tprintf("%s-spec", label), spec)
+	command := make([dynamic]string)
+	append(&command, docker, "run", "-i", "--rm", "--platform", "linux/amd64")
+	append(&command, ..network)
+	append(&command, image, "sh", "-c", AUTOBAHN_SCRIPT)
+	run_child := child_start(command[:], work, label, feed)
+	output, code := child_drain(run_child, 1800 * time.Second)
+	os.close(feed)
+	if code != 0 {
+		conform_server_stop(work, server)
+		log, _ := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", label)), context.temp_allocator)
+		require(false, fmt.tprintf("Autobahn exited %d: %s", code, string(log)))
+	}
+	result := value_json(strings.trim_space(output))
+	ids, listed := get(result, "expected").(j.Array)
+	object, valid := get(result, "cases").(j.Object)
+	require(listed && valid, "Autobahn printed no result object")
+	selected := make([dynamic]string)
+	for id in ids {
+		append(&selected, text(id))
+	}
+	return selected[:], object
+}
+
+// Why wstest stopped short: the line it printed when a case's connection
+// failed to open, after which it runs no further case.
+conform_autobahn_stop_reason :: proc(work, label: string) -> string {
+	log, _ := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", label)), context.temp_allocator)
+	content := string(log)
+	for line in strings.split_lines_iterator(&content) {
+		if strings.has_prefix(line, "Connection to ") {
+			return strings.clone(line, context.temp_allocator)
+		}
+	}
+	return "wstest printed no connection failure"
 }
 
 // Autobahn's own passing verdicts.

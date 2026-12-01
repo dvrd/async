@@ -152,6 +152,8 @@ An h2spec case fails when h2spec reports an error for it; an Autobahn case fails
 | h2spec `http2/5.3.1/1`, `http2/5.3.1/2` | A stream that depends on itself. RFC 7540 made it a PROTOCOL_ERROR; RFC 9113 dropped the rule with the priority scheme, and the library reads the dependency like any other (`frame_priority_read`, `src/http/v2/frame.odin`). |
 | Autobahn `2.10`, `2.11` | Ten Pings back to back. A session keeps one pending Pong and answers the latest Ping, which RFC 6455 section 5.5.3 allows; Autobahn notes the check is not required by the spec. |
 
+Each suite must run every case it has: 146 for h2spec, 301 for Autobahn. wstest opens one connection per case and, when one fails to open, abandons that case and every case after it, then reports what it ran. Through Colima's user-mode network on macOS such an open is now and then lost before it reaches the server: wstest waits 30 s and prints `Connection to ws://host.docker.internal:PORT/ws failed (User timeout caused connection failure.)`, while the server holds no connection and answers the host at once. A run lost one now and then, at a different case each time (6.6.1, 6.13.5, 6.22.7, 9.3.2, 9.8.3 in 5 of 18 runs). So the harness compares the ids wstest reported with the ids its spec selects (wstest's own selection), prints the missing ids with wstest's reason, and runs only those cases again, up to two more times, against the same server. A case still missing after that fails the command with its id.
+
 CI runs both in the `conformance` job on Ubuntu 24.04.
 
 ## The Odin fork
