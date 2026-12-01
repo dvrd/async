@@ -139,6 +139,60 @@ dns_wire_question_flags_bounds_and_unrelated_records :: proc(t: ^testing.T) {
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .No_Data)
 }
 
+// Several records of the asked type each give a result, in answer order.
+@(test)
+dns_wire_every_address_record_is_a_result :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+	dns_test_init(&s)
+	n := dns_test_response(&s, 3)
+	for last in ([]u8{1, 2, 3}) {
+		n = dns_test_address(s.rx[:], n)
+		s.rx[n - 1] = last
+	}
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
+	testing.expect_value(t, s.q._count, 3)
+	for last, i in ([]u8{1, 2, 3}) {
+		testing.expect_value(t, s.results[i], net.Endpoint{net.IP4_Address{127, 0, 0, last}, 443})
+	}
+}
+
+// Records of other types owned by the name (TXT, HINFO, a private-use type
+// 65280) are skipped: with the A record after them the answer gives that
+// address; alone they are No_Data.
+@(test)
+dns_wire_unknown_record_types_are_skipped :: proc(t: ^testing.T) {
+	other :: proc(p: []u8, at: int, kind: int) -> int {
+		p[at], p[at + 1] = 0xc0, 12
+		dns_put16(p, at + 2, kind)
+		dns_put16(p, at + 4, 1)
+		for i in at + 6 ..< at + 10 {
+			p[i] = 0
+		}
+		dns_put16(p, at + 10, 3)
+		p[at + 12], p[at + 13], p[at + 14] = 2, 'h', 'i'
+		return at + 15
+	}
+	kinds := []int{16, 13, 65280}
+	s: DNS_Test_State
+	dns_test_init(&s)
+	n := dns_test_response(&s, len(kinds) + 1)
+	for kind in kinds {
+		n = other(s.rx[:], n, kind)
+	}
+	n = dns_test_address(s.rx[:], n)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
+	testing.expect_value(t, s.q._count, 1)
+	testing.expect_value(t, s.results[0], net.Endpoint{net.IP4_Address{127, 0, 0, 42}, 443})
+
+	for kind in kinds {
+		dns_test_init(&s)
+		n = dns_test_response(&s, 1)
+		n = other(s.rx[:], n, kind)
+		testing.expectf(t, dns_decode(&s.q, s.rx[:n], 0) == .No_Data, "type %d alone", kind)
+		testing.expect_value(t, s.q._count, 0)
+	}
+}
+
 @(test)
 dns_wire_alias_order_cycles_conflicts_and_result_exhaustion :: proc(t: ^testing.T) {
 	s: DNS_Test_State
@@ -380,6 +434,51 @@ dns_only_plain_address_literals_skip_resolution :: proc(t: ^testing.T) {
 	for host in ([]string{"[::1]:9999", "[::1]", "1.2.3.4", "localhost", ""}) {
 		_, literal := dns_literal6(host)
 		testing.expectf(t, !literal, "%q is not an IPv6 literal", host)
+	}
+}
+
+// RFC 1035 section 2.3.4: a name is at most 255 octets on the wire, so 253
+// characters without the root's dot (254 with it), and a label at most 63.
+// An empty name or label, a NUL and bytes outside letters, digits and hyphen
+// are refused.
+@(test)
+dns_host_bounds_names_and_labels :: proc(t: ^testing.T) {
+	label :: proc(buffer: []u8, at, size: int, c: u8) -> int {
+		for i in at ..< at + size {
+			buffer[i] = c
+		}
+		return at + size
+	}
+	// 63 + 1 + 63 + 1 + 63 + 1 + 61 = 253.
+	long: [256]u8
+	at := label(long[:], 0, 63, 'a')
+	for _ in 0 ..< 2 {
+		long[at] = '.'
+		at = label(long[:], at + 1, 63, 'b')
+	}
+	long[at] = '.'
+	at = label(long[:], at + 1, 61, 'c')
+	name: DNS_Name
+	testing.expect_value(t, at, 253)
+	testing.expect(t, dns_host(string(long[:253]), &name), "253 characters")
+	testing.expect_value(t, name.count, 253)
+	long[253] = '.'
+	testing.expect(t, dns_host(string(long[:254]), &name), "253 characters and the root's dot")
+	long[253] = 'c'
+	testing.expect(t, !dns_host(string(long[:254]), &name), "254 characters")
+	long[254] = '.'
+	testing.expect(t, !dns_host(string(long[:255]), &name), "254 characters and the root's dot")
+
+	sixty_three: [64]u8
+	label(sixty_three[:], 0, 64, 'x')
+	testing.expect(t, dns_host(string(sixty_three[:63]), &name), "a 63-octet label")
+	testing.expect(t, !dns_host(string(sixty_three[:64]), &name), "a 64-octet label")
+
+	for host in ([]string{"", ".", "a..b", ".a", "a.b..", "a b", "a\x00b", "a!b", "a/b", "a@b.c", "a\u00e9.c"}) {
+		testing.expectf(t, !dns_host(host, &name), "%q is not a host name", host)
+	}
+	for host in ([]string{"a", "a.", "a-b.example", "0.example", "x1.Y2.z3"}) {
+		testing.expectf(t, dns_host(host, &name), "%q is a host name", host)
 	}
 }
 

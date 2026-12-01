@@ -1371,6 +1371,84 @@ dns_numeric_path_capacity_and_overlap :: proc(t: ^testing.T) {
 	testing.expect_value(t, e.status, .Invalid_Config)
 }
 
+// begin_dns refuses a configuration out of its bounds with Invalid_Config
+// before it opens a socket: 0 or 9 nameservers, a nameserver without an
+// address or with port 0 or 65536, rounds 0 or 5, a non-positive attempt
+// timeout, a negative Resolution Delay, more queries than IDs.
+@(test)
+dns_config_out_of_bounds_is_refused_before_any_socket :: proc(t: ^testing.T) {
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 2}) == nil)
+	defer async.destroy(&r)
+	s: DNS_State
+	dns_setup(&s, &r)
+	deadline := async.deadline_after(&r, time.Second)
+	server := []net.Endpoint{{net.IP4_Loopback, 53}}
+	nine: [9]net.Endpoint
+	for &e in nine {
+		e = {net.IP4_Loopback, 53}
+	}
+	Case :: struct {
+		name:   string,
+		change: proc(c: ^async.DNS_Config, nine: []net.Endpoint),
+	}
+	cases := []Case {
+		{"no nameserver", proc(c: ^async.DNS_Config, _: []net.Endpoint) {c.nameservers = nil}},
+		{"nine nameservers", proc(c: ^async.DNS_Config, nine: []net.Endpoint) {c.nameservers = nine}},
+		{"a nil address", proc(c: ^async.DNS_Config, nine: []net.Endpoint) {nine[0] = {nil, 53}; c.nameservers = nine[:1]}},
+		{"port 0", proc(c: ^async.DNS_Config, nine: []net.Endpoint) {nine[0] = {net.IP4_Loopback, 0}; c.nameservers = nine[:1]}},
+		{"port 65536", proc(c: ^async.DNS_Config, nine: []net.Endpoint) {nine[0] = {net.IP4_Loopback, 65536}; c.nameservers = nine[:1]}},
+		{"rounds 0", proc(c: ^async.DNS_Config, _: []net.Endpoint) {c.rounds = 0}},
+		{"rounds 5", proc(c: ^async.DNS_Config, _: []net.Endpoint) {c.rounds = 5}},
+		{"attempt timeout 0", proc(c: ^async.DNS_Config, _: []net.Endpoint) {c.attempt_timeout = 0}},
+		{"negative attempt timeout", proc(c: ^async.DNS_Config, _: []net.Endpoint) {c.attempt_timeout = -time.Second}},
+		{"negative resolution delay", proc(c: ^async.DNS_Config, _: []net.Endpoint) {c.resolution_delay = -time.Millisecond}},
+		{"more queries than ids", proc(c: ^async.DNS_Config, _: []net.Endpoint) {c.max_queries = len(c.ids) + 1}},
+	}
+	for c in cases {
+		config := dns_config(&s, server)
+		c.change(&config, nine[:])
+		e := async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, config, dns_work(&s), deadline)
+		testing.expectf(t, e.status == .Invalid_Config, "%s: %v", c.name, e.status)
+		testing.expect_value(t, r.reactor.free_count, 2)
+	}
+
+	// The same configuration within its bounds opens the query.
+	e := async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, dns_config(&s, server), dns_work(&s), deadline)
+	testing.expect_value(t, e.status, async.DNS_Status.Success)
+	testing.expect_value(t, async.close_dns(&s.query).status, async.DNS_Status.Cancelled)
+}
+
+// A literal of the other family than the one asked is No_Data at once: no
+// question, no socket, and no nameserver needed.
+@(test)
+dns_literal_of_the_other_family_is_no_data :: proc(t: ^testing.T) {
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer async.destroy(&r)
+	s: DNS_State
+	dns_setup(&s, &r)
+	deadline := async.deadline_after(&r, time.Second)
+	Case :: struct {
+		host:   string,
+		family: async.DNS_Family,
+	}
+	for c in ([]Case{{"127.0.0.1", .AAAA_Only}, {"::1", .A_Only}, {"2001:db8::1", .A_Only}}) {
+		e := async.begin_dns(&r, &s.task, &s.query, c.host, 443, c.family, {}, dns_work(&s), deadline)
+		testing.expectf(t, e.status == .No_Data, "%s %v: %v", c.host, c.family, e.status)
+		testing.expect_value(t, len(async.dns_results(&s.query)), 0)
+		testing.expect_value(t, r.reactor.free_count, 1)
+	}
+	// Both families take either literal.
+	for host in ([]string{"127.0.0.1", "::1"}) {
+		for family in ([]async.DNS_Family{.Both_A_First, .Both_AAAA_First}) {
+			e := async.begin_dns(&r, &s.task, &s.query, host, 443, family, {}, dns_work(&s), deadline)
+			testing.expectf(t, e.status == .Success, "%s %v: %v", host, family, e.status)
+			testing.expect_value(t, len(async.dns_results(&s.query)), 1)
+		}
+	}
+}
+
 @(test)
 dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
