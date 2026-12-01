@@ -2367,8 +2367,10 @@ verify_certificate_signature :: proc(
 		return .Invalid_Signature
 	}
 
-	// Only a scheme the verifier offered may sign (RFC 8446 section 4.4.3).
-	if !signature_scheme_offered(schemes, scheme) {
+	// Only a scheme the verifier offered may sign (RFC 8446 section 4.4.3),
+	// and never PKCS#1 v1.5 or SHA-1, which signature_algorithms may list
+	// for certificate signatures only.
+	if !signature_scheme_offered(schemes, scheme) || !certificate_verify_scheme_allowed(scheme) {
 		return .Unsupported_Signature_Scheme
 	}
 
@@ -2387,6 +2389,18 @@ verify_certificate_signature :: proc(
 	}
 
 	return {}
+}
+
+// Whether scheme may sign a TLS 1.3 CertificateVerify: RFC 8446 section
+// 4.4.3 requires RSASSA-PSS for RSA keys whatever signature_algorithms lists,
+// and section 4.2.3 rules out SHA-1. Go and BoringSSL refuse the same.
+@(private)
+certificate_verify_scheme_allowed :: proc(scheme: Signature_Scheme) -> bool {
+	#partial switch scheme {
+	case .Rsa_Pkcs1_Sha256, .Rsa_Pkcs1_Sha384, .Rsa_Pkcs1_Sha512, .Rsa_Pkcs1_Sha1, .Ecdsa_Sha1:
+		return false
+	}
+	return true
 }
 
 // Verifies signature over signed with the leaf's key under scheme: every

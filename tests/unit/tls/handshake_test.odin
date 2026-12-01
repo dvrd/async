@@ -342,7 +342,7 @@ scheme_test_sign :: proc(
 }
 
 @(test)
-certificate_verify_accepts_every_upstream_scheme :: proc(t: ^testing.T) {
+certificate_verify_accepts_every_upstream_scheme_but_pkcs1 :: proc(t: ^testing.T) {
 	keys := new(Scheme_Test_Keys)
 	defer free(keys)
 	scheme_test_keys_init(keys)
@@ -365,6 +365,15 @@ certificate_verify_accepts_every_upstream_scheme :: proc(t: ^testing.T) {
 			scheme_test_sign(keys, scheme, content, certs, &message)
 
 			accepted := verify_certificate_signature(certs, message[:], digest[:digest_size], true, SIGNATURE_SCHEMES)
+			// RFC 8446 section 4.4.3: an RSA CertificateVerify is PSS even
+			// though the offer lists PKCS#1 v1.5 for certificates.
+			#partial switch scheme {
+			case .Rsa_Pkcs1_Sha256, .Rsa_Pkcs1_Sha384, .Rsa_Pkcs1_Sha512:
+				testing.expectf(t, accepted == .Unsupported_Signature_Scheme, "%v in a CertificateVerify: %v", scheme, accepted)
+				valid, check_error := authentication_signature_check(&certs.chain[0], scheme, content, message[8:])
+				testing.expectf(t, valid && check_error == nil, "%v signature itself: %v", scheme, check_error)
+				continue
+			}
 			testing.expectf(t, accepted == nil, "%v over a %d-byte digest: %v", scheme, digest_size, accepted)
 
 			// The client role's context string is a different signed content.
