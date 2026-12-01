@@ -1108,7 +1108,7 @@ server_async_failure_error :: proc(failure: Error) -> Error {
 		return Protocol_Error.Internal_Error
 	case .Invalid_Post_Handshake:
 		return Protocol_Error.Decode_Error
-	case .Record_Oversized:
+	case .Record_Oversized, .Ciphertext_Oversized, .Inner_Plaintext_Oversized:
 		return Protocol_Error.Record_Overflow
 	case .Unknown_Content_Type, .Unexpected_Content_Type, .Empty_Handshake, .Invalid_Alert_Length,
 	     .Invalid_Change_Cipher_Spec_Length:

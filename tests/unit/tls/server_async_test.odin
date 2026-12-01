@@ -283,9 +283,17 @@ tcp_test_record :: proc(stream: ^TCP_Test_Stream, protection: ^Record_Protection
 
 // engine_record_seal without protection_state_validate: a peer that ignores
 // the rekey bound, as most TLS stacks do.
-tcp_test_record_past_limit :: proc(stream: ^TCP_Test_Stream, protection: ^Record_Protection, kind: TLS_Content_Type, body: []u8) {
+// With check_content false it also seals content the record layer refuses to
+// send, such as more than 2^14 bytes.
+tcp_test_record_past_limit :: proc(
+	stream: ^TCP_Test_Stream,
+	protection: ^Record_Protection,
+	kind: TLS_Content_Type,
+	body: []u8,
+	check_content := true,
+) {
 	assert(protection.initialized && protection.failure == nil)
-	assert(protection_content_validate(kind, len(body)) == nil)
+	assert(!check_content || protection_content_validate(kind, len(body)) == nil)
 	wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
 	inner_size := len(body) + 1
 	encrypted_size := inner_size + GCM_TAG_SIZE
@@ -1603,4 +1611,38 @@ server_async_ignores_the_legacy_record_version :: proc(t: ^testing.T) {
 		}
 		tcp_test_close(t, &s, &stream, &a)
 	}
+}
+
+// RFC 8446 section 5.4: a TLSInnerPlaintext over 2^14 + 1 bytes (here 2^14 + 1
+// bytes of content and its type) is answered record_overflow.
+@(test)
+server_async_answers_an_oversized_inner_plaintext_with_record_overflow :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [4]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	at := len(stream.output)
+	content: [MAX_PLAINTEXT_SIZE + 1]u8
+	tcp_test_record_past_limit(&stream, &peer, .Application_Data, content[:], check_content = false)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, net.Network_Error(net.Connection_Error.Protocol_Failed))
+	testing.expect_value(t, engine_server_async_failure(&s), Error(Record_Error.Inner_Plaintext_Oversized))
+	testing.expect_value(t, server_async_failure(&s), Error(Protocol_Error.Record_Overflow))
+	tcp_test_close(t, &s, &stream, &a)
+	testing.expect(t, len(stream.output) > at, "no alert sent")
+	plain: [64]u8
+	kind, body, e := engine_record_open(&receiver, plain[:], stream.output[at:])
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, kind, .Alert)
+	testing.expect_value(t, string(body), "\x02\x16")
 }

@@ -777,7 +777,7 @@ server_async_alert :: proc(detail: Error) -> u8 {
 		return 20
 	case .Invalid_Record_Version:
 		return 70
-	case .Ciphertext_Oversized, .Record_Oversized:
+	case .Ciphertext_Oversized, .Record_Oversized, .Inner_Plaintext_Oversized:
 		return 22
 	case .Wrong_Level, .Invalid_Post_Handshake:
 		return 10
