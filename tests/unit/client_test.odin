@@ -149,6 +149,32 @@ client_tcp_gets_the_default_deadline :: proc(t: ^testing.T) {
 	testing.expect(t, !valid, "a negative head_timeout is refused")
 }
 
+// client_cancel waits only when every connection still tearing down armed a
+// wait: a .Yield from an HTTP/2 connection's teardown (h2_client_cancel
+// returns stream_teardown's) arms none, and a .Waiting for it would stall the
+// cancel for good.
+@(test)
+client_cancel_yields_while_any_teardown_can_progress :: proc(t: ^testing.T) {
+	Case :: struct {
+		results: []Resume_Result,
+		want:    Resume_Result,
+	}
+	for c in ([]Case {
+			{nil, .Done},
+			{{.Done, .Done}, .Done},
+			{{.Done, .Waiting}, .Waiting},
+			{{.Yield}, .Yield},
+			{{.Waiting, .Yield}, .Yield},
+			{{.Yield, .Waiting, .Done}, .Yield},
+		}) {
+		result := Resume_Result.Done
+		for r in c.results {
+			result = client_cancel_combine(result, r)
+		}
+		testing.expectf(t, result == c.want, "%v: %v, want %v", c.results, result, c.want)
+	}
+}
+
 // The client dials one connection until it knows the origin's protocol, none
 // while an HTTP/2 connection is up, and never more than max_connections.
 @(test)

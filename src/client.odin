@@ -428,30 +428,31 @@ client_cancel :: proc(c: ^Client) -> Resume_Result {
 			}
 		}
 	}
-	done := true
-	armed := false
+	result := Resume_Result.Done
 	for conn in c._conns {
 		if conn.state == .H2 {
-			if h2_client_cancel(&conn.h2) != .Done {
-				done = false
-				armed = true
-			}
-			continue
+			result = client_cancel_combine(result, h2_client_cancel(&conn.h2))
+		} else {
+			result = client_cancel_combine(result, stream_teardown(&conn.stream))
 		}
-		result := stream_teardown(&conn.stream)
-		if result == .Done {
-			continue
-		}
-		done = false
-		if result == .Waiting {
-			armed = true
-		}
-	}
-	if done {
-		return .Done
 	}
 
-	return .Waiting if armed else .Yield
+	return result
+}
+
+// Folds one connection's teardown result into client_cancel's: .Done once
+// each is done, .Yield when any can progress now (.Yield, from
+// stream_teardown or h2_client_cancel alike, arms no wait), else .Waiting.
+@(private)
+client_cancel_combine :: proc(a, b: Resume_Result) -> Resume_Result {
+	if a == .Yield || b == .Yield {
+		return .Yield
+	}
+	if a == .Waiting || b == .Waiting {
+		return .Waiting
+	}
+
+	return .Done
 }
 
 // Shuts the client down gracefully: no new request (client_exchange_begin is
