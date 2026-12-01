@@ -166,6 +166,13 @@ dns_fake_receive :: proc(f: ^DNS_Fake, q: ^DNS_Fake_Question) -> bool {
 // Answers q with rcode, and with one address of its type when address is set.
 // flags are the header's other bits: a recursive server's by default.
 dns_fake_answer :: proc(f: ^DNS_Fake, q: ^DNS_Fake_Question, rcode: int, address: bool, flags := 0x8180) -> bool {
+	_, error := net.send_udp(f.socket, dns_fake_message(q, rcode, address, flags), q.from)
+
+	return error == nil
+}
+
+// Turns q's packet into its answer, as dns_fake_answer describes.
+dns_fake_message :: proc(q: ^DNS_Fake_Question, rcode: int, address: bool, flags := 0x8180) -> []u8 {
 	p := q.packet[:]
 	dns_put16(p, 2, flags | rcode)
 	dns_put16(p, 6, 1 if address else 0)
@@ -190,9 +197,74 @@ dns_fake_answer :: proc(f: ^DNS_Fake, q: ^DNS_Fake_Question, rcode: int, address
 		at += 12 + size
 	}
 
-	_, error := net.send_udp(f.socket, p[:at], q.from)
+	return p[:at]
+}
 
-	return error == nil
+// A TCP listener on the fake nameserver's address and port, where a query asks
+// again after a truncated answer. Non-blocking, so that dns_fake_tcp_accept
+// gives up instead of hanging.
+dns_fake_tcp_listen :: proc(f: ^DNS_Fake) -> (net.TCP_Socket, bool) {
+	socket, error := net.listen_tcp(f.endpoint)
+	if error != nil {
+		return {}, false
+	}
+	if net.set_blocking(socket, false) != nil {
+		net.close(socket)
+		return {}, false
+	}
+
+	return socket, true
+}
+
+// Accepts the query's TCP connection and reads its question: a 2-byte length,
+// then the message.
+dns_fake_tcp_accept :: proc(listener: net.TCP_Socket, q: ^DNS_Fake_Question) -> (client: net.TCP_Socket, ok: bool) {
+	start := time.tick_now()
+	for {
+		accepted, _, error := net.accept_tcp(listener)
+		if error == nil {
+			client = accepted
+			break
+		}
+		if error != .Would_Block || time.tick_since(start) > 3 * time.Second {
+			return
+		}
+		time.sleep(time.Millisecond)
+	}
+	if net.set_blocking(client, true) != nil || net.set_option(client, .Receive_Timeout, 3 * time.Second) != nil {
+		net.close(client)
+		return
+	}
+	length: [2]u8
+	have, size := 0, 0
+	for have < 2 + size {
+		dst := length[have:] if have < 2 else q.packet[have - 2:size]
+		n, error := net.recv_tcp(client, dst)
+		if error != nil || n == 0 {
+			net.close(client)
+			return
+		}
+		have += n
+		if have == 2 {
+			size = dns_u16(length[:], 0)
+			if size < 17 || size > len(q.packet) {
+				net.close(client)
+				return
+			}
+		}
+	}
+	at := 12
+	for at < size && q.packet[at] != 0 {
+		at += int(q.packet[at]) + 1
+	}
+	if at + 5 > size {
+		net.close(client)
+		return
+	}
+	q.size = at + 5
+	q.type = dns_u16(q.packet[:], at + 1)
+
+	return client, true
 }
 
 // A query run by one task on its own runtime, against one fake nameserver.
@@ -685,6 +757,110 @@ dns_connect_gives_a_silent_address_only_its_share_of_the_deadline :: proc(t: ^te
 				net.close(accepted)
 			}
 			_ = close(s.stream)
+		}
+	}
+}
+
+// AAAA's UDP answer is truncated, so AAAA asks again over TCP. A's UDP answer
+// arrives while part of AAAA's TCP answer sits in the shared rx: it waits until
+// that answer is complete, and the query keeps both families' addresses.
+@(test)
+dns_truncated_family_asks_again_over_tcp_while_the_other_answers :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+		s := new(DNS_Run)
+		defer free(s)
+		if !dns_run_begin(s, .Both_A_First, 2 * time.Second, time.Second) {
+			testing.fail_now(t, "no fake nameserver")
+		}
+		listener, listening := dns_fake_tcp_listen(&s.fake)
+		defer if listening {
+			net.close(listener)
+		}
+		a, aaaa, again: DNS_Fake_Question
+		ok := listening && dns_run_questions(s, &a, &aaaa)
+		ok = ok && dns_fake_answer(&s.fake, &aaaa, 0, false, 0x8380)
+		client: net.TCP_Socket
+		accepted := false
+		if ok {
+			client, accepted = dns_fake_tcp_accept(listener, &again)
+		}
+		ok = ok && accepted
+		if ok {
+			defer net.close(client)
+			testing.expect_value(t, again.type, 28)
+			testing.expect_value(t, dns_u16(again.packet[:], 0), dns_u16(aaaa.packet[:], 0))
+			// The length and part of the answer, then A over UDP, then the rest.
+			framed: [600]u8
+			message := dns_fake_message(&again, 0, true)
+			dns_put16(framed[:], 0, len(message))
+			copy(framed[2:], message)
+			all := framed[:2 + len(message)]
+			_, first := net.send_tcp(client, all[:9])
+			time.sleep(100 * time.Millisecond)
+			ok = first == nil && dns_fake_answer(&s.fake, &a, 0, true)
+			time.sleep(100 * time.Millisecond)
+			_, rest := net.send_tcp(client, all[9:])
+			ok = ok && rest == nil
+		}
+		if ok {
+			dns_run_wait(s)
+			testing.expect_value(t, s.status, DNS_Status.Success)
+			results := dns_run_results(s)
+			testing.expect_value(t, len(results), 2)
+			if len(results) == 2 {
+				testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V4, 443})
+				testing.expect_value(t, results[1], net.Endpoint{DNS_Fake_V6, 443})
+			}
+		}
+		dns_run_end(t, s, ok)
+	}
+}
+
+// A family waiting on its TCP answer is closed like one waiting on UDP: by
+// close_dns or by cancelling the task, its TCP socket included.
+@(test)
+dns_close_and_cancel_close_a_family_on_tcp :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+
+		for by_task in ([]bool{false, true}) {
+			s := new(DNS_Run)
+			defer free(s)
+			if !dns_run_begin(s, .A_Only, 2 * time.Second) {
+				testing.fail_now(t, "no fake nameserver")
+			}
+			listener, listening := dns_fake_tcp_listen(&s.fake)
+			defer if listening {
+				net.close(listener)
+			}
+			a, again: DNS_Fake_Question
+			ok := listening && dns_fake_receive(&s.fake, &a) && dns_fake_answer(&s.fake, &a, 0, false, 0x8380)
+			client: net.TCP_Socket
+			accepted := false
+			if ok {
+				client, accepted = dns_fake_tcp_accept(listener, &again)
+			}
+			ok = ok && accepted
+			if ok {
+				defer net.close(client)
+				// The question is read: the task has parked on its TCP read.
+				wait_idle(&s.runtime)
+				testing.expect_value(t, s.runtime.reactor.free_count, 1)
+				testing.expect(t, dns_lane_tcp(&s.q._lanes[0]))
+				if by_task {
+					cancel(&s.runtime, &s.task)
+				} else {
+					testing.expect_value(t, close_dns(&s.q).status, DNS_Status.Cancelled)
+				}
+				dns_run_wait(s)
+				testing.expect_value(t, len(dns_run_results(s)), 0)
+				// The query's end closed the connection.
+				peek: [1]u8
+				n, _ := net.recv_tcp(client, peek[:])
+				testing.expect_value(t, n, 0)
+			}
+			dns_run_end(t, s, ok)
 		}
 	}
 }

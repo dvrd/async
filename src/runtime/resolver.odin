@@ -61,8 +61,16 @@ DNS_Workspace :: struct {
 // servers and rounds, its socket and attempt deadline, its place in the CNAME
 // chain and its outcome. Empty is a question not yet sent because its socket
 // found no free reactor slot; it starts when the other family's socket closes.
+// A truncated UDP answer moves the question to TCP on the same server
+// (Connecting, then Sending and Receiving over _tcp), as RFC 7766 section 5
+// asks; the family holds one socket either way.
 DNS_Lane :: struct {
 	_socket:                                       Datagram_Socket,
+	_tcp:                                          Connecting_Socket,
+	// Over TCP: the bytes of the message (its 2-byte length, then the question
+	// or the answer) sent or received so far, and the answer's length.
+	_tcp_at, _tcp_size:                            int,
+	_tcp_length:                                   [2]u8,
 	_server, _round:                               int,
 	_attempt:                                      Deadline,
 	_type, _tx_count, _aliases, _question_aliases: int,
@@ -73,6 +81,7 @@ DNS_Lane :: struct {
 		Empty,
 		Sending,
 		Receiving,
+		Connecting,
 		Done,
 	},
 	_error:                                        DNS_Error,
@@ -185,7 +194,10 @@ dns_workspace_valid :: proc(q: ^DNS_Query, c: DNS_Config, w: DNS_Workspace) -> b
 // with addresses, the named family's first; once one has, the other gets
 // config.resolution_delay before the query completes without it. NXDOMAIN from
 // either family is Name_Error; see dns_failure for a query whose families all
-// failed.
+// failed. A UDP answer that is truncated (TC) or too large for rx is asked
+// again over TCP on the same server, in the family's one socket slot (RFC 7766
+// section 5); the family ends with Truncated only when the TCP answer is
+// truncated too, too large for rx, or TCP connect is unsupported here.
 begin_dns :: proc(
 	r: ^Runtime,
 	owner: ^Task,
@@ -381,8 +393,7 @@ dns_literal6 :: proc(host: string) -> (net.IP6_Address, bool) {
 // first.
 dns_terminal :: proc(q: ^DNS_Query, error: DNS_Error) -> DNS_Error {
 	for &l in q._lanes {
-		_ = close(l._socket)
-		l._socket = {}
+		dns_lane_close(&l)
 	}
 	q._phase = .Done
 	q._error = error
@@ -409,10 +420,31 @@ dns_rotate :: proc(s: []net.Endpoint, k: int) {
 // dns_settle decides when it ends.
 dns_lane_end :: proc(q: ^DNS_Query, i: int, error: DNS_Error) {
 	l := &q._lanes[i]
-	_ = close(l._socket)
-	l._socket = {}
+	dns_lane_close(l)
 	l._phase = .Done
 	l._error = error
+}
+
+// Closes the family's socket, UDP or TCP.
+dns_lane_close :: proc(l: ^DNS_Lane) {
+	_ = close(l._socket)
+	l._socket = {}
+	if dns_lane_tcp(l) {
+		_ = close(l._tcp._socket)
+	}
+	l._tcp = {}
+	l._tcp_at, l._tcp_size = 0, 0
+}
+
+// True while the family's question goes over TCP.
+dns_lane_tcp :: proc(l: ^DNS_Lane) -> bool {
+	return l._tcp._socket._runtime != nil
+}
+
+// True while the family's question is out: sent or about to be, on either
+// transport.
+dns_lane_live :: proc(l: ^DNS_Lane) -> bool {
+	return l._phase == .Sending || l._phase == .Receiving || l._phase == .Connecting
 }
 
 // The query's deadline passed: whatever a family has resolved is the answer.
@@ -448,7 +480,7 @@ dns_settle :: proc(q: ^DNS_Query) -> bool {
 		case .Empty:
 			live += 1
 			deferred = true
-		case .Sending, .Receiving:
+		case .Sending, .Receiving, .Connecting:
 			live += 1
 		}
 	}
@@ -520,8 +552,7 @@ dns_open_server :: proc(q: ^DNS_Query, i: int) -> (error: DNS_Error, skip: bool)
 	// Each family holds a socket. Without a free slot for the second, it waits
 	// for the first family's to close, and the families are asked in turn.
 	if admission == General_Error.Capacity && q._lane_count == 2 {
-		other := q._lanes[1 - i]._phase
-		if other == .Sending || other == .Receiving {
+		if dns_lane_live(&q._lanes[1 - i]) {
 			l._phase = .Empty
 			return {}, false
 		}
@@ -575,8 +606,7 @@ dns_server_failure :: proc(error: Error) -> bool {
 // last server failed in its own way.
 dns_lane_retry :: proc(q: ^DNS_Query, i: int, exhausted: DNS_Error = {status = .Timeout}) {
 	l := &q._lanes[i]
-	_ = close(l._socket)
-	l._socket = {}
+	dns_lane_close(l)
 	last := exhausted
 
 	for {
@@ -660,12 +690,12 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 
 // One step of family i. True when it changed something (a datagram consumed,
 // a server moved past, the family or the query ended); false when it waits:
-// its socket armed, or (Empty) a socket slot that the other family holds.
+// its socket armed, or (Empty) a socket slot that the other family holds, or
+// rx that the other family's TCP answer is being read into.
 dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 	l := &q._lanes[i]
 	if l._phase == .Empty {
-		other := q._lanes[1 - i]._phase
-		if other == .Sending || other == .Receiving {
+		if dns_lane_live(&q._lanes[1 - i]) {
 			return false
 		}
 		dns_lane_open(q, i)
@@ -675,6 +705,9 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 	wait := l._attempt
 	if q._settle.at != 0 && q._settle.at < wait.at {
 		wait.at = q._settle.at
+	}
+	if dns_lane_tcp(l) {
+		return dns_lane_tcp_step(q, i, wait)
 	}
 
 	if l._phase == .Sending {
@@ -704,6 +737,11 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 		dns_lane_end(q, i, {status = .Limit})
 		return true
 	}
+	// The families share rx: a datagram waits while the other family has part
+	// of its TCP answer there. That family's socket wakes the task.
+	if other := &q._lanes[1 - i]; dns_lane_tcp(other) && other._phase == .Receiving && other._tcp_at > 2 {
+		return false
+	}
 	n, peer, error := receive_udp(l._socket, q._work.rx, wait)
 	if error == .Pending {
 		return false
@@ -726,12 +764,26 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 	if error == .Datagram_Truncated && n >= 2 && dns_u16(q._work.rx[:n], 0) != int(l._id) {
 		return true
 	}
+	// An answer too large for rx, or one the server truncated (TC): ask again
+	// over TCP.
 	if error == .Datagram_Truncated {
-		dns_lane_end(q, i, {status = .Truncated})
+		dns_lane_tcp_open(q, i)
 		return true
 	}
 	before := q._count
 	status := dns_decode(q, q._work.rx[:n], i)
+	if status == .Truncated {
+		dns_lane_tcp_open(q, i)
+		return true
+	}
+	dns_lane_answer(q, i, status, before, n)
+
+	return true
+}
+
+// Acts on the decoded answer (rx[:n]) to family i's question.
+dns_lane_answer :: proc(q: ^DNS_Query, i: int, status: DNS_Status, before, n: int) {
+	l := &q._lanes[i]
 	if status != .Success {
 		// A decode that stopped part way (Limit) keeps none of its addresses.
 		q._count = before
@@ -742,8 +794,7 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 	case .Retry:
 		dns_lane_retry(q, i, dns_retry_error(q._work.rx[:n]))
 	case .Follow_Alias:
-		_ = close(l._socket)
-		l._socket = {}
+		dns_lane_close(l)
 		l._server = 0
 		l._round = 0
 		dns_lane_open(q, i)
@@ -754,6 +805,131 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 	case:
 		dns_lane_end(q, i, {status = status})
 	}
+}
+
+// Moves family i's question to TCP on the same server, after a truncated UDP
+// answer (RFC 7766 section 5, RFC 1123 section 6.1.3.2). The same question
+// and ID go out with a fresh attempt deadline, within the query's. Without TCP
+// connect on this platform the family ends with Truncated.
+dns_lane_tcp_open :: proc(q: ^DNS_Query, i: int) {
+	l := &q._lanes[i]
+	dns_lane_close(l)
+	now := reactor_now(&q._runtime.reactor)
+	if now >= q._deadline.at {
+		dns_expire(q)
+		return
+	}
+	l._attempt = {
+		epoch = q._epoch,
+		at    = min(q._deadline.at, now + min(i64(q._timeout), max(i64) - now)),
+	}
+	connecting, error := begin_connect(q._runtime, q._owner, q._servers[l._server], l._attempt)
+	switch {
+	case error == nil:
+		l._tcp = connecting
+		l._phase = .Connecting
+	case error == .Unsupported_Operation:
+		dns_lane_end(q, i, {status = .Truncated})
+	case is_timeout(error) || dns_server_failure(error):
+		dns_lane_retry(q, i, {status = .Network, cause = error})
+	case:
+		dns_terminal(q, {status = .Network, cause = error})
+	}
+}
+
+// One step of family i over TCP: connect, send the question with its 2-byte
+// length, read the answer's length and then the answer into rx.
+dns_lane_tcp_step :: proc(q: ^DNS_Query, i: int, wait: Deadline) -> bool {
+	l := &q._lanes[i]
+	if l._phase == .Connecting {
+		_, error := finish_connect(l._tcp, wait)
+		if error == .Pending {
+			return false
+		}
+		if error != nil {
+			return dns_lane_tcp_failed(q, i, error)
+		}
+		l._phase = .Sending
+		l._tcp_at = 0
+	}
+
+	if l._phase == .Sending {
+		// The families share tx: write the question before each send.
+		dns_encode(q, i)
+		length: [2]u8
+		dns_put16(length[:], 0, l._tx_count)
+		for l._tcp_at < 2 + l._tx_count {
+			parts := [2][]u8{length[min(l._tcp_at, 2):], q._work.tx[max(l._tcp_at - 2, 0):l._tx_count]}
+			n, error := write_parts(l._tcp._socket, parts[:], wait)
+			if error == .Pending {
+				return false
+			}
+			if error != nil {
+				return dns_lane_tcp_failed(q, i, error)
+			}
+			l._tcp_at += n
+		}
+		l._phase = .Receiving
+		l._tcp_at, l._tcp_size = 0, 0
+	}
+
+	if l._tcp_at == 0 && q._messages >= q._max_messages {
+		dns_lane_end(q, i, {status = .Limit})
+		return true
+	}
+	for l._tcp_at < 2 || l._tcp_at - 2 < l._tcp_size {
+		dst := l._tcp_length[l._tcp_at:] if l._tcp_at < 2 else q._work.rx[l._tcp_at - 2:l._tcp_size]
+		n, error := read(l._tcp._socket, dst, wait)
+		if error == .Pending {
+			return false
+		}
+		if error != nil {
+			return dns_lane_tcp_failed(q, i, error)
+		}
+		l._tcp_at += n
+		if l._tcp_at == 2 {
+			l._tcp_size = dns_u16(l._tcp_length[:], 0)
+			// An answer that rx cannot hold stays truncated.
+			if l._tcp_size > len(q._work.rx) {
+				dns_lane_end(q, i, {status = .Truncated})
+				return true
+			}
+		}
+	}
+	q._messages += 1
+	n := l._tcp_size
+	before := q._count
+	status := dns_decode(q, q._work.rx[:n], i)
+	#partial switch status {
+	case .Ignore:
+		// Nothing else comes on this connection: the server answered another
+		// question.
+		q._count = before
+		dns_lane_retry(q, i, {status = .Malformed})
+		return true
+	case .Truncated:
+		// Truncated over TCP as well: no transport is left to ask.
+		q._count = before
+		dns_lane_end(q, i, {status = .Truncated})
+		return true
+	}
+	dns_lane_answer(q, i, status, before, n)
+
+	return true
+}
+
+// A TCP step of family i failed with error. A timeout is the attempt's, as on
+// UDP; a refused, reset or closed connection moves to the next server; any
+// other failure ends the query.
+dns_lane_tcp_failed :: proc(q: ^DNS_Query, i: int, error: Error) -> bool {
+	if is_timeout(error) {
+		return dns_lane_expired(q, i)
+	}
+	if error == .EOF || dns_server_failure(error) {
+		dns_lane_retry(q, i, {status = .Network, cause = error})
+		return true
+	}
+	dns_terminal(q, {status = .Network, cause = error})
 
 	return true
 }
@@ -812,13 +988,18 @@ dns_close_locked :: proc(q: ^DNS_Query) -> DNS_Error {
 	exists: [len(q._lanes)]bool
 	waiting := false
 
-	for l, i in q._lanes {
-		slot, index, error := lookup_socket_locked(l._socket._socket)
+	for &l, i in q._lanes {
+		tcp := dns_lane_tcp(&l)
+		slot, index, error := lookup_socket_locked(l._tcp._socket if tcp else l._socket._socket)
 		if error != nil && error != .Handle_Closed {
 			return {status = .Network, cause = error}
 		}
-		if error == nil && (slot.kind != .Datagram || slot.task != q._owner) {
-			return {status = .Network, cause = .Bad_Socket}
+		if error == nil {
+			// Over TCP the socket is connecting, or the stream it became.
+			kind := slot.kind == .Connecting || slot.kind == .Stream if tcp else slot.kind == .Datagram
+			if !kind || slot.task != q._owner {
+				return {status = .Network, cause = .Bad_Socket}
+			}
 		}
 		if error == nil {
 			indices[i] = index
@@ -829,6 +1010,8 @@ dns_close_locked :: proc(q: ^DNS_Query) -> DNS_Error {
 
 	for &l in q._lanes {
 		l._socket = {}
+		l._tcp = {}
+		l._tcp_at, l._tcp_size = 0, 0
 	}
 	q._count = 0
 	q._phase = .Done

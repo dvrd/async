@@ -1242,6 +1242,76 @@ dns_answer :: proc(peer: net.UDP_Socket, mode: int = 0) -> DNS_Answer_Error {
 	return {}
 }
 
+// A TCP listener on the UDP peer's address and port: where a query asks again
+// after a truncated answer (RFC 7766 section 5). Non-blocking, so that
+// dns_answer_tcp gives up instead of hanging when no connection comes.
+dns_tcp_peer :: proc(ep: net.Endpoint) -> (net.TCP_Socket, bool) {
+	socket, error := net.listen_tcp(ep)
+	if error != nil {
+		return {}, false
+	}
+	if net.set_blocking(socket, false) != nil {
+		net.close(socket)
+		return {}, false
+	}
+
+	return socket, true
+}
+
+// Accepts the query's TCP connection, reads its question (a 2-byte length,
+// then the message) and answers it in full with one A record, 127.0.0.53,
+// which no UDP answer here carries. The answer's length goes out one byte at a
+// time and the message after it, so the query reads both in parts.
+dns_answer_tcp :: proc(listener: net.TCP_Socket) -> DNS_Answer_Error {
+	client: net.TCP_Socket
+	start := time.tick_now()
+	for {
+		accepted, _, error := net.accept_tcp(listener)
+		if error == nil {
+			client = accepted
+			break
+		}
+		if error != .Would_Block || time.tick_since(start) > 3 * time.Second {
+			return {kind = .Receive}
+		}
+		time.sleep(time.Millisecond)
+	}
+	defer net.close(client)
+	if net.set_blocking(client, true) != nil || net.set_option(client, .Receive_Timeout, 3 * time.Second) != nil {
+		return {kind = .Receive}
+	}
+	packet: [1024]u8
+	have := 0
+	for have < 2 || have < 2 + (int(packet[0]) << 8 | int(packet[1])) {
+		n, error := net.recv_tcp(client, packet[have:])
+		if error != nil || n == 0 {
+			return {kind = .Receive, count = have}
+		}
+		have += n
+	}
+	n := have - 2
+	if n < 17 || n != int(packet[0]) << 8 | int(packet[1]) {
+		return {kind = .Short_Packet, count = n}
+	}
+	message := packet[2:]
+	message[2] = 0x81
+	message[3] = 0x80
+	message[6] = 0
+	message[7] = 1
+	answer := [16]u8{0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 127, 0, 0, 53}
+	copy(message[n:], answer[:])
+	size := n + len(answer)
+	packet[0], packet[1] = u8(size >> 8), u8(size)
+	for part in ([][]u8{packet[0:1], packet[1:2], packet[2:2 + size]}) {
+		if _, error := net.send_tcp(client, part); error != nil {
+			return {kind = .Send}
+		}
+		time.sleep(20 * time.Millisecond)
+	}
+
+	return {}
+}
+
 dns_answer_or_cleanup :: proc(t: ^testing.T, runtime: ^async.Runtime, peer: net.UDP_Socket, mode: int = 0) -> bool {
 	return dns_peer_result(t, runtime, dns_answer(peer, mode))
 }
@@ -1305,14 +1375,29 @@ dns_numeric_path_capacity_and_overlap :: proc(t: ^testing.T) {
 dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
 
-	for mode in 0 ..< 6 {
+	for mode in 0 ..< 7 {
 		r: async.Runtime
 		assert(async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 1}) == nil)
 		defer if r.epoch != 0 {
 			async.destroy(&r)
 		}
 		peer, ep := udp_peer()
+		// A truncated answer (TC, 1, or too large for rx, 4) is asked again over
+		// TCP on the same address and port; in mode 6 nothing listens there.
+		tcp: net.TCP_Socket
+		tcp_open := false
+		for mode == 1 || mode == 4 {
+			tcp, tcp_open = dns_tcp_peer(ep)
+			if tcp_open {
+				break
+			}
+			net.close(peer)
+			peer, ep = udp_peer()
+		}
 		defer net.close(peer)
+		defer if tcp_open {
+			net.close(tcp)
+		}
 		assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
 		s: DNS_State
 		dns_setup(&s, &r)
@@ -1333,18 +1418,28 @@ dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: 
 		assert(len(async.dns_results(&s.query)) == 0)
 		async.wake(&r, &s.task)
 		async.start(&r)
-		if !dns_answer_or_cleanup(t, &r, peer, mode) {
+		if !dns_answer_or_cleanup(t, &r, peer, 1 if mode == 6 else mode) {
+			return
+		}
+		if tcp_open && !dns_peer_result(t, &r, dns_answer_tcp(tcp)) {
 			return
 		}
 		dns_wait(&s)
 		async.wait_idle(&r)
 
-		if mode == 1 || mode == 4 {
-			testing.expect_value(t, s.status, .Truncated)
+		if mode == 6 {
+			// The truncated answer's server refuses TCP, and no other is left.
+			testing.expect_value(t, s.status, .Network)
 			testing.expect_value(t, s.count, 0)
 		} else {
 			testing.expect_value(t, s.status, .Success)
 			testing.expect_value(t, s.count, 1)
+		}
+		if mode == 1 || mode == 4 {
+			// The TCP answer is the one taken, and it answered the same
+			// question: no new query ID.
+			testing.expect_value(t, s.results[0], net.Endpoint{net.IP4_Address{127, 0, 0, 53}, 443})
+			testing.expect_value(t, s.query._sent, 1)
 		}
 
 		testing.expect_value(t, async.close_dns(&s.query).status, s.status)
