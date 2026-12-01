@@ -448,6 +448,9 @@ Stream_End_Event :: struct {
 	stream:         Stream_Handle,
 	wire_stream_id: u32,
 }
+// A stream the application was shown (Headers_Event, Promise_Event or its
+// own connection_open) was reset, by either side. A stream refused
+// before the application saw it gets its RST_STREAM and no event.
 Reset_Event :: struct {
 	stream:         Stream_Handle,
 	wire_stream_id: u32,

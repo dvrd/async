@@ -1776,8 +1776,8 @@ h2_local_settings_concurrency :: proc(t: ^testing.T) {
 		t,
 		received.error == nil &&
 		capture.headers == 0 &&
-		capture.resets == 1 &&
-		capture.last_reset == .Refused_Stream,
+		capture.resets == 0 &&
+		test_rst_code(&capture, 5) == int(Error_Code.Refused_Stream),
 	)
 	stats, _ := stream_map_stats(&c._state._streams)
 	testing.expect(t, stats.active == 2 && stats.last_remote_id == 5)

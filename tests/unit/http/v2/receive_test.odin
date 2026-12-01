@@ -4182,6 +4182,27 @@ test_goaway_code :: proc(capture: ^Test_Receive_Capture) -> (code: int, last_str
 	return
 }
 
+// The code of the last RST_STREAM the engine wrote for stream id, -1 when none.
+test_rst_code :: proc(capture: ^Test_Receive_Capture, id: u32) -> (code: int) {
+	code = -1
+	at := 0
+
+	for at + 9 <= capture.output_n {
+		wire := capture.output[at:]
+		n := int(wire[0]) << 16 | int(wire[1]) << 8 | int(wire[2])
+		stream := (u32(wire[5]) & 0x7f) << 24 | u32(wire[6]) << 16 | u32(wire[7]) << 8 | u32(wire[8])
+
+		if wire[3] == 3 && stream == id {
+			assert(n == 4)
+			code = int(wire[9]) << 24 | int(wire[10]) << 16 | int(wire[11]) << 8 | int(wire[12])
+		}
+
+		at += 9 + n
+	}
+
+	return
+}
+
 @(private)
 test_unproductive_server :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive_Capture, budget: int) {
 	config := test_receive_config(.Server)
@@ -4315,6 +4336,12 @@ h2_refused_streams_spend_the_budget :: proc(t: ^testing.T) {
 	stats, _ := connection_stats(&c)
 	testing.expect(t, result.error == nil && capture.terminals == 0 && capture.headers == 2)
 	testing.expect_value(t, stats.unproductive_left, 0)
+	// The application never saw a refused stream: its RST_STREAM goes out
+	// and no Reset_Event is published.
+	testing.expect_value(t, capture.resets, 0)
+	for id in ([]u32{5, 7, 9}) {
+		testing.expect_value(t, test_rst_code(&capture, id), int(Error_Code.Refused_Stream))
+	}
 
 	more: Test_Receive_Wire
 	test_receive_frame(&more, 1, FLAG_END_HEADERS, 11, block[:n])

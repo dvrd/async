@@ -1418,6 +1418,10 @@ receive_unknown_stream :: proc(s: ^Connection_State, id: u32) -> Receive_Step {
 
 	return {work_used = 1, error = .Protocol_Error, scope = .Connection}
 }
+// A stream error on a frame. A tracked stream's reset is the lifecycle's
+// (lifecycle_stream_failure). A stream that was never tracked (refused by
+// max_concurrent_streams or admission, or a refused promise) gets only its
+// RST_STREAM: the application never saw it, so no Reset_Event is published.
 receive_stream_failure :: proc(
 	s: ^Connection_State,
 	handle: Stream_Handle,
@@ -1432,27 +1436,12 @@ receive_stream_failure :: proc(
 	if !reset.active {
 		reset^ = {
 			active  = true,
-			stream  = handle,
 			wire_id = wire_id,
 			code    = code,
 		}
 	}
 	if reset.wire_id != wire_id || reset.code != code {
 		return {status = .Backpressure, reason = .Control}
-	}
-	if !reset.transitioned {
-		if handle != (Stream_Handle{}) {
-			info, found := stream_map_get(&s._streams, handle)
-
-			if found && info.state != .Closed {
-				if _, error, _ := stream_map_step(&s._streams, handle, .Send_Reset); error != nil {
-					return {work_used = 1, error = .Internal_Error, scope = .Connection}
-				}
-			}
-		}
-
-		reset.transitioned = true
-		return {work_used = 1, status = .Yield}
 	}
 	if !reset.queued {
 		payload: [4]u8
@@ -1468,16 +1457,7 @@ receive_stream_failure :: proc(
 		reset.queued = true
 		return {work_used = 1, status = .Yield}
 	}
-	if error := events_enqueue(&s._events, Reset_Event{handle, wire_id, code}); error != nil {
-		return {status = .Backpressure, reason = .Events}
-	}
 	reset^ = {}
-	runtime := receive_runtime(s, handle)
-	if runtime != nil {
-		lifetime := runtime._lifetime
-		runtime._lifetime = nil
-		stream_lifetime_release(&lifetime)
-	}
 	return {work_used = 1, status = .Ready}
 }
 receive_runtime :: proc(s: ^Connection_State, handle: Stream_Handle) -> ^Stream_Runtime {
