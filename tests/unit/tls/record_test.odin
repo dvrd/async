@@ -514,3 +514,98 @@ record_open_ignores_the_legacy_record_version :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, receiver.initialized && receiver.failure == nil)
 }
+
+// Seals inner, a whole TLSInnerPlaintext (content, type, zero padding), as
+// one application_data record under state, whatever it holds.
+record_test_seal_inner :: proc(state: ^Record_Protection, dst: []u8, inner: []u8) -> int {
+	encrypted_size := len(inner) + GCM_TAG_SIZE
+	header := record_header_encode({content_type = .Application_Data, legacy_version = LEGACY_TLS_1_2, length = u16(encrypted_size)})
+	copy(dst[:RECORD_HEADER_SIZE], header[:])
+	copy(dst[RECORD_HEADER_SIZE:][:len(inner)], inner)
+	nonce := protection_nonce(state)
+	aead.seal_ctx(
+		&state.ctx,
+		dst[RECORD_HEADER_SIZE:][:len(inner)],
+		dst[RECORD_HEADER_SIZE + len(inner):][:GCM_TAG_SIZE],
+		nonce[:],
+		dst[:RECORD_HEADER_SIZE],
+		dst[RECORD_HEADER_SIZE:][:len(inner)],
+	)
+	state.seq += 1
+	return RECORD_HEADER_SIZE + encrypted_size
+}
+
+// RFC 8446 sections 5.2 and 5.4: the type is the last non-zero byte of the
+// TLSInnerPlaintext, which holds at most 2^14 + 1 bytes padding included, a
+// ciphertext over 2^14 + 256 bytes or shorter than a tag and a type is
+// refused, and so is an inner type, alert or handshake record that cannot
+// occur. A refused record poisons the key: the next record fails too.
+@(test)
+record_open_inner_plaintext_padding_and_limits :: proc(t: ^testing.T) {
+	Row :: struct {
+		name:    string,
+		content: int, // Bytes of content, each 'x'.
+		kind:    u8,
+		padding: int,
+		error:   Error,
+	}
+	rows := [?]Row {
+		{"padded data", 4, 23, 100, nil},
+		{"empty data", 0, 23, 0, nil},
+		{"largest content", MAX_PLAINTEXT_SIZE, 23, 0, nil},
+		{"largest content with padding", MAX_PLAINTEXT_SIZE - 1, 23, 1, nil},
+		{"padding past the limit", MAX_PLAINTEXT_SIZE, 23, 1, Record_Error.Inner_Plaintext_Oversized},
+		{"content past the limit", MAX_PLAINTEXT_SIZE + 1, 23, 0, Record_Error.Inner_Plaintext_Oversized},
+		{"all zeros", 0, 0, 10, Record_Error.Missing_Content_Type},
+		{"unknown inner type", 4, 0x99, 0, Record_Error.Unexpected_Inner_Content_Type},
+		{"protected change_cipher_spec", 1, 20, 0, Record_Error.Unexpected_Inner_Content_Type},
+		{"three-byte alert", 3, 21, 0, Record_Error.Invalid_Inner_Alert_Length},
+		{"two-byte alert", 2, 21, 5, nil},
+		{"empty handshake", 0, 22, 3, Record_Error.Empty_Inner_Handshake},
+	}
+	inner := make([]u8, MAX_INNER_PLAINTEXT_SIZE + 16)
+	defer delete(inner)
+	wire := make([]u8, RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE + 64)
+	defer delete(wire)
+	plain := make([]u8, MAX_CIPHERTEXT_SIZE + 64)
+	defer delete(plain)
+	for row in rows {
+		sender, receiver: Record_Protection
+		record_protection_init(&sender, [16]u8{1 = 9}, [12]u8{5 = 4})
+		record_protection_init(&receiver, [16]u8{1 = 9}, [12]u8{5 = 4})
+		size := row.content + 1 + row.padding
+		for i in 0 ..< row.content {inner[i] = 'x'}
+		inner[row.content] = row.kind
+		for i in row.content + 1 ..< size {inner[i] = 0}
+		if row.kind == 0 {
+			size = row.padding
+			for i in 0 ..< size {inner[i] = 0}
+		}
+		n := record_test_seal_inner(&sender, wire, inner[:size])
+		kind, body, err := engine_record_open(&receiver, plain, wire[:n])
+		testing.expectf(t, err == row.error, "%s: %v", row.name, err)
+		if row.error == nil {
+			testing.expectf(t, u8(kind) == row.kind, "%s: %v", row.name, kind)
+			testing.expectf(t, len(body) == row.content, "%s: %d bytes", row.name, len(body))
+			continue
+		}
+		testing.expectf(t, receiver.failure != nil, "%s: the key stays usable", row.name)
+		m := record_test_seal_inner(&sender, wire, []u8{'x', 23})
+		_, _, again := engine_record_open(&receiver, plain, wire[:m])
+		testing.expectf(t, again != nil, "%s: the next record opens", row.name)
+	}
+
+	// Header lengths: over 2^14 + 256, and too short for a tag and a type.
+	for c in ([]struct {
+			length: int,
+			error:  Error,
+		}{{MAX_CIPHERTEXT_SIZE + 1, Record_Error.Ciphertext_Oversized}, {GCM_TAG_SIZE, Record_Error.Ciphertext_Too_Short}}) {
+		receiver: Record_Protection
+		record_protection_init(&receiver, [16]u8{1 = 9}, [12]u8{5 = 4})
+		header := record_header_encode({content_type = .Application_Data, legacy_version = LEGACY_TLS_1_2, length = u16(c.length)})
+		copy(wire[:RECORD_HEADER_SIZE], header[:])
+		_, _, err := engine_record_open(&receiver, plain, wire[:RECORD_HEADER_SIZE + c.length])
+		testing.expectf(t, err == c.error, "%d: %v", c.length, err)
+		testing.expect(t, receiver.failure != nil)
+	}
+}
