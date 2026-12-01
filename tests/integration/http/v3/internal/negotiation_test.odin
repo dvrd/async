@@ -1,6 +1,8 @@
 package http3
 
+import "core:crypto/x25519"
 import "core:net"
+import "core:strings"
 import "shared:async/quic"
 import "shared:async/tls"
 import "core:testing"
@@ -285,6 +287,34 @@ h3_tls_failure_closes_with_crypto_error_at_each_level_the_peer_reads :: proc(t: 
 	testing.expect(t, len(frames) >= len(expected) && string(frames[:len(expected)]) == string(expected[:]))
 }
 
+// A client Initial packet from h with plain as its frames (PADDING after
+// them), filling a 1200-byte datagram in dst.
+@(private)
+raw_client_initial :: proc(h: ^quic.Handshake, odcid: string, plain: []u8, pn: u64, dst: []u8) {
+	// The header: type, version, both connection IDs, an empty token, a
+	// 2-byte Length and a 4-byte packet number.
+	header_size := 7 + len(odcid) + 8 + 1 + 2 + 4
+	header_len, _, ee := quic.long_header_encode_v1(
+		dst,
+		{
+			kind = .Initial,
+			destination_id = transmute([]u8)odcid,
+			source_id = transmute([]u8)string("clientid"),
+			packet_number = u32(pn),
+			packet_number_length = 4,
+			token_length_width = 1,
+			length_width = 2,
+			ciphertext_length = u64(1200 - header_size),
+		},
+	)
+	assert(ee == .None && header_len == header_size)
+	body: [1200]u8
+	copy(body[:], plain)
+	sealed, se := quic.handshake_payload_seal(h, dst[header_len:], dst[:header_len], body[:1200 - header_len - 16], .Initial, pn)
+	assert(se == .None && header_len + sealed == 1200)
+	assert(quic.handshake_header_protection_apply(h, dst[:1200], .Initial) == .None)
+}
+
 // A ClientHello without quic_transport_parameters is refused with
 // missing_extension, CRYPTO_ERROR 0x016d (RFC 9001 section 8.2), in an Initial
 // packet the client can read; the listener keeps no state for it.
@@ -326,28 +356,8 @@ h3_client_hello_without_transport_parameters_is_refused :: proc(t: ^testing.T) {
 	assert(pe == .None && qe == .None)
 	plain: [1200]u8
 	_ = live_write_crypto(plain[:], 0, hello_buf[:hello_len])
-	// A 1200-byte datagram: the header (type, version, both connection IDs, an
-	// empty token, a 2-byte Length, a 4-byte packet number) and the rest
-	// sealed, PADDING after the CRYPTO frame.
-	header_size := 7 + len(odcid) + 8 + 1 + 2 + 4
 	packet: [1200]u8
-	header_len, _, ee := quic.long_header_encode_v1(
-		packet[:],
-		{
-			kind = .Initial,
-			destination_id = transmute([]u8)odcid,
-			source_id = transmute([]u8)string("clientid"),
-			packet_number_length = 4,
-			token_length_width = 1,
-			length_width = 2,
-			ciphertext_length = u64(1200 - header_size),
-		},
-	)
-	assert(ee == .None)
-	body := 1200 - header_len - 16
-	sealed, se := quic.handshake_payload_seal(&h, packet[header_len:], packet[:header_len], plain[:body], .Initial, 0)
-	assert(se == .None && header_len + sealed == 1200)
-	assert(quic.handshake_header_protection_apply(&h, packet[:], .Initial) == .None)
+	raw_client_initial(&h, odcid, plain[:], 0, packet[:])
 	sent, sende := net.send_udp(socket, packet[:], {net.IP4_Loopback, port})
 	assert(sende == nil && sent == 1200)
 
@@ -366,4 +376,105 @@ h3_client_hello_without_transport_parameters_is_refused :: proc(t: ^testing.T) {
 	for p in server.peers {
 		testing.expect(t, p == nil || p.dead)
 	}
+}
+
+// Bytes the listener sends to socket while it steps for wait.
+@(private)
+amplification_drain :: proc(server: ^Listener, socket: net.UDP_Socket, wait: time.Duration) -> int {
+	total := 0
+	until := time.tick_add(time.tick_now(), wait)
+	for time.tick_diff(time.tick_now(), until) > 0 {
+		listener_step(server)
+		datagram: [1500]u8
+		n, _, error := net.recv_udp(socket, datagram[:])
+		if error == nil && n > 0 {
+			total += n
+		}
+	}
+	return total
+}
+
+// RFC 9000 section 8: before it validates the client's address a server sends
+// at most three times the bytes it received. A spoofed client that sends one
+// 1200-byte Initial and nothing more gets at most 3600 bytes, however large
+// the certificate flight and however many probe timeouts pass; one more
+// 1200-byte datagram from the address raises the limit to 7200.
+@(test)
+h3_listener_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	// The RSA 4096 leaf with three more certificates behind it: the flight
+	// is several datagrams more than three.
+	chain := strings.concatenate(
+		{
+			string(#load("../../../tests/testdata/credentials/rsa4096-valid.pem")),
+			string(#load("../../../tests/testdata/credentials/rsa2048-valid.pem")),
+			string(#load("../../../tests/testdata/credentials/rsa1024-valid.pem")),
+			string(#load("../../../tests/testdata/credentials/p384-valid.pem")),
+		},
+	)
+	defer delete(chain)
+	store, se := tls.certificate_from_pem(transmute([]u8)chain, #load("../../../tests/testdata/credentials/rsa4096.pem"))
+	assert(se == nil)
+	defer tls.certificate_destroy(store)
+	server := new(Listener)
+	defer free(server)
+	server.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+	}
+	port, ok := listener_listen(server)
+	assert(ok)
+	defer listener_close(server)
+	socket, e := net.make_unbound_udp_socket(.IP4)
+	assert(e == nil)
+	defer net.close(socket)
+	assert(net.bind(socket, {net.IP4_Loopback, 0}) == .None)
+	assert(net.set_option(socket, .Receive_Timeout, 5 * time.Millisecond) == nil)
+
+	hello_buf: [2048]u8
+	hello: tls.Client_Hello
+	hello.random[0] = 1
+	private_key := [32]u8{0 = 1, 31 = 0x40}
+	x25519.scalarmult_basepoint(hello.x25519_public_key[:], private_key[:])
+	hello.server_name = "localhost"
+	hello.alpn_protocols = []string{"h3"}
+	written, he := tls.client_hello_encode(hello_buf[:], hello)
+	assert(he == nil && written > 0)
+	params: [256]u8
+	params_n := client_transport_parameters(params[:], transmute([]u8)string("clientid"))
+	hello_len, aok := client_append_quic_params(hello_buf[:], written, params[:params_n])
+	assert(aok)
+
+	odcid := "original-dcid"
+	h: quic.Handshake
+	crypto_mem: [3][4096]u8
+	assert(quic.handshake_init(&h, .Client, []string{"h3"}, crypto_mem[0][:], crypto_mem[1][:], crypto_mem[2][:]) == .None)
+	defer quic.handshake_fail(&h)
+	pe, qe := quic.handshake_install_initial(&h, transmute([]u8)odcid)
+	assert(pe == .None && qe == .None)
+	plain: [1200]u8
+	_ = live_write_crypto(plain[:], 0, hello_buf[:hello_len])
+	packet: [1200]u8
+	raw_client_initial(&h, odcid, plain[:], 0, packet[:])
+	sent, sende := net.send_udp(socket, packet[:], {net.IP4_Loopback, port})
+	assert(sende == nil && sent == 1200)
+
+	// Past two probe timeouts of the flight.
+	first := amplification_drain(server, socket, 2500 * time.Millisecond)
+	testing.expectf(t, first > 2 * 1200 && first <= 3 * 1200, "%d bytes for one datagram", first)
+
+	// A PING from the same address: three times 2400 bytes in all.
+	ping := [?]u8{0x01}
+	raw_client_initial(&h, odcid, ping[:], 1, packet[:])
+	sent, sende = net.send_udp(socket, packet[:], {net.IP4_Loopback, port})
+	assert(sende == nil && sent == 1200)
+	second := amplification_drain(server, socket, 1500 * time.Millisecond)
+	testing.expectf(
+		t,
+		first + second > 3 * 1200 && first + second <= 3 * 2400,
+		"%d then %d bytes for two datagrams",
+		first,
+		second,
+	)
 }
