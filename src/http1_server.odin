@@ -566,9 +566,11 @@ h1_request_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 // Commits x, whose head the handler set with exchange_respond, as the
 // response, and writes it as the handler produces it: Content-Length when
 // known, chunked otherwise, close-delimited for HTTP/1.0; no body for HEAD,
-// 204 and 304. The connection drains x and calls exchange_complete on it; x
-// stays where it is, and the caller's, until the handler is called next or
-// h1_server_resume returns .Done. A request body the handler did not read to
+// 204 and 304. An HTTP/1.0 request that asked for keep-alive keeps the
+// connection, answered with Connection: keep-alive, when the response's end
+// is known: a length, HEAD, 204 or 304. The connection drains x and calls
+// exchange_complete on it; x stays where it is, and the caller's, until the
+// handler is called next or h1_server_resume returns .Done. A request body the handler did not read to
 // its end closes the connection after the response. A second response, or a
 // response whose head was not committed (exchange_respond), is .Wrong_Phase;
 // a head the encoder refuses .Invalid_Config.
@@ -592,14 +594,18 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 	request := &c._request
 	is_head := request.method == "HEAD"
 	legacy := request.version == v1.HTTP_VERSION_1_0
-	close := !h1_server_reusable(c) || legacy || !c._body_done
+	// HTTP/1.0 has no chunked framing: a body of unknown length ends with
+	// the close. One that kept the connection (Connection: keep-alive) keeps
+	// it only when the response's end is known: a length, or no body.
+	unframed := legacy && head.content_length < 0 && http.response_body_allowed(head.status, request.method)
+	close := !h1_server_reusable(c) || unframed || !c._body_done
 	method := http.Method.HEAD if is_head else .GET
 	profile := v1.Response_Profile.Close if close else .Keep_Alive
 	n: int
 	failure: http.Error
 
 	interim := h1_continue_rest(c)
-	if legacy && head.content_length < 0 {
+	if unframed {
 		// No chunked framing for HTTP/1.0: the close ends the body.
 		n, failure = v1.response_head_encode_profile(c._out[len(interim):], head, .Close, method)
 	} else {
@@ -1678,14 +1684,13 @@ h1_request_upgrade :: proc(version: string, headers: []http.Header) -> string {
 	return value if listed else ""
 }
 
-// HTTP/1.0 closes after each exchange (its keep-alive extension is not
-// offered); so does a Connection field naming close, or one that is not a
-// clean token list.
+// A Connection field naming close, or one that is not a clean token list,
+// closes after the exchange. HTTP/1.0 closes too unless a Connection field
+// names keep-alive, its persistence extension (RFC 9112 section 9.3 and
+// Appendix C.2.2); h1_respond still closes one whose response has no length.
 @(private)
 h1_request_wants_close :: proc(request: ^H1_Request) -> bool {
-	if request.version == v1.HTTP_VERSION_1_0 {
-		return true
-	}
+	keep_alive := false
 
 	for header in request.headers {
 		if !strings.equal_fold(header.name, "Connection") {
@@ -1701,10 +1706,11 @@ h1_request_wants_close :: proc(request: ^H1_Request) -> bool {
 			if !http.header_name_valid(value) || strings.equal_fold(value, "close") {
 				return true
 			}
+			keep_alive = keep_alive || strings.equal_fold(value, "keep-alive")
 		}
 	}
 
-	return false
+	return request.version == v1.HTTP_VERSION_1_0 && !keep_alive
 }
 
 

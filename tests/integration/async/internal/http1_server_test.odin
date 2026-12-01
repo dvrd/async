@@ -447,6 +447,54 @@ h1_server_frames_close_delimited :: proc(t: ^testing.T) {
 	testing.expect_value(t, g.requests, 1)
 }
 
+// HTTP/1.0 with Connection: keep-alive keeps the connection when the
+// response's end is known, and says so (RFC 9112 section 9.3, Appendix
+// C.2.2); a request without it, or a response of unknown length, closes.
+@(test)
+h1_server_keeps_http_1_0_alive_on_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "hello"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /a HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+		send_all(client, "GET /b HTTP/1.0\r\n\r\n")
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		testing.expect_value(t, got, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+	})
+	testing.expect_value(t, f.requests, 2)
+	testing.expect_value(t, f.paths[1], "/b")
+
+	// Unknown length: HEAD has no body to end and keeps the connection; a GET
+	// is close-delimited, keep-alive or not.
+	g := new(Fixture, runtime.heap_allocator())
+	defer free(g, runtime.heap_allocator())
+	g.status, g.length, g.body = 200, -1, "legacy"
+	with_server(t, g, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "HEAD / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\n")
+		send_all(client, "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		testing.expect_value(t, got, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nlegacy")
+	})
+	testing.expect_value(t, g.requests, 2)
+
+	h := new(Fixture, runtime.heap_allocator())
+	defer free(h, runtime.heap_allocator())
+	h.status, h.length = 204, 0
+	with_server(t, h, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "DELETE /x HTTP/1.0\r\nConnection: keep-alive\r\n\r\nDELETE /y HTTP/1.0\r\nConnection: keep-alive, close\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		testing.expect_value(t, got, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+	})
+	testing.expect_value(t, h.requests, 2)
+}
+
 // Request bodies: Content-Length and chunked, read through h1_request_read.
 @(test)
 h1_server_reads_length_and_chunked_bodies :: proc(t: ^testing.T) {
