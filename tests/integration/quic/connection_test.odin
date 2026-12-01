@@ -2842,3 +2842,63 @@ conn_refused_server_certificate_is_closed_with_crypto_error :: proc(t: ^testing.
 		testing.expect_value(t, code, u64(0x100 + 48))
 	}
 }
+
+// RFC 9000 section 13.3: a RETIRE_CONNECTION_ID is sent again when the packet
+// that carried it is lost, until one is acknowledged, and then never again.
+@(test)
+conn_lost_retirement_is_sent_again_until_acknowledged :: proc(t: ^testing.T) {
+	p := migration_pair(t)
+	defer close_pair(p)
+	testing.expect_value(t, quic.rotate_peer_id(p.client), .None)
+	retiring := -1
+	for entry, i in p.client.migration.retire {
+		if entry.used {
+			retiring = i
+		}
+	}
+	if !testing.expect(t, retiring >= 0, "rotation queued no retirement") {
+		return
+	}
+	sequence := p.client.migration.retire[retiring].sequence
+	sends, dropped := 0, false
+	last_pn: u64 = max(u64)
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+	now := i64(p.link.now)
+	for _ in 0 ..< 400 {
+		now += 10
+		for c in ([2]^quic.Connection{p.client, p.server}) {
+			n, _, e := quic.pump_to(c, now, buf[:])
+			testing.expect(t, e == .None || e == .Congestion || e == .Anti_Amplification)
+			if n <= 0 {
+				// A probe timeout sends a probe; its acknowledgement declares
+				// the dropped packet lost.
+				if timer := quic.connection_timer(c, now); timer.armed && now >= timer.at {
+					n, _ = quic.connection_on_timeout(c, now, buf[:])
+				}
+			}
+			if n <= 0 {
+				continue
+			}
+			if c == p.client {
+				entry := p.client.migration.retire[retiring]
+				if entry.used && entry.sequence == sequence && entry.in_flight && entry.pn != last_pn {
+					last_pn = entry.pn
+					sends += 1
+					if !dropped {
+						// The first packet with the retirement is lost.
+						dropped = true
+						continue
+					}
+				}
+				_ = quic.ingest_from(p.server, now, {net.IP4_Loopback, 4000}, buf[:n])
+			} else {
+				_ = quic.ingest_from(p.client, now, {net.IP4_Loopback, 4001}, buf[:n])
+			}
+		}
+	}
+	testing.expectf(t, sends >= 2, "the retirement was sent %d times", sends)
+	testing.expect(t, !p.client.migration.retire[retiring].used || p.client.migration.retire[retiring].sequence != sequence)
+	for entry in p.server.migration.local {
+		testing.expect(t, !entry.used || entry.sequence != sequence)
+	}
+}
