@@ -13,6 +13,15 @@ chunk_extensions_remain_strict :: proc(t: ^testing.T) {
 		testing.expect_value(t, e, nil)
 	}
 
+	// The RFC bounds the size, not its digits: leading zeros are any number.
+	for sample in ([]struct {
+			line: string,
+			size: u64,
+		}{{"0000000000000000000000000001", 1}, {"00000000000000000000ff", 255}, {"0000000000000000000000", 0}}) {
+		size, e := chunk_size_decode(sample.line)
+		testing.expectf(t, e == nil && size == sample.size, "%q: %d %v", sample.line, size, e)
+	}
+
 	for invalid in ([]string{"", "-1", "10000000000000000", "a;", "a;bad=\"unterminated", "a;name=bad value"}) {
 		_, e := chunk_size_decode(invalid)
 		testing.expect_value(t, e, .Invalid_Chunk)
@@ -181,6 +190,16 @@ chunk_stream_invalid_eof_and_sticky_error :: proc(t: ^testing.T) {
 			{"0\r\nContent-Length: 1\r\n\r\n", .Invalid_Trailer},
 			{"0\r\nCookie: spoof\r\n\r\n", .Invalid_Trailer},
 			{"0\r\n folded\r\n\r\n", .Invalid_Trailer},
+			// A chunk line, data and the last line end in CRLF, never in a
+			// lone CR or LF (RFC 9112 section 7.1).
+			{"1\r\r\na\r\n", .Invalid_Chunk},
+			{"1\r\na\n0\r\n\r\n", .Invalid_Chunk},
+			{"1\r\na\r0\r\n\r\n", .Invalid_Chunk},
+			{"1;\na\r\n", .Invalid_Chunk},
+			{"1;a\rb\r\n", .Invalid_Chunk},
+			{"1;a=\"b\rc\"\r\n", .Invalid_Chunk},
+			{"0\r\n\n", .Invalid_Chunk},
+			{"0\r\nX: y\n\r\n", .Invalid_Chunk},
 		}) {
 		state: Chunk_Decoder
 		chunk_decoder_init(&state, 5)
