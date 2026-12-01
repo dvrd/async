@@ -2517,3 +2517,184 @@ h3_live_owes_continue_unless_turned_off :: proc(t: ^testing.T) {
 	slot.request.headers = nil
 	testing.expect(t, !live_owes_continue(s, slot), "no expectation")
 }
+
+// A server and the QPACK state of the client that talks to it, for tests
+// that feed one request stream by hand.
+Request_Bench :: struct {
+	s:        ^Live,
+	peer:     Qpack_Transport,
+	peer_enc: Encoder,
+	peer_dec: Decoder,
+}
+
+@(private)
+bench_open :: proc() -> ^Request_Bench {
+	b := new(Request_Bench)
+	b.s = new(Live)
+	assert(qpack_transport_init(&b.s.qpack, &b.s.enc, &b.s.dec, {}) == nil)
+	assert(qpack_transport_init(&b.peer, &b.peer_enc, &b.peer_dec, {}) == nil)
+
+	return b
+}
+
+@(private)
+bench_close :: proc(b: ^Request_Bench, slot: ^In_Stream) {
+	if slot != nil {
+		live_release(b.s, slot)
+		live_slot_free(b.s, slot)
+	}
+
+	qpack_transport_destroy(&b.peer)
+	qpack_transport_destroy(&b.s.qpack)
+	free(b.s)
+	free(b)
+}
+
+// One frame a test client sends on a request stream: a field section when
+// type is FRAME_HEADERS, payload for DATA, length zero octets for a frame of
+// any other type.
+Wire_Frame :: struct {
+	type:    u64,
+	fields:  []Field,
+	payload: string,
+	length:  int,
+}
+
+// The frames as a client would send them, the field sections encoded
+// without the sender's own checks.
+@(private)
+bench_wire :: proc(b: ^Request_Bench, frames: []Wire_Frame) -> [dynamic]u8 {
+	wire: [dynamic]u8
+	varint :: proc(wire: ^[dynamic]u8, value: u64) {
+		octets: [8]u8
+		n, e := varint_encode(octets[:], value)
+		assert(e == nil)
+		append(wire, ..octets[:n])
+	}
+
+	for frame in frames {
+		payload: []u8
+		block: [4096]u8
+		zeros: []u8
+		defer delete(zeros)
+
+		switch frame.type {
+		case FRAME_HEADERS:
+			n, encoded := block_encode(&b.peer_enc, 0, block[:], frame.fields)
+			assert(encoded == nil)
+			payload = block[:n]
+		case FRAME_DATA:
+			payload = transmute([]u8)frame.payload
+		case:
+			zeros = make([]u8, frame.length)
+			payload = zeros
+		}
+
+		varint(&wire, frame.type)
+		varint(&wire, u64(len(payload)))
+		append(&wire, ..payload)
+	}
+
+	return wire
+}
+
+// Feeds wire to a new request slot chunk octets at a time, as the receive
+// loop does, the last octet with the stream's end.
+@(private)
+bench_feed :: proc(b: ^Request_Bench, id: u64, wire: []u8, chunk: int) -> ^In_Stream {
+	s := b.s
+	slot := live_in_stream(s, id)
+	assert(live_slot_buffer(s, slot))
+	at := 0
+
+	for !s.dead && !slot.discard && !slot.released {
+		if slot.parsed > 0 {
+			copy(slot.buf[:], slot.buf[slot.parsed:slot.contig])
+			slot.contig -= slot.parsed
+			slot.parsed = 0
+		}
+
+		n := copy(slot.buf[slot.contig:], wire[at:min(len(wire), at + chunk)])
+		at += n
+		slot.contig += n
+		slot.fin = at == len(wire)
+
+		if !live_request_frames(s, slot) || slot.fin || n == 0 {
+			break
+		}
+	}
+
+	return slot
+}
+
+// Frames of unknown and reserved types (RFC 9114 sections 7.2.8 and 9) are
+// skipped wherever they fall on a request stream: before HEADERS, between
+// HEADERS and DATA, between DATA frames, around the trailers, and one of
+// 100000 octets that arrives over many reads. The request reaches the handler
+// as it would without them.
+@(test)
+h3_request_stream_ignores_unknown_frames_anywhere :: proc(t: ^testing.T) {
+	head := []Field {
+		{":method", "POST", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/upload", false},
+	}
+	tail := []Field{{"x-checksum", "abc", false}}
+	Placement :: enum {
+		Before_Headers,
+		After_Headers,
+		After_Data,
+		After_Trailers,
+		Before_Trailers,
+		Between_Data,
+		After_Data_Then_Trailers,
+	}
+
+	for type in ([]u64{0x21, 0x1f * 1000 + 0x21, 0x1f * (u64(1) << 40) + 0x21}) {
+		for placement in Placement {
+			for length in ([]int{0, 7, 100000}) {
+				unknown := Wire_Frame {
+					type   = type,
+					length = length,
+				}
+				frames: [dynamic]Wire_Frame
+				defer delete(frames)
+				body := "ab"
+				trailers := false
+
+				switch placement {
+				case .Before_Headers:
+					append(&frames, unknown, Wire_Frame{type = FRAME_HEADERS, fields = head}, Wire_Frame{type = FRAME_DATA, payload = "ab"})
+				case .After_Headers:
+					append(&frames, Wire_Frame{type = FRAME_HEADERS, fields = head}, unknown, Wire_Frame{type = FRAME_DATA, payload = "ab"})
+				case .After_Data:
+					append(&frames, Wire_Frame{type = FRAME_HEADERS, fields = head}, Wire_Frame{type = FRAME_DATA, payload = "ab"}, unknown)
+				case .After_Trailers:
+					trailers = true
+					append(&frames, Wire_Frame{type = FRAME_HEADERS, fields = head}, Wire_Frame{type = FRAME_HEADERS, fields = tail}, unknown)
+					body = ""
+				case .Before_Trailers:
+					trailers = true
+					append(&frames, Wire_Frame{type = FRAME_HEADERS, fields = head}, Wire_Frame{type = FRAME_DATA, payload = "ab"}, unknown, Wire_Frame{type = FRAME_HEADERS, fields = tail})
+				case .Between_Data:
+					append(&frames, Wire_Frame{type = FRAME_HEADERS, fields = head}, Wire_Frame{type = FRAME_DATA, payload = "a"}, unknown, Wire_Frame{type = FRAME_DATA, payload = "b"})
+				case .After_Data_Then_Trailers:
+					trailers = true
+					append(&frames, Wire_Frame{type = FRAME_HEADERS, fields = head}, Wire_Frame{type = FRAME_DATA, payload = "ab"}, Wire_Frame{type = FRAME_HEADERS, fields = tail}, unknown)
+				}
+
+				b := bench_open()
+				wire := bench_wire(b, frames[:])
+				slot := bench_feed(b, 0, wire[:], 1000)
+				label := fmt.tprintf("type %x %v length %d", type, placement, length)
+				testing.expectf(t, !b.s.dead, "%s: closed for %q", label, b.s.reason)
+				testing.expectf(t, slot.dispatched && !slot.discard, "%s: dispatched %v discarded %v", label, slot.dispatched, slot.discard)
+				testing.expectf(t, slot.request.method == "POST" && string(slot.request.body) == body, "%s: %q %q", label, slot.request.method, string(slot.request.body))
+				testing.expectf(t, (len(slot.request.trailers) == 1) == trailers, "%s: %d trailers", label, len(slot.request.trailers))
+				delete(wire)
+				bench_close(b, slot)
+			}
+		}
+	}
+}
