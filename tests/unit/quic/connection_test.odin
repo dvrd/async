@@ -604,3 +604,48 @@ stream_data_blocked_on_a_send_only_stream_is_a_state_error :: proc(t: ^testing.T
 	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
 	testing.expect(t, c.phase != .Failed)
 }
+
+// RFC 9000 section 4.1: "A sender MUST ignore any MAX_STREAM_DATA or MAX_DATA
+// frames that do not increase flow control limits", and section 19.11 does
+// the same for MAX_STREAMS. A lower value changes nothing and is no error.
+@(test)
+smaller_limits_are_ignored :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	buf, oe := open_local(c, 0)
+	testing.expect_value(t, oe, Connection_Error.None)
+	if buf == nil {
+		return
+	}
+	c.model.max_data = 1000
+	buf.send_limit = 1000
+	c.peer_bidi_streams = 10
+	c.peer_uni_streams = 10
+	p: Parsed
+	p.max_data = true
+	p.max_data_v = 500
+	p.max_stream_data = true
+	p.credit_n = 1
+	p.credits[0] = {id = 0, value = 500}
+	p.max_streams_bidi = true
+	p.max_streams_bidi_value = 5
+	p.max_streams_uni = true
+	p.max_streams_uni_value = 5
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect(t, c.phase != .Failed)
+	testing.expect_value(t, c.model.max_data, u64(1000))
+	testing.expect_value(t, buf.send_limit, u64(1000))
+	testing.expect_value(t, c.peer_bidi_streams, u64(10))
+	testing.expect_value(t, c.peer_uni_streams, u64(10))
+	// A larger value still raises each limit.
+	p.max_data_v = 2000
+	p.credits[0].value = 2000
+	p.max_streams_bidi_value = 20
+	p.max_streams_uni_value = 20
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, c.model.max_data, u64(2000))
+	testing.expect_value(t, buf.send_limit, u64(2000))
+	testing.expect_value(t, c.peer_bidi_streams, u64(20))
+	testing.expect_value(t, c.peer_uni_streams, u64(20))
+}
