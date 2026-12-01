@@ -1469,3 +1469,55 @@ h3_client_refuses_malformed_response_heads :: proc(t: ^testing.T) {
 		free(client)
 	}
 }
+
+// Frames of unknown and reserved types are skipped wherever they fall on a
+// response stream (RFC 9114 sections 7.2.8 and 9): the response is delivered
+// as it would be without them.
+@(test)
+h3_client_response_ignores_unknown_frames_anywhere :: proc(t: ^testing.T) {
+	final := Response_Frame {
+		type   = FRAME_HEADERS,
+		fields = {{":status", "200", false}},
+	}
+	tail := Response_Frame {
+		type   = FRAME_HEADERS,
+		fields = {{"x-checksum", "abc", false}},
+	}
+	a := Response_Frame {
+		type    = FRAME_DATA,
+		payload = "a",
+	}
+	b := Response_Frame {
+		type    = FRAME_DATA,
+		payload = "b",
+	}
+
+	for type in ([]u64{0x21, 0x1f * 1000 + 0x21, 0x1f * (u64(1) << 40) + 0x21}) {
+		unknown := Response_Frame {
+			type   = type,
+			length = 7,
+		}
+
+		for frames, index in ([][]Response_Frame {
+				{unknown, final, a, b, tail},
+				{final, unknown, a, b, tail},
+				{final, a, unknown, b, tail},
+				{final, a, b, unknown, tail},
+				{final, a, b, tail, unknown},
+			}) {
+			client := new(Client)
+			assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
+			client.request.method = "GET"
+			stream := &client.streams[0]
+			response_wire(client, stream, frames)
+			client_parse_response(client, stream)
+			reason := string(client.reason_buf[:client.reason_len])
+			testing.expectf(t, !client.dead && client.response_ready && client.err == .None, "type %x case %d: %v %q", type, index, client.err, reason)
+			testing.expect_value(t, client.status, 200)
+			testing.expect_value(t, string(client.body[:client.body_len]), "ab")
+			testing.expect_value(t, client.trailer_count, 1)
+			qpack_transport_destroy(&client.qpack)
+			free(client)
+		}
+	}
+}
