@@ -542,3 +542,49 @@ h3_endpoint_rejects_frames_over_its_buffer_and_client_push :: proc(t: ^testing.T
 	inbound = decode_one(ep, 2, nil, nil, nil, nil, nil, .Request)
 	testing.expect(t, inbound.error == Error_Code.H3_Stream_Creation_Error && inbound.scope == .Connection)
 }
+
+// A server has no use for Retry or Version Negotiation packets (RFC 9000
+// sections 17.2.1 and 17.2.5): one addressed to a connection, mid-handshake or
+// adopted, is dropped, with no state change, no close and no answer.
+@(test)
+h3_server_ignores_retry_and_version_negotiation :: proc(t: ^testing.T) {
+	scid := "serverid-16bytes"
+	client := "clientid"
+	retry: [64]u8
+	at := copy(retry[:], []u8{0xf0, 0, 0, 0, 1})
+	retry[at] = u8(len(scid))
+	at += 1
+	at += copy(retry[at:], scid)
+	retry[at] = u8(len(client))
+	at += 1
+	at += copy(retry[at:], client)
+	at += copy(retry[at:], "token")
+	at += 16
+	retry_n := at
+	version_negotiation: [64]u8
+	at = copy(version_negotiation[:], []u8{0x80, 0, 0, 0, 0})
+	version_negotiation[at] = u8(len(scid))
+	at += 1
+	at += copy(version_negotiation[at:], scid)
+	version_negotiation[at] = u8(len(client))
+	at += 1
+	at += copy(version_negotiation[at:], client)
+	at += copy(version_negotiation[at:], []u8{0, 0, 0, 1})
+	version_negotiation_n := at
+
+	for adopted in ([2]bool{false, true}) {
+		s := new(Live)
+		defer free(s)
+		copy(s.scid[:], scid)
+		s.client_scid_len = copy(s.client_scid[:], client)
+		s.installed = true
+		s.adopted = adopted
+		s.next_pn = {2, 3, 4}
+		live_ingest(s, retry[:retry_n])
+		live_ingest(s, version_negotiation[:version_negotiation_n])
+		testing.expectf(t, !s.dead, "adopted %v: died: %s", adopted, s.reason)
+		testing.expect(t, s.next_pn == {2, 3, 4} && s.ack_dirty == {})
+		testing.expect(t, !s.validated && !s.handshake_seen && !s.have_peer)
+		testing.expect_value(t, s.bytes_out, 0)
+	}
+}
