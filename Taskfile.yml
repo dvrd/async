@@ -51,7 +51,16 @@ tasks:
   odin:pin:
     desc: Record the Odin fork commit the suites are tested with
     cmds:
-      - git -C "$({{.COMPILER}} root)" rev-parse HEAD > ODIN_COMMIT
+      # Each step stops on failure, and ODIN_COMMIT is written only once the
+      # commit is known: an empty root would make git read this repository.
+      - |
+        root="$({{.COMPILER}} root)" || exit 1
+        if [ -z "$root" ] || [ ! -d "$root" ]; then
+          echo "odin:pin: {{.COMPILER}} root printed no directory: '$root'" >&2
+          exit 1
+        fi
+        commit="$(git -C "$root" rev-parse HEAD)" || exit 1
+        printf '%s\n' "$commit" > ODIN_COMMIT
 
   test:odin:
     desc: Stage the checkout and run its suites [--package NAME] [--unit] [--integration] [--e2e] [--shared DIR] [-- Odin flags]
