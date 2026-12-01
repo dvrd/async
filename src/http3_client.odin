@@ -499,6 +499,15 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 			}
 		}
 	}
+	if x._state == .Done {
+		// h3_exchange_on_head failed: the exchange ended, so it gives its lane
+		// back now rather than at h3_exchange_destroy.
+		http3.pool_exchange_end(&x._px)
+		x._begun = false
+		sync.unlock(&p._mutex)
+		h3_watch_close(&x._watch, &x._watched)
+		return .Done
+	}
 	if done {
 		if e == .None && c != nil {
 			h3_exchange_on_trailers(x, c)

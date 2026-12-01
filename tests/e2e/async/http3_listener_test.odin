@@ -47,6 +47,9 @@ H3E_Route :: enum {
 	// A response of H3E_BIG bytes that stops after its first chunk and waits
 	// for the client to give it up: the request is still open when it does.
 	Stall,
+	// A gzip response head and no body: the head reaches the client while the
+	// response is still open.
+	Gzip_Stall,
 }
 
 // H3_REQUEST_INCOMPLETE: not the capsule's default H3_REQUEST_CANCELLED, so a
@@ -153,6 +156,8 @@ h3e_route :: proc(path: string) -> H3E_Route {
 		return .Abort
 	case "/stall":
 		return .Stall
+	case "/gzip-stall":
+		return .Gzip_Stall
 	}
 
 	return .Unknown
@@ -347,6 +352,20 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 				return .Done
 			}
 			q.produced = H3E_CHUNK
+		}
+	case .Gzip_Stall:
+		if !q.responded {
+			if async.exchange_init(&q.x, .GET, {}, runtime.heap_allocator()) != nil {
+				return .Done
+			}
+			headers := []http.Header{{"Content-Encoding", "gzip"}}
+			if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = 100}) != nil {
+				return .Done
+			}
+			if async.h3_respond(l, request.id, &q.x) != nil {
+				return .Done
+			}
+			q.responded = true
 		}
 	case .Gzip:
 		if !q.responded {
