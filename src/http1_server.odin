@@ -142,8 +142,9 @@ H1_Server_Config :: struct {
 // written).
 H1_Request :: struct {
 	// scheme is "https" on TLS, "http" otherwise. authority is the
-	// absolute-form authority, or Host. path is the request-target as received:
-	// origin-form path and query, or an absolute-form target unchanged.
+	// absolute-form authority, or Host. path is the request-target's path and
+	// query in origin-form, as received; an absolute-form target gives its
+	// path and query alone ("/" when it has no path), as HTTP/2 and HTTP/3 do.
 	method, scheme, authority, path: string,
 	headers:                         []http.Header,
 	// -1 for a chunked body, 0 for none.
@@ -1043,9 +1044,19 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 		return
 	}
 
+	path, path_error := h1_request_target(raw, allocator)
+	if path_error != nil {
+		failure, refusal := allocation_failure_budget(allocator, path_error, rejected)
+		budget.scope_tree_close_operation(&c._tree)
+		if c._budget_failure == .None {
+			c._budget_failure = refusal
+		}
+		h1_answer(c, .Service_Unavailable, failure, path_error)
+		return
+	}
 	c._request = {
 		method           = head.method,
-		path             = h1_request_target(raw),
+		path             = path,
 		authority        = head.authority,
 		scheme           = "https" if c._stream.kind != .TCP else "http",
 		version          = head.version,
@@ -1733,9 +1744,15 @@ h1_transfer_wait :: proc(c: ^H1_Server, t: ^H1_Transfer, rate: i64) -> Deadline 
 	return t.deadline
 }
 
-// The request-target of the head's request line, as received.
+// The path and query of the head's request line in origin-form, as HTTP/2's
+// and HTTP/3's :path carry them. An absolute-form target (RFC 9112 section
+// 3.2.2) loses its scheme and authority, which request.authority holds: a
+// handler that guards a path prefix sees "/admin" on every protocol, not
+// "http://host/admin" over HTTP/1.1 only. An absolute-form with no path gets
+// "/" (RFC 9110 section 4.2.3), allocated from allocator only when a query
+// follows the authority directly.
 @(private)
-h1_request_target :: proc(raw: string) -> string {
+h1_request_target :: proc(raw: string, allocator := context.allocator) -> (string, mem.Allocator_Error) {
 	line := raw[v1.request_leading_empty(raw):]
 	if end := strings.index(line, v1.CRLF); end >= 0 {
 		line = line[:end]
@@ -1743,10 +1760,26 @@ h1_request_target :: proc(raw: string) -> string {
 	first := strings.index_byte(line, ' ')
 	last := strings.last_index_byte(line, ' ')
 	if first < 0 || last <= first {
-		return ""
+		return "", nil
+	}
+	target := line[first + 1:last]
+	if target == "*" || strings.has_prefix(target, "/") {
+		return target, nil
+	}
+	scheme := strings.index(target, "://")
+	if scheme < 0 {
+		return target, nil
+	}
+	rest := target[scheme + 3:]
+	end := strings.index_any(rest, "/?")
+	switch {
+	case end < 0:
+		return "/", nil
+	case rest[end] == '/':
+		return rest[end:], nil
 	}
 
-	return line[first + 1:last]
+	return strings.concatenate({"/", rest[end:]}, allocator)
 }
 
 // The Upgrade field's value when a Connection field lists "upgrade". An

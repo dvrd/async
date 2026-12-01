@@ -2098,3 +2098,41 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	testing.expect(t, async.certificate_destroy(client_store) == nil, "client store destroyed")
 	us_end(t, app)
 }
+
+// An absolute-form target over HTTP/1.1 reaches the handler as HTTP/2's and
+// HTTP/3's :path would (RFC 9112 section 3.2.2): request_path is the path and
+// query, request_authority the target's authority. A handler that routes on
+// the path sees "/hello?x" on every protocol.
+@(test)
+server_request_path_of_an_absolute_form_target :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	if !us_start(t, app, &r, {}) {
+		us_stop(t, app)
+		end_runtime(t, &r)
+		return
+	}
+	client, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	assert(dialed == nil)
+	request := "GET http://127.0.0.1/hello?x HTTP/1.1\r\nHost: other.example\r\nConnection: close\r\n\r\n"
+	_, sent := net.send_tcp(client, transmute([]u8)request)
+	testing.expect(t, sent == nil, "the request went out")
+	buffer: [1024]u8
+	n := 0
+	for n < len(buffer) {
+		got, error := net.recv_tcp(client, buffer[n:])
+		if error != nil || got == 0 {
+			break
+		}
+		n += got
+	}
+	net.close(client)
+	answer := string(buffer[:n])
+	testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200 "), "status line: %q", answer)
+	testing.expectf(t, strings.has_suffix(answer, "\r\n\r\nHTTP1 GET /hello?x"), "body: %q", answer)
+	us_stop(t, app)
+	end_runtime(t, &r)
+}

@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### An absolute-form target gives the handler its path, not the whole URI
+
+`GET http://host/admin?q HTTP/1.1` reached the handler with `request_path` (and `H1_Request.path`) set to `http://host/admin?q`, so a handler that guards the `/admin` prefix was bypassed over HTTP/1.1 only; HTTP/2 and HTTP/3 give `/admin?q`. The HTTP/1 server now hands the absolute-form's path and query in origin-form, as `:path` carries them, and `/` when the target has no path (`http://host` gives `/`, `http://host?q` gives `/?q`); the authority stays in `request_authority` as before (RFC 9112 section 3.2.2). **Hosts check:** a handler that parsed a scheme and authority out of `request_path` reads `request_authority` instead.
+
 ### Wire tokens compare under ASCII case folding only
 
 Field names, transfer codings, `Connection`, `Upgrade`, `Expect`, `TE` and content-coding tokens, and URL schemes were compared with `strings.equal_fold`, which folds Unicode: `Transfer-Encoding: chunKed` (U+212A KELVIN SIGN) framed a request as chunked, while a front proxy that compares ASCII-only sees an unknown coding, so the two disagreed on where the body ends (request smuggling, RFC 9112 section 6.3 item 4). Every such comparison in `http`, `http/v1`, `websocket` and the HTTP/1 and HTTP/2 servers now folds A-Z only (the new `http.ascii_equal_fold`), and the whitespace around list members is trimmed as OWS, SP and HTAB only (the new `http.trim_ows`), not as Unicode space: `chunked ` is not `chunked`. Such a request now gets 400 and a response such as `.Unsupported_Transfer_Encoding`. **Hosts check:** nothing; only tokens spelled with non-ASCII bytes change meaning.

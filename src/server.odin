@@ -721,8 +721,9 @@ request_authority :: proc(r: ^Server_Request) -> string {
 	return ""
 }
 
-// The request target as received: path and query (HTTP/1.1's absolute-form
-// target unchanged), HTTP/2's and HTTP/3's :path.
+// The request target's path and query as received: HTTP/1.1's origin-form
+// (an absolute-form target's path and query, "/" when it has none, its
+// authority going to request_authority), HTTP/2's and HTTP/3's :path.
 request_path :: proc(r: ^Server_Request) -> string {
 	if r == nil {
 		return ""

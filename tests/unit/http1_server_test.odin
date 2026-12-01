@@ -55,8 +55,25 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 
 @(test)
 h1_server_request_helpers :: proc(t: ^testing.T) {
-	testing.expect_value(t, h1_request_target("GET /a?b=c HTTP/1.1\r\nHost: x\r\n\r\n"), "/a?b=c")
-	testing.expect_value(t, h1_request_target("\r\nGET http://h/p HTTP/1.1\r\n\r\n"), "http://h/p")
+	Target :: struct {
+		raw, path: string,
+	}
+	// An absolute-form target gives its path and query in origin-form (RFC
+	// 9112 section 3.2.2), "/" when it has no path, as :path does.
+	for sample in ([]Target {
+			{"GET /a?b=c HTTP/1.1\r\nHost: x\r\n\r\n", "/a?b=c"},
+			{"\r\nGET http://h/p HTTP/1.1\r\n\r\n", "/p"},
+			{"GET http://h/admin?q HTTP/1.1\r\n\r\n", "/admin?q"},
+			{"GET HTTPS://h:8443 HTTP/1.1\r\n\r\n", "/"},
+			{"GET http://h?q=1 HTTP/1.1\r\n\r\n", "/?q=1"},
+			{"OPTIONS * HTTP/1.1\r\n\r\n", "*"},
+			{"GET //h/p HTTP/1.1\r\n\r\n", "//h/p"},
+		}) {
+		path, error := h1_request_target(sample.raw, context.temp_allocator)
+		testing.expect_value(t, error, nil)
+		testing.expect_value(t, path, sample.path)
+	}
+	free_all(context.temp_allocator)
 
 	close_cases := []struct {
 		version: string,

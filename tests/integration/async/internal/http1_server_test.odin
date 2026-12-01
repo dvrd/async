@@ -64,6 +64,8 @@ Fixture :: struct {
 	paths:       [4]string,
 	method_text: [4][16]u8,
 	path_text:   [4][64]u8,
+	authorities: [4]string,
+	authority_text: [4][64]u8,
 	// When the connection finished.
 	begin_error: Error,
 	failure:     http.Error,
@@ -106,6 +108,8 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 			f.methods[f.requests] = string(f.method_text[f.requests][:n])
 			m := copy(f.path_text[f.requests][:], request.path)
 			f.paths[f.requests] = string(f.path_text[f.requests][:m])
+			a := copy(f.authority_text[f.requests][:], request.authority)
+			f.authorities[f.requests] = string(f.authority_text[f.requests][:a])
 		}
 		f.requests += 1
 	}
@@ -412,6 +416,37 @@ h1_server_slow_handler_does_not_time_out_a_buffered_pipelined_request :: proc(t:
 		testing.expect_value(t, f.paths[1], "/two")
 		testing.expect_value(t, f.stats.requests, u64(2))
 	}
+}
+
+// An absolute-form target (RFC 9112 section 3.2.2) reaches the handler as
+// HTTP/2's and HTTP/3's :path would: path and query in origin-form, the
+// authority apart. A handler that guards "/admin" sees "/admin" here too.
+@(test)
+h1_server_absolute_form_gives_the_origin_form_path :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "ok"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(
+			client,
+			"GET http://host/admin?q HTTP/1.1\r\nHost: other\r\n\r\n" +
+			"GET HTTP://host:8080?x=1 HTTP/1.1\r\nHost: other\r\n\r\n" +
+			"GET https://host HTTP/1.1\r\nHost: other\r\n\r\n",
+		)
+		response := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+		expect_bytes(t, client, response)
+		expect_bytes(t, client, response)
+		expect_bytes(t, client, response)
+	})
+	testing.expect_value(t, f.requests, 3)
+	testing.expect_value(t, f.paths[0], "/admin?q")
+	testing.expect_value(t, f.authorities[0], "host")
+	testing.expect_value(t, f.paths[1], "/?x=1")
+	testing.expect_value(t, f.authorities[1], "host:8080")
+	testing.expect_value(t, f.paths[2], "/")
+	testing.expect_value(t, f.authorities[2], "host")
+	testing.expect_value(t, f.failure, nil)
 }
 
 // Unknown length on HTTP/1.1 is chunked; HEAD and 204 and 304 carry no body.
