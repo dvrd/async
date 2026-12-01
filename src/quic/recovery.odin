@@ -315,14 +315,45 @@ recovery_acknowledge :: proc(
 	lost_n: int,
 	err: Recovery_Error,
 ) {
+	ranges := [1][2]u64{{smallest, largest}}
+	return recovery_acknowledge_ranges(m, now, space, ranges[:], ack_delay, has_ecn, ecn_ce, lost_out)
+}
+
+// Applies one ACK frame. ranges are its acknowledged intervals {smallest,
+// largest}, the one holding the frame's Largest Acknowledged first, as the
+// frame lists them. The frame takes at most one RTT sample: only when its
+// largest acknowledged packet is newly acknowledged and some packet it newly
+// acknowledges is ack-eliciting, with ack_delay (RFC 9002 section 5.1). Every
+// range is retired before loss detection runs, so a packet a lower range
+// acknowledges is never declared lost by the same frame.
+recovery_acknowledge_ranges :: proc(
+	m: ^Recovery,
+	now: i64,
+	space: Space,
+	ranges: [][2]u64,
+	ack_delay: i64,
+	has_ecn: bool,
+	ecn_ce: u64,
+	lost_out: []u64,
+) -> (
+	lost_n: int,
+	err: Recovery_Error,
+) {
 	if m == nil || !m.initialized {
 		return 0, .Invalid_State
 	}
 	if m.closed {
 		return 0, .Closed
 	}
-	if now < 0 || ack_delay < 0 || largest < smallest || int(space) > 2 {
+	if now < 0 || ack_delay < 0 || len(ranges) == 0 || int(space) > 2 {
 		return 0, .Invalid_Input
+	}
+	largest := ranges[0][1]
+	for r in ranges {
+		if r[1] < r[0] {
+			return 0, .Invalid_Input
+		}
+		largest = max(largest, r[1])
 	}
 	si := int(space)
 	if m.spaces[si].discarded {
@@ -343,10 +374,16 @@ recovery_acknowledge :: proc(
 	acked: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet
 	acked_n := 0
 	for p, i in m.packets[si] {
-		if p.active && p.number >= smallest && p.number <= largest {
-			acked[acked_n] = p
-			acked_n += 1
-			retire_packet(m, si, i)
+		if !p.active {
+			continue
+		}
+		for r in ranges {
+			if p.number >= r[0] && p.number <= r[1] {
+				acked[acked_n] = p
+				acked_n += 1
+				retire_packet(m, si, i)
+				break
+			}
 		}
 	}
 	if acked_n == 0 {

@@ -875,23 +875,16 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 			migration_ack(c, parsed)
 		}
 		acknowledge_tx(c, parsed)
-		// The peer's ACK Delay comes out of the RTT sample, which only the
-		// range holding the largest acknowledged packet takes (RFC 9002
-		// section 5.3). Initial and Handshake ACKs are not delayed, and
-		// their delay is ignored.
+		// The peer's ACK Delay comes out of the frame's one RTT sample (RFC
+		// 9002 sections 5.1 and 5.3). Initial and Handshake ACKs are not
+		// delayed, and their delay is ignored.
 		peer_delay: i64
 		if space == .Application {
 			peer_delay = ack_delay_ms(parsed.ack_delay, c.model.peer_ack_delay_exponent)
 		}
-		// Retire lower acknowledged ranges before the largest ACK can detect
-		// loss in intervening packet numbers.
-		for ri := parsed.ack_n - 1; ri >= 0; ri -= 1 {
-			r := parsed.ack_ranges[ri]
-			_, ae := recovery_acknowledge(&c.model, now, space, r[0], r[1], peer_delay if ri == 0 else 0, false, 0, nil)
-			if ae == .Closed && c.model.closed {
-				continue
-			}
-			if ae != .None {
+		if parsed.ack_n > 0 {
+			_, ae := recovery_acknowledge_ranges(&c.model, now, space, parsed.ack_ranges[:parsed.ack_n], peer_delay, false, 0, nil)
+			if ae != .None && !(ae == .Closed && c.model.closed) {
 				c.reason = "ACK range accounting"
 				return map_recovery(ae)
 			}

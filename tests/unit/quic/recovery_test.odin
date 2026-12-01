@@ -438,3 +438,77 @@ stream_ownership_by_role :: proc(t: ^testing.T) {
 	testing.expect(t, peer_bidi(.Client, 1) && !peer_bidi(.Client, 0) && !peer_bidi(.Client, 3))
 	testing.expect(t, our_bidi(.Server, 5) && peer_bidi(.Server, 4))
 }
+
+// RFC 9002 section 5.1: an ACK frame takes one RTT sample at most, from its
+// largest acknowledged packet, and only when that packet is newly
+// acknowledged and some packet the frame newly acknowledges is ack-eliciting.
+@(test)
+ack_frame_takes_one_rtt_sample_from_its_largest_packet :: proc(t: ^testing.T) {
+	boot :: proc(t: ^testing.T, h: ^Unit_Hold, eliciting_top: bool) {
+		unit_boot(t, h, .Client)
+		sent := [5]i64{0, 10, 20, 30, 50}
+		for at, i in sent {
+			h.ip[i] = {
+				active        = true,
+				number        = u64(i),
+				in_flight     = true,
+				ack_eliciting = i != 4 || eliciting_top,
+				sent_at       = at,
+				sent_bytes    = 100,
+				stream_slot   = -1,
+			}
+			if h.ip[i].ack_eliciting {
+				h.m.spaces[0].ack_eliciting_flight += 1
+			}
+		}
+		h.m.live_packets = 5
+		h.m.bytes_in_flight = 500
+		h.m.spaces[0].next_send = 5
+	}
+	// Two ranges: the lower one's top packet (1) must not take a sample of its own.
+	h: Unit_Hold
+	boot(t, &h, true)
+	ranges := [][2]u64{{3, 4}, {0, 1}}
+	_, err := recovery_acknowledge_ranges(&h.m, 100, .Initial, ranges, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect(t, h.m.has_first_rtt)
+	testing.expect_value(t, h.m.latest_rtt, i64(50))
+	testing.expect_value(t, h.m.min_rtt, i64(50))
+	testing.expect_value(t, h.m.smoothed_rtt, i64(50))
+	// Packet 2, sent long before 4, is lost by time.
+	testing.expect_value(t, h.m.live_packets, 0)
+
+	// The largest packet is not ack-eliciting, but a lower range newly acknowledges one.
+	mixed: Unit_Hold
+	boot(t, &mixed, false)
+	_, err = recovery_acknowledge_ranges(&mixed.m, 100, .Initial, ranges, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect(t, mixed.m.has_first_rtt)
+	testing.expect_value(t, mixed.m.latest_rtt, i64(50))
+
+	// A repeat whose largest was already acknowledged takes no sample, though
+	// it newly acknowledges an ack-eliciting packet lower down.
+	again: Unit_Hold
+	boot(t, &again, true)
+	again.ip[4] = {stream_slot = -1}
+	again.m.live_packets = 4
+	again.m.bytes_in_flight = 400
+	again.m.spaces[0].ack_eliciting_flight -= 1
+	again.m.spaces[0].largest_acked = 4
+	again.m.spaces[0].has_largest_acked = true
+	again.m.has_first_rtt = true
+	again.m.latest_rtt = 77
+	again.m.min_rtt = 77
+	again.m.smoothed_rtt = 77
+	_, err = recovery_acknowledge_ranges(&again.m, 400, .Initial, ranges, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, again.m.live_packets, 0)
+	testing.expect_value(t, again.m.latest_rtt, i64(77))
+	testing.expect_value(t, again.m.smoothed_rtt, i64(77))
+
+	_, err = recovery_acknowledge_ranges(&again.m, 400, .Initial, nil, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.Invalid_Input)
+	bad := [][2]u64{{4, 3}}
+	_, err = recovery_acknowledge_ranges(&again.m, 400, .Initial, bad, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.Invalid_Input)
+}
