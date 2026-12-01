@@ -335,7 +335,9 @@ response_head_validate :: proc(
 	if head.content_length < -1 {
 		return .Invalid_Content_Length
 	}
-	if (head.status < 200 || head.status == 204) && head.content_length > 0 {
+	// No content in a 1xx or 204 (RFC 9110 section 8.6), nor in a 205: "a
+	// server MUST NOT generate content in a 205 response" (section 15.3.6).
+	if (head.status < 200 || head.status == 204 || head.status == 205) && head.content_length > 0 {
 		return .Invalid_Content_Length
 	}
 	if max_bytes < 0 || max_bytes > MAX_HEADER_SIZE || max_headers < 0 || max_headers > MAX_HEADERS {

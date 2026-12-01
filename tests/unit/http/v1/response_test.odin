@@ -30,6 +30,8 @@ persistence_response_literal_reuse_matrix :: proc(t: ^testing.T) {
 		{"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n", "GET", false},
 		{"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n", "HEAD", false},
 		{"HTTP/1.1 204 No Content\r\n\r\n", "GET", true},
+		// A 204 ends at its head; a Content-Length of 0 changes nothing.
+		{"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", "GET", true},
 		{"HTTP/1.1 304 Not Modified\r\n\r\n", "GET", true},
 		{"HTTP/1.1 100 Continue\r\n\r\n", "GET", false},
 		{"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n", "GET", false},
@@ -664,4 +666,20 @@ response_encoders_write_the_date_field :: proc(t: ^testing.T) {
 	plain, _ := response_head_encode_profile(dst[:], {status = 200, content_length = 0}, .Close)
 	_, e = response_head_encode_profile(dst[:], {status = 200, content_length = 0}, .Close, max_bytes = plain, date = DATE)
 	testing.expect_value(t, e, http.Error(.Header_Oversized))
+}
+
+// A status without a reason phrase in status_text keeps the SP before the
+// empty reason (RFC 9112 section 4); a 205 carries no content (RFC 9110
+// section 15.3.6).
+@(test)
+response_encoders_status_without_reason_and_205 :: proc(t: ^testing.T) {
+	dst: [256]u8
+	n, e := response_head_encode_profile(dst[:], {status = 428, content_length = 0}, .Close)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 428 \r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	_, e = response_head_encode_profile(dst[:], {status = 205, content_length = 3}, .Close)
+	testing.expect_value(t, e, http.Error(.Invalid_Content_Length))
+	n, e = response_head_encode_profile(dst[:], {status = 205, content_length = 0}, .Close)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 205 \r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 }

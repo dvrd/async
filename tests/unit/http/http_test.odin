@@ -298,3 +298,15 @@ date_format_writes_imf_fixdate :: proc(t: ^testing.T) {
 	short: [DATE_LENGTH - 1]u8
 	testing.expect_value(t, date_format(short[:], time.unix(0, 0)), "")
 }
+
+// No content in a 1xx, 204 or 205 response (RFC 9110 sections 8.6 and
+// 15.3.6): a positive declared length is refused; zero and unknown pass.
+@(test)
+response_head_validate_refuses_content_where_none_may_go :: proc(t: ^testing.T) {
+	for status in ([]int{100, 103, 204, 205}) {
+		testing.expectf(t, response_head_validate({status = status, content_length = 5}) == .Invalid_Content_Length, "%d with content", status)
+		testing.expectf(t, response_head_validate({status = status, content_length = 0}) == nil, "%d without content", status)
+	}
+	testing.expect_value(t, response_head_validate({status = 206, content_length = 5}), nil)
+	testing.expect_value(t, response_head_validate({status = 428, content_length = 5}), nil)
+}
