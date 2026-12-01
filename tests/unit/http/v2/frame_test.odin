@@ -801,6 +801,15 @@ frame_test_errors :: proc(t: ^testing.T) {
 			{"000003080000000001", .Connection, .Frame_Size_Error},
 			{"000000090000000000", .Connection, .Protocol_Error},
 			{"004001fe0000000001", .Connection, .Frame_Size_Error},
+			// Too long or too short for the frame's fixed layout (RFC 9113
+			// sections 6.1, 6.3, 6.4, 6.7, 6.9): a padded DATA with no room
+			// for its Pad Length, and PRIORITY, RST_STREAM, PING and
+			// WINDOW_UPDATE one octet over.
+			{"000000000800000001", .Connection, .Frame_Size_Error},
+			{"000006020000000001", .Stream, .Frame_Size_Error},
+			{"000005030000000001", .Connection, .Frame_Size_Error},
+			{"000009060000000000", .Connection, .Frame_Size_Error},
+			{"000005080000000000", .Connection, .Frame_Size_Error},
 		}) {
 		buffer: [16]u8
 		wire := frame_test_bytes(sample.wire, buffer[:])
