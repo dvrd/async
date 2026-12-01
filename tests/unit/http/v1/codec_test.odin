@@ -217,6 +217,11 @@ response_framing_rejects_ambiguity_and_preserves_partial_input :: proc(t: ^testi
 			{"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", .Unsupported_Transfer_Encoding},
 			{"HTTP/1.1 200 OK\r\n folded\r\n\r\n", .Invalid_Header},
 			{"HTTP/1.1 200 OK\r\n", .Header_Incomplete},
+			// Content-Length is one decimal number: a list fails even when its
+			// members agree (RFC 9112 section 6.3 item 5 allows the stricter rule).
+			{"HTTP/1.1 200 OK\r\nContent-Length: 1, 1\r\n\r\n", .Invalid_Content_Length},
+			{"HTTP/1.1 200 OK\r\nContent-Length: 1,1\r\n\r\n", .Invalid_Content_Length},
+			{"HTTP/1.1 200 OK\r\nContent-Length: 1, 2\r\n\r\n", .Invalid_Content_Length},
 		}) {
 		_, _, e := response_header_decode(transmute([]u8)sample.wire)
 		testing.expect_value(t, e, sample.kind)
@@ -1255,6 +1260,14 @@ REQUESTS :: [?]Request_Case {
 	{"bare LF inside a value", "GET / HTTP/1.1\r\nHost: example.com\r\nX: a\nb\r\n\r\n", 400},
 	{"bare LF blank line", "GET / HTTP/1.1\r\nHost: example.com\r\n\n", 400},
 	{"CR LF LF ends the head", "GET / HTTP/1.1\r\nHost: example.com\r\n\n\r\n\r\n", 400},
+	{"length list of equal values", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1, 1\r\n\r\n", 400},
+	{"length list without OWS", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1,1\r\n\r\n", 400},
+	{"length list of different values", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1, 2\r\n\r\n", 400},
+	{
+		"repeated equal length lines",
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+		400,
+	},
 	{"fragment target", "GET /#bad HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
 	{"name with HTAB before colon", "GET / HTTP/1.1\r\nHost: example.com\r\nFoo\t: bar\r\n\r\n", 400},
 	{"name with SP inside", "GET / HTTP/1.1\r\nHost: example.com\r\nFo o: bar\r\n\r\n", 400},
