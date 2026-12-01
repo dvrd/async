@@ -1786,6 +1786,47 @@ hpack_discard_mode_copy_is_bounded :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.error, .Limit_Exceeded)
 }
 
+// A literal that outgrows the section after its name and value were copied is
+// applied again in discard mode: what the first try charged is given back, so
+// the representation costs its copies once and a copy budget that covers them
+// once lets the entry reach the table.
+@(test)
+hpack_discard_retry_charges_once :: proc(t: ^testing.T) {
+	limits := DEFAULT_LIMITS
+	// Name 10 + value 34 + 32 overhead outgrows 64 decoded field octets but
+	// fits an 80-octet table, which a string of the whole 64-octet scratch
+	// would not: the block is decoded again in discard mode.
+	limits.decoded_field_bytes = 64
+	limits.table_bytes = 80
+	// Two copies of the 44 octets (into the scratch, then into the table).
+	limits.copied_bytes = 88
+	d: Decoder
+	s: Field_Section
+	testing.expect_value(t, decoder_init(&d, limits, 80, rt.heap_allocator()), nil)
+	defer decoder_destroy(&d)
+	testing.expect_value(t, section_init(&s, limits, rt.heap_allocator()), nil)
+	defer section_destroy(&s)
+
+	block := make([dynamic]u8, 0, 47, rt.heap_allocator())
+	defer delete(block)
+	append(&block, 0x40, 0x0a)
+	append(&block, ..transmute([]u8)string("x-abcdefgh"))
+	append(&block, 0x22)
+	for _ in 0 ..< 34 {
+		append(&block, 'v')
+	}
+	first := block_test_decode(&d, &s, block[:])
+	testing.expect_value(t, first.status, Block_Status.Ready)
+	testing.expect(t, first.oversized, "the fields were dropped")
+	testing.expect_value(t, d._copied, u64(88))
+	testing.expect_value(t, d._table._count, 1)
+	testing.expect_value(t, section_reset(&s), nil)
+
+	// The compression context survived: the next block names the entry.
+	second := block_test_decode(&d, &s, []u8{0x82})
+	testing.expect_value(t, second.status, Block_Status.Ready)
+}
+
 // Fixed seed, bounded rounds: valid blocks from the encoder, then flipped,
 // inserted and truncated copies, and raw noise, decoded against small limits.
 // The decoder must return an error or a section within its limits, and never

@@ -672,6 +672,9 @@ decoder_destroy :: proc(d: ^Decoder) {
 // fit the table keeps Limit_Exceeded, as does a block larger than the wire
 // buffer (decoder_feed).
 decoder_token :: proc(d: ^Decoder) -> Error {
+	// An oversized try may have charged its name and value before it found
+	// the section too small; the discard retry charges them again.
+	copied := d._copied
 	oversized, error := decoder_token_apply(d)
 
 	if !oversized {
@@ -685,6 +688,7 @@ decoder_token :: proc(d: ^Decoder) -> Error {
 	}
 
 	d._discard = true
+	d._copied = copied
 	section_clear(s)
 	oversized, error = decoder_token_apply(d)
 
