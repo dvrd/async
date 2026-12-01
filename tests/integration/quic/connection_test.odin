@@ -2301,3 +2301,35 @@ conn_post_handshake_crypto_past_the_cap_is_crypto_buffer_exceeded :: proc(t: ^te
 	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
 	testing.expect_value(t, p.server.fail_code, u64(0xd))
 }
+
+// reset_stream_with_error refuses what RESET_STREAM cannot carry: an error
+// code past 2^62-1 (RFC 9000 section 16) and a stream this endpoint only
+// receives on, whose RESET_STREAM the peer would close the connection over
+// (section 19.4). Neither sends anything.
+@(test)
+conn_reset_refuses_bad_codes_and_receive_only_streams :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	n, e := quic.write(p.client, 0, []u8{1, 2}, false)
+	testing.expect(t, n == 2 && e == .None)
+	testing.expect_value(t, quic.reset_stream_with_error(p.client, 0, u64(1) << 62), quic.Connection_Error.Invalid)
+	// The server's unidirectional stream 3 is receive-only at the client.
+	n, e = quic.write(p.server, 3, []u8{'u'}, false)
+	testing.expect(t, n == 1 && e == .None)
+	settle(t, p)
+	got: [4]u8
+	rn, _, re := quic.read(p.client, 3, got[:])
+	testing.expect(t, rn == 1 && re == .None)
+	testing.expect_value(t, quic.reset_stream_with_error(p.client, 3, 5), quic.Connection_Error.Protocol)
+	settle(t, p)
+	testing.expect(t, p.server.phase != .Failed, p.server.reason)
+	testing.expect(t, p.client.phase != .Failed, p.client.reason)
+	_, reset := quic.receive_reset_error(p.server, 3)
+	testing.expect(t, !reset)
+	// Stream 0 was not reset by the refused call: its bytes arrive.
+	rn, _, re = quic.read(p.server, 0, got[:])
+	testing.expect(t, rn == 2 && re == .None)
+	_, reset = quic.receive_reset_error(p.server, 0)
+	testing.expect(t, !reset)
+}

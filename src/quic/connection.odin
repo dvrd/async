@@ -560,6 +560,11 @@ reset_stream_with_error :: proc(c: ^Connection, id, code: u64) -> Connection_Err
 	if stream_closed(c, id) {
 		return .None
 	}
+	// A unidirectional stream of the peer has no sending part here; the peer
+	// would close the connection over its RESET_STREAM (RFC 9000 section 19.4).
+	if id % 2 != u64(c.role) && id & 2 != 0 {
+		return .Protocol
+	}
 	buf, err := open_local(c, id)
 	if err != .None {
 		return err
