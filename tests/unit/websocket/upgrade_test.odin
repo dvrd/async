@@ -290,6 +290,9 @@ extended_connect_validate_checks_the_pseudo_headers :: proc(t: ^testing.T) {
 	testing.expect_value(t, request.origin, "https://example.com")
 	testing.expect_value(t, len(request.subprotocols), 1)
 
+	// The protocol token matches without regard to case (RFC 9110 section 7.8).
+	_, error = extended_connect_validate("CONNECT", "WEBSOCKET", "example.com", "/chat", headers[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.None)
 	_, error = extended_connect_validate("CONNECT", "webtransport", "example.com", "/chat", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Protocol)
 	_, error = extended_connect_validate("CONNECT", "", "example.com", "/chat", headers[:], offered[:])

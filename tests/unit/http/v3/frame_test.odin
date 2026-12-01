@@ -386,6 +386,18 @@ extended_connect_settings_and_explicit_directional_codec :: proc(t: ^testing.T) 
 	fields[0].value = "CONNECT"
 	testing.expect_value(t, test_error(section_check(fields[:], .Request, true)), nil)
 
+	// :protocol is a token matched without regard to case (RFC 9220 section
+	// 3, RFC 8441 section 4): WEBSOCKET passes, a value with a space does
+	// not. A CONNECT with :scheme and :path but no :protocol is malformed.
+	fields[1].value = "WEBSOCKET"
+	testing.expect_value(t, test_error(section_check(fields[:], .Request, true)), nil)
+	fields[1].value = "websocket mqtt"
+	testing.expect_value(t, test_error(section_check(fields[:], .Request, true)), Error_Code.H3_Message_Error)
+	fields[1].value = "websocket"
+	unnamed := [4]Field{fields[0], fields[2], fields[3], fields[4]}
+	error, scope := section_check(unnamed[:], .Request, true)
+	testing.expect(t, error == Error_Code.H3_Message_Error && scope == .Stream, "a CONNECT with :scheme and :path needs :protocol")
+
 	for value in 0 ..< 3 {
 		settings := [1]Setting{{SETTING_ENABLE_CONNECT_PROTOCOL, u64(value)}}
 		_, e, _ := settings_apply(settings[:])

@@ -96,6 +96,17 @@ h2_headers_requests :: proc(t: ^testing.T) {
 		extended[0].value = method; _, error := headers_validate(extended[:], .Request, options)
 		testing.expectf(t, error == Error_Code.Protocol_Error, "%q", method)
 	}
+
+	// :protocol is a token (RFC 8441 section 4, an Upgrade token), matched
+	// without regard to case: WEBSOCKET passes, a value with a space does
+	// not. A CONNECT with :scheme and :path but no :protocol is malformed
+	// (RFC 9113 section 8.5).
+	extended[0].value = "CONNECT"
+	extended[4].value = "WEBSOCKET"
+	_, e = headers_validate(extended[:], .Request, options); testing.expect_value(t, e, nil)
+	extended[4].value = "websocket mqtt"
+	_, e = headers_validate(extended[:], .Request, options); testing.expect_value(t, e, Error_Code.Protocol_Error)
+	_, e = headers_validate(extended[:4], .Request, options); testing.expect_value(t, e, Error_Code.Protocol_Error)
 }
 
 @(test)
