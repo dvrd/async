@@ -6,6 +6,7 @@ import "core:net"
 import "core:testing"
 import "core:time"
 import "shared:async/quic"
+import "shared:async/tls"
 
 @(test)
 early_profile_filters_connection_values_and_rejects_reduced_limits :: proc(t: ^testing.T) {
@@ -485,4 +486,59 @@ h3_client_enforces_the_stream_limits_it_advertises :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, bidi, u64(CLIENT_BIDI_STREAMS))
 	testing.expect_value(t, uni, u64(CLIENT_UNI_STREAMS))
+}
+
+@(test)
+early_choose_offers_a_copy_the_cache_cannot_change :: proc(t: ^testing.T) {
+	cache: tls.Session_Cache
+	session: tls.Session
+	session.usable = true
+	session.is_quic = true
+	session.quic_port = 443
+	copy(session.alpn[:], "h3")
+	session.alpn_len = 2
+	copy(session.name[:], "example.test")
+	session.name_len = len("example.test")
+	session.ticket_len = 1
+	session.lifetime_sec = 3600
+	session.received = time.now()
+	testing.expect(t, tls.session_cache_put(&cache, &session))
+
+	c: Client
+	c.session_cache = &cache
+	c.name = "example.test"
+	c.peer = {net.IP4_Loopback, 443}
+	testing.expect(t, client_early_choose(&c))
+	testing.expect(t, c.have_session)
+
+	// Another connection replacing or clearing the slot leaves this offer alone.
+	tls.session_cache_clear(&cache)
+	testing.expect(t, client_offered_session(&c) != nil)
+	testing.expect_value(t, c.offered_session.ticket_len, 1)
+	testing.expect_value(t, string(c.offered_session.name[:c.offered_session.name_len]), "example.test")
+}
+
+@(test)
+early_choose_clears_a_session_out_of_scope :: proc(t: ^testing.T) {
+	cache: tls.Session_Cache
+	session: tls.Session
+	session.usable = true
+	session.is_quic = true
+	session.quic_port = 8443
+	copy(session.alpn[:], "h3")
+	session.alpn_len = 2
+	copy(session.name[:], "example.test")
+	session.name_len = len("example.test")
+	session.ticket_len = 1
+	session.lifetime_sec = 3600
+	session.received = time.now()
+	testing.expect(t, tls.session_cache_put(&cache, &session))
+
+	c: Client
+	c.session_cache = &cache
+	c.name = "example.test"
+	c.peer = {net.IP4_Loopback, 443}
+	testing.expect(t, client_early_choose(&c))
+	testing.expect(t, !c.have_session)
+	testing.expect_value(t, c.offered_session.ticket_len, 0)
 }

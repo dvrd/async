@@ -1992,14 +1992,19 @@ client_early_choose :: proc(c: ^Client) -> bool {
 		return true
 	}
 
-	session := tls.session_cache_lookup(c.session_cache, c.name, time.now())
+	// A copy taken under the cache's lock: another connection may replace or
+	// clear the slot while this one still offers the session.
+	if !tls.session_cache_get(c.session_cache, c.name, time.now(), &c.offered_session) {
+		return true
+	}
+	session := &c.offered_session
 	scope := client_session_scope(c)
 
-	if session == nil || !tls.quic_session_scope_matches(session, scope, time.now()) {
+	if !tls.quic_session_scope_matches(session, scope, time.now()) {
+		tls.session_clear(session)
 		return true
 	}
 
-	c.offered_session = session^
 	c.have_session = true
 	c.early_offered =
 		c.request.early_data &&
