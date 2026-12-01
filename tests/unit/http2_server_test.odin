@@ -244,6 +244,38 @@ h2_server_shutdown_keeps_the_first_deadline :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._drain, first)
 }
 
+// Two first calls of h2_server_shutdown at once: one call's deadline stands
+// whole, never the instant of one with the epoch of the other.
+@(test)
+h2_server_shutdown_first_deadline_stands_whole :: proc(t: ^testing.T) {
+	Race :: struct {
+		s:     H2_Server,
+		ready: sync.Barrier,
+	}
+	race := new(Race)
+	defer free(race)
+	mixed := 0
+	for _ in 0 ..< 2000 {
+		race.s = {}
+		race.s._self = &race.s
+		sync.barrier_init(&race.ready, 2)
+		other := thread.create_and_start_with_poly_data(race, proc(race: ^Race) {
+			sync.barrier_wait(&race.ready)
+			h2_server_shutdown(&race.s, {at = 2, epoch = 2})
+		})
+		sync.barrier_wait(&race.ready)
+		h2_server_shutdown(&race.s, {at = 1, epoch = 1})
+		thread.join(other)
+		thread.destroy(other)
+		at := sync.atomic_load(&race.s._shutdown_at)
+		epoch := sync.atomic_load(&race.s._shutdown_epoch)
+		if !sync.atomic_load(&race.s._shutdown) || u64(at) != epoch {
+			mixed += 1
+		}
+	}
+	testing.expect_value(t, mixed, 0)
+}
+
 // --- the driver's role options, for the client (plan 022) ---
 
 // A zero idle timeout means the connection never counts as idle.

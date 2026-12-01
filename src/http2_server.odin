@@ -204,8 +204,9 @@ H2_Server :: struct {
 	// streams sending than body_chunks, those later streams would otherwise
 	// wait out response_timeout without a first DATA frame.
 	_output_cursor: int,
-	// h2_server_shutdown, from any thread: the first call's deadline, then
-	// the flag.
+	// h2_server_shutdown, from any thread: the call that claims _stopping
+	// stores the deadline, then raises the flag.
+	_stopping:       bool,
 	_shutdown_at:    i64,
 	_shutdown_epoch: u64,
 	_shutdown:       bool,
@@ -520,7 +521,7 @@ h2_server_shutdown :: proc(s: ^H2_Server, deadline: Deadline) {
 	if s._self != s {
 		return
 	}
-	if !intrinsics.atomic_load_explicit(&s._shutdown, .Acquire) {
+	if _, claimed := intrinsics.atomic_compare_exchange_strong(&s._stopping, false, true); claimed {
 		intrinsics.atomic_store_explicit(&s._shutdown_at, deadline.at, .Relaxed)
 		intrinsics.atomic_store_explicit(&s._shutdown_epoch, deadline.epoch, .Relaxed)
 		intrinsics.atomic_store_explicit(&s._shutdown, true, .Release)
