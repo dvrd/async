@@ -147,14 +147,18 @@ accepts_destination_id :: proc(c: ^Connection, id: []u8) -> bool {
 	return false
 }
 
-// Token ownership query is also used by the independent stateless-reset layer.
+// The stateless reset tokens a reset may carry: those of the peer connection
+// IDs in use as a destination, on the active path or on a path being probed.
+// RFC 9000 section 10.3.1 forbids checking the token of an ID not yet used or
+// already retired. An ID is in use from the moment it is bound to a path until
+// it is retired, which clears its entry.
 peer_reset_tokens :: proc(c: ^Connection, dst: [][16]u8) -> int {
 	if c == nil {
 		return 0
 	}
 	n := 0
 	for &entry in c.migration.peer {
-		if entry.used && entry.has_token {
+		if entry.used && entry.bound && entry.has_token {
 			if n == len(dst) {
 				break
 			}

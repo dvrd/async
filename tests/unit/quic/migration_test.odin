@@ -382,3 +382,84 @@ path_candidate_budget_expiry_and_active_path_survive_exhaustion :: proc(t: ^test
 	testing.expect(t, candidate_slot(&c) > 0)
 	testing.expect_value(t, active_endpoint(&c).port, 1234)
 }
+
+@(private)
+reset_token_cid_fixture :: proc(c: ^Connection) {
+	c.initialized = true
+	c.phase = .Established
+	c.role = .Client
+	c.seen_done = true
+	c.local_cid_len = 8
+	c.peer_cid_len = 8
+	copy(c.local_cid[:], []u8{1, 2, 3, 4, 5, 6, 7, 8})
+	copy(c.peer_cid[:], []u8{8, 7, 6, 5, 4, 3, 2, 1})
+	handshake_token := [16]u8 {
+		0 = 0xa0,
+	}
+	assert(migration_enable(c, {net.IP4_Loopback, 1234}, 4, false, nil, handshake_token[:]) == .None)
+	p := Parsed {
+		new_id_n = 2,
+	}
+	p.new_ids[0] = CID_Frame {
+		sequence = 1,
+		id = []u8{9, 9, 9, 9, 9, 9, 9, 1},
+		token = {0 = 0xa1},
+	}
+	p.new_ids[1] = CID_Frame {
+		sequence = 2,
+		id = []u8{9, 9, 9, 9, 9, 9, 9, 2},
+		token = {0 = 0xa2},
+	}
+	assert(apply_ids(c, p, c.local_cid[:8]) == .None)
+}
+
+@(private)
+reset_token_firsts :: proc(c: ^Connection) -> (firsts: [CID_SLOTS]u8, n: int) {
+	tokens: [CID_SLOTS][16]u8
+	n = peer_reset_tokens(c, tokens[:])
+	for i in 0 ..< n {
+		firsts[i] = tokens[i][0]
+	}
+	return
+}
+
+@(private)
+reset_token_listed :: proc(firsts: [CID_SLOTS]u8, n: int, first: u8) -> bool {
+	for i in 0 ..< n {
+		if firsts[i] == first {
+			return true
+		}
+	}
+	return false
+}
+
+// RFC 9000 section 10.3.1: only the tokens of IDs in use are checked.
+@(test)
+reset_tokens_cover_only_peer_ids_in_use :: proc(t: ^testing.T) {
+	c: Connection
+	reset_token_cid_fixture(&c)
+	firsts, n := reset_token_firsts(&c)
+	testing.expect_value(t, n, 1)
+	testing.expect(t, reset_token_listed(firsts, n, 0xa0), "the active ID's token is checked")
+	testing.expect(t, !reset_token_listed(firsts, n, 0xa1), "an unused ID's token is checked")
+	testing.expect(t, !reset_token_listed(firsts, n, 0xa2), "an unused ID's token is checked")
+
+	testing.expect_value(t, rotate_peer_id(&c), .None)
+	firsts, n = reset_token_firsts(&c)
+	testing.expect_value(t, n, 1)
+	testing.expect(t, !reset_token_listed(firsts, n, 0xa0), "a retired ID's token is checked")
+	testing.expect(t, reset_token_listed(firsts, n, 0xa1), "the ID put to use is not checked")
+	testing.expect(t, !reset_token_listed(firsts, n, 0xa2), "an unused ID's token is checked")
+}
+
+@(test)
+reset_tokens_cover_the_id_of_a_probed_path :: proc(t: ^testing.T) {
+	c: Connection
+	reset_token_cid_fixture(&c)
+	testing.expect_value(t, migrate(&c, 10, {net.IP4_Loopback, 5678}), .None)
+	firsts, n := reset_token_firsts(&c)
+	testing.expect_value(t, n, 2)
+	testing.expect(t, reset_token_listed(firsts, n, 0xa0), "the active ID's token is not checked")
+	testing.expect(t, reset_token_listed(firsts, n, 0xa1), "the probed path's ID is not checked")
+	testing.expect(t, !reset_token_listed(firsts, n, 0xa2), "an unused ID's token is checked")
+}
