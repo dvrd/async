@@ -155,19 +155,25 @@ e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/300/200/a"}, budget = 3 * time.Second, result = result)
 		testing.expectf(t, result.error == .None && result.status == 200 && result.body_len == 300, "after %s %d x %d: %v %q status %d body %d", what, count, size, result.error, e2e_reason(result), result.status, result.body_len)
 		testing.expectf(t, result.handshakes == 1, "after %s %d x %d: the lane was replaced (handshakes %d)", what, count, size, result.handshakes)
-		testing.expectf(t, result.header_count == 5, "after %s %d x %d: %d headers reported, want 5", what, count, size, result.header_count)
+		// Five of the handler's and the date every final response carries.
+		testing.expectf(t, result.header_count == 6, "after %s %d x %d: %d headers reported, want 6", what, count, size, result.header_count)
 	}
 
-	// Field count: 63 fields beside :status is the most the server sends.
+	// Field count: 63 fields of the handler's beside :status is the most the
+	// server sends; it adds date to them (RFC 9110 section 6.6.1) while the
+	// section stays within 64 fields, so 63 go out without it.
 	for count in ([?]int{1, 62, 63, 64}) {
 		e2e_exchange(f, pool, {method = "GET", target = fmt.bprintf(target_buf[:], "/hdr/%d/4", count)}, budget = 3 * time.Second, result = result)
 
 		if count <= 63 {
-			testing.expectf(t, result.error == .None && result.status == 200 && result.header_count == count, "%d response fields: %v %q status %d count %d", count, result.error, e2e_reason(result), result.status, result.header_count)
+			testing.expectf(t, result.error == .None && result.status == 200 && result.header_count == min(count + 1, 63), "%d response fields: %v %q status %d count %d", count, result.error, e2e_reason(result), result.status, result.header_count)
 
 			for index in 0 ..< result.header_count {
 				field, _ := client_result_header(result, index)
 
+				if field.name == "date" {
+					continue
+				}
 				if !testing.expectf(t, field.name == "x-f" && field.value == "eeee", "%d response fields: field %d is %q=%q", count, index, field.name, field.value) {
 					break
 				}
@@ -212,7 +218,7 @@ e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
 		fits := count * 1003 <= 6900
 
 		if fits {
-			testing.expectf(t, result.error == .None && result.header_count == count, "%d x 1000 response octets: %v %q count %d", count, result.error, e2e_reason(result), result.header_count)
+			testing.expectf(t, result.error == .None && result.header_count == count + 1, "%d x 1000 response octets: %v %q count %d", count, result.error, e2e_reason(result), result.header_count)
 		} else {
 			testing.expectf(t, result.error == .Peer_Reset, "%d x 1000 response octets: %v %q", count, result.error, e2e_reason(result))
 		}

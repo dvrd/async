@@ -4,6 +4,7 @@ import "core:strings"
 import "core:mem"
 import "core:net"
 import "core:strconv"
+import "core:time"
 
 MAX_HEADER_SIZE :: 16384
 MAX_HEADERS :: 128
@@ -762,4 +763,45 @@ hex_digit :: proc(c: u8) -> int {
 	}
 
 	return -1
+}
+
+// The length of an IMF-fixdate, "Sun, 06 Nov 1994 08:49:37 GMT".
+DATE_LENGTH :: 29
+
+// Writes t as an IMF-fixdate (RFC 9110 section 5.6.7), the form of the Date
+// field an origin server with a clock MUST send in every non-1xx response
+// (section 6.6.1), into dst and returns it. dst holds at least DATE_LENGTH
+// bytes, else the result is empty. A year past 9999 keeps its last four
+// digits.
+date_format :: proc(dst: []u8, t: time.Time) -> string {
+	if len(dst) < DATE_LENGTH {
+		return ""
+	}
+	DAYS :: [7]string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
+	MONTHS :: [12]string{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+	year, month, day := time.date(t)
+	hour, minute, second := time.clock(t)
+	days, months := DAYS, MONTHS
+	two :: proc(dst: []u8, value: int) {
+		dst[0] = u8('0' + value / 10 % 10)
+		dst[1] = u8('0' + value % 10)
+	}
+	copy(dst[0:3], days[int(time.weekday(t))])
+	copy(dst[3:5], ", ")
+	two(dst[5:7], day)
+	dst[7] = ' '
+	copy(dst[8:11], months[int(month) - 1])
+	dst[11] = ' '
+	year = abs(year) % 10000
+	two(dst[12:14], year / 100)
+	two(dst[14:16], year)
+	dst[16] = ' '
+	two(dst[17:19], hour)
+	dst[19] = ':'
+	two(dst[20:22], minute)
+	dst[22] = ':'
+	two(dst[23:25], second)
+	copy(dst[25:29], " GMT")
+
+	return string(dst[:DATE_LENGTH])
 }

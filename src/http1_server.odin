@@ -630,11 +630,13 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 	failure: http.Error
 
 	interim := h1_continue_rest(c)
+	date_buffer: [http.DATE_LENGTH]u8
+	date := http.date_format(date_buffer[:], time.now())
 	if unframed {
 		// No chunked framing for HTTP/1.0: the close ends the body.
-		n, failure = v1.response_head_encode_profile(c._out[len(interim):], head, .Close, method)
+		n, failure = v1.response_head_encode_profile(c._out[len(interim):], head, .Close, method, date = date)
 	} else {
-		n, failure = v1.response_stream_head_encode(c._out[len(interim):], head, profile, method)
+		n, failure = v1.response_stream_head_encode(c._out[len(interim):], head, profile, method, date = date)
 	}
 	if failure != nil {
 		// The handler's head: its answer, not the connection's end.
@@ -1459,7 +1461,9 @@ h1_answer :: proc(c: ^H1_Server, status: http.HTTP_Status, error: Error, failure
 		return
 	}
 	interim := h1_continue_rest(c)
-	n, error := v1.response_head_encode_profile(c._out[len(interim):], {status = int(status), content_length = 0}, .Close)
+	date_buffer: [http.DATE_LENGTH]u8
+	date := http.date_format(date_buffer[:], time.now())
+	n, error := v1.response_head_encode_profile(c._out[len(interim):], {status = int(status), content_length = 0}, .Close, date = date)
 	if error != nil {
 		n = 0
 	}

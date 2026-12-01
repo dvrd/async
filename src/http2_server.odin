@@ -898,7 +898,7 @@ h2_tunnel_accept :: proc(s: ^H2_Server, id: H2_Stream_Id, status: int, headers: 
 		return .Wrong_Phase
 	}
 	d := &s._driver
-	fields, ok := h2_response_fields(d.fields, d.names, status, headers, -1, false)
+	fields, ok := h2_response_fields(d.fields, d.names, status, headers, -1, false, date = true)
 	if !ok {
 		// More headers than the field scratch holds.
 		return .Capacity
@@ -1358,7 +1358,7 @@ h2_driver_init :: proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_D
 	allocation: mem.Allocator_Error
 	d.ingress, allocation = make([]u8, config.ingress_bytes, allocator)
 	failed = failed || allocation != nil
-	d.fields, allocation = make([]hpack.Field, config.limits.header_fields + 2, allocator)
+	d.fields, allocation = make([]hpack.Field, config.limits.header_fields + 3, allocator)
 	failed = failed || allocation != nil
 	d.names, allocation = make([]u8, max(config.limits.header_list_bytes, 256), allocator)
 	failed = failed || allocation != nil
@@ -3453,7 +3453,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 	if st.oversized {
 		// 413 with END_STREAM in place of the handler's answer; the branch
 		// above then resets with NO_ERROR while the client still sends.
-		fields, built := h2_response_fields(d.fields, d.names, 413, nil, 0, true, st.request.method)
+		fields, built := h2_response_fields(d.fields, d.names, 413, nil, 0, true, st.request.method, true)
 		sent: http2.Error = .Invalid_State
 		if built {
 			sent = http2.connection_send_headers(&d.engine, st.handle, fields, true)
@@ -3493,7 +3493,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		if !have {
 			return false
 		}
-		fields, built := h2_response_fields(d.fields, d.names, head.status, head.headers, head.content_length, true, method)
+		fields, built := h2_response_fields(d.fields, d.names, head.status, head.headers, head.content_length, true, method, true)
 		if !built {
 			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
 			h2_server_close(s, st, true)
@@ -3617,8 +3617,10 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 // without the fields HTTP/2 forbids or content-length, each value without the
 // SP and HTAB at either end (http.header_value_trim: a padded value would be
 // malformed, RFC 9113 section 8.2.1), then content-length from the head when
-// with_length and the response may carry one (also for HEAD). False when the
-// section does not fit.
+// with_length and the response may carry one (also for HEAD), then, with
+// date, the current time as date when status is final and the headers have
+// no date field (RFC 9110 section 6.6.1). False when the section does not
+// fit.
 @(private)
 h2_response_fields :: proc(
 	fields: []hpack.Field,
@@ -3628,10 +3630,12 @@ h2_response_fields :: proc(
 	content_length: i64,
 	with_length: bool,
 	method := "",
+	date := false,
 ) -> (
 	[]hpack.Field,
 	bool,
 ) {
+	dated := false
 	count, used := 0, 0
 	if status != 0 {
 		if status < 100 || status > 999 || len(names) < 3 {
@@ -3645,7 +3649,8 @@ h2_response_fields :: proc(
 		count = 1
 	}
 	for header in headers {
-		if count >= len(fields) - 1 || len(header.name) > len(names) - used {
+		// Room stays for content-length and date.
+		if count >= len(fields) - 2 || len(header.name) > len(names) - used {
 			return nil, false
 		}
 		start := used
@@ -3658,6 +3663,7 @@ h2_response_fields :: proc(
 			used = start
 			continue
 		}
+		dated = dated || lower == "date"
 		fields[count] = {lower, http.header_value_trim(header.value), false}
 		count += 1
 	}
@@ -3673,6 +3679,15 @@ h2_response_fields :: proc(
 		text := strconv.write_int(names[used:], content_length, 10)
 		used += len(text)
 		fields[count] = {"content-length", text, false}
+		count += 1
+	}
+	if date && status >= 200 && !dated {
+		if count >= len(fields) || len(names) - used < http.DATE_LENGTH {
+			return nil, false
+		}
+		text := http.date_format(names[used:], time.now())
+		used += len(text)
+		fields[count] = {"date", text, false}
 		count += 1
 	}
 

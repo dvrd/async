@@ -6,6 +6,7 @@ import "shared:async/tls"
 import "core:time"
 import "core:fmt"
 import "core:crypto/x509"
+import "shared:async/http"
 
 // Request fields remain stable until on_request_release. Callbacks run only on
 // the caller of live_step/listener_step; user_data belongs to the application.
@@ -1132,19 +1133,34 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	status: [3]u8
 	fields[0] = {":status", fmt.bprintf(status[:], "%d", slot.response.status), false}
 	copy(fields[1:], slot.response.headers)
+	count := len(slot.response.headers) + 1
+	// An origin server with a clock MUST send Date in a final response (RFC
+	// 9110 section 6.6.1), unless the handler gave one. A handler that fills
+	// the 64-field section (63 fields beside :status) leaves no room for it:
+	// the section stays within the 64 fields this server and the library's
+	// client bound it to.
+	date_buffer: [http.DATE_LENGTH]u8
+	dated := count == len(fields)
+	for field in slot.response.headers {
+		dated = dated || http.ascii_equal_fold(field.name, "date")
+	}
+	if !dated {
+		fields[count] = {"date", http.date_format(date_buffer[:], time.now()), false}
+		count += 1
+	}
 	block: [7000]u8
 
-	if e, _ := section_check(fields[:len(slot.response.headers) + 1], .Response); e != nil {
+	if e, _ := section_check(fields[:count], .Response); e != nil {
 		return live_stream_error(s, slot, .H3_Internal_Error)
 	}
 
-	if e := qpack_prepare_fields(&s.qpack, &s.enc, &s.encoder, fields[:len(slot.response.headers) + 1]);
+	if e := qpack_prepare_fields(&s.qpack, &s.enc, &s.encoder, fields[:count]);
 	   e != nil {
 		die_h3(s, "response compression", e, .None)
 		return false
 	}
 
-	bn, e, e_scope := headers_encode(&s.enc, slot.id, block[:], fields[:len(slot.response.headers) + 1], .Response)
+	bn, e, e_scope := headers_encode(&s.enc, slot.id, block[:], fields[:count], .Response)
 
 	// block_encode sizes the section before it writes or records a reference,
 	// so a section too large for the block leaves the encoder untouched.

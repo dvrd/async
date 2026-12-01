@@ -638,3 +638,30 @@ server_profile_trims_padded_field_values :: proc(t: ^testing.T) {
 	testing.expect_value(t, response_field_fault({"Upgrade", " \t "}, .Upgrade, -1), Response_Field_Fault.Upgrade_Empty)
 	testing.expect_value(t, response_field_fault({"X", " \r "}, .Close, -1), Response_Field_Fault.Invalid_Value)
 }
+
+// date goes out as the Date field right after the status line of a final
+// response (RFC 9110 section 6.6.1); a 101 carries none, a handler's own Date
+// field replaces it, and a value that is no field value is refused.
+@(test)
+response_encoders_write_the_date_field :: proc(t: ^testing.T) {
+	DATE :: "Sun, 06 Nov 1994 08:49:37 GMT"
+	dst: [256]u8
+	n, e := response_head_encode_profile(dst[:], {status = 200, content_length = 2}, .Keep_Alive, date = DATE)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 200 OK\r\nDate: " + DATE + "\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n")
+	n, e = response_stream_head_encode(dst[:], {status = 404, content_length = -1}, .Close, date = DATE)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 404 Not Found\r\nDate: " + DATE + "\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+	n, e = response_head_encode_profile(dst[:], {status = 101, content_length = -1, headers = {{"Upgrade", "x"}}}, .Upgrade, date = DATE)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n")
+	n, e = response_head_encode_profile(dst[:], {status = 200, content_length = 0, headers = {{"date", "Mon, 07 Nov 1994 08:49:37 GMT"}}}, .Close, date = DATE)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 200 OK\r\ndate: Mon, 07 Nov 1994 08:49:37 GMT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	_, e = response_head_encode_profile(dst[:], {status = 200, content_length = 0}, .Close, date = "a\r\nb")
+	testing.expect_value(t, e, http.Error(.Invalid_Header))
+	// The date counts toward max_bytes.
+	plain, _ := response_head_encode_profile(dst[:], {status = 200, content_length = 0}, .Close)
+	_, e = response_head_encode_profile(dst[:], {status = 200, content_length = 0}, .Close, max_bytes = plain, date = DATE)
+	testing.expect_value(t, e, http.Error(.Header_Oversized))
+}

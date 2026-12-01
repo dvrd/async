@@ -126,27 +126,33 @@ Response_Profile :: enum {
 // Bounded server head encoding. Custom fields precede generated framing fields,
 // each value written without the SP and HTAB at either end (http.header_value_trim). Keep_Alive requires known length; 101 Upgrade needs a nonempty Upgrade field and may omit length; no profile permits caller-managed framing.
 // Validation and alias checks finish before any destination write. Body-forbidden statuses omit Content-Length; HEAD keeps representation length. response_head_encode keeps its close-profile ordering.
+// date, when not empty, is written as the Date field right after the status
+// line of a non-1xx response that has no Date field of its own: a server
+// passes http.date_format of the current time (RFC 9110 section 6.6.1).
 response_head_encode_profile :: proc(
 	dst: []u8,
 	head: http.Response_Head,
 	profile: Response_Profile,
 	method: http.Method = .GET,
 	max_bytes: int = http.MAX_HEADER_SIZE,
+	date := "",
 ) -> (
 	int,
 	http.Error,
 ) {
-	return response_profile_encode(dst, head, profile, method, max_bytes, false)
+	return response_profile_encode(dst, head, profile, method, max_bytes, false, date)
 }
 
 // Explicit streaming profile. Unknown-length content uses chunked framing;
 // HEAD and body-forbidden statuses never emit chunked framing or body bytes.
+// date is as for response_head_encode_profile.
 response_stream_head_encode :: proc(
 	dst: []u8,
 	head: http.Response_Head,
 	profile: Response_Profile,
 	method: http.Method = .GET,
 	max_bytes: int = http.MAX_HEADER_SIZE,
+	date := "",
 ) -> (
 	int,
 	http.Error,
@@ -154,7 +160,7 @@ response_stream_head_encode :: proc(
 	if head.status < 200 || profile == .Upgrade {
 		return 0, .Invalid_Config
 	}
-	return response_profile_encode(dst, head, profile, method, max_bytes, true)
+	return response_profile_encode(dst, head, profile, method, max_bytes, true, date)
 }
 
 // Why the profile encoders refuse one caller field. The encoders report only
@@ -277,6 +283,7 @@ response_profile_encode :: proc(
 	method: http.Method,
 	max_bytes: int,
 	streaming: bool,
+	date := "",
 ) -> (
 	written: int,
 	error: http.Error,
@@ -361,7 +368,19 @@ response_profile_encode :: proc(
 	if emit_length {
 		length = strconv.write_int(length_buffer[:], head.content_length, 10)
 	}
+	emit_date := date != "" && head.status >= 200
+	if emit_date {
+		if !http.header_value_valid(date) || http.header_value_trim(date) != date {
+			return 0, .Invalid_Header
+		}
+		for field in head.headers {
+			emit_date = emit_date && !http.ascii_equal_fold(field.name, "Date")
+		}
+	}
 	required := len("HTTP/1.1 ") + len(status) + len(extra_space) + 2 + len("Connection: ") + len(connection) + 4
+	if emit_date {
+		required += len("Date: ") + len(date) + 2
+	}
 	if emit_length {
 		required += len("Content-Length: ") + len(length) + 2
 	}
@@ -422,8 +441,16 @@ response_profile_encode :: proc(
 			return 0, .Overlapping_Buffers
 		}
 	}
+	if emit_date && bytes.alias(dst[:required], transmute([]u8)date) {
+		return 0, .Overlapping_Buffers
+	}
 	for part in ([?]string{"HTTP/1.1 ", status, extra_space, "\r\n"}) {
 		written += copy(dst[written:], part)
+	}
+	if emit_date {
+		for part in ([?]string{"Date: ", date, "\r\n"}) {
+			written += copy(dst[written:], part)
+		}
 	}
 	for field in head.headers {
 		if !stated && http.ascii_equal_fold(field.name, "Content-Length") {

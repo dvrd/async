@@ -2,6 +2,7 @@ package http
 
 import "core:testing"
 import rt "base:runtime"
+import "core:time"
 
 @(test)
 conditional_entity_tag_grammar_and_weak_comparison :: proc(t: ^testing.T) {
@@ -274,4 +275,26 @@ header_value_trim_drops_sp_and_htab_at_either_end :: proc(t: ^testing.T) {
 			testing.expect(t, offset >= 0 && offset + len(trimmed) <= len(item.value))
 		}
 	}
+}
+
+// IMF-fixdate (RFC 9110 section 5.6.7): the example of the RFC, a leap day,
+// the epoch and a date past 2038.
+@(test)
+date_format_writes_imf_fixdate :: proc(t: ^testing.T) {
+	Case :: struct {
+		seconds: i64,
+		text:    string,
+	}
+	for sample in ([]Case {
+			{784111777, "Sun, 06 Nov 1994 08:49:37 GMT"},
+			{0, "Thu, 01 Jan 1970 00:00:00 GMT"},
+			{951782400, "Tue, 29 Feb 2000 00:00:00 GMT"},
+			{4102444799, "Thu, 31 Dec 2099 23:59:59 GMT"},
+		}) {
+		buffer: [DATE_LENGTH]u8
+		got := date_format(buffer[:], time.unix(sample.seconds, 0))
+		testing.expect_value(t, got, sample.text)
+	}
+	short: [DATE_LENGTH - 1]u8
+	testing.expect_value(t, date_format(short[:], time.unix(0, 0)), "")
 }

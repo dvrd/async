@@ -750,7 +750,34 @@ h1_raw_round :: proc(t: ^testing.T, port: int, request: string, location := #cal
 		total += n
 	}
 
-	return string(buffer[:total])
+	return string(buffer[:h1_strip_dates(buffer, total)])
+}
+
+// Removes from buffer[:n], in place, the "Date: <IMF-fixdate>\r\n" line that
+// follows each status line (every final response carries one, RFC 9110
+// section 6.6.1), so a test can compare the rest byte for byte; a Date line
+// of another shape stays and fails the comparison. Returns the new length.
+h1_strip_dates :: proc(buffer: []u8, n: int) -> int {
+	DATE_LINE :: len("Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n")
+	n := n
+	for at := 0; at + 9 <= n; at += 1 {
+		if string(buffer[at:at + 9]) != "HTTP/1.1 " {
+			continue
+		}
+		line := strings.index(string(buffer[at:n]), "\r\n")
+		if line < 0 {
+			break
+		}
+		start := at + line + 2
+		if n - start >= DATE_LINE &&
+		   string(buffer[start:start + 6]) == "Date: " &&
+		   string(buffer[start + DATE_LINE - 6:start + DATE_LINE]) == " GMT\r\n" {
+			copy(buffer[start:], buffer[start + DATE_LINE:n])
+			n -= DATE_LINE
+		}
+	}
+
+	return n
 }
 
 // An h2c upgrade request (Upgrade: h2c with HTTP2-Settings) is served as plain

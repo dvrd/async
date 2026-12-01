@@ -347,10 +347,55 @@ send_all :: proc(client: net.TCP_Socket, text: string) {
 	assert(error == nil && sent == len(text))
 }
 
-// Reads exactly len(expected) bytes and compares them.
+// Every final response carries "Date: <IMF-fixdate>\r\n" right after its
+// status line (RFC 9110 section 6.6.1). The expected strings leave it out:
+// the helpers below read it and drop it, so a missing or misshapen Date line
+// fails the comparison instead.
+DATE_LINE :: len("Date: ") + http.DATE_LENGTH + len("\r\n")
+
+// The number of final (non-1xx) status lines in expected.
+@(private = "file")
+final_heads :: proc(expected: string) -> int {
+	count := 0
+	for at := 0; at + 10 <= len(expected); at += 1 {
+		if expected[at:at + 9] == "HTTP/1.1 " && expected[at + 9] >= '2' && expected[at + 9] <= '5' {
+			count += 1
+		}
+	}
+
+	return count
+}
+
+// Removes from buffer[:n] each Date line that follows a final status line,
+// in place, and returns the new length.
+@(private = "file")
+strip_dates :: proc(buffer: []u8, n: int) -> int {
+	n := n
+	for at := 0; at + 9 <= n; at += 1 {
+		if string(buffer[at:at + 9]) != "HTTP/1.1 " {
+			continue
+		}
+		line := strings.index(string(buffer[at:n]), "\r\n")
+		if line < 0 {
+			break
+		}
+		start := at + line + 2
+		if n - start >= DATE_LINE &&
+		   string(buffer[start:start + 6]) == "Date: " &&
+		   string(buffer[start + DATE_LINE - 6:start + DATE_LINE]) == " GMT\r\n" {
+			copy(buffer[start:], buffer[start + DATE_LINE:n])
+			n -= DATE_LINE
+		}
+	}
+
+	return n
+}
+
+// Reads exactly len(expected) bytes, plus each final response's Date line,
+// and compares them without the Date lines.
 @(private = "file")
 expect_bytes :: proc(t: ^testing.T, client: net.TCP_Socket, expected: string, location := #caller_location) {
-	buffer := make([]u8, len(expected), runtime.heap_allocator())
+	buffer := make([]u8, len(expected) + DATE_LINE * final_heads(expected), runtime.heap_allocator())
 	defer delete(buffer, runtime.heap_allocator())
 	got := 0
 	for got < len(buffer) {
@@ -360,10 +405,12 @@ expect_bytes :: proc(t: ^testing.T, client: net.TCP_Socket, expected: string, lo
 		}
 		got += n
 	}
+	got = strip_dates(buffer, got)
 	testing.expectf(t, string(buffer[:got]) == expected, "got %q, want %q", string(buffer[:got]), expected, loc = location)
 }
 
-// Reads until the peer closes and returns what arrived.
+// Reads until the peer closes and returns what arrived, without the Date
+// lines.
 @(private = "file")
 read_to_end :: proc(client: net.TCP_Socket, buffer: []u8) -> string {
 	got := 0
@@ -375,7 +422,7 @@ read_to_end :: proc(client: net.TCP_Socket, buffer: []u8) -> string {
 		got += n
 	}
 
-	return string(buffer[:got])
+	return string(buffer[:strip_dates(buffer, got)])
 }
 
 // Waits for the connection task to finish on its own, and returns how long it
@@ -1839,4 +1886,65 @@ h1_server_cuts_a_response_the_handler_leaves_unfinished :: proc(t: ^testing.T) {
 			testing.expect_value(t, f.failure, http.HTTP_Error.Invalid_Content_Length)
 		}
 	}
+}
+
+// RFC 9110 section 6.6.1: an origin server with a clock MUST send Date in
+// every non-1xx response, the server's own error answers included; a 100
+// Continue and a 101 carry none. The other tests drop the Date line through
+// their helpers; this one reads the bytes as sent.
+@(test)
+h1_server_sends_date_on_final_responses :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	check :: proc(t: ^testing.T, got: string, status: string, location := #caller_location) {
+		head := strings.concatenate({"HTTP/1.1 ", status, "\r\nDate: "}, context.temp_allocator)
+		testing.expectf(t, strings.has_prefix(got, head), "got %q", got, loc = location)
+		if len(got) >= len(head) + http.DATE_LENGTH + 2 {
+			date := got[len(head):len(head) + http.DATE_LENGTH]
+			testing.expectf(t, date[3:5] == ", " && date[25:] == " GMT", "date %q", date, loc = location)
+			testing.expectf(t, got[len(head) + http.DATE_LENGTH:][:2] == "\r\n", "got %q", got, loc = location)
+		}
+	}
+	read_raw :: proc(client: net.TCP_Socket, buffer: []u8) -> string {
+		got := 0
+		for got < len(buffer) {
+			n, error := net.recv_tcp(client, buffer[got:])
+			if error != nil || n <= 0 {
+				break
+			}
+			got += n
+		}
+		return string(buffer[:got])
+	}
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.echo = 200, -2, true
+	@(static) checker: type_of(check)
+	@(static) reader: type_of(read_raw)
+	checker, reader = check, read_raw
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "PUT /u HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n")
+		CONTINUE :: "HTTP/1.1 100 Continue\r\n\r\n"
+		continue_line: [len(CONTINUE)]u8
+		testing.expect_value(t, reader(client, continue_line[:]), CONTINUE)
+		send_all(client, "ok")
+		buffer: [512]u8
+		checker(t, reader(client, buffer[:]), "200 OK")
+	})
+	g := new(Fixture, runtime.heap_allocator())
+	defer free(g, runtime.heap_allocator())
+	with_server(t, g, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.1\r\n\r\n")
+		buffer: [512]u8
+		checker(t, reader(client, buffer[:]), "400 Bad Request")
+	})
+	h := new(Fixture, runtime.heap_allocator())
+	defer free(h, runtime.heap_allocator())
+	h.upgrade = true
+	with_server(t, h, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /chat HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: example/1\r\n\r\n")
+		want :: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: example/1\r\nConnection: Upgrade\r\n\r\n"
+		buffer: [len(want)]u8
+		testing.expect_value(t, reader(client, buffer[:]), want)
+	})
+	free_all(context.temp_allocator)
 }

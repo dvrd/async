@@ -861,7 +861,10 @@ h3_listener_tunnels_both_ways :: proc(t: ^testing.T) {
 		status, headers := http3.client_connect_headers(tunnel)
 		testing.expectf(t, status == 200, "%s answered %d", target, status)
 		if target == "/direct" {
-			testing.expect(t, len(headers) == 1 && headers[0].name == "sec-websocket-protocol" && headers[0].value == "echo", "the accept headers, lowercased")
+			// The handler's field, lowercased, then the date every final
+			// response carries (RFC 9110 section 6.6.1).
+			testing.expect(t, len(headers) == 2 && headers[0].name == "sec-websocket-protocol" && headers[0].value == "echo", "the accept headers, lowercased")
+			testing.expect(t, len(headers) == 2 && headers[1].name == "date" && len(headers[1].value) == len("Sun, 06 Nov 1994 08:49:37 GMT"), "the date field")
 		}
 		stream := http3.client_connect_stream(tunnel)
 		sent, wrote := http3.connect_write(stream, transmute([]u8)string("hello"))

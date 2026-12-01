@@ -164,6 +164,36 @@ h2_response_fields_trailers_and_overflow :: proc(t: ^testing.T) {
 	testing.expect(t, !too_long)
 }
 
+// A final response carries date, an IMF-fixdate of now (RFC 9110 section
+// 6.6.1), unless the handler gave one; a 1xx and trailers never do.
+@(test)
+h2_response_fields_add_date_to_final_responses :: proc(t: ^testing.T) {
+	fields: [6]hpack.Field
+	names: [128]u8
+	result, ok := h2_response_fields(fields[:], names[:], 200, nil, 2, true, "GET", true)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(result), 3)
+	if len(result) == 3 {
+		testing.expect_value(t, result[2].name, "date")
+		testing.expect_value(t, len(result[2].value), http.DATE_LENGTH)
+		testing.expectf(t, result[2].value[http.DATE_LENGTH - 4:] == " GMT", "date %q", result[2].value)
+	}
+	result, ok = h2_response_fields(fields[:], names[:], 200, []http.Header{{"Date", "Sun, 06 Nov 1994 08:49:37 GMT"}}, -1, false, "GET", true)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(result), 2)
+	if len(result) == 2 {
+		testing.expect_value(t, result[1].value, "Sun, 06 Nov 1994 08:49:37 GMT")
+	}
+	result, ok = h2_response_fields(fields[:], names[:], 100, nil, -1, false, "GET", true)
+	testing.expect(t, ok && len(result) == 1)
+	result, ok = h2_response_fields(fields[:], names[:], 0, []http.Header{{"x", "1"}}, -1, false, "GET", true)
+	testing.expect(t, ok && len(result) == 1)
+	// No room left for the date field: the section does not fit.
+	tight: [1]hpack.Field
+	_, fits := h2_response_fields(tight[:], names[:], 200, nil, -1, false, "GET", true)
+	testing.expect(t, !fits)
+}
+
 @(test)
 h2_server_begin_checks_its_arguments :: proc(t: ^testing.T) {
 	r: Runtime

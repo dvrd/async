@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### Every final response carries a Date field
+
+No response the servers sent had a `Date` field, although an origin server with a clock MUST send one in every non-1xx response (RFC 9110 section 6.6.1). HTTP/1.1, HTTP/2 and HTTP/3 responses now carry the current time as an IMF-fixdate (`Date: Sun, 06 Nov 1994 08:49:37 GMT`, `date` over HTTP/2 and HTTP/3), the servers' own error answers (400, 408, 413, 431, 501) and tunnel accepts included; a 100 Continue and a 101 carry none, and a handler that sets its own `Date` field keeps it. Over HTTP/1.1 it follows the status line. An HTTP/3 handler that fills all 63 fields a response may carry leaves no room for it, and that response goes out without one. The new `http.date_format` writes the form, and `v1.response_head_encode_profile` and `v1.response_stream_head_encode` take an optional `date` that they write the same way. **Hosts check:** a test that compares a whole response head byte for byte sees the extra line; a handler that already set `Date` is unchanged.
+
 ### The HTTP/1 client unfolds obs-fold in a response
 
 A response head with a field value continued on a line that starts with SP or HTAB (obs-fold) failed the exchange with `.Invalid_Header`. RFC 9112 section 5.2 says a user agent MUST replace each obs-fold with SP before it reads the value, as Go and Envoy do, so `v1.response_header_decode` now overwrites each folding CRLF in its input with two SP octets and reads the field as one value: the H1 and unified clients deliver such responses. A line that starts with whitespace right after the status line folds into no field and is still refused, and the server still answers 400 to an obs-fold in a request. **Hosts check:** `v1.response_header_decode` writes into the slice it is given when the head folds a line: pass a copy if the bytes must stay as received.
