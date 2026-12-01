@@ -106,6 +106,7 @@ H2_DEFAULT_BODY_TIMEOUT	const	30 * time.Second
 H2_DEFAULT_IDLE_TIMEOUT	const	5 * time.Second
 H2_DEFAULT_INFORMATIONAL	const	7
 H2_DEFAULT_INGRESS	const	16 * mem.Kilobyte
+H2_DEFAULT_RESPONSE_IDLE_TIMEOUT	const	5 * time.Minute
 H2_DEFAULT_RESPONSE_TIMEOUT	const	5 * time.Second
 H2_DEFAULT_SETTINGS_TIMEOUT	const	10 * time.Second
 H2_Error_Code	alias	http2_api.Error_Code
@@ -457,6 +458,7 @@ h2_request_defer	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Produce
 h2_request_read	proc	proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, Error)
 h2_respond	proc	proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error
 h2_respond_trailers	proc	proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.Header) -> Error
+h2_response_deadline	proc	proc(s: ^H2_Server, id: H2_Stream_Id, deadline: Deadline) -> Error
 h2_response_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 h2_server_begin	proc	proc(
 h2_server_cancel	proc	proc(s: ^H2_Server) -> Resume_Result
@@ -610,6 +612,7 @@ resolve_destroy	proc	proc(r: ^Resolve)
 resolve_finish	proc	proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 resolve_wait	proc	proc(r: ^Resolve) -> Error
 response_bytes	proc	proc(w: ^Server_Response, status: int, body: []u8, headers: []HTTP_Header = nil) -> Error
+response_deadline	proc	proc(w: ^Server_Response, deadline: Deadline) -> Error
 response_exchange_init	proc	proc(w: ^Server_Response, x: ^Exchange_Body, config: Exchange_Config = {}) -> Error
 response_min_rate	proc	proc(w: ^Server_Response, rate: int) -> Error
 response_send	proc	proc(w: ^Server_Response, x: ^Exchange_Body) -> Error

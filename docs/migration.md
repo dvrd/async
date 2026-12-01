@@ -748,6 +748,14 @@ The unified server asks for a 512 KiB send buffer on each TCP socket it keeps. L
 
 The server facade takes each stream's next body chunk by walking its request slots from the first on every pass. The send pool holds `body_chunks` chunks (64 by default) and the stream limit is 100, so a pass filled the pool with the first streams. The chunk a written frame gave back went to those same streams, and a stream past the pool could wait out `response_timeout` with its HEADERS sent and no DATA, and be reset. A pass that finds the pool full resumes at that stream, so the freed chunk is offered to a stream that has not queued one. **Hosts check:** nothing.
 
+### An HTTP/2 response that streams is bounded by an idle timeout, not response_timeout
+
+A behaviour change of the HTTP/2 server (`H2_Server_Config`, and `Server_Config.http2`), and two additions: `H2_Server_Config.response_idle_timeout` with `H2_DEFAULT_RESPONSE_IDLE_TIMEOUT`, and `h2_response_deadline(s, id, deadline)` with the unified server's `response_deadline(w, deadline)`.
+
+| Before | Now |
+| --- | --- |
+| Once the request body ended or the handler answered, `response_timeout` (5 s) reset a stream whose response queued no frame for that long, whether its head had been sent or not. Server-sent events with a pause over 5 s between events, and a long poll or `h2_request_defer` work answering after 5 s, were reset with CANCEL (`.Deadline_Exceeded`) | `response_timeout` bounds only the wait for the response head. Once the head was sent, `response_idle_timeout` (zero: 5 minutes, as Envoy's `stream_idle_timeout`; negative: `.Invalid_Config`) bounds the silence on the stream: each frame the response queues or the Stream takes, and each DATA the request receives, restarts it. A client that grants no flow-control credit therefore holds a stream up to `response_idle_timeout`, not `response_timeout`. `h2_response_deadline` (`response_deadline` in the unified server) sets one request's own deadline in place of both, or none with a zero `Deadline`, as Go's `http.ResponseController.SetWriteDeadline`; it changes nothing over HTTP/1.1, which never resets a silent handler, or HTTP/3, whose `request_timeout` bounds the wait for the head. **Hosts check:** a handler that answers its head later than `response_timeout` (a long poll) calls `response_deadline` before it waits; a host that relied on 5 s to cut a response that stalls after its head sets `response_idle_timeout` |
+
 ## v0.10.0
 
 `v0.10.0` carries every section below, down to the `v0.9.1` heading, so a consumer moving its pin from `v0.9.1` to `v0.10.0` needs all of them. The sections run newest first.

@@ -973,7 +973,9 @@ request_body_min_rate :: proc(r: ^Server_Request, rate: int) -> Error {
 // connection's, which is not measured while every open request turned it
 // off. For a response that streams by design to a client that may read
 // slowly: server-sent events, long polling. Call it before or after
-// response_send.
+// response_send. On HTTP/2 such a response may also go silent for at most
+// H2_Server_Config.response_idle_timeout (5 minutes) between frames, unless
+// response_deadline sets its own deadline.
 response_min_rate :: proc(w: ^Server_Response, rate: int) -> Error {
 	if w == nil {
 		return .Not_Initialized
@@ -989,6 +991,37 @@ response_min_rate :: proc(w: ^Server_Response, rate: int) -> Error {
 		return h2_response_min_rate(via.server, via.request.id, rate)
 	case Server_H3:
 		return h3_response_min_rate(via.listener, via.request.id, rate)
+	}
+
+	return .Not_Initialized
+}
+
+// Sets the deadline by which this request's response must be done, as Go's
+// http.ResponseController.SetWriteDeadline; zero: no deadline, for
+// server-sent events or a long poll. On HTTP/2 (h2_response_deadline) it
+// replaces H2_Server_Config.response_timeout, which bounds the wait for the
+// response head, and response_idle_timeout, which bounds the silence once the
+// head was sent: at deadline the stream is reset and the request closes with
+// .Deadline_Exceeded. HTTP/1.1 and HTTP/3 have no such per-request deadline:
+// .None, nothing changes. HTTP/1.1 never resets a handler that is silent
+// (write_timeout measures only waits on the client); HTTP/3 bounds the wait
+// for the head by H3_Listener_Config.request_timeout and nothing after it.
+// On the request's task; a request that already closed says why.
+response_deadline :: proc(w: ^Server_Response, deadline: Deadline) -> Error {
+	if w == nil {
+		return .Not_Initialized
+	}
+	r := &w._request
+	switch via in r._via {
+	case Server_H1:
+		if r._closed {
+			return server_h1_closed(r)
+		}
+		return {}
+	case Server_H2:
+		return h2_response_deadline(via.server, via.request.id, deadline)
+	case Server_H3:
+		return {}
 	}
 
 	return .Not_Initialized

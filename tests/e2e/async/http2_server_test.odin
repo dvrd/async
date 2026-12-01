@@ -56,6 +56,22 @@ H2E_Route :: enum {
 	// (http2_output_rate_test.odin).
 	Four,
 	Four_Free,
+	// Server-sent events: the head and one event, H2E_App.quiet of silence
+	// (a worker's Deferred), a second event and the end
+	// (http2_response_idle_test.odin).
+	Events,
+	// A long poll: H2E_App.quiet of silence before the head, then one event.
+	Poll,
+}
+
+// What /events and /poll do with h2_response_deadline before they answer.
+H2E_Deadline :: enum {
+	// Nothing: the server's timeouts stand.
+	Keep,
+	// A zero deadline: none.
+	Clear,
+	// H2E_App.deadline from the request's first handler call.
+	After,
 }
 
 // What the tunnel handlers saw, read by the test once every connection retired.
@@ -124,6 +140,18 @@ H2E_App :: struct {
 	past_fired:  time.Tick,
 	timer_steps: int,
 	body_error: async.Error,
+	// /events and /poll: the silence, the handler's deadline, what
+	// h2_response_deadline returned, and what h2_request_read said once
+	// the request closed reset.
+	quiet:          time.Duration,
+	deadline_mode:  H2E_Deadline,
+	deadline:       time.Duration,
+	deadline_error: async.Error,
+	quiet_reset:    bool,
+	quiet_read:     async.Error,
+	// The worker's silence ended. The app's, not the request's: a request
+	// reset during the silence is freed before the worker finishes.
+	quiet_worked:   bool,
 }
 
 H2E_Conn :: struct {
@@ -199,6 +227,10 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Four
 	case "/four-free":
 		return .Four_Free
+	case "/events":
+		return .Events
+	case "/poll":
+		return .Poll
 	}
 
 	return .Unknown
@@ -446,6 +478,20 @@ h2e_submit :: proc(q: ^H2E_Req, total: int, source: []u8) -> bool {
 	return true
 }
 
+// Submits one event to the response.
+h2e_event :: proc(q: ^H2E_Req, text: string) -> bool {
+	chunk, error := owned.allocate(len(text), q.allocator)
+	if error != nil {
+		return false
+	}
+	copy(chunk.data, text)
+	if async.exchange_submit(&q.x, &chunk) != .Accepted {
+		owned.destroy(&chunk)
+		return false
+	}
+	return true
+}
+
 // Reads the request body into q.body. True once it ended.
 h2e_read_body :: proc(server: ^async.H2_Server, request: ^async.H2_Request, q: ^H2E_Req) -> bool {
 	buffer: [4096]u8
@@ -494,6 +540,10 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		if q.route == .Hold {
 			_, app.hold_read = async.h2_request_read(server, request.id, nil)
 			intrinsics.atomic_store(&app.hold_reset, request.reset)
+		}
+		if q.route == .Events || q.route == .Poll {
+			_, app.quiet_read = async.h2_request_read(server, request.id, nil)
+			app.quiet_reset = request.reset
 		}
 		async.exchange_destroy(&q.x)
 		delete(q.body)
@@ -608,6 +658,41 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		_ = h2e_submit(q, 5, transmute([]u8)string("slow\n"))
 	case .Hold:
 		intrinsics.atomic_store(&app.hold_open, true)
+	case .Events, .Poll:
+		if !q.deferring {
+			switch app.deadline_mode {
+			case .Keep:
+			case .Clear:
+				app.deadline_error = async.h2_response_deadline(server, request.id, {})
+			case .After:
+				app.deadline_error = async.h2_response_deadline(server, request.id, async.deadline_after(app.r, app.deadline))
+			}
+			if q.route == .Events {
+				if !h2e_respond(server, request, q, 200, -1) || !h2e_event(q, "data: 1\n\n") {
+					return .Done
+				}
+			}
+			producer, error := async.h2_request_defer(server, request.id)
+			if error != nil {
+				return .Done
+			}
+			q.deferring = true
+			job := new(H2E_Job, runtime.heap_allocator())
+			job^ = {producer = producer, worked = &app.quiet_worked, pause = app.quiet}
+			thread.create_and_start_with_poly_data(job, h2e_worker, self_cleanup = true)
+			return .Waiting
+		}
+		if !intrinsics.atomic_load(&app.quiet_worked) || q.finished {
+			return .Waiting
+		}
+		if !q.responded && !h2e_respond(server, request, q, 200, -1) {
+			return .Done
+		}
+		if !h2e_event(q, "data: 2\n\n") {
+			return .Done
+		}
+		_ = async.exchange_finish(&q.x)
+		q.finished = true
 	case .Refused:
 		if !q.responded && !h2e_respond(server, request, q, 200, H2E_REFUSED_BYTES) {
 			return .Done

@@ -38,6 +38,8 @@ h2_server_config_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, config.body_min_rate, H2_DEFAULT_BODY_MIN_RATE)
 	testing.expect_value(t, config.body_rate_grace, H2_DEFAULT_BODY_RATE_GRACE)
 	testing.expect_value(t, config.response_timeout, H2_DEFAULT_RESPONSE_TIMEOUT)
+	testing.expect_value(t, config.response_idle_timeout, 5 * time.Minute)
+	testing.expect_value(t, config.response_idle_timeout, H2_DEFAULT_RESPONSE_IDLE_TIMEOUT)
 	testing.expect_value(t, config.max_request_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, config.limits, limits)
 }
@@ -54,6 +56,7 @@ h2_server_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 			{body_timeout = -time.Second},
 			{body_rate_grace = -time.Second},
 			{response_timeout = -time.Second},
+			{response_idle_timeout = -time.Second},
 			{max_request_body_bytes = -1},
 			{max_request_body_bytes = http.MAX_BODY_SIZE + 1},
 			{limits = broken},
@@ -274,6 +277,48 @@ h2_server_reports_a_reset_tunnel_as_peer_reset :: proc(t: ^testing.T) {
 	h2_server_outputs(s)
 	testing.expect(t, st.request.closed && st.request.reset, "the request closed with a reset")
 	testing.expect_value(t, h2_server_closed(st), Error(.Peer_Reset))
+}
+
+// A stream's deadline by phase: body_timeout while the body is open and
+// unanswered, response_timeout until the head was sent, response_idle_timeout
+// from each move after it, and the handler's own deadline (h2_response_deadline)
+// in place of the last two, zero meaning none.
+@(test)
+h2_server_stream_deadline_follows_the_response_phases :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	s := new(H2_Server)
+	defer free(s)
+	s._self = s
+	s._driver.runtime = &r
+	s._config.body_timeout = time.Hour
+	s._config.response_timeout = time.Second
+	s._config.response_idle_timeout = time.Minute
+	st := new(H2_Server_Stream)
+	defer free(st)
+
+	near :: proc(r: ^Runtime, deadline: Deadline, after: time.Duration) -> bool {
+		want := deadline_after(r, after)
+		return deadline.epoch == want.epoch && abs(want.at - deadline.at) < i64(time.Second / 2)
+	}
+	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Hour), "the open body: body_timeout")
+	st.input.end = true
+	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Second), "waiting for the head: response_timeout")
+	st.head_sent = true
+	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Minute), "the head sent: response_idle_timeout")
+	st.input.end = false
+	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Minute), "answered with the body open: response_idle_timeout")
+
+	fixed := deadline_after(&r, 3 * time.Hour)
+	st.deadline_set, st.deadline_fixed = true, fixed
+	testing.expect_value(t, h2_server_stream_deadline(s, st), fixed)
+	st.head_sent, st.input.end = false, true
+	testing.expect_value(t, h2_server_stream_deadline(s, st), fixed)
+	st.deadline_fixed = {}
+	testing.expect_value(t, h2_server_stream_deadline(s, st), Deadline{})
+	st.input.end = false
+	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Hour), "the open unanswered body keeps body_timeout")
 }
 
 // A zero deadline drains without one, as h1_server_shutdown's and

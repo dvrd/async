@@ -29,6 +29,9 @@ US_SLOW :: 100 * time.Millisecond
 // head_timeout of the client that asks, and after that test's other
 // exchanges ended (client_test.odin). Scaled with that bound (UC_HEAD_SCALE).
 US_LATE_HEAD :: UC_HEAD_SCALE * 3 * time.Second
+// /poll answers this long after it arrived, with a deadline of its own
+// (response_deadline) 10 s away.
+US_POLL :: time.Second
 
 US_Route :: enum {
 	Missing,
@@ -51,6 +54,9 @@ US_Route :: enum {
 	Stream,
 	// Like /slow, answered US_LATE_HEAD after it arrived (client_test.odin).
 	Late_Head,
+	// Like /slow, answered US_POLL after it arrived, past a short
+	// response_timeout, under its own response_deadline.
+	Poll,
 }
 
 // A unified server on its accept task, and what its handler saw.
@@ -98,6 +104,8 @@ US_App :: struct {
 	cancelled:     [async.Protocol]int,
 	// up_handler, per protocol: request_peer of /certified and of /anonymous.
 	peers:         [async.Protocol][2]async.Peer_Identity,
+	// What response_deadline returned for /poll.
+	deadline_error: async.Error,
 }
 
 // One request's handler state, in request.user.
@@ -149,6 +157,8 @@ us_route :: proc(path: string) -> US_Route {
 		return .Stream
 	case "/late-head":
 		return .Late_Head
+	case "/poll":
+		return .Poll
 	}
 
 	return .Missing
@@ -392,6 +402,25 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 			return .Waiting
 		}
 		us_answer(w, q, 200, transmute([]u8)string("late"))
+	case .Poll:
+		if !q.deferred {
+			q.deferred = true
+			app.deadline_error = async.response_deadline(w, async.deadline_after(app.r, 10 * time.Second))
+			producer, error := async.request_defer(r)
+			assert(error == nil)
+			job := new(async.Deferred_Producer, runtime.heap_allocator())
+			job^ = producer
+			thread.run_with_poly_data(job, proc(job: ^async.Deferred_Producer) {
+				time.sleep(US_POLL)
+				async.deferred_producer_complete(job)
+				async.deferred_producer_release(job)
+				free(job, runtime.heap_allocator())
+			})
+		}
+		if time.tick_since(q.started) < US_POLL {
+			return .Waiting
+		}
+		us_answer(w, q, 200, transmute([]u8)string("polled"))
 	case .Slow:
 		if !q.deferred {
 			q.deferred = true
@@ -489,7 +518,7 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, 200, app.big)
 	case .Huge:
 		error = async.response_bytes(w, 200, app.huge)
-	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head:
+	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll:
 		error = async.response_text(w, 404, "missing")
 	}
 	if error != nil {
@@ -702,6 +731,34 @@ server_h2_ends_a_response_on_its_last_data_frame :: proc(t: ^testing.T) {
 	us_stop(t, app)
 	testing.expect_value(t, us_count(&app.requests, .H2), 1)
 	testing.expect_value(t, us_count(&app.closed, .H2), 1)
+	testing.expect_value(t, us_count(&app.resets, .H2), 0)
+	end_runtime(t, &r)
+}
+
+// response_deadline on HTTP/2: a handler that answers later than the
+// server's response_timeout keeps its request under a deadline of its own.
+@(test)
+server_response_deadline_outwaits_the_h2_response_timeout :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	if us_start(t, app, &r, {protocols = {.H2}, http2 = {response_timeout = 300 * time.Millisecond}}) {
+		cl: H2E_Client
+		h2e_client_init(&cl, app.port)
+		st := h2e_client_open(&cl, "GET", "/poll", true)
+		testing.expect(t, st != nil, "opened the GET")
+		if st != nil {
+			testing.expect(t, h2e_client_until(&cl, st, h2e_ended, 10 * time.Second), "the stream ended")
+			testing.expect(t, !st.reset, "not reset")
+			testing.expect_value(t, st.status, 200)
+			testing.expect_value(t, string(st.data[:]), "polled")
+		}
+		h2e_client_destroy(&cl)
+	}
+	us_stop(t, app)
+	testing.expect_value(t, app.deadline_error, nil)
 	testing.expect_value(t, us_count(&app.resets, .H2), 0)
 	end_runtime(t, &r)
 }

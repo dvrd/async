@@ -84,6 +84,9 @@ H2_DEFAULT_BODY_TIMEOUT :: 30 * time.Second
 H2_DEFAULT_BODY_MIN_RATE :: 500
 H2_DEFAULT_BODY_RATE_GRACE :: 20 * time.Second
 H2_DEFAULT_RESPONSE_TIMEOUT :: 5 * time.Second
+// How long a response whose head was sent may go without a frame moving on its
+// stream (H2_Server_Config.response_idle_timeout): Envoy's stream_idle_timeout.
+H2_DEFAULT_RESPONSE_IDLE_TIMEOUT :: 5 * time.Minute
 
 // Settings for one HTTP/2 server connection. Zero values select the defaults
 // named.
@@ -166,7 +169,8 @@ H2_Server_Config :: struct {
 	// request keeping the rule, less what the octets written cover at the
 	// rate, must stay within response_rate_grace, with at most one grace of
 	// credit. A handler that produces slowly is not measured, nor is flow
-	// control's wait for the client's credit (response_timeout bounds that).
+	// control's wait for the client's credit (response_idle_timeout bounds
+	// both, once the head was sent).
 	// The rule is the connection's, not a stream's: the Stream is what the
 	// client reads slowly, whichever streams share it, so one stream is never
 	// charged for another's octets; the connection, and so a response that
@@ -179,10 +183,25 @@ H2_Server_Config :: struct {
 	// negative response_min_rate turns the rule off.
 	response_min_rate:       int,
 	response_rate_grace:     time.Duration,
-	// Reset a request whose response has not moved for this long once its
-	// body ended; also bounds the GOAWAY flush and a stalled write. Zero is
-	// H2_DEFAULT_RESPONSE_TIMEOUT.
+	// Reset a request (CANCEL, .Deadline_Exceeded) whose response head has
+	// not been sent this long after its body ended, or after its handler
+	// answered while the body was open: the wait for the head alone. Also
+	// bounds the GOAWAY flush and a stalled write of the connection. Zero is
+	// H2_DEFAULT_RESPONSE_TIMEOUT. A handler that needs longer to answer (a
+	// long poll, work on another thread) sets its own deadline with
+	// h2_response_deadline (response_deadline in the unified server).
 	response_timeout:        time.Duration,
+	// Reset a request (CANCEL, .Deadline_Exceeded) whose response head was
+	// sent once nothing has moved on its stream for this long: every frame
+	// the response queues or the Stream takes, and every DATA the request
+	// receives, restarts it, so a response that streams by design (server-
+	// sent events, a long poll that answered its head) may stay silent up
+	// to this long between frames, and a client that grants no flow-control
+	// credit holds the stream at most this long. h2_response_deadline
+	// replaces it for one request. Zero is H2_DEFAULT_RESPONSE_IDLE_TIMEOUT
+	// (5 minutes, as Envoy's stream_idle_timeout); negative is
+	// .Invalid_Config.
+	response_idle_timeout:   time.Duration,
 	// Allocates the engine, the buffers and every request's storage. It must
 	// be usable from any worker. Zero is context.allocator at h2_server_begin.
 	allocator:               mem.Allocator,
@@ -201,7 +220,7 @@ H2_Server :: struct {
 	// refused keeps it: the chunk a written frame gives back is offered there,
 	// not to the slots at the front, which would take it again. With more
 	// streams sending than body_chunks, those later streams would otherwise
-	// wait out response_timeout without a first DATA frame.
+	// wait out response_idle_timeout without a first DATA frame.
 	_output_cursor: int,
 	// h2_server_shutdown, from any thread: the call that claims _stopping
 	// stores the deadline, then raises the flag.
@@ -508,7 +527,8 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 // barrier, as Go's server does, takes no new request, lets open ones finish
 // until deadline, resets those still open then and closes the connection once
 // none is left. Zero: no deadline, as h1_server_shutdown's; each request's own
-// timeouts (response_timeout among them) bound it.
+// timeouts (response_timeout, response_idle_timeout, h2_response_deadline)
+// bound it.
 // A stream the client opens after the GOAWAY is ignored, so a request racing
 // the shutdown comes back not processed and may be retried. A websocket
 // session over one of its tunnels is closed with 1001 at once. The first
@@ -683,7 +703,9 @@ h2_request_body_min_rate :: proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> 
 // by design to a client that may read slowly (server-sent events, long
 // polling); zero, or any positive rate, keeps it on, at the connection's
 // rate: the rule measures the connection, which is not measured while every
-// open request turned it off or is a tunnel.
+// open request turned it off or is a tunnel. Such a response may go silent
+// for response_idle_timeout between frames; h2_response_deadline sets a
+// deadline of its own, or none.
 h2_response_min_rate :: proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error {
 	st, error := h2_server_stream(s, id)
 	if error != nil {
@@ -693,6 +715,33 @@ h2_response_min_rate :: proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Erro
 		return h2_server_closed(st)
 	}
 	st.response_rate = rate
+	return {}
+}
+
+// Sets the deadline by which this request's response must be done, in place
+// of H2_Server_Config.response_timeout (the wait for the head) and
+// response_idle_timeout (the silence allowed once the head was sent), as Go's
+// http.ResponseController.SetWriteDeadline: at deadline the stream is reset
+// with CANCEL and the request closes with .Deadline_Exceeded, whatever the
+// response sent until then. Zero: no deadline, for a response that streams
+// for as long as the client stays (server-sent events) or a long poll. A
+// later call replaces the deadline; nothing the stream does moves it. While
+// the request body is still open and unanswered, body_timeout still bounds
+// it. On the connection task. A request accepted as a tunnel is .Wrong_Phase
+// (h2_tunnel_wake_at steps a tunnel by a deadline).
+h2_response_deadline :: proc(s: ^H2_Server, id: H2_Stream_Id, deadline: Deadline) -> Error {
+	st, error := h2_server_stream(s, id)
+	if error != nil {
+		return error
+	}
+	if st.request.closed {
+		return h2_server_closed(st)
+	}
+	if st.tunnel != nil {
+		return .Wrong_Phase
+	}
+	st.deadline_set, st.deadline_fixed = true, deadline
+	st.deadline = h2_server_stream_deadline(s, st)
 	return {}
 }
 
@@ -2391,6 +2440,13 @@ H2_Server_Stream :: struct {
 	tunnel:                   ^H2_Tunnel_State,
 	// When the stream is reset for not moving: its body, then its response.
 	deadline:                 Deadline,
+	// h2_response_deadline: the handler's deadline replaces the response's
+	// timeouts (zero: none), and nothing the stream does moves it.
+	deadline_set:             bool,
+	deadline_fixed:           Deadline,
+	// The response's chunks and frames the engine held at the last output
+	// pass: fewer now means the Stream took a frame (response_idle_timeout).
+	output_held:              int,
 	// The minimum-progress rule (body_min_rate): the time the body was
 	// measured, the last sample, and when it fails if nothing more arrives.
 	rate_debt:                time.Duration,
@@ -2458,6 +2514,9 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 	if result.response_timeout == 0 {
 		result.response_timeout = H2_DEFAULT_RESPONSE_TIMEOUT
 	}
+	if result.response_idle_timeout == 0 {
+		result.response_idle_timeout = H2_DEFAULT_RESPONSE_IDLE_TIMEOUT
+	}
 	if result.max_request_body_bytes == 0 {
 		result.max_request_body_bytes = http.DEFAULT_MAX_BODY_SIZE
 	}
@@ -2469,7 +2528,8 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 	   result.body_timeout < 0 ||
 	   result.body_rate_grace < 0 ||
 	   result.response_rate_grace < 0 ||
-	   result.response_timeout < 0 {
+	   result.response_timeout < 0 ||
+	   result.response_idle_timeout < 0 {
 		return result, limits, false
 	}
 	if streams, managed, ok := h2_scope_streams(config.scope, config.connection_limits); !ok {
@@ -2552,7 +2612,7 @@ h2_server_has_streams :: proc(owner: rawptr) -> bool {
 // tunnel, did not turn the rule off (h2_response_min_rate) and has frames
 // queued for the Stream. Octets still in its exchange, or held by flow
 // control for the client's credit, do not count: the Stream is not what holds
-// them (response_timeout bounds a stream flow control holds).
+// them (response_idle_timeout bounds a stream flow control holds).
 @(private)
 h2_server_rated :: proc(owner: rawptr) -> bool {
 	s := cast(^H2_Server)owner
@@ -2906,16 +2966,24 @@ h2_headers_free :: proc(headers: ^[]http.Header, storage: ^[]u8, allocator: mem.
 }
 
 // When the stream is next reset for not moving: the body timeout while the
-// request body is open and the handler has not answered, the response timeout
-// after. Tunnels and closed streams have none.
+// request body is open and the handler has not answered; then the response
+// timeout until the response head was sent, and the response idle timeout
+// from now once it was. A deadline the handler set (h2_response_deadline)
+// replaces the last two. Tunnels and closed streams have none.
 @(private)
 h2_server_stream_deadline :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Deadline {
 	if st.request.closed || st.tunnel != nil {
 		return {}
 	}
 	r := s._driver.runtime
-	if !st.input.end && st.exchange == nil {
+	if !st.input.end && st.exchange == nil && !st.head_sent {
 		return deadline_after(r, s._config.body_timeout)
+	}
+	if st.deadline_set {
+		return st.deadline_fixed
+	}
+	if st.head_sent {
+		return deadline_after(r, s._config.response_idle_timeout)
 	}
 
 	return deadline_after(r, s._config.response_timeout)
@@ -3135,6 +3203,7 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 			}
 			continue
 		}
+		h2_server_output_moved(s, st)
 		if st.deadline != {} && deadline_expired(d.runtime, st.deadline) || !h2_server_body_rate(s, st) {
 			_ = http2.connection_reset(&d.engine, st.handle, .Cancel)
 			st.reason = .Deadline_Exceeded
@@ -3156,6 +3225,26 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 	s._output_cursor = blocked if blocked >= 0 else (start + 1) % count
 
 	return progress
+}
+
+// Restarts the response idle timeout of a stream whose head was sent when the
+// Stream took one of its frames since the last pass: fewer of its chunks and
+// frames are held now than then. A flow-control stall the client's
+// WINDOW_UPDATE ends shows here too, once the frames it lets out are written.
+@(private)
+h2_server_output_moved :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	if !st.head_sent || st.deadline_set {
+		return
+	}
+	output, ok := http2.connection_stream_output(&s._driver.engine, st.handle)
+	if !ok {
+		return
+	}
+	held := output.chunks + output.frames
+	if held < st.output_held {
+		st.deadline = h2_server_stream_deadline(s, st)
+	}
+	st.output_held = held
 }
 
 // One step of one stream's response. True on progress. refused is set when
