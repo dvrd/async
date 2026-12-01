@@ -2668,11 +2668,9 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			st.deadline = h2_server_stream_deadline(s, st)
 		}
 	case http2.Reset_Event:
+		// A tunnel's RST_STREAM goes to h2_tunnel_event instead
+		// (h2_driver_event_tunnel); h2_server_outputs closes its request.
 		if st := h2_server_find(s, value.stream); st != nil {
-			if st.tunnel != nil {
-				st.tunnel.remote_reset = true
-				st.tunnel.reset_code = u32(value.code)
-			}
 			if !st.request.closed {
 				st.reason = .Peer_Reset
 			}
@@ -2950,6 +2948,15 @@ h2_server_close :: proc(s: ^H2_Server, st: ^H2_Server_Stream, reset: bool) {
 	d.idle_deadline = h2_driver_idle(d)
 }
 
+// A tunnel the peer reset (h2_tunnel_event saw its RST_STREAM): the request
+// it belongs to fails with .Peer_Reset, as a request does.
+@(private)
+h2_server_tunnel_reason :: proc(st: ^H2_Server_Stream) {
+	if t := st.tunnel; t != nil && t.remote_reset && st.reason == nil {
+		st.reason = .Peer_Reset
+	}
+}
+
 // Closes every open request with a reset: the connection ended.
 @(private)
 h2_server_close_all :: proc(s: ^H2_Server) {
@@ -2961,6 +2968,7 @@ h2_server_close_all :: proc(s: ^H2_Server) {
 				h2_server_close(s, st, false)
 				continue
 			}
+			h2_server_tunnel_reason(st)
 			if s._driver.engine_ready && !s._driver.aborted {
 				_ = http2.connection_reset(&s._driver.engine, st.handle, .Cancel)
 			}
@@ -3121,6 +3129,7 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 		}
 		if st.tunnel != nil {
 			if st.tunnel.closed {
+				h2_server_tunnel_reason(st)
 				h2_server_close(s, st, st.tunnel.remote_reset || st.tunnel.reset_sent)
 				progress = true
 			}

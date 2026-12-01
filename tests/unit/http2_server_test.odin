@@ -244,6 +244,38 @@ h2_server_shutdown_keeps_the_first_deadline :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._drain, first)
 }
 
+// A tunnel's RST_STREAM goes to the tunnel (h2_tunnel_event), not to the
+// server's own Reset_Event branch: the request it belongs to still fails with
+// .Peer_Reset, not .Handle_Closed, once the server closes it.
+@(test)
+h2_server_reports_a_reset_tunnel_as_peer_reset :: proc(t: ^testing.T) {
+	s := new(H2_Server)
+	defer free(s)
+	s._self = s
+	d := &s._driver
+	tunnels: [1]^H2_Tunnel_State
+	d.tunnels = tunnels[:]
+	st := new(H2_Server_Stream)
+	defer free(st)
+	st.handle = {stream_id = 1}
+	requests := [1]^H2_Server_Stream{st}
+	s._requests = requests[:]
+	state := new(H2_Tunnel_State)
+	defer free(state)
+	state.driver, state.handle, state.owner = d, st.handle, st
+	tunnels[0] = state
+	st.tunnel = state
+
+	event := http2.Event_View {
+		payload = http2.Reset_Event{stream = st.handle, code = .Cancel},
+	}
+	testing.expect(t, h2_driver_event_tunnel(d, event.payload) == state, "the tunnel takes its RST_STREAM")
+	h2_tunnel_event(d, state, event)
+	h2_server_outputs(s)
+	testing.expect(t, st.request.closed && st.request.reset, "the request closed with a reset")
+	testing.expect_value(t, h2_server_closed(st), Error(.Peer_Reset))
+}
+
 // A zero deadline drains without one, as h1_server_shutdown's and
 // server_shutdown's: the open requests are not reset after response_timeout.
 @(test)
