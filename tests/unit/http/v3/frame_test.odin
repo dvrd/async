@@ -875,6 +875,40 @@ h3_request_needs_an_authority_for_http_schemes :: proc(t: ^testing.T) {
 	testing.expect(t, error == nil)
 }
 
+// A field value is field-content: a control byte other than HTAB, DEL, or SP
+// or HTAB at either end makes the message malformed, in every kind of section
+// (RFC 9114 section 10.3, RFC 9110 section 5.5). obs-text and inner SP and
+// HTAB are field-content.
+@(test)
+h3_section_check_rejects_invalid_value_bytes :: proc(t: ^testing.T) {
+	request := [5]Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/", false},
+		{"x-test", "", false},
+	}
+	response := [2]Field{{":status", "200", false}, {"x-test", "", false}}
+	trailer := [1]Field{{"x-test", "", false}}
+
+	for value in ([]string{"a\x01b", "a\x1fb", "a\x7fb", "a\x00b", "a\rb", "a\nb", " v", "\tv", "v ", "v\t", " "}) {
+		request[4].value, response[1].value, trailer[0].value = value, value, value
+
+		for fields, kind in ([Section_Kind][]Field{.Request = request[:], .Response = response[:], .Trailer = trailer[:]}) {
+			error, scope := section_check(fields, kind)
+			testing.expectf(t, error == Error_Code.H3_Message_Error && scope == .Stream, "%v %q", kind, value)
+		}
+	}
+
+	for value in ([]string{"", "a b\tc", "caf\xc3\xa9", "\x80\xff"}) {
+		request[4].value, response[1].value, trailer[0].value = value, value, value
+
+		for fields, kind in ([Section_Kind][]Field{.Request = request[:], .Response = response[:], .Trailer = trailer[:]}) {
+			testing.expectf(t, test_error(section_check(fields, kind)) == nil, "%v %q", kind, value)
+		}
+	}
+}
+
 // A response stream that carries SETTINGS is H3_FRAME_UNEXPECTED whatever
 // its payload: the type is admitted before the payload is validated.
 @(test)

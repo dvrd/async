@@ -545,8 +545,17 @@ section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allo
 			return stream_error(.H3_Message_Error)
 		}
 
-		for value_byte in transmute([]u8)field.value {
-			if value_byte == 0 || value_byte == '\r' || value_byte == '\n' {
+		// A value is field-content: no control byte but HTAB, no DEL, and no
+		// SP or HTAB at either end (RFC 9114 section 10.3, RFC 9110 section
+		// 5.5).
+		value := field.value
+
+		if len(value) > 0 && (value[0] == ' ' || value[0] == '\t' || value[len(value) - 1] == ' ' || value[len(value) - 1] == '\t') {
+			return stream_error(.H3_Message_Error)
+		}
+
+		for value_byte in transmute([]u8)value {
+			if value_byte < ' ' && value_byte != '\t' || value_byte == 0x7f {
 				return stream_error(.H3_Message_Error)
 			}
 		}
