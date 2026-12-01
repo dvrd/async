@@ -102,6 +102,14 @@ Client_Test_Runner :: struct {
 	refusing: bool,
 	refused:  Error,
 	done:     sync.Sema,
+	// Client_Config.http1.close, and how many exchanges each request's
+	// connection had served when its head arrived.
+	close:    bool,
+	served:   [2]int,
+	// The first request carries a field the HTTP/1 encoder refuses; errors
+	// keeps what each request failed with.
+	bad_first: bool,
+	errors:   [2]Error,
 }
 
 client_test_resume :: proc(data: rawptr) -> Resume_Result {
@@ -109,7 +117,7 @@ client_test_resume :: proc(data: rawptr) -> Resume_Result {
 	c := &run.client
 	if !run.begun {
 		run.begun = true
-		assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = run.port}, protocols = {.HTTP1}}) == nil)
+		assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = run.port}, protocols = {.HTTP1}, http1 = {close = run.close}}) == nil)
 	}
 	for run.round < 2 && !run.closing {
 		if run.refuse && run.round == 1 && run.refused == nil {
@@ -138,15 +146,31 @@ client_test_resume :: proc(data: rawptr) -> Resume_Result {
 		}
 		if !run.active {
 			run.request = {method = .GET, url = "http://127.0.0.1/"}
-			assert(client_exchange_begin(c, &run.x, &run.request) == nil)
+			if run.bad_first && run.round == 0 {
+				run.request.headers = {{"Connection", "x"}}
+			}
+			if error := client_exchange_begin(c, &run.x, &run.request); error != nil {
+				run.errors[run.round] = error
+				client_exchange_destroy(&run.x)
+				run.round += 1
+				continue
+			}
 			run.active = true
 		}
-		if error := client_exchange_finish(&run.x); error == .Pending {
+		finished := client_exchange_finish(&run.x)
+		if finished == .Pending {
 			break
 		}
 		head, error := client_exchange_head(&run.x)
 		if error == .Pending {
 			break
+		}
+		if error != nil || finished != nil {
+			run.errors[run.round] = error if error != nil else finished
+			client_exchange_destroy(&run.x)
+			run.active = false
+			run.round += 1
+			continue
 		}
 		buffer: [8]u8
 		n, read := client_exchange_read(&run.x, buffer[:])
@@ -158,6 +182,9 @@ client_test_resume :: proc(data: rawptr) -> Resume_Result {
 		}
 		_ = n
 		run.statuses[run.round] = head.status
+		if run.x._conn != nil {
+			run.served[run.round] = run.x._conn.served
+		}
 		client_exchange_destroy(&run.x)
 		run.conns[run.round] = len(c._conns)
 		run.idle = len(c._conns) == 1 && c._conns[0].state == .Idle
@@ -302,6 +329,48 @@ client_upload_resume :: proc(data: rawptr) -> Resume_Result {
 @(test)
 client_reuses_an_idle_http1_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
+	run := client_test_two_requests(t, false)
+	defer free(run)
+	testing.expect(t, run.statuses == {200, 200}, "both requests answered")
+	testing.expect(t, run.conns == {1, 1}, "one connection carried both")
+	testing.expect(t, run.served == {1, 2}, "the second request rode the first's connection")
+	testing.expect(t, run.idle, "and went back to the client idle")
+}
+
+// RFC 9112 section 9.6: a client that sends "close" MUST NOT send further
+// requests on that connection. With http1.close every request says close and
+// none is pooled: the second request dials a connection of its own.
+@(test)
+client_with_http1_close_never_reuses_a_connection :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	run := client_test_two_requests(t, true)
+	defer free(run)
+	testing.expect(t, run.statuses == {200, 200}, "both requests answered")
+	testing.expect(t, run.served == {1, 1}, "each request had a connection of its own")
+	testing.expect(t, !run.idle, "no connection went back to the client idle")
+}
+
+// A request whose field the HTTP/1 encoder refuses (a reserved Connection)
+// fails with .Invalid_Config, wherever the client finds it, and costs the
+// pool nothing: the next request is served on one connection. (That the
+// refusal comes only once a connection was dialed for it, and that
+// client_exchange_failure does not name .Reserved_Header, are left
+// unpinned.)
+@(test)
+client_refused_request_leaves_the_pool_usable :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	run := client_test_two_requests(t, false, true)
+	defer free(run)
+	testing.expect_value(t, run.errors[0], Error(General_Error.Invalid_Config))
+	testing.expect_value(t, run.errors[1], nil)
+	testing.expect_value(t, run.statuses[1], 200)
+	testing.expect_value(t, run.served[1], 1)
+	testing.expect(t, run.idle, "the connection went back to the client idle")
+}
+
+// Runs two GETs one after the other against an HTTP/1.1 server; the caller
+// frees the result.
+client_test_two_requests :: proc(t: ^testing.T, close: bool, bad_first := false) -> ^Client_Test_Runner {
 	r: Runtime
 	assert(init(&r, {workers = 2, task_capacity = 8, io_capacity = 16}) == nil)
 	assert(start(&r) == nil)
@@ -311,8 +380,7 @@ client_reuses_an_idle_http1_connection :: proc(t: ^testing.T) {
 	client_test_site_spawn(t, &r, site, client_test_handler)
 
 	run := new(Client_Test_Runner)
-	defer free(run)
-	run.r, run.port = &r, site.port
+	run.r, run.port, run.close, run.bad_first = &r, site.port, close, bad_first
 	run.task = {
 		data = run,
 		resume = client_test_resume,
@@ -332,9 +400,6 @@ client_reuses_an_idle_http1_connection :: proc(t: ^testing.T) {
 		_ = cancel(&r, &run.task)
 		_ = sync.sema_wait_with_timeout(&run.done, 5 * time.Second)
 	}
-	testing.expect(t, run.statuses == {200, 200}, "both requests answered")
-	testing.expect(t, run.conns == {1, 1}, "one connection carried both")
-	testing.expect(t, run.idle, "and went back to the client idle")
 
 	server_shutdown(&site.server, deadline_after(&r, time.Second))
 	testing.expect(t, sync.sema_wait_with_timeout(&site.done, 10 * time.Second), "the server finished")
@@ -342,6 +407,8 @@ client_reuses_an_idle_http1_connection :: proc(t: ^testing.T) {
 	shutdown(&r)
 	testing.expect_value(t, join(&r), nil)
 	testing.expect_value(t, destroy(&r), nil)
+
+	return run
 }
 
 // A request whose head the client refuses to encode (a CR in a header value)
