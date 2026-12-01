@@ -203,16 +203,17 @@ h2_headers_malformed :: proc(t: ^testing.T) {
 @(test)
 h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 	context.allocator = mem.panic_allocator()
-	response := [3]hpack.Field {
+	response := [2]hpack.Field {
 		{":status", "200", false},
-		{"content-length", "42, 042", false},
-		{"content-length", "42", true},
+		{"content-length", "042", true},
 	}
 
 	summary, e := headers_validate(response[:], .Response); testing.expect_value(t, e, nil)
 	value, present := summary.content_length.?; testing.expect(t, present); testing.expect_value(t, value, u64(42))
 
-	for bad in ([10]string {
+	// One value only: a list is malformed even when its values agree, as on
+	// HTTP/1 and HTTP/3.
+	for bad in ([13]string {
 			"",
 			"-1",
 			"+1",
@@ -220,6 +221,9 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 			"42,",
 			"42,,42",
 			"42,43",
+			"42, 042",
+			"42,42",
+			", 42",
 			"18446744073709551616",
 			"0x2a",
 			"42 garbage",
@@ -228,7 +232,11 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 		testing.expect_value(t, error, Error_Code.Protocol_Error)
 	}
 
-	response[1].value = "18446744073709551615"; response[2].value = "018446744073709551615"
+	// So is a second field line, even an identical one.
+	repeated := [3]hpack.Field{{":status", "200", false}, {"content-length", "42", false}, {"content-length", "42", true}}
+	_, e = headers_validate(repeated[:], .Response); testing.expect_value(t, e, Error_Code.Protocol_Error)
+
+	response[1].value = "018446744073709551615"
 	summary, e = headers_validate(response[:], .Response); testing.expect_value(t, e, nil)
 	value, present = summary.content_length.?; testing.expect(t, present); testing.expect_value(t, value, max(u64))
 

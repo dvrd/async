@@ -21,8 +21,8 @@ DEFAULT_HEADER_OPTIONS :: Header_Options {
 // All strings and fields borrow the input section and expire with that section.
 // Validation never rewrites, combines, retains or allocates fields; forwarding
 // must preserve never_indexed and handle cookie joining at its own boundary.
-// Accepted identical comma-list Content-Length is parsed metadata only: a
-// forwarder must replace the raw list with one decimal value (RFC9110 8.6).
+// Content-Length is one field line with one decimal value; a list or a
+// repeated field line is malformed (headers_length).
 Header_Summary :: struct {
 	fields:                                    []hpack.Field,
 	method, scheme, authority, path, protocol: string,
@@ -360,53 +360,49 @@ headers_port_normal :: proc(port, scheme: string) -> string {
 
 	return p
 }
+// One Content-Length value: decimal digits, optionally between blanks. A
+// list ("42, 42") or a second field line (prior present) is malformed, as on
+// HTTP/1 and HTTP/3: the framing of a message has one length, so the
+// identical-value lists RFC 9110 section 8.6 lets a recipient accept are
+// refused rather than collapsed.
 headers_length :: proc(s: string, prior: Maybe(u64)) -> (Maybe(u64), bool) {
-	result := prior
+	if prior != nil {
+		return nil, false
+	}
+
 	i := 0
 
-	for {
-		for i < len(s) && is_blank(s[i]) {
-			i += 1
-		}
-
-		start := i
-		value := u64(0)
-
-		for i < len(s) && is_digit(s[i]) {
-			digit := u64(s[i] - '0')
-
-			if value > (max(u64) - digit) / 10 {
-				return nil, false
-			}
-
-			value = value * 10 + digit
-			i += 1
-		}
-
-		if i == start {
-			return nil, false
-		}
-
-		if old, present := result.?; present && old != value {
-			return nil, false
-		}
-
-		result = value
-
-		for i < len(s) && is_blank(s[i]) {
-			i += 1
-		}
-
-		if i == len(s) {
-			return result, true
-		}
-
-		if s[i] != ',' {
-			return nil, false
-		}
-
+	for i < len(s) && is_blank(s[i]) {
 		i += 1
 	}
+
+	start := i
+	value := u64(0)
+
+	for i < len(s) && is_digit(s[i]) {
+		digit := u64(s[i] - '0')
+
+		if value > (max(u64) - digit) / 10 {
+			return nil, false
+		}
+
+		value = value * 10 + digit
+		i += 1
+	}
+
+	if i == start {
+		return nil, false
+	}
+
+	for i < len(s) && is_blank(s[i]) {
+		i += 1
+	}
+
+	if i != len(s) {
+		return nil, false
+	}
+
+	return value, true
 }
 @(private)
 headers_validate_internal :: proc(

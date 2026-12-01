@@ -2138,8 +2138,9 @@ w4_release_without_on_request :: proc(t: ^testing.T) {
 
 // A request whose content is shorter or longer than its Content-Length is
 // malformed (RFC 9114 section 4.1.2): its stream fails with H3_MESSAGE_ERROR,
-// it is never dispatched, and the connection lives on. The same length
-// repeated in two fields is one length, and the request is served.
+// it is never dispatched, and the connection lives on. So is a length repeated
+// in two fields, even the same one: Content-Length is one field line, as on
+// HTTP/1 and HTTP/2.
 @(test)
 h3_request_body_must_match_its_content_length :: proc(t: ^testing.T) {
 	Case :: struct {
@@ -2155,7 +2156,7 @@ h3_request_body_must_match_its_content_length :: proc(t: ^testing.T) {
 			{{"0"}, "a", false},
 			{{"5", "6"}, "abcde", false},
 			{{"5"}, "abcde", true},
-			{{"5", "5"}, "abcde", true},
+			{{"5", "5"}, "abcde", false},
 		}) {
 		s := new(Live)
 		assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
@@ -2176,8 +2177,10 @@ h3_request_body_must_match_its_content_length :: proc(t: ^testing.T) {
 			count += 1
 		}
 
+		// Encoded without the sender's own check, which refuses a repeated
+		// length before it is sent.
 		block: [256]u8
-		n, encoded, _ := headers_encode(&peer_enc, 0, block[:], fields[:count], .Request)
+		n, encoded := block_encode(&peer_enc, 0, block[:], fields[:count])
 		assert(encoded == nil)
 		slot := live_in_stream(s, 0)
 		assert(live_slot_buffer(s, slot))

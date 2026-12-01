@@ -734,6 +734,73 @@ h3_client_response_body_must_match_its_content_length :: proc(t: ^testing.T) {
 	}
 }
 
+// Content-Length is one field line with one decimal value: a list or a
+// repeated line is malformed even when its values agree, as on HTTP/1 and
+// HTTP/2. The exchange fails; the connection lives on.
+@(test)
+h3_client_response_content_length_is_one_value :: proc(t: ^testing.T) {
+	cases := [?][]Field {
+		{{":status", "200", false}, {"content-length", "3, 3", false}},
+		{{":status", "200", false}, {"content-length", "3,3", false}},
+		{{":status", "200", false}, {"content-length", "3", false}, {"content-length", "3", false}},
+		{{":status", "200", false}, {"content-length", "3", false}},
+	}
+
+	for fields, index in cases {
+		client := new(Client)
+		assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
+		stream := &client.streams[0]
+		stream.used = true
+		stream.fin = true
+		// Encoded without the sender's own check, which refuses these.
+		block: [256]u8
+		size, encoded := block_encode(&client.enc, 0, block[:], fields)
+		assert(encoded == nil)
+		written, framed := frame_encode(stream.buf[:], FRAME_HEADERS, block[:size])
+		assert(framed == nil)
+		stream.n = written
+		n, e := frame_encode(stream.buf[stream.n:], FRAME_DATA, transmute([]u8)string("abc"))
+		assert(e == nil)
+		stream.n += n
+		client_parse_response(client, stream)
+		reason := string(client.reason_buf[:client.reason_len])
+		testing.expectf(t, !client.dead && client.response_ready, "case %d: dead %v (%q)", index, client.dead, reason)
+
+		if index == len(cases) - 1 {
+			testing.expectf(t, client.err == .None, "case %d: %v %q", index, client.err, reason)
+		} else {
+			testing.expectf(t, client.err == .Protocol, "case %d: %v %q", index, client.err, reason)
+		}
+
+		qpack_transport_destroy(&client.qpack)
+		free(client)
+	}
+}
+
+// A request's Content-Length is checked with its section: a list, a
+// repeated line or a value that is not decimal digits is a malformed message
+// (H3_MESSAGE_ERROR on its stream).
+@(test)
+h3_request_content_length_is_one_value :: proc(t: ^testing.T) {
+	fields := [6]Field {
+		{":method", "POST", false},
+		{":scheme", "https", false},
+		{":authority", "example.invalid", false},
+		{":path", "/", false},
+		{"content-length", "3", false},
+		{"content-length", "3", false},
+	}
+
+	testing.expect_value(t, test_error(section_check(fields[:5], .Request)), nil)
+	error, scope := section_check(fields[:], .Request)
+	testing.expectf(t, error == Error_Code.H3_Message_Error && scope == .Stream, "repeated: %v %v", error, scope)
+
+	for bad in ([]string{"3, 3", "3,3", "", "-3", "3 "}) {
+		fields[4].value = bad
+		testing.expectf(t, test_error(section_check(fields[:5], .Request)) == Error_Code.H3_Message_Error, "%q", bad)
+	}
+}
+
 @(test)
 h3_trailers_forbid_redefining_processed_message_fields :: proc(t: ^testing.T) {
 	for name in ([]string{":status", "content-length", "host", "authorization", "content-encoding", "set-cookie"}) {

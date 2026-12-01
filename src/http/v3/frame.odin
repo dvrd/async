@@ -580,7 +580,7 @@ request_target_check :: proc(
 section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allowed: bool = false) -> (Error, Error_Scope) {
 	method, scheme, path, authority, status, protocol := 0, 0, 0, 0, 0, 0
 	method_value, path_value, scheme_value, authority_value, host_value: string
-	host := 0
+	host, content_length := 0, 0
 	regular := false
 
 	for field in fields {
@@ -663,6 +663,15 @@ section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allo
 		case "host":
 			host += 1
 			host_value = field.value
+		case "content-length":
+			// One field line with one decimal value: a list or a repeated
+			// line is malformed even when its values agree, as on HTTP/1
+			// and HTTP/2.
+			content_length += 1
+
+			if _, valid := content_length_value(field.value); !valid || content_length > 1 {
+				return stream_error(.H3_Message_Error)
+			}
 		}
 	}
 
@@ -971,6 +980,8 @@ trailer_frame :: proc(
 	return frame_encode(dst, FRAME_HEADERS, block[:n]), .None
 }
 
+// A Content-Length value: decimal digits only, so a list ("42, 42") is not
+// one.
 content_length_value :: proc(value: string) -> (length: i64, valid: bool) {
 	if len(value) == 0 {
 		return
@@ -1289,7 +1300,9 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 
 		parsed, valid := content_length_value(string(c.header_storage[h.value:h.value + h.length_value]))
 
-		if !valid || length >= 0 && length != parsed {
+		// One field line with one value: a list or a repeated line, even an
+		// identical one, is malformed, as on HTTP/1 and HTTP/2.
+		if !valid || length >= 0 {
 			client_message_error(c, stream, "response content length")
 			return
 		}
