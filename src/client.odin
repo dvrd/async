@@ -57,6 +57,13 @@ CLIENT_H3_TIMEOUT :: CLIENT_DEFAULT_TIMEOUT
 // Bounds a connection's graceful TLS close.
 @(private)
 CLIENT_CLOSE_TIMEOUT :: 5 * time.Second
+// The pause before the client dials again after a dial failed while other
+// connections were still expected to take the waiting requests; it doubles
+// with each failure in a row, up to CLIENT_DIAL_RETRY_MAX.
+@(private)
+CLIENT_DIAL_RETRY :: 100 * time.Millisecond
+@(private)
+CLIENT_DIAL_RETRY_MAX :: 2 * time.Second
 
 // Settings of a Client. Zero values select the defaults named.
 Client_Config :: struct {
@@ -109,6 +116,10 @@ Client :: struct {
 	// The last dial's TLS failure, for the queued exchanges that fail after it
 	// while another connection was still expected to take them.
 	_dial_tls:   TLS_Error,
+	// Dials that failed in a row, and when the next dial may start after
+	// one failed while other connections stayed (client_dial_failed).
+	_dial_failures: int,
+	_dial_retry:    Deadline,
 	// The first TCP connection said which protocol the origin speaks.
 	_known:      bool,
 	// The client's Streams were driven in this resume.
@@ -371,6 +382,12 @@ client_resume :: proc(c: ^Client) -> Resume_Result {
 		i += 1
 	}
 
+	if c._dial_retry != {} && client_waiting(c) && !deadline_expired(c._runtime, c._dial_retry) {
+		// The waiting requests are dialed for again then.
+		if sleep_until_earlier(c._runtime, c._dial_retry) == nil {
+			result = .Yield
+		}
+	}
 	for x in c._exchanges {
 		if x._state != .Queued || x._tcp_deadline == {} {
 			continue
@@ -1414,6 +1431,10 @@ client_dial_more :: proc(c: ^Client) -> Error {
 		   alive >= c._config.max_connections {
 			break
 		}
+		if c._dial_retry != {} && !deadline_expired(c._runtime, c._dial_retry) {
+			// A dial failed a moment ago: client_resume wakes at _dial_retry.
+			break
+		}
 		if dialing > 0 && !c._known {
 			// The first connection tells whether the origin speaks HTTP/2.
 			break
@@ -1481,6 +1502,7 @@ client_dial_step :: proc(
 	}
 	if error == nil {
 		c._known = true
+		c._dial_failures, c._dial_retry = 0, {}
 		if conn.stream.protocol == ALPN_H2 || client_prior_knowledge(c) {
 			config := c._config.http2
 			if config.allocator.procedure == nil {
@@ -1503,25 +1525,61 @@ client_dial_step :: proc(
 	tls := stream_tls_failure(&conn.stream)
 	stream_abort(&conn.stream)
 	conn.state = .Quiesce
+	client_dial_failed(c, conn, error, tls)
+
+	return .Yield, true
+}
+
+// After a dial failed: the waiting requests fail with it unless another
+// connection may still take them (one dialing, an HTTP/1.1 connection, an
+// HTTP/2 connection that takes new streams; not one draining after a GOAWAY).
+// When they keep waiting, the next dial waits CLIENT_DIAL_RETRY, doubled for
+// each failure in a row, so an origin that refuses connections is not dialed
+// again in a loop while those connections live.
+@(private)
+client_dial_failed :: proc(c: ^Client, conn: ^Client_Connection, error: Error, tls: TLS_Error) {
+	c._dial_failures += 1
 	others := false
 	for other in c._conns {
-		if other != conn &&
-		   (other.state == .Dialing ||
-				   other.state == .Idle ||
-				   other.state == .Busy ||
-				   other.state == .H2) {
+		if other == conn {
+			continue
+		}
+		#partial switch other.state {
+		case .Dialing, .Idle, .Busy:
 			others = true
+		case .H2:
+			if h2_client_open_allowed(&other.h2) {
+				others = true
+			}
 		}
 	}
 	if !others {
 		client_fail_queued(c, error, tls)
-	} else if tls != nil {
+		c._dial_retry = {}
+		return
+	}
+	if tls != nil {
 		// Another connection may still take the queued requests; should they
 		// fail, this TLS failure says why the dial did.
 		c._dial_tls = tls
 	}
+	pause := CLIENT_DIAL_RETRY
+	for _ in 1 ..< min(c._dial_failures, 8) {
+		pause *= 2
+	}
+	c._dial_retry = deadline_after(c._runtime, min(pause, CLIENT_DIAL_RETRY_MAX))
+}
 
-	return .Yield, true
+// Some request waits for a TCP connection.
+@(private)
+client_waiting :: proc(c: ^Client) -> bool {
+	for x in c._exchanges {
+		if x._state == .Queued {
+			return true
+		}
+	}
+
+	return false
 }
 
 @(private)

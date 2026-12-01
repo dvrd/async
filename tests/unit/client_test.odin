@@ -1,5 +1,6 @@
 package async
 
+import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -257,6 +258,64 @@ client_dials_within_its_limits :: proc(t: ^testing.T) {
 	append(&c._conns, &busy)
 	testing.expect_value(t, client_dial_more(&c), nil)
 	testing.expect_value(t, len(c._conns), 2)
+}
+
+// A dial that failed while another connection may still take the waiting
+// requests keeps them waiting but pauses the next dial, doubling with each
+// failure in a row, so a refusing origin is not dialed in a loop. With only
+// an HTTP/2 connection draining after a GOAWAY left, nothing can take them:
+// they fail with the dial.
+@(test)
+client_backs_off_after_a_failed_dial :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	c := Client {
+		_runtime = &r,
+		_config  = {protocols = {.HTTP1, .H2}, max_connections = 4},
+		_known   = true,
+	}
+	get := HTTP_Request {
+		method = .GET,
+	}
+	queued := Client_Exchange {
+		_state   = .Queued,
+		_request = &get,
+	}
+	failed := Client_Connection {
+		state = .Quiesce,
+	}
+	busy := Client_Connection {
+		state = .Busy,
+	}
+	append(&c._exchanges, &queued)
+	append(&c._conns, &failed, &busy)
+	defer delete(c._exchanges)
+	defer delete(c._conns)
+
+	now := deadline_after(&r, 0)
+	client_dial_failed(&c, &failed, net.Dial_Error.Refused, nil)
+	testing.expect_value(t, queued._state, Client_Exchange_State.Queued)
+	first := time.Duration(c._dial_retry.at - now.at)
+	testing.expectf(t, first >= CLIENT_DIAL_RETRY && first < CLIENT_DIAL_RETRY + time.Second, "the first pause: %v", first)
+	testing.expect_value(t, client_dial_more(&c), nil)
+	testing.expect_value(t, len(c._conns), 2)
+	client_dial_failed(&c, &failed, net.Dial_Error.Refused, nil)
+	second := time.Duration(c._dial_retry.at - now.at)
+	testing.expectf(t, second >= 2 * CLIENT_DIAL_RETRY, "the pause doubles: %v", second)
+	for _ in 0 ..< 10 {
+		client_dial_failed(&c, &failed, net.Dial_Error.Refused, nil)
+	}
+	testing.expectf(t, time.Duration(c._dial_retry.at - now.at) < CLIENT_DIAL_RETRY_MAX + time.Second, "the pause is capped")
+
+	// Only a draining HTTP/2 connection: the waiting request fails.
+	busy.state = .H2
+	busy.h2._driver.engine_ready = true
+	busy.h2._goaway = true
+	testing.expect(t, !h2_client_open_allowed(&busy.h2))
+	client_dial_failed(&c, &failed, net.Dial_Error.Refused, nil)
+	testing.expect_value(t, queued._state, Client_Exchange_State.Failed)
+	testing.expect_value(t, queued._error, Error(net.Dial_Error.Refused))
 }
 
 // A wait the HTTP/1.1 exchange cannot arm fails the exchange with the
