@@ -839,6 +839,11 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		fail(c, "authenticated reserved bits")
 		return .Protocol
 	}
+	// A packet with no frames is a PROTOCOL_VIOLATION (RFC 9000 section 12.4).
+	if pn == 0 {
+		fail(c, "packet without frames")
+		return .Protocol
+	}
 	parsed, ok := parse_frames(plain[:pn])
 	if !ok {
 		fail(c, "frame", 0x7)

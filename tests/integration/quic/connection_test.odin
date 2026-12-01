@@ -1046,7 +1046,7 @@ conn_reorder_duplicate_fin_and_reset_recovery :: proc(t: ^testing.T) {
 
 // Encode a real protected application packet with an independently selected
 // set of frames. No transport model helper constructs or parses its payload.
-raw_application_packet :: proc(t: ^testing.T, p: ^Pair, content: []u8) -> []u8 {
+raw_application_packet :: proc(t: ^testing.T, p: ^Pair, content: []u8, pn_length := 2) -> []u8 {
 	packet := make([]u8, quic.CONNECTION_MAX_DATAGRAM)
 	pn := p.client.model.spaces[2].next_send
 	hn, _, he := quic.short_header_encode_v1(
@@ -1054,7 +1054,7 @@ raw_application_packet :: proc(t: ^testing.T, p: ^Pair, content: []u8) -> []u8 {
 		{
 			destination_id = p.server.local_cid[:p.server.local_cid_len],
 			packet_number = u32(pn),
-			packet_number_length = 2,
+			packet_number_length = pn_length,
 			key_phase = p.client.hs.one_rtt_write.phase != 0,
 		},
 	)
@@ -2788,4 +2788,20 @@ conn_packet_with_many_frames_of_one_kind_is_processed :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect_value(t, limit, u64(2039))
+}
+
+// An authenticated 1-RTT packet with no frames at all is a PROTOCOL_VIOLATION
+// (RFC 9000 section 12.4). A 4-byte packet number leaves room for the header
+// protection sample with an empty payload.
+@(test)
+conn_empty_one_rtt_payload_is_a_protocol_violation :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	packet := raw_application_packet(t, p, nil, 4)
+	defer delete(packet)
+	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet), quic.Connection_Error.Protocol)
+	testing.expect_value(t, p.server.fail_code, u64(0xa))
+	testing.expect_value(t, p.server.reason, "packet without frames")
 }
