@@ -2,8 +2,10 @@
 package async_runtime
 
 import "core:net"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
+import "core:time"
 
 // posix_pair returns a connected nonblocking client and its blocking peer.
 posix_pair :: proc(t: ^testing.T) -> (client, peer: net.TCP_Socket, valid: bool) {
@@ -185,4 +187,114 @@ set_close_on_exec_sets_the_flag_once_and_reports_a_bad_descriptor :: proc(t: ^te
 
 	error := set_close_on_exec(net.TCP_Socket(-1))
 	testing.expect_value(t, error, Platform_Error.EBADF)
+}
+
+// A task that runs one operation on its adopted socket after the peer reset
+// the connection, and keeps what it got.
+Reset_Node :: struct {
+	runtime:   ^Runtime,
+	task:      Task,
+	socket:    Socket,
+	operation: enum {
+		Read,
+		Write,
+		Write_Parts,
+	},
+	deadline:  Deadline,
+	error:     Error,
+	calls:     int,
+	completed: sync.Sema,
+}
+
+reset_resume :: proc(p: rawptr) -> Resume_Result {
+	n := cast(^Reset_Node)p
+	chunk: [16 << 10]u8
+	for n.calls < 256 {
+		n.calls += 1
+		count: int
+		error: Error
+		switch n.operation {
+		case .Read:
+			count, error = read(n.socket, chunk[:], n.deadline)
+		case .Write:
+			count, error = write(n.socket, chunk[:], n.deadline)
+		case .Write_Parts:
+			parts := [3][]u8{chunk[:7], chunk[:], chunk[:100]}
+			count, error = write_parts(n.socket, parts[:], n.deadline)
+		}
+		if error == .Pending {
+			return .Waiting
+		}
+		if error != nil {
+			n.error = error
+			return .Done
+		}
+		if n.operation == .Read {
+			// Nothing was sent: a byte here is not the reset.
+			n.error = .Invalid_Config
+			return .Done
+		}
+	}
+
+	return .Done
+}
+
+// RFC 9293 section 3.10.7.4: an RST in ESTABLISHED makes outstanding receives
+// and sends fail with "reset". The peer aborts with SO_LINGER {1, 0}: a read
+// reports a connection error, not the orderly end (.EOF) and not a timeout; a
+// write and write_parts fail within a few calls with the socket's errno
+// (EPIPE or ECONNRESET), never by SIGPIPE (MSG_NOSIGNAL, and SO_NOSIGPIPE on
+// Darwin), which would end this process.
+@(test)
+operations_on_a_reset_connection_fail_without_a_signal :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	for operation in ([]int{0, 1, 2}) {
+		client, peer, valid := posix_pair(t)
+		if !valid {
+			return
+		}
+		runtime: Runtime
+		assert(init(&runtime, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+		n := new(Reset_Node)
+		defer free(n)
+		n.runtime = &runtime
+		n.operation = auto_cast operation
+		n.task = {
+			resume  = reset_resume,
+			on_done = proc(p: rawptr) {sync.sema_post(&(cast(^Reset_Node)p).completed)},
+			data    = n,
+		}
+		assert(register(&runtime, &n.task) == nil)
+		socket, error := adopt(&runtime, &n.task, client)
+		assert(error == nil)
+		n.socket = socket
+		n.deadline = deadline_after(&runtime, 3 * time.Second)
+		linger := posix.linger {
+			l_onoff  = 1,
+			l_linger = 0,
+		}
+		assert(posix.setsockopt(posix.FD(peer), posix.SOL_SOCKET, .LINGER, &linger, size_of(linger)) == .OK)
+		net.close(peer)
+		assert(wake(&runtime, &n.task) && start(&runtime) == nil)
+		completed := sync.sema_wait_with_timeout(&n.completed, 5 * time.Second)
+		if !completed {
+			shutdown(&runtime)
+			assert(join(&runtime) == nil)
+		}
+		assert(wait_idle(&runtime) == nil)
+		testing.expectf(t, completed, "%v did not end", n.operation)
+		testing.expectf(t, n.error != nil, "%v: no error", n.operation)
+		testing.expectf(t, n.error != .EOF, "%v: the reset read as the orderly end", n.operation)
+		testing.expectf(t, !is_timeout(n.error), "%v: %v is a timeout", n.operation, n.error)
+		_, system := n.error.(Platform_Error)
+		testing.expectf(t, system || is_network_error(n.error), "%v: %v is not a connection failure", n.operation, n.error)
+		if n.operation != .Read {
+			testing.expectf(t, n.calls <= 8, "%v: %d calls before the error", n.operation, n.calls)
+			when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+				code := n.error.(Platform_Error) or_else {}
+				testing.expectf(t, code == .EPIPE || code == .ECONNRESET, "%v: %v", n.operation, n.error)
+			}
+		}
+		assert(destroy(&runtime) == nil)
+	}
 }
