@@ -899,6 +899,12 @@ h1_server_answers_errors :: proc(t: ^testing.T) {
 			"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 			.Invalid_Header,
 		},
+		{
+			// "chunked" compares under ASCII folding only: KELVIN SIGN is no 'k'.
+			"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chun\u212Aed\r\n\r\n",
+			"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			.Invalid_Header,
+		},
 	}
 	for test in cases {
 		f := new(Fixture, runtime.heap_allocator())
