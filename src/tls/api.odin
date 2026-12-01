@@ -810,7 +810,7 @@ read :: proc(conn: ^Conn, dst: []u8) -> (received: int, err: Error) {
 	if failure == nil {
 		return
 	}
-	if failure == conn.handshake_error {
+	if conn != nil && failure == conn.handshake_error {
 		// The transfer ran the handshake, and it failed.
 		err = handshake_error(failure)
 	} else {
