@@ -11,11 +11,28 @@ package main
 //
 // ADDRESS is an IPv4 address; the port is picked. The program prints
 // "READY ADDRESS:PORT" once it listens and stops at end of input.
+//
+//   conform ws-client ADDRESS:PORT AUTHORITY [CASE...]
+//                        The websocket client against Autobahn's fuzzing
+//                        server (task interop:autobahn-client), over HTTP/1.1
+//                        through ws_dial_*: it echoes every message of each
+//                        case, one connection after another, then asks the
+//                        server to write its reports. Without CASE it runs
+//                        every case the server's spec selects (by number,
+//                        /getCaseCount); with them, those case ids only.
+//                        AUTHORITY is the Host it sends: the fuzzing server
+//                        refuses one whose port is not the port it listens
+//                        on inside its container, which a published port
+//                        changes. It
+//                        prints "CASE ID-OR-NUMBER REASON CODE PEER-CODE" per
+//                        case and exits 0 once the reports are written.
 
 import "core:fmt"
 import "core:mem"
 import "core:net"
 import "core:os"
+import "core:strconv"
+import "core:strings"
 import "core:sync"
 import "core:time"
 import async "shared:async"
@@ -148,8 +165,12 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 }
 
 main :: proc() {
+	if len(os.args) >= 4 && os.args[1] == "ws-client" {
+		client_main(os.args[2], os.args[3], os.args[4:])
+		return
+	}
 	if len(os.args) != 3 || (os.args[1] != "h2" && os.args[1] != "ws") {
-		fmt.eprintln("usage: conform h2|ws ADDRESS")
+		fmt.eprintln("usage: conform h2|ws ADDRESS | conform ws-client ADDRESS:PORT AUTHORITY [CASE...]")
 		os.exit(2)
 	}
 	address, parsed := net.parse_ip4_address(os.args[2])
@@ -203,4 +224,245 @@ main :: proc() {
 	sync.wait(&site.done)
 	async.shutdown(&runtime)
 	async.join(&runtime)
+}
+
+// ---- The client against Autobahn's fuzzing server ----
+
+// One websocket connection to the fuzzing server, on its own task: the dial,
+// the upgrade, the session until it ends, and the Stream's teardown.
+Connection :: struct {
+	task:      async.Task,
+	runtime:   ^async.Runtime,
+	host:      string,
+	port:      int,
+	authority: string,
+	path:      string,
+	// Echo every message (a case); otherwise keep the first text (the case
+	// count).
+	echo:      bool,
+	stream:    async.Stream,
+	dial:      async.WS_Dial,
+	session:   async.WS_Session,
+	phase:     Connection_Phase,
+	error:     async.Error,
+	first:     [64]u8,
+	first_n:   int,
+	close:     async.WS_Close,
+	closed:    bool,
+	done:      sync.Sema,
+}
+
+Connection_Phase :: enum {
+	Start,
+	Upgrade,
+	Session,
+	Teardown,
+}
+
+connection_events :: proc(c: ^Connection) -> async.WS_Events {
+	return {
+		on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
+			c := cast(^Connection)user
+			if c.echo {
+				_ = async.ws_session_message_send(s, message.kind, message.payload)
+			} else if c.first_n == 0 {
+				c.first_n = copy(c.first[:], message.payload)
+			}
+		},
+		on_close = proc(s: ^async.WS_Session, close: ^async.WS_Close, user: rawptr) {
+			c := cast(^Connection)user
+			c.close, c.closed = close^, true
+		},
+		user = c,
+	}
+}
+
+connection_resume :: proc(data: rawptr) -> async.Resume_Result {
+	c := cast(^Connection)data
+	switch c.phase {
+	case .Start:
+		config := async.WS_Dial_Config {
+			dial = async.Dial_Config{host = c.host, port = c.port, deadline = async.deadline_after(c.runtime, 30 * time.Second)},
+			options = {authority = c.authority, path = c.path},
+			session = {
+				max_frame_bytes = WS_BYTES,
+				max_message_bytes = WS_BYTES,
+				max_output_bytes = WS_BYTES,
+				max_fragments = WS_FRAGMENTS,
+				events = connection_events(c),
+			},
+		}
+		if error := async.ws_dial_begin(&c.dial, &c.task, &c.stream, config); error != nil {
+			c.error = error
+			async.stream_abort(&c.stream)
+			c.phase = .Teardown
+			return .Yield
+		}
+		c.phase = .Upgrade
+		fallthrough
+	case .Upgrade:
+		error := async.ws_dial_finish(&c.dial, &c.session)
+		if error == .Pending {
+			wait := async.ws_dial_wait(&c.dial)
+			if wait == .Pending {
+				return .Waiting
+			}
+			if wait == nil {
+				return .Yield
+			}
+			error = wait
+		}
+		async.ws_dial_destroy(&c.dial)
+		if error != nil {
+			c.error = error
+			async.stream_abort(&c.stream)
+			c.phase = .Teardown
+			return .Yield
+		}
+		c.phase = .Session
+		fallthrough
+	case .Session:
+		result := async.ws_session_resume(&c.session)
+		if result != .Done {
+			return result
+		}
+		// A client session ends once the server closed the Stream.
+		async.ws_session_destroy(&c.session)
+		c.phase = .Teardown
+		fallthrough
+	case .Teardown:
+		_ = async.stream_drive(&c.stream)
+		if async.stream_quiescent(&c.stream) {
+			return .Done
+		}
+		return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
+	}
+	return .Done
+}
+
+connection_cancel :: proc(data: rawptr) -> async.Resume_Result {
+	c := cast(^Connection)data
+	switch c.phase {
+	case .Start:
+		return .Done
+	case .Upgrade:
+		async.ws_dial_destroy(&c.dial)
+		async.stream_abort(&c.stream)
+		c.phase = .Teardown
+	case .Session:
+		if result := async.ws_session_cancel(&c.session); result != .Done {
+			return result
+		}
+		async.ws_session_destroy(&c.session)
+		c.phase = .Teardown
+	case .Teardown:
+	}
+	_ = async.stream_drive(&c.stream)
+	if async.stream_quiescent(&c.stream) {
+		return .Done
+	}
+	return .Waiting if async.stream_wait(&c.stream, false, false, {}) == .Pending else .Yield
+}
+
+// Runs one connection to path to its end.
+connection_run :: proc(runtime: ^async.Runtime, host: string, port: int, authority, path: string, echo: bool) -> ^Connection {
+	c := new(Connection)
+	c^ = {
+		runtime   = runtime,
+		host      = host,
+		port      = port,
+		authority = authority,
+		path      = path,
+		echo      = echo,
+	}
+	c.task = {
+		data = c,
+		resume = connection_resume,
+		on_cancel = connection_cancel,
+		on_done = proc(data: rawptr) {
+			c := cast(^Connection)data
+			async.stream_destroy(&c.stream)
+			sync.post(&c.done)
+		},
+	}
+	if error := async.spawn(runtime, &c.task); error != nil {
+		fmt.eprintln("conform: spawn:", error)
+		os.exit(1)
+	}
+	sync.wait(&c.done)
+	return c
+}
+
+client_main :: proc(target, authority: string, cases: []string) {
+	colon := strings.last_index_byte(target, ':')
+	port, parsed := 0, false
+	if colon > 0 {
+		port, parsed = strconv.parse_int(target[colon + 1:])
+	}
+	if !parsed {
+		fmt.eprintln("conform: not ADDRESS:PORT:", target)
+		os.exit(2)
+	}
+	host := target[:colon]
+
+	runtime: async.Runtime
+	if err := async.init(&runtime, {workers = 2, task_capacity = 64, io_capacity = 256}); err != nil {
+		fmt.eprintln(err)
+		os.exit(1)
+	}
+	defer async.destroy(&runtime)
+	async.start(&runtime)
+	defer {
+		async.shutdown(&runtime)
+		async.join(&runtime)
+	}
+
+	paths := make([dynamic]string)
+	labels := make([dynamic]string)
+	if len(cases) == 0 {
+		// The server may still be starting: its port can be published
+		// before it listens.
+		count := -1
+		for attempt in 0 ..< 60 {
+			c := connection_run(&runtime, host, port, authority, "/getCaseCount", false)
+			if c.error == nil && c.first_n > 0 {
+				count, _ = strconv.parse_int(string(c.first[:c.first_n]))
+				free(c)
+				break
+			}
+			fmt.eprintfln("conform: /getCaseCount attempt %d: %v", attempt + 1, c.error)
+			free(c)
+			time.sleep(time.Second)
+		}
+		if count < 0 {
+			fmt.eprintln("conform: the fuzzing server gave no case count")
+			os.exit(1)
+		}
+		fmt.printfln("CASES %d", count)
+		for n in 1 ..= count {
+			append(&paths, fmt.aprintf("/runCase?case=%d&agent=async", n))
+			append(&labels, fmt.aprintf("%d", n))
+		}
+	} else {
+		for id in cases {
+			append(&paths, fmt.aprintf("/runCase?casetuple=%s&agent=async", id))
+			append(&labels, id)
+		}
+	}
+	for path, i in paths {
+		c := connection_run(&runtime, host, port, authority, path, true)
+		if c.error != nil {
+			fmt.printfln("CASE %s failed %v", labels[i], c.error)
+		} else {
+			fmt.printfln("CASE %s %v %d %d", labels[i], c.close.reason, c.close.code, c.close.peer_code)
+		}
+		os.flush(os.stdout)
+		free(c)
+	}
+	c := connection_run(&runtime, host, port, authority, "/updateReports?agent=async", false)
+	defer free(c)
+	if c.error != nil {
+		fmt.eprintln("conform: /updateReports:", c.error)
+		os.exit(1)
+	}
 }

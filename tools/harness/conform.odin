@@ -1,8 +1,9 @@
 package main
 
-// The conformance suites: h2spec against the HTTP/2 server facade and
-// Autobahn|Testsuite against the websocket echo, both served by
-// tests/interop/conform. A case that fails is a failure of the command unless
+// The conformance suites: h2spec against the HTTP/2 server facade,
+// Autobahn|Testsuite's fuzzing client against the websocket echo, both served
+// by tests/interop/conform, and Autobahn's fuzzing server against the
+// websocket client that the same program runs. A case that fails is a failure of the command unless
 // the suite's expected list (tests/interop/conform/*.expected) names it with
 // its reason. A listed case that passes is reported, not failed: some of them
 // depend on timing.
@@ -40,6 +41,43 @@ for name, case in cases.items():
 print(json.dumps({"expected": expected, "cases": out}))
 '`
 
+// Runs in the Autobahn container for the client suite: the fuzzing server
+// listens on 9001 with the spec in $SPEC. Once it accepts connections the
+// script prints "READY" and every case id the spec selects, in the order of
+// the server's case numbers; then, for each line on stdin, one JSON object of
+// the cases the server has reported: the verdicts of each, and the texts of
+// those that did not pass. End of input stops it.
+AUTOBAHN_CLIENT_SCRIPT :: `echo "$SPEC" > /tmp/spec.json
+wstest -m fuzzingserver -s /tmp/spec.json -u 0 >&2 &
+python -c '
+import json, socket, time
+from autobahntestsuite.case import Cases, CaseCategories, CaseSubCategories, CaseSetname, CaseBasename
+from autobahntestsuite.caseset import CaseSet
+for _ in range(600):
+    try:
+        socket.create_connection(("127.0.0.1", 9001), 1).close()
+        break
+    except Exception:
+        time.sleep(0.5)
+spec = json.load(open("/tmp/spec.json"))
+print("READY " + json.dumps(CaseSet(CaseSetname, CaseBasename, Cases, CaseCategories, CaseSubCategories).parseSpecCases(spec)))
+'
+while read line; do python -c '
+import json, os
+cases = {}
+if os.path.exists("/tmp/reports/index.json"):
+    cases = json.load(open("/tmp/reports/index.json")).get("async", {})
+out = {}
+for name, case in cases.items():
+    row = {"behavior": case["behavior"], "behaviorClose": case["behaviorClose"]}
+    if row["behavior"] not in ("OK", "NON-STRICT", "INFORMATIONAL") or row["behaviorClose"] not in ("OK", "NON-STRICT", "INFORMATIONAL"):
+        report = json.load(open("/tmp/reports/" + case["reportfile"]))
+        for key in ("description", "expectation", "result", "resultClose"):
+            row[key] = report[key]
+    out[name] = row
+print(json.dumps(out))
+'; done`
+
 // The Autobahn runs after the first one that may run the cases it left out.
 // wstest opens one connection per case and abandons every case after the
 // first connection that fails to open; through Colima's user-mode network
@@ -54,6 +92,7 @@ Conform_Case :: struct {
 // (0.10.9, 12.* and 13.* excluded) runs; change them with the pins.
 CONFORM_H2SPEC_CASES :: 146
 CONFORM_AUTOBAHN_CASES :: 301
+CONFORM_AUTOBAHN_CLIENT_CASES :: 301
 
 conform_main :: proc() {
 	work := job_directory
@@ -81,6 +120,10 @@ conform_main :: proc() {
 		cases = conform_autobahn(work, binary)
 		expected_file = "autobahn.expected"
 		total = CONFORM_AUTOBAHN_CASES
+	case "interop-autobahn-client":
+		cases = conform_autobahn_client(work, binary)
+		expected_file = "autobahn-client.expected"
+		total = CONFORM_AUTOBAHN_CLIENT_CASES
 	}
 	expected := conform_expected(join(CONFORM_SOURCE, expected_file))
 	rows := array()
@@ -301,7 +344,11 @@ conform_autobahn :: proc(work, binary: string) -> []Conform_Case {
 	}
 	conform_server_stop(work, server)
 	require(len(missing) == 0, fmt.tprintf("Autobahn never ran %s", strings.join(missing[:], " ", context.temp_allocator)))
+	return conform_autobahn_cases(results)
+}
 
+// Each case's outcome from Autobahn's results, by case id.
+conform_autobahn_cases :: proc(results: map[string]j.Value) -> []Conform_Case {
 	ids := make([dynamic]string)
 	for id in results {
 		append(&ids, id)
@@ -328,6 +375,91 @@ conform_autobahn :: proc(work, binary: string) -> []Conform_Case {
 		append(&cases, c)
 	}
 	return cases[:]
+}
+
+conform_autobahn_client :: proc(work, binary: string) -> []Conform_Case {
+	docker := option("--docker", "docker")
+	image := option("--autobahn-image", AUTOBAHN_IMAGE)
+	// The client dials the container's port 9001, published on the host's
+	// loopback at a port Docker picks; the container needs no access to the
+	// host. 12.* and 13.* are permessage-deflate, as for the server.
+	name := fmt.tprintf("async-autobahn-client-%d", os.get_pid())
+	spec := `SPEC={"url": "ws://0.0.0.0:9001", "outdir": "/tmp/reports", "options": {"failByDrop": false}, "cases": ["*"], "exclude-cases": ["12.*", "13.*"], "exclude-agent-cases": {}}`
+	// --init: the script runs as process 1, which ignores the SIGTERM that
+	// stopping the docker client forwards to it.
+	container := child_start(
+		{
+			docker,
+			"run",
+			"-i",
+			"--rm",
+			"--init",
+			"--platform",
+			"linux/amd64",
+			"--name",
+			name,
+			"-p",
+			"127.0.0.1::9001",
+			"-e",
+			spec,
+			image,
+			"sh",
+			"-c",
+			AUTOBAHN_CLIENT_SCRIPT,
+		},
+		work,
+		interop_label("autobahn-server"),
+	)
+	ready := child_line(container, 600 * time.Second)
+	require(strings.has_prefix(ready, "READY "), fmt.tprintf("Autobahn fuzzing server: %s", ready))
+	listed, is_list := value_json(ready[len("READY "):]).(j.Array)
+	require(is_list, "Autobahn printed no case list")
+	expected := make([dynamic]string)
+	for id in listed {
+		append(&expected, text(id))
+	}
+	published := strings.trim_space(run({docker, "port", name, "9001/tcp"}, work, interop_label("port")))
+	// One line per address family; the first is the loopback asked for.
+	if newline := strings.index_byte(published, '\n'); newline >= 0 {
+		published = strings.trim_space(published[:newline])
+	}
+	require(strings.has_prefix(published, "127.0.0.1:"), fmt.tprintf("Autobahn's published port: %s", published))
+
+	results := make(map[string]j.Value)
+	missing := make([dynamic]string)
+	for attempt in 0 ..= AUTOBAHN_RETRIES {
+		label := interop_label("client" if attempt == 0 else fmt.tprintf("client-retry%d", attempt))
+		// The server checks that Host names the port it listens on.
+		command := make([dynamic]string)
+		append(&command, binary, "ws-client", published, "localhost:9001")
+		append(&command, ..missing[:])
+		delete(run(command[:], work, label, 1800 * time.Second))
+		child_send(container, "report")
+		cases, valid := value_json(child_line(container, 120 * time.Second)).(j.Object)
+		require(valid, "Autobahn printed no result object")
+		for id, result in cases {
+			results[id] = result
+		}
+		clear(&missing)
+		for id in expected {
+			if id not_in results {
+				append(&missing, id)
+			}
+		}
+		if len(missing) == 0 {
+			break
+		}
+		fmt.printfln(
+			"Autobahn reported %d of its %d cases; missing: %s",
+			len(expected) - len(missing),
+			len(expected),
+			strings.join(missing[:], " ", context.temp_allocator),
+		)
+	}
+	output, code := child_drain(container, 60 * time.Second)
+	require(code == 0, fmt.tprintf("Autobahn fuzzing server exited %d: %s", code, output))
+	require(len(missing) == 0, fmt.tprintf("Autobahn never ran %s", strings.join(missing[:], " ", context.temp_allocator)))
+	return conform_autobahn_cases(results)
 }
 
 // Runs the Autobahn container once over the cases that selection names and

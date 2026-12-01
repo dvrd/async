@@ -188,11 +188,12 @@ jobs:
           fi
 
   # The conformance suites (docs/testing.md): h2spec against the HTTP/2 server
-  # facade and Autobahn|Testsuite (Docker) against the websocket echo, each
-  # failing on a case its expected list in tests/interop/conform does not name.
+  # facade and Autobahn|Testsuite (Docker) against the websocket echo and the
+  # websocket client, each failing on a case its expected list in
+  # tests/interop/conform does not name.
   conformance:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       ASYNC_STRICT_ODIN: "1"
       TASK_VERSION: v3.40.1
@@ -232,3 +233,7 @@ jobs:
       - name: Run Autobahn|Testsuite
         if: ${{ !cancelled() }}
         run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:autobahn -- --report "$RUNNER_TEMP/autobahn.json"
+
+      - name: Run Autobahn|Testsuite against the client
+        if: ${{ !cancelled() }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:autobahn-client -- --report "$RUNNER_TEMP/autobahn-client.json"

@@ -174,6 +174,12 @@ tasks:
     cmds:
       - '{{.TOOLS}} interop-autobahn --odin {{.COMPILER}} {{.CLI_ARGS}}'
 
+  interop:autobahn-client:
+    desc: Run Autobahn|Testsuite's fuzzing server against the websocket client, in Docker (--report PATH)
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} interop-autobahn-client --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
   tools:h2spec:
     internal: true
     run: once

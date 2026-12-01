@@ -578,6 +578,32 @@ ws_session_protocol_error_closes_1002 :: proc(t: ^testing.T) {
 	testing.expect(t, !m.close.clean)
 }
 
+// A client fails the connection on a masked frame (RFC 6455 section 5.1: "A
+// client MUST close a connection if it detects a masked frame"): Close 1002,
+// masked as every frame a client writes.
+@(test)
+ws_session_client_refuses_a_masked_frame :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Client, {})
+	defer ws_session_destroy(&s)
+
+	ws_memory_send(&m, true, .Text, transmute([]u8)string("masked"), true)
+	m.inbound_end = true
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
+	testing.expect_value(t, len(m.messages), 0)
+	header, payload, ok := ws_memory_next(&m, true)
+	testing.expect(t, ok && header.opcode == .Close && header.masked, "a masked Close was written")
+	testing.expect(t, len(payload) >= 2 && u16(payload[0]) << 8 | u16(payload[1]) == 1002, "the Close carries 1002")
+	testing.expect_value(t, m.close.reason, WS_Close_Reason.Protocol_Error)
+	testing.expect_value(t, m.close.frame, websocket.Frame_Error.Unexpected_Masking)
+	testing.expect(t, !m.close.clean)
+}
+
 // Pull mode: a message waits for ws_session_message_next and holds reading back.
 @(test)
 ws_session_pull_mode :: proc(t: ^testing.T) {
