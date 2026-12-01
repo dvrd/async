@@ -343,6 +343,31 @@ client_dials_within_its_limits :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(c._conns), 2)
 }
 
+// A waiter cancelled while a dial it started is in flight leaves no counted
+// place behind: client_dial_more counts the queued requests alone, so the one
+// dial in flight serves the one request still waiting and nothing more is
+// dialed for the cancelled one.
+@(test)
+client_dial_more_counts_only_live_waiters :: proc(t: ^testing.T) {
+	c := Client {
+		_config = {protocols = {.HTTP1}, max_connections = 4},
+		_known  = true,
+	}
+	get := HTTP_Request {
+		method = .GET,
+	}
+	waiters := [2]Client_Exchange{{_state = .Queued, _request = &get}, {_state = .Failed, _request = &get, _cancelled = true, _error = .Host_Cancelled}}
+	dialing := Client_Connection {
+		state = .Dialing,
+	}
+	append(&c._exchanges, &waiters[0], &waiters[1])
+	append(&c._conns, &dialing)
+	defer delete(c._exchanges)
+	defer delete(c._conns)
+	testing.expect_value(t, client_dial_more(&c), nil)
+	testing.expect_value(t, len(c._conns), 1)
+}
+
 // A dial that failed while another connection may still take the waiting
 // requests keeps them waiting but pauses the next dial, doubling with each
 // failure in a row, so a refusing origin is not dialed in a loop. With only

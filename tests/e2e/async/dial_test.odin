@@ -477,3 +477,51 @@ dial_nil_roots_use_the_platform_roots :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 	testing.expect(t, async.certificate_destroy(store) == nil)
 }
+
+// A TLS dial to a plaintext HTTP server: the first record type, 'H' (0x48),
+// is no TLS content type, so the handshake fails at once with a TLS cause
+// (RFC 8446 section 5: an unexpected record type ends the connection), well
+// before the dial's deadline.
+@(test)
+dial_tls_to_a_plaintext_http_server_fails_at_once :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	roots := new(async.Cert_Pool, allocator)
+	defer free(roots, allocator)
+	if added, roots_error := async.cert_pool_parse(roots, ROOT, allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer async.cert_pool_destroy(roots)
+	r: async.Runtime
+	new_runtime(&r)
+	listener, port := loopback_listener()
+	defer net.close(listener)
+
+	client := new(Peer, allocator)
+	defer free(client, allocator)
+	client.client = true
+	client.timeout = 10 * time.Second
+	client.dial = {
+		host = "127.0.0.1",
+		port = port,
+		tls = async.Dial_TLS{server_name = SERVER_NAME, root_cas = roots},
+	}
+	start := time.tick_now()
+	peer_dial(client, &r)
+
+	accepted, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	defer net.close(accepted)
+	answer := "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+	_, _ = net.send_tcp(accepted, transmute([]u8)answer)
+
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
+	elapsed := time.tick_since(start)
+	testing.expectf(t, async.is_network_error(client.finish_error), "dial_finish: %v", client.finish_error)
+	testing.expectf(t, client.finish_error != .Deadline_Exceeded, "dial_finish: %v", client.finish_error)
+	testing.expectf(t, client.tls_error != nil, "stream_failure(...).tls: %v", client.tls_error)
+	testing.expectf(t, elapsed < 3 * time.Second, "failed after %v", elapsed)
+	testing.expect(t, client.quiescent_at_done)
+
+	end_runtime(t, &r)
+}
