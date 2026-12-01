@@ -1025,3 +1025,33 @@ handshake_without_server_name_requires_insecure_skip_verify :: proc(t: ^testing.
 		}
 	}
 }
+
+// A CertificateRequest may list more signature schemes than the client keeps
+// (RFC 8446 section 4.2.3 allows 2^15-1): the client keeps the ones it signs
+// with first, in the server's order, instead of refusing the request.
+@(test)
+certificate_request_with_many_schemes_keeps_the_supported_ones :: proc(t: ^testing.T) {
+	supported := [?]u16{0x0403, 0x0804, 0x0807}
+	message: [dynamic]u8
+	defer delete(message)
+	count := 40
+	list_size := 2 * count
+	body := 1 + 2 + 4 + 2 + list_size
+	append(&message, 13, 0, u8(body >> 8), u8(body), 0, u8((body - 3) >> 8), u8(body - 3))
+	append(&message, 0, 13, u8((list_size + 2) >> 8), u8(list_size + 2), u8(list_size >> 8), u8(list_size))
+	for i in 0 ..< count {
+		scheme := u16(0xfe00) + u16(i)
+		if i % 13 == 12 {
+			scheme = supported[i / 13]
+		}
+		append(&message, u8(scheme >> 8), u8(scheme))
+	}
+	conn: Conn
+	testing.expect_value(t, client_auth_request_decode(&conn, message[:]), nil)
+	testing.expect(t, conn.client_auth_requested)
+	testing.expect_value(t, conn.client_auth_scheme_count, 32)
+	for scheme, i in supported {
+		testing.expect_value(t, conn.client_auth_schemes[i], scheme)
+	}
+	testing.expect_value(t, conn.client_auth_schemes[3], u16(0xfe00))
+}

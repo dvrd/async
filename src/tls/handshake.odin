@@ -2651,14 +2651,10 @@ client_certificate_request_schemes :: proc(message: []u8) -> (Client_Certificate
 		seen[seen_n] = typ
 		seen_n += 1
 		if typ == 13 {
-			if n < 4 ||
-			   n & 1 != 0 ||
-			   int(authentication_u16(message, at)) != n - 2 ||
-			   (n - 2) / 2 > len(request.schemes) {
+			if n < 4 || n & 1 != 0 || int(authentication_u16(message, at)) != n - 2 {
 				return {}, .Malformed_Message
 			}
-			request.count = (n - 2) / 2
-			for i in 0 ..< request.count {request.schemes[i] = authentication_u16(message, at + 2 + 2 * i)}
+			request.count = certificate_request_schemes_keep(&request.schemes, message[at + 2:at + n])
 			have = true
 		}
 		at += n
@@ -2667,6 +2663,26 @@ client_certificate_request_schemes :: proc(message: []u8) -> (Client_Certificate
 		return {}, .Malformed_Message
 	}
 	return request, {}
+}
+
+// Keeps at most len(kept) of the schemes of a signature_algorithms list (two
+// bytes each): the ones this client signs with first, in the server's order,
+// then the others while room remains. A longer list is legal (RFC 8446
+// section 4.2.3 allows up to 2^15-1 schemes); the overflow is dropped rather
+// than the request refused. Returns how many were kept.
+@(private)
+certificate_request_schemes_keep :: proc(kept: ^[32]u16, list: []u8) -> int {
+	count := 0
+	for supported in ([]bool{true, false}) {
+		for i := 0; i + 1 < len(list) && count < len(kept); i += 2 {
+			scheme := authentication_u16(list, i)
+			if signature_scheme_offered(SIGNATURE_SCHEMES, Signature_Scheme(scheme)) == supported {
+				kept[count] = scheme
+				count += 1
+			}
+		}
+	}
+	return count
 }
 
 @(private)
