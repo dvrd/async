@@ -213,6 +213,55 @@ head_and_status_rules_override_content_length_framing :: proc(t: ^testing.T) {
 	}
 }
 
+// A reason phrase may carry HTAB and obs-text (RFC 9112 section 4), and a
+// field section holds at most http.MAX_HEADERS lines.
+@(test)
+response_reason_phrase_and_field_count :: proc(t: ^testing.T) {
+	head, _, e := response_header_decode(transmute([]u8)string("HTTP/1.1 200 \tA \x80\xff\r\n\r\n"))
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, head.status, 200)
+
+	for count in ([]int{http.MAX_HEADERS, http.MAX_HEADERS + 1}) {
+		builder := strings.builder_make(context.temp_allocator)
+		strings.write_string(&builder, "HTTP/1.1 204 No Content\r\n")
+		for _ in 0 ..< count {
+			strings.write_string(&builder, "X: v\r\n")
+		}
+		strings.write_string(&builder, "\r\n")
+		wire := strings.to_string(builder)
+		head, _, e = response_header_decode(transmute([]u8)wire)
+		if count <= http.MAX_HEADERS {
+			testing.expectf(t, e == nil && head.header_count == count, "%d fields: %v", count, e)
+		} else {
+			testing.expect_value(t, e, http.Error(.Header_Limit))
+		}
+	}
+	free_all(context.temp_allocator)
+}
+
+// The request encoder refuses a field name that is no token (RFC 9110
+// section 5.1), and writes a value that is empty, has inner SP and HTAB, or
+// obs-text, as given (section 5.5). An IPv6 literal URL gives a bracketed
+// Host (RFC 9112 section 3.2, RFC 3986 section 3.2.2).
+@(test)
+request_encoder_field_names_values_and_ipv6_host :: proc(t: ^testing.T) {
+	storage: [512]u8
+	for name in ([]string{"X\r\nY", "X\x00", "X Y", "X\"Y", "", "X:"}) {
+		_, refused := request_encode(storage[:], {method = .GET, url = "http://example.test/", headers = {{name, "v"}}})
+		testing.expectf(t, refused == http.HTTP_Error.Invalid_Header, "%q: %v", name, refused)
+	}
+	for value in ([]string{"", "a b\tc", "caf\xe9\x80"}) {
+		n, error := request_encode(storage[:], {method = .GET, url = "http://example.test/", headers = {{"X-A", value}}})
+		testing.expectf(t, error == nil, "%q: %v", value, error)
+		line := strings.concatenate({"\r\nX-A: ", value, "\r\n"}, context.temp_allocator)
+		testing.expectf(t, strings.contains(string(storage[:n]), line), "%q: %q", value, string(storage[:n]))
+	}
+	n, error := request_encode(storage[:], {method = .GET, url = "http://[::1]:8080/x"})
+	testing.expect_value(t, error, nil)
+	testing.expectf(t, strings.contains(string(storage[:n]), "\r\nHost: [::1]:8080\r\n"), "%q", string(storage[:n]))
+	free_all(context.temp_allocator)
+}
+
 // RFC 9112 section 5.2: a user agent MUST replace each obs-fold in a response
 // with SP before it reads the value. The decoder does so in its own buffer;
 // a server's request decoder still refuses obs-fold.
@@ -254,6 +303,12 @@ response_framing_rejects_ambiguity_and_preserves_partial_input :: proc(t: ^testi
 			{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n", .Conflicting_Framing},
 			{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", .Conflicting_Framing},
 			{"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", .Unsupported_Transfer_Encoding},
+			// Field lines of one name combine into one list (RFC 9112
+			// section 6.1); two Transfer-Encoding lines are refused.
+			{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n", .Conflicting_Framing},
+			// reason-phrase is HTAB, SP, VCHAR and obs-text (RFC 9112 section 4).
+			{"HTTP/1.1 200 A\x01\r\n\r\n", .Invalid_Status},
+			{"HTTP/1.1 200 A\x7f\r\n\r\n", .Invalid_Status},
 			// ASCII case folding only (U+212A KELVIN SIGN is not 'k').
 			{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chun\u212Aed\r\n\r\n", .Unsupported_Transfer_Encoding},
 			// Whitespace right after the status line folds into no field.
@@ -429,6 +484,9 @@ request_target_forms :: proc(t: ^testing.T) {
 	testing.expect(t, status == .None && head.path == "/x" && head.authority == "a.example")
 	head, status = request_head_decode("GET /x HTTP/1.0\r\n\r\n", storage[:])
 	testing.expect(t, status == .None && head.authority == "")
+	// "//" starts a path in origin-form; the authority is Host's.
+	head, status = request_head_decode("GET //user@host/is/a/path/ HTTP/1.1\r\nHost: a.example\r\n\r\n", storage[:])
+	testing.expect(t, status == .None && head.path == "//user@host/is/a/path/" && head.authority == "a.example")
 }
 
 // CONNECT asks for a tunnel the server does not open: 501 Not Implemented
@@ -1392,7 +1450,30 @@ REQUESTS :: [?]Request_Case {
 	{"lowercase method", "get / HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
 	{"extension method", "PURGE / HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
 	{"WebDAV method", "PROPFIND / HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
+	// Host and authority edges (RFC 9112 section 3.2, RFC 3986 section 3.2).
+	{"Host with port and no host", "GET / HTTP/1.1\r\nHost: :80\r\n\r\n", 400},
+	{"Host port 1", "GET / HTTP/1.1\r\nHost: localhost:1\r\n\r\n", 0},
+	{"Host port 65535", "GET / HTTP/1.1\r\nHost: localhost:65535\r\n\r\n", 0},
+	{"uppercase absolute-form host", "GET http://LoCaLHOsT/ HTTP/1.1\r\nHost: LoCaLHOsT\r\n\r\n", 0},
+	{"Host with pipes", "GET / HTTP/1.1\r\nHost: ho|st|\r\n\r\n", 400},
+	{"63-octet label", "GET / HTTP/1.1\r\nHost: " + LABEL_63 + ".example\r\n\r\n", 0},
+	{"64-octet label", "GET / HTTP/1.1\r\nHost: " + LABEL_63 + "a.example\r\n\r\n", 400},
+	{"253-octet host", "GET / HTTP/1.1\r\nHost: " + HOST_253 + "\r\n\r\n", 0},
+	{"254-octet host", "GET / HTTP/1.1\r\nHost: " + HOST_253 + "a\r\n\r\n", 400},
+	{"absolute-form 64-octet label", "GET http://" + LABEL_63 + "a.example/ HTTP/1.1\r\nHost: a\r\n\r\n", 400},
+	{"absolute-form 254-octet host", "GET http://" + HOST_253 + "a/ HTTP/1.1\r\nHost: a\r\n\r\n", 400},
+	{"absolute-form 253-octet host", "GET http://" + HOST_253 + "/ HTTP/1.1\r\nHost: a\r\n\r\n", 0},
+	// An origin-form path may start with "//": it is a path, never an
+	// authority (RFC 9110 section 4.1, RFC 9112 section 3.2.1).
+	{"origin-form starting with //", "GET //user@host/is/a/path/ HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
+	// A field value may be empty (RFC 9110 section 5.5).
+	{"empty field value", "GET / HTTP/1.1\r\nHost: example.com\r\nX:\r\n\r\n", 0},
 }
+
+// A 63-octet DNS label and a 253-octet name, the bounds RFC 1035 section
+// 2.3.4 sets (a name is 255 octets on the wire, 253 as text).
+LABEL_63 :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+HOST_253 :: LABEL_63 + "." + LABEL_63 + "." + LABEL_63 + "." + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 // The Upgrade profile writes the caller's Upgrade field and Connection: Upgrade.
 @(test)

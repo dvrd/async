@@ -8,9 +8,11 @@ import "core:fmt"
 
 @(test)
 chunk_extensions_remain_strict :: proc(t: ^testing.T) {
-	for valid in ([]string{"0", "ff", "a;name=value", "A;name=\"quoted value\""}) {
+	// chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+	// (RFC 9112 section 7.1.1); unknown extensions are ignored.
+	for valid in ([]string{"0", "ff", "a;name=value", "A;name=\"quoted value\"", "5 ; one ; two ; three;four;five", "6; hello=\"cool world\"", "5\t;\ta"}) {
 		_, e := chunk_size_decode(valid)
-		testing.expect_value(t, e, nil)
+		testing.expectf(t, e == nil, "%q: %v", valid, e)
 	}
 
 	// The RFC bounds the size, not its digits: leading zeros are any number.
@@ -190,6 +192,11 @@ chunk_stream_invalid_eof_and_sticky_error :: proc(t: ^testing.T) {
 			{"0\r\nContent-Length: 1\r\n\r\n", .Invalid_Trailer},
 			{"0\r\nCookie: spoof\r\n\r\n", .Invalid_Trailer},
 			{"0\r\n folded\r\n\r\n", .Invalid_Trailer},
+			// A trailer line is a field line (RFC 9112 section 7.1.2): one
+			// without a colon, or a value with DEL or NUL, is refused.
+			{"0\r\nbadtrailer\r\n\r\n", .Invalid_Trailer},
+			{"0\r\nX: abc\x7fxyz\r\n\r\n", .Invalid_Trailer},
+			{"0\r\nX: a\x00b\r\n\r\n", .Invalid_Trailer},
 			// A chunk line, data and the last line end in CRLF, never in a
 			// lone CR or LF (RFC 9112 section 7.1).
 			{"1\r\r\na\r\n", .Invalid_Chunk},
