@@ -458,6 +458,41 @@ ws_session_pull_mode :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_message_next(&s, &message), .EOF)
 }
 
+// Pull mode: the time the application holds a message, when the session reads
+// nothing, does not count against the peer's idle timeout; taking it starts
+// that timeout again.
+@(test)
+ws_session_pull_hold_is_not_idle :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {events = {user = &m}, idle_timeout = 30 * time.Millisecond, ping_interval = -1})
+	defer ws_session_destroy(&s)
+
+	ws_memory_send(&m, true, .Text, transmute([]u8)string("one"))
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect(t, s._held)
+	testing.expect_value(t, m.armed, Deadline{})
+	time.sleep(50 * time.Millisecond)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect_value(t, len(m.outbound), 0)
+	testing.expect_value(t, s._phase, WS_Phase.Open)
+
+	message: WS_Message
+	testing.expect_value(t, ws_session_message_next(&s, &message), nil)
+	testing.expect(t, string(message.payload) == "one")
+	testing.expect(t, !deadline_expired(&r, s._idle), "taking the message starts the idle timeout again")
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect_value(t, m.armed, s._idle)
+	// Without a message held, silence is idle again.
+	time.sleep(40 * time.Millisecond)
+	_ = ws_session_resume(&s)
+	ws_expect_close_code(t, &m, 1001)
+}
+
 // A message above max_message_bytes is a bound reached (.Capacity), not the
 // caller's configuration; a full queue is .Pending, with on_writable as its
 // wake (docs/errors.md, rows 7 and 10).

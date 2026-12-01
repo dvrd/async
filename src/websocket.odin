@@ -171,7 +171,8 @@ WS_Session_Config :: struct {
 	// Without any received byte; one frame from its first byte; one
 	// fragmented message from its first fragment; one written frame without
 	// progress; the peer's Close after ours, and each step of the transport's
-	// teardown. Each at most 24 hours. Zero is WS_DEFAULT_IDLE_TIMEOUT,
+	// teardown. The idle and ping clocks stand still while a message waits
+	// for ws_session_message_next. Each at most 24 hours. Zero is WS_DEFAULT_IDLE_TIMEOUT,
 	// WS_DEFAULT_FRAME_TIMEOUT, WS_DEFAULT_MESSAGE_TIMEOUT,
 	// WS_DEFAULT_WRITE_TIMEOUT and WS_DEFAULT_CLOSE_TIMEOUT.
 	idle_timeout:      time.Duration,
@@ -650,6 +651,10 @@ ws_session_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> Error {
 		payload = s._message.message[:],
 	}
 	s._held, s._taken = false, true
+	if s._phase == .Open && !s._close_queued {
+		// The hold was the application's time, not the peer's silence.
+		ws_activity(s)
+	}
 	ws_flush_outside(s)
 
 	return {}
@@ -962,7 +967,8 @@ ws_check_deadlines :: proc(s: ^WS_Session) -> bool {
 	if s._phase != .Open {
 		return false
 	}
-	if deadline_expired(r, s._idle) ||
+	paused := ws_idle_paused(s)
+	if (!paused && deadline_expired(r, s._idle)) ||
 	   deadline_expired(r, s._frame_deadline) ||
 	   deadline_expired(r, s._message_deadline) {
 		s._frame_deadline, s._message_deadline = {}, {}
@@ -973,7 +979,7 @@ ws_check_deadlines :: proc(s: ^WS_Session) -> bool {
 		ws_protocol_close(s, 1001, .Timeout)
 		return true
 	}
-	if s._ping_at != {} && deadline_expired(r, s._ping_at) {
+	if !paused && s._ping_at != {} && deadline_expired(r, s._ping_at) {
 		s._auto_ping = true
 		s._ping_at = deadline_after(r, s._config.ping_interval)
 		return true
@@ -990,8 +996,10 @@ ws_next_deadline :: proc(s: ^WS_Session) -> Deadline {
 	case .Opening:
 		wake = h2_earlier(wake, s._idle)
 	case .Open:
-		wake = h2_earlier(wake, s._idle)
-		wake = h2_earlier(wake, s._ping_at)
+		if !ws_idle_paused(s) {
+			wake = h2_earlier(wake, s._idle)
+			wake = h2_earlier(wake, s._ping_at)
+		}
 		wake = h2_earlier(wake, s._frame_deadline)
 		wake = h2_earlier(wake, s._message_deadline)
 	case .Closing:
@@ -1005,7 +1013,16 @@ ws_next_deadline :: proc(s: ^WS_Session) -> Deadline {
 	return wake
 }
 
-// Something arrived: the idle and ping timers start again.
+// Pull mode with a message held: the session reads nothing until the
+// application takes it, so the idle and ping timers, which measure the peer's
+// silence, stand still; ws_session_message_next starts them again.
+@(private)
+ws_idle_paused :: proc(s: ^WS_Session) -> bool {
+	return s._held && !s._close_queued
+}
+
+// Something arrived, or reading resumes after a held message: the idle and
+// ping timers start again.
 @(private)
 ws_activity :: proc(s: ^WS_Session) {
 	r := s._runtime
