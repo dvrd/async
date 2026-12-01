@@ -269,6 +269,10 @@ Server_Handshake_Error :: enum {
 	Allocation_Refused,
 	// The handshake ran out of event identities.
 	Event_Identity_Exhausted,
+	// No longer returned: a client that does not authenticate fails with
+	// the cause, an Authentication_Error (Empty_Certificate_List,
+	// Unexpected_Handshake_Type, Invalid_Signature, ...) or the x509.Error
+	// of its chain.
 	Client_Authentication_Failed,
 	Binder_Failed,
 	Finished_Failed,

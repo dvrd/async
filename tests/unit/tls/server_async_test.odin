@@ -2,6 +2,7 @@ package tls
 
 import "core:crypto/aead"
 import "core:crypto/x25519"
+import "core:crypto/x509"
 import "core:fmt"
 import "core:mem"
 import "core:net"
@@ -1609,6 +1610,97 @@ server_async_ignores_the_legacy_record_version :: proc(t: ^testing.T) {
 			testing.expect_value(t, result.error, nil)
 			testing.expect_value(t, string(buffer[:result.count]), "\x04\x05\x06")
 		}
+		tcp_test_close(t, &s, &stream, &a)
+	}
+}
+
+// Every failure the server answers names its alert (RFC 8446 section 6.2):
+// record_overflow for any record over its limit (section 5.2, 5.4),
+// protocol_version and illegal_parameter for a ClientHello's version and
+// compression (appendix D, section 4.1.2), and for a client that does not
+// authenticate, certificate_required, the chain's own alert, decrypt_error or
+// unexpected_message (section 4.4.2.4).
+@(test)
+server_async_alert_names_each_failure :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		failure: Error,
+		alert:   u8,
+	}{
+		{Server_Handshake_Error.No_Common_Protocol, 120},
+		{Server_Handshake_Error.Finished_Failed, 51},
+		{Server_Handshake_Error.Unsupported_Offer, 40},
+		{Server_Handshake_Error.Wrong_Level, 10},
+		{Handshake_Error.Malformed_Message, 50},
+		{Record_Error.Tag_Mismatch, 20},
+		{Record_Error.Ciphertext_Too_Short, 20},
+		{Record_Error.Invalid_Record_Version, 70},
+		{Record_Error.Ciphertext_Oversized, 22},
+		{Record_Error.Record_Oversized, 22},
+		{Record_Error.Inner_Plaintext_Oversized, 22},
+		{Record_Error.Unexpected_Content_Type, 10},
+		{Record_Error.Missing_Content_Type, 10},
+		{IO_Error.Invalid_Post_Handshake, 10},
+		{Hello_Error.Unsupported_TLS_Version, 70},
+		{Hello_Error.Invalid_Compression, 47},
+		{Authentication_Error.Empty_Certificate_List, 116},
+		{Authentication_Error.Unexpected_Handshake_Type, 10},
+		{Authentication_Error.Invalid_Signature, 51},
+		{Authentication_Error.Signature_Key_Mismatch, 51},
+		{Authentication_Error.Certificate_Verify_Length_Mismatch, 50},
+		{Authentication_Error.Unsupported_Signature_Scheme, 47},
+		{Authentication_Error.Invalid_Certificate_Usage, 42},
+		{Handshake_Error.Truncated, 50},
+		{x509.Error.Unknown_Authority, 48},
+		{x509.Error.Expired, 45},
+		{x509.Error.Not_Yet_Valid, 45},
+		{x509.Error.Unsupported_Algorithm, 43},
+		{x509.Error.Incompatible_Usage, 46},
+		{General_Error.Limit_Exceeded, 80},
+	}
+	for c in cases {
+		testing.expectf(t, server_async_alert(c.failure) == c.alert, "%v: %d", c.failure, server_async_alert(c.failure))
+	}
+}
+
+// A ClientHello without TLS 1.3 in supported_versions (here a TLS 1.2 one) is
+// answered protocol_version, one with legacy_version 0x0300 too, and one with
+// a compression method other than null illegal_parameter, in plaintext.
+@(test)
+server_async_refuses_a_client_hello_version_or_compression_with_its_alert :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	share := hello_test_share()
+	base := hello_test_extensions(share[:])
+	tls12 := []Hello_Test_Extension{{10, hello_test_groups[:]}, {13, hello_test_signatures[:]}}
+	for mode in 0 ..< 3 {
+		stream: TCP_Test_Stream
+		defer tcp_test_destroy(&stream)
+		a := TCP_Test_Audit {
+			backing = context.allocator,
+		}
+		s: Server_Async_Conn
+		tcp_test_init(t, &s, &stream, &a, store)
+		storage: [1024]u8
+		hello := hello_test_wire(storage[:], tls12 if mode == 0 else base[:])
+		if mode == 1 {
+			hello[4], hello[5] = 3, 0
+		}
+		if mode == 2 {
+			hello[46] = 1
+		}
+		tcp_test_plain(&stream, .Handshake, hello)
+		r: TCP_Test_Result
+		op := Server_Async_Handshake_Operation {
+			callback  = tcp_test_handshake,
+			user_data = &r,
+		}
+		engine_server_async_handshake(&s, &op)
+		tcp_test_run(&stream)
+		testing.expect_value(t, r.calls, 1)
+		testing.expect_value(t, r.error, net.Network_Error(net.Connection_Error.Protocol_Failed))
+		expected := "\x15\x03\x03\x00\x02\x02\x2f" if mode == 2 else "\x15\x03\x03\x00\x02\x02\x46"
+		testing.expectf(t, string(stream.output[:]) == expected, "mode %d: % x", mode, stream.output[:])
+		tcp_test_clean(t, &s, &a)
 		tcp_test_close(t, &s, &stream, &a)
 	}
 }

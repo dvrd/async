@@ -148,8 +148,56 @@ anti_replay_init :: proc(
 	return anti_replay_error(engine_anti_replay_init(owner, capacity, allocator))
 }
 
+// The alert for a ClientHello version or compression the server refuses, and
+// for a client that did not authenticate (RFC 8446 section 6.2): an empty
+// Certificate under Require_And_Verify_Client_Cert is certificate_required
+// (section 4.4.2.4), a chain is answered as the client's own chain errors
+// are (socket_chain_error), a CertificateVerify that does not verify is
+// decrypt_error, and a message other than the one due unexpected_message.
+// ok is false for any other failure.
+@(private, require_results)
+server_peer_failure_alert :: proc(failure: Error) -> (alert: Alert_Description, ok: bool) {
+	if cause, chain := failure.(x509.Error); chain {
+		return error_to_alert(socket_chain_error(cause)), true
+	}
+	#partial switch cause in failure {
+	case Hello_Error:
+		#partial switch cause {
+		case .Unsupported_TLS_Version:
+			return .Protocol_Version, true
+		case .Invalid_Compression:
+			return .Illegal_Parameter, true
+		}
+	case Handshake_Error:
+		#partial switch cause {
+		case .Truncated, .Length_Mismatch, .Message_Oversized:
+			// A client Certificate whose lengths disagree.
+			return .Decode_Error, true
+		}
+	case Authentication_Error:
+		#partial switch cause {
+		case .Empty_Certificate_List:
+			return .Certificate_Required, true
+		case .Unexpected_Handshake_Type:
+			return .Unexpected_Message, true
+		case .Certificate_Verify_Length_Mismatch, .Too_Many_Certificates:
+			return .Decode_Error, true
+		case .Unsupported_Signature_Scheme, .Invalid_Certificate_Context, .Unsupported_Certificate_Extension:
+			return .Illegal_Parameter, true
+		case .Invalid_Signature, .Signature_Key_Mismatch, .Invalid_Public_Key:
+			return .Decrypt_Error, true
+		case:
+			return .Bad_Certificate, true
+		}
+	}
+	return .Internal_Error, false
+}
+
 @(private, require_results)
 server_handshake_error :: proc(failure: Error) -> Error {
+	if alert, ok := server_peer_failure_alert(failure); ok {
+		return alert_to_error(.Fatal, alert)
+	}
 	// Invalid_State, Invalid_Config, Limit_Exceeded, Cancelled and
 	// Entropy_Unavailable are the facade's already, and so is what the
 	// Certificate refused.
@@ -708,6 +756,12 @@ engine_server_handshake_feed :: proc(
 		if decoded == .Limit {
 			e = .Limit_Exceeded
 		}
+		if decoded == .Unsupported_Version {
+			e = Hello_Error.Unsupported_TLS_Version
+		}
+		if decoded == .Invalid_Compression {
+			e = Hello_Error.Invalid_Compression
+		}
 		server_handshake_fail(owner, e)
 		return consumed, .Terminal, e
 	}
@@ -924,6 +978,12 @@ Server_Hello_Codec_Status :: enum {
 	Unsupported,
 	Limit,
 	Retry_Required, // Selected group offered without a share; owner may send one HRR.
+	// No TLS 1.3 in supported_versions, or a legacy_version of SSL 3.0 or
+	// lower (RFC 8446 appendix D): protocol_version.
+	Unsupported_Version,
+	// Compression methods other than the one null method (section 4.1.2):
+	// illegal_parameter.
+	Invalid_Compression,
 }
 
 Server_Client_Hello_Limits :: struct {
@@ -986,7 +1046,11 @@ server_client_hello_decode :: proc(wire: []u8, limits := Server_Client_Hello_Lim
 	if probe == .Need_Input {return {}, .Malformed}
 	if probe != .None {return {}, probe}
 	if len(wire) != size || size < 45 {return {}, .Malformed}
-	if hello_u16(wire, 4) != 0x0303 {return {}, .Malformed}
+	// legacy_version is not negotiated on when supported_versions is present
+	// (RFC 8446 section 4.2.1); SSL 3.0 and lower are refused outright
+	// (appendix D.5), and without TLS 1.3 in supported_versions any value
+	// is (appendix D.2).
+	if hello_u16(wire, 4) <= 0x0300 {return {}, .Unsupported_Version}
 	hello.wire, hello.random = wire, wire[6:38]
 	at := 39
 	session_size := int(wire[38])
@@ -997,8 +1061,13 @@ server_client_hello_decode :: proc(wire: []u8, limits := Server_Client_Hello_Lim
 	cipher_size := int(hello_u16(wire, at)); at += 2
 	if cipher_size < 2 || cipher_size%2 != 0 || cipher_size > len(wire)-at {return {}, .Malformed}
 	hello.cipher_suites = wire[at:at+cipher_size]; at += cipher_size
-	if len(wire)-at < 2 || wire[at] != 1 || wire[at+1] != 0 {return {}, .Malformed}
-	at += 2
+	if len(wire)-at < 1 {return {}, .Malformed}
+	compression_size := int(wire[at]); at += 1
+	if compression_size < 1 || compression_size > len(wire)-at {return {}, .Malformed}
+	// Judged once the version is known: a TLS 1.2 ClientHello is refused
+	// for its version first.
+	compression_null := compression_size == 1 && wire[at] == 0
+	at += compression_size
 	if len(wire)-at < 2 {return {}, .Malformed}
 	extension_size := int(hello_u16(wire, at)); at += 2
 	if extension_size != len(wire)-at {return {}, .Malformed}
@@ -1098,6 +1167,10 @@ server_client_hello_decode :: proc(wire: []u8, limits := Server_Client_Hello_Lim
 		}
 		if !valid {return {}, .Malformed}
 	}
+	// Before the checks of a TLS 1.3 offer, which a TLS 1.2 ClientHello
+	// (supported_groups without key_share, say) would fail as malformed.
+	if !server_hello_offer_contains(hello.versions, VERSION_TLS_1_3) {return {}, .Unsupported_Version}
+	if !compression_null {return {}, .Invalid_Compression}
 	if hello.has_psk && len(hello.psk_modes) == 0 || hello.early_data && !hello.has_psk {return {}, .Malformed}
 	// RFC 8446 4.2.8: key_share requires supported_groups; each entry must
 	// occur in supported_groups in the same relative order, without repeats.
@@ -1120,9 +1193,6 @@ server_client_hello_decode :: proc(wire: []u8, limits := Server_Client_Hello_Lim
 		group_cursor += 2
 		n += length
 	}
-	// Missing TLS 1.3/certificate offers are unsupported policy, allowing a
-	// well-formed PSK-only offer to be classified without pretending to select it.
-	if !server_hello_offer_contains(hello.versions, VERSION_TLS_1_3) {return {}, .Unsupported}
 	return hello, .None
 }
 
@@ -2328,17 +2398,17 @@ server_client_auth_clear :: proc(owner: ^Server_Handshake) {
 }
 
 @(private)
-server_client_auth_verify_chain :: proc(owner: ^Server_Handshake, message: []u8) -> bool {
+server_client_auth_verify_chain :: proc(owner: ^Server_Handshake, message: []u8) -> Error {
 	auth := owner._client_auth
 	certs, e := engine_server_certificates_parse(message, owner._allocator)
 	if e != nil {
-		return false
+		return e
 	}
 	auth.certs = certs
 	leaf := &auth.certs.chain[0]
 	owner._peer_expires = time.to_unix_seconds(leaf.not_after)
 	if leaf.has_key_usage && .Digital_Signature not_in leaf.key_usage {
-		return false
+		return Authentication_Error.Invalid_Certificate_Usage
 	}
 	inter: [MAX_SERVER_CERTIFICATES - 1]^x509.Certificate
 	for i in 1 ..< certs.count {inter[i - 1] = &auth.certs.chain[i]}
@@ -2358,24 +2428,25 @@ server_client_auth_verify_chain :: proc(owner: ^Server_Handshake, message: []u8)
 		owner._allocator,
 	)
 	if ce != .None {
-		return false
+		return ce
 	}
 	delete(chain, owner._allocator)
-	return true
+	return nil
 }
 
 @(private)
-server_client_auth_verify_signature :: proc(owner: ^Server_Handshake, message: []u8) -> bool {
+server_client_auth_verify_signature :: proc(owner: ^Server_Handshake, message: []u8) -> Error {
 	if len(message) < 8 || message[0] != 15 || handshake_body_size(message) + 4 != len(message) {
-		return false
+		return Authentication_Error.Certificate_Verify_Length_Mismatch
 	}
 	n := int(authentication_u16(message, 6))
 	if n == 0 || n != len(message) - 8 {
-		return false
+		return Authentication_Error.Certificate_Verify_Length_Mismatch
 	}
 	scheme := Signature_Scheme(authentication_u16(message, 4))
 	if scheme != .Rsa_Pss_Rsae_Sha256 && scheme != .Ecdsa_Secp256r1_Sha256 && scheme != .Ed25519 {
-		return false
+		// Not one the CertificateRequest listed.
+		return Authentication_Error.Unsupported_Signature_Scheme
 	}
 	digest_storage: [MAX_TRANSCRIPT_HASH_SIZE]u8
 	signed_storage: [MAX_CERTIFICATE_VERIFY_INPUT_SIZE]u8
@@ -2385,7 +2456,13 @@ server_client_auth_verify_signature :: proc(owner: ^Server_Handshake, message: [
 		false,
 	)
 	valid, e := authentication_signature_check(&owner._client_auth.certs.chain[0], scheme, signed, message[8:])
-	return valid && e == nil
+	if e != nil {
+		return e
+	}
+	if !valid {
+		return Authentication_Error.Invalid_Signature
+	}
+	return nil
 }
 
 @(private)
@@ -2422,8 +2499,8 @@ server_client_auth_feed :: proc(
 			owner._received += 1
 			consumed += 1
 			if owner._header[0] != expected {
-				server_handshake_fail(owner, .Client_Authentication_Failed)
-				return consumed, .Terminal, .Client_Authentication_Failed
+				server_handshake_fail(owner, Authentication_Error.Unexpected_Handshake_Type)
+				return consumed, .Terminal, Authentication_Error.Unexpected_Handshake_Type
 			}
 		}
 		if owner._received < 4 {
@@ -2461,21 +2538,22 @@ server_client_auth_feed :: proc(
 			empty := len(message) == 8 && message[4] == 0 && authentication_u24(message, 5) == 0
 			if empty {
 				if owner._config.client_auth.client_auth == .Require_And_Verify_Client_Cert {
-					server_handshake_fail(owner, .Client_Authentication_Failed)
-					return consumed, .Terminal, .Client_Authentication_Failed
+					// certificate_required (RFC 8446 section 4.4.2.4).
+					server_handshake_fail(owner, Authentication_Error.Empty_Certificate_List)
+					return consumed, .Terminal, Authentication_Error.Empty_Certificate_List
 				}
 				auth.stage = .Finished
 			} else {
-				if !server_client_auth_verify_chain(owner, message) {
-					server_handshake_fail(owner, .Client_Authentication_Failed)
-					return consumed, .Terminal, .Client_Authentication_Failed
+				if ce := server_client_auth_verify_chain(owner, message); ce != nil {
+					server_handshake_fail(owner, ce)
+					return consumed, .Terminal, ce
 				}
 				auth.stage = .Verify
 			}
 		} else {
-			if !server_client_auth_verify_signature(owner, message) {
-				server_handshake_fail(owner, .Client_Authentication_Failed)
-				return consumed, .Terminal, .Client_Authentication_Failed
+			if se := server_client_auth_verify_signature(owner, message); se != nil {
+				server_handshake_fail(owner, se)
+				return consumed, .Terminal, se
 			}
 			digest: sha2.Context_256
 			sha2.init_256(&digest)

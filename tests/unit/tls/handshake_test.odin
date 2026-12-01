@@ -7,6 +7,7 @@ import "core:crypto/hkdf"
 import "core:crypto/hash"
 import "core:crypto/rsa"
 import "core:crypto/sha2"
+import "core:crypto/x509"
 import "core:encoding/pem"
 import "core:mem"
 import "core:net"
@@ -95,7 +96,18 @@ mutual_tls_recordless_authentication_and_rejection :: proc(t: ^testing.T) {
 		panic("the trust roots did not load")
 	}
 	defer cert_pool_destroy(&roots)
-	for mode in 0 ..< 9 {
+	// What each failing mode fails with: the cause, which the server's alert
+	// follows (server_peer_failure_alert).
+	causes := [10]Error {
+		2  = Authentication_Error.Empty_Certificate_List,
+		3  = x509.Error.Incompatible_Usage,
+		4  = x509.Error.Expired,
+		5  = x509.Error.Unknown_Authority,
+		6  = Authentication_Error.Invalid_Signature,
+		7  = Server_Handshake_Error.Finished_Failed,
+		9  = Authentication_Error.Unexpected_Handshake_Type,
+	}
+	for mode in 0 ..< 10 {
 		policy := Client_Auth_Config {
 			client_auth  = .Require_And_Verify_Client_Cert,
 			client_cas = roots.roots[:roots.count],
@@ -119,6 +131,11 @@ mutual_tls_recordless_authentication_and_rejection :: proc(t: ^testing.T) {
 		}
 		if mode == 6 {
 			auth[len(auth) - 1] ~= 1
+		}
+		if mode == 9 {
+			// A Finished where the Certificate is due.
+			delete(auth)
+			auth = make([]u8, 0)
 		}
 		finished: [36]u8
 		_, fe := finished_encode(finished[:], secret, transcript_snapshot(&transcript))
@@ -156,7 +173,7 @@ mutual_tls_recordless_authentication_and_rejection :: proc(t: ^testing.T) {
 		} else if mode == 8 {
 			testing.expect_value(t, owner._phase, .Aborted)
 		} else {
-			testing.expect(t, cause != nil)
+			testing.expectf(t, cause == causes[mode], "mode %d: %v", mode, cause)
 			testing.expect(t, !server_handshake_peer_identity(&owner).authenticated)
 		}
 		delete(wire)

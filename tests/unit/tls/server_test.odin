@@ -683,7 +683,7 @@ server_client_hello_vectors_duplicates_and_retry :: proc(t: ^testing.T) {
 	testing.expect_value(t, missing_share, .Malformed)
 	exts[0].data = ([]u8){2, 3, 3}
 	_, version := server_client_hello_decode(hello_test_wire(storage[:], exts[:]))
-	testing.expect_value(t, version, .Unsupported)
+	testing.expect_value(t, version, .Unsupported_Version)
 }
 
 @(test)
@@ -786,8 +786,8 @@ server_client_hello_limits_legacy_and_relationships :: proc(t: ^testing.T) {
 	_, oversize := server_client_hello_decode(hello_test_wire(storage[:], exts[:]))
 	testing.expect_value(t, oversize, .Limit)
 	wire = hello_test_wire(storage[:], base[:])
-	legacy_offsets := []int{4, 38, 45, 46}
-	for at in legacy_offsets { 	// legacy version, session length, compression length/value
+	legacy_offsets := []int{38, 45}
+	for at in legacy_offsets { 	// session length, compression length
 		original := wire[at]
 		wire[at] = 0xff
 		_, bad := server_client_hello_decode(wire)
@@ -829,6 +829,94 @@ server_client_hello_limits_legacy_and_relationships :: proc(t: ^testing.T) {
 	for i in 5 ..< len(many) {many[i] = {u16(0x1000 + i), nil}}
 	_, count_limit := server_client_hello_decode(hello_test_wire(storage[:], many[:]))
 	testing.expect_value(t, count_limit, .Limit)
+}
+
+// RFC 8446 section 4.2.1, appendix D: supported_versions alone negotiates the
+// version, so a ClientHello without TLS 1.3 there is refused with
+// Unsupported_Version (protocol_version) before the checks of a TLS 1.3
+// offer, and legacy_version only matters at SSL 3.0 or lower. Section 4.1.2:
+// any compression but the one null method is Invalid_Compression
+// (illegal_parameter).
+@(test)
+server_client_hello_versions_and_compression :: proc(t: ^testing.T) {
+	storage: [1024]u8
+	share := hello_test_share()
+	base := hello_test_extensions(share[:])
+	legacy := [?]struct {
+		version:  u16,
+		expected: Server_Hello_Codec_Status,
+	}{{0x0301, .None}, {0x0302, .None}, {0xff03, .None}, {0x0300, .Unsupported_Version}, {0x0200, .Unsupported_Version}}
+	for c in legacy {
+		wire := hello_test_wire(storage[:], base[:])
+		wire[4], wire[5] = u8(c.version >> 8), u8(c.version)
+		_, status := server_client_hello_decode(wire)
+		testing.expectf(t, status == c.expected, "%x: %v", c.version, status)
+	}
+	// A TLS 1.2 ClientHello: no supported_versions, supported_groups without
+	// key_share; and one whose supported_versions lacks TLS 1.3.
+	tls12 := []Hello_Test_Extension{{10, hello_test_groups[:]}, {13, hello_test_signatures[:]}}
+	_, old := server_client_hello_decode(hello_test_wire(storage[:], tls12))
+	testing.expect_value(t, old, Server_Hello_Codec_Status.Unsupported_Version)
+	only12 := [?]u8{2, 3, 3}
+	versions := []Hello_Test_Extension{{43, only12[:]}, {10, hello_test_groups[:]}, {13, hello_test_signatures[:]}}
+	_, no13 := server_client_hello_decode(hello_test_wire(storage[:], versions))
+	testing.expect_value(t, no13, Server_Hello_Codec_Status.Unsupported_Version)
+	// Compression: the method byte, and two methods.
+	wire := hello_test_wire(storage[:], base[:])
+	testing.expect_value(t, wire[45], 1)
+	wire[46] = 1
+	_, method := server_client_hello_decode(wire)
+	testing.expect_value(t, method, Server_Hello_Codec_Status.Invalid_Compression)
+	wire[46] = 0
+	two: [1025]u8
+	copy(two[:45], wire[:45])
+	two[45], two[46], two[47] = 2, 1, 0
+	copy(two[48:], wire[47:])
+	body := len(wire) + 1 - 4
+	two[1], two[2], two[3] = u8(body >> 16), u8(body >> 8), u8(body)
+	_, methods := server_client_hello_decode(two[:len(wire) + 1])
+	testing.expect_value(t, methods, Server_Hello_Codec_Status.Invalid_Compression)
+	// The version is judged first.
+	tls12_wire := hello_test_wire(storage[:], tls12)
+	tls12_wire[46] = 1
+	_, both := server_client_hello_decode(tls12_wire)
+	testing.expect_value(t, both, Server_Hello_Codec_Status.Unsupported_Version)
+
+	// Through the handshake: each names its Hello_Error, and the facade the
+	// alert; a legacy_version of 0x0301 beside supported_versions proceeds.
+	for c in ([]struct {
+			version:     u16,
+			method:      u8,
+			tls12:       bool,
+			engine:      Error,
+			facade:      Error,
+		}{
+			{0x0303, 0, true, Hello_Error.Unsupported_TLS_Version, Protocol_Error.Protocol_Version},
+			{0x0300, 0, false, Hello_Error.Unsupported_TLS_Version, Protocol_Error.Protocol_Version},
+			{0x0303, 1, false, Hello_Error.Invalid_Compression, Protocol_Error.Illegal_Parameter},
+		}) {
+		hello := hello_test_wire(storage[:], tls12 if c.tls12 else base[:])
+		hello[4], hello[5] = u8(c.version >> 8), u8(c.version)
+		hello[46] = c.method
+		o: Server_Handshake
+		testing.expect_value(t, engine_server_handshake_init(&o, SERVER_HANDSHAKE_DEFAULT_CONFIG, context.allocator), nil)
+		_, status, e := engine_server_handshake_feed(&o, .Initial, hello)
+		testing.expect_value(t, status, Server_Handshake_Status.Terminal)
+		testing.expect_value(t, e, c.engine)
+		testing.expect_value(t, server_handshake_error(e), c.facade)
+		engine_server_handshake_destroy(&o)
+	}
+	{
+		a := Owner_Test_Audit {
+			backing = context.allocator,
+		}
+		o: Server_Handshake
+		hello := hello_test_wire(storage[:], base[:])
+		hello[4], hello[5] = 3, 1
+		owner_test_ready(t, &o, &a, hello)
+		engine_server_handshake_destroy(&o)
+		owner_test_clean(t, &a)
+	}
 }
 
 @(test)

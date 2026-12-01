@@ -762,6 +762,9 @@ server_async_shutdown_drive :: proc(s: ^Server_Async_Conn) {
 // The alert a server sends for the failure that ended the connection.
 @(private)
 server_async_alert :: proc(detail: Error) -> u8 {
+	if alert, ok := server_peer_failure_alert(detail); ok {
+		return u8(alert)
+	}
 	switch detail {
 	case .No_Common_Protocol:
 		return 120
