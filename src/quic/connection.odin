@@ -515,7 +515,13 @@ read :: proc(c: ^Connection, id: u64, dst: []u8) -> (int, bool, Connection_Error
 		buf.recv_base += u64(n)
 		if released {
 			buf.recv_credit += u64(n)
-			buf.credit_dirty = true
+			// With the final size known the stream needs no more credit (RFC
+			// 9000 section 13.3); the connection's still goes out in MAX_DATA.
+			if buf.recv_fin || buf.recv_reset {
+				c.max_data_dirty = true
+			} else {
+				buf.credit_dirty = true
+			}
 		}
 	}
 	fin := buf.recv_fin && buf.recv_base == buf.recv_final && buf.recv_n == 0

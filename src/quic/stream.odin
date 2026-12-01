@@ -337,7 +337,13 @@ mark_retry :: proc(c: ^Connection, t: Tx_Packet) {
 			return
 		}
 		if t.credit {
-			b.credit_dirty = true
+			// Once the final size is known MAX_STREAM_DATA stops (RFC 9000
+			// section 13.3); the lost packet's MAX_DATA is still sent again.
+			if b.recv_fin || b.recv_reset {
+				c.max_data_dirty = true
+			} else {
+				b.credit_dirty = true
+			}
 			return
 		}
 		win_retry(c, b, retained_range(b, t.offset, t.n))

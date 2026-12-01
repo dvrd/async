@@ -1037,3 +1037,50 @@ conn_stop_sending_frees_the_stream_only_when_the_reset_arrives :: proc(t: ^testi
 	testing.expect_value(t, p.server.model.recv_max_data, limit + 200)
 	testing.expect_value(t, p.client.model.max_data, limit + 200)
 }
+
+@(private)
+send_limit_of :: proc(c: ^quic.Connection, id: u64) -> u64 {
+	for b in c.bufs {
+		if b.used && b.id == id {
+			return b.send_limit
+		}
+	}
+	return 0
+}
+
+// RFC 9000 section 13.3: "An endpoint SHOULD stop sending MAX_STREAM_DATA
+// frames when the receiving part of the stream enters a 'Size Known' or
+// 'Reset Recvd' state." Once the FIN has arrived, neither a read nor the
+// loss of an earlier MAX_STREAM_DATA sends one; the connection credit the
+// read returns still goes out in MAX_DATA.
+@(test)
+conn_no_max_stream_data_after_the_final_size_is_known :: proc(t: ^testing.T) {
+	p := open_pair(t, many_stream_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	data: [100]u8
+	n, e := quic.write(p.client, 0, data[:], false)
+	testing.expect(t, n == 100 && e == .None)
+	settle(t, p)
+	initial := send_limit_of(p.client, 0)
+	limit := p.client.model.max_data
+	got: [50]u8
+	rn, _, re := quic.read(p.server, 0, got[:])
+	testing.expect(t, rn == 50 && re == .None)
+	// The MAX_STREAM_DATA for those 50 bytes is lost.
+	sent, se := post(p, p.server, {drop = true})
+	testing.expect(t, sent > 0 && se == .None)
+	n, e = quic.write(p.client, 0, []u8{'z'}, true)
+	testing.expect(t, n == 1 && e == .None)
+	sent, se = post(p, p.client, {})
+	testing.expect(t, sent > 0 && se == .None)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	rn, _, re = quic.read(p.server, 0, got[:])
+	testing.expect(t, rn == 50 && re == .None)
+	run_out(t, p)
+	testing.expect_value(t, send_limit_of(p.client, 0), initial)
+	testing.expect_value(t, p.client.model.max_data, limit + 100)
+	fin: bool
+	rn, fin, re = quic.read(p.server, 0, got[:])
+	testing.expect(t, rn == 1 && fin && re == .None)
+}
