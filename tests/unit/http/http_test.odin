@@ -206,6 +206,14 @@ url_parse_refuses_malformed_urls :: proc(t: ^testing.T) {
 			"http://h:+80/",
 			"http://h:-1/",
 			"http://h:80:80/",
+			// An empty port and port 0 name no service. HTTP/1's Host field and
+			// absolute-form target are refused for them too: they share
+			// url_authority_parse.
+			"http://h:/",
+			"http://h:0/",
+			"http://h:00/",
+			"http://[::1]:/",
+			"http://[::1]:0/",
 			"http://::1/",
 			"http://::1:8080/",
 			"http://[::1/",

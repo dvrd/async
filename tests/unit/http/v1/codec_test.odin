@@ -1240,6 +1240,14 @@ REQUESTS :: [?]Request_Case {
 	{"empty Host", "GET / HTTP/1.1\r\nHost: \r\n\r\n", 400},
 	{"Host path", "GET / HTTP/1.1\r\nHost: example.com/path\r\n\r\n", 400},
 	{"Host port overflow", "GET / HTTP/1.1\r\nHost: example.com:65536\r\n\r\n", 400},
+	// An empty port and port 0 name no service: refused, as url_parse refuses
+	// them in a URL (both share url_authority_parse).
+	{"Host empty port", "GET / HTTP/1.1\r\nHost: example.com:\r\n\r\n", 400},
+	{"Host port 0", "GET / HTTP/1.1\r\nHost: example.com:0\r\n\r\n", 400},
+	{"IPv6 Host empty port", "GET / HTTP/1.1\r\nHost: [::1]:\r\n\r\n", 400},
+	{"IPv6 Host port 0", "GET / HTTP/1.1\r\nHost: [::1]:0\r\n\r\n", 400},
+	{"absolute-form empty port", "GET http://example.com:/ HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"absolute-form port 0", "GET http://example.com:0/ HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
 	{"root-dot Host", "GET / HTTP/1.1\r\nHost: example.com.:8080\r\n\r\n", 0},
 	{"IPv6 Host", "GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n", 0},
 	{"IPv6 Host with IPv4 tail", "GET / HTTP/1.1\r\nHost: [::ffff:10.0.0.255]\r\n\r\n", 0},
