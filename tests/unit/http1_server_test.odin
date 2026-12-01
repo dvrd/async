@@ -197,3 +197,34 @@ h1_server_finishes_a_partial_continue_before_the_response :: proc(t: ^testing.T)
 	h1_answer(c, .Request_Timeout, .Deadline_Exceeded, .Deadline_Failed)
 	testing.expect(t, strings.has_prefix(string(c._out[:c._out_used]), "HTTP/1.1 408"))
 }
+
+// Two first calls of h1_server_shutdown at once: one call's deadline stands
+// whole, never the instant of one with the epoch of the other.
+@(test)
+h1_server_shutdown_first_deadline_stands_whole :: proc(t: ^testing.T) {
+	Race :: struct {
+		c:     H1_Server,
+		ready: sync.Barrier,
+	}
+	race := new(Race)
+	defer free(race)
+	mixed := 0
+	for _ in 0 ..< 2000 {
+		race.c = {}
+		race.c._self = &race.c
+		sync.barrier_init(&race.ready, 2)
+		other := thread.create_and_start_with_poly_data(race, proc(race: ^Race) {
+			sync.barrier_wait(&race.ready)
+			h1_server_shutdown(&race.c, {at = 2, epoch = 2})
+		})
+		sync.barrier_wait(&race.ready)
+		h1_server_shutdown(&race.c, {at = 1, epoch = 1})
+		thread.join(other)
+		thread.destroy(other)
+		stop := h1_server_stop(&race.c)
+		if u64(stop.at) != stop.epoch {
+			mixed += 1
+		}
+	}
+	testing.expect_value(t, mixed, 0)
+}

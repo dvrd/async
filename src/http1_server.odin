@@ -229,7 +229,9 @@ H1_Server :: struct {
 	_upgraded:      bool,
 	_taken:         bool,
 	_prefetched:    []u8,
-	// h1_server_shutdown, from any thread: the flag, then its deadline.
+	// h1_server_shutdown, from any thread: the call that claims _stopping
+	// stores the deadline, then raises the flag.
+	_stopping:      bool,
 	_shutdown:      bool,
 	_stop_at:       i64,
 	_stop_epoch:    u64,
@@ -711,7 +713,7 @@ h1_server_shutdown :: proc(c: ^H1_Server, deadline: Deadline) {
 	if c._self != c {
 		return
 	}
-	if !sync.atomic_load(&c._shutdown) {
+	if _, claimed := sync.atomic_compare_exchange_strong(&c._stopping, false, true); claimed {
 		sync.atomic_store(&c._stop_at, deadline.at)
 		sync.atomic_store(&c._stop_epoch, deadline.epoch)
 		sync.atomic_store(&c._shutdown, true)
