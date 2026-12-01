@@ -3,6 +3,7 @@ package http3
 import "core:encoding/hex"
 import "core:fmt"
 import "core:mem"
+import "core:strings"
 import "core:testing"
 import "shared:async/http/hpack"
 
@@ -1211,4 +1212,254 @@ qpack_invalid_references_name_their_error :: proc(t: ^testing.T) {
 @(private = "file")
 table_state :: proc(table: ^Table) -> [6]u64 {
 	return {table.insert_count, u64(table.live), u64(table.size), u64(table.capacity), u64(table.oldest), u64(table.used)}
+}
+
+
+// One encoder's output of the QIFS corpus (tests/testdata/qpack/qifs): the
+// decoder's table capacity and blocked-stream limit it encoded for.
+Qifs_Run :: struct {
+	name:     string,
+	wire:     []u8,
+	capacity: u32,
+	blocked:  int,
+}
+
+QIFS_DIR :: "../../../tests/testdata/qpack/qifs/"
+
+// The header lists of a QIF file: name TAB value lines, a blank line between
+// lists, # comments. The strings point into text.
+@(private = "file")
+qifs_lists :: proc(text: string) -> [dynamic][dynamic]Field {
+	lists: [dynamic][dynamic]Field
+	current: [dynamic]Field
+	rest := text
+
+	for line in strings.split_lines_iterator(&rest) {
+		if strings.has_prefix(line, "#") {
+			continue
+		}
+
+		if len(line) == 0 {
+			if len(current) > 0 {
+				append(&lists, current)
+				current = nil
+			}
+
+			continue
+		}
+
+		tab := strings.index_byte(line, '\t')
+		assert(tab > 0)
+		append(&current, Field{line[:tab], line[tab + 1:], false})
+	}
+
+	if len(current) > 0 {
+		append(&lists, current)
+	}
+
+	return lists
+}
+
+@(private = "file")
+qifs_big_endian :: proc(src: []u8) -> u64 {
+	value: u64
+
+	for octet in src {
+		value = value << 8 | u64(octet)
+	}
+
+	return value
+}
+
+// Decodes one run in the QPACK offline interop framing: records of a 64-bit
+// stream ID, a 32-bit length and that many octets, stream 0 carrying the
+// encoder stream and stream n the field section of the nth header list. A
+// section that refers to entries not yet inserted waits, as a blocked stream
+// does, until encoder-stream input inserts them.
+@(private = "file")
+qifs_decode :: proc(t: ^testing.T, run: Qifs_Run, lists: [][dynamic]Field) {
+	entries := make([]Entry, run.capacity / 32 + 1)
+	defer delete(entries)
+	storage := make([]u8, max(run.capacity, 1))
+	defer delete(storage)
+	blocked := make([]Blocked_Stream, run.blocked)
+	defer delete(blocked)
+	limits := DEFAULT_LIMITS
+	limits.max_blocked_streams = max(limits.max_blocked_streams, run.blocked)
+	dec: Decoder
+
+	if !testing.expectf(t, decoder_init(&dec, entries, storage, blocked, run.capacity, nil, limits) == nil, "%s: decoder", run.name) {
+		return
+	}
+
+	Pending :: struct {
+		id:      u64,
+		section: []u8,
+	}
+	pending: [dynamic]Pending
+	defer delete(pending)
+	instructions: [dynamic]u8
+	defer delete(instructions)
+	scratch := make([]u8, 32 * 1024)
+	defer delete(scratch)
+	fields: [128]Field
+	field_storage := make([]u8, 64 * 1024)
+	defer delete(field_storage)
+	decoded := 0
+
+	// Decodes one section: false while it waits for inserts.
+	attempt :: proc(t: ^testing.T, run: Qifs_Run, dec: ^Decoder, lists: [][dynamic]Field, fields: []Field, field_storage: []u8, id: u64, section: []u8, decoded: ^int) -> bool {
+		count, _, consumed, _, error, _ := block_decode(dec, id, section, fields, field_storage, true)
+
+		if error == .Blocked {
+			return false
+		}
+
+		decoded^ += 1
+
+		if !testing.expectf(t, error == nil && consumed == len(section), "%s: stream %d: %v", run.name, id, error) {
+			return true
+		}
+
+		if !testing.expectf(t, id >= 1 && int(id) <= len(lists), "%s: stream %d past the %d header lists", run.name, id, len(lists)) {
+			return true
+		}
+
+		want := lists[id - 1][:]
+
+		if !testing.expectf(t, count == len(want), "%s: stream %d: %d fields, want %d", run.name, id, count, len(want)) {
+			return true
+		}
+
+		for field, i in fields[:count] {
+			testing.expectf(
+				t,
+				field.name == want[i].name && field.value == want[i].value,
+				"%s: stream %d field %d: %q: %q, want %q: %q",
+				run.name,
+				id,
+				i,
+				field.name,
+				field.value,
+				want[i].name,
+				want[i].value,
+			)
+		}
+
+		return true
+	}
+
+	// The corpus predates RFC 9204's initial capacity of zero: its encoders
+	// may insert without a Set Dynamic Table Capacity, taking the table at
+	// its maximum from the start. A peer that follows RFC 9204 sends that
+	// instruction first, as some of these encoders do; it comes first here.
+	if run.capacity > 0 {
+		set: [8]u8
+		n, encoded := integer_encode(set[:], u64(run.capacity), 5, 0x20)
+		assert(encoded == nil)
+		testing.expect(t, qpack_feed(&dec.table, set[:n], scratch, dec.limits) == nil)
+	}
+
+	wire := run.wire
+
+	for len(wire) > 0 {
+		if !testing.expectf(t, len(wire) >= 12, "%s: %d octets after the last record", run.name, len(wire)) {
+			return
+		}
+
+		id := qifs_big_endian(wire[:8])
+		length := int(qifs_big_endian(wire[8:12]))
+
+		if !testing.expectf(t, len(wire) - 12 >= length, "%s: record of %d octets cut short", run.name, length) {
+			return
+		}
+
+		data := wire[12:12 + length]
+		wire = wire[12 + length:]
+
+		if id != 0 {
+			if !attempt(t, run, &dec, lists, fields[:], field_storage, id, data, &decoded) {
+				testing.expectf(t, run.blocked > 0, "%s: stream %d blocked with no blocked streams allowed", run.name, id)
+				append(&pending, Pending{id, data})
+			}
+
+			continue
+		}
+
+		append(&instructions, ..data)
+		used := 0
+
+		for used < len(instructions) {
+			n, error, _ := encoder_stream_decode(&dec.table, instructions[used:], scratch, dec.limits, false)
+
+			if error == .Need_Input {
+				break
+			}
+
+			if !testing.expectf(t, error == nil && n > 0, "%s: encoder stream: %v", run.name, error) {
+				return
+			}
+
+			used += n
+		}
+
+		remove_range(&instructions, 0, used)
+
+		for i := 0; i < len(pending); {
+			if attempt(t, run, &dec, lists, fields[:], field_storage, pending[i].id, pending[i].section, &decoded) {
+				ordered_remove(&pending, i)
+			} else {
+				i += 1
+			}
+		}
+	}
+
+	testing.expectf(t, len(pending) == 0 && len(instructions) == 0, "%s: %d sections still blocked, %d encoder octets left", run.name, len(pending), len(instructions))
+	testing.expectf(t, decoded == len(lists), "%s: %d sections decoded, want %d", run.name, decoded, len(lists))
+}
+
+// Field sections and encoder streams from other QPACK encoders (F5, ls-qpack,
+// nghttp3, proxygen, qthingey, quinn) for the netbsd header lists of the QIFS
+// corpus decode to those lists: static only (table 0), a small table (256)
+// with no blocked streams, and a 4096-octet table with 100 blocked streams,
+// with and without the encoder assuming immediate acknowledgements.
+@(test)
+qpack_decodes_the_qifs_corpus :: proc(t: ^testing.T) {
+	lists := qifs_lists(#load(QIFS_DIR + "netbsd.qif", string))
+	defer {
+		for list in lists {
+			delete(list)
+		}
+
+		delete(lists)
+	}
+	testing.expect(t, len(lists) > 0)
+	runs := [?]Qifs_Run {
+		{"f5.netbsd.out.256.0.0", #load(QIFS_DIR + "f5.netbsd.out.256.0.0"), 256, 0},
+		{"f5.netbsd.out.4096.100.0", #load(QIFS_DIR + "f5.netbsd.out.4096.100.0"), 4096, 100},
+		{"f5.netbsd.out.4096.100.1", #load(QIFS_DIR + "f5.netbsd.out.4096.100.1"), 4096, 100},
+		{"ls-qpack.netbsd.out.0.0.0", #load(QIFS_DIR + "ls-qpack.netbsd.out.0.0.0"), 0, 0},
+		{"ls-qpack.netbsd.out.256.0.0", #load(QIFS_DIR + "ls-qpack.netbsd.out.256.0.0"), 256, 0},
+		{"ls-qpack.netbsd.out.4096.100.0", #load(QIFS_DIR + "ls-qpack.netbsd.out.4096.100.0"), 4096, 100},
+		{"ls-qpack.netbsd.out.4096.100.1", #load(QIFS_DIR + "ls-qpack.netbsd.out.4096.100.1"), 4096, 100},
+		{"nghttp3.netbsd.out.0.0.0", #load(QIFS_DIR + "nghttp3.netbsd.out.0.0.0"), 0, 0},
+		{"nghttp3.netbsd.out.256.0.0", #load(QIFS_DIR + "nghttp3.netbsd.out.256.0.0"), 256, 0},
+		{"nghttp3.netbsd.out.4096.100.0", #load(QIFS_DIR + "nghttp3.netbsd.out.4096.100.0"), 4096, 100},
+		{"nghttp3.netbsd.out.4096.100.1", #load(QIFS_DIR + "nghttp3.netbsd.out.4096.100.1"), 4096, 100},
+		{"proxygen.netbsd.out.256.0.0", #load(QIFS_DIR + "proxygen.netbsd.out.256.0.0"), 256, 0},
+		{"proxygen.netbsd.out.4096.100.0", #load(QIFS_DIR + "proxygen.netbsd.out.4096.100.0"), 4096, 100},
+		{"proxygen.netbsd.out.4096.100.1", #load(QIFS_DIR + "proxygen.netbsd.out.4096.100.1"), 4096, 100},
+		{"qthingey.netbsd.out.0.0.0", #load(QIFS_DIR + "qthingey.netbsd.out.0.0.0"), 0, 0},
+		{"qthingey.netbsd.out.256.0.0", #load(QIFS_DIR + "qthingey.netbsd.out.256.0.0"), 256, 0},
+		{"qthingey.netbsd.out.4096.100.0", #load(QIFS_DIR + "qthingey.netbsd.out.4096.100.0"), 4096, 100},
+		{"qthingey.netbsd.out.4096.100.1", #load(QIFS_DIR + "qthingey.netbsd.out.4096.100.1"), 4096, 100},
+		{"quinn.netbsd.out.0.0.0", #load(QIFS_DIR + "quinn.netbsd.out.0.0.0"), 0, 0},
+		{"quinn.netbsd.out.256.0.0", #load(QIFS_DIR + "quinn.netbsd.out.256.0.0"), 256, 0},
+		{"quinn.netbsd.out.4096.100.0", #load(QIFS_DIR + "quinn.netbsd.out.4096.100.0"), 4096, 100},
+		{"quinn.netbsd.out.4096.100.1", #load(QIFS_DIR + "quinn.netbsd.out.4096.100.1"), 4096, 100},
+	}
+
+	for run in runs {
+		qifs_decode(t, run, lists[:])
+	}
 }
