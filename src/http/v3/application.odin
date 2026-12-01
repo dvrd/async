@@ -391,8 +391,33 @@ live_stream_drop :: proc(s: ^Live, id: u64) {
 	}
 }
 
+// Whether the peer sent STOP_SENDING for one of this endpoint's own
+// unidirectional streams among ids. Neither endpoint may ask the other to
+// close its control or QPACK streams (RFC 9114 section 6.2.1, RFC 9204
+// section 4.2), and the transport answers a STOP_SENDING with a reset, so such
+// a stream is closed: H3_CLOSED_CRITICAL_STREAM, whether or not anything more
+// is written on it. An id not yet opened (zero) names no local stream.
+critical_stream_stopped :: proc(transport: ^quic.Connection, ids: ..u64) -> bool {
+	for id in ids {
+		if id & 2 == 0 {
+			continue
+		}
+
+		if _, stopped := quic.receive_stop_error(transport, id); stopped {
+			return true
+		}
+	}
+
+	return false
+}
+
 live_receive_application :: proc(s: ^Live) {
 	if !request_phase_tick_at(s, transport_now()) {
+		return
+	}
+
+	if critical_stream_stopped(&s.transport, s.control.id, s.encoder.id, s.decoder.id) {
+		die_h3(s, "critical stream stopped", connection_error(.H3_Closed_Critical_Stream))
 		return
 	}
 
@@ -1264,6 +1289,11 @@ live_write_out :: proc(s: ^Live, out: ^Out_Stream) {
 	)
 
 	if e != .None && !stream_write_wait(e) {
+		if critical_stream_stopped(&s.transport, out.id) {
+			die_h3(s, "critical stream stopped", connection_error(.H3_Closed_Critical_Stream))
+			return
+		}
+
 		die(s, "control write")
 		return
 	}
@@ -2072,6 +2102,10 @@ client_adopt :: proc(c: ^Client) -> bool {
 	return true
 }
 client_application_receive :: proc(c: ^Client) -> bool {
+	if critical_stream_stopped(&c.transport, c.control.id, c.encoder_out.id, c.decoder_out.id) {
+		return client_fail_code(c, .Protocol, "critical stream stopped", .H3_Closed_Critical_Stream)
+	}
+
 	after: Maybe(u64)
 
 	for {
@@ -2287,6 +2321,10 @@ client_application_out :: proc(c: ^Client, out: ^Out_Stream) -> bool {
 	)
 
 	if e != .None && !stream_write_wait(e) {
+		if critical_stream_stopped(&c.transport, out.id) {
+			return client_fail_code(c, .Protocol, "critical stream stopped", .H3_Closed_Critical_Stream)
+		}
+
 		return client_fail(c, .Protocol, "control write")
 	}
 

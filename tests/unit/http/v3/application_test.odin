@@ -706,6 +706,75 @@ qpack_only_known_critical_stream_resets_are_connection_errors :: proc(t: ^testin
 	}
 }
 
+// A STOP_SENDING for this endpoint's own control, QPACK encoder or QPACK
+// decoder stream closes the connection with H3_CLOSED_CRITICAL_STREAM at the
+// next receive turn, though nothing more is written on it (RFC 9114 section
+// 6.2.1, RFC 9204 section 4.2). One for a request stream is that request's
+// cancellation alone.
+@(test)
+h3_peer_stop_sending_on_a_local_critical_stream_is_a_connection_error :: proc(t: ^testing.T) {
+	Case :: struct {
+		server_id, client_id: u64,
+		critical:             bool,
+	}
+
+	for sample in ([]Case{{3, 2, true}, {7, 6, true}, {11, 10, true}, {0, 0, false}}) {
+		server := new(Live)
+		assert(qpack_transport_init(&server.qpack, &server.enc, &server.dec, {}) == nil)
+		server.transport.initialized = true
+		server.control.id = 3
+		server.encoder.id = 7
+		server.decoder.id = 11
+		server.transport.bufs[0] = {
+			used                = true,
+			id                  = sample.server_id,
+			stop                = true,
+			received_stop_error = u64(Error_Code.H3_Request_Cancelled),
+		}
+
+		if !sample.critical {
+			server.in_streams[0] = {
+				used   = true,
+				id     = 0,
+				opened = true,
+				class  = .Request,
+			}
+		}
+
+		live_receive_application(server)
+		testing.expectf(t, server.dead == sample.critical, "server stream %d: dead %v (%q)", sample.server_id, server.dead, server.reason)
+
+		if sample.critical {
+			testing.expectf(t, strings.contains(server.reason, "H3_Closed_Critical_Stream"), "server stream %d: %q", sample.server_id, server.reason)
+		}
+
+		qpack_transport_destroy(&server.qpack)
+		free(server)
+
+		client := new(Client)
+		assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
+		client.transport.initialized = true
+		client.control.id = 2
+		client.encoder_out.id = 6
+		client.decoder_out.id = 10
+		client.transport.bufs[0] = {
+			used                = true,
+			id                  = sample.client_id,
+			stop                = true,
+			received_stop_error = u64(Error_Code.H3_Request_Cancelled),
+		}
+		accepted := client_application_receive(client)
+		reason := string(client.reason_buf[:client.reason_len])
+
+		if sample.critical {
+			testing.expectf(t, !accepted && client.dead && reason == "critical stream stopped", "client stream %d: %v %q", sample.client_id, client.dead, reason)
+		}
+
+		qpack_transport_destroy(&client.qpack)
+		free(client)
+	}
+}
+
 // A control, QPACK encoder or QPACK decoder stream the server ends with FIN
 // fails the client's connection as H3_CLOSED_CRITICAL_STREAM (RFC 9114
 // section 6.2.1, RFC 9204 section 4.2); a reserved (grease) stream that ends
