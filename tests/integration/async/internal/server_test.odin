@@ -238,6 +238,76 @@ server_closes_a_socket_past_max_connections :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._handshakes, 0)
 }
 
+// A flood of connections does not keep the accept task on its worker: one
+// server_accept takes SERVER_ACCEPT_BATCH sockets and yields, and the next
+// takes the rest and waits for more. The probe allocator refuses each
+// connection, so every admitted socket counts one allocation and is closed.
+@(test)
+server_accepts_a_bounded_batch_per_resume :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	QUEUED :: SERVER_ACCEPT_BATCH + 8
+	Probe :: struct {
+		r:            Runtime,
+		task:         Task,
+		s:            Server,
+		probe:        Server_Admit_Probe,
+		first, again: Resume_Result,
+		after_first:  int,
+		after_again:  int,
+		done:         sync.Sema,
+	}
+	p := new(Probe)
+	defer free(p)
+	assert(init(&p.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&p.r)
+	p.s._runtime = &p.r
+	p.s._allocator = {procedure = server_admit_probe, data = &p.probe}
+	p.s._max = 1000
+	p.task = {
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^Probe)data
+			p.first = server_accept(&p.s)
+			p.after_first = p.probe.allocs
+			p.again = server_accept(&p.s)
+			p.after_again = p.probe.allocs
+			_ = close(p.s._listener)
+			return .Done
+		},
+		on_done = proc(data: rawptr) {sync.sema_post(&(cast(^Probe)data).done)},
+	}
+	assert(register(&p.r, &p.task) == nil)
+	listener, error := listen(&p.r, &p.task, {net.IP4_Loopback, 0})
+	if !testing.expect_value(t, error, nil) {
+		return
+	}
+	p.s._listener = listener
+	endpoint, bound := bound_endpoint(listener)
+	if !testing.expect_value(t, bound, nil) {
+		return
+	}
+	clients: [QUEUED]net.TCP_Socket
+	dialed := 0
+	defer for c in clients[:dialed] {
+		net.close(c)
+	}
+	for &c in clients {
+		socket, dial_error := net.dial_tcp(endpoint)
+		if !testing.expectf(t, dial_error == nil, "dial: %v", dial_error) {
+			return
+		}
+		c = socket
+		dialed += 1
+	}
+	assert(wake(&p.r, &p.task) && start(&p.r) == nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 10 * time.Second), "the accept task ended")
+	assert(wait_idle(&p.r) == nil)
+	testing.expect_value(t, p.first, Resume_Result.Yield)
+	testing.expect_value(t, p.after_first, SERVER_ACCEPT_BATCH)
+	testing.expect_value(t, p.again, Resume_Result.Waiting)
+	testing.expect_value(t, p.after_again, QUEUED)
+}
+
 // memory_limit zero does not shed and does not refuse. At 95% an idle
 // connection is shed and a connection serving a request is not, and the
 // accept still proceeds. At 98% the socket is closed before a connection is
