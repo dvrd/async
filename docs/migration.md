@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### HTTP/2 refuses any first frame but SETTINGS with PROTOCOL_ERROR
+
+A peer whose first frame after the connection preface is not SETTINGS sends an invalid preface, a connection error of type PROTOCOL_ERROR (RFC 9113 section 3.4). Bytes that are no frame at all, such as a server answering a prior-knowledge client in HTTP/1.1, used to read as an oversized frame and end the connection with FRAME_SIZE_ERROR instead; the type is now checked first, on the server and the client. **Hosts check:** a host that logged `h2_server_failure` or `h2_client_failure` for such peers sees `Protocol_Error` where it saw `Frame_Size_Error`; nothing else changes.
+
 ### A request past an HTTP/2 GOAWAY is retried when the close comes with the GOAWAY
 
 A server that sends GOAWAY and closes the connection at once could leave a request on a stream above the GOAWAY's last stream identifier failed as processed: when the close arrived in the same read as the GOAWAY, the connection closed before the engine's notice that the stream was not processed reached the exchange, so `h2_exchange_not_processed` was false and the unified `Client` did not send the request again. The exchange now says it was not processed whenever its stream is above the lowest last stream identifier the server's GOAWAY frames named (RFC 9113 section 8.7), and the `Client` retries it on a new connection by its usual rules. **Hosts check:** nothing; a request that failed with `.EOF` in that race now completes on a new connection.
