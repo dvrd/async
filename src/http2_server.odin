@@ -256,7 +256,8 @@ H2_Request :: struct {
 	authority:      string,
 	path:           string,
 	protocol:       string,
-	// The regular header fields, lowercase as HTTP/2 sends them.
+	// The regular header fields, lowercase as HTTP/2 sends them. Cookie
+	// fields a client split arrive as one, joined with "; " (RFC 9113 section 8.2.3).
 	headers:        []http.Header,
 	// The request's trailer fields, once they arrived; nil before.
 	trailers:       []http.Header,
@@ -2830,16 +2831,63 @@ h2_server_resources :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	return true
 }
 
+// The cookie fields of a request's field section, and the octets of their
+// values joined with "; ". HPACK and QPACK let a client split one cookie
+// field into a field per crumb; RFC 9113 section 8.2.3 and RFC 9114 section
+// 4.2.1 have the server join them again before a generic application sees
+// the request. Names are lowercase on both, so the match is exact.
+@(private)
+request_cookies_size :: proc(fields: []$T) -> (count, joined: int) {
+	for field in fields {
+		if field.name == "cookie" {
+			if count > 0 {
+				joined += 2
+			}
+			joined += len(field.value)
+			count += 1
+		}
+	}
+
+	return
+}
+
+// Writes the values of the cookie fields into storage at at^, in field order
+// and joined with "; " (request_cookies_size has their length), and returns
+// them as one value.
+@(private)
+request_cookies_join :: proc(storage: []u8, at: ^int, fields: []$T) -> string {
+	start := at^
+	first := true
+	for field in fields {
+		if field.name != "cookie" {
+			continue
+		}
+		if !first {
+			at^ += copy(storage[at^:], "; ")
+		}
+		first = false
+		at^ += copy(storage[at^:], field.value)
+	}
+
+	return string(storage[start:at^])
+}
+
 // Copies the pseudo-headers and regular fields of a request into one block.
+// Its cookie fields become one, at the place of the first (RFC 9113 section
+// 8.2.3).
 @(private)
 h2_server_copy_request :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summary) -> bool {
 	count, bytes := 0, 0
 	for field in summary.fields {
-		if len(field.name) == 0 || field.name[0] == ':' {
+		if len(field.name) == 0 || field.name[0] == ':' || field.name == "cookie" {
 			continue
 		}
 		count += 1
 		bytes += len(field.name) + len(field.value)
+	}
+	if cookies, joined := request_cookies_size(summary.fields); cookies > 0 {
+		count += 1
+		bytes += len("cookie") + joined
 	}
 	pseudo := [5]string{summary.method, summary.scheme, summary.authority, summary.path, summary.protocol}
 	for value in pseudo {
@@ -2867,8 +2915,19 @@ h2_server_copy_request :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summ
 		copies[i] = clone(storage, &at, value)
 	}
 	index := 0
+	cookie := false
 	for field in summary.fields {
 		if len(field.name) == 0 || field.name[0] == ':' {
+			continue
+		}
+		if field.name == "cookie" {
+			if cookie {
+				continue
+			}
+			cookie = true
+			name := clone(storage, &at, field.name)
+			headers[index] = {name, request_cookies_join(storage, &at, summary.fields)}
+			index += 1
 			continue
 		}
 		name := clone(storage, &at, field.name)

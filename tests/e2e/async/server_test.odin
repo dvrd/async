@@ -57,6 +57,8 @@ US_Route :: enum {
 	// Like /slow, answered US_POLL after it arrived, past a short
 	// response_timeout, under its own response_deadline.
 	Poll,
+	// The value request_header gives for cookie.
+	Cookie,
 }
 
 // A unified server on its accept task, and what its handler saw.
@@ -159,6 +161,8 @@ us_route :: proc(path: string) -> US_Route {
 		return .Late_Head
 	case "/poll":
 		return .Poll
+	case "/cookie":
+		return .Cookie
 	}
 
 	return .Missing
@@ -489,6 +493,10 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		q.answered = true
 	case .Stream:
 		return us_stream(r, w, q)
+	case .Cookie:
+		value, _ := async.request_header(r, "cookie")
+		text := fmt.bprintf(q.out[:], "%s", value)
+		us_answer(w, q, 200, transmute([]u8)text)
 	case .Missing, .Bytes, .Big, .Huge:
 		us_answer(w, q, 404, transmute([]u8)string("missing"))
 	}
@@ -518,7 +526,7 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, 200, app.big)
 	case .Huge:
 		error = async.response_bytes(w, 200, app.huge)
-	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll:
+	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll, .Cookie:
 		error = async.response_text(w, 404, "missing")
 	}
 	if error != nil {
@@ -640,6 +648,42 @@ server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 		testing.expectf(t, us_count(&app.closed, p) == 2, "%v: both saw request_closed (%d)", p, us_count(&app.closed, p))
 		testing.expectf(t, us_count(&app.resets, p) == 0, "%v: none reset (%d)", p, us_count(&app.resets, p))
 	}
+	us_end(t, app)
+}
+
+// A client may split its cookie into one field per crumb over HTTP/2 and
+// HTTP/3, as curl does: request_header gives them back as one value joined
+// with "; " in field order (RFC 9113 section 8.2.3, RFC 9114 section 4.2.1).
+@(test)
+server_joins_split_cookie_fields :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	curl, has_curl := interop_curl(t, .Curl_HTTP3)
+	if !has_curl {
+		return
+	}
+
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2, .H3}}) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	for p in ([]async.Protocol{.H2, .H3}) {
+		port := app.quic_port if p == .H3 else app.port
+		command := [?]string {
+			curl, "--http3-only" if p == .H3 else "--http2", "-k", "-sS", "--max-time", "15",
+			"-H", "cookie: a=1", "-H", "x-between: 1", "-H", "cookie: b=2",
+			fmt.tprintf("https://127.0.0.1:%d/cookie", port),
+		}
+		code, output, ok := h3e_execute(command[:])
+		testing.expectf(t, ok && code == 0, "%v curl: %d %s", p, code, output)
+		testing.expectf(t, output == "a=1; b=2", "%v: one cookie value: %q", p, output)
+	}
+	us_stop(t, app)
 	us_end(t, app)
 }
 

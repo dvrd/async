@@ -1089,3 +1089,46 @@ h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, .Capacity)
 	testing.expect(t, flag, "h2_server_failure names the budget's refusal")
 }
+
+// A client may split its cookie field into one field per crumb (RFC 9113
+// section 8.2.3): the request's copy joins them with "; ", in field order and
+// at the place of the first, and leaves the other fields as they came.
+@(test)
+h2_server_copy_request_joins_cookie_fields :: proc(t: ^testing.T) {
+	fields := []hpack.Field {
+		{":method", "GET", false},
+		{"accept", "*/*", false},
+		{"cookie", "a=1", true},
+		{"x-trace", "7", false},
+		{"cookie", "b=2", true},
+		{"cookie", "c=3", true},
+	}
+	st: H2_Server_Stream
+	st.request.allocator = context.allocator
+	testing.expect(t, h2_server_copy_request(&st, {fields = fields, method = "GET", path = "/"}), "copied")
+	defer {
+		delete(st.storage)
+		delete(st.request.headers)
+	}
+	want := []http.Header{{"accept", "*/*"}, {"cookie", "a=1; b=2; c=3"}, {"x-trace", "7"}}
+	testing.expect_value(t, len(st.request.headers), len(want))
+	for header, i in st.request.headers {
+		if i < len(want) {
+			testing.expect_value(t, header, want[i])
+		}
+	}
+	testing.expect_value(t, len(st.storage), len("GET/") + len("accept*/*cookiea=1; b=2; c=3x-trace7"))
+
+	// One cookie field stays as it is.
+	single: H2_Server_Stream
+	single.request.allocator = context.allocator
+	testing.expect(t, h2_server_copy_request(&single, {fields = fields[:3]}), "copied")
+	defer {
+		delete(single.storage)
+		delete(single.request.headers)
+	}
+	testing.expect_value(t, len(single.request.headers), 2)
+	if len(single.request.headers) == 2 {
+		testing.expect_value(t, single.request.headers[1], http.Header{"cookie", "a=1"})
+	}
+}

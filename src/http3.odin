@@ -243,7 +243,8 @@ H3_Request :: struct {
 	authority:      string,
 	path:           string,
 	protocol:       string,
-	// The regular header fields, lowercase as HTTP/3 sends them.
+	// The regular header fields, lowercase as HTTP/3 sends them. Cookie
+	// fields a client split arrive as one, joined with "; " (RFC 9114 section 4.2.1).
 	headers:        []http.Header,
 	// The request's trailer fields; nil when it had none.
 	trailers:       []http.Header,
@@ -1279,15 +1280,25 @@ h3_record_open :: proc(l: ^H3_Listener, r: ^http3.Server_Request) -> ^H3_Record 
 	if failed != nil {
 		return nil
 	}
+	// The cookie fields become one, at the place of the first (RFC 9114
+	// section 4.2.1).
 	bytes := len(r.method) + len(r.target) + len(r.authority) + len(r.scheme) + len(r.protocol)
+	count := 0
 	for field in r.headers {
-		bytes += len(field.name) + len(field.value)
+		if field.name != "cookie" {
+			count += 1
+			bytes += len(field.name) + len(field.value)
+		}
+	}
+	if cookies, joined := request_cookies_size(r.headers); cookies > 0 {
+		count += 1
+		bytes += len("cookie") + joined
 	}
 	for field in r.trailers {
 		bytes += len(field.name) + len(field.value)
 	}
 	storage, storage_failed := make([]u8, bytes, allocator)
-	headers, headers_failed := make([]http.Header, len(r.headers), allocator)
+	headers, headers_failed := make([]http.Header, count, allocator)
 	trailers, trailers_failed := make([]http.Header, len(r.trailers), allocator)
 	if storage_failed != nil || headers_failed != nil || trailers_failed != nil {
 		delete(storage, allocator)
@@ -1323,8 +1334,19 @@ h3_record_open :: proc(l: ^H3_Listener, r: ^http3.Server_Request) -> ^H3_Record 
 		early          = r.early,
 		allocator      = allocator,
 	}
-	for field, i in r.headers {
-		headers[i] = {clone(storage, &at, field.name), clone(storage, &at, field.value)}
+	index := 0
+	cookie := false
+	for field in r.headers {
+		if field.name == "cookie" {
+			if !cookie {
+				cookie = true
+				headers[index] = {clone(storage, &at, field.name), request_cookies_join(storage, &at, r.headers)}
+				index += 1
+			}
+			continue
+		}
+		headers[index] = {clone(storage, &at, field.name), clone(storage, &at, field.value)}
+		index += 1
 		if field.name == "content-length" {
 			if value, ok := strconv.parse_i64_of_base(field.value, 10); ok && value >= 0 {
 				rec.request.content_length = value

@@ -776,7 +776,9 @@ request_peer :: proc(r: ^Server_Request) -> Peer_Identity {
 	return r._peer
 }
 
-// The value of the first field named name, compared without case.
+// The value of the first field named name, compared without case. Over
+// HTTP/2 and HTTP/3 the cookie fields a client split arrive as one, joined
+// with "; " as RFC 9113 section 8.2.3 and RFC 9114 section 4.2.1 require.
 request_header :: proc(r: ^Server_Request, name: string) -> (string, bool) {
 	for header in server_request_headers(r) {
 		if strings.equal_fold(header.name, name) {

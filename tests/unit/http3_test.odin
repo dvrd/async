@@ -625,3 +625,34 @@ h3_duplicate_keeps_the_system_code :: proc(t: ^testing.T) {
 		testing.expect(t, system && code != .NONE, "the errno is kept")
 	}
 }
+
+// A client may split its cookie field into one field per crumb (RFC 9114
+// section 4.2.1): the record's copy of the request joins them with "; ", in
+// field order and at the place of the first.
+@(test)
+h3_record_open_joins_cookie_fields :: proc(t: ^testing.T) {
+	l: H3_Listener
+	l._self = &l
+	l._config.allocator = context.allocator
+	l._records = make([dynamic]^H3_Record)
+	defer delete(l._records)
+	r := http3.Server_Request {
+		method  = "GET",
+		target  = "/",
+		scheme  = "https",
+		headers = {{"cookie", "a=1", true}, {"accept", "*/*", false}, {"cookie", "b=2", true}, {"content-length", "0", false}},
+	}
+	rec := h3_record_open(&l, &r)
+	if !testing.expect(t, rec != nil, "opened") {
+		return
+	}
+	defer h3_record_free(&l, rec)
+	want := []http.Header{{"cookie", "a=1; b=2"}, {"accept", "*/*"}, {"content-length", "0"}}
+	testing.expect_value(t, len(rec.request.headers), len(want))
+	for header, i in rec.request.headers {
+		if i < len(want) {
+			testing.expect_value(t, header, want[i])
+		}
+	}
+	testing.expect_value(t, rec.request.content_length, 0)
+}
