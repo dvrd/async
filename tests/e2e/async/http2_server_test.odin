@@ -135,6 +135,8 @@ H2E_App :: struct {
 	// /hold: the handler is waiting; then it saw closed and reset.
 	hold_open:  bool,
 	hold_reset: bool,
+	// /hold requests whose handler saw them closed and reset.
+	hold_resets: int,
 	// What h2_request_read said once /hold closed.
 	hold_read:  async.Error,
 	resets:     int,
@@ -584,6 +586,9 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		if q.route == .Hold {
 			_, app.hold_read = async.h2_request_read(server, request.id, nil)
 			intrinsics.atomic_store(&app.hold_reset, request.reset)
+			if request.reset {
+				intrinsics.atomic_add(&app.hold_resets, 1)
+			}
 		}
 		if q.route == .Events || q.route == .Poll {
 			_, app.quiet_read = async.h2_request_read(server, request.id, nil)

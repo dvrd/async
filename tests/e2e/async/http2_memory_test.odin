@@ -182,3 +182,44 @@ h2_server_tls_connection_memory :: proc(t: ^testing.T) {
 	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")
 	testing.expect_value(t, h2m_current(m), 0)
 }
+
+// A peer that drops its TCP connection with 100 requests open, every
+// handler parked on /hold: each handler runs once more, closed and reset,
+// the connection retires on its own, and everything it held through its
+// allocator is given back.
+@(test)
+h2_server_releases_every_open_request_when_the_peer_drops :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	m := new(H2M_Tracker, runtime.heap_allocator())
+	defer free(m, runtime.heap_allocator())
+	mem.tracking_allocator_init(&m.track, runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&m.track)
+
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {allocator = h2m_allocator(m), idle_timeout = time.Minute, response_timeout = time.Minute})
+	p := h2i_dial(app.port)
+	assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS))
+	h2m_settle(p, m)
+	OPEN :: 100
+	for i in 0 ..< OPEN {
+		assert(h2i_send(p, h2i_get(u32(1 + 2 * i), "/hold")))
+	}
+	h2m_settle(p, m)
+	testing.expect_value(t, int(sync.atomic_load(&app.handled)), OPEN)
+
+	h2i_close(p)
+	retired := sync.sema_wait_with_timeout(&app.retired, 10 * time.Second)
+	testing.expect(t, retired, "the connection retired after the peer dropped")
+	if retired {
+		sync.post(&app.retired)
+	}
+	testing.expect_value(t, int(sync.atomic_load(&app.hold_resets)), OPEN)
+	testing.expect_value(t, h2m_current(m), 0)
+
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	testing.expect_value(t, h2m_current(m), 0)
+}
