@@ -1882,6 +1882,57 @@ dns_unreachable_nameserver_fails_over_to_the_next_one :: proc(t: ^testing.T) {
 	async.destroy(&r)
 }
 
+// The first nameserver gets the question and never answers: after one attempt
+// timeout the query asks the second, whose answer it takes, well before the
+// query's own deadline.
+@(test)
+dns_silent_nameserver_gives_way_to_the_next_after_one_attempt :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer if r.epoch != 0 {
+		async.destroy(&r)
+	}
+	silent, silent_ep := udp_peer()
+	defer net.close(silent)
+	peer, ep := udp_peer()
+	defer net.close(peer)
+	assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
+	s: DNS_State
+	dns_setup(&s, &r)
+	attempt := 300 * time.Millisecond
+	config := dns_config(&s, []net.Endpoint{silent_ep, ep}, attempt)
+	e := async.begin_dns(
+		&r,
+		&s.task,
+		&s.query,
+		"test.invalid",
+		443,
+		.A_Only,
+		config,
+		dns_work(&s),
+		async.deadline_after(&r, 5 * time.Second),
+	)
+	assert(e.status == .Success)
+	started := time.tick_now()
+	async.wake(&r, &s.task)
+	async.start(&r)
+	question: [512]u8
+	_, _, silent_error := net.recv_udp(silent, question[:])
+	if !dns_answer_or_cleanup(t, &r, peer) {
+		return
+	}
+	dns_wait(&s)
+	elapsed := time.tick_since(started)
+	async.wait_idle(&r)
+	testing.expect_value(t, silent_error, nil)
+	testing.expect_value(t, s.status, async.DNS_Status.Success)
+	testing.expect_value(t, s.count, 1)
+	testing.expect_value(t, s.query._sent, 2)
+	testing.expectf(t, elapsed >= attempt && elapsed < 1500 * time.Millisecond, "answered %v after the first question", elapsed)
+	async.destroy(&r)
+}
+
 @(test)
 dns_reports_the_network_failure_when_every_nameserver_is_unreachable :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
