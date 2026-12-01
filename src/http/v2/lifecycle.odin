@@ -29,6 +29,10 @@ Shutdown_Stats :: struct {
 
 Lifecycle_Reset :: struct {
 	accepted, remote, wire_queued, event_queued, barrier_queued: bool,
+	// after_end: the peer reset with NO_ERROR after its END_STREAM, so what
+	// it sent is a complete message the stream keeps until read (RFC 9113
+	// section 8.1).
+	after_end:                                                   bool,
 	code:                                                        Error_Code,
 	wire_watermark:                                              u64,
 }
@@ -280,6 +284,7 @@ lifecycle_reset_accept :: proc(
 		wire_queued    = remote,
 		barrier_queued = remote,
 		code           = code,
+		after_end      = remote && code == .No_Error && info.state == .Half_Closed_Remote,
 	}
 	if !remote {
 		s._lifecycle.reset_wire_pending = true
@@ -365,10 +370,11 @@ lifecycle_parser_uses :: proc(s: ^Connection_State, handle: Stream_Handle) -> bo
 	return r._selected_handle == handle && r._phase == .Data
 }
 
-// What a closed stream still holds unread: a stream that ended cleanly
-// keeps its octets until the application reads them (it waits, .Events); a
-// reset, an outcome or an abort drops them and returns their connection
-// credit (receive_buffer_drop). receipts_done records that it holds none.
+// What a closed stream still holds unread: a stream that ended cleanly, or
+// that the peer reset with NO_ERROR after its END_STREAM, keeps its octets
+// until the application reads them (it waits, .Events); any other reset, an
+// outcome or an abort drops them and returns their connection credit
+// (receive_buffer_drop). receipts_done records that it holds none.
 lifecycle_receipt_step :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> Receive_Step {
 	life := &runtime._lifecycle
 
@@ -379,7 +385,7 @@ lifecycle_receipt_step :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -
 	buffer := &runtime._receive_buffer
 
 	if buffer._bytes > 0 || buffer._allocated > 0 {
-		if buffer._bytes > 0 && !life.reset.accepted && !life.outcome.pending && !life.outcome.emitted && !s._lifecycle.aborted {
+		if buffer._bytes > 0 && (!life.reset.accepted || life.reset.after_end) && !life.outcome.pending && !life.outcome.emitted && !s._lifecycle.aborted {
 			return {status = .Backpressure, reason = .Events}
 		}
 

@@ -1695,9 +1695,9 @@ h2_client_shutdown_closes_promptly :: proc(t: ^testing.T) {
 // --- a scripted peer that answers frame by frame ---
 
 H2C_Script_Mode :: enum {
-	// Stream 1: a head with END_STREAM, then RST_STREAM(NO_ERROR) while the
-	// client still uploads (RFC 9113 section 8.1). Later streams: a head with
-	// END_STREAM.
+	// Stream 1: a head, DATA "ok" with END_STREAM, then RST_STREAM(NO_ERROR)
+	// while the client still uploads (RFC 9113 section 8.1). Later streams:
+	// a head with END_STREAM.
 	Answer_Then_Reset,
 	// Stream 1: a head and DATA "ok" without END_STREAM, then
 	// RST_STREAM(NO_ERROR): the response never ended.
@@ -1811,20 +1811,13 @@ h2c_script_answer :: proc(p: ^H2C_Script, conn: net.TCP_Socket, stream: u32) {
 	ok := transmute([]u8)string("ok")
 	no_error := [4]u8{}
 	switch p.mode {
-	case .Answer_Then_Reset:
+	case .Answer_Then_Reset, .Reset_Before_End:
 		if stream != 1 {
 			h2c_script_status(conn, stream, 200, true)
 			return
 		}
-		// The head and the reset in one write.
-		frames := [?]u8 {
-			0, 0, 1, 1, 0x5, 0, 0, 0, 1, 0x88,
-			0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 0,
-		}
-		_, _ = net.send_tcp(conn, frames[:])
-	case .Reset_Before_End:
 		h2c_script_status(conn, stream, 200, false)
-		h2c_script_send(conn, 0, 0, stream, ok)
+		h2c_script_send(conn, 0, 1 if p.mode == .Answer_Then_Reset else 0, stream, ok)
 		h2c_script_send(conn, 3, 0, stream, no_error[:])
 	case .Informational:
 		for i in 0 ..< p.interims {
@@ -1880,8 +1873,8 @@ h2c_script_run :: proc(
 
 // RFC 9113 section 8.1: a server that sent a whole response may reset the
 // stream with NO_ERROR to stop the request body it does not want. The client
-// delivers the response as a success, gives up its upload, and the connection
-// takes the next request.
+// delivers the response as a success, gives up its upload without a reset of
+// its own, and the connection takes the next request.
 @(test)
 h2_client_takes_a_complete_response_then_reset_no_error :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1893,11 +1886,13 @@ h2_client_takes_a_complete_response_then_reset_no_error :: proc(t: ^testing.T) {
 	f := &run.first
 	testing.expectf(t, f.done && f.error == nil && f.end == .EOF, "the exchange: %v %v", f.end, f.failure)
 	testing.expect_value(t, f.status, 200)
+	testing.expect_value(t, string(f.body[:]), "ok")
 	testing.expectf(t, f.uploaded < len(upload) && !f.finished, "the upload stopped (%d of %d octets)", f.uploaded, len(upload))
 	second := &run.second
 	testing.expectf(t, second.done && second.error == nil, "the next request: %v %v", second.end, second.failure)
 	testing.expect_value(t, second.status, 200)
 	testing.expect_value(t, peer.requests, 2)
+	testing.expectf(t, peer.resets == 0, "the client reset stream %d (code %d)", peer.reset_stream, peer.reset_code)
 	h2c_fetch_free(f)
 	h2c_fetch_free(second)
 }

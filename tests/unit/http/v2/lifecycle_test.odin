@@ -2064,3 +2064,45 @@ h2_completed_streams_queue_no_barrier :: proc(t: ^testing.T) {
 
 	assert(connection_destroy(&c) == nil)
 }
+
+// RFC 9113 section 8.1: RST_STREAM(NO_ERROR) after the peer's END_STREAM
+// stops the other direction only; the complete message it sent stays until
+// the application reads it. The same reset before END_STREAM cuts a message
+// short, and its unread octets go.
+@(test)
+h2_reset_no_error_after_end_stream_keeps_the_unread_message :: proc(t: ^testing.T) {
+	for ended in ([2]bool{true, false}) {
+		c: Connection
+		test_control_start(t, &c, .Server, test_receive_config(.Server))
+		wire: Test_Receive_Wire
+		block: [128]u8
+		n := test_receive_request(block[:])
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, block[:n])
+		test_receive_frame(&wire, 0, FLAG_END_STREAM if ended else 0, 1, []u8{'a', 'b', 'c'})
+		test_receive_frame(&wire, 3, 0, 1, []u8{0, 0, 0, 0})
+		capture := Test_Receive_Capture {
+			hold_data = true,
+		}
+		// A kept message holds the stream open until it is read, so the feed
+		// may wait on the application.
+		received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n], pressure = true)
+		assert(received.error == nil && received.consumed == wire.n)
+		testing.expect_value(t, capture.resets, 1)
+		testing.expect_value(t, capture.last_reset, Error_Code.No_Error)
+		handle, found := stream_map_find(&c._state._streams, 1)
+		testing.expect(t, found)
+		body: [8]u8
+		read, error := connection_read(&c, handle, body[:])
+		testing.expect_value(t, error, nil)
+
+		if ended {
+			testing.expect_value(t, string(body[:read]), "abc")
+		} else {
+			testing.expect_value(t, read, 0)
+		}
+
+		test_lifecycle_pump(t, &c, &capture)
+		testing.expectf(t, connection_reap(&c, handle) == nil, "ended %v: the stream was not reaped", ended)
+		testing.expect_value(t, connection_destroy(&c), nil)
+	}
+}
