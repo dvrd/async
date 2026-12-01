@@ -971,3 +971,69 @@ conn_stream_credit_leaves_application_limited_alone :: proc(t: ^testing.T) {
 	testing.expect(t, p.client.model.live_packets > 0, "the credit went out")
 	testing.expect(t, !p.client.model.app_limited)
 }
+
+// Exchanges packets and fires due timers until neither side has anything to
+// send, so lost frames are sent again.
+@(private)
+run_out :: proc(t: ^testing.T, p: ^Pair) {
+	for _ in 0 ..< 200 {
+		cn, _ := post(p, p.client, {})
+		sn, _ := post(p, p.server, {})
+		testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+		if cn != 0 || sn != 0 {
+			continue
+		}
+		fired := false
+		for c in ([2]^quic.Connection{p.client, p.server}) {
+			if timer := quic.connection_timer(c, i64(p.link.now)); timer.armed && !timer.idle {
+				p.link.now = max(p.link.now, sim_tick(timer.at))
+				packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+				if tn, te := quic.connection_on_timeout(c, i64(p.link.now), packet[:]); te == .None && tn > 0 {
+					src, dst := endpoint(c, p)
+					_ = sim_send(p, src, dst, packet[:tn])
+					fired = true
+				}
+			}
+		}
+		if !fired {
+			return
+		}
+	}
+}
+
+// STOP_SENDING abandons the receive side but does not close it: the record,
+// the unread bytes' connection credit and the stream's slot in MAX_STREAMS
+// stay until the peer's RESET_STREAM fixes the final size (RFC 9000 sections
+// 3.5 and 4.5). Only then are the credit and the slot handed back.
+@(test)
+conn_stop_sending_frees_the_stream_only_when_the_reset_arrives :: proc(t: ^testing.T) {
+	p := open_pair(t, many_stream_limits(), false, {}, true)
+	defer close_pair(p)
+	settle(t, p)
+	data: [200]u8
+	n, e := quic.write(p.client, 0, data[:], false)
+	testing.expect(t, n == 200 && e == .None)
+	settle(t, p)
+	n, e = quic.write(p.server, 0, []u8{'r'}, true)
+	testing.expect(t, n == 1 && e == .None)
+	settle(t, p)
+	limit := p.server.model.recv_max_data
+	streams := p.server.recv_streams[0]
+	testing.expect_value(t, quic.stop_sending_with_error(p.server, 0, 3), quic.Connection_Error.None)
+	sent, se := post(p, p.server, {})
+	testing.expect(t, sent > 0 && se == .None)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	// The client's RESET_STREAM is lost.
+	sent, se = post(p, p.client, {drop = true})
+	testing.expect(t, sent > 0 && se == .None)
+	testing.expect(t, has_record(p.server, 0))
+	testing.expect(t, !quic.receive_reset(p.server, 0))
+	testing.expect_value(t, p.server.recv_streams[0], streams)
+	testing.expect_value(t, p.server.model.recv_max_data, limit)
+	testing.expect(t, !p.server.max_streams_dirty[0])
+	run_out(t, p)
+	testing.expect(t, !has_record(p.server, 0))
+	testing.expect_value(t, p.server.recv_streams[0], streams + 1)
+	testing.expect_value(t, p.server.model.recv_max_data, limit + 200)
+	testing.expect_value(t, p.client.model.max_data, limit + 200)
+}
