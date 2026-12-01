@@ -2333,3 +2333,45 @@ conn_reset_refuses_bad_codes_and_receive_only_streams :: proc(t: ^testing.T) {
 	_, reset = quic.receive_reset_error(p.server, 0)
 	testing.expect(t, !reset)
 }
+
+// A stream waiting for flow-control credit can still be reset. Its final
+// size is every byte the application wrote, all of them within the credit
+// the peer granted (write refuses the rest), so the peer's flow control
+// accounts for each (RFC 9000 section 4.5).
+@(test)
+conn_reset_of_a_flow_blocked_stream_carries_the_written_size :: proc(t: ^testing.T) {
+	tight := wide_limits()
+	tight.max_stream_data = 4
+	tight.recv_max_stream_data = 4
+	p := open_pair(t, tight, false)
+	defer close_pair(p)
+	settle(t, p)
+	n, e := quic.write(p.client, 0, []u8{1, 2, 3, 4}, false)
+	testing.expect(t, n == 4 && e == .None)
+	n, e = quic.write(p.client, 0, []u8{5}, false)
+	testing.expect(t, n == 0 && e == .Flow_Control)
+	testing.expect_value(t, quic.reset_stream_with_error(p.client, 0, 7), quic.Connection_Error.None)
+	settle(t, p)
+	code, reset := quic.receive_reset_error(p.server, 0)
+	testing.expect(t, reset && code == 7)
+	testing.expect(t, p.server.phase != .Failed, p.server.reason)
+
+	// Written but never sent: the final size still counts them.
+	q := open_pair(t, wide_limits(), false)
+	defer close_pair(q)
+	settle(t, q)
+	data: [100]u8
+	n, e = quic.write(q.client, 0, data[:], false)
+	testing.expect(t, n == 100 && e == .None)
+	testing.expect_value(t, quic.reset_stream_with_error(q.client, 0, 7), quic.Connection_Error.None)
+	settle(t, q)
+	code, reset = quic.receive_reset_error(q.server, 0)
+	testing.expect(t, reset && code == 7)
+	final: u64
+	for b in q.server.bufs {
+		if b.used && b.id == 0 {
+			final = b.recv_final
+		}
+	}
+	testing.expect_value(t, final, u64(100))
+}
