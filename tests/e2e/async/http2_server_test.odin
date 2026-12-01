@@ -74,6 +74,9 @@ H2E_Route :: enum {
 	Trailers_Ok,
 	Trailers_Empty,
 	Trailers_Bad,
+	// Reads the request body to its end, records the request's trailers
+	// (H2E_App.trailers_in) and answers 204.
+	Trailers_In,
 }
 
 // What /events and /poll do with h2_response_deadline before they answer.
@@ -175,6 +178,12 @@ H2E_App :: struct {
 	authority_path:   [64]u8,
 	authority_path_n: int,
 	trailers_error:   async.Error,
+	// /trailers-in: the trailer fields the handler saw once the body ended,
+	// and the body.
+	trailers_in:      [4]http.Header,
+	trailers_in_n:    int,
+	trailers_names:   [128]u8,
+	trailers_body:    int,
 }
 
 H2E_Conn :: struct {
@@ -264,6 +273,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Trailers_Empty
 	case "/trailers-bad":
 		return .Trailers_Bad
+	case "/trailers-in":
+		return .Trailers_In
 	}
 
 	return .Unknown
@@ -604,6 +615,29 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		if !q.responded {
 			app.authority_n = copy(app.authority[:], request.authority)
 			app.authority_path_n = copy(app.authority_path[:], request.path)
+			if !h2e_respond(server, request, q, 204, 0) {
+				return .Done
+			}
+		}
+		_ = h2e_submit(q, 0, nil)
+	case .Trailers_In:
+		if !q.responded {
+			if !h2e_read_body(server, request, q) {
+				return .Waiting
+			}
+			app.trailers_body = len(q.body)
+			at := 0
+			for header in request.trailers {
+				if app.trailers_in_n == len(app.trailers_in) {
+					break
+				}
+				name := at
+				at += copy(app.trailers_names[at:], header.name)
+				value := at
+				at += copy(app.trailers_names[at:], header.value)
+				app.trailers_in[app.trailers_in_n] = {string(app.trailers_names[name:value]), string(app.trailers_names[value:at])}
+				app.trailers_in_n += 1
+			}
 			if !h2e_respond(server, request, q, 204, 0) {
 				return .Done
 			}
@@ -1959,6 +1993,115 @@ h2_server_response_trailers :: proc(t: ^testing.T) {
 	h2e_client_destroy(&cl)
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
+}
+
+// A request's trailers (RFC 9113 section 8.1: a HEADERS frame with
+// END_STREAM after the DATA) reach the handler once the body ended, as
+// request.trailers.
+@(test)
+h2_server_hands_request_trailers_to_the_handler :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	st := h2e_client_open(&cl, "POST", "/trailers-in", false)
+	if testing.expect(t, st != nil, "/trailers-in opened") {
+		testing.expect(t, h2e_client_send(&cl, st, "body", false), "the body went out")
+		trailers := []hpack.Field{{"grpc-status", "0", false}, {"x-checksum", "abc", false}}
+		sent := false
+		for _ in 0 ..< 1000 {
+			error := http2.connection_send_trailers(&cl.c, st.handle, trailers)
+			if error == http2.HTTP2_Error.Limit_Exceeded {
+				h2e_client_pump(&cl)
+				continue
+			}
+			sent = error == nil
+			break
+		}
+		testing.expect(t, sent, "the trailers went out")
+		testing.expect(t, h2e_client_until(&cl, st, h2e_ended), "/trailers-in answered")
+		testing.expect_value(t, st.status, 204)
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	testing.expect_value(t, app.trailers_body, 4)
+	testing.expect_value(t, app.trailers_in_n, 2)
+	testing.expect_value(t, app.trailers_in[0], http.Header{"grpc-status", "0"})
+	testing.expect_value(t, app.trailers_in[1], http.Header{"x-checksum", "abc"})
+}
+
+// The peer's end while a handler waits on its request: a TCP close ends
+// every open request closed and reset, a read then fails, and the
+// connection retires; DATA past the declared content-length is a stream
+// error for that request alone (RFC 9113 sections 8.1.1 and 5.4.2): its
+// handler sees closed and reset, and the connection serves the next request.
+@(test)
+h2_server_peer_loss_mid_request_reaches_the_handler :: proc(t: ^testing.T) {
+	for close_socket in ([2]bool{true, false}) {
+		r: async.Runtime
+		h2e_runtime(&r)
+		app: H2E_App
+		h2e_app_start(&app, &r, {})
+		cl: H2E_Client
+		h2e_client_init(&cl, app.port)
+
+		st := h2e_client_open(&cl, "POST", "/hold", false, content_length = "3")
+		start := time.tick_now()
+		for !intrinsics.atomic_load(&app.hold_open) && time.tick_since(start) < 10 * time.Second {
+			h2e_client_pump(&cl)
+		}
+		testing.expect(t, st != nil && intrinsics.atomic_load(&app.hold_open), "the request reached its handler")
+		if close_socket {
+			net.close(cl.socket)
+			cl.socket = {}
+		} else if st != nil {
+			// The engine refuses to send past content-length, so the frame
+			// goes out raw: DATA of 5 octets on the stream.
+			id := st.handle.stream_id
+			frame := [14]u8{0, 0, 5, 0, 0, u8(id >> 24), u8(id >> 16), u8(id >> 8), u8(id), '1', '2', '3', '4', '5'}
+			_, sent := net.send_tcp(cl.socket, frame[:])
+			testing.expect_value(t, sent, nil)
+			testing.expect(t, h2e_client_until(&cl, st, h2e_ended), "the request was reset")
+			testing.expect(t, st.reset && st.reset_code == .Protocol_Error, "the request was not reset with PROTOCOL_ERROR")
+			after := h2e_client_open(&cl, "GET", "/hello", true)
+			if testing.expect(t, after != nil, "/hello opened") {
+				testing.expect(t, h2e_client_until(&cl, after, h2e_ended), "/hello answered")
+				testing.expect_value(t, after.status, 200)
+			}
+		}
+		start = time.tick_now()
+		for !intrinsics.atomic_load(&app.hold_reset) && time.tick_since(start) < 10 * time.Second {
+			if !close_socket {
+				h2e_client_pump(&cl)
+			} else {
+				time.sleep(time.Millisecond)
+			}
+		}
+		testing.expectf(t, intrinsics.atomic_load(&app.hold_reset), "close %v: the handler saw closed and reset", close_socket)
+		if close_socket {
+			// The connection retires on its own, before the test stops it.
+			testing.expect(t, sync.sema_wait_with_timeout(&app.retired, 10 * time.Second), "the connection retired")
+			sync.post(&app.retired)
+		}
+
+		if !close_socket {
+			h2e_client_destroy(&cl)
+		} else {
+			assert(http2.connection_destroy(&cl.c) == nil)
+			for &s in cl.streams[:cl.count] {
+				delete(s.data)
+			}
+		}
+		h2e_app_stop(t, &app)
+		end_runtime(t, &r)
+		testing.expectf(t, app.hold_read != nil && app.hold_read != .Pending, "close %v: a read after the end said %v", close_socket, app.hold_read)
+	}
 }
 
 // h2_tunnel_wake_at on a server tunnel whose step does nothing else: a
