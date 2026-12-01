@@ -453,3 +453,36 @@ h3_reset_key_retention_must_cover_retry_token_lifetime :: proc(t: ^testing.T) {
 	testing.expect(t, reset_config_valid(&secrets, nil))
 	testing.expect(t, reset_config_valid(nil, &retry))
 }
+
+
+// The client's transport enforces the stream limits its transport parameters
+// advertise, one per kind, so a server over either meets STREAM_LIMIT_ERROR.
+@(test)
+h3_client_enforces_the_stream_limits_it_advertises :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	client_receive_limits(c)
+	testing.expect_value(t, c.transport.recv_streams, [2]u64{CLIENT_BIDI_STREAMS, CLIENT_UNI_STREAMS})
+	testing.expect_value(t, client_early_config(c).limits.recv_max_streams, u64(CLIENT_BIDI_STREAMS))
+	params: [256]u8
+	n := client_transport_parameters(params[:], []u8{1, 2, 3, 4})
+	bidi, uni: u64
+	at := 0
+
+	for at < n {
+		id, _ := live_read_var(params[:n], &at)
+		length, _ := live_read_var(params[:n], &at)
+		value, _, _ := quic.varint_decode(params[at:at + int(length)])
+		at += int(length)
+
+		switch id {
+		case 0x08:
+			bidi = value
+		case 0x09:
+			uni = value
+		}
+	}
+
+	testing.expect_value(t, bidi, u64(CLIENT_BIDI_STREAMS))
+	testing.expect_value(t, uni, u64(CLIENT_UNI_STREAMS))
+}

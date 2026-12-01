@@ -2040,6 +2040,20 @@ client_early_setup :: proc(c: ^Client) -> bool {
 
 	return true
 }
+// Bidirectional streams the client lets the server open, as its transport
+// parameters advertise them (initial_max_streams_bidi).
+CLIENT_BIDI_STREAMS :: 16
+
+// The transport enforces the stream limits the client advertised, so a server
+// that opens more streams of a kind than it was allowed meets
+// STREAM_LIMIT_ERROR (RFC 9000 section 4.6). Adopt_Config carries one
+// receive limit, the larger, which the recovery model keeps; the connection
+// holds one per kind, and the unidirectional one is lowered here after each
+// adoption.
+client_receive_limits :: proc(c: ^Client) {
+	c.transport.recv_streams = {CLIENT_BIDI_STREAMS, CLIENT_UNI_STREAMS}
+}
+
 client_early_config :: proc(c: ^Client) -> quic.Adopt_Config {
 	return {
 		role = .Client,
@@ -2051,7 +2065,7 @@ client_early_config :: proc(c: ^Client) -> quic.Adopt_Config {
 			max_streams = 32,
 			recv_max_data = RECEIVE_CONNECTION_WINDOW,
 			recv_max_stream_data = RECEIVE_STREAM_WINDOW,
-			recv_max_streams = 32,
+			recv_max_streams = max(CLIENT_BIDI_STREAMS, CLIENT_UNI_STREAMS),
 		},
 		windows = {
 			send = SEND_STREAM_WINDOW,
@@ -2110,6 +2124,8 @@ client_early_start :: proc(c: ^Client, request: Client_Request) -> bool {
 	if e := quic.adopt_early(&c.transport, &c.hs, client_early_config(c)); e != .None {
 		return client_fail(c, .Protocol, "early adoption")
 	}
+
+	client_receive_limits(c)
 
 	c.early_started = true
 

@@ -1869,7 +1869,7 @@ client_adopt :: proc(c: ^Client) -> bool {
 				max_streams = 32,
 				recv_max_data = RECEIVE_CONNECTION_WINDOW,
 				recv_max_stream_data = RECEIVE_STREAM_WINDOW,
-				recv_max_streams = 32,
+				recv_max_streams = max(CLIENT_BIDI_STREAMS, CLIENT_UNI_STREAMS),
 			},
 			windows = {
 				send = SEND_STREAM_WINDOW,
@@ -1897,6 +1897,7 @@ client_adopt :: proc(c: ^Client) -> bool {
 	if e != .None {
 		return client_fail(c, .Protocol, "application adoption")
 	}; c.adopted = true
+	client_receive_limits(c)
 	if !client_timing_adopt(c) {
 		return client_fail(c, .Protocol, "timing adoption")
 	}

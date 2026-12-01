@@ -1548,7 +1548,7 @@ client_append_quic_params :: proc(hello: []u8, n: int, params: []u8) -> (int, bo
 
 client_transport_parameters :: proc(dst, scid: []u8, local_idle_ms: u64 = 30000) -> int {
 	at := 0
-	live_put_limits(dst, &at, local_idle_ms, 16, CLIENT_UNI_STREAMS)
+	live_put_limits(dst, &at, local_idle_ms, CLIENT_BIDI_STREAMS, CLIENT_UNI_STREAMS)
 	live_put_param(dst, &at, 0x0f, scid)
 
 	return at
