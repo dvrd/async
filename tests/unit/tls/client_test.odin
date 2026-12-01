@@ -1,6 +1,7 @@
 package tls
 
 import "core:crypto/x509"
+import "core:io"
 import "core:log"
 import "core:mem"
 import "core:net"
@@ -1038,4 +1039,52 @@ async_client_offers_tls13_only :: proc(t: ^testing.T) {
 	wire := blocking.client_hello[:blocking.client_hello_size]
 	layout, valid := client_hello_layout_decode(wire)
 	testing.expect(t, valid && client_hello_layout_has_cipher(wire, layout, 0xc02f))
+}
+
+// Records that carry no plaintext (empty application_data, user_canceled
+// warnings) are bounded by MAX_NON_APPLICATION_RECORDS in a row, as in the
+// blocking client and the async server; a data record restarts the count.
+useless_test_flood :: proc(stream: ^TCP_Test_Stream, peer_send: ^Record_Protection, count: int) {
+	for i in 0 ..< count {
+		if i % 2 == 0 {
+			tcp_test_record(stream, peer_send, .Application_Data, nil)
+		} else {
+			tcp_test_record(stream, peer_send, .Alert, []u8{1, 90})
+		}
+	}
+}
+
+@(test)
+async_read_accepts_useless_records_up_to_the_cap :: proc(t: ^testing.T) {
+	stream := new(TCP_Test_Stream)
+	defer free(stream)
+	defer tcp_test_destroy(stream)
+	c := write_split_conn(stream)
+	defer free(c)
+	peer_send, _ := write_split_peer()
+
+	useless_test_flood(stream, &peer_send, MAX_NON_APPLICATION_RECORDS)
+	tcp_test_record(stream, &peer_send, .Application_Data, transmute([]u8)string("first"))
+	write_split_read(t, c, stream, "first", nil)
+	// The data record reset the count: another full run is accepted.
+	useless_test_flood(stream, &peer_send, MAX_NON_APPLICATION_RECORDS)
+	tcp_test_record(stream, &peer_send, .Application_Data, transmute([]u8)string("second"))
+	write_split_read(t, c, stream, "second", nil)
+	write_split_close(t, c, stream)
+}
+
+@(test)
+async_read_fails_past_the_useless_record_cap :: proc(t: ^testing.T) {
+	stream := new(TCP_Test_Stream)
+	defer free(stream)
+	defer tcp_test_destroy(stream)
+	c := write_split_conn(stream)
+	defer free(c)
+	peer_send, _ := write_split_peer()
+
+	useless_test_flood(stream, &peer_send, MAX_NON_APPLICATION_RECORDS + 1)
+	tcp_test_record(stream, &peer_send, .Application_Data, transmute([]u8)string("late"))
+	write_split_read(t, c, stream, "", net.Connection_Error.Protocol_Failed)
+	testing.expect_value(t, engine_async_failure(c), Error(io.Error.No_Progress))
+	write_split_close(t, c, stream)
 }

@@ -541,6 +541,11 @@ Async_Conn :: struct {
 	tx_size, tx_plain_count:                                           int,
 	tx_kind:                                                           Async_Send_Kind,
 	tx_done:                                                           bool,
+	// Records in a row that delivered no plaintext: empty application_data,
+	// warning alerts and post-handshake messages. A data record resets it;
+	// past MAX_NON_APPLICATION_RECORDS the read fails with No_Progress, as
+	// the blocking client and the async server do.
+	useless_records:                                                   int,
 }
 
 // Shares the authenticated state view without exposing the async driver's
@@ -1591,6 +1596,15 @@ async_application_drive :: proc(conn: ^Async_Conn) {
 					); return
 				}
 				async_record_consumed(conn)
+				if content_type == .Application_Data && len(content) > 0 {
+					conn.useless_records = 0
+				} else if !state.peer_closed {
+					conn.useless_records += 1
+					if conn.useless_records > MAX_NON_APPLICATION_RECORDS {
+						async_terminal(conn, trans.Connection_Error.Protocol_Failed, io.Error.No_Progress)
+						return
+					}
+				}
 				async_queue(conn)
 			}
 		}
