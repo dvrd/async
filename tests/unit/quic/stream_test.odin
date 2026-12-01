@@ -582,3 +582,98 @@ parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
 	_, ok = parse_frames(frame[:at + 1])
 	testing.expect(t, !ok)
 }
+
+// Every frame a 1-RTT packet may carry, encoded whole, parses; each proper
+// prefix of it is a frame cut short, a FRAME_ENCODING_ERROR (RFC 9000
+// section 12.4). Each encoding names its length, so no prefix is a frame.
+@(test)
+parse_frames_rejects_every_truncation_and_bad_field :: proc(t: ^testing.T) {
+	cid_frame: [1 + 1 + 1 + 1 + 8 + 16]u8
+	cid_frame[0] = 0x18
+	cid_frame[1] = 1
+	cid_frame[2] = 0
+	cid_frame[3] = 8
+	for i in 4 ..< len(cid_frame) {
+		cid_frame[i] = u8(i)
+	}
+	frames := [?][]u8 {
+		{0x01},
+		{0x02, 0x0a, 0x00, 0x01, 0x00, 0x01, 0x02},
+		{0x03, 0x0a, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03},
+		{0x04, 0x04, 0x01, 0x02},
+		{0x05, 0x04, 0x01},
+		{0x06, 0x00, 0x02, 0xaa, 0xbb},
+		{0x07, 0x02, 0xaa, 0xbb},
+		{0x0e, 0x04, 0x01, 0x02, 0xaa, 0xbb},
+		{0x0f, 0x04, 0x01, 0x02, 0xaa, 0xbb},
+		{0x0a, 0x04, 0x02, 0xaa, 0xbb},
+		{0x10, 0x44, 0x00},
+		{0x11, 0x04, 0x44, 0x00},
+		{0x12, 0x05},
+		{0x13, 0x05},
+		{0x14, 0x05},
+		{0x15, 0x04, 0x05},
+		{0x16, 0x05},
+		{0x17, 0x05},
+		cid_frame[:],
+		{0x19, 0x01},
+		{0x1a, 1, 2, 3, 4, 5, 6, 7, 8},
+		{0x1b, 1, 2, 3, 4, 5, 6, 7, 8},
+		{0x1c, 0x01, 0x00, 0x02, 'h', 'i'},
+		{0x1d, 0x01, 0x02, 'h', 'i'},
+		{0x1e},
+	}
+	for frame in frames {
+		_, ok := parse_frames(frame)
+		testing.expectf(t, ok, "frame %x whole", frame)
+		for n in 1 ..< len(frame) {
+			_, ok = parse_frames(frame[:n])
+			testing.expectf(t, !ok, "frame %x cut at %d", frame, n)
+		}
+	}
+
+	bad := [?][]u8 {
+		// ACK: a first range larger than the largest acknowledged.
+		{0x02, 0x05, 0x00, 0x00, 0x06},
+		// ACK: a gap below packet number 0.
+		{0x02, 0x05, 0x00, 0x01, 0x04, 0x00, 0x00},
+		// ACK: a range below packet number 0.
+		{0x02, 0x05, 0x00, 0x01, 0x00, 0x00, 0x04},
+		// Frame types this endpoint does not know, and a two-byte encoding of
+		// PING (frame types are minimally encoded).
+		{0x1f},
+		{0x21},
+		{0x40, 0x01},
+		// STREAM data past the end of the packet.
+		{0x0e, 0x04, 0x00, 0x05, 0xaa},
+		// CRYPTO data past the end of the packet.
+		{0x06, 0x00, 0x03, 0xaa},
+		// NEW_CONNECTION_ID with a 21-byte connection ID, and with Retire Prior
+		// To past its Sequence Number.
+		{0x18, 0x01, 0x00, 21},
+		{0x18, 0x01, 0x02, 0x01, 0xaa},
+		// MAX_STREAMS above 2^60.
+		{0x12, 0xd0, 0, 0, 0, 0, 0, 0, 1},
+		{0x13, 0xd0, 0, 0, 0, 0, 0, 0, 1},
+		// A close reason past the end of the packet.
+		{0x1c, 0x01, 0x00, 0x03, 'h', 'i'},
+	}
+	for frame in bad {
+		_, ok := parse_frames(frame)
+		testing.expectf(t, !ok, "frame %x", frame)
+	}
+	p, ok := parse_frames([]u8{0x12, 0xd0, 0, 0, 0, 0, 0, 0, 0})
+	testing.expect(t, ok && p.max_streams_bidi && p.max_streams_bidi_value == u64(1) << 60)
+}
+
+// DATA_BLOCKED, STREAM_DATA_BLOCKED and STREAMS_BLOCKED are advisory: they
+// parse, change nothing, and make the packet ack-eliciting.
+@(test)
+parse_accepts_and_ignores_blocked_frames :: proc(t: ^testing.T) {
+	for frame in ([?][]u8{{0x14, 0x05}, {0x15, 0x04, 0x05}, {0x16, 0x05}, {0x17, 0x05}}) {
+		p, ok := parse_frames(frame)
+		testing.expect(t, ok)
+		testing.expect(t, p.control_eliciting)
+		testing.expect(t, !p.max_data && !p.max_stream_data && !p.max_streams_bidi && !p.max_streams_uni)
+	}
+}
