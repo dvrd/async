@@ -4667,28 +4667,61 @@ h2_stream_error_on_an_idle_stream_ends_the_connection :: proc(t: ^testing.T) {
 	assert(connection_destroy(&c) == nil)
 }
 
-// Frames a peer sends after its own RST_STREAM are faults of that stream: they
-// are dropped (field blocks still decoded), and the connection lives.
+// RFC 9113 section 5.1: a frame other than PRIORITY after the peer's own
+// RST_STREAM is a STREAM_CLOSED error, answered here as a connection error
+// (section 5.4.1; h2spec 5.1/8 and 5.1/9). A second RST_STREAM and a PRIORITY
+// are not: the connection lives and nothing answers them.
 @(test)
-h2_frames_after_the_peers_reset_keep_the_connection :: proc(t: ^testing.T) {
-	c: Connection
-	capture: Test_Receive_Capture
-	test_unproductive_server(t, &c, &capture, 8)
+h2_frames_after_the_peers_reset_are_stream_closed :: proc(t: ^testing.T) {
 	block: [64]u8
 	n := test_receive_request(block[:])
-	wire: Test_Receive_Wire
-	test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, block[:n])
-	test_receive_frame(&wire, 3, 0, 1, []u8{0, 0, 0, 8})
-	test_receive_frame(&wire, 8, 0, 1, []u8{0, 0, 0, 1})
-	test_receive_frame(&wire, 0, 0, 1, []u8{'x'})
-	test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, block[:n])
-	result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
-	code, _ := test_goaway_code(&capture)
-	testing.expectf(t, result.error == nil && capture.terminals == 0, "connection ended: %v", result.error)
-	testing.expect_value(t, code, -1)
-	testing.expect_value(t, capture.headers, 1)
-	testing.expect_value(t, capture.data, 0)
-	assert(connection_destroy(&c) == nil)
+	Late :: enum {
+		Data,
+		Headers,
+		Window_Update,
+		Reset,
+		Priority,
+	}
+	for late in Late {
+		c: Connection
+		capture: Test_Receive_Capture
+		test_unproductive_server(t, &c, &capture, 8)
+		wire: Test_Receive_Wire
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, block[:n])
+		test_receive_frame(&wire, 3, 0, 1, []u8{0, 0, 0, 8})
+		switch late {
+		case .Data:
+			test_receive_frame(&wire, 0, 0, 1, []u8{'x'})
+		case .Headers:
+			test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, block[:n])
+		case .Window_Update:
+			test_receive_frame(&wire, 8, 0, 1, []u8{0, 0, 0, 1})
+		case .Reset:
+			test_receive_frame(&wire, 3, 0, 1, []u8{0, 0, 0, 8})
+		case .Priority:
+			test_receive_frame(&wire, 2, 0, 1, []u8{0, 0, 0, 0, 15})
+		}
+		result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+		code, _ := test_goaway_code(&capture)
+		testing.expect_value(t, capture.headers, 1)
+		testing.expect_value(t, capture.data, 0)
+		testing.expectf(t, test_rst_code(&capture, 1) == -1, "%v: stream 1 reset after the peer's reset", late)
+		if late == .Reset || late == .Priority {
+			testing.expectf(t, result.error == nil && capture.terminals == 0, "%v: connection ended: %v", late, result.error)
+			testing.expectf(t, code == -1, "%v: GOAWAY %d", late, code)
+		} else {
+			testing.expectf(
+				t,
+				result.scope == .Connection && result.error == Error_Code.Stream_Closed && capture.terminals == 1,
+				"%v: %v %v",
+				late,
+				result.error,
+				result.scope,
+			)
+			testing.expectf(t, code == int(Error_Code.Stream_Closed), "%v: GOAWAY %d", late, code)
+		}
+		assert(connection_destroy(&c) == nil)
+	}
 }
 
 // DATA that is nothing but padding makes no request progress and is charged.

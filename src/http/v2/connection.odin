@@ -1126,16 +1126,19 @@ stream_transition :: proc(
 			return {state, .Ignore}, {}, .Local
 		}
 
-		// Frames after the peer's own RST_STREAM are that stream's fault and
-		// not the connection's (RFC 9113 section 5.1). The stream is already
-		// reset, so they are dropped like those that cross a local reset;
-		// field blocks are still decoded to keep the HPACK state in step.
+		// A frame after the peer's own RST_STREAM is a stream error of type
+		// STREAM_CLOSED (RFC 9113 section 5.1, closed state: a MUST). The
+		// stream is already reset and gone from both sides, so there is
+		// nothing left to reset; it is answered as a connection error of
+		// that type, which section 5.4.1 allows for any stream error, and as
+		// nghttp2 and Go answer frames on a closed stream. A second
+		// RST_STREAM is ignored: an RST_STREAM never answers one.
 		if receiving && close_reason == .Remote_Reset {
-			if is_headers || action == .Receive_Promise {
-				return {state, .Decode_And_Discard}, {}, .Local
+			if action == .Receive_Reset {
+				return {state, .Ignore}, {}, .Local
 			}
 
-			return {state, .Ignore}, {}, .Local
+			return {}, Error_Code.Stream_Closed, .Connection
 		}
 
 		if receiving {

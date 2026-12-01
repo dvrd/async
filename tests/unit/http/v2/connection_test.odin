@@ -1312,6 +1312,18 @@ h2_stream_state :: proc(t: ^testing.T) {
 		testing.expect_value(t, next.disposition, .Ignore)
 	}
 
+	// After the peer's own RST_STREAM (RFC 9113 section 5.1): STREAM_CLOSED,
+	// answered as a connection error; another RST_STREAM is ignored.
+	for action in ([4]Stream_Action{.Receive_Headers, .Receive_Data, .Receive_Window_Update, .Receive_Promise}) {
+		for grace in ([2]bool{false, true}) {
+			_, e, e_scope := stream_transition(.Closed, action, false, .Remote_Reset, grace)
+			testing.expectf(t, e_scope == .Connection && e == Error_Code.Stream_Closed, "%v: %v %v", action, e, e_scope)
+		}
+	}
+	after_reset, after_reset_error, _ := stream_transition(.Closed, .Receive_Reset, false, .Remote_Reset)
+	testing.expect_value(t, after_reset_error, nil)
+	testing.expect_value(t, after_reset.disposition, .Ignore)
+
 	_, strict, strict_scope := stream_transition(.Closed, .Receive_Headers, false, .Local_Reset, false)
 	testing.expect(t, strict_scope == .Connection && strict == Error_Code.Stream_Closed)
 	_, bad_end, _ := stream_transition(.Open, .Send_Promise, true)
