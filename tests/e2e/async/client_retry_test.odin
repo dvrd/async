@@ -276,3 +276,128 @@ client_does_not_retry_a_refused_request_with_a_body :: proc(t: ^testing.T) {
 	testing.expectf(t, job.error == .Peer_Reset, "the refusal: %v %d", job.error, job.status)
 	testing.expect_value(t, requests, 1)
 }
+
+// An HTTP/2 server whose first connection takes two streams, answers the
+// first, then sends GOAWAY naming it as the last processed and closes: the
+// second was not processed. Later connections answer every stream 200.
+UR_H2_Goaway_Peer :: struct {
+	listener:    net.TCP_Socket,
+	worker:      ^thread.Thread,
+	stop:        bool,
+	connections: int,
+	requests:    int,
+}
+
+ur_h2_goaway_serve :: proc(p: ^UR_H2_Goaway_Peer, conn: net.TCP_Socket, first: bool) {
+	_ = net.set_option(conn, .Receive_Timeout, 10 * time.Second)
+	h2c_script_send(conn, 4, 0, 0, nil)
+	input: [65536]u8
+	have := 0
+	PREFACE :: 24
+	skipped := false
+	streams: [2]u32
+	seen := 0
+	for {
+		n, error := net.recv_tcp(conn, input[have:])
+		if error != nil || n <= 0 {
+			return
+		}
+		have += n
+		at := 0
+		if !skipped {
+			if have < PREFACE {
+				continue
+			}
+			at, skipped = PREFACE, true
+		}
+		for at + 9 <= have {
+			length := int(input[at]) << 16 | int(input[at + 1]) << 8 | int(input[at + 2])
+			if at + 9 + length > have {
+				break
+			}
+			kind, flags := input[at + 3], input[at + 4]
+			stream := (u32(input[at + 5]) & 0x7f) << 24 | u32(input[at + 6]) << 16 | u32(input[at + 7]) << 8 | u32(input[at + 8])
+			at += 9 + length
+			switch kind {
+			case 4:
+				if flags & 1 == 0 {
+					h2c_script_send(conn, 4, 1, 0, nil)
+				}
+			case 1:
+				sync.atomic_add(&p.requests, 1)
+				if !first {
+					h2c_script_status(conn, stream, 200, true)
+					continue
+				}
+				streams[seen] = stream
+				seen += 1
+				if seen == 2 {
+					low := min(streams[0], streams[1])
+					h2c_script_status(conn, low, 200, true)
+					goaway := [8]u8{u8(low >> 24), u8(low >> 16), u8(low >> 8), u8(low), 0, 0, 0, 0}
+					h2c_script_send(conn, 7, 0, 0, goaway[:])
+					return
+				}
+			}
+		}
+		copy(input[:], input[at:have])
+		have -= at
+	}
+}
+
+// RFC 9113 section 8.7: a request on a stream above the GOAWAY's last stream
+// identifier was not processed and is safe to send again. Two POSTs without
+// a body share the first connection; the server answers the lower stream and
+// leaves the other past its GOAWAY. The client sends that one once more on a
+// new connection, and both succeed; the answered one is not sent again.
+@(test)
+client_retries_a_request_left_past_a_goaway :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	peer := new(UR_H2_Goaway_Peer)
+	defer free(peer)
+	listener, port := loopback_listener()
+	peer.listener = listener
+	peer.worker = thread.create_and_start_with_poly_data(peer, proc(p: ^UR_H2_Goaway_Peer) {
+		for {
+			conn, _, accepted := net.accept_tcp(p.listener)
+			if accepted != nil || sync.atomic_load(&p.stop) {
+				if accepted == nil {
+					net.close(conn)
+				}
+				return
+			}
+			first := sync.atomic_add(&p.connections, 1) == 0
+			ur_h2_goaway_serve(p, conn, first)
+			net.close(conn)
+		}
+	})
+	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = port}, protocols = {.H2}}}
+	jobs := [?]UC_Job {
+		{client = 0, method = .POST, path = "/a", timeout = 5 * time.Second},
+		{client = 0, method = .POST, path = "/b", timeout = 5 * time.Second},
+	}
+	run := UC_Runner {
+		port      = port,
+		configs   = configs[:],
+		jobs      = jobs[:],
+		cleartext = true,
+	}
+	uc_run(t, &run, &r)
+	end_runtime(t, &r)
+	sync.atomic_store(&peer.stop, true)
+	if conn, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port}); error == nil {
+		net.close(conn)
+	}
+	thread.join(peer.worker)
+	thread.destroy(peer.worker)
+	net.close(listener)
+
+	for &job, i in jobs {
+		testing.expectf(t, job.error == nil && job.status == 200, "request %d: %v %d (%v)", i, job.error, job.status, job.failure)
+		delete(job.received)
+	}
+	testing.expect_value(t, sync.atomic_load(&peer.connections), 2)
+	testing.expect_value(t, sync.atomic_load(&peer.requests), 3)
+}

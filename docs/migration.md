@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### A request past an HTTP/2 GOAWAY is retried when the close comes with the GOAWAY
+
+A server that sends GOAWAY and closes the connection at once could leave a request on a stream above the GOAWAY's last stream identifier failed as processed: when the close arrived in the same read as the GOAWAY, the connection closed before the engine's notice that the stream was not processed reached the exchange, so `h2_exchange_not_processed` was false and the unified `Client` did not send the request again. The exchange now says it was not processed whenever its stream is above the lowest last stream identifier the server's GOAWAY frames named (RFC 9113 section 8.7), and the `Client` retries it on a new connection by its usual rules. **Hosts check:** nothing; a request that failed with `.EOF` in that race now completes on a new connection.
+
 ### HTTP/2 `request_authority` gives the Host when a request has no :authority
 
 An HTTP/2 request may name its authority with a Host field instead of `:authority` (RFC 9113 section 8.3.1, a translated request). The engine accepted it and checked the Host as the authority, but the server copied only `:authority`, so `request_authority` (and `H2_Request.authority`) was `""` for such a request while HTTP/1.1 gave the Host. It now gives the Host's value; with both present `:authority` stays, as before (the engine refuses a Host that differs from it). The Host field is still among the request's headers. **Hosts check:** a handler that routed by `request_authority` now sees the virtual host of such requests over HTTP/2; nothing to change.

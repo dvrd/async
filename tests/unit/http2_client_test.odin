@@ -240,3 +240,27 @@ h2_exchange_destroy_from_another_task_is_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen.name, "h2_exchange_destroy")
 	testing.expect(t, kept, "the exchange was left alone")
 }
+
+// When the connection closes after the server's GOAWAY, an exchange on a
+// stream above the GOAWAY's last stream identifier was not processed (RFC
+// 9113 section 8.7) and says so, so the unified client sends it again, even
+// when the engine's Not_Processed_Event for it never reached the client
+// before the close (the peer's close came in the same read as its GOAWAY).
+// One at or below the identifier fails as before, processed.
+@(test)
+h2_client_close_all_marks_streams_past_the_goaway_not_processed :: proc(t: ^testing.T) {
+	c: H2_Client
+	reap: [4]http2.Stream_Handle
+	c._driver.reap = reap[:]
+	below, above: H2_Exchange
+	below._client, below._handle = &c, {stream_id = 1}
+	above._client, above._handle = &c, {stream_id = 3}
+	exchanges := []^H2_Exchange{&below, &above}
+	c._exchanges = exchanges
+	c._goaway, c._goaway_last = true, 1
+	h2_client_close_all(&c)
+	testing.expect_value(t, below._error, General_Error.EOF)
+	testing.expect(t, !below._failure.not_processed, "the processed stream was marked not processed")
+	testing.expect_value(t, above._error, General_Error.EOF)
+	testing.expect(t, above._failure.not_processed, "the stream past the GOAWAY was not marked not processed")
+}

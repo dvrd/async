@@ -142,8 +142,10 @@ H2_Client :: struct {
 	_drain:        Deadline,
 	// The server's first SETTINGS arrived.
 	_ready:        bool,
-	// The server sent GOAWAY: no new exchange.
+	// The server sent GOAWAY: no new exchange. _goaway_last is the lowest
+	// last stream identifier its GOAWAY frames named.
 	_goaway:       bool,
+	_goaway_last:  u32,
 	// h2_client_shutdown was called; the pass has acted on it.
 	_closing:      bool,
 	_close_seen:   bool,
@@ -1535,6 +1537,9 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		}
 		h2_driver_remember(d, value.stream)
 	case http2.Goaway_Event:
+		if !c._goaway || value.last_stream_id < c._goaway_last {
+			c._goaway_last = value.last_stream_id
+		}
 		c._goaway = true
 		c._failure.peer_code = u32(value.code)
 		if !d.peer_gone && value.code != .No_Error {
@@ -1846,6 +1851,12 @@ h2_client_close_all :: proc(c: ^H2_Client) {
 			http      = .IO_Failed,
 			engine    = c._failure.engine,
 			peer_code = c._failure.peer_code,
+			// A stream above the GOAWAY's last stream identifier was not
+			// processed (RFC 9113 section 8.7), whether or not the engine's
+			// Not_Processed_Event for it was delivered before the
+			// connection closed: the peer's close can arrive in the same
+			// read as its GOAWAY.
+			not_processed = c._goaway && x._handle.stream_id > c._goaway_last,
 		}
 		h2_exchange_fail(x, error, failure, false)
 	}
