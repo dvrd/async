@@ -5,7 +5,9 @@ package async_e2e
 // the silence between the stream's frames, so server-sent events that pause
 // longer than response_timeout are not reset; h2_response_deadline replaces
 // both for one request (zero: none), as Go's
-// http.ResponseController.SetWriteDeadline.
+// http.ResponseController.SetWriteDeadline. A client that grants no
+// flow-control credit holds a stream at most response_idle_timeout; one that
+// lets a chunk out every half timeout holds it as long as it likes.
 
 import "base:intrinsics"
 import "core:strings"
@@ -137,4 +139,103 @@ h2_response_deadline_is_not_moved_by_the_response :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.data, "data: 1\n\n")
 	testing.expectf(t, result.elapsed >= 300 * time.Millisecond && result.elapsed < 1400 * time.Millisecond, "reset after %v", result.elapsed)
 	testing.expect_value(t, result.quiet_read, async.Error(.Deadline_Exceeded))
+}
+
+// A WINDOW_UPDATE frame for stream with increment.
+h2q_window_update :: proc(stream, increment: u32) -> string {
+	frame := [13]u8 {
+		0, 0, 4, 0x08, 0,
+		u8(stream >> 24), u8(stream >> 16), u8(stream >> 8), u8(stream),
+		u8(increment >> 24), u8(increment >> 16), u8(increment >> 8), u8(increment),
+	}
+	return strings.clone(string(frame[:]), context.temp_allocator)
+}
+
+// A client whose SETTINGS_INITIAL_WINDOW_SIZE is zero and that never grants
+// a stream credit gets the head of an event stream and none of its body: the
+// stream is reset with CANCEL once response_idle_timeout passed after the
+// head, the handler reads .Deadline_Exceeded, and the connection stays open.
+@(test)
+h2_server_resets_a_response_that_flow_control_holds_past_the_idle_timeout :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	app.quiet = 1500 * time.Millisecond
+	h2e_app_start(&app, &r, {response_timeout = 5 * time.Second, response_idle_timeout = 400 * time.Millisecond})
+
+	p := h2i_dial(app.port)
+	assert(h2i_send(p, H2I_PREFACE + H2O_SETTINGS_SHUT + H2O_WINDOW_WIDE) && h2i_send(p, h2i_get(1, "/events")))
+	began := time.tick_now()
+	for p.frames[1] == 0 && !p.eof && time.tick_since(began) < 10 * time.Second {
+		h2i_pump(p)
+	}
+	headed := time.tick_now()
+	testing.expect(t, p.frames[1] == 1, "the head came")
+	for !h2i_ended(p, 1) && !p.eof && time.tick_since(began) < 10 * time.Second {
+		h2i_pump(p)
+	}
+	after_head := time.tick_since(headed)
+	testing.expect(t, p.frames[3] == 1, "the stream was reset")
+	testing.expect_value(t, p.reset, u32(http2.Error_Code.Cancel))
+	testing.expect_value(t, p.data, 0)
+	testing.expectf(t, after_head >= 300 * time.Millisecond && after_head < 1400 * time.Millisecond, "reset %v after the head", after_head)
+	// The connection outlives the stream.
+	h2i_pump_for(p, 300 * time.Millisecond)
+	testing.expect(t, !p.eof && p.frames[7] == 0, "the connection stayed open")
+	for !intrinsics.atomic_load(&app.quiet_worked) {
+		time.sleep(10 * time.Millisecond)
+	}
+	h2i_close(p)
+
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	testing.expect(t, app.quiet_reset, "the handler saw the reset")
+	testing.expect_value(t, app.quiet_read, async.Error(.Deadline_Exceeded))
+}
+
+// A response whose chunks leave every half response_idle_timeout, here as the
+// client grants its stream one frame of credit at a time, is never reset
+// however long it lasts: each chunk the Stream takes restarts the timer. Over
+// three timeouts of trickling it is not reset, and it then ends whole.
+@(test)
+h2_server_keeps_a_response_whose_chunks_keep_coming :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	IDLE :: 400 * time.Millisecond
+	// One DATA frame, and one of /big's chunks (H2E_CHUNK).
+	PIECE :: 16384
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {response_timeout = 5 * time.Second, response_idle_timeout = IDLE})
+
+	p := h2i_dial(app.port)
+	assert(h2i_send(p, H2I_PREFACE + H2O_SETTINGS_SHUT + H2O_WINDOW_WIDE) && h2i_send(p, h2i_get(1, "/big")))
+	began := time.tick_now()
+	rounds := 0
+	for time.tick_since(began) < 3 * IDLE + IDLE / 2 && !p.eof && !h2i_ended(p, 1) {
+		assert(h2i_send(p, h2q_window_update(1, PIECE)))
+		rounds += 1
+		wait := time.tick_now()
+		for time.tick_since(wait) < IDLE / 2 {
+			h2i_pump(p)
+		}
+	}
+	trickled := p.data
+	testing.expectf(t, !h2i_ended(p, 1) && p.frames[3] == 0, "not reset while its chunks kept coming (%d octets)", trickled)
+	testing.expectf(t, trickled == rounds * PIECE, "each grant let a frame out: %d octets over %d grants", trickled, rounds)
+
+	assert(h2i_send(p, h2q_window_update(1, u32(H2E_BIG))))
+	for !h2i_ended(p, 1) && !p.eof && time.tick_since(began) < 20 * time.Second {
+		h2i_pump(p)
+	}
+	testing.expect(t, h2i_ended(p, 1) && p.frames[3] == 0, "the stream ended without a reset")
+	testing.expect_value(t, p.data, H2E_BIG)
+	testing.expect(t, !p.eof, "the connection stayed open")
+	h2i_close(p)
+
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
 }

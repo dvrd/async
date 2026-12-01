@@ -23,9 +23,11 @@ H2I_Raw :: struct {
 	input:  [65536]u8,
 	have:   int,
 	eof:    bool,
-	// Frames seen, by type, and the last GOAWAY's error code.
+	// Frames seen, by type, and the last GOAWAY's and RST_STREAM's error
+	// codes.
 	frames: [16]int,
 	goaway: u32,
+	reset:  u32,
 	// Streams that ended (END_STREAM) or were reset.
 	ended:  [8]u32,
 	ends:   int,
@@ -93,6 +95,12 @@ h2i_pump :: proc(p: ^H2I_Raw) -> (read: int) {
 			_ = h2i_send(p, H2I_SETTINGS_ACK)
 		case kind == 7 && length >= 8:
 			p.goaway = u32(p.input[13]) << 24 | u32(p.input[14]) << 16 | u32(p.input[15]) << 8 | u32(p.input[16])
+		case kind == 3 && length == 4:
+			p.reset = u32(p.input[9]) << 24 | u32(p.input[10]) << 16 | u32(p.input[11]) << 8 | u32(p.input[12])
+			if p.ends < len(p.ended) {
+				p.ended[p.ends] = stream
+				p.ends += 1
+			}
 		case stream != 0 && (kind == 3 || (kind == 0 || kind == 1) && flags & 1 != 0):
 			if p.ends < len(p.ended) {
 				p.ended[p.ends] = stream
