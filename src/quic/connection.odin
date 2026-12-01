@@ -634,6 +634,7 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 		return 0, map_recovery(err)
 	}
 	sync_tx(c)
+	post_handshake_lost(c)
 	if due.space == .Application {
 		retry_oldest(c)
 		if c.role == .Client && !c.seen_done {
@@ -898,6 +899,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 			}
 		}
 		sync_tx(c)
+		post_handshake_lost(c)
 		if e := apply_parsed(c, level, parsed); e != .None {
 			return e
 		}
@@ -3004,6 +3006,37 @@ post_handshake_ack :: proc(c: ^Connection, p: Parsed) {
 		state.send_n -= prefix
 		state.send_off = max(0, state.send_off - prefix)
 		state.send_base += u64(prefix)
+	}
+}
+
+// Sends again the post-handshake CRYPTO bytes of every packet the recovery
+// model declared lost. post_handshake_ack already dropped the acknowledged
+// packets from the journal, so a journal entry whose packet the model no
+// longer holds was lost (RFC 9000 section 13.3). Without this only a PTO
+// would resend them.
+@(private)
+post_handshake_lost :: proc(c: ^Connection) {
+	state := &c.post_handshake
+	for &sent in state.packets {
+		if !sent.active {
+			continue
+		}
+		live := false
+		for packet in c.model.packets[int(Space.Application)] {
+			if packet.active && packet.number == sent.pn {
+				live = true
+				break
+			}
+		}
+		if live {
+			continue
+		}
+		at := 0
+		if sent.offset > state.send_base {
+			at = int(min(sent.offset - state.send_base, u64(state.send_n)))
+		}
+		state.send_off = min(state.send_off, at)
+		sent = {}
 	}
 }
 

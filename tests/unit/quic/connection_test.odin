@@ -242,6 +242,32 @@ stream_fits_recv_reports_bytes_past_the_granted_credit :: proc(t: ^testing.T) {
 	testing.expect(t, fits && !beyond)
 }
 
+// A packet carrying post-handshake CRYPTO bytes that recovery declared lost
+// sends its bytes again, without waiting for a PTO (RFC 9000 section 13.3).
+@(test)
+post_handshake_bytes_of_a_lost_packet_are_sent_again :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.initialized = true
+	c.model.packets[int(Space.Application)] = c.app_pkts[:]
+	bytes := [?]u8{1, 2, 3, 4, 5, 6, 7, 8, 9}
+	testing.expect_value(t, queue_post_handshake(c, bytes[:]), .None)
+	c.post_handshake.send_off = 9
+	c.post_handshake.packets[0] = {active = true, pn = 7, offset = 0, n = 3}
+	c.post_handshake.packets[1] = {active = true, pn = 8, offset = 3, n = 3}
+	c.post_handshake.packets[2] = {active = true, pn = 9, offset = 6, n = 3}
+	c.app_pkts[0] = {active = true, number = 7, stream_slot = -1}
+	c.app_pkts[1] = {active = true, number = 9, stream_slot = -1}
+	// Packet 8 is gone from recovery and was not acknowledged: lost.
+	post_handshake_lost(c)
+	testing.expect_value(t, c.post_handshake.send_off, 3)
+	testing.expect(t, !c.post_handshake.packets[1].active)
+	testing.expect(t, c.post_handshake.packets[0].active && c.post_handshake.packets[2].active)
+	// Nothing more is lost: the position stays.
+	post_handshake_lost(c)
+	testing.expect_value(t, c.post_handshake.send_off, 3)
+}
+
 @(test)
 post_handshake_owned_reorder_overlap_and_consumption :: proc(t: ^testing.T) {
 	c := new(Connection)
