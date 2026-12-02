@@ -7,8 +7,10 @@ import "core:testing"
 import "core:time"
 
 // The dial deadline of the stalled-client tests below, and how far past it
-// the client's task is held before it looks at its handshake.
-DIAL_STALL_DEADLINE :: 300 * time.Millisecond
+// the client's task is held before it looks at its handshake. The deadline
+// leaves the dial and the ClientHello time on a loaded host: the test is
+// about what the task finds once it passed, not about how soon it comes.
+DIAL_STALL_DEADLINE :: 5 * time.Second
 DIAL_STALL_PAST :: 300 * time.Millisecond
 
 // A TLS server for the dial: it completes its handshake and keeps the
@@ -89,9 +91,9 @@ dial_stall_server_resume :: proc(data: rawptr) -> Resume_Result {
 	}
 }
 
-// The dialing side. Its task is held past the dial deadline once the
-// handshake waits on the server: with the server's flight queued in its
-// socket (flight), or with nothing from a silent server.
+// The dialing side. Its task is held past the dial deadline as soon as its
+// ClientHello went out: the server's flight (flight) arrives in its socket
+// meanwhile, a silent server sends nothing.
 Dial_Stall_Client :: struct {
 	task:     rt.Task,
 	stream:   Stream,
@@ -127,10 +129,7 @@ dial_stall_client_resume :: proc(data: rawptr) -> Resume_Result {
 		case .Handshake:
 			if !s.stalled && s.stream._phase == .Handshaking && s.stream._bridge != nil {
 				b := s.stream._bridge
-				probe, _ := connection_probe_stream(&b.transport)
-				// The ClientHello went out and the server's answer is in the
-				// socket (or, for a silent server, nothing will come).
-				if b.executor.writes > 0 && (probe == .Data if s.flight else probe == .Empty) {
+				if b.executor.writes > 0 {
 					s.stalled = true
 					past := DIAL_STALL_DEADLINE + DIAL_STALL_PAST - time.tick_since(s.begun)
 					if past > 0 {

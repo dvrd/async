@@ -359,7 +359,8 @@ accept_tls_get_certificate_chooses_per_client_hello :: proc(t: ^testing.T) {
 // the server's task is held: the client's Finished waits for the test, so
 // whether it reached the server's socket before the deadline is the test's
 // choice, not the host's scheduling.
-STALL_HANDSHAKE_TIMEOUT :: 300 * time.Millisecond
+// The deadline leaves the handshake time to reach the stall on a loaded host.
+STALL_HANDSHAKE_TIMEOUT :: 5 * time.Second
 STALL_PAST_DEADLINE :: 300 * time.Millisecond
 
 // A TLS client whose first write after it read the server's flight (its

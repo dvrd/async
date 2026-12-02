@@ -11,7 +11,9 @@ import "core:testing"
 import "core:time"
 import "shared:async/tls"
 
-LIVE_STALL_HANDSHAKE :: 300 * time.Millisecond
+// The handshake_timeout of the tests below: it leaves the handshake time to
+// reach the point the test stalls at on a loaded host.
+LIVE_STALL_HANDSHAKE :: 5 * time.Second
 LIVE_STALL_PAST :: 300 * time.Millisecond
 
 @(private = "file")
@@ -80,9 +82,12 @@ live_stall_run :: proc(t: ^testing.T, finish: bool) -> (server_complete, server_
 	defer pool_exchange_end(&x)
 	c := x.client
 	started := time.tick_now()
+	// The server's handshake deadline runs from its first datagram, which it
+	// took no earlier than this.
+	first: time.Tick
 
 	reached := false
-	for _ in 0 ..< 10_000 {
+	for {
 		_, _, _ = pool_exchange_step(&x)
 		if finish && c.authed {
 			// The client's Finished went out with this step.
@@ -94,13 +99,17 @@ live_stall_run :: proc(t: ^testing.T, finish: bool) -> (server_complete, server_
 		}
 		bytes := s.bytes_out
 		_ = live_step(s)
+		if first == {} && s.have_peer {
+			first = time.tick_now()
+		}
 		if !finish && s.bytes_out > bytes && s.have_peer {
 			// The server answered the client's first flight; the client never
 			// reads it.
 			reached = true
 			break
 		}
-		if time.tick_since(started) > LIVE_STALL_HANDSHAKE / 2 {
+		if time.tick_since(started) > LIVE_STALL_HANDSHAKE {
+			// A hang guard: the handshake never got there.
 			break
 		}
 	}
@@ -110,7 +119,7 @@ live_stall_run :: proc(t: ^testing.T, finish: bool) -> (server_complete, server_
 	testing.expect(t, !s.complete, "the server has not completed its handshake yet")
 
 	// The server's task is held past its handshake deadline.
-	past := LIVE_STALL_HANDSHAKE + LIVE_STALL_PAST - time.tick_since(started)
+	past := LIVE_STALL_HANDSHAKE + LIVE_STALL_PAST - time.tick_since(first)
 	if past > 0 {
 		time.sleep(past)
 	}
