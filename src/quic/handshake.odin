@@ -66,6 +66,9 @@ Handshake :: struct {
 	largest_pn:             [3]u64,
 	have_largest:           [3]bool,
 	local_parameters:       []u8,
+	// After a HelloRetryRequest, the transcript before the second
+	// ClientHello (tls.Quic_Hello_Retry); borrowed, like local_parameters.
+	retry_transcript:       []u8,
 }
 
 handshake_init :: proc(
@@ -130,6 +133,7 @@ handshake_fail :: proc(h: ^Handshake) {
 	h.largest_pn = {}
 	h.have_largest = {}
 	h.local_parameters = nil
+	h.retry_transcript = nil
 	h.failed = true
 }
 
@@ -186,19 +190,22 @@ handshake_install_initial :: proc(h: ^Handshake, original_destination_id: []u8) 
 }
 
 // Client only. A transcript or ALPN failure discards every key and CRYPTO buffer.
+// After a HelloRetryRequest, client_hello is the second ClientHello and retry
+// carries the transcript before it, which must outlive the handshake.
 handshake_accept_client_hello :: proc(
 	h: ^Handshake,
 	shared_secret: [32]u8,
 	client_hello, server_hello, local_parameters: []u8,
 	session: ^tls.Session = nil,
 	early_allowed: bool = false,
+	retry: tls.Quic_Hello_Retry = {},
 ) -> tls.Error {
 	shared := shared_secret
 	defer crypto.zero_explicit(&shared, size_of(shared))
 	if h == nil || h.role != .Client || h.failed || h.have_handshake {
 		return tls.General_Error.Invalid_Config
 	}
-	keys, e := tls.quic_handshake_secrets(shared, client_hello, server_hello, local_parameters, session, early_allowed)
+	keys, e := tls.quic_handshake_secrets(shared, client_hello, server_hello, local_parameters, session, early_allowed, retry)
 	defer tls.quic_handshake_keys_clear(&keys)
 	if e != nil {
 		handshake_fail(h)
@@ -227,6 +234,7 @@ handshake_accept_client_hello :: proc(
 	}
 	h.handshake_secret = keys.handshake_secret
 	h.local_parameters = local_parameters
+	h.retry_transcript = retry.transcript
 	h.have_handshake = true
 	return {}
 }
@@ -266,6 +274,7 @@ handshake_authenticate_server :: proc(
 		get_client_certificate_user,
 		session,
 		early_allowed,
+		h.retry_transcript,
 	)
 	defer tls.quic_application_keys_clear(&keys)
 	h.resumed = session != nil && len(handshake_messages) >= 4 && quic_server_resumed(server_hello)

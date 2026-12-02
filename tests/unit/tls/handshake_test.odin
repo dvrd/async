@@ -1210,9 +1210,10 @@ hrr_test_message :: proc(dst: []u8, extensions: []u8) -> []u8 {
 
 // RFC 8446 §4.1.4: a HelloRetryRequest carries supported_versions with
 // TLS 1.3, must change the ClientHello, and carries nothing the client did
-// not offer. This hello (the QUIC profile) shares X25519 and lists no other
-// group, so any key_share request is invalid; with no key_share a cookie is
-// the only change, so it is required. No case writes a second ClientHello.
+// not offer. This hello (the QUIC profile) shares X25519 and lists P-256 and
+// P-384 beside it, so a key_share request may name only those two; with no
+// key_share a cookie is the only change, so it is required. A refused case
+// writes no second ClientHello.
 @(test)
 client_hello_retry_request_extension_matrix :: proc(t: ^testing.T) {
 	cases := []struct {
@@ -1222,7 +1223,8 @@ client_hello_retry_request_extension_matrix :: proc(t: ^testing.T) {
 	} {
 		{"cookie", {0, 43, 0, 2, 3, 4, 0, 44, 0, 3, 0, 1, 7}, nil},
 		{"key_share for X25519, already shared", {0, 43, 0, 2, 3, 4, 0, 51, 0, 2, 0, 29}, .Invalid_Retry_Group},
-		{"key_share for P-256, not offered", {0, 43, 0, 2, 3, 4, 0, 51, 0, 2, 0, 23}, .Invalid_Retry_Group},
+		{"key_share for P-256, listed", {0, 43, 0, 2, 3, 4, 0, 51, 0, 2, 0, 23}, nil},
+		{"key_share for X448, not listed", {0, 43, 0, 2, 3, 4, 0, 51, 0, 2, 0, 30}, .Invalid_Retry_Group},
 		{"no cookie and no key_share", {0, 43, 0, 2, 3, 4}, .Missing_Retry_Cookie},
 		{"no supported_versions", {0, 44, 0, 3, 0, 1, 7}, .Missing_Supported_Versions},
 		{"TLS 1.2 in supported_versions", {0, 43, 0, 2, 3, 3, 0, 44, 0, 3, 0, 1, 7}, .Unsupported_TLS_Version},
@@ -1234,13 +1236,15 @@ client_hello_retry_request_extension_matrix :: proc(t: ^testing.T) {
 	for c in cases {
 		storage: [MAX_HELLO_RETRY_REQUEST_SIZE]u8
 		retry := hrr_test_message(storage[:], c.extensions)
-		_, decoded := hello_retry_request_decode(retry)
-		testing.expectf(t, decoded == c.want, "%s: decode got %v, want %v", c.name, decoded, c.want)
-
 		conn := new(Conn)
 		defer free(conn)
 		layout_test_hello(conn, false)
 		conn.phase = .Awaiting_Server_Hello
+		listed: [MAX_RETRY_GROUPS]Named_Group
+		groups := client_hello_retry_groups(conn.client_hello[:conn.client_hello_size], listed[:])
+		_, decoded := hello_retry_request_decode(retry, COMPATIBLE_CIPHER_SUITES, nil, groups)
+		testing.expectf(t, decoded == c.want, "%s: decode got %v, want %v", c.name, decoded, c.want)
+
 		accepted := server_hello_retry_accept(conn, retry)
 		testing.expectf(t, accepted == c.want, "%s: accept got %v, want %v", c.name, accepted, c.want)
 		if c.want == nil {

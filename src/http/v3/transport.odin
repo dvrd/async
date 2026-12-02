@@ -420,9 +420,11 @@ live_handshake_error :: proc(s: ^Live, check: Handshake_Frame_Check) {
 	die(s, "handshake frame")
 }
 
-CLIENT_HELLO_CAP :: 8192
+// Two ClientHellos: the first, and the one that answers a HelloRetryRequest
+// with a larger key share and the retry's cookie.
+CLIENT_HELLO_CAP :: 16384
 HANDSHAKE_PACKET_HISTORY :: 8
-#assert(CLIENT_HELLO_CAP >= tls.MAX_RESUMPTION_EXTENSION + 2048)
+#assert(CLIENT_HELLO_CAP >= 2 * (tls.MAX_RESUMPTION_EXTENSION + 2048) + 6 + tls.MAX_RETRY_COOKIE_SIZE)
 
 // Initials stay within1200 bytes even with the largest supported Retry token.
 // CRYPTO offset/length varints and an optional ACK share the plaintext budget.

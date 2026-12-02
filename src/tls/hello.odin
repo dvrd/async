@@ -114,7 +114,7 @@ engine_client_hello_encode :: proc(
 	if len(name) > 0 do sni_size = 9 + len(name)
 
 	// supported_versions, groups, signatures, certificate signatures, key_share.
-	extensions_size := sni_size + 7 + 8 + 6 + 2 * len(COMPATIBLE_SIGNATURE_SCHEMES) + 6 + 2 * len(COMPATIBLE_HELLO_SIGNATURE_SCHEMES) + 42
+	extensions_size := sni_size + 7 + 6 + 2 * len(COMPATIBLE_GROUPS_LISTED) + 6 + 2 * len(COMPATIBLE_SIGNATURE_SCHEMES) + 6 + 2 * len(COMPATIBLE_HELLO_SIGNATURE_SCHEMES) + 42
 	if alpn_size > 0 {extensions_size += 6 + alpn_size}
 	body_size := 43 + extensions_size
 	if len(dst) < 4 + body_size {
@@ -168,9 +168,11 @@ client_hello_extensions_encode :: proc(dst: []u8, hello: Client_Hello, at: ^int)
 	dst[at^] = 2
 	at^ += 1
 	hello_put_u16(dst, at, VERSION_TLS_1_3)
-	hello_put_extension(dst, at, .Supported_Groups, 4)
-	hello_put_u16(dst, at, 2)
-	hello_put_u16(dst, at, cast(u16)Named_Group.X25519)
+	// The groups of the TCP offer, with one X25519 share: a server that takes
+	// another asks for its share with a HelloRetryRequest.
+	hello_put_extension(dst, at, .Supported_Groups, 2 + 2 * len(COMPATIBLE_GROUPS_LISTED))
+	hello_put_u16(dst, at, u16(2 * len(COMPATIBLE_GROUPS_LISTED)))
+	for group in COMPATIBLE_GROUPS_LISTED do hello_put_u16(dst, at, u16(group))
 
 	// PKCS#1 is allowed for certificate signatures, but not CertificateVerify.
 	signature_extensions := [?]Extension_Type{.Signature_Algorithms, .Signature_Algorithms_Cert}

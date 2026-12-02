@@ -309,6 +309,10 @@ Server_Handshake_Config :: struct {
 	// the three TLS 1.3 suites over X25519 or P-256 (TLS_AES_128_GCM_SHA256
 	// alone for a QUIC ClientHello).
 	offer:                  Server_Offer,
+	// The curves the engine's key exchange selects from, in its order of
+	// preference, in place of the offer's groups; empty takes the offer's.
+	// A curve the client listed without a share costs a HelloRetryRequest.
+	curve_preferences:      []ecdh.Curve,
 }
 
 SERVER_HANDSHAKE_DEFAULT_CONFIG :: Server_Handshake_Config {
@@ -317,6 +321,7 @@ SERVER_HANDSHAKE_DEFAULT_CONFIG :: Server_Handshake_Config {
 	nil,
 	nil,
 	.Compatible,
+	nil,
 }
 
 // All fields are tentative offers, never authenticated negotiated parameters.
@@ -736,7 +741,12 @@ engine_server_handshake_feed :: proc(
 	if decoded == .None {
 		// Tickets carry SHA-256 PSKs, so a ticket-issuing server keeps to the
 		// SHA-256 suites.
-		selection, decoded = server_client_hello_negotiate(hello, owner._config.offer, owner._config.tickets != nil)
+		selection, decoded = server_client_hello_negotiate(
+			hello,
+			owner._config.offer,
+			owner._config.tickets != nil,
+			owner._config.curve_preferences,
+		)
 	}
 	retry := owner._phase == .Retry_Client_Hello
 	if retry {
@@ -1248,6 +1258,7 @@ server_client_hello_negotiate :: proc(
 	hello: Server_Client_Hello_View,
 	offer: Server_Offer = .Compatible,
 	sha256_only: bool = false,
+	preferred: []ecdh.Curve = nil,
 ) -> (
 	Server_Client_Hello_Selection,
 	Server_Hello_Codec_Status,
@@ -1279,6 +1290,18 @@ server_client_hello_negotiate :: proc(
 	// otherwise the first common group, which costs one HelloRetryRequest.
 	// The Compatible offer keeps its strict order: X25519, then P-256.
 	groups := server_offer_groups(offer)
+	preferred_groups: [len(ecdh.Curve)]Named_Group
+	if len(preferred) > 0 {
+		count := 0
+		for curve in preferred {
+			group := server_curve_group(curve)
+			if group != .Unallocated_RESERVED && !named_group_offered(preferred_groups[:count], group) {
+				preferred_groups[count] = group
+				count += 1
+			}
+		}
+		groups = preferred_groups[:count]
+	}
 	listed := Named_Group.Unallocated_RESERVED
 	for group in groups {
 		if !server_hello_offer_contains(hello.groups, u16(group)) {
@@ -2130,6 +2153,23 @@ server_flight_curve :: proc(group: Named_Group) -> ecdh.Curve {
 
 	// X25519, and the classical half of X25519MLKEM768.
 	return .X25519
+}
+
+// The group of a curve of Server_Handshake_Config.curve_preferences.
+@(private)
+server_curve_group :: proc(curve: ecdh.Curve) -> Named_Group {
+	switch curve {
+	case .Invalid:
+	case .SECP256R1:
+		return .Secp256r1
+	case .SECP384R1:
+		return .Secp384r1
+	case .X25519:
+		return .X25519
+	case .X448:
+		return .X448
+	}
+	return .Unallocated_RESERVED
 }
 
 // Private deterministic seam; production uses OS-generated keys through the

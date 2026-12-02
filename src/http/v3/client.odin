@@ -1,6 +1,7 @@
 package http3
 
 import "core:crypto"
+import "core:crypto/ecdh"
 import "shared:async/tls"
 import "core:crypto/sha2"
 import "core:crypto/x25519"
@@ -271,10 +272,22 @@ Client :: struct {
 	dcid:                                                                         [20]u8,
 	dcid_len:                                                                     int,
 	have_dcid:                                                                    bool,
+	// The Initial CRYPTO stream: the ClientHello, and after a
+	// HelloRetryRequest the second one, which starts at hello_at.
 	hello:                                                                        [CLIENT_HELLO_CAP]u8,
-	hello_len:                                                                    int,
+	hello_len, hello_at:                                                          int,
 	server_hello:                                                                 [512]u8,
 	server_hello_len:                                                             int,
+	// Where the ServerHello starts in the server's Initial CRYPTO stream: after
+	// the HelloRetryRequest, if one came.
+	server_hello_at:                                                              int,
+	// A HelloRetryRequest was answered: the transcript before the second
+	// ClientHello, and the key of the group it asked for (Invalid when it
+	// asked for none and the X25519 key stays).
+	hello_retried:                                                                bool,
+	retry_transcript:                                                             [tls.MAX_RETRY_TRANSCRIPT_SIZE]u8,
+	retry_transcript_len:                                                         int,
+	retry_key:                                                                    ecdh.Private_Key,
 	// The length of the server's Handshake flight, once authenticated: the
 	// end of the Handshake CRYPTO stream.
 	server_flight_len:                                                            int,
@@ -944,6 +957,7 @@ client_close :: proc(c: ^Client) {
 	qpack_transport_destroy(&c.qpack)
 	quic.handshake_fail(&c.hs)
 	crypto.zero_explicit(&c.private_key, size_of(c.private_key))
+	ecdh.private_key_clear(&c.retry_key)
 	tls.session_clear(&c.offered_session)
 	c.pending_output = {}
 	c.dead = true
@@ -1564,6 +1578,52 @@ client_write_hello :: proc(c: ^Client) -> bool {
 	c.hello_len = size
 
 	return true
+}
+
+// Answers a HelloRetryRequest: a key of the group it asked for, and the second
+// ClientHello after the first on the Initial CRYPTO stream (RFC 8446 section
+// 4.1.2; RFC 9001 section 4.1.1 carries both in Initial packets). The
+// transcript before it stays for the key derivation.
+client_answer_retry :: proc(c: ^Client, retry: []u8, curve: ecdh.Curve) -> bool {
+	share_storage: [97]u8 // An uncompressed P-384 point.
+	share: []u8
+
+	if curve != .Invalid {
+		if !ecdh.private_key_generate(&c.retry_key, curve) {
+			return client_fail(c, .Protocol, "retry key")
+		}
+
+		share = share_storage[:ecdh.PUBLIC_KEY_SIZES[curve]]
+		ecdh.private_key_public_bytes(&c.retry_key, share)
+	}
+
+	size, transcript_size, err := tls.quic_client_hello_retry(
+		c.hello[c.hello_len:],
+		c.retry_transcript[:],
+		c.hello[:c.hello_len],
+		retry,
+		share,
+		client_offered_session(c),
+		time.now(),
+	)
+
+	if err != nil {
+		return client_crypto_error(c, .Protocol, "hello retry", tls.quic_crypto_error(err))
+	}
+
+	c.hello_retried = true
+	c.retry_transcript_len = transcript_size
+	c.hello_at = c.hello_len
+	c.hello_len += size
+	c.initial_sent = false
+
+	return client_initial_progress(c)
+}
+
+// Whether the ClientHello in force offered early data: a second one, sent
+// after a HelloRetryRequest, never does (RFC 8446 section 4.2.10).
+client_early_allowed :: proc(c: ^Client) -> bool {
+	return c.early_offered && !c.hello_retried
 }
 
 // Appends extension 0x0039 and fixes the handshake and extension lengths.
@@ -2275,7 +2335,7 @@ client_frames :: proc(c: ^Client, level: int, plain: []u8, admitted: bool = fals
 			// datagram can forge an Initial, so such an Initial packet is
 			// dropped, as other invalid Initial packets are; a Handshake one
 			// is a PROTOCOL_VIOLATION.
-			if level == 0 && c.accepted && offset + length > u64(c.server_hello_len) {
+			if level == 0 && c.accepted && offset + length > u64(c.server_hello_at + c.server_hello_len) {
 				return true
 			}
 
@@ -2419,16 +2479,43 @@ client_progress :: proc(c: ^Client) {
 	defer crypto.zero_explicit(&keys_before, size_of(keys_before))
 
 	if !c.accepted {
-		bytes, err := quic.handshake_crypto_bytes(&c.hs, .Initial)
+		stream, err := quic.handshake_crypto_bytes(&c.hs, .Initial)
 
-		if err != .None || len(bytes) < 4 {
+		if err != .None || len(stream) < c.server_hello_at + 4 {
 			return
 		}
 
+		bytes := stream[c.server_hello_at:]
 		msg := client_message_len(bytes)
 
 		if msg <= 0 {
 			return
+		}
+
+		// A HelloRetryRequest is answered once, with a second ClientHello;
+		// the ServerHello follows it on the same level (RFC 8446 section
+		// 4.1.4). A second one fails the ServerHello's decode below.
+		if !c.hello_retried {
+			retry, curve, rerr := tls.quic_hello_retry(c.hello[:c.hello_len], bytes[:msg])
+
+			if rerr != nil {
+				client_crypto_error(c, .Protocol, "hello retry", tls.quic_crypto_error(rerr))
+				return
+			}
+
+			if retry {
+				if !client_answer_retry(c, bytes[:msg], curve) {
+					return
+				}
+
+				c.server_hello_at += msg
+				bytes = bytes[msg:]
+				msg = client_message_len(bytes)
+
+				if len(bytes) < 4 || msg <= 0 {
+					return
+				}
+			}
 		}
 
 		// The Initial level carries the ServerHello alone: bytes after it
@@ -2439,7 +2526,8 @@ client_progress :: proc(c: ^Client) {
 			return
 		}
 
-		sh, serr := tls.server_hello_decode(bytes[:msg], c.have_session)
+		retry_transcript := c.retry_transcript[:c.retry_transcript_len]
+		sh, serr := tls.server_hello_decode(bytes[:msg], c.have_session, retry_transcript)
 
 		if serr != nil {
 			client_crypto_error(c, .Protocol, "server hello", tls.quic_crypto_error(serr))
@@ -2447,8 +2535,30 @@ client_progress :: proc(c: ^Client) {
 		}
 
 		shared: [32]u8
-		x25519.scalarmult(shared[:], c.private_key[:], sh.x25519_public_key[:])
 		defer crypto.zero_explicit(&shared, size_of(shared))
+		wide: [48]u8
+		defer crypto.zero_explicit(&wide, size_of(wide))
+		retry := tls.Quic_Hello_Retry{transcript = retry_transcript}
+
+		if ecdh.curve(&c.retry_key) == .Invalid {
+			x25519.scalarmult(shared[:], c.private_key[:], sh.x25519_public_key[:])
+		} else {
+			// The share of the group the retry asked for. A point that is
+			// not on its curve is refused (RFC 8446 section 4.2.8.2).
+			curve := ecdh.curve(&c.retry_key)
+			secret := wide[:ecdh.SHARED_SECRET_SIZES[curve]]
+			peer: ecdh.Public_Key
+			defer ecdh.public_key_clear(&peer)
+
+			if !ecdh.public_key_set_bytes(&peer, curve, sh.key_share[:sh.key_share_size]) ||
+			   !ecdh.ecdh(&c.retry_key, &peer, secret) {
+				client_crypto_error(c, .Protocol, "key share", 0x100 + 47) // illegal_parameter
+				return
+			}
+
+			retry.shared_secret = secret
+		}
+
 		c.server_hello_len = copy(c.server_hello[:], bytes[:msg])
 		// A refusal discards every key of c.hs; the close that reports it is
 		// sealed with the keys held before the call.
@@ -2456,11 +2566,12 @@ client_progress :: proc(c: ^Client) {
 		qerr := quic.handshake_accept_client_hello(
 			&c.hs,
 			shared,
-			c.hello[:c.hello_len],
+			c.hello[c.hello_at:c.hello_len],
 			c.server_hello[:c.server_hello_len],
 			c.params[:c.params_len],
 			client_offered_session(c),
-			c.early_offered,
+			client_early_allowed(c),
+			retry,
 		)
 
 		if qerr != nil {
@@ -2509,7 +2620,7 @@ client_progress :: proc(c: ^Client) {
 	keys_before = c.hs
 	qerr := quic.handshake_authenticate_server(
 		&c.hs,
-		c.hello[:c.hello_len],
+		c.hello[c.hello_at:c.hello_len],
 		c.server_hello[:c.server_hello_len],
 		bytes,
 		c.name,
@@ -2521,7 +2632,7 @@ client_progress :: proc(c: ^Client) {
 		c.get_client_certificate,
 		c.get_client_certificate_user,
 		client_offered_session(c),
-		c.early_offered,
+		client_early_allowed(c),
 	)
 
 	if qerr != nil {

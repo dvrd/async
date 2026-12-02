@@ -115,10 +115,10 @@ server_owner_admission_and_address_identity :: proc(t: ^testing.T) {
 		.Invalid_Owner,
 	)
 	for config in ([]Server_Handshake_Config {
-			{44, 128, nil, nil, .Compatible},
-			{65537, 128, nil, nil, .Compatible},
-			{65536, 0, nil, nil, .Compatible},
-			{65536, 129, nil, nil, .Compatible},
+			{44, 128, nil, nil, .Compatible, nil},
+			{65537, 128, nil, nil, .Compatible, nil},
+			{65536, 0, nil, nil, .Compatible, nil},
+			{65536, 129, nil, nil, .Compatible, nil},
 		}) {
 		testing.expect_value(t, engine_server_handshake_init(&o, config, context.allocator), .Invalid_Config)
 		testing.expect(t, o._self == nil)
@@ -206,7 +206,7 @@ server_owner_single_byte_and_limits :: proc(t: ^testing.T) {
 		backing = context.allocator,
 	}
 	o: Server_Handshake
-	config := Server_Handshake_Config{len(wire), 128, nil, nil, .Compatible}
+	config := Server_Handshake_Config{len(wire), 128, nil, nil, .Compatible, nil}
 	engine_server_handshake_init(&o, config, owner_test_allocator(&a))
 	for i in 0 ..< len(wire) {
 		n, status, e := engine_server_handshake_feed(&o, .Initial, wire[i:i + 1])
@@ -234,7 +234,7 @@ server_owner_single_byte_and_limits :: proc(t: ^testing.T) {
 	b := Owner_Test_Audit {
 		backing = context.allocator,
 	}
-	engine_server_handshake_init(&p, {len(wire) - 1, 128, nil, nil, .Compatible}, owner_test_allocator(&b))
+	engine_server_handshake_init(&p, {len(wire) - 1, 128, nil, nil, .Compatible, nil}, owner_test_allocator(&b))
 	n, _, e := engine_server_handshake_feed(&p, .Initial, wire)
 	testing.expect_value(t, n, 4)
 	testing.expect_value(t, e, .Limit_Exceeded)
@@ -3982,4 +3982,37 @@ server_compatible_offer_takes_every_suite_over_tcp :: proc(t: ^testing.T) {
 			}
 		}
 	}
+}
+
+// Server_Handshake_Config.curve_preferences replaces the offer's groups, in
+// its order: a curve the client listed without a share costs a
+// HelloRetryRequest for it, as Go's CurvePreferences; empty keeps the offer.
+@(test)
+server_curve_preferences_choose_the_group :: proc(t: ^testing.T) {
+	storage: [1024]u8
+	hello_wire := Client_Hello{server_name = "example.com"}
+	for &value, i in hello_wire.x25519_public_key {value = u8(i + 1)}
+	n, e := client_hello_encode(storage[:], hello_wire)
+	testing.expect_value(t, e, nil)
+	hello, decoded := server_client_hello_decode(storage[:n])
+	testing.expect_value(t, decoded, Server_Hello_Codec_Status.None)
+
+	selection, status := server_client_hello_negotiate(hello)
+	testing.expect_value(t, status, Server_Hello_Codec_Status.None)
+	testing.expect_value(t, selection.group, Named_Group.X25519)
+
+	p256 := []ecdh.Curve{.SECP256R1, .X25519}
+	selection, status = server_client_hello_negotiate(hello, .Compatible, false, p256)
+	testing.expect_value(t, status, Server_Hello_Codec_Status.Retry_Required)
+	testing.expect_value(t, selection.group, Named_Group.Secp256r1)
+
+	p384 := []ecdh.Curve{.SECP384R1}
+	selection, status = server_client_hello_negotiate(hello, .Compatible, false, p384)
+	testing.expect_value(t, status, Server_Hello_Codec_Status.Retry_Required)
+	testing.expect_value(t, selection.group, Named_Group.Secp384r1)
+
+	// A curve the client did not list is never chosen.
+	x448 := []ecdh.Curve{.X448}
+	_, status = server_client_hello_negotiate(hello, .Compatible, false, x448)
+	testing.expect_value(t, status, Server_Hello_Codec_Status.Unsupported)
 }
