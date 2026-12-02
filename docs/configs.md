@@ -263,6 +263,22 @@ long one connection serves, use `max_connection_duration`: past it no new
 request is served on the connection, and it closes once the response in
 progress was written (that response is not cut).
 
+### A handshake deadline takes in queued input first (decided 2026-12)
+
+`Accept_TLS_Config.handshake_timeout` stays a wall-clock bound on the
+handshake, as Go's handshake deadline is, but the server does not charge the
+client for time its own task waited to be scheduled. When the server finds
+the deadline passed, it first takes in what the socket holds and drives the
+handshake with it, and fails with `.Deadline_Exceeded` (`Handshake_Timeout`)
+only if the handshake still waits on the client: I/O is processed before
+timers, in nginx's order. A client whose Finished has not arrived when the
+server looks still times out; a client whose Finished sits in the socket is
+served. This is the rule Kestrel's rate limits and the HTTP/3 request phase
+timers follow (a phase deadline waits for the octets already in the socket).
+The dial side (`Dial_Config.deadline` on a TLS dial) and the HTTP/3 listener's
+`handshake_timeout` and idle timer on a connection with its own socket are
+not covered yet.
+
 ## 4. Fields a parent overwrites or ignores (ARCH-09, ARCH-11)
 
 Checked in code at b20905e. "Reject" means R9: the parent's begin returns

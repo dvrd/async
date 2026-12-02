@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### A TLS server takes the client's queued handshake input before it judges `handshake_timeout`
+
+An accepted TLS Stream failed its handshake with `.Deadline_Exceeded` when `handshake_timeout` passed while its task waited to be scheduled, even if the client's Finished had arrived in time and sat in the socket. Now, when the deadline is found passed, the server first reads what the socket holds and drives the handshake with it; it fails only if the handshake still waits on the client. A client that really is slow still times out at the deadline. Nothing changes for a host, except that a busy server no longer drops handshakes its clients completed in time.
+
 ### A QUIC connection whose every packet slot is in flight still sends its PTO probe
 
 A QUIC connection tracks at most `CONNECTION_PACKETS` (64) packets in flight per packet number space. When all 64 were in flight and the peer's acknowledgements of them were lost, the probe timeout found no slot for its probe and sent nothing; the peer, which had acknowledged those packets already, sent no ACK again, and the connection stalled until its idle timeout (30 s by default), failing an HTTP/3 exchange with `.Deadline_Exceeded`. A burst of lost datagrams on a busy host was enough. The PTO now gives up the oldest packet's slot, as a lost packet does, and sends its frames again. Nothing changes for a consumer: an exchange that stalled this way now completes.

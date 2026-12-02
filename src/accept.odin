@@ -158,10 +158,13 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 		s._deadline = deadline
 	}
 
-	// The handshake's raw reads and writes end at its deadline too.
+	// The handshake's raw reads and writes end at its deadline too, but take
+	// in what the socket holds first: the server does not charge the client
+	// for the time its own task waited to be scheduled.
 	if error := connection_set_request_budget(&b.executor, s._deadline); error != nil {
 		return stream_unwind(s, error_from_runtime(error))
 	}
+	b.executor._input_first = true
 	if failure := tls_api.server_async_handshake(t.server, &t.server_handshake, connection_wall_budget(&b.executor));
 	   failure != nil {
 		return stream_unwind(s, stream_tls_error(s, failure), failure)
@@ -169,6 +172,12 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 
 	return {}
 }
+
+// How many drives accept_tls_finish gives a handshake whose deadline passed
+// to take in what the socket holds before it judges it: each completes what
+// the last one read, and a TLS 1.3 client's last flight is a few records.
+@(private)
+ACCEPT_DEADLINE_PASSES :: 16
 
 // Advances the handshake. Call it on each resume until it stops returning
 // .Pending; it drives the Stream itself (stream_drive). On .Pending call
@@ -195,6 +204,20 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 	}
 	t, b := s._tls, s._bridge
 
+	if !t.handshake_done && deadline_expired(s._runtime, s._deadline) {
+		// I/O before timers: what the socket held when the deadline was found
+		// passed is taken in and the handshake driven with it; only a
+		// handshake that still waits on the client fails. Each pass completes
+		// the operations the last one made progress on.
+		for _ in 0 ..< ACCEPT_DEADLINE_PASSES {
+			if t.handshake_done || !connection_local_work(&b.executor) {
+				break
+			}
+			if error := stream_drive(s); error != nil {
+				return error
+			}
+		}
+	}
 	if !t.handshake_done {
 		if deadline_expired(s._runtime, s._deadline) {
 			return stream_fail(s, .Deadline_Exceeded)
@@ -214,6 +237,7 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 		}
 		return stream_fail(s, error_from_runtime(error))
 	}
+	b.executor._input_first = false
 	state := tls_api.server_async_connection_state(t.server)
 	stream_set_protocol(s, state.negotiated_protocol)
 	s._phase, s._deadline = .Open, {}
@@ -244,10 +268,9 @@ stream_server_handshake_done :: proc(op: ^tls_api.Server_Async_Handshake_Operati
 	t.handshake_done = true
 	t.handshake_error = op.err
 	t.handshake_failed = tls_api.server_async_handshake_error(op)
-
-	if t.handshake_error == nil && t.handshake_failed == nil {
-		t.handshake_error = connection_budget_error(&s._bridge.executor)
-	}
+	// A handshake that completed is not failed for completing past its
+	// deadline: it completed from input the socket held when the server
+	// looked (_input_first), which arrived in time or was there to take.
 }
 
 // value, or fallback when value is zero.

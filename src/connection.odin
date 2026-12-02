@@ -39,6 +39,11 @@ Connection_Executor :: struct {
 	_budget:                                          rt.Deadline,
 	_request_budget:                                  rt.Deadline,
 	_active:                                          ^Connection_Transport,
+	// I/O before timers: an operation whose deadline passed still takes what
+	// the socket holds (or takes) now, and times out only when it would wait.
+	// Set for a TLS server's handshake, so a deadline that passed while the
+	// task was not scheduled does not fail input that arrived in time.
+	_input_first:                                     bool,
 	_bound, _driving:                                 bool,
 	_jobs:                                            [32]Connection_Job,
 	_head, _count:                                    int,
@@ -460,8 +465,8 @@ connection_progress :: proc(s: ^Connection_Transport, channel: ^Connection_Opera
 		return
 	}
 
-	if channel.deadline > 0 &&
-	   rt.deadline_after(s._executor._runtime, 0).at >= channel.deadline {
+	expired := channel.deadline > 0 && rt.deadline_after(s._executor._runtime, 0).at >= channel.deadline
+	if expired && !s._executor._input_first {
 		connection_finish_pending(channel, connection_timed_out(write))
 		return
 	}
@@ -481,6 +486,9 @@ connection_progress :: proc(s: ^Connection_Transport, channel: ^Connection_Opera
 		// check, a lock and no system call. Pending re-arms the read
 		// interest; anything else (the edge, consumed now) is a recv.
 		if rt.wait_socket(s._socket, .Read, {}) == .Pending {
+			if expired {
+				connection_finish_pending(channel, connection_timed_out(write))
+			}
 			return
 		}
 		s._read_parked = false
@@ -517,6 +525,10 @@ connection_progress :: proc(s: ^Connection_Transport, channel: ^Connection_Opera
 			} else {
 				s._executor.read_waits += 1
 				s._read_parked = true
+			}
+			if expired {
+				// Past its deadline (_input_first): nothing more is waited for.
+				connection_finish_pending(channel, connection_timed_out(write))
 			}
 
 			return

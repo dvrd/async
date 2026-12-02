@@ -1,11 +1,14 @@
 package async_e2e
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:net"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import async "shared:async"
+import "shared:async/tls"
 
 // Serves the certificate get_certificate_user points at, as a host's
 // GetCertificate would choose one: a config a helper builds borrows no slice
@@ -350,4 +353,257 @@ accept_tls_get_certificate_chooses_per_client_hello :: proc(t: ^testing.T) {
 	free(client, allocator)
 	free(server, allocator)
 	testing.expect(t, async.certificate_destroy(localhost) == nil)
+}
+
+// The handshake_timeout of the stalled-server tests below, and how far past it
+// the server's task is held: the client's Finished waits for the test, so
+// whether it reached the server's socket before the deadline is the test's
+// choice, not the host's scheduling.
+STALL_HANDSHAKE_TIMEOUT :: 300 * time.Millisecond
+STALL_PAST_DEADLINE :: 300 * time.Millisecond
+
+// A TLS client whose first write after it read the server's flight (its
+// Finished) waits until the test releases it.
+Held_Client :: struct {
+	socket:     net.TCP_Socket,
+	inner:      net.Connection,
+	transport:  net.TCP_Connection,
+	got_server: bool,
+	held:       bool,
+	// Set (atomically) when the Finished is about to be written.
+	holding_now: bool,
+	// Posted when the Finished is about to be written; the write waits on
+	// release.
+	holding, release: sync.Sema,
+	handshake:  tls.Error,
+	done:       sync.Sema,
+	worker:     ^thread.Thread,
+}
+
+held_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
+	h := cast(^Held_Client)data
+	n, error := h.inner.read(h.inner.data, dst)
+	if n > 0 {
+		h.got_server = true
+	}
+	return n, error
+}
+
+held_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
+	h := cast(^Held_Client)data
+	if h.got_server && !h.held {
+		h.held = true
+		intrinsics.atomic_store(&h.holding_now, true)
+		sync.post(&h.holding)
+		_ = sync.sema_wait_with_timeout(&h.release, 20 * time.Second)
+	}
+	return h.inner.write(h.inner.data, src)
+}
+
+held_client_run :: proc(h: ^Held_Client) {
+	defer sync.post(&h.done)
+	allocator := runtime.heap_allocator()
+	roots := new(tls.Cert_Pool, allocator)
+	defer free(roots, allocator)
+	if added, roots_error := tls.cert_pool_parse(roots, ROOT, allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer tls.cert_pool_destroy(roots)
+	h.transport.socket = h.socket
+	h.inner = net.tcp_connection(&h.transport)
+	held := net.Connection {
+		data = h,
+		read = held_read,
+		write = held_write,
+		close = proc(data: rawptr) -> net.Network_Error {
+			h := cast(^Held_Client)data
+			return h.inner.close(h.inner.data)
+		},
+		set_read_deadline = proc(data: rawptr, deadline: time.Time) -> net.Network_Error {
+			h := cast(^Held_Client)data
+			return h.inner.set_read_deadline(h.inner.data, deadline)
+		},
+		set_write_deadline = proc(data: rawptr, deadline: time.Time) -> net.Network_Error {
+			h := cast(^Held_Client)data
+			return h.inner.set_write_deadline(h.inner.data, deadline)
+		},
+	}
+	conn := new(tls.Conn, allocator)
+	defer free(conn, allocator)
+	config := tls.Config {
+		server_name = SERVER_NAME,
+		root_cas    = roots.roots[:roots.count],
+		next_protos = ALPN_OFFER,
+	}
+	assert(tls.client(conn, held, config, allocator) == nil)
+	h.handshake = tls.handshake_until(conn, time.time_add(time.now(), 15 * time.Second))
+	_ = tls.abort(conn)
+}
+
+// The accepting side: once the client's Finished is ready to go, its task
+// lets it go (or not) and stalls past the handshake deadline, then judges
+// the handshake.
+Stall_Server :: struct {
+	task:      async.Task,
+	r:         ^async.Runtime,
+	socket:    async.Socket,
+	stream:    async.Stream,
+	config:    async.Accept_TLS_Config,
+	client:    ^Held_Client,
+	// Whether the client's Finished is sent before the stall.
+	send_finished: bool,
+	begun:     time.Tick,
+	stalled:   bool,
+	step:      enum {
+		Begin,
+		Handshake,
+		Quiesce,
+		Finished,
+	},
+	error:     async.Error,
+	handshakes: int,
+	finished:  sync.Sema,
+}
+
+stall_server_resume :: proc(data: rawptr) -> async.Resume_Result {
+	s := cast(^Stall_Server)data
+	for {
+		switch s.step {
+		case .Begin:
+			s.begun = time.tick_now()
+			if error := async.accept_tls_begin(&s.stream, &s.task, s.socket, s.config); error != nil {
+				s.error = error
+				_ = async.close(s.socket)
+				s.step = .Finished
+				continue
+			}
+			s.step = .Handshake
+		case .Handshake:
+			if !s.stalled && intrinsics.atomic_load(&s.client.holding_now) {
+				// The server's flight is out and the client's Finished is
+				// ready: it goes now (or never), and the task is held past
+				// the deadline before it looks.
+				s.stalled = true
+				if s.send_finished {
+					sync.post(&s.client.release)
+				}
+				past := STALL_HANDSHAKE_TIMEOUT + STALL_PAST_DEADLINE - time.tick_since(s.begun)
+				if past > 0 {
+					time.sleep(past)
+				}
+			}
+			error := async.accept_tls_finish(&s.stream)
+			if error == .Pending {
+				switch async.accept_tls_wait(&s.stream) {
+				case nil:
+					return .Yield
+				case .Pending:
+					return .Waiting
+				case:
+				}
+				error = async.accept_tls_finish(&s.stream)
+				if error == .Pending {
+					return .Yield
+				}
+			}
+			s.error = error
+			if error == nil {
+				s.handshakes += 1
+			}
+			async.stream_abort(&s.stream)
+			s.step = .Quiesce
+		case .Quiesce:
+			_ = async.stream_drive(&s.stream)
+			if async.stream_quiescent(&s.stream) {
+				async.stream_destroy(&s.stream)
+				s.step = .Finished
+				continue
+			}
+			if async.stream_wait(&s.stream, false, false, async.deadline_after(s.r, 50 * time.Millisecond)) == .Pending {
+				return .Waiting
+			}
+			return .Yield
+		case .Finished:
+			return .Done
+		}
+	}
+}
+
+stall_run :: proc(t: ^testing.T, send_finished: bool) -> (server: ^Stall_Server, client: ^Held_Client) {
+	allocator := runtime.heap_allocator()
+	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
+	assert(store_error == nil)
+	r := new(async.Runtime, allocator)
+	defer free(r, allocator)
+	new_runtime(r)
+	native, accepted := loopback_pair()
+
+	client = new(Held_Client, allocator)
+	client.socket = native
+	client.worker = thread.create_and_start_with_poly_data(client, held_client_run)
+	server = new(Stall_Server, allocator)
+	server^ = {
+		r             = r,
+		client        = client,
+		send_finished = send_finished,
+		config        = {certificates = {store}, next_protos = ALPN_OFFER, handshake_timeout = STALL_HANDSHAKE_TIMEOUT},
+	}
+	server.task = {
+		data      = server,
+		resume    = stall_server_resume,
+		on_cancel = proc(data: rawptr) -> async.Resume_Result {
+			s := cast(^Stall_Server)data
+			if s.step == .Begin || s.step == .Finished {
+				return .Done
+			}
+			async.stream_abort(&s.stream)
+			s.step = .Quiesce
+			return .Yield
+		},
+		on_done   = proc(data: rawptr) {sync.post(&(cast(^Stall_Server)data).finished)},
+	}
+	assert(async.register(r, &server.task) == nil)
+	adopted: async.Runtime_Error
+	server.socket, adopted = async.adopt(r, &server.task, accepted)
+	assert(adopted == nil)
+	assert(async.wake(r, &server.task))
+
+	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 20 * time.Second), "the server task finished")
+	// A client held back is let go now, to see the server's end.
+	sync.post(&client.release)
+	testing.expect(t, sync.sema_wait_with_timeout(&client.done, 20 * time.Second), "the client finished")
+	thread.join(client.worker)
+	thread.destroy(client.worker)
+	net.close(native)
+	end_runtime(t, r)
+	testing.expect(t, async.certificate_destroy(store) == nil)
+	return
+}
+
+// The server never charges the client for its own scheduling: its task is
+// held past handshake_timeout while the client's Finished already sits in
+// its socket, and the handshake completes from that input when the task
+// looks, as I/O is taken in before timers are judged.
+@(test)
+accept_tls_handshake_takes_queued_input_before_its_deadline :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	server, client := stall_run(t, true)
+	defer free(server, runtime.heap_allocator())
+	defer free(client, runtime.heap_allocator())
+	testing.expectf(t, server.stalled, "the server's task was held past its deadline")
+	testing.expectf(t, server.error == nil && server.handshakes == 1, "the handshake completed from the queued Finished: %v", server.error)
+	testing.expectf(t, client.handshake == nil, "client handshake: %v", client.handshake)
+}
+
+// A client whose Finished has not arrived when the stalled server looks still
+// fails the handshake at its deadline: the bound stays a wall-clock one for a
+// peer that is slow.
+@(test)
+accept_tls_handshake_times_out_without_the_clients_finished :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	server, client := stall_run(t, false)
+	defer free(server, runtime.heap_allocator())
+	defer free(client, runtime.heap_allocator())
+	testing.expectf(t, server.stalled, "the server's task was held past its deadline")
+	testing.expectf(t, server.error == .Deadline_Exceeded && server.handshakes == 0, "the handshake timed out: %v", server.error)
 }

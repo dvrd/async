@@ -620,3 +620,103 @@ a_pending_read_waits_for_readiness_while_a_write_runs :: proc(t: ^testing.T) {
 	testing.expectf(t, s.at_read.reads == w.reads + 1, "%d recv in all", s.at_read.reads)
 	linger_fixture_end(t, f)
 }
+
+// A read whose deadline passed before the task got to it, on an executor that
+// takes input first (_input_first, a TLS server's handshake): what the socket
+// holds is read; with nothing there it times out. Without _input_first the
+// deadline wins over queued input.
+Late_Read_Probe :: struct {
+	task:        rt.Task,
+	loop:        Connection_Executor,
+	backend:     Connection_Transport,
+	socket:      rt.Socket,
+	read_op:     net.Async_Operation,
+	rx:          [8]u8,
+	input_first: bool,
+	began:       bool,
+	read:        net.Async_Result,
+	read_done:   bool,
+	finished:    sync.Sema,
+}
+
+late_read_resume :: proc(p: rawptr) -> rt.Resume_Result {
+	s := cast(^Late_Read_Probe)p
+	if !s.began {
+		s.began = true
+		assert(connection_init_executor(&s.loop, s.task.runtime, &s.task) == nil)
+		assert(connection_init_transport(&s.backend, &s.loop, s.socket) == nil)
+		s.loop._input_first = s.input_first
+		s.read_op = {
+			callback = proc(op: ^net.Async_Operation) {
+				s := cast(^Late_Read_Probe)op.user_data
+				s.read, s.read_done = op.result, true
+			},
+			user_data = s,
+		}
+		// The deadline passed a second ago.
+		late := time.tick_add(time.tick_now(), -time.Second)
+		assert(net.async_read(connection_stream(&s.backend), &s.read_op, s.rx[:], late) == nil)
+	}
+	result := connection_drive(&s.loop)
+	if s.read_done {
+		return .Done
+	}
+
+	return result
+}
+
+late_read_run :: proc(t: ^testing.T, input_first, queued: bool) -> net.Async_Result {
+	r: rt.Runtime
+	assert(rt.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	listener, error := net.listen_tcp({net.IP4_Loopback, 0})
+	assert(error == nil)
+	endpoint, cause := net.bound_endpoint(listener)
+	assert(cause == .None)
+	client, dial_error := net.dial_tcp(endpoint)
+	assert(dial_error == nil)
+	peer, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	net.close(listener)
+	defer net.close(peer)
+	if queued {
+		sent, send_error := net.send_tcp(peer, transmute([]u8)string("fin"))
+		assert(send_error == nil && sent == 3)
+		// On loopback the octets are in the client's socket once the send
+		// returned; the wait only makes sure on every system.
+		time.sleep(20 * time.Millisecond)
+	}
+
+	s := new(Late_Read_Probe)
+	defer free(s)
+	s.input_first = input_first
+	s.task = {
+		data      = s,
+		resume    = late_read_resume,
+		on_cancel = proc(_: rawptr) -> rt.Resume_Result {return .Done},
+		on_done   = proc(p: rawptr) {sync.post(&(cast(^Late_Read_Probe)p).finished)},
+	}
+	assert(rt.register(&r, &s.task) == nil)
+	adopted: rt.Error
+	s.socket, adopted = rt.adopt(&r, &s.task, client)
+	assert(adopted == nil)
+	assert(rt.start(&r) == nil)
+	assert(rt.wake(&r, &s.task))
+	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second), "the probe finished")
+	_ = rt.close(s.socket)
+	rt.shutdown(&r)
+	_ = rt.join(&r)
+	_ = rt.destroy(&r)
+
+	return s.read
+}
+
+@(test)
+an_input_first_read_past_its_deadline_takes_what_the_socket_holds :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	read := late_read_run(t, true, true)
+	testing.expectf(t, read.err == nil && read.count == 3, "the queued octets were read: %v", read)
+	read = late_read_run(t, true, false)
+	testing.expectf(t, read.err == net.TCP_Recv_Error.Timeout, "nothing queued: the read timed out: %v", read)
+	read = late_read_run(t, false, true)
+	testing.expectf(t, read.err == net.TCP_Recv_Error.Timeout, "without input first the deadline wins: %v", read)
+}

@@ -806,11 +806,12 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 	if s._tx.pending || s._tx_done {
 		return
 	}
+	// The handshake deadline is judged where the handshake would wait: a
+	// record read past it (server_async_receive_record, and the transport's
+	// own deadline on the read) fails with Handshake_Timeout only when the
+	// socket holds nothing to take, so input that is already there is taken
+	// in first, as a server looks at its I/O before its timers.
 	for _ in 0 ..< 32 {
-		if time.diff(time.now(), s._handshake_deadline) <= 0 {
-			server_async_fail(s, net.TCP_Recv_Error.Timeout, .Handshake_Timeout)
-			return
-		}
 		event, event_error := engine_server_handshake_peek(&s._engine)
 		if event_error != nil {
 			server_async_fail(s, net.Connection_Error.Protocol_Failed, event_error)
@@ -1068,7 +1069,12 @@ server_async_receive_error :: proc(s: ^Server_Async_Conn) -> bool {
 		if e == net.Connection_Error.Peer_Closed {
 			e = net.Connection_Error.Protocol_Failed
 		}
-		server_async_fail(s, e, s._rx_error)
+		if s._phase != .Established && e == net.TCP_Recv_Error.Timeout {
+			// The handshake read found nothing past the deadline.
+			server_async_fail(s, e, .Handshake_Timeout)
+		} else {
+			server_async_fail(s, e, s._rx_error)
+		}
 	}
 	return true
 }
@@ -1137,14 +1143,13 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 		server_async_emit(s, .Read, net.Connection_Error.Cancelled)
 		return {}, false
 	}
-	if deadline != (time.Time{}) && time.diff(time.now(), deadline) <= 0 {
-		if s._phase == .Established {
-			server_async_emit(s, .Read, net.TCP_Recv_Error.Timeout)
-		} else {
-			server_async_fail(s, net.TCP_Recv_Error.Timeout, .Handshake_Timeout)
-		}
+	if s._phase == .Established && deadline != (time.Time{}) && time.diff(time.now(), deadline) <= 0 {
+		server_async_emit(s, .Read, net.TCP_Recv_Error.Timeout)
 		return {}, false
 	}
+	// During the handshake a read past the deadline is still made: the
+	// transport takes what the socket holds and times out only when it would
+	// wait (server_async_receive_error reports that as Handshake_Timeout).
 	s._rx_into_header = s._rx_header_used < 5
 	dst := s._rx_header[s._rx_header_used:]
 	if !s._rx_into_header {

@@ -20,6 +20,9 @@ TCP_Test_Stream :: struct {
 	input, output:                   [dynamic]u8,
 	input_at:                        int,
 	read, write:                     ^net.Async_Operation,
+	// The pending read's deadline: past it, a read the input cannot answer
+	// fails with Timeout, as a transport's does; one it can is answered.
+	read_deadline:                   time.Tick,
 	destination, source:             []u8,
 	read_queued, hold_write, closed: bool,
 	fragment, max_write:             int,
@@ -143,6 +146,12 @@ tcp_test_wake :: proc(s: ^TCP_Test_Stream) {
 	if s.read != nil && !s.read_queued && (s.input_at < len(s.input) || s.read_error != nil) {
 		s.read_queued = true
 		tcp_test_schedule(s, tcp_test_receive, s)
+	} else if s.read != nil && !s.read_queued && s.read_deadline != {} && time.tick_diff(s.read_deadline, time.tick_now()) >= 0 {
+		// Nothing to read past the deadline: the read times out.
+		op := s.read
+		s.read, s.destination = nil, nil
+		op.result = {err = net.TCP_Recv_Error.Timeout}
+		tcp_test_schedule(s, tcp_test_complete, op)
 	}
 }
 
@@ -174,7 +183,7 @@ tcp_test_submit :: proc(
 	switch kind {
 	case .Read:
 		assert(s.read == nil)
-		s.read, s.destination = op, buffer
+		s.read, s.destination, s.read_deadline = op, buffer, deadline
 		tcp_test_wake(s)
 	case .Write:
 		assert(s.write == nil)
