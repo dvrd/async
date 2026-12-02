@@ -1136,6 +1136,25 @@ parameters_test_ready :: proc(t: ^testing.T, o: ^Server_Handshake, a: ^Owner_Tes
 	return event.id
 }
 
+// RFC 7301 section 3.2: with no protocol in common "the server SHALL respond
+// with a fatal 'no_application_protocol' alert". That includes the case Go
+// lets through without ALPN, an h2-only server and an http/1.1-only client
+// (Go issue 46310): async keeps the RFC's answer, decided 2026-12 (D2-35).
+@(test)
+server_h2_only_refuses_an_http1_only_client :: proc(t: ^testing.T) {
+	a := Owner_Test_Audit {
+		backing = context.allocator,
+	}
+	o: Server_Handshake
+	storage: [2048]u8
+	id := parameters_test_ready(t, &o, &a, parameters_test_hello(storage[:], []string{"http/1.1"}))
+	failure := engine_server_handshake_select_parameters(&o, id, {next_protos = []string{"h2"}})
+	testing.expect_value(t, failure, Error(Server_Handshake_Error.No_Common_Protocol))
+	testing.expect_value(t, server_async_alert(failure), u8(Alert_Description.No_Application_Protocol))
+	engine_server_handshake_destroy(&o)
+	owner_test_clean(t, &a)
+}
+
 @(test)
 server_parameters_policy_and_opaque_preference :: proc(t: ^testing.T) {
 	for mode in 0 ..< 10 {
