@@ -503,11 +503,12 @@ Fault_Outcome :: struct {
 }
 
 // How long handshake_fault_run waits for the relay to read a close the
-// client already sent. The bound only decides how soon a missing close is
-// reported: the client sends the close before the request returns, and only
-// the delivery to the relay's socket and the relay's thread, which a loaded
-// host may hold back well past 50 ms, stand between it and the count.
-FAULT_CLOSE_WAIT :: 5 * time.Second
+// client already sent: a hang guard, which only decides how soon a missing
+// close is reported. The client sends the close before the request returns,
+// and only the delivery to the relay's socket and the relay's thread, which
+// a loaded host holds back (up to 0.9 s measured at load 340), stand between
+// it and the count.
+FAULT_CLOSE_WAIT :: 20 * time.Second
 
 // want_close: the client is expected to have closed; the run returns once the
 // relay has read that close, or after FAULT_CLOSE_WAIT.
@@ -659,7 +660,7 @@ handshake_fault_check :: proc(t: ^testing.T, fault: Handshake_Fault) {
 // reason.
 @(test)
 h3_client_does_not_acknowledge_non_eliciting_handshake_packets :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
+	testing.set_fail_timeout(t, 90 * time.Second)
 
 	for fault in HANDSHAKE_FAULT_CONTROLS {
 		handshake_fault_check(t, fault)
@@ -670,7 +671,7 @@ h3_client_does_not_acknowledge_non_eliciting_handshake_packets :: proc(t: ^testi
 // carried the fault and Saba's binary was the client.
 @(test)
 h3_client_handshake_faults :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 120 * time.Second)
 
 	for fault in Handshake_Fault {
 		if fault not_in HANDSHAKE_FAULT_CONTROLS {
@@ -684,7 +685,7 @@ h3_client_handshake_faults :: proc(t: ^testing.T) {
 // section 4.8), in a Handshake packet, before it sends any request.
 @(test)
 h3_client_refuses_an_untrusted_server_with_crypto_error :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
+	testing.set_fail_timeout(t, 60 * time.Second)
 	p := new(Fault_Peer)
 	defer free(p)
 	p.passthrough = true

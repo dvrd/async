@@ -519,13 +519,12 @@ h3_retry_client_preserves_packet_numbers_and_hello :: proc(t: ^testing.T) {
 	testing.expect_value(t, fields.packet_number, 1)
 }
 
-// How long retry_test_poll waits for a datagram the test expects. The bound
-// only decides how soon a listener that never answers is reported, so it is
-// far above the time an answer takes: on a loaded host the datagram reaches
-// the listener's socket, or the stepping thread runs, tens of milliseconds
-// late (over 100 ms measured with the suite run 32 times at once), and the
-// listener answers within a millisecond of reading it.
-RETRY_TEST_REPLY_WAIT :: 5 * time.Second
+// How long retry_test_poll waits for a datagram the test expects: a hang
+// guard, which only decides how soon a listener that never answers is
+// reported. A loaded host delivers the datagram to the listener's socket,
+// or runs the stepping thread, late (up to a second measured at load 340),
+// and the listener answers within a millisecond of reading it.
+RETRY_TEST_REPLY_WAIT :: 60 * time.Second
 // How long retry_test_poll listens for a datagram the test expects never to
 // come.
 RETRY_TEST_SILENCE :: 100 * time.Millisecond
