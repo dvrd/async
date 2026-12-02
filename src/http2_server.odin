@@ -2875,7 +2875,7 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 	st.handle = event.stream
 	st.request.id = {event.stream}
 	st.request.content_length = -1
-	if length, present := event.summary.content_length.?; present && length <= u64(max(i64)) {
+	if length, present := summary.content_length.?; present && length <= u64(max(i64)) {
 		st.request.content_length = i64(length)
 	}
 	st.input.end = event.end_stream
