@@ -40,7 +40,7 @@ Two checks guard what a consumer sees through `shared:async`, and `task test` ru
 
 ## Prerequisites for `task test`
 
-CI (`.github/workflows/test.yml`) runs `task test` on macOS with Homebrew (job `test`) and on Ubuntu 24.04 with apt (job `test-linux`). Ubuntu's curl has neither HTTP/3 nor `ws`, so the Linux job sets `ASYNC_HTTP3_CURL=none` and `ASYNC_WS_CURL=none` and those interop tests skip there; it builds libnghttp3 1.x from its release tarball because Ubuntu's 0.8 lacks the API the QPACK peer uses. The suites that use `core:nbio` need io_uring on Linux, which a default Docker or Podman container refuses: run a local Linux check with `--privileged`. CI installs the tools below, and the suites that need them fail, rather than skip, when one is missing under `CI`, `ASYNC_STRICT=1` or `ASYNC_REQUIRE_INTEROP=1`. Locally a missing tool skips its test with a numbered `Skipping: interop test N of this package without its tool: …` warning that says what was looked for.
+CI (`.github/workflows/test.yml`) runs `task test` on macOS with Homebrew (job `test`) and on Ubuntu 24.04 with apt (job `test-linux`). Ubuntu's curl has neither HTTP/3 nor `ws`, so the Linux job sets `ASYNC_HTTP3_CURL=none` and `ASYNC_WS_CURL=none` and those interop tests skip there; it builds libnghttp3 1.19.0 from its release tarball because Ubuntu's 0.8 lacks the API the QPACK peer uses and `h3_nghttp3_peer` requires that version string. A different 1.x fails the test. The suites that use `core:nbio` need io_uring on Linux, which a default Docker or Podman container refuses: run a local Linux check with `--privileged`. CI installs the tools below, and the suites that need them fail, rather than skip, when one is missing under `CI`, `ASYNC_STRICT=1` or `ASYNC_REQUIRE_INTEROP=1`. Locally a missing tool skips its test with a numbered `Skipping: interop test N of this package without its tool: …` warning that says what was looked for.
 
 | Needed | Homebrew formula | Used by |
 | --- | --- | --- |
@@ -48,7 +48,7 @@ CI (`.github/workflows/test.yml`) runs `task test` on macOS with Homebrew (job `
 | `clang` | `llvm` | the C peers (nghttp3, nghttp2, ngtcp2) the suites build |
 | curl built with HTTP/3 (`curl -V` lists `HTTP3`), HTTP/2 and WebSocket (`ws`) | `curl` | HTTP/2, HTTP/3 and WebSocket suites |
 | libnghttp2 | `libnghttp2` | HTTP/2 interop and the async HTTP/2 client suite |
-| libnghttp3 1.x | `libnghttp3` | the HTTP/3 QPACK peer |
+| libnghttp3 1.19.0 | built from its release tarball in CI | the HTTP/3 QPACK peer |
 | libngtcp2, OpenSSL 3 | `libngtcp2`, `openssl@3` | the QUIC peers |
 | Brotli | `brotli` | regenerating the compress fixtures (`tests/testdata/compress/generate`); no suite runs it |
 | Go | `go` | the `interop:tls-*` commands and the fixture generators; no suite runs it |
