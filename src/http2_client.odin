@@ -94,9 +94,11 @@ H2_Client_Config :: struct {
 	// connection fails with .Deadline_Exceeded. Zero is H2_DEFAULT_SETTINGS_TIMEOUT.
 	settings_timeout:        time.Duration,
 	// The most response body bytes one exchange takes, as received (encoded),
-	// at most HTTP_MAX_BODY_SIZE. A larger content-length, or more bytes, fails
-	// the exchange with .Capacity and resets its stream. Zero is
-	// HTTP_DEFAULT_MAX_BODY_SIZE.
+	// at most HTTP_MAX_BODY_SIZE. A larger content-length on a response that
+	// carries content, or more bytes, fails the exchange with .Capacity and
+	// resets its stream; a HEAD, 204 or 304 response names its
+	// representation's length and carries none, so any value passes. Zero
+	// is HTTP_DEFAULT_MAX_BODY_SIZE.
 	max_response_body_bytes: i64,
 	// The body once decoded, at most HTTP_MAX_BODY_SIZE; over it
 	// h2_exchange_read fails with .Capacity (decode = .Decoded_Limit). Zero is
@@ -1657,7 +1659,14 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 		x._deadline = {}
 	}
 	if length, present := value.summary.content_length.?; present {
-		if length > u64(c._config.max_response_body_bytes) {
+		// A response to HEAD, a 204 or a 304 carries no content: its
+		// Content-Length names the selected representation, not octets
+		// that travel (RFC 9110 sections 8.6 and 9.3.2), so it is not a
+		// body over the limit. The DATA path bounds the octets received,
+		// as the HTTP/1.1 client does (response_apply_method clears the
+		// framing before its check) and the HTTP/3 client, which only
+		// records the value.
+		if length > u64(c._config.max_response_body_bytes) && http.response_body_allowed(status, x._method) {
 			h2_exchange_fail(x, .Capacity, {http = .Body_Oversized}, true)
 			return
 		}

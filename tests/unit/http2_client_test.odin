@@ -264,3 +264,45 @@ h2_client_close_all_marks_streams_past_the_goaway_not_processed :: proc(t: ^test
 	testing.expect_value(t, above._error, General_Error.EOF)
 	testing.expect(t, above._failure.not_processed, "the stream past the GOAWAY was not marked not processed")
 }
+
+// RFC 9110 sections 8.6 and 9.3.2: a HEAD response (and a 304) may carry the
+// Content-Length of the selected representation without any content, so a
+// length past max_response_body_bytes is not a body over the limit: the head
+// is taken and the length recorded, as the HTTP/1.1 and HTTP/3 clients do.
+// The same length on a GET's 200 still fails the exchange (Body_Oversized).
+@(test)
+h2_client_head_takes_a_head_response_past_the_body_limit :: proc(t: ^testing.T) {
+	Case :: struct {
+		method: string,
+		status: u16,
+		taken:  bool,
+	}
+	cases := []Case{{"HEAD", 200, true}, {"GET", 304, true}, {"GET", 200, false}}
+	for row in cases {
+		c: H2_Client
+		c._self = &c
+		c._config.max_response_body_bytes = 8 << 20
+		reap: [2]http2.Stream_Handle
+		c._driver.reap = reap[:]
+		x: H2_Exchange
+		x._self, x._client, x._handle = &x, &c, {stream_id = 1}
+		x._method = row.method
+		x._allocator = context.allocator
+		event := http2.Headers_Event {
+			stream     = x._handle,
+			kind       = .Response,
+			summary    = {status = row.status, content_length = u64(4) << 30},
+			end_stream = true,
+		}
+		h2_client_head(&c, &x, event)
+		if row.taken {
+			testing.expectf(t, x._error == nil, "%s %d: %v", row.method, row.status, x._error)
+			testing.expectf(t, x._head && x._input.end, "%s %d: the head was not taken", row.method, row.status)
+			testing.expect_value(t, x._response.status, int(row.status))
+			testing.expect_value(t, x._response.content_length, i64(4) << 30)
+		} else {
+			testing.expect_value(t, x._error, .Capacity)
+			testing.expect_value(t, x._failure.http, http.HTTP_Error.Body_Oversized)
+		}
+	}
+}
