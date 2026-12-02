@@ -533,6 +533,11 @@ Live :: struct {
 	request_decoded:                                           bool,
 	response_built:                                            bool,
 	dead:                                                      bool,
+	// The peer ended the connection with transport NO_ERROR or H3_NO_ERROR
+	// (live_peer_closed, live_close_reason): its end was no fault. A close
+	// this server started (GOAWAY then H3_NO_ERROR, an eviction) does not set
+	// it; reason says why that connection ended. The integration suites read
+	// it to tell a peer's graceful end from a failure.
 	graceful:                                                  bool,
 	recv:                                                      [3][LIVE_CAP]u8,
 	recv_n:                                                    [3]int,
@@ -572,7 +577,10 @@ Live :: struct {
 	in_streams:                                                [LIVE_STREAMS]In_Stream,
 	reason:                                                    string,
 	reason_buf:                                                [180]u8,
-	// Set before a request to drop datagrams. In-flight requests still finish.
+	// The connection is ending (the second GOAWAY went out, or a local
+	// deadline closed it): a request stream that opens afterwards is refused
+	// with H3_REQUEST_REJECTED (live_request_frames). In-flight requests
+	// still finish, and datagrams are still taken.
 	draining:                                                  bool,
 	// Empty keeps CURL_BODY. on_path wins when set.
 	reply:                                                     string,
@@ -1014,6 +1022,16 @@ live_ingest :: proc(state: ^Live, datagram: []u8) {
 	}
 
 	if state.timeout_closing {
+		// The closing state answers the peer's datagrams with the retained
+		// CONNECTION_CLOSE (RFC 9000 section 10.2.1): the transport counts
+		// each one and owes the close again on the 1st, 2nd, 4th, ... of
+		// them, as live_closing_ingest gives it those of a connection die
+		// ended. A lost close then costs the peer one round trip, not its
+		// idle timeout.
+		if state.adopted {
+			_ = quic.ingest(&state.transport, transport_now(), state.transport.model.path, datagram)
+		}
+
 		live_deadline_send(state)
 		return
 	}
@@ -1027,16 +1045,6 @@ live_ingest :: proc(state: ^Live, datagram: []u8) {
 
 	for at < len(datagram) && !state.dead {
 		view, consumed, err := quic.packet_decode_v1(datagram[at:], LIVE_SCID_LEN)
-
-		// The closing state answers the peer's datagrams with the retained
-		// CONNECTION_CLOSE (RFC 9000 section 10.2.1): the transport counts
-		// each one and owes the close again on the 1st, 2nd, 4th, ... of
-		// them, as live_closing_ingest gives it those of a connection die
-		// ended. A lost close then costs the peer one round trip, not its
-		// idle timeout.
-		if state.adopted {
-			_ = quic.ingest(&state.transport, transport_now(), state.transport.model.path, datagram)
-		}
 
 		if err == .Unsupported_Version {
 			if state.have_peer {
@@ -2811,12 +2819,9 @@ listener_evict :: proc(s: ^Listener, victim: int) {
 	if p.dead {
 		// A connection in its closing state: it was already told.
 	} else if p.adopted {
-		if !p.dead {
-			live_goaway_now(p)
-			live_close_notify(p, .H3_No_Error)
-			_ = udp_flush(p.socket, &p.pending_output)
-		}
-
+		live_goaway_now(p)
+		live_close_notify(p, .H3_No_Error)
+		_ = udp_flush(p.socket, &p.pending_output)
 		s.evicted_idle += 1
 	} else {
 		s.evicted += 1
