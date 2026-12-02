@@ -635,7 +635,7 @@ h1_gate_response_frames :: proc(t: ^testing.T) {
 	// D2-60: two SP after the version is no status line (RFC 9112 section 4
 	// warns that leniency here enables response splitting); Go accepts it.
 	_, _, spaced_err := response_header_decode(transmute([]u8)string("HTTP/1.1  200 OK\r\n\r\n"))
-	testing.expect_value(t, spaced_err, http.Error.Invalid_Status)
+	testing.expect(t, spaced_err == .Invalid_Status, "two SP after the version")
 	for line in ([]string{"HTTP/1.1 20\r\n\r\n", "HTTP/1.1 2000\r\n\r\n", "HTTP/1.1 200x\r\n\r\n", "HTTP/1.1 000\r\n\r\n", "HTTP/1.1 099\r\n\r\n", "HTTP/1.1 -10\r\n\r\n"}) {
 		_, _, bad_err := response_header_decode(transmute([]u8)line)
 		testing.expectf(t, bad_err == .Invalid_Status, "%q: %v", line, bad_err)
