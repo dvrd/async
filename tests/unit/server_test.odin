@@ -644,6 +644,10 @@ server_release_waits_for_a_shutdown_in_progress :: proc(t: ^testing.T) {
 		server_release(&p.s)
 		sync.atomic_store(&p.released, true)
 	})
+	for start := time.tick_now(); !sync.atomic_load(&s._gate.closed) && time.tick_since(start) < 2 * time.Second; {
+	}
+	testing.expect(t, sync.atomic_load(&s._gate.closed), "release did not reach the gate")
+	// The release is in the gate: one that did not wait would finish now.
 	time.sleep(50 * time.Millisecond)
 	testing.expect(t, !sync.atomic_load(&p.released), "the release waited for the shutdown in progress")
 	any_thread_leave(&s._gate)
