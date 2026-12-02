@@ -288,8 +288,10 @@ h3_listener_detects_unknown_prefix_reset_of_id_in_use_and_releases_request_once 
 }
 
 @(test)
+// No per-test time limit: most of this test is compiling the peer, which
+// took 24 s of wall clock for 1.4 s of CPU at load 157 and more than the
+// former 30 s limit at load 350. The suite deadline guards against a hang.
 h3_independent_odin_peer_validates_reset_token_and_loop_guards :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	secrets: quic.Reset_Secrets
@@ -366,7 +368,9 @@ h3_independent_odin_peer_validates_reset_token_and_loop_guards :: proc(t: ^testi
 	testing.expectf(t, be == nil && built.exit_code == 0, "building the reset peer: %s", string(build_output))
 	process, pe := os.process_start({command = []string{peer, port_text, string(hex[:])}})
 	assert(pe == nil)
-	status, we := os.process_wait(process, 30 * time.Second)
+	// A hang guard: the peer waits at most 20 s (RESET_PEER_ANSWER_WAIT) for the
+	// reset, then a fraction of a second for the silences it checks.
+	status, we := os.process_wait(process, 60 * time.Second)
 
 	if we != nil || !status.exited {
 		_ = os.process_kill(process)
