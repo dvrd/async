@@ -39,8 +39,6 @@ H2U_State :: struct {
 	released:  bool,
 	sunk:      int,
 	read:      [H2U_MAX_UNREAD]int,
-	// When the last /later was read whole.
-	last_read: time.Tick,
 	// /ignore requests answered.
 	ignored:   int,
 }
@@ -132,7 +130,6 @@ h2u_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	switch path {
 	case "/later":
 		s.read[req.index] = req.received
-		s.last_read = time.tick_now()
 		_ = async.response_text(w, 200, fmt.bprint(out[:], req.received))
 	case "/trail":
 		trailers := async.request_trailers(r)
@@ -200,28 +197,28 @@ h2u_run :: proc(t: ^testing.T, tls: bool, jobs: []UC_Job, state: ^H2U_State) {
 }
 
 // The extra jobs a case whose unread streams fill the connection window
-// runs: a request without a body and one with trailers, begun once the
-// window is full, and /release (or, the other way, the read of the unread
-// responses) after them. The streams that hold the window are not known in
+// runs: a request without a body, begun once the window is full, then one
+// with trailers once it is done, and /release (or, the other way, the read
+// of the unread responses) once that one is done. A request the full window
+// held back would never be done, nor anything after it, and every job would
+// end at its deadline. The streams that hold the window are not known in
 // advance, so every unread stream is then read; reading any one that holds
 // DATA would do.
 H2U_FULL_DELAY :: 500 * time.Millisecond
-H2U_RELEASE_DELAY :: 1500 * time.Millisecond
 
-// How long the read upload or response may take, or, with the window full,
-// how long past the last unread upload it may end: 5 s, well inside its 30 s
-// deadline. Under the address sanitizer the TLS upload beside sixteen full
-// unread ones took 8.1 s, so there it is 20 s, still short of the deadline a
-// stall behind the unread streams would run into. With the window full it is
-// not measured from the release: the release lets sixteen 2 MiB uploads go
-// beside the read one, and the 36 MiB took 16 to 25 s over TLS on a host
-// running a few hundred threads, which says nothing of a stall; the read one
-// shares the connection with them and ends with them.
-H2U_READ_LIMIT :: 20 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 5 * time.Second
+// The deadlines are only a guard against a hang, not a measure of speed: an
+// unread stream that held the read one back would hold it until a deadline,
+// and the read one's is the earlier, so it fails. Each case shows that the
+// read stream completes while the others stay unread (they are read only
+// once it is done), not how fast: on a loaded host the 36 MiB of the
+// full-window TLS case took up to 29 s, and the 4 MiB beside fifteen unread
+// streams up to 8 s.
+H2U_READ_DEADLINE :: 90 * time.Second
+H2U_UNREAD_DEADLINE :: 100 * time.Second
 
 // The server leaves uploads of the given sizes unread while it reads one of
-// 4 MiB. The read upload completes promptly; with the connection window
-// full, the requests begun then complete at once, and it completes once the
+// 4 MiB. The read upload completes; with the connection window full, the
+// requests begun then complete before the release, and it completes once the
 // unread uploads are read. Every unread upload is read whole.
 h2u_server_case :: proc(t: ^testing.T, tls: bool, unread: []int, full: bool) {
 	body := ub_fill(H2U_READ)
@@ -233,47 +230,37 @@ h2u_server_case :: proc(t: ^testing.T, tls: bool, unread: []int, full: bool) {
 	extra := 3 if full else 0
 	jobs := make([]UC_Job, 1 + n + extra, runtime.heap_allocator())
 	defer delete(jobs, runtime.heap_allocator())
-	jobs[0] = {method = .POST, path = "/sink", body = body, timeout = 30 * time.Second}
+	jobs[0] = {method = .POST, path = "/sink", body = body, timeout = H2U_READ_DEADLINE}
 	for size, i in unread {
-		jobs[1 + i] = {method = .POST, path = "/later", body = body[:size], timeout = 35 * time.Second}
+		jobs[1 + i] = {method = .POST, path = "/later", body = body[:size], timeout = H2U_UNREAD_DEADLINE}
 	}
 	trailers := []async.HTTP_Header{{"x-t", "1"}}
 	if full {
-		jobs[1 + n] = {method = .GET, path = "/size/16", delay = H2U_FULL_DELAY}
+		jobs[1 + n] = {method = .GET, path = "/size/16", delay = H2U_FULL_DELAY, timeout = H2U_READ_DEADLINE}
 		// No body: a request's DATA waits for the full window, its trailers
 		// do not.
-		jobs[2 + n] = {method = .PUT, path = "/trail", trailers = trailers, delay = H2U_FULL_DELAY}
-		jobs[3 + n] = {method = .GET, path = "/release", delay = H2U_RELEASE_DELAY}
+		jobs[2 + n] = {method = .PUT, path = "/trail", trailers = trailers, after = 2 + n, timeout = H2U_READ_DEADLINE}
+		jobs[3 + n] = {method = .GET, path = "/release", after = 3 + n, timeout = H2U_READ_DEADLINE}
 	}
 	h2u_run(t, tls, jobs, state)
 	defer uc_free(&UC_Runner{jobs = jobs})
 	reader := &jobs[0]
 	elapsed := time.tick_diff(reader.began, reader.ended)
 	log.infof("server, tls %v, unread %v: the read 4 MiB upload took %v", tls, unread, elapsed)
-	if full {
-		after := time.tick_diff(state.last_read, reader.ended)
-		read := state.last_read != {}
-		testing.expectf(t, state.sunk == H2U_READ && read && after < H2U_READ_LIMIT, "tls %v, unread %v: the read upload: %d octets, %v after the unread ones (read %v)", tls, unread, state.sunk, after, read)
-	} else {
-		testing.expectf(t, state.sunk == H2U_READ && elapsed < H2U_READ_LIMIT, "tls %v, unread %v: the read upload: %d octets in %v", tls, unread, state.sunk, elapsed)
-	}
+	testing.expectf(t, state.sunk == H2U_READ, "tls %v, unread %v: the read upload: %d octets", tls, unread, state.sunk)
 	for size, i in unread {
 		testing.expectf(t, state.read[i] == size, "tls %v, unread %v: upload %d read %d", tls, unread, i, state.read[i])
 	}
 	if full {
-		get, trail := &jobs[1 + n], &jobs[2 + n]
-		for j in ([2]^UC_Job{get, trail}) {
-			took := time.tick_diff(j.began, j.ended)
-			testing.expectf(t, took < H2U_RELEASE_DELAY - H2U_FULL_DELAY, "tls %v, unread %v: %s took %v with the window full", tls, unread, j.path, took)
-		}
+		trail := &jobs[2 + n]
 		testing.expectf(t, string(trail.received[:]) == "trailers", "the trailers arrived: %q", string(trail.received[:]))
 	}
 }
 
 // The client leaves responses of the given sizes unread while it reads one
 // of 4 MiB; the same checks the other way. With the window full, a response
-// without a body arrives at once, and the read one completes once the unread
-// responses are read.
+// without a body arrives before the unread ones are read, and the read one
+// completes once the unread responses are read.
 h2u_client_case :: proc(t: ^testing.T, tls: bool, unread: []int, full: bool) {
 	body := ub_fill(H2U_READ)
 	defer delete(body, runtime.heap_allocator())
@@ -284,13 +271,13 @@ h2u_client_case :: proc(t: ^testing.T, tls: bool, unread: []int, full: bool) {
 	extra := 2 if full else 0
 	jobs := make([]UC_Job, 1 + n + extra, runtime.heap_allocator())
 	defer delete(jobs, runtime.heap_allocator())
-	jobs[0] = {method = .GET, path = fmt.tprintf("/size/%d", H2U_READ), timeout = 30 * time.Second}
+	jobs[0] = {method = .GET, path = fmt.tprintf("/size/%d", H2U_READ), timeout = H2U_READ_DEADLINE}
 	for size, i in unread {
-		jobs[1 + i] = {method = .GET, path = fmt.tprintf("/size/%d", size), timeout = 35 * time.Second, read_after = 1}
+		jobs[1 + i] = {method = .GET, path = fmt.tprintf("/size/%d", size), timeout = H2U_UNREAD_DEADLINE, read_after = 1}
 	}
 	if full {
-		jobs[1 + n] = {method = .GET, path = "/size/0", delay = H2U_FULL_DELAY}
-		jobs[2 + n] = {method = .GET, path = "/size/0", delay = H2U_RELEASE_DELAY}
+		jobs[1 + n] = {method = .GET, path = "/size/0", delay = H2U_FULL_DELAY, timeout = H2U_READ_DEADLINE}
+		jobs[2 + n] = {method = .GET, path = "/size/0", after = 2 + n, timeout = H2U_READ_DEADLINE}
 		// The unread responses are read once the second request is done.
 		for i in 0 ..< n {
 			jobs[1 + i].read_after = 3 + n
@@ -301,17 +288,11 @@ h2u_client_case :: proc(t: ^testing.T, tls: bool, unread: []int, full: bool) {
 	reader := &jobs[0]
 	elapsed := time.tick_diff(reader.began, reader.ended)
 	log.infof("client, tls %v, unread %v: the read 4 MiB response took %v", tls, unread, elapsed)
-	limit := H2U_READ_LIMIT if !full else H2U_RELEASE_DELAY + H2U_READ_LIMIT
 	whole := len(reader.received) == H2U_READ && string(reader.received[:]) == string(body)
-	testing.expectf(t, whole && elapsed < limit, "tls %v, unread %v: the read response: %d octets in %v", tls, unread, len(reader.received), elapsed)
+	testing.expectf(t, whole, "tls %v, unread %v: the read response: %d octets", tls, unread, len(reader.received))
 	for size, i in unread {
 		j := &jobs[1 + i]
 		testing.expectf(t, string(j.received[:]) == string(body[:size]), "tls %v, unread %v: response %d: %d octets", tls, unread, i, len(j.received))
-	}
-	if full {
-		empty := &jobs[1 + n]
-		took := time.tick_diff(empty.began, empty.ended)
-		testing.expectf(t, took < H2U_RELEASE_DELAY - H2U_FULL_DELAY, "tls %v, unread %v: a response without a body took %v with the window full", tls, unread, took)
 	}
 }
 
@@ -342,7 +323,9 @@ h2u_client_cases := [3]H2U_Case {
 // h2u_state.
 @(test)
 h2_reads_one_stream_while_others_stay_unread :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 300 * time.Second)
+	// Hang guards only (H2U_READ_DEADLINE): the cases take a few seconds
+	// each on an idle host.
+	testing.set_fail_timeout(t, 900 * time.Second)
 	defer free_all(context.temp_allocator)
 	for tls in ([2]bool{false, true}) {
 		for c in h2u_server_cases {
