@@ -899,6 +899,13 @@ h1_server_answers_errors :: proc(t: ^testing.T) {
 			.Header_Oversized,
 		},
 		{
+			// Exactly max_head_bytes of a method with no SP: a method longer
+			// than any the server implements is 501 (RFC 9112 section 3).
+			"GETGETGETGETGETGETGETGETGETGETGETGETGETGETGETGETGETGETGETGETGETG",
+			"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			.Header_Oversized,
+		},
+		{
 			// RFC 9112 section 6.3 item 4: a final coding other than chunked
 			// leaves the length unknown, a 400 and close.
 			"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n",
@@ -1196,6 +1203,25 @@ h1_server_head_timeout_answers_408 :: proc(t: ^testing.T) {
 	})
 	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 2 * time.Second, "answered after %v", elapsed)
 	testing.expect_value(t, f.ended, .Deadline_Exceeded)
+	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
+	testing.expect_value(t, f.requests, 0)
+}
+
+// D2-60: a request line cut off before its CRLF is also answered 408 at
+// head_timeout (Cowboy closes in silence, Go does not answer); kept.
+@(test)
+h1_server_head_timeout_answers_408_inside_the_request_line :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status = 200
+	f.config = {head_timeout = 100 * time.Millisecond}
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /par")
+		buffer: [256]u8
+		got := read_to_end(client, buffer[:])
+		testing.expectf(t, len(got) >= 12 && got[:12] == "HTTP/1.1 408", "got %q", got)
+	})
 	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
 	testing.expect_value(t, f.requests, 0)
 }

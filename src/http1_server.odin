@@ -74,7 +74,9 @@ H1_Server_Config :: struct {
 	// scope.
 	connection_limits, request_limits: Budget_Limits,
 	// A request head, leading empty lines included; above it a 431, or a 414
-	// when the request line itself does not end within it. Zero is
+	// when the request line itself does not end within it (501 when that line
+	// has no SP yet: a method longer than any the server implements, RFC 9112
+	// section 3). Zero is
 	// H1_DEFAULT_HEAD_BYTES; at most http.MAX_HEADER_SIZE.
 	max_head_bytes:                     int,
 	// Header fields of one request, at most HTTP_MAX_HEADERS; above it a 431,
@@ -82,7 +84,12 @@ H1_Server_Config :: struct {
 	// Zero is HTTP_MAX_HEADERS.
 	max_headers:                        int,
 	// A request body, declared or chunked, at most HTTP_MAX_BODY_SIZE; above it
-	// a 413. Zero is HTTP_DEFAULT_MAX_BODY_SIZE.
+	// a 413. Zero is HTTP_DEFAULT_MAX_BODY_SIZE. A chunked body is also
+	// bounded in chunks, as a deliberate limit on parsing work rather than
+	// size: v1.CHUNK_COUNT_LIMIT (4096) chunks, plus one for every
+	// v1.CHUNK_FAIR_SIZE (256) octets of data, so a body cut into one-octet
+	// chunks to spend the server's time is refused (400) while ordinary
+	// chunking never reaches the bound.
 	max_request_body_bytes:             i64,
 	// A request body the handler did not read to its end: once the response
 	// was written, the connection reads and discards up to this many octets of
@@ -970,12 +977,17 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	}
 	if c._used == len(c._input) {
 		// A request line that does not end within the limit is a target longer
-		// than the server parses (RFC 9112 section 3): 414. Fields that overflow
-		// it are 431.
+		// than the server parses (RFC 9112 section 3): 414, or 501 for a
+		// method that long. Fields that overflow it are 431.
 		line := raw[v1.request_leading_empty(raw):]
 		status := http.HTTP_Status.Request_Header_Fields_Too_Large
 		if len(line) > 0 && !strings.contains(line, v1.CRLF) {
 			status = .URI_Too_Long
+			// No SP yet: the method itself is longer than any the server
+			// implements, which RFC 9112 section 3 answers with 501.
+			if !strings.contains(line, " ") {
+				status = .Not_Implemented
+			}
 		}
 		h1_answer(c, status, .Capacity, .Header_Oversized)
 		return .Yield, true

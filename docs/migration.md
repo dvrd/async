@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### An overlong HTTP/1.1 method is answered 501
+
+A request line that fills `max_head_bytes` without a CRLF was answered 414 URI Too Long whatever it held. When it holds no SP yet, what overflowed is the method, and RFC 9112 section 3 asks for 501 for a method longer than any the server implements: the server now answers `501 Not Implemented` and closes (Cowboy answers the same). A long target still gets 414. **Hosts check:** nothing to change.
+
 ### The HTTP/1.1 client reads a response with both Transfer-Encoding and Content-Length as chunked
 
 A response carrying `Transfer-Encoding: chunked` and `Content-Length` failed with `.Conflicting_Framing`. RFC 9112 section 6.3 says Transfer-Encoding overrides Content-Length, so the client now reads the body as chunked and drops the Content-Length field from the response's headers, as Go and Gun do. The server still answers a request with both 400. **Hosts check:** nothing to change.

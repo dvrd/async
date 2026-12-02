@@ -632,6 +632,10 @@ h1_gate_response_frames :: proc(t: ^testing.T) {
 		testing.expectf(t, high_err == nil && high_consumed == len(line), "%q: %v", line, high_err)
 		testing.expect(t, (high.status == 600 || high.status == 999) && high.framing == .Length && high.content_length == 2)
 	}
+	// D2-60: two SP after the version is no status line (RFC 9112 section 4
+	// warns that leniency here enables response splitting); Go accepts it.
+	_, _, spaced_err := response_header_decode(transmute([]u8)string("HTTP/1.1  200 OK\r\n\r\n"))
+	testing.expect_value(t, spaced_err, http.Error.Invalid_Status)
 	for line in ([]string{"HTTP/1.1 20\r\n\r\n", "HTTP/1.1 2000\r\n\r\n", "HTTP/1.1 200x\r\n\r\n", "HTTP/1.1 000\r\n\r\n", "HTTP/1.1 099\r\n\r\n", "HTTP/1.1 -10\r\n\r\n"}) {
 		_, _, bad_err := response_header_decode(transmute([]u8)line)
 		testing.expectf(t, bad_err == .Invalid_Status, "%q: %v", line, bad_err)
@@ -1458,6 +1462,12 @@ REQUESTS :: [?]Request_Case {
 	{"later minor version without Host", "GET / HTTP/1.9\r\n\r\n", 400},
 	{"version 0.9", "GET / HTTP/0.9\r\nHost: example.com\r\n\r\n", 505},
 	{"malformed version", "GET / HTTP/1.10\r\nHost: example.com\r\n\r\n", 400},
+	// D2-60: the choices where Cowboy, Envoy or Go answer otherwise, kept
+	// and pinned (each is RFC-permitted; the connection closes in every case).
+	{"version with a zero too many", "GET / HTTP/1.00\r\nHost: example.com\r\n\r\n", 400},
+	{"empty version", "GET / \r\nHost: example.com\r\n\r\n", 400},
+	{"500-octet Host", "GET / HTTP/1.1\r\nHost: " + HOST_500 + "\r\n\r\n", 400},
+	{"Transfer-Encoding over two lines", "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n", 400},
 	{"lowercase version", "GET / http/1.1\r\nHost: example.com\r\n\r\n", 400},
 	{"leading empty line", "\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
 	{"leading empty lines", "\r\n\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
@@ -1566,6 +1576,7 @@ REQUESTS :: [?]Request_Case {
 // A 63-octet DNS label and a 253-octet name, the bounds RFC 1035 section
 // 2.3.4 sets (a name is 255 octets on the wire, 253 as text).
 LABEL_63 :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+HOST_500 :: HOST_253 + "." + HOST_253[:246]
 HOST_253 :: LABEL_63 + "." + LABEL_63 + "." + LABEL_63 + "." + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 // The Upgrade profile writes the caller's Upgrade field and Connection: Upgrade.
