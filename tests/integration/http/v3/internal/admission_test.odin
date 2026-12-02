@@ -28,14 +28,14 @@ admission_strangers :: proc(t: ^testing.T, sender: net.UDP_Socket, port, count: 
 @(private = "file")
 ADMISSION_WAIT :: 5 * time.Second
 
-// Reads what has reached sender and counts the Retry packets among it.
+// Reads what the listener sent to sender and counts the Retry packets among it.
 @(private = "file")
-admission_retries :: proc(sender: net.UDP_Socket) -> int {
+admission_retries :: proc(server: ^Listener, sender: net.UDP_Socket) -> int {
 	count := 0
 
 	for {
 		packet: [4096]u8
-		n, _, error := net.recv_udp(sender, packet[:])
+		n, error := listener_reply_recv(server, sender, packet[:])
 
 		if error != nil || n <= 0 {
 			return count
@@ -218,7 +218,7 @@ h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 
 	for (server.listener.admitted < 2 || retries < 3) && time.since(start) < ADMISSION_WAIT {
 		listener_step(&server.listener)
-		retries += admission_retries(sender)
+		retries += admission_retries(&server.listener, sender)
 		thread.yield()
 	}
 
@@ -348,14 +348,14 @@ h3_retry_is_required_only_above_the_pressure_threshold :: proc(t: ^testing.T) {
 	testing.expect_value(t, validated, 1)
 	// Strangers above the threshold are answered with a Retry and hold nothing.
 	admitted := server.listener.admitted
-	_ = admission_retries(sender)
+	_ = admission_retries(&server.listener, sender)
 	admission_strangers(t, sender, port, 3, 'd')
 	start = time.now()
 	retries := 0
 
 	for retries < 3 && time.since(start) < ADMISSION_WAIT {
 		listener_step(&server.listener)
-		retries += admission_retries(sender)
+		retries += admission_retries(&server.listener, sender)
 		thread.yield()
 	}
 

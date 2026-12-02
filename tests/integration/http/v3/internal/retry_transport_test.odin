@@ -4,6 +4,7 @@ import "core:crypto"
 import "core:crypto/x25519"
 import "shared:async/tls"
 import "core:fmt"
+import "core:log"
 import "core:net"
 import "shared:async/quic"
 import "core:os"
@@ -529,7 +530,44 @@ RETRY_TEST_REPLY_WAIT :: 60 * time.Second
 // come.
 RETRY_TEST_SILENCE :: 100 * time.Millisecond
 
-// Steps the listener until a datagram reaches socket, for at most within.
+// Receives one datagram that the listener server sent to socket. The test
+// sockets sit on loopback ports that another test or a parallel run may have
+// used a moment ago, so a datagram from any other source is logged and
+// dropped: a stray can neither satisfy nor fail an assertion about the
+// listener's answer. The listener's replies come from its bound port.
+listener_reply_recv :: proc(
+	server: ^Listener,
+	socket: net.UDP_Socket,
+	dst: []u8,
+	loc := #caller_location,
+) -> (
+	int,
+	net.UDP_Recv_Error,
+) {
+	listening, listening_ok := listener_socket(server)
+	assert(listening_ok, "the listener is not listening", loc)
+	bound, bound_error := net.bound_endpoint(listening)
+	assert(bound_error == nil, "the listener has no bound endpoint", loc)
+
+	for {
+		n, from, error := net.recv_udp(socket, dst)
+
+		if error != nil || n <= 0 || from.port == bound.port {
+			return n, error
+		}
+
+		log.warnf(
+			"ignored a %d-byte datagram from %s: the listener is at port %d",
+			n,
+			net.endpoint_to_string(from, context.temp_allocator),
+			bound.port,
+			location = loc,
+		)
+	}
+}
+
+// Steps the listener until a datagram from it reaches socket, for at most
+// within.
 retry_test_poll :: proc(
 	server: ^Listener,
 	socket: net.UDP_Socket,
@@ -543,7 +581,7 @@ retry_test_poll :: proc(
 
 	for {
 		listener_step(server)
-		n, _, error := net.recv_udp(socket, dst)
+		n, error := listener_reply_recv(server, socket, dst)
 
 		if error == nil && n > 0 {
 			return n, nil

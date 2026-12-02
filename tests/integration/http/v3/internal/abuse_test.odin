@@ -198,11 +198,11 @@ abuse_strangers :: proc(t: ^testing.T, sender: net.UDP_Socket, port, count: int,
 }
 
 @(private = "file")
-abuse_retries :: proc(sender: net.UDP_Socket) -> int {
+abuse_retries :: proc(server: ^Listener, sender: net.UDP_Socket) -> int {
 	count := 0
 	for {
 		packet: [4096]u8
-		n, _, error := net.recv_udp(sender, packet[:])
+		n, error := listener_reply_recv(server, sender, packet[:])
 		if error != nil || n <= 0 {
 			return count
 		}
@@ -339,7 +339,7 @@ h3_initial_flood_does_not_evict_a_real_handshake :: proc(t: ^testing.T) {
 	thread.destroy(th)
 	testing.expectf(t, legit.result.error == .None && legit.result.status == 200, "the real client failed: %v", legit.result.error)
 	testing.expect(t, sent >= LISTENER_CONNECTIONS, "the flood ran")
-	testing.expect(t, abuse_retries(sender) > 0, "the flood was answered with Retry")
+	testing.expect(t, abuse_retries(&server.listener, sender) > 0, "the flood was answered with Retry")
 }
 
 // F2 (i): with Retry off, a full table of handshakes younger than about one
@@ -381,7 +381,7 @@ h3_young_handshake_is_not_displaced_by_an_unproven_newcomer :: proc(t: ^testing.
 	}
 	testing.expect_value(t, listener.evicted, u64(0))
 	testing.expect_value(t, listener.admitted, u64(4))
-	testing.expect_value(t, abuse_retries(sender), 0)
+	testing.expect_value(t, abuse_retries(listener, sender), 0)
 	for time.since(filled) < LISTENER_EVICT_QUIET + 100 * time.Millisecond {
 		listener_step(listener)
 		thread.yield()
@@ -424,7 +424,7 @@ h3_listener_challenges_under_pressure_without_retry :: proc(t: ^testing.T) {
 	retries := 0
 	for (listener.admitted < 3 || retries < 1) && time.since(start) < ABUSE_WAIT {
 		listener_step(listener)
-		retries += abuse_retries(sender)
+		retries += abuse_retries(listener, sender)
 		thread.yield()
 	}
 	testing.expect_value(t, listener.admitted, u64(3))
@@ -1055,7 +1055,7 @@ h3_foreign_token_under_pressure_gets_a_fresh_retry :: proc(t: ^testing.T) {
 		listener_step(listener)
 		thread.yield()
 	}
-	_ = abuse_retries(sender)
+	_ = abuse_retries(listener, sender)
 	token: [40]u8
 	for i in 0 ..< len(token) {token[i] = u8(i * 5)}
 	id := transmute([]u8)string("abuprssd")
@@ -1065,7 +1065,7 @@ h3_foreign_token_under_pressure_gets_a_fresh_retry :: proc(t: ^testing.T) {
 	start = time.now()
 	for retries == 0 && time.since(start) < ABUSE_WAIT {
 		listener_step(listener)
-		retries += abuse_retries(sender)
+		retries += abuse_retries(listener, sender)
 		thread.yield()
 	}
 	testing.expect_value(t, retries, 1)

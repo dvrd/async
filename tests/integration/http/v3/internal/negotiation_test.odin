@@ -399,7 +399,7 @@ amplification_drain :: proc(
 	for time.tick_diff(time.tick_now(), until) > 0 {
 		listener_step(server)
 		datagram: [1500]u8
-		n, _, error := net.recv_udp(socket, datagram[:])
+		n, error := listener_reply_recv(server, socket, datagram[:])
 		if error == nil && n > 0 {
 			total += n
 		}
