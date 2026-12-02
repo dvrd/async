@@ -1523,6 +1523,43 @@ Parsed :: struct {
 	ping:                                          bool,
 }
 
+// Adds the acknowledged run low..high to parsed.ack_ranges, which stay in
+// descending order and disjoint: a run that overlaps or touches kept ones is
+// merged with them. The list holds the highest runs when it is full; a run
+// below all of them is validated but not kept, as before.
+@(private)
+ack_range_add :: proc(parsed: ^Parsed, low, high: u64) {
+	lo, hi := low, high
+	// The kept runs are in descending order, so those that overlap or touch
+	// the new one are adjacent: first is the highest of them, last one past
+	// the lowest. Packet numbers are below 2^62, so hi + 1 cannot overflow.
+	first := 0
+	for first < parsed.ack_n && parsed.ack_ranges[first][0] > hi + 1 {
+		first += 1
+	}
+	last := first
+	for last < parsed.ack_n && parsed.ack_ranges[last][1] + 1 >= lo {
+		lo = min(lo, parsed.ack_ranges[last][0])
+		hi = max(hi, parsed.ack_ranges[last][1])
+		last += 1
+	}
+	if last == first {
+		if parsed.ack_n == len(parsed.ack_ranges) {
+			if first == parsed.ack_n {
+				return
+			}
+			parsed.ack_n -= 1
+		}
+		copy(parsed.ack_ranges[first + 1:parsed.ack_n + 1], parsed.ack_ranges[first:parsed.ack_n])
+		parsed.ack_ranges[first] = {lo, hi}
+		parsed.ack_n += 1
+		return
+	}
+	parsed.ack_ranges[first] = {lo, hi}
+	copy(parsed.ack_ranges[first + 1:], parsed.ack_ranges[last:parsed.ack_n])
+	parsed.ack_n -= last - first - 1
+}
+
 take_varint :: proc(src: []u8, at: int) -> (u64, int, bool) {
 	if at < 0 || at >= len(src) {
 		return 0, at, false
@@ -1714,9 +1751,11 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 			parsed.ping = true
 			at += 1
 		case 0x02, 0x03:
-			// Only the first ACK frame of a packet is used; later ones are
-			// validated and skipped.
-			first_ack := !parsed.ack
+			// Every ACK frame of a packet counts (RFC 9000 section 12.4
+			// allows any number): their ranges are merged into one list, and
+			// the frame with the largest acknowledged packet lends its ACK
+			// Delay, which belongs to that packet's RTT sample (RFC 9002
+			// section 5.1), and its ECN counts.
 			at += 1
 			largest, delay, count, first: u64
 			largest, at, ok = take_varint(src, at)
@@ -1735,10 +1774,7 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 			if !ok || first > largest {
 				return {}, false
 			}
-			if first_ack {
-				parsed.ack_ranges[0] = {largest - first, largest}
-				parsed.ack_n = 1
-			}
+			ack_range_add(&parsed, largest - first, largest)
 			low := largest - first
 			for _ in 0 ..< count {
 				gap, span: u64
@@ -1752,11 +1788,7 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 					return {}, false
 				}
 				low = hi - span
-				// Ranges beyond the array are validated but not kept.
-				if first_ack && parsed.ack_n < len(parsed.ack_ranges) {
-					parsed.ack_ranges[parsed.ack_n] = {low, hi}
-					parsed.ack_n += 1
-				}
+				ack_range_add(&parsed, low, hi)
 			}
 			counts: ECN_Counts
 			if kind == 0x03 {
@@ -1773,14 +1805,19 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 					return {}, false
 				}
 			}
-			if first_ack {
-				parsed.ack = true
+			if !parsed.ack || largest > parsed.ack_largest {
 				parsed.ack_delay = delay
-				parsed.ack_ecn = kind == 0x03
-				parsed.ecn_counts = counts
 				parsed.ack_largest = largest
 				parsed.ack_smallest = largest - first
+				// ECN counts are cumulative, so the frame that acknowledges
+				// furthest carries the newest; a frame without them does not
+				// erase the counts an earlier frame of the packet reported.
+				if kind == 0x03 || !parsed.ack_ecn {
+					parsed.ack_ecn = kind == 0x03
+					parsed.ecn_counts = counts
+				}
 			}
+			parsed.ack = true
 		case 0x04:
 			at += 1
 			id, app, final: u64

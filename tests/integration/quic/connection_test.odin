@@ -1831,6 +1831,45 @@ one_rtt_frames_in_a_handshake_packet_are_a_protocol_violation :: proc(t: ^testin
 	testing.expect(t, p.client.peer_closed && !p.client.peer_close_application)
 }
 
+// A packet with two ACK frames acknowledging different packets acknowledges
+// both (RFC 9000 section 12.4 allows any number of ACK frames; section 13.2.4
+// lets a peer split its ranges over several). A packet acknowledged only by
+// the second frame used to stay in flight and be declared lost later.
+@(test)
+every_ack_frame_in_a_packet_acknowledges :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	first := p.client.model.spaces[2].next_send
+	held: [2][quic.CONNECTION_MAX_DATAGRAM]u8
+	for &buf in held {
+		testing.expect_value(t, quic.queue_ping(p.client), .None)
+		n, e := quic.pump(p.client, i64(p.link.now), buf[:])
+		testing.expect(t, e == .None && n > 0)
+	}
+	testing.expect_value(t, p.client.model.spaces[2].next_send, first + 2)
+	active :: proc(c: ^quic.Connection, pn: u64) -> bool {
+		for packet in c.model.packets[2] {
+			if packet.active && packet.number == pn {
+				return true
+			}
+		}
+		return false
+	}
+	testing.expect(t, active(p.client, first) && active(p.client, first + 1))
+	// ACK{first + 1}, ACK{first}: the second frame alone names first.
+	plain: [64]u8
+	at, ok := quic.encode_ack(plain[:], 0, first + 1, first + 1)
+	testing.expect(t, ok)
+	at, ok = quic.encode_ack(plain[:], at, first, first)
+	testing.expect(t, ok)
+	packet: [256]u8
+	n := migration_peer_packet(p, packet[:], plain[:at], p.server.model.spaces[2].next_send)
+	testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, packet[:n]), .None)
+	testing.expect(t, !active(p.client, first + 1), "the first frame's packet is acknowledged")
+	testing.expect(t, !active(p.client, first), "the second frame's packet is acknowledged")
+}
+
 @(test)
 conn_local_migration_waits_for_client_handshake_confirmation :: proc(t: ^testing.T) {
 	p := migration_pair(t)

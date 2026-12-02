@@ -49,6 +49,92 @@ ack_frame_carries_further_ranges :: proc(t: ^testing.T) {
 	testing.expect(t, !ok) // smallest above largest
 }
 
+// A packet may carry any number of ACK frames (RFC 9000 section 12.4), and
+// each acknowledgement counts: the ranges of every frame are merged into one
+// descending, disjoint list, the frame with the largest acknowledged packet
+// lends its ACK Delay (the delay of that packet's RTT sample, RFC 9002 section
+// 5.1), and ECN counts survive a later frame without them.
+@(test)
+every_ack_frame_of_a_packet_is_kept :: proc(t: ^testing.T) {
+	payload: [128]u8
+	n, ok := encode_ack(payload[:], 0, 120, 118, ack_delay_field(3))
+	testing.expect(t, ok)
+	n, ok = encode_ack(payload[:], n, 110, 100, ack_delay_field(9))
+	testing.expect(t, ok)
+	parsed, pok := parse_frames(payload[:n])
+	testing.expect(t, pok && parsed.ack)
+	testing.expect_value(t, parsed.ack_n, 2)
+	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{118, 120})
+	testing.expect_value(t, parsed.ack_ranges[1], [2]u64{100, 110})
+	testing.expect_value(t, parsed.ack_largest, u64(120))
+	testing.expect_value(t, parsed.ack_smallest, u64(118))
+	testing.expect_value(t, ack_delay_ms(parsed.ack_delay, K_ACK_DELAY_EXPONENT), i64(3))
+
+	// The frame order does not matter, and runs that overlap or touch merge.
+	n, ok = encode_ack(payload[:], 0, 110, 100, ack_delay_field(9))
+	testing.expect(t, ok)
+	n, ok = encode_ack(payload[:], n, 120, 111, ack_delay_field(3))
+	testing.expect(t, ok)
+	parsed, pok = parse_frames(payload[:n])
+	testing.expect(t, pok && parsed.ack)
+	testing.expect_value(t, parsed.ack_n, 1)
+	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{100, 120})
+	testing.expect_value(t, parsed.ack_largest, u64(120))
+	testing.expect_value(t, ack_delay_ms(parsed.ack_delay, K_ACK_DELAY_EXPONENT), i64(3))
+
+	// A run between kept ones, one bridging two of them, and one below them.
+	ranges := [?][2]u64{{90, 80}, {60, 50}}
+	n, ok = encode_ack(payload[:], 0, 120, 100, 0, ranges[:])
+	testing.expect(t, ok)
+	n, ok = encode_ack(payload[:], n, 95, 93)
+	testing.expect(t, ok)
+	n, ok = encode_ack(payload[:], n, 79, 61)
+	testing.expect(t, ok)
+	n, ok = encode_ack(payload[:], n, 10, 10)
+	testing.expect(t, ok)
+	parsed, pok = parse_frames(payload[:n])
+	testing.expect(t, pok && parsed.ack)
+	testing.expect_value(t, parsed.ack_n, 4)
+	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{100, 120})
+	testing.expect_value(t, parsed.ack_ranges[1], [2]u64{93, 95})
+	testing.expect_value(t, parsed.ack_ranges[2], [2]u64{50, 90})
+	testing.expect_value(t, parsed.ack_ranges[3], [2]u64{10, 10})
+
+	// ACK_ECN before a plain ACK that acknowledges further: the counts stay.
+	n, ok = encode_ack(payload[:], 0, 50, 50)
+	testing.expect(t, ok)
+	payload[0] = 0x03
+	n, ok = put_varint(payload[:], n, 7)
+	testing.expect(t, ok)
+	n, ok = put_varint(payload[:], n, 0)
+	testing.expect(t, ok)
+	n, ok = put_varint(payload[:], n, 1)
+	testing.expect(t, ok)
+	n, ok = encode_ack(payload[:], n, 60, 60)
+	testing.expect(t, ok)
+	parsed, pok = parse_frames(payload[:n])
+	testing.expect(t, pok && parsed.ack && parsed.ack_ecn)
+	testing.expect_value(t, parsed.ack_largest, u64(60))
+	testing.expect_value(t, parsed.ecn_counts, ECN_Counts{ect0 = 7, ect1 = 0, ce = 1})
+
+	// A full list keeps the highest runs: a run below every kept one is
+	// validated and dropped, one above them pushes the lowest out.
+	full: Parsed
+	for i in 0 ..< len(full.ack_ranges) {
+		top := u64(1000 - 3 * i)
+		ack_range_add(&full, top - 1, top)
+	}
+	testing.expect_value(t, full.ack_n, len(full.ack_ranges))
+	lowest := full.ack_ranges[full.ack_n - 1]
+	ack_range_add(&full, 2, 3)
+	testing.expect_value(t, full.ack_n, len(full.ack_ranges))
+	testing.expect_value(t, full.ack_ranges[full.ack_n - 1], lowest)
+	ack_range_add(&full, 2000, 2000)
+	testing.expect_value(t, full.ack_n, len(full.ack_ranges))
+	testing.expect_value(t, full.ack_ranges[0], [2]u64{2000, 2000})
+	testing.expect(t, full.ack_ranges[full.ack_n - 1] != lowest)
+}
+
 @(test)
 encode_close_writes_the_error_code :: proc(t: ^testing.T) {
 	buf: [8]u8
