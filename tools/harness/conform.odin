@@ -25,6 +25,25 @@ CONFORM_SOURCE :: ROOT + "/tests/interop/conform"
 // It is built for linux/amd64 only.
 AUTOBAHN_IMAGE :: "crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074"
 
+// The same wstest built for arm64 from tests/interop/conform/autobahn
+// (`task tools:autobahn`, which the interop:autobahn tasks run first). Under
+// amd64 emulation on an arm64 host wstest, which is PyPy, a JIT, now and
+// then died of SIGSEGV; native, nothing is emulated. The tag names what the
+// Dockerfile pins; Taskfile.yml's AUTOBAHN_NATIVE_IMAGE is the same string.
+AUTOBAHN_NATIVE_IMAGE :: "async-autobahn-testsuite:pypy2.7-7.3.20-wstest-25.10.1"
+
+// The Autobahn image and the platform it runs as: the published image on
+// amd64 hosts (CI), the native build on arm64 ones. --autobahn-image and
+// --autobahn-platform override them.
+conform_autobahn_image :: proc() -> (image, platform: string) {
+	when ODIN_ARCH == .arm64 {
+		image, platform = AUTOBAHN_NATIVE_IMAGE, "linux/arm64"
+	} else {
+		image, platform = AUTOBAHN_IMAGE, "linux/amd64"
+	}
+	return option("--autobahn-image", image), option("--autobahn-platform", platform)
+}
+
 // Runs in the Autobahn container: the spec comes on stdin, and one JSON object
 // goes to stdout: "expected", every case id the spec selects (wstest's own
 // selection), and "cases", every case's verdict and texts.
@@ -47,11 +66,13 @@ print(json.dumps({"expected": expected, "cases": out}))
 // Runs in the Autobahn container for the client suite: the fuzzing server
 // listens on 9001 with the spec in $SPEC. Once it accepts connections the
 // script prints "READY" and every case id the spec selects, in the order of
-// the server's case numbers; then, for each line on stdin, one JSON object of
-// the cases the server has reported: the verdicts of each, and the texts of
-// those that did not pass. End of input stops it.
+// the server's case numbers; then, for each line on stdin, "RUNNING" or
+// "EXITED <status>" for wstest, which runs in the background, followed by
+// one JSON object of the cases the server has reported: the verdicts of
+// each, and the texts of those that did not pass. End of input stops it.
 AUTOBAHN_CLIENT_SCRIPT :: `echo "$SPEC" > /tmp/spec.json
 wstest -m fuzzingserver -s /tmp/spec.json -u 0 >&2 &
+tool=$!
 python -c '
 import json, socket, time
 from autobahntestsuite.case import Cases, CaseCategories, CaseSubCategories, CaseSetname, CaseBasename
@@ -65,7 +86,9 @@ for _ in range(600):
 spec = json.load(open("/tmp/spec.json"))
 print("READY " + json.dumps(CaseSet(CaseSetname, CaseBasename, Cases, CaseCategories, CaseSubCategories).parseSpecCases(spec)))
 '
-while read line; do python -c '
+while read line; do
+if kill -0 $tool 2>/dev/null; then echo RUNNING; else wait $tool; echo "EXITED $?"; fi
+python -c '
 import json, os
 cases = {}
 if os.path.exists("/tmp/reports/index.json"):
@@ -87,13 +110,6 @@ print(json.dumps(out))
 // such an open is occasionally lost before it reaches the server.
 AUTOBAHN_RETRIES :: 2
 
-// The Autobahn runs after one whose wstest died of a fault (SIGSEGV, SIGBUS,
-// SIGILL) while the server still answered. The image is linux/amd64 only:
-// on an arm64 host wstest is PyPy, a JIT, running under user-mode amd64
-// emulation (Colima's binfmt qemu-x86_64), and such a run now and then
-// dies of SIGSEGV with no case results. Natively (CI's amd64 runners) no
-// retry is made.
-AUTOBAHN_TOOL_CRASH_RETRIES :: 1
 
 Conform_Case :: struct {
 	id, outcome, detail: string,
@@ -380,7 +396,7 @@ conform_h2specd :: proc(work, binary: string) -> []Conform_Case {
 
 conform_autobahn :: proc(work, binary: string) -> []Conform_Case {
 	docker := option("--docker", "docker")
-	image := option("--autobahn-image", AUTOBAHN_IMAGE)
+	image, platform := conform_autobahn_image()
 	// The container reaches the server on the host's loopback: through the
 	// host network on Linux, through host.docker.internal elsewhere (Docker
 	// Desktop, Colima).
@@ -400,7 +416,7 @@ conform_autobahn :: proc(work, binary: string) -> []Conform_Case {
 	missing: [dynamic]string
 	for attempt in 0 ..= AUTOBAHN_RETRIES {
 		label := interop_label("autobahn" if attempt == 0 else fmt.tprintf("autobahn-retry%d", attempt))
-		run_expected, run_cases := conform_autobahn_run(work, docker, image, network, host, port, selection, label, server)
+		run_expected, run_cases := conform_autobahn_run(work, docker, image, platform, network, host, port, selection, label, server)
 		if attempt == 0 {
 			expected = run_expected
 		}
@@ -469,7 +485,7 @@ conform_autobahn_cases :: proc(results: map[string]j.Value) -> []Conform_Case {
 
 conform_autobahn_client :: proc(work, binary: string) -> []Conform_Case {
 	docker := option("--docker", "docker")
-	image := option("--autobahn-image", AUTOBAHN_IMAGE)
+	image, platform := conform_autobahn_image()
 	// The client dials the container's port 9001, published on the host's
 	// loopback at a port Docker picks; the container needs no access to the
 	// host. 12.* and 13.* are permessage-deflate, as for the server.
@@ -485,7 +501,7 @@ conform_autobahn_client :: proc(work, binary: string) -> []Conform_Case {
 			"--rm",
 			"--init",
 			"--platform",
-			"linux/amd64",
+			platform,
 			"--name",
 			name,
 			"-p",
@@ -523,8 +539,32 @@ conform_autobahn_client :: proc(work, binary: string) -> []Conform_Case {
 		command := make([dynamic]string)
 		append(&command, binary, "ws-client", published, "localhost:9001")
 		append(&command, ..missing[:])
-		delete(run(command[:], work, label, 1800 * time.Second))
+		client := child_start(command[:], work, label)
+		client_output, client_code := child_drain(client, 1800 * time.Second)
+		delete(client_output)
+		// The fuzzing server reports whether wstest still runs before its
+		// verdicts: a client that failed because wstest died is the tool's
+		// failure, not the client's.
 		child_send(container, "report")
+		tool := child_line(container, 120 * time.Second)
+		if tool != "RUNNING" {
+			code, _ := strconv.parse_int(strings.trim_prefix(tool, "EXITED "))
+			signal := conform_tool_crash_signal(code)
+			require(
+				false,
+				fmt.tprintf(
+					"Autobahn's fuzzing server (wstest) %s (exit %d, %s) while the websocket client ran; the client exited %d",
+					fmt.tprintf("crashed (%s)", signal) if signal != "" else "exited",
+					code,
+					platform,
+					client_code,
+				),
+			)
+		}
+		if client_code != 0 {
+			log, _ := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", label)), context.temp_allocator)
+			require(false, fmt.tprintf("websocket client exited %d with wstest running: %s", client_code, string(log)))
+		}
 		cases, valid := value_json(child_line(container, 120 * time.Second)).(j.Object)
 		require(valid, "Autobahn printed no result object")
 		for id, result in cases {
@@ -555,7 +595,7 @@ conform_autobahn_client :: proc(work, binary: string) -> []Conform_Case {
 // Runs the Autobahn container once over the cases that selection names and
 // returns the ids it selected and the result of each case it ran.
 conform_autobahn_run :: proc(
-	work, docker, image: string,
+	work, docker, image, platform: string,
 	network: []string,
 	host, port, selection, label: string,
 	server: ^Child,
@@ -570,49 +610,36 @@ conform_autobahn_run :: proc(
 		port,
 		selection,
 	)
-	output: string
-	for crash in 0 ..= AUTOBAHN_TOOL_CRASH_RETRIES {
-		run_label := label if crash == 0 else fmt.tprintf("%s-after-crash%d", label, crash)
-		feed := interop_feed(work, fmt.tprintf("%s-spec", run_label), spec)
-		command := make([dynamic]string, context.temp_allocator)
-		append(&command, docker, "run", "-i", "--rm", "--platform", "linux/amd64")
-		append(&command, ..network)
-		append(&command, image, "sh", "-c", AUTOBAHN_SCRIPT)
-		run_child := child_start(command[:], work, run_label, feed)
-		code: int
-		output, code = child_drain(run_child, 1800 * time.Second)
-		os.close(feed)
-		if code == 0 {
-			break
-		}
-		log, _ := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", run_label)), context.temp_allocator)
-		signal := conform_tool_crash_signal(code)
-		answering := conform_server_answers(port)
-		if signal != "" {
-			// The tool died of a fault in its own process. Our server runs
-			// natively, outside the container, and cannot fault wstest's
-			// interpreter; whether it still answers says whether it took
-			// part in the failure.
-			fmt.printfln(
-				"Autobahn's wstest crashed (%s, exit %d) under linux/amd64 %s; the websocket server %s",
-				signal,
-				code,
-				"emulation" when ODIN_ARCH != .amd64 else "(native)",
-				"still answers" if answering else "no longer answers",
+	feed := interop_feed(work, fmt.tprintf("%s-spec", label), spec)
+	command := make([dynamic]string, context.temp_allocator)
+	append(&command, docker, "run", "-i", "--rm", "--platform", platform)
+	append(&command, ..network)
+	append(&command, image, "sh", "-c", AUTOBAHN_SCRIPT)
+	run_child := child_start(command[:], work, label, feed)
+	output, code := child_drain(run_child, 1800 * time.Second)
+	os.close(feed)
+	if code != 0 {
+		log, _ := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", label)), context.temp_allocator)
+		if signal := conform_tool_crash_signal(code); signal != "" {
+			// The tool died of a fault in its own process, which runs in
+			// the container; the server runs natively outside it. Whether
+			// the server still answers says whether it went down too. It
+			// fails the command either way: a crashing tool judged nothing.
+			answering := conform_server_answers(port)
+			conform_server_stop(work, server)
+			require(
+				false,
+				fmt.tprintf(
+					"Autobahn's wstest crashed (%s, exit %d, %s); the websocket server %s: %s",
+					signal,
+					code,
+					platform,
+					"still answered" if answering else "no longer answered",
+					string(log),
+				),
 			)
 		}
-		if signal != "" && ODIN_ARCH != .amd64 && answering && crash < AUTOBAHN_TOOL_CRASH_RETRIES {
-			// An emulated interpreter's crash says nothing about the server:
-			// the run's results died with it, so the same cases run again
-			// once, against the same server.
-			fmt.printfln("Running the same Autobahn cases again after the tool's crash")
-			delete(output)
-			continue
-		}
 		conform_server_stop(work, server)
-		if signal != "" {
-			require(false, fmt.tprintf("Autobahn's wstest crashed (%s, exit %d): %s", signal, code, string(log)))
-		}
 		require(false, fmt.tprintf("Autobahn exited %d: %s", code, string(log)))
 	}
 	result := value_json(strings.trim_space(output))

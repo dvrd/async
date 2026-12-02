@@ -14,6 +14,9 @@ vars:
   H2SPEC: '{{.BUILD}}/h2spec-{{.H2SPEC_VERSION}}/h2spec'
   # h2spec's client mode, from the same pinned module.
   H2SPECD: '{{.BUILD}}/h2spec-{{.H2SPEC_VERSION}}/h2specd'
+  # Autobahn|Testsuite built for arm64 hosts from tests/interop/conform/autobahn;
+  # AUTOBAHN_NATIVE_IMAGE in tools/harness/conform.odin is the same tag.
+  AUTOBAHN_NATIVE_IMAGE: async-autobahn-testsuite:pypy2.7-7.3.20-wstest-25.10.1
 
 tasks:
   check:
@@ -185,15 +188,25 @@ tasks:
 
   interop:autobahn:
     desc: Run Autobahn|Testsuite against the websocket echo server, in Docker (--report PATH)
-    deps: [tools:build]
+    deps: [tools:build, tools:autobahn]
     cmds:
       - '{{.TOOLS}} interop-autobahn --odin {{.COMPILER}} {{.CLI_ARGS}}'
 
   interop:autobahn-client:
     desc: Run Autobahn|Testsuite's fuzzing server against the websocket client, in Docker (--report PATH)
-    deps: [tools:build]
+    deps: [tools:build, tools:autobahn]
     cmds:
       - '{{.TOOLS}} interop-autobahn-client --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  tools:autobahn:
+    internal: true
+    run: once
+    # On amd64 hosts the harness runs the published image; elsewhere it runs
+    # this native build, so wstest never runs under emulation. Docker's
+    # layer cache makes a rebuild of an unchanged Dockerfile a no-op.
+    platforms: [arm64]
+    cmds:
+      - docker build --quiet -t {{.AUTOBAHN_NATIVE_IMAGE}} tests/interop/conform/autobahn > /dev/null
 
   tools:h2spec:
     internal: true
