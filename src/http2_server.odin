@@ -197,10 +197,13 @@ H2_Server_Config :: struct {
 	// negative response_min_rate turns the rule off.
 	response_min_rate:       int,
 	response_rate_grace:     time.Duration,
-	// Reset a request (CANCEL, .Deadline_Exceeded) whose response head has
-	// not been sent this long after its body ended, or after its handler
-	// answered while the body was open: the wait for the head alone. Also
-	// bounds the GOAWAY flush and a stalled write of the connection. Zero is
+	// Reset a request (CANCEL, .Deadline_Exceeded) whose handler has not
+	// answered (its response head ready) this long after its body ended: the
+	// wait for the handler's head alone. Once it answered, a head the server
+	// has yet to send (its output serves the streams in turn, behind the send
+	// pool) is bounded by response_idle_timeout, as the rest of the response
+	// is. Also bounds the GOAWAY flush and a stalled write of the connection
+	// (counted on its ticks, as the rate rules). Zero is
 	// H2_DEFAULT_RESPONSE_TIMEOUT. A handler that needs longer to answer (a
 	// long poll, work on another thread) sets its own deadline with
 	// h2_response_deadline (response_deadline in the unified server).
@@ -2533,6 +2536,9 @@ H2_Server_Stream :: struct {
 	binding:                  Budget_Binding,
 	// The response, while the server still uses it.
 	exchange:                 ^Exchange_Body,
+	// The handler's head is ready, sent or not: response_timeout no longer
+	// runs (h2_server_stream_deadline).
+	answered:                 bool,
 	// Bytes of the exchange's front chunk already sent, and of its whole body.
 	offset:                   int,
 	sent:                     i64,
@@ -3237,9 +3243,10 @@ h2_headers_free :: proc(headers: ^[]http.Header, storage: ^[]u8, allocator: mem.
 
 // When the stream is next reset for not moving: the body timeout while the
 // request body is open and the handler has not answered; then the response
-// timeout until the response head was sent, and the response idle timeout
-// from now once it was. A deadline the handler set (h2_response_deadline)
-// replaces the last two. Tunnels and closed streams have none.
+// timeout until the handler answered (its head is ready), and the response
+// idle timeout from now once it did. A deadline the handler set
+// (h2_response_deadline) replaces the last two. Tunnels and closed streams
+// have none.
 @(private)
 h2_server_stream_deadline :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Deadline {
 	if st.request.closed || st.tunnel != nil {
@@ -3252,7 +3259,7 @@ h2_server_stream_deadline :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Deadl
 	if st.deadline_set {
 		return st.deadline_fixed
 	}
-	if st.head_sent {
+	if st.head_sent || st.answered {
 		return deadline_after(r, s._config.response_idle_timeout)
 	}
 
@@ -3472,6 +3479,17 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 				progress = true
 			}
 			continue
+		}
+		if !st.answered && !st.head_sent && st.exchange != nil {
+			if _, have := exchange_head(st.exchange); have {
+				// The handler answered: what is left of the wait for the
+				// head is the server's (its output and send pool serve the
+				// streams in turn), bounded by response_idle_timeout as the
+				// rest of the response is, not the handler's
+				// response_timeout.
+				st.answered = true
+				st.deadline = h2_server_stream_deadline(s, st)
+			}
 		}
 		h2_server_output_moved(s, st)
 		if st.deadline != {} && st.deadline != st.deadline_checked && deadline_expired(d.runtime, st.deadline) {
