@@ -352,7 +352,8 @@ limits_validate :: proc(limits: Limits) -> Error {
 	return {}
 }
 // The receive window advertised per stream and for the connection: never more
-// than the body bytes the connection retains, never below the RFC 9113 default.
+// than the body bytes the connection retains when retained_body_bytes is set
+// (zero leaves the window uncapped), never below the RFC 9113 default.
 receive_window_effective :: proc(limits: Limits) -> i64 {
 	window := i64(limits.receive_window_bytes)
 	if limits.retained_body_bytes > 0 {
