@@ -458,7 +458,6 @@ h2_server_resume :: proc(s: ^H2_Server) -> Resume_Result {
 	}
 	d := &s._driver
 	intrinsics.atomic_add_explicit(&s._stats.resumes, 1, .Relaxed)
-	h2_driver_resumed(&s._driver)
 	d.yield = false
 
 	if error := stream_drive(d.stream); error != nil && !d.closing {
@@ -1257,29 +1256,23 @@ H2_Driver :: struct {
 	frames_seen:                                u64,
 	// Set once the connection closes: bounds the GOAWAY flush.
 	close_deadline:                             Deadline,
-	// Set while output waits on a Stream that takes nothing.
+	// Set while output waits on a Stream that takes nothing: the next tick of
+	// the write stall's account (http.Rate_Account, no rate), whose time
+	// charged since stall_moved, the refusal that began the stall, must stay
+	// under close_timeout. A tick charges at most http.RATE_TICK, so time the
+	// task was not running is not the peer's.
 	write_deadline:                             Deadline,
-	// The time the task spent yielded in its waits (h2_driver_wait), in all,
-	// since when it waits now, and the earliest deadline it waits for: the
-	// rate rules count only this time, less what of a wait passed that
-	// deadline (h2_driver_resumed), so what the connection's own handlers do,
-	// and the time the host left the task unscheduled, are never the peer's.
-	waited:                                     time.Duration,
-	wait_since:                                 time.Tick,
-	wait_until:                                 Deadline,
-	// This resume came after the deadline its wait was armed for: the rate
-	// rules do not cut the connection in it (h2_driver_resumed).
-	resumed_late:                               bool,
+	stall:                                      http.Rate_Account,
+	stall_moved:                                time.Duration,
 	// The output's minimum-rate rule over one busy period (hooks.rated): its
-	// balance (rate_debt_add), whether the Stream refuses writes now and
-	// d.waited when it began to, and when the rule fails if nothing more is
-	// written.
+	// account (http.Rate_Account), whether the Stream refuses writes now and
+	// whether a frame of a stream that keeps the rule is among them (the
+	// account's gate), and when it must be ticked next.
 	output_rate:                                i64,
 	output_grace:                               time.Duration,
-	output_debt:                                time.Duration,
+	output:                                     http.Rate_Account,
 	output_blocked:                             bool,
 	output_charged:                             bool,
-	output_mark:                                time.Duration,
 	output_check:                               Deadline,
 	engine_ready, failed, peer_gone, shutdown:  bool,
 	transport_failed, closing, aborted:         bool,
@@ -1377,6 +1370,7 @@ h2_driver_init :: proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_D
 		output_rate      = i64(max(config.output_rate, 0)),
 		output_grace     = config.output_grace,
 	}
+	http.rate_begin(&d.output, d.output_rate, d.output_grace)
 	d.scope = config.scope
 	if budget.managed(config.scope) && config.scope_limits != {} {
 		child, refused := budget.create_child(config.scope, config.scope_limits)
@@ -1899,6 +1893,9 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 		return false
 	}
 	progress := false
+	// The time since the last tick is charged as the gate was then, before
+	// what this write moves pays it down.
+	h2_driver_output_tick(d)
 
 	for !d.peer_gone && !d.write_failed {
 		// As many parts as one TCP write takes.
@@ -1911,14 +1908,17 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 		if error == .Pending || (error == nil && n == 0) {
 			_ = http2.connection_output_advance(&d.engine, token, 0)
 			if d.write_deadline == {} {
-				d.write_deadline = deadline_after(d.runtime, d.close_timeout)
+				now := deadline_after(d.runtime, 0).at
+				http.rate_tick(&d.stall, now, true)
+				d.stall_moved = d.stall.charged
+				d.write_deadline = deadline_after(d.runtime, min(d.close_timeout, http.RATE_TICK))
 			}
 			if !d.output_blocked {
-				// The client holds the output back from now: the waits from
-				// here until a write goes through are its, when a frame of a
-				// stream that keeps the rule is among what was refused.
-				d.output_blocked, d.output_mark = true, d.waited
+				// The client holds the output back from now, when a frame of
+				// a stream that keeps the rule is among what was refused.
+				d.output_blocked = true
 				d.output_charged = d.hooks.rated != nil && d.hooks.rated(d.hooks.owner)
+				h2_driver_output_tick(d)
 			}
 			break
 		}
@@ -1932,29 +1932,38 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 			h2_driver_record(d, h2_terminal_error(advanced))
 			break
 		}
-		d.write_deadline = {}
+		h2_driver_stall_end(d)
 		if d.output_blocked {
-			if d.output_charged {
-				rate_debt_add(&d.output_debt, d.waited - d.output_mark)
-			}
 			d.output_blocked = false
+			h2_driver_output_tick(d)
 		}
-		rate_debt_pay(&d.output_debt, i64(n), d.output_rate, d.output_grace)
+		http.rate_pay(&d.output, i64(n))
 		progress = true
 	}
 	if !h2_driver_output_pending(d) {
-		d.write_deadline = {}
+		h2_driver_stall_end(d)
 	}
 
 	return progress
 }
 
+// A write went through, or nothing waits to be written: the write stall ends,
+// its account ticked up to now.
+@(private)
+h2_driver_stall_end :: proc(d: ^H2_Driver) {
+	if d.write_deadline != {} {
+		http.rate_tick(&d.stall, deadline_after(d.runtime, 0).at, false)
+		d.write_deadline = {}
+	}
+}
+
 // The output's minimum-rate rule (H2_Server_Config.response_min_rate). A busy
 // period lasts while a stream that keeps the rule has response octets waiting
-// (hooks.busy); over it, the time the task waited while the Stream refused
-// writes with a frame of such a stream among them (hooks.rated), less what
-// the octets written cover at the rate, must stay within the grace, with at
-// most one grace of credit (rate_debt_add). Refusals of output that holds only
+// (hooks.busy); over it, the time the Stream refused writes with a frame of
+// such a stream among them (hooks.rated), as the account's ticks charge it
+// (at most one tick between two, however late the task ran), less what the
+// octets written cover at the rate, must stay within the grace, with at most
+// one grace of credit (http.Rate_Account). Refusals of output that holds only
 // opted-out or tunnel frames are not charged, nor is flow control's wait for
 // credit (no frame is queued then). A period ends, and the measure with it,
 // when no such octets wait: between responses, while handlers produce
@@ -1967,60 +1976,34 @@ h2_driver_output_rate :: proc(d: ^H2_Driver) -> bool {
 		return false
 	}
 	if d.hooks.busy == nil || !d.hooks.busy(d.hooks.owner) {
-		d.output_debt, d.output_mark = 0, d.waited
+		http.rate_begin(&d.output, d.output_rate, d.output_grace)
 		return false
 	}
 	if d.output_blocked && !d.output_charged && d.hooks.rated(d.hooks.owner) {
 		// A frame of a stream that keeps the rule joined the refused output.
-		d.output_charged, d.output_mark = true, d.waited
+		d.output_charged = true
 	}
-	debt := d.output_debt
-	if d.output_blocked && d.output_charged {
-		rate_debt_add(&debt, d.waited - d.output_mark)
-	}
-	if rate_debt_failed(debt, d.output_grace) && d.resumed_late {
-		d.output_check = deadline_after(d.runtime, time.Millisecond)
-		return false
-	}
-	if rate_debt_failed(debt, d.output_grace) {
+	now := h2_driver_output_tick(d)
+	if http.rate_failed(d.output) {
 		// The client reads the connection slower than the rate.
 		d.peer_gone = true
 		h2_driver_record(d, .Deadline_Exceeded)
 		return true
 	}
-	if d.output_blocked && d.output_charged {
-		d.output_check = deadline_after(d.runtime, d.output_grace - debt + time.Millisecond)
+	if next := http.rate_next(d.output, now); next != 0 {
+		d.output_check = deadline_after(d.runtime, time.Duration(next - now))
 	}
 	return false
 }
 
-// The task resumes: a wait it yielded for (h2_driver_wait) ended. A resume
-// later than the deadline the wait was armed for is the host's delay, not the
-// peer's: the task did not run when its timer was due, and what the peer did
-// meanwhile (read the output, sent the body) the task has not seen yet. The
-// rate rules count the wait up to that deadline only, and in a late resume
-// they do not cut: a rule whose balance passed the grace checks again 1 ms
-// on, after this resume wrote what the peer made room for and read what it
-// sent, and that check cuts. A peer that kept the rate while the task was not
-// running is not cut; one that still holds the output back, or sends
-// nothing, is cut 1 ms later than it would have been.
+// Ticks the output's account (http.rate_tick) on the runtime's clock, with
+// the gate as it stands: the Stream refuses output that holds a frame of a
+// stream keeping the rule. Returns the clock.
 @(private)
-h2_driver_resumed :: proc(d: ^H2_Driver) {
-	if d.wait_since != {} {
-		waited := time.tick_since(d.wait_since)
-		late_before := d.resumed_late
-		d.resumed_late = false
-		if d.wait_until != {} {
-			if late := time.Duration(deadline_after(d.runtime, 0).at - d.wait_until.at); late > 0 {
-				waited = max(waited - late, 0)
-				// Not twice in a row: the check 1 ms on is itself a timer
-				// resume, a little after its deadline as every one is.
-				d.resumed_late = !late_before
-			}
-		}
-		d.waited += waited
-		d.wait_since, d.wait_until = {}, {}
-	}
+h2_driver_output_tick :: proc(d: ^H2_Driver) -> i64 {
+	now := deadline_after(d.runtime, 0).at
+	http.rate_tick(&d.output, now, d.output_blocked && d.output_charged)
+	return now
 }
 
 // A write failed: the transport failed, but the input still arriving or
@@ -2082,10 +2065,17 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 		}
 	}
 	if d.write_deadline != {} && !d.peer_gone && deadline_expired(d.runtime, d.write_deadline) {
-		// The peer stopped reading: the write stalled past close_timeout.
-		d.peer_gone = true
-		h2_driver_record(d, .Deadline_Exceeded)
-		progress = true
+		now := deadline_after(d.runtime, 0).at
+		http.rate_tick(&d.stall, now, true)
+		stalled := d.stall.charged - d.stall_moved
+		if stalled >= d.close_timeout {
+			// The peer stopped reading: the write stalled past close_timeout.
+			d.peer_gone = true
+			h2_driver_record(d, .Deadline_Exceeded)
+			progress = true
+		} else {
+			d.write_deadline = deadline_after(d.runtime, min(d.close_timeout - stalled, http.RATE_TICK))
+		}
 	}
 	if d.frame_deadline != {} && !d.peer_gone && deadline_expired(d.runtime, d.frame_deadline) {
 		// The peer began a frame or a header block and did not finish it in
@@ -2240,7 +2230,6 @@ h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 			return .Yield
 		}
 	}
-	d.wait_since, d.wait_until = time.tick_now(), wake
 
 	return .Waiting
 }
@@ -2563,10 +2552,10 @@ H2_Server_Stream :: struct {
 	// means the response moved (response_idle_timeout).
 	output_held:              int,
 	output_sent:              i64,
-	// The minimum-progress rule (body_min_rate): the time the body was
-	// measured, the last sample, and when it fails if nothing more arrives.
-	rate_debt:                time.Duration,
-	rate_waited:              time.Duration,
+	// The minimum-progress rule (body_min_rate): its account
+	// (http.Rate_Account), the octets received at its last tick, and when it
+	// must be ticked next.
+	rate:                     http.Rate_Account,
 	rate_received:            i64,
 	rate_begun:               bool,
 	rate_check:               Deadline,
@@ -3897,8 +3886,8 @@ h2_server_pass :: proc(s: ^H2_Server) -> bool {
 			progress = true
 		}
 		// After the write, not with the other deadlines: output the client
-		// made room for while the task waited goes first, and only a write
-		// the Stream still refuses can cut the connection.
+		// made room for while the task was not running goes first, and only
+		// a write the Stream still refuses can cut the connection.
 		if h2_driver_output_rate(d) {
 			progress = true
 		}
@@ -4001,15 +3990,16 @@ h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 	return wake
 }
 
-// The minimum-progress rule (H2_Server_Config.body_min_rate): samples the
-// request body's progress and says whether it keeps the rate. The time the
-// task waited since the last sample counts when the client has room for a
-// full frame on the stream and the connection now (time the connection
-// spends running handlers does not); the octets received since come off it
-// at the rate (rate_debt_pay), with at most one grace of credit. rate_check
-// is when the body fails if nothing more arrives while the client keeps its
-// room; with no room there is nothing to wait for (DATA, or the
-// application's reads, bring the next sample).
+// The minimum-progress rule (H2_Server_Config.body_min_rate): ticks the
+// request body's account (http.Rate_Account) and says whether it keeps the
+// rate. The time since the last tick is charged when the client had room for
+// a full frame on the stream and the connection then (the gate: the
+// application wants the body and flow control does not hold the client
+// back), at most one tick of it however late this runs; the octets received
+// since come off it at the rate, with at most one grace of credit.
+// rate_check is the next tick, at most a tick on, sooner when the body fails
+// by then if nothing more arrives; with no room there is nothing to wait for
+// (DATA, or the application's reads, bring the next tick).
 @(private)
 h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	config := &s._config
@@ -4020,12 +4010,10 @@ h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	}
 	d := &s._driver
 	if !st.rate_begun {
-		st.rate_begun, st.rate_waited = true, d.waited
+		st.rate_begun = true
+		http.rate_begin(&st.rate, rate, config.body_rate_grace)
 	}
-	elapsed := d.waited - st.rate_waited
-	st.rate_waited = d.waited
-	rate_debt_pay(&st.rate_debt, st.received - st.rate_received, rate, config.body_rate_grace)
-	st.rate_received = st.received
+	st.rate.rate = rate
 	receive, ok := http2.connection_stream_receive(&d.engine, st.handle)
 	if !ok {
 		return true
@@ -4040,18 +4028,15 @@ h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	stream_room := max(1, min(frame, rate, receive.size / 4))
 	connection_room := max(1, min(frame, rate, receive.connection_size / 4))
 	room := receive.window >= stream_room && receive.connection_window >= connection_room
-	if room {
-		rate_debt_add(&st.rate_debt, elapsed)
-	}
-	if rate_debt_failed(st.rate_debt, config.body_rate_grace) {
-		if d.resumed_late {
-			st.rate_check = deadline_after(d.runtime, time.Millisecond)
-			return true
-		}
+	now := deadline_after(d.runtime, 0).at
+	http.rate_tick(&st.rate, now, room)
+	http.rate_pay(&st.rate, st.received - st.rate_received)
+	st.rate_received = st.received
+	if http.rate_failed(st.rate) {
 		return false
 	}
-	if room {
-		st.rate_check = deadline_after(d.runtime, config.body_rate_grace - st.rate_debt + time.Millisecond)
+	if next := http.rate_next(st.rate, now); next != 0 {
+		st.rate_check = deadline_after(d.runtime, time.Duration(next - now))
 	}
 
 	return true

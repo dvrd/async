@@ -263,6 +263,26 @@ long one connection serves, use `max_connection_duration`: past it no new
 request is served on the connection, and it closes once the response in
 progress was written (that response is not cut).
 
+### Minimum-rate rules and the server's own stalls (decided 2026-12)
+
+The minimum-rate rules (HTTP/1.1 `min_transfer_rate` and its stall windows
+`body_timeout`, `write_timeout`; HTTP/2 `body_min_rate` and
+`response_min_rate`; HTTP/3 `response_min_rate`) share one account,
+`http.Rate_Account` (src/http/rate.odin), after Kestrel's `TimeoutControl`.
+Time is charged on ticks, only while the server waits on the peer (it has
+octets the peer will not take, or wants body octets the peer could send),
+and at most `http.RATE_TICK` (1 s) between two ticks. A waiting server ticks
+at least that often, so on time the cap changes nothing.
+
+Guarantee: time the server was not running, or not waiting on the peer, is
+never charged; a late check charges at most one tick. A host that leaves the
+server unscheduled, or a task that holds its worker or its poller, costs a
+client that keeps the rate one tick, not the time lost, and a client below
+the rate is still cut. The balance banks at most one grace of credit and
+fails once it passes the grace. tests/unit/http/rate_test.odin pins the
+account; each protocol's e2e suite stalls the server under a client at twice
+the rate.
+
 ### A handshake deadline takes in queued input first (decided 2026-12)
 
 `Accept_TLS_Config.handshake_timeout` stays a wall-clock bound on the

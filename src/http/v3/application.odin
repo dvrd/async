@@ -1723,12 +1723,13 @@ live_send_application :: proc(s: ^Live) {
 }
 
 // The minimum-progress rule for responses (Live_Config.response_min_rate):
-// samples the response's progress after a write pass. The interval since the
-// last sample, up to LISTENER_MAX_WAIT, counts as measured when the transport
-// refused part of the response at that sample; once the measured time reached the grace, the
-// octets the transport took since the response first waited must average
-// the rate, or the stream is reset with H3_REQUEST_CANCELLED and released.
-// False only when the connection failed.
+// ticks the response's account (http.Rate_Account) after a write pass. The
+// interval since the last tick is charged when the transport refused part of
+// the response at that tick, at most http.RATE_TICK of it however late this
+// pass ran; the octets the transport took since, once the response first
+// waited, pay it down at the rate. A response whose balance passes the grace
+// is reset with H3_REQUEST_CANCELLED and released. False only when the
+// connection failed.
 live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	if !slot.used || !slot.ready || slot.extended || slot.cancel_pending || slot.id & 3 != 0 {
 		return true
@@ -1777,33 +1778,24 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	}
 
 	if rate < 0 {
-		slot.rate_last = 0
+		slot.rate = {}
+		slot.rate_octets = 0
 		return true
 	}
 
 	// A listener steps a connection that holds anything at least every
-	// LISTENER_MAX_WAIT; a longer gap between samples is this side's own
-	// stall (an overloaded host), which is not the peer's to answer for.
-	if slot.rate_last != 0 && slot.rate_was_blocked && now > slot.rate_last {
-		slot.rate_measured += min(now - slot.rate_last, i64(LISTENER_MAX_WAIT / time.Millisecond))
-	}
+	// LISTENER_MAX_WAIT, which is http.RATE_TICK: a longer gap between ticks
+	// is this side's own stall (an overloaded host, a held thread), charged
+	// one tick, not the time lost. A peer ahead of the rate banks at most one
+	// grace of credit, so one that read fast and then stopped is held to the
+	// rate within about two grace periods.
+	slot.rate.rate = rate
+	slot.rate.grace = s.config.response_rate_grace if s.config.response_rate_grace > 0 else RESPONSE_RATE_GRACE
+	http.rate_tick(&slot.rate, now * i64(time.Millisecond), slot.rate_blocked)
+	http.rate_pay(&slot.rate, slot.rate_octets)
+	slot.rate_octets = 0
 
-	slot.rate_last = now
-	slot.rate_was_blocked = slot.rate_blocked
-	grace := handshake_budget_ms(s.config.response_rate_grace if s.config.response_rate_grace > 0 else RESPONSE_RATE_GRACE)
-
-	// Credit is banked for at most one grace period ahead of the measured
-	// time: a peer that read fast and then stopped is held to the rate
-	// within about one grace period, not for as long as its early octets
-	// would cover.
-	if bank := (slot.rate_measured + grace) * rate / 1000; slot.rate_octets > bank {
-		slot.rate_octets = bank
-	}
-
-	// The measured time the octets taken so far cover at the rate.
-	covered := slot.rate_octets * 1000 / rate
-
-	if slot.rate_measured < grace || slot.rate_measured <= covered {
+	if !http.rate_failed(slot.rate) {
 		return true
 	}
 

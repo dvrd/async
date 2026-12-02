@@ -334,54 +334,21 @@ H1_Body_Framing :: enum u8 {
 // A request body or a response, measured only while the connection has
 // yielded to wait on the peer for it: the wait fails once it lasted the stall
 // window without an octet, or once the transfer fell a stall window behind the
-// minimum rate (rate_debt_add, rate_debt_pay).
+// minimum rate. Both are measured on the transfer's http.Rate_Account (its
+// grace is the stall window): each wait is charged when the connection runs
+// again, at most one tick of it however late that is (http.RATE_TICK), and a
+// wait wakes at least every tick, so a connection the host did not run for a
+// while is charged one tick, not the time it lost.
 @(private)
 H1_Transfer :: struct {
 	stall:    time.Duration,
-	// The rate rule's balance: time waited on the peer less what the octets
-	// moved cover at the rate, never below minus one stall window.
-	debt:     time.Duration,
-	// The time waited since the last octet.
-	stalled:  time.Duration,
-	// Set while the connection has yielded to wait on the peer.
-	since:    time.Tick,
-	// When the current wait fails if nothing moves.
+	account:  http.Rate_Account,
+	// account.charged at the last octet: what was charged since is the time
+	// waited without one.
+	moved:    time.Duration,
+	// When the current wait ends: the next tick, or the moment it fails if
+	// that is sooner.
 	deadline: Deadline,
-}
-
-// The minimum-rate rule of the HTTP/1.1 and HTTP/2 server facades, as a
-// balance: the time the peer was waited on, less the time its octets cover at
-// the rate. It fails once it exceeds one grace period (the first grace is
-// free), and a peer ahead of the rate banks at most one grace period of
-// credit: a peer that moved many octets fast and then stops is cut within two
-// grace periods, not after octets/rate seconds, while a steady transfer above
-// the rate never comes near the bound.
-@(private)
-rate_debt_add :: proc(debt: ^time.Duration, waited: time.Duration) {
-	debt^ = min(debt^ + waited, H1_MAX_TIMEOUT)
-}
-
-// octets moved at rate: the balance comes down by the time they cover, to no
-// less than minus grace. Computed in floating point, so no count of octets
-// overflows it.
-@(private)
-rate_debt_pay :: proc(debt: ^time.Duration, octets: i64, rate: i64, grace: time.Duration) {
-	if rate <= 0 || octets <= 0 {
-		return
-	}
-	cover := f64(octets) * f64(time.Second) / f64(rate)
-	floor := -grace
-	if cover >= f64(debt^ - floor) {
-		debt^ = floor
-		return
-	}
-	debt^ -= time.Duration(cover)
-}
-
-// The rule failed: the balance passed the grace.
-@(private)
-rate_debt_failed :: proc(debt: time.Duration, grace: time.Duration) -> bool {
-	return debt > grace
 }
 
 // Begins serving the connection on stream, which must be open and driven by
@@ -547,7 +514,7 @@ h1_request_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 	// A wait the connection yielded for ends here; the read comes first, and
 	// only a read that finds nothing is held to the stall window and the
 	// rate, so octets that arrived are never answered with a timeout.
-	h1_transfer_resume(&c._read)
+	h1_transfer_resume(c, &c._read)
 
 	switch c._framing {
 	case .None:
@@ -1240,7 +1207,7 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	if !c._handler_done {
 		// A read the handler waited on ends here: what it waited counts
 		// against the peer, what it does next does not.
-		h1_transfer_resume(&c._read)
+		h1_transfer_resume(c, &c._read)
 		c._want_read = false
 		step = c._handler(c, &c._request, c._user)
 		called = true
@@ -1370,7 +1337,7 @@ h1_response_expired :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool
 // Writes an error answer or a 101, then finishes the connection.
 @(private)
 h1_final_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
-	h1_transfer_resume(&c._write)
+	h1_transfer_resume(c, &c._write)
 	for c._out_at < c._out_used {
 		n, error := stream_write(c._stream, c._out[c._out_at:c._out_used], {})
 		if n > 0 {
@@ -1415,7 +1382,7 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 	// A wait the connection yielded for ends here. The writes come first;
 	// only a write the Stream refuses is held to the stall window and the
 	// rate (h1_write_refused).
-	h1_transfer_resume(&c._write)
+	h1_transfer_resume(c, &c._write)
 
 	for {
 		if c._out_at < c._out_used {
@@ -1683,7 +1650,7 @@ h1_continue_settle :: proc(c: ^H1_Server, rest: string) -> int {
 h1_continue_write :: proc(c: ^H1_Server) -> Error {
 	interim := v1.RESPONSE_CONTINUE
 
-	h1_transfer_resume(&c._continue_wait)
+	h1_transfer_resume(c, &c._continue_wait)
 	c._continue_blocked = false
 	for c._continue_sent < len(interim) {
 		n, error := stream_write(c._stream, transmute([]u8)interim[c._continue_sent:], {})
@@ -1861,6 +1828,7 @@ h1_server_free :: proc(c: ^H1_Server) {
 @(private)
 h1_transfer_begin :: proc(t: ^H1_Transfer, stall: time.Duration) {
 	t^ = {stall = stall}
+	http.rate_begin(&t.account, 0, stall)
 }
 
 // The rate a transfer must keep: its request's own (override), else the
@@ -1875,31 +1843,30 @@ h1_transfer_rate :: proc(c: ^H1_Server, override: int) -> i64 {
 // the rule's balance comes down.
 @(private)
 h1_transfer_progress :: proc(t: ^H1_Transfer, count: int, rate: i64) {
+	t.account.rate = rate
 	if count > 0 {
-		t.stalled = 0
-		rate_debt_pay(&t.debt, i64(count), rate, t.stall)
+		t.moved = t.account.charged
+		http.rate_pay(&t.account, i64(count))
 	}
 }
 
-// Ends a wait the connection yielded for: the time it lasted is the peer's.
+// Ends a wait the connection yielded for: the time it lasted is the peer's,
+// at most one tick of it.
 @(private)
-h1_transfer_resume :: proc(t: ^H1_Transfer) {
-	if t.since == {} {
+h1_transfer_resume :: proc(c: ^H1_Server, t: ^H1_Transfer) {
+	if !t.account.waiting {
 		return
 	}
-	waited := time.tick_since(t.since)
-	rate_debt_add(&t.debt, waited)
-	t.stalled += waited
-	t.since = {}
+	http.rate_tick(&t.account, deadline_after(c._runtime, 0).at, false)
 }
 
 // The time waited on the peer the transfer may still spend at rate (zero: no
 // rate): what is left of the stall window, and of the rule's grace.
 @(private)
 h1_transfer_left :: proc(t: ^H1_Transfer, rate: i64) -> time.Duration {
-	left := t.stall - t.stalled
+	left := t.stall - (t.account.charged - t.moved)
 	if rate > 0 {
-		left = min(left, t.stall - t.debt)
+		left = min(left, t.stall - t.account.debt)
 	}
 	return left
 }
@@ -1933,11 +1900,14 @@ h1_write_refused :: proc(c: ^H1_Server, error: Error) -> Error {
 
 // The connection yields now to wait on the peer: the wait is measured from
 // here, not from the refused read or write before it, so what the handler did
-// in between is never the peer's. Returns when the wait fails if nothing moves.
+// in between is never the peer's. Returns when the wait ends: the next tick
+// (http.RATE_TICK on), or the moment it fails if nothing moves, if sooner.
 @(private)
 h1_transfer_wait :: proc(c: ^H1_Server, t: ^H1_Transfer, rate: i64) -> Deadline {
-	t.since = time.tick_now()
-	t.deadline = deadline_after(c._runtime, max(h1_transfer_left(t, rate), time.Millisecond))
+	t.account.rate = rate
+	http.rate_tick(&t.account, deadline_after(c._runtime, 0).at, true)
+	wait := min(h1_transfer_left(t, rate), http.RATE_TICK)
+	t.deadline = deadline_after(c._runtime, max(wait, time.Millisecond))
 	return t.deadline
 }
 

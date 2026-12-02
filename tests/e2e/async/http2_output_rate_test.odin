@@ -23,18 +23,22 @@ H2O_FOUR :: 4 * 1024 * 1024
 H2O_SETTINGS_WIDE :: "\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x7f\xff\xff\xff"
 H2O_WINDOW_WIDE :: "\x00\x00\x04\x08\x00\x00\x00\x00\x00\x7f\xff\x00\x00"
 
-// GETs path over a raw HTTP/2 connection with a 32 KiB receive buffer and
-// reads at most piece octets every interval, in bursts: the DATA octets
+// GETs path over a raw HTTP/2 connection and reads piece octets every
+// interval, by the clock: a pass of this thread that runs late reads what it
+// owes, so the client keeps its rate however it is scheduled. The DATA octets
 // received, whether the server closed before the response ended, and when.
+// The receive buffer is the system's: shrunk after the connection advertised
+// its window, it sometimes stalled the connection's TCP for seconds on a
+// loaded host (the server's socket full, this one's empty).
 h2o_slow_read :: proc(port: int, path: string, piece: int, interval: time.Duration) -> (data: int, cut: bool, after: time.Duration) {
 	p := h2i_dial(port)
 	defer h2i_close(p)
-	_ = net.set_option(p.socket, .Receive_Buffer_Size, 32 * 1024)
 	assert(h2i_send(p, H2I_PREFACE + H2O_SETTINGS_WIDE + H2O_WINDOW_WIDE) && h2i_send(p, h2i_get(1, path)))
 	began := time.tick_now()
-	// Long enough to see the end after the machine stalled for a while.
-	for time.tick_since(began) < 60 * time.Second {
-		for burst := 0; burst < piece; {
+	// A hang guard, long past the slowest reader's response.
+	for time.tick_since(began) < 90 * time.Second {
+		owed := (int(time.tick_since(began) / interval) + 1) * piece
+		for p.data < owed {
 			n := h2i_pump(p)
 			if p.data >= H2O_FOUR {
 				return p.data, false, time.tick_since(began)
@@ -45,16 +49,19 @@ h2o_slow_read :: proc(port: int, path: string, piece: int, interval: time.Durati
 			if n == 0 {
 				break
 			}
-			burst += n
 		}
-		time.sleep(interval)
+		if p.eof {
+			return p.data, true, time.tick_since(began)
+		}
+		time.sleep(10 * time.Millisecond)
 	}
 	return p.data, false, time.tick_since(began)
 }
 
-// A client that reads 256 KiB every half second from a server whose output
+// A client that reads 32 KiB every half second from a server whose output
 // rate is 4 MiB a second is cut once the output was measured for its 1 s
-// grace; the same response with the rule turned off for it reaches a client
+// grace (a 64th of the rate: a loaded host that runs the server slowly still
+// fills the socket faster than this client empties it); the same response with the rule turned off for it reaches a client
 // reading 512 KiB every half second whole, over more than three graces; and a
 // server whose rate that client keeps (100 KiB a second) sends it whole too.
 @(test)
@@ -66,7 +73,7 @@ h2_server_output_rate_cuts_a_slow_reader :: proc(t: ^testing.T) {
 	app: H2E_App
 	h2e_app_start(&app, &r, {response_min_rate = 4 << 20, response_rate_grace = time.Second})
 
-	data, cut, after := h2o_slow_read(app.port, "/four", 256 * 1024, 500 * time.Millisecond)
+	data, cut, after := h2o_slow_read(app.port, "/four", 32 * 1024, 500 * time.Millisecond)
 	log.infof("a slow reader: %d octets, cut %v, after %v", data, cut, after)
 	testing.expectf(t, cut && data < H2O_FOUR, "the slow reader's connection was closed (%d octets after %v)", data, after)
 	data, cut, after = h2o_slow_read(app.port, "/four-free", 512 * 1024, 500 * time.Millisecond)
@@ -137,7 +144,6 @@ h2_server_output_rate_with_an_opted_out_response_beside :: proc(t: ^testing.T) {
 
 	// Both flowing: stream 1 /four-free, stream 3 /four.
 	p := h2i_dial(app.port)
-	_ = net.set_option(p.socket, .Receive_Buffer_Size, 32 * 1024)
 	assert(h2i_send(p, H2I_PREFACE + H2O_SETTINGS_WIDE + H2O_WINDOW_WIDE))
 	assert(h2i_send(p, h2i_get(1, "/four-free")) && h2i_send(p, h2i_get(3, "/four")))
 	began := time.tick_now()
@@ -148,7 +154,6 @@ h2_server_output_rate_with_an_opted_out_response_beside :: proc(t: ^testing.T) {
 
 	// The normal one held by flow control: credit for stream 1 only.
 	q := h2i_dial(app.port)
-	_ = net.set_option(q.socket, .Receive_Buffer_Size, 32 * 1024)
 	assert(h2i_send(q, H2I_PREFACE + H2O_SETTINGS_SHUT + H2O_WINDOW_WIDE))
 	assert(h2i_send(q, h2i_get(1, "/four-free")) && h2i_send(q, h2i_get(3, "/four")))
 	assert(h2i_send(q, "\x00\x00\x04\x08\x00\x00\x00\x00\x01\x7f\xff\xff\xff"))
@@ -176,32 +181,34 @@ h2o_hog_resume :: proc(data: rawptr) -> async.Resume_Result {
 }
 
 // The server holds the client's response back by not running, not the client
-// by not reading: a client that reads 2 MiB a second from a server whose
-// output rate is 1 MiB a second gets the whole 4 MiB response, though the
-// server's one worker is held for 3 s, three graces, in the middle of it. The
-// time the server waited to be scheduled once the client had read is not the
-// client's.
+// by not reading (Kestrel's starvation rule, http.Rate_Account): a client that
+// reads 512 KiB a second by the clock from a server whose output rate is 256
+// KiB a second, with a 2 s grace, gets the whole 4 MiB response though the
+// server's one worker, which also polls its sockets, is held for 5 s in the
+// middle of it. The hold is charged one tick (1 s), within the credit the
+// client banked; charged whole, 5 s, it passes the grace. The client's own
+// thread may stall up to some 3 s without being cut.
 @(test)
 h2_server_output_rate_spares_a_reader_while_the_server_is_held :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 180 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 16, io_capacity = 32}) == nil)
 	assert(async.start(&r) == nil)
 	app: H2E_App
-	h2e_app_start(&app, &r, {response_min_rate = 1 << 20, response_rate_grace = time.Second})
+	h2e_app_start(&app, &r, {response_min_rate = 256 * 1024, response_rate_grace = 2 * time.Second})
 
-	hog := H2O_Hog{hold = 3 * time.Second}
+	hog := H2O_Hog{hold = 5 * time.Second}
 	hog.task = {data = &hog, resume = h2o_hog_resume}
 	holder := thread.create_and_start_with_poly_data2(&r, &hog, proc(r: ^async.Runtime, hog: ^H2O_Hog) {
-		// The response is flowing, and the socket full, by now.
-		time.sleep(time.Second)
+		// The response is flowing, and the sockets full, by now.
+		time.sleep(2 * time.Second)
 		assert(async.spawn(r, &hog.task) == nil)
 	})
-	data, cut, after := h2o_slow_read(app.port, "/four", 256 * 1024, 125 * time.Millisecond)
+	data, cut, after := h2o_slow_read(app.port, "/four", 64 * 1024, 125 * time.Millisecond)
 	thread.join(holder)
 	thread.destroy(holder)
-	log.infof("a reader at twice the rate, the server held 3 s: %d octets, cut %v, after %v", data, cut, after)
+	log.infof("a reader at twice the rate, the server held 5 s: %d octets, cut %v, after %v", data, cut, after)
 	testing.expectf(t, !cut && data == H2O_FOUR, "the reader got the whole response (%d octets after %v)", data, after)
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)

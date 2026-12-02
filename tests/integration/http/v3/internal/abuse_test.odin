@@ -865,6 +865,87 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 	testing.expect(t, slower.accepted < 1024 * 1024)
 }
 
+// Steps the listener as abuse_worker does, but once at holds for hold: the
+// listener's thread does not run, as when the host does not schedule it.
+@(private = "file")
+Abuse_Held :: struct {
+	server:   ^Abuse_Server,
+	at, hold: time.Duration,
+}
+
+@(private = "file")
+abuse_held_worker :: proc(h: ^Abuse_Held) {
+	began := time.tick_now()
+	held := false
+	for !sync.atomic_load(&h.server.stop) {
+		if !held && time.tick_since(began) >= h.at {
+			held = true
+			time.sleep(h.hold)
+		}
+		listener_step(&h.server.listener)
+		thread.yield()
+	}
+}
+
+// The server holds the response back by not running, not the client by not
+// reading (Kestrel's starvation rule, http.Rate_Account): a client that takes
+// 512 KiB a second by the clock from a listener whose response_min_rate is
+// 256 KiB a second, with a 2 s grace, gets the whole 2 MiB though the
+// listener's thread is held for 5 s in the middle of it. The listener steps a
+// connection at least every LISTENER_MAX_WAIT, the rule's tick: the hold is
+// charged one tick, within the credit the client banked.
+@(test)
+h3_response_rate_spares_a_reader_while_the_listener_is_held :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = abuse_handler,
+		on_request_user      = server,
+		response_min_rate    = 256 * 1024,
+		response_rate_grace  = 2 * time.Second,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	held := Abuse_Held {
+		server = server,
+		at     = 1500 * time.Millisecond,
+		hold   = 5 * time.Second,
+	}
+	worker := thread.create_and_start_with_poly_data(&held, abuse_held_worker)
+	pool := new(Pool)
+	defer free(pool)
+	reader := Abuse_Slow_Sink {
+		rate = 512 * 1024,
+	}
+	sink := Body_Sink {
+		data  = &reader,
+		write = abuse_slow_write,
+	}
+	r := pool_exchange_request(
+		pool,
+		{net.IP4_Loopback, port},
+		"synthetic.invalid",
+		{method = "GET", target = "/big", authority = "synthetic.invalid", body_sink = &sink},
+		roots.roots[:roots.count],
+		time.time_add(time.now(), 60 * time.Second),
+	)
+	pool_close(pool)
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expectf(t, r.error == .None && r.status == 200, "the reader at twice the rate failed: %v", r.error)
+	testing.expect_value(t, reader.accepted, 2 * 1024 * 1024)
+}
+
 // F4: Rapid Reset on one connection: open a request, wait until its handler
 // started, reset and stop it, open the next. A reset frees the stream at once
 // and the transport raises MAX_STREAMS, so handler starts had no bound (8427

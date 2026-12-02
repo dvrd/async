@@ -7,6 +7,7 @@ import "core:net"
 import "shared:async/quic"
 import "core:time"
 import "core:mem"
+import "shared:async/http"
 
 // QUIC v1 HTTP/3 server. Early data requires explicit ticket and replay policies.
 // The handshake call sequence matches core/net/quic/interop. HTTP/3 bytes
@@ -106,11 +107,12 @@ In_Stream :: struct {
 	interim:                                        [16]u8,
 	interim_n, interim_at:                          int,
 	// The minimum-progress rule (response_min_rate): the transport refused
-	// part of the response on this pass, and did on the last sample; the
-	// measured milliseconds, the last sample (transport_now) and the octets
-	// the transport took since the response first waited.
-	rate_blocked, rate_was_blocked, rate_started:   bool,
-	rate_measured, rate_last, rate_octets:          i64,
+	// part of the response on this pass, and has since the response first
+	// waited; its account (http.Rate_Account, ticked on transport_now in
+	// nanoseconds) and the octets the transport took since its last tick.
+	rate_blocked, rate_started:                     bool,
+	rate:                                           http.Rate_Account,
+	rate_octets:                                    i64,
 	// A released response's tail is measured (rate_tail), by the octets the
 	// transport still held at the last sample (rate_held).
 	rate_tail:                                      bool,
@@ -3051,8 +3053,12 @@ LISTENER_RECEIVE_STEPS :: 32
 // datagrams, and for at most this many of them, so a socket that never empties
 // cannot hold a deadline back for long.
 PHASE_RECEIVE_BACKLOG :: 1024
-// The longest listener_next_wait reports while any connection is held.
+// The longest listener_next_wait reports while any connection is held. It is
+// the response rule's tick (http.RATE_TICK): every connection that holds
+// anything is stepped, and its responses' accounts ticked, at least this
+// often.
 LISTENER_MAX_WAIT :: time.Second
+#assert(LISTENER_MAX_WAIT == http.RATE_TICK)
 
 // Each turn makes touched-peer and timer progress per receive, then services
 // every sender before yielding. TLS setup attempts still end the turn early.

@@ -270,23 +270,25 @@ h2_server_unread_requests_do_not_hold_the_budget :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// The server holds a body back by not running, not the client by not sending:
-// an upload at twice body_min_rate passes though the server's one worker is
-// held for 3 s, three graces, in the middle of it (the time the server waited
-// to be scheduled is not the client's), and the echo comes back whole.
+// The server holds a body back by not running, not the client by not sending
+// (Kestrel's starvation rule, http.Rate_Account): an upload at twice
+// body_min_rate with a 2 s grace passes though the server's one worker, which
+// also polls its sockets, is held for 5 s in the middle of it, and the echo
+// comes back whole. The hold is charged one tick (1 s), within the credit the
+// upload banked; charged whole, 5 s, it passes the grace.
 @(test)
 h2_server_body_min_rate_spares_an_upload_while_the_server_is_held :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 180 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 16, io_capacity = 32}) == nil)
 	assert(async.start(&r) == nil)
 	app: H2E_App
-	h2e_app_start(&app, &r, {body_min_rate = H2P_RATE, body_rate_grace = H2P_GRACE, body_timeout = time.Minute})
+	h2e_app_start(&app, &r, {body_min_rate = H2P_RATE, body_rate_grace = 2 * time.Second, body_timeout = time.Minute})
 	cl: H2E_Client
 	h2e_client_init(&cl, app.port)
 
-	hog := H2O_Hog{hold = 3 * H2P_GRACE}
+	hog := H2O_Hog{hold = 5 * time.Second}
 	hog.task = {data = &hog, resume = h2o_hog_resume}
 	upload := h2e_client_open(&cl, "POST", "/echo", false)
 	assert(upload != nil)
@@ -294,9 +296,10 @@ h2_server_body_min_rate_spares_an_upload_while_the_server_is_held :: proc(t: ^te
 	sent := 0
 	held := false
 	began := time.tick_now()
-	// 2 KiB every 62.5 ms by the clock: 32 KiB/s, twice the rate, for 6 s.
-	for time.tick_since(began) < 6 * H2P_GRACE && !upload.reset {
-		if !held && time.tick_since(began) >= H2P_GRACE {
+	// 2 KiB every 62.5 ms by the clock: 32 KiB/s, twice the rate, for 10 s,
+	// the hold from 2 s to 7 s.
+	for time.tick_since(began) < 10 * time.Second && !upload.reset {
+		if !held && time.tick_since(began) >= 2 * time.Second {
 			assert(async.spawn(&r, &hog.task) == nil)
 			held = true
 		}
@@ -311,7 +314,7 @@ h2_server_body_min_rate_spares_an_upload_while_the_server_is_held :: proc(t: ^te
 	}
 	testing.expect(t, h2e_client_send(&cl, upload, "", true))
 	testing.expect(t, h2e_client_until(&cl, upload, h2e_ended, 10 * time.Second))
-	log.infof("an upload at twice the rate, the server held 3 s: %d octets, reset %v, %d echoed", sent, upload.reset, len(upload.data))
+	log.infof("an upload at twice the rate, the server held 5 s: %d octets, reset %v, %d echoed", sent, upload.reset, len(upload.data))
 	testing.expect(t, !upload.reset, "an upload at twice the rate was reset")
 	testing.expect_value(t, len(upload.data), sent)
 

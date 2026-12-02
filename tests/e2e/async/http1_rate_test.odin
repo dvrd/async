@@ -271,14 +271,16 @@ h1r_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_
 	return .Done
 }
 
-// GETs path with a 32 KiB receive buffer and reads at most piece octets
-// every interval, in bursts: the octets received after the head and whether
-// the server closed before they were all there.
+// GETs path and reads piece octets every interval, by the clock: a pass of
+// this thread that runs late reads what it owes, so the client keeps its rate
+// however it is scheduled. The octets received after the head and whether
+// the server closed before they were all there. The receive buffer is the
+// system's: shrunk after the connection advertised its window, it sometimes
+// stalled the connection's TCP for seconds on a loaded host.
 h1r_slow_read :: proc(port: int, path: string, piece: int, interval: time.Duration) -> (body: int, cut: bool, after: time.Duration) {
 	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	defer net.close(socket)
-	_ = net.set_option(socket, .Receive_Buffer_Size, 32 * 1024)
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
 	head := fmt.tprintf("GET %s HTTP/1.1\r\nHost: x\r\n\r\n", path)
 	_, _ = net.send_tcp(socket, transmute([]u8)head)
@@ -287,17 +289,17 @@ h1r_slow_read :: proc(port: int, path: string, piece: int, interval: time.Durati
 	total := 0
 	head_end := -1
 	window: [4]u8
-	// Long enough to see the end after the machine stalled for a while.
-	for time.tick_since(began) < 60 * time.Second {
-		for burst := 0; burst < piece; {
-			n, e := net.recv_tcp(socket, buffer[:min(len(buffer), piece - burst)])
+	// A hang guard, long past the slowest reader's response.
+	for time.tick_since(began) < 90 * time.Second {
+		owed := (int(time.tick_since(began) / interval) + 1) * piece
+		for total < owed {
+			n, e := net.recv_tcp(socket, buffer[:min(len(buffer), owed - total)])
 			if e == nil && n == 0 || e != nil && e != .Would_Block && e != .Timeout && e != .Interrupted {
 				return max(0, total - head_end), true, time.tick_since(began)
 			}
 			if e != nil {
 				break
 			}
-			burst += n
 			for b in buffer[:n] {
 				total += 1
 				window[0], window[1], window[2], window[3] = window[1], window[2], window[3], b
@@ -309,7 +311,7 @@ h1r_slow_read :: proc(port: int, path: string, piece: int, interval: time.Durati
 				return total - head_end, false, time.tick_since(began)
 			}
 		}
-		time.sleep(interval)
+		time.sleep(10 * time.Millisecond)
 	}
 	return max(0, total - head_end), false, time.tick_since(began)
 }
@@ -544,7 +546,9 @@ h1_server_rate_measures_the_response :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	r, site, ok := h1r_site(t, {write_timeout = time.Second, min_transfer_rate = 4 << 20})
 	if ok {
-		body, cut, after := h1r_slow_read(site.port, "/stream", 256 * 1024, 500 * time.Millisecond)
+		// A 64th of the rate: a loaded host that runs the server slowly still
+		// fills the socket faster than this client empties it.
+		body, cut, after := h1r_slow_read(site.port, "/stream", 32 * 1024, 500 * time.Millisecond)
 		log.infof("a slow reader: %d octets, cut %v, after %v", body, cut, after)
 		testing.expectf(t, cut && body < H1R_STREAM_BYTES, "the slow reader was cut (%d octets after %v)", body, after)
 
@@ -559,6 +563,40 @@ h1_server_rate_measures_the_response :: proc(t: ^testing.T) {
 		body, cut, after := h1r_slow_read(site.port, "/stream", 512 * 1024, 500 * time.Millisecond)
 		log.infof("a steady reader above the rate: %d octets, cut %v, after %v", body, cut, after)
 		testing.expectf(t, !cut && body == H1R_STREAM_BYTES, "the steady reader got the whole response (%d octets after %v)", body, after)
+	}
+	h1r_site_end(t, r, site)
+}
+
+// The server holds the client's response back by not running, not the client
+// by not reading (Kestrel's starvation rule, http.Rate_Account): a client that
+// reads 512 KiB a second by the clock, at a min_transfer_rate of 256 KiB a
+// second and a 2 s write_timeout, gets the whole response though the
+// server's one worker, which also polls its sockets, is held for 5 s in the
+// middle of it. The hold is charged one tick (1 s) to the stall window and
+// the rate; charged whole, 5 s, it passed both.
+@(test)
+h1_server_rate_spares_a_reader_while_the_server_is_held :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	defer free_all(context.temp_allocator)
+	r := new(async.Runtime, runtime.heap_allocator())
+	assert(async.init(r, {workers = 1, task_capacity = 24, io_capacity = 48}) == nil)
+	assert(async.start(r) == nil)
+	site := new(H1_Site, runtime.heap_allocator())
+	site.config = {write_timeout = 2 * time.Second, min_transfer_rate = 256 * 1024}
+	site.send_buffer = 32 * 1024
+	if h1_site_start(t, site, r) {
+		hog := H2O_Hog{hold = 5 * time.Second}
+		hog.task = {data = &hog, resume = h2o_hog_resume}
+		holder := thread.create_and_start_with_poly_data2(r, &hog, proc(r: ^async.Runtime, hog: ^H2O_Hog) {
+			// The response is flowing, and the sockets full, by now.
+			time.sleep(2 * time.Second)
+			assert(async.spawn(r, &hog.task) == nil)
+		})
+		body, cut, after := h1r_slow_read(site.port, "/stream", 64 * 1024, 125 * time.Millisecond)
+		thread.join(holder)
+		thread.destroy(holder)
+		log.infof("a reader at twice the rate, the server held 5 s: %d octets, cut %v, after %v", body, cut, after)
+		testing.expectf(t, !cut && body == H1R_STREAM_BYTES, "the reader got the whole response (%d octets after %v)", body, after)
 	}
 	h1r_site_end(t, r, site)
 }

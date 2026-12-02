@@ -3039,9 +3039,11 @@ h3_response_rate_resets_a_stalled_tail_whose_fin_left :: proc(t: ^testing.T) {
 	slot.released = true
 	slot.sent = true
 	slot.rate_tail = true
-	slot.rate_was_blocked = true
-	slot.rate_measured = handshake_budget_ms(RESPONSE_RATE_GRACE)
-	slot.rate_last = 1000
+	// A full grace already charged, the transport refusing at the last tick
+	// (1 s): the tick at 2 s passes it.
+	slot.rate.debt = RESPONSE_RATE_GRACE
+	slot.rate.last = 1000 * i64(time.Millisecond)
+	slot.rate.waiting = true
 	testing.expect(t, live_response_rate(s, slot, 2000), "the connection failed")
 	testing.expect(t, !s.timeout_closing && !s.dead, "one stalled tail closed the connection")
 	testing.expect(t, s.transport.bufs[0].reset && !slot.sent, "the tail was not reset")
