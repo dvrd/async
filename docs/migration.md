@@ -207,6 +207,10 @@ The QUIC bridge reused the TCP Socket's alert table, which mirrors upstream's cl
 ### A connection the kernel gave up on reads as Timeout, not as a clean close
 
 `tcp_transport`, the TCP transport under `tls.dial` and the sync `Conn`, took ETIMEDOUT from recv (`net.TCP_Recv_Error.Timeout`, the kernel giving up on retransmission to a vanished peer) for the expiry of a stale receive timeout: with no deadline the read cleared the socket's timeout, waited and read again, so the failure surfaced as `Connection_Error.Peer_Closed`; with a deadline it was reported as that deadline's timeout. Only EAGAIN (`.Would_Block`), which is how the deadline's receive timeout expires, is handled that way now; ETIMEDOUT is returned as `net.TCP_Recv_Error.Timeout` at once, which `is_timeout` recognises. **Hosts check:** nothing.
+### A Handshake-space ACK Delay adjusts the QUIC RTT sample
+
+The ACK Delay of an ACK in the Handshake packet number space was dropped, so a peer that reported the time it held the acknowledgement inflated `smoothed_rtt` and the PTO for the rest of the handshake. RFC 9002 section 5.3 excuses only the Initial space's delay; a Handshake or 1-RTT frame's is now subtracted, within the usual bounds (never below `min_rtt`, capped at the peer's `max_ack_delay` once the handshake is confirmed). **Hosts check:** nothing.
+
 ### More QUIC connection-ID retirements than tracked are CONNECTION_ID_LIMIT_ERROR
 
 A peer whose Retire Prior To jumped past the sixteen retirements this endpoint tracks (`CID_CONTROL_SLOTS`, at least twice the `active_connection_id_limit` of 4 it advertises) closed the connection with PROTOCOL_VIOLATION (0x0a). RFC 9000 section 5.1.2 names that case CONNECTION_ID_LIMIT_ERROR (0x09), which the connection now sends, with the reason `connection id limit` already used for too many active IDs. **Hosts check:** nothing, unless a log matched the code.

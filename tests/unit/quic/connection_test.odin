@@ -661,6 +661,24 @@ ack_delay_field_scales_by_the_exponent :: proc(t: ^testing.T) {
 	testing.expect(t, ack_delay_field(max(i64)) < u64(1) << 62, "a huge delay stays a varint")
 }
 
+// The ACK Delay of a Handshake-space ACK adjusts its RTT sample like a 1-RTT
+// one; only the Initial space's is ignored (RFC 9002 section 5.3).
+@(test)
+ack_sample_delay_ignores_only_the_initial_space :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.model.peer_ack_delay_exponent = 3
+	p := Parsed {
+		ack       = true,
+		ack_delay = ack_delay_field(12),
+	}
+	testing.expect_value(t, ack_sample_delay(c, .Initial, p), i64(0))
+	testing.expect_value(t, ack_sample_delay(c, .Handshake, p), i64(12))
+	testing.expect_value(t, ack_sample_delay(c, .Application, p), i64(12))
+	testing.expect_value(t, ack_sample_delay(c, .Application, {}), i64(0))
+}
+
 @(test)
 already_received_treats_packets_below_the_window_as_duplicates :: proc(t: ^testing.T) {
 	// State after receiving 100 then 40: recv_base 40, bits 0 and 60 set.

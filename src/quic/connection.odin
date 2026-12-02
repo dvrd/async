@@ -745,6 +745,20 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 	return pump(c, now, dst)
 }
 
+// The peer's ACK Delay, which comes out of the frame's one RTT sample (RFC
+// 9002 sections 5.1 and 5.3). The Initial space's is ignored: those
+// acknowledgements are not delayed and the peer may not have read our
+// ack_delay_exponent yet (section 5.3 allows it). A Handshake or 1-RTT frame's
+// delay is taken; update_rtt caps it at the peer's max_ack_delay once the
+// handshake is confirmed.
+@(private)
+ack_sample_delay :: proc(c: ^Connection, space: Space, parsed: Parsed) -> i64 {
+	if !parsed.ack || space == .Initial {
+		return 0
+	}
+	return ack_delay_ms(parsed.ack_delay, c.model.peer_ack_delay_exponent)
+}
+
 // Whether an Initial or Handshake packet may carry the frames parsed from it
 // (RFC 9000 section 12.4, Table 3). Stream, flow-control, connection-ID and
 // path frames, NEW_TOKEN, HANDSHAKE_DONE and the application close (0x1d)
@@ -1015,13 +1029,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 			migration_ack(c, parsed)
 		}
 		acknowledge_tx(c, parsed)
-		// The peer's ACK Delay comes out of the frame's one RTT sample (RFC
-		// 9002 sections 5.1 and 5.3). Initial and Handshake ACKs are not
-		// delayed, and their delay is ignored.
-		peer_delay: i64
-		if space == .Application {
-			peer_delay = ack_delay_ms(parsed.ack_delay, c.model.peer_ack_delay_exponent)
-		}
+		peer_delay := ack_sample_delay(c, space, parsed)
 		if parsed.ack_n > 0 {
 			_, ae := recovery_acknowledge_ranges(&c.model, now, space, parsed.ack_ranges[:parsed.ack_n], peer_delay, false, 0, nil)
 			if ae != .None && !(ae == .Closed && c.model.closed) {

@@ -1906,6 +1906,35 @@ peer_packets_reordered_across_a_key_update_are_read :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.client.aead_failed, u64(1))
 }
 
+// The ACK Delay of a Handshake-space ACK comes out of the RTT sample, as a
+// 1-RTT one's does; RFC 9002 section 5.3 excuses only the Initial space. It
+// used to be dropped, inflating the handshake's RTT estimate.
+@(test)
+handshake_ack_delay_adjusts_the_rtt_sample :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	half_handshake(t, p)
+	// The client's Finished goes out now; the server's ACK for it arrives
+	// 100 ms later, reporting that the server held it 40 ms.
+	sent := i64(p.link.now)
+	pn := p.client.model.spaces[1].next_send
+	_, ce := post(p, p.client, {})
+	testing.expect_value(t, ce, .None)
+	testing.expect_value(t, p.client.model.spaces[1].next_send, pn + 1)
+	testing.expect(t, p.client.model.has_first_rtt)
+	before := p.client.model.smoothed_rtt
+	min_rtt := p.client.model.min_rtt
+	plain: [32]u8
+	at, ok := quic.encode_ack(plain[:], 0, pn, pn, quic.ack_delay_field(40))
+	testing.expect(t, ok)
+	packet: [256]u8
+	n := server_handshake_packet(p, packet[:], plain[:at])
+	testing.expect_value(t, quic.ingest(p.client, sent + 100, 2, packet[:n]), .None)
+	testing.expect_value(t, p.client.model.latest_rtt, i64(100))
+	adjusted: i64 = 60 if 100 >= min_rtt + 40 else 100
+	testing.expect_value(t, p.client.model.smoothed_rtt, (7 * before + adjusted) / 8)
+}
+
 @(test)
 conn_local_migration_waits_for_client_handshake_confirmation :: proc(t: ^testing.T) {
 	p := migration_pair(t)
