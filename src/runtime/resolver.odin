@@ -771,7 +771,7 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 // One step of family i. True when it changed something (a datagram consumed,
 // a server moved past, the family or the query ended); false when it waits:
 // its socket armed, or (Empty) a socket slot that the other family holds, or
-// rx that the other family's TCP answer is being read into.
+// (over TCP) rx that the other family's TCP answer is being read into.
 dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 	l := &q._lanes[i]
 	if l._phase == .Empty {
@@ -817,12 +817,16 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 		dns_lane_end(q, i, {status = .Limit})
 		return true
 	}
-	// The families share rx: a datagram waits while the other family has part
-	// of its TCP answer there. That family's socket wakes the task.
+	// The families share rx. While the other family has part of its TCP answer
+	// there, the datagram arrives in tx, which is idle between sends (each
+	// send encodes its question first): left in the socket, it would be lost
+	// at this family's attempt deadline. One too large for tx is asked again
+	// over TCP, as one too large for rx is.
+	buffer := q._work.rx
 	if dns_rx_held(q, i) {
-		return false
+		buffer = q._work.tx
 	}
-	n, peer, error := receive_udp(l._socket, q._work.rx, wait)
+	n, peer, error := receive_udp(l._socket, buffer, wait)
 	if error == .Pending {
 		return false
 	}
@@ -841,28 +845,28 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 	if peer != q._servers[l._server] {
 		return true
 	}
-	if error == .Datagram_Truncated && n >= 2 && dns_u16(q._work.rx[:n], 0) != int(l._id) {
+	if error == .Datagram_Truncated && n >= 2 && dns_u16(buffer[:n], 0) != int(l._id) {
 		return true
 	}
-	// An answer too large for rx, or one the server truncated (TC): ask again
-	// over TCP.
+	// An answer too large for the buffer, or one the server truncated (TC):
+	// ask again over TCP.
 	if error == .Datagram_Truncated {
 		dns_lane_tcp_open(q, i)
 		return true
 	}
 	before := q._count
-	status := dns_decode(q, q._work.rx[:n], i)
+	status := dns_decode(q, buffer[:n], i)
 	if status == .Truncated {
 		dns_lane_tcp_open(q, i)
 		return true
 	}
-	dns_lane_answer(q, i, status, before, n)
+	dns_lane_answer(q, i, status, before, buffer[:n])
 
 	return true
 }
 
-// Acts on the decoded answer (rx[:n]) to family i's question.
-dns_lane_answer :: proc(q: ^DNS_Query, i: int, status: DNS_Status, before, n: int) {
+// Acts on the decoded answer p to family i's question.
+dns_lane_answer :: proc(q: ^DNS_Query, i: int, status: DNS_Status, before: int, p: []u8) {
 	l := &q._lanes[i]
 	if status != .Success {
 		// A decode that stopped part way (Limit) keeps none of its addresses.
@@ -872,7 +876,7 @@ dns_lane_answer :: proc(q: ^DNS_Query, i: int, status: DNS_Status, before, n: in
 	#partial switch status {
 	case .Ignore:
 	case .Retry:
-		dns_lane_retry(q, i, dns_retry_error(q._work.rx[:n]))
+		dns_lane_retry(q, i, dns_retry_error(p))
 	case .Follow_Alias:
 		dns_lane_close(l)
 		l._server = 0
@@ -1001,7 +1005,7 @@ dns_lane_tcp_step :: proc(q: ^DNS_Query, i: int, wait: Deadline) -> bool {
 		dns_lane_retry(q, i, {status = .Malformed})
 		return true
 	}
-	dns_lane_answer(q, i, status, before, n)
+	dns_lane_answer(q, i, status, before, q._work.rx[:n])
 
 	return true
 }

@@ -1202,8 +1202,8 @@ dns_connect_cancel_closes_every_attempt :: proc(t: ^testing.T) {
 }
 
 // AAAA's UDP answer is truncated, so AAAA asks again over TCP. A's UDP answer
-// arrives while part of AAAA's TCP answer sits in the shared rx: it waits until
-// that answer is complete, and the query keeps both families' addresses.
+// arrives while part of AAAA's TCP answer sits in the shared rx: it is read
+// into tx, and the query keeps both families' addresses.
 @(test)
 dns_truncated_family_asks_again_over_tcp_while_the_other_answers :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
@@ -1251,6 +1251,57 @@ dns_truncated_family_asks_again_over_tcp_while_the_other_answers :: proc(t: ^tes
 			if len(results) == 2 {
 				testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V4, 443})
 				testing.expect_value(t, results[1], net.Endpoint{DNS_Fake_V6, 443})
+			}
+		}
+		dns_run_end(t, s, ok)
+	}
+}
+
+// AAAA's TCP answer stalls after its first segment, which holds rx, while A's
+// UDP answer arrives. A reads it at once, so the query succeeds with A at the
+// Resolution Delay; left in its socket until AAAA's attempt deadline, the
+// answer would be past A's own deadline too, and both families would time out.
+@(test)
+dns_udp_answer_is_read_while_the_other_familys_tcp_answer_holds_rx :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+		s := new(DNS_Run)
+		defer free(s)
+		if !dns_run_begin(s, .Both_A_First, 2 * time.Second, 200 * time.Millisecond) {
+			testing.fail_now(t, "no fake nameserver")
+		}
+		listener, listening := dns_fake_tcp_listen(&s.fake)
+		defer if listening {
+			net.close(listener)
+		}
+		a, aaaa, again: DNS_Fake_Question
+		ok := listening && dns_run_questions(s, &a, &aaaa)
+		ok = ok && dns_fake_answer(&s.fake, &aaaa, 0, false, 0x8380)
+		client: net.TCP_Socket
+		accepted := false
+		if ok {
+			client, accepted = dns_fake_tcp_accept(listener, &again)
+		}
+		ok = ok && accepted
+		if ok {
+			// The connection stays open, the answer unfinished, until the
+			// query has ended.
+			defer net.close(client)
+			framed: [600]u8
+			message := dns_fake_message(&again, 0, true)
+			dns_put16(framed[:], 0, len(message))
+			copy(framed[2:], message)
+			_, first := net.send_tcp(client, framed[:9])
+			time.sleep(100 * time.Millisecond)
+			ok = first == nil && dns_fake_answer(&s.fake, &a, 0, true)
+			if ok {
+				dns_run_wait(s)
+				testing.expect_value(t, s.status, DNS_Status.Success)
+				results := dns_run_results(s)
+				testing.expect_value(t, len(results), 1)
+				if len(results) == 1 {
+					testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V4, 443})
+				}
 			}
 		}
 		dns_run_end(t, s, ok)
