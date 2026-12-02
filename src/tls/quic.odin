@@ -316,6 +316,9 @@ quic_secret_error :: proc(failure: Error) -> Error {
 		return failure
 	case Authentication_Error, x509.Error:
 		return failed(socket_authentication_error(failure))
+	case mem.Allocator_Error:
+		// The allocator's own cause (docs/errors.md), not a key schedule's.
+		return failure
 	}
 	switch failure {
 	case .Invalid_Input, .Invalid_ALPN:
@@ -991,7 +994,7 @@ engine_quic_application_secrets_mutual :: proc(
 	hello, hello_error := quic_server_hello_decode(server_hello, session != nil, retry_transcript)
 	defer crypto.zero_explicit(&hello, size_of(hello))
 	if hello_error != nil {
-		return {}, nil, .Malformed_Message
+		return {}, nil, hello_error
 	}
 	resumed := hello.psk_selected && session != nil && session.usable
 	if count < 2 || messages[0][0] != 8 || resumed && count != 2 || !resumed && count < 4 {
@@ -1103,7 +1106,7 @@ engine_quic_application_secrets_mutual :: proc(
 	}
 	flight, e := make([]u8, len(auth) + FINISHED_MESSAGE_SIZE, allocator)
 	if e != nil {
-		return {}, nil, .Key_Derivation_Failed
+		return {}, nil, e
 	}
 	copy(flight, auth)
 	client_traffic := quic_client_traffic(secret, client_hello, server_hello, retry_transcript)

@@ -7,6 +7,7 @@ import "core:crypto/hkdf"
 import "core:crypto/sha2"
 import "core:encoding/hex"
 import "core:io"
+import "core:mem"
 import "core:testing"
 import "core:time"
 
@@ -114,6 +115,8 @@ quic_secret_errors_map_to_the_package_error :: proc(t: ^testing.T) {
 		{Hello_Error.Unoffered_Group, Protocol_Error.Illegal_Parameter},
 		{Hello_Error.Key_Share_Size_Mismatch, Protocol_Error.Illegal_Parameter},
 		{Hello_Error.Unsolicited_Extension, Protocol_Error.Handshake_Failure},
+		// The allocator's cause stays its own.
+		{mem.Allocator_Error.Out_Of_Memory, mem.Allocator_Error.Out_Of_Memory},
 		{Handshake_Error.Verification_Failed, Protocol_Error.Decrypt_Error},
 		{Handshake_Error.Key_Derivation_Failed, Protocol_Error.Internal_Error},
 		{Handshake_Error.Invalid_Secret_Length, Protocol_Error.Internal_Error},
@@ -218,6 +221,46 @@ quic_keys_clear_erases_and_takes_nil :: proc(t: ^testing.T) {
 }
 
 // A failed QUIC handshake is reported as CRYPTO_ERROR, 0x0100 plus the TLS
+// The variant for client authentication reports a ServerHello it refuses by
+// its cause, as quic_handshake_secrets does, so the CRYPTO_ERROR names the
+// alert of that cause rather than decode_error for every one.
+@(test)
+quic_application_secrets_mutual_keeps_the_server_hello_cause :: proc(t: ^testing.T) {
+	params := []u8{1, 2, 3}
+	hello_storage: [1024]u8
+	hello := quic_retry_test_first(hello_storage[:])
+	// quic_transport_parameters, as the HTTP/3 client appends them.
+	layout, valid := client_hello_layout_decode(hello)
+	assert(valid)
+	at := len(hello)
+	resumption_put_u16(hello_storage[:], &at, QUIC_EXTENSION_PARAMETERS)
+	resumption_put_u16(hello_storage[:], &at, u16(len(params)))
+	at += copy(hello_storage[at:], params)
+	retry_put_u24(hello_storage[:], 1, at - 4)
+	retry_put_u16(hello_storage[:], layout.extensions_length_offset, u16(layout.extensions_size + 4 + len(params)))
+	hello = hello_storage[:at]
+	testing.expect_value(t, quic_client_hello_policy(hello, params), nil)
+
+	secret: [32]u8
+	for i in 0 ..< 32 {secret[i] = u8(i + 1)}
+	flight := []u8{8, 0, 0, 2, 0, 0, 20, 0, 0, 1, 0}
+	Row :: struct {
+		server_hello: []u8,
+		cause:        Error,
+	}
+	rows := [?]Row {
+		{{2, 0, 0, 1, 0}, Handshake_Error.Truncated},
+		{{2, 0, 0, 9, 0}, Handshake_Error.Length_Mismatch},
+		{{8, 0, 0, 1, 0}, Hello_Error.Not_A_Server_Hello},
+	}
+	for row in rows {
+		keys, client_flight, e := engine_quic_application_secrets_mutual(secret, hello, row.server_hello, flight, "example.com", nil, time.now(), params, params, nil, context.allocator)
+		defer quic_application_keys_clear(&keys)
+		testing.expectf(t, e == row.cause, "% x: %v", row.server_hello, e)
+		testing.expect(t, client_flight == nil)
+	}
+}
+
 // alert (RFC 9001 section 4.8), whichever layer of the package reported it.
 @(test)
 quic_crypto_error_is_0x100_plus_the_alert :: proc(t: ^testing.T) {
