@@ -143,10 +143,12 @@ H2_Server_Config :: struct {
 	// all arrive within it, or the connection is closed (.Deadline_Exceeded), requests
 	// open or not. Zero is H2_DEFAULT_SETTINGS_TIMEOUT.
 	settings_timeout:        time.Duration,
-	// Reset a request whose body has not moved for this long while its
-	// handler has not answered. Zero is H2_DEFAULT_BODY_TIMEOUT. The
+	// Answer 408 to a request whose body has not moved for this long while
+	// its handler has not answered (then reset it with NO_ERROR, as the body
+	// is still open; the handler reads .Deadline_Exceeded). Zero is
+	// H2_DEFAULT_BODY_TIMEOUT. The
 	// handler's reads move it, and DATA does while the request holds nothing
-	// unread before it: a request the handler leaves unread is reset this
+	// unread before it: a request the handler leaves unread is answered this
 	// long after its last read, whatever trickles into it. A client's
 	// trickle into a request that is read is body_min_rate's.
 	body_timeout:            time.Duration,
@@ -2547,10 +2549,11 @@ H2_Server_Stream :: struct {
 	// The body passed max_request_body_bytes: reads return .Capacity, more
 	// DATA is released unread, and the server answers 413 itself unless a
 	// head was already sent. unhandled: it was declared too large, so the
-	// handler never sees the request. head_oversized: its head passed the
-	// header list limits, and the answer is 431 instead.
+	// handler never sees the request. answer: the status of the server's own
+	// answer then, 413 when zero; 431 for a head past the header list
+	// limits, 408 for a body that stalled past body_timeout.
 	oversized, unhandled:     bool,
-	head_oversized:           bool,
+	answer:                   int,
 }
 
 // Resolves a configuration: defaults, validity and the limits.
@@ -2873,7 +2876,7 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 		// The head passed limits.header_list_bytes or limits.header_fields
 		// and was dropped (RFC 9113 section 10.5.1): answered 431 by
 		// h2_server_output, as Go does; the handler never sees it.
-		st.unhandled, st.head_oversized = true, true
+		st.unhandled, st.answer = true, 431
 		h2_server_oversized(s, st)
 	} else if st.request.content_length > s._config.max_request_body_bytes && st.request.protocol == "" {
 		// Answered 413 by h2_server_output; the handler never sees it.
@@ -3409,6 +3412,23 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 			continue
 		}
 		h2_server_output_moved(s, st)
+		if st.deadline != {} &&
+		   deadline_expired(d.runtime, st.deadline) &&
+		   !st.input.end &&
+		   st.exchange == nil &&
+		   !st.head_sent &&
+		   !st.oversized {
+			// body_timeout: the body stalled and nothing was answered yet.
+			// RFC 9110 section 15.5.9: 408, as Envoy and Cowboy answer, with
+			// END_STREAM and then a reset with NO_ERROR while the client
+			// still sends (h2_server_output); the handler reads
+			// .Deadline_Exceeded.
+			st.answer = 408
+			h2_server_oversized(s, st)
+			st.reason = .Deadline_Exceeded
+			st.deadline = h2_server_stream_deadline(s, st)
+			progress = true
+		}
 		if st.deadline != {} && deadline_expired(d.runtime, st.deadline) || !h2_server_body_rate(s, st) {
 			_ = http2.connection_reset(&d.engine, st.handle, .Cancel)
 			st.reason = .Deadline_Exceeded
@@ -3493,7 +3513,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		// 413 (431 for a head past the limits) with END_STREAM in place of
 		// the handler's answer; the branch above then resets with NO_ERROR
 		// while the client still sends.
-		status := 431 if st.head_oversized else 413
+		status := st.answer if st.answer != 0 else 413
 		fields, built := h2_response_fields(d.fields, d.names, status, nil, 0, true, st.request.method, true)
 		sent: http2.Error = .Invalid_State
 		if built {
@@ -3958,8 +3978,9 @@ h2_server_publish_stats :: proc(s: ^H2_Server) {
 
 // The request's body passed max_request_body_bytes (docs/configs.md 6.1):
 // its reads return .Capacity and the DATA already queued is dropped. Before a
-// response head left, h2_server_output answers 413 and resets with NO_ERROR;
-// after, the stream is reset with CANCEL now.
+// response head left, h2_server_output answers 413 (st.answer when set: 431,
+// 408) and resets with NO_ERROR; after, the stream is reset with CANCEL now.
+// The caller sets st.reason after it when the cause is not .Capacity.
 @(private)
 h2_server_oversized :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	d := &s._driver

@@ -2581,10 +2581,13 @@ h2_server_settings_timeout_ends_the_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.failures[0], async.H2_Error_Code.Settings_Timeout)
 }
 
-// A request whose body stalls past body_timeout is reset; another request on
-// the same connection is answered.
+// A request whose body stalls past body_timeout before anything was
+// answered gets 408 (RFC 9110 section 15.5.9, as Envoy and Cowboy answer)
+// with END_STREAM, then RST_STREAM(NO_ERROR) since its body is still open
+// (RFC 9113 section 8.1); another request on the same connection is
+// answered.
 @(test)
-h2_server_body_timeout_resets_one_stream :: proc(t: ^testing.T) {
+h2_server_body_timeout_answers_408 :: proc(t: ^testing.T) {
 	r: async.Runtime
 	h2e_runtime(&r)
 	app: H2E_App
@@ -2600,10 +2603,15 @@ h2_server_body_timeout_resets_one_stream :: proc(t: ^testing.T) {
 			return st.reset || st.ended
 		}
 		testing.expect(t, h2e_client_until(&cl, stalled, reset), "the stalled stream ended")
-		testing.expect(t, stalled.reset, "it was reset")
-		testing.expect_value(t, stalled.reset_code, http2.Error_Code.Cancel)
+		testing.expect_value(t, stalled.status, 408)
+		testing.expect(t, stalled.ended, "the 408 ended the response")
 		elapsed := time.tick_since(start)
-		testing.expectf(t, elapsed >= 250 * time.Millisecond, "reset after %v", elapsed)
+		testing.expectf(t, elapsed >= 250 * time.Millisecond, "answered after %v", elapsed)
+		reset_after :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+			return st.reset
+		}
+		testing.expect(t, h2e_client_until(&cl, stalled, reset_after), "the open request was reset after the answer")
+		testing.expect_value(t, stalled.reset_code, http2.Error_Code.No_Error)
 	}
 	hello := h2e_client_open(&cl, "GET", "/hello", true)
 	testing.expect(t, hello != nil && h2e_client_until(&cl, hello, h2e_ended), "a later request completes")
@@ -2961,8 +2969,9 @@ h2_server_sends_100_continue_at_the_first_body_read :: proc(t: ^testing.T) {
 
 // The 100 (Continue) is no response: body_timeout stays armed after it
 // (RFC 9110 section 15.2, an interim response), so a client that asked for
-// it and then never sends its body is reset with CANCEL once body_timeout
-// passes, and the connection serves the next request.
+// it and then never sends its body is answered 408 once body_timeout passes
+// (then reset with NO_ERROR, its body still open), and the connection serves
+// the next request.
 @(test)
 h2_server_body_timeout_holds_after_a_100_continue :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2980,10 +2989,9 @@ h2_server_body_timeout_holds_after_a_100_continue :: proc(t: ^testing.T) {
 		testing.expect(t, h2e_client_until(&cl, stalled, h2e_interim, 10 * time.Second), "a head came")
 		testing.expect_value(t, stalled.interim, 100)
 		testing.expect(t, h2e_client_until(&cl, stalled, h2e_ended, 10 * time.Second), "the stalled stream ended")
-		testing.expect(t, stalled.reset && stalled.reset_code == .Cancel, "it was not reset with CANCEL")
-		testing.expect_value(t, stalled.status, 0)
+		testing.expect_value(t, stalled.status, 408)
 		elapsed := time.tick_since(start)
-		testing.expectf(t, elapsed >= 250 * time.Millisecond && elapsed < 5 * time.Second, "reset after %v", elapsed)
+		testing.expectf(t, elapsed >= 250 * time.Millisecond && elapsed < 5 * time.Second, "answered after %v", elapsed)
 	}
 	hello := h2e_client_open(&cl, "GET", "/hello", true)
 	testing.expect(t, hello != nil && h2e_client_until(&cl, hello, h2e_ended), "a later request completes")
