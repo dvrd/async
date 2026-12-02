@@ -157,6 +157,10 @@ A step attached to an HTTP/3 tunnel before the server answered the CONNECT (`ws_
 
 `error_from_tls` had no case for a `tls.Error` that carries a whole `net.Network_Error` (a socket closed or shut down under the engine), so such a cause came out as `net.Connection_Error.Protocol_Failed`, which docs/errors.md reserves for the peer breaking the protocol. It is now unpacked through `error_from_net` to core:net's own value (row 20), so `is_network_error` and a consumer that tells a dropped network from a misbehaving peer see the right one. **Hosts check:** nothing, unless a log matched `Protocol_Failed` for a socket failure under TLS.
 
+### client_shutdown refuses a deadline of another runtime
+
+`client_shutdown` stored any `Deadline` and compared it later as a plain time, so one kept across a runtime restart (another epoch) drained for an arbitrary time or none. It now returns `General_Error.Invalid_Config` for a deadline of another runtime's epoch and shuts nothing down, as `client_exchange_begin` refuses one. `server_shutdown`, `h1_server_shutdown` and `h2_server_shutdown` return nothing and are unchanged. **Hosts check:** a host that passes a stored Deadline to `client_shutdown` after a runtime restart now gets `.Invalid_Config`; pass a fresh one.
+
 ### A TLS listener answers a plaintext HTTP request with a 400
 
 A client that sent plaintext HTTP to a TLS port (an `http://` URL on 443, say) got an unexpected_message alert and a close, which it shows as a garbled response or a reset. When the first bytes where the ClientHello was due are an HTTP request line (a method and a space, or a long method's first five letters), `Server_Async_Conn`, and so `accept_tls` and the unified `Server`, now writes `HTTP/1.0 400 Bad Request` with the body `Client sent an HTTP request to an HTTPS server.` in place of the alert, and closes, as Go's net/http does. The handshake still fails: the cause is new `tls.Record_Error.Plaintext_HTTP`, which `server_async_failure` reports as `Protocol_Error.Unexpected_Message`, as before. Other bytes that are not TLS still get the alert. **Hosts check:** nothing, unless a log or a test matched the alert for this case.

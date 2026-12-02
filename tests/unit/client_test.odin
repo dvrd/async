@@ -713,3 +713,21 @@ client_h3_retry_to_tcp_refreshes_a_head_bound_deadline :: proc(t: ^testing.T) {
 	left := time.Duration(x._tcp_deadline.at - deadline_after(&r, 0).at)
 	testing.expectf(t, left > CLIENT_DEFAULT_TIMEOUT - time.Second, "TCP gets head_timeout from the retry: %v", left)
 }
+
+// client_shutdown refuses a Deadline of another runtime's epoch with
+// .Invalid_Config, as client_exchange_begin does, instead of draining for
+// whatever its clock value means here; nothing is shut down.
+@(test)
+client_shutdown_refuses_a_deadline_of_another_runtime :: proc(t: ^testing.T) {
+	_, error, closing := run_on_task(t, proc(p: ^Wait_Probe) {
+		c := new(Client)
+		defer free(c)
+		c._self = c
+		c._task = &p.task
+		c._runtime = &p.r
+		p.error = client_shutdown(c, {at = 1, epoch = p.r.epoch + 1})
+		p.flag = c._closing
+	})
+	testing.expect_value(t, error, General_Error.Invalid_Config)
+	testing.expect(t, !closing, "an invalid deadline shut the client down")
+}

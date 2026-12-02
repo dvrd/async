@@ -564,13 +564,17 @@ client_cancel_combine :: proc(a, b: Resume_Result) -> Resume_Result {
 // .Handle_Closed), idle connections close, the HTTP/2 connection sends GOAWAY, and
 // what is still open at deadline (zero: none) is cancelled. client_resume
 // returns .Done once every exchange was destroyed and every connection
-// closed.
+// closed. A deadline of another runtime is .Invalid_Config, as
+// client_exchange_begin refuses one, and shuts nothing down.
 client_shutdown :: proc(c: ^Client, deadline: Deadline) -> Error {
 	if !client_valid(c) {
 		return .Not_Initialized
 	}
 	if !is_current_task(c._task) {
 		return .Wrong_Task
+	}
+	if !deadline_valid(c._runtime, deadline) {
+		return General_Error.Invalid_Config
 	}
 	client_enter(c)
 	if c._closing {
