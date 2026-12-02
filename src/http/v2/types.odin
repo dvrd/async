@@ -482,9 +482,12 @@ Stream_End_Event :: struct {
 	stream:         Stream_Handle,
 	wire_stream_id: u32,
 }
-// A stream the application was shown (Headers_Event, Promise_Event or its
-// own connection_open) was reset, by either side. A stream refused
-// before the application saw it gets its RST_STREAM and no event.
+// A tracked stream was reset, by either side. The application may not have
+// seen the stream: a request refused at admission or malformed in its first
+// field block is reset before any Headers_Event, and still gets this event
+// so that the host reaps its slot, so a host must tolerate a handle it does
+// not know. A stream refused without a slot gets its RST_STREAM and no
+// event.
 Reset_Event :: struct {
 	stream:         Stream_Handle,
 	wire_stream_id: u32,
