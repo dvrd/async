@@ -2543,6 +2543,9 @@ H2_Server_Stream :: struct {
 	tunnel:                   ^H2_Tunnel_State,
 	// When the stream is reset for not moving: its body, then its response.
 	deadline:                 Deadline,
+	// The deadline h2_server_outputs put 1 ms past one that expired: when it
+	// expires, the stream's timeout ends it.
+	deadline_checked:         Deadline,
 	// h2_response_deadline: the handler's deadline replaces the response's
 	// timeouts (zero: none), and nothing the stream does moves it.
 	deadline_set:             bool,
@@ -3471,6 +3474,17 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 			continue
 		}
 		h2_server_output_moved(s, st)
+		if st.deadline != {} && st.deadline != st.deadline_checked && deadline_expired(d.runtime, st.deadline) {
+			// Input before timers, as nginx orders them: a deadline that
+			// passed while the task was not running, when the client's
+			// credit or body may already have come, is checked once more
+			// 1 ms on, after this resume read that input and wrote what the
+			// credit let out (h2_driver_write), which restarts the timer.
+			// Once only: a stream that did not move by then is reset, so
+			// input of the connection's other frames does not keep it.
+			st.deadline = deadline_after(d.runtime, time.Millisecond)
+			st.deadline_checked = st.deadline
+		}
 		if st.deadline != {} &&
 		   deadline_expired(d.runtime, st.deadline) &&
 		   !st.input.end &&

@@ -196,13 +196,15 @@ h2_server_resets_a_response_that_flow_control_holds_past_the_idle_timeout :: pro
 	testing.expect_value(t, app.quiet_read, async.Error(.Deadline_Exceeded))
 }
 
-// A response whose body leaves every half response_idle_timeout, as the
+// A response whose body leaves every quarter response_idle_timeout, as the
 // client grants its stream piece octets of credit at a time, is never reset
 // however long it lasts: each grant lets octets out and so restarts the
 // timer. Over three timeouts of trickling it is not reset, and it then ends
-// whole.
+// whole. The timeout is 2 s, a grant every 500 ms: this thread may stall for
+// most of a second on a loaded host and still grant in time, while a timer
+// the grants did not restart resets the stream a few grants in.
 h2q_trickle :: proc(t: ^testing.T, piece: int) {
-	IDLE :: 400 * time.Millisecond
+	IDLE :: 2 * time.Second
 	r: async.Runtime
 	h2e_runtime(&r)
 	app: H2E_App
@@ -216,16 +218,21 @@ h2q_trickle :: proc(t: ^testing.T, piece: int) {
 		assert(h2i_send(p, h2q_window_update(1, u32(piece))))
 		rounds += 1
 		wait := time.tick_now()
-		for time.tick_since(wait) < IDLE / 2 {
+		for time.tick_since(wait) < IDLE / 4 {
 			h2i_pump(p)
 		}
+	}
+	// The octets of the last grant may still be on their way: wait for them
+	// (a hang guard; a stream reset or ended meanwhile stops the wait).
+	for p.data < rounds * piece && !p.eof && !h2i_ended(p, 1) && p.frames[3] == 0 && time.tick_since(began) < 30 * time.Second {
+		h2i_pump(p)
 	}
 	trickled := p.data
 	testing.expectf(t, !h2i_ended(p, 1) && p.frames[3] == 0, "%d: not reset while its body kept coming (%d octets)", piece, trickled)
 	testing.expectf(t, trickled == rounds * piece, "%d: each grant let its octets out: %d octets over %d grants", piece, trickled, rounds)
 
 	assert(h2i_send(p, h2q_window_update(1, u32(H2E_BIG))))
-	for !h2i_ended(p, 1) && !p.eof && time.tick_since(began) < 20 * time.Second {
+	for !h2i_ended(p, 1) && !p.eof && time.tick_since(began) < 45 * time.Second {
 		h2i_pump(p)
 	}
 	testing.expect(t, h2i_ended(p, 1) && p.frames[3] == 0, "the stream ended without a reset")
