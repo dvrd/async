@@ -2234,6 +2234,69 @@ h2_server_hands_request_trailers_to_the_handler :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.trailers_in[1], http.Header{"x-checksum", "abc"})
 }
 
+// A request's trailer section past the header limits (here 16 fields) is
+// held to the head's bound, as HTTP/1.1 and HTTP/3 hold it: while no
+// response head left, the server answers 431 in place of the handler's
+// answer, whose body reads fail with .Capacity; once the head left (/duplex
+// answers at once) the stream is reset with ENHANCE_YOUR_CALM. The
+// compression context is kept, so the connection serves the next request.
+@(test)
+h2_server_answers_431_to_oversized_request_trailers :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	limits := async.H2_SERVER_DEFAULT_LIMITS
+	limits.header_fields = 16
+	h2e_app_start(&app, &r, {limits = limits})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	trailers := make([dynamic]hpack.Field, context.temp_allocator)
+	for i in 0 ..< 20 {
+		append(&trailers, hpack.Field{fmt.tprintf("x-trailer-%d", i), "v", false})
+	}
+	send_trailers :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream, trailers: []hpack.Field) -> bool {
+		for _ in 0 ..< 1000 {
+			error := http2.connection_send_trailers(&cl.c, st.handle, trailers)
+			if error == http2.HTTP2_Error.Limit_Exceeded {
+				h2e_client_pump(cl)
+				continue
+			}
+			return error == nil
+		}
+		return false
+	}
+
+	before := h2e_client_open(&cl, "POST", "/trailers-in", false)
+	if testing.expect(t, before != nil, "/trailers-in opened") {
+		testing.expect(t, h2e_client_send(&cl, before, "body", false), "the body went out")
+		testing.expect(t, send_trailers(&cl, before, trailers[:]), "the trailers went out")
+		testing.expect(t, h2e_client_until(&cl, before, h2e_ended), "/trailers-in answered")
+		testing.expect_value(t, before.status, 431)
+		testing.expect(t, !before.reset, "answered, not reset")
+	}
+	after := h2e_client_open(&cl, "POST", "/duplex", false)
+	if testing.expect(t, after != nil, "/duplex opened") {
+		testing.expect(t, h2e_client_until(&cl, after, h2e_headed), "/duplex answered its head")
+		testing.expect_value(t, after.status, 200)
+		testing.expect(t, send_trailers(&cl, after, trailers[:]), "the trailers went out")
+		testing.expect(t, h2e_client_until(&cl, after, h2e_ended), "/duplex ended")
+		testing.expect(t, after.reset && after.reset_code == .Enhance_Your_Calm, "trailers after the head did not reset the stream")
+	}
+	next := h2e_client_open(&cl, "GET", "/hello", true)
+	if testing.expect(t, next != nil, "/hello opened") {
+		testing.expect(t, h2e_client_until(&cl, next, h2e_ended), "/hello answered")
+		testing.expect_value(t, next.status, 200)
+	}
+	testing.expect(t, !cl.goaway, "the connection was closed")
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	testing.expect_value(t, app.body_error, async.Error(.Capacity))
+	testing.expect_value(t, app.trailers_in_n, 0)
+}
+
 // The peer's end while a handler waits on its request: a TCP close ends
 // every open request closed and reset, a read then fails, and the
 // connection retires; DATA past the declared content-length is a stream

@@ -469,7 +469,10 @@ Headers_Event :: struct {
 	end_stream:     bool,
 	// Server only: a request head larger than the header list limits,
 	// decoded and dropped. summary is empty; the stream is open, and the
-	// server answers 431 (RFC 9113 section 10.5.1).
+	// server answers 431 (RFC 9113 section 10.5.1). With kind Trailers, the
+	// request's trailer section, dropped the same way: the stream is
+	// half-closed (remote), and the server answers 431 while it can, or
+	// resets the stream.
 	oversized:      bool,
 }
 // DATA of a stream arrived: octets more of its body (padding excluded) wait

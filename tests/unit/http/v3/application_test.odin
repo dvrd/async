@@ -2451,11 +2451,13 @@ h3_request_authority_comes_from_host_without_authority :: proc(t: ^testing.T) {
 	}
 }
 
-// A request whose trailer section is malformed (RFC 9114 section 4.1.2) or
-// over the configured head bounds (here 32 fields and 4096 octets) fails its
-// own stream with H3_MESSAGE_ERROR: it is never dispatched, and the
-// connection lives on. A valid trailer reaches the request; with the default
-// bounds (128 fields, 16 KiB) the larger sections are valid too.
+// A request whose trailer section is malformed (RFC 9114 section 4.1.2)
+// fails its own stream with H3_MESSAGE_ERROR; one over the configured head
+// bounds (here 32 fields and 4096 octets) is answered 431, as an oversized
+// head is and as HTTP/1.1 and HTTP/2 answer it. Either way it is never
+// dispatched, and the connection lives on. A valid trailer reaches the
+// request; with the default bounds (128 fields, 16 KiB) the larger sections
+// are valid too.
 @(test)
 h3_request_with_a_bad_trailer_section_fails_its_stream :: proc(t: ^testing.T) {
 	many: [33]Field
@@ -2531,6 +2533,7 @@ h3_request_with_a_bad_trailer_section_fails_its_stream :: proc(t: ^testing.T) {
 		testing.expectf(t, !s.dead, "%s: closed for %q", sample.label, s.reason)
 		testing.expectf(t, slot.dispatched == sample.valid, "%s: dispatched %v", sample.label, slot.dispatched)
 		testing.expectf(t, slot.discard == !sample.valid, "%s: discarded %v", sample.label, slot.discard)
+		testing.expectf(t, slot.refused == (431 if sample.bounded else 0), "%s: refused %d", sample.label, slot.refused)
 
 		if sample.valid && len(sample.trailers) == 1 {
 			testing.expect_value(t, len(slot.request.trailers), 1)

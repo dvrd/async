@@ -2781,7 +2781,9 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 				h2_driver_remember(d, value.stream)
 			}
 		case .Trailers:
-			if st := h2_server_find(s, value.stream); st != nil && !st.request.closed && st.request.trailers == nil {
+			if st := h2_server_find(s, value.stream); st != nil && !st.request.closed && value.oversized {
+				h2_server_trailers_oversized(s, st)
+			} else if st != nil && !st.request.closed && st.request.trailers == nil {
 				rejected := budget_rejections(st.request.allocator)
 				if !h2_server_trailers(st, value.summary.fields) {
 					_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
@@ -4027,6 +4029,30 @@ h2_server_publish_stats :: proc(s: ^H2_Server) {
 		}
 	}
 	intrinsics.atomic_store_explicit(&s._stats.streams_open, open, .Relaxed)
+}
+
+// The request's trailer section passed limits.header_list_bytes or
+// limits.header_fields and the engine dropped it (the stream is half-closed):
+// the same bound as the request head, so the same answer while it can be
+// given, 431 in place of the handler's response, as HTTP/1.1 and HTTP/3
+// answer. Once the response head left, the stream is reset with
+// ENHANCE_YOUR_CALM, the code the engine uses for a section past its limits.
+// The handler's reads fail with .Capacity either way.
+@(private)
+h2_server_trailers_oversized :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	d := &s._driver
+	st.input.end = true
+	if st.head_sent {
+		h2_input_discard(d, &st.input)
+		st.oversized = true
+		_ = http2.connection_reset(&d.engine, st.handle, .Enhance_Your_Calm)
+		st.reset_sent = true
+		st.reason = .Capacity
+		h2_server_close(s, st, true)
+		return
+	}
+	st.answer = 431
+	h2_server_oversized(s, st)
 }
 
 // The request's body passed max_request_body_bytes (docs/configs.md 6.1):

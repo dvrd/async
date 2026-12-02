@@ -1136,9 +1136,13 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 // with oversized set and no fields instead of a reset: the stream opens as
 // any request's does, so the server can answer 431 (RFC 9113 section
 // 10.5.1, RFC 6585 section 5). Its body, if any, has no declared length.
-// Trailers, responses and promises keep the reset with ENHANCE_YOUR_CALM;
-// so does a stream the peer may not open (the failure stays). The
-// unproductive budget was already spent (continuation_fragment).
+// A request's trailer section dropped the same way, ending the stream as
+// trailers must, becomes an oversized Headers_Event of kind Trailers with
+// no fields: the stream is half-closed and the server answers 431 when its
+// response head has not left, or resets the stream itself. Responses,
+// promises and trailers without END_STREAM keep the reset with
+// ENHANCE_YOUR_CALM; so does a stream the peer may not open (the failure
+// stays). The unproductive budget was already spent (continuation_fragment).
 @(private)
 continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
 	block := &s._inbound._block
@@ -1150,7 +1154,8 @@ continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
 		return {}
 	}
 	message := runtime._receive_message
-	if message.kind != .Request || message.phase != .Initial {
+	trailers := message.kind == .Request && message.phase == .Content && block._input.end_stream
+	if message.kind != .Request || message.phase != .Initial && !trailers {
 		return {}
 	}
 	info, valid := stream_map_get(&s._streams, block._input.stream)
@@ -1164,6 +1169,18 @@ continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
 		info.close_reason,
 		info.grace,
 	); transition != nil {
+		return {}
+	}
+	if trailers {
+		_, transition, _ := stream_map_step(&s._streams, block._input.stream, .Receive_Headers, true)
+		assert(transition == nil)
+		message.phase = .Ended
+		runtime._receive_message = message
+		fields, _ := headers_owner_fields(&block._owner)
+		block._summary = {fields = fields}
+		block._kind = .Trailers
+		block._message_committed = true
+		block._failure = nil
 		return {}
 	}
 	outgoing := runtime._send_message

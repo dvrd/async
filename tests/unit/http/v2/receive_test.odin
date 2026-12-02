@@ -2410,10 +2410,12 @@ h2_oversized_request_section_is_delivered_for_a_431_and_keeps_hpack :: proc(t: ^
 }
 
 // Request trailers go through the same limits as the head (RFC 9113 section
-// 10.5.1): an oversized trailer section resets its stream, and the HPACK
-// table stays in step with what the peer's encoder put into it.
+// 10.5.1): an oversized trailer section is delivered as an oversized
+// Trailers event with no fields, the stream half-closed and not reset, so
+// the server can answer 431 as it does for a head; the HPACK table stays in
+// step with what the peer's encoder put into it.
 @(test)
-h2_oversized_request_trailers_reset_their_stream_and_keep_hpack :: proc(t: ^testing.T) {
+h2_oversized_request_trailers_are_delivered_for_a_431_and_keep_hpack :: proc(t: ^testing.T) {
 	heap := rt.heap_allocator()
 	c: Connection
 	capture: Test_Receive_Capture
@@ -2444,15 +2446,22 @@ h2_oversized_request_trailers_reset_their_stream_and_keep_hpack :: proc(t: ^test
 	oversized_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block[:])
 	result := test_receive_drive(t, &c, &capture, wire[:], 64)
 	testing.expect_value(t, result.error, nil)
-	count, id, code, goaways := oversized_rst(&capture, .Server)
-	testing.expect_value(t, count, 1)
-	testing.expect_value(t, id, 1)
-	testing.expect_value(t, Error_Code(code), Error_Code.Enhance_Your_Calm)
+	count, _, _, goaways := oversized_rst(&capture, .Server)
+	testing.expect_value(t, count, 0)
 	testing.expect_value(t, goaways, 0)
-	testing.expect_value(t, capture.headers, 1)
+	testing.expect_value(t, capture.headers, 2)
+	testing.expect_value(t, capture.oversized_heads, 1)
+	testing.expect_value(t, capture.field_count, 0)
+	testing.expect_value(t, capture.header_ends, 1)
 	testing.expect_value(t, capture.terminals, 0)
 
-	// Too many trailer fields are refused the same way.
+	// The stream is half-closed and open for the answer: 431 with
+	// END_STREAM goes out.
+	answer := [1]hpack.Field{{":status", "431", false}}
+	testing.expect_value(t, capture.header_stream.stream_id, 1)
+	testing.expect_value(t, connection_send_headers(&c, capture.header_stream, answer[:], true), nil)
+
+	// Too many trailer fields are delivered the same way.
 	clear(&wire)
 	clear(&block)
 	append(&block, 0x83, 0x87, 0x84, 0x01, 11)
@@ -2466,9 +2475,11 @@ h2_oversized_request_trailers_reset_their_stream_and_keep_hpack :: proc(t: ^test
 	capture = {}
 	result = test_receive_drive(t, &c, &capture, wire[:], 64)
 	testing.expect_value(t, result.error, nil)
-	count, id, code, goaways = oversized_rst(&capture, .Server)
-	testing.expect(t, count == 1 && id == 3 && Error_Code(code) == .Enhance_Your_Calm && goaways == 0)
-	testing.expect_value(t, capture.headers, 1)
+	count, _, _, goaways = oversized_rst(&capture, .Server)
+	testing.expect(t, count == 0 && goaways == 0)
+	testing.expect_value(t, capture.headers, 2)
+	testing.expect_value(t, capture.oversized_heads, 1)
+	testing.expect_value(t, capture.header_ends, 1)
 
 	// The next request names both entries the dropped trailers added: 62 is
 	// x-after, 63 is x-keep.

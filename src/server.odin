@@ -192,7 +192,12 @@ Server_Response :: struct {
 // closes the connection, HTTP/2 and HTTP/3 reset the stream. The exception is
 // an answer the server owns (response_bytes, a websocket refusal): after it,
 // .Done ends the handler's part, the answer goes on, and the handler is not
-// called again.
+// called again. A request whose head, or trailer section, is past the
+// protocol's head bounds is answered 431 by the server on every protocol;
+// for trailers that arrive once the response head left, HTTP/2 and HTTP/3
+// reset the stream and HTTP/1.1 closes the connection after the response.
+// A handler that was already reading the body sees its reads fail with
+// .Capacity.
 Handler :: #type proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result
 
 // One server. Never copy or move it after server_begin.

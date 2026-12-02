@@ -799,18 +799,17 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 
 			// More fields or octets than this endpoint stores, or than its QPACK
 			// decoder admits. The decoder measures before it writes, so nothing
-			// of the section was applied and the connection is intact.
-			if kind == .Request &&
-			   (header_error == .Destination_Undersized || header_error == .Limit_Exceeded) {
+			// of the section was applied and the connection is intact. A
+			// request head or its trailers (held to the head's bounds) is
+			// answered 431, as HTTP/1.1 and HTTP/2 answer both; a request
+			// already handed to its handler fails its stream instead
+			// (live_refuse_request).
+			if header_error == .Destination_Undersized || header_error == .Limit_Exceeded {
 				return live_refuse_request(s, slot, 431)
 			}
 
-			// Trailers over those bounds fail their stream the same way: a
-			// local limit is not a compression error of the connection.
 			if header_error != nil {
-				if header_error_scope == .Stream ||
-				   header_error == .Destination_Undersized ||
-				   header_error == .Limit_Exceeded {
+				if header_error_scope == .Stream {
 					return live_message_error(s, slot)
 				}
 

@@ -85,7 +85,9 @@ with its own unit:
 | HTTP/2 | `H2_SERVER_DEFAULT_LIMITS.header_list_bytes` (16 KiB), `header_fields` (128) | the decoded field list, 32 octets added per field (RFC 9113 section 6.5.2) | `http2.limits.header_list_bytes`, `http2.limits.header_fields` |
 | HTTP/3 | `H3_DEFAULT_REQUEST_FIELD_BYTES` (16 KiB), `H3_DEFAULT_REQUEST_FIELDS` (128) | names and values only; SETTINGS_MAX_FIELD_SECTION_SIZE advertises bytes + 32 x fields | `http3.max_request_field_bytes`, `http3.max_request_fields` |
 
-All three answer 431 past their ceiling. The units still differ at the edge:
+All three answer 431 past their ceiling, and to a request trailer section
+past the same bounds (HTTP/2 and HTTP/3 reset the stream instead once the
+response head left). The units still differ at the edge:
 a head of 12 KiB (large cookies) is served on all three, while 15 KiB of
 names and values in 128 fields is served over HTTP/3 and 431 over HTTP/2
 (15 KiB + 4 KiB > 16 KiB). A host that wants one ceiling sets the three

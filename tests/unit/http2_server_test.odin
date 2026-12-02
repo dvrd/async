@@ -1532,6 +1532,43 @@ h2_server_open_answers_a_plain_connect_501 :: proc(t: ^testing.T) {
 	}
 }
 
+// Request trailers past the header limits, dropped by the engine, are
+// answered as an oversized head is while no response head left: 431 in
+// place of the handler's answer, its reads failing with .Capacity.
+@(test)
+h2_server_answers_oversized_trailers_431_before_the_head :: proc(t: ^testing.T) {
+	heap := runtime.heap_allocator()
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	s := new(H2_Server, heap)
+	defer free(s, heap)
+	s._self = s
+	s._driver.runtime = &r
+	s._driver.allocator = heap
+	s._config.allocator = heap
+	s._config.body_timeout, s._config.response_timeout = time.Hour, time.Hour
+	s._config.max_request_body_bytes = 1 << 20
+	slots := [1]^H2_Server_Stream{}
+	s._requests = slots[:]
+	fields := []hpack.Field{{":method", "POST", false}, {":path", "/", false}}
+	event := http2.Headers_Event {
+		stream  = {stream_id = 1},
+		kind    = .Request,
+		summary = {fields = fields, method = "POST", path = "/"},
+	}
+	testing.expect(t, h2_server_open(s, event), "the request was not admitted")
+	st := s._requests[0]
+	if st == nil {
+		return
+	}
+	defer h2_server_free_stream(s, st)
+	h2_server_trailers_oversized(s, st)
+	testing.expect_value(t, st.answer, 431)
+	testing.expect(t, st.oversized && st.input.end && !st.request.closed, "not answered by the server")
+	testing.expect_value(t, st.reason, Error(.Capacity))
+}
+
 // An oversized head (past the header list limits) is dropped by the engine
 // and the request copied empty for the 431: its declared content-length goes
 // with the fields, so nothing of the dropped head reaches the stream's
