@@ -10,7 +10,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-1 A request watchdog beyond the HTTP/1.1 bound
 
-**Today:** this is split. The bound is built: an HTTP/1.1 connection whose handler holds a request is watched for EOF and RST, and `response_deadline` (`src/server.odin`) is honoured on HTTP/1.1 as on HTTP/2 and HTTP/3 (503 before the head, abort after). Any further watchdog API is not built.
+**Today:** this is split. The bound is built (see [migration.md](migration.md)): an HTTP/1.1 connection whose handler holds a request is watched for EOF and RST, and `response_deadline` (`src/server.odin`) is honoured on HTTP/1.1 as on HTTP/2 and HTTP/3 (503 before the head, abort after). Any further watchdog API is not built.
 
 **Decision (2026-12):** "watch for disconnect while a handler holds a fully read H1 request; response_deadline on HTTP/1.1". Nothing past that bound is planned.
 
@@ -661,7 +661,7 @@ These decisions keep or settle current behaviour; nothing is planned for them.
 - **D2-64 Host differs from `:authority`:** the HTTP/2 request is malformed (RFC 9113 SHOULD), against virtual-host confusion.
 - **D2-68 No infinite timeouts:** every dial and server timeout is bounded; the HTTP/1.1 server's ceiling is `H1_MAX_TIMEOUT` (24 h).
 - **D2-69 Per-request timeouts:** timeouts are per server config; the idle timer does not run while a handler paces its own response. `max_connection_duration` bounds a connection in time.
-- **D2-72 WebSocket versions:** the owner chose to accept Sec-WebSocket-Version 7 and 8 (same framing as 13), as Cowboy does. That is a behaviour change, recorded in [migration.md](migration.md) when it lands, not a feature to build.
+- **D2-72 WebSocket versions:** the server accepts Sec-WebSocket-Version 13, 8 and 7 (the drafts share 13's framing), as Cowboy does; recorded in [migration.md](migration.md).
 
 Audit observations, not decisions, that stay open:
 
