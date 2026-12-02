@@ -41,19 +41,52 @@ h2b_data :: proc(id: u32, payload: []u8, end := false) -> string {
 	return string(frame[:])
 }
 
+// Once nothing can change until the client reads, the server does not spin:
+// it resumes fewer than 20 times and passes fewer than 40 in a second (its
+// ticks wake it once a second). Measured in the second after the first
+// quiet one, not in the second after a fixed sleep: the work before the
+// stall (the sockets filling, which took 36 to 47 resumes over the first
+// second, an upload taken in) spilled into a fixed second on a loaded host,
+// and a second in which it ended partway counted 19. A server that spins
+// never has a quiet second; 30 s is the hang guard. The resumes and passes
+// of the second measured, and how many seconds it took.
+h2b_quiet_second :: proc(server: ^async.H2_Server) -> (resumes, passes: u64, seconds: int) {
+	began := time.tick_now()
+	quiet := false
+	for {
+		before := async.h2_server_stats(server)
+		time.sleep(time.Second)
+		after := async.h2_server_stats(server)
+		resumes, passes = after.resumes - before.resumes, after.passes - before.passes
+		seconds += 1
+		if quiet || time.tick_since(began) >= 30 * time.Second {
+			return
+		}
+		quiet = resumes < 20 && passes < 40
+	}
+}
+
 @(test)
 h2_server_blocked_output_waits :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 120 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	h2e_runtime(&r)
 	app: H2E_App
 	// The output rule is off for /four-free, so the server holds the
-	// connection however slowly the client reads.
-	h2e_app_start(&app, &r, {idle_timeout = time.Minute, response_rate_grace = time.Minute})
+	// connection however slowly the client reads; and the write stall's
+	// bound (response_timeout, 5 s by default) is 8 s, under the 10 s
+	// h2e_app_stop waits for the close it also bounds: each phase waits for
+	// a quiet second, and on a loaded host a stall bound passed while the
+	// test waited ended the connection (streams_open 0). The client reads a
+	// frame between the phases, so each starts a stall of its own.
+	h2e_app_start(&app, &r, {idle_timeout = time.Minute, response_rate_grace = time.Minute, response_timeout = 8 * time.Second})
 
+	// The system's receive buffer: shrunk after the connection advertised
+	// its window, the kernel let a little more through every half second or
+	// so (TCP's probes of a closed window), and each let the server write
+	// and resume. 4 MiB is far past what both sockets hold.
 	p := h2i_dial(app.port)
-	_ = net.set_option(p.socket, .Receive_Buffer_Size, 32 * 1024)
 	assert(h2i_send(p, H2I_PREFACE + H2O_SETTINGS_WIDE + H2O_WINDOW_WIDE))
 	// The server's SETTINGS, answered, so no SETTINGS deadline runs.
 	began := time.tick_now()
@@ -69,16 +102,17 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 
 	server := h2e_first_server(&app, 2 * time.Second)
 	testing.expect(t, server != nil, "the connection serves")
-	// The socket fills.
-	time.sleep(500 * time.Millisecond)
 	if server != nil {
-		before := async.h2_server_stats(server)
-		time.sleep(time.Second)
+		resumes, passes, seconds := h2b_quiet_second(server)
 		after := async.h2_server_stats(server)
-		resumes, passes := after.resumes - before.resumes, after.passes - before.passes
-		log.infof("a server whose peer stopped reading: %d resumes, %d passes in 1 s (%d octets read)", resumes, passes, p.data)
+		log.infof("a server whose peer stopped reading: %d resumes, %d passes in the quiet second, %d seconds in (%d octets read)", resumes, passes, seconds, p.data)
 		testing.expect_value(t, after.streams_open, 1)
 		testing.expectf(t, resumes < 20 && passes < 40, "%d resumes, %d passes in 1 s while the output was blocked", resumes, passes)
+	}
+	// One more frame read: the server writes again and its stall starts over.
+	seen := p.data
+	for p.data == seen && !p.eof && time.tick_since(began) < 60 * time.Second {
+		h2i_pump(p)
 	}
 	// An upload on a second stream while the output stays blocked: the
 	// handler reads it, so the server owes WINDOW_UPDATEs it cannot queue.
@@ -88,13 +122,9 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 	for _ in 0 ..< 4 {
 		assert(h2i_send(p, h2b_data(3, piece)))
 	}
-	time.sleep(500 * time.Millisecond)
 	if server != nil {
-		before := async.h2_server_stats(server)
-		time.sleep(time.Second)
-		after := async.h2_server_stats(server)
-		resumes, passes := after.resumes - before.resumes, after.passes - before.passes
-		log.infof("the same with credit owed for an upload: %d resumes, %d passes in 1 s", resumes, passes)
+		resumes, passes, seconds := h2b_quiet_second(server)
+		log.infof("the same with credit owed for an upload: %d resumes, %d passes in the quiet second, %d seconds in", resumes, passes, seconds)
 		testing.expectf(t, resumes < 20 && passes < 40, "%d resumes, %d passes in 1 s with credit owed", resumes, passes)
 	}
 	assert(h2i_send(p, h2b_data(3, nil, true)))
