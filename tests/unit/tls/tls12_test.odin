@@ -1191,6 +1191,47 @@ tls12_server_hello_after_retry_is_refused :: proc(t: ^testing.T) {
 	}
 }
 
+// RFC 8446 section 4.2.10: a server that negotiates TLS 1.2 ignored the
+// early_data extension, which rejects the early data offered with the PSK.
+// The connection records the rejection, so the caller's one effect for this
+// handshake is deferred by connection_early_data_apply and run by
+// connection_early_data_fallback, as after any other rejection.
+@(test)
+tls12_server_hello_rejects_offered_early_data :: proc(t: ^testing.T) {
+	storage: [512]u8
+	exts := [?]u8{0, 23, 0, 0, 0xff, 1, 0, 1, 0}
+	wire := tls12_test_server_hello(storage[:], exts[:])
+	policy := Early_Data_Policy {
+		allow = proc(method: string) -> bool {return method == "GET"},
+	}
+	for offered in ([]bool{false, true}) {
+		conn := new(Conn)
+		defer free(conn)
+		conn.phase = .Awaiting_Server_Hello
+		conn.config.server_name = "fixture.test"
+		conn.config.early_data = &policy
+		conn.early_offered = offered
+		testing.expect_value(t, tls12_server_hello_accept(conn, wire), nil)
+		testing.expect(t, conn.tls12.negotiated)
+		testing.expect_value(t, conn.early_rejected, offered)
+		testing.expect(t, !conn.early_accepted)
+		count := 0
+		effect :: proc(user: rawptr) {(cast(^int)user)^ += 1}
+		if offered {
+			testing.expect_value(t, connection_early_data_apply(conn, "GET", effect, &count), Early_Data_Result.Deferred)
+			testing.expect_value(t, count, 0)
+			testing.expect_value(t, connection_early_data_fallback(conn, "GET", effect, &count), Early_Data_Result.Applied)
+			testing.expect_value(t, count, 1)
+			testing.expect_value(t, connection_early_data_fallback(conn, "GET", effect, &count), Early_Data_Result.None)
+		} else {
+			// Nothing was offered: there is no effect to apply or fall back to.
+			testing.expect_value(t, connection_early_data_apply(conn, "GET", effect, &count), Early_Data_Result.Refused)
+			testing.expect_value(t, connection_early_data_fallback(conn, "GET", effect, &count), Early_Data_Result.Refused)
+			testing.expect_value(t, count, 0)
+		}
+	}
+}
+
 // An established TLS 1.2 connection reading wire with the all-zero key.
 renegotiation_test_read :: proc(t: ^testing.T, wire: []u8) -> (string, Error) {
 	state := Bytes_Test_Transport {

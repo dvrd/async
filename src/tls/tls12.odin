@@ -92,6 +92,13 @@ tls12_server_hello_accept :: proc(conn: ^Conn, message: []u8) -> Error {
 	conn.tls12.server_random = hello.random
 	conn.tls12.cipher = hello.cipher_suite
 	conn.tls12.negotiated = true
+	// RFC 8446 section 4.2.10: a server that ignored early_data and answered
+	// with an ordinary 1-RTT handshake rejected the early data; one that
+	// negotiated TLS 1.2 ignored every TLS 1.3 extension. The caller's
+	// fallback effect then runs as after any rejection.
+	if conn.early_offered {
+		conn.early_rejected = true
+	}
 	conn.phase = .Server_Hello_Received
 	return {}
 }
