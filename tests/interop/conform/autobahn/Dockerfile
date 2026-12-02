@@ -29,10 +29,12 @@ RUN mkdir /wheels
 COPY --from=published /wheels/autobahntestsuite-latest-py2-none-any.whl /wheels/
 RUN pip install -c /constraints.txt --no-build-isolation /wheels/autobahntestsuite-latest-py2-none-any.whl
 
-# The one change to wstest: WSTEST_TIMER_SCALE stretches its per-case
-# wall-clock budgets (scale_timers.py). Unset, it is the published wstest.
-COPY scale_timers.py /scale_timers.py
-RUN python /scale_timers.py && rm /scale_timers.py
+# Two changes to wstest, each off unless the harness turns it on
+# (patch_wstest.py): WSTEST_TIMER_SCALE stretches its per-case wall-clock
+# budgets, and WSTEST_SEQUENTIAL_PORTS never opens two connections of a
+# run from the same source port.
+COPY patch_wstest.py /patch_wstest.py
+RUN python /patch_wstest.py && rm /patch_wstest.py
 
 WORKDIR /
 EXPOSE 9001

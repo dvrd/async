@@ -111,12 +111,6 @@ for name, case in cases.items():
 print(json.dumps(out))
 '; done`
 
-// The Autobahn runs after the first one that may run the cases it left out.
-// wstest opens one connection per case and abandons every case after the
-// first connection that fails to open; through Colima's user-mode network
-// such an open is occasionally lost before it reaches the server.
-AUTOBAHN_RETRIES :: 2
-
 
 Conform_Case :: struct {
 	id, outcome, detail: string,
@@ -418,50 +412,33 @@ conform_autobahn :: proc(work, binary: string) -> []Conform_Case {
 	// 12.* and 13.* are permessage-deflate (RFC 7692), which the library
 	// does not negotiate.
 	selection := `"cases": ["*"], "exclude-cases": ["12.*", "13.*"]`
-	results := make(map[string]j.Value)
-	expected: []string
-	missing: [dynamic]string
-	for attempt in 0 ..= AUTOBAHN_RETRIES {
-		label := interop_label("autobahn" if attempt == 0 else fmt.tprintf("autobahn-retry%d", attempt))
-		run_expected, run_cases := conform_autobahn_run(work, docker, image, platform, network, host, port, selection, label, server)
-		if attempt == 0 {
-			expected = run_expected
+	label := interop_label("autobahn")
+	expected, results := conform_autobahn_run(work, docker, image, platform, network, host, port, selection, label, server)
+	conform_server_stop(work, server)
+	// wstest opens one connection per case and abandons every case after
+	// the first connection that fails to open, so a missing case is a
+	// connection the server did not take.
+	missing := make([dynamic]string, context.temp_allocator)
+	for id in expected {
+		if id not_in results {
+			append(&missing, id)
 		}
-		for id, result in run_cases {
-			results[id] = result
-		}
-		clear(&missing)
-		for id in expected {
-			if id not_in results {
-				append(&missing, id)
-			}
-		}
-		if len(missing) == 0 {
-			break
-		}
-		fmt.printfln(
+	}
+	require(
+		len(missing) == 0,
+		fmt.tprintf(
 			"Autobahn ran %d of its %d cases (%s); missing: %s",
 			len(expected) - len(missing),
 			len(expected),
 			conform_autobahn_stop_reason(work, label),
 			strings.join(missing[:], " ", context.temp_allocator),
-		)
-		if attempt < AUTOBAHN_RETRIES {
-			// The cases it left out, by id, on fresh connections.
-			quoted := make([dynamic]string, context.temp_allocator)
-			for id in missing {
-				append(&quoted, fmt.tprintf(`"%s"`, id))
-			}
-			selection = fmt.tprintf(`"cases": [%s]`, strings.join(quoted[:], ", ", context.temp_allocator))
-		}
-	}
-	conform_server_stop(work, server)
-	require(len(missing) == 0, fmt.tprintf("Autobahn never ran %s", strings.join(missing[:], " ", context.temp_allocator)))
+		),
+	)
 	return conform_autobahn_cases(results)
 }
 
 // Each case's outcome from Autobahn's results, by case id.
-conform_autobahn_cases :: proc(results: map[string]j.Value) -> []Conform_Case {
+conform_autobahn_cases :: proc(results: j.Object) -> []Conform_Case {
 	ids := make([dynamic]string)
 	for id in results {
 		append(&ids, id)
@@ -540,64 +517,53 @@ conform_autobahn_client :: proc(work, binary: string) -> []Conform_Case {
 	}
 	require(strings.has_prefix(published, "127.0.0.1:"), fmt.tprintf("Autobahn's published port: %s", published))
 
-	results := make(map[string]j.Value)
-	missing := make([dynamic]string)
-	for attempt in 0 ..= AUTOBAHN_RETRIES {
-		label := interop_label("client" if attempt == 0 else fmt.tprintf("client-retry%d", attempt))
-		// The server checks that Host names the port it listens on.
-		command := make([dynamic]string)
-		append(&command, binary, "ws-client", published, "localhost:9001")
-		append(&command, ..missing[:])
-		client := child_start(command[:], work, label)
-		client_output, client_code := child_drain(client, 1800 * time.Second)
-		delete(client_output)
-		// The fuzzing server reports whether wstest still runs before its
-		// verdicts: a client that failed because wstest died is the tool's
-		// failure, not the client's.
-		child_send(container, "report")
-		tool := child_line(container, 120 * time.Second)
-		if tool != "RUNNING" {
-			code, _ := strconv.parse_int(strings.trim_prefix(tool, "EXITED "))
-			signal := conform_tool_crash_signal(code)
-			require(
-				false,
-				fmt.tprintf(
-					"Autobahn's fuzzing server (wstest) %s (exit %d, %s) while the websocket client ran; the client exited %d",
-					fmt.tprintf("crashed (%s)", signal) if signal != "" else "exited",
-					code,
-					platform,
-					client_code,
-				),
-			)
+	label := interop_label("client")
+	// The server checks that Host names the port it listens on.
+	client := child_start({binary, "ws-client", published, "localhost:9001"}, work, label)
+	client_output, client_code := child_drain(client, 1800 * time.Second)
+	delete(client_output)
+	// The fuzzing server reports whether wstest still runs before its
+	// verdicts: a client that failed because wstest died is the tool's
+	// failure, not the client's.
+	child_send(container, "report")
+	tool := child_line(container, 120 * time.Second)
+	if tool != "RUNNING" {
+		code, _ := strconv.parse_int(strings.trim_prefix(tool, "EXITED "))
+		signal := conform_tool_crash_signal(code)
+		require(
+			false,
+			fmt.tprintf(
+				"Autobahn's fuzzing server (wstest) %s (exit %d, %s) while the websocket client ran; the client exited %d",
+				fmt.tprintf("crashed (%s)", signal) if signal != "" else "exited",
+				code,
+				platform,
+				client_code,
+			),
+		)
+	}
+	if client_code != 0 {
+		log, _ := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", label)), context.temp_allocator)
+		require(false, fmt.tprintf("websocket client exited %d with wstest running: %s", client_code, string(log)))
+	}
+	results, valid := value_json(child_line(container, 120 * time.Second)).(j.Object)
+	require(valid, "Autobahn printed no result object")
+	missing := make([dynamic]string, context.temp_allocator)
+	for id in expected {
+		if id not_in results {
+			append(&missing, id)
 		}
-		if client_code != 0 {
-			log, _ := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", label)), context.temp_allocator)
-			require(false, fmt.tprintf("websocket client exited %d with wstest running: %s", client_code, string(log)))
-		}
-		cases, valid := value_json(child_line(container, 120 * time.Second)).(j.Object)
-		require(valid, "Autobahn printed no result object")
-		for id, result in cases {
-			results[id] = result
-		}
-		clear(&missing)
-		for id in expected {
-			if id not_in results {
-				append(&missing, id)
-			}
-		}
-		if len(missing) == 0 {
-			break
-		}
-		fmt.printfln(
+	}
+	output, code := child_drain(container, 60 * time.Second)
+	require(code == 0, fmt.tprintf("Autobahn fuzzing server exited %d: %s", code, output))
+	require(
+		len(missing) == 0,
+		fmt.tprintf(
 			"Autobahn reported %d of its %d cases; missing: %s",
 			len(expected) - len(missing),
 			len(expected),
 			strings.join(missing[:], " ", context.temp_allocator),
-		)
-	}
-	output, code := child_drain(container, 60 * time.Second)
-	require(code == 0, fmt.tprintf("Autobahn fuzzing server exited %d: %s", code, output))
-	require(len(missing) == 0, fmt.tprintf("Autobahn never ran %s", strings.join(missing[:], " ", context.temp_allocator)))
+		),
+	)
 	return conform_autobahn_cases(results)
 }
 
@@ -624,6 +590,11 @@ conform_autobahn_run :: proc(
 	command := make([dynamic]string, context.temp_allocator)
 	append(&command, docker, "run", "-i", "--rm", "--platform", platform)
 	append(&command, "-e", fmt.tprintf("WSTEST_TIMER_SCALE=%d", AUTOBAHN_TIMER_SCALE))
+	// One source port per connection (tests/interop/conform/autobahn/
+	// patch_wstest.py): Colima's proxy to the host drops the SYN of a
+	// connection that reuses the ports of one the server closed in the last
+	// 60 s.
+	append(&command, "-e", "WSTEST_SEQUENTIAL_PORTS=1")
 	append(&command, ..network)
 	append(&command, image, "sh", "-c", AUTOBAHN_SCRIPT)
 	run_child := child_start(command[:], work, label, feed)
