@@ -859,7 +859,10 @@ wse_peer_program :: proc(port: int) -> (stdout, stderr: string, ran: bool) {
 }
 
 // curl's ws:// client (a second independent HTTP/1.1 client) reads the
-// greeting the facade server sends, and the server's Close ends it.
+// greeting the facade server sends, and the server's Close ends it. curl
+// answers no Close of its own: it either leaves (the server's input ends,
+// reason .Local_Close) or lingers until the close timeout (.Timeout); the
+// server sent 1000 either way.
 @(test)
 ws_h1_curl_reads_a_greeting :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -896,7 +899,7 @@ ws_h1_curl_reads_a_greeting :: proc(t: ^testing.T) {
 	if site.accepted == 1 {
 		seen := &site.conns[0].seen
 		testing.expect(t, seen.closed, "the session ended")
-		testing.expectf(t, seen.close.reason == .Local_Close, "the server closed: %v", seen.close)
+		testing.expectf(t, seen.close.reason == .Local_Close || seen.close.reason == .Timeout, "the server closed: %v", seen.close)
 		testing.expectf(t, seen.close.code == 1000, "with 1000: %v", seen.close)
 	}
 	wse_site_free(site)
