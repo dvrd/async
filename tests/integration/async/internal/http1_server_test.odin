@@ -37,6 +37,12 @@ Fixture :: struct {
 	upgrade:     bool,
 	// Hold every request (.Waiting) until the connection ends it.
 	hold:        bool,
+	// With hold: answer with a chunked head first, then hold.
+	head_first:  bool,
+	// Above zero: the handler sets h1_response_deadline this far ahead, and
+	// what the call returned.
+	deadline:    time.Duration,
+	deadline_error: Error,
 	// Keep the worker this long in the first request's handler.
 	slow_first:  time.Duration,
 	// Answer after a Deferred completes (h1_request_defer).
@@ -138,7 +144,15 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 		f.early_tried = true
 		f.early_error = h1_respond_upgrade(c, {{"Upgrade", request.upgrade}})
 	}
+	if f.deadline > 0 && !f.holding {
+		f.deadline_error = h1_response_deadline(c, deadline_after(c._runtime, f.deadline))
+	}
 	if f.hold {
+		if f.head_first && !f.holding {
+			assert(exchange_init(&f.x, .GET) == nil)
+			assert(exchange_respond(&f.x, {status = 200, content_length = -1}) == nil)
+			assert(h1_respond(c, &f.x) == nil)
+		}
 		sync.atomic_store(&f.holding, true)
 		return .Waiting
 	}
@@ -1150,6 +1164,85 @@ h1_server_cancel_ends_a_held_request :: proc(t: ^testing.T) {
 	testing.expect(t, f.closed_seen && f.reset_seen, "the handler ran once more, closed and reset")
 	testing.expect_value(t, f.closed_calls, 1)
 	testing.expect(t, f.cancel_done, "h1_server_cancel finished")
+}
+
+// A client that closes while the handler holds its request (a long poll) ends
+// the request at once, as Go's background read and Cowboy do: the handler
+// runs once more, closed and reset, and the connection finishes. A reset
+// does the same.
+@(test)
+h1_server_notices_a_client_that_leaves_a_held_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	for reset in ([]bool{false, true}) {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.hold = true
+		@(static) fixture: ^Fixture
+		@(static) elapsed: time.Duration
+		@(static) resetting: bool
+		fixture, resetting = f, reset
+		r := new(Runtime, runtime.heap_allocator())
+		defer free(r, runtime.heap_allocator())
+		assert(init(r, {workers = 2, task_capacity = 4, io_capacity = 8}) == nil)
+		assert(start(r) == nil)
+		client := fixture_start(f, r)
+		send_all(client, "GET /poll HTTP/1.1\r\nHost: a\r\n\r\n")
+		for !sync.atomic_load(&fixture.holding) {
+			time.sleep(time.Millisecond)
+		}
+		start := time.tick_now()
+		if resetting {
+			_ = net.set_option(client, .Linger, time.Duration(0))
+		}
+		net.close(client)
+		testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 10 * time.Second), "the server noticed the close")
+		elapsed = time.tick_since(start)
+		testing.expect_value(t, wait_idle(r), nil)
+		shutdown(r)
+		testing.expect_value(t, join(r), nil)
+		testing.expect_value(t, destroy(r), nil)
+		testing.expectf(t, elapsed < 2 * time.Second, "reset %v: noticed after %v", reset, elapsed)
+		testing.expect(t, f.closed_seen && f.reset_seen, "the handler ran once more, closed and reset")
+		testing.expect_value(t, f.closed_calls, 1)
+		if !reset {
+			testing.expect_value(t, f.ended, Error(.EOF))
+			testing.expect_value(t, f.failure, http.HTTP_Error.Unexpected_EOF)
+		}
+	}
+}
+
+// h1_response_deadline: a request its handler has not answered by then gets
+// 503 and the connection closes; one whose response began is cut off. The
+// handler runs once more, closed and reset, either way.
+@(test)
+h1_server_response_deadline_answers_503_or_cuts :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	for head_first in ([]bool{false, true}) {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.hold, f.head_first, f.deadline = true, head_first, 100 * time.Millisecond
+		@(static) answered: bool
+		@(static) elapsed: time.Duration
+		answered = head_first
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			start := time.tick_now()
+			send_all(client, "GET /slow HTTP/1.1\r\nHost: a\r\n\r\n")
+			buffer: [512]u8
+			got := read_to_end(client, buffer[:])
+			elapsed = time.tick_since(start)
+			if answered {
+				testing.expectf(t, strings.has_prefix(got, "HTTP/1.1 200 OK\r\n") && !strings.has_suffix(got, "0\r\n\r\n"), "got %q", got)
+			} else {
+				testing.expect_value(t, got, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			}
+		})
+		testing.expect_value(t, f.deadline_error, nil)
+		testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 3 * time.Second, "head first %v: ended after %v", head_first, elapsed)
+		testing.expect(t, f.closed_seen && f.reset_seen, "the handler ran once more, closed and reset")
+		testing.expect_value(t, f.closed_calls, 1)
+		testing.expect_value(t, f.ended, Error(.Deadline_Exceeded))
+		testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
+	}
 }
 
 // A request still open at the shutdown deadline is ended as h1_server_cancel

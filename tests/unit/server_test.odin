@@ -193,8 +193,9 @@ server_request_accessors_read_each_protocol :: proc(t: ^testing.T) {
 	testing.expect_value(t, request_path(r), "/h3")
 }
 
-// response_deadline is HTTP/2's alone: on HTTP/1.1 and HTTP/3 it changes
-// nothing and says .None, or why an HTTP/1.1 request already closed.
+// response_deadline reaches HTTP/1.1 (h1_response_deadline) and HTTP/2; on
+// HTTP/3 it changes nothing and says .None. A closed HTTP/1.1 request says
+// why it closed.
 @(test)
 server_response_deadline_outside_http2 :: proc(t: ^testing.T) {
 	testing.expect_value(t, response_deadline(nil, {}), Error(.Not_Initialized))
@@ -202,7 +203,8 @@ server_response_deadline_outside_http2 :: proc(t: ^testing.T) {
 	response := Server_Response {
 		_request = {_via = Server_H1{nil, &h1}},
 	}
-	testing.expect_value(t, response_deadline(&response, {at = 1}), nil)
+	// The HTTP/1.1 connection's own call answers: no connection here.
+	testing.expect_value(t, response_deadline(&response, {at = 1}), Error(.Not_Initialized))
 	response._request._closed = true
 	testing.expect_value(t, response_deadline(&response, {}), Error(.Handle_Closed))
 	h3: H3_Request

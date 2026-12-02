@@ -262,6 +262,11 @@ H1_Server :: struct {
 	_view:          []u8,
 	_view_at:       int,
 	_write:         H1_Transfer,
+	// h1_response_deadline for this request; zero when none.
+	_deadline:      Deadline,
+	// Bytes of a next request arrived while the handler held this one: they
+	// stay buffered and the peer is no longer watched for leaving.
+	_watch_off:     bool,
 	// Connection.
 	_requests:      int,
 	_idle:          Deadline,
@@ -700,6 +705,34 @@ h1_response_min_rate :: proc(c: ^H1_Server, rate: int) -> Error {
 		return .Handle_Closed if c._phase == .Closed else .Wrong_Phase
 	}
 	c._write_rate = rate
+
+	return {}
+}
+
+// Sets the deadline by which this request's response must be done, as Go's
+// http.ResponseController.SetWriteDeadline and h2_response_deadline: at
+// deadline a request the handler has not answered yet gets 503 Service
+// Unavailable and the connection closes; one whose response began is cut off
+// (the Stream aborted). Either way the handler runs once more with
+// request.closed and request.reset, and h1_server_failure says
+// .Deadline_Exceeded. Zero: no deadline, for server-sent events or a long
+// poll. A later call replaces it. .Wrong_Phase outside a request,
+// .Handle_Closed once the connection ended, .Invalid_Config for a deadline of
+// another runtime.
+h1_response_deadline :: proc(c: ^H1_Server, deadline: Deadline) -> Error {
+	if !h1_server_valid(c) {
+		return .Not_Initialized
+	}
+	if error := task_check(c._task); error != nil {
+		return error
+	}
+	if c._phase != .Request {
+		return .Handle_Closed if c._phase == .Closed else .Wrong_Phase
+	}
+	if deadline != {} && !deadline_valid(c._runtime, deadline) {
+		return General_Error.Invalid_Config
+	}
+	c._deadline = deadline
 
 	return {}
 }
@@ -1143,6 +1176,22 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 // handler, write again, and finish the request once both are done.
 @(private)
 h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
+	if c._deadline != {} && !c._response_done && deadline_expired(c._runtime, c._deadline) {
+		return h1_response_expired(c)
+	}
+	if h1_peer_watched(c) {
+		if gone, error := h1_peer_left(c); gone {
+			// The client left while the handler held its request: the request
+			// ends now, as h1_server_cancel ends it.
+			if error == .EOF {
+				h1_server_record(c, .EOF, .Unexpected_EOF)
+			} else {
+				h1_server_record(c, error, .Deadline_Failed if is_timeout(error) else .IO_Failed)
+			}
+			h1_server_abort(c)
+			return .Done, false
+		}
+	}
 	progress, error := h1_response_pump(c)
 	if error != nil && error != .Pending {
 		return h1_server_fail(c, error), false
@@ -1208,8 +1257,71 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	} else if c._want_read {
 		deadline = h1_transfer_wait(c, &c._read, h1_transfer_rate(c, c._read_rate))
 	}
+	if c._deadline != {} && (deadline == {} || c._deadline.at < deadline.at) {
+		deadline = c._deadline
+	}
 
-	return h1_server_wait(c, c._want_read, write, deadline), false
+	return h1_server_wait(c, c._want_read || h1_peer_watched(c), write, deadline), false
+}
+
+// Whether the connection watches the peer while the handler holds a request:
+// its body was read, nothing past it is buffered, and the head buffer has
+// room for what may come. A client that closes or resets then ends the
+// request at once, as Go's background read and Cowboy do, so a long poll
+// whose client left does not hold the connection until the handler's own
+// event. Bytes of a pipelined request end the watch and stay buffered.
+@(private)
+h1_peer_watched :: proc(c: ^H1_Server) -> bool {
+	return(
+		c._phase == .Request &&
+		!c._handler_done &&
+		c._body_done &&
+		!c._want_read &&
+		!c._watch_off &&
+		c._at == c._used &&
+		c._staged_at == c._staged_used &&
+		c._used < len(c._input)
+	)
+}
+
+// One read for the watch: true when the peer closed (.EOF) or the Stream
+// failed. Bytes that arrived are kept after the request for the next one.
+@(private)
+h1_peer_left :: proc(c: ^H1_Server) -> (bool, Error) {
+	n, error := stream_read(c._stream, c._input[c._used:], {})
+	if n > 0 {
+		c._used += n
+		c._watch_off = true
+		intrinsics.atomic_add_explicit(&c._stats.bytes_received, u64(n), .Relaxed)
+	}
+
+	switch error {
+	case nil, .Pending:
+		return false, nil
+	}
+
+	return true, error
+}
+
+// h1_response_deadline passed with the response not done: 503 and close when
+// the handler has not answered, else the Stream is aborted. The handler runs
+// once more with request.closed and request.reset.
+@(private)
+h1_response_expired :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
+	if c._responded {
+		h1_server_record(c, .Deadline_Exceeded, .Deadline_Failed)
+		h1_server_abort(c)
+		return .Done, false
+	}
+	holding := !c._handler_done
+	h1_answer(c, .Service_Unavailable, .Deadline_Exceeded, .Deadline_Failed)
+	if holding {
+		c._handler_done = true
+		c._request.closed, c._request.reset = true, true
+		_ = c._handler(c, &c._request, c._user)
+	}
+
+	return .Yield, true
 }
 
 // Writes an error answer or a 101, then finishes the connection.
@@ -1470,6 +1582,7 @@ h1_request_release :: proc(c: ^H1_Server) {
 	c._terminal = false
 	c._view, c._view_at = nil, 0
 	c._write = {}
+	c._deadline, c._watch_off = {}, false
 	c._out_at, c._out_used = 0, 0
 }
 

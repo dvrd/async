@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### An HTTP/1.1 handler that holds a request learns when its client leaves, and response_deadline bounds it
+
+While a handler held a request (a long poll, `h1_request_defer` work) the HTTP/1 server watched nothing on the connection, so a client that closed was noticed only at the handler's own event, the shutdown or the first failed write, and dead long polls piled up. `response_deadline` also did nothing over HTTP/1.1. Now, once the request's body was read and no next request is buffered, the server watches the Stream: a close (`.EOF`, `h1_server_failure` `.Unexpected_EOF`) or a reset ends the request at once, the handler running once more with `request.closed` and `request.reset` set, as Go's background read and Cowboy do. Bytes of a pipelined request end the watch and stay buffered. A client that half-closes after its request (a FIN, legal in HTTP/1.1) is taken as gone, as Go takes it. New `h1_response_deadline(c, deadline)`, which `response_deadline` calls for an HTTP/1.1 request: at the deadline a request not yet answered gets `503 Service Unavailable` and the connection closes, and a response that began is cut off (the Stream aborted); the request closes with `.Deadline_Exceeded`. **Hosts check:** a handler that held requests after their client left now gets its closed call sooner; a client that half-closes and waits for the answer must keep its write side open.
+
 ### An overlong HTTP/1.1 method is answered 501
 
 A request line that fills `max_head_bytes` without a CRLF was answered 414 URI Too Long whatever it held. When it holds no SP yet, what overflowed is the method, and RFC 9112 section 3 asks for 501 for a method longer than any the server implements: the server now answers `501 Not Implemented` and closes (Cowboy answers the same). A long target still gets 414. **Hosts check:** nothing to change.

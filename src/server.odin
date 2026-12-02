@@ -1026,10 +1026,12 @@ response_min_rate :: proc(w: ^Server_Response, rate: int) -> Error {
 // replaces H2_Server_Config.response_timeout, which bounds the wait for the
 // response head, and response_idle_timeout, which bounds the silence once the
 // head was sent: at deadline the stream is reset and the request closes with
-// .Deadline_Exceeded. HTTP/1.1 and HTTP/3 have no such per-request deadline:
-// .None, nothing changes. HTTP/1.1 never resets a handler that is silent
-// (write_timeout measures only waits on the client); HTTP/3 bounds the wait
-// for the head by H3_Listener_Config.request_timeout and nothing after it.
+// .Deadline_Exceeded. On HTTP/1.1 (h1_response_deadline) a request not
+// answered by then gets 503 and the connection closes, and a response that
+// began is cut off; the request closes with .Deadline_Exceeded too. HTTP/3
+// has no such per-request deadline: .None, nothing changes; it bounds the
+// wait for the head by H3_Listener_Config.request_timeout and nothing after
+// it.
 // On the request's task; a request that already closed says why.
 response_deadline :: proc(w: ^Server_Response, deadline: Deadline) -> Error {
 	if w == nil {
@@ -1041,7 +1043,7 @@ response_deadline :: proc(w: ^Server_Response, deadline: Deadline) -> Error {
 		if r._closed {
 			return server_h1_closed(r)
 		}
-		return {}
+		return h1_response_deadline(via.connection, deadline)
 	case Server_H2:
 		return h2_response_deadline(via.server, via.request.id, deadline)
 	case Server_H3:
