@@ -233,6 +233,41 @@ websocket_gate_upgrade :: proc(t: ^testing.T) {
 	testing.expect_value(t, small, before)
 }
 
+// The hybi drafts 8 and 7 define 1004 (a message too big), which RFC 6455
+// reserves: a draft peer may send it, and this side sends it to a draft peer
+// in place of 1009; draft 07 has no 1007 either, so a version 7 peer gets
+// 1002 for invalid data. 1005 and 1006 never travel for any version.
+@(test)
+close_codes_of_the_drafts :: proc(t: ^testing.T) {
+	testing.expect(t, !close_code_valid(1004))
+	testing.expect(t, !close_code_valid(1004, VERSION_RFC))
+	testing.expect(t, close_code_valid(1004, VERSION_DRAFT_8))
+	testing.expect(t, close_code_valid(1004, VERSION_DRAFT_7))
+	for version in ([]int{VERSION_RFC, VERSION_DRAFT_8, VERSION_DRAFT_7}) {
+		testing.expectf(t, close_code_valid(1000, version) && close_code_valid(1009, version) && close_code_valid(4000, version), "version %d takes the RFC codes", version)
+		testing.expectf(t, !close_code_valid(1005, version) && !close_code_valid(1006, version) && !close_code_valid(1015, version), "version %d refuses the codes that never travel", version)
+	}
+	testing.expect_value(t, close_payload_validate([]u8{0x03, 0xec}), Frame_Error.Invalid_Close_Code)
+	testing.expect_value(t, close_payload_validate([]u8{0x03, 0xec}, VERSION_DRAFT_8), Frame_Error.None)
+	testing.expect_value(t, close_payload_validate([]u8{0x03, 0xec, 'b', 'i', 'g'}, VERSION_DRAFT_7), Frame_Error.None)
+	testing.expect_value(t, close_payload_validate([]u8{0x03, 0xed}, VERSION_DRAFT_8), Frame_Error.Invalid_Close_Code)
+	dst: [8]u8
+	_, encoded := frame_encode(dst[:], true, .Close, []u8{0x03, 0xec}, {}, false)
+	testing.expect_value(t, encoded, Frame_Error.Invalid_Close_Code)
+	written, draft_encoded := frame_encode(dst[:], true, .Close, []u8{0x03, 0xec}, {}, false, VERSION_DRAFT_8)
+	testing.expect_value(t, draft_encoded, Frame_Error.None)
+	testing.expect_value(t, written, 4)
+
+	testing.expect_value(t, close_code_for_version(1009, VERSION_RFC), 1009)
+	testing.expect_value(t, close_code_for_version(1009, VERSION_DRAFT_8), 1004)
+	testing.expect_value(t, close_code_for_version(1009, VERSION_DRAFT_7), 1004)
+	testing.expect_value(t, close_code_for_version(1007, VERSION_RFC), 1007)
+	testing.expect_value(t, close_code_for_version(1007, VERSION_DRAFT_8), 1007)
+	testing.expect_value(t, close_code_for_version(1007, VERSION_DRAFT_7), 1002)
+	testing.expect_value(t, close_code_for_version(1000, VERSION_DRAFT_7), 1000)
+	testing.expect_value(t, close_code_for_version(1002, VERSION_DRAFT_8), 1002)
+}
+
 @(test)
 close_payload_codes :: proc(t: ^testing.T) {
 	cases := [?]struct {

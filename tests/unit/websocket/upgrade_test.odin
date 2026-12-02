@@ -269,7 +269,12 @@ upgrade_request_validate_answers_426_for_version_12 :: proc(t: ^testing.T) {
 		request, accepted := upgrade_request_validate("GET", "HTTP/1.1", headers[:], offered[:])
 		testing.expectf(t, accepted == .None, "version %s: %v", draft, accepted)
 		testing.expect_value(t, request.key, headers[3].value)
+		testing.expect_value(t, request.version, upgrade_version_number(draft))
 	}
+	testing.expect_value(t, upgrade_version_number("13"), VERSION_RFC)
+	testing.expect_value(t, upgrade_version_number("8"), VERSION_DRAFT_8)
+	testing.expect_value(t, upgrade_version_number("7"), VERSION_DRAFT_7)
+	testing.expect_value(t, upgrade_version_number("12"), 0)
 	for other in ([]string{"12", "9", "6", "0", "13, 8", " 13", ""}) {
 		testing.expectf(t, !upgrade_version_supported(other), "version %q", other)
 	}
@@ -286,6 +291,66 @@ upgrade_request_validate_answers_426_for_version_12 :: proc(t: ^testing.T) {
 	testing.expect_value(t, upgrade_error_status(.Missing_Key), 400)
 	testing.expect_value(t, upgrade_refusal_headers(.Missing_Key, out[:]), 0)
 	testing.expect_value(t, upgrade_refusal_headers(.Unsupported_Version, out[:1]), 1)
+}
+
+// The hybi drafts 07 to 10 (versions 7 and 8) carry the client's origin in
+// Sec-WebSocket-Origin: on a draft request it is the Origin the policy sees,
+// both fields at once are a duplicate, and an invalid one is refused; a
+// version 13 request's Sec-WebSocket-Origin is ignored, valid or not.
+@(test)
+upgrade_request_validate_reads_the_drafts_origin :: proc(t: ^testing.T) {
+	headers := upgrade_sample_headers()
+	offered: [4]string
+	headers[4] = {"Sec-WebSocket-Origin", "http://draft.example"}
+	for draft in ([]string{"8", "7"}) {
+		headers[6].value = draft
+		request, error := upgrade_request_validate("GET", "HTTP/1.1", headers[:], offered[:])
+		testing.expectf(t, error == .None, "version %s: %v", draft, error)
+		testing.expectf(t, request.has_origin && request.origin == "http://draft.example", "version %s: the draft origin %q", draft, request.origin)
+	}
+	headers[6].value = "13"
+	request, error := upgrade_request_validate("GET", "HTTP/1.1", headers[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.None)
+	testing.expect(t, !request.has_origin, "version 13 ignores Sec-WebSocket-Origin")
+	testing.expect_value(t, request.version, VERSION_RFC)
+	headers[4].value = "not an origin"
+	_, error = upgrade_request_validate("GET", "HTTP/1.1", headers[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.None)
+	headers[6].value = "8"
+	_, error = upgrade_request_validate("GET", "HTTP/1.1", headers[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.Invalid_Origin)
+
+	// Both names on one draft request, in either order, and the draft name twice.
+	both := [?]http.Header {
+		{"Host", "server.example.com"},
+		{"Upgrade", "websocket"},
+		{"Connection", "Upgrade"},
+		{"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="},
+		{"Sec-WebSocket-Origin", "http://draft.example"},
+		{"Origin", "http://draft.example"},
+		{"Sec-WebSocket-Version", "8"},
+	}
+	_, error = upgrade_request_validate("GET", "HTTP/1.1", both[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.Duplicate_Origin)
+	both[4], both[5] = {"Origin", "http://draft.example"}, {"Sec-WebSocket-Origin", "http://draft.example"}
+	_, error = upgrade_request_validate("GET", "HTTP/1.1", both[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.Duplicate_Origin)
+	both[4] = {"Sec-WebSocket-Origin", "http://draft.example"}
+	_, error = upgrade_request_validate("GET", "HTTP/1.1", both[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.Duplicate_Origin)
+	// Version 13 with both: the Origin counts, the other is ignored.
+	both[6].value = "13"
+	both[5] = {"Origin", "http://rfc.example"}
+	request, error = upgrade_request_validate("GET", "HTTP/1.1", both[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.None)
+	testing.expect_value(t, request.origin, "http://rfc.example")
+
+	// An extended CONNECT of a draft client.
+	connect := [?]http.Header{{"sec-websocket-version", "8"}, {"sec-websocket-origin", "https://draft.example"}}
+	request, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", connect[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.None)
+	testing.expect(t, request.has_origin && request.origin == "https://draft.example", "the extended CONNECT's draft origin")
+	testing.expect_value(t, request.version, VERSION_DRAFT_8)
 }
 
 @(test)

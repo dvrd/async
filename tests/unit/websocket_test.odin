@@ -136,10 +136,11 @@ ws_memory_session :: proc(t: ^testing.T, s: ^WS_Session, r: ^Runtime, m: ^WS_Mem
 	testing.expect_value(t, ws_session_bind_ops(s, WS_MEMORY_OPS, m, r, .Custom, nil), nil)
 }
 
-// Queues one frame from the peer: masked when the peer is a client.
-ws_memory_send :: proc(m: ^WS_Memory, fin: bool, opcode: websocket.Opcode, payload: []u8, masked := true) {
+// Queues one frame from the peer: masked when the peer is a client; version
+// is the peer's, for the Close codes it may send.
+ws_memory_send :: proc(m: ^WS_Memory, fin: bool, opcode: websocket.Opcode, payload: []u8, masked := true, version := websocket.VERSION_RFC) {
 	wire: [256]u8
-	n, error := websocket.frame_encode(wire[:], fin, opcode, payload, {1, 2, 3, 4}, masked)
+	n, error := websocket.frame_encode(wire[:], fin, opcode, payload, {1, 2, 3, 4}, masked, version)
 	assert(error == .None)
 	append(&m.inbound, ..wire[:n])
 }
@@ -614,6 +615,74 @@ ws_session_client_refuses_a_masked_frame :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Protocol_Error)
 	testing.expect_value(t, m.close.frame, websocket.Frame_Error.Unexpected_Masking)
 	testing.expect(t, !m.close.clean)
+}
+
+// A session a server accepted at version 8 or 7 (the hybi drafts) speaks
+// their close codes: a frame too big closes with 1004 in place of 1009, a
+// version 7 peer's invalid UTF-8 with 1002 in place of 1007, and a peer's
+// 1004 is a valid Close, echoed and reported as its code. WS_Close.code is
+// the code sent on the wire.
+@(test)
+ws_draft_session_speaks_the_drafts_close_codes :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+
+	// Too big, to a version 8 peer.
+	{
+		m: WS_Memory
+		defer ws_memory_free(&m)
+		s: WS_Session
+		ws_memory_session(t, &s, &r, &m, .Server, {max_frame_bytes = 8})
+		defer ws_session_destroy(&s)
+		s._version = websocket.VERSION_DRAFT_8
+		ws_memory_send(&m, true, .Binary, make([]u8, 16, context.temp_allocator))
+		_ = ws_session_resume(&s)
+		ws_expect_close_code(t, &m, 1004)
+		testing.expect_value(t, s._close.reason, WS_Close_Reason.Too_Big)
+		testing.expect_value(t, s._sent_code, 1004)
+	}
+	// Invalid UTF-8, to a version 7 peer.
+	{
+		m: WS_Memory
+		defer ws_memory_free(&m)
+		s: WS_Session
+		ws_memory_session(t, &s, &r, &m, .Server, {})
+		defer ws_session_destroy(&s)
+		s._version = websocket.VERSION_DRAFT_7
+		ws_memory_send(&m, true, .Text, []u8{0xff, 0xfe})
+		_ = ws_session_resume(&s)
+		ws_expect_close_code(t, &m, 1002)
+		testing.expect_value(t, s._close.reason, WS_Close_Reason.Invalid_Data)
+	}
+	// A version 8 peer's 1004 is a valid Close; a version 13 peer's is not.
+	for version in ([]int{websocket.VERSION_DRAFT_8, websocket.VERSION_RFC}) {
+		m: WS_Memory
+		defer ws_memory_free(&m)
+		s: WS_Session
+		ws_memory_session(t, &s, &r, &m, .Server, {})
+		defer ws_session_destroy(&s)
+		s._version = version
+		// The peer's Close 1004, as a draft peer frames it.
+		ws_memory_send(&m, true, .Close, []u8{0x03, 0xec}, true, websocket.VERSION_DRAFT_8)
+		m.inbound_end = true
+		for _ in 0 ..< 8 {
+			if ws_session_resume(&s) == .Done {
+				break
+			}
+		}
+		if version == websocket.VERSION_RFC {
+			ws_expect_close_code(t, &m, 1002)
+			testing.expect_value(t, m.close.reason, WS_Close_Reason.Protocol_Error)
+			testing.expect_value(t, m.close.frame, websocket.Frame_Error.Invalid_Close_Code)
+			continue
+		}
+		ws_expect_close_code(t, &m, 1004)
+		testing.expect_value(t, m.close.reason, WS_Close_Reason.Peer_Close)
+		testing.expect(t, m.close.clean)
+		testing.expect_value(t, m.close.code, 1004)
+		testing.expect_value(t, m.close.peer_code, 1004)
+	}
 }
 
 // on_close may destroy the session: the step returns .Done and touches it no

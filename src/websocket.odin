@@ -215,6 +215,9 @@ WS_Session :: struct {
 	_runtime:          ^Runtime,
 	_config:           WS_Session_Config,
 	_role:             WS_Role,
+	// The Sec-WebSocket-Version the handshake agreed on: websocket.VERSION_RFC,
+	// or a draft a server accepted, whose close codes differ.
+	_version:          int,
 	_allocator:        mem.Allocator,
 	_binding:          budget.Binding,
 	_tunnel:           WS_Tunnel,
@@ -376,6 +379,7 @@ ws_session_init :: proc(s: ^WS_Session, role: WS_Role, config: WS_Session_Config
 	candidate := WS_Session {
 		_config    = resolved,
 		_role      = role,
+		_version   = websocket.VERSION_RFC,
 		_allocator = resolved.allocator,
 	}
 	if budget.managed(resolved.scope) {
@@ -731,7 +735,7 @@ ws_session_close :: proc(s: ^WS_Session, code: u16, reason: string) -> Error {
 	payload: [125]u8
 	payload[0], payload[1] = u8(code >> 8), u8(code)
 	n := 2 + copy(payload[2:], reason)
-	if websocket.close_payload_validate(payload[:n]) != .None {
+	if websocket.close_payload_validate(payload[:n], s._version) != .None {
 		return General_Error.Invalid_Config
 	}
 	if s._phase > .Open || s._close_queued {
@@ -1292,7 +1296,7 @@ ws_peer_close :: proc(s: ^WS_Session, payload: []u8) {
 	if len(payload) >= 2 {
 		s._peer_code = u16(payload[0]) << 8 | u16(payload[1])
 	}
-	if failure := websocket.close_payload_validate(payload); failure != .None {
+	if failure := websocket.close_payload_validate(payload, s._version); failure != .None {
 		s._close.frame = failure
 		if failure == .Invalid_UTF8 {
 			ws_protocol_close(s, 1007, .Invalid_Data)
@@ -1313,9 +1317,11 @@ ws_peer_close :: proc(s: ^WS_Session, payload: []u8) {
 }
 
 // Closes for a violation or a timeout: queued output is dropped, nothing more
-// is parsed after a violation, and a Close with code is sent.
+// is parsed after a violation, and a Close with code (RFC 6455's; a draft
+// peer gets its own, close_code_for_version) is sent.
 @(private)
 ws_protocol_close :: proc(s: ^WS_Session, code: u16, reason: WS_Close_Reason) {
+	wire := websocket.close_code_for_version(code, s._version)
 	if s._close.reason == .None || s._close.reason == .Peer_Close || s._close.reason == .Local_Close {
 		s._close.reason = reason
 	}
@@ -1331,7 +1337,7 @@ ws_protocol_close :: proc(s: ^WS_Session, code: u16, reason: WS_Close_Reason) {
 		s._drop_outputs = true
 		return
 	}
-	payload := [2]u8{u8(code >> 8), u8(code)}
+	payload := [2]u8{u8(wire >> 8), u8(wire)}
 	ws_queue_close(s, payload[:], true)
 }
 
@@ -1469,7 +1475,7 @@ ws_encode :: proc(s: ^WS_Session, fin: bool, opcode: websocket.Opcode, payload: 
 	if masked {
 		crypto.rand_bytes(mask[:])
 	}
-	n, failure := websocket.frame_encode(s._wire, fin, opcode, payload, mask, masked)
+	n, failure := websocket.frame_encode(s._wire, fin, opcode, payload, mask, masked, s._version)
 	assert(failure == .None)
 	s._wire_at, s._wire_used = 0, n
 	s._wire_what = what
@@ -2149,8 +2155,9 @@ ws_h3_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) -> Resu
 
 // What the server's policy decides for an upgrade request.
 WS_Accept_Policy :: struct {
-	// Whether a request that carries Origin may open a session. Nil refuses
-	// every request with an Origin (403); requests without one pass.
+	// Whether a request that carries Origin (Sec-WebSocket-Origin on a
+	// version 8 or 7 request) may open a session. Nil refuses every request
+	// with an Origin (403); requests without one pass.
 	origin:             proc(origin: string, user: rawptr) -> bool,
 	// The subprotocol to select from the offer, "" for none; false refuses the
 	// request (400). Nil selects none. A name not offered refuses it too.
@@ -2203,6 +2210,7 @@ ws_accept_h1 :: proc(
 	if error := ws_session_init(s, .Server, config); error != nil {
 		return {}, error
 	}
+	s._version = upgrade.version
 	s._protocol_n = copy(s._protocol[:], protocol)
 	accept := websocket.upgrade_accept_encoded(upgrade.key)
 	headers: [3]http.Header
@@ -2264,6 +2272,7 @@ ws_accept_h2 :: proc(
 	} else if s._phase != .Unbound {
 		return {}, .Wrong_Phase
 	}
+	s._version = upgrade.version
 	s._protocol_n = copy(s._protocol[:], protocol)
 	headers: [1]http.Header
 	n := websocket.upgrade_response_headers("", ws_session_protocol(s), headers[:])
@@ -2325,6 +2334,7 @@ ws_accept_h3 :: proc(
 	if error := ws_session_init(s, .Server, config); error != nil {
 		return {}, error
 	}
+	s._version = upgrade.version
 	s._protocol_n = copy(s._protocol[:], protocol)
 	headers: [1]http.Header
 	n := websocket.upgrade_response_headers("", ws_session_protocol(s), headers[:])

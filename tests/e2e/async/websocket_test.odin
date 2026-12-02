@@ -752,7 +752,9 @@ ws_h1_prefetched_first_frame_and_refusal :: proc(t: ^testing.T) {
 // refused with 400 and no 101: the handshake is a GET (RFC 6455 section 4.1),
 // whose content has no defined semantics (RFC 9110 section 9.3.1), and bytes
 // after the head would be read as frames. An Origin the accept policy
-// rejects is refused with 403 (RFC 6455 section 4.2.1).
+// rejects is refused with 403 (RFC 6455 section 4.2.1), also when a version 8
+// client (hybi draft 08-10) carries it in Sec-WebSocket-Origin, the drafts'
+// name for the field.
 @(test)
 ws_h1_upgrade_refused_for_a_body_or_a_foreign_origin :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -777,14 +779,18 @@ ws_h1_upgrade_refused_for_a_body_or_a_foreign_origin :: proc(t: ^testing.T) {
 	head, _, answered := wse_raw_upgrade(site.port, "13", "", "Origin: http://evil.example\r\n\r\n")
 	testing.expect(t, answered, "the foreign origin was answered")
 	testing.expectf(t, strings.has_prefix(head, "HTTP/1.1 403 "), "foreign origin: %q", head)
+	draft, _, draft_answered := wse_raw_upgrade(site.port, "8", "", "Sec-WebSocket-Origin: http://evil.example\r\n\r\n")
+	testing.expect(t, draft_answered, "the draft's foreign origin was answered")
+	testing.expectf(t, strings.has_prefix(draft, "HTTP/1.1 403 "), "draft foreign origin: %q", draft)
 	wse_site_stop(t, site)
-	testing.expect_value(t, site.accepted, len(bodies) + 1)
+	testing.expect_value(t, site.accepted, len(bodies) + 2)
 	for i in 0 ..< min(site.accepted, len(bodies)) {
 		testing.expect_value(t, site.conns[i].refusal.status, 400)
 		testing.expect_value(t, site.conns[i].refusal.upgrade, websocket.Upgrade_Error.Unexpected_Field)
 	}
-	if site.accepted == len(bodies) + 1 {
+	if site.accepted == len(bodies) + 2 {
 		testing.expect_value(t, site.conns[len(bodies)].refusal.upgrade, websocket.Upgrade_Error.Invalid_Origin)
+		testing.expect_value(t, site.conns[len(bodies) + 1].refusal.upgrade, websocket.Upgrade_Error.Invalid_Origin)
 	}
 	wse_site_free(site)
 	wse_end_runtime(t, r)
