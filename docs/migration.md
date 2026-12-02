@@ -44,6 +44,10 @@ The client, which never sends MAX_PUSH_ID, closed the connection with H3_ID_ERRO
 ### A CONNECT response head that cannot fit the tunnel's buffer fails the tunnel
 
 The HTTP/3 client decoded a CONNECT (and extended CONNECT, so `ws_connect_h3`) response head with an 8192-octet cap into an 8192-octet stream buffer, so a head of 8190 to 8192 octets passed the cap, never fit behind its 3-octet frame header, and once the buffer filled the whole lane and every tunnel on it failed with `.Body_Limit` (`"frame limit"`), no CONNECTION_CLOSE sent, while a larger head failed only that tunnel. The frame header is now read first and a frame whose payload does not fit the buffer fails the tunnel, as one over the cap does. **Hosts check:** nothing, unless a log matched `.Body_Limit` for a tunnel whose server sends heads of that size.
+### A pushed request with an unsafe method is refused
+
+A PUSH_PROMISE whose `:method` was not safe (POST, PUT, DELETE, CONNECT, an unknown token) was offered to the client as a `Promise_Event`, though RFC 9113 section 8.4.1 requires a stream error of type PROTOCOL_ERROR on the promised stream. The engine now resets the promised stream with PROTOCOL_ERROR unless the method is GET, HEAD, OPTIONS or TRACE (RFC 9110 section 9.2.1). **Hosts check:** nothing.
+
 ### The HTTP/2 client tolerates Content-Length on a 1xx or 204 response
 
 A response with a 1xx or 204 status that carried a `content-length` field was malformed to the HTTP/2 engine (RST_STREAM with PROTOCOL_ERROR, the response lost), though RFC 9110 section 8.6 binds the sender and the HTTP/1.1 and HTTP/3 clients of this library read such a response; nginx and many frameworks send `content-length: 0` on a 204. The engine now takes the field as received on both (`http2.headers_validate` reports it in `Header_Summary.content_length`; DATA after a 204 stays a PROTOCOL_ERROR) and still refuses to send one (`http2.message_headers` in the `.Send` direction). **Hosts check:** nothing, unless a test expected the reset.

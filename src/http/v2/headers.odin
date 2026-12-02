@@ -562,6 +562,11 @@ promise_receive_validate :: proc(
 	if !summary.authority_present {
 		return {}, {}, Error_Code.Protocol_Error
 	}
+	// A promised request must be safe (RFC 9113 section 8.4.1): GET, HEAD,
+	// OPTIONS or TRACE (RFC 9110 section 9.2.1).
+	if summary.method != "GET" && summary.method != "HEAD" && summary.method != "OPTIONS" && summary.method != "TRACE" {
+		return {}, {}, Error_Code.Protocol_Error
+	}
 	if length, present := summary.content_length.?; present && length != 0 {
 		return {}, {}, Error_Code.Protocol_Error
 	}

@@ -725,6 +725,30 @@ h2_message_review_regressions :: proc(t: ^testing.T) {
 	testing.expect_value(t, state, before)
 }
 
+// A PUSH_PROMISE whose :method is not safe is a stream PROTOCOL_ERROR on the
+// promised stream (RFC 9113 section 8.4.1); the safe methods are GET, HEAD,
+// OPTIONS and TRACE (RFC 9110 section 9.2.1).
+@(test)
+h2_promise_with_an_unsafe_method_is_refused :: proc(t: ^testing.T) {
+	c: Connection
+	config := test_receive_config(.Client)
+	assert(connection_init(&c, config, {promise_policy = .Offer, header_sections = 2}, rt.heap_allocator()) == nil)
+	defer assert(connection_destroy(&c) == nil)
+	fields := [4]hpack.Field{{":method", "GET", false}, {":scheme", "https", false}, {":authority", "example.test", false}, {":path", "/", false}}
+
+	for method in ([]string{"GET", "HEAD", "OPTIONS", "TRACE"}) {
+		fields[0].value = method
+		_, _, error := promise_receive_validate(c._state, fields[:])
+		testing.expectf(t, error == nil, "%s refused: %v", method, error)
+	}
+
+	for method in ([]string{"POST", "PUT", "DELETE", "PATCH", "CONNECT", "PURGE", "get"}) {
+		fields[0].value = method
+		_, _, error := promise_receive_validate(c._state, fields[:])
+		testing.expectf(t, error == Error_Code.Protocol_Error, "%s accepted: %v", method, error)
+	}
+}
+
 @(test)
 h2_push_state :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
