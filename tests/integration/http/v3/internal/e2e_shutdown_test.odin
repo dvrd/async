@@ -104,32 +104,24 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 			data  = &sink_state,
 			write = e2e_sink_write,
 		}
-		e2e_exchange(f, pool, {method = "POST", target = "/wait/200", body = make([]u8, 5000, context.temp_allocator)}, budget = 5 * time.Second, result = result)
+		e2e_exchange(f, pool, {method = "POST", target = "/wait/200", body = make([]u8, 5000, context.temp_allocator)}, result = result)
 		testing.expectf(t, result.error == .None && result.status == 200 && string(result.body[:result.body_len]) == "late", "%s: the request in flight: %v %q status %d after %v", what, result.error, e2e_reason(result), result.status, time.since(started))
 		testing.expectf(t, result.handshakes == 1, "%s: the request in flight changed connection", what)
 		_ = sink
 
 		started = time.now()
-		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, budget = 3 * time.Second, result = result)
+		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
 	} else {
 		// The GOAWAY reaches the idle client before the next request. A
 		// request the client sends before it took the GOAWAY in is served on
 		// the old connection, as it should be (live_begin_shutdown), so the
 		// test waits for the client to have it, not for a guessed time: the
 		// listener's thread may not run the hook for longer than any such
-		// guess under load.
-		until := time.time_add(time.now(), 3 * time.Second)
-		received := false
+		// guess under load. The wait's bound is a hang guard.
+		until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 
-		for !received && time.diff(time.now(), until) > 0 {
+		for !e2e_goaway_received(pool) && time.diff(time.now(), until) > 0 {
 			e2e_pump(pool)
-
-			for slot in pool.slots {
-				if slot.client != nil && slot.client.shutdown.received {
-					received = true
-				}
-			}
-
 			time.sleep(2 * time.Millisecond)
 		}
 
@@ -137,12 +129,12 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 		fired := hook.fired
 		sync.unlock(&f.lock)
 
-		if !testing.expectf(t, received, "%s: the idle client never took in the GOAWAY (shutdown ran %v)", what, fired) {
+		if !testing.expectf(t, e2e_goaway_received(pool), "%s: the idle client never took in the GOAWAY (shutdown ran %v)", what, fired) {
 			return
 		}
 
 		started = time.now()
-		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, budget = 3 * time.Second, result = result)
+		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
 	}
 
 	testing.expectf(t, hook.fired, "%s: the shutdown never ran", what)
@@ -151,7 +143,7 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 	// The request after GOAWAY. A retry is allowed when it was rejected.
 	for attempt := 0; result.error == .Request_Rejected && attempt < 2; attempt += 1 {
 		started = time.now()
-		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, budget = 3 * time.Second, result = result)
+		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
 		took = time.since(started)
 	}
 
@@ -171,7 +163,7 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 	}
 
 	// The drained connection goes away on both ends without an error.
-	until := time.time_add(time.now(), 3 * time.Second)
+	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	want := 1 if mode == .Peer_Goaway else 0
 
 	for time.diff(time.now(), until) > 0 {
@@ -211,11 +203,21 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 	sync.unlock(&f.lock)
 }
 
+// Whether a lane of the pool has read its server's GOAWAY.
+e2e_goaway_received :: proc(pool: ^Pool) -> bool {
+	for slot in pool.slots {
+		if slot.client != nil && slot.client.shutdown.received {
+			return true
+		}
+	}
+
+	return false
+}
+
 // Scenario 6a: GOAWAY from the server, per connection and from a draining
 // listener, with a request in flight and with the connection idle.
 @(test)
 e2e_server_goaway_idle_and_in_flight :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
 
 	for mode in E2E_Shutdown_Mode {
 		for in_flight in ([?]bool{false, true}) {
@@ -244,7 +246,6 @@ e2e_drain_cancel :: proc(data: rawptr) -> bool {
 // tunnels open.
 @(test)
 e2e_pool_drain_and_close_with_work_open :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
 	x: E2E_Tunnel_Fixture
 
 	if !e2e_tunnel_fixture(t, &x, 2) {
@@ -271,24 +272,29 @@ e2e_pool_drain_and_close_with_work_open :: proc(t: ^testing.T) {
 		pool = x.pool,
 		sink = &sink_state,
 	}
-	e2e_exchange(x.f, x.pool, {method = "GET", target = "/fix/100000", body_sink = &sink, max_response_bytes = 1 << 20, cancel = e2e_drain_cancel, cancel_data = &drain}, budget = 6 * time.Second, result = x.result)
+	e2e_exchange(x.f, x.pool, {method = "GET", target = "/fix/100000", body_sink = &sink, max_response_bytes = 1 << 20, cancel = e2e_drain_cancel, cancel_data = &drain}, result = x.result)
 	testing.expect(t, drain.fired, "the drain never began")
 	testing.expectf(t, x.result.error == .None && sink_state.bytes == 100000 && sink_state.bad_at < 0 && sink_state.finals == 1, "exchange across pool_drain: %v %q %d bytes", x.result.error, e2e_reason(x.result), sink_state.bytes)
 
-	// Nothing new is admitted, promptly.
-	started := time.now()
-	e2e_exchange(x.f, x.pool, {method = "GET", target = "/fix/300"}, budget = 3 * time.Second, result = x.result)
+	// Nothing new is admitted: the pool refuses the request itself, without
+	// opening a connection for it (and so without waiting on the network).
+	sync.lock(&x.f.lock)
+	admitted := x.f.listener.admitted
+	sync.unlock(&x.f.lock)
+	e2e_exchange(x.f, x.pool, {method = "GET", target = "/fix/300"}, result = x.result)
 	testing.expectf(t, x.result.error == .Capacity || x.result.error == .Request_Rejected, "request on a draining pool: %v %q", x.result.error, e2e_reason(x.result))
-	testing.expectf(t, time.since(started) < 500 * time.Millisecond, "request on a draining pool took %v", time.since(started))
+	sync.lock(&x.f.lock)
+	testing.expectf(t, x.f.listener.admitted == admitted, "a request on a draining pool opened a connection (%d admitted, %d before)", x.f.listener.admitted, admitted)
+	sync.unlock(&x.f.lock)
 	extra := new(Client_Connect)
 	defer free(extra)
-	refused := e2e_tunnel_open(x.f, x.pool, "/tunnel/echo", extra, 3 * time.Second)
+	refused := e2e_tunnel_open(x.f, x.pool, "/tunnel/echo", extra)
 	testing.expectf(t, refused == .Capacity || refused == .Request_Rejected, "tunnel on a draining pool: %v", refused)
 
 	// The tunnels that were open keep working through the drain.
 	for &tunnel, index in tunnels {
 		_ = pool_maintain(x.pool, time.time_add(time.now(), 100 * time.Millisecond))
-		r := e2e_tunnel_run(&tunnel, 20000, 20000, false, false, 5 * time.Second)
+		r := e2e_tunnel_run(&tunnel, 20000, 20000, false, false, E2E_EXCHANGE_WAIT)
 		testing.expectf(t, r.error == .None && r.received == 20000 && r.bad_at < 0, "tunnel %d during the drain: %v received %d (cancelled %v failed %v)", index, r.error, r.received, tunnel.stream.cancelled, tunnel.stream.failed)
 	}
 
@@ -296,12 +302,12 @@ e2e_pool_drain_and_close_with_work_open :: proc(t: ^testing.T) {
 
 	// They close; the drain then finishes and the server's connection ends.
 	for &tunnel, index in tunnels {
-		r := e2e_tunnel_run(&tunnel, 0, 0, true, true, 3 * time.Second)
+		r := e2e_tunnel_run(&tunnel, 0, 0, true, true, E2E_EXCHANGE_WAIT)
 		testing.expectf(t, r.error == .None && r.ended, "tunnel %d close during the drain: %v ended %v", index, r.error, r.ended)
 		client_connect_detach(&tunnel)
 	}
 
-	until := time.time_add(time.now(), 4 * time.Second)
+	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	maintain := Client_Error.None
 
 	for time.diff(time.now(), until) > 0 {
@@ -329,7 +335,6 @@ e2e_pool_drain_and_close_with_work_open :: proc(t: ^testing.T) {
 
 @(test)
 e2e_pool_close_with_tunnels_open_releases_the_server :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	x: E2E_Tunnel_Fixture
 
 	if !e2e_tunnel_fixture(t, &x, 2) {
@@ -345,7 +350,7 @@ e2e_pool_close_with_tunnels_open_releases_the_server :: proc(t: ^testing.T) {
 			return
 		}
 
-		r := e2e_tunnel_run(&tunnel, 5000, 5000, false, false, 5 * time.Second)
+		r := e2e_tunnel_run(&tunnel, 5000, 5000, false, false, E2E_EXCHANGE_WAIT)
 		testing.expect(t, r.error == .None && r.received == 5000)
 	}
 
@@ -362,11 +367,11 @@ e2e_pool_close_with_tunnels_open_releases_the_server :: proc(t: ^testing.T) {
 	}
 
 	// The closed pool serves again on a new connection.
-	e2e_exchange(x.f, x.pool, {method = "GET", target = "/fix/300"}, budget = 3 * time.Second, result = x.result)
+	e2e_exchange(x.f, x.pool, {method = "GET", target = "/fix/300"}, result = x.result)
 	testing.expectf(t, x.result.error == .None && x.result.body_len == 300, "request after pool_close: %v %q", x.result.error, e2e_reason(x.result))
 
 	// The server learns the old connection is gone and frees its tunnels.
-	until := time.time_add(time.now(), 2 * time.Second)
+	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 
 	for time.diff(time.now(), until) > 0 {
 		sync.lock(&x.f.lock)
