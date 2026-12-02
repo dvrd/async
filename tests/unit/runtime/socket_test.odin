@@ -9,7 +9,8 @@ import "core:time"
 @(test)
 connect_keeps_waiter_layout_and_handle_storage_bounded :: proc(t: ^testing.T) {
 	when size_of(rawptr) == 8 {
-		testing.expect_value(t, size_of(Waiter), 56)
+		// One cache line, with the cutoff of the recorded expiry.
+		testing.expect_value(t, size_of(Waiter), 64)
 		testing.expect_value(t, size_of(Connecting_Socket), 40)
 	}
 }
@@ -37,9 +38,14 @@ stream_union_retains_directions_and_accounts_earliest_wake_once :: proc(t: ^test
 	testing.expect_value(t, e, nil)
 	testing.expect_value(t, p.ready, bit_set[Direction]{})
 	p.expired = {.Read, .Write}
+	p.expired_at = 100
 	e = stream_wait_locked(&r, p, {.Read}, 100)
 	testing.expect_value(t, e, .Deadline_Exceeded)
 	testing.expect_value(t, p.expired, bit_set[Direction]{.Write})
+	// A later deadline drops the recorded expiry and waits again.
+	e = stream_wait_locked(&r, p, {.Write}, 200)
+	testing.expect_value(t, e, .Pending)
+	testing.expect_value(t, p.expired, bit_set[Direction]{})
 	clear_wait_locked(&r, p)
 	testing.expect_value(t, r.deadline_waiters, 0)
 }
@@ -207,11 +213,17 @@ operations_time_out_or_return_before_touching_the_descriptor :: proc(t: ^testing
 	n, error = write(f.live, buffer[:], passed)
 	testing.expect(t, n == 0 && error == .Deadline_Exceeded)
 	testing.expect_value(t, f.slot.expired, Directions{})
-	// Without a deadline a recorded expiry still times out once.
+	// A cleared or later deadline wins over a recorded expiry, as in Go: the
+	// expiry is dropped and the descriptor is reached (-1 is EBADF).
 	f.slot.expired = {.Write}
+	f.slot.expired_at = reactor_now(&f.r.reactor)
 	parts := [2][]u8{{}, buffer[:]}
 	n, error = write_parts(f.live, parts[:])
-	testing.expect(t, n == 0 && error == .Deadline_Exceeded)
+	testing.expect(t, n == 0 && error == Platform_Error.EBADF)
+	testing.expect_value(t, f.slot.expired, Directions{})
+	f.slot.expired = {.Write}
+	n, error = write(f.live, buffer[:], deadline_after(&f.r, time.Hour))
+	testing.expect(t, n == 0 && error == Platform_Error.EBADF)
 	testing.expect_value(t, f.slot.expired, Directions{})
 	n, error = read(f.live, buffer[:], {epoch = f.r.epoch + 1, at = 1})
 	testing.expect(t, n == 0 && error == .Invalid_Config)
@@ -266,7 +278,8 @@ accept_and_send_udp_time_out_on_a_passed_deadline :: proc(t: ^testing.T) {
 }
 
 // wait_stream arms every named direction with one cutoff, reports a ready
-// direction at once and consumes an expiry; wait_datagram needs a datagram.
+// direction at once and consumes an expiry, which times it out only under a
+// deadline no later than the one that fired; wait_datagram needs a datagram.
 @(test)
 wait_stream_arms_reports_readiness_and_consumes_expiry :: proc(t: ^testing.T) {
 	f: Slot_Fixture
@@ -280,9 +293,10 @@ wait_stream_arms_reports_readiness_and_consumes_expiry :: proc(t: ^testing.T) {
 	f.slot.expired = {.Read, .Write}
 	testing.expect_value(t, wait_stream(f.live, true, false, {epoch = f.r.epoch, at = 1}), .Deadline_Exceeded)
 	testing.expect_value(t, f.slot.expired, Directions{.Write})
-	testing.expect_value(t, wait_stream(f.live, false, true), .Deadline_Exceeded)
+	// Without a deadline the recorded expiry is dropped and the wait arms.
+	testing.expect_value(t, wait_stream(f.live, false, true), .Pending)
 	testing.expect_value(t, f.slot.expired, Directions{})
-	testing.expect_value(t, f.slot.waiting, Directions{})
+	testing.expect_value(t, f.slot.waiting, Directions{.Write})
 	testing.expect_value(t, wait_stream(f.live, true, true), .Pending)
 	testing.expect_value(t, f.slot.waiting, Directions{.Read, .Write})
 	testing.expect_value(t, f.r.reactor.deadline_waiters, 0)

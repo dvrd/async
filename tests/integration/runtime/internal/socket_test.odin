@@ -218,6 +218,7 @@ Datagram_Wait_Node :: struct {
 	invalid, wrong_kind: Error,
 	stream_wrong_kind:   Error,
 	writable:            Error,
+	deadline:            Deadline,
 	completed:           sync.Sema,
 }
 
@@ -228,8 +229,12 @@ datagram_wait_resume :: proc(data: rawptr) -> Resume_Result {
 		switch n.phase {
 		case 0:
 			// No datagram yet: a short read wait parks, and its expiry is
-			// reported once by the next wait.
-			error := wait_datagram(n.socket, true, false, deadline_after(n.runtime, 20 * time.Millisecond))
+			// reported once by the next wait under the same deadline (a later
+			// one would drop it).
+			if n.deadline == {} {
+				n.deadline = deadline_after(n.runtime, 20 * time.Millisecond)
+			}
+			error := wait_datagram(n.socket, true, false, n.deadline)
 			if error == .Pending {
 				n.pendings += 1
 				return .Waiting

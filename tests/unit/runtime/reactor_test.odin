@@ -34,7 +34,8 @@ deadline_index_survives_growth_and_all_unlink_positions :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.reactor.deadline_waiters, 0)
 
 	when size_of(rawptr) == 8 {
-		testing.expect_value(t, size_of(Waiter), 56)
+		// 56 before it recorded the cutoff of an expiry (expired_at).
+		testing.expect_value(t, size_of(Waiter), 64)
 		// 328 before the scheduler gained its dedicated poller thread handle
 		// and its count of parked workers; 344 before last_error became a
 		// union.
@@ -92,6 +93,7 @@ deadline_index_poll_expires_multiple_entries_without_skipping_neighbors :: proc(
 
 		for &slot, i in r.reactor.slots[:4] {
 			testing.expect(t, (.Read in slot.expired) == (i != 2))
+			testing.expect_value(t, slot.expired_at, i64(1) if i != 2 else 0)
 			clear_wait_locked(&r.reactor, &slot)
 			slot.task = nil
 		}

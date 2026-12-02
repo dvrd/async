@@ -191,6 +191,9 @@ The server refused an upgrade whose `Sec-WebSocket-Version` was not 13 with 426.
 ### A WebSocket text frame fails at its first invalid UTF-8 byte
 
 A session checked a text frame for UTF-8 once the frame was complete, so a long frame whose first bytes were ill-formed was read and buffered up to `max_frame_bytes` before the session closed with 1007. The payload is now scanned as each chunk is copied in, and the session closes with 1007 at the first ill-formed byte, the rest of the frame unread (RFC 6455 section 8.1; Autobahn 6.4.3 and 6.4.4 now pass strictly). `websocket.message_receive` is the step a caller of `message_prepare` uses to scan a chunk; `message_finish` still scans whatever was not. **Hosts check:** nothing to change; `WS_Close.message` is `.Invalid_UTF8` as before.
+### A later or cleared deadline drops an expiry the reactor recorded
+
+When the reactor timed out a socket wait, it recorded the expiry for that direction, and the next operation in that direction (`read`, `write`, `write_parts`, `accept`, `receive_udp`, `send_udp`, `wait_stream`, `wait_datagram`, `finish_connect`) returned `.Deadline_Exceeded` whatever deadline it passed, a later one or none included. An idle timer re-armed after activity seen in the same wake therefore failed once at the boundary. As with Go's `SetDeadline`, the expiry now stands only against a deadline no later than the one that fired: a later deadline, or none, drops it and the operation runs. An operation with the same deadline still reports the expiry once. **Hosts check:** a task that recomputes a relative deadline (`deadline_after(r, d)`) on every resume and relied on the next call to report the expiry now waits again instead; keep the deadline in the task's state and pass the same value until it fires.
 
 ### An HTTP/2 peer that answers no PING no longer holds the output back
 
