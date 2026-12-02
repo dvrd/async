@@ -56,7 +56,8 @@ mtls_start :: proc(
 		}
 		assert(event.kind != .Fatal)
 		if event.kind == .Handshake_Bytes {
-			if event.bytes[0] == 13 && len(event.bytes) == 19 {
+			request := SERVER_CERTIFICATE_REQUEST
+			if bytes.equal(event.bytes, request[:]) {
 				requested = true
 			}
 			transcript_update(&transcript, event.bytes)

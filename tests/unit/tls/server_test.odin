@@ -3878,3 +3878,74 @@ server_early_data_needs_the_first_psk_identity :: proc(t: ^testing.T) {
 		testing.expectf(t, early == !second, "second %v: early data %v", second, early)
 	}
 }
+
+// RFC 8446 section 4.3.2: the CertificateRequest's signature_algorithms is
+// what the server verifies in the client's CertificateVerify. It lists every
+// TLS 1.3 scheme the server checks (P-256, P-384, RSA-PSS-RSAE SHA-256/384/
+// 512, Ed25519); signature_algorithms_cert adds PKCS#1 v1.5 for the chain
+// (section 4.2.3). With only three schemes a client whose key is P-384 or
+// signs with PSS-SHA384 had nothing to answer with.
+@(test)
+server_certificate_request_lists_every_verifiable_scheme :: proc(t: ^testing.T) {
+	wire := SERVER_CERTIFICATE_REQUEST
+	testing.expect_value(t, wire[0], u8(Handshake_Type.Certificate_Request))
+	testing.expect_value(t, handshake_body_size(wire[:]) + 4, len(wire))
+	testing.expect_value(t, wire[4], u8(0)) // Empty context.
+	testing.expect_value(t, int(hello_u16(wire[:], 5)), len(wire) - 7)
+	lists: [2][dynamic]Signature_Scheme
+	defer {delete(lists[0]); delete(lists[1])}
+	for at := 7; at < len(wire); {
+		kind, size := hello_u16(wire[:], at), int(hello_u16(wire[:], at + 2))
+		testing.expect_value(t, int(hello_u16(wire[:], at + 4)), size - 2)
+		list := &lists[0] if kind == 13 else &lists[1]
+		testing.expect(t, kind == 13 || kind == 50)
+		for i := at + 6; i < at + 4 + size; i += 2 {
+			append(list, Signature_Scheme(hello_u16(wire[:], i)))
+		}
+		at += 4 + size
+	}
+	testing.expect(t, slice_equal(lists[0][:], SERVER_CLIENT_VERIFY_SCHEMES))
+	certificate_schemes := [?]Signature_Scheme{.Rsa_Pkcs1_Sha256, .Rsa_Pkcs1_Sha384, .Rsa_Pkcs1_Sha512}
+	testing.expect_value(t, len(lists[1]), len(SERVER_CLIENT_VERIFY_SCHEMES) + len(certificate_schemes))
+	for scheme in SERVER_CLIENT_VERIFY_SCHEMES {
+		testing.expectf(t, signature_scheme_offered(lists[1][:], scheme), "%v for certificates", scheme)
+	}
+	for scheme in certificate_schemes {
+		testing.expectf(t, signature_scheme_offered(lists[1][:], scheme), "%v for certificates", scheme)
+		testing.expectf(t, !signature_scheme_offered(lists[0][:], scheme), "%v in a CertificateVerify", scheme)
+	}
+
+	// Each listed scheme verifies; one not listed is refused before the key.
+	keys := new(Scheme_Test_Keys)
+	defer free(keys)
+	scheme_test_keys_init(keys)
+	message: [dynamic]u8
+	defer delete(message)
+	for scheme in SIGNATURE_SCHEMES {
+		owner := new(Server_Handshake)
+		auth := new(Server_Client_Auth)
+		owner._client_auth = auth
+		transcript_init(&owner._transcript)
+		transcript_update(&owner._transcript, transmute([]u8)string("client hello .. certificate"))
+		digest_storage: [MAX_TRANSCRIPT_HASH_SIZE]u8
+		probe := owner._transcript
+		content_storage: [MAX_CERTIFICATE_VERIFY_INPUT_SIZE]u8
+		content := certificate_verify_content(content_storage[:], transcript_hash(&probe, digest_storage[:]), false)
+		scheme_test_sign(keys, scheme, content, &auth.certs, &message)
+		verified := server_client_auth_verify_signature(owner, message[:])
+		if signature_scheme_offered(SERVER_CLIENT_VERIFY_SCHEMES, scheme) {
+			testing.expectf(t, verified == nil, "%v: %v", scheme, verified)
+		} else {
+			testing.expectf(t, verified == Authentication_Error.Unsupported_Signature_Scheme, "%v: %v", scheme, verified)
+		}
+		free(auth)
+		free(owner)
+	}
+}
+
+@(private)
+slice_equal :: proc(a, b: []Signature_Scheme) -> bool {
+	if len(a) != len(b) {return false}
+	for value, i in a {if b[i] != value {return false}}
+	return true
+}

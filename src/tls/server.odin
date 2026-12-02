@@ -1945,7 +1945,7 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Error {
 		if owner._config.client_auth == nil || owner._config.client_auth.client_auth == .No_Client_Cert {
 			return server_flight_next(owner)
 		}
-		wire := [?]u8{13, 0, 0, 15, 0, 0, 12, 0, 13, 0, 8, 0, 6, 8, 4, 4, 3, 8, 7}
+		wire := SERVER_CERTIFICATE_REQUEST
 		return server_flight_bytes(owner, mem.slice_ptr(cast(^u8)(cast(rawptr)&wire), len(wire)))
 	case .Certificate_Header:
 		header: [8]u8
@@ -2437,6 +2437,36 @@ server_client_auth_verify_chain :: proc(owner: ^Server_Handshake, message: []u8)
 	return nil
 }
 
+// The schemes a client's CertificateVerify may use: every TLS 1.3 scheme
+// authentication_signature_check verifies (RSASSA-PKCS1-v1_5 is for
+// certificates only, RFC 8446 section 4.4.3). The certificates of its chain
+// may also be signed with PKCS#1 v1.5, which signature_algorithms_cert adds
+// (section 4.2.3), as Go's server lists them.
+@(rodata)
+@(private)
+SERVER_CLIENT_VERIFY_SCHEMES := []Signature_Scheme {
+	.Ecdsa_Secp256r1_Sha256,
+	.Ecdsa_Secp384r1_Sha384,
+	.Rsa_Pss_Rsae_Sha256,
+	.Rsa_Pss_Rsae_Sha384,
+	.Rsa_Pss_Rsae_Sha512,
+	.Ed25519,
+}
+
+// CertificateRequest (RFC 8446 section 4.3.2): an empty context,
+// signature_algorithms with SERVER_CLIENT_VERIFY_SCHEMES and
+// signature_algorithms_cert with those and rsa_pkcs1_sha256/384/512. A
+// client whose key signs with any of them can answer; with only the first
+// three, one with a P-384 or a PSS-SHA384 key had nothing to send.
+@(private)
+SERVER_CERTIFICATE_REQUEST :: [?]u8 {
+	13, 0, 0, 45, // CertificateRequest, 45 bytes.
+	0, // certificate_request_context
+	0, 42, // extensions
+	0, 13, 0, 14, 0, 12, 4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 8, 7,
+	0, 50, 0, 20, 0, 18, 4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 8, 7, 4, 1, 5, 1, 6, 1,
+}
+
 @(private)
 server_client_auth_verify_signature :: proc(owner: ^Server_Handshake, message: []u8) -> Error {
 	if len(message) < 8 || message[0] != 15 || handshake_body_size(message) + 4 != len(message) {
@@ -2447,7 +2477,7 @@ server_client_auth_verify_signature :: proc(owner: ^Server_Handshake, message: [
 		return Authentication_Error.Certificate_Verify_Length_Mismatch
 	}
 	scheme := Signature_Scheme(authentication_u16(message, 4))
-	if scheme != .Rsa_Pss_Rsae_Sha256 && scheme != .Ecdsa_Secp256r1_Sha256 && scheme != .Ed25519 {
+	if !signature_scheme_offered(SERVER_CLIENT_VERIFY_SCHEMES, scheme) {
 		// Not one the CertificateRequest listed.
 		return Authentication_Error.Unsupported_Signature_Scheme
 	}
