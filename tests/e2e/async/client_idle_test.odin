@@ -164,12 +164,15 @@ us_late_body :: proc(r: ^async.Server_Request, w: ^async.Server_Response, q: ^US
 }
 
 // The client task held, not the server silent: each protocol's exchange
-// reads five octets of /late-body, finds nothing and arms its 2 s body idle
-// bound; then the client's runtime, one worker, is held 5 s by another task
+// reads five octets of /late-body, finds nothing and arms its 4 s body idle
+// bound; then the client's runtime, one worker, is held 7 s by another task
 // while the server sends the other 95 octets into the socket. The bound
 // counts the time on its ticks, at most one (1 s) for a check that came
 // late because the client did not run (Idle_Clock), so the download
-// completes. Before, a 2 s wall-clock deadline had passed when the client
+// completes. The bound leaves the server some 10 s to send its 95 octets: at
+// 2 s, a server the loaded host ran late had not sent them when the client
+// ran again, and a client cannot tell that from a silent one. Before, a 4 s
+// wall-clock deadline had passed when the client
 // ran again, and the exchange failed with .Deadline_Exceeded with the rest
 // of the body waiting in its socket. A server that really is silent still
 // ends the exchange (client_body_idle_timeout_ends_a_stalled_body).
@@ -190,9 +193,9 @@ client_body_idle_timeout_spares_a_held_client :: proc(t: ^testing.T) {
 	port := site.app.port
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
-		{dial = dial, protocols = {.HTTP1}, body_idle_timeout = 2 * time.Second},
-		{dial = dial, protocols = {.H2}, body_idle_timeout = 2 * time.Second},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool, body_idle_timeout = 2 * time.Second},
+		{dial = dial, protocols = {.HTTP1}, body_idle_timeout = 4 * time.Second},
+		{dial = dial, protocols = {.H2}, body_idle_timeout = 4 * time.Second},
+		{dial = dial, protocols = {.H3}, h3_pool = &site.pool, body_idle_timeout = 4 * time.Second},
 	}
 	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
 	jobs := [?]UC_Job {
@@ -205,7 +208,7 @@ client_body_idle_timeout_spares_a_held_client :: proc(t: ^testing.T) {
 		configs = configs[:],
 		jobs    = jobs[:],
 	}
-	hog := H2O_Hog{hold = 5 * time.Second}
+	hog := H2O_Hog{hold = 7 * time.Second}
 	hog.task = {data = &hog, resume = h2o_hog_resume}
 	holder := thread.create_and_start_with_poly_data2(&client, &hog, proc(r: ^async.Runtime, hog: ^H2O_Hog) {
 		// The five octets were read and the bound armed by now; the rest
@@ -218,7 +221,7 @@ client_body_idle_timeout_spares_a_held_client :: proc(t: ^testing.T) {
 	thread.destroy(holder)
 	for &j in jobs {
 		want := expected[j.client]
-		log.infof("%v, the client held 5 s: %v, %d octets after %v", want, j.error, len(j.received), time.tick_diff(j.began, j.ended))
+		log.infof("%v, the client held 7 s: %v, %d octets after %v", want, j.error, len(j.received), time.tick_diff(j.began, j.ended))
 		testing.expectf(t, j.error == nil && len(j.received) == 100 && string(j.received[:5]) == "part\n", "%v: the download completed: %v, %d octets", want, j.error, len(j.received))
 		testing.expectf(t, j.protocol == want, "%v: ran on %v", want, j.protocol)
 	}
