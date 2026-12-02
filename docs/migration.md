@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### HTTP/3 takes an empty `:path` for a scheme other than http or https
+
+`section_check` refused an empty `:path` for every scheme, while RFC 9114 section 4.3.1 forbids it for `http` and `https` URIs only, in the words of RFC 9113 section 8.3.1, which the HTTP/2 check follows: a request with `:scheme: custom+v1` and an empty `:path` was H3_MESSAGE_ERROR over HTTP/3 and delivered over HTTP/2. HTTP/3 now takes it as HTTP/2 does; an http or https request still needs a `:path` starting with `/` (or `*` for OPTIONS). **Hosts check:** a handler that serves other schemes over HTTP/3 may see `request_path` empty, as it could over HTTP/2.
+
 ### HTTP/3 takes `te: Trailers` in any case
 
 `section_check` compared a request's `te` value with `trailers` byte for byte, so `TE: Trailers`, which `http.request_fields` lets a caller send (it lowercases the name, not the value) and the HTTP/2 server accepts, was H3_MESSAGE_ERROR on the HTTP/3 server. Transfer-coding names are case-insensitive (RFC 9112 section 7, RFC 9110 section 10.1.4), so the value is now compared without case, as HTTP/2's check does. The response and trailer rules (`te` is malformed there whatever its value) are unchanged. **Hosts check:** nothing.

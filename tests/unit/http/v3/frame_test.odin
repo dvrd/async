@@ -1309,6 +1309,13 @@ h3_section_check_request_accepted_forms :: proc(t: ^testing.T) {
 	fields[1].value = "custom+v1"
 	fields[2].value = "user@example.org"
 	testing.expect_value(t, test_error(section_check(fields[:4], .Request)), nil)
+	// :path MUST NOT be empty for http or https only (RFC 9114 section
+	// 4.3.1): another scheme may send an empty one, as HTTP/2 takes it.
+	fields[3].value = ""
+	testing.expect_value(t, test_error(section_check(fields[:4], .Request)), nil)
+	fields[1].value = "https"
+	fields[2].value = "example.org"
+	testing.expect_value(t, test_error(section_check(fields[:4], .Request)), Error_Code.H3_Message_Error)
 }
 
 // A CONNECT names host and port in :authority and nothing else (RFC 9114

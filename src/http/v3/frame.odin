@@ -706,7 +706,15 @@ section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allo
 				if method_value != "OPTIONS" {
 					return stream_error(.H3_Message_Error)
 				}
-			} else if len(path_value) == 0 || path_value[0] != '/' {
+			} else if scheme_authority(scheme_value) {
+				// :path MUST NOT be empty for http or https (RFC 9114 section
+				// 4.3.1), and an origin-form path starts with '/'.
+				if len(path_value) == 0 || path_value[0] != '/' {
+					return stream_error(.H3_Message_Error)
+				}
+			} else if len(path_value) > 0 && path_value[0] != '/' && path_value[0] != '?' {
+				// Another scheme may send an empty :path, as HTTP/2's check
+				// (RFC 9113 section 8.3.1, the same words) lets it.
 				return stream_error(.H3_Message_Error)
 			}
 		}
