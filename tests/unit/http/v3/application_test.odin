@@ -2870,3 +2870,35 @@ h3_request_after_shutdown_began_is_rejected :: proc(t: ^testing.T) {
 	testing.expectf(t, record.want_stop && record.stop_error == u64(Error_Code.H3_Request_Rejected), "stop %v code %x", record.want_stop, record.stop_error)
 	bench_close(b, slot)
 }
+
+// A released response's tail whose FIN already left but was not acknowledged
+// is reset when the minimum-progress rule runs out, not the connection:
+// RESET_STREAM abandons a stream in Data Sent (RFC 9000 section 3.1), and the
+// transport takes it until every octet is acknowledged.
+@(test)
+h3_response_rate_resets_a_stalled_tail_whose_fin_left :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.adopted = true
+	s.transport.initialized = true
+	s.transport.phase = .Established
+	s.transport.bufs[0] = {
+		used     = true,
+		id       = 0,
+		fin      = true,
+		fin_sent = true,
+	}
+	slot := &s.in_streams[0]
+	slot.used = true
+	slot.id = 0
+	slot.ready = true
+	slot.released = true
+	slot.sent = true
+	slot.rate_tail = true
+	slot.rate_was_blocked = true
+	slot.rate_measured = handshake_budget_ms(RESPONSE_RATE_GRACE)
+	slot.rate_last = 1000
+	testing.expect(t, live_response_rate(s, slot, 2000), "the connection failed")
+	testing.expect(t, !s.timeout_closing && !s.dead, "one stalled tail closed the connection")
+	testing.expect(t, s.transport.bufs[0].reset && !slot.sent, "the tail was not reset")
+}

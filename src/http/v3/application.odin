@@ -1797,15 +1797,15 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 		return live_stream_error(s, slot, .H3_Request_Cancelled)
 	}
 
-	// The tail of a released response: reset it while its FIN has not left;
-	// once it has, the stream can no longer be reset (RFC 9000 section 3.1)
-	// and the connection is closed as for a request deadline.
-	if !tail.fin_sent && !tail.reset {
-		if quic.reset_stream_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Cancelled)) == .None {
-			// Measured no more: the reset ends what it owed.
-			slot.sent = false
-			return true
-		}
+	// The tail of a released response is reset: RESET_STREAM abandons a
+	// stream in Ready, Send or Data Sent (RFC 9000 section 3.1), so a FIN on
+	// the wire that the peer has not acknowledged is no bar. Only a tail the
+	// transport refuses to reset (one already under reset) closes the
+	// connection as for a request deadline.
+	if quic.reset_stream_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Cancelled)) == .None {
+		// Measured no more: the reset ends what it owed.
+		slot.sent = false
+		return true
 	}
 
 	live_deadline_close(s)
