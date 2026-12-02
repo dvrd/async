@@ -138,6 +138,7 @@ H3_Client_Error	alias	http3_api.Client_Error
 H3_Client_Tunnel	struct	struct
 H3_Client_Tunnel_Step	type	#type proc(t: ^H3_Client_Tunnel, user: rawptr) -> Resume_Result
 H3_DEFAULT_CONNECTIONS	alias	http3.LISTENER_CONNECTIONS
+H3_DEFAULT_INFORMATIONAL	alias	http3.MAX_INFORMATIONAL
 H3_DEFAULT_LANES	alias	http3.DEFAULT_POOL_LANES
 H3_DEFAULT_RECEIVE_BUFFER_BYTES	alias	http3.LISTENER_RECEIVE_BUFFER
 H3_DEFAULT_REQUEST_BODY_BYTES	const	64 * mem.Kilobyte

@@ -1032,6 +1032,17 @@ client_head_frame_whole :: proc(c: ^Client, stream: ^Client_Stream) -> bool {
 	return c.head_frame_len > 0 && c.head_frame_stream == stream.id && c.head_frame_n == c.head_frame_len
 }
 
+// The interim heads a request's response may carry before the final one.
+client_informational_limit :: proc(request: Client_Request) -> int {
+	return request.max_informational if request.max_informational > 0 else MAX_INFORMATIONAL
+}
+
+// The current exchange failed because its response carried more interim
+// heads than its request allows.
+client_informational_exceeded :: proc(c: ^Client) -> bool {
+	return c != nil && c.informational > client_informational_limit(c.request)
+}
+
 // The octets a response section may hold: the advertised bound, or the most
 // when the codec is not set up yet.
 client_head_limit :: proc(c: ^Client) -> int {
@@ -1042,6 +1053,8 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 	if stream.discard {
 		return
 	}
+
+	stream.message.max_informational = client_informational_limit(c.request)
 
 	if !body_resume(c, stream) {
 		return
@@ -1285,6 +1298,17 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 					return
 				}
 
+				if status < 200 {
+					// An interim head past the request's bound fails this
+					// exchange alone, as the HTTP/1.1 and HTTP/2 clients do.
+					c.informational += 1
+
+					if c.informational > client_informational_limit(c.request) {
+						client_exchange_error(c, stream, .Capacity, "informational limit", .H3_Excessive_Load)
+						return
+					}
+				}
+
 				if status >= 200 {
 					c.status = status
 					c.have_status = true
@@ -1375,14 +1399,18 @@ Stream_Class :: enum u8 {
 }
 
 Stream :: struct {
-	class:         Stream_Class,
-	settings_seen: bool,
-	headers:       int,
-	final_headers: bool,
-	body:          bool,
-	trailers:      bool,
-	tunnel:        bool,
-	informational: int,
+	class:             Stream_Class,
+	settings_seen:     bool,
+	headers:           int,
+	final_headers:     bool,
+	body:              bool,
+	trailers:          bool,
+	tunnel:            bool,
+	informational:     int,
+	// The interim heads skipped before the final one: one more HEADERS frame
+	// than this before the final head fails the message. Zero is
+	// MAX_INFORMATIONAL.
+	max_informational: int,
 }
 
 // One control stream, one QPACK encoder stream and one QPACK decoder stream.
@@ -1646,8 +1674,11 @@ headers_frame :: proc(stream: ^Stream) -> (Error, Error_Scope) {
 	}
 
 	// More interim responses than this endpoint follows for one request: a
-	// bound of its own, so that message fails and not the connection.
-	if stream.headers >= MAX_INFORMATIONAL {
+	// bound of its own, so that message fails and not the connection. The
+	// heads so far are all interim (no final head yet), so one more than
+	// the bound plus the final head is past it.
+	limit := stream.max_informational if stream.max_informational > 0 else MAX_INFORMATIONAL
+	if stream.headers > limit {
 		return .Limit_Exceeded, .Stream
 	}
 

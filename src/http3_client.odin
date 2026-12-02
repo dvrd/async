@@ -35,6 +35,9 @@ import http3 "http/v3"
 
 // The lanes an H3_Pool keeps when H3_Pool_Config.max_lanes is zero.
 H3_DEFAULT_LANES :: http3.DEFAULT_POOL_LANES
+// Interim (1xx) responses an HTTP/3 exchange skips before the final one when
+// H3_Pool_Config.max_informational is zero: the capsule's bound, 16.
+H3_DEFAULT_INFORMATIONAL :: http3.MAX_INFORMATIONAL
 
 // Settings for an H3_Pool. Zero values select the defaults named.
 H3_Pool_Config :: struct {
@@ -68,6 +71,11 @@ H3_Pool_Config :: struct {
 	// (64 KiB), the most; a negative value or one above it is
 	// .Invalid_Config.
 	max_head_bytes:          int,
+	// 1xx responses skipped before the final one, as the HTTP/1.1 and HTTP/2
+	// clients' max_informational: one more fails the exchange with .Capacity
+	// (Too_Many_Informational). Zero is H3_DEFAULT_INFORMATIONAL; a negative
+	// value is .Invalid_Config.
+	max_informational:       int,
 	// Codings to decode: accept-encoding is advertised when a request has
 	// none, and h3_exchange_read decodes a body sent with one of them in its
 	// one content-encoding field. A request with its own accept-encoding
@@ -421,6 +429,7 @@ h3_exchange_begin :: proc(
 	x._request.max_response_bytes = int(p._config.max_response_body_bytes)
 	x._request.qpack = p._config.qpack
 	x._request.max_head_bytes = p._config.max_head_bytes
+	x._request.max_informational = p._config.max_informational
 	x._request.ecn = p._config.ecn
 	h3_target_request(&x._target, &x._request)
 	if !http3.client_request_valid(x._request) {
@@ -553,13 +562,22 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 			h3_exchange_on_trailers(x, c)
 			x._in_end = true
 		}
+		// Read under the lock: once the lane is given back another exchange
+		// may begin on it.
+		too_many := e == .Capacity && http3.client_informational_exceeded(c)
 		http3.pool_exchange_end(&x._px)
 		x._begun = false
 		sync.unlock(&p._mutex)
 		h3_watch_close(&x._watch, &x._watched)
 		if e != .None {
+			first := x._error == nil
 			code, reset := reset_code.?
 			h3_exchange_fail(x, h3_client_error(e), e, code if reset else 0)
+			if first && too_many {
+				// Too many 1xx heads: the HTTP-level reason the HTTP/1.1 and
+				// HTTP/2 clients report for it.
+				x._failure.http = .Too_Many_Informational
+			}
 		}
 		x._state = .Done
 		return .Done
@@ -922,6 +940,7 @@ h3_tunnel_open :: proc(
 	t._connect = connect
 	t._request.qpack = p._config.qpack
 	t._request.max_head_bytes = p._config.max_head_bytes
+	t._request.max_informational = p._config.max_informational
 	t._request.ecn = p._config.ecn
 	h3_target_request(&t._target, &t._request)
 
@@ -2147,6 +2166,9 @@ h3_pool_config_resolve :: proc(config: H3_Pool_Config) -> (H3_Pool_Config, bool)
 	if result.max_decoded_bytes == 0 {
 		result.max_decoded_bytes = result.max_response_body_bytes
 	}
+	if result.max_informational == 0 {
+		result.max_informational = H3_DEFAULT_INFORMATIONAL
+	}
 	if result.allocator.procedure == nil {
 		result.allocator = context.allocator
 	}
@@ -2162,7 +2184,8 @@ h3_pool_config_resolve :: proc(config: H3_Pool_Config) -> (H3_Pool_Config, bool)
 		result.max_decoded_bytes > 0 &&
 		result.max_decoded_bytes <= http.MAX_BODY_SIZE &&
 		result.max_head_bytes >= 0 &&
-		result.max_head_bytes <= http3.CLIENT_HEAD_BYTES
+		result.max_head_bytes <= http3.CLIENT_HEAD_BYTES &&
+		result.max_informational > 0
 
 	return result, valid
 }

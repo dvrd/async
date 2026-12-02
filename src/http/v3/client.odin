@@ -309,6 +309,8 @@ Client :: struct {
 	request_on_wire:                                                              bool,
 	response_ready:                                                               bool,
 	have_status:                                                                  bool,
+	// Interim heads of the current exchange's response so far.
+	informational:                                                                int,
 	dead:                                                                         bool,
 	err:                                                                          Client_Error,
 	// The peer's RESET_STREAM error code when it reset the current request's
@@ -1306,6 +1308,7 @@ client_request_open :: proc(c: ^Client, request: Client_Request, deadline: time.
 	c.request_on_wire = false
 	c.response_ready = false
 	c.have_status = false
+	c.informational = 0
 	c.body_len = 0
 	c.received_bytes = 0
 	c.status = 0
@@ -1359,6 +1362,7 @@ client_request_open :: proc(c: ^Client, request: Client_Request, deadline: time.
 	c.request_on_wire = false
 	c.response_ready = false
 	c.have_status = false
+	c.informational = 0
 	c.body_len = 0
 	c.received_bytes = 0
 	c.status = 0

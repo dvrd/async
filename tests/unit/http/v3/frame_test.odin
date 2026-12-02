@@ -182,14 +182,27 @@ h3_stream_admission :: proc(t: ^testing.T) {
 	testing.expect(t, test_error(stream_frame(&request, .Client, FRAME_MAX_PUSH_ID)) == .H3_Frame_Unexpected)
 	testing.expect(t, test_error(stream_frame(&request, .Server, FRAME_MAX_PUSH_ID)) == .H3_Frame_Unexpected)
 
-	for _ in 0 ..< MAX_INFORMATIONAL {
+	// MAX_INFORMATIONAL interim heads and the final one pass; one more
+	// HEADERS frame before the final head is past the bound.
+	for _ in 0 ..= MAX_INFORMATIONAL {
 		testing.expect(t, test_error(stream_frame(&request, .Client, FRAME_HEADERS)) == nil)
 	}
 
-	testing.expect_value(t, request.headers, MAX_INFORMATIONAL)
+	testing.expect_value(t, request.headers, MAX_INFORMATIONAL + 1)
 	saved := request
 	testing.expect(t, error_code(stream_frame(&request, .Client, FRAME_HEADERS)) == .H3_Excessive_Load)
 	testing.expect(t, request == saved)
+	// A configured bound replaces it.
+	request = Stream {
+		class             = .Request,
+		max_informational = 2,
+	}
+
+	for _ in 0 ..< 3 {
+		testing.expect(t, test_error(stream_frame(&request, .Client, FRAME_HEADERS)) == nil)
+	}
+
+	testing.expect(t, error_code(stream_frame(&request, .Client, FRAME_HEADERS)) == .H3_Excessive_Load)
 	request = Stream {
 		class = .Request,
 	}
@@ -1412,8 +1425,10 @@ client_saved_header :: proc(c: ^Client, name: string) -> bool {
 
 // Interim responses (1xx but 101) before the final one are skipped (RFC 9114
 // section 4.1): the final status, fields and body are delivered, no field of
-// an interim head among them. Up to MAX_INFORMATIONAL heads in all are
-// followed; one more fails the exchange and not the connection.
+// an interim head among them. Up to Client_Request.max_informational
+// interim heads (MAX_INFORMATIONAL when zero) are followed; one more fails
+// the exchange with Capacity, as over HTTP/1.1 and HTTP/2, and not the
+// connection.
 @(test)
 h3_client_skips_interim_responses_before_the_final_one :: proc(t: ^testing.T) {
 	final := Response_Frame {
@@ -1432,18 +1447,23 @@ h3_client_skips_interim_responses_before_the_final_one :: proc(t: ^testing.T) {
 		statuses: []string,
 		repeat:   int,
 		valid:    bool,
+		limit:    int,
 	}
 
 	for sample in ([]Case {
-			{{"100"}, 1, true},
-			{{"103"}, 1, true},
-			{{"102", "104", "103", "100"}, 1, true},
-			{{"103"}, MAX_INFORMATIONAL - 1, true},
-			{{"103"}, MAX_INFORMATIONAL, false},
+			{{"100"}, 1, true, 0},
+			{{"103"}, 1, true, 0},
+			{{"102", "104", "103", "100"}, 1, true, 0},
+			{{"103"}, MAX_INFORMATIONAL, true, 0},
+			{{"103"}, MAX_INFORMATIONAL + 1, false, 0},
+			{{"103"}, 2, true, 2},
+			{{"103"}, 3, false, 2},
+			{{"103"}, 20, true, 20},
 		}) {
 		client := new(Client)
 		assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
 		client.request.method = "GET"
+		client.request.max_informational = sample.limit
 		frames: [dynamic]Response_Frame
 		defer delete(frames)
 		heads := make([][2]Field, sample.repeat * len(sample.statuses))
@@ -1467,7 +1487,8 @@ h3_client_skips_interim_responses_before_the_final_one :: proc(t: ^testing.T) {
 			testing.expect_value(t, string(client.body[:client.body_len]), "ab")
 			testing.expectf(t, !client_saved_header(client, "link") && client_saved_header(client, "content-length"), "%s: interim fields kept", label)
 		} else {
-			testing.expectf(t, client.err == .Protocol, "%s: %v %q", label, client.err, reason)
+			testing.expectf(t, client.err == .Capacity, "%s: %v %q", label, client.err, reason)
+			testing.expectf(t, client_informational_exceeded(client), "%s: not reported as the interim bound", label)
 		}
 
 		qpack_transport_destroy(&client.qpack)

@@ -112,6 +112,10 @@ Client_Request :: struct {
 	// CLIENT_HEAD_BYTES (64 KiB), the most; a negative value or one above it
 	// is refused.
 	max_head_bytes:            int,
+	// The interim (1xx) heads skipped before the final one; one more fails
+	// the exchange with Capacity. Zero is MAX_INFORMATIONAL (16); a negative
+	// value is refused.
+	max_informational:         int,
 	// The UDP receive buffer the client's socket asks for, in bytes, when
 	// this request opens a connection: a burst of response datagrams waits
 	// there while the client is busy, and what does not fit is dropped
@@ -1996,6 +2000,7 @@ client_request_valid :: proc(r: Client_Request) -> bool {
 	   r.max_response_bytes < 0 ||
 	   r.max_head_bytes < 0 ||
 	   r.max_head_bytes > CLIENT_HEAD_BYTES ||
+	   r.max_informational < 0 ||
 	   !receive_buffer_valid(r.receive_buffer_bytes) {
 		return false
 	}

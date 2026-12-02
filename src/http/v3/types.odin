@@ -97,6 +97,10 @@ MAX_FIELDS :: int(4096)
 MAX_TABLE_CAPACITY :: u32(1 << 20)
 MAX_BLOCKED_STREAMS :: int(1024)
 MAX_SETTINGS :: int(64)
+// The interim (1xx) heads one message's receiver skips before the final head
+// when nothing else is configured (Stream.max_informational,
+// Client_Request.max_informational): sixteen interim heads pass, a
+// seventeenth fails the message.
 MAX_INFORMATIONAL :: int(16)
 MAX_INTEGER_OCTETS :: u8(16)
 // Also the bound of QPACK prefixed integers (RFC 9204 section 4.1.1).

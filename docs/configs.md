@@ -94,10 +94,12 @@ fields; whether `Server_Config` should derive them from one value is open
 response-head bounds differ in unit the same way and agree at 64 KiB
 (`H1_Exchange_Config.max_head_bytes` of the raw head, the HTTP/2 client's
 `header_list_bytes` with the 32-octet rule, `H3_Pool_Config.max_head_bytes` of
-names and values). Interim (1xx) responses: the HTTP/1.1 and HTTP/2 clients
-follow `max_informational` (7), the HTTP/3 client the capsule's fixed
-`http3.MAX_INFORMATIONAL` (16, counted with the final head), which
-`H3_Pool_Config` does not expose.
+names and values). Interim (1xx) responses: each client skips at most
+`max_informational` of them and fails the exchange with `.Capacity`
+(`Too_Many_Informational`) on one more: `H1_Exchange_Config` and
+`H2_Client_Config` default to 7 (`H1_DEFAULT_INFORMATIONAL`,
+`H2_DEFAULT_INFORMATIONAL`), `H3_Pool_Config` to 16
+(`H3_DEFAULT_INFORMATIONAL`, the capsule's `http3.MAX_INFORMATIONAL`).
 
 **R3. Doc wording.** Every field's comment ends its default with
 "Zero is X." (not "Zero uses", "zero selects", "zero:" or an inline default

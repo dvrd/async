@@ -34,6 +34,16 @@ h3_pool_init_makes_a_nonblocking_pool :: proc(t: ^testing.T) {
 	testing.expect_value(t, resolved.max_response_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.max_decoded_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.body_idle_timeout, CLIENT_DEFAULT_BODY_IDLE_TIMEOUT)
+	// 1xx heads skipped: the HTTP/1.1 and HTTP/2 clients' knob, defaulting
+	// to the capsule's bound; negative refused there and in the capsule.
+	testing.expect_value(t, H3_DEFAULT_INFORMATIONAL, 16)
+	testing.expect_value(t, resolved.max_informational, H3_DEFAULT_INFORMATIONAL)
+	testing.expect_value(t, h3_pool_init(p, {max_informational = -1}), General_Error.Invalid_Config)
+	request.max_head_bytes = 0
+	request.max_informational = -1
+	testing.expect(t, !http3.client_request_valid(request))
+	request.max_informational = 2
+	testing.expect(t, http3.client_request_valid(request))
 	testing.expect_value(t, h3_pool_init(p, {body_idle_timeout = -time.Second}), General_Error.Invalid_Config)
 	testing.expect_value(t, H3_DEFAULT_LANES, 4)
 	// The lanes' receive buffer takes the listener's values; zero is the
