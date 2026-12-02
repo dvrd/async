@@ -1252,10 +1252,10 @@ header_protection_mask :: proc(
 		aes.encrypt_ecb(&ctx, block[:], sample)
 		copy(mask[:], block[:5])
 	case .ChaCha20_Poly1305:
+		// The first four sample bytes are the block counter, the rest the
+		// nonce (RFC 9001 section 5.4.4); every counter value is a valid
+		// block, the last one included.
 		counter := endian.unchecked_get_u32le(sample[:4])
-		if counter == max(u32) {
-			return {}, .Header_Protection_Failed
-		}
 		ctx: chacha20.Context
 		chacha20.init(&ctx, keys.hp[:32], sample[4:16])
 		defer chacha20.reset(&ctx)

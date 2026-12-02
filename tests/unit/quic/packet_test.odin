@@ -3,6 +3,7 @@ package quic
 import "core:bytes"
 import "core:crypto"
 import "core:crypto/aes"
+import "core:crypto/chacha20"
 import "core:fmt"
 import "core:mem"
 import "core:testing"
@@ -974,14 +975,26 @@ rfc9001_retry_and_packet_number_and_a5 :: proc(t: ^testing.T) {
 	testing.expect_value(t, header_protection_apply(again[:], &keys, .One_RTT, 0), .None)
 	testing.expect(t, bytes.equal(again[:], published))
 
-	sample_bomb: [21]u8
-	sample_bomb[0] = 0x42
+	// A sample whose counter is the last ChaCha20 block, 0xffffffff, is as
+	// valid as any other (RFC 9001 section 5.4.4): the mask is the first five
+	// bytes of that block, so one packet in 2^32 is not dropped.
+	last_block: [21]u8
+	last_block[0] = 0x42
 	for i in 5 ..< 9 {
-		sample_bomb[i] = 0xff
+		last_block[i] = 0xff
 	}
-	before := sample_bomb
-	testing.expect_value(t, header_protection_remove(sample_bomb[:], &keys, .One_RTT, 0), .Header_Protection_Failed)
-	testing.expect(t, bytes.equal(sample_bomb[:], before[:]))
+	before := last_block
+	mask, me := header_protection_mask(&keys, last_block[5:], aes.DEFAULT_IMPLEMENTATION)
+	testing.expect_value(t, me, .None)
+	want: [5]u8
+	ctx: chacha20.Context
+	chacha20.init(&ctx, keys.hp[:], last_block[9:21])
+	chacha20.seek(&ctx, u64(max(u32)))
+	chacha20.keystream_bytes(&ctx, want[:])
+	chacha20.reset(&ctx)
+	testing.expect_value(t, mask, want)
+	testing.expect_value(t, header_protection_remove(last_block[:], &keys, .One_RTT, 0), .None)
+	testing.expect_value(t, last_block[0], before[0] ~ (mask[0] & 0x1f))
 }
 
 @(test)
