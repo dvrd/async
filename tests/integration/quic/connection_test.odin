@@ -2354,6 +2354,26 @@ conn_post_handshake_crypto_past_the_cap_is_crypto_buffer_exceeded :: proc(t: ^te
 	testing.expect_value(t, p.server.fail_code, u64(0xd))
 }
 
+// A stream reset before it sent a byte still has a receive half (RFC 9000
+// section 3.2): once the peer acknowledged the RESET_STREAM, the peer's own
+// RESET_STREAM, or its data, on that stream is taken, not refused as a frame
+// for a stream that was never opened.
+@(test)
+conn_stream_reset_before_any_data_still_receives :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	testing.expect_value(t, quic.reset_stream_with_error(p.client, 0, 0x10c), quic.Connection_Error.None)
+	settle(t, p)
+	code, found := quic.receive_reset_error(p.server, 0)
+	testing.expect(t, found && code == 0x10c)
+	testing.expect_value(t, quic.reset_stream_with_error(p.server, 0, 0x10d), quic.Connection_Error.None)
+	settle(t, p)
+	testing.expect(t, p.client.phase != .Failed, p.client.reason)
+	code, found = quic.receive_reset_error(p.client, 0)
+	testing.expect(t, found && code == 0x10d)
+}
+
 // RFC 9000 section 3.1: an application can abandon a stream from Data Sent,
 // where its FIN is on the wire but unacknowledged. The RESET_STREAM goes out
 // in place of the lost data, which is not sent again, and the peer sees the

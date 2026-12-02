@@ -613,8 +613,24 @@ reset_stream_with_error :: proc(c: ^Connection, id, code: u64) -> Connection_Err
 	buf.reset = true
 	buf.reset_error = code
 	buf.reset_final = buf.send_base + u64(buf.n)
+	own_model_stream(c, id)
 	_ = recovery_stream_send_reset(&c.model, id, buf.reset_final)
 	return .None
+}
+
+// A stream this endpoint resets before writing a byte has no record in the
+// recovery model yet. The RESET_STREAM alone would create one the model frees
+// once it is acknowledged, while the receive half of a bidirectional stream
+// is still open: the peer's data or RESET_STREAM on it would then be refused
+// as if the stream were never opened. Admitting it with no bytes makes the
+// record the connection's, released with the stream (reap).
+@(private)
+own_model_stream :: proc(c: ^Connection, id: u64) {
+	if find_stream(&c.model, id) >= 0 || id % 2 != u64(c.role) {
+		return
+	}
+	limit, count := send_limits(c, id)
+	_ = recovery_stream_send_admit(&c.model, id, 0, false, limit, count)
 }
 
 close :: proc(c: ^Connection) -> Connection_Error {
@@ -1968,6 +1984,7 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 		}
 		buf.reset = true
 		buf.reset_final = buf.send_base + u64(buf.n)
+		own_model_stream(c, buf.id)
 		_ = recovery_stream_send_reset(&c.model, buf.id, buf.reset_final)
 	}
 	if parsed.new_token && c.role != .Client {
