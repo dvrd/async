@@ -343,7 +343,7 @@ h2_server_reports_the_engines_own_reset_by_its_cause :: proc(t: ^testing.T) {
 }
 
 // A stream's deadline by phase: body_timeout while the body is open and
-// unanswered, response_timeout until the head was sent, response_idle_timeout
+// unanswered, response_timeout until the handler answered, response_idle_timeout
 // from each move after it, and the handler's own deadline (h2_response_deadline)
 // in place of the last two, zero meaning none.
 @(test)
@@ -368,6 +368,11 @@ h2_server_stream_deadline_follows_the_response_phases :: proc(t: ^testing.T) {
 	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Hour), "the open body: body_timeout")
 	st.input.end = true
 	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Second), "waiting for the head: response_timeout")
+	// The handler answered, its head not sent yet (queued behind the other
+	// streams' output): response_idle_timeout, not response_timeout.
+	st.answered = true
+	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Minute), "answered, the head not sent: response_idle_timeout")
+	st.answered = false
 	st.head_sent = true
 	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Minute), "the head sent: response_idle_timeout")
 	st.input.end = false

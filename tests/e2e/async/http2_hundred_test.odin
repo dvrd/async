@@ -110,8 +110,12 @@ h2h_run :: proc(t: ^testing.T, tls: bool) {
 	jobs := make([]UC_Job, H2H_STREAMS, runtime.heap_allocator())
 	defer delete(jobs, runtime.heap_allocator())
 	h2h_gather = {}
+	// A hang guard, not a throughput bound: on a loaded host the 25 MiB over
+	// TLS took past 30 s, and jobs that were still receiving failed with
+	// .Deadline_Exceeded part way through. The test asserts every response
+	// arrives whole.
 	for &j in jobs {
-		j = {method = .GET, path = "/gather", timeout = 30 * time.Second}
+		j = {method = .GET, path = "/gather", timeout = 120 * time.Second}
 	}
 	run := UC_Runner {
 		port      = site.app.port,
@@ -136,7 +140,7 @@ h2h_run :: proc(t: ^testing.T, tls: bool) {
 
 @(test)
 h2_hundred_concurrent_responses :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 180 * time.Second)
+	testing.set_fail_timeout(t, 300 * time.Second)
 	defer free_all(context.temp_allocator)
 	h2h_body = ub_fill(H2H_BODY)
 	defer delete(h2h_body, runtime.heap_allocator())
