@@ -270,7 +270,7 @@ init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 	r.allocator = allocator
 	r.scheduler.runtime = r
 
-	if err := reactor_init(&r.reactor, r, config.io_capacity, allocator); err != nil {
+	if err := reactor_init(&r.reactor, r, config.io_capacity, config.task_capacity, allocator); err != nil {
 		_scheduler_destroy(&r.scheduler)
 		r^ = {}
 		return err
@@ -698,7 +698,7 @@ Task :: struct {
 	io_head:                    int,
 	timer_active:               bool,
 	timer_deadline:             i64,
-	timer_previous, timer_next: ^Task,
+	timer_heap_index:            u32,
 	previous:                   ^Task,
 	next:                       ^Task,
 	// Optional bounded cancellation drain, immutable while registered.

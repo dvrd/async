@@ -72,7 +72,7 @@ group_prestart_retirement_closes_attached_socket_and_timer_without_callback :: p
 	assert(wake(&runtime, &node.task))
 	assert(retire_group_unstarted(&runtime, members[:]) == nil)
 	testing.expect(t, node.task.owner == nil && node.task.state == .Done && !node.task.timer_active)
-	testing.expect(t, runtime.reactor.timers == nil && runtime.reactor.free_count == 1)
+	testing.expect(t, runtime.reactor.timer_count == 0 && runtime.reactor.free_count == 1)
 	testing.expect_value(t, close(socket), .Handle_Closed)
 	buffer: [1]u8
 	n, cause := net.recv_tcp(client, buffer[:])

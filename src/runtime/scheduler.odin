@@ -117,6 +117,7 @@ _scheduler_register_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Erro
 	intrinsics.atomic_store_explicit(&task.cancel_requested, false, .Release)
 	task.io_head = -1
 	task.timer_active = false
+	task.timer_heap_index = 0
 	s.registered += 1
 
 	return .None
