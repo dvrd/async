@@ -360,7 +360,7 @@ h2_server_write_failure_mid_response_ends_the_connection :: proc(t: ^testing.T) 
 // it about ten thousand times a second for as long as the peer stayed.
 @(test)
 h2_server_waits_while_its_send_pool_is_full :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 180 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	h2e_runtime(&r)
@@ -380,16 +380,26 @@ h2_server_waits_while_its_send_pool_is_full :: proc(t: ^testing.T) {
 	)
 	p := h2i_dial(app.port)
 	_ = net.set_option(p.socket, .Receive_Buffer_Size, 4096)
-	_ = net.set_option(p.socket, .Send_Timeout, time.Second)
+	_ = net.set_option(p.socket, .Send_Timeout, 100 * time.Millisecond)
 	assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS))
 	began := time.tick_now()
 	for p.frames[4] == 0 && time.tick_since(began) < 5 * time.Second {
 		h2i_pump(p)
 	}
 	server := h2e_first_server(&app, 10 * time.Second)
+	// Every request, through send timeouts: a server task that is not
+	// scheduled for a while takes no input, and a flood cut short there may
+	// not spend the window. Then a PING: its ACK says the server read and
+	// handled everything before it, so the requests past the stream limit
+	// were refused and the pool holds what it can. The server takes the
+	// backlog about one request a resume: a second or two on an idle host,
+	// and half a minute on one running a few hundred threads, so the wait
+	// for the ACK is bounded only by the test's own timeout.
 	sent := 0
-	for sent < 20000 && time.tick_since(began) < 30 * time.Second {
-		if !h2i_send(p, h2i_get(u32(2 * sent + 1), "/hello")) {
+	last := began
+	retired := false
+	for sent < 20000 && time.tick_since(began) < 60 * time.Second {
+		if !h2b_flood_send(p, h2i_get(u32(2 * sent + 1), "/hello"), &app, &last, &retired) {
 			break
 		}
 		sent += 1
@@ -397,28 +407,21 @@ h2_server_waits_while_its_send_pool_is_full :: proc(t: ^testing.T) {
 			free_all(context.temp_allocator)
 		}
 	}
+	testing.expect_value(t, sent, 20000)
+	acked := sent == 20000 && h2b_flood_send(p, H2I_PING, &app, &last, &retired)
+	// Reading takes the output out of the socket, which the server does not
+	// wait on (flow control holds it back), and grants no credit.
+	for acked && p.frames[6] == 0 && !p.eof && time.tick_since(began) < 150 * time.Second {
+		h2i_pump(p)
+	}
+	acked = acked && p.frames[6] > 0
 	if testing.expect(t, server != nil, "the connection serves") {
-		// What the peer sent is read for a while yet, in bursts: the measure
-		// starts once half a second passes with few resumes, if one does
-		// within ten seconds.
-		settled := false
-		quiet := 0
-		for _ in 0 ..< 100 {
-			a := async.h2_server_stats(server)
-			time.sleep(100 * time.Millisecond)
-			b := async.h2_server_stats(server)
-			quiet = quiet + 1 if b.resumes - a.resumes < 20 else 0
-			if quiet == 5 {
-				settled = true
-				break
-			}
-		}
 		before := async.h2_server_stats(server)
 		time.sleep(2 * time.Second)
 		after := async.h2_server_stats(server)
 		resumes := after.resumes - before.resumes
-		log.infof("a full send pool and nothing moving: %d requests sent, settled %v, %d resumes in 2 s", sent, settled, resumes)
-		testing.expect(t, settled, "the task came to rest once the input was read")
+		log.infof("a full send pool and nothing moving: %d requests sent, input read %v, %d streams open, %d resumes in 2 s", sent, acked, after.streams_open, resumes)
+		testing.expect(t, acked, "the server read the input")
 		testing.expectf(t, resumes < 400, "%d resumes in 2 s", resumes)
 	}
 	h2i_close(p)
