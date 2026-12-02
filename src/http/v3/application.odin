@@ -741,6 +741,8 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			return false
 		}
 
+		// DATA never gets here: it is read incrementally above (normal_incremental),
+		// within max_request_body, and a tunnel's frames go to extended_server_frames.
 		switch frame.type {
 		case FRAME_HEADERS:
 			if !qpack_out_room(&s.decoder, 16) {
@@ -905,29 +907,6 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				s.request_decoded = true
 				request_phase_begin(s, slot, .Connect_Accept, s.config.request_phases.connect_accept, transport_now())
 			}
-		case FRAME_DATA:
-			if slot.extended {
-				slot.connect_backpressure = !connect_receive(slot.connect, frame.payload)
-
-				if slot.connect_backpressure {
-					return true
-				}
-
-				break
-			}
-
-			limit := s.config.max_request_body
-
-			if limit <= 0 {
-				limit = 64 * 1024
-			}
-
-			if len(slot.request_body) > limit - len(frame.payload) {
-				die(s, "request body limit")
-				return false
-			}
-
-			append(&slot.request_body, ..frame.payload)
 		}
 
 		slot.msg = trial
@@ -1548,13 +1527,6 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 			slot.request.completed = true
 			slot.sent = true
 			live_release(s, slot)
-	// A receive pass that ended the connection leaves nothing to start:
-	// nothing written after it reaches the peer, and a handler called for a
-	// request on it would answer nobody.
-	if s.dead {
-		return
-	}
-
 			return
 		}
 	}
@@ -1562,6 +1534,13 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 
 live_send_application :: proc(s: ^Live) {
 	live_receive_application(s)
+
+	// A receive pass that ended the connection leaves nothing to start:
+	// nothing written after it reaches the peer, and a handler called for a
+	// request on it would answer nobody.
+	if s.dead {
+		return
+	}
 
 	if _, e, e_scope := qpack_feed_encoder(&s.qpack, &s.dec, &s.decoder, nil); e != nil {
 		die_h3(s, "encoder feedback", e, e_scope)
