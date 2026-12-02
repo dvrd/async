@@ -66,6 +66,10 @@ Three rules decide where a name lives:
 2. `shared:async` covers the common case, about 90% of programs, and a consumer imports it alone. A niche customisation may import a deeper public package (`shared:async/runtime`, `shared:async/http/v2`, `shared:async/tls`, ...). When a consumer needs many deep names, the facade has a gap and the fix is in the facade.
 3. Breaking changes land before v1.0.0 without deprecation aliases ([releases.md](releases.md) has the policy after v1.0.0).
 
+## Not built
+
+Capabilities the references have and async does not (proxies, permessage-deflate, RFC 9218 priorities, HTTP Datagrams, ECH and the rest) are listed in [roadmap.md](roadmap.md), each with the decision taken and the condition that would start the work.
+
 ## Temporary exceptions
 
 There are none. An exception is a `{from, to}` entry in `LAYER_EXCEPTIONS` (`tools/harness/suites.odin`) for an import that breaks the layers until a planned move removes it. When the last import matching an exception disappears, the harness reports the stale entry so it can be deleted.
