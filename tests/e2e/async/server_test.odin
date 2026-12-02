@@ -1046,7 +1046,7 @@ server_shutdown_resets_what_is_open_at_its_deadline :: proc(t: ^testing.T) {
 		end_runtime(t, &r)
 		return
 	}
-	client, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	client, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(dialed == nil)
 	request := "GET /hold HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
 	_, sent := net.send_tcp(client, transmute([]u8)request)
@@ -1068,7 +1068,7 @@ server_shutdown_resets_what_is_open_at_its_deadline :: proc(t: ^testing.T) {
 // Sends bytes on a raw TCP connection to the server and reads what comes back
 // until the server closes.
 us_raw_exchange :: proc(t: ^testing.T, port: int, request: string, received: []u8) -> int {
-	client, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	client, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
 		return 0
 	}
@@ -1665,7 +1665,7 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 	endpoint := net.Endpoint{net.IP4_Loopback, app.port}
 
 	// Over the budget: .Capacity, then the 500 of an abandoned request.
-	refused, dialed := net.dial_tcp(endpoint)
+	refused, dialed := e2e_dial_tcp(endpoint)
 	assert(dialed == nil)
 	request := "GET /huge HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
 	_, sent := net.send_tcp(refused, transmute([]u8)request)
@@ -1687,7 +1687,7 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 
 	// A reset in the middle of the answer: the client reads a little and
 	// closes with unread bytes, which resets the connection.
-	reset, reset_dialed := net.dial_tcp(endpoint)
+	reset, reset_dialed := e2e_dial_tcp(endpoint)
 	assert(reset_dialed == nil)
 	request = "GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
 	_, sent = net.send_tcp(reset, transmute([]u8)request)
@@ -1698,7 +1698,7 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 	net.close(reset)
 
 	// A client that stops reading: the shutdown's deadline cancels it.
-	stuck, stuck_dialed := net.dial_tcp(endpoint)
+	stuck, stuck_dialed := e2e_dial_tcp(endpoint)
 	assert(stuck_dialed == nil)
 	_, sent = net.send_tcp(stuck, transmute([]u8)request)
 	testing.expect(t, sent == nil, "the request went out")
@@ -1780,7 +1780,7 @@ server_http1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 		head := fmt.bprintf(head_buffer[:], "POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n", path)
 		clean, reset, lost: int
 		for round in 0 ..< US_EARLY_ROUNDS {
-			client, dialed := net.dial_tcp(endpoint)
+			client, dialed := e2e_dial_tcp(endpoint)
 			if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
 				break
 			}
@@ -1859,7 +1859,7 @@ early_tls_round :: proc(
 	string,
 ) {
 	allocator := runtime.heap_allocator()
-	socket, dialed := net.dial_tcp(endpoint)
+	socket, dialed := e2e_dial_tcp(endpoint)
 	if dialed != nil {
 		return .Lost, 0, fmt.tprintf("dial: %v", dialed)
 	}
@@ -2184,7 +2184,7 @@ server_request_path_of_an_absolute_form_target :: proc(t: ^testing.T) {
 		end_runtime(t, &r)
 		return
 	}
-	client, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	client, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(dialed == nil)
 	request := "GET http://127.0.0.1/hello?x HTTP/1.1\r\nHost: other.example\r\nConnection: close\r\n\r\n"
 	_, sent := net.send_tcp(client, transmute([]u8)request)

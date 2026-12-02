@@ -341,13 +341,13 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 	assert(async.wait_idle(&r) == nil)
 	testing.expect(t, blockers[0].thread != blockers[1].thread)
 
-	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	listener, listen_error := e2e_listen_tcp({net.IP4_Loopback, 0})
 	assert(listen_error == nil)
 	endpoint, endpoint_error := net.bound_endpoint(listener)
 	assert(endpoint_error == .None)
-	client, dial_error := net.dial_tcp(endpoint)
+	client, dial_error := e2e_dial_tcp(endpoint)
 	assert(dial_error == nil)
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	net.close(listener)
 
@@ -440,13 +440,13 @@ faulted_tls_connection_releases_its_engine_through_abandon :: proc(t: ^testing.T
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 
-	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	listener, listen_error := e2e_listen_tcp({net.IP4_Loopback, 0})
 	assert(listen_error == nil)
 	endpoint, endpoint_error := net.bound_endpoint(listener)
 	assert(endpoint_error == .None)
-	client, dial_error := net.dial_tcp(endpoint)
+	client, dial_error := e2e_dial_tcp(endpoint)
 	assert(dial_error == nil)
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	net.close(listener)
 

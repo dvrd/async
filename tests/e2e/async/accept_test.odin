@@ -252,7 +252,7 @@ accept_tls_case :: proc(
 		tls = async.Dial_TLS{server_name = server_name, root_cas = roots},
 	}
 	peer_dial(client, &r)
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	server = new(Peer, allocator)
 	server.role = .Accept_TLS

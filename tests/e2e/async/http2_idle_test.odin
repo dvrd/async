@@ -45,7 +45,7 @@ H2I_UNKNOWN_HEAD :: "\x00\x3e\x80\xfa\x00\x00\x00\x00\x00"
 
 h2i_dial :: proc(port: int) -> ^H2I_Raw {
 	p := new(H2I_Raw, runtime.heap_allocator())
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	p.socket = socket
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
@@ -332,7 +332,7 @@ H2I_Hostile :: struct {
 
 h2i_hostile_serve :: proc(h: ^H2I_Hostile) {
 	defer sync.post(&h.done)
-	socket, _, error := net.accept_tcp(h.listener)
+	socket, _, error := e2e_accept_tcp(h.listener)
 	if error != nil {
 		return
 	}

@@ -650,7 +650,7 @@ ws_h1_pull_mode_server_echoes :: proc(t: ^testing.T) {
 // One upgrade request and a masked text frame in one send; returns the
 // response head and what followed it.
 wse_raw_upgrade :: proc(port: int, version: string, frame_text: string, extra := "") -> (head: string, rest: []u8, ok: bool) {
-	socket, error := net.dial_tcp({net.IP4_Loopback, port})
+	socket, error := e2e_dial_tcp({net.IP4_Loopback, port})
 	if error != nil {
 		return
 	}
@@ -1119,7 +1119,7 @@ wse_h2_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H2_Server, cli
 	}
 	assert(async.spawn(r, &client.task) == nil)
 
-	socket, _, accept_error := net.accept_tcp(listener)
+	socket, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == nil)
 	server.task = {
 		data      = server,
@@ -1277,7 +1277,7 @@ ws_h2_server_reports_a_clean_close_a_reset_follows :: proc(t: ^testing.T) {
 	listener, port := loopback_listener()
 	cl: H2E_Client
 	h2e_client_init(&cl, port)
-	socket, _, accept_error := net.accept_tcp(listener)
+	socket, _, accept_error := e2e_accept_tcp(listener)
 	net.close(listener)
 	assert(accept_error == nil)
 	server.task = {

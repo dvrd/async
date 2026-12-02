@@ -187,7 +187,7 @@ stream_idle_on_tls_streams :: proc(t: ^testing.T) {
 	}
 	peer_dial(client, &r)
 
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	server := new(Peer, allocator)
 	defer free(server, allocator)

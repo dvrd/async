@@ -22,7 +22,7 @@ import "shared:async/owned"
 // Sends head, then one octet of a 100-octet body every interval for d or
 // until the server answered or closed. What came back, if anything, and when.
 h1r_trickle :: proc(port: int, head: string, interval, d: time.Duration) -> (answer: string, closed: bool, after: time.Duration, octets: int) {
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	defer net.close(socket)
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
@@ -179,7 +179,7 @@ h1r_sleepy_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^as
 
 // Sends head, then the 10-octet body 300 ms later: the answer.
 h1r_send_late :: proc(port: int, head: string) -> string {
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	defer net.close(socket)
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
@@ -278,7 +278,7 @@ h1r_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_
 // system's: shrunk after the connection advertised its window, it sometimes
 // stalled the connection's TCP for seconds on a loaded host.
 h1r_slow_read :: proc(port: int, path: string, piece: int, interval: time.Duration) -> (body: int, cut: bool, after: time.Duration) {
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	defer net.close(socket)
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
@@ -319,7 +319,7 @@ h1r_slow_read :: proc(port: int, path: string, piece: int, interval: time.Durati
 // Sends head, then body in pieces of piece octets every interval: the answer
 // and when it came.
 h1r_upload :: proc(port: int, head: string, size, piece: int, interval: time.Duration) -> (answer: string, after: time.Duration) {
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	defer net.close(socket)
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
@@ -649,7 +649,7 @@ h1_server_rate_keeps_continue_and_chunked_uploads :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	r, site, ok := h1r_site(t, {body_timeout = time.Second, min_transfer_rate = 2000})
 	if ok {
-		socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, site.port})
+		socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, site.port})
 		assert(error == nil)
 		_ = net.set_option(socket, .Receive_Timeout, 3 * time.Second)
 		head := "POST /upload HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 4000\r\n\r\n"
@@ -671,7 +671,7 @@ h1_server_rate_keeps_continue_and_chunked_uploads :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.has_prefix(interim, "HTTP/1.1 100"), "the client was told to continue: %q", interim)
 		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200") && strings.contains(answer, "\r\n\r\n4000 "), "the continued upload completed: %q", answer)
 
-		socket, error = net.dial_tcp(net.Endpoint{net.IP4_Loopback, site.port})
+		socket, error = e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, site.port})
 		assert(error == nil)
 		_ = net.set_option(socket, .Receive_Timeout, 3 * time.Second)
 		chunked := "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"

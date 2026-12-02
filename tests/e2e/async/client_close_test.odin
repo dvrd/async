@@ -158,7 +158,7 @@ cc_peer_start :: proc(p: ^CC_Peer, mode: CC_Mode, secure: bool) {
 	p.listener, p.port = loopback_listener()
 	p.acceptor = thread.create_and_start_with_poly_data(p, proc(p: ^CC_Peer) {
 		for {
-			socket, _, error := net.accept_tcp(p.listener)
+			socket, _, error := e2e_accept_tcp(p.listener)
 			if error != nil {
 				break
 			}
@@ -194,7 +194,7 @@ cc_peer_start :: proc(p: ^CC_Peer, mode: CC_Mode, secure: bool) {
 // order). Then waits for every connection and ends the runtime.
 cc_peer_stop :: proc(t: ^testing.T, p: ^CC_Peer) {
 	sync.atomic_store(&p.stop, true)
-	wake, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, p.port})
+	wake, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, p.port})
 	if error == nil {
 		net.close(wake)
 	}
@@ -1258,7 +1258,7 @@ cs_server_start :: proc(s: ^CS_Server) -> int {
 	s.listener = listener
 	s.thread = thread.create_and_start_with_data(s, proc(data: rawptr) {
 		s := cast(^CS_Server)data
-		conn, _, error := net.accept_tcp(s.listener)
+		conn, _, error := e2e_accept_tcp(s.listener)
 		if error != nil {
 			return
 		}

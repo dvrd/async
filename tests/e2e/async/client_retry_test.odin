@@ -31,7 +31,7 @@ ur_h1_start :: proc(p: ^UR_H1_Peer, drop_at: int) -> int {
 	p.listener, p.drop_at = listener, drop_at
 	p.worker = thread.create_and_start_with_poly_data(p, proc(p: ^UR_H1_Peer) {
 		for {
-			conn, _, accepted := net.accept_tcp(p.listener)
+			conn, _, accepted := e2e_accept_tcp(p.listener)
 			if accepted != nil || sync.atomic_load(&p.stop) {
 				if accepted == nil {
 					net.close(conn)
@@ -85,7 +85,7 @@ ur_h1_serve :: proc(p: ^UR_H1_Peer, conn: net.TCP_Socket, first: bool) {
 ur_h1_stop :: proc(p: ^UR_H1_Peer, port: int) {
 	sync.atomic_store(&p.stop, true)
 	// Wakes the blocked accept.
-	if conn, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port}); error == nil {
+	if conn, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port}); error == nil {
 		net.close(conn)
 	}
 	thread.join(p.worker)
@@ -178,7 +178,7 @@ UR_H2_Peer :: struct {
 }
 
 ur_h2_serve :: proc(p: ^UR_H2_Peer) {
-	conn, _, accepted := net.accept_tcp(p.listener)
+	conn, _, accepted := e2e_accept_tcp(p.listener)
 	if accepted != nil {
 		return
 	}
@@ -380,7 +380,7 @@ client_retries_a_request_left_past_a_goaway :: proc(t: ^testing.T) {
 	peer.listener = listener
 	peer.worker = thread.create_and_start_with_poly_data(peer, proc(p: ^UR_H2_Goaway_Peer) {
 		for {
-			conn, _, accepted := net.accept_tcp(p.listener)
+			conn, _, accepted := e2e_accept_tcp(p.listener)
 			if accepted != nil || sync.atomic_load(&p.stop) {
 				if accepted == nil {
 					net.close(conn)
@@ -406,7 +406,7 @@ client_retries_a_request_left_past_a_goaway :: proc(t: ^testing.T) {
 	uc_run(t, &run, &r)
 	end_runtime(t, &r)
 	sync.atomic_store(&peer.stop, true)
-	if conn, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port}); error == nil {
+	if conn, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port}); error == nil {
 		net.close(conn)
 	}
 	thread.join(peer.worker)

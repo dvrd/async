@@ -31,7 +31,7 @@ usl_closed :: proc(socket: net.TCP_Socket) -> bool {
 }
 
 usl_dial :: proc(port: int) -> net.TCP_Socket {
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	_ = net.set_option(socket, .Receive_Timeout, 2 * time.Second)
 	return socket

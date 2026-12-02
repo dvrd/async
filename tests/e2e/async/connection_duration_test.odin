@@ -70,7 +70,7 @@ server_h1_max_connection_duration :: proc(t: ^testing.T) {
 		us_end(t, &app)
 		return
 	}
-	idle, dial_error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	idle, dial_error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(dial_error == nil)
 	began := time.tick_now()
 	head, _, _ := cd_h1_get(idle, "/hello", 50 * time.Millisecond)
@@ -84,7 +84,7 @@ server_h1_max_connection_duration :: proc(t: ^testing.T) {
 	testing.expectf(t, closed_after >= duration - 50 * time.Millisecond && closed_after < duration + 2 * time.Second, "closed at the bound: %v", closed_after)
 	net.close(idle)
 
-	busy, busy_error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	busy, busy_error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(busy_error == nil)
 	polled, closed, took := cd_h1_get(busy, "/poll", 5 * time.Second)
 	testing.expectf(t, strings.has_prefix(polled, "HTTP/1.1 200") && took >= US_POLL - 50 * time.Millisecond, "the long poll finished past the bound: %q after %v", polled, took)

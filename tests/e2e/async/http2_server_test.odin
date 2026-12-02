@@ -324,7 +324,7 @@ h2e_app_start :: proc(app: ^H2E_App, r: ^async.Runtime, config: async.H2_Server_
 // Accepts until stopped: each connection gets a task that serves HTTP/2.
 h2e_accept_loop :: proc(app: ^H2E_App) {
 	for !intrinsics.atomic_load(&app.stop) {
-		socket, _, error := net.accept_tcp(app.listener)
+		socket, _, error := e2e_accept_tcp(app.listener)
 		if error == .Would_Block || error == .Interrupted {
 			time.sleep(2 * time.Millisecond)
 			continue
@@ -1165,7 +1165,7 @@ H2E_Client :: struct {
 // window, when above zero, is the stream receive window the client
 // advertises and keeps (stream_receive_window_bytes and its maximum).
 h2e_client_init :: proc(cl: ^H2E_Client, port: int, window := 0) {
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	assert(net.set_blocking(socket, false) == .None)
 	cl.socket = socket
@@ -1697,7 +1697,7 @@ h2_server_answers_a_peer_goaway_with_one_goaway :: proc(t: ^testing.T) {
 
 	p := new(H2E_Raw, runtime.heap_allocator())
 	defer free(p, runtime.heap_allocator())
-	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(dialed == nil)
 	p.socket = socket
 	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
@@ -1782,7 +1782,7 @@ h2e_raw_unread_case :: proc(t: ^testing.T, first: []u8) -> (goaway_code: u32, re
 
 	p := new(H2E_Raw, runtime.heap_allocator())
 	defer free(p, runtime.heap_allocator())
-	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(dialed == nil)
 	p.socket = socket
 	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
@@ -1865,7 +1865,7 @@ h2_server_idle_connection_sleeps :: proc(t: ^testing.T) {
 	app: H2E_App
 	h2e_app_start(&app, &r, {idle_timeout = 4 * time.Second, settings_timeout = 4 * time.Second})
 
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(error == nil)
 	hello := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
 	sent, send_error := net.send_tcp(socket, transmute([]u8)hello)
@@ -2611,7 +2611,7 @@ h2_server_settings_timeout_ends_the_connection :: proc(t: ^testing.T) {
 	app: H2E_App
 	h2e_app_start(&app, &r, {settings_timeout = H2E_SETTINGS_TIMEOUT})
 
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(error == nil)
 	assert(net.set_option(socket, .Receive_Timeout, H2E_SETTINGS_WAIT) == nil)
 	hello := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"

@@ -200,7 +200,7 @@ dial_races_past_a_silent_address :: proc(t: ^testing.T) {
 	allocator := runtime.heap_allocator()
 	r: async.Runtime
 	new_runtime(&r)
-	listener, listen_error := net.listen_tcp({net.IP6_Loopback, 0})
+	listener, listen_error := e2e_listen_tcp({net.IP6_Loopback, 0})
 	if listen_error != nil {
 		testing.fail_now(t, "no IPv6 loopback listener")
 	}
@@ -226,7 +226,7 @@ dial_races_past_a_silent_address :: proc(t: ^testing.T) {
 	start := time.tick_now()
 	peer_dial(client, &r)
 
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	elapsed := time.tick_since(start)
 	testing.expect_value(t, accept_error, net.Accept_Error.None)
 	if accept_error == .None {
@@ -284,7 +284,7 @@ dial_tls_to_accept :: proc(t: ^testing.T) {
 	}
 	peer_dial(client, &r)
 
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	server := new(Peer, allocator)
 	defer free(server, allocator)
@@ -337,7 +337,7 @@ dial_policy_rejects_loopback :: proc(t: ^testing.T) {
 	testing.expect(t, client.quiescent_at_done)
 
 	assert(net.set_blocking(listener, false) == nil)
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	testing.expect_value(t, accept_error, net.Accept_Error.Would_Block)
 	if accept_error == .None {
 		net.close(accepted)
@@ -375,7 +375,7 @@ dial_handshake_deadline :: proc(t: ^testing.T) {
 	start := time.tick_now()
 	peer_dial(client, &r)
 
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	defer net.close(accepted)
 
@@ -417,7 +417,7 @@ dial_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 		tls = async.Dial_TLS{server_name = SERVER_NAME, root_cas = roots},
 	}
 	peer_dial(client, &r)
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	server := new(Peer, allocator)
 	defer free(server, allocator)
@@ -459,7 +459,7 @@ dial_nil_roots_use_the_platform_roots :: proc(t: ^testing.T) {
 		tls = async.Dial_TLS{server_name = SERVER_NAME, root_cas = nil},
 	}
 	peer_dial(client, &r)
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	server := new(Peer, allocator)
 	defer free(server, allocator)
@@ -513,7 +513,7 @@ dial_tls_to_a_plaintext_http_server_fails_at_once :: proc(t: ^testing.T) {
 	start := time.tick_now()
 	peer_dial(client, &r)
 
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	defer net.close(accepted)
 	answer := "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

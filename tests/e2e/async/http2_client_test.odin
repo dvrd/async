@@ -1259,7 +1259,7 @@ h2c_gzip_fetch :: proc(
 	}
 	assert(async.spawn(&r, &client.task) == nil)
 
-	socket, _, accept_error := net.accept_tcp(listener)
+	socket, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	server := new(H2C_Server, runtime.heap_allocator())
 	defer free(server, runtime.heap_allocator())
@@ -1450,7 +1450,7 @@ h2_client_decodes_a_gzip_response :: proc(t: ^testing.T) {
 	}
 	assert(async.spawn(&r, &client.task) == nil)
 
-	socket, _, accept_error := net.accept_tcp(listener)
+	socket, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	server := new(H2C_Server, runtime.heap_allocator())
 	server.task = {
@@ -1558,7 +1558,7 @@ h2c_raw_has_headers :: proc(input: []u8) -> bool {
 }
 
 h2c_raw_serve :: proc(p: ^H2C_Raw) {
-	conn, _, accepted := net.accept_tcp(p.listener)
+	conn, _, accepted := e2e_accept_tcp(p.listener)
 	if accepted != nil {
 		return
 	}
@@ -2036,7 +2036,7 @@ h2c_script_status :: proc(conn: net.TCP_Socket, stream: u32, status: int, end_st
 }
 
 h2c_script_serve :: proc(p: ^H2C_Script) {
-	conn, _, accepted := net.accept_tcp(p.listener)
+	conn, _, accepted := e2e_accept_tcp(p.listener)
 	if accepted != nil {
 		return
 	}

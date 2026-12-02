@@ -6,6 +6,7 @@ import "core:bytes"
 import "core:fmt"
 import "core:mem"
 import "core:net"
+import "core:sys/posix"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -177,15 +178,15 @@ probe_cancel :: proc(p: rawptr) -> async.Resume_Result {
 PROBE_HANG_GUARD :: 60 * time.Second
 
 pair :: proc() -> (client, peer: net.TCP_Socket) {
-	listener, error := net.listen_tcp({net.IP4_Loopback, 0})
+	listener, error := e2e_listen_tcp({net.IP4_Loopback, 0})
 	assert(error == nil)
 	defer net.close(listener)
 	endpoint, cause := net.bound_endpoint(listener)
 	assert(cause == .None)
-	client, error = net.dial_tcp(endpoint)
+	client, error = e2e_dial_tcp(endpoint)
 	assert(error == nil)
 	accept_error: net.Accept_Error
-	peer, _, accept_error = net.accept_tcp(listener)
+	peer, _, accept_error = e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 
 	return client, peer
@@ -764,6 +765,17 @@ lease_fd_count :: proc(client, peer: net.Endpoint) -> int {
 	n := 0
 
 	for fd in 0 ..< 1024 {
+		// Only IP sockets: core:net panics on another family, and the suite's
+		// other tests open Unix-domain sockets (a child process's stdio) as
+		// this scans.
+		storage: posix.sockaddr_storage
+		size := posix.socklen_t(size_of(storage))
+		if posix.getsockname(posix.FD(fd), cast(^posix.sockaddr)&storage, &size) != .OK {
+			continue
+		}
+		if storage.ss_family != .INET && storage.ss_family != .INET6 {
+			continue
+		}
 		bound, bound_error := net.bound_endpoint(net.TCP_Socket(fd))
 		if bound_error != .None {
 			continue

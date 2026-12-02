@@ -1154,7 +1154,7 @@ client_waits_at_an_http2_concurrency_limit_of_zero :: proc(t: ^testing.T) {
 	thread.destroy(peer.worker)
 	// The peer accepts one connection: a second dial would wait here.
 	assert(net.set_blocking(listener, false) == .None)
-	extra, _, accepted := net.accept_tcp(listener)
+	extra, _, accepted := e2e_accept_tcp(listener)
 	if accepted == nil {
 		net.close(extra)
 	}
@@ -1917,7 +1917,7 @@ client_queue_refuses_past_max_queued :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	defer free_all(context.temp_allocator)
 	// The server accepts nothing: the dial stays in its handshake.
-	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	listener, listen_error := e2e_listen_tcp({net.IP4_Loopback, 0})
 	assert(listen_error == nil)
 	defer net.close(listener)
 	endpoint, endpoint_error := net.bound_endpoint(listener)

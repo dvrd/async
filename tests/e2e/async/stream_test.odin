@@ -7,6 +7,7 @@ package async_e2e
 
 import "base:runtime"
 import "core:net"
+import "core:os"
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -412,8 +413,64 @@ end_runtime :: proc(t: ^testing.T, r: ^async.Runtime) {
 }
 
 // A loopback listener and its port.
+// The raw sockets of this suite. core:net creates and accepts them without
+// close-on-exec on Darwin, so a child process another test starts meanwhile
+// (curl, an nghttp2 peer) inherits them: a socket a test then closes stays open
+// in the child, and its peer never sees the close. A server waiting for that
+// close (h2_server_output_rate_with_an_opted_out_response_beside, after its
+// GOAWAY) waited out its close_timeout. Each is marked close-on-exec at once,
+// as the library marks its own (async.set_close_on_exec).
+e2e_dial_tcp :: proc(endpoint: net.Endpoint) -> (net.TCP_Socket, net.Network_Error) {
+	socket, error := net.dial_tcp(endpoint)
+	if error == nil {
+		_ = async.set_close_on_exec(socket)
+	}
+	return socket, error
+}
+
+e2e_listen_tcp :: proc(endpoint: net.Endpoint) -> (net.TCP_Socket, net.Network_Error) {
+	socket, error := net.listen_tcp(endpoint)
+	if error == nil {
+		_ = async.set_close_on_exec(socket)
+	}
+	return socket, error
+}
+
+e2e_accept_tcp :: proc(listener: net.TCP_Socket) -> (net.TCP_Socket, net.Endpoint, net.Accept_Error) {
+	socket, source, error := net.accept_tcp(listener)
+	if error == nil {
+		_ = async.set_close_on_exec(socket)
+	}
+	return socket, source, error
+}
+
+// A raw test socket closed while a child process runs is closed on the wire:
+// its peer reads the end at once, not when the child exits (e2e_dial_tcp).
+@(test)
+e2e_sockets_close_while_a_child_process_runs :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	listener, port := loopback_listener()
+	defer net.close(listener)
+	client, dial_error := e2e_dial_tcp({net.IP4_Loopback, port})
+	assert(dial_error == nil)
+	server, _, accept_error := e2e_accept_tcp(listener)
+	assert(accept_error == nil)
+	defer net.close(server)
+	child, started := os.process_start({command = {"/bin/sleep", "5"}})
+	testing.expect_value(t, started, nil)
+	net.close(client)
+	_ = net.set_option(server, .Receive_Timeout, 2 * time.Second)
+	buffer: [16]u8
+	n, error := net.recv_tcp(server, buffer[:])
+	testing.expectf(t, n == 0 && error == nil, "the peer read the close at once: %d octets, %v", n, error)
+	if started == nil {
+		_ = os.process_kill(child)
+		_, _ = os.process_wait(child, 5 * time.Second)
+	}
+}
+
 loopback_listener :: proc() -> (net.TCP_Socket, int) {
-	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	listener, listen_error := e2e_listen_tcp({net.IP4_Loopback, 0})
 	assert(listen_error == nil)
 	endpoint, endpoint_error := net.bound_endpoint(listener)
 	assert(endpoint_error == .None)
@@ -425,10 +482,10 @@ loopback_pair :: proc() -> (client, accepted: net.TCP_Socket) {
 	listener, port := loopback_listener()
 	defer net.close(listener)
 	dial_error: net.Network_Error
-	client, dial_error = net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	client, dial_error = e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(dial_error == nil)
 	accept_error: net.Accept_Error
-	accepted, _, accept_error = net.accept_tcp(listener)
+	accepted, _, accept_error = e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	return
 }
@@ -540,7 +597,7 @@ stream_write_parts_echoes_over_tls :: proc(t: ^testing.T) {
 	}
 	peer_dial(client, &r)
 
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	server := new(Peer, allocator)
 	defer free(server, allocator)
@@ -585,7 +642,7 @@ stream_write_parts_echoes_over_tcp :: proc(t: ^testing.T) {
 	client.dial = {host = "127.0.0.1", port = port}
 	peer_dial(client, &r)
 
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	server := new(Peer, allocator)
 	defer free(server, allocator)

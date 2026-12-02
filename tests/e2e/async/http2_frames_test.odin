@@ -108,7 +108,7 @@ h2_server_facade_fills_data_frames :: proc(t: ^testing.T) {
 
 	p := new(H2E_Raw, runtime.heap_allocator())
 	defer free(p, runtime.heap_allocator())
-	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(dialed == nil)
 	p.socket = socket
 	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
@@ -166,7 +166,7 @@ H2F_Sink :: struct {
 // Opens both windows wide, counts the DATA frames of stream 1 until its
 // END_STREAM, answers 200 and reads until the client closes.
 h2f_sink_serve :: proc(p: ^H2F_Sink) {
-	conn, _, accepted := net.accept_tcp(p.listener)
+	conn, _, accepted := e2e_accept_tcp(p.listener)
 	if accepted != nil {
 		return
 	}
@@ -363,12 +363,12 @@ h2f_pump :: proc(p: ^H2F_Pump) {
 }
 
 h2f_proxy_serve :: proc(p: ^H2F_Proxy) {
-	client, _, accepted := net.accept_tcp(p.listener)
+	client, _, accepted := e2e_accept_tcp(p.listener)
 	if accepted != nil {
 		return
 	}
 	defer net.close(client)
-	server, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, p.target})
+	server, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, p.target})
 	if dialed != nil {
 		return
 	}
