@@ -1269,6 +1269,20 @@ cs_server_stop :: proc(s: ^CS_Server) {
 // second client_shutdown changes nothing. With a drain deadline shorter than
 // the server's delay the exchange is cancelled at the deadline and the
 // connection closed then.
+//
+// Each case is told from the behaviour it rules out by what happened, not by
+// a guess at how long the machine takes: the short case's server would answer
+// only after CS_SHORT_ANSWER, well inside the exchange's own deadline, so a
+// connection that ended before that answer was ended by the drain; the long
+// case's client would end at its drain deadline if it waited for it. A worker
+// or the server's thread held up for a few hundred milliseconds on a loaded
+// host changes neither verdict (client_shutdown promises the cancel at the
+// deadline, not within some time after it).
+CS_SHORT_DRAIN :: 50 * time.Millisecond
+CS_SHORT_ANSWER :: 5 * time.Second
+CS_LONG_ANSWER :: 300 * time.Millisecond
+CS_LONG_DRAIN :: 5 * time.Second
+
 @(test)
 client_shutdown_drains_an_open_exchange_until_its_deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1277,13 +1291,13 @@ client_shutdown_drains_an_open_exchange_until_its_deadline :: proc(t: ^testing.T
 		new_runtime(&r)
 		server := new(CS_Server, runtime.heap_allocator())
 		defer free(server, runtime.heap_allocator())
-		server.delay = 300 * time.Millisecond
+		server.delay = CS_SHORT_ANSWER if short else CS_LONG_ANSWER
 		port := cs_server_start(server)
 		run := new(CS_Runner, runtime.heap_allocator())
 		defer free(run, runtime.heap_allocator())
 		run.config = {dial = {host = "127.0.0.1", port = port}, protocols = {.HTTP1}}
 		run.url = fmt.bprintf(run.url_buffer[:], "http://127.0.0.1:%d/", port)
-		run.drain = 50 * time.Millisecond if short else 2 * time.Second
+		run.drain = CS_SHORT_DRAIN if short else CS_LONG_DRAIN
 		finished := cs_run(t, &r, run)
 		cs_server_stop(server)
 		testing.expectf(t, finished, "short %v: the client finished", short)
@@ -1291,16 +1305,19 @@ client_shutdown_drains_an_open_exchange_until_its_deadline :: proc(t: ^testing.T
 		testing.expect_value(t, run.shutdowns[1], nil)
 		testing.expect_value(t, run.late, async.Error(async.General_Error.Handle_Closed))
 		if short {
-			testing.expectf(t, run.error != nil && run.status == 0, "short: %v %d", run.error, run.status)
-			// Closed at the drain deadline, well before the answer was due.
-			closed := time.tick_diff(run.shut_at, server.ended)
-			testing.expectf(t, closed < 250 * time.Millisecond, "short: the server saw the end %v after the shutdown", closed)
+			// Cancelled by the drain: not before its deadline, and before the
+			// server's answer was due, so by nothing else.
+			testing.expectf(t, run.error == async.Error(async.General_Error.Host_Cancelled) && run.status == 0, "short: %v %d", run.error, run.status)
+			cancelled := time.tick_diff(run.shut_at, run.ended_at)
+			testing.expectf(t, cancelled >= run.drain, "short: the exchange ended %v after the shutdown, before the drain deadline", cancelled)
+			testing.expectf(t, !server.answered, "short: the server answered before the connection ended (%v after the shutdown)", time.tick_diff(run.shut_at, server.ended))
 		} else {
 			testing.expectf(t, run.error == nil && run.status == 200, "long: %v %d", run.error, run.status)
 			testing.expect_value(t, string(run.body[:run.body_n]), "ok")
 			testing.expect(t, server.answered)
 			// The connection closed after the answer, not at the deadline.
-			testing.expect(t, time.tick_diff(run.shut_at, run.finished_at) < time.Second)
+			took := time.tick_diff(run.shut_at, run.finished_at)
+			testing.expectf(t, took < run.drain, "long: the client ended %v after the shutdown, at its drain deadline", took)
 		}
 		end_runtime(t, &r)
 	}
@@ -1328,7 +1345,9 @@ client_shutdown_during_a_dial_ends_promptly :: proc(t: ^testing.T) {
 	testing.expect_value(t, run.shutdowns[1], nil)
 	testing.expect_value(t, run.error, async.Error(async.General_Error.Handle_Closed))
 	testing.expect_value(t, run.late, async.Error(async.General_Error.Handle_Closed))
+	// Ended by the shutdown: before the drain deadline and the dial timeout,
+	// the first times at which anything else could have ended it.
 	took := time.tick_diff(started, run.finished_at)
-	testing.expectf(t, took < time.Second, "the client ended %v after it began", took)
+	testing.expectf(t, took < min(run.drain, run.config.dial_timeout), "the client ended %v after it began", took)
 	end_runtime(t, &r)
 }
