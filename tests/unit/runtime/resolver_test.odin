@@ -281,12 +281,50 @@ dns_wire_alias_order_cycles_conflicts_and_result_exhaustion :: proc(t: ^testing.
 	n, _ = dns_test_alias(s.rx[:], n, "alias")
 	s.q._work.aliases = s.aliases[:1]
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .Limit)
+}
+
+// More address records than the results hold: the first are kept and the
+// answer succeeds. With both families asked, the first to answer leaves half
+// of the results to the other while it has not answered; once it has failed,
+// or with one family, all of them are there.
+@(test)
+dns_wire_more_addresses_than_results_keeps_the_first :: proc(t: ^testing.T) {
+	answer :: proc(s: ^DNS_Test_State, count: int) -> int {
+		n := dns_test_response(s, count)
+		for k in 0 ..< count {
+			n = dns_test_address(s.rx[:], n)
+			s.rx[n - 1] = u8(k + 1)
+		}
+		return n
+	}
+	s: DNS_Test_State
 	dns_test_init(&s)
-	n = dns_test_response(&s, 2)
-	n = dns_test_address(s.rx[:], n)
-	n = dns_test_address(s.rx[:], n)
+	n := answer(&s, 20)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
+	testing.expect_value(t, s.q._count, len(s.results))
+	for e, k in s.results {
+		testing.expect_value(t, e, net.Endpoint{net.IP4_Address{127, 0, 0, u8(k + 1)}, 443})
+	}
+
+	dns_test_init(&s)
+	n = answer(&s, 2)
 	s.q._work.results = s.results[:1]
-	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .Limit)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
+	testing.expect_value(t, s.q._count, 1)
+
+	dns_test_init(&s)
+	s.q._lane_count = 2
+	s.q._lanes[1] = {_type = 28, _phase = .Receiving}
+	n = answer(&s, 20)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
+	testing.expect_value(t, s.q._count, len(s.results) / 2)
+
+	dns_test_init(&s)
+	s.q._lane_count = 2
+	s.q._lanes[1] = {_type = 28, _phase = .Done, _error = {status = .Timeout}}
+	n = answer(&s, 20)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
+	testing.expect_value(t, s.q._count, len(s.results))
 }
 
 @(test)

@@ -197,7 +197,9 @@ dns_workspace_valid :: proc(q: ^DNS_Query, c: DNS_Config, w: DNS_Workspace) -> b
 // with addresses, the named family's first; once one has, the other gets
 // config.resolution_delay before the query completes without it. NXDOMAIN from
 // either family is Name_Error; see dns_failure for a query whose families all
-// failed. A UDP answer that is truncated (TC) or too large for rx is asked
+// failed. An answer with more addresses than work.results holds gives the
+// first of them; while the other family has not answered, the first to answer
+// leaves half of results to it. A UDP answer that is truncated (TC) or too large for rx is asked
 // again over TCP on the same server, in the family's one socket slot (RFC 7766
 // section 5); the family ends with Truncated only when the TCP answer is
 // truncated too, too large for rx, or TCP connect is unsupported here.
@@ -1461,6 +1463,13 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 			return .Follow_Alias if l._aliases > l._question_aliases else .No_Data
 		}
 
+		// More addresses than the results hold: keep the first and succeed,
+		// as a connect needs only a few (Go and c-ares return them all). While
+		// the other family has not answered, half the results stay its room.
+		room := len(q._work.results)
+		if q._lane_count == 2 && q._lanes[1 - i]._phase != .Done {
+			room -= len(q._work.results) / 2
+		}
 		cur = start
 
 		for _ in 0 ..< answers {
@@ -1469,8 +1478,8 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 			if rr.class != 1 || rr.kind != l._type || !rr.owner_host || !dns_equal(&rr.owner, current) {
 				continue
 			}
-			if q._count >= len(q._work.results) {
-				return .Limit
+			if q._count >= room {
+				break
 			}
 			address: net.Address
 
