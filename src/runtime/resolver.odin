@@ -24,6 +24,9 @@ DNS_Status :: enum {
 	No_Data,
 	Name_Error,
 	Response_Error,
+	// Every server asked answered SERVFAIL or REFUSED: a temporary failure of
+	// the servers, not of the deadline (Timeout) or of the name.
+	Server_Failure,
 	Malformed,
 	Truncated,
 	Limit,
@@ -996,12 +999,14 @@ dns_lane_tcp_failed :: proc(q: ^DNS_Query, i: int, error: Error) -> bool {
 }
 
 // What a family that this answer moved past ends with if no server is left: a
-// SERVFAIL or REFUSED is the servers' trouble, reported as Timeout; any other
-// rcode (FORMERR, NOTIMP, ...) and a lame referral are Response_Error.
+// SERVFAIL or REFUSED is the servers' temporary trouble, Server_Failure (Go's
+// DNSError with IsTemporary, not IsTimeout); any other rcode (FORMERR, NOTIMP,
+// ...) and a lame referral are Response_Error. Timeout stays for attempts that
+// ran out of time.
 dns_retry_error :: proc(p: []u8) -> DNS_Error {
 	rcode := int(p[3]) & 15 if len(p) >= 4 else 0
 	if rcode == 2 || rcode == 5 {
-		return {status = .Timeout}
+		return {status = .Server_Failure}
 	}
 
 	return {status = .Response_Error}

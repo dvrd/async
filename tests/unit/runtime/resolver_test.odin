@@ -710,8 +710,8 @@ dns_refusal_with_records_but_no_question_moves_to_the_next_server :: proc(t: ^te
 // With the question present, NXDOMAIN says the name does not exist, and
 // every rcode but NOERROR and NXDOMAIN says only that this server cannot
 // answer: the family moves to the next server (RFC 1034 section 5.3.3).
-// Running out of servers after SERVFAIL or REFUSED is a timeout, after any
-// other rcode a response error.
+// Running out of servers after SERVFAIL or REFUSED is a server failure, after
+// any other rcode a response error.
 @(test)
 dns_rcode_with_the_question_names_the_next_step :: proc(t: ^testing.T) {
 	s: DNS_Test_State
@@ -724,7 +724,7 @@ dns_rcode_with_the_question_names_the_next_step :: proc(t: ^testing.T) {
 		testing.expectf(t, dns_decode(&s.q, s.rx[:n], 0) == want, "rcode %d: want %v", rcode, want)
 		testing.expect_value(t, s.q._count, 0)
 
-		exhausted := DNS_Status.Timeout if rcode == 2 || rcode == 5 else .Response_Error
+		exhausted := DNS_Status.Server_Failure if rcode == 2 || rcode == 5 else .Response_Error
 		testing.expectf(t, dns_retry_error(s.rx[:n]).status == exhausted, "rcode %d: exhausted %v", rcode, exhausted)
 	}
 }

@@ -604,8 +604,10 @@ resolve_free :: proc(r: ^Resolve) {
 	r^ = {}
 }
 
-// A resolver failure as the runtime's Error. A name without addresses is
-// net.Resolve_Error.Unable_To_Resolve.
+// A resolver failure as the runtime's Error. A name without addresses, and
+// servers that all answered SERVFAIL or REFUSED (.Server_Failure, which
+// stream_dns_status tells apart), are net.Resolve_Error.Unable_To_Resolve;
+// only a lookup that ran out of time is .Deadline_Exceeded.
 @(private)
 error_from_dns :: proc(e: DNS_Error) -> Error {
 	#partial switch e.status {

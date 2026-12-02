@@ -123,6 +123,9 @@ dns_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, error_from_dns({status = .Busy}), .Capacity)
 	missing := error_from_dns({status = .Name_Error})
 	testing.expect_value(t, missing, net.Resolve_Error.Unable_To_Resolve)
+	// Servers that all answered SERVFAIL or REFUSED: not the deadline.
+	refused := error_from_dns({status = .Server_Failure})
+	testing.expect_value(t, refused, net.Resolve_Error.Unable_To_Resolve)
 	cause := Platform_Error(1)
 	testing.expect_value(t, error_from_dns({status = .Network, cause = cause}), cause)
 }

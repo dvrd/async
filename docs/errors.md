@@ -523,7 +523,7 @@ error, first wins. Line numbers come from read-only inventories of each file.
 | dial.odin:467 | `resolve_finish` | address policy refusal → `.Invalid_Config` | `.Refused` |
 | dial.odin:495 | `resolve_destroy` | ignores a refused `close_dns` and frees the workspace the open query still uses | section 4 check first; a refused close keeps the workspace (fix of a use-after-free) |
 | dial.odin:546 | `error_from_dns` | `.Busy` and `.Invalid_Config` merged into `.Invalid_Config` | `.Busy` → `.Capacity`; `.Invalid_Config` stays |
-| dial.odin:553 | `error_from_dns` | DNS statuses (`No_Data`, `Name_Error`, `Malformed`, `Truncated`, `Limit`, `Alias_Cycle`, ...) collapse to `Unable_To_Resolve` | unchanged kind and cause (the fork's `Resolve_Error` has only `Unable_To_Resolve` and `Allocation_Failure`); the status is kept as `Stream_Failure.dns: DNS_Error` (**D8**) |
+| dial.odin:553 | `error_from_dns` | DNS statuses (`No_Data`, `Name_Error`, `Server_Failure`, `Malformed`, `Truncated`, `Limit`, `Alias_Cycle`, ...) collapse to `Unable_To_Resolve`; only `Timeout` is `.Deadline_Exceeded` | unchanged kind and cause (the fork's `Resolve_Error` has only `Unable_To_Resolve` and `Allocation_Failure`); the status is kept as `Stream_Failure.dns: DNS_Error` (**D8**) |
 | connection.odin:496-499, 579, 627 | `translate`, `drive`, `fail` | kind, `system_code`, `allocation_cause` dropped | section 1 |
 
 ### 6.2 Deferred and coding (src/deferred.odin, coding.odin)

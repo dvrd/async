@@ -468,7 +468,7 @@ dns_both_families_survive_one_familys_servfail :: proc(t: ^testing.T) {
 				testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V6, 443})
 			}
 			// A's own outcome stays on its family: its one server refused.
-			testing.expect_value(t, s.q._lanes[0]._error.status, DNS_Status.Timeout)
+			testing.expect_value(t, s.q._lanes[0]._error.status, DNS_Status.Server_Failure)
 		}
 		dns_run_end(t, s, ok)
 	}
@@ -605,16 +605,17 @@ dns_both_families_close_both_sockets_on_cancel :: proc(t: ^testing.T) {
 	}
 }
 
-// A first nameserver that answers FORMERR or NOTIMP cannot answer this query,
-// which says nothing about the name: the family asks the next one and takes
-// its answer. With every server answering so, the query fails with
-// Response_Error.
+// A first nameserver that answers FORMERR, NOTIMP, SERVFAIL or REFUSED cannot
+// answer this query, which says nothing about the name: the family asks the
+// next one and takes its answer. With every server answering so, the query
+// fails with Response_Error, or with Server_Failure after SERVFAIL or REFUSED
+// (a temporary failure, not the deadline's Timeout).
 @(test)
 dns_server_failure_rcode_moves_to_the_next_server :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
 		testing.set_fail_timeout(t, 20 * time.Second)
 
-		for rcode in ([]int{1, 4}) {
+		for rcode in ([]int{1, 4, 2, 5}) {
 			for second_answers in ([]bool{true, false}) {
 				s := new(DNS_Run)
 				defer free(s)
@@ -644,7 +645,8 @@ dns_server_failure_rcode_moves_to_the_next_server :: proc(t: ^testing.T) {
 							testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V4, 443})
 						}
 					} else {
-						testing.expect_value(t, s.status, DNS_Status.Response_Error)
+						want := DNS_Status.Server_Failure if rcode == 2 || rcode == 5 else .Response_Error
+						testing.expectf(t, s.status == want, "rcode %d: %v, want %v", rcode, s.status, want)
 						testing.expect_value(t, len(results), 0)
 					}
 				}

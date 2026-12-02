@@ -191,6 +191,10 @@ The server refused an upgrade whose `Sec-WebSocket-Version` was not 13 with 426.
 ### A WebSocket text frame fails at its first invalid UTF-8 byte
 
 A session checked a text frame for UTF-8 once the frame was complete, so a long frame whose first bytes were ill-formed was read and buffered up to `max_frame_bytes` before the session closed with 1007. The payload is now scanned as each chunk is copied in, and the session closes with 1007 at the first ill-formed byte, the rest of the frame unread (RFC 6455 section 8.1; Autobahn 6.4.3 and 6.4.4 now pass strictly). `websocket.message_receive` is the step a caller of `message_prepare` uses to scan a chunk; `message_finish` still scans whatever was not. **Hosts check:** nothing to change; `WS_Close.message` is `.Invalid_UTF8` as before.
+### Nameservers that all refuse a lookup report `DNS_Status.Server_Failure`, not a timeout
+
+When every nameserver asked answered SERVFAIL or REFUSED, the family ended with `.Timeout`, and a dial reported `.Deadline_Exceeded`: a caller could not tell its deadline passing from the servers refusing. `DNS_Status` gains `Server_Failure` (a temporary failure of the servers, like Go's `DNSError.IsTemporary` without `IsTimeout`), and a dial or the Client now fails with `net.Resolve_Error.Unable_To_Resolve`; `stream_dns_status` gives `.Server_Failure`. A per-attempt timeout is still `.Timeout` and `.Deadline_Exceeded`. **Hosts check:** a host that retried on `.Deadline_Exceeded` from a dial, or on `DNS_Status.Timeout`, to cover refusing servers, also checks `.Server_Failure`; an exhaustive `switch` over `DNS_Status` needs the new case.
+
 ### A DNS answer over TCP with the TC bit is used
 
 After a truncated UDP answer the resolver asks again over TCP; a TCP answer that also carried TC=1 ended the family with `.Truncated`. RFC 7766 gives TC no meaning over TCP and no transport is left, so the answer that arrived is now decoded, as Go and c-ares do. `.Truncated` stays for a TCP answer longer than `DNS_Workspace.rx` (2048 in a dial) and for a platform without TCP connect. **Hosts check:** nothing to change.
