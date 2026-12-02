@@ -2246,8 +2246,15 @@ client_early_start :: proc(c: ^Client, request: Client_Request) -> bool {
 
 	return client_early_drive(c)
 }
+// Early data is not permitted after a HelloRetryRequest (RFC 8446 section
+// 4.1.2), and a server that sent one rejects 0-RTT and processes no 0-RTT
+// packet (RFC 9001 section 4.6.2): once the client answered a retry, nothing
+// more goes out in 0-RTT. What the request wrote in 0-RTT before the retry is
+// sent again in 1-RTT when the handshake completes (client_early_confirm,
+// quic.confirm_early with accepted=false) and the rest once the lane is
+// adopted (client_application_drive).
 client_early_drive :: proc(c: ^Client) -> bool {
-	if !c.early_started || c.finished_sent {
+	if !c.early_started || c.finished_sent || c.hello_retried {
 		return true
 	}
 

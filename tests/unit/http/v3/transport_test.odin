@@ -8,6 +8,21 @@ import "core:time"
 import "shared:async/quic"
 import "shared:async/tls"
 
+// Early data is not permitted after a HelloRetryRequest (RFC 8446 section
+// 4.1.2): once the client answered one, the 0-RTT drive sends nothing more
+// and fails nothing. The request goes out in 1-RTT once the handshake ends.
+@(test)
+h3_client_sends_no_early_data_after_a_hello_retry_request :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.early_started = true
+	c.early_request_queued = true
+	c.request_queued = true
+	c.hello_retried = true
+	testing.expect(t, client_early_drive(c))
+	testing.expectf(t, !c.dead && !c.early_sent, "dead %v (%q) early_sent %v", c.dead, string(c.reason_buf[:c.reason_len]), c.early_sent)
+}
+
 @(test)
 early_profile_filters_connection_values_and_rejects_reduced_limits :: proc(t: ^testing.T) {
 	first, second: [256]u8
