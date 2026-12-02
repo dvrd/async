@@ -573,6 +573,16 @@ Packet_Keys :: struct {
 	next_key:       [32]u8,
 	next_iv:        [12]u8,
 	has_next:       bool,
+	// The previous 1-RTT generation's packet key and IV, kept by read keys
+	// after a key update for packets reordered across it (RFC 9001 section
+	// 6.5): a packet with the other key phase and a packet number below
+	// phase_from, the lowest opened under the current keys, is opened with
+	// them. packet_keys_discard_previous drops them; the connection does so
+	// three PTOs after the update, and the next update replaces them.
+	prev_key:       [32]u8,
+	prev_iv:        [12]u8,
+	has_prev:       bool,
+	phase_from:     u64,
 }
 
 packet_keys_clear :: proc(keys: ^Packet_Keys) {
@@ -651,7 +661,7 @@ packet_keys_advance :: proc(keys: ^Packet_Keys) -> Protection_Error {
 	if e := packet_keys_prepare_next(keys); e != .None {
 		return e
 	}
-	packet_keys_install_next(keys)
+	packet_keys_install_next(keys, false)
 	return .None
 }
 
@@ -673,9 +683,17 @@ packet_keys_prepare_next :: proc(keys: ^Packet_Keys) -> Protection_Error {
 }
 
 // Makes the prepared next generation current, flips the key phase and
-// prepares the generation after it.
+// prepares the generation after it. Read keys retain the generation they
+// replace for reordered packets; write keys have no use for it.
 @(private)
-packet_keys_install_next :: proc(keys: ^Packet_Keys) {
+packet_keys_install_next :: proc(keys: ^Packet_Keys, retain_previous: bool) {
+	if retain_previous {
+		keys.prev_key = keys.key
+		keys.prev_iv = keys.iv
+		keys.has_prev = true
+	} else {
+		packet_keys_discard_previous(keys)
+	}
 	keys.secret = keys.next_secret
 	keys.key = keys.next_key
 	keys.iv = keys.next_iv
@@ -686,6 +704,18 @@ packet_keys_install_next :: proc(keys: ^Packet_Keys) {
 	crypto.zero_explicit(&keys.next_key, size_of(keys.next_key))
 	crypto.zero_explicit(&keys.next_iv, size_of(keys.next_iv))
 	_ = packet_keys_prepare_next(keys)
+}
+
+// Drops the previous generation's read keys (RFC 9001 section 6.5: old read
+// keys are discarded after three PTOs). A packet of the old key phase is then
+// tried against the next generation, as any other flipped packet.
+packet_keys_discard_previous :: proc(keys: ^Packet_Keys) {
+	if keys == nil {
+		return
+	}
+	crypto.zero_explicit(&keys.prev_key, size_of(keys.prev_key))
+	crypto.zero_explicit(&keys.prev_iv, size_of(keys.prev_iv))
+	keys.has_prev = false
 }
 
 // Clears the one-update gate. This is not an ACK.
@@ -907,6 +937,13 @@ payload_aead :: proc(
 				crypto.zero_explicit(raw_data(out), len(out))
 				return 0, .Key_Update_Disabled
 			}
+			if keys.has_prev && full_packet_number < keys.phase_from {
+				// Sent before the update and reordered across it: the
+				// previous generation (RFC 9001 section 6.5). A packet
+				// numbered above the current phase's lowest is never tried
+				// with old keys (section 6.4).
+				return payload_open_previous(out, header, ciphertext, tag, keys, full_packet_number, implementation)
+			}
 			if keys.update_pending {
 				// A second update before the first is confirmed is refused,
 				// after an AEAD open with a random key, so the refusal takes
@@ -929,7 +966,37 @@ payload_aead :: proc(
 		crypto.zero_explicit(raw_data(out), len(out))
 		return 0, .Invalid_Header
 	}
+	if kind == .One_RTT && full_packet_number < keys.phase_from {
+		keys.phase_from = full_packet_number
+	}
 	return need, .None
+}
+
+// Opens a packet of the previous key phase, reordered across a key update,
+// with the retained previous generation. Nothing about the keys changes.
+@(private)
+payload_open_previous :: proc(
+	dst, header, ciphertext, tag: []u8,
+	keys: ^Packet_Keys,
+	full_packet_number: u64,
+	implementation: aes.Implementation,
+) -> (
+	int,
+	Protection_Error,
+) {
+	nonce, ne := nonce_from_iv(keys.prev_iv, full_packet_number)
+	if ne != .None {
+		return 0, ne
+	}
+	defer crypto.zero_explicit(&nonce, size_of(nonce))
+	if e := aead_open(keys.aead, keys.prev_key[:int(keys.key_len)], dst, nonce[:], header, ciphertext, tag, implementation); e != .None {
+		return 0, e
+	}
+	if reserved_rejected(header, .One_RTT) {
+		crypto.zero_explicit(raw_data(dst), len(dst))
+		return 0, .Invalid_Header
+	}
+	return len(dst), .None
 }
 
 // Trial-opens the immediate next 1-RTT generation, prepared ahead. Installs it
@@ -961,7 +1028,8 @@ payload_open_next :: proc(
 		crypto.zero_explicit(raw_data(dst), len(dst))
 		return 0, .Invalid_Header
 	}
-	packet_keys_install_next(keys)
+	packet_keys_install_next(keys, true)
+	keys.phase_from = full_packet_number
 	return len(dst), .None
 }
 

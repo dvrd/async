@@ -1197,6 +1197,82 @@ one_rtt_key_update :: proc(t: ^testing.T) {
 	testing.expect(t, chacha.phase == 0 && chacha.update_pending && chacha.hp == a5_hp && !bytes.equal(chacha.secret[:], ku))
 }
 
+// RFC 9001 section 6.5: after a key update the read keys keep the generation
+// they replaced, so a packet of the old key phase numbered below the first
+// packet of the new one (sent before the update, reordered across it) still
+// opens. A packet of the old phase numbered above it is never tried with the
+// old keys (section 6.4). packet_keys_discard_previous ends the period; the
+// write keys retain nothing.
+@(test)
+one_rtt_previous_read_keys_open_reordered_packets :: proc(t: ^testing.T) {
+	traffic: [32]u8
+	for &b, i in traffic {
+		b = u8(i * 3 + 1)
+	}
+	read, write: Packet_Keys
+	defer packet_keys_clear(&read)
+	defer packet_keys_clear(&write)
+	testing.expect_value(t, packet_keys_from_tls(&read, traffic, .Application), .None)
+	write = read
+	plain := [?]u8{1, 2, 3, 4}
+	header_of :: proc(pn: u32, phase: bool) -> [2]u8 {
+		header: [2]u8
+		hn, _, he := short_header_encode_v1(header[:], {packet_number = pn, packet_number_length = 1, key_phase = phase})
+		assert(he == .None && hn == 2)
+		return header
+	}
+	seal :: proc(keys: ^Packet_Keys, pn: u32, phase: bool, plain: []u8) -> ([2]u8, [20]u8) {
+		header := header_of(pn, phase)
+		sealed: [20]u8
+		n, se := payload_seal(sealed[:], header[:], plain, keys, u64(pn))
+		assert(se == .None && n == 20)
+		return header, sealed
+	}
+	old5_header, old5 := seal(&write, 5, false, plain[:])
+	old6_header, old6 := seal(&write, 6, false, plain[:])
+	testing.expect_value(t, packet_keys_advance(&write), .None)
+	testing.expect(t, !write.has_prev, "write keys retain no previous generation")
+	new7_header, new7 := seal(&write, 7, true, plain[:])
+	out: [4]u8
+	got, oe := payload_open(out[:], new7_header[:], new7[:], &read, 7)
+	testing.expect(t, oe == .None && got == 4 && out == plain)
+	testing.expect(t, read.phase == 1 && read.has_prev && read.phase_from == 7)
+
+	// Reordered across the update: opened with the previous keys, which
+	// stay, and the current phase is unchanged.
+	out = {}
+	got, oe = payload_open(out[:], old5_header[:], old5[:], &read, 5)
+	testing.expect(t, oe == .None && got == 4 && out == plain)
+	testing.expect(t, read.phase == 1 && read.has_prev && read.update_pending)
+
+	// A packet of the old phase numbered above the new one is not an old
+	// packet: refused while the update is pending, as before.
+	forged: [20]u8
+	forged_header := header_of(8, false)
+	_, oe = payload_open(out[:], forged_header[:], forged[:], &read, 8)
+	testing.expect_value(t, oe, .Key_Update_Disabled)
+
+	// A reordered packet of the new phase lowers the boundary, so an old
+	// packet above it is no longer tried with the previous keys.
+	testing.expect_value(t, packet_keys_confirm_update(&read), .None)
+	new4_header, new4 := seal(&write, 4, true, plain[:])
+	got, oe = payload_open(out[:], new4_header[:], new4[:], &read, 4)
+	testing.expect(t, oe == .None && got == 4)
+	testing.expect_value(t, read.phase_from, u64(4))
+	_, oe = payload_open(out[:], old6_header[:], old6[:], &read, 6)
+	testing.expect_value(t, oe, .Authentication_Failed)
+	testing.expect(t, read.phase == 1 && read.has_prev)
+
+	// After the period the old keys are gone: an old-phase packet below the
+	// boundary is tried against the next generation and fails.
+	packet_keys_discard_previous(&read)
+	testing.expect(t, !read.has_prev && crypto.is_zero_constant_time(read.prev_key[:]) == 1)
+	old2_header := header_of(2, false)
+	_, oe = payload_open(out[:], old2_header[:], old5[:], &read, 2)
+	testing.expect_value(t, oe, .Authentication_Failed)
+	testing.expect(t, read.phase == 1 && !read.update_pending)
+}
+
 // RFC 9001 section 6.3: the next 1-RTT keys exist before any packet flips the
 // key phase, a forged flipped packet leaves them as they are (once generated
 // they are kept), and while an update is pending a flipped packet is still

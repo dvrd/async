@@ -1870,6 +1870,42 @@ every_ack_frame_in_a_packet_acknowledges :: proc(t: ^testing.T) {
 	testing.expect(t, !active(p.client, first), "the second frame's packet is acknowledged")
 }
 
+// After the peer's key update, a packet it sent under the old keys that
+// arrives after the first packet of the new phase is still read (RFC 9001
+// section 6.5: old read keys are retained for three PTOs) instead of failing
+// authentication and being dropped; after the three PTOs it is refused.
+@(test)
+peer_packets_reordered_across_a_key_update_are_read :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	held: [3][quic.CONNECTION_MAX_DATAGRAM]u8
+	sizes: [3]int
+	for i in 0 ..< 2 {
+		testing.expect_value(t, quic.queue_ping(p.server), .None)
+		n, e := quic.pump(p.server, i64(p.link.now), held[i][:])
+		testing.expect(t, e == .None && n > 0)
+		sizes[i] = n
+	}
+	phase := p.server.hs.one_rtt_write.phase
+	testing.expect_value(t, quic.update_keys(p.server), .None)
+	testing.expect_value(t, quic.queue_ping(p.server), .None)
+	n, e := quic.pump(p.server, i64(p.link.now), held[2][:])
+	testing.expect(t, e == .None && n > 0)
+	sizes[2] = n
+	now := i64(p.link.now)
+	testing.expect_value(t, quic.ingest(p.client, now, 2, held[2][:sizes[2]]), .None)
+	testing.expect(t, p.client.hs.one_rtt_read.phase != phase)
+	// The first old packet, reordered behind the update, is read.
+	testing.expect_value(t, quic.ingest(p.client, now, 2, held[0][:sizes[0]]), .None)
+	testing.expect_value(t, p.client.aead_failed, u64(0))
+	testing.expect(t, p.client.hs.one_rtt_read.phase != phase, "the current phase is kept")
+	// Past three PTOs the old keys are discarded and the second is refused.
+	later := now + 3 * quic.recovery_base_pto(&p.client.model) + 1
+	testing.expect_value(t, quic.ingest(p.client, later, 2, held[1][:sizes[1]]), .Discarded)
+	testing.expect_value(t, p.client.aead_failed, u64(1))
+}
+
 @(test)
 conn_local_migration_waits_for_client_handshake_confirmation :: proc(t: ^testing.T) {
 	p := migration_pair(t)

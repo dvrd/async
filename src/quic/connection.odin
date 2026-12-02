@@ -230,6 +230,9 @@ Connection :: struct {
 	closing_due:                                 bool,
 	pings:                                       int,
 	update_from:                                 u64,
+	// When the previous generation's 1-RTT read keys are discarded: three
+	// PTOs after the first packet of a new key phase (RFC 9001 section 6.5).
+	previous_keys_until:                         i64,
 	await_update:                                bool,
 	// The peer moved to a key phase our send keys must still follow.
 	follow_peer_update:                          bool,
@@ -832,6 +835,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	if c.model.spaces[int(space_of(level))].discarded {
 		return discard_reset(c, datagram)
 	}
+	previous_keys_tick(c, now)
 	packet: [CONNECTION_MAX_DATAGRAM]u8
 	copy(packet[:], datagram)
 	if handshake_header_protection_remove(&c.hs, packet[:consumed], level, c.local_cid_len) != .None {
@@ -1045,6 +1049,9 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 			c.follow_peer_update = true
 		}
 		_ = packet_keys_confirm_update(&c.hs.one_rtt_read)
+		// The keys it replaced still open packets reordered across the
+		// update, for three PTOs (RFC 9001 section 6.5).
+		c.previous_keys_until = three_ptos_after(c, now)
 	}
 	if c.await_update {
 		app := c.model.spaces[int(Space.Application)]
@@ -1121,6 +1128,7 @@ pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 		ecn_timeout(&c.ecn.sender)
 	}
 	early_tick(c, now)
+	previous_keys_tick(c, now)
 	if c.phase == .Failed {
 		return 0, .Protocol
 	}
@@ -1522,9 +1530,24 @@ enter_drain :: proc(c: ^Connection, now: i64) {
 // the peer's max_ack_delay included (RFC 9000 section 10.2).
 @(private)
 closing_deadline :: proc(c: ^Connection, now: i64) -> i64 {
+	return three_ptos_after(c, now)
+}
+
+@(private)
+three_ptos_after :: proc(c: ^Connection, now: i64) -> i64 {
 	pto := recovery_base_pto(&c.model, .Application)
 	period := pto * 3 if pto <= max(i64) / 3 else max(i64)
 	return recovery_saturating_add(now, period)
+}
+
+// Discards the previous generation's read keys once their period is over
+// (RFC 9001 section 6.5).
+@(private)
+previous_keys_tick :: proc(c: ^Connection, now: i64) {
+	if c.hs.one_rtt_read.has_prev && c.previous_keys_until != 0 && now >= c.previous_keys_until {
+		packet_keys_discard_previous(&c.hs.one_rtt_read)
+		c.previous_keys_until = 0
+	}
 }
 
 // A datagram for a closing connection. The answers are rate-limited (RFC
