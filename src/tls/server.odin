@@ -2590,7 +2590,14 @@ server_client_auth_feed :: proc(
 		if owner._message_size == 0 {
 			size := 4 + authentication_u24(owner._header[:], 1)
 			cap := MAX_CERTIFICATE_MESSAGE_SIZE if auth.stage == .Certificate else SERVER_HANDSHAKE_OUTPUT_CAP
-			if size < 8 || size > cap {
+			if size < 8 {
+				// A Certificate or CertificateVerify body under four bytes is
+				// the peer's malformed message (decode_error), not a limit of
+				// this server's.
+				server_handshake_fail(owner, .Malformed_Message)
+				return consumed, .Terminal, .Malformed_Message
+			}
+			if size > cap {
 				server_handshake_fail(owner, .Limit_Exceeded)
 				return consumed, .Terminal, .Limit_Exceeded
 			}

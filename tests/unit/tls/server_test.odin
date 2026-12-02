@@ -3851,6 +3851,50 @@ server_issues_no_ticket_without_psk_dhe_ke :: proc(t: ^testing.T) {
 	}
 }
 
+// RFC 8446 section 6.2: a Certificate or CertificateVerify whose body is
+// shorter than its smallest well-formed value is the client's decode_error,
+// not a limit of the server's; one past the server's cap is Limit_Exceeded.
+@(test)
+server_short_client_authentication_message_is_malformed :: proc(t: ^testing.T) {
+	roots: Cert_Pool
+	defer cert_pool_destroy(&roots)
+	if added, roots_error := engine_cert_pool_parse(&roots, #load("../../tests/testdata/mtls/root.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	policy := Client_Auth_Config {
+		client_auth = .Require_And_Verify_Client_Cert,
+		client_cas  = roots.roots[:roots.count],
+	}
+	config := SERVER_HANDSHAKE_DEFAULT_CONFIG
+	config.client_auth = &policy
+	Row :: struct {
+		header: [4]u8,
+		error:  Error,
+	}
+	rows := [?]Row {
+		{{11, 0, 0, 2}, .Malformed_Message},
+		{{11, 0, 0, 0}, .Malformed_Message},
+		{{11, 0x7f, 0xff, 0xff}, .Limit_Exceeded},
+		{{11, 0, 0, 4}, nil},
+	}
+	for row in rows {
+		owner: Server_Handshake
+		assert(engine_server_handshake_init(&owner, config, context.allocator) == nil)
+		defer engine_server_handshake_destroy(&owner)
+		owner._phase = .Await_Client_Finished
+		header := row.header
+		n, status, e := engine_server_handshake_feed(&owner, .Handshake, header[:])
+		testing.expectf(t, e == row.error, "% x: %v", header[:], e)
+		if row.error != nil {
+			testing.expectf(t, status == .Terminal && n == 4, "% x: %v after %d", header[:], status, n)
+			testing.expect_value(t, owner._phase, .Failed)
+		} else {
+			testing.expectf(t, status == .Need_Input, "% x: %v", header[:], status)
+		}
+		engine_server_handshake_abort(&owner)
+	}
+}
+
 // RFC 8446 §4.2.9: a PSK is usable only in a mode the client offers, and the
 // server supports psk_dhe_ke alone. A ClientHello that offers only psk_ke
 // gets a full handshake (no binder is checked, so the edited mode needs none).
