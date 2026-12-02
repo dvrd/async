@@ -438,10 +438,14 @@ dial_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 // Dial_TLS.roots = nil means the platform's roots, as documented: the dial
 // reaches the handshake and fails because the platform does not trust the
 // synthetic certificate (an unknown CA), not before the dial with an
-// Invalid_Config for the omitted trust.
+// Invalid_Config for the omitted trust. The waits are hang guards: the first
+// use in a process loads the platform's roots through Security.framework's
+// trust daemon, which every process on the host shares; it took 0.1 to 0.35 s
+// alone and 8 to 10 s with 30 test processes loading at once, past the 10 s
+// the waits, the dial's deadline and the server's handshake bound were.
 @(test)
 dial_nil_roots_use_the_platform_roots :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 150 * time.Second)
 	allocator := runtime.heap_allocator()
 	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
 	assert(store_error == nil)
@@ -458,17 +462,23 @@ dial_nil_roots_use_the_platform_roots :: proc(t: ^testing.T) {
 		port = port,
 		tls = async.Dial_TLS{server_name = SERVER_NAME, root_cas = nil},
 	}
+	// The dial's own deadline: past the trust store load too.
+	client.timeout = 60 * time.Second
 	peer_dial(client, &r)
 	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	server := new(Peer, allocator)
 	defer free(server, allocator)
 	server.role = .Accept_TLS
-	server.accept = {certificates = {store}}
+	// The server's handshake bound (10 s by default) is past the trust store
+	// load too: a client still loading its roots is not done with its
+	// handshake, and the server ended it at 10 s (TLS Internal_Error at the
+	// client after some 11.5 s).
+	server.accept = {certificates = {store}, handshake_timeout = 60 * time.Second}
 	peer_accept(server, &r, accepted)
 
-	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
-	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 60 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 60 * time.Second))
 	testing.expectf(t, async.is_network_error(client.finish_error), "dial_finish: %v", client.finish_error)
 	testing.expectf(
 		t,
