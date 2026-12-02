@@ -201,6 +201,8 @@ H3_Listener_Config :: struct {
 	// open tunnels with :protocol (h3_tunnel_accept). Every well-formed
 	// :protocol reaches the handler, not only websocket (H3_Request.protocol):
 	// a handler answers one it does not support with 501 (Not Implemented).
+	// A plain CONNECT (no :protocol, a TCP tunnel) is answered 501 by the
+	// capsule itself, as on HTTP/1.1 and HTTP/2; no handler sees it.
 	enable_connect_protocol:     bool,
 	// Never send 100 (Continue), as H1_Server_Config.no_continue. The zero
 	// value sends it as soon as the head of a request that carries expect:

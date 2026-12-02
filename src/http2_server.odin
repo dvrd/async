@@ -119,6 +119,8 @@ H2_Server_Config :: struct {
 	// open tunnels with :protocol (h2_tunnel_accept). Every well-formed
 	// :protocol reaches the handler, not only websocket (H2_Request.protocol):
 	// a handler answers one it does not support with 501 (Not Implemented).
+	// A plain CONNECT (no :protocol, a TCP tunnel) is answered 501 by the
+	// server itself, as on HTTP/1.1 and HTTP/3; no handler sees it.
 	enable_connect_protocol: bool,
 	// Never send 100 (Continue), as H1_Server_Config.no_continue. The zero
 	// value sends it at the handler's first body read of a request that
@@ -2559,7 +2561,8 @@ H2_Server_Stream :: struct {
 	// head was already sent. unhandled: it was declared too large, so the
 	// handler never sees the request. answer: the status of the server's own
 	// answer then, 413 when zero; 431 for a head past the header list
-	// limits, 408 for a body that stalled past body_timeout.
+	// limits, 408 for a body that stalled past body_timeout, 501 for a plain
+	// CONNECT.
 	oversized, unhandled:     bool,
 	answer:                   int,
 }
@@ -2900,6 +2903,14 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 		// and was dropped (RFC 9113 section 10.5.1): answered 431 by
 		// h2_server_output, as Go does; the handler never sees it.
 		st.unhandled, st.answer = true, 431
+		h2_server_oversized(s, st)
+	} else if st.request.method == "CONNECT" && st.request.protocol == "" {
+		// A plain CONNECT asks for a TCP tunnel to its :authority (RFC 9113
+		// section 8.5), which no handler of this library can open
+		// (h2_tunnel_accept takes an extended CONNECT only): answered 501
+		// (Not Implemented) by h2_server_output, as the HTTP/1.1 and HTTP/3
+		// servers answer it; the handler never sees it.
+		st.unhandled, st.answer = true, 501
 		h2_server_oversized(s, st)
 	} else if st.request.content_length > s._config.max_request_body_bytes && st.request.protocol == "" {
 		// Answered 413 by h2_server_output; the handler never sees it.

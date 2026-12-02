@@ -876,8 +876,13 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				return true
 			}
 
+			// A plain CONNECT (no :protocol) asks for a TCP tunnel to its
+			// :authority (RFC 9114 section 4.4), which no handler of this
+			// library can open: it is answered 501 (Not Implemented) at once,
+			// before any FIN, as the HTTP/1.1 and HTTP/2 servers answer it.
+			// An extended CONNECT reaches the handler below.
 			if slot.request.method == "CONNECT" && slot.request.protocol == "" {
-				slot.request.target = slot.request.authority
+				return live_refuse_request(s, slot, 501)
 			}
 
 			// The handler sees the request once its body is whole, so a client

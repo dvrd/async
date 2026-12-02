@@ -126,6 +126,8 @@ Server_Config :: struct {
 	// extended CONNECT (RFC 8441, RFC 9220). HTTP/1.1 upgrades need nothing.
 	// An extended CONNECT for another protocol (request_upgrade says which)
 	// reaches the handler too, which answers 501 when it does not support it.
+	// A plain CONNECT (no :protocol: a TCP tunnel, which no handler can open)
+	// is answered 501 by the server itself on every protocol.
 	websocket:         bool,
 	// Never send 100 (Continue) to a request that carries expect:
 	// 100-continue, over any protocol: sets http1.no_continue,
@@ -745,7 +747,10 @@ request_path :: proc(r: ^Server_Request) -> string {
 // Connection lists it), HTTP/2's and HTTP/3's :protocol of an extended
 // CONNECT; "" otherwise. Any well-formed protocol reaches the handler, not
 // only websocket: a handler answers one it does not support with 501 (Not
-// Implemented), as Go's net/http leaves it to the handler.
+// Implemented), as Go's net/http leaves it to the handler. A plain CONNECT
+// (no :protocol) never reaches a handler: the server answers it 501 on
+// HTTP/1.1, HTTP/2 and HTTP/3 alike, since no handler can open the TCP tunnel
+// it asks for.
 request_upgrade :: proc(r: ^Server_Request) -> string {
 	if r == nil {
 		return ""

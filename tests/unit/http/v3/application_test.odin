@@ -184,6 +184,44 @@ h3_request_section_within_the_advertised_size_is_accepted :: proc(t: ^testing.T)
 	live_release(s, slot)
 }
 
+// A plain CONNECT (no :protocol) asks for a TCP tunnel, which no handler
+// can open: it is answered 501 (Not Implemented) as soon as its head is
+// decoded, before any FIN (a tunnel client sends none), never dispatched, as
+// the HTTP/1.1 and HTTP/2 servers answer it. Before, it reached the handler
+// with the authority as its target once the stream ended.
+@(test)
+h3_plain_connect_is_answered_501 :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(
+		qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}, request_section_size(s.config), request_field_bytes(s.config)) ==
+		nil,
+	)
+	defer qpack_transport_destroy(&s.qpack)
+	sender: Qpack_Transport
+	enc: Encoder
+	unused: Decoder
+	assert(qpack_transport_init(&sender, &enc, &unused, {}) == nil)
+	defer qpack_transport_destroy(&sender)
+
+	fields := [2]Field{{":method", "CONNECT", false}, {":authority", "example.invalid:443", false}}
+	slot := &s.in_streams[0]
+	slot.used = true
+	assert(live_slot_buffer(s, slot))
+	defer live_slot_free(s, slot)
+	block: [256]u8
+	bn, be, _ := headers_encode(&enc, 0, block[:], fields[:], .Request)
+	assert(be == nil)
+	fn, fe := frame_encode(slot.buf, FRAME_HEADERS, block[:bn])
+	assert(fe == nil)
+	slot.contig = fn
+	// No FIN: a tunnel client waits for the 2xx before it sends anything.
+	_ = live_request_frames(s, slot)
+	testing.expect_value(t, slot.refused, 501)
+	testing.expect(t, !slot.dispatched && !slot.extended, "a plain CONNECT was dispatched")
+	live_release(s, slot)
+}
+
 @(test)
 h3_quic_clock_uses_monotonic_milliseconds :: proc(t: ^testing.T) {
 	bracket := time.tick_now()

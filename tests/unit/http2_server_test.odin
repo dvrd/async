@@ -1488,6 +1488,50 @@ h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
 	testing.expect_value(t, empty_ends, 1)
 }
 
+// A plain CONNECT (no :protocol) asks for a TCP tunnel, which no handler can
+// open (h2_tunnel_accept takes an extended CONNECT only): the server answers
+// 501 itself, as HTTP/1.1 and HTTP/3 do, and the handler never sees it. An
+// extended CONNECT is admitted for the handler as before.
+@(test)
+h2_server_open_answers_a_plain_connect_501 :: proc(t: ^testing.T) {
+	heap := runtime.heap_allocator()
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	for protocol in ([]string{"", "websocket"}) {
+		s := new(H2_Server, heap)
+		defer free(s, heap)
+		s._self = s
+		s._driver.runtime = &r
+		s._driver.allocator = heap
+		s._config.allocator = heap
+		s._config.body_timeout, s._config.response_timeout = time.Hour, time.Hour
+		s._config.max_request_body_bytes = 1 << 20
+		slots := [1]^H2_Server_Stream{}
+		s._requests = slots[:]
+		fields := []hpack.Field{{":method", "CONNECT", false}, {":authority", "example.com:443", false}}
+		event := http2.Headers_Event {
+			stream  = {stream_id = 1},
+			kind    = .Request,
+			summary = {fields = fields, method = "CONNECT", authority = "example.com:443", protocol = protocol, path = "/chat" if protocol != "" else ""},
+		}
+		testing.expect(t, h2_server_open(s, event), "the request was not admitted")
+		st := s._requests[0]
+		if st == nil {
+			continue
+		}
+		defer h2_server_free_stream(s, st)
+		if protocol == "" {
+			testing.expect_value(t, st.answer, 501)
+			testing.expect(t, st.oversized && st.unhandled, "a plain CONNECT reaches the handler")
+		} else {
+			testing.expect_value(t, st.answer, 0)
+			testing.expect(t, !st.unhandled, "an extended CONNECT was refused")
+			testing.expect_value(t, st.request.protocol, "websocket")
+		}
+	}
+}
+
 // An oversized head (past the header list limits) is dropped by the engine
 // and the request copied empty for the 431: its declared content-length goes
 // with the fields, so nothing of the dropped head reaches the stream's
