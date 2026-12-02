@@ -207,6 +207,10 @@ The QUIC bridge reused the TCP Socket's alert table, which mirrors upstream's cl
 ### A connection the kernel gave up on reads as Timeout, not as a clean close
 
 `tcp_transport`, the TCP transport under `tls.dial` and the sync `Conn`, took ETIMEDOUT from recv (`net.TCP_Recv_Error.Timeout`, the kernel giving up on retransmission to a vanished peer) for the expiry of a stale receive timeout: with no deadline the read cleared the socket's timeout, waited and read again, so the failure surfaced as `Connection_Error.Peer_Closed`; with a deadline it was reported as that deadline's timeout. Only EAGAIN (`.Would_Block`), which is how the deadline's receive timeout expires, is handled that way now; ETIMEDOUT is returned as `net.TCP_Recv_Error.Timeout` at once, which `is_timeout` recognises. **Hosts check:** nothing.
+### STOP_SENDING for a fully acknowledged QUIC stream resets nothing
+
+A peer's STOP_SENDING for a stream whose FIN this endpoint had already seen acknowledged (the sending part in "Data Recvd", RFC 9000 section 3.1) armed a RESET_STREAM and marked the stream reset, so a stream the application saw complete turned into a reset one. No RESET_STREAM is owed from that state (section 3.5): the frame is now noted (`Buf.stop`, `received_stop_error`) and nothing else changes. A FIN sent and not yet acknowledged is still reset, as before. **Hosts check:** nothing.
+
 ### ChaCha20 header protection takes every sample counter
 
 A ChaCha20-Poly1305 packet whose header-protection sample began with `ff ff ff ff` was refused with `Header_Protection_Failed` and dropped, one packet in 2^32: the first four sample bytes are the ChaCha20 block counter, and every value names a valid block (RFC 9001 section 5.4.4). The mask is now computed for that block like any other. No TLS suite the capsule offers today reaches it. **Hosts check:** nothing.

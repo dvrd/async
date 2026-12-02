@@ -2017,6 +2017,13 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 		}
 		buf.stop = true
 		buf.received_stop_error = f.error
+		if buf.fin && buf.fin_acked && buf.n == 0 {
+			// The sending part is in "Data Recvd", a terminal state (RFC
+			// 9000 section 3.1): a RESET_STREAM is owed only from "Ready",
+			// "Send" or "Data Sent" (section 3.5), and the stream the
+			// application saw complete does not become a reset one.
+			continue
+		}
 		if !buf.reset {
 			buf.reset_error = f.error
 		}

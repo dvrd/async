@@ -166,6 +166,47 @@ stop_sending_opens_a_peer_bidirectional_stream :: proc(t: ^testing.T) {
 	}
 }
 
+// STOP_SENDING for a stream whose sending part is fully acknowledged ("Data
+// Recvd", a terminal state, RFC 9000 section 3.1) is noted and nothing more:
+// no RESET_STREAM is owed from that state (section 3.5), and a stream the
+// application saw complete does not become a reset one. A FIN not yet
+// acknowledged ("Data Sent") is still reset.
+@(test)
+stop_sending_after_a_fully_acknowledged_fin_resets_nothing :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.recv_streams = {2, 2}
+	// The fixture is a client: 0 is its first bidirectional stream.
+	buf, oe := open_local(c, 0)
+	testing.expect_value(t, oe, Connection_Error.None)
+	buf.fin = true
+	buf.fin_acked = true
+	buf.send_base = 10
+	p: Parsed
+	p.stop_n = 1
+	p.stops[0] = {id = 0, error = 7}
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect(t, c.phase != .Failed)
+	buf = find_buf(c, 0)
+	if testing.expect(t, buf != nil, "the stream stays until its receiving part ends") {
+		testing.expect(t, buf.stop && !buf.reset)
+		testing.expect_value(t, buf.received_stop_error, u64(7))
+	}
+	// Sent and not yet acknowledged: reset with the frame's code.
+	d := new(Connection)
+	defer free(d)
+	cid_fixture(d)
+	d.recv_streams = {2, 2}
+	sent, se := open_local(d, 0)
+	testing.expect_value(t, se, Connection_Error.None)
+	sent.fin = true
+	sent.fin_sent = true
+	testing.expect_value(t, apply_parsed(d, .One_RTT, p), Connection_Error.None)
+	testing.expect(t, sent.stop && sent.reset)
+	testing.expect_value(t, sent.reset_error, u64(7))
+}
+
 // RESET_STREAM for a unidirectional stream this endpoint opened, which has no
 // receive side, is STREAM_STATE_ERROR (RFC 9000 section 19.4).
 @(test)
