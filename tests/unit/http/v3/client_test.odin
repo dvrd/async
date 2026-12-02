@@ -1294,6 +1294,34 @@ h3_client_tunnel_frame_over_the_local_cap_fails_only_the_tunnel :: proc(t: ^test
 	}
 }
 
+// A CONNECT response head that passes the 8192-octet cap but, with its
+// 3-octet frame header, cannot fit the 8192-octet stream buffer (8190 to 8192
+// octets) is decided on its header: the tunnel fails, as a larger head does,
+// instead of the buffer filling and the connection ending with Body_Limit.
+// One that fits (8189 octets) waits for its payload.
+@(test)
+h3_client_tunnel_head_that_cannot_fit_the_buffer_fails_only_the_tunnel :: proc(t: ^testing.T) {
+	for length in ([]int{8189, 8190, 8191, 8192}) {
+		c := new(Client)
+		defer free(c)
+		tunnel := new(Client_Connect)
+		defer free(tunnel)
+		tunnel.owner = c
+		c.tunnels[0] = tunnel
+		s := &c.streams[0]
+		s.used = true
+		s.message.class = .Request
+		// HEADERS, a two-octet length varint, and the first payload octets.
+		wire := [8]u8{u8(FRAME_HEADERS), 0x40 | u8(length >> 8), u8(length), 0, 0, 0, 0, 0}
+		s.n = copy(s.buf[:], wire[:])
+		handled, ok := extended_client_receive(c, s)
+		fits := length <= len(s.buf) - 3
+		testing.expectf(t, handled && ok && !c.dead, "%d: connection ended", length)
+		testing.expectf(t, tunnel.stream.failed != fits && tunnel.stream.cancelled != fits, "%d: tunnel failed %v, expected %v", length, tunnel.stream.failed, !fits)
+		testing.expectf(t, s.discard != fits, "%d: discard %v", length, s.discard)
+	}
+}
+
 // A DATA frame header that ends exactly where the octets read so far end is
 // a wait for input, not a tunnel queue without room: reported as blocked, the
 // stream would never be read again.

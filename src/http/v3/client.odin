@@ -3169,6 +3169,35 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 			return true, true
 		}
 
+		// The header first: a frame whose payload does not fit the stream
+		// buffer after it would wait for input for ever, and the full buffer
+		// would end the connection. A CONNECT response has no gather buffer
+		// (client_parse_response gathers a large response head), so a frame
+		// over what the buffer holds is over this client's own size cap: the
+		// tunnel's failure, as a frame over the cap below is.
+		kind, length, header, header_error := normal_frame_header(s.buf[s.parsed:s.n])
+
+		if header_error == .Need_Input {
+			if s.fin {
+				return true, client_fail_code(c, .Protocol, "truncated frame", .H3_Frame_Error)
+			}
+
+			return true, true
+		}
+
+		if header_error != nil {
+			return true, client_fail_code(c, .Protocol, "tunnel frame", error_code_or(header_error, .Connection, .H3_Frame_Error))
+		}
+
+		if !frame_reserved(kind) && length > u64(len(s.buf) - header) {
+			t.stream.failed = true
+			connect_reset(&t.stream)
+			// What is left of the stream is drained, not parsed.
+			s.discard = true
+			s.parsed = s.n
+			return true, true
+		}
+
 		frame, used, e, e_scope := frame_decode(s.buf[s.parsed:s.n], 8192)
 
 		if e == .Need_Input {

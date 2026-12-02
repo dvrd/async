@@ -21,6 +21,9 @@ In a `Both_A_First` or `Both_AAAA_First` query, one family's UDP answer stayed i
 ### `begin_dns` refuses a label that starts or ends with a hyphen, and an all-numeric name
 
 `-foo.example`, `foo-.example`, `10.0.0` and `1.2.3.4.5` (not IPv4 literals) were accepted as host names and sent to the nameservers, which answered NXDOMAIN after a round trip. `dns_host`, and so `begin_dns` and every dial through it, now refuses them with `Invalid_Config`, as RFC 1123 section 2.1 asks and Go's `isDomainName` does; a name with a letter, underscore or hyphen anywhere is still a host name (`1-2.3`, `_1`, `1a`). **Hosts check:** a host filter that let such a name through sees the resolver's `Invalid_Config` at once instead of a name error after a query.
+### A CONNECT response head that cannot fit the tunnel's buffer fails the tunnel
+
+The HTTP/3 client decoded a CONNECT (and extended CONNECT, so `ws_connect_h3`) response head with an 8192-octet cap into an 8192-octet stream buffer, so a head of 8190 to 8192 octets passed the cap, never fit behind its 3-octet frame header, and once the buffer filled the whole lane and every tunnel on it failed with `.Body_Limit` (`"frame limit"`), no CONNECTION_CLOSE sent, while a larger head failed only that tunnel. The frame header is now read first and a frame whose payload does not fit the buffer fails the tunnel, as one over the cap does. **Hosts check:** nothing, unless a log matched `.Body_Limit` for a tunnel whose server sends heads of that size.
 
 ### A TLS listener answers a plaintext HTTP request with a 400
 
