@@ -493,6 +493,12 @@ Reset_Event :: struct {
 	stream:         Stream_Handle,
 	wire_stream_id: u32,
 	code:           Error_Code,
+	// remote: the peer's RST_STREAM. Otherwise this engine reset the stream
+	// itself, for a block it would not hold (ENHANCE_YOUR_CALM) or a frame
+	// that broke the stream's rules (PROTOCOL_ERROR, ...), and code is the
+	// code it sent: the host reports a local bound or the peer's fault, not
+	// a peer reset.
+	remote:         bool,
 }
 Promise_Event :: struct {
 	parent:                             Stream_Handle,

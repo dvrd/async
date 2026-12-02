@@ -138,6 +138,7 @@ Adversarial_Capture :: struct {
 	last_wire_end:                                          u32,
 	last_handle:                                            Stream_Handle,
 	last_reset:                                             Error_Code,
+	last_reset_remote:                                      bool,
 	terminal:                                               Error,
 	failure_scope:                                          Error_Scope,
 	replies:                                                Adversarial_Wire,
@@ -191,7 +192,7 @@ adversarial_events :: proc(c: ^Connection, capture: ^Adversarial_Capture) {
 		case Stream_End_Event:
 			capture.ends += 1
 		case Reset_Event:
-			capture.resets += 1; capture.last_reset = event.code
+			capture.resets += 1; capture.last_reset = event.code; capture.last_reset_remote = event.remote
 		case Terminal_Event:
 			capture.terminals += 1; capture.terminal = event.error
 		}
@@ -563,6 +564,8 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 				capture.headers == 0 &&
 				capture.terminals == 0,
 			)
+			// The engine's own reset, not the peer's.
+			testing.expect(t, !capture.last_reset_remote, "a malformed head's reset was published as the peer's")
 
 			if role == .Client {
 				fields := adversarial_fields()
@@ -2695,6 +2698,8 @@ h2_oversized_response_section_resets_its_stream :: proc(t: ^testing.T) {
 	testing.expect(t, count == 1 && id == first.stream_id && Error_Code(code) == .Enhance_Your_Calm && goaways == 0)
 	testing.expect_value(t, capture.resets, 1)
 	testing.expect_value(t, capture.last_reset, Error_Code.Enhance_Your_Calm)
+	// This side dropped the block: the event says the reset is not the peer's.
+	testing.expect(t, !capture.last_reset_remote, "an oversized block's reset was published as the peer's")
 	testing.expect_value(t, capture.headers, 1)
 	testing.expect_value(t, capture.field_count, 2)
 	testing.expect_value(t, capture.terminals, 0)
@@ -3524,6 +3529,7 @@ Test_Receive_Capture :: struct {
 	body:                                                                                       [128]u8,
 	body_n:                                                                                     int,
 	last_reset:                                                                                 Error_Code,
+	last_reset_remote:                                                                          bool,
 	terminal:                                                                                   Error,
 	terminal_code:                                                                              Error_Code,
 	// hold_data: the octets stay in the stream's buffer, unread.

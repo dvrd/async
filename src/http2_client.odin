@@ -178,7 +178,9 @@ H2_Failure_Detail :: struct {
 	http:          http.Error,
 	// The body decoder's error when decoding failed.
 	decode:        Coding_Decode_Error,
-	// The engine's terminal error, when the connection failed.
+	// The engine's terminal error, when the connection failed, or the
+	// H2_Error_Code of its own RST_STREAM of this stream (a malformed
+	// response head: PROTOCOL_ERROR).
 	engine:        http2.Error,
 	// The HTTP/2 error code of the server's RST_STREAM or GOAWAY.
 	peer_code:     u32,
@@ -1596,6 +1598,22 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			// ends the exchange as complete, as Go's transport does.
 			x._input.end, x._finished = true, true
 			h2_exchange_close(x)
+			break
+		}
+		if !value.remote {
+			// The engine reset the stream itself (its RST_STREAM is already
+			// queued): a response head over header_list_bytes or header_fields
+			// that it decoded and dropped (ENHANCE_YOUR_CALM, RFC 9113
+			// section 10.5.1) is this side's bound, as HTTP/1.1's
+			// Header_Oversized; any other code is the server's malformed
+			// message or broken stream rule (PROTOCOL_ERROR, ...), invalid
+			// peer data like HTTP/1.1's. Neither is the server's reset, so
+			// peer_code stays zero.
+			if value.code == .Enhance_Your_Calm {
+				h2_exchange_fail(x, .Capacity, {http = .Header_Oversized}, false)
+			} else {
+				h2_exchange_fail(x, protocol_failed(), {http = .Invalid_Header, engine = value.code}, false)
+			}
 			break
 		}
 		// REFUSED_STREAM: the server did not process the request (RFC 9113

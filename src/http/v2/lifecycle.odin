@@ -639,7 +639,7 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 	if reset.accepted && !reset.event_queued {
 		error := events_enqueue(
 			&s._events,
-			Reset_Event{handle, handle.stream_id, reset.code},
+			Reset_Event{handle, handle.stream_id, reset.code, reset.remote},
 			lifecycle_command_lifetime(runtime),
 		)
 

@@ -1762,7 +1762,7 @@ test_receive_events :: proc(c: ^Connection, capture: ^Test_Receive_Capture) -> b
 				capture.body_n += n
 			}
 		case Reset_Event:
-			capture.resets += 1; capture.last_reset = event.code
+			capture.resets += 1; capture.last_reset = event.code; capture.last_reset_remote = event.remote
 		case Terminal_Event:
 			capture.terminals += 1; capture.terminal = event.error; capture.terminal_code = event.code
 		case Stream_End_Event:
@@ -2165,6 +2165,7 @@ h2_reset_no_error_after_end_stream_keeps_the_unread_message :: proc(t: ^testing.
 			assert(received.error == nil && received.consumed == wire.n)
 			testing.expect_value(t, capture.resets, 1)
 			testing.expect_value(t, capture.last_reset, code)
+			testing.expect(t, capture.last_reset_remote, "the peer's RST_STREAM was published as this side's")
 			handle, found := stream_map_find(&c._state._streams, 1)
 			testing.expect(t, found)
 			body: [8]u8

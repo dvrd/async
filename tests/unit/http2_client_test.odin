@@ -380,7 +380,7 @@ h2_client_keeps_a_complete_response_reset_with_a_code :: proc(t: ^testing.T) {
 		exchanges := []^H2_Exchange{x}
 		c._exchanges = exchanges
 		view := http2.Event_View {
-			payload = http2.Reset_Event{stream = x._handle, wire_stream_id = 1, code = .Cancel},
+			payload = http2.Reset_Event{stream = x._handle, wire_stream_id = 1, code = .Cancel, remote = true},
 		}
 		_ = h2_client_event(c, view)
 		if ended {
@@ -390,6 +390,50 @@ h2_client_keeps_a_complete_response_reset_with_a_code :: proc(t: ^testing.T) {
 		} else {
 			testing.expect_value(t, x._error, .Peer_Reset)
 			testing.expect_value(t, x._failure.peer_code, u32(http2.Error_Code.Cancel))
+		}
+	}
+}
+
+// A Reset_Event the engine raised itself (remote false) is this side's
+// refusal of the response, not the server's reset: a head over
+// header_list_bytes or header_fields that the decoder dropped
+// (ENHANCE_YOUR_CALM) fails .Capacity with Header_Oversized, as the HTTP/1.1
+// client reports the same bound; a malformed head (PROTOCOL_ERROR) fails
+// Protocol_Failed with the code as the engine's cause, as invalid peer data
+// (docs/errors.md rows 7 and 19). Neither records a peer_code. The same codes
+// from the server's RST_STREAM are .Peer_Reset with the code (row 11).
+@(test)
+h2_client_reports_its_own_reset_as_a_bound_or_invalid_data :: proc(t: ^testing.T) {
+	for remote in ([]bool{false, true}) {
+		for code in ([]http2.Error_Code{.Enhance_Your_Calm, .Protocol_Error}) {
+			c := new(H2_Client)
+			defer free(c)
+			c._self = c
+			reap: [2]http2.Stream_Handle
+			c._driver.reap = reap[:]
+			x := new(H2_Exchange)
+			defer free(x)
+			x._self, x._client, x._handle = x, c, {stream_id = 1}
+			x._method = "GET"
+			exchanges := []^H2_Exchange{x}
+			c._exchanges = exchanges
+			view := http2.Event_View {
+				payload = http2.Reset_Event{stream = x._handle, wire_stream_id = 1, code = code, remote = remote},
+			}
+			_ = h2_client_event(c, view)
+			switch {
+			case remote:
+				testing.expectf(t, x._error == .Peer_Reset, "%v from the peer: %v", code, x._error)
+				testing.expect_value(t, x._failure.peer_code, u32(code))
+			case code == .Enhance_Your_Calm:
+				testing.expectf(t, x._error == .Capacity, "a local %v: %v", code, x._error)
+				testing.expect_value(t, h2_exchange_failure(x), Error(HTTP_Error.Header_Oversized))
+				testing.expect_value(t, x._failure.peer_code, u32(0))
+			case:
+				testing.expectf(t, x._error == protocol_failed(), "a local %v: %v", code, x._error)
+				testing.expect_value(t, h2_exchange_failure(x), Error(H2_Error_Code.Protocol_Error))
+				testing.expect_value(t, x._failure.peer_code, u32(0))
+			}
 		}
 	}
 }

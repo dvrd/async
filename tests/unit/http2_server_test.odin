@@ -310,6 +310,38 @@ h2_server_reports_a_reset_tunnel_as_peer_reset :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_server_closed(st), Error(.Peer_Reset))
 }
 
+// The server's Reset_Event branch tells the engine's own reset of a request
+// stream from the client's: the client's RST_STREAM closes the request
+// .Peer_Reset; a trailer section the engine dropped for its size
+// (ENHANCE_YOUR_CALM) is this side's bound, .Capacity; any other code the
+// engine sent is the client's fault (a malformed trailer section, DATA past
+// content-length), Protocol_Failed, never a reset the client did not send.
+@(test)
+h2_server_reports_the_engines_own_reset_by_its_cause :: proc(t: ^testing.T) {
+	for sample in ([]struct {
+			code:   http2.Error_Code,
+			remote: bool,
+			reason: Error,
+		}{{.Cancel, true, .Peer_Reset}, {.Enhance_Your_Calm, false, .Capacity}, {.Protocol_Error, false, protocol_failed()}}) {
+		s := new(H2_Server)
+		defer free(s)
+		s._self = s
+		reap: [2]http2.Stream_Handle
+		s._driver.reap = reap[:]
+		st := new(H2_Server_Stream)
+		defer free(st)
+		st.handle = {stream_id = 1}
+		requests := [1]^H2_Server_Stream{st}
+		s._requests = requests[:]
+		view := http2.Event_View {
+			payload = http2.Reset_Event{stream = st.handle, wire_stream_id = 1, code = sample.code, remote = sample.remote},
+		}
+		_ = h2_server_event(s, view)
+		testing.expectf(t, st.request.closed && st.request.reset, "%v (remote %v): the request did not close", sample.code, sample.remote)
+		testing.expectf(t, st.reason == sample.reason, "%v (remote %v): reason %v, want %v", sample.code, sample.remote, st.reason, sample.reason)
+	}
+}
+
 // A stream's deadline by phase: body_timeout while the body is open and
 // unanswered, response_timeout until the head was sent, response_idle_timeout
 // from each move after it, and the handler's own deadline (h2_response_deadline)

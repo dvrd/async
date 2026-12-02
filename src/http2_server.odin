@@ -2819,7 +2819,19 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		// (h2_driver_event_tunnel); h2_server_outputs closes its request.
 		if st := h2_server_find(s, value.stream); st != nil {
 			if !st.request.closed {
-				st.reason = .Peer_Reset
+				switch {
+				case value.remote:
+					st.reason = .Peer_Reset
+				case value.code == .Enhance_Your_Calm:
+					// The engine dropped a trailer section over the header
+					// limits and reset the stream itself: this side's bound.
+					st.reason = .Capacity
+				case:
+					// The engine reset the stream for the client's fault (a
+					// malformed trailer section, DATA past content-length,
+					// ...): invalid peer data, not the client's reset.
+					st.reason = protocol_failed()
+				}
 			}
 			h2_server_close(s, st, true)
 		}

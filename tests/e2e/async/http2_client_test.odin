@@ -1960,6 +1960,11 @@ H2C_Script_Mode :: enum {
 	// DATA frame of it is recorded in data_frames, empty_ends and
 	// data_ends.
 	Answer_At_End,
+	// Stream 1: a 200 head with END_STREAM whose field block is 4 KiB on the
+	// wire but decodes past the client's header_list_bytes (one 4000-octet
+	// field inserted into the dynamic table, then indexed twenty times).
+	// Later streams: a head with END_STREAM.
+	Oversized_Head,
 }
 
 H2C_Script :: struct {
@@ -2053,7 +2058,7 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 		h2c_script_send(conn, 4, 0, 0, wide[:])
 	case .Answer_Then_Reset, .Answer, .Reset_Before_End, .Answer_Then_Cancel, .Informational, .Refuse, .Ping_Flood,
 	     .Trailers_Then_Reset, .Extra_After_End, .Continue_Then_Close, .No_Settings_Ack, .Status, .Head_With_Data,
-	     .Answer_At_End:
+	     .Answer_At_End, .Oversized_Head:
 		h2c_script_send(conn, 4, 0, 0, nil)
 	}
 	defer delete(p.held)
@@ -2262,6 +2267,25 @@ h2c_script_answer :: proc(p: ^H2C_Script, conn: net.TCP_Socket, stream: u32) {
 	case .Head_With_Data:
 		h2c_script_status(conn, stream, 200, false)
 		h2c_script_send(conn, 0, 1, stream, ok)
+	case .Oversized_Head:
+		if stream != 1 {
+			h2c_script_status(conn, stream, 200, true)
+			return
+		}
+		// :status 200 (static index 8); a literal with incremental indexing
+		// (RFC 7541 section 6.2.1), new name "x", a 4000-octet value (the
+		// entry is 4033 octets, within the client's 4096-octet table); then
+		// twenty indexed fields for dynamic index 1 (static size 61 + 1 =
+		// 62, 0xbe): 21 x 4033 octets of field list from 4 KiB of block.
+		block := make([dynamic]u8, context.temp_allocator)
+		append(&block, 0x88, 0x40, 0x01, 'x', 0x7f, 0xa1, 0x1e)
+		for _ in 0 ..< 4000 {
+			append(&block, 'a')
+		}
+		for _ in 0 ..< 20 {
+			append(&block, 0xbe)
+		}
+		h2c_script_send(conn, 1, 0x4 | 0x1, stream, block[:])
 	case .Continue_Then_Close, .No_Settings_Ack, .Http1, .Limit_One, .Close_At_Once, .Stop_Reading, .Reset_Mid_Upload,
 	     .Answer_At_End:
 		h2c_script_status(conn, stream, 200, true)
@@ -2497,6 +2521,34 @@ h2_client_keeps_a_complete_response_then_reset_cancel :: proc(t: ^testing.T) {
 	second := &run.second
 	testing.expectf(t, second.done && second.error == nil, "the next request: %v %v", second.end, second.failure)
 	testing.expect_value(t, second.status, 200)
+	testing.expect_value(t, peer.requests, 2)
+	h2c_fetch_free(f)
+	h2c_fetch_free(second)
+}
+
+// A response head that the client's HPACK decoder drops for its decoded size
+// (over header_list_bytes, RFC 9113 section 10.5.1) is this side's bound: the
+// exchange fails .Capacity with Header_Oversized, as the HTTP/1.1 client
+// reports the same bound, with no peer code (the RST_STREAM(ENHANCE_YOUR_CALM)
+// on the wire is the client's own), and the connection takes the next
+// request. Before, the exchange failed .Peer_Reset with peer code 0xb, as if
+// the server had reset it.
+@(test)
+h2_client_reports_an_oversized_response_head_as_its_own_bound :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	peer := H2C_Script{mode = .Oversized_Head}
+	run: H2C_Script_Run
+	h2c_script_run(t, &peer, &run, nil, true)
+	f := &run.first
+	testing.expectf(t, f.done && f.error == .Capacity, "the exchange: %v %v", f.end, f.failure)
+	testing.expect_value(t, f.failure, async.Error(async.HTTP_Error.Header_Oversized))
+	testing.expect_value(t, f.end_failure.peer_code, u32(0))
+	testing.expect(t, !f.end_failure.not_processed, "a response the server sent is not unprocessed")
+	testing.expect_value(t, peer.resets, 1)
+	testing.expect_value(t, peer.reset_code, u32(0xb))
+	second := &run.second
+	testing.expectf(t, second.done && second.error == nil && second.status == 200, "the next request: %v %v", second.end, second.failure)
 	testing.expect_value(t, peer.requests, 2)
 	h2c_fetch_free(f)
 	h2c_fetch_free(second)
