@@ -1960,3 +1960,112 @@ client_queue_refuses_past_max_queued :: proc(t: ^testing.T) {
 	testing.expect_value(t, async.destroy(&r), nil)
 	testing.expect_value(t, async.CLIENT_DEFAULT_MAX_QUEUED, 1024)
 }
+
+// The requests of one HTTP/3 client, for
+// client_h3_refuses_a_request_when_every_lane_is_held.
+UQ_H3_Probe :: struct {
+	task:     async.Task,
+	client:   async.Client,
+	config:   async.Client_Config,
+	url:      string,
+	requests: [2]async.HTTP_Request,
+	xs:       [2]async.Client_Exchange,
+	begin:    async.Error,
+	errors:   [2]async.Error,
+	failure:  async.Error,
+	started:  bool,
+	held:     bool,
+	done:     sync.Sema,
+}
+
+// An HTTP/3 pool of one lane, held by a request whose server never answers
+// (its handshake waits): a second request is refused at once from
+// client_exchange_begin with .Capacity, as a full TCP queue refuses one
+// (client_queue_refuses_past_max_queued), instead of beginning and failing
+// later from a resume.
+@(test)
+client_h3_refuses_a_request_when_every_lane_is_held :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	defer free_all(context.temp_allocator)
+	// A UDP socket that reads nothing: the lane's handshake never ends.
+	silent, bound := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	assert(bound == nil)
+	defer net.close(silent)
+	endpoint, endpoint_error := net.bound_endpoint(silent)
+	assert(endpoint_error == .None)
+	roots: async.Cert_Pool
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer async.cert_pool_destroy(&roots)
+	pool := new(async.H3_Pool)
+	defer free(pool)
+	assert(async.h3_pool_init(pool, {max_lanes = 1, allocator = runtime.heap_allocator()}) == nil)
+	defer async.h3_pool_destroy(pool)
+
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 4}) == nil)
+	p := new(UQ_H3_Probe)
+	defer free(p)
+	p.config = {
+		dial      = uc_dial(endpoint.port, &roots),
+		protocols = {.H3},
+		h3_pool   = pool,
+	}
+	p.url = fmt.tprintf("https://127.0.0.1:%d/", endpoint.port)
+	p.task = {
+		data = p,
+		resume = proc(data: rawptr) -> async.Resume_Result {
+			p := cast(^UQ_H3_Probe)data
+			if !p.started {
+				p.started = true
+				p.begin = async.client_begin(&p.client, &p.task, p.config)
+				if p.begin != nil {
+					sync.post(&p.done)
+					return .Done
+				}
+				p.requests[0] = {method = .GET, url = p.url}
+				p.errors[0] = async.client_exchange_begin(&p.client, &p.xs[0], &p.requests[0])
+			}
+			step := async.client_resume(&p.client)
+			if p.errors[0] == nil && !p.xs[0]._h3._begun && step != .Done {
+				// The first request's name is still resolving.
+				return step
+			}
+			p.held = p.xs[0]._h3._begun
+			p.requests[1] = {method = .POST, url = p.url}
+			p.errors[1] = async.client_exchange_begin(&p.client, &p.xs[1], &p.requests[1], 0)
+			p.failure = async.client_exchange_failure(&p.xs[1])
+			for &x in p.xs {
+				async.client_exchange_destroy(&x)
+			}
+			sync.post(&p.done)
+			return .Done
+		},
+		// A TLS client's task must say how it is cancelled.
+		on_cancel = proc(data: rawptr) -> async.Resume_Result {
+			p := cast(^UQ_H3_Probe)data
+			if p.begin == nil && p.started {
+				return async.client_cancel(&p.client)
+			}
+			return .Done
+		},
+		on_done = proc(data: rawptr) {
+			p := cast(^UQ_H3_Probe)data
+			if p.begin == nil {
+				async.client_destroy(&p.client)
+			}
+		},
+	}
+	assert(async.register(&r, &p.task) == nil)
+	assert(async.wake(&r, &p.task))
+	assert(async.start(&r) == nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 20 * time.Second))
+	assert(async.wait_idle(&r) == nil)
+	testing.expect_value(t, p.begin, nil)
+	testing.expect_value(t, p.errors[0], nil)
+	testing.expect(t, p.held, "the first request did not hold the lane")
+	testing.expect_value(t, p.errors[1], async.Error(.Capacity))
+	testing.expect_value(t, p.failure, async.Error(.Capacity))
+	testing.expect_value(t, async.destroy(&r), nil)
+}

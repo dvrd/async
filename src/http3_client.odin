@@ -350,8 +350,12 @@ h3_pool_destroy :: proc(p: ^H3_Pool) -> Error {
 // on that lane, and only if it can no longer take it is dial.host resolved
 // (and the address policy run) for a new connection. On error x holds only
 // its failure (h3_exchange_failure): .Invalid_Config for a request HTTP/3 or
-// the capsule refuses. A pool whose every lane is held fails the exchange
-// later, from h3_exchange_resume, with .Capacity.
+// the capsule refuses; .Capacity when every lane of the pool is held by an
+// exchange or tunnel, as the HTTP/1.1 and HTTP/2 clients refuse a request
+// that would wait past max_queued: a held lane takes nothing else, and the
+// pool has no queue. A lane given back meanwhile (DNS still resolving) can
+// still be taken, or found held again: then the exchange fails with
+// .Capacity from h3_exchange_resume.
 h3_exchange_begin :: proc(
 	p: ^H3_Pool,
 	x: ^H3_Exchange,
@@ -439,6 +443,13 @@ h3_exchange_begin :: proc(
 
 	// A lane that serves the origin takes the request with no name resolved.
 	sync.lock(&p._mutex)
+	if http3.pool_lanes_held(&p._pool) {
+		// Every lane is held: the request would find none after resolving
+		// its name either. Refused now, as a full TCP queue refuses one.
+		sync.unlock(&p._mutex)
+		h3_exchange_free(x)
+		return h3_exchange_begin_failed(x, .Capacity, {client = .Capacity})
+	}
 	target := &x._target
 	hit := http3.pool_lookup(&p._pool, target.name, target.port, x._request, target.roots)
 	if hit {

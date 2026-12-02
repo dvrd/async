@@ -126,7 +126,9 @@ Client_Config :: struct {
 	// Requests that may wait for a TCP connection at once (no free HTTP/2
 	// stream, no idle HTTP/1.1 connection). One more is refused by
 	// client_exchange_begin with .Capacity. Zero is CLIENT_DEFAULT_MAX_QUEUED;
-	// negative is .Invalid_Config.
+	// negative is .Invalid_Config. HTTP/3 requests do not wait: one that
+	// finds every lane of h3_pool held is refused by client_exchange_begin
+	// with .Capacity in the same way.
 	max_queued:      int,
 	// How long a TCP connection takes new requests from its dial's end, as
 	// Envoy's max_connection_duration: past it no request is given to it, an
@@ -661,7 +663,9 @@ client_destroy :: proc(c: ^Client) {
 // then every call on x is .Pending. .Handle_Closed after client_shutdown;
 // .Invalid_Config for a request no protocol can send; .Unsupported_Operation for an
 // http URL on an HTTP/3-only client; .Capacity when it would wait while
-// Client_Config.max_queued requests already do.
+// Client_Config.max_queued requests already do, or when every lane of
+// h3_pool is held and the request may not go to TCP instead (a GET or HEAD
+// without a body falls back, as after any HTTP/3 failure at begin).
 //
 // The request's connection-specific fields follow one rule on every
 // protocol, applied here (RFC 9113 section 8.2.2, RFC 9114 section 4.2): Host

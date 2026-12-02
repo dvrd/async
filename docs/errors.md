@@ -670,7 +670,7 @@ kinds as `HTTP2_Error` members of the same name.
 | client 280, 697 | `h3_exchange_begin`, `h3_tunnel_open` | field-building `http.Allocation_Failed` → `.Invalid_Config` | `.Allocation_Failed` + cause; `Invalid_URL` stays `.Invalid_Config` |
 | client 332, 728 | begins (reuse path) | capsule error mapped, then dropped from the failure | kept in `H3_Failure.client` (handle left failed) |
 | client 370, 766 | resume | empty DNS answer → `.Network_Error` without cause | `network_cause = Resolve_Error.Unable_To_Resolve` |
-| client 395, 791 | resume | `.Capacity` (every lane held) arrives as a stored failure; begin's doc says begin returns it | unchanged kind; doc corrected |
+| client 395, 791 | resume | `.Capacity` (every lane held) arrives as a stored failure; begin's doc says begin returns it | unchanged kind; `h3_exchange_begin` (and `client_exchange_begin` over it) now returns it when every lane is held at begin, as a full TCP queue is refused; only a lane taken again while the name resolves still fails from the resume |
 | client 472, 960, http3.odin:653 | write procs | `.Closed` after finish | `.Wrong_Phase` |
 | client 475, 501 | `h3_exchange_write`, `_finish` | `.Invalid_Config` (over / short of `content_length`) | over → `.Invalid_Config`; short → `.Wrong_Phase` |
 | client 1025 | `h3_client_tunnel_reset` | `.Closed` with `client = .Cancelled` | `.Closed`, `client` zero |

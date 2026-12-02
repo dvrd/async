@@ -1568,3 +1568,26 @@ h3_client_without_stream_credit_refuses_the_request_at_once :: proc(t: ^testing.
 		testing.expect(t, !stream.used, "a stream slot was taken")
 	}
 }
+
+// pool_lanes_held: true only when every lane the pool may keep is in use and
+// held; a free slot, or one lane nobody holds, leaves room.
+@(test)
+pool_lanes_held_needs_every_lane_held :: proc(t: ^testing.T) {
+	pool := new(Pool)
+	defer free(pool)
+	testing.expect(t, !pool_lanes_held(nil))
+	pool.config.max_lanes = 2
+	testing.expect(t, !pool_lanes_held(pool), "an empty pool")
+	pool.slots[0].used, pool.slots[0].holds = true, 1
+	testing.expect(t, !pool_lanes_held(pool), "a free slot")
+	pool.slots[1].used = true
+	testing.expect(t, !pool_lanes_held(pool), "a lane nobody holds")
+	pool.slots[1].holds = 2
+	testing.expect(t, pool_lanes_held(pool), "both lanes held")
+	// Slots past max_lanes do not count.
+	pool.config.max_lanes = 3
+	testing.expect(t, !pool_lanes_held(pool), "a third slot free")
+	pool.config.max_lanes = 0
+	testing.expect_value(t, DEFAULT_POOL_LANES, 4)
+	testing.expect(t, !pool_lanes_held(pool), "the default of four lanes")
+}

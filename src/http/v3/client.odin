@@ -600,6 +600,34 @@ pool_lookup :: proc(
 	return false
 }
 
+// Whether every lane the pool may keep is held by a holder
+// (pool_exchange_begin or pool_connect_begin with one): pool_pick leaves a
+// held lane alone, neither reused nor drained, so a request no holder
+// already drives finds no lane until one is given back (pool_exchange_end)
+// and its admission is .Capacity. Read only, as pool_lookup; a caller decides
+// with it, before resolving a name, that a request must be refused now.
+pool_lanes_held :: proc(pool: ^Pool) -> bool {
+	if pool == nil {
+		return false
+	}
+
+	limit := pool.config.max_lanes
+	if limit == 0 {
+		limit = DEFAULT_POOL_LANES
+	}
+	if limit < 1 || limit > POOL_CAP {
+		return false
+	}
+
+	for i in 0 ..< limit {
+		if !pool.slots[i].used || pool.slots[i].holds <= 0 {
+			return false
+		}
+	}
+
+	return true
+}
+
 // client_timing_tick's expiry test without its side effects.
 client_idle_expired :: proc(c: ^Client, now: i64) -> bool {
 	if c.adopted || c.early_started {
