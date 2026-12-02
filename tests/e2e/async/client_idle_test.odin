@@ -62,10 +62,16 @@ client_body_idle_timeout_ends_a_stalled_body :: proc(t: ^testing.T) {
 	uc_site_stop(t, site)
 }
 
-// A caller that reads its body only once /poll answered (a second later)
-// leaves each protocol's flow control to hold the server back for twice the
-// body idle bound and more: that wait is the caller's, so every download
-// completes once it reads.
+// The body idle bound of the test below: past the gaps a loaded host puts
+// between a server's writes (up to 0.5 s in a passing run under 8 parallel
+// copies beside the e2e suite, 2 s at higher load), so that it only fires
+// when the server stops; the caller's own wait is twice it and more.
+UI_SPARED_IDLE :: 10 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 5 * time.Second
+
+// A caller that reads its body only once a /hello begun 2 * UI_SPARED_IDLE
+// later answered leaves each protocol's flow control to hold the server back
+// for twice the body idle bound and more: that wait is the caller's, so every
+// download completes once it reads.
 @(test)
 client_body_idle_timeout_spares_a_caller_that_does_not_read :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -79,7 +85,7 @@ client_body_idle_timeout_spares_a_caller_that_does_not_read :: proc(t: ^testing.
 	}
 	port := site.app.port
 	dial := uc_dial(port, &site.roots)
-	idle := UI_BODY_IDLE / 2
+	idle := UI_SPARED_IDLE
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}, body_idle_timeout = idle},
 		{dial = dial, protocols = {.H2}, body_idle_timeout = idle},
@@ -88,7 +94,7 @@ client_body_idle_timeout_spares_a_caller_that_does_not_read :: proc(t: ^testing.
 	}
 	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
 	jobs := [?]UC_Job {
-		{client = 3, method = .GET, path = "/poll"},
+		{client = 3, method = .GET, path = "/hello", delay = 2 * idle + time.Second},
 		{client = 0, method = .GET, path = "/stream", timeout = -1, read_after = 1},
 		{client = 1, method = .GET, path = "/stream", timeout = -1, read_after = 1},
 		{client = 2, method = .GET, path = "/stream", timeout = -1, read_after = 1},
@@ -100,7 +106,7 @@ client_body_idle_timeout_spares_a_caller_that_does_not_read :: proc(t: ^testing.
 	}
 	uc_run(t, &run, &r)
 	poll := &jobs[0]
-	testing.expectf(t, poll.error == nil && poll.status == 200, "/poll answered: %v %d", poll.error, poll.status)
+	testing.expectf(t, poll.error == nil && poll.status == 200, "/hello answered: %v %d", poll.error, poll.status)
 	for i in 1 ..< len(jobs) {
 		j := &jobs[i]
 		want := expected[j.client]
