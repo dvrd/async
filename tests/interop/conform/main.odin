@@ -76,6 +76,18 @@ H2_BODY :: "conformance response body: h2spec reads this over HTTP/2.\n"
 WS_BYTES :: 16 * mem.Megabyte + 64 * mem.Kilobyte
 WS_FRAGMENTS :: WS_BYTES
 
+// Every websocket timer of the server and the client. Autobahn judges
+// protocol behaviour, not speed, but its peer is a Python process that a
+// loaded machine starves: with the defaults (frame 5 s from its first byte,
+// message 30 s, write 5 s without progress, close 1 s, idle 60 s) a 1 MiB
+// frame that wstest sends in 64-octet chops (9.5.x, 9.6.x) took 8 to 22 s
+// and the server ended it with 1001 for its frame timeout, which Autobahn
+// reports as "failed by the wrong endpoint". The timers are the library's
+// documented limits and stay tested in its own suites; here they are long
+// enough that only a peer that stopped altogether reaches one, and shorter
+// than the harness's 1800 s bound on a whole run.
+WS_TIMEOUT :: 10 * time.Minute
+
 handle_h2 :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	if async.request_closed(r) {
 		return .Done
@@ -132,6 +144,11 @@ handle_ws :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: raw
 		max_message_bytes = WS_BYTES,
 		max_output_bytes  = WS_BYTES,
 		max_fragments     = WS_FRAGMENTS,
+		idle_timeout      = WS_TIMEOUT,
+		frame_timeout     = WS_TIMEOUT,
+		message_timeout   = WS_TIMEOUT,
+		write_timeout     = WS_TIMEOUT,
+		close_timeout     = WS_TIMEOUT,
 		events            = {on_message = echo},
 	}
 	switch async.ws_accept(r, w, {origin = any_origin}, &state.session, config) {
@@ -430,6 +447,11 @@ connection_resume :: proc(data: rawptr) -> async.Resume_Result {
 				max_message_bytes = WS_BYTES,
 				max_output_bytes = WS_BYTES,
 				max_fragments = WS_FRAGMENTS,
+				idle_timeout = WS_TIMEOUT,
+				frame_timeout = WS_TIMEOUT,
+				message_timeout = WS_TIMEOUT,
+				write_timeout = WS_TIMEOUT,
+				close_timeout = WS_TIMEOUT,
 				events = connection_events(c),
 			},
 		}
