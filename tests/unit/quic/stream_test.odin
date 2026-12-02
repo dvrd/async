@@ -457,6 +457,8 @@ parse_keeps_the_stream_of_stream_data_blocked :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.data_blocked_n, 2)
 	testing.expect_value(t, p.data_blocked[0], u64(4))
 	testing.expect_value(t, p.data_blocked[1], u64(9))
+	testing.expect(t, p.data_blocked_frame)
+	testing.expect(t, p.streams_blocked_frame)
 	_, ok = parse_frames([]u8{0x15, 0x04})
 	testing.expect(t, !ok, "STREAM_DATA_BLOCKED without its limit")
 }

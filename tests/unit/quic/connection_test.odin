@@ -257,6 +257,9 @@ one_rtt_only_frames_are_refused_below_one_rtt :: proc(t: ^testing.T) {
 		{stream = true, stream_n = 1},
 		{max_data = true},
 		{new_id_n = 1},
+		{data_blocked_n = 1},
+		{data_blocked_frame = true},
+		{streams_blocked_frame = true},
 	}
 	for p in refused {
 		testing.expect(t, !level_permits_frames(.Initial, p))

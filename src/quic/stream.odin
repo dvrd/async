@@ -1513,6 +1513,8 @@ Parsed :: struct {
 	// Streams named by STREAM_DATA_BLOCKED.
 	data_blocked:                                  [32]u64,
 	data_blocked_n:                                int,
+	data_blocked_frame:                            bool,
+	streams_blocked_frame:                         bool,
 	control_eliciting:                             bool,
 	path_challenge:                                bool,
 	path_token:                                    [8]u8,
@@ -1992,6 +1994,11 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 			value, at, ok = take_varint(src, at)
 			if !ok || kind != 0x14 && value > u64(1) << 60 {
 				return {}, false
+			}
+			if kind == 0x14 {
+				parsed.data_blocked_frame = true
+			} else {
+				parsed.streams_blocked_frame = true
 			}
 			parsed.control_eliciting = true
 		case 0x15:

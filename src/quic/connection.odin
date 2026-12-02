@@ -786,6 +786,9 @@ level_permits_frames :: proc(level: Encryption_Level, parsed: Parsed) -> bool {
 		parsed.max_stream_data ||
 		parsed.max_streams_bidi ||
 		parsed.max_streams_uni ||
+		parsed.data_blocked_n > 0 ||
+		parsed.data_blocked_frame ||
+		parsed.streams_blocked_frame ||
 		parsed.new_token ||
 		parsed.handshake_done ||
 		parsed.close && parsed.close_application)
