@@ -1408,15 +1408,16 @@ h2_client_caller_accept_encoding_and_stacked_codings_pass_through :: proc(t: ^te
 	h2c_fetch_free(&g)
 }
 
-// D2-11: a Range request offers no coding, and a 206 passes through
-// undecoded: a range of a coded representation cannot be decoded alone.
+// D2-11: a Range request offers identity alone, as the HTTP/1.1 encoder
+// does, and a 206 passes through undecoded: a range of a coded
+// representation cannot be decoded alone.
 @(test)
 h2_client_range_offers_no_coding_and_206_passes_through :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	defer free_all(context.temp_allocator)
 	f: H2C_Fetch
 	accept := h2c_gzip_fetch(t, {decode = {.Gzip}}, &f, nil, "/gzip-partial", .GET, {{"range", "bytes=0-49999"}})
-	testing.expect_value(t, accept, "")
+	testing.expect_value(t, accept, "identity")
 	testing.expectf(t, f.done && f.status == 206 && f.coding == .Identity, "status %d, coding %v", f.status, f.coding)
 	testing.expectf(t, f.error == nil && len(f.body) > 2 && f.body[0] == 0x1f && f.body[1] == 0x8b, "%v: %d bytes as sent", f.error, len(f.body))
 	h2c_fetch_free(&f)
