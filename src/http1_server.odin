@@ -470,7 +470,13 @@ h1_server_resume :: proc(c: ^H1_Server) -> Resume_Result {
 	if error := stream_drive(c._stream); error != nil {
 		return h1_server_fail(c, error)
 	}
-	if c._phase == .Request {
+	if c._phase == .Request && !(c._handler_done && c._response_done) {
+		// A request whose response was served and whose handler returned
+		// is only draining its unread body: the drain ends at once under a
+		// shutdown (h1_drain_step) and the connection closes, so the
+		// deadline passing is no failure of a request that is done, and an
+		// abort here could reset the socket under a response the client
+		// has not read to its end (RFC 9112 section 9.6).
 		if stop := h1_server_stop(c); stop != {} && deadline_expired(c._runtime, stop) {
 			// The shutdown deadline passed with the request still open.
 			h1_server_record(c, .Deadline_Exceeded, .Deadline_Failed)

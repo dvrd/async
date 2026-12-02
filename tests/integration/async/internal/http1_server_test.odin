@@ -1728,6 +1728,38 @@ h1_server_shutdown_lets_an_open_request_finish :: proc(t: ^testing.T) {
 	testing.expect(t, !f.closed_seen, "a request that finished before the shutdown gets no closed call")
 }
 
+// A served request whose body the handler left unread drains it after the
+// response. A shutdown whose deadline has already passed then ends the drain
+// and closes the connection, as a shutdown does for any drain: the request
+// was served, so neither h1_server_failure nor the stream carries a failure,
+// and the socket is closed, not reset under the response. Before, the
+// deadline check at the start of the resume aborted the connection and
+// recorded .Deadline_Exceeded for a request that was done.
+@(test)
+h1_server_shutdown_deadline_spares_a_served_request_draining :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "ok"
+	@(static) fixture: ^Fixture
+	fixture = f
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		// 3 of 100 body octets: the handler answers without reading them.
+		send_all(client, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\nabc")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+		past := deadline_after(fixture.r, 0)
+		time.sleep(2 * time.Millisecond)
+		h1_server_shutdown(&fixture.conn, past)
+		buffer: [16]u8
+		testing.expect_value(t, read_to_end(client, buffer[:]), "")
+	})
+	testing.expect_value(t, f.requests, 1)
+	testing.expect_value(t, f.failure, nil)
+	testing.expect_value(t, f.ended, nil)
+	testing.expect_value(t, f.stats.requests, u64(1))
+	testing.expect(t, !f.closed_seen, "a request that finished before the shutdown gets no closed call")
+}
+
 // h1_request_defer wakes the connection, which calls the handler again; the
 // handler's request.user stays set between the calls.
 @(test)
