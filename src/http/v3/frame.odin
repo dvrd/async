@@ -656,8 +656,10 @@ section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allo
 			// A connection-specific field like the ones above, with one
 			// exception: a request may carry te: trailers (RFC 9114 section
 			// 4.2). In a response or a trailer section it is malformed
-			// whatever its value.
-			if kind != .Request || field.value != "trailers" {
+			// whatever its value. Transfer-coding names are case-insensitive
+			// (RFC 9112 section 7), as HTTP/2's check and request_fields,
+			// which sends the caller's value as given, both take them.
+			if kind != .Request || !http.ascii_equal_fold(field.value, "trailers") {
 				return stream_error(.H3_Message_Error)
 			}
 		case "host":

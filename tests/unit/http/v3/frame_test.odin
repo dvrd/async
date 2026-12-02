@@ -1259,6 +1259,13 @@ h3_section_check_refuses_te_outside_a_request :: proc(t: ^testing.T) {
 
 	request := [5]Field{{":method", "GET", false}, {":scheme", "https", false}, {":authority", "example.org", false}, {":path", "/", false}, {"te", "trailers", false}}
 	testing.expect_value(t, test_error(section_check(request[:], .Request)), nil)
+	// Transfer-coding names are case-insensitive (RFC 9112 section 7):
+	// te: Trailers, which http.request_fields lets a caller send, is the one
+	// allowed value in any case, as the HTTP/2 check takes it.
+	for value in ([]string{"Trailers", "TRAILERS"}) {
+		request[4].value = value
+		testing.expectf(t, test_error(section_check(request[:], .Request)) == nil, "request te: %s", value)
+	}
 }
 
 // Host equal to :authority under the normalisation of RFC 3986 (case,
