@@ -3949,3 +3949,37 @@ slice_equal :: proc(a, b: []Signature_Scheme) -> bool {
 	for value, i in a {if b[i] != value {return false}}
 	return true
 }
+
+// RFC 8446 section 9.1: AES-256-GCM and ChaCha20-Poly1305 SHOULD be
+// implemented. Over TCP the Compatible server takes any of the three suites
+// the client offers; a QUIC ClientHello (it carries quic_transport_parameters,
+// RFC 9001 section 8.2) keeps AES-128-GCM, the suite of the packet keys.
+@(test)
+server_compatible_offer_takes_every_suite_over_tcp :: proc(t: ^testing.T) {
+	for suite in ([]Cipher_Suite{.TLS_AES_128_GCM_SHA256, .TLS_AES_256_GCM_SHA384, .TLS_CHACHA20_POLY1305_SHA256}) {
+		for quic in ([]bool{false, true}) {
+			storage: [1024]u8
+			share := hello_test_share()
+			base := hello_test_extensions(share[:])
+			extensions: [6]Hello_Test_Extension
+			copy(extensions[:], base[:])
+			count := len(base)
+			if quic {
+				extensions[count] = {57, nil}
+				count += 1
+			}
+			wire := hello_test_wire(storage[:], extensions[:count])
+			// The suite after the GREASE one.
+			wire[43], wire[44] = u8(u16(suite) >> 8), u8(suite)
+			hello, status := server_client_hello_decode(wire)
+			testing.expect_value(t, status, .None)
+			testing.expect_value(t, hello.has_quic_transport_parameters, quic)
+			selection, negotiated := server_client_hello_negotiate(hello)
+			if quic && suite != .TLS_AES_128_GCM_SHA256 {
+				testing.expectf(t, negotiated == .Unsupported, "%v over QUIC: %v", suite, negotiated)
+			} else {
+				testing.expectf(t, negotiated == .None && selection.cipher == suite, "%v quic=%v: %v %v", suite, quic, negotiated, selection.cipher)
+			}
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package tls
 
 import "core:bytes"
+import "core:crypto/ecdh"
 import "core:crypto/ecdsa"
 import "core:crypto/ed25519"
 import "core:crypto/hkdf"
@@ -882,8 +883,9 @@ socket_offers_upstreams_client_hello :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, strings.contains(string(hello), "under_score.example"))
 
-	// The engine's own offer keeps an empty session id and sends no
-	// compatibility ChangeCipherSpec.
+	// The engine's own offer, behind every dial, is in middlebox
+	// compatibility mode too (RFC 8446 appendix D.4, as Go's client): a
+	// random session id and one compatibility ChangeCipherSpec.
 	compatible := new(Conn)
 	defer free(compatible)
 	defer handshake_keys_clear(compatible)
@@ -891,8 +893,10 @@ socket_offers_upstreams_client_hello :: proc(t: ^testing.T) {
 	compatible.config = {server_name = "example.com"}
 	testing.expect_value(t, engine_client_hello_prepare(compatible), nil)
 	clear(&types)
-	testing.expect_value(t, socket_test_hello_shape(compatible.client_hello[:compatible.client_hello_size], &types), 0)
+	testing.expect_value(t, socket_test_hello_shape(compatible.client_hello[:compatible.client_hello_size], &types), LEGACY_SESSION_ID_SIZE)
+	testing.expect(t, !bytes.equal(handshake_session_id(compatible), handshake_session_id(conn)))
 	storage: [8]u8
+	testing.expect_value(t, handshake_ccs_encode(compatible, storage[:]), len(CHANGE_CIPHER_SPEC_RECORD))
 	testing.expect_value(t, handshake_ccs_encode(compatible, storage[:]), 0)
 	testing.expect_value(t, handshake_ccs_encode(conn, storage[:]), len(CHANGE_CIPHER_SPEC_RECORD))
 }
@@ -978,20 +982,23 @@ handshake_accepted_early_data_ends_with_end_of_early_data :: proc(t: ^testing.T)
 		through_server_finished := conn.server_finished_transcript
 
 		testing.expect_value(t, handshake_client_finished_send(conn), nil)
+		// The compatibility ChangeCipherSpec goes first (RFC 8446 appendix D.4).
+		ccs := CHANGE_CIPHER_SPEC_RECORD
+		testing.expect(t, bytes.equal(record.written[:len(ccs)], ccs[:]))
 		finished_record := RECORD_HEADER_SIZE + FINISHED_MESSAGE_SIZE + 1 + GCM_TAG_SIZE
 		end_record := RECORD_HEADER_SIZE + 4 + 1 + GCM_TAG_SIZE
 		expected_finished := through_server_finished
 		if !accept {
-			testing.expect_value(t, record.writes, 1)
-			testing.expect_value(t, record.size, finished_record)
-		} else {
 			testing.expect_value(t, record.writes, 2)
-			testing.expect_value(t, record.size, end_record + finished_record)
+			testing.expect_value(t, record.size, len(ccs) + finished_record)
+		} else {
+			testing.expect_value(t, record.writes, 3)
+			testing.expect_value(t, record.size, len(ccs) + end_record + finished_record)
 			early: Record_Protection
 			defer record_protection_clear(&early)
 			end_of_early_data_test_protection(&early, session.psk, conn.client_hello[:conn.client_hello_size])
 			plain: [64]u8
-			kind, body, open_error := engine_record_open(&early, plain[:], record.written[:end_record])
+			kind, body, open_error := engine_record_open(&early, plain[:], record.written[len(ccs):][:end_record])
 			testing.expect_value(t, open_error, nil)
 			testing.expect_value(t, kind, TLS_Content_Type.Handshake)
 			testing.expect(t, bytes.equal(body, []u8{5, 0, 0, 0}))
@@ -1203,9 +1210,9 @@ hrr_test_message :: proc(dst: []u8, extensions: []u8) -> []u8 {
 
 // RFC 8446 §4.1.4: a HelloRetryRequest carries supported_versions with
 // TLS 1.3, must change the ClientHello, and carries nothing the client did
-// not offer. The Compatible offer shares X25519 and offers no other group,
-// so any key_share request is invalid; with no key_share a cookie is the
-// only change, so it is required. No case writes a second ClientHello.
+// not offer. This hello (the QUIC profile) shares X25519 and lists no other
+// group, so any key_share request is invalid; with no key_share a cookie is
+// the only change, so it is required. No case writes a second ClientHello.
 @(test)
 client_hello_retry_request_extension_matrix :: proc(t: ^testing.T) {
 	cases := []struct {
@@ -1470,4 +1477,120 @@ handshake_compatible_offer_sends_its_fatal_alert :: proc(t: ^testing.T) {
 	testing.expect(t, send)
 	alert := [7]u8{21, 3, 3, 0, 2, 2, u8(description)}
 	testing.expect(t, len(state.written) > 7 && bytes.equal(state.written[len(state.written) - 7:], alert[:]))
+}
+
+// A ServerHello or HelloRetryRequest (random) echoing session_id, with
+// TLS_AES_128_GCM_SHA256 and extensions.
+compat_test_server_hello :: proc(dst: []u8, random: []u8, session_id: []u8, extensions: []u8) -> []u8 {
+	at := 4
+	hello_put_u16(dst, &at, 0x0303)
+	at += copy(dst[at:], random)
+	dst[at] = u8(len(session_id)); at += 1
+	at += copy(dst[at:], session_id)
+	hello_put_u16(dst, &at, 0x1301)
+	dst[at] = 0; at += 1
+	hello_put_u16(dst, &at, u16(len(extensions)))
+	at += copy(dst[at:], extensions)
+	dst[0] = 2
+	retry_put_u24(dst, 1, at - 4)
+	return dst[:at]
+}
+
+// RFC 8446 section 4.1.4: a server that takes none of the client's shares
+// asks for one of a group the client listed with a HelloRetryRequest, and a
+// TLS 1.3 client must handle it. The Compatible hello lists P-256 and P-384
+// beside its X25519 share; the second ClientHello carries a fresh share of
+// the group asked for in place of the first, and the ServerHello must then
+// select that group. A group the hello shared or never listed is refused.
+@(test)
+client_hello_retry_shares_the_group_the_server_asks_for :: proc(t: ^testing.T) {
+	random: [32]u8
+	for i in 0 ..< 32 {random[i] = u8(i + 1)}
+	for group in ([]Named_Group{.Secp256r1, .Secp384r1}) {
+		conn := new(Conn)
+		defer free(conn)
+		defer handshake_keys_clear(conn)
+		conn.phase = .Handshake_Pending
+		conn.tls13_only = true
+		conn.config = {server_name = "example.com"}
+		testing.expect_value(t, engine_client_hello_prepare(conn), nil)
+		conn.phase = .Awaiting_Server_Hello
+		first := conn.client_hello[:conn.client_hello_size]
+		session_id := handshake_session_id(conn)
+		testing.expect_value(t, len(session_id), LEGACY_SESSION_ID_SIZE)
+
+		storage: [MAX_HELLO_RETRY_REQUEST_SIZE]u8
+		retry := compat_test_server_hello(storage[:], HELLO_RETRY_REQUEST_RANDOM[:], session_id, {0, 43, 0, 2, 3, 4, 0, 51, 0, 2, u8(u16(group) >> 8), u8(group)})
+		testing.expect_value(t, server_hello_retry_accept(conn, retry), nil)
+		testing.expect_value(t, conn.phase, Conn_Phase.Hello_Retry_Received)
+		testing.expect_value(t, conn.retry_group, group)
+
+		second := conn.retry_client_hello[:conn.retry_client_hello_size]
+		size := named_group_share_size(group, false)
+		layout, valid := client_hello_layout_decode(second)
+		testing.expect(t, valid)
+		testing.expect_value(t, len(second) - len(first), size - 32)
+		testing.expect(t, bytes.equal(second[39:][:layout.session_size], session_id))
+		testing.expect(t, resumption_extension_offset(second, RETRY_COOKIE_EXTENSION) < 0)
+		shares := resumption_extension_offset(second, u16(Extension_Type.Key_Share))
+		testing.expect(t, shares > 0)
+		if shares > 0 {
+			testing.expect_value(t, int(hello_u16(second, shares + 4)), 4 + size)
+			testing.expect_value(t, Named_Group(hello_u16(second, shares + 6)), group)
+			testing.expect_value(t, int(hello_u16(second, shares + 8)), size)
+		}
+
+		// The ServerHello selects the group asked for, with a share of it.
+		curve := ecdh.Curve.SECP256R1 if group == .Secp256r1 else .SECP384R1
+		server_key: ecdh.Private_Key
+		defer ecdh.private_key_clear(&server_key)
+		testing.expect(t, ecdh.private_key_generate(&server_key, curve))
+		point: [97]u8
+		ecdh.private_key_public_bytes(&server_key, point[:size])
+		extensions: [dynamic]u8
+		defer delete(extensions)
+		append(&extensions, 0, 43, 0, 2, 3, 4, 0, 51, 0, u8(4 + size), u8(u16(group) >> 8), u8(group), 0, u8(size))
+		append(&extensions, ..point[:size])
+		hello_storage: [256]u8
+		hello := compat_test_server_hello(hello_storage[:], random[:], session_id, extensions[:])
+		conn.phase = .Awaiting_Server_Hello
+		testing.expect_value(t, server_hello_accept(conn, hello), nil)
+		testing.expect_value(t, conn.server_parameters.group, group)
+	}
+
+	// After a retry for P-384 an X25519 ServerHello is refused.
+	conn := new(Conn)
+	defer free(conn)
+	defer handshake_keys_clear(conn)
+	conn.phase = .Handshake_Pending
+	conn.tls13_only = true
+	conn.config = {server_name = "example.com"}
+	testing.expect_value(t, engine_client_hello_prepare(conn), nil)
+	conn.phase = .Awaiting_Server_Hello
+	session_id := handshake_session_id(conn)
+	storage: [MAX_HELLO_RETRY_REQUEST_SIZE]u8
+	testing.expect_value(t, server_hello_retry_accept(conn, compat_test_server_hello(storage[:], HELLO_RETRY_REQUEST_RANDOM[:], session_id, {0, 43, 0, 2, 3, 4, 0, 51, 0, 2, 0, 24})), nil)
+	hello_storage: [256]u8
+	x25519_hello := sh_test_server_hello(hello_storage[:])
+	// sh_test_server_hello echoes no session id: rebuild it with ours.
+	extensions := x25519_hello[44:]
+	conn.phase = .Awaiting_Server_Hello
+	other: [256]u8
+	refused := server_hello_accept(conn, compat_test_server_hello(other[:], random[:], session_id, extensions))
+	testing.expect(t, refused != nil)
+
+	// A group the hello shared, or never listed, cannot be asked for.
+	for group in ([]u16{29, 25}) {
+		c := new(Conn)
+		defer free(c)
+		defer handshake_keys_clear(c)
+		c.phase = .Handshake_Pending
+		c.tls13_only = true
+		c.config = {server_name = "example.com"}
+		testing.expect_value(t, engine_client_hello_prepare(c), nil)
+		c.phase = .Awaiting_Server_Hello
+		retry := compat_test_server_hello(storage[:], HELLO_RETRY_REQUEST_RANDOM[:], handshake_session_id(c), {0, 43, 0, 2, 3, 4, 0, 51, 0, 2, u8(group >> 8), u8(group)})
+		testing.expect_value(t, server_hello_retry_accept(c, retry), Error(.Invalid_Retry_Group))
+		testing.expect_value(t, c.retry_client_hello_size, 0)
+	}
 }

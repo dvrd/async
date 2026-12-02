@@ -693,8 +693,9 @@ handshake_alert_flush :: proc(conn: ^Conn) {
 	conn.alert_size = 0
 }
 
-// ChangeCipherSpec of the Upstream offer's middlebox compatibility mode: sent
-// once, immediately before the client's encrypted flight.
+// ChangeCipherSpec of middlebox compatibility mode (RFC 8446 appendix D.4),
+// which a ClientHello with a legacy session id turns on: sent once,
+// immediately before the client's encrypted flight.
 @(private)
 CHANGE_CIPHER_SPEC_RECORD :: [RECORD_HEADER_SIZE + 1]u8{u8(TLS_Content_Type.Change_Cipher_Spec), 3, 3, 0, 1, 1}
 
@@ -702,7 +703,7 @@ CHANGE_CIPHER_SPEC_RECORD :: [RECORD_HEADER_SIZE + 1]u8{u8(TLS_Content_Type.Chan
 // owes one; returns the bytes written.
 @(private)
 handshake_ccs_encode :: proc(conn: ^Conn, dst: []u8) -> int {
-	if conn.config.offer != .Upstream || conn.ccs_sent {
+	if conn.legacy_session_id_size == 0 || conn.ccs_sent {
 		return 0
 	}
 
@@ -872,12 +873,11 @@ engine_client_hello_prepare :: proc(conn: ^Conn) -> Error {
 	crypto.rand_bytes(hello.random[:])
 	conn.tls12.client_random = hello.random
 
-	// Upstream's hello carries a random legacy session id.
-	conn.legacy_session_id_size = 0
-	if conn.config.offer == .Upstream {
-		crypto.rand_bytes(conn.legacy_session_id[:])
-		conn.legacy_session_id_size = len(conn.legacy_session_id)
-	}
+	// Every hello carries a random legacy session id: middlebox
+	// compatibility mode (RFC 8446 appendix D.4), as Go's client sends it.
+	crypto.rand_bytes(conn.legacy_session_id[:])
+	conn.legacy_session_id_size = len(conn.legacy_session_id)
+	conn.retry_group = .Unallocated_RESERVED
 
 	clear_ephemeral_keys(&conn.ephemeral)
 	if !init_ephemeral_keys(&conn.ephemeral, config_groups(&conn.config)) {
@@ -942,7 +942,7 @@ client_hello_offer_encode :: proc(conn: ^Conn, hello: ^Client_Hello) -> (int, Er
 	}
 
 	client_key_share_bytes(&conn.ephemeral, .X25519, hello.x25519_public_key[:])
-	return compatible_client_hello_encode(conn.client_hello[:], hello^, !conn.tls13_only)
+	return compatible_client_hello_encode(conn.client_hello[:], hello^, !conn.tls13_only, handshake_session_id(conn))
 }
 
 // The legacy session id the ClientHello of conn carried.
@@ -957,7 +957,7 @@ server_hello_cap :: proc(conn: ^Conn) -> int {
 	if conn.config.offer == .Upstream {
 		return MAX_UPSTREAM_SERVER_HELLO_SIZE
 	}
-	return MAX_SERVER_HELLO_SIZE
+	return MAX_COMPATIBLE_SERVER_HELLO_SIZE
 }
 
 // Reassembly storage for one ServerHello or HelloRetryRequest of the offer.
@@ -1237,7 +1237,13 @@ server_hello_retry_accept :: proc(conn: ^Conn, message: []u8) -> Error {
 		)
 	}
 
-	cookie, cookie_error := hello_retry_request_decode(message, config_cipher_suites(&conn.config), handshake_session_id(conn))
+	retry_groups: [MAX_RETRY_GROUPS]Named_Group
+	cookie, cookie_error := hello_retry_request_decode(
+		message,
+		config_cipher_suites(&conn.config),
+		handshake_session_id(conn),
+		client_hello_retry_groups(conn.client_hello[:conn.client_hello_size], retry_groups[:]),
+	)
 	if cookie_error != nil {
 		return server_hello_fail(conn, cookie_error)
 	}
@@ -1254,10 +1260,14 @@ server_hello_retry_accept :: proc(conn: ^Conn, message: []u8) -> Error {
 server_hello_accept :: proc(conn: ^Conn, message: []u8) -> Error {
 	received := len(message)
 	copy(conn.server_hello[:], message[:received])
+	groups := config_groups(&conn.config)
+	if conn.retry_group != .Unallocated_RESERVED {
+		groups = client_retry_group_slice(conn.retry_group)
+	}
 	parameters, decode_err := server_hello_decode_offered(
 		conn.server_hello[:received],
 		config_cipher_suites(&conn.config),
-		config_groups(&conn.config),
+		groups,
 		conn.psk_offered,
 		handshake_session_id(conn),
 	)
@@ -1470,15 +1480,17 @@ MAX_SERVER_HELLO_MESSAGE_SIZE :: max(MAX_HELLO_RETRY_REQUEST_SIZE, MAX_UPSTREAM_
 @(private)
 RETRY_COOKIE_EXTENSION :: cast(u16)44
 
-// RFC 8446 sections 4.1.4, 4.2.2, 4.2.8. Cookie bytes borrow wire. For our
-// fixed offer, any key_share HRR is invalid: X25519 was already shared, and
-// every other group was not offered. A retry must make a real change, so a
-// cookie is required and may not be empty.
+// RFC 8446 sections 4.1.4, 4.2.2, 4.2.8. Cookie bytes borrow wire. A
+// key_share may name only one of retry_groups: the groups the ClientHello
+// listed without a share (a group it shared, or one it never listed, is
+// illegal_parameter). A retry must make a real change, so it carries a
+// cookie, which may not be empty, or such a key_share, or both.
 @(private)
 hello_retry_request_decode :: proc(
 	wire: []u8,
 	suites: []Cipher_Suite = COMPATIBLE_CIPHER_SUITES,
 	session_id: []u8 = nil,
+	retry_groups: []Named_Group = nil,
 ) -> (
 	cookie: []u8,
 	err: Error,
@@ -1520,12 +1532,12 @@ hello_retry_request_decode :: proc(
 		return nil, .Extension_Length_Mismatch
 	}
 
-	return hello_retry_extensions_decode(wire, at + 5)
+	return hello_retry_extensions_decode(wire, at + 5, retry_groups)
 }
 
 @(private)
-hello_retry_extensions_decode :: proc(wire: []u8, extensions_at: int = 44) -> (cookie: []u8, err: Error) {
-	version_seen, cookie_seen: bool
+hello_retry_extensions_decode :: proc(wire: []u8, extensions_at: int = 44, retry_groups: []Named_Group = nil) -> (cookie: []u8, err: Error) {
+	version_seen, cookie_seen, group_seen: bool
 	at := extensions_at
 	for at < len(wire) {
 		if len(wire) - at < 4 do return nil, .Truncated
@@ -1565,7 +1577,14 @@ hello_retry_extensions_decode :: proc(wire: []u8, extensions_at: int = 44) -> (c
 
 			cookie = wire[at + 2:at + size]
 		case cast(u16)Extension_Type.Key_Share:
-			return nil, .Invalid_Retry_Group
+			if group_seen {
+				return nil, .Repeated_Extension
+			}
+
+			group_seen = true
+			if size != 2 || !named_group_offered(retry_groups, Named_Group(retry_u16(wire, at))) {
+				return nil, .Invalid_Retry_Group
+			}
 		case:
 			return nil, .Unsolicited_Extension
 		}
@@ -1575,9 +1594,81 @@ hello_retry_extensions_decode :: proc(wire: []u8, extensions_at: int = 44) -> (c
 		return nil, .Missing_Supported_Versions
 	}
 
-	if !cookie_seen do return nil, .Missing_Retry_Cookie
+	if !cookie_seen && !group_seen do return nil, .Missing_Retry_Cookie
 
 	return cookie, nil
+}
+
+// The group the key_share of a decoded HelloRetryRequest names, or
+// Unallocated_RESERVED when it has none.
+@(private)
+hello_retry_group :: proc(wire: []u8) -> Named_Group {
+	if len(wire) < 39 || len(wire) < 44 + int(wire[38]) {
+		return .Unallocated_RESERVED
+	}
+	at := 44 + int(wire[38])
+	for len(wire) - at >= 4 {
+		kind, size := retry_u16(wire, at), int(retry_u16(wire, at + 2))
+		at += 4
+		if size > len(wire) - at {
+			break
+		}
+		if kind == u16(Extension_Type.Key_Share) && size == 2 {
+			return Named_Group(retry_u16(wire, at))
+		}
+		at += size
+	}
+	return .Unallocated_RESERVED
+}
+
+// The most groups a ClientHello lists without a share that a retry may name.
+@(private)
+MAX_RETRY_GROUPS :: 8
+
+// The groups a HelloRetryRequest may ask a share for: those the ClientHello
+// hello lists in supported_groups and this package can share, without a
+// share in its key_share (RFC 8446 section 4.1.4). The Compatible offer over
+// TCP lists P-256 and P-384 beside its X25519 share; the Upstream offer
+// shares every group it lists, so it has none. The result borrows dst.
+@(private)
+client_hello_retry_groups :: proc(hello: []u8, dst: []Named_Group) -> []Named_Group {
+	groups_at := resumption_extension_offset(hello, u16(Extension_Type.Supported_Groups))
+	shares_at := resumption_extension_offset(hello, u16(Extension_Type.Key_Share))
+	if groups_at < 0 || shares_at < 0 || len(hello) - groups_at < 6 || len(hello) - shares_at < 6 {
+		return nil
+	}
+	groups_end := groups_at + 4 + int(hello_u16(hello, groups_at + 2))
+	shares_end := shares_at + 4 + int(hello_u16(hello, shares_at + 2))
+	if groups_end > len(hello) || shares_end > len(hello) {
+		return nil
+	}
+	count := 0
+	outer: for at := groups_at + 6; at + 2 <= groups_end && count < len(dst); at += 2 {
+		group := Named_Group(hello_u16(hello, at))
+		if client_retry_group_slice(group) == nil {
+			continue
+		}
+		for share := shares_at + 6; share + 4 <= shares_end; share += 4 + int(hello_u16(hello, share + 2)) {
+			if Named_Group(hello_u16(hello, share)) == group {
+				continue outer
+			}
+		}
+		dst[count] = group
+		count += 1
+	}
+	return dst[:count]
+}
+
+// The group as a one-entry slice that outlives the call (the ephemeral keys
+// keep it): a view of COMPATIBLE_GROUPS_LISTED.
+@(private)
+client_retry_group_slice :: proc(group: Named_Group) -> []Named_Group {
+	for listed, i in COMPATIBLE_GROUPS_LISTED {
+		if listed == group {
+			return COMPATIBLE_GROUPS_LISTED[i:i + 1]
+		}
+	}
+	return nil
 }
 
 // Sending is separate from receiving so the full handshake can drive a clear
@@ -1633,7 +1724,9 @@ hello_is_retry :: proc(wire: []u8) -> bool {
 }
 
 // Prepare CH2 and the transcript prefix atomically after validating HRR.
-// RFC 8446 section 4.4.1 replaces CH1 with message_hash(Hash(CH1)).
+// RFC 8446 section 4.4.1 replaces CH1 with message_hash(Hash(CH1)). A retry
+// that names a group gets a fresh share of it in place of the first
+// key_share (section 4.1.2); a cookie is appended as its own extension.
 @(private)
 client_hello_retry_prepare :: proc(conn: ^Conn, retry: []u8, cookie: []u8) -> Error {
 	if conn == nil do return .Invalid_Retry_Client_Hello
@@ -1650,7 +1743,8 @@ client_hello_retry_prepare :: proc(conn: ^Conn, retry: []u8, cookie: []u8) -> Er
 	if !valid || layout.session_size != conn.legacy_session_id_size || layout.has_cookie {
 		return .Invalid_Retry_Client_Hello
 	}
-	if len(cookie) == 0 || len(cookie) > MAX_RETRY_COOKIE_SIZE {
+	group := hello_retry_group(retry)
+	if len(cookie) > MAX_RETRY_COOKIE_SIZE || len(cookie) == 0 && group == .Unallocated_RESERVED {
 		return .Invalid_Retry_Cookie
 	}
 	if len(retry) > MAX_HELLO_RETRY_REQUEST_SIZE {
@@ -1662,27 +1756,95 @@ client_hello_retry_prepare :: proc(conn: ^Conn, retry: []u8, cookie: []u8) -> Er
 		return .Invalid_Retry_Client_Hello
 	}
 
-	new_size := size + 6 + len(cookie)
-	extensions_size := layout.extensions_size + 6 + len(cookie)
+	// The first ClientHello with the share of the group the retry asks for.
+	reshared: [MAX_CLIENT_HELLO_SIZE]u8
+	base := first
+	if group != .Unallocated_RESERVED {
+		groups := client_retry_group_slice(group)
+		if groups == nil || !init_ephemeral_keys(&conn.ephemeral, groups) {
+			return .Invalid_Retry_Client_Hello
+		}
+		share_storage: [MAX_KEY_SHARE_SIZE]u8
+		share := client_key_share_bytes(&conn.ephemeral, group, share_storage[:])
+		n, replaced := client_hello_key_share_replace(reshared[:], first, layout, group, share)
+		if !replaced {
+			return .Invalid_Retry_Client_Hello
+		}
+		base = reshared[:n]
+		layout, valid = client_hello_layout_decode(base)
+		if !valid {
+			return .Invalid_Retry_Client_Hello
+		}
+	}
+
+	insert := 0 if len(cookie) == 0 else 6 + len(cookie)
+	new_size := len(base) + insert
+	extensions_size := layout.extensions_size + insert
 	if new_size > len(conn.retry_client_hello) || extensions_size > 65535 ||
 	   MAX_MESSAGE_HASH_SIZE + len(retry) > len(conn.retry_transcript) ||
 	   !client_hello_retry_inputs_disjoint(conn, retry, cookie, new_size) {
 		return .Invalid_Retry_Client_Hello
 	}
 	if resumption_extension_offset(first, EXTENSION_PRE_SHARED_KEY) >= 0 {
-		return resumption_retry_prepare(conn, first, retry, cookie, layout)
+		if e := resumption_retry_prepare(conn, first, base, retry, cookie, layout); e != nil {
+			return e
+		}
+		conn.retry_group = group
+		return nil
 	}
-	copy(conn.retry_client_hello[:], first)
-	retry_put_u24(conn.retry_client_hello[:], 1, new_size - 4)
-	retry_put_u16(conn.retry_client_hello[:], layout.extensions_length_offset, u16(extensions_size))
-	retry_put_u16(conn.retry_client_hello[:], size, RETRY_COOKIE_EXTENSION)
-	retry_put_u16(conn.retry_client_hello[:], size + 2, u16(2 + len(cookie)))
-	retry_put_u16(conn.retry_client_hello[:], size + 4, u16(len(cookie)))
-	copy(conn.retry_client_hello[size + 6:], cookie)
+	copy(conn.retry_client_hello[:], base)
+	if insert > 0 {
+		at := len(base)
+		retry_put_u24(conn.retry_client_hello[:], 1, new_size - 4)
+		retry_put_u16(conn.retry_client_hello[:], layout.extensions_length_offset, u16(extensions_size))
+		retry_put_u16(conn.retry_client_hello[:], at, RETRY_COOKIE_EXTENSION)
+		retry_put_u16(conn.retry_client_hello[:], at + 2, u16(2 + len(cookie)))
+		retry_put_u16(conn.retry_client_hello[:], at + 4, u16(len(cookie)))
+		copy(conn.retry_client_hello[at + 6:], cookie)
+	}
 	conn.retry_client_hello_size = new_size
+	conn.retry_group = group
 
 	client_hello_retry_transcript_prepare(conn, first, retry)
 	return nil
+}
+
+// Copies hello to dst with its key_share extension replaced by one entry,
+// share for group, fixing the extension and message lengths. False when
+// hello has no key_share or dst is too small.
+@(private)
+client_hello_key_share_replace :: proc(
+	dst, hello: []u8,
+	layout: Client_Hello_Layout,
+	group: Named_Group,
+	share: []u8,
+) -> (int, bool) {
+	at := layout.extensions_offset
+	for len(hello) - at >= 4 {
+		kind, size := hello_u16(hello, at), int(hello_u16(hello, at + 2))
+		if kind != u16(Extension_Type.Key_Share) {
+			at += 4 + size
+			continue
+		}
+		entry := 4 + len(share)
+		new_size := len(hello) - size + 2 + entry
+		if new_size > len(dst) || layout.extensions_size - size + 2 + entry > 65535 {
+			return 0, false
+		}
+		copy(dst, hello[:at])
+		w := at
+		hello_put_u16(dst, &w, u16(Extension_Type.Key_Share))
+		hello_put_u16(dst, &w, u16(2 + entry))
+		hello_put_u16(dst, &w, u16(entry))
+		hello_put_u16(dst, &w, u16(group))
+		hello_put_u16(dst, &w, u16(len(share)))
+		w += copy(dst[w:], share)
+		w += copy(dst[w:], hello[at + 4 + size:])
+		retry_put_u24(dst, 1, w - 4)
+		retry_put_u16(dst, layout.extensions_length_offset, u16(layout.extensions_size - size + 2 + entry))
+		return w, true
+	}
+	return 0, false
 }
 
 // The suite a decoded retry names, after its legacy session id echo. A retry

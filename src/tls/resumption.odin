@@ -524,7 +524,7 @@ resumption_client_hello_offer :: proc(
 @(private)
 resumption_retry_prepare :: proc(
 	conn: ^Conn,
-	first, retry, cookie: []u8,
+	original, first, retry, cookie: []u8,
 	layout: Client_Hello_Layout,
 ) -> Error {
 	session := conn.offered_session
@@ -555,7 +555,7 @@ resumption_retry_prepare :: proc(
 	if psk_at < 0 || hello_u16(base, psk_at) != EXTENSION_PRE_SHARED_KEY {
 		return .Invalid_Retry_Client_Hello
 	}
-	insert := 6 + len(cookie)
+	insert := 0 if len(cookie) == 0 else 6 + len(cookie)
 	new_size := len(base) + insert
 	tail_n := len(base) - psk_at
 	tail: [8 + 2 + SESSION_TICKET_MAX + 4 + RESUMPTION_BINDERS_TAIL]u8
@@ -565,10 +565,12 @@ resumption_retry_prepare :: proc(
 	copy(conn.retry_client_hello[:len(base)], base)
 	copy(tail[:tail_n], conn.retry_client_hello[psk_at:][:tail_n])
 	at := psk_at
-	retry_put_u16(conn.retry_client_hello[:], at, RETRY_COOKIE_EXTENSION)
-	retry_put_u16(conn.retry_client_hello[:], at + 2, u16(2 + len(cookie)))
-	retry_put_u16(conn.retry_client_hello[:], at + 4, u16(len(cookie)))
-	copy(conn.retry_client_hello[at + 6:], cookie)
+	if insert > 0 {
+		retry_put_u16(conn.retry_client_hello[:], at, RETRY_COOKIE_EXTENSION)
+		retry_put_u16(conn.retry_client_hello[:], at + 2, u16(2 + len(cookie)))
+		retry_put_u16(conn.retry_client_hello[:], at + 4, u16(len(cookie)))
+		copy(conn.retry_client_hello[at + 6:], cookie)
+	}
 	copy(conn.retry_client_hello[psk_at + insert:], tail[:tail_n])
 	retry_put_u24(conn.retry_client_hello[:], 1, new_size - 4)
 	ext := base_layout.extensions_size + insert
@@ -589,7 +591,7 @@ resumption_retry_prepare :: proc(
 	ch2[age_at + 3] = u8(age)
 	// The binder transcript is the handshake transcript: ClientHello1 is
 	// replaced by message_hash (RFC 8446 sections 4.2.11.2 and 4.4.1).
-	client_hello_retry_transcript_prepare(conn, first, retry)
+	client_hello_retry_transcript_prepare(conn, original, retry)
 	prefix := conn.retry_transcript[:conn.retry_transcript_size]
 	if !resumption_write_binder(ch2, session.psk, [][]u8{prefix}) {
 		conn.retry_transcript_size = 0

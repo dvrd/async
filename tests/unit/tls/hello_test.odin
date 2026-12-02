@@ -1,5 +1,6 @@
 package tls
 
+import "core:bytes"
 import "core:crypto/x509"
 import "core:mem"
 import "core:net"
@@ -351,4 +352,59 @@ client_server_name_accepts_an_underscore :: proc(t: ^testing.T) {
 	for name in ([]string{"", "a b", "a..b", "-a.b", "[::1]", "a:b"}) {
 		testing.expectf(t, !server_name_valid(name), "%q", name)
 	}
+}
+
+// The Compatible hello of every dial offers what Go's client offers for
+// the server's certificate and key exchange (RFC 8446 sections 4.2.3 and
+// 4.2.7): ECDSA P-256 and P-384, RSA-PSS-RSAE and PKCS#1 v1.5 with SHA-256,
+// SHA-384 and SHA-512, Ed25519, and the groups X25519, P-256 and P-384, still
+// with one X25519 share. A server with a P-384 or PSS-SHA384 key, or one that
+// takes only P-384, could not answer the narrower lists. The legacy session
+// id is the one given (middlebox compatibility mode, appendix D.4).
+@(test)
+compatible_hello_offers_the_wider_lists :: proc(t: ^testing.T) {
+	hello := Client_Hello {
+		server_name = "fixture.example",
+	}
+	session_id: [32]u8
+	for &b, i in session_id {b = u8(0xa0 + i)}
+	for tls12 in ([]bool{true, false}) {
+		storage: [1024]u8
+		size, error := compatible_client_hello_encode(storage[:], hello, tls12, session_id[:])
+		testing.expect_value(t, error, nil)
+		wire := storage[:size]
+		testing.expect_value(t, 4 + handshake_body_size(wire), size)
+		layout, valid := client_hello_layout_decode(wire)
+		testing.expect(t, valid)
+		testing.expect_value(t, layout.session_size, 32)
+		testing.expect(t, bytes.equal(wire[39:71], session_id[:]))
+
+		list :: proc(wire: []u8, kind: u16) -> []u8 {
+			at := resumption_extension_offset(wire, kind)
+			if at < 0 {return nil}
+			return wire[at + 6:][:int(hello_u16(wire, at + 4))]
+		}
+		for kind in ([]u16{u16(Extension_Type.Signature_Algorithms), u16(Extension_Type.Signature_Algorithms_Cert)}) {
+			schemes := list(wire, kind)
+			testing.expect_value(t, len(schemes), 2 * len(COMPATIBLE_HELLO_SIGNATURE_SCHEMES))
+			for scheme in ([]Signature_Scheme{.Ecdsa_Secp384r1_Sha384, .Rsa_Pss_Rsae_Sha384, .Rsa_Pss_Rsae_Sha512, .Rsa_Pkcs1_Sha384, .Rsa_Pkcs1_Sha512, .Ecdsa_Secp256r1_Sha256, .Rsa_Pss_Rsae_Sha256, .Rsa_Pkcs1_Sha256, .Ed25519}) {
+				found := false
+				for i := 0; i + 1 < len(schemes); i += 2 {
+					found ||= Signature_Scheme(hello_u16(schemes, i)) == scheme
+				}
+				testing.expectf(t, found, "%v in extension %d", scheme, kind)
+			}
+		}
+		groups := list(wire, u16(Extension_Type.Supported_Groups))
+		testing.expect(t, bytes.equal(groups, []u8{0, 29, 0, 23, 0, 24}))
+		shares := list(wire, u16(Extension_Type.Key_Share))
+		testing.expect_value(t, len(shares), 4 + 32)
+		testing.expect_value(t, hello_u16(shares, 0), u16(Named_Group.X25519))
+	}
+	// The QUIC profile verifies the same schemes.
+	storage: [1024]u8
+	size, error := engine_client_hello_encode(storage[:], hello)
+	testing.expect_value(t, error, nil)
+	at := resumption_extension_offset(storage[:size], u16(Extension_Type.Signature_Algorithms))
+	testing.expect_value(t, int(hello_u16(storage[:], at + 4)), 2 * len(COMPATIBLE_SIGNATURE_SCHEMES))
 }

@@ -342,6 +342,8 @@ Matrix_Case :: struct {
 	ecdsa:       bool,
 	// Leave the client's offer unrestricted: the server's order decides.
 	unrestricted: bool,
+	// The server keeps its default offer (Compatible) instead of Upstream.
+	compatible_server: bool,
 }
 
 matrix_server_store :: proc(t: ^testing.T, ecdsa: bool) -> ^Certificate {
@@ -386,7 +388,9 @@ matrix_connection :: proc(t: ^testing.T, entry: Matrix_Case, loc := #caller_loca
 
 	server_config := Server_Async_Config{certificates = {store}, current_time = time.now()}
 	server_config.handshake = SERVER_HANDSHAKE_DEFAULT_CONFIG
-	server_config.handshake.offer = .Upstream
+	if !entry.compatible_server {
+		server_config.handshake.offer = .Upstream
+	}
 	transport := net.Async_Connection{data = &loop.stream, submit = tcp_test_submit, cancel = tcp_test_cancel}
 	executor := net.Async_Executor{data = &loop.stream, schedule = tcp_test_schedule}
 	testing.expect_value(t, engine_server_async_server(server, transport, executor, server_config, {tcp_test_allocate, &audit}), Server_Async_Init_Error.None, loc)
@@ -491,6 +495,17 @@ engine_matrix_every_suite_over_every_group :: proc(t: ^testing.T) {
 	for suite in CIPHER_SUITES {
 		for group in SUPPORTED_GROUPS {
 			matrix_connection(t, {suite = suite, group = group})
+		}
+	}
+}
+
+// The TCP server's default offer takes each of the three TLS 1.3 suites
+// (RFC 8446 section 9.1), over the groups it shares with the client.
+@(test)
+engine_matrix_default_server_takes_every_suite :: proc(t: ^testing.T) {
+	for suite in CIPHER_SUITES {
+		for group in ([]Named_Group{.X25519, .Secp256r1}) {
+			matrix_connection(t, {suite = suite, group = group, compatible_server = true})
 		}
 	}
 }

@@ -2,6 +2,8 @@ package tls
 
 import "core:bytes"
 import "core:crypto"
+import "core:crypto/ecdh"
+import "core:crypto/ecdsa"
 import "core:crypto/x509"
 import "core:encoding/hex"
 import "core:mem"
@@ -489,7 +491,8 @@ tls12_auth_point_and_signature_syntax :: proc(t: ^testing.T) {
 			message[4] = 1
 			want = .Unsupported_Curve
 		case 3:
-			message[5], message[6] = 0, 24
+			// secp521r1; P-384 is supported since the hello lists it.
+			message[5], message[6] = 0, 25
 			want = .Unsupported_Curve
 		case 4:
 			message[73], message[74] = 8, 7
@@ -1242,4 +1245,90 @@ tls12_renegotiation_after_the_handshake_is_refused :: proc(t: ^testing.T) {
 	plain := []u8{20, 3, 3, 0, 1, 1}
 	_, err = renegotiation_test_read(t, plain)
 	testing.expect(t, err != nil)
+}
+
+// The dual hello lists P-384 and the SHA-384/512 schemes, so a TLS 1.2
+// server may take them: an ECDHE share over P-384, an ECDSA P-384 key (which
+// in TLS 1.2 may sign with SHA-256, RFC 5246 section 7.4.1.4.1, as Go's
+// server does), and RSA signatures with SHA-384 or SHA-512. Each verifies.
+@(test)
+tls12_server_key_exchange_takes_p384_and_sha384 :: proc(t: ^testing.T) {
+	keys := new(Scheme_Test_Keys)
+	defer free(keys)
+	scheme_test_keys_init(keys)
+	client, server: [32]u8
+	for i in 0 ..< 32 {client[i], server[i] = u8(i), u8(0x80 + i)}
+
+	cases := [?]struct {
+		cipher: u16,
+		group:  Named_Group,
+		p384:   bool, // an ECDSA key: P-384 rather than P-256
+		scheme: Signature_Scheme,
+	} {
+		{TLS12_ECDHE_ECDSA_AES128_GCM_SHA256, .Secp384r1, true, .Ecdsa_Secp384r1_Sha384},
+		{TLS12_ECDHE_ECDSA_AES128_GCM_SHA256, .X25519, true, .Ecdsa_Secp256r1_Sha256},
+		{TLS12_ECDHE_ECDSA_AES128_GCM_SHA256, .Secp384r1, false, .Ecdsa_Secp384r1_Sha384},
+		{TLS12_ECDHE_RSA_AES128_GCM_SHA256, .Secp384r1, false, .Rsa_Pkcs1_Sha384},
+		{TLS12_ECDHE_RSA_AES128_GCM_SHA256, .Secp256r1, false, .Rsa_Pkcs1_Sha512},
+		{TLS12_ECDHE_RSA_AES128_GCM_SHA256, .X25519, false, .Rsa_Pss_Rsae_Sha384},
+	}
+	for c in cases {
+		curve := ecdh.Curve.X25519
+		#partial switch c.group {
+		case .Secp256r1: curve = .SECP256R1
+		case .Secp384r1: curve = .SECP384R1
+		}
+		share_key: ecdh.Private_Key
+		testing.expect(t, ecdh.private_key_generate(&share_key, curve))
+		point: [97]u8
+		point_size := ecdh.PUBLIC_KEY_SIZES[curve]
+		ecdh.private_key_public_bytes(&share_key, point[:point_size])
+		ecdh.private_key_clear(&share_key)
+
+		parameters: [dynamic]u8
+		append(&parameters, 3, u8(u16(c.group) >> 8), u8(c.group), u8(point_size))
+		append(&parameters, ..point[:point_size])
+		signed: [dynamic]u8
+		append(&signed, ..client[:])
+		append(&signed, ..server[:])
+		append(&signed, ..parameters[:])
+
+		certs := new(Server_Certificates)
+		verify: [dynamic]u8
+		signature: []u8
+		owned: []u8
+		if c.cipher == TLS12_ECDHE_ECDSA_AES128_GCM_SHA256 {
+			// The key's curve and the scheme's hash, independently.
+			certs.count = 1
+			leaf := &certs.chain[0]
+			key := &keys.p384 if c.p384 else &keys.p256
+			leaf.public_key_algorithm = .ECDSA_P384 if c.p384 else .ECDSA_P256
+			leaf.ec_point = keys.p384_point[:] if c.p384 else keys.p256_point[:]
+			ok: bool
+			owned, ok = ecdsa.sign_asn1(key, SIGNATURE_SCHEME_HASH[c.scheme], signed[:], context.allocator)
+			testing.expect(t, ok)
+			signature = owned
+		} else {
+			scheme_test_sign(keys, c.scheme, signed[:], certs, &verify)
+			signature = verify[8:]
+		}
+
+		ske: [dynamic]u8
+		body := len(parameters) + 4 + len(signature)
+		append(&ske, 12, u8(body >> 16), u8(body >> 8), u8(body))
+		append(&ske, ..parameters[:])
+		append(&ske, u8(u16(c.scheme) >> 8), u8(c.scheme), u8(len(signature) >> 8), u8(len(signature)))
+		append(&ske, ..signature)
+		view, e := tls12_verify_server_key_exchange(certs, ske[:], client, server, c.cipher, COMPATIBLE_GROUPS_LISTED, TLS12_SIGNATURE_SCHEMES)
+		testing.expectf(t, e == nil, "%v over %v (P-384 key %v): %v", c.scheme, c.group, c.p384, e)
+		testing.expect_value(t, view.group, c.group)
+		testing.expect_value(t, view.scheme, c.scheme)
+
+		delete(owned)
+		delete(ske)
+		delete(verify)
+		free(certs)
+		delete(signed)
+		delete(parameters)
+	}
 }

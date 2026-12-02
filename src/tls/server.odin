@@ -305,8 +305,9 @@ Server_Handshake_Config :: struct {
 	max_extensions:         int,
 	client_auth:            ^Client_Auth_Config,
 	tickets:                ^Server_Ticket_Config,
-	// Suites and groups the engine may select. The zero value keeps
-	// TLS_AES_128_GCM_SHA256 over X25519 or P-256.
+	// Suites and groups the engine may select. The zero value takes any of
+	// the three TLS 1.3 suites over X25519 or P-256 (TLS_AES_128_GCM_SHA256
+	// alone for a QUIC ClientHello).
 	offer:                  Server_Offer,
 }
 
@@ -1324,6 +1325,13 @@ server_negotiate_cipher :: proc(
 	bool,
 ) {
 	suites := server_offer_cipher_suites(offer)
+	// RFC 8446 section 9.1: AES-256-GCM and ChaCha20-Poly1305 SHOULD be
+	// implemented. Over TCP the Compatible offer takes any of the three; a
+	// QUIC ClientHello, which always carries quic_transport_parameters (RFC
+	// 9001 section 8.2), keeps AES-128-GCM, the suite of the packet keys.
+	if offer == .Compatible && !hello.has_quic_transport_parameters {
+		suites = CIPHER_SUITES
+	}
 	for at := 0; at + 1 < len(hello.cipher_suites); at += 2 {
 		suite := Cipher_Suite(hello_u16(hello.cipher_suites, at))
 		if !cipher_suite_offered(suites, suite) {

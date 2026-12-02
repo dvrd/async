@@ -120,12 +120,12 @@ Conn :: struct {
 	// header) participates in transcript authentication.
 	client_hello:                 [MAX_CLIENT_HELLO_SIZE]u8,
 	client_hello_size:            int,
-	// The ClientHello's legacy session id: random for the Upstream offer
-	// (middlebox compatibility), empty for the Compatible offer. The server
-	// must echo it.
+	// The ClientHello's legacy session id, random for every offer over TCP
+	// (RFC 8446 appendix D.4, middlebox compatibility). The server must
+	// echo it.
 	legacy_session_id:            [LEGACY_SESSION_ID_SIZE]u8,
 	legacy_session_id_size:       int,
-	// The Upstream offer's compatibility ChangeCipherSpec records.
+	// The compatibility ChangeCipherSpec records of that mode.
 	ccs_sent:                     bool,
 	ccs_received:                 int,
 	// The fatal alert of a failed handshake, until the driver writes it.
@@ -166,6 +166,10 @@ Conn :: struct {
 	retry_transcript_size:        int,
 	// Size of the message_hash prefix; the HelloRetryRequest follows it.
 	retry_message_hash_size:      int,
+	// The group a HelloRetryRequest asked a share for, which the ServerHello
+	// must then select (RFC 8446 section 4.1.4); Unallocated_RESERVED when
+	// the retry kept the first share.
+	retry_group:                  Named_Group,
 	retry_client_hello:           [MAX_RETRY_CLIENT_HELLO_SIZE]u8,
 	retry_client_hello_size:      int,
 	// The shared system roots (system_roots_cache), borrowed only when the
