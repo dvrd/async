@@ -12,8 +12,10 @@ package main
 import j "core:encoding/json"
 import "core:encoding/xml"
 import "core:fmt"
+import "core:net"
 import "core:os"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:time"
 
@@ -84,6 +86,14 @@ print(json.dumps(out))
 // first connection that fails to open; through Colima's user-mode network
 // such an open is occasionally lost before it reaches the server.
 AUTOBAHN_RETRIES :: 2
+
+// The Autobahn runs after one whose wstest died of a fault (SIGSEGV, SIGBUS,
+// SIGILL) while the server still answered. The image is linux/amd64 only:
+// on an arm64 host wstest is PyPy, a JIT, running under user-mode amd64
+// emulation (Colima's binfmt qemu-x86_64), and such a run now and then
+// dies of SIGSEGV with no case results. Natively (CI's amd64 runners) no
+// retry is made.
+AUTOBAHN_TOOL_CRASH_RETRIES :: 1
 
 Conform_Case :: struct {
 	id, outcome, detail: string,
@@ -560,17 +570,49 @@ conform_autobahn_run :: proc(
 		port,
 		selection,
 	)
-	feed := interop_feed(work, fmt.tprintf("%s-spec", label), spec)
-	command := make([dynamic]string)
-	append(&command, docker, "run", "-i", "--rm", "--platform", "linux/amd64")
-	append(&command, ..network)
-	append(&command, image, "sh", "-c", AUTOBAHN_SCRIPT)
-	run_child := child_start(command[:], work, label, feed)
-	output, code := child_drain(run_child, 1800 * time.Second)
-	os.close(feed)
-	if code != 0 {
+	output: string
+	for crash in 0 ..= AUTOBAHN_TOOL_CRASH_RETRIES {
+		run_label := label if crash == 0 else fmt.tprintf("%s-after-crash%d", label, crash)
+		feed := interop_feed(work, fmt.tprintf("%s-spec", run_label), spec)
+		command := make([dynamic]string, context.temp_allocator)
+		append(&command, docker, "run", "-i", "--rm", "--platform", "linux/amd64")
+		append(&command, ..network)
+		append(&command, image, "sh", "-c", AUTOBAHN_SCRIPT)
+		run_child := child_start(command[:], work, run_label, feed)
+		code: int
+		output, code = child_drain(run_child, 1800 * time.Second)
+		os.close(feed)
+		if code == 0 {
+			break
+		}
+		log, _ := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", run_label)), context.temp_allocator)
+		signal := conform_tool_crash_signal(code)
+		answering := conform_server_answers(port)
+		if signal != "" {
+			// The tool died of a fault in its own process. Our server runs
+			// natively, outside the container, and cannot fault wstest's
+			// interpreter; whether it still answers says whether it took
+			// part in the failure.
+			fmt.printfln(
+				"Autobahn's wstest crashed (%s, exit %d) under linux/amd64 %s; the websocket server %s",
+				signal,
+				code,
+				"emulation" when ODIN_ARCH != .amd64 else "(native)",
+				"still answers" if answering else "no longer answers",
+			)
+		}
+		if signal != "" && ODIN_ARCH != .amd64 && answering && crash < AUTOBAHN_TOOL_CRASH_RETRIES {
+			// An emulated interpreter's crash says nothing about the server:
+			// the run's results died with it, so the same cases run again
+			// once, against the same server.
+			fmt.printfln("Running the same Autobahn cases again after the tool's crash")
+			delete(output)
+			continue
+		}
 		conform_server_stop(work, server)
-		log, _ := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", label)), context.temp_allocator)
+		if signal != "" {
+			require(false, fmt.tprintf("Autobahn's wstest crashed (%s, exit %d): %s", signal, code, string(log)))
+		}
 		require(false, fmt.tprintf("Autobahn exited %d: %s", code, string(log)))
 	}
 	result := value_json(strings.trim_space(output))
@@ -582,6 +624,35 @@ conform_autobahn_run :: proc(
 		append(&selected, text(id))
 	}
 	return selected[:], object
+}
+
+// The fault that killed the Autobahn container's process, from the exit
+// status that sh or docker reports for it (128 + the signal), or "".
+conform_tool_crash_signal :: proc(code: int) -> string {
+	switch code {
+	case 128 + 4:
+		return "SIGILL"
+	case 128 + 7:
+		return "SIGBUS"
+	case 128 + 11:
+		return "SIGSEGV"
+	}
+	return ""
+}
+
+// Whether the conformance server on the host's loopback accepts a
+// connection: a server that crashed or hung its listener does not.
+conform_server_answers :: proc(port: string) -> bool {
+	number, valid := strconv.parse_int(port)
+	if !valid {
+		return false
+	}
+	socket, error := net.dial_tcp_until({net.IP4_Loopback, number}, time.time_add(time.now(), 2 * time.Second))
+	if error != nil {
+		return false
+	}
+	net.close(socket)
+	return true
 }
 
 // Why wstest stopped short: the line it printed when a case's connection
