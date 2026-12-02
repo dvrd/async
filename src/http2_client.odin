@@ -151,7 +151,8 @@ H2_Client :: struct {
 	_goaway_last:  u32,
 	// The last GOAWAY's debug data, cut to http2.GOAWAY_DEBUG_BYTES.
 	_goaway_debug: [http2.GOAWAY_DEBUG_BYTES]u8,
-	// h2_client_shutdown was called; the pass has acted on it.
+	// h2_client_shutdown was called; a pass has asked the engine for the
+	// GOAWAY (h2_client_exchanges asks again while it is refused).
 	_closing:      bool,
 	_close_seen:   bool,
 	// stream_drive ran in this resume.
@@ -1887,10 +1888,20 @@ h2_client_exchanges :: proc(c: ^H2_Client) -> bool {
 	d := &c._driver
 	progress := false
 
-	if c._closing && !c._close_seen {
-		c._close_seen = true
+	if (c._closing || c._goaway) && !d.shutdown {
+		// The engine refuses the GOAWAY while the server's SETTINGS are
+		// still being applied or its control pool is full
+		// (Limit_Exceeded), and h2_driver_finished waits for d.shutdown:
+		// asked once, a refused shutdown would leave the connection open
+		// with no deadline until the server closes it. It is asked again
+		// on every pass until it took, as the server's h2_driver_deadlines
+		// does. Only the first pass and the one that succeeds are progress:
+		// the passes in between are driven by the engine's own work.
 		h2_driver_shutdown(d)
-		progress = true
+		if d.shutdown || !c._close_seen {
+			progress = true
+		}
+		c._close_seen = true
 	}
 	drained := c._closing && c._drain != {} && deadline_expired(d.runtime, c._drain)
 	if drained {

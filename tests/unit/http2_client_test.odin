@@ -1,5 +1,6 @@
 package async
 
+import "base:runtime"
 import "core:mem"
 import "core:testing"
 import "core:time"
@@ -304,5 +305,53 @@ h2_client_head_takes_a_head_response_past_the_body_limit :: proc(t: ^testing.T) 
 			testing.expect_value(t, x._error, .Capacity)
 			testing.expect_value(t, x._failure.http, http.HTTP_Error.Body_Oversized)
 		}
+	}
+}
+
+// h2_driver_shutdown leaves d.shutdown false when the engine refuses the
+// GOAWAY (Limit_Exceeded while the server's SETTINGS are still being applied
+// or the control pool is full, or an engine not ready yet), and
+// h2_driver_finished waits for d.shutdown. The client asked once: a refused
+// shutdown left the connection open with no deadline until the server closed
+// it. The pass after a refusal asks again, for h2_client_shutdown and for the
+// server's GOAWAY alike; only the first ask and the one that took are
+// progress.
+@(test)
+h2_client_asks_for_a_refused_shutdown_again :: proc(t: ^testing.T) {
+	for by_goaway in ([]bool{false, true}) {
+		heap := runtime.heap_allocator()
+		options := http2.Engine_Options {
+			max_stream_capacity = 2,
+			control_frame_bytes = 256,
+			header_sections     = 4,
+			enable_push         = false,
+			promise_policy      = .Decline,
+		}
+		config := http2.Config {
+			role                    = .Client,
+			limits                  = H2_CLIENT_DEFAULT_LIMITS,
+			initial_stream_capacity = 2,
+		}
+		c := new(H2_Client)
+		defer free(c)
+		c._self = c
+		d := &c._driver
+		assert(http2.connection_init(&d.engine, config, options, heap) == nil)
+		defer assert(http2.connection_destroy(&d.engine) == nil)
+		if by_goaway {
+			c._goaway = true
+		} else {
+			c._closing = true
+		}
+		// The engine refuses: the first ask is progress, the next is not.
+		testing.expect(t, h2_client_exchanges(c), "the first ask is progress")
+		testing.expect(t, !d.shutdown, "refused")
+		testing.expect(t, !h2_client_exchanges(c), "a refused ask again is no progress")
+		testing.expect(t, !d.shutdown, "still refused")
+		// The engine takes it: the pass asks again and the shutdown begins.
+		d.engine_ready = true
+		testing.expectf(t, h2_client_exchanges(c), "goaway %v: the ask that took is progress", by_goaway)
+		testing.expectf(t, d.shutdown, "goaway %v: the shutdown was not asked for again", by_goaway)
+		testing.expect(t, !h2_client_exchanges(c), "nothing more to do")
 	}
 }
