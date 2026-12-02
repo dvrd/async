@@ -132,7 +132,7 @@ Quic_Hello_Retry :: struct {
 quic_hello_retry :: proc(first, message: []u8) -> (retry: bool, curve: ecdh.Curve, err: Error) {
 	r0, group, failure := engine_quic_hello_retry(first, message)
 	if failure != nil || group == .Unallocated_RESERVED {
-		return r0, .Invalid, socket_server_hello_error(failure)
+		return r0, .Invalid, quic_server_hello_error(failure)
 	}
 	return r0, server_flight_curve(group), nil
 }
@@ -151,7 +151,7 @@ quic_client_hello_retry :: proc(
 	now: time.Time = {},
 ) -> (hello_size, transcript_size: int, err: Error) {
 	r0, r1, failure := engine_quic_client_hello_retry(dst, transcript, first, retry, share, session, now)
-	return r0, r1, socket_server_hello_error(failure)
+	return r0, r1, quic_server_hello_error(failure)
 }
 
 // quic_session_remember stores a NewSessionTicket for a later resumption.
@@ -190,7 +190,7 @@ finished_verify :: proc(message: []u8, traffic_secret: [32]u8, transcript_hash: 
 @(require_results)
 server_hello_decode :: proc(wire: []u8, allow_psk: bool = false, retry_transcript: []u8 = nil) -> (Server_Hello, Error) {
 	r0, failure := quic_server_hello_decode(wire, allow_psk, retry_transcript)
-	return r0, socket_server_hello_decode_error(failure)
+	return r0, quic_server_hello_error(failure)
 }
 
 // client_hello_encode writes a ClientHello into `dst`.
@@ -289,6 +289,24 @@ quic_crypto_error :: proc(failure: Error) -> u64 {
 	return 0x100 + u64(error_to_alert(mapped))
 }
 
+// The alert a QUIC client answers a refused ServerHello or HelloRetryRequest
+// with, which RFC 9001 section 4.8 puts in the CRYPTO_ERROR the peer sees.
+// RFC 8446 section 4.1.4 names illegal_parameter for a retry that would
+// change nothing and unexpected_message for a second retry; section 4.2.8
+// illegal_parameter for a key_share of a group not offered, one the hello
+// already shared, or one other than the retry asked for. The Socket keeps
+// upstream's table (socket_server_hello_error) for everything else.
+@(private, require_results)
+quic_server_hello_error :: proc(failure: Error) -> Error {
+	switch failure {
+	case .Missing_Retry_Cookie, .Invalid_Retry_Group, .Unoffered_Group, .Key_Share_Size_Mismatch:
+		return Protocol_Error.Illegal_Parameter
+	case .Hello_Retry_Unsupported, .Repeated_Hello_Retry:
+		return Protocol_Error.Unexpected_Message
+	}
+	return socket_server_hello_error(failure)
+}
+
 @(private, require_results)
 quic_secret_error :: proc(failure: Error) -> Error {
 	#partial switch _ in failure {
@@ -310,9 +328,12 @@ quic_secret_error :: proc(failure: Error) -> Error {
 		return Protocol_Error.Missing_Extension
 	case .Parameters_Oversized:
 		return General_Error.Limit_Exceeded
-	case .Unsupported_By_QUIC, .Hello_Retry_Unsupported, .Unsolicited_Extension:
-		// QUIC takes neither a second HelloRetryRequest nor an extension it did not
-		// offer.
+	case .Missing_Retry_Cookie, .Invalid_Retry_Group, .Unoffered_Group, .Key_Share_Size_Mismatch,
+	     .Hello_Retry_Unsupported, .Repeated_Hello_Retry:
+		// RFC 8446 sections 4.1.4 and 4.2.8 (quic_server_hello_error).
+		return quic_server_hello_error(failure)
+	case .Unsupported_By_QUIC, .Unsolicited_Extension:
+		// QUIC takes no extension it did not offer, and this flight shape only.
 		return Protocol_Error.Handshake_Failure
 	case .Malformed_Message, .Truncated, .Length_Mismatch, .Message_Oversized:
 		return Protocol_Error.Decode_Error
