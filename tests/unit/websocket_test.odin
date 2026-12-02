@@ -616,6 +616,44 @@ ws_session_client_refuses_a_masked_frame :: proc(t: ^testing.T) {
 	testing.expect(t, !m.close.clean)
 }
 
+// on_close may destroy the session: the step returns .Done and touches it no
+// more. The run loop used to go on with the zeroed session, find it not
+// closed, and call its nil arm_wake.
+@(test)
+ws_session_destroy_in_on_close :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	events := ws_memory_events(&m)
+	events.on_close = proc(s: ^WS_Session, close: ^WS_Close, user: rawptr) {
+		m := cast(^WS_Memory)user
+		m.close = close^
+		m.closes += 1
+		ws_session_destroy(s)
+	}
+	ws_memory_session(t, &s, &r, &m, .Server, {events = events})
+
+	ws_memory_send(&m, true, .Close, []u8{0x03, 0xe8})
+	m.inbound_end = true
+	result: Resume_Result
+	for _ in 0 ..< 8 {
+		result = ws_session_resume(&s)
+		if result == .Done {
+			break
+		}
+	}
+	testing.expect_value(t, result, Resume_Result.Done)
+	testing.expect_value(t, m.closes, 1)
+	testing.expect(t, m.close.clean)
+	testing.expect(t, s._self == nil, "the session was destroyed in on_close")
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
+	// A second destroy is harmless.
+	ws_session_destroy(&s)
+}
+
 // Pull mode: a message waits for ws_session_message_next and holds reading back.
 @(test)
 ws_session_pull_mode :: proc(t: ^testing.T) {

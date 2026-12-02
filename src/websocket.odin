@@ -148,7 +148,9 @@ WS_Events :: struct {
 	// returned .Capacity.
 	on_writable: proc(s: ^WS_Session, user: rawptr),
 	// Once, when the session ended; ws_session_resume then returns .Done. close
-	// is valid during the call.
+	// is valid during the call. The callback may destroy the session
+	// (ws_session_destroy): the step touches it no more, so free its memory
+	// once the step returned.
 	on_close:    proc(s: ^WS_Session, close: ^WS_Close, user: rawptr),
 	user:        rawptr,
 }
@@ -477,11 +479,14 @@ ws_session_resume :: proc(s: ^WS_Session) -> Resume_Result {
 // tunnel step runs.
 @(private)
 ws_session_run :: proc(s: ^WS_Session) -> Resume_Result {
-	if s._closed {
+	if !ws_session_valid(s) || s._closed {
 		return .Done
 	}
 	s._stepping = true
-	defer s._stepping = false
+	// on_close, which ws_advance runs, may destroy the session.
+	defer if ws_session_valid(s) {
+		s._stepping = false
+	}
 
 	if s._transport == .Stream {
 		if error := stream_drive(ws_stream(s)); error != nil {
@@ -493,7 +498,7 @@ ws_session_run :: proc(s: ^WS_Session) -> Resume_Result {
 	for round in 0 ..< WS_STEP_LIMIT {
 		s._want_read, s._want_write = false, false
 		progress := ws_advance(s)
-		if s._closed {
+		if !ws_session_valid(s) || s._closed {
 			return .Done
 		}
 		if !progress {
@@ -798,7 +803,8 @@ ws_session_stats :: proc(s: ^WS_Session) -> WS_Stats {
 // the HTTP/2 connection or the exchange of a client tunnel, which stay their
 // owners'. A session attached to a server's HTTP/2 tunnel is destroyed only
 // after on_close, or once its request closed: before that the connection
-// still steps it.
+// still steps it. From on_close itself the call is allowed: the step that
+// ran the callback returns .Done and touches the session no more.
 ws_session_destroy :: proc(s: ^WS_Session) {
 	if s == nil || s._self != s {
 		return
@@ -2071,18 +2077,18 @@ ws_h3_client_resume :: proc(s: ^WS_Session) -> Resume_Result {
 	if t._self != t {
 		// The tunnel closed: the session sees it in its own calls and ends.
 		for _ in 0 ..< 4 {
-			if s._closed {
+			if !ws_session_valid(s) || s._closed {
 				break
 			}
 			_ = ws_session_run(s)
 		}
-		return .Done if s._closed else .Yield
+		return .Done if !ws_session_valid(s) || s._closed else .Yield
 	}
 	result := h3_tunnel_resume(t)
 	if result != .Done {
 		return result
 	}
-	if !s._closed {
+	if ws_session_valid(s) && !s._closed {
 		return .Yield
 	}
 
