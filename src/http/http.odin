@@ -800,6 +800,15 @@ url_hostname_valid :: proc(host: string) -> bool {
 	return true
 }
 
+// url_target_valid reports whether target, the path and query of a URL a
+// client of this library sends, is a valid request-target by RFC 3986: no
+// '\\', no '#', no control or non-ASCII octet, and every '%' followed by two
+// hex digits. It is stricter than request_target_valid, the rule the three
+// servers apply to what they receive, which lets a bare '%' and a '\\' in the
+// query through because browsers send them (RFC 9110 section 2.2: be
+// conservative in what is sent, liberal in what is accepted). A consumer that
+// forwards a received target verbatim through the client percent-encodes
+// those octets first.
 url_target_valid :: proc(target: string) -> bool {
 	for i := 0; i < len(target); i += 1 {
 		c := target[i]
