@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### An HTTP/2 reset after END_STREAM keeps the complete response whatever its code
+
+The HTTP/2 engine kept a stream's unread octets after a peer RST_STREAM that followed its END_STREAM only when the code was NO_ERROR (RFC 9113 section 8.1); any other code dropped them, and the HTTP/2 client then failed the exchange `.Peer_Reset`, although `h2_exchange_head` had already delivered the head and the response had arrived whole. A server (or proxy) that cancels the upload once it answered sends RST_STREAM(CANCEL) after a complete 413, and the client lost the body it had not read yet. A reset after END_STREAM now keeps the message for any code, in the engine (`http2.Reset_Event` follows once it is read) and in the client, which ends the exchange as complete (`.EOF`) with the body readable and the code kept in `h2_exchange_peer_code`, as Go's transport does. A reset before END_STREAM still cuts the message short. **Hosts check:** a caller that treated `.Peer_Reset` after a complete head as a failure now gets the response; `client_exchange_peer_code` says a reset followed.
+
 ### Two DNS families over TCP read their answers one at a time
 
 A `Both_A_First` or `Both_AAAA_First` query whose UDP answers were both truncated (TC, or larger than `rx`: common for a name with large RRsets, since the resolver sends no EDNS) asked both families again over TCP, and both read their answers into the query's one `rx`. When either answer arrived in more than one segment (an answer over one segment, or a server that writes the 2-byte length on its own), one family's bytes overwrote the other's, and the families ended `Malformed` on every server although each answered correctly. A family's TCP answer now waits in its socket while part of the other family's is in `rx`, as a UDP answer already did. **Hosts check:** nothing.

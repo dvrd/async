@@ -29,9 +29,11 @@ Shutdown_Stats :: struct {
 
 Lifecycle_Reset :: struct {
 	accepted, remote, wire_queued, event_queued, barrier_queued: bool,
-	// after_end: the peer reset with NO_ERROR after its END_STREAM, so what
-	// it sent is a complete message the stream keeps until read (RFC 9113
-	// section 8.1).
+	// after_end: the peer reset after its END_STREAM, so what it sent is a
+	// complete message the stream keeps until read. RFC 9113 section 8.1
+	// names NO_ERROR for that reset, but a CANCEL after END_STREAM cannot
+	// take back a message that arrived whole either, so the code does not
+	// matter (Go's transport keeps the body for any code).
 	after_end:                                                   bool,
 	code:                                                        Error_Code,
 	wire_watermark:                                              u64,
@@ -284,7 +286,7 @@ lifecycle_reset_accept :: proc(
 		wire_queued    = remote,
 		barrier_queued = remote,
 		code           = code,
-		after_end      = remote && code == .No_Error && info.state == .Half_Closed_Remote,
+		after_end      = remote && info.state == .Half_Closed_Remote,
 	}
 	if !remote {
 		s._lifecycle.reset_wire_pending = true

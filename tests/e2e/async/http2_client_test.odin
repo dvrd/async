@@ -1908,6 +1908,10 @@ H2C_Script_Mode :: enum {
 	// Stream 1: a head and DATA "ok" without END_STREAM, then
 	// RST_STREAM(NO_ERROR): the response never ended.
 	Reset_Before_End,
+	// Stream 1: a head, DATA "ok" with END_STREAM, then RST_STREAM(CANCEL)
+	// while the client still uploads: a complete response, then a reset
+	// with a code other than NO_ERROR. Later streams: a head with END_STREAM.
+	Answer_Then_Cancel,
 	// H2C_Script.interims 1xx heads, alternately 100 and 103, then a head
 	// with END_STREAM.
 	Informational,
@@ -2047,8 +2051,9 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 	case .Stop_Reading, .Reset_Mid_Upload:
 		wide := [6]u8{0, 4, 0x7f, 0xff, 0xff, 0xff}
 		h2c_script_send(conn, 4, 0, 0, wide[:])
-	case .Answer_Then_Reset, .Answer, .Reset_Before_End, .Informational, .Refuse, .Ping_Flood, .Trailers_Then_Reset,
-	     .Extra_After_End, .Continue_Then_Close, .No_Settings_Ack, .Status, .Head_With_Data, .Answer_At_End:
+	case .Answer_Then_Reset, .Answer, .Reset_Before_End, .Answer_Then_Cancel, .Informational, .Refuse, .Ping_Flood,
+	     .Trailers_Then_Reset, .Extra_After_End, .Continue_Then_Close, .No_Settings_Ack, .Status, .Head_With_Data,
+	     .Answer_At_End:
 		h2c_script_send(conn, 4, 0, 0, nil)
 	}
 	defer delete(p.held)
@@ -2194,13 +2199,25 @@ h2c_script_answer :: proc(p: ^H2C_Script, conn: net.TCP_Socket, stream: u32) {
 	case .Answer:
 		h2c_script_status(conn, stream, 200, false)
 		h2c_script_send(conn, 0, 1, stream, ok)
-	case .Answer_Then_Reset, .Reset_Before_End:
+	case .Answer_Then_Reset, .Reset_Before_End, .Answer_Then_Cancel:
 		if stream != 1 {
 			h2c_script_status(conn, stream, 200, true)
 			return
 		}
 		h2c_script_status(conn, stream, 200, false)
-		h2c_script_send(conn, 0, 1 if p.mode == .Answer_Then_Reset else 0, stream, ok)
+		if p.mode == .Answer_Then_Cancel {
+			// The DATA frame with END_STREAM and the RST_STREAM(CANCEL) in
+			// one write, so the client takes both in one read and the code
+			// is in the exchange's failure when the read of the complete
+			// response ends; with two writes the read may end between them.
+			both := [24]u8 {
+				0, 0, 2, 0, 1, 0, 0, 0, u8(stream), 'o', 'k',
+				0, 0, 4, 3, 0, 0, 0, 0, u8(stream), 0, 0, 0, 8,
+			}
+			_, _ = net.send_tcp(conn, both[:])
+			return
+		}
+		h2c_script_send(conn, 0, 0 if p.mode == .Reset_Before_End else 1, stream, ok)
 		h2c_script_send(conn, 3, 0, stream, no_error[:])
 	case .Informational:
 		for i in 0 ..< p.interims {
@@ -2452,6 +2469,35 @@ h2_client_takes_a_complete_response_then_reset_no_error :: proc(t: ^testing.T) {
 		peer.reset_code,
 		peer.resets,
 	)
+	h2c_fetch_free(f)
+	h2c_fetch_free(second)
+}
+
+// A server that cancels the upload once it answered sends RST_STREAM(CANCEL)
+// after a complete response, where RFC 9113 section 8.1 names NO_ERROR. The
+// reset cannot take back the response: the client delivers the head and the
+// body it had buffered, ends the exchange as complete (.EOF), keeps the code
+// for h2_exchange_peer_code, and the connection takes the next request, as
+// Go's transport does. Before, the buffered body was dropped and the read
+// failed .Peer_Reset.
+@(test)
+h2_client_keeps_a_complete_response_then_reset_cancel :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	upload := make([]u8, 4 << 20, context.temp_allocator)
+	peer := H2C_Script{mode = .Answer_Then_Cancel}
+	run: H2C_Script_Run
+	h2c_script_run(t, &peer, &run, upload, true)
+	f := &run.first
+	testing.expectf(t, f.done && f.error == nil && f.end == .EOF, "the exchange: %v %v", f.end, f.failure)
+	testing.expect_value(t, f.status, 200)
+	testing.expect_value(t, string(f.body[:]), "ok")
+	testing.expect_value(t, f.end_failure.peer_code, u32(8))
+	testing.expectf(t, f.uploaded < len(upload) && !f.finished, "the upload stopped (%d of %d octets)", f.uploaded, len(upload))
+	second := &run.second
+	testing.expectf(t, second.done && second.error == nil, "the next request: %v %v", second.end, second.failure)
+	testing.expect_value(t, second.status, 200)
+	testing.expect_value(t, peer.requests, 2)
 	h2c_fetch_free(f)
 	h2c_fetch_free(second)
 }

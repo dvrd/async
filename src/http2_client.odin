@@ -1573,9 +1573,18 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		if x._reset_sent || x._error != nil {
 			break
 		}
-		if value.code == .No_Error && x._input.end {
-			// RFC 9113 section 8.1: the response is complete and the server
-			// wants no more of the request body.
+		if x._input.end && (value.code == .No_Error || x._head) {
+			// RFC 9113 section 8.1: with NO_ERROR the response is complete
+			// and the server wants no more of the request body. Any other
+			// code after END_STREAM (a CANCEL from a server that stops the
+			// upload once it answered) cannot take back a response that
+			// arrived whole: its buffered octets are read to their end, as
+			// Go's transport keeps them (endStream closes the pipe with
+			// io.EOF before processResetStream can replace it), and the
+			// code stays readable through h2_exchange_peer_code.
+			if value.code != .No_Error {
+				x._failure.peer_code = u32(value.code)
+			}
 			x._finished = true
 			h2_exchange_close(x)
 			break

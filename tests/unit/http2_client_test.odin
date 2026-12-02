@@ -355,3 +355,41 @@ h2_client_asks_for_a_refused_shutdown_again :: proc(t: ^testing.T) {
 		testing.expect(t, !h2_client_exchanges(c), "nothing more to do")
 	}
 }
+
+// RFC 9113 section 8.1 names NO_ERROR for a server that stops the request
+// body once its response is complete, but a server (or proxy) that cancels
+// the upload sends CANCEL after END_STREAM too. Such a reset cannot take
+// back a response that arrived whole: the exchange ends as complete with
+// its buffered octets still readable (Go's transport keeps them), and the
+// code stays in the failure for h2_exchange_peer_code. The same code before
+// END_STREAM is a reset like any other (.Peer_Reset, the input dropped).
+@(test)
+h2_client_keeps_a_complete_response_reset_with_a_code :: proc(t: ^testing.T) {
+	for ended in ([]bool{true, false}) {
+		c := new(H2_Client)
+		defer free(c)
+		c._self = c
+		reap: [2]http2.Stream_Handle
+		c._driver.reap = reap[:]
+		x := new(H2_Exchange)
+		defer free(x)
+		x._self, x._client, x._handle = x, c, {stream_id = 1}
+		x._method = "POST"
+		x._head, x._input.end = true, ended
+		x._response.status = 413
+		exchanges := []^H2_Exchange{x}
+		c._exchanges = exchanges
+		view := http2.Event_View {
+			payload = http2.Reset_Event{stream = x._handle, wire_stream_id = 1, code = .Cancel},
+		}
+		_ = h2_client_event(c, view)
+		if ended {
+			testing.expectf(t, x._error == nil, "a complete response was failed: %v", x._error)
+			testing.expect(t, x._finished && x._closed, "the exchange did not end as complete")
+			testing.expect_value(t, x._failure.peer_code, u32(http2.Error_Code.Cancel))
+		} else {
+			testing.expect_value(t, x._error, .Peer_Reset)
+			testing.expect_value(t, x._failure.peer_code, u32(http2.Error_Code.Cancel))
+		}
+	}
+}
