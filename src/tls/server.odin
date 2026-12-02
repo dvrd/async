@@ -2714,6 +2714,13 @@ server_resumption_prepare :: proc(owner: ^Server_Handshake, now: time.Time) -> E
 	if CIPHER_SUITE_HASH[owner._selection.cipher] != .SHA256 {
 		return nil
 	}
+	// RFC 8446 section 4.2.9: a ticket is usable only in a mode the client
+	// advertised, and this server's tickets resume with psk_dhe_ke alone. A
+	// client that listed no psk_key_exchange_modes, or psk_ke only, gets no
+	// NewSessionTicket (the section's SHOULD NOT), as Go's server sends none.
+	if !server_psk_dhe_offered(owner._hello.psk_modes) {
+		return nil
+	}
 	grant, ok := server_handshake_allocate(owner, size_of(Server_Resumption), align_of(Server_Resumption))
 	if !ok {
 		return .Allocation_Refused
@@ -2742,15 +2749,6 @@ server_resumption_prepare :: proc(owner: ^Server_Handshake, now: time.Time) -> E
 	}
 	state.claims.generation = generation
 	if !owner._hello.has_psk {
-		return nil
-	}
-	dhe := false
-	for mode in owner._hello.psk_modes {
-		if mode == PSK_DHE_KE {
-			dhe = true
-		}
-	}
-	if !dhe {
 		return nil
 	}
 	identities := owner._hello.psk_identities
@@ -2856,6 +2854,17 @@ server_resumption_prepare :: proc(owner: ^Server_Handshake, now: time.Time) -> E
 		return nil
 	}
 	return nil
+}
+
+// Whether the client's psk_key_exchange_modes lists psk_dhe_ke.
+@(private)
+server_psk_dhe_offered :: proc(modes: []u8) -> bool {
+	for mode in modes {
+		if mode == PSK_DHE_KE {
+			return true
+		}
+	}
+	return false
 }
 
 @(private)
