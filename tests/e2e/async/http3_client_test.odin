@@ -24,6 +24,7 @@ H3C_MIB :: 1 << 20
 H3C_Job :: struct {
 	path:      string,
 	method:    http.Method,
+	headers:   []http.Header,
 	body:      []u8,
 	// Close every lane of the pool before this job begins.
 	kill:      bool,
@@ -120,8 +121,9 @@ h3c_resume :: proc(data: rawptr) -> async.Resume_Result {
 				sync.unlock(&c.pool._mutex)
 			}
 			request := http.Request {
-				method = j.method,
-				url    = h3c_url(j.path),
+				method  = j.method,
+				url     = h3c_url(j.path),
+				headers = j.headers,
 			}
 			length := i64(len(j.body)) if j.method == .POST else -1
 			if error := async.h3_exchange_begin(c.pool, &c.x, &c.task, &request, length, h3c_dial(c)); error != nil {
@@ -560,6 +562,41 @@ h3_client_decodes_gzip :: proc(t: ^testing.T) {
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
 	testing.expect(t, app.offered, "the request offered gzip")
+}
+
+// D2-10: Content-Encoding on a body with no octets is an empty body, as Go
+// reads it.
+@(test)
+h3_client_reads_an_empty_coded_body :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {}) {
+		return
+	}
+	roots: async.Cert_Pool
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {decode = {.Gzip}, allocator = runtime.heap_allocator()}) == nil)
+
+	jobs := []H3C_Job{{path = "/gzip-empty", method = .GET}}
+	defer h3c_free_jobs(jobs)
+	client := new(H3C_Client)
+	defer free(client)
+	h3c_run(client, &app, pool, &roots, jobs)
+	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 30 * time.Second), "the client finished") {
+		j := &jobs[0]
+		testing.expectf(t, j.error == nil && j.status == 200, "empty gzip: %v %d %v", j.error, j.status, j.failure)
+		testing.expect_value(t, j.coding, async.Coding.Gzip)
+		testing.expect_value(t, len(j.received), 0)
+	}
+
+	async.h3_pool_destroy(pool)
+	free(pool)
+	async.cert_pool_destroy(&roots)
+	h3e_stop(t, &app)
 }
 
 H3C_Head_Fail :: struct {

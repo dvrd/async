@@ -1171,18 +1171,24 @@ h2c_server_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request,
 			return .Done
 		}
 		body := encoded
+		status := 200
 		switch request.path {
 		case "/gzip-short":
 			body = encoded[:len(encoded) - 4]
 		case "/gzip-corrupt":
 			encoded[len(encoded) - 8] ~= 0xff
+		case "/gzip-empty":
+			body = encoded[:0]
+		case "/gzip-partial":
+			// A range of the coded representation.
+			status, body = 206, encoded[:len(encoded) / 2]
 		}
 		headers := []http.Header{{"Content-Encoding", "gzip"}, {"Content-Type", "text/plain"}}
-		if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = i64(len(body))}) != nil {
+		if async.exchange_respond(&q.x, {status = status, headers = headers, content_length = i64(len(body))}) != nil {
 			delete(encoded, q.allocator)
 			return .Done
 		}
-		if method != .HEAD {
+		if method != .HEAD && len(body) > 0 {
 			chunk, error := owned.copy_bounded(body, len(body), q.allocator)
 			if error != nil || async.exchange_submit(&q.x, &chunk) != .Accepted {
 				owned.destroy(&chunk)
@@ -1211,6 +1217,7 @@ h2c_gzip_fetch :: proc(
 	gap: ^time.Duration = nil,
 	path := "/gzip",
 	method := http.Method.GET,
+	headers: []http.Header = nil,
 ) -> string {
 	r: async.Runtime
 	h2c_runtime(&r)
@@ -1219,6 +1226,7 @@ h2c_gzip_fetch :: proc(
 
 	fetches := []H2C_Fetch{f^}
 	h2c_fetch_init(&fetches[0], method, fmt.tprintf("http://127.0.0.1:%d%s", port, path))
+	fetches[0].request.headers = headers
 	scenario := H2C_Fetches {
 		fetches = fetches,
 	}
@@ -1344,6 +1352,20 @@ h2_client_gzip_failures_and_head :: proc(t: ^testing.T) {
 	testing.expectf(t, f.error == nil, "HEAD: %v %v", f.error, f.failure)
 	testing.expect_value(t, len(f.body), 0)
 	testing.expect_value(t, f.coding, async.Coding.Identity)
+	h2c_fetch_free(&f)
+}
+
+// D2-10: Content-Encoding on a body with no octets is an empty body, as Go
+// reads it.
+@(test)
+h2_client_reads_an_empty_coded_body :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	f: H2C_Fetch
+	_ = h2c_gzip_fetch(t, {decode = {.Gzip}}, &f, nil, "/gzip-empty")
+	testing.expectf(t, f.done && f.status == 200 && f.coding == .Gzip, "status %d, coding %v", f.status, f.coding)
+	testing.expectf(t, f.error == nil, "%v %v", f.error, f.failure)
+	testing.expect_value(t, len(f.body), 0)
 	h2c_fetch_free(&f)
 }
 

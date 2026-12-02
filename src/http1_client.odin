@@ -185,6 +185,9 @@ H1_Exchange :: struct {
 	_encoded_used:      int,
 	_wire_done:         bool,
 	_decoded_done:      bool,
+	// A coded body octet reached the decoder: a coded body that ends before
+	// its first octet is an empty body, not a truncated one.
+	_coded_seen:        bool,
 	_error:             Error,
 	_failure:           http.Error,
 	_decode_failure:    Coding_Decode_Error,
@@ -624,6 +627,16 @@ h1_exchange_decode :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 				return 0, .EOF
 			}
 			continue
+		}
+		if len(input) == 0 && x._wire_done && !x._coded_seen {
+			// Content-Encoding on an empty body (Content-Length 0, an empty
+			// chunked body, EOF right after the head): CDNs send it, and Go
+			// reads it as empty rather than as a cut-off coded body.
+			x._decoded_done = true
+			return 0, .EOF
+		}
+		if len(input) > 0 {
+			x._coded_seen = true
 		}
 		result := body_decoder_step(&x._decoder, input, buffer, x._wire_done)
 		x._encoded_at += result.consumed

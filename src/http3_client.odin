@@ -197,6 +197,9 @@ H3_Exchange :: struct {
 	_decoder:         Body_Decoder,
 	_decoding:        bool,
 	_decode_done:     bool,
+	// A coded body octet reached the decoder: a coded body that ends before
+	// its first octet is an empty body, not a truncated one.
+	_coded_seen:      bool,
 	_on_wire:         bool,
 	// The body idle bound (H3_Pool_Config.body_idle_timeout, or the
 	// Client's), and its timer: armed by a body read that found nothing,
@@ -1759,6 +1762,12 @@ h3_exchange_decode :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 		if len(input) == 0 && !x._in_end {
 			break
 		}
+		if len(input) == 0 && !x._coded_seen {
+			// Content-Encoding on an empty body: empty, as Go reads it.
+			x._decode_done = true
+			break
+		}
+		x._coded_seen = true
 		r := body_decoder_step(&x._decoder, input, buffer[read:], x._in_end)
 		if r.err != .None {
 			x._failure.decode = r.err

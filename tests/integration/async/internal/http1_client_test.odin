@@ -1107,6 +1107,28 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 			failure        = .Content_Decoding_Failed,
 			decode_failure = true,
 		},
+		// D2-10: Content-Encoding on a body with no octets (CDNs send it) is
+		// an empty body, in every framing, as Go reads it.
+		{
+			name     = "gzip empty length",
+			response = strings.clone("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n", allocator),
+			decode   = {.Gzip},
+			coding   = .Gzip,
+			reusable = true,
+		},
+		{
+			name     = "br empty chunked",
+			response = strings.clone("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", allocator),
+			decode   = {.Brotli},
+			coding   = .Brotli,
+			reusable = true,
+		},
+		{
+			name     = "gzip empty close-delimited",
+			response = strings.clone("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n", allocator),
+			decode   = {.Gzip},
+			coding   = .Gzip,
+		},
 		{
 			name           = "decoded limit",
 			response       = fmt.aprintf(length_form, len(gzip), string(gzip), allocator = allocator),
@@ -1131,6 +1153,7 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 		}
 		script := Server_Script {
 			response = test.response,
+			close    = test.name == "gzip empty close-delimited",
 		}
 		run_client(t, c, &script)
 		testing.expectf(t, c.coding == test.coding, "%s: coding %v", test.name, c.coding)

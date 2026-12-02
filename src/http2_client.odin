@@ -263,6 +263,9 @@ H2_Exchange :: struct {
 	_started:         bool,
 	_decoding:        bool,
 	_decode_done:     bool,
+	// A coded body octet reached the decoder: a coded body that ends before
+	// its first octet is an empty body, not a truncated one.
+	_coded_seen:      bool,
 }
 
 @(private)
@@ -1730,6 +1733,11 @@ h2_exchange_decode :: proc(x: ^H2_Exchange, d: ^H2_Driver, buffer: []u8) -> (int
 			if !input.end {
 				break
 			}
+			if !x._coded_seen {
+				// Content-Encoding on an empty body: empty, as Go reads it.
+				x._decode_done = true
+				break
+			}
 			r := body_decoder_step(&x._decoder, nil, buffer[read:], true)
 			if r.err != .None {
 				return decode_failed(x, r.err)
@@ -1742,6 +1750,7 @@ h2_exchange_decode :: proc(x: ^H2_Exchange, d: ^H2_Driver, buffer: []u8) -> (int
 			}
 			continue
 		}
+		x._coded_seen = true
 		view, _ := http2.connection_read_view(&d.engine, input.handle)
 		last := input.end && len(view) == unread
 		r := body_decoder_step(&x._decoder, view, buffer[read:], last)

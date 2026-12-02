@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### A coded response with an empty body reads as empty
+
+A response labelled `Content-Encoding: gzip` (or `br`) whose body has no octets (Content-Length 0, an empty chunked body, a close right after the head, or END_STREAM on HTTP/2 and HTTP/3) failed the read with `Content_Decoding_Failed` (`.Truncated`) when the client decoded that coding. CDNs send this shape; it now reads as an empty body (`.EOF` at once, `coding` still names the coding), as Go's transport reads it, on HTTP/1.1, HTTP/2 and HTTP/3. A coded body cut short after its first octet still fails `.Truncated`. `Body_Decoder` itself is unchanged. **Hosts check:** nothing, unless a caller relied on the failure.
+
 ### HTTP/1.1 head limits reach 64 KiB, the client takes 64 KiB heads by default, and trailers follow the head's bounds
 
 Real sites send Set-Cookie and CSP heads past 16 KiB, which the HTTP/1.1 client refused, and neither side could be configured above `HTTP_MAX_HEADER_SIZE` (16 KiB) and `HTTP_MAX_HEADERS` (128). New ceilings `HTTP_MAX_RECEIVED_HEADER_SIZE` (64 KiB) and `HTTP_MAX_RECEIVED_HEADERS` (256) bound what a received head may be configured to take:
