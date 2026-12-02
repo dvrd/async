@@ -920,8 +920,27 @@ receive_idle :: proc(e: net.UDP_Recv_Error) -> bool {
 }
 
 live_step :: proc(state: ^Live) -> bool {
-	if state == nil || state.dead || !state.have_socket {
+	if state == nil || !state.have_socket {
 		return false
+	}
+
+	// A connection that closed answers its peer until it drains, as the
+	// listener's do (live_closing): true while that lasts.
+	if state.dead {
+		if !live_closing(state) {
+			return false
+		}
+
+		buf: [4096]u8
+		n, from, rerr := net.recv_udp(state.socket, buf[:])
+
+		if rerr == nil && n > 0 && from == state.peer {
+			live_closing_ingest(state, buf[:n])
+		} else {
+			live_closing_send(state)
+		}
+
+		return live_closing(state)
 	}
 
 	if !live_timing_tick(state) {

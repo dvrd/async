@@ -3432,8 +3432,12 @@ client_goaway_frame :: proc(c: ^Client, src: []u8) -> bool {
 
 	return true
 }
+// Closes an established lane with an application error and sends the packet
+// that says so. A transport that has already failed sends its own
+// CONNECTION_CLOSE, with its transport error, instead; one that closed or
+// drains refuses, and nothing is sent.
 client_close_application :: proc(c: ^Client, code: Error_Code) {
-	if quic.close_with_application_error(&c.transport, u64(code)) != .None {
+	if quic.close_with_application_error(&c.transport, u64(code)) != .None && c.transport.phase != .Failed {
 		return
 	}
 
@@ -3444,6 +3448,75 @@ client_close_application :: proc(c: ^Client, code: Error_Code) {
 		_ = udp_submit(c.socket, &c.pending_output, packet[:n], to, quic.output_ecn(&c.transport), &c.transport)
 	}
 }
+// A lane that closed its connection keeps its closing state (RFC 9000 section
+// 10.2) until quic.drain_complete, about three probe timeouts: the pool reads
+// its socket on each service turn (client_closing_service) and sends what the
+// transport owes, the retained CONNECTION_CLOSE on the peer's 1st, 2nd, 4th,
+// ... datagram (section 10.2.1), so a lost close costs the peer one round
+// trip, not its idle timeout. The lane still counts as retired
+// (client_retire_ready): a newcomer that finds no free slot takes its slot.
+client_closing :: proc(c: ^Client) -> bool {
+	return(
+		c != nil &&
+		c.adopted &&
+		c.have_socket &&
+		(c.dead || c.shutdown.close_started) &&
+		(c.transport.phase == .Draining || c.transport.phase == .Failed) &&
+		!quic.drain_complete(&c.transport, transport_now()) \
+	)
+}
+
+// One service turn of a lane in its closing state: at most
+// CLIENT_DRAIN_DATAGRAMS datagrams are read, without waiting (the socket is
+// made non-blocking), and what the transport owes is sent, so a closing lane
+// never holds up a live one. A lane whose closing period ended gives back its
+// socket and transport (client_close).
+client_closing_service :: proc(c: ^Client) {
+	if c == nil || !c.adopted || !c.have_socket || !c.dead && !c.shutdown.close_started {
+		return
+	}
+
+	if !client_closing(c) {
+		if c.transport.phase == .Draining || c.transport.phase == .Failed || c.transport.phase == .Closed {
+			client_close(c)
+		}
+
+		return
+	}
+
+	if !c.nonblocking && !c.closing_nonblocking {
+		if net.set_blocking(c.socket, false) != nil {
+			client_close(c)
+			return
+		}
+
+		c.closing_nonblocking = true
+	}
+
+	buf: [2048]u8
+
+	for _ in 0 ..< CLIENT_DRAIN_DATAGRAMS {
+		n, _, e := net.recv_udp(c.socket, buf[:])
+
+		if e != nil || n <= 0 {
+			break
+		}
+
+		_ = quic.ingest(&c.transport, transport_now(), c.transport.model.path, buf[:n])
+	}
+
+	if !udp_flush(c.socket, &c.pending_output) {
+		return
+	}
+
+	packet: [1200]u8
+	n, to, _ := application_pump(&c.transport, c.migration_ready, c.peer, transport_now(), packet[:])
+
+	if n > 0 {
+		_ = udp_submit(c.socket, &c.pending_output, packet[:n], to, quic.output_ecn(&c.transport), &c.transport)
+	}
+}
+
 client_control_failure :: proc(c: ^Client, error: Error, scope: Error_Scope) -> bool {
 	code := error_code(error, scope)
 
@@ -3548,7 +3621,13 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 		c := slot.client
 
 		// A held lane is its holder's to drive.
-		if c == nil || c.dead || slot.holds > 0 {
+		if c == nil || slot.holds > 0 {
+			continue
+		}
+
+		// A lane that closed answers its peer until its closing period ends.
+		if c.dead || c.shutdown.close_started && c.transport.phase != .Established {
+			client_closing_service(c)
 			continue
 		}
 

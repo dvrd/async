@@ -344,6 +344,9 @@ Client :: struct {
 	saw_odcid:                                                                    bool,
 	// The lane's socket is non-blocking (Pool_Config.nonblocking).
 	nonblocking:                                                                  bool,
+	// The socket of a blocking lane was made non-blocking for its closing
+	// state (client_closing_service).
+	closing_nonblocking:                                                          bool,
 	// client_pump is taking in a batch of datagrams and drives after it.
 	ingest_batch:                                                                 bool,
 	// The last client_pump found the socket empty (or did not read it).
@@ -377,6 +380,9 @@ pool_pick :: proc(
 	if limit < 1 || limit > POOL_CAP {
 		return -1, false
 	}
+	// A lane of this origin in its closing state: its slot is taken only when
+	// no slot is free, so that it may answer its peer until it drains.
+	closing := -1
 	for i in 0 ..< limit {
 		slot := &pool.slots[i]
 		if !slot.used ||
@@ -429,6 +435,14 @@ pool_pick :: proc(
 		// A lane of this origin that is gone gives its slot to its successor,
 		// so that one origin does not come to hold every slot with dead lanes.
 		if client_retire_ready(c) {
+			if client_closing(c) {
+				if closing < 0 {
+					closing = i
+				}
+
+				continue
+			}
+
 			return i, false
 		}
 
@@ -444,20 +458,26 @@ pool_pick :: proc(
 			return i, false
 		}
 	}
+	if closing >= 0 {
+		return closing, false
+	}
 	// A full pool gives up one lane for the new origin, never all of them: a
-	// lane that can be reclaimed now is taken first. Otherwise one lane is
-	// drained and the caller waits for it; the others keep serving.
-	for offset in 0 ..< limit {
-		index = (pool.evict + offset) % limit
-		c := pool.slots[index].client
+	// lane that can be reclaimed now is taken first, one in its closing state
+	// last. Otherwise one lane is drained and the caller waits for it; the
+	// others keep serving.
+	for pass in 0 ..< 2 {
+		for offset in 0 ..< limit {
+			index = (pool.evict + offset) % limit
+			c := pool.slots[index].client
 
-		if pool.slots[index].holds > 0 {
-			continue
-		}
+			if pool.slots[index].holds > 0 {
+				continue
+			}
 
-		if !client_has_tunnels(c) && client_retire_ready(c) {
-			pool.evict = index + 1
-			return index, false
+			if !client_has_tunnels(c) && client_retire_ready(c) && (pass == 1 || !client_closing(c)) {
+				pool.evict = index + 1
+				return index, false
+			}
 		}
 	}
 
