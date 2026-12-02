@@ -26,7 +26,9 @@ cert_pool_load_darwin :: proc(pool: ^Cert_Pool) -> Error {
 	settings: Darwin_Trust_Lists
 	defer darwin_trust_lists_destroy(&settings)
 	for domain in ([]Sec.SecTrustSettingsDomain{.Admin, .User}) {
-		darwin_trust_lists_collect(&settings, domain)
+		if collect_error := darwin_trust_lists_collect(&settings, domain); collect_error != nil {
+			return collect_error
+		}
 	}
 	denied := settings.denied[:]
 	cert_pool_load_anchor_certificates(pool, denied)
@@ -202,12 +204,28 @@ darwin_pool_holds :: proc(pool: ^Cert_Pool, der: []u8) -> bool {
 	return false
 }
 
+@(private)
+darwin_trust_lists_push :: proc(lists: ^Darwin_Trust_Lists, decision: Darwin_Trust_Decision, source: []u8) -> Error {
+	der, allocation_error := make([]u8, len(source))
+	if allocation_error != nil {
+		return allocation_error
+	}
+	copy(der, source)
+	target := &lists.denied if decision == .Deny else &lists.trusted
+	_, append_error := append(target, der)
+	if append_error != nil {
+		delete(der)
+		return append_error
+	}
+	return nil
+}
+
 // Sorts the certificates that carry trust settings in domain into lists.
 @(private)
-darwin_trust_lists_collect :: proc(lists: ^Darwin_Trust_Lists, domain: Sec.SecTrustSettingsDomain) {
+darwin_trust_lists_collect :: proc(lists: ^Darwin_Trust_Lists, domain: Sec.SecTrustSettingsDomain) -> Error {
 	certificates: CF.ArrayRef
 	if Sec.SecTrustSettingsCopyCertificates(domain, &certificates) != 0 || certificates == nil {
-		return
+		return nil
 	}
 	defer CF.Release(cast(CF.TypeRef)certificates)
 	for i in 0 ..< int(CF.ArrayGetCount(certificates)) {
@@ -227,15 +245,16 @@ darwin_trust_lists_collect :: proc(lists: ^Darwin_Trust_Lists, domain: Sec.SecTr
 		}
 		length := int(CF.DataGetLength(data))
 		pointer := CF.DataGetBytePtr(data)
+		push_error: Error
 		if pointer != nil && length > 0 {
-			der, allocation_error := make([]u8, length)
-			if allocation_error == nil {
-				copy(der, ([^]u8)(rawptr(pointer))[:length])
-				append(&lists.denied if decision == .Deny else &lists.trusted, der)
-			}
+			push_error = darwin_trust_lists_push(lists, decision, ([^]u8)(rawptr(pointer))[:length])
 		}
 		CF.Release(cast(CF.TypeRef)data)
+		if push_error != nil {
+			return push_error
+		}
 	}
+	return nil
 }
 
 // The SSL trust result of certificate: the user domain's settings when it
