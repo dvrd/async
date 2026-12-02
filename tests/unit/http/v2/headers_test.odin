@@ -176,7 +176,6 @@ h2_headers_malformed :: proc(t: ^testing.T) {
 		{3, ":path", ""},
 		{3, ":path", "relative"},
 		{3, ":path", "/a#fragment"},
-		{3, ":path", "/a%"},
 		{3, ":path", "/a b"},
 		{3, ":path", "*"},
 		{4, ":unknown", "a"},
@@ -1142,5 +1141,52 @@ h2_push_refused_when_the_client_disabled_it :: proc(t: ^testing.T) {
 			break
 		}
 		testing.expectf(t, frame.kind != 5, "a PUSH_PROMISE left on stream %d", frame.id)
+	}
+}
+
+// D2-5: :path follows the request-target rule HTTP/1.1, HTTP/2 and HTTP/3
+// share (http.request_target_valid): printable ASCII but '#', '\' only in
+// the query, '%' an ordinary octet with the target kept undecoded; SP, the
+// control octets, DEL and octets >= 0x80 refused. A refused :path is
+// malformed, a PROTOCOL_ERROR stream error (RFC 9113 section 8.1.1).
+@(test)
+h2_headers_path_follows_the_request_target_rule :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	fields := [4]hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/", false},
+	}
+
+	accepted := [?]string {
+		"/a%",
+		"/a%G",
+		"/a%GG",
+		"/%00/%2F/%2E%2e",
+		"/[x]|y^z`{w}\"<>",
+		"/x?q=a\\b",
+		"/x?q=%zz&r=[1]",
+		"/~!$&'()*+,;=:@",
+	}
+	for path in accepted {
+		fields[3].value = path; _, error := headers_validate(fields[:], .Request)
+		testing.expectf(t, error == nil, "%q: %v", path, error)
+	}
+
+	refused := [?]string {
+		"/a\\b",
+		"/a#b",
+		"/x?q=a#b",
+		"/a b",
+		"/a\tb",
+		"/a\x7f",
+		"/a\x80",
+		"/caf\xc3\xa9",
+		"/x?q=\xff",
+	}
+	for path in refused {
+		fields[3].value = path; _, error := headers_validate(fields[:], .Request)
+		testing.expectf(t, error == Error_Code.Protocol_Error, "%q: %v", path, error)
 	}
 }

@@ -323,7 +323,7 @@ headers_validate_internal :: proc(
 					return {}, headers_protocol_error()
 				}
 			} else {
-				if !http.field_uri_piece_valid(summary.path, true) ||
+				if !http.request_target_valid(summary.path) ||
 				   len(summary.path) > 0 && summary.path[0] != '/' && summary.path[0] != '?' {
 					return {}, headers_protocol_error()
 				}
