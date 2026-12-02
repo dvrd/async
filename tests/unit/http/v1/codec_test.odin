@@ -7,6 +7,7 @@ import "core:strings"
 import "core:testing"
 import "core:bytes"
 import "core:strconv"
+import "core:fmt"
 import "core:os"
 
 @(test)
@@ -15,6 +16,111 @@ request_corpus_preserves_framing_and_host_rules :: proc(t: ^testing.T) {
 		storage: [http.MAX_HEADERS]http.Header
 		_, status := request_head_decode(item.wire, storage[:])
 		testing.expectf(t, int(status) == item.status, "%s: %v, want %v", item.name, status, item.status)
+	}
+}
+
+// RFC 9112 section 6.3 item 4: a request whose final transfer coding is not
+// chunked is a 400, and the connection closes; a list that ends in chunked
+// after codings the server does not implement is a 501 (section 6.1).
+@(test)
+request_transfer_coding_must_end_in_chunked :: proc(t: ^testing.T) {
+	for sample in ([]struct {
+			coding:  string,
+			status:  http.HTTP_Status,
+			chunked: bool,
+		} {
+			{"chunked", .None, true},
+			{"Chunked", .None, true},
+			{"\tchunked", .None, true},
+			{"chunked ", .None, true},
+			{"gzip, chunked", .Not_Implemented, false},
+			{"gzip,chunked", .Not_Implemented, false},
+			{"chunked, gzip", .Bad_Request, false},
+			{"gzip", .Bad_Request, false},
+			{"identity", .Bad_Request, false},
+			{"xchunked", .Bad_Request, false},
+			{"chunked;x=1", .Bad_Request, false},
+			{"", .Bad_Request, false},
+			{",", .Bad_Request, false},
+			{"chunked, chunked", .Bad_Request, false},
+			{"chunked, gzip, chunked", .Bad_Request, false},
+			// Codings compare under ASCII case folding only: U+212A KELVIN
+			// SIGN folds to 'k' in Unicode, and a front proxy that compares
+			// ASCII-only would frame this request differently.
+			{"chun\u212Aed", .Bad_Request, false},
+			{"gzip, chun\u212Aed", .Bad_Request, false},
+			// U+00A0 is not OWS: the value is not "chunked" after trimming.
+			{"chunked\u00A0", .Bad_Request, false},
+		}) {
+		wire := strings.concatenate(
+			{"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: ", sample.coding, "\r\n\r\n"},
+			context.temp_allocator,
+		)
+		storage: [http.MAX_HEADERS]http.Header
+		head, status := request_head_decode_framed(wire, storage[:])
+		testing.expectf(t, status == sample.status, "%q: %v, want %v", sample.coding, status, sample.status)
+		testing.expectf(t, head.chunked == sample.chunked, "%q: chunked %v", sample.coding, head.chunked)
+
+		// A decoder that frames no chunked body still answers 400 first.
+		_, status = request_head_decode(wire, storage[:])
+		want := sample.status == .Bad_Request ? http.HTTP_Status.Bad_Request : .Not_Implemented
+		testing.expectf(t, status == want, "%q unframed: %v, want %v", sample.coding, status, want)
+	}
+	free_all(context.temp_allocator)
+}
+
+// A bare LF ends no line (RFC 9112 section 2.2 lets a recipient reject it):
+// request_head_length ends a request head at the first one, so a server answers
+// 400 at once instead of waiting for a blank line, and a response head fails
+// as soon as one arrives, before or after its blank line would come.
+@(test)
+heads_reject_a_bare_lf_at_once :: proc(t: ^testing.T) {
+	testing.expect_value(t, bare_lf_index(""), -1)
+	testing.expect_value(t, bare_lf_index("a\r\nb\r\n"), -1)
+	testing.expect_value(t, bare_lf_index("\n"), 0)
+	testing.expect_value(t, bare_lf_index("a\r\nb\nc"), 4)
+	testing.expect_value(t, bare_lf_index("\r\r\n\n"), 3)
+
+	for sample in ([]struct {
+			wire:   string,
+			length: int,
+			served: bool,
+		} {
+			{"GET / HTTP/1.1\nHost: a", len("GET / HTTP/1.1\n"), false},
+			{"GET / HTTP/1.1\r\nHost: a\n", len("GET / HTTP/1.1\r\nHost: a\n"), false},
+			{"\nGET", 1, false},
+			{"\r\n\n", 3, false},
+			{"GET / HTTP/1.1\r\nHost: a\r\nX: b\nc\r\n\r\n", len("GET / HTTP/1.1\r\nHost: a\r\nX: b\n"), false},
+			// The body that follows a head is not part of it.
+			{"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n\n\n", len("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n"), true},
+			{"GET / HTTP/1.1\r\nHost: a\r\n", -1, false},
+		}) {
+		length := request_head_length(sample.wire)
+		testing.expectf(t, length == sample.length, "%q: %d, want %d", sample.wire, length, sample.length)
+		if length < 0 {
+			continue
+		}
+		storage: [http.MAX_HEADERS]http.Header
+		_, status := request_head_decode(sample.wire[:length], storage[:])
+		want := http.HTTP_Status.None if sample.served else .Bad_Request
+		testing.expectf(t, status == want, "%q: %v, want %v", sample.wire, status, want)
+	}
+
+	for sample in ([]struct {
+			wire: string,
+			kind: http.HTTP_Error,
+		} {
+			{"HTTP/1.1 200 OK\n", .Invalid_Status},
+			{"HTTP/1.1 200 OK\nContent-Length: 0\n\n", .Invalid_Status},
+			{"HTTP/1.1 200 OK\r\nContent-Length: 0\n", .Invalid_Header},
+			{"HTTP/1.1 200 OK\r\nContent-Length: 0\n\r\n", .Invalid_Header},
+			{"HTTP/1.1 200 OK\r\nX: a\nb\r\n\r\n", .Invalid_Header},
+			{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\n", .Invalid_Header},
+			{"\nHTTP/1.1 200 OK\r\n\r\n", .Invalid_Status},
+			{"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n\n\n", nil},
+		}) {
+		_, _, e := response_header_decode(transmute([]u8)sample.wire)
+		testing.expectf(t, e == sample.kind, "%q: %v, want %v", sample.wire, e, sample.kind)
 	}
 }
 
@@ -39,7 +145,7 @@ request_head_reports_version_expectation_and_length :: proc(t: ^testing.T) {
 
 	// Empty lines count toward the head limit.
 	tail := "GET / HTTP/1.1\r\nHost: a.example\r\n\r\n"
-	lead := http.MAX_HEADER_SIZE - len(tail) + 2
+	lead := http.MAX_RECEIVED_HEADER_SIZE - len(tail) + 2
 	lead += lead & 1
 	padded := make([]u8, lead + len(tail))
 	defer delete(padded)
@@ -108,6 +214,87 @@ head_and_status_rules_override_content_length_framing :: proc(t: ^testing.T) {
 	}
 }
 
+// A reason phrase may carry HTAB and obs-text (RFC 9112 section 4), and a
+// field section holds at most http.MAX_HEADERS lines.
+@(test)
+response_reason_phrase_and_field_count :: proc(t: ^testing.T) {
+	head, _, e := response_header_decode(transmute([]u8)string("HTTP/1.1 200 \tA \x80\xff\r\n\r\n"))
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, head.status, 200)
+
+	for count in ([]int{http.MAX_HEADERS, http.MAX_HEADERS + 1}) {
+		builder := strings.builder_make(context.temp_allocator)
+		strings.write_string(&builder, "HTTP/1.1 204 No Content\r\n")
+		for _ in 0 ..< count {
+			strings.write_string(&builder, "X: v\r\n")
+		}
+		strings.write_string(&builder, "\r\n")
+		wire := strings.to_string(builder)
+		head, _, e = response_header_decode(transmute([]u8)wire)
+		if count <= http.MAX_HEADERS {
+			testing.expectf(t, e == nil && head.header_count == count, "%d fields: %v", count, e)
+		} else {
+			testing.expect_value(t, e, http.Error(.Header_Limit))
+		}
+	}
+	free_all(context.temp_allocator)
+}
+
+// The request encoder refuses a field name that is no token (RFC 9110
+// section 5.1), and writes a value that is empty, has inner SP and HTAB, or
+// obs-text, as given (section 5.5). An IPv6 literal URL gives a bracketed
+// Host (RFC 9112 section 3.2, RFC 3986 section 3.2.2).
+@(test)
+request_encoder_field_names_values_and_ipv6_host :: proc(t: ^testing.T) {
+	storage: [512]u8
+	for name in ([]string{"X\r\nY", "X\x00", "X Y", "X\"Y", "", "X:"}) {
+		_, refused := request_encode(storage[:], {method = .GET, url = "http://example.test/", headers = {{name, "v"}}})
+		testing.expectf(t, refused == http.HTTP_Error.Invalid_Header, "%q: %v", name, refused)
+	}
+	for value in ([]string{"", "a b\tc", "caf\xe9\x80"}) {
+		n, error := request_encode(storage[:], {method = .GET, url = "http://example.test/", headers = {{"X-A", value}}})
+		testing.expectf(t, error == nil, "%q: %v", value, error)
+		line := strings.concatenate({"\r\nX-A: ", value, "\r\n"}, context.temp_allocator)
+		testing.expectf(t, strings.contains(string(storage[:n]), line), "%q: %q", value, string(storage[:n]))
+	}
+	n, error := request_encode(storage[:], {method = .GET, url = "http://[::1]:8080/x"})
+	testing.expect_value(t, error, nil)
+	testing.expectf(t, strings.contains(string(storage[:n]), "\r\nHost: [::1]:8080\r\n"), "%q", string(storage[:n]))
+	free_all(context.temp_allocator)
+}
+
+// RFC 9112 section 5.2: a user agent MUST replace each obs-fold in a response
+// with SP before it reads the value. The decoder does so in its own buffer;
+// a server's request decoder still refuses obs-fold.
+@(test)
+response_obs_fold_is_unfolded :: proc(t: ^testing.T) {
+	Case :: struct {
+		wire, name, value: string,
+		length:            u64,
+	}
+	for sample in ([]Case {
+			{"HTTP/1.1 200 OK\r\nX: a\r\n b\r\nY: c\r\n\r\n", "X", "a   b", 0},
+			{"HTTP/1.1 200 OK\r\nX: a\r\n\t\tb\r\n c\r\n\r\n", "X", "a  \t\tb   c", 0},
+			{"HTTP/1.1 200 OK\r\nX:\r\n a\r\n\r\n", "X", "a", 0},
+			{"HTTP/1.1 200 OK\r\nContent-Length:\r\n 5\r\n\r\nhello", "Content-Length", "5", 5},
+		}) {
+		wire := make([]u8, len(sample.wire), context.temp_allocator)
+		copy(wire, sample.wire)
+		head, consumed, e := response_header_decode(wire)
+		testing.expectf(t, e == nil, "%q: %v", sample.wire, e)
+		testing.expectf(t, head.header_count >= 1 && head.headers[0].name == sample.name, "%q: %v", sample.wire, head.headers[0])
+		testing.expectf(t, head.headers[0].value == sample.value, "%q: value %q", sample.wire, head.headers[0].value)
+		testing.expectf(t, head.content_length == sample.length, "%q: length %d", sample.wire, head.content_length)
+		testing.expectf(t, consumed == len(sample.wire) - int(sample.length), "%q: consumed %d", sample.wire, consumed)
+	}
+	free_all(context.temp_allocator)
+
+	// The server still refuses an obs-fold in a request (RFC 9112 section 5.2).
+	storage: [http.MAX_HEADERS]http.Header
+	_, status := request_head_decode("GET / HTTP/1.1\r\nHost: a\r\nX: a\r\n b\r\n\r\n", storage[:])
+	testing.expect_value(t, status, http.HTTP_Status.Bad_Request)
+}
+
 @(test)
 response_framing_rejects_ambiguity_and_preserves_partial_input :: proc(t: ^testing.T) {
 	for sample in ([]struct {
@@ -115,10 +302,24 @@ response_framing_rejects_ambiguity_and_preserves_partial_input :: proc(t: ^testi
 			kind: http.HTTP_Error,
 		} {
 			{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n", .Conflicting_Framing},
-			{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", .Conflicting_Framing},
 			{"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", .Unsupported_Transfer_Encoding},
+			// Field lines of one name combine into one list (RFC 9112
+			// section 6.1); two Transfer-Encoding lines are refused.
+			{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n", .Conflicting_Framing},
+			// reason-phrase is HTAB, SP, VCHAR and obs-text (RFC 9112 section 4).
+			{"HTTP/1.1 200 A\x01\r\n\r\n", .Invalid_Status},
+			{"HTTP/1.1 200 A\x7f\r\n\r\n", .Invalid_Status},
+			// ASCII case folding only (U+212A KELVIN SIGN is not 'k').
+			{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chun\u212Aed\r\n\r\n", .Unsupported_Transfer_Encoding},
+			// Whitespace right after the status line folds into no field.
 			{"HTTP/1.1 200 OK\r\n folded\r\n\r\n", .Invalid_Header},
+			{"HTTP/1.1 200 OK\r\n\tX: a\r\n\r\n", .Invalid_Header},
 			{"HTTP/1.1 200 OK\r\n", .Header_Incomplete},
+			// Content-Length is one decimal number: a list fails even when its
+			// members agree (RFC 9112 section 6.3 item 5 allows the stricter rule).
+			{"HTTP/1.1 200 OK\r\nContent-Length: 1, 1\r\n\r\n", .Invalid_Content_Length},
+			{"HTTP/1.1 200 OK\r\nContent-Length: 1,1\r\n\r\n", .Invalid_Content_Length},
+			{"HTTP/1.1 200 OK\r\nContent-Length: 1, 2\r\n\r\n", .Invalid_Content_Length},
 		}) {
 		_, _, e := response_header_decode(transmute([]u8)sample.wire)
 		testing.expect_value(t, e, sample.kind)
@@ -176,6 +377,163 @@ request_corpus_replays_under_allocator_lifecycle :: proc(t: ^testing.T) {
 	testing.expect_value(t, oom.calls, 0)
 }
 
+// What the request corpus accepts reaches the caller as written: the method
+// keeps its case (RFC 9110 section 9.1, methods are case-sensitive), a value
+// loses only its surrounding OWS (RFC 9112 section 5.1) and keeps obs-text,
+// and a Content-Length with leading zeros or trailing OWS reads as its number.
+@(test)
+request_fields_and_method_reach_the_caller_verbatim :: proc(t: ^testing.T) {
+	storage: [8]http.Header
+	for method in ([]string{"get", "PURGE", "PROPFIND", "Get"}) {
+		wire := strings.concatenate({method, " /x HTTP/1.1\r\nHost: a.example\r\n\r\n"}, context.temp_allocator)
+		head, status := request_head_decode(wire, storage[:])
+		testing.expect_value(t, status, http.HTTP_Status.None)
+		testing.expect_value(t, head.method, method)
+	}
+
+	head, status := request_head_decode(
+		"GET / HTTP/1.1\r\nHost: a.example\r\nX-A: \t a b\tc \t\r\nX-B: caf\xe9\x80\xff\r\nX-C:\r\n\r\n",
+		storage[:],
+	)
+	testing.expect_value(t, status, http.HTTP_Status.None)
+	testing.expect_value(t, len(head.headers), 4)
+	testing.expect_value(t, head.headers[1].value, "a b\tc")
+	testing.expect_value(t, head.headers[2].value, "caf\xe9\x80\xff")
+	testing.expect_value(t, head.headers[3].value, "")
+
+	for sample in ([]struct {
+			value:  string,
+			length: int,
+		}{{"6 ", 6}, {"007", 7}, {"\t0", 0}, {"00000000000000000000000000000001", 1}}) {
+		wire := strings.concatenate(
+			{"POST / HTTP/1.1\r\nHost: a.example\r\nContent-Length: ", sample.value, "\r\n\r\n"},
+			context.temp_allocator,
+		)
+		head, status = request_head_decode(wire, storage[:])
+		testing.expectf(t, status == .None, "%q: %v", sample.value, status)
+		testing.expectf(
+			t,
+			head.has_content_length && head.content_length == sample.length,
+			"%q: %d",
+			sample.value,
+			head.content_length,
+		)
+	}
+	free_all(context.temp_allocator)
+}
+
+// The response decoder applies the request's field-line and Content-Length
+// rules (RFC 9112 sections 5 and 6.3, RFC 9110 section 8.6).
+@(test)
+response_fields_refuse_malformed_lines_and_lengths :: proc(t: ^testing.T) {
+	for sample in ([]struct {
+			fields: string,
+			kind:   http.HTTP_Error,
+		} {
+			{"Foo\t: bar\r\n", .Invalid_Header},
+			{"Fo o: bar\r\n", .Invalid_Header},
+			{"Fo\"o: bar\r\n", .Invalid_Header},
+			{"Fo\x00o: bar\r\n", .Invalid_Header},
+			{"Fo\x80o: bar\r\n", .Invalid_Header},
+			{": bar\r\n", .Invalid_Header},
+			{"Foo bar\r\n", .Invalid_Header},
+			{"X: a\x00b\r\n", .Invalid_Header},
+			{"X: a\rb\r\n", .Invalid_Header},
+			{"X: a\x7fb\r\n", .Invalid_Header},
+			{"Content-Length: +1\r\n", .Invalid_Content_Length},
+			{"Content-Length: 0x1\r\n", .Invalid_Content_Length},
+			{"Content-Length: 1 2\r\n", .Invalid_Content_Length},
+			{"Content-Length: 1.0\r\n", .Invalid_Content_Length},
+			{"Content-Length: abc\r\n", .Invalid_Content_Length},
+			{"Content-Length: -1\r\n", .Invalid_Content_Length},
+			{"Content-Length:\r\n", .Invalid_Content_Length},
+			{"Content-Length: 18446744073709551616\r\n", .Invalid_Content_Length},
+		}) {
+		wire := strings.concatenate({"HTTP/1.1 200 OK\r\n", sample.fields, "\r\n"}, context.temp_allocator)
+		_, _, e := response_header_decode(transmute([]u8)wire)
+		testing.expectf(t, e == sample.kind, "%q: %v, want %v", sample.fields, e, sample.kind)
+	}
+
+	for sample in ([]struct {
+			fields: string,
+			length: u64,
+		}{{"Content-Length: 6 \r\n", 6}, {"Content-Length: 007\r\n", 7}, {"X: caf\xe9 a\tb\r\n", 0}}) {
+		wire := strings.concatenate({"HTTP/1.1 200 OK\r\n", sample.fields, "\r\n"}, context.temp_allocator)
+		head, _, e := response_header_decode(transmute([]u8)wire)
+		testing.expectf(t, e == nil, "%q: %v", sample.fields, e)
+		testing.expectf(t, head.content_length == sample.length, "%q: %d", sample.fields, head.content_length)
+	}
+	free_all(context.temp_allocator)
+}
+
+// A response with Transfer-Encoding: chunked and Content-Length is read as
+// chunked, its Content-Length dropped (RFC 9112 section 6.3 item 3).
+@(test)
+response_transfer_encoding_overrides_length :: proc(t: ^testing.T) {
+	for wire in ([]string {
+			"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX: a\r\nTransfer-Encoding: chunked\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX: a\r\nContent-Length: 99\r\n\r\n",
+		}) {
+		head, consumed, error := response_header_decode(transmute([]u8)wire)
+		testing.expectf(t, error == nil && consumed == len(wire), "%q: %v", wire, error)
+		testing.expect(t, head.framing == .Chunked && head.content_length == 0)
+		testing.expect_value(t, head.header_count, 2)
+		for field in head.headers[:head.header_count] {
+			testing.expect(t, field.name != "Content-Length")
+		}
+	}
+}
+
+// The request line alone settles whether a request can be served, so the
+// server answers it at its CRLF.
+@(test)
+request_line_decode_alone :: proc(t: ^testing.T) {
+	for item in ([]struct {
+			line:   string,
+			status: http.HTTP_Status,
+		} {
+			{"GET /a?b HTTP/1.1", .None},
+			{"OPTIONS * HTTP/1.0", .None},
+			{"GET http://a.example/x HTTP/1.1", .None},
+			{"GARBAGE", .Bad_Request},
+			{"GET /a\\b HTTP/1.1", .Bad_Request},
+			{"GET * HTTP/1.1", .Bad_Request},
+			{"GET / HTTP/2.0", .HTTP_Version_Not_Supported},
+			{"CONNECT a:443 HTTP/1.1", .Not_Implemented},
+		}) {
+		head: Request_Head
+		status := request_line_decode(item.line, &head)
+		testing.expectf(t, status == item.status, "%q: %v", item.line, status)
+	}
+	head: Request_Head
+	testing.expect_value(t, request_line_decode("GET http://a.example/x?y HTTP/1.1", &head), http.HTTP_Status.None)
+	testing.expect(t, head.method == "GET" && head.path == "/x" && head.query == "y" && head.authority == "a.example")
+}
+
+// RFC 9110 section 2.5: a later HTTP/1.x request is processed as HTTP/1.1,
+// its version kept as sent; a later HTTP/1.x response is read as HTTP/1.1.
+@(test)
+later_minor_version_is_served_as_1_1 :: proc(t: ^testing.T) {
+	storage: [8]http.Header
+	head, status := request_head_decode("GET / HTTP/1.2\r\nHost: a.example\r\n\r\n", storage[:])
+	testing.expect_value(t, status, http.HTTP_Status.None)
+	testing.expect_value(t, head.version, "HTTP/1.2")
+	head, status = request_head_decode_framed("POST / HTTP/1.2\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\n\r\n", storage[:])
+	testing.expect(t, status == .None && head.chunked)
+
+	wire := "HTTP/1.2 200 OK\r\nContent-Length: 2\r\n\r\nok"
+	response, consumed, error := response_header_decode(transmute([]u8)wire)
+	testing.expect(t, error == nil && consumed == len(wire) - 2 && response.status == 200)
+	testing.expect_value(t, response.version, "HTTP/1.1")
+	reusable, reuse_error := response_reuse_allowed(&response, "GET")
+	testing.expect(t, reusable && reuse_error == nil)
+
+	for bad in ([]string{"HTTP/2.0 200 OK\r\n\r\n", "HTTP/0.9 200 OK\r\n\r\n", "HTTP/1.x 200 OK\r\n\r\n"}) {
+		_, _, bad_error := response_header_decode(transmute([]u8)bad)
+		testing.expectf(t, bad_error == .Invalid_Status, "%q: %v", bad, bad_error)
+	}
+}
+
 // RFC 9112 section 3.2: the absolute-form's authority replaces Host, and the
 // asterisk-form of OPTIONS names no resource.
 @(test)
@@ -194,6 +552,35 @@ request_target_forms :: proc(t: ^testing.T) {
 	testing.expect(t, status == .None && head.path == "/x" && head.authority == "a.example")
 	head, status = request_head_decode("GET /x HTTP/1.0\r\n\r\n", storage[:])
 	testing.expect(t, status == .None && head.authority == "")
+	// "//" starts a path in origin-form; the authority is Host's.
+	head, status = request_head_decode("GET //user@host/is/a/path/ HTTP/1.1\r\nHost: a.example\r\n\r\n", storage[:])
+	testing.expect(t, status == .None && head.path == "//user@host/is/a/path/" && head.authority == "a.example")
+}
+
+// CONNECT asks for a tunnel the server does not open: 501 Not Implemented
+// (RFC 9110 sections 9.3.6 and 15.6.2), whatever its target or version, and
+// never a 400 for an authority-form it does not parse. The method is
+// case-sensitive: "connect" is another method, and its target is checked.
+@(test)
+request_connect_is_not_implemented :: proc(t: ^testing.T) {
+	storage: [8]http.Header
+	for wire in ([]string {
+			"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+			"CONNECT example.com:443 HTTP/1.1\r\n\r\n",
+			"CONNECT [::1]:8443 HTTP/1.1\r\nHost: [::1]:8443\r\n\r\n",
+			"CONNECT / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			"CONNECT example.com:443 HTTP/1.0\r\n\r\n",
+		}) {
+		_, status := request_head_decode(wire, storage[:])
+		testing.expectf(t, status == .Not_Implemented, "%q: %v", wire, status)
+		_, status = request_head_decode_framed(wire, storage[:])
+		testing.expectf(t, status == .Not_Implemented, "%q framed: %v", wire, status)
+	}
+	_, status := request_head_decode("connect example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n", storage[:])
+	testing.expect_value(t, status, http.HTTP_Status.Bad_Request)
+	// A version the server does not speak is still a 505 first.
+	_, status = request_head_decode("CONNECT example.com:443 HTTP/2.0\r\n\r\n", storage[:])
+	testing.expect_value(t, status, http.HTTP_Status.HTTP_Version_Not_Supported)
 }
 
 // A frame is accepted only when decode completes it. Truncation stays incomplete
@@ -211,7 +598,9 @@ h1_gate_response_frames :: proc(t: ^testing.T) {
 	_, consumed, err := response_header_decode(partial)
 	testing.expect(t, err == .Header_Incomplete && consumed == 0, "truncated response head accepted")
 
-	oversize: [http.MAX_HEADER_SIZE + 1]u8
+	// The decoder's ceiling is the largest head a client may be configured
+	// to take (the exchange bounds it further).
+	oversize: [http.MAX_RECEIVED_HEADER_SIZE + 1]u8
 	for &c in oversize {
 		c = 'x'
 	}
@@ -222,7 +611,7 @@ h1_gate_response_frames :: proc(t: ^testing.T) {
 	_, consumed, err = response_header_decode(oversize[:])
 	testing.expect(t, err == .Header_Oversized && consumed == 0, "oversize response head accepted")
 
-	open: [http.MAX_HEADER_SIZE]u8
+	open: [http.MAX_RECEIVED_HEADER_SIZE]u8
 	for &c in open {
 		c = 'y'
 	}
@@ -232,6 +621,28 @@ h1_gate_response_frames :: proc(t: ^testing.T) {
 	malformed := transmute([]u8)string("HTTP/1.1 99 X\r\n\r\n")
 	_, consumed, err = response_header_decode(malformed)
 	testing.expect(t, err == .Invalid_Status && consumed == 0, "malformed status accepted")
+
+	// An empty reason phrase, with or without its space (RFC 9112 section 4
+	// requires the space; senders that drop it are common).
+	for line in ([]string{"HTTP/1.1 200\r\n\r\n", "HTTP/1.1 200 \r\n\r\n"}) {
+		bare, bare_consumed, bare_err := response_header_decode(transmute([]u8)line)
+		testing.expectf(t, bare_err == nil && bare_consumed == len(line) && bare.status == 200, "%q: %v", line, bare_err)
+	}
+	// RFC 9110 section 15: 600-999 is a final response, treated as a 5xx and
+	// handed over as sent; 000-099 and anything but three digits fail.
+	for line in ([]string{"HTTP/1.1 600 Odd\r\nContent-Length: 2\r\n\r\n", "HTTP/1.1 999\r\nContent-Length: 2\r\n\r\n"}) {
+		high, high_consumed, high_err := response_header_decode(transmute([]u8)line)
+		testing.expectf(t, high_err == nil && high_consumed == len(line), "%q: %v", line, high_err)
+		testing.expect(t, (high.status == 600 || high.status == 999) && high.framing == .Length && high.content_length == 2)
+	}
+	// D2-60: two SP after the version is no status line (RFC 9112 section 4
+	// warns that leniency here enables response splitting); Go accepts it.
+	_, _, spaced_err := response_header_decode(transmute([]u8)string("HTTP/1.1  200 OK\r\n\r\n"))
+	testing.expect(t, spaced_err == .Invalid_Status, "two SP after the version")
+	for line in ([]string{"HTTP/1.1 20\r\n\r\n", "HTTP/1.1 2000\r\n\r\n", "HTTP/1.1 200x\r\n\r\n", "HTTP/1.1 000\r\n\r\n", "HTTP/1.1 099\r\n\r\n", "HTTP/1.1 -10\r\n\r\n"}) {
+		_, _, bad_err := response_header_decode(transmute([]u8)line)
+		testing.expectf(t, bad_err == .Invalid_Status, "%q: %v", line, bad_err)
+	}
 
 	ok := transmute([]u8)string("HTTP/1.1 204 No Content\r\n\r\n")
 	head: Response_Head
@@ -274,7 +685,7 @@ h1_gate_request_frames :: proc(t: ^testing.T) {
 	head, status := request_head_decode(truncated, storage[:])
 	testing.expect(t, status != .None && head.method == "", "truncated request head accepted")
 
-	raw: [http.MAX_HEADER_SIZE]u8
+	raw: [http.MAX_RECEIVED_HEADER_SIZE]u8
 	for &c in raw {
 		c = 'A'
 	}
@@ -500,26 +911,45 @@ content_encoding_bounds_and_atomic_rejection :: proc(t: ^testing.T) {
 	testing.expect(t, bytes.equal(buffer[:], before[:]))
 }
 
+// A caller's Accept-Encoding goes out as given, in place of the encoder's
+// (the client then decodes nothing for that request).
 @(test)
-content_encoding_reserved_headers_and_aliases :: proc(t: ^testing.T) {
+content_encoding_caller_accept_goes_out_as_given :: proc(t: ^testing.T) {
 	buffer: [256]u8
 
 	for name in ([]string{"Accept-Encoding", "accept-encoding"}) {
-		for &b in buffer {
-			b = 'x'
-		}
-
-		before := buffer
 		n, error := request_encode_content(
 			buffer[:],
 			{url = "http://example.test", headers = {{name, "br"}}},
 			.Close,
 			.Gzip,
 		)
-		testing.expect_value(t, n, 0)
-		testing.expect_value(t, error, .Reserved_Header)
-		testing.expect(t, bytes.equal(buffer[:], before[:]))
+		testing.expect_value(t, error, nil)
+		testing.expect_value(
+			t,
+			string(buffer[:n]),
+			fmt.tprintf("GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n%s: br\r\n\r\n", name),
+		)
 	}
+}
+
+// A Range request offers identity alone, whatever the client decodes: a
+// range of a coded representation cannot be decoded on its own (D2-11).
+@(test)
+content_encoding_range_offers_identity :: proc(t: ^testing.T) {
+	buffer: [256]u8
+	n, error := request_encode_profile(buffer[:], {url = "http://example.test", headers = {{"Range", "bytes=0-9"}}}, .Close, {.Gzip, .Brotli})
+	testing.expect_value(t, error, nil)
+	testing.expect_value(
+		t,
+		string(buffer[:n]),
+		"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\nAccept-Encoding: identity\r\nRange: bytes=0-9\r\n\r\n",
+	)
+}
+
+@(test)
+content_encoding_reserved_headers_and_aliases :: proc(t: ^testing.T) {
+	buffer: [256]u8
 
 	url := "http://example.test"
 	copy(buffer[:], transmute([]u8)url)
@@ -1011,6 +1441,14 @@ REQUESTS :: [?]Request_Case {
 	{"empty Host", "GET / HTTP/1.1\r\nHost: \r\n\r\n", 400},
 	{"Host path", "GET / HTTP/1.1\r\nHost: example.com/path\r\n\r\n", 400},
 	{"Host port overflow", "GET / HTTP/1.1\r\nHost: example.com:65536\r\n\r\n", 400},
+	// An empty port and port 0 name no service: refused, as url_parse refuses
+	// them in a URL (both share url_authority_parse).
+	{"Host empty port", "GET / HTTP/1.1\r\nHost: example.com:\r\n\r\n", 400},
+	{"Host port 0", "GET / HTTP/1.1\r\nHost: example.com:0\r\n\r\n", 400},
+	{"IPv6 Host empty port", "GET / HTTP/1.1\r\nHost: [::1]:\r\n\r\n", 400},
+	{"IPv6 Host port 0", "GET / HTTP/1.1\r\nHost: [::1]:0\r\n\r\n", 400},
+	{"absolute-form empty port", "GET http://example.com:/ HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"absolute-form port 0", "GET http://example.com:0/ HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
 	{"root-dot Host", "GET / HTTP/1.1\r\nHost: example.com.:8080\r\n\r\n", 0},
 	{"IPv6 Host", "GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n", 0},
 	{"IPv6 Host with IPv4 tail", "GET / HTTP/1.1\r\nHost: [::ffff:10.0.0.255]\r\n\r\n", 0},
@@ -1042,15 +1480,126 @@ REQUESTS :: [?]Request_Case {
 	{"legacy duplicate Host", "GET / HTTP/1.0\r\nHost: a.example\r\nHost: a.example\r\n\r\n", 400},
 	{"legacy transfer coding", "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", 400},
 	{"unsupported version", "GET / HTTP/2.0\r\nHost: example.com\r\n\r\n", 505},
-	{"unsupported minor version", "GET / HTTP/1.2\r\nHost: example.com\r\n\r\n", 505},
+	{"later minor version", "GET / HTTP/1.2\r\nHost: example.com\r\n\r\n", 0},
+	{"later minor version without Host", "GET / HTTP/1.9\r\n\r\n", 400},
+	{"version 0.9", "GET / HTTP/0.9\r\nHost: example.com\r\n\r\n", 505},
 	{"malformed version", "GET / HTTP/1.10\r\nHost: example.com\r\n\r\n", 400},
+	// D2-60: the choices where Cowboy, Envoy or Go answer otherwise, kept
+	// and pinned (each is RFC-permitted; the connection closes in every case).
+	{"version with a zero too many", "GET / HTTP/1.00\r\nHost: example.com\r\n\r\n", 400},
+	{"empty version", "GET / \r\nHost: example.com\r\n\r\n", 400},
+	{"500-octet Host", "GET / HTTP/1.1\r\nHost: " + HOST_500 + "\r\n\r\n", 400},
+	{"Transfer-Encoding over two lines", "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n", 400},
 	{"lowercase version", "GET / http/1.1\r\nHost: example.com\r\n\r\n", 400},
 	{"leading empty line", "\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
 	{"leading empty lines", "\r\n\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
 	{"only empty lines", "\r\n\r\n", 400},
 	{"leading bare LF", "\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"bare LF after leading CRLF", "\r\n\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"LF-only head", "GET / HTTP/1.1\nHost: example.com\n\n", 400},
+	{"bare LF ends the request line", "GET / HTTP/1.1\nHost: example.com\r\n\r\n", 400},
+	{"bare LF ends a field line", "GET / HTTP/1.1\r\nHost: example.com\nX: y\r\n\r\n", 400},
+	{"bare LF ends the last field line", "GET / HTTP/1.1\r\nHost: example.com\n\r\n", 400},
+	{"bare LF inside a value", "GET / HTTP/1.1\r\nHost: example.com\r\nX: a\nb\r\n\r\n", 400},
+	{"bare LF blank line", "GET / HTTP/1.1\r\nHost: example.com\r\n\n", 400},
+	{"CR LF LF ends the head", "GET / HTTP/1.1\r\nHost: example.com\r\n\n\r\n\r\n", 400},
+	{"length list of equal values", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1, 1\r\n\r\n", 400},
+	{"length list without OWS", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1,1\r\n\r\n", 400},
+	{"length list of different values", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1, 2\r\n\r\n", 400},
+	{
+		"repeated equal length lines",
+		"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+		400,
+	},
 	{"fragment target", "GET /#bad HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"backslash in path", "GET /a\\b HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"backslash in query", "GET /a?b=\\c HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
+	{"0x80 in path", "GET /caf\xc3\xa9 HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"0xff in query", "GET /?q=\xff HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"browser brackets and bar", "GET /a[]|b?a[]=1&q=a|b HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
+	{"printable ASCII outside RFC 3986", "GET /{x}^`\"<>?{y}^` HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
+	{"lone and malformed percent", "GET /100%/%GG?p=%Z HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
+	{"absolute-form backslash in path", "GET http://example.com/a\\b HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"name with HTAB before colon", "GET / HTTP/1.1\r\nHost: example.com\r\nFoo\t: bar\r\n\r\n", 400},
+	{"name with SP inside", "GET / HTTP/1.1\r\nHost: example.com\r\nFo o: bar\r\n\r\n", 400},
+	{"name with quote", "GET / HTTP/1.1\r\nHost: example.com\r\nFo\"o: bar\r\n\r\n", 400},
+	{"name with NUL", "GET / HTTP/1.1\r\nHost: example.com\r\nFo\x00o: bar\r\n\r\n", 400},
+	{"name with 0x80", "GET / HTTP/1.1\r\nHost: example.com\r\nFo\x80o: bar\r\n\r\n", 400},
+	{"name with 0xff", "GET / HTTP/1.1\r\nHost: example.com\r\nFo\xffo: bar\r\n\r\n", 400},
+	{"empty name", "GET / HTTP/1.1\r\nHost: example.com\r\n: bar\r\n\r\n", 400},
+	{"field line without colon", "GET / HTTP/1.1\r\nHost: example.com\r\nFoo bar\r\n\r\n", 400},
+	{"whitespace before the first field", "GET / HTTP/1.1\r\n Host: example.com\r\n\r\n", 400},
+	{"tab before the first field", "GET / HTTP/1.1\r\n\tHost: example.com\r\n\r\n", 400},
+	{"NUL in value", "GET / HTTP/1.1\r\nHost: example.com\r\nX: a\x00b\r\n\r\n", 400},
+	{"bare CR in value", "GET / HTTP/1.1\r\nHost: example.com\r\nX: a\rb\r\n\r\n", 400},
+	{"DEL in value", "GET / HTTP/1.1\r\nHost: example.com\r\nX: a\x7fb\r\n\r\n", 400},
+	{"obs-text in value", "GET / HTTP/1.1\r\nHost: example.com\r\nX: caf\xe9 \x80\xff\r\n\r\n", 0},
+	{"SP and HTAB inside value", "GET / HTTP/1.1\r\nHost: example.com\r\nX: a b\tc\r\n\r\n", 0},
+	{"double SP after method", "GET  / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"double SP before version", "GET /  HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"HTAB separators", "GET\t/\tHTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"HTAB after method", "GET\t/ HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"junk after version", "GET / HTTP/1.1 x\r\nHost: example.com\r\n\r\n", 400},
+	{"trailing SP after version", "GET / HTTP/1.1 \r\nHost: example.com\r\n\r\n", 400},
+	{"missing target", "GET HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"empty target", "GET  HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"empty method", " / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"CR inside target", "GET /a\rb HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"CR inside method", "G\rET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"CR before version", "GET /\r HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"method with @", "G@T / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"method with (", "GE(T / HTTP/1.1\r\nHost: example.com\r\n\r\n", 400},
+	{"plus-signed length", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: +1\r\n\r\n", 400},
+	{"hex length", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0x1\r\n\r\n", 400},
+	{"length with inner SP", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1 2\r\n\r\n", 400},
+	{"decimal-point length", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1.0\r\n\r\n", 400},
+	{"alphabetic length", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: abc\r\n\r\n", 400},
+	{"empty length", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: \r\n\r\n", 400},
+	{"empty length then valid", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length:\r\nContent-Length: 1\r\n\r\n", 400},
+	{"length with trailing OWS", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 6 \r\n\r\n", 0},
+	{"length with leading zeros", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 007\r\n\r\n", 0},
+	{"u64-max length", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 18446744073709551615\r\n\r\n", 400},
+	{"Host port with letters", "GET / HTTP/1.1\r\nHost: a:80abc\r\n\r\n", 400},
+	{"IPv6 Host port without colon", "GET / HTTP/1.1\r\nHost: [::1]80\r\n\r\n", 400},
+	{"Host with two ports", "GET / HTTP/1.1\r\nHost: a:80:80\r\n\r\n", 400},
+	{"absolute-form port with letters", "GET http://a:80abc/ HTTP/1.1\r\nHost: a\r\n\r\n", 400},
+	{"lowercase method", "get / HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
+	{"extension method", "PURGE / HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
+	{"WebDAV method", "PROPFIND / HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
+	// Host and authority edges (RFC 9112 section 3.2, RFC 3986 section 3.2).
+	{"Host with port and no host", "GET / HTTP/1.1\r\nHost: :80\r\n\r\n", 400},
+	{"Host port 1", "GET / HTTP/1.1\r\nHost: localhost:1\r\n\r\n", 0},
+	{"Host port 65535", "GET / HTTP/1.1\r\nHost: localhost:65535\r\n\r\n", 0},
+	{"uppercase absolute-form host", "GET http://LoCaLHOsT/ HTTP/1.1\r\nHost: LoCaLHOsT\r\n\r\n", 0},
+	{"Host with pipes", "GET / HTTP/1.1\r\nHost: ho|st|\r\n\r\n", 400},
+	{"63-octet label", "GET / HTTP/1.1\r\nHost: " + LABEL_63 + ".example\r\n\r\n", 0},
+	{"64-octet label", "GET / HTTP/1.1\r\nHost: " + LABEL_63 + "a.example\r\n\r\n", 400},
+	{"253-octet host", "GET / HTTP/1.1\r\nHost: " + HOST_253 + "\r\n\r\n", 0},
+	{"254-octet host", "GET / HTTP/1.1\r\nHost: " + HOST_253 + "a\r\n\r\n", 400},
+	{"absolute-form 64-octet label", "GET http://" + LABEL_63 + "a.example/ HTTP/1.1\r\nHost: a\r\n\r\n", 400},
+	{"absolute-form 254-octet host", "GET http://" + HOST_253 + "a/ HTTP/1.1\r\nHost: a\r\n\r\n", 400},
+	{"absolute-form 253-octet host", "GET http://" + HOST_253 + "/ HTTP/1.1\r\nHost: a\r\n\r\n", 0},
+	// reg-name labels take '_' and '~' (RFC 3986 section 3.2.2); an empty
+	// Host, an IPv6 zone ID and a port above 65535 stay refused.
+	{"Host with underscore", "GET / HTTP/1.1\r\nHost: _dmarc.my_host.example\r\n\r\n", 0},
+	{"Host with tilde", "GET / HTTP/1.1\r\nHost: a~b.example:8080\r\n\r\n", 0},
+	{"absolute-form underscore", "GET http://a_b.example/ HTTP/1.1\r\nHost: a_b.example\r\n\r\n", 0},
+	{"Host label starting with -", "GET / HTTP/1.1\r\nHost: -a.example\r\n\r\n", 400},
+	{"Host zone ID", "GET / HTTP/1.1\r\nHost: [fe80::1%25eth0]\r\n\r\n", 400},
+	{"Host port 65536 with leading zeros", "GET / HTTP/1.1\r\nHost: a:0065536\r\n\r\n", 400},
+	{"Host port 99999", "GET / HTTP/1.1\r\nHost: a:99999\r\n\r\n", 400},
+	// An origin-form path may start with "//": it is a path, never an
+	// authority (RFC 9110 section 4.1, RFC 9112 section 3.2.1).
+	{"origin-form starting with //", "GET //user@host/is/a/path/ HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},
+	// A field value may be empty (RFC 9110 section 5.5).
+	{"empty field value", "GET / HTTP/1.1\r\nHost: example.com\r\nX:\r\n\r\n", 0},
 }
+
+// A 63-octet DNS label and a 253-octet name, the bounds RFC 1035 section
+// 2.3.4 sets (a name is 255 octets on the wire, 253 as text).
+LABEL_63 :: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+HOST_500 :: HOST_253 + "." + HOST_253[:246]
+HOST_253 :: LABEL_63 + "." + LABEL_63 + "." + LABEL_63 + "." + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 // The Upgrade profile writes the caller's Upgrade field and Connection: Upgrade.
 @(test)
@@ -1091,7 +1640,7 @@ request_profile_upgrade_rules :: proc(t: ^testing.T) {
 		{.Upgrade, {{"Upgrade", "  "}}, .Invalid_Header},
 		{.Upgrade, {{"Upgrade", "h2c"}, {"upgrade", "websocket"}}, .Invalid_Header},
 		{.Upgrade, {{"Upgrade", "h2c"}, {"Connection", "close"}}, .Reserved_Header},
-		{.Upgrade, {{"Upgrade", "h2c"}, {"Accept-Encoding", "br"}}, .Reserved_Header},
+		{.Upgrade, {{"Upgrade", "h2c"}, {"Transfer-Encoding", "chunked"}}, .Reserved_Header},
 		{.Upgrade, {{"Upgrade", "h2c"}}, .None},
 	}
 	buffer: [512]u8
@@ -1245,4 +1794,39 @@ buffered_default_keeps_existing_request_bytes :: proc(t: ^testing.T) {
 	request.headers = []http.Header{{string(large), "v"}}
 	_, error = request_encode(buffer[:], request, 1)
 	testing.expect_value(t, error, .Header_Oversized)
+}
+
+// SP and HTAB at either end of a field value are not part of it (RFC 9110
+// section 5.5): the request encoder and the trailer encoder write each value
+// without them, as HTTP/2 and HTTP/3 send it. Other control bytes stay refused.
+@(test)
+request_encoders_trim_padded_field_values :: proc(t: ^testing.T) {
+	storage: [512]u8
+	request := http.Request {
+		method  = .GET,
+		url     = "http://example.test/",
+		headers = {{"X-A", " a"}, {"X-B", "b \t"}, {"X-C", "\t c d "}},
+	}
+	n, error := request_encode(storage[:], request)
+	testing.expect_value(t, error, nil)
+	wire := string(storage[:n])
+	testing.expectf(t, strings.has_suffix(wire, "\r\nX-A: a\r\nX-B: b\r\nX-C: c d\r\n\r\n"), "%q", wire)
+	// The encoded length is the trimmed one: it fits exactly.
+	fit, fit_error := request_encode(storage[:n], request)
+	testing.expect_value(t, fit_error, nil)
+	testing.expect_value(t, fit, n)
+
+	upgrade := http.Request {
+		method  = .GET,
+		url     = "http://example.test/",
+		headers = {{"Upgrade", " websocket\t"}},
+	}
+	n, error = request_encode_profile(storage[:], upgrade, .Upgrade, {})
+	testing.expect_value(t, error, nil)
+	testing.expect(t, strings.contains(string(storage[:n]), "\r\nUpgrade: websocket\r\n"))
+
+	for value in ([]string{" a\r\n", "\x00 ", " \x7f"}) {
+		_, refused := request_encode(storage[:], {method = .GET, url = "http://example.test/", headers = {{"X-A", value}}})
+		testing.expectf(t, refused == http.HTTP_Error.Invalid_Header, "%q: %v", value, refused)
+	}
 }

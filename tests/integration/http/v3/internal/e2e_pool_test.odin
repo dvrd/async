@@ -75,6 +75,7 @@ e2e_more_origins_than_lanes :: proc(t: ^testing.T) {
 		testing.expectf(t, f.calls == requests[index], "origin %d: %d handler calls for %d requests", index, f.calls, requests[index])
 		testing.expectf(t, f.live == 0, "origin %d: %d handler calls unreleased", index, f.live)
 		testing.expectf(t, f.death_count == 0, "origin %d ended a connection: %v", index, f.deaths[:f.death_count])
+		testing.expectf(t, f.graceful_closes > 0, "origin %d never saw a lane given up gracefully", index)
 		sync.unlock(&f.lock)
 	}
 

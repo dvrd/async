@@ -30,6 +30,8 @@ persistence_response_literal_reuse_matrix :: proc(t: ^testing.T) {
 		{"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n", "GET", false},
 		{"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n", "HEAD", false},
 		{"HTTP/1.1 204 No Content\r\n\r\n", "GET", true},
+		// A 204 ends at its head; a Content-Length of 0 changes nothing.
+		{"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", "GET", true},
 		{"HTTP/1.1 304 Not Modified\r\n\r\n", "GET", true},
 		{"HTTP/1.1 100 Continue\r\n\r\n", "GET", false},
 		{"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n", "GET", false},
@@ -102,6 +104,9 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 	_, error := request_encode_content(wire[:], {method = .GET, url = "http://example.test"}, .Keep_Alive, .Identity)
 	testing.expect_value(t, error, nil)
 
+	// A member that is not a token is a persistence signal the client cannot
+	// read: the response stands and the connection closes after it (RFC 9110
+	// section 5.6.1). A value that is no field value at all stays an error.
 	for value in ([]string {
 			"bad token",
 			"\"close\"",
@@ -109,7 +114,8 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 			"close;foo",
 			"keep-alive=1",
 			"close, bad token",
-			"keep-alive, clo\x00se",
+			"keep-alive, @invalid",
+			"jndi{ldap127",
 		}) {
 		head := Response_Head {
 			status       = 200,
@@ -118,6 +124,17 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 			header_count = 1,
 		}
 		head.headers[0] = {"Connection", value}
+		allowed, e := response_reuse_allowed(&head, "GET")
+		testing.expectf(t, !allowed && e == nil, "%q: %v %v", value, allowed, e)
+	}
+	{
+		head := Response_Head {
+			status       = 200,
+			version      = "HTTP/1.1",
+			framing      = .Length,
+			header_count = 1,
+		}
+		head.headers[0] = {"Connection", "keep-alive, clo\x00se"}
 		allowed, e := response_reuse_allowed(&head, "GET")
 		testing.expect(t, !allowed && e != nil)
 	}
@@ -134,7 +151,20 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 		testing.expect(t, !allowed && e != nil)
 	}
 
-	for status in ([]int{99, 600}) {
+	// 600-999 is a final response a client treats as a 5xx (RFC 9110
+	// section 15); below 100 and above 999 is no status.
+	for status in ([]int{600, 999}) {
+		head := Response_Head {
+			status  = status,
+			version = "HTTP/1.1",
+			framing = .Length,
+		}
+
+		allowed, e := response_reuse_allowed(&head, "GET")
+		testing.expect(t, allowed && e == nil)
+	}
+
+	for status in ([]int{99, 1000}) {
 		head := Response_Head {
 			status  = status,
 			version = "HTTP/1.1",
@@ -384,6 +414,16 @@ response_field_faults_name_the_refused_field :: proc(t: ^testing.T) {
 			{{"X-Test", "ok"}, .Close, 0, .None},
 			{{"bad name", "x"}, .Close, 0, .Invalid_Name},
 			{{"X-Test", "bad\nvalue"}, .Close, 0, .Invalid_Value},
+			{{"X-Test", "bad\x00value"}, .Close, 0, .Invalid_Value},
+			{{"X-Test", "bad\x7fvalue"}, .Close, 0, .Invalid_Value},
+			{{"X-Test", "bad\rvalue"}, .Close, 0, .Invalid_Value},
+			{{"X-Test", "bad\r\nSet-Cookie: x"}, .Close, 0, .Invalid_Value},
+			{{"X-Test", "a b\tc caf\xe9"}, .Close, 0, .None},
+			{{"", "x"}, .Close, 0, .Invalid_Name},
+			{{"X-Te\x00st", "x"}, .Close, 0, .Invalid_Name},
+			{{"X-Te\x7fst", "x"}, .Close, 0, .Invalid_Name},
+			{{"X-Test:", "x"}, .Close, 0, .Invalid_Name},
+			{{"X-Test\r\nY", "x"}, .Close, 0, .Invalid_Name},
 			{{"connection", "close"}, .Close, 0, .Reserved},
 			{{"TE", "trailers"}, .Keep_Alive, 0, .Reserved},
 			{{"Content-Length", "12"}, .Keep_Alive, 12, .None},
@@ -586,4 +626,88 @@ stream_response_framing_is_explicit_and_bounded :: proc(t: ^testing.T) {
 		testing.expect_value(t, e, .Reserved_Header)
 		testing.expect_value(t, buffer[0], u8(42))
 	}
+}
+
+// SP and HTAB at either end of a field value are not part of it (RFC 9110
+// section 5.5): the encoder writes each value without them, so a handler's
+// padded value goes out as HTTP/2 and HTTP/3 send it. Other control bytes
+// stay refused.
+@(test)
+server_profile_trims_padded_field_values :: proc(t: ^testing.T) {
+	buffer: [512]u8
+	head := http.Response_Head {
+		status         = 200,
+		content_length = 2,
+		headers        = {{"X-A", " a"}, {"X-B", "b\t"}, {"X-C", " \tc d \t"}, {"X-E", "  "}, {"Content-Length", " 2 "}},
+	}
+	n, error := response_head_encode_profile(buffer[:], head, .Keep_Alive)
+	testing.expect_value(t, error, nil)
+	testing.expect_value(
+		t,
+		string(buffer[:n]),
+		"HTTP/1.1 200 OK\r\nX-A: a\r\nX-B: b\r\nX-C: c d\r\nX-E: \r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n",
+	)
+	// The bound counts the trimmed value.
+	fit, fit_error := response_head_encode_profile(buffer[:n], head, .Keep_Alive, max_bytes = n)
+	testing.expect_value(t, fit_error, nil)
+	testing.expect_value(t, fit, n)
+
+	streamed, stream_error := response_stream_head_encode(buffer[:], {status = 200, content_length = -1, headers = {{"X-A", "\ta "}}}, .Keep_Alive)
+	testing.expect_value(t, stream_error, nil)
+	testing.expect(t, strings.contains(string(buffer[:streamed]), "\r\nX-A: a\r\n"))
+
+	upgraded, upgrade_error := response_head_encode_profile(buffer[:], {status = 101, content_length = -1, headers = {{"Upgrade", " websocket "}}}, .Upgrade)
+	testing.expect_value(t, upgrade_error, nil)
+	testing.expect(t, strings.contains(string(buffer[:upgraded]), "\r\nUpgrade: websocket\r\n"))
+
+	for value in ([]string{" a\r\n", "\x00 ", " a\x7f", "\nX"}) {
+		_, refused := response_head_encode_profile(buffer[:], {status = 200, content_length = 0, headers = {{"X-A", value}}}, .Close)
+		testing.expectf(t, refused == http.HTTP_Error.Invalid_Header, "%q: %v", value, refused)
+	}
+	testing.expect_value(t, response_field_fault({"Content-Length", "\t7 "}, .Close, 7), Response_Field_Fault.None)
+	testing.expect_value(t, response_field_fault({"Upgrade", " \t "}, .Upgrade, -1), Response_Field_Fault.Upgrade_Empty)
+	testing.expect_value(t, response_field_fault({"X", " \r "}, .Close, -1), Response_Field_Fault.Invalid_Value)
+}
+
+// date goes out as the Date field right after the status line of a final
+// response (RFC 9110 section 6.6.1); a 101 carries none, a handler's own Date
+// field replaces it, and a value that is no field value is refused.
+@(test)
+response_encoders_write_the_date_field :: proc(t: ^testing.T) {
+	DATE :: "Sun, 06 Nov 1994 08:49:37 GMT"
+	dst: [256]u8
+	n, e := response_head_encode_profile(dst[:], {status = 200, content_length = 2}, .Keep_Alive, date = DATE)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 200 OK\r\nDate: " + DATE + "\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n")
+	n, e = response_stream_head_encode(dst[:], {status = 404, content_length = -1}, .Close, date = DATE)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 404 Not Found\r\nDate: " + DATE + "\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+	n, e = response_head_encode_profile(dst[:], {status = 101, content_length = -1, headers = {{"Upgrade", "x"}}}, .Upgrade, date = DATE)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n")
+	n, e = response_head_encode_profile(dst[:], {status = 200, content_length = 0, headers = {{"date", "Mon, 07 Nov 1994 08:49:37 GMT"}}}, .Close, date = DATE)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 200 OK\r\ndate: Mon, 07 Nov 1994 08:49:37 GMT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	_, e = response_head_encode_profile(dst[:], {status = 200, content_length = 0}, .Close, date = "a\r\nb")
+	testing.expect_value(t, e, http.Error(.Invalid_Header))
+	// The date counts toward max_bytes.
+	plain, _ := response_head_encode_profile(dst[:], {status = 200, content_length = 0}, .Close)
+	_, e = response_head_encode_profile(dst[:], {status = 200, content_length = 0}, .Close, max_bytes = plain, date = DATE)
+	testing.expect_value(t, e, http.Error(.Header_Oversized))
+}
+
+// A status without a reason phrase in status_text keeps the SP before the
+// empty reason (RFC 9112 section 4); a 205 carries no content (RFC 9110
+// section 15.3.6).
+@(test)
+response_encoders_status_without_reason_and_205 :: proc(t: ^testing.T) {
+	dst: [256]u8
+	n, e := response_head_encode_profile(dst[:], {status = 428, content_length = 0}, .Close)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 428 \r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	_, e = response_head_encode_profile(dst[:], {status = 205, content_length = 3}, .Close)
+	testing.expect_value(t, e, http.Error(.Invalid_Content_Length))
+	n, e = response_head_encode_profile(dst[:], {status = 205, content_length = 0}, .Close)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, string(dst[:n]), "HTTP/1.1 205 \r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 }

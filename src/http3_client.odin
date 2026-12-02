@@ -62,10 +62,28 @@ H3_Pool_Config :: struct {
 	// h3_exchange_read fails with .Capacity (decode = .Decoded_Limit). Zero
 	// is max_response_body_bytes.
 	max_decoded_bytes:       i64,
+	// The octets of names and values a response head, or its trailers, may
+	// hold, advertised to the server in SETTINGS_MAX_FIELD_SECTION_SIZE; a
+	// larger one fails the exchange. Zero is H3_MAX_RESPONSE_HEAD_BYTES
+	// (64 KiB), the most; a negative value or one above it is
+	// .Invalid_Config.
+	max_head_bytes:          int,
 	// Codings to decode: accept-encoding is advertised when a request has
-	// none, and h3_exchange_read decodes a body sent with one of them. Zero
-	// decodes none.
+	// none, and h3_exchange_read decodes a body sent with one of them in its
+	// one content-encoding field. A request with its own accept-encoding
+	// decodes nothing. Zero decodes none.
 	decode:                  bit_set[Coding],
+	// Bounds the silence of a response body once its head arrived: a body
+	// read (h3_exchange_read) that finds nothing starts the timer, and every
+	// body octet the exchange takes in stops it, so only time the exchange
+	// waits on the server counts (an exchange whose caller does not read
+	// stops taking the body in, and QUIC's flow control holds the server
+	// back). On expiry the exchange fails with .Deadline_Exceeded and its
+	// stream is reset. A Client sets its own for its exchanges
+	// (Client_Config.body_idle_timeout). Zero is
+	// CLIENT_DEFAULT_BODY_IDLE_TIMEOUT; CLIENT_BODY_IDLE_OFF turns it off;
+	// any other negative value is .Invalid_Config.
+	body_idle_timeout:       time.Duration,
 	// Holds the lanes and every exchange's and tunnel's buffers. It is used
 	// from every task that runs on the pool, so it must be usable from every
 	// worker. Zero is context.allocator at h3_pool_init.
@@ -173,6 +191,7 @@ H3_Exchange :: struct {
 	_out:             []u8,
 	_out_n:           int,
 	_request_trailers: []http3.Field,
+	// The bytes of _request_trailers' names and values.
 	_trailer_names:   []u8,
 	_in:              []u8,
 	_in_at, _in_n:    int,
@@ -184,8 +203,18 @@ H3_Exchange :: struct {
 	_trailer_storage: []u8,
 	_decoder:         Body_Decoder,
 	_decoding:        bool,
+	// The request carried its own accept-encoding: nothing is decoded.
+	_decode_off:      bool,
 	_decode_done:     bool,
+	// A coded body octet reached the decoder: a coded body that ends before
+	// its first octet is an empty body, not a truncated one.
+	_coded_seen:      bool,
 	_on_wire:         bool,
+	// The body idle bound (H3_Pool_Config.body_idle_timeout, or the
+	// Client's), and its timer: armed by a body read that found nothing,
+	// zero again once body octets came in.
+	_idle_timeout:    time.Duration,
+	_idle:            Deadline,
 	_error:           Error,
 	_failure:         H3_Failure_Detail,
 }
@@ -339,6 +368,7 @@ h3_exchange_begin :: proc(
 		_allocator      = p._allocator,
 		_method         = request.method,
 		_content_length = content_length,
+		_idle_timeout   = p._config.body_idle_timeout,
 	}
 	context.allocator = x._allocator
 	sync.atomic_add(&p._users, 1)
@@ -379,6 +409,7 @@ h3_exchange_begin :: proc(
 	x._request.body_sink = &x._sink
 	x._request.max_response_bytes = int(p._config.max_response_body_bytes)
 	x._request.qpack = p._config.qpack
+	x._request.max_head_bytes = p._config.max_head_bytes
 	x._request.ecn = p._config.ecn
 	h3_target_request(&x._target, &x._request)
 	if !http3.client_request_valid(x._request) {
@@ -483,7 +514,6 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 	if x._state != .Running {
 		return .Done
 	}
-
 	p := x._pool
 	sync.lock(&p._mutex)
 	done, idle, e := http3.pool_exchange_step(&x._px)
@@ -497,6 +527,15 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 				h3_exchange_on_head(x, c, status)
 			}
 		}
+	}
+	if x._state == .Done {
+		// h3_exchange_on_head failed: the exchange ended, so it gives its lane
+		// back now rather than at h3_exchange_destroy.
+		http3.pool_exchange_end(&x._px)
+		x._begun = false
+		sync.unlock(&p._mutex)
+		h3_watch_close(&x._watch, &x._watched)
+		return .Done
 	}
 	if done {
 		if e == .None && c != nil {
@@ -518,6 +557,15 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 		sync.unlock(&p._mutex)
 		return .Yield
 	}
+	if x._idle != {} && deadline_expired(x._runtime, x._idle) {
+		// The body stayed silent past body_idle_timeout while the caller
+		// waited for it, and the lane has nothing more: the request is reset
+		// and its lane given back.
+		sync.unlock(&p._mutex)
+		h3_exchange_release(x)
+		h3_exchange_fail(x, .Deadline_Exceeded, .Deadline)
+		return .Done
+	}
 	if !x._watched {
 		if error := h3_watch_open(&x._watch, &x._watched, x._task, c); error != nil {
 			if x._begun {
@@ -532,7 +580,7 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 	wait, armed, write := http3.client_next_wait(c)
 	sync.unlock(&p._mutex)
 
-	result, error := h3_wait(x._runtime, x._watch, x._watched, wait, armed, write, {})
+	result, error := h3_wait(x._runtime, x._watch, x._watched, wait, armed, write, x._idle)
 	if error != nil {
 		h3_exchange_release(x)
 		h3_exchange_fail(x, error, .None)
@@ -573,9 +621,11 @@ h3_exchange_write :: proc(x: ^H3_Exchange, data: []u8) -> (int, Error) {
 	return n, {}
 }
 
-// Ends the request body, with trailers (names lowercased, checked as HTTP
-// fields; nil for none). .Wrong_Phase when the body is shorter than the
-// declared content length; .Invalid_Config when a trailer is invalid.
+// Ends the request body, with trailers (names lowercased, values without the
+// SP and HTAB at either end, checked as HTTP fields; nil for none). Names and values are copied into the exchange, which
+// sends them later: the caller may free what it passed as soon as the call
+// returns. .Wrong_Phase when the body is shorter than the declared content
+// length; .Invalid_Config when a trailer is invalid.
 h3_exchange_finish :: proc(x: ^H3_Exchange, trailers: []http.Header = nil) -> Error {
 	if error := h3_exchange_check(x); error != nil {
 		return error
@@ -592,7 +642,7 @@ h3_exchange_finish :: proc(x: ^H3_Exchange, trailers: []http.Header = nil) -> Er
 	if len(trailers) > 0 {
 		bytes := 0
 		for header in trailers {
-			bytes += len(header.name)
+			bytes += len(header.name) + len(header.value)
 		}
 		fields, fields_error := make([]http3.Field, len(trailers), x._allocator)
 		names, names_error := make([]u8, bytes, x._allocator)
@@ -610,12 +660,15 @@ h3_exchange_finish :: proc(x: ^H3_Exchange, trailers: []http.Header = nil) -> Er
 				used += 1
 			}
 			name := string(names[start:used])
-			if !http.header_name_valid(name) || !http.header_value_valid(header.value) {
+			value := http.header_value_trim(header.value)
+			if !http.header_name_valid(name) || !http.header_value_valid(value) {
 				delete(fields, x._allocator)
 				delete(names, x._allocator)
 				return General_Error.Invalid_Config
 			}
-			fields[i] = {name, header.value, false}
+			value_start := used
+			used += copy(names[used:], value)
+			fields[i] = {name, string(names[value_start:used]), false}
 		}
 		x._request_trailers, x._trailer_names = fields, names
 	}
@@ -661,7 +714,11 @@ h3_exchange_read :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 		return 0, .Pending
 	}
 	if x._decoding {
-		return h3_exchange_decode(x, buffer)
+		n, read := h3_exchange_decode(x, buffer)
+		if read == .Pending {
+			h3_exchange_idle_arm(x)
+		}
+		return n, read
 	}
 	n := copy(buffer, x._in[x._in_at:x._in_n])
 	x._in_at += n
@@ -674,8 +731,18 @@ h3_exchange_read :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 	if len(buffer) == 0 {
 		return 0, {}
 	}
+	h3_exchange_idle_arm(x)
 
 	return 0, .Pending
+}
+
+// A body read found nothing: the body idle timer starts, unless it runs or
+// the exchange no longer runs on its lane.
+@(private)
+h3_exchange_idle_arm :: proc(x: ^H3_Exchange) {
+	if x._idle == {} && x._idle_timeout > 0 && x._state == .Running && !x._in_end {
+		x._idle = deadline_after(x._runtime, x._idle_timeout)
+	}
 }
 
 // The response trailers once the response completed; nil before or without
@@ -842,6 +909,7 @@ h3_tunnel_open :: proc(
 	}
 	t._connect = connect
 	t._request.qpack = p._config.qpack
+	t._request.max_head_bytes = p._config.max_head_bytes
 	t._request.ecn = p._config.ecn
 	h3_target_request(&t._target, &t._request)
 
@@ -864,7 +932,10 @@ h3_tunnel_open :: proc(
 		} else if e != .Capacity {
 			sync.unlock(&p._mutex)
 			h3_tunnel_free(t)
-			return h3_client_error(e)
+			// t holds nothing, but h3_tunnel_failure still says why.
+			t._error = h3_client_error(e)
+			t._failure.client = e
+			return t._error
 		}
 	}
 	sync.unlock(&p._mutex)
@@ -874,6 +945,7 @@ h3_tunnel_open :: proc(
 
 	if error := resolve_begin(&t._resolve, task, dial); error != nil {
 		h3_tunnel_free(t)
+		t._error = error
 		return error
 	}
 	t._resolving = true
@@ -1465,7 +1537,11 @@ h3_target_free :: proc(target: ^H3_Target, allocator: mem.Allocator) {
 // The exchange's fields; the length the capsule announces (-1: none).
 @(private)
 h3_exchange_fields :: proc(x: ^H3_Exchange, request: http.Request, content_length: i64) -> (i64, http.Error) {
-	accept := h2_accept_encoding(x._pool._config.decode)
+	// A caller's accept-encoding is sent as given and turns decoding off for
+	// the exchange; a Range request offers no coding.
+	caller_accept, ranged := http.request_coding_fields(request.headers)
+	x._decode_off = caller_accept
+	accept := "" if ranged else h2_accept_encoding(x._pool._config.decode)
 	if error := h3_target_fields(&x._target, request, content_length, "", accept); error != nil {
 		return -1, error
 	}
@@ -1613,7 +1689,9 @@ h3_exchange_on_head :: proc(x: ^H3_Exchange, c: ^http3.Client, status: int) {
 	}
 	method := "HEAD" if x._method == .HEAD else ""
 	decode := x._pool._config.decode
-	if decode == {} || !http.response_body_allowed(status, method) {
+	// A 206 carries a range of the coded representation, which cannot be
+	// decoded on its own (RFC 9110 section 15.3.7): it passes through.
+	if decode == {} || x._decode_off || status == 206 || !http.response_body_allowed(status, method) || !h2_one_content_encoding(headers) {
 		return
 	}
 	for header in headers {
@@ -1701,6 +1779,12 @@ h3_exchange_decode :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 		if len(input) == 0 && !x._in_end {
 			break
 		}
+		if len(input) == 0 && !x._coded_seen {
+			// Content-Encoding on an empty body: empty, as Go reads it.
+			x._decode_done = true
+			break
+		}
+		x._coded_seen = true
 		r := body_decoder_step(&x._decoder, input, buffer[read:], x._in_end)
 		if r.err != .None {
 			x._failure.decode = r.err
@@ -1781,6 +1865,9 @@ h3_sink_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, http3.Bod
 	}
 	n := copy(x._in[x._in_n:], chunk)
 	x._in_n += n
+	if n > 0 {
+		x._idle = {}
+	}
 	if n < len(chunk) {
 		return n, .Pending
 	}
@@ -2016,14 +2103,19 @@ h3_pool_config_resolve :: proc(config: H3_Pool_Config) -> (H3_Pool_Config, bool)
 	if result.allocator.procedure == nil {
 		result.allocator = context.allocator
 	}
+	idle, idle_valid := client_body_idle_resolve(result.body_idle_timeout)
+	result.body_idle_timeout = idle
 	valid :=
+		idle_valid &&
 		result.max_lanes >= 0 &&
 		result.max_lanes <= http3.POOL_CAP &&
 		http3.receive_buffer_valid(result.receive_buffer_bytes) &&
 		result.max_response_body_bytes > 0 &&
 		result.max_response_body_bytes <= http.MAX_BODY_SIZE &&
 		result.max_decoded_bytes > 0 &&
-		result.max_decoded_bytes <= http.MAX_BODY_SIZE
+		result.max_decoded_bytes <= http.MAX_BODY_SIZE &&
+		result.max_head_bytes >= 0 &&
+		result.max_head_bytes <= http3.CLIENT_HEAD_BYTES
 
 	return result, valid
 }

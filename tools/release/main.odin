@@ -79,9 +79,32 @@ version_next :: proc(version: Version, bump: Bump) -> Version {
 // commit_bump classifies one commit message by its conventional subject:
 // "type(scope)!: subject" is breaking and "feat(scope): subject" is a
 // feature. A "BREAKING CHANGE:" footer is also breaking.
+//
+// It reads a message as the Release async workflow does through git log:
+// the subject is the first paragraph, its lines joined by a space (%s), and
+// a footer counts only in the body after the first blank line (%b), as in
+// Conventional Commits. A "BREAKING CHANGE:" line directly under the subject
+// is part of the subject, not a footer.
 commit_bump :: proc(message: string) -> Bump {
 	remaining := message
-	subject, _ := strings.split_lines_iterator(&remaining)
+	joined := strings.builder_make(context.temp_allocator)
+	defer strings.builder_destroy(&joined)
+
+	for line in strings.split_lines_iterator(&remaining) {
+		trimmed := strings.trim_right_space(line)
+
+		if trimmed == "" {
+			break
+		}
+
+		if strings.builder_len(joined) > 0 {
+			strings.write_byte(&joined, ' ')
+		}
+
+		strings.write_string(&joined, trimmed)
+	}
+
+	subject := strings.to_string(joined)
 
 	for line in strings.split_lines_iterator(&remaining) {
 		if strings.has_prefix(line, "BREAKING CHANGE:") || strings.has_prefix(line, "BREAKING-CHANGE:") {

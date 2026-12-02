@@ -29,6 +29,10 @@ Shutdown_Stats :: struct {
 
 Lifecycle_Reset :: struct {
 	accepted, remote, wire_queued, event_queued, barrier_queued: bool,
+	// after_end: the peer reset with NO_ERROR after its END_STREAM, so what
+	// it sent is a complete message the stream keeps until read (RFC 9113
+	// section 8.1).
+	after_end:                                                   bool,
 	code:                                                        Error_Code,
 	wire_watermark:                                              u64,
 }
@@ -280,6 +284,7 @@ lifecycle_reset_accept :: proc(
 		wire_queued    = remote,
 		barrier_queued = remote,
 		code           = code,
+		after_end      = remote && code == .No_Error && info.state == .Half_Closed_Remote,
 	}
 	if !remote {
 		s._lifecycle.reset_wire_pending = true
@@ -365,10 +370,11 @@ lifecycle_parser_uses :: proc(s: ^Connection_State, handle: Stream_Handle) -> bo
 	return r._selected_handle == handle && r._phase == .Data
 }
 
-// What a closed stream still holds unread: a stream that ended cleanly
-// keeps its octets until the application reads them (it waits, .Events); a
-// reset, an outcome or an abort drops them and returns their connection
-// credit (receive_buffer_drop). receipts_done records that it holds none.
+// What a closed stream still holds unread: a stream that ended cleanly, or
+// that the peer reset with NO_ERROR after its END_STREAM, keeps its octets
+// until the application reads them (it waits, .Events); any other reset, an
+// outcome or an abort drops them and returns their connection credit
+// (receive_buffer_drop). receipts_done records that it holds none.
 lifecycle_receipt_step :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> Receive_Step {
 	life := &runtime._lifecycle
 
@@ -379,7 +385,7 @@ lifecycle_receipt_step :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -
 	buffer := &runtime._receive_buffer
 
 	if buffer._bytes > 0 || buffer._allocated > 0 {
-		if buffer._bytes > 0 && !life.reset.accepted && !life.outcome.pending && !life.outcome.emitted && !s._lifecycle.aborted {
+		if buffer._bytes > 0 && (!life.reset.accepted || life.reset.after_end) && !life.outcome.pending && !life.outcome.emitted && !s._lifecycle.aborted {
 			return {status = .Backpressure, reason = .Events}
 		}
 
@@ -408,6 +414,44 @@ lifecycle_unread_any :: proc(s: ^Connection_State) -> bool {
 	}
 
 	return false
+}
+
+// Whether a PING or SETTINGS queued after wire_watermark is still
+// unanswered: its acknowledgement will be a checkpoint after the watermark,
+// so a command waiting for one needs no barrier of its own. Generations and
+// watermarks grow together, so the newest pending one of each is enough.
+lifecycle_barrier_covers :: proc(s: ^Connection_State, wire_watermark: u64) -> bool {
+	if wire_watermark == 0 {
+		return false
+	}
+
+	p := &s._output._submission.ping
+
+	if p._count > 0 && p._records[p._index[p._count - 1]].wire_watermark > wire_watermark {
+		return true
+	}
+
+	pending := &s._local_settings
+
+	if pending._count > 0 {
+		last := (pending._head + pending._count - 1) % len(pending._records)
+
+		if s._output._submission.settings_marks[last].wire_watermark > wire_watermark {
+			return true
+		}
+	}
+
+	return false
+}
+
+// A checkpoint after wire_watermark: an outstanding barrier that covers it,
+// else a new one (lifecycle_barrier). Many resets queued together share one.
+lifecycle_barrier_after :: proc(s: ^Connection_State, wire_watermark: u64) -> Error {
+	if lifecycle_barrier_covers(s, wire_watermark) {
+		return {}
+	}
+
+	return lifecycle_barrier(s)
 }
 
 lifecycle_barrier :: proc(s: ^Connection_State) -> Error {
@@ -527,10 +571,19 @@ lifecycle_command_turn :: proc(s: ^Connection_State) -> bool {
 			continue
 		}
 
-		if !reset.barrier_queued && lifecycle_barrier(s) == nil {
-			reset.barrier_queued = true
+		if !reset.barrier_queued {
+			if lifecycle_barrier_after(s, life.close_wire_watermark) == nil {
+				reset.barrier_queued = true
+				lifecycle_unhold(s, runtime)
+				return true
+			}
+			// The RST_STREAM is queued, so live output can no longer overtake
+			// it; only its checkpoint waits, for a barrier slot that an
+			// acknowledgement frees. A hold kept until then would hold every
+			// DATA frame back for as long as the peer does not answer. The
+			// checkpoint is queued by lifecycle_reset_progress once a slot
+			// is free.
 			lifecycle_unhold(s, runtime)
-			return true
 		}
 	}
 
@@ -568,7 +621,7 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 			return {work_used = 1, status = .Yield}
 		}
 
-		error := lifecycle_barrier(s)
+		error := lifecycle_barrier_after(s, life.close_wire_watermark)
 
 		if error == nil {
 			reset.barrier_queued = true
@@ -629,25 +682,32 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 		return {status = .Ready}
 	}
 
+	info, _ := stream_map_get(&s._streams, handle)
+
 	if runtime._lifetime != nil || life.command_lifetime != nil {
 		lifecycle_defer_lifetime(s, &runtime._lifetime)
 		lifecycle_defer_lifetime(s, &life.command_lifetime)
 
-		if reset.barrier_queued {
+		if reset.barrier_queued || !info.grace {
 			lifecycle_command_settle(s, runtime)
 		}
 
 		return {work_used = 1, status = .Ready}
 	}
 
-	info, _ := stream_map_get(&s._streams, handle)
-
+	// A local reset whose checkpoint could not be queued yet. Its RST_STREAM
+	// is on the wire (the first step above), so no hold is kept without its
+	// barrier, whether taken here or when the reset was recorded: that would
+	// keep every DATA frame waiting for acknowledgements a peer may never
+	// send.
 	if info.grace && !reset.barrier_queued {
 		if error := lifecycle_hold(s, runtime); error != nil {
 			return {status = .Backpressure, reason = .Control}
 		}
 
-		if error := lifecycle_barrier(s); error != nil {
+		if error := lifecycle_barrier_after(s, life.close_wire_watermark); error != nil {
+			lifecycle_unhold(s, runtime)
+
 			return {status = .Backpressure, reason = .Control}
 		}
 
@@ -898,9 +958,8 @@ lifecycle_goaway_step :: proc(s: ^Connection_State) -> Receive_Step {
 // GOAWAY at once: for an endpoint whose peer opens no streams, such as a
 // client with push disabled, nothing can race it, and the shutdown does not
 // wait on the peer's PING answer. A stream the peer opens after that GOAWAY is
-// ignored, and the peer sees it as not processed. The HTTP/2 facades (the
-// server and the client in shared:async) use barrier = false, as Go's server
-// does.
+// ignored, and the peer sees it as not processed. The HTTP/2 facades in
+// shared:async use barrier = false, but for h2_server_shutdown.
 connection_shutdown_begin :: proc(c: ^Connection, barrier := true) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
@@ -1372,7 +1431,12 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		if s._lifecycle.aborted {
 			step = lifecycle_abort_stream(s, handle, runtime)
 		} else if info.state == .Closed {
-			if info.grace && !runtime._lifecycle.reset.barrier_queued && !runtime._lifecycle.active_command {
+			// A closed stream is a pending command until its checkpoint is
+			// queued (grace) and its lifetimes are released.
+			life := &runtime._lifecycle
+			unsettled :=
+				info.grace && !life.reset.barrier_queued || runtime._lifetime != nil || life.command_lifetime != nil
+			if unsettled && !life.active_command {
 				runtime._lifecycle.active_command = true
 				s._lifecycle.pending_commands += 1
 			}

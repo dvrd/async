@@ -37,6 +37,7 @@ DNS_Family :: rt.DNS_Family
 DNS_Status :: rt.DNS_Status
 DNS_Error :: rt.DNS_Error
 DNS_Config :: rt.DNS_Config
+DNS_RESOLUTION_DELAY :: rt.DNS_RESOLUTION_DELAY
 DNS_Workspace :: rt.DNS_Workspace
 DNS_Query :: rt.DNS_Query
 prepare_dns_ids :: rt.prepare_dns_ids
@@ -49,6 +50,9 @@ DNS_Connect :: rt.DNS_Connect
 begin_dns_connect :: rt.begin_dns_connect
 finish_dns_connect :: rt.finish_dns_connect
 close_dns_connect :: rt.close_dns_connect
+DNS_CONNECT_ATTEMPT_DELAY :: rt.DNS_CONNECT_ATTEMPT_DELAY
+DNS_CONNECT_MIN_ATTEMPT_DELAY :: rt.DNS_CONNECT_MIN_ATTEMPT_DELAY
+DNS_CONNECT_RACE :: rt.DNS_CONNECT_RACE
 
 // runtime/runtime.odin
 // The runtime's own causes, which are the facades' too: the root's Error
@@ -183,6 +187,7 @@ certificate_stats :: tls_api.certificate_stats
 // tls/server.odin, tls/handshake.odin
 Client_Hello_Info :: tls_api.Client_Hello_Info
 Get_Certificate :: tls_api.Get_Certificate
+client_hello_supports_certificate :: tls_api.client_hello_supports_certificate
 Certificate_Request_Info :: tls_api.Certificate_Request_Info
 Get_Client_Certificate :: tls_api.Get_Client_Certificate
 
@@ -197,6 +202,7 @@ Budget_Lease :: budget.Lease
 Budget_Limits :: budget.Limits
 Budget_Cost :: budget.Cost
 Budget_Snapshot :: budget.Snapshot
+Budget_Job_Phase :: budget.Job_Phase
 BUDGET_MAX_DEPTH :: budget.MAX_DEPTH
 budget_close :: budget.close
 budget_cost_of :: budget.cost_of
@@ -218,6 +224,9 @@ budget_managed :: budget.managed
 Budget_Binding :: budget.Binding
 Budget_Error :: budget.Error
 Budget_Allocator_Error :: budget.Allocator_Error
+Budget_Binding_Config :: budget.Config
+Budget_Stats :: budget.Stats
+Budget_Allocation_Info :: budget.Allocation_Info
 budget_allocate :: budget.allocate
 budget_allocation_info :: budget.allocation_info
 budget_allocator :: budget.allocator
@@ -276,6 +285,8 @@ http_url_parse :: http_api.url_parse
 http_url_is_websocket :: http_api.url_is_websocket
 HTTP_MAX_HEADER_SIZE :: http_api.MAX_HEADER_SIZE
 HTTP_MAX_HEADERS :: http_api.MAX_HEADERS
+HTTP_MAX_RECEIVED_HEADER_SIZE :: http_api.MAX_RECEIVED_HEADER_SIZE
+HTTP_MAX_RECEIVED_HEADERS :: http_api.MAX_RECEIVED_HEADERS
 HTTP_MAX_BODY_SIZE :: http_api.MAX_BODY_SIZE
 HTTP_DEFAULT_MAX_BODY_SIZE :: http_api.DEFAULT_MAX_BODY_SIZE
 HTTP_MAX_REDIRECTS :: http_api.MAX_REDIRECTS
@@ -316,6 +327,7 @@ H2_Error_Code :: http2_api.Error_Code
 // The names a host needs to configure a listener or a pool.
 
 H3_Idle_Config :: http3_api.Idle_Config
+H3_MAX_RESPONSE_HEAD_BYTES :: http3_api.CLIENT_HEAD_BYTES
 H3_Qpack_Config :: http3_api.Qpack_Config
 H3_Request_Phases :: http3_api.Request_Phase_Policy
 // The HTTP/3 client's causes. The root reports each as the root's Error

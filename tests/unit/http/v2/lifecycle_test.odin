@@ -104,6 +104,120 @@ crossing_feed :: proc(c: ^Connection, capture: ^Test_Receive_Capture, wire: []u8
 	return at, last
 }
 
+// Resets recorded together share a barrier: one PING or SETTINGS queued
+// after their RST_STREAMs checkpoints them all, so a burst of resets neither
+// runs out of barrier slots (pending_pings + pending_settings) nor holds the
+// output back until acknowledgements free one.
+@(test)
+h2_resets_recorded_together_share_one_barrier :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()) == nil)
+	test_send_start(t, &c, .Client)
+	test_local_ack(t, &c)
+	fields := test_send_fields()
+	tape: Test_Send_Tape
+	handles: [6]Stream_Handle
+	for i in 0 ..< len(handles) {
+		h, e := connection_open(&c, fields[:], true)
+		assert(e == nil)
+		handles[i] = h
+		test_send_output(t, &c, &tape)
+	}
+	for h in handles {
+		assert(connection_reset(&c, h, .Cancel) == nil)
+	}
+	capture: Test_Receive_Capture
+	for _ in 0 ..< 400 {
+		r := connection_lifecycle(&c, 8)
+		assert(r.error == nil)
+		_ = test_receive_output(&c, &capture)
+		_ = test_receive_events(&c, &capture)
+	}
+	barriers, resets, at := 0, 0, 0
+	for at < capture.output_n {
+		b := capture.output[at:capture.output_n]
+		n := int(b[0]) << 16 | int(b[1]) << 8 | int(b[2])
+		if (b[3] == 6 || b[3] == 4) && b[4] & 1 == 0 {
+			barriers += 1
+		}
+		if b[3] == 3 {
+			resets += 1
+		}
+		at += 9 + n
+	}
+	testing.expect_value(t, resets, len(handles))
+	testing.expect_value(t, barriers, 1)
+	for h in handles {
+		testing.expect(t, receive_runtime(c._state, h)._lifecycle.reset.barrier_queued)
+	}
+	testing.expect_value(t, c._state._output._submission._mandatory_holds, 0)
+	_ = connection_destroy(&c)
+}
+
+// Resets recorded one after another each need a checkpoint of their own, and
+// a peer that never reads acknowledges neither a PING nor a SETTINGS: once
+// every barrier slot is taken, no later reset can queue its checkpoint. Its
+// RST_STREAM is on the wire by then, so the hold that kept it ahead of live
+// output is released rather than kept for an acknowledgement that may never
+// come, and other streams' DATA still flushes. The checkpoint waits for a slot.
+@(test)
+h2_reset_without_a_barrier_slot_does_not_hold_the_output :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()) == nil)
+	test_send_start(t, &c, .Client)
+	test_local_ack(t, &c)
+	fields := test_send_fields()
+	tape: Test_Send_Tape
+	live_fields := test_send_fields("POST", "10")
+	live, lo := connection_open(&c, live_fields[:], false)
+	assert(lo == nil)
+	test_send_output(t, &c, &tape)
+	// One PING and two SETTINGS slots (crossing_config): the first three
+	// resets each take one, written before the next is recorded so that no
+	// barrier covers a later RST_STREAM; the fourth finds none.
+	for _ in 0 ..< 4 {
+		h, e := connection_open(&c, fields[:], true)
+		assert(e == nil)
+		test_send_output(t, &c, &tape)
+		assert(connection_reset(&c, h, .Cancel) == nil)
+		for _ in 0 ..< 64 {
+			r := connection_lifecycle(&c, 8)
+			assert(r.error == nil)
+			f := connection_flush(&c, 64)
+			assert(f.error == nil)
+			test_send_output(t, &c, &tape)
+		}
+	}
+	testing.expect_value(t, c._state._output._submission._mandatory_holds, 0)
+	chunk := owned_test_chunk(1)
+	assert(connection_send_data(&c, live, &chunk, false) == nil)
+	flushed := connection_flush(&c, 64)
+	testing.expect(t, flushed.error == nil && flushed.status != .Backpressure, "the live stream's DATA is framed")
+	from := tape.n
+	test_send_output(t, &c, &tape)
+	data, resets, barriers := 0, 0, 0
+	at := 0
+	for {
+		frame, ok := test_send_frame(&tape, &at)
+		if !ok {
+			break
+		}
+		if frame.kind == 3 {
+			resets += 1
+		}
+		if (frame.kind == 6 || frame.kind == 4) && frame.flags & 1 == 0 {
+			barriers += 1
+		}
+		if at > from && frame.kind == 0 && frame.id == live.stream_id {
+			data += 1
+		}
+	}
+	testing.expect_value(t, resets, 4)
+	testing.expect_value(t, barriers, 3)
+	testing.expect_value(t, data, 1)
+	_ = connection_destroy(&c)
+}
+
 // An RST_STREAM from the peer that crosses a local reset is ignored. The local
 // reset here still waits for a barrier slot, which only the PING and SETTINGS
 // acknowledgements behind that RST_STREAM can free: completing the reset from
@@ -123,15 +237,17 @@ h2_crossing_reset_does_not_block_the_input :: proc(t: ^testing.T) {
 		handles[i] = h
 		test_send_output(t, &c, &tape)
 	}
+	// One reset at a time: each RST_STREAM follows the barriers before it,
+	// so none of those covers it and each needs one of its own.
+	capture: Test_Receive_Capture
 	for h in handles {
 		assert(connection_reset(&c, h, .Cancel) == nil)
-	}
-	capture: Test_Receive_Capture
-	for _ in 0 ..< 400 {
-		r := connection_lifecycle(&c, 8)
-		assert(r.error == nil)
-		_ = test_receive_output(&c, &capture)
-		_ = test_receive_events(&c, &capture)
+		for _ in 0 ..< 100 {
+			r := connection_lifecycle(&c, 8)
+			assert(r.error == nil)
+			_ = test_receive_output(&c, &capture)
+			_ = test_receive_events(&c, &capture)
+		}
 	}
 	// Collect barriers written.
 	pings: [8][8]u8
@@ -1615,6 +1731,13 @@ test_receive_events :: proc(c: ^Connection, capture: ^Test_Receive_Capture) -> b
 			capture.settings += 1
 		case Headers_Event:
 			capture.headers += 1
+			capture.header_stream = event.stream
+			if event.oversized {
+				capture.oversized_heads += 1
+			}
+			if event.end_stream {
+				capture.header_ends += 1
+			}
 			capture.method_n = copy(capture.method[:], transmute([]u8)event.summary.method)
 			capture.field_count = len(event.summary.fields)
 			capture.never_indexed = 0
@@ -1648,6 +1771,7 @@ test_receive_events :: proc(c: ^Connection, capture: ^Test_Receive_Capture) -> b
 			capture.ping_acks += 1
 		case Goaway_Event:
 			capture.goaways += 1; capture.last_cutoff = event.last_stream_id
+			capture.goaway_debug_n = copy(capture.goaway_debug[:], event.debug)
 		case Not_Processed_Event:
 			capture.not_processed += 1
 		case Promise_Event:
@@ -1892,4 +2016,201 @@ h2_connection_fail_sends_goaway_with_the_code :: proc(t: ^testing.T) {
 	invalid: Connection
 	testing.expect_value(t, connection_fail(&invalid, .No_Error), HTTP2_Error.Invalid_State)
 	testing.expect_value(t, connection_unproductive_refill(&invalid, 1), HTTP2_Error.Invalid_State)
+}
+
+// Turns of the lifecycle, the flush and the output, with no acknowledgement
+// from the peer; the frames written go to capture.
+@(private = "file")
+test_lifecycle_unacknowledged :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive_Capture) {
+	for _ in 0 ..< 256 {
+		result := connection_lifecycle(c, 1)
+		assert(result.error == nil)
+		flushed := connection_flush(c, 1 << 20)
+		assert(flushed.error == nil)
+		events := test_receive_events(c, capture)
+		output := test_receive_output(c, capture)
+
+		if !events && !output && result.work_used == 0 && flushed.work_used == 0 {
+			return
+		}
+	}
+}
+
+// Frames of one type in capture's output; stream any when 0.
+@(private = "file")
+test_lifecycle_frames :: proc(capture: ^Test_Receive_Capture, kind: u8, stream: u32 = 0) -> int {
+	count, at := 0, 0
+
+	for at + 9 <= capture.output_n {
+		wire := capture.output[at:]
+		n := int(wire[0]) << 16 | int(wire[1]) << 8 | int(wire[2])
+		id := (u32(wire[5]) & 0x7f) << 24 | u32(wire[6]) << 16 | u32(wire[7]) << 8 | u32(wire[8])
+
+		if wire[3] == kind && (stream == 0 || id == stream) {
+			count += 1
+		}
+
+		at += 9 + n
+	}
+
+	return count
+}
+
+// Streams that both sides end (END_STREAM) need no checkpoint: a peer may
+// still send WINDOW_UPDATE or RST_STREAM on them, which is ignored at any
+// time, and anything else is a fault at any time. So completing many of them
+// queues no PING or SETTINGS barrier, holds no output back, and they are
+// reaped at once, whether or not the peer answers, and while an upload keeps
+// flow-control credit due. Each completion used to take a hold and queue a
+// barrier: past pending_pings + pending_settings unanswered barriers the hold
+// stayed and every DATA frame waited for the peer's acknowledgements.
+@(test)
+h2_completed_streams_queue_no_barrier :: proc(t: ^testing.T) {
+	COMPLETED :: 12
+	config := test_receive_config(.Server)
+	limits, _ := config.limits.?
+	limits.streams = 2 * COMPLETED
+	config.limits = limits
+	config.initial_stream_capacity = 2 * COMPLETED
+	c: Connection
+	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+	capture: Test_Receive_Capture
+	start: Test_Receive_Wire
+	test_receive_preface(&start, .Server)
+	test_receive_frame(&start, 4, FLAG_ACK, 0, nil)
+	assert(test_receive_drive(t, &c, &capture, start.bytes[:start.n]).error == nil)
+	block: [64]u8
+	n := test_receive_request(block[:], '0')
+	upload_block: [64]u8
+	upload_n := test_receive_request(upload_block[:], '9')
+	response := [1]hpack.Field{{":status", "204", false}}
+
+	// An upload stays open, its octets read (the capture reads them), so
+	// credit is due throughout.
+	upload := u32(1)
+	opening: Test_Receive_Wire
+	test_receive_frame(&opening, 1, FLAG_END_HEADERS, upload, upload_block[:upload_n])
+	test_receive_frame(&opening, 0, 0, upload, []u8{'a', 'b', 'c', 'd'})
+	opened := test_receive_drive(t, &c, &capture, opening.bytes[:opening.n])
+	testing.expectf(t, opened.error == nil, "opening: %v %v", opened.error, opened.scope)
+	_, upload_found := stream_map_find(&c._state._streams, upload)
+	assert(upload_found && capture.body_n == 4)
+
+	handles: [COMPLETED]Stream_Handle
+	for i in 0 ..< COMPLETED {
+		id := u32(3 + 2 * i)
+		wire: Test_Receive_Wire
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, id, block[:n])
+		assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error == nil)
+		handle, found := stream_map_find(&c._state._streams, id)
+		assert(found)
+		handles[i] = handle
+		sent := connection_send_headers(&c, handle, response[:], true)
+		if !testing.expectf(t, sent == nil, "response %d: %v", i, sent) {
+			break
+		}
+		test_lifecycle_unacknowledged(t, &c, &capture)
+	}
+
+	testing.expect_value(t, test_lifecycle_frames(&capture, 6), 0)
+	testing.expect_value(t, c._state._output._submission._mandatory_holds, 0)
+
+	// The next response's DATA goes out without any acknowledgement.
+	last := u32(3 + 2 * COMPLETED)
+	request: Test_Receive_Wire
+	test_receive_frame(&request, 1, FLAG_END_HEADERS | FLAG_END_STREAM, last, block[:n])
+	assert(test_receive_drive(t, &c, &capture, request.bytes[:request.n]).error == nil)
+	handle, found := stream_map_find(&c._state._streams, last)
+	assert(found)
+	ok := [1]hpack.Field{{":status", "200", false}}
+	assert(connection_send_headers(&c, handle, ok[:], false) == nil)
+	body, allocated := owned_send_fixture(16)
+	assert(allocated)
+	assert(connection_send_data(&c, handle, &body, true) == nil)
+	test_lifecycle_unacknowledged(t, &c, &capture)
+	testing.expect_value(t, test_lifecycle_frames(&capture, 0, last), 1)
+
+	for h, i in handles {
+		testing.expectf(t, connection_reap(&c, h) == nil, "stream %d was not reaped", 3 + 2 * i)
+	}
+
+	assert(connection_destroy(&c) == nil)
+}
+
+// RFC 9113 section 8.1: RST_STREAM(NO_ERROR) after the peer's END_STREAM
+// stops the other direction only; the complete message it sent stays until
+// the application reads it. The same reset before END_STREAM cuts a message
+// short, and its unread octets go.
+@(test)
+h2_reset_no_error_after_end_stream_keeps_the_unread_message :: proc(t: ^testing.T) {
+	for ended in ([2]bool{true, false}) {
+		c: Connection
+		test_control_start(t, &c, .Server, test_receive_config(.Server))
+		wire: Test_Receive_Wire
+		block: [128]u8
+		n := test_receive_request(block[:])
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, block[:n])
+		test_receive_frame(&wire, 0, FLAG_END_STREAM if ended else 0, 1, []u8{'a', 'b', 'c'})
+		test_receive_frame(&wire, 3, 0, 1, []u8{0, 0, 0, 0})
+		capture := Test_Receive_Capture {
+			hold_data = true,
+		}
+		// A kept message holds the stream open until it is read, so the feed
+		// may wait on the application.
+		received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n], pressure = true)
+		assert(received.error == nil && received.consumed == wire.n)
+		testing.expect_value(t, capture.resets, 1)
+		testing.expect_value(t, capture.last_reset, Error_Code.No_Error)
+		handle, found := stream_map_find(&c._state._streams, 1)
+		testing.expect(t, found)
+		body: [8]u8
+		read, error := connection_read(&c, handle, body[:])
+		testing.expect_value(t, error, nil)
+
+		if ended {
+			testing.expect_value(t, string(body[:read]), "abc")
+		} else {
+			testing.expect_value(t, read, 0)
+		}
+
+		test_lifecycle_pump(t, &c, &capture)
+		testing.expectf(t, connection_reap(&c, handle) == nil, "ended %v: the stream was not reaped", ended)
+		testing.expect_value(t, connection_destroy(&c), nil)
+	}
+}
+
+// A connection error after this side's graceful GOAWAY still sends a GOAWAY
+// with the error's code (RFC 9113 sections 5.4.1 and 6.8: GOAWAY may be sent
+// again when circumstances change), with a last stream identifier no higher
+// than the first one's.
+@(test)
+h2_connection_error_after_a_graceful_goaway_sends_a_second_goaway :: proc(t: ^testing.T) {
+	c: Connection
+	capture: Test_Receive_Capture
+	test_unproductive_server(t, &c, &capture, 0)
+	defer connection_destroy(&c)
+	block: [64]u8
+	n := test_receive_request(block[:], '0')
+	wire: Test_Receive_Wire
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block[:n])
+	assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error == nil && capture.headers == 1)
+
+	assert(connection_shutdown_begin(&c, barrier = false) == nil)
+	graceful: Test_Receive_Capture
+	test_lifecycle_pump(t, &c, &graceful, false)
+	code, first := test_goaway_code(&graceful)
+	testing.expect_value(t, code, int(Error_Code.No_Error))
+	testing.expect_value(t, first, u32(1))
+
+	// A PING on a stream is a connection error of type PROTOCOL_ERROR.
+	bad: Test_Receive_Wire
+	test_receive_frame(&bad, 6, 0, 1, []u8{1, 2, 3, 4, 5, 6, 7, 8})
+	failed: Test_Receive_Capture
+	result := test_receive_drive(t, &c, &failed, bad.bytes[:bad.n])
+	testing.expect(t, result.scope == .Connection && result.error == Error_Code.Protocol_Error)
+	last: u32
+	code, last = test_goaway_code(&failed)
+	testing.expectf(t, code == int(Error_Code.Protocol_Error), "second GOAWAY code %d", code)
+	testing.expectf(t, last <= first, "second GOAWAY names %d after %d", last, first)
 }

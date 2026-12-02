@@ -130,4 +130,5 @@ Start at the top and go down only when the common case does not fit:
 - [docs/configs.md](docs/configs.md): the rules every config follows, budget scopes and timeouts.
 - [docs/migration.md](docs/migration.md): what each release changed and what to check.
 - [docs/architecture.md](docs/architecture.md): the capsule layers and the facades.
+- [docs/roadmap.md](docs/roadmap.md): what async does not do yet, the decision taken on each and what would start the work.
 - [docs/testing.md](docs/testing.md), [docs/releases.md](docs/releases.md) and [AGENTS.md](AGENTS.md): for contributors.

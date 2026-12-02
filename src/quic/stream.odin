@@ -160,6 +160,9 @@ Tx_Packet :: struct {
 	max_data:                       bool,
 	max_streams:                    [2]bool,
 	credit_value:                   u64,
+	// DATA_BLOCKED, STREAMS_BLOCKED of each kind, or STREAM_DATA_BLOCKED for id.
+	data_blocked, stream_blocked:   bool,
+	streams_blocked:                [2]bool,
 }
 
 @(private)
@@ -206,6 +209,11 @@ compact_send :: proc(c: ^Connection, b: ^Buf) {
 
 @(private)
 receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
+	// A stream this endpoint only sends on (RFC 9000 section 19.8).
+	if p.stream_id % 2 == u64(c.role) && p.stream_id & 2 != 0 {
+		fail(c, "STREAM on a send-only stream", 0x5)
+		return .Protocol
+	}
 	b, closed, e := peer_record(c, p.stream_id)
 	if e != .None || closed {
 		return e
@@ -214,13 +222,17 @@ receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
 	if end < p.stream_off {
 		return .Protocol
 	}
+	// Data past a known final size, or a different final size, is a
+	// FINAL_SIZE_ERROR (RFC 9000 section 4.5).
 	if b.recv_reset {
 		if end > b.recv_final || p.fin && end != b.recv_final {
+			fail(c, "final size", 0x6)
 			return .Protocol
 		}
 		return .None
 	}
 	if b.recv_fin && (end > b.recv_final || p.fin && end != b.recv_final) {
+		fail(c, "final size", 0x6)
 		return .Protocol
 	}
 	window := u64(c.streams.window[.Recv])
@@ -276,6 +288,10 @@ receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
 				win_clear(c, b, .Recv)
 			}
 			c.reason = "stream receive accounting"
+			if e == .Protocol && p.fin {
+				// A FIN below bytes already received.
+				fail(c, "final size", 0x6)
+			}
 			return map_recovery(e)
 		}
 	}
@@ -310,6 +326,24 @@ mark_retry :: proc(c: ^Connection, t: Tx_Packet) {
 		c.done_sent = false
 		return
 	}
+	// A lost BLOCKED frame is sent again only while the limit it reported
+	// still holds (RFC 9000 section 13.3).
+	if t.data_blocked || t.streams_blocked != {} || t.stream_blocked {
+		if t.data_blocked && c.data_blocked && c.model.max_data == c.data_blocked_at {
+			c.data_blocked_dirty = true
+		}
+		for lost, kind in t.streams_blocked {
+			if lost && c.streams_blocked[kind] && streams_limit(c, kind) == c.streams_blocked_at[kind] {
+				c.streams_blocked_dirty[kind] = true
+			}
+		}
+		if b := find_buf(c, t.id); t.stream_blocked && b != nil && b.blocked && stream_send_limit(c, b) == b.blocked_at {
+			b.blocked_dirty = true
+		}
+		if !t.max_data && t.max_streams == {} {
+			return
+		}
+	}
 	// A lost credit frame also carried MAX_DATA; its stream may be gone.
 	if t.max_data || t.max_streams != {} || t.credit && find_buf(c, t.id) == nil {
 		c.max_data_dirty ||= t.max_data || t.credit
@@ -324,7 +358,13 @@ mark_retry :: proc(c: ^Connection, t: Tx_Packet) {
 			return
 		}
 		if t.credit {
-			b.credit_dirty = true
+			// Once the final size is known MAX_STREAM_DATA stops (RFC 9000
+			// section 13.3); the lost packet's MAX_DATA is still sent again.
+			if b.recv_fin || b.recv_reset {
+				c.max_data_dirty = true
+			} else {
+				b.credit_dirty = true
+			}
 			return
 		}
 		win_retry(c, b, retained_range(b, t.offset, t.n))
@@ -435,9 +475,51 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 	if !journal_room(c) {
 		return 0, .None, false
 	}
-	for &b in c.bufs {
+	// Round-robin: the scan starts at the slot after the last one served, so
+	// a stream with a long send queue in a low slot does not starve the
+	// streams after it (RFC 9000 section 2.3 leaves the order to the sender).
+	for k in 0 ..< len(c.bufs) {
+		i := (c.send_next + k) % len(c.bufs)
+		b := &c.bufs[i]
 		if !b.used {
 			continue
+		}
+		if b.blocked_dirty && (b.reset || stream_send_limit(c, b) != b.blocked_at) {
+			// The limit rose, or the stream was reset: nothing to report.
+			b.blocked_dirty = false
+		}
+		if b.blocked_dirty {
+			req := Recovery_Emit {
+				space     = .Application,
+				ping      = true,
+				more_data = true,
+				probe     = c.force_probe,
+			}
+			attach_ack(c, &req, .Application, now)
+			frame: [ACK_FRAME_MAX + 64]u8
+			at, ok := encode_ack_if(c, frame[:], 0, req)
+			if ok {
+				at, ok = encode_limit(frame[:], at, 0x15, b.id)
+			}
+			if ok {
+				at, ok = put_varint(frame[:], at, b.blocked_at)
+			}
+			if !ok {
+				return 0, .Capacity, true
+			}
+			pn := c.model.spaces[2].next_send
+			amount, e := seal_and_emit(c, now, dst, req, frame[:at], 0)
+			if e != .None {
+				return amount, e, true
+			}
+			if !record_tx(c, {pn = pn, id = b.id, stream_blocked = true}) {
+				fail(c, "retention journal full", 0x1)
+				return 0, .Failed, true
+			}
+			b.blocked_dirty = false
+			c.force_probe = false
+			c.send_next = i + 1
+			return amount, .None, true
 		}
 		if b.credit_dirty {
 			// A probe after a PTO is not held back by the congestion window.
@@ -469,6 +551,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			}
 			b.credit_dirty = false
 			c.force_probe = false
+			c.send_next = i + 1
 			return amount, .None, true
 		}
 		off, n := 0, 0
@@ -482,12 +565,12 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			// A byte is never both acknowledged and marked for retry.
 			retry := b.n
 			if b.retry_pending {
-				retry = win_run(c, &b, .Send, .Retry, b.send_base, b.n, false)
+				retry = win_run(c, b, .Send, .Retry, b.send_base, b.n, false)
 				b.retry_pending = retry < b.n
 			}
 			if retry < b.n {
 				off = retry
-				n = win_run(c, &b, .Send, .Retry, b.send_base + u64(off), b.n - off, true)
+				n = win_run(c, b, .Send, .Retry, b.send_base + u64(off), b.n - off, true)
 			} else {
 				off = b.sent
 				n = b.n - b.sent
@@ -525,7 +608,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			// buffered past this packet.
 			req.more_data = off + n < b.n
 			payload: [CONNECTION_MAX_DATAGRAM]u8
-			win_read(c, &b, .Send, b.send_base + u64(off), payload[:n])
+			win_read(c, b, .Send, b.send_base + u64(off), payload[:n])
 			at, ok = encode_stream(frame[:], at, b.id, b.send_base + u64(off), payload[:n], fin)
 		}
 		if !ok {
@@ -540,7 +623,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			fail(c, "retention journal full", 0x1)
 			return 0, .Failed, true
 		}
-		win_set(c, &b, .Send, .Retry, b.send_base + u64(off), n, false)
+		win_set(c, b, .Send, .Retry, b.send_base + u64(off), n, false)
 		b.sent = max(b.sent, off + n)
 		if fin {
 			b.fin_sent = true
@@ -551,6 +634,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			b.reset_retry = false
 		}
 		c.force_probe = false
+		c.send_next = i + 1
 		return amount, .None, true
 	}
 	return 0, .None, false
@@ -564,7 +648,7 @@ send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 		probe = c.force_probe,
 	}
 	attach_ack(c, &req, .Application, now)
-	frame: [64]u8
+	frame: [ACK_FRAME_MAX + 64]u8
 	at, ok := encode_ack_if(c, frame[:], 0, req)
 	if !ok || len(frame) - at < 9 {
 		return 0, .Capacity
@@ -611,7 +695,17 @@ stream_frame_room :: proc(c: ^Connection, dst, used: int, id, offset: u64) -> in
 // limit, which is never lower.
 @(private)
 send_connection_limits :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
-	if !c.max_data_dirty && c.max_streams_dirty == {} || !journal_room(c) {
+	// A BLOCKED frame whose limit has since risen reports nothing.
+	if c.data_blocked_dirty && c.model.max_data != c.data_blocked_at {
+		c.data_blocked_dirty = false
+	}
+	for &due, kind in c.streams_blocked_dirty {
+		if due && streams_limit(c, kind) != c.streams_blocked_at[kind] {
+			due = false
+		}
+	}
+	if !c.max_data_dirty && c.max_streams_dirty == {} && !c.data_blocked_dirty && c.streams_blocked_dirty == {} ||
+	   !journal_room(c) {
 		return 0, .None, false
 	}
 	// Like stream credit, the limits leave application-limited as it is.
@@ -622,7 +716,7 @@ send_connection_limits :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Con
 		probe     = c.force_probe,
 	}
 	attach_ack(c, &req, .Application, now)
-	frame: [96]u8
+	frame: [ACK_FRAME_MAX + 64]u8
 	at, ok := encode_ack_if(c, frame[:], 0, req)
 	if ok && c.max_data_dirty {
 		at, ok = encode_limit(frame[:], at, 0x10, c.model.recv_max_data)
@@ -630,6 +724,14 @@ send_connection_limits :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Con
 	for due, kind in c.max_streams_dirty {
 		if ok && due {
 			at, ok = encode_limit(frame[:], at, 0x12 + u8(kind), c.recv_streams[kind])
+		}
+	}
+	if ok && c.data_blocked_dirty {
+		at, ok = encode_limit(frame[:], at, 0x14, c.data_blocked_at)
+	}
+	for due, kind in c.streams_blocked_dirty {
+		if ok && due {
+			at, ok = encode_limit(frame[:], at, 0x16 + u8(kind), c.streams_blocked_at[kind])
 		}
 	}
 	if !ok {
@@ -640,14 +742,76 @@ send_connection_limits :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Con
 	if e != .None {
 		return n, e, true
 	}
-	if !record_tx(c, {pn = pn, max_data = c.max_data_dirty, max_streams = c.max_streams_dirty}) {
+	sent := Tx_Packet {
+		pn              = pn,
+		max_data        = c.max_data_dirty,
+		max_streams     = c.max_streams_dirty,
+		data_blocked    = c.data_blocked_dirty,
+		streams_blocked = c.streams_blocked_dirty,
+	}
+	if !record_tx(c, sent) {
 		fail(c, "retention journal full", 0x1)
 		return 0, .Failed, true
 	}
 	c.max_data_dirty = false
 	c.max_streams_dirty = {}
+	c.data_blocked_dirty = false
+	c.streams_blocked_dirty = {}
 	c.force_probe = false
 	return n, .None, true
+}
+
+// The peer's limit on streams of this endpoint of one kind (0 bidirectional,
+// 1 unidirectional).
+@(private)
+streams_limit :: proc(c: ^Connection, kind: int) -> u64 {
+	_, count := send_limits(c, u64(kind) << 1 | u64(c.role))
+	return count
+}
+
+// The peer's limit on the bytes of one stream, as write applies it.
+@(private)
+stream_send_limit :: proc(c: ^Connection, b: ^Buf) -> u64 {
+	limit, _ := send_limits(c, b.id)
+	return max(limit, b.send_limit)
+}
+
+// A write of n bytes at offset end was refused for flow control. RFC 9000
+// section 4.1: "A sender SHOULD send a STREAM_DATA_BLOCKED or DATA_BLOCKED
+// frame to indicate to the receiver that it has data to write but is blocked
+// by flow control limits". One frame goes out for each limit value.
+@(private)
+note_blocked :: proc(c: ^Connection, b: ^Buf, end: u64, n: int, limit: u64) {
+	if u64(n) > limit || end > limit - u64(n) {
+		if !b.blocked || b.blocked_at != limit {
+			b.blocked = true
+			b.blocked_at = limit
+			b.blocked_dirty = true
+		}
+	}
+	m := &c.model
+	if u64(n) > m.max_data || m.data_sent > m.max_data - u64(n) {
+		if !c.data_blocked || c.data_blocked_at != m.max_data {
+			c.data_blocked = true
+			c.data_blocked_at = m.max_data
+			c.data_blocked_dirty = true
+		}
+	}
+}
+
+// Opening stream id was refused at the peer's stream limit (RFC 9000 section
+// 19.14): one STREAMS_BLOCKED goes out for each limit value.
+@(private)
+note_streams_blocked :: proc(c: ^Connection, id, limit: u64) {
+	if id % 2 != u64(c.role) {
+		return
+	}
+	kind := int(id >> 1 & 1)
+	if !c.streams_blocked[kind] || c.streams_blocked_at[kind] != limit {
+		c.streams_blocked[kind] = true
+		c.streams_blocked_at[kind] = limit
+		c.streams_blocked_dirty[kind] = true
+	}
 }
 
 // MAX_DATA (0x10) or MAX_STREAMS (0x12 bidirectional, 0x13 unidirectional).
@@ -1280,7 +1444,25 @@ Path_Frame :: struct {
 	token:    [8]u8,
 }
 
+// The kinds of frame Parsed keeps in a fixed-size list.
+Parsed_List :: enum u8 {
+	New_ID,
+	Retire_ID,
+	Path,
+	Stream,
+	Credit,
+	Crypto,
+	Reset,
+	Stop,
+	Data_Blocked,
+}
+
 Parsed :: struct {
+	// The payload the frames came from, and for each list the offset in it of
+	// the first frame of that kind the list had no room for (0 when the list
+	// holds every one). parsed_next reads the frames past a full list.
+	payload:                                       []u8,
+	rest:                                          [Parsed_List]int,
 	new_token:                                     bool,
 	new_ids:                                       [16]CID_Frame,
 	new_id_n:                                      int,
@@ -1298,6 +1480,9 @@ Parsed :: struct {
 	reset_n:                                       int,
 	stops:                                         [32]Stop_Frame,
 	stop_n:                                        int,
+	// Streams named by STREAM_DATA_BLOCKED.
+	data_blocked:                                  [32]u64,
+	data_blocked_n:                                int,
 	control_eliciting:                             bool,
 	path_challenge:                                bool,
 	path_token:                                    [8]u8,
@@ -1331,6 +1516,10 @@ Parsed :: struct {
 	close_application:                             bool,
 	close_error:                                   u64,
 	handshake_done:                                bool,
+	// A DATAGRAM frame (0x30/0x31): this endpoint never advertises
+	// max_datagram_frame_size, so parse_frames fails on it and the
+	// connection closes with PROTOCOL_VIOLATION (RFC 9221 section 3).
+	datagram:                                      bool,
 	ping:                                          bool,
 }
 
@@ -1358,8 +1547,10 @@ put_varint :: proc(dst: []u8, at: int, value: u64) -> (int, bool) {
 
 // encode_ack writes one ACK frame for largest down to smallest. delay is the ACK
 // Delay field as sent: microseconds scaled down by our ack_delay_exponent
-// (ack_delay_field).
-encode_ack :: proc(dst: []u8, start: int, largest, smallest: u64, delay: u64 = 0) -> (int, bool) {
+// (ack_delay_field). ranges are further acknowledged runs below smallest, each
+// {largest, smallest}, in descending order with at least one unacknowledged
+// packet between neighbours (RFC 9000 section 19.3.1).
+encode_ack :: proc(dst: []u8, start: int, largest, smallest: u64, delay: u64 = 0, ranges: [][2]u64 = nil) -> (int, bool) {
 	at := start
 	if largest < smallest || at >= len(dst) {
 		return at, false
@@ -1375,11 +1566,30 @@ encode_ack :: proc(dst: []u8, start: int, largest, smallest: u64, delay: u64 = 0
 	if !ok {
 		return at, false
 	}
-	at, ok = put_varint(dst, at, 0)
+	at, ok = put_varint(dst, at, u64(len(ranges)))
 	if !ok {
 		return at, false
 	}
-	return put_varint(dst, at, largest - smallest)
+	at, ok = put_varint(dst, at, largest - smallest)
+	if !ok {
+		return at, false
+	}
+	low := smallest
+	for r in ranges {
+		if r[0] < r[1] || low < 2 || r[0] > low - 2 {
+			return at, false
+		}
+		at, ok = put_varint(dst, at, low - r[0] - 2)
+		if !ok {
+			return at, false
+		}
+		at, ok = put_varint(dst, at, r[0] - r[1])
+		if !ok {
+			return at, false
+		}
+		low = r[1]
+	}
+	return at, true
 }
 
 encode_crypto :: proc(dst: []u8, start: int, offset: u64, data: []u8) -> (int, bool) {
@@ -1484,10 +1694,16 @@ encode_ping :: proc(dst: []u8, at: int) -> (int, bool) {
 	return at + 1, true
 }
 
+// parse_frames validates every frame of a packet payload. A packet may carry
+// any number of frames of one kind (RFC 9000 section 12.4): those past a full
+// list are left in the payload for parsed_next, so parsing stays free of
+// allocation.
 parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
+	parsed.payload = src
 	at := 0
 	for at < len(src) {
 		ok = true
+		start := at
 		kind := src[at]
 		if kind == 0x00 {
 			at += 1
@@ -1577,11 +1793,15 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			final, at, ok = take_varint(src, at)
-			if !ok || parsed.reset_n == len(parsed.resets) {
+			if !ok {
 				return {}, false
 			}
-			parsed.resets[parsed.reset_n] = {id, final, app}
-			parsed.reset_n += 1
+			if parsed.reset_n < len(parsed.resets) {
+				parsed.resets[parsed.reset_n] = {id, final, app}
+				parsed.reset_n += 1
+			} else if parsed.rest[.Reset] == 0 {
+				parsed.rest[.Reset] = start
+			}
 			if !parsed.reset {
 				parsed.reset = true
 				parsed.reset_id = id
@@ -1596,11 +1816,15 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			app, at, ok = take_varint(src, at)
-			if !ok || parsed.stop_n == len(parsed.stops) {
+			if !ok {
 				return {}, false
 			}
-			parsed.stops[parsed.stop_n] = {id, app}
-			parsed.stop_n += 1
+			if parsed.stop_n < len(parsed.stops) {
+				parsed.stops[parsed.stop_n] = {id, app}
+				parsed.stop_n += 1
+			} else if parsed.rest[.Stop] == 0 {
+				parsed.rest[.Stop] = start
+			}
 			if !parsed.stop {
 				parsed.stop = true
 				parsed.stop_id = id
@@ -1614,12 +1838,16 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			n, at, ok = take_varint(src, at)
-			if !ok || n > u64(len(src) - at) || parsed.crypto_n == len(parsed.cryptos) {
+			if !ok || n > u64(len(src) - at) {
 				return {}, false
 			}
 			data := src[at:at + int(n)]
-			parsed.cryptos[parsed.crypto_n] = {off, data}
-			parsed.crypto_n += 1
+			if parsed.crypto_n < len(parsed.cryptos) {
+				parsed.cryptos[parsed.crypto_n] = {off, data}
+				parsed.crypto_n += 1
+			} else if parsed.rest[.Crypto] == 0 {
+				parsed.rest[.Crypto] = start
+			}
 			if !parsed.crypto {
 				parsed.crypto = true
 				parsed.crypto_off = off
@@ -1654,11 +1882,12 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				data = src[at:]
 				at = len(src)
 			}
-			if parsed.stream_n == len(parsed.streams) {
-				return {}, false
+			if parsed.stream_n < len(parsed.streams) {
+				parsed.streams[parsed.stream_n] = {id, off, data, fin}
+				parsed.stream_n += 1
+			} else if parsed.rest[.Stream] == 0 {
+				parsed.rest[.Stream] = start
 			}
-			parsed.streams[parsed.stream_n] = {id, off, data, fin}
-			parsed.stream_n += 1
 			if !parsed.stream {
 				parsed.stream_id = id
 				parsed.stream_off = off
@@ -1682,28 +1911,38 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 			at += 1
 			n: u64
 			n, at, ok = take_varint(src, at)
-			if !ok || n > u64(len(src) - at) {
+			// An empty token is a FRAME_ENCODING_ERROR (RFC 9000 section 19.7).
+			if !ok || n == 0 || n > u64(len(src) - at) {
 				return {}, false
 			}
 			at += int(n)
 			parsed.control_eliciting = true
 		case 0x14, 0x16, 0x17:
-			// advisory BLOCKED / retired locally issued CID
+			// DATA_BLOCKED and STREAMS_BLOCKED are advisory. A stream count
+			// past 2^60 cannot name a stream (RFC 9000 section 19.14).
 			at += 1
-			_, at, ok = take_varint(src, at)
-			if !ok {
+			value: u64
+			value, at, ok = take_varint(src, at)
+			if !ok || kind != 0x14 && value > u64(1) << 60 {
 				return {}, false
 			}
 			parsed.control_eliciting = true
 		case 0x15:
 			at += 1
-			_, at, ok = take_varint(src, at)
+			id: u64
+			id, at, ok = take_varint(src, at)
 			if !ok {
 				return {}, false
 			}
 			_, at, ok = take_varint(src, at)
 			if !ok {
 				return {}, false
+			}
+			if parsed.data_blocked_n < len(parsed.data_blocked) {
+				parsed.data_blocked[parsed.data_blocked_n] = id
+				parsed.data_blocked_n += 1
+			} else if parsed.rest[.Data_Blocked] == 0 {
+				parsed.rest[.Data_Blocked] = start
 			}
 			parsed.control_eliciting = true
 		case 0x18:
@@ -1722,36 +1961,47 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 			if n == 0 || n > 20 || n + 16 > len(src) - at {
 				return {}, false
 			}
-			if parsed.new_id_n == len(parsed.new_ids) {
-				return {}, false
+			if parsed.new_id_n < len(parsed.new_ids) {
+				f := &parsed.new_ids[parsed.new_id_n]
+				parsed.new_id_n += 1
+				f.sequence = seq
+				f.retire_prior_to = prior
+				f.id = src[at:at + n]
+				copy(f.token[:], src[at + n:at + n + 16])
+			} else if parsed.rest[.New_ID] == 0 {
+				parsed.rest[.New_ID] = start
 			}
-			f := &parsed.new_ids[parsed.new_id_n]
-			parsed.new_id_n += 1
-			f.sequence = seq
-			f.retire_prior_to = prior
-			f.id = src[at:at + n]
-			copy(f.token[:], src[at + n:at + n + 16])
 			at += n + 16
 			parsed.control_eliciting = true
 		case 0x19:
 			at += 1
 			seq: u64
 			seq, at, ok = take_varint(src, at)
-			if !ok || parsed.retire_id_n == len(parsed.retire_ids) {
+			if !ok {
 				return {}, false
 			}
-			parsed.retire_ids[parsed.retire_id_n] = seq
-			parsed.retire_id_n += 1
+			if parsed.retire_id_n < len(parsed.retire_ids) {
+				parsed.retire_ids[parsed.retire_id_n] = seq
+				parsed.retire_id_n += 1
+			} else if parsed.rest[.Retire_ID] == 0 {
+				parsed.rest[.Retire_ID] = start
+			}
 			parsed.control_eliciting = true
 		case 0x1a, 0x1b:
 			at += 1
-			if len(src) - at < 8 || parsed.path_n == len(parsed.paths) {
+			if len(src) - at < 8 {
 				return {}, false
 			}
-			f := &parsed.paths[parsed.path_n]
-			parsed.path_n += 1
-			f.response = kind == 0x1b
+			f := Path_Frame {
+				response = kind == 0x1b,
+			}
 			copy(f.token[:], src[at:at + 8])
+			if parsed.path_n < len(parsed.paths) {
+				parsed.paths[parsed.path_n] = f
+				parsed.path_n += 1
+			} else if parsed.rest[.Path] == 0 {
+				parsed.rest[.Path] = start
+			}
 			if !f.response {
 				parsed.path_challenge = true
 				parsed.path_token = f.token
@@ -1766,11 +2016,15 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 				return {}, false
 			}
 			value, at, ok = take_varint(src, at)
-			if !ok || parsed.credit_n == len(parsed.credits) {
+			if !ok {
 				return {}, false
 			}
-			parsed.credits[parsed.credit_n] = {id, value}
-			parsed.credit_n += 1
+			if parsed.credit_n < len(parsed.credits) {
+				parsed.credits[parsed.credit_n] = {id, value}
+				parsed.credit_n += 1
+			} else if parsed.rest[.Credit] == 0 {
+				parsed.rest[.Credit] = start
+			}
 			parsed.max_stream_data = true
 			parsed.max_stream_id = id
 			parsed.max_stream_value = value
@@ -1813,6 +2067,11 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 		case 0x1e:
 			parsed.handshake_done = true
 			at += 1
+		case 0x30, 0x31:
+			// RFC 9221 section 3: a DATAGRAM frame from a peer that was not
+			// offered max_datagram_frame_size is a PROTOCOL_VIOLATION, not
+			// the FRAME_ENCODING_ERROR of an unknown frame type.
+			return {datagram = true}, false
 		case:
 			return {}, false
 		}
@@ -1821,6 +2080,131 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 		}
 	}
 	return parsed, true
+}
+
+// Parsed_Walk reads every frame of one kind of a parsed payload, those past
+// the full list included: `walk := Parsed_Walk{chunk = parsed}` then
+// `for f in walk_streams(&walk)`.
+Parsed_Walk :: struct {
+	chunk: Parsed,
+	i:     int,
+}
+
+walk_new_ids :: proc(walk: ^Parsed_Walk) -> (CID_Frame, bool) {
+	for walk.i >= walk.chunk.new_id_n {
+		if !parsed_next(&walk.chunk, .New_ID) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.new_ids[walk.i - 1], true
+}
+
+walk_retire_ids :: proc(walk: ^Parsed_Walk) -> (u64, bool) {
+	for walk.i >= walk.chunk.retire_id_n {
+		if !parsed_next(&walk.chunk, .Retire_ID) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.retire_ids[walk.i - 1], true
+}
+
+walk_paths :: proc(walk: ^Parsed_Walk) -> (Path_Frame, bool) {
+	for walk.i >= walk.chunk.path_n {
+		if !parsed_next(&walk.chunk, .Path) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.paths[walk.i - 1], true
+}
+
+walk_streams :: proc(walk: ^Parsed_Walk) -> (Stream_Frame, bool) {
+	for walk.i >= walk.chunk.stream_n {
+		if !parsed_next(&walk.chunk, .Stream) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.streams[walk.i - 1], true
+}
+
+walk_credits :: proc(walk: ^Parsed_Walk) -> (Credit_Frame, bool) {
+	for walk.i >= walk.chunk.credit_n {
+		if !parsed_next(&walk.chunk, .Credit) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.credits[walk.i - 1], true
+}
+
+walk_cryptos :: proc(walk: ^Parsed_Walk) -> (Crypto_Frame, bool) {
+	for walk.i >= walk.chunk.crypto_n {
+		if !parsed_next(&walk.chunk, .Crypto) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.cryptos[walk.i - 1], true
+}
+
+walk_resets :: proc(walk: ^Parsed_Walk) -> (Reset_Frame, bool) {
+	for walk.i >= walk.chunk.reset_n {
+		if !parsed_next(&walk.chunk, .Reset) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.resets[walk.i - 1], true
+}
+
+walk_stops :: proc(walk: ^Parsed_Walk) -> (Stop_Frame, bool) {
+	for walk.i >= walk.chunk.stop_n {
+		if !parsed_next(&walk.chunk, .Stop) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.stops[walk.i - 1], true
+}
+
+walk_data_blocked :: proc(walk: ^Parsed_Walk) -> (u64, bool) {
+	for walk.i >= walk.chunk.data_blocked_n {
+		if !parsed_next(&walk.chunk, .Data_Blocked) {
+			return {}, false
+		}
+		walk.i = 0
+	}
+	walk.i += 1
+	return walk.chunk.data_blocked[walk.i - 1], true
+}
+
+// parsed_next replaces chunk with the frames of its payload from the first
+// one of kind list that chunk's list had no room for, so a caller reads every
+// frame of a kind by walking chunk's list and then calling parsed_next until
+// it returns false.
+parsed_next :: proc(chunk: ^Parsed, list: Parsed_List) -> bool {
+	at := chunk.rest[list]
+	if at <= 0 || at >= len(chunk.payload) {
+		return false
+	}
+	// The suffix starts at a frame and the whole payload parsed, so it does too.
+	next, ok := parse_frames(chunk.payload[at:])
+	if !ok {
+		return false
+	}
+	chunk^ = next
+	return true
 }
 
 encode_credit :: proc(dst: []u8, at: int, id, stream_limit, data_limit: u64) -> (int, bool) {

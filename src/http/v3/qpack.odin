@@ -18,7 +18,9 @@ Blocked_Stream :: struct {
 Encoder :: struct {
 	table:                 Table,
 	// Decoder-advertised maximum may exceed our local encoder storage budget.
-	peer_max_capacity:     u32,
+	// RFC 9204 sets no ceiling on it, so it keeps the full varint range: the
+	// Required Insert Count prefix depends on its exact value (section 4.5.1.1).
+	peer_max_capacity:     u64,
 	next_section_sequence: u64,
 	known_received:        u64,
 	outstanding:           []Section_Ref,
@@ -67,7 +69,7 @@ encoder_init :: proc(
 	}
 	enc^ = Encoder {
 		table             = table,
-		peer_max_capacity = max_capacity,
+		peer_max_capacity = u64(max_capacity),
 		outstanding       = refs,
 		peer_blocked      = peer_blocked,
 		limits            = limits,
@@ -125,14 +127,14 @@ decoder_init :: proc(
 	return {}
 }
 
-qpack_max_entries :: proc(max_capacity: u32) -> u64 {
-	return u64(max_capacity / 32)
+qpack_max_entries :: proc(max_capacity: u64) -> u64 {
+	return max_capacity / 32
 }
 
 // RFC 9204 section 4.5.1.1. max_capacity is the decoder's maximum, not the
 // encoder's current capacity.
 qpack_decode_required :: proc(encoded, total_inserts: u64, max_capacity: u32) -> (u64, Error, Error_Scope) {
-	max_entries := qpack_max_entries(max_capacity)
+	max_entries := qpack_max_entries(u64(max_capacity))
 
 	if encoded == 0 {
 		return 0, {}, .None
@@ -176,7 +178,7 @@ qpack_decode_required :: proc(encoded, total_inserts: u64, max_capacity: u32) ->
 	return required, {}, .None
 }
 
-qpack_encode_required :: proc(required: u64, max_capacity: u32) -> (u64, Error) {
+qpack_encode_required :: proc(required: u64, max_capacity: u64) -> (u64, Error) {
 	if required == 0 {
 		return 0, {}
 	}
@@ -260,7 +262,7 @@ prefix_decode :: proc(
 	return ric, base, first + second, {}, .None
 }
 
-prefix_size :: proc(ric, base: u64, max_capacity: u32) -> (int, Error) {
+prefix_size :: proc(ric, base: u64, max_capacity: u64) -> (int, Error) {
 	encoded, error := qpack_encode_required(ric, max_capacity)
 
 	if error != nil {
@@ -288,7 +290,7 @@ prefix_size :: proc(ric, base: u64, max_capacity: u32) -> (int, Error) {
 	return first + second, {}
 }
 
-prefix_write :: proc(dst: []u8, ric, base: u64, max_capacity: u32) -> (int, Error) {
+prefix_write :: proc(dst: []u8, ric, base: u64, max_capacity: u64) -> (int, Error) {
 	encoded, error := qpack_encode_required(ric, max_capacity)
 
 	if error != nil {
@@ -1753,11 +1755,19 @@ Qpack_Transport :: struct {
 	refs:                                  []Section_Ref,
 	blocked:                               []Blocked_Stream,
 	encoder_input, decoder_input:          [dynamic]u8,
+	// The octets of encoder stream input held at once, and the size of
+	// scratch: two strings of the decoder's max_string_bytes and their
+	// prefixes, so an insert the decoder admits always fits.
+	pending_limit:                         int,
 	peer_settings, ready:                  bool,
 	reported_inserts:                      u64,
 	stats:                                 Qpack_Stats,
 }
 QPACK_PENDING_LIMIT :: 2 * int(DEFAULT_LIMITS.max_string_bytes) + 128
+
+qpack_pending_limit :: proc(max_string_bytes: u32) -> int {
+	return 2 * int(max_string_bytes) + 128
+}
 
 qpack_config_valid :: proc(config: Qpack_Config) -> bool {
 	return(
@@ -1786,8 +1796,9 @@ qpack_transport_destroy :: proc(q: ^Qpack_Transport) {
 	q^ = {}
 }
 // max_field_section is what this endpoint advertises in
-// SETTINGS_MAX_FIELD_SECTION_SIZE and max_field_bytes the octets one name or
-// value may hold: the decoder accepts every section within them.
+// SETTINGS_MAX_FIELD_SECTION_SIZE, max_field_bytes the octets one name or
+// value may hold and max_fields the fields of one section (zero is the
+// default): the decoder accepts every section within them.
 qpack_transport_init :: proc(
 	q: ^Qpack_Transport,
 	enc: ^Encoder,
@@ -1795,6 +1806,7 @@ qpack_transport_init :: proc(
 	config: Qpack_Config,
 	max_field_section: u64 = 8192,
 	max_field_bytes: int = 0,
+	max_fields: int = 0,
 ) -> Error {
 	if q == nil || enc == nil || dec == nil || q.ready || !qpack_config_valid(config) {
 		return .Invalid_Config
@@ -1833,7 +1845,11 @@ qpack_transport_init :: proc(
 		return .Limit_Exceeded
 	}
 
-	q.scratch, error = make([]u8, QPACK_PENDING_LIMIT, q.allocator)
+	// A larger max_field_bytes raises the decoder's string bound, and with it
+	// the encoder stream input and scratch an insert of that size needs.
+	string_bytes := max(DEFAULT_LIMITS.max_string_bytes, u32(min(max(max_field_bytes, 0), int(max(u32)))))
+	q.pending_limit = qpack_pending_limit(string_bytes)
+	q.scratch, error = make([]u8, q.pending_limit, q.allocator)
 
 	if error != nil {
 		return .Limit_Exceeded
@@ -1851,7 +1867,7 @@ qpack_transport_init :: proc(
 		return .Limit_Exceeded
 	}
 
-	q.encoder_input, error = make([dynamic]u8, 0, QPACK_PENDING_LIMIT, q.allocator)
+	q.encoder_input, error = make([dynamic]u8, 0, q.pending_limit, q.allocator)
 
 	if error != nil {
 		return .Limit_Exceeded
@@ -1873,7 +1889,14 @@ qpack_transport_init :: proc(
 	}
 
 	limits.max_field_section_size = max(limits.max_field_section_size, max_field_section)
-	limits.max_string_bytes = max(limits.max_string_bytes, u32(max(max_field_bytes, 0)))
+	limits.max_string_bytes = string_bytes
+
+	// More fields than the default, and the encoded block that carries them:
+	// QPACK spends a few octets of prefix on each name and value.
+	if max_fields > limits.max_fields {
+		limits.max_fields = max_fields
+		limits.max_encoded_block_bytes = max(limits.max_encoded_block_bytes, u32(min(max_field_section + 16 * u64(max_fields) + 64, u64(max(u32)))))
+	}
 	decoder_error := decoder_init(
 		dec,
 		q.decoder_entries,
@@ -1913,7 +1936,7 @@ qpack_peer_settings :: proc(q: ^Qpack_Transport, enc: ^Encoder, out: ^Out_Stream
 		return connection_error(.H3_Settings_Error)
 	}
 
-	capacity := min(q.config.table_capacity, peer.qpack_max_table)
+	capacity := u32(min(u64(q.config.table_capacity), peer.qpack_max_table))
 
 	if !qpack_out_room(out, 16) {
 		return .Destination_Undersized, .None
@@ -2058,7 +2081,7 @@ qpack_feed_encoder :: proc(q: ^Qpack_Transport, dec: ^Decoder, out: ^Out_Stream,
 		return 0, {}, .None
 	}
 
-	amount := min(len(fragment), QPACK_PENDING_LIMIT - len(q.encoder_input))
+	amount := min(len(fragment), q.pending_limit - len(q.encoder_input))
 
 	if amount == 0 && len(fragment) > 0 {
 		return 0, connection_error(.H3_Excessive_Load)

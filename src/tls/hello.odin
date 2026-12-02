@@ -45,6 +45,8 @@ Client_Hello :: struct {
 
 // Accept IP literals for certificate verification, but omit them from SNI.
 // DNS names must already be ASCII (use IDNA conversion before configuring).
+// A label may hold '_' as well as letters, digits and '-': hosts named
+// with one exist, and RFC 2181 section 11 lets a DNS label hold any byte.
 @(private)
 server_name_valid :: proc(server_name: string) -> bool {
 	name := server_name
@@ -74,7 +76,7 @@ server_name_valid :: proc(server_name: string) -> bool {
 			continue
 		}
 
-		if !((c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') || c == '-') {
+		if !((c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') || c == '-' || c == '_') {
 			return false
 		}
 
@@ -112,7 +114,7 @@ engine_client_hello_encode :: proc(
 	if len(name) > 0 do sni_size = 9 + len(name)
 
 	// supported_versions, groups, signatures, certificate signatures, key_share.
-	extensions_size := sni_size + 7 + 8 + 12 + 14 + 42
+	extensions_size := sni_size + 7 + 6 + 2 * len(COMPATIBLE_GROUPS_LISTED) + 6 + 2 * len(COMPATIBLE_SIGNATURE_SCHEMES) + 6 + 2 * len(COMPATIBLE_HELLO_SIGNATURE_SCHEMES) + 42
 	if alpn_size > 0 {extensions_size += 6 + alpn_size}
 	body_size := 43 + extensions_size
 	if len(dst) < 4 + body_size {
@@ -166,23 +168,18 @@ client_hello_extensions_encode :: proc(dst: []u8, hello: Client_Hello, at: ^int)
 	dst[at^] = 2
 	at^ += 1
 	hello_put_u16(dst, at, VERSION_TLS_1_3)
-	hello_put_extension(dst, at, .Supported_Groups, 4)
-	hello_put_u16(dst, at, 2)
-	hello_put_u16(dst, at, cast(u16)Named_Group.X25519)
+	// The groups of the TCP offer, with one X25519 share: a server that takes
+	// another asks for its share with a HelloRetryRequest.
+	hello_put_extension(dst, at, .Supported_Groups, 2 + 2 * len(COMPATIBLE_GROUPS_LISTED))
+	hello_put_u16(dst, at, u16(2 * len(COMPATIBLE_GROUPS_LISTED)))
+	for group in COMPATIBLE_GROUPS_LISTED do hello_put_u16(dst, at, u16(group))
 
 	// PKCS#1 is allowed for certificate signatures, but not CertificateVerify.
-	verify_schemes := [?]Signature_Scheme{.Ecdsa_Secp256r1_Sha256, .Rsa_Pss_Rsae_Sha256, .Ed25519}
-	cert_schemes := [?]Signature_Scheme {
-		.Ecdsa_Secp256r1_Sha256,
-		.Rsa_Pss_Rsae_Sha256,
-		.Ed25519,
-		.Rsa_Pkcs1_Sha256,
-	}
 	signature_extensions := [?]Extension_Type{.Signature_Algorithms, .Signature_Algorithms_Cert}
 	for extension in signature_extensions {
-		schemes := verify_schemes[:]
+		schemes := COMPATIBLE_SIGNATURE_SCHEMES
 		if extension == .Signature_Algorithms_Cert {
-			schemes = cert_schemes[:]
+			schemes = COMPATIBLE_HELLO_SIGNATURE_SCHEMES
 		}
 
 		hello_put_extension(dst, at, extension, 2 + 2 * len(schemes))
@@ -198,14 +195,20 @@ client_hello_extensions_encode :: proc(dst: []u8, hello: Client_Hello, at: ^int)
 }
 
 // First flight for the live client. TLS 1.3 stays preferred: supported_versions
-// lists 1.3 before 1.2, and the only key share is X25519. TLS 1.2 is the same
-// connection when the peer selects one of the two AES-128-GCM ECDHE suites.
-// No session id is written here. A resumption PSK is appended later, without
-// early_data. client_hello_encode is unchanged.
+// lists 1.3 before 1.2, and the only key share is X25519; COMPATIBLE_GROUPS_LISTED
+// names the groups a HelloRetryRequest may ask a share for. TLS 1.2 is the
+// same connection when the peer selects one of the two AES-128-GCM ECDHE
+// suites. Without tls12 the hello offers TLS 1.3 alone: no TLS 1.2 suite,
+// version or extension (ec_point_formats, extended_master_secret,
+// renegotiation_info). session_id is the legacy session id (RFC 8446
+// appendix D.4, middlebox compatibility mode), at most 32 bytes. A resumption
+// PSK is appended later, without early_data. client_hello_encode is unchanged.
 @(private)
 compatible_client_hello_encode :: proc(
 	dst: []u8,
 	hello: Client_Hello,
+	tls12 := true,
+	session_id: []u8 = nil,
 ) -> (
 	written: int,
 	err: Error,
@@ -225,14 +228,26 @@ compatible_client_hello_encode :: proc(
 	if len(name) > 0 {
 		sni_size = 9 + len(name)
 	}
+	if len(session_id) > LEGACY_SESSION_ID_SIZE {
+		return 0, .Destination_Undersized
+	}
+	schemes := COMPATIBLE_HELLO_SIGNATURE_SCHEMES
+	groups := COMPATIBLE_GROUPS_LISTED
 	// versions, groups, points, signatures, certificate signatures, key share,
 	// extended master secret, renegotiation info.
-	extensions_size := sni_size + 9 + 10 + 6 + 14 + 14 + 42 + 4 + 5
+	signatures_size := 6 + 2 * len(schemes)
+	extensions_size := sni_size + 9 + 6 + 2 * len(groups) + 6 + 2 * signatures_size + 42 + 4 + 5
+	suites := 3
+	if !tls12 {
+		// One version, no points, extended master secret or renegotiation info.
+		extensions_size -= 2 + 6 + 4 + 5
+		suites = 1
+	}
 	if alpn_size > 0 {
 		extensions_size += 6 + alpn_size
 	}
-	// version, random, empty session, three ciphers, null compression, extensions.
-	body_size := 47 + extensions_size
+	// version, random, session, the ciphers, null compression, extensions.
+	body_size := 41 + len(session_id) + 2 * suites + extensions_size
 	if len(dst) < 4+body_size {
 		return 0, .Destination_Undersized
 	}
@@ -246,12 +261,16 @@ compatible_client_hello_encode :: proc(
 		dst[at+i] = value
 	}
 	at += 32
-	dst[at] = 0
+	dst[at] = u8(len(session_id))
 	at += 1
-	hello_put_u16(dst, &at, 6)
+	copy(dst[at:], session_id)
+	at += len(session_id)
+	hello_put_u16(dst, &at, u16(2 * suites))
 	hello_put_u16(dst, &at, u16(Cipher_Suite.TLS_AES_128_GCM_SHA256))
-	hello_put_u16(dst, &at, u16(Tls12_Cipher_Suite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256))
-	hello_put_u16(dst, &at, u16(Tls12_Cipher_Suite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256))
+	if tls12 {
+		hello_put_u16(dst, &at, u16(Tls12_Cipher_Suite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256))
+		hello_put_u16(dst, &at, u16(Tls12_Cipher_Suite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256))
+	}
 	dst[at] = 1
 	dst[at+1] = 0
 	at += 2
@@ -265,25 +284,25 @@ compatible_client_hello_encode :: proc(
 		copy(dst[at:][:len(name)], transmute([]u8)name)
 		at += len(name)
 	}
-	hello_put_extension(dst, &at, .Supported_Versions, 5)
-	dst[at] = 4
+	versions := 2 if tls12 else 1
+	hello_put_extension(dst, &at, .Supported_Versions, 1 + 2 * versions)
+	dst[at] = u8(2 * versions)
 	at += 1
 	hello_put_u16(dst, &at, VERSION_TLS_1_3)
-	hello_put_u16(dst, &at, TLS12_VERSION)
-	hello_put_extension(dst, &at, .Supported_Groups, 6)
-	hello_put_u16(dst, &at, 4)
-	hello_put_u16(dst, &at, u16(Named_Group.X25519))
-	hello_put_u16(dst, &at, u16(Named_Group.Secp256r1))
-	hello_put_extension(dst, &at, .Ec_Point_Formats, 2)
-	dst[at] = 1
-	at += 1
-	dst[at] = 0
-	at += 1
-	schemes := [?]Signature_Scheme {
-		.Ecdsa_Secp256r1_Sha256,
-		.Rsa_Pss_Rsae_Sha256,
-		.Ed25519,
-		.Rsa_Pkcs1_Sha256,
+	if tls12 {
+		hello_put_u16(dst, &at, TLS12_VERSION)
+	}
+	hello_put_extension(dst, &at, .Supported_Groups, 2 + 2 * len(groups))
+	hello_put_u16(dst, &at, u16(2 * len(groups)))
+	for group in groups {
+		hello_put_u16(dst, &at, u16(group))
+	}
+	if tls12 {
+		hello_put_extension(dst, &at, .Ec_Point_Formats, 2)
+		dst[at] = 1
+		at += 1
+		dst[at] = 0
+		at += 1
 	}
 	hello_put_extension(dst, &at, .Signature_Algorithms, 2+2*len(schemes))
 	hello_put_u16(dst, &at, u16(2*len(schemes)))
@@ -303,10 +322,12 @@ compatible_client_hello_encode :: proc(
 		dst[at+i] = value
 	}
 	at += 32
-	hello_put_extension(dst, &at, EXTENSION_EXTENDED_MASTER_SECRET, 0)
-	hello_put_extension(dst, &at, .Renegotiaton_Info, 1)
-	dst[at] = 0
-	at += 1
+	if tls12 {
+		hello_put_extension(dst, &at, EXTENSION_EXTENDED_MASTER_SECRET, 0)
+		hello_put_extension(dst, &at, .Renegotiaton_Info, 1)
+		dst[at] = 0
+		at += 1
+	}
 	if alpn_size > 0 {
 		hello_put_extension(dst, &at, .Application_Layer_Protocol_Negotiation, 2+alpn_size)
 		hello_put_u16(dst, &at, u16(alpn_size))
@@ -496,6 +517,9 @@ CLIENT_HELLO_RANDOM_OFFSET :: 4 + 2
 // handshake response is 90 bytes. Resumption adds a 6-byte pre_shared_key
 // extension and no early_data, so the cap is 96 including the handshake header.
 MAX_SERVER_HELLO_SIZE :: 96
+// The Compatible offer over TCP: the echoed 32-byte session id and, after a
+// HelloRetryRequest, a P-384 share (97 bytes) where X25519 has 32.
+MAX_COMPATIBLE_SERVER_HELLO_SIZE :: MAX_SERVER_HELLO_SIZE + LEGACY_SESSION_ID_SIZE + 97 - 32
 // The same message with the echoed session id and the largest key_share of
 // the Upstream offer.
 MAX_UPSTREAM_SERVER_HELLO_SIZE :: MAX_SERVER_HELLO_SIZE + LEGACY_SESSION_ID_SIZE - 32 + MAX_KEY_SHARE_SIZE
@@ -789,14 +813,47 @@ Client_Offer :: enum u8 {
 @(private)
 COMPATIBLE_CIPHER_SUITES := []Cipher_Suite{.TLS_AES_128_GCM_SHA256}
 
+// The groups the Compatible offer sends a share for.
 @(rodata)
 @(private)
 COMPATIBLE_GROUPS := []Named_Group{.X25519}
 
-// PKCS#1 is offered for certificate signatures only, never CertificateVerify.
+// The groups its supported_groups lists: a server that takes none of the
+// shared ones asks for a share of another with a HelloRetryRequest (RFC 8446
+// section 4.1.4). P-384 is what some public CAs' servers use.
 @(rodata)
 @(private)
-COMPATIBLE_SIGNATURE_SCHEMES := []Signature_Scheme{.Ecdsa_Secp256r1_Sha256, .Rsa_Pss_Rsae_Sha256, .Ed25519}
+COMPATIBLE_GROUPS_LISTED := []Named_Group{.X25519, .Secp256r1, .Secp384r1}
+
+// The schemes accepted in a CertificateVerify, as Go's client accepts them:
+// ECDSA P-256 and P-384, RSA-PSS-RSAE with SHA-256/384/512 and Ed25519.
+@(rodata)
+@(private)
+COMPATIBLE_SIGNATURE_SCHEMES := []Signature_Scheme {
+	.Ecdsa_Secp256r1_Sha256,
+	.Rsa_Pss_Rsae_Sha256,
+	.Ed25519,
+	.Ecdsa_Secp384r1_Sha384,
+	.Rsa_Pss_Rsae_Sha384,
+	.Rsa_Pss_Rsae_Sha512,
+}
+
+// signature_algorithms of the TCP hello and signature_algorithms_cert of
+// both: those and PKCS#1 v1.5, which signs certificates (and a TLS 1.2
+// ServerKeyExchange) but never a TLS 1.3 CertificateVerify.
+@(rodata)
+@(private)
+COMPATIBLE_HELLO_SIGNATURE_SCHEMES := []Signature_Scheme {
+	.Ecdsa_Secp256r1_Sha256,
+	.Rsa_Pss_Rsae_Sha256,
+	.Ed25519,
+	.Rsa_Pkcs1_Sha256,
+	.Ecdsa_Secp384r1_Sha384,
+	.Rsa_Pss_Rsae_Sha384,
+	.Rsa_Pss_Rsae_Sha512,
+	.Rsa_Pkcs1_Sha384,
+	.Rsa_Pkcs1_Sha512,
+}
 
 // The largest key_share a server returns: the X25519MLKEM768 ciphertext and
 // X25519 public key.
@@ -910,8 +967,9 @@ client_key_share_bytes :: proc(keys: ^Ephemeral_Keys, group: Named_Group, dst: [
 
 // What a server engine is willing to select.
 Server_Offer :: enum u8 {
-	// TLS_AES_128_GCM_SHA256 over X25519 or P-256: the zero value, and what
-	// QUIC hosts need (they derive AES-128-GCM packet keys from 32-byte secrets).
+	// X25519 or P-256: the zero value. Over TCP any of the three TLS 1.3
+	// suites; for a QUIC ClientHello TLS_AES_128_GCM_SHA256, what QUIC hosts
+	// need (they derive AES-128-GCM packet keys from 32-byte secrets).
 	Compatible,
 	// Any of upstream's three suites over any of SUPPORTED_GROUPS.
 	Upstream,

@@ -1076,3 +1076,259 @@ client_fails_when_the_server_closes_without_answering :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// A client that begins one request and shuts down: once the request is on
+// the wire (or at once, while the connection still dials), with drain as the
+// deadline, twice. Then it reads what it can and begins one more request,
+// which the shut client must refuse.
+CS_Runner :: struct {
+	r:          ^async.Runtime,
+	task:       async.Task,
+	client:     async.Client,
+	config:     async.Client_Config,
+	begun:      bool,
+	request:    async.HTTP_Request,
+	url_buffer: [64]u8,
+	url:        string,
+	x:          async.Client_Exchange,
+	// Shut down while the connection dials, not once the request is sent.
+	at_once:    bool,
+	drain:      time.Duration,
+	shut:       bool,
+	shut_at:    time.Tick,
+	shutdowns:  [2]async.Error,
+	ended:      bool,
+	status:     int,
+	body:       [16]u8,
+	body_n:     int,
+	error:      async.Error,
+	ended_at:   time.Tick,
+	late:       async.Error,
+	late_x:     async.Client_Exchange,
+	finished_at: time.Tick,
+	done:       sync.Sema,
+}
+
+cs_resume :: proc(data: rawptr) -> async.Resume_Result {
+	run := cast(^CS_Runner)data
+	c := &run.client
+	if !run.begun {
+		run.begun = true
+		if error := async.client_begin(c, &run.task, run.config); error != nil {
+			run.error = error
+			return .Done
+		}
+		run.request = {method = .GET, url = run.url}
+		if error := async.client_exchange_begin(c, &run.x, &run.request, -1, async.deadline_after(run.r, 10 * time.Second)); error != nil {
+			run.error = error
+			run.ended = true
+		}
+	}
+	if (run.ended || run.at_once) && !run.shut {
+		run.shut, run.shut_at = true, time.tick_now()
+		run.shutdowns[0] = async.client_shutdown(c, async.deadline_after(run.r, run.drain))
+		run.shutdowns[1] = async.client_shutdown(c, async.deadline_after(run.r, run.drain))
+	}
+	if !run.ended && !run.shut {
+		_ = async.client_exchange_finish(&run.x)
+		on_wire, _ := async.client_exchange_sent(&run.x)
+		if on_wire {
+			run.shut, run.shut_at = true, time.tick_now()
+			run.shutdowns[0] = async.client_shutdown(c, async.deadline_after(run.r, run.drain))
+			run.shutdowns[1] = async.client_shutdown(c, async.deadline_after(run.r, run.drain))
+		}
+	}
+	for !run.ended {
+		head, error := async.client_exchange_head(&run.x)
+		if error == nil {
+			run.status = head.status
+			n: int
+			n, error = async.client_exchange_read(&run.x, run.body[run.body_n:])
+			run.body_n += n
+			if error == nil {
+				continue
+			}
+			if error == .EOF {
+				error = nil
+			}
+		}
+		if error == .Pending {
+			break
+		}
+		run.error, run.ended, run.ended_at = error, true, time.tick_now()
+		async.client_exchange_destroy(&run.x)
+		late := async.HTTP_Request{method = .GET, url = run.url}
+		run.late = async.client_exchange_begin(c, &run.late_x, &late)
+		async.client_exchange_destroy(&run.late_x)
+	}
+	step := async.client_resume(c)
+	if step == .Done {
+		run.finished_at = time.tick_now()
+	}
+
+	return step
+}
+
+cs_run :: proc(t: ^testing.T, r: ^async.Runtime, run: ^CS_Runner) -> bool {
+	run.r = r
+	run.task = {
+		data      = run,
+		resume    = cs_resume,
+		on_cancel = proc(data: rawptr) -> async.Resume_Result {
+			return async.client_cancel(&(cast(^CS_Runner)data).client)
+		},
+		on_done   = proc(data: rawptr) {
+			run := cast(^CS_Runner)data
+			async.client_exchange_destroy(&run.x)
+			async.client_destroy(&run.client)
+			sync.post(&run.done)
+		},
+	}
+	assert(async.spawn(r, &run.task) == nil)
+	finished := sync.sema_wait_with_timeout(&run.done, 15 * time.Second)
+	if !finished {
+		_ = async.cancel(r, &run.task)
+		_ = sync.sema_wait_with_timeout(&run.done, 5 * time.Second)
+	}
+
+	return finished
+}
+
+// One HTTP/1.1 connection played by hand: read the request head, answer "ok"
+// after delay, then read until the client closes. ended is when it did.
+CS_Server :: struct {
+	listener: net.TCP_Socket,
+	delay:    time.Duration,
+	accepted: bool,
+	answered: bool,
+	ended:    time.Tick,
+	thread:   ^thread.Thread,
+}
+
+cs_server_start :: proc(s: ^CS_Server) -> int {
+	listener, port := loopback_listener()
+	s.listener = listener
+	s.thread = thread.create_and_start_with_data(s, proc(data: rawptr) {
+		s := cast(^CS_Server)data
+		conn, _, error := net.accept_tcp(s.listener)
+		if error != nil {
+			return
+		}
+		defer net.close(conn)
+		s.accepted = true
+		_ = net.set_option(conn, .Receive_Timeout, 10 * time.Second)
+		head: [1024]u8
+		n := 0
+		for !strings.contains(string(head[:n]), "\r\n\r\n") && n < len(head) {
+			got, recv_error := net.recv_tcp(conn, head[n:])
+			if recv_error != nil || got <= 0 {
+				s.ended = time.tick_now()
+				return
+			}
+			n += got
+		}
+		// Wait out the delay, watching for the client's end meanwhile.
+		_ = net.set_option(conn, .Receive_Timeout, 5 * time.Millisecond)
+		waited := time.tick_now()
+		for time.tick_since(waited) < s.delay {
+			probe: [64]u8
+			got, recv_error := net.recv_tcp(conn, probe[:])
+			if recv_error == nil && got > 0 {
+				continue
+			}
+			if recv_error == nil || (recv_error != .Timeout && recv_error != .Would_Block && recv_error != .Interrupted) {
+				s.ended = time.tick_now()
+				return
+			}
+		}
+		_ = net.set_option(conn, .Receive_Timeout, 10 * time.Second)
+		_, send_error := net.send_tcp(conn, transmute([]u8)string("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+		s.answered = send_error == nil
+		rest: [64]u8
+		for {
+			got, recv_error := net.recv_tcp(conn, rest[:])
+			if recv_error != nil || got <= 0 {
+				break
+			}
+		}
+		s.ended = time.tick_now()
+	})
+
+	return port
+}
+
+cs_server_stop :: proc(s: ^CS_Server) {
+	thread.join(s.thread)
+	thread.destroy(s.thread)
+	net.close(s.listener)
+}
+
+// client_shutdown while an HTTP/1.1 exchange waits for its response: the
+// exchange goes on, and once its response was read the connection closes and
+// client_resume ends; a request begun after the shutdown is .Handle_Closed. A
+// second client_shutdown changes nothing. With a drain deadline shorter than
+// the server's delay the exchange is cancelled at the deadline and the
+// connection closed then.
+@(test)
+client_shutdown_drains_an_open_exchange_until_its_deadline :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	for short in ([]bool{false, true}) {
+		r: async.Runtime
+		new_runtime(&r)
+		server := new(CS_Server, runtime.heap_allocator())
+		defer free(server, runtime.heap_allocator())
+		server.delay = 300 * time.Millisecond
+		port := cs_server_start(server)
+		run := new(CS_Runner, runtime.heap_allocator())
+		defer free(run, runtime.heap_allocator())
+		run.config = {dial = {host = "127.0.0.1", port = port}, protocols = {.HTTP1}}
+		run.url = fmt.bprintf(run.url_buffer[:], "http://127.0.0.1:%d/", port)
+		run.drain = 50 * time.Millisecond if short else 2 * time.Second
+		finished := cs_run(t, &r, run)
+		cs_server_stop(server)
+		testing.expectf(t, finished, "short %v: the client finished", short)
+		testing.expect_value(t, run.shutdowns[0], nil)
+		testing.expect_value(t, run.shutdowns[1], nil)
+		testing.expect_value(t, run.late, async.Error(async.General_Error.Handle_Closed))
+		if short {
+			testing.expectf(t, run.error != nil && run.status == 0, "short: %v %d", run.error, run.status)
+			// Closed at the drain deadline, well before the answer was due.
+			closed := time.tick_diff(run.shut_at, server.ended)
+			testing.expectf(t, closed < 250 * time.Millisecond, "short: the server saw the end %v after the shutdown", closed)
+		} else {
+			testing.expectf(t, run.error == nil && run.status == 200, "long: %v %d", run.error, run.status)
+			testing.expect_value(t, string(run.body[:run.body_n]), "ok")
+			testing.expect(t, server.answered)
+			// The connection closed after the answer, not at the deadline.
+			testing.expect(t, time.tick_diff(run.shut_at, run.finished_at) < time.Second)
+		}
+		end_runtime(t, &r)
+	}
+}
+
+// client_shutdown while the only connection still dials (192.0.2.1 is
+// TEST-NET-1, never routed, so the connect hangs): the request queued on it
+// fails .Handle_Closed, a second client_shutdown returns nil too, and the
+// client ends promptly rather than at the dial timeout, with no socket left.
+@(test)
+client_shutdown_during_a_dial_ends_promptly :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	new_runtime(&r)
+	run := new(CS_Runner, runtime.heap_allocator())
+	defer free(run, runtime.heap_allocator())
+	run.config = {dial = {host = "192.0.2.1", port = 443}, dial_timeout = 10 * time.Second, protocols = {.HTTP1}}
+	run.url = "http://192.0.2.1:443/"
+	run.at_once = true
+	run.drain = 5 * time.Second
+	started := time.tick_now()
+	finished := cs_run(t, &r, run)
+	testing.expect(t, finished, "the client finished")
+	testing.expect_value(t, run.shutdowns[0], nil)
+	testing.expect_value(t, run.shutdowns[1], nil)
+	testing.expect_value(t, run.error, async.Error(async.General_Error.Handle_Closed))
+	testing.expect_value(t, run.late, async.Error(async.General_Error.Handle_Closed))
+	took := time.tick_diff(started, run.finished_at)
+	testing.expectf(t, took < time.Second, "the client ended %v after it began", took)
+	end_runtime(t, &r)
+}

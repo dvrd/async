@@ -51,7 +51,8 @@ Config :: struct {
 	get_client_certificate:      Get_Client_Certificate,
 	get_client_certificate_user: rawptr,
 	// The first flight and the answers accepted for it. The zero value keeps
-	// the TLS_AES_128_GCM_SHA256/X25519 offer with the TLS 1.2 fallback.
+	// the TLS_AES_128_GCM_SHA256/X25519 offer with the TLS 1.2 fallback (the
+	// blocking Conn only; an Async_Conn offers TLS 1.3 alone).
 	offer: Client_Offer,
 	// Internal, for this package's tests and harnesses: Cipher_Suite and
 	// Named_Group are private to the package, as upstream declares them.
@@ -107,6 +108,9 @@ Conn :: struct {
 	// Set by the Socket facade: the engine then accepts and refuses exactly
 	// what upstream's client does (see socket.odin).
 	upstream_client:              bool,
+	// Set by the asynchronous client, which drives TLS 1.3 only: the
+	// Compatible offer then leaves out the TLS 1.2 fallback.
+	tls13_only:                   bool,
 	// Socket facade only: the send direction ended with an alert, after
 	// which upstream's sender is gone and close says nothing more.
 	send_ended:                   bool,
@@ -116,12 +120,12 @@ Conn :: struct {
 	// header) participates in transcript authentication.
 	client_hello:                 [MAX_CLIENT_HELLO_SIZE]u8,
 	client_hello_size:            int,
-	// The ClientHello's legacy session id: random for the Upstream offer
-	// (middlebox compatibility), empty for the Compatible offer. The server
-	// must echo it.
+	// The ClientHello's legacy session id, random for every offer over TCP
+	// (RFC 8446 appendix D.4, middlebox compatibility). The server must
+	// echo it.
 	legacy_session_id:            [LEGACY_SESSION_ID_SIZE]u8,
 	legacy_session_id_size:       int,
-	// The Upstream offer's compatibility ChangeCipherSpec records.
+	// The compatibility ChangeCipherSpec records of that mode.
 	ccs_sent:                     bool,
 	ccs_received:                 int,
 	// The fatal alert of a failed handshake, until the driver writes it.
@@ -162,6 +166,10 @@ Conn :: struct {
 	retry_transcript_size:        int,
 	// Size of the message_hash prefix; the HelloRetryRequest follows it.
 	retry_message_hash_size:      int,
+	// The group a HelloRetryRequest asked a share for, which the ServerHello
+	// must then select (RFC 8446 section 4.1.4); Unallocated_RESERVED when
+	// the retry kept the first share.
+	retry_group:                  Named_Group,
 	retry_client_hello:           [MAX_RETRY_CLIENT_HELLO_SIZE]u8,
 	retry_client_hello_size:      int,
 	// The shared system roots (system_roots_cache), borrowed only when the
@@ -173,8 +181,15 @@ Conn :: struct {
 	tls12:                        TLS12_Client,
 	psk_offered:                  bool,
 	psk_selected:                 bool,
-	// Borrowed from session or client_session_cache for this handshake. Not owned.
+	// The session this handshake offered: &offered, a copy taken when the
+	// ClientHello was built, so that the caller's session or a shared
+	// client_session_cache can change while the handshake runs.
 	offered_session:              ^Session,
+	offered:                      Session,
+	// When the server's verified leaf expires: from the Certificate of a full
+	// handshake, or from the resumed session. Sessions this connection
+	// remembers carry it.
+	peer_not_after:               time.Time,
  session_identity:[32]u8,
  session_roots_identity:[32]u8,
  session_identity_present,session_identity_valid:bool,
@@ -492,6 +507,10 @@ Async_Handshake_Operation :: struct {
 // async close completes. Config and trust roots borrow caller storage. The
 // executor, transport and allocator must outlive all callbacks. Complete the
 // explicit handshake before submitting application reads or writes.
+//
+// TLS 1.3 only: unlike the blocking Conn, an Async_Conn offers no TLS 1.2
+// fallback, because its driver runs the TLS 1.3 handshake and record layer
+// alone. A server that speaks only TLS 1.2 refuses the ClientHello.
 Async_Conn :: struct {
 	protocol:                                                          Conn,
 	transport:                                                         trans.Async_Connection,
@@ -530,6 +549,11 @@ Async_Conn :: struct {
 	tx_size, tx_plain_count:                                           int,
 	tx_kind:                                                           Async_Send_Kind,
 	tx_done:                                                           bool,
+	// Records in a row that delivered no plaintext: empty application_data,
+	// warning alerts and post-handshake messages. A data record resets it;
+	// past MAX_NON_APPLICATION_RECORDS the read fails with No_Progress, as
+	// the blocking client and the async server do.
+	useless_records:                                                   int,
 }
 
 // Shares the authenticated state view without exposing the async driver's
@@ -578,6 +602,7 @@ engine_async_client :: proc(
 			config = settings,
 			phase = .Handshake_Pending,
 			defer_key_updates = true,
+			tls13_only = true,
 			system_roots = roots,
 			allocator = allocator,
 		},
@@ -762,6 +787,28 @@ async_terminal :: proc(conn: ^Async_Conn, error: trans.Network_Error, details: E
 // key and sequence number and keeps delivering plaintext until the peer
 // closes, a read fails or the caller closes. The phase stays Established, and
 // the application drive completes the pending write with this error.
+// A protocol failure of the connection: the peer is told why with a fatal
+// alert before the close (RFC 8446 section 6.2), as Go's client does, then
+// the connection fails as async_terminal says. During the handshake that is
+// handshake_alert_stage's alert; after it, the alert is sealed under the
+// current send key. Nothing is sent behind a record already on its way or
+// after a torn write, whose sequence number is lost.
+@(private)
+async_protocol_fail :: proc(conn: ^Async_Conn, details: Error) {
+	p := &conn.protocol
+	if p.phase != .Established {
+		async_handshake_alert_send(conn, details)
+	} else if conn.failure == nil && conn.write_failure == nil && !conn.tx.pending && !conn.tx_done {
+		description := error_to_alert(socket_recv_error(p, details))
+		content := [2]u8{u8(alert_to_level(description)), u8(description)}
+		size, seal_error := engine_record_seal(&p.application.send, conn.tx_wire[:], .Alert, content[:])
+		if seal_error == nil {
+			async_send_start(conn, .Alert, size, time.time_add(time.now(), time.Second))
+		}
+	}
+	async_terminal(conn, trans.Connection_Error.Protocol_Failed, details)
+}
+
 @(private)
 async_write_terminal :: proc(conn: ^Async_Conn, error: trans.Network_Error, details: Error) {
 	if conn.failure == nil && conn.write_failure == nil {
@@ -1086,13 +1133,11 @@ application_read_records :: proc(conn: ^Conn, dst: []u8) -> (received: int, erro
 				return 0, alert_error
 			}
 		case .Handshake:
+			// A post-handshake message counts toward the limit in every mode,
+			// KeyUpdates included, as Go's handlePostHandshakeMessage counts
+			// them: a peer that sends only KeyUpdates makes no progress.
 			if err := application_post_handshake(conn, content); err != nil {
 				return 0, err
-			}
-
-			// Upstream counts empty records and user_canceled, not KeyUpdates.
-			if conn.upstream_client {
-				useless -= 1
 			}
 		case:
 			return 0, .Unexpected_Content_Type
@@ -1532,11 +1577,8 @@ async_application_drive :: proc(conn: ^Async_Conn) {
 			header, ready := async_receive_record(conn, conn.read_deadline)
 			if ready {
 				if header.content_type != .Application_Data {
-					async_terminal(
-						conn,
-						trans.Connection_Error.Protocol_Failed,
-						.Unexpected_Content_Type,
-					); return
+					async_protocol_fail(conn, .Unexpected_Content_Type)
+					return
 				}
 				content_type, content, err := engine_record_open(
 					&state.receive,
@@ -1544,15 +1586,11 @@ async_application_drive :: proc(conn: ^Async_Conn) {
 					conn.rx_wire[:conn.rx_expected],
 				)
 				if err != nil {
-					async_terminal(
-						conn,
-						trans.Connection_Error.Protocol_Failed,
-						err,
-					)
+					async_protocol_fail(conn, err)
 					return
 				}
 				if state.post_used > 0 && content_type != .Handshake {
-					async_terminal(conn, trans.Connection_Error.Protocol_Failed, .Interleaved_Record)
+					async_protocol_fail(conn, .Interleaved_Record)
 					return
 				}
 				#partial switch content_type {
@@ -1568,17 +1606,23 @@ async_application_drive :: proc(conn: ^Async_Conn) {
 				case .Handshake:
 					if post_error := application_post_handshake(p, content);
 					   post_error != nil {
-						async_terminal(conn, trans.Connection_Error.Protocol_Failed, post_error)
+						async_protocol_fail(conn, post_error)
 						return
 					}
 				case:
-					async_terminal(
-						conn,
-						trans.Connection_Error.Protocol_Failed,
-						.Unexpected_Content_Type,
-					); return
+					async_protocol_fail(conn, .Unexpected_Content_Type)
+					return
 				}
 				async_record_consumed(conn)
+				if content_type == .Application_Data && len(content) > 0 {
+					conn.useless_records = 0
+				} else if !state.peer_closed {
+					conn.useless_records += 1
+					if conn.useless_records > MAX_NON_APPLICATION_RECORDS {
+						async_protocol_fail(conn, io.Error.No_Progress)
+						return
+					}
+				}
 				async_queue(conn)
 			}
 		}

@@ -204,6 +204,30 @@ inject_from_client :: proc(t: ^testing.T, p: ^Pair, content: []u8) -> quic.Conne
 	return quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet)
 }
 
+// Stream scheduling is round-robin (RFC 9000 section 2.3 leaves it to the
+// sender): with two streams that each fill several packets, the second
+// stream's data goes out before the first has sent all of its own, so a long
+// response in a low slot does not starve the streams after it.
+@(test)
+conn_streams_share_packets_round_robin :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	data: [6000]u8
+	for id in ([2]u64{0, 4}) {
+		n, e := quic.write(p.client, id, data[:], false)
+		testing.expect(t, n == len(data) && e == .None)
+	}
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	for _ in 0 ..< 3 {
+		n, e := quic.pump(p.client, i64(p.link.now), packet[:])
+		testing.expect(t, n > 0 && e == .None)
+		testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet[:n]), quic.Connection_Error.None)
+	}
+	testing.expect(t, quic.recv_pending(p.server, 0))
+	testing.expect(t, quic.recv_pending(p.server, 4))
+}
+
 @(test)
 conn_closed_streams_release_their_records_for_new_streams :: proc(t: ^testing.T) {
 	p := open_pair(t, many_stream_limits(), false)
@@ -267,6 +291,42 @@ conn_closed_streams_release_their_records_for_new_streams :: proc(t: ^testing.T)
 	testing.expect(t, !has_record(p.client, next) && !has_record(p.server, next))
 	_, e = quic.write(p.client, full, []u8{'x'}, false)
 	testing.expect_value(t, e, quic.Connection_Error.None)
+}
+
+// A RESET_STREAM that arrives once every byte up to the FIN is buffered
+// ("Data Recvd", RFC 9000 section 3.2, where the receiver may deliver the
+// data) leaves the data readable to its end: an HTTP/3 client MUST NOT
+// discard a complete response because the request was reset afterwards (RFC
+// 9114 section 4.1). A reset before the data is complete still wins.
+@(test)
+conn_reset_after_all_data_received_leaves_the_data_readable :: proc(t: ^testing.T) {
+	p := open_pair(t, many_stream_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	got: [16]u8
+	n, e := quic.write(p.client, 0, []u8{'a', 'b', 'c'}, true)
+	testing.expect(t, n == 3 && e == .None)
+	settle(t, p)
+	frame: [32]u8
+	at, ok := quic.encode_reset(frame[:], 0, 0, 3, 9)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), quic.Connection_Error.None)
+	testing.expect(t, !quic.receive_reset(p.server, 0))
+	rn, fin, re := quic.read(p.server, 0, got[:])
+	testing.expect(t, rn == 3 && fin && re == .None)
+	testing.expect_value(t, string(got[:rn]), "abc")
+
+	// Without its FIN the stream's data is not complete: the reset is
+	// delivered and the buffered bytes are dropped.
+	n, e = quic.write(p.client, 4, []u8{'d', 'e'}, false)
+	testing.expect(t, n == 2 && e == .None)
+	settle(t, p)
+	at, ok = quic.encode_reset(frame[:], 0, 4, 2, 9)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), quic.Connection_Error.None)
+	testing.expect(t, quic.receive_reset(p.server, 4))
+	_, _, re = quic.read(p.server, 4, got[:])
+	testing.expect_value(t, re, quic.Connection_Error.Protocol)
 }
 
 @(test)
@@ -970,4 +1030,117 @@ conn_stream_credit_leaves_application_limited_alone :: proc(t: ^testing.T) {
 	testing.expect(t, sent > 0 && pe == .None)
 	testing.expect(t, p.client.model.live_packets > 0, "the credit went out")
 	testing.expect(t, !p.client.model.app_limited)
+}
+
+// Exchanges packets and fires due timers until neither side has anything to
+// send, so lost frames are sent again.
+@(private)
+run_out :: proc(t: ^testing.T, p: ^Pair) {
+	for _ in 0 ..< 200 {
+		cn, _ := post(p, p.client, {})
+		sn, _ := post(p, p.server, {})
+		testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+		if cn != 0 || sn != 0 {
+			continue
+		}
+		fired := false
+		for c in ([2]^quic.Connection{p.client, p.server}) {
+			if timer := quic.connection_timer(c, i64(p.link.now)); timer.armed && !timer.idle {
+				p.link.now = max(p.link.now, sim_tick(timer.at))
+				packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+				if tn, te := quic.connection_on_timeout(c, i64(p.link.now), packet[:]); te == .None && tn > 0 {
+					src, dst := endpoint(c, p)
+					_ = sim_send(p, src, dst, packet[:tn])
+					fired = true
+				}
+			}
+		}
+		if !fired {
+			return
+		}
+	}
+}
+
+// STOP_SENDING abandons the receive side but does not close it: the record,
+// the unread bytes' connection credit and the stream's slot in MAX_STREAMS
+// stay until the peer's RESET_STREAM fixes the final size (RFC 9000 sections
+// 3.5 and 4.5). Only then are the credit and the slot handed back.
+@(test)
+conn_stop_sending_frees_the_stream_only_when_the_reset_arrives :: proc(t: ^testing.T) {
+	p := open_pair(t, many_stream_limits(), false, {}, true)
+	defer close_pair(p)
+	settle(t, p)
+	data: [200]u8
+	n, e := quic.write(p.client, 0, data[:], false)
+	testing.expect(t, n == 200 && e == .None)
+	settle(t, p)
+	n, e = quic.write(p.server, 0, []u8{'r'}, true)
+	testing.expect(t, n == 1 && e == .None)
+	settle(t, p)
+	limit := p.server.model.recv_max_data
+	streams := p.server.recv_streams[0]
+	testing.expect_value(t, quic.stop_sending_with_error(p.server, 0, 3), quic.Connection_Error.None)
+	sent, se := post(p, p.server, {})
+	testing.expect(t, sent > 0 && se == .None)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	// The client's RESET_STREAM is lost.
+	sent, se = post(p, p.client, {drop = true})
+	testing.expect(t, sent > 0 && se == .None)
+	testing.expect(t, has_record(p.server, 0))
+	testing.expect(t, !quic.receive_reset(p.server, 0))
+	testing.expect_value(t, p.server.recv_streams[0], streams)
+	testing.expect_value(t, p.server.model.recv_max_data, limit)
+	testing.expect(t, !p.server.max_streams_dirty[0])
+	run_out(t, p)
+	testing.expect(t, !has_record(p.server, 0))
+	testing.expect_value(t, p.server.recv_streams[0], streams + 1)
+	testing.expect_value(t, p.server.model.recv_max_data, limit + 200)
+	testing.expect_value(t, p.client.model.max_data, limit + 200)
+}
+
+@(private)
+send_limit_of :: proc(c: ^quic.Connection, id: u64) -> u64 {
+	for b in c.bufs {
+		if b.used && b.id == id {
+			return b.send_limit
+		}
+	}
+	return 0
+}
+
+// RFC 9000 section 13.3: "An endpoint SHOULD stop sending MAX_STREAM_DATA
+// frames when the receiving part of the stream enters a 'Size Known' or
+// 'Reset Recvd' state." Once the FIN has arrived, neither a read nor the
+// loss of an earlier MAX_STREAM_DATA sends one; the connection credit the
+// read returns still goes out in MAX_DATA.
+@(test)
+conn_no_max_stream_data_after_the_final_size_is_known :: proc(t: ^testing.T) {
+	p := open_pair(t, many_stream_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	data: [100]u8
+	n, e := quic.write(p.client, 0, data[:], false)
+	testing.expect(t, n == 100 && e == .None)
+	settle(t, p)
+	initial := send_limit_of(p.client, 0)
+	limit := p.client.model.max_data
+	got: [50]u8
+	rn, _, re := quic.read(p.server, 0, got[:])
+	testing.expect(t, rn == 50 && re == .None)
+	// The MAX_STREAM_DATA for those 50 bytes is lost.
+	sent, se := post(p, p.server, {drop = true})
+	testing.expect(t, sent > 0 && se == .None)
+	n, e = quic.write(p.client, 0, []u8{'z'}, true)
+	testing.expect(t, n == 1 && e == .None)
+	sent, se = post(p, p.client, {})
+	testing.expect(t, sent > 0 && se == .None)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	rn, _, re = quic.read(p.server, 0, got[:])
+	testing.expect(t, rn == 50 && re == .None)
+	run_out(t, p)
+	testing.expect_value(t, send_limit_of(p.client, 0), initial)
+	testing.expect_value(t, p.client.model.max_data, limit + 100)
+	fin: bool
+	rn, fin, re = quic.read(p.server, 0, got[:])
+	testing.expect(t, rn == 1 && fin && re == .None)
 }

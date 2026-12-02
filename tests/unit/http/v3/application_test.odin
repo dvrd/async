@@ -44,6 +44,10 @@ h3_glitch_budget_refills_and_closes_with_excessive_load :: proc(t: ^testing.T) {
 	bad.certificates = {(^tls.Certificate)(uintptr(8))}
 	bad.unproductive_refill = MAX_UNPRODUCTIVE_REFILL + 1
 	testing.expect(t, !live_config_valid(bad), "a refill past MAX_UNPRODUCTIVE_REFILL")
+	bad.unproductive_refill = 0
+	testing.expect(t, live_config_valid(bad), "the default refill")
+	bad.max_connection_duration = -time.Second
+	testing.expect(t, !live_config_valid(bad), "a negative max_connection_duration")
 }
 
 // One drive of a response writes as much of the body as the stream takes, a
@@ -595,6 +599,43 @@ open_endpoint :: proc(
 	return endpoint_init(ep, connection, role, enc_e, enc_s, refs, dec_e, dec_s, blocked, 220, 1, DEFAULT_LIMITS)
 }
 
+// A graceful shutdown takes two GOAWAY frames (RFC 9114 section 5.2): the
+// first names the largest request stream ID, so the requests a client sent
+// before it arrived are served, and new requests are still taken; one PTO
+// after it went out the second names the first stream not admitted, and
+// requests after that are refused.
+@(test)
+h3_server_shutdown_sends_two_goaway_frames :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.adopted = true
+	server_request_admitted(s, 8)
+	testing.expect(t, live_begin_shutdown(s))
+	testing.expect(t, s.shutdown.pending && s.shutdown.pending_id == GOAWAY_SERVER_MAX)
+	testing.expect(t, !s.draining, "new requests are still taken after the first GOAWAY")
+	testing.expect(t, goaway_write_pending(&s.shutdown, .Server, &s.control))
+	testing.expect(t, s.shutdown.sent && s.shutdown.sent_id == GOAWAY_SERVER_MAX)
+	first := s.control.n
+
+	// A request the client sent before it saw the GOAWAY is admitted.
+	server_request_admitted(s, 12)
+	at := s.shutdown.final_at
+	testing.expect(t, live_goaway_tick(s, at - 1))
+	testing.expect(t, !s.draining && !s.shutdown.pending, "the second GOAWAY waits a PTO")
+	testing.expect(t, live_goaway_tick(s, at))
+	testing.expect(t, s.draining, "requests after the second GOAWAY are refused")
+	testing.expect(t, s.shutdown.pending && s.shutdown.pending_id == 16)
+	testing.expect(t, goaway_write_pending(&s.shutdown, .Server, &s.control))
+	id, e, _ := goaway_decode(s.control.data[first + 2:s.control.n], .Server)
+	testing.expect(t, e == nil && id == 16)
+	testing.expect(t, live_goaway_tick(s, at + 1000))
+	testing.expect_value(t, s.shutdown.sent_id, u64(16))
+
+	// Begun again, the shutdown keeps its course.
+	testing.expect(t, live_begin_shutdown(s))
+	testing.expect(t, !s.shutdown.pending && s.shutdown.sent_id == 16)
+}
+
 @(test)
 goaway_role_ids_monotonic_and_exact_payload :: proc(t: ^testing.T) {
 	state: Goaway_State
@@ -699,6 +740,150 @@ qpack_only_known_critical_stream_resets_are_connection_errors :: proc(t: ^testin
 
 		qpack_transport_destroy(&client.qpack)
 		free(client)
+	}
+}
+
+// A STOP_SENDING for this endpoint's own control, QPACK encoder or QPACK
+// decoder stream closes the connection with H3_CLOSED_CRITICAL_STREAM at the
+// next receive turn, though nothing more is written on it (RFC 9114 section
+// 6.2.1, RFC 9204 section 4.2). One for a request stream is that request's
+// cancellation alone.
+@(test)
+h3_peer_stop_sending_on_a_local_critical_stream_is_a_connection_error :: proc(t: ^testing.T) {
+	Case :: struct {
+		server_id, client_id: u64,
+		critical:             bool,
+	}
+
+	for sample in ([]Case{{3, 2, true}, {7, 6, true}, {11, 10, true}, {0, 0, false}}) {
+		server := new(Live)
+		assert(qpack_transport_init(&server.qpack, &server.enc, &server.dec, {}) == nil)
+		server.transport.initialized = true
+		server.control.id = 3
+		server.encoder.id = 7
+		server.decoder.id = 11
+		server.transport.bufs[0] = {
+			used                = true,
+			id                  = sample.server_id,
+			stop                = true,
+			received_stop_error = u64(Error_Code.H3_Request_Cancelled),
+		}
+
+		if !sample.critical {
+			server.in_streams[0] = {
+				used   = true,
+				id     = 0,
+				opened = true,
+				class  = .Request,
+			}
+		}
+
+		live_receive_application(server)
+		testing.expectf(t, server.dead == sample.critical, "server stream %d: dead %v (%q)", sample.server_id, server.dead, server.reason)
+
+		if sample.critical {
+			testing.expectf(t, strings.contains(server.reason, "H3_Closed_Critical_Stream"), "server stream %d: %q", sample.server_id, server.reason)
+		}
+
+		qpack_transport_destroy(&server.qpack)
+		free(server)
+
+		client := new(Client)
+		assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
+		client.transport.initialized = true
+		client.control.id = 2
+		client.encoder_out.id = 6
+		client.decoder_out.id = 10
+		client.transport.bufs[0] = {
+			used                = true,
+			id                  = sample.client_id,
+			stop                = true,
+			received_stop_error = u64(Error_Code.H3_Request_Cancelled),
+		}
+		accepted := client_application_receive(client)
+		reason := string(client.reason_buf[:client.reason_len])
+
+		if sample.critical {
+			testing.expectf(t, !accepted && client.dead && reason == "critical stream stopped", "client stream %d: %v %q", sample.client_id, client.dead, reason)
+		}
+
+		qpack_transport_destroy(&client.qpack)
+		free(client)
+	}
+}
+
+// The client admits only the streams a server may open: a server-initiated
+// bidirectional stream is H3_STREAM_CREATION_ERROR (RFC 9114 section 6.1),
+// and a push stream, for which this client never granted a push ID, is
+// H3_ID_ERROR (section 6.2.2). Each closes the connection.
+@(test)
+h3_client_refuses_server_bidirectional_and_push_streams :: proc(t: ^testing.T) {
+	c := new(Client)
+	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+	c.transport.initialized = true
+	c.transport.bufs[0] = {
+		used     = true,
+		id       = 1,
+		recv_fin = true,
+	}
+	testing.expect(t, !client_application_receive(c) && c.dead)
+	testing.expect_value(t, string(c.reason_buf[:c.reason_len]), "server bidirectional stream")
+	qpack_transport_destroy(&c.qpack)
+	free(c)
+
+	c = new(Client)
+	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+	stream := client_stream(c, 3)
+	assert(stream != nil)
+	stream.n = copy(stream.buf[:], []u8{u8(STREAM_PUSH), 0x00})
+	testing.expect(t, !client_application_uni(c, stream) && c.dead)
+	testing.expect_value(t, string(c.reason_buf[:c.reason_len]), "push without grant")
+	qpack_transport_destroy(&c.qpack)
+	free(c)
+}
+
+// A control, QPACK encoder or QPACK decoder stream the server ends with FIN
+// fails the client's connection as H3_CLOSED_CRITICAL_STREAM (RFC 9114
+// section 6.2.1, RFC 9204 section 4.2); a reserved (grease) stream that ends
+// is dropped quietly.
+@(test)
+h3_client_critical_stream_closed_with_fin :: proc(t: ^testing.T) {
+	Case :: struct {
+		wire:     []u8,
+		critical: bool,
+	}
+
+	for sample in ([]Case {
+			{{u8(STREAM_CONTROL)}, true},
+			{{u8(STREAM_CONTROL), 0x04, 0x00}, true},
+			{{u8(STREAM_ENCODER)}, true},
+			{{u8(STREAM_ENCODER), 0x20}, true},
+			{{u8(STREAM_DECODER)}, true},
+			{{u8(STREAM_DECODER), 0x40}, true},
+			{{0x21}, false},
+			{{0x21, 0x01, 0x02}, false},
+		}) {
+		c := new(Client)
+		assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+		stream := &c.streams[0]
+		stream^ = {
+			used = true,
+			id   = 3,
+			fin  = true,
+		}
+		stream.n = copy(stream.buf[:], sample.wire)
+		accepted := client_application_uni(c, stream)
+		reason := string(c.reason_buf[:c.reason_len])
+		testing.expectf(t, accepted != sample.critical && c.dead == sample.critical, "% x: dead %v (%q)", sample.wire, c.dead, reason)
+
+		if sample.critical {
+			testing.expectf(t, c.err == .Protocol && reason == "critical stream closed", "% x: %v %q", sample.wire, c.err, reason)
+		} else {
+			testing.expect(t, stream.discard && stream.parsed == stream.n)
+		}
+
+		qpack_transport_destroy(&c.qpack)
+		free(c)
 	}
 }
 
@@ -2088,4 +2273,600 @@ w4_release_without_on_request :: proc(t: ^testing.T) {
 	live_close(s)
 	testing.expect_value(t, probe.releases[0], 1)
 	testing.expectf(t, probe.calls[1] > 0 || probe.releases[1] == 0, "request b: on_request %d, on_request_release %d", probe.calls[1], probe.releases[1])
+}
+
+
+// A request whose content is shorter or longer than its Content-Length is
+// malformed (RFC 9114 section 4.1.2): its stream fails with H3_MESSAGE_ERROR,
+// it is never dispatched, and the connection lives on. So is a length repeated
+// in two fields, even the same one: Content-Length is one field line, as on
+// HTTP/1 and HTTP/2.
+@(test)
+h3_request_body_must_match_its_content_length :: proc(t: ^testing.T) {
+	Case :: struct {
+		lengths: []string,
+		body:    string,
+		valid:   bool,
+	}
+
+	for sample in ([]Case {
+			{{"5"}, "abcd", false},
+			{{"5"}, "abcdef", false},
+			{{"5"}, "", false},
+			{{"0"}, "a", false},
+			{{"5", "6"}, "abcde", false},
+			{{"5"}, "abcde", true},
+			{{"5", "5"}, "abcde", false},
+		}) {
+		s := new(Live)
+		assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+		peer: Qpack_Transport
+		peer_enc: Encoder
+		peer_dec: Decoder
+		assert(qpack_transport_init(&peer, &peer_enc, &peer_dec, {}) == nil)
+		fields := [6]Field {
+			0 = {":method", "POST", false},
+			1 = {":scheme", "https", false},
+			2 = {":authority", "example.org", false},
+			3 = {":path", "/upload", false},
+		}
+		count := 4
+
+		for length in sample.lengths {
+			fields[count] = {"content-length", length, false}
+			count += 1
+		}
+
+		// Encoded without the sender's own check, which refuses a repeated
+		// length before it is sent.
+		block: [256]u8
+		n, encoded := block_encode(&peer_enc, 0, block[:], fields[:count])
+		assert(encoded == nil)
+		slot := live_in_stream(s, 0)
+		assert(live_slot_buffer(s, slot))
+		at, framed := frame_encode(slot.buf, FRAME_HEADERS, block[:n])
+		assert(framed == nil)
+
+		// The body in two DATA frames, so a longer body passes its length
+		// within the second.
+		half := len(sample.body) / 2
+
+		for part in ([2]string{sample.body[:half], sample.body[half:]}) {
+			if len(part) > 0 {
+				written, data_error := frame_encode(slot.buf[at:], FRAME_DATA, transmute([]u8)part)
+				assert(data_error == nil)
+				at += written
+			}
+		}
+
+		slot.contig = at
+		slot.fin = true
+		live_request_frames(s, slot)
+		testing.expectf(t, !s.dead, "%v %q: closed for %q", sample.lengths, sample.body, s.reason)
+		testing.expectf(t, slot.dispatched == sample.valid, "%v %q: dispatched %v", sample.lengths, sample.body, slot.dispatched)
+		testing.expectf(t, slot.discard == !sample.valid, "%v %q: discarded %v", sample.lengths, sample.body, slot.discard)
+
+		if sample.valid {
+			testing.expect_value(t, string(slot.request.body), sample.body)
+		}
+
+		live_release(s, slot)
+		live_slot_free(s, slot)
+		qpack_transport_destroy(&peer)
+		qpack_transport_destroy(&s.qpack)
+		free(s)
+	}
+}
+
+// A request that names its authority in Host alone hands the handler that
+// authority, as one carrying :authority does (RFC 9114 section 4.3.1).
+@(test)
+h3_request_authority_comes_from_host_without_authority :: proc(t: ^testing.T) {
+	Case :: struct {
+		fields:    []Field,
+		authority: string,
+	}
+
+	for sample in ([]Case {
+			{{{":method", "GET", false}, {":scheme", "https", false}, {":path", "/", false}, {"host", "example.org", false}}, "example.org"},
+			{{{":method", "GET", false}, {":scheme", "https", false}, {":authority", "example.org:443", false}, {":path", "/", false}, {"host", "example.org", false}}, "example.org:443"},
+			{{{":method", "GET", false}, {":scheme", "https", false}, {":authority", "example.com", false}, {":path", "/", false}}, "example.com"},
+		}) {
+		s := new(Live)
+		assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+		peer: Qpack_Transport
+		peer_enc: Encoder
+		peer_dec: Decoder
+		assert(qpack_transport_init(&peer, &peer_enc, &peer_dec, {}) == nil)
+		block: [256]u8
+		n, encoded := block_encode(&peer_enc, 0, block[:], sample.fields)
+		assert(encoded == nil)
+		slot := live_in_stream(s, 0)
+		assert(live_slot_buffer(s, slot))
+		at, framed := frame_encode(slot.buf, FRAME_HEADERS, block[:n])
+		assert(framed == nil)
+		slot.contig = at
+		slot.fin = true
+		live_request_frames(s, slot)
+		testing.expectf(t, !s.dead && slot.dispatched, "%v: dead %v (%q), dispatched %v", sample.fields, s.dead, s.reason, slot.dispatched)
+		testing.expect_value(t, slot.request.authority, sample.authority)
+		live_release(s, slot)
+		live_slot_free(s, slot)
+		qpack_transport_destroy(&peer)
+		qpack_transport_destroy(&s.qpack)
+		free(s)
+	}
+}
+
+// A request whose trailer section is malformed (RFC 9114 section 4.1.2) or
+// over the configured head bounds (here 32 fields and 4096 octets) fails its
+// own stream with H3_MESSAGE_ERROR: it is never dispatched, and the
+// connection lives on. A valid trailer reaches the request; with the default
+// bounds (128 fields, 16 KiB) the larger sections are valid too.
+@(test)
+h3_request_with_a_bad_trailer_section_fails_its_stream :: proc(t: ^testing.T) {
+	many: [33]Field
+	names: [33]string
+
+	for i in 0 ..< len(many) {
+		names[i] = fmt.aprintf("x-t%d", i)
+		many[i] = {names[i], "v", false}
+	}
+
+	defer for name in names {
+		delete(name)
+	}
+
+	long := strings.repeat("a", 2100)
+	defer delete(long)
+	Case :: struct {
+		label:    string,
+		trailers: []Field,
+		valid:    bool,
+		bounded:  bool,
+	}
+
+	for sample in ([]Case {
+			{"valid", {{"x-checksum", "abc", false}}, true, false},
+			{"DEL in value", {{"x-checksum", "abc\x7fxyz", false}}, false, false},
+			{"empty name", {{"", "abc", false}}, false, false},
+			{"uppercase name", {{"KEY1", "abc", false}}, false, false},
+			{"pseudo-header", {{":path", "/", false}}, false, false},
+			{"content-length", {{"content-length", "1", false}}, false, false},
+			{"host", {{"host", "example.org", false}}, false, false},
+			{"33 fields", many[:], false, true},
+			{"over 4096 octets", {{"x-a", long, false}, {"x-b", long, false}}, false, true},
+			{"33 fields, default bounds", many[:], true, false},
+			{"over 4096 octets, default bounds", {{"x-a", long, false}, {"x-b", long, false}}, true, false},
+		}) {
+		s := new(Live)
+		if sample.bounded {
+			s.config.max_request_fields = 32
+			s.config.max_request_field_bytes = 4096
+		}
+		assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+		peer: Qpack_Transport
+		peer_enc: Encoder
+		peer_dec: Decoder
+		assert(qpack_transport_init(&peer, &peer_enc, &peer_dec, {}) == nil)
+		head := []Field {
+			{":method", "POST", false},
+			{":scheme", "https", false},
+			{":authority", "example.org", false},
+			{":path", "/upload", false},
+		}
+		block: [8192]u8
+		n, encoded := block_encode(&peer_enc, 0, block[:], head)
+		assert(encoded == nil)
+		slot := live_in_stream(s, 0)
+		assert(live_slot_buffer(s, slot))
+		at, framed := frame_encode(slot.buf, FRAME_HEADERS, block[:n])
+		assert(framed == nil)
+		written, data_error := frame_encode(slot.buf[at:], FRAME_DATA, []u8{'a'})
+		assert(data_error == nil)
+		at += written
+		// Encoded without the sender's own check, which refuses these
+		// trailers before they are sent.
+		n, encoded = block_encode(&peer_enc, 0, block[:], sample.trailers)
+		testing.expectf(t, encoded == nil, "%s: encoded %v", sample.label, encoded)
+		written, framed = frame_encode(slot.buf[at:], FRAME_HEADERS, block[:n])
+		assert(framed == nil)
+		at += written
+		slot.contig = at
+		slot.fin = true
+		live_request_frames(s, slot)
+		testing.expectf(t, !s.dead, "%s: closed for %q", sample.label, s.reason)
+		testing.expectf(t, slot.dispatched == sample.valid, "%s: dispatched %v", sample.label, slot.dispatched)
+		testing.expectf(t, slot.discard == !sample.valid, "%s: discarded %v", sample.label, slot.discard)
+
+		if sample.valid && len(sample.trailers) == 1 {
+			testing.expect_value(t, len(slot.request.trailers), 1)
+			testing.expect_value(t, string(slot.request.body), "a")
+
+			if len(slot.request.trailers) == 1 {
+				testing.expect_value(t, slot.request.trailers[0].name, "x-checksum")
+				testing.expect_value(t, slot.request.trailers[0].value, "abc")
+			}
+		}
+
+		live_release(s, slot)
+		live_slot_free(s, slot)
+		qpack_transport_destroy(&peer)
+		qpack_transport_destroy(&s.qpack)
+		free(s)
+	}
+}
+
+// A request stream that ends inside a frame is H3_FRAME_ERROR (RFC 9114
+// section 7.1), not an internal error.
+@(test)
+h3_request_ending_inside_a_frame_is_a_frame_error :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	slot := live_in_stream(s, 0)
+	assert(live_slot_buffer(s, slot))
+	defer live_slot_free(s, slot)
+	// An unknown frame of 10 octets of which 2 arrive before the end.
+	slot.contig = copy(slot.buf, []u8{0x21, 0x0a, 1, 2})
+	slot.fin = true
+	testing.expect(t, !live_request_frames(s, slot) && s.dead)
+	testing.expectf(t, strings.contains(s.reason, "H3_Frame_Error"), "closed for %q", s.reason)
+	live_release(s, slot)
+}
+
+// SETTINGS on a request stream is H3_FRAME_UNEXPECTED, even when its payload
+// is malformed: the type is admitted before the payload is validated.
+@(test)
+h3_request_stream_settings_frame_is_unexpected_before_its_payload :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	slot := live_in_stream(s, 0)
+	assert(live_slot_buffer(s, slot))
+	defer live_slot_free(s, slot)
+	slot.contig = copy(slot.buf, []u8{0x04, 0x04, 0x01, 0x01, 0x01, 0x02})
+	testing.expect(t, !live_request_frames(s, slot) && s.dead)
+	testing.expectf(t, strings.contains(s.reason, "H3_Frame_Unexpected"), "closed for %q", s.reason)
+	live_release(s, slot)
+}
+
+// A server unidirectional stream of unknown type is discarded, and its slot
+// comes back once it ends.
+@(test)
+h3_client_returns_the_slot_of_an_ended_unknown_stream :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	s := client_stream(c, 3)
+	assert(s != nil)
+	// Grease stream type 0x21 and some octets.
+	s.n = copy(s.buf[:], []u8{0x21, 1, 2, 3})
+	testing.expect(t, client_application_uni(c, s) && !c.dead)
+	testing.expect(t, s.discard && s.parsed == s.n)
+	s.fin = true
+	other := client_stream(c, 7)
+	testing.expect(t, other != nil)
+
+	for slot in c.streams {
+		testing.expect(t, !(slot.used && slot.id == 3), "the ended unknown stream kept its slot")
+	}
+}
+
+// expect: 100-continue asks for a 100 (Continue), its value compared without
+// case (RFC 9110 section 10.1.1); any other expectation, or none, does not.
+@(test)
+h3_request_expects_continue_matches_the_one_expectation :: proc(t: ^testing.T) {
+	testing.expect(t, request_expects_continue({{"accept", "*/*", false}, {"expect", "100-continue", false}}))
+	testing.expect(t, request_expects_continue({{"expect", "100-Continue", false}}))
+	testing.expect(t, !request_expects_continue({{"expect", "100-continued", false}}))
+	testing.expect(t, !request_expects_continue({{"expect", "200-ok", false}}))
+	testing.expect(t, !request_expects_continue({{"x-expect", "100-continue", false}}))
+	testing.expect(t, !request_expects_continue(nil))
+}
+
+// A request whose head carries expect: 100-continue gets a 100 (Continue)
+// unless the listener's no_continue is set, its body ended with the head, or
+// it opens a tunnel.
+@(test)
+h3_live_owes_continue_unless_turned_off :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	slot := new(In_Stream)
+	defer free(slot)
+	expect := []Field{{"expect", "100-continue", false}}
+	slot.request.headers = expect
+	testing.expect(t, live_owes_continue(s, slot), "a request that waits for 100")
+
+	s.config.no_continue = true
+	testing.expect(t, !live_owes_continue(s, slot), "no_continue")
+	s.config.no_continue = false
+
+	slot.fin = true
+	testing.expect(t, !live_owes_continue(s, slot), "a body that ended with the head")
+	slot.fin = false
+	slot.request.protocol = "websocket"
+	testing.expect(t, !live_owes_continue(s, slot), "a tunnel")
+	slot.request.protocol = ""
+	slot.request.headers = nil
+	testing.expect(t, !live_owes_continue(s, slot), "no expectation")
+}
+
+// A server and the QPACK state of the client that talks to it, for tests
+// that feed one request stream by hand.
+Request_Bench :: struct {
+	s:        ^Live,
+	peer:     Qpack_Transport,
+	peer_enc: Encoder,
+	peer_dec: Decoder,
+}
+
+@(private)
+bench_open :: proc() -> ^Request_Bench {
+	b := new(Request_Bench)
+	b.s = new(Live)
+	assert(qpack_transport_init(&b.s.qpack, &b.s.enc, &b.s.dec, {}) == nil)
+	assert(qpack_transport_init(&b.peer, &b.peer_enc, &b.peer_dec, {}) == nil)
+
+	return b
+}
+
+@(private)
+bench_close :: proc(b: ^Request_Bench, slot: ^In_Stream) {
+	if slot != nil {
+		live_release(b.s, slot)
+		live_slot_free(b.s, slot)
+	}
+
+	qpack_transport_destroy(&b.peer)
+	qpack_transport_destroy(&b.s.qpack)
+	free(b.s)
+	free(b)
+}
+
+// One frame a test client sends on a request stream: a field section when
+// type is FRAME_HEADERS, payload for DATA, length zero octets for a frame of
+// any other type.
+Wire_Frame :: struct {
+	type:    u64,
+	fields:  []Field,
+	payload: string,
+	length:  int,
+}
+
+// The frames as a client would send them, the field sections encoded
+// without the sender's own checks.
+@(private)
+bench_wire :: proc(b: ^Request_Bench, frames: []Wire_Frame) -> [dynamic]u8 {
+	wire: [dynamic]u8
+	varint :: proc(wire: ^[dynamic]u8, value: u64) {
+		octets: [8]u8
+		n, e := varint_encode(octets[:], value)
+		assert(e == nil)
+		append(wire, ..octets[:n])
+	}
+
+	for frame in frames {
+		payload: []u8
+		block: [4096]u8
+		zeros: []u8
+		defer delete(zeros)
+
+		switch frame.type {
+		case FRAME_HEADERS:
+			n, encoded := block_encode(&b.peer_enc, 0, block[:], frame.fields)
+			assert(encoded == nil)
+			payload = block[:n]
+		case FRAME_DATA:
+			payload = transmute([]u8)frame.payload
+		case:
+			zeros = make([]u8, frame.length)
+			payload = zeros
+		}
+
+		varint(&wire, frame.type)
+		varint(&wire, u64(len(payload)))
+		append(&wire, ..payload)
+	}
+
+	return wire
+}
+
+// Feeds wire to a new request slot chunk octets at a time, as the receive
+// loop does, the last octet with the stream's end.
+@(private)
+bench_feed :: proc(b: ^Request_Bench, id: u64, wire: []u8, chunk: int) -> ^In_Stream {
+	s := b.s
+	slot := live_in_stream(s, id)
+	assert(live_slot_buffer(s, slot))
+	at := 0
+
+	for !s.dead && !slot.discard && !slot.released {
+		if slot.parsed > 0 {
+			copy(slot.buf[:], slot.buf[slot.parsed:slot.contig])
+			slot.contig -= slot.parsed
+			slot.parsed = 0
+		}
+
+		n := copy(slot.buf[slot.contig:], wire[at:min(len(wire), at + chunk)])
+		at += n
+		slot.contig += n
+		slot.fin = at == len(wire)
+
+		if !live_request_frames(s, slot) || slot.fin || n == 0 {
+			break
+		}
+	}
+
+	return slot
+}
+
+// Frames of unknown and reserved types (RFC 9114 sections 7.2.8 and 9) are
+// skipped wherever they fall on a request stream: before HEADERS, between
+// HEADERS and DATA, between DATA frames, around the trailers, and one of
+// 100000 octets that arrives over many reads. The request reaches the handler
+// as it would without them.
+@(test)
+h3_request_stream_ignores_unknown_frames_anywhere :: proc(t: ^testing.T) {
+	head := []Field {
+		{":method", "POST", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/upload", false},
+	}
+	tail := []Field{{"x-checksum", "abc", false}}
+	Placement :: enum {
+		Before_Headers,
+		After_Headers,
+		After_Data,
+		After_Trailers,
+		Before_Trailers,
+		Between_Data,
+		After_Data_Then_Trailers,
+	}
+
+	for type in ([]u64{0x21, 0x1f * 1000 + 0x21, 0x1f * (u64(1) << 40) + 0x21}) {
+		for placement in Placement {
+			for length in ([]int{0, 7, 100000}) {
+				unknown := Wire_Frame {
+					type   = type,
+					length = length,
+				}
+				frames: [dynamic]Wire_Frame
+				defer delete(frames)
+				body := "ab"
+				trailers := false
+
+				switch placement {
+				case .Before_Headers:
+					append(&frames, unknown, Wire_Frame{type = FRAME_HEADERS, fields = head}, Wire_Frame{type = FRAME_DATA, payload = "ab"})
+				case .After_Headers:
+					append(&frames, Wire_Frame{type = FRAME_HEADERS, fields = head}, unknown, Wire_Frame{type = FRAME_DATA, payload = "ab"})
+				case .After_Data:
+					append(&frames, Wire_Frame{type = FRAME_HEADERS, fields = head}, Wire_Frame{type = FRAME_DATA, payload = "ab"}, unknown)
+				case .After_Trailers:
+					trailers = true
+					append(&frames, Wire_Frame{type = FRAME_HEADERS, fields = head}, Wire_Frame{type = FRAME_HEADERS, fields = tail}, unknown)
+					body = ""
+				case .Before_Trailers:
+					trailers = true
+					append(&frames, Wire_Frame{type = FRAME_HEADERS, fields = head}, Wire_Frame{type = FRAME_DATA, payload = "ab"}, unknown, Wire_Frame{type = FRAME_HEADERS, fields = tail})
+				case .Between_Data:
+					append(&frames, Wire_Frame{type = FRAME_HEADERS, fields = head}, Wire_Frame{type = FRAME_DATA, payload = "a"}, unknown, Wire_Frame{type = FRAME_DATA, payload = "b"})
+				case .After_Data_Then_Trailers:
+					trailers = true
+					append(&frames, Wire_Frame{type = FRAME_HEADERS, fields = head}, Wire_Frame{type = FRAME_DATA, payload = "ab"}, Wire_Frame{type = FRAME_HEADERS, fields = tail}, unknown)
+				}
+
+				b := bench_open()
+				wire := bench_wire(b, frames[:])
+				slot := bench_feed(b, 0, wire[:], 1000)
+				label := fmt.tprintf("type %x %v length %d", type, placement, length)
+				testing.expectf(t, !b.s.dead, "%s: closed for %q", label, b.s.reason)
+				testing.expectf(t, slot.dispatched && !slot.discard, "%s: dispatched %v discarded %v", label, slot.dispatched, slot.discard)
+				testing.expectf(t, slot.request.method == "POST" && string(slot.request.body) == body, "%s: %q %q", label, slot.request.method, string(slot.request.body))
+				testing.expectf(t, (len(slot.request.trailers) == 1) == trailers, "%s: %d trailers", label, len(slot.request.trailers))
+				delete(wire)
+				bench_close(b, slot)
+			}
+		}
+	}
+}
+
+// A request stream that ends before a whole HEADERS frame arrived, empty or
+// holding only unknown frames, fails alone with H3_REQUEST_INCOMPLETE (RFC
+// 9114 section 4.1): the handler never runs and the connection lives on.
+@(test)
+h3_request_stream_ending_without_headers_is_incomplete :: proc(t: ^testing.T) {
+	for wire in ([][]u8{{}, {0x21, 0x00}, {0x21, 0x02, 0x01, 0x02, 0x22, 0x00}}) {
+		b := bench_open()
+		b.s.adopted = true
+		b.s.transport.initialized = true
+		b.s.transport.bufs[0] = {
+			used = true,
+			id   = 0,
+		}
+		slot := bench_feed(b, 0, wire, len(wire) + 1)
+		testing.expectf(t, !b.s.dead, "% x: closed for %q", wire, b.s.reason)
+		testing.expectf(t, !slot.dispatched && slot.discard, "% x: dispatched %v discarded %v", wire, slot.dispatched, slot.discard)
+		record := b.s.transport.bufs[0]
+		testing.expectf(t, record.reset && record.reset_error == u64(Error_Code.H3_Request_Incomplete), "% x: reset %v code %x", wire, record.reset, record.reset_error)
+		testing.expectf(t, record.want_stop && record.stop_error == u64(Error_Code.H3_Request_Incomplete), "% x: stop %v code %x", wire, record.want_stop, record.stop_error)
+		bench_close(b, slot)
+	}
+}
+
+// A HEADERS frame with no payload holds no field section prefix: the request
+// stream cannot be decoded and the connection closes with
+// QPACK_DECOMPRESSION_FAILED (RFC 9204 section 2.2; RFC 9114 section 7.1 would
+// name it H3_FRAME_ERROR, also a connection error).
+@(test)
+h3_request_with_an_empty_headers_frame_closes_the_connection :: proc(t: ^testing.T) {
+	b := bench_open()
+	slot := bench_feed(b, 0, []u8{0x01, 0x00}, 2)
+	testing.expect(t, b.s.dead && !slot.dispatched)
+	testing.expectf(t, strings.contains(b.s.reason, "Qpack_Decompression_Failed"), "closed for %q", b.s.reason)
+	bench_close(b, slot)
+}
+
+// GOAWAY and MAX_PUSH_ID belong to the control stream: on a request stream
+// either is H3_FRAME_UNEXPECTED (RFC 9114 sections 7.2.6 and 7.2.7), before
+// or after the request's HEADERS.
+@(test)
+h3_request_stream_goaway_and_max_push_id_are_unexpected :: proc(t: ^testing.T) {
+	head := []Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/", false},
+	}
+
+	for type in ([]u64{FRAME_GOAWAY, FRAME_MAX_PUSH_ID}) {
+		for after_headers in ([]bool{false, true}) {
+			b := bench_open()
+			frames: [dynamic]Wire_Frame
+			defer delete(frames)
+
+			if after_headers {
+				append(&frames, Wire_Frame{type = FRAME_HEADERS, fields = head})
+			}
+
+			append(&frames, Wire_Frame{type = type, length = 1})
+			wire := bench_wire(b, frames[:])
+			slot := bench_feed(b, 0, wire[:], len(wire))
+			testing.expectf(t, b.s.dead && strings.contains(b.s.reason, "H3_Frame_Unexpected"), "type %x after headers %v: closed for %q", type, after_headers, b.s.reason)
+			delete(wire)
+			bench_close(b, slot)
+		}
+	}
+}
+
+// A request stream the client opens after the server began its graceful
+// shutdown is turned away with H3_REQUEST_REJECTED in both directions (RFC
+// 9114 section 5.2): the handler never sees it and the connection lives on.
+@(test)
+h3_request_after_shutdown_began_is_rejected :: proc(t: ^testing.T) {
+	head := []Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/", false},
+	}
+	b := bench_open()
+	b.s.draining = true
+	b.s.transport.initialized = true
+	b.s.transport.bufs[0] = {
+		used = true,
+		id   = 0,
+	}
+	wire := bench_wire(b, {{type = FRAME_HEADERS, fields = head}})
+	defer delete(wire)
+	slot := bench_feed(b, 0, wire[:], len(wire))
+	testing.expectf(t, !b.s.dead, "closed for %q", b.s.reason)
+	testing.expect(t, !slot.dispatched && slot.discard && slot.released)
+	record := b.s.transport.bufs[0]
+	testing.expectf(t, record.reset && record.reset_error == u64(Error_Code.H3_Request_Rejected), "reset %v code %x", record.reset, record.reset_error)
+	testing.expectf(t, record.want_stop && record.stop_error == u64(Error_Code.H3_Request_Rejected), "stop %v code %x", record.want_stop, record.stop_error)
+	bench_close(b, slot)
 }

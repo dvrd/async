@@ -315,14 +315,45 @@ recovery_acknowledge :: proc(
 	lost_n: int,
 	err: Recovery_Error,
 ) {
+	ranges := [1][2]u64{{smallest, largest}}
+	return recovery_acknowledge_ranges(m, now, space, ranges[:], ack_delay, has_ecn, ecn_ce, lost_out)
+}
+
+// Applies one ACK frame. ranges are its acknowledged intervals {smallest,
+// largest}, the one holding the frame's Largest Acknowledged first, as the
+// frame lists them. The frame takes at most one RTT sample: only when its
+// largest acknowledged packet is newly acknowledged and some packet it newly
+// acknowledges is ack-eliciting, with ack_delay (RFC 9002 section 5.1). Every
+// range is retired before loss detection runs, so a packet a lower range
+// acknowledges is never declared lost by the same frame.
+recovery_acknowledge_ranges :: proc(
+	m: ^Recovery,
+	now: i64,
+	space: Space,
+	ranges: [][2]u64,
+	ack_delay: i64,
+	has_ecn: bool,
+	ecn_ce: u64,
+	lost_out: []u64,
+) -> (
+	lost_n: int,
+	err: Recovery_Error,
+) {
 	if m == nil || !m.initialized {
 		return 0, .Invalid_State
 	}
 	if m.closed {
 		return 0, .Closed
 	}
-	if now < 0 || ack_delay < 0 || largest < smallest || int(space) > 2 {
+	if now < 0 || ack_delay < 0 || len(ranges) == 0 || int(space) > 2 {
 		return 0, .Invalid_Input
+	}
+	largest := ranges[0][1]
+	for r in ranges {
+		if r[1] < r[0] {
+			return 0, .Invalid_Input
+		}
+		largest = max(largest, r[1])
 	}
 	si := int(space)
 	if m.spaces[si].discarded {
@@ -343,18 +374,35 @@ recovery_acknowledge :: proc(
 	acked: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet
 	acked_n := 0
 	for p, i in m.packets[si] {
-		if p.active && p.number >= smallest && p.number <= largest {
-			acked[acked_n] = p
-			acked_n += 1
-			retire_packet(m, si, i)
+		if !p.active {
+			continue
+		}
+		for r in ranges {
+			if p.number >= r[0] && p.number <= r[1] {
+				acked[acked_n] = p
+				acked_n += 1
+				retire_packet(m, si, i)
+				break
+			}
 		}
 	}
 	if acked_n == 0 {
-		lost_n, err = detect_lost(m, now, si, lost_out)
-		if err == .None && peer_completed(m) {
-			m.pto_count = 0
+		// A frame that newly acknowledges nothing keeps the PTO backoff (RFC
+		// 9002 Appendix A.7 returns before the reset), so a repeated old ACK
+		// cannot hold this endpoint at the base PTO.
+		return detect_lost(m, now, si, lost_out)
+	}
+	for &p in m.packets[si] {
+		if !p.active {
+			continue
 		}
-		return lost_n, err
+		for i in 0 ..< acked_n {
+			a := acked[i]
+			if a.number > p.number && (!p.acked_after || a.sent_at < p.acked_after_at) {
+				p.acked_after = true
+				p.acked_after_at = a.sent_at
+			}
+		}
 	}
 	largest_i := 0
 	eliciting := false
@@ -490,6 +538,56 @@ recovery_reject_zero_rtt :: proc(m: ^Recovery) -> Recovery_Error {
 	return .None
 }
 
+// RFC 9002 section 7.7: "Senders MUST either use pacing or limit such bursts.
+// Senders SHOULD limit bursts to the initial congestion window". The pacer is
+// a token bucket that holds the initial window and refills at N = 5/4 times
+// the congestion window per smoothed RTT, the rate section 7.7 suggests. A
+// sender that has been idle starts with a full bucket, one initial window.
+@(private)
+pacer_refill :: proc(m: ^Recovery, now: i64) {
+	if m.pacer_at < 0 || now < m.pacer_at {
+		m.pacer_at = max(m.pacer_at, now)
+		return
+	}
+	capacity := initial_window(m.max_datagram_size)
+	elapsed := now - m.pacer_at
+	srtt := max(m.smoothed_rtt, 1)
+	cwnd := i64(max(m.congestion_window, 1))
+	// From 4/5 of an RTT on the refill is at least one window, so the bucket
+	// is full whatever the arithmetic would say.
+	if elapsed >= srtt || elapsed > max(i64) / (5 * cwnd) {
+		m.pacer_tokens = capacity
+		m.pacer_at = now
+		return
+	}
+	add := elapsed * 5 * cwnd / (4 * srtt)
+	if add <= 0 {
+		// Keep the elapsed time: a slow rate still adds up.
+		return
+	}
+	m.pacer_tokens = int(min(i64(m.pacer_tokens) + add, i64(capacity)))
+	m.pacer_at = now
+}
+
+// When a packet the pacer held back may go: once a full datagram's worth of
+// tokens has come in. Not armed while nothing waits for the pacer.
+recovery_pacing_timer :: proc(m: ^Recovery) -> (at: i64, armed: bool) {
+	if m == nil || !m.initialized || m.closed || !m.pacer_blocked || m.pacer_at < 0 {
+		return 0, false
+	}
+	need := i64(m.max_datagram_size - m.pacer_tokens)
+	if need <= 0 {
+		return m.pacer_at, true
+	}
+	srtt := max(m.smoothed_rtt, 1)
+	cwnd := i64(max(m.congestion_window, 1))
+	wait := srtt
+	if need <= max(i64) / 4 / srtt {
+		wait = min((need * 4 * srtt + 5 * cwnd - 1) / (5 * cwnd), srtt)
+	}
+	return recovery_saturating_add(m.pacer_at, max(wait, 1)), true
+}
+
 // The idle floor uses the current RTT-based PTO, independently of loss backoff.
 recovery_base_pto :: proc(m: ^Recovery, space: Space = .Application) -> i64 {
 	if m == nil || !m.initialized {
@@ -567,31 +665,51 @@ persistent_duration :: proc(m: ^Recovery) -> i64 {
 	return base * K_PERSISTENT_CONGESTION_THRESHOLD
 }
 
+// RFC 9002 section 7.6.2: persistent congestion is two lost ack-eliciting
+// packets, sent after the first RTT sample, more than the persistent-congestion
+// duration apart, with no packet sent between them acknowledged. The lost
+// packets are walked in send order; an acknowledged packet between two of
+// them starts a new period at the later one.
 @(private)
 note_persistent :: proc(m: ^Recovery, lost: []Recovery_Packet) {
 	if !m.has_first_rtt || len(lost) == 0 {
 		return
 	}
-	oldest, newest: i64
+	order: [K_MAX_PACKETS_PER_SPACE]Recovery_Packet
 	count := 0
 	for p in lost {
 		if p.path_epoch != m.path_epoch || p.path != m.path || !p.ack_eliciting || p.sent_at <= m.first_rtt_sample {
 			continue
 		}
-		if count == 0 || p.sent_at < oldest {
-			oldest = p.sent_at
+		if count == len(order) {
+			break
 		}
-		if count == 0 || p.sent_at > newest {
-			newest = p.sent_at
+		at := count
+		for at > 0 && order[at - 1].sent_at > p.sent_at {
+			order[at] = order[at - 1]
+			at -= 1
 		}
+		order[at] = p
 		count += 1
 	}
 	if count < 2 {
 		return
 	}
-	if newest - oldest > persistent_duration(m) {
-		m.congestion_window = minimum_window(m.max_datagram_size)
-		m.in_recovery = false
+	duration := persistent_duration(m)
+	start := 0
+	for i in 1 ..< count {
+		prev := order[i - 1]
+		if prev.acked_after && prev.acked_after_at < order[i].sent_at {
+			start = i
+			continue
+		}
+		if order[i].sent_at - order[start].sent_at > duration {
+			m.congestion_window = minimum_window(m.max_datagram_size)
+			m.in_recovery = false
+			// RFC 9002 section 5.2: min_rtt restarts from the newest sample.
+			m.min_rtt = m.latest_rtt
+			return
+		}
 	}
 }
 

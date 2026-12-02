@@ -51,6 +51,13 @@ commit_bump_follows_the_subject :: proc(t: ^testing.T) {
 			{"feat!: change the connect API", .Major},
 			{"fix(connection)!: change close results", .Major},
 			{"refactor: move sources\n\nBREAKING CHANGE: imports change", .Major},
+			// A footer follows a blank line; directly under the subject the
+			// line belongs to the subject, as git log's %s and %b split it.
+			{"fix: x\nBREAKING CHANGE: y", .Patch},
+			{"fix: x\nBREAKING CHANGE: y\n\nbody", .Patch},
+			{"fix: x\n\nbody\nBREAKING CHANGE: y", .Major},
+			{"fix: x\n  \nBREAKING-CHANGE: y", .Major},
+			{"feat(sc\nope): x", .Minor},
 			{"fix: close the descriptor once", .Patch},
 			{"docs: describe releases", .Patch},
 			{"feature: not a conventional type", .Patch},

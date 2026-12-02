@@ -28,7 +28,6 @@ package async
 
 import "core:mem"
 import "core:net"
-import "core:strings"
 import "core:sync"
 import "core:time"
 import "budget"
@@ -92,6 +91,14 @@ Server_Config :: struct {
 	// socket is closed and a new HTTP/3 Initial is refused. A request in
 	// progress is left to finish, and so is a handshake already under way.
 	memory_limit:        i64,
+	// How long a connection, of any protocol, takes new requests, as Envoy's
+	// max_connection_duration: past it HTTP/1.1 answers with Connection:
+	// close and closes once the response was written (an idle connection at
+	// once), HTTP/2 and HTTP/3 send GOAWAY and close once their open requests
+	// finished. It spreads long-lived clients over a pool of servers again.
+	// The derived default of http1, http2 and http3.max_connection_duration
+	// (a zero one is this). Zero is off; negative is .Invalid_Config.
+	max_connection_duration: time.Duration,
 	// The server's budget scope, the parent of every TCP connection's, and the
 	// limits of the child each connection opens under it (zero limits: the
 	// connection charges scope; docs/configs.md section 2). The HTTP/3
@@ -106,8 +113,10 @@ Server_Config :: struct {
 	// zero http1.allocator, http2.allocator or http3.allocator is allocator,
 	// http3.certificates and http3.get_certificate, both nil, are tls's
 	// (with tls.get_certificate_user), a nil http3.client_auth is
-	// tls.client_auth, and a nil http3.tickets is tls.tickets (resumption;
-	// HTTP/3 early data also needs http3.early).
+	// tls.client_auth, a nil http3.tickets is tls.tickets (resumption;
+	// HTTP/3 early data also needs http3.early), and a zero
+	// http1.max_connection_duration, http2.max_connection_duration or
+	// http3.max_connection_duration is max_connection_duration.
 	http1:             H1_Server_Config,
 	http2:             H2_Server_Config,
 	http3:             H3_Listener_Config,
@@ -115,7 +124,15 @@ Server_Config :: struct {
 	// sets http2.enable_connect_protocol and http3.enable_connect_protocol
 	// (each stays set when the caller set it), so the server advertises
 	// extended CONNECT (RFC 8441, RFC 9220). HTTP/1.1 upgrades need nothing.
+	// An extended CONNECT for another protocol (request_upgrade says which)
+	// reaches the handler too, which answers 501 when it does not support it.
 	websocket:         bool,
+	// Never send 100 (Continue) to a request that carries expect:
+	// 100-continue, over any protocol: sets http1.no_continue,
+	// http2.no_continue and http3.no_continue (each stays set when the
+	// caller set it). The zero value sends it as each protocol's no_continue
+	// describes.
+	no_continue:       bool,
 	// Allocates connection records, connection tasks and request records. Zero
 	// is context.allocator at server_begin. It must be usable from any worker.
 	allocator:         mem.Allocator,
@@ -289,6 +306,12 @@ Server_Connection :: struct {
 	deferred_begun: bool,
 	// Serve_WS: the shutdown's Close 1001 was queued.
 	going_away: bool,
+	// Published by the connection's task when a resume returns: the
+	// connection is idle (server_connection_idle) until its next resume.
+	// server_shed_idle reads only this, from the accept task or the HTTP/3
+	// listener's, never the facades' fields, which the connection's task
+	// writes and h2_server_destroy frees.
+	idle:     bool,
 }
 
 @(private)
@@ -492,9 +515,10 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 // Stops the server from any thread: it accepts no more, tells every
 // connection and the HTTP/3 listener to finish their open requests, and
 // cancels what is still open at deadline (zero: waits however long they take).
-// An HTTP/2 connection sends one GOAWAY with the last request it processed
-// and no PING barrier (h2_server_shutdown): a request the client sends after
-// it comes back not processed. A websocket session never finishes by itself:
+// An HTTP/2 connection sends GOAWAY with 2^31-1 and a PING, then, one round
+// trip later, GOAWAY with the last request it processed (h2_server_shutdown,
+// RFC 9113 section 6.8): a request the client sends after that comes back not
+// processed. A websocket session never finishes by itself:
 // over HTTP/1.1, HTTP/2 and HTTP/3 alike the server closes it with 1001
 // (going away, RFC 6455 section 7.4.1), and it ends once the client answers
 // the Close or at the session's close_timeout. server_resume then returns
@@ -681,7 +705,7 @@ request_scheme :: proc(r: ^Server_Request) -> string {
 }
 
 // The authority: HTTP/1.1's Host (or an absolute-form target's), HTTP/2's and
-// HTTP/3's :authority.
+// HTTP/3's :authority (HTTP/2's Host when the request carried no :authority).
 request_authority :: proc(r: ^Server_Request) -> string {
 	if r == nil {
 		return ""
@@ -698,8 +722,9 @@ request_authority :: proc(r: ^Server_Request) -> string {
 	return ""
 }
 
-// The request target as received: path and query (HTTP/1.1's absolute-form
-// target unchanged), HTTP/2's and HTTP/3's :path.
+// The request target's path and query as received: HTTP/1.1's origin-form
+// (an absolute-form target's path and query, "/" when it has none, its
+// authority going to request_authority), HTTP/2's and HTTP/3's :path.
 request_path :: proc(r: ^Server_Request) -> string {
 	if r == nil {
 		return ""
@@ -718,7 +743,9 @@ request_path :: proc(r: ^Server_Request) -> string {
 
 // The protocol the request asks to switch to: HTTP/1.1's Upgrade (when
 // Connection lists it), HTTP/2's and HTTP/3's :protocol of an extended
-// CONNECT; "" otherwise.
+// CONNECT; "" otherwise. Any well-formed protocol reaches the handler, not
+// only websocket: a handler answers one it does not support with 501 (Not
+// Implemented), as Go's net/http leaves it to the handler.
 request_upgrade :: proc(r: ^Server_Request) -> string {
 	if r == nil {
 		return ""
@@ -770,10 +797,12 @@ request_peer :: proc(r: ^Server_Request) -> Peer_Identity {
 	return r._peer
 }
 
-// The value of the first field named name, compared without case.
+// The value of the first field named name, compared without case. Over
+// HTTP/2 and HTTP/3 the cookie fields a client split arrive as one, joined
+// with "; " as RFC 9113 section 8.2.3 and RFC 9114 section 4.2.1 require.
 request_header :: proc(r: ^Server_Request, name: string) -> (string, bool) {
 	for header in server_request_headers(r) {
-		if strings.equal_fold(header.name, name) {
+		if http_api.ascii_equal_fold(header.name, name) {
 			return header.value, true
 		}
 	}
@@ -816,7 +845,9 @@ request_trailers :: proc(r: ^Server_Request) -> []HTTP_Header {
 // runs again when bytes arrive); .EOF: the body ended; .Handle_Closed: the
 // request closed; a reset request's reason otherwise (request_failure).
 // HTTP/3 delivers the body whole, so it never waits. A body the handler leaves
-// unread is dropped (HTTP/1.1 closes the connection after the response).
+// unread is dropped: HTTP/1.1 reads and discards up to http1.max_drain_bytes
+// of it after the response to keep the connection, and closes the connection
+// when more is left.
 request_body_read :: proc(r: ^Server_Request, buffer: []u8) -> (int, Error) {
 	if r == nil {
 		return 0, .Not_Initialized
@@ -967,7 +998,9 @@ request_body_min_rate :: proc(r: ^Server_Request, rate: int) -> Error {
 // connection's, which is not measured while every open request turned it
 // off. For a response that streams by design to a client that may read
 // slowly: server-sent events, long polling. Call it before or after
-// response_send.
+// response_send. On HTTP/2 such a response may also go silent for at most
+// H2_Server_Config.response_idle_timeout (5 minutes) between frames, unless
+// response_deadline sets its own deadline.
 response_min_rate :: proc(w: ^Server_Response, rate: int) -> Error {
 	if w == nil {
 		return .Not_Initialized
@@ -983,6 +1016,39 @@ response_min_rate :: proc(w: ^Server_Response, rate: int) -> Error {
 		return h2_response_min_rate(via.server, via.request.id, rate)
 	case Server_H3:
 		return h3_response_min_rate(via.listener, via.request.id, rate)
+	}
+
+	return .Not_Initialized
+}
+
+// Sets the deadline by which this request's response must be done, as Go's
+// http.ResponseController.SetWriteDeadline; zero: no deadline, for
+// server-sent events or a long poll. On HTTP/2 (h2_response_deadline) it
+// replaces H2_Server_Config.response_timeout, which bounds the wait for the
+// response head, and response_idle_timeout, which bounds the silence once the
+// head was sent: at deadline the stream is reset and the request closes with
+// .Deadline_Exceeded. On HTTP/1.1 (h1_response_deadline) a request not
+// answered by then gets 503 and the connection closes, and a response that
+// began is cut off; the request closes with .Deadline_Exceeded too. HTTP/3
+// has no such per-request deadline: .None, nothing changes; it bounds the
+// wait for the head by H3_Listener_Config.request_timeout and nothing after
+// it.
+// On the request's task; a request that already closed says why.
+response_deadline :: proc(w: ^Server_Response, deadline: Deadline) -> Error {
+	if w == nil {
+		return .Not_Initialized
+	}
+	r := &w._request
+	switch via in r._via {
+	case Server_H1:
+		if r._closed {
+			return server_h1_closed(r)
+		}
+		return h1_response_deadline(via.connection, deadline)
+	case Server_H2:
+		return h2_response_deadline(via.server, via.request.id, deadline)
+	case Server_H3:
+		return {}
 	}
 
 	return .Not_Initialized
@@ -1027,7 +1093,7 @@ request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 // request_allocator. Then exchange_respond, exchange_submit and
 // exchange_finish produce it, and response_send hands it over. .Wrong_Phase
 // for an x already initialised, .Capacity when the request's budget refuses,
-// .Allocation_Failed with its cause.
+// the allocator's mem.Allocator_Error when an allocation fails.
 response_exchange_init :: proc(w: ^Server_Response, x: ^Exchange_Body, config: Exchange_Config = {}) -> Error {
 	if w == nil {
 		return .Not_Initialized
@@ -1105,7 +1171,7 @@ response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 // answered: .Wrong_Phase when the request was already answered
 // (response_send, a websocket refusal or response_bytes before), .Handle_Closed or
 // the reset's reason (request_failure) when it closed, .Capacity when the
-// budget refuses the copy, .Allocation_Failed with its cause, .Invalid_Config
+// budget refuses the copy, the allocator's mem.Allocator_Error, .Invalid_Config
 // for a head the exchange refuses (a body on a 204, an invalid field).
 response_bytes :: proc(w: ^Server_Response, status: int, body: []u8, headers: []HTTP_Header = nil) -> Error {
 	if w == nil {
@@ -1193,6 +1259,8 @@ server_answer_fill :: proc(r: ^Server_Request, x: ^Exchange_Body, status: int, b
 
 // Sets the response trailers (copied), before the exchange reaches
 // Finishing. HTTP/2 only (h2_respond_trailers); .Unsupported_Operation otherwise.
+// A field that may not be a trailer (http.trailer_field_forbidden, the list
+// every protocol shares) is .Reserved_Header.
 response_trailers :: proc(w: ^Server_Response, trailers: []HTTP_Header) -> Error {
 	if w == nil {
 		return .Not_Initialized
@@ -1328,8 +1396,17 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	if secure && len(result.tls.?.certificates) == 0 && result.tls.?.get_certificate == nil {
 		return result, false
 	}
-	if result.memory_limit < 0 {
+	if result.memory_limit < 0 || result.max_connection_duration < 0 {
 		return result, false
+	}
+	if result.http1.max_connection_duration == 0 {
+		result.http1.max_connection_duration = result.max_connection_duration
+	}
+	if result.http2.max_connection_duration == 0 {
+		result.http2.max_connection_duration = result.max_connection_duration
+	}
+	if result.http3.max_connection_duration == 0 {
+		result.http3.max_connection_duration = result.max_connection_duration
 	}
 	if result.backlog < 0 || result.backlog >= int(max(i32)) || result.max_connections < 0 || result.max_connections_per_address < 0 {
 		return result, false
@@ -1356,6 +1433,11 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	if result.websocket {
 		result.http2.enable_connect_protocol = true
 		result.http3.enable_connect_protocol = true
+	}
+	if result.no_continue {
+		result.http1.no_continue = true
+		result.http2.no_continue = true
+		result.http3.no_continue = true
 	}
 	result.http1.scope = result.scope
 	result.http1.connection_limits = result.connection_limits
@@ -1517,7 +1599,8 @@ server_load_reached :: proc(used, limit: i64, percent: int) -> bool {
 
 // Idle: an HTTP/1.1 connection waiting for a request head with nothing
 // buffered, or an HTTP/2 connection with no stream. A handshake, a websocket
-// and a request in progress are left alone.
+// and a request in progress are left alone. On the connection's task only: it
+// reads the facades' fields; other threads read conn.idle.
 @(private)
 server_connection_idle :: proc(conn: ^Server_Connection) -> bool {
 	switch conn.phase {
@@ -1533,25 +1616,32 @@ server_connection_idle :: proc(conn: ^Server_Connection) -> bool {
 	return false
 }
 
+// Asks an idle connection to finish, from any thread: the facades' shutdown
+// goes through their gates, so a connection retiring meanwhile is left alone.
+// protocol was written before serving was published.
 @(private)
 server_connection_shed :: proc(conn: ^Server_Connection) {
-	switch conn.phase {
-	case .Serve_H1:
+	if !sync.atomic_load(&conn.serving) {
+		return
+	}
+	switch conn.protocol {
+	case .HTTP1:
 		h1_server_shutdown(&conn.h1, {})
-	case .Serve_H2:
+	case .H2:
 		h2_server_shutdown(&conn.h2, {})
-	case .Begin, .Handshake, .Choose, .Serve_WS, .Close, .Abort, .Quiesce, .Finished:
+	case .H3:
 	}
 }
 
 // Closes idle connections so their counted buffers die with them. Under the
-// server mutex, as server_drain tells connections to finish: shutdown only
-// enqueues the connection task.
+// server mutex, as server_drain tells connections to finish: the connection
+// stays allocated while it is listed, its idleness is the flag its task
+// published, and shutdown only enqueues the connection task.
 @(private)
 server_shed_idle :: proc(s: ^Server) {
 	sync.lock(&s._mutex)
 	for conn in s._connections {
-		if server_connection_idle(conn) {
+		if sync.atomic_load(&conn.idle) {
 			server_connection_shed(conn)
 		}
 	}
@@ -1810,9 +1900,22 @@ server_connection_shutdown :: proc(conn: ^Server_Connection) {
 	}
 }
 
+// The connection task's resume: serves, then publishes whether the
+// connection is idle until its next resume (server_shed_idle).
 @(private)
 server_connection_resume :: proc(data: rawptr) -> Resume_Result {
 	conn := cast(^Server_Connection)data
+	sync.atomic_store(&conn.idle, false)
+	result := server_connection_serve(conn)
+	if result != .Done {
+		sync.atomic_store(&conn.idle, server_connection_idle(conn))
+	}
+
+	return result
+}
+
+@(private)
+server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 	s := conn.server
 
 	for {
@@ -1991,6 +2094,7 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 @(private)
 server_connection_cancel :: proc(data: rawptr) -> Resume_Result {
 	conn := cast(^Server_Connection)data
+	sync.atomic_store(&conn.idle, false)
 
 	switch conn.phase {
 	case .Begin:
@@ -2028,6 +2132,7 @@ server_connection_cancel :: proc(data: rawptr) -> Resume_Result {
 server_connection_done :: proc(data: rawptr) {
 	conn := cast(^Server_Connection)data
 	s := conn.server
+	sync.atomic_store(&conn.idle, false)
 	h2_server_destroy(&conn.h2)
 	h1_server_destroy(&conn.h1)
 	if conn.deferred_begun {

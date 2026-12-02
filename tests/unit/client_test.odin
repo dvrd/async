@@ -1,5 +1,6 @@
 package async
 
+import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -12,8 +13,18 @@ client_config_fills_defaults :: proc(t: ^testing.T) {
 	testing.expect(t, valid, "valid")
 	testing.expect_value(t, resolved.protocols, bit_set[Protocol]{.HTTP1, .H2})
 	testing.expect_value(t, resolved.max_connections, CLIENT_DEFAULT_CONNECTIONS)
+	testing.expect_value(t, resolved.max_queued, CLIENT_DEFAULT_MAX_QUEUED)
 	testing.expect_value(t, resolved.dial_timeout, CLIENT_DEFAULT_DIAL_TIMEOUT)
 	testing.expect(t, resolved.dial.dns_ids == nil, "dns_ids are ignored: each dial draws its own")
+	testing.expect_value(t, resolved.body_idle_timeout, CLIENT_DEFAULT_BODY_IDLE_TIMEOUT)
+	testing.expect_value(t, CLIENT_DEFAULT_BODY_IDLE_TIMEOUT, 30 * time.Second)
+
+	// body_idle_timeout: CLIENT_BODY_IDLE_OFF is off, any other negative
+	// value refused, a positive one kept.
+	off, off_valid := client_config_resolve({dial = {host = "127.0.0.1", port = 80}, body_idle_timeout = CLIENT_BODY_IDLE_OFF})
+	testing.expect(t, off_valid && off.body_idle_timeout == CLIENT_BODY_IDLE_OFF, "CLIENT_BODY_IDLE_OFF turns the bound off")
+	kept, kept_valid := client_config_resolve({dial = {host = "127.0.0.1", port = 80}, body_idle_timeout = time.Second})
+	testing.expect(t, kept_valid && kept.body_idle_timeout == time.Second, "a positive bound is kept")
 
 	// A nested field the client sets itself is refused, never overwritten.
 	alpn := []string{ALPN_H2}
@@ -21,6 +32,11 @@ client_config_fills_defaults :: proc(t: ^testing.T) {
 			{dial = {host = "127.0.0.1", port = 80, deadline = {at = 5, epoch = 1}}},
 			{dial = {host = "127.0.0.1", port = 443, tls = Dial_TLS{server_name = "a", next_protos = alpn}}},
 			{dial = {host = "127.0.0.1", port = 80}, http1 = {deadline = {at = 5, epoch = 1}}},
+			{dial = {host = "127.0.0.1", port = 80}, http1 = {body_idle_timeout = time.Second}},
+			{dial = {host = "127.0.0.1", port = 80}, http2 = {body_idle_timeout = time.Second}},
+			{dial = {host = "127.0.0.1", port = 80}, body_idle_timeout = -2 * time.Second},
+			{dial = {host = "127.0.0.1", port = 80}, max_connection_duration = -time.Second},
+			{dial = {host = "127.0.0.1", port = 80}, max_queued = -1},
 		}) {
 		_, refused := client_config_resolve(config)
 		testing.expectf(t, !refused, "%v is refused", config)
@@ -32,6 +48,99 @@ client_config_fills_defaults :: proc(t: ^testing.T) {
 	testing.expect(t, !valid, "a host is required")
 	_, valid = client_config_resolve({dial = {host = "127.0.0.1"}})
 	testing.expect(t, !valid, "a port is required")
+}
+
+// The queue of requests waiting for a TCP connection holds max_queued: one
+// more is over the bound. Requests on a connection or on HTTP/3 do not count.
+@(test)
+client_queue_is_bounded_by_max_queued :: proc(t: ^testing.T) {
+	c: Client
+	c._config.max_queued = 2
+	xs: [4]Client_Exchange
+	defer delete(c._exchanges)
+	states := [?]Client_Exchange_State{.H2, .Queued, .H3, .Queued}
+	for &x, i in xs {
+		x._state = states[i]
+		append(&c._exchanges, &x)
+	}
+	testing.expect(t, !client_queue_full(&c), "two wait, two may")
+	extra := Client_Exchange {
+		_state = .Queued,
+	}
+	append(&c._exchanges, &extra)
+	testing.expect(t, client_queue_full(&c), "a third is over the bound")
+	extra._state = .HTTP1
+	testing.expect(t, !client_queue_full(&c), "once on a connection it no longer waits")
+}
+
+// Go's rule for sending a request once more (client_retry_allowed): an
+// idempotent request on a reused HTTP/1.1 connection that failed by I/O or an
+// early end before any response octet; any request HTTP/2 did not process;
+// never one whose caller pushed body octets or trailers, nor twice.
+@(test)
+client_retry_follows_gos_rule :: proc(t: ^testing.T) {
+	c: Client
+	get := HTTP_Request {
+		method = .GET,
+	}
+	post := HTTP_Request {
+		method = .POST,
+	}
+	x := new(Client_Exchange)
+	defer free(x)
+	h1 :: proc(x: ^Client_Exchange, request: ^HTTP_Request) {
+		x^ = {_state = .HTTP1, _request = request, _reused = true}
+		x._h1._self = &x._h1
+		x._h1._error = protocol_failed()
+		x._h1._failure = .Unexpected_EOF
+	}
+	h1(x, &get)
+	testing.expect(t, client_retry_allowed(&c, x), "a GET on a reused connection that ended before its head")
+	x._h1._failure = .IO_Failed
+	testing.expect(t, client_retry_allowed(&c, x), "a write or read error")
+	for method in ([]HTTP_Method{.HEAD, .OPTIONS, .PUT, .DELETE}) {
+		request := HTTP_Request {
+			method = method,
+		}
+		h1(x, &request)
+		testing.expectf(t, client_retry_allowed(&c, x), "%v is idempotent", method)
+	}
+	h1(x, &post)
+	testing.expect(t, !client_retry_allowed(&c, x), "not a POST")
+	h1(x, &get)
+	x._reused = false
+	testing.expect(t, !client_retry_allowed(&c, x), "not on a fresh connection")
+	h1(x, &get)
+	x._h1._response_started = true
+	testing.expect(t, !client_retry_allowed(&c, x), "not once a response octet arrived")
+	h1(x, &get)
+	x._h1._failure = .Deadline_Failed
+	testing.expect(t, !client_retry_allowed(&c, x), "not a timeout")
+	h1(x, &get)
+	x._written = 1
+	testing.expect(t, !client_retry_allowed(&c, x), "not once body octets were pushed")
+	h1(x, &get)
+	x._trailers = true
+	testing.expect(t, !client_retry_allowed(&c, x), "not with trailers")
+	h1(x, &get)
+	x._retried = true
+	testing.expect(t, !client_retry_allowed(&c, x), "only once")
+	h1(x, &get)
+	x._cancelled = true
+	testing.expect(t, !client_retry_allowed(&c, x), "not when cancelled")
+	h1(x, &get)
+	c._closing = true
+	testing.expect(t, !client_retry_allowed(&c, x), "not once the client shuts down")
+	c._closing = false
+
+	x^ = {_state = .H2, _request = &post}
+	x._h2._self = &x._h2
+	x._h2._error = .Peer_Reset
+	testing.expect(t, !client_retry_allowed(&c, x), "an HTTP/2 request the server processed")
+	x._h2._failure.not_processed = true
+	testing.expect(t, client_retry_allowed(&c, x), "any method HTTP/2 did not process")
+	x._written = 3
+	testing.expect(t, !client_retry_allowed(&c, x), "not once body octets were pushed")
 }
 
 // surf's rule: only a GET or HEAD without a body or trailers, nothing on the
@@ -149,6 +258,76 @@ client_tcp_gets_the_default_deadline :: proc(t: ^testing.T) {
 	testing.expect(t, !valid, "a negative head_timeout is refused")
 }
 
+// A request without a deadline that HTTP/3 failed after its 30 s (a UDP path
+// that drops everything) still falls back: head_timeout bounds the TCP
+// attempt from the fallback, not from client_exchange_begin. A caller's
+// deadline that passed still refuses it.
+@(test)
+client_falls_back_after_a_slow_h3_failure_without_a_deadline :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	settings, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 443}, protocols = {.HTTP1, .H3}, h3_pool = cast(^H3_Pool)uintptr(1)})
+	testing.expect(t, valid)
+	c := Client {
+		_runtime = &r,
+		_config  = settings,
+	}
+	get := HTTP_Request {
+		method = .GET,
+	}
+	passed := Deadline{at = 1, epoch = r.epoch}
+	x := Client_Exchange {
+		_request        = &get,
+		_content_length = -1,
+		_state          = .H3,
+		_tcp_deadline   = passed,
+		_head_bound     = true,
+	}
+	x._h3._error = .Deadline_Exceeded
+	testing.expect(t, client_h3_fallback(&c, &x), "the request fell back to TCP")
+	testing.expect_value(t, x._state, Client_Exchange_State.Queued)
+	left := time.Duration(x._tcp_deadline.at - deadline_after(&r, 0).at)
+	testing.expectf(t, left > CLIENT_DEFAULT_TIMEOUT - time.Second, "TCP gets head_timeout from the fallback: %v", left)
+
+	given := Client_Exchange {
+		_request        = &get,
+		_content_length = -1,
+		_state          = .H3,
+		_deadline       = passed,
+		_tcp_deadline   = passed,
+	}
+	given._h3._error = .Deadline_Exceeded
+	testing.expect(t, !client_h3_fallback(&c, &given), "not past the caller's deadline")
+	testing.expect_value(t, given._tcp_deadline, passed)
+}
+
+// client_cancel waits only when every connection still tearing down armed a
+// wait: a .Yield from an HTTP/2 connection's teardown (h2_client_cancel
+// returns stream_teardown's) arms none, and a .Waiting for it would stall the
+// cancel for good.
+@(test)
+client_cancel_yields_while_any_teardown_can_progress :: proc(t: ^testing.T) {
+	Case :: struct {
+		results: []Resume_Result,
+		want:    Resume_Result,
+	}
+	for c in ([]Case {
+			{nil, .Done},
+			{{.Done, .Done}, .Done},
+			{{.Done, .Waiting}, .Waiting},
+			{{.Yield}, .Yield},
+			{{.Waiting, .Yield}, .Yield},
+			{{.Yield, .Waiting, .Done}, .Yield},
+		}) {
+		result := Resume_Result.Done
+		for r in c.results {
+			result = client_cancel_combine(result, r)
+		}
+		testing.expectf(t, result == c.want, "%v: %v, want %v", c.results, result, c.want)
+	}
+}
+
 // The client dials one connection until it knows the origin's protocol, none
 // while an HTTP/2 connection is up, and never more than max_connections.
 @(test)
@@ -187,6 +366,129 @@ client_dials_within_its_limits :: proc(t: ^testing.T) {
 	append(&c._conns, &busy)
 	testing.expect_value(t, client_dial_more(&c), nil)
 	testing.expect_value(t, len(c._conns), 2)
+}
+
+// A waiter cancelled while a dial it started is in flight leaves no counted
+// place behind: client_dial_more counts the queued requests alone, so the one
+// dial in flight serves the one request still waiting and nothing more is
+// dialed for the cancelled one.
+@(test)
+client_dial_more_counts_only_live_waiters :: proc(t: ^testing.T) {
+	c := Client {
+		_config = {protocols = {.HTTP1}, max_connections = 4},
+		_known  = true,
+	}
+	get := HTTP_Request {
+		method = .GET,
+	}
+	waiters := [2]Client_Exchange{{_state = .Queued, _request = &get}, {_state = .Failed, _request = &get, _cancelled = true, _error = .Host_Cancelled}}
+	dialing := Client_Connection {
+		state = .Dialing,
+	}
+	append(&c._exchanges, &waiters[0], &waiters[1])
+	append(&c._conns, &dialing)
+	defer delete(c._exchanges)
+	defer delete(c._conns)
+	testing.expect_value(t, client_dial_more(&c), nil)
+	testing.expect_value(t, len(c._conns), 1)
+}
+
+// A dial that failed while another connection may still take the waiting
+// requests keeps them waiting but pauses the next dial, doubling with each
+// failure in a row, so a refusing origin is not dialed in a loop. With only
+// an HTTP/2 connection draining after a GOAWAY left, nothing can take them:
+// they fail with the dial.
+@(test)
+client_backs_off_after_a_failed_dial :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	c := Client {
+		_runtime = &r,
+		_config  = {protocols = {.HTTP1, .H2}, max_connections = 4},
+		_known   = true,
+	}
+	get := HTTP_Request {
+		method = .GET,
+	}
+	queued := Client_Exchange {
+		_state   = .Queued,
+		_request = &get,
+	}
+	failed := Client_Connection {
+		state = .Quiesce,
+	}
+	busy := Client_Connection {
+		state = .Busy,
+	}
+	append(&c._exchanges, &queued)
+	append(&c._conns, &failed, &busy)
+	defer delete(c._exchanges)
+	defer delete(c._conns)
+
+	now := deadline_after(&r, 0)
+	client_dial_failed(&c, &failed, net.Dial_Error.Refused, nil)
+	testing.expect_value(t, queued._state, Client_Exchange_State.Queued)
+	first := time.Duration(c._dial_retry.at - now.at)
+	testing.expectf(t, first >= CLIENT_DIAL_RETRY && first < CLIENT_DIAL_RETRY + time.Second, "the first pause: %v", first)
+	testing.expect_value(t, client_dial_more(&c), nil)
+	testing.expect_value(t, len(c._conns), 2)
+	client_dial_failed(&c, &failed, net.Dial_Error.Refused, nil)
+	second := time.Duration(c._dial_retry.at - now.at)
+	testing.expectf(t, second >= 2 * CLIENT_DIAL_RETRY, "the pause doubles: %v", second)
+	for _ in 0 ..< 10 {
+		client_dial_failed(&c, &failed, net.Dial_Error.Refused, nil)
+	}
+	testing.expectf(t, time.Duration(c._dial_retry.at - now.at) < CLIENT_DIAL_RETRY_MAX + time.Second, "the pause is capped")
+
+	// Only a draining HTTP/2 connection: the waiting request fails.
+	busy.state = .H2
+	busy.h2._driver.engine_ready = true
+	busy.h2._goaway = true
+	testing.expect(t, !h2_client_open_allowed(&busy.h2))
+	client_dial_failed(&c, &failed, net.Dial_Error.Refused, nil)
+	testing.expect_value(t, queued._state, Client_Exchange_State.Failed)
+	testing.expect_value(t, queued._error, Error(net.Dial_Error.Refused))
+}
+
+// The client's only dial fails: every waiting request fails at once with the
+// dial's error, as Go's Transport does, with no retry pause and no next dial.
+// The caller owns the deadline, and the dial already tried every resolved
+// address (D2-19, decided: fail fast).
+@(test)
+client_fails_fast_when_its_only_dial_fails :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	c := Client {
+		_runtime = &r,
+		_config  = {protocols = {.HTTP1, .H2}, max_connections = 4},
+	}
+	get := HTTP_Request {
+		method = .GET,
+	}
+	queued: [2]Client_Exchange
+	for &x in queued {
+		x = {
+			_state   = .Queued,
+			_request = &get,
+		}
+		append(&c._exchanges, &x)
+	}
+	failed := Client_Connection {
+		state = .Quiesce,
+	}
+	append(&c._conns, &failed)
+	defer delete(c._exchanges)
+	defer delete(c._conns)
+
+	client_dial_failed(&c, &failed, net.Dial_Error.Refused, nil)
+	for &x in queued {
+		testing.expect_value(t, x._state, Client_Exchange_State.Failed)
+		testing.expect_value(t, x._error, Error(net.Dial_Error.Refused))
+	}
+	testing.expect_value(t, c._dial_retry, Deadline{})
+	testing.expect(t, !client_waiting(&c), "nothing waits for another dial")
 }
 
 // A wait the HTTP/1.1 exchange cannot arm fails the exchange with the

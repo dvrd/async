@@ -304,6 +304,21 @@ aggregate_summary :: proc(a: ^Aggregate, elapsed: i64) -> j.Object {
 		rate = f64(a.received) * 1e9 / f64(elapsed)
 	}; put(&out, "throughput_rps", N(rate)); return out
 }
+// A phase whose errors pass a tenth of its requests is aborted. The bound is
+// over the whole phase: while the phase runs it is checked only once this
+// many requests are in, so that one early error does not end it, and it is
+// checked again when the phase ends. A corrupt payload is no load error but a
+// wrong answer, and aborts at once.
+GENERATOR_ERROR_SAMPLE_MIN :: 100
+
+measure_should_abort :: proc(a: ^Aggregate, ended: bool) -> bool {
+	if a.payload_errors > 0 {
+		return true
+	}
+
+	return (ended || a.requests >= GENERATOR_ERROR_SAMPLE_MIN) && a.errors * 10 > a.requests
+}
+
 measure_worker :: proc(w: ^Worker) {
 	m, p := w.measure, w.peer
 	g := m.generator
@@ -355,7 +370,7 @@ measure_worker :: proc(w: ^Worker) {
 					aggregate_add(&m.cheap, row)
 				}
 
-				if m.all.errors * 10 > m.all.requests {
+				if measure_should_abort(&m.all, false) {
 					intrinsics.atomic_store(&m.aborted, true)
 				}
 			}
@@ -452,6 +467,10 @@ measure :: proc(g: ^Generator, options: j.Value) -> (j.Value, string) {
 
 	ended := now_ns()
 	elapsed := ended - m.start
+
+	if measure_should_abort(&m.all, true) {
+		m.aborted = true
+	}
 
 	if m.writer_failed {
 		return {}, "raw output failure or row bound exceeded"

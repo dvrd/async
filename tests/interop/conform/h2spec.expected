@@ -1,0 +1,14 @@
+# h2spec cases that fail against tests/interop/conform by design. One case id
+# per line, as h2spec takes it on its command line (h2spec http2/5.3.1/1); a
+# comment above each says why the failure is right. task interop:h2spec fails
+# on any failing case that is not listed here. A case that fails because the
+# library is wrong is fixed, never listed.
+
+# RFC 7540 section 5.3.1 made a stream that depends on itself a stream error
+# of type PROTOCOL_ERROR. RFC 9113 deprecated the priority scheme and dropped
+# that rule (sections 5.3.2 and 6.3 keep the fields only to be parsed), so the
+# library reads a self-dependency like any other dependency and goes on
+# (frame_priority_read in src/http/v2/frame.odin). h2spec still tests the
+# RFC 7540 rule.
+http2/5.3.1/1  # HEADERS frame that depends on itself
+http2/5.3.1/2  # PRIORITY frame that depends on itself

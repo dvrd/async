@@ -7,11 +7,11 @@ package async_e2e
 // fragmented messages, ping/pong and the close handshake; the independent
 // RFC 6455 peer program (tests/integration/websocket/peer) and curl's ws:// client
 // against the facade server; a raw client whose first frame travels in the
-// same segment as its upgrade request (prefetched bytes); a version 8 request
-// refused with 426; and HTTP/2 and HTTP/3 server sessions whose idle timeout
-// fires with no traffic (h2_tunnel_wake_at, h3_tunnel_wake_at). No independent
-// RFC 8441 or RFC 9220 peer exists, so HTTP/2 and HTTP/3 are tested facade
-// against facade.
+// same segment as its upgrade request (prefetched bytes); a version 8 (hybi
+// draft) request accepted and a version 12 request refused with 426; and
+// HTTP/2 and HTTP/3 server sessions whose idle timeout fires with no traffic
+// (h2_tunnel_wake_at, h3_tunnel_wake_at). No independent RFC 8441 or RFC
+// 9220 peer exists, so HTTP/2 and HTTP/3 are tested facade against facade.
 
 import "base:runtime"
 import "core:bytes"
@@ -212,6 +212,11 @@ WSE_Conn :: struct {
 	accepted: bool,
 	refusal:  async.WS_Refusal,
 	seen:     WSE_Seen,
+	// The upgrade request's target and its X-Test field.
+	target:   [64]u8,
+	target_n: int,
+	x_test:   [16]u8,
+	x_test_n: int,
 	finished: sync.Sema,
 }
 
@@ -397,6 +402,12 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 wse_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user: rawptr) -> async.Resume_Result {
 	c := cast(^WSE_Conn)user
 	c.greet = request.path == "/greet"
+	c.target_n = copy(c.target[:], request.path)
+	for field in request.headers {
+		if strings.equal_fold(field.name, "X-Test") {
+			c.x_test_n = copy(c.x_test[:], field.value)
+		}
+	}
 	config := c.site.config
 	config.events = wse_echo_events(&c.seen)
 	refusal, error := async.ws_accept_h1(conn, request, WSE_POLICY, &c.session, config)
@@ -459,6 +470,7 @@ wse_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 						path         = c.path,
 						origin       = "http://127.0.0.1",
 						subprotocols = {"chat", "superchat"},
+						headers      = {{"X-Test", "1"}},
 					},
 					session = {max_frame_bytes = WSE_FRAME, events = wse_client_events(&c.seen)},
 				}
@@ -548,7 +560,9 @@ wse_client_run :: proc(t: ^testing.T, c: ^WSE_Client, r: ^async.Runtime, port: i
 
 // The facade client against the facade server over HTTP/1.1: text, binary, a
 // fragmented 100 KB binary each way, a Ping answered with a Pong, the
-// subprotocol, and the client's close handshake.
+// subprotocol, and the client's close handshake. The request target keeps
+// its query (RFC 6455 section 4.1: the resource name is path and query), and
+// the extra fields of WS_Client_Options.headers reach the server.
 @(test)
 ws_h1_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -561,12 +575,15 @@ ws_h1_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	}
 	c := new(WSE_Client, allocator)
 	defer free(c, allocator)
-	wse_client_run(t, c, r, site.port, "/echo")
+	wse_client_run(t, c, r, site.port, "/echo?room=1")
 	wse_site_stop(t, site)
 
 	testing.expectf(t, c.error == nil, "the client ran: %v", c.error)
 	testing.expect_value(t, site.accepted, 1)
 	if site.accepted == 1 {
+		conn := site.conns[0]
+		testing.expect_value(t, string(conn.target[:conn.target_n]), "/echo?room=1")
+		testing.expect_value(t, string(conn.x_test[:conn.x_test_n]), "1")
 		server := &site.conns[0].seen
 		wse_expect_script(t, "HTTP/1.1", &c.seen, server)
 		testing.expect_value(t, len(server.texts), 1)
@@ -581,7 +598,7 @@ ws_h1_facade_client_against_facade_server :: proc(t: ^testing.T) {
 
 // One upgrade request and a masked text frame in one send; returns the
 // response head and what followed it.
-wse_raw_upgrade :: proc(port: int, version: string, frame_text: string) -> (head: string, rest: []u8, ok: bool) {
+wse_raw_upgrade :: proc(port: int, version: string, frame_text: string, extra := "") -> (head: string, rest: []u8, ok: bool) {
 	socket, error := net.dial_tcp({net.IP4_Loopback, port})
 	if error != nil {
 		return
@@ -590,9 +607,10 @@ wse_raw_upgrade :: proc(port: int, version: string, frame_text: string) -> (head
 	_ = net.set_option(socket, .Receive_Timeout, 5 * time.Second)
 	request := fmt.tprintf(
 		"GET /echo HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
-		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: %s\r\n\r\n",
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: %s\r\n%s",
 		port,
 		version,
+		extra if extra != "" else "\r\n",
 	)
 	segment: [512]u8
 	n := copy(segment[:], request)
@@ -613,8 +631,10 @@ wse_raw_upgrade :: proc(port: int, version: string, frame_text: string) -> (head
 		}
 		used += got
 		if split := bytes.index(wire[:used], {'\r', '\n', '\r', '\n'}); split >= 0 {
-			// The 101 is followed by an echo of two header bytes and the text.
-			if version != "13" || used >= split + 4 + 2 + len(frame_text) {
+			// The 101 is followed by an echo of two header bytes and the text;
+			// a refusal (an unsupported version, sent without a frame, or a
+			// request with a body) by nothing read here.
+			if version != "13" && frame_text == "" || extra != "" || used >= split + 4 + 2 + len(frame_text) {
 				break
 			}
 		}
@@ -629,7 +649,8 @@ wse_raw_upgrade :: proc(port: int, version: string, frame_text: string) -> (head
 
 // A client whose first frame arrives in the same segment as its upgrade
 // request: the server reads it from the bytes prefetched past the head. A
-// version 8 request is refused with 426 naming version 13.
+// version 8 request, a hybi draft with the same framing, is accepted; a
+// version 12 request is refused with 426 naming versions 13, 8 and 7.
 @(test)
 ws_h1_prefetched_first_frame_and_refusal :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -651,17 +672,68 @@ ws_h1_prefetched_first_frame_and_refusal :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(rest[consumed:][:header.payload_length]), "early bird")
 	}
 
-	refused, _, answered := wse_raw_upgrade(site.port, "8", "")
+	draft_head, draft_rest, draft_ok := wse_raw_upgrade(site.port, "8", "draft")
+	testing.expect(t, draft_ok, "the draft upgrade answered")
+	testing.expectf(t, strings.has_prefix(draft_head, "HTTP/1.1 101 "), "101 for version 8: %q", draft_head)
+	header, consumed, error = websocket.frame_header_decode(draft_rest, false)
+	testing.expectf(t, error == .None && header.opcode == .Text, "the draft echo frame: %v", error)
+	if error == .None {
+		testing.expect_value(t, string(draft_rest[consumed:][:header.payload_length]), "draft")
+	}
+
+	refused, _, answered := wse_raw_upgrade(site.port, "12", "")
 	testing.expect(t, answered, "the refusal answered")
 	testing.expectf(t, strings.has_prefix(refused, "HTTP/1.1 426 "), "426: %q", refused)
-	testing.expect(t, strings.contains(refused, "Sec-WebSocket-Version: 13"), "426 names version 13")
+	testing.expect(t, strings.contains(refused, "Sec-WebSocket-Version: 13, 8, 7"), "426 names versions 13, 8 and 7")
 	wse_site_stop(t, site)
-	testing.expect_value(t, site.accepted, 2)
-	if site.accepted == 2 {
+	testing.expect_value(t, site.accepted, 3)
+	if site.accepted == 3 {
 		first := site.conns[0]
 		testing.expect(t, len(first.seen.texts) == 1 && first.seen.texts[0] == "early bird", "the server read the prefetched frame")
-		testing.expect_value(t, site.conns[1].refusal.status, 426)
-		testing.expect_value(t, site.conns[1].refusal.upgrade, websocket.Upgrade_Error.Unsupported_Version)
+		testing.expect_value(t, site.conns[2].refusal.status, 426)
+		testing.expect_value(t, site.conns[2].refusal.upgrade, websocket.Upgrade_Error.Unsupported_Version)
+	}
+	wse_site_free(site)
+	wse_end_runtime(t, r)
+}
+
+// An upgrade request that carries a body, by Content-Length or chunked, is
+// refused with 400 and no 101: the handshake is a GET (RFC 6455 section 4.1),
+// whose content has no defined semantics (RFC 9110 section 9.3.1), and bytes
+// after the head would be read as frames. An Origin the accept policy
+// rejects is refused with 403 (RFC 6455 section 4.2.1).
+@(test)
+ws_h1_upgrade_refused_for_a_body_or_a_foreign_origin :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	allocator := runtime.heap_allocator()
+	r := wse_runtime()
+	site := new(WSE_Site, allocator)
+	defer free(site, allocator)
+	if !wse_site_start(t, site, r, {}) {
+		return
+	}
+	bodies := []string {
+		"Content-Length: 5\r\n\r\nhello",
+		"Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+	}
+	for body in bodies {
+		head, _, answered := wse_raw_upgrade(site.port, "13", "", body)
+		testing.expectf(t, answered, "%q: answered", body)
+		testing.expectf(t, strings.has_prefix(head, "HTTP/1.1 400 "), "%q: %q", body, head)
+	}
+	// An Origin the site's policy rejects: 403 on the wire.
+	head, _, answered := wse_raw_upgrade(site.port, "13", "", "Origin: http://evil.example\r\n\r\n")
+	testing.expect(t, answered, "the foreign origin was answered")
+	testing.expectf(t, strings.has_prefix(head, "HTTP/1.1 403 "), "foreign origin: %q", head)
+	wse_site_stop(t, site)
+	testing.expect_value(t, site.accepted, len(bodies) + 1)
+	for i in 0 ..< min(site.accepted, len(bodies)) {
+		testing.expect_value(t, site.conns[i].refusal.status, 400)
+		testing.expect_value(t, site.conns[i].refusal.upgrade, websocket.Upgrade_Error.Unexpected_Field)
+	}
+	if site.accepted == len(bodies) + 1 {
+		testing.expect_value(t, site.conns[len(bodies)].refusal.upgrade, websocket.Upgrade_Error.Invalid_Origin)
 	}
 	wse_site_free(site)
 	wse_end_runtime(t, r)

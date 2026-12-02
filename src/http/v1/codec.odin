@@ -21,14 +21,30 @@ Response_Head :: struct {
 	// Borrows the validated status-line bytes, like header strings.
 	version:        string,
 }
-// RFC 9112 sections4-7. http.Header names/values borrow src. Ambiguous framing,
-// obsolete folding, duplicate Content-Length and unsupported transfer codings
-// fail closed. Trailing body bytes remain available at consumed.
+// RFC 9112 sections 4-7. http.Header names/values borrow src. Ambiguous
+// framing, duplicate Content-Length and unsupported transfer codings fail
+// closed. An obs-fold inside the field section is unfolded in src itself:
+// its CRLF becomes two SP octets, as a user agent MUST do before it reads
+// the value (RFC 9112 section 5.2); a line that starts with whitespace right
+// after the status line folds nothing and is refused. Trailing body bytes
+// remain available at consumed. A head takes at most
+// http.MAX_RECEIVED_HEADER_SIZE octets and http.MAX_HEADERS fields; the
+// caller bounds it further.
 response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int, err: http.Error) {
 	end := bytes.index(src, []u8{13, 10, 13, 10})
 
+	// A bare LF ends no line here (bare_lf_index): a status line cut by one is
+	// .Invalid_Status, a field line .Invalid_Header, and either fails at once
+	// rather than waiting for a CRLF CRLF.
+	if bare := bare_lf_index(cast(string)(src if end < 0 else src[:end + 4])); bare >= 0 {
+		if bytes.index(src[:bare], []u8{13, 10}) < 0 {
+			return {}, 0, .Invalid_Status
+		}
+		return {}, 0, .Invalid_Header
+	}
+
 	if end < 0 {
-		if len(src) >= http.MAX_HEADER_SIZE {
+		if len(src) >= http.MAX_RECEIVED_HEADER_SIZE {
 			return {}, 0, .Header_Oversized
 		}
 
@@ -37,7 +53,7 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 
 	consumed = end + 4
 
-	if consumed > http.MAX_HEADER_SIZE {
+	if consumed > http.MAX_RECEIVED_HEADER_SIZE {
 		return {}, 0, .Header_Oversized
 	}
 
@@ -50,6 +66,17 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 
 	head.status = status
 	head.version = cast(string)src[:8]
+	// A later HTTP/1.x response is processed as HTTP/1.1 (RFC 9110 section
+	// 2.5).
+	if head.version != HTTP_VERSION && head.version != HTTP_VERSION_1_0 {
+		head.version = HTTP_VERSION
+	}
+
+	for i := line_end + 2; i + 2 < consumed; i += 1 {
+		if src[i] == 13 && src[i + 1] == 10 && (src[i + 2] == ' ' || src[i + 2] == '\t') {
+			src[i], src[i + 1] = ' ', ' '
+		}
+	}
 
 	if fields_error := response_fields_decode(&head, src[:consumed], line_end + 2); fields_error != nil {
 		return {}, 0, fields_error
@@ -62,10 +89,18 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 	return head, consumed, {}
 }
 
+// status-line = HTTP-version SP status-code SP [ reason-phrase ] (RFC 9112
+// section 4). A line that ends after the status code, without the second SP,
+// is taken as an empty reason phrase, as most clients do.
+// The status is 100-999.
 response_status_decode :: proc(line: string) -> (int, http.Error) {
-	if len(line) < 13 || (line[:8] != "HTTP/1.1" && line[:8] != "HTTP/1.0") || line[8] != ' ' || line[12] != ' ' {
+	if len(line) < 12 || (line[:8] != HTTP_VERSION_1_0 && !version_minor_above_0(line[:8])) || line[8] != ' ' {
 		return 0, .Invalid_Status
 	}
+	if len(line) > 12 && line[12] != ' ' {
+		return 0, .Invalid_Status
+	}
+	reason := line[13:] if len(line) > 13 else ""
 
 	for c in line[9:12] {
 		if !is_digit(c) {
@@ -75,7 +110,11 @@ response_status_decode :: proc(line: string) -> (int, http.Error) {
 
 	status := cast(int)(line[9] - '0') * 100 + cast(int)(line[10] - '0') * 10 + cast(int)(line[11] - '0')
 
-	if status < 100 || status > 599 || !http.header_value_valid(line[13:]) {
+	// RFC 9110 section 15: a code outside 100..599 is invalid, and a client
+	// SHOULD process it as a 5xx. A three-digit 600-999 is therefore a final
+	// response, handed over as sent and framed like any 5xx; 000-099 has no
+	// class to fall back on and fails.
+	if status < 100 || !http.header_value_valid(reason) {
 		return 0, .Invalid_Status
 	}
 
@@ -106,7 +145,7 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 		head.header_count += 1
 		at += n + 2
 
-		if strings.equal_fold(h.name, "Content-Length") {
+		if http.ascii_equal_fold(h.name, "Content-Length") {
 			if has_length {
 				return .Conflicting_Framing
 			}
@@ -132,14 +171,14 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 			head.content_length, head.framing = v, .Length
 		}
 
-		if strings.equal_fold(h.name, "Transfer-Encoding") {
+		if http.ascii_equal_fold(h.name, "Transfer-Encoding") {
 			if has_transfer {
 				return .Conflicting_Framing
 			}
 
 			has_transfer = true
 
-			if !strings.equal_fold(h.value, "chunked") {
+			if !http.ascii_equal_fold(h.value, "chunked") {
 				return .Unsupported_Transfer_Encoding
 			}
 
@@ -147,8 +186,20 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 		}
 	}
 
+	// Transfer-Encoding overrides Content-Length (RFC 9112 section 6.3 item
+	// 3): the body is read as chunked and the Content-Length field is dropped,
+	// as Go and Gun do. The server side keeps refusing a request with both,
+	// where the mismatch is a smuggling attempt aimed at it.
 	if has_length && has_transfer {
-		return .Conflicting_Framing
+		head.framing, head.content_length = .Chunked, 0
+		kept := 0
+		for field in head.headers[:head.header_count] {
+			if !http.ascii_equal_fold(field.name, "Content-Length") {
+				head.headers[kept] = field
+				kept += 1
+			}
+		}
+		head.header_count = kept
 	}
 
 	return {}
@@ -186,12 +237,12 @@ request_validate_profile :: proc(request: http.Request, upgrade: bool) -> http.E
 	upgrades := 0
 
 	for h, i in request.headers {
-		if !http.header_name_valid(h.name) || !http.header_value_valid(h.value) {
+		if !http.header_name_valid(h.name) || !http.header_value_valid(http.header_value_trim(h.value)) {
 			return .Invalid_Header
 		}
 
-		if upgrade && strings.equal_fold(h.name, "Upgrade") {
-			if strings.trim_space(h.value) == "" {
+		if upgrade && http.ascii_equal_fold(h.name, "Upgrade") {
+			if http.trim_ows(h.value) == "" {
 				return .Invalid_Header
 			}
 			upgrades += 1
@@ -200,7 +251,7 @@ request_validate_profile :: proc(request: http.Request, upgrade: bool) -> http.E
 		}
 
 		for previous in request.headers[:i] {
-			if strings.equal_fold(previous.name, h.name) {
+			if http.ascii_equal_fold(previous.name, h.name) {
 				return .Invalid_Header
 			}
 		}
@@ -237,6 +288,8 @@ request_aliases :: proc(dst: []u8, request: http.Request) -> bool {
 	return false
 }
 
+// The octets of the request head request_encode_profile writes: an empty
+// accept_encoding writes no Accept-Encoding field (the caller sent its own).
 request_header_size_connection :: proc(
 	request: http.Request,
 	method, prefix, target, authority, length_text, connection: string,
@@ -252,7 +305,7 @@ request_header_size_connection :: proc(
 			authority,
 			"\r\nConnection: ",
 			connection,
-			"\r\nAccept-Encoding: ",
+			"\r\nAccept-Encoding: " if accept_encoding != "" else "",
 			accept_encoding,
 			"\r\n\r\n",
 		}) {
@@ -271,7 +324,7 @@ request_header_size_connection :: proc(
 		}
 	}
 	for header in request.headers {
-		for part in ([?]string{header.name, ": ", header.value, "\r\n"}) {
+		for part in ([?]string{header.name, ": ", http.header_value_trim(header.value), "\r\n"}) {
 			if len(part) > http.MAX_HEADER_SIZE - required {
 				return http.MAX_HEADER_SIZE + 1
 			}
@@ -395,7 +448,14 @@ request_encode_framed :: proc(
 	written: int,
 	err: http.Error,
 ) {
-	accept_encoding := request_accept_encoding_value(accept)
+	// A caller's own Accept-Encoding goes out as given, in place of the
+	// encoder's; a Range request offers identity alone (RFC 9110 section
+	// 15.3.7: the range of a coded representation cannot be decoded alone).
+	caller_accept, ranged := http.request_coding_fields(request.headers)
+	accept_encoding := ""
+	if !caller_accept {
+		accept_encoding = request_accept_encoding_value({} if ranged else accept)
+	}
 	connection := ""
 	switch profile {
 	case .Close:
@@ -477,7 +537,7 @@ request_encode_framed :: proc(
 			u.authority,
 			"\r\nConnection: ",
 			connection,
-			"\r\nAccept-Encoding: ",
+			"\r\nAccept-Encoding: " if accept_encoding != "" else "",
 			accept_encoding,
 			"\r\n",
 		}) {
@@ -495,7 +555,7 @@ request_encode_framed :: proc(
 	for h in request.headers {
 		written += copy(dst[written:], transmute([]u8)h.name)
 		written += copy(dst[written:], []u8{':', ' '})
-		written += copy(dst[written:], transmute([]u8)h.value)
+		written += copy(dst[written:], http.header_value_trim(h.value))
 		written += copy(dst[written:], []u8{13, 10})
 	}
 	written += copy(dst[written:], []u8{13, 10})
@@ -523,13 +583,12 @@ reserved_header :: proc(s: string) -> bool {
 			"Connection",
 			"Content-Length",
 			"Transfer-Encoding",
-			"Accept-Encoding",
 			"Expect",
 			"Upgrade",
 			"Trailer",
 			"TE",
 		}) {
-		if strings.equal_fold(s, name) {
+		if http.ascii_equal_fold(s, name) {
 			return true
 		}
 	}
@@ -551,7 +610,8 @@ HTTP_VERSION :: "HTTP/1.1"
 
 // Borrowed wire fields; caller owns raw bytes and header storage.
 Request_Head :: struct {
-	// version is "HTTP/1.1" or "HTTP/1.0". A 1.0 peer understands neither
+	// version is "HTTP/1.0" or "HTTP/1.1", or a later HTTP/1.x as sent, which
+	// is served as HTTP/1.1 (RFC 9110 section 2.5). A 1.0 peer understands neither
 	// chunked framing nor interim responses and closes after one exchange
 	// unless the driver implements its keep-alive extension.
 	//
@@ -588,18 +648,49 @@ request_leading_empty :: proc(raw: string) -> int {
 	return skipped
 }
 
+// Index of the first LF in s that does not end a CRLF, -1 when there is none.
+// RFC 9112 section 2.2 lets a recipient reject a line that ends in a bare LF,
+// and this library does in every head it reads: a request head is a 400 and a
+// response head a protocol failure, so the two framings never disagree on
+// where a line ends. An empty line before the request line is a CRLF too: a
+// bare LF there is rejected like any other.
+bare_lf_index :: proc(s: string) -> int {
+	at := 0
+
+	for {
+		found := strings.index_byte(s[at:], '\n')
+
+		if found < 0 {
+			return -1
+		}
+		if at + found == 0 || s[at + found - 1] != '\r' {
+			return at + found
+		}
+		at += found + 1
+	}
+}
+
 // Length of the first request head in raw, from its first byte through the
 // blank line, counting any empty lines before the request line. -1 while the
-// head is incomplete.
+// head is incomplete. A bare LF ends the head at once, through that LF:
+// request_head_decode rejects it with a 400 instead of waiting for a blank
+// line that may never come.
 request_head_length :: proc(raw: string) -> int {
 	skipped := request_leading_empty(raw)
 	end := strings.index(raw[skipped:], HTTP_HEADERS_END)
+	length := -1 if end < 0 else skipped + end + len(HTTP_HEADERS_END)
 
-	if end < 0 {
-		return -1
+	if bare := bare_lf_index(raw if length < 0 else raw[:length]); bare >= 0 {
+		return bare + 1
 	}
 
-	return skipped + end + len(HTTP_HEADERS_END)
+	return length
+}
+
+// Whether version is HTTP/1.x with x >= 1, which a recipient processes as
+// HTTP/1.1 (RFC 9110 section 2.5).
+version_minor_above_0 :: proc(version: string) -> bool {
+	return request_version_known(version) && version[5] == '1' && version[7] >= '1'
 }
 
 @(private)
@@ -613,40 +704,14 @@ request_version_known :: proc(version: string) -> bool {
 	)
 }
 
-// Parses headers only; handle_connection reads the body before calling the router.
-// The caller owns both raw and header_storage for the lifetime of the request.
-// Existing callers keep rejecting transfer-coded bodies until they opt into
-// the framed parser and drive the bounded chunk decoder.
-request_head_decode :: proc(raw: string, header_storage: []http.Header) -> (Request_Head, http.HTTP_Status) {
-	return request_head_decode_framed(raw, header_storage, false)
-}
-
-request_head_decode_framed :: proc(
-	raw: string,
-	header_storage: []http.Header,
-	allow_chunked := true,
-) -> (
-	request: Request_Head,
-	status: http.HTTP_Status,
-) {
+// Decodes a request line (without its CRLF) into request's method, target
+// and version. .None when the line is servable; otherwise the status a server
+// answers it with: 400 for a malformed line or target, 505 for a version it
+// does not speak, 501 for CONNECT. The line alone settles it, so a server can
+// answer as soon as the line's CRLF arrives, before the fields (RFC 9112
+// section 2.2).
+request_line_decode :: proc(line: string, request: ^Request_Head) -> (status: http.HTTP_Status) {
 	status = .Bad_Request
-	// The size limits count the empty lines too, so they cannot pad a head.
-	skipped := request_leading_empty(raw)
-	header_end := strings.index(raw[skipped:], HTTP_HEADERS_END)
-	if header_end < 0 {
-		if len(raw) >= http.MAX_HEADER_SIZE {
-			status = .Request_Header_Fields_Too_Large
-		}
-		return
-	}
-	if skipped + header_end + len(HTTP_HEADERS_END) > http.MAX_HEADER_SIZE {
-		status = .Request_Header_Fields_Too_Large
-		return
-	}
-
-	head := raw[skipped:]
-	line_end := strings.index(head, CRLF)
-	line := head[:line_end]
 	first_space := strings.index(line, " ")
 	last_space := strings.last_index(line, " ")
 
@@ -657,16 +722,27 @@ request_head_decode_framed :: proc(
 		return
 	}
 	version := line[last_space + 1:]
-	if version != HTTP_VERSION && version != HTTP_VERSION_1_0 {
+	// HTTP/1.2 through HTTP/1.9 are served as HTTP/1.1, the highest minor
+	// version of the major this server conforms to (RFC 9110 section 2.5); the
+	// version string stays as sent.
+	if version != HTTP_VERSION_1_0 && !version_minor_above_0(version) {
 		if request_version_known(version) {
 			status = .HTTP_Version_Not_Supported
 		}
 		return
 	}
 
+	// CONNECT asks for a tunnel, which no HTTP/1 server here opens: 501, the
+	// status for a method the server does not support (RFC 9110 sections
+	// 9.3.6 and 15.6.2), whatever its target. Its authority-form (RFC 9112
+	// section 3.2.3) is not parsed.
+	if line[:first_space] == "CONNECT" {
+		status = .Not_Implemented
+		return
+	}
+
 	// RFC 9112 section 3.2: origin-form, the absolute-form every server must
-	// accept (3.2.2), and the asterisk-form of OPTIONS (3.2.4). CONNECT's
-	// authority-form is not served.
+	// accept (3.2.2), and the asterisk-form of OPTIONS (3.2.4).
 	target := line[first_space + 1:last_space]
 
 	if target == "*" {
@@ -677,7 +753,7 @@ request_head_decode_framed :: proc(
 		rest := ""
 
 		for scheme in ([?]string{"http://", "https://"}) {
-			if len(target) > len(scheme) && strings.equal_fold(target[:len(scheme)], scheme) {
+			if len(target) > len(scheme) && http.ascii_equal_fold(target[:len(scheme)], scheme) {
 				rest = target[len(scheme):]
 			}
 		}
@@ -698,10 +774,9 @@ request_head_decode_framed :: proc(
 		target = rest[end:]
 	}
 
-	for character in target {
-		if character <= ' ' || character == 127 || character == '#' {
-			return
-		}
+	// One rule for the path and query on HTTP/1.1, HTTP/2 and HTTP/3.
+	if target != "*" && !http.request_target_valid(target) {
+		return
 	}
 
 	request.method = line[:first_space]
@@ -717,6 +792,53 @@ request_head_decode_framed :: proc(
 	// query: the path is then "/" (RFC 9110 section 4.2.3).
 	if request.path == "" {
 		request.path = "/"
+	}
+
+	return .None
+}
+
+// Parses headers only; handle_connection reads the body before calling the router.
+// The caller owns both raw and header_storage for the lifetime of the request.
+// A head takes at most http.MAX_RECEIVED_HEADER_SIZE octets and as many
+// fields as header_storage holds, at most http.MAX_RECEIVED_HEADERS; past
+// either the status is 431.
+// Existing callers keep rejecting transfer-coded bodies until they opt into
+// the framed parser and drive the bounded chunk decoder.
+request_head_decode :: proc(raw: string, header_storage: []http.Header) -> (Request_Head, http.HTTP_Status) {
+	return request_head_decode_framed(raw, header_storage, false)
+}
+
+request_head_decode_framed :: proc(
+	raw: string,
+	header_storage: []http.Header,
+	allow_chunked := true,
+) -> (
+	request: Request_Head,
+	status: http.HTTP_Status,
+) {
+	status = .Bad_Request
+	// The size limits count the empty lines too, so they cannot pad a head.
+	skipped := request_leading_empty(raw)
+	header_end := strings.index(raw[skipped:], HTTP_HEADERS_END)
+	if bare_lf_index(raw if header_end < 0 else raw[:skipped + header_end + len(HTTP_HEADERS_END)]) >= 0 {
+		return
+	}
+	if header_end < 0 {
+		if len(raw) >= http.MAX_RECEIVED_HEADER_SIZE {
+			status = .Request_Header_Fields_Too_Large
+		}
+		return
+	}
+	if skipped + header_end + len(HTTP_HEADERS_END) > http.MAX_RECEIVED_HEADER_SIZE {
+		status = .Request_Header_Fields_Too_Large
+		return
+	}
+
+	head := raw[skipped:]
+	line_end := strings.index(head, CRLF)
+	line := head[:line_end]
+	if status = request_line_decode(line, &request); status != .None {
+		return
 	}
 
 	status = request_fields_decode_framed(
@@ -758,11 +880,11 @@ request_fields_decode_framed :: proc(
 		}
 
 		// The authority of an absolute-form target replaces Host.
-		if request.authority == "" && strings.equal_fold(name, "Host") {
+		if request.authority == "" && http.ascii_equal_fold(name, "Host") {
 			request.authority = value
 		}
 
-		if count == len(header_storage) || count == http.MAX_HEADERS {
+		if count == len(header_storage) || count == http.MAX_RECEIVED_HEADERS {
 			status = .Request_Header_Fields_Too_Large
 
 			return status
@@ -771,7 +893,7 @@ request_fields_decode_framed :: proc(
 		header_storage[count] = {name, value}
 		count += 1
 
-		if strings.equal_fold(name, "Content-Length") {
+		if http.ascii_equal_fold(name, "Content-Length") {
 			if request.has_content_length || value == "" {
 				return status
 			}
@@ -786,18 +908,29 @@ request_fields_decode_framed :: proc(
 			request.has_content_length = true
 		}
 
-		if strings.equal_fold(name, "Transfer-Encoding") {
+		if http.ascii_equal_fold(name, "Transfer-Encoding") {
 			if has_transfer_encoding {
 				return status
 			}
 			has_transfer_encoding = true
-			request.chunked = strings.equal_fold(value, "chunked")
+
+			// RFC 9112 section 6.3 item 4: a request whose final transfer
+			// coding is not chunked has no knowable length, which is a 400;
+			// chunked applied twice breaks section 6.1. Only a list that ends
+			// in chunked reaches the 501 below for the codings before it.
+			final_chunked, only_chunked := request_transfer_codings(value)
+
+			if !final_chunked {
+				return status
+			}
+
+			request.chunked = only_chunked
 		}
 
 		// RFC 9110 section 10.1.1: 100-continue is the only defined expectation,
 		// and one arriving in an HTTP/1.0 request is ignored.
-		if strings.equal_fold(name, "Expect") && value != "" && !legacy {
-			if strings.equal_fold(value, "100-continue") {
+		if http.ascii_equal_fold(name, "Expect") && value != "" && !legacy {
+			if http.ascii_equal_fold(value, "100-continue") {
 				request.expect_continue = true
 			} else {
 				has_expect = true
@@ -830,10 +963,40 @@ request_fields_decode_framed :: proc(
 	return status
 }
 
+// Reads a Transfer-Encoding list (RFC 9110 section 5.6.1, empty elements
+// skipped). final_chunked: the last coding is chunked, compared
+// case-insensitively, and no earlier one is. only_chunked: chunked is the
+// sole coding.
+@(private)
+request_transfer_codings :: proc(value: string) -> (final_chunked, only_chunked: bool) {
+	remaining := value
+	codings := 0
+	last := ""
+
+	for element in strings.split_iterator(&remaining, ",") {
+		coding := strings.trim(element, " \t")
+
+		if coding == "" {
+			continue
+		}
+
+		if http.ascii_equal_fold(last, "chunked") {
+			return false, false
+		}
+
+		last = coding
+		codings += 1
+	}
+
+	final_chunked = http.ascii_equal_fold(last, "chunked")
+
+	return final_chunked, final_chunked && codings == 1
+}
+
 // RFC 9112 section 3.2 requires exactly one Host field. Apply the same bounded
 // ASCII DNS/IPv6 authority profile as outbound URLs; userinfo is never a host.
 request_host_accept :: proc(name, value: string, present: ^bool) -> bool {
-	if !strings.equal_fold(name, "Host") {
+	if !http.ascii_equal_fold(name, "Host") {
 		return true
 	}
 
@@ -925,7 +1088,7 @@ response_head_encode :: proc(
 		named := false
 
 		for header in head.headers {
-			named = named || strings.equal_fold(header.name, "Upgrade")
+			named = named || http.ascii_equal_fold(header.name, "Upgrade")
 		}
 
 		if !named {

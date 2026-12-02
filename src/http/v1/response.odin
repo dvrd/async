@@ -23,7 +23,7 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 		return false, .Invalid_Header
 	}
 
-	if head.version != "HTTP/1.1" && head.version != "HTTP/1.0" || head.status < 100 || head.status > 599 {
+	if head.version != "HTTP/1.1" && head.version != "HTTP/1.0" || head.status < 100 || head.status > 999 {
 		return false, .Invalid_Status
 	}
 
@@ -44,7 +44,7 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 
 	for header in head.headers[:head.header_count] {
 		for size in ([2]int{len(header.name), len(header.value)}) {
-			if size > http.MAX_HEADER_SIZE - bytes {
+			if size > http.MAX_RECEIVED_HEADER_SIZE - bytes {
 				return false, .Header_Oversized
 			}
 
@@ -58,16 +58,18 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 		// An HTTP/1.0 message with Transfer-Encoding has faulty framing: the
 		// connection closes after it (RFC 9112 section 6.1). The field is
 		// checked itself, since HEAD and 304 carry it without chunked framing.
-		if strings.equal_fold(header.name, "Transfer-Encoding") && head.version != "HTTP/1.1" {
+		if http.ascii_equal_fold(header.name, "Transfer-Encoding") && head.version != "HTTP/1.1" {
 			close = true
 		}
 
-		if !strings.equal_fold(header.name, "Connection") {
+		if !http.ascii_equal_fold(header.name, "Connection") {
 			continue
 		}
 
 		// RFC9110 5.6.1 recipients ignore empty #rule members. The aggregate head cap
-		// bounds this scan; every nonempty member must still be a complete token.
+		// bounds this scan. A nonempty member that is not a token is a
+		// persistence signal that cannot be read: the response stands and the
+		// connection closes after it, as Go and Gun do.
 		start := 0
 
 		for end in 0 ..= len(header.value) {
@@ -83,14 +85,15 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 			}
 
 			if !http.header_name_valid(token) {
-				return false, .Invalid_Header
+				close = true
+				continue
 			}
 
-			if strings.equal_fold(token, "close") {
+			if http.ascii_equal_fold(token, "close") {
 				close = true
 			}
 
-			if strings.equal_fold(token, "keep-alive") {
+			if http.ascii_equal_fold(token, "keep-alive") {
 				keep_alive = true
 			}
 		}
@@ -123,29 +126,36 @@ Response_Profile :: enum {
 	Upgrade,
 }
 
-// Bounded server head encoding. Custom fields precede generated framing fields. Keep_Alive requires known length; 101 Upgrade needs a nonempty Upgrade field and may omit length; no profile permits caller-managed framing.
+// Bounded server head encoding. Custom fields precede generated framing fields,
+// each value written without the SP and HTAB at either end (http.header_value_trim). Keep_Alive requires known length; 101 Upgrade needs a nonempty Upgrade field and may omit length; no profile permits caller-managed framing.
 // Validation and alias checks finish before any destination write. Body-forbidden statuses omit Content-Length; HEAD keeps representation length. response_head_encode keeps its close-profile ordering.
+// date, when not empty, is written as the Date field right after the status
+// line of a non-1xx response that has no Date field of its own: a server
+// passes http.date_format of the current time (RFC 9110 section 6.6.1).
 response_head_encode_profile :: proc(
 	dst: []u8,
 	head: http.Response_Head,
 	profile: Response_Profile,
 	method: http.Method = .GET,
 	max_bytes: int = http.MAX_HEADER_SIZE,
+	date := "",
 ) -> (
 	int,
 	http.Error,
 ) {
-	return response_profile_encode(dst, head, profile, method, max_bytes, false)
+	return response_profile_encode(dst, head, profile, method, max_bytes, false, date)
 }
 
 // Explicit streaming profile. Unknown-length content uses chunked framing;
 // HEAD and body-forbidden statuses never emit chunked framing or body bytes.
+// date is as for response_head_encode_profile.
 response_stream_head_encode :: proc(
 	dst: []u8,
 	head: http.Response_Head,
 	profile: Response_Profile,
 	method: http.Method = .GET,
 	max_bytes: int = http.MAX_HEADER_SIZE,
+	date := "",
 ) -> (
 	int,
 	http.Error,
@@ -153,7 +163,7 @@ response_stream_head_encode :: proc(
 	if head.status < 200 || profile == .Upgrade {
 		return 0, .Invalid_Config
 	}
-	return response_profile_encode(dst, head, profile, method, max_bytes, true)
+	return response_profile_encode(dst, head, profile, method, max_bytes, true, date)
 }
 
 // Why the profile encoders refuse one caller field. The encoders report only
@@ -171,7 +181,9 @@ Response_Field_Fault :: enum {
 	Upgrade_Empty,
 }
 
-// The rule the profile encoders apply to each caller field. content_length is
+// The rule the profile encoders apply to each caller field, to its value
+// without the SP and HTAB at either end (http.header_value_trim), which is the
+// value they write (RFC 9110 section 5.5). content_length is
 // the head's declared length (negative when unknown). A Content-Length field
 // that restates it is accepted and not written twice.
 //
@@ -192,22 +204,23 @@ response_field_fault :: proc(
 	if !http.header_name_valid(field.name) {
 		return .Invalid_Name
 	}
-	if !http.header_value_valid(field.value) {
+	field_value := http.header_value_trim(field.value)
+	if !http.header_value_valid(field_value) {
 		return .Invalid_Value
 	}
 
-	if strings.equal_fold(field.name, "Content-Length") {
-		if (content_length < 0 && !representation) || len(field.value) == 0 {
+	if http.ascii_equal_fold(field.name, "Content-Length") {
+		if (content_length < 0 && !representation) || len(field_value) == 0 {
 			return .Content_Length_Mismatch
 		}
 
-		for character in transmute([]u8)field.value {
+		for character in transmute([]u8)field_value {
 			if !is_digit(character) {
 				return .Content_Length_Mismatch
 			}
 		}
 
-		value, valid := strconv.parse_u64_of_base(field.value, 10)
+		value, valid := strconv.parse_u64_of_base(field_value, 10)
 
 		if !valid || (!representation && value != u64(content_length)) {
 			return .Content_Length_Mismatch
@@ -217,16 +230,16 @@ response_field_fault :: proc(
 	}
 
 	for reserved in ([?]string{"Transfer-Encoding", "Connection", "Keep-Alive", "Proxy-Connection", "Trailer", "TE"}) {
-		if strings.equal_fold(field.name, reserved) {
+		if http.ascii_equal_fold(field.name, reserved) {
 			return .Reserved
 		}
 	}
 
-	if strings.equal_fold(field.name, "Upgrade") {
+	if http.ascii_equal_fold(field.name, "Upgrade") {
 		if profile != .Upgrade && status != 426 {
 			return .Upgrade_Outside_101
 		}
-		if strings.trim_space(field.value) == "" {
+		if http.trim_ows(field_value) == "" {
 			return .Upgrade_Empty
 		}
 	}
@@ -253,7 +266,7 @@ response_fields_fault :: proc(
 		}
 
 		// A representation length is stated once.
-		if representation && strings.equal_fold(field.name, "Content-Length") {
+		if representation && http.ascii_equal_fold(field.name, "Content-Length") {
 			if stated {
 				return index, .Content_Length_Mismatch
 			}
@@ -273,6 +286,7 @@ response_profile_encode :: proc(
 	method: http.Method,
 	max_bytes: int,
 	streaming: bool,
+	date := "",
 ) -> (
 	written: int,
 	error: http.Error,
@@ -317,7 +331,7 @@ response_profile_encode :: proc(
 		named := false
 
 		for field in head.headers {
-			named = named || strings.equal_fold(field.name, "Upgrade")
+			named = named || http.ascii_equal_fold(field.name, "Upgrade")
 		}
 
 		if !named {
@@ -340,7 +354,7 @@ response_profile_encode :: proc(
 
 	if representation {
 		for field in head.headers {
-			if strings.equal_fold(field.name, "Content-Length") {
+			if http.ascii_equal_fold(field.name, "Content-Length") {
 				if stated {
 					return 0, .Reserved_Header
 				}
@@ -357,7 +371,19 @@ response_profile_encode :: proc(
 	if emit_length {
 		length = strconv.write_int(length_buffer[:], head.content_length, 10)
 	}
+	emit_date := date != "" && head.status >= 200
+	if emit_date {
+		if !http.header_value_valid(date) || http.header_value_trim(date) != date {
+			return 0, .Invalid_Header
+		}
+		for field in head.headers {
+			emit_date = emit_date && !http.ascii_equal_fold(field.name, "Date")
+		}
+	}
 	required := len("HTTP/1.1 ") + len(status) + len(extra_space) + 2 + len("Connection: ") + len(connection) + 4
+	if emit_date {
+		required += len("Date: ") + len(date) + 2
+	}
 	if emit_length {
 		required += len("Content-Length: ") + len(length) + 2
 	}
@@ -378,11 +404,11 @@ response_profile_encode :: proc(
 			return 0, .Reserved_Header
 		}
 
-		if !stated && strings.equal_fold(field.name, "Content-Length") {
+		if !stated && http.ascii_equal_fold(field.name, "Content-Length") {
 			continue
 		}
 
-		if strings.equal_fold(field.name, "Upgrade") {
+		if http.ascii_equal_fold(field.name, "Upgrade") {
 			upgrade_present = true
 		}
 
@@ -392,11 +418,12 @@ response_profile_encode :: proc(
 
 		remaining -= len(field.name)
 
-		if len(field.value) > remaining {
+		value := http.header_value_trim(field.value)
+		if len(value) > remaining {
 			return 0, .Header_Oversized
 		}
 
-		remaining -= len(field.value)
+		remaining -= len(value)
 
 		if remaining < 4 {
 			return 0, .Header_Oversized
@@ -417,17 +444,25 @@ response_profile_encode :: proc(
 			return 0, .Overlapping_Buffers
 		}
 	}
+	if emit_date && bytes.alias(dst[:required], transmute([]u8)date) {
+		return 0, .Overlapping_Buffers
+	}
 	for part in ([?]string{"HTTP/1.1 ", status, extra_space, "\r\n"}) {
 		written += copy(dst[written:], part)
 	}
+	if emit_date {
+		for part in ([?]string{"Date: ", date, "\r\n"}) {
+			written += copy(dst[written:], part)
+		}
+	}
 	for field in head.headers {
-		if !stated && strings.equal_fold(field.name, "Content-Length") {
+		if !stated && http.ascii_equal_fold(field.name, "Content-Length") {
 			continue
 		}
 
 		written += copy(dst[written:], field.name)
 		written += copy(dst[written:], ": ")
-		written += copy(dst[written:], field.value)
+		written += copy(dst[written:], http.header_value_trim(field.value))
 		written += copy(dst[written:], "\r\n")
 	}
 	if emit_length {

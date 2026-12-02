@@ -1,6 +1,7 @@
 package tls
 
 import "core:crypto/x509"
+import "core:io"
 import "core:log"
 import "core:mem"
 import "core:net"
@@ -341,6 +342,8 @@ Matrix_Case :: struct {
 	ecdsa:       bool,
 	// Leave the client's offer unrestricted: the server's order decides.
 	unrestricted: bool,
+	// The server keeps its default offer (Compatible) instead of Upstream.
+	compatible_server: bool,
 }
 
 matrix_server_store :: proc(t: ^testing.T, ecdsa: bool) -> ^Certificate {
@@ -385,7 +388,9 @@ matrix_connection :: proc(t: ^testing.T, entry: Matrix_Case, loc := #caller_loca
 
 	server_config := Server_Async_Config{certificates = {store}, current_time = time.now()}
 	server_config.handshake = SERVER_HANDSHAKE_DEFAULT_CONFIG
-	server_config.handshake.offer = .Upstream
+	if !entry.compatible_server {
+		server_config.handshake.offer = .Upstream
+	}
 	transport := net.Async_Connection{data = &loop.stream, submit = tcp_test_submit, cancel = tcp_test_cancel}
 	executor := net.Async_Executor{data = &loop.stream, schedule = tcp_test_schedule}
 	testing.expect_value(t, engine_server_async_server(server, transport, executor, server_config, {tcp_test_allocate, &audit}), Server_Async_Init_Error.None, loc)
@@ -490,6 +495,17 @@ engine_matrix_every_suite_over_every_group :: proc(t: ^testing.T) {
 	for suite in CIPHER_SUITES {
 		for group in SUPPORTED_GROUPS {
 			matrix_connection(t, {suite = suite, group = group})
+		}
+	}
+}
+
+// The TCP server's default offer takes each of the three TLS 1.3 suites
+// (RFC 8446 section 9.1), over the groups it shares with the client.
+@(test)
+engine_matrix_default_server_takes_every_suite :: proc(t: ^testing.T) {
+	for suite in CIPHER_SUITES {
+		for group in ([]Named_Group{.X25519, .Secp256r1}) {
+			matrix_connection(t, {suite = suite, group = group, compatible_server = true})
 		}
 	}
 }
@@ -986,4 +1002,321 @@ client_connections_share_the_system_roots :: proc(t: ^testing.T) {
 	testing.expect(t, conn.system_roots == nil)
 	testing.expect(t, system_roots_cache.pool.count == len(second.root_cas))
 	testing.expect(t, second.root_cas[0] == &system_roots_cache.pool.certificates[0])
+}
+
+// The asynchronous client drives TLS 1.3 only, so its Compatible ClientHello
+// offers no TLS 1.2 suite: a TLS 1.2-only server refuses it instead of
+// answering with a ServerHello the driver cannot take.
+@(test)
+async_client_offers_tls13_only :: proc(t: ^testing.T) {
+	roots: Cert_Pool
+	matrix_roots(&roots, false)
+	defer cert_pool_destroy(&roots)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	conn := new(Async_Conn)
+	defer free(conn)
+	transport := net.Async_Connection{data = &stream, submit = tcp_test_submit, cancel = tcp_test_cancel}
+	executor := net.Async_Executor{data = &stream, schedule = tcp_test_schedule}
+	config := Config {
+		server_name = "fixture.invalid",
+		root_cas    = roots.roots[:roots.count],
+	}
+	testing.expect_value(t, engine_async_client(conn, transport, executor, config), Client_Error.None)
+	testing.expect(t, conn.protocol.tls13_only)
+	append(&stream.input, 21, 3, 3, 0, 2, 2, 40)
+	result: Matrix_Async_Result
+	op := Async_Handshake_Operation {
+		callback  = matrix_async_handshake_done,
+		user_data = &result,
+	}
+	testing.expect_value(t, engine_async_handshake(conn, &op), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, result.calls, 1)
+	testing.expect(t, len(stream.output) > RECORD_HEADER_SIZE)
+	if len(stream.output) > RECORD_HEADER_SIZE {
+		hello := stream.output[RECORD_HEADER_SIZE:]
+		layout, valid := client_hello_layout_decode(hello)
+		testing.expect(t, valid)
+		testing.expect(t, client_hello_layout_has_cipher(hello, layout, u16(Cipher_Suite.TLS_AES_128_GCM_SHA256)))
+		testing.expect(t, !client_hello_layout_has_cipher(hello, layout, 0xc02f))
+		testing.expect(t, !client_hello_layout_has_cipher(hello, layout, 0xc02b))
+	}
+	engine_async_abandon(conn)
+	tcp_test_run(&stream)
+
+	// The blocking client keeps the fallback.
+	blocking := new(Conn)
+	defer free(blocking)
+	blocking.phase = .Handshake_Pending
+	blocking.config = config
+	testing.expect_value(t, engine_client_hello_prepare(blocking), nil)
+	wire := blocking.client_hello[:blocking.client_hello_size]
+	layout, valid := client_hello_layout_decode(wire)
+	testing.expect(t, valid && client_hello_layout_has_cipher(wire, layout, 0xc02f))
+}
+
+// Records that carry no plaintext (empty application_data, user_canceled
+// warnings) are bounded by MAX_NON_APPLICATION_RECORDS in a row, as in the
+// blocking client and the async server; a data record restarts the count.
+useless_test_flood :: proc(stream: ^TCP_Test_Stream, peer_send: ^Record_Protection, count: int) {
+	for i in 0 ..< count {
+		if i % 2 == 0 {
+			tcp_test_record(stream, peer_send, .Application_Data, nil)
+		} else {
+			tcp_test_record(stream, peer_send, .Alert, []u8{1, 90})
+		}
+	}
+}
+
+@(test)
+async_read_accepts_useless_records_up_to_the_cap :: proc(t: ^testing.T) {
+	stream := new(TCP_Test_Stream)
+	defer free(stream)
+	defer tcp_test_destroy(stream)
+	c := write_split_conn(stream)
+	defer free(c)
+	peer_send, _ := write_split_peer()
+
+	useless_test_flood(stream, &peer_send, MAX_NON_APPLICATION_RECORDS)
+	tcp_test_record(stream, &peer_send, .Application_Data, transmute([]u8)string("first"))
+	write_split_read(t, c, stream, "first", nil)
+	// The data record reset the count: another full run is accepted.
+	useless_test_flood(stream, &peer_send, MAX_NON_APPLICATION_RECORDS)
+	tcp_test_record(stream, &peer_send, .Application_Data, transmute([]u8)string("second"))
+	write_split_read(t, c, stream, "second", nil)
+	write_split_close(t, c, stream)
+}
+
+@(test)
+async_read_fails_past_the_useless_record_cap :: proc(t: ^testing.T) {
+	stream := new(TCP_Test_Stream)
+	defer free(stream)
+	defer tcp_test_destroy(stream)
+	c := write_split_conn(stream)
+	defer free(c)
+	peer_send, _ := write_split_peer()
+
+	useless_test_flood(stream, &peer_send, MAX_NON_APPLICATION_RECORDS + 1)
+	tcp_test_record(stream, &peer_send, .Application_Data, transmute([]u8)string("late"))
+	write_split_read(t, c, stream, "", net.Connection_Error.Protocol_Failed)
+	testing.expect_value(t, engine_async_failure(c), Error(io.Error.No_Progress))
+	write_split_close(t, c, stream)
+}
+
+// RFC 8446 §4.6: after the handshake the client takes NewSessionTicket and
+// KeyUpdate alone. A KeyUpdate must end its record (§5.1), its request is 0
+// or 1 (§4.6.3), and a ticket body has at least its 13 fixed bytes.
+post_test_ticket :: proc() -> [18]u8 {
+	// lifetime 60 s, age_add, empty nonce, a one-byte ticket, no extensions.
+	return {4, 0, 0, 14, 0, 0, 0, 60, 1, 2, 3, 4, 0, 0, 1, 0xaa, 0, 0}
+}
+
+@(test)
+client_post_handshake_message_matrix :: proc(t: ^testing.T) {
+	ticket := post_test_ticket()
+	oversized := MAX_NEW_SESSION_TICKET_BODY_SIZE + 1
+	two_updates := [?]u8{24, 0, 0, 1, 0, 24, 0, 0, 1, 0}
+	short_ticket := [?]u8{4, 0, 0, 12, 0, 0, 0, 60, 1, 2, 3, 4, 0, 0, 1, 0xaa}
+	cases := []struct {
+		name:    string,
+		content: []u8,
+		want:    Error,
+	} {
+		{"KeyUpdate request_update 2", {24, 0, 0, 1, 2}, .Invalid_Post_Handshake},
+		{"KeyUpdate of two bytes", {24, 0, 0, 2, 0, 0}, .Invalid_Post_Handshake},
+		{"two KeyUpdates in one record", two_updates[:], .Record_Boundary_Violation},
+		{"certificate_request", {13, 0, 0, 0}, .Invalid_Post_Handshake},
+		{"unknown type 99", {99, 0, 0, 0}, .Invalid_Post_Handshake},
+		{"ticket body of 12 bytes", short_ticket[:], .Invalid_Post_Handshake},
+		{"ticket over the cap", {4, u8(oversized >> 16), u8(oversized >> 8), u8(oversized)}, .Post_Handshake_Oversized},
+		{"ticket", ticket[:], nil},
+	}
+	for c in cases {
+		conn := new(Conn)
+		defer free(conn)
+		got := application_post_handshake(conn, c.content)
+		testing.expectf(t, got == c.want, "%s: got %v, want %v", c.name, got, c.want)
+	}
+}
+
+@(test)
+client_post_handshake_takes_a_ticket_split_across_records :: proc(t: ^testing.T) {
+	ticket := post_test_ticket()
+	for split in 1 ..< len(ticket) {
+		conn := new(Conn)
+		defer free(conn)
+		testing.expect_value(t, application_post_handshake(conn, ticket[:split]), nil)
+		testing.expectf(t, conn.application.post_used == split, "split %d: buffered %d", split, conn.application.post_used)
+		testing.expect_value(t, application_post_handshake(conn, ticket[split:]), nil)
+		testing.expect_value(t, conn.application.post_used, 0)
+	}
+}
+
+// A change_cipher_spec record after the TLS 1.3 handshake ends an async
+// read (RFC 8446 section 5).
+@(test)
+async_read_refuses_change_cipher_spec_after_the_handshake :: proc(t: ^testing.T) {
+	stream := new(TCP_Test_Stream)
+	defer free(stream)
+	defer tcp_test_destroy(stream)
+	c := write_split_conn(stream)
+	defer free(c)
+	tcp_test_plain(stream, .Change_Cipher_Spec, []u8{1})
+	write_split_read(t, c, stream, "", net.Connection_Error.Protocol_Failed)
+	testing.expect_value(t, engine_async_failure(c), Error(.Unexpected_Content_Type))
+	write_split_close(t, c, stream)
+}
+
+// The blocking client's read with `key_updates` KeyUpdates (update_not_requested)
+// ahead of one application_data record, each in its own record.
+key_update_spam_read :: proc(upstream: bool, key_updates: int) -> (received: int, data: string, err: Error) {
+	secrets, peer_secrets: Connection_Secrets
+	defer clear_connection_secrets(&secrets)
+	defer clear_connection_secrets(&peer_secrets)
+	internal_test_secrets(&secrets, true)
+	internal_test_secrets(&peer_secrets, true)
+	peer: Record_Protection
+	record_protection_init(&peer, &peer_secrets.server_aead)
+
+	input: [dynamic]u8
+	defer delete(input)
+	wire: [RECORD_HEADER_SIZE + 64]u8
+	for _ in 0 ..< key_updates {
+		n, e := engine_record_seal(&peer, wire[:], .Handshake, []u8{u8(Handshake_Type.Key_Update), 0, 0, 1, 0})
+		assert(e == nil)
+		append(&input, ..wire[:n])
+		update_connection_secret(&peer_secrets, false)
+		record_protection_init(&peer, &peer_secrets.server_aead)
+	}
+	n, e := engine_record_seal(&peer, wire[:], .Application_Data, []u8{'o', 'k'})
+	assert(e == nil)
+	append(&input, ..wire[:n])
+
+	conn := new(Conn)
+	defer free(conn)
+	defer application_clear(&conn.application)
+	conn.upstream_client = upstream
+	application_init(&conn.application, &secrets)
+	transport := Bytes_Test_Transport {
+		input = input[:],
+	}
+	bytes_test_conn(conn, &transport)
+	@(static) storage: [8]u8
+	received, err = application_read_records(conn, storage[:])
+	return received, string(storage[:received]), err
+}
+
+// A peer that sends only KeyUpdates makes no progress: like Go's
+// handlePostHandshakeMessage, every mode counts them toward its limit of
+// non-advancing records, the upstream mode's included, and fails the read
+// with No_Progress past it.
+@(test)
+blocking_read_counts_key_updates_as_non_advancing_records :: proc(t: ^testing.T) {
+	for upstream in ([?]bool{false, true}) {
+		limit := UPSTREAM_MAX_USELESS_RECORDS if upstream else MAX_NON_APPLICATION_RECORDS
+		received, data, err := key_update_spam_read(upstream, limit - 1)
+		testing.expectf(t, err == nil && received == 2 && data == "ok", "upstream=%v: %v %v", upstream, received, err)
+		received, _, err = key_update_spam_read(upstream, limit)
+		testing.expectf(t, err == Error(io.Error.No_Progress) && received == 0, "upstream=%v: %v %v", upstream, received, err)
+	}
+}
+
+// RFC 8446 section 6.1: the server's close_notify closes only its direction.
+// The client still writes, and its own close sends its close_notify.
+@(test)
+async_writes_after_the_peer_closes :: proc(t: ^testing.T) {
+	stream := new(TCP_Test_Stream)
+	defer free(stream)
+	defer tcp_test_destroy(stream)
+	c := write_split_conn(stream)
+	defer free(c)
+	peer_send, peer_receive := write_split_peer()
+	tcp_test_record(stream, &peer_send, .Alert, []u8{1, 0})
+	write_split_read(t, c, stream, "", net.Connection_Error.Peer_Closed)
+
+	written: TCP_Test_Result
+	writing := tcp_test_op(&written)
+	testing.expect_value(t, net.async_write(async_connection(c), &writing, transmute([]u8)string("ok")), nil)
+	tcp_test_run(stream)
+	testing.expect_value(t, written.calls, 1)
+	testing.expect_value(t, written.error, nil)
+	testing.expect_value(t, written.count, 2)
+	write_split_close(t, c, stream)
+	plain: [64]u8
+	kinds := [2]TLS_Content_Type{.Application_Data, .Alert}
+	bodies := [2]string{"ok", "\x01\x00"}
+	at := 0
+	for i in 0 ..< 2 {
+		if !testing.expectf(t, len(stream.output) > at + RECORD_HEADER_SIZE, "record %d missing", i) {
+			return
+		}
+		n := RECORD_HEADER_SIZE + (int(stream.output[at + 3]) << 8 | int(stream.output[at + 4]))
+		kind, body, e := engine_record_open(&peer_receive, plain[:], stream.output[at:at + n])
+		testing.expect_value(t, e, nil)
+		testing.expect_value(t, kind, kinds[i])
+		testing.expect_value(t, string(body), bodies[i])
+		at += n
+	}
+	testing.expect_value(t, len(stream.output), at)
+}
+
+// RFC 8446 section 6.2: "Whenever an implementation encounters a fatal error
+// condition, it SHOULD send an appropriate fatal alert". An established
+// Async_Conn that fails on what the server sent tells it why, under the
+// current send key, before the close (Go's client does); an alert the
+// server sent is not answered.
+@(test)
+async_client_alerts_the_server_before_failing :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		name:  string,
+		feed:  proc(stream: ^TCP_Test_Stream, peer: ^Record_Protection),
+		alert: int, // -1: nothing is sent.
+	} {
+		{"a record that does not open", proc(stream: ^TCP_Test_Stream, peer: ^Record_Protection) {
+			tcp_test_record(stream, peer, .Application_Data, transmute([]u8)string("tampered"))
+			stream.input[len(stream.input) - 1] ~= 1
+		}, int(Alert_Description.Bad_Record_Mac)},
+		{"an outer handshake record", proc(stream: ^TCP_Test_Stream, _: ^Record_Protection) {
+			append(&stream.input, 22, 3, 3, 0, 1, 0)
+			tcp_test_wake(stream)
+		}, int(Alert_Description.Unexpected_Message)},
+		{"a malformed KeyUpdate", proc(stream: ^TCP_Test_Stream, peer: ^Record_Protection) {
+			tcp_test_record(stream, peer, .Handshake, []u8{24, 0, 0, 1, 7})
+		}, int(Alert_Description.Illegal_Parameter)},
+		{"the server's own alert", proc(stream: ^TCP_Test_Stream, peer: ^Record_Protection) {
+			tcp_test_record(stream, peer, .Alert, []u8{2, 40})
+		}, -1},
+	}
+	for c in cases {
+		stream := new(TCP_Test_Stream)
+		conn := write_split_conn(stream)
+		peer_send, peer_receive := write_split_peer()
+
+		read: TCP_Test_Result
+		reading := tcp_test_op(&read)
+		storage: [64]u8
+		testing.expect_value(t, net.async_read(async_connection(conn), &reading, storage[:]), nil)
+		tcp_test_run(stream)
+		c.feed(stream, &peer_send)
+		tcp_test_run(stream)
+		testing.expectf(t, read.calls == 1 && read.error == net.Connection_Error.Protocol_Failed, "%s: %v", c.name, read)
+		testing.expectf(t, stream.close_calls == 1, "%s: closed %d times", c.name, stream.close_calls)
+		if c.alert < 0 {
+			testing.expectf(t, len(stream.output) == 0, "%s: %d bytes sent", c.name, len(stream.output))
+		} else {
+			plain: [MAX_CIPHERTEXT_SIZE]u8
+			kind, content, open_error := engine_record_open(&peer_receive, plain[:], stream.output[:])
+			testing.expectf(t, open_error == nil && kind == .Alert, "%s: %v %v", c.name, open_error, kind)
+			testing.expectf(t, len(content) == 2 && content[0] == 2 && int(content[1]) == c.alert, "%s: alert %v", c.name, content)
+		}
+
+		closed: TCP_Test_Result
+		closing := tcp_test_op(&closed)
+		_ = net.async_close(async_connection(conn), &closing)
+		tcp_test_run(stream)
+		free(conn)
+		tcp_test_destroy(stream)
+		free(stream)
+	}
 }

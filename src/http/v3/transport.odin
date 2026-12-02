@@ -342,32 +342,72 @@ client_send_close :: proc(c: ^Client, code, frame_type: u64) {
 	}
 }
 
+// live_send_close sends frames, a CONNECTION_CLOSE, before the connection is
+// adopted. Until a Handshake packet of the client arrives the server cannot
+// know whether the client has Handshake keys yet, so a server that has them
+// sends the close in both an Initial and a Handshake packet, coalesced in one
+// datagram (RFC 9000 section 10.2.3); afterwards in a Handshake packet alone.
+// The Initial packet pads the datagram to 1200 bytes when the
+// anti-amplification budget allows.
 live_send_close :: proc(s: ^Live, frames: []u8) -> bool {
 	if len(frames) == 0 {
 		return false
 	}
 
-	kind := quic.Packet_Kind.Initial
-	level := 0
-	target := 1200
+	budget := max(int) if s.validated else s.bytes_in * 3 - s.bytes_out
+	handshake: [1200]u8
+	hn := 0
 
 	if s.have_handshake {
-		kind = .Handshake
-		level = 1
-		target = 0
+		hn = live_seal_long(s, handshake[:], .Handshake, frames, 0)
+
+		if hn <= 0 {
+			return false
+		}
 	}
 
 	packet: [1200]u8
-	n := live_seal_long(s, packet[:], kind, frames, target)
-	budget := max(int) if s.validated else s.bytes_in * 3 - s.bytes_out
+	n := 0
 
-	if n <= 0 || n > budget {
+	if !s.handshake_seen && s.hs.have_initial {
+		room := len(packet) - hn
+		n = live_seal_long(s, packet[:room], .Initial, frames, room if budget >= len(packet) else 0)
+
+		if n <= 0 {
+			return false
+		}
+	}
+
+	if n + hn == 0 || n + hn > budget {
 		return false
 	}
 
-	s.next_pn[level] += 1
+	if n > 0 {
+		s.next_pn[0] += 1
+	}
+
+	if hn > 0 {
+		s.next_pn[1] += 1
+	}
+
+	n += copy(packet[n:], handshake[:hn])
 
 	return live_send_datagram(s, packet[:n], &budget)
+}
+
+// live_crypto_error ends a handshake that TLS refused, and tells the client
+// why: CRYPTO_ERROR, 0x0100 plus the TLS alert (RFC 9001 section 4.8), in a
+// CONNECTION_CLOSE at each level it may read. The client then reports
+// certificate_required, no_application_protocol and the like at once instead
+// of waiting out its handshake timeout.
+live_crypto_error :: proc(s: ^Live, reason: string, code: u64) {
+	if !s.dead && !s.adopted && s.installed && s.have_peer {
+		frames: [32]u8
+		n := handshake_close_encode(frames[:], code, 0x06)
+		_ = live_send_close(s, frames[:n])
+	}
+
+	die(s, reason)
 }
 
 live_handshake_error :: proc(s: ^Live, check: Handshake_Frame_Check) {
@@ -380,9 +420,11 @@ live_handshake_error :: proc(s: ^Live, check: Handshake_Frame_Check) {
 	die(s, "handshake frame")
 }
 
-CLIENT_HELLO_CAP :: 8192
+// Two ClientHellos: the first, and the one that answers a HelloRetryRequest
+// with a larger key share and the retry's cookie.
+CLIENT_HELLO_CAP :: 16384
 HANDSHAKE_PACKET_HISTORY :: 8
-#assert(CLIENT_HELLO_CAP >= tls.MAX_RESUMPTION_EXTENSION + 2048)
+#assert(CLIENT_HELLO_CAP >= 2 * (tls.MAX_RESUMPTION_EXTENSION + 2048) + 6 + tls.MAX_RETRY_COOKIE_SIZE)
 
 // Initials stay within1200 bytes even with the largest supported Retry token.
 // CRYPTO offset/length varints and an optional ACK share the plaintext budget.
@@ -1371,8 +1413,25 @@ live_timing_tick :: proc(s: ^Live) -> bool {
 		live_deadline_close(s)
 		return !s.dead
 	}
+	live_duration_tick(s)
 
 	return live_request_idle_tick(s, now)
+}
+
+// The age limit (Live_Config.max_connection_duration), from the connection's
+// admission: past it GOAWAY goes out once and server_shutdown_progress closes
+// with H3_NO_ERROR once nothing is in flight, as for request_idle_timeout.
+live_duration_tick :: proc(s: ^Live) {
+	if s.duration_closing ||
+	   !s.adopted ||
+	   s.dead ||
+	   s.config.max_connection_duration <= 0 ||
+	   s.admitted_at == (time.Time{}) ||
+	   time.since(s.admitted_at) < s.config.max_connection_duration {
+		return
+	}
+	s.duration_closing = true
+	_ = live_begin_shutdown(s)
 }
 
 // Live_Config.request_idle_timeout in milliseconds; zero when off.
@@ -1652,10 +1711,17 @@ Client_Retry :: struct {
 Live_Retry :: struct {
 	validated: bool,
 	claims:    quic.Retry_Claims,
+	// The Initial carried a Retry token of this store that authenticated but
+	// had expired: it was answered with CONNECTION_CLOSE(INVALID_TOKEN), or
+	// dropped past the refusal budget, and must not be admitted as tokenless.
+	refused:   bool,
 }
 
-// Runs before allocating peer TLS/QUIC state. Invalid/expired returned tokens
-// are silently discarded. Initial datagrams smaller than1200 elicit no reply.
+// Runs before allocating peer TLS/QUIC state. A returned token that
+// authenticates but has expired is answered with a stateless
+// CONNECTION_CLOSE(INVALID_TOKEN) (RFC 9000 section 8.1.2,
+// quic.retry_token_refuse); any other invalid token is discarded in silence.
+// Initial datagrams smaller than 1200 elicit no reply.
 retry_admit :: proc(
 	tokens: ^quic.Retry_Tokens,
 	socket: net.UDP_Socket,
@@ -1679,6 +1745,20 @@ retry_admit :: proc(
 	now := time.to_unix_seconds(time.now())
 	if len(view.token) > 0 {
 		claims, e := quic.retry_token_open(tokens, view.token, peer, view.invariant.destination_id, now)
+
+		// The client must ignore a second Retry (RFC 9000 section
+		// 17.2.5.2), so a fresh challenge would leave it waiting out its
+		// handshake timeout: it is told at once.
+		if e == .Expired {
+			reply: [128]u8
+			rn, re := quic.retry_token_refuse(tokens, reply[:], view.invariant.destination_id, view.invariant.source_id, now)
+
+			if re == .None {
+				_, _ = net.send_udp(socket, reply[:rn], peer)
+			}
+
+			return {refused = true}, false
+		}
 
 		if e != .None || claims.retry_source_id_len != LIVE_SCID_LEN {
 			return {}, false
@@ -1992,14 +2072,19 @@ client_early_choose :: proc(c: ^Client) -> bool {
 		return true
 	}
 
-	session := tls.session_cache_lookup(c.session_cache, c.name, time.now())
+	// A copy taken under the cache's lock: another connection may replace or
+	// clear the slot while this one still offers the session.
+	if !tls.session_cache_get(c.session_cache, c.name, time.now(), &c.offered_session) {
+		return true
+	}
+	session := &c.offered_session
 	scope := client_session_scope(c)
 
-	if session == nil || !tls.quic_session_scope_matches(session, scope, time.now()) {
+	if !tls.quic_session_scope_matches(session, scope, time.now()) {
+		tls.session_clear(session)
 		return true
 	}
 
-	c.offered_session = session^
 	c.have_session = true
 	c.early_offered =
 		c.request.early_data &&
@@ -2010,7 +2095,9 @@ client_early_choose :: proc(c: ^Client) -> bool {
 }
 client_early_setup :: proc(c: ^Client) -> bool {
 	if !c.codec_ready {
-		if e := qpack_transport_init(&c.qpack, &c.enc, &c.dec, c.qpack.config); e != nil {
+		c.head_bytes = client_head_bytes(c.request)
+
+		if e := qpack_transport_init(&c.qpack, &c.enc, &c.dec, c.qpack.config, u64(c.head_bytes), c.head_bytes, CLIENT_HEAD_FIELDS); e != nil {
 			return client_fail(c, .Protocol, "early codec")
 		}
 
@@ -2023,7 +2110,7 @@ client_early_setup :: proc(c: ^Client) -> bool {
 	settings := [?]Setting {
 		{SETTING_QPACK_MAX_TABLE_CAPACITY, u64(c.qpack.config.table_capacity)},
 		{SETTING_QPACK_BLOCKED_STREAMS, u64(c.qpack.config.blocked_streams)},
-		{SETTING_MAX_FIELD_SECTION_SIZE, 8192},
+		{SETTING_MAX_FIELD_SECTION_SIZE, u64(c.head_bytes)},
 	}
 
 	n, e, _ := encode_control(c.control.data[:], settings[:])
@@ -2040,6 +2127,20 @@ client_early_setup :: proc(c: ^Client) -> bool {
 
 	return true
 }
+// Bidirectional streams the client lets the server open, as its transport
+// parameters advertise them (initial_max_streams_bidi).
+CLIENT_BIDI_STREAMS :: 16
+
+// The transport enforces the stream limits the client advertised, so a server
+// that opens more streams of a kind than it was allowed meets
+// STREAM_LIMIT_ERROR (RFC 9000 section 4.6). Adopt_Config carries one
+// receive limit, the larger, which the recovery model keeps; the connection
+// holds one per kind, and the unidirectional one is lowered here after each
+// adoption.
+client_receive_limits :: proc(c: ^Client) {
+	c.transport.recv_streams = {CLIENT_BIDI_STREAMS, CLIENT_UNI_STREAMS}
+}
+
 client_early_config :: proc(c: ^Client) -> quic.Adopt_Config {
 	return {
 		role = .Client,
@@ -2051,7 +2152,7 @@ client_early_config :: proc(c: ^Client) -> quic.Adopt_Config {
 			max_streams = 32,
 			recv_max_data = RECEIVE_CONNECTION_WINDOW,
 			recv_max_stream_data = RECEIVE_STREAM_WINDOW,
-			recv_max_streams = 32,
+			recv_max_streams = max(CLIENT_BIDI_STREAMS, CLIENT_UNI_STREAMS),
 		},
 		windows = {
 			send = SEND_STREAM_WINDOW,
@@ -2110,6 +2211,8 @@ client_early_start :: proc(c: ^Client, request: Client_Request) -> bool {
 	if e := quic.adopt_early(&c.transport, &c.hs, client_early_config(c)); e != .None {
 		return client_fail(c, .Protocol, "early adoption")
 	}
+
+	client_receive_limits(c)
 
 	c.early_started = true
 
@@ -2286,7 +2389,28 @@ early_client_peer_settings :: proc(c: ^Client, settings: Peer_Settings) -> bool 
 	return true
 }
 client_early_capture :: proc(c: ^Client) -> bool {
-	if !c.adopted || c.session_cache == nil || !c.early_settings_ready {
+	if !c.adopted {
+		return true
+	}
+
+	// Without a session cache a ticket has nowhere to go: each one is
+	// dropped once whole, so tickets never fill the post-handshake buffer.
+	// The transport refuses any other message as it arrives.
+	if c.session_cache == nil {
+		for {
+			size := client_message_len(quic.peek_post_handshake(&c.transport))
+
+			if size <= 0 {
+				return true
+			}
+
+			if quic.consume_post_handshake(&c.transport, size) != .None {
+				return client_fail(c, .Protocol, "ticket consume")
+			}
+		}
+	}
+
+	if !c.early_settings_ready {
 		return true
 	}
 

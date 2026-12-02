@@ -20,6 +20,8 @@ qpack_transport_independent_nghttp3_fragmented_instructions :: proc(t: ^testing.
 		"GET",
 		":scheme",
 		"https",
+		":authority",
+		"example",
 		":path",
 		"/",
 		"x-independent",
@@ -59,10 +61,10 @@ qpack_transport_independent_nghttp3_fragmented_instructions :: proc(t: ^testing.
 	}
 
 	count, _, _, ack, decoded, _ := headers_decode(&dec, 0, block, fields[:], storage[:], .Request, true)
-	testing.expect(t, decoded == nil && ack && count == 4 && q.stats.decoded_inserts > 0)
+	testing.expect(t, decoded == nil && ack && count == 5 && q.stats.decoded_inserts > 0)
 
-	if count == 4 {
-		testing.expect_value(t, fields[3].value, "nghttp3-value")
+	if count == 5 {
+		testing.expect_value(t, fields[4].value, "nghttp3-value")
 	}
 
 	// The independent decoder consumes the actual transport encoder queue, not

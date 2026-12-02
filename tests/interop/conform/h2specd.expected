@@ -1,0 +1,7 @@
+# h2spec client-mode (h2specd) cases that fail against the root Client by
+# design. One case id per line, as h2specd takes it on its command line
+# (h2specd client/4.1/1); a comment above each says why the failure is right.
+# task interop:h2specd fails on any failing case that is not listed here. A
+# case that fails because the library is wrong is fixed, never listed.
+#
+# None today: the Client passes all 57 cases.

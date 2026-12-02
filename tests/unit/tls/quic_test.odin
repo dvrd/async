@@ -1,10 +1,14 @@
 package tls
 
+import "core:bytes"
+import "core:crypto"
+import "core:crypto/ecdh"
 import "core:crypto/hkdf"
 import "core:crypto/sha2"
 import "core:encoding/hex"
 import "core:io"
 import "core:testing"
+import "core:time"
 
 quic_test_hex :: proc(b: []u8) -> string {
 	return string(hex.encode(b, context.temp_allocator))
@@ -204,4 +208,265 @@ quic_keys_clear_erases_and_takes_nil :: proc(t: ^testing.T) {
 	application.resumption_master[31] = 5
 	quic_application_keys_clear(&application)
 	testing.expect_value(t, application, Quic_Application_Keys{})
+}
+
+// A failed QUIC handshake is reported as CRYPTO_ERROR, 0x0100 plus the TLS
+// alert (RFC 9001 section 4.8), whichever layer of the package reported it.
+@(test)
+quic_crypto_error_is_0x100_plus_the_alert :: proc(t: ^testing.T) {
+	Case :: struct {
+		failure: Error,
+		want:    u64,
+	}
+	cases := [?]Case {
+		{Protocol_Error.Certificate_Required, 0x174},
+		{Protocol_Error.Bad_Certificate, 0x12a},
+		{Protocol_Error.Unknown_Ca, 0x130},
+		{Protocol_Error.No_Application_Protocol, 0x178},
+		{Protocol_Error.Missing_Extension, 0x16d},
+		{Protocol_Error.Unexpected_Message, 0x10a},
+		{Server_Handshake_Error.No_Common_Protocol, 0x178},
+		{Server_Handshake_Error.Client_Authentication_Failed, 0x12a},
+		{Server_Handshake_Error.Finished_Failed, 0x133},
+		{Server_Handshake_Error.Unsupported_Offer, 0x128},
+		{Handshake_Error.Parameters_Missing, 0x16d},
+		{Handshake_Error.Malformed_Message, 0x132},
+		{Handshake_Error.Verification_Failed, 0x133},
+		// No alert of its own: internal_error.
+		{General_Error.Invalid_State, 0x150},
+	}
+	for c in cases {
+		testing.expectf(t, quic_crypto_error(c.failure) == c.want, "%v: 0x%x, want 0x%x", c.failure, quic_crypto_error(c.failure), c.want)
+	}
+}
+
+// A server's EncryptedExtensions that does not choose h3, or names no
+// protocol, failed ALPN negotiation: no_application_protocol, which a QUIC
+// client reports as 0x0178 (RFC 9001 section 8.1).
+@(test)
+quic_encrypted_extensions_without_h3_is_no_application_protocol :: proc(t: ^testing.T) {
+	params := []u8{0x0f, 0x00}
+	ee :: proc(dst: []u8, params: []u8, alpn: []u8) -> []u8 {
+		at := 6
+		dst[at], dst[at + 1], dst[at + 2], dst[at + 3] = 0, 57, 0, u8(len(params))
+		at += 4
+		at += copy(dst[at:], params)
+		if alpn != nil {
+			dst[at], dst[at + 1], dst[at + 2], dst[at + 3] = 0, 16, 0, u8(len(alpn))
+			at += 4
+			at += copy(dst[at:], alpn)
+		}
+		dst[0] = 8
+		dst[1], dst[2], dst[3] = 0, 0, u8(at - 4)
+		dst[4], dst[5] = 0, u8(at - 6)
+		return dst[:at]
+	}
+	buf: [64]u8
+	testing.expect_value(t, quic_encrypted_extensions_policy(ee(buf[:], params, {0, 3, 2, 'h', '3'}), params), nil)
+	failure := quic_encrypted_extensions_policy(ee(buf[:], params, {0, 3, 2, 'h', '2'}), params)
+	testing.expect_value(t, failure, Error(Protocol_Error.No_Application_Protocol))
+	testing.expect_value(t, quic_crypto_error(quic_secret_error(failure)), u64(0x178))
+	failure = quic_encrypted_extensions_policy(ee(buf[:], params, nil), params)
+	testing.expect_value(t, failure, Error(Protocol_Error.No_Application_Protocol))
+}
+
+// The first ClientHello of the QUIC client, as the HTTP/3 client builds it
+// before quic_transport_parameters: X25519, P-256 and P-384 listed, one
+// X25519 share, no legacy session id (RFC 9001 section 8.4).
+@(private = "file")
+quic_retry_test_first :: proc(dst: []u8) -> []u8 {
+	hello := Client_Hello {
+		server_name    = "example.com",
+		alpn_protocols = {"h3"},
+	}
+	for &value, i in hello.random {value = u8(i + 1)}
+	for &value, i in hello.x25519_public_key {value = u8(0x40 + i)}
+	n, e := client_hello_encode(dst, hello)
+	assert(e == nil)
+	return dst[:n]
+}
+
+// A HelloRetryRequest for group with a three-byte cookie.
+@(private = "file")
+quic_retry_test_request :: proc(dst: []u8, group: Named_Group) -> []u8 {
+	g := u16(group)
+	return compat_test_server_hello(
+		dst,
+		HELLO_RETRY_REQUEST_RANDOM[:],
+		nil,
+		{0, 43, 0, 2, 3, 4, 0, 51, 0, 2, u8(g >> 8), u8(g), 0, 44, 0, 5, 0, 3, 7, 8, 9},
+	)
+}
+
+// RFC 8446 sections 4.1.2 and 4.4.1, RFC 9001 section 4.1: the QUIC client's
+// answer to a HelloRetryRequest is its first ClientHello with one share of
+// the group asked for in place of the X25519 share, and the cookie; the
+// transcript before it is message_hash of the first, then the retry. The
+// ServerHello must then select that group.
+@(test)
+quic_client_hello_retry_shares_the_group_asked_for :: proc(t: ^testing.T) {
+	first_storage: [1024]u8
+	first := quic_retry_test_first(first_storage[:])
+	listed: [MAX_RETRY_GROUPS]Named_Group
+	testing.expect(t, slice_equal(client_hello_retry_groups(first, listed[:]), []Named_Group{.Secp256r1, .Secp384r1}))
+
+	cases := [?]struct {
+		group: Named_Group,
+		curve: ecdh.Curve,
+	}{{.Secp256r1, .SECP256R1}, {.Secp384r1, .SECP384R1}}
+	for c in cases {
+		retry_storage: [128]u8
+		retry := quic_retry_test_request(retry_storage[:], c.group)
+		is_retry, curve, err := quic_hello_retry(first, retry)
+		testing.expect_value(t, err, nil)
+		testing.expect(t, is_retry)
+		testing.expect_value(t, curve, c.curve)
+
+		share: [97]u8
+		for &value, i in share {value = u8(0x80 + i)}
+		share_size := ecdh.PUBLIC_KEY_SIZES[c.curve]
+		second_storage: [1200]u8
+		transcript: [MAX_RETRY_TRANSCRIPT_SIZE]u8
+		n, tn, ce := quic_client_hello_retry(second_storage[:], transcript[:], first, retry, share[:share_size])
+		testing.expect_value(t, ce, nil)
+		second := second_storage[:n]
+		_, valid := client_hello_layout_decode(second)
+		testing.expect(t, valid)
+
+		// One key share, of the group asked for.
+		at := resumption_extension_offset(second, u16(Extension_Type.Key_Share))
+		testing.expect(t, at > 0)
+		testing.expect_value(t, int(hello_u16(second, at + 2)), 2 + 4 + share_size)
+		testing.expect_value(t, int(hello_u16(second, at + 4)), 4 + share_size)
+		testing.expect_value(t, Named_Group(hello_u16(second, at + 6)), c.group)
+		testing.expect(t, bytes.equal(second[at + 10:at + 10 + share_size], share[:share_size]))
+
+		// The cookie, echoed.
+		cookie_at := resumption_extension_offset(second, RETRY_COOKIE_EXTENSION)
+		testing.expect(t, cookie_at > 0)
+		testing.expect(t, bytes.equal(second[cookie_at:cookie_at + 9], []u8{0, 44, 0, 5, 0, 3, 7, 8, 9}))
+
+		// Nothing else changed.
+		a, b: [1200]u8
+		an, aok := resumption_strip_extension(a[:], first, u16(Extension_Type.Key_Share))
+		bn, bok := resumption_strip_extension(b[:], second, u16(Extension_Type.Key_Share))
+		c2: [1200]u8
+		cn, cok := resumption_strip_extension(c2[:], b[:bn], RETRY_COOKIE_EXTENSION)
+		testing.expect(t, aok && bok && cok)
+		testing.expect(t, bytes.equal(a[:an], c2[:cn]))
+
+		// message_hash(ClientHello1), then the retry.
+		digest: [32]u8
+		sha2_hash(first, digest[:])
+		testing.expect_value(t, tn, 36 + len(retry))
+		testing.expect(t, bytes.equal(transcript[:4], []u8{0xfe, 0, 0, 32}))
+		testing.expect(t, bytes.equal(transcript[4:36], digest[:]))
+		testing.expect(t, bytes.equal(transcript[36:tn], retry))
+
+		// The ServerHello must select the group of the retry.
+		sh_storage: [256]u8
+		x := quic_retry_test_server_hello(sh_storage[:], .X25519, 32)
+		_, xe := quic_server_hello_decode(x, false, transcript[:tn])
+		testing.expect_value(t, xe, Error(Hello_Error.Unoffered_Group))
+		g := quic_retry_test_server_hello(sh_storage[:], c.group, share_size)
+		hello, ge := quic_server_hello_decode(g, false, transcript[:tn])
+		testing.expect_value(t, ge, nil)
+		testing.expect_value(t, hello.group, c.group)
+		_, plain := quic_server_hello_decode(g, false, nil)
+		testing.expect_value(t, plain, Error(Hello_Error.Unoffered_Group))
+
+		// A second retry is unexpected_message (RFC 8446 section 4.1.4).
+		_, again := server_hello_decode(retry, false, transcript[:tn])
+		testing.expect_value(t, again, Error(Protocol_Error.Unexpected_Message))
+
+		// A share of another size is refused.
+		_, _, wrong := quic_client_hello_retry(second_storage[:], transcript[:], first, retry, share[:32])
+		testing.expect(t, wrong != nil)
+	}
+
+	// X25519 was shared already: a retry for it makes no change.
+	retry_storage: [128]u8
+	is_retry, _, err := quic_hello_retry(first, quic_retry_test_request(retry_storage[:], .X25519))
+	testing.expect(t, is_retry)
+	testing.expect(t, err != nil)
+	// A ServerHello is not a retry.
+	sh_storage: [256]u8
+	is_retry, _, err = quic_hello_retry(first, quic_retry_test_server_hello(sh_storage[:], .X25519, 32))
+	testing.expect(t, !is_retry)
+	testing.expect_value(t, err, nil)
+}
+
+// RFC 8446 sections 4.2.10 and 4.2.11.2: a resumption offer answered with a
+// retry drops early_data, keeps pre_shared_key last after the cookie, and
+// binds its binder to the retry transcript.
+@(test)
+quic_client_hello_retry_rebinds_the_resumption_offer :: proc(t: ^testing.T) {
+	first_storage: [2048]u8
+	first := quic_retry_test_first(first_storage[:])
+	session := resumption_test_session("example.com")
+	defer session_clear(&session)
+	now := time.now()
+	n, offered := resumption_client_hello_offer(first_storage[:], len(first), &session, now, true)
+	testing.expect(t, offered)
+	first = first_storage[:n]
+	testing.expect(t, resumption_extension_offset(first, EXTENSION_EARLY_DATA) > 0)
+
+	retry_storage: [128]u8
+	retry := quic_retry_test_request(retry_storage[:], .Secp256r1)
+	share: [65]u8
+	second_storage: [2048]u8
+	transcript: [MAX_RETRY_TRANSCRIPT_SIZE]u8
+	sn, tn, err := quic_client_hello_retry(second_storage[:], transcript[:], first, retry, share[:], &session, now)
+	testing.expect_value(t, err, nil)
+	second := second_storage[:sn]
+	testing.expect(t, resumption_extension_offset(second, EXTENSION_EARLY_DATA) < 0)
+	psk_at := resumption_last_extension_offset(second)
+	testing.expect(t, psk_at > 0 && hello_u16(second, psk_at) == EXTENSION_PRE_SHARED_KEY)
+	testing.expect(t, resumption_extension_offset(second, RETRY_COOKIE_EXTENSION) < psk_at)
+	expected := resumption_test_binder(session.psk, [][]u8{transcript[:tn], second[:len(second) - RESUMPTION_BINDERS_TAIL]})
+	defer crypto.zero_explicit(&expected, size_of(expected))
+	testing.expect(t, bytes.equal(second[len(second) - 32:], expected[:]))
+
+	// Without the session the binder cannot be made.
+	_, _, missing := quic_client_hello_retry(second_storage[:], transcript[:], first, retry, share[:])
+	testing.expect(t, missing != nil)
+}
+
+@(private = "file")
+quic_retry_test_server_hello :: proc(dst: []u8, group: Named_Group, share_size: int) -> []u8 {
+	extensions: [128]u8
+	at := 0
+	hello_put_u16(extensions[:], &at, 43)
+	hello_put_u16(extensions[:], &at, 2)
+	hello_put_u16(extensions[:], &at, 0x0304)
+	hello_put_u16(extensions[:], &at, 51)
+	hello_put_u16(extensions[:], &at, u16(4 + share_size))
+	hello_put_u16(extensions[:], &at, u16(group))
+	hello_put_u16(extensions[:], &at, u16(share_size))
+	for i in 0 ..< share_size {extensions[at + i] = u8(i + 1)}
+	at += share_size
+	random: [32]u8
+	for &value, i in random {value = u8(0x20 + i)}
+	return compat_test_server_hello(dst, random[:], nil, extensions[:at])
+}
+
+@(private = "file")
+sha2_hash :: proc(data: []u8, dst: []u8) {
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	sha2.update(&ctx, data)
+	sha2.final(&ctx, dst)
+}
+
+@(private = "file")
+slice_equal :: proc(a, b: []Named_Group) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for value, i in a {
+		if value != b[i] {
+			return false
+		}
+	}
+	return true
 }

@@ -179,8 +179,7 @@ operation_socket :: proc(
 		slot.expired -= {direction}
 		return {}, .Deadline_Exceeded
 	}
-	if direction in slot.expired {
-		slot.expired -= {direction}
+	if take_expiry_locked(slot, {direction}, deadline.at) {
 		return {}, .Deadline_Exceeded
 	}
 	return slot.socket, {}
@@ -1063,10 +1062,7 @@ wait_directions :: proc(socket: Socket, kind: Socket_Kind, read, write: bool, de
 
 stream_wait_locked :: proc(r: ^Reactor, slot: ^Waiter, directions: Directions, deadline_ns: i64) -> Error {
 	assert(directions != {})
-	expired := slot.expired & directions
-
-	if expired != {} {
-		slot.expired -= expired
+	if take_expiry_locked(slot, directions, deadline_ns) {
 		return .Deadline_Exceeded
 	}
 

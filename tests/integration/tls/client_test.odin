@@ -7,6 +7,7 @@ import "core:encoding/hex"
 import "core:encoding/pem"
 import "core:nbio"
 import "core:net"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -877,6 +878,9 @@ Dial_Server :: struct {
 	initialized, handshook:       bool,
 	closing, closed:              bool,
 	finished:                     sync.Sema,
+	// The server_name the client sent, if any, copied at the handshake.
+	sni:                          [256]u8,
+	sni_size:                     int,
 }
 
 // Accepts on its own thread, as dial_until blocks the test's, and hands the
@@ -915,6 +919,7 @@ dial_server_resume :: proc(p: rawptr) -> async.Resume_Result {
 			callback = proc(op: ^tls.Server_Async_Handshake_Operation) {
 				s := cast(^Dial_Server)op.user_data
 				s.result, s.handshook, s.closing = op.err, true, true
+				s.sni_size = copy(s.sni[:], tls.server_async_connection_state(&s.server).server_name)
 				assert(net.async_close(tls.server_async_connection(&s.server), &s.close) == nil)
 			},
 		}
@@ -1027,6 +1032,68 @@ dial_until_connects_within_its_deadline :: proc(t: ^testing.T) {
 	testing.expect_value(t, tls.certificate_close(credentials_store), tls.Certificate_Error.None)
 }
 
+// The server serves a chain shaped like Let's Encrypt's ECDSA ones (P-384
+// issuers signing with ecdsa-with-SHA384) and the client verifies it to its
+// P-384 root.
+@(test)
+dial_until_verifies_a_chain_signed_with_ecdsa_sha384 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	credentials_store, store_error := tls.certificate_from_pem(
+		#load("../../testdata/credentials/p384-chain.pem"),
+		#load("../../testdata/credentials/p256.pem"),
+	)
+	testing.expect_value(t, store_error, nil)
+	defer tls.certificate_destroy(credentials_store)
+	listener, port := dial_listener()
+	defer net.close(listener)
+	server := new(Dial_Server)
+	defer free(server)
+	server.listener, server.store = listener, credentials_store
+	server.task = {
+		data = server,
+		resume = dial_server_resume,
+		on_cancel = dial_server_cancel,
+		on_done = proc(p: rawptr) {sync.post(&(cast(^Dial_Server)p).finished)},
+	}
+	assert(async.init(&server.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	assert(async.start(&server.r) == nil)
+	worker := thread.create_and_start_with_poly_data(server, dial_server_accept)
+
+	pool := new(tls.Cert_Pool)
+	defer free(pool)
+	defer tls.cert_pool_destroy(pool)
+	added, roots_error := tls.cert_pool_parse(pool, #load("../../testdata/credentials/p384-chain-root.pem"))
+	testing.expect(t, added && roots_error == nil)
+	conn := new(tls.Conn)
+	defer free(conn)
+	allow :: proc(_: string, _: []net.Endpoint, _: rawptr) -> bool {return true}
+	result := tls.dial_until(
+		conn,
+		"127.0.0.1",
+		port,
+		{server_name = "localhost", root_cas = pool.roots[:pool.count]},
+		time.time_add(time.now(), 5 * time.Second),
+		allow,
+		nil,
+	)
+	testing.expect_value(t, result, nil)
+	if result == nil {
+		testing.expect(t, tls.connection_state(conn).handshake_complete)
+		_ = tls.conn_close(conn)
+	}
+
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
+	testing.expect(t, server.handshook && server.closed)
+	testing.expect_value(t, server.result, nil)
+	assert(async.wait_idle(&server.r) == nil)
+	async.shutdown(&server.r)
+	testing.expect_value(t, async.join(&server.r), nil)
+	testing.expect_value(t, async.destroy(&server.r), nil)
+	testing.expect_value(t, tls.certificate_close(credentials_store), tls.Certificate_Error.None)
+}
+
 // The policy sees the resolved set before any connect: the listener never
 // receives a connection.
 @(test)
@@ -1091,4 +1158,79 @@ dial_until_stops_at_its_deadline :: proc(t: ^testing.T) {
 		nil,
 	)
 	testing.expect_value(t, result, tls.Error(net.Dial_Error.Timeout))
+}
+
+// Serves p256-ip-valid.pem (iPAddress SAN 127.0.0.1, no dNSName) on IPv4
+// loopback and dials it with server_name, trusting the leaf itself. Returns
+// the dial's result and the SNI the server received.
+dial_ip_san :: proc(t: ^testing.T, server_name: string) -> (result: tls.Error, sni: string) {
+	credentials_store, store_error := tls.certificate_from_pem(
+		#load("../../testdata/credentials/p256-ip-valid.pem"),
+		#load("../../testdata/credentials/p256.pem"),
+	)
+	testing.expect_value(t, store_error, nil)
+	defer tls.certificate_destroy(credentials_store)
+	listener, port := dial_listener()
+	defer net.close(listener)
+	server := new(Dial_Server)
+	defer free(server)
+	server.listener, server.store = listener, credentials_store
+	server.task = {
+		data = server,
+		resume = dial_server_resume,
+		on_cancel = dial_server_cancel,
+		on_done = proc(p: rawptr) {sync.post(&(cast(^Dial_Server)p).finished)},
+	}
+	assert(async.init(&server.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	assert(async.start(&server.r) == nil)
+	worker := thread.create_and_start_with_poly_data(server, dial_server_accept)
+
+	pool := new(tls.Cert_Pool)
+	defer free(pool)
+	defer tls.cert_pool_destroy(pool)
+	added, roots_error := tls.cert_pool_parse(pool, #load("../../testdata/credentials/p256-ip-valid.pem"))
+	testing.expect(t, added && roots_error == nil)
+	conn := new(tls.Conn)
+	defer free(conn)
+	allow :: proc(_: string, _: []net.Endpoint, _: rawptr) -> bool {return true}
+	result = tls.dial_until(
+		conn,
+		"127.0.0.1",
+		port,
+		{server_name = server_name, root_cas = pool.roots[:pool.count]},
+		time.time_add(time.now(), 5 * time.Second),
+		allow,
+		nil,
+	)
+	if result == nil {
+		testing.expect(t, tls.connection_state(conn).handshake_complete)
+		_ = tls.conn_close(conn)
+	}
+
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
+	testing.expect(t, server.handshook && server.closed)
+	assert(async.wait_idle(&server.r) == nil)
+	async.shutdown(&server.r)
+	testing.expect_value(t, async.join(&server.r), nil)
+	testing.expect_value(t, async.destroy(&server.r), nil)
+	testing.expect_value(t, tls.certificate_close(credentials_store), tls.Certificate_Error.None)
+	return result, strings.clone(string(server.sni[:server.sni_size]), context.temp_allocator)
+}
+
+// RFC 6066 section 3: a literal IP address is not sent as a server name. The
+// client verifies an IP host against the leaf's iPAddress SANs instead
+// (RFC 6125 section 6.2.1): 127.0.0.1 matches, ::1 does not. dial_until
+// reports a chain the hostname does not match (x509 Hostname_Mismatch) as
+// bad_certificate, as Go's Dial does.
+@(test)
+dial_ip_literal_verifies_an_ip_address_san_without_sni :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	result, sni := dial_ip_san(t, "127.0.0.1")
+	testing.expect_value(t, result, nil)
+	testing.expect_value(t, sni, "")
+	result, sni = dial_ip_san(t, "::1")
+	testing.expect_value(t, result, tls.Error(tls.Protocol_Error.Bad_Certificate))
+	testing.expect_value(t, sni, "")
 }

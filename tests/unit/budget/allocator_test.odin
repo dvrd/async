@@ -871,3 +871,42 @@ metadata_allocator :: proc(
 	}
 	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
+
+// A refusal moves the refusing thread's count alone; the Binding's count
+// moves for every thread that shares it. A backing failure is no refusal.
+@(test)
+thread_rejections_count_the_calling_threads_refusals :: proc(t: ^testing.T) {
+	root, se := create_root({bytes = 64})
+	assert(se == .None)
+	defer release_scope(&root)
+	binding, be := create(root)
+	assert(be == nil)
+	defer binding_release(&binding)
+
+	before := thread_rejections()
+	_, denied := allocate(binding, 4096, 16)
+	testing.expect_value(t, denied, Scope_Error.Limit_Exceeded)
+	after := thread_rejections()
+	testing.expect_value(t, after.count, before.count + 1)
+	testing.expect_value(t, after.last, Scope_Error.Limit_Exceeded)
+
+	other := thread.create_and_start_with_poly_data(binding, proc(binding: Binding) {
+		_, denied := allocate(binding, 4096, 16)
+		assert(denied == Scope_Error.Limit_Exceeded)
+		assert(thread_rejections().count == 1)
+	})
+	thread.join(other)
+	thread.destroy(other)
+	testing.expect_value(t, thread_rejections(), after)
+	testing.expect_value(t, stats(binding).rejected, u64(2))
+
+	roomy, re := create_root({bytes = 1 << 20})
+	assert(re == .None)
+	defer release_scope(&roomy)
+	failed, fe := create(roomy, {backing = mem.nil_allocator()})
+	assert(fe == nil)
+	defer binding_release(&failed)
+	_, failure := allocate(failed, 8, 8)
+	testing.expect_value(t, failure, mem.Allocator_Error.Out_Of_Memory)
+	testing.expect_value(t, thread_rejections(), after)
+}

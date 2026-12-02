@@ -121,3 +121,77 @@ emit_in_flight_anchors_the_loss_detection_timer :: proc(t: ^testing.T) {
 	testing.expect(t, err == .None && n == 1200)
 	testing.expect(t, h.m.has_timer_anchor && h.m.timer_anchor == 50 && h.m.clock == 50)
 }
+
+// A unidirectional stream this endpoint opened has no receive side, so a
+// RESET_STREAM for it is refused even once the stream holds a slot.
+@(test)
+receive_reset_refuses_a_send_only_stream :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	slot := alloc_stream(&h.m)
+	h.m.streams[slot].id = 2
+	testing.expect_value(t, recovery_stream_receive_reset(&h.m, 2, 0), Recovery_Error.Protocol)
+	testing.expect(t, h.m.streams[slot].recv != .Reset_Recvd)
+}
+
+// RFC 9002 section 7.7: a packet in flight waits for the pacer, which holds
+// one initial window (10 Initial datagrams here) when the sender starts.
+// A PTO probe and the CONNECTION_CLOSE are not held back; an ACK-only packet
+// is not in flight and is not paced.
+@(test)
+emit_waits_for_the_pacer_but_not_probes_or_close :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.congestion_window = 100 * 1200
+	m.smoothed_rtt = 100
+	buf: [1200]u8
+	for i in 0 ..< 8 {
+		h.ip[i] = {stream_slot = -1}
+	}
+	sent := 0
+	for _ in 0 ..< 8 {
+		n, err := recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, more_data = true})
+		if err != .None {
+			break
+		}
+		testing.expect_value(t, n, 1200)
+		sent += 1
+	}
+	testing.expect_value(t, sent, 8)
+	testing.expect_value(t, m.pacer_tokens, 12000 - 8 * 1200)
+	// Two datagrams of tokens remain, but the packet table of this hold is
+	// full; free two slots, then the third packet waits.
+	h.ip[0].active = false
+	h.ip[1].active = false
+	h.ip[2].active = false
+	m.live_packets -= 3
+	_, err := recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, Recovery_Error.None)
+	_, err = recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, m.pacer_tokens, 0)
+	_, err = recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, Recovery_Error.Congestion_Limited)
+	testing.expect(t, m.pacer_blocked)
+	at, armed := recovery_pacing_timer(m)
+	// 1200 bytes at 5/4 * 120000 bytes per 100 ms take 1 ms.
+	testing.expect(t, armed && at == 51)
+	// A probe goes now, and so does an ACK-only packet.
+	n, perr := recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, probe = true})
+	testing.expect(t, perr == .None && n == 1200)
+	n, perr = recovery_emit(m, 50, buf[:], {space = .Initial, attach_ack = true, ack_largest = 0, ack_smallest = 0})
+	testing.expect(t, perr == .None && n == 1200)
+	// One millisecond later the held packet may go.
+	h.ip[3].active = false
+	m.live_packets -= 1
+	n, perr = recovery_emit(m, 51, buf[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect(t, perr == .None && n == 1200)
+	testing.expect(t, !m.pacer_blocked)
+	_, armed = recovery_pacing_timer(m)
+	testing.expect(t, !armed)
+	// The CONNECTION_CLOSE is never held back.
+	m.pacer_tokens = 0
+	n, perr = recovery_emit(m, 51, buf[:], {space = .Initial, connection_close = true})
+	testing.expect(t, perr == .None && n == 1200)
+}

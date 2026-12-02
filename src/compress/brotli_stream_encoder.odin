@@ -179,7 +179,12 @@ brotli_stream_account :: proc(e: ^Brotli_Stream_Encoder, out_len: int) {
 	e.out_len = out_len
 
 	if e.max_output > 0 && e.produced > e.max_output {
+		// The block that crossed the cap never goes out: the stream has
+		// failed, and nothing past max_output may reach the caller. Output
+		// is coded only into an empty buffer, so it holds that block alone.
 		e.overflow = true
+		e.out_len = 0
+		e.out_off = 0
 	}
 }
 
@@ -270,7 +275,8 @@ brotli_stream_finished :: proc(e: ^Brotli_Stream_Encoder) -> bool {
 }
 
 // The stream would have passed `max_output`. The encoder has failed: it takes
-// no more input and never finishes until brotli_stream_reset.
+// no more input, never finishes until brotli_stream_reset, and has dropped the
+// output that crossed the cap, so no more than `max_output` bytes are pulled.
 brotli_stream_overflow :: proc(e: ^Brotli_Stream_Encoder) -> bool {
 	return e.overflow
 }

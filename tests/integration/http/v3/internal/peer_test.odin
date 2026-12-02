@@ -421,6 +421,7 @@ h3_nghttp3_peer :: proc(t: ^testing.T) {
 	custom_request := [?]Field {
 		{":method", "GET", false},
 		{":scheme", "https", false},
+		{":authority", "example", false},
 		{":path", "/", false},
 		{"custom-key", "custom-value", false},
 	}
@@ -436,6 +437,8 @@ h3_nghttp3_peer :: proc(t: ^testing.T) {
 		"GET",
 		":scheme",
 		"https",
+		":authority",
+		"example",
 		":path",
 		"/",
 		"custom-key",

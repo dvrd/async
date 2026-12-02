@@ -106,3 +106,33 @@ h2_receive_buffer_allocation_stays_bounded :: proc(t: ^testing.T) {
 	assert(connection_destroy(&c) == nil)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
+
+// A reader that keeps up with one-octet frames reuses the tail chunk: the
+// buffer allocates once, not once per frame.
+@(test)
+h2_receive_buffer_keeps_its_emptied_tail_chunk :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	allocator := mem.tracking_allocator(&track)
+	c: Connection
+	assert(connection_init(&c, {role = .Server}, {}, allocator) == nil)
+	s := c._state
+	buffer: Receive_Buffer
+	before := track.total_allocation_count
+	for i in 0 ..< 3 * RECEIVE_CHUNK_MIN {
+		octet := [1]u8{u8(i)}
+		assert(receive_buffer_reserve(s, &buffer, 1) == nil)
+		receive_buffer_append(&buffer, octet[:])
+		front := receive_buffer_front(&buffer)
+		assert(len(front) == 1 && front[0] == u8(i))
+		receive_buffer_advance(s, &buffer, 1)
+	}
+	testing.expect_value(t, track.total_allocation_count - before, i64(1))
+	testing.expect_value(t, buffer._bytes, 0)
+	testing.expect(t, buffer._allocated <= size_of(Receive_Chunk) + RECEIVE_CHUNK_MIN)
+	testing.expect_value(t, len(receive_buffer_front(&buffer)), 0)
+	testing.expect_value(t, receive_buffer_clear(s, &buffer), 0)
+	assert(connection_destroy(&c) == nil)
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+}

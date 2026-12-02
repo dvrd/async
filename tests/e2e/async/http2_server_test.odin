@@ -34,6 +34,9 @@ H2E_REFUSED_BYTES :: 4321
 
 H2E_Route :: enum {
 	Unknown,
+	// An extended CONNECT for a protocol the handler does not support: it
+	// records the :protocol it saw and answers 501.
+	Udp,
 	Hello,
 	Echo,
 	Big,
@@ -56,6 +59,42 @@ H2E_Route :: enum {
 	// (http2_output_rate_test.odin).
 	Four,
 	Four_Free,
+	// Server-sent events: the head and one event, H2E_App.quiet of silence
+	// (a worker's Deferred), a second event and the end
+	// (http2_response_idle_test.odin).
+	Events,
+	// A long poll: H2E_App.quiet of silence before the head, then one event.
+	Poll,
+	// Records the request's authority and path as the handler saw them, and
+	// answers 204.
+	Authority,
+	// "hello" with response trailers: valid ones, an empty list, one
+	// whose value carries a CR, or a set-cookie, which may not be a trailer.
+	// H2E_App.trailers_error is what h2_respond_trailers returned.
+	Trailers_Ok,
+	Trailers_Empty,
+	Trailers_Bad,
+	Trailers_Cookie,
+	// Reads the request body to its end, records the request's trailers
+	// (H2E_App.trailers_in) and answers 204.
+	Trailers_In,
+	// Declares 10 octets and finishes after 4.
+	Short,
+	// H2E_UPLOAD generated octets, then trailers (x-checksum: abc).
+	Trailers_Big,
+	// A head at once, then each piece of the request body echoed as it
+	// arrives; the response ends with the request.
+	Duplex,
+}
+
+// What /events and /poll do with h2_response_deadline before they answer.
+H2E_Deadline :: enum {
+	// Nothing: the server's timeouts stand.
+	Keep,
+	// A zero deadline: none.
+	Clear,
+	// H2E_App.deadline from the request's first handler call.
+	After,
 }
 
 // What the tunnel handlers saw, read by the test once every connection retired.
@@ -104,6 +143,8 @@ H2E_App :: struct {
 	// /hold: the handler is waiting; then it saw closed and reset.
 	hold_open:  bool,
 	hold_reset: bool,
+	// /hold requests whose handler saw them closed and reset.
+	hold_resets: int,
 	// What h2_request_read said once /hold closed.
 	hold_read:  async.Error,
 	resets:     int,
@@ -124,6 +165,35 @@ H2E_App :: struct {
 	past_fired:  time.Tick,
 	timer_steps: int,
 	body_error: async.Error,
+	// /events and /poll: the silence, the handler's deadline, what
+	// h2_response_deadline returned, and what h2_request_read said once
+	// the request closed reset.
+	quiet:          time.Duration,
+	deadline_mode:  H2E_Deadline,
+	deadline:       time.Duration,
+	deadline_error: async.Error,
+	quiet_reset:    bool,
+	quiet_read:     async.Error,
+	// The worker's silence ended. The app's, not the request's: a request
+	// reset during the silence is freed before the worker finishes.
+	quiet_worked:   bool,
+	// /udp: the request's :protocol and method as the handler saw them.
+	udp_protocol:   [32]u8,
+	udp_protocol_n: int,
+	udp_method:     [16]u8,
+	udp_method_n:   int,
+	// /authority: the request's authority and path as the handler saw them.
+	authority:      [64]u8,
+	authority_n:    int,
+	authority_path:   [64]u8,
+	authority_path_n: int,
+	trailers_error:   async.Error,
+	// /trailers-in: the trailer fields the handler saw once the body ended,
+	// and the body.
+	trailers_in:      [4]http.Header,
+	trailers_in_n:    int,
+	trailers_names:   [128]u8,
+	trailers_body:    int,
 }
 
 H2E_Conn :: struct {
@@ -179,6 +249,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Endless
 	case "/drain":
 		return .Drain
+	case "/udp":
+		return .Udp
 	case "/direct":
 		return .Direct
 	case "/step":
@@ -199,6 +271,28 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Four
 	case "/four-free":
 		return .Four_Free
+	case "/events":
+		return .Events
+	case "/poll":
+		return .Poll
+	case "/authority", "//authority/../x":
+		return .Authority
+	case "/trailers-ok":
+		return .Trailers_Ok
+	case "/trailers-empty":
+		return .Trailers_Empty
+	case "/trailers-bad":
+		return .Trailers_Bad
+	case "/trailers-cookie":
+		return .Trailers_Cookie
+	case "/trailers-in":
+		return .Trailers_In
+	case "/short":
+		return .Short
+	case "/trailers-big":
+		return .Trailers_Big
+	case "/duplex":
+		return .Duplex
 	}
 
 	return .Unknown
@@ -446,6 +540,20 @@ h2e_submit :: proc(q: ^H2E_Req, total: int, source: []u8) -> bool {
 	return true
 }
 
+// Submits one event to the response.
+h2e_event :: proc(q: ^H2E_Req, text: string) -> bool {
+	chunk, error := owned.allocate(len(text), q.allocator)
+	if error != nil {
+		return false
+	}
+	copy(chunk.data, text)
+	if async.exchange_submit(&q.x, &chunk) != .Accepted {
+		owned.destroy(&chunk)
+		return false
+	}
+	return true
+}
+
 // Reads the request body into q.body. True once it ended.
 h2e_read_body :: proc(server: ^async.H2_Server, request: ^async.H2_Request, q: ^H2E_Req) -> bool {
 	buffer: [4096]u8
@@ -494,6 +602,13 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		if q.route == .Hold {
 			_, app.hold_read = async.h2_request_read(server, request.id, nil)
 			intrinsics.atomic_store(&app.hold_reset, request.reset)
+			if request.reset {
+				intrinsics.atomic_add(&app.hold_resets, 1)
+			}
+		}
+		if q.route == .Events || q.route == .Poll {
+			_, app.quiet_read = async.h2_request_read(server, request.id, nil)
+			app.quiet_reset = request.reset
 		}
 		async.exchange_destroy(&q.x)
 		delete(q.body)
@@ -508,6 +623,101 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			return .Done
 		}
 		_ = h2e_submit(q, 0, nil)
+	case .Udp:
+		if !q.responded {
+			app.udp_protocol_n = copy(app.udp_protocol[:], request.protocol)
+			app.udp_method_n = copy(app.udp_method[:], request.method)
+			if !h2e_respond(server, request, q, 501, 0) {
+				return .Done
+			}
+		}
+		_ = h2e_submit(q, 0, nil)
+	case .Authority:
+		if !q.responded {
+			app.authority_n = copy(app.authority[:], request.authority)
+			app.authority_path_n = copy(app.authority_path[:], request.path)
+			if !h2e_respond(server, request, q, 204, 0) {
+				return .Done
+			}
+		}
+		_ = h2e_submit(q, 0, nil)
+	case .Duplex:
+		if !q.responded && !h2e_respond(server, request, q, 200, -1) {
+			return .Done
+		}
+		buffer: [256]u8
+		for q.x.state == .Producing {
+			n, error := async.h2_request_read(server, request.id, buffer[:])
+			if n > 0 {
+				chunk, allocated := owned.allocate(n, q.allocator)
+				if allocated != nil {
+					return .Done
+				}
+				copy(chunk.data, buffer[:n])
+				if async.exchange_submit(&q.x, &chunk) != .Accepted {
+					owned.destroy(&chunk)
+					return .Done
+				}
+				continue
+			}
+			if error == .EOF {
+				_ = async.exchange_finish(&q.x)
+			}
+			break
+		}
+	case .Trailers_Big:
+		if !q.responded {
+			if !h2e_respond(server, request, q, 200, H2E_UPLOAD) {
+				return .Done
+			}
+			app.trailers_error = async.h2_respond_trailers(server, request.id, []http.Header{{"x-checksum", "abc"}})
+		}
+		_ = h2e_submit(q, H2E_UPLOAD, nil)
+	case .Short:
+		if !q.responded && !h2e_respond(server, request, q, 200, 10) {
+			return .Done
+		}
+		_ = h2e_submit(q, 4, transmute([]u8)string("four"))
+	case .Trailers_In:
+		if !q.responded {
+			if !h2e_read_body(server, request, q) {
+				return .Waiting
+			}
+			app.trailers_body = len(q.body)
+			at := 0
+			for header in request.trailers {
+				if app.trailers_in_n == len(app.trailers_in) {
+					break
+				}
+				name := at
+				at += copy(app.trailers_names[at:], header.name)
+				value := at
+				at += copy(app.trailers_names[at:], header.value)
+				app.trailers_in[app.trailers_in_n] = {string(app.trailers_names[name:value]), string(app.trailers_names[value:at])}
+				app.trailers_in_n += 1
+			}
+			if !h2e_respond(server, request, q, 204, 0) {
+				return .Done
+			}
+		}
+		_ = h2e_submit(q, 0, nil)
+	case .Trailers_Ok, .Trailers_Empty, .Trailers_Bad, .Trailers_Cookie:
+		if !q.responded {
+			if !h2e_respond(server, request, q, 200, 5) {
+				return .Done
+			}
+			trailers: []http.Header
+			#partial switch q.route {
+			case .Trailers_Ok:
+				trailers = []http.Header{{"x-checksum", "abc"}}
+			case .Trailers_Bad:
+				trailers = []http.Header{{"x-checksum", "a\rb"}}
+			case .Trailers_Cookie:
+				trailers = []http.Header{{"x-checksum", "abc"}, {"Set-Cookie", "a=1"}}
+			}
+			app.trailers_error = async.h2_respond_trailers(server, request.id, trailers)
+		}
+		_ = h2e_submit(q, 5, transmute([]u8)string("hello"))
 	case .Hello:
 		if !q.responded && !h2e_respond(server, request, q, 200, 6) {
 			return .Done
@@ -608,6 +818,41 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		_ = h2e_submit(q, 5, transmute([]u8)string("slow\n"))
 	case .Hold:
 		intrinsics.atomic_store(&app.hold_open, true)
+	case .Events, .Poll:
+		if !q.deferring {
+			switch app.deadline_mode {
+			case .Keep:
+			case .Clear:
+				app.deadline_error = async.h2_response_deadline(server, request.id, {})
+			case .After:
+				app.deadline_error = async.h2_response_deadline(server, request.id, async.deadline_after(app.r, app.deadline))
+			}
+			if q.route == .Events {
+				if !h2e_respond(server, request, q, 200, -1) || !h2e_event(q, "data: 1\n\n") {
+					return .Done
+				}
+			}
+			producer, error := async.h2_request_defer(server, request.id)
+			if error != nil {
+				return .Done
+			}
+			q.deferring = true
+			job := new(H2E_Job, runtime.heap_allocator())
+			job^ = {producer = producer, worked = &app.quiet_worked, pause = app.quiet}
+			thread.create_and_start_with_poly_data(job, h2e_worker, self_cleanup = true)
+			return .Waiting
+		}
+		if !intrinsics.atomic_load(&app.quiet_worked) || q.finished {
+			return .Waiting
+		}
+		if !q.responded && !h2e_respond(server, request, q, 200, -1) {
+			return .Done
+		}
+		if !h2e_event(q, "data: 2\n\n") {
+			return .Done
+		}
+		_ = async.exchange_finish(&q.x)
+		q.finished = true
 	case .Refused:
 		if !q.responded && !h2e_respond(server, request, q, 200, H2E_REFUSED_BYTES) {
 			return .Done
@@ -869,12 +1114,18 @@ h2_server_serves_curl :: proc(t: ^testing.T) {
 H2E_Client_Stream :: struct {
 	handle:     http2.Stream_Handle,
 	status:     int,
+	// Interim (1xx) heads received, and the last one's status.
+	interims:   int,
+	interim:    int,
 	data:       [dynamic]u8,
 	ended:      bool,
 	reset:      bool,
 	reset_code: http2.Error_Code,
 	// The server's GOAWAY left the stream unprocessed (Not_Processed_Event).
 	not_processed: bool,
+	// Trailer sections received, and whether a DATA frame ended the stream.
+	trailers:   int,
+	data_end:   bool,
 }
 
 H2E_Client :: struct {
@@ -894,17 +1145,24 @@ H2E_Client :: struct {
 	// GOAWAY frames the server sent, and the last one's stream ID and code.
 	goaways:     int,
 	goaway_last: u32,
+	// The first GOAWAY's last stream ID.
+	goaway_first: u32,
 	goaway_code: http2.Error_Code,
-	streams: [4]H2E_Client_Stream,
+	streams: [8]H2E_Client_Stream,
 	count:   int,
 }
 
-h2e_client_init :: proc(cl: ^H2E_Client, port: int) {
+// window, when above zero, is the stream receive window the client
+// advertises and keeps (stream_receive_window_bytes and its maximum).
+h2e_client_init :: proc(cl: ^H2E_Client, port: int, window := 0) {
 	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	assert(net.set_blocking(socket, false) == .None)
 	cl.socket = socket
 	limits := http2.DEFAULT_LIMITS
+	if window > 0 {
+		limits.stream_receive_window_bytes, limits.stream_receive_window_max_bytes = window, window
+	}
 	limits.reserved_streams = 0
 	// The client runs no clock to refill the unproductive-frame budget, and the
 	// DATA a server had in flight when the client reset a stream spends it.
@@ -941,8 +1199,13 @@ h2e_client_events :: proc(cl: ^H2E_Client) -> bool {
 		#partial switch value in event.payload {
 		case http2.Headers_Event:
 			if st := h2e_client_find(cl, value.stream); st != nil {
-				if value.kind == .Response {
+				if value.kind == .Response && value.summary.status < 200 {
+					st.interims += 1
+					st.interim = int(value.summary.status)
+				} else if value.kind == .Response {
 					st.status = int(value.summary.status)
+				} else if value.kind == .Trailers {
+					st.trailers += 1
 				}
 				st.ended = st.ended || value.end_stream
 			}
@@ -957,6 +1220,7 @@ h2e_client_events :: proc(cl: ^H2E_Client) -> bool {
 					}
 					append(&st.data, ..chunk[:n])
 				}
+				st.data_end = st.data_end || value.end_stream
 				st.ended = st.ended || value.end_stream
 			} else {
 				_ = http2.connection_read_drop(&cl.c, value.stream)
@@ -973,6 +1237,9 @@ h2e_client_events :: proc(cl: ^H2E_Client) -> bool {
 			cl.goaway = true
 			cl.goaways += 1
 			cl.goaway_last, cl.goaway_code = value.last_stream_id, value.code
+			if cl.goaways == 1 {
+				cl.goaway_first = value.last_stream_id
+			}
 		case http2.Not_Processed_Event:
 			if st := h2e_client_find(cl, value.stream); st != nil {
 				st.not_processed = true
@@ -1045,8 +1312,9 @@ h2e_client_open :: proc(
 	end_stream: bool,
 	protocol := "",
 	content_length := "",
+	extra: []hpack.Field = nil,
 ) -> ^H2E_Client_Stream {
-	fields: [6]hpack.Field
+	fields: [8]hpack.Field
 	fields[0] = {":method", method, false}
 	fields[1] = {":scheme", "http", false}
 	fields[2] = {":authority", "localhost", false}
@@ -1058,6 +1326,10 @@ h2e_client_open :: proc(
 	}
 	if content_length != "" {
 		fields[count] = {"content-length", content_length, false}
+		count += 1
+	}
+	for field in extra {
+		fields[count] = field
 		count += 1
 	}
 	for _ in 0 ..< 1000 {
@@ -1274,13 +1546,14 @@ h2_server_close_reads_out_the_peer :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// Our own shutdown, as Go's server does it: one GOAWAY (NO_ERROR) naming the
-// open request, and no PING barrier. A stream the client opened after that
-// GOAWAY left is ignored: the client's engine reports it not processed (the
-// client facade's h2_exchange_not_processed), and its handler never runs. The
+// Our own shutdown takes RFC 9113 section 6.8's two steps, as Cowboy and
+// Envoy do: GOAWAY (NO_ERROR) with 2^31-1 and a PING, then, once the client
+// answered the PING, GOAWAY with the last stream the server processed. A
+// stream the client opened in that round trip, before it read the first
+// GOAWAY, is served instead of refused, and the final GOAWAY names it. The
 // open request completes, then the server closes the connection.
 @(test)
-h2_server_shutdown_sends_one_goaway :: proc(t: ^testing.T) {
+h2_server_shutdown_sends_two_goaways :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	r: async.Runtime
 	h2e_runtime(&r)
@@ -1303,8 +1576,9 @@ h2_server_shutdown_sends_one_goaway :: proc(t: ^testing.T) {
 		return
 	}
 	async.h2_server_shutdown(server, async.deadline_after(&r, 10 * time.Second))
-	// The GOAWAY leaves while the client reads nothing; then the client opens
-	// a stream and writes its HEADERS before it reads the GOAWAY.
+	// The first GOAWAY and its PING leave while the client reads nothing;
+	// then the client opens a stream and writes its HEADERS before it reads
+	// them, as a request in flight would.
 	time.sleep(300 * time.Millisecond)
 	late := h2e_client_open(&cl, "GET", "/hello", true)
 	testing.expect(t, late != nil, "opened a stream after the server's GOAWAY")
@@ -1321,14 +1595,15 @@ h2_server_shutdown_sends_one_goaway :: proc(t: ^testing.T) {
 		}
 	}
 	answered :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
-		return cl.goaway && (st == nil || st.not_processed || st.status != 0 || h2e_ended(cl, st))
+		return cl.goaways >= 2 && (st == nil || st.not_processed || h2e_ended(cl, st))
 	}
-	testing.expect(t, h2e_client_until(&cl, late, answered), "GOAWAY arrived")
+	testing.expect(t, h2e_client_until(&cl, late, answered), "both GOAWAY frames arrived")
 	if late != nil {
-		testing.expect(t, late.not_processed, "the stream opened after the GOAWAY is not processed")
-		testing.expect_value(t, late.status, 0)
+		testing.expect(t, !late.not_processed, "the stream opened in the round trip was served")
+		testing.expect_value(t, late.status, 200)
+		testing.expect_value(t, cl.goaway_last, late.handle.stream_id)
 	}
-	testing.expect_value(t, cl.goaway_last, drain.handle.stream_id)
+	testing.expect_value(t, cl.goaway_first, u32(0x7fffffff))
 	testing.expect_value(t, cl.goaway_code, http2.Error_Code.No_Error)
 
 	testing.expect(t, h2e_client_send(&cl, drain, "drained", true), "body sent after GOAWAY")
@@ -1341,8 +1616,8 @@ h2_server_shutdown_sends_one_goaway :: proc(t: ^testing.T) {
 		return cl.eof
 	}
 	testing.expect(t, h2e_client_until(&cl, drain, closed), "the server closed the connection")
-	testing.expect_value(t, cl.goaways, 1)
-	testing.expect_value(t, intrinsics.atomic_load(&app.handled), 1)
+	testing.expect_value(t, cl.goaways, 2)
+	testing.expect_value(t, intrinsics.atomic_load(&app.handled), 2)
 
 	h2e_client_destroy(&cl)
 	h2e_app_stop(t, &app)
@@ -1484,6 +1759,93 @@ h2_server_answers_a_peer_goaway_with_one_goaway :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
+// Sends the preface and SETTINGS, waits for the server's SETTINGS, then sends
+// first and 64 KiB of PINGs behind it (more than the server's 16 KiB ingress
+// takes in one read, so most stays in its socket), and reads until the
+// server's end: the last GOAWAY's code (max(u32) without one) and how the
+// read ended (nil: at the end, with no reset).
+h2e_raw_unread_case :: proc(t: ^testing.T, first: []u8) -> (goaway_code: u32, read_error: net.Network_Error) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+
+	p := new(H2E_Raw, runtime.heap_allocator())
+	defer free(p, runtime.heap_allocator())
+	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	assert(dialed == nil)
+	p.socket = socket
+	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
+	hello := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+	sent, send_error := net.send_tcp(socket, transmute([]u8)hello)
+	testing.expect(t, send_error == .None && sent == len(hello), "preface and SETTINGS sent")
+	settings, got := h2e_raw_frame(p)
+	testing.expect(t, got && settings.kind == 4, "the server's SETTINGS arrived")
+
+	input := make([dynamic]u8, context.temp_allocator)
+	append(&input, ..first)
+	for len(input) < 64 << 10 {
+		append(&input, ..[]u8{0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8})
+	}
+	sent, send_error = net.send_tcp(socket, input[:])
+	testing.expectf(t, send_error == .None && sent == len(input), "the input sent: %d, %v", sent, send_error)
+	// The server ends the connection before the client reads.
+	time.sleep(200 * time.Millisecond)
+
+	goaway_code = max(u32)
+	for {
+		// A whole frame buffered: h2e_raw_frame takes it without a read.
+		if p.have >= 9 && p.have >= 9 + (int(p.input[0]) << 16 | int(p.input[1]) << 8 | int(p.input[2])) {
+			frame, _ := h2e_raw_frame(p)
+			if frame.kind == 7 && len(frame.payload) >= 8 {
+				goaway_code = h2e_raw_u32(frame.payload[4:8])
+			}
+			continue
+		}
+		n, error := net.recv_tcp(socket, p.input[p.have:])
+		if error != nil {
+			read_error = error
+			break
+		}
+		if n <= 0 {
+			break
+		}
+		p.have += n
+	}
+	net.close(socket)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	return
+}
+
+// A connection error with the peer's input still unread: the server sends its
+// GOAWAY (PROTOCOL_ERROR, for a PING on a stream) and then closes with the
+// lingering close, reading out what the client sent after the offending
+// frame. Before, a failed connection aborted its socket over that unread
+// input, the kernel answered with a TCP reset, and the client lost the GOAWAY
+// from its receive queue (h2spec 4.3/2, 5.4.1/1, 6.2/1 and others, by turns).
+@(test)
+h2_server_connection_error_goaway_survives_unread_input :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	code, error := h2e_raw_unread_case(t, {0, 0, 8, 6, 0, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8})
+	testing.expectf(t, error == nil, "the server reset the connection: %v", error)
+	testing.expect_value(t, code, u32(http2.Error_Code.Protocol_Error))
+}
+
+// The peer's GOAWAY with an error code (here one RFC 9113 does not define,
+// which section 7 says must not trigger special behaviour) ends the
+// connection, but the frames the peer sent behind it are read out, not
+// answered with a TCP reset (h2spec 7/1 expects the end or a PING ack).
+@(test)
+h2_server_peer_goaway_error_closes_without_reset :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	_, error := h2e_raw_unread_case(t, {0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff})
+	testing.expectf(t, error == nil, "the server reset the connection: %v", error)
+}
+
 // A client that sends the preface and SETTINGS and then nothing costs the
 // server a handful of resumes, not one per millisecond.
 @(test)
@@ -1569,6 +1931,435 @@ h2_server_tunnels_both_ways :: proc(t: ^testing.T) {
 		testing.expectf(t, seen.echoed == 5, "%s: echoed %d bytes", name, seen.echoed)
 		testing.expectf(t, seen.finished, "%s: finished", name)
 	}
+}
+
+// An accepted tunnel is no request awaiting its answer: response_timeout and
+// body_timeout of 200 ms do not reset one that stays open and silent for a
+// second, and it still echoes afterwards.
+@(test)
+h2_server_tunnel_outlives_the_request_timeouts :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(
+		&app,
+		&r,
+		{enable_connect_protocol = true, response_timeout = 200 * time.Millisecond, body_timeout = 200 * time.Millisecond},
+	)
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		send, _, _ := http2.connection_connect_protocol(&cl.c)
+		if send {
+			break
+		}
+		h2e_client_pump(&cl)
+	}
+	st := h2e_client_open(&cl, "CONNECT", "/step", false, "websocket")
+	if testing.expect(t, st != nil, "/step opened") {
+		testing.expect(t, h2e_client_until(&cl, st, h2e_headed), "/step answered")
+		testing.expect_value(t, st.status, 200)
+		start = time.tick_now()
+		for time.tick_since(start) < time.Second && !st.reset && !st.ended {
+			h2e_client_pump(&cl)
+		}
+		testing.expect(t, !st.reset && !st.ended, "the silent tunnel was ended by a request timeout")
+		testing.expect(t, h2e_client_send(&cl, st, "hello", false), "sent hello")
+		echoed :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+			return len(st.data) >= len("echo:hello") || h2e_ended(cl, st)
+		}
+		testing.expect(t, h2e_client_until(&cl, st, echoed), "/step echoed")
+		testing.expect_value(t, string(st.data[:]), "echo:hello")
+		testing.expect(t, h2e_client_send(&cl, st, "", true), "sent END_STREAM")
+		testing.expect(t, h2e_client_until(&cl, st, h2e_ended), "/step ended")
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// An extended CONNECT whose :protocol is well formed but not websocket
+// (RFC 9298's connect-udp) is the handler's to judge, as in Go's net/http: it
+// reaches the handler with that protocol, and the handler, which does not
+// support it, answers 501 (RFC 9110 section 15.6.2). The request never
+// ended, so once the complete answer has left the server resets the stream
+// with NO_ERROR (RFC 9113 section 8.1): a reset after the answer, with that
+// code, is the answer's end, not a refusal. The connection goes on.
+@(test)
+h2_server_extended_connect_other_protocol_reaches_the_handler :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {enable_connect_protocol = true})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	start := time.tick_now()
+	for time.tick_since(start) < 10 * time.Second {
+		send, _, _ := http2.connection_connect_protocol(&cl.c)
+		if send {
+			break
+		}
+		h2e_client_pump(&cl)
+	}
+	st := h2e_client_open(&cl, "CONNECT", "/udp", false, "connect-udp")
+	if testing.expect(t, st != nil, "/udp opened") {
+		testing.expect(t, h2e_client_until(&cl, st, h2e_headed), "/udp answered")
+		testing.expect_value(t, st.status, 501)
+		testing.expect(t, h2e_client_until(&cl, st, h2e_ended), "the answer ended")
+		testing.expect(t, st.ended, "answered to its end, not cut short by a reset")
+		// The NO_ERROR reset follows the complete answer, in the same read
+		// or a later one.
+		reset :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+			return st.reset
+		}
+		testing.expect(t, h2e_client_until(&cl, st, reset), "the unfinished request was reset after the answer")
+		testing.expect_value(t, st.reset_code, http2.Error_Code.No_Error)
+	}
+	after := h2e_client_open(&cl, "GET", "/hello", true)
+	if testing.expect(t, after != nil, "/hello opened") {
+		testing.expect(t, h2e_client_until(&cl, after, h2e_ended), "/hello answered")
+		testing.expect_value(t, after.status, 200)
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	testing.expect_value(t, string(app.udp_protocol[:app.udp_protocol_n]), "connect-udp")
+	testing.expect_value(t, string(app.udp_method[:app.udp_method_n]), "CONNECT")
+}
+
+// A request that names its authority with Host instead of :authority, as a
+// translated request may (RFC 9113 section 8.3.1), reaches the handler with
+// that authority, as the same request over HTTP/1.1 does; its :path arrives
+// as sent, never normalised.
+@(test)
+h2_server_takes_the_authority_from_host :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	fields := []hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "http", false},
+		{":path", "//authority/../x", false},
+		{"host", "virtual.example:8080", false},
+	}
+	st: ^H2E_Client_Stream
+	for _ in 0 ..< 1000 {
+		handle, error := http2.connection_open(&cl.c, fields, true)
+		if error == http2.HTTP2_Error.Limit_Exceeded {
+			h2e_client_pump(&cl)
+			continue
+		}
+		if testing.expectf(t, error == nil, "connection_open: %v", error) {
+			st = &cl.streams[cl.count]
+			cl.count += 1
+			st^ = {handle = handle}
+		}
+		break
+	}
+	if testing.expect(t, st != nil, "the request opened") {
+		testing.expect(t, h2e_client_until(&cl, st, h2e_ended), "the request was answered")
+		testing.expect_value(t, st.status, 204)
+		testing.expect(t, !st.reset, "answered, not reset")
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	testing.expect_value(t, string(app.authority[:app.authority_n]), "virtual.example:8080")
+	testing.expect_value(t, string(app.authority_path[:app.authority_path_n]), "//authority/../x")
+}
+
+// A request head past the server's header list limits (here 16 fields) is
+// decoded and dropped, the compression context kept (RFC 9113 section
+// 10.5.1): the server answers 431 (Request Header Fields Too Large) with
+// END_STREAM instead of resetting the stream, as Go does, the handler never
+// sees it, and the connection serves the next request, whose fields may
+// name what the dropped head put in the dynamic table.
+@(test)
+h2_server_answers_431_to_an_oversized_request_head :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	limits := async.H2_SERVER_DEFAULT_LIMITS
+	limits.header_fields = 16
+	h2e_app_start(&app, &r, {limits = limits})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	fields := make([dynamic]hpack.Field, context.temp_allocator)
+	append(&fields, hpack.Field{":method", "GET", false}, hpack.Field{":scheme", "http", false})
+	append(&fields, hpack.Field{":path", "/hello", false}, hpack.Field{":authority", "localhost", false})
+	for i in 0 ..< 20 {
+		append(&fields, hpack.Field{fmt.tprintf("x-field-%d", i), "v", false})
+	}
+	st: ^H2E_Client_Stream
+	for _ in 0 ..< 1000 {
+		handle, error := http2.connection_open(&cl.c, fields[:], true)
+		if error == http2.HTTP2_Error.Limit_Exceeded {
+			h2e_client_pump(&cl)
+			continue
+		}
+		if testing.expectf(t, error == nil, "connection_open: %v", error) {
+			st = &cl.streams[cl.count]
+			cl.count += 1
+			st^ = {handle = handle}
+		}
+		break
+	}
+	if testing.expect(t, st != nil, "the request opened") {
+		testing.expect(t, h2e_client_until(&cl, st, h2e_ended), "the request was answered")
+		testing.expect_value(t, st.status, 431)
+		testing.expect(t, !st.reset, "answered, not reset")
+	}
+	after := h2e_client_open(&cl, "GET", "/hello", true)
+	if testing.expect(t, after != nil, "/hello opened") {
+		testing.expect(t, h2e_client_until(&cl, after, h2e_ended), "/hello answered")
+		testing.expect_value(t, after.status, 200)
+	}
+	testing.expect(t, !cl.goaway, "the connection was closed")
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	testing.expect_value(t, app.handled, 1)
+}
+
+// Response trailers over HTTP/2: valid ones follow the body in a HEADERS
+// frame that ends the stream; an empty list sends none, and the body's last
+// DATA ends the stream (no empty HEADERS); a trailer value with a CR never
+// leaves (RFC 9113 section 8.2.1): the stream is reset with INTERNAL_ERROR
+// and the connection goes on serving.
+@(test)
+h2_server_response_trailers :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	ok := h2e_client_open(&cl, "GET", "/trailers-ok", true)
+	if testing.expect(t, ok != nil, "/trailers-ok opened") {
+		testing.expect(t, h2e_client_until(&cl, ok, h2e_ended), "/trailers-ok ended")
+		testing.expect(t, ok.status == 200 && !ok.reset && string(ok.data[:]) == "hello", "/trailers-ok answered")
+		testing.expect_value(t, ok.trailers, 1)
+		testing.expect(t, !ok.data_end, "the body ended the stream before its trailers")
+	}
+	empty := h2e_client_open(&cl, "GET", "/trailers-empty", true)
+	if testing.expect(t, empty != nil, "/trailers-empty opened") {
+		testing.expect(t, h2e_client_until(&cl, empty, h2e_ended), "/trailers-empty ended")
+		testing.expect(t, empty.status == 200 && !empty.reset && string(empty.data[:]) == "hello", "/trailers-empty answered")
+		testing.expect_value(t, empty.trailers, 0)
+		testing.expect(t, empty.data_end, "an empty trailer list did not end the stream on DATA")
+	}
+	bad := h2e_client_open(&cl, "GET", "/trailers-bad", true)
+	if testing.expect(t, bad != nil, "/trailers-bad opened") {
+		testing.expect(t, h2e_client_until(&cl, bad, h2e_ended), "/trailers-bad ended")
+		testing.expect_value(t, bad.trailers, 0)
+		testing.expect(t, bad.reset && bad.reset_code == .Internal_Error, "an invalid trailer section was not reset")
+	}
+	// RFC 9110 section 6.5.1: set-cookie may not be a trailer. The handler
+	// hears .Reserved_Header, nothing of the list is kept, and the response
+	// ends with its body.
+	cookie := h2e_client_open(&cl, "GET", "/trailers-cookie", true)
+	if testing.expect(t, cookie != nil, "/trailers-cookie opened") {
+		testing.expect(t, h2e_client_until(&cl, cookie, h2e_ended), "/trailers-cookie ended")
+		testing.expect(t, cookie.status == 200 && !cookie.reset && string(cookie.data[:]) == "hello", "/trailers-cookie answered")
+		testing.expect_value(t, cookie.trailers, 0)
+		testing.expect(t, cookie.data_end, "the body ended the stream")
+	}
+	testing.expect_value(t, app.trailers_error, async.Error(async.HTTP_Error.Reserved_Header))
+	after := h2e_client_open(&cl, "GET", "/hello", true)
+	if testing.expect(t, after != nil, "/hello opened") {
+		testing.expect(t, h2e_client_until(&cl, after, h2e_ended), "/hello answered")
+		testing.expect_value(t, after.status, 200)
+	}
+	testing.expect(t, !cl.goaway, "the connection was closed")
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// A request's trailers (RFC 9113 section 8.1: a HEADERS frame with
+// END_STREAM after the DATA) reach the handler once the body ended, as
+// request.trailers.
+@(test)
+h2_server_hands_request_trailers_to_the_handler :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	st := h2e_client_open(&cl, "POST", "/trailers-in", false)
+	if testing.expect(t, st != nil, "/trailers-in opened") {
+		testing.expect(t, h2e_client_send(&cl, st, "body", false), "the body went out")
+		trailers := []hpack.Field{{"grpc-status", "0", false}, {"x-checksum", "abc", false}}
+		sent := false
+		for _ in 0 ..< 1000 {
+			error := http2.connection_send_trailers(&cl.c, st.handle, trailers)
+			if error == http2.HTTP2_Error.Limit_Exceeded {
+				h2e_client_pump(&cl)
+				continue
+			}
+			sent = error == nil
+			break
+		}
+		testing.expect(t, sent, "the trailers went out")
+		testing.expect(t, h2e_client_until(&cl, st, h2e_ended), "/trailers-in answered")
+		testing.expect_value(t, st.status, 204)
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	testing.expect_value(t, app.trailers_body, 4)
+	testing.expect_value(t, app.trailers_in_n, 2)
+	testing.expect_value(t, app.trailers_in[0], http.Header{"grpc-status", "0"})
+	testing.expect_value(t, app.trailers_in[1], http.Header{"x-checksum", "abc"})
+}
+
+// The peer's end while a handler waits on its request: a TCP close ends
+// every open request closed and reset, a read then fails, and the
+// connection retires; DATA past the declared content-length is a stream
+// error for that request alone (RFC 9113 sections 8.1.1 and 5.4.2): its
+// handler sees closed and reset, and the connection serves the next request.
+@(test)
+h2_server_peer_loss_mid_request_reaches_the_handler :: proc(t: ^testing.T) {
+	for close_socket in ([2]bool{true, false}) {
+		r: async.Runtime
+		h2e_runtime(&r)
+		app: H2E_App
+		h2e_app_start(&app, &r, {})
+		cl: H2E_Client
+		h2e_client_init(&cl, app.port)
+
+		st := h2e_client_open(&cl, "POST", "/hold", false, content_length = "3")
+		start := time.tick_now()
+		for !intrinsics.atomic_load(&app.hold_open) && time.tick_since(start) < 10 * time.Second {
+			h2e_client_pump(&cl)
+		}
+		testing.expect(t, st != nil && intrinsics.atomic_load(&app.hold_open), "the request reached its handler")
+		if close_socket {
+			net.close(cl.socket)
+			cl.socket = {}
+		} else if st != nil {
+			// The engine refuses to send past content-length, so the frame
+			// goes out raw: DATA of 5 octets on the stream.
+			id := st.handle.stream_id
+			frame := [14]u8{0, 0, 5, 0, 0, u8(id >> 24), u8(id >> 16), u8(id >> 8), u8(id), '1', '2', '3', '4', '5'}
+			_, sent := net.send_tcp(cl.socket, frame[:])
+			testing.expect_value(t, sent, nil)
+			testing.expect(t, h2e_client_until(&cl, st, h2e_ended), "the request was reset")
+			testing.expect(t, st.reset && st.reset_code == .Protocol_Error, "the request was not reset with PROTOCOL_ERROR")
+			after := h2e_client_open(&cl, "GET", "/hello", true)
+			if testing.expect(t, after != nil, "/hello opened") {
+				testing.expect(t, h2e_client_until(&cl, after, h2e_ended), "/hello answered")
+				testing.expect_value(t, after.status, 200)
+			}
+		}
+		start = time.tick_now()
+		for !intrinsics.atomic_load(&app.hold_reset) && time.tick_since(start) < 10 * time.Second {
+			if !close_socket {
+				h2e_client_pump(&cl)
+			} else {
+				time.sleep(time.Millisecond)
+			}
+		}
+		testing.expectf(t, intrinsics.atomic_load(&app.hold_reset), "close %v: the handler saw closed and reset", close_socket)
+		if close_socket {
+			// The connection retires on its own, before the test stops it.
+			testing.expect(t, sync.sema_wait_with_timeout(&app.retired, 10 * time.Second), "the connection retired")
+			sync.post(&app.retired)
+		}
+
+		if !close_socket {
+			h2e_client_destroy(&cl)
+		} else {
+			assert(http2.connection_destroy(&cl.c) == nil)
+			for &s in cl.streams[:cl.count] {
+				delete(s.data)
+			}
+		}
+		h2e_app_stop(t, &app)
+		end_runtime(t, &r)
+		testing.expectf(t, app.hold_read != nil && app.hold_read != .Pending, "close %v: a read after the end said %v", close_socket, app.hold_read)
+	}
+}
+
+// A handler that declared 10 octets and finishes after 4 never ends the
+// stream as if the response were whole (RFC 9113 section 8.1.1): the client
+// gets at most the 4 octets and a reset, no END_STREAM, and the connection
+// serves the next request.
+@(test)
+h2_server_resets_a_response_short_of_its_length :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	short := h2e_client_open(&cl, "GET", "/short", true)
+	if testing.expect(t, short != nil, "/short opened") {
+		testing.expect(t, h2e_client_until(&cl, short, h2e_ended), "/short ended")
+		testing.expect(t, short.reset && !short.data_end, "the short response ended as if it were whole")
+		testing.expectf(t, len(short.data) <= 4, "%d octets", len(short.data))
+	}
+	after := h2e_client_open(&cl, "GET", "/hello", true)
+	if testing.expect(t, after != nil, "/hello opened") {
+		testing.expect(t, h2e_client_until(&cl, after, h2e_ended), "/hello answered")
+		testing.expect_value(t, after.status, 200)
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// Trailers queued behind a body that flow control holds back (RFC 9113
+// section 6.9.1: only DATA is flow controlled): against a client whose
+// stream window is 16 KiB, a 100000-octet response and its trailers arrive
+// in order, the whole body and then the trailers' HEADERS with END_STREAM,
+// with no stall and no reset.
+@(test)
+h2_server_sends_trailers_after_a_body_held_by_the_window :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port, window = 16384)
+
+	st := h2e_client_open(&cl, "GET", "/trailers-big", true)
+	if testing.expect(t, st != nil, "/trailers-big opened") {
+		testing.expect(t, h2e_client_until(&cl, st, h2e_ended, 20 * time.Second), "/trailers-big ended")
+		testing.expect(t, st.status == 200 && !st.reset, "/trailers-big answered")
+		testing.expect_value(t, len(st.data), H2E_UPLOAD)
+		testing.expect_value(t, st.trailers, 1)
+		testing.expect(t, !st.data_end, "a DATA frame ended the stream before the trailers")
+	}
+	testing.expect_value(t, app.trailers_error, nil)
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
 }
 
 // h2_tunnel_wake_at on a server tunnel whose step does nothing else: a
@@ -1798,10 +2589,13 @@ h2_server_settings_timeout_ends_the_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.failures[0], async.H2_Error_Code.Settings_Timeout)
 }
 
-// A request whose body stalls past body_timeout is reset; another request on
-// the same connection is answered.
+// A request whose body stalls past body_timeout before anything was
+// answered gets 408 (RFC 9110 section 15.5.9, as Envoy and Cowboy answer)
+// with END_STREAM, then RST_STREAM(NO_ERROR) since its body is still open
+// (RFC 9113 section 8.1); another request on the same connection is
+// answered.
 @(test)
-h2_server_body_timeout_resets_one_stream :: proc(t: ^testing.T) {
+h2_server_body_timeout_answers_408 :: proc(t: ^testing.T) {
 	r: async.Runtime
 	h2e_runtime(&r)
 	app: H2E_App
@@ -1817,10 +2611,15 @@ h2_server_body_timeout_resets_one_stream :: proc(t: ^testing.T) {
 			return st.reset || st.ended
 		}
 		testing.expect(t, h2e_client_until(&cl, stalled, reset), "the stalled stream ended")
-		testing.expect(t, stalled.reset, "it was reset")
-		testing.expect_value(t, stalled.reset_code, http2.Error_Code.Cancel)
+		testing.expect_value(t, stalled.status, 408)
+		testing.expect(t, stalled.ended, "the 408 ended the response")
 		elapsed := time.tick_since(start)
-		testing.expectf(t, elapsed >= 250 * time.Millisecond, "reset after %v", elapsed)
+		testing.expectf(t, elapsed >= 250 * time.Millisecond, "answered after %v", elapsed)
+		reset_after :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+			return st.reset
+		}
+		testing.expect(t, h2e_client_until(&cl, stalled, reset_after), "the open request was reset after the answer")
+		testing.expect_value(t, stalled.reset_code, http2.Error_Code.No_Error)
 	}
 	hello := h2e_client_open(&cl, "GET", "/hello", true)
 	testing.expect(t, hello != nil && h2e_client_until(&cl, hello, h2e_ended), "a later request completes")
@@ -2121,4 +2920,159 @@ h2_server_cancel_over_tls_waits_instead_of_spinning :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, app.hold_reset, "the handler saw closed and reset")
 	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")
+}
+
+h2e_interim :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
+	return st.interims > 0 || st.status != 0 || st.reset
+}
+
+// expect: 100-continue (RFC 9110 section 10.1.1): a request whose handler
+// reads its body gets a 100 (Continue) head before the client sent any of it,
+// then its answer; one whose handler answers without reading gets the final
+// head alone, and so does one that ended with its head.
+@(test)
+h2_server_sends_100_continue_at_the_first_body_read :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+	expect := []hpack.Field{{"expect", "100-continue", false}}
+
+	echo := h2e_client_open(&cl, "POST", "/echo", false, extra = expect)
+	if testing.expect(t, echo != nil, "opened the POST") {
+		testing.expect(t, h2e_client_until(&cl, echo, h2e_interim, 10 * time.Second), "a head came")
+		testing.expect_value(t, echo.interims, 1)
+		testing.expect_value(t, echo.interim, 100)
+		testing.expect_value(t, echo.status, 0)
+		testing.expect(t, h2e_client_send(&cl, echo, "body", true), "sent the body")
+		testing.expect(t, h2e_client_until(&cl, echo, h2e_ended, 10 * time.Second), "answered")
+		testing.expect_value(t, echo.status, 200)
+		testing.expect_value(t, string(echo.data[:]), "body")
+		testing.expect_value(t, echo.interims, 1)
+	}
+
+	hello := h2e_client_open(&cl, "POST", "/hello", false, extra = expect)
+	if testing.expect(t, hello != nil, "opened the unread POST") {
+		testing.expect(t, h2e_client_until(&cl, hello, h2e_headed, 10 * time.Second), "answered")
+		testing.expect_value(t, hello.status, 200)
+		testing.expect_value(t, hello.interims, 0)
+	}
+
+	empty := h2e_client_open(&cl, "POST", "/echo", true, extra = expect)
+	if testing.expect(t, empty != nil, "opened the POST without a body") {
+		testing.expect(t, h2e_client_until(&cl, empty, h2e_ended, 10 * time.Second), "answered")
+		testing.expect_value(t, empty.status, 200)
+		testing.expect_value(t, len(empty.data), 0)
+		testing.expect_value(t, empty.interims, 0)
+	}
+	testing.expect(t, !cl.eof && !cl.goaway, "the connection stayed open")
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// The 100 (Continue) is no response: body_timeout stays armed after it
+// (RFC 9110 section 15.2, an interim response), so a client that asked for
+// it and then never sends its body is answered 408 once body_timeout passes
+// (then reset with NO_ERROR, its body still open), and the connection serves
+// the next request.
+@(test)
+h2_server_body_timeout_holds_after_a_100_continue :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {body_timeout = 300 * time.Millisecond})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+	expect := []hpack.Field{{"expect", "100-continue", false}}
+
+	start := time.tick_now()
+	stalled := h2e_client_open(&cl, "POST", "/echo", false, extra = expect)
+	if testing.expect(t, stalled != nil, "opened the POST") {
+		testing.expect(t, h2e_client_until(&cl, stalled, h2e_interim, 10 * time.Second), "a head came")
+		testing.expect_value(t, stalled.interim, 100)
+		testing.expect(t, h2e_client_until(&cl, stalled, h2e_ended, 10 * time.Second), "the stalled stream ended")
+		testing.expect_value(t, stalled.status, 408)
+		elapsed := time.tick_since(start)
+		testing.expectf(t, elapsed >= 250 * time.Millisecond && elapsed < 5 * time.Second, "answered after %v", elapsed)
+	}
+	hello := h2e_client_open(&cl, "GET", "/hello", true)
+	testing.expect(t, hello != nil && h2e_client_until(&cl, hello, h2e_ended), "a later request completes")
+	if hello != nil {
+		testing.expect_value(t, hello.status, 200)
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// A handler that answers 1 MiB before reading a POST whose body is still
+// arriving (RFC 9113 section 8.1): the RST_STREAM(NO_ERROR) that stops the
+// upload waits until the whole response left, so the client gets every
+// octet and the END_STREAM, never a reset that cuts the response.
+@(test)
+h2_server_defers_its_no_error_reset_behind_a_large_early_response :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	st := h2e_client_open(&cl, "POST", "/big", false, content_length = "100000")
+	if testing.expect(t, st != nil, "opened the POST") {
+		testing.expect(t, h2e_client_send(&cl, st, "the first part of the body", false), "sent part of the body")
+		testing.expect(t, h2e_client_until(&cl, st, h2e_ended, 20 * time.Second), "the response ended")
+		testing.expect_value(t, st.status, 200)
+		testing.expectf(t, len(st.data) == H2E_BIG && st.data_end, "%d of %d octets, END_STREAM %v", len(st.data), H2E_BIG, st.data_end)
+		// The reset may follow the end: give it the time to arrive.
+		start := time.tick_now()
+		for !st.reset && time.tick_since(start) < 2 * time.Second {
+			h2e_client_pump(&cl)
+		}
+		testing.expect(t, st.reset && st.reset_code == .No_Error, "the upload was not stopped with NO_ERROR")
+	}
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// H2_Server_Config.no_continue: a request with expect: 100-continue whose
+// handler reads its body gets no 100 (Continue) head, only its answer once
+// the client sent the body on its own.
+@(test)
+h2_server_no_continue_sends_no_interim :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {no_continue = true})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+	expect := []hpack.Field{{"expect", "100-continue", false}}
+
+	echo := h2e_client_open(&cl, "POST", "/echo", false, extra = expect)
+	if testing.expect(t, echo != nil, "opened the POST") {
+		// The handler reads at once; a 100 would come well within this.
+		testing.expect(t, !h2e_client_until(&cl, echo, h2e_interim, 500 * time.Millisecond), "no head came")
+		testing.expect_value(t, echo.interims, 0)
+		testing.expect(t, h2e_client_send(&cl, echo, "body", true), "sent the body")
+		testing.expect(t, h2e_client_until(&cl, echo, h2e_ended, 10 * time.Second), "answered")
+		testing.expect_value(t, echo.status, 200)
+		testing.expect_value(t, string(echo.data[:]), "body")
+		testing.expect_value(t, echo.interims, 0)
+	}
+	testing.expect(t, !cl.eof && !cl.goaway, "the connection stayed open")
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
 }

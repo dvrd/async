@@ -357,10 +357,17 @@ INTEROP_TCP_CASES := [?]Interop_TCP_Case{
 	{"go-pss-ec-retry", "pss-ec-chain.pem", "p256.pem", "", "retry", 1},
 	{"go-pss-rsa-fragment", "pss-rsa-chain.pem", "rsa2048.pem", "", "fragment", 1},
 	{"go-pss-ec-key-update", "pss-ec-chain.pem", "p256.pem", "", "key-update", 1},
-	{"go-pss-unsupported-salt20", "pss-salt20-chain.pem", "rsa2048.pem", "", "unsupported-certificate", 1},
-	{"go-pss-unsupported-sha384", "pss-sha384-chain.pem", "rsa2048.pem", "", "unsupported-certificate", 1},
-	{"go-pss-unsupported-mgf384", "pss-mgf384-chain.pem", "rsa2048.pem", "", "unsupported-certificate", 1},
-	{"go-pss-unsupported-wrong-issuer", "pss-wrong-issuer-chain.pem", "rsa2048.pem", "", "unsupported-certificate", 1},
+	// The server sends a chain whatever signature_algorithms_cert names and
+	// the client's verification decides (RFC 8446 section 4.4.2.2, as Go's
+	// crypto/tls; commit 4a51291 "fix(tls): serve the certificate chain
+	// whatever signature_algorithms_cert names"). Go's x509 verifies
+	// PSS-SHA384, and refuses a salt other than the hash length, an MGF1
+	// digest other than the outer one, and a leaf its configured anchor (the
+	// file's last certificate) did not sign: those fail in verification.
+	{"go-pss-salt20", "pss-salt20-chain.pem", "rsa2048.pem", "", "bad-chain", 1},
+	{"go-pss-sha384", "pss-sha384-chain.pem", "rsa2048.pem", "", "normal", 1},
+	{"go-pss-mgf384", "pss-mgf384-chain.pem", "rsa2048.pem", "", "bad-chain", 1},
+	{"go-pss-wrong-issuer", "pss-wrong-issuer-chain.pem", "rsa2048.pem", "", "bad-chain", 1},
 	{"go-pss-tampered", "pss-tampered-chain.pem", "rsa2048.pem", "", "bad-chain", 1},
 	{"openssl-x25519", "rsa2048-valid.pem", "rsa2048.pem", "X25519", "normal", 1},
 	{"openssl-rsa4096", "rsa4096-valid.pem", "rsa4096.pem", "X25519", "normal", 1},
@@ -388,11 +395,18 @@ INTEROP_TCP_CASES := [?]Interop_TCP_Case{
 	{"openssl-pss-rsa-p256", "pss-rsa-chain.pem", "rsa2048.pem", "P-256", "normal", 1},
 	{"openssl-pss-ec-retry", "pss-ec-chain.pem", "p256.pem", "P-256:X25519", "normal", 1},
 	{"openssl-pss-ec-key-update", "pss-ec-chain.pem", "p256.pem", "X25519", "key-update-peer", 1},
-	{"openssl-pss-unsupported-salt20", "pss-salt20-chain.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
-	{"openssl-pss-unsupported-sha384", "pss-sha384-chain.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
-	{"openssl-pss-unsupported-mgf384", "pss-mgf384-chain.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
-	{"openssl-pss-unsupported-wrong-issuer", "pss-wrong-issuer-chain.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
-	{"openssl-pss-ec-no-offer", "pss-ec-chain.pem", "p256.pem", "X25519", "peer-reject", 1},
+	// The same chains reach OpenSSL (commit 4a51291), which verifies PSS with
+	// a 20-byte salt and with SHA-384, builds the wrong-issuer leaf's path from
+	// its CA file (the PSS root) past the stray certificate, and fails the
+	// MGF384 signature.
+	{"openssl-pss-salt20", "pss-salt20-chain.pem", "rsa2048.pem", "X25519", "normal", 1},
+	{"openssl-pss-sha384", "pss-sha384-chain.pem", "rsa2048.pem", "X25519", "normal", 1},
+	{"openssl-pss-mgf384", "pss-mgf384-chain.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
+	{"openssl-pss-wrong-issuer", "pss-wrong-issuer-chain.pem", "rsa2048.pem", "X25519", "normal", 1},
+	// The client lists ecdsa_secp256r1_sha256 alone, which signs the P-256
+	// leaf's CertificateVerify but not the RSA-PSS chain: the server sends the
+	// chain anyway (commit 4a51291) and OpenSSL verifies it.
+	{"openssl-pss-ec-no-offer", "pss-ec-chain.pem", "p256.pem", "X25519", "normal", 1},
 	{"openssl-pss-tampered", "pss-tampered-chain.pem", "rsa2048.pem", "X25519", "peer-reject", 1},
 }
 

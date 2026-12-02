@@ -340,8 +340,15 @@ peer_delay :: proc(stop: ^bool, ms: int) -> bool {
 
 	return !intrinsics.atomic_load(stop)
 }
+// The longest a DNS peer serves: past the run timeout of a fixture, so that a
+// slow fixture (a sanitizer build) still gets its answer. dns_stop ends it
+// sooner, once the cell is over.
+DNS_SERVE_MAX :: 60 * time.Second
+
 dns_serve :: proc(p: ^DNS_Peer) {
-	for _ in 0 ..< 8 {
+	start := time.tick_now()
+
+	for time.tick_since(start) < DNS_SERVE_MAX {
 		if intrinsics.atomic_load(&p.stop) {
 			return
 		}
@@ -565,7 +572,14 @@ proxy_stop :: proc(p: ^Proxy) {
 	net.close(p.socket)
 	require(p.error == "", p.error)
 }
-outbound_valid :: proc(r: j.Value, expectation: string, p: ^Proxy, d: ^DNS_Peer) -> bool {
+// How long after the original budget a timed-out request may end: a deadline
+// rebased at the TLS step ends later by the time spent before it.
+OUTBOUND_LATE_MAX :: 100 * i64(time.Millisecond)
+
+// The timing oracle of a TLS timeout: the request ends at the original budget,
+// not at one restarted for the TLS step. `deadline` false leaves it out, for
+// the rebased control, which must fail it and nothing else.
+outbound_valid :: proc(r: j.Value, expectation: string, p: ^Proxy, d: ^DNS_Peer, deadline := true) -> bool {
 	if integer(get(r, "memory_final")) != 0 ||
 	   integer(get(r, "fds_before")) != integer(get(r, "fds_after")) ||
 	   integer(get(r, "fds_runtime_before")) != integer(get(r, "fds_runtime_after")) ||
@@ -633,15 +647,20 @@ outbound_valid :: proc(r: j.Value, expectation: string, p: ^Proxy, d: ^DNS_Peer)
 			if text(get(r, "handshake")) != "Timeout" ||
 			   text(get(r, "request")) != "Timeout" ||
 			   integer(get(r, "closes")) != 1 ||
-			   integer(get(r, "hs_calls")) != 1 ||
-			   integer(get(r, "end_at")) < integer(get(r, "budget_at")) {
+			   integer(get(r, "hs_calls")) != 1 {
 				return false
 			}
 
 			start := integer(get(r, "budget_at")) - integer(get(r, "duration_ns"))
 			remaining := integer(get(r, "budget_at")) - integer(get(r, "tls_at"))
+			late := integer(get(r, "end_at")) - integer(get(r, "budget_at"))
 
-			if integer(get(r, "dns_at")) - start < 120000000 || remaining <= 0 || remaining >= 300000000 {
+			if deadline &&
+			   (late < 0 ||
+					   late >= OUTBOUND_LATE_MAX ||
+					   integer(get(r, "dns_at")) - start < 120000000 ||
+					   remaining <= 0 ||
+					   remaining >= 300000000) {
 				return false
 			}
 		case "cancel":
@@ -719,7 +738,10 @@ outbound_main :: proc() {
 		{"wrong-host", "auth", 20, 0, 1000},
 		{"cancel-dns", "cancel", 0, 0, 1000},
 		{"cancel-tls", "cancel", 20, 300, 1000},
-		{"tls-timeout", "control", 150, 300, 400},
+		// The TLS peer outlasts both the original budget and one restarted
+		// after the 250 ms DNS step, so the rebased control times out too,
+		// 250 ms late: only the timing oracle tells it apart.
+		{"tls-timeout", "control", 250, 1500, 400},
 	}
 
 	cells := array()
@@ -782,14 +804,18 @@ outbound_main :: proc() {
 		child_stop(peer)
 
 		if cell.expectation == "control" {
+			// The control restarted its budget at the TLS step: it ran a whole
+			// budget from there, past the original one.
 			require(
 				boolean(get(result, "rebased_control")) &&
-				boolean(get(result, "authenticated")) &&
-				integer(get(result, "writes")) == 1 &&
-				integer(get(result, "auth_at")) > integer(get(result, "budget_at")) &&
-				integer(get(result, "memory_final")) == 0 &&
-				integer(get(result, "fds_before")) == integer(get(result, "fds_after")),
+				integer(get(result, "end_at")) - integer(get(result, "tls_at")) >= integer(get(result, "duration_ns")) * 9 / 10,
 				"rebased positive control",
+			)
+			// It looks like a timeout in every other respect, so the oracle
+			// rejects it on the time alone.
+			require(
+				outbound_valid(result, "tls-timeout", proxy, dns, deadline = false),
+				"rebased control differs from a timeout beyond its timing",
 			)
 			require(!outbound_valid(result, "tls-timeout", proxy, dns), "timeout oracle accepted rebased control")
 			put(&report, "rebased_control_caught", B(true))

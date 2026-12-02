@@ -132,7 +132,9 @@ upgrade_request_fields :: proc(t: ^testing.T) {
 		{key_string, "13", "websocket", "upgrade\r", false},
 		{key_string, "13", "websocket", "upgrade, bad token", false},
 		{key_string, "13", "web\u017focket", "Upgrade", false},
-		{key_string, "8", "websocket", "Upgrade", false},
+		{key_string, "8", "websocket", "Upgrade", true},
+		{key_string, "7", "websocket", "Upgrade", true},
+		{key_string, "12", "websocket", "Upgrade", false},
 		{key_string, "13", "websocket", "keep-alive", false},
 		{key_string, "13", "WS", "Upgrade", false},
 		{string(encoded[:4]), "13", "websocket", "Upgrade", false},
@@ -256,12 +258,22 @@ upgrade_request_validate_names_what_is_wrong :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Key)
 }
 
-// Version 8 is refused with 426 and the fields that name version 13.
+// Versions 8 and 7, the hybi drafts, are accepted as 13 is; any other version
+// is refused with 426 and the fields that name the versions accepted.
 @(test)
-upgrade_request_validate_answers_426_for_version_8 :: proc(t: ^testing.T) {
+upgrade_request_validate_answers_426_for_version_12 :: proc(t: ^testing.T) {
 	headers := upgrade_sample_headers()
-	headers[6].value = "8"
 	offered: [4]string
+	for draft in ([]string{"8", "7"}) {
+		headers[6].value = draft
+		request, accepted := upgrade_request_validate("GET", "HTTP/1.1", headers[:], offered[:])
+		testing.expectf(t, accepted == .None, "version %s: %v", draft, accepted)
+		testing.expect_value(t, request.key, headers[3].value)
+	}
+	for other in ([]string{"12", "9", "6", "0", "13, 8", " 13", ""}) {
+		testing.expectf(t, !upgrade_version_supported(other), "version %q", other)
+	}
+	headers[6].value = "12"
 	_, error := upgrade_request_validate("GET", "HTTP/1.1", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Unsupported_Version)
 	testing.expect_value(t, upgrade_error_status(error), 426)
@@ -269,7 +281,7 @@ upgrade_request_validate_answers_426_for_version_8 :: proc(t: ^testing.T) {
 	count := upgrade_refusal_headers(error, out[:])
 	testing.expect_value(t, count, 2)
 	testing.expect_value(t, out[0], http.Header{"Upgrade", "websocket"})
-	testing.expect_value(t, out[1], http.Header{"Sec-WebSocket-Version", "13"})
+	testing.expect_value(t, out[1], http.Header{"Sec-WebSocket-Version", "13, 8, 7"})
 
 	testing.expect_value(t, upgrade_error_status(.Missing_Key), 400)
 	testing.expect_value(t, upgrade_refusal_headers(.Missing_Key, out[:]), 0)
@@ -284,14 +296,25 @@ extended_connect_validate_checks_the_pseudo_headers :: proc(t: ^testing.T) {
 		{"sec-websocket-protocol", "chat"},
 	}
 	offered: [4]string
+	out_none: [2]http.Header
 	request, error := extended_connect_validate("CONNECT", "websocket", "example.com", "/chat", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.None)
 	testing.expect_value(t, request.key, "")
 	testing.expect_value(t, request.origin, "https://example.com")
 	testing.expect_value(t, len(request.subprotocols), 1)
 
+	// :protocol carries an upgrade token, which compares without case (RFC
+	// 9110 section 7.8, RFC 8441 section 4).
+	_, error = extended_connect_validate("CONNECT", "WEBSOCKET", "example.com", "/chat", headers[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.None)
+	_, error = extended_connect_validate("CONNECT", "WebSocket", "example.com", "/chat", headers[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.None)
 	_, error = extended_connect_validate("CONNECT", "webtransport", "example.com", "/chat", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Protocol)
+	// A protocol this server does not implement is 501, not a bad request
+	// (RFC 9110 section 15.6.2), as Cowboy answers it.
+	testing.expect_value(t, upgrade_error_status(error), 501)
+	testing.expect_value(t, upgrade_refusal_headers(error, out_none[:]), 0)
 	_, error = extended_connect_validate("CONNECT", "", "example.com", "/chat", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Protocol)
 	_, error = extended_connect_validate("GET", "websocket", "example.com", "/chat", headers[:], offered[:])
@@ -304,7 +327,10 @@ extended_connect_validate_checks_the_pseudo_headers :: proc(t: ^testing.T) {
 	keyed := [?]http.Header{{"sec-websocket-version", "13"}, {"sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="}}
 	_, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", keyed[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Unexpected_Field)
-	old := [?]http.Header{{"sec-websocket-version", "8"}}
+	draft := [?]http.Header{{"sec-websocket-version", "8"}}
+	_, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", draft[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.None)
+	old := [?]http.Header{{"sec-websocket-version", "12"}}
 	_, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", old[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Unsupported_Version)
 	_, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", nil, offered[:])
@@ -396,4 +422,25 @@ upgrade_header_builders_round_trip :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, Upgrade_Error.Destination_Undersized)
 	_, error = upgrade_request_headers(key, "not an origin", nil, false, storage[:], fields[:])
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Origin)
+}
+
+// Over HTTP/2 and HTTP/3 (extended CONNECT) any 2xx accepts the websocket
+// (RFC 9110 section 9.3.6: a 2xx switches to tunnel mode; RFC 8441 section 5
+// shows 200); a 101 belongs to HTTP/1.1 and any other status refuses it.
+// Over HTTP/1.1 only 101 accepts.
+@(test)
+upgrade_response_headers_validate_takes_any_2xx_for_extended_connect :: proc(t: ^testing.T) {
+	key: [16]u8
+	for status in ([]int{200, 201, 204, 299}) {
+		_, error := upgrade_response_headers_validate(status, nil, key, nil, true)
+		testing.expectf(t, error == .None, "%d: %v", status, error)
+	}
+	for status in ([]int{101, 199, 300, 301, 404, 500}) {
+		_, error := upgrade_response_headers_validate(status, nil, key, nil, true)
+		testing.expectf(t, error == .Invalid_Status, "%d: %v", status, error)
+	}
+	for status in ([]int{200, 201}) {
+		_, error := upgrade_response_headers_validate(status, nil, key, nil, false)
+		testing.expectf(t, error == .Invalid_Status, "HTTP/1.1 %d: %v", status, error)
+	}
 }

@@ -105,10 +105,21 @@ H2_Client_Config :: struct {
 	// The most 1xx heads one exchange skips before failing. Zero is
 	// H2_DEFAULT_INFORMATIONAL, as surf does.
 	max_informational:       int,
+	// Bounds the silence of a response body once its head arrived: a body
+	// read (h2_exchange_read) that finds nothing starts the timer, and every
+	// DATA octet the stream receives stops it. Only time the exchange waits
+	// on the server counts: while the server has no window left on the
+	// stream or the connection (the application holds unread bytes) the
+	// timer starts over. On expiry the exchange fails with
+	// .Deadline_Exceeded and its stream is reset (CANCEL). Zero is
+	// CLIENT_DEFAULT_BODY_IDLE_TIMEOUT; CLIENT_BODY_IDLE_OFF turns it off;
+	// any other negative value is .Invalid_Config.
+	body_idle_timeout:       time.Duration,
 	// Content codings the client decodes. Not empty: a request without an
-	// accept-encoding field gets one listing them, and a response whose
-	// content-encoding is one of them is decoded by h2_exchange_read
-	// (H2_Response.coding says which).
+	// accept-encoding field gets one listing them, and a response whose one
+	// content-encoding field is one of them is decoded by h2_exchange_read
+	// (H2_Response.coding says which). A request with its own accept-encoding
+	// decodes nothing.
 	decode:            bit_set[Coding],
 	// Allocates the engine, the buffers and the exchanges' heads and trailers.
 	// Zero is context.allocator at h2_client_begin.
@@ -132,8 +143,12 @@ H2_Client :: struct {
 	_drain:        Deadline,
 	// The server's first SETTINGS arrived.
 	_ready:        bool,
-	// The server sent GOAWAY: no new exchange.
+	// The server sent GOAWAY: no new exchange. _goaway_last is the lowest
+	// last stream identifier its GOAWAY frames named.
 	_goaway:       bool,
+	_goaway_last:  u32,
+	// The last GOAWAY's debug data, cut to http2.GOAWAY_DEBUG_BYTES.
+	_goaway_debug: [http2.GOAWAY_DEBUG_BYTES]u8,
 	// h2_client_shutdown was called; the pass has acted on it.
 	_closing:      bool,
 	_close_seen:   bool,
@@ -154,8 +169,9 @@ H2_Failure_Detail :: struct {
 	// The terminal Error, the one the handle's calls return.
 	error:         Error,
 	// The HTTP-level reason: Too_Many_Informational, Invalid_Status,
-	// Body_Oversized, Conflicting_Framing, Content_Decoding_Failed,
-	// Allocation_Failed, or IO_Failed for a reset or a lost connection.
+	// Body_Oversized, Conflicting_Framing, Content_Decoding_Failed, IO_Failed
+	// for a reset or a lost connection, or the mem.Allocator_Error of an
+	// allocation that failed.
 	http:          http.Error,
 	// The body decoder's error when decoding failed.
 	decode:        Coding_Decode_Error,
@@ -163,6 +179,9 @@ H2_Failure_Detail :: struct {
 	engine:        http2.Error,
 	// The HTTP/2 error code of the server's RST_STREAM or GOAWAY.
 	peer_code:     u32,
+	// The first 256 octets of the server's GOAWAY debug data, for logs
+	// (RFC 9113 section 6.8); it points into H2_Client._goaway_debug.
+	peer_debug:    []u8,
 	// The server did not process the request (GOAWAY below its id, or
 	// REFUSED_STREAM): it may be retried on another connection.
 	not_processed: bool,
@@ -222,6 +241,9 @@ H2_Exchange :: struct {
 	// _deadline bounds the exchange only until the final head arrived (the
 	// unified client's default).
 	_deadline_head:   bool,
+	// The body idle timer (H2_Client_Config.body_idle_timeout): armed by a
+	// body read that found nothing, zero again once DATA arrived.
+	_idle:            Deadline,
 	_input:           H2_Input,
 	_response:        H2_Response,
 	_header_storage:  []u8,
@@ -240,13 +262,23 @@ H2_Exchange :: struct {
 	_head:            bool,
 	// The request's END_STREAM is queued.
 	_finished:        bool,
+	// Request body octets still to come before content_length is reached,
+	// -1 when the length is unknown. The DATA that reaches it carries
+	// END_STREAM (_length_ended), so no empty DATA frame follows.
+	_body_left:       i64,
+	_length_ended:    bool,
 	_reset_sent:      bool,
 	// The stream ended on the wire (both sides, a reset, or the connection).
 	_closed:          bool,
 	_on_wire:         bool,
 	_started:         bool,
 	_decoding:        bool,
+	// The request carried its own accept-encoding: nothing is decoded.
+	_decode_off:      bool,
 	_decode_done:     bool,
+	// A coded body octet reached the decoder: a coded body that ends before
+	// its first octet is an empty body, not a truncated one.
+	_coded_seen:      bool,
 }
 
 @(private)
@@ -559,6 +591,18 @@ h2_client_peer_code :: proc(c: ^H2_Client) -> u32 {
 	return c._failure.peer_code
 }
 
+// The debug data of the server's GOAWAY, its first 256 octets, for logs: RFC
+// 9113 section 6.8 gives it no meaning and says it may hold sensitive data.
+// Empty before a GOAWAY or when it carried none. Valid until the next GOAWAY
+// or h2_client_destroy.
+h2_client_peer_debug :: proc(c: ^H2_Client) -> []u8 {
+	if !h2_client_valid(c) || !owner_or_idle(c._driver.task, "h2_client_peer_debug") {
+		return nil
+	}
+
+	return c._failure.peer_debug
+}
+
 // Opens a request stream for request on c and sends its head (http.request_fields;
 // authorization, proxy-authorization, cookie and set-cookie are never indexed).
 // x is the caller's zeroed exchange. request.body and request.trailers must be
@@ -609,20 +653,28 @@ h2_exchange_begin :: proc(
 		return h2_client_closed_error(c)
 	}
 	d := &c._driver
-	count, mapped := h2_client_fields(d.fields, d.names, c._headers, request^, content_length, "", c._accept)
+	// A caller's accept-encoding is sent as given and turns decoding off for
+	// the exchange; a Range request offers no coding.
+	caller_accept, ranged := http.request_coding_fields(request.headers)
+	accept := "" if ranged else c._accept
+	count, mapped := h2_client_fields(d.fields, d.names, c._headers, request^, content_length, "", accept)
 	if mapped != nil {
 		return h2_fields_error(mapped)
 	}
 	end_stream := content_length == 0 || !http.request_body_allowed(request.method)
-
-	return h2_client_open(c, x, d.fields[:count], end_stream, http.method_text(request.method), deadline)
+	opened := h2_client_open(c, x, d.fields[:count], end_stream, http.method_text(request.method), deadline)
+	if opened == nil {
+		x._body_left = content_length if content_length > 0 && !end_stream else -1
+		x._decode_off = caller_accept
+	}
+	return opened
 }
 
 // Sends a prefix of data as one DATA frame, at most the frame payload size
 // (16 KiB by default), and returns its length. One chunk is outstanding at a
 // time: .Pending until the previous one left (the client yields then).
-// .Wrong_Phase after h2_exchange_finish or on a tunnel's exchange (write the
-// tunnel); .EOF once the response ended first; .Handle_Closed once the stream
+// .Wrong_Phase after h2_exchange_finish, past content_length, or on a
+// tunnel's exchange (write the tunnel); .EOF once the response ended first; .Handle_Closed once the stream
 // closed; the exchange's error after it failed.
 h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 	c, error := h2_exchange_client(x)
@@ -658,7 +710,10 @@ h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 		cause, _ := copied.(mem.Allocator_Error)
 		return 0, cause if cause != nil else mem.Allocator_Error.Out_Of_Memory
 	}
-	sent := http2.connection_send_data(&d.engine, x._handle, &chunk, false)
+	// The chunk that reaches content_length ends the stream (RFC 9113
+	// section 8.1), as Go's transport does: no empty DATA frame follows.
+	last := x._body_left >= 0 && i64(amount) == x._body_left
+	sent := http2.connection_send_data(&d.engine, x._handle, &chunk, last)
 	if sent != nil {
 		owned.destroy(&chunk)
 		if sent == http2.HTTP2_Error.Limit_Exceeded {
@@ -666,15 +721,27 @@ h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 		}
 		return 0, h2_engine_error(sent)
 	}
+	if x._body_left >= 0 {
+		x._body_left = max(x._body_left - i64(amount), 0)
+	}
+	if last {
+		x._finished, x._length_ended = true, true
+	}
 
 	return amount, {}
 }
 
 // Ends the request body: trailers as a final HEADERS with END_STREAM (names
-// lowercased, the fields HTTP/2 forbids dropped), or an empty DATA with
+// lowercased, values without the SP and HTAB at either end, the fields HTTP/2
+// forbids dropped), or an empty DATA with
 // END_STREAM. .Pending until the last chunk left: h2_client_resume sends it,
 // so call again on a later resume. A request that already ended is not an
-// error.
+// error. A body of known length ends with the h2_exchange_write that reaches
+// content_length, its last DATA carrying END_STREAM; trailers after it are
+// .Unsupported_Operation, as after an HTTP/1.1 body of known length: send a
+// body with trailers with content_length -1. A field that may not be a
+// trailer (http.trailer_field_forbidden, as on HTTP/1.1 and HTTP/3) is
+// .Reserved_Header.
 h2_exchange_finish :: proc(x: ^H2_Exchange, trailers: []http.Header = nil) -> Error {
 	c, error := h2_exchange_client(x)
 	if error != nil {
@@ -687,10 +754,19 @@ h2_exchange_finish :: proc(x: ^H2_Exchange, trailers: []http.Header = nil) -> Er
 		return .Wrong_Phase
 	}
 	if x._finished {
+		if x._length_ended && len(trailers) > 0 {
+			return .Unsupported_Operation
+		}
 		return {}
 	}
 	if x._closed {
 		return .Handle_Closed
+	}
+	for field in trailers {
+		if http.trailer_field_forbidden(field.name) {
+			// RFC 9110 section 6.5.1, the rule HTTP/1.1 and HTTP/3 share.
+			return http.HTTP_Error.Reserved_Header
+		}
 	}
 	if sent := h2_exchange_end(c, x, trailers); sent != nil {
 		return sent
@@ -743,7 +819,11 @@ h2_exchange_read :: proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error) {
 	}
 	d := &c._driver
 	if x._decoding {
-		return h2_exchange_decode(x, d, buffer)
+		n, read := h2_exchange_decode(x, d, buffer)
+		if read == .Pending {
+			h2_exchange_idle_arm(c, x)
+		}
+		return n, read
 	}
 	n := h2_input_read(d, &x._input, buffer)
 	if n > 0 {
@@ -758,8 +838,36 @@ h2_exchange_read :: proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error) {
 	if x._closed {
 		return 0, .Handle_Closed
 	}
+	h2_exchange_idle_arm(c, x)
 
 	return 0, .Pending
+}
+
+// A body read found nothing: the body idle timer starts, unless it runs.
+@(private)
+h2_exchange_idle_arm :: proc(c: ^H2_Client, x: ^H2_Exchange) {
+	if x._idle == {} && c._config.body_idle_timeout > 0 && !x._input.end {
+		x._idle = deadline_after(c._driver.runtime, c._config.body_idle_timeout)
+	}
+}
+
+// The body idle timer at a pass: false once it expired with the server
+// free to send. While the server has no window left on the stream or the
+// connection, the wait is the application's (it holds unread bytes), so the
+// timer starts over.
+@(private)
+h2_exchange_idle_check :: proc(c: ^H2_Client, x: ^H2_Exchange) -> bool {
+	d := &c._driver
+	if x._idle == {} || x._input.end || !deadline_expired(d.runtime, x._idle) {
+		return true
+	}
+	if receive, ok := http2.connection_stream_receive(&d.engine, x._input.handle);
+	   ok && (receive.window <= 0 || receive.connection_window <= 0) {
+		x._idle = deadline_after(d.runtime, c._config.body_idle_timeout)
+		return true
+	}
+
+	return false
 }
 
 // The response trailers once they arrived, nil before or without any. They
@@ -791,11 +899,13 @@ h2_exchange_cancel :: proc(x: ^H2_Exchange) {
 	h2_exchange_fail(x, .Host_Cancelled, {}, true)
 }
 
-// Releases the exchange: resets its stream when it is still open, drops
-// unread input, closes its tunnel and frees its head and trailers. A tunnel
-// that ended both ways (h2_tunnel_finish called and the server's END_STREAM
-// read, as after a websocket's clean close) is never reset: the END_STREAM it
-// queued still goes out, and the connection does not close before it left.
+// Releases the exchange: resets its stream when it is still open (NO_ERROR
+// once the whole response arrived and only the upload is left, CANCEL
+// otherwise), drops unread input, closes its tunnel and frees its head and
+// trailers. A tunnel that ended both ways (h2_tunnel_finish called and the
+// server's END_STREAM read, as after a websocket's clean close) is never
+// reset: the END_STREAM it queued still goes out, and the connection does not
+// close before it left.
 // The engine reaps the stream later (surf's retired requests,
 // src/http2.odin:1947-2004).
 // x is zero after it and may begin again. Call it on the client's task or on
@@ -815,6 +925,18 @@ h2_exchange_destroy :: proc(x: ^H2_Exchange) {
 			// A tunnel that ended both ways: the END_STREAM it queued still
 			// goes out and closes the stream. A reset now would cancel a
 			// stream the server saw end cleanly.
+			h2_exchange_close(x)
+		}
+		if !x._closed && x._error == nil && x._tunnel == nil && x._input.end {
+			// The response ended but the upload did not: the exchange
+			// succeeded and only its request body is left, so the stream
+			// stops with NO_ERROR (as a server stops an upload it no longer
+			// needs, RFC 9113 section 8.1), not CANCEL. A server's own
+			// RST_STREAM(NO_ERROR) may still be on its way.
+			if !x._reset_sent && d.engine_ready && !d.aborted {
+				_ = http2.connection_reset(&d.engine, x._handle, .No_Error)
+				x._reset_sent = true
+			}
 			h2_exchange_close(x)
 		}
 		if !x._closed {
@@ -1086,7 +1208,10 @@ h2_client_config_resolve :: proc(config: H2_Client_Config) -> (H2_Client_Config,
 	if result.max_informational == 0 {
 		result.max_informational = H2_DEFAULT_INFORMATIONAL
 	}
-	if result.ingress_bytes < http2.FRAME_HEADER_SIZE ||
+	idle, idle_valid := client_body_idle_resolve(result.body_idle_timeout)
+	result.body_idle_timeout = idle
+	if !idle_valid ||
+	   result.ingress_bytes < http2.FRAME_HEADER_SIZE ||
 	   result.settings_timeout < 0 ||
 	   result.max_informational < 0 ||
 	   result.max_response_body_bytes < 0 ||
@@ -1265,6 +1390,7 @@ h2_client_open :: proc(
 		_method    = method,
 		_deadline  = deadline,
 		_finished  = end_stream,
+		_body_left = -1,
 	}
 	x._response.content_length = -1
 	c._exchanges[slot] = x
@@ -1424,6 +1550,9 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		}
 		h2_input_push(&x._input, value)
 		x._received += u64(value.octets)
+		if value.octets > 0 {
+			x._idle = {}
+		}
 		return .Taken
 	case http2.Stream_End_Event:
 		if x := h2_client_find(c, value.stream); x != nil && x._error == nil {
@@ -1445,7 +1574,24 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			h2_exchange_close(x)
 			break
 		}
-		h2_exchange_fail(x, .Peer_Reset, {http = .IO_Failed, peer_code = u32(value.code)}, false)
+		if x._head && x._method == "HEAD" && x._tunnel == nil {
+			// A HEAD response has no content (RFC 9113 section 8.1.1): the
+			// final head is the whole response. DATA after it was discarded
+			// and reset the stream (PROTOCOL_ERROR); like any later reset it
+			// ends the exchange as complete, as Go's transport does.
+			x._input.end, x._finished = true, true
+			h2_exchange_close(x)
+			break
+		}
+		// REFUSED_STREAM: the server did not process the request (RFC 9113
+		// section 8.7). The engine's Not_Processed_Event for it comes after
+		// this reset, which already failed the exchange.
+		failure := H2_Failure_Detail {
+			http          = .IO_Failed,
+			peer_code     = u32(value.code),
+			not_processed = value.code == .Refused_Stream,
+		}
+		h2_exchange_fail(x, .Peer_Reset, failure, false)
 	case http2.Not_Processed_Event:
 		if x := h2_client_find(c, value.stream); x != nil && x._error == nil {
 			failure := H2_Failure_Detail {
@@ -1460,9 +1606,15 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		}
 		h2_driver_remember(d, value.stream)
 	case http2.Goaway_Event:
+		if !c._goaway || value.last_stream_id < c._goaway_last {
+			c._goaway_last = value.last_stream_id
+		}
 		c._goaway = true
 		c._failure.peer_code = u32(value.code)
-		d.peer_gone = d.peer_gone || value.code != .No_Error
+		c._failure.peer_debug = c._goaway_debug[:copy(c._goaway_debug[:], value.debug)]
+		if !d.peer_gone && value.code != .No_Error {
+			d.peer_gone, d.peer_goaway = true, true
+		}
 		h2_driver_shutdown(d)
 	case http2.Terminal_Event:
 		d.failed = true
@@ -1520,7 +1672,9 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 			return
 		}
 	}
-	if c._config.decode != {} && http.response_body_allowed(status, x._method) {
+	// A 206 carries a range of the coded representation, which cannot be
+	// decoded on its own (RFC 9110 section 15.3.7): it passes through.
+	if c._config.decode != {} && !x._decode_off && status != 206 && http.response_body_allowed(status, x._method) && h2_one_content_encoding(headers) {
 		for header in headers {
 			if header.name != "content-encoding" {
 				continue
@@ -1549,6 +1703,20 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 			break
 		}
 	}
+}
+
+// Exactly one content-encoding field: codings stacked over two fields pass
+// through undecoded, as over HTTP/1.1, since decoding only the outermost
+// would leave a body the caller cannot tell apart (RFC 9110 section 8.4).
+@(private)
+h2_one_content_encoding :: proc(headers: []http.Header) -> bool {
+	count := 0
+	for header in headers {
+		if http.ascii_equal_fold(header.name, "content-encoding") {
+			count += 1
+		}
+	}
+	return count == 1
 }
 
 // A copy of a field section's regular fields in one block from allocator.
@@ -1648,6 +1816,11 @@ h2_exchange_decode :: proc(x: ^H2_Exchange, d: ^H2_Driver, buffer: []u8) -> (int
 			if !input.end {
 				break
 			}
+			if !x._coded_seen {
+				// Content-Encoding on an empty body: empty, as Go reads it.
+				x._decode_done = true
+				break
+			}
 			r := body_decoder_step(&x._decoder, nil, buffer[read:], true)
 			if r.err != .None {
 				return decode_failed(x, r.err)
@@ -1660,6 +1833,7 @@ h2_exchange_decode :: proc(x: ^H2_Exchange, d: ^H2_Driver, buffer: []u8) -> (int
 			}
 			continue
 		}
+		x._coded_seen = true
 		view, _ := http2.connection_read_view(&d.engine, input.handle)
 		last := input.end && len(view) == unread
 		r := body_decoder_step(&x._decoder, view, buffer[read:], last)
@@ -1717,7 +1891,9 @@ h2_client_exchanges :: proc(c: ^H2_Client) -> bool {
 		if x == nil || x._closed {
 			continue
 		}
-		if drained || (x._deadline != {} && deadline_expired(d.runtime, x._deadline)) {
+		if drained ||
+		   (x._deadline != {} && deadline_expired(d.runtime, x._deadline)) ||
+		   !h2_exchange_idle_check(c, x) {
 			h2_exchange_fail(x, .Deadline_Exceeded, {http = .Deadline_Failed}, true)
 			progress = true
 			continue
@@ -1767,6 +1943,12 @@ h2_client_close_all :: proc(c: ^H2_Client) {
 			http      = .IO_Failed,
 			engine    = c._failure.engine,
 			peer_code = c._failure.peer_code,
+			// A stream above the GOAWAY's last stream identifier was not
+			// processed (RFC 9113 section 8.7), whether or not the engine's
+			// Not_Processed_Event for it was delivered before the
+			// connection closed: the peer's close can arrive in the same
+			// read as its GOAWAY.
+			not_processed = c._goaway && x._handle.stream_id > c._goaway_last,
 		}
 		h2_exchange_fail(x, error, failure, false)
 	}
@@ -1832,7 +2014,7 @@ h2_client_close_step :: proc(c: ^H2_Client) -> (result: Resume_Result, finished:
 	d := &c._driver
 
 	if !d.stream_closed {
-		if d.peer_gone || d.failed || d.transport_failed {
+		if h2_driver_abortive(d) {
 			stream_abort(d.stream)
 			d.stream_closed = true
 		} else {
@@ -1865,6 +2047,9 @@ h2_client_next_deadline :: proc(c: ^H2_Client) -> Deadline {
 	for x in c._exchanges {
 		if x != nil && !x._closed {
 			wake = h2_earlier(wake, x._deadline)
+			if !x._input.end {
+				wake = h2_earlier(wake, x._idle)
+			}
 		}
 	}
 

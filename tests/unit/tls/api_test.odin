@@ -86,3 +86,16 @@ error_mappings_name_the_conditions_callers_branch_on :: proc(t: ^testing.T) {
 	testing.expect_value(t, transport_error(net.TCP_Recv_Error.Timeout), Error(net.TCP_Recv_Error.Timeout))
 	testing.expect_value(t, transport_error(net.Connection_Error.Cancelled), Error(General_Error.Cancelled))
 }
+
+// read and write take a nil Conn as every other call of the Conn does: an
+// error, the same one, and no dereference.
+@(test)
+read_and_write_refuse_a_nil_conn :: proc(t: ^testing.T) {
+	buffer: [4]u8
+	received, read_error := read(nil, buffer[:])
+	written, write_error := write(nil, buffer[:])
+	testing.expect_value(t, received, 0)
+	testing.expect_value(t, written, 0)
+	testing.expect(t, read_error != nil)
+	testing.expect_value(t, read_error, write_error)
+}

@@ -88,6 +88,23 @@ record_header_decode :: proc(data: [5]u8) -> (header: Record_Header, error: Erro
 	return header, nil
 }
 
+// Whether the five bytes read where the first record header was due open a
+// plaintext HTTP request rather than a record: a method of RFC 9110 section
+// 9 (and PATCH) followed by a space, or, for a method longer than four
+// letters, its first five letters. No record starts this way: a content type
+// is below 0x40.
+@(private)
+record_header_looks_like_http :: proc(data: [5]u8) -> bool {
+	bytes := data
+	methods := [?]string{"GET ", "PUT ", "HEAD ", "POST ", "PATCH", "TRACE", "DELET", "OPTIO", "CONNE"}
+	for method in methods {
+		if string(bytes[:len(method)]) == method {
+			return true
+		}
+	}
+	return false
+}
+
 @(private)
 is_plaintext :: proc(content_type: TLS_Content_Type) -> bool {
 	#partial switch content_type {
@@ -485,9 +502,9 @@ record_open_inner_size :: proc(
 		return 0, protection_fail(state, .Unexpected_Outer_Content_Type)
 	}
 
-	if wire[1] != 3 || wire[2] != 3 {
-		return 0, protection_fail(state, .Invalid_Record_Version)
-	}
+	// legacy_record_version (wire[1:3]) is not checked: RFC 8446 section 5.1
+	// says it MUST be ignored for all purposes. It is still authenticated as
+	// part of the additional data.
 
 	encrypted_size := cast(int)wire[3] << 8 | cast(int)wire[4]
 	if encrypted_size > MAX_CIPHERTEXT_SIZE {
@@ -629,7 +646,7 @@ async_receive_record :: proc(conn: ^Async_Conn, deadline: time.Time) -> (Record_
 		header, err := record_header_decode(header_bytes)
 		if err != nil || int(header.length) > MAX_CIPHERTEXT_SIZE {
 			if err == nil do err = .Record_Oversized
-			async_terminal(conn, transport.Connection_Error.Protocol_Failed, err)
+			async_protocol_fail(conn, err)
 			return {}, false
 		}
 		conn.rx_expected += int(header.length)

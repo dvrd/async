@@ -29,6 +29,9 @@ H3E_CHUNK :: 16384
 
 H3E_Route :: enum {
 	Unknown,
+	// An extended CONNECT for a protocol the handler does not support: it
+	// records the :protocol it saw and answers 501.
+	Udp,
 	Hello,
 	Echo,
 	Big,
@@ -47,6 +50,9 @@ H3E_Route :: enum {
 	// A response of H3E_BIG bytes that stops after its first chunk and waits
 	// for the client to give it up: the request is still open when it does.
 	Stall,
+	// A gzip response head and no body: the head reaches the client while the
+	// response is still open.
+	Gzip_Stall,
 }
 
 // H3_REQUEST_INCOMPLETE: not the capsule's default H3_REQUEST_CANCELLED, so a
@@ -101,6 +107,16 @@ H3E_App :: struct {
 	// The /bulk tunnel: bytes echoed, and whether it finished.
 	bulk_echoed:   int,
 	bulk_finished: bool,
+	// The peer's port of each of the first requests: a new QUIC connection
+	// from the pool comes from a new UDP socket.
+	peer_ports:    [8]int,
+	// /udp: the request's :protocol and method as the handler saw them, and
+	// whether its 501 went to h3_respond.
+	udp_protocol:   [32]u8,
+	udp_protocol_n: int,
+	udp_method:     [16]u8,
+	udp_method_n:   int,
+	udp_answered:   bool,
 }
 
 // One request's handler state, in request.user.
@@ -135,13 +151,15 @@ h3e_route :: proc(path: string) -> H3E_Route {
 		return .Big
 	case "/defer":
 		return .Defer
+	case "/udp":
+		return .Udp
 	case "/direct":
 		return .Direct
 	case "/step", "/local":
 		return .Step
 	case "/reset":
 		return .Reset
-	case "/gzip":
+	case "/gzip", "/gzip-empty", "/gzip-partial", "/gzip-two":
 		return .Gzip
 	case "/slow":
 		return .Slow
@@ -153,6 +171,8 @@ h3e_route :: proc(path: string) -> H3E_Route {
 		return .Abort
 	case "/stall":
 		return .Stall
+	case "/gzip-stall":
+		return .Gzip_Stall
 	}
 
 	return .Unknown
@@ -280,6 +300,9 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 		q.body = make([dynamic]u8, runtime.heap_allocator())
 		request.user = q
 		app.requests += 1
+		if app.requests <= len(app.peer_ports) {
+			app.peer_ports[app.requests - 1] = request.peer.port
+		}
 		app.scheme_len = copy(app.scheme[:], request.scheme)
 	}
 	if request.closed {
@@ -298,6 +321,16 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 	case .Unknown:
 		if !q.responded && !h3e_respond(l, request, q, 404, 0) {
 			return .Done
+		}
+		h3e_submit(q, 0, nil)
+	case .Udp:
+		if !q.responded {
+			app.udp_protocol_n = copy(app.udp_protocol[:], request.protocol)
+			app.udp_method_n = copy(app.udp_method[:], request.method)
+			if !h3e_respond(l, request, q, 501, 0) {
+				return .Done
+			}
+			app.udp_answered = true
 		}
 		h3e_submit(q, 0, nil)
 	case .Hello:
@@ -348,6 +381,20 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 			}
 			q.produced = H3E_CHUNK
 		}
+	case .Gzip_Stall:
+		if !q.responded {
+			if async.exchange_init(&q.x, .GET, {}, runtime.heap_allocator()) != nil {
+				return .Done
+			}
+			headers := []http.Header{{"Content-Encoding", "gzip"}}
+			if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = 100}) != nil {
+				return .Done
+			}
+			if async.h3_respond(l, request.id, &q.x) != nil {
+				return .Done
+			}
+			q.responded = true
+		}
 	case .Gzip:
 		if !q.responded {
 			for header in request.headers {
@@ -359,13 +406,25 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 			if encoded == nil {
 				return .Done
 			}
-			append(&q.body, ..encoded)
+			status := 200
+			switch request.path {
+			case "/gzip", "/gzip-two":
+				append(&q.body, ..encoded)
+			case "/gzip-partial":
+				// A range of the coded representation.
+				status = 206
+				append(&q.body, ..encoded[:len(encoded) / 2])
+			}
 			delete(encoded, runtime.heap_allocator())
 			if async.exchange_init(&q.x, .GET, {}, runtime.heap_allocator()) != nil {
 				return .Done
 			}
 			headers := []http.Header{{"Content-Encoding", "gzip"}}
-			if async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = i64(len(q.body))}) != nil {
+			if request.path == "/gzip-two" {
+				// Two fields, one coding each: stacked codings.
+				headers = []http.Header{{"Content-Encoding", "gzip"}, {"Content-Encoding", "gzip"}}
+			}
+			if async.exchange_respond(&q.x, {status = status, headers = headers, content_length = i64(len(q.body))}) != nil {
 				return .Done
 			}
 			if async.h3_respond(l, request.id, &q.x) != nil {
@@ -732,6 +791,51 @@ h3_listener_idle_sleeps :: proc(t: ^testing.T) {
 	h3e_stop(t, &app)
 }
 
+// An extended CONNECT whose :protocol is well formed but not websocket
+// (RFC 9298's connect-udp) is the handler's to judge, as in Go's net/http: it
+// reaches the handler with that protocol, and the handler, which does not
+// support it, answers 501 (RFC 9110 section 15.6.2). The capsule's client
+// takes the non-2xx answer as a tunnel refused (.Protocol), not a reset.
+@(test)
+h3_listener_extended_connect_other_protocol_reaches_the_handler :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
+		return
+	}
+	roots: async.Cert_Pool
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(http3.Pool)
+	assert(http3.pool_init(pool, {max_lanes = 1}, context.allocator) == .None)
+
+	tunnel := new(http3.Client_Connect)
+	deadline := time.time_add(time.now(), 10 * time.Second)
+	opened := http3.pool_connect_open(
+		pool,
+		{net.IP4_Loopback, app.port},
+		"synthetic.invalid",
+		{method = "CONNECT", protocol = "connect-udp", target = "/udp", authority = "synthetic.invalid"},
+		roots.roots[:roots.count],
+		deadline,
+		tunnel,
+	)
+	testing.expectf(t, opened == .Protocol, "a non-2xx answer refuses the tunnel: %v", opened)
+	free(tunnel)
+
+	http3.pool_close(pool)
+	free(pool)
+	async.cert_pool_destroy(&roots)
+	h3e_stop(t, &app)
+
+	testing.expect(t, app.udp_answered, "the handler answered 501")
+	testing.expect_value(t, string(app.udp_protocol[:app.udp_protocol_n]), "connect-udp")
+	testing.expect_value(t, string(app.udp_method[:app.udp_method_n]), "CONNECT")
+	testing.expect_value(t, app.resets, 0)
+}
+
 // RFC 9220 tunnels opened by the http/v3 capsule's client: one echoed by the
 // handler through h3_tunnel_read/write, one by a step attached to the tunnel
 // and run from the listener's stream callback on the listener task.
@@ -769,7 +873,10 @@ h3_listener_tunnels_both_ways :: proc(t: ^testing.T) {
 		status, headers := http3.client_connect_headers(tunnel)
 		testing.expectf(t, status == 200, "%s answered %d", target, status)
 		if target == "/direct" {
-			testing.expect(t, len(headers) == 1 && headers[0].name == "sec-websocket-protocol" && headers[0].value == "echo", "the accept headers, lowercased")
+			// The handler's field, lowercased, then the date every final
+			// response carries (RFC 9110 section 6.6.1).
+			testing.expect(t, len(headers) == 2 && headers[0].name == "sec-websocket-protocol" && headers[0].value == "echo", "the accept headers, lowercased")
+			testing.expect(t, len(headers) == 2 && headers[1].name == "date" && len(headers[1].value) == len("Sun, 06 Nov 1994 08:49:37 GMT"), "the date field")
 		}
 		stream := http3.client_connect_stream(tunnel)
 		sent, wrote := http3.connect_write(stream, transmute([]u8)string("hello"))

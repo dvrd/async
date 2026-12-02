@@ -6,6 +6,7 @@ import "core:net"
 import "core:testing"
 import "core:time"
 import "shared:async/quic"
+import "shared:async/tls"
 
 @(test)
 early_profile_filters_connection_values_and_rejects_reduced_limits :: proc(t: ^testing.T) {
@@ -452,4 +453,187 @@ h3_reset_key_retention_must_cover_retry_token_lifetime :: proc(t: ^testing.T) {
 	testing.expect(t, !reset_config_valid(&secrets, &retry))
 	testing.expect(t, reset_config_valid(&secrets, nil))
 	testing.expect(t, reset_config_valid(nil, &retry))
+}
+
+
+// The client's transport enforces the stream limits its transport parameters
+// advertise, one per kind, so a server over either meets STREAM_LIMIT_ERROR.
+@(test)
+h3_client_enforces_the_stream_limits_it_advertises :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	client_receive_limits(c)
+	testing.expect_value(t, c.transport.recv_streams, [2]u64{CLIENT_BIDI_STREAMS, CLIENT_UNI_STREAMS})
+	testing.expect_value(t, client_early_config(c).limits.recv_max_streams, u64(CLIENT_BIDI_STREAMS))
+	params: [256]u8
+	n := client_transport_parameters(params[:], []u8{1, 2, 3, 4})
+	bidi, uni: u64
+	at := 0
+
+	for at < n {
+		id, _ := live_read_var(params[:n], &at)
+		length, _ := live_read_var(params[:n], &at)
+		value, _, _ := quic.varint_decode(params[at:at + int(length)])
+		at += int(length)
+
+		switch id {
+		case 0x08:
+			bidi = value
+		case 0x09:
+			uni = value
+		}
+	}
+
+	testing.expect_value(t, bidi, u64(CLIENT_BIDI_STREAMS))
+	testing.expect_value(t, uni, u64(CLIENT_UNI_STREAMS))
+}
+
+@(test)
+early_choose_offers_a_copy_the_cache_cannot_change :: proc(t: ^testing.T) {
+	cache: tls.Session_Cache
+	session: tls.Session
+	session.usable = true
+	session.is_quic = true
+	session.quic_port = 443
+	copy(session.alpn[:], "h3")
+	session.alpn_len = 2
+	copy(session.name[:], "example.test")
+	session.name_len = len("example.test")
+	session.ticket_len = 1
+	session.lifetime_sec = 3600
+	session.received = time.now()
+	session.peer_not_after = time.time_add(time.now(), time.Hour)
+	testing.expect(t, tls.session_cache_put(&cache, &session))
+
+	c: Client
+	c.session_cache = &cache
+	c.name = "example.test"
+	c.peer = {net.IP4_Loopback, 443}
+	testing.expect(t, client_early_choose(&c))
+	testing.expect(t, c.have_session)
+
+	// Another connection replacing or clearing the slot leaves this offer alone.
+	tls.session_cache_clear(&cache)
+	testing.expect(t, client_offered_session(&c) != nil)
+	testing.expect_value(t, c.offered_session.ticket_len, 1)
+	testing.expect_value(t, string(c.offered_session.name[:c.offered_session.name_len]), "example.test")
+}
+
+@(test)
+early_choose_clears_a_session_out_of_scope :: proc(t: ^testing.T) {
+	cache: tls.Session_Cache
+	session: tls.Session
+	session.usable = true
+	session.is_quic = true
+	session.quic_port = 8443
+	copy(session.alpn[:], "h3")
+	session.alpn_len = 2
+	copy(session.name[:], "example.test")
+	session.name_len = len("example.test")
+	session.ticket_len = 1
+	session.lifetime_sec = 3600
+	session.received = time.now()
+	session.peer_not_after = time.time_add(time.now(), time.Hour)
+	testing.expect(t, tls.session_cache_put(&cache, &session))
+
+	c: Client
+	c.session_cache = &cache
+	c.name = "example.test"
+	c.peer = {net.IP4_Loopback, 443}
+	testing.expect(t, client_early_choose(&c))
+	testing.expect(t, !c.have_session)
+	testing.expect_value(t, c.offered_session.ticket_len, 0)
+}
+
+// Live_Config.max_connection_duration: an adopted connection admitted longer
+// ago than it starts its shutdown (GOAWAY) once; a younger one, one not
+// adopted yet, and a zero duration (off) are left alone.
+@(test)
+live_duration_tick_drains_an_old_connection :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.adopted = true
+	s.config.max_connection_duration = 50 * time.Millisecond
+	s.admitted_at = time.now()
+	live_duration_tick(s)
+	testing.expect(t, !s.duration_closing && !s.draining, "a young connection keeps taking requests")
+	s.admitted_at = time.time_add(time.now(), -time.Second)
+	s.adopted = false
+	live_duration_tick(s)
+	testing.expect(t, !s.duration_closing, "not before the connection is adopted")
+	s.adopted = true
+	s.config.max_connection_duration = 0
+	live_duration_tick(s)
+	testing.expect(t, !s.duration_closing, "zero is off")
+	s.config.max_connection_duration = 50 * time.Millisecond
+	live_duration_tick(s)
+	testing.expect(t, s.duration_closing && s.shutdown.local_draining, "an old connection drains")
+	// The first of the two GOAWAY frames: requests already sent are still
+	// taken (live_goaway_tick refuses later ones).
+	testing.expect(t, s.shutdown.pending && s.shutdown.pending_id == GOAWAY_SERVER_MAX && !s.draining)
+}
+
+// A client without a session cache drops each NewSessionTicket once it is
+// whole, so a server that sends many never fills the post-handshake buffer
+// (CRYPTO_BUFFER_EXCEEDED); a ticket still arriving stays.
+@(test)
+client_without_a_session_cache_drops_each_ticket :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.adopted = true
+	c.transport.initialized = true
+	stream := [?]u8{4, 0, 0, 2, 7, 7, 4, 0, 0, 3, 1}
+	for b, i in stream {
+		c.transport.post_handshake.receive[i] = b
+		c.transport.post_handshake.present[i] = true
+	}
+	testing.expect(t, client_early_capture(c))
+	testing.expect_value(t, string(quic.peek_post_handshake(&c.transport)), string(stream[6:]))
+}
+
+// A NewSessionTicket the client cannot keep (a lifetime of zero means
+// "discard", RFC 8446 section 4.6.1) is skipped, not a connection error, and
+// the ticket after it is still cached.
+@(test)
+client_skips_a_ticket_it_cannot_keep :: proc(t: ^testing.T) {
+	ticket :: proc(dst: []u8, lifetime: u32) -> int {
+		body := [?]u8 {
+			u8(lifetime >> 24), u8(lifetime >> 16), u8(lifetime >> 8), u8(lifetime),
+			0, 0, 0, 7, // ticket_age_add
+			1, 9, // nonce
+			0, 3, 'a', 'b', 'c', // ticket
+			0, 0, // extensions
+		}
+		dst[0] = 4
+		dst[1], dst[2], dst[3] = 0, 0, u8(len(body))
+		return 4 + copy(dst[4:], body[:])
+	}
+	cache: tls.Session_Cache
+	defer tls.session_cache_clear(&cache)
+	c := new(Client)
+	defer free(c)
+	c.adopted = true
+	c.session_cache = &cache
+	c.early_settings_ready = true
+	c.name = "example.test"
+	c.peer = {net.IP4_Loopback, 443}
+	c.transport.initialized = true
+	c.transport.hs.peer_authenticated = true
+	c.transport.hs.have_resumption_master = true
+	c.transport.hs.resumption_master[0] = 1
+	c.transport.hs.peer_not_after = time.time_add(time.now(), time.Hour)
+	stream: [64]u8
+	n := ticket(stream[:], 0)
+	n += ticket(stream[n:], 3600)
+	for i in 0 ..< n {
+		c.transport.post_handshake.receive[i] = stream[i]
+		c.transport.post_handshake.present[i] = true
+	}
+	testing.expect(t, client_early_capture(c))
+	testing.expect(t, !c.dead)
+	testing.expect_value(t, len(quic.peek_post_handshake(&c.transport)), 0)
+	cached: tls.Session
+	defer tls.session_clear(&cached)
+	testing.expect(t, tls.session_cache_get(&cache, "example.test", time.now(), &cached))
+	testing.expect_value(t, cached.lifetime_sec, u32(3600))
 }

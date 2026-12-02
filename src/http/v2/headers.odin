@@ -1,7 +1,7 @@
 package http2
 
-import "core:net"
 import "shared:async/budget"
+import "shared:async/http"
 import "shared:async/http/hpack"
 
 Header_Kind :: enum {
@@ -21,8 +21,8 @@ DEFAULT_HEADER_OPTIONS :: Header_Options {
 // All strings and fields borrow the input section and expire with that section.
 // Validation never rewrites, combines, retains or allocates fields; forwarding
 // must preserve never_indexed and handle cookie joining at its own boundary.
-// Accepted identical comma-list Content-Length is parsed metadata only: a
-// forwarder must replace the raw list with one decimal value (RFC9110 8.6).
+// Content-Length is one field line with one decimal value; a list or a
+// repeated field line is malformed (headers_length).
 Header_Summary :: struct {
 	fields:                                    []hpack.Field,
 	method, scheme, authority, path, protocol: string,
@@ -104,309 +104,49 @@ headers_equal_fold :: proc(a, b: string) -> bool {
 
 	return true
 }
-@(private)
-headers_hex :: proc(c: u8) -> int {
-	if is_digit(c) {
-		return int(c - '0')
-	}
-
-	lower := headers_lower(c)
-
-	if lower >= 'a' && lower <= 'f' {
-		return int(lower - 'a') + 10
-	}
-
-	return -1
-}
-@(private)
-headers_unreserved :: proc(c: u8) -> bool {
-	return is_alphanumeric(c) || c == '-' || c == '.' || c == '_' || c == '~'
-}
-// Syntax only: scheme selection, DNS, port range and origin trust are host policy.
-@(private)
-headers_scheme :: proc(s: string) -> bool {
-	if len(s) == 0 || !is_alpha(s[0]) {
-		return false
-	}
-
-	for i in 1 ..< len(s) {
-		c := s[i]
-
-		if !(is_alphanumeric(c) || c == '+' || c == '-' || c == '.') {
-			return false
-		}
-	}
-
-	return true
-}
-@(private)
-headers_uri_piece :: proc(s: string, path: bool, userinfo := false) -> bool {
-	i := 0
-
-	for i < len(s) {
-		c := s[i]
-
-		if c == '%' {
-			if len(s) - i < 3 || headers_hex(s[i + 1]) < 0 || headers_hex(s[i + 2]) < 0 {
-				return false
-			}
-
-			i += 3; continue
-		}
-
-		if headers_unreserved(c) {
-			i += 1; continue
-		}
-
-		switch c {
-		case '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=':
-		case ':':
-			if !path && !userinfo {
-				return false
-			}
-		case '/', '?', '@':
-			if !path {
-				return false
-			}
-
-		case:
-			return false
-		}
-
-		i += 1
-	}
-
-	return true
-}
-@(private)
-Header_Authority :: struct {
-	host, port, userinfo: string,
-	explicit_port, ip6:   bool,
-}
-@(private)
-headers_authority :: proc(
-	s: string,
-	require_port, allow_userinfo, allow_empty_host: bool,
-) -> (
-	Header_Authority,
-	bool,
-) {
-	a: Header_Authority
-	userinfo_seen := false
-	if len(s) == 0 {
-		return a, allow_empty_host && !require_port
-	}
-	rest := s
-	for c, i in s {
-		if c == '@' {
-			if !allow_userinfo || userinfo_seen || !headers_uri_piece(s[:i], false, true) {
-				return {}, false
-			}
-
-			a.userinfo = s[:i]; rest = s[i + 1:]; userinfo_seen = true
-		}
-	}
-	if len(rest) == 0 {
-		return a, allow_empty_host && !require_port
-	}
-	if rest[0] == '[' {
-		close := -1
-
-		for i in 1 ..< len(rest) {
-			if rest[i] == ']' {
-				close = i; break
-			}
-		}
-
-		if close < 0 {
-			return {}, false
-		}
-
-		a.host = rest[:close + 1]; a.ip6 = true
-		_, valid := net.parse_ip6_address(a.host[1:len(a.host) - 1])
-		// IPvFuture is a URI literal, independent of local IP support.
-		if !valid {
-			h := rest[1:close]
-
-			if len(h) < 4 || headers_lower(h[0]) != 'v' {
-				return {}, false
-			}
-
-			dot := -1
-
-			for i in 1 ..< len(h) {
-				if h[i] == '.' {
-					dot = i; break
-				}; if headers_hex(h[i]) < 0 {
-					return {}, false
-				}
-			}
-
-			if dot < 2 || dot == len(h) - 1 || !headers_uri_piece(h[dot + 1:], false, true) {
-				return {}, false
-			}
-
-			for i in dot + 1 ..< len(h) {
-				if h[i] == '%' {
-					return {}, false
-				}
-			}
-		}
-
-		tail := rest[close + 1:]
-
-		if len(tail) > 0 {
-			if tail[0] != ':' {
-				return {}, false
-			}; a.explicit_port = true; a.port = tail[1:]
-		}
-	} else {
-		colon := -1
-
-		for i in 0 ..< len(rest) {
-			if rest[i] == ':' {
-				if colon >= 0 {
-					return {}, false
-				}; colon = i
-			}
-		}
-
-		if colon >= 0 {
-			a.host = rest[:colon]; a.port = rest[colon + 1:]; a.explicit_port = true
-		} else {
-			a.host = rest
-		}
-
-		if len(a.host) == 0 && !allow_empty_host || !headers_uri_piece(a.host, false) {
-			return {}, false
-		}
-	}
-	if require_port && (!a.explicit_port || len(a.port) == 0) {
-		return {}, false
-	}
-	for i in 0 ..< len(a.port) {
-		if !is_digit(a.port[i]) {
-			return {}, false
-		}
-	}
-	return a, true
-}
-@(private)
-headers_normalized_byte :: proc(s: string, i: ^int) -> u8 {
-	c := s[i^]; i^ += 1
-
-	if c == '%' && len(s) - i^ >= 2 {
-		decoded := u8(headers_hex(s[i^]) * 16 + headers_hex(s[i^ + 1]))
-
-		if headers_unreserved(decoded) {
-			i^ += 2; c = decoded
-		}
-	}
-
-	return headers_lower(c)
-}
-@(private)
-headers_host_equal :: proc(a, b: Header_Authority, scheme: string) -> bool {
-	ha, hb := a.host, b.host
-
-	if a.ip6 {
-		ha = ha[1:len(ha) - 1]
-	}
-
-	if b.ip6 {
-		hb = hb[1:len(hb) - 1]
-	}
-
-	ip_a, ok_a := net.parse_ip6_address(ha)
-	ip_b, ok_b := net.parse_ip6_address(hb)
-
-	if ok_a && ok_b {
-		if ip_a != ip_b {
-			return false
-		}
-	} else {
-		i, j := 0, 0
-
-		for i < len(a.host) && j < len(b.host) {
-			if headers_normalized_byte(a.host, &i) != headers_normalized_byte(b.host, &j) {
-				return false
-			}
-		}
-
-		if i != len(a.host) || j != len(b.host) {
-			return false
-		}
-	}
-
-	return headers_port_normal(a.port, scheme) == headers_port_normal(b.port, scheme)
-}
-@(private)
-headers_port_normal :: proc(port, scheme: string) -> string {
-	p := port
-
-	if len(p) == 0 {
-		if headers_equal_fold(scheme, "http") {
-			p = "80"
-		}
-
-		if headers_equal_fold(scheme, "https") {
-			p = "443"
-		}
-	}
-
-	for len(p) > 1 && p[0] == '0' {
-		p = p[1:]
-	}
-
-	return p
-}
+// One Content-Length value: decimal digits, optionally between blanks. A
+// list ("42, 42") or a second field line (prior present) is malformed, as on
+// HTTP/1 and HTTP/3: the framing of a message has one length, so the
+// identical-value lists RFC 9110 section 8.6 lets a recipient accept are
+// refused rather than collapsed.
 headers_length :: proc(s: string, prior: Maybe(u64)) -> (Maybe(u64), bool) {
-	result := prior
+	if prior != nil {
+		return nil, false
+	}
+
 	i := 0
 
-	for {
-		for i < len(s) && is_blank(s[i]) {
-			i += 1
-		}
-
-		start := i
-		value := u64(0)
-
-		for i < len(s) && is_digit(s[i]) {
-			digit := u64(s[i] - '0')
-
-			if value > (max(u64) - digit) / 10 {
-				return nil, false
-			}
-
-			value = value * 10 + digit
-			i += 1
-		}
-
-		if i == start {
-			return nil, false
-		}
-
-		if old, present := result.?; present && old != value {
-			return nil, false
-		}
-
-		result = value
-
-		for i < len(s) && is_blank(s[i]) {
-			i += 1
-		}
-
-		if i == len(s) {
-			return result, true
-		}
-
-		if s[i] != ',' {
-			return nil, false
-		}
-
+	for i < len(s) && is_blank(s[i]) {
 		i += 1
 	}
+
+	start := i
+	value := u64(0)
+
+	for i < len(s) && is_digit(s[i]) {
+		digit := u64(s[i] - '0')
+
+		if value > (max(u64) - digit) / 10 {
+			return nil, false
+		}
+
+		value = value * 10 + digit
+		i += 1
+	}
+
+	if i == start {
+		return nil, false
+	}
+
+	for i < len(s) && is_blank(s[i]) {
+		i += 1
+	}
+
+	if i != len(s) {
+		return nil, false
+	}
+
+	return value, true
 }
 @(private)
 headers_validate_internal :: proc(
@@ -488,7 +228,10 @@ headers_validate_internal :: proc(
 			case ":status":
 				bit = 16
 
-				if len(value) != 3 || value[0] < '1' || value[0] > '5' || !is_digit(value[1]) || !is_digit(value[2]) {
+				// RFC 9110 15: a status outside 100..599 is processed like a
+				// 5xx, so any three digits from 100 to 999 pass; RFC 9113
+				// 8.1.1 makes only a value that is not three digits malformed.
+				if len(value) != 3 || value[0] < '1' || value[0] > '9' || !is_digit(value[1]) || !is_digit(value[2]) {
 					return {}, headers_protocol_error()
 				}
 
@@ -511,6 +254,13 @@ headers_validate_internal :: proc(
 			seen |= bit
 		} else {
 			regular = true
+
+			// RFC 9110 section 6.5.1: no field that frames, routes,
+			// authenticates or carries cookies, in either direction (the
+			// rule HTTP/1.1 and HTTP/3 share).
+			if kind == .Trailers && http.trailer_field_forbidden(name) {
+				return {}, headers_protocol_error()
+			}
 
 			switch name {
 			case "connection", "proxy-connection", "keep-alive", "upgrade":
@@ -564,7 +314,7 @@ headers_validate_internal :: proc(
 				return {}, headers_protocol_error()
 			}
 		} else {
-			if seen & (2 | 8) != (2 | 8) || !headers_scheme(summary.scheme) {
+			if seen & (2 | 8) != (2 | 8) || !http.field_scheme_valid(summary.scheme) {
 				return {}, headers_protocol_error()
 			}
 
@@ -573,7 +323,7 @@ headers_validate_internal :: proc(
 					return {}, headers_protocol_error()
 				}
 			} else {
-				if !headers_uri_piece(summary.path, true) ||
+				if !http.request_target_valid(summary.path) ||
 				   len(summary.path) > 0 && summary.path[0] != '/' && summary.path[0] != '?' {
 					return {}, headers_protocol_error()
 				}
@@ -596,11 +346,11 @@ headers_validate_internal :: proc(
 			!headers_equal_fold(summary.scheme, "http") &&
 			!headers_equal_fold(summary.scheme, "https") &&
 			!(connect && !extended)
-		authority: Header_Authority
+		authority: http.Field_Authority
 
 		if seen & 4 != 0 {
 			valid: bool
-			authority, valid = headers_authority(
+			authority, valid = http.field_authority_parse(
 				summary.authority,
 				connect && !extended,
 				allow_userinfo,
@@ -613,9 +363,9 @@ headers_validate_internal :: proc(
 		}
 
 		if host_seen {
-			parsed, valid := headers_authority(host, false, false, allow_empty_host)
+			parsed, valid := http.field_authority_parse(host, false, false, allow_empty_host)
 
-			if !valid || seen & 4 != 0 && !headers_host_equal(authority, parsed, summary.scheme) {
+			if !valid || seen & 4 != 0 && !http.field_authority_equal(authority, parsed, summary.scheme) {
 				return {}, headers_protocol_error()
 			}
 		}
@@ -753,7 +503,7 @@ promise_receive_input :: proc(
 		input.related_lifetime = retained
 	}
 	if transition.disposition != .Process || !lifecycle_remote_open_allowed(s, promised_id) {
-		s._streams._last_remote = promised_id
+		stream_map_observe_remote(&s._streams, promised_id, true)
 		input.disposition = .Decode_And_Discard
 		input.refusal = Error_Code.Cancel
 		return input, {work_used = 1}

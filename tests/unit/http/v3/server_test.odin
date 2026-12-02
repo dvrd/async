@@ -1,9 +1,12 @@
 package http3
 
 import "core:bytes"
+import "core:net"
+import "core:strings"
 import "core:testing"
 import "core:time"
 import "shared:async/quic"
+import "shared:async/tls"
 
 field_is :: proc(fields: []Field, name, value: string) -> bool {
 	for field in fields {
@@ -163,6 +166,7 @@ h3_quic_stream_request :: proc(t: ^testing.T) {
 	blocked_fields := [?]Field {
 		{":method", "GET", false},
 		{":scheme", "https", false},
+		{":authority", "example", false},
 		{":path", "/", false},
 		{"x", "1", false},
 	}
@@ -399,6 +403,60 @@ h3_request_field_limits_are_validated_and_advertised :: proc(t: ^testing.T) {
 	testing.expect(t, stream_buffer_size({}) >= 16 * 1024 + 128 * 16)
 }
 
+// The request streams a client may open at once are the listener's
+// max_request_streams, 100 by default (RFC 9114 section 6.1: "at least 100
+// request streams SHOULD be permitted at a time"), advertised as
+// initial_max_streams_bidi beside 16 unidirectional streams; a slot exists
+// for each at the largest setting.
+@(test)
+h3_request_stream_limit_is_configured_and_advertised :: proc(t: ^testing.T) {
+	advertised :: proc(params: []u8, id: u64) -> (u64, bool) {
+		at := 0
+		for at < len(params) {
+			key, kn, ke := varint_decode(params[at:])
+			assert(ke == nil)
+			at += kn
+			length, ln, le := varint_decode(params[at:])
+			assert(le == nil)
+			at += ln
+			if key == id {
+				value, _, ve := varint_decode(params[at:at + int(length)])
+				assert(ve == nil)
+				return value, true
+			}
+			at += int(length)
+		}
+		return 0, false
+	}
+
+	testing.expect_value(t, request_stream_limit({}), 100)
+	testing.expect_value(t, request_stream_limit(listener_config_default()), 100)
+	testing.expect_value(t, request_stream_limit({max_request_streams = 7}), 7)
+	config := listener_config_default()
+	config.endpoint = {net.IP4_Loopback, 0}
+	config.get_certificate = proc(_: ^tls.Client_Hello_Info, _: rawptr) -> ^tls.Certificate {
+		return nil
+	}
+	testing.expect(t, live_config_valid(config))
+	config.max_request_streams = MAX_REQUEST_STREAMS
+	testing.expect(t, live_config_valid(config))
+	config.max_request_streams = MAX_REQUEST_STREAMS + 1
+	testing.expect(t, !live_config_valid(config))
+	config.max_request_streams = -1
+	testing.expect(t, !live_config_valid(config))
+	testing.expect(t, LIVE_STREAMS >= MAX_REQUEST_STREAMS + PEER_UNI_STREAMS)
+
+	params: [256]u8
+	n := live_transport_parameters(params[:], []u8{1}, []u8{2})
+	bidi, has_bidi := advertised(params[:n], 0x08)
+	uni, has_uni := advertised(params[:n], 0x09)
+	testing.expect(t, has_bidi && bidi == 100, "default initial_max_streams_bidi")
+	testing.expect(t, has_uni && uni == PEER_UNI_STREAMS, "initial_max_streams_uni")
+	n = live_transport_parameters(params[:], []u8{1}, []u8{2}, 30000, 7)
+	bidi, has_bidi = advertised(params[:n], 0x08)
+	testing.expect(t, has_bidi && bidi == 7, "configured initial_max_streams_bidi")
+}
+
 // A full table does not give up a handshake whose address is proven and that
 // is still moving: with Retry every newcomer is proven, and each would evict
 // the one before it. One that has gone quiet is given up.
@@ -419,4 +477,183 @@ h3_full_table_keeps_a_validated_handshake_in_progress :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener_evict_candidate(s), 1)
 	peers[0].retry.validated = false
 	testing.expect_value(t, listener_evict_candidate(s), 0)
+}
+
+
+// The client's control stream may carry an unknown frame larger than the
+// stream buffer: it is skipped as it arrives and the frames after it are
+// read. A MAX_PUSH_ID lower than the one before is H3_ID_ERROR.
+@(test)
+h3_server_control_stream_skips_large_unknown_frames :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	slot := live_in_stream(s, 2)
+	assert(live_slot_buffer(s, slot))
+	defer live_slot_free(s, slot)
+	size := 4 * len(slot.buf)
+	at := copy(slot.buf, []u8{u8(STREAM_CONTROL), 0x04, 0x00})
+	n, _ := varint_encode(slot.buf[at:], 0x21)
+	at += n
+	n, _ = varint_encode(slot.buf[at:], u64(size))
+	at += n
+	slot.contig = at
+	testing.expect(t, live_h3_stream(s, slot) && !s.dead && slot.parsed == slot.contig)
+	left := size
+
+	for left > 0 {
+		slot.parsed = 0
+		slot.contig = min(left, len(slot.buf))
+		testing.expect(t, live_h3_stream(s, slot) && !s.dead)
+
+		if s.dead || slot.parsed != slot.contig {
+			return
+		}
+
+		left -= slot.contig
+	}
+
+	slot.parsed = 0
+	slot.contig = copy(slot.buf, []u8{0x0d, 0x01, 0x05})
+	testing.expect(t, live_h3_stream(s, slot) && !s.dead)
+	slot.parsed = 0
+	slot.contig = copy(slot.buf, []u8{0x0d, 0x01, 0x03})
+	testing.expect(t, !live_h3_stream(s, slot) && s.dead)
+	testing.expectf(t, strings.contains(s.reason, "H3_Id_Error"), "closed for %q", s.reason)
+}
+
+// A control, QPACK encoder or QPACK decoder stream the client ends with FIN
+// is a connection error H3_CLOSED_CRITICAL_STREAM (RFC 9114 section 6.2.1,
+// RFC 9204 section 4.2), whether it ends right after its type or after a
+// frame. A reserved (grease) stream that ends is dropped quietly.
+@(test)
+h3_server_critical_stream_closed_with_fin :: proc(t: ^testing.T) {
+	Case :: struct {
+		wire:     []u8,
+		critical: bool,
+	}
+
+	for sample in ([]Case {
+			{{u8(STREAM_CONTROL)}, true},
+			{{u8(STREAM_CONTROL), 0x04, 0x00}, true},
+			{{u8(STREAM_ENCODER)}, true},
+			{{u8(STREAM_ENCODER), 0x20}, true},
+			{{u8(STREAM_DECODER)}, true},
+			{{u8(STREAM_DECODER), 0x40}, true},
+			{{0x21}, false},
+			{{0x21, 0x01, 0x02}, false},
+		}) {
+		s := new(Live)
+		assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+		slot := live_in_stream(s, 2)
+		assert(live_slot_buffer(s, slot))
+		slot.contig = copy(slot.buf, sample.wire)
+		slot.fin = true
+		live_h3_stream(s, slot)
+		testing.expectf(t, s.dead == sample.critical, "% x: dead %v (%q)", sample.wire, s.dead, s.reason)
+
+		if sample.critical {
+			testing.expectf(t, strings.contains(s.reason, "H3_Closed_Critical_Stream"), "% x: closed for %q", sample.wire, s.reason)
+		} else {
+			testing.expect(t, slot.discard && slot.parsed == slot.contig)
+		}
+
+		live_slot_free(s, slot)
+		qpack_transport_destroy(&s.qpack)
+		free(s)
+	}
+}
+
+// An expired receive timeout is reported as .Would_Block (EAGAIN) by the
+// fork: live_step must take it, like .Timeout, as a quiet turn.
+@(test)
+h3_live_step_takes_would_block_as_an_idle_receive :: proc(t: ^testing.T) {
+	testing.expect(t, receive_idle(net.UDP_Recv_Error.Timeout))
+	testing.expect(t, receive_idle(net.UDP_Recv_Error.Would_Block))
+	testing.expect(t, receive_idle(net.UDP_Recv_Error.Interrupted))
+	testing.expect(t, !receive_idle(nil))
+	testing.expect(t, !receive_idle(net.UDP_Recv_Error.Invalid_Argument))
+}
+
+// The Endpoint helper decodes each frame whole from STREAM_CAP octets: a
+// frame that cannot fit fails instead of waiting for input forever. A push
+// stream from a client is H3_STREAM_CREATION_ERROR.
+@(test)
+h3_endpoint_rejects_frames_over_its_buffer_and_client_push :: proc(t: ^testing.T) {
+	ep := new(Endpoint)
+	defer free(ep)
+	ep.role = .Server
+	ep.limits = DEFAULT_LIMITS
+	slot := drive_slot(ep, 0, true)
+	length := STREAM_CAP + 44
+	slot.n = copy(slot.raw[:], []u8{0x01, 0x40 | u8(length >> 8), u8(length)})
+	slot.n = STREAM_CAP
+	inbound := decode_one(ep, 0, nil, nil, nil, nil, nil, .Request)
+	testing.expectf(t, inbound.error == .Limit_Exceeded && inbound.scope == .Connection, "got %v", inbound.error)
+
+	push := drive_slot(ep, 2, true)
+	push.n = copy(push.raw[:], []u8{u8(STREAM_PUSH), 0x00})
+	inbound = decode_one(ep, 2, nil, nil, nil, nil, nil, .Request)
+	testing.expect(t, inbound.error == Error_Code.H3_Stream_Creation_Error && inbound.scope == .Connection)
+}
+
+// A server has no use for Retry or Version Negotiation packets (RFC 9000
+// sections 17.2.1 and 17.2.5): one addressed to a connection, mid-handshake or
+// adopted, is dropped, with no state change, no close and no answer.
+@(test)
+h3_server_ignores_retry_and_version_negotiation :: proc(t: ^testing.T) {
+	scid := "serverid-16bytes"
+	client := "clientid"
+	retry: [64]u8
+	at := copy(retry[:], []u8{0xf0, 0, 0, 0, 1})
+	retry[at] = u8(len(scid))
+	at += 1
+	at += copy(retry[at:], scid)
+	retry[at] = u8(len(client))
+	at += 1
+	at += copy(retry[at:], client)
+	at += copy(retry[at:], "token")
+	at += 16
+	retry_n := at
+	version_negotiation: [64]u8
+	at = copy(version_negotiation[:], []u8{0x80, 0, 0, 0, 0})
+	version_negotiation[at] = u8(len(scid))
+	at += 1
+	at += copy(version_negotiation[at:], scid)
+	version_negotiation[at] = u8(len(client))
+	at += 1
+	at += copy(version_negotiation[at:], client)
+	at += copy(version_negotiation[at:], []u8{0, 0, 0, 1})
+	version_negotiation_n := at
+
+	for adopted in ([2]bool{false, true}) {
+		s := new(Live)
+		defer free(s)
+		copy(s.scid[:], scid)
+		s.client_scid_len = copy(s.client_scid[:], client)
+		s.installed = true
+		s.adopted = adopted
+		s.next_pn = {2, 3, 4}
+		live_ingest(s, retry[:retry_n])
+		live_ingest(s, version_negotiation[:version_negotiation_n])
+		testing.expectf(t, !s.dead, "adopted %v: died: %s", adopted, s.reason)
+		testing.expect(t, s.next_pn == {2, 3, 4} && s.ack_dirty == {})
+		testing.expect(t, !s.validated && !s.handshake_seen && !s.have_peer)
+		testing.expect_value(t, s.bytes_out, 0)
+	}
+}
+
+// Only servers push: a push stream a client opens on the live server closes
+// the connection with H3_STREAM_CREATION_ERROR (RFC 9114 section 6.2.2).
+@(test)
+h3_live_server_refuses_a_client_push_stream :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	slot := live_in_stream(s, 2)
+	assert(live_slot_buffer(s, slot))
+	defer live_slot_free(s, slot)
+	slot.contig = copy(slot.buf, []u8{u8(STREAM_PUSH), 0x00})
+	testing.expect(t, !live_h3_stream(s, slot) && s.dead)
+	testing.expectf(t, strings.contains(s.reason, "H3_Stream_Creation_Error"), "closed for %q", s.reason)
 }

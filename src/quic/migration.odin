@@ -147,14 +147,18 @@ accepts_destination_id :: proc(c: ^Connection, id: []u8) -> bool {
 	return false
 }
 
-// Token ownership query is also used by the independent stateless-reset layer.
+// The stateless reset tokens a reset may carry: those of the peer connection
+// IDs in use as a destination, on the active path or on a path being probed.
+// RFC 9000 section 10.3.1 forbids checking the token of an ID not yet used or
+// already retired. An ID is in use from the moment it is bound to a path until
+// it is retired, which clears its entry.
 peer_reset_tokens :: proc(c: ^Connection, dst: [][16]u8) -> int {
 	if c == nil {
 		return 0
 	}
 	n := 0
 	for &entry in c.migration.peer {
-		if entry.used && entry.has_token {
+		if entry.used && entry.bound && entry.has_token {
 			if n == len(dst) {
 				break
 			}
@@ -284,8 +288,11 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 	if p.new_id_n > 0 && c.peer_cid_len == 0 || p.retire_id_n > 0 && c.local_cid_len == 0 {
 		return .Protocol
 	}
-	for i in 0 ..< p.new_id_n {
-		f := p.new_ids[i]
+	new_ids_walk := Parsed_Walk {
+		chunk = p,
+	}
+	for frame in walk_new_ids(&new_ids_walk) {
+		f := frame
 		declined := &m.declined_preferred
 		if f.sequence == 1 &&
 		   declined.used &&
@@ -354,8 +361,10 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 		}
 	}
 	ensure_current_peer_id(c)
-	for i in 0 ..< p.retire_id_n {
-		seq := p.retire_ids[i]
+	retire_ids_walk := Parsed_Walk {
+		chunk = p,
+	}
+	for seq in walk_retire_ids(&retire_ids_walk) {
 		if seq >= m.local_next {
 			return .Protocol
 		}
@@ -681,8 +690,11 @@ migration_receive :: proc(
 			}
 		}
 	}
-	for i in 0 ..< p.path_n {
-		f := p.paths[i]
+	paths_walk := Parsed_Walk {
+		chunk = p,
+	}
+	for frame in walk_paths(&paths_walk) {
+		f := frame
 		if !f.response {
 			path.response_pending = true
 			path.response = f.token
@@ -769,9 +781,10 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 	}
 	m := &c.migration
 	if c.phase == .Draining {
-		return 0, m.paths[m.active].endpoint, .None
+		n, _ := closing_resend(c, now, dst)
+		return n, m.paths[m.active].endpoint, .None
 	}
-	if c.phase == .Failed && c.fail_close_pending {
+	if c.phase == .Failed && (c.fail_close_pending || c.closing_due) {
 		n, e := pump(c, now, dst)
 		return n, m.paths[m.active].endpoint, e
 	}

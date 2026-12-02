@@ -1,0 +1,15 @@
+# Autobahn|Testsuite cases that fail against the websocket client of
+# tests/interop/conform (conform ws-client) by design. One case id per line; a
+# comment above each says why the failure is right. task
+# interop:autobahn-client fails on any case whose behavior or close behavior
+# is not OK, NON-STRICT or INFORMATIONAL unless it is listed here. A case that
+# fails because the library is wrong is fixed, never listed. 12.* and 13.*
+# (permessage-deflate) are not run: the library does not negotiate it.
+
+# Ten Pings sent back to back, as for the server (autobahn.expected): RFC 6455
+# section 5.5.3 lets an endpoint that has not yet answered earlier Pings answer
+# only the most recent one, and a session keeps one pending Pong. Whether a
+# Pong is written between two Pings depends on timing, so either case may
+# pass.
+2.10  # 10 Pings with payload
+2.11  # 10 Pings with payload, sent octet by octet

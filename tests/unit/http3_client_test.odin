@@ -17,10 +17,24 @@ h3_pool_init_makes_a_nonblocking_pool :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_pool_init(p, {max_response_body_bytes = -1}), General_Error.Invalid_Config)
 	testing.expect_value(t, h3_pool_init(p, {max_response_body_bytes = http.MAX_BODY_SIZE + 1}), General_Error.Invalid_Config)
 	testing.expect_value(t, h3_pool_init(p, {max_decoded_bytes = -1}), General_Error.Invalid_Config)
+	// The response head bound: zero is the most, 64 KiB, and it may only be
+	// lowered.
+	testing.expect_value(t, H3_MAX_RESPONSE_HEAD_BYTES, 64 * 1024)
+	testing.expect_value(t, h3_pool_init(p, {max_head_bytes = -1}), General_Error.Invalid_Config)
+	testing.expect_value(t, h3_pool_init(p, {max_head_bytes = H3_MAX_RESPONSE_HEAD_BYTES + 1}), General_Error.Invalid_Config)
+	request := http3.Client_Request{method = "GET", target = "/", authority = "example.invalid"}
+	testing.expect_value(t, http3.client_head_bytes(request), H3_MAX_RESPONSE_HEAD_BYTES)
+	request.max_head_bytes = 16 * 1024
+	testing.expect(t, http3.client_request_valid(request))
+	testing.expect_value(t, http3.client_head_bytes(request), 16 * 1024)
+	request.max_head_bytes = H3_MAX_RESPONSE_HEAD_BYTES + 1
+	testing.expect(t, !http3.client_request_valid(request))
 	resolved, valid := h3_pool_config_resolve({})
 	testing.expect(t, valid && resolved.allocator.procedure != nil)
 	testing.expect_value(t, resolved.max_response_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.max_decoded_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
+	testing.expect_value(t, resolved.body_idle_timeout, CLIENT_DEFAULT_BODY_IDLE_TIMEOUT)
+	testing.expect_value(t, h3_pool_init(p, {body_idle_timeout = -time.Second}), General_Error.Invalid_Config)
 	testing.expect_value(t, H3_DEFAULT_LANES, 4)
 	// The lanes' receive buffer takes the listener's values; zero is the
 	// capsule's default.
@@ -325,4 +339,117 @@ h3_wait_reports_a_failed_wait :: proc(t: ^testing.T) {
 	})
 	testing.expect_value(t, yields, 0)
 	testing.expect(t, error != nil, "the wait's error is returned")
+}
+
+// h3_exchange_finish copies trailer values as well as names: the capsule reads
+// them on a later resume, after the caller may have reused what it passed.
+@(test)
+h3_exchange_finish_owns_its_trailer_values :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		x := new(H3_Exchange)
+		defer free(x)
+		x._self = x
+		x._task = &p.task
+		x._allocator = context.allocator
+		x._content_length = -1
+		value := make([]u8, 8)
+		copy(value, "checksum")
+		trailers := []http.Header{{"X-Digest", string(value)}}
+		testing.expect_value(t, h3_exchange_finish(x, trailers), nil)
+		copy(value, "XXXXXXXX")
+		delete(value)
+		fields := h3_upload_trailers(x)
+		if testing.expect_value(t, len(fields), 1) {
+			testing.expect_value(t, fields[0].name, "x-digest")
+			testing.expect_value(t, fields[0].value, "checksum")
+		}
+		delete(x._request_trailers, x._allocator)
+		delete(x._trailer_names, x._allocator)
+	})
+}
+
+// h3_exchange_finish sends each trailer value without the SP and HTAB at
+// either end, which would make it malformed (RFC 9114 section 4.2), and still
+// refuses one with another control byte.
+@(test)
+h3_exchange_finish_trims_padded_trailer_values :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		x := new(H3_Exchange)
+		defer free(x)
+		x._self = x
+		x._task = &p.task
+		x._allocator = context.allocator
+		x._content_length = -1
+		testing.expect_value(t, h3_exchange_finish(x, []http.Header{{"X-Bad", " a\x00 "}}), General_Error.Invalid_Config)
+		testing.expect_value(t, h3_exchange_finish(x, []http.Header{{"X-Digest", " \tsum \t"}, {"X-Empty", " "}}), nil)
+		fields := h3_upload_trailers(x)
+		if testing.expect_value(t, len(fields), 2) {
+			testing.expect_value(t, fields[0].value, "sum")
+			testing.expect_value(t, fields[1].value, "")
+		}
+		delete(x._request_trailers, x._allocator)
+		delete(x._trailer_names, x._allocator)
+	})
+}
+
+@(private = "file")
+H3_Open_Probe :: struct {
+	r:       ^Runtime,
+	task:    Task,
+	pool:    ^H3_Pool,
+	opened:  Error,
+	failure: Error,
+	freed:   bool,
+	done:    sync.Sema,
+}
+
+// h3_tunnel_open whose name resolution cannot begin (a host longer than a DNS
+// name, under a short TLS server name) frees the tunnel but keeps why:
+// h3_tunnel_failure returns it, as after every other failed open.
+@(test)
+h3_tunnel_open_keeps_a_resolve_failure :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 2, io_capacity = 2}) == nil)
+	testing.expect(t, start(&r) == nil)
+	pool := new(H3_Pool)
+	defer free(pool)
+	testing.expect(t, h3_pool_init(pool, {}) == nil)
+	p := new(H3_Open_Probe)
+	defer free(p)
+	p.r, p.pool = &r, pool
+	p.task = {
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^H3_Open_Probe)data
+			host: [DIAL_HOST_MAX + 1]u8
+			for &c in host {
+				c = 'a'
+			}
+			dial := Dial_Config {
+				host     = string(host[:]),
+				port     = 443,
+				deadline = deadline_after(p.r, 30 * time.Second),
+				tls      = Dial_TLS{server_name = "example.invalid"},
+			}
+			tunnel := new(H3_Client_Tunnel)
+			defer free(tunnel)
+			p.opened = h3_tunnel_open(p.pool, tunnel, &p.task, "example.invalid", "/chat", "websocket", nil, dial)
+			p.freed = tunnel._self == nil
+			p.failure = h3_tunnel_failure(tunnel)
+			return .Done
+		},
+		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Open_Probe)data).done)},
+	}
+	testing.expect(t, spawn(&r, &p.task) == nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 60 * time.Second), "the task finished")
+	testing.expect_value(t, p.opened, General_Error.Invalid_Config)
+	testing.expect(t, p.freed, "the failed open freed the tunnel")
+	testing.expect_value(t, p.failure, General_Error.Invalid_Config)
+	testing.expect_value(t, h3_pool_destroy(pool), nil)
+	testing.expect(t, wait_idle(&r) == nil)
+	shutdown(&r)
+	testing.expect(t, join(&r) == nil)
+	testing.expect(t, destroy(&r) == nil)
 }

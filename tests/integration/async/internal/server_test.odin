@@ -7,6 +7,7 @@ import "core:sync"
 @(require) import "core:sys/linux"
 @(require) import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
 // The send buffer getsockopt reports. Linux doubles SO_SNDBUF and may clamp
@@ -31,33 +32,59 @@ server_send_buffer_of :: proc(socket: net.TCP_Socket) -> (int, bool) {
 	return int(value), true
 }
 
-// A socket server_admit closed, or still open when the call returned it.
-server_socket_open :: proc(socket: net.TCP_Socket) -> bool {
-	return posix.fcntl(posix.FD(socket), .GETFD) >= 0
-}
-
-// One accepted socket, closed by the caller unless server_admit already did.
-server_accepted :: proc(t: ^testing.T) -> (net.TCP_Socket, bool) {
+// One accepted socket and the client end that dialed it, both open. The
+// caller hands the accepted socket to server_admit_closed, which closes the
+// client.
+server_accepted :: proc(t: ^testing.T) -> (accepted, client: net.TCP_Socket, ok: bool) {
 	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
 	if !testing.expectf(t, listen_error == nil, "listen: %v", listen_error) {
-		return {}, false
+		return
 	}
 	defer net.close(listener)
 	endpoint, bound_error := net.bound_endpoint(listener)
 	if !testing.expect_value(t, bound_error, net.Socket_Info_Error.None) {
-		return {}, false
+		return
 	}
-	client, dial_error := net.dial_tcp({net.IP4_Loopback, endpoint.port})
+	dial_error: net.Network_Error
+	client, dial_error = net.dial_tcp({net.IP4_Loopback, endpoint.port})
 	if !testing.expectf(t, dial_error == nil, "dial: %v", dial_error) {
-		return {}, false
+		return
 	}
-	defer net.close(client)
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accept_error: net.Accept_Error
+	accepted, _, accept_error = net.accept_tcp(listener)
 	if !testing.expect_value(t, accept_error, net.Accept_Error.None) {
-		return {}, false
+		net.close(client)
+		return
 	}
 
-	return accepted, true
+	return accepted, client, true
+}
+
+// Hands the accepted socket to server_admit and reports whether admit closed
+// it. The answer comes from the client end, which reads the end of the stream
+// once the accepted socket is closed. The accepted socket's descriptor number
+// is never probed after admit: once admit closes it, a test running on another
+// thread may get the same number for a socket of its own, and probing or
+// closing that number would read or close the other test's socket. Only when
+// the client sees no end is the descriptor still this test's, and it is
+// closed here.
+server_admit_closed :: proc(s: ^Server, accepted, client: net.TCP_Socket) -> bool {
+	defer net.close(client)
+	server_admit(s, accepted)
+	_ = net.set_option(client, .Receive_Timeout, 2 * time.Second)
+	buffer: [1]u8
+	for {
+		read, error := net.recv_tcp(client, buffer[:])
+		if error == .Interrupted {
+			continue
+		}
+		if (error == nil && read == 0) || error == .Connection_Closed {
+			return true
+		}
+		break
+	}
+	net.close(accepted)
+	return false
 }
 
 // server_admit's connection allocation fails here, so a test can see whether
@@ -142,45 +169,225 @@ server_closes_a_handshake_past_the_cap :: proc(t: ^testing.T) {
 	s._config.max_handshakes = 1
 	s._config.tls = Accept_TLS_Config{}
 	s._handshakes = 1
-	past, ok := server_accepted(t)
+	past, past_client, ok := server_accepted(t)
 	if !ok {
 		return
 	}
-	server_admit(s, past)
-	if server_socket_open(past) {
-		net.close(past)
-		testing.expect(t, false, "a handshake past the cap was closed")
-	}
+	testing.expect(t, server_admit_closed(s, past, past_client), "a handshake past the cap was closed")
 	testing.expect_value(t, s._handshakes, 1)
 
 	s._handshakes = 0
-	taken: net.TCP_Socket
-	taken, ok = server_accepted(t)
+	taken, taken_client: net.TCP_Socket
+	taken, taken_client, ok = server_accepted(t)
 	if !ok {
 		return
 	}
 	// No signal: the connection is refused after the slot is reserved, and the
 	// reserve is given back.
-	server_admit(s, taken)
-	if server_socket_open(taken) {
-		net.close(taken)
-		testing.expect(t, false, "a handshake that was not started was closed")
-	}
+	testing.expect(t, server_admit_closed(s, taken, taken_client), "a handshake that was not started was closed")
 	testing.expect_value(t, s._handshakes, 0)
 
 	s._config.tls = {}
 	s._handshakes = 1
-	clear: net.TCP_Socket
-	clear, ok = server_accepted(t)
+	clear, clear_client: net.TCP_Socket
+	clear, clear_client, ok = server_accepted(t)
 	if !ok {
 		return
 	}
-	server_admit(s, clear)
-	if server_socket_open(clear) {
-		net.close(clear)
-		testing.expect(t, false, "cleartext was still refused, for want of a signal")
-	}
+	testing.expect(t, server_admit_closed(s, clear, clear_client), "cleartext was still refused, for want of a signal")
 	testing.expect_value(t, s._handshakes, 1)
+}
+
+// max_connections closes the accepted socket at once when the server holds
+// that many connections: before a connection is allocated and before a
+// handshake slot is taken. One connection fewer and the socket gets as far as
+// the allocation, which the probe refuses here.
+@(test)
+server_closes_a_socket_past_max_connections :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	probe: Server_Admit_Probe
+	s._allocator = {procedure = server_admit_probe, data = &probe}
+	s._max = 1
+	s._config.max_handshakes = 4
+	s._config.tls = Accept_TLS_Config{}
+	held := new(Server_Connection)
+	defer free(held)
+	s._connections = make([dynamic]^Server_Connection)
+	defer delete(s._connections)
+	append(&s._connections, held)
+
+	past, past_client, ok := server_accepted(t)
+	if !ok {
+		return
+	}
+	testing.expect(t, server_admit_closed(s, past, past_client), "a socket past max_connections was closed")
+	testing.expect_value(t, probe.allocs, 0)
+	testing.expect_value(t, s._handshakes, 0)
+
+	// The held connection ends: the next socket is admitted up to its
+	// allocation, and its handshake slot is given back when that fails.
+	clear(&s._connections)
+	freed, freed_client: net.TCP_Socket
+	freed, freed_client, ok = server_accepted(t)
+	if !ok {
+		return
+	}
+	testing.expect(t, server_admit_closed(s, freed, freed_client), "the probe closed the socket")
+	testing.expect_value(t, probe.allocs, 1)
+	testing.expect_value(t, s._handshakes, 0)
+}
+
+// A flood of connections does not keep the accept task on its worker: one
+// server_accept takes SERVER_ACCEPT_BATCH sockets and yields, and the next
+// takes the rest and waits for more. The probe allocator refuses each
+// connection, so every admitted socket counts one allocation and is closed.
+@(test)
+server_accepts_a_bounded_batch_per_resume :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	QUEUED :: SERVER_ACCEPT_BATCH + 8
+	Probe :: struct {
+		r:            Runtime,
+		task:         Task,
+		s:            Server,
+		probe:        Server_Admit_Probe,
+		first, again: Resume_Result,
+		after_first:  int,
+		after_again:  int,
+		done:         sync.Sema,
+	}
+	p := new(Probe)
+	defer free(p)
+	assert(init(&p.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&p.r)
+	p.s._runtime = &p.r
+	p.s._allocator = {procedure = server_admit_probe, data = &p.probe}
+	p.s._max = 1000
+	p.task = {
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^Probe)data
+			p.first = server_accept(&p.s)
+			p.after_first = p.probe.allocs
+			p.again = server_accept(&p.s)
+			p.after_again = p.probe.allocs
+			_ = close(p.s._listener)
+			return .Done
+		},
+		on_done = proc(data: rawptr) {sync.sema_post(&(cast(^Probe)data).done)},
+	}
+	assert(register(&p.r, &p.task) == nil)
+	listener, error := listen(&p.r, &p.task, {net.IP4_Loopback, 0})
+	if !testing.expect_value(t, error, nil) {
+		return
+	}
+	p.s._listener = listener
+	endpoint, bound := bound_endpoint(listener)
+	if !testing.expect_value(t, bound, nil) {
+		return
+	}
+	clients: [QUEUED]net.TCP_Socket
+	dialed := 0
+	defer for c in clients[:dialed] {
+		net.close(c)
+	}
+	for &c in clients {
+		socket, dial_error := net.dial_tcp(endpoint)
+		if !testing.expectf(t, dial_error == nil, "dial: %v", dial_error) {
+			return
+		}
+		c = socket
+		dialed += 1
+	}
+	assert(wake(&p.r, &p.task) && start(&p.r) == nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 10 * time.Second), "the accept task ended")
+	assert(wait_idle(&p.r) == nil)
+	testing.expect_value(t, p.first, Resume_Result.Yield)
+	testing.expect_value(t, p.after_first, SERVER_ACCEPT_BATCH)
+	testing.expect_value(t, p.again, Resume_Result.Waiting)
+	testing.expect_value(t, p.after_again, QUEUED)
+}
+
+// After an accept failed for want of a resource (EMFILE, ENFILE, ENOBUFS:
+// .Backoff, server_accept_action's unit test) server_accept arms s._retry.
+// While it holds, the task sleeps instead of calling accept again, though the
+// listener stays readable with a client queued: no busy loop. Once it passes,
+// the queued client is accepted, and the listener stays open throughout.
+@(test)
+server_accept_backs_off_without_accepting_then_resumes :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	Probe :: struct {
+		r:         Runtime,
+		task:      Task,
+		s:         Server,
+		probe:     Server_Admit_Probe,
+		resumes:   int,
+		started:   time.Tick,
+		first:     Resume_Result,
+		waited:    int,
+		accepted:  time.Duration,
+		listening: bool,
+		done:      sync.Sema,
+	}
+	p := new(Probe)
+	defer free(p)
+	assert(init(&p.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&p.r)
+	p.s._runtime = &p.r
+	p.s._allocator = {procedure = server_admit_probe, data = &p.probe}
+	p.s._max = 16
+	p.task = {
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^Probe)data
+			p.resumes += 1
+			if p.resumes == 1 {
+				p.started = time.tick_now()
+				p.s._retry = deadline_after(&p.r, SERVER_ACCEPT_RETRY)
+				p.first = server_accept(&p.s)
+				// Nothing was accepted while the pause holds.
+				p.waited = p.probe.allocs
+				return p.first
+			}
+			result := server_accept(&p.s)
+			if p.probe.allocs == 0 {
+				return result
+			}
+			p.accepted = time.tick_since(p.started)
+			p.listening = p.s._retry == {}
+			_ = close(p.s._listener)
+			return .Done
+		},
+		on_done = proc(data: rawptr) {sync.sema_post(&(cast(^Probe)data).done)},
+	}
+	assert(register(&p.r, &p.task) == nil)
+	listener, error := listen(&p.r, &p.task, {net.IP4_Loopback, 0})
+	if !testing.expect_value(t, error, nil) {
+		return
+	}
+	p.s._listener = listener
+	endpoint, bound := bound_endpoint(listener)
+	if !testing.expect_value(t, bound, nil) {
+		return
+	}
+	client, dial_error := net.dial_tcp(endpoint)
+	if !testing.expectf(t, dial_error == nil, "dial: %v", dial_error) {
+		return
+	}
+	defer net.close(client)
+	assert(wake(&p.r, &p.task) && start(&p.r) == nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 10 * time.Second), "the accept task ended")
+	assert(wait_idle(&p.r) == nil)
+	testing.expect_value(t, p.first, Resume_Result.Waiting)
+	testing.expect_value(t, p.waited, 0)
+	testing.expect_value(t, p.probe.allocs, 1)
+	testing.expectf(t, p.accepted >= SERVER_ACCEPT_RETRY - 5 * time.Millisecond, "accepted after %v, within the pause", p.accepted)
+	testing.expectf(t, p.accepted < SERVER_ACCEPT_RETRY + 2 * time.Second, "accepted after %v", p.accepted)
+	// A sleeping task is resumed by its timer, not spun by the readable
+	// listener.
+	testing.expectf(t, p.resumes <= 4, "%d resumes during the pause", p.resumes)
+	testing.expect(t, p.listening, "the pause was cleared")
+	testing.expect(t, p.s._failure == nil, "the backoff closed the listener")
 }
 
 // memory_limit zero does not shed and does not refuse. At 95% an idle
@@ -210,20 +417,24 @@ server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 	defer delete(s._connections)
 	append(&s._connections, idle)
 	append(&s._connections, busy)
+	// What each connection's task publishes when its resume returns: the
+	// shedding reads only that flag.
+	for conn in ([]^Server_Connection{idle, busy}) {
+		conn.protocol = .HTTP1
+		conn.serving = true
+		conn.idle = server_connection_idle(conn)
+	}
+	testing.expect(t, idle.idle && !busy.idle, "the idle connection published its idleness")
 
 	// Off: a huge gauge neither sheds nor refuses. The probe then refuses the
 	// allocation, which is how the socket gets closed with no runtime.
 	sync.atomic_store(&s._gauge.bytes, i64(1 << 30))
 	s._config.memory_limit = 0
-	off, ok := server_accepted(t)
+	off, off_client, ok := server_accepted(t)
 	if !ok {
 		return
 	}
-	server_admit(s, off)
-	if server_socket_open(off) {
-		net.close(off)
-		testing.expect(t, false, "the probe closed the socket")
-	}
+	testing.expect(t, server_admit_closed(s, off, off_client), "the probe closed the socket")
 	testing.expect_value(t, probe.allocs, 1)
 	testing.expect(t, !sync.atomic_load(&idle.h1._shutdown), "a zero limit shed an idle connection")
 	testing.expect(t, !sync.atomic_load(&busy.h1._shutdown), "a zero limit shed a connection serving a request")
@@ -232,34 +443,27 @@ server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 	probe.allocs = 0
 	s._config.memory_limit = 10_000
 	sync.atomic_store(&s._gauge.bytes, i64(9500))
-	shed, ok2 := server_accepted(t)
+	shed, shed_client, ok2 := server_accepted(t)
 	if !ok2 {
 		return
 	}
-	server_admit(s, shed)
-	if server_socket_open(shed) {
-		net.close(shed)
-		testing.expect(t, false, "the probe closed the socket at 95%")
-	}
+	testing.expect(t, server_admit_closed(s, shed, shed_client), "the probe closed the socket at 95%")
 	testing.expect_value(t, probe.allocs, 1)
 	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed at 95%")
 	testing.expect(t, !sync.atomic_load(&busy.h1._shutdown), "a connection serving a request was shed")
 
 	// 98% of 10000 is 9800. Close before allocating, and do not take a slot.
 	sync.atomic_store(&idle.h1._shutdown, false)
+	sync.atomic_store(&idle.h1._stopping, false)
 	probe.allocs = 0
 	s._handshakes = 0
 	s._config.tls = Accept_TLS_Config{}
 	sync.atomic_store(&s._gauge.bytes, i64(9800))
-	stopped, ok3 := server_accepted(t)
+	stopped, stopped_client, ok3 := server_accepted(t)
 	if !ok3 {
 		return
 	}
-	server_admit(s, stopped)
-	if server_socket_open(stopped) {
-		net.close(stopped)
-		testing.expect(t, false, "a socket past 98% was closed")
-	}
+	testing.expect(t, server_admit_closed(s, stopped, stopped_client), "a socket past 98% was closed")
 	testing.expect_value(t, probe.allocs, 0)
 	testing.expect_value(t, s._handshakes, 0)
 	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed at 98%")
@@ -343,4 +547,164 @@ server_h3_takes_the_tls_client_auth_and_tickets :: proc(t: ^testing.T) {
 			testing.expect(t, p.tickets == &own, "HTTP/3 kept its own tickets")
 		}
 	}
+}
+
+// A cleartext HTTP/2 server whose connections are shed from a thread of
+// their own while they come and go.
+Server_Shed_Run :: struct {
+	r:       Runtime,
+	task:    Task,
+	s:       Server,
+	begin:   Error,
+	port:    int,
+	ready:   sync.Sema,
+	done:    sync.Sema,
+	begun:   bool,
+	shedding: bool,
+	sheds:   int,
+}
+
+// An HTTP/2 client's preface and an empty SETTINGS frame.
+SERVER_SHED_PREFACE :: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+
+server_shed_dial :: proc(port: int) -> (net.TCP_Socket, bool) {
+	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	if error != nil {
+		return {}, false
+	}
+	_ = net.set_option(socket, .Receive_Timeout, 5 * time.Second)
+	preface := SERVER_SHED_PREFACE
+	if _, sent := net.send_tcp(socket, transmute([]u8)preface); sent != nil {
+		net.close(socket)
+		return {}, false
+	}
+
+	return socket, true
+}
+
+// server_shed_idle runs on the accept task or the HTTP/3 listener's, while an
+// HTTP/2 connection may be retiring on its own task (h2_server_destroy frees
+// its requests). The shedding reads only the idleness each connection's task
+// published, so it never reads a facade that is being freed: an idle
+// connection still gets its GOAWAY, and connections that come and go while a
+// thread sheds in a loop retire cleanly (the address sanitizer job turns a read
+// of freed memory into a failure).
+@(test)
+server_sheds_idle_connections_while_they_retire :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	run := new(Server_Shed_Run)
+	defer free(run)
+	testing.expect(t, init(&run.r, {workers = 2, task_capacity = 64, io_capacity = 64}) == nil)
+	testing.expect(t, start(&run.r) == nil)
+	run.task = {
+		data = run,
+		resume = proc(data: rawptr) -> Resume_Result {
+			run := cast(^Server_Shed_Run)data
+			if !run.begun {
+				run.begun = true
+				handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
+					return .Done
+				}
+				config := Server_Config {
+					endpoint  = {net.IP4_Loopback, 0},
+					protocols = {.H2},
+				}
+				run.begin = server_begin(&run.s, &run.task, config, handler, nil)
+				if run.begin != nil {
+					sync.post(&run.ready)
+					return .Done
+				}
+				run.port = server_port(&run.s)
+				sync.post(&run.ready)
+			}
+			return server_resume(&run.s)
+		},
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			return server_cancel(&(cast(^Server_Shed_Run)data).s)
+		},
+		on_done = proc(data: rawptr) {
+			run := cast(^Server_Shed_Run)data
+			server_destroy(&run.s)
+			sync.post(&run.done)
+		},
+	}
+	testing.expect(t, spawn(&run.r, &run.task) == nil)
+	defer {
+		shutdown(&run.r)
+		testing.expect(t, join(&run.r) == nil)
+		testing.expect(t, destroy(&run.r) == nil)
+	}
+	if !testing.expect(t, sync.sema_wait_with_timeout(&run.ready, 10 * time.Second), "the server began") ||
+	   !testing.expectf(t, run.begin == nil, "server_begin: %v", run.begin) {
+		return
+	}
+
+	// An idle connection publishes its idleness and is shed with a GOAWAY.
+	socket, dialed := server_shed_dial(run.port)
+	if !testing.expect(t, dialed, "the client dialed") {
+		return
+	}
+	idle := false
+	began := time.tick_now()
+	for !idle && time.tick_since(began) < 5 * time.Second {
+		sync.lock(&run.s._mutex)
+		for conn in run.s._connections {
+			idle = idle || sync.atomic_load(&conn.idle)
+		}
+		sync.unlock(&run.s._mutex)
+		if !idle {
+			time.sleep(5 * time.Millisecond)
+		}
+	}
+	testing.expect(t, idle, "the HTTP/2 connection published that it is idle")
+	server_shed_idle(&run.s)
+	goaway := false
+	buffer: [4096]u8
+	seen := 0
+	for !goaway && seen + 9 <= len(buffer) {
+		n, error := net.recv_tcp(socket, buffer[seen:])
+		if error != nil || n == 0 {
+			break
+		}
+		seen += n
+		// Walk the frames read so far for a GOAWAY (type 7).
+		at := 0
+		for at + 9 <= seen {
+			length := int(buffer[at]) << 16 | int(buffer[at + 1]) << 8 | int(buffer[at + 2])
+			if buffer[at + 3] == 7 {
+				goaway = true
+				break
+			}
+			at += 9 + length
+		}
+	}
+	net.close(socket)
+	testing.expect(t, goaway, "the shed connection sent a GOAWAY")
+
+	// Connections come and go while another thread sheds in a loop.
+	sync.atomic_store(&run.shedding, true)
+	shedder := thread.create_and_start_with_poly_data(run, proc(run: ^Server_Shed_Run) {
+		for sync.atomic_load(&run.shedding) {
+			server_shed_idle(&run.s)
+			sync.atomic_add(&run.sheds, 1)
+		}
+	})
+	for i in 0 ..< 200 {
+		client, ok := server_shed_dial(run.port)
+		if !ok {
+			continue
+		}
+		if i % 2 == 0 {
+			// Wait for the server's SETTINGS, so the connection is serving.
+			_, _ = net.recv_tcp(client, buffer[:])
+		}
+		net.close(client)
+	}
+	sync.atomic_store(&run.shedding, false)
+	thread.join(shedder)
+	thread.destroy(shedder)
+	testing.expect(t, sync.atomic_load(&run.sheds) > 0, "the shedding thread ran")
+
+	server_shutdown(&run.s, {})
+	testing.expect(t, sync.sema_wait_with_timeout(&run.done, 20 * time.Second), "the server retired every connection")
 }

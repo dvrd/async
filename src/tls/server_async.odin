@@ -30,7 +30,9 @@ Server_Async_Init_Error :: enum {
 
 Server_Async_Config :: struct {
 	// The certificates to serve (Go's Certificates): the only one, or the
-	// first whose leaf names the server the client asks for, else the first.
+	// first whose leaf names the server the client asks for and whose key
+	// signs with a scheme it offers (client_hello_supports_certificate); when
+	// none does, the first that names it, else the first.
 	// Borrowed until the connection closes.
 	certificates:                           []^Certificate,
 	// Chooses the certificate instead (Go's GetCertificate); nil from it falls
@@ -74,6 +76,7 @@ Server_Async_Send :: enum {
 	Data,
 	Key_Update,
 	Notify,
+	// The fatal alert, or the 400 that answers Record_Error.Plaintext_HTTP in its place.
 	Fatal_Alert,
 }
 
@@ -712,7 +715,15 @@ server_async_shutdown_drive :: proc(s: ^Server_Async_Conn) {
 	}
 	if s._fatal_alert_allowed && !s._fatal_alert_sent {
 		s._fatal_alert_allowed = false
-		if server_async_send_record(s, .Alert, []u8{2, s._fatal_alert}, .Fatal_Alert, s._close_deadline) {
+		sent: bool
+		if s._detail == Error(Record_Error.Plaintext_HTTP) {
+			// What Go's net/http answers a client that spoke plaintext HTTP to
+			// a TLS port: a client of HTTP shows it, where an alert says nothing.
+			sent = server_async_send_raw(s, transmute([]u8)string(SERVER_PLAINTEXT_HTTP_ANSWER), .Fatal_Alert, s._close_deadline)
+		} else {
+			sent = server_async_send_record(s, .Alert, []u8{2, s._fatal_alert}, .Fatal_Alert, s._close_deadline)
+		}
+		if sent {
 			return
 		}
 	}
@@ -760,6 +771,9 @@ server_async_shutdown_drive :: proc(s: ^Server_Async_Conn) {
 // The alert a server sends for the failure that ended the connection.
 @(private)
 server_async_alert :: proc(detail: Error) -> u8 {
+	if alert, ok := server_peer_failure_alert(detail); ok {
+		return u8(alert)
+	}
 	switch detail {
 	case .No_Common_Protocol:
 		return 120
@@ -775,7 +789,7 @@ server_async_alert :: proc(detail: Error) -> u8 {
 		return 20
 	case .Invalid_Record_Version:
 		return 70
-	case .Ciphertext_Oversized, .Record_Oversized:
+	case .Ciphertext_Oversized, .Record_Oversized, .Inner_Plaintext_Oversized:
 		return 22
 	case .Wrong_Level, .Invalid_Post_Handshake:
 		return 10
@@ -1067,17 +1081,16 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 	if s._rx_header_used == 5 && s._rx_expected == 0 {
 		h, e := record_header_decode(s._rx_header)
 		if e != nil {
+			// A plaintext HTTP request where the first record was due is
+			// answered with a 400 rather than an alert (server_async_shutdown_drive).
+			if s._phase == .Handshaking && s._handshake_records == 0 && record_header_looks_like_http(s._rx_header) {
+				e = Record_Error.Plaintext_HTTP
+			}
 			server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 			return {}, false
 		}
-		if h.legacy_version != LEGACY_TLS_1_2 &&
-		   !(s._phase == .Handshaking &&
-				   !s._ccs_allowed &&
-				   h.content_type == .Handshake &&
-				   h.legacy_version == LEGACY_TLS_1_0) {
-			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Record_Version)
-			return {}, false
-		}
+		// legacy_record_version is not checked: RFC 8446 section 5.1 says it
+		// MUST be ignored for all purposes, and this server speaks only TLS 1.3.
 		if h.content_type == .Application_Data {
 			// 0-RTT records that follow a HelloRetryRequest are skipped unread.
 			if !s._read_keys && !(s._phase == .Handshaking && s._early_skip && server_retry_active(&s._engine)) {
@@ -1219,6 +1232,27 @@ server_async_send_record :: proc(
 		copy(s._tx_wire[5:], body)
 		n = 5 + len(body)
 	}
+	server_async_send_wire(s, n, kind, deadline)
+	return true
+}
+
+// The answer to a plaintext HTTP request on the TLS port (Record_Error.Plaintext_HTTP).
+@(private)
+SERVER_PLAINTEXT_HTTP_ANSWER :: "HTTP/1.0 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nClient sent an HTTP request to an HTTPS server.\n"
+
+// Sends bytes as they are, outside any record.
+@(private)
+server_async_send_raw :: proc(s: ^Server_Async_Conn, bytes: []u8, kind: Server_Async_Send, deadline: time.Time) -> bool {
+	if !server_async_grant(s, &s._tx_wire, RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE) {
+		return false
+	}
+	server_async_send_wire(s, copy(s._tx_wire, bytes), kind, deadline)
+	return true
+}
+
+// Writes the first n bytes of s._tx_wire.
+@(private)
+server_async_send_wire :: proc(s: ^Server_Async_Conn, n: int, kind: Server_Async_Send, deadline: time.Time) {
 	s._tx_kind, s._tx_size = kind, n
 	e := net.async_write(s._transport, &s._tx, s._tx_wire[:n], deadline_tick(deadline))
 	if e != nil {
@@ -1228,7 +1262,6 @@ server_async_send_record :: proc(
 		s._tx_done = true
 		server_async_queue(s)
 	}
-	return true
 }
 
 @(private)

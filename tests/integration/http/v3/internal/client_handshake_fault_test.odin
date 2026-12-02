@@ -42,6 +42,11 @@ Handshake_Fault :: enum {
 	Padding_Only,
 	Ack_Only,
 	Sparse_Crypto,
+	// A byte past the end of the server's Initial CRYPTO stream (after the
+	// ServerHello), and past the end of its Handshake stream (after the
+	// Finished): RFC 9001 section 4.1.3 makes either a PROTOCOL_VIOLATION.
+	Initial_Trailing_Crypto,
+	Handshake_Trailing_Crypto,
 }
 
 // The handshake survives these.
@@ -50,6 +55,8 @@ HANDSHAKE_FAULT_POSITIVE :: bit_set[Handshake_Fault]{.Bad_Tag, .Invalid_Initial,
 // FAULT_HOLD, so in that window the client has nothing but the crafted packet
 // to acknowledge.
 HANDSHAKE_FAULT_CONTROLS :: bit_set[Handshake_Fault]{.Padding_Only, .Ack_Only}
+// The rest of the server's flight still reaches the client.
+HANDSHAKE_FAULT_FORWARD :: HANDSHAKE_FAULT_POSITIVE + {.Initial_Trailing_Crypto, .Handshake_Trailing_Crypto}
 FAULT_HOLD :: 400 * time.Millisecond
 // The bytes of the server's Handshake CRYPTO stream the sparse frames copy:
 // offsets 1, 3, ..., 65.
@@ -116,6 +123,9 @@ handshake_fault_payload :: proc(fault: Handshake_Fault, dst: []u8) -> (n: int, c
 		// Acknowledges the client's first Initial, which it did send.
 		put(dst, &n, 0x02, 0x00, 0x00, 0x00, 0x00)
 	case .Sparse_Crypto:
+	case .Initial_Trailing_Crypto, .Handshake_Trailing_Crypto:
+		// The CRYPTO frame is written where the stream ends.
+		code = 0x0a
 	}
 
 	return
@@ -150,6 +160,9 @@ Fault_Peer :: struct {
 	closes:         int,
 	close_code:     u64,
 	failure:        string,
+	// Forward the server's datagrams untouched and only read what the client
+	// sends: the client fails on its own (an untrusted certificate).
+	passthrough:    bool,
 }
 
 fault_peer_live :: proc(p: ^Fault_Peer) -> ^Live {
@@ -214,6 +227,12 @@ fault_from_server :: proc(p: ^Fault_Peer, data: []u8) {
 		return
 	}
 
+	if p.passthrough {
+		p.injected = true
+		fault_send(p, data)
+		return
+	}
+
 	if p.injected {
 		if p.held_n > 0 && !p.released {
 			if p.held_n == len(p.held) {
@@ -226,7 +245,7 @@ fault_from_server :: proc(p: ^Fault_Peer, data: []u8) {
 			return
 		}
 
-		if p.fault in HANDSHAKE_FAULT_POSITIVE {
+		if p.fault in HANDSHAKE_FAULT_FORWARD {
 			fault_send(p, data)
 		}
 
@@ -285,6 +304,25 @@ fault_from_server :: proc(p: ^Fault_Peer, data: []u8) {
 
 		p.held_len[0] = copy(p.held[0][:], data)
 		p.held_n = 1
+	case .Initial_Trailing_Crypto:
+		// Ahead of the genuine datagram, a padded Initial whose one CRYPTO
+		// byte follows the ServerHello: the client finds it behind the
+		// ServerHello once that arrives.
+		n = live_write_crypto(plain[:], u64(s.send_n[0]), []u8{0x02})
+		n = 1100
+		bn = fault_seal(p, s, 0, plain[:n], bad[:])
+		p.injected = true
+		p.injected_at = time.tick_now()
+		fault_send(p, bad[:bn])
+		fault_send(p, data)
+		return
+	case .Handshake_Trailing_Crypto:
+		// One CRYPTO byte (a NewSessionTicket's type) after the Finished,
+		// ahead of the flight; the whole flight follows.
+		n = live_write_crypto(plain[:], u64(s.send_n[1]), []u8{0x04})
+		bn = fault_seal(p, s, 1, plain[:n], bad[:])
+		cn = copy(combined[:], bad[:bn])
+		cn += copy(combined[cn:], data)
 	case .Invalid_Initial:
 		bn = fault_seal(p, s, 0, plain[:n], bad[:], transmute([]u8)string("badcid!!"))
 		cn = copy(combined[:], bad[:bn])
@@ -448,7 +486,11 @@ Fault_Outcome :: struct {
 	elapsed: time.Duration,
 }
 
-handshake_fault_run :: proc(t: ^testing.T, p: ^Fault_Peer) -> Fault_Outcome {
+handshake_fault_run :: proc(
+	t: ^testing.T,
+	p: ^Fault_Peer,
+	roots_pem: []u8 = #load("../../../tests/testdata/credentials/rsa2048-valid.pem"),
+) -> Fault_Outcome {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	p.listener.config = {
@@ -473,7 +515,7 @@ handshake_fault_run :: proc(t: ^testing.T, p: ^Fault_Peer) -> Fault_Outcome {
 		}
 	})
 	roots: tls.Cert_Pool
-	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+	if added, roots_error := tls.cert_pool_parse(&roots, roots_pem); !added || roots_error != nil {
 		panic("the trust roots did not load")
 	}
 	defer tls.cert_pool_destroy(&roots)
@@ -595,4 +637,20 @@ h3_client_handshake_faults :: proc(t: ^testing.T) {
 			handshake_fault_check(t, fault)
 		}
 	}
+}
+
+// A client that refuses the server's certificate tells the server why:
+// CONNECTION_CLOSE with CRYPTO_ERROR, 0x0100 plus the TLS alert (RFC 9001
+// section 4.8), in a Handshake packet, before it sends any request.
+@(test)
+h3_client_refuses_an_untrusted_server_with_crypto_error :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	p := new(Fault_Peer)
+	defer free(p)
+	p.passthrough = true
+	o := handshake_fault_run(t, p, #load("../../../tests/testdata/mtls/root.pem"))
+	testing.expectf(t, o.result.error == .Certificate && !o.result.sent, "error=%v sent=%v reason=%s", o.result.error, o.result.sent, string(o.result.reason[:o.result.reason_len]))
+	testing.expect_value(t, p.probe.calls, 0)
+	testing.expectf(t, p.closes > 0 && p.close_code == 0x100 + 48, "closes=%d code=0x%x", p.closes, p.close_code)
+	testing.expectf(t, o.elapsed < 5 * time.Second, "took %v", o.elapsed)
 }

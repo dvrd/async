@@ -105,9 +105,12 @@ server_handshake_start_flight :: proc(
 // server_handshake_select_certificate chooses the certificate to answer the
 // ClientHello of the pending flight with, as Go's Config.getCertificate:
 // get_certificate's choice when it is set (with certificates empty or the
-// client naming a server); otherwise the only certificate, or the first whose
-// leaf names the server the client asked for, else the first. Nil when there
-// is none to serve: start_flight then fails with Certificate_Error.No_Certificates.
+// client naming a server); otherwise the only certificate, or the first that
+// client_hello_supports_certificate accepts (its leaf names the server the
+// client asked for and its key signs with a scheme the client offers); when
+// none does, the first whose leaf names the server, else the first. Nil when
+// there is none to serve: start_flight then fails with
+// Certificate_Error.No_Certificates.
 @(require_results)
 server_handshake_select_certificate :: proc(
 	owner: ^Server_Handshake,
@@ -145,8 +148,56 @@ anti_replay_init :: proc(
 	return anti_replay_error(engine_anti_replay_init(owner, capacity, allocator))
 }
 
+// The alert for a ClientHello version or compression the server refuses, and
+// for a client that did not authenticate (RFC 8446 section 6.2): an empty
+// Certificate under Require_And_Verify_Client_Cert is certificate_required
+// (section 4.4.2.4), a chain is answered as the client's own chain errors
+// are (socket_chain_error), a CertificateVerify that does not verify is
+// decrypt_error, and a message other than the one due unexpected_message.
+// ok is false for any other failure.
+@(private, require_results)
+server_peer_failure_alert :: proc(failure: Error) -> (alert: Alert_Description, ok: bool) {
+	if cause, chain := failure.(x509.Error); chain {
+		return error_to_alert(socket_chain_error(cause)), true
+	}
+	#partial switch cause in failure {
+	case Hello_Error:
+		#partial switch cause {
+		case .Unsupported_TLS_Version:
+			return .Protocol_Version, true
+		case .Invalid_Compression:
+			return .Illegal_Parameter, true
+		}
+	case Handshake_Error:
+		#partial switch cause {
+		case .Truncated, .Length_Mismatch, .Message_Oversized:
+			// A client Certificate whose lengths disagree.
+			return .Decode_Error, true
+		}
+	case Authentication_Error:
+		#partial switch cause {
+		case .Empty_Certificate_List:
+			return .Certificate_Required, true
+		case .Unexpected_Handshake_Type:
+			return .Unexpected_Message, true
+		case .Certificate_Verify_Length_Mismatch, .Too_Many_Certificates:
+			return .Decode_Error, true
+		case .Unsupported_Signature_Scheme, .Invalid_Certificate_Context, .Unsupported_Certificate_Extension:
+			return .Illegal_Parameter, true
+		case .Invalid_Signature, .Signature_Key_Mismatch, .Invalid_Public_Key:
+			return .Decrypt_Error, true
+		case:
+			return .Bad_Certificate, true
+		}
+	}
+	return .Internal_Error, false
+}
+
 @(private, require_results)
 server_handshake_error :: proc(failure: Error) -> Error {
+	if alert, ok := server_peer_failure_alert(failure); ok {
+		return alert_to_error(.Fatal, alert)
+	}
 	// Invalid_State, Invalid_Config, Limit_Exceeded, Cancelled and
 	// Entropy_Unavailable are the facade's already, and so is what the
 	// Certificate refused.
@@ -254,9 +305,14 @@ Server_Handshake_Config :: struct {
 	max_extensions:         int,
 	client_auth:            ^Client_Auth_Config,
 	tickets:                ^Server_Ticket_Config,
-	// Suites and groups the engine may select. The zero value keeps
-	// TLS_AES_128_GCM_SHA256 over X25519 or P-256.
+	// Suites and groups the engine may select. The zero value takes any of
+	// the three TLS 1.3 suites over X25519 or P-256 (TLS_AES_128_GCM_SHA256
+	// alone for a QUIC ClientHello).
 	offer:                  Server_Offer,
+	// The curves the engine's key exchange selects from, in its order of
+	// preference, in place of the offer's groups; empty takes the offer's.
+	// A curve the client listed without a share costs a HelloRetryRequest.
+	curve_preferences:      []ecdh.Curve,
 }
 
 SERVER_HANDSHAKE_DEFAULT_CONFIG :: Server_Handshake_Config {
@@ -265,6 +321,7 @@ SERVER_HANDSHAKE_DEFAULT_CONFIG :: Server_Handshake_Config {
 	nil,
 	nil,
 	.Compatible,
+	nil,
 }
 
 // All fields are tentative offers, never authenticated negotiated parameters.
@@ -331,8 +388,11 @@ server_client_hello_info :: proc(owner: ^Server_Handshake, hello: ^Client_Hello_
 	hello.signature_schemes = hello._schemes[:schemes]
 }
 
-// Go's Config.getCertificate, with a certificate's leaf naming the server as
-// what makes it the client's choice among several.
+// Go's Config.getCertificate: get_certificate's choice when it makes one, the
+// only certificate, else the first the client can use
+// (client_hello_supports_certificate). When none is, the first whose leaf
+// names the server, else the first: its handshake then fails on what the
+// client cannot verify.
 @(private)
 certificate_select :: proc(
 	certificates: []^Certificate,
@@ -348,15 +408,59 @@ certificate_select :: proc(
 	if len(certificates) == 0 {
 		return nil
 	}
-	if len(certificates) == 1 || len(hello.server_name) == 0 {
+	if len(certificates) == 1 {
 		return certificates[0]
 	}
 	for cert in certificates {
-		if certificate_names(cert, hello.server_name) {
+		if client_hello_supports_certificate(hello, cert) {
 			return cert
 		}
 	}
+	if len(hello.server_name) > 0 {
+		for cert in certificates {
+			if certificate_names(cert, hello.server_name) {
+				return cert
+			}
+		}
+	}
 	return certificates[0]
+}
+
+// client_hello_supports_certificate reports whether cert can answer hello, as
+// Go's ClientHelloInfo.SupportsCertificate: its current leaf names the server
+// the client asked for (when it named one), and the client's
+// signature_algorithms list the scheme its key signs CertificateVerify with
+// (RFC 8446 section 4.4.2.2). As in Go, signature_algorithms_cert and the
+// signatures on the chain are not checked: the client's verification decides
+// those. A Get_Certificate callback can use it to choose among its own.
+client_hello_supports_certificate :: proc(hello: ^Client_Hello_Info, cert: ^Certificate) -> bool {
+	if hello == nil || cert == nil {
+		return false
+	}
+	lease, credential, error := certificate_pin(cert)
+	if error != nil {
+		return false
+	}
+	defer _ = certificate_release(cert, &lease)
+	scheme := credential_signature_scheme(credential)
+	if scheme == .None {
+		return false
+	}
+	offered := false
+	for s in hello.signature_schemes {
+		if s == u16(scheme) {
+			offered = true
+			break
+		}
+	}
+	if !offered {
+		return false
+	}
+	if len(hello.server_name) > 0 {
+		leaf := &(cast(^Credential_Owner)credential).certs[0]
+		return x509.verify_hostname(leaf, hello.server_name) == .None
+	}
+	return true
 }
 
 // Whether the current leaf of cert names host (its SAN, RFC 6125).
@@ -637,7 +741,12 @@ engine_server_handshake_feed :: proc(
 	if decoded == .None {
 		// Tickets carry SHA-256 PSKs, so a ticket-issuing server keeps to the
 		// SHA-256 suites.
-		selection, decoded = server_client_hello_negotiate(hello, owner._config.offer, owner._config.tickets != nil)
+		selection, decoded = server_client_hello_negotiate(
+			hello,
+			owner._config.offer,
+			owner._config.tickets != nil,
+			owner._config.curve_preferences,
+		)
 	}
 	retry := owner._phase == .Retry_Client_Hello
 	if retry {
@@ -657,6 +766,12 @@ engine_server_handshake_feed :: proc(
 		}
 		if decoded == .Limit {
 			e = .Limit_Exceeded
+		}
+		if decoded == .Unsupported_Version {
+			e = Hello_Error.Unsupported_TLS_Version
+		}
+		if decoded == .Invalid_Compression {
+			e = Hello_Error.Invalid_Compression
 		}
 		server_handshake_fail(owner, e)
 		return consumed, .Terminal, e
@@ -874,6 +989,12 @@ Server_Hello_Codec_Status :: enum {
 	Unsupported,
 	Limit,
 	Retry_Required, // Selected group offered without a share; owner may send one HRR.
+	// No TLS 1.3 in supported_versions, or a legacy_version of SSL 3.0 or
+	// lower (RFC 8446 appendix D): protocol_version.
+	Unsupported_Version,
+	// Compression methods other than the one null method (section 4.1.2):
+	// illegal_parameter.
+	Invalid_Compression,
 }
 
 Server_Client_Hello_Limits :: struct {
@@ -936,7 +1057,11 @@ server_client_hello_decode :: proc(wire: []u8, limits := Server_Client_Hello_Lim
 	if probe == .Need_Input {return {}, .Malformed}
 	if probe != .None {return {}, probe}
 	if len(wire) != size || size < 45 {return {}, .Malformed}
-	if hello_u16(wire, 4) != 0x0303 {return {}, .Malformed}
+	// legacy_version is not negotiated on when supported_versions is present
+	// (RFC 8446 section 4.2.1); SSL 3.0 and lower are refused outright
+	// (appendix D.5), and without TLS 1.3 in supported_versions any value
+	// is (appendix D.2).
+	if hello_u16(wire, 4) <= 0x0300 {return {}, .Unsupported_Version}
 	hello.wire, hello.random = wire, wire[6:38]
 	at := 39
 	session_size := int(wire[38])
@@ -947,8 +1072,13 @@ server_client_hello_decode :: proc(wire: []u8, limits := Server_Client_Hello_Lim
 	cipher_size := int(hello_u16(wire, at)); at += 2
 	if cipher_size < 2 || cipher_size%2 != 0 || cipher_size > len(wire)-at {return {}, .Malformed}
 	hello.cipher_suites = wire[at:at+cipher_size]; at += cipher_size
-	if len(wire)-at < 2 || wire[at] != 1 || wire[at+1] != 0 {return {}, .Malformed}
-	at += 2
+	if len(wire)-at < 1 {return {}, .Malformed}
+	compression_size := int(wire[at]); at += 1
+	if compression_size < 1 || compression_size > len(wire)-at {return {}, .Malformed}
+	// Judged once the version is known: a TLS 1.2 ClientHello is refused
+	// for its version first.
+	compression_null := compression_size == 1 && wire[at] == 0
+	at += compression_size
 	if len(wire)-at < 2 {return {}, .Malformed}
 	extension_size := int(hello_u16(wire, at)); at += 2
 	if extension_size != len(wire)-at {return {}, .Malformed}
@@ -1004,9 +1134,12 @@ server_client_hello_decode :: proc(wire: []u8, limits := Server_Client_Hello_Lim
 				length := int(hello_u16(list,n+1)); n += 3
 				if length == 0 || length > len(list)-n {return {}, .Malformed}
 				if name_kind == 0 {
-					hello.server_name = list[n:n+length]
-					// RFC 6066 host_name is ASCII DNS, no trailing dot/IP.
-					if !server_hello_dns_name_valid(hello.server_name) {return {}, .Malformed}
+					// RFC 6066 section 3 forbids a client to send an IP
+					// literal and wants an ASCII DNS name. A name that breaks
+					// those rules is read as no SNI rather than refused: the
+					// default certificate answers and the host sees no name,
+					// as Go and BoringSSL do. Only the framing is an error.
+					if server_hello_dns_name_valid(list[n:n+length]) {hello.server_name = list[n:n+length]}
 				}
 				n += length
 			}
@@ -1048,6 +1181,10 @@ server_client_hello_decode :: proc(wire: []u8, limits := Server_Client_Hello_Lim
 		}
 		if !valid {return {}, .Malformed}
 	}
+	// Before the checks of a TLS 1.3 offer, which a TLS 1.2 ClientHello
+	// (supported_groups without key_share, say) would fail as malformed.
+	if !server_hello_offer_contains(hello.versions, VERSION_TLS_1_3) {return {}, .Unsupported_Version}
+	if !compression_null {return {}, .Invalid_Compression}
 	if hello.has_psk && len(hello.psk_modes) == 0 || hello.early_data && !hello.has_psk {return {}, .Malformed}
 	// RFC 8446 4.2.8: key_share requires supported_groups; each entry must
 	// occur in supported_groups in the same relative order, without repeats.
@@ -1070,9 +1207,6 @@ server_client_hello_decode :: proc(wire: []u8, limits := Server_Client_Hello_Lim
 		group_cursor += 2
 		n += length
 	}
-	// Missing TLS 1.3/certificate offers are unsupported policy, allowing a
-	// well-formed PSK-only offer to be classified without pretending to select it.
-	if !server_hello_offer_contains(hello.versions, VERSION_TLS_1_3) {return {}, .Unsupported}
 	return hello, .None
 }
 
@@ -1088,7 +1222,7 @@ server_hello_dns_name_valid :: proc(name: []u8) -> bool {
 			label = 0
 			continue
 		}
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {return false}
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {return false}
 		if label == 0 && c == '-' {return false}
 		label += 1
 		if label > 63 {return false}
@@ -1116,13 +1250,15 @@ server_hello_psk_valid :: proc(identities, binders: []u8) -> bool {
 }
 
 // Conservative full-handshake offer selection only. It neither authenticates
-// keys nor admits a certificate chain. D153 must match the actual chain's
-// signature metadata against signature_algorithms_cert (fallback: algorithms).
+// keys nor admits a certificate chain: start_flight checks the key's
+// CertificateVerify scheme, and sends the chain whatever
+// signature_algorithms_cert names (RFC 8446 section 4.4.2.2, as Go).
 // No PSK, 0-RTT, ALPN selection, QUIC binding, or HRR state is implemented here.
 server_client_hello_negotiate :: proc(
 	hello: Server_Client_Hello_View,
 	offer: Server_Offer = .Compatible,
 	sha256_only: bool = false,
+	preferred: []ecdh.Curve = nil,
 ) -> (
 	Server_Client_Hello_Selection,
 	Server_Hello_Codec_Status,
@@ -1154,6 +1290,18 @@ server_client_hello_negotiate :: proc(
 	// otherwise the first common group, which costs one HelloRetryRequest.
 	// The Compatible offer keeps its strict order: X25519, then P-256.
 	groups := server_offer_groups(offer)
+	preferred_groups: [len(ecdh.Curve)]Named_Group
+	if len(preferred) > 0 {
+		count := 0
+		for curve in preferred {
+			group := server_curve_group(curve)
+			if group != .Unallocated_RESERVED && !named_group_offered(preferred_groups[:count], group) {
+				preferred_groups[count] = group
+				count += 1
+			}
+		}
+		groups = preferred_groups[:count]
+	}
 	listed := Named_Group.Unallocated_RESERVED
 	for group in groups {
 		if !server_hello_offer_contains(hello.groups, u16(group)) {
@@ -1200,6 +1348,13 @@ server_negotiate_cipher :: proc(
 	bool,
 ) {
 	suites := server_offer_cipher_suites(offer)
+	// RFC 8446 section 9.1: AES-256-GCM and ChaCha20-Poly1305 SHOULD be
+	// implemented. Over TCP the Compatible offer takes any of the three; a
+	// QUIC ClientHello, which always carries quic_transport_parameters (RFC
+	// 9001 section 8.2), keeps AES-128-GCM, the suite of the packet keys.
+	if offer == .Compatible && !hello.has_quic_transport_parameters {
+		suites = CIPHER_SUITES
+	}
 	for at := 0; at + 1 < len(hello.cipher_suites); at += 2 {
 		suite := Cipher_Suite(hello_u16(hello.cipher_suites, at))
 		if !cipher_suite_offered(suites, suite) {
@@ -1693,10 +1848,11 @@ engine_server_handshake_start_flight :: proc(
 		return .Unsupported_Offer
 	}
 	owner._selection.signature = cast(Signature_Scheme)u16(scheme)
-	offers := owner._hello.signature_algorithms_cert
-	if len(offers) == 0 {
-		offers = owner._hello.signature_algorithms
-	}
+	// The chain is sent whatever signature_algorithms_cert names, as Go's
+	// crypto/tls sends it: RFC 8446 section 4.4.2.2 has a server that cannot
+	// match the client's list send a chain of its choice, and the client's
+	// verification decides. Only the CertificateVerify scheme above is bound
+	// to the client's offer.
 	count := credential_certificate_count(credential)
 	if count < 1 || count > 16 {
 		// A chain that is empty or longer than a Certificate message takes.
@@ -1706,47 +1862,9 @@ engine_server_handshake_start_flight :: proc(
 	total := 0
 	for index in 0 ..< count {
 		der, de := credential_certificate_der(credential, index)
-		metadata, me := credential_certificate_algorithms(credential, index)
-		if de != nil || me != nil {
-			if de == nil do de = me
+		if de != nil {
 			server_handshake_fail(owner, de)
 			return de
-		}
-		// Conservative chain profile: RSA PKCS1 SHA256/384/512, PSS SHA256
-		// with an RSAE issuer, or ECDSA SHA256/P-256. Signature policy is separate
-		// from the leaf's CertificateVerify key. Even roots must match here.
-		scheme := server_flight_certificate_scheme(metadata.signature)
-		if metadata.signature == .ECDSA_SHA256 || metadata.signature == .RSA_PSS {
-			issuer_index := min(index + 1, count - 1)
-			issuer, ie := credential_certificate_algorithms(credential, issuer_index)
-			if ie != nil {
-				server_handshake_fail(owner, ie)
-				return ie
-			}
-			if metadata.signature == .ECDSA_SHA256 {
-				if issuer.subject_key != .ECDSA_P256 {
-					server_handshake_fail(owner, .Unsupported_Offer)
-					return .Unsupported_Offer
-				}
-			} else {
-				parameters, pe := credential_certificate_pss_parameters(credential, index)
-				if pe != nil {
-					server_handshake_fail(owner, pe)
-					return pe
-				}
-				if issuer.subject_key != .RSA ||
-				   parameters.digest != .SHA256 ||
-				   parameters.mgf_digest != .SHA256 ||
-				   parameters.salt_length != 32 {
-					server_handshake_fail(owner, .Unsupported_Offer)
-					return .Unsupported_Offer
-				}
-				scheme = 0x0804
-			}
-		}
-		if scheme == 0 || !server_hello_offer_contains(offers, scheme) {
-			server_handshake_fail(owner, .Unsupported_Offer)
-			return .Unsupported_Offer
 		}
 		if len(der) == 0 || len(der) > 0xffffff - 5 || total > 0xffffff - 4 - 5 - len(der) {
 			server_handshake_fail(owner, .Limit_Exceeded)
@@ -1757,22 +1875,6 @@ engine_server_handshake_start_flight :: proc(
 	owner._flight.count, owner._flight.certificate_bytes = count, total
 	owner._flight.stage = .Hello
 	return nil
-}
-
-@(private)
-server_flight_certificate_scheme :: proc(algorithm: x509.Signature_Algorithm) -> u16 {
-	#partial switch algorithm {
-	case .ECDSA_SHA256:
-		return 0x0403
-	case .RSA_SHA256:
-		return 0x0401
-	case .RSA_SHA384:
-		return 0x0501
-	case .RSA_SHA512:
-		return 0x0601
-	case:
-		return 0
-	}
 }
 
 @(private)
@@ -1837,7 +1939,8 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Error {
 			kind      = .Early_Traffic_Secret,
 			level     = .Application,
 			direction = .Read,
-			cipher    = .TLS_AES_128_GCM_SHA256,
+			// 0-RTT is accepted only under the ticket's own suite.
+			cipher    = Cipher_Suite(state.claims.cipher),
 			secret    = state.early_secret[:],
 		}
 		return nil
@@ -1873,7 +1976,7 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Error {
 		if owner._config.client_auth == nil || owner._config.client_auth.client_auth == .No_Client_Cert {
 			return server_flight_next(owner)
 		}
-		wire := [?]u8{13, 0, 0, 15, 0, 0, 12, 0, 13, 0, 8, 0, 6, 8, 4, 4, 3, 8, 7}
+		wire := SERVER_CERTIFICATE_REQUEST
 		return server_flight_bytes(owner, mem.slice_ptr(cast(^u8)(cast(rawptr)&wire), len(wire)))
 	case .Certificate_Header:
 		header: [8]u8
@@ -2050,6 +2153,23 @@ server_flight_curve :: proc(group: Named_Group) -> ecdh.Curve {
 
 	// X25519, and the classical half of X25519MLKEM768.
 	return .X25519
+}
+
+// The group of a curve of Server_Handshake_Config.curve_preferences.
+@(private)
+server_curve_group :: proc(curve: ecdh.Curve) -> Named_Group {
+	switch curve {
+	case .Invalid:
+	case .SECP256R1:
+		return .Secp256r1
+	case .SECP384R1:
+		return .Secp384r1
+	case .X25519:
+		return .X25519
+	case .X448:
+		return .X448
+	}
+	return .Unallocated_RESERVED
 }
 
 // Private deterministic seam; production uses OS-generated keys through the
@@ -2329,17 +2449,17 @@ server_client_auth_clear :: proc(owner: ^Server_Handshake) {
 }
 
 @(private)
-server_client_auth_verify_chain :: proc(owner: ^Server_Handshake, message: []u8) -> bool {
+server_client_auth_verify_chain :: proc(owner: ^Server_Handshake, message: []u8) -> Error {
 	auth := owner._client_auth
 	certs, e := engine_server_certificates_parse(message, owner._allocator)
 	if e != nil {
-		return false
+		return e
 	}
 	auth.certs = certs
 	leaf := &auth.certs.chain[0]
 	owner._peer_expires = time.to_unix_seconds(leaf.not_after)
 	if leaf.has_key_usage && .Digital_Signature not_in leaf.key_usage {
-		return false
+		return Authentication_Error.Invalid_Certificate_Usage
 	}
 	inter: [MAX_SERVER_CERTIFICATES - 1]^x509.Certificate
 	for i in 1 ..< certs.count {inter[i - 1] = &auth.certs.chain[i]}
@@ -2359,24 +2479,55 @@ server_client_auth_verify_chain :: proc(owner: ^Server_Handshake, message: []u8)
 		owner._allocator,
 	)
 	if ce != .None {
-		return false
+		return ce
 	}
 	delete(chain, owner._allocator)
-	return true
+	return nil
+}
+
+// The schemes a client's CertificateVerify may use: every TLS 1.3 scheme
+// authentication_signature_check verifies (RSASSA-PKCS1-v1_5 is for
+// certificates only, RFC 8446 section 4.4.3). The certificates of its chain
+// may also be signed with PKCS#1 v1.5, which signature_algorithms_cert adds
+// (section 4.2.3), as Go's server lists them.
+@(rodata)
+@(private)
+SERVER_CLIENT_VERIFY_SCHEMES := []Signature_Scheme {
+	.Ecdsa_Secp256r1_Sha256,
+	.Ecdsa_Secp384r1_Sha384,
+	.Rsa_Pss_Rsae_Sha256,
+	.Rsa_Pss_Rsae_Sha384,
+	.Rsa_Pss_Rsae_Sha512,
+	.Ed25519,
+}
+
+// CertificateRequest (RFC 8446 section 4.3.2): an empty context,
+// signature_algorithms with SERVER_CLIENT_VERIFY_SCHEMES and
+// signature_algorithms_cert with those and rsa_pkcs1_sha256/384/512. A
+// client whose key signs with any of them can answer; with only the first
+// three, one with a P-384 or a PSS-SHA384 key had nothing to send.
+@(private)
+SERVER_CERTIFICATE_REQUEST :: [?]u8 {
+	13, 0, 0, 45, // CertificateRequest, 45 bytes.
+	0, // certificate_request_context
+	0, 42, // extensions
+	0, 13, 0, 14, 0, 12, 4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 8, 7,
+	0, 50, 0, 20, 0, 18, 4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 8, 7, 4, 1, 5, 1, 6, 1,
 }
 
 @(private)
-server_client_auth_verify_signature :: proc(owner: ^Server_Handshake, message: []u8) -> bool {
+server_client_auth_verify_signature :: proc(owner: ^Server_Handshake, message: []u8) -> Error {
 	if len(message) < 8 || message[0] != 15 || handshake_body_size(message) + 4 != len(message) {
-		return false
+		return Authentication_Error.Certificate_Verify_Length_Mismatch
 	}
 	n := int(authentication_u16(message, 6))
 	if n == 0 || n != len(message) - 8 {
-		return false
+		return Authentication_Error.Certificate_Verify_Length_Mismatch
 	}
 	scheme := Signature_Scheme(authentication_u16(message, 4))
-	if scheme != .Rsa_Pss_Rsae_Sha256 && scheme != .Ecdsa_Secp256r1_Sha256 && scheme != .Ed25519 {
-		return false
+	if !signature_scheme_offered(SERVER_CLIENT_VERIFY_SCHEMES, scheme) {
+		// Not one the CertificateRequest listed.
+		return Authentication_Error.Unsupported_Signature_Scheme
 	}
 	digest_storage: [MAX_TRANSCRIPT_HASH_SIZE]u8
 	signed_storage: [MAX_CERTIFICATE_VERIFY_INPUT_SIZE]u8
@@ -2386,7 +2537,13 @@ server_client_auth_verify_signature :: proc(owner: ^Server_Handshake, message: [
 		false,
 	)
 	valid, e := authentication_signature_check(&owner._client_auth.certs.chain[0], scheme, signed, message[8:])
-	return valid && e == nil
+	if e != nil {
+		return e
+	}
+	if !valid {
+		return Authentication_Error.Invalid_Signature
+	}
+	return nil
 }
 
 @(private)
@@ -2423,8 +2580,8 @@ server_client_auth_feed :: proc(
 			owner._received += 1
 			consumed += 1
 			if owner._header[0] != expected {
-				server_handshake_fail(owner, .Client_Authentication_Failed)
-				return consumed, .Terminal, .Client_Authentication_Failed
+				server_handshake_fail(owner, Authentication_Error.Unexpected_Handshake_Type)
+				return consumed, .Terminal, Authentication_Error.Unexpected_Handshake_Type
 			}
 		}
 		if owner._received < 4 {
@@ -2462,21 +2619,23 @@ server_client_auth_feed :: proc(
 			empty := len(message) == 8 && message[4] == 0 && authentication_u24(message, 5) == 0
 			if empty {
 				if owner._config.client_auth.client_auth == .Require_And_Verify_Client_Cert {
-					server_handshake_fail(owner, .Client_Authentication_Failed)
-					return consumed, .Terminal, .Client_Authentication_Failed
+					// certificate_required (RFC 8446 section 4.4.2.4), as Go's
+					// crypto/tls answers it.
+					server_handshake_fail(owner, Authentication_Error.Empty_Certificate_List)
+					return consumed, .Terminal, Authentication_Error.Empty_Certificate_List
 				}
 				auth.stage = .Finished
 			} else {
-				if !server_client_auth_verify_chain(owner, message) {
-					server_handshake_fail(owner, .Client_Authentication_Failed)
-					return consumed, .Terminal, .Client_Authentication_Failed
+				if ce := server_client_auth_verify_chain(owner, message); ce != nil {
+					server_handshake_fail(owner, ce)
+					return consumed, .Terminal, ce
 				}
 				auth.stage = .Verify
 			}
 		} else {
-			if !server_client_auth_verify_signature(owner, message) {
-				server_handshake_fail(owner, .Client_Authentication_Failed)
-				return consumed, .Terminal, .Client_Authentication_Failed
+			if se := server_client_auth_verify_signature(owner, message); se != nil {
+				server_handshake_fail(owner, se)
+				return consumed, .Terminal, se
 			}
 			digest: sha2.Context_256
 			sha2.init_256(&digest)
@@ -2505,6 +2664,9 @@ Server_Resumption :: struct {
 	wire_size:                        int,
 	early_accepted, early_event_sent: bool,
 	early_secret:                     [32]u8,
+	// The handshake's clock (start_flight's now): tickets are opened and
+	// issued at the one time the caller gave, never at another clock's.
+	now:                              time.Time,
 }
 
 @(private)
@@ -2558,10 +2720,13 @@ server_resumption_prepare :: proc(owner: ^Server_Handshake, now: time.Time) -> E
 	}
 	state := cast(^Server_Resumption)raw_data(grant)
 	owner._resumption = state
+	state.now = now
 	state.claims.sni = ticket_hash(owner._hello.server_name)
 	state.claims.alpn = ticket_hash(owner._parameters.value.alpn)
 	state.claims.policy = server_resumption_policy(owner)
 	state.claims.policy_epoch = config.policy_epoch
+	// The selection is released with the ClientHello: the claim keeps it.
+	state.claims.cipher = u16(owner._selection.cipher)
 	credential, be := certificate_borrow(owner._flight.certificate, owner._flight.lease)
 	if be != nil {
 		return be
@@ -2656,6 +2821,8 @@ server_resumption_prepare :: proc(owner: ^Server_Handshake, now: time.Time) -> E
 		   index == 1 &&
 		   early != nil &&
 		   opened.early_capable &&
+		   // RFC 8446 section 4.2.10: the suite of the PSK's connection.
+		   opened.cipher == state.claims.cipher &&
 		   owner._parameters.value.mode == .QUIC &&
 		   !owner._retried {
 			sec := time.to_unix_seconds(now)
@@ -2705,7 +2872,7 @@ server_resumption_issue :: proc(owner: ^Server_Handshake, finished: []u8) -> boo
 	nonce: [16]u8
 	crypto.rand_bytes(nonce[:])
 	state.claims.psk = session_psk(master, nonce[:])
-	now := time.now()
+	now := state.now
 	state.claims.issued = time.to_unix_seconds(now)
 	lifetime := u32(owner._config.tickets.lifetime / time.Second)
 	state.claims.expires = state.claims.issued + i64(lifetime)
@@ -2823,7 +2990,9 @@ engine_server_ticket_keys_init :: proc(
 	keys._current.valid = true
 	keys._current.id = 1
 	crypto.rand_bytes(keys._current.secret[:])
-	keys._last_now = time.to_unix_seconds(time.now())
+	// The first ticket or rotation sets the clock: the keys read none of
+	// their own, so a caller's fixed current_time is the only time they see.
+	keys._last_now = min(i64)
 	return .None
 }
 
@@ -2843,9 +3012,10 @@ engine_server_ticket_keys_rotate :: proc(keys: ^Server_Ticket_Keys, now: time.Ti
 		return .Closed
 	}
 	sec := time.to_unix_seconds(now)
-	if sec < keys._last_now || sec > max(i64) - keys._max_age || keys._current.id == max(u64) {
+	if !server_ticket_clock_advance(keys, sec) || keys._current.id == max(u64) {
 		return .Clock
 	}
+	sec = keys._last_now
 	crypto.zero_explicit(&keys._previous, size_of(keys._previous))
 	keys._previous = keys._current
 	keys._previous.expires = sec + keys._max_age
@@ -2854,8 +3024,28 @@ engine_server_ticket_keys_rotate :: proc(keys: ^Server_Ticket_Keys, now: time.Ti
 		id    = keys._previous.id + 1,
 	}
 	crypto.rand_bytes(keys._current.secret[:])
-	keys._last_now = sec
 	return .None
+}
+
+// How far a time may run behind the latest the keys have seen: two
+// handshakes that read the clock in one order and take the lock in the
+// other, or a small step of the system clock. Further back is a clock that
+// ran backwards, which could reopen expired tickets, and is refused.
+@(private)
+SERVER_TICKET_CLOCK_SKEW :: i64(60)
+
+// Called under keys._mutex. Moves the keys' clock to sec unless sec is
+// further than the skew behind it; the clock itself never runs backwards.
+@(private)
+server_ticket_clock_advance :: proc(keys: ^Server_Ticket_Keys, sec: i64) -> bool {
+	if sec > max(i64) - keys._max_age {
+		return false
+	}
+	if keys._last_now != min(i64) && sec < keys._last_now - SERVER_TICKET_CLOCK_SKEW {
+		return false
+	}
+	keys._last_now = max(keys._last_now, sec)
+	return true
 }
 
 server_ticket_keys_close :: proc(keys: ^Server_Ticket_Keys) {
@@ -2886,10 +3076,14 @@ server_ticket_config_valid :: proc(config: ^Server_Ticket_Config) -> bool {
 }
 
 @(private)
-TICKET_PLAIN_SIZE :: 8 * 5 + 32 * 6 + 1 + 4 + 2 + SERVER_EARLY_CONTEXT_MAX + 1
+TICKET_PLAIN_SIZE :: 8 * 5 + 32 * 6 + 1 + 4 + 2 + SERVER_EARLY_CONTEXT_MAX + 1 + 2
 
 @(private)
 TICKET_WIRE_SIZE :: 8 + 12 + TICKET_PLAIN_SIZE + 16
+
+// A ticket of another size (one sealed before the cipher suite was a claim)
+// is skipped unopened. The NewSessionTicket fits Server_Resumption.wire.
+#assert(4 + 4 + 4 + 1 + 16 + 2 + TICKET_WIRE_SIZE + 2 + 8 <= 512)
 
 @(private)
 Server_Ticket_Claims :: struct {
@@ -2901,6 +3095,8 @@ Server_Ticket_Claims :: struct {
 	early_context:                            [SERVER_EARLY_CONTEXT_MAX]u8,
 	early_context_len:                        int,
 	early_capable:                            bool,
+	// The cipher suite of the connection that issued the ticket.
+	cipher:                                   u16,
 }
 
 @(private)
@@ -2934,11 +3130,10 @@ server_ticket_crypt :: proc(
 	keys := config.keys
 	sec := time.to_unix_seconds(now)
 	sync.mutex_lock(&keys._mutex)
-	if !keys._initialized || keys._closed || sec < keys._last_now {
+	if !keys._initialized || keys._closed || !server_ticket_clock_advance(keys, sec) {
 		sync.mutex_unlock(&keys._mutex)
 		return false
 	}
-	keys._last_now = sec
 	if seal {
 		key = keys._current
 	} else {
@@ -2985,6 +3180,8 @@ server_ticket_crypt :: proc(
 		copy(plain[at:], claims.early_context[:])
 		at += SERVER_EARLY_CONTEXT_MAX
 		plain[at] = 1 if claims.early_capable else 0
+		at += 1
+		plain[at], plain[at + 1] = u8(claims.cipher >> 8), u8(claims.cipher)
 		aes.seal_gcm(
 			&cipher,
 			wire[20:20 + TICKET_PLAIN_SIZE],
@@ -3026,7 +3223,10 @@ server_ticket_crypt :: proc(
 	copy(claims.early_context[:], plain[at:at + SERVER_EARLY_CONTEXT_MAX])
 	at += SERVER_EARLY_CONTEXT_MAX
 	claims.early_capable = plain[at] == 1
-	return claims.issued <= sec &&
+	at += 1
+	claims.cipher = u16(plain[at]) << 8 | u16(plain[at + 1])
+	// A ticket issued by a handshake whose clock read up to the skew later.
+	return claims.issued <= sec + SERVER_TICKET_CLOCK_SKEW &&
 		sec < claims.expires &&
 		claims.expires - claims.issued <= keys._max_age &&
 		(!claims.authenticated || sec < claims.peer_expires)

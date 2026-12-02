@@ -251,6 +251,9 @@ zero_rtt_install_requires_policy :: proc(t: ^testing.T) {
 	session: tls.Session
 	defer tls.session_clear(&session)
 	testing.expect(t, tls.session_remember(&session, master, nst, "example.com", time.now()))
+	// As a connection that verified the server's chain marks it.
+	session.verified = true
+	session.peer_not_after = time.time_add(time.now(), time.Hour)
 
 	conn := new(tls.Conn)
 	defer free(conn)
@@ -600,6 +603,18 @@ quic_transcript_authentication_discards_keys :: proc(t: ^testing.T) {
 	en, ee2 := tls.finished_encode(encoded[:], hs.client.secret, expect_finished)
 	testing.expect(t, ee2 == nil && en == len(encoded) && bytes.equal(encoded[:], client_finished[:]))
 	testing.expect(t, crypto.is_zero_constant_time(app.client.key[:]) == 0)
+	// The resumption master secret is derived, and is the one the variant
+	// for client authentication derives from the same flight.
+	testing.expect(t, crypto.is_zero_constant_time(app.resumption_master[:]) == 0)
+	// The verified leaf's expiry comes back for the tickets to carry.
+	testing.expect(t, time.to_unix_nanoseconds(app.peer_not_after) > time.to_unix_nanoseconds(now))
+	mutual, mutual_flight, me := tls.quic_application_secrets_mutual(hs.handshake_secret, ch, sh, flight, "localhost", roots, now, params[:], params[:], nil, context.allocator)
+	defer tls.quic_application_keys_clear(&mutual)
+	defer delete(mutual_flight)
+	testing.expect_value(t, me, nil)
+	testing.expect(t, bytes.equal(mutual_flight, client_finished[:]))
+	testing.expect(t, mutual.resumption_master == app.resumption_master)
+	testing.expect(t, mutual.peer_not_after == app.peer_not_after)
 
 	_, _, wrong_params := tls.quic_application_secrets(hs.handshake_secret, ch, sh, flight, "localhost", roots, now, params[:], []u8{9, 9, 9})
 	testing.expect_value(t, wrong_params, tls.Error(tls.Protocol_Error.Illegal_Parameter))
@@ -667,6 +682,7 @@ quic_transcript_authentication_discards_keys :: proc(t: ^testing.T) {
 	testing.expect_value(t, unauth, .Unauthenticated)
 	testing.expect_value(t, handshake_authenticate_server(&h, ch, sh, flight, "localhost", roots, now, params[:]), nil)
 	testing.expect(t, h.peer_authenticated && h.have_one_rtt && !h.handshake_complete)
+	testing.expect(t, h.peer_not_after == app.peer_not_after)
 	_, still := handshake_payload_seal(&h, header[hn:], header[:hn], []u8{1, 2, 3, 4}, .One_RTT, 0)
 	testing.expect_value(t, still, .Unauthenticated)
 	finished_view, fe := handshake_client_finished(&h)

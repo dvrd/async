@@ -1,7 +1,6 @@
 package v1
 
 import http "shared:async/http"
-import "core:strings"
 import "core:strconv"
 import "core:bytes"
 
@@ -137,26 +136,10 @@ chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 
 	return size, {}
 }
+// The shared trailer rule of HTTP/1.1, HTTP/2 and HTTP/3:
+// http.trailer_field_forbidden.
 forbidden_trailer :: proc(name: string) -> bool {
-	for forbidden in ([?]string {
-			"Content-Length",
-			"Transfer-Encoding",
-			"Host",
-			"Connection",
-			"Trailer",
-			"Content-Encoding",
-			"Content-Type",
-			"Location",
-			"Authorization",
-			"Cookie",
-			"Set-Cookie",
-		}) {
-		if strings.equal_fold(forbidden, name) {
-			return true
-		}
-	}
-
-	return false
+	return http.trailer_field_forbidden(name)
 }
 
 CHUNK_LINE_LIMIT :: 1024 // Includes CRLF; also bounds extension parsing.
@@ -168,6 +151,10 @@ CHUNK_LINE_LIMIT :: 1024 // Includes CRLF; also bounds extension parsing.
 CHUNK_COUNT_LIMIT :: 4096
 CHUNK_METADATA_LIMIT :: 64 * 1024
 CHUNK_FAIR_SIZE :: 256
+// The trailer section a decoder takes when chunk_decoder_init is given no
+// bounds of its own: octets (the closing CRLF included) and field lines. A
+// server or client passes the bounds of its head instead, so trailers are
+// held to what the head is.
 CHUNK_TRAILER_LIMIT :: 8192
 CHUNK_TRAILER_COUNT_LIMIT :: 32
 
@@ -192,23 +179,105 @@ Chunk_Decoder :: struct {
 	line:                                                 [CHUNK_LINE_LIMIT]u8,
 	line_used, chunks, metadata, trailer_bytes, trailers: int,
 	failure:                                              http.Error,
+	// The trailer section's bounds, and whether the section broke one of
+	// them (failure is then .Header_Oversized or .Header_Limit): a server
+	// answers that 431, as an oversized head.
+	trailer_limit, trailer_count:                         int,
+	trailers_oversized:                                   bool,
+	// Inside a trailer field line: past its colon, and after its CR.
+	trailer_value, trailer_cr:                            bool,
 }
 
-chunk_decoder_init :: proc(state: ^Chunk_Decoder, body_limit: u64) -> http.Error {
+// Readies state for one chunked body of at most body_limit octets, whose
+// trailer section may take trailer_bytes octets (its closing CRLF included)
+// and trailer_fields field lines, each at most
+// http.MAX_RECEIVED_HEADER_SIZE and http.MAX_RECEIVED_HEADERS.
+chunk_decoder_init :: proc(
+	state: ^Chunk_Decoder,
+	body_limit: u64,
+	trailer_bytes := CHUNK_TRAILER_LIMIT,
+	trailer_fields := CHUNK_TRAILER_COUNT_LIMIT,
+) -> http.Error {
 	if state == nil {
 		return .Invalid_Config
 	}
 
 	state^ = {}
 
-	if body_limit > http.MAX_BODY_SIZE {
+	if body_limit > http.MAX_BODY_SIZE ||
+	   trailer_bytes <= 0 ||
+	   trailer_bytes > http.MAX_RECEIVED_HEADER_SIZE ||
+	   trailer_fields <= 0 ||
+	   trailer_fields > http.MAX_RECEIVED_HEADERS {
 		return .Invalid_Config
 	}
 
 	state.initialized = true
 	state.limit = body_limit
+	state.trailer_limit, state.trailer_count = trailer_bytes, trailer_fields
 
 	return {}
+}
+
+// One octet of the trailer section. A field line is checked as it arrives,
+// so a line may be as long as the section's bound: its name (held in line)
+// must be a token none of forbidden_trailer names, its value field-value
+// octets, and it ends in CRLF. done at the empty line that ends the section.
+@(private)
+chunk_trailer_octet :: proc(state: ^Chunk_Decoder, c: u8) -> (done: bool, error: http.Error) {
+	state.trailer_bytes += 1
+	if state.trailer_bytes > state.trailer_limit {
+		state.trailers_oversized = true
+		return false, chunk_fail(state, .Header_Oversized)
+	}
+	if state.trailer_cr {
+		if c != 10 {
+			return false, chunk_fail(state, .Invalid_Chunk)
+		}
+		state.trailer_cr = false
+		if !state.trailer_value {
+			if state.line_used != 0 {
+				// A field line without a colon.
+				return false, chunk_fail(state, .Invalid_Trailer)
+			}
+			state.phase = .Done
+			return true, {}
+		}
+		state.trailer_value = false
+		state.line_used = 0
+		return false, {}
+	}
+	switch {
+	case c == 13:
+		state.trailer_cr = true
+	case c == 10:
+		// A bare LF.
+		return false, chunk_fail(state, .Invalid_Chunk)
+	case state.trailer_value:
+		if c < 32 && c != 9 || c == 127 {
+			return false, chunk_fail(state, .Invalid_Trailer)
+		}
+	case c == ':':
+		name := string(state.line[:state.line_used])
+		if name == "" || !http.header_name_valid(name) || forbidden_trailer(name) {
+			return false, chunk_fail(state, .Invalid_Trailer)
+		}
+		state.trailers += 1
+		if state.trailers > state.trailer_count {
+			state.trailers_oversized = true
+			return false, chunk_fail(state, .Header_Limit)
+		}
+		state.trailer_value = true
+	case:
+		if state.line_used == len(state.line) {
+			// A name longer than any field's: no token is.
+			return false, chunk_fail(state, .Invalid_Trailer)
+		}
+		state.line[state.line_used] = c
+		state.line_used += 1
+	}
+
+	return false, {}
 }
 
 @(private)
@@ -262,6 +331,15 @@ chunk_decoder_feed :: proc(
 
 		c := src[consumed]
 		consumed += 1
+		if state.phase == .Trailers {
+			// The trailer section counts against its own bound, not the
+			// framing's.
+			ended, failed := chunk_trailer_octet(state, c)
+			if failed != nil || ended {
+				return consumed, written, ended, failed
+			}
+			continue
+		}
 		state.metadata += 1
 		if u64(state.metadata) > CHUNK_METADATA_LIMIT + state.total / 16 {
 			return consumed, written, false, chunk_fail(state, .Header_Oversized)
@@ -277,13 +355,7 @@ chunk_decoder_feed :: proc(
 				return consumed, written, false, chunk_fail(state, .Invalid_Chunk)
 			}
 			state.phase = .Size
-		case .Size, .Trailers:
-			if state.phase == .Trailers {
-				state.trailer_bytes += 1
-				if state.trailer_bytes > CHUNK_TRAILER_LIMIT {
-					return consumed, written, false, chunk_fail(state, .Header_Oversized)
-				}
-			}
+		case .Size:
 			if state.line_used == len(state.line) {
 				return consumed, written, false, chunk_fail(state, .Header_Oversized)
 			}
@@ -297,39 +369,23 @@ chunk_decoder_feed :: proc(
 			}
 			line := string(state.line[:state.line_used - 2])
 			state.line_used = 0
-			if state.phase == .Size {
-				size, err := chunk_size_decode(line)
-				if err != nil {
-					return consumed, written, false, chunk_fail(state, err)
-				}
-				if size > state.limit - state.total {
-					return consumed, written, false, chunk_fail(state, .Body_Oversized)
-				}
-				state.remaining = size
+			size, err := chunk_size_decode(line)
+			if err != nil {
+				return consumed, written, false, chunk_fail(state, err)
+			}
+			if size > state.limit - state.total {
+				return consumed, written, false, chunk_fail(state, .Body_Oversized)
+			}
+			state.remaining = size
 
-				if size == 0 {
-					state.phase = .Trailers
-				} else {
-					state.chunks += 1
-					if u64(state.chunks) > CHUNK_COUNT_LIMIT + state.total / CHUNK_FAIR_SIZE {
-						return consumed, written, false, chunk_fail(state, .Header_Limit)
-					}
-					state.phase = .Data
-				}
+			if size == 0 {
+				state.phase = .Trailers
 			} else {
-				if len(line) == 0 {
-					state.phase = .Done
-					return consumed, written, true, {}
-				}
-
-				state.trailers += 1
-				if state.trailers > CHUNK_TRAILER_COUNT_LIMIT {
+				state.chunks += 1
+				if u64(state.chunks) > CHUNK_COUNT_LIMIT + state.total / CHUNK_FAIR_SIZE {
 					return consumed, written, false, chunk_fail(state, .Header_Limit)
 				}
-				field, err := header_line_decode(line)
-				if err != nil || forbidden_trailer(field.name) {
-					return consumed, written, false, chunk_fail(state, .Invalid_Trailer)
-				}
+				state.phase = .Data
 			}
 		case:
 			return consumed, written, false, chunk_fail(state, .Invalid_Config)
@@ -401,13 +457,14 @@ request_trailers_validate :: proc(trailers: []http.Header) -> http.Error {
 	}
 	section := 2
 	for field in trailers {
-		if !http.header_name_valid(field.name) || !http.header_value_valid(field.value) {
+		value := http.header_value_trim(field.value)
+		if !http.header_name_valid(field.name) || !http.header_value_valid(value) {
 			return .Invalid_Header
 		}
 		if forbidden_trailer(field.name) {
 			return .Reserved_Header
 		}
-		line := len(field.name) + len(field.value) + 4
+		line := len(field.name) + len(value) + 4
 		section += line
 		if line > CHUNK_LINE_LIMIT || section > CHUNK_TRAILER_LIMIT {
 			return .Header_Oversized
@@ -422,14 +479,15 @@ request_trailers_validate :: proc(trailers: []http.Header) -> http.Error {
 chunk_last_size :: proc(trailers: []http.Header) -> int {
 	n := len("0\r\n\r\n")
 	for field in trailers {
-		n += len(field.name) + len(field.value) + 4
+		n += len(field.name) + len(http.header_value_trim(field.value)) + 4
 	}
 
 	return n
 }
 
 // Writes the end of a chunked body: the last chunk ("0" CRLF), the trailer
-// fields and the CRLF that closes them (RFC 9112 section 7.1.2). Trailers
+// fields (each value without the SP and HTAB at either end,
+// http.header_value_trim) and the CRLF that closes them (RFC 9112 section 7.1.2). Trailers
 // request_trailers_validate refuses are refused with its error; a dst shorter
 // than chunk_last_size is .Destination_Undersized.
 chunk_last_encode :: proc(dst: []u8, trailers: []http.Header = nil) -> (int, http.Error) {
@@ -443,7 +501,7 @@ chunk_last_encode :: proc(dst: []u8, trailers: []http.Header = nil) -> (int, htt
 	for field in trailers {
 		n += copy(dst[n:], field.name)
 		n += copy(dst[n:], ": ")
-		n += copy(dst[n:], field.value)
+		n += copy(dst[n:], http.header_value_trim(field.value))
 		n += copy(dst[n:], "\r\n")
 	}
 	n += copy(dst[n:], "\r\n")

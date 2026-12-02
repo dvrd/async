@@ -8,24 +8,32 @@ ALPN_H2	const	"h2"
 ALPN_HTTP1	const	"http/1.1"
 Accept_TLS_Config	struct	struct
 Address_Policy	alias	tls_api.Address_Policy
-BODY_DECODER_BROTLI_WINDOW	const	1 << 22 - 16
+BODY_DECODER_BROTLI_WINDOW	const	1 << 24 - 16
 BODY_DECODER_DEFAULT_LIMIT	const	64 << 20
+BODY_DECODER_GZIP_MEMBERS	alias	compress_api.GZIP_DECODER_MEMBERS_MAX
 BUDGET_MAX_DEPTH	alias	budget.MAX_DEPTH
 Body_Decoder	struct	struct
 Body_Decoder_Config	struct	struct
 Body_Encoder	struct	struct
 Body_Encoder_Config	struct	struct
+Budget_Allocation_Info	alias	budget.Allocation_Info
 Budget_Allocator_Error	alias	budget.Allocator_Error
 Budget_Binding	alias	budget.Binding
+Budget_Binding_Config	alias	budget.Config
 Budget_Cost	alias	budget.Cost
 Budget_Error	alias	budget.Error
+Budget_Job_Phase	alias	budget.Job_Phase
 Budget_Lease	alias	budget.Lease
 Budget_Limits	alias	budget.Limits
 Budget_Scope	alias	budget.Scope
 Budget_Scope_Error	alias	budget.Scope_Error
 Budget_Snapshot	alias	budget.Snapshot
+Budget_Stats	alias	budget.Stats
+CLIENT_BODY_IDLE_OFF	const	time.Duration(-1)
+CLIENT_DEFAULT_BODY_IDLE_TIMEOUT	const	30 * time.Second
 CLIENT_DEFAULT_CONNECTIONS	const	6
 CLIENT_DEFAULT_DIAL_TIMEOUT	const	10 * time.Second
+CLIENT_DEFAULT_MAX_QUEUED	const	1024
 CLIENT_DEFAULT_TIMEOUT	const	30 * time.Second
 CLIENT_NO_DEADLINE	const	Deadline{at = max(i64), epoch = 0}
 CODING_DEFAULT_GZIP_LEVEL	const	6
@@ -56,12 +64,16 @@ DEFAULT_CONFIG	alias	rt.DEFAULT_CONFIG
 DIAL_DNS_ATTEMPT_TIMEOUT	alias	time.Second
 DIAL_DNS_IDS	const	64
 DIAL_DNS_ROUNDS	const	2
+DNS_CONNECT_ATTEMPT_DELAY	alias	rt.DNS_CONNECT_ATTEMPT_DELAY
+DNS_CONNECT_MIN_ATTEMPT_DELAY	alias	rt.DNS_CONNECT_MIN_ATTEMPT_DELAY
+DNS_CONNECT_RACE	alias	rt.DNS_CONNECT_RACE
 DNS_Config	alias	rt.DNS_Config
 DNS_Connect	alias	rt.DNS_Connect
 DNS_Error	alias	rt.DNS_Error
 DNS_Family	alias	rt.DNS_Family
 DNS_Name	alias	rt.DNS_Name
 DNS_Query	alias	rt.DNS_Query
+DNS_RESOLUTION_DELAY	alias	rt.DNS_RESOLUTION_DELAY
 DNS_Status	alias	rt.DNS_Status
 DNS_Workspace	alias	rt.DNS_Workspace
 Datagram_Socket	alias	rt.Datagram_Socket
@@ -81,9 +93,11 @@ Get_Certificate	alias	tls_api.Get_Certificate
 Get_Client_Certificate	alias	tls_api.Get_Client_Certificate
 H1_DEFAULT_HEAD_BYTES	const	8 * mem.Kilobyte
 H1_DEFAULT_INFORMATIONAL	const	7
+H1_DEFAULT_MAX_DRAIN_BYTES	const	256 * mem.Kilobyte
 H1_DEFAULT_MAX_REQUESTS	const	100
 H1_DEFAULT_MIN_TRANSFER_RATE	const	500
 H1_DEFAULT_TIMEOUT	const	5 * time.Second
+H1_DRAIN_OFF	const	-1
 H1_Exchange	struct	struct
 H1_Exchange_Config	struct	struct
 H1_Handler	type	#type proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result
@@ -102,6 +116,7 @@ H2_DEFAULT_BODY_TIMEOUT	const	30 * time.Second
 H2_DEFAULT_IDLE_TIMEOUT	const	5 * time.Second
 H2_DEFAULT_INFORMATIONAL	const	7
 H2_DEFAULT_INGRESS	const	16 * mem.Kilobyte
+H2_DEFAULT_RESPONSE_IDLE_TIMEOUT	const	5 * time.Minute
 H2_DEFAULT_RESPONSE_TIMEOUT	const	5 * time.Second
 H2_DEFAULT_SETTINGS_TIMEOUT	const	10 * time.Second
 H2_Error_Code	alias	http2_api.Error_Code
@@ -117,7 +132,7 @@ H2_Server_Stats	struct	struct
 H2_Stream_Id	struct	struct
 H2_Tunnel	struct	struct
 H2_Tunnel_Step	type	#type proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result
-H3_CONNECTION_HANDLERS	const	16
+H3_CONNECTION_HANDLERS	alias	H3_DEFAULT_REQUEST_STREAMS
 H3_Client_Error	alias	http3_api.Client_Error
 H3_Client_Tunnel	struct	struct
 H3_Client_Tunnel_Step	type	#type proc(t: ^H3_Client_Tunnel, user: rawptr) -> Resume_Result
@@ -127,6 +142,7 @@ H3_DEFAULT_RECEIVE_BUFFER_BYTES	alias	http3.LISTENER_RECEIVE_BUFFER
 H3_DEFAULT_REQUEST_BODY_BYTES	const	64 * mem.Kilobyte
 H3_DEFAULT_REQUEST_FIELDS	alias	http3.REQUEST_FIELDS
 H3_DEFAULT_REQUEST_FIELD_BYTES	alias	http3.REQUEST_FIELD_BYTES
+H3_DEFAULT_REQUEST_STREAMS	alias	http3.REQUEST_STREAMS
 H3_DEFAULT_RESPONSE_MIN_RATE	alias	http3.RESPONSE_MIN_RATE
 H3_DEFAULT_RESPONSE_RATE_GRACE	alias	http3.RESPONSE_RATE_GRACE
 H3_DEFAULT_TIMEOUT	const	30 * time.Second
@@ -139,6 +155,8 @@ H3_Idle_Config	alias	http3_api.Idle_Config
 H3_Listener	struct	struct
 H3_Listener_Config	struct	struct
 H3_MAX_RECEIVE_BUFFER_BYTES	alias	http3.LISTENER_RECEIVE_BUFFER_MAX
+H3_MAX_REQUEST_STREAMS	alias	http3.MAX_REQUEST_STREAMS
+H3_MAX_RESPONSE_HEAD_BYTES	alias	http3_api.CLIENT_HEAD_BYTES
 H3_Pool	struct	struct
 H3_Pool_Config	struct	struct
 H3_Qpack_Config	alias	http3_api.Qpack_Config
@@ -157,6 +175,8 @@ HTTP_Header	alias	http_api.Header
 HTTP_MAX_BODY_SIZE	alias	http_api.MAX_BODY_SIZE
 HTTP_MAX_HEADERS	alias	http_api.MAX_HEADERS
 HTTP_MAX_HEADER_SIZE	alias	http_api.MAX_HEADER_SIZE
+HTTP_MAX_RECEIVED_HEADERS	alias	http_api.MAX_RECEIVED_HEADERS
+HTTP_MAX_RECEIVED_HEADER_SIZE	alias	http_api.MAX_RECEIVED_HEADER_SIZE
 HTTP_MAX_REDIRECTS	alias	http_api.MAX_REDIRECTS
 HTTP_Method	alias	http_api.Method
 HTTP_Parse_Error	alias	http_api.Error
@@ -337,6 +357,7 @@ client_exchange_read	proc	proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error
 client_exchange_sent	proc	proc(x: ^Client_Exchange) -> (on_wire: bool, response_started: bool)
 client_exchange_trailers	proc	proc(x: ^Client_Exchange) -> []HTTP_Header
 client_exchange_write	proc	proc(x: ^Client_Exchange, data: []u8) -> (int, Error)
+client_hello_supports_certificate	alias	tls_api.client_hello_supports_certificate
 client_resume	proc	proc(c: ^Client) -> Resume_Result
 client_shutdown	proc	proc(c: ^Client, deadline: Deadline) -> Error
 close	alias	rt.close
@@ -418,6 +439,7 @@ h1_request_defer	proc	proc(c: ^H1_Server) -> (Deferred_Producer, Error)
 h1_request_read	proc	proc(c: ^H1_Server, buffer: []u8) -> (int, Error)
 h1_respond	proc	proc(c: ^H1_Server, x: ^Exchange_Body) -> Error
 h1_respond_upgrade	proc	proc(c: ^H1_Server, headers: []http.Header) -> Error
+h1_response_deadline	proc	proc(c: ^H1_Server, deadline: Deadline) -> Error
 h1_response_min_rate	proc	proc(c: ^H1_Server, rate: int) -> Error
 h1_server_begin	proc	proc(
 h1_server_cancel	proc	proc(c: ^H1_Server) -> Resume_Result
@@ -434,6 +456,7 @@ h2_client_cancel	proc	proc(c: ^H2_Client) -> Resume_Result
 h2_client_destroy	proc	proc(c: ^H2_Client)
 h2_client_failure	proc	proc(c: ^H2_Client) -> Error
 h2_client_peer_code	proc	proc(c: ^H2_Client) -> u32
+h2_client_peer_debug	proc	proc(c: ^H2_Client) -> []u8
 h2_client_resume	proc	proc(c: ^H2_Client) -> Resume_Result
 h2_client_shutdown	proc	proc(c: ^H2_Client, deadline: Deadline) -> Error
 h2_exchange_begin	proc	proc(
@@ -453,6 +476,7 @@ h2_request_defer	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Produce
 h2_request_read	proc	proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, Error)
 h2_respond	proc	proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error
 h2_respond_trailers	proc	proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.Header) -> Error
+h2_response_deadline	proc	proc(s: ^H2_Server, id: H2_Stream_Id, deadline: Deadline) -> Error
 h2_response_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 h2_server_begin	proc	proc(
 h2_server_cancel	proc	proc(s: ^H2_Server) -> Resume_Result
@@ -606,6 +630,7 @@ resolve_destroy	proc	proc(r: ^Resolve)
 resolve_finish	proc	proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 resolve_wait	proc	proc(r: ^Resolve) -> Error
 response_bytes	proc	proc(w: ^Server_Response, status: int, body: []u8, headers: []HTTP_Header = nil) -> Error
+response_deadline	proc	proc(w: ^Server_Response, deadline: Deadline) -> Error
 response_exchange_init	proc	proc(w: ^Server_Response, x: ^Exchange_Body, config: Exchange_Config = {}) -> Error
 response_min_rate	proc	proc(w: ^Server_Response, rate: int) -> Error
 response_send	proc	proc(w: ^Server_Response, x: ^Exchange_Body) -> Error

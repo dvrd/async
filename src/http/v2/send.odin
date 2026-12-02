@@ -23,11 +23,17 @@ Send_State :: struct {
 	// The last sweep stopped at the control gate or at a full output queue:
 	// it may have DATA to write and is offered a slot by output_turn.
 	blocked:                   bool,
+	// DATA frames cut, a frame over INITIAL_MAX_FRAME_SIZE counted once per
+	// 16384 octets it carries: the WINDOW_UPDATEs they earn the peer
+	// (receive_window_update_free).
+	data_frames:               u64,
 }
 @(private)
 Send_Stream_State :: struct {
 	offset:       int,
 	final_queued: bool,
+	// DATA payload octets cut into frames for the stream (Stream_Output.data_sent).
+	framed:       i64,
 }
 
 connection_send_stats :: proc(c: ^Connection) -> (Send_Stats, bool) {
@@ -1123,6 +1129,28 @@ output_sweep_dispose :: proc(
 	_ = output_hold_body(&s._output, handle, &dispose)
 	return dispose
 }
+// Whether a stream's open window, the smaller of its own and the
+// connection's, is too small for its next DATA frame: below
+// min(data_frame_min_effective, the stream's queued body from remaining on).
+// The frame then waits for more credit (CVE-2019-9511, data dribble); a
+// window that holds the whole queued body never waits.
+@(private)
+output_window_short :: proc(s: ^Connection_State, runtime: ^Stream_Runtime, remaining: int) -> bool {
+	window := min(s._inbound._send_window, runtime._send_window)
+
+	if window >= i64(data_frame_min_effective(s._config.limits)) {
+		return false
+	}
+
+	queue := &runtime._send_queue
+	queued := i64(remaining)
+
+	for i := 1; i < queue._count && queued <= window; i += 1 {
+		queued += i64(len(queue._slots[(queue._head + i) % len(queue._slots)].chunk.data))
+	}
+
+	return queued > window
+}
 @(private)
 output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Buffer, bool) {
 	result := Flush_Result {
@@ -1209,7 +1237,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		assert(runtime._handle == handle && runtime._send.offset >= 0 && runtime._send.offset <= len(data))
 		remaining := len(data) - runtime._send.offset
 
-		if remaining > 0 && (s._inbound._send_window <= 0 || runtime._send_window <= 0) {
+		if remaining > 0 && (s._inbound._send_window <= 0 || runtime._send_window <= 0 || output_window_short(s, runtime, remaining)) {
 			send.sweep_pending = true
 			send.cursor_id = handle.stream_id
 			send.sweep_left -= 1
@@ -1291,6 +1319,8 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 
 		output._count += 1
 		runtime._send.offset += payload
+		runtime._send.framed += i64(payload)
+		send.data_frames += u64(max(1, (payload + int(INITIAL_MAX_FRAME_SIZE) - 1) / int(INITIAL_MAX_FRAME_SIZE)))
 
 		if end_stream {
 			runtime._send.final_queued = false
@@ -1326,6 +1356,11 @@ Stream_Output :: struct {
 	chunks: int,
 	end:    bool,
 	frames: int,
+	// DATA payload octets cut into frames for the stream so far: it grows
+	// whenever flow control lets the stream's body move, even when chunks
+	// and frames stay the same (a chunk sent in several frames, each written
+	// before the next is cut).
+	data_sent: i64,
 	// The send pool has room for one more chunk on top of one for every
 	// active stream (lookahead): a producer may queue a stream's next chunk
 	// behind a frame still queued without taking the room another stream's
@@ -1360,8 +1395,9 @@ connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stre
 	}
 
 	result := Stream_Output {
-		chunks = runtime._send_queue._count,
-		end    = runtime._send.final_queued && runtime._handle == handle,
+		chunks    = runtime._send_queue._count,
+		end       = runtime._send.final_queued && runtime._handle == handle,
+		data_sent = runtime._send.framed,
 	}
 
 	if pool, valid := send_pool_stats(s._send._pool); valid {

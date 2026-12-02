@@ -175,3 +175,24 @@ accept_encoding_parse_survives_mutated_values :: proc(t: ^testing.T) {
 
 	testing.expectf(t, valid > CODING_FUZZ_ROUNDS / 20, "too few mutated values stayed valid: %d", valid)
 }
+
+// The request fields that steer a client's automatic decoding: a caller's
+// Accept-Encoding and a Range field, either case.
+@(test)
+request_coding_fields_finds_accept_and_range :: proc(t: ^testing.T) {
+	for item in ([]struct {
+			headers:               []Header,
+			caller_accept, ranged: bool,
+		} {
+			{nil, false, false},
+			{{{"X-A", "1"}}, false, false},
+			{{{"accept-encoding", "br"}}, true, false},
+			{{{"Accept-Encoding", ""}}, true, false},
+			{{{"RANGE", "bytes=0-1"}}, false, true},
+			{{{"Range", "bytes=0-1"}, {"Accept-Encoding", "gzip"}}, true, true},
+			{{{"Accept-Encodings", "gzip"}, {"Ranges", "x"}}, false, false},
+		}) {
+		accept, ranged := request_coding_fields(item.headers)
+		testing.expectf(t, accept == item.caller_accept && ranged == item.ranged, "%v: %v %v", item.headers, accept, ranged)
+	}
+}

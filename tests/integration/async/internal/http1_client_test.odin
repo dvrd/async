@@ -436,17 +436,66 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "204", response = "HTTP/1.1 204 No Content\r\n\r\n", status = 204, length = 0, reusable = true},
 		{name = "304", response = "HTTP/1.1 304 Not Modified\r\nContent-Length: 7\r\n\r\n", status = 304, length = 0, reusable = true},
 		{name = "1xx skipped", response = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
+		// A Connection member that is not a token: the response stands and
+		// the connection closes after it (RFC 9110 section 5.6.1).
+		{name = "bad connection member", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive, @invalid\r\n\r\nok", status = 200, length = 2, body = "ok"},
 		{name = "close asked", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", status = 200, length = 2, body = "ok"},
 		{name = "http/1.0", response = "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok"},
+		// RFC 9110 section 2.5: a later HTTP/1.x is read as HTTP/1.1.
+		{name = "http/1.2", response = "HTTP/1.2 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
 		{name = "surplus", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA", status = 200, length = 2, body = "ok", prefetch = "EXTRA"},
+		// D2-29: a response head may take 64 KiB by default (real sites send
+		// Set-Cookie and CSP heads past 16 KiB); one past that is a bound.
+		{name = "40 KiB head", response = strings.concatenate({"HTTP/1.1 200 OK\r\nSet-Cookie: ", strings.repeat("c", 40 * 1024, context.temp_allocator), "\r\nContent-Length: 2\r\n\r\nok"}, context.temp_allocator), status = 200, length = 2, body = "ok", reusable = true},
+		{name = "head past 64 KiB", response = strings.concatenate({"HTTP/1.1 200 OK\r\nSet-Cookie: ", strings.repeat("c", 64 * 1024, context.temp_allocator), "\r\nContent-Length: 2\r\n\r\nok"}, context.temp_allocator), close = true, error = .Capacity, failure = .Header_Oversized},
 		{name = "too many 1xx", response = strings.repeat("HTTP/1.1 102 Processing\r\n\r\n", 8, context.temp_allocator), error = .Capacity, failure = .Too_Many_Informational},
+		// Transfer-Encoding overrides Content-Length (RFC 9112 section 6.3).
+		{name = "chunked and length", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", status = 200, length = -1, body = "abc", reusable = true},
 		{name = "duplicate length", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok", error = protocol_failed(), failure = .Conflicting_Framing},
 		{name = "bad status", response = "HTTP/1.1 2000 OK\r\n\r\n", error = protocol_failed(), failure = .Invalid_Status},
+		// RFC 9110 section 15: 600-999 is processed as a 5xx, its code handed
+		// over as sent; 000-099 is no status.
+		{name = "status 600", response = "HTTP/1.1 600 Odd\r\nContent-Length: 2\r\n\r\nok", status = 600, length = 2, body = "ok", reusable = true},
+		{name = "status 099", response = "HTTP/1.1 099 Low\r\nContent-Length: 2\r\n\r\nok", error = protocol_failed(), failure = .Invalid_Status},
 		{name = "bad chunk", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", status = 200, length = -1, error = protocol_failed(), failure = .Invalid_Chunk},
 		{name = "truncated", response = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort", close = true, status = 200, length = 9, body = "short", error = protocol_failed(), failure = .Unexpected_EOF},
 		{name = "101 unasked", response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n", error = protocol_failed(), failure = .Invalid_Status},
 		{name = "coding not offered", response = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx", status = 200, length = 1, body = "x", reusable = true},
 		{name = "upgrade", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\nframes", status = 101, length = 0, prefetch = "frames"},
+		// A 101 MUST carry Upgrade and list "upgrade" in Connection (RFC 9110
+		// section 7.8): without either it switches to nothing.
+		{name = "upgrade without Upgrade", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n", error = protocol_failed(), failure = .Invalid_Header},
+		{name = "upgrade without Connection", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n", error = protocol_failed(), failure = .Invalid_Header},
+		// A 204 or 304 ends at its head whatever framing it names (RFC 9112
+		// section 6.3 items 1 and 2): what follows is not its body, and bytes
+		// the server had no right to send end reuse.
+		{name = "204 with length and bytes", response = "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\nhello", status = 204, length = 0, prefetch = "hello"},
+		{name = "204 chunked with bytes", response = "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", status = 204, length = 0, prefetch = "0\r\n\r\n"},
+		{name = "304 with length and bytes", response = "HTTP/1.1 304 Not Modified\r\nContent-Length: 3\r\n\r\nabc", status = 304, length = 0, prefetch = "abc"},
+		// A 1xx has no body either: the field is ignored and the final
+		// response follows its head.
+		{name = "1xx with length", response = "HTTP/1.1 103 Early Hints\r\nContent-Length: 4\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
+		{name = "1xx chunked", response = "HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
+		// Trailers end a chunked body (RFC 9112 section 7.1.2); the client
+		// reads them off the wire, so the connection is clean for reuse.
+		// A HEAD answer ends at its head whatever framing it names, and an
+		// empty chunked body ends at its last chunk (RFC 9112 section 6.3):
+		// both leave the connection clean.
+		{name = "head chunked", method = .HEAD, response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", status = 200, length = 0, reusable = true},
+		{name = "empty chunked", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", status = 200, length = -1, body = "", reusable = true},
+		{name = "204 with length 0", response = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", status = 204, length = 0, reusable = true},
+		// A 1xx and then the close: the final response never came.
+		{name = "1xx then close", response = "HTTP/1.1 100 Continue\r\n\r\n", close = true, error = protocol_failed(), failure = .Unexpected_EOF},
+		// Only a 101 switches protocols (RFC 9110 section 7.8): a 200 that
+		// names Upgrade is an ordinary response, read by its own framing,
+		// asked for an upgrade or not.
+		{name = "200 with Upgrade", response = "HTTP/1.1 200 OK\r\nConnection: upgrade\r\nUpgrade: h2\r\nTransfer-Encoding: chunked\r\n\r\nb\r\nHello World\r\n0\r\n\r\n", status = 200, length = -1, body = "Hello World", reusable = true},
+		{name = "upgrade answered 200", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: upgrade\r\nUpgrade: x\r\n\r\n12345abcd", status = 200, length = 5, body = "12345", prefetch = "abcd"},
+		// A user agent MUST unfold an obs-fold before it reads the value
+		// (RFC 9112 section 5.2): the folded Content-Length frames the body.
+		{name = "obs-fold", response = "HTTP/1.1 200 OK\r\nContent-Length:\r\n 2\r\nX: a\r\n\tb\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
+		{name = "whitespace after the status line", response = "HTTP/1.1 200 OK\r\n X: a\r\nContent-Length: 2\r\n\r\nok", error = protocol_failed(), failure = .Invalid_Header},
+		{name = "chunked trailers", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-T, X-U\r\n\r\n3\r\nabc\r\n0\r\nX-T: 1\r\nX-U: two\r\n\r\n", status = 200, length = -1, body = "abc", reusable = true},
 	}
 	for test in cases {
 		c := new(Client, runtime.heap_allocator())
@@ -880,7 +929,7 @@ h1_client_early_response_seen_before_next_write :: proc(t: ^testing.T) {
 }
 
 // A budget too small for the exchange's buffers refuses it with .Capacity, not
-// an out-of-memory .Allocation_Failed (docs/errors.md, row 8); the failure
+// mem.Allocator_Error.Out_Of_Memory (docs/errors.md, row 8); the failure
 // keeps the Error and the scope's reason after the failed begin.
 @(test)
 h1_client_budget_refusal_is_capacity :: proc(t: ^testing.T) {
@@ -905,8 +954,8 @@ h1_client_budget_refusal_is_capacity :: proc(t: ^testing.T) {
 }
 
 // Requests the facade does not send: a chunked GET, a body in the request,
-// a field the encoder refuses, fewer body bytes than declared, a ws or wss
-// URL.
+// a field the encoder refuses, fewer or more body bytes than declared, a ws
+// or wss URL.
 @(test)
 h1_client_refuses_requests :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -922,6 +971,10 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 		{"buffered body", {method = .POST, url = "http://example.test/", body = {1}}, 1, "", General_Error.Invalid_Config, nil},
 		{"reserved field", {url = "http://example.test/", headers = {{"Connection", "x"}}}, 0, "", General_Error.Invalid_Config, .Reserved_Header},
 		{"short body", {method = .POST, url = "http://example.test/"}, 3, "ab", .Wrong_Phase, nil},
+		// Octets past the declared Content-Length would reach the server as
+		// the start of another request (RFC 9112 section 6.3): refused,
+		// nothing of the write sent.
+		{"long body", {method = .POST, url = "http://example.test/"}, 2, "abc", General_Error.Invalid_Config, nil},
 		// A WebSocket URL parses, but it is no plain request (http.url_is_websocket).
 		{"ws URL", {url = "ws://example.test/"}, 0, "", General_Error.Invalid_Config, .Invalid_URL},
 		{"wss URL", {url = "WSS://example.test/chat"}, 0, "", General_Error.Invalid_Config, .Invalid_URL},
@@ -987,6 +1040,7 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 	cases := []struct {
 		name:           string,
 		response:       string,
+		headers:        []http.Header,
 		decode:         bit_set[Coding],
 		max_decoded:    i64,
 		coding:         Coding,
@@ -1025,6 +1079,27 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 			body     = string(gzip),
 			reusable = true,
 		},
+		// D2-11: a 206 carries a range of the coded representation, which
+		// cannot be decoded on its own: it passes through.
+		{
+			name     = "gzip 206",
+			response = fmt.aprintf("HTTP/1.1 206 Partial Content\r\nContent-Encoding: gzip\r\nContent-Range: bytes 0-9/%d\r\nContent-Length: 10\r\n\r\n%s", len(gzip), string(gzip[:10]), allocator = allocator),
+			decode   = {.Gzip},
+			coding   = .Identity,
+			body     = string(gzip[:10]),
+			reusable = true,
+		},
+		// D2-42: a caller's own Accept-Encoding turns decoding off for the
+		// request, as in Go: the body arrives as sent.
+		{
+			name     = "caller accept-encoding",
+			response = fmt.aprintf(length_form, len(gzip), string(gzip), allocator = allocator),
+			headers  = {{"Accept-Encoding", "gzip"}},
+			decode   = {.Gzip},
+			coding   = .Identity,
+			body     = string(gzip),
+			reusable = true,
+		},
 		{
 			name     = "unknown coding",
 			response = strings.clone("HTTP/1.1 200 OK\r\nContent-Encoding: x-custom\r\nContent-Length: 5\r\n\r\nraw!!", allocator),
@@ -1054,6 +1129,28 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 			failure        = .Content_Decoding_Failed,
 			decode_failure = true,
 		},
+		// D2-10: Content-Encoding on a body with no octets (CDNs send it) is
+		// an empty body, in every framing, as Go reads it.
+		{
+			name     = "gzip empty length",
+			response = strings.clone("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n", allocator),
+			decode   = {.Gzip},
+			coding   = .Gzip,
+			reusable = true,
+		},
+		{
+			name     = "br empty chunked",
+			response = strings.clone("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", allocator),
+			decode   = {.Brotli},
+			coding   = .Brotli,
+			reusable = true,
+		},
+		{
+			name     = "gzip empty close-delimited",
+			response = strings.clone("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n", allocator),
+			decode   = {.Gzip},
+			coding   = .Gzip,
+		},
 		{
 			name           = "decoded limit",
 			response       = fmt.aprintf(length_form, len(gzip), string(gzip), allocator = allocator),
@@ -1069,8 +1166,9 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 		c := new(Client, allocator)
 		defer free(c, allocator)
 		c.request = {
-			method = .GET,
-			url    = "http://example.test/coded",
+			method  = .GET,
+			url     = "http://example.test/coded",
+			headers = test.headers,
 		}
 		c.config = {
 			decode            = test.decode,
@@ -1078,8 +1176,14 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 		}
 		script := Server_Script {
 			response = test.response,
+			close    = test.name == "gzip empty close-delimited",
 		}
 		run_client(t, c, &script)
+		if test.headers != nil {
+			// The caller's field goes out as given, and the client adds none.
+			sent := string(script.request[:script.request_n])
+			testing.expectf(t, strings.count(sent, "ccept-Encoding") == 1 && strings.contains(sent, "\r\nAccept-Encoding: gzip\r\n"), "%s: sent %q", test.name, sent)
+		}
 		testing.expectf(t, c.coding == test.coding, "%s: coding %v", test.name, c.coding)
 		encodings := 2 if test.name == "two fields" else 1
 		testing.expectf(t, c.encodings == encodings, "%s: %d Content-Encoding fields", test.name, c.encodings)
@@ -1096,4 +1200,36 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 			testing.expectf(t, c.error == want, "%s: error %v", test.name, c.error)
 		}
 	}
+}
+
+// A response head with more field lines than http.MAX_HEADERS fails the
+// exchange with .Header_Limit, and the connection is not reused; one with
+// exactly http.MAX_HEADERS is read. (Whether the bound reads as a capacity or
+// a protocol failure is left unpinned.)
+@(test)
+h1_client_response_field_count_bound :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	for count in ([]int{http.MAX_HEADERS, http.MAX_HEADERS + 1}) {
+		builder := strings.builder_make(context.temp_allocator)
+		strings.write_string(&builder, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n")
+		for _ in 1 ..< count {
+			strings.write_string(&builder, "X: y\r\n")
+		}
+		strings.write_string(&builder, "\r\nok")
+		c := new(Client, runtime.heap_allocator())
+		defer free(c, runtime.heap_allocator())
+		c.request = {method = .GET, url = "http://example.test/"}
+		script := Server_Script {
+			response = strings.to_string(builder),
+		}
+		run_client(t, c, &script)
+		if count <= http.MAX_HEADERS {
+			testing.expectf(t, c.error == nil && c.status == 200, "%d fields: %v %v", count, c.error, c.failure)
+			testing.expect_value(t, string(c.received[:c.received_n]), "ok")
+		} else {
+			testing.expectf(t, c.failure == http.HTTP_Error.Header_Limit, "%d fields: %v %v", count, c.error, c.failure)
+			testing.expect(t, !c.reusable)
+		}
+	}
+	free_all(context.temp_allocator)
 }

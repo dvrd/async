@@ -1242,6 +1242,76 @@ dns_answer :: proc(peer: net.UDP_Socket, mode: int = 0) -> DNS_Answer_Error {
 	return {}
 }
 
+// A TCP listener on the UDP peer's address and port: where a query asks again
+// after a truncated answer (RFC 7766 section 5). Non-blocking, so that
+// dns_answer_tcp gives up instead of hanging when no connection comes.
+dns_tcp_peer :: proc(ep: net.Endpoint) -> (net.TCP_Socket, bool) {
+	socket, error := net.listen_tcp(ep)
+	if error != nil {
+		return {}, false
+	}
+	if net.set_blocking(socket, false) != nil {
+		net.close(socket)
+		return {}, false
+	}
+
+	return socket, true
+}
+
+// Accepts the query's TCP connection, reads its question (a 2-byte length,
+// then the message) and answers it in full with one A record, 127.0.0.53,
+// which no UDP answer here carries. The answer's length goes out one byte at a
+// time and the message after it, so the query reads both in parts.
+dns_answer_tcp :: proc(listener: net.TCP_Socket) -> DNS_Answer_Error {
+	client: net.TCP_Socket
+	start := time.tick_now()
+	for {
+		accepted, _, error := net.accept_tcp(listener)
+		if error == nil {
+			client = accepted
+			break
+		}
+		if error != .Would_Block || time.tick_since(start) > 3 * time.Second {
+			return {kind = .Receive}
+		}
+		time.sleep(time.Millisecond)
+	}
+	defer net.close(client)
+	if net.set_blocking(client, true) != nil || net.set_option(client, .Receive_Timeout, 3 * time.Second) != nil {
+		return {kind = .Receive}
+	}
+	packet: [1024]u8
+	have := 0
+	for have < 2 || have < 2 + (int(packet[0]) << 8 | int(packet[1])) {
+		n, error := net.recv_tcp(client, packet[have:])
+		if error != nil || n == 0 {
+			return {kind = .Receive, count = have}
+		}
+		have += n
+	}
+	n := have - 2
+	if n < 17 || n != int(packet[0]) << 8 | int(packet[1]) {
+		return {kind = .Short_Packet, count = n}
+	}
+	message := packet[2:]
+	message[2] = 0x81
+	message[3] = 0x80
+	message[6] = 0
+	message[7] = 1
+	answer := [16]u8{0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 127, 0, 0, 53}
+	copy(message[n:], answer[:])
+	size := n + len(answer)
+	packet[0], packet[1] = u8(size >> 8), u8(size)
+	for part in ([][]u8{packet[0:1], packet[1:2], packet[2:2 + size]}) {
+		if _, error := net.send_tcp(client, part); error != nil {
+			return {kind = .Send}
+		}
+		time.sleep(20 * time.Millisecond)
+	}
+
+	return {}
+}
+
 dns_answer_or_cleanup :: proc(t: ^testing.T, runtime: ^async.Runtime, peer: net.UDP_Socket, mode: int = 0) -> bool {
 	return dns_peer_result(t, runtime, dns_answer(peer, mode))
 }
@@ -1301,18 +1371,111 @@ dns_numeric_path_capacity_and_overlap :: proc(t: ^testing.T) {
 	testing.expect_value(t, e.status, .Invalid_Config)
 }
 
+// begin_dns refuses a configuration out of its bounds with Invalid_Config
+// before it opens a socket: 0 or 9 nameservers, a nameserver without an
+// address or with port 0 or 65536, rounds 0 or 5, a non-positive attempt
+// timeout, a negative Resolution Delay, more queries than IDs.
+@(test)
+dns_config_out_of_bounds_is_refused_before_any_socket :: proc(t: ^testing.T) {
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 2}) == nil)
+	defer async.destroy(&r)
+	s: DNS_State
+	dns_setup(&s, &r)
+	deadline := async.deadline_after(&r, time.Second)
+	server := []net.Endpoint{{net.IP4_Loopback, 53}}
+	nine: [9]net.Endpoint
+	for &e in nine {
+		e = {net.IP4_Loopback, 53}
+	}
+	Case :: struct {
+		name:   string,
+		change: proc(c: ^async.DNS_Config, nine: []net.Endpoint),
+	}
+	cases := []Case {
+		{"no nameserver", proc(c: ^async.DNS_Config, _: []net.Endpoint) {c.nameservers = nil}},
+		{"nine nameservers", proc(c: ^async.DNS_Config, nine: []net.Endpoint) {c.nameservers = nine}},
+		{"a nil address", proc(c: ^async.DNS_Config, nine: []net.Endpoint) {nine[0] = {nil, 53}; c.nameservers = nine[:1]}},
+		{"port 0", proc(c: ^async.DNS_Config, nine: []net.Endpoint) {nine[0] = {net.IP4_Loopback, 0}; c.nameservers = nine[:1]}},
+		{"port 65536", proc(c: ^async.DNS_Config, nine: []net.Endpoint) {nine[0] = {net.IP4_Loopback, 65536}; c.nameservers = nine[:1]}},
+		{"rounds 0", proc(c: ^async.DNS_Config, _: []net.Endpoint) {c.rounds = 0}},
+		{"rounds 5", proc(c: ^async.DNS_Config, _: []net.Endpoint) {c.rounds = 5}},
+		{"attempt timeout 0", proc(c: ^async.DNS_Config, _: []net.Endpoint) {c.attempt_timeout = 0}},
+		{"negative attempt timeout", proc(c: ^async.DNS_Config, _: []net.Endpoint) {c.attempt_timeout = -time.Second}},
+		{"negative resolution delay", proc(c: ^async.DNS_Config, _: []net.Endpoint) {c.resolution_delay = -time.Millisecond}},
+		{"more queries than ids", proc(c: ^async.DNS_Config, _: []net.Endpoint) {c.max_queries = len(c.ids) + 1}},
+	}
+	for c in cases {
+		config := dns_config(&s, server)
+		c.change(&config, nine[:])
+		e := async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, config, dns_work(&s), deadline)
+		testing.expectf(t, e.status == .Invalid_Config, "%s: %v", c.name, e.status)
+		testing.expect_value(t, r.reactor.free_count, 2)
+	}
+
+	// The same configuration within its bounds opens the query.
+	e := async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, dns_config(&s, server), dns_work(&s), deadline)
+	testing.expect_value(t, e.status, async.DNS_Status.Success)
+	testing.expect_value(t, async.close_dns(&s.query).status, async.DNS_Status.Cancelled)
+}
+
+// A literal of the other family than the one asked is No_Data at once: no
+// question, no socket, and no nameserver needed.
+@(test)
+dns_literal_of_the_other_family_is_no_data :: proc(t: ^testing.T) {
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer async.destroy(&r)
+	s: DNS_State
+	dns_setup(&s, &r)
+	deadline := async.deadline_after(&r, time.Second)
+	Case :: struct {
+		host:   string,
+		family: async.DNS_Family,
+	}
+	for c in ([]Case{{"127.0.0.1", .AAAA_Only}, {"::1", .A_Only}, {"2001:db8::1", .A_Only}}) {
+		e := async.begin_dns(&r, &s.task, &s.query, c.host, 443, c.family, {}, dns_work(&s), deadline)
+		testing.expectf(t, e.status == .No_Data, "%s %v: %v", c.host, c.family, e.status)
+		testing.expect_value(t, len(async.dns_results(&s.query)), 0)
+		testing.expect_value(t, r.reactor.free_count, 1)
+	}
+	// Both families take either literal.
+	for host in ([]string{"127.0.0.1", "::1"}) {
+		for family in ([]async.DNS_Family{.Both_A_First, .Both_AAAA_First}) {
+			e := async.begin_dns(&r, &s.task, &s.query, host, 443, family, {}, dns_work(&s), deadline)
+			testing.expectf(t, e.status == .Success, "%s %v: %v", host, family, e.status)
+			testing.expect_value(t, len(async.dns_results(&s.query)), 1)
+		}
+	}
+}
+
 @(test)
 dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
 
-	for mode in 0 ..< 6 {
+	for mode in 0 ..< 7 {
 		r: async.Runtime
 		assert(async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 1}) == nil)
 		defer if r.epoch != 0 {
 			async.destroy(&r)
 		}
 		peer, ep := udp_peer()
+		// A truncated answer (TC, 1, or too large for rx, 4) is asked again over
+		// TCP on the same address and port; in mode 6 nothing listens there.
+		tcp: net.TCP_Socket
+		tcp_open := false
+		for mode == 1 || mode == 4 {
+			tcp, tcp_open = dns_tcp_peer(ep)
+			if tcp_open {
+				break
+			}
+			net.close(peer)
+			peer, ep = udp_peer()
+		}
 		defer net.close(peer)
+		defer if tcp_open {
+			net.close(tcp)
+		}
 		assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
 		s: DNS_State
 		dns_setup(&s, &r)
@@ -1333,18 +1496,28 @@ dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: 
 		assert(len(async.dns_results(&s.query)) == 0)
 		async.wake(&r, &s.task)
 		async.start(&r)
-		if !dns_answer_or_cleanup(t, &r, peer, mode) {
+		if !dns_answer_or_cleanup(t, &r, peer, 1 if mode == 6 else mode) {
+			return
+		}
+		if tcp_open && !dns_peer_result(t, &r, dns_answer_tcp(tcp)) {
 			return
 		}
 		dns_wait(&s)
 		async.wait_idle(&r)
 
-		if mode == 1 || mode == 4 {
-			testing.expect_value(t, s.status, .Truncated)
+		if mode == 6 {
+			// The truncated answer's server refuses TCP, and no other is left.
+			testing.expect_value(t, s.status, .Network)
 			testing.expect_value(t, s.count, 0)
 		} else {
 			testing.expect_value(t, s.status, .Success)
 			testing.expect_value(t, s.count, 1)
+		}
+		if mode == 1 || mode == 4 {
+			// The TCP answer is the one taken, and it answered the same
+			// question: no new query ID.
+			testing.expect_value(t, s.results[0], net.Endpoint{net.IP4_Address{127, 0, 0, 53}, 443})
+			testing.expect_value(t, s.query._sent, 1)
 		}
 
 		testing.expect_value(t, async.close_dns(&s.query).status, s.status)
@@ -1466,8 +1639,11 @@ dns_two_queries_have_independent_owned_workspaces :: proc(t: ^testing.T) {
 	testing.expect_value(t, y.results[0].port, 443)
 }
 
+// One reactor slot: the families are asked in turn. A's addresses stand when
+// AAAA's answer is truncated, as one family's failure no longer fails a query
+// whose other family has addresses.
 @(test)
-dns_both_families_reject_second_family_tc_without_partial_results :: proc(t: ^testing.T) {
+dns_both_families_in_one_slot_keep_a_when_aaaa_is_truncated :: proc(t: ^testing.T) {
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer if r.epoch != 0 {
@@ -1494,8 +1670,10 @@ dns_both_families_reject_second_family_tc_without_partial_results :: proc(t: ^te
 	}
 	dns_wait(&s)
 	async.wait_idle(&r)
-	testing.expect_value(t, s.status, .Truncated)
-	testing.expect_value(t, len(async.dns_results(&s.query)), 0)
+	testing.expect_value(t, s.status, .Success)
+	testing.expect_value(t, s.count, 1)
+	testing.expect_value(t, s.results[0], net.Endpoint{net.IP4_Address{127, 0, 0, 42}, 443})
+	testing.expect_value(t, r.reactor.free_count, 1)
 }
 
 @(test)
@@ -1563,8 +1741,11 @@ dns_connect_numeric_same_deadline_and_no_application_writes :: proc(t: ^testing.
 	testing.expect(t, cause == nil)
 }
 
+// The message cap fails a query without partial results. The query cap ends
+// only the family it leaves without an ID: with one query for both families,
+// A is asked and answers, and AAAA ends with Limit.
 @(test)
-dns_explicit_query_and_message_caps_fail_without_partial_results :: proc(t: ^testing.T) {
+dns_explicit_query_and_message_caps :: proc(t: ^testing.T) {
 	for mode in 0 ..< 2 {
 		r: async.Runtime
 		assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
@@ -1597,8 +1778,14 @@ dns_explicit_query_and_message_caps_fail_without_partial_results :: proc(t: ^tes
 		}
 		dns_wait(&s)
 		async.wait_idle(&r)
-		testing.expect_value(t, s.status, .Limit)
-		testing.expect_value(t, len(async.dns_results(&s.query)), 0)
+		if mode == 0 {
+			testing.expect_value(t, s.status, .Success)
+			testing.expect_value(t, len(async.dns_results(&s.query)), 1)
+			testing.expect_value(t, s.query._lanes[1]._error.status, .Limit)
+		} else {
+			testing.expect_value(t, s.status, .Limit)
+			testing.expect_value(t, len(async.dns_results(&s.query)), 0)
+		}
 		async.destroy(&r)
 	}
 }
@@ -1820,7 +2007,7 @@ dns_cname_followup_consumes_fresh_id_and_copies_nameservers :: proc(t: ^testing.
 	async.wait_idle(&r)
 	testing.expect_value(t, s.status, .Success)
 	testing.expect_value(t, s.query._sent, 2)
-	testing.expect_value(t, s.query._id, u16(2))
+	testing.expect_value(t, s.query._lanes[0]._id, u16(2))
 	testing.expect_value(t, s.count, 1)
 }
 
@@ -1865,6 +2052,57 @@ dns_unreachable_nameserver_fails_over_to_the_next_one :: proc(t: ^testing.T) {
 	async.wait_idle(&r)
 	testing.expect_value(t, s.status, async.DNS_Status.Success)
 	testing.expect_value(t, s.count, 1)
+	async.destroy(&r)
+}
+
+// The first nameserver gets the question and never answers: after one attempt
+// timeout the query asks the second, whose answer it takes, well before the
+// query's own deadline.
+@(test)
+dns_silent_nameserver_gives_way_to_the_next_after_one_attempt :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer if r.epoch != 0 {
+		async.destroy(&r)
+	}
+	silent, silent_ep := udp_peer()
+	defer net.close(silent)
+	peer, ep := udp_peer()
+	defer net.close(peer)
+	assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
+	s: DNS_State
+	dns_setup(&s, &r)
+	attempt := 300 * time.Millisecond
+	config := dns_config(&s, []net.Endpoint{silent_ep, ep}, attempt)
+	e := async.begin_dns(
+		&r,
+		&s.task,
+		&s.query,
+		"test.invalid",
+		443,
+		.A_Only,
+		config,
+		dns_work(&s),
+		async.deadline_after(&r, 5 * time.Second),
+	)
+	assert(e.status == .Success)
+	started := time.tick_now()
+	async.wake(&r, &s.task)
+	async.start(&r)
+	question: [512]u8
+	_, _, silent_error := net.recv_udp(silent, question[:])
+	if !dns_answer_or_cleanup(t, &r, peer) {
+		return
+	}
+	dns_wait(&s)
+	elapsed := time.tick_since(started)
+	async.wait_idle(&r)
+	testing.expect_value(t, silent_error, nil)
+	testing.expect_value(t, s.status, async.DNS_Status.Success)
+	testing.expect_value(t, s.count, 1)
+	testing.expect_value(t, s.query._sent, 2)
+	testing.expectf(t, elapsed >= attempt && elapsed < 1500 * time.Millisecond, "answered %v after the first question", elapsed)
 	async.destroy(&r)
 }
 

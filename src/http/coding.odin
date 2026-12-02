@@ -42,7 +42,7 @@ accept_encoding_from_value :: proc(value: string) -> Accept_Encoding {
 accept_encoding_from_headers :: proc(headers: []Header) -> Accept_Encoding {
 	choice := accept_encoding_empty()
 	for header in headers {
-		if !strings.equal_fold(header.name, "Accept-Encoding") do continue
+		if !ascii_equal_fold(header.name, "Accept-Encoding") do continue
 		choice.present = true
 		if !accept_encoding_parse(&choice, header.value) do return accept_encoding_malformed()
 	}
@@ -72,14 +72,32 @@ accept_encoding_negotiate :: proc(
 content_encoding_parse :: proc(value: string) -> (coding: Content_Coding, ok: bool) {
 	name := strings.trim(value, " \t")
 	switch {
-	case strings.equal_fold(name, "identity"):
+	case ascii_equal_fold(name, "identity"):
 		return .Identity, true
-	case strings.equal_fold(name, "gzip"), strings.equal_fold(name, "x-gzip"):
+	case ascii_equal_fold(name, "gzip"), ascii_equal_fold(name, "x-gzip"):
 		return .Gzip, true
-	case strings.equal_fold(name, "br"):
+	case ascii_equal_fold(name, "br"):
 		return .Brotli, true
 	}
 	return .Identity, false
+}
+
+// What a request's own fields say about a client's automatic decoding, on
+// every protocol. caller_accept: the request carries Accept-Encoding, so the
+// caller chose the codings and reads the body as sent; the client adds none
+// and decodes nothing for it, as Go's transport does. ranged: the request
+// carries Range, so the client offers no coding (a range of a coded
+// representation cannot be decoded on its own, RFC 9110 section 15.3.7).
+request_coding_fields :: proc(headers: []Header) -> (caller_accept, ranged: bool) {
+	for header in headers {
+		switch {
+		case ascii_equal_fold(header.name, "Accept-Encoding"):
+			caller_accept = true
+		case ascii_equal_fold(header.name, "Range"):
+			ranged = true
+		}
+	}
+	return
 }
 
 @(private)
@@ -193,11 +211,11 @@ accept_encoding_record :: proc(choice: ^Accept_Encoding, name: string, q: int) {
 	switch {
 	case name == "*":
 		slot = &choice.star
-	case strings.equal_fold(name, "gzip"), strings.equal_fold(name, "x-gzip"):
+	case ascii_equal_fold(name, "gzip"), ascii_equal_fold(name, "x-gzip"):
 		slot = &choice.gzip
-	case strings.equal_fold(name, "br"):
+	case ascii_equal_fold(name, "br"):
 		slot = &choice.brotli
-	case strings.equal_fold(name, "identity"):
+	case ascii_equal_fold(name, "identity"):
 		slot = &choice.identity
 	case:
 		return

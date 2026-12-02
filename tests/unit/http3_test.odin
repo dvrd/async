@@ -51,6 +51,7 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 			qpack = {table_capacity = 4096, blocked_streams = 8},
 			ecn = true,
 			enable_connect_protocol = true,
+			no_continue = true,
 			receive_buffer_bytes = 1 << 20,
 			request_idle_timeout = 7 * time.Second,
 			response_min_rate = 2048,
@@ -67,9 +68,16 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 	testing.expect(t, live.max_connections == 8 && live.max_connections_per_address == 2 && live.retry_above == 4)
 	testing.expect(t, live.max_request_body == 1 << 20 && live.max_request_fields == 64 && live.max_request_field_bytes == 8192)
 	testing.expect(t, live.qpack.table_capacity == 4096 && live.ecn && live.enable_connect_protocol)
+	testing.expect(t, live.no_continue, "no_continue reaches the capsule")
 	live, valid = h3_listen_config_resolve({endpoint = endpoint, certificates = certs, receive_buffer_bytes = H3_RECEIVE_BUFFER_OFF})
 	testing.expect(t, valid, "the receive buffer left to the system")
 	testing.expect_value(t, http3.listener_receive_buffer(live), 0)
+	// 100 request streams at once by default (RFC 9114 section 6.1), any
+	// number up to H3_MAX_REQUEST_STREAMS when set.
+	testing.expect_value(t, live.max_request_streams, H3_DEFAULT_REQUEST_STREAMS)
+	testing.expect_value(t, H3_DEFAULT_REQUEST_STREAMS, 100)
+	live, valid = h3_listen_config_resolve({endpoint = endpoint, certificates = certs, max_request_streams = H3_MAX_REQUEST_STREAMS})
+	testing.expect(t, valid && live.max_request_streams == H3_MAX_REQUEST_STREAMS, "the largest request stream limit")
 
 	for bad in ([]H3_Listener_Config {
 			{endpoint = endpoint},
@@ -86,6 +94,9 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 			{endpoint = endpoint, certificates = certs, receive_buffer_bytes = -2},
 			{endpoint = endpoint, certificates = certs, receive_buffer_bytes = H3_MAX_RECEIVE_BUFFER_BYTES + 1},
 			{endpoint = endpoint, certificates = certs, response_rate_grace = -time.Second},
+			{endpoint = endpoint, certificates = certs, max_connection_duration = -time.Second},
+			{endpoint = endpoint, certificates = certs, max_request_streams = -1},
+			{endpoint = endpoint, certificates = certs, max_request_streams = H3_MAX_REQUEST_STREAMS + 1},
 		}) {
 		_, refused := h3_listen_config_resolve(bad)
 		testing.expectf(t, !refused, "refused: %v", bad)
@@ -139,6 +150,32 @@ h3_response_fields_filter_and_check :: proc(t: ^testing.T) {
 	testing.expect(t, !ok, "more fields than fit")
 	_, ok = h3_response_fields(fields[:], names[:20], headers[:1], -1, 200, "GET", true)
 	testing.expect(t, !ok, "a value past the room in names")
+}
+
+// A padded field value is malformed over HTTP/3 (RFC 9114 section 4.2), and
+// the SP and HTAB at either end are not part of it (RFC 9110 section 5.5): the
+// response and tunnel fields carry each value without them. Other control
+// bytes stay refused.
+@(test)
+h3_response_fields_trim_padded_values :: proc(t: ^testing.T) {
+	fields: [8]http3.Field
+	names: [128]u8
+	headers := []http.Header{{"X-A", " a"}, {"X-B", "b\t"}, {"X-C", " \tc d\t "}, {"X-E", " "}}
+	count, ok := h3_response_fields(fields[:], names[:], headers, 3, 200, "GET", true)
+	testing.expect(t, ok)
+	testing.expect_value(t, count, 5)
+	for want, i in ([]string{"a", "b", "c d", ""}) {
+		testing.expectf(t, fields[i].value == want, "%s sent as %q", fields[i].name, fields[i].value)
+	}
+	section: [6]http3.Field
+	section[0] = {":status", "200", false}
+	copy(section[1:], fields[:count])
+	checked, _ := http3.section_check(section[:count + 1], .Response)
+	testing.expect_value(t, checked, nil)
+	for bad in ([]string{" a\r\n", "\x00 ", " \x7f"}) {
+		_, refused := h3_response_fields(fields[:], names[:], []http.Header{{"x-a", bad}}, -1, 200, "GET", true)
+		testing.expectf(t, !refused, "refused %q", bad)
+	}
 }
 
 // The record's fields hold at most http.MAX_HEADER_SIZE octets of names and
@@ -235,15 +272,19 @@ h3_response_min_rate_reaches_the_capsule :: proc(t: ^testing.T) {
 }
 
 // Rapid Reset at the facade: a connection never has more than
-// H3_CONNECTION_HANDLERS handlers started and not finished. A request past
-// that waits without a record, and starts once a handler of its connection
-// returned .Done; other connections are not held back.
+// max_request_streams handlers started and not finished (100 by default,
+// H3_DEFAULT_REQUEST_STREAMS). A request past that waits without a record,
+// and starts once a handler of its connection returned .Done; other
+// connections are not held back.
 @(test)
 h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 	starts := 0
 	l: H3_Listener
 	l._self = &l
 	l._config.allocator = context.allocator
+	testing.expect_value(t, h3_request_streams(l._config), 100)
+	l._config.max_request_streams = 5
+	limit :: 5
 	l._user = &starts
 	l._handler = proc(_: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
 		if request.user == nil {
@@ -262,7 +303,7 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 		delete(l._records)
 		delete(l._handlers)
 	}
-	requests := make([]http3.Server_Request, H3_CONNECTION_HANDLERS + 2)
+	requests := make([]http3.Server_Request, limit + 2)
 	defer delete(requests)
 	response: http3.Server_Response
 	for &r, i in requests {
@@ -272,11 +313,11 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, h3_on_request(&l, &r, &response), http3.Response_Status.Pending)
 	}
-	testing.expect_value(t, starts, H3_CONNECTION_HANDLERS + 1)
-	testing.expect_value(t, h3_connection_handlers(&l, 7), H3_CONNECTION_HANDLERS)
-	testing.expect_value(t, h3_connection_handlers_scan(&l, 7), H3_CONNECTION_HANDLERS)
+	testing.expect_value(t, starts, limit + 1)
+	testing.expect_value(t, h3_connection_handlers(&l, 7), limit)
+	testing.expect_value(t, h3_connection_handlers_scan(&l, 7), limit)
 	testing.expect_value(t, h3_connection_handlers(&l, 8), h3_connection_handlers_scan(&l, 8))
-	waiting := &requests[H3_CONNECTION_HANDLERS]
+	waiting := &requests[limit]
 	testing.expect(t, waiting.user_data == nil, "the request past the limit has no record")
 	// Its stream was reset: the capsule releases it with no record to close.
 	first := &requests[0]
@@ -295,12 +336,53 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 		}
 		return .Waiting
 	}
-	testing.expect_value(t, h3_connection_handlers(&l, 7), H3_CONNECTION_HANDLERS - 1)
-	testing.expect_value(t, h3_connection_handlers_scan(&l, 7), H3_CONNECTION_HANDLERS - 1)
+	testing.expect_value(t, h3_connection_handlers(&l, 7), limit - 1)
+	testing.expect_value(t, h3_connection_handlers_scan(&l, 7), limit - 1)
 	testing.expect_value(t, h3_on_request(&l, waiting, &response), http3.Response_Status.Pending)
 	testing.expect(t, waiting.user_data != nil, "the waiting request started")
-	testing.expect_value(t, starts, H3_CONNECTION_HANDLERS + 2)
+	testing.expect_value(t, starts, limit + 2)
 	testing.expect_value(t, h3_connection_handlers(&l, 7), h3_connection_handlers_scan(&l, 7))
+}
+
+// Stopping the listener gives every open record its closed handler call and
+// frees it: none is skipped while the records are removed one by one.
+@(test)
+h3_listener_stop_closes_and_frees_every_record :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	allocator := mem.tracking_allocator(&track)
+	context.allocator = allocator
+
+	closed := 0
+	l: H3_Listener
+	l._self = &l
+	l._config.allocator = allocator
+	l._user = &closed
+	l._handler = proc(_: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
+		if request.closed {
+			(cast(^int)user)^ += 1
+			return .Done
+		}
+		return .Waiting
+	}
+	l._records = make([dynamic]^H3_Record, allocator)
+	COUNT :: 5
+	requests: [COUNT]http3.Server_Request
+	response: http3.Server_Response
+	for &r, i in requests {
+		r.connection = u64(i + 1)
+		r.method, r.target, r.authority, r.scheme = "GET", "/x", "synthetic.invalid", "https"
+		testing.expect_value(t, h3_on_request(&l, &r, &response), http3.Response_Status.Pending)
+	}
+	testing.expect_value(t, len(l._records), COUNT)
+
+	h3_listener_stop(&l)
+	testing.expect_value(t, closed, COUNT)
+	testing.expect_value(t, len(l._records), 0)
+	delete(l._records)
+	delete(l._handlers)
+	testing.expect_value(t, track.current_memory_allocated, 0)
 }
 
 @(private = "file")
@@ -582,5 +664,76 @@ h3_duplicate_keeps_the_system_code :: proc(t: ^testing.T) {
 	} else {
 		code, system := error.(Platform_Error)
 		testing.expect(t, system && code != .NONE, "the errno is kept")
+	}
+}
+
+// A client may split its cookie field into one field per crumb (RFC 9114
+// section 4.2.1): the record's copy of the request joins them with "; ", in
+// field order and at the place of the first.
+@(test)
+h3_record_open_joins_cookie_fields :: proc(t: ^testing.T) {
+	l: H3_Listener
+	l._self = &l
+	l._config.allocator = context.allocator
+	l._records = make([dynamic]^H3_Record)
+	defer delete(l._records)
+	r := http3.Server_Request {
+		method  = "GET",
+		target  = "/",
+		scheme  = "https",
+		headers = {{"cookie", "a=1", true}, {"accept", "*/*", false}, {"cookie", "b=2", true}, {"content-length", "0", false}},
+	}
+	rec := h3_record_open(&l, &r)
+	if !testing.expect(t, rec != nil, "opened") {
+		return
+	}
+	defer h3_record_free(&l, rec)
+	want := []http.Header{{"cookie", "a=1; b=2"}, {"accept", "*/*"}, {"content-length", "0"}}
+	testing.expect_value(t, len(rec.request.headers), len(want))
+	for header, i in rec.request.headers {
+		if i < len(want) {
+			testing.expect_value(t, header, want[i])
+		}
+	}
+	testing.expect_value(t, rec.request.content_length, 0)
+}
+
+// An empty cookie field is no cookie-pair (RFC 6265 section 4.2.1): the join
+// skips it, and a request whose cookie fields are all empty has none.
+@(test)
+h3_record_open_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
+	l: H3_Listener
+	l._self = &l
+	l._config.allocator = context.allocator
+	l._records = make([dynamic]^H3_Record)
+	defer delete(l._records)
+	Case :: struct {
+		headers: []http3.Field,
+		want:    []http.Header,
+	}
+	for sample in ([]Case {
+			{
+				{{"cookie", "a=1", true}, {"cookie", "", true}, {"accept", "*/*", false}, {"cookie", "b=2", true}},
+				{{"cookie", "a=1; b=2"}, {"accept", "*/*"}},
+			},
+			{{{"cookie", "", true}, {"accept", "*/*", false}, {"cookie", "", true}}, {{"accept", "*/*"}}},
+		}) {
+		r := http3.Server_Request {
+			method  = "GET",
+			target  = "/",
+			scheme  = "https",
+			headers = sample.headers,
+		}
+		rec := h3_record_open(&l, &r)
+		if !testing.expect(t, rec != nil, "opened") {
+			continue
+		}
+		testing.expectf(t, len(rec.request.headers) == len(sample.want), "%v from %v", rec.request.headers, sample.headers)
+		for header, i in rec.request.headers {
+			if i < len(sample.want) {
+				testing.expect_value(t, header, sample.want[i])
+			}
+		}
+		h3_record_free(&l, rec)
 	}
 }

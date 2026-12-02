@@ -148,6 +148,11 @@ Record_Error :: enum {
 	Invalid_Inner_Alert_Length,
 	// A protected record arrived before the server has keys to read it.
 	No_Read_Keys,
+	// The first bytes a server read are not a record but a plaintext HTTP
+	// request: a method and a space where the ClientHello was due (Go's
+	// RecordHeaderError with Conn set). The server answers it with a 400 in
+	// place of an alert.
+	Plaintext_HTTP,
 
 	// A record of this side could not be sealed. engine_record_seal names
 	// the cause to its caller; a failed handshake or transfer says only this.
@@ -269,6 +274,10 @@ Server_Handshake_Error :: enum {
 	Allocation_Refused,
 	// The handshake ran out of event identities.
 	Event_Identity_Exhausted,
+	// No longer returned: a client that does not authenticate fails with
+	// the cause, an Authentication_Error (Empty_Certificate_List,
+	// Unexpected_Handshake_Type, Invalid_Signature, ...) or the x509.Error
+	// of its chain.
 	Client_Authentication_Failed,
 	Binder_Failed,
 	Finished_Failed,
@@ -376,6 +385,8 @@ Socket_State :: struct {
 
 	rx_closed:  bool,
 	handshaked: bool,
+	// Set by the first socket_close; every later one returns at once.
+	closed:     bool,
 	// Set by close before it shuts the connection down: what a blocked
 	// send or recv then fails with is the close, not an error.
 	closing:    bool,
@@ -413,6 +424,11 @@ close :: proc{socket_close, conn_close}
 // Warning: Once a Socket is successfully initialized, close MUST be
 // called to free resources and sanitize secrets.
 socket_close :: proc(socket: ^Socket, max_close_wait := 100 * time.Millisecond) {
+	// Only the first close closes the descriptor: a later one finds fd
+	// zeroed, and net.close on it would close the process's stdin.
+	if sync.atomic_exchange(&socket._state.closed, true) {
+		return
+	}
 	orig_err := socket_error(socket)
 	switch orig_err {
 	case nil:
@@ -803,7 +819,7 @@ read :: proc(conn: ^Conn, dst: []u8) -> (received: int, err: Error) {
 	if failure == nil {
 		return
 	}
-	if failure == conn.handshake_error {
+	if conn != nil && failure == conn.handshake_error {
 		// The transfer ran the handshake, and it failed.
 		err = handshake_error(failure)
 	} else {
@@ -1101,10 +1117,10 @@ server_async_failure_error :: proc(failure: Error) -> Error {
 		return Protocol_Error.Internal_Error
 	case .Invalid_Post_Handshake:
 		return Protocol_Error.Decode_Error
-	case .Record_Oversized:
+	case .Record_Oversized, .Ciphertext_Oversized, .Inner_Plaintext_Oversized:
 		return Protocol_Error.Record_Overflow
 	case .Unknown_Content_Type, .Unexpected_Content_Type, .Empty_Handshake, .Invalid_Alert_Length,
-	     .Invalid_Change_Cipher_Spec_Length:
+	     .Invalid_Change_Cipher_Spec_Length, .Plaintext_HTTP:
 		return Protocol_Error.Unexpected_Message
 	}
 	// Any other record could not be opened or sealed.

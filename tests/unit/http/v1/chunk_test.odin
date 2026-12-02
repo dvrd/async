@@ -8,9 +8,20 @@ import "core:fmt"
 
 @(test)
 chunk_extensions_remain_strict :: proc(t: ^testing.T) {
-	for valid in ([]string{"0", "ff", "a;name=value", "A;name=\"quoted value\""}) {
+	// chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+	// (RFC 9112 section 7.1.1); unknown extensions are ignored.
+	for valid in ([]string{"0", "ff", "a;name=value", "A;name=\"quoted value\"", "5 ; one ; two ; three;four;five", "6; hello=\"cool world\"", "5\t;\ta"}) {
 		_, e := chunk_size_decode(valid)
-		testing.expect_value(t, e, nil)
+		testing.expectf(t, e == nil, "%q: %v", valid, e)
+	}
+
+	// The RFC bounds the size, not its digits: leading zeros are any number.
+	for sample in ([]struct {
+			line: string,
+			size: u64,
+		}{{"0000000000000000000000000001", 1}, {"00000000000000000000ff", 255}, {"0000000000000000000000", 0}}) {
+		size, e := chunk_size_decode(sample.line)
+		testing.expectf(t, e == nil && size == sample.size, "%q: %d %v", sample.line, size, e)
 	}
 
 	for invalid in ([]string{"", "-1", "10000000000000000", "a;", "a;bad=\"unterminated", "a;name=bad value"}) {
@@ -77,7 +88,7 @@ request_trailers_validate_refuses_what_the_decoder_would :: proc(t: ^testing.T) 
 	testing.expect_value(t, request_trailers_validate({{"X-Checksum", "abc"}}), nil)
 	testing.expect_value(t, request_trailers_validate({{"Bad Name", "x"}}), http.HTTP_Error.Invalid_Header)
 	testing.expect_value(t, request_trailers_validate({{"X-A", "line\r\nbreak"}}), http.HTTP_Error.Invalid_Header)
-	for name in ([]string{"Content-Length", "transfer-encoding", "Host", "Connection", "Trailer", "Authorization"}) {
+	for name in ([]string{"Content-Length", "transfer-encoding", "Host", "Connection", "Trailer", "Authorization", "Proxy-Authorization", "TE", "Cache-Control"}) {
 		testing.expectf(t, request_trailers_validate({{name, "1"}}) == .Reserved_Header, "%s accepted", name)
 	}
 	many := make([]http.Header, CHUNK_TRAILER_COUNT_LIMIT + 1, context.temp_allocator)
@@ -181,6 +192,21 @@ chunk_stream_invalid_eof_and_sticky_error :: proc(t: ^testing.T) {
 			{"0\r\nContent-Length: 1\r\n\r\n", .Invalid_Trailer},
 			{"0\r\nCookie: spoof\r\n\r\n", .Invalid_Trailer},
 			{"0\r\n folded\r\n\r\n", .Invalid_Trailer},
+			// A trailer line is a field line (RFC 9112 section 7.1.2): one
+			// without a colon, or a value with DEL or NUL, is refused.
+			{"0\r\nbadtrailer\r\n\r\n", .Invalid_Trailer},
+			{"0\r\nX: abc\x7fxyz\r\n\r\n", .Invalid_Trailer},
+			{"0\r\nX: a\x00b\r\n\r\n", .Invalid_Trailer},
+			// A chunk line, data and the last line end in CRLF, never in a
+			// lone CR or LF (RFC 9112 section 7.1).
+			{"1\r\r\na\r\n", .Invalid_Chunk},
+			{"1\r\na\n0\r\n\r\n", .Invalid_Chunk},
+			{"1\r\na\r0\r\n\r\n", .Invalid_Chunk},
+			{"1;\na\r\n", .Invalid_Chunk},
+			{"1;a\rb\r\n", .Invalid_Chunk},
+			{"1;a=\"b\rc\"\r\n", .Invalid_Chunk},
+			{"0\r\n\n", .Invalid_Chunk},
+			{"0\r\nX: y\n\r\n", .Invalid_Chunk},
 		}) {
 		state: Chunk_Decoder
 		chunk_decoder_init(&state, 5)
@@ -274,13 +300,15 @@ chunk_stream_exact_limits_and_framed_opt_in :: proc(t: ^testing.T) {
 
 @(test)
 chunk_stream_aggregate_metadata_and_trailer_caps :: proc(t: ^testing.T) {
-	// 64 octets of content earn four octets of framing over the base allowance.
+	// 64 octets of content earn four octets of framing over the base
+	// allowance. The trailer section, here the last CRLF, has a bound of its
+	// own and is not framing.
 	for extra in ([]int{0, 5}) {
 		full_line := fmt.tprintf("1;x=%s\r\na\r\n", strings.repeat("x", 1016, context.temp_allocator))
 		wire := fmt.tprintf(
 			"%s1;x=%s\r\na\r\n0\r\n\r\n",
 			strings.repeat(full_line, 63, context.temp_allocator),
-			strings.repeat("x", 1011 + extra, context.temp_allocator),
+			strings.repeat("x", 1013 + extra, context.temp_allocator),
 		)
 		state: Chunk_Decoder
 		chunk_decoder_init(&state, 64)
@@ -298,6 +326,49 @@ chunk_stream_aggregate_metadata_and_trailer_caps :: proc(t: ^testing.T) {
 		_, _, done, e = chunk_decoder_feed(&state, transmute([]u8)trailers, nil)
 		testing.expect_value(t, e, http.HTTP_Error.None if extra == 0 else .Header_Oversized)
 		testing.expect_value(t, done, extra == 0)
+	}
+}
+
+// The trailer section follows the bounds the decoder was given (the head's,
+// in a server or client): a field line may be as long as the section, and
+// breaking a bound marks trailers_oversized, which a server answers 431.
+@(test)
+chunk_trailer_bounds_follow_the_configuration :: proc(t: ^testing.T) {
+	long := fmt.tprintf("0\r\nX-Long: %s\r\nX-B: 1\r\n\r\n", strings.repeat("v", 20000, context.temp_allocator))
+	state: Chunk_Decoder
+	testing.expect_value(t, chunk_decoder_init(&state, 0, 32 * 1024, 64), nil)
+	_, _, done, e := chunk_decoder_feed(&state, transmute([]u8)long, nil)
+	testing.expect(t, done && e == nil, "a 20 KB trailer line within a 32 KiB bound")
+
+	chunk_decoder_init(&state, 0)
+	_, _, done, e = chunk_decoder_feed(&state, transmute([]u8)long, nil)
+	testing.expect(t, !done && e == .Header_Oversized && state.trailers_oversized)
+
+	many := fmt.tprintf("0\r\n%s\r\n", strings.repeat("A: b\r\n", 3, context.temp_allocator))
+	chunk_decoder_init(&state, 0, CHUNK_TRAILER_LIMIT, 2)
+	_, _, done, e = chunk_decoder_feed(&state, transmute([]u8)many, nil)
+	testing.expect(t, !done && e == .Header_Limit && state.trailers_oversized)
+	chunk_decoder_init(&state, 0, CHUNK_TRAILER_LIMIT, 3)
+	_, _, done, e = chunk_decoder_feed(&state, transmute([]u8)many, nil)
+	testing.expect(t, done && e == nil)
+
+	// Fed one octet at a time, as a trickling peer sends it.
+	chunk_decoder_init(&state, 0)
+	wire := "0\r\nX-A: 1\r\nx-b:\t two \r\n\r\n"
+	for i in 0 ..< len(wire) {
+		consumed: int
+		consumed, _, done, e = chunk_decoder_feed(&state, transmute([]u8)wire[i:i + 1], nil)
+		testing.expect(t, consumed == 1 && e == nil)
+	}
+	testing.expect(t, done)
+
+	for bad in ([]string{"0\r\nNo-Colon\r\n\r\n", "0\r\n: v\r\n\r\n", "0\r\nA b: v\r\n\r\n", "0\r\nA: v\x01\r\n\r\n", "0\r\nA: v\n\r\n", "0\r\nContent-Length: 1\r\n\r\n"}) {
+		chunk_decoder_init(&state, 0)
+		_, _, done, e = chunk_decoder_feed(&state, transmute([]u8)bad, nil)
+		testing.expectf(t, !done && e != nil && !state.trailers_oversized, "%q: %v", bad, e)
+	}
+	for limits in ([][2]int{{0, 1}, {1, 0}, {http.MAX_RECEIVED_HEADER_SIZE + 1, 1}, {1, http.MAX_RECEIVED_HEADERS + 1}}) {
+		testing.expect_value(t, chunk_decoder_init(&state, 0, limits[0], limits[1]), http.HTTP_Error.Invalid_Config)
 	}
 }
 
@@ -389,4 +460,19 @@ chunk_decoder_survives_mutated_bodies :: proc(t: ^testing.T) {
 	}
 
 	testing.expectf(t, finished > FUZZ_ROUNDS / 20, "too few mutated bodies finished: %d", finished)
+}
+
+// Trailer values go out without the SP and HTAB at either end (RFC 9110
+// section 5.5), and chunk_last_size counts what is written.
+@(test)
+chunk_last_encode_trims_padded_trailer_values :: proc(t: ^testing.T) {
+	wire: [128]u8
+	trailers := []http.Header{{"X-Checksum", " abc\t"}, {"X-Empty", " \t "}}
+	n, error := chunk_last_encode(wire[:], trailers)
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, n, chunk_last_size(trailers))
+	testing.expect_value(t, string(wire[:n]), "0\r\nX-Checksum: abc\r\nX-Empty: \r\n\r\n")
+	_, fits := chunk_last_encode(wire[:n], trailers)
+	testing.expect_value(t, fits, nil)
+	testing.expect_value(t, request_trailers_validate({{"X", " a\x00 "}}), http.HTTP_Error.Invalid_Header)
 }

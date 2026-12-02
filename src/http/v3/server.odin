@@ -21,8 +21,22 @@ Path_Handler :: #type proc(path: string, user: rawptr) -> string
 LIVE_CAP :: 64 * 1024 + 1024
 LIVE_PN_LEN :: 2
 LIVE_SCID_LEN :: 16
-LIVE_STREAMS :: 32
-SERVER_REQUEST_STREAM_LIMIT :: u64(16)
+// Request streams a peer may have open at once (initial_max_streams_bidi):
+// Live_Config.max_request_streams, REQUEST_STREAMS by default, at most
+// MAX_REQUEST_STREAMS. RFC 9114 section 6.1: "at least 100 request streams
+// SHOULD be permitted at a time".
+REQUEST_STREAMS :: 100
+MAX_REQUEST_STREAMS :: 128
+// Unidirectional streams a peer may have open at once
+// (initial_max_streams_uni): its control and QPACK streams and some to spare.
+PEER_UNI_STREAMS :: 16
+// One slot for every stream the peer may have open at the largest
+// max_request_streams. quic.CONNECTION_STREAMS holds them and this
+// endpoint's three unidirectional streams.
+LIVE_STREAMS :: MAX_REQUEST_STREAMS + PEER_UNI_STREAMS
+#assert(LIVE_STREAMS + 3 <= quic.CONNECTION_STREAMS)
+// The request stream limit advertised by default (REQUEST_STREAMS).
+SERVER_REQUEST_STREAM_LIMIT :: u64(REQUEST_STREAMS)
 // Flow-control windows this endpoint advertises and adopts with.
 RECEIVE_STREAM_WINDOW :: 256 * 1024
 RECEIVE_CONNECTION_WINDOW :: 4 * 1024 * 1024
@@ -86,6 +100,11 @@ In_Stream :: struct {
 	unhandled:                                      bool,
 	response_wire:                                  []u8,
 	response_n, response_at, body_at:               int,
+	// The 100 (Continue) head of a request with expect: 100-continue, sent
+	// ahead of the response (RFC 9110 section 10.1.1): its frame and how much
+	// of it the stream took.
+	interim:                                        [16]u8,
+	interim_n, interim_at:                          int,
 	// The minimum-progress rule (response_min_rate): the transport refused
 	// part of the response on this pass, and did on the last sample; the
 	// measured milliseconds, the last sample (transport_now) and the octets
@@ -117,6 +136,11 @@ Live_Config :: struct {
 	early_request_data:      rawptr,
 	reset:                   ^quic.Reset_Secrets,
 	enable_connect_protocol: bool,
+	// Never send 100 (Continue). The zero value queues it as soon as the head
+	// of a request that carries expect: 100-continue is decoded (the handler
+	// sees the request once its body is whole), and drops it when the body
+	// or a response came before any of it was written.
+	no_continue:             bool,
 	tickets:                 ^tls.Server_Ticket_Config,
 	ecn:                     bool,
 	client_auth:             ^tls.Client_Auth_Config,
@@ -139,6 +163,10 @@ Live_Config :: struct {
 	// stream. SETTINGS_MAX_FIELD_SECTION_SIZE is derived from both.
 	max_request_fields:      int,
 	max_request_field_bytes: int,
+	// Request streams the peer may have open at once, advertised as
+	// initial_max_streams_bidi and raised as they close. Zero is
+	// REQUEST_STREAMS; at most MAX_REQUEST_STREAMS.
+	max_request_streams:     int,
 	// Listener only. Connections one address may hold at once; zero is no limit.
 	// Without retry, every Initial counts, so spoofed Initials can hold an
 	// address until their handshakes time out. With retry, an address at its
@@ -176,6 +204,12 @@ Live_Config :: struct {
 	// gives up its quietest connection with no open request to a newcomer
 	// that proved its address, before this limit.
 	request_idle_timeout:    time.Duration,
+	// How long an established connection takes new requests from its
+	// admission, as Envoy's max_connection_duration: past it GOAWAY goes out
+	// once, the requests in flight finish under their own limits, and the
+	// connection closes with H3_NO_ERROR once nothing is in flight. Zero is
+	// off; negative is invalid.
+	max_connection_duration: time.Duration,
 	// The minimum-progress rule for responses: a response the peer takes at
 	// less than response_min_rate octets a second on average, once measured
 	// for response_rate_grace, is reset with H3_REQUEST_CANCELLED and its slot
@@ -238,6 +272,8 @@ REQUEST_FIELDS :: 128
 REQUEST_FIELD_BYTES :: 16 * 1024
 MAX_REQUEST_FIELDS :: 128
 MAX_REQUEST_FIELD_BYTES :: 48 * 1024
+// The trailer section this endpoint sends at most; a received one is
+// bounded as the head it follows.
 TRAILER_FIELDS :: 32
 TRAILER_FIELD_BYTES :: 4096
 RESPONSE_WIRE :: 8192
@@ -246,8 +282,9 @@ RESPONSE_WIRE :: 8192
 LISTENER_RETRY_MAX_AGE :: i64(10)
 
 // A Live_Config with every field at its documented default: a 30 s idle
-// timeout, handshake and request budgets, LISTENER_CONNECTIONS connections and
-// REQUEST_FIELDS fields of REQUEST_FIELD_BYTES octets per request. endpoint and
+// timeout, handshake and request budgets, LISTENER_CONNECTIONS connections,
+// REQUEST_FIELDS fields of REQUEST_FIELD_BYTES octets per request and
+// REQUEST_STREAMS request streams at once. endpoint and
 // certificates are unset: a listener needs both.
 listener_config_default :: proc() -> Live_Config {
 	return {
@@ -257,6 +294,7 @@ listener_config_default :: proc() -> Live_Config {
 		max_connections = LISTENER_CONNECTIONS,
 		max_request_fields = REQUEST_FIELDS,
 		max_request_field_bytes = REQUEST_FIELD_BYTES,
+		max_request_streams = REQUEST_STREAMS,
 	}
 }
 
@@ -277,11 +315,14 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 	return(
 		request_phases_valid(config.request_phases) &&
 		request_field_limits_valid(config) &&
+		config.max_request_streams >= 0 &&
+		config.max_request_streams <= MAX_REQUEST_STREAMS &&
 		config.max_connections >= 0 &&
 		config.max_connections <= MAX_LISTENER_CONNECTIONS &&
 		config.max_connections_per_address >= 0 &&
 		(config.retry_above >= 0 || config.retry == nil) &&
 		config.response_rate_grace >= 0 &&
+		config.max_connection_duration >= 0 &&
 		config.unproductive_refill >= 0 &&
 		config.unproductive_refill <= MAX_UNPRODUCTIVE_REFILL &&
 		receive_buffer_valid(config.receive_buffer_bytes) &&
@@ -304,6 +345,11 @@ request_field_limits_valid :: proc(config: Live_Config) -> bool {
 		config.max_request_field_bytes >= 0 &&
 		config.max_request_field_bytes <= MAX_REQUEST_FIELD_BYTES
 	)
+}
+
+// The request streams the peer may have open at once (max_request_streams).
+request_stream_limit :: proc(config: Live_Config) -> int {
+	return config.max_request_streams if config.max_request_streams > 0 else REQUEST_STREAMS
 }
 
 request_field_limit :: proc(config: Live_Config) -> int {
@@ -353,8 +399,8 @@ live_slot_fields :: proc(state: ^Live, slot: ^In_Stream, trailers: bool) -> bool
 	count, size := request_field_limit(state.config), request_field_bytes(state.config)
 
 	if trailers {
+		// Trailers are bounded as the request head (RFC 9110 section 6.5).
 		fields, storage = &slot.request_trailers, &slot.trailer_storage
-		count, size = TRAILER_FIELDS, TRAILER_FIELD_BYTES
 	}
 
 	if fields^ == nil {
@@ -422,6 +468,8 @@ Live :: struct {
 	// whether request_idle_timeout already sent GOAWAY for it.
 	request_quiet_at:                                          i64,
 	request_idle_closing:                                      bool,
+	// max_connection_duration already sent GOAWAY for it.
+	duration_closing:                                          bool,
 	idle:                                                      quic.Idle_State,
 	peer_idle_ms, peer_ack_delay_ms:                           u64,
 	// The peer's ack_delay_exponent (0x0a), which scales its ACK Delay.
@@ -565,10 +613,15 @@ live_die :: proc(state: ^Live, site: string, failure: Error, code: Error_Code) {
 }
 
 // Closes an established connection with an application error and writes the
-// packet that says so. A transport that has already failed or closed refuses,
-// and nothing is sent.
+// packet that says so. A transport that has already failed sends its own
+// CONNECTION_CLOSE, with its transport error, instead; one that closed or
+// drains refuses, and nothing is sent.
 live_close_notify :: proc(state: ^Live, code: Error_Code) {
-	if !state.adopted || quic.close_with_application_error(&state.transport, u64(code)) != .None {
+	if !state.adopted {
+		return
+	}
+
+	if quic.close_with_application_error(&state.transport, u64(code)) != .None && state.transport.phase != .Failed {
 		return
 	}
 
@@ -598,6 +651,54 @@ die_num :: proc(state: ^Live, label: string, value: u64) {
 	state.dead = true
 }
 
+// A connection this server ended keeps its closing state (RFC 9000 section
+// 10.2) until quic.drain_complete, about three probe timeouts: the listener
+// keeps it in its slot, gives it the peer's datagrams and sends what the
+// transport owes, the retained CONNECTION_CLOSE on the 1st, 2nd, 4th, ...
+// datagram (section 10.2.1). A lost close then costs the peer one round trip,
+// not its idle timeout. A newcomer may take the slot.
+live_closing :: proc(state: ^Live) -> bool {
+	return(
+		state != nil &&
+		state.dead &&
+		state.adopted &&
+		(state.transport.phase == .Draining || state.transport.phase == .Failed) &&
+		!quic.drain_complete(&state.transport, transport_now()) \
+	)
+}
+
+// A datagram for a connection in its closing state.
+live_closing_ingest :: proc(state: ^Live, datagram: []u8) {
+	if !live_closing(state) {
+		return
+	}
+
+	_ = quic.ingest(&state.transport, transport_now(), state.transport.model.path, datagram)
+	live_closing_send(state)
+}
+
+// Sends what a closing connection owes: a datagram the socket held back, then
+// the CONNECTION_CLOSE when it is due again.
+live_closing_send :: proc(state: ^Live) {
+	if !udp_flush(state.socket, &state.pending_output) {
+		return
+	}
+
+	packet: [1200]u8
+	n, to, _ := application_pump(&state.transport, state.migration_ready, state.peer, transport_now(), packet[:])
+
+	if n > 0 {
+		_ = udp_submit(
+			state.socket,
+			&state.pending_output,
+			packet[:n],
+			to,
+			quic.output_ecn(&state.transport),
+			&state.transport,
+		)
+	}
+}
+
 // Gives back the handshake reservation, once. Safe to call again.
 live_handshake_release :: proc(state: ^Live) {
 	if state == nil || !state.handshake_held {
@@ -613,12 +714,28 @@ live_close :: proc(state: ^Live) {
 	if state == nil {
 		return
 	}
-	live_handshake_release(state)
+	live_release_application(state)
 
 	if state.have_socket {
 		net.close(state.socket)
 		state.have_socket = false
 	}
+
+	if state.adopted || state.early_started {
+		quic.connection_destroy(&state.transport)
+		state.adopted = false
+		state.early_started = false
+	}
+
+	live_reset_release(state)
+}
+
+// Gives back everything of a connection but its transport, socket and reset
+// lease: the handshake reservation, TLS and QPACK state, and its requests to
+// the application. A connection in its closing state (live_closing) needs no
+// more; live_close does the rest. Safe to call again.
+live_release_application :: proc(state: ^Live) {
+	live_handshake_release(state)
 
 	if state.tls_ready {
 		tls.server_handshake_destroy(&state.owner)
@@ -635,13 +752,6 @@ live_close :: proc(state: ^Live) {
 		live_slot_free(state, &slot)
 	}
 
-	if state.adopted || state.early_started {
-		quic.connection_destroy(&state.transport)
-		state.adopted = false
-		state.early_started = false
-	}
-
-	live_reset_release(state)
 	qpack_transport_destroy(&state.qpack)
 }
 
@@ -749,15 +859,14 @@ live_prepare :: proc(state: ^Live) -> bool {
 
 	// The decoder takes every section the advertised size and the configured
 	// field octets allow; a smaller built-in ceiling would answer 431 to
-	// requests this server said it accepts. Trailers have bounds of their
-	// own, which a small request bound must not shrink.
+	// requests this server said it accepts. Trailers have the same bounds.
 	if error := qpack_transport_init(
 		&state.qpack,
 		&state.enc,
 		&state.dec,
 		state.config.qpack,
-		max(request_section_size(state.config), u64(TRAILER_FIELD_BYTES + 32 * TRAILER_FIELDS)),
-		max(request_field_bytes(state.config), TRAILER_FIELD_BYTES),
+		request_section_size(state.config),
+		request_field_bytes(state.config),
 	); error != nil {
 		die_h3(state, "qpack init", error, .None)
 		return false
@@ -802,9 +911,36 @@ live_prepare :: proc(state: ^Live) -> bool {
 	return true
 }
 
+// A receive that found nothing to read before the socket's receive timeout.
+// The fork reports an expired SO_RCVTIMEO as EAGAIN, which is .Would_Block,
+// and only ETIMEDOUT as .Timeout; a signal is .Interrupted. Each is a quiet
+// turn on which retransmissions, acknowledgements and deadlines still run.
+receive_idle :: proc(e: net.UDP_Recv_Error) -> bool {
+	return e == .Timeout || e == .Would_Block || e == .Interrupted
+}
+
 live_step :: proc(state: ^Live) -> bool {
-	if state == nil || state.dead || !state.have_socket {
+	if state == nil || !state.have_socket {
 		return false
+	}
+
+	// A connection that closed answers its peer until it drains, as the
+	// listener's do (live_closing): true while that lasts.
+	if state.dead {
+		if !live_closing(state) {
+			return false
+		}
+
+		buf: [4096]u8
+		n, from, rerr := net.recv_udp(state.socket, buf[:])
+
+		if rerr == nil && n > 0 && from == state.peer {
+			live_closing_ingest(state, buf[:n])
+		} else {
+			live_closing_send(state)
+		}
+
+		return live_closing(state)
 	}
 
 	if !live_timing_tick(state) {
@@ -814,7 +950,7 @@ live_step :: proc(state: ^Live) -> bool {
 	buf: [4096]u8
 	n, from, metadata, rerr := net.recv_udp_metadata(state.socket, buf[:])
 
-	if rerr == .Timeout {
+	if receive_idle(rerr) {
 		if state.have_peer {
 			live_send(state)
 		}
@@ -862,6 +998,11 @@ live_step :: proc(state: ^Live) -> bool {
 }
 
 live_ingest :: proc(state: ^Live, datagram: []u8) {
+	if state.dead {
+		live_closing_ingest(state, datagram)
+		return
+	}
+
 	if !live_timing_tick(state) {
 		return
 	}
@@ -963,6 +1104,15 @@ live_ingest :: proc(state: ^Live, datagram: []u8) {
 					return
 				}
 				die_num(state, "application packet", u64(e))
+				return
+			}
+
+			// The peer's CONNECTION_CLOSE ends the connection with the peer's
+			// code (RFC 9000 section 10.2.2): nothing more is sent on it, and
+			// a write that failed because the transport drains would otherwise
+			// be the reason on record.
+			if code, application, closed := quic.peer_close(&state.transport); closed {
+				live_peer_closed(state, code, application)
 				return
 			}
 
@@ -1388,7 +1538,7 @@ live_feed :: proc(state: ^Live, level: Live_Level) -> bool {
 		consumed, status, err := tls.server_handshake_feed(&state.owner, live_tls_level(level), slice)
 
 		if err != nil {
-			die(state, "tls feed")
+			live_crypto_error(state, "tls feed", tls.quic_crypto_error(err))
 			return false
 		}
 
@@ -1419,7 +1569,7 @@ live_feed :: proc(state: ^Live, level: Live_Level) -> bool {
 		}
 
 		if status == .Terminal {
-			die(state, "tls terminal")
+			live_crypto_error(state, "tls terminal", tls.quic_crypto_error(err))
 			return false
 		}
 
@@ -1444,6 +1594,12 @@ live_drain :: proc(state: ^Live) -> bool {
 		case .None:
 			return true
 		case .Peer_Parameters:
+			// A ClientHello without quic_transport_parameters is refused with
+			// missing_extension (RFC 9001 section 8.2).
+			if !event.peer.has_quic_transport_parameters {
+				live_crypto_error(state, "transport parameters missing", 0x100 + 109)
+				return false
+			}
 			if !live_accept_peer_parameters(state, event.peer.quic_transport_parameters) {
 				return false
 			}
@@ -1453,6 +1609,7 @@ live_drain :: proc(state: ^Live) -> bool {
 				state.odcid[:state.odcid_len],
 				state.scid[:],
 				idle_config_ms(state.config.idle),
+				u64(request_stream_limit(state.config)),
 			)
 			n = live_retry_parameters(state, params[:], n)
 			n = live_reset_parameters(state, params[:], n)
@@ -1462,7 +1619,7 @@ live_drain :: proc(state: ^Live) -> bool {
 				{mode = .QUIC, next_protos = []string{"h3"}, quic_transport_parameters = params[:n]},
 			)
 			if se != nil {
-				die(state, "parameters")
+				live_crypto_error(state, "parameters", tls.quic_crypto_error(se))
 				return false
 			}
 			cert := tls.server_handshake_select_certificate(
@@ -1473,7 +1630,7 @@ live_drain :: proc(state: ^Live) -> bool {
 			)
 			fe := tls.server_handshake_start_flight(&state.owner, cert, time.now())
 			if fe != nil {
-				die(state, "flight")
+				live_crypto_error(state, "flight", tls.quic_crypto_error(fe))
 				return false
 			}
 		case .Handshake_Bytes:
@@ -1513,7 +1670,7 @@ live_drain :: proc(state: ^Live) -> bool {
 				return false
 			}
 		case .Fatal:
-			die(state, "tls fatal")
+			live_crypto_error(state, "tls fatal", tls.quic_crypto_error(event.error))
 			return false
 		}
 	}
@@ -2027,6 +2184,18 @@ live_skip_ack :: proc(src: []u8, ecn: bool) -> int {
 	return at
 }
 
+// A peer's CONNECTION_CLOSE authenticated by the transport. Transport
+// NO_ERROR and H3_NO_ERROR are the peer finishing, not a fault.
+live_peer_closed :: proc(state: ^Live, code: u64, application: bool) {
+	if state.dead {
+		return
+	}
+
+	state.reason = fmt.bprintf(state.reason_buf[:], "peer close %d", code)
+	state.graceful = (!application && code == 0) || (application && code == u64(Error_Code.H3_No_Error))
+	state.dead = true
+}
+
 live_close_reason :: proc(state: ^Live, src: []u8, app: bool) {
 	at := 0
 	code, ok := live_read_var(src, &at)
@@ -2109,7 +2278,12 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 				return false
 			}
 
+			// An unknown or reserved type: reading is aborted with
+			// H3_STREAM_CREATION_ERROR (RFC 9114 section 6.2), so the peer
+			// stops sending and the slot goes back at the next recycle
+			// instead of waiting for the peer's FIN.
 			if class == .Grease {
+				_ = quic.stop_sending_with_error(&state.transport, slot.id, u64(Error_Code.H3_Stream_Creation_Error))
 				slot.discard = true
 			}
 		}
@@ -2165,7 +2339,9 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 				return true
 			}
 
-			frame, consumed, error, scope := frame_decode(rest, u64(len(slot.buf)))
+			// Unknown frames are skipped as they arrive, whatever their size;
+			// frame_remaining holds what is left of the one being skipped.
+			frame, consumed, whole, error, scope := control_next(rest, &slot.msg, .Client, &slot.frame_remaining)
 
 			if error == .Need_Input {
 				return true
@@ -2175,11 +2351,16 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 				return server_control_failure(state, error, scope)
 			}
 
-			trial := slot.msg
+			slot.parsed += consumed
 
-			if error, scope = stream_frame(&trial, .Client, frame.type); error != nil {
-				die_h3(state, "control admit", error, scope)
-				return false
+			if !whole {
+				continue
+			}
+
+			if frame.type == FRAME_MAX_PUSH_ID {
+				if e, e_scope := max_push_id_receive(&state.ends, frame.payload); e != nil {
+					return server_control_failure(state, e, e_scope)
+				}
 			}
 
 			if frame.type == FRAME_GOAWAY {
@@ -2209,9 +2390,6 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 					return false
 				}
 			}
-
-			slot.msg = trial
-			slot.parsed += consumed
 		}
 
 		return true
@@ -2316,10 +2494,14 @@ live_put_limits :: proc(dst: []u8, at: ^int, local_idle_ms, bidi_streams, uni_st
 	live_put_param_int(dst, at, 0x0e, 4)
 }
 
-live_transport_parameters :: proc(dst, odcid, scid: []u8, local_idle_ms: u64 = 30000) -> int {
+live_transport_parameters :: proc(
+	dst, odcid, scid: []u8,
+	local_idle_ms: u64 = 30000,
+	request_streams: u64 = SERVER_REQUEST_STREAM_LIMIT,
+) -> int {
 	at := 0
 	live_put_param(dst, &at, 0x00, odcid)
-	live_put_limits(dst, &at, local_idle_ms, SERVER_REQUEST_STREAM_LIMIT, 16)
+	live_put_limits(dst, &at, local_idle_ms, request_streams, PEER_UNI_STREAMS)
 	live_put_param(dst, &at, 0x0f, scid)
 
 	return at
@@ -2402,7 +2584,7 @@ listener_occupied :: proc(s: ^Listener) -> int {
 	count := 0
 
 	for p in s.peers {
-		if p != nil {
+		if p != nil && !p.dead {
 			count += 1
 		}
 	}
@@ -2414,7 +2596,7 @@ listener_address_count :: proc(s: ^Listener, from: net.Endpoint) -> int {
 	count := 0
 
 	for p in s.peers {
-		if p != nil && p.have_peer && p.peer.address == from.address {
+		if p != nil && !p.dead && p.have_peer && p.peer.address == from.address {
 			count += 1
 		}
 	}
@@ -2610,7 +2792,9 @@ listener_refuse :: proc(s: ^Listener, packet: []u8, from: net.Endpoint, metadata
 listener_evict :: proc(s: ^Listener, victim: int) {
 	p := s.peers[victim]
 
-	if p.adopted {
+	if p.dead {
+		// A connection in its closing state: it was already told.
+	} else if p.adopted {
 		if !p.dead {
 			live_goaway_now(p)
 			live_close_notify(p, .H3_No_Error)
@@ -2632,6 +2816,14 @@ listener_evict :: proc(s: ^Listener, victim: int) {
 // learns which of its requests it may retry elsewhere (RFC 9114 section 5.2).
 live_goaway_now :: proc(p: ^Live) {
 	if !live_begin_shutdown(p) || !goaway_write_pending(&p.shutdown, .Server, &p.control) {
+		return
+	}
+
+	// The close follows at once, so the real boundary does not wait a PTO
+	// behind the first GOAWAY (live_goaway_tick).
+	p.shutdown.final_at = 0
+
+	if !live_goaway_tick(p, transport_now()) || !goaway_write_pending(&p.shutdown, .Server, &p.control) {
 		return
 	}
 
@@ -2893,6 +3085,15 @@ listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: 
 			write = true
 		}
 
+		// A connection in its closing state wakes the listener when that ends.
+		if live_closing(p) {
+			if timer := quic.connection_timer(&p.transport, now); timer.armed {
+				note(&earliest, timer.at)
+			}
+
+			continue
+		}
+
 		if p.dead {
 			note(&earliest, now)
 			continue
@@ -2933,6 +3134,15 @@ listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: 
 
 		if limit := request_idle_ms(p.config); p.adopted && limit > 0 && p.request_quiet_at != 0 {
 			note(&earliest, p.request_quiet_at + (2 * limit if p.request_idle_closing else limit))
+		}
+
+		// The second GOAWAY of a graceful shutdown (live_goaway_tick).
+		if p.shutdown.local_draining && !p.draining {
+			note(&earliest, p.shutdown.final_at)
+		}
+
+		if p.adopted && !p.duration_closing && p.config.max_connection_duration > 0 && p.admitted_at != (time.Time{}) {
+			note_time(&earliest, now, wall, time.time_add(p.admitted_at, p.config.max_connection_duration))
 		}
 
 		for &slot in p.in_streams {
@@ -3088,7 +3298,9 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					// process or key) leaves the address unvalidated (RFC 9000
 					// section 8.1.3): the Initial is taken as one without a token,
 					// admitted where that would be and challenged afresh where not.
-					if !allowed && tokens != nil && len(candidate.token) > 0 {
+					// One it issued that has expired was refused with
+					// INVALID_TOKEN (retry_admit) and is not.
+					if !allowed && tokens != nil && len(candidate.token) > 0 && !admission.refused {
 						unpressed := false
 
 						if !at_limit && s.config.retry != nil {
@@ -3149,6 +3361,17 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 						for p, i in s.peers {
 							if p == nil {
 								index = i
+								break
+							}
+						}
+					}
+
+					// A connection in its closing state gives its slot up.
+					if index < 0 {
+						for p, i in s.peers {
+							if p != nil && p.dead {
+								index = i
+								evict = true
 								break
 							}
 						}
@@ -3290,6 +3513,12 @@ listener_service :: proc(s: ^Listener, complete: bool) {
 
 		if !p.dead && ready {
 			live_send(p)
+		}
+
+		if live_closing(p) {
+			live_release_application(p)
+			live_closing_send(p)
+			continue
 		}
 
 		if !live_timing_tick(p) || p.dead || p.adopted && quic.drain_complete(&p.transport, transport_now()) {
@@ -3772,6 +4001,13 @@ decode_one :: proc(
 				return {error = accept, scope = accept_scope}
 			}
 
+			// Only a server pushes: a push stream from a client is
+			// H3_STREAM_CREATION_ERROR (RFC 9114 section 6.2.2).
+			if class == .Push && ep.role == .Server {
+				refused, refused_scope := connection_error(.H3_Stream_Creation_Error)
+				return {error = refused, scope = refused_scope}
+			}
+
 			slot.recv.class = class
 			slot.parsed += consumed
 			slot.opened = true
@@ -3830,6 +4066,15 @@ decode_frame :: proc(
 ) -> Inbound {
 	rest := slot.raw[slot.parsed:slot.n]
 	frame, consumed, error, scope := frame_decode(rest, ep.limits.max_frame_payload)
+	// Each frame is decoded whole from a buffer of STREAM_CAP octets: one
+	// that cannot fit it would wait for input forever, so it fails at once.
+	if error == .Need_Input {
+		if _, length, header, header_error := normal_frame_header(rest); header_error == nil {
+			if length > u64(STREAM_CAP - header) {
+				return {error = .Limit_Exceeded, scope = .Connection}
+			}
+		}
+	}
 	if error != nil {
 		return {error = error, scope = scope}
 	}

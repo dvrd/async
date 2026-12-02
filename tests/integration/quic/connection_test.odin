@@ -269,13 +269,16 @@ open_pair :: proc(
 	full_size: bool,
 	windows: quic.Stream_Windows = {},
 	raise_stream_limits := false,
+	zero_client_cid := false,
 ) -> ^Pair {
 	p := new(Pair)
 	p.flight = build_flight(t)
 	p.client = new(quic.Connection)
 	p.server = new(quic.Connection)
-	local := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	local_storage := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
 	peer := [?]u8{8, 7, 6, 5, 4, 3, 2, 1}
+	// A client may use zero-length connection IDs (RFC 9000 section 5.1).
+	local := local_storage[:0] if zero_client_cid else local_storage[:]
 	testing.expect_value(
 		t,
 		quic.connection_init(
@@ -379,21 +382,23 @@ deliver :: proc(p: ^Pair, until: i64) -> quic.Connection_Error {
 }
 
 settle :: proc(t: ^testing.T, p: ^Pair) {
-	for _ in 0 ..< 48 {
+	// .Congestion: the pacer holds the rest back until its timer.
+	sent_ok :: proc(e: quic.Connection_Error) -> bool {return e == .None || e == .Congestion}
+	for _ in 0 ..< 256 {
 		if quic.established(p.client) && quic.established(p.server) && p.link.stats.packets == 0 {
 			cn, ce := post(p, p.client, {})
 			sn, se := post(p, p.server, {})
-			if ce != .None || se != .None {
+			if !sent_ok(ce) || !sent_ok(se) {
 				testing.expect(t, false, p.client.reason)
 				return
 			}
-			if cn == 0 && sn == 0 {
+			if cn == 0 && sn == 0 && !pace(p) {
 				return
 			}
 		} else {
 			_, ce := post(p, p.client, {})
 			_, se := post(p, p.server, {})
-			if ce != .None || se != .None {
+			if !sent_ok(ce) || !sent_ok(se) {
 				testing.expect(t, false, p.client.reason)
 				return
 			}
@@ -405,6 +410,31 @@ settle :: proc(t: ^testing.T, p: ^Pair) {
 		}
 	}
 	testing.expect(t, false, "settle")
+}
+
+// Moves the link's clock to the earliest pacing timer and lets that side send
+// what its pacer held back. False when no pacer holds anything.
+pace :: proc(p: ^Pair) -> bool {
+	first: ^quic.Connection
+	at: i64
+	for c in ([2]^quic.Connection{p.client, p.server}) {
+		timer := quic.connection_timer(c, i64(p.link.now))
+		if timer.armed && timer.kind == .Pacing && (first == nil || timer.at < at) {
+			first = c
+			at = timer.at
+		}
+	}
+	if first == nil {
+		return false
+	}
+	p.link.now = max(p.link.now, sim.Tick(at))
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+	n, e := quic.connection_on_timeout(first, i64(p.link.now), buf[:])
+	if e == .None && n > 0 {
+		src, dst := endpoint(first, p)
+		_ = sim.send(&p.link, src, dst, buf[:n], {})
+	}
+	return true
 }
 
 @(test)
@@ -1019,7 +1049,7 @@ conn_reorder_duplicate_fin_and_reset_recovery :: proc(t: ^testing.T) {
 
 // Encode a real protected application packet with an independently selected
 // set of frames. No transport model helper constructs or parses its payload.
-raw_application_packet :: proc(t: ^testing.T, p: ^Pair, content: []u8) -> []u8 {
+raw_application_packet :: proc(t: ^testing.T, p: ^Pair, content: []u8, pn_length := 2) -> []u8 {
 	packet := make([]u8, quic.CONNECTION_MAX_DATAGRAM)
 	pn := p.client.model.spaces[2].next_send
 	hn, _, he := quic.short_header_encode_v1(
@@ -1027,7 +1057,7 @@ raw_application_packet :: proc(t: ^testing.T, p: ^Pair, content: []u8) -> []u8 {
 		{
 			destination_id = p.server.local_cid[:p.server.local_cid_len],
 			packet_number = u32(pn),
-			packet_number_length = 2,
+			packet_number_length = pn_length,
 			key_phase = p.client.hs.one_rtt_write.phase != 0,
 		},
 	)
@@ -1146,14 +1176,15 @@ conn_reset_ack_reclaims_retained_send_window :: proc(t: ^testing.T) {
 @(test)
 conn_capacity_query_does_not_allocate_or_recycle_closed_ids :: proc(t: ^testing.T) {
 	limits := wide_limits()
-	limits.max_streams = 64
+	limits.max_streams = 2 * quic.CONNECTION_STREAMS
 	p := open_pair(t, limits, false)
 	defer close_pair(p)
 	settle(t, p)
 	before := quic.remaining_stream_records(p.client)
 	testing.expect_value(t, quic.stream_admission(p.client, 0), .None)
 	testing.expect_value(t, quic.remaining_stream_records(p.client), before)
-	for id: u64 = 0; id < 128; id += 4 {
+	full := u64(4 * quic.CONNECTION_STREAMS)
+	for id: u64 = 0; id < full; id += 4 {
 		_, e := quic.write(p.client, id, nil, false)
 		if e == .Capacity {
 			break
@@ -1161,7 +1192,7 @@ conn_capacity_query_does_not_allocate_or_recycle_closed_ids :: proc(t: ^testing.
 		testing.expect_value(t, e, .None)
 	}
 	testing.expect_value(t, quic.remaining_stream_records(p.client), 0)
-	testing.expect_value(t, quic.stream_admission(p.client, 128), .Capacity)
+	testing.expect_value(t, quic.stream_admission(p.client, full), .Capacity)
 }
 
 @(test)
@@ -2165,4 +2196,826 @@ conn_ack_delay_is_taken_out_of_the_rtt :: proc(t: ^testing.T) {
 	got: [8]u8
 	rn, fin, re := quic.read(p.server, 0, got[:])
 	testing.expect(t, re == .None && fin && rn == len(payload))
+}
+
+// A pair whose server advertises 300 bytes for the connection and 256 for
+// each stream, and frames the client never sent injected into the server.
+flow_pair :: proc(t: ^testing.T) -> ^Pair {
+	limits := wide_limits()
+	limits.recv_max_data = 300
+	limits.recv_max_stream_data = 256
+	p := open_pair(t, limits, false)
+	settle(t, p)
+	return p
+}
+
+inject_stream :: proc(t: ^testing.T, p: ^Pair, id, offset: u64, data: []u8, fin: bool) -> quic.Connection_Error {
+	frame: [512]u8
+	at, ok := quic.encode_stream(frame[:], 0, id, offset, data, fin)
+	assert(ok)
+	return inject_from_client(t, p, frame[:at])
+}
+
+inject_reset :: proc(t: ^testing.T, p: ^Pair, id, final_size: u64) -> quic.Connection_Error {
+	frame: [64]u8
+	at, ok := quic.encode_reset(frame[:], 0, id, final_size, 9)
+	assert(ok)
+	return inject_from_client(t, p, frame[:at])
+}
+
+// RFC 9000 section 4.1: "A receiver MUST close the connection with an error
+// of type FLOW_CONTROL_ERROR if the sender violates the advertised connection
+// or stream data limits". Two streams within their own credit together pass
+// the connection's.
+@(test)
+conn_data_past_max_data_across_streams_is_flow_control_error :: proc(t: ^testing.T) {
+	p := flow_pair(t)
+	defer close_pair(p)
+	data: [200]u8
+	testing.expect_value(t, inject_stream(t, p, 0, 0, data[:], false), quic.Connection_Error.None)
+	testing.expect(t, p.server.phase != .Failed)
+	testing.expect(t, inject_stream(t, p, 4, 0, data[:], false) != .None)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0x3))
+}
+
+// RFC 9000 section 4.5: the final size of RESET_STREAM counts against the
+// connection's flow control as if every byte up to it had been received.
+@(test)
+conn_reset_final_size_past_max_data_is_flow_control_error :: proc(t: ^testing.T) {
+	p := flow_pair(t)
+	defer close_pair(p)
+	data: [200]u8
+	testing.expect_value(t, inject_stream(t, p, 0, 0, data[:], false), quic.Connection_Error.None)
+	testing.expect(t, inject_reset(t, p, 4, 200) != .None)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0x3))
+}
+
+// RFC 9000 section 4.5: a FIN at a final size below bytes already received
+// is FINAL_SIZE_ERROR.
+@(test)
+conn_fin_below_received_data_is_final_size_error :: proc(t: ^testing.T) {
+	p := flow_pair(t)
+	defer close_pair(p)
+	data: [10]u8
+	testing.expect_value(t, inject_stream(t, p, 0, 0, data[:], false), quic.Connection_Error.None)
+	testing.expect(t, inject_stream(t, p, 0, 0, data[:5], true) != .None)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0x6))
+}
+
+// RFC 9000 section 19.8: an offset plus length past 2^62-1 may be closed
+// with FRAME_ENCODING_ERROR or FLOW_CONTROL_ERROR. It is past any credit
+// this endpoint grants, so it is the latter.
+@(test)
+conn_stream_offset_past_2_62_is_rejected :: proc(t: ^testing.T) {
+	p := flow_pair(t)
+	defer close_pair(p)
+	data: [4]u8
+	testing.expect(t, inject_stream(t, p, 0, u64(1) << 62 - 2, data[:], false) != .None)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0x3))
+}
+
+// After RESET_STREAM the final size is fixed (RFC 9000 section 4.5): data
+// within it is a late retransmission and is ignored, data past it is
+// FINAL_SIZE_ERROR.
+@(test)
+conn_data_after_reset_within_final_size_is_ignored :: proc(t: ^testing.T) {
+	p := flow_pair(t)
+	defer close_pair(p)
+	data: [10]u8
+	testing.expect_value(t, inject_reset(t, p, 0, 10), quic.Connection_Error.None)
+	testing.expect(t, quic.receive_reset(p.server, 0))
+	testing.expect_value(t, inject_stream(t, p, 0, 0, data[:], false), quic.Connection_Error.None)
+	testing.expect_value(t, inject_stream(t, p, 0, 0, data[:], true), quic.Connection_Error.None)
+	testing.expect(t, p.server.phase != .Failed)
+	testing.expect(t, inject_stream(t, p, 0, 5, data[:], false) != .None)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0x6))
+}
+
+// RFC 9000 section 13.1: "An endpoint SHOULD treat receipt of an
+// acknowledgment for a packet it did not send as a connection error of type
+// PROTOCOL_VIOLATION".
+@(test)
+conn_ack_of_unsent_packet_is_protocol_violation :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	frame: [32]u8
+	at, ok := quic.encode_ack(frame[:], 0, p.server.model.spaces[2].next_send + 5, 0)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), quic.Connection_Error.Protocol)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0xa))
+}
+
+// RFC 9221 section 3: a DATAGRAM frame received by an endpoint that did not
+// send max_datagram_frame_size is a PROTOCOL_VIOLATION. This endpoint never
+// sends it, so both DATAGRAM types close with 0xa; an unknown frame type
+// stays a FRAME_ENCODING_ERROR (RFC 9000 section 12.4).
+@(test)
+conn_datagram_frame_is_protocol_violation :: proc(t: ^testing.T) {
+	frames := [?][]u8{{0x30, 'h', 'i'}, {0x31, 0x02, 'h', 'i'}}
+	for frame in frames {
+		p := open_pair(t, wide_limits(), false)
+		settle(t, p)
+		testing.expect_value(t, inject_from_client(t, p, frame), quic.Connection_Error.Protocol)
+		testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+		testing.expect_value(t, p.server.fail_code, u64(0xa))
+		close_pair(p)
+	}
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	testing.expect_value(t, inject_from_client(t, p, []u8{0x32, 0x00}), quic.Connection_Error.Protocol)
+	testing.expect_value(t, p.server.fail_code, u64(0x7))
+}
+
+// RFC 9000 section 7.5: an endpoint that cannot buffer the CRYPTO data it is
+// sent "MUST close the connection with a CRYPTO_BUFFER_EXCEEDED error code".
+// After the handshake this endpoint holds POST_HANDSHAKE_CAP bytes.
+@(test)
+conn_post_handshake_crypto_past_the_cap_is_crypto_buffer_exceeded :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	frame: [32]u8
+	at, ok := quic.encode_crypto(frame[:], 0, quic.POST_HANDSHAKE_CAP - 1, []u8{1})
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), quic.Connection_Error.None)
+	testing.expect(t, p.server.phase != .Failed)
+	at, ok = quic.encode_crypto(frame[:], 0, quic.POST_HANDSHAKE_CAP, []u8{1})
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), quic.Connection_Error.Capacity)
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0xd))
+}
+
+// A stream reset before it sent a byte still has a receive half (RFC 9000
+// section 3.2): once the peer acknowledged the RESET_STREAM, the peer's own
+// RESET_STREAM, or its data, on that stream is taken, not refused as a frame
+// for a stream that was never opened.
+@(test)
+conn_stream_reset_before_any_data_still_receives :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	testing.expect_value(t, quic.reset_stream_with_error(p.client, 0, 0x10c), quic.Connection_Error.None)
+	settle(t, p)
+	code, found := quic.receive_reset_error(p.server, 0)
+	testing.expect(t, found && code == 0x10c)
+	testing.expect_value(t, quic.reset_stream_with_error(p.server, 0, 0x10d), quic.Connection_Error.None)
+	settle(t, p)
+	testing.expect(t, p.client.phase != .Failed, p.client.reason)
+	code, found = quic.receive_reset_error(p.client, 0)
+	testing.expect(t, found && code == 0x10d)
+}
+
+// RFC 9000 section 3.1: an application can abandon a stream from Data Sent,
+// where its FIN is on the wire but unacknowledged. The RESET_STREAM goes out
+// in place of the lost data, which is not sent again, and the peer sees the
+// reset with no byte of the stream. A stream whose data and FIN are all
+// acknowledged (Data Recvd) has nothing left to reset.
+@(test)
+conn_reset_after_unacknowledged_fin_replaces_the_data :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	n, e := quic.write(p.client, 0, []u8{1, 2, 3}, true)
+	testing.expect(t, n == 3 && e == .None)
+	// The packet with the data and the FIN is lost.
+	lost: [quic.CONNECTION_MAX_DATAGRAM]u8
+	ln, pe := quic.pump(p.client, i64(p.link.now), lost[:])
+	testing.expect(t, ln > 0 && pe == .None)
+	for b in p.client.bufs {
+		if b.used && b.id == 0 {
+			testing.expect(t, b.fin_sent && !b.fin_acked)
+		}
+	}
+	testing.expect_value(t, quic.reset_stream_with_error(p.client, 0, 0x10c), quic.Connection_Error.None)
+	testing.expect_value(t, quic.reset_stream_with_error(p.client, 0, 0x10c), quic.Connection_Error.Protocol)
+	settle(t, p)
+	code, found := quic.receive_reset_error(p.server, 0)
+	testing.expect(t, found)
+	testing.expect_value(t, code, 0x10c)
+	got: [4]u8
+	rn, _, _ := quic.read(p.server, 0, got[:])
+	testing.expect_value(t, rn, 0)
+	testing.expect(t, p.server.phase != .Failed, p.server.reason)
+
+	// Data Recvd: every byte and the FIN acknowledged.
+	n, e = quic.write(p.client, 4, []u8{4}, true)
+	testing.expect(t, n == 1 && e == .None)
+	settle(t, p)
+	testing.expect_value(t, quic.reset_stream_with_error(p.client, 4, 0x10c), quic.Connection_Error.Protocol)
+}
+
+// reset_stream_with_error refuses what RESET_STREAM cannot carry: an error
+// code past 2^62-1 (RFC 9000 section 16) and a stream this endpoint only
+// receives on, whose RESET_STREAM the peer would close the connection over
+// (section 19.4). Neither sends anything.
+@(test)
+conn_reset_refuses_bad_codes_and_receive_only_streams :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	n, e := quic.write(p.client, 0, []u8{1, 2}, false)
+	testing.expect(t, n == 2 && e == .None)
+	testing.expect_value(t, quic.reset_stream_with_error(p.client, 0, u64(1) << 62), quic.Connection_Error.Invalid)
+	// The server's unidirectional stream 3 is receive-only at the client.
+	n, e = quic.write(p.server, 3, []u8{'u'}, false)
+	testing.expect(t, n == 1 && e == .None)
+	settle(t, p)
+	got: [4]u8
+	rn, _, re := quic.read(p.client, 3, got[:])
+	testing.expect(t, rn == 1 && re == .None)
+	testing.expect_value(t, quic.reset_stream_with_error(p.client, 3, 5), quic.Connection_Error.Protocol)
+	settle(t, p)
+	testing.expect(t, p.server.phase != .Failed, p.server.reason)
+	testing.expect(t, p.client.phase != .Failed, p.client.reason)
+	_, reset := quic.receive_reset_error(p.server, 3)
+	testing.expect(t, !reset)
+	// Stream 0 was not reset by the refused call: its bytes arrive.
+	rn, _, re = quic.read(p.server, 0, got[:])
+	testing.expect(t, rn == 2 && re == .None)
+	_, reset = quic.receive_reset_error(p.server, 0)
+	testing.expect(t, !reset)
+}
+
+// A stream waiting for flow-control credit can still be reset. Its final
+// size is every byte the application wrote, all of them within the credit
+// the peer granted (write refuses the rest), so the peer's flow control
+// accounts for each (RFC 9000 section 4.5).
+@(test)
+conn_reset_of_a_flow_blocked_stream_carries_the_written_size :: proc(t: ^testing.T) {
+	tight := wide_limits()
+	tight.max_stream_data = 4
+	tight.recv_max_stream_data = 4
+	p := open_pair(t, tight, false)
+	defer close_pair(p)
+	settle(t, p)
+	n, e := quic.write(p.client, 0, []u8{1, 2, 3, 4}, false)
+	testing.expect(t, n == 4 && e == .None)
+	n, e = quic.write(p.client, 0, []u8{5}, false)
+	testing.expect(t, n == 0 && e == .Flow_Control)
+	testing.expect_value(t, quic.reset_stream_with_error(p.client, 0, 7), quic.Connection_Error.None)
+	settle(t, p)
+	code, reset := quic.receive_reset_error(p.server, 0)
+	testing.expect(t, reset && code == 7)
+	testing.expect(t, p.server.phase != .Failed, p.server.reason)
+
+	// Written but never sent: the final size still counts them.
+	q := open_pair(t, wide_limits(), false)
+	defer close_pair(q)
+	settle(t, q)
+	data: [100]u8
+	n, e = quic.write(q.client, 0, data[:], false)
+	testing.expect(t, n == 100 && e == .None)
+	testing.expect_value(t, quic.reset_stream_with_error(q.client, 0, 7), quic.Connection_Error.None)
+	settle(t, q)
+	code, reset = quic.receive_reset_error(q.server, 0)
+	testing.expect(t, reset && code == 7)
+	final: u64
+	for b in q.server.bufs {
+		if b.used && b.id == 0 {
+			final = b.recv_final
+		}
+	}
+	testing.expect_value(t, final, u64(100))
+}
+
+// Feeds one datagram of the server to the client count times and records
+// after which arrivals the client answered.
+closing_replies :: proc(t: ^testing.T, p: ^Pair, datagram: []u8, count: int, replies: ^[dynamic]int, last: []u8) -> int {
+	out: [quic.CONNECTION_MAX_DATAGRAM]u8
+	last_n := 0
+	for i in 1 ..= count {
+		e := quic.ingest(p.client, i64(p.link.now), 2, datagram)
+		testing.expect(t, e == .None || e == .Failed, "a closing endpoint takes packets in")
+		n, _ := quic.pump(p.client, i64(p.link.now), out[:])
+		if n > 0 {
+			append(replies, i)
+			last_n = copy(last, out[:n])
+		}
+	}
+	return last_n
+}
+
+// RFC 9000 section 10.2.1: "An endpoint in the closing state sends a packet
+// containing a CONNECTION_CLOSE frame in response to any incoming packet that
+// it attributes to the connection", and "SHOULD limit the rate at which it
+// generates packets in the closing state". A client whose only
+// CONNECTION_CLOSE is lost sends it again when the server's next packet
+// arrives, then on the 2nd, 4th, 8th and 16th, until the closing period of
+// three PTOs ends.
+@(test)
+conn_lost_close_is_resent_on_peer_packets :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	testing.expect_value(t, quic.close_with_application_error(p.client, 0x10c), quic.Connection_Error.None)
+	sent, se := post(p, p.client, {drop = true})
+	testing.expect(t, sent > 0 && se == .None)
+	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Draining)
+	testing.expect_value(t, quic.queue_ping(p.server), quic.Connection_Error.None)
+	ping: [quic.CONNECTION_MAX_DATAGRAM]u8
+	pn, pe := quic.pump(p.server, i64(p.link.now), ping[:])
+	testing.expect(t, pn > 0 && pe == .None)
+	replies: [dynamic]int
+	defer delete(replies)
+	again: [quic.CONNECTION_MAX_DATAGRAM]u8
+	an := closing_replies(t, p, ping[:pn], 20, &replies, again[:])
+	testing.expect_value(t, len(replies), 5)
+	if len(replies) == 5 {
+		testing.expect_value(t, [5]int{replies[0], replies[1], replies[2], replies[3], replies[4]}, [5]int{1, 2, 4, 8, 16})
+	}
+	// The repeat is the close the server never saw.
+	testing.expect(t, an > 0)
+	_ = quic.ingest(p.server, i64(p.link.now), 1, again[:an])
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Draining)
+	code, application, closed := quic.peer_close(p.server)
+	testing.expect(t, closed && application && code == 0x10c)
+	// The closing period is three PTOs, max_ack_delay included (RFC 9000
+	// section 10.2); past it the client answers nothing.
+	timer := quic.connection_timer(p.client, i64(p.link.now))
+	testing.expect(t, timer.armed)
+	testing.expect(t, timer.at >= i64(p.link.now) + 3 * quic.recovery_base_pto(&p.client.model, .Application) - 1)
+	out: [quic.CONNECTION_MAX_DATAGRAM]u8
+	_, te := quic.connection_on_timeout(p.client, timer.at, out[:])
+	testing.expect_value(t, te, quic.Connection_Error.None)
+	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Closed)
+	testing.expect_value(t, quic.ingest(p.client, timer.at, 2, ping[:pn]), quic.Connection_Error.Closed)
+	n, e := quic.pump(p.client, timer.at, out[:])
+	testing.expect(t, n == 0 && e == .Closed)
+}
+
+// A connection that fails with a transport error enters the same closing
+// state after its one CONNECTION_CLOSE (RFC 9000 section 10.2): it keeps the
+// close and answers the peer's packets until the closing period ends, and
+// tells its owner the state may not be dropped before then.
+@(test)
+conn_failed_connection_resends_its_lost_close :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	// 0x40 starts a two-byte frame type that never arrives: FRAME_ENCODING_ERROR.
+	bad: [128]u8
+	bn := migration_peer_packet(p, bad[:], []u8{0x40}, p.server.model.spaces[2].next_send + 8)
+	testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, bad[:bn]), quic.Connection_Error.Protocol)
+	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Failed)
+	sent, se := post(p, p.client, {drop = true})
+	testing.expect(t, sent > 0 && se == .None)
+	now := i64(p.link.now)
+	testing.expect(t, !quic.drain_complete(p.client, now))
+	timer := quic.connection_timer(p.client, now)
+	testing.expect(t, timer.armed && timer.at >= now + 3 * quic.recovery_base_pto(&p.client.model, .Application) - 1)
+	testing.expect_value(t, quic.queue_ping(p.server), quic.Connection_Error.None)
+	ping: [quic.CONNECTION_MAX_DATAGRAM]u8
+	pn, pe := quic.pump(p.server, now, ping[:])
+	testing.expect(t, pn > 0 && pe == .None)
+	replies: [dynamic]int
+	defer delete(replies)
+	again: [quic.CONNECTION_MAX_DATAGRAM]u8
+	an := closing_replies(t, p, ping[:pn], 4, &replies, again[:])
+	testing.expect_value(t, len(replies), 3)
+	testing.expect(t, an > 0)
+	_ = quic.ingest(p.server, now, 1, again[:an])
+	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Draining)
+	code, application, closed := quic.peer_close(p.server)
+	testing.expect(t, closed && !application && code == 0x7)
+	// The phase and the errors the owner sees stay those of a failed connection.
+	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Failed)
+	out: [quic.CONNECTION_MAX_DATAGRAM]u8
+	n, e := quic.pump(p.client, now, out[:])
+	testing.expect(t, n == 0 && e == .Failed)
+	_, te := quic.connection_on_timeout(p.client, timer.at, out[:])
+	testing.expect_value(t, te, quic.Connection_Error.Failed)
+	testing.expect(t, quic.drain_complete(p.client, timer.at))
+	testing.expect(t, !quic.connection_timer(p.client, timer.at).armed)
+	testing.expect_value(t, quic.ingest(p.client, timer.at, 2, ping[:pn]), quic.Connection_Error.Failed)
+	n, e = quic.pump(p.client, timer.at, out[:])
+	testing.expect(t, n == 0 && e == .Failed)
+}
+
+// RFC 9002 section 7.7: "Senders MUST either use pacing or limit such bursts.
+// Senders SHOULD limit bursts to the initial congestion window". With a
+// window far past the initial one and plenty of data, the client sends ten
+// full datagrams at once, then one more each time its pacing timer fires.
+@(test)
+conn_burst_is_limited_to_the_initial_window :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), true, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	m := &p.client.model
+	m.congestion_window = 64 * 1200
+	m.ssthresh = i64(m.congestion_window)
+	// Idle for a while: the bucket is full again.
+	p.link.now += 5000
+	data: [32 * 1024]u8
+	n, e := quic.write(p.client, 0, data[:], false)
+	testing.expect(t, n == len(data) && e == .None)
+	now := i64(p.link.now)
+	out: [quic.CONNECTION_MAX_DATAGRAM]u8
+	burst := 0
+	for _ in 0 ..< 64 {
+		sn, se := quic.pump(p.client, now, out[:])
+		if se != .None || sn == 0 {
+			testing.expect_value(t, se, quic.Connection_Error.Congestion)
+			break
+		}
+		testing.expect_value(t, sn, 1200)
+		burst += 1
+	}
+	testing.expect_value(t, burst, 10)
+	testing.expect(t, quic.connection_stats(p.client).bytes_in_flight < m.congestion_window)
+	timer := quic.connection_timer(p.client, now)
+	testing.expect(t, timer.armed && timer.kind == .Pacing)
+	testing.expect(t, timer.at > now && timer.at <= now + max(m.smoothed_rtt, 1))
+	sn, se := quic.pump(p.client, timer.at - 1, out[:])
+	testing.expect(t, sn == 0 && se == .Congestion)
+	sn, se = quic.connection_on_timeout(p.client, timer.at, out[:])
+	testing.expect(t, sn == 1200 && se == .None)
+	// The timer let one packet go; it neither probed nor declared a loss.
+	testing.expect_value(t, m.pto_count, 0)
+	testing.expect(t, !p.client.force_probe)
+}
+
+Blocked_Frames :: struct {
+	data:    [dynamic]u64,
+	streams: [dynamic][2]u64, // kind (0 bidirectional, 1 unidirectional), limit
+	stream:  [dynamic][2]u64, // stream ID, limit
+}
+
+blocked_frames_destroy :: proc(b: ^Blocked_Frames) {
+	delete(b.data)
+	delete(b.streams)
+	delete(b.stream)
+}
+
+// Opens a 1-RTT datagram of the client with the server's keys and collects
+// its BLOCKED frames. Only the frames a control packet of this library
+// carries are walked: PADDING, PING, ACK, MAX_* and *_BLOCKED.
+collect_blocked :: proc(t: ^testing.T, p: ^Pair, datagram: []u8, into: ^Blocked_Frames) {
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	n := copy(packet[:], datagram)
+	dcid := p.server.local_cid_len
+	if quic.handshake_header_protection_remove(&p.server.hs, packet[:n], .One_RTT, dcid) != .None {
+		testing.expect(t, false, "header protection")
+		return
+	}
+	view, _, verr := quic.packet_decode_v1(packet[:n], dcid)
+	fields, ferr := quic.unprotected_fields_decode(view, packet[:n])
+	if verr != .None || ferr != .None {
+		testing.expect(t, false, "packet header")
+		return
+	}
+	sp := p.server.model.spaces[2]
+	full, _ := quic.pn_decode(sp.has_largest_recv, sp.largest_recv, u64(fields.packet_number), fields.packet_number_length * 8)
+	header := view.packet_number_offset + fields.packet_number_length
+	plain: [quic.CONNECTION_MAX_DATAGRAM]u8
+	pn, oerr := quic.handshake_payload_open(&p.server.hs, plain[:], packet[:header], packet[header:n], .One_RTT, full)
+	if oerr != .None {
+		testing.expect(t, false, "packet protection")
+		return
+	}
+	src := plain[:pn]
+	next :: proc(src: []u8, at: ^int) -> u64 {
+		v, used, err := quic.varint_decode(src[at^:])
+		assert(err == .None)
+		at^ += used
+		return v
+	}
+	at := 0
+	for at < len(src) {
+		kind := src[at]
+		at += 1
+		switch kind {
+		case 0x00, 0x01:
+		case 0x02:
+			_ = next(src, &at)
+			_ = next(src, &at)
+			count := next(src, &at)
+			_ = next(src, &at)
+			for _ in 0 ..< count {
+				_ = next(src, &at)
+				_ = next(src, &at)
+			}
+		case 0x10, 0x12, 0x13:
+			_ = next(src, &at)
+		case 0x11:
+			_ = next(src, &at)
+			_ = next(src, &at)
+		case 0x14:
+			append(&into.data, next(src, &at))
+		case 0x15:
+			id := next(src, &at)
+			append(&into.stream, [2]u64{id, next(src, &at)})
+		case 0x16, 0x17:
+			append(&into.streams, [2]u64{u64(kind - 0x16), next(src, &at)})
+		case:
+			// A STREAM or other frame: no BLOCKED frame shares its packet.
+			return
+		}
+	}
+}
+
+// Pumps the client until it has nothing to send, collecting its BLOCKED
+// frames, and hands every datagram to the server unless drop is set.
+drain_blocked :: proc(t: ^testing.T, p: ^Pair, into: ^Blocked_Frames, drop := false) {
+	out: [quic.CONNECTION_MAX_DATAGRAM]u8
+	for _ in 0 ..< 32 {
+		n, e := quic.pump(p.client, i64(p.link.now), out[:])
+		if n == 0 || e != .None {
+			return
+		}
+		collect_blocked(t, p, out[:n], into)
+		if !drop {
+			_ = quic.ingest(p.server, i64(p.link.now), 1, out[:n])
+			server_answers(p)
+		}
+	}
+}
+
+// Hands everything the server has to send (its ACKs) to the client.
+server_answers :: proc(p: ^Pair) {
+	out: [quic.CONNECTION_MAX_DATAGRAM]u8
+	for _ in 0 ..< 32 {
+		n, e := quic.pump(p.server, i64(p.link.now), out[:])
+		if n == 0 || e != .None {
+			return
+		}
+		_ = quic.ingest(p.client, i64(p.link.now), 2, out[:n])
+	}
+}
+
+// RFC 9000 section 4.1: "A sender SHOULD send a STREAM_DATA_BLOCKED or
+// DATA_BLOCKED frame to indicate to the receiver that it has data to write
+// but is blocked by flow control limits", and section 19.14: "A sender
+// SHOULD send a STREAMS_BLOCKED frame (type=0x16 or 0x17) when it wishes to
+// open a stream but is unable to do so due to the maximum stream limit".
+// One frame goes out per limit value; a lost one is sent again only while
+// that limit still holds.
+@(test)
+conn_flow_blocked_sender_reports_blocked :: proc(t: ^testing.T) {
+	limits := wide_limits()
+	limits.max_data = 1000
+	limits.max_stream_data = 600
+	limits.max_streams = 2
+	p := open_pair(t, limits, false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	seen: Blocked_Frames
+	defer blocked_frames_destroy(&seen)
+	data: [600]u8
+	n, e := quic.write(p.client, 0, data[:], false)
+	testing.expect(t, n == 600 && e == .None)
+	n, e = quic.write(p.client, 0, data[:1], false)
+	testing.expect(t, n == 0 && e == .Flow_Control)
+	drain_blocked(t, p, &seen)
+	testing.expect_value(t, len(seen.stream), 1)
+	if len(seen.stream) == 1 {
+		testing.expect_value(t, seen.stream[0], [2]u64{0, 600})
+	}
+	testing.expect(t, len(seen.data) == 0 && len(seen.streams) == 0)
+	// Refused again at the same limit: no second frame.
+	n, e = quic.write(p.client, 0, data[:1], false)
+	testing.expect(t, n == 0 && e == .Flow_Control)
+	drain_blocked(t, p, &seen)
+	testing.expect_value(t, len(seen.stream), 1)
+
+	// Stream 4 runs into the connection's limit, not its own.
+	n, e = quic.write(p.client, 4, data[:400], false)
+	testing.expect(t, n == 400 && e == .None)
+	n, e = quic.write(p.client, 4, data[:1], false)
+	testing.expect(t, n == 0 && e == .Flow_Control)
+	// A third bidirectional stream is past the peer's limit of two.
+	testing.expect_value(t, quic.stream_admission(p.client, 8), quic.Connection_Error.Flow_Control)
+	n, e = quic.write(p.client, 8, data[:1], false)
+	testing.expect(t, n == 0 && e == .Flow_Control)
+	// The first DATA_BLOCKED and STREAMS_BLOCKED are lost.
+	drain_blocked(t, p, &seen, drop = true)
+	testing.expect_value(t, len(seen.data), 1)
+	testing.expect_value(t, len(seen.streams), 1)
+	if len(seen.data) == 1 && len(seen.streams) == 1 {
+		testing.expect_value(t, seen.data[0], u64(1000))
+		testing.expect_value(t, seen.streams[0], [2]u64{0, 2})
+	}
+	testing.expect_value(t, len(seen.stream), 1)
+	// Each PTO probes with whatever is due; the lost frames go again.
+	out: [quic.CONNECTION_MAX_DATAGRAM]u8
+	for round := 0; round < 8 && (len(seen.data) < 2 || len(seen.streams) < 2); round += 1 {
+		timer := quic.connection_timer(p.client, i64(p.link.now))
+		if !timer.armed || timer.idle {
+			break
+		}
+		p.link.now = max(p.link.now, sim.Tick(timer.at))
+		tn, te := quic.connection_on_timeout(p.client, i64(p.link.now), out[:])
+		if te == .None && tn > 0 {
+			collect_blocked(t, p, out[:tn], &seen)
+			_ = quic.ingest(p.server, i64(p.link.now), 1, out[:tn])
+			server_answers(p)
+		}
+		drain_blocked(t, p, &seen)
+	}
+	// The probe and the later loss of the first copy may each send it.
+	testing.expect(t, len(seen.data) >= 2 && len(seen.streams) >= 2)
+	for v in seen.data {
+		testing.expect_value(t, v, u64(1000))
+	}
+	for v in seen.streams {
+		testing.expect_value(t, v, [2]u64{0, 2})
+	}
+	// STREAM_DATA_BLOCKED was acknowledged and is not sent again.
+	testing.expect_value(t, len(seen.stream), 1)
+}
+
+// One authenticated packet carrying 100 STREAM frames (fragments of one
+// stream) and 40 MAX_STREAM_DATA frames is processed whole: RFC 9000 section
+// 12.4 sets no limit on frames of one kind in a packet.
+@(test)
+conn_packet_with_many_frames_of_one_kind_is_processed :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	frame: [1100]u8
+	at := 0
+	ok: bool
+	for i in 0 ..< 100 {
+		at, ok = quic.encode_stream(frame[:], at, 0, u64(i), []u8{u8(i)}, i == 99)
+		assert(ok)
+	}
+	for i in 0 ..< 40 {
+		frame[at] = 0x11
+		at, ok = quic.put_varint(frame[:], at + 1, 0)
+		assert(ok)
+		at, ok = quic.put_varint(frame[:], at, u64(2000 + i))
+		assert(ok)
+	}
+	packet := raw_application_packet(t, p, frame[:at])
+	defer delete(packet)
+	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet), .None)
+	testing.expect(t, quic.established(p.server), p.server.reason)
+	got: [128]u8
+	rn, fin, e := quic.read(p.server, 0, got[:])
+	testing.expect(t, rn == 100 && fin && e == .None)
+	for i in 0 ..< rn {
+		testing.expect_value(t, got[i], u8(i))
+	}
+	limit: u64
+	for b in p.server.bufs {
+		if b.used && b.id == 0 {
+			limit = b.send_limit
+		}
+	}
+	testing.expect_value(t, limit, u64(2039))
+}
+
+// An authenticated 1-RTT packet with no frames at all is a PROTOCOL_VIOLATION
+// (RFC 9000 section 12.4). A 4-byte packet number leaves room for the header
+// protection sample with an empty payload.
+@(test)
+conn_empty_one_rtt_payload_is_a_protocol_violation :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	packet := raw_application_packet(t, p, nil, 4)
+	defer delete(packet)
+	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet), quic.Connection_Error.Protocol)
+	testing.expect_value(t, p.server.fail_code, u64(0xa))
+	testing.expect_value(t, p.server.reason, "packet without frames")
+}
+
+// A client that refuses the server's certificate closes with CRYPTO_ERROR,
+// 0x0100 plus the TLS alert (RFC 9001 section 4.8), in a packet the server
+// can read, so the server learns why instead of timing out.
+@(test)
+conn_refused_server_certificate_is_closed_with_crypto_error :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	other: tls.Cert_Pool
+	defer tls.cert_pool_destroy(&other)
+	if added, roots_error := tls.cert_pool_parse(&other, #load("../../testdata/mtls/root.pem")); !added || roots_error != nil {
+		testing.expect(t, false, "the other roots did not load")
+		return
+	}
+	p.client.material.roots = other.roots[:other.count]
+	for _ in 0 ..< 16 {
+		if p.client.phase == .Failed {
+			break
+		}
+		_, _ = post(p, p.client, {})
+		_, _ = post(p, p.server, {})
+		_ = deliver(p, i64(p.link.now))
+	}
+	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Failed)
+	testing.expect_value(t, p.client.reason, "authenticate")
+	testing.expect_value(t, p.client.fail_code, u64(0x100 + 48))
+	out: [1500]u8
+	m, e := quic.pump(p.client, i64(p.link.now), out[:])
+	testing.expect_value(t, e, quic.Connection_Error.None)
+	if testing.expect(t, m > 0) {
+		_ = quic.ingest(p.server, i64(p.link.now), 1, out[:m])
+		code, application, closed := quic.peer_close(p.server)
+		testing.expect(t, closed && !application)
+		testing.expect_value(t, code, u64(0x100 + 48))
+	}
+}
+
+// RFC 9000 section 13.3: a RETIRE_CONNECTION_ID is sent again when the packet
+// that carried it is lost, until one is acknowledged, and then never again.
+@(test)
+conn_lost_retirement_is_sent_again_until_acknowledged :: proc(t: ^testing.T) {
+	p := migration_pair(t)
+	defer close_pair(p)
+	testing.expect_value(t, quic.rotate_peer_id(p.client), .None)
+	retiring := -1
+	for entry, i in p.client.migration.retire {
+		if entry.used {
+			retiring = i
+		}
+	}
+	if !testing.expect(t, retiring >= 0, "rotation queued no retirement") {
+		return
+	}
+	sequence := p.client.migration.retire[retiring].sequence
+	sends, dropped := 0, false
+	last_pn: u64 = max(u64)
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+	now := i64(p.link.now)
+	for _ in 0 ..< 400 {
+		now += 10
+		for c in ([2]^quic.Connection{p.client, p.server}) {
+			n, _, e := quic.pump_to(c, now, buf[:])
+			testing.expect(t, e == .None || e == .Congestion || e == .Anti_Amplification)
+			if n <= 0 {
+				// A probe timeout sends a probe; its acknowledgement declares
+				// the dropped packet lost.
+				if timer := quic.connection_timer(c, now); timer.armed && now >= timer.at {
+					n, _ = quic.connection_on_timeout(c, now, buf[:])
+				}
+			}
+			if n <= 0 {
+				continue
+			}
+			if c == p.client {
+				entry := p.client.migration.retire[retiring]
+				if entry.used && entry.sequence == sequence && entry.in_flight && entry.pn != last_pn {
+					last_pn = entry.pn
+					sends += 1
+					if !dropped {
+						// The first packet with the retirement is lost.
+						dropped = true
+						continue
+					}
+				}
+				_ = quic.ingest_from(p.server, now, {net.IP4_Loopback, 4000}, buf[:n])
+			} else {
+				_ = quic.ingest_from(p.client, now, {net.IP4_Loopback, 4001}, buf[:n])
+			}
+		}
+	}
+	testing.expectf(t, sends >= 2, "the retirement was sent %d times", sends)
+	testing.expect(t, !p.client.migration.retire[retiring].used || p.client.migration.retire[retiring].sequence != sequence)
+	for entry in p.server.migration.local {
+		testing.expect(t, !entry.used || entry.sequence != sequence)
+	}
+}
+
+// RFC 9000 section 10.3.1: a client that uses zero-length connection IDs still
+// recognises a stateless reset by the token the server gave it, in the
+// trailing 16 bytes of a datagram it cannot process.
+@(test)
+conn_stateless_reset_with_a_zero_length_local_cid :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false, zero_client_cid = true)
+	defer close_pair(p)
+	settle(t, p)
+	if !testing.expect(t, quic.established(p.client) && p.client.local_cid_len == 0) {
+		return
+	}
+	token := [16]u8 {
+		0  = 91,
+		15 = 19,
+	}
+	testing.expect_value(t, quic.migration_enable(p.client, {net.IP4_Loopback, 4001}, 4, false, nil, token[:]), .None)
+	_, we := quic.write(p.client, 0, []u8{1, 2, 3}, false)
+	assert(we == .None)
+	packet: [24]u8
+	packet[0] = 0x40
+	packet[3] = 0x5a
+	copy(packet[len(packet) - 16:], token[:])
+	other := packet
+	other[len(other) - 1] ~= 1
+	testing.expect(t, !quic.observe_unrouted_reset(p.client, other[:]), "a datagram without the token was taken as a reset")
+	testing.expect(t, quic.observe_unrouted_reset(p.client, packet[:]))
+	testing.expect(t, quic.was_stateless_reset(p.client))
+	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Closed)
+	testing.expect_value(t, quic.connection_stats(p.client).retained, 0)
+	testing.expect(t, !quic.observe_unrouted_reset(p.client, packet[:]))
 }

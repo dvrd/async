@@ -16,10 +16,10 @@ int main(int argc,char **argv) {
     alarm(20);signal(SIGPIPE,SIG_IGN);
     const char *mode=argv[4];int ec_only=!strncmp(mode,"ecdsa",5)||!strcmp(mode,"pss-ec-no-offer");
     int pss_case=!strncmp(mode,"pss-",4);
-    int protocol_negative=strstr(mode,"unsupported")!=NULL||!strcmp(mode,"pss-ec-no-offer");
     if(!strncmp(mode,"ecdsa-",6))mode+=6;
     int negative=0;long expected=0;
     if(!strcmp(mode,"pss-tampered")){negative=1;expected=X509_V_ERR_CERT_SIGNATURE_FAILURE;}
+    if(!strcmp(mode,"pss-mgf384")){negative=1;expected=X509_V_ERR_CERT_SIGNATURE_FAILURE;}
     if(!strcmp(mode,"trust")){negative=1;expected=18;}
     if(!strcmp(mode,"hostname")){negative=1;expected=62;}
     if(!strcmp(mode,"time")){negative=1;expected=10;}
@@ -42,7 +42,6 @@ int main(int argc,char **argv) {
     require(X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl),!strcmp(mode,"hostname")?"wrong.invalid":"synthetic.invalid",0),"hostname");
     require(BIO_set_conn_hostname(bio,argv[1]),"owned endpoint");
     int connected=BIO_do_connect(bio)>0&&BIO_do_handshake(bio)>0;
-    if(protocol_negative){require(!connected && ERR_GET_REASON(ERR_peek_last_error())==SSL_R_SSLV3_ALERT_HANDSHAKE_FAILURE,"exact remote handshake_failure");fprintf(stdout,"OpenSSL remote handshake_failure %s PASS\n",mode);BIO_free_all(bio);SSL_CTX_free(ctx);return 0;}
     if(negative){require(!connected && SSL_get_verify_result(ssl)==expected,"exact verification rejection");fprintf(stdout,"OpenSSL typed rejection %s code=%ld PASS\n",mode,expected);BIO_free_all(bio);SSL_CTX_free(ctx);return 0;}
     require(connected && SSL_get_verify_result(ssl)==X509_V_OK,"verified handshake");
     const unsigned char *selected=NULL;unsigned int selected_size=0;SSL_get0_alpn_selected(ssl,&selected,&selected_size);

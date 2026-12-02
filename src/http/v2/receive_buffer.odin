@@ -8,7 +8,9 @@ import "core:mem"
 // first fills the tail chunk's free room and the rest goes into new chunks,
 // each at most RECEIVE_CHUNK_MAX and sized to what it takes in steps of
 // RECEIVE_CHUNK_MIN, so a peer sending one-octet frames costs one allocation
-// per RECEIVE_CHUNK_MIN octets, and a chunk is freed as soon as it is read.
+// per RECEIVE_CHUNK_MIN octets. A chunk is freed as soon as it is read, except
+// the tail: read to its end it is emptied and kept for the next frame, so a
+// reader that keeps up allocates nothing per frame.
 // The stream's receive window bounds the unread bytes, and the connection
 // window their sum (receive_window_effective). What a buffer allocates
 // beyond its unread bytes is bounded by receive_buffer_slack.
@@ -37,12 +39,13 @@ RECEIVE_CHUNK_MAX :: 4096
 
 // The octets a stream's buffer allocates beyond the unread octets it holds:
 // the read part of its head chunk (under RECEIVE_CHUNK_MAX), the free room of
-// its tail chunk (under RECEIVE_CHUNK_MIN) and a chunk header per chunk.
+// its tail chunk (under RECEIVE_CHUNK_MIN, or the whole of a kept empty
+// chunk, at most RECEIVE_CHUNK_MAX) and a chunk header per chunk.
 // Every chunk but the head and the tail is full and holds at least
 // RECEIVE_CHUNK_MIN, so a stream holding unread octets has at most
 // unread / RECEIVE_CHUNK_MIN + 2 chunks. A connection's buffers together
 // allocate at most its unread octets (at most the connection budget) plus
-// the slack of every stream that holds some: for a 1 MiB budget and 100
+// the slack of every stream that holds a chunk: for a 1 MiB budget and 100
 // streams about 1.6 MiB in all.
 receive_buffer_slack :: proc(unread, streams: int) -> int {
 	header := size_of(Receive_Chunk)
@@ -123,7 +126,8 @@ receive_buffer_front :: proc(buffer: ^Receive_Buffer) -> []u8 {
 	return buffer._head.data[buffer._head.start:buffer._head.end]
 }
 
-// Drops octets from the front and frees every chunk read to its end.
+// Drops octets from the front and frees every chunk read to its end but the
+// tail, which is emptied and kept for the next append.
 @(private)
 receive_buffer_advance :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, octets: int) {
 	assert(octets >= 0 && octets <= buffer._bytes)
@@ -137,10 +141,11 @@ receive_buffer_advance :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, oc
 		if chunk.start < chunk.end {
 			break
 		}
-		buffer._head = chunk.next
-		if buffer._head == nil {
-			buffer._tail = nil
+		if chunk.next == nil {
+			chunk.start, chunk.end = 0, 0
+			break
 		}
+		buffer._head = chunk.next
 		receive_chunk_free(s, buffer, chunk)
 	}
 	assert(left == 0)

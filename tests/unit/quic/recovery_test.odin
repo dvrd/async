@@ -438,3 +438,320 @@ stream_ownership_by_role :: proc(t: ^testing.T) {
 	testing.expect(t, peer_bidi(.Client, 1) && !peer_bidi(.Client, 0) && !peer_bidi(.Client, 3))
 	testing.expect(t, our_bidi(.Server, 5) && peer_bidi(.Server, 4))
 }
+
+// RFC 9002 section 5.1: an ACK frame takes one RTT sample at most, from its
+// largest acknowledged packet, and only when that packet is newly
+// acknowledged and some packet the frame newly acknowledges is ack-eliciting.
+@(test)
+ack_frame_takes_one_rtt_sample_from_its_largest_packet :: proc(t: ^testing.T) {
+	boot :: proc(t: ^testing.T, h: ^Unit_Hold, eliciting_top: bool) {
+		unit_boot(t, h, .Client)
+		sent := [5]i64{0, 10, 20, 30, 50}
+		for at, i in sent {
+			h.ip[i] = {
+				active        = true,
+				number        = u64(i),
+				in_flight     = true,
+				ack_eliciting = i != 4 || eliciting_top,
+				sent_at       = at,
+				sent_bytes    = 100,
+				stream_slot   = -1,
+			}
+			if h.ip[i].ack_eliciting {
+				h.m.spaces[0].ack_eliciting_flight += 1
+			}
+		}
+		h.m.live_packets = 5
+		h.m.bytes_in_flight = 500
+		h.m.spaces[0].next_send = 5
+	}
+	// Two ranges: the lower one's top packet (1) must not take a sample of its own.
+	h: Unit_Hold
+	boot(t, &h, true)
+	ranges := [][2]u64{{3, 4}, {0, 1}}
+	_, err := recovery_acknowledge_ranges(&h.m, 100, .Initial, ranges, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect(t, h.m.has_first_rtt)
+	testing.expect_value(t, h.m.latest_rtt, i64(50))
+	testing.expect_value(t, h.m.min_rtt, i64(50))
+	testing.expect_value(t, h.m.smoothed_rtt, i64(50))
+	// Packet 2, sent long before 4, is lost by time.
+	testing.expect_value(t, h.m.live_packets, 0)
+
+	// The largest packet is not ack-eliciting, but a lower range newly acknowledges one.
+	mixed: Unit_Hold
+	boot(t, &mixed, false)
+	_, err = recovery_acknowledge_ranges(&mixed.m, 100, .Initial, ranges, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect(t, mixed.m.has_first_rtt)
+	testing.expect_value(t, mixed.m.latest_rtt, i64(50))
+
+	// A repeat whose largest was already acknowledged takes no sample, though
+	// it newly acknowledges an ack-eliciting packet lower down.
+	again: Unit_Hold
+	boot(t, &again, true)
+	again.ip[4] = {stream_slot = -1}
+	again.m.live_packets = 4
+	again.m.bytes_in_flight = 400
+	again.m.spaces[0].ack_eliciting_flight -= 1
+	again.m.spaces[0].largest_acked = 4
+	again.m.spaces[0].has_largest_acked = true
+	again.m.has_first_rtt = true
+	again.m.latest_rtt = 77
+	again.m.min_rtt = 77
+	again.m.smoothed_rtt = 77
+	_, err = recovery_acknowledge_ranges(&again.m, 400, .Initial, ranges, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, again.m.live_packets, 0)
+	testing.expect_value(t, again.m.latest_rtt, i64(77))
+	testing.expect_value(t, again.m.smoothed_rtt, i64(77))
+
+	_, err = recovery_acknowledge_ranges(&again.m, 400, .Initial, nil, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.Invalid_Input)
+	bad := [][2]u64{{4, 3}}
+	_, err = recovery_acknowledge_ranges(&again.m, 400, .Initial, bad, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.Invalid_Input)
+}
+
+// RFC 9002 section 6.2.1 resets the PTO backoff when an acknowledgment is
+// received, and Appendix A.7 leaves OnAckReceived before that reset when the
+// frame newly acknowledges nothing. A peer repeating an old ACK must not hold
+// this endpoint at the base PTO.
+@(test)
+stale_ack_does_not_reset_pto_backoff :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.handshake_confirmed = true
+	h.ip[1] = {active = true, number = 1, in_flight = true, ack_eliciting = true, sent_at = 10, sent_bytes = 100, stream_slot = -1}
+	m.live_packets = 1
+	m.bytes_in_flight = 100
+	m.spaces[0].ack_eliciting_flight = 1
+	m.spaces[0].next_send = 2
+	m.pto_count = 3
+	// Packet 0 was acknowledged long ago; this ACK repeats it.
+	_, err := recovery_acknowledge(m, 20, .Initial, 0, 0, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, m.pto_count, 3)
+	_, err = recovery_acknowledge(m, 30, .Initial, 0, 1, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, m.pto_count, 0)
+}
+
+// RFC 9002 section 6.2.2.1: a server at the anti-amplification limit arms no
+// PTO, since a probe could not be sent anyway; the timer comes back when the
+// client's next datagram raises the budget.
+@(test)
+loss_detection_timer_is_disarmed_at_the_amplification_limit :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Server)
+	m := &h.m
+	m.spaces[0].ack_eliciting_flight = 1
+	m.spaces[0].last_ack_eliciting_at = 10
+	m.path_received = 1200
+	m.path_sent = 3600
+	testing.expect(t, server_at_amp_limit(m))
+	testing.expect(t, !recovery_loss_detection_timer(m, 20).armed)
+	m.path_received = 2400
+	timer := recovery_loss_detection_timer(m, 20)
+	testing.expect(t, timer.armed && timer.kind == .Probe && timer.space == .Initial)
+	// A loss deadline is not a send, so the limit does not hold it back.
+	m.path_received = 1200
+	m.spaces[0].has_loss_at = true
+	m.spaces[0].loss_at = 40
+	timer = recovery_loss_detection_timer(m, 20)
+	testing.expect(t, timer.armed && timer.kind == .Loss && timer.at == 40)
+}
+
+// Eight 1-RTT packets 200 ms apart with an established RTT of 100 ms.
+persistent_boot :: proc(t: ^testing.T, h: ^Unit_Hold) {
+	unit_boot(t, h, .Client)
+	m := &h.m
+	m.handshake_confirmed = true
+	m.has_first_rtt = true
+	m.first_rtt_sample = 0
+	m.smoothed_rtt = 100
+	m.rttvar = 10
+	m.min_rtt = 100
+	m.latest_rtt = 100
+	sent := [8]i64{10, 210, 410, 610, 810, 1010, 1210, 1400}
+	for at, i in sent {
+		h.ap[i] = {
+			active        = true,
+			number        = u64(i),
+			in_flight     = true,
+			ack_eliciting = true,
+			sent_at       = at,
+			sent_bytes    = 1200,
+			stream_slot   = -1,
+		}
+	}
+	m.live_packets = 8
+	m.bytes_in_flight = 8 * 1200
+	m.spaces[2].ack_eliciting_flight = 8
+	m.spaces[2].next_send = 8
+}
+
+// RFC 9002 section 7.6.2: persistent congestion needs two lost ack-eliciting
+// packets more than the persistent-congestion duration apart with none of
+// the packets sent between them acknowledged. Packet 3, acknowledged in the
+// same frame that declares 0-2 and 4-6 lost, splits them into two runs of
+// 400 ms, each shorter than the duration of 669 ms.
+@(test)
+persistent_congestion_needs_no_ack_between_the_two_losses :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	persistent_boot(t, &h)
+	split := [][2]u64{{7, 7}, {3, 3}}
+	lost: [8]u64
+	n, err := recovery_acknowledge_ranges(&h.m, 1420, .Application, split, 0, false, 0, lost[:])
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, n, 6)
+	testing.expect_value(t, persistent_duration(&h.m), i64(669))
+	testing.expect_value(t, h.m.congestion_window, 6000) // halved, not collapsed
+
+	// Without the acknowledgment of packet 3, 0-6 span 1200 ms.
+	whole: Unit_Hold
+	persistent_boot(t, &whole)
+	only := [][2]u64{{7, 7}}
+	n, err = recovery_acknowledge_ranges(&whole.m, 1420, .Application, only, 0, false, 0, lost[:])
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, n, 7)
+	// Collapsed to the minimum, then grown by packet 7, sent after the period.
+	testing.expect_value(t, whole.m.congestion_window, 2400 + 1200)
+
+	// An acknowledgment in an earlier frame splits the runs just the same.
+	// With a 1 s RTT estimate the ACK of packet 2 at 420 declares nothing lost.
+	earlier: Unit_Hold
+	persistent_boot(t, &earlier)
+	earlier.m.smoothed_rtt = 1000
+	first := [][2]u64{{2, 2}}
+	n, err = recovery_acknowledge_ranges(&earlier.m, 420, .Application, first, 0, false, 0, lost[:])
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, n, 0)
+	testing.expect_value(t, earlier.m.congestion_window, 13200)
+	earlier.m.smoothed_rtt = 90
+	earlier.m.rttvar = 27
+	n, err = recovery_acknowledge_ranges(&earlier.m, 1420, .Application, only, 0, false, 0, lost[:])
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, n, 6)
+	// 0-1 and 3-6 span 200 and 600 ms; the duration is now 762 ms.
+	testing.expect_value(t, persistent_duration(&earlier.m), i64(762))
+	testing.expect_value(t, earlier.m.congestion_window, 6600)
+}
+
+// RFC 9002 section 7.6.2: only ack-eliciting packets count as the two ends
+// of a persistent-congestion period.
+@(test)
+persistent_congestion_ignores_packets_that_are_not_ack_eliciting :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.has_first_rtt = true
+	m.smoothed_rtt = 100
+	m.rttvar = 10
+	lost := []Recovery_Packet{{sent_at = 10, ack_eliciting = true}, {sent_at = 600, ack_eliciting = false}}
+	note_persistent(m, lost)
+	testing.expect_value(t, m.congestion_window, 12000)
+	lost[1].ack_eliciting = true
+	note_persistent(m, lost)
+	testing.expect_value(t, m.congestion_window, 2400)
+}
+
+// RFC 9002 section 5.2: "Endpoints SHOULD set the min_rtt to the newest RTT
+// sample after persistent congestion is established."
+@(test)
+min_rtt_restarts_from_the_newest_sample_after_persistent_congestion :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	persistent_boot(t, &h)
+	h.m.min_rtt = 15
+	only := [][2]u64{{7, 7}}
+	_, err := recovery_acknowledge_ranges(&h.m, 1420, .Application, only, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, h.m.congestion_window, 2400 + 1200)
+	testing.expect_value(t, h.m.latest_rtt, i64(20))
+	testing.expect_value(t, h.m.min_rtt, i64(20))
+
+	// Without persistent congestion min_rtt keeps its lowest sample.
+	kept: Unit_Hold
+	persistent_boot(t, &kept)
+	kept.m.min_rtt = 15
+	split := [][2]u64{{7, 7}, {3, 3}}
+	_, err = recovery_acknowledge_ranges(&kept.m, 1420, .Application, split, 0, false, 0, nil)
+	testing.expect_value(t, err, Recovery_Error.None)
+	testing.expect_value(t, kept.m.min_rtt, i64(15))
+}
+
+// An ACK that arrives "before" the packet it acknowledges was sent would give
+// a negative RTT; such a sample is dropped and the estimate left as it was.
+@(test)
+rtt_sample_from_the_future_is_ignored :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	update_rtt(m, 100, 0, 200)
+	testing.expect(t, !m.has_first_rtt)
+	testing.expect_value(t, m.smoothed_rtt, K_INITIAL_RTT_MS)
+	update_rtt(m, 100, 0, 60)
+	testing.expect(t, m.has_first_rtt)
+	testing.expect_value(t, m.latest_rtt, i64(40))
+	update_rtt(m, 120, 0, 130)
+	testing.expect_value(t, m.latest_rtt, i64(40))
+	testing.expect_value(t, m.smoothed_rtt, i64(40))
+	testing.expect_value(t, m.min_rtt, i64(40))
+}
+
+// RFC 9002 section 7.7: the pacer refills at N = 5/4 times the congestion
+// window per smoothed RTT and holds at most the initial window.
+@(test)
+pacer_refills_at_five_quarters_of_the_window_per_rtt :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	testing.expect_value(t, m.pacer_tokens, 12000) // a fresh sender has one initial window
+	pacer_refill(m, 300)
+	testing.expect(t, m.pacer_at == 300 && m.pacer_tokens == 12000)
+	m.smoothed_rtt = 100
+	m.pacer_tokens = 0
+	pacer_refill(m, 310)
+	testing.expect_value(t, m.pacer_tokens, 10 * 5 * 12000 / 400)
+	testing.expect_value(t, m.pacer_at, i64(310))
+	pacer_refill(m, 310)
+	testing.expect_value(t, m.pacer_tokens, 1500)
+	pacer_refill(m, 300) // time never runs back
+	testing.expect(t, m.pacer_tokens == 1500 && m.pacer_at == 310)
+	pacer_refill(m, 410)
+	testing.expect_value(t, m.pacer_tokens, 12000) // an RTT refills it
+	// A large window refills fast, but the bucket stays one initial window.
+	m.congestion_window = 120000
+	m.pacer_tokens = 0
+	pacer_refill(m, 460)
+	testing.expect_value(t, m.pacer_tokens, 12000)
+	// A slow rate is not lost to rounding: the time keeps adding up.
+	m.congestion_window = 2400
+	m.smoothed_rtt = 100000
+	m.pacer_tokens = 0
+	m.pacer_at = 0
+	pacer_refill(m, 1)
+	testing.expect(t, m.pacer_tokens == 0 && m.pacer_at == 0)
+	pacer_refill(m, 40)
+	testing.expect(t, m.pacer_tokens == 1 && m.pacer_at == 40)
+
+	// The timer is armed only while a packet waits, for one datagram's tokens.
+	m.congestion_window = 12000
+	m.smoothed_rtt = 100
+	m.pacer_tokens = 0
+	m.pacer_at = 1000
+	_, armed := recovery_pacing_timer(m)
+	testing.expect(t, !armed)
+	m.pacer_blocked = true
+	at: i64
+	at, armed = recovery_pacing_timer(m)
+	// 1200 * 4 * 100 / (5 * 12000) = 8 ms.
+	testing.expect(t, armed && at == 1008)
+	m.pacer_tokens = 1200
+	at, armed = recovery_pacing_timer(m)
+	testing.expect(t, armed && at == 1000)
+	m.closed = true
+	_, armed = recovery_pacing_timer(m)
+	testing.expect(t, !armed)
+}

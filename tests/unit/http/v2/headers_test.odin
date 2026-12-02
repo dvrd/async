@@ -44,7 +44,7 @@ h2_headers_requests :: proc(t: ^testing.T) {
 	for pair in ([5][2]string {
 			{"Ex%61mple.org", "example.ORG:00443"},
 			{"[2001:0db8::1]", "[2001:db8:0:0:0:0:0:1]:443"},
-			{"example.org:", "example.org"},
+			{"example.org:443", "example.org"},
 			{"example.org:0443", "EXAMPLE.ORG"},
 			{"[v1.example]", "[V1.EXAMPLE]:443"},
 		}) {
@@ -65,6 +65,76 @@ h2_headers_requests :: proc(t: ^testing.T) {
 	_, e = headers_validate(extended[:], .Request); testing.expect_value(t, e, Error_Code.Protocol_Error)
 	options := DEFAULT_HEADER_OPTIONS; options.extended_connect_enabled = true
 	_, e = headers_validate(extended[:], .Request, options); testing.expect_value(t, e, nil)
+
+	// An extended CONNECT carries :scheme, :path and :authority, a path that
+	// starts with "/", and one :protocol (RFC 8441 section 4); each lack is a
+	// malformed request.
+	for missing in 1 ..< 4 {
+		short: [4]hpack.Field
+		at := 0
+
+		for field, i in extended {
+			if i != missing {
+				short[at] = field; at += 1
+			}
+		}
+
+		_, error := headers_validate(short[:], .Request, options)
+		testing.expectf(t, error == Error_Code.Protocol_Error, "without %s", extended[missing].name)
+	}
+
+	for path in ([3]string{"chat", "", "*"}) {
+		extended[3].value = path; _, error := headers_validate(extended[:], .Request, options)
+		testing.expectf(t, error == Error_Code.Protocol_Error, "%q", path)
+	}
+
+	extended[3].value = "/chat"
+	twice := [6]hpack.Field{extended[0], extended[1], extended[2], extended[3], extended[4], {":protocol", "websocket", false}}
+	_, e = headers_validate(twice[:], .Request, options); testing.expect_value(t, e, Error_Code.Protocol_Error)
+
+	for method in ([3]string{"GET", "POST", "connect"}) {
+		extended[0].value = method; _, error := headers_validate(extended[:], .Request, options)
+		testing.expectf(t, error == Error_Code.Protocol_Error, "%q", method)
+	}
+
+	// :protocol is a token (RFC 8441 section 4, an Upgrade token), matched
+	// without regard to case: WEBSOCKET passes, a value with a space does
+	// not. A CONNECT with :scheme and :path but no :protocol is malformed
+	// (RFC 9113 section 8.5).
+	extended[0].value = "CONNECT"
+	extended[4].value = "WEBSOCKET"
+	_, e = headers_validate(extended[:], .Request, options); testing.expect_value(t, e, nil)
+	extended[4].value = "websocket mqtt"
+	_, e = headers_validate(extended[:], .Request, options); testing.expect_value(t, e, Error_Code.Protocol_Error)
+	_, e = headers_validate(extended[:4], .Request, options); testing.expect_value(t, e, Error_Code.Protocol_Error)
+}
+
+// RFC 9113 section 8.3.1: a server SHOULD treat a request as malformed when
+// its Host identifies another entity than :authority. The owner kept that
+// (it guards against virtual-host confusion; Envoy routes on :authority
+// instead): a Host that names another host or port is a PROTOCOL_ERROR,
+// one that names the same entity, case and the scheme's default port
+// aside, passes.
+@(test)
+h2_headers_host_must_match_the_authority :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	request := [5]hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "one.example.com", false},
+		{":path", "/", false},
+		{"host", "", false},
+	}
+	for host in ([4]string{"two.example.com", "one.example.com:8443", "one.example.com.evil", "example.com"}) {
+		request[4].value = host
+		_, error := headers_validate(request[:], .Request)
+		testing.expectf(t, error == Error_Code.Protocol_Error, "host %q: %v", host, error)
+	}
+	for host in ([3]string{"one.example.com", "ONE.Example.COM", "one.example.com:443"}) {
+		request[4].value = host
+		_, error := headers_validate(request[:], .Request)
+		testing.expectf(t, error == nil, "host %q: %v", host, error)
+	}
 }
 
 @(test)
@@ -95,10 +165,17 @@ h2_headers_malformed :: proc(t: ^testing.T) {
 		{2, ":authority", "a:xyz"},
 		{2, ":authority", "a%GG"},
 		{2, ":authority", "a/evil"},
+		{2, ":authority", "a:"},
+		{2, ":authority", "a:0"},
+		{2, ":authority", "a:00"},
+		{2, ":authority", "[::1]:"},
+		{2, ":authority", "[::1]:0"},
+		{2, ":authority", "a:65536"},
+		{2, ":authority", "[::1]:70000"},
+		{2, ":authority", "[fe80::1%25eth0]"},
 		{3, ":path", ""},
 		{3, ":path", "relative"},
 		{3, ":path", "/a#fragment"},
-		{3, ":path", "/a%"},
 		{3, ":path", "/a b"},
 		{3, ":path", "*"},
 		{4, ":unknown", "a"},
@@ -142,19 +219,26 @@ h2_headers_malformed :: proc(t: ^testing.T) {
 
 	response := [2]hpack.Field{{":status", "200", false}, {"x", "", false}}
 
-	for value in ([9]string{"", "99", "600", "000", "099", "2000", "2x0", "101", "200 "}) {
+	for value in ([9]string{"", "99", "000", "099", "2000", "2x0", "101", "200 ", "6x0"}) {
 		response[0].value = value; _, error := headers_validate(response[:], .Response)
 		testing.expect_value(t, error, Error_Code.Protocol_Error)
 	}
 
-	for status in ([5]string{"100", "103", "204", "304", "599"}) {
+	// RFC 9110 15: 600-999 is a final response processed like a 5xx.
+	for status in ([7]string{"100", "103", "204", "304", "599", "600", "999"}) {
 		response[0].value = status; _, error := headers_validate(response[:], .Response)
 		testing.expect_value(t, error, nil)
 	}
 
-	for name in ([5]string{":status", ":method", "content-length", "host", "te"}) {
+	// RFC 9110 section 6.5.1: the names http.trailer_field_forbidden lists
+	// (framing, routing, authentication, cookies) are malformed in trailers.
+	for name in ([10]string{":status", ":method", "content-length", "host", "te", "set-cookie", "cookie", "authorization", "location", "content-type"}) {
 		f := [1]hpack.Field{{name, "0", false}}; _, error := headers_validate(f[:], .Trailers)
 		testing.expect_value(t, error, Error_Code.Protocol_Error)
+	}
+	for name in ([2]string{"grpc-status", "server-timing"}) {
+		f := [1]hpack.Field{{name, "0", false}}; _, error := headers_validate(f[:], .Trailers)
+		testing.expect_value(t, error, nil)
 	}
 
 	connect := [4]hpack.Field {
@@ -172,16 +256,17 @@ h2_headers_malformed :: proc(t: ^testing.T) {
 @(test)
 h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 	context.allocator = mem.panic_allocator()
-	response := [3]hpack.Field {
+	response := [2]hpack.Field {
 		{":status", "200", false},
-		{"content-length", "42, 042", false},
-		{"content-length", "42", true},
+		{"content-length", "042", true},
 	}
 
 	summary, e := headers_validate(response[:], .Response); testing.expect_value(t, e, nil)
 	value, present := summary.content_length.?; testing.expect(t, present); testing.expect_value(t, value, u64(42))
 
-	for bad in ([10]string {
+	// One value only: a list is malformed even when its values agree, as on
+	// HTTP/1 and HTTP/3.
+	for bad in ([13]string {
 			"",
 			"-1",
 			"+1",
@@ -189,6 +274,9 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 			"42,",
 			"42,,42",
 			"42,43",
+			"42, 042",
+			"42,42",
+			", 42",
 			"18446744073709551616",
 			"0x2a",
 			"42 garbage",
@@ -197,7 +285,11 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 		testing.expect_value(t, error, Error_Code.Protocol_Error)
 	}
 
-	response[1].value = "18446744073709551615"; response[2].value = "018446744073709551615"
+	// So is a second field line, even an identical one.
+	repeated := [3]hpack.Field{{":status", "200", false}, {"content-length", "42", false}, {"content-length", "42", true}}
+	_, e = headers_validate(repeated[:], .Response); testing.expect_value(t, e, Error_Code.Protocol_Error)
+
+	response[1].value = "018446744073709551615"
 	summary, e = headers_validate(response[:], .Response); testing.expect_value(t, e, nil)
 	value, present = summary.content_length.?; testing.expect(t, present); testing.expect_value(t, value, max(u64))
 
@@ -820,4 +912,281 @@ h2_reserved_stream_takes_initial_window_changes :: proc(t: ^testing.T) {
 	assert(runtime != nil)
 	testing.expect_value(t, runtime._send_window, before - 65535 + 100)
 	assert(connection_destroy(&c) == nil)
+}
+
+// A Host that stands in for :authority names a service too: an empty port or
+// port 0 makes the request malformed, as HTTP/1 answers it 400.
+@(test)
+h2_headers_host_refuses_empty_and_zero_port :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	for sample in ([]struct {
+			host:  string,
+			valid: bool,
+		}{{"example.org", true}, {"example.org:8443", true}, {"example.org:", false}, {"example.org:0", false}, {"[::1]:", false}, {"[::1]:00", false}, {"_srv.my_host~1.example:65535", true}, {"example.org:65536", false}}) {
+		fields := [4]hpack.Field{{":method", "GET", false}, {":scheme", "https", false}, {":path", "/", false}, {"host", sample.host, false}}
+		_, e := headers_validate(fields[:], .Request)
+		if sample.valid {
+			testing.expectf(t, e == nil, "%q: %v", sample.host, e)
+		} else {
+			testing.expectf(t, e == Error_Code.Protocol_Error, "%q: %v", sample.host, e)
+		}
+	}
+}
+
+// Authority confusion (RFC 9110 section 7.2, RFC 9113 sections 8.3 and
+// 8.3.1): a request with two Host fields, with two :authority fields, or an
+// http(s) request with neither is malformed, whatever the values. One Host
+// equal to :authority, or one Host alone, stays valid.
+@(test)
+h2_headers_authority_confusion :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	method := hpack.Field{":method", "GET", false}
+	scheme := hpack.Field{":scheme", "https", false}
+	path := hpack.Field{":path", "/", false}
+	authority := hpack.Field{":authority", "example.org", false}
+	host := hpack.Field{"host", "example.org", false}
+	other := hpack.Field{"host", "other.org", false}
+
+	refused := [][]hpack.Field {
+		{method, scheme, authority, path, host, host},
+		{method, scheme, authority, path, host, other},
+		{method, scheme, path, host, host},
+		{method, scheme, path, host, other},
+		{method, scheme, path},
+		{method, {":scheme", "http", false}, path},
+		{method, scheme, authority, authority, path},
+		{method, scheme, authority, {":authority", "other.org", false}, path},
+	}
+	for fields, i in refused {
+		_, e := headers_validate(fields, .Request)
+		testing.expectf(t, e == Error_Code.Protocol_Error, "row %d: %v", i, e)
+	}
+
+	accepted := [][]hpack.Field {
+		{method, scheme, authority, path, host},
+		{method, scheme, path, host},
+		{method, scheme, authority, path},
+		// A scheme other than http(s) may name no authority.
+		{method, {":scheme", "custom", false}, path},
+	}
+	for fields, i in accepted {
+		_, e := headers_validate(fields, .Request)
+		testing.expectf(t, e == nil, "row %d: %v", i, e)
+	}
+}
+
+// A response field section is malformed (RFC 9113 sections 8.1.1, 8.2 and
+// 8.3.2) without :status, with a request pseudo-header, with a pseudo-header
+// after a regular field, with two :status fields, with a name that is not a
+// lowercase token, or with a connection-specific field. A Host field is an
+// ordinary field in a response.
+@(test)
+h2_headers_response_malformed :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	status := hpack.Field{":status", "200", false}
+
+	refused := [][]hpack.Field {
+		{},
+		{{"x", "1", false}},
+		{{"content-length", "0", false}},
+		{status, {"X-test", "ok", false}},
+		{status, {"x:test", "ok", false}},
+		{status, {"x test", "ok", false}},
+		{status, {"", "ok", false}},
+		{status, {"connection", "close", false}},
+		{status, {"keep-alive", "timeout=5", false}},
+		{status, {"proxy-connection", "close", false}},
+		{status, {"transfer-encoding", "chunked", false}},
+		{status, {"upgrade", "h2c", false}},
+		{status, {"te", "trailers", false}},
+		{status, {":path", "/", false}},
+		{status, {":method", "GET", false}},
+		{status, {":authority", "example.org", false}},
+		{status, {":scheme", "https", false}},
+		{status, {":protocol", "websocket", false}},
+		{status, status},
+		{{"x", "1", false}, status},
+		{status, {"x", "a\rb", false}},
+		{status, {"x", "a\x7fb", false}},
+	}
+	for fields, i in refused {
+		_, e := headers_validate(fields, .Response)
+		testing.expectf(t, e == Error_Code.Protocol_Error, "row %d: %v", i, e)
+	}
+
+	accepted := [][]hpack.Field {
+		{status},
+		{status, {"host", "example.org", false}},
+		{status, {"x", "caf\xc3\xa9", false}},
+	}
+	for fields, i in accepted {
+		_, e := headers_validate(fields, .Response)
+		testing.expectf(t, e == nil, "row %d: %v", i, e)
+	}
+}
+
+// Smaller request rules: field values may carry obs-text (RFC 9110 section
+// 5.5; RFC 9113 section 8.2.1 refuses only NUL, CR, LF and surrounding
+// whitespace); te may be "trailers" in any case (section 8.2.2); a scheme
+// compares without case, so "HTTPS" keeps the http(s) path rule (RFC 3986
+// section 3.1); :protocol is a token (RFC 8441 section 4).
+@(test)
+h2_headers_request_values :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	fields := [5]hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/", false},
+		{"x", "", false},
+	}
+
+	for field in ([4]hpack.Field {
+			{"x", "caf\xc3\xa9", false},
+			{"x", "\x80\xff", false},
+			{"te", "trailers", false},
+			{"te", "Trailers", false},
+		}) {
+		fields[4] = field
+		_, e := headers_validate(fields[:], .Request)
+		testing.expectf(t, e == nil, "%q: %q: %v", field.name, field.value, e)
+	}
+
+	fields[4] = {"x", "", false}
+	for value in ([3]string{"Http", "HTTPS", "hTtPs"}) {
+		fields[1].value = value
+		summary, e := headers_validate(fields[:], .Request)
+		testing.expectf(t, e == nil, "%q: %v", value, e)
+		testing.expect_value(t, summary.scheme, value)
+
+		// The http(s) rule still holds: the path starts with "/".
+		fields[3].value = "?q"
+		_, e = headers_validate(fields[:], .Request)
+		testing.expectf(t, e == Error_Code.Protocol_Error, "%q with path ?q: %v", value, e)
+		fields[3].value = "/"
+	}
+
+	options := DEFAULT_HEADER_OPTIONS; options.extended_connect_enabled = true
+	extended := [5]hpack.Field {
+		{":method", "CONNECT", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/chat", false},
+		{":protocol", "web socket", false},
+	}
+	for protocol in ([3]string{"web socket", "", "web\x00socket"}) {
+		extended[4].value = protocol
+		_, e := headers_validate(extended[:], .Request, options)
+		testing.expectf(t, e == Error_Code.Protocol_Error, "%q: %v", protocol, e)
+	}
+	extended[4].value = "WEBSOCKET"
+	summary, e := headers_validate(extended[:], .Request, options)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, summary.protocol, "WEBSOCKET")
+}
+
+// A request whose HEADERS carries END_STREAM and a nonzero content-length
+// has no DATA to match it: malformed (RFC 9113 section 8.1.1). A zero
+// content-length matches.
+@(test)
+h2_message_content_length_without_data :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	fields := [5]hpack.Field {
+		{":method", "POST", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/", false},
+		{"content-length", "12", false},
+	}
+	state, e := message_init(.Request)
+	testing.expect_value(t, e, nil)
+	_, e = message_headers(&state, fields[:], true)
+	testing.expect_value(t, e, Error_Code.Protocol_Error)
+
+	fields[4].value = "0"
+	state, e = message_init(.Request)
+	testing.expect_value(t, e, nil)
+	_, e = message_headers(&state, fields[:], true)
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, state.phase, .Ended)
+}
+
+// A server whose client sent SETTINGS_ENABLE_PUSH 0 must not push (RFC 9113
+// section 6.5.2): connection_promise is refused and no PUSH_PROMISE leaves.
+@(test)
+h2_push_refused_when_the_client_disabled_it :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, test_receive_config(.Server), {header_sections = 2}, rt.heap_allocator()) == nil)
+	defer assert(connection_destroy(&c) == nil)
+	test_send_start(t, &c, .Server, []u8{0x00, 0x02, 0, 0, 0, 0})
+	test_local_ack(t, &c)
+	request := []u8{0x82, 0x87, 0x84, 0x41, 12, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 't', 'e', 's', 't'}
+	incoming: Test_Receive_Wire
+	test_receive_frame(&incoming, 1, 5, 1, request)
+	capture: Test_Receive_Capture
+	received := test_receive_drive(t, &c, &capture, incoming.bytes[:incoming.n])
+	assert(received.error == nil && capture.headers == 1)
+	parent, present := stream_map_find(&c._state._streams, 1)
+	assert(present)
+	fields := test_send_fields("GET", "0")
+	_, error := connection_promise(&c, parent, fields[:], {true, true, true})
+	testing.expect_value(t, error, HTTP2_Error.Closed)
+
+	tape: Test_Send_Tape
+	test_send_output(t, &c, &tape)
+	at := 0
+	for {
+		frame, ok := test_send_frame(&tape, &at)
+		if !ok {
+			break
+		}
+		testing.expectf(t, frame.kind != 5, "a PUSH_PROMISE left on stream %d", frame.id)
+	}
+}
+
+// D2-5: :path follows the request-target rule HTTP/1.1, HTTP/2 and HTTP/3
+// share (http.request_target_valid): printable ASCII but '#', '\' only in
+// the query, '%' an ordinary octet with the target kept undecoded; SP, the
+// control octets, DEL and octets >= 0x80 refused. A refused :path is
+// malformed, a PROTOCOL_ERROR stream error (RFC 9113 section 8.1.1).
+@(test)
+h2_headers_path_follows_the_request_target_rule :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	fields := [4]hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/", false},
+	}
+
+	accepted := [?]string {
+		"/a%",
+		"/a%G",
+		"/a%GG",
+		"/%00/%2F/%2E%2e",
+		"/[x]|y^z`{w}\"<>",
+		"/x?q=a\\b",
+		"/x?q=%zz&r=[1]",
+		"/~!$&'()*+,;=:@",
+	}
+	for path in accepted {
+		fields[3].value = path; _, error := headers_validate(fields[:], .Request)
+		testing.expectf(t, error == nil, "%q: %v", path, error)
+	}
+
+	refused := [?]string {
+		"/a\\b",
+		"/a#b",
+		"/x?q=a#b",
+		"/a b",
+		"/a\tb",
+		"/a\x7f",
+		"/a\x80",
+		"/caf\xc3\xa9",
+		"/x?q=\xff",
+	}
+	for path in refused {
+		fields[3].value = path; _, error := headers_validate(fields[:], .Request)
+		testing.expectf(t, error == Error_Code.Protocol_Error, "%q: %v", path, error)
+	}
 }

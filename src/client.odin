@@ -6,8 +6,8 @@ package async
 //
 // HTTP/3 is attempted with half the remaining deadline, with a fallback rule
 // for TCP, and the ALPN result after the TLS handshake picks the protocol, as
-// surf does. Cross-origin pooling, redirects, retries, cookies and the
-// blocking buffered path stay surf's.
+// surf does. Cross-origin pooling, redirects, retries other than the one
+// below, cookies and the blocking buffered path stay surf's.
 //
 // Lifetime:
 //
@@ -26,8 +26,18 @@ package async
 //   the request reached the wire, the request is a GET or HEAD without a body
 //   or trailers, it was not cancelled and its deadline has not passed, it is
 //   sent once more over TCP.
+// - Retry (client_retry): a request whose caller pushed no body octet yet is
+//   sent once more on another connection when the server cannot have
+//   processed it: an idempotent request on a reused HTTP/1.1 connection that
+//   failed before any response octet (the server closed the idle connection
+//   as the request went out, RFC 9112 section 9.3.1), and any request HTTP/2
+//   refused or left past its GOAWAY (not processed, RFC 9113 section 8.7).
+//   HTTP/3 does the same for a request reset with H3_REQUEST_REJECTED or
+//   above a GOAWAY's id (client_h3_retry, RFC 9114 sections 4.1.1 and 5.2):
+//   it goes to h3_pool again, or to TCP when HTTP/3 cannot begin.
 
 import "core:mem"
+import "core:strings"
 import "core:time"
 import http "http"
 import http_api "http"
@@ -36,18 +46,30 @@ import tls_api "tls"
 // HTTP/1.1 connections a client keeps when Client_Config.max_connections is
 // zero.
 CLIENT_DEFAULT_CONNECTIONS :: 6
+// Requests that may wait for a TCP connection at once when
+// Client_Config.max_queued is zero, as Envoy's max_pending_requests.
+CLIENT_DEFAULT_MAX_QUEUED :: 1024
 // Bounds a dial (DNS, connect, TLS) when Client_Config.dial_timeout is zero.
 CLIENT_DEFAULT_DIAL_TIMEOUT :: 10 * time.Second
 // Bounds an exchange begun without a deadline (client_exchange_begin) from
-// that call until its final response head arrived, over HTTP/1.1 and HTTP/2,
-// when Client_Config.head_timeout is zero: the dial, the request and the wait
-// for the head. The body then has no bound but the caller's own.
+// that call, or from its fallback to TCP after HTTP/3 failed, until its final
+// response head arrived, over HTTP/1.1 and HTTP/2, when
+// Client_Config.head_timeout is zero: the dial, the request and the wait for
+// the head. The body then has no bound but the caller's own and the silence
+// body_idle_timeout allows.
 CLIENT_DEFAULT_TIMEOUT :: 30 * time.Second
 // client_exchange_begin's deadline for an exchange with no bound at all, not
 // even CLIENT_DEFAULT_TIMEOUT before its head (HTTP/1.1 and HTTP/2; an HTTP/3
 // attempt keeps its own 30 s). Its epoch is zero, which no Deadline the
 // runtime makes has, so it never equals a real deadline.
 CLIENT_NO_DEADLINE :: Deadline{at = max(i64), epoch = 0}
+// Bounds the silence of a response body when body_idle_timeout is zero
+// (Client_Config, H1_Exchange_Config, H2_Client_Config, H3_Pool_Config): how
+// long a caller that reads the body may wait without one octet of it
+// arriving, as Envoy's per_try_idle_timeout.
+CLIENT_DEFAULT_BODY_IDLE_TIMEOUT :: 30 * time.Second
+// The body_idle_timeout that turns the response body's idle bound off.
+CLIENT_BODY_IDLE_OFF :: time.Duration(-1)
 
 // The HTTP/3 attempt's bound for a request without a deadline: the pool
 // needs one, and it bounds the whole exchange.
@@ -56,6 +78,13 @@ CLIENT_H3_TIMEOUT :: CLIENT_DEFAULT_TIMEOUT
 // Bounds a connection's graceful TLS close.
 @(private)
 CLIENT_CLOSE_TIMEOUT :: 5 * time.Second
+// The pause before the client dials again after a dial failed while other
+// connections were still expected to take the waiting requests; it doubles
+// with each failure in a row, up to CLIENT_DIAL_RETRY_MAX.
+@(private)
+CLIENT_DIAL_RETRY :: 100 * time.Millisecond
+@(private)
+CLIENT_DIAL_RETRY_MAX :: 2 * time.Second
 
 // Settings of a Client. Zero values select the defaults named.
 Client_Config :: struct {
@@ -70,16 +99,43 @@ Client_Config :: struct {
 	// Bounds each dial. Zero is CLIENT_DEFAULT_DIAL_TIMEOUT.
 	dial_timeout:    time.Duration,
 	// Bounds an exchange begun without a deadline, over HTTP/1.1 and HTTP/2,
-	// from client_exchange_begin until its final response head arrived (see
-	// CLIENT_DEFAULT_TIMEOUT). Zero is CLIENT_DEFAULT_TIMEOUT; an HTTP/3
+	// from client_exchange_begin (or from its fallback after HTTP/3 failed)
+	// until its final response head arrived (see CLIENT_DEFAULT_TIMEOUT). Zero is CLIENT_DEFAULT_TIMEOUT; an HTTP/3
 	// attempt keeps its own 30 s.
 	head_timeout:    time.Duration,
+	// Bounds the silence of a response body over HTTP/1.1, HTTP/2 and HTTP/3,
+	// whatever the exchange's deadline: once the head arrived, a read that
+	// finds nothing starts the timer and every body octet that arrives stops
+	// it. Only time the caller waits on the server counts: a caller that does
+	// not read holds the server back by flow control, and that wait is never
+	// the server's fault (over HTTP/2 the timer also stops while the server
+	// has no window left on the stream or the connection). On expiry the
+	// exchange fails with .Deadline_Exceeded; its HTTP/2 or HTTP/3 stream is
+	// reset and its HTTP/1.1 connection closed. It replaces the
+	// body_idle_timeout of http1 and http2, which must be left zero
+	// (.Invalid_Config otherwise), and of h3_pool for this client's
+	// exchanges. Zero is CLIENT_DEFAULT_BODY_IDLE_TIMEOUT; CLIENT_BODY_IDLE_OFF
+	// turns it off; any other negative value is .Invalid_Config.
+	body_idle_timeout: time.Duration,
 	// What the client speaks. Empty is {.HTTP1, .H2}. Cleartext HTTP/2 is
 	// spoken with prior knowledge only when protocols holds exactly {.H2}
 	// besides .H3. .H3 needs h3_pool.
 	protocols:       bit_set[Protocol],
 	// HTTP/1.1 connections kept at once. Zero is CLIENT_DEFAULT_CONNECTIONS.
 	max_connections: int,
+	// Requests that may wait for a TCP connection at once (no free HTTP/2
+	// stream, no idle HTTP/1.1 connection). One more is refused by
+	// client_exchange_begin with .Capacity. Zero is CLIENT_DEFAULT_MAX_QUEUED;
+	// negative is .Invalid_Config.
+	max_queued:      int,
+	// How long a TCP connection takes new requests from its dial's end, as
+	// Envoy's max_connection_duration: past it no request is given to it, an
+	// idle HTTP/1.1 connection closes and a busy one closes once its exchange
+	// ends, an HTTP/2 connection sends GOAWAY and closes once its streams
+	// ended, and the requests after go to a new connection. HTTP/3 lanes
+	// belong to h3_pool and are not counted. Zero is off; negative is
+	// .Invalid_Config.
+	max_connection_duration: time.Duration,
 	// Each HTTP/1.1 exchange's settings. deadline is the request's
 	// (client_exchange_begin) and must be left zero (.Invalid_Config
 	// otherwise).
@@ -108,6 +164,10 @@ Client :: struct {
 	// The last dial's TLS failure, for the queued exchanges that fail after it
 	// while another connection was still expected to take them.
 	_dial_tls:   TLS_Error,
+	// Dials that failed in a row, and when the next dial may start after
+	// one failed while other connections stayed (client_dial_failed).
+	_dial_failures: int,
+	_dial_retry:    Deadline,
 	// The first TCP connection said which protocol the origin speaks.
 	_known:      bool,
 	// The client's Streams were driven in this resume.
@@ -127,7 +187,11 @@ Client_Response :: struct {
 	headers:        []HTTP_Header,
 	// The body's length: -1 when unknown (or when it is decoded), 0 for none.
 	content_length: i64,
-	// The coding client_exchange_read decodes, .Identity when none.
+	// The coding client_exchange_read decodes, .Identity when none. The
+	// Content-Encoding field stays in headers after decoding, so a coded body
+	// is told by coding, not by the field. A request that carries its own
+	// Accept-Encoding is never decoded, on any protocol (as in Go), nor are
+	// codings stacked in one field or over several (RFC 9110 section 8.4).
 	coding:         Coding,
 }
 
@@ -192,11 +256,18 @@ Client_Exchange :: struct {
 	_client:         ^Client,
 	_state:          Client_Exchange_State,
 	_request:        ^HTTP_Request,
+	// The request without the connection-specific fields
+	// client_request_map took out (then _request points at _mapped), the
+	// field array it owns, and whether the caller asked to close.
+	_mapped:         HTTP_Request,
+	_mapped_headers: []HTTP_Header,
+	_mapped_from:    mem.Allocator,
+	_close:          bool,
 	_content_length: i64,
 	// The caller's deadline (zero for none or CLIENT_NO_DEADLINE), and the
-	// one the request keeps over TCP: the caller's, else CLIENT_DEFAULT_TIMEOUT
-	// from client_exchange_begin until the head arrived (_head_bound), else
-	// none.
+	// one the request keeps over TCP: the caller's, else head_timeout from
+	// client_exchange_begin, or from the fallback after HTTP/3 failed, until
+	// the head arrived (_head_bound), else none.
 	_deadline:       Deadline,
 	_tcp_deadline:   Deadline,
 	_head_bound:     bool,
@@ -209,9 +280,14 @@ Client_Exchange :: struct {
 	_written:        i64,
 	_finished:       bool,
 	_trailers:       bool,
-	// The request fell back from HTTP/3: finish it again on its new exchange.
+	// The request fell back from HTTP/3, or is retried: finish it again on its
+	// new exchange.
 	_replay:         bool,
 	_fell_back:      bool,
+	// It runs on an HTTP/1.1 connection that served a request before it
+	// (client_retry's condition), and it was sent again once already.
+	_reused:         bool,
+	_retried:        bool,
 	_cancelled:      bool,
 	_error:          Error,
 	_failure:        Client_Failure_Detail,
@@ -247,6 +323,12 @@ Client_Connection :: struct {
 	exchange: ^Client_Exchange,
 	// The dial's bound, then the close's.
 	deadline: Deadline,
+	// HTTP/1.1 exchanges the connection was given.
+	served:   int,
+	// When max_connection_duration ends the connection's life (zero: never),
+	// and whether the client has acted on it.
+	aged_at:  Deadline,
+	retired:  bool,
 }
 
 @(private)
@@ -321,9 +403,15 @@ client_resume :: proc(c: ^Client) -> Resume_Result {
 		}
 		before := client_h3_seen(x)
 		step := h3_exchange_resume(&x._h3)
-		if client_h3_fallback(c, x) {
+		if client_h3_retry(c, x) || client_h3_fallback(c, x) {
 			changed = true
 			continue
+		}
+		if x._state == .H3 && x._replay && x._error == nil {
+			if h3_exchange_finish(&x._h3) != .Pending {
+				x._replay = false
+				changed = true
+			}
 		}
 		if client_h3_seen(x) != before {
 			changed = true
@@ -339,6 +427,9 @@ client_resume :: proc(c: ^Client) -> Resume_Result {
 			changed = changed || finished
 			result = server_combine(result, step)
 		}
+	}
+	if client_retire_aged(c) {
+		changed = true
 	}
 	if client_assign_queued(c) {
 		changed = true
@@ -369,7 +460,20 @@ client_resume :: proc(c: ^Client) -> Resume_Result {
 		}
 		i += 1
 	}
+	for x in c._exchanges {
+		if client_retry(c, x) {
+			// The request waits for a connection again: the next resume
+			// gives it one.
+			changed = true
+		}
+	}
 
+	if c._dial_retry != {} && client_waiting(c) && !deadline_expired(c._runtime, c._dial_retry) {
+		// The waiting requests are dialed for again then.
+		if sleep_until_earlier(c._runtime, c._dial_retry) == nil {
+			result = .Yield
+		}
+	}
 	for x in c._exchanges {
 		if x._state != .Queued || x._tcp_deadline == {} {
 			continue
@@ -428,30 +532,31 @@ client_cancel :: proc(c: ^Client) -> Resume_Result {
 			}
 		}
 	}
-	done := true
-	armed := false
+	result := Resume_Result.Done
 	for conn in c._conns {
 		if conn.state == .H2 {
-			if h2_client_cancel(&conn.h2) != .Done {
-				done = false
-				armed = true
-			}
-			continue
+			result = client_cancel_combine(result, h2_client_cancel(&conn.h2))
+		} else {
+			result = client_cancel_combine(result, stream_teardown(&conn.stream))
 		}
-		result := stream_teardown(&conn.stream)
-		if result == .Done {
-			continue
-		}
-		done = false
-		if result == .Waiting {
-			armed = true
-		}
-	}
-	if done {
-		return .Done
 	}
 
-	return .Waiting if armed else .Yield
+	return result
+}
+
+// Folds one connection's teardown result into client_cancel's: .Done once
+// each is done, .Yield when any can progress now (.Yield, from
+// stream_teardown or h2_client_cancel alike, arms no wait), else .Waiting.
+@(private)
+client_cancel_combine :: proc(a, b: Resume_Result) -> Resume_Result {
+	if a == .Yield || b == .Yield {
+		return .Yield
+	}
+	if a == .Waiting || b == .Waiting {
+		return .Waiting
+	}
+
+	return .Done
 }
 
 // Shuts the client down gracefully: no new request (client_exchange_begin is
@@ -540,16 +645,23 @@ client_destroy :: proc(c: ^Client) {
 // empty; request is borrowed until client_exchange_destroy. deadline bounds
 // the whole exchange. Zero bounds it over HTTP/1.1 and HTTP/2 by
 // Client_Config.head_timeout (CLIENT_DEFAULT_TIMEOUT unless set) from this
-// call until the final response head
-// arrived, then not at all, so a long download needs no deadline of its own;
-// CLIENT_NO_DEADLINE bounds nothing, the head's wait included. An exchange
-// past its bound fails with .Deadline_Exceeded.
+// call, or from the fallback after HTTP/3 failed, until the final response
+// head arrived, then not at all, so a long download needs no deadline of its own;
+// CLIENT_NO_DEADLINE bounds nothing, the head's wait included. Whatever the
+// deadline, Client_Config.body_idle_timeout bounds the body's silence. An
+// exchange past its bound fails with .Deadline_Exceeded.
 //
 // The request then runs on HTTP/3 (see the file comment), on an HTTP/2
 // stream, on an idle HTTP/1.1 connection, or waits for a connection: until
 // then every call on x is .Pending. .Handle_Closed after client_shutdown;
 // .Invalid_Config for a request no protocol can send; .Unsupported_Operation for an
-// http URL on an HTTP/3-only client.
+// http URL on an HTTP/3-only client; .Capacity when it would wait while
+// Client_Config.max_queued requests already do.
+//
+// A Connection field of close or keep-alive members and Transfer-Encoding:
+// chunked are taken out on every protocol rather than refused (HTTP/2 and
+// HTTP/3 forbid them): close then makes the HTTP/1.1 connection the
+// request's last; over HTTP/2 and HTTP/3 it is dropped, as Go does.
 client_exchange_begin :: proc(
 	c: ^Client,
 	x: ^Client_Exchange,
@@ -602,7 +714,11 @@ client_exchange_begin :: proc(
 		_tcp_deadline   = {} if unbounded else client_tcp_deadline(c, deadline),
 		_head_bound     = !unbounded && deadline == {},
 	}
+	if error := client_request_map(c, x, request); error != nil {
+		return client_begin_failed(x, error, {})
+	}
 	if _, error := append(&c._exchanges, x); error != nil {
+		client_request_unmap(x)
 		x^ = {}
 		return error
 	}
@@ -631,6 +747,9 @@ client_exchange_begin :: proc(
 		return client_begin_failed(x, .Unsupported_Operation, failure)
 	}
 	bound, error := client_assign(c, x)
+	if error == nil && !bound && client_queue_full(c) {
+		error = .Capacity
+	}
 	if error == nil && !bound {
 		error = client_dial_more(c)
 	}
@@ -670,14 +789,19 @@ client_exchange_write :: proc(x: ^Client_Exchange, data: []u8) -> (int, Error) {
 	case .H3:
 		n, error = h3_exchange_write(&x._h3, data)
 	}
+	if error != nil && error != .Pending && client_retry(x._client, x) {
+		// Nothing of the body was taken: the caller pushes it again once
+		// the request has its new connection.
+		return 0, .Pending
+	}
 	x._written += i64(max(n, 0))
 
 	return n, error
 }
 
-// Ends the request body, with trailers. HTTP/1.1 sends trailers only after a
-// chunked body (content_length -1); after one of a known length it returns
-// .Unsupported_Operation for them. .Pending: client_resume moves the body on; retry on
+// Ends the request body, with trailers. HTTP/1.1 and HTTP/2 send trailers
+// only after a body of unknown length (content_length -1); after one of a
+// known length they return .Unsupported_Operation for them. .Pending: client_resume moves the body on; retry on
 // a later resume.
 client_exchange_finish :: proc(x: ^Client_Exchange, trailers: []HTTP_Header = nil) -> Error {
 	if error := client_exchange_check(x); error != nil {
@@ -701,6 +825,9 @@ client_exchange_finish :: proc(x: ^Client_Exchange, trailers: []HTTP_Header = ni
 		error = h2_exchange_finish(&x._h2, trailers)
 	case .H3:
 		error = h3_exchange_finish(&x._h3, trailers)
+	}
+	if error != nil && error != .Pending && client_retry(x._client, x) {
+		return .Pending
 	}
 	if error == nil {
 		x._finished = true
@@ -735,12 +862,18 @@ client_exchange_head :: proc(x: ^Client_Exchange) -> (Client_Response, Error) {
 		}
 		head, error := h1_exchange_head(&x._h1)
 		if error != nil {
+			if error != .Pending && client_retry(x._client, x) {
+				return {}, .Pending
+			}
 			return {}, error
 		}
 		return {.HTTP1, head.status, head.headers, head.content_length, head.coding}, {}
 	case .H2:
 		head, error := h2_exchange_head(&x._h2)
 		if error != nil {
+			if error != .Pending && client_retry(x._client, x) {
+				return {}, .Pending
+			}
 			return {}, error
 		}
 		return {.H2, head.status, head.headers, head.content_length, head.coding}, {}
@@ -770,13 +903,21 @@ client_exchange_read :: proc(x: ^Client_Exchange, buffer: []u8) -> (int, Error) 
 		return 0, x._error if x._error != nil else internal_fault()
 	case .Queued:
 		return 0, .Pending
-	case .HTTP1:
+	case .HTTP1, .H2:
 		if x._error != nil {
 			return 0, x._error
 		}
-		return h1_exchange_read(&x._h1, buffer)
-	case .H2:
-		return h2_exchange_read(&x._h2, buffer)
+		n: int
+		error: Error
+		if x._state == .HTTP1 {
+			n, error = h1_exchange_read(&x._h1, buffer)
+		} else {
+			n, error = h2_exchange_read(&x._h2, buffer)
+		}
+		if error != nil && error != .Pending && error != .EOF && client_retry(x._client, x) {
+			return 0, .Pending
+		}
+		return n, error
 	case .H3:
 		return h3_exchange_read(&x._h3, buffer)
 	}
@@ -837,7 +978,9 @@ client_exchange_cancel :: proc(x: ^Client_Exchange) {
 // Releases the exchange: an HTTP/1.1 connection goes back to the client when
 // its exchange left it reusable and is closed otherwise, gracefully when the
 // response was read to its end and aborted at once when it was not (a
-// cancel, a timeout, a failure); an HTTP/2 stream still open is reset; an
+// cancel, a timeout, a failure). A body the caller left unread is first
+// drained from what already arrived, up to http1.max_drain_bytes, and the
+// connection kept when that ends it; an HTTP/2 stream still open is reset; an
 // HTTP/3 lane is given back. x is zero after it. Call it on the client's task
 // or on no task (on_done); a call from another task panics (docs/errors.md,
 // section 4).
@@ -851,6 +994,11 @@ client_exchange_destroy :: proc(x: ^Client_Exchange) {
 	}
 	#partial switch x._state {
 	case .HTTP1:
+		// A body the caller left unread is drained, when what arrived of it
+		// ends it within max_drain_bytes, so the connection is kept.
+		if x._error == nil && !x._cancelled && !h1_exchange_response_complete(&x._h1) {
+			_ = h1_exchange_drain(&x._h1)
+		}
 		reusable := h1_exchange_reusable(&x._h1) && x._error == nil
 		// Decided before the destroy clears the exchange: a response read to
 		// its end closes gracefully; one given up on (a cancel, a timeout, a
@@ -860,7 +1008,7 @@ client_exchange_destroy :: proc(x: ^Client_Exchange) {
 		h1_exchange_destroy(&x._h1)
 		if conn := x._conn; conn != nil && c != nil {
 			conn.exchange = nil
-			if reusable && !c._closing && !c._cancelled {
+			if reusable && !c._closing && !c._cancelled && !client_aged(c, conn) {
 				conn.state = .Idle
 			} else {
 				client_connection_close(c, conn, linger)
@@ -883,6 +1031,7 @@ client_exchange_destroy :: proc(x: ^Client_Exchange) {
 		client_unregister(c, x)
 		c._changed = true
 	}
+	client_request_unmap(x)
 	x^ = {}
 }
 
@@ -976,6 +1125,9 @@ client_exchange_peer_code :: proc(x: ^Client_Exchange) -> u64 {
 
 // True when the server did not process the request (HTTP/2's GOAWAY below its
 // id or REFUSED_STREAM, HTTP/3's H3_REQUEST_REJECTED): it may be sent again.
+// Over HTTP/2 and HTTP/3 the client already sent it again once when its
+// caller had pushed no body octet (client_retry, client_h3_retry); this is
+// that second failure.
 client_exchange_not_processed :: proc(x: ^Client_Exchange) -> bool {
 	failure := client_exchange_detail(x, "client_exchange_not_processed")
 	#partial switch failure.protocol {
@@ -1068,6 +1220,11 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 	if result.max_connections == 0 {
 		result.max_connections = CLIENT_DEFAULT_CONNECTIONS
 	}
+	if result.max_queued == 0 {
+		result.max_queued = CLIENT_DEFAULT_MAX_QUEUED
+	}
+	idle, idle_valid := client_body_idle_resolve(result.body_idle_timeout)
+	result.body_idle_timeout = idle
 	if result.allocator.procedure == nil {
 		result.allocator = context.allocator
 	}
@@ -1078,8 +1235,11 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 		alpn = config.dial.tls.?.next_protos != nil
 	}
 	valid :=
+		idle_valid &&
 		config.dial.deadline == {} &&
 		config.http1.deadline == {} &&
+		config.http1.body_idle_timeout == 0 &&
+		config.http2.body_idle_timeout == 0 &&
 		!alpn &&
 		result.dial.host != "" &&
 		result.dial.port > 0 &&
@@ -1087,9 +1247,28 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 		result.dial_timeout > 0 &&
 		result.head_timeout > 0 &&
 		result.max_connections > 0 &&
+		result.max_queued > 0 &&
+		result.max_connection_duration >= 0 &&
 		(.H3 not_in result.protocols || result.h3_pool != nil)
 
 	return result, valid
+}
+
+// A body_idle_timeout with its default filled: zero is
+// CLIENT_DEFAULT_BODY_IDLE_TIMEOUT, CLIENT_BODY_IDLE_OFF stays (off), and any
+// other negative value is invalid.
+@(private)
+client_body_idle_resolve :: proc(timeout: time.Duration) -> (time.Duration, bool) {
+	switch {
+	case timeout == 0:
+		return CLIENT_DEFAULT_BODY_IDLE_TIMEOUT, true
+	case timeout == CLIENT_BODY_IDLE_OFF:
+		return timeout, true
+	case timeout < 0:
+		return timeout, false
+	}
+
+	return timeout, true
 }
 
 // The first client_ call of a resume drives the Streams of the HTTP/1.1
@@ -1152,6 +1331,89 @@ client_prior_knowledge :: proc(c: ^Client) -> bool {
 	return !c._secure && c._config.protocols & {.HTTP1, .H2} == {.H2}
 }
 
+// Takes the connection-specific fields a request may carry for HTTP/1.1 out
+// of it, so it runs on every protocol: a Connection field whose members are
+// all close or keep-alive, and Transfer-Encoding: chunked. HTTP/2 and
+// HTTP/3 forbid them (RFC 9113 section 8.2.2, RFC 9114 section 4.2) and the
+// HTTP/1.1 exchange writes its own (the body's framing is content_length's).
+// A close member is kept as the intent: the HTTP/1.1 exchange then sends
+// Connection: close and its connection is not reused. Other fields stay,
+// and a protocol refuses them as before. Go's transport does the same
+// (checkConnHeaders). Without such a field the request is used as given.
+@(private)
+client_request_map :: proc(c: ^Client, x: ^Client_Exchange, request: ^HTTP_Request) -> Error {
+	dropped := 0
+	for header in request.headers {
+		drop, close := client_connection_field(header)
+		if drop {
+			dropped += 1
+			x._close = x._close || close
+		}
+	}
+	if dropped == 0 {
+		return {}
+	}
+	headers, error := make([]HTTP_Header, len(request.headers) - dropped, c._config.allocator)
+	if error != nil {
+		return error
+	}
+	at := 0
+	for header in request.headers {
+		if drop, _ := client_connection_field(header); !drop {
+			headers[at] = header
+			at += 1
+		}
+	}
+	x._mapped = request^
+	x._mapped.headers = headers
+	x._mapped_headers, x._mapped_from = headers, c._config.allocator
+	x._request = &x._mapped
+
+	return {}
+}
+
+// Whether client_request_map drops header, and whether it asks to close.
+@(private)
+client_connection_field :: proc(header: HTTP_Header) -> (drop, close: bool) {
+	switch {
+	case http_api.ascii_equal_fold(header.name, "Transfer-Encoding"):
+		return http_api.ascii_equal_fold(http_api.trim_ows(header.value), "chunked"), false
+	case http_api.ascii_equal_fold(header.name, "Connection"):
+		rest := header.value
+		members := 0
+		for len(rest) > 0 {
+			member := rest
+			if comma := strings.index_byte(rest, ','); comma >= 0 {
+				member, rest = rest[:comma], rest[comma + 1:]
+			} else {
+				rest = ""
+			}
+			member = http_api.trim_ows(member)
+			switch {
+			case member == "":
+			case http_api.ascii_equal_fold(member, "close"):
+				close = true
+				members += 1
+			case http_api.ascii_equal_fold(member, "keep-alive"):
+				members += 1
+			case:
+				return false, false
+			}
+		}
+		return members > 0, close
+	}
+
+	return false, false
+}
+
+@(private)
+client_request_unmap :: proc(x: ^Client_Exchange) {
+	if x._mapped_headers != nil {
+		delete(x._mapped_headers, x._mapped_from)
+	}
+	x._mapped_headers, x._mapped = nil, {}
+}
+
 @(private)
 client_unregister :: proc(c: ^Client, x: ^Client_Exchange) {
 	for item, i in c._exchanges {
@@ -1178,6 +1440,9 @@ client_exchange_fail :: proc(x: ^Client_Exchange, error: Error) {
 // which client_exchange_failure returns.
 @(private)
 client_begin_failed :: proc(x: ^Client_Exchange, error: Error, failure: Client_Failure_Detail) -> Error {
+	if x._self == x {
+		client_request_unmap(x)
+	}
 	x^ = {
 		_error   = error,
 		_failure = failure,
@@ -1195,6 +1460,96 @@ client_tcp_deadline :: proc(c: ^Client, deadline: Deadline) -> Deadline {
 	}
 
 	return deadline_after(c._runtime, c._config.head_timeout)
+}
+
+// ---- Retry ----
+
+// The methods RFC 9110 section 9.2.2 calls idempotent (of those
+// HTTP_Method has): sending one twice has the effect of sending it once.
+@(private)
+client_method_idempotent :: proc(method: http.Method) -> bool {
+	#partial switch method {
+	case .GET, .HEAD, .OPTIONS, .PUT, .DELETE:
+		return true
+	}
+
+	return false
+}
+
+// Whether a failed request may be sent once more on another connection,
+// because the server cannot have processed it, as Go's Transport decides
+// (shouldRetryRequest): the caller pushed no body octet yet (a body is
+// pushed, not rewound, so only one the caller has not begun can be pushed
+// again), it was not cancelled, not retried before, and the client still
+// takes requests; and
+//
+// - HTTP/1.1: an idempotent method on a connection that served a request
+//   before, failed by a write error, or by the end or a reset of the
+//   connection before any response octet arrived: the server closed the
+//   idle connection as the request went out (RFC 9112 section 9.3.1). A
+//   new connection's failure is never retried, nor a timeout;
+// - HTTP/2: any method the server refused (REFUSED_STREAM) or left past its
+//   GOAWAY's last stream ID: not processed (RFC 9113 section 8.7).
+@(private)
+client_retry_allowed :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
+	if c == nil ||
+	   x._retried ||
+	   x._cancelled ||
+	   x._error != nil ||
+	   x._written > 0 ||
+	   x._trailers ||
+	   c._closing ||
+	   c._cancelled {
+		return false
+	}
+	#partial switch x._state {
+	case .HTTP1:
+		h1 := &x._h1
+		return(
+			h1_exchange_valid(h1) &&
+			h1._error != nil &&
+			x._reused &&
+			!h1._response_started &&
+			!h1._early &&
+			h1._body_sent == 0 &&
+			(h1._failure == .IO_Failed || h1._failure == .Unexpected_EOF) &&
+			client_method_idempotent(x._request.method) \
+		)
+	case .H2:
+		h2 := &x._h2
+		return h2._self == h2 && h2._error != nil && h2._failure.not_processed
+	}
+
+	return false
+}
+
+// Sends a failed request once more when client_retry_allowed says it may:
+// its exchange is released (an HTTP/1.1 connection aborted), and the request
+// waits for a connection again, with its deadline, to be finished again if
+// its caller finished it. True when it did.
+@(private)
+client_retry :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
+	if !client_retry_allowed(c, x) {
+		return false
+	}
+	#partial switch x._state {
+	case .HTTP1:
+		h1_exchange_destroy(&x._h1)
+		if conn := x._conn; conn != nil {
+			conn.exchange = nil
+			client_connection_close(c, conn, false)
+		}
+	case .H2:
+		h2_exchange_destroy(&x._h2)
+	}
+	x._conn = nil
+	x._retried = true
+	x._reused = false
+	x._replay = x._finished
+	x._state = .Queued
+	c._changed = true
+
+	return true
 }
 
 // ---- HTTP/3 ----
@@ -1231,13 +1586,16 @@ client_h3_begin :: proc(c: ^Client, x: ^Client_Exchange) -> Error {
 	); error != nil {
 		return error
 	}
+	x._h3._idle_timeout = c._config.body_idle_timeout
 	x._state = .H3
 	x._seen = client_h3_seen(x)
 
 	return {}
 }
 
-// surf's rule for sending a request again over TCP after HTTP/3 failed.
+// surf's rule for sending a request again over TCP after HTTP/3 failed. A
+// request without a caller's deadline gets head_timeout afresh for TCP
+// (client_h3_fallback), so its first one having passed does not refuse it.
 @(private)
 client_fallback_allowed :: proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) -> bool {
 	method := x._request.method
@@ -1253,8 +1611,48 @@ client_fallback_allowed :: proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) 
 		!c._cancelled &&
 		!c._closing &&
 		client_tcp(c) &&
-		!deadline_expired(c._runtime, x._tcp_deadline) \
+		(x._head_bound || !deadline_expired(c._runtime, x._tcp_deadline)) \
 	)
+}
+
+// After a resume of an HTTP/3 exchange: a request the server did not
+// process (H3_REQUEST_REJECTED, or above its GOAWAY's id) is sent once more,
+// as HTTP/2's are (client_retry_allowed), when its caller pushed no body
+// octet: RFC 9114 section 4.1.1 lets such a request be treated "as though
+// [it] had never been sent at all", and section 5.2 says the same of one
+// above a GOAWAY. It goes to the pool again, which opens a new lane when the
+// old one is going away, or to TCP when HTTP/3 cannot begin. True when it
+// was sent again (or failed trying).
+@(private)
+client_h3_retry :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
+	h3 := &x._h3
+	if h3._error == nil ||
+	   h3._failure.client != .Request_Rejected ||
+	   x._retried ||
+	   x._cancelled ||
+	   x._error != nil ||
+	   x._written > 0 ||
+	   x._trailers ||
+	   c._closing ||
+	   c._cancelled {
+		return false
+	}
+	failure := h3_exchange_detail(h3, "client_exchange_begin")
+	h3_exchange_destroy(h3)
+	x._retried = true
+	x._replay = x._finished
+	if error := client_h3_begin(c, x); error != nil {
+		x._h3 = {}
+		x._failure.h3 = failure
+		if client_tcp(c) {
+			x._fell_back = true
+			x._state = .Queued
+		} else {
+			client_exchange_fail(x, error)
+		}
+	}
+
+	return true
 }
 
 // After a resume of an HTTP/3 exchange: when it failed and the rule allows,
@@ -1274,6 +1672,12 @@ client_h3_fallback :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 	x._fell_back = true
 	x._replay = x._finished
 	x._state = .Queued
+	if x._head_bound {
+		// Without a caller's deadline, head_timeout bounds the TCP attempt from
+		// here: HTTP/3 may have spent its own 30 s (a UDP path that drops
+		// everything), which would leave the fallback no time at all.
+		x._tcp_deadline = client_tcp_deadline(c, {})
+	}
 
 	return true
 }
@@ -1298,7 +1702,7 @@ client_h3_seen :: proc(x: ^Client_Exchange) -> Client_H3_Seen {
 client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: Error) {
 	request := x._request
 	for conn in c._conns {
-		if conn.state != .H2 || !h2_client_can_open(&conn.h2) {
+		if conn.state != .H2 || client_aged(c, conn) || !h2_client_can_open(&conn.h2) {
 			continue
 		}
 		begun := h2_exchange_begin(&conn.h2, &x._h2, request, x._content_length, x._tcp_deadline)
@@ -1306,6 +1710,7 @@ client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: E
 		case nil:
 			x._h2._deadline_head = x._head_bound
 			x._state, x._conn = .H2, conn
+			x._reused = false
 			return true, {}
 		case .Pending, .Handle_Closed, .Capacity:
 			continue
@@ -1316,13 +1721,24 @@ client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: E
 		if conn.state != .Idle {
 			continue
 		}
+		if client_aged(c, conn) {
+			client_connection_close(c, conn, true)
+			continue
+		}
+		if x._retried && conn.served > 0 {
+			// A retry goes to a connection that has served nothing yet: the
+			// server may be closing every idle one.
+			continue
+		}
 		if client_stale(conn) {
 			stream_abort(&conn.stream)
 			conn.state = .Quiesce
 			continue
 		}
 		config := c._config.http1
+		config.close = config.close || x._close
 		config.deadline = x._tcp_deadline
+		config.body_idle_timeout = c._config.body_idle_timeout
 		length := x._content_length
 		if length == -1 && !http_api.request_body_allowed(request.method) {
 			length = 0
@@ -1332,6 +1748,8 @@ client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: E
 			return false, begun
 		}
 		x._h1._deadline_head = x._head_bound
+		x._reused = conn.served > 0
+		conn.served += 1
 		conn.state, conn.exchange = .Busy, x
 		x._state, x._conn = .HTTP1, conn
 		return true, {}
@@ -1397,11 +1815,20 @@ client_dial_more :: proc(c: ^Client) -> Error {
 		}
 	}
 	for waiting > dialing {
+		if alive >= c._config.max_connections && client_retry_waiting(c) && client_shed_served(c) {
+			// A retry takes no connection that served a request before:
+			// one of those, idle, gives its place to a new one.
+			alive -= 1
+		}
 		if c._closing ||
 		   c._cancelled ||
 		   !client_tcp(c) ||
 		   h2 ||
 		   alive >= c._config.max_connections {
+			break
+		}
+		if c._dial_retry != {} && !deadline_expired(c._runtime, c._dial_retry) {
+			// A dial failed a moment ago: client_resume wakes at _dial_retry.
 			break
 		}
 		if dialing > 0 && !c._known {
@@ -1471,8 +1898,13 @@ client_dial_step :: proc(
 	}
 	if error == nil {
 		c._known = true
+		c._dial_failures, c._dial_retry = 0, {}
+		if c._config.max_connection_duration > 0 {
+			conn.aged_at = deadline_after(c._runtime, c._config.max_connection_duration)
+		}
 		if conn.stream.protocol == ALPN_H2 || client_prior_knowledge(c) {
 			config := c._config.http2
+			config.body_idle_timeout = c._config.body_idle_timeout
 			if config.allocator.procedure == nil {
 				config.allocator = c._config.allocator
 			}
@@ -1493,25 +1925,144 @@ client_dial_step :: proc(
 	tls := stream_tls_failure(&conn.stream)
 	stream_abort(&conn.stream)
 	conn.state = .Quiesce
+	client_dial_failed(c, conn, error, tls)
+
+	return .Yield, true
+}
+
+// After a dial failed: the waiting requests fail with it unless another
+// connection may still take them (one dialing, an HTTP/1.1 connection, an
+// HTTP/2 connection that takes new streams; not one draining after a GOAWAY).
+// When they keep waiting, the next dial waits CLIENT_DIAL_RETRY, doubled for
+// each failure in a row, so an origin that refuses connections is not dialed
+// again in a loop while those connections live.
+@(private)
+client_dial_failed :: proc(c: ^Client, conn: ^Client_Connection, error: Error, tls: TLS_Error) {
+	c._dial_failures += 1
 	others := false
 	for other in c._conns {
-		if other != conn &&
-		   (other.state == .Dialing ||
-				   other.state == .Idle ||
-				   other.state == .Busy ||
-				   other.state == .H2) {
+		if other == conn {
+			continue
+		}
+		#partial switch other.state {
+		case .Dialing, .Idle, .Busy:
 			others = true
+		case .H2:
+			if h2_client_open_allowed(&other.h2) {
+				others = true
+			}
 		}
 	}
 	if !others {
 		client_fail_queued(c, error, tls)
-	} else if tls != nil {
+		c._dial_retry = {}
+		return
+	}
+	if tls != nil {
 		// Another connection may still take the queued requests; should they
 		// fail, this TLS failure says why the dial did.
 		c._dial_tls = tls
 	}
+	pause := CLIENT_DIAL_RETRY
+	for _ in 1 ..< min(c._dial_failures, 8) {
+		pause *= 2
+	}
+	c._dial_retry = deadline_after(c._runtime, min(pause, CLIENT_DIAL_RETRY_MAX))
+}
 
-	return .Yield, true
+// Whether max_connection_duration has ended the connection's life.
+@(private)
+client_aged :: proc(c: ^Client, conn: ^Client_Connection) -> bool {
+	return conn.aged_at != {} && deadline_expired(c._runtime, conn.aged_at)
+}
+
+// Acts on max_connection_duration: an aged idle HTTP/1.1 connection closes
+// (a busy one closes when its exchange is destroyed, client_exchange_destroy)
+// and an aged HTTP/2 connection shuts down: GOAWAY, no new stream, the close
+// once its streams ended. Arms the wake for the next connection to age.
+// True when a connection changed.
+@(private)
+client_retire_aged :: proc(c: ^Client) -> bool {
+	changed := false
+	for conn in c._conns {
+		if conn.aged_at == {} || conn.retired {
+			continue
+		}
+		if !client_aged(c, conn) {
+			if sleep_until_earlier(c._runtime, conn.aged_at) == nil {
+				// It passed meanwhile: the next resume retires it.
+				changed = true
+			}
+			continue
+		}
+		#partial switch conn.state {
+		case .Idle:
+			conn.retired = true
+			client_connection_close(c, conn, true)
+			changed = true
+		case .Busy:
+			conn.retired = true
+		case .H2:
+			conn.retired = true
+			_ = h2_client_shutdown(&conn.h2, {})
+			changed = true
+		}
+	}
+
+	return changed
+}
+
+// A retried request waits for a TCP connection.
+@(private)
+client_retry_waiting :: proc(c: ^Client) -> bool {
+	for x in c._exchanges {
+		if x._state == .Queued && x._retried {
+			return true
+		}
+	}
+
+	return false
+}
+
+// Closes one idle HTTP/1.1 connection that served a request before, so a
+// retry may dial in its place. False when there is none.
+@(private)
+client_shed_served :: proc(c: ^Client) -> bool {
+	for conn in c._conns {
+		if conn.state == .Idle && conn.served > 0 {
+			client_connection_close(c, conn, true)
+			return true
+		}
+	}
+
+	return false
+}
+
+// More requests wait for a TCP connection than max_queued allows: the one
+// just queued is refused. Requests a retry or an HTTP/3 fallback queued again
+// were admitted before and are not refused.
+@(private)
+client_queue_full :: proc(c: ^Client) -> bool {
+	queued := 0
+	for x in c._exchanges {
+		if x._state == .Queued {
+			queued += 1
+		}
+	}
+
+	return queued > c._config.max_queued
+}
+
+// Some request waits for a TCP connection.
+@(private)
+client_waiting :: proc(c: ^Client) -> bool {
+	for x in c._exchanges {
+		if x._state == .Queued {
+			return true
+		}
+	}
+
+	return false
 }
 
 @(private)

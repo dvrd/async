@@ -2,6 +2,7 @@ package http3
 
 import "core:crypto/aes"
 import "core:testing"
+import "core:time"
 import "shared:async/quic"
 
 @(test)
@@ -1211,6 +1212,57 @@ h3_retry_malformed_packets_are_discarded_before_state_changes :: proc(t: ^testin
 	}
 }
 
+// A correctly tagged Retry is still discarded, with no state change, after
+// the client processed a server Initial, and when its token is empty (RFC
+// 9000 section 17.2.5.2: at most one Retry, none after progress, and never a
+// zero-length Retry Token).
+@(test)
+h3_retry_after_progress_or_without_a_token_is_discarded :: proc(t: ^testing.T) {
+	// A Retry to the client's source connection ID, tagged for odcid.
+	retry :: proc(dst: []u8, scid, odcid, token: string) -> []u8 {
+		at := 0
+		header := [5]u8{0xf0, 0, 0, 0, 1}
+		at += copy(dst[at:], header[:])
+		dst[at] = u8(len(scid))
+		at += 1
+		at += copy(dst[at:], scid)
+		source := "retry-source"
+		dst[at] = u8(len(source))
+		at += 1
+		at += copy(dst[at:], source)
+		at += copy(dst[at:], token)
+		tag: [16]u8
+		assert(quic.retry_integrity_tag(tag[:], transmute([]u8)odcid, dst[:at]) == .None)
+		at += copy(dst[at:], tag[:])
+		return dst[:at]
+	}
+	for progress in ([2]bool{true, false}) {
+		c := new(Client)
+		defer free(c)
+		c.scid_len = copy(c.scid[:], "clientid")
+		c.odcid_len = copy(c.odcid[:], "original")
+		token := "" if !progress else "a-token"
+		if progress {
+			c.hs.have_largest[0] = true
+		}
+		buf: [128]u8
+		packet := retry(buf[:], "clientid", "original", token)
+		testing.expect(t, client_ingest(c, packet))
+		testing.expectf(t, !c.dead && !c.retry.accepted && !c.have_dcid, "progress %v: the Retry was taken", progress)
+		testing.expect_value(t, c.err, Client_Error.None)
+		testing.expect_value(t, c.dcid_len, 0)
+	}
+	// The same Retry with a token and before any progress is taken.
+	c := new(Client)
+	defer free(c)
+	defer quic.handshake_fail(&c.hs)
+	c.scid_len = copy(c.scid[:], "clientid")
+	c.odcid_len = copy(c.odcid[:], "original")
+	buf: [128]u8
+	_ = client_ingest(c, retry(buf[:], "clientid", "original", "a-token"))
+	testing.expect(t, c.retry.accepted && string(c.dcid[:c.dcid_len]) == "retry-source")
+}
+
 // A frame over the client's own size cap on a tunnel stream is that tunnel's
 // failure. The connection and the other tunnels it carries live on.
 @(test)
@@ -1269,4 +1321,198 @@ h3_tunnel_write_without_room_for_content_waits :: proc(t: ^testing.T) {
 	c.output_n = CONNECT_BUFFER - 4
 	n, st := connect_write(&c, []u8{1, 2, 3})
 	testing.expectf(t, !(n == 0 && st == .None), "n %v status %v output grew by %v", n, st, c.output_n - (CONNECT_BUFFER - 4))
+}
+
+// A 2xx answer to CONNECT opens the tunnel even when it carries a
+// Content-Length: the client MUST ignore it (RFC 9110 section 9.3.6).
+@(test)
+h3_client_tunnel_ignores_content_length_in_a_2xx_connect_response :: proc(t: ^testing.T) {
+	for field in ([]Field{{"content-length", "0", false}, {"content-length", "12", false}}) {
+		c := new(Client)
+		defer free(c)
+		assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+		defer qpack_transport_destroy(&c.qpack)
+		tunnel := new(Client_Connect)
+		defer free(tunnel)
+		tunnel.owner = c
+		c.tunnels[0] = tunnel
+		s := &c.streams[0]
+		s.used = true
+		s.message.class = .Request
+		block: [256]u8
+		fields := []Field{{":status", "200", false}, field}
+		bn, be, _ := headers_encode(&c.enc, 0, block[:], fields, .Response)
+		assert(be == nil)
+		n, fe := frame_encode(s.buf[:], FRAME_HEADERS, block[:bn])
+		assert(fe == nil)
+		s.n = n
+		handled, ok := extended_client_receive(c, s)
+		testing.expectf(t, handled && ok && !c.dead, "%s: the connection ended", field.name)
+		testing.expectf(
+			t,
+			tunnel.ready && tunnel.status == 200 && tunnel.stream.accepted && !tunnel.stream.failed && !tunnel.stream.cancelled,
+			"%s: tunnel ready %v status %d accepted %v failed %v cancelled %v",
+			field.name,
+			tunnel.ready,
+			tunnel.status,
+			tunnel.stream.accepted,
+			tunnel.stream.failed,
+			tunnel.stream.cancelled,
+		)
+	}
+}
+
+// An exchange in flight holds its lane whether or not it was begun with a
+// holder: a second exchange for the origin never shares it (it would take
+// over the first's request and response), while a tunnel may.
+@(test)
+h3_pool_pick_never_shares_a_lane_with_an_exchange_in_flight :: proc(t: ^testing.T) {
+	pool := new(Pool)
+	defer free(pool)
+	busy := new(Client)
+	defer free(busy)
+	busy.authed = true
+	busy.request_queued = true
+	slot := &pool.slots[0]
+	slot.used = true
+	slot.port = 443
+	slot.origin_len = copy(slot.origin[:], "a.example")
+	slot.client = busy
+	index, reuse := pool_pick(pool, "a.example", 443)
+	testing.expectf(t, !(index == 0 && reuse), "a second exchange took the busy lane")
+	testing.expect(t, !busy.shutdown.local_draining, "the busy lane was drained")
+	index, reuse = pool_pick(pool, "a.example", 443, tunnel = true)
+	testing.expect(t, index == 0 && reuse, "a tunnel may share a lane with an exchange")
+	busy.request_queued = false
+	index, reuse = pool_pick(pool, "a.example", 443)
+	testing.expect(t, index == 0 && reuse, "the lane is reused once its exchange ended")
+}
+
+// A lane that fails takes its tunnels with it, each with the lane's error,
+// so that the dead lane holds none and can be retired.
+@(test)
+h3_client_fail_detaches_tunnels_with_the_lane_error :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	holder: int
+	slot := Pool_Slot {
+		client = c,
+		holder = &holder,
+		holds  = 1,
+	}
+	tunnel := new(Client_Connect)
+	defer free(tunnel)
+	tunnel^ = {
+		owner  = c,
+		ready  = true,
+		slot   = &slot,
+		holder = &holder,
+	}
+	tunnel.stream.transport = &c.transport
+	tunnel.stream.accepted = true
+	tunnel.stream.input_n = 4
+	c.tunnels[0] = tunnel
+	testing.expect(t, !client_fail(c, .Protocol, "tunnel frame"))
+	testing.expect(t, c.dead && c.err == .Protocol)
+	testing.expect(t, tunnel.owner == nil && tunnel.error == .Protocol && tunnel.stream.cancelled, "the tunnel kept its lane")
+	testing.expect(t, slot.holds == 0 && slot.holder == nil, "the tunnel's hold was kept")
+	testing.expect(t, client_retire_ready(c), "the dead lane cannot be retired")
+	buffer: [8]u8
+	_, status := connect_read(&tunnel.stream, buffer[:])
+	testing.expect_value(t, status, Connect_IO_Status.Cancelled)
+}
+
+// A clean close of the peer's in the flight that carried a tunnel's last
+// data and FIN leaves the tunnel that data, then its end, as a response is
+// left its body; an error close ends the tunnel at once.
+@(test)
+h3_client_peer_close_leaves_a_tunnel_its_received_data :: proc(t: ^testing.T) {
+	for clean in ([]bool{true, false}) {
+		for fin in ([]bool{true, false}) {
+			c := new(Client)
+			defer free(c)
+			c.transport.initialized = true
+			c.transport.peer_closed = true
+			c.transport.peer_close_application = true
+			c.transport.peer_close_error = u64(Error_Code.H3_No_Error) if clean else u64(Error_Code.H3_Internal_Error)
+			tunnel := new(Client_Connect)
+			defer free(tunnel)
+			tunnel.owner = c
+			tunnel.ready = true
+			tunnel.status = 200
+			tunnel.stream.transport = &c.transport
+			tunnel.stream.accepted = true
+			tunnel.stream.remote_fin = fin
+			tunnel.stream.input_n = copy(tunnel.stream.input[:], "\x88\x00")
+			c.tunnels[0] = tunnel
+			_ = client_peer_closed(c)
+			testing.expect(t, c.dead && tunnel.owner == nil && !client_has_tunnels(c))
+			buffer: [8]u8
+			n, status := connect_read(&tunnel.stream, buffer[:])
+
+			if !clean {
+				testing.expectf(t, status == .Cancelled && tunnel.error == .Network, "fin %v: read %v error %v", fin, status, tunnel.error)
+				continue
+			}
+
+			testing.expectf(t, n == 2 && status == .None, "fin %v: read %d %v", fin, n, status)
+			readable, writable, _, cancelled := connect_stream_status(&tunnel.stream)
+			testing.expectf(t, readable == 0 && writable == 0 && cancelled, "fin %v: status after the data: %d %d %v", fin, readable, writable, cancelled)
+			_, status = connect_read(&tunnel.stream, buffer[:])
+			testing.expect_value(t, status, Connect_IO_Status.End if fin else Connect_IO_Status.Cancelled)
+			_, status = connect_write(&tunnel.stream, buffer[:])
+			testing.expect_value(t, status, Connect_IO_Status.Cancelled)
+			testing.expect_value(t, tunnel.error, Client_Error.Peer_Closed)
+		}
+	}
+}
+
+// A lane that already failed sends nothing more when a protocol error is
+// found: client_fail_code tells the server only on a live, adopted lane.
+@(test)
+h3_client_fail_code_sends_nothing_on_a_dead_or_unadopted_lane :: proc(t: ^testing.T) {
+	for dead in ([]bool{true, false}) {
+		c := new(Client)
+		defer free(c)
+		c.dead = dead
+		c.err = .Network if dead else .None
+		testing.expect(t, !client_fail_code(c, .Protocol, "settings", .H3_Settings_Error))
+		testing.expect(t, c.dead && !c.transport.close_sent && c.pending_output.n == 0)
+		testing.expect_value(t, c.err, Client_Error.Network if dead else Client_Error.Protocol)
+	}
+	testing.expect_value(t, error_code_or(Error_Code.H3_Id_Error, .Connection, .H3_Frame_Error), Error_Code.H3_Id_Error)
+	testing.expect_value(t, error_code_or(HTTP3_Error.Limit_Exceeded, .Connection, .H3_Frame_Error), Error_Code.H3_Excessive_Load)
+	testing.expect_value(t, error_code_or(HTTP3_Error.Invalid_Input, .None, .H3_Frame_Error), Error_Code.H3_Frame_Error)
+}
+
+// A server that grants no bidirectional stream (initial_max_streams_bidi 0,
+// or credit not yet raised) leaves the client nothing to open (RFC 9000
+// section 4.6): the request is refused at once with .Capacity, without
+// waiting for its deadline, its stream ID is not taken and nothing is queued.
+@(test)
+h3_client_without_stream_credit_refuses_the_request_at_once :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+	defer qpack_transport_destroy(&c.qpack)
+	c.authed = true
+	c.adopted = true
+	c.transport.initialized = true
+	c.transport.role = .Client
+	c.transport.directional_limits = true
+	c.transport.peer_bidi_streams = 0
+	testing.expect_value(t, quic.stream_admission(&c.transport, 0), quic.Connection_Error.Flow_Control)
+	request := Client_Request {
+		method    = "GET",
+		target    = "/",
+		authority = "example.org",
+	}
+	began := client_request_open(c, request, time.time_add(time.now(), time.Hour))
+	reason := string(c.reason_buf[:c.reason_len])
+	testing.expectf(t, !began && c.err == .Capacity && reason == "stream admission", "%v %v %q", began, c.err, reason)
+	testing.expect(t, c.next_bidi == 0 && !c.request_queued && !c.dead)
+
+	for stream in c.streams {
+		testing.expect(t, !stream.used, "a stream slot was taken")
+	}
 }

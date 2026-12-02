@@ -64,7 +64,8 @@ e2e_after_abandon :: proc(t: ^testing.T, f: ^E2E, pool: ^Pool, result: ^Client_R
 		}
 
 		ok &= testing.expectf(t, bad < 0, "after %s: body differs at %d", what, bad)
-		ok &= testing.expectf(t, result.header_count == 4, "after %s: %d headers, want 4", what, result.header_count)
+		// Four of the handler's and the date every final response carries.
+		ok &= testing.expectf(t, result.header_count == 5, "after %s: %d headers, want 5", what, result.header_count)
 		ok &= testing.expectf(t, result.trailer_count == 0, "after %s: %d stale trailers", what, result.trailer_count)
 		ok &= testing.expectf(t, result.altsvc_len == 0, "after %s: stale alt-svc %q", what, string(result.altsvc[:result.altsvc_len]))
 		ok &= testing.expectf(t, int(result.received_bytes) == 300, "after %s: received_bytes %d", what, result.received_bytes)

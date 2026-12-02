@@ -126,6 +126,42 @@ accept_tls_handshake_times_out :: proc(t: ^testing.T) {
 	testing.expect(t, async.certificate_destroy(store) == nil)
 }
 
+// handshake_timeout bounds the handshake only: once it completed, the
+// connection idles past it and still echoes over TLS.
+@(test)
+accept_tls_handshake_timeout_ends_with_the_handshake :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
+	assert(store_error == nil)
+	r: async.Runtime
+	new_runtime(&r)
+	client, accepted := loopback_pair()
+
+	server := new(Peer, allocator)
+	defer free(server, allocator)
+	server.role = .Accept_TLS
+	server.accept = {
+		certificates      = {store},
+		next_protos       = ALPN_OFFER,
+		handshake_timeout = 100 * time.Millisecond,
+	}
+	peer_accept(server, &r, accepted)
+
+	payload: [ECHO_BYTES]u8
+	test_payload(payload[:])
+	protocol: [16]u8
+	_, echoed := blocking_tls_client(t, client, payload[:], protocol[:], 300 * time.Millisecond)
+
+	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
+	testing.expect_value(t, echoed, ECHO_BYTES)
+	testing.expect_value(t, server.echoed, ECHO_BYTES)
+	testing.expect_value(t, server.handshakes, 1)
+	peer_expect_no_error(t, "server", server)
+	end_runtime(t, &r)
+	testing.expect(t, async.certificate_destroy(store) == nil)
+}
+
 // The client connects and says nothing, so the handshake waits. Cancelling the
 // task aborts it: on_cancel keeps driving and retires only once the Stream is
 // quiescent, and the socket is closed by then.

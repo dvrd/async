@@ -1,5 +1,6 @@
 package tls
 
+import "core:bytes"
 import "core:crypto/x509"
 import "core:mem"
 import "core:net"
@@ -228,4 +229,182 @@ alpn_transport_tcp_and_quic_offers_do_not_share_a_stack :: proc(t: ^testing.T) {
 	testing.expect_value(t, engine_async_client(async_conn, underlying, executor, h3_config), .Invalid_ALPN)
 	testing.expect_value(t, probe.writes, 0)
 	testing.expect(t, !async_conn.initialized)
+}
+
+// Without TLS 1.2 the Compatible hello offers TLS 1.3 alone: one suite, one
+// version, and none of the TLS 1.2 extensions.
+@(test)
+compatible_hello_without_tls12_offers_tls13_alone :: proc(t: ^testing.T) {
+	hello := Client_Hello {
+		server_name    = "fixture.example",
+		alpn_protocols = {"http/1.1"},
+	}
+	for tls12 in ([]bool{true, false}) {
+		storage: [1024]u8
+		size, error := compatible_client_hello_encode(storage[:], hello, tls12)
+		testing.expect_value(t, error, nil)
+		wire := storage[:size]
+		testing.expect_value(t, 4 + handshake_body_size(wire), size)
+		layout, valid := client_hello_layout_decode(wire)
+		testing.expect(t, valid)
+		testing.expect(t, client_hello_layout_has_cipher(wire, layout, u16(Cipher_Suite.TLS_AES_128_GCM_SHA256)))
+		testing.expect_value(t, client_hello_layout_has_cipher(wire, layout, 0xc02f), tls12)
+		testing.expect_value(t, client_hello_layout_has_cipher(wire, layout, 0xc02b), tls12)
+		versions := resumption_extension_offset(wire, u16(Extension_Type.Supported_Versions))
+		testing.expect(t, versions > 0)
+		testing.expect_value(t, int(hello_u16(wire, versions + 2)), 5 if tls12 else 3)
+		testing.expect_value(t, hello_u16(wire, versions + 5), VERSION_TLS_1_3)
+		for kind in ([]u16{u16(Extension_Type.Ec_Point_Formats), u16(EXTENSION_EXTENDED_MASTER_SECRET), u16(Extension_Type.Renegotiaton_Info)}) {
+			testing.expect_value(t, resumption_extension_offset(wire, kind) > 0, tls12)
+		}
+		testing.expect(t, resumption_extension_offset(wire, u16(Extension_Type.Key_Share)) > 0)
+		testing.expect(t, resumption_extension_offset(wire, u16(Extension_Type.Application_Layer_Protocol_Negotiation)) > 0)
+	}
+}
+
+// A TLS 1.3 ServerHello with an empty session id: suite, an X25519 share
+// unless share is false, and a pre_shared_key selecting psk_index when it is
+// not negative.
+sh_test_server_hello :: proc(dst: []u8, suite: u16 = 0x1301, share := true, psk_index := -1) -> []u8 {
+	at := 4
+	hello_put_u16(dst, &at, 0x0303)
+	for i in 0 ..< 32 {dst[at + i] = u8(i + 1)}; at += 32
+	dst[at] = 0; at += 1
+	hello_put_u16(dst, &at, suite)
+	dst[at] = 0; at += 1
+	extensions_at := at
+	at += 2
+	hello_put_u16(dst, &at, 43)
+	hello_put_u16(dst, &at, 2)
+	hello_put_u16(dst, &at, 0x0304)
+	if share {
+		hello_put_u16(dst, &at, 51)
+		hello_put_u16(dst, &at, 36)
+		hello_put_u16(dst, &at, u16(Named_Group.X25519))
+		hello_put_u16(dst, &at, 32)
+		for i in 0 ..< 32 {dst[at + i] = 9}; at += 32
+	}
+	if psk_index >= 0 {
+		hello_put_u16(dst, &at, 41)
+		hello_put_u16(dst, &at, 2)
+		hello_put_u16(dst, &at, u16(psk_index))
+	}
+	retry_put_u16(dst, extensions_at, u16(at - extensions_at - 2))
+	dst[0] = 2
+	retry_put_u24(dst, 1, at - 4)
+	return dst[:at]
+}
+
+// RFC 8446 §4.2.11: the server selects one of the identities the client
+// offered, and the client offers one; a PSK in psk_dhe_ke mode still carries
+// the server's key_share (§4.2.9).
+@(test)
+server_hello_pre_shared_key_selection_checks :: proc(t: ^testing.T) {
+	storage: [128]u8
+	hello, err := engine_server_hello_decode(sh_test_server_hello(storage[:], psk_index = 0), true)
+	testing.expect_value(t, err, nil)
+	testing.expect(t, hello.psk_selected)
+	_, err = engine_server_hello_decode(sh_test_server_hello(storage[:], psk_index = 1), true)
+	testing.expect_value(t, err, Error(.Unsolicited_Extension))
+	_, err = engine_server_hello_decode(sh_test_server_hello(storage[:], psk_index = 0), false)
+	testing.expect_value(t, err, Error(.Unsolicited_Extension))
+	_, err = engine_server_hello_decode(sh_test_server_hello(storage[:], share = false, psk_index = 0), true)
+	testing.expect_value(t, err, Error(.Missing_Key_Share))
+}
+
+// The server_name a ClientHello carries, or "" without the extension.
+sni_test_name :: proc(wire: []u8) -> string {
+	at := resumption_extension_offset(wire, u16(Extension_Type.Server_Name))
+	if at < 0 do return ""
+	// extension type, size, list size, name type, name size, name.
+	assert(wire[at + 6] == 0)
+	return string(wire[at + 9:][:hello_u16(wire, at + 7)])
+}
+
+// RFC 6066 section 3: HostName is a fully qualified name without the
+// trailing dot. A server name written with one is sent without it, by the
+// Compatible and the Upstream offers alike.
+@(test)
+client_hello_sends_a_trailing_dot_name_without_the_dot :: proc(t: ^testing.T) {
+	storage: [1024]u8
+	size, error := engine_client_hello_encode(storage[:], {server_name = "example.com."})
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, sni_test_name(storage[:size]), "example.com")
+	for offer in ([]Client_Offer{.Compatible, .Upstream}) {
+		conn := new(Conn)
+		defer free(conn)
+		defer handshake_keys_clear(conn)
+		conn.phase = .Handshake_Pending
+		conn.config = {server_name = "example.com.", offer = offer}
+		testing.expect_value(t, engine_client_hello_prepare(conn), nil)
+		testing.expectf(t, sni_test_name(conn.client_hello[:conn.client_hello_size]) == "example.com", "%v: SNI %q", offer, sni_test_name(conn.client_hello[:conn.client_hello_size]))
+	}
+}
+
+// A host named with '_' (RFC 2181 section 11 lets a DNS label hold any byte)
+// can be dialed: the name goes into SNI and is verified against the
+// certificate. A space, an empty label or a bracketed address cannot.
+@(test)
+client_server_name_accepts_an_underscore :: proc(t: ^testing.T) {
+	for name in ([]string{"my_host.internal", "_srv.example", "a_b", "localhost", "127.0.0.1", "::1"}) {
+		testing.expectf(t, server_name_valid(name), "%q", name)
+	}
+	for name in ([]string{"", "a b", "a..b", "-a.b", "[::1]", "a:b"}) {
+		testing.expectf(t, !server_name_valid(name), "%q", name)
+	}
+}
+
+// The Compatible hello of every dial offers what Go's client offers for
+// the server's certificate and key exchange (RFC 8446 sections 4.2.3 and
+// 4.2.7): ECDSA P-256 and P-384, RSA-PSS-RSAE and PKCS#1 v1.5 with SHA-256,
+// SHA-384 and SHA-512, Ed25519, and the groups X25519, P-256 and P-384, still
+// with one X25519 share. A server with a P-384 or PSS-SHA384 key, or one that
+// takes only P-384, could not answer the narrower lists. The legacy session
+// id is the one given (middlebox compatibility mode, appendix D.4).
+@(test)
+compatible_hello_offers_the_wider_lists :: proc(t: ^testing.T) {
+	hello := Client_Hello {
+		server_name = "fixture.example",
+	}
+	session_id: [32]u8
+	for &b, i in session_id {b = u8(0xa0 + i)}
+	for tls12 in ([]bool{true, false}) {
+		storage: [1024]u8
+		size, error := compatible_client_hello_encode(storage[:], hello, tls12, session_id[:])
+		testing.expect_value(t, error, nil)
+		wire := storage[:size]
+		testing.expect_value(t, 4 + handshake_body_size(wire), size)
+		layout, valid := client_hello_layout_decode(wire)
+		testing.expect(t, valid)
+		testing.expect_value(t, layout.session_size, 32)
+		testing.expect(t, bytes.equal(wire[39:71], session_id[:]))
+
+		list :: proc(wire: []u8, kind: u16) -> []u8 {
+			at := resumption_extension_offset(wire, kind)
+			if at < 0 {return nil}
+			return wire[at + 6:][:int(hello_u16(wire, at + 4))]
+		}
+		for kind in ([]u16{u16(Extension_Type.Signature_Algorithms), u16(Extension_Type.Signature_Algorithms_Cert)}) {
+			schemes := list(wire, kind)
+			testing.expect_value(t, len(schemes), 2 * len(COMPATIBLE_HELLO_SIGNATURE_SCHEMES))
+			for scheme in ([]Signature_Scheme{.Ecdsa_Secp384r1_Sha384, .Rsa_Pss_Rsae_Sha384, .Rsa_Pss_Rsae_Sha512, .Rsa_Pkcs1_Sha384, .Rsa_Pkcs1_Sha512, .Ecdsa_Secp256r1_Sha256, .Rsa_Pss_Rsae_Sha256, .Rsa_Pkcs1_Sha256, .Ed25519}) {
+				found := false
+				for i := 0; i + 1 < len(schemes); i += 2 {
+					found ||= Signature_Scheme(hello_u16(schemes, i)) == scheme
+				}
+				testing.expectf(t, found, "%v in extension %d", scheme, kind)
+			}
+		}
+		groups := list(wire, u16(Extension_Type.Supported_Groups))
+		testing.expect(t, bytes.equal(groups, []u8{0, 29, 0, 23, 0, 24}))
+		shares := list(wire, u16(Extension_Type.Key_Share))
+		testing.expect_value(t, len(shares), 4 + 32)
+		testing.expect_value(t, hello_u16(shares, 0), u16(Named_Group.X25519))
+	}
+	// The QUIC profile verifies the same schemes.
+	storage: [1024]u8
+	size, error := engine_client_hello_encode(storage[:], hello)
+	testing.expect_value(t, error, nil)
+	at := resumption_extension_offset(storage[:size], u16(Extension_Type.Signature_Algorithms))
+	testing.expect_value(t, int(hello_u16(storage[:], at + 4)), 2 * len(COMPATIBLE_SIGNATURE_SCHEMES))
 }

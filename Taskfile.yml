@@ -8,6 +8,12 @@ vars:
   COMPILER: '{{.ODIN | default "odin"}}'
   BUILD: .build
   TOOLS: .build/tools
+  # h2spec v2.6.0 (commit 70ac229). Its module path has no /v2 suffix, so Go
+  # names the tag by this pseudo-version.
+  H2SPEC_VERSION: v1.5.1-0.20200804131034-70ac22940108
+  H2SPEC: '{{.BUILD}}/h2spec-{{.H2SPEC_VERSION}}/h2spec'
+  # h2spec's client mode, from the same pinned module.
+  H2SPECD: '{{.BUILD}}/h2spec-{{.H2SPEC_VERSION}}/h2specd'
 
 tasks:
   check:
@@ -51,7 +57,16 @@ tasks:
   odin:pin:
     desc: Record the Odin fork commit the suites are tested with
     cmds:
-      - git -C "$({{.COMPILER}} root)" rev-parse HEAD > ODIN_COMMIT
+      # Each step stops on failure, and ODIN_COMMIT is written only once the
+      # commit is known: an empty root would make git read this repository.
+      - |
+        root="$({{.COMPILER}} root)" || exit 1
+        if [ -z "$root" ] || [ ! -d "$root" ]; then
+          echo "odin:pin: {{.COMPILER}} root printed no directory: '$root'" >&2
+          exit 1
+        fi
+        commit="$(git -C "$root" rev-parse HEAD)" || exit 1
+        printf '%s\n' "$commit" > ODIN_COMMIT
 
   test:odin:
     desc: Stage the checkout and run its suites [--package NAME] [--unit] [--integration] [--e2e] [--shared DIR] [-- Odin flags]
@@ -148,6 +163,48 @@ tasks:
     deps: [tools:build]
     cmds:
       - '{{.TOOLS}} interop-quic-zero-rtt --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  interop:h2spec:
+    desc: Run h2spec against the HTTP/2 server facade (--report PATH)
+    deps: [tools:build, tools:h2spec]
+    cmds:
+      - '{{.TOOLS}} interop-h2spec --odin {{.COMPILER}} --h2spec {{.H2SPEC}} {{.CLI_ARGS}}'
+
+  interop:h2specd:
+    desc: Run h2spec's client mode (h2specd) against the root Client over cleartext HTTP/2 (--report PATH --from-port N)
+    deps: [tools:build, tools:h2specd]
+    cmds:
+      - '{{.TOOLS}} interop-h2specd --odin {{.COMPILER}} --h2specd {{.H2SPECD}} {{.CLI_ARGS}}'
+
+  interop:autobahn:
+    desc: Run Autobahn|Testsuite against the websocket echo server, in Docker (--report PATH)
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} interop-autobahn --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  interop:autobahn-client:
+    desc: Run Autobahn|Testsuite's fuzzing server against the websocket client, in Docker (--report PATH)
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} interop-autobahn-client --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  tools:h2spec:
+    internal: true
+    run: once
+    deps: [build:directory]
+    status:
+      - test -x {{.H2SPEC}}
+    cmds:
+      - GOBIN="$PWD/{{dir .H2SPEC}}" GOTOOLCHAIN=local go install github.com/summerwind/h2spec/cmd/h2spec@{{.H2SPEC_VERSION}}
+
+  tools:h2specd:
+    internal: true
+    run: once
+    deps: [build:directory]
+    status:
+      - test -x {{.H2SPECD}}
+    cmds:
+      - GOBIN="$PWD/{{dir .H2SPECD}}" GOTOOLCHAIN=local go install github.com/summerwind/h2spec/cmd/h2specd@{{.H2SPEC_VERSION}}
 
   gate:tls:
     desc: Run the TLS gate (--report PATH --reference-server PATH --reference-client PATH)

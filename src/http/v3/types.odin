@@ -194,7 +194,7 @@ Setting :: struct {
 Peer_Settings :: struct {
 	enable_connect_protocol: bool,
 	max_field_section:       Maybe(u64),
-	qpack_max_table:         u32,
+	qpack_max_table:         u64,
 	qpack_blocked_streams:   u32,
 }
 

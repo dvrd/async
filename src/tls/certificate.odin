@@ -520,12 +520,21 @@ certificate_destroy :: proc(cert: ^Certificate) -> Error {
 		return {}
 	}
 	owner := cast(^Certificate_Owner)cert
+	// The check and the close are one step: a handshake that pins a
+	// generation between them would leave it alive in freed storage.
 	sync.mutex_lock(&owner.mutex)
-	busy := owner.lease_count > 0 || owner.destroying_count > 0
-	sync.mutex_unlock(&owner.mutex)
-	if busy {
+	if owner.lease_count > 0 || owner.destroying_count > 0 {
+		sync.mutex_unlock(&owner.mutex)
 		return .Busy
 	}
+	owner.closed = true
+	if owner.current >= 0 {
+		owner.generations[owner.current].state = .Retired
+		owner.retired_count += 1
+		owner.current = -1
+	}
+	sync.mutex_unlock(&owner.mutex)
+	// No lease exists and none can be taken: this only frees what is retired.
 	if error := certificate_close(cert); error != nil {
 		return error
 	}

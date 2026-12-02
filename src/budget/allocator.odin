@@ -45,6 +45,22 @@ Stats :: struct {
 	// refusal as Out_Of_Memory, so this is the reason a plain make lost.
 	last_rejection:                                 Scope_Error,
 }
+// The refusals that budget allocators made on one thread: how many so far and
+// why the latest was refused. Stats.rejected counts every thread that shares a
+// Binding, so a count read before and after an allocation can move for another
+// thread's refusal; this one moves only for the calling thread's.
+Thread_Rejections :: struct {
+	count: u64,
+	last:  Scope_Error,
+}
+@(private, thread_local)
+thread_refusals: Thread_Rejections
+// The calling thread's refusals, of every budget allocator. Read it before an
+// allocation and after: a larger count means a scope refused that allocation,
+// for the reason in last.
+thread_rejections :: proc() -> Thread_Rejections {
+	return thread_refusals
+}
 // scope is borrowed until this allocation is freed/rebound/resized. Independent
 // operations on one allocation must be externally serialized, like ordinary free.
 Allocation_Info :: struct {
@@ -546,6 +562,8 @@ record_failure :: proc(state: ^State, allocation: bool, rejection: Scope_Error) 
 	} else {
 		if state.stats.rejected < max(u64) do state.stats.rejected += 1
 		state.stats.last_rejection = rejection
+		if thread_refusals.count < max(u64) do thread_refusals.count += 1
+		thread_refusals.last = rejection
 	}
 }
 

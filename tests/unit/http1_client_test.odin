@@ -45,13 +45,23 @@ h1_client_request_check :: proc(t: ^testing.T) {
 h1_client_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	resolved, valid := h1_client_config(nil, {decode = {.Identity, .Gzip}})
 	testing.expect(t, valid)
-	testing.expect_value(t, resolved.max_head_bytes, http.MAX_HEADER_SIZE)
+	// A response head may take 64 KiB by default (D2-29).
+	testing.expect_value(t, resolved.max_head_bytes, http.MAX_RECEIVED_HEADER_SIZE)
 	testing.expect_value(t, resolved.max_response_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.max_decoded_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.max_informational, H1_DEFAULT_INFORMATIONAL)
 	testing.expect(t, resolved.decode == {.Gzip})
+	testing.expect_value(t, resolved.body_idle_timeout, CLIENT_DEFAULT_BODY_IDLE_TIMEOUT)
+	off, off_valid := h1_client_config(nil, {body_idle_timeout = CLIENT_BODY_IDLE_OFF})
+	testing.expect(t, off_valid && off.body_idle_timeout == CLIENT_BODY_IDLE_OFF, "CLIENT_BODY_IDLE_OFF turns the bound off")
+	testing.expect_value(t, resolved.max_drain_bytes, i64(H1_DEFAULT_MAX_DRAIN_BYTES))
+	drain_off, drain_off_valid := h1_client_config(nil, {max_drain_bytes = H1_DRAIN_OFF})
+	testing.expect(t, drain_off_valid && drain_off.max_drain_bytes == H1_DRAIN_OFF, "H1_DRAIN_OFF never drains")
 	for config in ([]H1_Exchange_Config {
-			{max_head_bytes = http.MAX_HEADER_SIZE + 1},
+			{max_drain_bytes = -2},
+			{max_drain_bytes = http.MAX_BODY_SIZE + 1},
+			{body_idle_timeout = -2},
+			{max_head_bytes = http.MAX_RECEIVED_HEADER_SIZE + 1},
 			{max_head_bytes = -1},
 			{max_response_body_bytes = http.MAX_BODY_SIZE + 1},
 			{max_response_body_bytes = -1},
@@ -186,4 +196,37 @@ h1_client_exchange_state_follows_its_record :: proc(t: ^testing.T) {
 	h1_exchange_destroy(x)
 	h1_exchange_destroy(nil)
 	testing.expect(t, stream._self == nil, "the Stream was not touched")
+}
+
+// A response head that fills the largest buffer without ending is over the
+// limit: .Capacity with .Header_Oversized, as h1_exchange_head says, not a
+// protocol failure.
+@(test)
+h1_client_oversized_head_is_capacity :: proc(t: ^testing.T) {
+	x: H1_Exchange
+	x._config.max_head_bytes = http.MAX_HEADER_SIZE
+	x._in = make([]u8, http.MAX_HEADER_SIZE)
+	defer delete(x._in)
+	head := "HTTP/1.1 200 OK\r\nX-Long: "
+	copy(x._in, head)
+	for i in len(head) ..< len(x._in) {
+		x._in[i] = 'a'
+	}
+	x._in_used = len(x._in)
+	decoded, error := h1_exchange_decode_head(&x)
+	testing.expect(t, !decoded)
+	testing.expect_value(t, error, General_Error.Capacity)
+	testing.expect_value(t, x._failure, http.Error(http.HTTP_Error.Header_Oversized))
+}
+
+// RFC 9110 section 7.8: a 101 switches only with a nonempty Upgrade field and
+// "upgrade" listed in Connection.
+@(test)
+h1_response_switches_needs_upgrade_and_connection :: proc(t: ^testing.T) {
+	testing.expect(t, h1_response_switches({{"Upgrade", "websocket"}, {"Connection", "keep-alive, Upgrade"}}))
+	testing.expect(t, h1_response_switches({{"connection", "upgrade"}, {"upgrade", "h2c"}}))
+	testing.expect(t, !h1_response_switches({{"Connection", "upgrade"}}))
+	testing.expect(t, !h1_response_switches({{"Upgrade", "websocket"}}))
+	testing.expect(t, !h1_response_switches({{"Upgrade", " "}, {"Connection", "upgrade"}}))
+	testing.expect(t, !h1_response_switches({{"Upgrade", "websocket"}, {"Connection", "upgraded"}}))
 }

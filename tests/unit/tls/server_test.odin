@@ -115,10 +115,10 @@ server_owner_admission_and_address_identity :: proc(t: ^testing.T) {
 		.Invalid_Owner,
 	)
 	for config in ([]Server_Handshake_Config {
-			{44, 128, nil, nil, .Compatible},
-			{65537, 128, nil, nil, .Compatible},
-			{65536, 0, nil, nil, .Compatible},
-			{65536, 129, nil, nil, .Compatible},
+			{44, 128, nil, nil, .Compatible, nil},
+			{65537, 128, nil, nil, .Compatible, nil},
+			{65536, 0, nil, nil, .Compatible, nil},
+			{65536, 129, nil, nil, .Compatible, nil},
 		}) {
 		testing.expect_value(t, engine_server_handshake_init(&o, config, context.allocator), .Invalid_Config)
 		testing.expect(t, o._self == nil)
@@ -206,7 +206,7 @@ server_owner_single_byte_and_limits :: proc(t: ^testing.T) {
 		backing = context.allocator,
 	}
 	o: Server_Handshake
-	config := Server_Handshake_Config{len(wire), 128, nil, nil, .Compatible}
+	config := Server_Handshake_Config{len(wire), 128, nil, nil, .Compatible, nil}
 	engine_server_handshake_init(&o, config, owner_test_allocator(&a))
 	for i in 0 ..< len(wire) {
 		n, status, e := engine_server_handshake_feed(&o, .Initial, wire[i:i + 1])
@@ -234,7 +234,7 @@ server_owner_single_byte_and_limits :: proc(t: ^testing.T) {
 	b := Owner_Test_Audit {
 		backing = context.allocator,
 	}
-	engine_server_handshake_init(&p, {len(wire) - 1, 128, nil, nil, .Compatible}, owner_test_allocator(&b))
+	engine_server_handshake_init(&p, {len(wire) - 1, 128, nil, nil, .Compatible, nil}, owner_test_allocator(&b))
 	n, _, e := engine_server_handshake_feed(&p, .Initial, wire)
 	testing.expect_value(t, n, 4)
 	testing.expect_value(t, e, .Limit_Exceeded)
@@ -683,7 +683,7 @@ server_client_hello_vectors_duplicates_and_retry :: proc(t: ^testing.T) {
 	testing.expect_value(t, missing_share, .Malformed)
 	exts[0].data = ([]u8){2, 3, 3}
 	_, version := server_client_hello_decode(hello_test_wire(storage[:], exts[:]))
-	testing.expect_value(t, version, .Unsupported)
+	testing.expect_value(t, version, .Unsupported_Version)
 }
 
 @(test)
@@ -732,6 +732,48 @@ server_client_hello_opaque_alpn_sni_and_psk :: proc(t: ^testing.T) {
 	name: [254]u8
 	for &c in name[:] {c = 'a'}
 	testing.expect(t, !server_hello_dns_name_valid(name[:]))
+	testing.expect(t, server_hello_dns_name_valid(transmute([]u8)string("my_host._tcp.example")))
+}
+
+// RFC 6066 section 3 forbids a client to put an IP literal in host_name, but
+// gives the server no duty to abort: a name that is not an ASCII DNS name is
+// read as no SNI, so the default certificate answers and the host sees no
+// name (Go and BoringSSL talk to such clients too). '_' is a name byte.
+@(test)
+server_reads_an_invalid_server_name_as_none :: proc(t: ^testing.T) {
+	storage: [1024]u8
+	for name in ([]string{"127.0.0.1", "::1", "[::1]", "a.", "a..b", "-a.b", "a b", "a\x00b"}) {
+		hello, status := server_client_hello_decode(select_test_hello(storage[:], name, nil))
+		testing.expectf(t, status == .None, "%q: %v", name, status)
+		testing.expectf(t, len(hello.server_name) == 0, "%q read as %q", name, string(hello.server_name))
+	}
+	hello, status := server_client_hello_decode(select_test_hello(storage[:], "my_host.internal", nil))
+	testing.expect_value(t, status, .None)
+	testing.expect_value(t, string(hello.server_name), "my_host.internal")
+
+	// The handshake goes on with the first certificate, as with no SNI.
+	synthetic := select_test_certificate(
+		#load("../../tests/testdata/credentials/rsa2048-valid.pem"),
+		#load("../../tests/testdata/credentials/rsa2048.pem"),
+	)
+	defer certificate_destroy(synthetic)
+	localhost := select_test_certificate(
+		#load("../../tests/testdata/mtls/server.pem"),
+		#load("../../tests/testdata/mtls/server-key.pem"),
+	)
+	defer certificate_destroy(localhost)
+	a := Owner_Test_Audit {
+		backing = context.allocator,
+	}
+	o: Server_Handshake
+	owner_test_ready(t, &o, &a, select_test_hello(storage[:], "127.0.0.1", nil))
+	testing.expect_value(t, len(o._hello.server_name), 0)
+	selected := server_handshake_select_certificate(&o, []^Certificate{localhost, synthetic}, nil, nil)
+	testing.expect(t, selected == localhost)
+	testing.expect_value(t, engine_server_handshake_start_flight(&o, selected, time.from_nanoseconds(1790000000 * 1000000000)), nil)
+	testing.expect(t, select_test_served(t, &o, localhost))
+	engine_server_handshake_destroy(&o)
+	owner_test_clean(t, &a)
 }
 
 @(test)
@@ -786,8 +828,8 @@ server_client_hello_limits_legacy_and_relationships :: proc(t: ^testing.T) {
 	_, oversize := server_client_hello_decode(hello_test_wire(storage[:], exts[:]))
 	testing.expect_value(t, oversize, .Limit)
 	wire = hello_test_wire(storage[:], base[:])
-	legacy_offsets := []int{4, 38, 45, 46}
-	for at in legacy_offsets { 	// legacy version, session length, compression length/value
+	legacy_offsets := []int{38, 45}
+	for at in legacy_offsets { 	// session length, compression length
 		original := wire[at]
 		wire[at] = 0xff
 		_, bad := server_client_hello_decode(wire)
@@ -829,6 +871,94 @@ server_client_hello_limits_legacy_and_relationships :: proc(t: ^testing.T) {
 	for i in 5 ..< len(many) {many[i] = {u16(0x1000 + i), nil}}
 	_, count_limit := server_client_hello_decode(hello_test_wire(storage[:], many[:]))
 	testing.expect_value(t, count_limit, .Limit)
+}
+
+// RFC 8446 section 4.2.1, appendix D: supported_versions alone negotiates the
+// version, so a ClientHello without TLS 1.3 there is refused with
+// Unsupported_Version (protocol_version) before the checks of a TLS 1.3
+// offer, and legacy_version only matters at SSL 3.0 or lower. Section 4.1.2:
+// any compression but the one null method is Invalid_Compression
+// (illegal_parameter).
+@(test)
+server_client_hello_versions_and_compression :: proc(t: ^testing.T) {
+	storage: [1024]u8
+	share := hello_test_share()
+	base := hello_test_extensions(share[:])
+	legacy := [?]struct {
+		version:  u16,
+		expected: Server_Hello_Codec_Status,
+	}{{0x0301, .None}, {0x0302, .None}, {0xff03, .None}, {0x0300, .Unsupported_Version}, {0x0200, .Unsupported_Version}}
+	for c in legacy {
+		wire := hello_test_wire(storage[:], base[:])
+		wire[4], wire[5] = u8(c.version >> 8), u8(c.version)
+		_, status := server_client_hello_decode(wire)
+		testing.expectf(t, status == c.expected, "%x: %v", c.version, status)
+	}
+	// A TLS 1.2 ClientHello: no supported_versions, supported_groups without
+	// key_share; and one whose supported_versions lacks TLS 1.3.
+	tls12 := []Hello_Test_Extension{{10, hello_test_groups[:]}, {13, hello_test_signatures[:]}}
+	_, old := server_client_hello_decode(hello_test_wire(storage[:], tls12))
+	testing.expect_value(t, old, Server_Hello_Codec_Status.Unsupported_Version)
+	only12 := [?]u8{2, 3, 3}
+	versions := []Hello_Test_Extension{{43, only12[:]}, {10, hello_test_groups[:]}, {13, hello_test_signatures[:]}}
+	_, no13 := server_client_hello_decode(hello_test_wire(storage[:], versions))
+	testing.expect_value(t, no13, Server_Hello_Codec_Status.Unsupported_Version)
+	// Compression: the method byte, and two methods.
+	wire := hello_test_wire(storage[:], base[:])
+	testing.expect_value(t, wire[45], 1)
+	wire[46] = 1
+	_, method := server_client_hello_decode(wire)
+	testing.expect_value(t, method, Server_Hello_Codec_Status.Invalid_Compression)
+	wire[46] = 0
+	two: [1025]u8
+	copy(two[:45], wire[:45])
+	two[45], two[46], two[47] = 2, 1, 0
+	copy(two[48:], wire[47:])
+	body := len(wire) + 1 - 4
+	two[1], two[2], two[3] = u8(body >> 16), u8(body >> 8), u8(body)
+	_, methods := server_client_hello_decode(two[:len(wire) + 1])
+	testing.expect_value(t, methods, Server_Hello_Codec_Status.Invalid_Compression)
+	// The version is judged first.
+	tls12_wire := hello_test_wire(storage[:], tls12)
+	tls12_wire[46] = 1
+	_, both := server_client_hello_decode(tls12_wire)
+	testing.expect_value(t, both, Server_Hello_Codec_Status.Unsupported_Version)
+
+	// Through the handshake: each names its Hello_Error, and the facade the
+	// alert; a legacy_version of 0x0301 beside supported_versions proceeds.
+	for c in ([]struct {
+			version:     u16,
+			method:      u8,
+			tls12:       bool,
+			engine:      Error,
+			facade:      Error,
+		}{
+			{0x0303, 0, true, Hello_Error.Unsupported_TLS_Version, Protocol_Error.Protocol_Version},
+			{0x0300, 0, false, Hello_Error.Unsupported_TLS_Version, Protocol_Error.Protocol_Version},
+			{0x0303, 1, false, Hello_Error.Invalid_Compression, Protocol_Error.Illegal_Parameter},
+		}) {
+		hello := hello_test_wire(storage[:], tls12 if c.tls12 else base[:])
+		hello[4], hello[5] = u8(c.version >> 8), u8(c.version)
+		hello[46] = c.method
+		o: Server_Handshake
+		testing.expect_value(t, engine_server_handshake_init(&o, SERVER_HANDSHAKE_DEFAULT_CONFIG, context.allocator), nil)
+		_, status, e := engine_server_handshake_feed(&o, .Initial, hello)
+		testing.expect_value(t, status, Server_Handshake_Status.Terminal)
+		testing.expect_value(t, e, c.engine)
+		testing.expect_value(t, server_handshake_error(e), c.facade)
+		engine_server_handshake_destroy(&o)
+	}
+	{
+		a := Owner_Test_Audit {
+			backing = context.allocator,
+		}
+		o: Server_Handshake
+		hello := hello_test_wire(storage[:], base[:])
+		hello[4], hello[5] = 3, 1
+		owner_test_ready(t, &o, &a, hello)
+		engine_server_handshake_destroy(&o)
+		owner_test_clean(t, &a)
+	}
 }
 
 @(test)
@@ -1004,6 +1134,25 @@ parameters_test_ready :: proc(t: ^testing.T, o: ^Server_Handshake, a: ^Owner_Tes
 	event, _ := engine_server_handshake_peek(o)
 	testing.expect_value(t, event.kind, .Peer_Parameters)
 	return event.id
+}
+
+// RFC 7301 section 3.2: with no protocol in common "the server SHALL respond
+// with a fatal 'no_application_protocol' alert". That includes the case Go
+// lets through without ALPN, an h2-only server and an http/1.1-only client
+// (Go issue 46310): async keeps the RFC's answer, decided 2026-12 (D2-35).
+@(test)
+server_h2_only_refuses_an_http1_only_client :: proc(t: ^testing.T) {
+	a := Owner_Test_Audit {
+		backing = context.allocator,
+	}
+	o: Server_Handshake
+	storage: [2048]u8
+	id := parameters_test_ready(t, &o, &a, parameters_test_hello(storage[:], []string{"http/1.1"}))
+	failure := engine_server_handshake_select_parameters(&o, id, {next_protos = []string{"h2"}})
+	testing.expect_value(t, failure, Error(Server_Handshake_Error.No_Common_Protocol))
+	testing.expect_value(t, server_async_alert(failure), u8(Alert_Description.No_Application_Protocol))
+	engine_server_handshake_destroy(&o)
+	owner_test_clean(t, &a)
 }
 
 @(test)
@@ -2193,7 +2342,9 @@ server_flight_crypto_order_streaming_and_pin :: proc(t: ^testing.T) {
 server_flight_admission_rejections :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
 	defer certificate_destroy(store)
-	for mode in 0 ..< 5 {
+	// Mode 0 was a ClientHello whose signature_algorithms leave out the
+	// chain's algorithm, which is no rejection: the chain is sent.
+	for mode in 1 ..< 5 {
 		a := Owner_Test_Audit {
 			backing = context.allocator,
 		}
@@ -2227,17 +2378,6 @@ server_flight_admission_rejections :: proc(t: ^testing.T) {
 		testing.expect_value(t, stats.active_leases, 0)
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
-	}
-	for algorithm in x509.Signature_Algorithm {
-		scheme := server_flight_certificate_scheme(algorithm)
-		testing.expect_value(
-			t,
-			scheme != 0,
-			algorithm == .RSA_SHA256 ||
-			algorithm == .RSA_SHA384 ||
-			algorithm == .RSA_SHA512 ||
-			algorithm == .ECDSA_SHA256,
-		)
 	}
 }
 
@@ -2682,6 +2822,43 @@ server_tickets_authenticated_rotation_expiry_and_revocation :: proc(t: ^testing.
 	testing.expect(t, !server_ticket_config_valid(&config))
 }
 
+// A ticket carries the client's authentication, which ends when the client's
+// chain does (Go's chain-expiry hardening): an authenticated ticket opens only
+// before the earliest not_after of that chain, while an unauthenticated one
+// ignores the field.
+@(test)
+server_ticket_refused_once_the_client_chain_expired :: proc(t: ^testing.T) {
+	keys: Server_Ticket_Keys
+	testing.expect_value(t, engine_server_ticket_keys_init(&keys, time.Hour), .None)
+	defer server_ticket_keys_close(&keys)
+	config := Server_Ticket_Config {
+		keys         = &keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+	}
+	now := time.now()
+	sec := time.to_unix_seconds(now)
+	authenticated := Server_Ticket_Claims {
+		issued        = sec,
+		expires       = sec + 3600,
+		peer_expires  = sec + 1,
+		policy_epoch  = 1,
+		authenticated = true,
+	}
+	anonymous := authenticated
+	anonymous.authenticated = false
+	anonymous.peer_expires = sec - 1
+	with_peer, without_peer: [TICKET_WIRE_SIZE]u8
+	testing.expect(t, server_ticket_crypt(&config, &authenticated, with_peer[:], true, now))
+	testing.expect(t, server_ticket_crypt(&config, &anonymous, without_peer[:], true, now))
+	opened: Server_Ticket_Claims
+	testing.expect(t, server_ticket_crypt(&config, &opened, with_peer[:], false, now))
+	testing.expect(t, server_ticket_crypt(&config, &opened, without_peer[:], false, now))
+	later := time.time_add(now, time.Second)
+	testing.expect(t, !server_ticket_crypt(&config, &opened, with_peer[:], false, later))
+	testing.expect(t, server_ticket_crypt(&config, &opened, without_peer[:], false, later))
+}
+
 // Drives a real full handshake through ticket issuance; no synthetic success or
 // caller-installed PSK can manufacture the ticket used in the next handshake.
 @(private)
@@ -2862,7 +3039,9 @@ server_ecdsa_typed_offer_admission_and_finished_lifetime :: proc(t: ^testing.T) 
 		o: Server_Handshake
 		owner_test_ready(t, &o, &a, hello)
 		e := engine_server_handshake_start_flight(&o, store, time.from_nanoseconds(1790000000 * 1000000000))
-		if mode != 0 {
+		// Mode 3's signature_algorithms_cert leaves out the chain's own
+		// algorithm: the chain is sent all the same.
+		if mode != 0 && mode != 3 {
 			testing.expect_value(t, e, .Unsupported_Offer)
 		} else {
 			testing.expect_value(t, e, nil)
@@ -2893,8 +3072,75 @@ server_ecdsa_typed_offer_admission_and_finished_lifetime :: proc(t: ^testing.T) 
 	}
 }
 
+// A chain shaped like Let's Encrypt's ECDSA ones (P-384 issuers signing with
+// ecdsa-with-SHA384 over a P-256 leaf) is served whether the client lists
+// ecdsa_secp384r1_sha384 in signature_algorithms_cert (mode 1), lists only
+// other schemes (mode 2) or sends none (mode 0): the flight runs to the
+// client's Finished with both certificates.
 @(test)
-server_pss_sha256_certificate_chain_admission :: proc(t: ^testing.T) {
+server_serves_a_chain_signed_with_ecdsa_sha384 :: proc(t: ^testing.T) {
+	for mode in 0 ..< 3 {
+		credential, ce := credential_create(
+			#load("../../tests/testdata/credentials/p384-chain.pem"),
+			#load("../../tests/testdata/credentials/p256.pem"),
+			{},
+			context.allocator,
+		)
+		testing.expect_value(t, ce, nil)
+		assert(credential != nil)
+		leaf, _ := credential_certificate_algorithms(credential, 0)
+		issuer, _ := credential_certificate_algorithms(credential, 1)
+		testing.expect_value(t, leaf.signature, x509.Signature_Algorithm.ECDSA_SHA384)
+		testing.expect_value(t, issuer.signature, x509.Signature_Algorithm.ECDSA_SHA384)
+		testing.expect_value(t, issuer.subject_key, x509.Public_Key_Algorithm.ECDSA_P384)
+		store, se := certificate_create({}, context.allocator)
+		assert(se == nil)
+		assert(certificate_publish(store, &credential) == nil)
+		share := hello_test_share()
+		base := hello_test_extensions(share[:])
+		base[2].data = []u8{0, 2, 4, 3}
+		exts: [6]Hello_Test_Extension
+		copy(exts[:], base[:])
+		exts[5] = {50, []u8{0, 4, 5, 3, 4, 3}}
+		if mode == 2 {
+			exts[5].data = []u8{0, 4, 4, 3, 8, 4}
+		}
+		storage: [1024]u8
+		hello := hello_test_wire(storage[:], exts[:5 if mode == 0 else 6])
+		a := Owner_Test_Audit {
+			backing = context.allocator,
+		}
+		o: Server_Handshake
+		owner_test_ready(t, &o, &a, hello)
+		e := engine_server_handshake_start_flight(&o, store, time.from_nanoseconds(1790000000 * 1000000000))
+		testing.expect_value(t, e, nil)
+		testing.expect_value(t, o._flight.count, 2)
+		saw_certificate := false
+		for _ in 0 ..< 100 {
+			event, ee := engine_server_handshake_peek(&o)
+			testing.expect_value(t, ee, nil)
+			if event.kind == .None {
+				break
+			}
+			testing.expect(t, event.kind != .Fatal)
+			if event.kind == .Handshake_Bytes && len(event.bytes) > 4 && event.bytes[0] == 11 {
+				saw_certificate = true
+			}
+			testing.expect_value(t, engine_server_handshake_accept(&o, event.id), nil)
+		}
+		testing.expect(t, saw_certificate)
+		testing.expect_value(t, o._phase, .Await_Client_Finished)
+		engine_server_handshake_destroy(&o)
+		owner_test_clean(t, &a)
+		testing.expect_value(t, certificate_destroy(store), nil)
+	}
+}
+
+// The chain is sent whatever its signatures and whatever
+// signature_algorithms_cert names (RFC 8446 section 4.4.2.2, as Go): only the
+// leaf key's CertificateVerify scheme must be one the client offers (mode 9).
+@(test)
+server_sends_its_chain_whatever_signature_algorithms_cert_names :: proc(t: ^testing.T) {
 	for mode in 0 ..< 10 {
 		chain := #load("../../tests/testdata/credentials/pss-rsa-chain.pem")
 		key := #load("../../tests/testdata/credentials/rsa2048.pem")
@@ -2948,7 +3194,7 @@ server_pss_sha256_certificate_chain_admission :: proc(t: ^testing.T) {
 		o: Server_Handshake
 		owner_test_ready(t, &o, &a, hello)
 		e := engine_server_handshake_start_flight(&o, store, time.from_nanoseconds(1790000000 * 1000000000))
-		good := mode == 0 || mode == 1 || mode == 7
+		good := mode != 9
 		testing.expect_value(t, e, nil if good else Error(.Unsupported_Offer))
 		before, _ := certificate_stats(store)
 		testing.expect_value(t, before.active_leases, 1 if good else 0)
@@ -2998,12 +3244,18 @@ server_flight_signing_cost :: proc(t: ^testing.T) {
 	}
 }
 
-// A ClientHello naming server (SNI, none when empty) and offering protos (ALPN).
-select_test_hello :: proc(dst: []u8, server: string, protos: []string) -> []u8 {
+// A ClientHello naming server (SNI, none when empty) and offering protos (ALPN)
+// and, when given, the signature_algorithms list schemes (length included)
+// instead of hello_test_signatures.
+select_test_hello :: proc(dst: []u8, server: string, protos: []string, schemes: []u8 = nil) -> []u8 {
 	share := hello_test_share()
 	base := hello_test_extensions(share[:])
 	extensions: [8]Hello_Test_Extension
 	copy(extensions[:], base[:])
+	if schemes != nil {
+		assert(extensions[2].kind == 13)
+		extensions[2].data = schemes
+	}
 	// The chain's signatures: RSA PKCS#1 SHA-256, as flight_test_hello.
 	signatures := [4]u8{0, 2, 4, 1}
 	extensions[len(base)] = {50, signatures[:]}
@@ -3106,6 +3358,112 @@ server_selects_the_certificate_that_names_the_server :: proc(t: ^testing.T) {
 	testing.expect(t, server_handshake_select_certificate(&o, certificates[:1], nil, nil) == synthetic)
 	engine_server_handshake_destroy(&o)
 	owner_test_clean(t, &a)
+}
+
+// RFC 8446 section 4.4.2.2: among the certificates that name the server, the
+// one whose key signs with a scheme the client offers is served (Go's
+// SupportsCertificate); configuration order breaks a tie, and with none usable
+// the first that names the server is chosen and its flight fails.
+@(test)
+server_selects_the_certificate_the_client_can_verify :: proc(t: ^testing.T) {
+	// Both name synthetic.invalid.
+	ecdsa := select_test_certificate(
+		#load("../../tests/testdata/credentials/p256-valid.pem"),
+		#load("../../tests/testdata/credentials/p256.pem"),
+	)
+	defer certificate_destroy(ecdsa)
+	rsa := select_test_certificate(
+		#load("../../tests/testdata/credentials/rsa2048-valid.pem"),
+		#load("../../tests/testdata/credentials/rsa2048.pem"),
+	)
+	defer certificate_destroy(rsa)
+	// localhost, RSA 2048.
+	localhost := select_test_certificate(
+		#load("../../tests/testdata/mtls/server.pem"),
+		#load("../../tests/testdata/mtls/server-key.pem"),
+	)
+	defer certificate_destroy(localhost)
+	// synthetic.invalid, a second P-256 key.
+	other := select_test_certificate(
+		#load("../../tests/testdata/credentials/p256-other-valid.pem"),
+		#load("../../tests/testdata/credentials/p256-other.pem"),
+	)
+	defer certificate_destroy(other)
+	pss := [?]u8{0, 2, 0x08, 0x04}
+	p256 := [?]u8{0, 2, 0x04, 0x03}
+	both := [?]u8{0, 4, 0x04, 0x03, 0x08, 0x04}
+	now := time.from_nanoseconds(1790000000 * 1000000000)
+	cases := [?]struct {
+		name:         string,
+		server:       string,
+		certificates: []^Certificate,
+		schemes:      []u8,
+		expected:     ^Certificate,
+		flight:       Error,
+	}{
+		{"ECDSA first, client offers PSS", "synthetic.invalid", {ecdsa, rsa}, pss[:], rsa, nil},
+		{"RSA first, client offers P-256", "synthetic.invalid", {rsa, ecdsa}, p256[:], ecdsa, nil},
+		{"both offered, configuration order", "synthetic.invalid", {ecdsa, rsa}, both[:], ecdsa, nil},
+		{"both offered, configuration order reversed", "synthetic.invalid", {rsa, ecdsa}, both[:], rsa, nil},
+		{"no SNI, client offers PSS", "", {ecdsa, rsa}, pss[:], rsa, nil},
+		{"no SNI, client offers P-256", "", {rsa, ecdsa}, p256[:], ecdsa, nil},
+		// The usable key does not name the server: the name wins the fallback.
+		{"name over scheme", "synthetic.invalid", {localhost, ecdsa}, pss[:], ecdsa, Server_Handshake_Error.Unsupported_Offer},
+		{"neither usable", "synthetic.invalid", {ecdsa, other}, pss[:], ecdsa, Server_Handshake_Error.Unsupported_Offer},
+		{"neither usable, no SNI", "", {other, ecdsa}, pss[:], other, Server_Handshake_Error.Unsupported_Offer},
+	}
+	for c in cases {
+		a := Owner_Test_Audit {
+			backing = context.allocator,
+		}
+		o: Server_Handshake
+		storage: [1024]u8
+		owner_test_ready(t, &o, &a, select_test_hello(storage[:], c.server, nil, c.schemes))
+		selected := server_handshake_select_certificate(&o, c.certificates, nil, nil)
+		testing.expectf(t, selected == c.expected, "%s", c.name)
+		e := engine_server_handshake_start_flight(&o, selected, now)
+		testing.expectf(t, e == c.flight, "%s: %v", c.name, e)
+		if c.flight == nil {
+			testing.expectf(t, select_test_served(t, &o, c.expected), "%s", c.name)
+		}
+		engine_server_handshake_destroy(&o)
+		owner_test_clean(t, &a)
+	}
+}
+
+// client_hello_supports_certificate: the name (when the client gave one) and
+// the CertificateVerify scheme must both fit.
+@(test)
+client_hello_supports_certificate_checks_the_name_and_the_scheme :: proc(t: ^testing.T) {
+	ecdsa := select_test_certificate(
+		#load("../../tests/testdata/credentials/p256-valid.pem"),
+		#load("../../tests/testdata/credentials/p256.pem"),
+	)
+	defer certificate_destroy(ecdsa)
+	rsa := select_test_certificate(
+		#load("../../tests/testdata/credentials/rsa2048-valid.pem"),
+		#load("../../tests/testdata/credentials/rsa2048.pem"),
+	)
+	defer certificate_destroy(rsa)
+	pss := []u16{0x0804}
+	p256 := []u16{0x0403}
+	hello := Client_Hello_Info {
+		server_name       = "synthetic.invalid",
+		signature_schemes = pss,
+	}
+	testing.expect(t, client_hello_supports_certificate(&hello, rsa))
+	testing.expect(t, !client_hello_supports_certificate(&hello, ecdsa))
+	hello.signature_schemes = p256
+	testing.expect(t, client_hello_supports_certificate(&hello, ecdsa))
+	testing.expect(t, !client_hello_supports_certificate(&hello, rsa))
+	hello.server_name = "other.example"
+	testing.expect(t, !client_hello_supports_certificate(&hello, ecdsa))
+	hello.server_name = ""
+	testing.expect(t, client_hello_supports_certificate(&hello, ecdsa))
+	hello.signature_schemes = nil
+	testing.expect(t, !client_hello_supports_certificate(&hello, ecdsa))
+	testing.expect(t, !client_hello_supports_certificate(&hello, nil))
+	testing.expect(t, !client_hello_supports_certificate(nil, ecdsa))
 }
 
 Select_Test_Chooser :: struct {
@@ -3211,4 +3569,450 @@ server_get_certificate_chooses_from_the_client_hello :: proc(t: ^testing.T) {
 		engine_server_handshake_destroy(&o)
 		owner_test_clean(t, &a)
 	}
+}
+
+// A ticket records the cipher suite of the connection that issued it, and
+// 0-RTT is accepted only under that suite (RFC 8446 section 4.2.10). The same
+// ticket under another SHA-256 suite still resumes, without early data.
+@(test)
+server_accepts_early_data_only_under_the_tickets_cipher_suite :: proc(t: ^testing.T) {
+	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
+	defer certificate_destroy(identity)
+	for other_suite in ([]bool{false, true}) {
+		keys: Server_Ticket_Keys
+		assert(engine_server_ticket_keys_init(&keys) == .None)
+		defer server_ticket_keys_close(&keys)
+		replay: Anti_Replay
+		assert(engine_anti_replay_init(&replay, 1) == .None)
+		defer anti_replay_close(&replay)
+		profile := [1]u8{1}
+		early := Server_Early_Data_Config {
+			replay     = &replay,
+			profile    = profile[:],
+			compatible = early_test_compatible,
+			max_age    = time.Minute,
+		}
+		tickets := Server_Ticket_Config {
+			keys         = &keys,
+			lifetime     = time.Hour,
+			policy_epoch = 1,
+			early_data   = &early,
+		}
+		config := SERVER_HANDSHAKE_DEFAULT_CONFIG
+		config.tickets = &tickets
+		scope := Quic_Session_Scope {
+			server_name = "localhost",
+			profile     = profile[:],
+		}
+		session := early_test_ticket(identity, config, scope)
+		defer session_clear(&session)
+		testing.expect_value(t, session.ticket_len, TICKET_WIRE_SIZE)
+		now := time.now()
+		claims: Server_Ticket_Claims
+		defer crypto.zero_explicit(&claims, size_of(claims))
+		testing.expect(t, server_ticket_crypt(&tickets, &claims, session.ticket[:TICKET_WIRE_SIZE], false, now))
+		testing.expect_value(t, claims.cipher, u16(Cipher_Suite.TLS_AES_128_GCM_SHA256))
+		if other_suite {
+			// As if a ChaCha20-Poly1305 connection had issued it.
+			claims.cipher = u16(Cipher_Suite.TLS_CHACHA20_POLY1305_SHA256)
+			testing.expect(t, server_ticket_crypt(&tickets, &claims, session.ticket[:TICKET_WIRE_SIZE], true, now))
+		}
+		storage: [4096]u8
+		hello := early_test_hello(storage[:], &session, scope, true)
+		owner: Server_Handshake
+		testing.expect_value(t, early_test_admit(&owner, config, identity, hello, now), nil)
+		testing.expect(t, owner._resumed)
+		testing.expect_value(t, server_handshake_early_accepted(&owner), !other_suite)
+		if !other_suite {
+			event, _ := engine_server_handshake_peek(&owner)
+			testing.expect_value(t, event.kind, .Early_Traffic_Secret)
+			testing.expect_value(t, event.cipher, Cipher_Suite.TLS_AES_128_GCM_SHA256)
+		}
+		engine_server_handshake_abort(&owner)
+		engine_server_handshake_destroy(&owner)
+	}
+}
+
+// Tickets are sealed and opened at the time the caller gives, which may be a
+// fixed current_time far from the system clock, and tolerate a time a little
+// behind the latest seen (two handshakes that read the clock in one order and
+// take the keys' lock in the other). A clock further back is refused.
+@(test)
+server_tickets_follow_the_callers_clock :: proc(t: ^testing.T) {
+	keys: Server_Ticket_Keys
+	assert(engine_server_ticket_keys_init(&keys) == .None)
+	defer server_ticket_keys_close(&keys)
+	config := Server_Ticket_Config {
+		keys     = &keys,
+		lifetime = time.Hour,
+	}
+	fixed := time.time_add(time.now(), -365 * 24 * time.Hour)
+	claims := Server_Ticket_Claims {
+		issued  = time.to_unix_seconds(fixed),
+		expires = time.to_unix_seconds(fixed) + 3600,
+		cipher  = u16(Cipher_Suite.TLS_CHACHA20_POLY1305_SHA256),
+	}
+	wire: [TICKET_WIRE_SIZE]u8
+	testing.expect(t, server_ticket_crypt(&config, &claims, wire[:], true, fixed))
+	opened: Server_Ticket_Claims
+	testing.expect(t, server_ticket_crypt(&config, &opened, wire[:], false, fixed))
+	testing.expect_value(t, opened.cipher, claims.cipher)
+	testing.expect_value(t, opened.issued, claims.issued)
+
+	behind := time.time_add(fixed, -30 * time.Second)
+	testing.expect(t, server_ticket_crypt(&config, &opened, wire[:], false, behind))
+	testing.expect(t, server_ticket_crypt(&config, &opened, wire[:], false, fixed))
+	far_behind := time.time_add(fixed, -2 * time.Minute)
+	testing.expect(t, !server_ticket_crypt(&config, &opened, wire[:], false, far_behind))
+	testing.expect_value(t, engine_server_ticket_keys_rotate(&keys, far_behind), Server_Ticket_Error.Clock)
+	testing.expect_value(t, engine_server_ticket_keys_rotate(&keys, behind), Server_Ticket_Error.None)
+	// The rotated key still opens the ticket it sealed.
+	testing.expect(t, server_ticket_crypt(&config, &opened, wire[:], false, fixed))
+}
+
+// The NewSessionTicket carries the handshake's own time (start_flight's now),
+// not the system clock's, so a host with a fixed current_time can resume.
+@(test)
+server_issues_tickets_at_the_handshakes_time :: proc(t: ^testing.T) {
+	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
+	defer certificate_destroy(identity)
+	keys: Server_Ticket_Keys
+	assert(engine_server_ticket_keys_init(&keys) == .None)
+	defer server_ticket_keys_close(&keys)
+	tickets := Server_Ticket_Config {
+		keys         = &keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+	}
+	config := SERVER_HANDSHAKE_DEFAULT_CONFIG
+	config.tickets = &tickets
+	scope := Quic_Session_Scope {
+		server_name = "localhost",
+	}
+	// Inside the mtls fixtures' validity, years from the system clock.
+	fixed := time.from_nanoseconds(1790000000 * 1000000000)
+	owner: Server_Handshake
+	defer engine_server_handshake_destroy(&owner)
+	storage: [4096]u8
+	hello := early_test_hello(storage[:], nil, scope, false)
+	testing.expect_value(t, early_test_admit(&owner, config, identity, hello, fixed), nil)
+	for _ in 0 ..< 100 {
+		event, _ := engine_server_handshake_peek(&owner)
+		if event.kind == .None {
+			break
+		}
+		testing.expect(t, event.kind != .Fatal)
+		assert(engine_server_handshake_accept(&owner, event.id) == nil)
+	}
+	finished: [36]u8
+	_, e := finished_encode(finished[:], server_test_client_secret(&owner), transcript_snapshot(&owner._transcript))
+	assert(e == nil)
+	_, _, fe := engine_server_handshake_feed(&owner, .Handshake, finished[:])
+	testing.expect_value(t, fe, nil)
+	event, _ := engine_server_handshake_peek(&owner)
+	testing.expect(t, event.kind == .Handshake_Bytes && event.level == .Application)
+	testing.expect_value(t, owner._resumption.claims.issued, time.to_unix_seconds(fixed))
+}
+
+// A server with tickets and 0-RTT, and a session it issued for "localhost".
+Psk_Test_Server :: struct {
+	keys:    Server_Ticket_Keys,
+	replay:  Anti_Replay,
+	profile: [1]u8,
+	early:   Server_Early_Data_Config,
+	tickets: Server_Ticket_Config,
+	config:  Server_Handshake_Config,
+	scope:   Quic_Session_Scope,
+	session: Session,
+}
+
+psk_test_server :: proc(s: ^Psk_Test_Server, identity: ^Certificate) {
+	assert(engine_server_ticket_keys_init(&s.keys) == .None)
+	assert(engine_anti_replay_init(&s.replay, 4) == .None)
+	s.profile = {1}
+	s.early = {
+		replay     = &s.replay,
+		profile    = s.profile[:],
+		compatible = early_test_compatible,
+		max_age    = time.Minute,
+	}
+	s.tickets = {
+		keys         = &s.keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+		early_data   = &s.early,
+	}
+	s.config = SERVER_HANDSHAKE_DEFAULT_CONFIG
+	s.config.tickets = &s.tickets
+	s.scope = {
+		server_name = "localhost",
+		profile     = s.profile[:],
+	}
+	s.session = early_test_ticket(identity, s.config, s.scope)
+}
+
+psk_test_server_close :: proc(s: ^Psk_Test_Server) {
+	session_clear(&s.session)
+	anti_replay_close(&s.replay)
+	server_ticket_keys_close(&s.keys)
+}
+
+// Admits hello at now and reports whether it resumed and accepted 0-RTT.
+psk_test_admit :: proc(
+	t: ^testing.T,
+	s: ^Psk_Test_Server,
+	identity: ^Certificate,
+	hello: []u8,
+	now: time.Time,
+) -> (
+	resumed, early: bool,
+	index: u16,
+) {
+	owner: Server_Handshake
+	defer engine_server_handshake_destroy(&owner)
+	defer engine_server_handshake_abort(&owner)
+	testing.expect_value(t, early_test_admit(&owner, s.config, identity, hello, now), nil)
+	return owner._resumed, server_handshake_early_accepted(&owner), owner._resumption.selected_index
+}
+
+// RFC 8446 §4.2.9: a PSK is usable only in a mode the client offers, and the
+// server supports psk_dhe_ke alone. A ClientHello that offers only psk_ke
+// gets a full handshake (no binder is checked, so the edited mode needs none).
+@(test)
+server_psk_ke_only_falls_back_to_a_full_handshake :: proc(t: ^testing.T) {
+	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
+	defer certificate_destroy(identity)
+	s := new(Psk_Test_Server)
+	defer free(s)
+	psk_test_server(s, identity)
+	defer psk_test_server_close(s)
+	for mode in ([]u8{PSK_DHE_KE, 0}) {
+		bytes: [4096]u8
+		hello := early_test_hello(bytes[:], &s.session, s.scope, false)
+		at := resumption_extension_offset(hello, EXTENSION_PSK_MODES)
+		testing.expect(t, at >= 0 && hello_u16(hello, at + 2) == 2 && hello[at + 4] == 1)
+		hello[at + 5] = mode
+		resumed, _, _ := psk_test_admit(t, s, identity, hello, time.now())
+		testing.expectf(t, resumed == (mode == PSK_DHE_KE), "mode %d: resumed %v", mode, resumed)
+	}
+}
+
+// RFC 8446 §8.3: 0-RTT needs the ticket age the client reports to agree with
+// the server's view. Past the 10 s window the PSK still resumes, without
+// early data; inside it early data is accepted.
+@(test)
+server_ticket_age_skew_refuses_early_data_but_resumes :: proc(t: ^testing.T) {
+	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
+	defer certificate_destroy(identity)
+	for skew in ([]time.Duration{8 * time.Second, 11 * time.Second}) {
+		s := new(Psk_Test_Server)
+		defer free(s)
+		psk_test_server(s, identity)
+		defer psk_test_server_close(s)
+		bytes: [4096]u8
+		hello := early_test_hello(bytes[:], &s.session, s.scope, true)
+		resumed, early, _ := psk_test_admit(t, s, identity, hello, time.time_add(time.now(), skew))
+		testing.expectf(t, resumed, "skew %v: not resumed", skew)
+		testing.expectf(t, early == (skew < 10 * time.Second), "skew %v: early data %v", skew, early)
+	}
+}
+
+// Rebuilds hello's pre_shared_key with an unknown identity in front of the
+// real one and signs the real one's binder over the new truncated hello.
+psk_test_second_identity :: proc(dst, hello: []u8, psk: [32]u8) -> []u8 {
+	layout, valid := client_hello_layout_decode(hello)
+	assert(valid)
+	psk_at := resumption_last_extension_offset(hello)
+	assert(psk_at >= 0 && hello_u16(hello, psk_at) == EXTENSION_PRE_SHARED_KEY)
+	identities := hello[psk_at + 6:][:hello_u16(hello, psk_at + 4)]
+	bogus := [?]u8{0, 16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0, 0}
+	at := psk_at
+	copy(dst, hello[:psk_at])
+	ids := len(bogus) + len(identities)
+	binders := 2 * (1 + RESUMPTION_BINDER_LEN)
+	resumption_put_u16(dst, &at, EXTENSION_PRE_SHARED_KEY)
+	resumption_put_u16(dst, &at, u16(2 + ids + 2 + binders))
+	resumption_put_u16(dst, &at, u16(ids))
+	at += copy(dst[at:], bogus[:])
+	at += copy(dst[at:], identities)
+	resumption_put_u16(dst, &at, u16(binders))
+	dst[at] = RESUMPTION_BINDER_LEN
+	at += 1
+	for i in 0 ..< RESUMPTION_BINDER_LEN {dst[at + i] = 0xee}
+	at += RESUMPTION_BINDER_LEN
+	dst[at] = RESUMPTION_BINDER_LEN
+	at += 1
+	at += RESUMPTION_BINDER_LEN
+	retry_put_u24(dst, 1, at - 4)
+	retry_put_u16(dst, layout.extensions_length_offset, u16(at - layout.extensions_offset))
+	// The binder transcript stops before the binders vector.
+	transcript: Handshake_Transcript
+	transcript_init(&transcript)
+	transcript_update(&transcript, dst[:at - 2 - binders])
+	digest := transcript_snapshot(&transcript)
+	key := resumption_binder_key(psk)
+	defer crypto.zero_explicit(&key, size_of(key))
+	schedule_finished_mac(.SHA256, key[:], digest[:], dst[at - RESUMPTION_BINDER_LEN:at])
+	return dst[:at]
+}
+
+// RFC 8446 §4.2.10: 0-RTT uses the first PSK identity. A valid ticket offered
+// second resumes the connection but never admits early data.
+@(test)
+server_early_data_needs_the_first_psk_identity :: proc(t: ^testing.T) {
+	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
+	defer certificate_destroy(identity)
+	for second in ([]bool{false, true}) {
+		s := new(Psk_Test_Server)
+		defer free(s)
+		psk_test_server(s, identity)
+		defer psk_test_server_close(s)
+		bytes, rebuilt: [4096]u8
+		hello := early_test_hello(bytes[:], &s.session, s.scope, true)
+		if second {
+			hello = psk_test_second_identity(rebuilt[:], hello, s.session.psk)
+		}
+		resumed, early, index := psk_test_admit(t, s, identity, hello, time.now())
+		testing.expectf(t, resumed, "second %v: not resumed", second)
+		testing.expectf(t, index == (1 if second else 0), "second %v: selected %d", second, index)
+		testing.expectf(t, early == !second, "second %v: early data %v", second, early)
+	}
+}
+
+// RFC 8446 section 4.3.2: the CertificateRequest's signature_algorithms is
+// what the server verifies in the client's CertificateVerify. It lists every
+// TLS 1.3 scheme the server checks (P-256, P-384, RSA-PSS-RSAE SHA-256/384/
+// 512, Ed25519); signature_algorithms_cert adds PKCS#1 v1.5 for the chain
+// (section 4.2.3). With only three schemes a client whose key is P-384 or
+// signs with PSS-SHA384 had nothing to answer with.
+@(test)
+server_certificate_request_lists_every_verifiable_scheme :: proc(t: ^testing.T) {
+	wire := SERVER_CERTIFICATE_REQUEST
+	testing.expect_value(t, wire[0], u8(Handshake_Type.Certificate_Request))
+	testing.expect_value(t, handshake_body_size(wire[:]) + 4, len(wire))
+	testing.expect_value(t, wire[4], u8(0)) // Empty context.
+	testing.expect_value(t, int(hello_u16(wire[:], 5)), len(wire) - 7)
+	lists: [2][dynamic]Signature_Scheme
+	defer {delete(lists[0]); delete(lists[1])}
+	for at := 7; at < len(wire); {
+		kind, size := hello_u16(wire[:], at), int(hello_u16(wire[:], at + 2))
+		testing.expect_value(t, int(hello_u16(wire[:], at + 4)), size - 2)
+		list := &lists[0] if kind == 13 else &lists[1]
+		testing.expect(t, kind == 13 || kind == 50)
+		for i := at + 6; i < at + 4 + size; i += 2 {
+			append(list, Signature_Scheme(hello_u16(wire[:], i)))
+		}
+		at += 4 + size
+	}
+	testing.expect(t, slice_equal(lists[0][:], SERVER_CLIENT_VERIFY_SCHEMES))
+	certificate_schemes := [?]Signature_Scheme{.Rsa_Pkcs1_Sha256, .Rsa_Pkcs1_Sha384, .Rsa_Pkcs1_Sha512}
+	testing.expect_value(t, len(lists[1]), len(SERVER_CLIENT_VERIFY_SCHEMES) + len(certificate_schemes))
+	for scheme in SERVER_CLIENT_VERIFY_SCHEMES {
+		testing.expectf(t, signature_scheme_offered(lists[1][:], scheme), "%v for certificates", scheme)
+	}
+	for scheme in certificate_schemes {
+		testing.expectf(t, signature_scheme_offered(lists[1][:], scheme), "%v for certificates", scheme)
+		testing.expectf(t, !signature_scheme_offered(lists[0][:], scheme), "%v in a CertificateVerify", scheme)
+	}
+
+	// Each listed scheme verifies; one not listed is refused before the key.
+	keys := new(Scheme_Test_Keys)
+	defer free(keys)
+	scheme_test_keys_init(keys)
+	message: [dynamic]u8
+	defer delete(message)
+	for scheme in SIGNATURE_SCHEMES {
+		owner := new(Server_Handshake)
+		auth := new(Server_Client_Auth)
+		owner._client_auth = auth
+		transcript_init(&owner._transcript)
+		transcript_update(&owner._transcript, transmute([]u8)string("client hello .. certificate"))
+		digest_storage: [MAX_TRANSCRIPT_HASH_SIZE]u8
+		probe := owner._transcript
+		content_storage: [MAX_CERTIFICATE_VERIFY_INPUT_SIZE]u8
+		content := certificate_verify_content(content_storage[:], transcript_hash(&probe, digest_storage[:]), false)
+		scheme_test_sign(keys, scheme, content, &auth.certs, &message)
+		verified := server_client_auth_verify_signature(owner, message[:])
+		if signature_scheme_offered(SERVER_CLIENT_VERIFY_SCHEMES, scheme) {
+			testing.expectf(t, verified == nil, "%v: %v", scheme, verified)
+		} else {
+			testing.expectf(t, verified == Authentication_Error.Unsupported_Signature_Scheme, "%v: %v", scheme, verified)
+		}
+		free(auth)
+		free(owner)
+	}
+}
+
+@(private)
+slice_equal :: proc(a, b: []Signature_Scheme) -> bool {
+	if len(a) != len(b) {return false}
+	for value, i in a {if b[i] != value {return false}}
+	return true
+}
+
+// RFC 8446 section 9.1: AES-256-GCM and ChaCha20-Poly1305 SHOULD be
+// implemented. Over TCP the Compatible server takes any of the three suites
+// the client offers; a QUIC ClientHello (it carries quic_transport_parameters,
+// RFC 9001 section 8.2) keeps AES-128-GCM, the suite of the packet keys.
+@(test)
+server_compatible_offer_takes_every_suite_over_tcp :: proc(t: ^testing.T) {
+	for suite in ([]Cipher_Suite{.TLS_AES_128_GCM_SHA256, .TLS_AES_256_GCM_SHA384, .TLS_CHACHA20_POLY1305_SHA256}) {
+		for quic in ([]bool{false, true}) {
+			storage: [1024]u8
+			share := hello_test_share()
+			base := hello_test_extensions(share[:])
+			extensions: [6]Hello_Test_Extension
+			copy(extensions[:], base[:])
+			count := len(base)
+			if quic {
+				extensions[count] = {57, nil}
+				count += 1
+			}
+			wire := hello_test_wire(storage[:], extensions[:count])
+			// The suite after the GREASE one.
+			wire[43], wire[44] = u8(u16(suite) >> 8), u8(suite)
+			hello, status := server_client_hello_decode(wire)
+			testing.expect_value(t, status, .None)
+			testing.expect_value(t, hello.has_quic_transport_parameters, quic)
+			selection, negotiated := server_client_hello_negotiate(hello)
+			if quic && suite != .TLS_AES_128_GCM_SHA256 {
+				testing.expectf(t, negotiated == .Unsupported, "%v over QUIC: %v", suite, negotiated)
+			} else {
+				testing.expectf(t, negotiated == .None && selection.cipher == suite, "%v quic=%v: %v %v", suite, quic, negotiated, selection.cipher)
+			}
+		}
+	}
+}
+
+// Server_Handshake_Config.curve_preferences replaces the offer's groups, in
+// its order: a curve the client listed without a share costs a
+// HelloRetryRequest for it, as Go's CurvePreferences; empty keeps the offer.
+@(test)
+server_curve_preferences_choose_the_group :: proc(t: ^testing.T) {
+	storage: [1024]u8
+	hello_wire := Client_Hello{server_name = "example.com"}
+	for &value, i in hello_wire.x25519_public_key {value = u8(i + 1)}
+	n, e := client_hello_encode(storage[:], hello_wire)
+	testing.expect_value(t, e, nil)
+	hello, decoded := server_client_hello_decode(storage[:n])
+	testing.expect_value(t, decoded, Server_Hello_Codec_Status.None)
+
+	selection, status := server_client_hello_negotiate(hello)
+	testing.expect_value(t, status, Server_Hello_Codec_Status.None)
+	testing.expect_value(t, selection.group, Named_Group.X25519)
+
+	p256 := []ecdh.Curve{.SECP256R1, .X25519}
+	selection, status = server_client_hello_negotiate(hello, .Compatible, false, p256)
+	testing.expect_value(t, status, Server_Hello_Codec_Status.Retry_Required)
+	testing.expect_value(t, selection.group, Named_Group.Secp256r1)
+
+	p384 := []ecdh.Curve{.SECP384R1}
+	selection, status = server_client_hello_negotiate(hello, .Compatible, false, p384)
+	testing.expect_value(t, status, Server_Hello_Codec_Status.Retry_Required)
+	testing.expect_value(t, selection.group, Named_Group.Secp384r1)
+
+	// A curve the client did not list is never chosen.
+	x448 := []ecdh.Curve{.X448}
+	_, status = server_client_hello_negotiate(hello, .Compatible, false, x448)
+	testing.expect_value(t, status, Server_Hello_Codec_Status.Unsupported)
 }

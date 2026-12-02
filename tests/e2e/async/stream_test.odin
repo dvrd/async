@@ -447,6 +447,7 @@ blocking_tls_client :: proc(
 	client: net.TCP_Socket,
 	payload: []u8,
 	protocol: []u8,
+	pause: time.Duration = 0,
 ) -> (
 	protocol_size: int,
 	echoed: int,
@@ -480,6 +481,8 @@ blocking_tls_client :: proc(
 		return
 	}
 	protocol_size = copy(protocol, tls.connection_state(conn).negotiated_protocol)
+	// Idle after the handshake for pause before the echo.
+	time.sleep(pause)
 
 	written, write_error := tls.write(conn, payload)
 	testing.expectf(t, write_error == nil && written == len(payload), "client write: %v", write_error)

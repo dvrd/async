@@ -120,7 +120,7 @@ func main() {
 		panic("native cert key count mode [newcert newkey]")
 	}
 	mode := os.Args[5]
-	negative := mode == "trust" || mode == "hostname" || mode == "time" || mode == "before" || mode == "no-alpn" || mode == "no-overlap" || mode == "unsupported-certificate" || mode == "bad-chain"
+	negative := mode == "trust" || mode == "hostname" || mode == "time" || mode == "before" || mode == "no-alpn" || mode == "no-overlap" || mode == "bad-chain"
 	count, e := strconv.Atoi(os.Args[4])
 	must(e)
 	nativeMode := "normal"
@@ -297,7 +297,7 @@ func main() {
 					var host x509.HostnameError
 					var trust x509.UnknownAuthorityError
 					var invalid x509.CertificateInvalidError
-					if mode == "hostname" && errors.As(e, &host) || (mode == "trust" || mode == "bad-chain") && errors.As(e, &trust) || (mode == "time" || mode == "before") && errors.As(e, &invalid) && invalid.Reason == x509.Expired || (mode == "no-alpn" || mode == "no-overlap") && strings.Contains(e.Error(), "no application protocol") || mode == "unsupported-certificate" && strings.Contains(e.Error(), "remote error: tls: handshake failure") {
+					if mode == "hostname" && errors.As(e, &host) || (mode == "trust" || mode == "bad-chain") && errors.As(e, &trust) || (mode == "time" || mode == "before") && errors.As(e, &invalid) && invalid.Reason == x509.Expired || (mode == "no-alpn" || mode == "no-overlap") && strings.Contains(e.Error(), "no application protocol") {
 						results <- nil
 					} else {
 						results <- e

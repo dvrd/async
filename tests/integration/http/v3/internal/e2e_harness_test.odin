@@ -91,10 +91,14 @@ E2E :: struct {
 	// Called with the lock held after every listener step.
 	hook:                                   proc(f: ^E2E),
 	hook_data:                              rawptr,
-	// Reasons of connections the server ended itself, seen before the listener freed them.
+	// Reasons of connections that ended in a fault, seen before the listener
+	// freed them. A peer's graceful close (NO_ERROR, H3_NO_ERROR) is counted
+	// in graceful_closes instead.
 	deaths:                                 [16]string,
 	death_peers:                            [16]^Live,
 	death_count:                            int,
+	graceful_peers:                         [16]^Live,
+	graceful_closes:                        int,
 }
 
 e2e_segment :: proc(target: string, index: int) -> string {
@@ -457,7 +461,20 @@ e2e_worker :: proc(f: ^E2E) {
 		listener_step(&f.listener)
 
 		for peer in f.listener.peers {
-			if peer != nil && peer.dead && len(peer.reason) > 0 && f.death_count < len(f.deaths) {
+			if peer != nil && peer.dead && peer.graceful && f.graceful_closes < len(f.graceful_peers) {
+				seen := false
+
+				for index in 0 ..< f.graceful_closes {
+					seen |= f.graceful_peers[index] == peer
+				}
+
+				if !seen {
+					f.graceful_peers[f.graceful_closes] = peer
+					f.graceful_closes += 1
+				}
+			}
+
+			if peer != nil && peer.dead && !peer.graceful && len(peer.reason) > 0 && f.death_count < len(f.deaths) {
 				seen := false
 
 				for index in 0 ..< f.death_count {

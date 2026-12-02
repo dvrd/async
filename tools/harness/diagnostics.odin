@@ -179,12 +179,15 @@ vendor_main :: proc() {
 
 	held, error := net.dial_tcp_until({net.IP4_Loopback, port}, {_nsec = time.now()._nsec + 5 * i64(time.Second)})
 	require(error == nil, "held client setup"); defer net.close(held)
+	require(socket_deadline(held, now_ns() + 5 * i64(time.Second)), "held client deadline")
 	child_send(c, "")
-	child_finish(c)
-	socket_deadline(held, now_ns() + 5 * i64(time.Second))
+	// Read while the server shuts down, before waiting for it to exit: once
+	// it has exited the OS has closed every socket it had, so a close seen
+	// then says nothing about the shutdown. A timeout is not a close.
 	byte: [1]u8
-	count, _ := net.recv_tcp(held, byte[:])
-	require(count == 0, "shutdown left suspended connection alive")
+	count, recv_error := net.recv_tcp(held, byte[:])
+	require(count == 0 && recv_error == nil, "shutdown left suspended connection alive")
+	child_finish(c)
 	result := object()
 	defer j.destroy_value(result)
 	put(&result, "valid", B(true))
@@ -458,8 +461,9 @@ deadline_close :: proc(p: ^Deadline_Peer) {
 	)
 	socket_deadline(p.socket, now_ns() + 10 * i64(time.Second))
 	byte: [1]u8
-	n, _ := net.recv_tcp(p.socket, byte[:])
-	require(n == 0, "server not active closer")
+	n, error := net.recv_tcp(p.socket, byte[:])
+	// A receive timeout also returns no bytes: only an orderly end is a close.
+	require(n == 0 && error == nil, "server not active closer")
 	net.close(p.socket)
 }
 deadline_cycle :: proc(binary, mode, work, path: string, repetition: int, loads: []int, report: ^j.Object) {

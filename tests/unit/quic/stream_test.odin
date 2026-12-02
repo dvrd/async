@@ -23,6 +23,32 @@ ack_frame_carries_the_ack_delay :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.ack_delay, u64(0))
 }
 
+// encode_ack writes further ranges as gap and length pairs below the first
+// (RFC 9000 section 19.3.1), and refuses ranges that overlap, touch or climb.
+@(test)
+ack_frame_carries_further_ranges :: proc(t: ^testing.T) {
+	frame: [32]u8
+	ranges := [?][2]u64{{15, 12}, {5, 5}}
+	n, ok := encode_ack(frame[:], 0, 30, 20, 0, ranges[:])
+	testing.expect(t, ok)
+	// Type, largest, delay, count 2, first 10, gap 3 length 3, gap 5 length 0.
+	want := [?]u8{0x02, 30, 0, 2, 10, 3, 3, 5, 0}
+	testing.expect_value(t, n, len(want))
+	for b, i in want {
+		testing.expect_value(t, frame[i], b)
+	}
+	parsed, pok := parse_frames(frame[:n])
+	testing.expect(t, pok && parsed.ack_n == 3)
+	testing.expect_value(t, parsed.ack_ranges[1], [2]u64{12, 15})
+	testing.expect_value(t, parsed.ack_ranges[2], [2]u64{5, 5})
+	bad := [?][2]u64{{19, 18}}
+	_, ok = encode_ack(frame[:], 0, 30, 20, 0, bad[:])
+	testing.expect(t, !ok) // no packet between the ranges
+	bad = {{12, 15}}
+	_, ok = encode_ack(frame[:], 0, 30, 20, 0, bad[:])
+	testing.expect(t, !ok) // smallest above largest
+}
+
 @(test)
 encode_close_writes_the_error_code :: proc(t: ^testing.T) {
 	buf: [8]u8
@@ -58,6 +84,17 @@ path_frames_parse_all_nonces_and_reject_invalid_ids :: proc(t: ^testing.T) {
 	testing.expect(t, !ok)
 	_, ok = parse_frames([]u8{0x18, 0, 0, 0})
 	testing.expect(t, !ok)
+}
+
+// A NEW_TOKEN frame with an empty token is a FRAME_ENCODING_ERROR (RFC 9000
+// section 19.7).
+@(test)
+parse_rejects_an_empty_new_token :: proc(t: ^testing.T) {
+	_, ok := parse_frames([]u8{0x07, 0x00})
+	testing.expect(t, !ok)
+	p: Parsed
+	p, ok = parse_frames([]u8{0x07, 0x01, 0xaa})
+	testing.expect(t, ok && p.new_token)
 }
 
 @(test)
@@ -263,4 +300,406 @@ stream_pool_acknowledgment_and_retry_bits_stay_disjoint :: proc(t: ^testing.T) {
 	}
 	pool_reset(c)
 	testing.expect(t, p.held[.Send] == 0 && p.held[.Recv] == 0)
+}
+
+// Data past a known final size, or a changed final size, closes the
+// connection with FINAL_SIZE_ERROR (RFC 9000 section 4.5); STREAM on a stream
+// this endpoint only sends on, with STREAM_STATE_ERROR (section 19.8).
+@(test)
+receive_stream_fails_final_size_and_state_violations :: proc(t: ^testing.T) {
+	data := [5]u8{1, 2, 3, 4, 5}
+	for reset in ([2]bool{false, true}) {
+		c := new(Connection)
+		defer free(c)
+		cid_fixture(c)
+		pool_inline(c)
+		c.recv_streams = {4, 4}
+		b, _, e := peer_record(c, 1)
+		testing.expect_value(t, e, Connection_Error.None)
+		b.recv_fin = !reset
+		b.recv_reset = reset
+		b.recv_final = 3
+		testing.expect_value(t, receive_stream(c, {stream_id = 1, stream_data = data[:]}), Connection_Error.Protocol)
+		testing.expect_value(t, c.phase, Connection_Phase.Failed)
+		testing.expect_value(t, c.fail_code, u64(0x6))
+	}
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	pool_inline(c)
+	// The fixture is a client: 2 is its own unidirectional stream.
+	_, oe := open_local(c, 2)
+	testing.expect_value(t, oe, Connection_Error.None)
+	testing.expect_value(t, receive_stream(c, {stream_id = 2, stream_data = data[:]}), Connection_Error.Protocol)
+	testing.expect_value(t, c.fail_code, u64(0x5))
+	// A stream of this endpoint it has not opened yet.
+	d := new(Connection)
+	defer free(d)
+	cid_fixture(d)
+	pool_inline(d)
+	testing.expect_value(t, receive_stream(d, {stream_id = 4, stream_data = data[:]}), Connection_Error.Protocol)
+	testing.expect_value(t, d.fail_code, u64(0x5))
+}
+
+// RFC 9000 sections 19.11 and 19.14: a MAX_STREAMS or STREAMS_BLOCKED value
+// above 2^60 cannot name a stream and is a frame encoding error. 2^60 itself
+// is the largest valid one.
+@(test)
+parse_rejects_stream_counts_past_2_60 :: proc(t: ^testing.T) {
+	for kind in ([]u8{0x12, 0x13, 0x16, 0x17}) {
+		frame: [16]u8
+		frame[0] = kind
+		n, ok := put_varint(frame[:], 1, u64(1) << 60)
+		testing.expect(t, ok)
+		_, pok := parse_frames(frame[:n])
+		testing.expect(t, pok, "2^60 is a valid stream count")
+		n, ok = put_varint(frame[:], 1, u64(1) << 60 + 1)
+		testing.expect(t, ok)
+		_, pok = parse_frames(frame[:n])
+		testing.expect(t, !pok, "a stream count past 2^60")
+	}
+}
+
+// STREAM_DATA_BLOCKED keeps the stream it names, so the connection can check
+// that stream's state (RFC 9000 section 19.13). DATA_BLOCKED and
+// STREAMS_BLOCKED are advisory and only elicit an acknowledgment.
+@(test)
+parse_keeps_the_stream_of_stream_data_blocked :: proc(t: ^testing.T) {
+	p, ok := parse_frames([]u8{0x15, 0x04, 0x0a, 0x15, 0x09, 0x00, 0x14, 0x05, 0x16, 0x02})
+	testing.expect(t, ok)
+	testing.expect(t, p.control_eliciting)
+	testing.expect_value(t, p.data_blocked_n, 2)
+	testing.expect_value(t, p.data_blocked[0], u64(4))
+	testing.expect_value(t, p.data_blocked[1], u64(9))
+	_, ok = parse_frames([]u8{0x15, 0x04})
+	testing.expect(t, !ok, "STREAM_DATA_BLOCKED without its limit")
+}
+
+// RFC 9000 section 19.3.1: ACK ranges are computed downward from the largest
+// acknowledged; a range or gap that would make a packet number negative is
+// FRAME_ENCODING_ERROR, as is a frame that ends inside a field.
+@(test)
+parse_rejects_bad_ack_ranges_and_truncation :: proc(t: ^testing.T) {
+	// Largest 10, delay 0, one more range, first range 2: [8, 10]; gap 1,
+	// range 3: [2, 5].
+	valid := []u8{0x02, 10, 0, 1, 2, 1, 3}
+	p, ok := parse_frames(valid)
+	testing.expect(t, ok && p.ack)
+	testing.expect_value(t, p.ack_n, 2)
+	testing.expect_value(t, p.ack_ranges[0], [2]u64{8, 10})
+	testing.expect_value(t, p.ack_ranges[1], [2]u64{2, 5})
+	for i in 1 ..< len(valid) {
+		_, ok = parse_frames(valid[:i])
+		testing.expect(t, !ok, "an ACK frame cut inside a field")
+	}
+	// The gap reaches packet 0 exactly, with a range of one packet.
+	p, ok = parse_frames([]u8{0x02, 10, 0, 1, 2, 6, 0})
+	testing.expect(t, ok)
+	testing.expect_value(t, p.ack_ranges[1], [2]u64{0, 0})
+	cases := [?][]u8 {
+		{0x02, 5, 0, 0, 6}, // first range past the largest
+		{0x02, 10, 0, 1, 2, 7, 0}, // gap below packet 0
+		{0x02, 10, 0, 1, 2, 1, 6}, // range below packet 0
+		{0x02, 1, 0, 1, 0, 0, 0}, // no room for any gap under packet 1
+	}
+	for c in cases {
+		_, ok = parse_frames(c)
+		testing.expect(t, !ok, "an ACK range below packet 0")
+	}
+	// ACK_ECN carries three counts after the ranges; each must be present.
+	ecn := []u8{0x03, 10, 0, 0, 2, 1, 2, 3}
+	p, ok = parse_frames(ecn)
+	testing.expect(t, ok && p.ack_ecn)
+	testing.expect_value(t, p.ecn_counts, ECN_Counts{ect0 = 1, ect1 = 2, ce = 3})
+	for i in 5 ..< len(ecn) {
+		_, ok = parse_frames(ecn[:i])
+		testing.expect(t, !ok, "an ACK_ECN frame without all three counts")
+	}
+}
+
+// RFC 9000 section 13.3: a lost BLOCKED frame is sent again only while the
+// limit it reported still holds; once the peer raised it there is nothing
+// to report.
+@(test)
+lost_blocked_frames_are_due_only_while_the_limit_holds :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.role = .Client
+	c.model.max_data = 1000
+	c.data_blocked = true
+	c.data_blocked_at = 1000
+	mark_retry(c, {data_blocked = true})
+	testing.expect(t, c.data_blocked_dirty)
+	c.data_blocked_dirty = false
+	c.model.max_data = 2000
+	mark_retry(c, {data_blocked = true})
+	testing.expect(t, !c.data_blocked_dirty)
+
+	c.peer_bidi_streams = 2
+	c.streams_blocked[0] = true
+	c.streams_blocked_at[0] = streams_limit(c, 0)
+	testing.expect_value(t, c.streams_blocked_at[0], u64(2))
+	mark_retry(c, {streams_blocked = {true, false}})
+	testing.expect(t, c.streams_blocked_dirty == [2]bool{true, false})
+	c.streams_blocked_dirty = {}
+	c.peer_bidi_streams = 3
+	mark_retry(c, {streams_blocked = {true, false}})
+	testing.expect(t, c.streams_blocked_dirty == [2]bool{})
+
+	buf, oe := open_local(c, 0)
+	testing.expect_value(t, oe, Connection_Error.None)
+	if buf == nil {
+		return
+	}
+	buf.send_limit = 600
+	buf.blocked = true
+	buf.blocked_at = stream_send_limit(c, buf)
+	testing.expect_value(t, buf.blocked_at, u64(600))
+	mark_retry(c, {id = 0, stream_blocked = true})
+	testing.expect(t, buf.blocked_dirty)
+	buf.blocked_dirty = false
+	buf.send_limit = 900
+	mark_retry(c, {id = 0, stream_blocked = true})
+	testing.expect(t, !buf.blocked_dirty)
+	// A packet that carried a BLOCKED frame and MAX_DATA still resends MAX_DATA.
+	mark_retry(c, {data_blocked = true, max_data = true})
+	testing.expect(t, c.max_data_dirty && !c.data_blocked_dirty)
+}
+
+// RFC 9000 section 12.4 puts no limit on how many frames of one kind a packet
+// carries. Frames past a full list stay in the payload, and the walk reads
+// every one of them in order.
+@(test)
+parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
+	frame: [2048]u8
+	at := 0
+	ok: bool
+	for i in 0 ..< 100 {
+		at, ok = encode_stream(frame[:], at, 4, u64(i), []u8{u8(i)}, false)
+		testing.expect(t, ok)
+		if i < 40 {
+			frame[at] = 0x11
+			at, _ = put_varint(frame[:], at + 1, 0)
+			at, _ = put_varint(frame[:], at, u64(1000 + i))
+		}
+		if i < 33 {
+			at, ok = encode_crypto(frame[:], at, u64(i), []u8{u8(i)})
+			testing.expect(t, ok)
+			at, ok = encode_reset(frame[:], at, u64(4 * i), u64(i), u64(i))
+			testing.expect(t, ok)
+			frame[at] = 0x05
+			at, _ = put_varint(frame[:], at + 1, u64(4 * i))
+			at, _ = put_varint(frame[:], at, u64(i))
+			frame[at] = 0x15
+			at, _ = put_varint(frame[:], at + 1, u64(4 * i))
+			at, _ = put_varint(frame[:], at, u64(i))
+		}
+		if i < 17 {
+			frame[at] = 0x19
+			at, _ = put_varint(frame[:], at + 1, u64(i))
+			frame[at] = 0x1a if i % 2 == 0 else 0x1b
+			for b in 0 ..< 8 {
+				frame[at + 1 + b] = u8(i)
+			}
+			at += 9
+			frame[at] = 0x18
+			at, _ = put_varint(frame[:], at + 1, u64(i))
+			at, _ = put_varint(frame[:], at, 0)
+			frame[at] = 8
+			for b in 0 ..< 8 + 16 {
+				frame[at + 1 + b] = u8(i)
+			}
+			at += 1 + 8 + 16
+		}
+	}
+	p: Parsed
+	p, ok = parse_frames(frame[:at])
+	testing.expect(t, ok)
+	testing.expect_value(t, p.stream_n, len(p.streams))
+	testing.expect_value(t, p.credit_n, len(p.credits))
+	testing.expect_value(t, p.retire_id_n, len(p.retire_ids))
+
+	n := 0
+	streams := Parsed_Walk {
+		chunk = p,
+	}
+	for f in walk_streams(&streams) {
+		testing.expect(t, f.id == 4 && f.offset == u64(n) && len(f.data) == 1 && f.data[0] == u8(n))
+		n += 1
+	}
+	testing.expect_value(t, n, 100)
+	n = 0
+	credits := Parsed_Walk {
+		chunk = p,
+	}
+	for f in walk_credits(&credits) {
+		testing.expect_value(t, f.value, u64(1000 + n))
+		n += 1
+	}
+	testing.expect_value(t, n, 40)
+	n = 0
+	cryptos := Parsed_Walk {
+		chunk = p,
+	}
+	for f in walk_cryptos(&cryptos) {
+		testing.expect(t, f.off == u64(n) && f.data[0] == u8(n))
+		n += 1
+	}
+	testing.expect_value(t, n, 33)
+	n = 0
+	resets := Parsed_Walk {
+		chunk = p,
+	}
+	for f in walk_resets(&resets) {
+		testing.expect(t, f.id == u64(4 * n) && f.final == u64(n) && f.error == u64(n))
+		n += 1
+	}
+	testing.expect_value(t, n, 33)
+	n = 0
+	stops := Parsed_Walk {
+		chunk = p,
+	}
+	for f in walk_stops(&stops) {
+		testing.expect(t, f.id == u64(4 * n) && f.error == u64(n))
+		n += 1
+	}
+	testing.expect_value(t, n, 33)
+	n = 0
+	blocked := Parsed_Walk {
+		chunk = p,
+	}
+	for id in walk_data_blocked(&blocked) {
+		testing.expect_value(t, id, u64(4 * n))
+		n += 1
+	}
+	testing.expect_value(t, n, 33)
+	n = 0
+	retires := Parsed_Walk {
+		chunk = p,
+	}
+	for sequence in walk_retire_ids(&retires) {
+		testing.expect_value(t, sequence, u64(n))
+		n += 1
+	}
+	testing.expect_value(t, n, 17)
+	n = 0
+	paths := Parsed_Walk {
+		chunk = p,
+	}
+	for f in walk_paths(&paths) {
+		testing.expect(t, f.response == (n % 2 == 1) && f.token[7] == u8(n))
+		n += 1
+	}
+	testing.expect_value(t, n, 17)
+	n = 0
+	ids := Parsed_Walk {
+		chunk = p,
+	}
+	for f in walk_new_ids(&ids) {
+		testing.expect(t, f.sequence == u64(n) && len(f.id) == 8 && f.id[0] == u8(n) && f.token[15] == u8(n))
+		n += 1
+	}
+	testing.expect_value(t, n, 17)
+
+	// A frame with a real encoding error past a full list still fails the
+	// whole payload.
+	frame[at] = 0x11
+	_, ok = parse_frames(frame[:at + 1])
+	testing.expect(t, !ok)
+}
+
+// Every frame a 1-RTT packet may carry, encoded whole, parses; each proper
+// prefix of it is a frame cut short, a FRAME_ENCODING_ERROR (RFC 9000
+// section 12.4). Each encoding names its length, so no prefix is a frame.
+@(test)
+parse_frames_rejects_every_truncation_and_bad_field :: proc(t: ^testing.T) {
+	cid_frame: [1 + 1 + 1 + 1 + 8 + 16]u8
+	cid_frame[0] = 0x18
+	cid_frame[1] = 1
+	cid_frame[2] = 0
+	cid_frame[3] = 8
+	for i in 4 ..< len(cid_frame) {
+		cid_frame[i] = u8(i)
+	}
+	frames := [?][]u8 {
+		{0x01},
+		{0x02, 0x0a, 0x00, 0x01, 0x00, 0x01, 0x02},
+		{0x03, 0x0a, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03},
+		{0x04, 0x04, 0x01, 0x02},
+		{0x05, 0x04, 0x01},
+		{0x06, 0x00, 0x02, 0xaa, 0xbb},
+		{0x07, 0x02, 0xaa, 0xbb},
+		{0x0e, 0x04, 0x01, 0x02, 0xaa, 0xbb},
+		{0x0f, 0x04, 0x01, 0x02, 0xaa, 0xbb},
+		{0x0a, 0x04, 0x02, 0xaa, 0xbb},
+		{0x10, 0x44, 0x00},
+		{0x11, 0x04, 0x44, 0x00},
+		{0x12, 0x05},
+		{0x13, 0x05},
+		{0x14, 0x05},
+		{0x15, 0x04, 0x05},
+		{0x16, 0x05},
+		{0x17, 0x05},
+		cid_frame[:],
+		{0x19, 0x01},
+		{0x1a, 1, 2, 3, 4, 5, 6, 7, 8},
+		{0x1b, 1, 2, 3, 4, 5, 6, 7, 8},
+		{0x1c, 0x01, 0x00, 0x02, 'h', 'i'},
+		{0x1d, 0x01, 0x02, 'h', 'i'},
+		{0x1e},
+	}
+	for frame in frames {
+		_, ok := parse_frames(frame)
+		testing.expectf(t, ok, "frame %x whole", frame)
+		for n in 1 ..< len(frame) {
+			_, ok = parse_frames(frame[:n])
+			testing.expectf(t, !ok, "frame %x cut at %d", frame, n)
+		}
+	}
+
+	bad := [?][]u8 {
+		// ACK: a first range larger than the largest acknowledged.
+		{0x02, 0x05, 0x00, 0x00, 0x06},
+		// ACK: a gap below packet number 0.
+		{0x02, 0x05, 0x00, 0x01, 0x04, 0x00, 0x00},
+		// ACK: a range below packet number 0.
+		{0x02, 0x05, 0x00, 0x01, 0x00, 0x00, 0x04},
+		// Frame types this endpoint does not know, and a two-byte encoding of
+		// PING (frame types are minimally encoded).
+		{0x1f},
+		{0x21},
+		{0x40, 0x01},
+		// STREAM data past the end of the packet.
+		{0x0e, 0x04, 0x00, 0x05, 0xaa},
+		// CRYPTO data past the end of the packet.
+		{0x06, 0x00, 0x03, 0xaa},
+		// NEW_CONNECTION_ID with a 21-byte connection ID, and with Retire Prior
+		// To past its Sequence Number.
+		{0x18, 0x01, 0x00, 21},
+		{0x18, 0x01, 0x02, 0x01, 0xaa},
+		// MAX_STREAMS above 2^60.
+		{0x12, 0xd0, 0, 0, 0, 0, 0, 0, 1},
+		{0x13, 0xd0, 0, 0, 0, 0, 0, 0, 1},
+		// A close reason past the end of the packet.
+		{0x1c, 0x01, 0x00, 0x03, 'h', 'i'},
+	}
+	for frame in bad {
+		_, ok := parse_frames(frame)
+		testing.expectf(t, !ok, "frame %x", frame)
+	}
+	p, ok := parse_frames([]u8{0x12, 0xd0, 0, 0, 0, 0, 0, 0, 0})
+	testing.expect(t, ok && p.max_streams_bidi && p.max_streams_bidi_value == u64(1) << 60)
+}
+
+// DATA_BLOCKED, STREAM_DATA_BLOCKED and STREAMS_BLOCKED are advisory: they
+// parse, change nothing, and make the packet ack-eliciting.
+@(test)
+parse_accepts_and_ignores_blocked_frames :: proc(t: ^testing.T) {
+	for frame in ([?][]u8{{0x14, 0x05}, {0x15, 0x04, 0x05}, {0x16, 0x05}, {0x17, 0x05}}) {
+		p, ok := parse_frames(frame)
+		testing.expect(t, ok)
+		testing.expect(t, p.control_eliciting)
+		testing.expect(t, !p.max_data && !p.max_stream_data && !p.max_streams_bidi && !p.max_streams_uni)
+	}
 }

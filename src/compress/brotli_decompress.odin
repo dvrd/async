@@ -44,8 +44,8 @@ brotli_decompress :: proc{brotli_decompress_from_bytes, brotli_decompress_from_c
 
 // Decodes the complete Brotli stream `input` into `output`, which is
 // overwritten and grown as needed with `allocator`. The limits are those of
-// `brotli_decompress_from_context`; the output is at most 64 MiB unless
-// `max_output_size` says otherwise.
+// `brotli_decompress_from_context`; the output is at most 64 MiB unless a
+// positive `max_output_size` says otherwise.
 brotli_decompress_from_bytes :: proc(output: ^[dynamic]u8, input: []u8, expected_output_size := -1, max_output_size := BROTLI_DEFAULT_MAX_OUTPUT_SIZE, allocator := context.allocator, max_table_bytes := BROTLI_DEFAULT_MAX_TABLE_BYTES) -> (err: Error) {
 	input := input
 	ctx := compress.init_context_from_slice(&input, output = output)
@@ -56,11 +56,12 @@ brotli_decompress_from_bytes :: proc(output: ^[dynamic]u8, input: []u8, expected
 // Decodes one complete Brotli stream from `z` into `z.output`, which is
 // overwritten. Bytes after the end of the stream are an error.
 //
-// The output never exceeds `max_output_size` (64 MiB unless given), nor
-// `expected_output_size` (or `z.size_unpacked`) when that is positive: a
-// stream that holds more fails with `.Output_Too_Short`. The output grows with the data decoded, not with
-// the lengths the stream declares. What was decoded before an error stays in
-// `z.output`.
+// The output never exceeds `max_output_size` (64 MiB unless given; zero
+// means that default, as an `Options` zero does in core:compress, and a
+// negative size is `.Incompatible_Options`), nor `expected_output_size` when
+// that is positive: a stream that holds more fails with `.Output_Too_Short`.
+// The output grows with the data decoded, not with the lengths the stream
+// declares. What was decoded before an error stays in `z.output`.
 //
 // The prefix-code tables of one meta-block never exceed `max_table_bytes`: a
 // meta-block that declares more trees fails with `.Table_Limit`.
@@ -73,7 +74,7 @@ brotli_decompress_from_context :: proc(z: ^compress.Context, expected_output_siz
 
 	expected := expected_output_size
 
-	limit := max_output_size
+	limit := max_output_size if max_output_size > 0 else BROTLI_DEFAULT_MAX_OUTPUT_SIZE
 
 	if expected > 0 {
 		if expected > limit {

@@ -165,13 +165,16 @@ WS_Session_Config :: struct {
 	// Above it ws_session_message_send returns .Capacity. Zero is
 	// WS_DEFAULT_OUTPUT_BYTES.
 	max_output_bytes:  int,
-	// Fragments of one received message, at most 65536. Zero is
-	// WS_DEFAULT_FRAGMENTS.
+	// Fragments of one received message, a guard against a flood of tiny
+	// or empty fragments. At most 65536 or max_message_bytes, whichever is
+	// larger: past one fragment per message byte the bound no longer guards
+	// anything max_message_bytes does not. Zero is WS_DEFAULT_FRAGMENTS.
 	max_fragments:     int,
 	// Without any received byte; one frame from its first byte; one
 	// fragmented message from its first fragment; one written frame without
 	// progress; the peer's Close after ours, and each step of the transport's
-	// teardown. Each at most 24 hours. Zero is WS_DEFAULT_IDLE_TIMEOUT,
+	// teardown. The idle and ping clocks stand still while a message waits
+	// for ws_session_message_next. Each at most 24 hours. Zero is WS_DEFAULT_IDLE_TIMEOUT,
 	// WS_DEFAULT_FRAME_TIMEOUT, WS_DEFAULT_MESSAGE_TIMEOUT,
 	// WS_DEFAULT_WRITE_TIMEOUT and WS_DEFAULT_CLOSE_TIMEOUT.
 	idle_timeout:      time.Duration,
@@ -650,6 +653,10 @@ ws_session_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> Error {
 		payload = s._message.message[:],
 	}
 	s._held, s._taken = false, true
+	if s._phase == .Open && !s._close_queued {
+		// The hold was the application's time, not the peer's silence.
+		ws_activity(s)
+	}
 	ws_flush_outside(s)
 
 	return {}
@@ -807,9 +814,9 @@ ws_session_valid :: proc(s: ^WS_Session) -> bool {
 // Returns the configuration with every zero field replaced by its default
 // (WS_DEFAULT_*, ping_interval half of idle_timeout, allocator
 // context.allocator), and whether the result is within bounds: sizes positive
-// and at most WS_MAX_MESSAGE_BYTES, at most 65536 fragments, every timeout
-// positive and at most WS_MAX_TIMEOUT, ping_interval WS_PING_OFF or in
-// [0, WS_MAX_TIMEOUT]. ws_connect_*, ws_dial_* and ws_accept_* run it
+// and at most WS_MAX_MESSAGE_BYTES, at most max(65536, max_message_bytes)
+// fragments, every timeout positive and at most WS_MAX_TIMEOUT, ping_interval
+// WS_PING_OFF or in [0, WS_MAX_TIMEOUT]. ws_connect_*, ws_dial_* and ws_accept_* run it
 // themselves; call it to validate a configuration early.
 ws_session_config_resolve :: proc(config: WS_Session_Config) -> (WS_Session_Config, bool) {
 	result := config
@@ -854,7 +861,7 @@ ws_session_config_resolve :: proc(config: WS_Session_Config) -> (WS_Session_Conf
 		result.max_output_bytes > 0 &&
 		result.max_output_bytes <= WS_MAX_MESSAGE_BYTES &&
 		result.max_fragments > 0 &&
-		result.max_fragments <= 65536 &&
+		result.max_fragments <= max(65536, result.max_message_bytes) &&
 		(result.ping_interval >= 0 || result.ping_interval == WS_PING_OFF) &&
 		result.ping_interval <= WS_MAX_TIMEOUT
 
@@ -962,7 +969,8 @@ ws_check_deadlines :: proc(s: ^WS_Session) -> bool {
 	if s._phase != .Open {
 		return false
 	}
-	if deadline_expired(r, s._idle) ||
+	paused := ws_idle_paused(s)
+	if (!paused && deadline_expired(r, s._idle)) ||
 	   deadline_expired(r, s._frame_deadline) ||
 	   deadline_expired(r, s._message_deadline) {
 		s._frame_deadline, s._message_deadline = {}, {}
@@ -973,7 +981,7 @@ ws_check_deadlines :: proc(s: ^WS_Session) -> bool {
 		ws_protocol_close(s, 1001, .Timeout)
 		return true
 	}
-	if s._ping_at != {} && deadline_expired(r, s._ping_at) {
+	if !paused && s._ping_at != {} && deadline_expired(r, s._ping_at) {
 		s._auto_ping = true
 		s._ping_at = deadline_after(r, s._config.ping_interval)
 		return true
@@ -990,8 +998,10 @@ ws_next_deadline :: proc(s: ^WS_Session) -> Deadline {
 	case .Opening:
 		wake = h2_earlier(wake, s._idle)
 	case .Open:
-		wake = h2_earlier(wake, s._idle)
-		wake = h2_earlier(wake, s._ping_at)
+		if !ws_idle_paused(s) {
+			wake = h2_earlier(wake, s._idle)
+			wake = h2_earlier(wake, s._ping_at)
+		}
 		wake = h2_earlier(wake, s._frame_deadline)
 		wake = h2_earlier(wake, s._message_deadline)
 	case .Closing:
@@ -1005,7 +1015,16 @@ ws_next_deadline :: proc(s: ^WS_Session) -> Deadline {
 	return wake
 }
 
-// Something arrived: the idle and ping timers start again.
+// Pull mode with a message held: the session reads nothing until the
+// application takes it, so the idle and ping timers, which measure the peer's
+// silence, stand still; ws_session_message_next starts them again.
+@(private)
+ws_idle_paused :: proc(s: ^WS_Session) -> bool {
+	return s._held && !s._close_queued
+}
+
+// Something arrived, or reading resumes after a held message: the idle and
+// ping timers start again.
 @(private)
 ws_activity :: proc(s: ^WS_Session) {
 	r := s._runtime
@@ -1066,6 +1085,16 @@ ws_read_pump :: proc(s: ^WS_Session) -> bool {
 				copy(dst, s._in[s._in_at:][:n])
 				if s._frame.masked {
 					websocket.mask_payload(dst, s._frame.masking_key, s._frame_offset)
+				}
+				if op := s._frame.opcode; op == .Text || op == .Binary || op == .Continuation {
+					// Text is checked as it arrives: the first ill-formed
+					// byte closes with 1007 before the rest of the frame is
+					// read (RFC 6455 section 8.1).
+					if failure := websocket.message_receive(&s._message, n); failure != nil {
+						s._close.message = failure
+						ws_protocol_close(s, 1007, .Invalid_Data)
+						return true
+					}
 				}
 			}
 			s._in_at += n
@@ -2096,7 +2125,7 @@ WS_Accept_Policy :: struct {
 }
 
 // A refused upgrade: answer it with status and headers (the 426 of an
-// unsupported version names version 13). status 0: not refused.
+// unsupported version names versions 13, 8 and 7). status 0: not refused.
 WS_Refusal :: struct {
 	status:       int,
 	upgrade:      websocket.Upgrade_Error,

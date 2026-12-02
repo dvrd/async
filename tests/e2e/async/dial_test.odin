@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:net"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import async "shared:async"
 
@@ -77,6 +78,173 @@ resolve_applies_policy :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, nil)
 	testing.expect_value(t, count, 1)
 	testing.expect_value(t, addresses[0], net.Endpoint{net.IP4_Loopback, 8443})
+
+	end_runtime(t, &r)
+}
+
+// A nameserver that answers the A question among the next two and leaves the
+// AAAA one unanswered.
+resolve_fake_answers_a_only :: proc(socket: net.UDP_Socket) {
+	for _ in 0 ..< 2 {
+		packet: [512]u8
+		n, from, error := net.recv_udp(socket, packet[:])
+		if error != nil || n < 17 {
+			return
+		}
+		at := 12
+		for at < n && packet[at] != 0 {
+			at += int(packet[at]) + 1
+		}
+		if at + 5 > n || int(packet[at + 1]) << 8 | int(packet[at + 2]) != 1 {
+			continue
+		}
+		size := at + 5
+		packet[2], packet[3], packet[7] = 0x81, 0x80, 1
+		answer := [16]u8{0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 127, 0, 0, 42}
+		copy(packet[size:], answer[:])
+		_, _ = net.send_udp(socket, packet[:size + 16], from)
+	}
+}
+
+// A dial asks A and AAAA at once by default. With A answered and AAAA silent,
+// the lookup returns A once Dial_Config.dns_resolution_delay has passed, not
+// after AAAA's attempt timeout. A negative delay is invalid.
+@(test)
+resolve_both_families_waits_the_resolution_delay :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	new_runtime(&r)
+	nameserver, bound := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	assert(bound == nil)
+	defer net.close(nameserver)
+	assert(net.set_option(nameserver, .Receive_Timeout, 5 * time.Second) == nil)
+	endpoint, named := net.bound_endpoint(nameserver)
+	assert(named == nil)
+	servers := []net.Endpoint{endpoint}
+	worker := thread.create_and_start_with_poly_data(nameserver, resolve_fake_answers_a_only)
+
+	config := async.Dial_Config {
+		host                 = "both.test",
+		port                 = 443,
+		nameservers          = servers,
+		dns_rounds           = 1,
+		dns_attempt_timeout  = 3 * time.Second,
+		dns_resolution_delay = 200 * time.Millisecond,
+	}
+	began := time.tick_now()
+	addresses, count, error := resolve_once(&r, config)
+	took := time.tick_since(began)
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect_value(t, error, nil)
+	testing.expect_value(t, count, 1)
+	testing.expect_value(t, addresses[0], net.Endpoint{net.IP4_Address{127, 0, 0, 42}, 443})
+	testing.expectf(t, took >= 200 * time.Millisecond && took < 2 * time.Second, "resolved in %v", took)
+
+	config.dns_resolution_delay = -1
+	_, _, error = resolve_once(&r, config)
+	testing.expect_value(t, error, async.Error(async.General_Error.Invalid_Config))
+
+	end_runtime(t, &r)
+}
+
+// A nameserver that answers the next two questions: A with two TEST-NET-1
+// addresses (RFC 5737; they drop every SYN) and AAAA with ::1.
+dial_fake_answers_silent_a_and_loopback_aaaa :: proc(socket: net.UDP_Socket) {
+	for _ in 0 ..< 2 {
+		packet: [512]u8
+		n, from, error := net.recv_udp(socket, packet[:])
+		if error != nil || n < 17 {
+			return
+		}
+		at := 12
+		for at < n && packet[at] != 0 {
+			at += int(packet[at]) + 1
+		}
+		if at + 5 > n {
+			continue
+		}
+		type := int(packet[at + 1]) << 8 | int(packet[at + 2])
+		size := at + 5
+		packet[2], packet[3] = 0x81, 0x80
+		if type == 1 {
+			packet[7] = 2
+			for last in ([]u8{1, 2}) {
+				answer := [16]u8{0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 192, 0, 2, last}
+				size += copy(packet[size:], answer[:])
+			}
+		} else {
+			packet[7] = 1
+			answer := [12]u8{0xc0, 12, 0, 28, 0, 1, 0, 0, 0, 0, 0, 16}
+			size += copy(packet[size:], answer[:])
+			// ::1
+			packet[size + 15] = 1
+			size += 16
+		}
+		_, _ = net.send_udp(socket, packet[:size], from)
+	}
+}
+
+// A name resolves to two silent IPv4 addresses and a listening ::1. The dial
+// races them as RFC 8305 asks: the families interleaved, so ::1 is the second
+// attempt, started 250 ms after the first while that one is still pending.
+// It connects well before the first attempt's share of the deadline (5 s of
+// 10 s) would have run out. A negative connect_attempt_delay is invalid.
+@(test)
+dial_races_past_a_silent_address :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	r: async.Runtime
+	new_runtime(&r)
+	listener, listen_error := net.listen_tcp({net.IP6_Loopback, 0})
+	if listen_error != nil {
+		testing.fail_now(t, "no IPv6 loopback listener")
+	}
+	defer net.close(listener)
+	live, _ := net.bound_endpoint(listener)
+	nameserver, bound := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	assert(bound == nil)
+	defer net.close(nameserver)
+	assert(net.set_option(nameserver, .Receive_Timeout, 5 * time.Second) == nil)
+	endpoint, named := net.bound_endpoint(nameserver)
+	assert(named == nil)
+	worker := thread.create_and_start_with_poly_data(nameserver, dial_fake_answers_silent_a_and_loopback_aaaa)
+
+	client := new(Peer, allocator)
+	defer free(client, allocator)
+	client.client = true
+	client.dial = {
+		host        = "race.test",
+		port        = live.port,
+		nameservers = []net.Endpoint{endpoint},
+		dns_rounds  = 1,
+	}
+	start := time.tick_now()
+	peer_dial(client, &r)
+
+	accepted, _, accept_error := net.accept_tcp(listener)
+	elapsed := time.tick_since(start)
+	testing.expect_value(t, accept_error, net.Accept_Error.None)
+	if accept_error == .None {
+		net.close(accepted)
+	}
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
+	peer_expect_no_error(t, "client", client)
+	testing.expect_value(t, client.handshakes, 1)
+	testing.expectf(t, elapsed < 2 * time.Second, "connected %v after the dial began", elapsed)
+
+	invalid := new(Peer, allocator)
+	defer free(invalid, allocator)
+	invalid.dial = {
+		host                  = "127.0.0.1",
+		port                  = live.port,
+		connect_attempt_delay = -1,
+	}
+	peer_dial(invalid, &r)
+	testing.expect(t, sync.sema_wait_with_timeout(&invalid.finished, 10 * time.Second))
+	testing.expect_value(t, invalid.begin_error, async.Error(async.General_Error.Invalid_Config))
 
 	end_runtime(t, &r)
 }
@@ -308,4 +476,52 @@ dial_nil_roots_use_the_platform_roots :: proc(t: ^testing.T) {
 
 	end_runtime(t, &r)
 	testing.expect(t, async.certificate_destroy(store) == nil)
+}
+
+// A TLS dial to a plaintext HTTP server: the first record type, 'H' (0x48),
+// is no TLS content type, so the handshake fails at once with a TLS cause
+// (RFC 8446 section 5: an unexpected record type ends the connection), well
+// before the dial's deadline.
+@(test)
+dial_tls_to_a_plaintext_http_server_fails_at_once :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	roots := new(async.Cert_Pool, allocator)
+	defer free(roots, allocator)
+	if added, roots_error := async.cert_pool_parse(roots, ROOT, allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer async.cert_pool_destroy(roots)
+	r: async.Runtime
+	new_runtime(&r)
+	listener, port := loopback_listener()
+	defer net.close(listener)
+
+	client := new(Peer, allocator)
+	defer free(client, allocator)
+	client.client = true
+	client.timeout = 10 * time.Second
+	client.dial = {
+		host = "127.0.0.1",
+		port = port,
+		tls = async.Dial_TLS{server_name = SERVER_NAME, root_cas = roots},
+	}
+	start := time.tick_now()
+	peer_dial(client, &r)
+
+	accepted, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	defer net.close(accepted)
+	answer := "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+	_, _ = net.send_tcp(accepted, transmute([]u8)answer)
+
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
+	elapsed := time.tick_since(start)
+	testing.expectf(t, async.is_network_error(client.finish_error), "dial_finish: %v", client.finish_error)
+	testing.expectf(t, client.finish_error != .Deadline_Exceeded, "dial_finish: %v", client.finish_error)
+	testing.expectf(t, client.tls_error != nil, "stream_failure(...).tls: %v", client.tls_error)
+	testing.expectf(t, elapsed < 3 * time.Second, "failed after %v", elapsed)
+	testing.expect(t, client.quiescent_at_done)
+
+	end_runtime(t, &r)
 }

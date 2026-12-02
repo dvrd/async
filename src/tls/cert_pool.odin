@@ -81,6 +81,10 @@ cert_pool_add_der :: proc(
 	return {}
 }
 
+// Adds a bundle's certificates after those the pool holds, as Go's
+// AppendCertsFromPEM: a pool takes any number of bundles, all with the
+// allocator of its first. A bundle that fails adds none of its certificates
+// and leaves the earlier ones in place.
 @(private)
 engine_cert_pool_parse :: proc(
 	pool: ^Cert_Pool,
@@ -90,7 +94,11 @@ engine_cert_pool_parse :: proc(
 	added: bool,
 	failure: Error,
 ) {
-	if pool == nil || pool.allocator.procedure != nil {
+	if pool == nil {
+		return false, .Invalid_State
+	}
+	if pool.allocator.procedure != nil && pool.allocator != allocator {
+		// The pool frees every certificate with one allocator.
 		return false, .Invalid_State
 	}
 
@@ -98,9 +106,21 @@ engine_cert_pool_parse :: proc(
 		return false, .Bundle_Oversized
 	}
 
+	start := pool.count
+	fresh := pool.allocator.procedure == nil
 	pool.allocator = allocator
 	success := false
-	defer if !success do cert_pool_destroy(pool)
+	defer if !success {
+		for i in start ..< pool.count {
+			x509.destroy(&pool.certificates[i], pool.allocator)
+			pem.block_delete(pool.blocks[i])
+			pool.certificates[i], pool.roots[i], pool.blocks[i] = {}, nil, nil
+		}
+		pool.count = start
+		if fresh {
+			pool.allocator = {}
+		}
+	}
 
 	rest := data
 	for len(rest) > 0 {
@@ -136,21 +156,25 @@ engine_cert_pool_parse :: proc(
 	}
 	// A bundle without a certificate adds none: Go's AppendCertsFromPEM
 	// returns false, and so does this, without an error.
-	if pool.count == 0 do return false, nil
+	if pool.count == start do return false, nil
 
 	success = true
 	return true, nil
 }
 
+// The file's bundle, added with the pool's allocator, or context.allocator
+// for a pool that holds none yet.
 @(private)
 engine_cert_pool_load_file :: proc(pool: ^Cert_Pool, path: string) -> (added: bool, failure: Error) {
-	if pool == nil || pool.allocator.procedure != nil {
+	if pool == nil {
 		return false, .Invalid_State
 	}
 	data, read_err := root_bundle_read(path)
 	if read_err != nil do return false, read_err
 	defer delete(data)
-	return engine_cert_pool_parse(pool, data)
+	allocator := pool.allocator
+	if allocator.procedure == nil do allocator = context.allocator
+	return engine_cert_pool_parse(pool, data, allocator)
 }
 
 // Reads one bundle of at most MAX_ROOT_BUNDLE_SIZE bytes with context.allocator.
@@ -491,8 +515,10 @@ Trust roots behind the package's `Error`.
 
 // cert_pool_parse adds the certificates of a PEM bundle to the pool and says
 // whether it added any, as Go's AppendCertsFromPEM does: a bundle without a
-// certificate is false and no error. The error is a malformed bundle
-// (pem.Error, x509.Error), a bound (Limit_Exceeded) or the pool's state.
+// certificate is false and no error. A pool takes any number of bundles; each
+// after the first uses the same allocator, else Invalid_State. The error is a
+// malformed bundle (pem.Error, x509.Error), a bound (Limit_Exceeded) or the
+// pool's state, and a bundle that fails adds none of its certificates.
 @(require_results)
 cert_pool_parse :: proc(pool: ^Cert_Pool, data: []u8, allocator := context.allocator) -> (added: bool, failure: Error) {
 	added, failure = engine_cert_pool_parse(pool, data, allocator)

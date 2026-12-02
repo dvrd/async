@@ -4,6 +4,7 @@ import "core:bytes"
 import "core:crypto"
 import "core:crypto/aes"
 import "core:crypto/ecdh"
+import "core:crypto/ecdsa"
 import "core:crypto/hmac"
 import "core:crypto/rsa"
 import "core:crypto/x509"
@@ -64,6 +65,11 @@ tls12_server_hello_cipher :: proc(message: []u8) -> (u16, bool) {
 
 @(private)
 tls12_server_hello_accept :: proc(conn: ^Conn, message: []u8) -> Error {
+	// RFC 8446 section 4.1.4: the ServerHello after a HelloRetryRequest
+	// negotiates the version the retry did, TLS 1.3.
+	if conn.retry_transcript_size != 0 {
+		return server_hello_fail(conn, .Unsupported_TLS_Version)
+	}
 	if len(message) > len(conn.tls12.server_hello) {
 		return server_hello_fail(conn, .Message_Oversized)
 	}
@@ -167,8 +173,10 @@ tls12_client_establish :: proc(conn: ^Conn) -> Error {
 		return handshake_fail(conn, parse_error)
 	}
 	defer server_certificates_destroy(&certs, conn.allocator)
-	groups := [?]Named_Group{.X25519, .Secp256r1}
-	schemes := [?]Signature_Scheme{.Rsa_Pss_Rsae_Sha256, .Ecdsa_Secp256r1_Sha256, .Rsa_Pkcs1_Sha256}
+	// What the dual hello's supported_groups and signature_algorithms offer a
+	// TLS 1.2 server (Ed25519 is TLS 1.3's alone here).
+	groups := COMPATIBLE_GROUPS_LISTED
+	schemes := TLS12_SIGNATURE_SCHEMES
 	view, authenticated := tls12_authenticate_server_key_exchange(
 		&certs,
 		exchange,
@@ -176,8 +184,8 @@ tls12_client_establish :: proc(conn: ^Conn) -> Error {
 		conn.tls12.client_random,
 		conn.tls12.server_random,
 		conn.tls12.cipher,
-		groups[:],
-		schemes[:],
+		groups,
+		schemes,
 		time.now(),
 		conn.allocator,
 	)
@@ -203,6 +211,8 @@ tls12_client_establish :: proc(conn: ^Conn) -> Error {
 		curve, point_len = .X25519, 32
 	} else if view.group == .Secp256r1 {
 		curve, point_len = .SECP256R1, 65
+	} else if view.group == .Secp384r1 {
+		curve, point_len = .SECP384R1, 97
 	} else {
 		return handshake_fail(conn, .Authentication_Failed)
 	}
@@ -211,20 +221,22 @@ tls12_client_establish :: proc(conn: ^Conn) -> Error {
 	if !ecdh.private_key_generate(&private, curve) {
 		return handshake_fail(conn, .Key_Derivation_Failed)
 	}
-	public_point: [65]u8
+	public_point: [97]u8
 	ecdh.private_key_public_bytes(&private, public_point[:point_len])
 	peer: ecdh.Public_Key
 	defer ecdh.public_key_clear(&peer)
 	if !ecdh.public_key_set_bytes(&peer, curve, view.public_key) {
 		return handshake_fail(conn, .Authentication_Failed)
 	}
-	premaster: [32]u8
-	defer crypto.zero_explicit(&premaster, size_of(premaster))
-	if !ecdh.ecdh(&private, &peer, premaster[:]) {
+	// The x-coordinate: 32 bytes for X25519 and P-256, 48 for P-384.
+	premaster_storage: [48]u8
+	defer crypto.zero_explicit(&premaster_storage, size_of(premaster_storage))
+	premaster := premaster_storage[:ecdh.SHARED_SECRET_SIZES[curve]]
+	if !ecdh.ecdh(&private, &peer, premaster) {
 		return handshake_fail(conn, .Key_Derivation_Failed)
 	}
 
-	cke: [4 + 1 + 65]u8
+	cke: [4 + 1 + 97]u8
 	body_len := 1 + point_len
 	cke[0] = 16
 	cke[1], cke[2], cke[3] = 0, 0, u8(body_len)
@@ -233,7 +245,7 @@ tls12_client_establish :: proc(conn: ^Conn) -> Error {
 	cke_size := 5 + point_len
 	transcript_update(&transcript, cke[:cke_size])
 	client_hash := transcript_snapshot(&transcript)
-	master, schedule_error := tls12_extended_master_secret(premaster[:], client_hash)
+	master, schedule_error := tls12_extended_master_secret(premaster, client_hash)
 	defer crypto.zero_explicit(&master, size_of(master))
 	if schedule_error != .None {
 		return handshake_fail(conn, .Key_Derivation_Failed)
@@ -1174,7 +1186,23 @@ tls12_finished_verify :: proc(
 @(private)
 TLS12_MAX_SIGNATURE_SIZE :: rsa.MODULUS_MAX_SIZE / 8
 @(private)
-TLS12_MAX_SERVER_KEY_EXCHANGE_SIZE :: 4 + 4 + 65 + 4 + TLS12_MAX_SIGNATURE_SIZE
+TLS12_MAX_SERVER_KEY_EXCHANGE_SIZE :: 4 + 4 + 97 + 4 + TLS12_MAX_SIGNATURE_SIZE
+
+// The ServerKeyExchange signatures the dual hello's signature_algorithms
+// lets a TLS 1.2 server choose: COMPATIBLE_HELLO_SIGNATURE_SCHEMES without
+// Ed25519, which RFC 8422 ties to its own certificate type.
+@(rodata)
+@(private)
+TLS12_SIGNATURE_SCHEMES := []Signature_Scheme {
+	.Ecdsa_Secp256r1_Sha256,
+	.Rsa_Pss_Rsae_Sha256,
+	.Rsa_Pkcs1_Sha256,
+	.Ecdsa_Secp384r1_Sha384,
+	.Rsa_Pss_Rsae_Sha384,
+	.Rsa_Pss_Rsae_Sha512,
+	.Rsa_Pkcs1_Sha384,
+	.Rsa_Pkcs1_Sha512,
+}
 @(private)
 TLS12_SERVER_KEY_EXCHANGE_TYPE :: u8(12)
 
@@ -1225,8 +1253,8 @@ tls12_server_certificates_parse :: proc(
 	return certs, {}
 }
 
-// RFC8422 section5.4: named X25519/P256 only; P256 must be uncompressed and
-// on curve. X25519 decoding accepts its32-byte u-coordinate; the eventual ECDH
+// RFC8422 section5.4: named X25519/P256/P384 only; the NIST curves must be
+// uncompressed and on curve. X25519 decoding accepts its32-byte u-coordinate; the eventual ECDH
 // operation MUST reject an all-zero shared secret (core:crypto/ecdh does so).
 // Signatures are bounded to the existing native RSA4096/P256 profile. This pure
 // syntax/offers decoder returns an UNAUTHENTICATED view and performs no ECDH.
@@ -1251,6 +1279,9 @@ tls12_server_key_exchange_parse :: proc(
 	case .Secp256r1:
 		if size != 65 {return {}, .Invalid_Point}
 		curve = .SECP256R1
+	case .Secp384r1:
+		if size != 97 {return {}, .Invalid_Point}
+		curve = .SECP384R1
 	case:
 		return {}, .Unsupported_Curve
 	}
@@ -1263,10 +1294,7 @@ tls12_server_key_exchange_parse :: proc(
 	at := 8+size
 	view.parameters = message[4:at]
 	view.scheme = Signature_Scheme(authentication_u16(message, at)); at += 2
-	#partial switch view.scheme {
-	case .Rsa_Pkcs1_Sha256, .Rsa_Pss_Rsae_Sha256, .Ecdsa_Secp256r1_Sha256:
-	case: return {}, .Unsupported_Signature
-	}
+	if !tls12_scheme_offered(TLS12_SIGNATURE_SCHEMES, view.scheme) {return {}, .Unsupported_Signature}
 	if !tls12_scheme_offered(offered_schemes, view.scheme) {return {}, .Unoffered_Signature}
 	signature_size := int(authentication_u16(message, at)); at += 2
 	if signature_size < 1 || signature_size > TLS12_MAX_SIGNATURE_SIZE || signature_size != len(message)-at {
@@ -1300,7 +1328,7 @@ tls12_verify_server_key_exchange :: proc(
 		return {}, .Invalid_Certificate_Usage
 	}
 	if cipher_suite == TLS12_ECDHE_RSA_AES128_GCM_SHA256 {
-		if leaf.public_key_algorithm != .RSA || (view.scheme != .Rsa_Pkcs1_Sha256 && view.scheme != .Rsa_Pss_Rsae_Sha256) {
+		if leaf.public_key_algorithm != .RSA || SIGNATURE_SCHEME_TO_X509_PUBLIC_KEY[view.scheme] != .RSA {
 			return {}, .Cipher_Key_Mismatch
 		}
 		// RFC9325 section4.5 requires at least2048 RSA bits for authentication.
@@ -1309,11 +1337,15 @@ tls12_verify_server_key_exchange :: proc(
 			return {}, .Invalid_Public_Key
 		}
 	} else if cipher_suite == TLS12_ECDHE_ECDSA_AES128_GCM_SHA256 {
-		if leaf.public_key_algorithm != .ECDSA_P256 || view.scheme != .Ecdsa_Secp256r1_Sha256 {
+		// In TLS 1.2 an ECDSA scheme names the hash only (RFC 5246 section
+		// 7.4.1.4.1): a P-384 key may sign with SHA-256, as Go's server does.
+		key := SIGNATURE_SCHEME_TO_X509_PUBLIC_KEY[view.scheme]
+		if key != .ECDSA_P256 && key != .ECDSA_P384 ||
+		   leaf.public_key_algorithm != .ECDSA_P256 && leaf.public_key_algorithm != .ECDSA_P384 {
 			return {}, .Cipher_Key_Mismatch
 		}
 	} else {return {}, .Cipher_Key_Mismatch}
-	signed: [64 + 4 + 65]u8
+	signed: [64 + 4 + 97]u8
 	for value, i in client_random {signed[i] = value}
 	for value, i in server_random {signed[32+i] = value}
 	copy(signed[64:], view.parameters)
@@ -1326,6 +1358,14 @@ tls12_verify_server_key_exchange :: proc(
 			return {}, .Invalid_Public_Key
 		}
 		valid = rsa.verify_pkcs1(&key, .SHA256, message_to_verify, view.signature)
+	} else if leaf.public_key_algorithm == .ECDSA_P256 || leaf.public_key_algorithm == .ECDSA_P384 {
+		curve := ecdsa.Curve.SECP256R1 if leaf.public_key_algorithm == .ECDSA_P256 else .SECP384R1
+		key: ecdsa.Public_Key
+		defer ecdsa.public_key_clear(&key)
+		if !ecdsa.public_key_set_bytes(&key, curve, leaf.ec_point) {
+			return {}, .Invalid_Public_Key
+		}
+		valid = ecdsa.verify_asn1(&key, SIGNATURE_SCHEME_HASH[view.scheme], message_to_verify, view.signature)
 	} else {
 		verified, cause := authentication_signature_check(leaf, view.scheme, message_to_verify, view.signature)
 		if cause != nil {return {}, cause}
@@ -1336,7 +1376,8 @@ tls12_verify_server_key_exchange :: proc(
 }
 
 // Atomic native-policy entrypoint: first authenticate the complete leaf-first
-// chain/name/time/usage, then bind the exact SKE to the selected key/cipher.
+// chain/name/time/usage (unless config.insecure_skip_verify), then bind the
+// exact SKE to the selected key/cipher.
 // Roots, certificates, message and offer slices must remain stable/immutable
 // throughout. Caller retains certificate/message ownership on every path.
 @(private)
@@ -1351,8 +1392,12 @@ tls12_authenticate_server_key_exchange :: proc(
 	now: time.Time,
 	allocator := context.allocator,
 ) -> (TLS12_Server_Key_Exchange, Error) {
-	if cause := engine_verify_server_certificates(certs, config.server_name, config.root_cas, now, allocator); cause != nil {
-		return {}, cause
+	// insecure_skip_verify skips the chain as in TLS 1.3; the
+	// ServerKeyExchange signature is still checked with the leaf's key.
+	if !config.insecure_skip_verify {
+		if cause := engine_verify_server_certificates(certs, config.server_name, config.root_cas, now, allocator); cause != nil {
+			return {}, cause
+		}
 	}
 	return tls12_verify_server_key_exchange(certs, message, client_random, server_random, cipher_suite, offered_groups, offered_schemes)
 }

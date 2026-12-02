@@ -204,6 +204,21 @@ measurement_corruption_aborts_promptly :: proc(t: ^testing.T) {
 	)
 }
 @(test)
+measurement_bounds_errors_over_the_whole_phase :: proc(t: ^testing.T) {
+	// One early transport error does not end a phase while it runs...
+	early := tool.Aggregate{requests = 5, errors = 1}
+	testing.expect(t, !tool.measure_should_abort(&early, false))
+	// ...but a phase that ends with more than a tenth of errors is aborted.
+	testing.expect(t, tool.measure_should_abort(&early, true))
+	sparse := tool.Aggregate{requests = 200, errors = 20}
+	testing.expect(t, !tool.measure_should_abort(&sparse, false) && !tool.measure_should_abort(&sparse, true))
+	dense := tool.Aggregate{requests = tool.GENERATOR_ERROR_SAMPLE_MIN, errors = tool.GENERATOR_ERROR_SAMPLE_MIN / 10 + 1}
+	testing.expect(t, tool.measure_should_abort(&dense, false))
+	// A wrong answer aborts at once.
+	corrupt := tool.Aggregate{requests = 1, errors = 1, payload_errors = 1}
+	testing.expect(t, tool.measure_should_abort(&corrupt, false))
+}
+@(test)
 exchange_preserves_admission_and_cutoff :: proc(t: ^testing.T) {
 	f := fixture()
 	defer finish(f)

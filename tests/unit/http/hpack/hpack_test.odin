@@ -1786,6 +1786,47 @@ hpack_discard_mode_copy_is_bounded :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.error, .Limit_Exceeded)
 }
 
+// A literal that outgrows the section after its name and value were copied is
+// applied again in discard mode: what the first try charged is given back, so
+// the representation costs its copies once and a copy budget that covers them
+// once lets the entry reach the table.
+@(test)
+hpack_discard_retry_charges_once :: proc(t: ^testing.T) {
+	limits := DEFAULT_LIMITS
+	// Name 10 + value 34 + 32 overhead outgrows 64 decoded field octets but
+	// fits an 80-octet table, which a string of the whole 64-octet scratch
+	// would not: the block is decoded again in discard mode.
+	limits.decoded_field_bytes = 64
+	limits.table_bytes = 80
+	// Two copies of the 44 octets (into the scratch, then into the table).
+	limits.copied_bytes = 88
+	d: Decoder
+	s: Field_Section
+	testing.expect_value(t, decoder_init(&d, limits, 80, rt.heap_allocator()), nil)
+	defer decoder_destroy(&d)
+	testing.expect_value(t, section_init(&s, limits, rt.heap_allocator()), nil)
+	defer section_destroy(&s)
+
+	block := make([dynamic]u8, 0, 47, rt.heap_allocator())
+	defer delete(block)
+	append(&block, 0x40, 0x0a)
+	append(&block, ..transmute([]u8)string("x-abcdefgh"))
+	append(&block, 0x22)
+	for _ in 0 ..< 34 {
+		append(&block, 'v')
+	}
+	first := block_test_decode(&d, &s, block[:])
+	testing.expect_value(t, first.status, Block_Status.Ready)
+	testing.expect(t, first.oversized, "the fields were dropped")
+	testing.expect_value(t, d._copied, u64(88))
+	testing.expect_value(t, d._table._count, 1)
+	testing.expect_value(t, section_reset(&s), nil)
+
+	// The compression context survived: the next block names the entry.
+	second := block_test_decode(&d, &s, []u8{0x82})
+	testing.expect_value(t, second.status, Block_Status.Ready)
+}
+
 // Fixed seed, bounded rounds: valid blocks from the encoder, then flipped,
 // inserted and truncated copies, and raw noise, decoded against small limits.
 // The decoder must return an error or a section within its limits, and never
@@ -2825,5 +2866,64 @@ hpack_block_ring_roundtrip_random :: proc(t: ^testing.T) {
 		section_destroy(&s)
 		decoder_destroy(&d)
 		encoder_destroy(&e)
+	}
+}
+
+// A "cookie bomb": one table entry of about 4 KiB, then a thousand one-octet
+// references to it, which would decode to about 4 MB from a 5 KB block. The
+// section is dropped once it outgrows decoded_field_bytes, without copying
+// past the decoder's copy budget, and the table is kept, so the next block
+// still decodes against it (RFC 9113 section 10.5.1, RFC 7541 section 7.3).
+@(test)
+hpack_one_large_entry_referenced_many_times_is_dropped :: proc(t: ^testing.T) {
+	VALUE :: 4000
+	limits := DEFAULT_LIMITS
+	limits.fields = MAX_FIELDS
+	d: Decoder
+	s: Field_Section
+	testing.expect_value(t, decoder_init(&d, limits, 4096, rt.heap_allocator()), nil)
+	defer decoder_destroy(&d)
+	testing.expect_value(t, section_init(&s, limits, rt.heap_allocator()), nil)
+	defer section_destroy(&s)
+
+	block := make([dynamic]u8, 0, 6000, rt.heap_allocator())
+	defer delete(block)
+	// Literal with incremental indexing, static name 32 (cookie), then the
+	// value length as a 7-bit prefix integer (RFC 7541 section 5.1).
+	append(&block, 0x40 | 32, 0x7f)
+	rest := VALUE - 127
+	for rest >= 128 {
+		append(&block, u8(rest % 128) | 0x80)
+		rest /= 128
+	}
+	append(&block, u8(rest))
+	for index in 0 ..< VALUE {
+		append(&block, 'a' + u8(index % 26))
+	}
+	// Index 62 is the newest dynamic entry: the cookie just inserted.
+	for _ in 0 ..< 1000 {
+		append(&block, 0x80 | 62)
+	}
+	testing.expect(t, len(block) <= int(limits.encoded_block_bytes))
+
+	first := block_test_decode(&d, &s, block[:])
+	testing.expect_value(t, first.status, Block_Status.Ready)
+	testing.expect_value(t, first.error, nil)
+	testing.expect(t, first.oversized, "the section was not dropped")
+	fields, ready := section_fields(&s)
+	testing.expect(t, ready && len(fields) == 0)
+	testing.expect(t, d._copied <= decoder_copy_budget(limits), "copied past the budget")
+	testing.expect_value(t, d._table._count, 1)
+	testing.expect_value(t, section_reset(&s), nil)
+
+	second := block_test_decode(&d, &s, []u8{0x80 | 62})
+	testing.expect_value(t, second.status, Block_Status.Ready)
+	testing.expect(t, !second.oversized)
+	fields, ready = section_fields(&s)
+	testing.expect(t, ready && len(fields) == 1)
+	if len(fields) == 1 {
+		testing.expect_value(t, fields[0].name, "cookie")
+		testing.expect_value(t, len(fields[0].value), VALUE)
+		testing.expect(t, fields[0].value[:3] == "abc")
 	}
 }

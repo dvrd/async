@@ -29,6 +29,16 @@ server_config_fills_defaults_and_refuses_http3_without_tls :: proc(t: ^testing.T
 	testing.expect_value(t, resolved.memory_limit, i64(0))
 	_, valid = server_config_resolve(nil, {memory_limit = -1})
 	testing.expect(t, !valid, "a negative memory limit")
+	// max_connection_duration: off by default, negative refused, and the
+	// derived default of each protocol's own.
+	testing.expect_value(t, resolved.max_connection_duration, time.Duration(0))
+	_, valid = server_config_resolve(nil, {max_connection_duration = -1})
+	testing.expect(t, !valid, "a negative max_connection_duration")
+	aged, aged_valid := server_config_resolve(nil, {max_connection_duration = time.Minute, http2 = {max_connection_duration = time.Second}})
+	testing.expect(t, aged_valid, "an explicit max_connection_duration")
+	testing.expect_value(t, aged.http1.max_connection_duration, time.Minute)
+	testing.expect_value(t, aged.http2.max_connection_duration, time.Second)
+	testing.expect_value(t, aged.http3.max_connection_duration, time.Minute)
 	resolved, valid = server_config_resolve(nil, {memory_limit = 4096})
 	testing.expect(t, valid && resolved.memory_limit == 4096, "an explicit memory limit")
 	_, valid = server_config_resolve(nil, {http3 = {handshake_admit = server_test_handshake_admit}})
@@ -181,6 +191,27 @@ server_request_accessors_read_each_protocol :: proc(t: ^testing.T) {
 	testing.expect_value(t, request_protocol(r), Protocol.H3)
 	testing.expect_value(t, request_method(r), "HEAD")
 	testing.expect_value(t, request_path(r), "/h3")
+}
+
+// response_deadline reaches HTTP/1.1 (h1_response_deadline) and HTTP/2; on
+// HTTP/3 it changes nothing and says .None. A closed HTTP/1.1 request says
+// why it closed.
+@(test)
+server_response_deadline_outside_http2 :: proc(t: ^testing.T) {
+	testing.expect_value(t, response_deadline(nil, {}), Error(.Not_Initialized))
+	h1: H1_Request
+	response := Server_Response {
+		_request = {_via = Server_H1{nil, &h1}},
+	}
+	// The HTTP/1.1 connection's own call answers: no connection here.
+	testing.expect_value(t, response_deadline(&response, {at = 1}), Error(.Not_Initialized))
+	response._request._closed = true
+	testing.expect_value(t, response_deadline(&response, {}), Error(.Handle_Closed))
+	h3: H3_Request
+	response = {
+		_request = {_via = Server_H3{nil, &h3}},
+	}
+	testing.expect_value(t, response_deadline(&response, {at = 1}), nil)
 }
 
 Server_Test_Calls :: struct {
@@ -371,6 +402,22 @@ server_holds_a_request_it_answered :: proc(t: ^testing.T) {
 	testing.expect(t, !conn.active && seen.calls == 1, "released when the connection ended")
 }
 
+// Server_Config.no_continue turns the automatic 100 (Continue) off over every
+// protocol; a protocol's own setting stays when the server's is off.
+@(test)
+server_no_continue_reaches_every_protocol :: proc(t: ^testing.T) {
+	resolved, valid := server_config_resolve(nil, {no_continue = true})
+	testing.expect(t, valid, "valid")
+	testing.expect(t, resolved.http1.no_continue, "HTTP/1.1 sends no 100")
+	testing.expect(t, resolved.http2.no_continue, "HTTP/2 sends no 100")
+	testing.expect(t, resolved.http3.no_continue, "HTTP/3 sends no 100")
+	resolved, _ = server_config_resolve(nil, {})
+	testing.expect(t, !resolved.http1.no_continue && !resolved.http2.no_continue && !resolved.http3.no_continue, "off by default")
+	resolved, _ = server_config_resolve(nil, {http2 = {no_continue = true}})
+	testing.expect(t, resolved.http2.no_continue, "a protocol's own setting stays")
+	testing.expect(t, !resolved.http1.no_continue && !resolved.http3.no_continue, "and reaches no other protocol")
+}
+
 // Server_Config.websocket advertises extended CONNECT on HTTP/2 and HTTP/3,
 // and ws_accept refuses what is not a request record.
 @(test)
@@ -553,6 +600,10 @@ server_h3_handshakes_share_the_cap_and_the_memory_limit :: proc(t: ^testing.T) {
 	idle.phase = .Serve_H1
 	idle.h1._self = &idle.h1
 	idle.h1._phase = .Head
+	// What the connection's task publishes when its resume returns.
+	idle.protocol = .HTTP1
+	idle.serving = true
+	idle.idle = server_connection_idle(idle)
 	s._connections = make([dynamic]^Server_Connection)
 	defer delete(s._connections)
 	append(&s._connections, idle)

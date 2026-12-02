@@ -238,6 +238,35 @@ failed_begin_keeps_its_failure :: proc(t: ^testing.T) {
 	testing.expect(t, restarted, "the TLS failure is kept, a new begin may start, destroy zeroes it")
 }
 
+// Closing a Stream that failed keeps its failure: an operation after the
+// close reports what broke it, not .Handle_Closed.
+@(test)
+stream_close_keeps_a_failure :: proc(t: ^testing.T) {
+	_, error, kept := run_on_task(t, proc(p: ^Wait_Probe) {
+		s := new(Stream)
+		defer free(s)
+		b := new(Stream_Bridge)
+		defer free(b)
+		b.close_submitted, b.close_done, b.abandoned = true, true, true
+		s^ = {
+			kind     = .TCP,
+			_self    = s,
+			_runtime = &p.r,
+			_task    = &p.task,
+			_phase   = .Failed,
+			_error   = .Deadline_Exceeded,
+			_bridge  = b,
+		}
+		p.error = stream_close(s, {})
+		buffer: [4]u8
+		_, read := stream_read(s, buffer[:], {})
+		_, write := stream_write(s, buffer[:], {})
+		p.flag = read == Error(.Deadline_Exceeded) && write == Error(.Deadline_Exceeded) && stream_quiescent(s)
+	})
+	testing.expect_value(t, error, nil)
+	testing.expect(t, kept, "the failure outlives the close")
+}
+
 // The runtime Error a bridge kept when core:net could not carry it is what the
 // Stream returns for the Unknown the TLS engine reported.
 @(test)

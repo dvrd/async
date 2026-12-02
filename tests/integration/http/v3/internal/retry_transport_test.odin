@@ -1,6 +1,7 @@
 package http3
 
 import "core:crypto"
+import "core:crypto/x25519"
 import "shared:async/tls"
 import "core:fmt"
 import "core:net"
@@ -362,6 +363,80 @@ h3_retry_invalid_tokens_never_allocate_peer_state :: proc(t: ^testing.T) {
 	}
 }
 
+// RFC 9000 section 8.1.2: a Retry token the listener issued that has since
+// expired is answered with an Initial CONNECTION_CLOSE(INVALID_TOKEN), not a
+// second Retry the client must ignore, and still allocates nothing.
+@(test)
+h3_retry_expired_token_is_closed_with_invalid_token :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	tokens: quic.Retry_Tokens
+	secret: [32]u8
+	crypto.rand_bytes(secret[:])
+	issued_at := time.to_unix_seconds(time.now()) - 100
+	assert(quic.retry_tokens_init(&tokens, secret[:], 17, 30, issued_at) == .None)
+	defer quic.retry_tokens_destroy(&tokens)
+	server := new(Listener)
+	defer free(server)
+	server.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		retry                = &tokens,
+	}
+
+	port, ok := listener_listen(server)
+
+	if !testing.expect(t, ok) {
+		return
+	}; defer listener_close(server)
+	client, e := net.make_unbound_udp_socket(.IP4)
+
+	if !testing.expect(t, e == nil) {
+		return
+	}; defer net.close(client)
+	assert(net.bind(client, {net.IP4_Loopback, 0}) == .None)
+	assert(net.set_blocking(client, false) == nil)
+	from, _ := net.bound_endpoint(client)
+	original: [8]u8
+	original[0] = 1
+	retry_source: [LIVE_SCID_LEN]u8
+	retry_source[0] = 3
+	source := [8]u8{2, 0, 0, 0, 0, 0, 0, 0}
+	token: [quic.RETRY_TOKEN_CAP]u8
+	tn, te := quic.retry_token_issue(&tokens, token[:], from, original[:], retry_source[:], issued_at)
+	assert(te == .None)
+	packet: [1200]u8
+	n := retry_test_initial(packet[:], retry_source[:], source[:], token[:tn], 1200)
+	assert(n == 1200)
+	_, _ = net.send_udp(client, packet[:n], {net.IP4_Loopback, port})
+	received: [1200]u8
+	rn, re := retry_test_poll(server, client, received[:])
+
+	if !testing.expect(t, re == nil && rn > 0) {
+		return
+	}
+
+	view, _, de := quic.packet_decode_v1(received[:rn])
+	testing.expect(t, de == .None && view.kind == .Initial)
+	testing.expect_value(t, string(view.invariant.destination_id), string(source[:]))
+	pair, ke := quic.initial_keys_derive_v1(retry_source[:])
+	defer quic.initial_key_pair_clear(&pair)
+	assert(ke == .None)
+	testing.expect_value(t, quic.initial_header_protection_remove(received[:rn], &pair.server), quic.Protection_Error.None)
+	header_end := view.packet_number_offset + int(received[0] & 3) + 1
+	plain: [64]u8
+	pn, oe := quic.initial_payload_open(plain[:], received[:header_end], received[header_end:rn], &pair.server, 0)
+	testing.expect_value(t, oe, quic.Protection_Error.None)
+	parsed, pok := quic.parse_frames(plain[:pn])
+	testing.expect(t, pok && parsed.close)
+	testing.expect_value(t, parsed.close_error, u64(0x0b))
+
+	for p in server.peers {
+		testing.expect(t, p == nil)
+	}
+}
+
 @(test)
 h3_retry_client_preserves_packet_numbers_and_hello :: proc(t: ^testing.T) {
 	c := new(Client)
@@ -580,4 +655,81 @@ h3_retry_cancellation_is_observed_before_application_request :: proc(t: ^testing
 	testing.expect_value(t, result.error, .Cancelled)
 	testing.expect(t, !result.sent)
 	testing.expect_value(t, probe.calls, 0)
+}
+
+// RFC 9000 section 7.2: the Destination Connection ID of a client's first
+// Initial is at least 8 bytes. A padded, correctly protected Initial with a
+// ClientHello and a 7-byte one gets no answer (no Retry, no Version
+// Negotiation, no handshake) and no peer slot, with Retry configured or not;
+// the same Initial with 8 bytes is answered.
+@(test)
+h3_short_original_destination_is_dropped_without_state :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	hello_buf: [2048]u8
+	hello: tls.Client_Hello
+	private_key := [32]u8{0 = 1, 31 = 0x40}
+	x25519.scalarmult_basepoint(hello.x25519_public_key[:], private_key[:])
+	hello.server_name = "localhost"
+	hello.alpn_protocols = []string{"h3"}
+	written, he := tls.client_hello_encode(hello_buf[:], hello)
+	assert(he == nil && written > 0)
+	params: [256]u8
+	params_n := client_transport_parameters(params[:], transmute([]u8)string("clientid"))
+	hello_len, aok := client_append_quic_params(hello_buf[:], written, params[:params_n])
+	assert(aok)
+	plain: [1200]u8
+	_ = live_write_crypto(plain[:], 0, hello_buf[:hello_len])
+
+	for with_retry in ([2]bool{false, true}) {
+		for odcid in ([2]string{"7-bytes", "8-bytes!"}) {
+			tokens: quic.Retry_Tokens
+			server := new(Listener)
+			defer free(server)
+			server.config = {
+				endpoint             = {net.IP4_Loopback, 0},
+				get_certificate      = h3_test_get_certificate,
+				get_certificate_user = store,
+			}
+			if with_retry {
+				retry_test_tokens(&tokens)
+				server.config.retry = &tokens
+			}
+			port, ok := listener_listen(server)
+			assert(ok)
+			client, e := net.make_unbound_udp_socket(.IP4)
+			assert(e == nil)
+			assert(net.bind(client, {net.IP4_Loopback, 0}) == .None)
+			assert(net.set_blocking(client, false) == nil)
+			h: quic.Handshake
+			crypto_mem: [3][4096]u8
+			assert(quic.handshake_init(&h, .Client, []string{"h3"}, crypto_mem[0][:], crypto_mem[1][:], crypto_mem[2][:]) == .None)
+			pe, qe := quic.handshake_install_initial(&h, transmute([]u8)odcid)
+			assert(pe == .None && qe == .None)
+			packet: [1200]u8
+			raw_client_initial(&h, odcid, plain[:], 0, packet[:])
+			sent, se := net.send_udp(client, packet[:], {net.IP4_Loopback, port})
+			assert(se == nil && sent == 1200)
+			received: [1500]u8
+			rn, _ := retry_test_poll(server, client, received[:])
+			peers := 0
+			for p in server.peers {
+				if p != nil {
+					peers += 1
+				}
+			}
+			if len(odcid) < 8 {
+				testing.expectf(t, rn == 0, "retry %v: %d bytes answered a 7-byte connection ID", with_retry, rn)
+				testing.expectf(t, peers == 0, "retry %v: a peer slot for a 7-byte connection ID", with_retry)
+			} else {
+				testing.expectf(t, rn > 0, "retry %v: no answer to an 8-byte connection ID", with_retry)
+			}
+			quic.handshake_fail(&h)
+			net.close(client)
+			listener_close(server)
+			if with_retry {
+				quic.retry_tokens_destroy(&tokens)
+			}
+		}
+	}
 }

@@ -1,6 +1,7 @@
 package async
 
 import "base:runtime"
+import "core:mem"
 import "core:testing"
 import compress_api "compress"
 import http_api "http"
@@ -68,6 +69,35 @@ body_encoder_init_checks_its_config :: proc(t: ^testing.T) {
 		body_encoder_destroy(&e)
 		testing.expect(t, e == {})
 		body_encoder_destroy(&e)
+	}
+}
+
+// An allocator that answers an allocation with no memory and no error.
+coding_test_nil_allocator :: proc(
+	_: rawptr,
+	_: mem.Allocator_Mode,
+	_, _: int,
+	_: rawptr,
+	_: int,
+	_ := #caller_location,
+) -> (
+	[]byte,
+	mem.Allocator_Error,
+) {
+	return nil, nil
+}
+
+// An allocation that gives no memory fails the init with .Out_Of_Memory, even
+// when the allocator named no error, and leaves the coder zero.
+@(test)
+body_coder_init_reports_an_allocation_without_memory :: proc(t: ^testing.T) {
+	allocator := mem.Allocator{coding_test_nil_allocator, nil}
+	for coding in ([]Coding{.Gzip, .Brotli}) {
+		e: Body_Encoder
+		testing.expect_value(t, body_encoder_init(&e, {coding = coding, allocator = allocator}), mem.Allocator_Error.Out_Of_Memory)
+		testing.expect(t, e == {})
+		d: Body_Decoder
+		testing.expect_value(t, body_decoder_init(&d, {coding = coding, allocator = allocator}), mem.Allocator_Error.Out_Of_Memory)
 	}
 }
 
@@ -188,4 +218,130 @@ body_decoder_refuses_negative_limits :: proc(t: ^testing.T) {
 	testing.expect_value(t, body_decoder_init(&d, {coding = .Identity, max_decoded_bytes = -1}), General_Error.Invalid_Config)
 	testing.expect(t, !d._initialized)
 	testing.expect_value(t, CODING_DEFAULT_GZIP_LEVEL, 6)
+}
+
+// Decodes all of input in one final step into a fresh buffer.
+coding_decode_all :: proc(d: ^Body_Decoder, input: []u8, allocator: mem.Allocator) -> ([]u8, Coding_Decode_Result) {
+	output := make([]u8, 1 << 16, allocator)
+	consumed, produced := 0, 0
+	result: Coding_Decode_Result
+	for _ in 0 ..< 1 << 16 {
+		result = body_decoder_step(d, input[consumed:], output[produced:], true, compress_api.DECODE_MAX_WORK)
+		consumed += result.consumed
+		produced += result.produced
+		if result.err != .None || result.status == .Done {
+			break
+		}
+	}
+	return output[:produced], result
+}
+
+// A gzip body of several members decodes to their concatenation (RFC 1952
+// section 2.2, section 1.4: a compliant decompressor accepts any conforming
+// file); past BODY_DECODER_GZIP_MEMBERS it fails .Member_Limit, the limits
+// count all members, and a byte that starts no member is .Trailing_Data.
+@(test)
+body_decoder_gzip_takes_several_members :: proc(t: ^testing.T) {
+	allocator := runtime.heap_allocator()
+	FIRST :: "the first member of a gzip body, "
+	SECOND :: "and the second member of the same body."
+	a := coding_encode_smaller(.Gzip, transmute([]u8)string(FIRST + FIRST + FIRST), allocator)
+	b := coding_encode_smaller(.Gzip, transmute([]u8)string(SECOND + SECOND + SECOND), allocator)
+	defer delete(a, allocator)
+	defer delete(b, allocator)
+	testing.expect(t, a != nil && b != nil)
+	body := make([dynamic]u8, allocator)
+	defer delete(body)
+	append(&body, ..a)
+	append(&body, ..b)
+
+	d: Body_Decoder
+	testing.expect(t, body_decoder_init(&d, {coding = .Gzip}) == nil)
+	output, result := coding_decode_all(&d, body[:], allocator)
+	testing.expect(t, result.err == .None && result.status == .Done, "two members decode")
+	testing.expect_value(t, string(output), FIRST + FIRST + FIRST + SECOND + SECOND + SECOND)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	// The decoded limit counts both members.
+	testing.expect(t, body_decoder_init(&d, {coding = .Gzip, max_decoded_bytes = i64(len(FIRST) * 3 + 1)}) == nil)
+	output, result = coding_decode_all(&d, body[:], allocator)
+	testing.expect_value(t, result.err, Coding_Decode_Error.Decoded_Limit)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	// A byte after the last member that starts no member.
+	append(&body, 0x00)
+	testing.expect(t, body_decoder_init(&d, {coding = .Gzip}) == nil)
+	output, result = coding_decode_all(&d, body[:], allocator)
+	testing.expect_value(t, result.err, Coding_Decode_Error.Trailing_Data)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	// The member ceiling, with empty members.
+	empty := #load("../tests/testdata/compress/empty.gz")
+	many := make([dynamic]u8, allocator)
+	defer delete(many)
+	for _ in 0 ..< BODY_DECODER_GZIP_MEMBERS {
+		append(&many, ..empty)
+	}
+	testing.expect(t, body_decoder_init(&d, {coding = .Gzip}) == nil)
+	output, result = coding_decode_all(&d, many[:], allocator)
+	testing.expect(t, result.err == .None && result.status == .Done, "the ceiling's count of members decodes")
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+	append(&many, ..empty)
+	testing.expect(t, body_decoder_init(&d, {coding = .Gzip}) == nil)
+	output, result = coding_decode_all(&d, many[:], allocator)
+	testing.expect_value(t, result.err, Coding_Decode_Error.Member_Limit)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+}
+
+// A brotli stream may declare any window up to WBITS 24 (RFC 7932 section
+// 9.1), and a compliant decoder takes it (section 1.4): the default history
+// decodes the lgwin 24 vectors. The decoder allocates only what the stream
+// declares, and a stream declaring more than brotli_window fails with
+// .Invalid_Config before anything is allocated.
+@(test)
+body_decoder_brotli_takes_the_largest_window :: proc(t: ^testing.T) {
+	allocator := runtime.heap_allocator()
+	text := #load("../tests/testdata/compress/brotli/text.bin")
+	wide := #load("../tests/testdata/compress/brotli/text.q5.w24.br")
+	narrow := #load("../tests/testdata/compress/brotli/text.q5.w16.br")
+	testing.expect_value(t, BODY_DECODER_BROTLI_WINDOW, compress_api.BROTLI_DECODER_WINDOW_MAX)
+
+	d: Body_Decoder
+	testing.expect(t, body_decoder_init(&d, {coding = .Brotli}) == nil)
+	testing.expect(t, d._window == nil, "no history before the stream's first byte")
+	output, result := coding_decode_all(&d, wide, allocator)
+	testing.expect(t, result.err == .None && result.status == .Done, "the lgwin 24 stream decodes")
+	testing.expect(t, string(output) == string(text), "the lgwin 24 stream decodes to its input")
+	testing.expect_value(t, len(d._window), 1 << 24 - 16)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	testing.expect(t, body_decoder_init(&d, {coding = .Brotli}) == nil)
+	output, result = coding_decode_all(&d, narrow, allocator)
+	testing.expect(t, result.err == .None && string(output) == string(text), "the lgwin 16 stream decodes")
+	testing.expect_value(t, len(d._window), 1 << 16 - 16)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	testing.expect(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = 1 << 22 - 16}) == nil)
+	output, result = coding_decode_all(&d, wide, allocator)
+	testing.expect_value(t, result.err, Coding_Decode_Error.Invalid_Config)
+	testing.expect(t, d._window == nil, "nothing allocated for a window above the ceiling")
+	testing.expect_value(t, body_decoder_step(&d, wide, output, true).err, Coding_Decode_Error.Invalid_Config)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	// Without input the decoder waits, and an empty final body is the
+	// stream's own error.
+	testing.expect(t, body_decoder_init(&d, {coding = .Brotli}) == nil)
+	scratch: [16]u8
+	testing.expect_value(t, body_decoder_step(&d, nil, scratch[:], false).status, Coding_Decode_Status.Need_Input)
+	testing.expect(t, d._window == nil)
+	testing.expect_value(t, body_decoder_step(&d, nil, scratch[:], true).err, Coding_Decode_Error.Truncated)
+	body_decoder_destroy(&d)
 }

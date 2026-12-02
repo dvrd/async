@@ -256,7 +256,7 @@ accessor of its own, named for the fact:
 | `H1_Exchange` | `h1_exchange_failure(x)` | |
 | (a request, unsent) | `h1_exchange_check(request, content_length)`: the `HTTP_Error` of the rule it breaks, nil when it would encode | |
 | `H1_Server` | `h1_server_failure(c)` | |
-| `H2_Client` | `h2_client_failure(c)` | `h2_client_peer_code(c) -> u32`: the server's GOAWAY code |
+| `H2_Client` | `h2_client_failure(c)` | `h2_client_peer_code(c) -> u32`: the server's GOAWAY code; `h2_client_peer_debug(c) -> []u8`: its debug data, the first 256 octets, for logs |
 | `H2_Exchange` | `h2_exchange_failure(x)` | `h2_exchange_peer_code(x) -> u32`, `h2_exchange_not_processed(x) -> bool` |
 | `H2_Server` | `h2_server_failure(s)`; while it runs, the budget's refusal of a request's allocation that the connection survived | `h2_server_peer_code(s) -> u32`: the peer's GOAWAY code |
 | `H2_Tunnel` | `h2_tunnel_failure(t)`: `.Peer_Reset` or `.Handle_Closed` | `h2_tunnel_peer_code(t) -> u32` |
@@ -523,7 +523,7 @@ error, first wins. Line numbers come from read-only inventories of each file.
 | dial.odin:467 | `resolve_finish` | address policy refusal → `.Invalid_Config` | `.Refused` |
 | dial.odin:495 | `resolve_destroy` | ignores a refused `close_dns` and frees the workspace the open query still uses | section 4 check first; a refused close keeps the workspace (fix of a use-after-free) |
 | dial.odin:546 | `error_from_dns` | `.Busy` and `.Invalid_Config` merged into `.Invalid_Config` | `.Busy` → `.Capacity`; `.Invalid_Config` stays |
-| dial.odin:553 | `error_from_dns` | DNS statuses (`No_Data`, `Name_Error`, `Malformed`, `Truncated`, `Limit`, `Alias_Cycle`, ...) collapse to `Unable_To_Resolve` | unchanged kind and cause (the fork's `Resolve_Error` has only `Unable_To_Resolve` and `Allocation_Failure`); the status is kept as `Stream_Failure.dns: DNS_Error` (**D8**) |
+| dial.odin:553 | `error_from_dns` | DNS statuses (`No_Data`, `Name_Error`, `Server_Failure`, `Malformed`, `Truncated`, `Limit`, `Alias_Cycle`, ...) collapse to `Unable_To_Resolve`; only `Timeout` is `.Deadline_Exceeded` | unchanged kind and cause (the fork's `Resolve_Error` has only `Unable_To_Resolve` and `Allocation_Failure`); the status is kept as `Stream_Failure.dns: DNS_Error` (**D8**) |
 | connection.odin:496-499, 579, 627 | `translate`, `drive`, `fail` | kind, `system_code`, `allocation_cause` dropped | section 1 |
 
 ### 6.2 Deferred and coding (src/deferred.odin, coding.odin)
@@ -900,7 +900,8 @@ Fixed later (plan 047):
   no exchange is open; after the server's GOAWAY its failure is
   `.Peer_Closed`. (Plan 062 later gave the HTTP/2 server the same single
   GOAWAY with no PING barrier, as Go's server does: both roles now shut down
-  that way.)
+  that way; an unreleased change gave h2_server_shutdown the PING barrier
+  back, the idle, aged and peer-GOAWAY paths keeping the single GOAWAY.)
 
 Changed after v0.10.0:
 
@@ -940,7 +941,8 @@ Changed after v0.10.0:
   `.Invalid_Config`.
 - **Budget refusal of a plain `make`:** a `make` through a budget
   allocator that the scope refused now names the reason. The budget allocator
-  records it in `budget.Stats.last_rejection` (`record_failure`,
+  records it in `budget.Stats.last_rejection` and, for the refusing thread
+  alone, in `budget.thread_rejections()` (`record_failure`,
   src/budget/allocator.odin), and `allocation_failure_budget`
   (src/errors.odin) returns it with the `.Capacity` `Error`, so
   `h1_exchange_failure` and `h1_server_failure` report `budget =

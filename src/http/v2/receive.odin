@@ -86,6 +86,9 @@ Receive_State :: struct {
 	_frame_reset_accepted:                                                             bool,
 	_peer_goaway_seen:                                                                 bool,
 	_peer_goaway_cutoff, _last_processed_remote:                                       u32,
+	// The last GOAWAY's debug data, cut to GOAWAY_DEBUG_BYTES (Goaway_Event).
+	_peer_goaway_debug:                                                                [GOAWAY_DEBUG_BYTES]u8,
+	_peer_goaway_debug_len:                                                            int,
 	_terminal:                                                                         Error,
 	// The GOAWAY code that goes out for _terminal, and whether _terminal ended
 	// the connection by the receive path (Connection) or by connection_abort
@@ -96,6 +99,9 @@ Receive_State :: struct {
 	_unproductive_left:                                                                int,
 	_completed_seen:                                                                   u64,
 	_priority_left:                                                                    int,
+	// WINDOW_UPDATEs received for stream 0 or an open stream
+	// (receive_window_update_free).
+	_window_updates:                                                                   u64,
 	// Frames received whole, a header block once (connection_receive_progress).
 	_frames_received:                                                                  u64,
 }
@@ -296,8 +302,24 @@ connection_read_advance :: proc(c: ^Connection, handle: Stream_Handle, octets: i
 		return {}
 	}
 	receive_buffer_advance(s, &runtime._receive_buffer, octets)
+	receive_buffer_settle(s, runtime)
 	receive_credit_read(s, runtime, i64(octets))
 	return {}
+}
+
+// Frees the chunk an emptied buffer keeps for the next frame once the peer
+// can send no more on the stream.
+@(private)
+receive_buffer_settle :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) {
+	buffer := &runtime._receive_buffer
+	if buffer._bytes > 0 || buffer._allocated == 0 {
+		return
+	}
+	if info, found := stream_map_get(&s._streams, runtime._handle);
+	   found && info.state != .Half_Closed_Remote && info.state != .Closed {
+		return
+	}
+	receive_buffer_clear(s, buffer)
 }
 
 // Copies up to len(buffer) unread octets of the stream into buffer, returns
@@ -323,6 +345,7 @@ connection_read :: proc(c: ^Connection, handle: Stream_Handle, buffer: []u8) -> 
 		read += n
 	}
 	if read > 0 {
+		receive_buffer_settle(s, runtime)
 		receive_credit_read(s, runtime, i64(read))
 	}
 	return read, {}
@@ -331,7 +354,9 @@ connection_read :: proc(c: ^Connection, handle: Stream_Handle, buffer: []u8) -> 
 // Drops everything the stream holds unread and returns its connection
 // credit; the stream gets no credit back, so its peer is not invited to send
 // more. For a stream the application abandons (it resets it, or stops
-// reading); the engine drops a reset stream's octets itself.
+// reading); the engine drops a reset stream's octets itself, except a
+// NO_ERROR reset after the peer's END_STREAM, whose message is kept until
+// read.
 connection_read_drop :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
@@ -556,12 +581,18 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 					s._local_settings._acknowledged.max_frame_size,
 					u32(s._config.limits.frame_payload_bytes),
 				)
-				// A peer preface SETTINGS must precede its ACK of our preface (§3.4).
-				// It may already use our initially advertised frame allowance (§4.2).
-				// This exception does not extend to later frames or changed DATA policy.
-				if !r._first_settings_seen &&
-				   r._header_bytes[3] == u8(Frame_Type.Settings) &&
-				   r._header_bytes[4] & FLAG_ACK == 0 {
+				// The peer's preface is a SETTINGS frame, before its ACK of ours
+				// (§3.4); any other first frame is an invalid preface, a
+				// PROTOCOL_ERROR whatever its length says (bytes that are no
+				// frame, such as an HTTP/1.1 answer, read as an oversized one).
+				// The preface SETTINGS may already use our initially advertised
+				// frame allowance (§4.2). This exception does not extend to
+				// later frames or changed DATA policy.
+				if !r._first_settings_seen {
+					if r._header_bytes[3] != u8(Frame_Type.Settings) || r._header_bytes[4] & FLAG_ACK != 0 {
+						receive_terminal(s, receive_connection_error(.Protocol_Error))
+						continue
+					}
 					frame_limit = u32(s._config.limits.frame_payload_bytes)
 				}
 
@@ -595,11 +626,6 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 					r._priority_left -= 1
 				} else if r._first_settings_seen && receive_frame_unproductive(header) && receive_unproductive_spend(s) {
 					receive_terminal(s, flow_peer_error(.Enhance_Your_Calm, 0))
-					continue
-				}
-
-				if !r._first_settings_seen && (header.kind != .Settings || header.flags & FLAG_ACK != 0) {
-					receive_terminal(s, receive_connection_error(.Protocol_Error))
 					continue
 				}
 
@@ -985,9 +1011,22 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 		state, _ := stream_map_state(&s._streams, id)
 
 		if state == .Closed {
-			// No retained slot does not mean no compression effects. Refused/skipped
-			// old IDs remain implicitly closed; minimally process in-flight field
-			// blocks without reopening a stream or sending another reset.
+			switch stream_map_record(&s._streams, id) {
+			case .Skipped:
+				// A new stream's identifier must be above every one the peer
+				// used (RFC 9113 section 5.1.1): this one never opened.
+				return {}, {work_used = 1, error = .Protocol_Error, scope = .Connection}
+			case .Opened:
+				// HEADERS on a stream that closed and was reaped: STREAM_CLOSED
+				// (section 5.1), as nghttp2 and Go answer it. A reaped stream
+				// is past the grace of any reset of ours.
+				return {}, {work_used = 1, error = .Stream_Closed, scope = .Connection}
+			case .Refused, .Unknown:
+			}
+			// No retained slot does not mean no compression effects. A stream
+			// refused or ignored untracked, or too old to be remembered,
+			// stays closed; minimally process in-flight field blocks without
+			// reopening a stream or sending another reset.
 			input.disposition = .Decode_And_Discard
 			return input, {}
 		}
@@ -1004,7 +1043,7 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 		}
 
 		if !lifecycle_remote_open_allowed(s, id) {
-			s._streams._last_remote = id
+			stream_map_observe_remote(&s._streams, id, true)
 			input.disposition = .Decode_And_Discard
 			return input, {}
 		}
@@ -1013,7 +1052,7 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 		// Protocol direction and combined physical admission are independent.
 		if maximum, present := s._local_settings._acknowledged.max_concurrent_streams.?;
 		   present && u64(directional.remote_active) >= u64(maximum) {
-			s._streams._last_remote = id
+			stream_map_observe_remote(&s._streams, id, true)
 			input.disposition = .Decode_And_Discard
 			input.refusal = Error_Code.Refused_Stream
 			return input, {}
@@ -1128,6 +1167,16 @@ receive_data_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			state, _ := stream_map_state(&s._streams, r._header.stream_id)
 
 			if state == .Closed {
+				switch stream_map_record(&s._streams, r._header.stream_id) {
+				case .Skipped:
+					// DATA on a stream that never opened (RFC 9113 section 5.1).
+					return {work_used = 1, error = .Protocol_Error, scope = .Connection}
+				case .Opened:
+					// DATA on a stream that closed and was reaped, past the grace
+					// of any reset of ours: STREAM_CLOSED (section 5.1).
+					return {work_used = 1, error = .Stream_Closed, scope = .Connection}
+				case .Refused, .Unknown:
+				}
 				// DATA for a stream that is gone advances nothing.
 				if receive_unproductive_spend(s) {
 					return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
@@ -1348,7 +1397,9 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 	case .Goaway:
 		payload, _, _ := goaway_payload_decode(frame)
 		cutoff := min(r._peer_goaway_cutoff, payload.last_stream_id)
-		if error := events_enqueue(&s._events, Goaway_Event{cutoff, payload.code}); error != nil {
+		r._peer_goaway_debug_len = copy(r._peer_goaway_debug[:], payload.debug)
+		debug := r._peer_goaway_debug[:r._peer_goaway_debug_len]
+		if error := events_enqueue(&s._events, Goaway_Event{cutoff, payload.code, debug}); error != nil {
 			return {status = .Backpressure, reason = .Events}
 		}
 		if error := lifecycle_peer_goaway(s, cutoff, payload.code); error != nil {
@@ -1369,6 +1420,10 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 			return {work_used = 1, error = error, scope = scope}
 		}
 		if r._header.stream_id == 0 {
+			if receive_window_update_spend(s) {
+				return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
+			}
+
 			next, update_error, update_error_scope := flow_window_update(r._send_window, payload.increment, 0)
 
 			if update_error != nil {
@@ -1379,8 +1434,15 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 		} else {
 			handle, found := stream_map_find(&s._streams, r._header.stream_id)
 
+			// Credit for a closed stream advances nothing: one in flight
+			// when the stream closed is legitimate (RFC 9113 section 5.1),
+			// an endless run is not, so each spends a token.
 			if !found {
-				return receive_unknown_stream(s, r._header.stream_id)
+				step := receive_unknown_stream(s, r._header.stream_id)
+				if step.error == nil && receive_unproductive_spend(s) {
+					return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
+				}
+				return step
 			}
 
 			disposition, step_error, step_error_scope := stream_map_step(&s._streams, handle, .Receive_Window_Update)
@@ -1390,7 +1452,14 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 			}
 
 			if disposition == .Ignore {
+				if receive_unproductive_spend(s) {
+					return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
+				}
 				return {work_used = 1}
+			}
+
+			if receive_window_update_spend(s) {
+				return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
 			}
 
 			runtime := receive_runtime(s, handle)
@@ -1418,6 +1487,10 @@ receive_unknown_stream :: proc(s: ^Connection_State, id: u32) -> Receive_Step {
 
 	return {work_used = 1, error = .Protocol_Error, scope = .Connection}
 }
+// A stream error on a frame. A tracked stream's reset is the lifecycle's
+// (lifecycle_stream_failure). A stream that was never tracked (refused by
+// max_concurrent_streams or admission, or a refused promise) gets only its
+// RST_STREAM: the application never saw it, so no Reset_Event is published.
 receive_stream_failure :: proc(
 	s: ^Connection_State,
 	handle: Stream_Handle,
@@ -1432,27 +1505,12 @@ receive_stream_failure :: proc(
 	if !reset.active {
 		reset^ = {
 			active  = true,
-			stream  = handle,
 			wire_id = wire_id,
 			code    = code,
 		}
 	}
 	if reset.wire_id != wire_id || reset.code != code {
 		return {status = .Backpressure, reason = .Control}
-	}
-	if !reset.transitioned {
-		if handle != (Stream_Handle{}) {
-			info, found := stream_map_get(&s._streams, handle)
-
-			if found && info.state != .Closed {
-				if _, error, _ := stream_map_step(&s._streams, handle, .Send_Reset); error != nil {
-					return {work_used = 1, error = .Internal_Error, scope = .Connection}
-				}
-			}
-		}
-
-		reset.transitioned = true
-		return {work_used = 1, status = .Yield}
 	}
 	if !reset.queued {
 		payload: [4]u8
@@ -1468,16 +1526,7 @@ receive_stream_failure :: proc(
 		reset.queued = true
 		return {work_used = 1, status = .Yield}
 	}
-	if error := events_enqueue(&s._events, Reset_Event{handle, wire_id, code}); error != nil {
-		return {status = .Backpressure, reason = .Events}
-	}
 	reset^ = {}
-	runtime := receive_runtime(s, handle)
-	if runtime != nil {
-		lifetime := runtime._lifetime
-		runtime._lifetime = nil
-		stream_lifetime_release(&lifetime)
-	}
 	return {work_used = 1, status = .Ready}
 }
 receive_runtime :: proc(s: ^Connection_State, handle: Stream_Handle) -> ^Stream_Runtime {
@@ -1550,7 +1599,8 @@ PRIORITY_UPDATE_LIMIT :: 1024
 // Frames a peer can send without limit and without advancing any request.
 // PING and SETTINGS replies are already bounded by the control queue; this
 // bounds the work of reading them. WINDOW_UPDATE is excluded: a receiver
-// legitimately sends one per DATA frame it consumes.
+// legitimately sends one per DATA frame it consumes, so it has an allowance
+// of its own (receive_window_update_free).
 @(private)
 receive_frame_unproductive :: proc(header: Frame_Header) -> bool {
 	#partial switch header.kind {
@@ -1563,6 +1613,34 @@ receive_frame_unproductive :: proc(header: Frame_Header) -> bool {
 	}
 
 	return u8(header.kind) > u8(Frame_Type.Continuation)
+}
+// WINDOW_UPDATEs for stream 0 or an open stream a peer may send for free,
+// as Envoy's max_inbound_window_update_frames_per_data_frame_sent rule:
+// WINDOW_UPDATE_FREE, WINDOW_UPDATE_PER_STREAM for every stream opened, and
+// WINDOW_UPDATE_PER_DATA_FRAME for every DATA frame this side sent (a frame
+// over 16384 octets counts once per 16384, so a peer that allows large
+// frames and returns credit in smaller steps is not taken for a flood). Past
+// it each spends an unproductive token (Limits.unproductive_frames), so a
+// peer that sends credit no DATA uses ends with ENHANCE_YOUR_CALM.
+WINDOW_UPDATE_FREE :: 5
+WINDOW_UPDATE_PER_STREAM :: 2
+WINDOW_UPDATE_PER_DATA_FRAME :: 20
+
+@(private)
+receive_window_update_free :: proc(s: ^Connection_State) -> u64 {
+	return WINDOW_UPDATE_FREE + WINDOW_UPDATE_PER_STREAM * s._streams._opened + WINDOW_UPDATE_PER_DATA_FRAME * s._send.data_frames
+}
+// Counts a WINDOW_UPDATE for stream 0 or an open stream: true when it is past
+// receive_window_update_free and the unproductive budget is exhausted.
+@(private)
+receive_window_update_spend :: proc(s: ^Connection_State) -> bool {
+	s._inbound._window_updates += 1
+
+	if s._inbound._window_updates <= receive_window_update_free(s) {
+		return false
+	}
+
+	return receive_unproductive_spend(s)
 }
 // True when Limits.unproductive_frames is enabled and exhausted.
 @(private)
@@ -2941,18 +3019,6 @@ connection_ping_status :: proc(c: ^Connection, token: Ping_Token) -> (Ping_Statu
 // transaction guard prevents another event producer from using this tail;
 // consumers may pop earlier events without changing the reserved logical tail.
 control_ping_ack :: proc(s: ^Connection_State, opaque: [8]u8) -> Receive_Step {
-	if _, error := events_enqueue_index(&s._events); error != nil {
-		if error == HTTP2_Error.Limit_Exceeded {
-			return {status = .Backpressure, reason = .Events}
-		}
-
-		return {work_used = 1, error = .Internal_Error, scope = .Connection}
-	}
-
-	if error, scope := control_ping_begin_guard(s); error != nil {
-		return {work_used = 1, error = error, scope = scope}
-	}
-
 	p := &s._output._submission.ping
 	generation: u64
 
@@ -2972,20 +3038,43 @@ control_ping_ack :: proc(s: ^Connection_State, opaque: [8]u8) -> Receive_Step {
 		}
 	}
 
+	matched := false
+	slot: u32
+
+	if low < p._count {
+		slot = p._index[low]
+		record := p._records[slot]
+		matched = record.generation == generation && record.opaque == opaque
+	}
+
+	// An ACK of no outstanding PING answers nothing: it is charged like any
+	// other ignored frame, and the application, which sent no such PING,
+	// gets no event for it.
+	if !matched {
+		if receive_unproductive_spend(s) {
+			return {work_used = 1, error = .Enhance_Your_Calm, scope = .Connection}
+		}
+
+		return {work_used = 1}
+	}
+
+	if _, error := events_enqueue_index(&s._events); error != nil {
+		if error == HTTP2_Error.Limit_Exceeded {
+			return {status = .Backpressure, reason = .Events}
+		}
+
+		return {work_used = 1, error = .Internal_Error, scope = .Connection}
+	}
+
+	if error, scope := control_ping_begin_guard(s); error != nil {
+		return {work_used = 1, error = error, scope = scope}
+	}
+
 	p._ack_opaque = opaque
 	p._ack_at = low
 	p._ack_active = true
-	p._ack_matched = false
-
-	if low < p._count {
-		slot := p._index[low]
-		record := p._records[slot]
-
-		if record.generation == generation && record.opaque == opaque {
-			p._ack_slot = slot
-			p._ack_matched = true
-		}
-	}
+	p._ack_matched = true
+	p._ack_slot = slot
 
 	return {work_used = 1, status = .Yield}
 }

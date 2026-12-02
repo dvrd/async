@@ -26,6 +26,8 @@ Waiter :: struct {
 	ready, waiting, expired:          Directions,
 	kind:                             Socket_Kind,
 	deadline_ns:                      i64,
+	// The cutoff of the wait whose expiry `expired` records.
+	expired_at:                       i64,
 	previous, next:                   int,
 	deadline_previous, deadline_next: u32,
 }
@@ -171,7 +173,9 @@ remove_timer_locked :: proc(r: ^Reactor, task: ^Task) {
 }
 
 // Invalidate prior suspension interests before each execution. Readiness and
-// expiration results remain sticky until the corresponding operation consumes them.
+// expiration results remain sticky until the corresponding operation consumes
+// them; an expiry stands only against a deadline no later than the one that
+// fired (take_expiry_locked).
 reactor_prepare_task :: proc(r: ^Reactor, task: ^Task) {
 	if !r.enabled {
 		return
@@ -240,11 +244,23 @@ reactor_release_task :: proc(r: ^Reactor, task: ^Task) {
 	sync.unlock(&r.mu)
 }
 
+// Consumes the expiry the reactor recorded for directions and reports whether
+// it still times out an operation with this deadline. As with Go's deadlines,
+// a deadline that is later than the one that fired, or none, wins: the expiry
+// is dropped, so an idle timer re-armed after activity seen in the same wake
+// does not time out once at the boundary.
+take_expiry_locked :: proc(slot: ^Waiter, directions: Directions, deadline_ns: i64) -> bool {
+	expired := slot.expired & directions
+	if expired == {} {
+		return false
+	}
+	slot.expired -= expired
+	return deadline_ns != 0 && deadline_ns <= slot.expired_at
+}
+
 // Called with r.mu held. Sticky readiness covers the failure-to-suspend race.
 reactor_wait_locked :: proc(r: ^Reactor, slot: ^Waiter, direction: Direction, deadline_ns: i64) -> Error {
-	if direction in slot.expired {
-		slot.expired -= {direction}
-
+	if take_expiry_locked(slot, {direction}, deadline_ns) {
 		return .Deadline_Exceeded
 	}
 
@@ -387,6 +403,7 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 		for &slot in r.slots {
 			if slot.waiting != {} && slot.deadline_ns > 0 && slot.deadline_ns <= now {
 				slot.expired += slot.waiting
+				slot.expired_at = slot.deadline_ns
 				clear_wait_locked(r, &slot)
 				wake(r.runtime, slot.task)
 			}
@@ -398,6 +415,7 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 
 			if slot.deadline_ns <= now {
 				slot.expired += slot.waiting
+				slot.expired_at = slot.deadline_ns
 				clear_wait_locked(r, slot)
 				wake(r.runtime, slot.task)
 			}

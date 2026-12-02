@@ -40,6 +40,9 @@ import owned "owned"
 // - reserved_streams 0 (128): a server never receives PUSH_PROMISE.
 // - header_block_bytes, header_list_bytes 16384 (65536): the largest head an
 //   exchange carries (http.MAX_HEADER_SIZE) and the request bound Saba uses.
+//   A request head past header_list_bytes or header_fields is answered 431
+//   without calling the handler (RFC 9113 section 10.5.1); trailers past them
+//   reset their stream with ENHANCE_YOUR_CALM.
 // - events 16, control_frames 8, pending_settings 4, pending_pings 4,
 //   continuation_frames 8 (128, 32, 16, 16, 32): one connection's working set;
 //   a peer that floods control frames meets backpressure sooner.
@@ -84,6 +87,9 @@ H2_DEFAULT_BODY_TIMEOUT :: 30 * time.Second
 H2_DEFAULT_BODY_MIN_RATE :: 500
 H2_DEFAULT_BODY_RATE_GRACE :: 20 * time.Second
 H2_DEFAULT_RESPONSE_TIMEOUT :: 5 * time.Second
+// How long a response whose head was sent may go without a frame moving on its
+// stream (H2_Server_Config.response_idle_timeout): Envoy's stream_idle_timeout.
+H2_DEFAULT_RESPONSE_IDLE_TIMEOUT :: 5 * time.Minute
 
 // Settings for one HTTP/2 server connection. Zero values select the defaults
 // named.
@@ -110,8 +116,15 @@ H2_Server_Config :: struct {
 	// HTTP_DEFAULT_MAX_BODY_SIZE.
 	max_request_body_bytes:  i64,
 	// Advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441), so a client may
-	// open tunnels with :protocol (h2_tunnel_accept).
+	// open tunnels with :protocol (h2_tunnel_accept). Every well-formed
+	// :protocol reaches the handler, not only websocket (H2_Request.protocol):
+	// a handler answers one it does not support with 501 (Not Implemented).
 	enable_connect_protocol: bool,
+	// Never send 100 (Continue), as H1_Server_Config.no_continue. The zero
+	// value sends it at the handler's first body read of a request that
+	// carries expect: 100-continue, unless a response was committed or body
+	// octets already came (RFC 9110 section 10.1.1).
+	no_continue:             bool,
 	// Bytes read from the Stream before the engine takes them. Zero is
 	// H2_DEFAULT_INGRESS.
 	ingress_bytes:           int,
@@ -130,10 +143,12 @@ H2_Server_Config :: struct {
 	// all arrive within it, or the connection is closed (.Deadline_Exceeded), requests
 	// open or not. Zero is H2_DEFAULT_SETTINGS_TIMEOUT.
 	settings_timeout:        time.Duration,
-	// Reset a request whose body has not moved for this long while its
-	// handler has not answered. Zero is H2_DEFAULT_BODY_TIMEOUT. The
+	// Answer 408 to a request whose body has not moved for this long while
+	// its handler has not answered (then reset it with NO_ERROR, as the body
+	// is still open; the handler reads .Deadline_Exceeded). Zero is
+	// H2_DEFAULT_BODY_TIMEOUT. The
 	// handler's reads move it, and DATA does while the request holds nothing
-	// unread before it: a request the handler leaves unread is reset this
+	// unread before it: a request the handler leaves unread is answered this
 	// long after its last read, whatever trickles into it. A client's
 	// trickle into a request that is read is body_min_rate's.
 	body_timeout:            time.Duration,
@@ -166,7 +181,8 @@ H2_Server_Config :: struct {
 	// request keeping the rule, less what the octets written cover at the
 	// rate, must stay within response_rate_grace, with at most one grace of
 	// credit. A handler that produces slowly is not measured, nor is flow
-	// control's wait for the client's credit (response_timeout bounds that).
+	// control's wait for the client's credit (response_idle_timeout bounds
+	// both, once the head was sent).
 	// The rule is the connection's, not a stream's: the Stream is what the
 	// client reads slowly, whichever streams share it, so one stream is never
 	// charged for another's octets; the connection, and so a response that
@@ -179,11 +195,36 @@ H2_Server_Config :: struct {
 	// negative response_min_rate turns the rule off.
 	response_min_rate:       int,
 	response_rate_grace:     time.Duration,
-	// Reset a request whose response has not moved for this long once its
-	// body ended; also bounds the GOAWAY flush, a stalled write and the drain
-	// of h2_server_shutdown with a zero deadline. Zero is
-	// H2_DEFAULT_RESPONSE_TIMEOUT.
+	// Reset a request (CANCEL, .Deadline_Exceeded) whose response head has
+	// not been sent this long after its body ended, or after its handler
+	// answered while the body was open: the wait for the head alone. Also
+	// bounds the GOAWAY flush and a stalled write of the connection. Zero is
+	// H2_DEFAULT_RESPONSE_TIMEOUT. A handler that needs longer to answer (a
+	// long poll, work on another thread) sets its own deadline with
+	// h2_response_deadline (response_deadline in the unified server).
 	response_timeout:        time.Duration,
+	// Reset a request (CANCEL, .Deadline_Exceeded) whose response head was
+	// sent once nothing has moved on its stream for this long: every frame
+	// the response queues or the Stream takes, every octet of its body flow
+	// control lets out, and every DATA the request receives, restarts it,
+	// so a response that streams by design (server-sent events, a long poll
+	// that answered its head) may stay silent up to this long between
+	// frames, and a client that grants no flow-control credit holds the
+	// stream at most this long. A WINDOW_UPDATE moves nothing by itself: a
+	// client that keeps the window below the smallest DATA frame
+	// (H2_Limits.data_frame_min_bytes, 1 KiB) gets no octet and is reset
+	// the same way. h2_response_deadline replaces it for one request. Zero
+	// is H2_DEFAULT_RESPONSE_IDLE_TIMEOUT (5 minutes, as Envoy's
+	// stream_idle_timeout); negative is .Invalid_Config.
+	response_idle_timeout:   time.Duration,
+	// How long the connection takes new requests from h2_server_begin, as
+	// Envoy's max_connection_duration: past it the connection drains as
+	// h2_server_shutdown(s, {}) does (no new request, the open ones finish
+	// under their own timeouts, then the close), with one GOAWAY and no PING
+	// barrier since a quiet client may not answer one, and a later
+	// h2_server_shutdown's deadline still applies. Zero is off; negative is
+	// .Invalid_Config.
+	max_connection_duration: time.Duration,
 	// Allocates the engine, the buffers and every request's storage. It must
 	// be usable from any worker. Zero is context.allocator at h2_server_begin.
 	allocator:               mem.Allocator,
@@ -202,16 +243,21 @@ H2_Server :: struct {
 	// refused keeps it: the chunk a written frame gives back is offered there,
 	// not to the slots at the front, which would take it again. With more
 	// streams sending than body_chunks, those later streams would otherwise
-	// wait out response_timeout without a first DATA frame.
+	// wait out response_idle_timeout without a first DATA frame.
 	_output_cursor: int,
-	// h2_server_shutdown, from any thread: the first call's deadline, then
-	// the flag.
+	// h2_server_shutdown, from any thread: the call that claims _stopping
+	// stores the deadline, then raises the flag.
+	_stopping:       bool,
 	_shutdown_at:    i64,
 	_shutdown_epoch: u64,
 	_shutdown:       bool,
-	// The task has seen the shutdown and set the drain deadline.
+	// The task has seen the shutdown, or max_connection_duration ended, and
+	// set the drain deadline; _stop_seen: it has seen h2_server_shutdown's.
 	_draining:    bool,
+	_stop_seen:   bool,
 	_drain:       Deadline,
+	// When max_connection_duration ends; zero when off.
+	_aged_at:     Deadline,
 	_stats:       H2_Server_Stats,
 	// Last, so the release zeroes the record before it and leaves the gate
 	// closed for a call still on its way in (any_thread_zero).
@@ -230,14 +276,20 @@ H2_Stream_Id :: struct {
 H2_Request :: struct {
 	id:             H2_Stream_Id,
 	// Pseudo-headers. protocol is the :protocol of an extended CONNECT
-	// (RFC 8441), "" otherwise. A handler that answers with an exchange
+	// (RFC 8441), "" otherwise: any token the client sent, websocket or
+	// another (connect-udp, connect-ip). A handler that does not support it
+	// answers 501 (Not Implemented, RFC 9110 section 15.6.2) with h2_respond
+	// rather than h2_tunnel_accept. A handler that answers with an exchange
 	// initialises it with .HEAD when method is "HEAD" and .GET otherwise.
+	// authority is :authority, or the Host field's value when the request
+	// named its authority with Host alone (RFC 9113 section 8.3.1).
 	method:         string,
 	scheme:         string,
 	authority:      string,
 	path:           string,
 	protocol:       string,
-	// The regular header fields, lowercase as HTTP/2 sends them.
+	// The regular header fields, lowercase as HTTP/2 sends them. Cookie
+	// fields a client split arrive as one, joined with "; " (RFC 9113 section 8.2.3).
 	headers:        []http.Header,
 	// The request's trailer fields, once they arrived; nil before.
 	trailers:       []http.Header,
@@ -380,6 +432,9 @@ h2_server_begin :: proc(
 	s._handler = handler
 	s._user = user
 	s._requests = requests
+	if settings.max_connection_duration > 0 {
+		s._aged_at = deadline_after(task.runtime, settings.max_connection_duration)
+	}
 
 	return {}
 }
@@ -503,13 +558,16 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 	any_thread_zero(s, offset_of(H2_Server, _gate))
 }
 
-// Starts a graceful shutdown from any thread: the server sends one GOAWAY
-// (NO_ERROR, last stream ID = the highest request it processed) with no PING
-// barrier, as Go's server does, takes no new request, lets open ones finish
-// until deadline (zero: the response timeout from when the task sees it),
-// resets those still open then and closes the connection once none is left.
-// A stream the client opens after the GOAWAY is ignored, so a request racing
-// the shutdown comes back not processed and may be retried. A websocket
+// Starts a graceful shutdown from any thread: the server sends GOAWAY
+// (NO_ERROR) with 2^31-1 and a PING, then, one round trip later (the PING's
+// answer), GOAWAY with the highest request it processed (RFC 9113 section
+// 6.8), takes no new request after that, lets open ones finish until
+// deadline, resets those still open then and closes the connection once
+// none is left. Zero: no deadline, as h1_server_shutdown's; each request's own
+// timeouts (response_timeout, response_idle_timeout, h2_response_deadline)
+// bound it.
+// A stream the client opens after the final GOAWAY is ignored, so a request
+// racing it comes back not processed and may be retried. A websocket
 // session over one of its tunnels is closed with 1001 at once. The first
 // call's deadline stands.
 h2_server_shutdown :: proc(s: ^H2_Server, deadline: Deadline) {
@@ -520,7 +578,7 @@ h2_server_shutdown :: proc(s: ^H2_Server, deadline: Deadline) {
 	if s._self != s {
 		return
 	}
-	if !intrinsics.atomic_load_explicit(&s._shutdown, .Acquire) {
+	if _, claimed := intrinsics.atomic_compare_exchange_strong(&s._stopping, false, true); claimed {
 		intrinsics.atomic_store_explicit(&s._shutdown_at, deadline.at, .Relaxed)
 		intrinsics.atomic_store_explicit(&s._shutdown_epoch, deadline.epoch, .Relaxed)
 		intrinsics.atomic_store_explicit(&s._shutdown, true, .Release)
@@ -624,7 +682,10 @@ h2_tunnel_peer_code :: proc(t: ^H2_Tunnel) -> u32 {
 }
 
 // Reads request body bytes into buffer and returns their count, handing the
-// peer flow-control credit for exactly those bytes. .Pending: no byte has
+// peer flow-control credit for exactly those bytes. The first read of a
+// request that carries expect: 100-continue sends a 100 (Continue) head
+// first, unless a response was committed or body octets already came (RFC
+// 9110 section 10.1.1), as h1_request_read does. .Pending: no byte has
 // arrived yet (the handler runs again when one does). .EOF: the body
 // ended. Once the request closed, why: .Peer_Reset for the peer's
 // RST_STREAM, .Deadline_Exceeded for a deadline, the connection's Error when it ended,
@@ -642,6 +703,11 @@ h2_request_read :: proc(s: ^H2_Server, id: H2_Stream_Id, buffer: []u8) -> (int, 
 	}
 	if st.oversized {
 		return 0, st.reason
+	}
+	if st.expects_continue && len(buffer) > 0 {
+		if refused := h2_server_continue(s, st); refused != nil {
+			return 0, refused
+		}
 	}
 	n := h2_input_read(&s._driver, &st.input, buffer)
 	if n > 0 {
@@ -682,7 +748,9 @@ h2_request_body_min_rate :: proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> 
 // by design to a client that may read slowly (server-sent events, long
 // polling); zero, or any positive rate, keeps it on, at the connection's
 // rate: the rule measures the connection, which is not measured while every
-// open request turned it off or is a tunnel.
+// open request turned it off or is a tunnel. Such a response may go silent
+// for response_idle_timeout between frames; h2_response_deadline sets a
+// deadline of its own, or none.
 h2_response_min_rate :: proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error {
 	st, error := h2_server_stream(s, id)
 	if error != nil {
@@ -692,6 +760,33 @@ h2_response_min_rate :: proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Erro
 		return h2_server_closed(st)
 	}
 	st.response_rate = rate
+	return {}
+}
+
+// Sets the deadline by which this request's response must be done, in place
+// of H2_Server_Config.response_timeout (the wait for the head) and
+// response_idle_timeout (the silence allowed once the head was sent), as Go's
+// http.ResponseController.SetWriteDeadline: at deadline the stream is reset
+// with CANCEL and the request closes with .Deadline_Exceeded, whatever the
+// response sent until then. Zero: no deadline, for a response that streams
+// for as long as the client stays (server-sent events) or a long poll. A
+// later call replaces the deadline; nothing the stream does moves it. While
+// the request body is still open and unanswered, body_timeout still bounds
+// it. On the connection task. A request accepted as a tunnel is .Wrong_Phase
+// (h2_tunnel_wake_at steps a tunnel by a deadline).
+h2_response_deadline :: proc(s: ^H2_Server, id: H2_Stream_Id, deadline: Deadline) -> Error {
+	st, error := h2_server_stream(s, id)
+	if error != nil {
+		return error
+	}
+	if st.request.closed {
+		return h2_server_closed(st)
+	}
+	if st.tunnel != nil {
+		return .Wrong_Phase
+	}
+	st.deadline_set, st.deadline_fixed = true, deadline
+	st.deadline = h2_server_stream_deadline(s, st)
 	return {}
 }
 
@@ -762,11 +857,19 @@ h2_respond :: proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error 
 // Sets the response trailers, sent as a final HEADERS with END_STREAM and
 // filtered like the head. Call it before the exchange reaches Finishing; a
 // later call replaces earlier trailers until the server sends them. The
-// fields are copied.
+// fields are copied. A field that may not be a trailer
+// (http.trailer_field_forbidden: framing, routing, authentication, cookies,
+// set-cookie among them; RFC 9110 section 6.5.1) is .Reserved_Header, and
+// nothing is kept.
 h2_respond_trailers :: proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.Header) -> Error {
 	st, error := h2_server_stream(s, id)
 	if error != nil {
 		return error
+	}
+	for field in trailers {
+		if http.trailer_field_forbidden(field.name) {
+			return http.HTTP_Error.Reserved_Header
+		}
 	}
 	if st.request.closed {
 		return h2_server_closed(st)
@@ -812,7 +915,7 @@ h2_tunnel_accept :: proc(s: ^H2_Server, id: H2_Stream_Id, status: int, headers: 
 		return .Wrong_Phase
 	}
 	d := &s._driver
-	fields, ok := h2_response_fields(d.fields, d.names, status, headers, -1, false)
+	fields, ok := h2_response_fields(d.fields, d.names, status, headers, -1, false, date = true)
 	if !ok {
 		// More headers than the field scratch holds.
 		return .Capacity
@@ -1193,6 +1296,10 @@ H2_Driver :: struct {
 	// is written, but what the peer sent before it went is still read, up to
 	// its end or a failed read, bounded by close_timeout.
 	write_failed:                               bool,
+	// peer_gone came from the peer's GOAWAY with an error code: the peer
+	// ends the connection, but may still send (a PING, a SETTINGS ack) and
+	// read until its end, so the close lingers (h2_driver_abortive).
+	peer_goaway:                                bool,
 }
 
 // A stream's received body: the engine holds the octets in the stream's
@@ -1268,7 +1375,7 @@ h2_driver_init :: proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_D
 	allocation: mem.Allocator_Error
 	d.ingress, allocation = make([]u8, config.ingress_bytes, allocator)
 	failed = failed || allocation != nil
-	d.fields, allocation = make([]hpack.Field, config.limits.header_fields + 2, allocator)
+	d.fields, allocation = make([]hpack.Field, config.limits.header_fields + 3, allocator)
 	failed = failed || allocation != nil
 	d.names, allocation = make([]u8, max(config.limits.header_list_bytes, 256), allocator)
 	failed = failed || allocation != nil
@@ -1505,19 +1612,25 @@ h2_driver_output_pending :: proc(d: ^H2_Driver) -> bool {
 }
 
 // Begins the GOAWAY sequence; retried while SETTINGS are in flight (Saba
-// h2_shutdown 226-235). Both roles send one GOAWAY (NO_ERROR) with the last
-// stream they processed and no PING barrier, as Go's server does on its own
-// shutdown and on a peer's GOAWAY: a peer that ignores PINGs does not hold the
-// close, and frames on streams above that ID are ignored (the peer sees them
-// as not processed and may retry them). A client has nothing to wait for
-// anyway: the server opens no streams (push is disabled). The connection
-// closes once the streams it kept have ended (h2_driver_finished).
+// h2_shutdown 226-235). With barrier (h2_server_shutdown) it takes the two
+// steps RFC 9113 section 6.8 says a server SHOULD, as Cowboy and Envoy do:
+// GOAWAY (NO_ERROR) with 2^31-1 and a PING, then, once the PING's answer
+// shows the client saw it (one round trip), GOAWAY with the last stream it
+// processed, so a request the client sent in that round trip is served
+// instead of refused. Otherwise it sends that last GOAWAY at once: a client
+// (no stream the server opens can race it), a server answering the peer's
+// GOAWAY, and one closing an idle or aged connection, whose client may not
+// answer a PING. Frames on streams above the
+// last ID are ignored (the peer sees them as not processed and may retry
+// them). A peer that never answers the PING holds the final GOAWAY back, not
+// the close: close_timeout and the drain deadline bound it as before. The
+// connection closes once the streams it kept have ended (h2_driver_finished).
 @(private)
-h2_driver_shutdown :: proc(d: ^H2_Driver) {
+h2_driver_shutdown :: proc(d: ^H2_Driver, barrier := false) {
 	if !d.engine_ready || d.shutdown || d.failed {
 		return
 	}
-	error := http2.connection_shutdown_begin(&d.engine, barrier = false)
+	error := http2.connection_shutdown_begin(&d.engine, barrier = barrier)
 	if error == nil || error == http2.HTTP2_Error.Closed {
 		d.shutdown = true
 	}
@@ -1948,6 +2061,21 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 	}
 
 	return progress
+}
+
+// How the connection's Stream closes: at once (stream_abort) only when the
+// peer is gone (its end, a deadline it missed) or the transport failed, since
+// then nobody reads what is left. A peer's GOAWAY with an error code ends the
+// connection too, but the peer may still send frames behind it.
+// A connection the engine failed on a protocol error has queued its GOAWAY
+// (RFC 9113 section 5.4.1) and written it by the time it finishes, but the
+// peer's input after the offending frame is still unread: closing the socket
+// over it answers with a TCP reset, which can discard the GOAWAY from the
+// peer's receive queue. It closes with stream_close instead, which shuts the
+// write side and reads out the peer until its end or STREAM_CLOSE_LINGER.
+@(private)
+h2_driver_abortive :: proc(d: ^H2_Driver) -> bool {
+	return (d.peer_gone && !d.peer_goaway) || d.transport_failed
 }
 
 // True once the connection has nothing left to do on the wire (Saba
@@ -2390,6 +2518,15 @@ H2_Server_Stream :: struct {
 	tunnel:                   ^H2_Tunnel_State,
 	// When the stream is reset for not moving: its body, then its response.
 	deadline:                 Deadline,
+	// h2_response_deadline: the handler's deadline replaces the response's
+	// timeouts (zero: none), and nothing the stream does moves it.
+	deadline_set:             bool,
+	deadline_fixed:           Deadline,
+	// The response's chunks and frames the engine held, and the DATA octets
+	// it had framed, at the last output pass: fewer held or more framed now
+	// means the response moved (response_idle_timeout).
+	output_held:              int,
+	output_sent:              i64,
 	// The minimum-progress rule (body_min_rate): the time the body was
 	// measured, the last sample, and when it fails if nothing more arrives.
 	rate_debt:                time.Duration,
@@ -2405,6 +2542,9 @@ H2_Server_Stream :: struct {
 	response_rate:            int,
 	// Call the handler at the next handler pass.
 	dirty:                    bool,
+	// The request carries expect: 100-continue and its body has not begun:
+	// the first h2_request_read sends a 100 (Continue) head.
+	expects_continue:         bool,
 	// h2_request_defer's Deferred: each handler pass polls it, and its
 	// completion calls the handler again. Ended when the stream is freed.
 	deferred:                 Deferred,
@@ -2417,8 +2557,11 @@ H2_Server_Stream :: struct {
 	// The body passed max_request_body_bytes: reads return .Capacity, more
 	// DATA is released unread, and the server answers 413 itself unless a
 	// head was already sent. unhandled: it was declared too large, so the
-	// handler never sees the request.
+	// handler never sees the request. answer: the status of the server's own
+	// answer then, 413 when zero; 431 for a head past the header list
+	// limits, 408 for a body that stalled past body_timeout.
 	oversized, unhandled:     bool,
+	answer:                   int,
 }
 
 // Resolves a configuration: defaults, validity and the limits.
@@ -2457,6 +2600,9 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 	if result.response_timeout == 0 {
 		result.response_timeout = H2_DEFAULT_RESPONSE_TIMEOUT
 	}
+	if result.response_idle_timeout == 0 {
+		result.response_idle_timeout = H2_DEFAULT_RESPONSE_IDLE_TIMEOUT
+	}
 	if result.max_request_body_bytes == 0 {
 		result.max_request_body_bytes = http.DEFAULT_MAX_BODY_SIZE
 	}
@@ -2468,7 +2614,9 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 	   result.body_timeout < 0 ||
 	   result.body_rate_grace < 0 ||
 	   result.response_rate_grace < 0 ||
-	   result.response_timeout < 0 {
+	   result.response_timeout < 0 ||
+	   result.response_idle_timeout < 0 ||
+	   result.max_connection_duration < 0 {
 		return result, limits, false
 	}
 	if streams, managed, ok := h2_scope_streams(config.scope, config.connection_limits); !ok {
@@ -2551,7 +2699,7 @@ h2_server_has_streams :: proc(owner: rawptr) -> bool {
 // tunnel, did not turn the rule off (h2_response_min_rate) and has frames
 // queued for the Stream. Octets still in its exchange, or held by flow
 // control for the client's credit, do not count: the Stream is not what holds
-// them (response_timeout bounds a stream flow control holds).
+// them (response_idle_timeout bounds a stream flow control holds).
 @(private)
 h2_server_rated :: proc(owner: rawptr) -> bool {
 	s := cast(^H2_Server)owner
@@ -2667,11 +2815,9 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			st.deadline = h2_server_stream_deadline(s, st)
 		}
 	case http2.Reset_Event:
+		// A tunnel's RST_STREAM goes to h2_tunnel_event instead
+		// (h2_driver_event_tunnel); h2_server_outputs closes its request.
 		if st := h2_server_find(s, value.stream); st != nil {
-			if st.tunnel != nil {
-				st.tunnel.remote_reset = true
-				st.tunnel.reset_code = u32(value.code)
-			}
 			if !st.request.closed {
 				st.reason = .Peer_Reset
 			}
@@ -2679,7 +2825,9 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		}
 		h2_driver_remember(d, value.stream)
 	case http2.Goaway_Event:
-		d.peer_gone = d.peer_gone || value.code != .No_Error
+		if !d.peer_gone && value.code != .No_Error {
+			d.peer_gone, d.peer_goaway = true, true
+		}
 		d.goaway_code = u32(value.code)
 		h2_driver_shutdown(d)
 	case http2.Terminal_Event:
@@ -2698,7 +2846,10 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 @(private)
 h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 	d := &s._driver
-	if d.shutdown || d.closing || d.failed || s._draining {
+	// A shutdown does not refuse: the engine publishes only the streams at
+	// or below the last GOAWAY's ID, and with the barrier that is a request
+	// the client sent before it saw the first GOAWAY (RFC 9113 section 6.8).
+	if d.closing || d.failed {
 		return false
 	}
 	slot := -1
@@ -2715,7 +2866,9 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 	if allocation != nil {
 		return false
 	}
-	if !h2_server_resources(s, st) || !h2_server_copy_request(st, event.summary) {
+	// An oversized head has no fields: the request is copied empty.
+	summary := event.summary if !event.oversized else {}
+	if !h2_server_resources(s, st) || !h2_server_copy_request(st, summary) {
 		h2_server_free_stream(s, st)
 		return false
 	}
@@ -2726,9 +2879,17 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 		st.request.content_length = i64(length)
 	}
 	st.input.end = event.end_stream
+	st.expects_continue =
+		!s._config.no_continue && !event.end_stream && st.request.protocol == "" && h2_expects_continue(st.request.headers)
 	st.dirty = true
 	st.deadline = h2_server_stream_deadline(s, st)
-	if st.request.content_length > s._config.max_request_body_bytes && st.request.protocol == "" {
+	if event.oversized {
+		// The head passed limits.header_list_bytes or limits.header_fields
+		// and was dropped (RFC 9113 section 10.5.1): answered 431 by
+		// h2_server_output, as Go does; the handler never sees it.
+		st.unhandled, st.answer = true, 431
+		h2_server_oversized(s, st)
+	} else if st.request.content_length > s._config.max_request_body_bytes && st.request.protocol == "" {
 		// Answered 413 by h2_server_output; the handler never sees it.
 		st.unhandled = true
 		h2_server_oversized(s, st)
@@ -2771,16 +2932,122 @@ h2_server_resources :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	return true
 }
 
+// A request field section that asks for 100 (Continue): an expect field whose
+// value is 100-continue, without case (RFC 9110 section 10.1.1).
+@(private)
+h2_expects_continue :: proc(headers: []http.Header) -> bool {
+	for header in headers {
+		if header.name == "expect" && http.ascii_equal_fold(header.value, "100-continue") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// Sends the 100 (Continue) head a request with expect: 100-continue waits
+// for, at the handler's first body read. A response already committed, or
+// body octets that already came, make it moot (RFC 9110 section 10.1.1).
+// .Pending: the engine cannot take the head right now; the handler runs again
+// shortly.
+@(private)
+h2_server_continue :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Error {
+	d := &s._driver
+	if st.exchange != nil || st.head_sent || st.input.end || h2_input_bytes(d, &st.input) > 0 {
+		st.expects_continue = false
+		return nil
+	}
+	fields, ok := h2_response_fields(d.fields, d.names, 100, nil, -1, false)
+	if !ok {
+		st.expects_continue = false
+		return nil
+	}
+	sent := http2.connection_send_headers(&d.engine, st.handle, fields, false)
+	if sent == http2.HTTP2_Error.Limit_Exceeded {
+		st.dirty = true
+		return .Pending
+	}
+	st.expects_continue = false
+	if sent != nil {
+		return h2_engine_error(sent)
+	}
+
+	return nil
+}
+
+// The cookie fields of a request's field section, and the octets of their
+// values joined with "; ". HPACK and QPACK let a client split one cookie
+// field into a field per crumb; RFC 9113 section 8.2.3 and RFC 9114 section
+// 4.2.1 have the server join them again before a generic application sees
+// the request. Names are lowercase on both, so the match is exact. An empty
+// crumb is no cookie-pair (RFC 6265 section 4.2.1): it is skipped, as Envoy
+// does, so "a=1" and "" join to "a=1", and a request whose crumbs are all
+// empty has no cookie field (count 0). HTTP/2 and HTTP/3 share this.
+@(private)
+request_cookies_size :: proc(fields: []$T) -> (count, joined: int) {
+	for field in fields {
+		if field.name == "cookie" && len(field.value) > 0 {
+			if count > 0 {
+				joined += 2
+			}
+			joined += len(field.value)
+			count += 1
+		}
+	}
+
+	return
+}
+
+// Writes the values of the cookie fields into storage at at^, in field order
+// and joined with "; " (request_cookies_size has their length), and returns
+// them as one value.
+@(private)
+request_cookies_join :: proc(storage: []u8, at: ^int, fields: []$T) -> string {
+	start := at^
+	first := true
+	for field in fields {
+		if field.name != "cookie" || len(field.value) == 0 {
+			continue
+		}
+		if !first {
+			at^ += copy(storage[at^:], "; ")
+		}
+		first = false
+		at^ += copy(storage[at^:], field.value)
+	}
+
+	return string(storage[start:at^])
+}
+
 // Copies the pseudo-headers and regular fields of a request into one block.
+// Its cookie fields become one, at the place of the first (RFC 9113 section
+// 8.2.3). A request without :authority that carries Host, as a translated
+// request may (RFC 9113 section 8.3.1), takes its authority from Host, which
+// the engine has already validated as one: request_authority then gives what
+// HTTP/1.1 gives for the same request.
 @(private)
 h2_server_copy_request :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summary) -> bool {
+	summary := summary
+	if len(summary.authority) == 0 {
+		for field in summary.fields {
+			if field.name == "host" {
+				summary.authority = field.value
+				break
+			}
+		}
+	}
 	count, bytes := 0, 0
 	for field in summary.fields {
-		if len(field.name) == 0 || field.name[0] == ':' {
+		if len(field.name) == 0 || field.name[0] == ':' || field.name == "cookie" {
 			continue
 		}
 		count += 1
 		bytes += len(field.name) + len(field.value)
+	}
+	cookies, joined := request_cookies_size(summary.fields)
+	if cookies > 0 {
+		count += 1
+		bytes += len("cookie") + joined
 	}
 	pseudo := [5]string{summary.method, summary.scheme, summary.authority, summary.path, summary.protocol}
 	for value in pseudo {
@@ -2808,8 +3075,19 @@ h2_server_copy_request :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summ
 		copies[i] = clone(storage, &at, value)
 	}
 	index := 0
+	cookie := false
 	for field in summary.fields {
 		if len(field.name) == 0 || field.name[0] == ':' {
+			continue
+		}
+		if field.name == "cookie" {
+			if cookie || cookies == 0 {
+				continue
+			}
+			cookie = true
+			name := clone(storage, &at, field.name)
+			headers[index] = {name, request_cookies_join(storage, &at, summary.fields)}
+			index += 1
 			continue
 		}
 		name := clone(storage, &at, field.name)
@@ -2907,16 +3185,24 @@ h2_headers_free :: proc(headers: ^[]http.Header, storage: ^[]u8, allocator: mem.
 }
 
 // When the stream is next reset for not moving: the body timeout while the
-// request body is open and the handler has not answered, the response timeout
-// after. Tunnels and closed streams have none.
+// request body is open and the handler has not answered; then the response
+// timeout until the response head was sent, and the response idle timeout
+// from now once it was. A deadline the handler set (h2_response_deadline)
+// replaces the last two. Tunnels and closed streams have none.
 @(private)
 h2_server_stream_deadline :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Deadline {
 	if st.request.closed || st.tunnel != nil {
 		return {}
 	}
 	r := s._driver.runtime
-	if !st.input.end && st.exchange == nil {
+	if !st.input.end && st.exchange == nil && !st.head_sent {
 		return deadline_after(r, s._config.body_timeout)
+	}
+	if st.deadline_set {
+		return st.deadline_fixed
+	}
+	if st.head_sent {
+		return deadline_after(r, s._config.response_idle_timeout)
 	}
 
 	return deadline_after(r, s._config.response_timeout)
@@ -2949,6 +3235,15 @@ h2_server_close :: proc(s: ^H2_Server, st: ^H2_Server_Stream, reset: bool) {
 	d.idle_deadline = h2_driver_idle(d)
 }
 
+// A tunnel the peer reset (h2_tunnel_event saw its RST_STREAM): the request
+// it belongs to fails with .Peer_Reset, as a request does.
+@(private)
+h2_server_tunnel_reason :: proc(st: ^H2_Server_Stream) {
+	if t := st.tunnel; t != nil && t.remote_reset && st.reason == nil {
+		st.reason = .Peer_Reset
+	}
+}
+
 // Closes every open request with a reset: the connection ended.
 @(private)
 h2_server_close_all :: proc(s: ^H2_Server) {
@@ -2960,6 +3255,7 @@ h2_server_close_all :: proc(s: ^H2_Server) {
 				h2_server_close(s, st, false)
 				continue
 			}
+			h2_server_tunnel_reason(st)
 			if s._driver.engine_ready && !s._driver.aborted {
 				_ = http2.connection_reset(&s._driver.engine, st.handle, .Cancel)
 			}
@@ -3120,10 +3416,29 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 		}
 		if st.tunnel != nil {
 			if st.tunnel.closed {
+				h2_server_tunnel_reason(st)
 				h2_server_close(s, st, st.tunnel.remote_reset || st.tunnel.reset_sent)
 				progress = true
 			}
 			continue
+		}
+		h2_server_output_moved(s, st)
+		if st.deadline != {} &&
+		   deadline_expired(d.runtime, st.deadline) &&
+		   !st.input.end &&
+		   st.exchange == nil &&
+		   !st.head_sent &&
+		   !st.oversized {
+			// body_timeout: the body stalled and nothing was answered yet.
+			// RFC 9110 section 15.5.9: 408, as Envoy and Cowboy answer, with
+			// END_STREAM and then a reset with NO_ERROR while the client
+			// still sends (h2_server_output); the handler reads
+			// .Deadline_Exceeded.
+			st.answer = 408
+			h2_server_oversized(s, st)
+			st.reason = .Deadline_Exceeded
+			st.deadline = h2_server_stream_deadline(s, st)
+			progress = true
 		}
 		if st.deadline != {} && deadline_expired(d.runtime, st.deadline) || !h2_server_body_rate(s, st) {
 			_ = http2.connection_reset(&d.engine, st.handle, .Cancel)
@@ -3146,6 +3461,31 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 	s._output_cursor = blocked if blocked >= 0 else (start + 1) % count
 
 	return progress
+}
+
+// Restarts the response idle timeout of a stream whose head was sent when its
+// response moved since the last pass: the Stream took one of its frames
+// (fewer of its chunks and frames are held now than then), or flow control
+// let more of its body be framed (data_sent grew, as when the client grants
+// less than a chunk and each grant lets part of one chunk out). A
+// WINDOW_UPDATE alone is not progress: credit below the engine's minimum DATA
+// frame (H2_Limits.data_frame_min_bytes) moves no octet, so a client that
+// dribbles credit is reset like one that grants none.
+@(private)
+h2_server_output_moved :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	if !st.head_sent || st.deadline_set {
+		return
+	}
+	output, ok := http2.connection_stream_output(&s._driver.engine, st.handle)
+	if !ok {
+		return
+	}
+	held := output.chunks + output.frames
+	if held < st.output_held || output.data_sent > st.output_sent {
+		st.deadline = h2_server_stream_deadline(s, st)
+	}
+	st.output_held = held
+	st.output_sent = output.data_sent
 }
 
 // One step of one stream's response. True on progress. refused is set when
@@ -3181,9 +3521,11 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		return true
 	}
 	if st.oversized {
-		// 413 with END_STREAM in place of the handler's answer; the branch
-		// above then resets with NO_ERROR while the client still sends.
-		fields, built := h2_response_fields(d.fields, d.names, 413, nil, 0, true, st.request.method)
+		// 413 (431 for a head past the limits) with END_STREAM in place of
+		// the handler's answer; the branch above then resets with NO_ERROR
+		// while the client still sends.
+		status := st.answer if st.answer != 0 else 413
+		fields, built := h2_response_fields(d.fields, d.names, status, nil, 0, true, st.request.method, true)
 		sent: http2.Error = .Invalid_State
 		if built {
 			sent = http2.connection_send_headers(&d.engine, st.handle, fields, true)
@@ -3223,7 +3565,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		if !have {
 			return false
 		}
-		fields, built := h2_response_fields(d.fields, d.names, head.status, head.headers, head.content_length, true, method)
+		fields, built := h2_response_fields(d.fields, d.names, head.status, head.headers, head.content_length, true, method, true)
 		if !built {
 			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
 			h2_server_close(s, st, true)
@@ -3245,6 +3587,16 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 	}
 
 	if body, have := exchange_body(x); have && len(body) > st.offset {
+		if !output.room {
+			// The send pool holds every chunk it may: other streams' DATA
+			// waits to be framed or written. Asking the engine would only be
+			// refused, and yielding for that would resume the task at once
+			// to be refused again; the pool's room comes back with the
+			// progress (a write, a WINDOW_UPDATE, a stream's deadline) that
+			// resumes the task anyway.
+			refused^ = true
+			return false
+		}
 		source := body[st.offset:]
 		amount := min(len(source), d.limits.frame_payload_bytes)
 		chunk, copied := owned.copy_bounded(source[:amount], amount, d.allocator)
@@ -3344,9 +3696,13 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 
 // Builds a response field section in fields and names (Saba 1239-1290,
 // 1807-1865): :status when status is nonzero, then the headers lowercased
-// without the fields HTTP/2 forbids or content-length, then content-length
-// from the head when with_length and the response may carry one (also for
-// HEAD). False when the section does not fit.
+// without the fields HTTP/2 forbids or content-length, each value without the
+// SP and HTAB at either end (http.header_value_trim: a padded value would be
+// malformed, RFC 9113 section 8.2.1), then content-length from the head when
+// with_length and the response may carry one (also for HEAD), then, with
+// date, the current time as date when status is final and the headers have
+// no date field (RFC 9110 section 6.6.1). False when the section does not
+// fit.
 @(private)
 h2_response_fields :: proc(
 	fields: []hpack.Field,
@@ -3356,10 +3712,12 @@ h2_response_fields :: proc(
 	content_length: i64,
 	with_length: bool,
 	method := "",
+	date := false,
 ) -> (
 	[]hpack.Field,
 	bool,
 ) {
+	dated := false
 	count, used := 0, 0
 	if status != 0 {
 		if status < 100 || status > 999 || len(names) < 3 {
@@ -3373,7 +3731,8 @@ h2_response_fields :: proc(
 		count = 1
 	}
 	for header in headers {
-		if count >= len(fields) - 1 || len(header.name) > len(names) - used {
+		// Room stays for content-length and date.
+		if count >= len(fields) - 2 || len(header.name) > len(names) - used {
 			return nil, false
 		}
 		start := used
@@ -3386,7 +3745,8 @@ h2_response_fields :: proc(
 			used = start
 			continue
 		}
-		fields[count] = {lower, header.value, false}
+		dated = dated || lower == "date"
+		fields[count] = {lower, http.header_value_trim(header.value), false}
 		count += 1
 	}
 	if with_length &&
@@ -3401,6 +3761,15 @@ h2_response_fields :: proc(
 		text := strconv.write_int(names[used:], content_length, 10)
 		used += len(text)
 		fields[count] = {"content-length", text, false}
+		count += 1
+	}
+	if date && status >= 200 && !dated {
+		if count >= len(fields) || len(names) - used < http.DATE_LENGTH {
+			return nil, false
+		}
+		text := http.date_format(names[used:], time.now())
+		used += len(text)
+		fields[count] = {"date", text, false}
 		count += 1
 	}
 
@@ -3466,23 +3835,29 @@ h2_server_pass :: proc(s: ^H2_Server) -> bool {
 	return progress
 }
 
-// Acts on h2_server_shutdown: GOAWAY now, and the drain deadline.
+// Acts on h2_server_shutdown: GOAWAY now, and the drain deadline, if any.
 @(private)
 h2_server_check_shutdown :: proc(s: ^H2_Server) -> bool {
 	d := &s._driver
-	if !s._draining {
-		if !intrinsics.atomic_load_explicit(&s._shutdown, .Acquire) {
-			return false
-		}
+	if !s._stop_seen && intrinsics.atomic_load_explicit(&s._shutdown, .Acquire) {
 		at := intrinsics.atomic_load_explicit(&s._shutdown_at, .Relaxed)
 		epoch := intrinsics.atomic_load_explicit(&s._shutdown_epoch, .Relaxed)
-		s._draining = true
-		if at != 0 {
-			s._drain = {at = at, epoch = epoch}
-		} else {
-			s._drain = deadline_after(d.runtime, s._config.response_timeout)
+		s._stop_seen = true
+		// Zero: no drain deadline; the open requests finish however long
+		// their own timeouts let them take. A connection already draining
+		// for its age takes the shutdown's deadline.
+		s._drain = {at = at, epoch = epoch} if at != 0 else {}
+		if s._draining {
+			return true
 		}
-		h2_driver_shutdown(d)
+	}
+	aged := s._aged_at != {} && deadline_expired(d.runtime, s._aged_at)
+	if !s._draining {
+		if !s._stop_seen && !aged {
+			return false
+		}
+		s._draining = true
+		h2_driver_shutdown(d, barrier = s._stop_seen)
 		// Every tunnel steps in this pass: a websocket session sees the
 		// shutdown there and closes with 1001 (h2_tunnel_server_draining).
 		for state in d.tunnels {
@@ -3492,7 +3867,7 @@ h2_server_check_shutdown :: proc(s: ^H2_Server) -> bool {
 		}
 		return true
 	}
-	h2_driver_shutdown(d)
+	h2_driver_shutdown(d, barrier = s._stop_seen)
 	if s._drain != {} && deadline_expired(d.runtime, s._drain) {
 		s._drain = {}
 		h2_server_close_all(s)
@@ -3510,7 +3885,7 @@ h2_server_close_step :: proc(s: ^H2_Server) -> (result: Resume_Result, finished:
 	_ = h2_server_run_handlers(s)
 
 	if !d.stream_closed {
-		if d.peer_gone || d.failed || d.transport_failed {
+		if h2_driver_abortive(d) {
 			stream_abort(d.stream)
 			d.stream_closed = true
 		} else {
@@ -3536,6 +3911,9 @@ h2_server_close_step :: proc(s: ^H2_Server) -> (result: Resume_Result, finished:
 @(private)
 h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 	wake := s._drain
+	if !s._draining {
+		wake = h2_earlier(wake, s._aged_at)
+	}
 	for st in s._requests {
 		if st != nil && !st.request.closed {
 			wake = h2_earlier(wake, st.deadline)
@@ -3611,8 +3989,9 @@ h2_server_publish_stats :: proc(s: ^H2_Server) {
 
 // The request's body passed max_request_body_bytes (docs/configs.md 6.1):
 // its reads return .Capacity and the DATA already queued is dropped. Before a
-// response head left, h2_server_output answers 413 and resets with NO_ERROR;
-// after, the stream is reset with CANCEL now.
+// response head left, h2_server_output answers 413 (st.answer when set: 431,
+// 408) and resets with NO_ERROR; after, the stream is reset with CANCEL now.
+// The caller sets st.reason after it when the cause is not .Capacity.
 @(private)
 h2_server_oversized :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	d := &s._driver

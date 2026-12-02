@@ -290,8 +290,8 @@ decode_failure :: proc(failure: Coding_Decode_Error) -> Error {
 }
 
 // A budget's answer as the runtime's Error (docs/errors.md, rows 1, 8, 9): a
-// refusal is .Capacity, a backing failure .Allocation_Failed, a misused scope
-// .Invalid_Config. The budget.Scope_Error itself belongs in the failure's budget.
+// refusal is .Capacity, a backing failure mem.Allocator_Error.Out_Of_Memory, a
+// misused scope .Invalid_Config. The budget.Scope_Error itself belongs in the failure's budget.
 @(private)
 budget_failure :: proc(error: budget.Scope_Error) -> Error {
 	switch error {
@@ -332,24 +332,27 @@ budget_allocator_failure :: proc(error: budget.Error) -> Error {
 	return {}
 }
 
-// The refusals a budget allocator counted so far; zero for any other
-// allocator. Read it before an allocation, then pass it to allocation_failure.
+// The refusals budget allocators made on this thread so far; zero for any
+// other allocator. Read it before an allocation, then pass it to
+// allocation_failure on the same thread, with no yield between. The count is
+// the thread's and not the Binding's: a Binding shared with another thread
+// counts that thread's refusals too, which would make its out-of-memory read
+// as a refusal here.
 @(private)
 budget_rejections :: proc(allocator: mem.Allocator) -> u64 {
-	binding, error := budget.retain_allocator(allocator)
-	if error != nil {
+	if !budget.is_managed_allocator(allocator) {
 		return 0
 	}
-	defer budget.binding_release(&binding)
 
-	return budget.stats(binding).rejected
+	return budget.thread_rejections().count
 }
 
 // An allocation through allocator that failed with cause: .Capacity when a
-// budget allocator refused it (its refusal count moved past before, read by
-// budget_rejections), .Allocation_Failed with the allocator's own cause
-// otherwise (docs/errors.md, rows 8 and 9). A budget allocator reports both as
-// .Out_Of_Memory, so the count is what tells them apart. A failure struct
+// budget allocator refused it (this thread's refusal count moved past before,
+// read by budget_rejections), the allocator's own mem.Allocator_Error
+// otherwise (.Out_Of_Memory when it gave none; docs/errors.md, rows 8 and 9).
+// A budget allocator reports both as .Out_Of_Memory, so the count is what
+// tells them apart. A failure struct
 // with a budget field takes allocation_failure_budget's second result.
 @(private)
 allocation_failure :: proc(allocator: mem.Allocator, cause: mem.Allocator_Error, before: u64) -> Error {
@@ -358,9 +361,9 @@ allocation_failure :: proc(allocator: mem.Allocator, cause: mem.Allocator_Error,
 	return error
 }
 
-// allocation_failure, and for a refusal the scope's reason (the binding's
-// last_rejection: Limit_Exceeded, Closed, ...), which row 8 puts in the
-// failure's budget. .None when the budget did not refuse.
+// allocation_failure, and for a refusal the scope's reason (Limit_Exceeded,
+// Closed, ...), which row 8 puts in the failure's budget. .None when the
+// budget did not refuse.
 @(private)
 allocation_failure_budget :: proc(
 	allocator: mem.Allocator,
@@ -371,13 +374,9 @@ allocation_failure_budget :: proc(
 	budget.Scope_Error,
 ) {
 	if budget.is_managed_allocator(allocator) {
-		binding, retained := budget.retain_allocator(allocator)
-		if retained == nil {
-			stats := budget.stats(binding)
-			budget.binding_release(&binding)
-			if stats.rejected > before {
-				return .Capacity, stats.last_rejection
-			}
+		refusals := budget.thread_rejections()
+		if refusals.count > before {
+			return .Capacity, refusals.last
 		}
 	}
 	if cause == nil {

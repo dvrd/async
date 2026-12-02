@@ -326,6 +326,16 @@ func brotli(root string) {
 				streams[filename] = stream{len(wire), len(plain), fmt.Sprintf("%x", sha256.Sum256(wire))}
 			}
 		}
+		// The largest window RFC 7932 defines (WBITS 24), at one quality:
+		// what a decoder with the default history must take.
+		cmd := exec.Command("brotli", "-c", "-q", "5", "--lgwin=24")
+		cmd.Stdin = bytes.NewReader(plain)
+		cmd.Stderr = os.Stderr
+		wire, err := cmd.Output()
+		check(err)
+		filename := name + ".q5.w24.br"
+		write(root, filename, wire)
+		streams[filename] = stream{len(wire), len(plain), fmt.Sprintf("%x", sha256.Sum256(wire))}
 	}
 	writeJSON(root, "manifest.json", " ", struct {
 		Generator string            `json:"generator"`

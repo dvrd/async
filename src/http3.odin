@@ -75,11 +75,15 @@ H3_DEFAULT_RESPONSE_RATE_GRACE :: http3.RESPONSE_RATE_GRACE
 // (H2_SERVER_DEFAULT_LIMITS.unproductive_frames).
 H3_DEFAULT_UNPRODUCTIVE_FRAMES :: http3.UNPRODUCTIVE_FRAMES
 H3_DEFAULT_UNPRODUCTIVE_REFILL :: http3.UNPRODUCTIVE_REFILL
-// Handlers one connection may have started and not finished: its request
-// stream limit. A request past it waits, its handler not started, until one
-// returns .Done.
-H3_CONNECTION_HANDLERS :: 16
-#assert(H3_CONNECTION_HANDLERS == int(http3.SERVER_REQUEST_STREAM_LIMIT))
+// Request streams a client may have open at once on one connection
+// (H3_Listener_Config.max_request_streams): 100 by default, the least RFC 9114
+// section 6.1 says SHOULD be permitted, and at most 128.
+H3_DEFAULT_REQUEST_STREAMS :: http3.REQUEST_STREAMS
+H3_MAX_REQUEST_STREAMS :: http3.MAX_REQUEST_STREAMS
+// Handlers one connection may have started and not finished by default: its
+// request stream limit (max_request_streams). A request past it waits, its
+// handler not started, until one returns .Done.
+H3_CONNECTION_HANDLERS :: H3_DEFAULT_REQUEST_STREAMS
 
 // Settings for one listener. Zero values select the defaults named. Pointer
 // fields are borrowed and must outlive the listener. The listener takes no
@@ -108,6 +112,12 @@ H3_Listener_Config :: struct {
 	// address (a Retry); a connection with a request in flight is never given
 	// up.
 	request_idle_timeout:        time.Duration,
+	// How long a connection takes new requests from its admission, as
+	// Envoy's max_connection_duration: past it the listener sends it GOAWAY,
+	// lets the requests in flight finish under their own timeouts and closes
+	// it (H3_NO_ERROR) once none is left; the client opens a new connection
+	// for the requests after. Zero is off; negative is .Invalid_Config.
+	max_connection_duration:     time.Duration,
 	// A response must average at least response_min_rate octets a second
 	// once measured for response_rate_grace, or its stream is reset
 	// (H3_REQUEST_CANCELLED) and the request closes (request.reset). Only
@@ -128,10 +138,16 @@ H3_Listener_Config :: struct {
 	// H3_DEFAULT_UNPRODUCTIVE_REFILL; a negative unproductive_frames turns it
 	// off; a negative unproductive_refill, or one over a million a second, is
 	// .Invalid_Config. Separately, a connection never has more than
-	// H3_CONNECTION_HANDLERS handlers started and not finished, reset
-	// requests included: a request past that waits.
+	// max_request_streams handlers started and not finished, reset requests
+	// included: a request past that waits.
 	unproductive_frames:         int,
 	unproductive_refill:         int,
+	// Request streams a client may have open at once on one connection
+	// (initial_max_streams_bidi, raised as they close), and the handlers one
+	// connection may have started and not finished. Each costs the
+	// connection a stream slot. Zero is H3_DEFAULT_REQUEST_STREAMS (100);
+	// above H3_MAX_REQUEST_STREAMS or negative is .Invalid_Config.
+	max_request_streams:         int,
 	// Connections held at once, at most 256. Zero is H3_DEFAULT_CONNECTIONS.
 	max_connections:             int,
 	// Connections per peer address. Zero is no per-address limit
@@ -177,8 +193,16 @@ H3_Listener_Config :: struct {
 	// Send ECN marks when the path supports them.
 	ecn:                         bool,
 	// Advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 9220), so a client may
-	// open tunnels with :protocol (h3_tunnel_accept).
+	// open tunnels with :protocol (h3_tunnel_accept). Every well-formed
+	// :protocol reaches the handler, not only websocket (H3_Request.protocol):
+	// a handler answers one it does not support with 501 (Not Implemented).
 	enable_connect_protocol:     bool,
+	// Never send 100 (Continue), as H1_Server_Config.no_continue. The zero
+	// value sends it as soon as the head of a request that carries expect:
+	// 100-continue is decoded, since the handler sees the request only once
+	// its body is whole, unless the body or a response came first (RFC 9110
+	// section 10.1.1).
+	no_continue:                 bool,
 	// Allocates the facade's request records; the capsule takes the same
 	// allocator. It must be usable from any worker. Zero is context.allocator
 	// at h3_listener_begin.
@@ -206,7 +230,7 @@ H3_Listener :: struct {
 	_config:     H3_Listener_Config,
 	_records:    [dynamic]^H3_Record,
 	// Handlers started and not finished, by the capsule's connection number
-	// (H3_CONNECTION_HANDLERS); allocated at the first record.
+	// (max_request_streams); allocated at the first record.
 	_handlers:   map[u64]int,
 	_generation: u64,
 	_port:       int,
@@ -236,14 +260,19 @@ H3_Listener :: struct {
 H3_Request :: struct {
 	id:             H3_Stream_Id,
 	// Pseudo-headers. protocol is the :protocol of an extended CONNECT
-	// (RFC 9220), "" otherwise. A handler that answers with an exchange
+	// (RFC 9220), "" otherwise: any token the client sent, websocket or
+	// another (connect-udp, connect-ip). A handler that does not support it
+	// answers 501 (Not Implemented, RFC 9110 section 15.6.2) with h3_respond
+	// rather than h3_tunnel_accept. A handler that answers with an exchange
 	// initialises it with .HEAD when method is "HEAD" and .GET otherwise.
+	// authority is :authority, or the Host field of a request without one.
 	method:         string,
 	scheme:         string,
 	authority:      string,
 	path:           string,
 	protocol:       string,
-	// The regular header fields, lowercase as HTTP/3 sends them.
+	// The regular header fields, lowercase as HTTP/3 sends them. Cookie
+	// fields a client split arrive as one, joined with "; " (RFC 9114 section 4.2.1).
 	headers:        []http.Header,
 	// The request's trailer fields; nil when it had none.
 	trailers:       []http.Header,
@@ -640,14 +669,16 @@ h3_listener_stop :: proc(l: ^H3_Listener) {
 	context.allocator = l._config.allocator
 	http3.listener_close(&l._live)
 	_ = close(l._watch)
-	for rec in l._records {
+	// h3_record_free removes the record from l._records, so take the first
+	// each time rather than ranging over a slice that shrinks under the loop.
+	for len(l._records) > 0 {
+		rec := l._records[0]
 		h3_record_closed(rec, true)
 		if !rec.handler_done && l._handler != nil {
 			_ = l._handler(l, &rec.request, l._user)
 		}
 		h3_record_free(l, rec)
 	}
-	clear(&l._records)
 }
 
 // Reads request body bytes into buffer and returns their count. HTTP/3
@@ -1119,6 +1150,7 @@ h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Conf
 	live.request_timeout = config.request_timeout if config.request_timeout != 0 else H3_DEFAULT_TIMEOUT
 	live.request_phases = config.request_phases
 	live.request_idle_timeout = config.request_idle_timeout
+	live.max_connection_duration = config.max_connection_duration
 	live.response_min_rate = config.response_min_rate
 	live.response_rate_grace = config.response_rate_grace
 	live.unproductive_frames = config.unproductive_frames
@@ -1131,6 +1163,7 @@ h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Conf
 	live.max_request_body = int(min(max(body, 0), http.MAX_BODY_SIZE))
 	live.max_request_fields = config.max_request_fields if config.max_request_fields != 0 else H3_DEFAULT_REQUEST_FIELDS
 	live.max_request_field_bytes = config.max_request_field_bytes if config.max_request_field_bytes != 0 else H3_DEFAULT_REQUEST_FIELD_BYTES
+	live.max_request_streams = config.max_request_streams if config.max_request_streams != 0 else H3_DEFAULT_REQUEST_STREAMS
 	live.tickets = config.tickets
 	live.client_auth = config.client_auth
 	live.reset = config.reset
@@ -1138,6 +1171,7 @@ h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Conf
 	live.qpack = config.qpack
 	live.ecn = config.ecn
 	live.enable_connect_protocol = config.enable_connect_protocol
+	live.no_continue = config.no_continue
 	live.handshake_admit = config.handshake_admit
 	live.handshake_release = config.handshake_release
 	live.handshake_user = config.handshake_user
@@ -1154,6 +1188,13 @@ h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Conf
 	live.early_request_policy = nil
 
 	return live, valid
+}
+
+// The handlers one connection may have started and not finished: its
+// request stream limit.
+@(private)
+h3_request_streams :: proc(config: H3_Listener_Config) -> int {
+	return config.max_request_streams if config.max_request_streams > 0 else H3_DEFAULT_REQUEST_STREAMS
 }
 
 @(private)
@@ -1277,15 +1318,26 @@ h3_record_open :: proc(l: ^H3_Listener, r: ^http3.Server_Request) -> ^H3_Record 
 	if failed != nil {
 		return nil
 	}
+	// The cookie fields become one, at the place of the first (RFC 9114
+	// section 4.2.1).
 	bytes := len(r.method) + len(r.target) + len(r.authority) + len(r.scheme) + len(r.protocol)
+	count := 0
 	for field in r.headers {
-		bytes += len(field.name) + len(field.value)
+		if field.name != "cookie" {
+			count += 1
+			bytes += len(field.name) + len(field.value)
+		}
+	}
+	cookies, joined := request_cookies_size(r.headers)
+	if cookies > 0 {
+		count += 1
+		bytes += len("cookie") + joined
 	}
 	for field in r.trailers {
 		bytes += len(field.name) + len(field.value)
 	}
 	storage, storage_failed := make([]u8, bytes, allocator)
-	headers, headers_failed := make([]http.Header, len(r.headers), allocator)
+	headers, headers_failed := make([]http.Header, count, allocator)
 	trailers, trailers_failed := make([]http.Header, len(r.trailers), allocator)
 	if storage_failed != nil || headers_failed != nil || trailers_failed != nil {
 		delete(storage, allocator)
@@ -1321,8 +1373,19 @@ h3_record_open :: proc(l: ^H3_Listener, r: ^http3.Server_Request) -> ^H3_Record 
 		early          = r.early,
 		allocator      = allocator,
 	}
-	for field, i in r.headers {
-		headers[i] = {clone(storage, &at, field.name), clone(storage, &at, field.value)}
+	index := 0
+	cookie := false
+	for field in r.headers {
+		if field.name == "cookie" {
+			if !cookie && cookies > 0 {
+				cookie = true
+				headers[index] = {clone(storage, &at, field.name), request_cookies_join(storage, &at, r.headers)}
+				index += 1
+			}
+			continue
+		}
+		headers[index] = {clone(storage, &at, field.name), clone(storage, &at, field.value)}
+		index += 1
 		if field.name == "content-length" {
 			if value, ok := strconv.parse_i64_of_base(field.value, 10); ok && value >= 0 {
 				rec.request.content_length = value
@@ -1434,7 +1497,7 @@ h3_record_fields :: proc(
 }
 
 // The field section of a response into fields, each lowercased name and its
-// value copied into names (which holds every header name and value and 20
+// value (without the SP and HTAB at either end) copied into names (which holds every header name and value and 20
 // octets more), so no field points into headers. False for an invalid name or
 // value, or more fields than fields holds.
 @(private)
@@ -1465,11 +1528,14 @@ h3_response_fields :: proc(
 			used = start
 			continue
 		}
-		if !http.header_name_valid(lower) || !http.header_value_valid(header.value) || count == len(fields) {
+		// A padded value would be malformed (RFC 9114 section 4.2); the SP and
+		// HTAB at either end are not part of it (RFC 9110 section 5.5).
+		value := http.header_value_trim(header.value)
+		if !http.header_name_valid(lower) || !http.header_value_valid(value) || count == len(fields) {
 			return 0, false
 		}
 		value_at := used
-		used += copy(names[used:], header.value)
+		used += copy(names[used:], value)
 		fields[count] = {lower, string(names[value_at:used]), false}
 		count += 1
 	}
@@ -1603,7 +1669,7 @@ h3_handler_finished :: proc(l: ^H3_Listener, rec: ^H3_Record) {
 
 // The capsule's request handler: opens the record, runs the handler and hands
 // the capsule its answer once there is one. A request whose connection has
-// H3_CONNECTION_HANDLERS handlers started and not finished waits without a
+// max_request_streams handlers started and not finished waits without a
 // record: a client that resets its requests cannot start handlers past its
 // stream limit while theirs still run (Rapid Reset). The capsule offers it
 // again at every step until a place frees, or its deadline passes.
@@ -1612,7 +1678,7 @@ h3_on_request :: proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.S
 	l := cast(^H3_Listener)user
 	rec := cast(^H3_Record)r.user_data
 	if rec == nil {
-		if r.connection != 0 && h3_connection_handlers(l, r.connection) >= H3_CONNECTION_HANDLERS {
+		if r.connection != 0 && h3_connection_handlers(l, r.connection) >= h3_request_streams(l._config) {
 			return .Pending
 		}
 		rec = h3_record_open(l, r)

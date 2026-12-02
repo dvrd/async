@@ -43,31 +43,50 @@ Dial_TLS :: struct {
 
 Dial_Config :: struct {
 	// A DNS name or an IP literal, and the TCP port.
-	host:                string,
-	port:                int,
+	host:                  string,
+	port:                  int,
 	// Bounds DNS, connect and the TLS handshake together. Required.
-	deadline:            Deadline,
+	deadline:              Deadline,
 	// For a name: 1 to 8 nameservers. dns_ids are the query IDs, prepared
 	// beforehand with prepare_dns_ids (which may block, so not from a
 	// callback) and borrowed until the dial completes. Empty: the dial draws
 	// DIAL_DNS_IDS fresh IDs of its own from the system's CSPRNG, as a TLS
 	// handshake draws its random. Not needed for an IP literal.
-	nameservers:         []net.Endpoint,
-	dns_ids:             []u16,
+	nameservers:           []net.Endpoint,
+	dns_ids:               []u16,
 	// Rounds over the nameservers, and the wait for one answer. Zero is
 	// DIAL_DNS_ROUNDS and DIAL_DNS_ATTEMPT_TIMEOUT.
-	dns_rounds:          int,
-	dns_attempt_timeout: time.Duration,
+	dns_rounds:            int,
+	dns_attempt_timeout:   time.Duration,
+	// With both families: how long the lookup waits for the second family
+	// once the first has answered with addresses. Zero is DNS_RESOLUTION_DELAY
+	// (50 ms, RFC 8305 section 3).
+	dns_resolution_delay:  time.Duration,
 	// Which address families to resolve. Nil means .Both_A_First; a caller who
 	// wants one family only says so (DNS_Family's own zero value is A_Only, so
-	// the field is a Maybe). An address policy sees every resolved family.
-	family:              Maybe(DNS_Family),
+	// the field is a Maybe). .Both_A_First and .Both_AAAA_First ask A and AAAA
+	// at once, each over its own walk of the nameservers: the lookup succeeds
+	// with whichever families answered with addresses, the named family's
+	// first, and one family's failure (a timeout, SERVFAIL, a truncated answer)
+	// no longer fails it while the other has addresses. NXDOMAIN from either
+	// fails it. An address policy sees every resolved family.
+	family:                Maybe(DNS_Family),
+	// The TCP connect races the resolved addresses as RFC 8305 (Happy
+	// Eyeballs v2) sections 4 and 5 do: the families interleaved, the
+	// preferred one first; each next attempt starts once the one before has
+	// been pending for this delay, or at once when it fails; the first
+	// connection wins and the others are closed. Zero is
+	// DNS_CONNECT_ATTEMPT_DELAY (250 ms); below DNS_CONNECT_MIN_ATTEMPT_DELAY
+	// (10 ms) is raised to it; negative is invalid. A dial holds up to
+	// DNS_CONNECT_RACE sockets (reactor slots) while it races; the TLS
+	// handshake runs over the winner alone.
+	connect_attempt_delay: time.Duration,
 	// Refuses resolved addresses before any connect. Nil allows all.
-	address_policy:      Address_Policy,
-	policy_user:         rawptr,
+	address_policy:        Address_Policy,
+	policy_user:           rawptr,
 	// Nil dials plain TCP.
-	tls:                 Maybe(Dial_TLS),
-	stream:              Stream_Config,
+	tls:                   Maybe(Dial_TLS),
+	stream:                Stream_Config,
 }
 
 // Backs the empty, non-nil root_cas that asks the TLS capsule for the platform's
@@ -131,6 +150,7 @@ Stream_Dial :: struct {
 	connect:     DNS_Connect,
 	resolving:   bool,
 	connecting:  bool,
+	delay:       time.Duration,
 	tls:         Maybe(Dial_TLS),
 	deadline:    Deadline,
 	server_name: [DIAL_HOST_MAX]u8,
@@ -148,7 +168,7 @@ dial_begin :: proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error {
 	r := task.runtime
 	settings, valid := stream_config(r, config.stream)
 	_, secure := config.tls.?
-	if !valid || (secure && task.on_cancel == nil) {
+	if !valid || (secure && task.on_cancel == nil) || config.connect_attempt_delay < 0 {
 		return General_Error.Invalid_Config
 	}
 	s^ = {
@@ -168,7 +188,7 @@ dial_begin :: proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error {
 		return stream_unwind(s, allocation)
 	}
 	s._dial = d
-	d.tls, d.deadline = config.tls, config.deadline
+	d.tls, d.deadline, d.delay = config.tls, config.deadline, config.connect_attempt_delay
 
 	if options, ok := config.tls.?; ok {
 		name := options.server_name if options.server_name != "" else config.host
@@ -221,8 +241,8 @@ dial_finish :: proc(s: ^Stream) -> Error {
 			stream_dial_release(s)
 			return stream_fail(s, error)
 		}
-		// Connect to the very set the policy accepted.
-		if begin := begin_dns_connect(&d.connect, &d.resolve._query); begin.status != .Success {
+		// Connect to the very set the policy accepted, racing its addresses.
+		if begin := begin_dns_connect(&d.connect, &d.resolve._query, d.delay); begin.status != .Success {
 			s._dns_error = begin
 			stream_dial_release(s)
 			return stream_fail(s, error_from_dns(begin))
@@ -395,7 +415,7 @@ stream_client_handshake_done :: proc(op: ^tls_api.Async_Handshake_Operation) {
 	}
 }
 
-// Ends the dial's DNS query and connect attempt, if any, and frees the
+// Ends the dial's DNS query and connect attempts, if any, and frees the
 // resolver workspace. The Stream keeps its dial state for the server name.
 @(private)
 stream_dial_release :: proc(s: ^Stream) {
@@ -461,12 +481,13 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 		ids = r._id_data[:]
 	}
 	dns := DNS_Config {
-		nameservers     = config.nameservers,
-		ids             = ids,
-		max_queries     = len(ids),
-		rounds          = config.dns_rounds if config.dns_rounds != 0 else DIAL_DNS_ROUNDS,
-		attempt_timeout = config.dns_attempt_timeout if config.dns_attempt_timeout != 0 else DIAL_DNS_ATTEMPT_TIMEOUT,
-		max_messages    = DIAL_DNS_MESSAGES,
+		nameservers      = config.nameservers,
+		ids              = ids,
+		max_queries      = len(ids),
+		rounds           = config.dns_rounds if config.dns_rounds != 0 else DIAL_DNS_ROUNDS,
+		attempt_timeout  = config.dns_attempt_timeout if config.dns_attempt_timeout != 0 else DIAL_DNS_ATTEMPT_TIMEOUT,
+		max_messages     = DIAL_DNS_MESSAGES,
+		resolution_delay = config.dns_resolution_delay,
 	}
 
 	if error := begin_dns(runtime, task, &r._query, r._host, config.port, family, dns, r._workspace, config.deadline);
@@ -583,8 +604,10 @@ resolve_free :: proc(r: ^Resolve) {
 	r^ = {}
 }
 
-// A resolver failure as the runtime's Error. A name without addresses is
-// net.Resolve_Error.Unable_To_Resolve.
+// A resolver failure as the runtime's Error. A name without addresses, and
+// servers that all answered SERVFAIL or REFUSED (.Server_Failure, which
+// stream_dns_status tells apart), are net.Resolve_Error.Unable_To_Resolve;
+// only a lookup that ran out of time is .Deadline_Exceeded.
 @(private)
 error_from_dns :: proc(e: DNS_Error) -> Error {
 	#partial switch e.status {
@@ -610,14 +633,22 @@ error_from_dns :: proc(e: DNS_Error) -> Error {
 	return net.Resolve_Error.Unable_To_Resolve
 }
 
-// An address policy that refuses loopback, private, link-local, shared,
-// multicast, reserved and unspecified addresses, IPv4 and IPv6 (with
-// IPv4-mapped and NAT64 forms), so a dial reaches only the public internet. One
+// An address policy that refuses every address the IANA special-purpose
+// registries do not mark globally reachable, and the forms that embed or
+// route to one, IPv4 and IPv6, so a dial reaches only the public internet. One
 // refused address refuses the whole set, and so does an empty set.
 //
 // IPv4: 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
-// 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 and 240.0.0.0/4. IPv6: ::, ::1,
-// fe80::/10, fc00::/7, ff00::/8 and 64:ff9b::/96, as surf's public-only policy does.
+// 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24 (6to4 relays),
+// 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4
+// and 240.0.0.0/4.
+//
+// IPv6: ::/96 (unspecified, loopback and IPv4-compatible), ::ffff:0:0/96
+// (IPv4-mapped) and 2002::/16 (6to4) by the IPv4 address they carry,
+// ::ffff:0:0:0/96 (IPv4-translated), 64:ff9b::/96 and 64:ff9b:1::/48 (NAT64),
+// 100::/64 (discard), 100:0:0:1::/64 (dummy), 2001::/32 (Teredo), 2001:2::/48
+// (benchmarking), 2001:db8::/32 and 3fff::/20 (documentation), 5f00::/16
+// (SRv6), fc00::/7, fe80::/10, fec0::/10 and ff00::/8.
 address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool {
 	ip4_refused :: proc(ip: net.IP4_Address) -> bool {
 		switch {
@@ -629,7 +660,17 @@ address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawpt
 			return true
 		case ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31:
 			return true
+		case ip[0] == 192 && ip[1] == 0 && (ip[2] == 0 || ip[2] == 2):
+			return true
+		case ip[0] == 192 && ip[1] == 88 && ip[2] == 99:
+			return true
 		case ip[0] == 192 && ip[1] == 168:
+			return true
+		case ip[0] == 198 && (ip[1] == 18 || ip[1] == 19):
+			return true
+		case ip[0] == 198 && ip[1] == 51 && ip[2] == 100:
+			return true
+		case ip[0] == 203 && ip[1] == 0 && ip[2] == 113:
 			return true
 		case ip[0] >= 224:
 			return true
@@ -638,20 +679,45 @@ address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawpt
 	}
 
 	ip6_refused :: proc(ip: net.IP6_Address) -> bool {
-		if ip == {} || ip == net.IP6_Loopback {
-			return true
+		w: [8]u16
+		for word, i in ip {
+			w[i] = u16(word)
 		}
-		first := u16(ip[0])
-		if first & 0xffc0 == 0xfe80 || first & 0xfe00 == 0xfc00 || first & 0xff00 == 0xff00 {
-			return true
+		embedded :: proc(hi, lo: u16) -> net.IP4_Address {
+			return {u8(hi >> 8), u8(hi), u8(lo >> 8), u8(lo)}
 		}
-		zero_prefix := u16(ip[2]) == 0 && u16(ip[3]) == 0 && u16(ip[4]) == 0 && u16(ip[5]) == 0
-		if first == 0x0064 && u16(ip[1]) == 0xff9b && zero_prefix {
+		switch {
+		case w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0:
+			switch w[5] {
+			case 0:
+				// ::/96: unspecified, loopback, IPv4-compatible.
+				return true
+			case 0xffff:
+				return ip4_refused(embedded(w[6], w[7]))
+			}
+			return false
+		case w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0xffff && w[5] == 0:
 			return true
-		}
-		if first == 0 && u16(ip[1]) == 0 && u16(ip[2]) == 0 && u16(ip[3]) == 0 && u16(ip[4]) == 0 && u16(ip[5]) == 0xffff {
-			hi, lo := u16(ip[6]), u16(ip[7])
-			return ip4_refused({u8(hi >> 8), u8(hi), u8(lo >> 8), u8(lo)})
+		case w[0] == 0x0064 && w[1] == 0xff9b && w[2] == 0 && w[3] == 0 && w[4] == 0 && w[5] == 0:
+			return true
+		case w[0] == 0x0064 && w[1] == 0xff9b && w[2] == 1:
+			return true
+		case w[0] == 0x0100 && w[1] == 0 && w[2] == 0 && (w[3] == 0 || w[3] == 1):
+			return true
+		case w[0] == 0x2001 && (w[1] == 0 || w[1] == 0x0db8):
+			return true
+		case w[0] == 0x2001 && w[1] == 2 && w[2] == 0:
+			return true
+		case w[0] == 0x2002:
+			return ip4_refused(embedded(w[1], w[2]))
+		case w[0] == 0x3fff && w[1] & 0xf000 == 0:
+			// 3fff::/20, documentation (RFC 9637).
+			return true
+		case w[0] == 0x5f00:
+			return true
+		case w[0] & 0xfe00 == 0xfc00 || w[0] & 0xff80 == 0xfe80 || w[0] & 0xff00 == 0xff00:
+			// fc00::/7; fe80::/10 and fec0::/10; ff00::/8.
+			return true
 		}
 		return false
 	}

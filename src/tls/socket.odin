@@ -86,6 +86,7 @@ socket_engine_handshake :: proc(
 	state.rx_closed = false
 	state.conn = nil
 	sync.atomic_store(&state.closing, false)
+	sync.atomic_store(&state.closed, false)
 	sync.atomic_store(&state.key_update_owed, false)
 	sync.atomic_store(&state.rx_dead, false)
 	sync.atomic_store(&state.tx_dead, false)
@@ -657,10 +658,11 @@ socket_handshake_error :: proc(failure: Error) -> Error {
 		return Protocol_Error.Decode_Error
 	case .Unknown_Content_Type, .Unexpected_Content_Type, .Invalid_Alert_Length, .Invalid_Change_Cipher_Spec_Length,
 	     .Invalid_Header, .Unprotected_Alert, .Too_Many_Change_Cipher_Specs, .Interleaved_Record,
-	     .Record_Boundary_Violation:
+	     .Record_Boundary_Violation, .Invalid_Change_Cipher_Spec:
+		// RFC 8446 section 5: a change_cipher_spec other than the one byte
+		// 1 is unexpected_message, inside the flight as before the
+		// ServerHello (Invalid_Compatibility_Record).
 		return Protocol_Error.Unexpected_Message
-	case .Invalid_Change_Cipher_Spec:
-		return Protocol_Error.Illegal_Parameter
 
 	// A record of the flight that did not open.
 	case .Key_Usage_Limit, .Overlapping_Buffers, .Header_Incomplete, .Unexpected_Outer_Content_Type,
@@ -792,12 +794,17 @@ socket_authentication_error :: proc(failure: Error) -> Error {
 	return Protocol_Error.Internal_Error
 }
 
-// Upstream's translation of a chain verification failure into its alert.
+// A chain verification failure as its alert (RFC 8446 section 6.2): a
+// signature that does not verify is bad_certificate, a signature algorithm
+// this side cannot verify unsupported_certificate, and only a validity
+// period that excludes now certificate_expired.
 @(private, require_results)
 socket_chain_error :: proc(failure: x509.Error) -> Error {
 	alert: Alert_Description
 	#partial switch failure {
-	case .Signature_Invalid, .Unsupported_Algorithm, .Not_Yet_Valid, .Expired:
+	case .Unsupported_Algorithm:
+		alert = .Unsupported_Certificate
+	case .Not_Yet_Valid, .Expired:
 		alert = .Certificate_Expired
 	case .Unknown_Authority:
 		alert = .Unknown_Ca

@@ -556,3 +556,80 @@ growth_and_shutdown_from_concurrent_producers_complete :: proc(t: ^testing.T) {
 	testing.expect_value(t, async.join(&r), nil)
 	testing.expect_value(t, async.reserve(&r, {512, 512}), .Stopping)
 }
+
+// A parked accept wakes with Deadline_Exceeded at its deadline, and the
+// listener keeps working: the next accept, without a deadline, waits for the
+// next connection and takes it.
+@(test)
+accept_times_out_at_its_deadline_and_the_listener_keeps_working :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	r: async.Runtime
+	testing.expect_value(t, async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}), nil)
+	defer async.destroy(&r)
+	State :: struct {
+		runtime:   ^async.Runtime,
+		listener:  async.Socket,
+		deadline:  async.Deadline,
+		started:   time.Tick,
+		timed_out: time.Duration,
+		first:     async.Runtime_Error,
+		accepted:  net.TCP_Socket,
+		second:    async.Runtime_Error,
+		phase:     int,
+	}
+	v: State
+	v.runtime = &r
+	task := async.Task {
+		data = &v,
+		resume = proc(p: rawptr) -> async.Resume_Result {
+			v := cast(^State)p
+			if intrinsics.atomic_load(&v.phase) == 0 {
+				if v.deadline == {} {
+					v.started = time.tick_now()
+					v.deadline = async.deadline_after(v.runtime, 20 * time.Millisecond)
+				}
+				_, err := async.accept(v.listener, v.deadline)
+				if err == .Pending {
+					return .Waiting
+				}
+				v.first = err
+				v.timed_out = time.tick_since(v.started)
+				intrinsics.atomic_store(&v.phase, 1)
+			}
+			client, err := async.accept(v.listener)
+			if err == .Pending {
+				return .Waiting
+			}
+			v.accepted, v.second = client, err
+			intrinsics.atomic_store(&v.phase, 2)
+			return .Done
+		},
+	}
+	testing.expect_value(t, async.register(&r, &task), nil)
+	listener, err := async.listen(&r, &task, {net.IP4_Loopback, 0})
+	testing.expect_value(t, err, nil)
+	v.listener = listener
+	endpoint, bound := async.bound_endpoint(listener)
+	testing.expect_value(t, bound, nil)
+	async.wake(&r, &task)
+	async.start(&r)
+	start := time.tick_now()
+	for intrinsics.atomic_load(&v.phase) == 0 && time.tick_since(start) < 2 * time.Second {
+		thread.yield()
+	}
+	testing.expect_value(t, intrinsics.atomic_load(&v.phase), 1)
+	testing.expect_value(t, v.first, async.Runtime_Error(async.General_Error.Deadline_Exceeded))
+	testing.expect(t, v.timed_out < time.Second)
+	client, dialed := net.dial_tcp(endpoint)
+	testing.expect_value(t, dialed, nil)
+	defer net.close(client)
+	for intrinsics.atomic_load(&v.phase) == 1 && time.tick_since(start) < 4 * time.Second {
+		thread.yield()
+	}
+	async.wait_idle(&r)
+	testing.expect_value(t, intrinsics.atomic_load(&v.phase), 2)
+	testing.expect_value(t, v.second, nil)
+	if v.second == nil {
+		net.close(v.accepted)
+	}
+}

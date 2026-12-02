@@ -4,6 +4,7 @@ package async
 // what the peer sends is queued in inbound, what the session writes lands in
 // outbound, and each step is driven by hand.
 
+import "base:builtin"
 import "core:log"
 import "core:net"
 import "core:testing"
@@ -16,6 +17,8 @@ WS_Memory :: struct {
 	in_at:       int,
 	// The peer ended its side after inbound.
 	inbound_end: bool,
+	// Bytes a read returns at most; zero returns everything queued.
+	read_limit:  int,
 	outbound:    [dynamic]u8,
 	out_at:      int,
 	// Bytes a write takes at most; zero takes everything.
@@ -44,7 +47,11 @@ WS_MEMORY_OPS :: WS_Ops {
 			}
 			return 0, .Pending
 		}
-		n := copy(buffer, m.inbound[m.in_at:])
+		available := m.inbound[m.in_at:]
+		if m.read_limit > 0 && len(available) > m.read_limit {
+			available = available[:m.read_limit]
+		}
+		n := copy(buffer, available)
 		m.in_at += n
 		return n, {}
 	},
@@ -166,7 +173,10 @@ ws_config_defaults_and_bounds :: proc(t: ^testing.T) {
 			{max_frame_bytes = WS_MAX_MESSAGE_BYTES + 1},
 			{max_message_bytes = -1},
 			{max_output_bytes = WS_MAX_MESSAGE_BYTES + 1},
-			{max_fragments = 65537},
+			{max_message_bytes = 16, max_fragments = 65537},
+			{max_fragments = WS_DEFAULT_MESSAGE_BYTES + 1},
+			{max_message_bytes = 16 * 1024 * 1024, max_fragments = 16 * 1024 * 1024 + 1},
+			{max_fragments = -1},
 			{idle_timeout = -time.Second},
 			{close_timeout = 25 * time.Hour},
 			{ping_interval = 25 * time.Hour},
@@ -176,6 +186,84 @@ ws_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	}
 	disabled, ok := ws_session_config_resolve({ping_interval = -1})
 	testing.expect(t, ok && disabled.ping_interval < 0)
+
+	// max_fragments reaches max(65536, max_message_bytes).
+	for fine in ([]WS_Session_Config {
+			{max_fragments = 65536},
+			{max_fragments = 65537},
+			{max_fragments = WS_DEFAULT_MESSAGE_BYTES},
+			{max_message_bytes = 16, max_fragments = 65536},
+			{max_message_bytes = 16 * 1024 * 1024, max_fragments = 70_000},
+			{max_message_bytes = 16 * 1024 * 1024, max_fragments = 16 * 1024 * 1024},
+		}) {
+		_, fine_ok := ws_session_config_resolve(fine)
+		testing.expectf(t, fine_ok, "%v is valid", fine)
+	}
+}
+
+// A 4 MiB message in 64-byte fragments, as Autobahn 9.3.1 sends it, then an
+// empty last one: 65,537 frames, past the old ceiling of 65536. With
+// max_fragments raised it arrives whole; with the default 1024 the session
+// closes with 1009 at the 1025th.
+@(test)
+ws_session_many_fragments :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	FRAGMENT :: 64
+	MESSAGE :: 4 * 1024 * 1024
+	chunk: [FRAGMENT]u8
+	for &b, i in chunk {
+		b = u8(i)
+	}
+	for raised in ([]bool{true, false}) {
+		config := WS_Session_Config{max_message_bytes = 16 * 1024 * 1024}
+		if raised {
+			config.max_fragments = 70_000
+		}
+		m: WS_Memory
+		s: WS_Session
+		ws_memory_session(t, &s, &r, &m, .Server, config)
+		builtin.reserve(&m.inbound, (MESSAGE / FRAGMENT + 1) * (FRAGMENT + 8))
+		for i in 0 ..< MESSAGE / FRAGMENT {
+			ws_memory_send(&m, false, .Binary if i == 0 else .Continuation, chunk[:])
+		}
+		ws_memory_send(&m, true, .Continuation, nil)
+		for _ in 0 ..< 100_000 {
+			if len(m.messages) > 0 || m.closes > 0 || len(m.outbound) > 0 {
+				break
+			}
+			_ = ws_session_resume(&s)
+		}
+		if raised {
+			testing.expect_value(t, m.in_at, len(m.inbound))
+			testing.expect_value(t, len(m.messages), 1)
+			testing.expect_value(t, len(m.outbound), 0)
+			if len(m.messages) == 1 {
+				message := m.messages[0]
+				testing.expect_value(t, message.kind, WS_Message_Kind.Binary)
+				testing.expect_value(t, len(message.payload), MESSAGE)
+				same := true
+				for b, i in message.payload {
+					if b != u8(i % FRAGMENT) {
+						same = false
+						break
+					}
+				}
+				testing.expect(t, same)
+			}
+		} else {
+			ws_expect_close_code(t, &m, 1009)
+			testing.expect_value(t, len(m.messages), 0)
+			ws_memory_send(&m, true, .Close, nil)
+			m.inbound_end = true
+			_ = ws_session_resume(&s)
+			closed, done := ws_session_closed(&s)
+			testing.expectf(t, done && closed.reason == .Too_Big && closed.error == .Capacity, "%v", closed)
+		}
+		ws_session_destroy(&s)
+		ws_memory_free(&m)
+	}
 }
 
 // A fragmented text message arrives whole; a long message is written in
@@ -247,6 +335,48 @@ ws_session_answers_pings :: proc(t: ^testing.T) {
 	testing.expect(t, ping_ok && ping.opcode == .Ping && string(ping_payload) == "hi", "ws_session_ping sent its ping")
 	big: [126]u8
 	testing.expect_value(t, ws_session_ping(&s, big[:]), General_Error.Invalid_Config)
+}
+
+// A Ping between the fragments of a message is answered at once and does not
+// break the message (RFC 6455 §5.4, §5.5); the same holds when the input
+// arrives one byte per read.
+@(test)
+ws_session_ping_between_fragments :: proc(t: ^testing.T) {
+	for read_limit in ([]int{0, 1}) {
+		r: Runtime
+		ws_test_runtime(t, &r)
+		m := WS_Memory {
+			read_limit = read_limit,
+		}
+		s: WS_Session
+		ws_memory_session(t, &s, &r, &m, .Server, {})
+
+		ws_memory_send(&m, false, .Text, transmute([]u8)string("Hel"))
+		ws_memory_send(&m, true, .Ping, transmute([]u8)string("x"))
+		ws_memory_send(&m, true, .Continuation, transmute([]u8)string("lo"))
+		// One byte per read can take more than one step's rounds.
+		for _ in 0 ..< len(m.inbound) + 1 {
+			testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+			if m.in_at == len(m.inbound) && len(m.messages) == 1 {
+				break
+			}
+		}
+		testing.expectf(t, m.in_at == len(m.inbound), "read_limit %d: all input was read", read_limit)
+		testing.expectf(t, len(m.messages) == 1, "read_limit %d: %d messages", read_limit, len(m.messages))
+		if len(m.messages) == 1 {
+			testing.expect_value(t, m.messages[0].kind, WS_Message_Kind.Text)
+			testing.expect_value(t, string(m.messages[0].payload), "Hello")
+		}
+		pong, payload, ok := ws_memory_next(&m)
+		testing.expectf(t, ok && pong.opcode == .Pong && pong.fin && string(payload) == "x", "read_limit %d: one Pong echoes the Ping", read_limit)
+		_, _, more := ws_memory_next(&m)
+		testing.expectf(t, !more, "read_limit %d: nothing but the Pong was written", read_limit)
+		testing.expect_value(t, m.closes, 0)
+
+		ws_session_destroy(&s)
+		ws_memory_free(&m)
+		destroy(&r)
+	}
 }
 
 // ws_session_close sends Close after queued messages; the peer's Close finishes the
@@ -362,6 +492,31 @@ ws_session_invalid_utf8_closes_1007 :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.close.code, 1007)
 }
 
+// A first Text fragment that holds an ill-formed byte closes with 1007 at
+// once, before any continuation arrives (RFC 6455 §8.1, D16).
+@(test)
+ws_session_invalid_utf8_fragment_closes_1007 :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {})
+	defer ws_session_destroy(&s)
+
+	ws_memory_send(&m, false, .Text, []u8{'o', 'k', 0xed, 0xa0, 0x80})
+	_ = ws_session_resume(&s)
+	ws_expect_close_code(t, &m, 1007)
+	testing.expect_value(t, len(m.messages), 0)
+	ws_memory_send(&m, true, .Close, []u8{0x03, 0xef})
+	m.inbound_end = true
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
+	testing.expect_value(t, m.close.reason, WS_Close_Reason.Invalid_Data)
+	testing.expect_value(t, m.close.message, websocket.Message_Error.Invalid_UTF8)
+	testing.expect_value(t, m.close.code, 1007)
+}
+
 // A message above max_message_bytes, a frame above max_frame_bytes and too
 // many fragments each close with 1009.
 @(test)
@@ -423,6 +578,32 @@ ws_session_protocol_error_closes_1002 :: proc(t: ^testing.T) {
 	testing.expect(t, !m.close.clean)
 }
 
+// A client fails the connection on a masked frame (RFC 6455 section 5.1: "A
+// client MUST close a connection if it detects a masked frame"): Close 1002,
+// masked as every frame a client writes.
+@(test)
+ws_session_client_refuses_a_masked_frame :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Client, {})
+	defer ws_session_destroy(&s)
+
+	ws_memory_send(&m, true, .Text, transmute([]u8)string("masked"), true)
+	m.inbound_end = true
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
+	testing.expect_value(t, len(m.messages), 0)
+	header, payload, ok := ws_memory_next(&m, true)
+	testing.expect(t, ok && header.opcode == .Close && header.masked, "a masked Close was written")
+	testing.expect(t, len(payload) >= 2 && u16(payload[0]) << 8 | u16(payload[1]) == 1002, "the Close carries 1002")
+	testing.expect_value(t, m.close.reason, WS_Close_Reason.Protocol_Error)
+	testing.expect_value(t, m.close.frame, websocket.Frame_Error.Unexpected_Masking)
+	testing.expect(t, !m.close.clean)
+}
+
 // Pull mode: a message waits for ws_session_message_next and holds reading back.
 @(test)
 ws_session_pull_mode :: proc(t: ^testing.T) {
@@ -456,6 +637,41 @@ ws_session_pull_mode :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect_value(t, ws_session_message_next(&s, &message), .EOF)
+}
+
+// Pull mode: the time the application holds a message, when the session reads
+// nothing, does not count against the peer's idle timeout; taking it starts
+// that timeout again.
+@(test)
+ws_session_pull_hold_is_not_idle :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {events = {user = &m}, idle_timeout = 30 * time.Millisecond, ping_interval = -1})
+	defer ws_session_destroy(&s)
+
+	ws_memory_send(&m, true, .Text, transmute([]u8)string("one"))
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect(t, s._held)
+	testing.expect_value(t, m.armed, Deadline{})
+	time.sleep(50 * time.Millisecond)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect_value(t, len(m.outbound), 0)
+	testing.expect_value(t, s._phase, WS_Phase.Open)
+
+	message: WS_Message
+	testing.expect_value(t, ws_session_message_next(&s, &message), nil)
+	testing.expect(t, string(message.payload) == "one")
+	testing.expect(t, !deadline_expired(&r, s._idle), "taking the message starts the idle timeout again")
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect_value(t, m.armed, s._idle)
+	// Without a message held, silence is idle again.
+	time.sleep(40 * time.Millisecond)
+	_ = ws_session_resume(&s)
+	ws_expect_close_code(t, &m, 1001)
 }
 
 // A message above max_message_bytes is a bound reached (.Capacity), not the
@@ -504,6 +720,40 @@ ws_session_idle_timeout_via_wake :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Timeout)
 	testing.expect_value(t, m.close.peer_code, 1006)
 	testing.expect(t, !m.close.clean)
+}
+
+// Every received byte starts the idle timeout again, a byte that does not
+// yet complete a frame included: input at two thirds of the timeout keeps the
+// session open past the first deadline, and silence after it closes with 1001.
+@(test)
+ws_session_idle_timeout_restarts_on_input :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 150 * time.Millisecond, ping_interval = -1})
+	defer ws_session_destroy(&s)
+
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	first := m.armed
+	testing.expect(t, first != {} && first == s._idle)
+	time.sleep(100 * time.Millisecond)
+	// One octet of a Ping frame's header.
+	at := len(m.inbound)
+	ws_memory_send(&m, true, .Ping, transmute([]u8)string("x"))
+	resize(&m.inbound, at + 1)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect(t, s._idle != first, "the octet moved the idle deadline")
+	time.sleep(100 * time.Millisecond)
+	// Past the first deadline, within the second.
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect_value(t, len(m.outbound), 0)
+	testing.expect_value(t, s._phase, WS_Phase.Open)
+	time.sleep(100 * time.Millisecond)
+	_ = ws_session_resume(&s)
+	ws_expect_close_code(t, &m, 1001)
 }
 
 // A ping interval sends a Ping when nothing arrived for that long.
@@ -760,4 +1010,80 @@ ws_session_message_send_names_a_budget_refusal :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_message_send(&s, .Binary, payload), .Capacity)
 	closed, _ = ws_session_closed(&s)
 	testing.expect_value(t, closed.budget, Budget_Scope_Error.Limit_Exceeded)
+}
+
+// The accept policy's refusals (RFC 6455 section 4.2.1): an Origin the policy
+// rejects, or any Origin without an origin callback, is 403; a subprotocol
+// choice that refuses, or names a subprotocol the client did not offer, is
+// 400. A request without Origin passes without a callback, and the choice
+// returned is the offered string.
+@(test)
+ws_policy_apply_refusals :: proc(t: ^testing.T) {
+	loopback :: proc(origin: string, user: rawptr) -> bool {
+		return origin == "http://127.0.0.1"
+	}
+	refuse :: proc(offered: []string, user: rawptr) -> (string, bool) {
+		return "", false
+	}
+	unoffered :: proc(offered: []string, user: rawptr) -> (string, bool) {
+		return "mqtt", true
+	}
+	first :: proc(offered: []string, user: rawptr) -> (string, bool) {
+		return "chat", true
+	}
+	offered := []string{"chat", "superchat"}
+	rows := []struct {
+		policy:  WS_Accept_Policy,
+		request: websocket.Upgrade_Request,
+		status:  int,
+		upgrade: websocket.Upgrade_Error,
+		chosen:  string,
+	} {
+		{{origin = loopback}, {origin = "http://evil.example", has_origin = true}, 403, .Invalid_Origin, ""},
+		{{}, {origin = "http://127.0.0.1", has_origin = true}, 403, .Invalid_Origin, ""},
+		{{}, {}, 0, .None, ""},
+		{{origin = loopback}, {origin = "http://127.0.0.1", has_origin = true}, 0, .None, ""},
+		{{choose_subprotocol = refuse}, {subprotocols = offered}, 400, .Unoffered_Subprotocol, ""},
+		{{choose_subprotocol = unoffered}, {subprotocols = offered}, 400, .Unoffered_Subprotocol, ""},
+		{{choose_subprotocol = first}, {subprotocols = offered}, 0, .None, "chat"},
+	}
+	for row, i in rows {
+		chosen, refusal := ws_policy_apply(row.policy, row.request)
+		testing.expectf(t, refusal.status == row.status && refusal.upgrade == row.upgrade, "row %d: %d %v", i, refusal.status, refusal.upgrade)
+		testing.expectf(t, chosen == row.chosen, "row %d: chose %q", i, chosen)
+		if row.chosen != "" {
+			testing.expectf(t, raw_data(chosen) == raw_data(offered[0]), "row %d: the choice is the offered string", i)
+		}
+	}
+}
+
+// A Text frame whose first bytes are not UTF-8 closes with 1007 as soon as
+// they arrive, while the rest of its payload is still on the wire (RFC 6455
+// §8.1, Autobahn 6.4.3 and 6.4.4).
+@(test)
+ws_session_invalid_utf8_fails_mid_frame :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {})
+	defer ws_session_destroy(&s)
+
+	payload: [64]u8
+	for &b in payload {
+		b = 'a'
+	}
+	payload[2] = 0xc0
+	wire: [128]u8
+	n, error := websocket.frame_encode(wire[:], true, .Text, payload[:], {1, 2, 3, 4}, true)
+	testing.expect_value(t, error, websocket.Frame_Error.None)
+	// The header (2 bytes + 4 of mask) and the first 8 payload bytes only.
+	testing.expect(t, n > 14)
+	append(&m.inbound, ..wire[:14])
+	_ = ws_session_resume(&s)
+	ws_expect_close_code(t, &m, 1007)
+	testing.expect_value(t, len(m.messages), 0)
+	testing.expect_value(t, s._close.message, websocket.Message_Error.Invalid_UTF8)
 }

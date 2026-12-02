@@ -1312,10 +1312,78 @@ h2_stream_state :: proc(t: ^testing.T) {
 		testing.expect_value(t, next.disposition, .Ignore)
 	}
 
+	// After the peer's own RST_STREAM (RFC 9113 section 5.1): STREAM_CLOSED,
+	// answered as a connection error; another RST_STREAM is ignored.
+	for action in ([4]Stream_Action{.Receive_Headers, .Receive_Data, .Receive_Window_Update, .Receive_Promise}) {
+		for grace in ([2]bool{false, true}) {
+			_, e, e_scope := stream_transition(.Closed, action, false, .Remote_Reset, grace)
+			testing.expectf(t, e_scope == .Connection && e == Error_Code.Stream_Closed, "%v: %v %v", action, e, e_scope)
+		}
+	}
+	after_reset, after_reset_error, _ := stream_transition(.Closed, .Receive_Reset, false, .Remote_Reset)
+	testing.expect_value(t, after_reset_error, nil)
+	testing.expect_value(t, after_reset.disposition, .Ignore)
+
 	_, strict, strict_scope := stream_transition(.Closed, .Receive_Headers, false, .Local_Reset, false)
 	testing.expect(t, strict_scope == .Connection && strict == Error_Code.Stream_Closed)
 	_, bad_end, _ := stream_transition(.Open, .Send_Promise, true)
 	testing.expect_value(t, bad_end, HTTP2_Error.Invalid_Input)
+}
+
+// The record of the peer's stream identifiers (RFC 9113 section 5.1.1): an
+// identifier it used is opened, or refused when this side did not track it;
+// one it skipped is closed without having been opened; one older than
+// STREAM_REMOTE_WINDOW is unknown. Every identifier this side used is opened.
+@(test)
+h2_stream_record_remembers_the_peers_identifiers :: proc(t: ^testing.T) {
+	registry: Stream_Map
+	assert(stream_map_init(&registry, {.Server, 2, 1, 0}, rt.heap_allocator()) == nil)
+	defer stream_map_destroy(&registry)
+	testing.expect_value(t, stream_map_record(&registry, 1), Stream_Record.Unknown)
+	_, opened, _ := stream_map_remote(&registry, 5)
+	testing.expect_value(t, opened, nil)
+	// The only active slot is taken: stream 7 is refused untracked.
+	_, refused, refused_scope := stream_map_remote(&registry, 7)
+	testing.expect(t, refused != nil && refused_scope == .Stream)
+	stream_map_observe_remote(&registry, 11, true)
+	testing.expect_value(t, stream_map_record(&registry, 1), Stream_Record.Skipped)
+	testing.expect_value(t, stream_map_record(&registry, 3), Stream_Record.Skipped)
+	testing.expect_value(t, stream_map_record(&registry, 5), Stream_Record.Opened)
+	testing.expect_value(t, stream_map_record(&registry, 7), Stream_Record.Refused)
+	testing.expect_value(t, stream_map_record(&registry, 9), Stream_Record.Skipped)
+	testing.expect_value(t, stream_map_record(&registry, 11), Stream_Record.Refused)
+	testing.expect_value(t, stream_map_record(&registry, 13), Stream_Record.Unknown)
+
+	// A jump past the window: what it skipped reads as skipped, older
+	// identifiers as unknown, and the ring holds no stale bit.
+	far := u32(11 + 2 * STREAM_REMOTE_WINDOW + 4)
+	stream_map_observe_remote(&registry, far, false)
+	testing.expect_value(t, stream_map_record(&registry, far), Stream_Record.Opened)
+	testing.expect_value(t, stream_map_record(&registry, far - 2), Stream_Record.Skipped)
+	oldest := far - 2 * (STREAM_REMOTE_WINDOW - 1)
+	testing.expect_value(t, stream_map_record(&registry, oldest), Stream_Record.Skipped)
+	testing.expect_value(t, stream_map_record(&registry, oldest - 2), Stream_Record.Unknown)
+	testing.expect_value(t, stream_map_record(&registry, 5), Stream_Record.Unknown)
+	// The ring position of far is that of far - 2 * STREAM_REMOTE_WINDOW.
+	for id := far - 2 * (STREAM_REMOTE_WINDOW - 1); id < far; id += 2 {
+		if stream_map_record(&registry, id) != .Skipped {
+			testing.expectf(t, false, "stream %d: %v", id, stream_map_record(&registry, id))
+			break
+		}
+	}
+
+	// A step of one identifier clears only the position it takes.
+	stream_map_observe_remote(&registry, far + 2, false)
+	testing.expect_value(t, stream_map_record(&registry, far), Stream_Record.Opened)
+	testing.expect_value(t, stream_map_record(&registry, far + 2), Stream_Record.Opened)
+
+	client: Stream_Map
+	assert(stream_map_init(&client, {.Client, 2, 2, 0}, rt.heap_allocator()) == nil)
+	defer stream_map_destroy(&client)
+	_, local := stream_map_local(&client)
+	testing.expect_value(t, local, nil)
+	testing.expect_value(t, stream_map_record(&client, 1), Stream_Record.Opened)
+	testing.expect_value(t, stream_map_record(&client, 3), Stream_Record.Unknown)
 }
 
 @(test)

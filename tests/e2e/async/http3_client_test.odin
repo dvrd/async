@@ -24,6 +24,7 @@ H3C_MIB :: 1 << 20
 H3C_Job :: struct {
 	path:      string,
 	method:    http.Method,
+	headers:   []http.Header,
 	body:      []u8,
 	// Close every lane of the pool before this job begins.
 	kill:      bool,
@@ -120,8 +121,9 @@ h3c_resume :: proc(data: rawptr) -> async.Resume_Result {
 				sync.unlock(&c.pool._mutex)
 			}
 			request := http.Request {
-				method = j.method,
-				url    = h3c_url(j.path),
+				method  = j.method,
+				url     = h3c_url(j.path),
+				headers = j.headers,
 			}
 			length := i64(len(j.body)) if j.method == .POST else -1
 			if error := async.h3_exchange_begin(c.pool, &c.x, &c.task, &request, length, h3c_dial(c)); error != nil {
@@ -560,6 +562,218 @@ h3_client_decodes_gzip :: proc(t: ^testing.T) {
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
 	testing.expect(t, app.offered, "the request offered gzip")
+}
+
+// D2-10: Content-Encoding on a body with no octets is an empty body, as Go
+// reads it.
+@(test)
+h3_client_reads_an_empty_coded_body :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {}) {
+		return
+	}
+	roots: async.Cert_Pool
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {decode = {.Gzip}, allocator = runtime.heap_allocator()}) == nil)
+
+	jobs := []H3C_Job{{path = "/gzip-empty", method = .GET}}
+	defer h3c_free_jobs(jobs)
+	client := new(H3C_Client)
+	defer free(client)
+	h3c_run(client, &app, pool, &roots, jobs)
+	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 30 * time.Second), "the client finished") {
+		j := &jobs[0]
+		testing.expectf(t, j.error == nil && j.status == 200, "empty gzip: %v %d %v", j.error, j.status, j.failure)
+		testing.expect_value(t, j.coding, async.Coding.Gzip)
+		testing.expect_value(t, len(j.received), 0)
+	}
+
+	async.h3_pool_destroy(pool)
+	free(pool)
+	async.cert_pool_destroy(&roots)
+	h3e_stop(t, &app)
+}
+
+// D2-11: a Range request offers no coding, and a 206 passes through
+// undecoded: a range of a coded representation cannot be decoded alone.
+@(test)
+h3_client_range_offers_no_coding_and_206_passes_through :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {}) {
+		return
+	}
+	roots: async.Cert_Pool
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {decode = {.Gzip}, allocator = runtime.heap_allocator()}) == nil)
+
+	jobs := []H3C_Job{{path = "/gzip-partial", method = .GET, headers = {{"range", "bytes=0-44"}}}}
+	defer h3c_free_jobs(jobs)
+	client := new(H3C_Client)
+	defer free(client)
+	h3c_run(client, &app, pool, &roots, jobs)
+	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 30 * time.Second), "the client finished") {
+		j := &jobs[0]
+		testing.expectf(t, j.error == nil && j.status == 206, "%v %d %v", j.error, j.status, j.failure)
+		testing.expect_value(t, j.coding, async.Coding.Identity)
+		testing.expectf(t, len(j.received) > 2 && j.received[0] == 0x1f && j.received[1] == 0x8b, "%d bytes as sent", len(j.received))
+	}
+
+	async.h3_pool_destroy(pool)
+	free(pool)
+	async.cert_pool_destroy(&roots)
+	h3e_stop(t, &app)
+	testing.expect(t, !app.offered, "a Range request offers no gzip")
+}
+
+// D2-42: a caller's own accept-encoding goes out as given (the pool adds no
+// gzip) and turns decoding off for the request; codings stacked over two
+// content-encoding fields pass through undecoded.
+@(test)
+h3_client_caller_accept_encoding_and_stacked_codings_pass_through :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {}) {
+		return
+	}
+	roots: async.Cert_Pool
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {decode = {.Gzip}, allocator = runtime.heap_allocator()}) == nil)
+
+	for round in 0 ..< 2 {
+		jobs := []H3C_Job{{path = "/gzip", method = .GET, headers = {{"accept-encoding", "br"}}}}
+		if round == 1 {
+			jobs[0] = {path = "/gzip-two", method = .GET}
+		}
+		defer h3c_free_jobs(jobs)
+		client := new(H3C_Client)
+		defer free(client)
+		h3c_run(client, &app, pool, &roots, jobs)
+		if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 30 * time.Second), "the client finished") {
+			j := &jobs[0]
+			testing.expectf(t, j.error == nil && j.status == 200, "%s: %v %d %v", j.path, j.error, j.status, j.failure)
+			testing.expectf(t, j.coding == .Identity, "%s: coding %v", j.path, j.coding)
+			testing.expectf(t, len(j.received) > 2 && j.received[0] == 0x1f && j.received[1] == 0x8b, "%s: %d bytes as sent", j.path, len(j.received))
+		}
+		if round == 0 {
+			testing.expect(t, !app.offered, "the pool offered no gzip of its own")
+		}
+	}
+
+	async.h3_pool_destroy(pool)
+	free(pool)
+	async.cert_pool_destroy(&roots)
+	h3e_stop(t, &app)
+}
+
+H3C_Head_Fail :: struct {
+	r:       ^async.Runtime,
+	task:    async.Task,
+	pool:    ^async.H3_Pool,
+	roots:   ^async.Cert_Pool,
+	port:    int,
+	x:       async.H3_Exchange,
+	begun:   bool,
+	begin:   async.Error,
+	// The resume after which h3_exchange_failure first said something.
+	failed:  bool,
+	result:  async.Resume_Result,
+	held:    bool,
+	failure: async.Error,
+	done:    sync.Sema,
+}
+
+h3c_head_fail_resume :: proc(data: rawptr) -> async.Resume_Result {
+	c := cast(^H3C_Head_Fail)data
+	if !c.begun {
+		request := http.Request {
+			method = .GET,
+			url    = h3c_url("/gzip-stall"),
+		}
+		dial := async.Dial_Config {
+			host     = "127.0.0.1",
+			port     = c.port,
+			deadline = async.deadline_after(c.r, 20 * time.Second),
+			tls      = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = c.roots},
+		}
+		c.begin = async.h3_exchange_begin(c.pool, &c.x, &c.task, &request, -1, dial)
+		if c.begin != nil {
+			return .Done
+		}
+		c.begun = true
+		_ = async.h3_exchange_finish(&c.x)
+	}
+	result := async.h3_exchange_resume(&c.x)
+	if failure := async.h3_exchange_failure(&c.x); failure != nil {
+		c.failed = true
+		c.result = result
+		c.held = c.x._begun
+		c.failure = failure
+		async.h3_exchange_destroy(&c.x)
+		return .Done
+	}
+	if result == .Done {
+		async.h3_exchange_destroy(&c.x)
+	}
+
+	return result
+}
+
+// The response head arrives but the exchange cannot take it (here its body
+// decoder refuses its config): the resume that records the failure returns
+// .Done and gives the lane back then, not at h3_exchange_destroy.
+@(test)
+h3_exchange_failed_head_releases_the_lane :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {}) {
+		return
+	}
+	roots: async.Cert_Pool
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {decode = {.Gzip}, allocator = runtime.heap_allocator()}) == nil)
+	// A bound h3_pool_init refuses: body_decoder_init fails on the head.
+	pool._config.max_decoded_bytes = -1
+
+	c := new(H3C_Head_Fail)
+	defer free(c)
+	c.r, c.pool, c.roots, c.port = app.r, pool, &roots, app.port
+	c.task = {
+		data    = c,
+		resume  = h3c_head_fail_resume,
+		on_done = proc(data: rawptr) {sync.post(&(cast(^H3C_Head_Fail)data).done)},
+	}
+	assert(async.register(app.r, &c.task) == nil)
+	assert(async.wake(app.r, &c.task))
+	if testing.expect(t, sync.sema_wait_with_timeout(&c.done, 30 * time.Second), "the client finished") {
+		testing.expect_value(t, c.begin, nil)
+		testing.expect(t, c.failed, "the exchange failed on its head")
+		testing.expect_value(t, c.failure, async.General_Error.Invalid_Config)
+		testing.expect_value(t, c.result, async.Resume_Result.Done)
+		testing.expect(t, !c.held, "the failed exchange gave its lane back")
+	}
+
+	async.h3_pool_destroy(pool)
+	free(pool)
+	async.cert_pool_destroy(&roots)
+	h3e_stop(t, &app)
 }
 
 H3C_Tunnel :: struct {

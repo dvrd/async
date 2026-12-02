@@ -2,9 +2,12 @@ package tls
 
 import "core:bytes"
 import "core:crypto"
+import "core:crypto/ecdh"
+import "core:crypto/ecdsa"
 import "core:crypto/x509"
 import "core:encoding/hex"
 import "core:mem"
+import "core:strings"
 import "core:testing"
 import "core:time"
 
@@ -488,7 +491,8 @@ tls12_auth_point_and_signature_syntax :: proc(t: ^testing.T) {
 			message[4] = 1
 			want = .Unsupported_Curve
 		case 3:
-			message[5], message[6] = 0, 24
+			// secp521r1; P-384 is supported since the hello lists it.
+			message[5], message[6] = 0, 25
 			want = .Unsupported_Curve
 		case 4:
 			message[73], message[74] = 8, 7
@@ -992,6 +996,26 @@ tls12_record_malformed_length_and_oversize :: proc(t: ^testing.T) {
 	}
 }
 
+// RFC 5246 section 6.2.1: a TLS 1.2 record carries the negotiated version.
+// Unlike TLS 1.3 (RFC 8446 section 5.1), a protected record with another
+// version fails and poisons the direction.
+@(test)
+tls12_record_open_rejects_another_record_version :: proc(t: ^testing.T) {
+	for version in ([?]u16{0x0304, 0x0301, 0x1234}) {
+		tx, rx: TLS12_Record_Protection
+		tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})
+		tls12_record_protection_init(&rx, [16]u8{}, [4]u8{})
+		wire: [RECORD_HEADER_SIZE + TLS12_GCM_OVERHEAD + 8]u8
+		output: [8]u8
+		n, se := tls12_record_seal(&tx, wire[:], .Application_Data, []u8{1, 2, 3})
+		testing.expect_value(t, se, nil)
+		wire[1], wire[2] = u8(version >> 8), u8(version)
+		_, body, e := tls12_record_open(&rx, output[:], wire[:n])
+		testing.expect_value(t, e, Error(.Invalid_Record_Version))
+		testing.expect(t, len(body) == 0 && !rx.initialized)
+	}
+}
+
 tls12_test_bytes :: proc(text: string) -> []u8 {
 	data, err := hex.decode(transmute([]u8)text)
 	assert(err == nil)
@@ -1113,4 +1137,198 @@ tls12_finished_framing_and_authentication :: proc(t: ^testing.T) {
 	_, small := tls12_finished_encode(message[:15], master, hash, true)
 	testing.expect_value(t, small, .Destination_Undersized)
 	testing.expect_value(t, message, unchanged)
+}
+
+// insecure_skip_verify skips the chain on TLS 1.2 as on TLS 1.3, and the
+// ServerKeyExchange signature is still verified with the leaf's key.
+@(test)
+tls12_auth_insecure_skip_verify_skips_the_chain_only :: proc(t: ^testing.T) {
+	groups, schemes := tls12_auth_test_offers()
+	f := tls12_auth_test_fixture(0)
+	defer tls12_auth_test_destroy(&f)
+	// No root and another name: only skipping the chain lets it through.
+	strict := Config {
+		server_name = "other.test",
+	}
+	insecure := Config {
+		server_name          = "other.test",
+		insecure_skip_verify = true,
+	}
+	_, refused := tls12_authenticate_server_key_exchange(&f.certs, f.ske, strict, f.client, f.server, f.cipher, groups[:], schemes[:], f.now)
+	testing.expect(t, refused != nil)
+	_, skipped := tls12_authenticate_server_key_exchange(&f.certs, f.ske, insecure, f.client, f.server, f.cipher, groups[:], schemes[:], f.now)
+	testing.expect_value(t, skipped, nil)
+
+	f.ske[len(f.ske) - 1] ~= 0x01
+	_, forged := tls12_authenticate_server_key_exchange(&f.certs, f.ske, insecure, f.client, f.server, f.cipher, groups[:], schemes[:], f.now)
+	testing.expect_value(t, forged, Error(Authentication_Error.Invalid_Signature))
+}
+
+// A HelloRetryRequest settles TLS 1.3: a TLS 1.2 ServerHello after it is
+// refused (RFC 8446 section 4.1.4).
+@(test)
+tls12_server_hello_after_retry_is_refused :: proc(t: ^testing.T) {
+	storage: [512]u8
+	exts := [?]u8{0, 23, 0, 0, 0xff, 1, 0, 1, 0}
+	wire := tls12_test_server_hello(storage[:], exts[:])
+	for retried in ([]bool{false, true}) {
+		conn := new(Conn)
+		defer free(conn)
+		conn.phase = .Awaiting_Server_Hello
+		conn.config.server_name = "fixture.test"
+		if retried {
+			conn.retry_transcript_size = 36 + 8
+		}
+		e := tls12_server_hello_accept(conn, wire)
+		if retried {
+			testing.expect_value(t, e, Error(Hello_Error.Unsupported_TLS_Version))
+			testing.expect_value(t, conn.phase, Conn_Phase.Failed)
+			testing.expect(t, !conn.tls12.negotiated)
+		} else {
+			testing.expect_value(t, e, nil)
+			testing.expect(t, conn.tls12.negotiated)
+		}
+	}
+}
+
+// An established TLS 1.2 connection reading wire with the all-zero key.
+renegotiation_test_read :: proc(t: ^testing.T, wire: []u8) -> (string, Error) {
+	state := Bytes_Test_Transport {
+		input = wire,
+	}
+	conn := new(Conn)
+	defer free(conn)
+	bytes_test_conn(conn, &state)
+	conn.phase = .Established
+	conn.handshake_complete = true
+	conn.application.initialized = true
+	conn.tls12.negotiated = true
+	tls12_record_protection_init(&conn.tls12.receive, [16]u8{}, [4]u8{})
+	defer tls12_record_protection_clear(&conn.tls12.receive)
+	storage: [64]u8
+	n, err := engine_read(conn, storage[:])
+	if err != nil {
+		testing.expect_value(t, conn.phase, Conn_Phase.Failed)
+	}
+	return strings.clone(string(storage[:n]), context.temp_allocator), err
+}
+
+// RFC 5246 section 7.4.1.1: a client may refuse renegotiation. This one never
+// renegotiates: a HelloRequest or a ChangeCipherSpec after the handshake ends
+// the connection, while an application_data record is read.
+@(test)
+tls12_renegotiation_after_the_handshake_is_refused :: proc(t: ^testing.T) {
+	tx: TLS12_Record_Protection
+	tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})
+	defer tls12_record_protection_clear(&tx)
+	wire: [64]u8
+	n, e := tls12_record_seal(&tx, wire[:], .Application_Data, transmute([]u8)string("data"))
+	testing.expect_value(t, e, nil)
+	read, err := renegotiation_test_read(t, wire[:n])
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, read, "data")
+
+	// HelloRequest: type 0, empty body, under the current key.
+	tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})
+	n, e = tls12_record_seal(&tx, wire[:], .Handshake, []u8{0, 0, 0, 0})
+	testing.expect_value(t, e, nil)
+	_, err = renegotiation_test_read(t, wire[:n])
+	testing.expect_value(t, err, Error(.Invalid_Post_Handshake))
+
+	// ChangeCipherSpec under the current key, and in plaintext.
+	tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})
+	n, e = tls12_record_seal(&tx, wire[:], .Application_Data, []u8{1})
+	testing.expect_value(t, e, nil)
+	wire[0] = u8(TLS_Content_Type.Change_Cipher_Spec)
+	_, err = renegotiation_test_read(t, wire[:n])
+	testing.expect_value(t, err, Error(.Unexpected_Outer_Content_Type))
+	plain := []u8{20, 3, 3, 0, 1, 1}
+	_, err = renegotiation_test_read(t, plain)
+	testing.expect(t, err != nil)
+}
+
+// The dual hello lists P-384 and the SHA-384/512 schemes, so a TLS 1.2
+// server may take them: an ECDHE share over P-384, an ECDSA P-384 key (which
+// in TLS 1.2 may sign with SHA-256, RFC 5246 section 7.4.1.4.1, as Go's
+// server does), and RSA signatures with SHA-384 or SHA-512. Each verifies.
+@(test)
+tls12_server_key_exchange_takes_p384_and_sha384 :: proc(t: ^testing.T) {
+	keys := new(Scheme_Test_Keys)
+	defer free(keys)
+	scheme_test_keys_init(keys)
+	client, server: [32]u8
+	for i in 0 ..< 32 {client[i], server[i] = u8(i), u8(0x80 + i)}
+
+	cases := [?]struct {
+		cipher: u16,
+		group:  Named_Group,
+		p384:   bool, // an ECDSA key: P-384 rather than P-256
+		scheme: Signature_Scheme,
+	} {
+		{TLS12_ECDHE_ECDSA_AES128_GCM_SHA256, .Secp384r1, true, .Ecdsa_Secp384r1_Sha384},
+		{TLS12_ECDHE_ECDSA_AES128_GCM_SHA256, .X25519, true, .Ecdsa_Secp256r1_Sha256},
+		{TLS12_ECDHE_ECDSA_AES128_GCM_SHA256, .Secp384r1, false, .Ecdsa_Secp384r1_Sha384},
+		{TLS12_ECDHE_RSA_AES128_GCM_SHA256, .Secp384r1, false, .Rsa_Pkcs1_Sha384},
+		{TLS12_ECDHE_RSA_AES128_GCM_SHA256, .Secp256r1, false, .Rsa_Pkcs1_Sha512},
+		{TLS12_ECDHE_RSA_AES128_GCM_SHA256, .X25519, false, .Rsa_Pss_Rsae_Sha384},
+	}
+	for c in cases {
+		curve := ecdh.Curve.X25519
+		#partial switch c.group {
+		case .Secp256r1: curve = .SECP256R1
+		case .Secp384r1: curve = .SECP384R1
+		}
+		share_key: ecdh.Private_Key
+		testing.expect(t, ecdh.private_key_generate(&share_key, curve))
+		point: [97]u8
+		point_size := ecdh.PUBLIC_KEY_SIZES[curve]
+		ecdh.private_key_public_bytes(&share_key, point[:point_size])
+		ecdh.private_key_clear(&share_key)
+
+		parameters: [dynamic]u8
+		append(&parameters, 3, u8(u16(c.group) >> 8), u8(c.group), u8(point_size))
+		append(&parameters, ..point[:point_size])
+		signed: [dynamic]u8
+		append(&signed, ..client[:])
+		append(&signed, ..server[:])
+		append(&signed, ..parameters[:])
+
+		certs := new(Server_Certificates)
+		verify: [dynamic]u8
+		signature: []u8
+		owned: []u8
+		if c.cipher == TLS12_ECDHE_ECDSA_AES128_GCM_SHA256 {
+			// The key's curve and the scheme's hash, independently.
+			certs.count = 1
+			leaf := &certs.chain[0]
+			key := &keys.p384 if c.p384 else &keys.p256
+			leaf.public_key_algorithm = .ECDSA_P384 if c.p384 else .ECDSA_P256
+			leaf.ec_point = keys.p384_point[:] if c.p384 else keys.p256_point[:]
+			ok: bool
+			owned, ok = ecdsa.sign_asn1(key, SIGNATURE_SCHEME_HASH[c.scheme], signed[:], context.allocator)
+			testing.expect(t, ok)
+			signature = owned
+		} else {
+			scheme_test_sign(keys, c.scheme, signed[:], certs, &verify)
+			signature = verify[8:]
+		}
+
+		ske: [dynamic]u8
+		body := len(parameters) + 4 + len(signature)
+		append(&ske, 12, u8(body >> 16), u8(body >> 8), u8(body))
+		append(&ske, ..parameters[:])
+		append(&ske, u8(u16(c.scheme) >> 8), u8(c.scheme), u8(len(signature) >> 8), u8(len(signature)))
+		append(&ske, ..signature)
+		view, e := tls12_verify_server_key_exchange(certs, ske[:], client, server, c.cipher, COMPATIBLE_GROUPS_LISTED, TLS12_SIGNATURE_SCHEMES)
+		testing.expectf(t, e == nil, "%v over %v (P-384 key %v): %v", c.scheme, c.group, c.p384, e)
+		testing.expect_value(t, view.group, c.group)
+		testing.expect_value(t, view.scheme, c.scheme)
+
+		delete(owned)
+		delete(ske)
+		delete(verify)
+		free(certs)
+		delete(signed)
+		delete(parameters)
+	}
 }

@@ -4,7 +4,9 @@ import "core:sync"
 import "core:thread"
 import "core:testing"
 import "core:time"
+import "core:strings"
 import "http"
+import v1 "http/v1"
 
 @(test)
 h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
@@ -19,6 +21,10 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, resolved.body_timeout, H1_DEFAULT_TIMEOUT)
 	testing.expect_value(t, resolved.write_timeout, H1_DEFAULT_TIMEOUT)
 
+	// Configurable up to 64 KiB and 256 fields for sites with large heads.
+	large, large_ok := h1_server_config({max_head_bytes = http.MAX_RECEIVED_HEADER_SIZE, max_headers = http.MAX_RECEIVED_HEADERS, max_header_value_bytes = 4096})
+	testing.expect(t, large_ok && large.max_head_bytes == 64 * 1024 && large.max_headers == 256)
+
 	inherited, _ := h1_server_config({head_timeout = 2 * time.Second})
 	testing.expect_value(t, inherited.idle_timeout, 2 * time.Second)
 
@@ -28,14 +34,24 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	testing.expect(t, off_ok, "a negative min_transfer_rate is accepted")
 	testing.expect_value(t, off.min_transfer_rate, -1)
 
+	// The drain bound: zero is the default, H1_DRAIN_OFF is off.
+	testing.expect_value(t, resolved.max_drain_bytes, i64(H1_DEFAULT_MAX_DRAIN_BYTES))
+	drain_off, drain_off_ok := h1_server_config({max_drain_bytes = H1_DRAIN_OFF})
+	testing.expect(t, drain_off_ok, "H1_DRAIN_OFF is accepted")
+	testing.expect_value(t, drain_off.max_drain_bytes, i64(H1_DRAIN_OFF))
+
 	for config in ([]H1_Server_Config {
-			{max_head_bytes = http.MAX_HEADER_SIZE + 1},
+			{max_drain_bytes = -2},
+			{max_drain_bytes = http.MAX_BODY_SIZE + 1},
+			{max_head_bytes = http.MAX_RECEIVED_HEADER_SIZE + 1},
 			{max_head_bytes = -1},
-			{max_headers = http.MAX_HEADERS + 1},
+			{max_headers = http.MAX_RECEIVED_HEADERS + 1},
+			{max_header_value_bytes = -1},
 			{max_request_body_bytes = http.MAX_BODY_SIZE + 1},
 			{max_requests = -1},
 			{body_timeout = -time.Second},
 			{write_timeout = 25 * time.Hour},
+			{max_connection_duration = -time.Second},
 		}) {
 		_, ok := h1_server_config(config)
 		testing.expectf(t, !ok, "%v accepted", config)
@@ -44,8 +60,34 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 
 @(test)
 h1_server_request_helpers :: proc(t: ^testing.T) {
-	testing.expect_value(t, h1_request_target("GET /a?b=c HTTP/1.1\r\nHost: x\r\n\r\n"), "/a?b=c")
-	testing.expect_value(t, h1_request_target("\r\nGET http://h/p HTTP/1.1\r\n\r\n"), "http://h/p")
+	Target :: struct {
+		raw, path: string,
+	}
+	// An absolute-form target gives its path and query in origin-form (RFC
+	// 9112 section 3.2.2), "/" when it has no path, as :path does.
+	for sample in ([]Target {
+			{"GET /a?b=c HTTP/1.1\r\nHost: x\r\n\r\n", "/a?b=c"},
+			{"\r\nGET http://h/p HTTP/1.1\r\n\r\n", "/p"},
+			{"GET http://h/admin?q HTTP/1.1\r\n\r\n", "/admin?q"},
+			{"GET HTTPS://h:8443 HTTP/1.1\r\n\r\n", "/"},
+			{"GET http://h?q=1 HTTP/1.1\r\n\r\n", "/?q=1"},
+			{"OPTIONS * HTTP/1.1\r\n\r\n", "*"},
+			{"GET //h/p HTTP/1.1\r\n\r\n", "//h/p"},
+		}) {
+		path, error := h1_request_target(sample.raw, context.temp_allocator)
+		testing.expect_value(t, error, nil)
+		testing.expect_value(t, path, sample.path)
+	}
+	free_all(context.temp_allocator)
+
+	// Empty lines before a request line, and the CR of one more, start no
+	// head (RFC 9112 section 2.2).
+	for raw in ([]string{"", "\r", "\r\n", "\r\n\r\n", "\r\n\r"}) {
+		testing.expectf(t, h1_head_not_started(raw), "%q started a head", raw)
+	}
+	for raw in ([]string{"G", "\r\nG", "\n", "\r\r", "\r\n\n", " "}) {
+		testing.expectf(t, !h1_head_not_started(raw), "%q started no head", raw)
+	}
 
 	close_cases := []struct {
 		version: string,
@@ -56,9 +98,21 @@ h1_server_request_helpers :: proc(t: ^testing.T) {
 		{"HTTP/1.0", nil, true},
 		{"HTTP/1.1", {{"Connection", "keep-alive"}}, false},
 		{"HTTP/1.1", {{"connection", "Keep-Alive, Close"}}, true},
-		{"HTTP/1.1", {{"Connection", ""}}, true},
-		{"HTTP/1.1", {{"Connection", "upgrade,"}}, true},
+		// Empty members are ignored (RFC 9110 section 5.6.1); a member that is
+		// not a token closes.
+		{"HTTP/1.1", {{"Connection", ""}}, false},
+		{"HTTP/1.1", {{"Connection", "upgrade,"}}, false},
+		{"HTTP/1.1", {{"Connection", " , ,upgrade, ,"}}, false},
 		{"HTTP/1.1", {{"Connection", "a b"}}, true},
+		{"HTTP/1.1", {{"Connection", "jndi{ldap127"}}, true},
+		{"HTTP/1.1", {{"Connection", ",close,"}}, true},
+		// HTTP/1.0 persists only when it asks to (RFC 9112 Appendix C.2.2).
+		{"HTTP/1.0", {{"Connection", "keep-alive"}}, false},
+		{"HTTP/1.0", {{"connection", "Upgrade, Keep-Alive"}}, false},
+		{"HTTP/1.0", {{"Connection", "keep-alive, close"}}, true},
+		{"HTTP/1.0", {{"Connection", "keep-alive,"}}, false},
+		{"HTTP/1.0", {{"Connection", "upgrade"}}, true},
+		{"HTTP/1.0", {{"Keep-Alive", "timeout=5"}}, true},
 	}
 	for test in close_cases {
 		request := H1_Request {
@@ -68,9 +122,41 @@ h1_server_request_helpers :: proc(t: ^testing.T) {
 		testing.expectf(t, h1_request_wants_close(&request) == test.close, "%v %v", test.version, test.headers)
 	}
 
-	testing.expect_value(t, h1_request_upgrade({{"Upgrade", "websocket"}, {"Connection", "keep-alive, Upgrade"}}), "websocket")
-	testing.expect_value(t, h1_request_upgrade({{"Upgrade", "websocket"}}), "")
-	testing.expect_value(t, h1_request_upgrade({{"Connection", "upgrade"}}), "")
+	offered := []http.Header{{"Upgrade", "websocket"}, {"Connection", "keep-alive, Upgrade"}}
+	testing.expect_value(t, h1_request_upgrade("HTTP/1.1", offered), "websocket")
+	testing.expect_value(t, h1_request_upgrade("HTTP/1.1", {{"Upgrade", "websocket"}}), "")
+	testing.expect_value(t, h1_request_upgrade("HTTP/1.1", {{"Connection", "upgrade"}}), "")
+	// RFC 9110 section 7.8: an HTTP/1.0 request's Upgrade field is ignored.
+	testing.expect_value(t, h1_request_upgrade("HTTP/1.0", offered), "")
+}
+
+// Which unread request bodies the connection drains after the response
+// (max_drain_bytes): a declared remainder within the bound, any chunked body
+// (its end is checked as it is read), never with draining off, after a body
+// failure, or while the client waits for a 100 Continue it was not sent.
+@(test)
+h1_drain_allowed_follows_the_bound_and_the_client :: proc(t: ^testing.T) {
+	c: H1_Server
+	c._config.max_drain_bytes = 16
+	c._framing = .Length
+	c._remaining = 16
+	testing.expect(t, h1_drain_allowed(&c), "a remainder at the bound")
+	c._remaining = 17
+	testing.expect(t, !h1_drain_allowed(&c), "a remainder over the bound")
+	c._framing = .Chunked
+	testing.expect(t, h1_drain_allowed(&c), "a chunked body")
+
+	c._awaiting = true
+	testing.expect(t, !h1_drain_allowed(&c), "a client waiting for its 100 Continue")
+	c._continue_sent = 3
+	testing.expect(t, h1_drain_allowed(&c), "a 100 Continue that began")
+	c._awaiting, c._continue_sent = false, 0
+
+	c._body_error = .Deadline_Exceeded
+	testing.expect(t, !h1_drain_allowed(&c), "a body that failed")
+	c._body_error = nil
+	c._config.max_drain_bytes = H1_DRAIN_OFF
+	testing.expect(t, !h1_drain_allowed(&c), "draining off")
 }
 
 // The rate rules' balance (rate_debt_*, shared by the HTTP/1.1 transfers and
@@ -137,4 +223,129 @@ h1_server_stats_from_another_thread :: proc(t: ^testing.T) {
 	thread.destroy(destroyer)
 	testing.expect(t, sync.atomic_load(&p.destroyed))
 	testing.expect_value(t, h1_server_stats(&p.c), H1_Server_Stats{})
+}
+
+// A 100 Continue the Stream took only part of is finished ahead of the final
+// response committed after it, whether the handler's (h1_respond, a 101) or
+// the connection's error answer, and the interim's write wait ends with it.
+@(test)
+h1_server_finishes_a_partial_continue_before_the_response :: proc(t: ^testing.T) {
+	interim := v1.RESPONSE_CONTINUE
+	Commit :: enum {
+		Respond,
+		Upgrade,
+		Answer,
+	}
+	for commit in Commit {
+		c := new(H1_Server)
+		defer free(c)
+		c._self = c
+		c._out = make([]u8, http.MAX_HEADER_SIZE + len(interim))
+		defer delete(c._out)
+		c._phase = .Request
+		c._request = {method = "PUT", version = "HTTP/1.1", upgrade = "websocket"}
+		c._body_done = true
+		c._keep_alive = true
+		c._continue = true
+		c._continue_sent = 7
+		c._continue_blocked = true
+
+		x: Exchange_Body
+		switch commit {
+		case .Respond:
+			testing.expect_value(t, exchange_init(&x, .PUT), nil)
+			testing.expect_value(t, exchange_respond(&x, {status = 413, content_length = 0}), nil)
+			testing.expect_value(t, h1_respond(c, &x), nil)
+		case .Upgrade:
+			testing.expect_value(t, h1_respond_upgrade(c, {{"Upgrade", "websocket"}}), nil)
+		case .Answer:
+			h1_answer(c, .Content_Too_Large, .Capacity, .Body_Oversized)
+		}
+		wire := string(c._out[c._out_at:c._out_used])
+		testing.expectf(t, strings.has_prefix(wire, interim[7:]), "%v: %q", commit, wire)
+		testing.expectf(t, strings.has_prefix(wire[len(interim) - 7:], "HTTP/1.1 "), "%v: %q", commit, wire)
+		testing.expectf(t, !c._continue && !c._continue_blocked, "%v: the interim's wait ended", commit)
+		if commit == .Respond {
+			exchange_destroy(&x)
+		}
+	}
+
+	// Nothing of it written: the final response goes alone.
+	c := new(H1_Server)
+	defer free(c)
+	c._self = c
+	c._out = make([]u8, http.MAX_HEADER_SIZE + len(interim))
+	defer delete(c._out)
+	c._phase = .Request
+	c._continue = true
+	h1_answer(c, .Request_Timeout, .Deadline_Exceeded, .Deadline_Failed)
+	testing.expect(t, strings.has_prefix(string(c._out[:c._out_used]), "HTTP/1.1 408"))
+}
+
+// Two first calls of h1_server_shutdown at once: one call's deadline stands
+// whole, never the instant of one with the epoch of the other.
+@(test)
+h1_server_shutdown_first_deadline_stands_whole :: proc(t: ^testing.T) {
+	Race :: struct {
+		c:     H1_Server,
+		ready: sync.Barrier,
+	}
+	race := new(Race)
+	defer free(race)
+	mixed := 0
+	for _ in 0 ..< 2000 {
+		race.c = {}
+		race.c._self = &race.c
+		sync.barrier_init(&race.ready, 2)
+		other := thread.create_and_start_with_poly_data(race, proc(race: ^Race) {
+			sync.barrier_wait(&race.ready)
+			h1_server_shutdown(&race.c, {at = 2, epoch = 2})
+		})
+		sync.barrier_wait(&race.ready)
+		h1_server_shutdown(&race.c, {at = 1, epoch = 1})
+		thread.join(other)
+		thread.destroy(other)
+		stop := h1_server_stop(&race.c)
+		if u64(stop.at) != stop.epoch {
+			mixed += 1
+		}
+	}
+	testing.expect_value(t, mixed, 0)
+}
+
+// A 101 answers the request itself (RFC 9110 sections 7.8 and 15.2.2): once
+// a final response began there is nothing left to switch, and without the
+// client's Upgrade field there is nothing to switch to.
+@(test)
+h1_respond_upgrade_needs_an_open_upgrade_request :: proc(t: ^testing.T) {
+	for case_ in ([]enum {
+			After_Response,
+			No_Upgrade_Asked,
+		}{.After_Response, .No_Upgrade_Asked}) {
+		c := new(H1_Server)
+		defer free(c)
+		c._self = c
+		c._out = make([]u8, http.MAX_HEADER_SIZE)
+		defer delete(c._out)
+		c._phase = .Request
+		c._request = {method = "GET", version = "HTTP/1.1", upgrade = "websocket"}
+		c._body_done = true
+		c._keep_alive = true
+		x: Exchange_Body
+		if case_ == .After_Response {
+			testing.expect_value(t, exchange_init(&x, .GET), nil)
+			testing.expect_value(t, exchange_respond(&x, {status = 200, content_length = 0}), nil)
+			testing.expect_value(t, h1_respond(c, &x), nil)
+		} else {
+			c._request.upgrade = ""
+		}
+		before := string(c._out[c._out_at:c._out_used])
+		testing.expect_value(t, h1_respond_upgrade(c, {{"Upgrade", "websocket"}}), Error(.Wrong_Phase))
+		testing.expect_value(t, string(c._out[c._out_at:c._out_used]), before)
+		testing.expect(t, c._phase == .Request, "the connection did not switch")
+		if case_ == .After_Response {
+			testing.expectf(t, strings.has_prefix(before, "HTTP/1.1 200 OK\r\n"), "%q", before)
+			exchange_destroy(&x)
+		}
+	}
 }

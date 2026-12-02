@@ -362,6 +362,10 @@ h1_site_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user
 		h1_site_respond(conn, c, request, {string(encoded)}, i64(len(encoded)), {{"Content-Encoding", "gzip"}})
 		return .Done
 	}
+	if strings.has_prefix(path, "/gzip-") {
+		h1_site_gzip(conn, c, request, path)
+		return .Done
+	}
 	if path == "/early" {
 		h1_site_early(conn, c)
 		return .Done
@@ -375,6 +379,55 @@ h1_site_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user
 	h1_site_respond(conn, c, request, {path}, i64(len(path)))
 
 	return .Done
+}
+
+// The /gzip- routes, each H1_GZIP_TEXT gzip-coded with Content-Encoding:
+// gzip: -chunked in two chunks; -twice coded twice under one coding (the
+// client decodes once and reads the inner gzip); -short without its last
+// four octets (ISIZE), within its Content-Length; -corrupt with a CRC32
+// octet flipped.
+h1_site_gzip :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_Request, path: string) {
+	allocator := runtime.heap_allocator()
+	encoded := h1_gzip(transmute([]u8)string(H1_GZIP_TEXT))
+	defer delete(encoded, allocator)
+	headers := []http.Header{{"Content-Encoding", "gzip"}}
+	switch path {
+	case "/gzip-chunked":
+		half := len(encoded) / 2
+		h1_site_respond(conn, c, request, {string(encoded[:half]), string(encoded[half:])}, -1, headers)
+	case "/gzip-twice":
+		twice := h1_gzip(encoded)
+		defer delete(twice, allocator)
+		h1_site_respond(conn, c, request, {string(twice)}, i64(len(twice)), headers)
+	case "/gzip-short":
+		short := encoded[:len(encoded) - 4]
+		h1_site_respond(conn, c, request, {string(short)}, i64(len(short)), headers)
+	case "/gzip-corrupt":
+		encoded[len(encoded) - 8] ~= 0xff
+		h1_site_respond(conn, c, request, {string(encoded)}, i64(len(encoded)), headers)
+	case:
+		h1_site_respond(conn, c, request, {path}, i64(len(path)))
+	}
+}
+
+// input gzip-coded by a Body_Encoder, smaller or not, on the process heap.
+h1_gzip :: proc(input: []u8) -> []u8 {
+	output := make([dynamic]u8, runtime.heap_allocator())
+	e: async.Body_Encoder
+	assert(async.body_encoder_init(&e, {coding = .Gzip}) == nil)
+	defer async.body_encoder_destroy(&e)
+	assert(async.body_encoder_write(&e, input) == len(input))
+	buffer: [256]u8
+	for _ in 0 ..< 10_000 {
+		finished := async.body_encoder_finish(&e) == nil
+		count := async.body_encoder_pull(&e, buffer[:])
+		append(&output, ..buffer[:count])
+		if finished && async.body_encoder_pending(&e) == 0 {
+			break
+		}
+	}
+	assert(async.body_encoder_finished(&e))
+	return output[:]
 }
 
 H1_GZIP_TEXT :: "a gzip body, decoded by the client facade; " + "a gzip body, decoded by the client facade; " + "a gzip body, decoded by the client facade; " + "a gzip body, decoded by the client facade."
@@ -676,6 +729,115 @@ h1_server_keeps_alive_for_curl :: proc(t: ^testing.T) {
 	h1_end_runtime(t, r)
 }
 
+// One raw client of a site over plain TCP: sends request, then reads until the
+// server closes.
+h1_raw_round :: proc(t: ^testing.T, port: int, request: string, location := #caller_location) -> string {
+	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	if !testing.expectf(t, dialed == nil, "dial: %v", dialed, loc = location) {
+		return ""
+	}
+	defer net.close(socket)
+	assert(net.set_option(socket, .Receive_Timeout, 5 * time.Second) == .None)
+	sent, send_error := net.send_tcp(socket, transmute([]u8)request)
+	testing.expect(t, send_error == nil && sent == len(request), "request sent", loc = location)
+	buffer := make([]u8, 4096, context.temp_allocator)
+	total := 0
+	for total < len(buffer) {
+		n, error := net.recv_tcp(socket, buffer[total:])
+		if error != nil || n <= 0 {
+			break
+		}
+		total += n
+	}
+
+	return string(buffer[:h1_strip_dates(buffer, total)])
+}
+
+// Removes from buffer[:n], in place, the "Date: <IMF-fixdate>\r\n" line that
+// follows each status line (every final response carries one, RFC 9110
+// section 6.6.1), so a test can compare the rest byte for byte; a Date line
+// of another shape stays and fails the comparison. Returns the new length.
+h1_strip_dates :: proc(buffer: []u8, n: int) -> int {
+	DATE_LINE :: len("Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n")
+	n := n
+	for at := 0; at + 9 <= n; at += 1 {
+		if string(buffer[at:at + 9]) != "HTTP/1.1 " {
+			continue
+		}
+		line := strings.index(string(buffer[at:n]), "\r\n")
+		if line < 0 {
+			break
+		}
+		start := at + line + 2
+		if n - start >= DATE_LINE &&
+		   string(buffer[start:start + 6]) == "Date: " &&
+		   string(buffer[start + DATE_LINE - 6:start + DATE_LINE]) == " GMT\r\n" {
+			copy(buffer[start:], buffer[start + DATE_LINE:n])
+			n -= DATE_LINE
+		}
+	}
+
+	return n
+}
+
+// An h2c upgrade request (Upgrade: h2c with HTTP2-Settings) is served as plain
+// HTTP/1.1: the server never switches on its own, the handler answers it as
+// any request, and the connection serves the next request too.
+@(test)
+h1_server_serves_an_h2c_upgrade_request_as_http_1_1 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r := h1_new_runtime()
+	site := new(H1_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !h1_site_start(t, site, r) {
+		return
+	}
+	got := h1_raw_round(
+		t,
+		site.port,
+		"GET /h2c HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n" +
+		"HTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n\r\n" +
+		"GET /second HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+	)
+	testing.expect_value(
+		t,
+		got,
+		"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\n/h2c" +
+		"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n/second",
+	)
+	h1_site_stop(t, site)
+	testing.expect_value(t, site.accepted, 1)
+	h1_site_free(site)
+	h1_end_runtime(t, r)
+}
+
+// Garbage ahead of a request line is answered 400 and closes that connection
+// alone: the listener goes on serving the next one.
+@(test)
+h1_server_survives_garbage_before_a_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r := h1_new_runtime()
+	site := new(H1_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !h1_site_start(t, site, r) {
+		return
+	}
+	testing.expect_value(
+		t,
+		h1_raw_round(t, site.port, "\x00\x00GET /a HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+		"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+	)
+	testing.expect_value(
+		t,
+		h1_raw_round(t, site.port, "GET /b HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+		"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n/b",
+	)
+	h1_site_stop(t, site)
+	testing.expect_value(t, site.accepted, 2)
+	h1_site_free(site)
+	h1_end_runtime(t, r)
+}
+
 // curl uploads a chunked body, then one behind Expect: 100-continue, which the
 // server releases with a 100 at its first body read.
 @(test)
@@ -749,6 +911,7 @@ H1_Spec :: struct {
 H1_Result :: struct {
 	status:   int,
 	length:   i64,
+	coding:   async.Coding,
 	body:     [512]u8,
 	body_n:   int,
 	reusable: bool,
@@ -888,7 +1051,7 @@ h1_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 		case .Head:
 			response: async.H1_Response
 			if response, error = async.h1_exchange_head(&c.x); error == nil {
-				result.status, result.length = response.status, response.content_length
+				result.status, result.length, result.coding = response.status, response.content_length, response.coding
 				c.step = .Body
 				continue
 			}
@@ -1006,6 +1169,82 @@ h1_client_run :: proc(t: ^testing.T, c: ^H1_Client, r: ^async.Runtime) {
 	testing.expect(t, sync.sema_wait_with_timeout(&c.finished, 30 * time.Second))
 }
 
+// The client's gzip paths on the wire. A HEAD of a coded resource reads no
+// body (RFC 9110 section 9.3.2); a body coded twice under one Content-Encoding
+// is decoded once; a chunked coded body decodes and leaves the connection
+// reusable for the next request. A body cut short of its trailer fails
+// .Truncated and a CRC32 that does not match fails .Checksum_Mismatch (RFC
+// 1952 section 2.3.1), each as Content_Decoding_Failed with the connection
+// not reused.
+@(test)
+h1_client_gzip_bodies :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	r := h1_new_runtime()
+	site := new(H1_Site, allocator)
+	defer free(site, allocator)
+	if !h1_site_start(t, site, r) {
+		return
+	}
+	inner := h1_gzip(transmute([]u8)string(H1_GZIP_TEXT))
+	defer delete(inner, allocator)
+	decode := bit_set[async.Coding]{.Gzip}
+	good := []H1_Spec {
+		{method = .HEAD, path = "/gzip", decode = decode},
+		{method = .GET, path = "/gzip-twice", decode = decode},
+		{method = .GET, path = "/gzip-chunked", decode = decode},
+		{method = .GET, path = "/a", decode = decode},
+	}
+	c := new(H1_Client, allocator)
+	defer free(c, allocator)
+	c.port, c.specs = site.port, good
+	h1_client_run(t, c, r)
+	testing.expect_value(t, c.error, nil)
+	testing.expect_value(t, c.index, len(good))
+	expected := []struct {
+		length:   i64,
+		coding:   async.Coding,
+		body:     string,
+	} {
+		{0, .Identity, ""},
+		{-1, .Gzip, string(inner)},
+		{-1, .Gzip, H1_GZIP_TEXT},
+		{2, .Identity, "/a"},
+	}
+	for want, i in expected {
+		got := &c.results[i]
+		testing.expectf(t, got.error == nil && got.status == 200, "%s: %v %v, status %d", good[i].path, got.error, got.failure, got.status)
+		testing.expectf(t, got.length == want.length && got.coding == want.coding, "%s: length %d, coding %v", good[i].path, got.length, got.coding)
+		testing.expectf(t, string(got.body[:got.body_n]) == want.body, "%s: body %q", good[i].path, string(got.body[:got.body_n]))
+		testing.expectf(t, got.reusable, "%s: the connection is reusable", good[i].path)
+	}
+
+	bad := []struct {
+		path:  string,
+		cause: async.Coding_Decode_Error,
+	} {
+		{"/gzip-short", .Truncated},
+		{"/gzip-corrupt", .Checksum_Mismatch},
+	}
+	for row in bad {
+		failing := new(H1_Client, allocator)
+		defer free(failing, allocator)
+		specs := []H1_Spec{{method = .GET, path = row.path, decode = decode}}
+		failing.port, failing.specs = site.port, specs
+		h1_client_run(t, failing, r)
+		got := &failing.results[0]
+		testing.expectf(t, got.status == 200 && got.coding == .Gzip, "%s: status %d, coding %v", row.path, got.status, got.coding)
+		testing.expectf(t, got.error != nil, "%s: the read failed", row.path)
+		testing.expectf(t, got.failure == row.cause, "%s: failure %v", row.path, got.failure)
+		testing.expectf(t, !got.reusable, "%s: the connection is not reused", row.path)
+	}
+
+	h1_site_stop(t, site)
+	testing.expect_value(t, site.accepted, 3)
+	h1_site_free(site)
+	h1_end_runtime(t, r)
+}
+
 // The client facade against the server facade: a length response, a chunked
 // one and a pushed upload reuse one connection; an upgrade then hands both
 // sides the Stream, and bytes flow both ways after the 101.
@@ -1036,18 +1275,22 @@ h1_client_against_server :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, c.error, nil)
 	testing.expect_value(t, c.index, len(specs))
+	upload_answer := fmt.tprintf("%d %d", len(payload), h1_checksum(0, payload))
 	expected := []struct {
 		status:   int,
 		length:   i64,
 		body:     string,
 		reusable: bool,
+		coding:   async.Coding,
 	} {
-		{200, 2, "/a", true},
-		{200, -1, "chunked response body", true},
-		{200, -1, fmt.tprintf("%d %d", len(payload), h1_checksum(0, payload)), true},
-		{200, -2, H1_GZIP_TEXT, true},
-		{200, i64(len(H1_DEFERRED_ANSWER)), H1_DEFERRED_ANSWER, true},
-		{101, 0, "", false},
+		{200, 2, "/a", true, .Identity},
+		{200, -1, "chunked response body", true, .Identity},
+		{200, i64(len(upload_answer)), upload_answer, true, .Identity},
+		// Content-Length counts the gzip octets: a decoded body's length is
+		// unknown, as over HTTP/2 and HTTP/3.
+		{200, -1, H1_GZIP_TEXT, true, .Gzip},
+		{200, i64(len(H1_DEFERRED_ANSWER)), H1_DEFERRED_ANSWER, true, .Identity},
+		{101, 0, "", false, .Identity},
 	}
 	for want, i in expected {
 		got := &c.results[i]
@@ -1055,9 +1298,8 @@ h1_client_against_server :: proc(t: ^testing.T) {
 		testing.expectf(t, got.status == want.status, "exchange %d: status %d", i, got.status)
 		testing.expectf(t, string(got.body[:got.body_n]) == want.body, "exchange %d: body %q", i, string(got.body[:got.body_n]))
 		testing.expectf(t, got.reusable == want.reusable, "exchange %d: reusable %v", i, got.reusable)
-		if want.length >= 0 {
-			testing.expectf(t, got.length == want.length, "exchange %d: length %d", i, got.length)
-		}
+		testing.expectf(t, got.length == want.length, "exchange %d: length %d", i, got.length)
+		testing.expectf(t, got.coding == want.coding, "exchange %d: coding %v", i, got.coding)
 	}
 	testing.expect_value(t, string(c.tunnel[:c.tunnel_in]), "pong")
 
@@ -1085,8 +1327,12 @@ h1_client_rejects_malformed_responses :: proc(t: ^testing.T) {
 		failure:  async.HTTP_Error,
 	} {
 		{"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", .Unsupported_Transfer_Encoding},
-		{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", .Conflicting_Framing},
-		{"HTTP/1.1 200 OK\r\nX: a\r\n folded\r\n\r\n", .Invalid_Header},
+		// Transfer-Encoding overrides Content-Length (RFC 9112 section 6.3):
+		// the body is read as chunked, and this one never ends.
+		{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", .Unexpected_EOF},
+		// An obs-fold is unfolded (RFC 9112 section 5.2), but whitespace
+		// right after the status line folds into no field.
+		{"HTTP/1.1 200 OK\r\n folded\r\nX: a\r\n\r\n", .Invalid_Header},
 		{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc", .Unexpected_EOF},
 		{"HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n", .Body_Oversized},
 		{"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n", .Invalid_Status},

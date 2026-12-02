@@ -22,6 +22,7 @@ package async
 import "budget"
 import "core:mem"
 import "core:strings"
+import "core:time"
 import "http"
 import v1 "http/v1"
 
@@ -33,8 +34,10 @@ H1_DEFAULT_INFORMATIONAL :: 7
 H1_Exchange_Config :: struct {
 	// Charges the exchange's buffers and its body decoder. Zero is unmanaged.
 	scope:                   Budget_Scope,
-	// The response head, 1xx heads each, at most HTTP_MAX_HEADER_SIZE. Zero is
-	// HTTP_MAX_HEADER_SIZE.
+	// The response head, 1xx heads each, and a chunked body's trailer
+	// section, at most HTTP_MAX_RECEIVED_HEADER_SIZE. Zero is
+	// HTTP_MAX_RECEIVED_HEADER_SIZE (64 KiB): real sites send Set-Cookie and
+	// CSP heads above 16 KiB. The exchange's input buffer is this size.
 	max_head_bytes:          int,
 	// The response body as it travels, at most HTTP_MAX_BODY_SIZE. Zero is
 	// HTTP_DEFAULT_MAX_BODY_SIZE.
@@ -48,12 +51,34 @@ H1_Exchange_Config :: struct {
 	// Codings advertised in Accept-Encoding (identity always is) and decoded
 	// from the response through a Body_Decoder. A body in any other coding,
 	// or with more than one Content-Encoding field, passes through as sent
-	// (H1_Response.coding .Identity). Zero decodes none.
+	// (H1_Response.coding .Identity). A request that carries its own
+	// Accept-Encoding sends it in place of the advertised one and decodes
+	// nothing. Zero decodes none.
 	decode:                  bit_set[Coding],
 	// Sends Connection: close; the exchange is never reusable.
 	close:                   bool,
+	// A response body the caller did not read to its end when it destroys the
+	// exchange in the unified Client (client_exchange_destroy): the octets of
+	// it that already arrived are read and discarded, up to this many, and
+	// the connection is kept when the body ended within them, as Go's
+	// transport does (maxPostCloseReadBytes). A Content-Length remainder over
+	// it, a chunked body that does not end within it or within what arrived,
+	// a body that ends at the close, a cancel or a failure closes the
+	// connection instead. Zero is H1_DEFAULT_MAX_DRAIN_BYTES (256 KiB, the
+	// server's own bound); H1_DRAIN_OFF never drains; any other negative
+	// value, or one over HTTP_MAX_BODY_SIZE, is .Invalid_Config.
+	max_drain_bytes:         i64,
 	// Bounds the whole exchange. Zero is none.
 	deadline:                Deadline,
+	// Bounds the silence of the response body once its head arrived: a body
+	// read that finds nothing starts the timer, and every body octet that
+	// arrives stops it, so only time the caller waits on the server counts;
+	// a caller that does not read is never the slow side (the server's
+	// writes then stall on TCP's flow control). On expiry the exchange fails
+	// with .Deadline_Exceeded and is not reusable. Zero is
+	// CLIENT_DEFAULT_BODY_IDLE_TIMEOUT; CLIENT_BODY_IDLE_OFF turns it off; any
+	// other negative value is .Invalid_Config.
+	body_idle_timeout:       time.Duration,
 	// The exchange's buffers. Zero is context.allocator at h1_exchange_begin.
 	allocator:               mem.Allocator,
 }
@@ -64,8 +89,10 @@ H1_Response :: struct {
 	status:         int,
 	version:        string,
 	headers:        []http.Header,
-	// The body's length on the wire: -1 unknown (chunked, or until the close),
-	// 0 for a response that carries none (HEAD, 204, 304, 101).
+	// The body's length: -1 when unknown (chunked, or until the close) or
+	// when it is decoded (coding is not .Identity: Content-Length counts the
+	// coded octets, not the ones h1_exchange_read returns), 0 for a response
+	// that carries none (HEAD, 204, 304, 101). As H2_Response and H3_Response.
 	content_length: i64,
 	// The Content-Encoding h1_exchange_read decodes; .Identity when the body
 	// arrives as sent.
@@ -147,6 +174,9 @@ H1_Exchange :: struct {
 	_upgraded:          bool,
 	_want_read:         bool,
 	_want_write:        bool,
+	// The body idle timer (body_idle_timeout): armed by a body read that
+	// found nothing, zero again once a body octet arrived.
+	_idle:              Deadline,
 	// A coded body: the decoder, and wire bytes in [_encoded_at,
 	// _encoded_used) of _encoded waiting for it. _wire_done: the framing ended;
 	// _decoded_done: the decoder reported the end of the body.
@@ -157,6 +187,9 @@ H1_Exchange :: struct {
 	_encoded_used:      int,
 	_wire_done:         bool,
 	_decoded_done:      bool,
+	// A coded body octet reached the decoder: a coded body that ends before
+	// its first octet is an empty body, not a truncated one.
+	_coded_seen:        bool,
 	_error:             Error,
 	_failure:           http.Error,
 	_decode_failure:    Coding_Decode_Error,
@@ -244,6 +277,10 @@ h1_exchange_begin :: proc(
 	resolved, valid := h1_client_config(task.runtime, config)
 	if !valid {
 		return General_Error.Invalid_Config
+	}
+	if caller_accept, _ := http.request_coding_fields(request.headers); caller_accept {
+		// The caller chose the codings: the body is read as sent.
+		resolved.decode = {}
 	}
 	candidate := H1_Exchange {
 		_runtime        = task.runtime,
@@ -597,6 +634,16 @@ h1_exchange_decode :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 			}
 			continue
 		}
+		if len(input) == 0 && x._wire_done && !x._coded_seen {
+			// Content-Encoding on an empty body (Content-Length 0, an empty
+			// chunked body, EOF right after the head): CDNs send it, and Go
+			// reads it as empty rather than as a cut-off coded body.
+			x._decoded_done = true
+			return 0, .EOF
+		}
+		if len(input) > 0 {
+			x._coded_seen = true
+		}
 		result := body_decoder_step(&x._decoder, input, buffer, x._wire_done)
 		x._encoded_at += result.consumed
 		if result.err != .None {
@@ -778,7 +825,14 @@ h1_exchange_wait :: proc(x: ^H1_Exchange) -> Error {
 		read = true
 	}
 	x._want_read, x._want_write = false, false
-	error := stream_wait(x._stream, read, write, x._config.deadline)
+	deadline := x._config.deadline
+	if x._idle != {} {
+		if deadline_expired(x._runtime, x._idle) {
+			return h1_exchange_fail(x, .Deadline_Exceeded, .Deadline_Failed)
+		}
+		deadline = h2_earlier(deadline, x._idle)
+	}
+	error := stream_wait(x._stream, read, write, deadline)
 	switch error {
 	case nil:
 		if read && !x._request_finished && !x._early {
@@ -827,6 +881,65 @@ h1_exchange_response_complete :: proc(x: ^H1_Exchange) -> bool {
 		x._body_done &&
 		(!x._decoding || x._decoded_done) \
 	)
+}
+
+// Whether a 101's fields switch protocols: a nonempty Upgrade field and a
+// Connection field that lists "upgrade" (RFC 9110 section 7.8). Which
+// protocol it names is the caller's to check.
+@(private)
+h1_response_switches :: proc(headers: []http.Header) -> bool {
+	upgrade, listed := false, false
+	for field in headers {
+		if http.ascii_equal_fold(field.name, "Upgrade") && http.trim_ows(field.value) != "" {
+			upgrade = true
+		}
+		if !http.ascii_equal_fold(field.name, "Connection") {
+			continue
+		}
+		remaining := field.value
+		for token in strings.split_iterator(&remaining, ",") {
+			listed = listed || http.ascii_equal_fold(http.trim_ows(token), "upgrade")
+		}
+	}
+
+	return upgrade && listed
+}
+
+// Reads and discards what already arrived of a response body the caller did
+// not read to its end, up to max_drain_bytes, and true when the body ended
+// within it: the connection may then carry another exchange. Never waits: a
+// read that finds nothing ends the drain. A body that ends at the close, a
+// failed or unfinished exchange, or one that cannot be reused is not drained.
+@(private)
+h1_exchange_drain :: proc(x: ^H1_Exchange) -> bool {
+	if !h1_exchange_valid(x) ||
+	   x._error != nil ||
+	   !x._have_head ||
+	   !x._request_finished ||
+	   !x._reuse ||
+	   x._config.max_drain_bytes <= 0 ||
+	   x._head.framing == .EOF {
+		return false
+	}
+	if x._head.framing == .Length && x._remaining > u64(x._config.max_drain_bytes) {
+		return false
+	}
+	drained: i64
+	scratch: [4096]u8
+	for !x._body_done {
+		n, error := h1_exchange_wire(x, scratch[:])
+		drained += i64(n)
+		if error == .EOF {
+			break
+		}
+		if error != nil || drained > x._config.max_drain_bytes {
+			return false
+		}
+	}
+	// The coded body was read as it travelled: nothing is left to decode.
+	x._decoded_done = true
+
+	return h1_exchange_reusable(x)
 }
 
 // Why the exchange failed, its most specific cause: the budget's refusal
@@ -917,7 +1030,7 @@ h1_exchange_valid :: proc(x: ^H1_Exchange) -> bool {
 h1_client_config :: proc(r: ^Runtime, config: H1_Exchange_Config) -> (H1_Exchange_Config, bool) {
 	result := config
 	if result.max_head_bytes == 0 {
-		result.max_head_bytes = http.MAX_HEADER_SIZE
+		result.max_head_bytes = http.MAX_RECEIVED_HEADER_SIZE
 	}
 	if result.max_response_body_bytes == 0 {
 		result.max_response_body_bytes = http.DEFAULT_MAX_BODY_SIZE
@@ -928,19 +1041,27 @@ h1_client_config :: proc(r: ^Runtime, config: H1_Exchange_Config) -> (H1_Exchang
 	if result.max_informational == 0 {
 		result.max_informational = H1_DEFAULT_INFORMATIONAL
 	}
+	if result.max_drain_bytes == 0 {
+		result.max_drain_bytes = H1_DEFAULT_MAX_DRAIN_BYTES
+	}
 	if result.allocator.procedure == nil {
 		result.allocator = context.allocator
 	}
 	result.decode -= {.Identity}
+	idle, idle_valid := client_body_idle_resolve(result.body_idle_timeout)
+	result.body_idle_timeout = idle
 
 	return result,
-		(result.max_head_bytes > 0 &&
-			result.max_head_bytes <= http.MAX_HEADER_SIZE &&
+		(idle_valid &&
+			result.max_head_bytes > 0 &&
+			result.max_head_bytes <= http.MAX_RECEIVED_HEADER_SIZE &&
 			result.max_response_body_bytes > 0 &&
 			result.max_response_body_bytes <= http.MAX_BODY_SIZE &&
 			result.max_decoded_bytes > 0 &&
 			result.max_decoded_bytes <= http.MAX_BODY_SIZE &&
 			result.max_informational > 0 &&
+			(result.max_drain_bytes == H1_DRAIN_OFF ||
+					result.max_drain_bytes > 0 && result.max_drain_bytes <= http.MAX_BODY_SIZE) &&
 			deadline_valid(r, result.deadline))
 }
 
@@ -949,7 +1070,7 @@ h1_client_config :: proc(r: ^Runtime, config: H1_Exchange_Config) -> (H1_Exchang
 @(private)
 h1_request_profile :: proc(request: ^http.Request, close: bool) -> v1.Request_Profile {
 	for header in request.headers {
-		if strings.equal_fold(header.name, "Upgrade") {
+		if http.ascii_equal_fold(header.name, "Upgrade") {
 			return .Upgrade
 		}
 	}
@@ -1086,12 +1207,22 @@ h1_exchange_read_input :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	n, error := stream_read(x._stream, buffer, x._config.deadline)
 	if n > 0 {
 		x._response_started = true
+		x._idle = {}
 	}
 
 	switch error {
 	case nil, .EOF:
 		return n, error
 	case .Pending:
+		if x._have_head && x._config.body_idle_timeout > 0 {
+			// The caller waits on the server for the body: the idle timer
+			// runs from the first read that found nothing.
+			if x._idle == {} {
+				x._idle = deadline_after(x._runtime, x._config.body_idle_timeout)
+			} else if deadline_expired(x._runtime, x._idle) {
+				return 0, h1_exchange_fail(x, .Deadline_Exceeded, .Deadline_Failed)
+			}
+		}
 		x._want_read = true
 		return 0, error
 	}
@@ -1127,6 +1258,10 @@ h1_exchange_decode_head :: proc(x: ^H1_Exchange) -> (decoded: bool, error: Error
 			}
 			x._in_used += n
 			continue
+		}
+		if failure == .Header_Oversized {
+			// Past http.MAX_RECEIVED_HEADER_SIZE, the most max_head_bytes can be.
+			return false, h1_exchange_fail(x, .Capacity, .Header_Oversized)
 		}
 		if failure != nil {
 			return false, h1_exchange_fail(x, protocol_failed(), failure)
@@ -1183,6 +1318,12 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 	coding := Coding.Identity
 
 	if h.status == 101 {
+		// A server that switches protocols MUST send Upgrade and list
+		// "upgrade" in Connection (RFC 9110 section 7.8); a 101 without them
+		// names no protocol to switch to, as Gun refuses it.
+		if !h1_response_switches(h.headers[:h.header_count]) {
+			return h1_exchange_fail(x, protocol_failed(), .Invalid_Header)
+		}
 		h.framing = .None
 		x._upgraded = true
 		reuse = false
@@ -1195,7 +1336,7 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 		// and HTTP/3 do. The field stays in the headers either way.
 		encodings := 0
 		for field in h.headers[:h.header_count] {
-			if !strings.equal_fold(field.name, "Content-Encoding") {
+			if !http.ascii_equal_fold(field.name, "Content-Encoding") {
 				continue
 			}
 			encodings += 1
@@ -1204,11 +1345,13 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 				coding = parsed
 			}
 		}
-		if encodings != 1 {
+		// A 206 carries a range of the coded representation, which cannot be
+		// decoded on its own (RFC 9110 section 15.3.7): it passes through.
+		if encodings != 1 || h.status == 206 {
 			coding = .Identity
 		}
 		if h.framing == .Chunked {
-			if v1.chunk_decoder_init(&x._chunk, u64(x._config.max_response_body_bytes)) != nil {
+			if v1.chunk_decoder_init(&x._chunk, u64(x._config.max_response_body_bytes), x._config.max_head_bytes, http.MAX_HEADERS) != nil {
 				return h1_exchange_fail(x, internal_fault(), .Invalid_Config)
 			}
 		}
@@ -1244,7 +1387,8 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 	case .None:
 		length = 0
 	case .Length:
-		length = i64(h.content_length)
+		// A decoded body's length is not known before it is decoded.
+		length = i64(h.content_length) if coding == .Identity else -1
 		x._remaining = h.content_length
 	case .Chunked, .EOF:
 	}

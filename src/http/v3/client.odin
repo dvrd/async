@@ -1,6 +1,7 @@
 package http3
 
 import "core:crypto"
+import "core:crypto/ecdh"
 import "shared:async/tls"
 import "core:crypto/sha2"
 import "core:crypto/x25519"
@@ -31,6 +32,15 @@ CLIENT_TUNNELS :: 4
 // whole allowance on streams of unknown type, which are read and discarded
 // (RFC 9114 section 6.2), therefore never leaves a request without a slot.
 CLIENT_STREAMS :: CLIENT_UNI_STREAMS + 1 + CLIENT_TUNNELS
+// The largest response head (and trailer section) a client takes, in octets
+// of names and values, and in fields: Client_Request.max_head_bytes may lower
+// the octets. Real sites send Set-Cookie and Content-Security-Policy heads
+// above 16 KiB (RFC 9110 section 5.4 leaves the limit to the recipient).
+CLIENT_HEAD_BYTES :: 64 * 1024
+CLIENT_HEAD_FIELDS :: 256
+// A HEADERS frame larger than a stream's buffer is gathered here: the
+// section's octets and QPACK's few octets of prefix per name and value.
+CLIENT_HEAD_FRAME :: CLIENT_HEAD_BYTES + 16 * CLIENT_HEAD_FIELDS + 64
 
 Client_Error :: enum {
 	None,
@@ -65,12 +75,12 @@ Client_Result :: struct {
 	goaway:                              Maybe(u64),
 	resumed, early_sent, early_accepted: bool,
 	trailer_count, trailer_bytes:        int,
-	trailer_offsets:                     [32]Header_Offset,
-	trailer_storage:                     [4096]u8,
+	trailer_offsets:                     [CLIENT_HEAD_FIELDS]Header_Offset,
+	trailer_storage:                     [CLIENT_HEAD_BYTES]u8,
 	qpack:                               Qpack_Stats,
 	header_count, header_bytes:          int,
-	header_offsets:                      [64]Header_Offset,
-	header_storage:                      [8192]u8,
+	header_offsets:                      [CLIENT_HEAD_FIELDS]Header_Offset,
+	header_storage:                      [CLIENT_HEAD_BYTES]u8,
 	status:                              int,
 	body:                                [CLIENT_BODY]u8,
 	body_len:                            int,
@@ -179,8 +189,8 @@ Client :: struct {
 	early_local_profile:                                                          [32]u8,
 	peer_bidi_local:                                                              u64,
 	trailer_count, trailer_bytes:                                                 int,
-	trailer_offsets:                                                              [32]Header_Offset,
-	trailer_storage:                                                              [4096]u8,
+	trailer_offsets:                                                              [CLIENT_HEAD_FIELDS]Header_Offset,
+	trailer_storage:                                                              [CLIENT_HEAD_BYTES]u8,
 	request_trailers_sent:                                                        bool,
 	tunnels:                                                                      [CLIENT_TUNNELS]^Client_Connect,
 	connect_allowed:                                                              bool,
@@ -228,8 +238,18 @@ Client :: struct {
 	adopted:                                                                      bool,
 	request:                                                                      Client_Request,
 	header_count, header_bytes:                                                   int,
-	header_offsets:                                                               [64]Header_Offset,
-	header_storage:                                                               [8192]u8,
+	header_offsets:                                                               [CLIENT_HEAD_FIELDS]Header_Offset,
+	header_storage:                                                               [CLIENT_HEAD_BYTES]u8,
+	// The octets a response head or trailer section may hold on this
+	// connection, as its SETTINGS_MAX_FIELD_SECTION_SIZE says (client_head_bytes).
+	head_bytes:                                                                   int,
+	// A HEADERS frame larger than its stream's buffer, gathered whole before
+	// it is decoded (client_parse_response), and the fields of a section.
+	head_frame:                                                                   [CLIENT_HEAD_FRAME]u8,
+	head_frame_stream:                                                            u64,
+	head_frame_len, head_frame_n:                                                 int,
+	head_fields:                                                                  [CLIENT_HEAD_FIELDS]Field,
+	head_decoded:                                                                 [CLIENT_HEAD_BYTES]u8,
 	request_wire:                                                                 [8192]u8,
 	request_n, request_at, request_body_at:                                       int,
 	upload_read:                                                                  i64,
@@ -252,10 +272,25 @@ Client :: struct {
 	dcid:                                                                         [20]u8,
 	dcid_len:                                                                     int,
 	have_dcid:                                                                    bool,
+	// The Initial CRYPTO stream: the ClientHello, and after a
+	// HelloRetryRequest the second one, which starts at hello_at.
 	hello:                                                                        [CLIENT_HELLO_CAP]u8,
-	hello_len:                                                                    int,
+	hello_len, hello_at:                                                          int,
 	server_hello:                                                                 [512]u8,
 	server_hello_len:                                                             int,
+	// Where the ServerHello starts in the server's Initial CRYPTO stream: after
+	// the HelloRetryRequest, if one came.
+	server_hello_at:                                                              int,
+	// A HelloRetryRequest was answered: the transcript before the second
+	// ClientHello, and the key of the group it asked for (Invalid when it
+	// asked for none and the X25519 key stays).
+	hello_retried:                                                                bool,
+	retry_transcript:                                                             [tls.MAX_RETRY_TRANSCRIPT_SIZE]u8,
+	retry_transcript_len:                                                         int,
+	retry_key:                                                                    ecdh.Private_Key,
+	// The length of the server's Handshake flight, once authenticated: the
+	// end of the Handshake CRYPTO stream.
+	server_flight_len:                                                            int,
 	params:                                                                       [256]u8,
 	params_len:                                                                   int,
 	private_key:                                                                  [32]u8,
@@ -309,6 +344,9 @@ Client :: struct {
 	saw_odcid:                                                                    bool,
 	// The lane's socket is non-blocking (Pool_Config.nonblocking).
 	nonblocking:                                                                  bool,
+	// The socket of a blocking lane was made non-blocking for its closing
+	// state (client_closing_service).
+	closing_nonblocking:                                                          bool,
 	// client_pump is taking in a batch of datagrams and drives after it.
 	ingest_batch:                                                                 bool,
 	// The last client_pump found the socket empty (or did not read it).
@@ -342,6 +380,9 @@ pool_pick :: proc(
 	if limit < 1 || limit > POOL_CAP {
 		return -1, false
 	}
+	// A lane of this origin in its closing state: its slot is taken only when
+	// no slot is free, so that it may answer its peer until it drains.
+	closing := -1
 	for i in 0 ..< limit {
 		slot := &pool.slots[i]
 		if !slot.used ||
@@ -361,8 +402,11 @@ pool_pick :: proc(
 
 		c := slot.client
 
-		// One exchange at a time on a lane: its request is one field.
-		if slot.holds > 0 && !tunnel && c != nil && c.request_queued {
+		// One exchange at a time on a lane, held or not: its request is one
+		// field, and a second exchange would take over the first's response
+		// (pool_lookup does not count such a lane either). A busy lane is left
+		// alone, neither reused nor drained.
+		if !tunnel && c != nil && c.request_queued {
 			continue
 		}
 
@@ -391,6 +435,14 @@ pool_pick :: proc(
 		// A lane of this origin that is gone gives its slot to its successor,
 		// so that one origin does not come to hold every slot with dead lanes.
 		if client_retire_ready(c) {
+			if client_closing(c) {
+				if closing < 0 {
+					closing = i
+				}
+
+				continue
+			}
+
 			return i, false
 		}
 
@@ -406,20 +458,26 @@ pool_pick :: proc(
 			return i, false
 		}
 	}
+	if closing >= 0 {
+		return closing, false
+	}
 	// A full pool gives up one lane for the new origin, never all of them: a
-	// lane that can be reclaimed now is taken first. Otherwise one lane is
-	// drained and the caller waits for it; the others keep serving.
-	for offset in 0 ..< limit {
-		index = (pool.evict + offset) % limit
-		c := pool.slots[index].client
+	// lane that can be reclaimed now is taken first, one in its closing state
+	// last. Otherwise one lane is drained and the caller waits for it; the
+	// others keep serving.
+	for pass in 0 ..< 2 {
+		for offset in 0 ..< limit {
+			index = (pool.evict + offset) % limit
+			c := pool.slots[index].client
 
-		if pool.slots[index].holds > 0 {
-			continue
-		}
+			if pool.slots[index].holds > 0 {
+				continue
+			}
 
-		if !client_has_tunnels(c) && client_retire_ready(c) {
-			pool.evict = index + 1
-			return index, false
+			if !client_has_tunnels(c) && client_retire_ready(c) && (pass == 1 || !client_closing(c)) {
+				pool.evict = index + 1
+				return index, false
+			}
 		}
 	}
 
@@ -892,12 +950,16 @@ client_close :: proc(c: ^Client) {
 		return
 	}
 
-	extended_client_detach(c)
+	extended_client_detach(c, c.err)
 
 	// A connection given up while it is alive says so, so that the server
-	// releases it and its handlers now and not at its idle timeout.
+	// releases it and its handlers now and not at its idle timeout. One that
+	// already closed with an error (client_fail_code) sends the close the
+	// socket held back, if it did.
 	if c.adopted && !c.dead && c.have_socket {
 		client_close_application(c, .H3_No_Error)
+		_ = udp_flush(c.socket, &c.pending_output)
+	} else if c.adopted && c.have_socket && c.transport.close_sent && !c.transport.idle_expired {
 		_ = udp_flush(c.socket, &c.pending_output)
 	}
 
@@ -915,20 +977,27 @@ client_close :: proc(c: ^Client) {
 	qpack_transport_destroy(&c.qpack)
 	quic.handshake_fail(&c.hs)
 	crypto.zero_explicit(&c.private_key, size_of(c.private_key))
+	ecdh.private_key_clear(&c.retry_key)
 	tls.session_clear(&c.offered_session)
 	c.pending_output = {}
 	c.dead = true
 }
 
+// Ends the lane: the first failure is kept as its error and reason. Its
+// tunnels leave it with that error (client_connect_poll reports it), so a
+// dead lane holds no tunnel and can be retired. Nothing is sent: a lane that
+// died of its socket, its idle timeout or its peer's close has nobody to tell.
+// A protocol error the client found in the peer's input goes through
+// client_fail_code instead, which tells the server.
 client_fail :: proc(c: ^Client, err: Client_Error, reason: string) -> bool {
 	failure_error := err
 	failure_reason := reason
+	idle := c.transport.idle_expired
 
-	if c.transport.idle_expired {
+	if idle {
 		c.last_timing = quic.timing_stats(&c.transport, transport_now())
 		failure_error = .Deadline
 		failure_reason = "idle timeout"
-		client_close(c)
 	}
 
 	if c.err == .None {
@@ -939,9 +1008,40 @@ client_fail :: proc(c: ^Client, err: Client_Error, reason: string) -> bool {
 		c.reason_len = copy(c.reason_buf[:], failure_reason)
 	}
 
+	if idle {
+		client_close(c)
+	}
+
 	c.dead = true
+	extended_client_detach(c, c.err)
 
 	return false
+}
+
+// Ends the lane for a connection error the client found in the peer's input
+// (RFC 9114 section 8): an established connection is closed with code
+// (H3_GENERAL_PROTOCOL_ERROR when code is None), so the server learns why
+// and releases the connection now, as the server's live_die tells a client.
+// The transport refuses a connection that already failed, closed or drains,
+// and one whose idle period ran out is never answered: nothing is sent then.
+client_fail_code :: proc(c: ^Client, err: Client_Error, reason: string, code: Error_Code) -> bool {
+	if c.adopted && !c.dead && c.have_socket && !c.transport.idle_expired {
+		// A datagram the socket held goes first: the close takes its place.
+		_ = udp_flush(c.socket, &c.pending_output)
+		client_close_application(c, code if code != .None else .H3_General_Protocol_Error)
+	}
+
+	return client_fail(c, err, reason)
+}
+
+// The code that closes a connection for error (error_code), or fallback when
+// the error carries none.
+error_code_or :: proc(error: Error, scope: Error_Scope, fallback: Error_Code) -> Error_Code {
+	if code := error_code(error, scope); code != .None {
+		return code
+	}
+
+	return fallback
 }
 
 // The request still holds response bytes the application has not taken: in
@@ -996,10 +1096,19 @@ client_peer_draining :: proc(c: ^Client) -> bool {
 // that. The server cannot see that pace, so it may close a quiet connection
 // while they sit in the buffer.
 client_peer_closed :: proc(c: ^Client) -> bool {
-	extended_client_detach(c)
+	// A clean close leaves each tunnel what it received, as it leaves a
+	// response: its data, then its end (connect_read).
+	clean := client_clean_close(c)
+	extended_client_detach(c, .Peer_Closed if clean else .Network, keep = clean)
 
 	if !c.response_ready {
-		if !client_clean_close(c) {
+		// CRYPTO_ERROR (0x0100 plus a TLS alert, RFC 9001 section 4.8): the
+		// server refused the handshake, as a close read before adoption says.
+		if code, application, _ := quic.peer_close(&c.transport); !application && code >= 0x100 && code <= 0x1ff {
+			note: [32]u8
+			return client_fail(c, .Protocol, fmt.bprintf(note[:], "peer close %d", code))
+		}
+		if !clean {
 			return client_fail(c, .Network, "peer closed")
 		}
 		if client_response_buffered(c) {
@@ -1188,6 +1297,7 @@ client_request_open :: proc(c: ^Client, request: Client_Request, deadline: time.
 	c.request_trailers_sent = false
 	c.trailer_count = 0
 	c.trailer_bytes = 0
+	c.head_frame_len, c.head_frame_n = 0, 0
 	c.err = .None
 	c.reason_len = 0
 	c.reset_code = nil
@@ -1490,6 +1600,52 @@ client_write_hello :: proc(c: ^Client) -> bool {
 	return true
 }
 
+// Answers a HelloRetryRequest: a key of the group it asked for, and the second
+// ClientHello after the first on the Initial CRYPTO stream (RFC 8446 section
+// 4.1.2; RFC 9001 section 4.1.1 carries both in Initial packets). The
+// transcript before it stays for the key derivation.
+client_answer_retry :: proc(c: ^Client, retry: []u8, curve: ecdh.Curve) -> bool {
+	share_storage: [97]u8 // An uncompressed P-384 point.
+	share: []u8
+
+	if curve != .Invalid {
+		if !ecdh.private_key_generate(&c.retry_key, curve) {
+			return client_fail(c, .Protocol, "retry key")
+		}
+
+		share = share_storage[:ecdh.PUBLIC_KEY_SIZES[curve]]
+		ecdh.private_key_public_bytes(&c.retry_key, share)
+	}
+
+	size, transcript_size, err := tls.quic_client_hello_retry(
+		c.hello[c.hello_len:],
+		c.retry_transcript[:],
+		c.hello[:c.hello_len],
+		retry,
+		share,
+		client_offered_session(c),
+		time.now(),
+	)
+
+	if err != nil {
+		return client_crypto_error(c, .Protocol, "hello retry", tls.quic_crypto_error(err))
+	}
+
+	c.hello_retried = true
+	c.retry_transcript_len = transcript_size
+	c.hello_at = c.hello_len
+	c.hello_len += size
+	c.initial_sent = false
+
+	return client_initial_progress(c)
+}
+
+// Whether the ClientHello in force offered early data: a second one, sent
+// after a HelloRetryRequest, never does (RFC 8446 section 4.2.10).
+client_early_allowed :: proc(c: ^Client) -> bool {
+	return c.early_offered && !c.hello_retried
+}
+
 // Appends extension 0x0039 and fixes the handshake and extension lengths.
 client_append_quic_params :: proc(hello: []u8, n: int, params: []u8) -> (int, bool) {
 	if n < 50 || len(params) > 600 || n + 4 + len(params) > len(hello) {
@@ -1548,7 +1704,7 @@ client_append_quic_params :: proc(hello: []u8, n: int, params: []u8) -> (int, bo
 
 client_transport_parameters :: proc(dst, scid: []u8, local_idle_ms: u64 = 30000) -> int {
 	at := 0
-	live_put_limits(dst, &at, local_idle_ms, 16, CLIENT_UNI_STREAMS)
+	live_put_limits(dst, &at, local_idle_ms, CLIENT_BIDI_STREAMS, CLIENT_UNI_STREAMS)
 	live_put_param(dst, &at, 0x0f, scid)
 
 	return at
@@ -2193,6 +2349,20 @@ client_frames :: proc(c: ^Client, level: int, plain: []u8, admitted: bool = fals
 				return client_handshake_error(c, {error_code = 7, frame_type = 6})
 			}
 
+			// A level whose flow ended (the ServerHello was taken, the
+			// Handshake flight authenticated) takes no data past that end
+			// (RFC 9001 section 4.1.3). Anyone who saw the client's first
+			// datagram can forge an Initial, so such an Initial packet is
+			// dropped, as other invalid Initial packets are; a Handshake one
+			// is a PROTOCOL_VIOLATION.
+			if level == 0 && c.accepted && offset + length > u64(c.server_hello_at + c.server_hello_len) {
+				return true
+			}
+
+			if level == 1 && c.authed && offset + length > u64(c.server_flight_len) {
+				return client_handshake_error(c, {error_code = 0x0a, frame_type = 6})
+			}
+
 			if length > 0 {
 				result := quic.handshake_ingest_crypto(&c.hs, client_level(level), offset, plain[at:at + int(length)])
 
@@ -2325,42 +2495,109 @@ client_progress :: proc(c: ^Client) {
 		return
 	}
 
-	if !c.accepted {
-		bytes, err := quic.handshake_crypto_bytes(&c.hs, .Initial)
+	keys_before: quic.Handshake
+	defer crypto.zero_explicit(&keys_before, size_of(keys_before))
 
-		if err != .None || len(bytes) < 4 {
+	if !c.accepted {
+		stream, err := quic.handshake_crypto_bytes(&c.hs, .Initial)
+
+		if err != .None || len(stream) < c.server_hello_at + 4 {
 			return
 		}
 
+		bytes := stream[c.server_hello_at:]
 		msg := client_message_len(bytes)
 
 		if msg <= 0 {
 			return
 		}
 
-		sh, serr := tls.server_hello_decode(bytes[:msg], c.have_session)
+		// A HelloRetryRequest is answered once, with a second ClientHello;
+		// the ServerHello follows it on the same level (RFC 8446 section
+		// 4.1.4). A second one fails the ServerHello's decode below.
+		if !c.hello_retried {
+			retry, curve, rerr := tls.quic_hello_retry(c.hello[:c.hello_len], bytes[:msg])
+
+			if rerr != nil {
+				client_crypto_error(c, .Protocol, "hello retry", tls.quic_crypto_error(rerr))
+				return
+			}
+
+			if retry {
+				if !client_answer_retry(c, bytes[:msg], curve) {
+					return
+				}
+
+				c.server_hello_at += msg
+				bytes = bytes[msg:]
+				msg = client_message_len(bytes)
+
+				if len(bytes) < 4 || msg <= 0 {
+					return
+				}
+			}
+		}
+
+		// The Initial level carries the ServerHello alone: bytes after it
+		// extend a flow that ends there (RFC 9001 section 4.1.3, and RFC
+		// 8446 section 5.1: a message must not span a key change).
+		if len(bytes) > msg {
+			client_handshake_error(c, {error_code = 0x0a, frame_type = 6})
+			return
+		}
+
+		retry_transcript := c.retry_transcript[:c.retry_transcript_len]
+		sh, serr := tls.server_hello_decode(bytes[:msg], c.have_session, retry_transcript)
 
 		if serr != nil {
-			client_fail(c, .Protocol, "server hello")
+			client_crypto_error(c, .Protocol, "server hello", tls.quic_crypto_error(serr))
 			return
 		}
 
 		shared: [32]u8
-		x25519.scalarmult(shared[:], c.private_key[:], sh.x25519_public_key[:])
 		defer crypto.zero_explicit(&shared, size_of(shared))
+		wide: [48]u8
+		defer crypto.zero_explicit(&wide, size_of(wide))
+		retry := tls.Quic_Hello_Retry{transcript = retry_transcript}
+
+		if ecdh.curve(&c.retry_key) == .Invalid {
+			x25519.scalarmult(shared[:], c.private_key[:], sh.x25519_public_key[:])
+		} else {
+			// The share of the group the retry asked for. A point that is
+			// not on its curve is refused (RFC 8446 section 4.2.8.2).
+			curve := ecdh.curve(&c.retry_key)
+			secret := wide[:ecdh.SHARED_SECRET_SIZES[curve]]
+			peer: ecdh.Public_Key
+			defer ecdh.public_key_clear(&peer)
+
+			if !ecdh.public_key_set_bytes(&peer, curve, sh.key_share[:sh.key_share_size]) ||
+			   !ecdh.ecdh(&c.retry_key, &peer, secret) {
+				client_crypto_error(c, .Protocol, "key share", 0x100 + 47) // illegal_parameter
+				return
+			}
+
+			retry.shared_secret = secret
+		}
+
 		c.server_hello_len = copy(c.server_hello[:], bytes[:msg])
+		// A refusal discards every key of c.hs; the close that reports it is
+		// sealed with the keys held before the call.
+		keys_before = c.hs
 		qerr := quic.handshake_accept_client_hello(
 			&c.hs,
 			shared,
-			c.hello[:c.hello_len],
+			c.hello[c.hello_at:c.hello_len],
 			c.server_hello[:c.server_hello_len],
 			c.params[:c.params_len],
 			client_offered_session(c),
-			c.early_offered,
+			client_early_allowed(c),
+			retry,
 		)
 
 		if qerr != nil {
-			client_fail(c, .Protocol, "accept")
+			c.hs = keys_before
+			client_crypto_error(c, .Protocol, "accept", tls.quic_crypto_error(qerr))
+			quic.handshake_fail(&c.hs)
 			return
 		}
 
@@ -2369,14 +2606,29 @@ client_progress :: proc(c: ^Client) {
 
 	bytes, err := quic.handshake_crypto_bytes(&c.hs, .Handshake)
 
-	if err != .None || !client_four_messages(bytes) {
+	if err != .None {
 		return
 	}
 
-	peer, pok := client_ee_params(bytes)
+	complete, trailing := client_four_messages(bytes)
+
+	if trailing {
+		client_handshake_error(c, {error_code = 0x0a, frame_type = 6})
+		return
+	}
+
+	if !complete {
+		return
+	}
+
+	peer, pok, well_formed := client_ee_params(bytes)
 
 	if !pok {
-		client_fail(c, .Protocol, "peer params")
+		// EncryptedExtensions without quic_transport_parameters is
+		// missing_extension (RFC 9001 section 8.2); a malformed one is
+		// decode_error.
+		code: u64 = 0x100 + 109 if well_formed else 0x100 + 50
+		client_crypto_error(c, .Protocol, "peer params", code)
 		return
 	}
 
@@ -2385,9 +2637,10 @@ client_progress :: proc(c: ^Client) {
 	}
 
 	c.early_parameters_n = copy(c.early_parameters[:], peer)
+	keys_before = c.hs
 	qerr := quic.handshake_authenticate_server(
 		&c.hs,
-		c.hello[:c.hello_len],
+		c.hello[c.hello_at:c.hello_len],
 		c.server_hello[:c.server_hello_len],
 		bytes,
 		c.name,
@@ -2399,7 +2652,7 @@ client_progress :: proc(c: ^Client) {
 		c.get_client_certificate,
 		c.get_client_certificate_user,
 		client_offered_session(c),
-		c.early_offered,
+		client_early_allowed(c),
 	)
 
 	if qerr != nil {
@@ -2420,11 +2673,14 @@ client_progress :: proc(c: ^Client) {
 			}
 		}
 
-		client_fail(c, kind, "authenticate")
+		c.hs = keys_before
+		client_crypto_error(c, kind, "authenticate", tls.quic_crypto_error(qerr))
+		quic.handshake_fail(&c.hs)
 		return
 	}
 
 	c.authed = true
+	c.server_flight_len = len(bytes)
 	c.handshakes += 1
 }
 
@@ -2442,42 +2698,51 @@ client_message_len :: proc(src: []u8) -> int {
 	return 4 + n
 }
 
-client_four_messages :: proc(src: []u8) -> bool {
-	// Wait for complete EE/[CertificateRequest]/Certificate/Verify/Finished.
+// Whether src holds the server's whole Handshake flight: complete
+// EE/[CertificateRequest]/Certificate/Verify/Finished, or EE/Finished when
+// resumed. trailing: bytes follow its Finished, which RFC 9001 section 4.1.3
+// makes a PROTOCOL_VIOLATION.
+client_four_messages :: proc(src: []u8) -> (complete: bool, trailing: bool) {
 	at := 0
 	count := 0
-	last: u8
 
 	for at < len(src) {
 		n := client_message_len(src[at:])
 
 		if n <= 0 {
-			return false
+			return false, false
 		}
 
-		last = src[at]
+		last := src[at]
 		at += n
 		count += 1
 
+		if last == 20 {
+			return count == 2 || count == 4 || count == 5, at < len(src)
+		}
+
 		if count > 5 {
-			return false
+			return false, false
 		}
 	}
 
-	return (count == 2 || count == 4 || count == 5) && last == 20
+	return false, false
 }
 
-client_ee_params :: proc(src: []u8) -> ([]u8, bool) {
+// The quic_transport_parameters of the EncryptedExtensions that src starts
+// with. well_formed: the message parsed, so a false found means the extension
+// is missing.
+client_ee_params :: proc(src: []u8) -> (params: []u8, found: bool, well_formed: bool) {
 	n := client_message_len(src)
 
 	if n < 6 || src[0] != 8 {
-		return nil, false
+		return nil, false, false
 	}
 
 	ext := int(src[4]) << 8 | int(src[5])
 
 	if 6 + ext != n {
-		return nil, false
+		return nil, false, false
 	}
 
 	at := 6
@@ -2488,17 +2753,26 @@ client_ee_params :: proc(src: []u8) -> ([]u8, bool) {
 		at += 4
 
 		if at + size > n {
-			return nil, false
+			return nil, false, false
 		}
 
 		if kind == 57 {
-			return src[at:at + size], true
+			return src[at:at + size], true, true
 		}
 
 		at += size
 	}
 
-	return nil, false
+	return nil, false, at == n
+}
+
+// Ends a handshake that TLS refused and tells the server why: CRYPTO_ERROR,
+// 0x0100 plus the TLS alert (RFC 9001 section 4.8), in a CONNECTION_CLOSE at
+// the highest level the client has keys for.
+client_crypto_error :: proc(c: ^Client, err: Client_Error, reason: string, code: u64) -> bool {
+	client_send_close(c, code, 0x06)
+
+	return client_fail(c, err, reason)
 }
 
 client_check_peer_params :: proc(c: ^Client, src: []u8) -> bool {
@@ -2685,16 +2959,47 @@ client_connect_find :: proc(c: ^Client, id: u64) -> ^Client_Connect {
 
 	return nil
 }
-extended_client_detach :: proc(c: ^Client) {
+// Detaches every tunnel from a lane that ends. failure, unless None, becomes
+// each tunnel's error, which client_connect_poll reports from then on. keep:
+// the peer closed the connection cleanly, and a tunnel it answered keeps what
+// it received for connect_read (its data, then End when the peer's FIN came)
+// instead of being cancelled.
+extended_client_detach :: proc(c: ^Client, failure := Client_Error.None, keep := false) {
 	for &t in c.tunnels {
 		if t != nil {
-			t.stream.cancelled = true
+			kept :=
+				keep &&
+				t.ready &&
+				t.stream.accepted &&
+				!t.stream.cancelled &&
+				!t.stream.failed &&
+				(t.stream.input_n > 0 || t.stream.remote_fin)
+			if !kept {
+				t.stream.cancelled = true
+			}
+			if failure != .None {
+				_ = client_connect_record_failure(t, failure)
+			}
 			t.stream.transport = nil
 			t.owner = nil
 			client_connect_release(t)
 			t = nil
 		}
 	}
+}
+
+// A tunnel its lane's clean close detached with data still to read:
+// client_connect_poll and client_connect_step report nothing until
+// connect_read has taken it.
+client_connect_draining :: proc(t: ^Client_Connect) -> bool {
+	return(
+		t.owner == nil &&
+		t.error == .Peer_Closed &&
+		t.ready &&
+		!t.stream.cancelled &&
+		!t.stream.failed &&
+		t.stream.input_n > 0 \
+	)
 }
 
 // Gives back the tunnel's hold on its lane.
@@ -2719,6 +3024,10 @@ client_connect_abort :: proc(t: ^Client_Connect) {
 	client_connect_detach(t)
 }
 client_connect_step :: proc(t: ^Client_Connect, deadline: time.Time) -> Client_Error {
+	if t != nil && client_connect_draining(t) {
+		return .None
+	}
+
 	if t == nil || t.owner == nil {
 		return .Cancelled
 	}
@@ -2729,9 +3038,7 @@ client_connect_step :: proc(t: ^Client_Connect, deadline: time.Time) -> Client_E
 	}
 
 	c := t.owner
-	c.deadline = time.time_add(time.now(), time.Second)
-	c.request.cancel = nil
-	c.request.cancel_data = nil
+	client_connect_lane_timer(c)
 
 	if !client_pump(c) {
 		return c.err
@@ -2845,7 +3152,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 			s.connect_backpressure = blocked
 
 			if !ok {
-				return true, client_fail(c, .Protocol, "tunnel frame")
+				return true, client_fail_code(c, .Protocol, "tunnel frame", .H3_Frame_Error)
 			}
 
 			// A stream that ends cleanly inside a frame, or inside a frame
@@ -2853,7 +3160,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 			// H3_FRAME_ERROR (RFC 9114 section 7.1).
 			if s.fin && (s.parsed == s.n || !blocked) {
 				if t.stream.frame_remaining != 0 || s.parsed != s.n {
-					return true, client_fail(c, .Protocol, "truncated frame")
+					return true, client_fail_code(c, .Protocol, "truncated frame", .H3_Frame_Error)
 				}
 
 				t.stream.remote_fin = true
@@ -2866,7 +3173,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 
 		if e == .Need_Input {
 			if s.fin {
-				return true, client_fail(c, .Protocol, "truncated frame")
+				return true, client_fail_code(c, .Protocol, "truncated frame", .H3_Frame_Error)
 			}
 
 			return true, true
@@ -2878,7 +3185,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 		// whatever scope the decoder stamps on its limits.
 		if e != nil {
 			if e_scope == .Connection && e != .Limit_Exceeded && e != .Destination_Undersized {
-				return true, client_fail(c, .Protocol, "tunnel frame")
+				return true, client_fail_code(c, .Protocol, "tunnel frame", error_code_or(e, e_scope, .H3_Frame_Error))
 			}
 
 			t.stream.failed = true
@@ -2893,7 +3200,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 
 		if e, e_scope = stream_frame(&trial, .Server, frame.type); e != nil {
 			if e_scope == .Connection {
-				return true, client_fail(c, .Protocol, "tunnel sequence")
+				return true, client_fail_code(c, .Protocol, "tunnel sequence", error_code_or(e, e_scope, .H3_Frame_Unexpected))
 			}
 
 			t.stream.failed = true
@@ -2904,8 +3211,10 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 			return true, true
 		}
 
+		// This client never sends MAX_PUSH_ID, so every push ID is above the
+		// limit (RFC 9114 section 7.2.5).
 		if frame.type == FRAME_PUSH_PROMISE {
-			return true, client_fail(c, .Protocol, "push promise")
+			return true, client_fail_code(c, .Protocol, "push promise", .H3_Id_Error)
 		}
 
 		switch frame.type {
@@ -2951,7 +3260,12 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 
 			if he != nil {
 				if he_scope == .Connection && he != .Limit_Exceeded && he != .Destination_Undersized {
-					return true, client_fail(c, .Protocol, "tunnel compression")
+					return true, client_fail_code(
+						c,
+						.Protocol,
+						"tunnel compression",
+						error_code_or(he, he_scope, .Qpack_Decompression_Failed),
+					)
 				}
 
 				t.stream.failed = true
@@ -2974,19 +3288,9 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 				}
 			}
 
-			// A 2xx answer to CONNECT that states a content length is
-			// malformed (RFC 9114 section 4.4): the tunnel fails.
-			if status >= 200 && status < 300 {
-				for field in t.headers[:count] {
-					if field.name == "content-length" {
-						t.stream.failed = true
-						connect_reset(&t.stream)
-						s.discard = true
-						s.parsed = s.n
-						return true, true
-					}
-				}
-			}
+			// A 2xx answer to CONNECT turns the stream into the tunnel: a
+			// client MUST ignore any Content-Length or Transfer-Encoding it
+			// carries (RFC 9110 section 9.3.6), so neither fails the tunnel.
 
 			if status >= 200 {
 				t.status = status
@@ -3021,7 +3325,7 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 
 	if s.fin {
 		if t.stream.frame_remaining != 0 {
-			return true, client_fail(c, .Protocol, "truncated frame")
+			return true, client_fail_code(c, .Protocol, "truncated frame", .H3_Frame_Error)
 		}
 
 		t.stream.remote_fin = true
@@ -3328,12 +3632,19 @@ Connect_Stream :: struct {
 	closing_deadline:                                             time.Time,
 }
 connect_read :: proc(s: ^Connect_Stream, dst: []u8) -> (int, Connect_IO_Status) {
-	if s == nil || s.cancelled || s.transport == nil {
+	if s == nil || s.cancelled {
 		return 0, .Cancelled
 	}
 
 	if s.failed {
 		return 0, .Failed
+	}
+
+	// A stream that left its connection without a reset (a clean close of
+	// the peer's) still hands over what it received, then its end; with
+	// nothing left it is gone.
+	if s.transport == nil && s.input_n == 0 && !s.remote_fin {
+		return 0, .Cancelled
 	}
 
 	if len(dst) == 0 {
@@ -3441,9 +3752,11 @@ connect_stream_status :: proc(s: ^Connect_Stream) -> (readable, writable: int, r
 
 	readable = s.input_n
 	remote_fin = s.remote_fin
-	cancelled = s.cancelled || s.transport == nil
+	// A stream detached by a clean close reads as cancelled once its
+	// input is taken (connect_read).
+	cancelled = s.cancelled || s.transport == nil && s.input_n == 0
 
-	if cancelled || s.failed || s.local_fin {
+	if cancelled || s.failed || s.local_fin || s.transport == nil {
 		return
 	}
 

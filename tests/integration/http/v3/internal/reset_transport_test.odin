@@ -13,8 +13,10 @@ import "core:time"
 Reset_Server :: struct {
 	listener:                          Listener,
 	stop, forget, forgotten, captured: bool,
-	peer_token:                        [16]u8,
-	calls, releases:                   int,
+	// The worker moves the adopted connection onto a fresh client-issued ID,
+	// then records the token of that ID (in use) and of one still unused.
+	peer_token, unused_token:          [16]u8,
+	calls, releases, live:             int,
 }
 reset_test_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	s := cast(^Reset_Server)user
@@ -43,23 +45,52 @@ reset_test_worker :: proc(s: ^Reset_Server) {
 		}
 
 		listener_step(&s.listener)
+		live := 0
+		for p in s.listener.peers {
+			if p != nil {
+				live += 1
+			}
+		}
+		sync.atomic_store(&s.live, live)
 
 		if !sync.atomic_load(&s.captured) {
 			for p in s.listener.peers {
-				if p != nil && p.adopted {
-					tokens: [4][16]u8
-
-					if quic.peer_reset_tokens(&p.transport, tokens[:]) > 0 {
-						s.peer_token = tokens[0]
-						sync.atomic_store(&s.captured, true)
-						break
-					}
+				if p != nil && p.adopted && reset_test_capture(s, &p.transport) {
+					sync.atomic_store(&s.captured, true)
+					break
 				}
 			}
 		}
 
 		thread.yield()
 	}
+}
+// RFC 9000 section 10.3.1: a reset is recognised only by the token of an ID
+// the endpoint uses. The handshake ID the client chose carries no token, so
+// the server first rotates onto an ID the client issued with NEW_CONNECTION_ID.
+reset_test_capture :: proc(s: ^Reset_Server, transport: ^quic.Connection) -> bool {
+	unused := 0
+	for entry in transport.migration.peer {
+		if entry.used && entry.has_token && !entry.bound {
+			unused += 1
+		}
+	}
+	// One unused ID to rotate onto and one left unused for the negative case.
+	if unused < 2 || quic.rotate_peer_id(transport) != .None {
+		return false
+	}
+	tokens: [4][16]u8
+	if quic.peer_reset_tokens(transport, tokens[:]) != 1 {
+		return false
+	}
+	for entry in transport.migration.peer {
+		if entry.used && entry.has_token && !entry.bound {
+			s.peer_token = tokens[0]
+			s.unused_token = entry.token
+			return true
+		}
+	}
+	return false
 }
 reset_test_init :: proc(s: ^Reset_Server, secrets: ^quic.Reset_Secrets, store: ^tls.Certificate) -> int {
 	key: [32]u8
@@ -174,7 +205,7 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	testing.expect_value(t, server.releases, 2)
 }
 @(test)
-h3_listener_detects_unknown_prefix_reset_and_releases_request_once :: proc(t: ^testing.T) {
+h3_listener_detects_unknown_prefix_reset_of_id_in_use_and_releases_request_once :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
@@ -229,8 +260,15 @@ h3_listener_detects_unknown_prefix_reset_and_releases_request_once :: proc(t: ^t
 	assert(net.bind(socket, {net.IP4_Loopback, 0}) == .None)
 	packet: [21]u8
 	packet[0] = 0x40
-	copy(packet[5:], server.peer_token[:])
+	// The token of an ID the client issued but the server never used is not
+	// checked (RFC 9000 section 10.3.1): the connection survives it.
+	copy(packet[5:], server.unused_token[:])
 	n, se := net.send_udp(socket, packet[:], {net.IP4_Loopback, port})
+	assert(se == nil && n == 21)
+	time.sleep(40 * time.Millisecond)
+	testing.expect_value(t, sync.atomic_load(&server.live), 1)
+	copy(packet[5:], server.peer_token[:])
+	n, se = net.send_udp(socket, packet[:], {net.IP4_Loopback, port})
 	assert(se == nil && n == 21)
 	time.sleep(40 * time.Millisecond)
 	sync.atomic_store(&server.stop, true)

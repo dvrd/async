@@ -4,9 +4,16 @@ import "core:strings"
 import "core:mem"
 import "core:net"
 import "core:strconv"
+import "core:time"
 
 MAX_HEADER_SIZE :: 16384
 MAX_HEADERS :: 128
+// The most a received HTTP/1.1 field section (a request or response head, or
+// a chunked body's trailers) may be configured to take: octets and field
+// lines. Real sites send Set-Cookie and CSP heads above MAX_HEADER_SIZE;
+// Envoy's ceiling is about 60 KiB, Go's server default 1 MiB.
+MAX_RECEIVED_HEADER_SIZE :: 64 * 1024
+MAX_RECEIVED_HEADERS :: 256
 MAX_BODY_SIZE :: 64 << 20
 DEFAULT_MAX_BODY_SIZE :: 8 << 20
 MAX_REDIRECTS :: 5
@@ -139,7 +146,45 @@ response_header_forbidden_h2_h3 :: proc(name: string) -> bool {
 	}
 
 	for forbidden in ([?]string{"connection", "proxy-connection", "keep-alive", "upgrade", "transfer-encoding", "te"}) {
-		if strings.equal_fold(name, forbidden) {
+		if ascii_equal_fold(name, forbidden) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// True for a field name that may not appear in a trailer section, sent or
+// received, on HTTP/1.1, HTTP/2 and HTTP/3 alike: the fields that frame the
+// message (content-length, transfer-encoding, trailer, te, connection,
+// content-encoding, content-type, content-range), route it (host, location,
+// max-forwards, cache-control), authenticate it (authorization,
+// proxy-authorization, www-authenticate, proxy-authenticate) or carry
+// cookies (cookie, set-cookie). RFC 9110 section 6.5.1: a sender MUST NOT
+// generate a trailer field whose definition does not permit it there, and
+// RFC 9110 section 6.5.2 lists these kinds of field. Compared in any case.
+trailer_field_forbidden :: proc(name: string) -> bool {
+	for forbidden in ([?]string {
+			"content-length",
+			"transfer-encoding",
+			"trailer",
+			"te",
+			"connection",
+			"content-encoding",
+			"content-type",
+			"content-range",
+			"host",
+			"location",
+			"max-forwards",
+			"cache-control",
+			"authorization",
+			"proxy-authorization",
+			"www-authenticate",
+			"proxy-authenticate",
+			"cookie",
+			"set-cookie",
+		}) {
+		if ascii_equal_fold(name, forbidden) {
 			return true
 		}
 	}
@@ -155,6 +200,25 @@ header_value_valid :: proc(s: string) -> bool {
 	}
 
 	return true
+}
+
+// value without the SP and HTAB at either end, which are optional whitespace
+// around a field value and not part of it (RFC 9110 section 5.5). The result
+// is a subslice of value: nothing is copied. Every encoder of an outgoing
+// field section sends this form, so a padded value that a handler or a
+// client sets goes out the same over HTTP/1.1, HTTP/2 and HTTP/3, where a
+// padded value would be malformed (RFC 9113 section 8.2.1, RFC 9114 section
+// 4.2). Other bytes are left for header_value_valid to judge.
+header_value_trim :: proc(value: string) -> string {
+	start, end := 0, len(value)
+	for start < end && (value[start] == ' ' || value[start] == '\t') {
+		start += 1
+	}
+	for end > start && (value[end - 1] == ' ' || value[end - 1] == '\t') {
+		end -= 1
+	}
+
+	return value[start:end]
 }
 
 method_text :: proc(method: Method) -> string {
@@ -208,7 +272,7 @@ byte_range :: proc(raw_value: string, size: i64) -> Byte_Range {
 	}
 	value := strings.trim(raw_value, " \t")
 	equal := strings.index_byte(value, '=')
-	if equal < 0 || !strings.equal_fold(value[:equal], "bytes") {
+	if equal < 0 || !ascii_equal_fold(value[:equal], "bytes") {
 		return {}
 	}
 	spec := value[equal + 1:]
@@ -315,7 +379,9 @@ response_head_validate :: proc(
 	if head.content_length < -1 {
 		return .Invalid_Content_Length
 	}
-	if (head.status < 200 || head.status == 204) && head.content_length > 0 {
+	// No content in a 1xx or 204 (RFC 9110 section 8.6), nor in a 205: "a
+	// server MUST NOT generate content in a 205 response" (section 15.3.6).
+	if (head.status < 200 || head.status == 204 || head.status == 205) && head.content_length > 0 {
 		return .Invalid_Content_Length
 	}
 	if max_bytes < 0 || max_bytes > MAX_HEADER_SIZE || max_headers < 0 || max_headers > MAX_HEADERS {
@@ -340,8 +406,8 @@ response_head_validate :: proc(
 				"Trailer",
 				"TE",
 			}) {
-			if strings.equal_fold(header.name, name) {
-				if upgrade && name == "Upgrade" && strings.trim_space(header.value) != "" {
+			if ascii_equal_fold(header.name, name) {
+				if upgrade && name == "Upgrade" && trim_ows(header.value) != "" {
 					continue
 				}
 
@@ -541,9 +607,9 @@ url_parse :: proc(src: string) -> (url: URL, err: Error) {
 
 	url.scheme = src[:separator]
 
-	if strings.equal_fold(url.scheme, "https") || strings.equal_fold(url.scheme, "wss") {
+	if ascii_equal_fold(url.scheme, "https") || ascii_equal_fold(url.scheme, "wss") {
 		url.secure, url.port = true, 443
-	} else if strings.equal_fold(url.scheme, "http") || strings.equal_fold(url.scheme, "ws") {
+	} else if ascii_equal_fold(url.scheme, "http") || ascii_equal_fold(url.scheme, "ws") {
 		url.port = 80
 	} else {
 		return {}, .Invalid_URL
@@ -572,7 +638,7 @@ url_parse :: proc(src: string) -> (url: URL, err: Error) {
 // request: the unified, HTTP/1.1, HTTP/2 and HTTP/3 clients refuse it for a
 // request with .Invalid_URL.
 url_is_websocket :: proc(url: URL) -> bool {
-	return strings.equal_fold(url.scheme, "ws") || strings.equal_fold(url.scheme, "wss")
+	return ascii_equal_fold(url.scheme, "ws") || ascii_equal_fold(url.scheme, "wss")
 }
 
 // Exactly four dec-octets separated by dots (RFC 3986 IPv4address).
@@ -701,7 +767,10 @@ url_hostname_valid :: proc(host: string) -> bool {
 			continue
 		}
 
-		if !(is_alphanumeric(c) || c == '-') || (i == label_start && c == '-') {
+		// Labels take letters, digits, '-' (not first or last), and '_' and
+		// '~', which RFC 3986 reg-name allows and real names use ("_dmarc",
+		// service labels): Go and Envoy accept them in Host too.
+		if !(is_alphanumeric(c) || c == '-' || c == '_' || c == '~') || (i == label_start && c == '-') {
 			return false
 		}
 	}
@@ -732,6 +801,46 @@ url_target_valid :: proc(target: string) -> bool {
 	return true
 }
 
+// request_target_valid reports whether path_and_query, the path and query of
+// a request target as HTTP/1.1's origin-form, HTTP/2's :path and HTTP/3's
+// :path carry it (the scheme and authority already split off), holds only
+// octets every party on a request chain reads the same way. One rule for the
+// three protocols, permissive ASCII:
+//
+// - Printable ASCII 0x21-0x7E passes, '#' excepted: origin-form has no
+//   fragment (RFC 9112 section 3.2, RFC 9113 section 8.3.1), and parties
+//   disagree about whether it ends the path.
+// - '\' passes only after the first '?'. In the path a browser reads it as
+//   '/' and never sends it raw; in the query it is data.
+// - SP, the control octets, DEL and any octet >= 0x80 never pass: they split
+//   requests or have no agreed charset.
+// - '%' is an octet like any other: "%GG" and a lone '%', which browsers send,
+//   pass. The target stays undecoded, so "%00", "%2F" and "%2E" reach the
+//   handler as written.
+//
+// Browsers and common clients send '[' ']' '|' '^' '`' '{' '}' '"' '<' '>'
+// raw, so they pass although RFC 3986 would percent-encode them (RFC 9112
+// section 3.2 asks for 400 with SHOULD, not MUST). The asterisk-form "*" is
+// the caller's to recognise first. A refused target is 400 on HTTP/1.1,
+// PROTOCOL_ERROR on HTTP/2 and H3_MESSAGE_ERROR on HTTP/3.
+request_target_valid :: proc(path_and_query: string) -> bool {
+	query := false
+
+	for i in 0 ..< len(path_and_query) {
+		c := path_and_query[i]
+
+		if c < 0x21 || c > 0x7E || c == '#' || (c == '\\' && !query) {
+			return false
+		}
+
+		if c == '?' {
+			query = true
+		}
+	}
+
+	return true
+}
+
 hex_digit :: proc(c: u8) -> int {
 	switch c {
 	case '0' ..= '9':
@@ -743,4 +852,45 @@ hex_digit :: proc(c: u8) -> int {
 	}
 
 	return -1
+}
+
+// The length of an IMF-fixdate, "Sun, 06 Nov 1994 08:49:37 GMT".
+DATE_LENGTH :: 29
+
+// Writes t as an IMF-fixdate (RFC 9110 section 5.6.7), the form of the Date
+// field an origin server with a clock MUST send in every non-1xx response
+// (section 6.6.1), into dst and returns it. dst holds at least DATE_LENGTH
+// bytes, else the result is empty. A year past 9999 keeps its last four
+// digits.
+date_format :: proc(dst: []u8, t: time.Time) -> string {
+	if len(dst) < DATE_LENGTH {
+		return ""
+	}
+	DAYS :: [7]string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
+	MONTHS :: [12]string{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+	year, month, day := time.date(t)
+	hour, minute, second := time.clock(t)
+	days, months := DAYS, MONTHS
+	two :: proc(dst: []u8, value: int) {
+		dst[0] = u8('0' + value / 10 % 10)
+		dst[1] = u8('0' + value % 10)
+	}
+	copy(dst[0:3], days[int(time.weekday(t))])
+	copy(dst[3:5], ", ")
+	two(dst[5:7], day)
+	dst[7] = ' '
+	copy(dst[8:11], months[int(month) - 1])
+	dst[11] = ' '
+	year = abs(year) % 10000
+	two(dst[12:14], year / 100)
+	two(dst[14:16], year)
+	dst[16] = ' '
+	two(dst[17:19], hour)
+	dst[19] = ':'
+	two(dst[20:22], minute)
+	dst[22] = ':'
+	two(dst[23:25], second)
+	copy(dst[25:29], " GMT")
+
+	return string(dst[:DATE_LENGTH])
 }

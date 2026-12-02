@@ -38,6 +38,8 @@ h2_server_config_defaults :: proc(t: ^testing.T) {
 	testing.expect_value(t, config.body_min_rate, H2_DEFAULT_BODY_MIN_RATE)
 	testing.expect_value(t, config.body_rate_grace, H2_DEFAULT_BODY_RATE_GRACE)
 	testing.expect_value(t, config.response_timeout, H2_DEFAULT_RESPONSE_TIMEOUT)
+	testing.expect_value(t, config.response_idle_timeout, 5 * time.Minute)
+	testing.expect_value(t, config.response_idle_timeout, H2_DEFAULT_RESPONSE_IDLE_TIMEOUT)
 	testing.expect_value(t, config.max_request_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, config.limits, limits)
 }
@@ -54,6 +56,8 @@ h2_server_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 			{body_timeout = -time.Second},
 			{body_rate_grace = -time.Second},
 			{response_timeout = -time.Second},
+			{response_idle_timeout = -time.Second},
+			{max_connection_duration = -time.Second},
 			{max_request_body_bytes = -1},
 			{max_request_body_bytes = http.MAX_BODY_SIZE + 1},
 			{limits = broken},
@@ -160,6 +164,36 @@ h2_response_fields_trailers_and_overflow :: proc(t: ^testing.T) {
 	testing.expect(t, !too_long)
 }
 
+// A final response carries date, an IMF-fixdate of now (RFC 9110 section
+// 6.6.1), unless the handler gave one; a 1xx and trailers never do.
+@(test)
+h2_response_fields_add_date_to_final_responses :: proc(t: ^testing.T) {
+	fields: [6]hpack.Field
+	names: [128]u8
+	result, ok := h2_response_fields(fields[:], names[:], 200, nil, 2, true, "GET", true)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(result), 3)
+	if len(result) == 3 {
+		testing.expect_value(t, result[2].name, "date")
+		testing.expect_value(t, len(result[2].value), http.DATE_LENGTH)
+		testing.expectf(t, result[2].value[http.DATE_LENGTH - 4:] == " GMT", "date %q", result[2].value)
+	}
+	result, ok = h2_response_fields(fields[:], names[:], 200, []http.Header{{"Date", "Sun, 06 Nov 1994 08:49:37 GMT"}}, -1, false, "GET", true)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(result), 2)
+	if len(result) == 2 {
+		testing.expect_value(t, result[1].value, "Sun, 06 Nov 1994 08:49:37 GMT")
+	}
+	result, ok = h2_response_fields(fields[:], names[:], 100, nil, -1, false, "GET", true)
+	testing.expect(t, ok && len(result) == 1)
+	result, ok = h2_response_fields(fields[:], names[:], 0, []http.Header{{"x", "1"}}, -1, false, "GET", true)
+	testing.expect(t, ok && len(result) == 1)
+	// No room left for the date field: the section does not fit.
+	tight: [1]hpack.Field
+	_, fits := h2_response_fields(tight[:], names[:], 200, nil, -1, false, "GET", true)
+	testing.expect(t, !fits)
+}
+
 @(test)
 h2_server_begin_checks_its_arguments :: proc(t: ^testing.T) {
 	r: Runtime
@@ -242,6 +276,133 @@ h2_server_shutdown_keeps_the_first_deadline :: proc(t: ^testing.T) {
 	h2_server_shutdown(s, deadline_after(&r, time.Second))
 	testing.expect(t, h2_server_check_shutdown(s), "the shutdown is seen")
 	testing.expect_value(t, s._drain, first)
+}
+
+// A tunnel's RST_STREAM goes to the tunnel (h2_tunnel_event), not to the
+// server's own Reset_Event branch: the request it belongs to still fails with
+// .Peer_Reset, not .Handle_Closed, once the server closes it.
+@(test)
+h2_server_reports_a_reset_tunnel_as_peer_reset :: proc(t: ^testing.T) {
+	s := new(H2_Server)
+	defer free(s)
+	s._self = s
+	d := &s._driver
+	tunnels: [1]^H2_Tunnel_State
+	d.tunnels = tunnels[:]
+	st := new(H2_Server_Stream)
+	defer free(st)
+	st.handle = {stream_id = 1}
+	requests := [1]^H2_Server_Stream{st}
+	s._requests = requests[:]
+	state := new(H2_Tunnel_State)
+	defer free(state)
+	state.driver, state.handle, state.owner = d, st.handle, st
+	tunnels[0] = state
+	st.tunnel = state
+
+	event := http2.Event_View {
+		payload = http2.Reset_Event{stream = st.handle, code = .Cancel},
+	}
+	testing.expect(t, h2_driver_event_tunnel(d, event.payload) == state, "the tunnel takes its RST_STREAM")
+	h2_tunnel_event(d, state, event)
+	h2_server_outputs(s)
+	testing.expect(t, st.request.closed && st.request.reset, "the request closed with a reset")
+	testing.expect_value(t, h2_server_closed(st), Error(.Peer_Reset))
+}
+
+// A stream's deadline by phase: body_timeout while the body is open and
+// unanswered, response_timeout until the head was sent, response_idle_timeout
+// from each move after it, and the handler's own deadline (h2_response_deadline)
+// in place of the last two, zero meaning none.
+@(test)
+h2_server_stream_deadline_follows_the_response_phases :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	s := new(H2_Server)
+	defer free(s)
+	s._self = s
+	s._driver.runtime = &r
+	s._config.body_timeout = time.Hour
+	s._config.response_timeout = time.Second
+	s._config.response_idle_timeout = time.Minute
+	st := new(H2_Server_Stream)
+	defer free(st)
+
+	near :: proc(r: ^Runtime, deadline: Deadline, after: time.Duration) -> bool {
+		want := deadline_after(r, after)
+		return deadline.epoch == want.epoch && abs(want.at - deadline.at) < i64(time.Second / 2)
+	}
+	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Hour), "the open body: body_timeout")
+	st.input.end = true
+	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Second), "waiting for the head: response_timeout")
+	st.head_sent = true
+	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Minute), "the head sent: response_idle_timeout")
+	st.input.end = false
+	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Minute), "answered with the body open: response_idle_timeout")
+
+	fixed := deadline_after(&r, 3 * time.Hour)
+	st.deadline_set, st.deadline_fixed = true, fixed
+	testing.expect_value(t, h2_server_stream_deadline(s, st), fixed)
+	st.head_sent, st.input.end = false, true
+	testing.expect_value(t, h2_server_stream_deadline(s, st), fixed)
+	st.deadline_fixed = {}
+	testing.expect_value(t, h2_server_stream_deadline(s, st), Deadline{})
+	st.input.end = false
+	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Hour), "the open unanswered body keeps body_timeout")
+}
+
+// A zero deadline drains without one, as h1_server_shutdown's and
+// server_shutdown's: the open requests are not reset after response_timeout.
+@(test)
+h2_server_shutdown_without_a_deadline_waits_for_the_requests :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	s := new(H2_Server)
+	defer free(s)
+	s._self = s
+	s._driver.runtime = &r
+	s._config.response_timeout = time.Nanosecond
+	h2_server_shutdown(s, {})
+	testing.expect(t, h2_server_check_shutdown(s), "the shutdown is seen")
+	testing.expect(t, s._draining, "the server drains")
+	testing.expect_value(t, s._drain, Deadline{})
+	time.sleep(time.Millisecond)
+	testing.expect(t, !h2_server_check_shutdown(s), "nothing is reset after response_timeout")
+	testing.expect_value(t, h2_server_next_deadline(s), Deadline{})
+}
+
+// Two first calls of h2_server_shutdown at once: one call's deadline stands
+// whole, never the instant of one with the epoch of the other.
+@(test)
+h2_server_shutdown_first_deadline_stands_whole :: proc(t: ^testing.T) {
+	Race :: struct {
+		s:     H2_Server,
+		ready: sync.Barrier,
+	}
+	race := new(Race)
+	defer free(race)
+	mixed := 0
+	for _ in 0 ..< 2000 {
+		race.s = {}
+		race.s._self = &race.s
+		sync.barrier_init(&race.ready, 2)
+		other := thread.create_and_start_with_poly_data(race, proc(race: ^Race) {
+			sync.barrier_wait(&race.ready)
+			h2_server_shutdown(&race.s, {at = 2, epoch = 2})
+		})
+		sync.barrier_wait(&race.ready)
+		h2_server_shutdown(&race.s, {at = 1, epoch = 1})
+		thread.join(other)
+		thread.destroy(other)
+		at := sync.atomic_load(&race.s._shutdown_at)
+		epoch := sync.atomic_load(&race.s._shutdown_epoch)
+		if !sync.atomic_load(&race.s._shutdown) || u64(at) != epoch {
+			mixed += 1
+		}
+	}
+	testing.expect_value(t, mixed, 0)
 }
 
 // --- the driver's role options, for the client (plan 022) ---
@@ -958,4 +1119,183 @@ h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
 	})
 	testing.expect_value(t, error, .Capacity)
 	testing.expect(t, flag, "h2_server_failure names the budget's refusal")
+}
+
+// An empty cookie crumb is no cookie-pair (RFC 6265 section 4.2.1): the join
+// skips it instead of leaving "a=1; " with a trailing separator, and a request
+// whose cookie fields are all empty reaches the handler with none, as Envoy
+// does. HTTP/3 shares the join (h3_record_open).
+@(test)
+h2_server_copy_request_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
+	fields := []hpack.Field {
+		{":method", "GET", false},
+		{"cookie", "", true},
+		{"cookie", "a=1", true},
+		{"accept", "*/*", false},
+		{"cookie", "", true},
+		{"cookie", "b=2", true},
+	}
+	count, joined := request_cookies_size(fields)
+	testing.expect_value(t, count, 2)
+	testing.expect_value(t, joined, len("a=1; b=2"))
+	st: H2_Server_Stream
+	st.request.allocator = context.allocator
+	testing.expect(t, h2_server_copy_request(&st, {fields = fields, method = "GET", path = "/"}), "copied")
+	defer {
+		delete(st.storage)
+		delete(st.request.headers)
+	}
+	want := []http.Header{{"cookie", "a=1; b=2"}, {"accept", "*/*"}}
+	testing.expect_value(t, len(st.request.headers), len(want))
+	for header, i in st.request.headers {
+		if i < len(want) {
+			testing.expect_value(t, header, want[i])
+		}
+	}
+
+	// Only empty crumbs: no cookie field at all.
+	empty := []hpack.Field{{":method", "GET", false}, {"cookie", "", true}, {"accept", "*/*", false}, {"cookie", "", true}}
+	none: H2_Server_Stream
+	none.request.allocator = context.allocator
+	testing.expect(t, h2_server_copy_request(&none, {fields = empty, method = "GET", path = "/"}), "copied")
+	defer {
+		delete(none.storage)
+		delete(none.request.headers)
+	}
+	testing.expect_value(t, len(none.request.headers), 1)
+	if len(none.request.headers) == 1 {
+		testing.expect_value(t, none.request.headers[0], http.Header{"accept", "*/*"})
+	}
+}
+
+// A client may split its cookie field into one field per crumb (RFC 9113
+// section 8.2.3): the request's copy joins them with "; ", in field order and
+// at the place of the first, and leaves the other fields as they came.
+@(test)
+h2_server_copy_request_joins_cookie_fields :: proc(t: ^testing.T) {
+	fields := []hpack.Field {
+		{":method", "GET", false},
+		{"accept", "*/*", false},
+		{"cookie", "a=1", true},
+		{"x-trace", "7", false},
+		{"cookie", "b=2", true},
+		{"cookie", "c=3", true},
+	}
+	st: H2_Server_Stream
+	st.request.allocator = context.allocator
+	testing.expect(t, h2_server_copy_request(&st, {fields = fields, method = "GET", path = "/"}), "copied")
+	defer {
+		delete(st.storage)
+		delete(st.request.headers)
+	}
+	want := []http.Header{{"accept", "*/*"}, {"cookie", "a=1; b=2; c=3"}, {"x-trace", "7"}}
+	testing.expect_value(t, len(st.request.headers), len(want))
+	for header, i in st.request.headers {
+		if i < len(want) {
+			testing.expect_value(t, header, want[i])
+		}
+	}
+	testing.expect_value(t, len(st.storage), len("GET/") + len("accept*/*cookiea=1; b=2; c=3x-trace7"))
+
+	// One cookie field stays as it is.
+	single: H2_Server_Stream
+	single.request.allocator = context.allocator
+	testing.expect(t, h2_server_copy_request(&single, {fields = fields[:3]}), "copied")
+	defer {
+		delete(single.storage)
+		delete(single.request.headers)
+	}
+	testing.expect_value(t, len(single.request.headers), 2)
+	if len(single.request.headers) == 2 {
+		testing.expect_value(t, single.request.headers[1], http.Header{"cookie", "a=1"})
+	}
+}
+
+// A request may carry Host instead of :authority (RFC 9113 section 8.3.1);
+// the engine accepts it, and the copy takes the authority from it so that
+// request_authority gives the Host as HTTP/1.1 does. With :authority present
+// (the engine has checked that a Host equals it) :authority stays, and the
+// Host field is kept among the headers either way. The :path is kept as it
+// came, never normalised (RFC 9113 section 8.3.1).
+@(test)
+h2_server_copy_request_takes_the_authority_from_host :: proc(t: ^testing.T) {
+	fields := []hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":path", "//foo/../bar", false},
+		{"host", "example.org:8443", false},
+	}
+	st: H2_Server_Stream
+	st.request.allocator = context.allocator
+	summary := http2.Header_Summary{fields = fields, method = "GET", scheme = "https", path = "//foo/../bar"}
+	testing.expect(t, h2_server_copy_request(&st, summary), "copied")
+	defer {
+		delete(st.storage)
+		delete(st.request.headers)
+	}
+	testing.expect_value(t, st.request.authority, "example.org:8443")
+	testing.expect_value(t, st.request.path, "//foo/../bar")
+	testing.expect_value(t, len(st.request.headers), 1)
+	if len(st.request.headers) == 1 {
+		testing.expect_value(t, st.request.headers[0], http.Header{"host", "example.org:8443"})
+	}
+
+	both: H2_Server_Stream
+	both.request.allocator = context.allocator
+	summary.authority = "example.org:8443"
+	testing.expect(t, h2_server_copy_request(&both, summary), "copied")
+	defer {
+		delete(both.storage)
+		delete(both.request.headers)
+	}
+	testing.expect_value(t, both.request.authority, "example.org:8443")
+
+	none: H2_Server_Stream
+	none.request.allocator = context.allocator
+	testing.expect(t, h2_server_copy_request(&none, {fields = fields[:3], method = "GET", scheme = "https", path = "/"}), "copied")
+	defer {
+		delete(none.storage)
+		delete(none.request.headers)
+	}
+	testing.expect_value(t, none.request.authority, "")
+}
+
+// expect: 100-continue asks for a 100 (Continue), its value compared without
+// case (RFC 9110 section 10.1.1); any other expectation, or none, does not.
+@(test)
+h2_expects_continue_matches_the_one_expectation :: proc(t: ^testing.T) {
+	testing.expect(t, h2_expects_continue({{"accept", "*/*"}, {"expect", "100-continue"}}))
+	testing.expect(t, h2_expects_continue({{"expect", "100-CONTINUE"}}))
+	testing.expect(t, !h2_expects_continue({{"expect", "100-continue, x"}}))
+	testing.expect(t, !h2_expects_continue({{"x-expect", "100-continue"}}))
+	testing.expect(t, !h2_expects_continue(nil))
+}
+
+// A padded field value is malformed over HTTP/2 (RFC 9113 section 8.2.1), and
+// the SP and HTAB at either end are not part of it (RFC 9110 section 5.5): the
+// response, trailer and tunnel fields go out without them, as subslices of the
+// handler's values. Other control bytes are left for the engine to refuse.
+@(test)
+h2_response_fields_trim_padded_values :: proc(t: ^testing.T) {
+	fields: [8]hpack.Field
+	names: [128]u8
+	headers := []http.Header{{"X-A", " a"}, {"X-B", "b\t"}, {"X-C", " \tc d\t "}, {"X-E", " "}}
+	built, ok := h2_response_fields(fields[:], names[:], 200, headers, 3, true)
+	testing.expect(t, ok)
+	testing.expect_value(t, len(built), 6)
+	if len(built) != 6 {
+		return
+	}
+	for want, i in ([]string{"a", "b", "c d", ""}) {
+		testing.expectf(t, built[i + 1].value == want, "%s sent as %q", built[i + 1].name, built[i + 1].value)
+	}
+	at := uintptr(raw_data(built[3].value))
+	testing.expect(t, at == uintptr(raw_data(headers[2].value)) + 2, "the value is a subslice of the handler's")
+	// The section passes the engine's own field check.
+	_, invalid := http2.headers_validate(built, .Response)
+	testing.expect_value(t, invalid, nil)
+
+	// Trailers (status 0) are trimmed the same way.
+	trailers, trailed := h2_response_fields(fields[:], names[:], 0, []http.Header{{"X-Sum", "\tabc "}}, -1, false)
+	testing.expect(t, trailed && len(trailers) == 1 && trailers[0].value == "abc")
 }

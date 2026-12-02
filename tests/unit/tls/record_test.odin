@@ -456,3 +456,175 @@ transcript_public_validation_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, zero_error, .Invalid_Shared_Secret)
 	testing.expect_value(t, zero, Handshake_Secrets{})
 }
+
+// RFC 8446 section 5: change_cipher_spec is ignored only during the
+// handshake. Under the application key every record is application_data on
+// the outside, so a plaintext change_cipher_spec record fails, and the key
+// is poisoned.
+@(test)
+record_open_refuses_change_cipher_spec_after_the_handshake :: proc(t: ^testing.T) {
+	state: Record_Protection
+	record_protection_init(&state, [16]u8{}, [12]u8{})
+	plain: [MAX_CIPHERTEXT_SIZE]u8
+	ccs := []u8{20, 3, 3, 0, 1, 1}
+	_, _, err := engine_record_open(&state, plain[:], ccs)
+	testing.expect_value(t, err, Error(.Unexpected_Outer_Content_Type))
+	testing.expect(t, !state.initialized)
+}
+
+// engine_record_seal with any legacy_record_version in the header, which the
+// AEAD authenticates with the rest of it: a peer that sets the field to
+// something other than 0x0303.
+record_test_seal_version :: proc(
+	state: ^Record_Protection,
+	dst: []u8,
+	version: u16,
+	kind: TLS_Content_Type,
+	body: []u8,
+) -> int {
+	n, e := engine_record_seal(state, dst, kind, body)
+	assert(e == nil)
+	state.seq -= 1
+	inner_size := len(body) + 1
+	dst[1], dst[2] = u8(version >> 8), u8(version)
+	copy(dst[RECORD_HEADER_SIZE:][:inner_size], body)
+	dst[RECORD_HEADER_SIZE + inner_size - 1] = u8(kind)
+	nonce := protection_nonce(state)
+	aead.seal_ctx(&state.ctx, dst[RECORD_HEADER_SIZE:][:inner_size], dst[RECORD_HEADER_SIZE + inner_size:n], nonce[:], dst[:RECORD_HEADER_SIZE], dst[RECORD_HEADER_SIZE:][:inner_size])
+	state.seq += 1
+	return n
+}
+
+// RFC 8446 section 5.1: legacy_record_version MUST be ignored for all
+// purposes. A protected record whose header carries another value opens
+// as one with 0x0303, for the client and the server alike.
+@(test)
+record_open_ignores_the_legacy_record_version :: proc(t: ^testing.T) {
+	sender, receiver: Record_Protection
+	record_protection_init(&sender, [16]u8{7 = 1}, [12]u8{3 = 2})
+	record_protection_init(&receiver, [16]u8{7 = 1}, [12]u8{3 = 2})
+	for version in ([?]u16{0x0304, 0x0301, 0x1234, 0x0000, 0x0303}) {
+		wire: [RECORD_HEADER_SIZE + 64]u8
+		plain: [64]u8
+		n := record_test_seal_version(&sender, wire[:], version, .Application_Data, []u8{1, 2, 3})
+		kind, body, err := engine_record_open(&receiver, plain[:], wire[:n])
+		testing.expect_value(t, err, nil)
+		testing.expect_value(t, kind, TLS_Content_Type.Application_Data)
+		testing.expect_value(t, string(body), "\x01\x02\x03")
+	}
+	testing.expect(t, receiver.initialized && receiver.failure == nil)
+}
+
+// Seals inner, a whole TLSInnerPlaintext (content, type, zero padding), as
+// one application_data record under state, whatever it holds.
+record_test_seal_inner :: proc(state: ^Record_Protection, dst: []u8, inner: []u8) -> int {
+	encrypted_size := len(inner) + GCM_TAG_SIZE
+	header := record_header_encode({content_type = .Application_Data, legacy_version = LEGACY_TLS_1_2, length = u16(encrypted_size)})
+	copy(dst[:RECORD_HEADER_SIZE], header[:])
+	copy(dst[RECORD_HEADER_SIZE:][:len(inner)], inner)
+	nonce := protection_nonce(state)
+	aead.seal_ctx(
+		&state.ctx,
+		dst[RECORD_HEADER_SIZE:][:len(inner)],
+		dst[RECORD_HEADER_SIZE + len(inner):][:GCM_TAG_SIZE],
+		nonce[:],
+		dst[:RECORD_HEADER_SIZE],
+		dst[RECORD_HEADER_SIZE:][:len(inner)],
+	)
+	state.seq += 1
+	return RECORD_HEADER_SIZE + encrypted_size
+}
+
+// RFC 8446 sections 5.2 and 5.4: the type is the last non-zero byte of the
+// TLSInnerPlaintext, which holds at most 2^14 + 1 bytes padding included, a
+// ciphertext over 2^14 + 256 bytes or shorter than a tag and a type is
+// refused, and so is an inner type, alert or handshake record that cannot
+// occur. A refused record poisons the key: the next record fails too.
+@(test)
+record_open_inner_plaintext_padding_and_limits :: proc(t: ^testing.T) {
+	Row :: struct {
+		name:    string,
+		content: int, // Bytes of content, each 'x'.
+		kind:    u8,
+		padding: int,
+		error:   Error,
+	}
+	rows := [?]Row {
+		{"padded data", 4, 23, 100, nil},
+		{"empty data", 0, 23, 0, nil},
+		{"largest content", MAX_PLAINTEXT_SIZE, 23, 0, nil},
+		{"largest content with padding", MAX_PLAINTEXT_SIZE - 1, 23, 1, nil},
+		{"padding past the limit", MAX_PLAINTEXT_SIZE, 23, 1, Record_Error.Inner_Plaintext_Oversized},
+		{"content past the limit", MAX_PLAINTEXT_SIZE + 1, 23, 0, Record_Error.Inner_Plaintext_Oversized},
+		{"all zeros", 0, 0, 10, Record_Error.Missing_Content_Type},
+		{"unknown inner type", 4, 0x99, 0, Record_Error.Unexpected_Inner_Content_Type},
+		{"protected change_cipher_spec", 1, 20, 0, Record_Error.Unexpected_Inner_Content_Type},
+		{"three-byte alert", 3, 21, 0, Record_Error.Invalid_Inner_Alert_Length},
+		{"two-byte alert", 2, 21, 5, nil},
+		{"empty handshake", 0, 22, 3, Record_Error.Empty_Inner_Handshake},
+	}
+	inner := make([]u8, MAX_INNER_PLAINTEXT_SIZE + 16)
+	defer delete(inner)
+	wire := make([]u8, RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE + 64)
+	defer delete(wire)
+	plain := make([]u8, MAX_CIPHERTEXT_SIZE + 64)
+	defer delete(plain)
+	for row in rows {
+		sender, receiver: Record_Protection
+		record_protection_init(&sender, [16]u8{1 = 9}, [12]u8{5 = 4})
+		record_protection_init(&receiver, [16]u8{1 = 9}, [12]u8{5 = 4})
+		size := row.content + 1 + row.padding
+		for i in 0 ..< row.content {inner[i] = 'x'}
+		inner[row.content] = row.kind
+		for i in row.content + 1 ..< size {inner[i] = 0}
+		if row.kind == 0 {
+			size = row.padding
+			for i in 0 ..< size {inner[i] = 0}
+		}
+		n := record_test_seal_inner(&sender, wire, inner[:size])
+		kind, body, err := engine_record_open(&receiver, plain, wire[:n])
+		testing.expectf(t, err == row.error, "%s: %v", row.name, err)
+		if row.error == nil {
+			testing.expectf(t, u8(kind) == row.kind, "%s: %v", row.name, kind)
+			testing.expectf(t, len(body) == row.content, "%s: %d bytes", row.name, len(body))
+			continue
+		}
+		testing.expectf(t, receiver.failure != nil, "%s: the key stays usable", row.name)
+		m := record_test_seal_inner(&sender, wire, []u8{'x', 23})
+		_, _, again := engine_record_open(&receiver, plain, wire[:m])
+		testing.expectf(t, again != nil, "%s: the next record opens", row.name)
+	}
+
+	// Header lengths: over 2^14 + 256, and too short for a tag and a type.
+	for c in ([]struct {
+			length: int,
+			error:  Error,
+		}{{MAX_CIPHERTEXT_SIZE + 1, Record_Error.Ciphertext_Oversized}, {GCM_TAG_SIZE, Record_Error.Ciphertext_Too_Short}}) {
+		receiver: Record_Protection
+		record_protection_init(&receiver, [16]u8{1 = 9}, [12]u8{5 = 4})
+		header := record_header_encode({content_type = .Application_Data, legacy_version = LEGACY_TLS_1_2, length = u16(c.length)})
+		copy(wire[:RECORD_HEADER_SIZE], header[:])
+		_, _, err := engine_record_open(&receiver, plain, wire[:RECORD_HEADER_SIZE + c.length])
+		testing.expectf(t, err == c.error, "%d: %v", c.length, err)
+		testing.expect(t, receiver.failure != nil)
+	}
+}
+
+// The first five bytes of a plaintext HTTP request are told from a record
+// header: a method and its space, or a long method's first five letters.
+// Anything else, and a record itself, is not.
+@(test)
+record_header_looks_like_http_names_request_lines :: proc(t: ^testing.T) {
+	http := []string{"GET /", "HEAD ", "POST ", "PUT /", "PUT h", "OPTIO", "DELET", "PATCH", "TRACE", "CONNE"}
+	for line in http {
+		header: [5]u8
+		copy(header[:], line)
+		testing.expectf(t, record_header_looks_like_http(header), "%q", line)
+	}
+	other := []string{"GETX ", "get /", "HEAD/", "POSTS", "\x16\x03\x01\x00\x10", "\x17\x03\x03\x00\x20", "XXXXX", "PRI *"}
+	for line in other {
+		header: [5]u8
+		copy(header[:], line)
+		testing.expectf(t, !record_header_looks_like_http(header), "%q", line)
+	}
+}

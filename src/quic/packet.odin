@@ -566,6 +566,13 @@ Packet_Keys :: struct {
 	one_rtt:        bool,
  zero_rtt:bool,
 	initialized:    bool,
+	// The next 1-RTT generation, derived when the current one is installed
+	// and kept until it is installed in turn (RFC 9001 section 6.3), so a
+	// packet with the other key phase costs one AEAD open and no HKDF.
+	next_secret:    [32]u8,
+	next_key:       [32]u8,
+	next_iv:        [12]u8,
+	has_next:       bool,
 }
 
 packet_keys_clear :: proc(keys: ^Packet_Keys) {
@@ -598,6 +605,9 @@ packet_keys_set_aes :: proc(dst: ^Packet_Keys, key, iv, hp, secret: []u8, one_rt
 	dst.has_secret = true
 	dst.one_rtt = one_rtt
 	dst.initialized = true
+	if one_rtt {
+		return packet_keys_prepare_next(dst)
+	}
 	return .None
 }
 
@@ -627,7 +637,7 @@ packet_keys_chacha :: proc(dst: ^Packet_Keys, secret: []u8) -> Protection_Error 
 	dst.has_secret = true
 	dst.one_rtt = true
 	dst.initialized = true
-	return .None
+	return packet_keys_prepare_next(dst)
 }
 
 // RFC 9001 §5.4 and §6. secret_n+1 = HKDF-Expand-Label(secret_n, "quic ku", "", 32).
@@ -638,20 +648,44 @@ packet_keys_advance :: proc(keys: ^Packet_Keys) -> Protection_Error {
 	if keys == nil || !keys.initialized || !keys.has_secret || !keys.one_rtt || keys.update_pending {
 		return .Key_Update_Disabled
 	}
-	next_secret, next_key: [32]u8
-	next_iv: [12]u8
-	defer crypto.zero_explicit(&next_secret, size_of(next_secret))
-	defer crypto.zero_explicit(&next_key, size_of(next_key))
-	defer crypto.zero_explicit(&next_iv, size_of(next_iv))
-	if e := packet_keys_next(keys, &next_secret, &next_key, &next_iv); e != .None {
+	if e := packet_keys_prepare_next(keys); e != .None {
 		return e
 	}
-	keys.secret = next_secret
-	keys.key = next_key
-	keys.iv = next_iv
+	packet_keys_install_next(keys)
+	return .None
+}
+
+// Derives the next 1-RTT generation into keys' next fields, unless they
+// already hold it.
+@(private)
+packet_keys_prepare_next :: proc(keys: ^Packet_Keys) -> Protection_Error {
+	if keys.has_next {
+		return .None
+	}
+	if e := packet_keys_next(keys, &keys.next_secret, &keys.next_key, &keys.next_iv); e != .None {
+		crypto.zero_explicit(&keys.next_secret, size_of(keys.next_secret))
+		crypto.zero_explicit(&keys.next_key, size_of(keys.next_key))
+		crypto.zero_explicit(&keys.next_iv, size_of(keys.next_iv))
+		return e
+	}
+	keys.has_next = true
+	return .None
+}
+
+// Makes the prepared next generation current, flips the key phase and
+// prepares the generation after it.
+@(private)
+packet_keys_install_next :: proc(keys: ^Packet_Keys) {
+	keys.secret = keys.next_secret
+	keys.key = keys.next_key
+	keys.iv = keys.next_iv
 	keys.phase ~= 1
 	keys.update_pending = true
-	return .None
+	keys.has_next = false
+	crypto.zero_explicit(&keys.next_secret, size_of(keys.next_secret))
+	crypto.zero_explicit(&keys.next_key, size_of(keys.next_key))
+	crypto.zero_explicit(&keys.next_iv, size_of(keys.next_iv))
+	_ = packet_keys_prepare_next(keys)
 }
 
 // Clears the one-update gate. This is not an ACK.
@@ -869,7 +903,19 @@ payload_aead :: proc(
 			header_phase = 1
 		}
 		if header_phase != keys.phase {
-			if !keys.one_rtt || !keys.has_secret || keys.update_pending {
+			if !keys.one_rtt || !keys.has_secret {
+				crypto.zero_explicit(raw_data(out), len(out))
+				return 0, .Key_Update_Disabled
+			}
+			if keys.update_pending {
+				// A second update before the first is confirmed is refused,
+				// after an AEAD open with a random key, so the refusal takes
+				// as long as a trial of the next keys and tells nothing about
+				// the key phase bit (RFC 9001 section 6.3).
+				decoy: [32]u8
+				defer crypto.zero_explicit(&decoy, size_of(decoy))
+				crypto.rand_bytes(decoy[:])
+				_ = aead_open(keys.aead, decoy[:int(keys.key_len)], out, nonce[:], header, ciphertext, tag, implementation)
 				crypto.zero_explicit(raw_data(out), len(out))
 				return 0, .Key_Update_Disabled
 			}
@@ -886,9 +932,10 @@ payload_aead :: proc(
 	return need, .None
 }
 
-// Trial-opens the immediate next 1-RTT generation. Installs it only after AEAD
-// success. A failure wipes the trial secret, key, and IV and leaves the current
-// generation, including its header protection key, unchanged.
+// Trial-opens the immediate next 1-RTT generation, prepared ahead. Installs it
+// only after AEAD success. A failure keeps the prepared generation (RFC 9001
+// section 6.3: once generated, the next keys are retained) and leaves the
+// current one, including its header protection key, unchanged.
 @(private)
 payload_open_next :: proc(
 	dst, header, ciphertext, tag: []u8,
@@ -899,31 +946,22 @@ payload_open_next :: proc(
 	int,
 	Protection_Error,
 ) {
-	next_secret, next_key: [32]u8
-	next_iv: [12]u8
-	defer crypto.zero_explicit(&next_secret, size_of(next_secret))
-	defer crypto.zero_explicit(&next_key, size_of(next_key))
-	defer crypto.zero_explicit(&next_iv, size_of(next_iv))
-	if e := packet_keys_next(keys, &next_secret, &next_key, &next_iv); e != .None {
+	if e := packet_keys_prepare_next(keys); e != .None {
 		return 0, e
 	}
-	nonce, ne := nonce_from_iv(next_iv, full_packet_number)
+	nonce, ne := nonce_from_iv(keys.next_iv, full_packet_number)
 	if ne != .None {
 		return 0, ne
 	}
 	defer crypto.zero_explicit(&nonce, size_of(nonce))
-	if e := aead_open(keys.aead, next_key[:int(keys.key_len)], dst, nonce[:], header, ciphertext, tag, implementation); e != .None {
+	if e := aead_open(keys.aead, keys.next_key[:int(keys.key_len)], dst, nonce[:], header, ciphertext, tag, implementation); e != .None {
 		return 0, e
 	}
 	if reserved_rejected(header, .One_RTT) {
 		crypto.zero_explicit(raw_data(dst), len(dst))
 		return 0, .Invalid_Header
 	}
-	keys.secret = next_secret
-	keys.key = next_key
-	keys.iv = next_iv
-	keys.phase ~= 1
-	keys.update_pending = true
+	packet_keys_install_next(keys)
 	return len(dst), .None
 }
 

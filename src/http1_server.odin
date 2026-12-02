@@ -46,6 +46,13 @@ H1_DEFAULT_TIMEOUT :: 5 * time.Second
 // octets a second once a transfer was measured for its stall window, the
 // HTTP/2 server's H2_DEFAULT_BODY_MIN_RATE.
 H1_DEFAULT_MIN_TRANSFER_RATE :: 500
+// The most of a request body the handler left unread that the connection
+// reads and discards after the response to keep the connection
+// (H1_Server_Config.max_drain_bytes): Go's maxPostHandlerReadBytes.
+H1_DEFAULT_MAX_DRAIN_BYTES :: 256 * mem.Kilobyte
+// H1_Server_Config.max_drain_bytes: never drain; a request body left unread
+// closes the connection after the response.
+H1_DRAIN_OFF :: -1
 
 // The longest timeout a configuration may name.
 @(private)
@@ -66,21 +73,54 @@ H1_Server_Config :: struct {
 	// no child: the connection charges scope, and a request the connection's
 	// scope.
 	connection_limits, request_limits: Budget_Limits,
-	// A request head, leading empty lines included; above it a 431. Zero is
-	// H1_DEFAULT_HEAD_BYTES; at most http.MAX_HEADER_SIZE.
+	// A request head, leading empty lines included; above it a 431, or a 414
+	// when the request line itself does not end within it (501 when that line
+	// has no SP yet: a method longer than any the server implements, RFC 9112
+	// section 3). Zero is
+	// H1_DEFAULT_HEAD_BYTES; at most HTTP_MAX_RECEIVED_HEADER_SIZE (64 KiB),
+	// for sites whose cookies outgrow the default. A chunked body's trailer
+	// section is held to the same bound (431 above it).
 	max_head_bytes:                     int,
-	// Header fields of one request, at most HTTP_MAX_HEADERS; above it a 431.
-	// Zero is HTTP_MAX_HEADERS.
+	// Header fields of one request, at most HTTP_MAX_RECEIVED_HEADERS (256);
+	// above it a 431, and h1_server_failure reports .Capacity with
+	// .Header_Limit. Zero is HTTP_MAX_HEADERS (128). Trailer fields are held
+	// to the same bound.
 	max_headers:                        int,
+	// The value of one request field, in octets, as Cowboy's
+	// max_header_value_length: a longer one is answered 431. Zero leaves only
+	// max_head_bytes to bound it; negative is .Invalid_Config.
+	max_header_value_bytes:             int,
 	// A request body, declared or chunked, at most HTTP_MAX_BODY_SIZE; above it
-	// a 413. Zero is HTTP_DEFAULT_MAX_BODY_SIZE.
+	// a 413. Zero is HTTP_DEFAULT_MAX_BODY_SIZE. A chunked body is also
+	// bounded in chunks, as a deliberate limit on parsing work rather than
+	// size: v1.CHUNK_COUNT_LIMIT (4096) chunks, plus one for every
+	// v1.CHUNK_FAIR_SIZE (256) octets of data, so a body cut into one-octet
+	// chunks to spend the server's time is refused (400) while ordinary
+	// chunking never reaches the bound.
 	max_request_body_bytes:             i64,
+	// A request body the handler did not read to its end: once the response
+	// was written, the connection reads and discards up to this many octets of
+	// it to serve the next request, as Go's server does. A Content-Length body
+	// with more left than this, a chunked body that does not end within it, a
+	// client still waiting for a 100 Continue it was never sent, or a read
+	// that stalls (body_timeout, min_transfer_rate) or fails closes the
+	// connection after the response instead; the response says
+	// Connection: close only when that was known before it was written. Zero
+	// is H1_DEFAULT_MAX_DRAIN_BYTES; H1_DRAIN_OFF never drains; any other
+	// negative value, or one over HTTP_MAX_BODY_SIZE, is .Invalid_Config.
+	max_drain_bytes:                    i64,
 	// Requests on one connection. Zero is H1_DEFAULT_MAX_REQUESTS; 1 disables
 	// keep-alive.
 	max_requests:                       int,
 	// Between requests, until the first byte of the next head. Zero inherits
 	// head_timeout.
 	idle_timeout:                       time.Duration,
+	// How long the connection serves requests from h1_server_begin, as
+	// Envoy's max_connection_duration: past it the response in progress, or
+	// the next one, carries Connection: close and the connection closes once
+	// it was written; an idle connection closes at once. A request under way
+	// is never cut for it. Zero is off; negative is .Invalid_Config.
+	max_connection_duration:            time.Duration,
 	// The whole of one head from its first byte; a head still incomplete then is
 	// answered with a 408. Zero is H1_DEFAULT_TIMEOUT.
 	head_timeout:                       time.Duration,
@@ -116,8 +156,9 @@ H1_Server_Config :: struct {
 // written).
 H1_Request :: struct {
 	// scheme is "https" on TLS, "http" otherwise. authority is the
-	// absolute-form authority, or Host. path is the request-target as received:
-	// origin-form path and query, or an absolute-form target unchanged.
+	// absolute-form authority, or Host. path is the request-target's path and
+	// query in origin-form, as received; an absolute-form target gives its
+	// path and query alone ("/" when it has no path), as HTTP/2 and HTTP/3 do.
 	method, scheme, authority, path: string,
 	headers:                         []http.Header,
 	// -1 for a chunked body, 0 for none.
@@ -126,7 +167,8 @@ H1_Request :: struct {
 	version:                         string,
 	// Expect: 100-continue; never for HTTP/1.0.
 	expects_continue:                bool,
-	// The Upgrade field's value when Connection lists "upgrade", "" otherwise.
+	// The Upgrade field's value when Connection lists "upgrade", "" otherwise;
+	// never for HTTP/1.0, whose Upgrade field is ignored (RFC 9110 section 7.8).
 	upgrade:                         string,
 	// The request's operation scope; valid until the request ends.
 	allocator:                       mem.Allocator,
@@ -203,6 +245,11 @@ H1_Server :: struct {
 	// A 100 Continue the Stream refused, and its wait (write_timeout).
 	_continue_blocked: bool,
 	_continue_wait: H1_Transfer,
+	// The client waits for a 100 Continue before its body: no body octet came
+	// with the head or since.
+	_awaiting:      bool,
+	// Octets of an unread body read and discarded after the response.
+	_drained:       i64,
 	_read:          H1_Transfer,
 	// h1_request_body_min_rate and h1_response_min_rate for this request: zero
 	// takes min_transfer_rate, a negative rate turns the rule off.
@@ -222,14 +269,23 @@ H1_Server :: struct {
 	_view:          []u8,
 	_view_at:       int,
 	_write:         H1_Transfer,
+	// h1_response_deadline for this request; zero when none.
+	_deadline:      Deadline,
+	// Bytes of a next request arrived while the handler held this one: they
+	// stay buffered and the peer is no longer watched for leaving.
+	_watch_off:     bool,
 	// Connection.
 	_requests:      int,
 	_idle:          Deadline,
 	_head:          Deadline,
+	// When max_connection_duration ends the connection; zero when off.
+	_aged_at:       Deadline,
 	_upgraded:      bool,
 	_taken:         bool,
 	_prefetched:    []u8,
-	// h1_server_shutdown, from any thread: the flag, then its deadline.
+	// h1_server_shutdown, from any thread: the call that claims _stopping
+	// stores the deadline, then raises the flag.
+	_stopping:      bool,
 	_shutdown:      bool,
 	_stop_at:       i64,
 	_stop_epoch:    u64,
@@ -378,7 +434,8 @@ h1_server_begin :: proc(
 		candidate._staging, error = make([]u8, resolved.max_head_bytes, allocator)
 	}
 	if error == nil {
-		candidate._out, error = make([]u8, http.MAX_HEADER_SIZE, allocator)
+		// Room for the rest of a 100 Continue ahead of the largest head.
+		candidate._out, error = make([]u8, http.MAX_HEADER_SIZE + len(v1.RESPONSE_CONTINUE), allocator)
 	}
 	if error != nil {
 		failure, refusal := allocation_failure_budget(allocator, error, rejected)
@@ -390,6 +447,9 @@ h1_server_begin :: proc(
 	c._self = c
 	c._phase = .Head
 	c._idle = deadline_after(c._runtime, resolved.idle_timeout)
+	if resolved.max_connection_duration > 0 {
+		c._aged_at = deadline_after(c._runtime, resolved.max_connection_duration)
+	}
 
 	return {}
 }
@@ -529,6 +589,11 @@ h1_request_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 				if failure == .Body_Oversized {
 					return 0, h1_body_fail(c, .Capacity, .Content_Too_Large, failure)
 				}
+				if c._chunk.trailers_oversized {
+					// Trailers past the head's bounds, as an oversized head:
+					// 431 (RFC 6585 section 5), as Envoy answers.
+					return 0, h1_body_fail(c, .Capacity, .Request_Header_Fields_Too_Large, failure)
+				}
 				return 0, h1_body_fail(c, protocol_failed(), .Bad_Request, failure)
 			}
 			if done {
@@ -549,12 +614,15 @@ h1_request_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 // Commits x, whose head the handler set with exchange_respond, as the
 // response, and writes it as the handler produces it: Content-Length when
 // known, chunked otherwise, close-delimited for HTTP/1.0; no body for HEAD,
-// 204 and 304. The connection drains x and calls exchange_complete on it; x
-// stays where it is, and the caller's, until the handler is called next or
-// h1_server_resume returns .Done. A request body the handler did not read to
-// its end closes the connection after the response. A second response, or a
-// response whose head was not committed (exchange_respond), is .Wrong_Phase;
-// a head the encoder refuses .Invalid_Config.
+// 204 and 304. An HTTP/1.0 request that asked for keep-alive keeps the
+// connection, answered with Connection: keep-alive, when the response's end
+// is known: a length, HEAD, 204 or 304. The connection drains x and calls
+// exchange_complete on it; x stays where it is, and the caller's, until the
+// handler is called next or h1_server_resume returns .Done. A request body
+// the handler did not read to its end is drained after the response when it
+// fits max_drain_bytes, and closes the connection otherwise. A second
+// response, or a response whose head was not committed (exchange_respond), is
+// .Wrong_Phase; a head the encoder refuses .Invalid_Config.
 h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 	if !h1_server_valid(c) {
 		return .Not_Initialized
@@ -575,29 +643,36 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 	request := &c._request
 	is_head := request.method == "HEAD"
 	legacy := request.version == v1.HTTP_VERSION_1_0
-	close := !h1_server_reusable(c) || legacy || !c._body_done
+	// HTTP/1.0 has no chunked framing: a body of unknown length ends with
+	// the close. One that kept the connection (Connection: keep-alive) keeps
+	// it only when the response's end is known: a length, or no body.
+	unframed := legacy && head.content_length < 0 && http.response_body_allowed(head.status, request.method)
+	close := !h1_server_reusable(c) || unframed || !c._body_done && !h1_drain_allowed(c)
 	method := http.Method.HEAD if is_head else .GET
 	profile := v1.Response_Profile.Close if close else .Keep_Alive
 	n: int
 	failure: http.Error
 
-	if legacy && head.content_length < 0 {
+	interim := h1_continue_rest(c)
+	date_buffer: [http.DATE_LENGTH]u8
+	date := http.date_format(date_buffer[:], time.now())
+	if unframed {
 		// No chunked framing for HTTP/1.0: the close ends the body.
-		n, failure = v1.response_head_encode_profile(c._out, head, .Close, method)
+		n, failure = v1.response_head_encode_profile(c._out[len(interim):], head, .Close, method, date = date)
 	} else {
-		n, failure = v1.response_stream_head_encode(c._out, head, profile, method)
+		n, failure = v1.response_stream_head_encode(c._out[len(interim):], head, profile, method, date = date)
 	}
 	if failure != nil {
 		// The handler's head: its answer, not the connection's end.
 		return General_Error.Invalid_Config
 	}
+	n += h1_continue_settle(c, interim)
 	c._body_allowed = http.response_body_allowed(head.status, request.method)
 	c._chunked = c._body_allowed && head.content_length < 0 && !legacy
 	c._close_after = close
 	c._out_at, c._out_used = 0, n
 	c._exchange = x
 	c._responded = true
-	c._continue = false
 	h1_transfer_begin(&c._write, c._config.write_timeout)
 
 	return {}
@@ -646,6 +721,34 @@ h1_response_min_rate :: proc(c: ^H1_Server, rate: int) -> Error {
 	return {}
 }
 
+// Sets the deadline by which this request's response must be done, as Go's
+// http.ResponseController.SetWriteDeadline and h2_response_deadline: at
+// deadline a request the handler has not answered yet gets 503 Service
+// Unavailable and the connection closes; one whose response began is cut off
+// (the Stream aborted). Either way the handler runs once more with
+// request.closed and request.reset, and h1_server_failure says
+// .Deadline_Exceeded. Zero: no deadline, for server-sent events or a long
+// poll. A later call replaces it. .Wrong_Phase outside a request,
+// .Handle_Closed once the connection ended, .Invalid_Config for a deadline of
+// another runtime.
+h1_response_deadline :: proc(c: ^H1_Server, deadline: Deadline) -> Error {
+	if !h1_server_valid(c) {
+		return .Not_Initialized
+	}
+	if error := task_check(c._task); error != nil {
+		return error
+	}
+	if c._phase != .Request {
+		return .Handle_Closed if c._phase == .Closed else .Wrong_Phase
+	}
+	if deadline != {} && !deadline_valid(c._runtime, deadline) {
+		return General_Error.Invalid_Config
+	}
+	c._deadline = deadline
+
+	return {}
+}
+
 // Answers the request with 101 Switching Protocols and headers, which name the
 // protocol in Upgrade (the Upgrade response profile). The request must have
 // asked to upgrade and its body must have been read to its end. Once the 101
@@ -664,13 +767,14 @@ h1_respond_upgrade :: proc(c: ^H1_Server, headers: []http.Header) -> Error {
 	if c._request.upgrade == "" || !c._body_done {
 		return .Wrong_Phase
 	}
-	n, failure := v1.response_head_encode_profile(c._out, {status = 101, headers = headers, content_length = -1}, .Upgrade)
+	interim := h1_continue_rest(c)
+	n, failure := v1.response_head_encode_profile(c._out[len(interim):], {status = 101, headers = headers, content_length = -1}, .Upgrade)
 	if failure != nil {
 		return General_Error.Invalid_Config
 	}
+	n += h1_continue_settle(c, interim)
 	c._out_at, c._out_used = 0, n
 	c._responded = true
-	c._continue = false
 	c._phase = .Upgrade
 	h1_transfer_begin(&c._write, c._config.write_timeout)
 
@@ -708,7 +812,7 @@ h1_server_shutdown :: proc(c: ^H1_Server, deadline: Deadline) {
 	if c._self != c {
 		return
 	}
-	if !sync.atomic_load(&c._shutdown) {
+	if _, claimed := sync.atomic_compare_exchange_strong(&c._stopping, false, true); claimed {
 		sync.atomic_store(&c._stop_at, deadline.at)
 		sync.atomic_store(&c._stop_epoch, deadline.epoch)
 		sync.atomic_store(&c._shutdown, true)
@@ -867,14 +971,21 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 	if result.min_transfer_rate == 0 {
 		result.min_transfer_rate = H1_DEFAULT_MIN_TRANSFER_RATE
 	}
+	if result.max_drain_bytes == 0 {
+		result.max_drain_bytes = H1_DEFAULT_MAX_DRAIN_BYTES
+	}
 	valid :=
 		result.max_head_bytes > 0 &&
-		result.max_head_bytes <= http.MAX_HEADER_SIZE &&
+		result.max_head_bytes <= http.MAX_RECEIVED_HEADER_SIZE &&
 		result.max_headers > 0 &&
-		result.max_headers <= http.MAX_HEADERS &&
+		result.max_headers <= http.MAX_RECEIVED_HEADERS &&
+		result.max_header_value_bytes >= 0 &&
 		result.max_request_body_bytes > 0 &&
 		result.max_request_body_bytes <= http.MAX_BODY_SIZE &&
-		result.max_requests > 0
+		result.max_requests > 0 &&
+		result.max_connection_duration >= 0 &&
+		(result.max_drain_bytes == H1_DRAIN_OFF ||
+				result.max_drain_bytes > 0 && result.max_drain_bytes <= http.MAX_BODY_SIZE)
 
 	for timeout in ([4]time.Duration{result.idle_timeout, result.head_timeout, result.body_timeout, result.write_timeout}) {
 		valid = valid && timeout > 0 && timeout <= H1_MAX_TIMEOUT
@@ -892,19 +1003,51 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		h1_request_begin(c, length)
 		return .Yield, true
 	}
-	if c._used == 0 && sync.atomic_load(&c._shutdown) {
+	// A request line is answered as soon as its CRLF arrives when it alone
+	// cannot be served (RFC 9112 section 2.2): a scanner that sends one line
+	// and stays silent does not hold the connection until head_timeout.
+	started := raw[v1.request_leading_empty(raw):]
+	if end := strings.index(started, v1.CRLF); end >= 0 {
+		probe: v1.Request_Head
+		if status := v1.request_line_decode(started[:end], &probe); status != .None {
+			h1_answer(c, status, protocol_failed(), http.HTTP_Error.Invalid_Header)
+			return .Yield, true
+		}
+	}
+	// Empty lines before a request line are ignored (RFC 9112 section 2.2), so
+	// they leave the connection waiting idle: head_timeout starts with the
+	// first octet of a request line, not with a stray CRLF.
+	idle := h1_head_not_started(raw)
+	if idle && (sync.atomic_load(&c._shutdown) || h1_server_aged(c)) {
 		return h1_server_close(c), false
 	}
 	if c._used == len(c._input) {
-		h1_answer(c, .Request_Header_Fields_Too_Large, .Capacity, .Header_Oversized)
+		// A request line that does not end within the limit is a target longer
+		// than the server parses (RFC 9112 section 3): 414, or 501 for a
+		// method that long. Fields that overflow it are 431.
+		line := raw[v1.request_leading_empty(raw):]
+		status := http.HTTP_Status.Request_Header_Fields_Too_Large
+		if len(line) > 0 && !strings.contains(line, v1.CRLF) {
+			status = .URI_Too_Long
+			// No SP yet: the method itself is longer than any the server
+			// implements, which RFC 9112 section 3 answers with 501.
+			if !strings.contains(line, " ") {
+				status = .Not_Implemented
+			}
+		}
+		h1_answer(c, status, .Capacity, .Header_Oversized)
 		return .Yield, true
 	}
-	deadline := c._idle if c._used == 0 else c._head
+	deadline := c._idle if idle else c._head
+	if idle {
+		// An idle connection also closes when max_connection_duration ends.
+		deadline = h2_earlier(deadline, c._aged_at)
+	}
 	n, error := stream_read(c._stream, c._input[c._used:], deadline)
 
 	switch error {
 	case nil:
-		if n > 0 && c._used == 0 {
+		if n > 0 && idle && !h1_head_not_started(string(c._input[:c._used + n])) {
 			c._head = deadline_after(c._runtime, c._config.head_timeout)
 		}
 		c._used += n
@@ -913,14 +1056,14 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	case .Pending:
 		return h1_server_wait(c, true, false, deadline), false
 	case .Deadline_Exceeded:
-		if c._used == 0 {
+		if idle {
 			// An idle connection that times out has no request to answer.
 			return h1_server_close(c), false
 		}
 		h1_answer(c, .Request_Timeout, .Deadline_Exceeded, .Deadline_Failed)
 		return .Yield, true
 	case .EOF:
-		if c._used > 0 {
+		if !idle {
 			// A head cut off by the peer's close is invalid peer data.
 			h1_server_record(c, protocol_failed(), .Header_Incomplete)
 		}
@@ -928,6 +1071,16 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	}
 
 	return h1_server_fail(c, error), false
+}
+
+// Whether raw holds no octet of a request line yet: nothing, or only empty
+// lines (and the CR of one more), which a server ignores before a request
+// line (RFC 9112 section 2.2).
+@(private)
+h1_head_not_started :: proc(raw: string) -> bool {
+	rest := raw[v1.request_leading_empty(raw):]
+
+	return rest == "" || rest == "\r"
 }
 
 // Decodes the head that ends at length and starts the request, or an error
@@ -960,10 +1113,22 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	c._headers = headers
 	c._request.allocator = allocator
 	head, status := v1.request_head_decode_framed(raw, headers, true)
+	if status == .None && c._config.max_header_value_bytes > 0 {
+		for field in head.headers {
+			if len(field.value) > c._config.max_header_value_bytes {
+				status = .Request_Header_Fields_Too_Large
+				break
+			}
+		}
+	}
 	if status != .None {
-		// Too many headers is a bound reached; anything else the peer's head.
-		error := Error(.Capacity) if status == .Request_Header_Fields_Too_Large else protocol_failed()
-		h1_answer(c, status, error, .Invalid_Header)
+		// Too many field lines is a bound reached (the head's size was bounded
+		// before it was read); anything else the peer's head.
+		if status == .Request_Header_Fields_Too_Large {
+			h1_answer(c, status, .Capacity, http.HTTP_Error.Header_Limit)
+		} else {
+			h1_answer(c, status, protocol_failed(), http.HTTP_Error.Invalid_Header)
+		}
 		return
 	}
 	limit := c._config.max_request_body_bytes
@@ -972,16 +1137,26 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 		return
 	}
 
+	path, path_error := h1_request_target(raw, allocator)
+	if path_error != nil {
+		failure, refusal := allocation_failure_budget(allocator, path_error, rejected)
+		budget.scope_tree_close_operation(&c._tree)
+		if c._budget_failure == .None {
+			c._budget_failure = refusal
+		}
+		h1_answer(c, .Service_Unavailable, failure, path_error)
+		return
+	}
 	c._request = {
 		method           = head.method,
-		path             = h1_request_target(raw),
+		path             = path,
 		authority        = head.authority,
 		scheme           = "https" if c._stream.kind != .TCP else "http",
 		version          = head.version,
 		headers          = head.headers,
 		content_length   = i64(head.content_length),
 		expects_continue = head.expect_continue,
-		upgrade          = h1_request_upgrade(head.headers),
+		upgrade          = h1_request_upgrade(head.version, head.headers),
 		allocator        = allocator,
 	}
 	c._at = length
@@ -991,7 +1166,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	case head.chunked:
 		c._framing = .Chunked
 		c._request.content_length = -1
-		if v1.chunk_decoder_init(&c._chunk, u64(limit)) != nil {
+		if v1.chunk_decoder_init(&c._chunk, u64(limit), c._config.max_head_bytes, c._config.max_headers) != nil {
 			h1_answer(c, .Internal_Server_Error, internal_fault(), .Invalid_Config)
 			return
 		}
@@ -1005,10 +1180,12 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	c._keep_alive =
 		!h1_request_wants_close(&c._request) &&
 		c._requests + 1 < c._config.max_requests &&
-		!sync.atomic_load(&c._shutdown)
+		!sync.atomic_load(&c._shutdown) &&
+		!h1_server_aged(c)
 	// The body limit has passed, so a peer waiting on 100-continue is told to
 	// send at the first read. Body bytes that already arrived make it moot.
-	c._continue = head.expect_continue && !c._config.no_continue && !c._body_done && c._used == length
+	c._awaiting = head.expect_continue && !c._body_done && c._used == length
+	c._continue = c._awaiting && !c._config.no_continue
 	c._continue_sent = 0
 	h1_transfer_begin(&c._read, c._config.body_timeout)
 	h1_transfer_begin(&c._continue_wait, c._config.write_timeout)
@@ -1020,6 +1197,22 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 // handler, write again, and finish the request once both are done.
 @(private)
 h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
+	if c._deadline != {} && !c._response_done && deadline_expired(c._runtime, c._deadline) {
+		return h1_response_expired(c)
+	}
+	if h1_peer_watched(c) {
+		if gone, error := h1_peer_left(c); gone {
+			// The client left while the handler held its request: the request
+			// ends now, as h1_server_cancel ends it.
+			if error == .EOF {
+				h1_server_record(c, .EOF, .Unexpected_EOF)
+			} else {
+				h1_server_record(c, error, .Deadline_Failed if is_timeout(error) else .IO_Failed)
+			}
+			h1_server_abort(c)
+			return .Done, false
+		}
+	}
 	progress, error := h1_response_pump(c)
 	if error != nil && error != .Pending {
 		return h1_server_fail(c, error), false
@@ -1059,6 +1252,9 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			return .Yield, true
 		}
 		if c._response_done {
+			if !c._body_done && !c._close_after {
+				return h1_drain_step(c)
+			}
 			return h1_request_end(c)
 		}
 		if c._out_at == c._out_used && c._view_at == len(c._view) && c._exchange.state == .Producing {
@@ -1082,8 +1278,71 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	} else if c._want_read {
 		deadline = h1_transfer_wait(c, &c._read, h1_transfer_rate(c, c._read_rate))
 	}
+	if c._deadline != {} && (deadline == {} || c._deadline.at < deadline.at) {
+		deadline = c._deadline
+	}
 
-	return h1_server_wait(c, c._want_read, write, deadline), false
+	return h1_server_wait(c, c._want_read || h1_peer_watched(c), write, deadline), false
+}
+
+// Whether the connection watches the peer while the handler holds a request:
+// its body was read, nothing past it is buffered, and the head buffer has
+// room for what may come. A client that closes or resets then ends the
+// request at once, as Go's background read and Cowboy do, so a long poll
+// whose client left does not hold the connection until the handler's own
+// event. Bytes of a pipelined request end the watch and stay buffered.
+@(private)
+h1_peer_watched :: proc(c: ^H1_Server) -> bool {
+	return(
+		c._phase == .Request &&
+		!c._handler_done &&
+		c._body_done &&
+		!c._want_read &&
+		!c._watch_off &&
+		c._at == c._used &&
+		c._staged_at == c._staged_used &&
+		c._used < len(c._input)
+	)
+}
+
+// One read for the watch: true when the peer closed (.EOF) or the Stream
+// failed. Bytes that arrived are kept after the request for the next one.
+@(private)
+h1_peer_left :: proc(c: ^H1_Server) -> (bool, Error) {
+	n, error := stream_read(c._stream, c._input[c._used:], {})
+	if n > 0 {
+		c._used += n
+		c._watch_off = true
+		intrinsics.atomic_add_explicit(&c._stats.bytes_received, u64(n), .Relaxed)
+	}
+
+	switch error {
+	case nil, .Pending:
+		return false, nil
+	}
+
+	return true, error
+}
+
+// h1_response_deadline passed with the response not done: 503 and close when
+// the handler has not answered, else the Stream is aborted. The handler runs
+// once more with request.closed and request.reset.
+@(private)
+h1_response_expired :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
+	if c._responded {
+		h1_server_record(c, .Deadline_Exceeded, .Deadline_Failed)
+		h1_server_abort(c)
+		return .Done, false
+	}
+	holding := !c._handler_done
+	h1_answer(c, .Service_Unavailable, .Deadline_Exceeded, .Deadline_Failed)
+	if holding {
+		c._handler_done = true
+		c._request.closed, c._request.reset = true, true
+		_ = c._handler(c, &c._request, c._user)
+	}
+
+	return .Yield, true
 }
 
 // Writes an error answer or a 101, then finishes the connection.
@@ -1213,6 +1472,64 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 	}
 }
 
+// Whether a request body the handler has not read to its end may be drained
+// after the response to keep the connection (H1_Server_Config.max_drain_bytes):
+// draining is on, the body has not failed, the client is not waiting for a
+// 100 Continue it was never sent (it may never send the body), and a declared
+// remainder fits the bound. A chunked body's end is checked as it is read.
+@(private)
+h1_drain_allowed :: proc(c: ^H1_Server) -> bool {
+	limit := c._config.max_drain_bytes
+	if limit <= 0 || c._body_error != nil {
+		return false
+	}
+	if c._awaiting && c._continue_sent == 0 {
+		return false
+	}
+
+	return c._framing != .Length || c._remaining <= u64(limit)
+}
+
+// One step of draining the body the handler left unread, after its response
+// was written: reads and discards it so the connection can serve the next
+// request. The read is held to body_timeout and the minimum rate as the
+// handler's reads are. A chunked body that has not ended within
+// max_drain_bytes, a read that stalls or fails, or a shutdown closes the
+// connection instead. The response was served, so a drain that fails is not
+// the connection's failure (h1_server_failure).
+@(private)
+h1_drain_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
+	if sync.atomic_load(&c._shutdown) || h1_server_aged(c) {
+		// The connection closes after this request anyway.
+		return h1_request_end(c)
+	}
+	scratch: [4 * mem.Kilobyte]u8
+	error, failure := c._error, c._failure
+	n, read := h1_request_read(c, scratch[:])
+
+	switch read {
+	case nil:
+		c._drained += i64(n)
+		if c._drained > c._config.max_drain_bytes {
+			c._close_after = true
+			return h1_request_end(c)
+		}
+		if c._body_done {
+			return h1_request_end(c)
+		}
+		return .Yield, true
+	case .EOF:
+		return h1_request_end(c)
+	case .Pending:
+		deadline := h1_transfer_wait(c, &c._read, h1_transfer_rate(c, c._read_rate))
+		return h1_server_wait(c, true, false, deadline), false
+	}
+	c._error, c._failure = error, failure
+	c._close_after = true
+
+	return h1_request_end(c)
+}
+
 // Ends the request: releases its storage and either closes the connection or
 // carries the bytes already read past it to the front of the head buffer.
 @(private)
@@ -1223,7 +1540,8 @@ h1_request_end :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		!c._keep_alive ||
 		!c._body_done ||
 		c._requests >= c._config.max_requests ||
-		sync.atomic_load(&c._shutdown)
+		sync.atomic_load(&c._shutdown) ||
+		h1_server_aged(c)
 	h1_request_release(c)
 	// No request is held any more: a close now must not call the handler again
 	// with request.closed (its request returned .Done).
@@ -1241,7 +1559,7 @@ h1_request_end :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	}
 	c._at, c._staged_at, c._staged_used = 0, 0, 0
 	c._idle = deadline_after(c._runtime, c._config.idle_timeout)
-	if c._used > 0 {
+	if !h1_head_not_started(string(c._input[:c._used])) {
 		c._head = deadline_after(c._runtime, c._config.head_timeout)
 	}
 
@@ -1272,6 +1590,7 @@ h1_request_release :: proc(c: ^H1_Server) {
 	c._read = {}
 	c._read_rate, c._write_rate = 0, 0
 	c._continue_wait, c._continue_blocked = {}, false
+	c._awaiting, c._drained = false, 0
 	c._handler_done = false
 	c._want_read = false
 	c._keep_alive = false
@@ -1284,6 +1603,7 @@ h1_request_release :: proc(c: ^H1_Server) {
 	c._terminal = false
 	c._view, c._view_at = nil, 0
 	c._write = {}
+	c._deadline, c._watch_off = {}, false
 	c._out_at, c._out_used = 0, 0
 }
 
@@ -1297,14 +1617,43 @@ h1_answer :: proc(c: ^H1_Server, status: http.HTTP_Status, error: Error, failure
 		c._out_at, c._out_used = 0, 0
 		return
 	}
-	n, error := v1.response_head_encode_profile(c._out, {status = int(status), content_length = 0}, .Close)
+	interim := h1_continue_rest(c)
+	date_buffer: [http.DATE_LENGTH]u8
+	date := http.date_format(date_buffer[:], time.now())
+	n, error := v1.response_head_encode_profile(c._out[len(interim):], {status = int(status), content_length = 0}, .Close, date = date)
 	if error != nil {
 		n = 0
 	}
+	n += h1_continue_settle(c, interim)
 	c._out_at, c._out_used = 0, n
 	c._responded = true
 	c._phase = .Answer
 	h1_transfer_begin(&c._write, c._config.write_timeout)
+}
+
+// The part of a 100 Continue the Stream has not taken, when it took some: a
+// final response committed now must finish that line first.
+@(private)
+h1_continue_rest :: proc(c: ^H1_Server) -> string {
+	interim := v1.RESPONSE_CONTINUE
+	if !c._continue || c._continue_sent <= 0 || c._continue_sent >= len(interim) {
+		return ""
+	}
+
+	return interim[c._continue_sent:]
+}
+
+// Ends the 100 Continue as a final response is committed: puts rest (from
+// h1_continue_rest) at the front of c._out, ahead of the head encoded after
+// it, and drops the interim's wait, which the response's own write wait
+// replaces. Returns len(rest).
+@(private)
+h1_continue_settle :: proc(c: ^H1_Server, rest: string) -> int {
+	n := copy(c._out, rest)
+	c._continue = false
+	c._continue_blocked = false
+
+	return n
 }
 
 // Writes 100 Continue. .Pending until it is all out.
@@ -1347,6 +1696,7 @@ h1_continue_write :: proc(c: ^H1_Server) -> Error {
 h1_body_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 	n, error := stream_read(c._stream, buffer, {})
 	if n > 0 {
+		c._awaiting = false
 		intrinsics.atomic_add_explicit(&c._stats.bytes_received, u64(n), .Relaxed)
 		h1_transfer_progress(&c._read, n, h1_transfer_rate(c, c._read_rate))
 	}
@@ -1464,7 +1814,13 @@ h1_written :: proc(c: ^H1_Server, n: int) {
 // Whether this request may be followed by another on the connection.
 @(private)
 h1_server_reusable :: proc(c: ^H1_Server) -> bool {
-	return c._keep_alive && !c._close_after && !sync.atomic_load(&c._shutdown)
+	return c._keep_alive && !c._close_after && !sync.atomic_load(&c._shutdown) && !h1_server_aged(c)
+}
+
+// Whether max_connection_duration has ended the connection's life.
+@(private)
+h1_server_aged :: proc(c: ^H1_Server) -> bool {
+	return c._aged_at != {} && deadline_expired(c._runtime, c._aged_at)
 }
 
 @(private)
@@ -1563,9 +1919,15 @@ h1_transfer_wait :: proc(c: ^H1_Server, t: ^H1_Transfer, rate: i64) -> Deadline 
 	return t.deadline
 }
 
-// The request-target of the head's request line, as received.
+// The path and query of the head's request line in origin-form, as HTTP/2's
+// and HTTP/3's :path carry them. An absolute-form target (RFC 9112 section
+// 3.2.2) loses its scheme and authority, which request.authority holds: a
+// handler that guards a path prefix sees "/admin" on every protocol, not
+// "http://host/admin" over HTTP/1.1 only. An absolute-form with no path gets
+// "/" (RFC 9110 section 4.2.3), allocated from allocator only when a query
+// follows the authority directly.
 @(private)
-h1_request_target :: proc(raw: string) -> string {
+h1_request_target :: proc(raw: string, allocator := context.allocator) -> (string, mem.Allocator_Error) {
 	line := raw[v1.request_leading_empty(raw):]
 	if end := strings.index(line, v1.CRLF); end >= 0 {
 		line = line[:end]
@@ -1573,61 +1935,83 @@ h1_request_target :: proc(raw: string) -> string {
 	first := strings.index_byte(line, ' ')
 	last := strings.last_index_byte(line, ' ')
 	if first < 0 || last <= first {
-		return ""
+		return "", nil
+	}
+	target := line[first + 1:last]
+	if target == "*" || strings.has_prefix(target, "/") {
+		return target, nil
+	}
+	scheme := strings.index(target, "://")
+	if scheme < 0 {
+		return target, nil
+	}
+	rest := target[scheme + 3:]
+	end := strings.index_any(rest, "/?")
+	switch {
+	case end < 0:
+		return "/", nil
+	case rest[end] == '/':
+		return rest[end:], nil
 	}
 
-	return line[first + 1:last]
+	return strings.concatenate({"/", rest[end:]}, allocator)
 }
 
-// The Upgrade field's value when a Connection field lists "upgrade".
+// The Upgrade field's value when a Connection field lists "upgrade". An
+// HTTP/1.0 request's Upgrade field is ignored: a server MUST ignore it (RFC
+// 9110 section 7.8), since an HTTP/1.0 proxy may have forwarded it without
+// understanding Connection.
 @(private)
-h1_request_upgrade :: proc(headers: []http.Header) -> string {
+h1_request_upgrade :: proc(version: string, headers: []http.Header) -> string {
+	if version == v1.HTTP_VERSION_1_0 {
+		return ""
+	}
 	listed := false
 	value := ""
 
 	for header in headers {
-		if strings.equal_fold(header.name, "Upgrade") {
-			value = strings.trim_space(header.value)
+		if http.ascii_equal_fold(header.name, "Upgrade") {
+			value = http.trim_ows(header.value)
 		}
-		if !strings.equal_fold(header.name, "Connection") {
+		if !http.ascii_equal_fold(header.name, "Connection") {
 			continue
 		}
 		remaining := header.value
 		for token in strings.split_iterator(&remaining, ",") {
-			listed = listed || strings.equal_fold(strings.trim_space(token), "upgrade")
+			listed = listed || http.ascii_equal_fold(http.trim_ows(token), "upgrade")
 		}
 	}
 
 	return value if listed else ""
 }
 
-// HTTP/1.0 closes after each exchange (its keep-alive extension is not
-// offered); so does a Connection field naming close, or one that is not a
-// clean token list.
+// A Connection field naming close, or one with a member that is not a token,
+// closes after the exchange; empty members are ignored (RFC 9110 section
+// 5.6.1). HTTP/1.0 closes too unless a Connection field
+// names keep-alive, its persistence extension (RFC 9112 section 9.3 and
+// Appendix C.2.2); h1_respond still closes one whose response has no length.
 @(private)
 h1_request_wants_close :: proc(request: ^H1_Request) -> bool {
-	if request.version == v1.HTTP_VERSION_1_0 {
-		return true
-	}
+	keep_alive := false
 
 	for header in request.headers {
-		if !strings.equal_fold(header.name, "Connection") {
+		if !http.ascii_equal_fold(header.name, "Connection") {
 			continue
 		}
-		remaining := strings.trim_space(header.value)
-		if remaining == "" || strings.has_suffix(remaining, ",") {
-			return true
-		}
-
+		remaining := header.value
 		for token in strings.split_iterator(&remaining, ",") {
-			value := strings.trim_space(token)
-			if !http.header_name_valid(value) || strings.equal_fold(value, "close") {
+			value := http.trim_ows(token)
+			if value == "" {
+				continue
+			}
+			if !http.header_name_valid(value) || http.ascii_equal_fold(value, "close") {
 				return true
 			}
+			keep_alive = keep_alive || http.ascii_equal_fold(value, "keep-alive")
 		}
 	}
 
-	return false
+	return request.version == v1.HTTP_VERSION_1_0 && !keep_alive
 }
 
 

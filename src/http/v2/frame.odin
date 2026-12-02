@@ -619,6 +619,10 @@ frame_unpad :: proc(frame: Frame_View) -> ([]u8, Maybe(u8), Error, Error_Scope) 
 
 	return frame.payload[1:len(frame.payload) - int(padding)], padding, {}, .Local
 }
+// The deprecated RFC 7540 priority fields. A dependency on the stream
+// itself is read like any other: RFC 9113 keeps the fields only for
+// interoperability (sections 5.3.2, 6.3) and dropped RFC 7540's rule that
+// made it a stream error, so a self-dependency is no fault.
 @(private)
 frame_priority_read :: proc(src: []u8) -> Priority_Payload {
 	value := frame_u32(src, 0)
@@ -700,6 +704,10 @@ Continuation_State :: struct {
 	_kind:                                                            Header_Kind,
 	_validated, _message_committed, _headers_enqueued, _end_enqueued: bool,
 	_failure:                                                         Maybe(Error_Code),
+	// The decoder dropped the section for its size, within its copy
+	// budget (continuation_fragment): _failure is Enhance_Your_Calm, unless
+	// a server's request head turns it into an oversized Headers_Event.
+	_oversized:                                                       bool,
 }
 @(private)
 Continuation_Result :: struct {
@@ -814,6 +822,7 @@ continuation_fragment :: proc(
 
 			if _, failed := block._failure.?; !failed && block._input.disposition == .Process {
 				block._failure = Error_Code.Enhance_Your_Calm
+				block._oversized = true
 			}
 		}
 	case .Failed:
@@ -844,6 +853,16 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			result.work_used += 1
 			block._validated = true
 
+			if block._oversized {
+				if step := continuation_oversized_request(s); step.error != nil {
+					result.error, result.scope = step.error, step.scope
+					return result
+				}
+				if block._message_committed {
+					continue
+				}
+			}
+
 			if _, failed := block._failure.?; failed {
 				continue
 			}
@@ -870,6 +889,11 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				summary, response, error := promise_receive_validate(s, fields)
 
 				if error != nil {
+					if receive_unproductive_spend(s) {
+						result.error, result.scope = flow_peer_error(.Enhance_Your_Calm, 0)
+						return result
+					}
+
 					block._failure = Error_Code.Protocol_Error
 					continue
 				}
@@ -916,7 +940,15 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			if error != nil {
 				// A malformed message fails its stream (RFC 9113 section
 				// 8.1.1); any other error is this side's.
+				// The block opens nothing, so it spends the unproductive
+				// budget like a reset would: a peer cannot sidestep the
+				// rapid-reset defence by sending malformed requests instead.
 				if violation_scope(error, .Stream) == .Stream {
+					if receive_unproductive_spend(s) {
+						result.error, result.scope = flow_peer_error(.Enhance_Your_Calm, 0)
+						return result
+					}
+
 					block._failure = Error_Code.Protocol_Error
 					continue
 				}
@@ -1055,6 +1087,7 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 					kind = block._kind,
 					summary = block._summary,
 					end_stream = block._input.end_stream,
+					oversized = block._oversized,
 				},
 				&block._owner,
 			)
@@ -1098,6 +1131,70 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 	return result
 }
+// A server's request head that the decoder dropped for its size, within its
+// copy budget (the compression context is intact), becomes a Headers_Event
+// with oversized set and no fields instead of a reset: the stream opens as
+// any request's does, so the server can answer 431 (RFC 9113 section
+// 10.5.1, RFC 6585 section 5). Its body, if any, has no declared length.
+// Trailers, responses and promises keep the reset with ENHANCE_YOUR_CALM;
+// so does a stream the peer may not open (the failure stays). The
+// unproductive budget was already spent (continuation_fragment).
+@(private)
+continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
+	block := &s._inbound._block
+	if s._config.role != .Server || block._input.kind != .Headers || block._input.disposition != .Process {
+		return {}
+	}
+	runtime := block._input.runtime
+	if runtime == nil || runtime._handle != block._input.stream {
+		return {}
+	}
+	message := runtime._receive_message
+	if message.kind != .Request || message.phase != .Initial {
+		return {}
+	}
+	info, valid := stream_map_get(&s._streams, block._input.stream)
+	if !valid || info.state == .Closed {
+		return {}
+	}
+	if _, transition, _ := stream_transition(
+		info.state,
+		.Receive_Headers,
+		block._input.end_stream,
+		info.close_reason,
+		info.grace,
+	); transition != nil {
+		return {}
+	}
+	outgoing := runtime._send_message
+	if !outgoing.initialized {
+		// The method went with the dropped fields: the response is framed
+		// as a GET's, and 431 carries no content anyway.
+		initialized, error := message_init(.Response, "GET", .Send)
+		if error != nil {
+			step: Receive_Step
+			step.error, step.scope = control_internal_error()
+			return step
+		}
+		outgoing = initialized
+	}
+	_, transition, _ := stream_map_step(&s._streams, block._input.stream, .Receive_Headers, block._input.end_stream)
+	assert(transition == nil)
+	message.phase = .Ended if block._input.end_stream else .Content
+	runtime._receive_message = message
+	runtime._send_message = outgoing
+	// The section is ready and empty (the decoder kept no field of it).
+	fields, _ := headers_owner_fields(&block._owner)
+	block._summary = {fields = fields}
+	block._kind = .Request
+	block._message_committed = true
+	block._failure = nil
+	id := block._input.stream.stream_id
+	s._inbound._last_processed_remote = max(s._inbound._last_processed_remote, id)
+
+	return {}
+}
+
 @(private)
 continuation_finish :: proc(s: ^Connection_State) {
 	block := &s._inbound._block
@@ -1143,3 +1240,4 @@ continuation_hpack_error :: proc(error: hpack.Error) -> (Error, Error_Scope) {
 
 	return flow_peer_error(.Compression_Error, 0)
 }
+

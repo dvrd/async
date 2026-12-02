@@ -242,6 +242,18 @@ Limits :: struct {
 	// connection budget. The effective value is at least the stream window and
 	// at most the connection budget (see stream_receive_window_max_effective).
 	stream_receive_window_max_bytes:                         int,
+	// The smallest DATA frame sent while the peer's flow-control window is
+	// what limits it (CVE-2019-9511, data dribble): a stream whose open
+	// window, the smaller of its own and the connection's, is below
+	// min(data_frame_min_bytes, the stream's queued body) waits for more
+	// credit instead of sending what the window allows. The last of a
+	// queued body, or a chunk's tail when the window has room, goes out
+	// whatever its size. A peer that keeps the window below it gets no DATA
+	// until it grants more (a server's response_idle_timeout then resets
+	// the stream). Zero means DATA_FRAME_MIN (1 KiB); 1 sends whatever the
+	// window allows. At most INITIAL_MAX_FRAME_SIZE (see
+	// data_frame_min_effective).
+	data_frame_min_bytes:                                    int,
 }
 DEFAULT_LIMITS :: Limits {
 	frame_payload_bytes = 16384,
@@ -302,6 +314,10 @@ limits_validate :: proc(limits: Limits) -> Error {
 	}
 
 	if limits.stream_receive_window_max_bytes < 0 || limits.stream_receive_window_max_bytes > int(MAX_WINDOW_SIZE) {
+		return HTTP2_Error.Invalid_Config
+	}
+
+	if limits.data_frame_min_bytes < 0 || limits.data_frame_min_bytes > int(INITIAL_MAX_FRAME_SIZE) {
 		return HTTP2_Error.Invalid_Config
 	}
 
@@ -368,6 +384,20 @@ stream_receive_window_max_effective :: proc(limits: Limits) -> i64 {
 	}
 	return max(min(window, connection), stream_receive_window_effective(limits))
 }
+// The smallest DATA frame the window may cut when Limits.data_frame_min_bytes
+// is zero: a frame's nine-octet header is then under one percent of what it
+// carries, where a dribbled frame spends nine octets and a frame's work on
+// each payload octet.
+DATA_FRAME_MIN :: 1024
+
+// The smallest DATA frame a window may cut (Limits.data_frame_min_bytes):
+// data_frame_min_bytes, or DATA_FRAME_MIN when it is zero.
+data_frame_min_effective :: proc(limits: Limits) -> int {
+	if limits.data_frame_min_bytes == 0 {
+		return DATA_FRAME_MIN
+	}
+	return limits.data_frame_min_bytes
+}
 limits_resolve :: proc(input: Maybe(Limits)) -> (Limits, Error) {
 	limits := DEFAULT_LIMITS
 
@@ -433,6 +463,10 @@ Headers_Event :: struct {
 	kind:           Header_Kind,
 	summary:        Header_Summary,
 	end_stream:     bool,
+	// Server only: a request head larger than the header list limits,
+	// decoded and dropped. summary is empty; the stream is open, and the
+	// server answers 431 (RFC 9113 section 10.5.1).
+	oversized:      bool,
 }
 // DATA of a stream arrived: octets more of its body (padding excluded) wait
 // in the stream's receive buffer, read with connection_read. Consecutive DATA
@@ -448,6 +482,9 @@ Stream_End_Event :: struct {
 	stream:         Stream_Handle,
 	wire_stream_id: u32,
 }
+// A stream the application was shown (Headers_Event, Promise_Event or its
+// own connection_open) was reset, by either side. A stream refused
+// before the application saw it gets its RST_STREAM and no event.
 Reset_Event :: struct {
 	stream:         Stream_Handle,
 	wire_stream_id: u32,
@@ -467,7 +504,13 @@ Ping_Ack_Event :: struct {
 Goaway_Event :: struct {
 	last_stream_id: u32,
 	code:           Error_Code,
+	// The first GOAWAY_DEBUG_BYTES octets of the frame's debug data, for
+	// logs only (RFC 9113 section 6.8: it carries no semantic value). Valid
+	// until the next GOAWAY is received or the connection is destroyed.
+	debug:          []u8,
 }
+// Octets of a received GOAWAY's debug data that Goaway_Event keeps.
+GOAWAY_DEBUG_BYTES :: 256
 // The connection ended. error is why; code is the error code of the GOAWAY
 // this side queued for it (No_Error when the cause is local and not the
 // peer's fault, or when connection_abort ended it and nothing was sent).
