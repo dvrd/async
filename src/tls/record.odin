@@ -629,7 +629,7 @@ async_receive_record :: proc(conn: ^Async_Conn, deadline: time.Time) -> (Record_
 		header, err := record_header_decode(header_bytes)
 		if err != nil || int(header.length) > MAX_CIPHERTEXT_SIZE {
 			if err == nil do err = .Record_Oversized
-			async_terminal(conn, transport.Connection_Error.Protocol_Failed, err)
+			async_protocol_fail(conn, err)
 			return {}, false
 		}
 		conn.rx_expected += int(header.length)

@@ -783,6 +783,28 @@ async_terminal :: proc(conn: ^Async_Conn, error: trans.Network_Error, details: E
 // key and sequence number and keeps delivering plaintext until the peer
 // closes, a read fails or the caller closes. The phase stays Established, and
 // the application drive completes the pending write with this error.
+// A protocol failure of the connection: the peer is told why with a fatal
+// alert before the close (RFC 8446 section 6.2), as Go's client does, then
+// the connection fails as async_terminal says. During the handshake that is
+// handshake_alert_stage's alert; after it, the alert is sealed under the
+// current send key. Nothing is sent behind a record already on its way or
+// after a torn write, whose sequence number is lost.
+@(private)
+async_protocol_fail :: proc(conn: ^Async_Conn, details: Error) {
+	p := &conn.protocol
+	if p.phase != .Established {
+		async_handshake_alert_send(conn, details)
+	} else if conn.failure == nil && conn.write_failure == nil && !conn.tx.pending && !conn.tx_done {
+		description := error_to_alert(socket_recv_error(p, details))
+		content := [2]u8{u8(alert_to_level(description)), u8(description)}
+		size, seal_error := engine_record_seal(&p.application.send, conn.tx_wire[:], .Alert, content[:])
+		if seal_error == nil {
+			async_send_start(conn, .Alert, size, time.time_add(time.now(), time.Second))
+		}
+	}
+	async_terminal(conn, trans.Connection_Error.Protocol_Failed, details)
+}
+
 @(private)
 async_write_terminal :: proc(conn: ^Async_Conn, error: trans.Network_Error, details: Error) {
 	if conn.failure == nil && conn.write_failure == nil {
@@ -1551,11 +1573,8 @@ async_application_drive :: proc(conn: ^Async_Conn) {
 			header, ready := async_receive_record(conn, conn.read_deadline)
 			if ready {
 				if header.content_type != .Application_Data {
-					async_terminal(
-						conn,
-						trans.Connection_Error.Protocol_Failed,
-						.Unexpected_Content_Type,
-					); return
+					async_protocol_fail(conn, .Unexpected_Content_Type)
+					return
 				}
 				content_type, content, err := engine_record_open(
 					&state.receive,
@@ -1563,15 +1582,11 @@ async_application_drive :: proc(conn: ^Async_Conn) {
 					conn.rx_wire[:conn.rx_expected],
 				)
 				if err != nil {
-					async_terminal(
-						conn,
-						trans.Connection_Error.Protocol_Failed,
-						err,
-					)
+					async_protocol_fail(conn, err)
 					return
 				}
 				if state.post_used > 0 && content_type != .Handshake {
-					async_terminal(conn, trans.Connection_Error.Protocol_Failed, .Interleaved_Record)
+					async_protocol_fail(conn, .Interleaved_Record)
 					return
 				}
 				#partial switch content_type {
@@ -1587,15 +1602,12 @@ async_application_drive :: proc(conn: ^Async_Conn) {
 				case .Handshake:
 					if post_error := application_post_handshake(p, content);
 					   post_error != nil {
-						async_terminal(conn, trans.Connection_Error.Protocol_Failed, post_error)
+						async_protocol_fail(conn, post_error)
 						return
 					}
 				case:
-					async_terminal(
-						conn,
-						trans.Connection_Error.Protocol_Failed,
-						.Unexpected_Content_Type,
-					); return
+					async_protocol_fail(conn, .Unexpected_Content_Type)
+					return
 				}
 				async_record_consumed(conn)
 				if content_type == .Application_Data && len(content) > 0 {
@@ -1603,7 +1615,7 @@ async_application_drive :: proc(conn: ^Async_Conn) {
 				} else if !state.peer_closed {
 					conn.useless_records += 1
 					if conn.useless_records > MAX_NON_APPLICATION_RECORDS {
-						async_terminal(conn, trans.Connection_Error.Protocol_Failed, io.Error.No_Progress)
+						async_protocol_fail(conn, io.Error.No_Progress)
 						return
 					}
 				}

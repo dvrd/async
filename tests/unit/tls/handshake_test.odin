@@ -1409,3 +1409,64 @@ client_handshake_change_cipher_spec_and_plaintext_record_matrix :: proc(t: ^test
 		}
 	}
 }
+
+Alert_Test_Transport :: struct {
+	input:   []u8,
+	at:      int,
+	written: [dynamic]u8,
+	writes:  int,
+}
+
+alert_test_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
+	s := cast(^Alert_Test_Transport)data
+	if s.at == len(s.input) {
+		return 0, net.Connection_Error.Peer_Closed
+	}
+	n := copy(dst, s.input[s.at:])
+	s.at += n
+	return n, nil
+}
+
+alert_test_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
+	s := cast(^Alert_Test_Transport)data
+	s.writes += 1
+	append(&s.written, ..src)
+	return len(src), nil
+}
+
+// RFC 8446 section 6.2: the client SHOULD tell the server why it gave up.
+// The Compatible offer of every dial does, as the Upstream one does: a
+// ServerHello that selects a suite the client never offered is answered
+// with a plaintext fatal alert after the ClientHello.
+@(test)
+handshake_compatible_offer_sends_its_fatal_alert :: proc(t: ^testing.T) {
+	storage: [128]u8
+	hello := sh_test_server_hello(storage[:], 0x1302)
+	wire: [dynamic]u8
+	defer delete(wire)
+	header := record_header_encode({content_type = .Handshake, legacy_version = LEGACY_TLS_1_2, length = u16(len(hello))})
+	append(&wire, ..header[:])
+	append(&wire, ..hello)
+	state := Alert_Test_Transport{input = wire[:]}
+	defer delete(state.written)
+	conn := new(Conn)
+	defer free(conn)
+	conn.phase = .Handshake_Pending
+	conn.tls13_only = true
+	conn.config = {server_name = "fixture.invalid"}
+	conn.transport = {
+		data               = &state,
+		read               = alert_test_read,
+		write              = alert_test_write,
+		close              = early_alert_close,
+		set_read_deadline  = early_alert_deadline,
+		set_write_deadline = early_alert_deadline,
+	}
+	failure := engine_handshake_until(conn, time.Time{})
+	testing.expect(t, failure != nil)
+	testing.expect_value(t, state.writes, 2)
+	description, _, send := socket_handshake_alert(failure)
+	testing.expect(t, send)
+	alert := [7]u8{21, 3, 3, 0, 2, 2, u8(description)}
+	testing.expect(t, len(state.written) > 7 && bytes.equal(state.written[len(state.written) - 7:], alert[:]))
+}

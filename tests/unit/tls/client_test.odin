@@ -1245,3 +1245,63 @@ async_writes_after_the_peer_closes :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, len(stream.output), at)
 }
+
+// RFC 8446 section 6.2: "Whenever an implementation encounters a fatal error
+// condition, it SHOULD send an appropriate fatal alert". An established
+// Async_Conn that fails on what the server sent tells it why, under the
+// current send key, before the close (Go's client does); an alert the
+// server sent is not answered.
+@(test)
+async_client_alerts_the_server_before_failing :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		name:  string,
+		feed:  proc(stream: ^TCP_Test_Stream, peer: ^Record_Protection),
+		alert: int, // -1: nothing is sent.
+	} {
+		{"a record that does not open", proc(stream: ^TCP_Test_Stream, peer: ^Record_Protection) {
+			tcp_test_record(stream, peer, .Application_Data, transmute([]u8)string("tampered"))
+			stream.input[len(stream.input) - 1] ~= 1
+		}, int(Alert_Description.Bad_Record_Mac)},
+		{"an outer handshake record", proc(stream: ^TCP_Test_Stream, _: ^Record_Protection) {
+			append(&stream.input, 22, 3, 3, 0, 1, 0)
+			tcp_test_wake(stream)
+		}, int(Alert_Description.Unexpected_Message)},
+		{"a malformed KeyUpdate", proc(stream: ^TCP_Test_Stream, peer: ^Record_Protection) {
+			tcp_test_record(stream, peer, .Handshake, []u8{24, 0, 0, 1, 7})
+		}, int(Alert_Description.Illegal_Parameter)},
+		{"the server's own alert", proc(stream: ^TCP_Test_Stream, peer: ^Record_Protection) {
+			tcp_test_record(stream, peer, .Alert, []u8{2, 40})
+		}, -1},
+	}
+	for c in cases {
+		stream := new(TCP_Test_Stream)
+		conn := write_split_conn(stream)
+		peer_send, peer_receive := write_split_peer()
+
+		read: TCP_Test_Result
+		reading := tcp_test_op(&read)
+		storage: [64]u8
+		testing.expect_value(t, net.async_read(async_connection(conn), &reading, storage[:]), nil)
+		tcp_test_run(stream)
+		c.feed(stream, &peer_send)
+		tcp_test_run(stream)
+		testing.expectf(t, read.calls == 1 && read.error == net.Connection_Error.Protocol_Failed, "%s: %v", c.name, read)
+		testing.expectf(t, stream.close_calls == 1, "%s: closed %d times", c.name, stream.close_calls)
+		if c.alert < 0 {
+			testing.expectf(t, len(stream.output) == 0, "%s: %d bytes sent", c.name, len(stream.output))
+		} else {
+			plain: [MAX_CIPHERTEXT_SIZE]u8
+			kind, content, open_error := engine_record_open(&peer_receive, plain[:], stream.output[:])
+			testing.expectf(t, open_error == nil && kind == .Alert, "%s: %v %v", c.name, open_error, kind)
+			testing.expectf(t, len(content) == 2 && content[0] == 2 && int(content[1]) == c.alert, "%s: alert %v", c.name, content)
+		}
+
+		closed: TCP_Test_Result
+		closing := tcp_test_op(&closed)
+		_ = net.async_close(async_connection(conn), &closing)
+		tcp_test_run(stream)
+		free(conn)
+		tcp_test_destroy(stream)
+		free(stream)
+	}
+}

@@ -638,16 +638,19 @@ handshake_fail :: proc(conn: ^Conn, err: Error) -> Error {
 	return err
 }
 
-// Size of a sealed or plaintext alert record.
-HANDSHAKE_ALERT_WIRE_SIZE :: RECORD_HEADER_SIZE + 2 + 1 + GCM_TAG_SIZE
+// Size of a sealed or plaintext alert record: TLS 1.3 adds the inner
+// content type and the tag, TLS 1.2 the explicit nonce and the tag.
+HANDSHAKE_ALERT_WIRE_SIZE :: RECORD_HEADER_SIZE + 2 + max(1 + GCM_TAG_SIZE, TLS12_GCM_OVERHEAD)
 
-// The Upstream offer tells the peer why the handshake failed, as upstream's
-// client does: the fatal alert of the first failure is sealed here, while
-// the handshake keys still exist (plaintext before them), and the driver
-// writes it out. The Compatible offer sends no alert.
+// RFC 8446 section 6.2: "Whenever an implementation encounters a fatal error
+// condition, it SHOULD send an appropriate fatal alert". The fatal alert of
+// the first failure is sealed here, while the handshake keys still exist
+// (plaintext before them, and under the TLS 1.2 keys once the client's
+// ChangeCipherSpec went out), and the driver writes it out. Every offer
+// does this, as Go's client does; an alert the peer sent is not answered.
 @(private)
 handshake_alert_stage :: proc(conn: ^Conn, err: Error) {
-	if conn.alert_staged || conn.config.offer != .Upstream {
+	if conn.alert_staged {
 		return
 	}
 	conn.alert_staged = true
@@ -660,6 +663,13 @@ handshake_alert_stage :: proc(conn: ^Conn, err: Error) {
 	content := [2]u8{u8(alert_to_level(description)), u8(description)}
 	if conn.handshake_send.initialized && !plaintext {
 		size, seal_error := engine_record_seal(&conn.handshake_send, conn.alert_wire[:], .Alert, content[:])
+		if seal_error == nil {
+			conn.alert_size = size
+		}
+		return
+	}
+	if conn.tls12.send.initialized {
+		size, seal_error := tls12_record_seal(&conn.tls12.send, conn.alert_wire[:], .Alert, content[:])
 		if seal_error == nil {
 			conn.alert_size = size
 		}
@@ -1979,6 +1989,17 @@ handshake_record_fail :: proc(
 
 @(private)
 async_handshake_fail :: proc(conn: ^Async_Conn, error: Error) {
+	async_handshake_alert_send(conn, error)
+	conn.protocol.handshake_error = error
+	// The connection fails as the handshake did: the same error in both
+	// places is how the facade tells.
+	async_terminal(conn, transport.Connection_Error.Protocol_Failed, error)
+}
+
+// Starts the fatal alert of a failed handshake (handshake_alert_stage),
+// unless a send is under way; the shutdown waits for it before closing.
+@(private)
+async_handshake_alert_send :: proc(conn: ^Async_Conn, error: Error) {
 	p := &conn.protocol
 	handshake_alert_stage(p, error)
 	if p.alert_size > 0 && !conn.tx.pending && !conn.tx_done {
@@ -1986,11 +2007,6 @@ async_handshake_fail :: proc(conn: ^Async_Conn, error: Error) {
 		p.alert_size = 0
 		async_send_start(conn, .Alert, size, conn.handshake_deadline)
 	}
-
-	conn.protocol.handshake_error = error
-	// The connection fails as the handshake did: the same error in both
-	// places is how the facade tells.
-	async_terminal(conn, transport.Connection_Error.Protocol_Failed, error)
 }
 
 @(private)
