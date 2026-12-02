@@ -222,7 +222,11 @@ h3_independent_curl_ecn_marked_handshake_and_payload :: proc(t: ^testing.T) {
 		thread.join(relay_worker)
 	}
 
-	output, oe := os.open(temp_path("webtools388-curl-ecn.txt"), {.Read, .Write, .Create, .Trunc})
+	// The relay's port names the file: another run of this suite on the host
+	// shares the temporary directory, and its O_TRUNC must not empty this one.
+	output_path := temp_path(fmt.tprintf("webtools388-curl-ecn-%d.txt", endpoint.port))
+	defer os.remove(output_path)
+	output, oe := os.open(output_path, {.Read, .Write, .Create, .Trunc})
 	assert(oe == nil)
 	defer os.close(output)
 	storage: [96]u8

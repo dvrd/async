@@ -201,7 +201,11 @@ h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) 
 		}
 	})
 	defer thread.destroy(worker)
-	output, error := os.open(temp_path("webtools-h3-retry-curl.txt"), {.Read, .Write, .Create, .Trunc})
+	// The listener's port names the file: another run of this suite on the
+	// host shares the temporary directory, and its O_TRUNC must not empty this one.
+	output_path := temp_path(fmt.tprintf("webtools-h3-retry-curl-%d.txt", port))
+	defer os.remove(output_path)
+	output, error := os.open(output_path, {.Read, .Write, .Create, .Trunc})
 
 	if !testing.expect(t, error == nil) {
 		sync.atomic_store(&server.stop, true)
