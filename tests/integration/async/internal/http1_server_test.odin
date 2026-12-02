@@ -35,8 +35,12 @@ Fixture :: struct {
 	echo:        bool,
 	read_body:   bool,
 	upgrade:     bool,
-	// Hold every request (.Waiting) until the connection ends it.
+	// Hold every request (.Waiting) until the connection ends it, or until
+	// hold_release is set and the task woken: the handler then answers.
 	hold:        bool,
+	hold_release: bool,
+	// Handler calls made while holding.
+	hold_calls:  int,
 	// With hold: answer with a chunked head first, then hold.
 	head_first:  bool,
 	// Above zero: the handler sets h1_response_deadline this far ahead, and
@@ -154,7 +158,10 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 			assert(h1_respond(c, &f.x) == nil)
 		}
 		sync.atomic_store(&f.holding, true)
-		return .Waiting
+		sync.atomic_add(&f.hold_calls, 1)
+		if !sync.atomic_load(&f.hold_release) {
+			return .Waiting
+		}
 	}
 	if f.slow_first > 0 && f.requests == 1 {
 		time.sleep(f.slow_first)
@@ -1220,10 +1227,13 @@ h1_server_cancel_ends_a_held_request :: proc(t: ^testing.T) {
 	testing.expect(t, f.cancel_done, "h1_server_cancel finished")
 }
 
-// A client that closes while the handler holds its request (a long poll) ends
-// the request at once, as Go's background read and Cowboy do: the handler
-// runs once more, closed and reset, and the connection finishes. A reset
-// does the same.
+// A client that resets while the handler holds its request (a long poll)
+// ends the request at once, as Cowboy's terminate on tcp_closed does: the
+// handler runs once more, closed and reset, and the connection finishes. A
+// client that closes without a reset ends its side, which is what a
+// half-closed client that still reads looks like: the request goes on until
+// the handler answers, and the connection closes after the response, as Go's
+// server does (h1_server_answers_a_client_that_half_closed_after_its_request).
 @(test)
 h1_server_notices_a_client_that_leaves_a_held_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1231,6 +1241,7 @@ h1_server_notices_a_client_that_leaves_a_held_request :: proc(t: ^testing.T) {
 		f := new(Fixture, runtime.heap_allocator())
 		defer free(f, runtime.heap_allocator())
 		f.hold = true
+		f.status, f.length, f.body = 200, -2, "ok"
 		@(static) fixture: ^Fixture
 		@(static) elapsed: time.Duration
 		@(static) resetting: bool
@@ -1249,20 +1260,76 @@ h1_server_notices_a_client_that_leaves_a_held_request :: proc(t: ^testing.T) {
 			_ = net.set_option(client, .Linger, time.Duration(0))
 		}
 		net.close(client)
-		testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 10 * time.Second), "the server noticed the close")
+		if resetting {
+			testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 10 * time.Second), "the server noticed the reset")
+		} else {
+			// The end of the client's side ends the watch, not the request.
+			for sync.atomic_load(&f.hold_calls) < 2 && !sync.atomic_load(&f.closed_seen) {
+				time.sleep(time.Millisecond)
+			}
+			testing.expect(t, !sync.sema_wait_with_timeout(&f.finished, 200 * time.Millisecond), "a close without a reset does not end the request")
+			sync.atomic_store(&f.hold_release, true)
+			testing.expect(t, wake(r, &f.task))
+			testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 10 * time.Second), "the connection ended after the answer")
+		}
 		elapsed = time.tick_since(start)
 		testing.expect_value(t, wait_idle(r), nil)
 		shutdown(r)
 		testing.expect_value(t, join(r), nil)
 		testing.expect_value(t, destroy(r), nil)
 		testing.expectf(t, elapsed < 2 * time.Second, "reset %v: noticed after %v", reset, elapsed)
-		testing.expect(t, f.closed_seen && f.reset_seen, "the handler ran once more, closed and reset")
-		testing.expect_value(t, f.closed_calls, 1)
-		if !reset {
-			testing.expect_value(t, f.ended, Error(.EOF))
-			testing.expect_value(t, f.failure, http.HTTP_Error.Unexpected_EOF)
+		if reset {
+			testing.expect(t, f.closed_seen && f.reset_seen, "the handler ran once more, closed and reset")
+			testing.expect_value(t, f.closed_calls, 1)
+		} else {
+			testing.expect(t, !f.closed_seen, "the request ended with its answer, not a closed call")
+			testing.expect_value(t, f.closed_calls, 0)
 		}
 	}
+}
+
+// A client that ends its side after a complete request (shutdown of its
+// write half) still gets its response: the server stops watching, writes the
+// response once the handler answers, with Connection: close, and closes the
+// connection after it, as Go's server does. The request ends normally: no
+// closed call, no failure recorded. Before, the EOF aborted the exchange and
+// the response was lost (.EOF, Unexpected_EOF).
+@(test)
+h1_server_answers_a_client_that_half_closed_after_its_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body, f.hold = 200, -2, "ok", true
+	r := new(Runtime, runtime.heap_allocator())
+	defer free(r, runtime.heap_allocator())
+	assert(init(r, {workers = 2, task_capacity = 4, io_capacity = 8}) == nil)
+	assert(start(r) == nil)
+	client := fixture_start(f, r)
+	send_all(client, "GET /poll HTTP/1.1\r\nHost: a\r\n\r\n")
+	for !sync.atomic_load(&f.holding) {
+		time.sleep(time.Millisecond)
+	}
+	testing.expect_value(t, net.shutdown(client, .Send), nil)
+	// The server sees the end of the client's side while the handler holds
+	// the request: the handler runs again (or, before, once more closed).
+	for sync.atomic_load(&f.hold_calls) < 2 && !sync.atomic_load(&f.closed_seen) {
+		time.sleep(time.Millisecond)
+	}
+	sync.atomic_store(&f.hold_release, true)
+	testing.expect(t, wake(r, &f.task))
+	expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+	buffer: [64]u8
+	testing.expect_value(t, read_to_end(client, buffer[:]), "")
+	net.close(client)
+	testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 10 * time.Second), "the connection ended")
+	testing.expect_value(t, wait_idle(r), nil)
+	shutdown(r)
+	testing.expect_value(t, join(r), nil)
+	testing.expect_value(t, destroy(r), nil)
+	testing.expect(t, !f.closed_seen, "the request ended with its response, not a closed call")
+	testing.expect_value(t, f.ended, nil)
+	testing.expect_value(t, f.failure, nil)
+	testing.expect_value(t, f.requests, 1)
 }
 
 // h1_response_deadline: a request its handler has not answered by then gets

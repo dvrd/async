@@ -10,7 +10,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-1 A request watchdog beyond the HTTP/1.1 bound
 
-**Today:** this is split. The bound is built (see [migration.md](migration.md)): an HTTP/1.1 connection whose handler holds a request is watched for EOF and RST, and `response_deadline` (`src/server.odin`) is honoured on HTTP/1.1 as on HTTP/2 and HTTP/3 (503 before the head, abort after). Any further watchdog API is not built.
+**Today:** this is split. The bound is built (see [migration.md](migration.md)): an HTTP/1.1 connection whose handler holds a request is watched for a reset (which ends the request) and for the end of the client's side (the response is still written, then the connection closes), and `response_deadline` (`src/server.odin`) is honoured on HTTP/1.1 as on HTTP/2 and HTTP/3 (503 before the head, abort after). Any further watchdog API is not built.
 
 **Decision (2026-12):** "watch for disconnect while a handler holds a fully read H1 request; response_deadline on HTTP/1.1". Nothing past that bound is planned.
 

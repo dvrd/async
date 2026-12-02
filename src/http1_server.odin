@@ -1210,15 +1210,21 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	}
 	if h1_peer_watched(c) {
 		if gone, error := h1_peer_left(c); gone {
-			// The client left while the handler held its request: the request
-			// ends now, as h1_server_cancel ends it.
 			if error == .EOF {
-				h1_server_record(c, .EOF, .Unexpected_EOF)
+				// The client ended its side after a complete request (a
+				// half-close): it may still read. The watch is over, the
+				// response is written once the handler answers, with
+				// Connection: close, and the connection closes after it, as
+				// Go's server does.
+				c._watch_off = true
+				c._close_after = true
 			} else {
+				// A reset or a failed read while the handler held its
+				// request: the request ends now, as h1_server_cancel ends it.
 				h1_server_record(c, error, .Deadline_Failed if is_timeout(error) else .IO_Failed)
+				h1_server_abort(c)
+				return .Done, false
 			}
-			h1_server_abort(c)
-			return .Done, false
 		}
 	}
 	progress, error := h1_response_pump(c)
@@ -1295,10 +1301,14 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 
 // Whether the connection watches the peer while the handler holds a request:
 // its body was read, nothing past it is buffered, and the head buffer has
-// room for what may come. A client that closes or resets then ends the
-// request at once, as Go's background read and Cowboy do, so a long poll
-// whose client left does not hold the connection until the handler's own
-// event. Bytes of a pipelined request end the watch and stay buffered.
+// room for what may come. A client that resets then ends the request at
+// once, as Cowboy's terminate on tcp_closed does, so a long poll whose
+// client left does not hold the connection until the handler's own event.
+// A client that only ends its side (shutdown of its write half) may still
+// read: the response is written and the connection closes after it, as Go's
+// server does (its background read cancels the request's context, and the
+// handler's response still goes out). Bytes of a pipelined request end the
+// watch and stay buffered.
 @(private)
 h1_peer_watched :: proc(c: ^H1_Server) -> bool {
 	return(
@@ -1313,8 +1323,9 @@ h1_peer_watched :: proc(c: ^H1_Server) -> bool {
 	)
 }
 
-// One read for the watch: true when the peer closed (.EOF) or the Stream
-// failed. Bytes that arrived are kept after the request for the next one.
+// One read for the watch: true when the peer ended its side (.EOF) or the
+// Stream failed. Bytes that arrived are kept after the request for the next
+// one.
 @(private)
 h1_peer_left :: proc(c: ^H1_Server) -> (bool, Error) {
 	n, error := stream_read(c._stream, c._input[c._used:], {})
