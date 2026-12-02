@@ -250,6 +250,11 @@ request_validate_profile :: proc(request: http.Request, upgrade: bool) -> http.E
 			upgrades += 1
 		} else if reserved_header(h.name) {
 			return .Reserved_Header
+		} else if http.ascii_equal_fold(h.name, "TE") && !http.ascii_equal_fold(http.trim_ows(h.value), "trailers") {
+			// The one connection-specific field a request may carry, with
+			// the one value HTTP/2 and HTTP/3 allow (RFC 9113 section 8.2.2,
+			// RFC 9114 section 4.2), in any case (RFC 9112 section 7).
+			return .Reserved_Header
 		}
 
 		for previous in request.headers[:i] {
@@ -458,14 +463,16 @@ request_encode_framed :: proc(
 	if !caller_accept {
 		accept_encoding = request_accept_encoding_value({} if ranged else accept)
 	}
+	// A sender of TE lists it in Connection (RFC 9110 section 10.1.4).
+	te := request_carries_te(request.headers)
 	connection := ""
 	switch profile {
 	case .Close:
-		connection = "close"
+		connection = "close, TE" if te else "close"
 	case .Keep_Alive:
-		connection = "keep-alive"
+		connection = "keep-alive, TE" if te else "keep-alive"
 	case .Upgrade:
-		connection = "Upgrade"
+		connection = "Upgrade, TE" if te else "Upgrade"
 	case:
 		return 0, .Invalid_Config
 	}
@@ -579,18 +586,37 @@ header_line_decode :: proc(line: string) -> (http.Header, http.Error) {
 
 	return {line[:colon], value}, {}
 }
+// True for a request field the encoder writes itself (Host, Connection,
+// Content-Length, Transfer-Encoding) or that HTTP/2 and HTTP/3 forbid as
+// connection-specific (RFC 9113 section 8.2.2, RFC 9114 section 4.2: Upgrade,
+// Keep-Alive, Proxy-Connection; Connection and Transfer-Encoding again), so
+// that a request valid for one protocol is valid for the three. TE is not
+// listed: request_validate_profile admits it with the one value trailers, as
+// the other two protocols do. Expect and Trailer are ordinary fields.
 reserved_header :: proc(s: string) -> bool {
 	for name in ([?]string {
 			"Host",
 			"Connection",
 			"Content-Length",
 			"Transfer-Encoding",
-			"Expect",
 			"Upgrade",
-			"Trailer",
-			"TE",
+			"Keep-Alive",
+			"Proxy-Connection",
 		}) {
 		if http.ascii_equal_fold(s, name) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// True when the request carries a TE field: the encoder then lists TE in
+// Connection (RFC 9110 section 10.1.4).
+@(private)
+request_carries_te :: proc(headers: []http.Header) -> bool {
+	for h in headers {
+		if http.ascii_equal_fold(h.name, "TE") {
 			return true
 		}
 	}

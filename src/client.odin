@@ -663,10 +663,16 @@ client_destroy :: proc(c: ^Client) {
 // http URL on an HTTP/3-only client; .Capacity when it would wait while
 // Client_Config.max_queued requests already do.
 //
-// A Connection field of close or keep-alive members and Transfer-Encoding:
-// chunked are taken out on every protocol rather than refused (HTTP/2 and
-// HTTP/3 forbid them): close then makes the HTTP/1.1 connection the
-// request's last; over HTTP/2 and HTTP/3 it is dropped, as Go does.
+// The request's connection-specific fields follow one rule on every
+// protocol, applied here (RFC 9113 section 8.2.2, RFC 9114 section 4.2): Host
+// and Content-Length, a Connection field of close or keep-alive members and
+// Transfer-Encoding: chunked are taken out rather than refused (the exchange
+// writes its own; close makes the HTTP/1.1 connection the request's last and
+// is dropped over HTTP/2 and HTTP/3, as Go does); Keep-Alive,
+// Proxy-Connection, Upgrade, another Connection member or Transfer-Encoding,
+// and TE other than trailers are .Invalid_Config with
+// client_exchange_failure .Reserved_Header; TE: trailers, Expect and Trailer
+// go through.
 client_exchange_begin :: proc(
 	c: ^Client,
 	x: ^Client_Exchange,
@@ -719,8 +725,9 @@ client_exchange_begin :: proc(
 		_tcp_deadline   = {} if unbounded else client_tcp_deadline(c, deadline),
 		_head_bound     = !unbounded && deadline == {},
 	}
-	if error := client_request_map(c, x, request); error != nil {
-		return client_begin_failed(x, error, {})
+	if error, reason := client_request_map(c, x, request); error != nil {
+		// client_exchange_failure(x).http says which field.
+		return client_begin_failed(x, error, {http = reason})
 	}
 	if _, error := append(&c._exchanges, x); error != nil {
 		client_request_unmap(x)
@@ -1337,35 +1344,44 @@ client_prior_knowledge :: proc(c: ^Client) -> bool {
 	return !c._secure && c._config.protocols & {.HTTP1, .H2} == {.H2}
 }
 
-// Takes the connection-specific fields a request may carry for HTTP/1.1 out
-// of it, so it runs on every protocol: a Connection field whose members are
-// all close or keep-alive, and Transfer-Encoding: chunked. HTTP/2 and
-// HTTP/3 forbid them (RFC 9113 section 8.2.2, RFC 9114 section 4.2) and the
-// HTTP/1.1 exchange writes its own (the body's framing is content_length's).
-// A close member is kept as the intent: the HTTP/1.1 exchange then sends
-// Connection: close and its connection is not reused. Other fields stay,
-// and a protocol refuses them as before. Go's transport does the same
-// (checkConnHeaders). Without such a field the request is used as given.
+// Applies the one rule for a request's connection-specific fields at begin,
+// so the outcome does not depend on the protocol the connection ends up on
+// and never arrives after a nil begin. The rule is HTTP/2's and HTTP/3's
+// (RFC 9113 section 8.2.2, RFC 9114 section 4.2; RFC 9110 section 7.6.1
+// lists the fields): Host and Content-Length, which every protocol's exchange
+// writes itself, are taken out silently; a Connection field whose members
+// are all close or keep-alive, and Transfer-Encoding: chunked, are taken out
+// too, a close member kept as the intent (the HTTP/1.1 exchange then sends
+// Connection: close and its connection is not reused; over HTTP/2 and HTTP/3
+// it is dropped); Keep-Alive, Proxy-Connection, Upgrade, any other Connection
+// member or Transfer-Encoding, and TE with a value other than trailers are
+// refused with .Invalid_Config and the reason .Reserved_Header. TE: trailers,
+// Expect and Trailer go through on every protocol. Go's transport does the
+// same (checkConnHeaders). Without a field to take out the request is used
+// as given.
 @(private)
-client_request_map :: proc(c: ^Client, x: ^Client_Exchange, request: ^HTTP_Request) -> Error {
+client_request_map :: proc(c: ^Client, x: ^Client_Exchange, request: ^HTTP_Request) -> (error: Error, reason: http.Error) {
 	dropped := 0
 	for header in request.headers {
-		drop, close := client_connection_field(header)
+		drop, close, refused := client_connection_field(header)
+		if refused {
+			return General_Error.Invalid_Config, http_api.HTTP_Error.Reserved_Header
+		}
 		if drop {
 			dropped += 1
 			x._close = x._close || close
 		}
 	}
 	if dropped == 0 {
-		return {}
+		return {}, {}
 	}
-	headers, error := make([]HTTP_Header, len(request.headers) - dropped, c._config.allocator)
-	if error != nil {
-		return error
+	headers, allocation := make([]HTTP_Header, len(request.headers) - dropped, c._config.allocator)
+	if allocation != nil {
+		return allocation, allocation
 	}
 	at := 0
 	for header in request.headers {
-		if drop, _ := client_connection_field(header); !drop {
+		if drop, _, _ := client_connection_field(header); !drop {
 			headers[at] = header
 			at += 1
 		}
@@ -1375,18 +1391,27 @@ client_request_map :: proc(c: ^Client, x: ^Client_Exchange, request: ^HTTP_Reque
 	x._mapped_headers, x._mapped_from = headers, c._config.allocator
 	x._request = &x._mapped
 
-	return {}
+	return {}, {}
 }
 
-// Whether client_request_map drops header, and whether it asks to close.
+// Whether client_request_map drops header, whether it asks to close, and
+// whether it refuses the request.
 @(private)
-client_connection_field :: proc(header: HTTP_Header) -> (drop, close: bool) {
+client_connection_field :: proc(header: HTTP_Header) -> (drop, close, refused: bool) {
 	switch {
+	case http_api.ascii_equal_fold(header.name, "Host"), http_api.ascii_equal_fold(header.name, "Content-Length"):
+		return true, false, false
 	case http_api.ascii_equal_fold(header.name, "Transfer-Encoding"):
-		return http_api.ascii_equal_fold(http_api.trim_ows(header.value), "chunked"), false
+		chunked := http_api.ascii_equal_fold(http_api.trim_ows(header.value), "chunked")
+		return chunked, false, !chunked
+	case http_api.ascii_equal_fold(header.name, "Keep-Alive"),
+	     http_api.ascii_equal_fold(header.name, "Proxy-Connection"),
+	     http_api.ascii_equal_fold(header.name, "Upgrade"):
+		return false, false, true
+	case http_api.ascii_equal_fold(header.name, "TE"):
+		return false, false, !http_api.ascii_equal_fold(http_api.trim_ows(header.value), "trailers")
 	case http_api.ascii_equal_fold(header.name, "Connection"):
 		rest := header.value
-		members := 0
 		for len(rest) > 0 {
 			member := rest
 			if comma := strings.index_byte(rest, ','); comma >= 0 {
@@ -1399,17 +1424,15 @@ client_connection_field :: proc(header: HTTP_Header) -> (drop, close: bool) {
 			case member == "":
 			case http_api.ascii_equal_fold(member, "close"):
 				close = true
-				members += 1
 			case http_api.ascii_equal_fold(member, "keep-alive"):
-				members += 1
 			case:
-				return false, false
+				return false, false, true
 			}
 		}
-		return members > 0, close
+		return true, close, false
 	}
 
-	return false, false
+	return false, false, false
 }
 
 @(private)

@@ -1704,6 +1704,63 @@ request_profile_upgrade_rules :: proc(t: ^testing.T) {
 	)
 }
 
+// The connection-specific fields follow the rule HTTP/2 and HTTP/3 apply
+// (RFC 9113 section 8.2.2, RFC 9114 section 4.2), so a request valid for one
+// protocol is valid for the three: Keep-Alive and Proxy-Connection are
+// reserved like Connection and Upgrade (RFC 9110 section 7.6.1 lists them);
+// TE is admitted with the one value trailers, in any case (RFC 9112 section
+// 7), and the encoder then lists TE in Connection (RFC 9110 section 10.1.4);
+// Expect and Trailer are ordinary fields. Before, TE, Expect and Trailer were
+// reserved and Keep-Alive and Proxy-Connection went out raw.
+@(test)
+request_validate_connection_specific_fields :: proc(t: ^testing.T) {
+	for sample in ([]struct {
+			header: http.Header,
+			kind:   http.HTTP_Error,
+		} {
+			{{"TE", "trailers"}, .None},
+			{{"te", "Trailers"}, .None},
+			{{"TE", " trailers "}, .None},
+			{{"TE", "gzip"}, .Reserved_Header},
+			{{"TE", "trailers, gzip"}, .Reserved_Header},
+			{{"Expect", "100-continue"}, .None},
+			{{"Trailer", "X-Checksum"}, .None},
+			{{"Keep-Alive", "timeout=5"}, .Reserved_Header},
+			{{"Proxy-Connection", "keep-alive"}, .Reserved_Header},
+			{{"Host", "example.test"}, .Reserved_Header},
+			{{"Connection", "close"}, .Reserved_Header},
+			{{"Upgrade", "h2c"}, .Reserved_Header},
+			{{"Transfer-Encoding", "chunked"}, .Reserved_Header},
+			{{"Content-Length", "0"}, .Reserved_Header},
+		}) {
+		error := request_validate({url = "http://example.test/", headers = {sample.header}})
+		testing.expectf(t, error == sample.kind, "%v: %v, want %v", sample.header, error, sample.kind)
+	}
+
+	buffer: [512]u8
+	request := http.Request {
+		method  = .GET,
+		url     = "http://example.test/",
+		headers = {{"TE", "trailers"}, {"Expect", "100-continue"}},
+	}
+	n, error := request_encode_profile(buffer[:], request, .Keep_Alive, {})
+	testing.expect_value(t, error, nil)
+	testing.expect_value(
+		t,
+		string(buffer[:n]),
+		"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: keep-alive, TE\r\n" +
+		"Accept-Encoding: identity\r\nTE: trailers\r\nExpect: 100-continue\r\n\r\n",
+	)
+	n, error = request_encode_profile(buffer[:], request, .Close, {})
+	testing.expect_value(t, error, nil)
+	testing.expect(t, strings.contains(string(buffer[:n]), "\r\nConnection: close, TE\r\n"), "close lists TE")
+	// Without TE the Connection field is as before.
+	request.headers = {{"Expect", "100-continue"}}
+	n, error = request_encode_profile(buffer[:], request, .Keep_Alive, {})
+	testing.expect_value(t, error, nil)
+	testing.expect(t, strings.contains(string(buffer[:n]), "\r\nConnection: keep-alive\r\n"), "no TE, no option")
+}
+
 // Accept-Encoding follows the coding set; identity is always listed, and the
 // legacy enum forms write what they wrote before.
 @(test)

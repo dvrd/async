@@ -5,6 +5,73 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 
+// One rule for a request's connection-specific fields, applied at begin so
+// the outcome does not depend on the protocol the connection ends up on
+// (RFC 9113 section 8.2.2, RFC 9114 section 4.2): Host, Content-Length, a
+// Connection of close or keep-alive members and Transfer-Encoding: chunked
+// are taken out (close kept as the intent); Keep-Alive, Proxy-Connection,
+// Upgrade, another Connection member or Transfer-Encoding, and TE other than
+// trailers are .Invalid_Config with .Reserved_Header; TE: trailers, Expect
+// and Trailer go through. Before, Host and TE were refused over HTTP/1.1 and
+// dropped or sent over HTTP/2 and HTTP/3, and Keep-Alive went out raw over
+// HTTP/1.1 and was refused over the other two, each at connection time.
+@(test)
+client_request_map_applies_one_rule_at_begin :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c._config.allocator = context.allocator
+	for sample in ([]struct {
+			header:  HTTP_Header,
+			kept:    bool,
+			refused: bool,
+			close:   bool,
+		} {
+			{{"Host", "example.test"}, false, false, false},
+			{{"content-length", "4"}, false, false, false},
+			{{"Connection", "close"}, false, false, true},
+			{{"Connection", "keep-alive, Close"}, false, false, true},
+			{{"Connection", "keep-alive"}, false, false, false},
+			{{"Connection", ""}, false, false, false},
+			{{"Transfer-Encoding", "chunked"}, false, false, false},
+			{{"TE", "trailers"}, true, false, false},
+			{{"te", "Trailers"}, true, false, false},
+			{{"Expect", "100-continue"}, true, false, false},
+			{{"Trailer", "X-Checksum"}, true, false, false},
+			{{"X-Token", "abc"}, true, false, false},
+			{{"Keep-Alive", "timeout=5"}, false, true, false},
+			{{"Proxy-Connection", "keep-alive"}, false, true, false},
+			{{"Upgrade", "websocket"}, false, true, false},
+			{{"Connection", "Upgrade"}, false, true, false},
+			{{"Transfer-Encoding", "gzip, chunked"}, false, true, false},
+			{{"TE", "gzip"}, false, true, false},
+		}) {
+		x := new(Client_Exchange)
+		defer free(x)
+		request := HTTP_Request {
+			method  = .GET,
+			url     = "http://example.test/",
+			headers = {{"Accept", "*/*"}, sample.header},
+		}
+		x._request = &request
+		error, reason := client_request_map(c, x, &request)
+		defer client_request_unmap(x)
+		if sample.refused {
+			testing.expectf(t, error == General_Error.Invalid_Config && reason == HTTP_Error.Reserved_Header, "%v: %v %v", sample.header, error, reason)
+			continue
+		}
+		testing.expectf(t, error == nil, "%v: %v", sample.header, error)
+		testing.expectf(t, x._close == sample.close, "%v: close %v", sample.header, x._close)
+		seen := false
+		for header in x._request.headers {
+			if header.name == sample.header.name {
+				seen = true
+			}
+		}
+		testing.expectf(t, seen == sample.kept, "%v: kept %v, want %v (%v)", sample.header, seen, sample.kept, x._request.headers)
+		testing.expectf(t, len(x._request.headers) == (2 if sample.kept else 1), "%v: %v", sample.header, x._request.headers)
+	}
+}
+
 // Defaults, and the pool HTTP/3 needs.
 @(test)
 client_config_fills_defaults :: proc(t: ^testing.T) {
