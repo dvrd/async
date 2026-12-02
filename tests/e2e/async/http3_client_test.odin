@@ -452,18 +452,20 @@ h3_client_two_tasks_share_a_pool :: proc(t: ^testing.T) {
 
 // A zero pool config bounds a response at HTTP_DEFAULT_MAX_BODY_SIZE, never
 // "no limit" (docs/configs.md R1): a 9 MiB echo fails with .Capacity. The
-// exchange moves 18 MiB, which takes 6 s idle and over a minute on a loaded
-// machine: the client deadline (100 s) sits under the semaphore wait (110 s)
-// and the fail timeout (150 s).
+// exchange moves 18 MiB, which takes seconds idle and minutes on a loaded
+// machine. Its wall-clock bounds are hang guards only: what fails a stall is
+// that nothing progresses, the lane's QUIC idle timeout and the pool's body
+// idle timeout (30 s each), while the client deadline (5 min), the listener's
+// request timeout above it, the semaphore wait and the fail timeout only end
+// a test that hangs outright.
 @(test)
 h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 150 * time.Second)
+	testing.set_fail_timeout(t, 7 * time.Minute)
 	r: async.Runtime
 	app: H3E_App
-	// The listener's request timeout sits above the client's deadline, so only
-	// the client bounds the exchange: under load the 9 MiB echo can outlast
-	// H3_DEFAULT_TIMEOUT, and the listener would cancel it (H3_REQUEST_CANCELLED).
-	if !h3e_start(t, &app, &r, {max_request_body_bytes = 10 * H3C_MIB, request_timeout = 120 * time.Second}) {
+	// The listener's request timeout sits above the client's deadline, so it
+	// never cuts off an exchange that still progresses.
+	if !h3e_start(t, &app, &r, {max_request_body_bytes = 10 * H3C_MIB, request_timeout = 6 * time.Minute}) {
 		return
 	}
 	roots: async.Cert_Pool
@@ -479,9 +481,9 @@ h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
 	defer h3c_free_jobs(jobs)
 	client := new(H3C_Client)
 	defer free(client)
-	client.deadline = 100 * time.Second
+	client.deadline = 5 * time.Minute
 	h3c_run(client, &app, pool, &roots, jobs)
-	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 110 * time.Second), "the client finished") {
+	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 330 * time.Second), "the client finished") {
 		j := &jobs[0]
 		testing.expectf(t, j.error == .Capacity, "a 9 MiB response under a zero config: %v %d, %d bytes, %v", j.error, j.status, len(j.received), j.failure)
 		testing.expect(t, len(j.received) <= async.HTTP_DEFAULT_MAX_BODY_SIZE, "no more than the default was read")
