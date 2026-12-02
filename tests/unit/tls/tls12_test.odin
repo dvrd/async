@@ -1279,9 +1279,12 @@ renegotiation_test_read :: proc(t: ^testing.T, wire: []u8) -> (string, Error) {
 	return strings.clone(string(storage[:n]), context.temp_allocator), err
 }
 
-// RFC 5246 section 7.4.1.1: a client may refuse renegotiation. This one never
-// renegotiates: a HelloRequest or a ChangeCipherSpec after the handshake ends
-// the connection, while an application_data record is read.
+// RFC 5246 section 7.4.1.1: a client may refuse renegotiation, and "may
+// ignore" the HelloRequest that asks for it. This one never renegotiates: a
+// HelloRequest (type 0, empty body) is dropped and the read goes on to the
+// data behind it, as Go's client declines without ending the connection;
+// any other handshake message, or a ChangeCipherSpec, after the handshake
+// ends the connection while an application_data record is read.
 @(test)
 tls12_renegotiation_after_the_handshake_is_refused :: proc(t: ^testing.T) {
 	tx: TLS12_Record_Protection
@@ -1294,12 +1297,29 @@ tls12_renegotiation_after_the_handshake_is_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, nil)
 	testing.expect_value(t, read, "data")
 
-	// HelloRequest: type 0, empty body, under the current key.
+	// HelloRequest: type 0, empty body, under the current key, then data.
 	tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})
 	n, e = tls12_record_seal(&tx, wire[:], .Handshake, []u8{0, 0, 0, 0})
 	testing.expect_value(t, e, nil)
-	_, err = renegotiation_test_read(t, wire[:n])
-	testing.expect_value(t, err, Error(.Invalid_Post_Handshake))
+	then: [64]u8
+	m, de := tls12_record_seal(&tx, then[:], .Application_Data, transmute([]u8)string("after"))
+	testing.expect_value(t, de, nil)
+	both: [dynamic]u8
+	defer delete(both)
+	append(&both, ..wire[:n])
+	append(&both, ..then[:m])
+	read, err = renegotiation_test_read(t, both[:])
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, read, "after")
+
+	// A HelloRequest with a body, or any other handshake message, is invalid.
+	for message in ([][]u8{{0, 0, 0, 1, 0}, {1, 0, 0, 0}, {0, 0, 0}}) {
+		tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})
+		n, e = tls12_record_seal(&tx, wire[:], .Handshake, message)
+		testing.expect_value(t, e, nil)
+		_, err = renegotiation_test_read(t, wire[:n])
+		testing.expectf(t, err == Error(.Invalid_Post_Handshake), "% x: %v", message, err)
+	}
 
 	// ChangeCipherSpec under the current key, and in plaintext.
 	tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})

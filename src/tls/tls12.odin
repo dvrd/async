@@ -519,6 +519,13 @@ tls12_application_read :: proc(conn: ^Conn, dst: []u8) -> (int, Error) {
 			}
 			return 0, application_fail(conn, peer_alert_error(payload[0], payload[1]))
 		case .Handshake:
+			// RFC 5246 section 7.4.1.1: a HelloRequest (type 0, empty body)
+			// asks the client to renegotiate, which it never does; the
+			// message MAY be ignored, and is. Any other handshake message
+			// after the handshake is invalid.
+			if len(payload) == 4 && payload[0] == 0 && payload[1] == 0 && payload[2] == 0 && payload[3] == 0 {
+				continue
+			}
 			return 0, application_fail(conn, .Invalid_Post_Handshake)
 		case .Change_Cipher_Spec, .Invalid:
 			return 0, application_fail(conn, .Unexpected_Content_Type)
