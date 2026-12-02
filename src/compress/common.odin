@@ -133,10 +133,19 @@ BROTLI_LITERAL_TABLE_SIZE :: 630
 SMALL_TABLE_SIZE   :: 662
 LARGE_TABLE_SIZE   :: 1080
 
-// Default bound on the prefix-code tables of one meta-block. A meta-block may
-// declare up to 256 trees of each kind, which would need about 2.9 MiB from a
-// header of about 100 bytes.
-BROTLI_DEFAULT_MAX_TABLE_BYTES :: 512 * 1024
+// The most trees of one kind (literal, command, distance) a meta-block can
+// declare: NTREESL, NBLTYPESI and NTREESD are each 1 to 256 (RFC 7932 sections
+// 7.3 and 9.2).
+BROTLI_TREES_MAX :: 256
+
+// Default bound on the prefix-code tables of one meta-block, in bytes: the
+// tables of 256 trees of each kind, the most a meta-block can declare, so that
+// every conforming stream decodes. The reference encoder declares that many
+// on a few megabytes of mixed input, and a header of about 100 bytes can ask
+// for it all; the storage is allocated once per decoder and kept across
+// meta-blocks. A caller that must spend less lowers the bound and refuses
+// such streams.
+BROTLI_DEFAULT_MAX_TABLE_BYTES :: BROTLI_TREES_MAX * (BROTLI_LITERAL_TABLE_SIZE + 2 * LARGE_TABLE_SIZE) * size_of(Brotli_Entry)
 
 // Prefix code table entry. In the root table an entry with `bits` above
 // ROOT_BITS points at a second-level table that starts at `value` and is

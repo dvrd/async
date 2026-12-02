@@ -309,6 +309,14 @@ BODY_DECODER_GZIP_MEMBERS :: compress_api.GZIP_DECODER_MEMBERS_MAX
 // WBITS) - 16 bytes: 4 MiB for the brotli encoder's default of 22 bits, 16
 // MiB for 24.
 BODY_DECODER_BROTLI_WINDOW :: 1 << 24 - 16
+// The most the prefix-code tables of one brotli meta-block may take when
+// Body_Decoder_Config leaves max_table_bytes zero: the tables of 256 trees of
+// each kind, the most a meta-block can declare (RFC 7932 sections 7.3 and
+// 9.2), so every conforming stream decodes. The reference encoder declares
+// that many on a few megabytes of mixed input. The decoder allocates the
+// tables a stream declares, at most this, once and keeps them until
+// body_decoder_destroy.
+BODY_DECODER_BROTLI_TABLE_BYTES :: compress_api.BROTLI_DEFAULT_MAX_TABLE_BYTES
 
 Body_Decoder_Config :: struct {
 	// .Identity copies the body through the same limits.
@@ -331,6 +339,11 @@ Body_Decoder_Config :: struct {
 	// .Invalid_Config, allocating nothing, when that is larger. Zero is
 	// BODY_DECODER_BROTLI_WINDOW.
 	brotli_window:     int,
+	// The most the prefix-code tables of one brotli meta-block may take, in
+	// bytes. A meta-block that declares more trees fails the step with
+	// .Memory_Limit before anything is allocated for them. Gzip and identity
+	// ignore it. Negative is refused. Zero is BODY_DECODER_BROTLI_TABLE_BYTES.
+	max_table_bytes:   int,
 	// Holds the decoder's state and window until body_decoder_destroy. Zero is
 	// the process heap, as for Body_Encoder_Config.
 	allocator:         mem.Allocator,
@@ -348,6 +361,7 @@ Body_Decoder :: struct {
 	// declares, at most _window_max.
 	_window:             []u8,
 	_window_max:         int,
+	_max_table:          int,
 	_allocator:          mem.Allocator,
 	_max_encoded:        u64,
 	_max_decoded:        u64,
@@ -369,13 +383,17 @@ body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Erro
 	if d._initialized {
 		return General_Error.Already_Initialized
 	}
-	if config.max_encoded_bytes < 0 || config.max_decoded_bytes < 0 {
+	if config.max_encoded_bytes < 0 || config.max_decoded_bytes < 0 || config.max_table_bytes < 0 {
 		return General_Error.Invalid_Config
 	}
 	d^ = {}
 	window := config.brotli_window
 	if window == 0 {
 		window = BODY_DECODER_BROTLI_WINDOW
+	}
+	table := config.max_table_bytes
+	if table == 0 {
+		table = BODY_DECODER_BROTLI_TABLE_BYTES
 	}
 	if config.coding == .Brotli && (window < compress_api.BROTLI_DECODER_WINDOW_MIN || window > compress_api.BROTLI_DECODER_WINDOW_MAX) {
 		return General_Error.Invalid_Config
@@ -415,7 +433,7 @@ body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Erro
 	case .Identity:
 	}
 	d._coding, d._allocator = config.coding, allocator
-	d._max_encoded, d._max_decoded = max_encoded, max_decoded
+	d._max_encoded, d._max_decoded, d._max_table = max_encoded, max_decoded, table
 	d._initialized = true
 	return {}
 }
@@ -504,7 +522,7 @@ body_decoder_brotli_begin :: proc(d: ^Body_Decoder, input: []u8) -> Coding_Decod
 	if refused != nil || raw_data(history) == nil {
 		return .Allocation_Failed
 	}
-	if failure := compress_api.brotli_decoder_init(d._brotli, history, d._max_encoded, d._max_decoded, d._allocator); failure != .None {
+	if failure := compress_api.brotli_decoder_init(d._brotli, history, d._max_encoded, d._max_decoded, d._allocator, d._max_table); failure != .None {
 		delete(history, d._allocator)
 		return failure
 	}

@@ -293,6 +293,7 @@ test that fails first (step 2).
 | Struct | Field | Old | New | Behaviour | Tests, docs |
 | --- | --- | --- | --- | --- | --- |
 | `Body_Decoder_Config` | `max_encoded_bytes`, `max_decoded_bytes` | `u64`, zero `BODY_DECODER_DEFAULT_LIMIT` (64 MiB) | `i64`, same zero; negative `.Invalid_Config` | type only | tests/unit/coding_test.odin:159, tests/e2e/async/coding_test.odin:67 |
+| `Body_Decoder_Config` | `max_table_bytes` | absent: the brotli decoder's `compress.BROTLI_DEFAULT_MAX_TABLE_BYTES`, fixed at 512 KiB, below what valid streams declare | **new** `int`, zero `BODY_DECODER_BROTLI_TABLE_BYTES` (2,856,960 bytes: the tables of 256 trees of each kind, the most a meta-block can declare, RFC 7932 sections 7.3 and 9.2); negative `.Invalid_Config`; gzip ignores it | **yes**: a `br` body of a few megabytes of mixed content, whose meta-block declares more than 512 KiB of tables, failed `.Memory_Limit` (`Content_Decoding_Failed` in the clients); it decodes. A host that must spend less lowers the bound | tests/unit/coding_test.odin, tests/unit/compress/brotli_decoder_test.odin, tests/unit/compress/brotli_decompress_test.odin |
 | `Body_Encoder_Config` | `max_output` | `int`, **zero = unlimited** | unchanged: zero is unlimited (D4) | wording | tests/unit/coding_test.odin, tests/e2e/async/coding_test.odin |
 | both | `allocator` | "Zero selects the process heap" | "Zero is the process heap." (D5) | none | - |
 | `Body_Encoder_Config` | `gzip_level` | "zero selects 6" | "Zero is `CODING_DEFAULT_GZIP_LEVEL` (6)." | none | - |

@@ -104,13 +104,14 @@ run_brotli :: proc(
 	window: []u8,
 	max_encoded, max_decoded: u64,
 	allocator := context.allocator,
+	max_table_bytes := BROTLI_DEFAULT_MAX_TABLE_BYTES,
 ) -> (
 	run: Brotli_Run,
 ) {
 	run.output.allocator = allocator
 
 	d: Brotli_Decoder
-	run.err = brotli_decoder_init(&d, window, max_encoded, max_decoded, allocator)
+	run.err = brotli_decoder_init(&d, window, max_encoded, max_decoded, allocator, max_table_bytes)
 	defer brotli_decoder_destroy(&d)
 
 	if run.err != .None {
@@ -474,6 +475,10 @@ put_last_empty :: proc(w: ^Test_Bit_Writer) {
 	put_padding(w)
 }
 
+// The default admits the most trees a meta-block can declare, so the header
+// of 256 trees of each kind is taken (and the stream fails for ending there)
+// at the cost of their tables; a lower max_table_bytes refuses it before
+// anything is allocated for them.
 @(test)
 incremental_tree_counts_are_bounded :: proc(t: ^testing.T) {
 	window := make([]u8, brotli_window_size(16))
@@ -492,9 +497,49 @@ incremental_tree_counts_are_bounded :: proc(t: ^testing.T) {
 		run := run_brotli(w.bytes[:], input_size, 64, DECODE_MAX_WORK, window, u64(len(w.bytes)), 1 << 20, mem.tracking_allocator(&track))
 		delete(run.output)
 
+		testing.expect_value(t, run.err, Decode_Error.Truncated)
+		testing.expect_value(t, run.violations, 0)
+		testing.expectf(t, track.peak_memory_allocated < 4 << 20, "input %d: peak %d bytes for %d input bytes", input_size, track.peak_memory_allocated, len(w.bytes))
+
+		bounded: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&bounded, context.allocator)
+		defer mem.tracking_allocator_destroy(&bounded)
+
+		run = run_brotli(w.bytes[:], input_size, 64, DECODE_MAX_WORK, window, u64(len(w.bytes)), 1 << 20, mem.tracking_allocator(&bounded), 512 << 10)
+		delete(run.output)
+
 		testing.expect_value(t, run.err, Decode_Error.Memory_Limit)
 		testing.expect_value(t, run.violations, 0)
-		testing.expectf(t, track.peak_memory_allocated < 1 << 20, "input %d: peak %d bytes for %d input bytes", input_size, track.peak_memory_allocated, len(w.bytes))
+		testing.expectf(t, bounded.peak_memory_allocated < 1 << 20, "input %d: peak %d bytes for %d input bytes", input_size, bounded.peak_memory_allocated, len(w.bytes))
+	}
+}
+
+// A valid stream that declares 256 trees of each kind, the RFC 7932 maximum
+// and what the reference encoder emits on a few megabytes of mixed input,
+// decodes with the default; the default is exact, and a lower bound refuses
+// the stream at its header.
+@(test)
+incremental_decodes_the_most_trees_a_meta_block_declares :: proc(t: ^testing.T) {
+	window := make([]u8, brotli_window_size(16))
+	defer delete(window)
+
+	for input_size in ([2]int{1, 1 << 30}) {
+		run := run_brotli(BROTLI_TREES256, input_size, 64, DECODE_MAX_WORK, window, 1 << 20, 1 << 20)
+		defer delete(run.output)
+
+		testing.expectf(t, run.err == .None && run.violations == 0, "input %d: %v", input_size, run.err)
+		testing.expect_value(t, string(run.output[:]), "t")
+
+		exact := run_brotli(BROTLI_TREES256, input_size, 64, DECODE_MAX_WORK, window, 1 << 20, 1 << 20, max_table_bytes = BROTLI_DEFAULT_MAX_TABLE_BYTES - 1)
+		defer delete(exact.output)
+
+		testing.expect_value(t, exact.err, Decode_Error.Memory_Limit)
+		testing.expect_value(t, len(exact.output), 0)
+
+		lowered := run_brotli(BROTLI_TREES256, input_size, 64, DECODE_MAX_WORK, window, 1 << 20, 1 << 20, max_table_bytes = 512 << 10)
+		defer delete(lowered.output)
+
+		testing.expect_value(t, lowered.err, Decode_Error.Memory_Limit)
 	}
 }
 

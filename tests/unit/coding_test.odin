@@ -168,12 +168,14 @@ body_decoder_init_checks_its_config :: proc(t: ^testing.T) {
 	d: Body_Decoder
 	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN - 1}), General_Error.Invalid_Config)
 	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MAX + 1}), General_Error.Invalid_Config)
+	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, max_table_bytes = -1}), General_Error.Invalid_Config)
 	testing.expect(t, !d._initialized && d._gzip == nil && d._brotli == nil && d._window == nil)
 	testing.expect_value(t, body_decoder_step(&d, nil, nil, true).err, Coding_Decode_Error.Invalid_State)
 
 	for coding in ([]Coding{.Identity, .Gzip, .Brotli}) {
 		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN}) == nil)
 		testing.expect_value(t, d._max_decoded, u64(BODY_DECODER_DEFAULT_LIMIT))
+		testing.expect_value(t, d._max_table, BODY_DECODER_BROTLI_TABLE_BYTES)
 		body_decoder_destroy(&d)
 		testing.expect(t, !d._initialized && d._gzip == nil && d._brotli == nil && d._window == nil)
 		body_decoder_destroy(&d)
@@ -294,6 +296,33 @@ body_decoder_gzip_takes_several_members :: proc(t: ^testing.T) {
 	testing.expect(t, body_decoder_init(&d, {coding = .Gzip}) == nil)
 	output, result = coding_decode_all(&d, many[:], allocator)
 	testing.expect_value(t, result.err, Coding_Decode_Error.Member_Limit)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+}
+
+// A brotli meta-block may declare 256 trees of each kind (RFC 7932 sections
+// 7.3 and 9.2), and the reference encoder does on a few megabytes of mixed
+// input: the default table bound takes such a stream, and a host that lowers
+// max_table_bytes refuses it with .Memory_Limit before its tables are
+// allocated.
+@(test)
+body_decoder_brotli_takes_the_most_trees :: proc(t: ^testing.T) {
+	allocator := runtime.heap_allocator()
+	trees := #load("../tests/testdata/compress/trees256.br")
+	testing.expect_value(t, BODY_DECODER_BROTLI_TABLE_BYTES, 2_856_960)
+
+	d: Body_Decoder
+	testing.expect(t, body_decoder_init(&d, {coding = .Brotli}) == nil)
+	output, result := coding_decode_all(&d, trees, allocator)
+	testing.expect(t, result.err == .None && result.status == .Done, "the stream of 256 trees of each kind decodes")
+	testing.expect_value(t, string(output), "t")
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	testing.expect(t, body_decoder_init(&d, {coding = .Brotli, max_table_bytes = 512 << 10}) == nil)
+	output, result = coding_decode_all(&d, trees, allocator)
+	testing.expect_value(t, result.err, Coding_Decode_Error.Memory_Limit)
+	testing.expect_value(t, len(output), 0)
 	delete(output, allocator)
 	body_decoder_destroy(&d)
 }
