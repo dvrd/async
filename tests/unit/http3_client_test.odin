@@ -487,6 +487,77 @@ h3_tunnel_passes_again_for_an_attached_step_only_once_ready :: proc(t: ^testing.
 	testing.expect(t, h3_tunnel_pass_again(false, true, false, true), "a read or write wants another pass")
 }
 
+Roots_Load :: struct {
+	calls:   int,
+	added:   bool,
+	failure: TLS_Error,
+}
+
+@(private = "file")
+roots_load: Roots_Load
+
+@(private = "file")
+roots_load_scripted :: proc(pool: ^Cert_Pool) -> (bool, TLS_Error) {
+	roots_load.calls += 1
+	return roots_load.added, roots_load.failure
+}
+
+// A dial without root_cas loads the system roots once for the pool. A store
+// that cannot be read fails that dial before anything is sent, with
+// .Invalid_Config and the store's error as the cause (as the TCP dial fails
+// through the TLS capsule), and the next dial tries the store again; a
+// store without a certificate fails the same way with Invalid_Trust_Roots.
+// Before, the error was discarded, the dial went on with no roots and failed
+// in the handshake as an untrusted certificate, and the store was re-read
+// under the pool's mutex on every dial for good.
+@(test)
+h3_target_reports_a_trust_store_that_cannot_be_loaded_and_tries_again :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	pool := new(H3_Pool)
+	defer free(pool)
+	pool._load_system_roots = roots_load_scripted
+	roots_load = {failure = TLS_Cert_Pool_Error.Bundle_Oversized}
+	dial := Dial_Config {
+		host     = "example.test",
+		port     = 443,
+		deadline = deadline_after(&r, time.Second),
+	}
+	for round in 1 ..= 2 {
+		target: H3_Target
+		error, tls := h3_target_init(&target, pool, &r, dial)
+		testing.expect_value(t, error, General_Error.Invalid_Config)
+		testing.expect_value(t, tls, TLS_Error(TLS_Cert_Pool_Error.Bundle_Oversized))
+		testing.expect_value(t, roots_load.calls, round)
+		testing.expect(t, !pool._have_system_roots && target.roots == nil)
+	}
+
+	// An empty store: no certificate to trust.
+	roots_load = {calls = roots_load.calls}
+	empty: H3_Target
+	error, tls := h3_target_init(&empty, pool, &r, dial)
+	testing.expect_value(t, error, General_Error.Invalid_Config)
+	testing.expect_value(t, tls, TLS_Error(TLS_General_Error.Invalid_Trust_Roots))
+	testing.expect_value(t, roots_load.calls, 3)
+
+	// The store comes back: loaded once, kept for the next dials.
+	roots_load = {calls = roots_load.calls, added = true}
+	for _ in 0 ..< 2 {
+		target: H3_Target
+		error, tls = h3_target_init(&target, pool, &r, dial)
+		testing.expect(t, error == nil && tls == nil, "the dial goes on with the roots")
+		testing.expect(t, pool._have_system_roots)
+	}
+	testing.expect_value(t, roots_load.calls, 4)
+	// The cause reaches h3_exchange_failure through the failure detail.
+	testing.expect_value(
+		t,
+		h3_failure_cause({error = General_Error.Invalid_Config, tls = TLS_Cert_Pool_Error.Bundle_Oversized}),
+		Error(TLS_Cert_Pool_Error.Bundle_Oversized),
+	)
+}
+
 // The server name an HTTP/3 dial takes is bounded as the TCP dial bounds its
 // host (DIAL_HOST_MAX, 253 octets, RFC 1035 section 2.3.4), so a name is
 // refused or accepted the same whatever the protocol; before, HTTP/3 took up
@@ -512,7 +583,7 @@ h3_target_bounds_the_name_as_the_tcp_dial_does :: proc(t: ^testing.T) {
 			deadline = deadline_after(&r, time.Second),
 			tls      = Dial_TLS{root_cas = &roots},
 		}
-		error := h3_target_init(&target, pool, &r, dial)
+		error, _ := h3_target_init(&target, pool, &r, dial)
 		if size > DIAL_HOST_MAX {
 			testing.expect_value(t, error, General_Error.Invalid_Config)
 		} else {

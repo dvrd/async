@@ -97,6 +97,9 @@ H3_Pool :: struct {
 	_mutex:             sync.Mutex,
 	_system_roots:      Cert_Pool,
 	_have_system_roots: bool,
+	// Loads the system roots into _system_roots: cert_pool_load_system when
+	// nil. A test sets one that fails, which no readable trust store can.
+	_load_system_roots: proc(pool: ^Cert_Pool) -> (bool, TLS_Error),
 	_config:            H3_Pool_Config,
 	_allocator:         mem.Allocator,
 	_self:              ^H3_Pool,
@@ -130,6 +133,11 @@ H3_Failure_Detail :: struct {
 	// What the capsule reported.
 	client:        http3.Client_Error,
 	decode:        Coding_Decode_Error,
+	// The trust store's failure when the system roots could not be loaded
+	// for the dial (error is .Invalid_Config then): the store's own error,
+	// or TLS_General_Error.Invalid_Trust_Roots for a store without a
+	// certificate.
+	tls:           TLS_Error,
 	// The HTTP/3 error code of the peer's stream reset, when it reset the
 	// exchange's or tunnel's stream (.Peer_Reset); zero otherwise.
 	peer_code:     u64,
@@ -154,6 +162,9 @@ h3_failure_cause :: proc(f: H3_Failure_Detail) -> Error {
 	}
 	if f.http != nil && f.http != .IO_Failed && f.http != .Deadline_Failed {
 		return http_cause(f.http)
+	}
+	if f.tls != nil {
+		return tls_cause(f.tls)
 	}
 	#partial switch f.client {
 	case .Certificate:
@@ -373,9 +384,9 @@ h3_exchange_begin :: proc(
 	context.allocator = x._allocator
 	sync.atomic_add(&p._users, 1)
 
-	if error := h3_target_init(&x._target, p, task.runtime, dial); error != nil {
+	if error, tls := h3_target_init(&x._target, p, task.runtime, dial); error != nil {
 		h3_exchange_free(x)
-		return h3_exchange_begin_failed(x, error, {})
+		return h3_exchange_begin_failed(x, error, {tls = tls})
 	}
 	pushed_length, built := h3_exchange_fields(x, request^, content_length)
 	if built != nil {
@@ -880,9 +891,10 @@ h3_tunnel_open :: proc(
 	}
 	context.allocator = t._allocator
 	sync.atomic_add(&p._users, 1)
-	if error := h3_target_init(&t._target, p, task.runtime, dial); error != nil {
+	if error, tls := h3_target_init(&t._target, p, task.runtime, dial); error != nil {
 		h3_tunnel_free(t)
 		t._error = error
+		t._failure = {tls = tls}
 		return error
 	}
 	url := strings.concatenate({"https://", authority, path}, context.temp_allocator)
@@ -1411,18 +1423,22 @@ H3_Target :: struct {
 }
 
 // The dial settings an exchange or tunnel needs: server name, port, deadline
-// and roots (the pool's system roots when dial.tls.root_cas is nil).
+// and roots (the pool's system roots when dial.tls.root_cas is nil). The
+// system roots are loaded once, at the first dial that needs them; a load
+// that fails, or finds no certificate, fails that dial with .Invalid_Config
+// and the store's error as cause (docs/errors.md row 16), as the TCP dial
+// fails through the TLS capsule, and the next dial tries the store again.
 @(private)
-h3_target_init :: proc(target: ^H3_Target, p: ^H3_Pool, r: ^Runtime, dial: Dial_Config) -> Error {
+h3_target_init :: proc(target: ^H3_Target, p: ^H3_Pool, r: ^Runtime, dial: Dial_Config) -> (Error, TLS_Error) {
 	if dial.deadline == {} || !deadline_valid(r, dial.deadline) || dial.port <= 0 || dial.port > 65535 || dial.host == "" {
-		return General_Error.Invalid_Config
+		return General_Error.Invalid_Config, nil
 	}
 	settings := dial.tls.? or_else Dial_TLS{}
 	name := settings.server_name if settings.server_name != "" else dial.host
 	if len(name) > DIAL_HOST_MAX {
 		// The TCP dial's bound (RFC 1035 section 2.3.4), so a name is
 		// accepted or refused the same on every protocol.
-		return General_Error.Invalid_Config
+		return General_Error.Invalid_Config, nil
 	}
 	target.tls = settings
 	target.port = dial.port
@@ -1431,20 +1447,28 @@ h3_target_init :: proc(target: ^H3_Target, p: ^H3_Pool, r: ^Runtime, dial: Dial_
 		target.roots = settings.root_cas.roots[:settings.root_cas.count]
 	} else {
 		sync.lock(&p._mutex)
+		defer sync.unlock(&p._mutex)
 		if !p._have_system_roots {
-			if added, _ := cert_pool_load_system(&p._system_roots); added {
-				p._have_system_roots = true
+			load := p._load_system_roots if p._load_system_roots != nil else cert_pool_load_system
+			added, failure := load(&p._system_roots)
+			if failure != nil || !added {
+				// What a partial load added is dropped: the next dial
+				// loads the store whole again.
+				cert_pool_destroy(&p._system_roots)
+				p._system_roots = {}
+				if failure == nil {
+					failure = TLS_General_Error.Invalid_Trust_Roots
+				}
+				return General_Error.Invalid_Config, failure
 			}
+			p._have_system_roots = true
 		}
-		if p._have_system_roots {
-			target.roots = p._system_roots.roots[:p._system_roots.count]
-		}
-		sync.unlock(&p._mutex)
+		target.roots = p._system_roots.roots[:p._system_roots.count]
 	}
 	// The name is copied with the fields (h3_target_fields).
 	target.name = name
 
-	return {}
+	return {}, nil
 }
 
 // Builds the request's field section with http.request_fields (plus
