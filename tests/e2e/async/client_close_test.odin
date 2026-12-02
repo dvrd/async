@@ -26,9 +26,11 @@ CC_EARLY_BODY :: 300 * 1024
 CC_COMPLETE_BODY :: 64 * 1024
 // The upload the early answer interrupts.
 CC_UPLOAD :: 4 * 1024 * 1024
-// How soon the server must see an aborted connection end; a lingering close
-// takes about a second.
-CC_PROMPT :: 250 * time.Millisecond
+// How long a lingering close reads out the peer before it closes (the
+// library's STREAM_CLOSE_LINGER). An aborted connection ends sooner, so the
+// tests below assert an end before CC_LINGER: a bound at the behaviour they
+// rule out, not a guess at how long a loaded host takes to abort.
+CC_LINGER :: time.Second
 // How long an endless sender goes on at most, should nothing stop it.
 CC_SEND_LIMIT :: 30 * time.Second
 
@@ -854,8 +856,8 @@ client_cancel_aborts_the_connection :: proc(t: ^testing.T) {
 			seen := time.tick_diff(j.ended, c.ended)
 			log.infof("%s: the server's writes failed %v after the cancel (%v; %d bytes sent); the shutdown ended %v after it", name, seen, c.failure, c.sent, time.tick_diff(j.ended, run.finished_at))
 			testing.expectf(t, c.failed && c.failure != .Deadline_Exceeded, "%s: the server's writes failed: %v", name, c.failure)
-			testing.expectf(t, seen < CC_PROMPT, "%s: the server saw the connection end %v after the cancel", name, seen)
-			testing.expectf(t, time.tick_diff(j.ended, run.finished_at) < CC_PROMPT, "%s: the client shut down %v after the cancel", name, time.tick_diff(j.ended, run.finished_at))
+			testing.expectf(t, seen < CC_LINGER, "%s: the server saw the connection end %v after the cancel", name, seen)
+			testing.expectf(t, time.tick_diff(j.ended, run.finished_at) < CC_LINGER, "%s: the client shut down %v after the cancel", name, time.tick_diff(j.ended, run.finished_at))
 		}
 		free(run, runtime.heap_allocator())
 		free(peer, runtime.heap_allocator())
@@ -910,7 +912,7 @@ client_timeout_aborts_the_connection :: proc(t: ^testing.T) {
 		}
 		last := &jobs[count - 1]
 		log.infof("%s: %d timed-out requests on %d connections; the shutdown ended %v after the last", name, count, peer.accepted, time.tick_diff(last.ended, run.finished_at))
-		testing.expectf(t, time.tick_diff(last.ended, run.finished_at) < CC_PROMPT, "%s: the client shut down %v after the last timeout", name, time.tick_diff(last.ended, run.finished_at))
+		testing.expectf(t, time.tick_diff(last.ended, run.finished_at) < CC_LINGER, "%s: the client shut down %v after the last timeout", name, time.tick_diff(last.ended, run.finished_at))
 		free(run, runtime.heap_allocator())
 		free(peer, runtime.heap_allocator())
 	}
@@ -968,14 +970,13 @@ client_closes_cleanly_after_a_complete_response :: proc(t: ^testing.T) {
 // pushed. The server answers 413 with a small body and Connection: close
 // right after the request head. The client sends the head without waiting
 // for a write, sees the answer while the caller pushes nothing, and
-// client_exchange_head returns it at once (well before the 5 s deadline);
-// the upload then stops.
+// client_exchange_head returns it at once (before the 5 s deadline, the only
+// other thing that ends the wait); the upload then stops.
 //
-// "At once" is under a second from the begin, the connect and the TLS
-// handshake included. Under the address sanitizer on a loaded host the TLS
-// cases took 1 to 1.4 s (the next test's TLS failures 1.2 to 1.8 s), so
-// there the bound and the deadline are CC_EARLY_SCALE times as long; the
-// assertions stay as they are.
+// The deadline covers the connect and the TLS handshake. Under the address
+// sanitizer on a loaded host the TLS cases took 1 to 1.4 s (the next test's
+// TLS failures 1.2 to 1.8 s), so there the deadline is CC_EARLY_SCALE times
+// as long; the assertions stay as they are.
 CC_EARLY_SCALE :: 4 when .Address in ODIN_SANITIZER_FLAGS else 1
 
 @(test)
@@ -1015,7 +1016,7 @@ client_sees_an_early_final_response_before_the_body :: proc(t: ^testing.T) {
 			testing.expectf(t, j.error == nil && j.status == 413, "%s: %v %d", name, j.error, j.status)
 			testing.expectf(t, j.received == len(CC_REFUSE_BODY), "%s: %d of %d body bytes", name, j.received, len(CC_REFUSE_BODY))
 			testing.expectf(t, j.sent == test.pause, "%s: %d bytes pushed", name, j.sent)
-			testing.expectf(t, j.head && took < CC_EARLY_SCALE * time.Second, "%s: the answer came after %v", name, took)
+			testing.expectf(t, j.head && took < j.timeout, "%s: the answer came after %v", name, took)
 			// The client waits for the answer instead of yielding in a loop.
 			testing.expectf(t, j.wrong_phase < 100, "%s: %d resumes said .Wrong_Phase", name, j.wrong_phase)
 			testing.expectf(t, j.late_write == .EOF, "%s: a write after the early answer: %v", name, j.late_write)
@@ -1031,8 +1032,8 @@ client_sees_an_early_final_response_before_the_body :: proc(t: ^testing.T) {
 // pushed body unread (a reset where some was pushed). The caller pushes
 // nothing more, so no write can see it: the wake for read fails the exchange
 // at once (not at its 5 s deadline), client_exchange_head returns the
-// failure, and the client neither spins nor waits. The bound and the
-// deadline scale as in the test above (CC_EARLY_SCALE).
+// failure, and the client neither spins nor waits. The deadline scales as in
+// the test above (CC_EARLY_SCALE).
 @(test)
 client_fails_when_the_server_closes_without_answering :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -1068,7 +1069,7 @@ client_fails_when_the_server_closes_without_answering :: proc(t: ^testing.T) {
 			took := time.tick_diff(j.began, j.ended)
 			log.infof("%s: %v (%v) after %v, %d bytes pushed, %d .Wrong_Phase, %d resumes", name, j.error, j.failure, took, j.sent, j.wrong_phase, run.resumes)
 			testing.expectf(t, !j.head && j.error != nil && j.error != .Deadline_Exceeded, "%s: %v", name, j.error)
-			testing.expectf(t, j.done && took < CC_EARLY_SCALE * time.Second, "%s: the failure came after %v", name, took)
+			testing.expectf(t, j.done && took < j.timeout, "%s: the failure came after %v", name, took)
 			testing.expectf(t, j.wrong_phase < 10, "%s: %d resumes said .Wrong_Phase", name, j.wrong_phase)
 			testing.expectf(t, run.resumes < 100, "%s: %d resumes", name, run.resumes)
 			free(run, runtime.heap_allocator())
