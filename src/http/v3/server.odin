@@ -2142,7 +2142,12 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 				return false
 			}
 
+			// An unknown or reserved type: reading is aborted with
+			// H3_STREAM_CREATION_ERROR (RFC 9114 section 6.2), so the peer
+			// stops sending and the slot goes back at the next recycle
+			// instead of waiting for the peer's FIN.
 			if class == .Grease {
+				_ = quic.stop_sending_with_error(&state.transport, slot.id, u64(Error_Code.H3_Stream_Creation_Error))
 				slot.discard = true
 			}
 		}

@@ -347,7 +347,10 @@ live_recycle_streams :: proc(s: ^Live) {
 
 		for &buffer in s.transport.bufs {
 			if buffer.used && buffer.id == slot.id {
-				open = true
+				// A unidirectional stream this endpoint asked to stop (an
+				// unknown type) is read no further: its slot goes back now,
+				// and what still arrives is dropped (live_stream_abandoned).
+				open = slot.id & 2 == 0 || !buffer.want_stop
 				break
 			}
 		}
@@ -361,8 +364,9 @@ live_recycle_streams :: proc(s: ^Live) {
 	}
 }
 
-// A bidirectional stream this endpoint has reset and asked to stop, and for
-// which it holds no slot: a request it refused or gave up.
+// A stream of the peer this endpoint gave up and holds no slot for: a
+// request it reset and asked to stop (refused or given up), or a
+// unidirectional stream of an unknown type it asked to stop.
 live_stream_abandoned :: proc(s: ^Live, id: u64) -> bool {
 	for &slot in s.in_streams {
 		if slot.used && slot.id == id {
@@ -372,6 +376,10 @@ live_stream_abandoned :: proc(s: ^Live, id: u64) -> bool {
 
 	for &buffer in s.transport.bufs {
 		if buffer.used && buffer.id == id {
+			if id & 2 != 0 {
+				return buffer.want_stop
+			}
+
 			return buffer.reset && buffer.want_stop
 		}
 	}
@@ -434,10 +442,11 @@ live_receive_application :: proc(s: ^Live) {
 
 		after = id
 
-		// A request already turned away, or reset and given up, stays so: what
-		// still arrives for it is dropped, and it never gets a slot again, even
-		// when one has become free in the meantime.
-		if id & 2 == 0 && live_stream_abandoned(s, id) {
+		// A request already turned away, or reset and given up, stays so, as
+		// does a unidirectional stream of an unknown type: what still arrives
+		// for it is dropped, and it never gets a slot again, even when one
+		// has become free in the meantime.
+		if live_stream_abandoned(s, id) {
 			live_stream_drop(s, id)
 			continue
 		}
@@ -1506,6 +1515,13 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 
 				die(s, "response fin")
 				return
+			}
+
+			// A refused request was answered without reading the rest of it:
+			// with the response complete, the client is asked to stop
+			// sending what is left (RFC 9114 section 4.1, H3_NO_ERROR).
+			if slot.refused != 0 && !slot.fin {
+				_ = quic.stop_sending_with_error(&s.transport, slot.id, u64(Error_Code.H3_No_Error))
 			}
 
 			slot.request.completed = true

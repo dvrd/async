@@ -1648,3 +1648,139 @@ h3_reset_without_stop_sending_cancels_only_its_request :: proc(t: ^testing.T) {
 	testing.expect_value(t, sync.atomic_load(&server.calls), 1)
 	testing.expect_value(t, sync.atomic_load(&server.releases), 1)
 }
+
+// A unidirectional stream of an unknown or reserved type is not read to its
+// end: the server aborts reading it with STOP_SENDING H3_STREAM_CREATION_ERROR
+// (RFC 9114 section 6.2) and gives its slot back without waiting for the
+// peer's FIN, so open-ended grease streams cannot hold the slot table. What
+// still arrives on it is dropped and the connection goes on.
+@(test)
+h3_unknown_unidirectional_stream_is_stopped_and_freed :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = abuse_handler,
+		on_request_user      = server,
+		on_request_release   = abuse_release,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	c := abuse_connect(t, server, pool, port, roots)
+
+	// The client's control and QPACK streams are 2, 6 and 10: 14 is next. Its
+	// type 0x21 is reserved (0x1f * 0 + 0x21); no FIN follows.
+	grease := u64(14)
+	n, e := quic.write(&c.transport, grease, []u8{0x21, 'g', 'r', 'e', 'a', 's', 'e'}, false)
+	testing.expect(t, n == 7 && e == .None)
+	stopped := false
+	start := time.now()
+	for time.since(start) < 2 * time.Second && !stopped {
+		abuse_drive(c, false)
+		listener_step(&server.listener)
+		_, stopped = quic.receive_stop_error(&c.transport, grease)
+		thread.yield()
+	}
+	testing.expect(t, stopped, "no STOP_SENDING for the unknown stream type")
+	code, _ := quic.receive_stop_error(&c.transport, grease)
+	testing.expect_value(t, code, u64(Error_Code.H3_Stream_Creation_Error))
+
+	freed := false
+	start = time.now()
+	for time.since(start) < 2 * time.Second && !freed {
+		abuse_drive(c, false)
+		listener_step(&server.listener)
+		held, alive := abuse_slot_held(&server.listener, grease)
+		testing.expect(t, alive, "the connection ended")
+		freed = !held
+		thread.yield()
+	}
+	testing.expect(t, freed, "the unknown stream kept its slot")
+
+	// The connection serves the next request.
+	answered := false
+	testing.expect(t, abuse_get(c, 4, "/"))
+	scratch: [256]u8
+	start = time.now()
+	for time.since(start) < 2 * time.Second && !answered {
+		abuse_drive(c, false)
+		listener_step(&server.listener)
+		_, answered, _ = quic.read(&c.transport, 4, scratch[:])
+		thread.yield()
+	}
+	testing.expect(t, answered, "the next request was not answered")
+	_, alive := abuse_slot_held(&server.listener, 4)
+	testing.expect(t, alive, "the connection ended")
+}
+
+// A request refused before it was read whole (here a HEADERS frame larger
+// than the stream buffer: 431) gets its response and then STOP_SENDING
+// H3_NO_ERROR, so the client stops uploading what the server will not read
+// (RFC 9114 section 4.1). The response itself is complete: FIN, no reset.
+@(test)
+h3_refused_request_is_answered_then_stopped :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = abuse_handler,
+		on_request_user      = server,
+		on_request_release   = abuse_release,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	c := abuse_connect(t, server, pool, port, roots)
+	sync.atomic_store(&server.calls, 0)
+
+	// HEADERS announcing 100000 octets (varint 0x800186a0), a few sent.
+	head := [?]u8{0x01, 0x80, 0x01, 0x86, 0xa0, 0x00, 0x00, 0xd1}
+	n, e := quic.write(&c.transport, 4, head[:], false)
+	testing.expect(t, n == len(head) && e == .None)
+	response: [512]u8
+	got := 0
+	fin, stopped := false, false
+	start := time.now()
+	for time.since(start) < 2 * time.Second && !(fin && stopped) {
+		abuse_drive(c, false)
+		listener_step(&server.listener)
+		if !fin {
+			read, end, _ := quic.read(&c.transport, 4, response[got:])
+			got += read
+			fin = end
+		}
+		_, stopped = quic.receive_stop_error(&c.transport, 4)
+		thread.yield()
+	}
+	testing.expect(t, fin, "the refusal did not end with FIN")
+	testing.expect(t, got > 0, "no response")
+	_, reset := quic.receive_reset_error(&c.transport, 4)
+	testing.expect(t, !reset, "the response was reset")
+	testing.expect(t, stopped, "no STOP_SENDING after the refusal")
+	code, _ := quic.receive_stop_error(&c.transport, 4)
+	testing.expect_value(t, code, u64(Error_Code.H3_No_Error))
+	testing.expect_value(t, sync.atomic_load(&server.calls), 0)
+	_, alive := abuse_slot_held(&server.listener, 4)
+	testing.expect(t, alive, "the connection ended")
+}
