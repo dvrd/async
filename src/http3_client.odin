@@ -1554,10 +1554,10 @@ h3_target_free :: proc(target: ^H3_Target, allocator: mem.Allocator) {
 @(private)
 h3_exchange_fields :: proc(x: ^H3_Exchange, request: http.Request, content_length: i64) -> (i64, http.Error) {
 	// A caller's accept-encoding is sent as given and turns decoding off for
-	// the exchange; a Range request offers no coding.
+	// the exchange; a Range request offers identity alone (h2_request_accept).
 	caller_accept, ranged := http.request_coding_fields(request.headers)
 	x._decode_off = caller_accept
-	accept := "" if ranged else h2_accept_encoding(x._pool._config.decode)
+	accept := h2_request_accept(ranged, h2_accept_encoding(x._pool._config.decode))
 	if error := h3_target_fields(&x._target, request, content_length, "", accept); error != nil {
 		return -1, error
 	}

@@ -117,6 +117,17 @@ h2_client_fields_never_index_credentials :: proc(t: ^testing.T) {
 	}
 }
 
+// A Range request offers identity alone, as the HTTP/1.1 encoder writes it
+// (request_accept_encoding_value of an empty set); any other request offers
+// the client's codings, or nothing when it decodes none.
+@(test)
+h2_request_accept_offers_identity_for_a_range :: proc(t: ^testing.T) {
+	testing.expect_value(t, h2_request_accept(true, "br, gzip"), "identity")
+	testing.expect_value(t, h2_request_accept(true, ""), "identity")
+	testing.expect_value(t, h2_request_accept(false, "br, gzip"), "br, gzip")
+	testing.expect_value(t, h2_request_accept(false, ""), "")
+}
+
 // With codings to decode, accept-encoding is added when the request has none,
 // and the caller's own is kept otherwise.
 @(test)

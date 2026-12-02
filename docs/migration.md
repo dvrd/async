@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### A Range request offers `accept-encoding: identity` over HTTP/2 and HTTP/3 too
+
+A request with a `Range` field and no `Accept-Encoding` of its own went out with `Accept-Encoding: identity` over HTTP/1.1 and with no `accept-encoding` at all over HTTP/2 and HTTP/3, so a server that reads an absent field as "any coding" could compress the 200 it answers in place of the range over two protocols and not the third (RFC 9110 section 15.3.7: the range of a coded representation cannot be decoded alone). The HTTP/2 and HTTP/3 clients, and the unified client over them, now send `accept-encoding: identity` for a Range request, as HTTP/1.1 does. A caller's own `Accept-Encoding` is still sent as given. **Hosts check:** nothing.
+
 ### HTTP/3 takes an empty `:path` for a scheme other than http or https
 
 `section_check` refused an empty `:path` for every scheme, while RFC 9114 section 4.3.1 forbids it for `http` and `https` URIs only, in the words of RFC 9113 section 8.3.1, which the HTTP/2 check follows: a request with `:scheme: custom+v1` and an empty `:path` was H3_MESSAGE_ERROR over HTTP/3 and delivered over HTTP/2. HTTP/3 now takes it as HTTP/2 does; an http or https request still needs a `:path` starting with `/` (or `*` for OPTIONS). **Hosts check:** a handler that serves other schemes over HTTP/3 may see `request_path` empty, as it could over HTTP/2.

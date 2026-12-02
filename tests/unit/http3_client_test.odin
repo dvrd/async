@@ -102,6 +102,21 @@ h3_exchange_fields_follow_request_fields :: proc(t: ^testing.T) {
 	}
 	h3_target_free(&x._target, p._allocator)
 
+	// A Range request offers identity alone, as over HTTP/1.1 and HTTP/2.
+	x._target.name = "example.invalid"
+	ranged := request
+	ranged.headers = {{"Range", "bytes=0-99"}}
+	_, error = h3_exchange_fields(x, ranged, -1)
+	testing.expect(t, error == nil, "built")
+	accept := ""
+	for field in x._target.fields {
+		if field.name == "accept-encoding" {
+			accept = field.value
+		}
+	}
+	testing.expect_value(t, accept, "identity")
+	h3_target_free(&x._target, p._allocator)
+
 	// HTTP/3 is https only.
 	x._target.name = "example.invalid"
 	plain := request

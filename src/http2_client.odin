@@ -661,7 +661,7 @@ h2_exchange_begin :: proc(
 	// A caller's accept-encoding is sent as given and turns decoding off for
 	// the exchange; a Range request offers no coding.
 	caller_accept, ranged := http.request_coding_fields(request.headers)
-	accept := "" if ranged else c._accept
+	accept := h2_request_accept(ranged, c._accept)
 	count, mapped := h2_client_fields(d.fields, d.names, c._headers, request^, content_length, "", accept)
 	if mapped != nil {
 		return h2_fields_error(mapped)
@@ -1254,6 +1254,17 @@ h2_accept_encoding :: proc(decode: bit_set[Coding]) -> string {
 	}
 
 	return ""
+}
+
+// The accept-encoding a request without its own advertises over HTTP/2 and
+// HTTP/3: accept, the codings the client decodes (h2_accept_encoding; "" adds
+// no field), or identity alone for a Range request, as the HTTP/1.1 encoder
+// writes it (RFC 9110 section 15.3.7: the range of a coded representation
+// cannot be decoded alone, and an absent field would let the server code a
+// 200 it answers in place of the range).
+@(private)
+h2_request_accept :: proc(ranged: bool, accept: string) -> string {
+	return "identity" if ranged else accept
 }
 
 // Builds a request's field section in fields (surf h2_fields and h2_field,
