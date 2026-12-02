@@ -37,6 +37,27 @@ e2e_shutdown_hook :: proc(f: ^E2E) {
 	}
 }
 
+// Whether the listener still holds the connection. A dead one only waits for
+// the listener's next step to free its slot, and one in its closing period
+// (three probe timeouts) is done. listener_occupied leaves out the first but
+// not the second, so subtracting the second from it counted a connection that
+// was both twice, and the test saw -1 connections between the step that
+// closed one and the step that freed its slot.
+e2e_shutdown_holds :: proc(peer: ^Live) -> bool {
+	return !peer.dead && peer.transport.phase != .Draining && peer.transport.phase != .Closed
+}
+e2e_shutdown_held :: proc(s: ^Listener) -> int {
+	count := 0
+
+	for peer in s.peers {
+		if peer != nil && e2e_shutdown_holds(peer) {
+			count += 1
+		}
+	}
+
+	return count
+}
+
 e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: bool) {
 	f := new(E2E)
 	defer free(f)
@@ -91,8 +112,35 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 		started = time.now()
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, budget = 3 * time.Second, result = result)
 	} else {
-		// Let the GOAWAY reach the idle client's socket.
-		time.sleep(100 * time.Millisecond)
+		// The GOAWAY reaches the idle client before the next request. A
+		// request the client sends before it took the GOAWAY in is served on
+		// the old connection, as it should be (live_begin_shutdown), so the
+		// test waits for the client to have it, not for a guessed time: the
+		// listener's thread may not run the hook for longer than any such
+		// guess under load.
+		until := time.time_add(time.now(), 3 * time.Second)
+		received := false
+
+		for !received && time.diff(time.now(), until) > 0 {
+			e2e_pump(pool)
+
+			for slot in pool.slots {
+				if slot.client != nil && slot.client.shutdown.received {
+					received = true
+				}
+			}
+
+			time.sleep(2 * time.Millisecond)
+		}
+
+		sync.lock(&f.lock)
+		fired := hook.fired
+		sync.unlock(&f.lock)
+
+		if !testing.expectf(t, received, "%s: the idle client never took in the GOAWAY (shutdown ran %v)", what, fired) {
+			return
+		}
+
 		started = time.now()
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, budget = 3 * time.Second, result = result)
 	}
@@ -124,15 +172,15 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 
 	// The drained connection goes away on both ends without an error.
 	until := time.time_add(time.now(), 3 * time.Second)
+	want := 1 if mode == .Peer_Goaway else 0
 
 	for time.diff(time.now(), until) > 0 {
 		_ = pool_maintain(pool, time.time_add(time.now(), 50 * time.Millisecond))
 		e2e_pump(pool)
 		sync.lock(&f.lock)
 		pending := listener_pending(&f.listener)
-		peers := listener_occupied(&f.listener)
+		peers := e2e_shutdown_held(&f.listener)
 		sync.unlock(&f.lock)
-		want := 1 if mode == .Peer_Goaway else 0
 
 		if !pending && peers <= want {
 			break
@@ -142,24 +190,22 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 	}
 
 	sync.lock(&f.lock)
-	peers := listener_occupied(&f.listener)
+	peers := e2e_shutdown_held(&f.listener)
 	draining := 0
 
 	for peer in f.listener.peers {
-		// A connection in its closing period (three probe timeouts) is done.
-		if peer != nil && (peer.transport.phase == .Draining || peer.transport.phase == .Closed) {
-			peers -= 1
+		if peer == nil || !e2e_shutdown_holds(peer) {
 			continue
 		}
 
-		if peer != nil && peer.draining {
+		if peer.draining {
 			draining += 1
 			fmt.eprintfln("%s: drained connection still open: goaway sent %v pending %v close_started %v phase %v", what, peer.shutdown.sent, peer.shutdown.pending, peer.shutdown.close_started, peer.transport.phase)
 		}
 	}
 
 	testing.expectf(t, draining == 0, "%s: %d drained connections are still held by the server", what, draining)
-	testing.expectf(t, peers == (1 if mode == .Peer_Goaway else 0), "%s: the server holds %d connections after the drain", what, peers)
+	testing.expectf(t, peers == want, "%s: the server holds %d connections after the drain", what, peers)
 	testing.expectf(t, f.live == 0, "%s: %d handler calls unreleased", what, f.live)
 	testing.expectf(t, f.death_count == 0, "%s: the server ended a connection: %v", what, f.deaths[:f.death_count])
 	sync.unlock(&f.lock)
