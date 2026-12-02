@@ -102,6 +102,8 @@ Dial_Stall_Client :: struct {
 	flight:   bool,
 	begun:    time.Tick,
 	stalled:  bool,
+	// The server's flight was readable when the stalled task looked.
+	queued:   bool,
 	step:     enum {
 		Begin,
 		Handshake,
@@ -134,6 +136,16 @@ dial_stall_client_resume :: proc(data: rawptr) -> Resume_Result {
 					past := DIAL_STALL_DEADLINE + DIAL_STALL_PAST - time.tick_since(s.begun)
 					if past > 0 {
 						time.sleep(past)
+					}
+					// The server's flight is in the socket before the task
+					// looks (its own task may be late too); nothing drives
+					// this Stream meanwhile, so the probe sees it.
+					for s.flight && time.tick_since(s.begun) < DIAL_STALL_DEADLINE + 20 * time.Second {
+						if probe, _ := connection_probe_stream(&b.transport); probe == .Data {
+							s.queued = true
+							break
+						}
+						time.sleep(10 * time.Millisecond)
 					}
 				}
 			}
@@ -253,7 +265,7 @@ dial_tls_handshake_takes_queued_input_before_its_deadline :: proc(t: ^testing.T)
 	testing.set_fail_timeout(t, 60 * time.Second)
 	client := dial_stall_run(t, true)
 	defer free(client)
-	testing.expect(t, client.stalled, "the client's task was held past its deadline")
+	testing.expect(t, client.stalled && client.queued, "the client's task was held past its deadline with the server's flight in its socket")
 	testing.expectf(t, client.done && client.error == nil, "the handshake completed from the queued flight: %v", client.error)
 }
 

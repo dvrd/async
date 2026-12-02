@@ -374,8 +374,9 @@ Held_Client :: struct {
 	// Set (atomically) when the Finished is about to be written.
 	holding_now: bool,
 	// Posted when the Finished is about to be written; the write waits on
-	// release.
-	holding, release: sync.Sema,
+	// release; written is posted once the released write returned (the
+	// Finished is in the server's socket).
+	holding, release, written: sync.Sema,
 	handshake:  tls.Error,
 	done:       sync.Sema,
 	worker:     ^thread.Thread,
@@ -397,6 +398,9 @@ held_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
 		intrinsics.atomic_store(&h.holding_now, true)
 		sync.post(&h.holding)
 		_ = sync.sema_wait_with_timeout(&h.release, 20 * time.Second)
+		n, error := h.inner.write(h.inner.data, src)
+		sync.post(&h.written)
+		return n, error
 	}
 	return h.inner.write(h.inner.data, src)
 }
@@ -452,8 +456,10 @@ Stall_Server :: struct {
 	stream:    async.Stream,
 	config:    async.Accept_TLS_Config,
 	client:    ^Held_Client,
-	// Whether the client's Finished is sent before the stall.
+	// Whether the client's Finished is sent before the stall, and whether its
+	// write returned before the task looked.
 	send_finished: bool,
+	written:       bool,
 	begun:     time.Tick,
 	stalled:   bool,
 	step:      enum {
@@ -487,7 +493,10 @@ stall_server_resume :: proc(data: rawptr) -> async.Resume_Result {
 				// the deadline before it looks.
 				s.stalled = true
 				if s.send_finished {
+					// The Finished goes now, and is in the socket before the
+					// task looks: the client's thread may itself be late.
 					sync.post(&s.client.release)
+					s.written = sync.sema_wait_with_timeout(&s.client.written, 20 * time.Second)
 				}
 				past := STALL_HANDSHAKE_TIMEOUT + STALL_PAST_DEADLINE - time.tick_since(s.begun)
 				if past > 0 {
@@ -593,7 +602,7 @@ accept_tls_handshake_takes_queued_input_before_its_deadline :: proc(t: ^testing.
 	server, client := stall_run(t, true)
 	defer free(server, runtime.heap_allocator())
 	defer free(client, runtime.heap_allocator())
-	testing.expectf(t, server.stalled, "the server's task was held past its deadline")
+	testing.expectf(t, server.stalled && server.written, "the server's task was held past its deadline with the Finished in its socket")
 	testing.expectf(t, server.error == nil && server.handshakes == 1, "the handshake completed from the queued Finished: %v", server.error)
 	testing.expectf(t, client.handshake == nil, "client handshake: %v", client.handshake)
 }
