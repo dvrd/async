@@ -1935,6 +1935,56 @@ handshake_ack_delay_adjusts_the_rtt_sample :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.client.model.smoothed_rtt, (7 * before + adjusted) / 8)
 }
 
+// A server that fails on the client's first flight, before it has Handshake
+// keys, still sends a CONNECTION_CLOSE, in an Initial packet (RFC 9000 section
+// 10.2.3), so the client learns why instead of retrying until its idle
+// timeout. It used to close its model at once and send nothing.
+@(test)
+failure_before_handshake_keys_closes_in_the_initial_space :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	// The client's first Initial carries HANDSHAKE_DONE, which no Initial
+	// packet may (section 12.4): PROTOCOL_VIOLATION before any key is armed.
+	packet: [1200]u8
+	pn := p.client.model.spaces[0].next_send
+	header := quic.Long_Header {
+		kind                 = .Initial,
+		destination_id       = p.server.local_cid[:p.server.local_cid_len],
+		source_id            = p.client.local_cid[:p.client.local_cid_len],
+		packet_number        = u32(pn),
+		packet_number_length = 4,
+		length_width         = 2,
+	}
+	// The header's size does not depend on the length it carries.
+	hn, _, he := quic.long_header_encode_v1(packet[:], header)
+	testing.expect_value(t, he, .None)
+	plain := make([]u8, len(packet) - hn - 16)
+	defer delete(plain)
+	plain[0] = 0x1e
+	header.ciphertext_length = u64(len(plain) + 16)
+	hn, _, he = quic.long_header_encode_v1(packet[:], header)
+	testing.expect_value(t, he, .None)
+	n, se := quic.handshake_payload_seal(&p.client.hs, packet[hn:], packet[:hn], plain, .Initial, pn)
+	testing.expect_value(t, se, .None)
+	testing.expect_value(t, hn + n, len(packet))
+	testing.expect_value(t, quic.handshake_header_protection_apply(&p.client.hs, packet[:], .Initial), .None)
+	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), 1, packet[:]), .Protocol)
+	testing.expect_value(t, p.server.phase, .Failed)
+	testing.expect(t, !p.server.model.handshake_armed, "no Handshake keys yet")
+	out: [1500]u8
+	m, e := quic.pump(p.server, i64(p.link.now), out[:])
+	testing.expect_value(t, e, .None)
+	testing.expect(t, m > 0, "a CONNECTION_CLOSE goes out")
+	if m > 0 {
+		testing.expect(t, out[0] & 0xf0 == 0xc0, "an Initial packet")
+		testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, out[:m]), .None)
+		testing.expect_value(t, p.client.phase, .Draining)
+		testing.expect(t, p.client.peer_closed && p.client.peer_close_error == 0xa)
+	}
+	m, e = quic.pump(p.server, i64(p.link.now), out[:])
+	testing.expect(t, m == 0 && e == .Failed)
+}
+
 @(test)
 conn_local_migration_waits_for_client_handshake_confirmation :: proc(t: ^testing.T) {
 	p := migration_pair(t)

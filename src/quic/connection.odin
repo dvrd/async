@@ -902,6 +902,14 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		}
 		return result
 	}
+	// An authenticated datagram's bytes count toward the peer's address
+	// validation budget (RFC 9000 section 8.1) whether or not its packet is
+	// taken, so a server that refuses the client's first flight can still
+	// afford its CONNECTION_CLOSE; recovery_receive counts the ones it admits.
+	counted := false
+	defer if !counted {
+		note_unparsed(c, path, len(datagram))
+	}
 	if fields.reserved_bits != 0 {
 		fail(c, "authenticated reserved bits")
 		return .Protocol
@@ -999,6 +1007,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		fail(c, "shadow")
 		return .Protocol
 	}
+	counted = true
 	if err := recovery_receive(&c.model, now, model_path, shadow[:len(datagram)]); err != .None && err != .Closed {
 		if err == .Discarded {
 			return .None
@@ -1229,9 +1238,11 @@ fail :: proc(c: ^Connection, reason: string, code: u64 = 0xa) {
 	c.phase = .Failed
 	c.reason = reason
 	c.fail_code = code
-	// With Handshake or 1-RTT keys the peer can read a CONNECTION_CLOSE, so the
-	// model stays open until pump sends it (RFC 9000 section 10.2).
-	if !c.model.closed && (c.model.handshake_armed || c.model.handshake_confirmed) {
+	// The model stays open until pump sends one CONNECTION_CLOSE (RFC 9000
+	// section 10.2). send_close_with seals it in the highest space with keys:
+	// Initial keys exist from the first packet on, so a server that refuses
+	// the client's first flight still tells it why (section 10.2.3).
+	if !c.model.closed {
 		c.fail_close_pending = true
 	} else {
 		c.model.closed = true
