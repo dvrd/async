@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### Two DNS families over TCP read their answers one at a time
+
+A `Both_A_First` or `Both_AAAA_First` query whose UDP answers were both truncated (TC, or larger than `rx`: common for a name with large RRsets, since the resolver sends no EDNS) asked both families again over TCP, and both read their answers into the query's one `rx`. When either answer arrived in more than one segment (an answer over one segment, or a server that writes the 2-byte length on its own), one family's bytes overwrote the other's, and the families ended `Malformed` on every server although each answered correctly. A family's TCP answer now waits in its socket while part of the other family's is in `rx`, as a UDP answer already did. **Hosts check:** nothing.
+
 ### A TLS listener answers a plaintext HTTP request with a 400
 
 A client that sent plaintext HTTP to a TLS port (an `http://` URL on 443, say) got an unexpected_message alert and a close, which it shows as a garbled response or a reset. When the first bytes where the ClientHello was due are an HTTP request line (a method and a space, or a long method's first five letters), `Server_Async_Conn`, and so `accept_tls` and the unified `Server`, now writes `HTTP/1.0 400 Bad Request` with the body `Client sent an HTTP request to an HTTPS server.` in place of the alert, and closes, as Go's net/http does. The handshake still fails: the cause is new `tls.Record_Error.Plaintext_HTTP`, which `server_async_failure` reports as `Protocol_Error.Unexpected_Message`, as before. Other bytes that are not TLS still get the alert. **Hosts check:** nothing, unless a log or a test matched the alert for this case.

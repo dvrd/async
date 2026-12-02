@@ -1199,6 +1199,83 @@ dns_truncated_family_asks_again_over_tcp_while_the_other_answers :: proc(t: ^tes
 	}
 }
 
+// Both families' UDP answers are truncated, so both ask again over TCP, and
+// each TCP answer arrives in two segments. rx holds one answer at a time: the
+// second family's bytes wait in its socket until the first family's answer is
+// complete, and the query keeps both families' addresses.
+@(test)
+dns_both_families_over_tcp_read_their_answers_one_at_a_time :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 20 * time.Second)
+		s := new(DNS_Run)
+		defer free(s)
+		if !dns_run_begin(s, .Both_A_First, 2 * time.Second, time.Second) {
+			testing.fail_now(t, "no fake nameserver")
+		}
+		listener, listening := dns_fake_tcp_listen(&s.fake)
+		defer if listening {
+			net.close(listener)
+		}
+		a, aaaa: DNS_Fake_Question
+		ok := listening && dns_run_questions(s, &a, &aaaa)
+		ok = ok && dns_fake_answer(&s.fake, &a, 0, false, 0x8380) && dns_fake_answer(&s.fake, &aaaa, 0, false, 0x8380)
+		// Both families connect, in either order: again[0] is AAAA's question.
+		clients: [2]net.TCP_Socket
+		again: [2]DNS_Fake_Question
+		accepted := 0
+		for ok && accepted < 2 {
+			client, one := dns_fake_tcp_accept(listener, &again[accepted])
+			ok = one
+			if one {
+				clients[accepted] = client
+				accepted += 1
+			}
+		}
+		if ok && again[0].type != 28 {
+			clients[0], clients[1] = clients[1], clients[0]
+			again[0], again[1] = again[1], again[0]
+		}
+		if ok {
+			testing.expect_value(t, again[0].type, 28)
+			testing.expect_value(t, again[1].type, 1)
+			framed: [2][600]u8
+			all: [2][]u8
+			for k in 0 ..< 2 {
+				message := dns_fake_message(&again[k], 0, true)
+				dns_put16(framed[k][:], 0, len(message))
+				copy(framed[k][2:], message)
+				all[k] = framed[k][:2 + len(message)]
+			}
+			// The length and the start of AAAA's answer, then of A's; then the
+			// rest of AAAA's, then of A's.
+			for k in 0 ..< 2 {
+				_, first := net.send_tcp(clients[k], all[k][:9])
+				ok = ok && first == nil
+				time.sleep(100 * time.Millisecond)
+			}
+			for k in 0 ..< 2 {
+				_, rest := net.send_tcp(clients[k], all[k][9:])
+				ok = ok && rest == nil
+				time.sleep(100 * time.Millisecond)
+			}
+		}
+		for client in clients[:accepted] {
+			net.close(client)
+		}
+		if ok {
+			dns_run_wait(s)
+			testing.expect_value(t, s.status, DNS_Status.Success)
+			results := dns_run_results(s)
+			testing.expect_value(t, len(results), 2)
+			if len(results) == 2 {
+				testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V4, 443})
+				testing.expect_value(t, results[1], net.Endpoint{DNS_Fake_V6, 443})
+			}
+		}
+		dns_run_end(t, s, ok)
+	}
+}
+
 // After a truncated UDP answer the family asks the same server over TCP. A
 // TCP answer to another question (a wrong ID), or a connection that ends after
 // the 2-byte length, is that server's failure: nothing else comes on the

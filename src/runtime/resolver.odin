@@ -510,6 +510,15 @@ dns_lane_live :: proc(l: ^DNS_Lane) -> bool {
 	return l._phase == .Sending || l._phase == .Receiving || l._phase == .Connecting
 }
 
+// True while the other family holds rx: part of its TCP answer is there, and
+// the rest is still to be read. Only one family's answer is in rx at a time,
+// whichever transport each reads it over.
+dns_rx_held :: proc(q: ^DNS_Query, i: int) -> bool {
+	other := &q._lanes[1 - i]
+
+	return dns_lane_tcp(other) && other._phase == .Receiving && other._tcp_at > 2
+}
+
 // The query's deadline passed: whatever a family has resolved is the answer.
 dns_expire :: proc(q: ^DNS_Query) -> DNS_Error {
 	for l in q._lanes[:q._lane_count] {
@@ -802,7 +811,7 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 	}
 	// The families share rx: a datagram waits while the other family has part
 	// of its TCP answer there. That family's socket wakes the task.
-	if other := &q._lanes[1 - i]; dns_lane_tcp(other) && other._phase == .Receiving && other._tcp_at > 2 {
+	if dns_rx_held(q, i) {
 		return false
 	}
 	n, peer, error := receive_udp(l._socket, q._work.rx, wait)
@@ -947,6 +956,13 @@ dns_lane_tcp_step :: proc(q: ^DNS_Query, i: int, wait: Deadline) -> bool {
 		return true
 	}
 	for l._tcp_at < 2 || l._tcp_at - 2 < l._tcp_size {
+		// The 2-byte length has its own storage; the answer goes into rx,
+		// which the families share: it waits while the other family has part
+		// of its TCP answer there, as a datagram does. That family's socket
+		// wakes the task, and this family's bytes stay in its socket.
+		if l._tcp_at >= 2 && dns_rx_held(q, i) {
+			return false
+		}
 		dst := l._tcp_length[l._tcp_at:] if l._tcp_at < 2 else q._work.rx[l._tcp_at - 2:l._tcp_size]
 		n, error := read(l._tcp._socket, dst, wait)
 		if error == .Pending {
