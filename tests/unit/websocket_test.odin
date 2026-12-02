@@ -653,7 +653,9 @@ ws_session_pull_mode :: proc(t: ^testing.T) {
 
 // Pull mode: the time the application holds a message, when the session reads
 // nothing, does not count against the peer's idle timeout; taking it starts
-// that timeout again.
+// that timeout again. The step that holds the message arms nothing and
+// returns .Yield once, so the application's next resume can take it; a step
+// with the message still held waits.
 @(test)
 ws_session_pull_hold_is_not_idle :: proc(t: ^testing.T) {
 	r: Runtime
@@ -666,9 +668,11 @@ ws_session_pull_hold_is_not_idle :: proc(t: ^testing.T) {
 	defer ws_session_destroy(&s)
 
 	ws_memory_send(&m, true, .Text, transmute([]u8)string("one"))
-	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Yield)
 	testing.expect(t, s._held)
 	testing.expect_value(t, m.armed, Deadline{})
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect(t, s._held)
 	time.sleep(50 * time.Millisecond)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect_value(t, len(m.outbound), 0)

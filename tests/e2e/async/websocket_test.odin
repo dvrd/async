@@ -189,6 +189,9 @@ WSE_Site :: struct {
 	conns:    [WSE_MAX_CONNECTIONS]^WSE_Conn,
 	accepted: int,
 	config:   async.WS_Session_Config,
+	// Pull mode: no on_message; each connection takes its messages with
+	// ws_session_message_next before it steps the session.
+	pull:     bool,
 	stopped:  sync.Sema,
 }
 
@@ -371,6 +374,17 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			}
 			c.step = .Session
 		case .Session:
+			if c.site.pull {
+				// What waits since the last step is echoed, then the step.
+				for {
+					message: async.WS_Message
+					if async.ws_session_message_next(&c.session, &message) != nil {
+						break
+					}
+					wse_record(&c.seen, &message)
+					_ = async.ws_session_message_send(&c.session, message.kind, message.payload)
+				}
+			}
 			result := async.ws_session_resume(&c.session)
 			if result != .Done {
 				return result
@@ -410,6 +424,9 @@ wse_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user: ra
 	}
 	config := c.site.config
 	config.events = wse_echo_events(&c.seen)
+	if c.site.pull {
+		config.events = {on_close = wse_on_close, user = &c.seen}
+	}
 	refusal, error := async.ws_accept_h1(conn, request, WSE_POLICY, &c.session, config)
 	c.refusal = refusal
 	if error == nil && refusal.status == 0 {
@@ -586,6 +603,40 @@ ws_h1_facade_client_against_facade_server :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(conn.x_test[:conn.x_test_n]), "1")
 		server := &site.conns[0].seen
 		wse_expect_script(t, "HTTP/1.1", &c.seen, server)
+		testing.expect_value(t, len(server.texts), 1)
+		testing.expect_value(t, len(server.binaries), 2)
+	}
+	wse_seen_free(&c.seen)
+	wse_site_free(site)
+	wse_end_runtime(t, r)
+}
+
+// The same script against a pull-mode server (WS_Events.on_message nil): the
+// step that holds a message returns .Yield, so the connection's next resume
+// takes it with ws_session_message_next and echoes it. The step used to arm
+// nothing and return .Waiting, which parked the connection's task for good
+// with the first message held.
+@(test)
+ws_h1_pull_mode_server_echoes :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	r := wse_runtime()
+	site := new(WSE_Site, allocator)
+	defer free(site, allocator)
+	site.pull = true
+	if !wse_site_start(t, site, r, {max_frame_bytes = WSE_FRAME}) {
+		return
+	}
+	c := new(WSE_Client, allocator)
+	defer free(c, allocator)
+	wse_client_run(t, c, r, site.port, "/echo")
+	wse_site_stop(t, site)
+
+	testing.expectf(t, c.error == nil, "the client ran: %v", c.error)
+	testing.expect_value(t, site.accepted, 1)
+	if site.accepted == 1 {
+		server := &site.conns[0].seen
+		wse_expect_script(t, "HTTP/1.1 pull", &c.seen, server)
 		testing.expect_value(t, len(server.texts), 1)
 		testing.expect_value(t, len(server.binaries), 2)
 	}

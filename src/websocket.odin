@@ -141,7 +141,8 @@ WS_Close :: struct {
 // ws_session_cancel for on_close) on the task that steps the session.
 WS_Events :: struct {
 	// A complete message. Nil selects pull mode: the session holds each message
-	// for ws_session_message_next and reads nothing more until it is taken.
+	// for ws_session_message_next and reads nothing more until it is taken; the
+	// step that holds one returns .Yield, so the next resume can take it.
 	on_message:  proc(s: ^WS_Session, message: ^WS_Message, user: rawptr),
 	// The queued output fell below max_output_bytes after ws_session_message_send
 	// returned .Capacity.
@@ -239,8 +240,10 @@ WS_Session :: struct {
 	_message:          websocket.Message_State,
 	_fragments:        int,
 	// Pull mode: a complete message waits for ws_session_message_next (_held), or was
-	// handed out and is released at the next step (_taken).
+	// handed out and is released at the next step (_taken). _held_unseen: the
+	// step that holds it has not yet given the application its turn.
 	_held, _taken:     bool,
+	_held_unseen:      bool,
 	// The peer ended its side of the tunnel.
 	_read_end:         bool,
 	// A protocol violation: nothing more is parsed.
@@ -434,7 +437,10 @@ ws_session_bind :: proc(s: ^WS_Session, tunnel: WS_Tunnel) -> Error {
 // else and return its result; it drives the Stream itself. .Done comes after
 // on_close, once the Stream is quiescent: the server closes it first, the
 // client waits close_timeout for the server's close (RFC 6455 section 7.1.1).
-// Then destroy the session, and the Stream with stream_destroy.
+// Then destroy the session, and the Stream with stream_destroy. In pull mode
+// (WS_Events.on_message nil) the step that holds a message returns .Yield
+// once, since it reads nothing more and arms nothing until the message is
+// taken: call ws_session_message_next in the next resume, before this.
 //
 // Over an HTTP/2 client tunnel, call it in the client task's resume after any
 // other h2_ calls: it ends with h2_client_resume and returns .Yield when either
@@ -498,7 +504,18 @@ ws_session_run :: proc(s: ^WS_Session) -> Resume_Result {
 		}
 	}
 
-	return s._ops.arm_wake(s, s._want_read, s._want_write, ws_next_deadline(s))
+	result := s._ops.arm_wake(s, s._want_read, s._want_write, ws_next_deadline(s))
+	if s._held_unseen {
+		// Pull mode: a message waits for ws_session_message_next, and nothing
+		// is read or armed until it is taken. The application gets its turn,
+		// once; a Stream's task would otherwise park with no wake.
+		s._held_unseen = false
+		if result == .Waiting {
+			return .Yield
+		}
+	}
+
+	return result
 }
 
 // Ends the session at once from the task's on_cancel: the tunnel is aborted,
@@ -652,7 +669,7 @@ ws_session_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> Error {
 		kind    = ws_message_kind(s._message.message_opcode),
 		payload = s._message.message[:],
 	}
-	s._held, s._taken = false, true
+	s._held, s._taken, s._held_unseen = false, true, false
 	if s._phase == .Open && !s._close_queued {
 		// The hold was the application's time, not the peer's silence.
 		ws_activity(s)
@@ -1256,7 +1273,7 @@ ws_frame_end :: proc(s: ^WS_Session) {
 			on_message(s, &message, s._config.events.user)
 			ws_message_drop(s)
 		} else {
-			s._held = true
+			s._held, s._held_unseen = true, true
 		}
 	}
 }
@@ -1301,7 +1318,7 @@ ws_protocol_close :: proc(s: ^WS_Session, code: u16, reason: WS_Close_Reason) {
 		s._read_stop = true
 	}
 	if s._held {
-		s._held = false
+		s._held, s._held_unseen = false, false
 		ws_message_drop(s)
 	}
 	if s._close_queued {
