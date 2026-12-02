@@ -1205,6 +1205,31 @@ h3_phase_policy_requires_explicit_bounded_values_and_legacy_is_unset :: proc(t: 
 	testing.expect(t, !s.in_streams[0].released && s.in_streams[0].phase == .None)
 }
 
+// A deadline that passes while the socket may still hold the peer's octets
+// (Live.phase_hold) waits until they are taken in.
+@(test)
+h3_phase_deadline_waits_while_the_socket_holds_input :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.config.request_phases = phase_test_policy()
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	s.transport.bufs[0] = {
+		used = true,
+		id   = 0,
+	}
+
+	assert(request_phase_tick_at(s, 100))
+	slot := &s.in_streams[0]
+	testing.expect(t, slot.phase == .Header && slot.phase_until == 110)
+	s.phase_hold = true
+	assert(request_phase_tick_at(s, 500))
+	testing.expect(t, !slot.released && slot.phase == .Header)
+	s.phase_hold = false
+	assert(request_phase_tick_at(s, 500))
+	testing.expect(t, slot.released && !s.dead)
+}
+
 @(test)
 h3_phase_sparse_header_observation_is_not_readability_and_does_not_refresh :: proc(t: ^testing.T) {
 	s := new(Live)

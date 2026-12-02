@@ -3194,7 +3194,9 @@ request_phase_tick_slot_at :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool
 		return true
 	}
 
-	if now < slot.phase_until {
+	// Octets the peer sent in time may still wait in the socket
+	// (PHASE_RECEIVE_BACKLOG): they are taken in first.
+	if now < slot.phase_until || s.phase_hold {
 		return true
 	}
 

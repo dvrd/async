@@ -463,6 +463,11 @@ Live :: struct {
 	// The listener's number for this connection, counted from one
 	// (Server_Request.connection); zero for a Live without a listener.
 	serial:                                                    u64,
+	// Datagrams the connection's socket (or its listener's) gave on the
+	// consecutive receives just made, and whether request phase deadlines
+	// wait meanwhile (PHASE_RECEIVE_BACKLOG).
+	receive_run:                                               int,
+	phase_hold:                                                bool,
 	// The glitch budget (unproductive_frames): tokens left, when it was last
 	// refilled (transport_now), and whether it was filled.
 	unproductive_left:                                         int,
@@ -957,6 +962,10 @@ live_step :: proc(state: ^Live) -> bool {
 		return live_closing(state)
 	}
 
+	// The last step took a datagram: more of the peer's may wait behind it,
+	// and they are taken in before a request phase deadline is enforced.
+	state.phase_hold = state.receive_run > 0 && state.receive_run <= PHASE_RECEIVE_BACKLOG
+
 	if !live_timing_tick(state) {
 		return false
 	}
@@ -965,6 +974,9 @@ live_step :: proc(state: ^Live) -> bool {
 	n, from, metadata, rerr := net.recv_udp_metadata(state.socket, buf[:])
 
 	if receive_idle(rerr) {
+		state.receive_run = 0
+		state.phase_hold = false
+
 		if state.have_peer {
 			live_send(state)
 		}
@@ -975,6 +987,9 @@ live_step :: proc(state: ^Live) -> bool {
 	if rerr != nil || n <= 0 {
 		return !state.dead
 	}
+
+	state.receive_run += 1
+	state.phase_hold = state.receive_run <= PHASE_RECEIVE_BACKLOG
 
 	inv, ie := quic.invariant_decode(buf[:n])
 
@@ -2598,6 +2613,8 @@ Listener :: struct {
 	evicted_idle:          u64,
 	// The last Live.serial given out.
 	serials:               u64,
+	// Datagrams the consecutive receives just made gave (Live.phase_hold).
+	receive_run:           int,
 	peers:                 []^Live,
 	touched:               []time.Time,
 	// The Retry token key of a listener without retry (retry_above).
@@ -3018,6 +3035,13 @@ listener_close :: proc(s: ^Listener) {
 	}
 }
 LISTENER_RECEIVE_STEPS :: 32
+// A request phase deadline (Live_Config.request_phases) bounds the peer, not
+// the server: one that passed while octets the peer sent in time still wait in
+// the socket, because the server's thread was not scheduled, is not enforced
+// until they are taken in. It waits while consecutive receives keep finding
+// datagrams, and for at most this many of them, so a socket that never empties
+// cannot hold a deadline back for long.
+PHASE_RECEIVE_BACKLOG :: 1024
 // The longest listener_next_wait reports while any connection is held.
 LISTENER_MAX_WAIT :: time.Second
 
@@ -3232,6 +3256,14 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 	n, from, metadata, e := net.recv_udp_metadata(s.socket, packet[:])
 	now := time.now()
 	consumed = e == nil || n > 0
+	s.receive_run = s.receive_run + 1 if consumed else 0
+	hold := consumed && s.receive_run <= PHASE_RECEIVE_BACKLOG
+
+	for p in s.peers {
+		if p != nil {
+			p.phase_hold = hold
+		}
+	}
 
 	if e == nil && n > 0 {
 		view, _, de := quic.packet_decode_v1(packet[:n], LIVE_SCID_LEN)

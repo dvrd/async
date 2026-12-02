@@ -396,3 +396,110 @@ e2e_phase_reset_reaches_a_lane_behind_queued_datagrams :: proc(t: ^testing.T) {
 	testing.expectf(t, seen.seen && seen.left, "body phase seen %v, left %v", seen.seen, seen.left)
 	testing.expect(t, calls == before, "the handler ran")
 }
+
+// Stalls the listener's thread once, as a loaded host does, as soon as a
+// request is in its header or body phase: the client goes on sending, and its
+// datagrams wait in the listener's socket.
+@(private = "file")
+E2E_Phase_Stall :: struct {
+	armed, stalled: bool,
+	stall:          time.Duration,
+	phase:          Request_Phase,
+}
+@(private = "file")
+e2e_phase_stall :: proc(f: ^E2E) {
+	w := cast(^E2E_Phase_Stall)f.hook_data
+
+	if w == nil || !w.armed || w.stalled {
+		return
+	}
+
+	for peer in f.listener.peers {
+		if peer == nil {
+			continue
+		}
+
+		for &slot in peer.in_streams {
+			if slot.used && !slot.released && (slot.phase == .Header || slot.phase == .Body) {
+				w.stalled = true
+				w.phase = slot.phase
+				time.sleep(w.stall)
+				return
+			}
+		}
+	}
+}
+
+// A phase budget bounds the peer, not the server: a request whose octets were
+// all in the listener's socket before its body budget ran out is served, even
+// when the listener's thread was not scheduled to take them in until after it.
+@(test)
+e2e_phase_budget_does_not_charge_the_servers_own_stall :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	f := new(E2E)
+	defer free(f)
+	config := Live_Config {
+		max_request_body = 2 << 20,
+		request_timeout  = 30 * time.Second,
+		request_phases   = {
+			enabled              = true,
+			header               = 300 * time.Millisecond,
+			body                 = 300 * time.Millisecond,
+			large_body           = 300 * time.Millisecond,
+			response             = 30 * time.Second,
+			connect_accept       = time.Second,
+			connect_close        = time.Second,
+			large_body_threshold = 20000,
+		},
+	}
+
+	if !e2e_start(t, f, config) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	assert(pool_init(pool, {max_lanes = 1}, context.allocator) == .None)
+	result := new(Client_Result)
+	defer free(result)
+	e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, budget = 3 * time.Second, result = result)
+
+	if !testing.expectf(t, result.error == .None && result.status == 200, "warm-up: %v %q", result.error, e2e_reason(result)) {
+		return
+	}
+
+	stall := E2E_Phase_Stall {
+		armed = true,
+		stall = 900 * time.Millisecond,
+	}
+	sync.lock(&f.lock)
+	f.hook = e2e_phase_stall
+	f.hook_data = &stall
+	sync.unlock(&f.lock)
+	defer {
+		sync.lock(&f.lock)
+		f.hook = nil
+		f.hook_data = nil
+		sync.unlock(&f.lock)
+	}
+
+	source := E2E_Upload {
+		total    = 10000,
+		fail_at  = -1,
+		short_at = -1,
+	}
+	upload := Upload_Source {
+		data           = &source,
+		read           = e2e_upload_read,
+		content_length = 10000,
+	}
+	e2e_exchange(f, pool, {method = "POST", target = "/sum", upload = &upload}, budget = 10 * time.Second, result = result)
+	sync.lock(&f.lock)
+	stalled, phase := stall.stalled, stall.phase
+	sync.unlock(&f.lock)
+
+	testing.expectf(t, stalled, "the listener never stalled")
+	testing.expectf(t, result.error == .None && result.status == 200, "upload across a %v listener stall in its %v phase: %v %q status %d (%d read)", stall.stall, phase, result.error, e2e_reason(result), result.status, source.at)
+}

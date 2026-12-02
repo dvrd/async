@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### An HTTP/3 request phase deadline waits for the octets already in the socket
+
+With `request_phases` on, a phase deadline that passed while the listener's thread was not scheduled was enforced on the first step after it, before the datagrams the client had sent in time were taken in: a client that finished its body before the deadline was reset because the server was busy. A deadline now waits while consecutive receives keep finding datagrams, for at most `http3.PHASE_RECEIVE_BACKLOG` (1024) of them, so the peer is charged only for octets it had not sent. New fields: `Live.receive_run`, `Live.phase_hold`, `Listener.receive_run`. **Hosts check:** nothing; a phase can end later than its budget by the time the server takes to read what was already queued.
+
 ### A blocking HTTP/3 lane takes in every queued datagram on each turn
 
 A lane of a blocking `h3_pool` (`pool_exchange_request`) took in one datagram a turn, and each turn drove the request again, reading the upload source. When the source blocked on its reads and the server's ACKs came faster than the turns, they piled up in the lane's socket, and a reset or STOP_SENDING the server sent after them (a request past its phase budget, a refused upload) reached the client seconds late while the upload went on, or never before the request's own deadline, which it then reported as `.Deadline`. The lane now waits for the first datagram and takes in the rest already queued without waiting, up to `CLIENT_DRAIN_DATAGRAMS`, as a non-blocking lane does, then drives once on all of them. **Hosts check:** nothing; an exchange whose upload outlives a server's budget now ends with `.Peer_Reset` instead of `.Deadline`.
