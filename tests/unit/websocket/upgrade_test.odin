@@ -389,9 +389,18 @@ extended_connect_validate_checks_the_pseudo_headers :: proc(t: ^testing.T) {
 	_, error = extended_connect_validate("CONNECT", "websocket", "example.com", "chat", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Target)
 
+	// RFC 8441 section 5 forbids Upgrade and Connection; Sec-WebSocket-Key
+	// is not processed, so a client that sends it anyway is not refused (it
+	// used to be).
 	keyed := [?]http.Header{{"sec-websocket-version", "13"}, {"sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="}}
-	_, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", keyed[:], offered[:])
-	testing.expect_value(t, error, Upgrade_Error.Unexpected_Field)
+	request, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", keyed[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.None)
+	testing.expect_value(t, request.key, "")
+	for forbidden in ([]http.Header{{"upgrade", "websocket"}, {"connection", "upgrade"}}) {
+		fields := [?]http.Header{{"sec-websocket-version", "13"}, forbidden}
+		_, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", fields[:], offered[:])
+		testing.expectf(t, error == .Unexpected_Field, "%s: %v", forbidden.name, error)
+	}
 	draft := [?]http.Header{{"sec-websocket-version", "8"}}
 	_, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", draft[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.None)

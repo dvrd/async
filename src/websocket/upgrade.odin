@@ -70,8 +70,10 @@ Upgrade_Error :: enum {
 	// An extended CONNECT whose :protocol is not "websocket": answered with
 	// 501 (upgrade_error_status).
 	Invalid_Protocol,
-	// A field an extended CONNECT must not carry: Sec-WebSocket-Key, Upgrade
-	// or Connection (RFC 8441 section 5).
+	// A field an extended CONNECT must not carry: Upgrade or Connection (RFC
+	// 8441 section 5). Sec-WebSocket-Key is ignored there, since :protocol
+	// supersedes it (section 5). The root's ws_accept_h1 also answers it for
+	// an upgrade request with a body.
 	Unexpected_Field,
 	Too_Many_Subprotocols,
 }
@@ -185,9 +187,10 @@ upgrade_request_validate :: proc(
 // sections 4-5) or HTTP/3 (RFC 9220 section 3): CONNECT, :protocol
 // "websocket" (Invalid_Protocol otherwise), a valid :authority, a :path
 // starting with '/', exactly one supported sec-websocket-version (13, 8 or 7,
-// as upgrade_request_validate), and none of
-// sec-websocket-key, upgrade or connection (Unexpected_Field). Origin
-// (Sec-WebSocket-Origin for 8 and 7) and subprotocols as
+// as upgrade_request_validate), and neither upgrade nor connection
+// (Unexpected_Field; RFC 8441 section 5 forbids them). A sec-websocket-key is
+// ignored, as section 5 says its processing is superseded by :protocol, and
+// key stays "". Origin (Sec-WebSocket-Origin for 8 and 7) and subprotocols as
 // upgrade_request_validate. Lifted from Saba's extended_connect
 // (websocket/websocket.odin:847-853).
 extended_connect_validate :: proc(
@@ -219,10 +222,11 @@ extended_connect_validate :: proc(
 	for header in headers {
 		name, value := header.name, upgrade_trim_ows(header.value)
 		switch {
-		case http.ascii_equal_fold(name, "sec-websocket-key"),
-		     http.ascii_equal_fold(name, "upgrade"),
-		     http.ascii_equal_fold(name, "connection"):
+		case http.ascii_equal_fold(name, "upgrade"), http.ascii_equal_fold(name, "connection"):
 			return {}, .Unexpected_Field
+		case http.ascii_equal_fold(name, "sec-websocket-key"):
+			// Not processed over HTTP/2 or HTTP/3 (RFC 8441 section 5); a
+			// client that reuses its HTTP/1.1 field set may still send one.
 		case:
 			if error := upgrade_request_common_field(&fields, name, value); error != .None {
 				return {}, error
