@@ -57,6 +57,23 @@ goaway_server_append :: proc(live: ^Live, frames: ..[]u8) {
 	}
 }
 
+// Records a GOAWAY the handler wrote as the listener's own goaway_queue
+// would, for a case whose connection stays valid afterwards. The client
+// answers a GOAWAY with one of its own, and the listener answers that
+// (server_goaway_frame) with live_begin_shutdown: on a connection whose
+// shutdown state knows nothing of the raw frames it queues a fourth GOAWAY,
+// GOAWAY_SERVER_MAX, which is larger than the last id the client kept, so the
+// client closes with H3_ID_ERROR ("control error"), as RFC 9114 section 5.2
+// requires. Whether that close lands before the response did was a race on
+// the listener thread's scheduling (lost under load), not a fault the case
+// scripts.
+goaway_server_record :: proc(live: ^Live, id: u64) {
+	live.shutdown.sent = true
+	live.shutdown.sent_id = id
+	live.shutdown.local_draining = true
+	live.draining = true
+}
+
 goaway_frame :: proc(id: u64, buf: []u8) -> []u8 {
 	n, e, _ := goaway_encode(buf, .Client, id)
 	assert(e == nil)
@@ -90,6 +107,7 @@ goaway_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respo
 			if first {
 				s.injected = live
 				goaway_server_append(live, goaway_frame(0, a[:]))
+				goaway_server_record(live, 0)
 			}
 
 			// Never answered: the GOAWAY rejected it.
@@ -115,6 +133,7 @@ goaway_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respo
 		if first {
 			s.injected = live
 			goaway_server_append(live, goaway_frame(GOAWAY_SERVER_MAX, a[:]), goaway_frame(8, b[:]), goaway_frame(4, c[:]))
+			goaway_server_record(live, 4)
 		}
 
 		// The answer waits until the GOAWAY frames went out ahead of it: handed
