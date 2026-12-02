@@ -131,7 +131,7 @@ h3_qpack_required_insert :: proc(t: ^testing.T) {
 
 	for item in valid {
 		capacity := u32(item.entries * 32)
-		encoded, encode_error := qpack_encode_required(item.required, capacity)
+		encoded, encode_error := qpack_encode_required(item.required, u64(capacity))
 		testing.expect(t, encode_error == nil)
 		decoded, decode_error, _ := qpack_decode_required(encoded, item.total, capacity)
 		testing.expect(t, decode_error == nil && decoded == item.required)
@@ -144,6 +144,12 @@ h3_qpack_required_insert :: proc(t: ^testing.T) {
 		decoded, decode_error, _ := qpack_decode_required(item.encoded, item.total, u32(item.entries * 32))
 		testing.expect(t, decode_error == nil && decoded == item.want)
 	}
+
+	// A peer maximum at or above 2^32 is legal (RFC 9204 section 5): MaxEntries
+	// is 2^35 for a 2^40-octet table, so a count below 2^36 encodes as itself
+	// plus one.
+	wide, wide_error := qpack_encode_required(u64(1) << 33 + 5, u64(1) << 40)
+	testing.expect(t, wide_error == nil && wide == u64(1) << 33 + 6)
 
 	rfc, rfc_error, _ := qpack_decode_required(4, 10, 100)
 	testing.expect(t, rfc_error == nil && rfc == 9)
@@ -1022,12 +1028,12 @@ h3_qpack_peer_settings_above_local_ceilings :: proc(t: ^testing.T) {
 	defer qpack_transport_destroy(&sender)
 	instructions: Out_Stream
 	peer := Peer_Settings {
-		qpack_max_table       = MAX_TABLE_CAPACITY * 4,
+		qpack_max_table       = u64(MAX_TABLE_CAPACITY) * 4,
 		qpack_blocked_streams = u32(MAX_BLOCKED_STREAMS),
 	}
 
 	testing.expect_value(t, test_error(qpack_peer_settings(&sender, &enc, &instructions, peer)), nil)
-	testing.expect_value(t, enc.peer_max_capacity, MAX_TABLE_CAPACITY * 4)
+	testing.expect_value(t, enc.peer_max_capacity, u64(MAX_TABLE_CAPACITY) * 4)
 	fields := []Field {
 		{":method", "GET", false},
 		{":scheme", "https", false},
@@ -1038,6 +1044,21 @@ h3_qpack_peer_settings_above_local_ceilings :: proc(t: ^testing.T) {
 	testing.expect_value(t, qpack_prepare_fields(&sender, &enc, &instructions, fields), nil)
 	block: [256]u8
 	_, e, _ := headers_encode(&enc, 0, block[:], fields, .Request)
+	testing.expect_value(t, e, nil)
+
+	// A maximum at or above 2^32 is just as legal (RFC 9204 section 5): the
+	// encoder keeps it whole and encodes its sections against it.
+	wide_sender: Qpack_Transport
+	wide_enc: Encoder
+	wide_unused: Decoder
+	assert(qpack_transport_init(&wide_sender, &wide_enc, &wide_unused, {table_capacity = 256, blocked_streams = 2}) == nil)
+	defer qpack_transport_destroy(&wide_sender)
+	wide_instructions: Out_Stream
+	peer.qpack_max_table = u64(1) << 40
+	testing.expect_value(t, test_error(qpack_peer_settings(&wide_sender, &wide_enc, &wide_instructions, peer)), nil)
+	testing.expect_value(t, wide_enc.peer_max_capacity, u64(1) << 40)
+	testing.expect_value(t, qpack_prepare_fields(&wide_sender, &wide_enc, &wide_instructions, fields), nil)
+	_, e, _ = headers_encode(&wide_enc, 0, block[:], fields, .Request)
 	testing.expect_value(t, e, nil)
 }
 

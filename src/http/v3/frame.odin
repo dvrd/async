@@ -330,11 +330,10 @@ setting_bounds :: proc(id, value: u64) -> (Error, Error_Scope) {
 		}
 	case SETTING_QPACK_MAX_TABLE_CAPACITY:
 		// Peer's decoder ceiling, not a demand on this endpoint: the encoder
-		// uses min(own capacity, this) and needs the advertised value only
-		// to encode Required Insert Counts. It is kept in 32 bits.
-		if value > u64(max(u32)) {
-			return connection_error(.H3_Excessive_Load)
-		}
+		// uses min(own capacity, this) and needs the exact advertised value
+		// to encode Required Insert Counts. RFC 9204 section 5 sets no upper
+		// bound, so every varint value is accepted.
+		return {}, .None
 	case SETTING_MAX_FIELD_SECTION_SIZE:
 		// Peer's receive ceiling. nghttp3 advertises (1<<62)-1. Incoming
 		// sections stay capped by limits.max_field_section_size.
@@ -455,7 +454,7 @@ settings_apply :: proc(settings: []Setting) -> (Peer_Settings, Error, Error_Scop
 		case SETTING_ENABLE_CONNECT_PROTOCOL:
 			applied.enable_connect_protocol = setting.value == 1
 		case SETTING_QPACK_MAX_TABLE_CAPACITY:
-			applied.qpack_max_table = u32(setting.value)
+			applied.qpack_max_table = setting.value
 		case SETTING_MAX_FIELD_SECTION_SIZE:
 			applied.max_field_section = setting.value
 		case SETTING_QPACK_BLOCKED_STREAMS:

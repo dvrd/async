@@ -108,6 +108,9 @@ Three changes to the HTTP/2 client, each as Go's transport behaves:
 ### The HTTP/2 client takes a status from 600 to 999
 
 A response whose `:status` was three digits from 600 to 999 was malformed to the HTTP/2 engine, so the exchange failed with PROTOCOL_ERROR. RFC 9110 section 15 says a client SHOULD process a status outside 100..599 as a 5xx, and RFC 9113 section 8.1.1 makes only a value that is not three digits malformed, so the engine now accepts any three digits from 100 to 999 (Go and Envoy do the same): the exchange's head carries the code verbatim and its body is framed as a 5xx's. Values below 100, and anything that is not three digits, stay malformed. The servers still refuse to send such a status. **Hosts check:** a caller that branches on `status` sees codes above 599; treat them as server errors.
+### HTTP/3 accepts a QPACK table capacity setting at or above 2^32
+
+A peer that advertised `SETTINGS_QPACK_MAX_TABLE_CAPACITY` of 2^32 or more had its connection closed with H3_EXCESSIVE_LOAD, though RFC 9204 section 5 sets no upper bound on that value. The encoder needs the exact value to encode Required Insert Counts, so it could not be clamped; it is now kept whole: `v3.Encoder.peer_max_capacity` and `v3.Peer_Settings.qpack_max_table` are `u64`, and `v3.qpack_encode_required`, `v3.prefix_size` and `v3.prefix_write` take the maximum as `u64`. The table this endpoint uses stays `min(own capacity, peer's)`. **Hosts check:** nothing through `shared:async`; code that reads those `http/v3` fields converts from `u64`.
 
 ### An HTTP/2 peer that answers no PING no longer holds the output back
 

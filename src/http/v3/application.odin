@@ -2857,7 +2857,7 @@ live_early_configure :: proc(s: ^Live) -> ^tls.Server_Ticket_Config {
 	parameters: [256]u8
 	n := live_transport_parameters(parameters[:], nil, nil, idle_config_ms(s.config.idle))
 	settings := Peer_Settings {
-		qpack_max_table         = s.config.qpack.table_capacity,
+		qpack_max_table         = u64(s.config.qpack.table_capacity),
 		qpack_blocked_streams   = u32(s.config.qpack.blocked_streams),
 		max_field_section       = request_section_size(s.config),
 		enable_connect_protocol = s.config.enable_connect_protocol,

@@ -18,7 +18,9 @@ Blocked_Stream :: struct {
 Encoder :: struct {
 	table:                 Table,
 	// Decoder-advertised maximum may exceed our local encoder storage budget.
-	peer_max_capacity:     u32,
+	// RFC 9204 sets no ceiling on it, so it keeps the full varint range: the
+	// Required Insert Count prefix depends on its exact value (section 4.5.1.1).
+	peer_max_capacity:     u64,
 	next_section_sequence: u64,
 	known_received:        u64,
 	outstanding:           []Section_Ref,
@@ -67,7 +69,7 @@ encoder_init :: proc(
 	}
 	enc^ = Encoder {
 		table             = table,
-		peer_max_capacity = max_capacity,
+		peer_max_capacity = u64(max_capacity),
 		outstanding       = refs,
 		peer_blocked      = peer_blocked,
 		limits            = limits,
@@ -125,14 +127,14 @@ decoder_init :: proc(
 	return {}
 }
 
-qpack_max_entries :: proc(max_capacity: u32) -> u64 {
-	return u64(max_capacity / 32)
+qpack_max_entries :: proc(max_capacity: u64) -> u64 {
+	return max_capacity / 32
 }
 
 // RFC 9204 section 4.5.1.1. max_capacity is the decoder's maximum, not the
 // encoder's current capacity.
 qpack_decode_required :: proc(encoded, total_inserts: u64, max_capacity: u32) -> (u64, Error, Error_Scope) {
-	max_entries := qpack_max_entries(max_capacity)
+	max_entries := qpack_max_entries(u64(max_capacity))
 
 	if encoded == 0 {
 		return 0, {}, .None
@@ -176,7 +178,7 @@ qpack_decode_required :: proc(encoded, total_inserts: u64, max_capacity: u32) ->
 	return required, {}, .None
 }
 
-qpack_encode_required :: proc(required: u64, max_capacity: u32) -> (u64, Error) {
+qpack_encode_required :: proc(required: u64, max_capacity: u64) -> (u64, Error) {
 	if required == 0 {
 		return 0, {}
 	}
@@ -260,7 +262,7 @@ prefix_decode :: proc(
 	return ric, base, first + second, {}, .None
 }
 
-prefix_size :: proc(ric, base: u64, max_capacity: u32) -> (int, Error) {
+prefix_size :: proc(ric, base: u64, max_capacity: u64) -> (int, Error) {
 	encoded, error := qpack_encode_required(ric, max_capacity)
 
 	if error != nil {
@@ -288,7 +290,7 @@ prefix_size :: proc(ric, base: u64, max_capacity: u32) -> (int, Error) {
 	return first + second, {}
 }
 
-prefix_write :: proc(dst: []u8, ric, base: u64, max_capacity: u32) -> (int, Error) {
+prefix_write :: proc(dst: []u8, ric, base: u64, max_capacity: u64) -> (int, Error) {
 	encoded, error := qpack_encode_required(ric, max_capacity)
 
 	if error != nil {
@@ -1925,7 +1927,7 @@ qpack_peer_settings :: proc(q: ^Qpack_Transport, enc: ^Encoder, out: ^Out_Stream
 		return connection_error(.H3_Settings_Error)
 	}
 
-	capacity := min(q.config.table_capacity, peer.qpack_max_table)
+	capacity := u32(min(u64(q.config.table_capacity), peer.qpack_max_table))
 
 	if !qpack_out_room(out, 16) {
 		return .Destination_Undersized, .None

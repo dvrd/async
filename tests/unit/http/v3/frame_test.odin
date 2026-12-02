@@ -108,12 +108,17 @@ h3_frame_rfc9114 :: proc(t: ^testing.T) {
 	testing.expect(t, lerror == nil && lcount == 2)
 	applied, aerror, _ = settings_apply(decoded_settings[:lcount])
 	testing.expect(t, aerror == nil)
-	testing.expect_value(t, applied.qpack_max_table, MAX_TABLE_CAPACITY + 1)
+	testing.expect_value(t, applied.qpack_max_table, u64(MAX_TABLE_CAPACITY) + 1)
 	testing.expect_value(t, applied.qpack_blocked_streams, u32(MAX_BLOCKED_STREAMS))
+	// RFC 9204 section 5 sets no upper bound: a maximum at or above 2^32 is
+	// kept whole, not refused.
 	id_n, _ = varint_encode(ceiling[:], SETTING_QPACK_MAX_TABLE_CAPACITY)
 	value_n, _ = varint_encode(ceiling[id_n:], u64(max(u32)) + 1)
-	_, serror, _ = settings_decode(ceiling[:id_n + value_n], decoded_settings[:])
-	testing.expect(t, serror == Error_Code.H3_Excessive_Load)
+	wcount, wide_error, _ := settings_decode(ceiling[:id_n + value_n], decoded_settings[:])
+	testing.expect(t, wide_error == nil && wcount == 1)
+	applied, aerror, _ = settings_apply(decoded_settings[:wcount])
+	testing.expect(t, aerror == nil)
+	testing.expect_value(t, applied.qpack_max_table, u64(max(u32)) + 1)
 
 	short: [1]u8 = {0xa5}
 	before := short
