@@ -240,7 +240,10 @@ stream_read :: proc(s: ^Stream, buffer: []u8, deadline: Deadline) -> (int, Error
 
 // Writes a prefix of data and returns its length. .Pending means no byte could
 // be accepted yet: call stream_wait. For TLS the bytes are copied, so data is
-// borrowed only during the call. A zero deadline is none.
+// borrowed only during the call, and sealed into a record that is offered to
+// the socket before the call returns, as on TCP: a task may write and then
+// wait on something other than the Stream. What the socket refuses goes out
+// as the task drives and waits on the Stream. A zero deadline is none.
 //
 // After stream_connection this returns .Not_Initialized, as stream_read does.
 stream_write :: proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error) {
@@ -344,8 +347,28 @@ stream_tls_submit_write :: proc(s: ^Stream, n: int) -> (int, Error) {
 		return 0, stream_net_error(s, error)
 	}
 	t.write_started = true
+	stream_tls_flush(s)
 
 	return n, {}
+}
+
+// Drives the bridge once after a TLS write was submitted, so the engine seals
+// the record and the bridge offers it to the socket now, as Go's
+// tls.Conn.Write does, instead of at the caller's next stream_drive or
+// stream_wait: a caller that writes and then waits on something else (its own
+// timer, another Stream, a job) would otherwise hold the record back until
+// its next resume. What the socket refuses stays with the bridge, which the
+// caller's stream_wait arms as before. Whatever else the drive completed (a
+// read, the write itself) is kept for the caller's next stream_wait, which
+// yields at once, as a completion seen by its own pump would. A drive that
+// fails the Stream leaves its error to the caller's next call.
+@(private)
+stream_tls_flush :: proc(s: ^Stream) {
+	before := stream_progress(s)
+	_, _ = stream_pump(s)
+	if stream_progress(s) != before {
+		s._yield = true
+	}
 }
 
 // Arms one combined wait for the next resume: readable, writable, or both, and

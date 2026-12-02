@@ -606,3 +606,223 @@ stream_write_parts_echoes_over_tcp :: proc(t: ^testing.T) {
 
 	end_runtime(t, &r)
 }
+
+// A TLS server task that writes and then waits on something other than its
+// Stream: here a timer the test never lets fire, until it releases the task.
+Parked_Writer :: struct {
+	task:     async.Task,
+	r:        ^async.Runtime,
+	socket:   async.Socket,
+	accept:   async.Accept_TLS_Config,
+	stream:   async.Stream,
+	step:     enum {
+		Begin,
+		Handshake,
+		Write,
+		Parked,
+		Close,
+		Quiesce,
+		Finished,
+	},
+	written:  int,
+	error:    async.Error,
+	// Posted once stream_write took the whole message, before the task
+	// parks; the task leaves its park once released is set and it is woken.
+	parked:   sync.Sema,
+	released: bool,
+	finished: sync.Sema,
+}
+
+PARKED_MESSAGE :: "the head, then a long wait"
+
+parked_writer_fail :: proc(w: ^Parked_Writer, error: async.Error) -> async.Resume_Result {
+	if w.error == nil {
+		w.error = error
+	}
+	async.stream_abort(&w.stream)
+	w.step = .Quiesce
+	return .Yield
+}
+
+parked_writer_resume :: proc(data: rawptr) -> async.Resume_Result {
+	w := cast(^Parked_Writer)data
+	if w.step != .Begin && w.step != .Handshake && w.step != .Finished {
+		if error := async.stream_drive(&w.stream); error != nil && w.step != .Quiesce {
+			return parked_writer_fail(w, error)
+		}
+	}
+	for {
+		switch w.step {
+		case .Begin:
+			if error := async.accept_tls_begin(&w.stream, &w.task, w.socket, w.accept); error != nil {
+				w.error = error
+				_ = async.close(w.socket)
+				w.step = .Finished
+				continue
+			}
+			w.step = .Handshake
+		case .Handshake:
+			error := async.accept_tls_finish(&w.stream)
+			if error == .Pending {
+				switch waited := async.accept_tls_wait(&w.stream); waited {
+				case nil:
+					return .Yield
+				case .Pending:
+					return .Waiting
+				case:
+					return parked_writer_fail(w, waited)
+				}
+			}
+			if error != nil {
+				return parked_writer_fail(w, error)
+			}
+			w.step = .Write
+		case .Write:
+			message := transmute([]u8)string(PARKED_MESSAGE)
+			for w.written < len(message) {
+				n, error := async.stream_write(&w.stream, message[w.written:], {})
+				w.written += n
+				switch error {
+				case nil:
+					continue
+				case .Pending:
+					switch waited := async.stream_wait(&w.stream, false, true, {}); waited {
+					case nil:
+						return .Yield
+					case .Pending:
+						return .Waiting
+					case:
+						return parked_writer_fail(w, waited)
+					}
+				}
+				return parked_writer_fail(w, error)
+			}
+			w.step = .Parked
+			sync.post(&w.parked)
+		case .Parked:
+			// No stream_wait: the task waits on its own timer alone.
+			if !sync.atomic_load(&w.released) {
+				if async.sleep_until_earlier(w.r, async.deadline_after(w.r, 30 * time.Second)) == .Pending {
+					return .Waiting
+				}
+				return .Yield
+			}
+			w.step = .Close
+		case .Close:
+			error := async.stream_close(&w.stream, async.deadline_after(w.r, 5 * time.Second))
+			if error == .Pending {
+				switch waited := async.stream_wait(&w.stream, false, false, {}); waited {
+				case nil:
+					return .Yield
+				case .Pending:
+					return .Waiting
+				}
+				return .Yield
+			}
+			w.step = .Quiesce
+		case .Quiesce:
+			_ = async.stream_drive(&w.stream)
+			if async.stream_quiescent(&w.stream) {
+				async.stream_destroy(&w.stream)
+				w.step = .Finished
+				continue
+			}
+			if async.stream_wait(&w.stream, false, false, {}) == .Pending {
+				return .Waiting
+			}
+			return .Yield
+		case .Finished:
+			return .Done
+		}
+	}
+}
+
+// stream_write over TLS puts the record on the socket before it returns, as
+// Go's tls.Conn.Write does: a task that writes and then waits on something
+// other than its Stream (its own timer, another stream, a job) does not hold
+// the record back until its next resume. The server task here parks on a
+// timer the test never lets fire, and the client reads the message while it
+// is parked; a record left for the next drive would arrive only once the
+// task was woken, and the read would time out.
+@(test)
+stream_write_sends_a_tls_record_before_it_returns :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
+	assert(store_error == nil)
+	r: async.Runtime
+	new_runtime(&r)
+	client, accepted := loopback_pair()
+
+	w := new(Parked_Writer, allocator)
+	defer free(w, allocator)
+	w.r = &r
+	w.accept = {certificates = {store}, next_protos = ALPN_OFFER}
+	w.task = {
+		data      = w,
+		resume    = parked_writer_resume,
+		on_cancel = proc(data: rawptr) -> async.Resume_Result {
+			w := cast(^Parked_Writer)data
+			if w.step == .Begin {
+				_ = async.close(w.socket)
+				return .Done
+			}
+			if w.step == .Finished {
+				return .Done
+			}
+			async.stream_abort(&w.stream)
+			w.step = .Quiesce
+			return .Yield
+		},
+		on_done   = proc(data: rawptr) {sync.post(&(cast(^Parked_Writer)data).finished)},
+	}
+	assert(async.register(&r, &w.task) == nil)
+	adopted: async.Runtime_Error
+	w.socket, adopted = async.adopt(&r, &w.task, accepted)
+	assert(adopted == nil)
+	assert(async.wake(&r, &w.task))
+
+	roots := new(tls.Cert_Pool, allocator)
+	defer free(roots, allocator)
+	if added, roots_error := tls.cert_pool_parse(roots, ROOT, allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer tls.cert_pool_destroy(roots)
+	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
+	assert(net.set_option(client, .Send_Timeout, 5 * time.Second) == .None)
+	transport := new(net.TCP_Connection, allocator)
+	defer free(transport, allocator)
+	transport.socket = client
+	conn := new(tls.Conn, allocator)
+	defer free(conn, allocator)
+	assert(tls.client(conn, net.tcp_connection(transport), {server_name = SERVER_NAME, root_cas = roots.roots[:roots.count], next_protos = ALPN_OFFER}, allocator) == nil)
+
+	handshake := tls.handshake_until(conn, time.time_add(time.now(), 5 * time.Second))
+	testing.expectf(t, handshake == nil, "client handshake: %v", handshake)
+	parked := sync.sema_wait_with_timeout(&w.parked, 10 * time.Second)
+	testing.expectf(t, parked, "the server wrote its message (%d bytes, %v)", w.written, w.error)
+	if handshake == nil && parked {
+		// The server task is parked: only what stream_write already sent can
+		// arrive. The read deadline only bounds the failure.
+		assert(tls.set_read_deadline(conn, time.time_add(time.now(), 5 * time.Second)) == nil)
+		received: [len(PARKED_MESSAGE)]u8
+		got := 0
+		for got < len(received) {
+			n, read_error := tls.read(conn, received[got:])
+			if read_error != nil || n <= 0 {
+				testing.expectf(t, false, "the client read %d of %d bytes while the server was parked: %v", got, len(received), read_error)
+				break
+			}
+			got += n
+		}
+		testing.expect_value(t, string(received[:got]), PARKED_MESSAGE)
+	}
+	tls.conn_close(conn)
+
+	sync.atomic_store(&w.released, true)
+	_ = async.wake(&r, &w.task)
+	testing.expect(t, sync.sema_wait_with_timeout(&w.finished, 10 * time.Second), "the server task finished")
+	testing.expectf(t, w.error == nil, "server: %v", w.error)
+	end_runtime(t, &r)
+	testing.expect(t, async.certificate_destroy(store) == nil)
+}
