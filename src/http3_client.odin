@@ -1530,10 +1530,10 @@ h3_target_free :: proc(target: ^H3_Target, allocator: mem.Allocator) {
 @(private)
 h3_exchange_fields :: proc(x: ^H3_Exchange, request: http.Request, content_length: i64) -> (i64, http.Error) {
 	// A caller's accept-encoding is sent as given and turns decoding off for
-	// the exchange.
-	caller_accept, _ := http.request_coding_fields(request.headers)
+	// the exchange; a Range request offers no coding.
+	caller_accept, ranged := http.request_coding_fields(request.headers)
 	x._decode_off = caller_accept
-	accept := h2_accept_encoding(x._pool._config.decode)
+	accept := "" if ranged else h2_accept_encoding(x._pool._config.decode)
 	if error := h3_target_fields(&x._target, request, content_length, "", accept); error != nil {
 		return -1, error
 	}
@@ -1681,7 +1681,9 @@ h3_exchange_on_head :: proc(x: ^H3_Exchange, c: ^http3.Client, status: int) {
 	}
 	method := "HEAD" if x._method == .HEAD else ""
 	decode := x._pool._config.decode
-	if decode == {} || x._decode_off || !http.response_body_allowed(status, method) || !h2_one_content_encoding(headers) {
+	// A 206 carries a range of the coded representation, which cannot be
+	// decoded on its own (RFC 9110 section 15.3.7): it passes through.
+	if decode == {} || x._decode_off || status == 206 || !http.response_body_allowed(status, method) || !h2_one_content_encoding(headers) {
 		return
 	}
 	for header in headers {

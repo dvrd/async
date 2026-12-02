@@ -933,6 +933,20 @@ content_encoding_caller_accept_goes_out_as_given :: proc(t: ^testing.T) {
 	}
 }
 
+// A Range request offers identity alone, whatever the client decodes: a
+// range of a coded representation cannot be decoded on its own (D2-11).
+@(test)
+content_encoding_range_offers_identity :: proc(t: ^testing.T) {
+	buffer: [256]u8
+	n, error := request_encode_profile(buffer[:], {url = "http://example.test", headers = {{"Range", "bytes=0-9"}}}, .Close, {.Gzip, .Brotli})
+	testing.expect_value(t, error, nil)
+	testing.expect_value(
+		t,
+		string(buffer[:n]),
+		"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\nAccept-Encoding: identity\r\nRange: bytes=0-9\r\n\r\n",
+	)
+}
+
 @(test)
 content_encoding_reserved_headers_and_aliases :: proc(t: ^testing.T) {
 	buffer: [256]u8

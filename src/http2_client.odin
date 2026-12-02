@@ -632,9 +632,10 @@ h2_exchange_begin :: proc(
 	}
 	d := &c._driver
 	// A caller's accept-encoding is sent as given and turns decoding off for
-	// the exchange.
-	caller_accept, _ := http.request_coding_fields(request.headers)
-	count, mapped := h2_client_fields(d.fields, d.names, c._headers, request^, content_length, "", c._accept)
+	// the exchange; a Range request offers no coding.
+	caller_accept, ranged := http.request_coding_fields(request.headers)
+	accept := "" if ranged else c._accept
+	count, mapped := h2_client_fields(d.fields, d.names, c._headers, request^, content_length, "", accept)
 	if mapped != nil {
 		return h2_fields_error(mapped)
 	}
@@ -1615,7 +1616,9 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 			return
 		}
 	}
-	if c._config.decode != {} && !x._decode_off && http.response_body_allowed(status, x._method) && h2_one_content_encoding(headers) {
+	// A 206 carries a range of the coded representation, which cannot be
+	// decoded on its own (RFC 9110 section 15.3.7): it passes through.
+	if c._config.decode != {} && !x._decode_off && status != 206 && http.response_body_allowed(status, x._method) && h2_one_content_encoding(headers) {
 		for header in headers {
 			if header.name != "content-encoding" {
 				continue

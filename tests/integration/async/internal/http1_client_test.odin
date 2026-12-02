@@ -1079,6 +1079,16 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 			body     = string(gzip),
 			reusable = true,
 		},
+		// D2-11: a 206 carries a range of the coded representation, which
+		// cannot be decoded on its own: it passes through.
+		{
+			name     = "gzip 206",
+			response = fmt.aprintf("HTTP/1.1 206 Partial Content\r\nContent-Encoding: gzip\r\nContent-Range: bytes 0-9/%d\r\nContent-Length: 10\r\n\r\n%s", len(gzip), string(gzip[:10]), allocator = allocator),
+			decode   = {.Gzip},
+			coding   = .Identity,
+			body     = string(gzip[:10]),
+			reusable = true,
+		},
 		// D2-42: a caller's own Accept-Encoding turns decoding off for the
 		// request, as in Go: the body arrives as sent.
 		{

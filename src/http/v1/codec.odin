@@ -449,11 +449,12 @@ request_encode_framed :: proc(
 	err: http.Error,
 ) {
 	// A caller's own Accept-Encoding goes out as given, in place of the
-	// encoder's.
-	caller_accept, _ := http.request_coding_fields(request.headers)
+	// encoder's; a Range request offers identity alone (RFC 9110 section
+	// 15.3.7: the range of a coded representation cannot be decoded alone).
+	caller_accept, ranged := http.request_coding_fields(request.headers)
 	accept_encoding := ""
 	if !caller_accept {
-		accept_encoding = request_accept_encoding_value(accept)
+		accept_encoding = request_accept_encoding_value({} if ranged else accept)
 	}
 	connection := ""
 	switch profile {

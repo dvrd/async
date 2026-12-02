@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### Range requests offer no coding, and a 206 is never decoded
+
+With `decode` set, the client advertised its codings on every request, Range requests included, and ran the decoder on a 206, which carries a slice of the coded representation that cannot be decoded alone (RFC 9110 section 15.3.7), so resumable downloads failed `Content_Decoding_Failed`. Now a request with a `Range` field offers `identity` alone over HTTP/1.1 and no `accept-encoding` over HTTP/2 and HTTP/3 (as Go's transport), and a 206 passes through as sent (`coding` `.Identity`) on every protocol, so a caller that sets its own Accept-Encoding on a range still gets exact bytes. **Hosts check:** nothing, unless a caller decoded 206 bodies by relying on the client.
+
 ### A caller's Accept-Encoding turns automatic decoding off, on every protocol
 
 A request that carried its own `Accept-Encoding` failed `.Reserved_Header` over HTTP/1.1, but over HTTP/2 and HTTP/3 went out and the client still decoded whatever matched `decode`. Now, on every protocol, the caller's field is sent as given (the client adds none) and the response is read as sent (`coding` `.Identity`), as Go's transport does. HTTP/2 and HTTP/3 also pass codings stacked over two `content-encoding` fields through undecoded, as HTTP/1.1 already did. `v1.reserved_header` no longer names `Accept-Encoding`; `v1.request_header_size_connection` counts no Accept-Encoding field for an empty `accept_encoding`; new `http.request_coding_fields` reports a request's own Accept-Encoding and Range. `Content-Encoding` stays in the response headers after decoding: `coding` says whether the body was decoded. **Hosts check:** a caller that sets Accept-Encoding and relied on decoding over HTTP/2 or HTTP/3 now gets the coded bytes.

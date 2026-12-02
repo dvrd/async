@@ -1345,7 +1345,9 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 				coding = parsed
 			}
 		}
-		if encodings != 1 {
+		// A 206 carries a range of the coded representation, which cannot be
+		// decoded on its own (RFC 9110 section 15.3.7): it passes through.
+		if encodings != 1 || h.status == 206 {
 			coding = .Identity
 		}
 		if h.framing == .Chunked {

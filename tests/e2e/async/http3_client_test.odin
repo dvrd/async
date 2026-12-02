@@ -599,6 +599,42 @@ h3_client_reads_an_empty_coded_body :: proc(t: ^testing.T) {
 	h3e_stop(t, &app)
 }
 
+// D2-11: a Range request offers no coding, and a 206 passes through
+// undecoded: a range of a coded representation cannot be decoded alone.
+@(test)
+h3_client_range_offers_no_coding_and_206_passes_through :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {}) {
+		return
+	}
+	roots: async.Cert_Pool
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {decode = {.Gzip}, allocator = runtime.heap_allocator()}) == nil)
+
+	jobs := []H3C_Job{{path = "/gzip-partial", method = .GET, headers = {{"range", "bytes=0-44"}}}}
+	defer h3c_free_jobs(jobs)
+	client := new(H3C_Client)
+	defer free(client)
+	h3c_run(client, &app, pool, &roots, jobs)
+	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 30 * time.Second), "the client finished") {
+		j := &jobs[0]
+		testing.expectf(t, j.error == nil && j.status == 206, "%v %d %v", j.error, j.status, j.failure)
+		testing.expect_value(t, j.coding, async.Coding.Identity)
+		testing.expectf(t, len(j.received) > 2 && j.received[0] == 0x1f && j.received[1] == 0x8b, "%d bytes as sent", len(j.received))
+	}
+
+	async.h3_pool_destroy(pool)
+	free(pool)
+	async.cert_pool_destroy(&roots)
+	h3e_stop(t, &app)
+	testing.expect(t, !app.offered, "a Range request offers no gzip")
+}
+
 // D2-42: a caller's own accept-encoding goes out as given (the pool adds no
 // gzip) and turns decoding off for the request; codings stacked over two
 // content-encoding fields pass through undecoded.
