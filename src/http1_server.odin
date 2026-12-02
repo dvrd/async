@@ -163,7 +163,9 @@ H1_Request :: struct {
 	headers:                         []http.Header,
 	// -1 for a chunked body, 0 for none.
 	content_length:                  i64,
-	// "HTTP/1.1" or "HTTP/1.0".
+	// "HTTP/1.1" or "HTTP/1.0", or a later HTTP/1.x as the client sent it
+	// (v1.Request_Head.version), which the connection serves as HTTP/1.1
+	// (RFC 9110 section 2.5): only "HTTP/1.0" selects the 1.0 rules.
 	version:                         string,
 	// Expect: 100-continue; never for HTTP/1.0.
 	expects_continue:                bool,
