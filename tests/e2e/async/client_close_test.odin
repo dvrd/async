@@ -26,11 +26,11 @@ CC_EARLY_BODY :: 300 * 1024
 CC_COMPLETE_BODY :: 64 * 1024
 // The upload the early answer interrupts.
 CC_UPLOAD :: 4 * 1024 * 1024
-// How long a lingering close reads out the peer before it closes (the
-// library's STREAM_CLOSE_LINGER). An aborted connection ends sooner, so the
-// tests below assert an end before CC_LINGER: a bound at the behaviour they
-// rule out, not a guess at how long a loaded host takes to abort.
-CC_LINGER :: time.Second
+// The deadline of an exchange that must end by something else: past the
+// hang guards of cc_run and cc_peer_stop (40 s), so a client that waited for
+// it fails the test as a hang instead of passing on a guess at how long a
+// loaded host takes.
+CC_NO_DEADLINE_HERE :: 60 * time.Second
 // How long an endless sender goes on at most, should nothing stop it.
 CC_SEND_LIMIT :: 30 * time.Second
 
@@ -38,8 +38,11 @@ CC_Mode :: enum {
 	// A head with the largest length the client takes, then body as fast as
 	// it goes, past that length too: the server never stops on its own.
 	Endless,
-	// The same, 1 KiB every 20 ms.
-	Trickle,
+	// The same head, then no body until the client's end. An end read as a
+	// clean end of input is answered with 1 KiB every 20 ms, which a
+	// lingering client reads and drops until its linger ends; a reset ends
+	// the connection.
+	Held,
 	// A 413 with Connection: close right after the request head, while the
 	// client is still uploading, then a graceful close.
 	Early,
@@ -103,13 +106,13 @@ CC_Conn :: struct {
 	failed:     bool,
 	// When the server saw the connection end.
 	ended:      time.Tick,
-	// Trickle: c.out is a block of the body, not the head.
+	// Held: c.out is a block of the body, not the head.
 	trickling:  bool,
-	// Trickle: the client's end was read as a clean end of input (its write
-	// side shut, as a lingering close does), and how many blocks the server
-	// still wrote whole after that. An aborted connection takes at most the
-	// one write that the client's reset answers; a lingering one takes them
-	// all until its linger ends.
+	// Held: the client's end was read as a clean end of input (its write
+	// side shut, as a lingering close does; a closed TCP socket reads the
+	// same), and how many blocks the server wrote whole after that: a
+	// lingering client takes them all until its linger ends, a closed one
+	// until its reset arrives.
 	read_end:   bool,
 	writes_after_end: int,
 	// A /warm request is being answered: a 204 that keeps the connection,
@@ -347,7 +350,7 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				continue
 			}
 			switch p.mode {
-			case .Endless, .Trickle:
+			case .Endless, .Held:
 				c.out = transmute([]u8)fmt.bprintf(c.head[:], "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", async.HTTP_MAX_BODY_SIZE)
 			case .Early:
 				c.out = transmute([]u8)fmt.bprintf(c.head[:], "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Length: %d\r\n\r\n", CC_EARLY_BODY)
@@ -398,8 +401,23 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 					return cc_conn_end(c, .Deadline_Exceeded)
 				}
 				c.out, c.out_at = p.block[:], 0
-			case .Trickle:
-				if c.trickling && c.read_end && c.next == {} {
+			case .Held:
+				// No body until the client's end: a clean end is noted and
+				// answered with blocks; a reset ends the connection.
+				for !c.read_end {
+					_, error := async.stream_read(&c.stream, c.input[:], {})
+					switch error {
+					case nil:
+						continue
+					case .Pending:
+						return cc_conn_wait(c, true, false)
+					case .EOF:
+						c.read_end = true
+					case:
+						return cc_conn_end(c, error)
+					}
+				}
+				if c.trickling && c.next == {} {
 					c.writes_after_end += 1
 				}
 				if time.tick_since(c.began) > CC_SEND_LIMIT {
@@ -408,22 +426,21 @@ cc_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 				if c.next == {} {
 					c.next = async.deadline_after(p.r, 20 * time.Millisecond)
 				}
-				if async.sleep_until_earlier(p.r, c.next) == .Pending {
-					return .Waiting
-				}
-				c.next = {}
-				// What the client sent since the last block: a clean end is
-				// noted and the writing goes on; a reset ends the connection.
-				if !c.read_end {
-					_, error := async.stream_read(&c.stream, c.input[:], {})
-					switch error {
-					case nil, .Pending:
-					case .EOF:
-						c.read_end = true
+				// The pause waits on the stream, not on a bare timer: a TLS
+				// write leaves only when the stream is driven, so a task that
+				// slept on its own timer would hold the block it just wrote
+				// until the next resume.
+				for !async.deadline_expired(p.r, c.next) {
+					switch error := async.stream_wait(&c.stream, false, false, c.next); error {
+					case nil:
+						continue
+					case .Pending:
+						return .Waiting
 					case:
 						return cc_conn_end(c, error)
 					}
 				}
+				c.next = {}
 				c.out, c.out_at, c.trickling = p.block[:1024], 0, true
 			case .Reset:
 				// Aborted at the head: never sends.
@@ -561,6 +578,8 @@ CC_Runner :: struct {
 	base:        string,
 	port:        int,
 	jobs:        []CC_Job,
+	// Client_Config.body_idle_timeout; zero is the default.
+	body_idle:   time.Duration,
 	upload:      [16 * 1024]u8,
 	begun:       bool,
 	begin_error: async.Error,
@@ -569,6 +588,10 @@ CC_Runner :: struct {
 	resumes:     int,
 	// When client_resume said .Done after the shutdown.
 	finished_at: time.Tick,
+	// How often client_resume said .Waiting after the shutdown: a connection
+	// that is aborted closes without waiting on anything, where a lingering
+	// close waits on the server's input until its end or a second passed.
+	shutdown_waits: int,
 	done:        sync.Sema,
 }
 
@@ -627,6 +650,9 @@ cc_resume :: proc(data: rawptr) -> async.Resume_Result {
 		_ = async.client_shutdown(&run.client, async.deadline_after(run.r, 5 * time.Second))
 	}
 	step := async.client_resume(&run.client)
+	if run.closing && step == .Waiting {
+		run.shutdown_waits += 1
+	}
 	if run.closing && step == .Done {
 		run.finished_at = time.tick_now()
 		return .Done
@@ -810,6 +836,7 @@ cc_scenario :: proc(t: ^testing.T, peer: ^CC_Peer, run: ^CC_Runner, mode: CC_Mod
 		dial      = {host = "127.0.0.1", port = peer.port},
 		protocols = {.HTTP1},
 		http1     = {max_response_body_bytes = async.HTTP_MAX_BODY_SIZE},
+		body_idle_timeout = run.body_idle,
 	}
 	run.base = "http://127.0.0.1"
 	if secure {
@@ -836,8 +863,10 @@ cc_scenario :: proc(t: ^testing.T, peer: ^CC_Peer, run: ^CC_Runner, mode: CC_Mod
 }
 
 // The client cancels an exchange in the middle of a body that never ends:
-// the server's writes fail, and the client's shutdown completes, at once
-// (not after a second of lingering).
+// the connection is aborted, not closed with a linger, so the client's
+// shutdown in the same resume finishes without client_resume ever waiting
+// (a lingering close would wait on the server, which never stops sending),
+// and the server's writes fail.
 @(test)
 client_cancel_aborts_the_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -852,69 +881,73 @@ client_cancel_aborts_the_connection :: proc(t: ^testing.T) {
 		testing.expectf(t, j.error == .Host_Cancelled && j.status == 200, "%s: %v %d", name, j.error, j.status)
 		testing.expectf(t, j.received >= 64 * 1024, "%s: %d body bytes before the cancel", name, j.received)
 		testing.expectf(t, peer.accepted == 1, "%s: %d connections", name, peer.accepted)
+		testing.expectf(t, run.shutdown_waits == 0, "%s: the shutdown after the cancel waited %d times, as a lingering close does", name, run.shutdown_waits)
 		if peer.accepted == 1 && j.done {
-			seen := time.tick_diff(j.ended, c.ended)
-			log.infof("%s: the server's writes failed %v after the cancel (%v; %d bytes sent); the shutdown ended %v after it", name, seen, c.failure, c.sent, time.tick_diff(j.ended, run.finished_at))
+			log.infof("%s: the server's writes failed %v after the cancel (%v; %d bytes sent)", name, time.tick_diff(j.ended, c.ended), c.failure, c.sent)
 			testing.expectf(t, c.failed && c.failure != .Deadline_Exceeded, "%s: the server's writes failed: %v", name, c.failure)
-			testing.expectf(t, seen < CC_LINGER, "%s: the server saw the connection end %v after the cancel", name, seen)
-			testing.expectf(t, time.tick_diff(j.ended, run.finished_at) < CC_LINGER, "%s: the client shut down %v after the cancel", name, time.tick_diff(j.ended, run.finished_at))
 		}
 		free(run, runtime.heap_allocator())
 		free(peer, runtime.heap_allocator())
 	}
 }
 
-// Requests in a row whose deadline fires while the server trickles an endless
-// body (surf: eight requests that time out at 150 ms over TLS took more than
-// two seconds). Each connection is aborted when its exchange is released, and
-// the client's shutdown after the last one does not wait. The abort is told
-// from a lingering close by what the server's writes do, not by when it
-// notices: once it read the client's end, at most the one write the client's
-// reset answers succeeds, where a lingering client reads and drops a second of
-// them (50 at one per 20 ms). Each request runs on a connection a /warm
-// request opened (CC_Job.warm), so its 150 ms deadline covers neither the
-// dial nor the TLS handshake, which a loaded machine can take longer than
-// that for: the deadline fires during the body however long connecting took.
+// Requests whose deadline fires while the response body is being read (surf:
+// eight requests in a row that time out at 150 ms over TLS took more than two
+// seconds). The connection is aborted when the exchange is released, so the
+// client's shutdown right after it does not wait.
+//
+// The deadline is the client's body idle bound (150 ms), not the exchange's:
+// the idle timer starts at the first body read that finds nothing, so it
+// fires after the head however long the host takes to deliver it, where an
+// exchange deadline runs from the begin and a loaded host can stall the round
+// trip to the head past it. Both fail the exchange with .Deadline_Exceeded
+// through the same path, and its release aborts the connection either way.
+// The server sends the head and then nothing until the client's end, so
+// nothing but the deadline can end the body.
+//
+// The abort is told from a lingering close by what the client does, not by
+// how fast: each request runs on a client of its own, shut down in the resume
+// that released the exchange, and an aborted connection lets that shutdown
+// finish without client_resume ever waiting, where a lingering close waits on
+// the server, which answers the client's end with a block every 20 ms and
+// never closes. Over TLS the server also sees no close_notify. How many
+// blocks the server still wrote is only logged: on a loaded host the reset
+// that a closed socket answers them with can take any time to arrive. Each
+// request runs on a connection a /warm request opened (CC_Job.warm), as
+// requests in a row reuse one.
 @(test)
 client_timeout_aborts_the_connection :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
 	for secure in ([]bool{false, true}) {
 		name := "TLS" if secure else "TCP"
 		count := 8 if secure else 4
-		peer := new(CC_Peer, runtime.heap_allocator())
-		run := new(CC_Runner, runtime.heap_allocator())
-		jobs: [8]CC_Job
-		for &j, i in jobs[:count] {
-			j = {path = "/trickle", id = i, warm = true, timeout = 150 * time.Millisecond}
-		}
-		cc_scenario(t, peer, run, .Trickle, secure, jobs[:count])
-		// One connection per request: the request reused the one its /warm
-		// request opened.
-		testing.expectf(t, peer.accepted == count, "%s: %d connections for %d requests", name, peer.accepted, count)
-		for &j, i in jobs[:count] {
+		for i in 0 ..< count {
+			peer := new(CC_Peer, runtime.heap_allocator())
+			run := new(CC_Runner, runtime.heap_allocator())
+			run.body_idle = 150 * time.Millisecond
+			jobs := [?]CC_Job{{path = "/held", id = i, warm = true}}
+			cc_scenario(t, peer, run, .Held, secure, jobs[:])
+			j := &jobs[0]
+			// One connection: the request reused the one its /warm request
+			// opened.
+			testing.expectf(t, peer.accepted == 1, "%s request %d: %d connections", name, i, peer.accepted)
 			testing.expectf(t, j.error == .Deadline_Exceeded, "%s request %d: %v", name, i, j.error)
-			testing.expectf(t, j.head, "%s request %d: its deadline fired before the head, %v after it began", name, i, time.tick_diff(j.began, j.ended))
-			// The connection that served the request, and only one.
-			c: ^CC_Conn
-			found := 0
-			for k in 0 ..< peer.accepted {
-				if peer.conns[k].job == i && peer.conns[k].attempt == j.attempt {
-					c = &peer.conns[k]
-					found += 1
+			testing.expectf(t, j.head && j.received == 0, "%s request %d: head %v, %d body bytes", name, i, j.head, j.received)
+			if j.head {
+				testing.expectf(t, time.tick_diff(j.headed, j.ended) >= run.body_idle, "%s request %d: the deadline fired %v after the head", name, i, time.tick_diff(j.headed, j.ended))
+			}
+			testing.expectf(t, run.shutdown_waits == 0, "%s request %d: the shutdown after the timeout waited %d times, as a lingering close does", name, i, run.shutdown_waits)
+			if peer.accepted == 1 {
+				c := &peer.conns[0]
+				log.infof("%s request %d: the server saw the connection end %v after the timeout (%v, a clean end first: %v); %d writes after the client's end", name, i, time.tick_diff(j.ended, c.ended), c.failure, c.read_end, c.writes_after_end)
+				testing.expectf(t, c.failed && c.failure != .Deadline_Exceeded, "%s request %d: the connection ended with %v", name, i, c.failure)
+				if secure {
+					testing.expectf(t, !c.read_end, "%s request %d: the server read a close_notify", name, i)
 				}
 			}
-			testing.expectf(t, found == 1, "%s request %d: %d connections of its attempt %d (%d in all)", name, i, found, j.attempt, peer.accepted)
-			if c != nil {
-				log.infof("%s request %d (attempt %d): the server saw the connection end %v after the timeout (%v); %d writes after the client's end", name, i, j.attempt, time.tick_diff(j.ended, c.ended), c.failure, c.writes_after_end)
-				testing.expectf(t, c.failed && c.failure != .Deadline_Exceeded, "%s request %d: the server's writes failed: %v", name, i, c.failure)
-				testing.expectf(t, c.writes_after_end <= 1, "%s request %d: %d of the server's writes succeeded after it read the client's end", name, i, c.writes_after_end)
-			}
+			free(run, runtime.heap_allocator())
+			free(peer, runtime.heap_allocator())
 		}
-		last := &jobs[count - 1]
-		log.infof("%s: %d timed-out requests on %d connections; the shutdown ended %v after the last", name, count, peer.accepted, time.tick_diff(last.ended, run.finished_at))
-		testing.expectf(t, time.tick_diff(last.ended, run.finished_at) < CC_LINGER, "%s: the client shut down %v after the last timeout", name, time.tick_diff(last.ended, run.finished_at))
-		free(run, runtime.heap_allocator())
-		free(peer, runtime.heap_allocator())
 	}
 }
 
@@ -970,14 +1003,10 @@ client_closes_cleanly_after_a_complete_response :: proc(t: ^testing.T) {
 // pushed. The server answers 413 with a small body and Connection: close
 // right after the request head. The client sends the head without waiting
 // for a write, sees the answer while the caller pushes nothing, and
-// client_exchange_head returns it at once (before the 5 s deadline, the only
-// other thing that ends the wait); the upload then stops.
-//
-// The deadline covers the connect and the TLS handshake. Under the address
-// sanitizer on a loaded host the TLS cases took 1 to 1.4 s (the next test's
-// TLS failures 1.2 to 1.8 s), so there the deadline is CC_EARLY_SCALE times
-// as long; the assertions stay as they are.
-CC_EARLY_SCALE :: 4 when .Address in ODIN_SANITIZER_FLAGS else 1
+// client_exchange_head returns it; the upload then stops. The exchange's
+// deadline (CC_NO_DEADLINE_HERE) is past the test's hang guards, so a client
+// that waited for it instead fails as a hang, and the answer is told from it
+// by its status, not by how long it took.
 
 @(test)
 client_sees_an_early_final_response_before_the_body :: proc(t: ^testing.T) {
@@ -1000,7 +1029,7 @@ client_sees_an_early_final_response_before_the_body :: proc(t: ^testing.T) {
 				{
 					path = "/refuse",
 					upload = CC_REFUSE_UPLOAD,
-					timeout = CC_EARLY_SCALE * 5 * time.Second,
+					timeout = CC_NO_DEADLINE_HERE,
 					hold = true,
 					pause = test.pause,
 					chunked = test.chunked,
@@ -1016,7 +1045,7 @@ client_sees_an_early_final_response_before_the_body :: proc(t: ^testing.T) {
 			testing.expectf(t, j.error == nil && j.status == 413, "%s: %v %d", name, j.error, j.status)
 			testing.expectf(t, j.received == len(CC_REFUSE_BODY), "%s: %d of %d body bytes", name, j.received, len(CC_REFUSE_BODY))
 			testing.expectf(t, j.sent == test.pause, "%s: %d bytes pushed", name, j.sent)
-			testing.expectf(t, j.head && took < j.timeout, "%s: the answer came after %v", name, took)
+			testing.expectf(t, j.head, "%s: no answer", name)
 			// The client waits for the answer instead of yielding in a loop.
 			testing.expectf(t, j.wrong_phase < 100, "%s: %d resumes said .Wrong_Phase", name, j.wrong_phase)
 			testing.expectf(t, j.late_write == .EOF, "%s: a write after the early answer: %v", name, j.late_write)
@@ -1031,9 +1060,9 @@ client_sees_an_early_final_response_before_the_body :: proc(t: ^testing.T) {
 // pushed) and closes without answering: gracefully (an end), or with the
 // pushed body unread (a reset where some was pushed). The caller pushes
 // nothing more, so no write can see it: the wake for read fails the exchange
-// at once (not at its 5 s deadline), client_exchange_head returns the
-// failure, and the client neither spins nor waits. The deadline scales as in
-// the test above (CC_EARLY_SCALE).
+// (not its deadline, CC_NO_DEADLINE_HERE, past the hang guards),
+// client_exchange_head returns the failure, and the client neither spins nor
+// waits for the deadline.
 @(test)
 client_fails_when_the_server_closes_without_answering :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -1057,7 +1086,7 @@ client_fails_when_the_server_closes_without_answering :: proc(t: ^testing.T) {
 				{
 					path = "/hang-up",
 					upload = CC_REFUSE_UPLOAD,
-					timeout = CC_EARLY_SCALE * 5 * time.Second,
+					timeout = CC_NO_DEADLINE_HERE,
 					hold = true,
 					pause = test.pause,
 					chunked = test.chunked,
@@ -1069,7 +1098,7 @@ client_fails_when_the_server_closes_without_answering :: proc(t: ^testing.T) {
 			took := time.tick_diff(j.began, j.ended)
 			log.infof("%s: %v (%v) after %v, %d bytes pushed, %d .Wrong_Phase, %d resumes", name, j.error, j.failure, took, j.sent, j.wrong_phase, run.resumes)
 			testing.expectf(t, !j.head && j.error != nil && j.error != .Deadline_Exceeded, "%s: %v", name, j.error)
-			testing.expectf(t, j.done && took < j.timeout, "%s: the failure came after %v", name, took)
+			testing.expectf(t, j.done, "%s: the exchange did not end", name)
 			testing.expectf(t, j.wrong_phase < 10, "%s: %d resumes said .Wrong_Phase", name, j.wrong_phase)
 			testing.expectf(t, run.resumes < 100, "%s: %d resumes", name, run.resumes)
 			free(run, runtime.heap_allocator())
@@ -1107,6 +1136,9 @@ CS_Runner :: struct {
 	late:       async.Error,
 	late_x:     async.Client_Exchange,
 	finished_at: time.Tick,
+	// Set once the client shut down, when not nil: the server's answer
+	// waits for it (CS_Server.release).
+	release:    ^bool,
 	done:       sync.Sema,
 }
 
@@ -1126,17 +1158,13 @@ cs_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 	}
 	if (run.ended || run.at_once) && !run.shut {
-		run.shut, run.shut_at = true, time.tick_now()
-		run.shutdowns[0] = async.client_shutdown(c, async.deadline_after(run.r, run.drain))
-		run.shutdowns[1] = async.client_shutdown(c, async.deadline_after(run.r, run.drain))
+		cs_shutdown(run)
 	}
 	if !run.ended && !run.shut {
 		_ = async.client_exchange_finish(&run.x)
 		on_wire, _ := async.client_exchange_sent(&run.x)
 		if on_wire {
-			run.shut, run.shut_at = true, time.tick_now()
-			run.shutdowns[0] = async.client_shutdown(c, async.deadline_after(run.r, run.drain))
-			run.shutdowns[1] = async.client_shutdown(c, async.deadline_after(run.r, run.drain))
+			cs_shutdown(run)
 		}
 	}
 	for !run.ended {
@@ -1170,6 +1198,23 @@ cs_resume :: proc(data: rawptr) -> async.Resume_Result {
 	return step
 }
 
+cs_shutdown :: proc(run: ^CS_Runner) {
+	c := &run.client
+	run.shut, run.shut_at = true, time.tick_now()
+	run.shutdowns[0] = async.client_shutdown(c, async.deadline_after(run.r, run.drain))
+	run.shutdowns[1] = async.client_shutdown(c, async.deadline_after(run.r, run.drain))
+	if run.release != nil {
+		sync.atomic_store(run.release, true)
+	}
+}
+
+// Runs the client to its end. The wait is a hang guard: CS_HANG, shorter
+// than every deadline the client could otherwise end at.
+CS_HANG :: 15 * time.Second
+// How long CS_Server waits for its release at most: a hang guard, past the
+// client's.
+CS_SERVER_HANG :: 30 * time.Second
+
 cs_run :: proc(t: ^testing.T, r: ^async.Runtime, run: ^CS_Runner) -> bool {
 	run.r = r
 	run.task = {
@@ -1186,7 +1231,7 @@ cs_run :: proc(t: ^testing.T, r: ^async.Runtime, run: ^CS_Runner) -> bool {
 		},
 	}
 	assert(async.spawn(r, &run.task) == nil)
-	finished := sync.sema_wait_with_timeout(&run.done, 15 * time.Second)
+	finished := sync.sema_wait_with_timeout(&run.done, CS_HANG)
 	if !finished {
 		_ = async.cancel(r, &run.task)
 		_ = sync.sema_wait_with_timeout(&run.done, 5 * time.Second)
@@ -1196,10 +1241,12 @@ cs_run :: proc(t: ^testing.T, r: ^async.Runtime, run: ^CS_Runner) -> bool {
 }
 
 // One HTTP/1.1 connection played by hand: read the request head, answer "ok"
-// after delay, then read until the client closes. ended is when it did.
+// once released, then read until the client closes; a client that closes
+// first is never answered. ended is when the client closed. Waiting for the
+// release ends after CS_SERVER_HANG, a hang guard.
 CS_Server :: struct {
 	listener: net.TCP_Socket,
-	delay:    time.Duration,
+	release:  bool,
 	accepted: bool,
 	answered: bool,
 	ended:    time.Tick,
@@ -1228,10 +1275,10 @@ cs_server_start :: proc(s: ^CS_Server) -> int {
 			}
 			n += got
 		}
-		// Wait out the delay, watching for the client's end meanwhile.
+		// Wait for the release, watching for the client's end meanwhile.
 		_ = net.set_option(conn, .Receive_Timeout, 5 * time.Millisecond)
 		waited := time.tick_now()
-		for time.tick_since(waited) < s.delay {
+		for !sync.atomic_load(&s.release) && time.tick_since(waited) < CS_SERVER_HANG {
 			probe: [64]u8
 			got, recv_error := net.recv_tcp(conn, probe[:])
 			if recv_error == nil && got > 0 {
@@ -1267,22 +1314,18 @@ cs_server_stop :: proc(s: ^CS_Server) {
 // client_shutdown while an HTTP/1.1 exchange waits for its response: the
 // exchange goes on, and once its response was read the connection closes and
 // client_resume ends; a request begun after the shutdown is .Handle_Closed. A
-// second client_shutdown changes nothing. With a drain deadline shorter than
-// the server's delay the exchange is cancelled at the deadline and the
+// second client_shutdown changes nothing. With a drain deadline the server
+// does not answer by, the exchange is cancelled at the deadline and the
 // connection closed then.
 //
-// Each case is told from the behaviour it rules out by what happened, not by
-// a guess at how long the machine takes: the short case's server would answer
-// only after CS_SHORT_ANSWER, well inside the exchange's own deadline, so a
-// connection that ended before that answer was ended by the drain; the long
-// case's client would end at its drain deadline if it waited for it. A worker
-// or the server's thread held up for a few hundred milliseconds on a loaded
-// host changes neither verdict (client_shutdown promises the cancel at the
-// deadline, not within some time after it).
+// Each case is told from the behaviour it rules out by what happened, never by
+// how long the host took. The short case's server answers only once the test
+// never releases, so an exchange cancelled with .Host_Cancelled, no sooner
+// than the drain deadline, was ended by the drain and nothing else. The long case's server answers once the client shut down,
+// and its drain deadline (CS_LONG_DRAIN) is past cs_run's hang guard: a client
+// that waited for the deadline after the answer would not finish in time.
 CS_SHORT_DRAIN :: 50 * time.Millisecond
-CS_SHORT_ANSWER :: 5 * time.Second
-CS_LONG_ANSWER :: 300 * time.Millisecond
-CS_LONG_DRAIN :: 5 * time.Second
+CS_LONG_DRAIN :: 60 * time.Second
 
 @(test)
 client_shutdown_drains_an_open_exchange_until_its_deadline :: proc(t: ^testing.T) {
@@ -1292,13 +1335,15 @@ client_shutdown_drains_an_open_exchange_until_its_deadline :: proc(t: ^testing.T
 		new_runtime(&r)
 		server := new(CS_Server, runtime.heap_allocator())
 		defer free(server, runtime.heap_allocator())
-		server.delay = CS_SHORT_ANSWER if short else CS_LONG_ANSWER
 		port := cs_server_start(server)
 		run := new(CS_Runner, runtime.heap_allocator())
 		defer free(run, runtime.heap_allocator())
 		run.config = {dial = {host = "127.0.0.1", port = port}, protocols = {.HTTP1}}
 		run.url = fmt.bprintf(run.url_buffer[:], "http://127.0.0.1:%d/", port)
 		run.drain = CS_SHORT_DRAIN if short else CS_LONG_DRAIN
+		if !short {
+			run.release = &server.release
+		}
 		finished := cs_run(t, &r, run)
 		cs_server_stop(server)
 		testing.expectf(t, finished, "short %v: the client finished", short)
@@ -1306,19 +1351,19 @@ client_shutdown_drains_an_open_exchange_until_its_deadline :: proc(t: ^testing.T
 		testing.expect_value(t, run.shutdowns[1], nil)
 		testing.expect_value(t, run.late, async.Error(async.General_Error.Handle_Closed))
 		if short {
-			// Cancelled by the drain: not before its deadline, and before the
-			// server's answer was due, so by nothing else.
+			// Cancelled by the drain: not before its deadline, and with no
+			// answer to wait for, so by nothing else; the server then read
+			// the connection's end, unanswered.
 			testing.expectf(t, run.error == async.Error(async.General_Error.Host_Cancelled) && run.status == 0, "short: %v %d", run.error, run.status)
 			cancelled := time.tick_diff(run.shut_at, run.ended_at)
 			testing.expectf(t, cancelled >= run.drain, "short: the exchange ended %v after the shutdown, before the drain deadline", cancelled)
-			testing.expectf(t, !server.answered, "short: the server answered before the connection ended (%v after the shutdown)", time.tick_diff(run.shut_at, server.ended))
+			testing.expect(t, server.ended != {} && !server.answered, "short: the server read the connection's end")
 		} else {
+			// Read whole, and ended within the hang guard, long before the
+			// drain deadline.
 			testing.expectf(t, run.error == nil && run.status == 200, "long: %v %d", run.error, run.status)
 			testing.expect_value(t, string(run.body[:run.body_n]), "ok")
 			testing.expect(t, server.answered)
-			// The connection closed after the answer, not at the deadline.
-			took := time.tick_diff(run.shut_at, run.finished_at)
-			testing.expectf(t, took < run.drain, "long: the client ended %v after the shutdown, at its drain deadline", took)
 		}
 		end_runtime(t, &r)
 	}
@@ -1327,7 +1372,8 @@ client_shutdown_drains_an_open_exchange_until_its_deadline :: proc(t: ^testing.T
 // client_shutdown while the only connection still dials (192.0.2.1 is
 // TEST-NET-1, never routed, so the connect hangs): the request queued on it
 // fails .Handle_Closed, a second client_shutdown returns nil too, and the
-// client ends promptly rather than at the dial timeout, with no socket left.
+// client ends by the shutdown, not at the drain deadline or the dial timeout,
+// both past cs_run's hang guard.
 @(test)
 client_shutdown_during_a_dial_ends_promptly :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1335,20 +1381,15 @@ client_shutdown_during_a_dial_ends_promptly :: proc(t: ^testing.T) {
 	new_runtime(&r)
 	run := new(CS_Runner, runtime.heap_allocator())
 	defer free(run, runtime.heap_allocator())
-	run.config = {dial = {host = "192.0.2.1", port = 443}, dial_timeout = 10 * time.Second, protocols = {.HTTP1}}
+	run.config = {dial = {host = "192.0.2.1", port = 443}, dial_timeout = 60 * time.Second, protocols = {.HTTP1}}
 	run.url = "http://192.0.2.1:443/"
 	run.at_once = true
-	run.drain = 5 * time.Second
-	started := time.tick_now()
+	run.drain = 60 * time.Second
 	finished := cs_run(t, &r, run)
 	testing.expect(t, finished, "the client finished")
 	testing.expect_value(t, run.shutdowns[0], nil)
 	testing.expect_value(t, run.shutdowns[1], nil)
 	testing.expect_value(t, run.error, async.Error(async.General_Error.Handle_Closed))
 	testing.expect_value(t, run.late, async.Error(async.General_Error.Handle_Closed))
-	// Ended by the shutdown: before the drain deadline and the dial timeout,
-	// the first times at which anything else could have ended it.
-	took := time.tick_diff(started, run.finished_at)
-	testing.expectf(t, took < min(run.drain, run.config.dial_timeout), "the client ended %v after it began", took)
 	end_runtime(t, &r)
 }
