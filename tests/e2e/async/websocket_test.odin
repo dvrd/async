@@ -7,11 +7,11 @@ package async_e2e
 // fragmented messages, ping/pong and the close handshake; the independent
 // RFC 6455 peer program (tests/integration/websocket/peer) and curl's ws:// client
 // against the facade server; a raw client whose first frame travels in the
-// same segment as its upgrade request (prefetched bytes); a version 8 request
-// refused with 426; and HTTP/2 and HTTP/3 server sessions whose idle timeout
-// fires with no traffic (h2_tunnel_wake_at, h3_tunnel_wake_at). No independent
-// RFC 8441 or RFC 9220 peer exists, so HTTP/2 and HTTP/3 are tested facade
-// against facade.
+// same segment as its upgrade request (prefetched bytes); a version 8 (hybi
+// draft) request accepted and a version 12 request refused with 426; and
+// HTTP/2 and HTTP/3 server sessions whose idle timeout fires with no traffic
+// (h2_tunnel_wake_at, h3_tunnel_wake_at). No independent RFC 8441 or RFC
+// 9220 peer exists, so HTTP/2 and HTTP/3 are tested facade against facade.
 
 import "base:runtime"
 import "core:bytes"
@@ -632,9 +632,9 @@ wse_raw_upgrade :: proc(port: int, version: string, frame_text: string, extra :=
 		used += got
 		if split := bytes.index(wire[:used], {'\r', '\n', '\r', '\n'}); split >= 0 {
 			// The 101 is followed by an echo of two header bytes and the text;
-			// a refusal (another version, a request with a body) by nothing
-			// read here.
-			if version != "13" || extra != "" || used >= split + 4 + 2 + len(frame_text) {
+			// a refusal (an unsupported version, sent without a frame, or a
+			// request with a body) by nothing read here.
+			if version != "13" && frame_text == "" || extra != "" || used >= split + 4 + 2 + len(frame_text) {
 				break
 			}
 		}
@@ -649,7 +649,8 @@ wse_raw_upgrade :: proc(port: int, version: string, frame_text: string, extra :=
 
 // A client whose first frame arrives in the same segment as its upgrade
 // request: the server reads it from the bytes prefetched past the head. A
-// version 8 request is refused with 426 naming version 13.
+// version 8 request, a hybi draft with the same framing, is accepted; a
+// version 12 request is refused with 426 naming versions 13, 8 and 7.
 @(test)
 ws_h1_prefetched_first_frame_and_refusal :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -671,17 +672,26 @@ ws_h1_prefetched_first_frame_and_refusal :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(rest[consumed:][:header.payload_length]), "early bird")
 	}
 
-	refused, _, answered := wse_raw_upgrade(site.port, "8", "")
+	draft_head, draft_rest, draft_ok := wse_raw_upgrade(site.port, "8", "draft")
+	testing.expect(t, draft_ok, "the draft upgrade answered")
+	testing.expectf(t, strings.has_prefix(draft_head, "HTTP/1.1 101 "), "101 for version 8: %q", draft_head)
+	header, consumed, error = websocket.frame_header_decode(draft_rest, false)
+	testing.expectf(t, error == .None && header.opcode == .Text, "the draft echo frame: %v", error)
+	if error == .None {
+		testing.expect_value(t, string(draft_rest[consumed:][:header.payload_length]), "draft")
+	}
+
+	refused, _, answered := wse_raw_upgrade(site.port, "12", "")
 	testing.expect(t, answered, "the refusal answered")
 	testing.expectf(t, strings.has_prefix(refused, "HTTP/1.1 426 "), "426: %q", refused)
-	testing.expect(t, strings.contains(refused, "Sec-WebSocket-Version: 13"), "426 names version 13")
+	testing.expect(t, strings.contains(refused, "Sec-WebSocket-Version: 13, 8, 7"), "426 names versions 13, 8 and 7")
 	wse_site_stop(t, site)
-	testing.expect_value(t, site.accepted, 2)
-	if site.accepted == 2 {
+	testing.expect_value(t, site.accepted, 3)
+	if site.accepted == 3 {
 		first := site.conns[0]
 		testing.expect(t, len(first.seen.texts) == 1 && first.seen.texts[0] == "early bird", "the server read the prefetched frame")
-		testing.expect_value(t, site.conns[1].refusal.status, 426)
-		testing.expect_value(t, site.conns[1].refusal.upgrade, websocket.Upgrade_Error.Unsupported_Version)
+		testing.expect_value(t, site.conns[2].refusal.status, 426)
+		testing.expect_value(t, site.conns[2].refusal.upgrade, websocket.Upgrade_Error.Unsupported_Version)
 	}
 	wse_site_free(site)
 	wse_end_runtime(t, r)

@@ -2125,7 +2125,7 @@ WS_Accept_Policy :: struct {
 }
 
 // A refused upgrade: answer it with status and headers (the 426 of an
-// unsupported version names version 13). status 0: not refused.
+// unsupported version names versions 13, 8 and 7). status 0: not refused.
 WS_Refusal :: struct {
 	status:       int,
 	upgrade:      websocket.Upgrade_Error,

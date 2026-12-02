@@ -80,7 +80,8 @@ Upgrade_Request :: struct {
 // Validates an HTTP/1.1 upgrade request (RFC 6455 section 4.2.1): GET,
 // HTTP/1.1, exactly one valid Host, Upgrade listing websocket, Connection
 // listing upgrade, exactly one Sec-WebSocket-Key of 16 bytes in strict
-// base64, exactly one Sec-WebSocket-Version (other than 13 is
+// base64, exactly one Sec-WebSocket-Version (13, or the drafts 8 and 7 whose
+// handshake and framing are the same, upgrade_version_supported; any other is
 // Unsupported_Version, a 426), at most one valid Origin, and every
 // Sec-WebSocket-Protocol field parsed into offered. Extensions are ignored:
 // none is ever accepted. Lifted from Saba's request_fields
@@ -164,7 +165,8 @@ upgrade_request_validate :: proc(
 // Validates an extended CONNECT that opens a WebSocket over HTTP/2 (RFC 8441
 // sections 4-5) or HTTP/3 (RFC 9220 section 3): CONNECT, :protocol
 // "websocket" (Invalid_Protocol otherwise), a valid :authority, a :path
-// starting with '/', exactly one sec-websocket-version of 13, and none of
+// starting with '/', exactly one supported sec-websocket-version (13, 8 or 7,
+// as upgrade_request_validate), and none of
 // sec-websocket-key, upgrade or connection (Unexpected_Field). Origin and
 // subprotocols as upgrade_request_validate. Lifted from Saba's
 // extended_connect (websocket/websocket.odin:847-853).
@@ -240,13 +242,13 @@ upgrade_error_status :: proc(error: Upgrade_Error) -> int {
 }
 
 // The fields of a refusal: for Unsupported_Version, "Upgrade: websocket" and
-// "Sec-WebSocket-Version: 13" (RFC 6455 section 4.4); none otherwise. Returns
-// how many it wrote into out, at most len(out).
+// "Sec-WebSocket-Version: 13, 8, 7", the versions accepted (RFC 6455 section
+// 4.4); none otherwise. Returns how many it wrote into out, at most len(out).
 upgrade_refusal_headers :: proc(error: Upgrade_Error, out: []http.Header) -> int {
 	if error != .Unsupported_Version {
 		return 0
 	}
-	fields := [2]http.Header{{"Upgrade", "websocket"}, {"Sec-WebSocket-Version", "13"}}
+	fields := [2]http.Header{{"Upgrade", "websocket"}, {"Sec-WebSocket-Version", "13, 8, 7"}}
 
 	return copy(out, fields[:])
 }
@@ -406,7 +408,7 @@ Upgrade_Request_Fields :: struct {
 	offered:                                       []string,
 	offered_count:                                 int,
 	host_seen, upgrade_seen, connection_seen:      bool,
-	key_seen, version_seen, version_13:            bool,
+	key_seen, version_seen, version_supported:     bool,
 }
 
 // Origin, Sec-WebSocket-Version and Sec-WebSocket-Protocol, which both
@@ -419,7 +421,7 @@ upgrade_request_common_field :: proc(fields: ^Upgrade_Request_Fields, name, valu
 			return .Duplicate_Version
 		}
 		fields.version_seen = true
-		fields.version_13 = value == "13"
+		fields.version_supported = upgrade_version_supported(value)
 	case http.ascii_equal_fold(name, "origin"):
 		if fields.request.has_origin {
 			return .Duplicate_Origin
@@ -444,11 +446,23 @@ upgrade_request_version_check :: proc(fields: ^Upgrade_Request_Fields) -> Upgrad
 	if !fields.version_seen {
 		return .Missing_Version
 	}
-	if !fields.version_13 {
+	if !fields.version_supported {
 		return .Unsupported_Version
 	}
 
 	return .None
+}
+
+// Whether a Sec-WebSocket-Version value names a version the server accepts:
+// 13 (RFC 6455), or 8 and 7, the hybi drafts whose opening handshake and
+// framing are those of 13. A client always sends 13.
+upgrade_version_supported :: proc(value: string) -> bool {
+	switch value {
+	case "13", "8", "7":
+		return true
+	}
+
+	return false
 }
 
 // Parses value's tokens into out[count:], checking duplicates against the
@@ -1020,7 +1034,7 @@ upgrade_request_fields_valid :: proc(key, version, upgrade, connection: string) 
 		return false
 	}
 
-	if version != "13" {
+	if !upgrade_version_supported(version) {
 		return false
 	}
 
