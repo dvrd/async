@@ -117,8 +117,10 @@ goaway_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respo
 			goaway_server_append(live, goaway_frame(GOAWAY_SERVER_MAX, a[:]), goaway_frame(8, b[:]), goaway_frame(4, c[:]))
 		}
 
-		// The answer waits until the GOAWAY frames went out ahead of it.
-		if live.control.sent < live.control.n {
+		// The answer waits until the GOAWAY frames went out ahead of it: handed
+		// to the transport and sent from there, since streams take turns on
+		// the wire.
+		if live.control.sent < live.control.n || goaway_control_unsent(live) {
 			return .Pending
 		}
 	case .Graceful:
@@ -130,6 +132,17 @@ goaway_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respo
 	}
 
 	return .Ready
+}
+
+// The transport still holds control stream octets it has not sent.
+goaway_control_unsent :: proc(live: ^Live) -> bool {
+	for b in live.transport.bufs {
+		if b.used && b.id == live.control.id {
+			return b.sent < b.n
+		}
+	}
+
+	return false
 }
 
 goaway_server_run :: proc(s: ^Goaway_Server) {
