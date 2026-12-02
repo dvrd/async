@@ -21,28 +21,35 @@ import "core:time"
 
 CONFORM_SOURCE :: ROOT + "/tests/interop/conform"
 
-// The Autobahn|Testsuite image (wstest 25.10.1, Autobahn 0.10.9), by digest.
-// It is built for linux/amd64 only.
-AUTOBAHN_IMAGE :: "crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074"
+// Autobahn|Testsuite (wstest 25.10.1, Autobahn 0.10.9) as
+// tests/interop/conform/autobahn/Dockerfile builds it for the host's own
+// architecture (`task tools:autobahn`, which the interop:autobahn tasks run
+// first): the published image, pinned there by digest, is linux/amd64 only,
+// and under amd64 emulation on an arm64 host its wstest, PyPy, a JIT, now
+// and then died of SIGSEGV. The build has the published image's packages and
+// wheel. Taskfile.yml's AUTOBAHN_IMAGE is the same tag.
+AUTOBAHN_IMAGE :: "async-autobahn-testsuite:pypy2.7-7.3.20-wstest-25.10.1"
 
-// The same wstest built for arm64 from tests/interop/conform/autobahn
-// (`task tools:autobahn`, which the interop:autobahn tasks run first). Under
-// amd64 emulation on an arm64 host wstest, which is PyPy, a JIT, now and
-// then died of SIGSEGV; native, nothing is emulated. The tag names what the
-// Dockerfile pins; Taskfile.yml's AUTOBAHN_NATIVE_IMAGE is the same string.
-AUTOBAHN_NATIVE_IMAGE :: "async-autobahn-testsuite:pypy2.7-7.3.20-wstest-25.10.1"
+// What WSTEST_TIMER_SCALE multiplies wstest's per-case wall-clock budgets by
+// (killAfter: 0.5 to 10 s; closeAfter: 1 to 3 s), and the 1 s close and 5 s
+// opening handshake timeouts of its Autobahn protocol options. With the
+// published budgets a loaded machine failed cases whose protocol exchange
+// was right: the tool's 0.5 s budget for 6.x fired before a starved wstest
+// read the echo or the Close it was waiting for. Ten times the budget keeps
+// a peer that never answers bounded and leaves the verdicts to protocol
+// behaviour; a passing run takes about four minutes instead of one.
+AUTOBAHN_TIMER_SCALE :: 10
 
-// The Autobahn image and the platform it runs as: the published image on
-// amd64 hosts (CI), the native build on arm64 ones. --autobahn-image and
-// --autobahn-platform override them.
+// The Autobahn image and the platform it runs as, the host's own.
+// --autobahn-image and --autobahn-platform override them.
 conform_autobahn_image :: proc() -> (image, platform: string) {
-	when ODIN_ARCH == .arm64 {
-		image, platform = AUTOBAHN_NATIVE_IMAGE, "linux/arm64"
-	} else {
-		image, platform = AUTOBAHN_IMAGE, "linux/amd64"
-	}
-	return option("--autobahn-image", image), option("--autobahn-platform", platform)
+	platform = "linux/arm64" when ODIN_ARCH == .arm64 else "linux/amd64"
+	return option("--autobahn-image", AUTOBAHN_IMAGE), option("--autobahn-platform", platform)
 }
+
+// wstest's Autobahn protocol options, scaled as its case budgets are.
+AUTOBAHN_CLIENT_OPTIONS :: `"openHandshakeTimeout": 50, "closeHandshakeTimeout": 10, "serverConnectionDropTimeout": 10`
+AUTOBAHN_SERVER_OPTIONS :: `"openHandshakeTimeout": 50, "closeHandshakeTimeout": 10`
 
 // Runs in the Autobahn container: the spec comes on stdin, and one JSON object
 // goes to stdout: "expected", every case id the spec selects (wstest's own
@@ -490,7 +497,7 @@ conform_autobahn_client :: proc(work, binary: string) -> []Conform_Case {
 	// loopback at a port Docker picks; the container needs no access to the
 	// host. 12.* and 13.* are permessage-deflate, as for the server.
 	name := fmt.tprintf("async-autobahn-client-%d", os.get_pid())
-	spec := `SPEC={"url": "ws://0.0.0.0:9001", "outdir": "/tmp/reports", "options": {"failByDrop": false}, "cases": ["*"], "exclude-cases": ["12.*", "13.*"], "exclude-agent-cases": {}}`
+	spec := `SPEC={"url": "ws://0.0.0.0:9001", "outdir": "/tmp/reports", "options": {"failByDrop": false, ` + AUTOBAHN_SERVER_OPTIONS + `}, "cases": ["*"], "exclude-cases": ["12.*", "13.*"], "exclude-agent-cases": {}}`
 	// --init: the script runs as process 1, which ignores the SIGTERM that
 	// stopping the docker client forwards to it.
 	container := child_start(
@@ -508,6 +515,8 @@ conform_autobahn_client :: proc(work, binary: string) -> []Conform_Case {
 			"127.0.0.1::9001",
 			"-e",
 			spec,
+			"-e",
+			fmt.tprintf("WSTEST_TIMER_SCALE=%d", AUTOBAHN_TIMER_SCALE),
 			image,
 			"sh",
 			"-c",
@@ -605,7 +614,8 @@ conform_autobahn_run :: proc(
 ) {
 	// fmt reads {{ and }} as literal braces.
 	spec := fmt.tprintf(
-		`{{"outdir": "/tmp/reports", "servers": [{{"agent": "async", "url": "ws://%s:%s/ws"}}], %s, "exclude-agent-cases": {{}}}}`,
+		`{{"outdir": "/tmp/reports", "options": {{%s}}, "servers": [{{"agent": "async", "url": "ws://%s:%s/ws"}}], %s, "exclude-agent-cases": {{}}}}`,
+		AUTOBAHN_CLIENT_OPTIONS,
 		host,
 		port,
 		selection,
@@ -613,6 +623,7 @@ conform_autobahn_run :: proc(
 	feed := interop_feed(work, fmt.tprintf("%s-spec", label), spec)
 	command := make([dynamic]string, context.temp_allocator)
 	append(&command, docker, "run", "-i", "--rm", "--platform", platform)
+	append(&command, "-e", fmt.tprintf("WSTEST_TIMER_SCALE=%d", AUTOBAHN_TIMER_SCALE))
 	append(&command, ..network)
 	append(&command, image, "sh", "-c", AUTOBAHN_SCRIPT)
 	run_child := child_start(command[:], work, label, feed)

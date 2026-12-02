@@ -1,4 +1,5 @@
-# Autobahn|Testsuite for the host's own architecture.
+# Autobahn|Testsuite for the host's own architecture, which the harness
+# builds and runs on every host.
 #
 # The published image (AUTOBAHN_IMAGE in tools/harness/conform.odin) is
 # linux/amd64 only; on an arm64 host it runs under user-mode emulation,
@@ -27,6 +28,11 @@ RUN pip install -c /constraints.txt --no-build-isolation Twisted
 RUN mkdir /wheels
 COPY --from=published /wheels/autobahntestsuite-latest-py2-none-any.whl /wheels/
 RUN pip install -c /constraints.txt --no-build-isolation /wheels/autobahntestsuite-latest-py2-none-any.whl
+
+# The one change to wstest: WSTEST_TIMER_SCALE stretches its per-case
+# wall-clock budgets (scale_timers.py). Unset, it is the published wstest.
+COPY scale_timers.py /scale_timers.py
+RUN python /scale_timers.py && rm /scale_timers.py
 
 WORKDIR /
 EXPOSE 9001
