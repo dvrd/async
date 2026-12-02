@@ -321,6 +321,7 @@ test that fails first (step 2).
 | `Body_Encoder_Config` | `max_output` | `int`, **zero = unlimited** | unchanged: zero is unlimited (D4) | wording | tests/unit/coding_test.odin, tests/e2e/async/coding_test.odin |
 | both | `allocator` | "Zero selects the process heap" | "Zero is the process heap." (D5) | none | - |
 | `Body_Encoder_Config` | `gzip_level` | "zero selects 6" | "Zero is `CODING_DEFAULT_GZIP_LEVEL` (6)." | none | - |
+| `compress.Gzip_Decoder_Config` | `max_members` (`GZIP_DECODER_DEFAULT_CONFIG`) | 1: a second member failed the stream with `.Member_Limit` | `GZIP_DECODER_MEMBERS_MAX` (1024), the ceiling, as `Body_Decoder` already took (`BODY_DECODER_GZIP_MEMBERS`) and as Go's `gzip.Reader` does by default | **yes**: a direct user of the compress layer with the default config decodes a multi-member stream (RFC 1952 section 2.2) to the members' concatenation; `max_encoded_bytes` and `max_decoded_bytes` bound the work as before; set 1 to refuse a second member | tests/unit/compress/gzip_decoder_test.odin |
 
 ### 5.3 HTTP/1.1
 

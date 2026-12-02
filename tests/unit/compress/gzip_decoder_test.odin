@@ -136,11 +136,35 @@ gzip_limits_metadata_members_and_zero_remaining_credit :: proc(t: ^testing.T) {
 		{optional_gzip, small, limits(len(optional_gzip), len(small), 1, 12), .Metadata_Limit},
 		{concat, small, limits(len(concat), len(small), 1), .Member_Limit},
 		{concat, small, limits(len(concat), len(small), 2), .None},
+		{concat, small, limits(len(concat), len(small), GZIP_DECODER_DEFAULT_CONFIG.max_members), .None},
 		{#load("../../tests/testdata/compress/trailing.gz"), small, limits(1000, 1000), .Trailing_Data},
 		{empty_gzip, nil, limits(len(empty_gzip), 0), .None},
 	}) {
 		testing.expect_value(t, drive_gzip(test.wire, test.plain, 1, 17, 1, test.config), test.error)
 	}
+}
+
+// The default config takes a stream of several members, each with content,
+// and returns their concatenation (RFC 1952 section 2.2, as Go's gzip.Reader
+// does by default); it refused the second member with .Member_Limit before.
+// An explicit max_members of 1 still refuses it.
+@(test)
+gzip_default_config_decodes_a_two_member_stream :: proc(t: ^testing.T) {
+	testing.expect_value(t, GZIP_DECODER_DEFAULT_CONFIG.max_members, u32(GZIP_DECODER_MEMBERS_MAX))
+	wire := make([]u8, 2 * len(small_gzip))
+	defer delete(wire)
+	plain := make([]u8, 2 * len(small))
+	defer delete(plain)
+	copy(wire, small_gzip)
+	copy(wire[len(small_gzip):], small_gzip)
+	copy(plain, small)
+	copy(plain[len(small):], small)
+	for input_size in ([]int{1, 7, len(wire)}) {
+		testing.expect_value(t, drive_gzip(wire, plain, input_size, 17, 4096, GZIP_DECODER_DEFAULT_CONFIG), Decode_Error.None)
+	}
+	one := GZIP_DECODER_DEFAULT_CONFIG
+	one.max_members = 1
+	testing.expect_value(t, drive_gzip(wire, plain, 7, 17, 4096, one), Decode_Error.Member_Limit)
 }
 
 @(test)

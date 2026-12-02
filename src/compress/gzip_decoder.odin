@@ -37,11 +37,15 @@ Gzip_Decoder_Config :: struct {
 	max_members:       u32,
 }
 
+// max_members is the ceiling: a gzip file is a series of members (RFC 1952
+// section 2.2; cat, pigz and streaming encoders write several), which Go's
+// gzip.Reader takes by default too. The encoded and decoded ceilings bound
+// the work whatever the count; a caller that wants one member alone sets 1.
 GZIP_DECODER_DEFAULT_CONFIG :: Gzip_Decoder_Config{
 	max_encoded_bytes = 64 << 20,
 	max_decoded_bytes = 64 << 20,
 	max_header_bytes  = 8192,
-	max_members       = 1,
+	max_members       = GZIP_DECODER_MEMBERS_MAX,
 }
 
 Gzip_Decoder_Phase :: enum {
