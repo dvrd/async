@@ -2312,6 +2312,28 @@ conn_ack_of_unsent_packet_is_protocol_violation :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.server.fail_code, u64(0xa))
 }
 
+// RFC 9221 section 3: a DATAGRAM frame received by an endpoint that did not
+// send max_datagram_frame_size is a PROTOCOL_VIOLATION. This endpoint never
+// sends it, so both DATAGRAM types close with 0xa; an unknown frame type
+// stays a FRAME_ENCODING_ERROR (RFC 9000 section 12.4).
+@(test)
+conn_datagram_frame_is_protocol_violation :: proc(t: ^testing.T) {
+	frames := [?][]u8{{0x30, 'h', 'i'}, {0x31, 0x02, 'h', 'i'}}
+	for frame in frames {
+		p := open_pair(t, wide_limits(), false)
+		settle(t, p)
+		testing.expect_value(t, inject_from_client(t, p, frame), quic.Connection_Error.Protocol)
+		testing.expect_value(t, p.server.phase, quic.Connection_Phase.Failed)
+		testing.expect_value(t, p.server.fail_code, u64(0xa))
+		close_pair(p)
+	}
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	testing.expect_value(t, inject_from_client(t, p, []u8{0x32, 0x00}), quic.Connection_Error.Protocol)
+	testing.expect_value(t, p.server.fail_code, u64(0x7))
+}
+
 // RFC 9000 section 7.5: an endpoint that cannot buffer the CRYPTO data it is
 // sent "MUST close the connection with a CRYPTO_BUFFER_EXCEEDED error code".
 // After the handshake this endpoint holds POST_HANDSHAKE_CAP bytes.

@@ -847,7 +847,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	}
 	parsed, ok := parse_frames(plain[:pn])
 	if !ok {
-		fail(c, "frame", 0x7)
+		fail(c, "frame", 0xa if parsed.datagram else 0x7)
 		return .Protocol
 	}
 	if level == .One_RTT && !early_ack_valid(c, parsed) {

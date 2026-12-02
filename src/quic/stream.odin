@@ -1508,6 +1508,10 @@ Parsed :: struct {
 	close_application:                             bool,
 	close_error:                                   u64,
 	handshake_done:                                bool,
+	// A DATAGRAM frame (0x30/0x31): this endpoint never advertises
+	// max_datagram_frame_size, so parse_frames fails on it and the
+	// connection closes with PROTOCOL_VIOLATION (RFC 9221 section 3).
+	datagram:                                      bool,
 	ping:                                          bool,
 }
 
@@ -2034,6 +2038,11 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 		case 0x1e:
 			parsed.handshake_done = true
 			at += 1
+		case 0x30, 0x31:
+			// RFC 9221 section 3: a DATAGRAM frame from a peer that was not
+			// offered max_datagram_frame_size is a PROTOCOL_VIOLATION, not
+			// the FRAME_ENCODING_ERROR of an unknown frame type.
+			return {datagram = true}, false
 		case:
 			return {}, false
 		}
