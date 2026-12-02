@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### A TLS listener answers a plaintext HTTP request with a 400
+
+A client that sent plaintext HTTP to a TLS port (an `http://` URL on 443, say) got an unexpected_message alert and a close, which it shows as a garbled response or a reset. When the first bytes where the ClientHello was due are an HTTP request line (a method and a space, or a long method's first five letters), `Server_Async_Conn`, and so `accept_tls` and the unified `Server`, now writes `HTTP/1.0 400 Bad Request` with the body `Client sent an HTTP request to an HTTPS server.` in place of the alert, and closes, as Go's net/http does. The handshake still fails: the cause is new `tls.Record_Error.Plaintext_HTTP`, which `server_async_failure` reports as `Protocol_Error.Unexpected_Message`, as before. Other bytes that are not TLS still get the alert. **Hosts check:** nothing, unless a log or a test matched the alert for this case.
+
 ### The unified client takes Connection: close/keep-alive and Transfer-Encoding: chunked out of a request instead of failing
 
 A request carrying `Connection: close` (or `keep-alive`) or `Transfer-Encoding: chunked`, as code shared with an HTTP/1.1 client often sets, failed `client_exchange_begin` (or its first call) with `.Invalid_Config` (`.Reserved_Header`) on every protocol. `client_exchange_begin` now takes a `Connection` field whose members are all `close` or `keep-alive`, and `Transfer-Encoding: chunked`, out of the request on every protocol, as Go's transport does: HTTP/2 and HTTP/3 forbid them, and the HTTP/1.1 exchange writes its own framing. `close` keeps its meaning over HTTP/1.1 (the exchange sends `Connection: close` and its connection is not reused); over HTTP/2 and HTTP/3 it is dropped. Any other connection field is refused as before. The protocol-level exchanges (`h1_exchange_begin`, `h2_exchange_begin`, `h3_exchange_begin`) are unchanged. **Hosts check:** nothing.

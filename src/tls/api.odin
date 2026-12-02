@@ -148,6 +148,11 @@ Record_Error :: enum {
 	Invalid_Inner_Alert_Length,
 	// A protected record arrived before the server has keys to read it.
 	No_Read_Keys,
+	// The first bytes a server read are not a record but a plaintext HTTP
+	// request: a method and a space where the ClientHello was due (Go's
+	// RecordHeaderError with Conn set). The server answers it with a 400 in
+	// place of an alert.
+	Plaintext_HTTP,
 
 	// A record of this side could not be sealed. engine_record_seal names
 	// the cause to its caller; a failed handshake or transfer says only this.
@@ -1115,7 +1120,7 @@ server_async_failure_error :: proc(failure: Error) -> Error {
 	case .Record_Oversized, .Ciphertext_Oversized, .Inner_Plaintext_Oversized:
 		return Protocol_Error.Record_Overflow
 	case .Unknown_Content_Type, .Unexpected_Content_Type, .Empty_Handshake, .Invalid_Alert_Length,
-	     .Invalid_Change_Cipher_Spec_Length:
+	     .Invalid_Change_Cipher_Spec_Length, .Plaintext_HTTP:
 		return Protocol_Error.Unexpected_Message
 	}
 	// Any other record could not be opened or sealed.

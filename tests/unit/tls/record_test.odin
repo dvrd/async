@@ -609,3 +609,22 @@ record_open_inner_plaintext_padding_and_limits :: proc(t: ^testing.T) {
 		testing.expect(t, receiver.failure != nil)
 	}
 }
+
+// The first five bytes of a plaintext HTTP request are told from a record
+// header: a method and its space, or a long method's first five letters.
+// Anything else, and a record itself, is not.
+@(test)
+record_header_looks_like_http_names_request_lines :: proc(t: ^testing.T) {
+	http := []string{"GET /", "HEAD ", "POST ", "PUT /", "PUT h", "OPTIO", "DELET", "PATCH", "TRACE", "CONNE"}
+	for line in http {
+		header: [5]u8
+		copy(header[:], line)
+		testing.expectf(t, record_header_looks_like_http(header), "%q", line)
+	}
+	other := []string{"GETX ", "get /", "HEAD/", "POSTS", "\x16\x03\x01\x00\x10", "\x17\x03\x03\x00\x20", "XXXXX", "PRI *"}
+	for line in other {
+		header: [5]u8
+		copy(header[:], line)
+		testing.expectf(t, !record_header_looks_like_http(header), "%q", line)
+	}
+}

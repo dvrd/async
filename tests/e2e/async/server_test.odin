@@ -1065,6 +1065,57 @@ server_shutdown_resets_what_is_open_at_its_deadline :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
+// Sends bytes on a raw TCP connection to the server and reads what comes back
+// until the server closes.
+us_raw_exchange :: proc(t: ^testing.T, port: int, request: string, received: []u8) -> int {
+	client, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
+		return 0
+	}
+	defer net.close(client)
+	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
+	_, sent := net.send_tcp(client, transmute([]u8)request)
+	testing.expectf(t, sent == nil, "send: %v", sent)
+	got := 0
+	for got < len(received) {
+		n, error := net.recv_tcp(client, received[got:])
+		if n <= 0 || error != nil {
+			break
+		}
+		got += n
+	}
+	return got
+}
+
+// A plaintext HTTP request sent to the TLS listener is answered as Go's
+// net/http answers it, a 400 the client can show; other bytes that are not
+// TLS still get the unexpected_message alert.
+@(test)
+server_answers_plaintext_http_on_its_tls_port_with_a_400 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2}}) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	received: [512]u8
+	n := us_raw_exchange(t, app.port, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", received[:])
+	testing.expect_value(
+		t,
+		string(received[:n]),
+		"HTTP/1.0 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nClient sent an HTTP request to an HTTPS server.\n",
+	)
+	n = us_raw_exchange(t, app.port, "XXXXX / HTTP/1.1\r\n\r\n", received[:])
+	testing.expect_value(t, string(received[:n]), "\x15\x03\x03\x00\x02\x02\x0a")
+	us_stop(t, app)
+	testing.expect_value(t, us_count(&app.requests, .HTTP1), 0)
+	us_end(t, app)
+}
+
 // A websocket client over one protocol, on its own task: HTTP/1.1 through
 // ws_dial_*, HTTP/2 through ws_connect_h2 on its own H2_Client, HTTP/3
 // through ws_connect_h3 on a pool. It sends one text, closes once the echo

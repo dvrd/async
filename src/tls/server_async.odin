@@ -76,6 +76,7 @@ Server_Async_Send :: enum {
 	Data,
 	Key_Update,
 	Notify,
+	// The fatal alert, or the 400 that answers Record_Error.Plaintext_HTTP in its place.
 	Fatal_Alert,
 }
 
@@ -714,7 +715,15 @@ server_async_shutdown_drive :: proc(s: ^Server_Async_Conn) {
 	}
 	if s._fatal_alert_allowed && !s._fatal_alert_sent {
 		s._fatal_alert_allowed = false
-		if server_async_send_record(s, .Alert, []u8{2, s._fatal_alert}, .Fatal_Alert, s._close_deadline) {
+		sent: bool
+		if s._detail == Error(Record_Error.Plaintext_HTTP) {
+			// What Go's net/http answers a client that spoke plaintext HTTP to
+			// a TLS port: a client of HTTP shows it, where an alert says nothing.
+			sent = server_async_send_raw(s, transmute([]u8)string(SERVER_PLAINTEXT_HTTP_ANSWER), .Fatal_Alert, s._close_deadline)
+		} else {
+			sent = server_async_send_record(s, .Alert, []u8{2, s._fatal_alert}, .Fatal_Alert, s._close_deadline)
+		}
+		if sent {
 			return
 		}
 	}
@@ -1072,6 +1081,11 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 	if s._rx_header_used == 5 && s._rx_expected == 0 {
 		h, e := record_header_decode(s._rx_header)
 		if e != nil {
+			// A plaintext HTTP request where the first record was due is
+			// answered with a 400 rather than an alert (server_async_shutdown_drive).
+			if s._phase == .Handshaking && s._handshake_records == 0 && record_header_looks_like_http(s._rx_header) {
+				e = Record_Error.Plaintext_HTTP
+			}
 			server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 			return {}, false
 		}
@@ -1218,6 +1232,27 @@ server_async_send_record :: proc(
 		copy(s._tx_wire[5:], body)
 		n = 5 + len(body)
 	}
+	server_async_send_wire(s, n, kind, deadline)
+	return true
+}
+
+// The answer to a plaintext HTTP request on the TLS port (Record_Error.Plaintext_HTTP).
+@(private)
+SERVER_PLAINTEXT_HTTP_ANSWER :: "HTTP/1.0 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nClient sent an HTTP request to an HTTPS server.\n"
+
+// Sends bytes as they are, outside any record.
+@(private)
+server_async_send_raw :: proc(s: ^Server_Async_Conn, bytes: []u8, kind: Server_Async_Send, deadline: time.Time) -> bool {
+	if !server_async_grant(s, &s._tx_wire, RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE) {
+		return false
+	}
+	server_async_send_wire(s, copy(s._tx_wire, bytes), kind, deadline)
+	return true
+}
+
+// Writes the first n bytes of s._tx_wire.
+@(private)
+server_async_send_wire :: proc(s: ^Server_Async_Conn, n: int, kind: Server_Async_Send, deadline: time.Time) {
 	s._tx_kind, s._tx_size = kind, n
 	e := net.async_write(s._transport, &s._tx, s._tx_wire[:n], deadline_tick(deadline))
 	if e != nil {
@@ -1227,7 +1262,6 @@ server_async_send_record :: proc(
 		s._tx_done = true
 		server_async_queue(s)
 	}
-	return true
 }
 
 @(private)

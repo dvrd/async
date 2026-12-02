@@ -1739,6 +1739,46 @@ server_async_answers_an_oversized_inner_plaintext_with_record_overflow :: proc(t
 	testing.expect_value(t, string(body), "\x02\x16")
 }
 
+// A plaintext HTTP request where the ClientHello was due is answered with
+// Go's 400, outside any record, in place of an alert; other bytes that are no
+// record still get unexpected_message.
+@(test)
+server_async_answers_plaintext_http_with_a_400 :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	for mode in 0 ..< 2 {
+		stream: TCP_Test_Stream
+		defer tcp_test_destroy(&stream)
+		a := TCP_Test_Audit {
+			backing = context.allocator,
+		}
+		s: Server_Async_Conn
+		tcp_test_init(t, &s, &stream, &a, store)
+		input := "GET / HTTP/1.1\r\nHost: x\r\n\r\n" if mode == 0 else "XXXXX / HTTP/1.1\r\n\r\n"
+		append(&stream.input, ..transmute([]u8)input)
+		tcp_test_wake(&stream)
+		r: TCP_Test_Result
+		op := Server_Async_Handshake_Operation {
+			callback  = tcp_test_handshake,
+			user_data = &r,
+		}
+		engine_server_async_handshake(&s, &op)
+		tcp_test_run(&stream)
+		testing.expect_value(t, r.calls, 1)
+		testing.expect_value(t, r.error, net.Network_Error(net.Connection_Error.Protocol_Failed))
+		if mode == 0 {
+			testing.expect_value(t, engine_server_async_failure(&s), Error(Record_Error.Plaintext_HTTP))
+			testing.expect_value(t, string(stream.output[:]), SERVER_PLAINTEXT_HTTP_ANSWER)
+		} else {
+			testing.expect_value(t, engine_server_async_failure(&s), Error(Record_Error.Unknown_Content_Type))
+			testing.expect_value(t, string(stream.output[:]), "\x15\x03\x03\x00\x02\x02\x0a")
+		}
+		testing.expect_value(t, server_async_failure(&s), Error(Protocol_Error.Unexpected_Message))
+		tcp_test_clean(t, &s, &a)
+		tcp_test_close(t, &s, &stream, &a)
+	}
+}
+
 // RFC 8446 section 6: a client's alert during the handshake fails it with that
 // alert, and is not answered with one of the server's.
 @(test)

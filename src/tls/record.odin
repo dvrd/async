@@ -88,6 +88,23 @@ record_header_decode :: proc(data: [5]u8) -> (header: Record_Header, error: Erro
 	return header, nil
 }
 
+// Whether the five bytes read where the first record header was due open a
+// plaintext HTTP request rather than a record: a method of RFC 9110 section
+// 9 (and PATCH) followed by a space, or, for a method longer than four
+// letters, its first five letters. No record starts this way: a content type
+// is below 0x40.
+@(private)
+record_header_looks_like_http :: proc(data: [5]u8) -> bool {
+	bytes := data
+	methods := [?]string{"GET ", "PUT ", "HEAD ", "POST ", "PATCH", "TRACE", "DELET", "OPTIO", "CONNE"}
+	for method in methods {
+		if string(bytes[:len(method)]) == method {
+			return true
+		}
+	}
+	return false
+}
+
 @(private)
 is_plaintext :: proc(content_type: TLS_Content_Type) -> bool {
 	#partial switch content_type {
