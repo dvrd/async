@@ -201,8 +201,9 @@ dns_workspace_valid :: proc(q: ^DNS_Query, c: DNS_Config, w: DNS_Workspace) -> b
 // first of them; while the other family has not answered, the first to answer
 // leaves half of results to it. A UDP answer that is truncated (TC) or too large for rx is asked
 // again over TCP on the same server, in the family's one socket slot (RFC 7766
-// section 5); the family ends with Truncated only when the TCP answer is
-// truncated too, too large for rx, or TCP connect is unsupported here.
+// section 5); a TC bit over TCP is ignored, and the family ends with Truncated
+// only when the TCP answer is too large for rx or TCP connect is unsupported
+// here.
 begin_dns :: proc(
 	r: ^Runtime,
 	owner: ^Task,
@@ -972,11 +973,6 @@ dns_lane_tcp_step :: proc(q: ^DNS_Query, i: int, wait: Deadline) -> bool {
 		q._count = before
 		dns_lane_retry(q, i, {status = .Malformed})
 		return true
-	case .Truncated:
-		// Truncated over TCP as well: no transport is left to ask.
-		q._count = before
-		dns_lane_end(q, i, {status = .Truncated})
-		return true
 	}
 	dns_lane_answer(q, i, status, before, n)
 
@@ -1349,7 +1345,10 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 	if !dns_equal(&question, &q._work.aliases[l._aliases - 1]) || dns_u16(p, 12 + n) != l._type || dns_u16(p, 14 + n) != 1 {
 		return .Ignore
 	}
-	if flags & 0x200 != 0 {
+	// TC asks for the answer again over TCP. Over TCP itself RFC 7766 gives it
+	// no meaning and no transport is left: the answer that arrived is decoded,
+	// as Go and c-ares do.
+	if flags & 0x200 != 0 && !dns_lane_tcp(l) {
 		return .Truncated
 	}
 	if rcode == 3 {

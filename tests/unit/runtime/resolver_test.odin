@@ -139,6 +139,24 @@ dns_wire_question_flags_bounds_and_unrelated_records :: proc(t: ^testing.T) {
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), .No_Data)
 }
 
+// TC asks for the answer again over TCP. Over TCP no transport is left and
+// RFC 7766 gives the bit no meaning: the answer is decoded (Go, c-ares).
+@(test)
+dns_wire_tc_is_ignored_over_tcp :: proc(t: ^testing.T) {
+	s: DNS_Test_State
+	dns_test_init(&s)
+	n := dns_test_response(&s, 1)
+	n = dns_test_address(s.rx[:], n)
+	dns_put16(s.rx[:], 2, 0x8380)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Truncated)
+	testing.expect_value(t, s.q._count, 0)
+	// Only the handle's runtime is read, to tell the transport.
+	r: Runtime
+	s.q._lanes[0]._tcp._socket._runtime = &r
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
+	testing.expect_value(t, s.q._count, 1)
+}
+
 // Several records of the asked type each give a result, in answer order.
 @(test)
 dns_wire_every_address_record_is_a_result :: proc(t: ^testing.T) {

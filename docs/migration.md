@@ -191,6 +191,10 @@ The server refused an upgrade whose `Sec-WebSocket-Version` was not 13 with 426.
 ### A WebSocket text frame fails at its first invalid UTF-8 byte
 
 A session checked a text frame for UTF-8 once the frame was complete, so a long frame whose first bytes were ill-formed was read and buffered up to `max_frame_bytes` before the session closed with 1007. The payload is now scanned as each chunk is copied in, and the session closes with 1007 at the first ill-formed byte, the rest of the frame unread (RFC 6455 section 8.1; Autobahn 6.4.3 and 6.4.4 now pass strictly). `websocket.message_receive` is the step a caller of `message_prepare` uses to scan a chunk; `message_finish` still scans whatever was not. **Hosts check:** nothing to change; `WS_Close.message` is `.Invalid_UTF8` as before.
+### A DNS answer over TCP with the TC bit is used
+
+After a truncated UDP answer the resolver asks again over TCP; a TCP answer that also carried TC=1 ended the family with `.Truncated`. RFC 7766 gives TC no meaning over TCP and no transport is left, so the answer that arrived is now decoded, as Go and c-ares do. `.Truncated` stays for a TCP answer longer than `DNS_Workspace.rx` (2048 in a dial) and for a platform without TCP connect. **Hosts check:** nothing to change.
+
 ### A name with more addresses than the results hold resolves to the first of them
 
 A DNS answer with more A or AAAA records than `DNS_Workspace.results` holds (16 in a dial) ended that family with `.Limit` and kept none of its addresses, so a large pool or a CDN name failed to dial when one family was asked. The family now keeps the first records, in answer order, and succeeds, as Go and c-ares return them all. When both families are asked, the first to answer leaves half of `results` to the other while that one has not answered. **Hosts check:** nothing to change; `.Limit` from a lookup now means the alias chain, the record count (64) or the query budget, not the number of addresses.

@@ -1259,6 +1259,61 @@ dns_failed_tcp_answer_moves_to_the_next_server :: proc(t: ^testing.T) {
 	}
 }
 
+// Over TCP the TC bit is ignored and the answer that arrived is used (RFC
+// 7766 gives TC no meaning there; Go and c-ares do the same). Only an answer
+// longer than rx stays Truncated.
+@(test)
+dns_tcp_answer_ignores_tc_and_is_truncated_only_past_rx :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 30 * time.Second)
+		for oversize in ([]bool{false, true}) {
+			s := new(DNS_Run)
+			defer free(s)
+			if !dns_run_begin(s, .A_Only, 2 * time.Second) {
+				testing.fail_now(t, "no fake nameserver")
+			}
+			listener, listening := dns_fake_tcp_listen(&s.fake)
+			defer if listening {
+				net.close(listener)
+			}
+			first, again: DNS_Fake_Question
+			ok := listening && dns_fake_receive(&s.fake, &first)
+			ok = ok && dns_fake_answer(&s.fake, &first, 0, false, 0x8380)
+			client: net.TCP_Socket
+			accepted := false
+			if ok {
+				client, accepted = dns_fake_tcp_accept(listener, &again)
+			}
+			ok = ok && accepted
+			if ok {
+				defer net.close(client)
+				framed: [600]u8
+				message := dns_fake_message(&again, 0, true, 0x8380)
+				dns_put16(framed[:], 0, len(s.rx) + 1 if oversize else len(message))
+				copy(framed[2:], message)
+				_, sent := net.send_tcp(client, framed[:2 + len(message)])
+				ok = sent == nil
+				if ok {
+					dns_run_wait(s)
+				}
+			}
+			if ok {
+				if oversize {
+					testing.expect_value(t, s.status, DNS_Status.Truncated)
+				} else {
+					testing.expect_value(t, s.status, DNS_Status.Success)
+					results := dns_run_results(s)
+					testing.expect_value(t, len(results), 1)
+					if len(results) == 1 {
+						testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V4, 443})
+					}
+				}
+			}
+			dns_run_end(t, s, ok)
+		}
+	}
+}
+
 // A family waiting on its TCP answer is closed like one waiting on UDP: by
 // close_dns or by cancelling the task, its TCP socket included.
 @(test)
