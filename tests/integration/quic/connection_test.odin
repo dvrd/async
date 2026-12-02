@@ -2354,6 +2354,45 @@ conn_post_handshake_crypto_past_the_cap_is_crypto_buffer_exceeded :: proc(t: ^te
 	testing.expect_value(t, p.server.fail_code, u64(0xd))
 }
 
+// RFC 9000 section 3.1: an application can abandon a stream from Data Sent,
+// where its FIN is on the wire but unacknowledged. The RESET_STREAM goes out
+// in place of the lost data, which is not sent again, and the peer sees the
+// reset with no byte of the stream. A stream whose data and FIN are all
+// acknowledged (Data Recvd) has nothing left to reset.
+@(test)
+conn_reset_after_unacknowledged_fin_replaces_the_data :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	n, e := quic.write(p.client, 0, []u8{1, 2, 3}, true)
+	testing.expect(t, n == 3 && e == .None)
+	// The packet with the data and the FIN is lost.
+	lost: [quic.CONNECTION_MAX_DATAGRAM]u8
+	ln, pe := quic.pump(p.client, i64(p.link.now), lost[:])
+	testing.expect(t, ln > 0 && pe == .None)
+	for b in p.client.bufs {
+		if b.used && b.id == 0 {
+			testing.expect(t, b.fin_sent && !b.fin_acked)
+		}
+	}
+	testing.expect_value(t, quic.reset_stream_with_error(p.client, 0, 0x10c), quic.Connection_Error.None)
+	testing.expect_value(t, quic.reset_stream_with_error(p.client, 0, 0x10c), quic.Connection_Error.Protocol)
+	settle(t, p)
+	code, found := quic.receive_reset_error(p.server, 0)
+	testing.expect(t, found)
+	testing.expect_value(t, code, 0x10c)
+	got: [4]u8
+	rn, _, _ := quic.read(p.server, 0, got[:])
+	testing.expect_value(t, rn, 0)
+	testing.expect(t, p.server.phase != .Failed, p.server.reason)
+
+	// Data Recvd: every byte and the FIN acknowledged.
+	n, e = quic.write(p.client, 4, []u8{4}, true)
+	testing.expect(t, n == 1 && e == .None)
+	settle(t, p)
+	testing.expect_value(t, quic.reset_stream_with_error(p.client, 4, 0x10c), quic.Connection_Error.Protocol)
+}
+
 // reset_stream_with_error refuses what RESET_STREAM cannot carry: an error
 // code past 2^62-1 (RFC 9000 section 16) and a stream this endpoint only
 // receives on, whose RESET_STREAM the peer would close the connection over

@@ -143,6 +143,9 @@ A websocket route that received an HTTP/2 or HTTP/3 extended CONNECT whose `:pro
 ### HTTP/3 accepts a QPACK table capacity setting at or above 2^32
 
 A peer that advertised `SETTINGS_QPACK_MAX_TABLE_CAPACITY` of 2^32 or more had its connection closed with H3_EXCESSIVE_LOAD, though RFC 9204 section 5 sets no upper bound on that value. The encoder needs the exact value to encode Required Insert Counts, so it could not be clamped; it is now kept whole: `v3.Encoder.peer_max_capacity` and `v3.Peer_Settings.qpack_max_table` are `u64`, and `v3.qpack_encode_required`, `v3.prefix_size` and `v3.prefix_write` take the maximum as `u64`. The table this endpoint uses stays `min(own capacity, peer's)`. **Hosts check:** nothing through `shared:async`; code that reads those `http/v3` fields converts from `u64`.
+### `quic.reset_stream_with_error` resets a stream whose FIN is unacknowledged
+
+`quic.reset_stream_with_error` (and `reset_stream`) returned `.Protocol` once the stream's FIN had been sent, so a stream whose last packet was lost could not be abandoned, though RFC 9000 section 3.1 allows a RESET_STREAM from Data Sent. It now resets such a stream: the RESET_STREAM goes out instead of the data's retransmission. It still returns `.Protocol` once every byte and the FIN are acknowledged, or when the stream was already reset. **Hosts check:** code that called it after a FIN and relied on `.Protocol` to mean "too late" now sends a reset; check `fin_acked` first if a finished stream must not be reset.
 
 ### An HTTP/2 peer that answers no PING no longer holds the output back
 

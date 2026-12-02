@@ -600,7 +600,12 @@ reset_stream_with_error :: proc(c: ^Connection, id, code: u64) -> Connection_Err
 	if err != .None {
 		return err
 	}
-	if buf.fin_sent || buf.reset {
+	// RESET_STREAM abandons a stream in Ready, Send or Data Sent (RFC 9000
+	// section 3.1): a FIN on the wire that the peer has not acknowledged with
+	// every byte before it can still be reset, and the reset replaces the
+	// data's retransmission. Once all of it is acknowledged (Data Recvd) or a
+	// reset is under way there is nothing to abandon.
+	if buf.reset || buf.fin && buf.fin_acked && buf.n == 0 {
 		return .Protocol
 	}
 	buf.reset = true
