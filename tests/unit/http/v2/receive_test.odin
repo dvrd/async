@@ -2583,6 +2583,42 @@ h2_oversized_section_in_continuation_and_too_many_fields :: proc(t: ^testing.T) 
 	testing.expect_value(t, connection_destroy(&c), nil)
 }
 
+// RFC 9113 section 6.8: a GOAWAY's debug data has no meaning but helps logs.
+// The first GOAWAY_DEBUG_BYTES octets of it ride on the Goaway_Event, copied
+// out of the frame (the caller's input is overwritten after each feed); a
+// later GOAWAY's replace them.
+@(test)
+h2_goaway_event_keeps_the_head_of_the_debug_data :: proc(t: ^testing.T) {
+	heap := rt.heap_allocator()
+	c: Connection
+	capture: Test_Receive_Capture
+	assert(connection_init(&c, oversized_config(.Client), {}, heap) == nil)
+	wire := make([dynamic]u8, heap)
+	defer delete(wire)
+	oversized_frame(&wire, 4, 0, 0, nil)
+	payload := make([dynamic]u8, heap)
+	defer delete(payload)
+	append(&payload, 0, 0, 0, 0, 0, 0, 0, 0)
+	for i in 0 ..< 300 {
+		append(&payload, u8('a' + i % 26))
+	}
+	oversized_frame(&wire, 7, 0, 0, payload[:])
+	result := test_receive_drive(t, &c, &capture, wire[:], 64)
+	testing.expect_value(t, result.error, nil)
+	testing.expect_value(t, capture.goaways, 1)
+	testing.expect_value(t, capture.goaway_debug_n, GOAWAY_DEBUG_BYTES)
+	testing.expect_value(t, string(capture.goaway_debug[:4]), "abcd")
+	testing.expect_value(t, capture.goaway_debug[GOAWAY_DEBUG_BYTES - 1], u8('a' + (GOAWAY_DEBUG_BYTES - 1) % 26))
+
+	clear(&wire)
+	short := [10]u8{0, 0, 0, 0, 0, 0, 0, 0, 'o', 'k'}
+	oversized_frame(&wire, 7, 0, 0, short[:])
+	result = test_receive_drive(t, &c, &capture, wire[:], 64)
+	testing.expect_value(t, capture.goaways, 2)
+	testing.expect_value(t, string(capture.goaway_debug[:capture.goaway_debug_n]), "ok")
+	testing.expect_value(t, connection_destroy(&c), nil)
+}
+
 @(test)
 h2_oversized_response_section_resets_its_stream :: proc(t: ^testing.T) {
 	heap := rt.heap_allocator()
@@ -3447,6 +3483,9 @@ Test_Receive_Capture :: struct {
 	// Headers_Events that ended their stream.
 	header_ends:                                                                                int,
 	last_cutoff:                                                                                u32,
+	// The last Goaway_Event's debug data.
+	goaway_debug:                                                                               [512]u8,
+	goaway_debug_n:                                                                             int,
 	method:                                                                                     [32]u8,
 	method_n:                                                                                   int,
 	field_count, never_indexed:                                                                 int,

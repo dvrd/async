@@ -500,7 +500,13 @@ Ping_Ack_Event :: struct {
 Goaway_Event :: struct {
 	last_stream_id: u32,
 	code:           Error_Code,
+	// The first GOAWAY_DEBUG_BYTES octets of the frame's debug data, for
+	// logs only (RFC 9113 section 6.8: it carries no semantic value). Valid
+	// until the next GOAWAY is received or the connection is destroyed.
+	debug:          []u8,
 }
+// Octets of a received GOAWAY's debug data that Goaway_Event keeps.
+GOAWAY_DEBUG_BYTES :: 256
 // The connection ended. error is why; code is the error code of the GOAWAY
 // this side queued for it (No_Error when the cause is local and not the
 // peer's fault, or when connection_abort ended it and nothing was sent).

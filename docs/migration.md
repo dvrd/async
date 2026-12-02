@@ -75,6 +75,16 @@ RFC 9110 section 15 says a client SHOULD process a status outside 100..599 as a 
 ### One request-target rule for HTTP/1.1, HTTP/2 and HTTP/3
 
 `http.request_target_valid` is the one check of a request's path and query on the three protocols: printable ASCII (0x21-0x7E) passes except `#`, and `\` passes only after the first `?`; SP, control octets, DEL and any octet at or above 0x80 are refused. `%` is an ordinary octet (`/100%`, `%GG` pass), and the target stays undecoded, so `%00`, `%2F` and `%2E` reach the handler as written. HTTP/1.1 used to refuse only SP, controls, DEL and `#`: a raw `\` in the path (`GET /a\b`) or a raw UTF-8 or Latin-1 byte in the target is now answered 400 and the connection closes (RFC 9112 section 3.2). **Hosts check:** a handler that took raw non-ASCII paths over HTTP/1.1 no longer sees them; clients that percent-encode, as browsers and curl do, are unaffected.
+### HTTP/2 client: a HEAD head with DATA, GOAWAY debug data, END_STREAM on the last DATA
+
+Three changes to the HTTP/2 client, each as Go's transport behaves:
+
+- A HEAD response has no content (RFC 9113 section 8.1.1). A server that sent DATA after the head reset the stream with PROTOCOL_ERROR and failed the exchange with `.Peer_Reset`; the head now reaches the caller as a success with an empty body, the DATA is discarded and the stream is still reset.
+- The debug data of the server's GOAWAY, its first 256 octets, is kept for logs: the new `h2_client_peer_debug` returns it beside `h2_client_peer_code`. RFC 9113 section 6.8 gives it no meaning and says it may be sensitive, so log it with care.
+- A request body of known length (`content_length` of `h2_exchange_begin` or `client_exchange_begin`) ends with the DATA frame that reaches the length, which carries END_STREAM; no empty DATA frame follows. Trailers after such a body are now `.Unsupported_Operation`, as on HTTP/1.1 (`h2_exchange_finish`, `client_exchange_finish`).
+
+**Hosts check:** a caller that sends request trailers over HTTP/2 after a body of known length passes `content_length` -1 instead (trailers need a body of unknown length on every protocol now); nothing else to change.
+
 ### The HTTP/2 client takes a status from 600 to 999
 
 A response whose `:status` was three digits from 600 to 999 was malformed to the HTTP/2 engine, so the exchange failed with PROTOCOL_ERROR. RFC 9110 section 15 says a client SHOULD process a status outside 100..599 as a 5xx, and RFC 9113 section 8.1.1 makes only a value that is not three digits malformed, so the engine now accepts any three digits from 100 to 999 (Go and Envoy do the same): the exchange's head carries the code verbatim and its body is framed as a 5xx's. Values below 100, and anything that is not three digits, stay malformed. The servers still refuse to send such a status. **Hosts check:** a caller that branches on `status` sees codes above 599; treat them as server errors.

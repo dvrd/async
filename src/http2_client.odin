@@ -147,6 +147,8 @@ H2_Client :: struct {
 	// last stream identifier its GOAWAY frames named.
 	_goaway:       bool,
 	_goaway_last:  u32,
+	// The last GOAWAY's debug data, cut to http2.GOAWAY_DEBUG_BYTES.
+	_goaway_debug: [http2.GOAWAY_DEBUG_BYTES]u8,
 	// h2_client_shutdown was called; the pass has acted on it.
 	_closing:      bool,
 	_close_seen:   bool,
@@ -177,6 +179,9 @@ H2_Failure_Detail :: struct {
 	engine:        http2.Error,
 	// The HTTP/2 error code of the server's RST_STREAM or GOAWAY.
 	peer_code:     u32,
+	// The first 256 octets of the server's GOAWAY debug data, for logs
+	// (RFC 9113 section 6.8); it points into H2_Client._goaway_debug.
+	peer_debug:    []u8,
 	// The server did not process the request (GOAWAY below its id, or
 	// REFUSED_STREAM): it may be retried on another connection.
 	not_processed: bool,
@@ -257,6 +262,11 @@ H2_Exchange :: struct {
 	_head:            bool,
 	// The request's END_STREAM is queued.
 	_finished:        bool,
+	// Request body octets still to come before content_length is reached,
+	// -1 when the length is unknown. The DATA that reaches it carries
+	// END_STREAM (_length_ended), so no empty DATA frame follows.
+	_body_left:       i64,
+	_length_ended:    bool,
 	_reset_sent:      bool,
 	// The stream ended on the wire (both sides, a reset, or the connection).
 	_closed:          bool,
@@ -581,6 +591,18 @@ h2_client_peer_code :: proc(c: ^H2_Client) -> u32 {
 	return c._failure.peer_code
 }
 
+// The debug data of the server's GOAWAY, its first 256 octets, for logs: RFC
+// 9113 section 6.8 gives it no meaning and says it may hold sensitive data.
+// Empty before a GOAWAY or when it carried none. Valid until the next GOAWAY
+// or h2_client_destroy.
+h2_client_peer_debug :: proc(c: ^H2_Client) -> []u8 {
+	if !h2_client_valid(c) || !owner_or_idle(c._driver.task, "h2_client_peer_debug") {
+		return nil
+	}
+
+	return c._failure.peer_debug
+}
+
 // Opens a request stream for request on c and sends its head (http.request_fields;
 // authorization, proxy-authorization, cookie and set-cookie are never indexed).
 // x is the caller's zeroed exchange. request.body and request.trailers must be
@@ -640,9 +662,9 @@ h2_exchange_begin :: proc(
 		return h2_fields_error(mapped)
 	}
 	end_stream := content_length == 0 || !http.request_body_allowed(request.method)
-
 	opened := h2_client_open(c, x, d.fields[:count], end_stream, http.method_text(request.method), deadline)
 	if opened == nil {
+		x._body_left = content_length if content_length > 0 && !end_stream else -1
 		x._decode_off = caller_accept
 	}
 	return opened
@@ -651,8 +673,8 @@ h2_exchange_begin :: proc(
 // Sends a prefix of data as one DATA frame, at most the frame payload size
 // (16 KiB by default), and returns its length. One chunk is outstanding at a
 // time: .Pending until the previous one left (the client yields then).
-// .Wrong_Phase after h2_exchange_finish or on a tunnel's exchange (write the
-// tunnel); .EOF once the response ended first; .Handle_Closed once the stream
+// .Wrong_Phase after h2_exchange_finish, past content_length, or on a
+// tunnel's exchange (write the tunnel); .EOF once the response ended first; .Handle_Closed once the stream
 // closed; the exchange's error after it failed.
 h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 	c, error := h2_exchange_client(x)
@@ -688,13 +710,22 @@ h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 		cause, _ := copied.(mem.Allocator_Error)
 		return 0, cause if cause != nil else mem.Allocator_Error.Out_Of_Memory
 	}
-	sent := http2.connection_send_data(&d.engine, x._handle, &chunk, false)
+	// The chunk that reaches content_length ends the stream (RFC 9113
+	// section 8.1), as Go's transport does: no empty DATA frame follows.
+	last := x._body_left >= 0 && i64(amount) == x._body_left
+	sent := http2.connection_send_data(&d.engine, x._handle, &chunk, last)
 	if sent != nil {
 		owned.destroy(&chunk)
 		if sent == http2.HTTP2_Error.Limit_Exceeded {
 			return 0, .Pending
 		}
 		return 0, h2_engine_error(sent)
+	}
+	if x._body_left >= 0 {
+		x._body_left = max(x._body_left - i64(amount), 0)
+	}
+	if last {
+		x._finished, x._length_ended = true, true
 	}
 
 	return amount, {}
@@ -705,7 +736,10 @@ h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 // forbids dropped), or an empty DATA with
 // END_STREAM. .Pending until the last chunk left: h2_client_resume sends it,
 // so call again on a later resume. A request that already ended is not an
-// error.
+// error. A body of known length ends with the h2_exchange_write that reaches
+// content_length, its last DATA carrying END_STREAM; trailers after it are
+// .Unsupported_Operation, as after an HTTP/1.1 body of known length: send a
+// body with trailers with content_length -1.
 h2_exchange_finish :: proc(x: ^H2_Exchange, trailers: []http.Header = nil) -> Error {
 	c, error := h2_exchange_client(x)
 	if error != nil {
@@ -718,6 +752,9 @@ h2_exchange_finish :: proc(x: ^H2_Exchange, trailers: []http.Header = nil) -> Er
 		return .Wrong_Phase
 	}
 	if x._finished {
+		if x._length_ended && len(trailers) > 0 {
+			return .Unsupported_Operation
+		}
 		return {}
 	}
 	if x._closed {
@@ -1345,6 +1382,7 @@ h2_client_open :: proc(
 		_method    = method,
 		_deadline  = deadline,
 		_finished  = end_stream,
+		_body_left = -1,
 	}
 	x._response.content_length = -1
 	c._exchanges[slot] = x
@@ -1528,6 +1566,15 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			h2_exchange_close(x)
 			break
 		}
+		if x._head && x._method == "HEAD" && x._tunnel == nil {
+			// A HEAD response has no content (RFC 9113 section 8.1.1): the
+			// final head is the whole response. DATA after it was discarded
+			// and reset the stream (PROTOCOL_ERROR); like any later reset it
+			// ends the exchange as complete, as Go's transport does.
+			x._input.end, x._finished = true, true
+			h2_exchange_close(x)
+			break
+		}
 		// REFUSED_STREAM: the server did not process the request (RFC 9113
 		// section 8.7). The engine's Not_Processed_Event for it comes after
 		// this reset, which already failed the exchange.
@@ -1556,6 +1603,7 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		}
 		c._goaway = true
 		c._failure.peer_code = u32(value.code)
+		c._failure.peer_debug = c._goaway_debug[:copy(c._goaway_debug[:], value.debug)]
 		if !d.peer_gone && value.code != .No_Error {
 			d.peer_gone, d.peer_goaway = true, true
 		}

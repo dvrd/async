@@ -778,9 +778,9 @@ client_exchange_write :: proc(x: ^Client_Exchange, data: []u8) -> (int, Error) {
 	return n, error
 }
 
-// Ends the request body, with trailers. HTTP/1.1 sends trailers only after a
-// chunked body (content_length -1); after one of a known length it returns
-// .Unsupported_Operation for them. .Pending: client_resume moves the body on; retry on
+// Ends the request body, with trailers. HTTP/1.1 and HTTP/2 send trailers
+// only after a body of unknown length (content_length -1); after one of a
+// known length they return .Unsupported_Operation for them. .Pending: client_resume moves the body on; retry on
 // a later resume.
 client_exchange_finish :: proc(x: ^Client_Exchange, trailers: []HTTP_Header = nil) -> Error {
 	if error := client_exchange_check(x); error != nil {

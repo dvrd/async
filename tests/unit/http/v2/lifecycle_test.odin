@@ -1767,6 +1767,7 @@ test_receive_events :: proc(c: ^Connection, capture: ^Test_Receive_Capture) -> b
 			capture.ping_acks += 1
 		case Goaway_Event:
 			capture.goaways += 1; capture.last_cutoff = event.last_stream_id
+			capture.goaway_debug_n = copy(capture.goaway_debug[:], event.debug)
 		case Not_Processed_Event:
 			capture.not_processed += 1
 		case Promise_Event:

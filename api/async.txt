@@ -452,6 +452,7 @@ h2_client_cancel	proc	proc(c: ^H2_Client) -> Resume_Result
 h2_client_destroy	proc	proc(c: ^H2_Client)
 h2_client_failure	proc	proc(c: ^H2_Client) -> Error
 h2_client_peer_code	proc	proc(c: ^H2_Client) -> u32
+h2_client_peer_debug	proc	proc(c: ^H2_Client) -> []u8
 h2_client_resume	proc	proc(c: ^H2_Client) -> Resume_Result
 h2_client_shutdown	proc	proc(c: ^H2_Client, deadline: Deadline) -> Error
 h2_exchange_begin	proc	proc(

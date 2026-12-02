@@ -86,6 +86,9 @@ Receive_State :: struct {
 	_frame_reset_accepted:                                                             bool,
 	_peer_goaway_seen:                                                                 bool,
 	_peer_goaway_cutoff, _last_processed_remote:                                       u32,
+	// The last GOAWAY's debug data, cut to GOAWAY_DEBUG_BYTES (Goaway_Event).
+	_peer_goaway_debug:                                                                [GOAWAY_DEBUG_BYTES]u8,
+	_peer_goaway_debug_len:                                                            int,
 	_terminal:                                                                         Error,
 	// The GOAWAY code that goes out for _terminal, and whether _terminal ended
 	// the connection by the receive path (Connection) or by connection_abort
@@ -1394,7 +1397,9 @@ receive_control :: proc(s: ^Connection_State) -> Receive_Step {
 	case .Goaway:
 		payload, _, _ := goaway_payload_decode(frame)
 		cutoff := min(r._peer_goaway_cutoff, payload.last_stream_id)
-		if error := events_enqueue(&s._events, Goaway_Event{cutoff, payload.code}); error != nil {
+		r._peer_goaway_debug_len = copy(r._peer_goaway_debug[:], payload.debug)
+		debug := r._peer_goaway_debug[:r._peer_goaway_debug_len]
+		if error := events_enqueue(&s._events, Goaway_Event{cutoff, payload.code, debug}); error != nil {
 			return {status = .Backpressure, reason = .Events}
 		}
 		if error := lifecycle_peer_goaway(s, cutoff, payload.code); error != nil {
