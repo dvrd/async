@@ -222,7 +222,10 @@ chunk_decoder_init :: proc(
 // One octet of the trailer section. A field line is checked as it arrives,
 // so a line may be as long as the section's bound: its name (held in line)
 // must be a token none of forbidden_trailer names, its value field-value
-// octets, and it ends in CRLF. done at the empty line that ends the section.
+// octets, and it ends in CRLF. A line that starts with SP or HTAB after a
+// field line is an obs-fold, more of that field's value (RFC 9112 section
+// 5.2: a user agent MUST read it so; a server MAY), checked as value octets.
+// done at the empty line that ends the section.
 @(private)
 chunk_trailer_octet :: proc(state: ^Chunk_Decoder, c: u8) -> (done: bool, error: http.Error) {
 	state.trailer_bytes += 1
@@ -257,6 +260,13 @@ chunk_trailer_octet :: proc(state: ^Chunk_Decoder, c: u8) -> (done: bool, error:
 		if c < 32 && c != 9 || c == 127 {
 			return false, chunk_fail(state, .Invalid_Trailer)
 		}
+	case state.line_used == 0 && (c == ' ' || c == 9):
+		// An obs-fold continues the previous field's value; the first line
+		// of the section folds nothing.
+		if state.trailers == 0 {
+			return false, chunk_fail(state, .Invalid_Trailer)
+		}
+		state.trailer_value = true
 	case c == ':':
 		name := string(state.line[:state.line_used])
 		if name == "" || !http.header_name_valid(name) || forbidden_trailer(name) {
