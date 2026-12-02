@@ -32,6 +32,9 @@ package async
 //   failed before any response octet (the server closed the idle connection
 //   as the request went out, RFC 9112 section 9.3.1), and any request HTTP/2
 //   refused or left past its GOAWAY (not processed, RFC 9113 section 8.7).
+//   HTTP/3 does the same for a request reset with H3_REQUEST_REJECTED or
+//   above a GOAWAY's id (client_h3_retry, RFC 9114 sections 4.1.1 and 5.2):
+//   it goes to h3_pool again, or to TCP when HTTP/3 cannot begin.
 
 import "core:mem"
 import "core:strings"
@@ -392,9 +395,15 @@ client_resume :: proc(c: ^Client) -> Resume_Result {
 		}
 		before := client_h3_seen(x)
 		step := h3_exchange_resume(&x._h3)
-		if client_h3_fallback(c, x) {
+		if client_h3_retry(c, x) || client_h3_fallback(c, x) {
 			changed = true
 			continue
+		}
+		if x._state == .H3 && x._replay && x._error == nil {
+			if h3_exchange_finish(&x._h3) != .Pending {
+				x._replay = false
+				changed = true
+			}
 		}
 		if client_h3_seen(x) != before {
 			changed = true
@@ -1104,8 +1113,9 @@ client_exchange_peer_code :: proc(x: ^Client_Exchange) -> u64 {
 
 // True when the server did not process the request (HTTP/2's GOAWAY below its
 // id or REFUSED_STREAM, HTTP/3's H3_REQUEST_REJECTED): it may be sent again.
-// Over HTTP/2 the client already sent it again once when its caller had
-// pushed no body octet (client_retry); this is that second failure.
+// Over HTTP/2 and HTTP/3 the client already sent it again once when its
+// caller had pushed no body octet (client_retry, client_h3_retry); this is
+// that second failure.
 client_exchange_not_processed :: proc(x: ^Client_Exchange) -> bool {
 	failure := client_exchange_detail(x, "client_exchange_not_processed")
 	#partial switch failure.protocol {
@@ -1587,6 +1597,46 @@ client_fallback_allowed :: proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) 
 		client_tcp(c) &&
 		(x._head_bound || !deadline_expired(c._runtime, x._tcp_deadline)) \
 	)
+}
+
+// After a resume of an HTTP/3 exchange: a request the server did not
+// process (H3_REQUEST_REJECTED, or above its GOAWAY's id) is sent once more,
+// as HTTP/2's are (client_retry_allowed), when its caller pushed no body
+// octet: RFC 9114 section 4.1.1 lets such a request be treated "as though
+// [it] had never been sent at all", and section 5.2 says the same of one
+// above a GOAWAY. It goes to the pool again, which opens a new lane when the
+// old one is going away, or to TCP when HTTP/3 cannot begin. True when it
+// was sent again (or failed trying).
+@(private)
+client_h3_retry :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
+	h3 := &x._h3
+	if h3._error == nil ||
+	   h3._failure.client != .Request_Rejected ||
+	   x._retried ||
+	   x._cancelled ||
+	   x._error != nil ||
+	   x._written > 0 ||
+	   x._trailers ||
+	   c._closing ||
+	   c._cancelled {
+		return false
+	}
+	failure := h3_exchange_detail(h3, "client_exchange_begin")
+	h3_exchange_destroy(h3)
+	x._retried = true
+	x._replay = x._finished
+	if error := client_h3_begin(c, x); error != nil {
+		x._h3 = {}
+		x._failure.h3 = failure
+		if client_tcp(c) {
+			x._fell_back = true
+			x._state = .Queued
+		} else {
+			client_exchange_fail(x, error)
+		}
+	}
+
+	return true
 }
 
 // After a resume of an HTTP/3 exchange: when it failed and the rule allows,

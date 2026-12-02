@@ -1,10 +1,13 @@
 package async
 
+import "core:fmt"
 import "core:net"
 import "core:strings"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
+import http3 "http/v3"
 import owned "owned"
 
 // A server task and a client task on one runtime: two requests one after the
@@ -743,4 +746,207 @@ client_uploads_a_body_of_unknown_length_over_http1 :: proc(t: ^testing.T) {
 	shutdown(&r)
 	testing.expect_value(t, join(&r), nil)
 	testing.expect_value(t, destroy(&r), nil)
+}
+
+// An HTTP/3 server on a thread of its own (the capsule's listener) whose
+// first connection sends GOAWAY 0 as soon as it sees a request and never
+// answers it, so that request is not processed (RFC 9114 section 5.2). Later
+// connections answer "ok".
+@(private = "file")
+H3_Reject_Server :: struct {
+	listener: http3.Listener,
+	stop:     bool,
+	calls:    int,
+	first:    ^http3.Live,
+}
+
+@(private = "file")
+h3_reject_handler :: proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.Server_Response) -> http3.Response_Status {
+	s := cast(^H3_Reject_Server)user
+	if r.user_data == nil {
+		sync.atomic_add(&s.calls, 1)
+		r.user_data = rawptr(uintptr(1))
+	}
+	live: ^http3.Live
+	for p in s.listener.peers {
+		if p != nil && uintptr(r) >= uintptr(p) && uintptr(r) < uintptr(p) + size_of(http3.Live) {
+			live = p
+		}
+	}
+	if live == nil {
+		return .Failed
+	}
+	if s.first == nil {
+		s.first = live
+		goaway: [16]u8
+		n, e, _ := http3.goaway_encode(goaway[:], .Client, 0)
+		assert(e == nil)
+		live.control.n += copy(live.control.data[live.control.n:], goaway[:n])
+	}
+	if live == s.first {
+		return .Pending
+	}
+	response^ = {status = 200, body = transmute([]u8)string("ok")}
+
+	return .Ready
+}
+
+@(private = "file")
+H3_Retry_Run :: struct {
+	task:    Task,
+	client:  Client,
+	pool:    H3_Pool,
+	roots:   Cert_Pool,
+	port:    int,
+	begun:   bool,
+	url:     [64]u8,
+	request: HTTP_Request,
+	x:       Client_Exchange,
+	stage:   int,
+	status:  int,
+	body:    [8]u8,
+	body_n:  int,
+	error:   Error,
+	h3:      bool,
+	done:    sync.Sema,
+}
+
+@(private = "file")
+h3_retry_resume :: proc(data: rawptr) -> Resume_Result {
+	run := cast(^H3_Retry_Run)data
+	c := &run.client
+	if !run.begun {
+		run.begun = true
+		dial := Dial_Config {
+			host = "127.0.0.1",
+			port = run.port,
+			tls  = Dial_TLS{server_name = "synthetic.invalid", root_cas = &run.roots},
+		}
+		assert(client_begin(c, &run.task, {dial = dial, protocols = {.H3}, h3_pool = &run.pool}) == nil)
+		run.request = {method = .GET, url = fmt.bprintf(run.url[:], "https://synthetic.invalid:%d/", run.port)}
+		if error := client_exchange_begin(c, &run.x, &run.request); error != nil {
+			run.error, run.stage = error, 3
+			_ = client_shutdown(c, {})
+		}
+	}
+	loop: for run.stage < 3 {
+		error: Error
+		switch run.stage {
+		case 0:
+			if error = client_exchange_finish(&run.x); error == nil {
+				run.stage = 1
+			}
+		case 1:
+			head: Client_Response
+			if head, error = client_exchange_head(&run.x); error == nil {
+				run.status, run.h3 = head.status, head.protocol == .H3
+				run.stage = 2
+			}
+		case 2:
+			n: int
+			n, error = client_exchange_read(&run.x, run.body[run.body_n:])
+			run.body_n += n
+			if error == .EOF {
+				error = nil
+				run.stage = 3
+				client_exchange_destroy(&run.x)
+				_ = client_shutdown(c, {})
+			}
+		}
+		switch error {
+		case nil:
+		case .Pending:
+			break loop
+		case:
+			run.error, run.stage = error, 3
+			client_exchange_destroy(&run.x)
+			_ = client_shutdown(c, {})
+		}
+	}
+
+	return client_resume(c)
+}
+
+// A request an HTTP/3 server did not process (here above its GOAWAY's id)
+// is sent once more, as HTTP/2's are: on a new HTTP/3 connection, since the
+// old one is going away, and the caller gets the answer (RFC 9114 sections
+// 4.1.1 and 5.2).
+@(test)
+client_retries_a_request_http3_did_not_process :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store, loaded := certificate_from_pem(
+		#load("../tests/testdata/credentials/rsa2048-valid.pem"),
+		#load("../tests/testdata/credentials/rsa2048.pem"),
+		context.allocator,
+	)
+	testing.expectf(t, loaded == nil, "credentials: %v", loaded)
+	defer certificate_destroy(store)
+
+	server := new(H3_Reject_Server)
+	defer free(server)
+	server.listener.config = http3.listener_config_default()
+	server.listener.config.endpoint = {net.IP4_Loopback, 0}
+	server.listener.config.get_certificate = proc(hello: ^Client_Hello_Info, user: rawptr) -> ^Certificate {
+		return cast(^Certificate)user
+	}
+	server.listener.config.get_certificate_user = store
+	server.listener.config.on_request = h3_reject_handler
+	server.listener.config.on_request_user = server
+	port, listening := http3.listener_listen(&server.listener)
+	testing.expect(t, listening, "the listener began")
+	if !listening {
+		return
+	}
+	worker := thread.create_and_start_with_poly_data(server, proc(s: ^H3_Reject_Server) {
+		for !sync.atomic_load(&s.stop) {
+			http3.listener_step(&s.listener)
+			thread.yield()
+		}
+	})
+
+	r: Runtime
+	assert(init(&r, {workers = 2, task_capacity = 8, io_capacity = 16}) == nil)
+	assert(start(&r) == nil)
+	run := new(H3_Retry_Run)
+	defer free(run)
+	run.port = port
+	if added, roots_error := cert_pool_parse(&run.roots, #load("../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	assert(h3_pool_init(&run.pool, {}) == nil)
+	run.task = {
+		data = run,
+		resume = h3_retry_resume,
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			return client_cancel(&(cast(^H3_Retry_Run)data).client)
+		},
+		on_done = proc(data: rawptr) {
+			run := cast(^H3_Retry_Run)data
+			client_destroy(&run.client)
+			sync.post(&run.done)
+		},
+	}
+	assert(spawn(&r, &run.task) == nil)
+	finished := sync.sema_wait_with_timeout(&run.done, 20 * time.Second)
+	testing.expect(t, finished, "the client finished")
+	if !finished {
+		_ = cancel(&r, &run.task)
+		_ = sync.sema_wait_with_timeout(&run.done, 5 * time.Second)
+	}
+	testing.expect_value(t, run.error, nil)
+	testing.expect_value(t, run.status, 200)
+	testing.expect(t, run.h3, "the answer came over HTTP/3")
+	testing.expect_value(t, string(run.body[:run.body_n]), "ok")
+	testing.expect_value(t, sync.atomic_load(&server.calls), 2)
+
+	testing.expect_value(t, wait_idle(&r), nil)
+	shutdown(&r)
+	testing.expect_value(t, join(&r), nil)
+	testing.expect_value(t, destroy(&r), nil)
+	_ = h3_pool_destroy(&run.pool)
+	cert_pool_destroy(&run.roots)
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+	http3.listener_close(&server.listener)
 }
