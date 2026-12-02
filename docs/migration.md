@@ -207,6 +207,10 @@ The QUIC bridge reused the TCP Socket's alert table, which mirrors upstream's cl
 ### A connection the kernel gave up on reads as Timeout, not as a clean close
 
 `tcp_transport`, the TCP transport under `tls.dial` and the sync `Conn`, took ETIMEDOUT from recv (`net.TCP_Recv_Error.Timeout`, the kernel giving up on retransmission to a vanished peer) for the expiry of a stale receive timeout: with no deadline the read cleared the socket's timeout, waited and read again, so the failure surfaced as `Connection_Error.Peer_Closed`; with a deadline it was reported as that deadline's timeout. Only EAGAIN (`.Would_Block`), which is how the deadline's receive timeout expires, is handled that way now; ETIMEDOUT is returned as `net.TCP_Recv_Error.Timeout` at once, which `is_timeout` recognises. **Hosts check:** nothing.
+### `quic.peek_post_handshake` withholds a partial message header
+
+`peek_post_handshake` offered every contiguous byte of the Application-level CRYPTO stream, a one- to three-byte start of a TLS handshake header included. A caller that consumed such a start left the type check behind it (`post_handshake_check` reads the type and length from the buffer), so a later KeyUpdate or any other forbidden message was never refused. The bytes of a message whose four-byte header is not whole are now held back until it is; `consume_post_handshake` past them is `.Invalid`, as for any byte not offered. The HTTP/3 client only ever consumed whole messages and sees no change. **Hosts check:** a direct consumer that read partial headers now waits for the fourth byte.
+
 ### A Handshake-space ACK Delay adjusts the QUIC RTT sample
 
 The ACK Delay of an ACK in the Handshake packet number space was dropped, so a peer that reported the time it held the acknowledgement inflated `smoothed_rtt` and the PTO for the rest of the handshake. RFC 9002 section 5.3 excuses only the Initial space's delay; a Handshake or 1-RTT frame's is now subtracted, within the usual bounds (never below `min_rtt`, capped at the peer's `max_ack_delay` once the handshake is confirmed). **Hosts check:** nothing.

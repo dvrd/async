@@ -3263,13 +3263,24 @@ queue_post_handshake :: proc(c: ^Connection, bytes: []u8) -> Connection_Error {
 }
 
 // Borrow until the next connection mutation. Consumption, never this query,
-// advances the Application CRYPTO stream; retransmitted bytes are not redelivered.
+// advances the Application CRYPTO stream; retransmitted bytes are not
+// redelivered. A message whose four-byte header is not yet whole is held back:
+// post_handshake_check reads the type and length from the buffer, so nothing
+// may consume part of a header before it is checked.
 peek_post_handshake :: proc(c: ^Connection) -> []u8 {
 	if c == nil || !c.initialized || c.cancelled {
 		return nil
 	}
+	state := &c.post_handshake
 	n := 0
-	for n < POST_HANDSHAKE_CAP && c.post_handshake.present[n] {n += 1}; return c.post_handshake.receive[:n]
+	for n < POST_HANDSHAKE_CAP && state.present[n] {n += 1}
+	if state.checked >= state.receive_base {
+		at := state.checked - state.receive_base
+		if at < u64(n) && at + 4 > u64(n) {
+			n = int(at)
+		}
+	}
+	return state.receive[:n]
 }
 
 consume_post_handshake :: proc(c: ^Connection, n: int) -> Connection_Error {

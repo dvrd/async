@@ -493,6 +493,33 @@ post_handshake_message_other_than_a_ticket_is_unexpected :: proc(t: ^testing.T) 
 	testing.expect_value(t, c.fail_code, u64(0x10a))
 }
 
+// A message whose four-byte header has not wholly arrived is held back from
+// peek_post_handshake, so a consumer cannot take part of a header before
+// post_handshake_check has read its type and length. Were it consumed, the
+// check would lose its place and never look at the messages after it.
+@(test)
+post_handshake_peek_withholds_a_partial_header :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.initialized = true
+	c.role = .Client
+	ticket := [?]u8{4, 0, 0, 1, 0}
+	testing.expect_value(t, post_handshake_received(c, 0, ticket[:]), Connection_Error.None)
+	testing.expect_value(t, len(peek_post_handshake(c)), 5)
+	// The next message's type byte alone: present, but not offered.
+	testing.expect_value(t, post_handshake_received(c, 5, []u8{4}), Connection_Error.None)
+	testing.expect_value(t, len(peek_post_handshake(c)), 5)
+	testing.expect_value(t, consume_post_handshake(c, 6), Connection_Error.Invalid)
+	testing.expect_value(t, consume_post_handshake(c, 5), Connection_Error.None)
+	testing.expect_value(t, len(peek_post_handshake(c)), 0)
+	// The rest of its header arrives: the message is whole and offered.
+	testing.expect_value(t, post_handshake_received(c, 6, []u8{0, 0, 1, 0}), Connection_Error.None)
+	testing.expect_value(t, len(peek_post_handshake(c)), 5)
+	testing.expect_value(t, consume_post_handshake(c, 5), Connection_Error.None)
+	// The message after it is still checked: a KeyUpdate is refused.
+	testing.expect_value(t, post_handshake_received(c, 10, []u8{24, 0, 0, 1, 0}), Connection_Error.Handshake)
+}
+
 @(test)
 post_handshake_owned_reorder_overlap_and_consumption :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -524,9 +551,14 @@ post_handshake_owned_reorder_overlap_and_consumption :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(peek_post_handshake(c)), 0)
 	testing.expect_value(t, post_handshake_received(c, 0, input[:]), .None)
 	testing.expect_value(t, len(peek_post_handshake(c)), 0)
+	// Two bytes of the next header: present and type-checked, but withheld
+	// from peek until the header is whole.
 	next := [?]u8{4, 9}
 	testing.expect_value(t, post_handshake_received(c, 7, next[:]), .None)
-	testing.expect_value(t, string(peek_post_handshake(c)), string(next[:]))
+	testing.expect_value(t, len(peek_post_handshake(c)), 0)
+	testing.expect_value(t, post_handshake_received(c, 9, []u8{0, 1}), .None)
+	whole := [?]u8{4, 9, 0, 1}
+	testing.expect_value(t, string(peek_post_handshake(c)), string(whole[:]))
 	testing.expect_value(
 		t,
 		post_handshake_received(c, 7 + POST_HANDSHAKE_CAP, next[:]),
