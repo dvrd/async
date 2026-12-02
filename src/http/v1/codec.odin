@@ -803,7 +803,8 @@ request_line_decode :: proc(line: string, request: ^Request_Head) -> (status: ht
 // The caller owns both raw and header_storage for the lifetime of the request.
 // A head takes at most http.MAX_RECEIVED_HEADER_SIZE octets and as many
 // fields as header_storage holds, at most http.MAX_RECEIVED_HEADERS; past
-// either the status is 431.
+// either the status is 431, except for a request line that alone fills the
+// octet bound (request_head_oversized_status): 414, or 501 without a SP.
 // Existing callers keep rejecting transfer-coded bodies until they opt into
 // the framed parser and drive the bounded chunk decoder.
 request_head_decode :: proc(raw: string, header_storage: []http.Header) -> (Request_Head, http.HTTP_Status) {
@@ -827,12 +828,12 @@ request_head_decode_framed :: proc(
 	}
 	if header_end < 0 {
 		if len(raw) >= http.MAX_RECEIVED_HEADER_SIZE {
-			status = .Request_Header_Fields_Too_Large
+			status = request_head_oversized_status(raw[skipped:])
 		}
 		return
 	}
 	if skipped + header_end + len(HTTP_HEADERS_END) > http.MAX_RECEIVED_HEADER_SIZE {
-		status = .Request_Header_Fields_Too_Large
+		status = request_head_oversized_status(raw[skipped:])
 		return
 	}
 
@@ -850,6 +851,29 @@ request_head_decode_framed :: proc(
 		allow_chunked,
 	)
 	return
+}
+
+// The status for a head past http.MAX_RECEIVED_HEADER_SIZE, head starting at
+// its request line. Field lines past the bound are 431 (RFC 6585 section 5).
+// A request line that does not end within it is a request-target longer than
+// the server parses, 414 (RFC 9112 section 3), or, with no SP yet, a method
+// longer than any the server implements, 501 (same section). The server
+// facade applies the same rule to a full input buffer.
+@(private)
+request_head_oversized_status :: proc(head: string) -> http.HTTP_Status {
+	line_end := strings.index(head, CRLF)
+
+	if line_end >= 0 && line_end + len(CRLF) <= http.MAX_RECEIVED_HEADER_SIZE {
+		return .Request_Header_Fields_Too_Large
+	}
+
+	line := head if line_end < 0 else head[:line_end]
+
+	if !strings.contains(line, " ") {
+		return .Not_Implemented
+	}
+
+	return .URI_Too_Long
 }
 
 request_fields_decode_framed :: proc(

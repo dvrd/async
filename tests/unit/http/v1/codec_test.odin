@@ -711,16 +711,28 @@ h1_gate_request_frames :: proc(t: ^testing.T) {
 	head, status := request_head_decode(truncated, storage[:])
 	testing.expect(t, status != .None && head.method == "", "truncated request head accepted")
 
-	raw: [http.MAX_RECEIVED_HEADER_SIZE]u8
+	// A head that fills the octet bound without ending (RFC 9112 section 3):
+	// no SP yet is a method longer than any served, 501; a request line that
+	// long is a target longer than the server parses, 414; field lines past
+	// the bound are 431. A complete head over the bound follows the same rule.
+	raw: [http.MAX_RECEIVED_HEADER_SIZE + 64]u8
 	for &c in raw {
 		c = 'A'
 	}
+	head, status = request_head_decode(string(raw[:http.MAX_RECEIVED_HEADER_SIZE]), storage[:])
+	testing.expect(t, status == .Not_Implemented && head.method == "", "oversize method accepted")
+	copy(raw[:], "GET /")
+	head, status = request_head_decode(string(raw[:http.MAX_RECEIVED_HEADER_SIZE]), storage[:])
+	testing.expect(t, status == .URI_Too_Long && head.method == "", "oversize request line accepted")
+	copy(raw[len(raw) - 13:], " HTTP/1.1\r\n\r\n")
 	head, status = request_head_decode(string(raw[:]), storage[:])
-	testing.expect(
-		t,
-		status == .Request_Header_Fields_Too_Large && head.method == "",
-		"oversize request head accepted",
-	)
+	testing.expect(t, status == .URI_Too_Long && head.method == "", "oversize complete request line accepted")
+	copy(raw[:], "GET / HTTP/1.1\r\nX: AAA")
+	head, status = request_head_decode(string(raw[:http.MAX_RECEIVED_HEADER_SIZE]), storage[:])
+	testing.expect(t, status == .Request_Header_Fields_Too_Large && head.method == "", "oversize fields accepted")
+	copy(raw[len(raw) - 4:], "\r\n\r\n")
+	head, status = request_head_decode(string(raw[:]), storage[:])
+	testing.expect(t, status == .Request_Header_Fields_Too_Large && head.method == "", "oversize complete head accepted")
 
 	head, status = request_head_decode("GET /index HTTP/1.1\r\nHost: example.test\r\n\r\n", storage[:])
 	testing.expect(t, status == .None && head.method == "GET" && head.path == "/index" && !head.chunked)

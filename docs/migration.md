@@ -44,6 +44,10 @@ The client, which never sends MAX_PUSH_ID, closed the connection with H3_ID_ERRO
 ### A CONNECT response head that cannot fit the tunnel's buffer fails the tunnel
 
 The HTTP/3 client decoded a CONNECT (and extended CONNECT, so `ws_connect_h3`) response head with an 8192-octet cap into an 8192-octet stream buffer, so a head of 8190 to 8192 octets passed the cap, never fit behind its 3-octet frame header, and once the buffer filled the whole lane and every tunnel on it failed with `.Body_Limit` (`"frame limit"`), no CONNECTION_CLOSE sent, while a larger head failed only that tunnel. The frame header is now read first and a frame whose payload does not fit the buffer fails the tunnel, as one over the cap does. **Hosts check:** nothing, unless a log matched `.Body_Limit` for a tunnel whose server sends heads of that size.
+### An oversized request line is 414, not 431
+
+`v1.request_head_decode` and `request_head_decode_framed` answered every head past `http.MAX_RECEIVED_HEADER_SIZE` with 431, a request line that alone filled the bound included. RFC 9112 section 3: a server MUST answer a request-target longer than it parses with 414, and SHOULD answer a method longer than any it implements with 501. The decoders now return `URI_Too_Long` when the request line does not end within the bound, `Not_Implemented` when that line has no SP yet, and 431 for field lines past it, the rule the HTTP/1.1 server facade already applied to a full input buffer. **Hosts check:** a caller of the decoders that matched 431 for a long request line.
+
 ### The HTTP/1.1 client reads Transfer-Encoding as a list
 
 A response whose `Transfer-Encoding` list held an empty element (`chunked,`, `, chunked`) failed with `Unsupported_Transfer_Encoding`, while the server accepted the same field on a request. RFC 9110 section 5.6.1 asks a recipient to skip empty list elements. `v1.response_header_decode` now reads the field with the request's rule: chunked as the only coding, empty elements skipped; another coding in the list is still `Unsupported_Transfer_Encoding`. **Hosts check:** nothing.
