@@ -1038,7 +1038,7 @@ h2_exchange_detail :: proc(x: ^H2_Exchange, name: string) -> (H2_Failure_Detail,
 // over TLS, http over TCP. x is the caller's zeroed exchange; its head arrives
 // through h2_exchange_head(x). Until then the tunnel's reads and writes are
 // .Pending. A 2xx head opens the tunnel, which then carries the DATA both ways
-// (h2_exchange_read(x) is .Invalid_Config); any other head closes it, and the
+// (h2_exchange_read(x) is .Wrong_Phase); any other head closes it, and the
 // response body is read from x.
 //
 // .Pending until the server's SETTINGS arrived; .Unsupported_Operation when they did not
