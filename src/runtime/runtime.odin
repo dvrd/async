@@ -221,7 +221,9 @@ Runtime :: struct {
 	epoch:      u64,
 }
 
-// Deadlines are relative to this runtime's monotonic clock. Zero means none.
+// Deadlines are relative to this runtime's monotonic clock. Zero means none:
+// a socket operation without one waits as long as it takes. A sleep needs
+// one (sleep_until).
 Deadline :: struct {
 	at:    i64,
 	epoch: u64,
@@ -571,9 +573,13 @@ deadline_after :: proc(r: ^Runtime, duration: time.Duration) -> Deadline {
 
 // Sleep must be called from a resume callback. Reuse the same absolute
 // deadline after spurious wakes; Pending means return Waiting to the runtime.
-// A cancelled task may sleep too, so its on_cancel can wait for teardown
-// instead of yielding; its .Waiting is kept while the runtime is not stopping.
-// A zero deadline is .Host_Cancelled for it.
+// The deadline must be this runtime's: the zero Deadline (none) is
+// .Invalid_Config, like one of another runtime, since a timer without a time
+// would hold the task through the runtime's stop (docs/errors.md, section
+// 5); a passed one returns nil at once. A cancelled task may sleep too, so
+// its on_cancel can wait for teardown instead of yielding; its .Waiting is
+// kept while the runtime is not stopping. A zero deadline is .Host_Cancelled
+// for it.
 sleep_until :: proc(r: ^Runtime, deadline: Deadline) -> Error {
 	return sleep_current_task(r, deadline, false)
 }
