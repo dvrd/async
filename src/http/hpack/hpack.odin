@@ -668,9 +668,12 @@ decoder_destroy :: proc(d: ^Decoder) {
 // the wire buffer, so the remaining representations are still applied to the
 // dynamic table and only the fields are dropped (RFC 9113 section 10.5.1).
 // The section storage then serves as scratch for one representation at a
-// time. Only a string that cannot be held even alone while it could still
-// fit the table keeps Limit_Exceeded, as does a block larger than the wire
-// buffer (decoder_feed).
+// time. Only a literal with incremental indexing whose string cannot be held
+// even alone in that scratch, while the entry could still fit the table,
+// keeps Limit_Exceeded (decoder_token_apply): the table would otherwise
+// diverge from the peer's. That takes a table larger than the section
+// storage, so under limits that keep table_bytes within decoded_field_bytes
+// + 32 only a block larger than the wire buffer (decoder_feed) is fatal.
 decoder_token :: proc(d: ^Decoder) -> Error {
 	// An oversized try may have charged its name and value before it found
 	// the section too small; the discard retry charges them again.
@@ -681,15 +684,9 @@ decoder_token :: proc(d: ^Decoder) -> Error {
 		return error
 	}
 
-	s := d._section
-	// What does not fit the scratch must be unable to fit the table.
-	if d._discard || u64(min(int(d._limits.string_bytes), len(s._storage))) + 32 <= u64(d._limits.table_bytes) {
-		return .Limit_Exceeded
-	}
-
 	d._discard = true
 	d._copied = copied
-	section_clear(s)
+	section_clear(d._section)
 	oversized, error = decoder_token_apply(d)
 
 	if oversized {
@@ -797,6 +794,11 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 	used := s._used
 	held := true
 	name: string
+	// The least the entry's name and value measure together. A string the
+	// scratch does not hold (discard mode only) is longer than what it
+	// could have held; whether the table could still take the entry is
+	// decided from this bound below.
+	size_floor := 0
 
 	if index != 0 {
 		name_size, _, found := table_sizes(&d._table, index)
@@ -804,6 +806,8 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 		if !found {
 			return false, .Invalid_Index
 		}
+
+		size_floor = name_size
 
 		if u64(name_size) > u64(d._limits.string_bytes) || name_size > len(s._storage) - used {
 			if !d._discard {
@@ -834,6 +838,7 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 			return false, .Limit_Exceeded
 		}
 
+		size_floor = len(value) if fits else decoder_unheld_floor(d, len(s._storage) - used)
 		held &&= fits
 		name = value
 		at += count
@@ -854,6 +859,7 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 		return false, .Limit_Exceeded
 	}
 
+	size_floor += len(value) if fits else decoder_unheld_floor(d, len(s._storage) - used)
 	held &&= fits
 	at += count
 	used += len(value)
@@ -877,7 +883,13 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 
 	if incremental {
 		if !held {
-			// Larger than the scratch, so larger than the table (decoder_token).
+			// An entry the table could take cannot be built from the scratch:
+			// the peer's table would hold it and this one would not.
+			if u64(size_floor) + 32 <= u64(d._table._maximum) {
+				return false, .Limit_Exceeded
+			}
+
+			// Larger than the table: it is emptied (RFC 7541 section 4.4).
 			table_empty(&d._table)
 		} else if !decoder_charge(d, len(name) + len(value)) {
 			return false, .Limit_Exceeded
@@ -889,6 +901,11 @@ decoder_token_apply :: proc(d: ^Decoder) -> (oversized: bool, error: Error) {
 	d._at += at
 
 	return false, {}
+}
+// The least a string the scratch could not hold measures: longer than the
+// capacity that was offered, which the string limit also bounds.
+decoder_unheld_floor :: proc(d: ^Decoder, capacity: int) -> int {
+	return min(int(d._limits.string_bytes), capacity) + 1
 }
 // Appends the table entry at index to the section, copied into its storage.
 // oversized as in decoder_token_apply: the section cannot take the entry and

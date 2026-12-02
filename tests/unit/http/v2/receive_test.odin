@@ -594,7 +594,11 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 	}
 
 	// Independent whole-engine resource ceilings. The local request fits each
-	// client profile; only the incoming peer block crosses the selected cap.
+	// client profile; only the incoming peer block crosses the selected cap. A
+	// block over the field count or the list size is decoded and dropped on
+	// its stream (RFC 9113 section 10.5.1): a server is handed the oversized
+	// head to answer, a client's stream is reset; only a block over the wire
+	// buffer ends the connection.
 	resource_caps := 0
 
 	for profile in 0 ..< 3 {
@@ -671,10 +675,23 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 				wire: Adversarial_Wire
 				adversarial_frame(&wire, 1, 5, 1, block[:n])
 				error := adversarial_drive(&c, wire.data[:wire.n], &seed, &capture)
-				testing.expect(
-					t,
-					capture.failure_scope == .Connection && error == Error_Code.Enhance_Your_Calm && capture.terminals == 1,
-				)
+
+				if profile == 1 {
+					testing.expect(
+						t,
+						capture.failure_scope == .Connection && error == Error_Code.Enhance_Your_Calm && capture.terminals == 1,
+					)
+				} else {
+					testing.expectf(t, error == nil && capture.terminals == 0, "profile %d %v: %v", profile, role, error)
+					adversarial_settle(&c, &seed, &capture)
+
+					if role == .Server {
+						testing.expect_value(t, capture.headers, 1)
+					} else {
+						testing.expect(t, capture.resets == 1 && capture.last_reset == .Enhance_Your_Calm)
+					}
+				}
+
 				assert(connection_destroy(&c) == nil)
 				usage, _ := budget.snapshot(scope)
 				testing.expect_value(t, usage.used, budget.Usage{})
