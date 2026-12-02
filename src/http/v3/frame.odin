@@ -508,7 +508,10 @@ status_value :: proc(value: string) -> bool {
 		number = number * 10 + int(digit - '0')
 	}
 
-	return number >= 100 && number <= 599
+	// RFC 9110 section 15: a client processes a status outside 100..599 as
+	// a 5xx, so three digits from 600 to 999 are a final status, not a
+	// malformed message; one below 100 stays invalid.
+	return number >= 100
 }
 
 // Schemes whose URIs have a mandatory authority component. Scheme names are

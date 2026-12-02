@@ -108,6 +108,10 @@ Three changes to the HTTP/2 client, each as Go's transport behaves:
 ### The HTTP/2 client takes a status from 600 to 999
 
 A response whose `:status` was three digits from 600 to 999 was malformed to the HTTP/2 engine, so the exchange failed with PROTOCOL_ERROR. RFC 9110 section 15 says a client SHOULD process a status outside 100..599 as a 5xx, and RFC 9113 section 8.1.1 makes only a value that is not three digits malformed, so the engine now accepts any three digits from 100 to 999 (Go and Envoy do the same): the exchange's head carries the code verbatim and its body is framed as a 5xx's. Values below 100, and anything that is not three digits, stay malformed. The servers still refuse to send such a status. **Hosts check:** a caller that branches on `status` sees codes above 599; treat them as server errors.
+### The HTTP/3 client accepts a status from 600 to 999
+
+A response whose `:status` was three digits above 599 was malformed to the HTTP/3 client (H3_MESSAGE_ERROR) and failed the exchange. RFC 9110 section 15 says a client SHOULD process such a status as a 5xx, as Go and Envoy do, so a status from 600 to 999 is now a final response with content, handed to the caller verbatim (`Response.status` 600, for example). A status below 100 or not three digits stays malformed, and the server still refuses to send one. **Hosts check:** a host that branches on `status >= 500` sees such responses there; one that assumed `status <= 599` should allow up to 999.
+
 ### An extended CONNECT to a protocol other than websocket gets 501
 
 A websocket route that received an HTTP/2 or HTTP/3 extended CONNECT whose `:protocol` was not `websocket` (`mqtt`, `webtransport`) answered 400. The request is well formed; the server does not implement the protocol it names, which RFC 9110 section 15.6.2 answers with 501 (Not Implemented), as Cowboy does. `websocket.upgrade_error_status(.Invalid_Protocol)` is now 501, so `server_websocket_accept` sends that. **Hosts check:** a log or test that counted such refusals as 400 sees 501.

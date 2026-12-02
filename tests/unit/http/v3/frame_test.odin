@@ -1424,7 +1424,6 @@ h3_client_skips_interim_responses_before_the_final_one :: proc(t: ^testing.T) {
 // does not support (section 4.5), a head without :status or with one that is
 // not three digits from 100 (section 4.3.2), DATA before the final head
 // (section 4.1), and content on a response that has none (HEAD, 204, 304).
-// Whether :status 600..999 is accepted is left to the owner.
 @(test)
 h3_client_refuses_malformed_response_heads :: proc(t: ^testing.T) {
 	ok := Response_Frame {
@@ -1473,6 +1472,34 @@ h3_client_refuses_malformed_response_heads :: proc(t: ^testing.T) {
 		reason := string(client.reason_buf[:client.reason_len])
 		testing.expectf(t, !client.dead && client.response_ready, "%s: dead %v (%q)", sample.label, client.dead, reason)
 		testing.expectf(t, client.err == .Protocol, "%s: %v %q", sample.label, client.err, reason)
+		qpack_transport_destroy(&client.qpack)
+		free(client)
+	}
+}
+
+// A status from 600 to 999 is three digits but outside 100..599: RFC 9110
+// section 15 says a client SHOULD process it as a 5xx, so it is a final
+// response, delivered with its code verbatim and its content.
+@(test)
+h3_client_delivers_statuses_600_to_999 :: proc(t: ^testing.T) {
+	body := Response_Frame {
+		type    = FRAME_DATA,
+		payload = "ab",
+	}
+
+	for status in ([]string{"600", "799", "999"}) {
+		client := new(Client)
+		assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
+		client.request.method = "GET"
+		fields := [2]Field{{":status", status, false}, {"content-length", "2", false}}
+		stream := &client.streams[0]
+		response_wire(client, stream, {{type = FRAME_HEADERS, fields = fields[:]}, body})
+		client_parse_response(client, stream)
+		reason := string(client.reason_buf[:client.reason_len])
+		testing.expectf(t, !client.dead && client.response_ready, "%s: dead %v (%q)", status, client.dead, reason)
+		testing.expectf(t, client.err == .None, "%s: %v %q", status, client.err, reason)
+		testing.expect_value(t, fmt.tprintf("%d", client.status), status)
+		testing.expect_value(t, string(client.body[:client.body_len]), "ab")
 		qpack_transport_destroy(&client.qpack)
 		free(client)
 	}
