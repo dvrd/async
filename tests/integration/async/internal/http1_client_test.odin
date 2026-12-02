@@ -444,6 +444,10 @@ h1_client_framing :: proc(t: ^testing.T) {
 		// RFC 9110 section 2.5: a later HTTP/1.x is read as HTTP/1.1.
 		{name = "http/1.2", response = "HTTP/1.2 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
 		{name = "surplus", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA", status = 200, length = 2, body = "ok", prefetch = "EXTRA"},
+		// D2-29: a response head may take 64 KiB by default (real sites send
+		// Set-Cookie and CSP heads past 16 KiB); one past that is a bound.
+		{name = "40 KiB head", response = strings.concatenate({"HTTP/1.1 200 OK\r\nSet-Cookie: ", strings.repeat("c", 40 * 1024, context.temp_allocator), "\r\nContent-Length: 2\r\n\r\nok"}, context.temp_allocator), status = 200, length = 2, body = "ok", reusable = true},
+		{name = "head past 64 KiB", response = strings.concatenate({"HTTP/1.1 200 OK\r\nSet-Cookie: ", strings.repeat("c", 64 * 1024, context.temp_allocator), "\r\nContent-Length: 2\r\n\r\nok"}, context.temp_allocator), close = true, error = .Capacity, failure = .Header_Oversized},
 		{name = "too many 1xx", response = strings.repeat("HTTP/1.1 102 Processing\r\n\r\n", 8, context.temp_allocator), error = .Capacity, failure = .Too_Many_Informational},
 		// Transfer-Encoding overrides Content-Length (RFC 9112 section 6.3).
 		{name = "chunked and length", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", status = 200, length = -1, body = "abc", reusable = true},

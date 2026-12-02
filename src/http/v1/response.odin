@@ -44,7 +44,7 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 
 	for header in head.headers[:head.header_count] {
 		for size in ([2]int{len(header.name), len(header.value)}) {
-			if size > http.MAX_HEADER_SIZE - bytes {
+			if size > http.MAX_RECEIVED_HEADER_SIZE - bytes {
 				return false, .Header_Oversized
 			}
 

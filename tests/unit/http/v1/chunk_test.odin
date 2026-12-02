@@ -300,13 +300,15 @@ chunk_stream_exact_limits_and_framed_opt_in :: proc(t: ^testing.T) {
 
 @(test)
 chunk_stream_aggregate_metadata_and_trailer_caps :: proc(t: ^testing.T) {
-	// 64 octets of content earn four octets of framing over the base allowance.
+	// 64 octets of content earn four octets of framing over the base
+	// allowance. The trailer section, here the last CRLF, has a bound of its
+	// own and is not framing.
 	for extra in ([]int{0, 5}) {
 		full_line := fmt.tprintf("1;x=%s\r\na\r\n", strings.repeat("x", 1016, context.temp_allocator))
 		wire := fmt.tprintf(
 			"%s1;x=%s\r\na\r\n0\r\n\r\n",
 			strings.repeat(full_line, 63, context.temp_allocator),
-			strings.repeat("x", 1011 + extra, context.temp_allocator),
+			strings.repeat("x", 1013 + extra, context.temp_allocator),
 		)
 		state: Chunk_Decoder
 		chunk_decoder_init(&state, 64)
@@ -324,6 +326,49 @@ chunk_stream_aggregate_metadata_and_trailer_caps :: proc(t: ^testing.T) {
 		_, _, done, e = chunk_decoder_feed(&state, transmute([]u8)trailers, nil)
 		testing.expect_value(t, e, http.HTTP_Error.None if extra == 0 else .Header_Oversized)
 		testing.expect_value(t, done, extra == 0)
+	}
+}
+
+// The trailer section follows the bounds the decoder was given (the head's,
+// in a server or client): a field line may be as long as the section, and
+// breaking a bound marks trailers_oversized, which a server answers 431.
+@(test)
+chunk_trailer_bounds_follow_the_configuration :: proc(t: ^testing.T) {
+	long := fmt.tprintf("0\r\nX-Long: %s\r\nX-B: 1\r\n\r\n", strings.repeat("v", 20000, context.temp_allocator))
+	state: Chunk_Decoder
+	testing.expect_value(t, chunk_decoder_init(&state, 0, 32 * 1024, 64), nil)
+	_, _, done, e := chunk_decoder_feed(&state, transmute([]u8)long, nil)
+	testing.expect(t, done && e == nil, "a 20 KB trailer line within a 32 KiB bound")
+
+	chunk_decoder_init(&state, 0)
+	_, _, done, e = chunk_decoder_feed(&state, transmute([]u8)long, nil)
+	testing.expect(t, !done && e == .Header_Oversized && state.trailers_oversized)
+
+	many := fmt.tprintf("0\r\n%s\r\n", strings.repeat("A: b\r\n", 3, context.temp_allocator))
+	chunk_decoder_init(&state, 0, CHUNK_TRAILER_LIMIT, 2)
+	_, _, done, e = chunk_decoder_feed(&state, transmute([]u8)many, nil)
+	testing.expect(t, !done && e == .Header_Limit && state.trailers_oversized)
+	chunk_decoder_init(&state, 0, CHUNK_TRAILER_LIMIT, 3)
+	_, _, done, e = chunk_decoder_feed(&state, transmute([]u8)many, nil)
+	testing.expect(t, done && e == nil)
+
+	// Fed one octet at a time, as a trickling peer sends it.
+	chunk_decoder_init(&state, 0)
+	wire := "0\r\nX-A: 1\r\nx-b:\t two \r\n\r\n"
+	for i in 0 ..< len(wire) {
+		consumed: int
+		consumed, _, done, e = chunk_decoder_feed(&state, transmute([]u8)wire[i:i + 1], nil)
+		testing.expect(t, consumed == 1 && e == nil)
+	}
+	testing.expect(t, done)
+
+	for bad in ([]string{"0\r\nNo-Colon\r\n\r\n", "0\r\n: v\r\n\r\n", "0\r\nA b: v\r\n\r\n", "0\r\nA: v\x01\r\n\r\n", "0\r\nA: v\n\r\n", "0\r\nContent-Length: 1\r\n\r\n"}) {
+		chunk_decoder_init(&state, 0)
+		_, _, done, e = chunk_decoder_feed(&state, transmute([]u8)bad, nil)
+		testing.expectf(t, !done && e != nil && !state.trailers_oversized, "%q: %v", bad, e)
+	}
+	for limits in ([][2]int{{0, 1}, {1, 0}, {http.MAX_RECEIVED_HEADER_SIZE + 1, 1}, {1, http.MAX_RECEIVED_HEADERS + 1}}) {
+		testing.expect_value(t, chunk_decoder_init(&state, 0, limits[0], limits[1]), http.HTTP_Error.Invalid_Config)
 	}
 }
 

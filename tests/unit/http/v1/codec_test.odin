@@ -144,7 +144,7 @@ request_head_reports_version_expectation_and_length :: proc(t: ^testing.T) {
 
 	// Empty lines count toward the head limit.
 	tail := "GET / HTTP/1.1\r\nHost: a.example\r\n\r\n"
-	lead := http.MAX_HEADER_SIZE - len(tail) + 2
+	lead := http.MAX_RECEIVED_HEADER_SIZE - len(tail) + 2
 	lead += lead & 1
 	padded := make([]u8, lead + len(tail))
 	defer delete(padded)
@@ -597,7 +597,9 @@ h1_gate_response_frames :: proc(t: ^testing.T) {
 	_, consumed, err := response_header_decode(partial)
 	testing.expect(t, err == .Header_Incomplete && consumed == 0, "truncated response head accepted")
 
-	oversize: [http.MAX_HEADER_SIZE + 1]u8
+	// The decoder's ceiling is the largest head a client may be configured
+	// to take (the exchange bounds it further).
+	oversize: [http.MAX_RECEIVED_HEADER_SIZE + 1]u8
 	for &c in oversize {
 		c = 'x'
 	}
@@ -608,7 +610,7 @@ h1_gate_response_frames :: proc(t: ^testing.T) {
 	_, consumed, err = response_header_decode(oversize[:])
 	testing.expect(t, err == .Header_Oversized && consumed == 0, "oversize response head accepted")
 
-	open: [http.MAX_HEADER_SIZE]u8
+	open: [http.MAX_RECEIVED_HEADER_SIZE]u8
 	for &c in open {
 		c = 'y'
 	}
@@ -682,7 +684,7 @@ h1_gate_request_frames :: proc(t: ^testing.T) {
 	head, status := request_head_decode(truncated, storage[:])
 	testing.expect(t, status != .None && head.method == "", "truncated request head accepted")
 
-	raw: [http.MAX_HEADER_SIZE]u8
+	raw: [http.MAX_RECEIVED_HEADER_SIZE]u8
 	for &c in raw {
 		c = 'A'
 	}

@@ -6,6 +6,20 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### HTTP/1.1 head limits reach 64 KiB, the client takes 64 KiB heads by default, and trailers follow the head's bounds
+
+Real sites send Set-Cookie and CSP heads past 16 KiB, which the HTTP/1.1 client refused, and neither side could be configured above `HTTP_MAX_HEADER_SIZE` (16 KiB) and `HTTP_MAX_HEADERS` (128). New ceilings `HTTP_MAX_RECEIVED_HEADER_SIZE` (64 KiB) and `HTTP_MAX_RECEIVED_HEADERS` (256) bound what a received head may be configured to take:
+
+| Setting | Was | Now |
+| --- | --- | --- |
+| `H1_Server_Config.max_head_bytes` | default 8 KiB, at most 16 KiB | default 8 KiB, at most 64 KiB |
+| `H1_Server_Config.max_headers` | default 128, at most 128 | default 128, at most 256 |
+| `H1_Server_Config.max_header_value_bytes` | absent | **new**: one field value's octets, as Cowboy's `max_header_value_length`; zero leaves only `max_head_bytes` (as before), above it 431 |
+| `H1_Exchange_Config.max_head_bytes` (`Client_Config.http1`) | default and at most 16 KiB | default and at most 64 KiB; the exchange's input buffer is this size |
+| A chunked body's trailer section | fixed 8 KiB and 32 fields, lines at most 1 KiB, 400 above them | the head's bounds (`max_head_bytes`, `max_headers` on the server; `max_head_bytes` and 128 fields on the client), lines as long as the section; the server answers a section past them 431, as Envoy does |
+
+`v1.response_header_decode` and `request_head_decode` take heads up to the new ceiling (their callers bound them further), and `v1.chunk_decoder_init` takes the trailer bounds as optional arguments (defaults `CHUNK_TRAILER_LIMIT`, `CHUNK_TRAILER_COUNT_LIMIT`), reporting a bound broken by the section in `Chunk_Decoder.trailers_oversized`. **Hosts check:** server defaults are unchanged; a host that wants larger request heads raises `max_head_bytes`. A client exchange now allocates a 64 KiB input buffer by default: set `http1.max_head_bytes` to keep 16 KiB.
+
 ### The HTTP/1.1 client refuses a 101 without Upgrade and Connection: upgrade
 
 A requested upgrade answered with 101 was accepted even when the response had no `Upgrade` field or no `Connection: upgrade`, both of which a server MUST send (RFC 9110 section 7.8). Such a 101 now fails the exchange with `{.Network_Error, Protocol_Failed}` and `.Invalid_Header`, as Gun does; an unrequested 101 still fails with `.Invalid_Status`. **Hosts check:** nothing for a conforming server; which protocol the Upgrade field names stays the caller's to check.

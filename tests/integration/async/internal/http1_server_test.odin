@@ -997,6 +997,60 @@ h1_server_answers_431_past_max_headers :: proc(t: ^testing.T) {
 	testing.expect_value(t, g.requests, 1)
 }
 
+// D2-29: the head bounds reach 64 KiB and 256 fields when configured; a
+// field value over max_header_value_bytes and a trailer section past the
+// head's bounds are answered 431.
+@(test)
+h1_server_head_and_trailer_bounds_follow_the_configuration :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	cookie := strings.repeat("c", 40 * 1024, allocator)
+	defer delete(cookie, allocator)
+	trailer := strings.repeat("v", 9000, allocator)
+	defer delete(trailer, allocator)
+	OK :: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+	TOO_LARGE :: "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+	Case :: struct {
+		config:   H1_Server_Config,
+		request:  string,
+		read:     bool,
+		response: string,
+	}
+	cases := []Case {
+		{{max_head_bytes = http.MAX_RECEIVED_HEADER_SIZE, max_headers = http.MAX_RECEIVED_HEADERS}, strings.concatenate({"GET / HTTP/1.1\r\nHost: a\r\nCookie: ", cookie, "\r\n\r\n"}, allocator), false, OK},
+		{{}, strings.concatenate({"GET / HTTP/1.1\r\nHost: a\r\nCookie: ", cookie, "\r\n\r\n"}, allocator), false, TOO_LARGE},
+		{{max_header_value_bytes = 16}, "GET / HTTP/1.1\r\nHost: a\r\nX: 0123456789abcdef\r\n\r\n", false, OK},
+		{{max_header_value_bytes = 16}, "GET / HTTP/1.1\r\nHost: a\r\nX: 0123456789abcdefg\r\n\r\n", false, TOO_LARGE},
+		{{}, strings.concatenate({"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: ", trailer, "\r\n\r\n"}, allocator), true, TOO_LARGE},
+		{{max_head_bytes = 16 * 1024}, strings.concatenate({"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: ", trailer, "\r\n\r\n"}, allocator), true, OK},
+	}
+	defer for test, i in cases {
+		if i != 2 && i != 3 {
+			delete(test.request, allocator)
+		}
+	}
+	for test in cases {
+		f := new(Fixture, allocator)
+		defer free(f, allocator)
+		f.status, f.length, f.body, f.read_body, f.config = 200, -2, "ok", test.read, test.config
+		@(static) current: string
+		@(static) expected: string
+		current, expected = test.request, test.response
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			send_all(client, current)
+			if expected == "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok" {
+				expect_bytes(t, client, expected)
+				return
+			}
+			buffer: [512]u8
+			testing.expect_value(t, read_to_end(client, buffer[:]), expected)
+		})
+		if test.response == TOO_LARGE {
+			testing.expect_value(t, f.ended, .Capacity)
+		}
+	}
+}
+
 // A client that ends its side inside a request body, declared or chunked: the
 // read fails as a truncated message (.Unexpected_EOF), never as the body's end
 // (.EOF), and the connection answers 400 and closes.

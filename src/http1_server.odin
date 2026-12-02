@@ -77,12 +77,19 @@ H1_Server_Config :: struct {
 	// when the request line itself does not end within it (501 when that line
 	// has no SP yet: a method longer than any the server implements, RFC 9112
 	// section 3). Zero is
-	// H1_DEFAULT_HEAD_BYTES; at most http.MAX_HEADER_SIZE.
+	// H1_DEFAULT_HEAD_BYTES; at most HTTP_MAX_RECEIVED_HEADER_SIZE (64 KiB),
+	// for sites whose cookies outgrow the default. A chunked body's trailer
+	// section is held to the same bound (431 above it).
 	max_head_bytes:                     int,
-	// Header fields of one request, at most HTTP_MAX_HEADERS; above it a 431,
-	// and h1_server_failure reports .Capacity with .Header_Limit.
-	// Zero is HTTP_MAX_HEADERS.
+	// Header fields of one request, at most HTTP_MAX_RECEIVED_HEADERS (256);
+	// above it a 431, and h1_server_failure reports .Capacity with
+	// .Header_Limit. Zero is HTTP_MAX_HEADERS (128). Trailer fields are held
+	// to the same bound.
 	max_headers:                        int,
+	// The value of one request field, in octets, as Cowboy's
+	// max_header_value_length: a longer one is answered 431. Zero leaves only
+	// max_head_bytes to bound it; negative is .Invalid_Config.
+	max_header_value_bytes:             int,
 	// A request body, declared or chunked, at most HTTP_MAX_BODY_SIZE; above it
 	// a 413. Zero is HTTP_DEFAULT_MAX_BODY_SIZE. A chunked body is also
 	// bounded in chunks, as a deliberate limit on parsing work rather than
@@ -582,6 +589,11 @@ h1_request_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 				if failure == .Body_Oversized {
 					return 0, h1_body_fail(c, .Capacity, .Content_Too_Large, failure)
 				}
+				if c._chunk.trailers_oversized {
+					// Trailers past the head's bounds, as an oversized head:
+					// 431 (RFC 6585 section 5), as Envoy answers.
+					return 0, h1_body_fail(c, .Capacity, .Request_Header_Fields_Too_Large, failure)
+				}
 				return 0, h1_body_fail(c, protocol_failed(), .Bad_Request, failure)
 			}
 			if done {
@@ -964,9 +976,10 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 	}
 	valid :=
 		result.max_head_bytes > 0 &&
-		result.max_head_bytes <= http.MAX_HEADER_SIZE &&
+		result.max_head_bytes <= http.MAX_RECEIVED_HEADER_SIZE &&
 		result.max_headers > 0 &&
-		result.max_headers <= http.MAX_HEADERS &&
+		result.max_headers <= http.MAX_RECEIVED_HEADERS &&
+		result.max_header_value_bytes >= 0 &&
 		result.max_request_body_bytes > 0 &&
 		result.max_request_body_bytes <= http.MAX_BODY_SIZE &&
 		result.max_requests > 0 &&
@@ -1100,6 +1113,14 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	c._headers = headers
 	c._request.allocator = allocator
 	head, status := v1.request_head_decode_framed(raw, headers, true)
+	if status == .None && c._config.max_header_value_bytes > 0 {
+		for field in head.headers {
+			if len(field.value) > c._config.max_header_value_bytes {
+				status = .Request_Header_Fields_Too_Large
+				break
+			}
+		}
+	}
 	if status != .None {
 		// Too many field lines is a bound reached (the head's size was bounded
 		// before it was read); anything else the peer's head.
@@ -1145,7 +1166,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	case head.chunked:
 		c._framing = .Chunked
 		c._request.content_length = -1
-		if v1.chunk_decoder_init(&c._chunk, u64(limit)) != nil {
+		if v1.chunk_decoder_init(&c._chunk, u64(limit), c._config.max_head_bytes, c._config.max_headers) != nil {
 			h1_answer(c, .Internal_Server_Error, internal_fault(), .Invalid_Config)
 			return
 		}

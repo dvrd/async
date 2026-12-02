@@ -21,6 +21,10 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, resolved.body_timeout, H1_DEFAULT_TIMEOUT)
 	testing.expect_value(t, resolved.write_timeout, H1_DEFAULT_TIMEOUT)
 
+	// Configurable up to 64 KiB and 256 fields for sites with large heads.
+	large, large_ok := h1_server_config({max_head_bytes = http.MAX_RECEIVED_HEADER_SIZE, max_headers = http.MAX_RECEIVED_HEADERS, max_header_value_bytes = 4096})
+	testing.expect(t, large_ok && large.max_head_bytes == 64 * 1024 && large.max_headers == 256)
+
 	inherited, _ := h1_server_config({head_timeout = 2 * time.Second})
 	testing.expect_value(t, inherited.idle_timeout, 2 * time.Second)
 
@@ -39,9 +43,10 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	for config in ([]H1_Server_Config {
 			{max_drain_bytes = -2},
 			{max_drain_bytes = http.MAX_BODY_SIZE + 1},
-			{max_head_bytes = http.MAX_HEADER_SIZE + 1},
+			{max_head_bytes = http.MAX_RECEIVED_HEADER_SIZE + 1},
 			{max_head_bytes = -1},
-			{max_headers = http.MAX_HEADERS + 1},
+			{max_headers = http.MAX_RECEIVED_HEADERS + 1},
+			{max_header_value_bytes = -1},
 			{max_request_body_bytes = http.MAX_BODY_SIZE + 1},
 			{max_requests = -1},
 			{body_timeout = -time.Second},

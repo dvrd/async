@@ -34,8 +34,10 @@ H1_DEFAULT_INFORMATIONAL :: 7
 H1_Exchange_Config :: struct {
 	// Charges the exchange's buffers and its body decoder. Zero is unmanaged.
 	scope:                   Budget_Scope,
-	// The response head, 1xx heads each, at most HTTP_MAX_HEADER_SIZE. Zero is
-	// HTTP_MAX_HEADER_SIZE.
+	// The response head, 1xx heads each, and a chunked body's trailer
+	// section, at most HTTP_MAX_RECEIVED_HEADER_SIZE. Zero is
+	// HTTP_MAX_RECEIVED_HEADER_SIZE (64 KiB): real sites send Set-Cookie and
+	// CSP heads above 16 KiB. The exchange's input buffer is this size.
 	max_head_bytes:          int,
 	// The response body as it travels, at most HTTP_MAX_BODY_SIZE. Zero is
 	// HTTP_DEFAULT_MAX_BODY_SIZE.
@@ -1009,7 +1011,7 @@ h1_exchange_valid :: proc(x: ^H1_Exchange) -> bool {
 h1_client_config :: proc(r: ^Runtime, config: H1_Exchange_Config) -> (H1_Exchange_Config, bool) {
 	result := config
 	if result.max_head_bytes == 0 {
-		result.max_head_bytes = http.MAX_HEADER_SIZE
+		result.max_head_bytes = http.MAX_RECEIVED_HEADER_SIZE
 	}
 	if result.max_response_body_bytes == 0 {
 		result.max_response_body_bytes = http.DEFAULT_MAX_BODY_SIZE
@@ -1033,7 +1035,7 @@ h1_client_config :: proc(r: ^Runtime, config: H1_Exchange_Config) -> (H1_Exchang
 	return result,
 		(idle_valid &&
 			result.max_head_bytes > 0 &&
-			result.max_head_bytes <= http.MAX_HEADER_SIZE &&
+			result.max_head_bytes <= http.MAX_RECEIVED_HEADER_SIZE &&
 			result.max_response_body_bytes > 0 &&
 			result.max_response_body_bytes <= http.MAX_BODY_SIZE &&
 			result.max_decoded_bytes > 0 &&
@@ -1239,7 +1241,7 @@ h1_exchange_decode_head :: proc(x: ^H1_Exchange) -> (decoded: bool, error: Error
 			continue
 		}
 		if failure == .Header_Oversized {
-			// Past http.MAX_HEADER_SIZE, the most max_head_bytes can be.
+			// Past http.MAX_RECEIVED_HEADER_SIZE, the most max_head_bytes can be.
 			return false, h1_exchange_fail(x, .Capacity, .Header_Oversized)
 		}
 		if failure != nil {
@@ -1328,7 +1330,7 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 			coding = .Identity
 		}
 		if h.framing == .Chunked {
-			if v1.chunk_decoder_init(&x._chunk, u64(x._config.max_response_body_bytes)) != nil {
+			if v1.chunk_decoder_init(&x._chunk, u64(x._config.max_response_body_bytes), x._config.max_head_bytes, http.MAX_HEADERS) != nil {
 				return h1_exchange_fail(x, internal_fault(), .Invalid_Config)
 			}
 		}

@@ -171,6 +171,8 @@ HTTP_Header	alias	http_api.Header
 HTTP_MAX_BODY_SIZE	alias	http_api.MAX_BODY_SIZE
 HTTP_MAX_HEADERS	alias	http_api.MAX_HEADERS
 HTTP_MAX_HEADER_SIZE	alias	http_api.MAX_HEADER_SIZE
+HTTP_MAX_RECEIVED_HEADERS	alias	http_api.MAX_RECEIVED_HEADERS
+HTTP_MAX_RECEIVED_HEADER_SIZE	alias	http_api.MAX_RECEIVED_HEADER_SIZE
 HTTP_MAX_REDIRECTS	alias	http_api.MAX_REDIRECTS
 HTTP_Method	alias	http_api.Method
 HTTP_Parse_Error	alias	http_api.Error

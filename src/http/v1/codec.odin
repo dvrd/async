@@ -27,7 +27,9 @@ Response_Head :: struct {
 // its CRLF becomes two SP octets, as a user agent MUST do before it reads
 // the value (RFC 9112 section 5.2); a line that starts with whitespace right
 // after the status line folds nothing and is refused. Trailing body bytes
-// remain available at consumed.
+// remain available at consumed. A head takes at most
+// http.MAX_RECEIVED_HEADER_SIZE octets and http.MAX_HEADERS fields; the
+// caller bounds it further.
 response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int, err: http.Error) {
 	end := bytes.index(src, []u8{13, 10, 13, 10})
 
@@ -42,7 +44,7 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 	}
 
 	if end < 0 {
-		if len(src) >= http.MAX_HEADER_SIZE {
+		if len(src) >= http.MAX_RECEIVED_HEADER_SIZE {
 			return {}, 0, .Header_Oversized
 		}
 
@@ -51,7 +53,7 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 
 	consumed = end + 4
 
-	if consumed > http.MAX_HEADER_SIZE {
+	if consumed > http.MAX_RECEIVED_HEADER_SIZE {
 		return {}, 0, .Header_Oversized
 	}
 
@@ -789,6 +791,9 @@ request_line_decode :: proc(line: string, request: ^Request_Head) -> (status: ht
 
 // Parses headers only; handle_connection reads the body before calling the router.
 // The caller owns both raw and header_storage for the lifetime of the request.
+// A head takes at most http.MAX_RECEIVED_HEADER_SIZE octets and as many
+// fields as header_storage holds, at most http.MAX_RECEIVED_HEADERS; past
+// either the status is 431.
 // Existing callers keep rejecting transfer-coded bodies until they opt into
 // the framed parser and drive the bounded chunk decoder.
 request_head_decode :: proc(raw: string, header_storage: []http.Header) -> (Request_Head, http.HTTP_Status) {
@@ -811,12 +816,12 @@ request_head_decode_framed :: proc(
 		return
 	}
 	if header_end < 0 {
-		if len(raw) >= http.MAX_HEADER_SIZE {
+		if len(raw) >= http.MAX_RECEIVED_HEADER_SIZE {
 			status = .Request_Header_Fields_Too_Large
 		}
 		return
 	}
-	if skipped + header_end + len(HTTP_HEADERS_END) > http.MAX_HEADER_SIZE {
+	if skipped + header_end + len(HTTP_HEADERS_END) > http.MAX_RECEIVED_HEADER_SIZE {
 		status = .Request_Header_Fields_Too_Large
 		return
 	}
@@ -871,7 +876,7 @@ request_fields_decode_framed :: proc(
 			request.authority = value
 		}
 
-		if count == len(header_storage) || count == http.MAX_HEADERS {
+		if count == len(header_storage) || count == http.MAX_RECEIVED_HEADERS {
 			status = .Request_Header_Fields_Too_Large
 
 			return status

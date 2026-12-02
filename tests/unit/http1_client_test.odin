@@ -45,7 +45,8 @@ h1_client_request_check :: proc(t: ^testing.T) {
 h1_client_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	resolved, valid := h1_client_config(nil, {decode = {.Identity, .Gzip}})
 	testing.expect(t, valid)
-	testing.expect_value(t, resolved.max_head_bytes, http.MAX_HEADER_SIZE)
+	// A response head may take 64 KiB by default (D2-29).
+	testing.expect_value(t, resolved.max_head_bytes, http.MAX_RECEIVED_HEADER_SIZE)
 	testing.expect_value(t, resolved.max_response_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.max_decoded_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.max_informational, H1_DEFAULT_INFORMATIONAL)
@@ -60,7 +61,7 @@ h1_client_config_defaults_and_bounds :: proc(t: ^testing.T) {
 			{max_drain_bytes = -2},
 			{max_drain_bytes = http.MAX_BODY_SIZE + 1},
 			{body_idle_timeout = -2},
-			{max_head_bytes = http.MAX_HEADER_SIZE + 1},
+			{max_head_bytes = http.MAX_RECEIVED_HEADER_SIZE + 1},
 			{max_head_bytes = -1},
 			{max_response_body_bytes = http.MAX_BODY_SIZE + 1},
 			{max_response_body_bytes = -1},

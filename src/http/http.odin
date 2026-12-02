@@ -8,6 +8,12 @@ import "core:time"
 
 MAX_HEADER_SIZE :: 16384
 MAX_HEADERS :: 128
+// The most a received HTTP/1.1 field section (a request or response head, or
+// a chunked body's trailers) may be configured to take: octets and field
+// lines. Real sites send Set-Cookie and CSP heads above MAX_HEADER_SIZE;
+// Envoy's ceiling is about 60 KiB, Go's server default 1 MiB.
+MAX_RECEIVED_HEADER_SIZE :: 64 * 1024
+MAX_RECEIVED_HEADERS :: 256
 MAX_BODY_SIZE :: 64 << 20
 DEFAULT_MAX_BODY_SIZE :: 8 << 20
 MAX_REDIRECTS :: 5
