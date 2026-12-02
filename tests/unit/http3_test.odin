@@ -72,6 +72,12 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 	live, valid = h3_listen_config_resolve({endpoint = endpoint, certificates = certs, receive_buffer_bytes = H3_RECEIVE_BUFFER_OFF})
 	testing.expect(t, valid, "the receive buffer left to the system")
 	testing.expect_value(t, http3.listener_receive_buffer(live), 0)
+	// 100 request streams at once by default (RFC 9114 section 6.1), any
+	// number up to H3_MAX_REQUEST_STREAMS when set.
+	testing.expect_value(t, live.max_request_streams, H3_DEFAULT_REQUEST_STREAMS)
+	testing.expect_value(t, H3_DEFAULT_REQUEST_STREAMS, 100)
+	live, valid = h3_listen_config_resolve({endpoint = endpoint, certificates = certs, max_request_streams = H3_MAX_REQUEST_STREAMS})
+	testing.expect(t, valid && live.max_request_streams == H3_MAX_REQUEST_STREAMS, "the largest request stream limit")
 
 	for bad in ([]H3_Listener_Config {
 			{endpoint = endpoint},
@@ -89,6 +95,8 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 			{endpoint = endpoint, certificates = certs, receive_buffer_bytes = H3_MAX_RECEIVE_BUFFER_BYTES + 1},
 			{endpoint = endpoint, certificates = certs, response_rate_grace = -time.Second},
 			{endpoint = endpoint, certificates = certs, max_connection_duration = -time.Second},
+			{endpoint = endpoint, certificates = certs, max_request_streams = -1},
+			{endpoint = endpoint, certificates = certs, max_request_streams = H3_MAX_REQUEST_STREAMS + 1},
 		}) {
 		_, refused := h3_listen_config_resolve(bad)
 		testing.expectf(t, !refused, "refused: %v", bad)
@@ -264,15 +272,19 @@ h3_response_min_rate_reaches_the_capsule :: proc(t: ^testing.T) {
 }
 
 // Rapid Reset at the facade: a connection never has more than
-// H3_CONNECTION_HANDLERS handlers started and not finished. A request past
-// that waits without a record, and starts once a handler of its connection
-// returned .Done; other connections are not held back.
+// max_request_streams handlers started and not finished (100 by default,
+// H3_DEFAULT_REQUEST_STREAMS). A request past that waits without a record,
+// and starts once a handler of its connection returned .Done; other
+// connections are not held back.
 @(test)
 h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 	starts := 0
 	l: H3_Listener
 	l._self = &l
 	l._config.allocator = context.allocator
+	testing.expect_value(t, h3_request_streams(l._config), 100)
+	l._config.max_request_streams = 5
+	limit :: 5
 	l._user = &starts
 	l._handler = proc(_: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
 		if request.user == nil {
@@ -291,7 +303,7 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 		delete(l._records)
 		delete(l._handlers)
 	}
-	requests := make([]http3.Server_Request, H3_CONNECTION_HANDLERS + 2)
+	requests := make([]http3.Server_Request, limit + 2)
 	defer delete(requests)
 	response: http3.Server_Response
 	for &r, i in requests {
@@ -301,11 +313,11 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, h3_on_request(&l, &r, &response), http3.Response_Status.Pending)
 	}
-	testing.expect_value(t, starts, H3_CONNECTION_HANDLERS + 1)
-	testing.expect_value(t, h3_connection_handlers(&l, 7), H3_CONNECTION_HANDLERS)
-	testing.expect_value(t, h3_connection_handlers_scan(&l, 7), H3_CONNECTION_HANDLERS)
+	testing.expect_value(t, starts, limit + 1)
+	testing.expect_value(t, h3_connection_handlers(&l, 7), limit)
+	testing.expect_value(t, h3_connection_handlers_scan(&l, 7), limit)
 	testing.expect_value(t, h3_connection_handlers(&l, 8), h3_connection_handlers_scan(&l, 8))
-	waiting := &requests[H3_CONNECTION_HANDLERS]
+	waiting := &requests[limit]
 	testing.expect(t, waiting.user_data == nil, "the request past the limit has no record")
 	// Its stream was reset: the capsule releases it with no record to close.
 	first := &requests[0]
@@ -324,11 +336,11 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 		}
 		return .Waiting
 	}
-	testing.expect_value(t, h3_connection_handlers(&l, 7), H3_CONNECTION_HANDLERS - 1)
-	testing.expect_value(t, h3_connection_handlers_scan(&l, 7), H3_CONNECTION_HANDLERS - 1)
+	testing.expect_value(t, h3_connection_handlers(&l, 7), limit - 1)
+	testing.expect_value(t, h3_connection_handlers_scan(&l, 7), limit - 1)
 	testing.expect_value(t, h3_on_request(&l, waiting, &response), http3.Response_Status.Pending)
 	testing.expect(t, waiting.user_data != nil, "the waiting request started")
-	testing.expect_value(t, starts, H3_CONNECTION_HANDLERS + 2)
+	testing.expect_value(t, starts, limit + 2)
 	testing.expect_value(t, h3_connection_handlers(&l, 7), h3_connection_handlers_scan(&l, 7))
 }
 

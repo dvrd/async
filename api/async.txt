@@ -131,7 +131,7 @@ H2_Server_Stats	struct	struct
 H2_Stream_Id	struct	struct
 H2_Tunnel	struct	struct
 H2_Tunnel_Step	type	#type proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result
-H3_CONNECTION_HANDLERS	const	16
+H3_CONNECTION_HANDLERS	alias	H3_DEFAULT_REQUEST_STREAMS
 H3_Client_Error	alias	http3_api.Client_Error
 H3_Client_Tunnel	struct	struct
 H3_Client_Tunnel_Step	type	#type proc(t: ^H3_Client_Tunnel, user: rawptr) -> Resume_Result
@@ -141,6 +141,7 @@ H3_DEFAULT_RECEIVE_BUFFER_BYTES	alias	http3.LISTENER_RECEIVE_BUFFER
 H3_DEFAULT_REQUEST_BODY_BYTES	const	64 * mem.Kilobyte
 H3_DEFAULT_REQUEST_FIELDS	alias	http3.REQUEST_FIELDS
 H3_DEFAULT_REQUEST_FIELD_BYTES	alias	http3.REQUEST_FIELD_BYTES
+H3_DEFAULT_REQUEST_STREAMS	alias	http3.REQUEST_STREAMS
 H3_DEFAULT_RESPONSE_MIN_RATE	alias	http3.RESPONSE_MIN_RATE
 H3_DEFAULT_RESPONSE_RATE_GRACE	alias	http3.RESPONSE_RATE_GRACE
 H3_DEFAULT_TIMEOUT	const	30 * time.Second
@@ -153,6 +154,7 @@ H3_Idle_Config	alias	http3_api.Idle_Config
 H3_Listener	struct	struct
 H3_Listener_Config	struct	struct
 H3_MAX_RECEIVE_BUFFER_BYTES	alias	http3.LISTENER_RECEIVE_BUFFER_MAX
+H3_MAX_REQUEST_STREAMS	alias	http3.MAX_REQUEST_STREAMS
 H3_Pool	struct	struct
 H3_Pool_Config	struct	struct
 H3_Qpack_Config	alias	http3_api.Qpack_Config

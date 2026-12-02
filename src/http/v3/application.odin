@@ -282,6 +282,8 @@ live_adopt :: proc(s: ^Live) -> bool {
 		return false
 	}
 
+	live_stream_limits(s)
+
 	if s.send_n[2] > 0 {
 		if ticket_error := quic.queue_post_handshake(&s.transport, s.send[2][:s.send_n[2]]); ticket_error != .None {
 			die(s, "ticket queue")
@@ -1588,14 +1590,17 @@ live_send_application :: proc(s: ^Live) {
 	// Lowest stream ID first: requests waiting for a handler's place
 	// (H3_CONNECTION_HANDLERS in the facade) get it in arrival order.
 	order: [LIVE_STREAMS]int
-	key :: proc(s: ^Live, index: int) -> u64 {
-		return s.in_streams[index].id if s.in_streams[index].used else max(u64)
-	}
+	count := 0
 
 	for i in 0 ..< LIVE_STREAMS {
-		at := i
+		if !s.in_streams[i].used {
+			continue
+		}
 
-		for at > 0 && key(s, order[at - 1]) > key(s, i) {
+		at := count
+		count += 1
+
+		for at > 0 && s.in_streams[order[at - 1]].id > s.in_streams[i].id {
 			order[at] = order[at - 1]
 			at -= 1
 		}
@@ -1603,7 +1608,7 @@ live_send_application :: proc(s: ^Live) {
 		order[at] = i
 	}
 
-	for index in order {
+	for index in order[:count] {
 		slot := &s.in_streams[index]
 
 		if !live_prepare_response(s, slot) {
@@ -1865,6 +1870,13 @@ live_cancel_request :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	return true
 }
 
+// The stream limits a peer of s may open to, as advertised: the adoption
+// takes one recv_max_streams for both kinds, and the transport raises each
+// kind from its own as streams close.
+live_stream_limits :: proc(s: ^Live) {
+	s.transport.recv_streams = {u64(request_stream_limit(s.config)), PEER_UNI_STREAMS}
+}
+
 live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 	return {
 		role = .Server,
@@ -1876,7 +1888,9 @@ live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 			max_streams = 32,
 			recv_max_data = RECEIVE_CONNECTION_WINDOW,
 			recv_max_stream_data = RECEIVE_STREAM_WINDOW,
-			recv_max_streams = 16,
+			// The larger of the two; live_stream_limits narrows the
+			// unidirectional one.
+			recv_max_streams = u64(max(request_stream_limit(s.config), PEER_UNI_STREAMS)),
 		},
 		windows = {
 			send = SEND_STREAM_WINDOW,
@@ -2871,7 +2885,13 @@ live_early_configure :: proc(s: ^Live) -> ^tls.Server_Ticket_Config {
 
 	s.early_policy = s.config.tickets.early_data^
 	parameters: [256]u8
-	n := live_transport_parameters(parameters[:], nil, nil, idle_config_ms(s.config.idle))
+	n := live_transport_parameters(
+		parameters[:],
+		nil,
+		nil,
+		idle_config_ms(s.config.idle),
+		u64(request_stream_limit(s.config)),
+	)
 	settings := Peer_Settings {
 		qpack_max_table         = u64(s.config.qpack.table_capacity),
 		qpack_blocked_streams   = u32(s.config.qpack.blocked_streams),
@@ -2913,6 +2933,8 @@ live_early_start :: proc(s: ^Live, secret: []u8) -> bool {
 		die(s, "early receive adoption")
 		return false
 	}
+
+	live_stream_limits(s)
 
 	s.early_started = true
 
@@ -2973,6 +2995,8 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 		die(s, "early receive confirmation")
 		return false
 	}
+
+	live_stream_limits(s)
 
 	s.adopted = true
 

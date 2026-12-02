@@ -75,11 +75,15 @@ H3_DEFAULT_RESPONSE_RATE_GRACE :: http3.RESPONSE_RATE_GRACE
 // (H2_SERVER_DEFAULT_LIMITS.unproductive_frames).
 H3_DEFAULT_UNPRODUCTIVE_FRAMES :: http3.UNPRODUCTIVE_FRAMES
 H3_DEFAULT_UNPRODUCTIVE_REFILL :: http3.UNPRODUCTIVE_REFILL
-// Handlers one connection may have started and not finished: its request
-// stream limit. A request past it waits, its handler not started, until one
-// returns .Done.
-H3_CONNECTION_HANDLERS :: 16
-#assert(H3_CONNECTION_HANDLERS == int(http3.SERVER_REQUEST_STREAM_LIMIT))
+// Request streams a client may have open at once on one connection
+// (H3_Listener_Config.max_request_streams): 100 by default, the least RFC 9114
+// section 6.1 says SHOULD be permitted, and at most 128.
+H3_DEFAULT_REQUEST_STREAMS :: http3.REQUEST_STREAMS
+H3_MAX_REQUEST_STREAMS :: http3.MAX_REQUEST_STREAMS
+// Handlers one connection may have started and not finished by default: its
+// request stream limit (max_request_streams). A request past it waits, its
+// handler not started, until one returns .Done.
+H3_CONNECTION_HANDLERS :: H3_DEFAULT_REQUEST_STREAMS
 
 // Settings for one listener. Zero values select the defaults named. Pointer
 // fields are borrowed and must outlive the listener. The listener takes no
@@ -134,10 +138,16 @@ H3_Listener_Config :: struct {
 	// H3_DEFAULT_UNPRODUCTIVE_REFILL; a negative unproductive_frames turns it
 	// off; a negative unproductive_refill, or one over a million a second, is
 	// .Invalid_Config. Separately, a connection never has more than
-	// H3_CONNECTION_HANDLERS handlers started and not finished, reset
-	// requests included: a request past that waits.
+	// max_request_streams handlers started and not finished, reset requests
+	// included: a request past that waits.
 	unproductive_frames:         int,
 	unproductive_refill:         int,
+	// Request streams a client may have open at once on one connection
+	// (initial_max_streams_bidi, raised as they close), and the handlers one
+	// connection may have started and not finished. Each costs the
+	// connection a stream slot. Zero is H3_DEFAULT_REQUEST_STREAMS (100);
+	// above H3_MAX_REQUEST_STREAMS or negative is .Invalid_Config.
+	max_request_streams:         int,
 	// Connections held at once, at most 256. Zero is H3_DEFAULT_CONNECTIONS.
 	max_connections:             int,
 	// Connections per peer address. Zero is no per-address limit
@@ -220,7 +230,7 @@ H3_Listener :: struct {
 	_config:     H3_Listener_Config,
 	_records:    [dynamic]^H3_Record,
 	// Handlers started and not finished, by the capsule's connection number
-	// (H3_CONNECTION_HANDLERS); allocated at the first record.
+	// (max_request_streams); allocated at the first record.
 	_handlers:   map[u64]int,
 	_generation: u64,
 	_port:       int,
@@ -1153,6 +1163,7 @@ h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Conf
 	live.max_request_body = int(min(max(body, 0), http.MAX_BODY_SIZE))
 	live.max_request_fields = config.max_request_fields if config.max_request_fields != 0 else H3_DEFAULT_REQUEST_FIELDS
 	live.max_request_field_bytes = config.max_request_field_bytes if config.max_request_field_bytes != 0 else H3_DEFAULT_REQUEST_FIELD_BYTES
+	live.max_request_streams = config.max_request_streams if config.max_request_streams != 0 else H3_DEFAULT_REQUEST_STREAMS
 	live.tickets = config.tickets
 	live.client_auth = config.client_auth
 	live.reset = config.reset
@@ -1177,6 +1188,13 @@ h3_listen_config_resolve :: proc(config: H3_Listener_Config) -> (http3.Live_Conf
 	live.early_request_policy = nil
 
 	return live, valid
+}
+
+// The handlers one connection may have started and not finished: its
+// request stream limit.
+@(private)
+h3_request_streams :: proc(config: H3_Listener_Config) -> int {
+	return config.max_request_streams if config.max_request_streams > 0 else H3_DEFAULT_REQUEST_STREAMS
 }
 
 @(private)
@@ -1651,7 +1669,7 @@ h3_handler_finished :: proc(l: ^H3_Listener, rec: ^H3_Record) {
 
 // The capsule's request handler: opens the record, runs the handler and hands
 // the capsule its answer once there is one. A request whose connection has
-// H3_CONNECTION_HANDLERS handlers started and not finished waits without a
+// max_request_streams handlers started and not finished waits without a
 // record: a client that resets its requests cannot start handlers past its
 // stream limit while theirs still run (Rapid Reset). The capsule offers it
 // again at every step until a place frees, or its deadline passes.
@@ -1660,7 +1678,7 @@ h3_on_request :: proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.S
 	l := cast(^H3_Listener)user
 	rec := cast(^H3_Record)r.user_data
 	if rec == nil {
-		if r.connection != 0 && h3_connection_handlers(l, r.connection) >= H3_CONNECTION_HANDLERS {
+		if r.connection != 0 && h3_connection_handlers(l, r.connection) >= h3_request_streams(l._config) {
 			return .Pending
 		}
 		rec = h3_record_open(l, r)

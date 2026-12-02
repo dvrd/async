@@ -21,8 +21,22 @@ Path_Handler :: #type proc(path: string, user: rawptr) -> string
 LIVE_CAP :: 64 * 1024 + 1024
 LIVE_PN_LEN :: 2
 LIVE_SCID_LEN :: 16
-LIVE_STREAMS :: 32
-SERVER_REQUEST_STREAM_LIMIT :: u64(16)
+// Request streams a peer may have open at once (initial_max_streams_bidi):
+// Live_Config.max_request_streams, REQUEST_STREAMS by default, at most
+// MAX_REQUEST_STREAMS. RFC 9114 section 6.1: "at least 100 request streams
+// SHOULD be permitted at a time".
+REQUEST_STREAMS :: 100
+MAX_REQUEST_STREAMS :: 128
+// Unidirectional streams a peer may have open at once
+// (initial_max_streams_uni): its control and QPACK streams and some to spare.
+PEER_UNI_STREAMS :: 16
+// One slot for every stream the peer may have open at the largest
+// max_request_streams. quic.CONNECTION_STREAMS holds them and this
+// endpoint's three unidirectional streams.
+LIVE_STREAMS :: MAX_REQUEST_STREAMS + PEER_UNI_STREAMS
+#assert(LIVE_STREAMS + 3 <= quic.CONNECTION_STREAMS)
+// The request stream limit advertised by default (REQUEST_STREAMS).
+SERVER_REQUEST_STREAM_LIMIT :: u64(REQUEST_STREAMS)
 // Flow-control windows this endpoint advertises and adopts with.
 RECEIVE_STREAM_WINDOW :: 256 * 1024
 RECEIVE_CONNECTION_WINDOW :: 4 * 1024 * 1024
@@ -149,6 +163,10 @@ Live_Config :: struct {
 	// stream. SETTINGS_MAX_FIELD_SECTION_SIZE is derived from both.
 	max_request_fields:      int,
 	max_request_field_bytes: int,
+	// Request streams the peer may have open at once, advertised as
+	// initial_max_streams_bidi and raised as they close. Zero is
+	// REQUEST_STREAMS; at most MAX_REQUEST_STREAMS.
+	max_request_streams:     int,
 	// Listener only. Connections one address may hold at once; zero is no limit.
 	// Without retry, every Initial counts, so spoofed Initials can hold an
 	// address until their handshakes time out. With retry, an address at its
@@ -262,8 +280,9 @@ RESPONSE_WIRE :: 8192
 LISTENER_RETRY_MAX_AGE :: i64(10)
 
 // A Live_Config with every field at its documented default: a 30 s idle
-// timeout, handshake and request budgets, LISTENER_CONNECTIONS connections and
-// REQUEST_FIELDS fields of REQUEST_FIELD_BYTES octets per request. endpoint and
+// timeout, handshake and request budgets, LISTENER_CONNECTIONS connections,
+// REQUEST_FIELDS fields of REQUEST_FIELD_BYTES octets per request and
+// REQUEST_STREAMS request streams at once. endpoint and
 // certificates are unset: a listener needs both.
 listener_config_default :: proc() -> Live_Config {
 	return {
@@ -273,6 +292,7 @@ listener_config_default :: proc() -> Live_Config {
 		max_connections = LISTENER_CONNECTIONS,
 		max_request_fields = REQUEST_FIELDS,
 		max_request_field_bytes = REQUEST_FIELD_BYTES,
+		max_request_streams = REQUEST_STREAMS,
 	}
 }
 
@@ -293,6 +313,8 @@ live_config_valid :: proc(config: Live_Config) -> bool {
 	return(
 		request_phases_valid(config.request_phases) &&
 		request_field_limits_valid(config) &&
+		config.max_request_streams >= 0 &&
+		config.max_request_streams <= MAX_REQUEST_STREAMS &&
 		config.max_connections >= 0 &&
 		config.max_connections <= MAX_LISTENER_CONNECTIONS &&
 		config.max_connections_per_address >= 0 &&
@@ -321,6 +343,11 @@ request_field_limits_valid :: proc(config: Live_Config) -> bool {
 		config.max_request_field_bytes >= 0 &&
 		config.max_request_field_bytes <= MAX_REQUEST_FIELD_BYTES
 	)
+}
+
+// The request streams the peer may have open at once (max_request_streams).
+request_stream_limit :: proc(config: Live_Config) -> int {
+	return config.max_request_streams if config.max_request_streams > 0 else REQUEST_STREAMS
 }
 
 request_field_limit :: proc(config: Live_Config) -> int {
@@ -1486,6 +1513,7 @@ live_drain :: proc(state: ^Live) -> bool {
 				state.odcid[:state.odcid_len],
 				state.scid[:],
 				idle_config_ms(state.config.idle),
+				u64(request_stream_limit(state.config)),
 			)
 			n = live_retry_parameters(state, params[:], n)
 			n = live_reset_parameters(state, params[:], n)
@@ -2358,10 +2386,14 @@ live_put_limits :: proc(dst: []u8, at: ^int, local_idle_ms, bidi_streams, uni_st
 	live_put_param_int(dst, at, 0x0e, 4)
 }
 
-live_transport_parameters :: proc(dst, odcid, scid: []u8, local_idle_ms: u64 = 30000) -> int {
+live_transport_parameters :: proc(
+	dst, odcid, scid: []u8,
+	local_idle_ms: u64 = 30000,
+	request_streams: u64 = SERVER_REQUEST_STREAM_LIMIT,
+) -> int {
 	at := 0
 	live_put_param(dst, &at, 0x00, odcid)
-	live_put_limits(dst, &at, local_idle_ms, SERVER_REQUEST_STREAM_LIMIT, 16)
+	live_put_limits(dst, &at, local_idle_ms, request_streams, PEER_UNI_STREAMS)
 	live_put_param(dst, &at, 0x0f, scid)
 
 	return at

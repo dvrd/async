@@ -1784,3 +1784,63 @@ h3_refused_request_is_answered_then_stopped :: proc(t: ^testing.T) {
 	_, alive := abuse_slot_held(&server.listener, 4)
 	testing.expect(t, alive, "the connection ended")
 }
+
+// A client may have 100 requests open at once on one connection by default
+// (RFC 9114 section 6.1: "at least 100 request streams SHOULD be permitted at
+// a time"): each takes a slot and reaches its handler, none is refused, and
+// the transport refuses the client a stream past the advertised limit.
+@(test)
+h3_hundred_concurrent_requests_reach_their_handlers :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = abuse_handler,
+		on_request_user      = server,
+		on_request_release   = abuse_release,
+	}
+	server.listener.config.max_request_streams = REQUEST_STREAMS
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	c := abuse_connect(t, server, pool, port, roots)
+	sync.atomic_store(&server.calls, 0)
+
+	// The setup request took stream 0; once it closed the server raised the
+	// limit by one (MAX_STREAMS), so 100 more fit at once, 4 through 400.
+	start := time.now()
+	for time.since(start) < 2 * time.Second && c.transport.peer_bidi_streams < u64(REQUEST_STREAMS) + 1 {
+		abuse_drive(c, false)
+		listener_step(&server.listener)
+		thread.yield()
+	}
+	for i in 0 ..< REQUEST_STREAMS {
+		testing.expectf(t, abuse_get(c, u64(4 + 4 * i), "/hold"), "request %d was not written", i)
+	}
+	start = time.now()
+	for time.since(start) < 10 * time.Second && sync.atomic_load(&server.calls) < REQUEST_STREAMS {
+		abuse_drive(c, false)
+		listener_step(&server.listener)
+		thread.yield()
+	}
+	testing.expect_value(t, sync.atomic_load(&server.calls), REQUEST_STREAMS)
+	for i in 0 ..< REQUEST_STREAMS {
+		id := u64(4 + 4 * i)
+		held, alive := abuse_slot_held(&server.listener, id)
+		testing.expectf(t, held && alive, "request %d holds no slot", id)
+		_, reset := quic.receive_reset_error(&c.transport, id)
+		testing.expectf(t, !reset, "request %d was refused", id)
+	}
+	testing.expect_value(t, c.transport.peer_bidi_streams, u64(REQUEST_STREAMS) + 1)
+	testing.expect(t, quic.stream_admission(&c.transport, u64(4 + 4 * REQUEST_STREAMS)) != .None, "a stream past the limit was admitted")
+}

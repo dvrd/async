@@ -6,6 +6,7 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 import "shared:async/quic"
+import "shared:async/tls"
 
 field_is :: proc(fields: []Field, name, value: string) -> bool {
 	for field in fields {
@@ -400,6 +401,60 @@ h3_request_field_limits_are_validated_and_advertised :: proc(t: ^testing.T) {
 	testing.expect_value(t, request_section_size({}), u64(16 * 1024 + 32 * 128))
 	testing.expect_value(t, request_section_size({max_request_fields = 8, max_request_field_bytes = 1024}), u64(1280))
 	testing.expect(t, stream_buffer_size({}) >= 16 * 1024 + 128 * 16)
+}
+
+// The request streams a client may open at once are the listener's
+// max_request_streams, 100 by default (RFC 9114 section 6.1: "at least 100
+// request streams SHOULD be permitted at a time"), advertised as
+// initial_max_streams_bidi beside 16 unidirectional streams; a slot exists
+// for each at the largest setting.
+@(test)
+h3_request_stream_limit_is_configured_and_advertised :: proc(t: ^testing.T) {
+	advertised :: proc(params: []u8, id: u64) -> (u64, bool) {
+		at := 0
+		for at < len(params) {
+			key, kn, ke := varint_decode(params[at:])
+			assert(ke == nil)
+			at += kn
+			length, ln, le := varint_decode(params[at:])
+			assert(le == nil)
+			at += ln
+			if key == id {
+				value, _, ve := varint_decode(params[at:at + int(length)])
+				assert(ve == nil)
+				return value, true
+			}
+			at += int(length)
+		}
+		return 0, false
+	}
+
+	testing.expect_value(t, request_stream_limit({}), 100)
+	testing.expect_value(t, request_stream_limit(listener_config_default()), 100)
+	testing.expect_value(t, request_stream_limit({max_request_streams = 7}), 7)
+	config := listener_config_default()
+	config.endpoint = {net.IP4_Loopback, 0}
+	config.get_certificate = proc(_: ^tls.Client_Hello_Info, _: rawptr) -> ^tls.Certificate {
+		return nil
+	}
+	testing.expect(t, live_config_valid(config))
+	config.max_request_streams = MAX_REQUEST_STREAMS
+	testing.expect(t, live_config_valid(config))
+	config.max_request_streams = MAX_REQUEST_STREAMS + 1
+	testing.expect(t, !live_config_valid(config))
+	config.max_request_streams = -1
+	testing.expect(t, !live_config_valid(config))
+	testing.expect(t, LIVE_STREAMS >= MAX_REQUEST_STREAMS + PEER_UNI_STREAMS)
+
+	params: [256]u8
+	n := live_transport_parameters(params[:], []u8{1}, []u8{2})
+	bidi, has_bidi := advertised(params[:n], 0x08)
+	uni, has_uni := advertised(params[:n], 0x09)
+	testing.expect(t, has_bidi && bidi == 100, "default initial_max_streams_bidi")
+	testing.expect(t, has_uni && uni == PEER_UNI_STREAMS, "initial_max_streams_uni")
+	n = live_transport_parameters(params[:], []u8{1}, []u8{2}, 30000, 7)
+	bidi, has_bidi = advertised(params[:n], 0x08)
+	testing.expect(t, has_bidi && bidi == 7, "configured initial_max_streams_bidi")
 }
 
 // A full table does not give up a handshake whose address is proven and that
