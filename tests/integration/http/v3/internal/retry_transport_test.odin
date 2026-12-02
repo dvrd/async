@@ -711,7 +711,44 @@ h3_short_original_destination_is_dropped_without_state :: proc(t: ^testing.T) {
 			sent, se := net.send_udp(client, packet[:], {net.IP4_Loopback, port})
 			assert(se == nil && sent == 1200)
 			received: [1500]u8
-			rn, _ := retry_test_poll(server, client, received[:])
+			rn := 0
+
+			// The listener takes the datagram in and finds its socket empty:
+			// whatever it answers on that datagram is sent by then. Then an
+			// answer is waited for (8 bytes) or found absent (7 bytes). The
+			// bounds are hang guards: the listener's step does not take 100
+			// ms when it is scheduled, but under load it may not be.
+			guard := time.tick_add(time.tick_now(), 5 * time.Second)
+			taken := false
+
+			for time.tick_diff(time.tick_now(), guard) > 0 {
+				_, consumed, _ := listener_step_once(server, true)
+
+				if taken && !consumed {
+					break
+				}
+
+				taken ||= consumed
+			}
+
+			testing.expectf(t, taken, "retry %v: the listener never took the Initial in", with_retry)
+
+			for time.tick_diff(time.tick_now(), guard) > 0 {
+				n, _, re := net.recv_udp(client, received[:])
+
+				if re == nil && n > 0 {
+					rn = n
+					break
+				}
+
+				if len(odcid) < 8 {
+					break
+				}
+
+				listener_step(server)
+				thread.yield()
+			}
+
 			peers := 0
 			for p in server.peers {
 				if p != nil {
