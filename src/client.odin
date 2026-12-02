@@ -2269,3 +2269,55 @@ client_connection_free :: proc(c: ^Client, conn: ^Client_Connection) {
 	stream_destroy(&conn.stream)
 	free(conn, c._config.allocator)
 }
+
+// A timer of the peer's progress, the clients' body idle bound
+// (body_idle_timeout): it runs while armed, measured on an
+// http.Rate_Account without a rate, as the servers' rules are. Each check
+// charges the time since the last one, at most http.RATE_TICK, and the task
+// waits a tick at most between checks: on time that changes nothing, and a
+// check that comes late because the client task was not running (the host
+// did not schedule it, another task held its worker) charges one tick, not
+// the time the client lost while the server's bytes waited in the socket.
+@(private)
+Idle_Clock :: struct {
+	account: http.Rate_Account,
+	limit:   time.Duration,
+	armed:   bool,
+}
+
+// Starts the clock unless it runs.
+@(private)
+idle_clock_arm :: proc(c: ^Idle_Clock, r: ^Runtime, limit: time.Duration) {
+	if c.armed {
+		return
+	}
+	c^ = {limit = limit, armed = true}
+	http.rate_begin(&c.account, 0, 0)
+	http.rate_tick(&c.account, deadline_after(r, 0).at, true)
+}
+
+// Stops the clock: the peer moved.
+@(private)
+idle_clock_stop :: proc(c: ^Idle_Clock) {
+	c^ = {}
+}
+
+// Checks the clock now: true once the limit was charged.
+@(private)
+idle_clock_expired :: proc(c: ^Idle_Clock, r: ^Runtime) -> bool {
+	if !c.armed {
+		return false
+	}
+	http.rate_tick(&c.account, deadline_after(r, 0).at, true)
+	return c.account.charged >= c.limit
+}
+
+// When the clock must be checked next: a tick on, or where the limit is
+// reached if sooner; zero when it does not run.
+@(private)
+idle_clock_deadline :: proc(c: ^Idle_Clock, r: ^Runtime) -> Deadline {
+	if !c.armed {
+		return {}
+	}
+	return deadline_after(r, max(min(c.limit - c.account.charged, http.RATE_TICK), time.Millisecond))
+}

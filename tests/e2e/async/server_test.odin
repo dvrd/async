@@ -41,6 +41,9 @@ US_Route :: enum {
 	Hold,
 	// A head and five of a hundred body bytes, then nothing.
 	Part,
+	// A head and five of a hundred body bytes, the rest US_LATE_BODY after
+	// the request arrived (client_idle_test.odin).
+	Late_Body,
 	// "trailed" and the trailer x-checksum: abc (HTTP/2 only; response_trailers
 	// says .Unsupported_Operation elsewhere).
 	Trailers,
@@ -156,6 +159,8 @@ us_route :: proc(path: string) -> US_Route {
 		return .Ws_Strict
 	case "/hold":
 		return .Hold
+	case "/late-body":
+		return .Late_Body
 	case "/part":
 		return .Part
 	case "/trailers":
@@ -510,6 +515,8 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		q.answered = true
 	case .Stream:
 		return us_stream(r, w, q)
+	case .Late_Body:
+		return us_late_body(r, w, q)
 	case .Cookie:
 		value, _ := async.request_header(r, "cookie")
 		text := fmt.bprintf(q.out[:], "%s", value)
@@ -588,7 +595,7 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, 200, app.big)
 	case .Huge:
 		error = async.response_bytes(w, 200, app.huge)
-	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies:
+	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Late_Body, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies:
 		error = async.response_text(w, 404, "missing")
 	}
 	if error != nil {

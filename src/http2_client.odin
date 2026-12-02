@@ -246,9 +246,9 @@ H2_Exchange :: struct {
 	// _deadline bounds the exchange only until the final head arrived (the
 	// unified client's default).
 	_deadline_head:   bool,
-	// The body idle timer (H2_Client_Config.body_idle_timeout): armed by a
-	// body read that found nothing, zero again once DATA arrived.
-	_idle:            Deadline,
+	// The body idle timer (H2_Client_Config.body_idle_timeout, Idle_Clock):
+	// armed by a body read that found nothing, stopped once DATA arrived.
+	_idle:            Idle_Clock,
 	_input:           H2_Input,
 	_response:        H2_Response,
 	_header_storage:  []u8,
@@ -854,8 +854,8 @@ h2_exchange_read :: proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error) {
 // A body read found nothing: the body idle timer starts, unless it runs.
 @(private)
 h2_exchange_idle_arm :: proc(c: ^H2_Client, x: ^H2_Exchange) {
-	if x._idle == {} && c._config.body_idle_timeout > 0 && !x._input.end {
-		x._idle = deadline_after(c._driver.runtime, c._config.body_idle_timeout)
+	if !x._idle.armed && c._config.body_idle_timeout > 0 && !x._input.end {
+		idle_clock_arm(&x._idle, c._driver.runtime, c._config.body_idle_timeout)
 	}
 }
 
@@ -866,12 +866,13 @@ h2_exchange_idle_arm :: proc(c: ^H2_Client, x: ^H2_Exchange) {
 @(private)
 h2_exchange_idle_check :: proc(c: ^H2_Client, x: ^H2_Exchange) -> bool {
 	d := &c._driver
-	if x._idle == {} || x._input.end || !deadline_expired(d.runtime, x._idle) {
+	if !x._idle.armed || x._input.end || !idle_clock_expired(&x._idle, d.runtime) {
 		return true
 	}
 	if receive, ok := http2.connection_stream_receive(&d.engine, x._input.handle);
 	   ok && (receive.window <= 0 || receive.connection_window <= 0) {
-		x._idle = deadline_after(d.runtime, c._config.body_idle_timeout)
+		idle_clock_stop(&x._idle)
+		idle_clock_arm(&x._idle, d.runtime, c._config.body_idle_timeout)
 		return true
 	}
 
@@ -1570,7 +1571,7 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		h2_input_push(&x._input, value)
 		x._received += u64(value.octets)
 		if value.octets > 0 {
-			x._idle = {}
+			idle_clock_stop(&x._idle)
 		}
 		return .Taken
 	case http2.Stream_End_Event:
@@ -2109,7 +2110,7 @@ h2_client_next_deadline :: proc(c: ^H2_Client) -> Deadline {
 		if x != nil && !x._closed {
 			wake = h2_earlier(wake, x._deadline)
 			if !x._input.end {
-				wake = h2_earlier(wake, x._idle)
+				wake = h2_earlier(wake, idle_clock_deadline(&x._idle, c._driver.runtime))
 			}
 		}
 	}

@@ -174,9 +174,9 @@ H1_Exchange :: struct {
 	_upgraded:          bool,
 	_want_read:         bool,
 	_want_write:        bool,
-	// The body idle timer (body_idle_timeout): armed by a body read that
-	// found nothing, zero again once a body octet arrived.
-	_idle:              Deadline,
+	// The body idle timer (body_idle_timeout, Idle_Clock): armed by a body
+	// read that found nothing, stopped once a body octet arrived.
+	_idle:              Idle_Clock,
 	// A coded body: the decoder, and wire bytes in [_encoded_at,
 	// _encoded_used) of _encoded waiting for it. _wire_done: the framing ended;
 	// _decoded_done: the decoder reported the end of the body.
@@ -826,11 +826,11 @@ h1_exchange_wait :: proc(x: ^H1_Exchange) -> Error {
 	}
 	x._want_read, x._want_write = false, false
 	deadline := x._config.deadline
-	if x._idle != {} {
-		if deadline_expired(x._runtime, x._idle) {
+	if x._idle.armed {
+		if idle_clock_expired(&x._idle, x._runtime) {
 			return h1_exchange_fail(x, .Deadline_Exceeded, .Deadline_Failed)
 		}
-		deadline = h2_earlier(deadline, x._idle)
+		deadline = h2_earlier(deadline, idle_clock_deadline(&x._idle, x._runtime))
 	}
 	error := stream_wait(x._stream, read, write, deadline)
 	switch error {
@@ -1207,7 +1207,7 @@ h1_exchange_read_input :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	n, error := stream_read(x._stream, buffer, x._config.deadline)
 	if n > 0 {
 		x._response_started = true
-		x._idle = {}
+		idle_clock_stop(&x._idle)
 	}
 
 	switch error {
@@ -1217,9 +1217,9 @@ h1_exchange_read_input :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 		if x._have_head && x._config.body_idle_timeout > 0 {
 			// The caller waits on the server for the body: the idle timer
 			// runs from the first read that found nothing.
-			if x._idle == {} {
-				x._idle = deadline_after(x._runtime, x._config.body_idle_timeout)
-			} else if deadline_expired(x._runtime, x._idle) {
+			if !x._idle.armed {
+				idle_clock_arm(&x._idle, x._runtime, x._config.body_idle_timeout)
+			} else if idle_clock_expired(&x._idle, x._runtime) {
 				return 0, h1_exchange_fail(x, .Deadline_Exceeded, .Deadline_Failed)
 			}
 		}

@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### The clients' body idle bound charges at most one tick for a client stall
+
+`body_idle_timeout` (`Client_Config`, `H1_Exchange_Config`, `H2_Client_Config`, `H3_Pool_Config`) was a wall-clock deadline from the read that found nothing. A client task that was not running past it (an overloaded host, another task holding its worker) failed with `.Deadline_Exceeded` when it ran again, though the server had sent the body meanwhile and it waited in the socket. The bound is now counted as the servers' rate rules count (`http.RATE_TICK`): at most one second for a check that came late, the client waking once a second while it waits. **Hosts check:** nothing; a body idle bound can fire up to one second later than before when the client itself was stalled. The exchange `deadline` is unchanged.
+
 ### HTTP/2 `response_timeout` ends when the handler answers
 
 `H2_Server_Config.response_timeout` bounded the wait for a response head until the server queued it. A handler that answered in time could still have its stream reset (CANCEL, `.Deadline_Exceeded`) when the server's own output was slow to queue the head: the streams of a connection are served in turn behind the send pool, and on a loaded host the last of a hundred concurrent responses waited past 5 s. The timer now ends when the handler's head is ready; from then `response_idle_timeout` bounds the stream, as it does once the head is sent. **Hosts check:** nothing; a handler that never answers is still reset after `response_timeout`.

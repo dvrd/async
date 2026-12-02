@@ -7,6 +7,7 @@ package async_e2e
 
 import "base:runtime"
 import "core:log"
+import "core:thread"
 import "core:testing"
 import "core:time"
 import async "shared:async"
@@ -117,5 +118,111 @@ client_body_idle_timeout_spares_a_caller_that_does_not_read :: proc(t: ^testing.
 		testing.expectf(t, took > 2 * idle, "%v: the caller held the body past the bound (%v)", want, took)
 	}
 	uc_free(&run)
+	uc_site_stop(t, site)
+}
+
+// /late-body's rest comes this long after the request arrived.
+US_LATE_BODY :: 2500 * time.Millisecond
+
+// /late-body: a head and "part\n" of a 100-octet body at once, the other 95
+// octets US_LATE_BODY after the request arrived (a Deferred completed by a
+// thread wakes the handler then).
+us_late_body :: proc(r: ^async.Server_Request, w: ^async.Server_Response, q: ^US_Req) -> async.Resume_Result {
+	if !q.streaming {
+		assert(async.response_exchange_init(w, &q.x) == nil)
+		assert(async.exchange_respond(&q.x, {status = 200, content_length = 100}) == nil)
+		chunk, copied := async.owned_copy_bounded(transmute([]u8)string("part\n"), 5)
+		assert(copied == nil)
+		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
+		assert(async.response_send(w, &q.x) == nil)
+		q.streaming = true
+		producer, error := async.request_defer(r)
+		assert(error == nil)
+		job := new(async.Deferred_Producer, runtime.heap_allocator())
+		job^ = producer
+		thread.run_with_poly_data(job, proc(job: ^async.Deferred_Producer) {
+			time.sleep(US_LATE_BODY)
+			async.deferred_producer_complete(job)
+			async.deferred_producer_release(job)
+			free(job, runtime.heap_allocator())
+		})
+		return .Waiting
+	}
+	if time.tick_since(q.started) < US_LATE_BODY {
+		return .Waiting
+	}
+	rest: [95]u8
+	for &b in rest {
+		b = 'r'
+	}
+	chunk, copied := async.owned_copy_bounded(rest[:], len(rest))
+	assert(copied == nil)
+	assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
+	_ = async.exchange_finish(&q.x)
+	q.answered = true
+	return .Waiting
+}
+
+// The client task held, not the server silent: each protocol's exchange
+// reads five octets of /late-body, finds nothing and arms its 2 s body idle
+// bound; then the client's runtime, one worker, is held 5 s by another task
+// while the server sends the other 95 octets into the socket. The bound
+// counts the time on its ticks, at most one (1 s) for a check that came
+// late because the client did not run (Idle_Clock), so the download
+// completes. Before, a 2 s wall-clock deadline had passed when the client
+// ran again, and the exchange failed with .Deadline_Exceeded with the rest
+// of the body waiting in its socket. A server that really is silent still
+// ends the exchange (client_body_idle_timeout_ends_a_stalled_body).
+@(test)
+client_body_idle_timeout_spares_a_held_client :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	client: async.Runtime
+	assert(async.init(&client, {workers = 1, task_capacity = 64, io_capacity = 128}) == nil)
+	assert(async.start(&client) == nil)
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}, body_idle_timeout = 2 * time.Second},
+		{dial = dial, protocols = {.H2}, body_idle_timeout = 2 * time.Second},
+		{dial = dial, protocols = {.H3}, h3_pool = &site.pool, body_idle_timeout = 2 * time.Second},
+	}
+	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/late-body", timeout = -1},
+		{client = 1, method = .GET, path = "/late-body", timeout = -1},
+		{client = 2, method = .GET, path = "/late-body", timeout = -1},
+	}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	hog := H2O_Hog{hold = 5 * time.Second}
+	hog.task = {data = &hog, resume = h2o_hog_resume}
+	holder := thread.create_and_start_with_poly_data2(&client, &hog, proc(r: ^async.Runtime, hog: ^H2O_Hog) {
+		// The five octets were read and the bound armed by now; the rest
+		// comes at 2.5 s, while the client is held.
+		time.sleep(time.Second)
+		assert(async.spawn(r, &hog.task) == nil)
+	})
+	uc_run(t, &run, &client)
+	thread.join(holder)
+	thread.destroy(holder)
+	for &j in jobs {
+		want := expected[j.client]
+		log.infof("%v, the client held 5 s: %v, %d octets after %v", want, j.error, len(j.received), time.tick_diff(j.began, j.ended))
+		testing.expectf(t, j.error == nil && len(j.received) == 100 && string(j.received[:5]) == "part\n", "%v: the download completed: %v, %d octets", want, j.error, len(j.received))
+		testing.expectf(t, j.protocol == want, "%v: ran on %v", want, j.protocol)
+	}
+	uc_free(&run)
+	end_runtime(t, &client)
 	uc_site_stop(t, site)
 }

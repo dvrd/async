@@ -283,6 +283,14 @@ fails once it passes the grace. tests/unit/http/rate_test.odin pins the
 account; each protocol's e2e suite stalls the server under a client at twice
 the rate.
 
+The clients' `body_idle_timeout` (HTTP/1.1, HTTP/2, HTTP/3) is measured the
+same way: a check charges the time since the last one, at most one tick, and
+the client checks at least once a tick while it waits. A client task that was
+not running (an overloaded host, a task holding its worker) is charged one
+tick, not the time the server's bytes waited in its socket; a server that is
+silent for the bound still ends the exchange. The caller's own `deadline` is
+not measured this way: it is wall clock by contract (R2).
+
 ### A handshake deadline takes in queued input first (decided 2026-12)
 
 `Accept_TLS_Config.handshake_timeout` stays a wall-clock bound on the

@@ -4,6 +4,7 @@ import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:time"
+import http "http"
 
 // One rule for a request's connection-specific fields, applied at begin so
 // the outcome does not depend on the protocol the connection ends up on
@@ -836,4 +837,37 @@ client_config_refuses_a_negative_connect_attempt_delay :: proc(t: ^testing.T) {
 	testing.expect(t, !valid, "a negative delay was accepted")
 	_, zero := client_config_resolve({dial = {host = "127.0.0.1", port = 80}})
 	testing.expect(t, zero, "the default delay")
+}
+
+// The clients' body idle clock (Idle_Clock): a check that comes 5 s late,
+// the client task not having run, charges one tick (http.RATE_TICK), so a 2 s
+// bound does not expire on it; checks a tick apart do, once they charged the
+// bound; the deadline is a tick on at most; stopping clears it.
+@(test)
+idle_clock_charges_a_late_check_one_tick :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	c: Idle_Clock
+	testing.expect(t, !idle_clock_expired(&c, &r), "a clock that does not run")
+	testing.expect_value(t, idle_clock_deadline(&c, &r), Deadline{})
+	idle_clock_arm(&c, &r, 2 * time.Second)
+	testing.expect(t, c.armed)
+	// The task last checked 5 s ago.
+	c.account.last -= i64(5 * time.Second)
+	testing.expect(t, !idle_clock_expired(&c, &r), "a late check expired the clock")
+	testing.expect_value(t, c.account.charged, http.RATE_TICK)
+	// On-time checks charge the rest: 0.5 s more is not the bound yet, 0.6 s
+	// more passes it.
+	c.account.last -= i64(500 * time.Millisecond)
+	testing.expect(t, !idle_clock_expired(&c, &r), "1.5 s charged of 2 s")
+	c.account.last -= i64(600 * time.Millisecond)
+	testing.expect(t, idle_clock_expired(&c, &r), "a peer silent for the bound")
+	deadline := idle_clock_deadline(&c, &r)
+	testing.expect(t, deadline.at - deadline_after(&r, 0).at <= i64(time.Millisecond), "the deadline of an expired clock")
+	idle_clock_stop(&c)
+	testing.expect(t, !c.armed && !idle_clock_expired(&c, &r))
+	idle_clock_arm(&c, &r, 10 * time.Second)
+	deadline = idle_clock_deadline(&c, &r)
+	testing.expect(t, deadline.at - deadline_after(&r, 0).at <= i64(http.RATE_TICK), "a check at most a tick on")
 }

@@ -237,10 +237,10 @@ H3_Exchange :: struct {
 	_coded_seen:      bool,
 	_on_wire:         bool,
 	// The body idle bound (H3_Pool_Config.body_idle_timeout, or the
-	// Client's), and its timer: armed by a body read that found nothing,
-	// zero again once body octets came in.
+	// Client's), and its timer (Idle_Clock): armed by a body read that found
+	// nothing, stopped once body octets came in.
 	_idle_timeout:    time.Duration,
-	_idle:            Deadline,
+	_idle:            Idle_Clock,
 	_error:           Error,
 	_failure:         H3_Failure_Detail,
 }
@@ -608,7 +608,7 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 		sync.unlock(&p._mutex)
 		return .Yield
 	}
-	if x._idle != {} && deadline_expired(x._runtime, x._idle) {
+	if idle_clock_expired(&x._idle, x._runtime) {
 		// The body stayed silent past body_idle_timeout while the caller
 		// waited for it, and the lane has nothing more: the request is reset
 		// and its lane given back.
@@ -631,7 +631,7 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 	wait, armed, write := http3.client_next_wait(c)
 	sync.unlock(&p._mutex)
 
-	result, error := h3_wait(x._runtime, x._watch, x._watched, wait, armed, write, x._idle)
+	result, error := h3_wait(x._runtime, x._watch, x._watched, wait, armed, write, idle_clock_deadline(&x._idle, x._runtime))
 	if error != nil {
 		h3_exchange_release(x)
 		h3_exchange_fail(x, error, .None)
@@ -791,8 +791,8 @@ h3_exchange_read :: proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error) {
 // the exchange no longer runs on its lane.
 @(private)
 h3_exchange_idle_arm :: proc(x: ^H3_Exchange) {
-	if x._idle == {} && x._idle_timeout > 0 && x._state == .Running && !x._in_end {
-		x._idle = deadline_after(x._runtime, x._idle_timeout)
+	if !x._idle.armed && x._idle_timeout > 0 && x._state == .Running && !x._in_end {
+		idle_clock_arm(&x._idle, x._runtime, x._idle_timeout)
 	}
 }
 
@@ -1975,7 +1975,7 @@ h3_sink_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, http3.Bod
 	n := copy(x._in[x._in_n:], chunk)
 	x._in_n += n
 	if n > 0 {
-		x._idle = {}
+		idle_clock_stop(&x._idle)
 	}
 	if n < len(chunk) {
 		return n, .Pending
