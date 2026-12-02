@@ -411,6 +411,28 @@ extended_connect_validate_checks_the_pseudo_headers :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, Upgrade_Error.Missing_Version)
 }
 
+// An offer is bounded by MAX_SUBPROTOCOLS on every client path, raw HTTP/1.1
+// (upgrade_request_encode) and the response checks included, as
+// upgrade_request_headers already bounded it; the count used to be measured
+// against MAX_UPGRADE_HEADER_SIZE, a byte bound.
+@(test)
+upgrade_protocols_validate_bounds_the_offer :: proc(t: ^testing.T) {
+	names: [MAX_SUBPROTOCOLS + 1]string
+	for &name, i in names {
+		name = fmt.aprintf("p%d", i, allocator = context.temp_allocator)
+	}
+	testing.expect_value(t, upgrade_protocols_validate(names[:MAX_SUBPROTOCOLS]), Upgrade_Error.None)
+	testing.expect_value(t, upgrade_protocols_validate(names[:]), Upgrade_Error.Too_Many_Subprotocols)
+	dst: [MAX_UPGRADE_HEADER_SIZE]u8
+	key: [16]u8
+	_, error := upgrade_request_encode(dst[:], {host = "example.com", target = "/", subprotocols = names[:]}, key)
+	testing.expect_value(t, error, Upgrade_Error.Too_Many_Subprotocols)
+	_, _, error = upgrade_response_validate(transmute([]u8)string("HTTP/1.1 101 Switching Protocols\r\n\r\n"), key, names[:])
+	testing.expect_value(t, error, Upgrade_Error.Too_Many_Subprotocols)
+	_, error = upgrade_response_headers_validate(101, nil, key, names[:], false)
+	testing.expect_value(t, error, Upgrade_Error.Too_Many_Subprotocols)
+}
+
 @(test)
 subprotocols_parse_takes_a_token_list :: proc(t: ^testing.T) {
 	out: [4]string

@@ -91,6 +91,10 @@ A connection closed for a local deadline (`request_timeout` with request phases 
 ### HTTP/3 peer-provoked bounds close with H3_EXCESSIVE_LOAD, and a full slot table turns a unidirectional stream away
 
 A unidirectional stream that found no slot (every slot held by a cancelled request whose QPACK Stream Cancellation still waits for the decoder stream, reachable at `max_request_streams` 128) closed the connection with H3_INTERNAL_ERROR; so did a stream buffer the parser could not consume. The stream is now turned away as a request is (STOP_SENDING with H3_STREAM_CREATION_ERROR, one token of `unproductive_frames`), and the full buffer closes with H3_EXCESSIVE_LOAD (RFC 9114 section 8.1): H3_INTERNAL_ERROR is kept for this stack's own faults. A receive pass that ends the connection also no longer calls a handler for a request on it. **Hosts check:** a log or test that matched H3_INTERNAL_ERROR for these cases.
+### One bound on a websocket client's subprotocol offer
+
+`websocket.upgrade_request_encode`, `upgrade_response_validate` and `upgrade_response_headers_validate` bounded the offered subprotocols' count by `MAX_UPGRADE_HEADER_SIZE` (16384, a byte bound) with `Header_Oversized`, while `upgrade_request_headers`, which `ws_dial_begin`, `ws_connect_h2` and `ws_connect_h3` use, stops at `MAX_SUBPROTOCOLS` (32) with `Too_Many_Subprotocols`. All now apply the latter. **Hosts check:** nothing, unless a caller of the raw encoder offered more than 32 subprotocols.
+
 ### An extended CONNECT with Sec-WebSocket-Key is accepted
 
 `ws_accept_h2` and `ws_accept_h3` (`websocket.extended_connect_validate`) refused an extended CONNECT that carried `Sec-WebSocket-Key` with 400 `Unexpected_Field`. RFC 8441 section 5 forbids only `Upgrade` and `Connection` there and says the key is not processed, so a client library that reuses its HTTP/1.1 field set over HTTP/2 got 400 from this server and 200 from others. The field is now ignored (`Upgrade_Request.key` stays `""`); `Upgrade` and `Connection` are still refused. **Hosts check:** nothing to change.

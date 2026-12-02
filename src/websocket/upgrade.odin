@@ -887,9 +887,13 @@ upgrade_response_field_validate :: proc(
 	return .None
 }
 
+// Checks a client's offer: at most MAX_SUBPROTOCOLS names
+// (Too_Many_Subprotocols, as upgrade_request_headers), each a token of at
+// most MAX_SUBPROTOCOL_SIZE bytes (Invalid_Subprotocol), none repeated
+// (Duplicate_Subprotocol).
 upgrade_protocols_validate :: proc(protocols: []string) -> Upgrade_Error {
-	if len(protocols) > MAX_UPGRADE_HEADER_SIZE {
-		return .Header_Oversized
+	if len(protocols) > MAX_SUBPROTOCOLS {
+		return .Too_Many_Subprotocols
 	}
 
 	for protocol, i in protocols {
