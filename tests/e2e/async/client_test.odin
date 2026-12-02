@@ -1079,6 +1079,93 @@ client_dials_past_a_goaway :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
+// A server that takes one stream at a time (SETTINGS_MAX_CONCURRENT_STREAMS
+// 1): five requests begun at once on a client allowed several connections
+// wait their turn on the one HTTP/2 connection, which is merely full, instead
+// of dialing another (RFC 9113 section 9.1: a client SHOULD NOT open more than
+// one HTTP/2 connection to a host and port). An opt-in extra dial is on
+// docs/roadmap.md.
+@(test)
+client_waits_on_a_full_http2_connection :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	limits := async.H2_SERVER_DEFAULT_LIMITS
+	limits.streams = 1
+	h2e_app_start(&app, &r, {limits = limits})
+	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = app.port}, protocols = {.H2}, max_connections = 4}}
+	jobs: [6]UC_Job
+	for &j, i in jobs {
+		j = {client = 0, method = .GET, path = "/hello", timeout = 10 * time.Second, after = 1 if i > 0 else 0}
+	}
+	run := UC_Runner {
+		port      = app.port,
+		configs   = configs[:],
+		jobs      = jobs[:],
+		cleartext = true,
+	}
+	uc_run(t, &run, &r)
+	for &j, i in jobs {
+		testing.expectf(t, j.error == nil && j.status == 200, "request %d: %v %d (%v)", i, j.error, j.status, j.failure)
+	}
+	uc_free(&run)
+	sync.lock(&app.mu)
+	conns := app.conn_count
+	sync.unlock(&app.mu)
+	testing.expect_value(t, conns, 1)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// A server that lowers SETTINGS_MAX_CONCURRENT_STREAMS to 0 while three
+// requests wait (RFC 9113 section 6.5.2: 0 is not special): the client opens
+// no stream while the limit is 0 and keeps the requests queued on the one
+// connection, neither failing them nor dialing another. Once the server
+// raises the limit to 1 they all complete in turn.
+@(test)
+client_waits_at_an_http2_concurrency_limit_of_zero :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	us_runtime(&r)
+	listener, port := loopback_listener()
+	peer := H2C_Script{listener = listener, mode = .Limit_One, change_to = 0, raise_to = 1, raise_after = 5}
+	peer.worker = thread.create_and_start_with_poly_data(&peer, h2c_script_serve)
+	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = port}, protocols = {.H2}, max_connections = 4}}
+	jobs: [4]UC_Job
+	for &j, i in jobs {
+		j = {client = 0, method = .GET, path = "/zero", timeout = 10 * time.Second, after = 1 if i > 0 else 0}
+	}
+	run := UC_Runner {
+		port      = port,
+		configs   = configs[:],
+		jobs      = jobs[:],
+		cleartext = true,
+	}
+	uc_run(t, &run, &r)
+	for &j, i in jobs {
+		testing.expectf(t, j.error == nil && j.status == 200, "request %d: %v %d (%v)", i, j.error, j.status, j.failure)
+	}
+	uc_free(&run)
+	end_runtime(t, &r)
+	thread.join(peer.worker)
+	thread.destroy(peer.worker)
+	// The peer accepts one connection: a second dial would wait here.
+	assert(net.set_blocking(listener, false) == .None)
+	extra, _, accepted := net.accept_tcp(listener)
+	if accepted == nil {
+		net.close(extra)
+	}
+	testing.expectf(t, accepted != nil, "the client dialed a second connection")
+	net.close(listener)
+	testing.expect(t, peer.raised, "the server raised its limit")
+	testing.expect_value(t, peer.zero_requests, 0)
+	testing.expect_value(t, peer.requests, 4)
+	testing.expect_value(t, peer.max_open, 1)
+}
+
 // Two dials from one Client resolve its host through a nameserver that never
 // answers: each sends its query with a fresh ID, not the same one from
 // Client_Config.dial.dns_ids every time (a long-lived client would otherwise

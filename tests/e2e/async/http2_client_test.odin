@@ -1986,6 +1986,14 @@ H2C_Script :: struct {
 	data_frames:  int,
 	empty_ends:   int,
 	data_ends:    int,
+	// Limit_One with change_to 0 and raise_after above zero: requests the
+	// client opened while the limit was 0; after raise_after silent periods
+	// (100 ms each) the server raises the limit to raise_to.
+	raise_to:     u32,
+	raise_after:  int,
+	raised:       bool,
+	zero_requests: int,
+	zero_quiet:   int,
 }
 
 h2c_script_send :: proc(conn: net.TCP_Socket, kind, flags: u8, stream: u32, payload: []u8) {
@@ -2051,11 +2059,20 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 		n, error := net.recv_tcp(conn, input[have:])
 		if p.mode == .Limit_One && (error == .Timeout || error == .Would_Block) {
 			// The client is silent: answer what waits, in order.
-			if p.change_to > 0 && !p.changed && len(p.held) > 0 {
+			zeroed := p.changed && p.change_to == 0 && !p.raised
+			if (p.change_to > 0 || p.raise_after > 0) && !p.changed && len(p.held) > 0 {
 				p.changed = true
 				limit := p.change_to
 				changed := [6]u8{0, 3, u8(limit >> 24), u8(limit >> 16), u8(limit >> 8), u8(limit)}
 				h2c_script_send(conn, 4, 0, 0, changed[:])
+			} else if zeroed {
+				p.zero_quiet += 1
+				if p.zero_quiet >= p.raise_after {
+					p.raised = true
+					limit := p.raise_to
+					raised := [6]u8{0, 3, u8(limit >> 24), u8(limit >> 16), u8(limit >> 8), u8(limit)}
+					h2c_script_send(conn, 4, 0, 0, raised[:])
+				}
 			}
 			for stream in p.held {
 				h2c_script_status(conn, stream, 200, true)
@@ -2131,6 +2148,9 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 						h2c_script_status(conn, stream, 200, true)
 					}
 					continue
+				}
+				if p.mode == .Limit_One && p.changed && p.change_to == 0 && !p.raised {
+					p.zero_requests += 1
 				}
 				if p.mode == .Limit_One {
 					p.open += 1
