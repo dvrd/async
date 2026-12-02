@@ -73,6 +73,9 @@ Flood_Closer :: struct {
 	// From the first close (or the abort) until stream_close returned, or
 	// until the aborted Stream was quiescent.
 	elapsed:     time.Duration,
+	// The resumes that returned .Waiting from the abort (or the close's
+	// return) until the Stream was quiescent: an abort waits on nothing.
+	quiesce_waits: int,
 	// What stream_close returned, or the first failure before it.
 	error:       async.Error,
 	failed:      bool,
@@ -319,7 +322,11 @@ flood_closer_resume :: proc(data: rawptr) -> async.Resume_Result {
 				c.step = .Finished
 				continue
 			}
-			return flood_closer_wait(c, false)
+			result := flood_closer_wait(c, false)
+			if result == .Waiting {
+				c.quiesce_waits += 1
+			}
+			return result
 		case .Finished:
 			return .Done
 		}
@@ -515,18 +522,21 @@ stream_close_lingers_no_longer_than_its_deadline :: proc(t: ^testing.T) {
 	}
 }
 
-// stream_abort does not linger: the Stream is quiescent at once.
+// stream_abort does not linger: the Stream is quiescent without waiting on
+// anything, where a close would wait on its linger's reads. Told by what the
+// closer does, not by time: a loaded host may deschedule either side for
+// longer than any linger. The peer's sends then fail (before its 30 s
+// FLOOD_LIMIT, the hang guard).
 @(test)
 stream_abort_closes_at_once_against_an_endless_sender :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	for use_tls in ([]bool{false, true}) {
 		name := "TLS" if use_tls else "TCP"
 		closer, sender := flood_run(t, use_tls, .Abort, 0)
-		log.infof("%s: stream_abort settled in %v; the peer sent %d bytes, then %s", name, closer.elapsed, sender.sent, sender.failure)
+		log.infof("%s: stream_abort settled in %v after %d waits; the peer sent %d bytes, then %s, %v after the abort", name, closer.elapsed, closer.quiesce_waits, sender.sent, sender.failure, time.tick_diff(closer.started, sender.ended))
 		testing.expectf(t, !closer.failed, "%s: failed before the abort: %v", name, closer.error)
-		testing.expectf(t, closer.elapsed < 300 * time.Millisecond, "%s: the abort settled at once: %v", name, closer.elapsed)
+		testing.expectf(t, closer.quiesce_waits == 0, "%s: the abort settled without waiting: %d waits", name, closer.quiesce_waits)
 		testing.expectf(t, sender.failure != "", "%s: the peer's sends failed once the Stream closed", name)
-		testing.expectf(t, time.tick_diff(closer.started, sender.ended) < 2 * time.Second, "%s: the peer saw the close soon", name)
 		flood_free(closer, sender)
 	}
 }
