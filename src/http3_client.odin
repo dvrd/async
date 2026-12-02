@@ -1086,7 +1086,7 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 		}
 		again := t._again
 		t._again = false
-		if !idle || t._step_again || again {
+		if h3_tunnel_pass_again(ready, idle, t._step_again, again) {
 			if pass == H3_PASSES - 1 {
 				t._again = t._again || again
 				return .Yield
@@ -1119,6 +1119,20 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 	}
 
 	return .Yield
+}
+
+// Whether the tunnel's resume takes another pass (and yields once the passes
+// are spent) instead of waiting on the lane's socket: the lane has input or
+// output left (!idle), a read or write of this pass wants another (again), or
+// the attached step asked to run again (step_again). The step runs only once
+// the tunnel is ready (the CONNECT answered), so before that its flag is no
+// reason to pass again: an attach right after h3_tunnel_open (ws_connect
+// does that) would otherwise yield on every resume, a busy loop for the one
+// round trip, or the whole deadline against a slow server, that the answer
+// takes. The flag stays set and the first ready pass runs the step.
+@(private)
+h3_tunnel_pass_again :: proc(ready, idle, step_again, again: bool) -> bool {
+	return !idle || (ready && step_again) || again
 }
 
 // The server's answer to the tunnel: its status and regular fields

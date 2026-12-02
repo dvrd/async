@@ -453,3 +453,18 @@ h3_tunnel_open_keeps_a_resolve_failure :: proc(t: ^testing.T) {
 	testing.expect(t, join(&r) == nil)
 	testing.expect(t, destroy(&r) == nil)
 }
+
+// h3_client_tunnel_attach sets _step_again so the first ready pass runs the
+// step, but the step runs only once the tunnel is ready: before the CONNECT
+// is answered the flag is no reason for another pass, or the task yields on
+// every resume until the answer (one round trip, up to the deadline against a
+// slow server) instead of waiting on the lane's socket. A lane with work
+// left, or a read or write that wants another pass, still passes again.
+@(test)
+h3_tunnel_passes_again_for_an_attached_step_only_once_ready :: proc(t: ^testing.T) {
+	testing.expect(t, !h3_tunnel_pass_again(false, true, true, false), "a step attached before the tunnel is ready waits")
+	testing.expect(t, h3_tunnel_pass_again(true, true, true, false), "a ready tunnel runs the step")
+	testing.expect(t, !h3_tunnel_pass_again(true, true, false, false), "nothing to do: wait")
+	testing.expect(t, h3_tunnel_pass_again(false, false, false, false), "the lane has work left")
+	testing.expect(t, h3_tunnel_pass_again(false, true, false, true), "a read or write wants another pass")
+}
