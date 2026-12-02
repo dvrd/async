@@ -2965,3 +2965,37 @@ h3_response_rate_resets_a_stalled_tail_whose_fin_left :: proc(t: ^testing.T) {
 	testing.expect(t, !s.timeout_closing && !s.dead, "one stalled tail closed the connection")
 	testing.expect(t, s.transport.bufs[0].reset && !slot.sent, "the tail was not reset")
 }
+
+// A receive pass that ended the connection leaves the send pass nothing to
+// do: no handler is called for a request on a connection the peer will hear
+// nothing more from.
+@(test)
+h3_send_pass_starts_no_handler_once_the_receive_pass_ended_the_connection :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.adopted = true
+	s.transport.initialized = true
+	// A failed transport refuses the reset the phase deadline asks for, which
+	// ends the connection inside the receive pass.
+	s.transport.phase = .Failed
+	s.config.request_phases = phase_test_policy()
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	calls: Probe_Calls
+	s.on_request = probe_handler
+	s.on_request_user = &calls
+	waiting := &s.in_streams[0]
+	waiting.used = true
+	waiting.id = 4
+	waiting.opened = true
+	waiting.dispatched = true
+	expired := &s.in_streams[1]
+	expired.used = true
+	expired.id = 8
+	expired.opened = true
+	expired.phase = .Header
+	expired.phase_until = 0
+	live_send_application(s)
+	testing.expect(t, s.dead, "the expired request did not end the connection")
+	testing.expect_value(t, calls.calls, 0)
+}

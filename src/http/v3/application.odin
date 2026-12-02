@@ -1535,6 +1535,13 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 			slot.request.completed = true
 			slot.sent = true
 			live_release(s, slot)
+	// A receive pass that ended the connection leaves nothing to start:
+	// nothing written after it reaches the peer, and a handler called for a
+	// request on it would answer nobody.
+	if s.dead {
+		return
+	}
+
 			return
 		}
 	}
