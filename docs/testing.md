@@ -8,7 +8,7 @@ Run `task check` for every suite. `task test:odin -- --package tls` runs one pac
 | --- | --- | --- |
 | `tests/unit/<source>_test.odin` | unit | Unit tests of the root package's `src/<source>.odin` (`tests/unit/async_test.odin` for `src/async.odin`, which re-exports the runtime) |
 | `tests/unit/<package>/` | unit | Unit tests of `src/<package>/`: exactly one `<source>_test.odin` for each `src/<package>/<source>.odin`, and no other file. A unit test does no real I/O (no sockets, processes or external tools) |
-| `tests/integration/<package>/` | integration | A package of its own over the public names of the capsule `src/<package>`, with real sockets, threads and processes, and the peer programs it builds (`tests/integration/http/v2/{client,server,pressure}`, `tests/integration/websocket/peer`, `tests/integration/http/v3/reset_peer`) |
+| `tests/integration/<package>/` | integration | A package of its own over the public names of the capsule `src/<package>`, with real sockets, threads and processes, and the peer programs it builds (`tests/integration/http/v2/{endpoint,pressure,interop}`, `tests/integration/websocket/peer`, `tests/integration/http/v3/reset_peer`) |
 | `tests/integration/<package>/internal/` | integration | In-package integration tests: they declare `package <package>` to reach private declarations but use sockets, threads or processes. `tests/integration/async/internal/` holds the root package's |
 | `tests/e2e/async/` | e2e | The root package's public API over `shared:async`, with real sockets, threads and processes |
 | `tests/e2e/consumer/` | e2e | A program that imports only `shared:async`, as Saba and surf will: the unified server and client and a websocket echo over HTTP/1.1, HTTP/2 and HTTP/3; the run fails if it imports `shared:async/<package>` (`--package consumer`) |
@@ -46,7 +46,7 @@ CI (`.github/workflows/test.yml`) runs `task test` on macOS with Homebrew (job `
 | --- | --- | --- |
 | The Odin fork at `ODIN_COMMIT` | built from source with `llvm` | every suite |
 | `clang` | `llvm` | the C peers (nghttp3, nghttp2, ngtcp2) the suites build |
-| curl built with HTTP/3 (`curl -V` lists `HTTP3`), HTTP/2 and WebSocket (`ws`) | `curl` | HTTP/2, HTTP/3 and WebSocket suites |
+| curl built with HTTP/3 (`curl -V` lists `HTTP3`), HTTP/2 and WebSocket (`ws`): Homebrew's (`brew --prefix curl`) is tried before the one on `PATH`, because macOS's `/usr/bin/curl` has neither `HTTP3` nor `ws` | `curl` | HTTP/2, HTTP/3 and WebSocket suites |
 | libnghttp2 | `libnghttp2` | HTTP/2 interop and the async HTTP/2 client suite |
 | libnghttp3 1.19.0 | built from its release tarball in CI | the HTTP/3 QPACK peer |
 | libngtcp2, OpenSSL 3 | `libngtcp2`, `openssl@3` | the QUIC peers |
@@ -112,7 +112,7 @@ Saba once ran its binary as an HTTP/3 client against faulty aioquic servers. Tho
 
 ## Modules
 
-`src/tls`, `src/quic`, `src/http`, `src/websocket` and `src/compress` are imported as `shared:async/<module>`, and the budget packages `budget` and `owned` are tested beside them. Run one with `task test:odin -- --package tls`, a subpackage with `--package quic/conn`, and pass compiler flags after a second `--`.
+`src/tls`, `src/quic`, `src/http`, `src/websocket` and `src/compress` are imported as `shared:async/<module>`, and the budget packages `budget` and `owned` are tested beside them. Run one with `task test:odin -- --package tls`, a subpackage with `--package http/v2/interop`, and pass compiler flags after a second `--`. `quic` is one package. `--package quic/conn` matches nothing.
 
 A program outside the harness that imports `shared:async/...` needs a shared collection whose `async` entry is this checkout's `src` directory: `-collection:shared=DIR`, where `DIR/async` links to `src`.
 
