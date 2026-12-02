@@ -173,11 +173,14 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	return {}
 }
 
-// How many drives accept_tls_finish gives a handshake whose deadline passed
-// to take in what the socket holds before it judges it: each completes what
-// the last one read, and a TLS 1.3 client's last flight is a few records.
+// The most drives accept_tls_finish and dial_finish give a handshake whose
+// deadline passed to take in what the socket holds before they judge it.
+// They stop as soon as no completed operation or queued callback is left;
+// each drive moves one operation of a record along, and a server's flight
+// with its certificate chain took 42 in a test, so the cap only bounds a
+// handshake that keeps finding input.
 @(private)
-ACCEPT_DEADLINE_PASSES :: 16
+HANDSHAKE_DEADLINE_PASSES :: 1024
 
 // Advances the handshake. Call it on each resume until it stops returning
 // .Pending; it drives the Stream itself (stream_drive). On .Pending call
@@ -209,7 +212,7 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 		// passed is taken in and the handshake driven with it; only a
 		// handshake that still waits on the client fails. Each pass completes
 		// the operations the last one made progress on.
-		for _ in 0 ..< ACCEPT_DEADLINE_PASSES {
+		for _ in 0 ..< HANDSHAKE_DEADLINE_PASSES {
 			if t.handshake_done || !connection_local_work(&b.executor) {
 				break
 			}

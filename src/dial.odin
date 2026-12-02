@@ -284,13 +284,28 @@ dial_finish :: proc(s: ^Stream) -> Error {
 	}
 
 	if s._phase == .Handshaking {
-		t := s._tls
+		t, b := s._tls, s._bridge
+		if !t.handshake_done && deadline_expired(s._runtime, s._deadline) {
+			// I/O before timers, as accept_tls_finish: what the socket held
+			// when the deadline was found passed is taken in and the
+			// handshake driven with it; only one that still waits on the
+			// server fails.
+			for _ in 0 ..< HANDSHAKE_DEADLINE_PASSES {
+				if t.handshake_done || !connection_local_work(&b.executor) {
+					break
+				}
+				if error := stream_drive(s); error != nil {
+					return error
+				}
+			}
+		}
 		if !t.handshake_done {
 			if deadline_expired(s._runtime, s._deadline) {
 				return stream_fail(s, .Deadline_Exceeded)
 			}
 			return .Pending
 		}
+		b.executor._input_first = false
 		if error := stream_handshake_error(s); error != nil {
 			return error
 		}
@@ -397,6 +412,10 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 		callback  = stream_client_handshake_done,
 		user_data = s,
 	}
+	// The handshake's reads and writes end at the dial's deadline, but take
+	// in what the socket holds first: the client does not charge the server
+	// for the time its own task waited to be scheduled.
+	b.executor._input_first = true
 
 	if failure := tls_api.async_handshake(t.client, &t.client_handshake, deadline_to_time(s._runtime, s._deadline));
 	   failure != nil {
@@ -413,10 +432,9 @@ stream_client_handshake_done :: proc(op: ^tls_api.Async_Handshake_Operation) {
 	t.handshake_done = true
 	t.handshake_error = op.err
 	t.handshake_failed = tls_api.async_handshake_error(op)
-
-	if t.handshake_error == nil && t.handshake_failed == nil {
-		t.handshake_error = connection_budget_error(&s._bridge.executor)
-	}
+	// A handshake that completed is not failed for completing past the
+	// deadline: it completed from input the socket held when the client
+	// looked (_input_first).
 }
 
 // Ends the dial's DNS query and connect attempts, if any, and frees the
