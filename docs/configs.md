@@ -75,6 +75,30 @@ decoded however far it inflates, so set the limit to the most one body may
 cost, not to the largest body expected on the wire. An opt-in ratio limit is
 recorded, not built, in docs/roadmap.md.
 
+**Request-head ceilings per protocol.** One `Server_Config{}` serves a
+request head under three defaults, each tuned by its own field, with its own
+unit:
+
+| Protocol | Default | Counts | Field |
+| --- | --- | --- | --- |
+| HTTP/1.1 | `H1_DEFAULT_HEAD_BYTES` (8 KiB), `http.MAX_HEADERS` (128) fields | the whole head: request line, names, values, separators | `http1.max_head_bytes`, `http1.max_headers` |
+| HTTP/2 | `H2_SERVER_DEFAULT_LIMITS.header_list_bytes` (16 KiB), `header_fields` (128) | the decoded field list, 32 octets added per field (RFC 9113 section 6.5.2) | `http2.limits.header_list_bytes`, `http2.limits.header_fields` |
+| HTTP/3 | `H3_DEFAULT_REQUEST_FIELD_BYTES` (16 KiB), `H3_DEFAULT_REQUEST_FIELDS` (128) | names and values only; SETTINGS_MAX_FIELD_SECTION_SIZE advertises bytes + 32 x fields | `http3.max_request_field_bytes`, `http3.max_request_fields` |
+
+All three answer 431 past their ceiling, so only the threshold differs: a head
+of 9 KiB (large cookies) is 431 over HTTP/1.1 and served over HTTP/2 and
+HTTP/3 on the same configuration, and 15 KiB of names and values in 128
+fields is served over HTTP/3 and 431 over HTTP/2 (15 KiB + 4 KiB > 16 KiB). A
+host that wants one ceiling sets the three fields; whether `Server_Config`
+should derive them from one value is open (docs/roadmap.md). The clients'
+response-head bounds differ in unit the same way and agree at 64 KiB
+(`H1_Exchange_Config.max_head_bytes` of the raw head, the HTTP/2 client's
+`header_list_bytes` with the 32-octet rule, `H3_Pool_Config.max_head_bytes` of
+names and values). Interim (1xx) responses: the HTTP/1.1 and HTTP/2 clients
+follow `max_informational` (7), the HTTP/3 client the capsule's fixed
+`http3.MAX_INFORMATIONAL` (16, counted with the final head), which
+`H3_Pool_Config` does not expose.
+
 **R3. Doc wording.** Every field's comment ends its default with
 "Zero is X." (not "Zero uses", "zero selects", "zero:" or an inline default
 without the word zero). X is a named constant, another field ("Zero is
@@ -199,7 +223,7 @@ Zero meanings at b20905e, checked in code:
 | `Client_Config` | `dial_timeout` | `CLIENT_DEFAULT_DIAL_TIMEOUT` | none |
 | `client_exchange_begin` | `deadline` (plan 082) | zero: `CLIENT_DEFAULT_TIMEOUT` (30 s) from the call, or from the fallback to TCP after HTTP/3 failed, until the final response head arrived, then none, over HTTP/1.1 and HTTP/2 (was: none); `CLIENT_NO_DEADLINE` is none at all | a deadline the caller passes bounds the whole exchange; HTTP/3 still bounds the whole exchange by 30 s without one (half the remaining deadline with one) |
 | `Client_Config` | `head_timeout` (plan 087) | `CLIENT_DEFAULT_TIMEOUT` | the head bound of an exchange begun with a zero deadline (the row above); a negative value is `.Invalid_Config` |
-| `Server_Config`, `H1_Server_Config`, `H2_Server_Config`, `H3_Listener_Config`, `Client_Config` | `max_connection_duration` (D5b) | off; a negative value is `.Invalid_Config` | **new**, as Envoy's `max_connection_duration`: how long a connection takes new requests. Off by default, an exception to R1 as `memory_limit` is: a bound that only spreads load needs no default. Server: HTTP/1.1 answers with `Connection: close` and closes once the response was written (an idle connection at once); HTTP/2 drains as `h2_server_shutdown(s, {})` does (GOAWAY, open requests finish under their own timeouts, a later shutdown's deadline still applies); HTTP/3 sends GOAWAY and closes with H3_NO_ERROR once nothing is in flight (`http3.Live_Config.max_connection_duration`, measured from admission). Client: from the end of the dial, no new request goes to the connection, an idle HTTP/1.1 one closes (a busy one when its exchange ends), an HTTP/2 one shuts down (GOAWAY); HTTP/3 lanes belong to the shared pool and are not covered |
+| `Server_Config`, `H1_Server_Config`, `H2_Server_Config`, `H3_Listener_Config`, `Client_Config` | `max_connection_duration` (D5b) | off; a negative value is `.Invalid_Config` | **new**, as Envoy's `max_connection_duration`: how long a connection takes new requests. Off by default, an exception to R1 as `memory_limit` is: a bound that only spreads load needs no default. Server: HTTP/1.1 answers with `Connection: close` and closes once the response was written (an idle connection at once); HTTP/2 drains as an idle or peer-GOAWAY close does: one GOAWAY (NO_ERROR) with the highest request it processed, at once and without the PING barrier `h2_server_shutdown` runs (a client that reads an aged connection may not answer a PING; a request racing the GOAWAY comes back not processed and is retried), open requests finish under their own timeouts, a later shutdown's deadline still applies; HTTP/3 sends GOAWAY and closes with H3_NO_ERROR once nothing is in flight (`http3.Live_Config.max_connection_duration`, measured from admission). Client: from the end of the dial, no new request goes to the connection, an idle HTTP/1.1 one closes (a busy one when its exchange ends), an HTTP/2 one shuts down (GOAWAY); HTTP/3 lanes belong to the shared pool and are not covered |
 | `Client_Config`, `H1_Exchange_Config`, `H2_Client_Config`, `H3_Pool_Config` | `body_idle_timeout` (D5a) | `CLIENT_DEFAULT_BODY_IDLE_TIMEOUT` (30 s); `CLIENT_BODY_IDLE_OFF` (-1) is off; any other negative value `.Invalid_Config` | **new**, as Envoy's `per_try_idle_timeout`: the silence a response body may keep once its head arrived, whatever the exchange's deadline. A body read that finds nothing starts it and every body octet received stops it, so only time the caller waits on the server counts; a caller that does not read holds the server back by flow control and is never failed for it (over HTTP/2 the timer also starts over while the server has no stream or connection window). Expiry fails the exchange with `.Deadline_Exceeded`: HTTP/2 resets the stream (CANCEL), HTTP/3 resets the request, HTTP/1.1 is not reusable and the client aborts the connection. `Client_Config` owns `http1.body_idle_timeout` and `http2.body_idle_timeout` (section 4) and sets its own on its HTTP/3 exchanges in place of the pool's |
 
 ### No unbounded timeouts (D2-68, decided 2026-12)
