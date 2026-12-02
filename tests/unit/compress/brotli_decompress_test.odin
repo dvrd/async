@@ -137,6 +137,15 @@ brotli_decompress_honours_its_limits :: proc(t: ^testing.T) {
 	}
 
 	testing.expect_value(t, brotli_decompress_from_bytes(nil, packed), Error(core_compress.General_Error.Incompatible_Options))
+
+	// max_table_bytes follows the same convention: zero is the default and a
+	// negative value is refused before the output is touched.
+	clear(&output)
+	append(&output, "stale")
+	testing.expect_value(t, brotli_decompress(&output, packed, max_table_bytes = -1), Error(core_compress.General_Error.Incompatible_Options))
+	testing.expect_value(t, string(output[:]), "stale")
+	testing.expect_value(t, brotli_decompress(&output, packed, max_table_bytes = 0), nil)
+	testing.expect(t, bytes.equal(output[:], data))
 }
 
 @(test)

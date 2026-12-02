@@ -63,12 +63,14 @@ brotli_decompress_from_bytes :: proc(output: ^[dynamic]u8, input: []u8, expected
 // The output grows with the data decoded, not with the lengths the stream
 // declares. What was decoded before an error stays in `z.output`.
 //
-// The prefix-code tables of one meta-block never exceed `max_table_bytes`: a
-// meta-block that declares more trees fails with `.Table_Limit`.
+// The prefix-code tables of one meta-block never exceed `max_table_bytes`
+// (zero is BROTLI_DEFAULT_MAX_TABLE_BYTES, a negative value is
+// `.Incompatible_Options`): a meta-block that declares more trees fails with
+// `.Table_Limit`.
 brotli_decompress_from_context :: proc(z: ^compress.Context, expected_output_size := -1, max_output_size := BROTLI_DEFAULT_MAX_OUTPUT_SIZE, allocator := context.allocator, max_table_bytes := BROTLI_DEFAULT_MAX_TABLE_BYTES) -> (err: Error) {
 	context.allocator = allocator
 
-	if z.output == nil || max_output_size < 0 {
+	if z.output == nil || max_output_size < 0 || max_table_bytes < 0 {
 		return E_General.Incompatible_Options
 	}
 
@@ -96,7 +98,7 @@ brotli_decompress_from_context :: proc(z: ^compress.Context, expected_output_siz
 	defer delete(d.tables)
 
 	d.limit = limit
-	d.table_limit = max_table_bytes
+	d.table_limit = max_table_bytes if max_table_bytes > 0 else BROTLI_DEFAULT_MAX_TABLE_BYTES
 	d.tables = make([dynamic]Brotli_Entry) or_return
 
 	for &entry, symbol in d.commands {

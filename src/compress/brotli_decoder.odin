@@ -205,7 +205,8 @@ Brotli_Decoder :: struct {
 //
 // A meta-block whose prefix codes need more than `max_table_bytes` of tables
 // ends with Memory_Limit; a table allocation that fails ends with
-// Allocation_Failed.
+// Allocation_Failed. Zero is BROTLI_DEFAULT_MAX_TABLE_BYTES; a negative value
+// is Invalid_Config.
 brotli_decoder_init :: proc(
 	d: ^Brotli_Decoder,
 	window: []u8,
@@ -217,7 +218,7 @@ brotli_decoder_init :: proc(
 		return .Invalid_State
 	}
 
-	if len(window) < BROTLI_DECODER_WINDOW_MIN {
+	if len(window) < BROTLI_DECODER_WINDOW_MIN || max_table_bytes < 0 {
 		return .Invalid_Config
 	}
 
@@ -232,7 +233,7 @@ brotli_decoder_init :: proc(
 	d^ = Brotli_Decoder {
 		window            = window,
 		tables            = tables,
-		max_table_bytes   = max_table_bytes,
+		max_table_bytes   = max_table_bytes if max_table_bytes > 0 else BROTLI_DEFAULT_MAX_TABLE_BYTES,
 		max_encoded_bytes = max_encoded_bytes,
 		max_decoded_bytes = max_decoded_bytes,
 		phase             = .Window_1,

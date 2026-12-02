@@ -422,6 +422,23 @@ brotli_window_that_does_not_fit_is_invalid_config :: proc(t: ^testing.T) {
 	testing.expect_value(t, brotli_decoder_init(nil, tiny[:], 1, 1), Decode_Error.Invalid_State)
 }
 
+// max_table_bytes follows the limit convention: zero is the default, a
+// negative value is refused, and a positive one is taken as given.
+@(test)
+brotli_table_limit_zero_is_the_default_and_negative_is_refused :: proc(t: ^testing.T) {
+	window := make([]u8, BROTLI_DECODER_WINDOW_MIN)
+	defer delete(window)
+
+	d: Brotli_Decoder
+	defer brotli_decoder_destroy(&d)
+
+	testing.expect_value(t, brotli_decoder_init(&d, window, 1, 1, max_table_bytes = -1), Decode_Error.Invalid_Config)
+	testing.expect_value(t, brotli_decoder_init(&d, window, 1, 1, max_table_bytes = 0), Decode_Error.None)
+	testing.expect_value(t, d.max_table_bytes, BROTLI_DEFAULT_MAX_TABLE_BYTES)
+	testing.expect_value(t, brotli_decoder_init(&d, window, 1, 1, max_table_bytes = 12345), Decode_Error.None)
+	testing.expect_value(t, d.max_table_bytes, 12345)
+}
+
 put_stored :: proc(w: ^Test_Bit_Writer, data: []u8) {
 	put_bits(w, 0, 1)
 	put_bits(w, 0, 2)
