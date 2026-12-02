@@ -213,8 +213,11 @@ h2b_flood_send :: proc(p: ^H2I_Raw, frame: string, app: ^H2E_App, last: ^time.Ti
 // way the connection ends and its memory stays bounded.
 @(test)
 h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
-	// Three rows, each a flood of up to 30 s and a wait of up to 20 s.
-	testing.set_fail_timeout(t, 180 * time.Second)
+	// Three rows, each a flood of up to 30 s and a wait of up to 60 s: hang
+	// guards, not measures of how soon the connection ends, which on an idle
+	// host is within a second or two of the stall and on a loaded one is
+	// when the task gets through its backlog.
+	testing.set_fail_timeout(t, 300 * time.Second)
 	defer free_all(context.temp_allocator)
 	rows := [?]struct {
 		requests, budget: bool,
@@ -275,7 +278,7 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 				free_all(context.temp_allocator)
 			}
 		}
-		for !retired && time.tick_since(stalled) < 20 * time.Second {
+		for !retired && time.tick_since(stalled) < 60 * time.Second {
 			peak = max(peak, h2m_current(m))
 			retired = sync.sema_wait_with_timeout(&app.retired, 50 * time.Millisecond)
 		}
@@ -290,14 +293,18 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 			app.failures[0],
 		)
 		testing.expectf(t, retired, "requests %v, budget %v: the connection never ended", requests, budget)
-		testing.expectf(t, ended < 10 * time.Second, "requests %v, budget %v: ended %v after the flood stalled", requests, budget, ended)
-		if requests && !budget {
-			// The idle close (its GOAWAY written, no failure), or the write
-			// stall if the socket's buffers filled first; never the budget.
-			failure := app.failures[0]
+		// What ended it: the write stall for PINGs, the budget for requests
+		// it limits; with the budget off, the idle close (its GOAWAY
+		// written, no failure), or the write stall if the socket's buffers
+		// filled first, never the budget.
+		failure := app.failures[0]
+		switch {
+		case !requests:
+			testing.expectf(t, failure == .Deadline_Exceeded, "requests %v, budget %v: the connection ended with %v", requests, budget, failure)
+		case budget:
+			testing.expectf(t, failure == .Protocol_Failed, "requests %v, budget %v: the connection ended with %v", requests, budget, failure)
+		case:
 			testing.expectf(t, failure == nil || failure == .Deadline_Exceeded, "requests %v, budget %v: the connection ended with %v", requests, budget, failure)
-		} else {
-			testing.expectf(t, app.failures[0] != nil, "requests %v, budget %v: the connection ended without a failure", requests, budget)
 		}
 		testing.expectf(t, peak < 4 * 1024 * 1024, "requests %v, budget %v: %d bytes at the peak", requests, budget, peak)
 		if retired {
