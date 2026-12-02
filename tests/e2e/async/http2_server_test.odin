@@ -2611,6 +2611,11 @@ h2_server_settings_timeout_ends_the_connection :: proc(t: ^testing.T) {
 	app: H2E_App
 	h2e_app_start(&app, &r, {settings_timeout = H2E_SETTINGS_TIMEOUT})
 
+	// Timed from before the dial: the server's timer starts once it sent its
+	// own SETTINGS, at accept, which can come before this side sends its
+	// preface; timed from after the send, a thread the loaded host ran late
+	// measured 99 to 142 ms of a 200 ms timeout the server had kept.
+	start := time.tick_now()
 	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(error == nil)
 	assert(net.set_option(socket, .Receive_Timeout, H2E_SETTINGS_WAIT) == nil)
@@ -2618,7 +2623,6 @@ h2_server_settings_timeout_ends_the_connection :: proc(t: ^testing.T) {
 	sent, send_error := net.send_tcp(socket, transmute([]u8)hello)
 	testing.expect(t, send_error == .None && sent == len(hello), "preface and SETTINGS sent")
 
-	start := time.tick_now()
 	received: [dynamic]u8
 	defer delete(received)
 	buffer: [4096]u8
