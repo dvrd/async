@@ -1399,6 +1399,15 @@ live_timing_tick :: proc(s: ^Live) -> bool {
 		return true
 	}
 
+	// While the socket still gives the peer's datagrams (phase_hold), the
+	// handshake deadline and the idle timeout wait for them: a deadline that
+	// passed while this side was not scheduled is not charged to a peer whose
+	// input is already there.
+	if s.phase_hold {
+		live_duration_tick(s)
+		return live_request_idle_tick(s, now)
+	}
+
 	if idle_expired(&s.transport, &s.idle, s.adopted || s.early_started, now) {
 		die(s, "idle timeout")
 

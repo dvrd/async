@@ -6,9 +6,9 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
-### A TLS server takes the client's queued handshake input before it judges `handshake_timeout`
+### A handshake takes the peer's queued input before its deadline is judged (TLS accept, TLS dial, HTTP/3)
 
-An accepted TLS Stream failed its handshake with `.Deadline_Exceeded` when `handshake_timeout` passed while its task waited to be scheduled, even if the client's Finished had arrived in time and sat in the socket. Now, when the deadline is found passed, the server first reads what the socket holds and drives the handshake with it; it fails only if the handshake still waits on the client. A client that really is slow still times out at the deadline. Nothing changes for a host, except that a busy server no longer drops handshakes its clients completed in time.
+An accepted TLS Stream failed its handshake with `.Deadline_Exceeded` when `handshake_timeout` passed while its task waited to be scheduled, even if the client's Finished had arrived in time and sat in the socket. Now, when the deadline is found passed, the server first reads what the socket holds and drives the handshake with it; it fails only if the handshake still waits on the client. A client that really is slow still times out at the deadline. The same rule now holds for a TLS dial (the client drives its handshake with the server's flight already in its socket before it fails the dial at `Dial_Config.deadline`, and a completed handshake is never turned into a timeout) and for HTTP/3 (a connection reads the datagrams already queued, up to `PHASE_RECEIVE_BACKLOG` in a row, before it judges its handshake deadline and idle timeout). Nothing changes for a host, except that a busy server or client no longer drops handshakes its peer completed in time.
 
 ### A QUIC connection whose every packet slot is in flight still sends its PTO probe
 

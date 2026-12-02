@@ -962,20 +962,21 @@ live_step :: proc(state: ^Live) -> bool {
 		return live_closing(state)
 	}
 
-	// The last step took a datagram: more of the peer's may wait behind it,
-	// and they are taken in before a request phase deadline is enforced.
-	state.phase_hold = state.receive_run > 0 && state.receive_run <= PHASE_RECEIVE_BACKLOG
-
-	if !live_timing_tick(state) {
-		return false
-	}
-
+	// I/O before timers: the socket is read first, and the timers (the request
+	// phase deadlines, the handshake deadline, the idle timeout) are judged
+	// only once it holds nothing more, or after PHASE_RECEIVE_BACKLOG
+	// datagrams in a row. A step that takes a datagram holds them
+	// (phase_hold): more of the peer's may wait behind it.
 	buf: [4096]u8
 	n, from, metadata, rerr := net.recv_udp_metadata(state.socket, buf[:])
 
 	if receive_idle(rerr) {
 		state.receive_run = 0
 		state.phase_hold = false
+
+		if !live_timing_tick(state) {
+			return false
+		}
 
 		if state.have_peer {
 			live_send(state)
@@ -985,11 +986,19 @@ live_step :: proc(state: ^Live) -> bool {
 	}
 
 	if rerr != nil || n <= 0 {
+		state.phase_hold = false
+		if !live_timing_tick(state) {
+			return false
+		}
 		return !state.dead
 	}
 
 	state.receive_run += 1
 	state.phase_hold = state.receive_run <= PHASE_RECEIVE_BACKLOG
+
+	if !state.phase_hold && !live_timing_tick(state) {
+		return false
+	}
 
 	inv, ie := quic.invariant_decode(buf[:n])
 

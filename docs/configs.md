@@ -275,9 +275,18 @@ timers, in nginx's order. A client whose Finished has not arrived when the
 server looks still times out; a client whose Finished sits in the socket is
 served. This is the rule Kestrel's rate limits and the HTTP/3 request phase
 timers follow (a phase deadline waits for the octets already in the socket).
-The dial side (`Dial_Config.deadline` on a TLS dial) and the HTTP/3 listener's
-`handshake_timeout` and idle timer on a connection with its own socket are
-not covered yet.
+The same holds on the other deadlines judged during a handshake:
+- a TLS dial (`Dial_Config.deadline`): the client drives its handshake with
+  the server's flight already in its socket before it fails the dial, and a
+  handshake that completed is never failed for completing past the deadline;
+- HTTP/3 (`H3_Listener_Config.handshake_timeout`, `Live_Config` and the idle
+  timeout): a connection reads its socket before it judges the handshake
+  deadline and the idle timer, and while the socket keeps giving datagrams
+  (up to `PHASE_RECEIVE_BACKLOG` in a row) those timers wait, as the request
+  phase deadlines do.
+The blocking TLS API (`tls.handshake_until`) is outside it: its transport,
+core:net's `tcp_conn_read`, fails a read whose deadline passed before it
+reads.
 
 ## 4. Fields a parent overwrites or ignores (ARCH-09, ARCH-11)
 
