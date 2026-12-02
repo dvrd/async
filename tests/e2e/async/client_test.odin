@@ -534,6 +534,53 @@ client_trims_padded_request_values_on_each_protocol :: proc(t: ^testing.T) {
 	uc_site_stop(t, site)
 }
 
+// D2-21: Connection: close or keep-alive and Transfer-Encoding: chunked are
+// taken out of a request on every protocol rather than refused, as Go does:
+// HTTP/2 and HTTP/3 forbid them (RFC 9113 section 8.2.2, RFC 9114 section
+// 4.2), and the request runs over each.
+@(test)
+client_drops_connection_fields_on_each_protocol :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.H2}},
+		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+	}
+	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
+	fields := [][]async.HTTP_Header {
+		{{"X-Padded", "v w"}, {"Connection", "close"}},
+		{{"X-Padded", "v w"}, {"connection", "keep-alive"}, {"Transfer-Encoding", "chunked"}},
+	}
+	jobs: [len(configs) * 2]UC_Job
+	for i in 0 ..< len(jobs) {
+		jobs[i] = {client = i % len(configs), method = .GET, path = "/padded", headers = fields[i / len(configs)]}
+	}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	for &j in jobs {
+		want := expected[j.client]
+		testing.expectf(t, j.error == nil && j.status == 200, "%v: %v %v %d", want, j.error, j.failure, j.status)
+		testing.expectf(t, j.bound && j.protocol == want, "ran on %v (want %v)", j.protocol, want)
+		testing.expectf(t, string(j.received[:]) == "[v w]", "%v: the handler read %q", want, string(j.received[:]))
+	}
+	uc_free(&run)
+	uc_site_stop(t, site)
+}
+
 // No HTTP/3 listener at the port: a GET falls back to TCP (and takes HTTP/2
 // there); a POST with a body does not, and fails with HTTP/3's error.
 @(test)

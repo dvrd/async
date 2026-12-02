@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### The unified client takes Connection: close/keep-alive and Transfer-Encoding: chunked out of a request instead of failing
+
+A request carrying `Connection: close` (or `keep-alive`) or `Transfer-Encoding: chunked`, as code shared with an HTTP/1.1 client often sets, failed `client_exchange_begin` (or its first call) with `.Invalid_Config` (`.Reserved_Header`) on every protocol. `client_exchange_begin` now takes a `Connection` field whose members are all `close` or `keep-alive`, and `Transfer-Encoding: chunked`, out of the request on every protocol, as Go's transport does: HTTP/2 and HTTP/3 forbid them, and the HTTP/1.1 exchange writes its own framing. `close` keeps its meaning over HTTP/1.1 (the exchange sends `Connection: close` and its connection is not reused); over HTTP/2 and HTTP/3 it is dropped. Any other connection field is refused as before. The protocol-level exchanges (`h1_exchange_begin`, `h2_exchange_begin`, `h3_exchange_begin`) are unchanged. **Hosts check:** nothing.
+
 ### Range requests offer no coding, and a 206 is never decoded
 
 With `decode` set, the client advertised its codings on every request, Range requests included, and ran the decoder on a 206, which carries a slice of the coded representation that cannot be decoded alone (RFC 9110 section 15.3.7), so resumable downloads failed `Content_Decoding_Failed`. Now a request with a `Range` field offers `identity` alone over HTTP/1.1 and no `accept-encoding` over HTTP/2 and HTTP/3 (as Go's transport), and a 206 passes through as sent (`coding` `.Identity`) on every protocol, so a caller that sets its own Accept-Encoding on a range still gets exact bytes. **Hosts check:** nothing, unless a caller decoded 206 bodies by relying on the client.

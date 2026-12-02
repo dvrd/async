@@ -114,6 +114,8 @@ Client_Test_Runner :: struct {
 	// and Client_Config.http1.max_drain_bytes.
 	skip_body: bool,
 	max_drain: i64,
+	// The fields every request carries.
+	headers:   []HTTP_Header,
 }
 
 client_test_resume :: proc(data: rawptr) -> Resume_Result {
@@ -149,7 +151,7 @@ client_test_resume :: proc(data: rawptr) -> Resume_Result {
 			}
 		}
 		if !run.active {
-			run.request = {method = .GET, url = "http://127.0.0.1/"}
+			run.request = {method = .GET, url = "http://127.0.0.1/", headers = run.headers}
 			if run.bad_first && run.round == 0 {
 				run.request.headers = {{"Connection", "x"}}
 			}
@@ -378,6 +380,25 @@ client_with_http1_close_never_reuses_a_connection :: proc(t: ^testing.T) {
 	testing.expect(t, !run.idle, "no connection went back to the client idle")
 }
 
+// D2-21: a request carrying Connection: close or keep-alive, or
+// Transfer-Encoding: chunked, runs instead of failing .Reserved_Header (as it
+// does on HTTP/2 and HTTP/3, which drop them): close makes the HTTP/1.1
+// connection the request's last, keep-alive changes nothing.
+@(test)
+client_maps_connection_fields_instead_of_refusing :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	closing := client_test_two_requests(t, false, headers = {{"Connection", "close"}, {"Transfer-Encoding", "chunked"}})
+	defer free(closing)
+	testing.expect(t, closing.errors == {nil, nil}, "both requests ran")
+	testing.expect(t, closing.statuses == {200, 200}, "both requests answered")
+	testing.expect(t, closing.served == {1, 1}, "close made each connection the request's last")
+
+	keeping := client_test_two_requests(t, false, headers = {{"connection", "Keep-Alive, "}})
+	defer free(keeping)
+	testing.expect(t, keeping.errors == {nil, nil}, "both requests ran")
+	testing.expect(t, keeping.served == {1, 2}, "keep-alive left the connection pooled")
+}
+
 // A request whose field the HTTP/1 encoder refuses (a reserved Connection)
 // fails with .Invalid_Config, wherever the client finds it, and costs the
 // pool nothing: the next request is served on one connection. (That the
@@ -398,7 +419,7 @@ client_refused_request_leaves_the_pool_usable :: proc(t: ^testing.T) {
 
 // Runs two GETs one after the other against an HTTP/1.1 server; the caller
 // frees the result.
-client_test_two_requests :: proc(t: ^testing.T, close: bool, bad_first := false, skip_body := false, max_drain: i64 = 0) -> ^Client_Test_Runner {
+client_test_two_requests :: proc(t: ^testing.T, close: bool, bad_first := false, skip_body := false, max_drain: i64 = 0, headers: []HTTP_Header = nil) -> ^Client_Test_Runner {
 	r: Runtime
 	assert(init(&r, {workers = 2, task_capacity = 8, io_capacity = 16}) == nil)
 	assert(start(&r) == nil)
@@ -409,7 +430,7 @@ client_test_two_requests :: proc(t: ^testing.T, close: bool, bad_first := false,
 
 	run := new(Client_Test_Runner)
 	run.r, run.port, run.close, run.bad_first = &r, site.port, close, bad_first
-	run.skip_body, run.max_drain = skip_body, max_drain
+	run.skip_body, run.max_drain, run.headers = skip_body, max_drain, headers
 	run.task = {
 		data = run,
 		resume = client_test_resume,

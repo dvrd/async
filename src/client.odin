@@ -34,6 +34,7 @@ package async
 //   refused or left past its GOAWAY (not processed, RFC 9113 section 8.7).
 
 import "core:mem"
+import "core:strings"
 import "core:time"
 import http "http"
 import http_api "http"
@@ -244,6 +245,13 @@ Client_Exchange :: struct {
 	_client:         ^Client,
 	_state:          Client_Exchange_State,
 	_request:        ^HTTP_Request,
+	// The request without the connection-specific fields
+	// client_request_map took out (then _request points at _mapped), the
+	// field array it owns, and whether the caller asked to close.
+	_mapped:         HTTP_Request,
+	_mapped_headers: []HTTP_Header,
+	_mapped_from:    mem.Allocator,
+	_close:          bool,
 	_content_length: i64,
 	// The caller's deadline (zero for none or CLIENT_NO_DEADLINE), and the
 	// one the request keeps over TCP: the caller's, else head_timeout from
@@ -631,6 +639,11 @@ client_destroy :: proc(c: ^Client) {
 // then every call on x is .Pending. .Handle_Closed after client_shutdown;
 // .Invalid_Config for a request no protocol can send; .Unsupported_Operation for an
 // http URL on an HTTP/3-only client.
+//
+// A Connection field of close or keep-alive members and Transfer-Encoding:
+// chunked are taken out on every protocol rather than refused (HTTP/2 and
+// HTTP/3 forbid them): close then makes the HTTP/1.1 connection the
+// request's last; over HTTP/2 and HTTP/3 it is dropped, as Go does.
 client_exchange_begin :: proc(
 	c: ^Client,
 	x: ^Client_Exchange,
@@ -683,7 +696,11 @@ client_exchange_begin :: proc(
 		_tcp_deadline   = {} if unbounded else client_tcp_deadline(c, deadline),
 		_head_bound     = !unbounded && deadline == {},
 	}
+	if error := client_request_map(c, x, request); error != nil {
+		return client_begin_failed(x, error, {})
+	}
 	if _, error := append(&c._exchanges, x); error != nil {
+		client_request_unmap(x)
 		x^ = {}
 		return error
 	}
@@ -993,6 +1010,7 @@ client_exchange_destroy :: proc(x: ^Client_Exchange) {
 		client_unregister(c, x)
 		c._changed = true
 	}
+	client_request_unmap(x)
 	x^ = {}
 }
 
@@ -1287,6 +1305,89 @@ client_prior_knowledge :: proc(c: ^Client) -> bool {
 	return !c._secure && c._config.protocols & {.HTTP1, .H2} == {.H2}
 }
 
+// Takes the connection-specific fields a request may carry for HTTP/1.1 out
+// of it, so it runs on every protocol: a Connection field whose members are
+// all close or keep-alive, and Transfer-Encoding: chunked. HTTP/2 and
+// HTTP/3 forbid them (RFC 9113 section 8.2.2, RFC 9114 section 4.2) and the
+// HTTP/1.1 exchange writes its own (the body's framing is content_length's).
+// A close member is kept as the intent: the HTTP/1.1 exchange then sends
+// Connection: close and its connection is not reused. Other fields stay,
+// and a protocol refuses them as before. Go's transport does the same
+// (checkConnHeaders). Without such a field the request is used as given.
+@(private)
+client_request_map :: proc(c: ^Client, x: ^Client_Exchange, request: ^HTTP_Request) -> Error {
+	dropped := 0
+	for header in request.headers {
+		drop, close := client_connection_field(header)
+		if drop {
+			dropped += 1
+			x._close = x._close || close
+		}
+	}
+	if dropped == 0 {
+		return {}
+	}
+	headers, error := make([]HTTP_Header, len(request.headers) - dropped, c._config.allocator)
+	if error != nil {
+		return error
+	}
+	at := 0
+	for header in request.headers {
+		if drop, _ := client_connection_field(header); !drop {
+			headers[at] = header
+			at += 1
+		}
+	}
+	x._mapped = request^
+	x._mapped.headers = headers
+	x._mapped_headers, x._mapped_from = headers, c._config.allocator
+	x._request = &x._mapped
+
+	return {}
+}
+
+// Whether client_request_map drops header, and whether it asks to close.
+@(private)
+client_connection_field :: proc(header: HTTP_Header) -> (drop, close: bool) {
+	switch {
+	case http_api.ascii_equal_fold(header.name, "Transfer-Encoding"):
+		return http_api.ascii_equal_fold(http_api.trim_ows(header.value), "chunked"), false
+	case http_api.ascii_equal_fold(header.name, "Connection"):
+		rest := header.value
+		members := 0
+		for len(rest) > 0 {
+			member := rest
+			if comma := strings.index_byte(rest, ','); comma >= 0 {
+				member, rest = rest[:comma], rest[comma + 1:]
+			} else {
+				rest = ""
+			}
+			member = http_api.trim_ows(member)
+			switch {
+			case member == "":
+			case http_api.ascii_equal_fold(member, "close"):
+				close = true
+				members += 1
+			case http_api.ascii_equal_fold(member, "keep-alive"):
+				members += 1
+			case:
+				return false, false
+			}
+		}
+		return members > 0, close
+	}
+
+	return false, false
+}
+
+@(private)
+client_request_unmap :: proc(x: ^Client_Exchange) {
+	if x._mapped_headers != nil {
+		delete(x._mapped_headers, x._mapped_from)
+	}
+	x._mapped_headers, x._mapped = nil, {}
+}
+
 @(private)
 client_unregister :: proc(c: ^Client, x: ^Client_Exchange) {
 	for item, i in c._exchanges {
@@ -1313,6 +1414,9 @@ client_exchange_fail :: proc(x: ^Client_Exchange, error: Error) {
 // which client_exchange_failure returns.
 @(private)
 client_begin_failed :: proc(x: ^Client_Exchange, error: Error, failure: Client_Failure_Detail) -> Error {
+	if x._self == x {
+		client_request_unmap(x)
+	}
 	x^ = {
 		_error   = error,
 		_failure = failure,
@@ -1566,6 +1670,7 @@ client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: E
 			continue
 		}
 		config := c._config.http1
+		config.close = config.close || x._close
 		config.deadline = x._tcp_deadline
 		config.body_idle_timeout = c._config.body_idle_timeout
 		length := x._content_length
