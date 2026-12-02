@@ -36,7 +36,7 @@ handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr
 
 A handler that streams its body or reads the request first keeps its state in `request.user` and its `Exchange_Body` alive until `request_closed`: `response_exchange_init`, `exchange_respond`, `exchange_submit`, `exchange_finish` and `response_send`, then `exchange_destroy` once the request closed.
 
-`server_begin` runs on the server's task. Leave `Server_Config.tls` nil for cleartext HTTP/1.1; with `certificates` from `certificate_from_pem` (or a `get_certificate` callback that picks one per ClientHello) and `protocols = {.HTTP1, .H2, .H3}` the same handler serves all three versions at one port.
+`server_begin` runs on the server's task. Leave `Server_Config.tls` nil for cleartext HTTP/1.1; with `certificates` from `certificate_from_pem` (or a `get_certificate` callback that picks one per ClientHello) and `protocols = {.HTTP1, .H2, .H3}` the same handler serves all three versions. HTTP/1.1 and HTTP/2 share the TCP port. HTTP/3 listens on `quic_port`: set it to that same port, or leave it zero and the kernel picks a UDP port, which `server_quic_port` reports.
 
 ## A client
 
