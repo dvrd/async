@@ -204,6 +204,30 @@ inject_from_client :: proc(t: ^testing.T, p: ^Pair, content: []u8) -> quic.Conne
 	return quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet)
 }
 
+// Stream scheduling is round-robin (RFC 9000 section 2.3 leaves it to the
+// sender): with two streams that each fill several packets, the second
+// stream's data goes out before the first has sent all of its own, so a long
+// response in a low slot does not starve the streams after it.
+@(test)
+conn_streams_share_packets_round_robin :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	data: [6000]u8
+	for id in ([2]u64{0, 4}) {
+		n, e := quic.write(p.client, id, data[:], false)
+		testing.expect(t, n == len(data) && e == .None)
+	}
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	for _ in 0 ..< 3 {
+		n, e := quic.pump(p.client, i64(p.link.now), packet[:])
+		testing.expect(t, n > 0 && e == .None)
+		testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet[:n]), quic.Connection_Error.None)
+	}
+	testing.expect(t, quic.recv_pending(p.server, 0))
+	testing.expect(t, quic.recv_pending(p.server, 4))
+}
+
 @(test)
 conn_closed_streams_release_their_records_for_new_streams :: proc(t: ^testing.T) {
 	p := open_pair(t, many_stream_limits(), false)

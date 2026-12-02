@@ -186,6 +186,8 @@ Connection :: struct {
 	stream_mem:                                  [INLINE_BLOCKS * INLINE_STRIDE]u8,
 	stream_table:                                [INLINE_BLOCKS]u32,
 	bufs:                                        [CONNECTION_STREAMS]Buf,
+	// The slot send_owned_stream scans first: the one after the last served.
+	send_next:                                   int,
 	local_cid, peer_cid:                         [CID_CAP]u8,
 	local_cid_len:                               int,
 	peer_cid_len:                                int,

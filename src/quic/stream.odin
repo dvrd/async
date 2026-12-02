@@ -475,11 +475,16 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 	if !journal_room(c) {
 		return 0, .None, false
 	}
-	for &b in c.bufs {
+	// Round-robin: the scan starts at the slot after the last one served, so
+	// a stream with a long send queue in a low slot does not starve the
+	// streams after it (RFC 9000 section 2.3 leaves the order to the sender).
+	for k in 0 ..< len(c.bufs) {
+		i := (c.send_next + k) % len(c.bufs)
+		b := &c.bufs[i]
 		if !b.used {
 			continue
 		}
-		if b.blocked_dirty && (b.reset || stream_send_limit(c, &b) != b.blocked_at) {
+		if b.blocked_dirty && (b.reset || stream_send_limit(c, b) != b.blocked_at) {
 			// The limit rose, or the stream was reset: nothing to report.
 			b.blocked_dirty = false
 		}
@@ -513,6 +518,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			}
 			b.blocked_dirty = false
 			c.force_probe = false
+			c.send_next = i + 1
 			return amount, .None, true
 		}
 		if b.credit_dirty {
@@ -545,6 +551,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			}
 			b.credit_dirty = false
 			c.force_probe = false
+			c.send_next = i + 1
 			return amount, .None, true
 		}
 		off, n := 0, 0
@@ -558,12 +565,12 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			// A byte is never both acknowledged and marked for retry.
 			retry := b.n
 			if b.retry_pending {
-				retry = win_run(c, &b, .Send, .Retry, b.send_base, b.n, false)
+				retry = win_run(c, b, .Send, .Retry, b.send_base, b.n, false)
 				b.retry_pending = retry < b.n
 			}
 			if retry < b.n {
 				off = retry
-				n = win_run(c, &b, .Send, .Retry, b.send_base + u64(off), b.n - off, true)
+				n = win_run(c, b, .Send, .Retry, b.send_base + u64(off), b.n - off, true)
 			} else {
 				off = b.sent
 				n = b.n - b.sent
@@ -601,7 +608,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			// buffered past this packet.
 			req.more_data = off + n < b.n
 			payload: [CONNECTION_MAX_DATAGRAM]u8
-			win_read(c, &b, .Send, b.send_base + u64(off), payload[:n])
+			win_read(c, b, .Send, b.send_base + u64(off), payload[:n])
 			at, ok = encode_stream(frame[:], at, b.id, b.send_base + u64(off), payload[:n], fin)
 		}
 		if !ok {
@@ -616,7 +623,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			fail(c, "retention journal full", 0x1)
 			return 0, .Failed, true
 		}
-		win_set(c, &b, .Send, .Retry, b.send_base + u64(off), n, false)
+		win_set(c, b, .Send, .Retry, b.send_base + u64(off), n, false)
 		b.sent = max(b.sent, off + n)
 		if fin {
 			b.fin_sent = true
@@ -627,6 +634,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			b.reset_retry = false
 		}
 		c.force_probe = false
+		c.send_next = i + 1
 		return amount, .None, true
 	}
 	return 0, .None, false
