@@ -274,6 +274,47 @@ one_rtt_only_frames_are_refused_below_one_rtt :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+two_path_challenges_are_both_answered :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.migration.enabled = false
+	first := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	second := [8]u8{8, 7, 6, 5, 4, 3, 2, 1}
+	third := [8]u8{9, 9, 9, 9, 9, 9, 9, 9}
+	p := Parsed{path_n = 3}
+	p.paths[0] = Path_Frame{token = first}
+	p.paths[1] = Path_Frame{token = second}
+	p.paths[2] = Path_Frame{response = true, token = third}
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, c.path_response_n, 2)
+	testing.expect(t, c.path_response_pending)
+	testing.expect_value(t, c.path_response_queue[0], first)
+	testing.expect_value(t, c.path_response_queue[1], second)
+	for token in c.path_response_queue[:c.path_response_n] {
+		testing.expect(t, token != third)
+	}
+	got_first, ok_first := path_response_pop(&c.path_response_queue, &c.path_response_n)
+	got_second, ok_second := path_response_pop(&c.path_response_queue, &c.path_response_n)
+	testing.expect(t, ok_first && ok_second)
+	testing.expect_value(t, got_first, first)
+	testing.expect_value(t, got_second, second)
+	testing.expect_value(t, c.path_response_n, 0)
+	c.path_response_pending = c.path_response_n > 0
+	testing.expect(t, !c.path_response_pending)
+
+	full: [PATH_RESPONSE_SLOTS][8]u8
+	n := 0
+	for i in 0 ..< PATH_RESPONSE_SLOTS {
+		token := [8]u8{0 = u8(i)}
+		testing.expect(t, path_response_push(&full, &n, token))
+	}
+	extra := [8]u8{0 = 0xff}
+	testing.expect(t, !path_response_push(&full, &n, extra))
+	testing.expect_value(t, n, PATH_RESPONSE_SLOTS)
+}
+
 // A server that receives NEW_TOKEN closes with PROTOCOL_VIOLATION (RFC 9000
 // section 19.7); a client takes it.
 @(test)

@@ -689,7 +689,14 @@ send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 	at += 8
 	n, e := seal_and_emit(c, now, dst, req, frame[:at], 0)
 	if e == .None {
-		c.path_response_pending = false
+		_, popped := path_response_pop(&c.path_response_queue, &c.path_response_n)
+		assert(popped)
+		c.path_response_pending = c.path_response_n > 0
+		if c.path_response_pending {
+			c.path_response_token = c.path_response_queue[0]
+		} else {
+			c.path_response_token = {}
+		}
 		c.force_probe = false
 	}
 	return n, e

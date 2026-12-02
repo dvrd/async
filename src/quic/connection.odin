@@ -42,6 +42,7 @@ CONNECTION_PACKETS :: 64
 CONNECTION_CRYPTO_BYTES :: 2048
 CONNECTION_MAX_DATAGRAM :: K_MAX_DATAGRAM
 CID_CAP :: 20
+PATH_RESPONSE_SLOTS :: 16
 
 // AEAD limits (RFC 9001 section 6.6). A connection seals at most
 // AEAD_CONFIDENTIALITY_LIMIT packets under one AES-GCM 1-RTT key: it starts a
@@ -256,6 +257,8 @@ Connection :: struct {
 	tx:                                          [CONNECTION_PACKETS]Tx_Packet,
 	path_response_pending:                       bool,
 	path_response_token:                         [8]u8,
+	path_response_queue:                         [PATH_RESPONSE_SLOTS][8]u8,
+	path_response_n:                             int,
 	directional_limits:                          bool,
 	peer_bidi_local, peer_bidi_remote, peer_uni: u64,
 	peer_bidi_streams, peer_uni_streams:         u64,
@@ -277,6 +280,31 @@ Connection :: struct {
 	data_blocked, data_blocked_dirty:            bool,
 	streams_blocked_at:                          [2]u64,
 	streams_blocked, streams_blocked_dirty:      [2]bool,
+}
+
+@(private)
+path_response_push :: proc(queue: ^[PATH_RESPONSE_SLOTS][8]u8, n: ^int, token: [8]u8) -> bool {
+	if n^ < 0 || n^ >= PATH_RESPONSE_SLOTS {
+		return false
+	}
+	queue[n^] = token
+	n^ += 1
+	return true
+}
+
+@(private)
+path_response_pop :: proc(queue: ^[PATH_RESPONSE_SLOTS][8]u8, n: ^int) -> (token: [8]u8, ok: bool) {
+	if n^ <= 0 || n^ > PATH_RESPONSE_SLOTS {
+		n^ = 0
+		return
+	}
+	token = queue[0]
+	for i in 0 ..< n^ - 1 {
+		queue[i] = queue[i + 1]
+	}
+	queue[n^ - 1] = {}
+	n^ -= 1
+	return token, true
 }
 
 connection_init :: proc(c: ^Connection, cfg: Connection_Config) -> Connection_Error {
@@ -1912,9 +1940,17 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 			return e
 		}
 	}
-	if parsed.path_challenge {
-		c.path_response_pending = true
-		c.path_response_token = parsed.path_token
+	if !early(c) && !c.migration.enabled && parsed.path_n > 0 {
+		for i in 0 ..< parsed.path_n {
+			frame := parsed.paths[i]
+			if frame.response {
+				continue
+			}
+			if path_response_push(&c.path_response_queue, &c.path_response_n, frame.token) {
+				c.path_response_pending = true
+				c.path_response_token = c.path_response_queue[0]
+			}
+		}
 	}
 	if parsed.max_data {
 		c.model.max_data = max(c.model.max_data, parsed.max_data_v)

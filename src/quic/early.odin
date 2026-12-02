@@ -554,12 +554,14 @@ early_flush_control :: proc(c: ^Connection) -> Connection_Error {
 			if state.endpoint.address == nil || item.origin.address != nil && item.origin != state.endpoint {
 				return .Protocol
 			}
-			if c.path_response_pending {
+			token: [8]u8
+			copy(token[:], item.token[:8])
+			if !path_response_push(&c.path_response_queue, &c.path_response_n, token) {
 				at += 1
 				continue
 			}
 			c.path_response_pending = true
-			copy(c.path_response_token[:], item.token[:8])
+			c.path_response_token = c.path_response_queue[0]
 		} else if item.kind == .Challenge {
 			// Never create or promote a path from replayable traffic. The caller must
 			// already have admitted this exact endpoint through the initial handshake.
@@ -575,12 +577,13 @@ early_flush_control :: proc(c: ^Connection) -> Connection_Error {
 			if !path.validated {
 				return .Protocol
 			}
-			if path.response_pending {
+			token: [8]u8
+			copy(token[:], item.token[:8])
+			if !path_response_push(&path.responses, &path.response_n, token) {
 				at += 1
 				continue
 			}
 			path.response_pending = true
-			copy(path.response[:], item.token[:8])
 		} else {
 			if !c.migration.enabled {
 				at += 1

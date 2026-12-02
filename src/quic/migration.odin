@@ -32,7 +32,8 @@ Path :: struct {
 	small_challenge:                              bool,
 	received, sent:                               int,
 	response_pending:                             bool,
-	response:                                     [8]u8,
+	responses:                                    [PATH_RESPONSE_SLOTS][8]u8,
+	response_n:                                   int,
 	latest_nonprobing:                            u64,
 	has_peer_id, owns_peer_id:                    bool,
 	peer_sequence:                                u64,
@@ -702,8 +703,9 @@ migration_receive :: proc(
 	for frame in walk_paths(&paths_walk) {
 		f := frame
 		if !f.response {
-			path.response_pending = true
-			path.response = f.token
+			if path_response_push(&path.responses, &path.response_n, f.token) {
+				path.response_pending = true
+			}
 			continue
 		}
 		// RFC9000 8.2.3: the response may arrive on any path. Only the
@@ -889,7 +891,7 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 		token := path.challenge
 		if response {
 			frame[0] = 0x1b
-			token = path.response
+			token = path.responses[0]
 		}
 		copy(frame[1:9], token[:])
 		size := c.max_datagram
@@ -927,7 +929,9 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 		}
 		if e == .None && n > 0 {
 			if response {
-				path.response_pending = false
+				_, popped := path_response_pop(&path.responses, &path.response_n)
+				assert(popped)
+				path.response_pending = path.response_n > 0
 			} else {
 				path.small_challenge = n < 1200
 				path.attempts += 1

@@ -86,6 +86,29 @@ zero_cid_manager_supports_normal_application_and_nonzero_cid_retirement :: proc(
 	}
 }
 
+@(test)
+two_path_challenges_on_one_path_are_both_queued :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.migration.enabled = true
+	c.migration.paths[0].used = true
+	c.migration.paths[0].endpoint = net.Endpoint{net.IP4_Loopback, 9}
+	first := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	second := [8]u8{8, 7, 6, 5, 4, 3, 2, 1}
+	third := [8]u8{9, 9, 9, 9, 9, 9, 9, 9}
+	p := Parsed{path_n = 3}
+	p.paths[0] = Path_Frame{token = first}
+	p.paths[1] = Path_Frame{token = second}
+	p.paths[2] = Path_Frame{response = true, token = third}
+	testing.expect_value(t, migration_receive(c, 0, 1, .One_RTT, 0, p, nil), Connection_Error.None)
+	path := c.migration.paths[0]
+	testing.expect_value(t, path.response_n, 2)
+	testing.expect(t, path.response_pending)
+	testing.expect_value(t, path.responses[0], first)
+	testing.expect_value(t, path.responses[1], second)
+}
+
 @(private)
 cid_fixture :: proc(c: ^Connection) {
 	c.initialized = true
@@ -535,5 +558,7 @@ migrate_refuses_when_the_peer_disables_migration :: proc(t: ^testing.T) {
 		token = {0 = 3},
 	}
 	testing.expect_value(t, migration_receive(c, 10, 2, .One_RTT, 1, q, c.local_cid[:8]), Connection_Error.None)
-	testing.expect(t, m.paths[1].response_pending && m.paths[1].response == [8]u8{0 = 3})
+	testing.expect(t, m.paths[1].response_pending)
+	testing.expect_value(t, m.paths[1].response_n, 1)
+	testing.expect_value(t, m.paths[1].responses[0], [8]u8{0 = 3})
 }

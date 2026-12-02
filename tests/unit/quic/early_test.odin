@@ -210,7 +210,7 @@ early_owned_cid_retirement_and_challenge_defer_until_confirmation :: proc(t: ^te
 	)
 	testing.expect_value(t, c.early_state.control_n, 4)
 	testing.expect_value(t, migration_enable(c, peer, 4), .None)
-	testing.expect_value(t, c.early_state.control_n, 1)
+	testing.expect_value(t, c.early_state.control_n, 0)
 	found := false
 	retired := true
 	for entry in c.migration.peer {
@@ -229,15 +229,21 @@ early_owned_cid_retirement_and_challenge_defer_until_confirmation :: proc(t: ^te
 	testing.expect(t, found && retired)
 	path := c.migration.paths[0]
 	testing.expect(t, path.response_pending && path.validated && path.endpoint == peer)
-	testing.expect_value(t, path.response, [8]u8{21, 22, 23, 24, 25, 26, 27, 28})
+	testing.expect_value(t, path.response_n, 2)
+	testing.expect_value(t, path.responses[0], [8]u8{21, 22, 23, 24, 25, 26, 27, 28})
+	testing.expect_value(t, path.responses[1], [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
 	testing.expect_value(t, c.migration.active, 0)
-	// A second challenge remains owned until the first response has been sent.
 	early_protocol_expect_response(t, c, peer, [8]u8{21, 22, 23, 24, 25, 26, 27, 28}, 3)
+	testing.expect(t, c.migration.paths[0].response_pending)
+	testing.expect_value(t, c.migration.paths[0].response_n, 1)
+	testing.expect_value(t, c.migration.paths[0].responses[0], [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
 	early_tick(c, 4)
 	testing.expect_value(t, c.early_state.control_n, 0)
-	testing.expect_value(t, c.migration.paths[0].response, [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
+	testing.expect_value(t, c.migration.paths[0].response_n, 1)
+	testing.expect_value(t, c.migration.paths[0].responses[0], [8]u8{31, 32, 33, 34, 35, 36, 37, 38})
 	testing.expect_value(t, c.migration.paths[0].endpoint, peer)
 	early_protocol_expect_response(t, c, peer, [8]u8{31, 32, 33, 34, 35, 36, 37, 38}, 5)
+	testing.expect_value(t, c.migration.paths[0].response_n, 0)
 }
 
 @(test)
@@ -361,8 +367,8 @@ early_protocol_expect_response :: proc(t: ^testing.T, c: ^Connection, peer: net.
 	testing.expect_value(t, parsed.path_n, 1)
 	testing.expect(t, parsed.paths[0].response)
 	testing.expect_value(t, parsed.paths[0].token, want)
-	testing.expect(t, !c.migration.paths[0].response_pending)
-	testing.expect(t, c.migration.enabled || !c.path_response_pending)
+	testing.expect_value(t, c.migration.paths[0].response_pending, c.migration.paths[0].response_n > 0)
+	testing.expect_value(t, c.path_response_pending, c.path_response_n > 0)
 }
 
 @(test)
