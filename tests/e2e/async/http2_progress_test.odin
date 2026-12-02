@@ -82,15 +82,21 @@ h2_server_body_min_rate :: proc(t: ^testing.T) {
 	_ = http2.connection_reset(&cl.c, held.handle, .Cancel)
 
 	// 2 KiB every 50 ms (40 KiB/s) for 3 s, above the 16 KiB/s rate: it
-	// passes, and the echo comes back whole.
+	// passes, and the echo comes back whole. The pieces keep to the clock: a
+	// pass of this loop that runs late (a loaded host stretched one to
+	// 200 ms, 10 KiB/s, which the rule rightly resets) sends the pieces it
+	// owes, so the upload keeps its rate however this thread is scheduled.
 	steady := h2e_client_open(&cl, "POST", "/echo", false)
 	assert(steady != nil)
 	piece := strings.repeat("c", 2048, context.temp_allocator)
 	sent := 0
 	began = time.tick_now()
 	for time.tick_since(began) < 3 * H2P_GRACE && !steady.reset {
-		testing.expect(t, h2e_client_send(&cl, steady, piece, false))
-		sent += len(piece)
+		owed := (int(time.tick_since(began) / (50 * time.Millisecond)) + 1) * len(piece)
+		for sent < owed && !steady.reset {
+			testing.expect(t, h2e_client_send(&cl, steady, piece, false))
+			sent += len(piece)
+		}
 		h2p_pump_for(&cl, 50 * time.Millisecond)
 	}
 	testing.expect(t, h2e_client_send(&cl, steady, "", true))
