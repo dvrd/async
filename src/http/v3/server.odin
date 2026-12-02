@@ -1088,6 +1088,15 @@ live_ingest :: proc(state: ^Live, datagram: []u8) {
 				return
 			}
 
+			// The peer's CONNECTION_CLOSE ends the connection with the peer's
+			// code (RFC 9000 section 10.2.2): nothing more is sent on it, and
+			// a write that failed because the transport drains would otherwise
+			// be the reason on record.
+			if code, application, closed := quic.peer_close(&state.transport); closed {
+				live_peer_closed(state, code, application)
+				return
+			}
+
 			live_receive_application(state)
 		case .Zero_RTT:
 			if !live_early_ingest(state, packet) {
@@ -2154,6 +2163,18 @@ live_skip_ack :: proc(src: []u8, ecn: bool) -> int {
 	}
 
 	return at
+}
+
+// A peer's CONNECTION_CLOSE authenticated by the transport. Transport
+// NO_ERROR and H3_NO_ERROR are the peer finishing, not a fault.
+live_peer_closed :: proc(state: ^Live, code: u64, application: bool) {
+	if state.dead {
+		return
+	}
+
+	state.reason = fmt.bprintf(state.reason_buf[:], "peer close %d", code)
+	state.graceful = (!application && code == 0) || (application && code == u64(Error_Code.H3_No_Error))
+	state.dead = true
 }
 
 live_close_reason :: proc(state: ^Live, src: []u8, app: bool) {
