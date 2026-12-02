@@ -159,6 +159,63 @@ dns_wire_every_address_record_is_a_result :: proc(t: ^testing.T) {
 // Records of other types owned by the name (TXT, HINFO, a private-use type
 // 65280) are skipped: with the A record after them the answer gives that
 // address; alone they are No_Data.
+// A record whose owner is not a host name (a label with a space, a dot or a
+// binary byte, RFC 2181 section 11) is checked for structure only, in any
+// section: it is skipped and the answer stands. '_' names are followed. A
+// CNAME target joins the chain, so it must be a host name.
+@(test)
+dns_wire_records_off_the_chain_get_the_structural_check_only :: proc(t: ^testing.T) {
+	odd :: proc(p: []u8, at: int) -> int {
+		label := "a b\x01."
+		p[at] = u8(len(label))
+		copy(p[at + 1:], transmute([]u8)label)
+		p[at + 1 + len(label)] = 0
+		h := at + 2 + len(label)
+		dns_put16(p, h, 1)
+		dns_put16(p, h + 2, 1)
+		for i in h + 4 ..< h + 8 {
+			p[i] = 0
+		}
+		dns_put16(p, h + 8, 4)
+		p[h + 10], p[h + 11], p[h + 12], p[h + 13] = 10, 0, 0, 1
+		return h + 14
+	}
+	for section in 0 ..< 3 {
+		s: DNS_Test_State
+		dns_test_init(&s)
+		n := dns_test_response(&s, 2 if section == 0 else 1)
+		n = dns_test_address(s.rx[:], n)
+		if section > 0 {
+			dns_put16(s.rx[:], 8 if section == 1 else 10, 1)
+		}
+		n = odd(s.rx[:], n)
+		testing.expectf(t, dns_decode(&s.q, s.rx[:n], 0) == .Success, "section %d", section)
+		testing.expect_value(t, s.q._count, 1)
+		testing.expect_value(t, s.results[0], net.Endpoint{net.IP4_Address{127, 0, 0, 42}, 443})
+	}
+
+	s: DNS_Test_State
+	dns_test_init(&s)
+	n := dns_test_response(&s, 2)
+	at, target := dns_test_alias(s.rx[:], n, "_svc")
+	n = dns_test_address(s.rx[:], at, target)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
+	testing.expect_value(t, s.q._count, 1)
+
+	dns_test_init(&s)
+	n = dns_test_response(&s, 1)
+	n, _ = dns_test_alias(s.rx[:], n, "a b")
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Malformed)
+
+	// The question echo must be the name asked, a host name.
+	dns_test_init(&s)
+	assert(dns_host("_srv._tcp.test", &s.aliases[0]))
+	dns_encode(&s.q, 0)
+	n = dns_test_response(&s, 1)
+	n = dns_test_address(s.rx[:], n)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
+}
+
 @(test)
 dns_wire_unknown_record_types_are_skipped :: proc(t: ^testing.T) {
 	other :: proc(p: []u8, at: int, kind: int) -> int {
@@ -238,28 +295,28 @@ dns_wire_compression_and_name_boundary_parity :: proc(t: ^testing.T) {
 	out: DNS_Name
 	p[0] = 0xc0
 	p[1] = 0
-	_, ok := dns_read_name(p[:2], 0, &out)
+	_, ok, _ := dns_read_name(p[:2], 0, &out)
 	testing.expect(t, !ok)
 	p[0] = 0xff
 	p[1] = 0xff
-	_, ok = dns_read_name(p[:2], 0, &out)
+	_, ok, _ = dns_read_name(p[:2], 0, &out)
 	testing.expect(t, !ok)
 	p[0] = 1
 	p[1] = 'a'
 	p[2] = 0
 	p[3] = 0xc0
 	p[4] = 0
-	used, valid := dns_read_name(p[:5], 3, &out)
-	testing.expect(t, valid && used == 2 && out.count == 1)
+	used, valid, host := dns_read_name(p[:5], 3, &out)
+	testing.expect(t, valid && host && used == 2 && out.count == 1)
 	at := 0
 	for size in ([4]int{63, 63, 63, 61}) {p[at] = u8(size); at += 1; for i in 0 ..< size {p[at + i] = 'a'}; at += size}
 	p[at] = 0
-	_, ok = dns_read_name(p[:at + 1], 0, &out)
+	_, ok, _ = dns_read_name(p[:at + 1], 0, &out)
 	testing.expect(t, ok && out.count == 253)
 	p[at - 61 - 1] = 62
 	p[at] = 'a'
 	p[at + 1] = 0
-	_, ok = dns_read_name(p[:at + 2], 0, &out)
+	_, ok, _ = dns_read_name(p[:at + 2], 0, &out)
 	testing.expect(t, !ok)
 }
 
@@ -296,8 +353,25 @@ dns_wire_out_of_order_chain_and_label_boundaries :: proc(t: ^testing.T) {
 	p[270] = 0xc1
 	p[271] = 0
 	name: DNS_Name
-	used, ok := dns_read_name(p[:272], 270, &name)
-	testing.expect(t, ok && used == 2 && name.count == 1)
+	used, ok, host := dns_read_name(p[:272], 270, &name)
+	testing.expect(t, ok && host && used == 2 && name.count == 1)
+}
+
+// RFC 2181 section 11: a label may hold any byte. Such a name reads as
+// structurally valid but not a host name, and '_' is a host name's byte.
+@(test)
+dns_wire_names_with_any_label_bytes_are_structurally_valid :: proc(t: ^testing.T) {
+	name: DNS_Name
+	for label in ([]string{"a.b", "a b", "\x00", "\xff", "a/b"}) {
+		p: [16]u8
+		p[0] = u8(len(label))
+		copy(p[1:], transmute([]u8)label)
+		used, ok, host := dns_read_name(p[:len(label) + 2], 0, &name)
+		testing.expectf(t, ok && !host && used == len(label) + 2, "label %q: ok %v host %v", label, ok, host)
+	}
+	p := [?]u8{4, '_', 's', 'r', 'v', 1, 'x', 0}
+	used, ok, host := dns_read_name(p[:], 0, &name)
+	testing.expect(t, ok && host && used == len(p) && string(name.bytes[:name.count]) == "_srv.x")
 }
 
 dns_test_typed_address :: proc(p: []u8, at, kind, size, owner: int) -> int {
@@ -439,8 +513,8 @@ dns_only_plain_address_literals_skip_resolution :: proc(t: ^testing.T) {
 
 // RFC 1035 section 2.3.4: a name is at most 255 octets on the wire, so 253
 // characters without the root's dot (254 with it), and a label at most 63.
-// An empty name or label, a NUL and bytes outside letters, digits and hyphen
-// are refused.
+// An empty name or label, a NUL and bytes outside letters, digits, hyphen and
+// underscore are refused.
 @(test)
 dns_host_bounds_names_and_labels :: proc(t: ^testing.T) {
 	label :: proc(buffer: []u8, at, size: int, c: u8) -> int {
@@ -477,7 +551,7 @@ dns_host_bounds_names_and_labels :: proc(t: ^testing.T) {
 	for host in ([]string{"", ".", "a..b", ".a", "a.b..", "a b", "a\x00b", "a!b", "a/b", "a@b.c", "a\u00e9.c"}) {
 		testing.expectf(t, !dns_host(host, &name), "%q is not a host name", host)
 	}
-	for host in ([]string{"a", "a.", "a-b.example", "0.example", "x1.Y2.z3"}) {
+	for host in ([]string{"a", "a.", "a-b.example", "0.example", "x1.Y2.z3", "_srv._tcp.example", "a_b.c", "_"}) {
 		testing.expectf(t, dns_host(host, &name), "%q is a host name", host)
 	}
 }

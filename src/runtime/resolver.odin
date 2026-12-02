@@ -1109,8 +1109,12 @@ dns_put16 :: proc(p: []u8, i, v: int) {
 dns_lower :: proc(c: u8) -> u8 {
 	return c + 32 if c >= 'A' && c <= 'Z' else c
 }
+// The bytes of a host name's labels: letters, digits, hyphen (RFC 1123) and
+// underscore, which service and attribute names carry (_srv.example.com,
+// RFC 8552), as Go's isDomainName allows. RFC 2181 section 11 lets a label hold
+// any byte; only a name the query asks for or follows must be a host name.
 dns_label_byte :: proc(c: u8) -> bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
 }
 dns_equal :: proc(a, b: ^DNS_Name) -> bool {
 	if a.count != b.count {
@@ -1161,17 +1165,21 @@ dns_host :: proc(host: string, out: ^DNS_Name) -> bool {
 }
 
 // A bounded, allocation-free decoder. Backward pointers plus a step cap reject
-// indirect compression cycles and keep attacker-controlled work finite.
-dns_read_name :: proc(p: []u8, start: int, out: ^DNS_Name) -> (int, bool) {
+// indirect compression cycles and keep attacker-controlled work finite. ok
+// checks the wire structure only; host also says every label byte is one
+// dns_label_byte accepts, so the dotted text in out is the name's labels. A
+// name that is not a host name is never on the query's alias chain.
+dns_read_name :: proc(p: []u8, start: int, out: ^DNS_Name) -> (used: int, ok: bool, host: bool) {
 	if start < 0 || start >= len(p) {
-		return 0, false
+		return 0, false, false
 	}
-	cur, used, n, expanded := start, 0, 0, 0
+	host = true
+	cur, n, expanded := start, 0, 0
 	jumped := false
 
 	for _ in 0 ..< 256 {
 		if cur >= len(p) {
-			return 0, false
+			return 0, false, false
 		}
 		v := int(p[cur])
 
@@ -1181,17 +1189,20 @@ dns_read_name :: proc(p: []u8, start: int, out: ^DNS_Name) -> (int, bool) {
 			}
 
 			out.count = n
-			return used, expanded + 1 <= 255
+			if expanded + 1 > 255 {
+				return 0, false, false
+			}
+			return used, true, host
 		}
 
 		if v & 0xc0 == 0xc0 {
 			if cur + 1 >= len(p) {
-				return 0, false
+				return 0, false, false
 			}
 			target := (v & 63) << 8 | int(p[cur + 1])
 
 			if target >= cur {
-				return 0, false
+				return 0, false, false
 			}
 
 			if !jumped {
@@ -1203,11 +1214,11 @@ dns_read_name :: proc(p: []u8, start: int, out: ^DNS_Name) -> (int, bool) {
 		}
 
 		if v > 63 || v > len(p) - cur - 1 {
-			return 0, false
+			return 0, false, false
 		}
 		expanded += v + 1
 		if expanded >= 255 {
-			return 0, false
+			return 0, false, false
 		}
 
 		if n > 0 {
@@ -1216,13 +1227,11 @@ dns_read_name :: proc(p: []u8, start: int, out: ^DNS_Name) -> (int, bool) {
 		}
 
 		if n + v > 253 {
-			return 0, false
+			return 0, false, false
 		}
 
 		for c in p[cur + 1:cur + 1 + v] {
-			if !dns_label_byte(c) {
-				return 0, false
-			}
+			host &&= dns_label_byte(c)
 		}
 
 		copy(out.bytes[n:n + v], p[cur + 1:cur + 1 + v])
@@ -1233,7 +1242,7 @@ dns_read_name :: proc(p: []u8, start: int, out: ^DNS_Name) -> (int, bool) {
 		cur += v + 1
 	}
 
-	return 0, false
+	return 0, false, false
 }
 
 // Writes family i's question with its query ID into tx.
@@ -1275,10 +1284,13 @@ dns_encode :: proc(q: ^DNS_Query, i: int) {
 DNS_RR :: struct {
 	owner:                  DNS_Name,
 	kind, class, data, end: int,
+	// The owner is a host name (dns_read_name), so it can be on the chain.
+	owner_host:             bool,
 }
 dns_rr :: proc(p: []u8, at: int) -> (DNS_RR, bool) {
 	r: DNS_RR
-	n, ok := dns_read_name(p, at, &r.owner)
+	n, ok, host := dns_read_name(p, at, &r.owner)
+	r.owner_host = host
 	if !ok || n > len(p) - at || len(p) - at - n < 10 {
 		return {}, false
 	}
@@ -1300,8 +1312,9 @@ dns_rr :: proc(p: []u8, at: int) -> (DNS_RR, bool) {
 // Decodes an answer to family i's question. Ignore means the datagram does not
 // belong to this question. A matching but malformed response is Malformed:
 // none of it is used, and the family asks the next server.
-// Authority/additional records are validated structurally but never supply
-// addresses. The families share one alias chain, as a CNAME applies to every
+// Authority/additional records, and answers off the alias chain, get the
+// structural check only (any label bytes, RFC 2181 section 11) and never supply
+// addresses: one odd record does not fail the lookup. The families share one alias chain, as a CNAME applies to every
 // type: a link the other family already recorded must be the same name, and a
 // different one is Malformed for this family.
 dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
@@ -1327,8 +1340,8 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 		return .Retry if failed else .Malformed
 	}
 	question: DNS_Name
-	n, ok := dns_read_name(p, 12, &question)
-	if !ok || len(p) - 12 - n < 4 {
+	n, ok, host := dns_read_name(p, 12, &question)
+	if !ok || !host || len(p) - 12 - n < 4 {
 		return .Retry if failed else .Malformed
 	}
 	if !dns_equal(&question, &q._work.aliases[l._aliases - 1]) || dns_u16(p, 12 + n) != l._type || dns_u16(p, 14 + n) != 1 {
@@ -1386,14 +1399,15 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 		for _ in 0 ..< answers {
 			rr, _ := dns_rr(p, cur)
 			cur = rr.end
-			if rr.class != 1 || !dns_equal(&rr.owner, current) {
+			if rr.class != 1 || !rr.owner_host || !dns_equal(&rr.owner, current) {
 				continue
 			}
 
 			if rr.kind == 5 {
 				target: DNS_Name
-				size, valid := dns_read_name(p, rr.data, &target)
-				if !valid || rr.data + size != rr.end || target.count == 0 {
+				// The target joins the chain: it must be a host name.
+				size, valid, target_host := dns_read_name(p, rr.data, &target)
+				if !valid || !target_host || rr.data + size != rr.end || target.count == 0 {
 					return .Malformed
 				}
 				if have_alias && !dns_equal(&alias, &target) {
@@ -1452,7 +1466,7 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 		for _ in 0 ..< answers {
 			rr, _ := dns_rr(p, cur)
 			cur = rr.end
-			if rr.class != 1 || rr.kind != l._type || !dns_equal(&rr.owner, current) {
+			if rr.class != 1 || rr.kind != l._type || !rr.owner_host || !dns_equal(&rr.owner, current) {
 				continue
 			}
 			if q._count >= len(q._work.results) {
