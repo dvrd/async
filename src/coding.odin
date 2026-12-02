@@ -314,8 +314,14 @@ Body_Decoder_Config :: struct {
 	// .Identity copies the body through the same limits.
 	coding:            Coding,
 	// Bounds on the encoded and the decoded body. Passing either fails the
-	// step with .Encoded_Limit or .Decoded_Limit. Negative is refused. Zero is
-	// BODY_DECODER_DEFAULT_LIMIT.
+	// step with .Encoded_Limit or .Decoded_Limit. max_decoded_bytes is the
+	// guard against a decompression bomb: a small body that inflates past it
+	// fails as soon as the output crosses it, so it bounds the memory and the
+	// work one body costs exactly, whatever the compression ratio. No ratio
+	// limit is applied: a body that stays under max_decoded_bytes is decoded
+	// however far it inflates, so a host that decodes request bodies sets
+	// max_decoded_bytes to the most it will spend on one (docs/configs.md).
+	// Negative is refused. Zero is BODY_DECODER_DEFAULT_LIMIT.
 	max_encoded_bytes: i64,
 	max_decoded_bytes: i64,
 	// The most brotli history a stream may declare, from

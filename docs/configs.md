@@ -65,6 +65,16 @@ and H3 clients pass their limits to it without a conversion. Other byte sizes
 (`max_head_bytes`, `ingress_bytes`, `staging_bytes`, websocket sizes) stay `int`:
 they size buffers, not wire lengths.
 
+`max_decoded_bytes` (and `Body_Decoder_Config.max_decoded_bytes` for a host
+that decodes bodies itself, such as a server decoding request bodies) is the
+guard against a decompression bomb. Decoding stops with `.Decoded_Limit` as
+soon as the output crosses it, so it bounds the memory and the work of one
+body exactly; a limit on the compression ratio would not, and none is applied
+(Go has none either; Cowboy and Envoy offer one). A body under the limit is
+decoded however far it inflates, so set the limit to the most one body may
+cost, not to the largest body expected on the wire. An opt-in ratio limit is
+recorded, not built, in docs/roadmap.md.
+
 **R3. Doc wording.** Every field's comment ends its default with
 "Zero is X." (not "Zero uses", "zero selects", "zero:" or an inline default
 without the word zero). X is a named constant, another field ("Zero is
