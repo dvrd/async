@@ -299,6 +299,83 @@ resumption_flight_keeps_certificate_checks :: proc(t: ^testing.T) {
 	testing.expect_value(t, kerr, Error(Handshake_Error.Early_Data_Disabled))
 }
 
+// A NewSessionTicket the connection refuses (lifetime 0 means discard, RFC
+// 8446 section 4.6.1) leaves the borrowed Config.session exactly as it was:
+// an earlier connection's unverified session is not relabelled with this
+// connection's verification, ALPN or roots, and is not put in the cache.
+@(test)
+resumption_refused_ticket_leaves_the_borrowed_session_alone :: proc(t: ^testing.T) {
+	master: [32]u8
+	for i in 0 ..< 32 {
+		master[i] = 0x55
+	}
+	// The session an unverified connection stored.
+	session: Session
+	defer session_clear(&session)
+	stored := [?]u8{
+		0, 0, 0, 100,
+		0, 0, 0, 9,
+		1, 7,
+		0, 4, 1, 2, 3, 4,
+		0, 0,
+	}
+	stored_message: [4 + len(stored)]u8
+	stored_message[0] = NEW_SESSION_TICKET_TYPE
+	stored_message[3] = u8(len(stored))
+	copy(stored_message[4:], stored[:])
+	testing.expect(t, session_remember(&session, master, stored_message[:], "example.com", time.now()))
+	session.verified = false
+	session.alpn_len = copy(session.alpn[:], "h2")
+	for i in 0 ..< 32 {
+		session.roots_identity[i] = 0xaa
+	}
+	before := session
+
+	// A verifying connection, with another ALPN, whose ticket has lifetime 0.
+	cache: Session_Cache
+	defer session_cache_clear(&cache)
+	conn := new(Conn)
+	defer free(conn)
+	conn.config.server_name = "example.com"
+	conn.config.session = &session
+	conn.config.client_session_cache = &cache
+	conn.config.remember_tickets = true
+	conn.peer_not_after = resumption_test_not_after()
+	conn.alpn_selected_size = copy(conn.alpn_selected[:], "http/1.1")
+	conn.application.have_resumption = true
+	copy(conn.application.resumption_secret[:], master[:])
+	conn.application.resumption_secret_size = len(master)
+	refused := [?]u8{
+		0, 0, 0, 0,
+		0, 0, 0, 9,
+		1, 8,
+		0, 4, 5, 6, 7, 8,
+		0, 0,
+	}
+	message: [4 + len(refused)]u8
+	message[0] = NEW_SESSION_TICKET_TYPE
+	message[3] = u8(len(refused))
+	copy(message[4:], refused[:])
+	testing.expect_value(t, application_post_message(conn, message[:], true), nil)
+	testing.expect(t, session.usable)
+	testing.expect(t, !session.verified)
+	testing.expect_value(t, string(session.alpn[:session.alpn_len]), "h2")
+	testing.expect(t, session.roots_identity == before.roots_identity)
+	testing.expect(t, session.peer_not_after == before.peer_not_after)
+	testing.expect(t, bytes.equal(session.ticket[:session.ticket_len], before.ticket[:before.ticket_len]))
+	testing.expect(t, session.psk == before.psk)
+	testing.expect(t, session_cache_lookup(&cache, "example.com", time.now()) == nil)
+
+	// An accepted ticket replaces the session and labels it with this connection.
+	message[4 + 3] = 100
+	testing.expect_value(t, application_post_message(conn, message[:], true), nil)
+	testing.expect(t, session.usable && session.verified)
+	testing.expect_value(t, string(session.alpn[:session.alpn_len]), "http/1.1")
+	testing.expect(t, bytes.equal(session.ticket[:session.ticket_len], []u8{5, 6, 7, 8}))
+	testing.expect(t, session_cache_lookup(&cache, "example.com", time.now()) != nil)
+	crypto.zero_explicit(&before, size_of(before))
+}
+
 @(test)
 resumption_ticket_remember_refuses_early_data :: proc(t: ^testing.T) {
 	conn := new(Conn)

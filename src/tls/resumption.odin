@@ -789,10 +789,14 @@ resumption_remember_ticket :: proc(conn: ^Conn, message: []u8) {
 
 	now := time.now()
 	if conn.config.session != nil {
-		_ = session_remember(conn.config.session, resumption_secret, message, conn.config.server_name, now)
-		resumption_scope_bind(conn, conn.config.session)
-		if conn.config.session.usable && conn.config.client_session_cache != nil {
-			_ = session_cache_put(conn.config.client_session_cache, conn.config.session)
+		// A refused ticket (lifetime 0, RFC 8446 section 4.6.1; a bad name;
+		// a malformed body) leaves the caller's session as it was: its trust
+		// and ALPN labels belong to the connection that stored it.
+		if session_remember(conn.config.session, resumption_secret, message, conn.config.server_name, now) {
+			resumption_scope_bind(conn, conn.config.session)
+			if conn.config.session.usable && conn.config.client_session_cache != nil {
+				_ = session_cache_put(conn.config.client_session_cache, conn.config.session)
+			}
 		}
 		return
 	}
