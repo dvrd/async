@@ -3180,7 +3180,9 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					// process or key) leaves the address unvalidated (RFC 9000
 					// section 8.1.3): the Initial is taken as one without a token,
 					// admitted where that would be and challenged afresh where not.
-					if !allowed && tokens != nil && len(candidate.token) > 0 {
+					// One it issued that has expired was refused with
+					// INVALID_TOKEN (retry_admit) and is not.
+					if !allowed && tokens != nil && len(candidate.token) > 0 && !admission.refused {
 						unpressed := false
 
 						if !at_limit && s.config.retry != nil {

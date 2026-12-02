@@ -363,6 +363,80 @@ h3_retry_invalid_tokens_never_allocate_peer_state :: proc(t: ^testing.T) {
 	}
 }
 
+// RFC 9000 section 8.1.2: a Retry token the listener issued that has since
+// expired is answered with an Initial CONNECTION_CLOSE(INVALID_TOKEN), not a
+// second Retry the client must ignore, and still allocates nothing.
+@(test)
+h3_retry_expired_token_is_closed_with_invalid_token :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	tokens: quic.Retry_Tokens
+	secret: [32]u8
+	crypto.rand_bytes(secret[:])
+	issued_at := time.to_unix_seconds(time.now()) - 100
+	assert(quic.retry_tokens_init(&tokens, secret[:], 17, 30, issued_at) == .None)
+	defer quic.retry_tokens_destroy(&tokens)
+	server := new(Listener)
+	defer free(server)
+	server.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		retry                = &tokens,
+	}
+
+	port, ok := listener_listen(server)
+
+	if !testing.expect(t, ok) {
+		return
+	}; defer listener_close(server)
+	client, e := net.make_unbound_udp_socket(.IP4)
+
+	if !testing.expect(t, e == nil) {
+		return
+	}; defer net.close(client)
+	assert(net.bind(client, {net.IP4_Loopback, 0}) == .None)
+	assert(net.set_blocking(client, false) == nil)
+	from, _ := net.bound_endpoint(client)
+	original: [8]u8
+	original[0] = 1
+	retry_source: [LIVE_SCID_LEN]u8
+	retry_source[0] = 3
+	source := [8]u8{2, 0, 0, 0, 0, 0, 0, 0}
+	token: [quic.RETRY_TOKEN_CAP]u8
+	tn, te := quic.retry_token_issue(&tokens, token[:], from, original[:], retry_source[:], issued_at)
+	assert(te == .None)
+	packet: [1200]u8
+	n := retry_test_initial(packet[:], retry_source[:], source[:], token[:tn], 1200)
+	assert(n == 1200)
+	_, _ = net.send_udp(client, packet[:n], {net.IP4_Loopback, port})
+	received: [1200]u8
+	rn, re := retry_test_poll(server, client, received[:])
+
+	if !testing.expect(t, re == nil && rn > 0) {
+		return
+	}
+
+	view, _, de := quic.packet_decode_v1(received[:rn])
+	testing.expect(t, de == .None && view.kind == .Initial)
+	testing.expect_value(t, string(view.invariant.destination_id), string(source[:]))
+	pair, ke := quic.initial_keys_derive_v1(retry_source[:])
+	defer quic.initial_key_pair_clear(&pair)
+	assert(ke == .None)
+	testing.expect_value(t, quic.initial_header_protection_remove(received[:rn], &pair.server), quic.Protection_Error.None)
+	header_end := view.packet_number_offset + int(received[0] & 3) + 1
+	plain: [64]u8
+	pn, oe := quic.initial_payload_open(plain[:], received[:header_end], received[header_end:rn], &pair.server, 0)
+	testing.expect_value(t, oe, quic.Protection_Error.None)
+	parsed, pok := quic.parse_frames(plain[:pn])
+	testing.expect(t, pok && parsed.close)
+	testing.expect_value(t, parsed.close_error, u64(0x0b))
+
+	for p in server.peers {
+		testing.expect(t, p == nil)
+	}
+}
+
 @(test)
 h3_retry_client_preserves_packet_numbers_and_hello :: proc(t: ^testing.T) {
 	c := new(Client)

@@ -89,7 +89,14 @@ Retry_Token_Error :: enum {
 	Authentication,
 	Expired,
 	Clock,
+	// retry_token_refuse: the store's budget of refusals is spent for now.
+	Limited,
 }
+
+// The budget of retry_token_refuse replies a store sends: a burst, then this
+// many a second.
+RETRY_REFUSAL_BURST :: 64
+RETRY_REFUSAL_PER_SECOND :: 64
 
 Retry_Claims :: struct {
 	original_destination_id:     [20]u8,
@@ -112,6 +119,7 @@ Retry_Tokens :: struct {
 	_initialized:        bool,
 	_current, _previous: Retry_Key,
 	_max_age, _last_now: i64,
+	_refusals:           Reset_Rate,
 }
 
 // now and max_age are Unix seconds. Callers must provide nondecreasing time.
@@ -341,6 +349,76 @@ retry_token_open :: proc(
 	copy(claims.original_destination_id[:], token[18:18 + original_n])
 	copy(claims.retry_source_id[:], token[at:at + retry_n])
 	return claims, .None
+}
+
+// retry_token_refuse writes the reply to a client Initial whose token
+// retry_token_open authenticated as this store's but refused as .Expired: an
+// Initial packet with CONNECTION_CLOSE(INVALID_TOKEN), protected with the
+// Initial keys of the client's Destination Connection ID, sent without
+// keeping any state (RFC 9000 section 8.1.2: the server "SHOULD immediately
+// close ... the connection with an INVALID_TOKEN error"). The client stops at
+// once instead of waiting out its handshake timeout, since it must ignore a
+// second Retry. A token that does not authenticate is taken as absent
+// instead (section 8.1.3). Replies are limited to RETRY_REFUSAL_BURST, then
+// RETRY_REFUSAL_PER_SECOND; past that the result is .Limited and nothing is
+// written. now is Unix seconds, as for the other procedures of the store.
+retry_token_refuse :: proc(
+	store: ^Retry_Tokens,
+	dst: []u8,
+	client_destination_id, client_source_id: []u8,
+	now: i64,
+) -> (
+	int,
+	Retry_Token_Error,
+) {
+	if store == nil || len(client_destination_id) > 20 || len(client_source_id) > 20 {
+		return 0, .Invalid
+	}
+	// CONNECTION_CLOSE of type 0x1c: INVALID_TOKEN (0x0b), no frame type, no
+	// reason. Not ack-eliciting, so the datagram needs no padding (section 14.1).
+	frame := [4]u8{0x1c, 0x0b, 0x00, 0x00}
+	header: [64]u8
+	hn, _, he := long_header_encode_v1(
+		header[:],
+		{
+			kind = .Initial,
+			destination_id = client_source_id,
+			source_id = client_destination_id,
+			packet_number_length = 1,
+			ciphertext_length = u64(len(frame) + 16),
+		},
+	)
+	if he != .None {
+		return 0, .Invalid
+	}
+	if len(dst) < hn + len(frame) + 16 {
+		return 0, .Destination_Undersized
+	}
+	{
+		sync.mutex_lock(&store._mutex)
+		defer sync.mutex_unlock(&store._mutex)
+		if !store._initialized {
+			return 0, .Invalid
+		}
+		if now < store._last_now || now < 0 || now > max(i64) / 1000 {
+			return 0, .Clock
+		}
+		store._last_now = now
+		if !reset_rate_take(&store._refusals, RETRY_REFUSAL_PER_SECOND, RETRY_REFUSAL_BURST, now * 1000) {
+			return 0, .Limited
+		}
+	}
+	pair, ke := initial_keys_derive_v1(client_destination_id)
+	defer initial_key_pair_clear(&pair)
+	if ke != .None {
+		return 0, .Invalid
+	}
+	copy(dst[:hn], header[:hn])
+	n, se := initial_payload_seal(dst[hn:], header[:hn], frame[:], &pair.server, 0)
+	if se != .None || initial_header_protection_apply(dst[:hn + n], &pair.server) != .None {
+		return 0, .Invalid
+	}
+	return hn + n, .None
 }
 
 retry_tokens_max_age :: proc(store: ^Retry_Tokens) -> i64 {

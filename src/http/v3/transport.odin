@@ -1709,10 +1709,17 @@ Client_Retry :: struct {
 Live_Retry :: struct {
 	validated: bool,
 	claims:    quic.Retry_Claims,
+	// The Initial carried a Retry token of this store that authenticated but
+	// had expired: it was answered with CONNECTION_CLOSE(INVALID_TOKEN), or
+	// dropped past the refusal budget, and must not be admitted as tokenless.
+	refused:   bool,
 }
 
-// Runs before allocating peer TLS/QUIC state. Invalid/expired returned tokens
-// are silently discarded. Initial datagrams smaller than1200 elicit no reply.
+// Runs before allocating peer TLS/QUIC state. A returned token that
+// authenticates but has expired is answered with a stateless
+// CONNECTION_CLOSE(INVALID_TOKEN) (RFC 9000 section 8.1.2,
+// quic.retry_token_refuse); any other invalid token is discarded in silence.
+// Initial datagrams smaller than 1200 elicit no reply.
 retry_admit :: proc(
 	tokens: ^quic.Retry_Tokens,
 	socket: net.UDP_Socket,
@@ -1736,6 +1743,20 @@ retry_admit :: proc(
 	now := time.to_unix_seconds(time.now())
 	if len(view.token) > 0 {
 		claims, e := quic.retry_token_open(tokens, view.token, peer, view.invariant.destination_id, now)
+
+		// The client must ignore a second Retry (RFC 9000 section
+		// 17.2.5.2), so a fresh challenge would leave it waiting out its
+		// handshake timeout: it is told at once.
+		if e == .Expired {
+			reply: [128]u8
+			rn, re := quic.retry_token_refuse(tokens, reply[:], view.invariant.destination_id, view.invariant.source_id, now)
+
+			if re == .None {
+				_, _ = net.send_udp(socket, reply[:rn], peer)
+			}
+
+			return {refused = true}, false
+		}
 
 		if e != .None || claims.retry_source_id_len != LIVE_SCID_LEN {
 			return {}, false

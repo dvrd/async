@@ -317,3 +317,51 @@ reset_global_budget_cannot_be_bypassed_by_new_addresses :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// RFC 9000 section 8.1.2: a server that receives a Retry token it issued but
+// can no longer accept SHOULD close with INVALID_TOKEN. The reply is an
+// Initial the client opens with the Initial keys of the Destination
+// Connection ID it used, addressed back to its Source Connection ID, holding
+// CONNECTION_CLOSE(0x0b). Replies are rate limited: past the burst nothing
+// is written until time refills the budget.
+@(test)
+retry_token_refuse_closes_with_invalid_token_within_a_budget :: proc(t: ^testing.T) {
+	store: Retry_Tokens
+	secret: [32]u8
+	testing.expect_value(t, retry_tokens_init(&store, secret[:], 1, 30, 100), .None)
+	defer retry_tokens_destroy(&store)
+	destination := [8]u8{9, 9, 9, 9, 1, 2, 3, 4}
+	source := [4]u8{5, 6, 7, 8}
+	packet: [128]u8
+	n, e := retry_token_refuse(&store, packet[:], destination[:], source[:], 100)
+	testing.expect_value(t, e, Retry_Token_Error.None)
+	view, consumed, de := packet_decode_v1(packet[:n])
+	testing.expect(t, de == .None && consumed == n && view.kind == .Initial)
+	testing.expect_value(t, string(view.invariant.destination_id), string(source[:]))
+	testing.expect_value(t, string(view.invariant.source_id), string(destination[:]))
+	pair, ke := initial_keys_derive_v1(destination[:])
+	defer initial_key_pair_clear(&pair)
+	testing.expect_value(t, ke, Protection_Error.None)
+	testing.expect_value(t, initial_header_protection_remove(packet[:n], &pair.server), Protection_Error.None)
+	pn_at := view.packet_number_offset
+	header_end := pn_at + int(packet[0] & 3) + 1
+	plain: [64]u8
+	pn, oe := initial_payload_open(plain[:], packet[:header_end], packet[header_end:n], &pair.server, 0)
+	testing.expect_value(t, oe, Protection_Error.None)
+	parsed, ok := parse_frames(plain[:pn])
+	testing.expect(t, ok && parsed.close && !parsed.close_application)
+	testing.expect_value(t, parsed.close_error, u64(0x0b))
+
+	for _ in 1 ..< RETRY_REFUSAL_BURST {
+		_, e = retry_token_refuse(&store, packet[:], destination[:], source[:], 100)
+		testing.expect_value(t, e, Retry_Token_Error.None)
+	}
+	n, e = retry_token_refuse(&store, packet[:], destination[:], source[:], 100)
+	testing.expect(t, n == 0 && e == .Limited)
+	_, e = retry_token_refuse(&store, packet[:], destination[:], source[:], 101)
+	testing.expect_value(t, e, Retry_Token_Error.None)
+	_, e = retry_token_refuse(&store, packet[:20], destination[:], source[:], 101)
+	testing.expect_value(t, e, Retry_Token_Error.Destination_Undersized)
+	_, e = retry_token_refuse(nil, packet[:], destination[:], source[:], 101)
+	testing.expect_value(t, e, Retry_Token_Error.Invalid)
+}
