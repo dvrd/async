@@ -202,6 +202,20 @@ Zero meanings at b20905e, checked in code:
 | `Server_Config`, `H1_Server_Config`, `H2_Server_Config`, `H3_Listener_Config`, `Client_Config` | `max_connection_duration` (D5b) | off; a negative value is `.Invalid_Config` | **new**, as Envoy's `max_connection_duration`: how long a connection takes new requests. Off by default, an exception to R1 as `memory_limit` is: a bound that only spreads load needs no default. Server: HTTP/1.1 answers with `Connection: close` and closes once the response was written (an idle connection at once); HTTP/2 drains as `h2_server_shutdown(s, {})` does (GOAWAY, open requests finish under their own timeouts, a later shutdown's deadline still applies); HTTP/3 sends GOAWAY and closes with H3_NO_ERROR once nothing is in flight (`http3.Live_Config.max_connection_duration`, measured from admission). Client: from the end of the dial, no new request goes to the connection, an idle HTTP/1.1 one closes (a busy one when its exchange ends), an HTTP/2 one shuts down (GOAWAY); HTTP/3 lanes belong to the shared pool and are not covered |
 | `Client_Config`, `H1_Exchange_Config`, `H2_Client_Config`, `H3_Pool_Config` | `body_idle_timeout` (D5a) | `CLIENT_DEFAULT_BODY_IDLE_TIMEOUT` (30 s); `CLIENT_BODY_IDLE_OFF` (-1) is off; any other negative value `.Invalid_Config` | **new**, as Envoy's `per_try_idle_timeout`: the silence a response body may keep once its head arrived, whatever the exchange's deadline. A body read that finds nothing starts it and every body octet received stops it, so only time the caller waits on the server counts; a caller that does not read holds the server back by flow control and is never failed for it (over HTTP/2 the timer also starts over while the server has no stream or connection window). Expiry fails the exchange with `.Deadline_Exceeded`: HTTP/2 resets the stream (CANCEL), HTTP/3 resets the request, HTTP/1.1 is not reusable and the client aborts the connection. `Client_Config` owns `http1.body_idle_timeout` and `http2.body_idle_timeout` (section 4) and sets its own on its HTTP/3 exchanges in place of the pool's |
 
+### No unbounded timeouts (D2-68, decided 2026-12)
+
+A dial and the servers' timeouts have no value that means "wait forever",
+unlike Go (a zero `Dialer.Timeout` or server timeout is no bound) and
+Cowboy/Gun (`infinity`). A dial needs a deadline (`Dial_Config.deadline`; zero
+is `.Invalid_Config`), `Client_Config.dial_timeout` and `head_timeout` must be
+positive, and each `H1_Server_Config` timeout (`idle_timeout`, `head_timeout`,
+`body_timeout`, `write_timeout`) must lie in (0, 24 h]: 24 h, the private
+`H1_MAX_TIMEOUT`, is the ceiling. The owner kept this as the DoS guard it is:
+a host that wants a timer that never fires in practice names 24 h. The
+switches that do turn a bound off are named constants on a few fields where
+off is a real choice (R1, R6): `CLIENT_BODY_IDLE_OFF`, `CLIENT_NO_DEADLINE`,
+`max_connection_duration` zero, a negative `min_transfer_rate`.
+
 ## 4. Fields a parent overwrites or ignores (ARCH-09, ARCH-11)
 
 Checked in code at b20905e. "Reject" means R9: the parent's begin returns
