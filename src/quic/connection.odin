@@ -1895,6 +1895,13 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 				fail(c, "RESET_STREAM final size", 0x6)
 				return .Protocol
 			}
+			// Every byte up to the FIN is already buffered ("Data Recvd"):
+			// RFC 9000 section 3.2 leaves the choice to the receiver, and the
+			// data is delivered, so an HTTP/3 client does not discard a
+			// complete response (RFC 9114 section 4.1).
+			if buf.recv_fin && buf.recv_base + u64(buf.recv_n) == buf.recv_final {
+				continue
+			}
 			if e := recovery_stream_receive_reset(&c.model, f.id, f.final); e != .None {
 				// A final size beyond the stream's credit is a flow control
 				// error; one below the bytes received, or a changed one, is a

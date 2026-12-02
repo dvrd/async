@@ -269,6 +269,42 @@ conn_closed_streams_release_their_records_for_new_streams :: proc(t: ^testing.T)
 	testing.expect_value(t, e, quic.Connection_Error.None)
 }
 
+// A RESET_STREAM that arrives once every byte up to the FIN is buffered
+// ("Data Recvd", RFC 9000 section 3.2, where the receiver may deliver the
+// data) leaves the data readable to its end: an HTTP/3 client MUST NOT
+// discard a complete response because the request was reset afterwards (RFC
+// 9114 section 4.1). A reset before the data is complete still wins.
+@(test)
+conn_reset_after_all_data_received_leaves_the_data_readable :: proc(t: ^testing.T) {
+	p := open_pair(t, many_stream_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	got: [16]u8
+	n, e := quic.write(p.client, 0, []u8{'a', 'b', 'c'}, true)
+	testing.expect(t, n == 3 && e == .None)
+	settle(t, p)
+	frame: [32]u8
+	at, ok := quic.encode_reset(frame[:], 0, 0, 3, 9)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), quic.Connection_Error.None)
+	testing.expect(t, !quic.receive_reset(p.server, 0))
+	rn, fin, re := quic.read(p.server, 0, got[:])
+	testing.expect(t, rn == 3 && fin && re == .None)
+	testing.expect_value(t, string(got[:rn]), "abc")
+
+	// Without its FIN the stream's data is not complete: the reset is
+	// delivered and the buffered bytes are dropped.
+	n, e = quic.write(p.client, 4, []u8{'d', 'e'}, false)
+	testing.expect(t, n == 2 && e == .None)
+	settle(t, p)
+	at, ok = quic.encode_reset(frame[:], 0, 4, 2, 9)
+	assert(ok)
+	testing.expect_value(t, inject_from_client(t, p, frame[:at]), quic.Connection_Error.None)
+	testing.expect(t, quic.receive_reset(p.server, 4))
+	_, _, re = quic.read(p.server, 4, got[:])
+	testing.expect_value(t, re, quic.Connection_Error.Protocol)
+}
+
 @(test)
 conn_stale_frames_for_a_released_stream_are_ignored :: proc(t: ^testing.T) {
 	p := open_pair(t, many_stream_limits(), false)
