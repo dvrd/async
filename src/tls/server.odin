@@ -1123,9 +1123,12 @@ server_client_hello_decode :: proc(wire: []u8, limits := Server_Client_Hello_Lim
 				length := int(hello_u16(list,n+1)); n += 3
 				if length == 0 || length > len(list)-n {return {}, .Malformed}
 				if name_kind == 0 {
-					hello.server_name = list[n:n+length]
-					// RFC 6066 host_name is ASCII DNS, no trailing dot/IP.
-					if !server_hello_dns_name_valid(hello.server_name) {return {}, .Malformed}
+					// RFC 6066 section 3 forbids a client to send an IP
+					// literal and wants an ASCII DNS name. A name that breaks
+					// those rules is read as no SNI rather than refused: the
+					// default certificate answers and the host sees no name,
+					// as Go and BoringSSL do. Only the framing is an error.
+					if server_hello_dns_name_valid(list[n:n+length]) {hello.server_name = list[n:n+length]}
 				}
 				n += length
 			}
@@ -1208,7 +1211,7 @@ server_hello_dns_name_valid :: proc(name: []u8) -> bool {
 			label = 0
 			continue
 		}
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {return false}
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {return false}
 		if label == 0 && c == '-' {return false}
 		label += 1
 		if label > 63 {return false}

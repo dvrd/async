@@ -45,6 +45,8 @@ Client_Hello :: struct {
 
 // Accept IP literals for certificate verification, but omit them from SNI.
 // DNS names must already be ASCII (use IDNA conversion before configuring).
+// A label may hold '_' as well as letters, digits and '-': hosts named
+// with one exist, and RFC 2181 section 11 lets a DNS label hold any byte.
 @(private)
 server_name_valid :: proc(server_name: string) -> bool {
 	name := server_name
@@ -74,7 +76,7 @@ server_name_valid :: proc(server_name: string) -> bool {
 			continue
 		}
 
-		if !((c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') || c == '-') {
+		if !((c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') || c == '-' || c == '_') {
 			return false
 		}
 

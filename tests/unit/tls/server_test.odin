@@ -732,6 +732,48 @@ server_client_hello_opaque_alpn_sni_and_psk :: proc(t: ^testing.T) {
 	name: [254]u8
 	for &c in name[:] {c = 'a'}
 	testing.expect(t, !server_hello_dns_name_valid(name[:]))
+	testing.expect(t, server_hello_dns_name_valid(transmute([]u8)string("my_host._tcp.example")))
+}
+
+// RFC 6066 section 3 forbids a client to put an IP literal in host_name, but
+// gives the server no duty to abort: a name that is not an ASCII DNS name is
+// read as no SNI, so the default certificate answers and the host sees no
+// name (Go and BoringSSL talk to such clients too). '_' is a name byte.
+@(test)
+server_reads_an_invalid_server_name_as_none :: proc(t: ^testing.T) {
+	storage: [1024]u8
+	for name in ([]string{"127.0.0.1", "::1", "[::1]", "a.", "a..b", "-a.b", "a b", "a\x00b"}) {
+		hello, status := server_client_hello_decode(select_test_hello(storage[:], name, nil))
+		testing.expectf(t, status == .None, "%q: %v", name, status)
+		testing.expectf(t, len(hello.server_name) == 0, "%q read as %q", name, string(hello.server_name))
+	}
+	hello, status := server_client_hello_decode(select_test_hello(storage[:], "my_host.internal", nil))
+	testing.expect_value(t, status, .None)
+	testing.expect_value(t, string(hello.server_name), "my_host.internal")
+
+	// The handshake goes on with the first certificate, as with no SNI.
+	synthetic := select_test_certificate(
+		#load("../../tests/testdata/credentials/rsa2048-valid.pem"),
+		#load("../../tests/testdata/credentials/rsa2048.pem"),
+	)
+	defer certificate_destroy(synthetic)
+	localhost := select_test_certificate(
+		#load("../../tests/testdata/mtls/server.pem"),
+		#load("../../tests/testdata/mtls/server-key.pem"),
+	)
+	defer certificate_destroy(localhost)
+	a := Owner_Test_Audit {
+		backing = context.allocator,
+	}
+	o: Server_Handshake
+	owner_test_ready(t, &o, &a, select_test_hello(storage[:], "127.0.0.1", nil))
+	testing.expect_value(t, len(o._hello.server_name), 0)
+	selected := server_handshake_select_certificate(&o, []^Certificate{localhost, synthetic}, nil, nil)
+	testing.expect(t, selected == localhost)
+	testing.expect_value(t, engine_server_handshake_start_flight(&o, selected, time.from_nanoseconds(1790000000 * 1000000000)), nil)
+	testing.expect(t, select_test_served(t, &o, localhost))
+	engine_server_handshake_destroy(&o)
+	owner_test_clean(t, &a)
 }
 
 @(test)

@@ -339,3 +339,16 @@ client_hello_sends_a_trailing_dot_name_without_the_dot :: proc(t: ^testing.T) {
 		testing.expectf(t, sni_test_name(conn.client_hello[:conn.client_hello_size]) == "example.com", "%v: SNI %q", offer, sni_test_name(conn.client_hello[:conn.client_hello_size]))
 	}
 }
+
+// A host named with '_' (RFC 2181 section 11 lets a DNS label hold any byte)
+// can be dialed: the name goes into SNI and is verified against the
+// certificate. A space, an empty label or a bracketed address cannot.
+@(test)
+client_server_name_accepts_an_underscore :: proc(t: ^testing.T) {
+	for name in ([]string{"my_host.internal", "_srv.example", "a_b", "localhost", "127.0.0.1", "::1"}) {
+		testing.expectf(t, server_name_valid(name), "%q", name)
+	}
+	for name in ([]string{"", "a b", "a..b", "-a.b", "[::1]", "a:b"}) {
+		testing.expectf(t, !server_name_valid(name), "%q", name)
+	}
+}
