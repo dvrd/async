@@ -3587,6 +3587,18 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 	}
 
 	if body, have := exchange_body(x); have && len(body) > st.offset {
+		if method == "HEAD" {
+			// A response to HEAD carries no content (RFC 9113 section
+			// 8.1.1), whatever method the handler initialised its exchange
+			// with: the chunk is released unsent, as the HTTP/1.1 server
+			// drops it (_body_allowed), and the head's content-length still
+			// names the representation. A client that got DATA here would
+			// reset the stream (this library's own does).
+			st.offset = 0
+			_ = exchange_release_body(x)
+			st.dirty = true
+			return true
+		}
 		if !output.room {
 			// The send pool holds every chunk it may: other streams' DATA
 			// waits to be framed or written. Asking the engine would only be

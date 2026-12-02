@@ -1299,3 +1299,159 @@ h2_response_fields_trim_padded_values :: proc(t: ^testing.T) {
 	trailers, trailed := h2_response_fields(fields[:], names[:], 0, []http.Header{{"X-Sum", "\tabc "}}, -1, false)
 	testing.expect(t, trailed && len(trailers) == 1 && trailers[0].value == "abc")
 }
+
+// The frames the engine wrote to the peer, as (kind, flags, stream, length).
+H2_Wire_Frame :: struct {
+	kind, flags: u8,
+	stream:      u32,
+	length:      int,
+}
+
+h2_wire_frames :: proc(out: []u8, allocator := context.allocator) -> []H2_Wire_Frame {
+	frames := make([dynamic]H2_Wire_Frame, allocator)
+	at := 0
+	for at + 9 <= len(out) {
+		length := int(out[at]) << 16 | int(out[at + 1]) << 8 | int(out[at + 2])
+		stream := (u32(out[at + 5]) & 0x7f) << 24 | u32(out[at + 6]) << 16 | u32(out[at + 7]) << 8 | u32(out[at + 8])
+		append(&frames, H2_Wire_Frame{out[at + 3], out[at + 4], stream, length})
+		at += 9 + length
+	}
+	return frames[:]
+}
+
+// RFC 9113 section 8.1.1: a response to HEAD has no content. H2_Request's doc
+// asks the handler to initialise its exchange with .HEAD, but a handler
+// shared with HTTP/1.1 (whose server drops the body from request.method)
+// may answer a HEAD with a .GET exchange and a body. The server frames no
+// DATA with octets for it: the head goes out with the body's content-length,
+// the chunks are released unsent, and an empty DATA with END_STREAM ends the
+// stream.
+@(test)
+h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
+	heap := runtime.heap_allocator()
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+
+	s := new(H2_Server)
+	defer free(s)
+	s._self = s
+	s._driver.runtime = &r
+	s._driver.allocator = heap
+	s._driver.engine_ready = true
+	s._driver.role = .Server
+	limits := H2_SERVER_DEFAULT_LIMITS
+	limits.streams = 1
+	s._driver.limits = limits
+	s._config.response_timeout, s._config.response_idle_timeout = time.Hour, time.Hour
+	s._config.body_min_rate = -1
+	options := http2.Engine_Options {
+		max_stream_capacity = 2,
+		control_frame_bytes = 256,
+		header_sections     = 4,
+		enable_push         = false,
+		promise_policy      = .Decline,
+	}
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = limits,
+		initial_stream_capacity = 2,
+	}
+	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	defer assert(http2.connection_destroy(&s._driver.engine) == nil)
+	fields := make([]hpack.Field, 32, heap)
+	names := make([]u8, 4096, heap)
+	defer delete(fields, heap)
+	defer delete(names, heap)
+	s._driver.fields, s._driver.names = fields, names
+
+	wire := make([dynamic]u8, heap)
+	defer delete(wire)
+	peer: H2_Pool_Peer
+	peer.out.allocator, peer.inbox.allocator = heap, heap
+	defer {
+		delete(peer.out)
+		delete(peer.inbox)
+	}
+	append(&wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&wire, 4, 0, 0, nil)
+	// :method HEAD (a literal, name index 2), :scheme https, :path /,
+	// :authority a; END_HEADERS and END_STREAM.
+	block := [11]u8{0x02, 4, 'H', 'E', 'A', 'D', 0x87, 0x84, 0x41, 0x01, 'a'}
+	h2_pool_frame(&wire, 1, 5, 1, block[:])
+	handle: http2.Stream_Handle
+	opened := false
+	at := 0
+	for _ in 0 ..< 1000 {
+		fed := http2.connection_feed(&s._driver.engine, wire[at:], 1 << 20)
+		assert(fed.error == nil)
+		at += fed.consumed
+		for {
+			view, ok := http2.connection_poll(&s._driver.engine)
+			if !ok {
+				break
+			}
+			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
+				handle, opened = event.stream, true
+			}
+			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
+		}
+		h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
+		if at == len(wire) && opened && fed.status != .Yield {
+			break
+		}
+	}
+	assert(opened)
+	clear(&peer.out)
+	peer.parsed = 0
+
+	x := new(Exchange_Body, heap)
+	defer {
+		exchange_destroy(x)
+		free(x, heap)
+	}
+	assert(exchange_init(x, .GET, {}, heap) == nil)
+	assert(exchange_respond(x, {status = 200, content_length = 2}) == nil)
+	chunk, made := owned.copy_bounded(transmute([]u8)string("ok"), 2, heap)
+	assert(made == nil)
+	assert(exchange_submit(x, &chunk) == .Accepted)
+	assert(exchange_finish(x) == nil)
+	st := new(H2_Server_Stream, heap)
+	defer free(st, heap)
+	st.handle = handle
+	st.exchange = x
+	st.input.end = true
+	st.request.method = "HEAD"
+	streams := []^H2_Server_Stream{st}
+	s._requests = streams
+
+	for _ in 0 ..< 40 {
+		h2_server_outputs(s)
+		h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
+		if st.final_sent {
+			break
+		}
+	}
+	testing.expectf(t, st.final_sent, "the response did not end: head_sent %v offset %d state %v frames %v", st.head_sent, st.offset, x.state, h2_wire_frames(peer.out[:], heap))
+	frames := h2_wire_frames(peer.out[:], heap)
+	defer delete(frames, heap)
+	heads, data_with_octets, empty_ends := 0, 0, 0
+	for frame in frames {
+		if frame.stream != 1 {
+			continue
+		}
+		switch frame.kind {
+		case 1:
+			heads += 1
+		case 0:
+			if frame.length > 0 {
+				data_with_octets += 1
+			} else if frame.flags & 1 != 0 {
+				empty_ends += 1
+			}
+		}
+	}
+	testing.expect_value(t, heads, 1)
+	testing.expectf(t, data_with_octets == 0, "%d DATA frames with octets on a HEAD response: %v", data_with_octets, frames)
+	testing.expect_value(t, empty_ends, 1)
+}
