@@ -742,6 +742,31 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 	return pump(c, now, dst)
 }
 
+// Whether an Initial or Handshake packet may carry the frames parsed from it
+// (RFC 9000 section 12.4, Table 3). Stream, flow-control, connection-ID and
+// path frames, NEW_TOKEN, HANDSHAKE_DONE and the application close (0x1d)
+// belong to 1-RTT packets alone; a frame in a packet type that does not permit
+// it is a PROTOCOL_VIOLATION (section 12.5). 0-RTT packets never reach here.
+@(private)
+level_permits_frames :: proc(level: Encryption_Level, parsed: Parsed) -> bool {
+	if level == .One_RTT {
+		return true
+	}
+	return !(parsed.new_id_n > 0 ||
+		parsed.retire_id_n > 0 ||
+		parsed.path_n > 0 ||
+		parsed.stream ||
+		parsed.reset ||
+		parsed.stop ||
+		parsed.max_data ||
+		parsed.max_stream_data ||
+		parsed.max_streams_bidi ||
+		parsed.max_streams_uni ||
+		parsed.new_token ||
+		parsed.handshake_done ||
+		parsed.close && parsed.close_application)
+}
+
 ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connection_Error {
 	if idle_tick(c, now) {
 		return .Closed
@@ -881,17 +906,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		fail(c, "ACK of unsent packet")
 		return .Protocol
 	}
-	if level != .One_RTT &&
-	   (parsed.new_id_n > 0 ||
-			   parsed.retire_id_n > 0 ||
-			   parsed.path_n > 0 ||
-			   parsed.stream ||
-			   parsed.reset ||
-			   parsed.stop ||
-			   parsed.max_data ||
-			   parsed.max_stream_data ||
-			   parsed.max_streams_bidi ||
-			   parsed.max_streams_uni) {
+	if !level_permits_frames(level, parsed) {
 		fail(c, "application frame before 1-RTT")
 		return .Protocol
 	}

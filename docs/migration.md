@@ -207,6 +207,9 @@ The QUIC bridge reused the TCP Socket's alert table, which mirrors upstream's cl
 ### A connection the kernel gave up on reads as Timeout, not as a clean close
 
 `tcp_transport`, the TCP transport under `tls.dial` and the sync `Conn`, took ETIMEDOUT from recv (`net.TCP_Recv_Error.Timeout`, the kernel giving up on retransmission to a vanished peer) for the expiry of a stale receive timeout: with no deadline the read cleared the socket's timeout, waited and read again, so the failure surfaced as `Connection_Error.Peer_Closed`; with a deadline it was reported as that deadline's timeout. Only EAGAIN (`.Would_Block`), which is how the deadline's receive timeout expires, is handled that way now; ETIMEDOUT is returned as `net.TCP_Recv_Error.Timeout` at once, which `is_timeout` recognises. **Hosts check:** nothing.
+### QUIC refuses 1-RTT-only frames in Initial and Handshake packets
+
+A peer that put HANDSHAKE_DONE, NEW_TOKEN or an application CONNECTION_CLOSE (0x1d) in an Initial or Handshake packet was obeyed: a client discarded its Handshake keys on a HANDSHAKE_DONE the server could not legitimately have sent before reading the client's Finished, and then idled out, or reported an application close the peer never made. Those frames belong to 1-RTT packets alone (RFC 9000 section 12.4, Table 3), so `quic.ingest` now fails the connection with PROTOCOL_VIOLATION (section 12.5), as it already did for stream and flow-control frames below 1-RTT. A transport close (0x1c) is still taken at every level. **Hosts check:** nothing; only a non-conforming peer sees the difference.
 
 ### A TLS listener answers a plaintext HTTP request with a 400
 

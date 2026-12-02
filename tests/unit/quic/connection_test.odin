@@ -202,6 +202,34 @@ handshake_done_from_a_client_fails_the_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.fail_code, u64(0xa))
 }
 
+// NEW_TOKEN, HANDSHAKE_DONE and an application CONNECTION_CLOSE (0x1d) belong
+// to 1-RTT packets alone (RFC 9000 section 12.4, Table 3); in an Initial or
+// Handshake packet each is a PROTOCOL_VIOLATION (section 12.5), as the stream
+// and flow-control frames already were. A transport close (0x1c) and CRYPTO,
+// ACK, PING and PADDING are permitted at every level.
+@(test)
+one_rtt_only_frames_are_refused_below_one_rtt :: proc(t: ^testing.T) {
+	refused := [?]Parsed {
+		{handshake_done = true},
+		{new_token = true},
+		{close = true, close_application = true, close_error = 0x100},
+		{stream = true, stream_n = 1},
+		{max_data = true},
+		{new_id_n = 1},
+	}
+	for p in refused {
+		testing.expect(t, !level_permits_frames(.Initial, p))
+		testing.expect(t, !level_permits_frames(.Handshake, p))
+		testing.expect(t, level_permits_frames(.One_RTT, p))
+	}
+	permitted := [?]Parsed{{close = true, close_error = 0xa}, {crypto = true, crypto_n = 1}, {ack = true, ack_n = 1}, {ping = true}, {}}
+	for p in permitted {
+		testing.expect(t, level_permits_frames(.Initial, p))
+		testing.expect(t, level_permits_frames(.Handshake, p))
+		testing.expect(t, level_permits_frames(.One_RTT, p))
+	}
+}
+
 // A server that receives NEW_TOKEN closes with PROTOCOL_VIOLATION (RFC 9000
 // section 19.7); a client takes it.
 @(test)

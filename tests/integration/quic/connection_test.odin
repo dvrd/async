@@ -1758,6 +1758,79 @@ failed_connection_sends_its_error_code :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.client.phase, .Failed)
 }
 
+// Runs the handshake up to the client's receipt of the server's first flight:
+// the client holds Handshake and 1-RTT keys but has seen no HANDSHAKE_DONE.
+half_handshake :: proc(t: ^testing.T, p: ^Pair) {
+	_, ce := post(p, p.client, {})
+	testing.expect_value(t, ce, .None)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), .None)
+	for _ in 0 ..< 8 {
+		n, se := post(p, p.server, {})
+		testing.expect(t, se == .None || se == .Congestion)
+		if n == 0 {
+			break
+		}
+	}
+	testing.expect_value(t, deliver(p, i64(p.link.now)), .None)
+	testing.expect(t, !p.client.seen_done)
+}
+
+// Seals plain into a Handshake packet from the server to the client.
+server_handshake_packet :: proc(p: ^Pair, dst, plain: []u8) -> int {
+	pn := p.server.model.spaces[1].next_send
+	hn, _, he := quic.long_header_encode_v1(
+		dst,
+		{
+			kind = .Handshake,
+			destination_id = p.client.local_cid[:p.client.local_cid_len],
+			source_id = p.server.local_cid[:p.server.local_cid_len],
+			packet_number = u32(pn),
+			packet_number_length = 4,
+			ciphertext_length = u64(len(plain) + 16),
+			length_width = 2,
+		},
+	); assert(he == .None)
+	n, e := quic.handshake_payload_seal(&p.server.hs, dst[hn:], dst[:hn], plain, .Handshake, pn)
+	assert(e == .None)
+	assert(quic.handshake_header_protection_apply(&p.server.hs, dst[:hn + n], .Handshake) == .None)
+	return hn + n
+}
+
+// HANDSHAKE_DONE, NEW_TOKEN and an application CONNECTION_CLOSE (0x1d) may
+// only appear in 1-RTT packets (RFC 9000 section 12.4, Table 3). In a
+// Handshake packet each is a PROTOCOL_VIOLATION (section 12.5): the client
+// fails at once instead of discarding its Handshake keys on a HANDSHAKE_DONE
+// the server could not legitimately have sent yet, or reporting an
+// application close the peer never made.
+@(test)
+one_rtt_frames_in_a_handshake_packet_are_a_protocol_violation :: proc(t: ^testing.T) {
+	frames := [?][]u8 {
+		{0x1e, 0, 0, 0},
+		{0x07, 1, 9, 0},
+		{0x1d, 0x40, 0x11, 0},
+	}
+	for plain in frames {
+		p := open_pair(t, wide_limits(), false)
+		defer close_pair(p)
+		half_handshake(t, p)
+		testing.expect(t, !p.client.hs.handshake_discarded)
+		packet: [256]u8
+		n := server_handshake_packet(p, packet[:], plain)
+		testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, packet[:n]), .Protocol)
+		testing.expect_value(t, p.client.phase, .Failed)
+		testing.expect_value(t, p.client.fail_code, u64(0xa))
+		testing.expect(t, !p.client.seen_done && !p.client.peer_closed)
+	}
+	// A transport close (0x1c) in a Handshake packet is permitted and taken.
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	half_handshake(t, p)
+	packet: [256]u8
+	n := server_handshake_packet(p, packet[:], []u8{0x1c, 0x0a, 0, 0})
+	testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, packet[:n]), .None)
+	testing.expect(t, p.client.peer_closed && !p.client.peer_close_application)
+}
+
 @(test)
 conn_local_migration_waits_for_client_handshake_confirmation :: proc(t: ^testing.T) {
 	p := migration_pair(t)
