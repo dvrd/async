@@ -227,7 +227,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-50 Keep the previous read keys after a key update
 
-**Today:** old read keys are dropped at a peer key update (`src/quic/packet.odin`); packets reordered across it are retransmitted.
+**Today:** previous read keys are kept for three PTOs after a peer key update (`previous_keys_until` in `src/quic/connection.odin`); packets reordered across it open with those keys. A KEY_UPDATE_ERROR close is not sent.
 
 **Decision (2026-12):** "keep previous read keys 3 PTO; MAY-level KEY_UPDATE_ERROR closes stay off".
 
@@ -278,7 +278,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-54 Receive-window auto-tuning
 
-**Today:** fixed windows, 256 KiB per stream and 4 MiB per connection (`src/quic/connection.odin`), about 20 Mbit/s per stream at 100 ms RTT.
+**Today:** fixed windows. QUIC's default per-stream window is 256 bytes (`CONNECTION_STREAM_BYTES` in `src/quic/connection.odin`). HTTP/3 advertises 256 KiB per stream and 4 MiB per connection (`RECEIVE_STREAM_WINDOW` and `RECEIVE_CONNECTION_WINDOW` in `src/http/v3/server.odin`).
 
 **Decision (2026-12):** "receive-window auto-tuning up to a configurable maximum (quic-go rule)".
 
