@@ -23,6 +23,9 @@ WS_Memory :: struct {
 	out_at:      int,
 	// Bytes a write takes at most; zero takes everything.
 	write_limit: int,
+	// Bytes the tunnel takes in all before it reports .Pending; zero is
+	// unbounded.
+	write_budget: int,
 	// No write is taken.
 	blocked:     bool,
 	finished:    bool,
@@ -30,6 +33,7 @@ WS_Memory :: struct {
 	armed:       Deadline,
 	armed_read:  bool,
 	// What the callbacks saw.
+	writable:    int,
 	messages:    [dynamic]WS_Message,
 	payloads:    [dynamic][]u8,
 	close:       WS_Close,
@@ -63,6 +67,13 @@ WS_MEMORY_OPS :: WS_Ops {
 		n := len(data)
 		if m.write_limit > 0 {
 			n = min(n, m.write_limit)
+		}
+		if m.write_budget > 0 {
+			room := m.write_budget - len(m.outbound)
+			if room <= 0 {
+				return 0, .Pending
+			}
+			n = min(n, room)
 		}
 		append(&m.outbound, ..data[:n])
 		return n, {}
@@ -313,7 +324,8 @@ ws_session_fragments_both_ways :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_message_send(&s, .Text, []u8{0xff}), General_Error.Invalid_Config)
 }
 
-// A Ping is answered with its payload; ws_session_ping sends one; a client masks.
+// A Ping is answered with its payload; ws_session_ping sends one, written at
+// once outside a step; a client masks.
 @(test)
 ws_session_answers_pings :: proc(t: ^testing.T) {
 	r: Runtime
@@ -327,8 +339,8 @@ ws_session_answers_pings :: proc(t: ^testing.T) {
 
 	ws_memory_send(&m, true, .Ping, transmute([]u8)string("abc"), false)
 	ws_memory_send(&m, true, .Pong, nil, false)
-	testing.expect_value(t, ws_session_ping(&s, transmute([]u8)string("hi")), nil)
 	_ = ws_session_resume(&s)
+	testing.expect_value(t, ws_session_ping(&s, transmute([]u8)string("hi")), nil)
 	pong, pong_payload, pong_ok := ws_memory_next(&m, true)
 	testing.expect(t, pong_ok && pong.opcode == .Pong && pong.masked && string(pong_payload) == "abc", "the pong echoes the ping")
 	ping, ping_payload, ping_ok := ws_memory_next(&m, true)
@@ -672,6 +684,93 @@ ws_session_pull_hold_is_not_idle :: proc(t: ^testing.T) {
 	time.sleep(40 * time.Millisecond)
 	_ = ws_session_resume(&s)
 	ws_expect_close_code(t, &m, 1001)
+}
+
+// A message sent from on_writable, which a flush outside a step fired (here a
+// Ping's), queues for the pump that is running: a nested pump framed it, the
+// tunnel took part of the frame, and the outer pump's bookkeeping lost the
+// frame's kind, so the message stayed queued and an empty FIN Continuation
+// went out for it afterwards.
+@(test)
+ws_on_writable_send_outside_a_step_joins_the_running_pump :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	events := ws_memory_events(&m)
+	events.on_writable = proc(s: ^WS_Session, user: rawptr) {
+		m := cast(^WS_Memory)user
+		m.writable += 1
+		_ = ws_session_message_send(s, .Text, transmute([]u8)string("second"))
+	}
+	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8, events = events})
+	defer ws_session_destroy(&s)
+
+	// The first message is framed but the tunnel takes nothing yet; the
+	// second has no room in the queue.
+	m.blocked = true
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("first")), nil)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("second")), .Pending)
+	// The Ping flushes outside a step: the tunnel takes the first frame (7
+	// bytes), the Ping (2) and 3 bytes of the second message's frame, then
+	// stalls.
+	m.blocked = false
+	m.write_budget = 7 + 2 + 3
+	testing.expect_value(t, ws_session_ping(&s, nil), nil)
+	testing.expect_value(t, m.writable, 1)
+	m.write_budget = 0
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+
+	header, payload, ok := ws_memory_next(&m)
+	testing.expect(t, ok && header.opcode == .Text && header.fin && string(payload) == "first", "the first message")
+	header, payload, ok = ws_memory_next(&m)
+	testing.expect(t, ok && header.opcode == .Ping, "the Ping")
+	header, payload, ok = ws_memory_next(&m)
+	testing.expect(t, ok && header.opcode == .Text && header.fin && string(payload) == "second", "the second message, whole")
+	_, _, ok = ws_memory_next(&m)
+	testing.expect(t, !ok, "nothing follows the second message")
+	testing.expect_value(t, len(s._outputs), 0)
+	testing.expect_value(t, s._queued, 0)
+	testing.expect_value(t, s._stats.messages_out, 2)
+}
+
+// The same with a close from on_writable: a nested pump framed the Close, the
+// tunnel took part of it, and the outer pump never recorded it as sent, so a
+// second Close followed.
+@(test)
+ws_on_writable_close_outside_a_step_sends_one_close :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	events := ws_memory_events(&m)
+	events.on_writable = proc(s: ^WS_Session, user: rawptr) {
+		_ = ws_session_close(s, 1000, "")
+	}
+	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8, events = events})
+	defer ws_session_destroy(&s)
+
+	m.blocked = true
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("first")), nil)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("second")), .Pending)
+	// The first frame (7 bytes) and half of the 4-byte Close.
+	m.blocked = false
+	m.write_budget = 7 + 2
+	testing.expect_value(t, ws_session_ping(&s, nil), nil)
+	testing.expect_value(t, s._phase, WS_Phase.Closing)
+	m.write_budget = 0
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect(t, s._close_sent)
+
+	header, payload, ok := ws_memory_next(&m)
+	testing.expect(t, ok && header.opcode == .Text && string(payload) == "first", "the first message")
+	ws_expect_close_code(t, &m, 1000)
+	_, _, ok = ws_memory_next(&m)
+	testing.expect(t, !ok, "one Close and nothing after it")
 }
 
 // A message above max_message_bytes is a bound reached (.Capacity), not the

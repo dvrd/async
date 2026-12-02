@@ -1621,12 +1621,21 @@ ws_message_kind :: proc(opcode: websocket.Opcode) -> WS_Message_Kind {
 // Outside a step, on the task that steps the session: writes what the tunnel
 // takes now, and wakes an attached session to flush the rest and see what
 // changed.
+//
+// The pump runs as a step: a message it completes fires on_writable, and a
+// send made there must queue for this pump, not start a second one. A nested
+// pump framed the next message into _wire; when the tunnel took only part of
+// it, this pump's bookkeeping (_wire_what = .None) lost the frame's kind, so
+// its completion removed no output (an empty FIN Continuation followed) or
+// recorded no Close as sent (a second Close followed).
 @(private)
 ws_flush_outside :: proc(s: ^WS_Session) {
 	if s._stepping || s._phase < .Open || s._phase > .Closing || !ws_on_owner_task(s) {
 		return
 	}
+	s._stepping = true
 	_ = ws_write_pump(s)
+	s._stepping = false
 	ws_tunnel_wake(s, deadline_after(s._runtime, 0))
 }
 
@@ -1670,7 +1679,10 @@ ws_on_owner_task :: proc(s: ^WS_Session) -> bool {
 	case .H3_Client:
 		t := s._h3c
 		return t != nil && t._self == t && is_current_task(t._task)
-	case .None, .Custom:
+	case .Custom:
+		// A test's tunnel, which no task owns: any caller, as ws_owner_task.
+		return true
+	case .None:
 	}
 
 	return false

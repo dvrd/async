@@ -91,6 +91,9 @@ A connection closed for a local deadline (`request_timeout` with request phases 
 ### HTTP/3 peer-provoked bounds close with H3_EXCESSIVE_LOAD, and a full slot table turns a unidirectional stream away
 
 A unidirectional stream that found no slot (every slot held by a cancelled request whose QPACK Stream Cancellation still waits for the decoder stream, reachable at `max_request_streams` 128) closed the connection with H3_INTERNAL_ERROR; so did a stream buffer the parser could not consume. The stream is now turned away as a request is (STOP_SENDING with H3_STREAM_CREATION_ERROR, one token of `unproductive_frames`), and the full buffer closes with H3_EXCESSIVE_LOAD (RFC 9114 section 8.1): H3_INTERNAL_ERROR is kept for this stack's own faults. A receive pass that ends the connection also no longer calls a handler for a request on it. **Hosts check:** a log or test that matched H3_INTERNAL_ERROR for these cases.
+### A websocket send from on_writable no longer corrupts the framing
+
+`on_writable` fires when the queue drains, which a call outside a step (`ws_session_ping`, `ws_session_message_next`, or the `ws_session_message_send` that completed the message) can bring about. A `ws_session_message_send` or `ws_session_close` made there started a second write pump inside the first; when the tunnel took only part of the frame it wrote, the first pump's bookkeeping lost the frame's kind, so the message stayed queued (an empty FIN Continuation went out for it, which a peer refuses with 1002) or the Close was never recorded as sent (a second Close followed). Such a send now queues for the pump that is running and is written by it. **Hosts check:** nothing to change.
 
 ### A TLS listener answers a plaintext HTTP request with a 400
 
