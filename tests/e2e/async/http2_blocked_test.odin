@@ -171,6 +171,31 @@ h2_server_blocked_tls_output_waits :: proc(t: ^testing.T) {
 	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")
 }
 
+// Sends frame whole for the flood, through send timeouts, until the
+// connection retired (retired set) or the socket failed: false then. last is
+// when an octet last went out.
+h2b_flood_send :: proc(p: ^H2I_Raw, frame: string, app: ^H2E_App, last: ^time.Tick, retired: ^bool) -> bool {
+	rest := transmute([]u8)frame
+	for len(rest) > 0 {
+		n, error := net.send_tcp(p.socket, rest)
+		if n > 0 {
+			rest = rest[n:]
+			last^ = time.tick_now()
+		}
+		#partial switch error {
+		case .None:
+		case .Timeout, .Would_Block, .Interrupted:
+			if sync.sema_wait_with_timeout(&app.retired, time.Millisecond) {
+				retired^ = true
+				return false
+			}
+		case:
+			return false
+		}
+	}
+	return true
+}
+
 // An outbound flood against a peer that never reads (RFC 9113 section 10.5:
 // credit withheld at the TCP layer): the peer sends PINGs, or GET requests
 // for a short body, as fast as the server takes them and reads nothing.
@@ -188,7 +213,8 @@ h2_server_blocked_tls_output_waits :: proc(t: ^testing.T) {
 // way the connection ends and its memory stays bounded.
 @(test)
 h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	// Three rows, each a flood of up to 30 s and a wait of up to 20 s.
+	testing.set_fail_timeout(t, 180 * time.Second)
 	defer free_all(context.temp_allocator)
 	rows := [?]struct {
 		requests, budget: bool,
@@ -221,21 +247,26 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 		h2e_app_start(&app, &r, config)
 		p := h2i_dial(app.port)
 		_ = net.set_option(p.socket, .Receive_Buffer_Size, 4096)
-		// A send that blocks a whole second is the server no longer reading;
-		// a pause of a few hundred milliseconds in its task is not.
-		_ = net.set_option(p.socket, .Send_Timeout, time.Second)
+		// A send that times out asks whether the connection ended.
+		_ = net.set_option(p.socket, .Send_Timeout, 100 * time.Millisecond)
 		assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS))
 		began := time.tick_now()
 		for p.frames[4] == 0 && time.tick_since(began) < 5 * time.Second {
 			h2i_pump(p)
 		}
 
-		// Flood until the server stops reading: a send that times out.
+		// Flood until the connection ends. A send that times out is not yet
+		// the end of the server's reading: a server task that is not
+		// scheduled for a second takes no input either, and a flood cut
+		// short there leaves output the socket holds whole, which ends
+		// nothing. The flood stalled when an octet last went out.
 		sent := 0
 		peak := 0
-		for sent < 200000 && time.tick_since(began) < 30 * time.Second {
+		stalled := time.tick_now()
+		retired := false
+		for !retired && sent < 200000 && time.tick_since(began) < 30 * time.Second {
 			frame := h2i_get(u32(2 * sent + 1), "/hello") if requests else H2I_PING
-			if !h2i_send(p, frame) {
+			if !h2b_flood_send(p, frame, &app, &stalled, &retired) {
 				break
 			}
 			sent += 1
@@ -244,8 +275,6 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 				free_all(context.temp_allocator)
 			}
 		}
-		stalled := time.tick_now()
-		retired := false
 		for !retired && time.tick_since(stalled) < 20 * time.Second {
 			peak = max(peak, h2m_current(m))
 			retired = sync.sema_wait_with_timeout(&app.retired, 50 * time.Millisecond)
