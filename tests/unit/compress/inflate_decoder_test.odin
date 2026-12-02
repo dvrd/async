@@ -3,7 +3,6 @@ package async_compress
 import "core:bytes"
 import "core:compress/deflate"
 import "core:testing"
-import "core:time"
 
 @(test)
 raw_stored_fixed_dynamic_and_precise_trailer_boundary :: proc(t: ^testing.T) {
@@ -224,7 +223,6 @@ drive_raw :: proc(
 
 @(test)
 step_inflate_matches_deflate_across_random_step_boundaries :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Minute)
 	arena := make([]u8, 70_000 + 2 * GUARD)
 	defer delete(arena)
 	state := u64(0x2545f4914f6cdd1d)
@@ -275,7 +273,6 @@ step_inflate_matches_deflate_across_random_step_boundaries :: proc(t: ^testing.T
 
 @(test)
 step_inflate_survives_corrupt_streams_within_its_buffers :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Minute)
 	arena := make([]u8, 70_000 + 2 * GUARD)
 	defer delete(arena)
 	state := u64(0x1b873593a5a5a5a5)

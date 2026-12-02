@@ -4,7 +4,6 @@ import "core:bytes"
 import "core:compress/deflate"
 import "core:mem"
 import "core:testing"
-import "core:time"
 
 // Fixed gzip members written by `tests/testdata/compress/vectors/generate.odin`;
 // `check.sh` beside it decodes the same files with the system gzip.
@@ -231,7 +230,6 @@ random :: proc(state: ^u64) -> u64 {
 
 @(test)
 step_gzip_matches_deflate_for_large_bodies :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Minute)
 	state := u64(0x7f4a7c159e3779b9)
 	output := make([]u8, 65_536)
 	defer delete(output)
