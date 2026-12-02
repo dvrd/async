@@ -140,6 +140,13 @@ H2E_App :: struct {
 	// /defer: answered on the connection task after the worker completed.
 	deferred:   int,
 	off_task:   int,
+	// On the runtime's clock: when a handler last answered (its head handed
+	// to the server, before it was sent) and when one last saw its request
+	// closed (after the server closed or reset it).
+	head_at:      i64,
+	closed_at:    i64,
+	// When a handler was last called for a new request, on the same clock.
+	opened_at:    i64,
 	// /hold: the handler is waiting; then it saw closed and reset.
 	hold_open:  bool,
 	hold_reset: bool,
@@ -506,6 +513,7 @@ h2e_respond :: proc(server: ^async.H2_Server, request: ^async.H2_Request, q: ^H2
 		return false
 	}
 	q.responded = true
+	intrinsics.atomic_store(&q.app.head_at, async.deadline_after(q.app.r, 0).at)
 
 	return true
 }
@@ -583,8 +591,10 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		q.task = &runtime.container_of(server, H2E_Conn, "server").task
 		request.user = q
 		intrinsics.atomic_add(&app.handled, 1)
+		intrinsics.atomic_store(&app.opened_at, async.deadline_after(app.r, 0).at)
 	}
 	if request.closed {
+		intrinsics.atomic_store(&app.closed_at, async.deadline_after(app.r, 0).at)
 		if request.reset && q.route == .Endless {
 			_, app.reset_read = async.h2_request_read(server, request.id, nil)
 			intrinsics.atomic_add(&app.resets, 1)

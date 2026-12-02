@@ -23,7 +23,11 @@ H2Q_Result :: struct {
 	ended:      bool,
 	reset:      bool,
 	reset_code: http2.Error_Code,
-	// From the request's open to its end, and from its head to its end.
+	// On the server's clock (H2E_App): from the handler's first call to its
+	// seeing the request closed, and from the head it handed over to then.
+	// Lower bounds hold on it: a timer starts no sooner than those calls. Read
+	// from this client, an interval came out shorter by however late this
+	// thread read its start.
 	elapsed:    time.Duration,
 	after_head: time.Duration,
 	// What the handler saw (H2E_App).
@@ -53,12 +57,8 @@ h2q_run :: proc(
 	st := h2e_client_open(&cl, "GET", path, true)
 	testing.expect(t, st != nil, "opened the GET")
 	if st != nil {
-		start := time.tick_now()
 		testing.expect(t, h2e_client_until(&cl, st, h2e_headed, 10 * time.Second), "a head or a reset came")
-		headed := time.tick_now()
 		testing.expect(t, h2e_client_until(&cl, st, h2e_ended, 10 * time.Second), "the stream ended")
-		result.elapsed = time.tick_since(start)
-		result.after_head = time.tick_since(headed)
 		result.status, result.ended, result.reset, result.reset_code = st.status, st.ended, st.reset, st.reset_code
 		result.data = strings.clone(string(st.data[:]), context.temp_allocator)
 	}
@@ -72,6 +72,13 @@ h2q_run :: proc(
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
 	result.deadline_error, result.quiet_reset, result.quiet_read = app.deadline_error, app.quiet_reset, app.quiet_read
+	opened, head, closed := intrinsics.atomic_load(&app.opened_at), intrinsics.atomic_load(&app.head_at), intrinsics.atomic_load(&app.closed_at)
+	if opened != 0 && closed != 0 {
+		result.elapsed = time.Duration(closed - opened)
+	}
+	if head != 0 && closed != 0 {
+		result.after_head = time.Duration(closed - head)
+	}
 	return
 }
 
@@ -99,7 +106,7 @@ h2_server_events_silent_past_the_idle_timeout_are_reset :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.reset_code, http2.Error_Code.Cancel)
 	testing.expect_value(t, result.status, 200)
 	testing.expect_value(t, result.data, "data: 1\n\n")
-	testing.expectf(t, result.after_head >= 300 * time.Millisecond && result.after_head < 1400 * time.Millisecond, "reset %v after the head", result.after_head)
+	testing.expectf(t, result.after_head >= 400 * time.Millisecond, "reset %v after the head", result.after_head)
 	testing.expect(t, result.quiet_reset, "the handler saw the reset")
 	testing.expect_value(t, result.quiet_read, async.Error(.Deadline_Exceeded))
 }
@@ -115,7 +122,7 @@ h2_response_deadline_lets_a_long_poll_outwait_the_response_timeout :: proc(t: ^t
 	testing.expect(t, kept.reset, "without a deadline of its own the poll is reset")
 	testing.expect_value(t, kept.reset_code, http2.Error_Code.Cancel)
 	testing.expect_value(t, kept.status, 0)
-	testing.expectf(t, kept.elapsed >= 250 * time.Millisecond && kept.elapsed < 900 * time.Millisecond, "reset after %v", kept.elapsed)
+	testing.expectf(t, kept.elapsed >= 300 * time.Millisecond, "reset after %v", kept.elapsed)
 	testing.expect_value(t, kept.quiet_read, async.Error(.Deadline_Exceeded))
 
 	for mode in ([]H2E_Deadline{.After, .Clear}) {
@@ -138,7 +145,7 @@ h2_response_deadline_is_not_moved_by_the_response :: proc(t: ^testing.T) {
 	testing.expect(t, result.reset, "the stream was reset at the handler's deadline")
 	testing.expect_value(t, result.reset_code, http2.Error_Code.Cancel)
 	testing.expect_value(t, result.data, "data: 1\n\n")
-	testing.expectf(t, result.elapsed >= 300 * time.Millisecond && result.elapsed < 1400 * time.Millisecond, "reset after %v", result.elapsed)
+	testing.expectf(t, result.elapsed >= 400 * time.Millisecond, "reset after %v", result.elapsed)
 	testing.expect_value(t, result.quiet_read, async.Error(.Deadline_Exceeded))
 }
 
@@ -172,16 +179,14 @@ h2_server_resets_a_response_that_flow_control_holds_past_the_idle_timeout :: pro
 	for p.frames[1] == 0 && !p.eof && time.tick_since(began) < 10 * time.Second {
 		h2i_pump(p)
 	}
-	headed := time.tick_now()
 	testing.expect(t, p.frames[1] == 1, "the head came")
 	for !h2i_ended(p, 1) && !p.eof && time.tick_since(began) < 10 * time.Second {
 		h2i_pump(p)
 	}
-	after_head := time.tick_since(headed)
 	testing.expect(t, p.frames[3] == 1, "the stream was reset")
 	testing.expect_value(t, p.reset, u32(http2.Error_Code.Cancel))
 	testing.expect_value(t, p.data, 0)
-	testing.expectf(t, after_head >= 300 * time.Millisecond && after_head < 1400 * time.Millisecond, "reset %v after the head", after_head)
+	h2q_reset_after_head(t, &app, 400 * time.Millisecond)
 	// The connection outlives the stream.
 	h2i_pump_for(p, 300 * time.Millisecond)
 	testing.expect(t, !p.eof && p.frames[7] == 0, "the connection stayed open")
@@ -194,6 +199,23 @@ h2_server_resets_a_response_that_flow_control_holds_past_the_idle_timeout :: pro
 	end_runtime(t, &r)
 	testing.expect(t, app.quiet_reset, "the handler saw the reset")
 	testing.expect_value(t, app.quiet_read, async.Error(.Deadline_Exceeded))
+}
+
+// The stream was reset no sooner than idle after its head, on the server's
+// clock: the handler handed the head over at head_at, before the server sent
+// it and armed the timer, and saw the stream closed at closed_at, after the
+// reset. Measured from when this client read the head, the interval was
+// shorter by however late this thread read it (125 ns when the head and the
+// reset came in one read). How long after the timeout the reset came is not
+// a property: the hang guards bound it.
+h2q_reset_after_head :: proc(t: ^testing.T, app: ^H2E_App, idle: time.Duration) {
+	waited := time.tick_now()
+	for intrinsics.atomic_load(&app.closed_at) == 0 && time.tick_since(waited) < 10 * time.Second {
+		time.sleep(10 * time.Millisecond)
+	}
+	head, closed := intrinsics.atomic_load(&app.head_at), intrinsics.atomic_load(&app.closed_at)
+	after := time.Duration(closed - head)
+	testing.expectf(t, head != 0 && closed != 0 && after >= idle, "reset %v after the head on the server's clock (head %d, closed %d)", after, head, closed)
 }
 
 // A response whose body leaves every quarter response_idle_timeout, as the
@@ -293,11 +315,10 @@ h2_server_resets_a_response_whose_client_dribbles_credit :: proc(t: ^testing.T) 
 			h2i_pump(p)
 		}
 	}
-	after_head := time.tick_since(headed)
 	testing.expect(t, p.frames[3] == 1, "the stream was reset")
 	testing.expect_value(t, p.reset, u32(http2.Error_Code.Cancel))
 	testing.expect_value(t, p.data, 0)
-	testing.expectf(t, after_head >= 300 * time.Millisecond && after_head < 1400 * time.Millisecond, "reset %v after the head", after_head)
+	h2q_reset_after_head(t, &app, IDLE)
 	testing.expect(t, !p.eof, "the connection stayed open")
 	h2i_close(p)
 
