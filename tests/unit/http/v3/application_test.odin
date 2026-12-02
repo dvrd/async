@@ -2871,6 +2871,69 @@ h3_request_after_shutdown_began_is_rejected :: proc(t: ^testing.T) {
 	bench_close(b, slot)
 }
 
+// A settled QUIC connection whose server end is s.transport: s is then an
+// adopted Live over the simulated link, and the client end writes to it.
+open_live_pair :: proc(t: ^testing.T, s: ^Live) -> ^Pair {
+	p := new(Pair)
+	p.flight = build_flight(t)
+	p.client = new(quic.Connection)
+	p.server = &s.transport
+	local := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	peer := [?]u8{8, 7, 6, 5, 4, 3, 2, 1}
+	assert(
+		quic.connection_init(
+			p.client,
+			{
+				role = quic.Role.Client,
+				local_cid = local[:],
+				peer_cid = peer[:],
+				material = material_of(p.flight),
+				limits = wide_limits(),
+				max_datagram = 1200,
+			},
+		) ==
+		.None,
+	)
+	assert(
+		quic.connection_init(
+			p.server,
+			{
+				role = quic.Role.Server,
+				local_cid = peer[:],
+				peer_cid = local[:],
+				material = material_of(p.flight),
+				limits = wide_limits(),
+				max_datagram = 1200,
+			},
+		) ==
+		.None,
+	)
+	_ = quic.refuse_zero_rtt(p.client)
+	_ = quic.refuse_zero_rtt(p.server)
+	p.slots = make([]sim.Packet_Slot, 64)
+	p.payloads = make([]u8, 64 * 1200)
+	p.timers = make([]sim.Timer_Slot, 16)
+	assert(sim.init(&p.link, p.slots, p.payloads, 1200, p.timers) == .None)
+	pair_settle(t, p)
+	assert(quic.established(p.server))
+	s.adopted = true
+
+	return p
+}
+
+// Frees what open_live_pair made. The Live owns its transport.
+close_live_pair :: proc(p: ^Pair) {
+	sim.destroy(&p.link)
+	delete(p.slots)
+	delete(p.payloads)
+	delete(p.timers)
+	quic.connection_destroy(p.client)
+	quic.connection_destroy(p.server)
+	free(p.client)
+	free_flight(p.flight)
+	free(p)
+}
+
 // A released response's tail whose FIN already left but was not acknowledged
 // is reset when the minimum-progress rule runs out, not the connection:
 // RESET_STREAM abandons a stream in Data Sent (RFC 9000 section 3.1), and the

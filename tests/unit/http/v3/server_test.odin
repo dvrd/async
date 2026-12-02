@@ -657,3 +657,28 @@ h3_live_server_refuses_a_client_push_stream :: proc(t: ^testing.T) {
 	testing.expect(t, !live_h3_stream(s, slot) && s.dead)
 	testing.expectf(t, strings.contains(s.reason, "H3_Stream_Creation_Error"), "closed for %q", s.reason)
 }
+
+// A connection a local deadline closed keeps answering the peer: its
+// datagrams reach the transport, which owes the retained CONNECTION_CLOSE on
+// the 1st, 2nd, 4th, ... of them (RFC 9000 section 10.2.1), as it does for a
+// connection die ended. A lost close then costs the peer one round trip.
+@(test)
+h3_deadline_closed_connection_answers_datagrams_with_its_close :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	s := new(Live)
+	defer free(s)
+	p := open_live_pair(t, s)
+	defer close_live_pair(p)
+	live_deadline_close(s)
+	assert(s.timeout_closing && !s.dead)
+	// The transport seals the close on its next pump and keeps it.
+	packet: [1200]u8
+	n, pe := quic.pump(&s.transport, transport_now(), packet[:])
+	assert(pe == .None && n > 0)
+	assert(s.transport.phase == .Draining && s.transport.closing_len > 0)
+	datagram := [?]u8{0x40, 1, 2, 3, 4, 5, 6, 7}
+	live_ingest(s, datagram[:])
+	testing.expect_value(t, s.transport.closing_received, 1)
+	testing.expect(t, !s.transport.closing_due, "the close owed for the datagram was not written again")
+	testing.expect(t, !s.dead && s.timeout_closing, s.reason)
+}

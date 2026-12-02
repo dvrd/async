@@ -1022,6 +1022,16 @@ live_ingest :: proc(state: ^Live, datagram: []u8) {
 	for at < len(datagram) && !state.dead {
 		view, consumed, err := quic.packet_decode_v1(datagram[at:], LIVE_SCID_LEN)
 
+		// The closing state answers the peer's datagrams with the retained
+		// CONNECTION_CLOSE (RFC 9000 section 10.2.1): the transport counts
+		// each one and owes the close again on the 1st, 2nd, 4th, ... of
+		// them, as live_closing_ingest gives it those of a connection die
+		// ended. A lost close then costs the peer one round trip, not its
+		// idle timeout.
+		if state.adopted {
+			_ = quic.ingest(&state.transport, transport_now(), state.transport.model.path, datagram)
+		}
+
 		if err == .Unsupported_Version {
 			if state.have_peer {
 				_ = version_negotiation_reply(state.socket, state.peer, datagram[at:])
