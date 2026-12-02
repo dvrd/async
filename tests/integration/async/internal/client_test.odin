@@ -176,7 +176,11 @@ client_test_resume :: proc(data: rawptr) -> Resume_Result {
 			run.round += 1
 			continue
 		}
-		if !run.skip_body {
+		if run.skip_body {
+			// The drain takes only what already arrived: give the body,
+			// which the server may write after the head, time to come.
+			time.sleep(50 * time.Millisecond)
+		} else {
 			buffer: [8]u8
 			n, read := client_exchange_read(&run.x, buffer[:])
 			for read == nil {
