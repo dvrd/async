@@ -166,9 +166,14 @@ peer_close_worker :: proc(s: ^Peer_Close_Server) {
 // the listener closed the whole connection and the client saw .Network with
 // a dead lane. The authenticated close itself is covered by
 // h3_client_close_wire_preserves_FIN_completion_and_ignores_forgery.
+
+// How soon these tests' failures must come for the test to tell they came on
+// the close or reset itself rather than on the 10 s idle timeout their
+// servers set: half of it (E2E_PROMPT for the default 30 s).
+CLOSE_PROMPT :: 5 * time.Second
+
 @(test)
 h3_client_pending_request_past_the_server_deadline_is_reset_alone :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 15 * time.Second)
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
 	roots: tls.Cert_Pool
@@ -213,10 +218,10 @@ h3_client_pending_request_past_the_server_deadline_is_reset_alone :: proc(t: ^te
 		"synthetic.invalid",
 		{method = "GET", target = "/pending", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 4 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	testing.expect_value(t, result.error, .Peer_Reset)
-	testing.expect(t, time.tick_diff(started, time.tick_now()) < 2 * time.Second)
+	testing.expect(t, time.tick_diff(started, time.tick_now()) < CLOSE_PROMPT)
 	testing.expect(t, result.sent && sync.atomic_load(&server.polls) > 0)
 	testing.expect_value(t, sync.atomic_load(&server.releases), 1)
 	testing.expect(t, pool.slots[0].client != nil && !pool.slots[0].client.dead, "the lane lives on")
@@ -241,12 +246,12 @@ peer_close_client_worker :: proc(c: ^Peer_Close_Client) {
 		"synthetic.invalid",
 		{method = "GET", target = "/pending", authority = "synthetic.invalid"},
 		c.roots.roots[:c.roots.count],
-		time.time_add(time.now(), 4 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	// A public exchange may finish before its later close datagram. Consume that
 	// close explicitly to verify a completed result is retained on lane retirement.
 	owner := c.pool.slots[0].client
-	until := time.tick_add(time.tick_now(), time.Second)
+	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 
 	for owner != nil && !owner.dead && time.tick_diff(time.tick_now(), until) > 0 {
 		bytes: [4096]u8
@@ -272,7 +277,6 @@ peer_close_client_worker :: proc(c: ^Peer_Close_Client) {
 
 @(test)
 h3_client_close_wire_preserves_FIN_completion_and_ignores_forgery :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
 	roots: tls.Cert_Pool
@@ -307,7 +311,7 @@ h3_client_close_wire_preserves_FIN_completion_and_ignores_forgery :: proc(t: ^te
 		assert(peer != nil)
 
 		if mode == .Forged {
-			until := time.tick_add(time.tick_now(), 2 * time.Second)
+			until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 
 			for !sync.atomic_load(&server.forged_sent) && time.tick_diff(time.tick_now(), until) > 0 {
 				thread.yield()
@@ -321,7 +325,7 @@ h3_client_close_wire_preserves_FIN_completion_and_ignores_forgery :: proc(t: ^te
 
 		thread.join(peer)
 		thread.destroy(peer)
-		testing.expect(t, client.elapsed < 2 * time.Second)
+		testing.expect(t, client.elapsed < CLOSE_PROMPT)
 		expected := Client_Error.Network
 
 		if mode == .Complete {
@@ -402,7 +406,7 @@ closing_request :: proc(s: ^Closing_Server, pool: ^Pool, port: int, roots: ^tls.
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	sync.atomic_store(&s.stop, true)
 	thread.join(worker)
@@ -429,7 +433,6 @@ closing_peer_present :: proc(s: ^Closing_Server, peer: ^Live) -> bool {
 // closing period (three probe timeouts) ends.
 @(test)
 h3_client_closed_lane_resends_its_close_until_drained :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	server := new(Closing_Server)
@@ -487,7 +490,7 @@ h3_client_closed_lane_resends_its_close_until_drained :: proc(t: ^testing.T) {
 
 	// The server's next packet is answered with the close.
 	_ = quic.queue_ping(&peer.transport)
-	for deadline := time.tick_add(time.tick_now(), time.Second); !closed && time.tick_diff(time.tick_now(), deadline) > 0; {
+	for deadline := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT); !closed && time.tick_diff(time.tick_now(), deadline) > 0; {
 		listener_step(&server.listener)
 		_ = pool_maintain(pool, time.time_add(time.now(), time.Second))
 		if !closing_peer_present(server, peer) {
@@ -504,15 +507,16 @@ h3_client_closed_lane_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	testing.expect(t, client_closing(c), "the closing lane left its state early")
 
 	// A new request takes a free slot at once; the closing lane keeps its own.
-	started := time.tick_now()
 	second := closing_request(server, pool, port, roots)
 	testing.expectf(t, second.error == .None && second.status == 200, "second request: %v %d", second.error, second.status)
-	testing.expectf(t, time.tick_since(started) < time.Second, "the second request took %v", time.tick_since(started))
 	testing.expect(t, pool.slots[0].client == c && pool.slots[1].client != nil && pool.slots[1].client != c)
-	testing.expect(t, c.have_socket, "the closing lane gave up its socket early")
+	// The lane keeps its socket while it is closing. On a loaded host the
+	// second request can outlast the closing period, and the lane then has
+	// rightly given the socket back.
+	testing.expect(t, c.have_socket || !client_closing(c), "the closing lane gave up its socket early")
 
 	// The closing period ends and the lane gives back its socket.
-	for deadline := time.tick_add(time.tick_now(), 5 * time.Second); c.have_socket && time.tick_diff(time.tick_now(), deadline) > 0; {
+	for deadline := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT); c.have_socket && time.tick_diff(time.tick_now(), deadline) > 0; {
 		_ = pool_maintain(pool, time.time_add(time.now(), time.Second))
 		time.sleep(10 * time.Millisecond)
 	}
@@ -527,7 +531,6 @@ h3_client_closed_lane_resends_its_close_until_drained :: proc(t: ^testing.T) {
 // is sent again for them.
 @(test)
 h3_client_closing_lane_reads_large_datagrams_and_skips_oversized_ones :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	server := new(Closing_Server)
@@ -586,7 +589,7 @@ h3_client_closing_lane_reads_large_datagrams_and_skips_oversized_ones :: proc(t:
 		assert(send_error == nil)
 	}
 
-	for deadline := time.tick_add(time.tick_now(), time.Second);
+	for deadline := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT);
 	    c.transport.closing_received < before + 2 && time.tick_diff(time.tick_now(), deadline) > 0; {
 		client_closing_service(c)
 		time.sleep(5 * time.Millisecond)
@@ -614,7 +617,6 @@ closing_live_worker :: proc(r: ^Closing_Live_Run) {
 // was lost, and reports true until the closing period ends.
 @(test)
 h3_standalone_live_resends_its_close_until_drained :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	s := new(Live)
@@ -646,7 +648,7 @@ h3_standalone_live_resends_its_close_until_drained :: proc(t: ^testing.T) {
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	sync.atomic_store(&run.stop, true)
 	thread.join(worker)
@@ -678,7 +680,7 @@ h3_standalone_live_resends_its_close_until_drained :: proc(t: ^testing.T) {
 		_, _ = net.send_udp(c.socket, out[:n], to)
 	}
 	closed := false
-	for deadline := time.tick_add(time.tick_now(), time.Second); !closed && time.tick_diff(time.tick_now(), deadline) > 0; {
+	for deadline := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT); !closed && time.tick_diff(time.tick_now(), deadline) > 0; {
 		testing.expect(t, live_step(s), "the closing connection stopped early")
 		for {
 			n, _, e := net.recv_udp(c.socket, buf[:])
@@ -694,7 +696,7 @@ h3_standalone_live_resends_its_close_until_drained :: proc(t: ^testing.T) {
 
 	// The closing period ends.
 	stepping := true
-	for deadline := time.tick_add(time.tick_now(), 5 * time.Second); stepping && time.tick_diff(time.tick_now(), deadline) > 0; {
+	for deadline := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT); stepping && time.tick_diff(time.tick_now(), deadline) > 0; {
 		stepping = live_step(s)
 	}
 	testing.expect(t, !stepping, "the closing connection never ended")

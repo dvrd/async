@@ -4,6 +4,7 @@ package http3
 // drives again, and acknowledges them together; and it reports more to do
 // when its pushed upload ran dry on a step, so its owner can refill it.
 
+import "core:sync"
 import "core:testing"
 import "core:time"
 
@@ -25,7 +26,7 @@ nb_trickle_next :: proc(data: rawptr, dst: []u8) -> (int, Upload_Status) {
 }
 
 // Steps x until its request is on the wire and a step finds the lane idle.
-nb_settle :: proc(x: ^Pool_Exchange, budget: time.Duration = 5 * time.Second) -> bool {
+nb_settle :: proc(x: ^Pool_Exchange, budget: time.Duration = E2E_EXCHANGE_WAIT) -> bool {
 	until := time.time_add(time.now(), budget)
 	for time.diff(time.now(), until) > 0 {
 		done, idle, _ := pool_exchange_step(x)
@@ -48,7 +49,6 @@ nb_settle :: proc(x: ^Pool_Exchange, budget: time.Duration = 5 * time.Second) ->
 // silent while it waits.
 @(test)
 nonblocking_lane_is_not_idle_when_its_upload_ran_dry :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 	if !e2e_start(t, f) {
@@ -74,7 +74,7 @@ nonblocking_lane_is_not_idle_when_its_upload_ran_dry :: proc(t: ^testing.T) {
 		upload    = &upload,
 	}
 	x: Pool_Exchange
-	deadline := time.time_add(time.now(), 10 * time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	roots := f.roots.roots[:f.roots.count]
 	begun := pool_exchange_begin(pool, &x, e2e_endpoint(f), "synthetic.invalid", request, roots, deadline, false, nil)
 	if !testing.expectf(t, begun == .None, "begin: %v", begun) {
@@ -101,7 +101,6 @@ nonblocking_lane_is_not_idle_when_its_upload_ran_dry :: proc(t: ^testing.T) {
 // ACK for each.
 @(test)
 nonblocking_lane_takes_in_waiting_datagrams_together :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 	if !e2e_start(t, f) {
@@ -118,7 +117,7 @@ nonblocking_lane_takes_in_waiting_datagrams_together :: proc(t: ^testing.T) {
 		authority = "synthetic.invalid",
 	}
 	x: Pool_Exchange
-	deadline := time.time_add(time.now(), 10 * time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	roots := f.roots.roots[:f.roots.count]
 	begun := pool_exchange_begin(pool, &x, e2e_endpoint(f), "synthetic.invalid", request, roots, deadline, false, nil)
 	if !testing.expectf(t, begun == .None, "begin: %v", begun) {
@@ -136,8 +135,32 @@ nonblocking_lane_takes_in_waiting_datagrams_together :: proc(t: ^testing.T) {
 		return
 	}
 
-	// The server's flight waits on the socket.
-	time.sleep(100 * time.Millisecond)
+	// The server's flight waits on the socket: the server has sent at least
+	// two more 1-RTT packets than when the request went out (its congestion
+	// window allows ten before any ACK), and loopback delivers what it sent.
+	// A fixed 100 ms was not always enough for the server's thread to run.
+	server_sent :: proc(f: ^E2E) -> u64 {
+		sync.lock(&f.lock)
+		defer sync.unlock(&f.lock)
+		sent := u64(0)
+
+		for peer in f.listener.peers {
+			if peer != nil && !peer.dead {
+				sent = max(sent, peer.transport.model.spaces[2].next_send)
+			}
+		}
+
+		return sent
+	}
+
+	sent_before := server_sent(f)
+	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+
+	for server_sent(f) < sent_before + 2 && time.diff(time.now(), until) > 0 {
+		time.sleep(time.Millisecond)
+	}
+
+	testing.expectf(t, server_sent(f) >= sent_before + 2, "the server sent %d packets of its flight", server_sent(f) - sent_before)
 	before_in := c.datagrams_in
 	before_sent := c.transport.model.spaces[2].next_send
 	testing.expect(t, client_pump(c) && !c.dead)

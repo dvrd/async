@@ -191,7 +191,6 @@ goaway_lane_close :: proc(pool: ^Pool) -> (code: u64, application, closed: bool)
 
 @(test)
 h3_client_goaway_faults :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 
 	for fault in Goaway_Fault {
 		s := new(Goaway_Server)
@@ -232,7 +231,7 @@ h3_client_goaway_faults :: proc(t: ^testing.T) {
 			"synthetic.invalid",
 			request,
 			roots.roots[:roots.count],
-			time.time_add(time.now(), 5 * time.Second),
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		)
 		elapsed := time.tick_since(start)
 		reason := string(result.reason[:result.reason_len])
@@ -258,7 +257,7 @@ h3_client_goaway_faults :: proc(t: ^testing.T) {
 				"synthetic.invalid",
 				{method = "GET", target = "/health", authority = "synthetic.invalid"},
 				roots.roots[:roots.count],
-				time.time_add(time.now(), 5 * time.Second),
+				time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 			)
 			testing.expectf(
 				t,
@@ -298,7 +297,7 @@ h3_client_goaway_faults :: proc(t: ^testing.T) {
 		case .Graceful:
 			testing.expectf(t, result.error == .None && result.status == 200, "%v: error=%v", fault, result.error)
 			pool_drain(pool)
-			deadline := time.time_add(time.now(), 3 * time.Second)
+			deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 
 			for pool_pending(pool) && time.diff(time.now(), deadline) > 0 {
 				_ = pool_maintain(pool, deadline)
@@ -318,12 +317,15 @@ h3_client_goaway_faults :: proc(t: ^testing.T) {
 				application,
 				code,
 			)
-			// Let the server read the last datagrams.
-			time.sleep(50 * time.Millisecond)
+			// The server reads the last datagrams when its thread next runs.
+			for until := time.tick_now(); !sync.atomic_load(&s.client_goaway) && time.tick_since(until) < E2E_EXCHANGE_WAIT; {
+				time.sleep(time.Millisecond)
+			}
+
 			testing.expectf(t, sync.atomic_load(&s.client_goaway), "%v: the server never read the client's GOAWAY", fault)
 		}
 
-		testing.expectf(t, elapsed < 4 * time.Second, "%v: took %v", fault, elapsed)
+		testing.expectf(t, elapsed < E2E_PROMPT, "%v: took %v", fault, elapsed)
 		pool_close(pool)
 		free(pool)
 		tls.cert_pool_destroy(&roots)
