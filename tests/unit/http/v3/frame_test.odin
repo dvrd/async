@@ -1243,6 +1243,24 @@ h3_section_check_request_malformed :: proc(t: ^testing.T) {
 	}
 }
 
+// te is connection-specific; the one exception RFC 9114 section 4.2 makes is
+// te: trailers in a request. In a response or a trailer section it is
+// malformed whatever its value, as http.response_header_forbidden_h2_h3 says
+// of the fields this endpoint sends.
+@(test)
+h3_section_check_refuses_te_outside_a_request :: proc(t: ^testing.T) {
+	for value in ([]string{"trailers", "gzip"}) {
+		response := [2]Field{{":status", "200", false}, {"te", value, false}}
+		testing.expectf(t, test_error(section_check(response[:], .Response)) == Error_Code.H3_Message_Error, "response te: %s", value)
+		trailer := [1]Field{{"te", value, false}}
+		testing.expectf(t, test_error(section_check(trailer[:], .Trailer)) == Error_Code.H3_Message_Error, "trailer te: %s", value)
+		testing.expectf(t, test_error(trailers_check(trailer[:])) == Error_Code.H3_Message_Error, "trailers_check te: %s", value)
+	}
+
+	request := [5]Field{{":method", "GET", false}, {":scheme", "https", false}, {":authority", "example.org", false}, {":path", "/", false}, {"te", "trailers", false}}
+	testing.expect_value(t, test_error(section_check(request[:], .Request)), nil)
+}
+
 // Host equal to :authority under the normalisation of RFC 3986 (case,
 // escaped unreserved bytes, IPv6 literal form, the scheme's default port),
 // and the other syntax a request may use, are accepted.

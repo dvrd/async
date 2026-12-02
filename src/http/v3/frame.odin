@@ -659,7 +659,11 @@ section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allo
 		case "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade":
 			return stream_error(.H3_Message_Error)
 		case "te":
-			if field.value != "trailers" {
+			// A connection-specific field like the ones above, with one
+			// exception: a request may carry te: trailers (RFC 9114 section
+			// 4.2). In a response or a trailer section it is malformed
+			// whatever its value.
+			if kind != .Request || field.value != "trailers" {
 				return stream_error(.H3_Message_Error)
 			}
 		case "host":
