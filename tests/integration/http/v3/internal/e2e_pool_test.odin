@@ -230,11 +230,19 @@ e2e_early_policy :: proc(data: rawptr, request: ^Server_Request) -> bool {
 	return request.method == "GET"
 }
 
+// How long one exchange of the resumption scenario, or the wait for its
+// ticket, may take: a hang guard. A loaded host delays both ends enough that
+// a handshake flight goes unacknowledged past its probe timeout; the
+// spurious PTO is answered and the exchange goes on. At load 215-300, 36 of
+// 100 runs of the 30000-byte early POST took such a PTO and the slowest
+// exchange took 0.94 s; a full `task test` at load 165, with the host far
+// slower still, saw one exceed the former 4 s.
+E2E_RESUMPTION_WAIT :: 30 * time.Second
+
 // Scenario 7d: resumption through the session cache on a second connection,
 // with the request sent as early data.
 @(test)
 e2e_resumption_and_early_data_across_two_connections :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	keys: tls.Server_Ticket_Keys
 	assert(tls.server_ticket_keys_init(&keys) == nil)
 	defer tls.server_ticket_keys_close(&keys)
@@ -265,11 +273,11 @@ e2e_resumption_and_early_data_across_two_connections :: proc(t: ^testing.T) {
 	defer free(result)
 	first := new(Pool)
 	defer free(first)
-	e2e_exchange(f, first, {method = "GET", target = "/fix/300", session_cache = &cache, early_data = true}, budget = 4 * time.Second, result = result)
+	e2e_exchange(f, first, {method = "GET", target = "/fix/300", session_cache = &cache, early_data = true}, budget = E2E_RESUMPTION_WAIT, result = result)
 	testing.expectf(t, result.error == .None && result.body_len == 300, "first connection: %v %q", result.error, e2e_reason(result))
 	testing.expect(t, !result.resumed && !result.early_sent && !result.early_accepted, "the first connection claims resumption")
 	// The ticket follows the handshake.
-	until := time.time_add(time.now(), 2 * time.Second)
+	until := time.time_add(time.now(), E2E_RESUMPTION_WAIT)
 
 	for tls.session_cache_lookup(&cache, "synthetic.invalid", time.now()) == nil && time.diff(time.now(), until) > 0 {
 		e2e_pump(first)
@@ -308,7 +316,7 @@ e2e_resumption_and_early_data_across_two_connections :: proc(t: ^testing.T) {
 			early_data    = c.early,
 			body          = data[:c.size],
 		}
-		e2e_exchange(f, pool, request, budget = 4 * time.Second, result = result)
+		e2e_exchange(f, pool, request, budget = E2E_RESUMPTION_WAIT, result = result)
 		what := fmt.tprintf("resumed connection %d (%s, early %v)", index, c.method, c.early)
 		ok := testing.expectf(t, result.error == .None && result.status == 200, "%s: %v %q status %d", what, result.error, e2e_reason(result), result.status)
 
@@ -341,7 +349,7 @@ e2e_resumption_and_early_data_across_two_connections :: proc(t: ^testing.T) {
 		}
 
 		// The lane carries on after its early request.
-		e2e_exchange(f, pool, {method = "POST", target = "/sum", body = data[:2000], session_cache = &cache}, budget = 4 * time.Second, result = result)
+		e2e_exchange(f, pool, {method = "POST", target = "/sum", body = data[:2000], session_cache = &cache}, budget = E2E_RESUMPTION_WAIT, result = result)
 		e2e_upload_check(t, result, what, 2000, e2e_sum(data[:2000]))
 		testing.expectf(t, result.requests == 2 && result.handshakes == 1, "%s: follow-up was request %d, handshakes %d", what, result.requests, result.handshakes)
 		e2e_expect_idle(t, f, pool, what)
