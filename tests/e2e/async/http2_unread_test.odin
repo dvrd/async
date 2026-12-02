@@ -39,6 +39,8 @@ H2U_State :: struct {
 	released:  bool,
 	sunk:      int,
 	read:      [H2U_MAX_UNREAD]int,
+	// When the last /later was read whole.
+	last_read: time.Tick,
 	// /ignore requests answered.
 	ignored:   int,
 }
@@ -130,6 +132,7 @@ h2u_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	switch path {
 	case "/later":
 		s.read[req.index] = req.received
+		s.last_read = time.tick_now()
 		_ = async.response_text(w, 200, fmt.bprint(out[:], req.received))
 	case "/trail":
 		trailers := async.request_trailers(r)
@@ -205,10 +208,15 @@ h2u_run :: proc(t: ^testing.T, tls: bool, jobs: []UC_Job, state: ^H2U_State) {
 H2U_FULL_DELAY :: 500 * time.Millisecond
 H2U_RELEASE_DELAY :: 1500 * time.Millisecond
 
-// How long past the release the read upload or response may take: 5 s, well
-// inside its 30 s deadline. Under the address sanitizer the TLS upload beside
-// sixteen full unread ones took 8.1 s, so there it is 20 s, still short of
-// the deadline a stall behind the unread streams would run into.
+// How long the read upload or response may take, or, with the window full,
+// how long past the last unread upload it may end: 5 s, well inside its 30 s
+// deadline. Under the address sanitizer the TLS upload beside sixteen full
+// unread ones took 8.1 s, so there it is 20 s, still short of the deadline a
+// stall behind the unread streams would run into. With the window full it is
+// not measured from the release: the release lets sixteen 2 MiB uploads go
+// beside the read one, and the 36 MiB took 16 to 25 s over TLS on a host
+// running a few hundred threads, which says nothing of a stall; the read one
+// shares the connection with them and ends with them.
 H2U_READ_LIMIT :: 20 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 5 * time.Second
 
 // The server leaves uploads of the given sizes unread while it reads one of
@@ -242,8 +250,13 @@ h2u_server_case :: proc(t: ^testing.T, tls: bool, unread: []int, full: bool) {
 	reader := &jobs[0]
 	elapsed := time.tick_diff(reader.began, reader.ended)
 	log.infof("server, tls %v, unread %v: the read 4 MiB upload took %v", tls, unread, elapsed)
-	limit := H2U_READ_LIMIT if !full else H2U_RELEASE_DELAY + H2U_READ_LIMIT
-	testing.expectf(t, state.sunk == H2U_READ && elapsed < limit, "tls %v, unread %v: the read upload: %d octets in %v", tls, unread, state.sunk, elapsed)
+	if full {
+		after := time.tick_diff(state.last_read, reader.ended)
+		read := state.last_read != {}
+		testing.expectf(t, state.sunk == H2U_READ && read && after < H2U_READ_LIMIT, "tls %v, unread %v: the read upload: %d octets, %v after the unread ones (read %v)", tls, unread, state.sunk, after, read)
+	} else {
+		testing.expectf(t, state.sunk == H2U_READ && elapsed < H2U_READ_LIMIT, "tls %v, unread %v: the read upload: %d octets in %v", tls, unread, state.sunk, elapsed)
+	}
 	for size, i in unread {
 		testing.expectf(t, state.read[i] == size, "tls %v, unread %v: upload %d read %d", tls, unread, i, state.read[i])
 	}
