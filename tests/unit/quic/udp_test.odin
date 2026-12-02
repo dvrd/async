@@ -111,6 +111,51 @@ encode_transport_ack_adds_ecn_counts_once_marks_were_seen :: proc(t: ^testing.T)
 	testing.expect(t, !ok) // no room for the last count
 }
 
+// Every run the receive bitmap holds is acknowledged, not only the top one
+// (RFC 9000 section 13.2.3): after a gap the packets below it stay
+// acknowledged in later ACKs, so the loss of an earlier ACK does not make the
+// peer resend them. Runs from the largest down, with the gaps between them.
+@(test)
+encode_transport_ack_carries_every_range_of_the_bitmap :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	sp := &c.model.spaces[2]
+	sp.has_recv = true
+	sp.recv_base = 100
+	// Received: 100-101, 104, 107-109; 102-103 and 105-106 missing.
+	for pn in ([?]u64{100, 101, 104, 107, 108, 109}) {
+		sp.recv_bits |= u64(1) << uint(pn - 100)
+	}
+	m := new(Recovery)
+	defer free(m)
+	m^ = c.model
+	m.initialized = true
+	m.ack_pending[2] = true
+	lo, hi, ready := recovery_pending_ack(m, .Application)
+	testing.expect(t, ready && lo == 107 && hi == 109)
+	frame: [ACK_FRAME_MAX]u8
+	n, ok := encode_transport_ack(c, frame[:], 0, 2, hi, lo)
+	testing.expect(t, ok)
+	parsed, pok := parse_frames(frame[:n])
+	testing.expect(t, pok && parsed.ack)
+	testing.expect_value(t, parsed.ack_n, 3)
+	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{107, 109})
+	testing.expect_value(t, parsed.ack_ranges[1], [2]u64{104, 104})
+	testing.expect_value(t, parsed.ack_ranges[2], [2]u64{100, 101})
+
+	// The fullest bitmap, every other packet, with ECN counts at their widest,
+	// fits ACK_FRAME_MAX.
+	sp.recv_bits = 0x5555_5555_5555_5555
+	c.ecn.receive_valid[2] = true
+	c.ecn.received[2] = {ect0 = 1 << 61, ect1 = 1 << 61, ce = 1 << 61}
+	n, ok = encode_transport_ack(c, frame[:], 0, 2, 162, 162, 1 << 61)
+	testing.expect(t, ok)
+	parsed, pok = parse_frames(frame[:n])
+	testing.expect(t, pok && parsed.ack_ecn)
+	testing.expect_value(t, parsed.ack_n, 32)
+	testing.expect_value(t, parsed.ack_ranges[31], [2]u64{100, 100})
+}
+
 @(test)
 ecn_ack_validates_marks_and_signals_congestion :: proc(t: ^testing.T) {
 	c := new(Connection)

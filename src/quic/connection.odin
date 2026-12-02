@@ -2124,7 +2124,7 @@ send_done :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error
 		probe               = c.force_probe,
 	}
 	attach_ack(c, &req, .Application, now)
-	frame: [64]u8
+	frame: [ACK_FRAME_MAX + 64]u8
 	at, ok := encode_ack_if(c, frame[:], 0, req)
 	if !ok {
 		return 0, .Protocol
@@ -2173,7 +2173,7 @@ send_ping_in :: proc(c: ^Connection, now: i64, dst: []u8, space: Space) -> (int,
 		probe     = c.force_probe,
 	}
 	attach_ack(c, &req, space, now)
-	frame: [64]u8
+	frame: [ACK_FRAME_MAX + 64]u8
 	at, ok := encode_ack_if(c, frame[:], 0, req)
 	if !ok {
 		return 0, .Protocol
@@ -2262,7 +2262,7 @@ send_ack_only :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_E
 			ack_smallest = lo,
 			ack_delay    = recovery_pending_ack_delay(&c.model, space, now),
 		}
-		frame: [64]u8
+		frame: [ACK_FRAME_MAX]u8
 		at, ok := encode_transport_ack(c, frame[:], 0, int(space), hi, lo, ack_delay_field(req.ack_delay))
 		if !ok {
 			return 0, .Protocol, true

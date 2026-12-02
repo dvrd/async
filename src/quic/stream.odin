@@ -496,7 +496,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 				probe     = c.force_probe,
 			}
 			attach_ack(c, &req, .Application, now)
-			frame: [64]u8
+			frame: [ACK_FRAME_MAX + 64]u8
 			at, ok := encode_ack_if(c, frame[:], 0, req)
 			if ok {
 				at, ok = encode_limit(frame[:], at, 0x15, b.id)
@@ -648,7 +648,7 @@ send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 		probe = c.force_probe,
 	}
 	attach_ack(c, &req, .Application, now)
-	frame: [64]u8
+	frame: [ACK_FRAME_MAX + 64]u8
 	at, ok := encode_ack_if(c, frame[:], 0, req)
 	if !ok || len(frame) - at < 9 {
 		return 0, .Capacity
@@ -716,7 +716,7 @@ send_connection_limits :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Con
 		probe     = c.force_probe,
 	}
 	attach_ack(c, &req, .Application, now)
-	frame: [128]u8
+	frame: [ACK_FRAME_MAX + 64]u8
 	at, ok := encode_ack_if(c, frame[:], 0, req)
 	if ok && c.max_data_dirty {
 		at, ok = encode_limit(frame[:], at, 0x10, c.model.recv_max_data)
@@ -1547,8 +1547,10 @@ put_varint :: proc(dst: []u8, at: int, value: u64) -> (int, bool) {
 
 // encode_ack writes one ACK frame for largest down to smallest. delay is the ACK
 // Delay field as sent: microseconds scaled down by our ack_delay_exponent
-// (ack_delay_field).
-encode_ack :: proc(dst: []u8, start: int, largest, smallest: u64, delay: u64 = 0) -> (int, bool) {
+// (ack_delay_field). ranges are further acknowledged runs below smallest, each
+// {largest, smallest}, in descending order with at least one unacknowledged
+// packet between neighbours (RFC 9000 section 19.3.1).
+encode_ack :: proc(dst: []u8, start: int, largest, smallest: u64, delay: u64 = 0, ranges: [][2]u64 = nil) -> (int, bool) {
 	at := start
 	if largest < smallest || at >= len(dst) {
 		return at, false
@@ -1564,11 +1566,30 @@ encode_ack :: proc(dst: []u8, start: int, largest, smallest: u64, delay: u64 = 0
 	if !ok {
 		return at, false
 	}
-	at, ok = put_varint(dst, at, 0)
+	at, ok = put_varint(dst, at, u64(len(ranges)))
 	if !ok {
 		return at, false
 	}
-	return put_varint(dst, at, largest - smallest)
+	at, ok = put_varint(dst, at, largest - smallest)
+	if !ok {
+		return at, false
+	}
+	low := smallest
+	for r in ranges {
+		if r[0] < r[1] || low < 2 || r[0] > low - 2 {
+			return at, false
+		}
+		at, ok = put_varint(dst, at, low - r[0] - 2)
+		if !ok {
+			return at, false
+		}
+		at, ok = put_varint(dst, at, r[0] - r[1])
+		if !ok {
+			return at, false
+		}
+		low = r[1]
+	}
+	return at, true
 }
 
 encode_crypto :: proc(dst: []u8, start: int, offset: u64, data: []u8) -> (int, bool) {

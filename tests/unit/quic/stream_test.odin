@@ -23,6 +23,32 @@ ack_frame_carries_the_ack_delay :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.ack_delay, u64(0))
 }
 
+// encode_ack writes further ranges as gap and length pairs below the first
+// (RFC 9000 section 19.3.1), and refuses ranges that overlap, touch or climb.
+@(test)
+ack_frame_carries_further_ranges :: proc(t: ^testing.T) {
+	frame: [32]u8
+	ranges := [?][2]u64{{15, 12}, {5, 5}}
+	n, ok := encode_ack(frame[:], 0, 30, 20, 0, ranges[:])
+	testing.expect(t, ok)
+	// Type, largest, delay, count 2, first 10, gap 3 length 3, gap 5 length 0.
+	want := [?]u8{0x02, 30, 0, 2, 10, 3, 3, 5, 0}
+	testing.expect_value(t, n, len(want))
+	for b, i in want {
+		testing.expect_value(t, frame[i], b)
+	}
+	parsed, pok := parse_frames(frame[:n])
+	testing.expect(t, pok && parsed.ack_n == 3)
+	testing.expect_value(t, parsed.ack_ranges[1], [2]u64{12, 15})
+	testing.expect_value(t, parsed.ack_ranges[2], [2]u64{5, 5})
+	bad := [?][2]u64{{19, 18}}
+	_, ok = encode_ack(frame[:], 0, 30, 20, 0, bad[:])
+	testing.expect(t, !ok) // no packet between the ranges
+	bad = {{12, 15}}
+	_, ok = encode_ack(frame[:], 0, 30, 20, 0, bad[:])
+	testing.expect(t, !ok) // smallest above largest
+}
+
 @(test)
 encode_close_writes_the_error_code :: proc(t: ^testing.T) {
 	buf: [8]u8

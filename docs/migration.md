@@ -143,6 +143,10 @@ A websocket route that received an HTTP/2 or HTTP/3 extended CONNECT whose `:pro
 ### HTTP/3 accepts a QPACK table capacity setting at or above 2^32
 
 A peer that advertised `SETTINGS_QPACK_MAX_TABLE_CAPACITY` of 2^32 or more had its connection closed with H3_EXCESSIVE_LOAD, though RFC 9204 section 5 sets no upper bound on that value. The encoder needs the exact value to encode Required Insert Counts, so it could not be clamped; it is now kept whole: `v3.Encoder.peer_max_capacity` and `v3.Peer_Settings.qpack_max_table` are `u64`, and `v3.qpack_encode_required`, `v3.prefix_size` and `v3.prefix_write` take the maximum as `u64`. The table this endpoint uses stays `min(own capacity, peer's)`. **Hosts check:** nothing through `shared:async`; code that reads those `http/v3` fields converts from `u64`.
+### QUIC ACK frames carry every range received
+
+An ACK frame acknowledged only the newest run of packets, so after a gap the packets below it were acknowledged only by earlier ACKs; when those were lost the peer declared the packets lost and sent them again. Each ACK now carries every run the 64-packet receive window holds (RFC 9000 section 13.2.3), and ACKs still go out at once. `quic.encode_ack` takes an optional `ranges` argument for the runs below the first. **Hosts check:** nothing to change; fewer spurious retransmissions under reordering or loss.
+
 ### QUIC streams take turns on the wire
 
 The QUIC sender scanned its stream records from the first every time it built a packet, so a long response in a low slot went out whole before any later stream sent a byte: on HTTP/3 a large download held back every response opened after it until its window or credit ran out. The scan now starts at the slot after the last one served (round-robin). Each packet still carries one stream's frame. **Hosts check:** nothing to change; concurrent HTTP/3 responses on one connection now progress together.

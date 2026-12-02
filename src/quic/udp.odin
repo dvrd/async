@@ -302,6 +302,17 @@ ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: Parsed) {
 	}
 }
 
+// The largest ACK frame encode_transport_ack writes: type, Largest
+// Acknowledged, ACK Delay, the range count and the first range, at most one
+// octet each for the gaps and lengths of the 31 further ranges the receive
+// bitmap can hold, and the three ECN counts.
+@(private)
+ACK_FRAME_MAX :: 1 + 8 + 8 + 1 + 1 + 2 * (K_RECV_WINDOW / 2 - 1) + 3 * 8
+
+// encode_transport_ack writes the ACK for largest down to smallest and every
+// further run the space's receive bitmap holds below them (RFC 9000 section
+// 13.2.3), so packets past a gap are not acknowledged only by earlier ACKs
+// that may have been lost.
 @(private)
 encode_transport_ack :: proc(
 	c: ^Connection,
@@ -314,7 +325,31 @@ encode_transport_ack :: proc(
 	int,
 	bool,
 ) {
-	at, ok := encode_ack(dst, start, largest, smallest, delay)
+	ranges: [K_RECV_WINDOW / 2][2]u64
+	count := 0
+	sp := &c.model.spaces[space]
+	// The runs below smallest, when smallest is the bottom of a run inside the
+	// bitmap: each bit below it is a packet received or not.
+	if sp.has_recv && smallest > sp.recv_base && smallest - sp.recv_base < K_RECV_WINDOW {
+		i := int(smallest - sp.recv_base) - 1
+		if sp.recv_bits & (u64(1) << uint(i)) == 0 {
+			for i >= 0 && count < len(ranges) {
+				for i >= 0 && sp.recv_bits & (u64(1) << uint(i)) == 0 {
+					i -= 1
+				}
+				if i < 0 {
+					break
+				}
+				hi := i
+				for i >= 0 && sp.recv_bits & (u64(1) << uint(i)) != 0 {
+					i -= 1
+				}
+				ranges[count] = {sp.recv_base + u64(hi), sp.recv_base + u64(i + 1)}
+				count += 1
+			}
+		}
+	}
+	at, ok := encode_ack(dst, start, largest, smallest, delay, ranges[:count])
 	if !ok || !c.ecn.receive_valid[space] {
 		return at, ok
 	}
