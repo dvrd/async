@@ -325,7 +325,12 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 		for &entry in m.peer {
 			if entry.used && entry.sequence < m.peer_prior {
 				if e := queue_retirement(c, entry.sequence); e != .None {
-					return e
+					// Retirements owed past the CID_CONTROL_SLOTS this
+					// endpoint tracks, at least twice the limit it
+					// advertises, are CONNECTION_ID_LIMIT_ERROR (RFC 9000
+					// section 5.1.2), not a protocol violation.
+					c.reason = "connection id limit"
+					return .Protocol
 				}
 				withdraw_peer_binding(c, entry.sequence)
 				entry = {}
@@ -333,7 +338,8 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 		}
 		if f.sequence < m.peer_prior || peer_was_retired(c, f.sequence) {
 			if e := queue_retirement(c, f.sequence); e != .None {
-				return e
+				c.reason = "connection id limit"
+				return .Protocol
 			}
 			continue
 		}

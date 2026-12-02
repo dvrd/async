@@ -289,6 +289,32 @@ cid_limit_violation_closes_with_connection_id_limit_error :: proc(t: ^testing.T)
 	testing.expect_value(t, c.fail_code, u64(0x9))
 }
 
+// A peer that retires faster than this endpoint can acknowledge RETIRE_
+// CONNECTION_ID frames for exceeds the retirements it tracks (CID_CONTROL_
+// SLOTS, at least twice the active_connection_id_limit it advertises). RFC
+// 9000 section 5.1.2 lets that be CONNECTION_ID_LIMIT_ERROR (0x09), and it
+// was reported as PROTOCOL_VIOLATION.
+@(test)
+retirement_queue_overflow_closes_with_connection_id_limit_error :: proc(t: ^testing.T) {
+	c: Connection
+	cid_fixture(&c)
+	for &entry, i in c.migration.retire {
+		entry = {used = true, sequence = u64(100 + i)}
+	}
+	p := Parsed {
+		new_id_n = 1,
+	}
+	p.new_ids[0] = CID_Frame {
+		sequence = 1,
+		retire_prior_to = 1,
+		id = []u8{9, 9, 9, 9, 9, 9, 9, 9},
+		token = {0 = 1},
+	}
+	testing.expect_value(t, migration_receive(&c, 10, 1, .One_RTT, 1, p, c.local_cid[:8]), Connection_Error.Protocol)
+	testing.expect_value(t, c.phase, Connection_Phase.Failed)
+	testing.expect_value(t, c.fail_code, u64(0x9))
+}
+
 @(test)
 path_response_validates_sent_challenge_origin_on_any_arrival_path :: proc(t: ^testing.T) {
 	c: Connection
