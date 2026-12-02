@@ -676,9 +676,12 @@ h2_exchange_begin :: proc(
 // Sends a prefix of data as one DATA frame, at most the frame payload size
 // (16 KiB by default), and returns its length. One chunk is outstanding at a
 // time: .Pending until the previous one left (the client yields then).
-// .Wrong_Phase after h2_exchange_finish, past content_length, or on a
-// tunnel's exchange (write the tunnel); .EOF once the response ended first; .Handle_Closed once the stream
-// closed; the exchange's error after it failed.
+// .Wrong_Phase after h2_exchange_finish, once content_length was sent, or on
+// a tunnel's exchange (write the tunnel); .Invalid_Config for data longer
+// than what is left of content_length, nothing sent (the engine refuses the
+// frame before it is queued, as the HTTP/1.1 exchange refuses the write);
+// .EOF once the response ended first; .Handle_Closed once the stream closed;
+// the exchange's error after it failed.
 h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 	c, error := h2_exchange_client(x)
 	if error != nil {
