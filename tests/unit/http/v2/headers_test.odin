@@ -109,6 +109,34 @@ h2_headers_requests :: proc(t: ^testing.T) {
 	_, e = headers_validate(extended[:4], .Request, options); testing.expect_value(t, e, Error_Code.Protocol_Error)
 }
 
+// RFC 9113 section 8.3.1: a server SHOULD treat a request as malformed when
+// its Host identifies another entity than :authority. The owner kept that
+// (it guards against virtual-host confusion; Envoy routes on :authority
+// instead): a Host that names another host or port is a PROTOCOL_ERROR,
+// one that names the same entity, case and the scheme's default port
+// aside, passes.
+@(test)
+h2_headers_host_must_match_the_authority :: proc(t: ^testing.T) {
+	context.allocator = mem.panic_allocator()
+	request := [5]hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "one.example.com", false},
+		{":path", "/", false},
+		{"host", "", false},
+	}
+	for host in ([4]string{"two.example.com", "one.example.com:8443", "one.example.com.evil", "example.com"}) {
+		request[4].value = host
+		_, error := headers_validate(request[:], .Request)
+		testing.expectf(t, error == Error_Code.Protocol_Error, "host %q: %v", host, error)
+	}
+	for host in ([3]string{"one.example.com", "ONE.Example.COM", "one.example.com:443"}) {
+		request[4].value = host
+		_, error := headers_validate(request[:], .Request)
+		testing.expectf(t, error == nil, "host %q: %v", host, error)
+	}
+}
+
 @(test)
 h2_headers_malformed :: proc(t: ^testing.T) {
 	context.allocator = mem.panic_allocator()
