@@ -1276,23 +1276,23 @@ client_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	uc_site_stop(t, site)
 }
 
-// client_deadline_fires_while_the_server_stalls_the_head's deadline: 600 ms.
-// Under the address sanitizer, with the suite's other tests running beside
-// it, the HTTP/3 handshake alone took the half the attempt has, so the request
-// never reached the wire; the deadline is scaled there, not the assertions.
-// At 2.4 s the HTTP/2 connect still missed it on a loaded Linux host, so it is
-// 4.8 s, and UC_STALL_LIMIT, the bound on when the failure came, 10 s.
-UC_STALL_DEADLINE :: 4800 * time.Millisecond when .Address in ODIN_SANITIZER_FLAGS else 600 * time.Millisecond
-UC_STALL_LIMIT :: 10 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 5 * time.Second
+// client_deadline_fires_while_the_server_stalls_the_head's deadline. Its
+// connections are warm before it begins, so it has only the request's write
+// to cover, not a dial and a handshake, and it is past what a loaded host
+// stalls a task for: under 8 parallel copies beside the e2e suite the HTTP/3
+// handshake alone took more than the half of 600 ms the attempt had, and the
+// request never reached the wire. UC_STALL_LIMIT, the bound on when a failure
+// came, is a hang guard.
+UC_STALL_DEADLINE :: 10 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 5 * time.Second
+UC_STALL_LIMIT :: 60 * time.Second
 
 // The server stalls the response head (/hold): the exchange's deadline fires
 // on each protocol and the exchange fails with .Timeout, the same kind in the
-// Error and in client_exchange_failure (docs/errors.md row 15). The deadline
-// is UC_STALL_DEADLINE; HTTP/3 spends half of what remains on its attempt.
-// client_exchange_sent says nothing was on the wire right after the begin, and
-// that the request was on the wire (and no response) while the head was
-// awaited and at the failure: a failed request that reached the server is not
-// safely sent again.
+// Error and in client_exchange_failure (docs/errors.md row 15). Each client's
+// connection is opened by a /hello first. client_exchange_sent says nothing
+// was on the wire right after the begin, and that the request was on the
+// wire (and no response) while the head was awaited and at the failure: a
+// failed request that reached the server is not safely sent again.
 @(test)
 client_deadline_fires_while_the_server_stalls_the_head :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -1313,9 +1313,12 @@ client_deadline_fires_while_the_server_stalls_the_head :: proc(t: ^testing.T) {
 	}
 	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
 	jobs := [?]UC_Job {
-		{client = 0, method = .GET, path = "/hold", timeout = UC_STALL_DEADLINE},
-		{client = 1, method = .GET, path = "/hold", timeout = UC_STALL_DEADLINE},
-		{client = 2, method = .GET, path = "/hold", timeout = UC_STALL_DEADLINE},
+		{client = 0, method = .GET, path = "/hello"},
+		{client = 1, method = .GET, path = "/hello"},
+		{client = 2, method = .GET, path = "/hello"},
+		{client = 0, method = .GET, path = "/hold", timeout = UC_STALL_DEADLINE, after = 1},
+		{client = 1, method = .GET, path = "/hold", timeout = UC_STALL_DEADLINE, after = 2},
+		{client = 2, method = .GET, path = "/hold", timeout = UC_STALL_DEADLINE, after = 3},
 	}
 	run := UC_Runner {
 		port    = port,
@@ -1323,7 +1326,10 @@ client_deadline_fires_while_the_server_stalls_the_head :: proc(t: ^testing.T) {
 		jobs    = jobs[:],
 	}
 	uc_run(t, &run, &r)
-	for &j in jobs {
+	for &j in jobs[:3] {
+		testing.expectf(t, j.error == nil && j.status == 200, "%v: the warm-up answered: %v %d", expected[j.client], j.error, j.status)
+	}
+	for &j in jobs[3:] {
 		want := expected[j.client]
 		took := time.tick_diff(j.began, j.ended)
 		testing.expectf(t, j.error == .Deadline_Exceeded, "%v: %v", want, j.error)
