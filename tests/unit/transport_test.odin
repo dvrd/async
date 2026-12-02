@@ -144,6 +144,13 @@ tls_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 		e := error_from_tls(row.failure)
 		testing.expectf(t, e == row.want, "%v -> %v", row.failure, e)
 	}
+	// A core:net cause the engine kept as a whole net.Network_Error (a
+	// socket closed or shut down under it) is unpacked to itself (row 20),
+	// not reported as the peer breaking the protocol.
+	shut := error_from_tls(net.Network_Error(net.Shutdown_Error.Connection_Closed))
+	testing.expect_value(t, shut, net.Shutdown_Error.Connection_Closed)
+	closed := error_from_tls(net.Network_Error(net.TCP_Recv_Error.Connection_Closed))
+	testing.expect_value(t, closed, net.TCP_Recv_Error.Connection_Closed)
 }
 
 // The facade's declarations keep the shapes plans 021-024 build on.

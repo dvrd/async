@@ -870,6 +870,11 @@ error_from_tls :: proc(e: TLS_Error) -> Error {
 		return error_from_net(cause)
 	case net.Dial_Error:
 		return error_from_net(cause)
+	case net.Network_Error:
+		// A transport cause the engine kept whole (a socket's close or
+		// shutdown under it): core:net's value, as it reported it
+		// (docs/errors.md row 20), not a protocol failure.
+		return error_from_net(cause)
 	case tls_api.General_Error:
 		switch cause {
 		case .Invalid_Config, .Invalid_Input, .Invalid_Trust_Roots, .Invalid_SNI_Hostname:
