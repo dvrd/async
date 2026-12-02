@@ -513,6 +513,82 @@ h3_client_closed_lane_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	testing.expect(t, !c.adopted)
 }
 
+// A closing lane reads datagrams as large as it advertised (4096 octets, as
+// client_pump does), and one larger, which is no packet of this connection,
+// is dropped without ending the turn: the datagrams behind it still count
+// toward the closing rule (RFC 9000 section 10.2.1), so the retained close
+// is sent again for them.
+@(test)
+h3_client_closing_lane_reads_large_datagrams_and_skips_oversized_ones :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	server := new(Closing_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = closing_ok,
+		idle                 = {timeout = 30 * time.Second},
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := new(tls.Cert_Pool)
+	defer free(roots)
+	added, roots_error := tls.cert_pool_parse(roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem"))
+	assert(added && roots_error == nil)
+	defer tls.cert_pool_destroy(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+
+	first := closing_request(server, pool, port, roots)
+	if !testing.expectf(t, first.error == .None && first.status == 200, "setup request: %v %d", first.error, first.status) {
+		return
+	}
+	c := pool.slots[0].client
+	if !testing.expect(t, c != nil) {
+		return
+	}
+
+	// A closing period of about 1.6 s, long enough to watch on loopback.
+	c.transport.model.smoothed_rtt = 500
+	c.transport.model.rttvar = 0
+	_ = client_fail_code(c, .Protocol, "test close", .H3_Internal_Error)
+	if !testing.expect(t, client_closing(c), "the closed lane is not closing") {
+		return
+	}
+
+	// Whatever the server sent before the listener stopped is taken in first.
+	client_closing_service(c)
+	before := c.transport.closing_received
+	local, endpoint_error := net.bound_endpoint(c.socket)
+	assert(endpoint_error == nil)
+	local.address = net.IP4_Loopback
+	sender, sender_error := net.make_unbound_udp_socket(.IP4)
+	assert(sender_error == nil)
+	defer net.close(sender)
+	datagram: [5000]u8
+
+	// Larger than the old 2 KiB buffer, larger than what the client
+	// advertised, and an ordinary one behind them.
+	for size in ([]int{3000, 5000, 1200}) {
+		_, send_error := net.send_udp(sender, datagram[:size], local)
+		assert(send_error == nil)
+	}
+
+	for deadline := time.tick_add(time.tick_now(), time.Second);
+	    c.transport.closing_received < before + 2 && time.tick_diff(time.tick_now(), deadline) > 0; {
+		client_closing_service(c)
+		time.sleep(5 * time.Millisecond)
+	}
+
+	testing.expectf(t, c.transport.closing_received == before + 2, "closing datagrams counted: %d, expected %d", c.transport.closing_received - before, 2)
+	testing.expect(t, client_closing(c), "the closing lane left its state early")
+}
+
 @(private = "file")
 Closing_Live_Run :: struct {
 	live: ^Live,

@@ -3493,12 +3493,21 @@ client_closing_service :: proc(c: ^Client) {
 		c.closing_nonblocking = true
 	}
 
-	buf: [2048]u8
+	// The buffer takes the largest datagram this client advertised
+	// (RECEIVE_DATAGRAM_CAP, its max_udp_payload_size), as client_pump's
+	// does. An empty datagram, or one too large for it, is no packet of this
+	// connection and is dropped, not the turn: the datagrams behind it still
+	// count toward the closing rule (RFC 9000 section 10.2.1).
+	buf: [RECEIVE_DATAGRAM_CAP]u8
 
 	for _ in 0 ..< CLIENT_DRAIN_DATAGRAMS {
 		n, _, e := net.recv_udp(c.socket, buf[:])
 
-		if e != nil || n <= 0 {
+		if e == .Excess_Truncated || e == nil && n <= 0 {
+			continue
+		}
+
+		if e != nil {
 			break
 		}
 
