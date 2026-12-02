@@ -451,6 +451,46 @@ client_backs_off_after_a_failed_dial :: proc(t: ^testing.T) {
 	testing.expect_value(t, queued._error, Error(net.Dial_Error.Refused))
 }
 
+// The client's only dial fails: every waiting request fails at once with the
+// dial's error, as Go's Transport does, with no retry pause and no next dial.
+// The caller owns the deadline, and the dial already tried every resolved
+// address (D2-19, decided: fail fast).
+@(test)
+client_fails_fast_when_its_only_dial_fails :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	c := Client {
+		_runtime = &r,
+		_config  = {protocols = {.HTTP1, .H2}, max_connections = 4},
+	}
+	get := HTTP_Request {
+		method = .GET,
+	}
+	queued: [2]Client_Exchange
+	for &x in queued {
+		x = {
+			_state   = .Queued,
+			_request = &get,
+		}
+		append(&c._exchanges, &x)
+	}
+	failed := Client_Connection {
+		state = .Quiesce,
+	}
+	append(&c._conns, &failed)
+	defer delete(c._exchanges)
+	defer delete(c._conns)
+
+	client_dial_failed(&c, &failed, net.Dial_Error.Refused, nil)
+	for &x in queued {
+		testing.expect_value(t, x._state, Client_Exchange_State.Failed)
+		testing.expect_value(t, x._error, Error(net.Dial_Error.Refused))
+	}
+	testing.expect_value(t, c._dial_retry, Deadline{})
+	testing.expect(t, !client_waiting(&c), "nothing waits for another dial")
+}
+
 // A wait the HTTP/1.1 exchange cannot arm fails the exchange with the
 // Stream's error, once: the client does not resume in a loop.
 @(test)
