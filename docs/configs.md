@@ -216,6 +216,24 @@ switches that do turn a bound off are named constants on a few fields where
 off is a real choice (R1, R6): `CLIENT_BODY_IDLE_OFF`, `CLIENT_NO_DEADLINE`,
 `max_connection_duration` zero, a negative `min_transfer_rate`.
 
+### Timers while a response is sent (D2-69, decided 2026-12)
+
+While the HTTP/1.1 server sends a response, only waits on the client are
+measured: `write_timeout` (the stall window while the handler has octets
+queued and the Stream takes none) and `min_transfer_rate`. No idle timer runs
+while the handler itself is the slow side, so a handler-paced response
+(server-sent events, a slow stream) is never cut for its pauses, as with
+Envoy's `stream_idle_timeout`; tests/e2e/async/http1_rate_test.odin pins it
+(`h1_server_rate_ignores_handler_work_while_a_write_is_refused`). Over HTTP/2
+`response_idle_timeout` (5 min) bounds the silence of a response once its
+head was sent, and `response_deadline` (`h2_response_deadline`) replaces it
+for one request. The timeouts are per server config: a handler cannot change
+them for its own request (Go's `ResponseController.SetReadDeadline` and Cowboy's
+`set_options` can), and the owner chose not to add that. For a bound on how
+long one connection serves, use `max_connection_duration`: past it no new
+request is served on the connection, and it closes once the response in
+progress was written (that response is not cut).
+
 ## 4. Fields a parent overwrites or ignores (ARCH-09, ARCH-11)
 
 Checked in code at b20905e. "Reject" means R9: the parent's begin returns
