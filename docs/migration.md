@@ -164,6 +164,9 @@ A step attached to an HTTP/3 tunnel before the server answered the CONNECT (`ws_
 ### Small alignments of the unified client and the HTTP/3 client
 
 `client_begin` refuses `Client_Config.dial.connect_attempt_delay` below zero with `.Invalid_Config` (`dial_begin` already did, so the first request's dial failed instead of `client_begin`). An HTTP/3 dial bounds its server name at `DIAL_HOST_MAX` (253 octets, RFC 1035) as the TCP dial does, where it took 256. `h3_exchange_begin` with a `content_length` below -1 records the refusal, so `h3_exchange_failure` says `.Invalid_Config` as for its other refusals. **Hosts check:** nothing.
+### A TLS server's handshake timeout is reported as Handshake_Timeout
+
+A `Server_Async_Conn` whose client sent nothing before `handshake_timeout` failed with `TLS_IO_Error.Handshake_Timeout` inside, but `tls.server_async_failure` and `tls.server_async_handshake_error` rewrote it into `Protocol_Error.Internal_Error`, so the root's `is_timeout` never saw the value its doc promised and a log blamed the server for a slow client. Both now return `IO_Error.Handshake_Timeout` (`TLS_IO_Error.Handshake_Timeout` at the root), and `is_timeout` is true for it. **Hosts check:** a log or test that matched `Internal_Error` for a handshake that timed out.
 
 ### A TLS listener answers a plaintext HTTP request with a 400
 

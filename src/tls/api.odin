@@ -1114,7 +1114,9 @@ server_async_failure_error :: proc(failure: Error) -> Error {
 	}
 	switch failure {
 	case .Handshake_Timeout:
-		return Protocol_Error.Internal_Error
+		// The deadline passed: the caller's is_timeout tells it apart from
+		// the server's own failures.
+		return failure
 	case .Invalid_Post_Handshake:
 		return Protocol_Error.Decode_Error
 	case .Record_Oversized, .Ciphertext_Oversized, .Inner_Plaintext_Oversized:
