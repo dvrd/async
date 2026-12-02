@@ -673,3 +673,43 @@ client_forgets_a_dial_tls_failure_once_a_dial_succeeds :: proc(t: ^testing.T) {
 	testing.expect_value(t, after._error, .Deadline_Exceeded)
 	testing.expect_value(t, after._failure.tls, nil)
 }
+
+// A request HTTP/3 did not process (H3_REQUEST_REJECTED) is sent again; when
+// HTTP/3 cannot begin it again, it goes to TCP by the same rules as the first
+// fallback (client_h3_fallback): without a caller's deadline, head_timeout
+// bounds the TCP attempt from here, not the remainder of what HTTP/3 spent.
+// Before, this branch queued the request with its old deadline, which could
+// already have passed.
+@(test)
+client_h3_retry_to_tcp_refreshes_a_head_bound_deadline :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	// A pool that was never begun: the second h3 begin fails at once.
+	pool: H3_Pool
+	settings, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 443}, protocols = {.HTTP1, .H3}, h3_pool = &pool})
+	testing.expect(t, valid)
+	c := Client {
+		_runtime = &r,
+		_config  = settings,
+	}
+	get := HTTP_Request {
+		method = .GET,
+	}
+	passed := Deadline{at = 1, epoch = r.epoch}
+	x := Client_Exchange {
+		_request        = &get,
+		_content_length = -1,
+		_state          = .H3,
+		_tcp_deadline   = passed,
+		_head_bound     = true,
+	}
+	x._h3._error = .Peer_Reset
+	x._h3._failure.client = .Request_Rejected
+	testing.expect(t, client_h3_retry(&c, &x), "the request was sent again")
+	testing.expect_value(t, x._state, Client_Exchange_State.Queued)
+	testing.expect(t, x._retried && x._fell_back, "retried, then queued for TCP")
+	testing.expect_value(t, x._failure.h3.client, H3_Client_Error.Request_Rejected)
+	left := time.Duration(x._tcp_deadline.at - deadline_after(&r, 0).at)
+	testing.expectf(t, left > CLIENT_DEFAULT_TIMEOUT - time.Second, "TCP gets head_timeout from the retry: %v", left)
+}

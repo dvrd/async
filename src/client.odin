@@ -1646,14 +1646,29 @@ client_h3_retry :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 		x._h3 = {}
 		x._failure.h3 = failure
 		if client_tcp(c) {
-			x._fell_back = true
-			x._state = .Queued
+			client_queue_for_tcp(c, x)
 		} else {
 			client_exchange_fail(x, error)
 		}
 	}
 
 	return true
+}
+
+// Queues a request that HTTP/3 ended without a response for a TCP
+// connection: the one fallback it gets, replayed as finished when its caller
+// finished it. Without a caller's deadline, head_timeout bounds the TCP
+// attempt from here: HTTP/3 may have spent its own (a UDP path that drops
+// everything, a server slow to reject), which would leave the fallback no
+// time at all.
+@(private)
+client_queue_for_tcp :: proc(c: ^Client, x: ^Client_Exchange) {
+	x._fell_back = true
+	x._replay = x._finished
+	x._state = .Queued
+	if x._head_bound {
+		x._tcp_deadline = client_tcp_deadline(c, {})
+	}
 }
 
 // After a resume of an HTTP/3 exchange: when it failed and the rule allows,
@@ -1670,15 +1685,7 @@ client_h3_fallback :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 	}
 	x._failure.h3 = h3_exchange_detail(h3, "client_exchange_begin")
 	h3_exchange_destroy(h3)
-	x._fell_back = true
-	x._replay = x._finished
-	x._state = .Queued
-	if x._head_bound {
-		// Without a caller's deadline, head_timeout bounds the TCP attempt from
-		// here: HTTP/3 may have spent its own 30 s (a UDP path that drops
-		// everything), which would leave the fallback no time at all.
-		x._tcp_deadline = client_tcp_deadline(c, {})
-	}
+	client_queue_for_tcp(c, x)
 
 	return true
 }
