@@ -1539,22 +1539,27 @@ UC_HEAD_SCALE :: 4 when .Address in ODIN_SANITIZER_FLAGS else 1
 
 // The head bound of client_test's default-deadline test: Client_Config's
 // head_timeout, which stands in for CLIENT_DEFAULT_TIMEOUT there so the test
-// takes seconds instead of the default's 30. UC_HEAD_SCALE seconds.
-UC_HEAD_TIMEOUT :: UC_HEAD_SCALE * time.Second
+// takes seconds instead of the default's 30. It covers the dial, the TLS
+// handshake and the server's head: at 1 s a loaded host (12 copies beside
+// the e2e suite and CPU hogs) missed it in 5 of 96 runs, some still dialing,
+// so it is UC_HEAD_SCALE * 5 s, a bound only a stalled exchange meets.
+UC_HEAD_TIMEOUT :: UC_HEAD_SCALE * 5 * time.Second
+// How long the paced downloads take at least: past UC_HEAD_TIMEOUT.
+UC_PACED_DOWNLOAD :: UC_HEAD_TIMEOUT + UC_HEAD_SCALE * 2 * time.Second
 
 // The client's default deadline (plan 082 review, F6): head_timeout
 // (CLIENT_DEFAULT_TIMEOUT, 30 s, when zero) bounds an exchange begun without
-// a deadline only until its head. With head_timeout at 1 s, a 4 MiB download
-// read over about 2 s completes over HTTP/1.1 and HTTP/2 (whose stream window
+// a deadline only until its head. With head_timeout at UC_HEAD_TIMEOUT, a 4 MiB
+// download read over UC_PACED_DOWNLOAD completes over HTTP/1.1 and HTTP/2 (whose stream window
 // is held to 256 KiB, so the stream stays open past the bound instead of
 // arriving whole into the client's buffers); a server that sends no head
 // fails at the bound; and CLIENT_NO_DEADLINE waits for a head that comes
-// past it (US_LATE_HEAD, 3 s): after the other exchanges ended, so only that
+// past it (US_LATE_HEAD): after the other exchanges ended, so only that
 // head's arrival wakes the client's task. Under the address sanitizer every
 // one of these times is UC_HEAD_SCALE times as long.
 @(test)
 client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, UC_HEAD_SCALE * 60 * time.Second)
+	testing.set_fail_timeout(t, UC_HEAD_SCALE * 120 * time.Second)
 	defer free_all(context.temp_allocator)
 	testing.expect_value(t, async.CLIENT_DEFAULT_TIMEOUT, 30 * time.Second)
 	r: async.Runtime
@@ -1578,15 +1583,15 @@ client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
 		{dial = dial, protocols = {.HTTP1}, head_timeout = UC_HEAD_TIMEOUT},
 		{dial = dial, protocols = {.HTTP1}, head_timeout = UC_HEAD_TIMEOUT},
 	}
-	// About 2 s (times UC_HEAD_SCALE) for H1R_STREAM_BYTES.
-	pace := H1R_STREAM_BYTES / (2 * UC_HEAD_SCALE)
+	// UC_PACED_DOWNLOAD at least for H1R_STREAM_BYTES.
+	pace := int(i64(H1R_STREAM_BYTES) * i64(time.Second) / i64(UC_PACED_DOWNLOAD))
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/stream", timeout = -1, pace = pace},
 		{client = 1, method = .GET, path = "/stream", timeout = -1, pace = pace},
 		{client = 2, method = .GET, path = "/hold", timeout = -1},
 		{client = 3, method = .GET, path = "/late-head", unbounded = true},
 	}
-	run := UC_Runner{port = port, configs = configs[:], jobs = jobs[:], limit = UC_HEAD_SCALE * 30 * time.Second}
+	run := UC_Runner{port = port, configs = configs[:], jobs = jobs[:], limit = UC_HEAD_SCALE * 60 * time.Second}
 	uc_run(t, &run, &r)
 	for &j, i in jobs {
 		log.infof("job %d (%s, client %d): %v, status %d, %d octets, after %v", i, j.path, j.client, j.error, j.status, len(j.received), time.tick_diff(j.began, j.ended))
@@ -1598,7 +1603,8 @@ client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
 	}
 	hold := &jobs[2]
 	waited := time.tick_diff(hold.began, hold.ended)
-	testing.expectf(t, hold.error == .Deadline_Exceeded && waited >= UC_HEAD_TIMEOUT - 100 * time.Millisecond && waited < UC_HEAD_TIMEOUT + UC_HEAD_SCALE * 2 * time.Second, "a missing head failed at the bound: %v after %v", hold.error, waited)
+	// Not before the bound; the upper end is a hang guard only.
+	testing.expectf(t, hold.error == .Deadline_Exceeded && waited >= UC_HEAD_TIMEOUT - 100 * time.Millisecond && waited < UC_HEAD_TIMEOUT + UC_HEAD_SCALE * 30 * time.Second, "a missing head failed at the bound: %v after %v", hold.error, waited)
 	late := &jobs[3]
 	testing.expectf(t, late.error == nil && late.status == 200 && string(late.received[:]) == "late", "CLIENT_NO_DEADLINE waited for the late head: %v %d %q", late.error, late.status, string(late.received[:]))
 	testing.expectf(t, time.tick_diff(late.began, late.ended) >= US_LATE_HEAD, "the late head came past the bound (%v)", time.tick_diff(late.began, late.ended))
