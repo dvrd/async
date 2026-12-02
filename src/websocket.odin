@@ -1086,6 +1086,16 @@ ws_read_pump :: proc(s: ^WS_Session) -> bool {
 				if s._frame.masked {
 					websocket.mask_payload(dst, s._frame.masking_key, s._frame_offset)
 				}
+				if op := s._frame.opcode; op == .Text || op == .Binary || op == .Continuation {
+					// Text is checked as it arrives: the first ill-formed
+					// byte closes with 1007 before the rest of the frame is
+					// read (RFC 6455 section 8.1).
+					if failure := websocket.message_receive(&s._message, n); failure != nil {
+						s._close.message = failure
+						ws_protocol_close(s, 1007, .Invalid_Data)
+						return true
+					}
+				}
 			}
 			s._in_at += n
 			s._frame_offset += u64(n)

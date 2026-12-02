@@ -1056,3 +1056,34 @@ ws_policy_apply_refusals :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// A Text frame whose first bytes are not UTF-8 closes with 1007 as soon as
+// they arrive, while the rest of its payload is still on the wire (RFC 6455
+// §8.1, Autobahn 6.4.3 and 6.4.4).
+@(test)
+ws_session_invalid_utf8_fails_mid_frame :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {})
+	defer ws_session_destroy(&s)
+
+	payload: [64]u8
+	for &b in payload {
+		b = 'a'
+	}
+	payload[2] = 0xc0
+	wire: [128]u8
+	n, error := websocket.frame_encode(wire[:], true, .Text, payload[:], {1, 2, 3, 4}, true)
+	testing.expect_value(t, error, websocket.Frame_Error.None)
+	// The header (2 bytes + 4 of mask) and the first 8 payload bytes only.
+	testing.expect(t, n > 14)
+	append(&m.inbound, ..wire[:14])
+	_ = ws_session_resume(&s)
+	ws_expect_close_code(t, &m, 1007)
+	testing.expect_value(t, len(m.messages), 0)
+	testing.expect_value(t, s._close.message, websocket.Message_Error.Invalid_UTF8)
+}

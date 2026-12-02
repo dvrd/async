@@ -386,3 +386,42 @@ message_utf8_scan_states :: proc(t: ^testing.T) {
 	testing.expect(t, utf8_well_formed(transmute([]u8)string("héllo €")))
 	testing.expect(t, !utf8_well_formed({0xe2, 0x82}))
 }
+
+// A text frame is checked chunk by chunk as it is filled: the chunk that holds
+// the first ill-formed byte fails while the rest of the frame is unread, a
+// code point split across chunks waits for its next byte, and binary chunks
+// are not scanned (RFC 6455 §8.1).
+@(test)
+message_receive_fails_at_the_first_bad_chunk :: proc(t: ^testing.T) {
+	state: Message_State
+	defer message_release(&state)
+
+	prepared, err := message_prepare(&state, {fin = true, opcode = .Text, payload_length = 8}, 16)
+	testing.expect_value(t, err, nil)
+	copy(prepared, []u8{'o', 'k', 0xe2, 0x82})
+	testing.expect_value(t, message_receive(&state, 2), nil)
+	testing.expect_value(t, message_receive(&state, 2), nil)
+	testing.expect_value(t, state.utf8_state, UTF8_State.Need_1)
+	copy(prepared[4:], []u8{0xac, 0xc0})
+	testing.expect_value(t, message_receive(&state, 2), .Invalid_UTF8)
+	testing.expect_value(t, len(state.message), 0)
+	testing.expect(t, !state.fragmented)
+	testing.expect(t, !state.message_ready)
+
+	prepared, err = message_prepare(&state, {fin = true, opcode = .Text, payload_length = 5}, 16)
+	testing.expect_value(t, err, nil)
+	copy(prepared, []u8{'a', 0xe2, 0x82, 0xac, 'b'})
+	testing.expect_value(t, message_receive(&state, 2), nil)
+	testing.expect_value(t, message_finish(&state, true), nil)
+	out: [8]u8
+	opcode, count, deliver_err := message_deliver(&state, out[:])
+	testing.expect_value(t, deliver_err, nil)
+	testing.expect_value(t, opcode, Opcode.Text)
+	testing.expect_value(t, count, 5)
+
+	prepared, err = message_prepare(&state, {fin = true, opcode = .Binary, payload_length = 2}, 16)
+	testing.expect_value(t, err, nil)
+	copy(prepared, []u8{0xff, 0xfe})
+	testing.expect_value(t, message_receive(&state, 2), nil)
+	testing.expect_value(t, message_finish(&state, true), nil)
+}

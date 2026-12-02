@@ -26,10 +26,12 @@ Error :: union #shared_nil {
 // one frame's destination; finish is called only after that destination is filled.
 // Control frames do not touch this state. Release on connection termination.
 //
-// A text message is checked for UTF-8 as each frame finishes: utf8_state
-// carries a code point split across frames and utf8_checked counts the bytes
-// already scanned, so the message fails at the first frame that holds a bad
-// byte rather than at its last (RFC 6455 §8.1).
+// A text message is checked for UTF-8 as its bytes arrive: message_receive
+// scans each chunk copied into the destination and message_finish scans what
+// is left when the frame ends. utf8_state carries a code point split across
+// chunks and frames and utf8_checked counts the bytes already scanned, so the
+// message fails at the first bad byte rather than at the end of its frame or
+// message (RFC 6455 §8.1).
 Message_State :: struct {
 	message:                   [dynamic]u8,
 	message_opcode:            Opcode,
@@ -174,6 +176,30 @@ message_prepare :: proc(
 	return state.message[old_size:], {}
 }
 
+// Checks the next count bytes of the destination message_prepare returned,
+// once they have been copied (and unmasked) into it, so a text message fails
+// at the first ill-formed byte while the rest of its frame is still on the
+// wire. On .Invalid_UTF8 the message is dropped, as message_finish drops it;
+// the caller stops filling the destination and closes with 1007. Binary
+// messages are not scanned. Calling it is optional: message_finish scans
+// whatever was not.
+message_receive :: proc(state: ^Message_State, count: int) -> Error {
+	assert(state != nil && !state.message_ready)
+	assert(count >= 0 && state.utf8_checked + count <= len(state.message))
+
+	if state.message_opcode != .Text {
+		return {}
+	}
+	state.utf8_state = utf8_scan(state.utf8_state, state.message[state.utf8_checked:][:count])
+	state.utf8_checked += count
+	if state.utf8_state == .Reject {
+		message_drop_invalid(state)
+		return .Invalid_UTF8
+	}
+
+	return {}
+}
+
 message_finish :: proc(state: ^Message_State, final: bool) -> Error {
 	assert(state != nil && !state.message_ready)
 
@@ -181,10 +207,7 @@ message_finish :: proc(state: ^Message_State, final: bool) -> Error {
 		state.utf8_state = utf8_scan(state.utf8_state, state.message[state.utf8_checked:])
 		state.utf8_checked = len(state.message)
 		if state.utf8_state == .Reject || final && state.utf8_state != .Accept {
-			clear(&state.message)
-			state.fragmented = false
-			state.utf8_state = .Accept
-			state.utf8_checked = 0
+			message_drop_invalid(state)
 			return .Invalid_UTF8
 		}
 	}
@@ -196,6 +219,15 @@ message_finish :: proc(state: ^Message_State, final: bool) -> Error {
 	}
 
 	return {}
+}
+
+// Forgets a text message that is not UTF-8.
+@(private)
+message_drop_invalid :: proc(state: ^Message_State) {
+	clear(&state.message)
+	state.fragmented = false
+	state.utf8_state = .Accept
+	state.utf8_checked = 0
 }
 
 // Retains a complete message on undersized output, so callers can retry delivery.
