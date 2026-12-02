@@ -1310,7 +1310,8 @@ h3_record_open :: proc(l: ^H3_Listener, r: ^http3.Server_Request) -> ^H3_Record 
 			bytes += len(field.name) + len(field.value)
 		}
 	}
-	if cookies, joined := request_cookies_size(r.headers); cookies > 0 {
+	cookies, joined := request_cookies_size(r.headers)
+	if cookies > 0 {
 		count += 1
 		bytes += len("cookie") + joined
 	}
@@ -1358,7 +1359,7 @@ h3_record_open :: proc(l: ^H3_Listener, r: ^http3.Server_Request) -> ^H3_Record 
 	cookie := false
 	for field in r.headers {
 		if field.name == "cookie" {
-			if !cookie {
+			if !cookie && cookies > 0 {
 				cookie = true
 				headers[index] = {clone(storage, &at, field.name), request_cookies_join(storage, &at, r.headers)}
 				index += 1

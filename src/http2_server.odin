@@ -2944,11 +2944,14 @@ h2_server_continue :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Error {
 // values joined with "; ". HPACK and QPACK let a client split one cookie
 // field into a field per crumb; RFC 9113 section 8.2.3 and RFC 9114 section
 // 4.2.1 have the server join them again before a generic application sees
-// the request. Names are lowercase on both, so the match is exact.
+// the request. Names are lowercase on both, so the match is exact. An empty
+// crumb is no cookie-pair (RFC 6265 section 4.2.1): it is skipped, as Envoy
+// does, so "a=1" and "" join to "a=1", and a request whose crumbs are all
+// empty has no cookie field (count 0). HTTP/2 and HTTP/3 share this.
 @(private)
 request_cookies_size :: proc(fields: []$T) -> (count, joined: int) {
 	for field in fields {
-		if field.name == "cookie" {
+		if field.name == "cookie" && len(field.value) > 0 {
 			if count > 0 {
 				joined += 2
 			}
@@ -2968,7 +2971,7 @@ request_cookies_join :: proc(storage: []u8, at: ^int, fields: []$T) -> string {
 	start := at^
 	first := true
 	for field in fields {
-		if field.name != "cookie" {
+		if field.name != "cookie" || len(field.value) == 0 {
 			continue
 		}
 		if !first {
@@ -3006,7 +3009,8 @@ h2_server_copy_request :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summ
 		count += 1
 		bytes += len(field.name) + len(field.value)
 	}
-	if cookies, joined := request_cookies_size(summary.fields); cookies > 0 {
+	cookies, joined := request_cookies_size(summary.fields)
+	if cookies > 0 {
 		count += 1
 		bytes += len("cookie") + joined
 	}
@@ -3042,7 +3046,7 @@ h2_server_copy_request :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summ
 			continue
 		}
 		if field.name == "cookie" {
-			if cookie {
+			if cookie || cookies == 0 {
 				continue
 			}
 			cookie = true

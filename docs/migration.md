@@ -75,6 +75,10 @@ RFC 9110 section 15 says a client SHOULD process a status outside 100..599 as a 
 ### One request-target rule for HTTP/1.1, HTTP/2 and HTTP/3
 
 `http.request_target_valid` is the one check of a request's path and query on the three protocols: printable ASCII (0x21-0x7E) passes except `#`, and `\` passes only after the first `?`; SP, control octets, DEL and any octet at or above 0x80 are refused. `%` is an ordinary octet (`/100%`, `%GG` pass), and the target stays undecoded, so `%00`, `%2F` and `%2E` reach the handler as written. HTTP/1.1 used to refuse only SP, controls, DEL and `#`: a raw `\` in the path (`GET /a\b`) or a raw UTF-8 or Latin-1 byte in the target is now answered 400 and the connection closes (RFC 9112 section 3.2). **Hosts check:** a handler that took raw non-ASCII paths over HTTP/1.1 no longer sees them; clients that percent-encode, as browsers and curl do, are unaffected.
+### Empty cookie crumbs are skipped on HTTP/2 and HTTP/3
+
+The HTTP/2 and HTTP/3 servers join a request's cookie fields into one with "; " (RFC 9113 section 8.2.3, RFC 9114 section 4.2.1), and an empty field took part: `cookie: ""` reached the handler as an empty cookie, and the crumbs `a=1` and `""` joined to `a=1; ` with a trailing separator. An empty crumb is no cookie-pair (RFC 6265 section 4.2.1), so the join now skips it, and a request whose cookie fields are all empty reaches the handler with no cookie field, as Envoy does. **Hosts check:** nothing; a handler that parsed cookies no longer sees an empty pair.
+
 ### HTTP/2 client: a HEAD head with DATA, GOAWAY debug data, END_STREAM on the last DATA
 
 Three changes to the HTTP/2 client, each as Go's transport behaves:

@@ -1121,6 +1121,53 @@ h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
 	testing.expect(t, flag, "h2_server_failure names the budget's refusal")
 }
 
+// An empty cookie crumb is no cookie-pair (RFC 6265 section 4.2.1): the join
+// skips it instead of leaving "a=1; " with a trailing separator, and a request
+// whose cookie fields are all empty reaches the handler with none, as Envoy
+// does. HTTP/3 shares the join (h3_record_open).
+@(test)
+h2_server_copy_request_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
+	fields := []hpack.Field {
+		{":method", "GET", false},
+		{"cookie", "", true},
+		{"cookie", "a=1", true},
+		{"accept", "*/*", false},
+		{"cookie", "", true},
+		{"cookie", "b=2", true},
+	}
+	count, joined := request_cookies_size(fields)
+	testing.expect_value(t, count, 2)
+	testing.expect_value(t, joined, len("a=1; b=2"))
+	st: H2_Server_Stream
+	st.request.allocator = context.allocator
+	testing.expect(t, h2_server_copy_request(&st, {fields = fields, method = "GET", path = "/"}), "copied")
+	defer {
+		delete(st.storage)
+		delete(st.request.headers)
+	}
+	want := []http.Header{{"cookie", "a=1; b=2"}, {"accept", "*/*"}}
+	testing.expect_value(t, len(st.request.headers), len(want))
+	for header, i in st.request.headers {
+		if i < len(want) {
+			testing.expect_value(t, header, want[i])
+		}
+	}
+
+	// Only empty crumbs: no cookie field at all.
+	empty := []hpack.Field{{":method", "GET", false}, {"cookie", "", true}, {"accept", "*/*", false}, {"cookie", "", true}}
+	none: H2_Server_Stream
+	none.request.allocator = context.allocator
+	testing.expect(t, h2_server_copy_request(&none, {fields = empty, method = "GET", path = "/"}), "copied")
+	defer {
+		delete(none.storage)
+		delete(none.request.headers)
+	}
+	testing.expect_value(t, len(none.request.headers), 1)
+	if len(none.request.headers) == 1 {
+		testing.expect_value(t, none.request.headers[0], http.Header{"accept", "*/*"})
+	}
+}
+
 // A client may split its cookie field into one field per crumb (RFC 9113
 // section 8.2.3): the request's copy joins them with "; ", in field order and
 // at the place of the first, and leaves the other fields as they came.
