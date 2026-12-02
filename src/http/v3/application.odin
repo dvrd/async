@@ -3220,6 +3220,9 @@ Goaway_State :: struct {
 	have_admitted:                           bool,
 	highest_admitted:                        u64,
 	close_started:                           bool,
+	// Server: when the GOAWAY with the real boundary follows the first one
+	// (transport_now milliseconds; live_goaway_tick).
+	final_at:                                i64,
 }
 GOAWAY_SERVER_MAX :: MAX_VARINT - 3
 
@@ -3321,12 +3324,39 @@ server_request_admitted :: proc(s: ^Live, id: u64) {
 	}
 }
 // Per-peer shutdown leaves the listener free to accept a replacement connection.
+// It takes two GOAWAY frames (RFC 9114 section 5.2, as RFC 9113 section 6.8
+// recommends for HTTP/2): the first carries the largest request stream ID, so
+// a request the client sent before it arrived is still served instead of
+// refused; one PTO later live_goaway_tick sends the real boundary and turns
+// away what comes after it.
 live_begin_shutdown :: proc(s: ^Live) -> bool {
 	if s == nil || s.dead {
 		return false
 	}
 
 	if s.shutdown.local_draining {
+		return true
+	}
+
+	queued, _ := goaway_queue(&s.shutdown, .Server, GOAWAY_SERVER_MAX)
+	s.shutdown.final_at = transport_now() + quic.recovery_base_pto(&s.transport.model)
+
+	return queued == nil
+}
+
+// The second step of live_begin_shutdown: once the first GOAWAY went out
+// and a PTO passed, new requests are refused and GOAWAY names the first
+// request stream not admitted. False once the connection is dead.
+live_goaway_tick :: proc(s: ^Live, now: i64) -> bool {
+	if s.dead {
+		return false
+	}
+
+	if s.draining ||
+	   !s.shutdown.local_draining ||
+	   s.shutdown.pending ||
+	   !s.shutdown.sent ||
+	   now < s.shutdown.final_at {
 		return true
 	}
 
@@ -3337,9 +3367,12 @@ live_begin_shutdown :: proc(s: ^Live) -> bool {
 		boundary = min(GOAWAY_SERVER_MAX, s.shutdown.highest_admitted + 4)
 	}
 
-	queued, _ := goaway_queue(&s.shutdown, .Server, boundary)
+	if queued, scope := goaway_queue(&s.shutdown, .Server, boundary); queued != nil {
+		live_die(s, "goaway", queued, error_code(queued, scope))
+		return false
+	}
 
-	return queued == nil
+	return true
 }
 server_goaway_frame :: proc(s: ^Live, src: []u8) -> bool {
 	if e, e_scope := goaway_receive(&s.shutdown, .Client, src); e != nil {
@@ -3585,12 +3618,16 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 	return .None
 }
 server_shutdown_progress :: proc(s: ^Live) {
-	if !s.draining &&
+	if !s.shutdown.local_draining &&
 	   s.adopted &&
 	   quic.remaining_stream_records(&s.transport) <= 4 {
 		// Stream records are reused as streams close, so this is reached only
 		// when the peer holds nearly every record open at once.
 		_ = live_begin_shutdown(s)
+	}
+
+	if !live_goaway_tick(s, transport_now()) {
+		return
 	}
 
 	if !s.draining ||
@@ -3611,6 +3648,13 @@ server_shutdown_progress :: proc(s: ^Live) {
 	}
 
 	for &b in s.transport.bufs {
+		// The control stream's last frame is the second GOAWAY, sent a PTO
+		// after the first: a client whose requests are all answered may no
+		// longer read, so its acknowledgment is not awaited once it is sent.
+		if b.used && b.id == s.control.id && b.sent >= b.n && !b.fin {
+			continue
+		}
+
 		if b.used && (b.n > 0 || b.fin && !b.fin_acked || b.reset && !b.reset_sent || b.want_stop && !b.stop_acked) {
 			return
 		}

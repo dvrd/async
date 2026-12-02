@@ -2709,6 +2709,14 @@ live_goaway_now :: proc(p: ^Live) {
 		return
 	}
 
+	// The close follows at once, so the real boundary does not wait a PTO
+	// behind the first GOAWAY (live_goaway_tick).
+	p.shutdown.final_at = 0
+
+	if !live_goaway_tick(p, transport_now()) || !goaway_write_pending(&p.shutdown, .Server, &p.control) {
+		return
+	}
+
 	live_write_out(p, &p.control)
 	packet: [1200]u8
 
@@ -3007,6 +3015,11 @@ listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: 
 
 		if limit := request_idle_ms(p.config); p.adopted && limit > 0 && p.request_quiet_at != 0 {
 			note(&earliest, p.request_quiet_at + (2 * limit if p.request_idle_closing else limit))
+		}
+
+		// The second GOAWAY of a graceful shutdown (live_goaway_tick).
+		if p.shutdown.local_draining && !p.draining {
+			note(&earliest, p.shutdown.final_at)
 		}
 
 		if p.adopted && !p.duration_closing && p.config.max_connection_duration > 0 && p.admitted_at != (time.Time{}) {

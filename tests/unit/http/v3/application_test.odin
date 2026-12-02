@@ -599,6 +599,43 @@ open_endpoint :: proc(
 	return endpoint_init(ep, connection, role, enc_e, enc_s, refs, dec_e, dec_s, blocked, 220, 1, DEFAULT_LIMITS)
 }
 
+// A graceful shutdown takes two GOAWAY frames (RFC 9114 section 5.2): the
+// first names the largest request stream ID, so the requests a client sent
+// before it arrived are served, and new requests are still taken; one PTO
+// after it went out the second names the first stream not admitted, and
+// requests after that are refused.
+@(test)
+h3_server_shutdown_sends_two_goaway_frames :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.adopted = true
+	server_request_admitted(s, 8)
+	testing.expect(t, live_begin_shutdown(s))
+	testing.expect(t, s.shutdown.pending && s.shutdown.pending_id == GOAWAY_SERVER_MAX)
+	testing.expect(t, !s.draining, "new requests are still taken after the first GOAWAY")
+	testing.expect(t, goaway_write_pending(&s.shutdown, .Server, &s.control))
+	testing.expect(t, s.shutdown.sent && s.shutdown.sent_id == GOAWAY_SERVER_MAX)
+	first := s.control.n
+
+	// A request the client sent before it saw the GOAWAY is admitted.
+	server_request_admitted(s, 12)
+	at := s.shutdown.final_at
+	testing.expect(t, live_goaway_tick(s, at - 1))
+	testing.expect(t, !s.draining && !s.shutdown.pending, "the second GOAWAY waits a PTO")
+	testing.expect(t, live_goaway_tick(s, at))
+	testing.expect(t, s.draining, "requests after the second GOAWAY are refused")
+	testing.expect(t, s.shutdown.pending && s.shutdown.pending_id == 16)
+	testing.expect(t, goaway_write_pending(&s.shutdown, .Server, &s.control))
+	id, e, _ := goaway_decode(s.control.data[first + 2:s.control.n], .Server)
+	testing.expect(t, e == nil && id == 16)
+	testing.expect(t, live_goaway_tick(s, at + 1000))
+	testing.expect_value(t, s.shutdown.sent_id, u64(16))
+
+	// Begun again, the shutdown keeps its course.
+	testing.expect(t, live_begin_shutdown(s))
+	testing.expect(t, !s.shutdown.pending && s.shutdown.sent_id == 16)
+}
+
 @(test)
 goaway_role_ids_monotonic_and_exact_payload :: proc(t: ^testing.T) {
 	state: Goaway_State

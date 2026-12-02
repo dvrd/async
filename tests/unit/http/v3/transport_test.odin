@@ -567,7 +567,10 @@ live_duration_tick_drains_an_old_connection :: proc(t: ^testing.T) {
 	testing.expect(t, !s.duration_closing, "zero is off")
 	s.config.max_connection_duration = 50 * time.Millisecond
 	live_duration_tick(s)
-	testing.expect(t, s.duration_closing && s.draining, "an old connection drains")
+	testing.expect(t, s.duration_closing && s.shutdown.local_draining, "an old connection drains")
+	// The first of the two GOAWAY frames: requests already sent are still
+	// taken (live_goaway_tick refuses later ones).
+	testing.expect(t, s.shutdown.pending && s.shutdown.pending_id == GOAWAY_SERVER_MAX && !s.draining)
 }
 
 // A client without a session cache drops each NewSessionTicket once it is
