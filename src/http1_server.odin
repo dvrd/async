@@ -36,8 +36,11 @@ import "budget"
 import "http"
 import v1 "http/v1"
 
-// The longest request head accepted by default.
-H1_DEFAULT_HEAD_BYTES :: 8 * mem.Kilobyte
+// The longest request head accepted by default: 16 KiB, the HTTP/2 and
+// HTTP/3 servers' default field-section bound, so a head that one protocol
+// serves by default the others serve too (docs/configs.md). The connection
+// holds two buffers of this size.
+H1_DEFAULT_HEAD_BYTES :: 16 * mem.Kilobyte
 // Requests served on one connection by default.
 H1_DEFAULT_MAX_REQUESTS :: 100
 // The default head, body and write timeouts.

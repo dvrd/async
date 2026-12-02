@@ -92,7 +92,7 @@ Exchange_Submit_Result	enum	enum
 General_Error	alias	rt.General_Error
 Get_Certificate	alias	tls_api.Get_Certificate
 Get_Client_Certificate	alias	tls_api.Get_Client_Certificate
-H1_DEFAULT_HEAD_BYTES	const	8 * mem.Kilobyte
+H1_DEFAULT_HEAD_BYTES	const	16 * mem.Kilobyte
 H1_DEFAULT_INFORMATIONAL	const	7
 H1_DEFAULT_MAX_DRAIN_BYTES	const	256 * mem.Kilobyte
 H1_DEFAULT_MAX_REQUESTS	const	100

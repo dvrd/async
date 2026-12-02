@@ -76,21 +76,21 @@ cost, not to the largest body expected on the wire. An opt-in ratio limit is
 recorded, not built, in docs/roadmap.md.
 
 **Request-head ceilings per protocol.** One `Server_Config{}` serves a
-request head under three defaults, each tuned by its own field, with its own
-unit:
+request head under three defaults of 16 KiB, each tuned by its own field,
+with its own unit:
 
 | Protocol | Default | Counts | Field |
 | --- | --- | --- | --- |
-| HTTP/1.1 | `H1_DEFAULT_HEAD_BYTES` (8 KiB), `http.MAX_HEADERS` (128) fields | the whole head: request line, names, values, separators | `http1.max_head_bytes`, `http1.max_headers` |
+| HTTP/1.1 | `H1_DEFAULT_HEAD_BYTES` (16 KiB), `http.MAX_HEADERS` (128) fields | the whole head: request line, names, values, separators | `http1.max_head_bytes`, `http1.max_headers` |
 | HTTP/2 | `H2_SERVER_DEFAULT_LIMITS.header_list_bytes` (16 KiB), `header_fields` (128) | the decoded field list, 32 octets added per field (RFC 9113 section 6.5.2) | `http2.limits.header_list_bytes`, `http2.limits.header_fields` |
 | HTTP/3 | `H3_DEFAULT_REQUEST_FIELD_BYTES` (16 KiB), `H3_DEFAULT_REQUEST_FIELDS` (128) | names and values only; SETTINGS_MAX_FIELD_SECTION_SIZE advertises bytes + 32 x fields | `http3.max_request_field_bytes`, `http3.max_request_fields` |
 
-All three answer 431 past their ceiling, so only the threshold differs: a head
-of 9 KiB (large cookies) is 431 over HTTP/1.1 and served over HTTP/2 and
-HTTP/3 on the same configuration, and 15 KiB of names and values in 128
-fields is served over HTTP/3 and 431 over HTTP/2 (15 KiB + 4 KiB > 16 KiB). A
-host that wants one ceiling sets the three fields; whether `Server_Config`
-should derive them from one value is open (docs/roadmap.md). The clients'
+All three answer 431 past their ceiling. The units still differ at the edge:
+a head of 12 KiB (large cookies) is served on all three, while 15 KiB of
+names and values in 128 fields is served over HTTP/3 and 431 over HTTP/2
+(15 KiB + 4 KiB > 16 KiB). A host that wants one ceiling sets the three
+fields; whether `Server_Config` should derive them from one value is open
+(docs/roadmap.md). The clients'
 response-head bounds differ in unit the same way and agree at 64 KiB
 (`H1_Exchange_Config.max_head_bytes` of the raw head, the HTTP/2 client's
 `header_list_bytes` with the 32-octet rule, `H3_Pool_Config.max_head_bytes` of

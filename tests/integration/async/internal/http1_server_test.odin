@@ -1013,8 +1013,14 @@ h1_server_head_and_trailer_bounds_follow_the_configuration :: proc(t: ^testing.T
 	allocator := runtime.heap_allocator()
 	cookie := strings.repeat("c", 40 * 1024, allocator)
 	defer delete(cookie, allocator)
-	trailer := strings.repeat("v", 9000, allocator)
+	trailer := strings.repeat("v", 17 * 1024, allocator)
 	defer delete(trailer, allocator)
+	// CONSISTENCY-8: the default ceiling is 16 KiB, the HTTP/2 and HTTP/3
+	// servers' default, so a 12 KiB head is served and one past 16 KiB is 431.
+	inside := strings.repeat("c", 12 * 1024, allocator)
+	defer delete(inside, allocator)
+	past := strings.repeat("c", 16 * 1024, allocator)
+	defer delete(past, allocator)
 	OK :: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
 	TOO_LARGE :: "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 	Case :: struct {
@@ -1029,7 +1035,9 @@ h1_server_head_and_trailer_bounds_follow_the_configuration :: proc(t: ^testing.T
 		{{max_header_value_bytes = 16}, "GET / HTTP/1.1\r\nHost: a\r\nX: 0123456789abcdef\r\n\r\n", false, OK},
 		{{max_header_value_bytes = 16}, "GET / HTTP/1.1\r\nHost: a\r\nX: 0123456789abcdefg\r\n\r\n", false, TOO_LARGE},
 		{{}, strings.concatenate({"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: ", trailer, "\r\n\r\n"}, allocator), true, TOO_LARGE},
-		{{max_head_bytes = 16 * 1024}, strings.concatenate({"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: ", trailer, "\r\n\r\n"}, allocator), true, OK},
+		{{max_head_bytes = 32 * 1024}, strings.concatenate({"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: ", trailer, "\r\n\r\n"}, allocator), true, OK},
+		{{}, strings.concatenate({"GET / HTTP/1.1\r\nHost: a\r\nCookie: ", inside, "\r\n\r\n"}, allocator), false, OK},
+		{{}, strings.concatenate({"GET / HTTP/1.1\r\nHost: a\r\nCookie: ", past, "\r\n\r\n"}, allocator), false, TOO_LARGE},
 	}
 	defer for test, i in cases {
 		if i != 2 && i != 3 {
