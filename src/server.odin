@@ -515,9 +515,10 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 // Stops the server from any thread: it accepts no more, tells every
 // connection and the HTTP/3 listener to finish their open requests, and
 // cancels what is still open at deadline (zero: waits however long they take).
-// An HTTP/2 connection sends one GOAWAY with the last request it processed
-// and no PING barrier (h2_server_shutdown): a request the client sends after
-// it comes back not processed. A websocket session never finishes by itself:
+// An HTTP/2 connection sends GOAWAY with 2^31-1 and a PING, then, one round
+// trip later, GOAWAY with the last request it processed (h2_server_shutdown,
+// RFC 9113 section 6.8): a request the client sends after that comes back not
+// processed. A websocket session never finishes by itself:
 // over HTTP/1.1, HTTP/2 and HTTP/3 alike the server closes it with 1001
 // (going away, RFC 6455 section 7.4.1), and it ends once the client answers
 // the Close or at the session's close_timeout. server_resume then returns

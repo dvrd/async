@@ -219,8 +219,9 @@ H2_Server_Config :: struct {
 	response_idle_timeout:   time.Duration,
 	// How long the connection takes new requests from h2_server_begin, as
 	// Envoy's max_connection_duration: past it the connection drains as
-	// h2_server_shutdown(s, {}) does (one GOAWAY, no new request, the open
-	// ones finish under their own timeouts, then the close), and a later
+	// h2_server_shutdown(s, {}) does (no new request, the open ones finish
+	// under their own timeouts, then the close), with one GOAWAY and no PING
+	// barrier since a quiet client may not answer one, and a later
 	// h2_server_shutdown's deadline still applies. Zero is off; negative is
 	// .Invalid_Config.
 	max_connection_duration: time.Duration,
@@ -557,15 +558,16 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 	any_thread_zero(s, offset_of(H2_Server, _gate))
 }
 
-// Starts a graceful shutdown from any thread: the server sends one GOAWAY
-// (NO_ERROR, last stream ID = the highest request it processed) with no PING
-// barrier, as Go's server does, takes no new request, lets open ones finish
-// until deadline, resets those still open then and closes the connection once
+// Starts a graceful shutdown from any thread: the server sends GOAWAY
+// (NO_ERROR) with 2^31-1 and a PING, then, one round trip later (the PING's
+// answer), GOAWAY with the highest request it processed (RFC 9113 section
+// 6.8), takes no new request after that, lets open ones finish until
+// deadline, resets those still open then and closes the connection once
 // none is left. Zero: no deadline, as h1_server_shutdown's; each request's own
 // timeouts (response_timeout, response_idle_timeout, h2_response_deadline)
 // bound it.
-// A stream the client opens after the GOAWAY is ignored, so a request racing
-// the shutdown comes back not processed and may be retried. A websocket
+// A stream the client opens after the final GOAWAY is ignored, so a request
+// racing it comes back not processed and may be retried. A websocket
 // session over one of its tunnels is closed with 1001 at once. The first
 // call's deadline stands.
 h2_server_shutdown :: proc(s: ^H2_Server, deadline: Deadline) {
@@ -1610,19 +1612,25 @@ h2_driver_output_pending :: proc(d: ^H2_Driver) -> bool {
 }
 
 // Begins the GOAWAY sequence; retried while SETTINGS are in flight (Saba
-// h2_shutdown 226-235). Both roles send one GOAWAY (NO_ERROR) with the last
-// stream they processed and no PING barrier, as Go's server does on its own
-// shutdown and on a peer's GOAWAY: a peer that ignores PINGs does not hold the
-// close, and frames on streams above that ID are ignored (the peer sees them
-// as not processed and may retry them). A client has nothing to wait for
-// anyway: the server opens no streams (push is disabled). The connection
-// closes once the streams it kept have ended (h2_driver_finished).
+// h2_shutdown 226-235). With barrier (h2_server_shutdown) it takes the two
+// steps RFC 9113 section 6.8 says a server SHOULD, as Cowboy and Envoy do:
+// GOAWAY (NO_ERROR) with 2^31-1 and a PING, then, once the PING's answer
+// shows the client saw it (one round trip), GOAWAY with the last stream it
+// processed, so a request the client sent in that round trip is served
+// instead of refused. Otherwise it sends that last GOAWAY at once: a client
+// (no stream the server opens can race it), a server answering the peer's
+// GOAWAY, and one closing an idle or aged connection, whose client may not
+// answer a PING. Frames on streams above the
+// last ID are ignored (the peer sees them as not processed and may retry
+// them). A peer that never answers the PING holds the final GOAWAY back, not
+// the close: close_timeout and the drain deadline bound it as before. The
+// connection closes once the streams it kept have ended (h2_driver_finished).
 @(private)
-h2_driver_shutdown :: proc(d: ^H2_Driver) {
+h2_driver_shutdown :: proc(d: ^H2_Driver, barrier := false) {
 	if !d.engine_ready || d.shutdown || d.failed {
 		return
 	}
-	error := http2.connection_shutdown_begin(&d.engine, barrier = false)
+	error := http2.connection_shutdown_begin(&d.engine, barrier = barrier)
 	if error == nil || error == http2.HTTP2_Error.Closed {
 		d.shutdown = true
 	}
@@ -2838,7 +2846,10 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 @(private)
 h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 	d := &s._driver
-	if d.shutdown || d.closing || d.failed || s._draining {
+	// A shutdown does not refuse: the engine publishes only the streams at
+	// or below the last GOAWAY's ID, and with the barrier that is a request
+	// the client sent before it saw the first GOAWAY (RFC 9113 section 6.8).
+	if d.closing || d.failed {
 		return false
 	}
 	slot := -1
@@ -3846,7 +3857,7 @@ h2_server_check_shutdown :: proc(s: ^H2_Server) -> bool {
 			return false
 		}
 		s._draining = true
-		h2_driver_shutdown(d)
+		h2_driver_shutdown(d, barrier = s._stop_seen)
 		// Every tunnel steps in this pass: a websocket session sees the
 		// shutdown there and closes with 1001 (h2_tunnel_server_draining).
 		for state in d.tunnels {
@@ -3856,7 +3867,7 @@ h2_server_check_shutdown :: proc(s: ^H2_Server) -> bool {
 		}
 		return true
 	}
-	h2_driver_shutdown(d)
+	h2_driver_shutdown(d, barrier = s._stop_seen)
 	if s._drain != {} && deadline_expired(d.runtime, s._drain) {
 		s._drain = {}
 		h2_server_close_all(s)

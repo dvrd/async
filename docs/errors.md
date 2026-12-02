@@ -900,7 +900,8 @@ Fixed later (plan 047):
   no exchange is open; after the server's GOAWAY its failure is
   `.Peer_Closed`. (Plan 062 later gave the HTTP/2 server the same single
   GOAWAY with no PING barrier, as Go's server does: both roles now shut down
-  that way.)
+  that way; an unreleased change gave h2_server_shutdown the PING barrier
+  back, the idle, aged and peer-GOAWAY paths keeping the single GOAWAY.)
 
 Changed after v0.10.0:
 

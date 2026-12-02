@@ -1145,6 +1145,8 @@ H2E_Client :: struct {
 	// GOAWAY frames the server sent, and the last one's stream ID and code.
 	goaways:     int,
 	goaway_last: u32,
+	// The first GOAWAY's last stream ID.
+	goaway_first: u32,
 	goaway_code: http2.Error_Code,
 	streams: [8]H2E_Client_Stream,
 	count:   int,
@@ -1235,6 +1237,9 @@ h2e_client_events :: proc(cl: ^H2E_Client) -> bool {
 			cl.goaway = true
 			cl.goaways += 1
 			cl.goaway_last, cl.goaway_code = value.last_stream_id, value.code
+			if cl.goaways == 1 {
+				cl.goaway_first = value.last_stream_id
+			}
 		case http2.Not_Processed_Event:
 			if st := h2e_client_find(cl, value.stream); st != nil {
 				st.not_processed = true
@@ -1541,13 +1546,14 @@ h2_server_close_reads_out_the_peer :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
-// Our own shutdown, as Go's server does it: one GOAWAY (NO_ERROR) naming the
-// open request, and no PING barrier. A stream the client opened after that
-// GOAWAY left is ignored: the client's engine reports it not processed (the
-// client facade's h2_exchange_not_processed), and its handler never runs. The
+// Our own shutdown takes RFC 9113 section 6.8's two steps, as Cowboy and
+// Envoy do: GOAWAY (NO_ERROR) with 2^31-1 and a PING, then, once the client
+// answered the PING, GOAWAY with the last stream the server processed. A
+// stream the client opened in that round trip, before it read the first
+// GOAWAY, is served instead of refused, and the final GOAWAY names it. The
 // open request completes, then the server closes the connection.
 @(test)
-h2_server_shutdown_sends_one_goaway :: proc(t: ^testing.T) {
+h2_server_shutdown_sends_two_goaways :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	r: async.Runtime
 	h2e_runtime(&r)
@@ -1570,8 +1576,9 @@ h2_server_shutdown_sends_one_goaway :: proc(t: ^testing.T) {
 		return
 	}
 	async.h2_server_shutdown(server, async.deadline_after(&r, 10 * time.Second))
-	// The GOAWAY leaves while the client reads nothing; then the client opens
-	// a stream and writes its HEADERS before it reads the GOAWAY.
+	// The first GOAWAY and its PING leave while the client reads nothing;
+	// then the client opens a stream and writes its HEADERS before it reads
+	// them, as a request in flight would.
 	time.sleep(300 * time.Millisecond)
 	late := h2e_client_open(&cl, "GET", "/hello", true)
 	testing.expect(t, late != nil, "opened a stream after the server's GOAWAY")
@@ -1588,14 +1595,15 @@ h2_server_shutdown_sends_one_goaway :: proc(t: ^testing.T) {
 		}
 	}
 	answered :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream) -> bool {
-		return cl.goaway && (st == nil || st.not_processed || st.status != 0 || h2e_ended(cl, st))
+		return cl.goaways >= 2 && (st == nil || st.not_processed || h2e_ended(cl, st))
 	}
-	testing.expect(t, h2e_client_until(&cl, late, answered), "GOAWAY arrived")
+	testing.expect(t, h2e_client_until(&cl, late, answered), "both GOAWAY frames arrived")
 	if late != nil {
-		testing.expect(t, late.not_processed, "the stream opened after the GOAWAY is not processed")
-		testing.expect_value(t, late.status, 0)
+		testing.expect(t, !late.not_processed, "the stream opened in the round trip was served")
+		testing.expect_value(t, late.status, 200)
+		testing.expect_value(t, cl.goaway_last, late.handle.stream_id)
 	}
-	testing.expect_value(t, cl.goaway_last, drain.handle.stream_id)
+	testing.expect_value(t, cl.goaway_first, u32(0x7fffffff))
 	testing.expect_value(t, cl.goaway_code, http2.Error_Code.No_Error)
 
 	testing.expect(t, h2e_client_send(&cl, drain, "drained", true), "body sent after GOAWAY")
@@ -1608,8 +1616,8 @@ h2_server_shutdown_sends_one_goaway :: proc(t: ^testing.T) {
 		return cl.eof
 	}
 	testing.expect(t, h2e_client_until(&cl, drain, closed), "the server closed the connection")
-	testing.expect_value(t, cl.goaways, 1)
-	testing.expect_value(t, intrinsics.atomic_load(&app.handled), 1)
+	testing.expect_value(t, cl.goaways, 2)
+	testing.expect_value(t, intrinsics.atomic_load(&app.handled), 2)
 
 	h2e_client_destroy(&cl)
 	h2e_app_stop(t, &app)
