@@ -1422,6 +1422,42 @@ client_handshake_change_cipher_spec_and_plaintext_record_matrix :: proc(t: ^test
 	}
 }
 
+// The bound counts the whole handshake, not each record read: sixteen
+// change_cipher_spec records before one record of the flight and one more
+// before the next are seventeen, as the Async_Conn counts them.
+@(test)
+ignored_change_cipher_specs_are_counted_across_records :: proc(t: ^testing.T) {
+	peer: Record_Protection
+	record_protection_init(&peer, [16]u8{}, [12]u8{})
+	ccs := []u8{1}
+	wire: [dynamic]u8
+	defer delete(wire)
+	for _ in 0 ..< MAX_IGNORED_CHANGE_CIPHER_SPECS {ccs_test_record(&wire, .Change_Cipher_Spec, ccs)}
+	for _ in 0 ..< 2 {
+		sealed: [RECORD_HEADER_SIZE + 64]u8
+		n, e := engine_record_seal(&peer, sealed[:], .Handshake, []u8{8, 0, 0, 2, 0, 0})
+		assert(e == nil)
+		append(&wire, ..sealed[:n])
+		ccs_test_record(&wire, .Change_Cipher_Spec, ccs)
+	}
+	state := Bytes_Test_Transport {
+		input = wire[:],
+	}
+	conn := new(Conn)
+	defer free(conn)
+	conn.phase = .Handshake_Keys_Ready
+	record_protection_init(&conn.handshake_receive, [16]u8{}, [12]u8{})
+	bytes_test_conn(conn, &state)
+	plain: [MAX_CIPHERTEXT_SIZE]u8
+	body, first := handshake_record_read(conn, plain[:])
+	testing.expect_value(t, first, nil)
+	testing.expect_value(t, string(body), "\x08\x00\x00\x02\x00\x00")
+	testing.expect_value(t, conn.ignored_ccs, MAX_IGNORED_CHANGE_CIPHER_SPECS)
+	_, second := handshake_record_read(conn, plain[:])
+	testing.expect_value(t, second, Error(Record_Error.Too_Many_Change_Cipher_Specs))
+	testing.expect_value(t, conn.phase, Conn_Phase.Failed)
+}
+
 Alert_Test_Transport :: struct {
 	input:   []u8,
 	at:      int,

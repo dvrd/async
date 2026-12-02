@@ -714,7 +714,7 @@ handshake_ccs_encode :: proc(conn: ^Conn, dst: []u8) -> int {
 
 // Upstream's client accepts no ChangeCipherSpec before the ServerHello and a
 // single one after it; the engine otherwise tolerates
-// MAX_IGNORED_CHANGE_CIPHER_SPECS at either point.
+// MAX_IGNORED_CHANGE_CIPHER_SPECS over both points together.
 @(private)
 handshake_ccs_refused :: proc(conn: ^Conn) -> bool {
 	if !conn.upstream_client {
@@ -1006,7 +1006,9 @@ client_hello_fail :: proc(conn: ^Conn, err: Error) -> Error {
 
 // ServerHello exchange
 
-// Resource limit for compatibility records that make no handshake progress.
+// Resource limit for compatibility records that make no handshake progress,
+// counted over the whole handshake (Conn.ignored_ccs, Async_Conn.ignored_ccs):
+// before the ServerHello and inside the flight together.
 @(private)
 MAX_IGNORED_CHANGE_CIPHER_SPECS :: 16
 
@@ -1179,7 +1181,7 @@ server_hello_consume :: proc(
 @(private)
 server_hello_message_read :: proc(conn: ^Conn, message: []u8) -> (int, Error) {
 	storage: [MAX_PLAINTEXT_SIZE]u8
-	received, ignored_ccs: int
+	received: int
 	for {
 		header, body, _, err := record_read_plaintext(conn.transport, storage[:])
 		if err != nil {
@@ -1199,7 +1201,7 @@ server_hello_message_read :: proc(conn: ^Conn, message: []u8) -> (int, Error) {
 				return 0, .Too_Many_Change_Cipher_Specs
 			}
 
-			if ccs_error := server_hello_ccs_validate(body, &ignored_ccs); ccs_error != nil do return 0, ccs_error
+			if ccs_error := server_hello_ccs_validate(body, &conn.ignored_ccs); ccs_error != nil do return 0, ccs_error
 			continue
 		case .Handshake:
 			complete, consumed, append_error := server_hello_consume(message, body, &received, server_hello_cap(conn))
@@ -1949,7 +1951,6 @@ handshake_record_read :: proc(
 	}
 
 	wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
-	ignored_ccs: int
 	for {
 		header, _, wire_error := handshake_record_wire_read(conn, wire[:])
 		if wire_error != nil do return handshake_record_fail(conn, wire_error)
@@ -1963,8 +1964,8 @@ handshake_record_read :: proc(
 				return handshake_record_fail(conn, .Invalid_Change_Cipher_Spec)
 			}
 
-			ignored_ccs += 1
-			if ignored_ccs > MAX_IGNORED_CHANGE_CIPHER_SPECS {
+			conn.ignored_ccs += 1
+			if conn.ignored_ccs > MAX_IGNORED_CHANGE_CIPHER_SPECS {
 				return handshake_record_fail(conn, .Too_Many_Change_Cipher_Specs)
 			}
 

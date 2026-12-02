@@ -128,6 +128,9 @@ Conn :: struct {
 	// The compatibility ChangeCipherSpec records of that mode.
 	ccs_sent:                     bool,
 	ccs_received:                 int,
+	// The ignored ChangeCipherSpec records of the whole handshake, before the
+	// ServerHello and inside the flight (MAX_IGNORED_CHANGE_CIPHER_SPECS).
+	ignored_ccs:                  int,
 	// The fatal alert of a failed handshake, until the driver writes it.
 	alert_wire:                   [HANDSHAKE_ALERT_WIRE_SIZE]u8,
 	alert_size:                   int,
