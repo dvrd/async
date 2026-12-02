@@ -46,6 +46,9 @@ import tls_api "tls"
 // HTTP/1.1 connections a client keeps when Client_Config.max_connections is
 // zero.
 CLIENT_DEFAULT_CONNECTIONS :: 6
+// Requests that may wait for a TCP connection at once when
+// Client_Config.max_queued is zero, as Envoy's max_pending_requests.
+CLIENT_DEFAULT_MAX_QUEUED :: 1024
 // Bounds a dial (DNS, connect, TLS) when Client_Config.dial_timeout is zero.
 CLIENT_DEFAULT_DIAL_TIMEOUT :: 10 * time.Second
 // Bounds an exchange begun without a deadline (client_exchange_begin) from
@@ -120,6 +123,11 @@ Client_Config :: struct {
 	protocols:       bit_set[Protocol],
 	// HTTP/1.1 connections kept at once. Zero is CLIENT_DEFAULT_CONNECTIONS.
 	max_connections: int,
+	// Requests that may wait for a TCP connection at once (no free HTTP/2
+	// stream, no idle HTTP/1.1 connection). One more is refused by
+	// client_exchange_begin with .Capacity. Zero is CLIENT_DEFAULT_MAX_QUEUED;
+	// negative is .Invalid_Config.
+	max_queued:      int,
 	// How long a TCP connection takes new requests from its dial's end, as
 	// Envoy's max_connection_duration: past it no request is given to it, an
 	// idle HTTP/1.1 connection closes and a busy one closes once its exchange
@@ -647,7 +655,8 @@ client_destroy :: proc(c: ^Client) {
 // stream, on an idle HTTP/1.1 connection, or waits for a connection: until
 // then every call on x is .Pending. .Handle_Closed after client_shutdown;
 // .Invalid_Config for a request no protocol can send; .Unsupported_Operation for an
-// http URL on an HTTP/3-only client.
+// http URL on an HTTP/3-only client; .Capacity when it would wait while
+// Client_Config.max_queued requests already do.
 //
 // A Connection field of close or keep-alive members and Transfer-Encoding:
 // chunked are taken out on every protocol rather than refused (HTTP/2 and
@@ -738,6 +747,9 @@ client_exchange_begin :: proc(
 		return client_begin_failed(x, .Unsupported_Operation, failure)
 	}
 	bound, error := client_assign(c, x)
+	if error == nil && !bound && client_queue_full(c) {
+		error = .Capacity
+	}
 	if error == nil && !bound {
 		error = client_dial_more(c)
 	}
@@ -1208,6 +1220,9 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 	if result.max_connections == 0 {
 		result.max_connections = CLIENT_DEFAULT_CONNECTIONS
 	}
+	if result.max_queued == 0 {
+		result.max_queued = CLIENT_DEFAULT_MAX_QUEUED
+	}
 	idle, idle_valid := client_body_idle_resolve(result.body_idle_timeout)
 	result.body_idle_timeout = idle
 	if result.allocator.procedure == nil {
@@ -1232,6 +1247,7 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 		result.dial_timeout > 0 &&
 		result.head_timeout > 0 &&
 		result.max_connections > 0 &&
+		result.max_queued > 0 &&
 		result.max_connection_duration >= 0 &&
 		(.H3 not_in result.protocols || result.h3_pool != nil)
 
@@ -2020,6 +2036,21 @@ client_shed_served :: proc(c: ^Client) -> bool {
 	}
 
 	return false
+}
+
+// More requests wait for a TCP connection than max_queued allows: the one
+// just queued is refused. Requests a retry or an HTTP/3 fallback queued again
+// were admitted before and are not refused.
+@(private)
+client_queue_full :: proc(c: ^Client) -> bool {
+	queued := 0
+	for x in c._exchanges {
+		if x._state == .Queued {
+			queued += 1
+		}
+	}
+
+	return queued > c._config.max_queued
 }
 
 // Some request waits for a TCP connection.

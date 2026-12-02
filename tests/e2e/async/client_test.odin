@@ -1883,3 +1883,80 @@ client_cancelling_the_first_queued_request_keeps_the_dial :: proc(t: ^testing.T)
 	delete(q.body)
 	free(q, runtime.heap_allocator())
 }
+
+// The waiting requests of one client, for client_queue_refuses_past_max_queued.
+UQ_Probe :: struct {
+	task:     async.Task,
+	client:   async.Client,
+	config:   async.Client_Config,
+	url:      string,
+	requests: [3]async.HTTP_Request,
+	xs:       [3]async.Client_Exchange,
+	begin:    async.Error,
+	errors:   [3]async.Error,
+	done:     sync.Sema,
+}
+
+// With max_queued 2, a client whose first connection is still being dialed
+// queues two requests and refuses the third at once with .Capacity (Envoy's
+// pending-request overflow), instead of growing its queue without bound.
+@(test)
+client_queue_refuses_past_max_queued :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	defer free_all(context.temp_allocator)
+	// The server accepts nothing: the dial stays in its handshake.
+	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	assert(listen_error == nil)
+	defer net.close(listener)
+	endpoint, endpoint_error := net.bound_endpoint(listener)
+	assert(endpoint_error == .None)
+
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 4}) == nil)
+	p := new(UQ_Probe)
+	defer free(p)
+	p.config = {
+		dial       = {host = "127.0.0.1", port = endpoint.port},
+		protocols  = {.HTTP1},
+		max_queued = 2,
+	}
+	p.url = fmt.tprintf("http://127.0.0.1:%d/", endpoint.port)
+	p.task = {
+		data = p,
+		resume = proc(data: rawptr) -> async.Resume_Result {
+			p := cast(^UQ_Probe)data
+			p.begin = async.client_begin(&p.client, &p.task, p.config)
+			if p.begin == nil {
+				for &x, i in p.xs {
+					p.requests[i] = {
+						method = .GET,
+						url    = p.url,
+					}
+					p.errors[i] = async.client_exchange_begin(&p.client, &x, &p.requests[i])
+				}
+				for &x in p.xs {
+					async.client_exchange_destroy(&x)
+				}
+			}
+			sync.post(&p.done)
+			return .Done
+		},
+		on_done = proc(data: rawptr) {
+			p := cast(^UQ_Probe)data
+			if p.begin == nil {
+				async.client_destroy(&p.client)
+			}
+		},
+	}
+	assert(async.register(&r, &p.task) == nil)
+	assert(async.wake(&r, &p.task))
+	assert(async.start(&r) == nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 10 * time.Second))
+	assert(async.wait_idle(&r) == nil)
+	testing.expect_value(t, p.begin, nil)
+	testing.expect_value(t, p.errors[0], nil)
+	testing.expect_value(t, p.errors[1], nil)
+	testing.expect_value(t, p.errors[2], async.Error(.Capacity))
+	testing.expect_value(t, async.destroy(&r), nil)
+	testing.expect_value(t, async.CLIENT_DEFAULT_MAX_QUEUED, 1024)
+}

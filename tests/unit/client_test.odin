@@ -13,6 +13,7 @@ client_config_fills_defaults :: proc(t: ^testing.T) {
 	testing.expect(t, valid, "valid")
 	testing.expect_value(t, resolved.protocols, bit_set[Protocol]{.HTTP1, .H2})
 	testing.expect_value(t, resolved.max_connections, CLIENT_DEFAULT_CONNECTIONS)
+	testing.expect_value(t, resolved.max_queued, CLIENT_DEFAULT_MAX_QUEUED)
 	testing.expect_value(t, resolved.dial_timeout, CLIENT_DEFAULT_DIAL_TIMEOUT)
 	testing.expect(t, resolved.dial.dns_ids == nil, "dns_ids are ignored: each dial draws its own")
 	testing.expect_value(t, resolved.body_idle_timeout, CLIENT_DEFAULT_BODY_IDLE_TIMEOUT)
@@ -35,6 +36,7 @@ client_config_fills_defaults :: proc(t: ^testing.T) {
 			{dial = {host = "127.0.0.1", port = 80}, http2 = {body_idle_timeout = time.Second}},
 			{dial = {host = "127.0.0.1", port = 80}, body_idle_timeout = -2 * time.Second},
 			{dial = {host = "127.0.0.1", port = 80}, max_connection_duration = -time.Second},
+			{dial = {host = "127.0.0.1", port = 80}, max_queued = -1},
 		}) {
 		_, refused := client_config_resolve(config)
 		testing.expectf(t, !refused, "%v is refused", config)
@@ -46,6 +48,29 @@ client_config_fills_defaults :: proc(t: ^testing.T) {
 	testing.expect(t, !valid, "a host is required")
 	_, valid = client_config_resolve({dial = {host = "127.0.0.1"}})
 	testing.expect(t, !valid, "a port is required")
+}
+
+// The queue of requests waiting for a TCP connection holds max_queued: one
+// more is over the bound. Requests on a connection or on HTTP/3 do not count.
+@(test)
+client_queue_is_bounded_by_max_queued :: proc(t: ^testing.T) {
+	c: Client
+	c._config.max_queued = 2
+	xs: [4]Client_Exchange
+	defer delete(c._exchanges)
+	states := [?]Client_Exchange_State{.H2, .Queued, .H3, .Queued}
+	for &x, i in xs {
+		x._state = states[i]
+		append(&c._exchanges, &x)
+	}
+	testing.expect(t, !client_queue_full(&c), "two wait, two may")
+	extra := Client_Exchange {
+		_state = .Queued,
+	}
+	append(&c._exchanges, &extra)
+	testing.expect(t, client_queue_full(&c), "a third is over the bound")
+	extra._state = .HTTP1
+	testing.expect(t, !client_queue_full(&c), "once on a connection it no longer waits")
 }
 
 // Go's rule for sending a request once more (client_retry_allowed): an
