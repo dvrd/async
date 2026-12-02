@@ -293,9 +293,18 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 	summary, e = headers_validate(response[:], .Response); testing.expect_value(t, e, nil)
 	value, present = summary.content_length.?; testing.expect(t, present); testing.expect_value(t, value, max(u64))
 
+	// Content-Length on a 1xx or 204 is the sender's fault (RFC 9110 section
+	// 8.6): refused when this side sends it, tolerated when received, as the
+	// HTTP/1.1 and HTTP/3 clients do.
 	for status in ([3]string{"100", "103", "204"}) {
 		response[0].value = status; _, error := headers_validate(response[:], .Response)
+		testing.expect_value(t, error, nil)
+		sending, _ := message_init(.Response, "GET", .Send)
+		_, error = message_headers(&sending, response[:], false)
 		testing.expect_value(t, error, Error_Code.Protocol_Error)
+		receiving, _ := message_init(.Response, "GET", .Receive)
+		_, error = message_headers(&receiving, response[:], status == "204")
+		testing.expect_value(t, error, nil)
 	}
 
 	response[0].value = "304"; _, e = headers_validate(response[:], .Response); testing.expect_value(t, e, nil)

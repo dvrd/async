@@ -378,14 +378,8 @@ headers_validate_internal :: proc(
 			return {}, headers_protocol_error()
 		}
 	}
-	if kind == .Response {
-		if seen != 16 {
-			return {}, headers_protocol_error()
-		}
-
-		if _, present := summary.content_length.?; present && (summary.status < 200 || summary.status == 204) {
-			return {}, headers_protocol_error()
-		}
+	if kind == .Response && seen != 16 {
+		return {}, headers_protocol_error()
 	}
 	return summary, {}
 }
@@ -1057,6 +1051,15 @@ message_headers :: proc(
 	summary, error := headers_validate_internal(fields, kind, options, ignore_connect_framing)
 	if error != nil {
 		return {}, error
+	}
+	// A server MUST NOT send Content-Length on a 1xx or 204 (RFC 9110 section
+	// 8.6). Received, the field is tolerated as the HTTP/1.1 and HTTP/3
+	// clients do: neither response has content for it to disagree with, and
+	// servers that send content-length: 0 on a 204 are common.
+	if kind == .Response && state.direction == .Send && (summary.status < 200 || summary.status == 204) {
+		if _, present := summary.content_length.?; present {
+			return {}, headers_protocol_error()
+		}
 	}
 	if kind == .Trailers {
 		// RFC9110 15.3.5/15.4.5 explicitly prohibit trailers here.
