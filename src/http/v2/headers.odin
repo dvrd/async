@@ -228,7 +228,10 @@ headers_validate_internal :: proc(
 			case ":status":
 				bit = 16
 
-				if len(value) != 3 || value[0] < '1' || value[0] > '5' || !is_digit(value[1]) || !is_digit(value[2]) {
+				// RFC 9110 15: a status outside 100..599 is processed like a
+				// 5xx, so any three digits from 100 to 999 pass; RFC 9113
+				// 8.1.1 makes only a value that is not three digits malformed.
+				if len(value) != 3 || value[0] < '1' || value[0] > '9' || !is_digit(value[1]) || !is_digit(value[2]) {
 					return {}, headers_protocol_error()
 				}
 

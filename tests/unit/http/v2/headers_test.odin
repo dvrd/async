@@ -192,12 +192,13 @@ h2_headers_malformed :: proc(t: ^testing.T) {
 
 	response := [2]hpack.Field{{":status", "200", false}, {"x", "", false}}
 
-	for value in ([9]string{"", "99", "600", "000", "099", "2000", "2x0", "101", "200 "}) {
+	for value in ([9]string{"", "99", "000", "099", "2000", "2x0", "101", "200 ", "6x0"}) {
 		response[0].value = value; _, error := headers_validate(response[:], .Response)
 		testing.expect_value(t, error, Error_Code.Protocol_Error)
 	}
 
-	for status in ([5]string{"100", "103", "204", "304", "599"}) {
+	// RFC 9110 15: 600-999 is a final response processed like a 5xx.
+	for status in ([7]string{"100", "103", "204", "304", "599", "600", "999"}) {
 		response[0].value = status; _, error := headers_validate(response[:], .Response)
 		testing.expect_value(t, error, nil)
 	}

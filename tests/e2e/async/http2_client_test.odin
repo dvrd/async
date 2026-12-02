@@ -1915,6 +1915,9 @@ H2C_Script_Mode :: enum {
 	// Wide stream windows; once 64 KiB of the upload arrived it resets the
 	// TCP connection (SO_LINGER 0).
 	Reset_Mid_Upload,
+	// Every stream: a head with H2C_Script.status, then DATA "ok" with
+	// END_STREAM.
+	Status,
 }
 
 H2C_Script :: struct {
@@ -1943,6 +1946,8 @@ H2C_Script :: struct {
 	max_changed:  int,
 	// Stop_Reading: the test is done with the peer.
 	stop:         bool,
+	// Status: the status every answer carries.
+	status:       int,
 }
 
 h2c_script_send :: proc(conn: net.TCP_Socket, kind, flags: u8, stream: u32, payload: []u8) {
@@ -1992,7 +1997,7 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 		wide := [6]u8{0, 4, 0x7f, 0xff, 0xff, 0xff}
 		h2c_script_send(conn, 4, 0, 0, wide[:])
 	case .Answer_Then_Reset, .Answer, .Reset_Before_End, .Informational, .Refuse, .Ping_Flood, .Trailers_Then_Reset,
-	     .Extra_After_End, .Continue_Then_Close, .No_Settings_Ack:
+	     .Extra_After_End, .Continue_Then_Close, .No_Settings_Ack, .Status:
 		h2c_script_send(conn, 4, 0, 0, nil)
 	}
 	defer delete(p.held)
@@ -2154,6 +2159,9 @@ h2c_script_answer :: proc(p: ^H2C_Script, conn: net.TCP_Socket, stream: u32) {
 			h2c_script_send(conn, 0, 0, stream, ok)
 			h2c_script_status(conn, stream, 200, true)
 		}
+	case .Status:
+		h2c_script_status(conn, stream, p.status, false)
+		h2c_script_send(conn, 0, 1, stream, ok)
 	case .Continue_Then_Close, .No_Settings_Ack, .Http1, .Limit_One, .Close_At_Once, .Stop_Reading, .Reset_Mid_Upload:
 		h2c_script_status(conn, stream, 200, true)
 	}
@@ -2221,6 +2229,31 @@ h2c_script_run :: proc(
 	net.close(listener)
 	end_runtime(t, &r)
 	free(client, runtime.heap_allocator())
+}
+
+// RFC 9110 section 15: a status outside 100..599 is processed as a 5xx, and
+// RFC 9113 section 8.1.1 makes only a :status that is not three digits
+// malformed. A 600 and a 999 reach the caller verbatim, with their body, and
+// the connection takes the next request.
+@(test)
+h2_client_takes_a_status_from_600_to_999 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	for status in ([2]int{600, 999}) {
+		peer := H2C_Script{mode = .Status, status = status}
+		run: H2C_Script_Run
+		h2c_script_run(t, &peer, &run, nil, true)
+		f := &run.first
+		testing.expectf(t, f.done && f.error == nil && f.end == .EOF, "%d: %v %v", status, f.end, f.failure)
+		testing.expect_value(t, f.status, status)
+		testing.expect_value(t, string(f.body[:]), "ok")
+		second := &run.second
+		testing.expectf(t, second.done && second.error == nil && second.status == status, "%d, the next request: %v %v", status, second.end, second.failure)
+		testing.expect_value(t, peer.resets, 0)
+		testing.expect_value(t, peer.goaway_code, u32(0))
+		h2c_fetch_free(f)
+		h2c_fetch_free(second)
+	}
 }
 
 // RFC 9113 section 8.1: a server that sent a whole response may reset the

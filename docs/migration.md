@@ -75,6 +75,9 @@ RFC 9110 section 15 says a client SHOULD process a status outside 100..599 as a 
 ### One request-target rule for HTTP/1.1, HTTP/2 and HTTP/3
 
 `http.request_target_valid` is the one check of a request's path and query on the three protocols: printable ASCII (0x21-0x7E) passes except `#`, and `\` passes only after the first `?`; SP, control octets, DEL and any octet at or above 0x80 are refused. `%` is an ordinary octet (`/100%`, `%GG` pass), and the target stays undecoded, so `%00`, `%2F` and `%2E` reach the handler as written. HTTP/1.1 used to refuse only SP, controls, DEL and `#`: a raw `\` in the path (`GET /a\b`) or a raw UTF-8 or Latin-1 byte in the target is now answered 400 and the connection closes (RFC 9112 section 3.2). **Hosts check:** a handler that took raw non-ASCII paths over HTTP/1.1 no longer sees them; clients that percent-encode, as browsers and curl do, are unaffected.
+### The HTTP/2 client takes a status from 600 to 999
+
+A response whose `:status` was three digits from 600 to 999 was malformed to the HTTP/2 engine, so the exchange failed with PROTOCOL_ERROR. RFC 9110 section 15 says a client SHOULD process a status outside 100..599 as a 5xx, and RFC 9113 section 8.1.1 makes only a value that is not three digits malformed, so the engine now accepts any three digits from 100 to 999 (Go and Envoy do the same): the exchange's head carries the code verbatim and its body is framed as a 5xx's. Values below 100, and anything that is not three digits, stay malformed. The servers still refuse to send such a status. **Hosts check:** a caller that branches on `status` sees codes above 599; treat them as server errors.
 
 ### An HTTP/2 peer that answers no PING no longer holds the output back
 
