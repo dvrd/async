@@ -304,8 +304,7 @@ main :: proc() {
 		require(os.set_env("PATH", path) == nil, "C toolchain selection failed")
 	}
 
-	// Suites keep the caller's temporary directory; controllers work inside the job.
-	job_begin(os.args[1] != "test")
+	job_begin()
 	defer job_end()
 	defer cleanup_children()
 

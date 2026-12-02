@@ -99,16 +99,21 @@ in_package :: proc(kind: Suite_Kind) -> bool {
 	return kind == .Unit || kind == .Internal
 }
 
-// The job directory owns every temporary file of one tool invocation.
+// The job directory owns every temporary file of one tool invocation. TMPDIR
+// points at its tmp/ subdirectory for the invocation and every process it
+// starts, test runs included: two runs on one host (two worktrees, parallel
+// stress copies) then never share a scratch path, and the files a suite
+// leaves go with the job. The subdirectory keeps them apart from the staged
+// repository and the binaries beside it.
 job_directory: string
-job_begin :: proc(redirect_temporaries: bool) {
+job_begin :: proc() {
 	path, error := os.make_directory_temp("", "async-native-tools-", context.allocator)
 	require(error == nil, "temporary directory failed")
 	job_directory = path
-
-	if redirect_temporaries {
-		require(os.set_env("TMPDIR", path) == nil, "temporary directory selection failed")
-	}
+	temporaries := strings.concatenate({path, "/tmp"})
+	defer delete(temporaries)
+	require(os.make_directory(temporaries) == nil, "temporary directory failed")
+	require(os.set_env("TMPDIR", temporaries) == nil, "temporary directory selection failed")
 }
 job_end :: proc() {
 	if job_directory != "" {
