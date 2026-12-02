@@ -54,7 +54,8 @@ Upgrade_Error :: enum {
 	// A version other than 13: answered with 426 (upgrade_error_status).
 	Unsupported_Version,
 	Duplicate_Origin,
-	// An extended CONNECT whose :protocol is not "websocket".
+	// An extended CONNECT whose :protocol is not "websocket": answered with
+	// 501 (upgrade_error_status).
 	Invalid_Protocol,
 	// A field an extended CONNECT must not carry: Sec-WebSocket-Key, Upgrade
 	// or Connection (RFC 8441 section 5).
@@ -225,9 +226,17 @@ subprotocols_parse :: proc(value: string, out: []string) -> (int, Upgrade_Error)
 }
 
 // The status a refused upgrade is answered with: 426 Upgrade Required for an
-// unsupported version (RFC 6455 section 4.4), 400 otherwise.
+// unsupported version (RFC 6455 section 4.4), 501 Not Implemented for an
+// extended CONNECT to a protocol other than websocket (RFC 9110 section
+// 15.6.2), 400 otherwise.
 upgrade_error_status :: proc(error: Upgrade_Error) -> int {
-	return 426 if error == .Unsupported_Version else 400
+	#partial switch error {
+	case .Unsupported_Version:
+		return 426
+	case .Invalid_Protocol:
+		return 501
+	}
+	return 400
 }
 
 // The fields of a refusal: for Unsupported_Version, "Upgrade: websocket" and

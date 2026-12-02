@@ -284,6 +284,7 @@ extended_connect_validate_checks_the_pseudo_headers :: proc(t: ^testing.T) {
 		{"sec-websocket-protocol", "chat"},
 	}
 	offered: [4]string
+	out_none: [2]http.Header
 	request, error := extended_connect_validate("CONNECT", "websocket", "example.com", "/chat", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.None)
 	testing.expect_value(t, request.key, "")
@@ -298,6 +299,10 @@ extended_connect_validate_checks_the_pseudo_headers :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, Upgrade_Error.None)
 	_, error = extended_connect_validate("CONNECT", "webtransport", "example.com", "/chat", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Protocol)
+	// A protocol this server does not implement is 501, not a bad request
+	// (RFC 9110 section 15.6.2), as Cowboy answers it.
+	testing.expect_value(t, upgrade_error_status(error), 501)
+	testing.expect_value(t, upgrade_refusal_headers(error, out_none[:]), 0)
 	_, error = extended_connect_validate("CONNECT", "", "example.com", "/chat", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Protocol)
 	_, error = extended_connect_validate("GET", "websocket", "example.com", "/chat", headers[:], offered[:])
