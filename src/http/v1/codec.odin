@@ -178,7 +178,9 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 
 			has_transfer = true
 
-			if !http.ascii_equal_fold(h.value, "chunked") {
+			// The same list rule as a request's: chunked alone, empty
+			// elements skipped (RFC 9110 section 5.6.1).
+			if _, only_chunked := request_transfer_codings(h.value); !only_chunked {
 				return .Unsupported_Transfer_Encoding
 			}
 
@@ -964,9 +966,9 @@ request_fields_decode_framed :: proc(
 }
 
 // Reads a Transfer-Encoding list (RFC 9110 section 5.6.1, empty elements
-// skipped). final_chunked: the last coding is chunked, compared
-// case-insensitively, and no earlier one is. only_chunked: chunked is the
-// sole coding.
+// skipped) of a request or a response head. final_chunked: the last coding
+// is chunked, compared case-insensitively, and no earlier one is.
+// only_chunked: chunked is the sole coding.
 @(private)
 request_transfer_codings :: proc(value: string) -> (final_chunked, only_chunked: bool) {
 	remaining := value

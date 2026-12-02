@@ -484,6 +484,32 @@ response_transfer_encoding_overrides_length :: proc(t: ^testing.T) {
 	}
 }
 
+// Transfer-Encoding is a list (RFC 9110 section 5.6.1): empty elements are
+// skipped, as the server does for a request, and chunked must be the only
+// coding.
+@(test)
+response_transfer_encoding_is_read_as_a_list :: proc(t: ^testing.T) {
+	for wire in ([]string {
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked,\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: , chunked\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: ,\tChunked ,,\r\n\r\n",
+		}) {
+		head, consumed, error := response_header_decode(transmute([]u8)wire)
+		testing.expectf(t, error == nil && consumed == len(wire), "%q: %v", wire, error)
+		testing.expect_value(t, head.framing, Framing.Chunked)
+	}
+
+	for wire in ([]string {
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: ,\r\n\r\n",
+		}) {
+		_, _, error := response_header_decode(transmute([]u8)wire)
+		testing.expectf(t, error == .Unsupported_Transfer_Encoding, "%q: %v", wire, error)
+	}
+}
+
 // The request line alone settles whether a request can be served, so the
 // server answers it at its CRLF.
 @(test)
