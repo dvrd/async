@@ -87,6 +87,11 @@ A released response whose FIN the transport had already sent, but whose client s
 ### A deadline-closed HTTP/3 connection answers the peer with its CONNECTION_CLOSE
 
 A connection closed for a local deadline (`request_timeout` with request phases off) sent one CONNECTION_CLOSE and dropped every datagram after it, so a lost close left the client waiting out its idle timeout. The closing state now feeds the peer's datagrams to the transport, which sends the retained close again on the 1st, 2nd, 4th, ... of them (RFC 9000 section 10.2.1), as a connection the server ended for an error already did. **Hosts check:** nothing.
+
+### HTTP/3 peer-provoked bounds close with H3_EXCESSIVE_LOAD, and a full slot table turns a unidirectional stream away
+
+A unidirectional stream that found no slot (every slot held by a cancelled request whose QPACK Stream Cancellation still waits for the decoder stream, reachable at `max_request_streams` 128) closed the connection with H3_INTERNAL_ERROR; so did a stream buffer the parser could not consume. The stream is now turned away as a request is (STOP_SENDING with H3_STREAM_CREATION_ERROR, one token of `unproductive_frames`), and the full buffer closes with H3_EXCESSIVE_LOAD (RFC 9114 section 8.1): H3_INTERNAL_ERROR is kept for this stack's own faults. A receive pass that ends the connection also no longer calls a handler for a request on it. **Hosts check:** a log or test that matched H3_INTERNAL_ERROR for these cases.
+
 ### A TLS listener answers a plaintext HTTP request with a 400
 
 A client that sent plaintext HTTP to a TLS port (an `http://` URL on 443, say) got an unexpected_message alert and a close, which it shows as a garbled response or a reset. When the first bytes where the ClientHello was due are an HTTP request line (a method and a space, or a long method's first five letters), `Server_Async_Conn`, and so `accept_tls` and the unified `Server`, now writes `HTTP/1.0 400 Bad Request` with the body `Client sent an HTTP request to an HTTPS server.` in place of the alert, and closes, as Go's net/http does. The handshake still fails: the cause is new `tls.Record_Error.Plaintext_HTTP`, which `server_async_failure` reports as `Protocol_Error.Unexpected_Message`, as before. Other bytes that are not TLS still get the alert. **Hosts check:** nothing, unless a log or a test matched the alert for this case.

@@ -2999,3 +2999,68 @@ h3_send_pass_starts_no_handler_once_the_receive_pass_ended_the_connection :: pro
 	testing.expect(t, s.dead, "the expired request did not end the connection")
 	testing.expect_value(t, calls.calls, 0)
 }
+
+// Every slot held by a cancelled request whose QPACK cancellation still waits
+// (reachable at max_request_streams 128): a unidirectional stream that finds
+// no slot is turned away like a request, within the glitch budget, and the
+// connection goes on. H3_INTERNAL_ERROR is for this stack's own faults.
+@(test)
+h3_full_table_turns_a_unidirectional_stream_away_within_the_glitch_budget :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	s := new(Live)
+	defer free(s)
+	p := open_live_pair(t, s)
+	defer close_live_pair(p)
+
+	for &slot, i in s.in_streams {
+		slot.used = true
+		slot.id = u64(4000 + 4 * i)
+		slot.released = true
+		slot.cancel_pending = true
+	}
+
+	grease := [?]u8{0x21, 0x00}
+	n, we := quic.write(p.client, 2, grease[:], false)
+	assert(we == .None && n == len(grease))
+	_, _ = pair_post(p, p.client)
+	assert(pair_deliver(p) == .None)
+	live_receive_application(s)
+	testing.expect(t, !s.dead, s.reason)
+	stopped := false
+
+	for b in s.transport.bufs {
+		if b.used && b.id == 2 {
+			stopped = b.want_stop
+		}
+	}
+
+	testing.expect(t, stopped, "stream 2 was not asked to stop")
+	testing.expect_value(t, s.unproductive_left, UNPRODUCTIVE_FRAMES - 1)
+	testing.expect(t, live_stream_abandoned(s, 2), "stream 2 would get a slot later")
+}
+
+// A stream buffer the parser could not consume at all is a bound of this
+// endpoint the peer's input passed: the connection closes with
+// H3_EXCESSIVE_LOAD (RFC 9114 section 8.1), not H3_INTERNAL_ERROR.
+@(test)
+h3_unparsable_full_stream_buffer_closes_with_excessive_load :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	s := new(Live)
+	defer free(s)
+	p := open_live_pair(t, s)
+	defer close_live_pair(p)
+	slot := &s.in_streams[0]
+	slot.used = true
+	slot.id = 0
+	assert(live_slot_buffer(s, slot))
+	defer live_slot_free(s, slot)
+	slot.contig = len(slot.buf)
+	octet := [?]u8{0x00}
+	n, we := quic.write(p.client, 0, octet[:], false)
+	assert(we == .None && n == 1)
+	_, _ = pair_post(p, p.client)
+	assert(pair_deliver(p) == .None)
+	live_receive_application(s)
+	testing.expect(t, s.dead && strings.has_prefix(s.reason, "frame limit"), s.reason)
+	testing.expect_value(t, s.transport.close_error, u64(Error_Code.H3_Excessive_Load))
+}

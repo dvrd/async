@@ -476,9 +476,19 @@ live_receive_application :: proc(s: ^Live) {
 			continue
 		}
 
+		// Nor for one more unidirectional stream: reading it is aborted with
+		// H3_STREAM_CREATION_ERROR, as for a stream of an unknown type (RFC
+		// 9114 section 6.2), within the same budget. A peer's control and
+		// QPACK streams open long before it could fill the table with
+		// cancellations; a peer that keeps it full pays with H3_EXCESSIVE_LOAD.
 		if slot == nil {
-			die(s, "request capacity")
-			return
+			if !live_unproductive_spend(s) {
+				return
+			}
+
+			_ = quic.stop_sending_with_error(&s.transport, id, u64(Error_Code.H3_Stream_Creation_Error))
+			live_stream_drop(s, id)
+			continue
 		}
 
 		if slot.released {
@@ -568,8 +578,11 @@ live_receive_application :: proc(s: ^Live) {
 				slot.parsed = 0
 			}
 
+			// A full buffer the parser could not consume: the peer's input
+			// passed a bound of this endpoint (H3_EXCESSIVE_LOAD, as the
+			// codec reports its own bounds), not a fault of this stack.
 			if slot.contig == len(slot.buf) {
-				die(s, "frame limit")
+				die_h3(s, "frame limit", HTTP3_Error.Limit_Exceeded, .Connection)
 				return
 			}
 
