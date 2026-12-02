@@ -7,6 +7,17 @@ import "core:encoding/hex"
 import "core:io"
 import "core:testing"
 
+// The Upstream ClientHello sends SIGNATURE_SCHEMES verbatim as its
+// signature_algorithms: a code point listed twice went out twice.
+@(test)
+signature_schemes_list_each_scheme_once :: proc(t: ^testing.T) {
+	for scheme, i in SIGNATURE_SCHEMES {
+		for other in SIGNATURE_SCHEMES[i + 1:] {
+			testing.expectf(t, scheme != other, "%v is listed twice", scheme)
+		}
+	}
+}
+
 // Every protocol error names the alert of the same name, and that alert
 // maps back to it at either level; an unknown level is a decode error.
 @(test)

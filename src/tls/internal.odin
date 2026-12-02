@@ -545,7 +545,6 @@ SIGNATURE_SCHEMES := []Signature_Scheme{
 
 	.Rsa_Pss_Rsae_Sha256,
 	.Rsa_Pss_Pss_Sha256,
-	.Rsa_Pss_Rsae_Sha256,
 	.Rsa_Pkcs1_Sha256,
 
 	.Rsa_Pss_Pss_Sha384,
