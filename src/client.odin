@@ -162,7 +162,8 @@ Client :: struct {
 	_conns:      [dynamic]^Client_Connection,
 	_exchanges:  [dynamic]^Client_Exchange,
 	// The last dial's TLS failure, for the queued exchanges that fail after it
-	// while another connection was still expected to take them.
+	// while another connection was still expected to take them; cleared by
+	// the next dial that succeeds.
 	_dial_tls:   TLS_Error,
 	// Dials that failed in a row, and when the next dial may start after
 	// one failed while other connections stayed (client_dial_failed).
@@ -1897,8 +1898,7 @@ client_dial_step :: proc(
 		error = waited
 	}
 	if error == nil {
-		c._known = true
-		c._dial_failures, c._dial_retry = 0, {}
+		client_dial_succeeded(c)
 		if c._config.max_connection_duration > 0 {
 			conn.aged_at = deadline_after(c._runtime, c._config.max_connection_duration)
 		}
@@ -1928,6 +1928,17 @@ client_dial_step :: proc(
 	client_dial_failed(c, conn, error, tls)
 
 	return .Yield, true
+}
+
+// After a dial succeeded: the origin is known to answer, the failures in a
+// row and their pause end, and the last dial's TLS failure no longer says
+// why a queued request fails (client_exchange_fail): the connection that
+// serves the queue from now on had none.
+@(private)
+client_dial_succeeded :: proc(c: ^Client) {
+	c._known = true
+	c._dial_failures, c._dial_retry = 0, {}
+	c._dial_tls = nil
 }
 
 // After a dial failed: the waiting requests fail with it unless another

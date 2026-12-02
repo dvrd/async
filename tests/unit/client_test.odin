@@ -619,3 +619,57 @@ client_refuses_websocket_urls :: proc(t: ^testing.T) {
 	testing.expect_value(t, join(&r), nil)
 	testing.expect_value(t, destroy(&r), nil)
 }
+
+// A dial that failed with a TLS cause while another connection could still
+// serve the queue leaves that cause for the queued requests that fail after
+// it (Failure.tls says why the dial did). A later dial that succeeded makes
+// it stale: a request that queues behind the live pool and fails for its own
+// reason (its deadline) must not report a certificate problem from a dial
+// that has since been retried with success.
+@(test)
+client_forgets_a_dial_tls_failure_once_a_dial_succeeds :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	c := Client {
+		_runtime = &r,
+		_config  = {protocols = {.HTTP1, .H2}, max_connections = 4},
+		_known   = true,
+	}
+	get := HTTP_Request {
+		method = .GET,
+	}
+	failed := Client_Connection {
+		state = .Quiesce,
+	}
+	busy := Client_Connection {
+		state = .Busy,
+	}
+	append(&c._conns, &failed, &busy)
+	defer delete(c._conns)
+	bad_certificate: TLS_Error = TLS_Protocol_Error.Bad_Certificate
+	client_dial_failed(&c, &failed, net.Connection_Error.Protocol_Failed, bad_certificate)
+	testing.expect_value(t, c._dial_tls, bad_certificate)
+
+	// While no dial succeeded, a queued request that fails carries the cause.
+	before := Client_Exchange {
+		_state   = .Queued,
+		_request = &get,
+		_client  = &c,
+	}
+	client_exchange_fail(&before, .Deadline_Exceeded)
+	testing.expect_value(t, before._failure.tls, bad_certificate)
+
+	// A dial succeeded: the cause is stale, and a later queued failure has none.
+	client_dial_succeeded(&c)
+	testing.expect_value(t, c._dial_tls, nil)
+	testing.expect_value(t, c._dial_failures, 0)
+	after := Client_Exchange {
+		_state   = .Queued,
+		_request = &get,
+		_client  = &c,
+	}
+	client_exchange_fail(&after, .Deadline_Exceeded)
+	testing.expect_value(t, after._error, .Deadline_Exceeded)
+	testing.expect_value(t, after._failure.tls, nil)
+}
