@@ -21,6 +21,14 @@ In a `Both_A_First` or `Both_AAAA_First` query, one family's UDP answer stayed i
 ### `begin_dns` refuses a label that starts or ends with a hyphen, and an all-numeric name
 
 `-foo.example`, `foo-.example`, `10.0.0` and `1.2.3.4.5` (not IPv4 literals) were accepted as host names and sent to the nameservers, which answered NXDOMAIN after a round trip. `dns_host`, and so `begin_dns` and every dial through it, now refuses them with `Invalid_Config`, as RFC 1123 section 2.1 asks and Go's `isDomainName` does; a name with a letter, underscore or hyphen anywhere is still a host name (`1-2.3`, `_1`, `1a`). **Hosts check:** a host filter that let such a name through sees the resolver's `Invalid_Config` at once instead of a name error after a query.
+### The HTTP/3 client sends no 0-RTT packets after a HelloRetryRequest
+
+A resumed lane that offered early data kept its 0-RTT drive running after the server answered its ClientHello with a HelloRetryRequest, so request data, PINGs and retransmissions went out in 0-RTT packets the server cannot process (RFC 8446 section 4.1.2, RFC 9001 section 4.6.2) until the Finished was sent, and were sent again in 1-RTT when the rejection was confirmed. The drive now stops at the retry; what was written before it is still resent in 1-RTT and the rest of the request goes out once the lane is adopted. **Hosts check:** nothing; `Client_Result.early_sent` is unchanged for a connection without a retry.
+
+### The QPACK encoder takes the configured field count
+
+`qpack_transport_init`'s `max_fields` raised only the decoder's field count; the encoder kept `DEFAULT_LIMITS.max_fields` (128) and was rebuilt with it when the peer's SETTINGS arrived, so `block_encode` refused a section of more fields with `.Limit_Exceeded` even when the endpoint was configured to take that many. The encoder now takes the same count, before and after the peer's SETTINGS. The HTTP/3 client passes `CLIENT_HEAD_FIELDS` (256) and sends at most 65 fields, so nothing changes for it; `H3_Listener` passes no count, so its response encoder stays at 128 fields. **Hosts check:** nothing.
+
 ### An HTTP/3 response carrying te is malformed
 
 `section_check` let `te: trailers` through in every section kind, so an HTTP/3 response that carried it was accepted and the field saved as a header, while RFC 9114 section 4.2 allows the field in a request alone (any message with a connection-specific field is malformed, `te: trailers` in a request header being the one exception), as `http.response_header_forbidden_h2_h3` already says of the fields this library sends. A response with `te`, whatever its value, now fails its exchange with `.Protocol` (H3_MESSAGE_ERROR) like one with `connection`, and the connection lives on. Requests and trailer sections are unchanged (`trailers_check` already refused `te`). **Hosts check:** nothing for a conforming server.

@@ -1759,6 +1759,9 @@ Qpack_Transport :: struct {
 	// scratch: two strings of the decoder's max_string_bytes and their
 	// prefixes, so an insert the decoder admits always fits.
 	pending_limit:                         int,
+	// The fields one section may hold, the encoder's bound as well as the
+	// decoder's: the peer's SETTINGS rebuild the encoder and keep it.
+	max_fields:                            int,
 	peer_settings, ready:                  bool,
 	reported_inserts:                      u64,
 	stats:                                 Qpack_Stats,
@@ -1882,7 +1885,12 @@ qpack_transport_init :: proc(
 	limits := DEFAULT_LIMITS
 	limits.max_table_capacity = config.table_capacity
 	limits.max_blocked_streams = config.blocked_streams
-	encoder_error := encoder_init(enc, q.encoder_entries, q.encoder_bytes, q.refs, 0, 0, limits)
+	// The encoder sends sections as wide as this endpoint takes: the field
+	// count raises its bound as it raises the decoder's below.
+	q.max_fields = max(limits.max_fields, max_fields)
+	encoder_limits := limits
+	encoder_limits.max_fields = q.max_fields
+	encoder_error := encoder_init(enc, q.encoder_entries, q.encoder_bytes, q.refs, 0, 0, encoder_limits)
 
 	if encoder_error != nil {
 		return encoder_error
@@ -1945,6 +1953,7 @@ qpack_peer_settings :: proc(q: ^Qpack_Transport, enc: ^Encoder, out: ^Out_Stream
 	limits := DEFAULT_LIMITS
 	limits.max_table_capacity = capacity
 	limits.max_blocked_streams = int(peer.qpack_blocked_streams)
+	limits.max_fields = max(limits.max_fields, q.max_fields)
 	section, has_section := peer.max_field_section.?
 
 	if has_section {
