@@ -79,7 +79,6 @@ control_fault_server_run :: proc(s: ^Control_Fault_Server) {
 
 @(test)
 h3_client_closes_the_connection_on_a_control_stream_error :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 
 	for fault in Control_Fault {
 		s := new(Control_Fault_Server)
@@ -107,7 +106,7 @@ h3_client_closes_the_connection_on_a_control_stream_error :: proc(t: ^testing.T)
 			"synthetic.invalid",
 			{method = "GET", target = "/health", authority = "synthetic.invalid"},
 			roots.roots[:roots.count],
-			time.time_add(time.now(), 5 * time.Second),
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		)
 		reason := string(result.reason[:result.reason_len])
 		code, application, closed := goaway_lane_close(pool)

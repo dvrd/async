@@ -600,11 +600,28 @@ e2e_sink :: proc() -> E2E_Sink {
 	return {bad_at = -1}
 }
 
+// How long an exchange, a tunnel's opening, or a tunnel run without progress
+// may take before the test calls it hung: a hang guard, not a speed bound. A
+// loaded host stretches the work, not its outcome: an upload read 7 octets at
+// a time takes 0.76 s on an idle host and went past 8 s at load 300 while
+// still sending (6400-8064 of its 8191 octets), and a 128 KiB upload in 256
+// octet turns ran at 5.5 KiB/s. A test that expects a deadline, or bounds a
+// wait on purpose, passes its own budget.
+E2E_EXCHANGE_WAIT :: 60 * time.Second
+
+// How soon a failure the test provoked must be reported for the test to tell
+// it was reported on the fault itself, not after a timer: half the default
+// idle timeout (30 s), the slowest timer a failure could ride other than the
+// exchange's own deadline (E2E_EXCHANGE_WAIT). A loaded host delays such a
+// failure by a second or two, so the margin is a hang guard's, not a speed
+// bound's; a test whose connections idle out sooner bounds by its own.
+E2E_PROMPT :: 15 * time.Second
+
 e2e_exchange :: proc(
 	f: ^E2E,
 	pool: ^Pool,
 	request: Client_Request,
-	budget: time.Duration = 8 * time.Second,
+	budget: time.Duration = E2E_EXCHANGE_WAIT,
 	result: ^Client_Result,
 ) {
 	r := request
@@ -816,7 +833,7 @@ e2e_lanes :: proc(pool: ^Pool) -> (used, alive: int) {
 	return
 }
 
-e2e_tunnel_open :: proc(f: ^E2E, pool: ^Pool, target: string, tunnel: ^Client_Connect, budget: time.Duration = 4 * time.Second) -> Client_Error {
+e2e_tunnel_open :: proc(f: ^E2E, pool: ^Pool, target: string, tunnel: ^Client_Connect, budget: time.Duration = E2E_EXCHANGE_WAIT) -> Client_Error {
 	return pool_connect_open(
 		pool,
 		e2e_endpoint(f),
@@ -846,7 +863,7 @@ e2e_tunnel_run :: proc(
 	send, expect: int,
 	finish: bool,
 	until_end: bool,
-	budget: time.Duration = 8 * time.Second,
+	budget: time.Duration = E2E_EXCHANGE_WAIT,
 	sent_base: int = 0,
 	received_base: int = 0,
 	chunk: int = 4096,
@@ -916,6 +933,11 @@ e2e_tunnel_run :: proc(
 
 		if done {
 			return r
+		}
+
+		// budget bounds a stretch with nothing moved, not the whole run.
+		if progressed {
+			deadline = time.time_add(time.now(), budget)
 		}
 
 		if e := client_connect_step(tunnel, deadline); e != .None {

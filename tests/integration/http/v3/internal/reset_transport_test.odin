@@ -114,7 +114,6 @@ reset_test_init :: proc(s: ^Reset_Server, secrets: ^quic.Reset_Secrets, store: ^
 }
 @(test)
 h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 15 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	secrets: quic.Reset_Secrets
@@ -157,7 +156,7 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 		"synthetic.invalid",
 		request,
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 
 	if !testing.expect_value(t, first.error, .None) {
@@ -165,7 +164,7 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	}
 
 	sync.atomic_store(&server.forget, true)
-	deadline := time.time_add(time.now(), time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	for !sync.atomic_load(&server.forgotten) && time.diff(time.now(), deadline) > 0 {thread.yield()}
 	assert(sync.atomic_load(&server.forgotten))
 	// A lane pins no generation of its client certificate: the handshake
@@ -179,7 +178,7 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 		"synthetic.invalid",
 		request,
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 4 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	testing.expect_value(t, second.error, .Network)
 	testing.expect_value(t, string(second.reason[:second.reason_len]), "stateless reset")
@@ -195,7 +194,7 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 		"synthetic.invalid",
 		request,
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 4 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	testing.expect_value(t, third.error, .None)
 	sync.atomic_store(&server.stop, true)
@@ -206,7 +205,6 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 }
 @(test)
 h3_listener_detects_unknown_prefix_reset_of_id_in_use_and_releases_request_once :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	secrets: quic.Reset_Secrets
@@ -240,14 +238,14 @@ h3_listener_detects_unknown_prefix_reset_of_id_in_use_and_releases_request_once 
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 
 	if !testing.expect_value(t, first.error, .None) {
 		return
 	}
 
-	deadline := time.time_add(time.now(), time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 
 	for !sync.atomic_load(&server.captured) && time.diff(time.now(), deadline) > 0 {
 		thread.yield()
@@ -392,7 +390,6 @@ h3_independent_odin_peer_validates_reset_token_and_loop_guards :: proc(t: ^testi
 
 @(test)
 h3_independent_curl_accepts_reset_transport_parameter_and_keyed_cid :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return

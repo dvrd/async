@@ -81,7 +81,6 @@ Auth_Relay :: struct {
 
 @(test)
 h3_forged_initials_on_real_udp_do_not_abort_exchange :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	server := new(Retry_Server)
@@ -172,7 +171,7 @@ h3_forged_initials_on_real_udp_do_not_abort_exchange :: proc(t: ^testing.T) {
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	sync.atomic_store(&relay.stop, true)
 	thread.join(relay_worker)

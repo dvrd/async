@@ -418,7 +418,6 @@ amplification_drain :: proc(
 // 1200-byte datagram from the address raises the limit to 7200.
 @(test)
 h3_listener_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
 	// A hang guard for both drains, not a latency bound.
 	deadline := time.tick_add(time.tick_now(), 60 * time.Second)
 	// The RSA 4096 leaf with three more certificates behind it: the flight

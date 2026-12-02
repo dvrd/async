@@ -58,7 +58,7 @@ batch_test_queue_settled :: proc(sender, socket: net.UDP_Socket, port: int, data
 		assert(error == nil && sent == len(datagram))
 	}
 
-	until := time.tick_add(time.tick_now(), 5 * time.Second)
+	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 	for batch_test_queued_units(socket) - base < count * unit {
 		assert(time.tick_diff(time.tick_now(), until) > 0, "the queued datagrams did not all arrive")
 		time.sleep(time.Millisecond)
@@ -154,7 +154,7 @@ h3_listener_receive_batch_answers_queued_version_negotiation :: proc(t: ^testing
 	batch_test_ready(listener.socket)
 	// Readability promises one datagram, not that the entire burst arrived.
 	// Keep stepping the same bounded owner until all eight replies arrive.
-	until := time.tick_add(time.tick_now(), time.Second)
+	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 	replies := 0
 
 	for replies < 8 && time.tick_diff(time.tick_now(), until) > 0 {

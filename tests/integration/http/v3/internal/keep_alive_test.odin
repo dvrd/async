@@ -11,7 +11,6 @@ import "core:time"
 // and the peer's stream limit is raised as its streams close.
 @(test)
 h3_one_connection_serves_a_hundred_sequential_requests :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	probe: Retry_Probe
@@ -57,7 +56,7 @@ h3_one_connection_serves_a_hundred_sequential_requests :: proc(t: ^testing.T) {
 			"synthetic.invalid",
 			{method = "GET", target = "/", authority = "synthetic.invalid"},
 			roots.roots[:roots.count],
-			time.time_add(time.now(), 8 * time.Second),
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		)
 
 		if !testing.expectf(t, result.error == .None && result.status == 200, "request %d: %v", index, result.error) {

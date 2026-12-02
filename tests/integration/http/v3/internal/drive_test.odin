@@ -27,7 +27,6 @@ h3_qpack_independent_curl_zero_capacity_fallback :: proc(t: ^testing.T) {
 }
 
 curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
-	testing.set_fail_timeout(t, 20 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return

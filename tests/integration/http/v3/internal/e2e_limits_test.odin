@@ -10,7 +10,6 @@ import "core:time"
 // its own stream and the connection serves the next request.
 @(test)
 e2e_request_field_limits_at_the_exact_boundaries :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	FIELDS :: 40
 	OCTETS :: 2048
 	f := new(E2E)
@@ -77,7 +76,6 @@ e2e_request_field_limits_at_the_exact_boundaries :: proc(t: ^testing.T) {
 // accepts is served, and a larger one is refused before a connection is used.
 @(test)
 e2e_largest_request_the_client_accepts_is_served :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -136,7 +134,6 @@ e2e_largest_request_the_client_accepts_is_served :: proc(t: ^testing.T) {
 // Over either, the exchange fails and the next one on the lane works.
 @(test)
 e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -152,7 +149,7 @@ e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
 	defer free(result)
 	target_buf: [64]u8
 	after :: proc(t: ^testing.T, f: ^E2E, pool: ^Pool, result: ^Client_Result, what: string, count, size: int) {
-		e2e_exchange(f, pool, {method = "GET", target = "/fix/300/200/a"}, budget = 3 * time.Second, result = result)
+		e2e_exchange(f, pool, {method = "GET", target = "/fix/300/200/a"}, result = result)
 		testing.expectf(t, result.error == .None && result.status == 200 && result.body_len == 300, "after %s %d x %d: %v %q status %d body %d", what, count, size, result.error, e2e_reason(result), result.status, result.body_len)
 		testing.expectf(t, result.handshakes == 1, "after %s %d x %d: the lane was replaced (handshakes %d)", what, count, size, result.handshakes)
 		// Five of the handler's and the date every final response carries.
@@ -163,7 +160,7 @@ e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
 	// server sends; it adds date to them (RFC 9110 section 6.6.1) while the
 	// section stays within 64 fields, so 63 go out without it.
 	for count in ([?]int{1, 62, 63, 64}) {
-		e2e_exchange(f, pool, {method = "GET", target = fmt.bprintf(target_buf[:], "/hdr/%d/4", count)}, budget = 3 * time.Second, result = result)
+		e2e_exchange(f, pool, {method = "GET", target = fmt.bprintf(target_buf[:], "/hdr/%d/4", count)}, result = result)
 
 		if count <= 63 {
 			testing.expectf(t, result.error == .None && result.status == 200 && result.header_count == min(count + 1, 63), "%d response fields: %v %q status %d count %d", count, result.error, e2e_reason(result), result.status, result.header_count)
@@ -189,7 +186,7 @@ e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
 	last_ok, first_bad := 0, 0
 
 	for size in ([?]int{4096, 6900, 6960, 6970, 6975, 6980, 6982, 6984, 6985, 6986, 6987, 6988, 6989, 6990, 6992, 6995, 7000, 8000, 8115, 8116, 8192, 9000}) {
-		e2e_exchange(f, pool, {method = "GET", target = fmt.bprintf(target_buf[:], "/hdr/1/%d", size)}, budget = 3 * time.Second, result = result)
+		e2e_exchange(f, pool, {method = "GET", target = fmt.bprintf(target_buf[:], "/hdr/1/%d", size)}, result = result)
 
 		if result.error == .None {
 			value, found := e2e_header(result, "x-f")
@@ -213,7 +210,7 @@ e2e_response_field_limits_fail_only_the_exchange :: proc(t: ^testing.T) {
 	testing.expectf(t, first_bad > 0, "no response value was refused")
 
 	for count in ([?]int{6, 7, 8, 9, 20}) {
-		e2e_exchange(f, pool, {method = "GET", target = fmt.bprintf(target_buf[:], "/hdr/%d/1000", count)}, budget = 3 * time.Second, result = result)
+		e2e_exchange(f, pool, {method = "GET", target = fmt.bprintf(target_buf[:], "/hdr/%d/1000", count)}, result = result)
 		// The server encodes a section into 7000 octets (application.odin, live_prepare_response).
 		fits := count * 1003 <= 6900
 

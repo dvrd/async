@@ -23,7 +23,6 @@ migration_pool_test :: proc(t: ^testing.T, ipv6: bool) {
 		local.address = net.IP6_Loopback
 	}
 
-	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	probe: Retry_Probe
@@ -82,7 +81,7 @@ migration_pool_test :: proc(t: ^testing.T, ipv6: bool) {
 		"synthetic.invalid",
 		request,
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 
 	if !testing.expect_value(t, first.error, .None) {
@@ -114,7 +113,7 @@ migration_pool_test :: proc(t: ^testing.T, ipv6: bool) {
 		"synthetic.invalid",
 		request,
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	testing.expect_value(t, second.error, .None)
 	testing.expect_value(t, second.handshakes, 1)
@@ -189,7 +188,6 @@ migration_relay_step :: proc(r: ^Migration_Relay) {
 }
 @(test)
 h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 15 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return

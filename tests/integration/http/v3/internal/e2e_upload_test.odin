@@ -75,12 +75,16 @@ e2e_upload_check :: proc(t: ^testing.T, result: ^Client_Result, what: string, si
 // up to the configured request body limit, then one octet over it.
 @(test)
 e2e_uploads_at_size_boundaries_by_body_and_by_source :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
 	LIMIT :: 300000
 	f := new(E2E)
 	defer free(f)
 
-	if !e2e_start(t, f, {max_request_body = LIMIT}) {
+	// The request budget is not under test: a blocking lane reads its upload
+	// source once a turn and waits up to its receive timeout (40 ms) for an
+	// ACK between turns, so the 7-octet source moved only 6200-8176 of its
+	// 8191 octets in the default 30 s at load 430-614 and the server rightly
+	// reset the request. E2E_EXCHANGE_WAIT bounds the exchange instead.
+	if !e2e_start(t, f, {max_request_body = LIMIT, request_timeout = 10 * E2E_EXCHANGE_WAIT}) {
 		return
 	}
 
@@ -194,7 +198,6 @@ e2e_uploads_at_size_boundaries_by_body_and_by_source :: proc(t: ^testing.T) {
 // flow-control windows they advertise.
 @(test)
 e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
 	SIZE :: 1 << 20
 	f := new(E2E)
 	defer free(f)
@@ -220,7 +223,7 @@ e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.
 		data  = &echo,
 		write = e2e_sink_write,
 	}
-	e2e_exchange(f, pool, {method = "POST", target = "/echo", body = data, body_sink = &echo_sink, max_response_bytes = 2 * SIZE}, budget = 30 * time.Second, result = result)
+	e2e_exchange(f, pool, {method = "POST", target = "/echo", body = data, body_sink = &echo_sink, max_response_bytes = 2 * SIZE}, result = result)
 	testing.expectf(t, result.error == .None && result.status == 200, "upload: %v %q status %d", result.error, e2e_reason(result), result.status)
 	length, _ := e2e_header(result, "x-len")
 	sum, _ := e2e_header(result, "x-sum")
@@ -236,7 +239,7 @@ e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.
 		data  = &sink,
 		write = e2e_sink_write,
 	}
-	e2e_exchange(f, pool, {method = "GET", target = fmt.tprintf("/fix/%d", SIZE), body_sink = &download_sink, max_response_bytes = 2 * SIZE}, budget = 30 * time.Second, result = result)
+	e2e_exchange(f, pool, {method = "GET", target = fmt.tprintf("/fix/%d", SIZE), body_sink = &download_sink, max_response_bytes = 2 * SIZE}, result = result)
 	testing.expectf(t, result.error == .None && result.status == 200, "download: %v %q status %d", result.error, e2e_reason(result), result.status)
 	testing.expectf(t, sink.bytes == SIZE && sink.bad_at < 0, "download: %d bytes, first bad at %d", sink.bytes, sink.bad_at)
 	testing.expect_value(t, result.handshakes, 1)
@@ -272,7 +275,7 @@ e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.
 
 e2e_follow :: proc(t: ^testing.T, f: ^E2E, pool: ^Pool, result: ^Client_Result, data: []u8, after: string) {
 
-	e2e_exchange(f, pool, {method = "POST", target = "/sum", body = data[:333]}, budget = 2 * time.Second, result = result)
+	e2e_exchange(f, pool, {method = "POST", target = "/sum", body = data[:333]}, result = result)
 	e2e_upload_check(t, result, after, 333, e2e_sum(data[:333]))
 	testing.expectf(t, result.handshakes == 1, "%s: lane was replaced (handshakes %d)", after, result.handshakes)
 	testing.expectf(t, result.trailer_count == 0 && result.altsvc_len == 0, "%s: stale metadata", after)
@@ -282,7 +285,6 @@ e2e_follow :: proc(t: ^testing.T, f: ^E2E, pool: ^Pool, result: ^Client_Result, 
 // producer, each followed by an ordinary exchange on the same lane.
 @(test)
 e2e_failed_upload_source_stays_on_its_stream :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -347,7 +349,6 @@ e2e_failed_upload_source_stays_on_its_stream :: proc(t: ^testing.T) {
 // followed by an ordinary exchange on the same lane.
 @(test)
 e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -419,7 +420,6 @@ e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
 // exchange that ends normally carries no code.
 @(test)
 e2e_response_reset_keeps_the_peer_code :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -470,7 +470,6 @@ response_reset_hook :: proc(f: ^E2E) {
 // the server already reset (RFC 9000 section 3.5).
 @(test)
 e2e_response_reset_mid_upload_cancels_the_request :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 	f.hook = response_reset_hook
@@ -530,7 +529,6 @@ e2e_response_reset_mid_upload_cancels_the_request :: proc(t: ^testing.T) {
 // for the field section): the response arrives and the lane goes on.
 @(test)
 e2e_early_response_to_an_upload_is_delivered :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 

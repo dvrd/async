@@ -103,7 +103,6 @@ facade_release :: proc(user: rawptr, r: ^Server_Request) {
 
 @(test)
 pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 	seen := new(Facade_Seen)

@@ -134,7 +134,7 @@ receive_buffer_of_client :: proc(t: ^testing.T, wanted: int) -> int {
 		authority            = "synthetic.invalid",
 		receive_buffer_bytes = wanted,
 	}
-	deadline := time.time_add(time.now(), 5 * time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	opened := client_start_open(c, {net.IP4_Loopback, 9}, "synthetic.invalid", nil, deadline, &request, {}, true)
 	defer client_close(c)
 	if !testing.expectf(t, opened && c.have_socket, "a client with receive_buffer_bytes %d", wanted) {
@@ -164,7 +164,7 @@ receive_buffer_of_lane :: proc(t: ^testing.T, wanted: int) -> int {
 		receive_buffer_bytes = RECEIVE_BUFFER_OFF if wanted != RECEIVE_BUFFER_OFF else 0,
 	}
 	x: Pool_Exchange
-	deadline := time.time_add(time.now(), 5 * time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	begun := pool_exchange_begin(pool, &x, {net.IP4_Loopback, 9}, "synthetic.invalid", request, nil, deadline, false, nil)
 	if !testing.expectf(t, begun == .None, "a lane with receive_buffer_bytes %d: %v", wanted, begun) {
 		return 0

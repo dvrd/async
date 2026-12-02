@@ -10,7 +10,6 @@ import "core:time"
 
 @(test)
 h3_server_tickets_reach_owned_quic_session_cache :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	keys: tls.Server_Ticket_Keys
@@ -61,7 +60,7 @@ h3_server_tickets_reach_owned_quic_session_cache :: proc(t: ^testing.T) {
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)

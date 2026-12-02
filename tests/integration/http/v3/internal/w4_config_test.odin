@@ -18,7 +18,6 @@ W4_Config_Case :: struct {
 // Every configuration is either refused by listener_listen, or serves.
 @(test)
 w4_listener_config_is_refused_or_serves :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 240 * time.Second)
 	phases := Request_Phase_Policy {
 		enabled              = true,
 		header               = time.Second,
@@ -361,7 +360,6 @@ w4_client_lifecycle :: proc(f: ^E2E, pool: ^Pool, result: ^Client_Result, budget
 
 @(test)
 w4_client_allocator_discipline :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 240 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -537,7 +535,6 @@ w4_server_worker :: proc(s: ^W4_Server) {
 
 @(test)
 w4_server_allocator_discipline :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 400 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	// The fixture is used for its roots and exchange helpers only.
@@ -709,7 +706,6 @@ w4_live_worker :: proc(r: ^W4_Live_Run) {
 // context.allocators: each allocation must return to the allocator it came from.
 @(test)
 w4_live_standalone_allocators :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	f := new(E2E)

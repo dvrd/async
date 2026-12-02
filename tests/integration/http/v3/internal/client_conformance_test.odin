@@ -222,7 +222,7 @@ conformance_run :: proc(t: ^testing.T, r: ^Conformance_Relay) -> (result: Client
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	elapsed = time.tick_since(start)
 	pool_close(pool)
@@ -236,7 +236,6 @@ conformance_run :: proc(t: ^testing.T, r: ^Conformance_Relay) -> (result: Client
 
 @(test)
 h3_client_conformance_relay :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 
 	for mode in Conformance_Case {
 		r := new(Conformance_Relay)
@@ -244,7 +243,7 @@ h3_client_conformance_relay :: proc(t: ^testing.T) {
 		r.mode = mode
 		result, elapsed := conformance_run(t, r)
 		reason := string(result.reason[:result.reason_len])
-		testing.expectf(t, elapsed < 5 * time.Second, "%v: took %v", mode, elapsed)
+		testing.expectf(t, elapsed < E2E_PROMPT, "%v: took %v", mode, elapsed)
 
 		switch mode {
 		case .VN_Ignore:

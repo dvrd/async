@@ -105,7 +105,6 @@ connect_server_run :: proc(s: ^Connect_Server) {
 
 @(test)
 h3_client_connect_needs_the_server_setting :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 
 	for fault in Connect_Fault {
 		s := new(Connect_Server)
@@ -136,7 +135,7 @@ h3_client_connect_needs_the_server_setting :: proc(t: ^testing.T) {
 			"synthetic.invalid",
 			{method = "CONNECT", protocol = "websocket", target = "/socket", authority = "synthetic.invalid"},
 			roots.roots[:roots.count],
-			time.time_add(time.now(), 4 * time.Second),
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 			tunnel,
 		)
 		elapsed := time.tick_since(start)
@@ -144,7 +143,7 @@ h3_client_connect_needs_the_server_setting :: proc(t: ^testing.T) {
 		testing.expectf(t, error != .None, "%v: the tunnel opened", fault)
 		testing.expectf(t, tunnel.owner == nil, "%v: the tunnel kept a lane", fault)
 		testing.expectf(t, s.rewritten == 1, "%v: %d SETTINGS rewritten", fault, s.rewritten)
-		testing.expectf(t, elapsed < 3 * time.Second, "%v: took %v", fault, elapsed)
+		testing.expectf(t, elapsed < E2E_PROMPT, "%v: took %v", fault, elapsed)
 
 		if fault == .Invalid_Setting {
 			testing.expectf(
@@ -165,7 +164,7 @@ h3_client_connect_needs_the_server_setting :: proc(t: ^testing.T) {
 				"synthetic.invalid",
 				{method = "GET", target = "/health", authority = "synthetic.invalid"},
 				roots.roots[:roots.count],
-				time.time_add(time.now(), 4 * time.Second),
+				time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 			)
 			testing.expectf(t, result.error == .None && result.status == 200, "%v: GET error=%v", fault, result.error)
 		}

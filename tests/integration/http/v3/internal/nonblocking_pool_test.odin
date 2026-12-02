@@ -11,7 +11,7 @@ import "core:time"
 import "shared:async/tls"
 
 // Steps x until it is done, sleeping a millisecond whenever the lane is idle.
-nb_run :: proc(x: ^Pool_Exchange, budget: time.Duration = 10 * time.Second) -> (bool, Client_Error) {
+nb_run :: proc(x: ^Pool_Exchange, budget: time.Duration = E2E_EXCHANGE_WAIT) -> (bool, Client_Error) {
 	until := time.time_add(time.now(), budget)
 	for time.diff(time.now(), until) > 0 {
 		done, idle, error := pool_exchange_step(x)
@@ -40,7 +40,6 @@ nb_header :: proc(c: ^Client, name: string) -> string {
 
 @(test)
 nonblocking_pool_exchanges_without_waiting_and_reuses_its_lane :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 	if !e2e_start(t, f) {
@@ -67,7 +66,7 @@ nonblocking_pool_exchanges_without_waiting_and_reuses_its_lane :: proc(t: ^testi
 	testing.expect_value(t, result.error, Client_Error.Invalid_Request)
 
 	x: Pool_Exchange
-	deadline := time.time_add(time.now(), 10 * time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	begun := pool_exchange_begin(pool, &x, e2e_endpoint(f), "synthetic.invalid", request, roots, deadline, false, holder)
 	if !testing.expectf(t, begun == .None, "begin: %v", begun) {
 		return
@@ -89,7 +88,7 @@ nonblocking_pool_exchanges_without_waiting_and_reuses_its_lane :: proc(t: ^testi
 	testing.expect(t, ready && status == 200, "status 200")
 	testing.expect_value(t, nb_header(c, "x-method"), "GET")
 	testing.expect_value(t, c.body_len, 1000)
-	testing.expectf(t, time.tick_since(started) < 5 * time.Second, "took %v", time.tick_since(started))
+	testing.expectf(t, time.tick_since(started) < E2E_PROMPT, "took %v", time.tick_since(started))
 	slot := x.slot
 	pool_exchange_end(&x)
 	testing.expect_value(t, slot.holds, 0)
@@ -152,7 +151,6 @@ nb_upload_trailers :: proc(data: rawptr) -> []Field {
 
 @(test)
 nonblocking_pool_pushes_an_upload_of_unknown_length :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 	if !e2e_start(t, f) {
@@ -183,7 +181,7 @@ nonblocking_pool_pushes_an_upload_of_unknown_length :: proc(t: ^testing.T) {
 		upload    = &upload,
 	}
 	x: Pool_Exchange
-	deadline := time.time_add(time.now(), 10 * time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	begun := pool_exchange_begin(pool, &x, e2e_endpoint(f), "synthetic.invalid", request, f.roots.roots[:f.roots.count], deadline, false, nil)
 	if !testing.expectf(t, begun == .None, "begin: %v", begun) {
 		return

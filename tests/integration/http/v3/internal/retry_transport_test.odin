@@ -54,7 +54,6 @@ h3_retry_loss_repeated_retry_and_token_initial_recover :: proc(t: ^testing.T) {
 	retry_test_loopback(t, true)
 }
 retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
-	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	tokens: quic.Retry_Tokens
@@ -123,7 +122,7 @@ retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 
 	if loss {
@@ -168,7 +167,6 @@ retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
 }
 @(test)
 h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 12 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return
@@ -655,7 +653,6 @@ retry_cancel_after_retry :: proc(data: rawptr) -> bool {
 }
 @(test)
 h3_retry_cancellation_is_observed_before_application_request :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	tokens: quic.Retry_Tokens
@@ -708,7 +705,7 @@ h3_retry_cancellation_is_observed_before_application_request :: proc(t: ^testing
 			cancel_data = &cancel,
 		},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)

@@ -63,7 +63,6 @@ ecn_relay_step :: proc(r: ^ECN_Relay) {
 }
 @(test)
 h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 
 	for mode in 0 ..< 4 {
 		store := retry_test_store(t)
@@ -116,7 +115,7 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 				"synthetic.invalid",
 				request,
 				roots.roots[:roots.count],
-				time.time_add(time.now(), 8 * time.Second),
+				time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 			)
 			testing.expect_value(t, result.error, .None)
 			testing.expect_value(t, string(result.body[:result.body_len]), "retry-validated")
@@ -171,7 +170,6 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 
 @(test)
 h3_independent_curl_ecn_marked_handshake_and_payload :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 15 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return

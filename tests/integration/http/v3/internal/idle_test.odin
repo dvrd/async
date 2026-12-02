@@ -75,7 +75,7 @@ h3_listener_request_budget_is_not_connection_idle_and_handshake_closes :: proc(t
 	packet := auth_test_initial(t, .Client, original, transmute([]u8)string("clientid"), original)
 	_, se := net.send_udp(peer, packet[:], {net.IP4_Loopback, port})
 	assert(se == nil)
-	until := time.tick_add(time.tick_now(), time.Second)
+	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 
 	for listener.peers[0] == nil && time.tick_diff(time.tick_now(), until) > 0 {
 		assert(listener_step(listener))

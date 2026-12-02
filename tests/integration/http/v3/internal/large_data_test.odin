@@ -288,6 +288,10 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,
 		max_request_body = 256 * 1024,
+		// Not under test: the upload's own guard (LARGE_DATA_WAIT without
+		// progress) bounds it, and at 5.5 KiB/s or less under load it can
+		// outlast the default 30 s request budget.
+		request_timeout  = 10 * LARGE_DATA_WAIT,
 		on_request       = large_request_handler,
 		on_request_user  = s,
 	}

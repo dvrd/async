@@ -69,7 +69,6 @@ w4_at :: proc(f: ^E2E, pool: ^Pool, request: Client_Request, deadline: time.Time
 
 @(test)
 w4_client_pool_lifecycle_misuse :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -336,7 +335,6 @@ w4_client_pool_lifecycle_misuse :: proc(t: ^testing.T) {
 
 @(test)
 w4_client_tunnel_misuse :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -401,7 +399,7 @@ w4_client_tunnel_misuse :: proc(t: ^testing.T) {
 	testing.expect_value(t, pool_connect_open(p, e2e_endpoint(f), "synthetic.invalid", connect, roots, soon(), a), Client_Error.None)
 	// The handle is in use.
 	testing.expect_value(t, pool_connect_open(p, e2e_endpoint(f), "synthetic.invalid", connect, roots, soon(), a), Client_Error.Invalid_Request)
-	r := e2e_tunnel_run(a, 200, 200, false, false, 2 * time.Second)
+	r := e2e_tunnel_run(a, 200, 200, false, false, E2E_EXCHANGE_WAIT)
 	testing.expect(t, r.received == 200 && r.bad_at < 0)
 	// The lane's tunnel table fills; the pool has one lane.
 	more: [CLIENT_TUNNELS]^Client_Connect
@@ -414,7 +412,7 @@ w4_client_tunnel_misuse :: proc(t: ^testing.T) {
 
 	e2e_exchange(f, p, {method = "GET", target = "/fix/300"}, 2 * time.Second, result)
 	fmt.printfln("W4T request beside %d tunnels -> %v %q", CLIENT_TUNNELS, result.error, e2e_reason(result))
-	r = e2e_tunnel_run(a, 200, 200, false, false, 2 * time.Second, 200, 200)
+	r = e2e_tunnel_run(a, 200, 200, false, false, E2E_EXCHANGE_WAIT, 200, 200)
 	testing.expect(t, r.received == 200 && r.bad_at < 0, "first tunnel broken by the refused ones")
 
 	for m in more {
@@ -461,7 +459,6 @@ w4_client_tunnel_misuse :: proc(t: ^testing.T) {
 // The early flags of a result describe its own exchange.
 @(test)
 w4_client_early_flags_per_exchange :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	keys: tls.Server_Ticket_Keys
 	assert(tls.server_ticket_keys_init(&keys) == nil)
 	defer tls.server_ticket_keys_close(&keys)
@@ -493,7 +490,7 @@ w4_client_early_flags_per_exchange :: proc(t: ^testing.T) {
 	first := new(Pool)
 	defer free(first)
 	e2e_exchange(f, first, {method = "GET", target = "/fix/300", session_cache = &cache, early_data = true}, 4 * time.Second, result)
-	until := time.time_add(time.now(), 2 * time.Second)
+	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 
 	for tls.session_cache_lookup(&cache, "synthetic.invalid", time.now()) == nil && time.diff(time.now(), until) > 0 {
 		e2e_pump(first)
@@ -525,7 +522,6 @@ w4_cancel_now :: proc(data: rawptr) -> bool {
 // has passed, or its cancel callback already says so) must cost only itself.
 @(test)
 w4_client_tunnel_open_given_up_at_once_keeps_the_lane :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 
 	for mode in 0 ..< 5 {
 		f := new(E2E)
@@ -545,11 +541,11 @@ w4_client_tunnel_open_given_up_at_once_keeps_the_lane :: proc(t: ^testing.T) {
 		}
 		a := new(Client_Connect)
 		b := new(Client_Connect)
-		testing.expect_value(t, pool_connect_open(p, e2e_endpoint(f), "synthetic.invalid", connect, roots, time.time_add(time.now(), 3 * time.Second), a), Client_Error.None)
-		r := e2e_tunnel_run(a, 200, 200, false, false, 2 * time.Second)
+		testing.expect_value(t, pool_connect_open(p, e2e_endpoint(f), "synthetic.invalid", connect, roots, time.time_add(time.now(), E2E_EXCHANGE_WAIT), a), Client_Error.None)
+		r := e2e_tunnel_run(a, 200, 200, false, false, E2E_EXCHANGE_WAIT)
 		testing.expect(t, r.received == 200)
 		given_up := connect
-		deadline := time.time_add(time.now(), 3 * time.Second)
+		deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 
 		if mode == 0 {
 			deadline = {}
@@ -575,7 +571,7 @@ w4_client_tunnel_open_given_up_at_once_keeps_the_lane :: proc(t: ^testing.T) {
 			client_connect_abort(b)
 		}
 
-		r = e2e_tunnel_run(a, 200, 200, false, false, 2 * time.Second, 200, 200)
+		r = e2e_tunnel_run(a, 200, 200, false, false, E2E_EXCHANGE_WAIT, 200, 200)
 		_, alive := e2e_lanes(p)
 		if c := p.slots[0].client; c != nil {
 			fmt.printfln("W4T mode %d lane: dead %v err %v reason %q phase %v", mode, c.dead, c.err, string(c.reason_buf[:c.reason_len]), c.transport.phase)

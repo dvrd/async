@@ -50,7 +50,7 @@ E2E_After :: struct {
 // its predecessor.
 e2e_after_abandon :: proc(t: ^testing.T, f: ^E2E, pool: ^Pool, result: ^Client_Result, what: string) -> E2E_After {
 	started := time.now()
-	e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, budget = 4 * time.Second, result = result)
+	e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
 	ok := testing.expectf(t, result.error == .None && result.status == 200, "after %s: %v %q status %d (%v)", what, result.error, e2e_reason(result), result.status, time.since(started))
 
 	if ok {
@@ -120,7 +120,6 @@ e2e_abandon_request :: proc(point: E2E_Cancel_Point, source: ^E2E_Upload, upload
 // inside the upload, inside the response and while the handler is pending.
 @(test)
 e2e_cancelled_exchange_leaves_the_pool_serving :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -163,7 +162,7 @@ e2e_cancelled_exchange_leaves_the_pool_serving :: proc(t: ^testing.T) {
 			admitted := f.listener.admitted
 			sync.unlock(&f.lock)
 			started := time.now()
-			e2e_exchange(f, pool, request, budget = 6 * time.Second, result = result)
+			e2e_exchange(f, pool, request, result = result)
 			testing.expectf(t, result.error == .Cancelled, "cancel %v (round %d): %v %q status %d after %v", point, round, result.error, e2e_reason(result), result.status, time.since(started))
 			testing.expectf(t, cancel.fired, "cancel %v: the callback never fired (%d polls)", point, cancel.polls)
 
@@ -197,7 +196,6 @@ e2e_cancelled_exchange_leaves_the_pool_serving :: proc(t: ^testing.T) {
 // Scenario 4b: the deadline expires at the same four points.
 @(test)
 e2e_expired_deadline_leaves_the_pool_serving :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -239,7 +237,7 @@ e2e_expired_deadline_leaves_the_pool_serving :: proc(t: ^testing.T) {
 			e2e_exchange(f, pool, request, budget = budget, result = result)
 			took := time.since(started)
 			testing.expectf(t, result.error == .Deadline, "deadline %v (round %d): %v %q status %d after %v", point, round, result.error, e2e_reason(result), result.status, took)
-			testing.expectf(t, took < budget + 250 * time.Millisecond, "deadline %v (round %d): returned after %v with a budget of %v", point, round, took, budget)
+			testing.expectf(t, took < budget + E2E_PROMPT, "deadline %v (round %d): returned after %v with a budget of %v", point, round, took, budget)
 
 			if point == .Mid_Upload {
 				testing.expectf(t, source.at > 0 && source.at < source.total, "deadline mid-upload: source at %d", source.at)

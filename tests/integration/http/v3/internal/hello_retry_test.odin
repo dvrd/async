@@ -38,7 +38,6 @@ retry_ok :: proc(_: rawptr, _: ^Server_Request, response: ^Server_Response) -> R
 
 @(test)
 h3_client_answers_a_hello_retry_request :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	roots: tls.Cert_Pool
@@ -72,7 +71,7 @@ h3_client_answers_a_hello_retry_request :: proc(t: ^testing.T) {
 			"synthetic.invalid",
 			{method = "GET", target = "/", authority = "synthetic.invalid"},
 			roots.roots[:roots.count],
-			time.time_add(time.now(), 8 * time.Second),
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		)
 		sync.atomic_store(&run.stop, true)
 		thread.join(worker)

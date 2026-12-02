@@ -13,7 +13,6 @@ import "core:time"
 // request is not given a lane quiet for the negotiated timeout.
 @(test)
 probe_pool_does_not_reuse_a_lane_idle_past_the_negotiated_timeout :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -35,7 +34,7 @@ probe_pool_does_not_reuse_a_lane_idle_past_the_negotiated_timeout :: proc(t: ^te
 	roots := f.roots.roots[:f.roots.count]
 	port := e2e_endpoint(f).port
 
-	e2e_exchange(f, pool, request, budget = 3 * time.Second, result = result)
+	e2e_exchange(f, pool, request, result = result)
 
 	if !testing.expectf(t, result.error == .None && result.body_len == 300, "first exchange: %v %q", result.error, e2e_reason(result)) {
 		return
@@ -71,7 +70,7 @@ probe_pool_does_not_reuse_a_lane_idle_past_the_negotiated_timeout :: proc(t: ^te
 	testing.expectf(t, index >= 0 && !reuse, "pool_pick gave a lane idle past the negotiated timeout: index %d reuse %v (%s)", index, reuse, e2e_lane_timing(pool))
 
 	// The next request opens a fresh lane and is served as its first.
-	e2e_exchange(f, pool, request, budget = 3 * time.Second, result = result)
+	e2e_exchange(f, pool, request, result = result)
 	testing.expectf(t, result.error == .None && result.body_len == 300 && result.requests == 1, "after the stale lane: %v %q request %d", result.error, e2e_reason(result), result.requests)
 	testing.expect_value(t, f.listener.admitted, u64(2))
 }

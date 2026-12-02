@@ -123,13 +123,12 @@ idle_exchange :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool, target: str
 		"synthetic.invalid",
 		{method = "GET", target = target, authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 10 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 }
 
 @(test)
 h3_client_pool_reports_and_honours_the_negotiated_idle_timeout :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 	s := new(Idle_Server)
 	defer free(s)
 	store: ^tls.Certificate
@@ -170,7 +169,6 @@ h3_client_pool_reports_and_honours_the_negotiated_idle_timeout :: proc(t: ^testi
 
 @(test)
 h3_client_stays_alive_on_server_pings_past_the_idle_timeout :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 	s := new(Idle_Server)
 	defer free(s)
 	// Past the longest idle period the client may compute before it has an
