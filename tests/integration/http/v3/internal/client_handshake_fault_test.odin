@@ -18,6 +18,7 @@ package http3
 // acknowledge on their own, RFC 9000 section 13.2.1) and a CRYPTO stream split
 // into 33 one-byte gaps that the client must still acknowledge.
 
+import "base:runtime"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -141,8 +142,11 @@ Fault_Peer :: struct {
 	fault:          Handshake_Fault,
 	injected:       bool,
 	injected_at:    time.Tick,
-	held:           [8][1200]u8,
-	held_len:       [8]int,
+	// The server's datagrams held back, in order. However many the server
+	// sends while it waits (its probe timeouts, answers to the client's) are
+	// all held: how many that is depends on how long the hold lasts on a
+	// loaded host, not on anything the test checks.
+	held:           [dynamic]Fault_Held,
 	held_n:         int,
 	released:       bool,
 	// The crafted packet: its level and number, and whether an ACK frame of
@@ -218,6 +222,25 @@ fault_seal :: proc(p: ^Fault_Peer, s: ^Live, level: int, plain: []u8, dst: []u8,
 	return hn + n
 }
 
+Fault_Held :: struct {
+	data: [1200]u8,
+	n:    int,
+}
+
+// Holds a datagram of the server's. The relay's thread appends while the
+// test's thread allocates, so the array uses the heap allocator, which is
+// safe across threads.
+fault_hold :: proc(p: ^Fault_Peer, datagram: []u8) {
+	if p.held == nil {
+		p.held = make([dynamic]Fault_Held, runtime.heap_allocator())
+	}
+
+	held: Fault_Held
+	held.n = copy(held.data[:], datagram)
+	append(&p.held, held)
+	p.held_n = len(p.held)
+}
+
 fault_send :: proc(p: ^Fault_Peer, datagram: []u8) {
 	_, _ = net.send_udp(p.socket, datagram, p.client)
 }
@@ -235,13 +258,7 @@ fault_from_server :: proc(p: ^Fault_Peer, data: []u8) {
 
 	if p.injected {
 		if p.held_n > 0 && !p.released {
-			if p.held_n == len(p.held) {
-				p.failure = "more than eight datagrams were held"
-				return
-			}
-
-			p.held_len[p.held_n] = copy(p.held[p.held_n][:], data)
-			p.held_n += 1
+			fault_hold(p, data)
 			return
 		}
 
@@ -302,8 +319,7 @@ fault_from_server :: proc(p: ^Fault_Peer, data: []u8) {
 			cn += copy(combined[cn:], initial)
 		}
 
-		p.held_len[0] = copy(p.held[0][:], data)
-		p.held_n = 1
+		fault_hold(p, data)
 	case .Initial_Trailing_Crypto:
 		// Ahead of the genuine datagram, a padded Initial whose one CRYPTO
 		// byte follows the ServerHello: the client finds it behind the
@@ -475,8 +491,8 @@ fault_peer_step :: proc(p: ^Fault_Peer) {
 	if p.held_n > 0 && !p.released && time.tick_since(p.injected_at) >= FAULT_HOLD {
 		p.released = true
 
-		for i in 0 ..< p.held_n {
-			fault_send(p, p.held[i][:p.held_len[i]])
+		for &held in p.held {
+			fault_send(p, held.data[:held.n])
 		}
 	}
 }
@@ -560,6 +576,8 @@ handshake_fault_run :: proc(
 	sync.atomic_store(&p.stop, true)
 	thread.join(worker)
 	thread.destroy(worker)
+	delete(p.held)
+	p.held = nil
 
 	return outcome
 }
