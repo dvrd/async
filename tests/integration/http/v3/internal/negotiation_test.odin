@@ -49,7 +49,7 @@ h3_listener_version_negotiation_is_stateless_and_version_independent :: proc(t: 
 	sent, se := net.send_udp(socket, packet[:1200], {net.IP4_Loopback, port})
 	assert(se == nil && sent == 1200)
 	received: [1200]u8
-	rn, re := retry_test_poll(server, socket, received[:])
+	rn, re := retry_test_poll(server, socket, received[:], RETRY_TEST_REPLY_WAIT)
 	assert(re == nil && rn == 521)
 	view, used, de := quic.packet_decode_v1(received[:rn])
 	assert(de == .None && used == rn && view.kind == .Version_Negotiation)
@@ -362,7 +362,7 @@ h3_client_hello_without_transport_parameters_is_refused :: proc(t: ^testing.T) {
 	assert(sende == nil && sent == 1200)
 
 	received: [1500]u8
-	rn, re := retry_test_poll(server, socket, received[:])
+	rn, re := retry_test_poll(server, socket, received[:], RETRY_TEST_REPLY_WAIT)
 	if !testing.expect(t, re == nil && rn > 0, "the listener sent nothing") {
 		return
 	}

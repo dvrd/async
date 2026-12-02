@@ -324,7 +324,7 @@ h3_retry_invalid_tokens_never_allocate_peer_state :: proc(t: ^testing.T) {
 	sent, se := net.send_udp(client, packet[:n], {net.IP4_Loopback, port})
 	assert(se == nil && sent == n)
 	received: [1200]u8
-	rn, re := retry_test_poll(server, client, received[:])
+	rn, re := retry_test_poll(server, client, received[:], RETRY_TEST_REPLY_WAIT)
 
 	if !testing.expect(t, re == nil && rn > 0) {
 		return
@@ -411,7 +411,7 @@ h3_retry_expired_token_is_closed_with_invalid_token :: proc(t: ^testing.T) {
 	assert(n == 1200)
 	_, _ = net.send_udp(client, packet[:n], {net.IP4_Loopback, port})
 	received: [1200]u8
-	rn, re := retry_test_poll(server, client, received[:])
+	rn, re := retry_test_poll(server, client, received[:], RETRY_TEST_REPLY_WAIT)
 
 	if !testing.expect(t, re == nil && rn > 0) {
 		return
@@ -515,8 +515,28 @@ h3_retry_client_preserves_packet_numbers_and_hello :: proc(t: ^testing.T) {
 	testing.expect_value(t, fields.packet_number, 1)
 }
 
-retry_test_poll :: proc(server: ^Listener, socket: net.UDP_Socket, dst: []u8) -> (int, net.UDP_Recv_Error) {
-	until := time.tick_add(time.tick_now(), 100 * time.Millisecond)
+// How long retry_test_poll waits for a datagram the test expects. The bound
+// only decides how soon a listener that never answers is reported, so it is
+// far above the time an answer takes: on a loaded host the datagram reaches
+// the listener's socket, or the stepping thread runs, tens of milliseconds
+// late (over 100 ms measured with the suite run 32 times at once), and the
+// listener answers within a millisecond of reading it.
+RETRY_TEST_REPLY_WAIT :: 5 * time.Second
+// How long retry_test_poll listens for a datagram the test expects never to
+// come.
+RETRY_TEST_SILENCE :: 100 * time.Millisecond
+
+// Steps the listener until a datagram reaches socket, for at most within.
+retry_test_poll :: proc(
+	server: ^Listener,
+	socket: net.UDP_Socket,
+	dst: []u8,
+	within := RETRY_TEST_SILENCE,
+) -> (
+	int,
+	net.UDP_Recv_Error,
+) {
+	until := time.tick_add(time.tick_now(), within)
 
 	for {
 		listener_step(server)
