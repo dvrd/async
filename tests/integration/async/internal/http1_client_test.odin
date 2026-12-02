@@ -458,6 +458,10 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "101 unasked", response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n", error = protocol_failed(), failure = .Invalid_Status},
 		{name = "coding not offered", response = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\n\r\nx", status = 200, length = 1, body = "x", reusable = true},
 		{name = "upgrade", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\nframes", status = 101, length = 0, prefetch = "frames"},
+		// A 101 MUST carry Upgrade and list "upgrade" in Connection (RFC 9110
+		// section 7.8): without either it switches to nothing.
+		{name = "upgrade without Upgrade", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n", error = protocol_failed(), failure = .Invalid_Header},
+		{name = "upgrade without Connection", headers = {{"Upgrade", "x"}}, response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n", error = protocol_failed(), failure = .Invalid_Header},
 		// A 204 or 304 ends at its head whatever framing it names (RFC 9112
 		// section 6.3 items 1 and 2): what follows is not its body, and bytes
 		// the server had no right to send end reuse.

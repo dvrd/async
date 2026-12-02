@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### The HTTP/1.1 client refuses a 101 without Upgrade and Connection: upgrade
+
+A requested upgrade answered with 101 was accepted even when the response had no `Upgrade` field or no `Connection: upgrade`, both of which a server MUST send (RFC 9110 section 7.8). Such a 101 now fails the exchange with `{.Network_Error, Protocol_Failed}` and `.Invalid_Header`, as Gun does; an unrequested 101 still fails with `.Invalid_Status`. **Hosts check:** nothing for a conforming server; which protocol the Upgrade field names stays the caller's to check.
+
 ### The client keeps an HTTP/1.1 connection whose unread response body already arrived
 
 `client_exchange_destroy` aborted the connection of any HTTP/1.1 response the caller had not read to its end, so a client that skipped error bodies paid a new handshake for every one. New `H1_Exchange_Config.max_drain_bytes` (`Client_Config.http1`): zero is `H1_DEFAULT_MAX_DRAIN_BYTES` (256 KiB, Go's `maxPostCloseReadBytes` and the server's own bound), `H1_DRAIN_OFF` never drains, any other negative value or one over `HTTP_MAX_BODY_SIZE` is `.Invalid_Config`. On destroy the client reads and discards what already arrived of a Content-Length or chunked body, up to that bound, and keeps the connection when the body ended there; it does not wait for more. A larger remainder, a body that ends at the close, a cancel or a failure aborts the connection as before. **Hosts check:** nothing to change; set `max_drain_bytes = H1_DRAIN_OFF` to keep the old behaviour.

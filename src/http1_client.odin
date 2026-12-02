@@ -21,6 +21,7 @@ package async
 
 import "budget"
 import "core:mem"
+import "core:strings"
 import "core:time"
 import "http"
 import v1 "http/v1"
@@ -861,6 +862,28 @@ h1_exchange_response_complete :: proc(x: ^H1_Exchange) -> bool {
 	)
 }
 
+// Whether a 101's fields switch protocols: a nonempty Upgrade field and a
+// Connection field that lists "upgrade" (RFC 9110 section 7.8). Which
+// protocol it names is the caller's to check.
+@(private)
+h1_response_switches :: proc(headers: []http.Header) -> bool {
+	upgrade, listed := false, false
+	for field in headers {
+		if http.ascii_equal_fold(field.name, "Upgrade") && http.trim_ows(field.value) != "" {
+			upgrade = true
+		}
+		if !http.ascii_equal_fold(field.name, "Connection") {
+			continue
+		}
+		remaining := field.value
+		for token in strings.split_iterator(&remaining, ",") {
+			listed = listed || http.ascii_equal_fold(http.trim_ows(token), "upgrade")
+		}
+	}
+
+	return upgrade && listed
+}
+
 // Reads and discards what already arrived of a response body the caller did
 // not read to its end, up to max_drain_bytes, and true when the body ended
 // within it: the connection may then carry another exchange. Never waits: a
@@ -1274,6 +1297,12 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 	coding := Coding.Identity
 
 	if h.status == 101 {
+		// A server that switches protocols MUST send Upgrade and list
+		// "upgrade" in Connection (RFC 9110 section 7.8); a 101 without them
+		// names no protocol to switch to, as Gun refuses it.
+		if !h1_response_switches(h.headers[:h.header_count]) {
+			return h1_exchange_fail(x, protocol_failed(), .Invalid_Header)
+		}
 		h.framing = .None
 		x._upgraded = true
 		reuse = false

@@ -217,3 +217,15 @@ h1_client_oversized_head_is_capacity :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, General_Error.Capacity)
 	testing.expect_value(t, x._failure, http.Error(http.HTTP_Error.Header_Oversized))
 }
+
+// RFC 9110 section 7.8: a 101 switches only with a nonempty Upgrade field and
+// "upgrade" listed in Connection.
+@(test)
+h1_response_switches_needs_upgrade_and_connection :: proc(t: ^testing.T) {
+	testing.expect(t, h1_response_switches({{"Upgrade", "websocket"}, {"Connection", "keep-alive, Upgrade"}}))
+	testing.expect(t, h1_response_switches({{"connection", "upgrade"}, {"upgrade", "h2c"}}))
+	testing.expect(t, !h1_response_switches({{"Connection", "upgrade"}}))
+	testing.expect(t, !h1_response_switches({{"Upgrade", "websocket"}}))
+	testing.expect(t, !h1_response_switches({{"Upgrade", " "}, {"Connection", "upgrade"}}))
+	testing.expect(t, !h1_response_switches({{"Upgrade", "websocket"}, {"Connection", "upgraded"}}))
+}
