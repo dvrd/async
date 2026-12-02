@@ -1160,6 +1160,11 @@ dns_equal :: proc(a, b: ^DNS_Name) -> bool {
 
 	return true
 }
+// Whether host is a host name, and its labels in out: lower case, without the
+// root's dot. RFC 1123 section 2.1: a label is letters, digits and hyphens
+// (dns_label_byte) and neither starts nor ends with a hyphen; a name of digits
+// and dots alone is not a host name but a failed IP literal, which the servers
+// would only answer NXDOMAIN. Go's isDomainName refuses both too.
 dns_host :: proc(host: string, out: ^DNS_Name) -> bool {
 	name := host
 	if len(name) > 0 && name[len(name) - 1] == '.' {
@@ -1168,31 +1173,33 @@ dns_host :: proc(host: string, out: ^DNS_Name) -> bool {
 	if len(name) == 0 || len(name) > 253 {
 		return false
 	}
-	label := 0
+	label, last, non_numeric := 0, u8('.'), false
 
 	for c, i in transmute([]u8)name {
 		if c == '.' {
-			if label == 0 || label > 63 {
+			if label == 0 || label > 63 || last == '-' {
 				return false
 			}
 
 			label = 0
 		} else {
-			if !dns_label_byte(c) {
+			if !dns_label_byte(c) || (c == '-' && last == '.') {
 				return false
 			}
+			non_numeric ||= c < '0' || c > '9'
 			label += 1
 		}
 
+		last = c
 		out.bytes[i] = dns_lower(c)
 	}
 
-	if label == 0 || label > 63 {
+	if label == 0 || label > 63 || last == '-' {
 		return false
 	}
 	out.count = len(name)
 
-	return true
+	return non_numeric
 }
 
 // A bounded, allocation-free decoder. Backward pointers plus a step cap reject
