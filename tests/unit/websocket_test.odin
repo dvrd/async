@@ -1192,6 +1192,33 @@ ws_calls_on_an_unbound_session_fail :: proc(t: ^testing.T) {
 	testing.expect(t, s._self == nil)
 }
 
+@(test)
+ws_session_cancel_aborts_a_live_session :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {})
+	defer ws_session_destroy(&s)
+
+	_ = ws_session_resume(&s)
+	testing.expect_value(t, s._phase, WS_Phase.Open)
+	testing.expect_value(t, ws_session_message_send(&s, .Binary, transmute([]u8)string("payload")), nil)
+
+	result := ws_session_cancel(&s)
+	for resumes := 0; result == .Waiting && resumes < 5; resumes += 1 {
+		result = ws_session_resume(&s)
+	}
+	testing.expect_value(t, result, Resume_Result.Done)
+	testing.expect_value(t, s._close.reason, WS_Close_Reason.Cancelled)
+	testing.expect_value(t, s._close.error, .Host_Cancelled)
+	testing.expect_value(t, s._phase, WS_Phase.Finished)
+	testing.expect_value(t, ws_session_message_send(&s, .Binary, transmute([]u8)string("after cancel")), .Handle_Closed)
+	testing.expect(t, m.aborted, "the memory transport was aborted")
+}
+
 // A valid 101 whose exchange will not hand its Stream over (here a body that
 // has not ended): ws_dial_finish fails as an internal fault and leaves the
 // session alone. Before, it ignored h1_exchange_detach's answer and bound the
