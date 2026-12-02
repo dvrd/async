@@ -4632,6 +4632,67 @@ h2_window_updates_that_return_sent_data_are_free :: proc(t: ^testing.T) {
 	testing.expect_value(t, stats.unproductive_left, 1)
 }
 
+// A server's own pushes take none of the request slots it advertised:
+// SETTINGS_MAX_CONCURRENT_STREAMS (limits.streams) bounds the peer's request
+// streams alone and a pushed stream counts against reserved_streams whether
+// reserved or active (RFC 9113 section 5.1.2: a stream counts against the
+// endpoint that opened it), so a client within the advertised value is
+// never refused for a push in flight. Before, one active-stream count
+// covered both and the push took a request slot.
+@(test)
+h2_pushes_do_not_take_the_advertised_request_slots :: proc(t: ^testing.T) {
+	config := test_receive_config(.Server)
+	limits, _ := config.limits.?
+	assert(limits.streams == 2)
+	// Slots for the two requests and the push at once: the admission is
+	// what is tested, not metadata growth.
+	config.initial_stream_capacity = 4
+	c: Connection
+	assert(connection_init(&c, config, {header_sections = 2}, rt.heap_allocator()) == nil)
+	defer _ = connection_destroy(&c)
+	test_send_start(t, &c, .Server)
+	test_local_ack(t, &c)
+	// Static GET/https/path plus an authority literal.
+	request := []u8{0x82, 0x87, 0x84, 0x41, 12, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 't', 'e', 's', 't'}
+	incoming: Test_Receive_Wire
+	test_receive_frame(&incoming, 1, 5, 1, request)
+	capture: Test_Receive_Capture
+	received := test_receive_drive(t, &c, &capture, incoming.bytes[:incoming.n])
+	assert(received.error == nil && capture.headers == 1)
+	parent, present := stream_map_find(&c._state._streams, 1)
+	assert(present)
+	fields := test_send_fields("GET", "0")
+	child, promised := connection_promise(&c, parent, fields[:], {true, true, true}, {use_huffman = false, indexing = .Without})
+	assert(promised == nil && child.stream_id == 2)
+	tape: Test_Send_Tape
+	test_send_output(t, &c, &tape)
+	// The push's response head without END_STREAM: the pushed stream stays
+	// active until its body ends.
+	response := [2]hpack.Field{{":status", "200", false}, {"content-length", "1", false}}
+	activated := connection_send_headers(&c, child, response[:], false)
+	testing.expectf(t, activated == nil, "the push's head: %v", activated)
+	tape.n = 0
+	test_send_output(t, &c, &tape)
+	directional, _ := stream_map_directional_stats(&c._state._streams)
+	assert(directional.local_active == 1 && directional.remote_active == 1)
+
+	// The client's second request, within the two advertised, is served.
+	second: Test_Receive_Wire
+	test_receive_frame(&second, 1, 5, 3, request)
+	received = test_receive_drive(t, &c, &capture, second.bytes[:second.n])
+	testing.expect(t, received.error == nil && capture.terminals == 0)
+	testing.expect_value(t, capture.headers, 2)
+	testing.expect_value(t, test_rst_code(&capture, 3), -1)
+
+	// A third is over the advertised value: refused on its own.
+	third: Test_Receive_Wire
+	test_receive_frame(&third, 1, 5, 5, request)
+	received = test_receive_drive(t, &c, &capture, third.bytes[:third.n])
+	testing.expect(t, received.error == nil && capture.terminals == 0)
+	testing.expect_value(t, capture.headers, 2)
+	testing.expect_value(t, test_rst_code(&capture, 5), int(Error_Code.Refused_Stream))
+}
+
 // Streams over the concurrency limit are refused one RST_STREAM at a time;
 // a peer that keeps opening them is ended instead.
 @(test)

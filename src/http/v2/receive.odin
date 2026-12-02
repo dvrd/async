@@ -1049,7 +1049,11 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 		}
 
 		directional, _ := stream_map_directional_stats(&s._streams)
-		// Protocol direction and combined physical admission are independent.
+		// The acknowledged SETTINGS bound and the map's own bound on the
+		// peer's request streams (limits.streams, the value advertised) are
+		// checked apart; neither counts this side's pushes, which have their
+		// own bound (limits.reserved_streams), so a peer within the advertised
+		// value is never refused for a push in flight.
 		if maximum, present := s._local_settings._acknowledged.max_concurrent_streams.?;
 		   present && u64(directional.remote_active) >= u64(maximum) {
 			stream_map_observe_remote(&s._streams, id, true)
@@ -1060,7 +1064,7 @@ receive_headers_input :: proc(s: ^Connection_State, end_stream: bool) -> (Header
 
 		if s._streams._free_count == 0 &&
 		   stats.capacity < s._options.max_stream_capacity &&
-		   stats.active < stats.max_active {
+		   directional.remote_active < stats.max_active {
 			return {}, {status = .Backpressure, reason = .Metadata}
 		}
 

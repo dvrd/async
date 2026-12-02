@@ -189,6 +189,9 @@ MAX_LOCAL_ITEMS :: 1 << 20
 MAX_LOCAL_BYTES :: 1 << 30
 Limits :: struct {
 	frame_payload_bytes:                                     int,
+	// streams bounds the request streams the peer may have active at once
+	// (advertised as SETTINGS_MAX_CONCURRENT_STREAMS; a client's own requests
+	// too); reserved_streams the pushed streams, reserved or active.
 	streams, reserved_streams:                               int,
 	header_block_bytes, header_list_bytes, header_fields:    int,
 	hpack_table_bytes:                                       int,

@@ -318,7 +318,7 @@ send_local_error :: proc(error: Error, scope: Error_Scope = .Local) -> Error {
 send_open_id :: proc(s: ^Connection_State) -> (u32, Error) {
 	registry := &s._streams
 
-	if registry._active >= registry._config.max_active {
+	if stream_map_request_active(registry) >= registry._config.max_active {
 		return 0, HTTP2_Error.Limit_Exceeded
 	}
 

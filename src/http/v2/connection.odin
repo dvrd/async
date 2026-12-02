@@ -1244,8 +1244,13 @@ stream_reserved :: proc(state: Stream_State) -> bool {
 	return state == .Reserved_Local || state == .Reserved_Remote
 }
 
-// Combined local admission across both origins, not a directional peer SETTINGS
-// concurrency limit or hierarchical byte/stream budget admission.
+// Local admission by the side that opened a stream: max_active bounds the
+// request streams (odd ids, the client's) that are active, max_reserved the
+// pushed streams (even ids, the server's) that are reserved or active, so the
+// map holds their sum at most and a peer within one bound is never refused
+// for the other (RFC 9113 section 5.1.2 counts streams against the endpoint
+// that opened them). Not the directional peer SETTINGS concurrency limit or
+// the hierarchical byte/stream budget admission.
 // The host supplies the charged allocator and future resource leases separately.
 Stream_Map_Config :: struct {
 	role:                                       Role,
@@ -1696,7 +1701,9 @@ stream_map_step :: proc(
 		return {}, error, scope
 	}
 	old := slot.info.state
-	if !stream_active(old) && stream_active(next.state) && registry._active == registry._config.max_active {
+	// A reserved push that activates stays within its count; any other way
+	// into an active or reserved state takes room.
+	if !stream_active(old) && !stream_reserved(old) && !stream_map_room(registry, slot.info.id, next.state) {
 		return {}, HTTP2_Error.Limit_Exceeded, .Local
 	}
 	if stream_active(old) {
@@ -1786,9 +1793,35 @@ stream_map_reap :: proc(registry: ^Stream_Map, handle: Stream_Handle) -> Error {
 
 	return {}
 }
+// Active request streams (odd ids): the peer's on a server, this side's on
+// a client. Bounded by max_active.
+stream_map_request_active :: proc(registry: ^Stream_Map) -> int {
+	if registry._config.role == .Server {
+		return registry._remote_active
+	}
+
+	return registry._local_active
+}
+// Pushed streams (even ids) reserved or active: this side's on a server, the
+// peer's on a client. Bounded by max_reserved.
+stream_map_push_count :: proc(registry: ^Stream_Map) -> int {
+	pushes := registry._local_active if registry._config.role == .Server else registry._remote_active
+
+	return registry._reserved + pushes
+}
+// Whether a stream of id may be counted in state: a request stream against
+// max_active while active, a pushed stream against max_reserved while
+// reserved or active.
+@(private)
+stream_map_room :: proc(registry: ^Stream_Map, id: u32, state: Stream_State) -> bool {
+	if id & 1 == 1 {
+		return !stream_active(state) || stream_map_request_active(registry) < registry._config.max_active
+	}
+
+	return !(stream_active(state) || stream_reserved(state)) || stream_map_push_count(registry) < registry._config.max_reserved
+}
 stream_map_admit :: proc(registry: ^Stream_Map, id: u32, state: Stream_State) -> (Stream_Handle, Error) {
-	if (stream_active(state) && registry._active == registry._config.max_active) ||
-	   (stream_reserved(state) && registry._reserved == registry._config.max_reserved) {
+	if !stream_map_room(registry, id, state) {
 		return {}, HTTP2_Error.Limit_Exceeded
 	}
 

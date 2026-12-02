@@ -637,10 +637,8 @@ promise_activation_prepare :: proc(s: ^Connection_State, handle: Stream_Handle) 
 		return {}, .Invalid_State
 	}
 
-	if s._streams._active >= s._streams._config.max_active {
-		return {}, HTTP2_Error.Limit_Exceeded
-	}
-
+	// The reserved push already counts against reserved_streams, and stays
+	// within it when it activates; only the peer's SETTINGS bound is checked.
 	directional, valid := stream_map_directional_stats(&s._streams)
 	assert(valid)
 
