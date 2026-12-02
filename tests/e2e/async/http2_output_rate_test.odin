@@ -10,6 +10,7 @@ package async_e2e
 import "core:log"
 import "core:net"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import async "shared:async"
 
@@ -157,6 +158,51 @@ h2_server_output_rate_with_an_opted_out_response_beside :: proc(t: ^testing.T) {
 	testing.expectf(t, !closed && q.data > 0, "the connection stayed open (%d octets)", q.data)
 	h2i_close(q)
 
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// A task that holds the runtime's one worker for hold: while it runs, no other
+// task on the runtime resumes, as when the host does not schedule the server.
+H2O_Hog :: struct {
+	task: async.Task,
+	hold: time.Duration,
+}
+
+h2o_hog_resume :: proc(data: rawptr) -> async.Resume_Result {
+	hog := cast(^H2O_Hog)data
+	time.sleep(hog.hold)
+	return .Done
+}
+
+// The server holds the client's response back by not running, not the client
+// by not reading: a client that reads 2 MiB a second from a server whose
+// output rate is 1 MiB a second gets the whole 4 MiB response, though the
+// server's one worker is held for 3 s, three graces, in the middle of it. The
+// time the server waited to be scheduled once the client had read is not the
+// client's.
+@(test)
+h2_server_output_rate_spares_a_reader_while_the_server_is_held :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 16, io_capacity = 32}) == nil)
+	assert(async.start(&r) == nil)
+	app: H2E_App
+	h2e_app_start(&app, &r, {response_min_rate = 1 << 20, response_rate_grace = time.Second})
+
+	hog := H2O_Hog{hold = 3 * time.Second}
+	hog.task = {data = &hog, resume = h2o_hog_resume}
+	holder := thread.create_and_start_with_poly_data2(&r, &hog, proc(r: ^async.Runtime, hog: ^H2O_Hog) {
+		// The response is flowing, and the socket full, by now.
+		time.sleep(time.Second)
+		assert(async.spawn(r, &hog.task) == nil)
+	})
+	data, cut, after := h2o_slow_read(app.port, "/four", 256 * 1024, 125 * time.Millisecond)
+	thread.join(holder)
+	thread.destroy(holder)
+	log.infof("a reader at twice the rate, the server held 3 s: %d octets, cut %v, after %v", data, cut, after)
+	testing.expectf(t, !cut && data == H2O_FOUR, "the reader got the whole response (%d octets after %v)", data, after)
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
 }

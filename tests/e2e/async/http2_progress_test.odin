@@ -12,6 +12,7 @@ import "base:runtime"
 import "core:log"
 import "core:strings"
 import "core:testing"
+import "core:thread"
 import "core:time"
 import async "shared:async"
 import http2 "shared:async/http/v2"
@@ -264,6 +265,56 @@ h2_server_unread_requests_do_not_hold_the_budget :: proc(t: ^testing.T) {
 	testing.expect(t, h2e_client_send(&cl, reader, body, true))
 	testing.expect(t, h2e_client_until(&cl, reader, h2e_ended, 10 * time.Second))
 	testing.expect_value(t, len(reader.data), len(body))
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+}
+
+// The server holds a body back by not running, not the client by not sending:
+// an upload at twice body_min_rate passes though the server's one worker is
+// held for 3 s, three graces, in the middle of it (the time the server waited
+// to be scheduled is not the client's), and the echo comes back whole.
+@(test)
+h2_server_body_min_rate_spares_an_upload_while_the_server_is_held :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 16, io_capacity = 32}) == nil)
+	assert(async.start(&r) == nil)
+	app: H2E_App
+	h2e_app_start(&app, &r, {body_min_rate = H2P_RATE, body_rate_grace = H2P_GRACE, body_timeout = time.Minute})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	hog := H2O_Hog{hold = 3 * H2P_GRACE}
+	hog.task = {data = &hog, resume = h2o_hog_resume}
+	upload := h2e_client_open(&cl, "POST", "/echo", false)
+	assert(upload != nil)
+	piece := strings.repeat("d", 2048, context.temp_allocator)
+	sent := 0
+	held := false
+	began := time.tick_now()
+	// 2 KiB every 62.5 ms by the clock: 32 KiB/s, twice the rate, for 6 s.
+	for time.tick_since(began) < 6 * H2P_GRACE && !upload.reset {
+		if !held && time.tick_since(began) >= H2P_GRACE {
+			assert(async.spawn(&r, &hog.task) == nil)
+			held = true
+		}
+		owed := (int(time.tick_since(began) / (62500 * time.Microsecond)) + 1) * len(piece)
+		for sent < owed && !upload.reset {
+			if !h2e_client_send(&cl, upload, piece, false) {
+				break
+			}
+			sent += len(piece)
+		}
+		h2p_pump_for(&cl, 20 * time.Millisecond)
+	}
+	testing.expect(t, h2e_client_send(&cl, upload, "", true))
+	testing.expect(t, h2e_client_until(&cl, upload, h2e_ended, 10 * time.Second))
+	log.infof("an upload at twice the rate, the server held 3 s: %d octets, reset %v, %d echoed", sent, upload.reset, len(upload.data))
+	testing.expect(t, !upload.reset, "an upload at twice the rate was reset")
+	testing.expect_value(t, len(upload.data), sent)
+
 	h2e_client_destroy(&cl)
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)

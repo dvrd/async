@@ -1260,10 +1260,16 @@ H2_Driver :: struct {
 	// Set while output waits on a Stream that takes nothing.
 	write_deadline:                             Deadline,
 	// The time the task spent yielded in its waits (h2_driver_wait), in all,
-	// and since when it waits now: the rate rules count only this time, so
-	// what the connection's own handlers do is never the peer's.
+	// since when it waits now, and the earliest deadline it waits for: the
+	// rate rules count only this time, less what of a wait passed that
+	// deadline (h2_driver_resumed), so what the connection's own handlers do,
+	// and the time the host left the task unscheduled, are never the peer's.
 	waited:                                     time.Duration,
 	wait_since:                                 time.Tick,
+	wait_until:                                 Deadline,
+	// This resume came after the deadline its wait was armed for: the rate
+	// rules do not cut the connection in it (h2_driver_resumed).
+	resumed_late:                               bool,
 	// The output's minimum-rate rule over one busy period (hooks.rated): its
 	// balance (rate_debt_add), whether the Stream refuses writes now and
 	// d.waited when it began to, and when the rule fails if nothing more is
@@ -1972,6 +1978,10 @@ h2_driver_output_rate :: proc(d: ^H2_Driver) -> bool {
 	if d.output_blocked && d.output_charged {
 		rate_debt_add(&debt, d.waited - d.output_mark)
 	}
+	if rate_debt_failed(debt, d.output_grace) && d.resumed_late {
+		d.output_check = deadline_after(d.runtime, time.Millisecond)
+		return false
+	}
 	if rate_debt_failed(debt, d.output_grace) {
 		// The client reads the connection slower than the rate.
 		d.peer_gone = true
@@ -1984,12 +1994,32 @@ h2_driver_output_rate :: proc(d: ^H2_Driver) -> bool {
 	return false
 }
 
-// The task resumes: a wait it yielded for (h2_driver_wait) ended.
+// The task resumes: a wait it yielded for (h2_driver_wait) ended. A resume
+// later than the deadline the wait was armed for is the host's delay, not the
+// peer's: the task did not run when its timer was due, and what the peer did
+// meanwhile (read the output, sent the body) the task has not seen yet. The
+// rate rules count the wait up to that deadline only, and in a late resume
+// they do not cut: a rule whose balance passed the grace checks again 1 ms
+// on, after this resume wrote what the peer made room for and read what it
+// sent, and that check cuts. A peer that kept the rate while the task was not
+// running is not cut; one that still holds the output back, or sends
+// nothing, is cut 1 ms later than it would have been.
 @(private)
 h2_driver_resumed :: proc(d: ^H2_Driver) {
 	if d.wait_since != {} {
-		d.waited += time.tick_since(d.wait_since)
-		d.wait_since = {}
+		waited := time.tick_since(d.wait_since)
+		late_before := d.resumed_late
+		d.resumed_late = false
+		if d.wait_until != {} {
+			if late := time.Duration(deadline_after(d.runtime, 0).at - d.wait_until.at); late > 0 {
+				waited = max(waited - late, 0)
+				// Not twice in a row: the check 1 ms on is itself a timer
+				// resume, a little after its deadline as every one is.
+				d.resumed_late = !late_before
+			}
+		}
+		d.waited += waited
+		d.wait_since, d.wait_until = {}, {}
 	}
 }
 
@@ -2055,9 +2085,6 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 		// The peer stopped reading: the write stalled past close_timeout.
 		d.peer_gone = true
 		h2_driver_record(d, .Deadline_Exceeded)
-		progress = true
-	}
-	if h2_driver_output_rate(d) {
 		progress = true
 	}
 	if d.frame_deadline != {} && !d.peer_gone && deadline_expired(d.runtime, d.frame_deadline) {
@@ -2213,7 +2240,7 @@ h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 			return .Yield
 		}
 	}
-	d.wait_since = time.tick_now()
+	d.wait_since, d.wait_until = time.tick_now(), wake
 
 	return .Waiting
 }
@@ -3869,6 +3896,12 @@ h2_server_pass :: proc(s: ^H2_Server) -> bool {
 		if h2_driver_write(d) {
 			progress = true
 		}
+		// After the write, not with the other deadlines: output the client
+		// made room for while the task waited goes first, and only a write
+		// the Stream still refuses can cut the connection.
+		if h2_driver_output_rate(d) {
+			progress = true
+		}
 		if h2_driver_finished(d) {
 			d.closing = true
 			h2_server_close_all(s)
@@ -4011,6 +4044,10 @@ h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 		rate_debt_add(&st.rate_debt, elapsed)
 	}
 	if rate_debt_failed(st.rate_debt, config.body_rate_grace) {
+		if d.resumed_late {
+			st.rate_check = deadline_after(d.runtime, time.Millisecond)
+			return true
+		}
 		return false
 	}
 	if room {
