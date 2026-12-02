@@ -123,21 +123,15 @@ frame_payload :: proc(frame: Frame) -> (Error, Error_Scope) {
 		_, _, error, scope := settings_scan(frame.payload)
 		return error, scope
 	case FRAME_PUSH_PROMISE:
-		_, consumed, error := varint_decode(frame.payload)
+		// The push ID must be whole. varint_decode never consumes past the
+		// octets it was given, so nothing else about the length is checked.
+		_, _, error := varint_decode(frame.payload)
 
 		if error == .Need_Input {
 			return connection_error(.H3_Frame_Error)
 		}
 
-		if error != nil {
-			return error, .None
-		}
-
-		if consumed > len(frame.payload) {
-			return connection_error(.H3_Frame_Error)
-		}
-
-		return {}, .None
+		return error, .None
 	}
 
 	return {}, .None
