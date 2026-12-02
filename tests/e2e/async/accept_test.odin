@@ -126,6 +126,16 @@ accept_tls_handshake_times_out :: proc(t: ^testing.T) {
 	testing.expect(t, async.certificate_destroy(store) == nil)
 }
 
+// The handshake_timeout of the test below, and how long its client idles
+// after the handshake: past it. The bound is a hang guard: at 100 ms, under
+// 12 parallel copies beside the e2e suite and CPU hogs, 8 of 300 handshakes
+// failed at 100-193 ms, though the server completed them in 99 ms at most in
+// the runs that passed and the client had in 4 of them finished by 31-109 ms.
+// The server's task was not scheduled in time: what handshake_timeout bounds
+// is the handshake as the server runs it, not the client's part.
+ACCEPT_HANDSHAKE_BOUND :: 5 * time.Second
+ACCEPT_IDLE_PAST_BOUND :: ACCEPT_HANDSHAKE_BOUND + 500 * time.Millisecond
+
 // handshake_timeout bounds the handshake only: once it completed, the
 // connection idles past it and still echoes over TLS.
 @(test)
@@ -144,14 +154,14 @@ accept_tls_handshake_timeout_ends_with_the_handshake :: proc(t: ^testing.T) {
 	server.accept = {
 		certificates      = {store},
 		next_protos       = ALPN_OFFER,
-		handshake_timeout = 100 * time.Millisecond,
+		handshake_timeout = ACCEPT_HANDSHAKE_BOUND,
 	}
 	peer_accept(server, &r, accepted)
 
 	payload: [ECHO_BYTES]u8
 	test_payload(payload[:])
 	protocol: [16]u8
-	_, echoed := blocking_tls_client(t, client, payload[:], protocol[:], 300 * time.Millisecond)
+	_, echoed := blocking_tls_client(t, client, payload[:], protocol[:], ACCEPT_IDLE_PAST_BOUND)
 
 	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
 	testing.expect_value(t, echoed, ECHO_BYTES)
