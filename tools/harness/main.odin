@@ -210,15 +210,17 @@ json_bytes :: proc(value: j.Value) -> []u8 {
 
 	return bytes
 }
-emit :: proc(prefix: string, value: j.Value) {
+// emit writes one control line, to stdout unless a destination is given.
+emit :: proc(prefix: string, value: j.Value, to: ^os.File = nil) {
 	bytes := json_bytes(value)
 	defer delete(bytes)
+	destination := to if to != nil else os.stdout
 
 	if prefix != "" {
-		fmt.printf("%s ", prefix)
+		fmt.fprintf(destination, "%s ", prefix)
 	}
 
-	fmt.println(string(bytes))
+	fmt.fprintln(destination, string(bytes))
 }
 save :: proc(path: string, value: j.Value) {
 	bytes := json_bytes(value)

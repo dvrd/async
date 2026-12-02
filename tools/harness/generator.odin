@@ -38,6 +38,11 @@ Generator :: struct {
 	origin:   i64,
 	peers:    [dynamic]^Generator_Peer,
 	next_id:  u64,
+	// Where measure acknowledges the start of its measurement window; nil is
+	// stdout, the controller's pipe. A test gives each generator its own
+	// file instead of swapping the process-wide os.stdout under tests that
+	// run in parallel.
+	control:  ^os.File,
 }
 Aggregate :: struct {
 	requests, received, errors, payload_errors, bytes: i64,
@@ -451,7 +456,7 @@ measure :: proc(g: ^Generator, options: j.Value) -> (j.Value, string) {
 	put(&ack, "phase", S(m.phase))
 	put(&ack, "measurement_start_ns", I(m.start - g.origin))
 	put(&ack, "requested_duration_ns", I(m.duration_ms * 1000000))
-	emit("measuring", ack)
+	emit("measuring", ack, g.control)
 
 	if m.warmup_errors > 0 {
 		m.aborted = true

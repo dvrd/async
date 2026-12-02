@@ -88,8 +88,7 @@ window :: proc(t: ^testing.T, f: ^Fixture, folder, name: string, duration, think
 	output := tool.join(folder, fmt.tprintf("%s.jsonl", name))
 	control, error := os.open(tool.join(folder, fmt.tprintf("%s-control", name)), {.Create, .Excl, .Write})
 	assert(error == nil)
-	previous := os.stdout
-	os.stdout = control
+	f.generator.control = control
 	options := tool.object()
 	tool.put(&options, "phase", tool.S(name))
 	tool.put(&options, "output", tool.S(output))
@@ -98,7 +97,7 @@ window :: proc(t: ^testing.T, f: ^Fixture, folder, name: string, duration, think
 	tool.put(&options, "think_us", tool.I(think))
 	defer j.destroy_value(options)
 	result, failure := tool.measure(&f.generator, options)
-	os.stdout = previous
+	f.generator.control = nil
 	os.close(control)
 	testing.expect_value(t, failure, "")
 	raw, re := os.read_entire_file(output, context.allocator)
@@ -127,7 +126,9 @@ window :: proc(t: ^testing.T, f: ^Fixture, folder, name: string, duration, think
 	)
 	ack, ae := os.read_entire_file(tool.join(folder, fmt.tprintf("%s-control", name)), context.allocator)
 	assert(ae == nil); defer delete(ack)
-	testing.expect(t, strings.has_prefix(string(ack), "measuring "))
+	if !testing.expect(t, strings.has_prefix(string(ack), "measuring ")) {
+		return result, rows
+	}
 	ackrow := tool.value_json(strings.trim_space(string(ack[len("measuring "):])))
 	defer j.destroy_value(ackrow)
 	testing.expect_value(
