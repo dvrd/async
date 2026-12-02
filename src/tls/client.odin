@@ -997,6 +997,9 @@ Application_State :: struct {
 	post_handshake:                               [4 + MAX_NEW_SESSION_TICKET_BODY_SIZE]u8,
 	post_used, post_expected:                     int,
 	peer_closed:                                  bool,
+	// A peer's KeyUpdate with update_requested that the application drive
+	// still owes an answer: sent before the next application record, within
+	// one second (the bound at the send site in async_drive_application).
 	key_update_pending:                           bool,
 	failure:                                      Error,
 	resumption_secret:                            [MAX_TRANSCRIPT_HASH_SIZE]u8,
@@ -1662,6 +1665,14 @@ async_application_drive :: proc(conn: ^Async_Conn) {
 			return
 		}
 		state.key_update_pending = false
+		// The answer to a peer's KeyUpdate goes out under the deadline of
+		// the write in progress, or within one second when nothing is being
+		// written. RFC 8446 section 4.6.3 only orders it before the next
+		// application record; the second is the backstop, kept on purpose,
+		// against a peer that asked for the update and then stops taking
+		// records: a send that misses it fails the connection, as a torn
+		// control record does (async_send_process), the receive direction
+		// included. A connection whose peer reads stays well inside it.
 		deadline := time.time_add(time.now(), time.Second)
 		if conn.write_op != nil && conn.write_deadline != (time.Time{}) do deadline = conn.write_deadline
 		async_send_start(conn, .Key_Update, size, deadline)

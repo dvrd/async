@@ -572,6 +572,13 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 // racing it comes back not processed and may be retried. A websocket
 // session over one of its tunnels is closed with 1001 at once. The first
 // call's deadline stands.
+// A client that never answers the PING holds the final GOAWAY back, not the
+// close: once no stream is left, close_timeout (response_timeout, 5 s by
+// default) bounds the wait, after which the connection is aborted (the
+// socket reset, the first GOAWAY possibly unread) and h2_server_failure
+// reports .Deadline_Exceeded, as Go's server closes after its GOAWAY timer.
+// Kept on purpose (adversarial review 2026-12): a client that answers no
+// PING in that time is not reading, and a graceful close cannot wait on it.
 h2_server_shutdown :: proc(s: ^H2_Server, deadline: Deadline) {
 	if s == nil || !any_thread_enter(&s._gate) {
 		return

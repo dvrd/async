@@ -152,6 +152,10 @@ Stream_Dial :: struct {
 	connecting:  bool,
 	delay:       time.Duration,
 	tls:         Maybe(Dial_TLS),
+	// Dial_Config.deadline as given: stored by dial_begin and read by
+	// nothing, since the per-attempt deadline in dial_finish and the
+	// Stream's own bound the dial. Known and kept as is (adversarial review
+	// 2026-12): removing it changes nothing a consumer sees.
 	deadline:    Deadline,
 	server_name: [DIAL_HOST_MAX]u8,
 	name_size:   int,

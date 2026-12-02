@@ -173,6 +173,19 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ## QUIC
 
+### D2-96 An application close before the handshake is confirmed, in Handshake packets too
+
+**Today:** `send_close_with` (`src/quic/connection.odin`) seals an application CONNECTION_CLOSE (type 0x1d) in the 1-RTT space whenever the application asks for it, before the handshake is confirmed included; a transport close before confirmation goes out in the Initial or Handshake space (fixed in the adversarial review: "send a CONNECTION_CLOSE for a failure before Handshake keys", [migration.md](migration.md)). A peer that cannot yet open 1-RTT packets (it has not received the server's Finished) learns of an application close only from its idle timeout.
+
+**Decision (2026-12):** not implemented. RFC 9000 section 10.2.3 says an endpoint SHOULD send the close in both Handshake and 1-RTT packets before the handshake is confirmed, and MUST then replace a 0x1d frame by a 0x1c frame with APPLICATION_ERROR and no reason phrase in Initial and Handshake packets. The closes an application sends during the handshake here are the HTTP/3 layer's (a refused ALPN or SETTINGS), which reach a client that has the server's Finished in the same flight; the gap is the client that lost that flight.
+
+**Elsewhere:**
+- quic-go: before confirmation, packs the close for every encryption level it holds keys for, converting an application close to 0x1c with APPLICATION_ERROR and an empty reason in Initial and Handshake.
+- Go: x/net/quic sends the close in every space with keys, converting the same way.
+- Envoy/quiche: the same, per the RFC.
+
+**Size:** S. **Build when:** an interop run or a host shows a client timing out instead of reading an application close that the server sent during the handshake, or when 0.5-RTT data (D2-95) makes application closes before confirmation common.
+
 ### D2-45 Delayed ACKs
 
 **Today:** this is split. Every ACK range the receive bitmap holds is emitted; ACKs still go out immediately (`src/quic/recovery_wire.odin`), which the RFC allows.

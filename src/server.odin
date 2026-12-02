@@ -520,11 +520,19 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 // An HTTP/2 connection sends GOAWAY with 2^31-1 and a PING, then, one round
 // trip later, GOAWAY with the last request it processed (h2_server_shutdown,
 // RFC 9113 section 6.8): a request the client sends after that comes back not
-// processed. A websocket session never finishes by itself:
+// processed; a client that answers no PING within response_timeout is cut
+// off with .Deadline_Exceeded (h2_server_shutdown). A websocket session never finishes by itself:
 // over HTTP/1.1, HTTP/2 and HTTP/3 alike the server closes it with 1001
 // (going away, RFC 6455 section 7.4.1), and it ends once the client answers
 // the Close or at the session's close_timeout. server_resume then returns
 // .Done once everything finished.
+// deadline is taken as given: one of another runtime's epoch, or hand-built,
+// is not refused (client_shutdown and the exchange begins refuse such a
+// Deadline with .Invalid_Config) and is compared as a plain time, so the
+// drain may end at once or run to the requests' own timeouts. Known and
+// kept as is (adversarial review 2026-12): the signature is void and cannot
+// refuse, and changing it is not worth the API break. Pass a Deadline of
+// s's runtime (deadline_after).
 server_shutdown :: proc(s: ^Server, deadline: Deadline) {
 	if s == nil || !any_thread_enter(&s._gate) {
 		return
