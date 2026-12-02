@@ -950,6 +950,17 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		h1_request_begin(c, length)
 		return .Yield, true
 	}
+	// A request line is answered as soon as its CRLF arrives when it alone
+	// cannot be served (RFC 9112 section 2.2): a scanner that sends one line
+	// and stays silent does not hold the connection until head_timeout.
+	started := raw[v1.request_leading_empty(raw):]
+	if end := strings.index(started, v1.CRLF); end >= 0 {
+		probe: v1.Request_Head
+		if status := v1.request_line_decode(started[:end], &probe); status != .None {
+			h1_answer(c, status, protocol_failed(), http.HTTP_Error.Invalid_Header)
+			return .Yield, true
+		}
+	}
 	// Empty lines before a request line are ignored (RFC 9112 section 2.2), so
 	// they leave the connection waiting idle: head_timeout starts with the
 	// first octet of a request line, not with a stray CRLF.

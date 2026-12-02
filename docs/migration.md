@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### A bad HTTP/1.1 request line is answered at its CRLF
+
+The HTTP/1 server parsed nothing until the blank line that ends the head, so a peer that sent `GARBAGE\r\n` and stayed silent held the connection until `head_timeout` and got 408. The request line is now checked as soon as its CRLF arrives (`v1.request_line_decode`, also used by `request_head_decode`): a malformed line or target gets 400, an unsupported version 505 and CONNECT 501, then the connection closes, as Go and Cowboy do (RFC 9112 section 2.2). **Hosts check:** a host that counted 408s from scanners sees 400s instead; nothing to change.
+
 ### HTTP/1.2 through HTTP/1.9 are processed as HTTP/1.1
 
 RFC 9110 section 2.5: a recipient SHOULD process a message with a higher minor version as the highest minor version it conforms to. The HTTP/1 server answered `GET / HTTP/1.2` with 505 and the client refused `HTTP/1.2 200 OK` with `.Invalid_Status`. The server now serves such a request as HTTP/1.1 and answers `HTTP/1.1`; the handler sees the version as sent in `request.version` (`v1.Request_Head.version`). The client reads such a response as HTTP/1.1, and its `version` is `"HTTP/1.1"`. HTTP/0.9, HTTP/2.0 and other majors keep their 505 or `.Invalid_Status`. **Hosts check:** a handler that compares `request.version` with `"HTTP/1.1"` should treat any version other than `"HTTP/1.0"` as 1.1.

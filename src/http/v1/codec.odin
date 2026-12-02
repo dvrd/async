@@ -682,43 +682,14 @@ request_version_known :: proc(version: string) -> bool {
 	)
 }
 
-// Parses headers only; handle_connection reads the body before calling the router.
-// The caller owns both raw and header_storage for the lifetime of the request.
-// Existing callers keep rejecting transfer-coded bodies until they opt into
-// the framed parser and drive the bounded chunk decoder.
-request_head_decode :: proc(raw: string, header_storage: []http.Header) -> (Request_Head, http.HTTP_Status) {
-	return request_head_decode_framed(raw, header_storage, false)
-}
-
-request_head_decode_framed :: proc(
-	raw: string,
-	header_storage: []http.Header,
-	allow_chunked := true,
-) -> (
-	request: Request_Head,
-	status: http.HTTP_Status,
-) {
+// Decodes a request line (without its CRLF) into request's method, target
+// and version. .None when the line is servable; otherwise the status a server
+// answers it with: 400 for a malformed line or target, 505 for a version it
+// does not speak, 501 for CONNECT. The line alone settles it, so a server can
+// answer as soon as the line's CRLF arrives, before the fields (RFC 9112
+// section 2.2).
+request_line_decode :: proc(line: string, request: ^Request_Head) -> (status: http.HTTP_Status) {
 	status = .Bad_Request
-	// The size limits count the empty lines too, so they cannot pad a head.
-	skipped := request_leading_empty(raw)
-	header_end := strings.index(raw[skipped:], HTTP_HEADERS_END)
-	if bare_lf_index(raw if header_end < 0 else raw[:skipped + header_end + len(HTTP_HEADERS_END)]) >= 0 {
-		return
-	}
-	if header_end < 0 {
-		if len(raw) >= http.MAX_HEADER_SIZE {
-			status = .Request_Header_Fields_Too_Large
-		}
-		return
-	}
-	if skipped + header_end + len(HTTP_HEADERS_END) > http.MAX_HEADER_SIZE {
-		status = .Request_Header_Fields_Too_Large
-		return
-	}
-
-	head := raw[skipped:]
-	line_end := strings.index(head, CRLF)
-	line := head[:line_end]
 	first_space := strings.index(line, " ")
 	last_space := strings.last_index(line, " ")
 
@@ -799,6 +770,50 @@ request_head_decode_framed :: proc(
 	// query: the path is then "/" (RFC 9110 section 4.2.3).
 	if request.path == "" {
 		request.path = "/"
+	}
+
+	return .None
+}
+
+// Parses headers only; handle_connection reads the body before calling the router.
+// The caller owns both raw and header_storage for the lifetime of the request.
+// Existing callers keep rejecting transfer-coded bodies until they opt into
+// the framed parser and drive the bounded chunk decoder.
+request_head_decode :: proc(raw: string, header_storage: []http.Header) -> (Request_Head, http.HTTP_Status) {
+	return request_head_decode_framed(raw, header_storage, false)
+}
+
+request_head_decode_framed :: proc(
+	raw: string,
+	header_storage: []http.Header,
+	allow_chunked := true,
+) -> (
+	request: Request_Head,
+	status: http.HTTP_Status,
+) {
+	status = .Bad_Request
+	// The size limits count the empty lines too, so they cannot pad a head.
+	skipped := request_leading_empty(raw)
+	header_end := strings.index(raw[skipped:], HTTP_HEADERS_END)
+	if bare_lf_index(raw if header_end < 0 else raw[:skipped + header_end + len(HTTP_HEADERS_END)]) >= 0 {
+		return
+	}
+	if header_end < 0 {
+		if len(raw) >= http.MAX_HEADER_SIZE {
+			status = .Request_Header_Fields_Too_Large
+		}
+		return
+	}
+	if skipped + header_end + len(HTTP_HEADERS_END) > http.MAX_HEADER_SIZE {
+		status = .Request_Header_Fields_Too_Large
+		return
+	}
+
+	head := raw[skipped:]
+	line_end := strings.index(head, CRLF)
+	line := head[:line_end]
+	if status = request_line_decode(line, &request); status != .None {
+		return
 	}
 
 	status = request_fields_decode_framed(

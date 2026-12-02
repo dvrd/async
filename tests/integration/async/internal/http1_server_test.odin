@@ -1242,6 +1242,44 @@ h1_server_answers_bare_lf_at_once :: proc(t: ^testing.T) {
 	}
 }
 
+// A request line that cannot be served is answered as soon as its CRLF
+// arrives, before any field or blank line (RFC 9112 section 2.2): a peer that
+// sends one bad line and stays silent gets its answer at once, not at
+// head_timeout.
+@(test)
+h1_server_answers_a_bad_request_line_at_its_crlf :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	for item in ([]struct {
+			request, response: string,
+		} {
+			{"GARBAGE\r\n", "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"},
+			{"\r\nGET /a\\b HTTP/1.1\r\nHost: a", "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"},
+			{"GET / HTTP/2.0\r\n", "HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"},
+			{"CONNECT a:443 HTTP/1.1\r\n", "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"},
+		}) {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.status, f.length = 200, 0
+		f.config = {head_timeout = 20 * time.Second}
+		@(static) current: struct {
+			request, response: string,
+		}
+		@(static) elapsed: time.Duration
+		current = item
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			start := time.tick_now()
+			send_all(client, current.request)
+			buffer: [256]u8
+			got := read_to_end(client, buffer[:])
+			testing.expectf(t, got == current.response, "%q: got %q", current.request, got)
+			elapsed = time.tick_since(start)
+		})
+		testing.expectf(t, elapsed < 5 * time.Second, "%q: answered after %v", item.request, elapsed)
+		testing.expect_value(t, f.requests, 0)
+		testing.expect_value(t, f.failure, http.HTTP_Error.Invalid_Header)
+	}
+}
+
 // Methods are case-sensitive (RFC 9110 section 9.1): the handler sees a
 // lowercase or extension method as sent, and "head" is not HEAD, so its
 // response keeps its body.

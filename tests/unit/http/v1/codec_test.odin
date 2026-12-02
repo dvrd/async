@@ -466,6 +466,32 @@ response_fields_refuse_malformed_lines_and_lengths :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
+// The request line alone settles whether a request can be served, so the
+// server answers it at its CRLF.
+@(test)
+request_line_decode_alone :: proc(t: ^testing.T) {
+	for item in ([]struct {
+			line:   string,
+			status: http.HTTP_Status,
+		} {
+			{"GET /a?b HTTP/1.1", .None},
+			{"OPTIONS * HTTP/1.0", .None},
+			{"GET http://a.example/x HTTP/1.1", .None},
+			{"GARBAGE", .Bad_Request},
+			{"GET /a\\b HTTP/1.1", .Bad_Request},
+			{"GET * HTTP/1.1", .Bad_Request},
+			{"GET / HTTP/2.0", .HTTP_Version_Not_Supported},
+			{"CONNECT a:443 HTTP/1.1", .Not_Implemented},
+		}) {
+		head: Request_Head
+		status := request_line_decode(item.line, &head)
+		testing.expectf(t, status == item.status, "%q: %v", item.line, status)
+	}
+	head: Request_Head
+	testing.expect_value(t, request_line_decode("GET http://a.example/x?y HTTP/1.1", &head), http.HTTP_Status.None)
+	testing.expect(t, head.method == "GET" && head.path == "/x" && head.query == "y" && head.authority == "a.example")
+}
+
 // RFC 9110 section 2.5: a later HTTP/1.x request is processed as HTTP/1.1,
 // its version kept as sent; a later HTTP/1.x response is read as HTTP/1.1.
 @(test)
