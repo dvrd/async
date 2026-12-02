@@ -88,10 +88,11 @@ h2_server_output_rate_cuts_a_slow_reader :: proc(t: ^testing.T) {
 H2O_SETTINGS_SHUT :: "\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00"
 
 // Reads at most piece octets every interval for d, or until the server
-// closed; true when it did.
-h2o_read_for :: proc(p: ^H2I_Raw, piece: int, interval, d: time.Duration) -> bool {
+// closed, or, when upto is set, until upto DATA octets arrived; true when the
+// server closed.
+h2o_read_for :: proc(p: ^H2I_Raw, piece: int, interval, d: time.Duration, upto := 0) -> bool {
 	began := time.tick_now()
-	for time.tick_since(began) < d {
+	for time.tick_since(began) < d && (upto == 0 || p.data < upto) {
 		for burst := 0; burst < piece; {
 			n := h2i_pump(p)
 			if p.eof {
@@ -115,12 +116,14 @@ h2o_read_for :: proc(p: ^H2I_Raw, piece: int, interval, d: time.Duration) -> boo
 // Stream: the slow reading is the opted-out response's alone and the rule
 // does not fire (response_timeout is what bounds a stream flow control holds).
 //
-// The first case reads for H2O_CUT_WINDOW: 8 s, where the rule fired after
-// 2.5 s. Under the address sanitizer on a loaded host it fired after 5 to
-// 11.7 s, and once not within 8 s, so there the window is 16 s: the client
-// reads at most 512 KiB a second, so the two responses (8 MiB) cannot both
-// end before it, and a rule that never fires still fails the test.
-H2O_CUT_WINDOW :: 16 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 8 * time.Second
+// The first case reads until the connection closes or both responses (8 MiB)
+// arrived, which a rule that never fires lets happen: not for a time window.
+// The rule counts the time the task waited on the client, less what the
+// client's reads cover; on a loaded host the task spends more of each read's
+// interval running or ready to run, and less waiting, so the rule fires
+// later: after 2.5 s on an idle host, after 5 to 11.7 s under the address
+// sanitizer on a loaded one, and past 8 s with eight copies of the suite
+// running. 60 s bounds a server that neither closes nor sends.
 
 @(test)
 h2_server_output_rate_with_an_opted_out_response_beside :: proc(t: ^testing.T) {
@@ -137,7 +140,7 @@ h2_server_output_rate_with_an_opted_out_response_beside :: proc(t: ^testing.T) {
 	assert(h2i_send(p, H2I_PREFACE + H2O_SETTINGS_WIDE + H2O_WINDOW_WIDE))
 	assert(h2i_send(p, h2i_get(1, "/four-free")) && h2i_send(p, h2i_get(3, "/four")))
 	began := time.tick_now()
-	closed := h2o_read_for(p, 256 * 1024, 500 * time.Millisecond, H2O_CUT_WINDOW)
+	closed := h2o_read_for(p, 256 * 1024, 500 * time.Millisecond, 60 * time.Second, 2 * H2O_FOUR)
 	log.infof("opted out beside a normal response, both read slowly: closed %v after %v, %d octets", closed, time.tick_since(began), p.data)
 	testing.expectf(t, closed && p.data < 2 * H2O_FOUR, "the connection was closed with the opted-out response on it (%d octets)", p.data)
 	h2i_close(p)
