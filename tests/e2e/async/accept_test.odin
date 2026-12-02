@@ -437,6 +437,7 @@ held_client_run :: proc(h: ^Held_Client) {
 	}
 	assert(tls.client(conn, held, config, allocator) == nil)
 	h.handshake = tls.handshake_until(conn, time.time_add(time.now(), 15 * time.Second))
+	// Closes the transport, and with it h.socket.
 	_ = tls.abort(conn)
 }
 
@@ -574,7 +575,8 @@ stall_run :: proc(t: ^testing.T, send_finished: bool) -> (server: ^Stall_Server,
 	testing.expect(t, sync.sema_wait_with_timeout(&client.done, 20 * time.Second), "the client finished")
 	thread.join(client.worker)
 	thread.destroy(client.worker)
-	net.close(native)
+	// The client's tls.abort closed native: closing it again here would close
+	// whatever descriptor reused the number meanwhile, another test's.
 	end_runtime(t, r)
 	testing.expect(t, async.certificate_destroy(store) == nil)
 	return
