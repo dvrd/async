@@ -868,10 +868,16 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 // started, reset and stop it, open the next. A reset frees the stream at once
 // and the transport raises MAX_STREAMS, so handler starts had no bound (8427
 // in 3 s). The glitch budget now closes the connection once its burst and
-// refill are spent.
+// refill are spent. The budget here refills one token a second: the default
+// 50 a second is spent in 20 s only by an attack faster than 60 resets a
+// second, and this test attacks at some 85 a second at load 100 and slower
+// under more: whether the budget is spent must not depend on how fast the
+// test can attack.
+RAPID_RESET_BURST :: 20
+RAPID_RESET_REFILL :: 1
 @(test)
 h3_rapid_reset_exhausts_the_glitch_budget :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 90 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	server := new(Abuse_Server)
@@ -883,6 +889,8 @@ h3_rapid_reset_exhausts_the_glitch_budget :: proc(t: ^testing.T) {
 		on_request         = abuse_handler,
 		on_request_user    = server,
 		on_request_release = abuse_release,
+		unproductive_frames = RAPID_RESET_BURST,
+		unproductive_refill = RAPID_RESET_REFILL,
 	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
@@ -899,9 +907,9 @@ h3_rapid_reset_exhausts_the_glitch_budget :: proc(t: ^testing.T) {
 	opened := 0
 	start := time.now()
 	scratch: [256]u8
-	// Until the listener closes the connection, or long enough that a slow
-	// machine has spent the budget many times over.
-	SPAN :: 20 * time.Second
+	// Until the listener closes the connection. SPAN is a hang guard: an
+	// attack of even two resets a second spends this budget in some 20 s.
+	SPAN :: 50 * time.Second
 	for time.since(start) < SPAN && abuse_held(&server.listener) > 0 {
 		if abuse_get(c, next, "/hold") {
 			id := next
@@ -924,7 +932,7 @@ h3_rapid_reset_exhausts_the_glitch_budget :: proc(t: ^testing.T) {
 	calls := sync.atomic_load(&server.calls)
 	took := time.since(start)
 	// The burst, the refill over the time taken, and the requests in flight.
-	bound := UNPRODUCTIVE_FRAMES + UNPRODUCTIVE_REFILL * (int(time.duration_seconds(took)) + 1) + int(SERVER_REQUEST_STREAM_LIMIT)
+	bound := RAPID_RESET_BURST + RAPID_RESET_REFILL * (int(time.duration_seconds(took)) + 1) + int(SERVER_REQUEST_STREAM_LIMIT)
 	testing.expectf(t, calls <= bound, "%d handlers started in %v on one connection (opened %d)", calls, took, opened)
 	testing.expect_value(t, abuse_held(&server.listener), 0)
 	testing.expect_value(t, sync.atomic_load(&server.releases), calls)
