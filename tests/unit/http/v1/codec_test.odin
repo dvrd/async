@@ -7,6 +7,7 @@ import "core:strings"
 import "core:testing"
 import "core:bytes"
 import "core:strconv"
+import "core:fmt"
 import "core:os"
 
 @(test)
@@ -910,26 +911,31 @@ content_encoding_bounds_and_atomic_rejection :: proc(t: ^testing.T) {
 	testing.expect(t, bytes.equal(buffer[:], before[:]))
 }
 
+// A caller's Accept-Encoding goes out as given, in place of the encoder's
+// (the client then decodes nothing for that request).
 @(test)
-content_encoding_reserved_headers_and_aliases :: proc(t: ^testing.T) {
+content_encoding_caller_accept_goes_out_as_given :: proc(t: ^testing.T) {
 	buffer: [256]u8
 
 	for name in ([]string{"Accept-Encoding", "accept-encoding"}) {
-		for &b in buffer {
-			b = 'x'
-		}
-
-		before := buffer
 		n, error := request_encode_content(
 			buffer[:],
 			{url = "http://example.test", headers = {{name, "br"}}},
 			.Close,
 			.Gzip,
 		)
-		testing.expect_value(t, n, 0)
-		testing.expect_value(t, error, .Reserved_Header)
-		testing.expect(t, bytes.equal(buffer[:], before[:]))
+		testing.expect_value(t, error, nil)
+		testing.expect_value(
+			t,
+			string(buffer[:n]),
+			fmt.tprintf("GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n%s: br\r\n\r\n", name),
+		)
 	}
+}
+
+@(test)
+content_encoding_reserved_headers_and_aliases :: proc(t: ^testing.T) {
+	buffer: [256]u8
 
 	url := "http://example.test"
 	copy(buffer[:], transmute([]u8)url)
@@ -1620,7 +1626,7 @@ request_profile_upgrade_rules :: proc(t: ^testing.T) {
 		{.Upgrade, {{"Upgrade", "  "}}, .Invalid_Header},
 		{.Upgrade, {{"Upgrade", "h2c"}, {"upgrade", "websocket"}}, .Invalid_Header},
 		{.Upgrade, {{"Upgrade", "h2c"}, {"Connection", "close"}}, .Reserved_Header},
-		{.Upgrade, {{"Upgrade", "h2c"}, {"Accept-Encoding", "br"}}, .Reserved_Header},
+		{.Upgrade, {{"Upgrade", "h2c"}, {"Transfer-Encoding", "chunked"}}, .Reserved_Header},
 		{.Upgrade, {{"Upgrade", "h2c"}}, .None},
 	}
 	buffer: [512]u8

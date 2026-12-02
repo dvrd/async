@@ -51,7 +51,9 @@ H1_Exchange_Config :: struct {
 	// Codings advertised in Accept-Encoding (identity always is) and decoded
 	// from the response through a Body_Decoder. A body in any other coding,
 	// or with more than one Content-Encoding field, passes through as sent
-	// (H1_Response.coding .Identity). Zero decodes none.
+	// (H1_Response.coding .Identity). A request that carries its own
+	// Accept-Encoding sends it in place of the advertised one and decodes
+	// nothing. Zero decodes none.
 	decode:                  bit_set[Coding],
 	// Sends Connection: close; the exchange is never reusable.
 	close:                   bool,
@@ -275,6 +277,10 @@ h1_exchange_begin :: proc(
 	resolved, valid := h1_client_config(task.runtime, config)
 	if !valid {
 		return General_Error.Invalid_Config
+	}
+	if caller_accept, _ := http.request_coding_fields(request.headers); caller_accept {
+		// The caller chose the codings: the body is read as sent.
+		resolved.decode = {}
 	}
 	candidate := H1_Exchange {
 		_runtime        = task.runtime,

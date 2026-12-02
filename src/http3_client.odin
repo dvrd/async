@@ -63,8 +63,9 @@ H3_Pool_Config :: struct {
 	// is max_response_body_bytes.
 	max_decoded_bytes:       i64,
 	// Codings to decode: accept-encoding is advertised when a request has
-	// none, and h3_exchange_read decodes a body sent with one of them. Zero
-	// decodes none.
+	// none, and h3_exchange_read decodes a body sent with one of them in its
+	// one content-encoding field. A request with its own accept-encoding
+	// decodes nothing. Zero decodes none.
 	decode:                  bit_set[Coding],
 	// Bounds the silence of a response body once its head arrived: a body
 	// read (h3_exchange_read) that finds nothing starts the timer, and every
@@ -196,6 +197,8 @@ H3_Exchange :: struct {
 	_trailer_storage: []u8,
 	_decoder:         Body_Decoder,
 	_decoding:        bool,
+	// The request carried its own accept-encoding: nothing is decoded.
+	_decode_off:      bool,
 	_decode_done:     bool,
 	// A coded body octet reached the decoder: a coded body that ends before
 	// its first octet is an empty body, not a truncated one.
@@ -1526,6 +1529,10 @@ h3_target_free :: proc(target: ^H3_Target, allocator: mem.Allocator) {
 // The exchange's fields; the length the capsule announces (-1: none).
 @(private)
 h3_exchange_fields :: proc(x: ^H3_Exchange, request: http.Request, content_length: i64) -> (i64, http.Error) {
+	// A caller's accept-encoding is sent as given and turns decoding off for
+	// the exchange.
+	caller_accept, _ := http.request_coding_fields(request.headers)
+	x._decode_off = caller_accept
 	accept := h2_accept_encoding(x._pool._config.decode)
 	if error := h3_target_fields(&x._target, request, content_length, "", accept); error != nil {
 		return -1, error
@@ -1674,7 +1681,7 @@ h3_exchange_on_head :: proc(x: ^H3_Exchange, c: ^http3.Client, status: int) {
 	}
 	method := "HEAD" if x._method == .HEAD else ""
 	decode := x._pool._config.decode
-	if decode == {} || !http.response_body_allowed(status, method) {
+	if decode == {} || x._decode_off || !http.response_body_allowed(status, method) || !h2_one_content_encoding(headers) {
 		return
 	}
 	for header in headers {

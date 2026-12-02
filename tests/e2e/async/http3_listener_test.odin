@@ -159,7 +159,7 @@ h3e_route :: proc(path: string) -> H3E_Route {
 		return .Step
 	case "/reset":
 		return .Reset
-	case "/gzip", "/gzip-empty", "/gzip-partial":
+	case "/gzip", "/gzip-empty", "/gzip-partial", "/gzip-two":
 		return .Gzip
 	case "/slow":
 		return .Slow
@@ -408,7 +408,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 			}
 			status := 200
 			switch request.path {
-			case "/gzip":
+			case "/gzip", "/gzip-two":
 				append(&q.body, ..encoded)
 			case "/gzip-partial":
 				// A range of the coded representation.
@@ -420,6 +420,10 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 				return .Done
 			}
 			headers := []http.Header{{"Content-Encoding", "gzip"}}
+			if request.path == "/gzip-two" {
+				// Two fields, one coding each: stacked codings.
+				headers = []http.Header{{"Content-Encoding", "gzip"}, {"Content-Encoding", "gzip"}}
+			}
 			if async.exchange_respond(&q.x, {status = status, headers = headers, content_length = i64(len(q.body))}) != nil {
 				return .Done
 			}

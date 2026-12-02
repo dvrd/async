@@ -116,9 +116,10 @@ H2_Client_Config :: struct {
 	// any other negative value is .Invalid_Config.
 	body_idle_timeout:       time.Duration,
 	// Content codings the client decodes. Not empty: a request without an
-	// accept-encoding field gets one listing them, and a response whose
-	// content-encoding is one of them is decoded by h2_exchange_read
-	// (H2_Response.coding says which).
+	// accept-encoding field gets one listing them, and a response whose one
+	// content-encoding field is one of them is decoded by h2_exchange_read
+	// (H2_Response.coding says which). A request with its own accept-encoding
+	// decodes nothing.
 	decode:            bit_set[Coding],
 	// Allocates the engine, the buffers and the exchanges' heads and trailers.
 	// Zero is context.allocator at h2_client_begin.
@@ -262,6 +263,8 @@ H2_Exchange :: struct {
 	_on_wire:         bool,
 	_started:         bool,
 	_decoding:        bool,
+	// The request carried its own accept-encoding: nothing is decoded.
+	_decode_off:      bool,
 	_decode_done:     bool,
 	// A coded body octet reached the decoder: a coded body that ends before
 	// its first octet is an empty body, not a truncated one.
@@ -628,13 +631,20 @@ h2_exchange_begin :: proc(
 		return h2_client_closed_error(c)
 	}
 	d := &c._driver
+	// A caller's accept-encoding is sent as given and turns decoding off for
+	// the exchange.
+	caller_accept, _ := http.request_coding_fields(request.headers)
 	count, mapped := h2_client_fields(d.fields, d.names, c._headers, request^, content_length, "", c._accept)
 	if mapped != nil {
 		return h2_fields_error(mapped)
 	}
 	end_stream := content_length == 0 || !http.request_body_allowed(request.method)
 
-	return h2_client_open(c, x, d.fields[:count], end_stream, http.method_text(request.method), deadline)
+	opened := h2_client_open(c, x, d.fields[:count], end_stream, http.method_text(request.method), deadline)
+	if opened == nil {
+		x._decode_off = caller_accept
+	}
+	return opened
 }
 
 // Sends a prefix of data as one DATA frame, at most the frame payload size
@@ -1605,7 +1615,7 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 			return
 		}
 	}
-	if c._config.decode != {} && http.response_body_allowed(status, x._method) {
+	if c._config.decode != {} && !x._decode_off && http.response_body_allowed(status, x._method) && h2_one_content_encoding(headers) {
 		for header in headers {
 			if header.name != "content-encoding" {
 				continue
@@ -1634,6 +1644,20 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 			break
 		}
 	}
+}
+
+// Exactly one content-encoding field: codings stacked over two fields pass
+// through undecoded, as over HTTP/1.1, since decoding only the outermost
+// would leave a body the caller cannot tell apart (RFC 9110 section 8.4).
+@(private)
+h2_one_content_encoding :: proc(headers: []http.Header) -> bool {
+	count := 0
+	for header in headers {
+		if http.ascii_equal_fold(header.name, "content-encoding") {
+			count += 1
+		}
+	}
+	return count == 1
 }
 
 // A copy of a field section's regular fields in one block from allocator.

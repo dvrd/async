@@ -1040,6 +1040,7 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 	cases := []struct {
 		name:           string,
 		response:       string,
+		headers:        []http.Header,
 		decode:         bit_set[Coding],
 		max_decoded:    i64,
 		coding:         Coding,
@@ -1074,6 +1075,17 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 		{
 			name     = "gzip not asked",
 			response = fmt.aprintf(length_form, len(gzip), string(gzip), allocator = allocator),
+			coding   = .Identity,
+			body     = string(gzip),
+			reusable = true,
+		},
+		// D2-42: a caller's own Accept-Encoding turns decoding off for the
+		// request, as in Go: the body arrives as sent.
+		{
+			name     = "caller accept-encoding",
+			response = fmt.aprintf(length_form, len(gzip), string(gzip), allocator = allocator),
+			headers  = {{"Accept-Encoding", "gzip"}},
+			decode   = {.Gzip},
 			coding   = .Identity,
 			body     = string(gzip),
 			reusable = true,
@@ -1144,8 +1156,9 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 		c := new(Client, allocator)
 		defer free(c, allocator)
 		c.request = {
-			method = .GET,
-			url    = "http://example.test/coded",
+			method  = .GET,
+			url     = "http://example.test/coded",
+			headers = test.headers,
 		}
 		c.config = {
 			decode            = test.decode,
@@ -1156,6 +1169,11 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 			close    = test.name == "gzip empty close-delimited",
 		}
 		run_client(t, c, &script)
+		if test.headers != nil {
+			// The caller's field goes out as given, and the client adds none.
+			sent := string(script.request[:script.request_n])
+			testing.expectf(t, strings.count(sent, "ccept-Encoding") == 1 && strings.contains(sent, "\r\nAccept-Encoding: gzip\r\n"), "%s: sent %q", test.name, sent)
+		}
 		testing.expectf(t, c.coding == test.coding, "%s: coding %v", test.name, c.coding)
 		encodings := 2 if test.name == "two fields" else 1
 		testing.expectf(t, c.encodings == encodings, "%s: %d Content-Encoding fields", test.name, c.encodings)

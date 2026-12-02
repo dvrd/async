@@ -1184,6 +1184,10 @@ h2c_server_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request,
 			status, body = 206, encoded[:len(encoded) / 2]
 		}
 		headers := []http.Header{{"Content-Encoding", "gzip"}, {"Content-Type", "text/plain"}}
+		if request.path == "/gzip-two" {
+			// Two fields, one coding each: stacked codings.
+			headers = []http.Header{{"Content-Encoding", "gzip"}, {"Content-Encoding", "gzip"}}
+		}
 		if async.exchange_respond(&q.x, {status = status, headers = headers, content_length = i64(len(body))}) != nil {
 			delete(encoded, q.allocator)
 			return .Done
@@ -1367,6 +1371,27 @@ h2_client_reads_an_empty_coded_body :: proc(t: ^testing.T) {
 	testing.expectf(t, f.error == nil, "%v %v", f.error, f.failure)
 	testing.expect_value(t, len(f.body), 0)
 	h2c_fetch_free(&f)
+}
+
+// D2-42: a caller's own accept-encoding goes out as given and turns decoding
+// off for the request, as in Go; codings stacked over two content-encoding
+// fields pass through undecoded, as over HTTP/1.1.
+@(test)
+h2_client_caller_accept_encoding_and_stacked_codings_pass_through :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	f: H2C_Fetch
+	accept := h2c_gzip_fetch(t, {decode = {.Gzip}}, &f, nil, "/gzip", .GET, {{"accept-encoding", "br"}})
+	testing.expect_value(t, accept, "br")
+	testing.expectf(t, f.done && f.status == 200 && f.coding == .Identity, "status %d, coding %v", f.status, f.coding)
+	testing.expectf(t, f.error == nil && len(f.body) > 2 && f.body[0] == 0x1f && f.body[1] == 0x8b, "%v: %d bytes as sent", f.error, len(f.body))
+	h2c_fetch_free(&f)
+
+	g: H2C_Fetch
+	_ = h2c_gzip_fetch(t, {decode = {.Gzip}}, &g, nil, "/gzip-two")
+	testing.expectf(t, g.done && g.status == 200 && g.coding == .Identity, "status %d, coding %v", g.status, g.coding)
+	testing.expectf(t, g.error == nil && len(g.body) > 2 && g.body[0] == 0x1f && g.body[1] == 0x8b, "%v: %d bytes as sent", g.error, len(g.body))
+	h2c_fetch_free(&g)
 }
 
 // The client advertises accept-encoding from its decode set and decodes a

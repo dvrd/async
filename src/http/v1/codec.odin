@@ -288,6 +288,8 @@ request_aliases :: proc(dst: []u8, request: http.Request) -> bool {
 	return false
 }
 
+// The octets of the request head request_encode_profile writes: an empty
+// accept_encoding writes no Accept-Encoding field (the caller sent its own).
 request_header_size_connection :: proc(
 	request: http.Request,
 	method, prefix, target, authority, length_text, connection: string,
@@ -303,7 +305,7 @@ request_header_size_connection :: proc(
 			authority,
 			"\r\nConnection: ",
 			connection,
-			"\r\nAccept-Encoding: ",
+			"\r\nAccept-Encoding: " if accept_encoding != "" else "",
 			accept_encoding,
 			"\r\n\r\n",
 		}) {
@@ -446,7 +448,13 @@ request_encode_framed :: proc(
 	written: int,
 	err: http.Error,
 ) {
-	accept_encoding := request_accept_encoding_value(accept)
+	// A caller's own Accept-Encoding goes out as given, in place of the
+	// encoder's.
+	caller_accept, _ := http.request_coding_fields(request.headers)
+	accept_encoding := ""
+	if !caller_accept {
+		accept_encoding = request_accept_encoding_value(accept)
+	}
 	connection := ""
 	switch profile {
 	case .Close:
@@ -528,7 +536,7 @@ request_encode_framed :: proc(
 			u.authority,
 			"\r\nConnection: ",
 			connection,
-			"\r\nAccept-Encoding: ",
+			"\r\nAccept-Encoding: " if accept_encoding != "" else "",
 			accept_encoding,
 			"\r\n",
 		}) {
@@ -574,7 +582,6 @@ reserved_header :: proc(s: string) -> bool {
 			"Connection",
 			"Content-Length",
 			"Transfer-Encoding",
-			"Accept-Encoding",
 			"Expect",
 			"Upgrade",
 			"Trailer",

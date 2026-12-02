@@ -175,7 +175,11 @@ Client_Response :: struct {
 	headers:        []HTTP_Header,
 	// The body's length: -1 when unknown (or when it is decoded), 0 for none.
 	content_length: i64,
-	// The coding client_exchange_read decodes, .Identity when none.
+	// The coding client_exchange_read decodes, .Identity when none. The
+	// Content-Encoding field stays in headers after decoding, so a coded body
+	// is told by coding, not by the field. A request that carries its own
+	// Accept-Encoding is never decoded, on any protocol (as in Go), nor are
+	// codings stacked in one field or over several (RFC 9110 section 8.4).
 	coding:         Coding,
 }
 

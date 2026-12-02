@@ -599,6 +599,50 @@ h3_client_reads_an_empty_coded_body :: proc(t: ^testing.T) {
 	h3e_stop(t, &app)
 }
 
+// D2-42: a caller's own accept-encoding goes out as given (the pool adds no
+// gzip) and turns decoding off for the request; codings stacked over two
+// content-encoding fields pass through undecoded.
+@(test)
+h3_client_caller_accept_encoding_and_stacked_codings_pass_through :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {}) {
+		return
+	}
+	roots: async.Cert_Pool
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(async.H3_Pool)
+	assert(async.h3_pool_init(pool, {decode = {.Gzip}, allocator = runtime.heap_allocator()}) == nil)
+
+	for round in 0 ..< 2 {
+		jobs := []H3C_Job{{path = "/gzip", method = .GET, headers = {{"accept-encoding", "br"}}}}
+		if round == 1 {
+			jobs[0] = {path = "/gzip-two", method = .GET}
+		}
+		defer h3c_free_jobs(jobs)
+		client := new(H3C_Client)
+		defer free(client)
+		h3c_run(client, &app, pool, &roots, jobs)
+		if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 30 * time.Second), "the client finished") {
+			j := &jobs[0]
+			testing.expectf(t, j.error == nil && j.status == 200, "%s: %v %d %v", j.path, j.error, j.status, j.failure)
+			testing.expectf(t, j.coding == .Identity, "%s: coding %v", j.path, j.coding)
+			testing.expectf(t, len(j.received) > 2 && j.received[0] == 0x1f && j.received[1] == 0x8b, "%s: %d bytes as sent", j.path, len(j.received))
+		}
+		if round == 0 {
+			testing.expect(t, !app.offered, "the pool offered no gzip of its own")
+		}
+	}
+
+	async.h3_pool_destroy(pool)
+	free(pool)
+	async.cert_pool_destroy(&roots)
+	h3e_stop(t, &app)
+}
+
 H3C_Head_Fail :: struct {
 	r:       ^async.Runtime,
 	task:    async.Task,

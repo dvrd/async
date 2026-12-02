@@ -82,6 +82,24 @@ content_encoding_parse :: proc(value: string) -> (coding: Content_Coding, ok: bo
 	return .Identity, false
 }
 
+// What a request's own fields say about a client's automatic decoding, on
+// every protocol. caller_accept: the request carries Accept-Encoding, so the
+// caller chose the codings and reads the body as sent; the client adds none
+// and decodes nothing for it, as Go's transport does. ranged: the request
+// carries Range, so the client offers no coding (a range of a coded
+// representation cannot be decoded on its own, RFC 9110 section 15.3.7).
+request_coding_fields :: proc(headers: []Header) -> (caller_accept, ranged: bool) {
+	for header in headers {
+		switch {
+		case ascii_equal_fold(header.name, "Accept-Encoding"):
+			caller_accept = true
+		case ascii_equal_fold(header.name, "Range"):
+			ranged = true
+		}
+	}
+	return
+}
+
 @(private)
 accept_encoding_empty :: proc() -> Accept_Encoding {
 	return {gzip = -1, brotli = -1, identity = -1, star = -1, valid = true}
