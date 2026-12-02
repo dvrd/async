@@ -1278,8 +1278,11 @@ server_hello_accept :: proc(conn: ^Conn, message: []u8) -> Error {
 
 	algorithm := CIPHER_SUITE_HASH[parameters.cipher_suite]
 
-	// RFC 8446 section 4.1.4: the suite of a retry binds the ServerHello.
-	if conn.retry_transcript_size != 0 && algorithm != client_hello_retry_hash(conn.retry_transcript[conn.retry_message_hash_size:conn.retry_transcript_size]) {
+	// RFC 8446 section 4.1.4: the ServerHello names the suite of the retry
+	// itself, not merely one of the same hash (TLS_AES_128_GCM_SHA256 and
+	// TLS_CHACHA20_POLY1305_SHA256 share SHA-256).
+	if conn.retry_transcript_size != 0 &&
+	   parameters.cipher_suite != client_hello_retry_suite(conn.retry_transcript[conn.retry_message_hash_size:conn.retry_transcript_size]) {
 		return server_hello_fail(conn, .Unoffered_Cipher)
 	}
 

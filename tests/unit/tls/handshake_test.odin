@@ -1500,6 +1500,63 @@ compat_test_server_hello :: proc(dst: []u8, random: []u8, session_id: []u8, exte
 	return dst[:at]
 }
 
+// RFC 8446 section 4.1.4: the ServerHello after a HelloRetryRequest names the
+// suite of the retry, and a client aborts with illegal_parameter otherwise.
+// A suite of the same hash (TLS_CHACHA20_POLY1305_SHA256 after a retry for
+// TLS_AES_128_GCM_SHA256) keeps the transcript consistent and is still
+// refused; the retry's own suite is accepted.
+@(test)
+retry_binds_the_server_hello_to_the_suite_of_the_retry :: proc(t: ^testing.T) {
+	cookie := [?]u8{9, 8, 7}
+	suites := [?]Cipher_Suite{.TLS_AES_128_GCM_SHA256, .TLS_CHACHA20_POLY1305_SHA256}
+	groups := [?]Named_Group{.X25519}
+	for suite in ([]Cipher_Suite{.TLS_CHACHA20_POLY1305_SHA256, .TLS_AES_128_GCM_SHA256}) {
+		conn := new(Conn)
+		defer free(conn)
+		defer handshake_keys_clear(conn)
+		conn.phase = .Handshake_Pending
+		conn.config = {server_name = "example.com", offer = .Upstream, _cipher_suites = suites[:], _groups = groups[:]}
+		testing.expect_value(t, engine_client_hello_prepare(conn), nil)
+		conn.phase = .Awaiting_Server_Hello
+		session_id := handshake_session_id(conn)
+		storage: [MAX_HELLO_RETRY_REQUEST_SIZE]u8
+		retry := schedule_suite_retry(storage[:], .TLS_AES_128_GCM_SHA256, cookie[:], session_id)
+		testing.expect_value(t, server_hello_retry_accept(conn, retry), nil)
+		testing.expect_value(t, conn.phase, Conn_Phase.Hello_Retry_Received)
+
+		server_key: ecdh.Private_Key
+		defer ecdh.private_key_clear(&server_key)
+		testing.expect(t, ecdh.private_key_generate(&server_key, .X25519))
+		point: [32]u8
+		ecdh.private_key_public_bytes(&server_key, point[:])
+		extensions: [dynamic]u8
+		defer delete(extensions)
+		append(&extensions, 0, 43, 0, 2, 3, 4, 0, 51, 0, 36, 0, 29, 0, 32)
+		append(&extensions, ..point[:])
+		random: [32]u8
+		for i in 0 ..< 32 {random[i] = u8(i + 1)}
+		hello_storage: [256]u8
+		hello := retry_suite_test_server_hello(hello_storage[:], random[:], session_id, suite, extensions[:])
+		conn.phase = .Awaiting_Server_Hello
+		accepted := server_hello_accept(conn, hello)
+		if suite == .TLS_AES_128_GCM_SHA256 {
+			testing.expect_value(t, accepted, nil)
+			testing.expect_value(t, conn.server_parameters.cipher_suite, suite)
+		} else {
+			testing.expect_value(t, accepted, Error(.Unoffered_Cipher))
+			testing.expect_value(t, conn.phase, Conn_Phase.Failed)
+		}
+	}
+}
+
+// compat_test_server_hello with the suite given.
+retry_suite_test_server_hello :: proc(dst: []u8, random: []u8, session_id: []u8, suite: Cipher_Suite, extensions: []u8) -> []u8 {
+	hello := compat_test_server_hello(dst, random, session_id, extensions)
+	at := 39 + len(session_id)
+	hello_put_u16(hello, &at, u16(suite))
+	return hello
+}
+
 // RFC 8446 section 4.1.4: a server that takes none of the client's shares
 // asks for one of a group the client listed with a HelloRetryRequest, and a
 // TLS 1.3 client must handle it. The Compatible hello lists P-256 and P-384
