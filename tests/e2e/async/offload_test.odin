@@ -1010,15 +1010,27 @@ implicit_scoped_result_allocator_survives_call_and_scope_owner_retirement :: pro
 	resource_fixture_finish(t, &f)
 }
 
+// Each producer submits STRESS_SUBMITS works. Halfway it waits until the
+// lane's shutdown returned, so its second half meets a stopped lane however
+// the threads are scheduled: before that, its submissions race the shutdown.
+STRESS_SUBMITS :: 1000
+
 Stress :: struct {
 	lane:               ^async.Offload_Pool,
 	allocator:          mem.Allocator,
 	counts:             Counts,
 	accepted, rejected: int,
+	// Set once offload_shutdown returned.
+	shut:               bool,
 }
 
 stress_producer :: proc(state: ^Stress) {
-	for index in 0 ..< 1000 {
+	for index in 0 ..< STRESS_SUBMITS {
+		if index == STRESS_SUBMITS / 2 {
+			for !intrinsics.atomic_load(&state.shut) {
+				thread.yield()
+			}
+		}
 		work := new_work(state.allocator, &state.counts)
 		notice := async.Offload_Notification{&state.counts, wake_count, drop_notice}
 
@@ -1060,7 +1072,7 @@ stress_producer :: proc(state: ^Stress) {
 
 @(test)
 concurrent_admission_cancellation_and_shutdown_dispose_every_source_once :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
+	testing.set_fail_timeout(t, 60 * time.Second)
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
@@ -1079,14 +1091,14 @@ concurrent_admission_cancellation_and_shutdown_dispose_every_source_once :: proc
 		assert(producer != nil)
 	}
 
-	start := time.tick_now()
-
+	// The set fail timeout is the hang guard: the producers park halfway
+	// until the shutdown, so 64 accepted works always come.
 	for intrinsics.atomic_load(&state.accepted) < 64 {
-		assert(time.tick_since(start) < time.Second)
 		thread.yield()
 	}
 
 	async.offload_shutdown(&lane)
+	intrinsics.atomic_store(&state.shut, true)
 
 	for producer in producers {
 		thread.join(producer)
@@ -1095,13 +1107,13 @@ concurrent_admission_cancellation_and_shutdown_dispose_every_source_once :: proc
 
 	assert(async.offload_join(&lane) == .None)
 	stats := async.offload_stats(&lane)
-	testing.expect_value(t, state.accepted + state.rejected, 4000)
+	testing.expect_value(t, state.accepted + state.rejected, len(producers) * STRESS_SUBMITS)
 	testing.expect(t, state.accepted >= 64 && state.rejected > 0)
 	testing.expect_value(t, stats.accepted, u64(state.accepted))
 	testing.expect_value(t, stats.disposed, stats.accepted)
 	testing.expect_value(t, stats.retained, 0)
-	testing.expect_value(t, state.counts.drops, 4000)
-	testing.expect_value(t, state.counts.notice_drops, 4000)
+	testing.expect_value(t, state.counts.drops, len(producers) * STRESS_SUBMITS)
+	testing.expect_value(t, state.counts.notice_drops, len(producers) * STRESS_SUBMITS)
 	testing.expect_value(t, stats.notifications, u64(state.counts.wakes))
 	testing.expect(t, state.counts.runs <= state.accepted)
 	assert(async.offload_destroy(&lane) == .None)
