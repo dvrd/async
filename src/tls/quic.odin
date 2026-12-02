@@ -31,7 +31,15 @@ quic_handshake_secrets :: proc(
 	return r0, quic_secret_error(failure)
 }
 
-// quic_application_secrets authenticates the server's flight and derives the 1-RTT packet keys.
+// quic_application_secrets authenticates the server's flight and derives the
+// 1-RTT packet keys, for a full handshake without a HelloRetryRequest: the
+// flight must be EncryptedExtensions, Certificate, CertificateVerify and
+// Finished, and the transcript starts at client_hello. A handshake that went
+// through a retry (quic_hello_retry), that resumed a session or whose server
+// sent a CertificateRequest takes quic_application_secrets_mutual, which
+// accepts retry_transcript, session and certificates; this variant has no
+// way to pass them and fails such a flight (decrypt_error for a retried
+// one, whose transcript it cannot know).
 @(require_results)
 quic_application_secrets :: proc(
 	handshake_secret: [32]u8,
