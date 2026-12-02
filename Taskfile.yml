@@ -25,6 +25,7 @@ tasks:
           ARGS: '-- {{.CLI_ARGS}}'
       - task: test:metrics
       - task: test:release
+      - task: test:harness
       - task: examples
 
   examples:
@@ -85,6 +86,12 @@ tasks:
     deps: [build:directory]
     cmds:
       - '{{.COMPILER}} test tools/release/tests -vet -warnings-as-errors -out:{{.BUILD}}/release-tests'
+
+  test:harness:
+    desc: Run the tests of the harness itself (tools/harness/tests)
+    deps: [build:directory]
+    cmds:
+      - '{{.COMPILER}} test tools/harness/tests -vet -warnings-as-errors -out:{{.BUILD}}/harness-tests'
 
   test:vendor-project:
     desc: Build and exercise a project that vendors the runtime as a plain copy
