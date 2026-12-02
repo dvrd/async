@@ -436,6 +436,9 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "204", response = "HTTP/1.1 204 No Content\r\n\r\n", status = 204, length = 0, reusable = true},
 		{name = "304", response = "HTTP/1.1 304 Not Modified\r\nContent-Length: 7\r\n\r\n", status = 304, length = 0, reusable = true},
 		{name = "1xx skipped", response = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
+		// A Connection member that is not a token: the response stands and
+		// the connection closes after it (RFC 9110 section 5.6.1).
+		{name = "bad connection member", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive, @invalid\r\n\r\nok", status = 200, length = 2, body = "ok"},
 		{name = "close asked", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", status = 200, length = 2, body = "ok"},
 		{name = "http/1.0", response = "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok"},
 		// RFC 9110 section 2.5: a later HTTP/1.x is read as HTTP/1.1.

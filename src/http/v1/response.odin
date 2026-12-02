@@ -67,7 +67,9 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 		}
 
 		// RFC9110 5.6.1 recipients ignore empty #rule members. The aggregate head cap
-		// bounds this scan; every nonempty member must still be a complete token.
+		// bounds this scan. A nonempty member that is not a token is a
+		// persistence signal that cannot be read: the response stands and the
+		// connection closes after it, as Go and Gun do.
 		start := 0
 
 		for end in 0 ..= len(header.value) {
@@ -83,7 +85,8 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 			}
 
 			if !http.header_name_valid(token) {
-				return false, .Invalid_Header
+				close = true
+				continue
 			}
 
 			if http.ascii_equal_fold(token, "close") {

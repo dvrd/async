@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### A Connection list the HTTP/1.1 client cannot read closes the connection instead of failing
+
+A response whose Connection field had a member that is not a token (`Connection: keep-alive, @invalid`) failed the exchange with `.Invalid_Header`. The client now delivers the response and does not reuse the connection after it (`v1.response_reuse_allowed` returns false without an error), as Go and Gun do. The server ignores empty members (`Connection: upgrade,`, `Connection:`), which it took as a reason to close, and still closes after a request with a member that is not a token (RFC 9110 section 5.6.1). **Hosts check:** nothing to change.
+
 ### A bad HTTP/1.1 request line is answered at its CRLF
 
 The HTTP/1 server parsed nothing until the blank line that ends the head, so a peer that sent `GARBAGE\r\n` and stayed silent held the connection until `head_timeout` and got 408. The request line is now checked as soon as its CRLF arrives (`v1.request_line_decode`, also used by `request_head_decode`): a malformed line or target gets 400, an unsupported version 505 and CONNECT 501, then the connection closes, as Go and Cowboy do (RFC 9112 section 2.2). **Hosts check:** a host that counted 408s from scanners sees 400s instead; nothing to change.

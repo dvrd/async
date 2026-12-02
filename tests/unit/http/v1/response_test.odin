@@ -104,6 +104,9 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 	_, error := request_encode_content(wire[:], {method = .GET, url = "http://example.test"}, .Keep_Alive, .Identity)
 	testing.expect_value(t, error, nil)
 
+	// A member that is not a token is a persistence signal the client cannot
+	// read: the response stands and the connection closes after it (RFC 9110
+	// section 5.6.1). A value that is no field value at all stays an error.
 	for value in ([]string {
 			"bad token",
 			"\"close\"",
@@ -111,7 +114,8 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 			"close;foo",
 			"keep-alive=1",
 			"close, bad token",
-			"keep-alive, clo\x00se",
+			"keep-alive, @invalid",
+			"jndi{ldap127",
 		}) {
 		head := Response_Head {
 			status       = 200,
@@ -120,6 +124,17 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 			header_count = 1,
 		}
 		head.headers[0] = {"Connection", value}
+		allowed, e := response_reuse_allowed(&head, "GET")
+		testing.expectf(t, !allowed && e == nil, "%q: %v %v", value, allowed, e)
+	}
+	{
+		head := Response_Head {
+			status       = 200,
+			version      = "HTTP/1.1",
+			framing      = .Length,
+			header_count = 1,
+		}
+		head.headers[0] = {"Connection", "keep-alive, clo\x00se"}
 		allowed, e := response_reuse_allowed(&head, "GET")
 		testing.expect(t, !allowed && e != nil)
 	}

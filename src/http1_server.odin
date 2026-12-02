@@ -1839,8 +1839,9 @@ h1_request_upgrade :: proc(version: string, headers: []http.Header) -> string {
 	return value if listed else ""
 }
 
-// A Connection field naming close, or one that is not a clean token list,
-// closes after the exchange. HTTP/1.0 closes too unless a Connection field
+// A Connection field naming close, or one with a member that is not a token,
+// closes after the exchange; empty members are ignored (RFC 9110 section
+// 5.6.1). HTTP/1.0 closes too unless a Connection field
 // names keep-alive, its persistence extension (RFC 9112 section 9.3 and
 // Appendix C.2.2); h1_respond still closes one whose response has no length.
 @(private)
@@ -1851,13 +1852,12 @@ h1_request_wants_close :: proc(request: ^H1_Request) -> bool {
 		if !http.ascii_equal_fold(header.name, "Connection") {
 			continue
 		}
-		remaining := http.trim_ows(header.value)
-		if remaining == "" || strings.has_suffix(remaining, ",") {
-			return true
-		}
-
+		remaining := header.value
 		for token in strings.split_iterator(&remaining, ",") {
 			value := http.trim_ows(token)
+			if value == "" {
+				continue
+			}
 			if !http.header_name_valid(value) || http.ascii_equal_fold(value, "close") {
 				return true
 			}

@@ -93,14 +93,19 @@ h1_server_request_helpers :: proc(t: ^testing.T) {
 		{"HTTP/1.0", nil, true},
 		{"HTTP/1.1", {{"Connection", "keep-alive"}}, false},
 		{"HTTP/1.1", {{"connection", "Keep-Alive, Close"}}, true},
-		{"HTTP/1.1", {{"Connection", ""}}, true},
-		{"HTTP/1.1", {{"Connection", "upgrade,"}}, true},
+		// Empty members are ignored (RFC 9110 section 5.6.1); a member that is
+		// not a token closes.
+		{"HTTP/1.1", {{"Connection", ""}}, false},
+		{"HTTP/1.1", {{"Connection", "upgrade,"}}, false},
+		{"HTTP/1.1", {{"Connection", " , ,upgrade, ,"}}, false},
 		{"HTTP/1.1", {{"Connection", "a b"}}, true},
+		{"HTTP/1.1", {{"Connection", "jndi{ldap127"}}, true},
+		{"HTTP/1.1", {{"Connection", ",close,"}}, true},
 		// HTTP/1.0 persists only when it asks to (RFC 9112 Appendix C.2.2).
 		{"HTTP/1.0", {{"Connection", "keep-alive"}}, false},
 		{"HTTP/1.0", {{"connection", "Upgrade, Keep-Alive"}}, false},
 		{"HTTP/1.0", {{"Connection", "keep-alive, close"}}, true},
-		{"HTTP/1.0", {{"Connection", "keep-alive,"}}, true},
+		{"HTTP/1.0", {{"Connection", "keep-alive,"}}, false},
 		{"HTTP/1.0", {{"Connection", "upgrade"}}, true},
 		{"HTTP/1.0", {{"Keep-Alive", "timeout=5"}}, true},
 	}
