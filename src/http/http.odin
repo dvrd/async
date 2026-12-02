@@ -757,6 +757,46 @@ url_target_valid :: proc(target: string) -> bool {
 	return true
 }
 
+// request_target_valid reports whether path_and_query, the path and query of
+// a request target as HTTP/1.1's origin-form, HTTP/2's :path and HTTP/3's
+// :path carry it (the scheme and authority already split off), holds only
+// octets every party on a request chain reads the same way. One rule for the
+// three protocols, permissive ASCII:
+//
+// - Printable ASCII 0x21-0x7E passes, '#' excepted: origin-form has no
+//   fragment (RFC 9112 section 3.2, RFC 9113 section 8.3.1), and parties
+//   disagree about whether it ends the path.
+// - '\' passes only after the first '?'. In the path a browser reads it as
+//   '/' and never sends it raw; in the query it is data.
+// - SP, the control octets, DEL and any octet >= 0x80 never pass: they split
+//   requests or have no agreed charset.
+// - '%' is an octet like any other: "%GG" and a lone '%', which browsers send,
+//   pass. The target stays undecoded, so "%00", "%2F" and "%2E" reach the
+//   handler as written.
+//
+// Browsers and common clients send '[' ']' '|' '^' '`' '{' '}' '"' '<' '>'
+// raw, so they pass although RFC 3986 would percent-encode them (RFC 9112
+// section 3.2 asks for 400 with SHOULD, not MUST). The asterisk-form "*" is
+// the caller's to recognise first. A refused target is 400 on HTTP/1.1,
+// PROTOCOL_ERROR on HTTP/2 and H3_MESSAGE_ERROR on HTTP/3.
+request_target_valid :: proc(path_and_query: string) -> bool {
+	query := false
+
+	for i in 0 ..< len(path_and_query) {
+		c := path_and_query[i]
+
+		if c < 0x21 || c > 0x7E || c == '#' || (c == '\\' && !query) {
+			return false
+		}
+
+		if c == '?' {
+			query = true
+		}
+	}
+
+	return true
+}
+
 hex_digit :: proc(c: u8) -> int {
 	switch c {
 	case '0' ..= '9':

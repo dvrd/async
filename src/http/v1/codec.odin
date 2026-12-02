@@ -761,10 +761,9 @@ request_head_decode_framed :: proc(
 		target = rest[end:]
 	}
 
-	for character in target {
-		if character <= ' ' || character == 127 || character == '#' {
-			return
-		}
+	// One rule for the path and query on HTTP/1.1, HTTP/2 and HTTP/3.
+	if target != "*" && !http.request_target_valid(target) {
+		return
 	}
 
 	request.method = line[:first_space]

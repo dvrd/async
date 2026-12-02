@@ -390,3 +390,41 @@ response_head_validate_refuses_invalid_and_reserved_fields :: proc(t: ^testing.T
 	valid := []Header{{"x-trace", "caf\xc3\xa9"}, {"set-cookie", "a=1"}, {"set-cookie", "b=2"}, {"x", ""}}
 	testing.expect_value(t, response_head_validate({status = 200, headers = valid, content_length = 0}), nil)
 }
+
+// D2-5: one permissive-ASCII rule for the request path and query on HTTP/1.1,
+// HTTP/2 and HTTP/3.
+@(test)
+request_target_valid_is_permissive_ascii :: proc(t: ^testing.T) {
+	for target in ([]string {
+			"/",
+			"/a/b?c=d",
+			"/a[]|b?a[]=1&q=a|b",
+			"/{x}^`\"<>?{y}",
+			"/100%",
+			"/%GG/%Z?p=%",
+			"/%00/%2F/%2E%2e",
+			"/a?b=\\c",
+			"/a?b?c/d",
+			"?q",
+			"",
+		}) {
+		testing.expectf(t, request_target_valid(target), "%q is a valid target", target)
+	}
+
+	for target in ([]string {
+			"/a\\b",
+			"/a\\b?c",
+			"/a#b",
+			"/a?b#c",
+			"/a b",
+			"/a\tb",
+			"/a\x00b",
+			"/a\rb",
+			"/a\x7fb",
+			"/caf\xc3\xa9",
+			"/?q=\x80",
+			"/?q=\xff",
+		}) {
+		testing.expectf(t, !request_target_valid(target), "%q is not a valid target", target)
+	}
+}
