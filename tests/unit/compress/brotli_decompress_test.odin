@@ -81,6 +81,35 @@ brotli_decode_rejects_damaged_streams :: proc(t: ^testing.T) {
 	testing.expect_value(t, trailing_error, Error(E_Brotli.Trailing_Data))
 }
 
+// A stream cut at any byte is short, never malformed: the one-shot decoder
+// agrees with brotli_decoder_step (.Truncated) on the cause, so a caller can
+// tell "more bytes needed" from "corrupt".
+@(test)
+brotli_decompress_reports_every_truncation_as_short :: proc(t: ^testing.T) {
+	vectors := brotli_vectors()
+	defer delete(vectors)
+
+	append(&vectors, Brotli_Vector{"reference", BROTLI_REFERENCE_STREAM[:], nil, 0})
+	append(&vectors, Brotli_Vector{"dictionary", BROTLI_DICTIONARY_STREAM[:], nil, 0})
+	append(&vectors, Brotli_Vector{"trees256", BROTLI_TREES256, nil, 0})
+
+	output: [dynamic]u8
+	defer delete(output)
+
+	for vector in vectors {
+		stride := max(1, len(vector.wire) / 400)
+
+		for cut := 0; cut < len(vector.wire); cut += stride {
+			err := brotli_decompress(&output, vector.wire[:cut])
+
+			testing.expectf(t, err == Error(E_General.Stream_Too_Short), "%s cut %d of %d: %v", vector.name, cut, len(vector.wire), err)
+		}
+
+		err := brotli_decompress(&output, vector.wire[:len(vector.wire) - 1])
+		testing.expectf(t, err == Error(E_General.Stream_Too_Short), "%s without last byte: %v", vector.name, err)
+	}
+}
+
 @(test)
 brotli_decompress_honours_its_limits :: proc(t: ^testing.T) {
 	data := deflate_sample(1, 150000)

@@ -711,7 +711,20 @@ brotli_check_bit_flips :: proc(t: ^testing.T, wire: []u8, window: []u8, name: st
 
 		one_shot := brotli_decompress(&buffer, flipped)
 
-		testing.expectf(t, (whole.err == .None) == (one_shot == nil), "%s bit %d: incremental %v, one-shot %v", name, bit, whole.err, one_shot)
+		// Same verdict, and the same class of cause: a stream that ends early
+		// is short for both, a stream that breaks the format is malformed for
+		// both.
+		#partial switch whole.err {
+		case .None:
+			testing.expectf(t, one_shot == nil, "%s bit %d: incremental %v, one-shot %v", name, bit, whole.err, one_shot)
+		case .Truncated:
+			testing.expectf(t, one_shot == Error(E_General.Stream_Too_Short), "%s bit %d: incremental %v, one-shot %v", name, bit, whole.err, one_shot)
+		case .Malformed:
+			_, malformed := one_shot.(Brotli_Error)
+			testing.expectf(t, malformed, "%s bit %d: incremental %v, one-shot %v", name, bit, whole.err, one_shot)
+		case:
+			testing.expectf(t, one_shot != nil, "%s bit %d: incremental %v, one-shot %v", name, bit, whole.err, one_shot)
+		}
 
 		if whole.err == .None && one_shot == nil {
 			testing.expectf(t, bytes.equal(whole.output[:], buffer[:]), "%s bit %d: output differs from one-shot", name, bit)
