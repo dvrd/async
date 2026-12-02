@@ -93,27 +93,38 @@ w4_listener_config_is_refused_or_serves :: proc(t: ^testing.T) {
 		probe.config.endpoint = {net.IP4_Loopback, c.config.endpoint.port}
 		probe.config.get_certificate = h3_test_get_certificate
 		probe.config.get_certificate_user = store
+		expected := live_config_valid(probe.config)
 		port, accepted := listener_listen(probe)
+		testing.expect_value(t, accepted, expected)
 		listener_close(probe)
 		free(probe)
 		tls.certificate_destroy(store)
 
-		if !accepted {
+		if !expected {
 			fmt.printfln("W4K %-32s refused", c.name)
 			continue
 		}
+		testing.expect(t, port != 0)
 
 		f := new(E2E)
 
-		if !e2e_start(t, f, c.config) {
+		started_ok := e2e_start(t, f, c.config)
+		if c.name == "defaults" {
+			testing.expect(t, started_ok)
+		}
+		if !started_ok {
 			free(f)
 			continue
 		}
 
 		pool := new(Pool)
 		started := time.now()
-		e2e_exchange(f, pool, {method = "GET", target = "/fix/300", qpack = c.config.qpack if qpack_config_valid(c.config.qpack) else Qpack_Config{}}, 2 * time.Second, result)
+		wait := E2E_EXCHANGE_WAIT if c.name == "defaults" else 2 * time.Second
+		e2e_exchange(f, pool, {method = "GET", target = "/fix/300", qpack = c.config.qpack if qpack_config_valid(c.config.qpack) else Qpack_Config{}}, wait, result)
 		first, first_status, first_reason := result.error, result.status, fmt.tprintf("%s", e2e_reason(result))
+		if c.name == "defaults" {
+			testing.expect(t, first == nil && first_status == 200)
+		}
 		e2e_exchange(f, pool, {method = "POST", target = "/echo", body = data, qpack = c.config.qpack if qpack_config_valid(c.config.qpack) else Qpack_Config{}}, 2 * time.Second, result)
 		sync.lock(&f.lock)
 		deaths := f.death_count
@@ -161,7 +172,14 @@ w4_live_listen_config :: proc(t: ^testing.T) {
 		s := new(Live)
 		s.config = c.config
 		s.config.endpoint.address = net.IP4_Loopback
+		expected := live_config_valid(s.config)
 		port, ok := live_listen(s)
+		testing.expect_value(t, ok, expected)
+		if expected {
+			testing.expect(t, port != 0)
+		} else {
+			testing.expect_value(t, port, 0)
+		}
 		fmt.printfln("W4L %-28s -> ok %v port %d dead %v reason %q", c.name, ok, port, s.dead, s.reason)
 		// A second listen on the same state, and steps and closes in any order.
 		port2, ok2 := live_listen(s)
