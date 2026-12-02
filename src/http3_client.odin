@@ -1596,8 +1596,15 @@ h3_client_error :: proc(e: http3.Client_Error) -> Error {
 		// H3_REQUEST_REJECTED resets it before processing the request.
 		return .Peer_Reset
 	case .Network:
-		// The lane's connection failed; the capsule gives no cause.
-		return net.Connection_Error.Invalid_Connection
+		// The lane's transport failed: a transport failure (docs/errors.md
+		// row 20), never the row-21 contract fault HTTP/1.1 and HTTP/2 reserve
+		// for a bridge or capsule fault. The capsule reports no core:net
+		// cause, so the value is the one a lane meets: its UDP socket was
+		// refused (ICMP unreachable, the server's CONNECTION_REFUSED) or
+		// closed by an error (the peer's error close, a failed recv or
+		// send). A socket that could not be opened, bound or configured is
+		// reported the same way until the capsule returns its cause (D9).
+		return net.UDP_Recv_Error.Connection_Refused
 	case .Peer_Closed:
 		// A clean close before the response (docs/errors.md row 12).
 		return .EOF

@@ -177,7 +177,10 @@ h3_client_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_client_error(.Certificate), protocol)
 	testing.expect_value(t, h3_client_error(.Protocol), protocol)
 	testing.expect_value(t, h3_client_error(.Source), net.Connection_Error.Invalid_Operation)
-	testing.expect_value(t, h3_client_error(.Network), net.Connection_Error.Invalid_Connection)
+	// A lane's transport failure is row 20 (a core:net cause), as HTTP/1.1
+	// and HTTP/2 report a failed socket, never row 21's Invalid_Connection,
+	// which docs/errors.md reserves for a contract fault inside async.
+	testing.expect_value(t, h3_client_error(.Network), net.UDP_Recv_Error.Connection_Refused)
 }
 
 // An exchange the server reset with H3_REQUEST_REJECTED fails .Peer_Reset, not

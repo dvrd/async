@@ -675,7 +675,7 @@ kinds as `HTTP2_Error` members of the same name.
 | client 475, 501 | `h3_exchange_write`, `_finish` | `.Invalid_Config` (over / short of `content_length`) | over → `.Invalid_Config`; short → `.Wrong_Phase` |
 | client 1025 | `h3_client_tunnel_reset` | `.Closed` with `client = .Cancelled` | `.Closed`, `client` zero |
 | client 1149 | `h3_target_init` | system roots load failure ignored | `.Invalid_Config` + `tls` (row 16), unless the caller gave roots |
-| client 1286-1298 | `h3_client_error` | `Source`/`Invalid_Request` → `.Invalid_Config`; `Body_Limit` → `.Capacity`; `Network`/`Certificate`/`Protocol`/`Request_Rejected` → `.Network_Error` without cause | `Source` → row 21; `Invalid_Request` → `.Invalid_Config` at begin, `.Unsupported` from a peer without CONNECT; `Certificate` → row 17 (`tls` = `Bad_Certificate`, as client.odin:829-835 does); `Protocol` → row 19; `Request_Rejected` → `.Peer_Reset` + `not_processed`; `Peer_Reset` (any other reset of the response stream, plan 057; before, the capsule reported it as `Protocol`) → `.Peer_Reset` + `peer_code`; `Network` → `.Network_Error` + `Invalid_Connection`; `Peer_Closed` (a clean close before the response, added after v0.10.0) → `.Peer_Closed` |
+| client 1286-1298 | `h3_client_error` | `Source`/`Invalid_Request` → `.Invalid_Config`; `Body_Limit` → `.Capacity`; `Network`/`Certificate`/`Protocol`/`Request_Rejected` → `.Network_Error` without cause | `Source` → row 21; `Invalid_Request` → `.Invalid_Config` at begin, `.Unsupported` from a peer without CONNECT; `Certificate` → row 17 (`tls` = `Bad_Certificate`, as client.odin:829-835 does); `Protocol` → row 19; `Request_Rejected` → `.Peer_Reset` + `not_processed`; `Peer_Reset` (any other reset of the response stream, plan 057; before, the capsule reported it as `Protocol`) → `.Peer_Reset` + `peer_code`; `Network` → row 20 as `net.UDP_Recv_Error.Connection_Refused` (the capsule carries no core:net cause; a lane's socket was refused or closed by an error, the failures a lane meets; a socket that could not be opened or bound is reported the same way until the capsule returns its cause, D9; before, the row-21 `Invalid_Connection`); `Peer_Closed` (a clean close before the response, added after v0.10.0) → `.Peer_Closed` |
 | client 1487, 1502 | `h3_exchange_decode` | `.Network_Error` without cause | split as 6.3:426 |
 | client 1685 | `h3_client_tunnel_stream` | stored error returned before the task check | task check first |
 | h3_listener_resume/cancel/destroy, h3_exchange_resume/destroy, h3_tunnel_resume, h3_client_tunnel_attach/wake_at, h3_tunnel_failure | — | no task check | section 4 |
@@ -914,7 +914,8 @@ Changed after v0.10.0:
   response bytes buffered fails the exchange with `client = .Peer_Closed`
   (`.Peer_Closed`, row 12: the peer's orderly end, as an HTTP/2 GOAWAY and
   close is); an error close still fails it with `client = .Network`
-  (`.Network_Error` + `Invalid_Connection`).
+  (`.Network_Error` + `net.UDP_Recv_Error.Connection_Refused`, row 20; it was
+  `Invalid_Connection` until the consistency review).
 - **Any-thread shutdowns:** `server_shutdown`, `h1_server_shutdown`,
   `h2_server_shutdown`, `h3_listener_shutdown` and `h3_listener_wake` enter a
   gate the handle's destroy closes before it frees anything (section 4). A

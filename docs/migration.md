@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### An HTTP/3 lane's transport failure is a transport failure, not a contract fault
+
+Every UDP or QUIC transport failure of an HTTP/3 lane (a refused socket after ICMP port unreachable, a failed `recv` or `send`, the peer's error close, a socket that could not be opened or bound) reached `h3_exchange_failure` and `client_exchange_failure` as `net.Connection_Error.Invalid_Connection`, the value docs/errors.md row 21 reserves for a contract fault inside async (a bridge fault, a capsule refusing what the facade built), while HTTP/1.1 and HTTP/2 report a failed socket with core:net's cause (row 20). The capsule reports no core:net cause, so the lane's failure is now `net.UDP_Recv_Error.Connection_Refused`, the row-20 value for a UDP socket that was refused or closed by an error, the failures a lane meets; `h3_failure_cause` still says `.Network`. docs/errors.md section 6.6 now agrees with rows 20-21. **Hosts check:** a caller that matched `Invalid_Connection` on an HTTP/3 exchange to detect a transport failure matches `net.UDP_Recv_Error.Connection_Refused` now; `Invalid_Connection` from the HTTP/3 client is a bug in async, as the doc says.
+
 ### A Range request offers `accept-encoding: identity` over HTTP/2 and HTTP/3 too
 
 A request with a `Range` field and no `Accept-Encoding` of its own went out with `Accept-Encoding: identity` over HTTP/1.1 and with no `accept-encoding` at all over HTTP/2 and HTTP/3, so a server that reads an absent field as "any coding" could compress the 200 it answers in place of the range over two protocols and not the third (RFC 9110 section 15.3.7: the range of a coded representation cannot be decoded alone). The HTTP/2 and HTTP/3 clients, and the unified client over them, now send `accept-encoding: identity` for a Range request, as HTTP/1.1 does. A caller's own `Accept-Encoding` is still sent as given. **Hosts check:** nothing.
