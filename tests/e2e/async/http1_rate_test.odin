@@ -532,19 +532,21 @@ server_h1_rate_opt_outs :: proc(t: ^testing.T) {
 	us_end(t, &app)
 }
 
-// The response side: a client that reads 256 KiB every half second from a
-// server whose rate is 4 MiB a second is cut once the response was measured
-// for its 1 s stall window, though no stall window passes without an octet;
-// the same response with the rule turned off (h1_response_min_rate), as
-// server-sent events need, reaches a client reading 512 KiB every half second
-// whole over more than three stall windows; and a server whose rate that
-// client keeps (100 KiB a second) sends it whole too. Only the time the Stream takes
-// nothing of what the handler queued is measured.
+// The response side: a client that reads 32 KiB every half second from a
+// server whose rate is 4 MiB a second is cut once the response fell its 10 s
+// stall window behind the rate, though no stall window passes without an
+// octet; the same response with the rule turned off (h1_response_min_rate),
+// as server-sent events need, reaches a client reading 512 KiB every half
+// second whole; and a server whose rate that client keeps (100 KiB a second)
+// sends it whole too. Only the time the Stream takes nothing of what the
+// handler queued is measured. The stall window is 10 s: with 1 s, a test
+// thread the loaded host did not run for a second was a client that stopped
+// reading, and the server rightly cut it.
 @(test)
 h1_server_rate_measures_the_response :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 180 * time.Second)
 	defer free_all(context.temp_allocator)
-	r, site, ok := h1r_site(t, {write_timeout = time.Second, min_transfer_rate = 4 << 20})
+	r, site, ok := h1r_site(t, {write_timeout = 10 * time.Second, min_transfer_rate = 4 << 20})
 	if ok {
 		// A 64th of the rate: a loaded host that runs the server slowly still
 		// fills the socket faster than this client empties it.
@@ -558,7 +560,7 @@ h1_server_rate_measures_the_response :: proc(t: ^testing.T) {
 	}
 	h1r_site_end(t, r, site)
 
-	r, site, ok = h1r_site(t, {write_timeout = time.Second, min_transfer_rate = 100 * 1024})
+	r, site, ok = h1r_site(t, {write_timeout = 10 * time.Second, min_transfer_rate = 100 * 1024})
 	if ok {
 		body, cut, after := h1r_slow_read(site.port, "/stream", 512 * 1024, 500 * time.Millisecond)
 		log.infof("a steady reader above the rate: %d octets, cut %v, after %v", body, cut, after)
