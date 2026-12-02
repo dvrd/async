@@ -145,7 +145,7 @@ WS_Events :: struct {
 	// step that holds one returns .Yield, so the next resume can take it.
 	on_message:  proc(s: ^WS_Session, message: ^WS_Message, user: rawptr),
 	// The queued output fell below max_output_bytes after ws_session_message_send
-	// returned .Capacity.
+	// returned .Pending for a full queue.
 	on_writable: proc(s: ^WS_Session, user: rawptr),
 	// Once, when the session ended; ws_session_resume then returns .Done. close
 	// is valid during the call. The callback may destroy the session
@@ -1878,7 +1878,8 @@ ws_tunnel_wake :: proc(s: ^WS_Session, deadline: Deadline) {
 
 // A client tunnel's response head (HTTP/2 or HTTP/3): a 2xx whose fields pass
 // upgrade_response_headers_validate opens the session; anything else ends it
-// as Refused, and the response body stays readable through the exchange.
+// as Refused with the status, and the teardown resets the tunnel (CANCEL), so
+// the response body is not read.
 @(private)
 ws_open_step :: proc(s: ^WS_Session) -> bool {
 	if deadline_expired(s._runtime, s._idle) {
@@ -2772,8 +2773,9 @@ ws_close_error :: proc(s: ^WS_Session, error: Error) {
 // then s is initialised and bound as a client session. .Pending: the server's
 // SETTINGS have not arrived; call again in a later resume (s stays
 // initialised). The response head is checked in ws_session_resume: a refusal
-// ends the session with WS_Close.reason .Policy_Refused and its status. Destroy x
-// after ws_session_destroy.
+// ends the session with WS_Close.reason .Refused and its status
+// (ws_session_end_error: .Policy_Refused); the tunnel is reset, its body
+// unread. Destroy x after ws_session_destroy.
 ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options, s: ^WS_Session, config: WS_Session_Config) -> Error {
 	if c == nil || x == nil || s == nil {
 		return General_Error.Invalid_Config
@@ -2841,9 +2843,10 @@ ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options
 // the running task, dialing as dial says (its deadline bounds the open). s is
 // initialised and bound as a client session attached to t. From then on the
 // task returns ws_session_resume from every resume: the response head is
-// checked there, and a refusal ends the session as .Policy_Refused with its status.
-// The tunnel frees itself once closed; destroy s after ws_session_resume
-// returned .Done.
+// checked there, and a refusal ends the session as .Refused with its status
+// (ws_session_end_error: .Policy_Refused), the tunnel reset and its body
+// unread. The tunnel frees itself once closed; destroy s after
+// ws_session_resume returned .Done.
 ws_connect_h3 :: proc(
 	p: ^H3_Pool,
 	t: ^H3_Client_Tunnel,
