@@ -213,11 +213,11 @@ h2b_flood_send :: proc(p: ^H2I_Raw, frame: string, app: ^H2E_App, last: ^time.Ti
 // way the connection ends and its memory stays bounded.
 @(test)
 h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
-	// Three rows, each a flood of up to 30 s and a wait of up to 60 s: hang
+	// Three rows, each a flood of up to 60 s and a wait of up to 60 s: hang
 	// guards, not measures of how soon the connection ends, which on an idle
 	// host is within a second or two of the stall and on a loaded one is
 	// when the task gets through its backlog.
-	testing.set_fail_timeout(t, 300 * time.Second)
+	testing.set_fail_timeout(t, 420 * time.Second)
 	defer free_all(context.temp_allocator)
 	rows := [?]struct {
 		requests, budget: bool,
@@ -262,12 +262,15 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 		// the end of the server's reading: a server task that is not
 		// scheduled for a second takes no input either, and a flood cut
 		// short there leaves output the socket holds whole, which ends
-		// nothing. The flood stalled when an octet last went out.
+		// nothing. Nor is a count of frames: the PING acknowledgements of
+		// 200000 frames can fit in the sockets' buffers, the server then
+		// never blocks, and the connection ends idle, which says nothing of
+		// a flood. The flood stalled when an octet last went out.
 		sent := 0
 		peak := 0
 		stalled := time.tick_now()
 		retired := false
-		for !retired && sent < 200000 && time.tick_since(began) < 30 * time.Second {
+		for !retired && time.tick_since(began) < 60 * time.Second {
 			frame := h2i_get(u32(2 * sent + 1), "/hello") if requests else H2I_PING
 			if !h2b_flood_send(p, frame, &app, &stalled, &retired) {
 				break
