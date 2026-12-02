@@ -958,12 +958,9 @@ ws_check_deadlines :: proc(s: ^WS_Session) -> bool {
 		ws_fail(s, .Timeout, .Deadline_Exceeded)
 		return true
 	}
-	if s._phase == .Closing && deadline_expired(r, s._close_deadline) {
-		// The peer's Close did not come.
-		if s._close.error == nil {
-			s._close.error = .Deadline_Exceeded
-		}
-		ws_teardown_begin(s, true)
+	if s._phase == .Closing && s._close_sent && deadline_expired(r, s._close_deadline) {
+		// The peer's Close did not come after ours.
+		ws_fail(s, .Timeout, .Deadline_Exceeded)
 		return true
 	}
 	if s._phase != .Open {
@@ -1324,7 +1321,8 @@ ws_queue_close :: proc(s: ^WS_Session, payload: []u8, drop: bool) {
 	if len(payload) >= 2 {
 		s._sent_code = u16(payload[0]) << 8 | u16(payload[1])
 	}
-	s._close_deadline = deadline_after(s._runtime, s._config.close_timeout)
+	// The close timeout starts when the Close frame is written (ws_write_pump):
+	// queued messages go first, and the write timeout guards their progress.
 	s._phase = .Closing
 }
 
@@ -1386,6 +1384,7 @@ ws_write_pump :: proc(s: ^WS_Session) -> bool {
 		#partial switch s._wire_what {
 		case .Close:
 			s._close_sent = true
+			s._close_deadline = deadline_after(s._runtime, s._config.close_timeout)
 		case .Final:
 			ws_output_done(s)
 		}

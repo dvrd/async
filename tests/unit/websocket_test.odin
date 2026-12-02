@@ -821,6 +821,53 @@ ws_session_idle_timeout_via_wake :: proc(t: ^testing.T) {
 	testing.expect(t, !m.close.clean)
 }
 
+// The close timeout measures the peer's Close after ours, so it runs from the
+// moment the Close frame was written, not from ws_session_close, which writes
+// the queued messages first: a queue the tunnel drained slowly was aborted
+// before the Close ever went out. When the peer never answers, on_close
+// reports .Timeout as the reason, as the write timeout does, with
+// .Deadline_Exceeded as the error.
+@(test)
+ws_close_timeout_runs_from_the_close_frame :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {ping_interval = -1, close_timeout = 30 * time.Millisecond})
+	defer ws_session_destroy(&s)
+
+	// A message queued and a close asked for while the tunnel takes nothing.
+	m.blocked = true
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("queued")), nil)
+	testing.expect_value(t, ws_session_close(&s, 1000, "bye"), nil)
+	testing.expect_value(t, s._phase, WS_Phase.Closing)
+	time.sleep(40 * time.Millisecond)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect(t, !m.aborted, "the queue is still draining: no close timeout runs yet")
+	testing.expect_value(t, s._phase, WS_Phase.Closing)
+
+	// The tunnel takes everything: the message, then the Close, which starts
+	// the timeout.
+	m.blocked = false
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	header, payload, ok := ws_memory_next(&m)
+	testing.expect(t, ok && header.opcode == .Text && string(payload) == "queued", "the queued message went first")
+	ws_expect_close_code(t, &m, 1000)
+	testing.expect(t, s._close_sent)
+	testing.expect(t, !deadline_expired(&r, s._close_deadline), "the close timeout runs from the Close frame")
+	testing.expect_value(t, m.armed, s._close_deadline)
+	time.sleep(40 * time.Millisecond)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
+	testing.expect(t, m.aborted)
+	testing.expect_value(t, m.close.reason, WS_Close_Reason.Timeout)
+	testing.expect_value(t, m.close.error, .Deadline_Exceeded)
+	testing.expect_value(t, m.close.code, 1000)
+	testing.expect_value(t, m.close.peer_code, 1006)
+	testing.expect(t, !m.close.clean)
+}
+
 // Every received byte starts the idle timeout again, a byte that does not
 // yet complete a frame included: input at two thirds of the timeout keeps the
 // session open past the first deadline, and silence after it closes with 1001.
