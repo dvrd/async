@@ -157,12 +157,17 @@ response_header_forbidden_h2_h3 :: proc(name: string) -> bool {
 // True for a field name that may not appear in a trailer section, sent or
 // received, on HTTP/1.1, HTTP/2 and HTTP/3 alike: the fields that frame the
 // message (content-length, transfer-encoding, trailer, te, connection,
-// content-encoding, content-type, content-range), route it (host, location,
-// max-forwards, cache-control), authenticate it (authorization,
-// proxy-authorization, www-authenticate, proxy-authenticate) or carry
-// cookies (cookie, set-cookie). RFC 9110 section 6.5.1: a sender MUST NOT
-// generate a trailer field whose definition does not permit it there, and
-// RFC 9110 section 6.5.2 lists these kinds of field. Compared in any case.
+// keep-alive, proxy-connection, upgrade, content-encoding, content-type,
+// content-range), route it (host, location, max-forwards, cache-control,
+// pragma), modify the request (expect, range, if-match, if-none-match,
+// if-modified-since, if-unmodified-since, if-range), authenticate it
+// (authorization, proxy-authorization, www-authenticate,
+// proxy-authenticate) or carry cookies (cookie, set-cookie). RFC 9110
+// section 6.5.1: a sender MUST NOT generate a trailer field whose definition
+// does not permit it there, and names the kinds of field whose evaluation is
+// necessary before the content is received (framing, routing,
+// authentication, request modifiers, response controls, content format).
+// Compared in any case.
 trailer_field_forbidden :: proc(name: string) -> bool {
 	for forbidden in ([?]string {
 			"content-length",
@@ -170,6 +175,9 @@ trailer_field_forbidden :: proc(name: string) -> bool {
 			"trailer",
 			"te",
 			"connection",
+			"keep-alive",
+			"proxy-connection",
+			"upgrade",
 			"content-encoding",
 			"content-type",
 			"content-range",
@@ -177,6 +185,14 @@ trailer_field_forbidden :: proc(name: string) -> bool {
 			"location",
 			"max-forwards",
 			"cache-control",
+			"pragma",
+			"expect",
+			"range",
+			"if-match",
+			"if-none-match",
+			"if-modified-since",
+			"if-unmodified-since",
+			"if-range",
 			"authorization",
 			"proxy-authorization",
 			"www-authenticate",

@@ -44,6 +44,14 @@ The client, which never sends MAX_PUSH_ID, closed the connection with H3_ID_ERRO
 ### A CONNECT response head that cannot fit the tunnel's buffer fails the tunnel
 
 The HTTP/3 client decoded a CONNECT (and extended CONNECT, so `ws_connect_h3`) response head with an 8192-octet cap into an 8192-octet stream buffer, so a head of 8190 to 8192 octets passed the cap, never fit behind its 3-octet frame header, and once the buffer filled the whole lane and every tunnel on it failed with `.Body_Limit` (`"frame limit"`), no CONNECTION_CLOSE sent, while a larger head failed only that tunnel. The frame header is now read first and a frame whose payload does not fit the buffer fails the tunnel, as one over the cap does. **Hosts check:** nothing, unless a log matched `.Body_Limit` for a tunnel whose server sends heads of that size.
+### `v1.response_head_encode` trims field values
+
+`response_head_encode` wrote a header value as given, so `{"X-Trace", " abc "}` went out as `X-Trace:  abc ` where every other encoder of a field section (`response_head_encode_profile`, `request_encode_framed`, `chunk_last_encode`, HTTP/2 and HTTP/3) sends `http.header_value_trim` of the value, as `http.header_value_trim`'s doc promises. It now trims too, in its size count and its output. **Hosts check:** nothing (no code in this repository calls it with a padded value).
+
+### More fields may not be trailers
+
+`http.trailer_field_forbidden`, the one rule for sent and received trailers on every protocol, also refuses `expect`, `range`, `if-match`, `if-none-match`, `if-modified-since`, `if-unmodified-since`, `if-range` (request modifiers), `keep-alive`, `proxy-connection`, `upgrade` (connection fields) and `pragma`: fields whose evaluation precedes the content (RFC 9110 section 6.5.1). A peer's trailer section carrying one is refused as a `content-length` trailer was (400 or `Invalid_Trailer` on HTTP/1.1, a stream error on HTTP/2 and HTTP/3), and a handler cannot send one (`Reserved_Header`). **Hosts check:** a handler or client that sent one of these as a trailer.
+
 ### An obs-fold in chunked trailers is read as part of the previous value
 
 A trailer line that began with SP or HTAB failed the chunked body with `Invalid_Trailer` (the response lost on the client, a 400 from the server), while the response head decoder on the same connection unfolded it. RFC 9112 section 5.2 makes a user agent replace each obs-fold with SP before reading the value. `v1.chunk_decoder_feed` now reads such a line after a field line as more of that field's value, checked as value octets; a fold on the first line of the section is still `Invalid_Trailer`. Trailers stay validated and discarded. **Hosts check:** nothing, unless a test expected the failure.
