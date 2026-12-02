@@ -30,11 +30,13 @@ General_Error :: enum {
 	Current_Worker_Active,
 	Thread_Creation_Failed,
 	Pending,
-	// The peer finished what it was sending in an orderly way: a response
-	// body, an HTTP/2 or HTTP/3 stream, a websocket's messages after its
-	// Close, a connection drained after GOAWAY (io.EOF in Go). There is
-	// nothing more to read. A socket or a Stream whose peer ended the
-	// connection is core:net's net.Connection_Error.Peer_Closed instead.
+	// The peer finished what it was sending in an orderly way: a socket
+	// read at the peer's close (core:net's recv_tcp returned 0 bytes and no
+	// error), a Stream at its end, a response body, an HTTP/2 or HTTP/3
+	// stream, a websocket's messages after its Close, a connection drained
+	// after GOAWAY (io.EOF in Go). There is nothing more to read. Only the
+	// root's connection bridge turns it into core:net's
+	// net.Connection_Error.Peer_Closed, for the TLS engines (docs/errors.md).
 	EOF,
 	// The handle, or the one it belongs to, was closed, shut down or
 	// destroyed on this side (Go's net.ErrClosed): a call on it, or one it
@@ -101,8 +103,10 @@ Error :: union #shared_nil {
 	net.Set_Blocking_Error,
 	// A failed shutdown(2) (the connection bridge's close of the write side).
 	net.Shutdown_Error,
-	// The connection's own events: a socket read at the peer's orderly end
-	// (Peer_Closed), a call that transferred nothing (No_Progress).
+	// The connection's own events: a call that transferred nothing
+	// (No_Progress), and what core:net reported with this enum, as it is. A
+	// socket read at the peer's orderly end is General_Error.EOF, never
+	// Peer_Closed.
 	net.Connection_Error,
 	runtime.Allocator_Error,
 	Platform_Error,
