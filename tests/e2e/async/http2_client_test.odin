@@ -209,6 +209,8 @@ H2C_Fetch :: struct {
 	headers:        [dynamic]http.Header,
 	response_trail: [dynamic]http.Header,
 	begin_error:    async.Error,
+	// What h2_exchange_finish refused with, other than .Pending.
+	finish_error:   async.Error,
 	// What ended the read other than .Peer_Closed.
 	error:          async.Error,
 	failure:        async.Error,
@@ -308,8 +310,11 @@ h2c_fetch_step :: proc(h: ^H2C, f: ^H2C_Fetch) -> bool {
 			}
 			continue
 		}
-		if async.h2_exchange_finish(&f.x, f.trailers) == nil {
+		finished := async.h2_exchange_finish(&f.x, f.trailers)
+		if finished == nil {
 			f.finished = true
+		} else if finished != .Pending {
+			f.finish_error = finished
 		}
 		break
 	}
@@ -2272,6 +2277,8 @@ H2C_Script_Run :: struct {
 	again:         bool,
 	// The first fetch is a HEAD (with no upload).
 	head:          bool,
+	// The first fetch's upload goes with content_length -1.
+	unknown_length: bool,
 }
 
 h2c_script_step :: proc(h: ^H2C) -> bool {
@@ -2300,7 +2307,7 @@ h2c_script_run :: proc(
 	url := fmt.tprintf("http://127.0.0.1:%d/script", port)
 	h2c_fetch_init(&run.first, .POST if len(upload) > 0 else .HEAD if run.head else .GET, url)
 	run.first.upload = upload
-	run.first.content_length = i64(len(upload)) if len(upload) > 0 else -1
+	run.first.content_length = i64(len(upload)) if len(upload) > 0 && !run.unknown_length else -1
 	h2c_fetch_init(&run.second, .GET, url)
 	run.again = again
 	client := new(H2C, runtime.heap_allocator())
@@ -2393,6 +2400,25 @@ h2_client_ends_a_known_length_body_on_its_last_data :: proc(t: ^testing.T) {
 	testing.expectf(t, g.done && !g.finished, "trailers after a known length: %v %v", g.end, g.failure)
 	testing.expect_value(t, trailed.data_ends, 1)
 	h2c_fetch_free(g)
+}
+
+// RFC 9110 section 6.5.1: a cookie may not be a request trailer
+// (http.trailer_field_forbidden, the list HTTP/1.1 and HTTP/3 share).
+// h2_exchange_finish refuses the list with .Reserved_Header and sends none of
+// it; the response still arrives.
+@(test)
+h2_client_refuses_a_forbidden_request_trailer :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	upload := make([]u8, 100, context.temp_allocator)
+	peer := H2C_Script{mode = .Answer}
+	run := H2C_Script_Run{unknown_length = true}
+	run.first.trailers = []http.Header{{"x-checksum", "abc"}, {"Cookie", "a=1"}}
+	h2c_script_run(t, &peer, &run, upload, false)
+	f := &run.first
+	testing.expectf(t, f.done && !f.finished && f.status == 200, "the exchange: %v %v %d", f.end, f.failure, f.status)
+	testing.expect_value(t, f.finish_error, async.Error(async.HTTP_Error.Reserved_Header))
+	h2c_fetch_free(f)
 }
 
 // RFC 9113 section 8.1: a server that sent a whole response may reset the

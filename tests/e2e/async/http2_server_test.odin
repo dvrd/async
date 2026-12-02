@@ -68,12 +68,13 @@ H2E_Route :: enum {
 	// Records the request's authority and path as the handler saw them, and
 	// answers 204.
 	Authority,
-	// "hello" with response trailers: valid ones, an empty list, or one
-	// whose value carries a CR. H2E_App.trailers_error is what
-	// h2_respond_trailers returned.
+	// "hello" with response trailers: valid ones, an empty list, one
+	// whose value carries a CR, or a set-cookie, which may not be a trailer.
+	// H2E_App.trailers_error is what h2_respond_trailers returned.
 	Trailers_Ok,
 	Trailers_Empty,
 	Trailers_Bad,
+	Trailers_Cookie,
 	// Reads the request body to its end, records the request's trailers
 	// (H2E_App.trailers_in) and answers 204.
 	Trailers_In,
@@ -282,6 +283,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Trailers_Empty
 	case "/trailers-bad":
 		return .Trailers_Bad
+	case "/trailers-cookie":
+		return .Trailers_Cookie
 	case "/trailers-in":
 		return .Trailers_In
 	case "/short":
@@ -698,7 +701,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			}
 		}
 		_ = h2e_submit(q, 0, nil)
-	case .Trailers_Ok, .Trailers_Empty, .Trailers_Bad:
+	case .Trailers_Ok, .Trailers_Empty, .Trailers_Bad, .Trailers_Cookie:
 		if !q.responded {
 			if !h2e_respond(server, request, q, 200, 5) {
 				return .Done
@@ -709,6 +712,8 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 				trailers = []http.Header{{"x-checksum", "abc"}}
 			case .Trailers_Bad:
 				trailers = []http.Header{{"x-checksum", "a\rb"}}
+			case .Trailers_Cookie:
+				trailers = []http.Header{{"x-checksum", "abc"}, {"Set-Cookie", "a=1"}}
 			}
 			app.trailers_error = async.h2_respond_trailers(server, request.id, trailers)
 		}
@@ -1141,7 +1146,7 @@ H2E_Client :: struct {
 	goaways:     int,
 	goaway_last: u32,
 	goaway_code: http2.Error_Code,
-	streams: [4]H2E_Client_Stream,
+	streams: [8]H2E_Client_Stream,
 	count:   int,
 }
 
@@ -2102,6 +2107,17 @@ h2_server_response_trailers :: proc(t: ^testing.T) {
 		testing.expect_value(t, bad.trailers, 0)
 		testing.expect(t, bad.reset && bad.reset_code == .Internal_Error, "an invalid trailer section was not reset")
 	}
+	// RFC 9110 section 6.5.1: set-cookie may not be a trailer. The handler
+	// hears .Reserved_Header, nothing of the list is kept, and the response
+	// ends with its body.
+	cookie := h2e_client_open(&cl, "GET", "/trailers-cookie", true)
+	if testing.expect(t, cookie != nil, "/trailers-cookie opened") {
+		testing.expect(t, h2e_client_until(&cl, cookie, h2e_ended), "/trailers-cookie ended")
+		testing.expect(t, cookie.status == 200 && !cookie.reset && string(cookie.data[:]) == "hello", "/trailers-cookie answered")
+		testing.expect_value(t, cookie.trailers, 0)
+		testing.expect(t, cookie.data_end, "the body ended the stream")
+	}
+	testing.expect_value(t, app.trailers_error, async.Error(async.HTTP_Error.Reserved_Header))
 	after := h2e_client_open(&cl, "GET", "/hello", true)
 	if testing.expect(t, after != nil, "/hello opened") {
 		testing.expect(t, h2e_client_until(&cl, after, h2e_ended), "/hello answered")

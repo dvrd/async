@@ -136,26 +136,10 @@ chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 
 	return size, {}
 }
+// The shared trailer rule of HTTP/1.1, HTTP/2 and HTTP/3:
+// http.trailer_field_forbidden.
 forbidden_trailer :: proc(name: string) -> bool {
-	for forbidden in ([?]string {
-			"Content-Length",
-			"Transfer-Encoding",
-			"Host",
-			"Connection",
-			"Trailer",
-			"Content-Encoding",
-			"Content-Type",
-			"Location",
-			"Authorization",
-			"Cookie",
-			"Set-Cookie",
-		}) {
-		if http.ascii_equal_fold(forbidden, name) {
-			return true
-		}
-	}
-
-	return false
+	return http.trailer_field_forbidden(name)
 }
 
 CHUNK_LINE_LIMIT :: 1024 // Includes CRLF; also bounds extension parsing.

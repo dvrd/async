@@ -850,11 +850,19 @@ h2_respond :: proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error 
 // Sets the response trailers, sent as a final HEADERS with END_STREAM and
 // filtered like the head. Call it before the exchange reaches Finishing; a
 // later call replaces earlier trailers until the server sends them. The
-// fields are copied.
+// fields are copied. A field that may not be a trailer
+// (http.trailer_field_forbidden: framing, routing, authentication, cookies,
+// set-cookie among them; RFC 9110 section 6.5.1) is .Reserved_Header, and
+// nothing is kept.
 h2_respond_trailers :: proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.Header) -> Error {
 	st, error := h2_server_stream(s, id)
 	if error != nil {
 		return error
+	}
+	for field in trailers {
+		if http.trailer_field_forbidden(field.name) {
+			return http.HTTP_Error.Reserved_Header
+		}
 	}
 	if st.request.closed {
 		return h2_server_closed(st)

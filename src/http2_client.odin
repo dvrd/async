@@ -739,7 +739,9 @@ h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 // error. A body of known length ends with the h2_exchange_write that reaches
 // content_length, its last DATA carrying END_STREAM; trailers after it are
 // .Unsupported_Operation, as after an HTTP/1.1 body of known length: send a
-// body with trailers with content_length -1.
+// body with trailers with content_length -1. A field that may not be a
+// trailer (http.trailer_field_forbidden, as on HTTP/1.1 and HTTP/3) is
+// .Reserved_Header.
 h2_exchange_finish :: proc(x: ^H2_Exchange, trailers: []http.Header = nil) -> Error {
 	c, error := h2_exchange_client(x)
 	if error != nil {
@@ -759,6 +761,12 @@ h2_exchange_finish :: proc(x: ^H2_Exchange, trailers: []http.Header = nil) -> Er
 	}
 	if x._closed {
 		return .Handle_Closed
+	}
+	for field in trailers {
+		if http.trailer_field_forbidden(field.name) {
+			// RFC 9110 section 6.5.1, the rule HTTP/1.1 and HTTP/3 share.
+			return http.HTTP_Error.Reserved_Header
+		}
 	}
 	if sent := h2_exchange_end(c, x, trailers); sent != nil {
 		return sent

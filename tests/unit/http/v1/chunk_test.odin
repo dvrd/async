@@ -88,7 +88,7 @@ request_trailers_validate_refuses_what_the_decoder_would :: proc(t: ^testing.T) 
 	testing.expect_value(t, request_trailers_validate({{"X-Checksum", "abc"}}), nil)
 	testing.expect_value(t, request_trailers_validate({{"Bad Name", "x"}}), http.HTTP_Error.Invalid_Header)
 	testing.expect_value(t, request_trailers_validate({{"X-A", "line\r\nbreak"}}), http.HTTP_Error.Invalid_Header)
-	for name in ([]string{"Content-Length", "transfer-encoding", "Host", "Connection", "Trailer", "Authorization"}) {
+	for name in ([]string{"Content-Length", "transfer-encoding", "Host", "Connection", "Trailer", "Authorization", "Proxy-Authorization", "TE", "Cache-Control"}) {
 		testing.expectf(t, request_trailers_validate({{name, "1"}}) == .Reserved_Header, "%s accepted", name)
 	}
 	many := make([]http.Header, CHUNK_TRAILER_COUNT_LIMIT + 1, context.temp_allocator)

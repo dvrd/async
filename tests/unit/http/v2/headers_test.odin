@@ -231,9 +231,15 @@ h2_headers_malformed :: proc(t: ^testing.T) {
 		testing.expect_value(t, error, nil)
 	}
 
-	for name in ([5]string{":status", ":method", "content-length", "host", "te"}) {
+	// RFC 9110 section 6.5.1: the names http.trailer_field_forbidden lists
+	// (framing, routing, authentication, cookies) are malformed in trailers.
+	for name in ([10]string{":status", ":method", "content-length", "host", "te", "set-cookie", "cookie", "authorization", "location", "content-type"}) {
 		f := [1]hpack.Field{{name, "0", false}}; _, error := headers_validate(f[:], .Trailers)
 		testing.expect_value(t, error, Error_Code.Protocol_Error)
+	}
+	for name in ([2]string{"grpc-status", "server-timing"}) {
+		f := [1]hpack.Field{{name, "0", false}}; _, error := headers_validate(f[:], .Trailers)
+		testing.expect_value(t, error, nil)
 	}
 
 	connect := [4]hpack.Field {

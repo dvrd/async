@@ -841,7 +841,7 @@ h3_request_content_length_is_one_value :: proc(t: ^testing.T) {
 
 @(test)
 h3_trailers_forbid_redefining_processed_message_fields :: proc(t: ^testing.T) {
-	for name in ([]string{":status", "content-length", "host", "authorization", "content-encoding", "set-cookie"}) {
+	for name in ([]string{":status", "content-length", "host", "authorization", "content-encoding", "set-cookie", "cookie", "location"}) {
 		fields := []Field{{name, "value", false}}
 		error, scope := trailers_check(fields)
 		testing.expect_value(t, error, Error_Code.H3_Message_Error)

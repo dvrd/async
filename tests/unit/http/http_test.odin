@@ -77,6 +77,23 @@ response_header_forbidden_h2_h3_allows_other_fields :: proc(t: ^testing.T) {
 	}
 }
 
+// RFC 9110 section 6.5.1: one list, shared by HTTP/1.1, HTTP/2 and HTTP/3
+// on both sides, of the fields that may not be trailers: framing, routing,
+// authentication and cookies, in any case. Fields meant for trailers pass.
+@(test)
+trailer_field_forbidden_lists_framing_routing_auth_and_cookies :: proc(t: ^testing.T) {
+	for name in ([]string {
+			"content-length", "Transfer-Encoding", "trailer", "TE", "connection", "content-encoding", "content-type",
+			"content-range", "Host", "location", "max-forwards", "cache-control", "Authorization",
+			"proxy-authorization", "www-authenticate", "proxy-authenticate", "cookie", "SET-COOKIE",
+		}) {
+		testing.expectf(t, trailer_field_forbidden(name), "%q may not be a trailer", name)
+	}
+	for name in ([]string{"grpc-status", "grpc-message", "server-timing", "x-checksum", "content-md5x", "cookies", ""}) {
+		testing.expectf(t, !trailer_field_forbidden(name), "%q may be a trailer", name)
+	}
+}
+
 @(test)
 single_byte_ranges_are_bounded_and_overflow_safe :: proc(t: ^testing.T) {
 	for item in ([]struct {

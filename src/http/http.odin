@@ -154,6 +154,44 @@ response_header_forbidden_h2_h3 :: proc(name: string) -> bool {
 	return false
 }
 
+// True for a field name that may not appear in a trailer section, sent or
+// received, on HTTP/1.1, HTTP/2 and HTTP/3 alike: the fields that frame the
+// message (content-length, transfer-encoding, trailer, te, connection,
+// content-encoding, content-type, content-range), route it (host, location,
+// max-forwards, cache-control), authenticate it (authorization,
+// proxy-authorization, www-authenticate, proxy-authenticate) or carry
+// cookies (cookie, set-cookie). RFC 9110 section 6.5.1: a sender MUST NOT
+// generate a trailer field whose definition does not permit it there, and
+// RFC 9110 section 6.5.2 lists these kinds of field. Compared in any case.
+trailer_field_forbidden :: proc(name: string) -> bool {
+	for forbidden in ([?]string {
+			"content-length",
+			"transfer-encoding",
+			"trailer",
+			"te",
+			"connection",
+			"content-encoding",
+			"content-type",
+			"content-range",
+			"host",
+			"location",
+			"max-forwards",
+			"cache-control",
+			"authorization",
+			"proxy-authorization",
+			"www-authenticate",
+			"proxy-authenticate",
+			"cookie",
+			"set-cookie",
+		}) {
+		if ascii_equal_fold(name, forbidden) {
+			return true
+		}
+	}
+
+	return false
+}
+
 header_value_valid :: proc(s: string) -> bool {
 	for c in s {
 		if c < 32 && c != 9 || c == 127 {

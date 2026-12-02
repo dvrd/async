@@ -1258,6 +1258,8 @@ server_answer_fill :: proc(r: ^Server_Request, x: ^Exchange_Body, status: int, b
 
 // Sets the response trailers (copied), before the exchange reaches
 // Finishing. HTTP/2 only (h2_respond_trailers); .Unsupported_Operation otherwise.
+// A field that may not be a trailer (http.trailer_field_forbidden, the list
+// every protocol shares) is .Reserved_Header.
 response_trailers :: proc(w: ^Server_Response, trailers: []HTTP_Header) -> Error {
 	if w == nil {
 		return .Not_Initialized

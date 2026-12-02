@@ -255,6 +255,13 @@ headers_validate_internal :: proc(
 		} else {
 			regular = true
 
+			// RFC 9110 section 6.5.1: no field that frames, routes,
+			// authenticates or carries cookies, in either direction (the
+			// rule HTTP/1.1 and HTTP/3 share).
+			if kind == .Trailers && http.trailer_field_forbidden(name) {
+				return {}, headers_protocol_error()
+			}
+
 			switch name {
 			case "connection", "proxy-connection", "keep-alive", "upgrade":
 				return {}, headers_protocol_error()

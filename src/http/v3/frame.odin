@@ -796,22 +796,7 @@ trailers_check :: proc(fields: []Field) -> (Error, Error_Scope) {
 	}
 
 	for field in fields {
-		switch field.name {
-		case "content-length",
-		     "transfer-encoding",
-		     "host",
-		     "trailer",
-		     "te",
-		     "content-type",
-		     "content-encoding",
-		     "content-range",
-		     "authorization",
-		     "proxy-authorization",
-		     "www-authenticate",
-		     "proxy-authenticate",
-		     "cache-control",
-		     "max-forwards",
-		     "set-cookie":
+		if http.trailer_field_forbidden(field.name) {
 			return stream_error(.H3_Message_Error)
 		}
 	}
