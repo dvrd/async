@@ -1254,6 +1254,7 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 		result.max_connections > 0 &&
 		result.max_queued > 0 &&
 		result.max_connection_duration >= 0 &&
+		result.dial.connect_attempt_delay >= 0 &&
 		(.H3 not_in result.protocols || result.h3_pool != nil)
 
 	return result, valid

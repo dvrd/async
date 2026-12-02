@@ -731,3 +731,14 @@ client_shutdown_refuses_a_deadline_of_another_runtime :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, General_Error.Invalid_Config)
 	testing.expect(t, !closing, "an invalid deadline shut the client down")
 }
+
+// Client_Config.dial.connect_attempt_delay below zero is refused at
+// client_begin (client_config_resolve), as dial_begin refuses it, instead of
+// failing the first request's dial with .Invalid_Config.
+@(test)
+client_config_refuses_a_negative_connect_attempt_delay :: proc(t: ^testing.T) {
+	_, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 80, connect_attempt_delay = -time.Millisecond}})
+	testing.expect(t, !valid, "a negative delay was accepted")
+	_, zero := client_config_resolve({dial = {host = "127.0.0.1", port = 80}})
+	testing.expect(t, zero, "the default delay")
+}

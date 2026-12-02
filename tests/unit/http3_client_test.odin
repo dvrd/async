@@ -468,3 +468,38 @@ h3_tunnel_passes_again_for_an_attached_step_only_once_ready :: proc(t: ^testing.
 	testing.expect(t, h3_tunnel_pass_again(false, false, false, false), "the lane has work left")
 	testing.expect(t, h3_tunnel_pass_again(false, true, false, true), "a read or write wants another pass")
 }
+
+// The server name an HTTP/3 dial takes is bounded as the TCP dial bounds its
+// host (DIAL_HOST_MAX, 253 octets, RFC 1035 section 2.3.4), so a name is
+// refused or accepted the same whatever the protocol; before, HTTP/3 took up
+// to 256.
+@(test)
+h3_target_bounds_the_name_as_the_tcp_dial_does :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	pool := new(H3_Pool)
+	defer free(pool)
+	// Caller's roots: the target takes them as given, no trust store is read.
+	roots: Cert_Pool
+	long: [DIAL_HOST_MAX + 1]u8
+	for &b in long {
+		b = 'a'
+	}
+	for size in ([]int{DIAL_HOST_MAX, DIAL_HOST_MAX + 1}) {
+		target: H3_Target
+		dial := Dial_Config {
+			host     = string(long[:size]),
+			port     = 443,
+			deadline = deadline_after(&r, time.Second),
+			tls      = Dial_TLS{root_cas = &roots},
+		}
+		error := h3_target_init(&target, pool, &r, dial)
+		if size > DIAL_HOST_MAX {
+			testing.expect_value(t, error, General_Error.Invalid_Config)
+		} else {
+			testing.expectf(t, error == nil, "a %d-octet name: %v", size, error)
+			testing.expect_value(t, len(target.name), DIAL_HOST_MAX)
+		}
+	}
+}

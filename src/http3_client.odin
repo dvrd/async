@@ -354,7 +354,7 @@ h3_exchange_begin :: proc(
 		return .Wrong_Task
 	}
 	if content_length < -1 {
-		return General_Error.Invalid_Config
+		return h3_exchange_begin_failed(x, General_Error.Invalid_Config, {})
 	}
 	if url, parsed := http.url_parse(request.url); parsed == nil && http.url_is_websocket(url) {
 		// A WebSocket URL parses, but it is not an HTTP request.
@@ -1419,7 +1419,9 @@ h3_target_init :: proc(target: ^H3_Target, p: ^H3_Pool, r: ^Runtime, dial: Dial_
 	}
 	settings := dial.tls.? or_else Dial_TLS{}
 	name := settings.server_name if settings.server_name != "" else dial.host
-	if len(name) > 256 {
+	if len(name) > DIAL_HOST_MAX {
+		// The TCP dial's bound (RFC 1035 section 2.3.4), so a name is
+		// accepted or refused the same on every protocol.
 		return General_Error.Invalid_Config
 	}
 	target.tls = settings
