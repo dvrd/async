@@ -1712,7 +1712,12 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 		progress = true
 	}
 
-	d.fed = progress || fed.work_used > 0
+	// Work without input consumed counts only while the engine has more to
+	// do (Yield, Backpressure): with nothing to read it reported a unit or
+	// two of work on every call (Need_Input), and a connection whose peer
+	// stopped reading went on passing, yielding and resuming, thousands of
+	// times a second, until its close_timeout.
+	d.fed = progress || fed.work_used > 0 && (fed.consumed > 0 || fed.status != .Need_Input)
 	h2_driver_frame_progress(d)
 
 	return d.fed

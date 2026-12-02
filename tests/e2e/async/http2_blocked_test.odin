@@ -128,6 +128,16 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 		testing.expectf(t, resumes < 20 && passes < 40, "%d resumes, %d passes in 1 s with credit owed", resumes, passes)
 	}
 	assert(h2i_send(p, h2b_data(3, nil, true)))
+	// Shut down while still blocked: the GOAWAY waits behind the output too,
+	// and nothing changes until the client reads. The engine reported a
+	// little work on every feed with nothing to read, which the connection
+	// took for progress: it passed and resumed thousands of times a second.
+	if server != nil {
+		async.h2_server_shutdown(server, async.deadline_after(app.r, 30 * time.Second))
+		resumes, passes, seconds := h2b_quiet_second(server)
+		log.infof("the same, shut down: %d resumes, %d passes in the quiet second, %d seconds in", resumes, passes, seconds)
+		testing.expectf(t, resumes < 20 && passes < 40, "%d resumes, %d passes in 1 s shut down", resumes, passes)
+	}
 	start := async.h2_server_stats(server) if server != nil else {}
 
 	// The client reads the rest: the blocked connection still delivers.
