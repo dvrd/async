@@ -1549,6 +1549,63 @@ retry_binds_the_server_hello_to_the_suite_of_the_retry :: proc(t: ^testing.T) {
 	}
 }
 
+// A HelloRetryRequest with every field at its largest, a 32-byte session id,
+// a key_share and a MAX_RETRY_COOKIE_SIZE cookie, is the size the constant
+// names, decodes, is read whole by the ServerHello reader and is accepted as
+// a retry: the bound counts the cookie extension's six framing bytes, not
+// only the cookie, so a cookie within the documented limit is never refused
+// as Retry_Cookie_Oversized.
+@(test)
+largest_hello_retry_request_is_accepted :: proc(t: ^testing.T) {
+	conn := new(Conn)
+	defer free(conn)
+	defer handshake_keys_clear(conn)
+	conn.phase = .Handshake_Pending
+	conn.tls13_only = true
+	conn.config = {server_name = "example.com"}
+	testing.expect_value(t, engine_client_hello_prepare(conn), nil)
+	conn.phase = .Awaiting_Server_Hello
+	session_id := handshake_session_id(conn)
+	testing.expect_value(t, len(session_id), LEGACY_SESSION_ID_SIZE)
+
+	cookie: [MAX_RETRY_COOKIE_SIZE]u8
+	for i in 0 ..< len(cookie) {cookie[i] = u8(i)}
+	cookie_size := len(cookie)
+	extensions: [dynamic]u8
+	defer delete(extensions)
+	append(&extensions, 0, 43, 0, 2, 3, 4, 0, 51, 0, 2, 0, 23)
+	append(&extensions, 0, 44, u8((2 + cookie_size) >> 8), u8(2 + cookie_size), u8(cookie_size >> 8), u8(cookie_size))
+	append(&extensions, ..cookie[:])
+	storage: [2048]u8
+	retry := compat_test_server_hello(storage[:], HELLO_RETRY_REQUEST_RANDOM[:], session_id, extensions[:])
+	testing.expect_value(t, len(retry), MAX_HELLO_RETRY_REQUEST_SIZE)
+	testing.expect_value(t, len(retry), 44 + LEGACY_SESSION_ID_SIZE + 6 + 6 + 6 + MAX_RETRY_COOKIE_SIZE)
+
+	parsed, decode := hello_retry_request_decode(retry, COMPATIBLE_CIPHER_SUITES, session_id, {.Secp256r1})
+	testing.expect_value(t, decode, nil)
+	testing.expect_value(t, len(parsed), MAX_RETRY_COOKIE_SIZE)
+
+	wire: [dynamic]u8
+	defer delete(wire)
+	ccs_test_record(&wire, .Handshake, retry)
+	state := Bytes_Test_Transport {
+		input = wire[:],
+	}
+	reader := new(Conn)
+	defer free(reader)
+	reader.phase = .Awaiting_Server_Hello
+	bytes_test_conn(reader, &state)
+	message: [MAX_SERVER_HELLO_MESSAGE_SIZE]u8
+	n, err := server_hello_message_read(reader, message[:])
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, n, len(retry))
+
+	testing.expect_value(t, server_hello_retry_accept(conn, retry), nil)
+	testing.expect_value(t, conn.phase, Conn_Phase.Hello_Retry_Received)
+	testing.expect_value(t, conn.retry_group, Named_Group.Secp256r1)
+	testing.expect_value(t, conn.retry_transcript_size, 4 + 32 + len(retry))
+}
+
 // compat_test_server_hello with the suite given.
 retry_suite_test_server_hello :: proc(dst: []u8, random: []u8, session_id: []u8, suite: Cipher_Suite, extensions: []u8) -> []u8 {
 	hello := compat_test_server_hello(dst, random, session_id, extensions)

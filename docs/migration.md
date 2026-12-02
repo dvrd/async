@@ -168,6 +168,10 @@ A step attached to an HTTP/3 tunnel before the server answered the CONNECT (`ws_
 
 A `Server_Async_Conn` whose client sent nothing before `handshake_timeout` failed with `TLS_IO_Error.Handshake_Timeout` inside, but `tls.server_async_failure` and `tls.server_async_handshake_error` rewrote it into `Protocol_Error.Internal_Error`, so the root's `is_timeout` never saw the value its doc promised and a log blamed the server for a slow client. Both now return `IO_Error.Handshake_Timeout` (`TLS_IO_Error.Handshake_Timeout` at the root), and `is_timeout` is true for it. **Hosts check:** a log or test that matched `Internal_Error` for a handshake that timed out.
 
+### A HelloRetryRequest with a 1024-byte cookie and a key_share is accepted
+
+`MAX_HELLO_RETRY_REQUEST_SIZE` counted the cookie's bytes but not the cookie extension's six framing bytes, so a HelloRetryRequest that carried a key_share and a cookie between 1019 and 1024 bytes, both within the documented limits, was refused as `Retry_Cookie_Oversized`. The constant now counts the framing (`MAX_RETRY_TRANSCRIPT_SIZE` and `MAX_SERVER_HELLO_MESSAGE_SIZE` follow); a `Conn` and an `Async_Conn` grow by those six bytes. **Hosts check:** nothing.
+
 ### A TLS listener answers a plaintext HTTP request with a 400
 
 A client that sent plaintext HTTP to a TLS port (an `http://` URL on 443, say) got an unexpected_message alert and a close, which it shows as a garbled response or a reset. When the first bytes where the ClientHello was due are an HTTP request line (a method and a space, or a long method's first five letters), `Server_Async_Conn`, and so `accept_tls` and the unified `Server`, now writes `HTTP/1.0 400 Bad Request` with the body `Client sent an HTTP request to an HTTPS server.` in place of the alert, and closes, as Go's net/http does. The handshake still fails: the cause is new `tls.Record_Error.Plaintext_HTTP`, which `server_async_failure` reports as `Protocol_Error.Unexpected_Message`, as before. Other bytes that are not TLS still get the alert. **Hosts check:** nothing, unless a log or a test matched the alert for this case.

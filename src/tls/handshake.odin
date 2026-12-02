@@ -1472,10 +1472,13 @@ handshake_effective_client_hello :: proc(conn: ^Conn) -> []u8 {
 
 // HelloRetryRequest handling
 
-// Resource policy: accept cookie-only retries up to 1024 cookie bytes. Our
-// fixed X25519 share rules out any legitimate HRR key_share selection.
+// Resource policy: accept retries with up to 1024 cookie bytes. The largest
+// HelloRetryRequest the client takes is the fixed fields and a 32-byte
+// legacy session id (44 + 32), supported_versions (6), a key_share naming a
+// group (6) and the cookie extension: its header (4), the cookie's length (2)
+// and the cookie.
 MAX_RETRY_COOKIE_SIZE :: 1024
-MAX_HELLO_RETRY_REQUEST_SIZE :: 44 + LEGACY_SESSION_ID_SIZE + 6 + 6 + MAX_RETRY_COOKIE_SIZE
+MAX_HELLO_RETRY_REQUEST_SIZE :: 44 + LEGACY_SESSION_ID_SIZE + 6 + 6 + 6 + MAX_RETRY_COOKIE_SIZE
 MAX_RETRY_TRANSCRIPT_SIZE :: MAX_MESSAGE_HASH_SIZE + MAX_HELLO_RETRY_REQUEST_SIZE
 MAX_RETRY_CLIENT_HELLO_SIZE :: MAX_CLIENT_HELLO_SIZE + 6 + MAX_RETRY_COOKIE_SIZE
 // Reassembly storage for a ServerHello of any offer or a HelloRetryRequest.
