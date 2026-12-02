@@ -1141,7 +1141,7 @@ response_head_encode :: proc(
 		required += len("Content-Length: ") + len(length_text) + 2
 	}
 	for header in head.headers {
-		required += len(header.name) + len(header.value) + 4
+		required += len(header.name) + len(http.header_value_trim(header.value)) + 4
 	}
 	if required > http.MAX_HEADER_SIZE {
 		return 0, .Header_Oversized
@@ -1166,7 +1166,8 @@ response_head_encode :: proc(
 	for header in head.headers {
 		written += copy(dst[written:], header.name)
 		written += copy(dst[written:], ": ")
-		written += copy(dst[written:], header.value)
+		// Padding around a value is not part of it (http.header_value_trim).
+		written += copy(dst[written:], http.header_value_trim(header.value))
 		written += copy(dst[written:], "\r\n")
 	}
 	written += copy(dst[written:], "\r\n")

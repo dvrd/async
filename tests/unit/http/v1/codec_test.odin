@@ -1736,6 +1736,27 @@ request_profile_accept_encoding_set :: proc(t: ^testing.T) {
 	}
 }
 
+// A padded value goes out trimmed, as from every other encoder of a field
+// section (http.header_value_trim).
+@(test)
+response_head_encode_trims_field_values :: proc(t: ^testing.T) {
+	buffer: [256]u8
+	head := http.Response_Head {
+		status         = 200,
+		content_length = 0,
+		headers        = []http.Header{{"X-Trace", " \tabc \t"}, {"X-Blank", "  "}},
+	}
+	n, error := response_head_encode(buffer[:], head)
+	testing.expect_value(t, error, nil)
+	testing.expect(t, strings.contains(string(buffer[:n]), "\r\nX-Trace: abc\r\nX-Blank: \r\n"), string(buffer[:n]))
+	// The size pass counts the trimmed value: a destination of exactly that
+	// size takes the head.
+	exact := make([]u8, n, context.temp_allocator)
+	again, exact_error := response_head_encode(exact, head)
+	testing.expect(t, exact_error == nil && again == n)
+	free_all(context.temp_allocator)
+}
+
 // Every head response_head_encode accepts is one the decoder reads: the field
 // lines the encoder adds count toward the decoder's limit. (The profile
 // encoders are bounded by octets only, by design.)
