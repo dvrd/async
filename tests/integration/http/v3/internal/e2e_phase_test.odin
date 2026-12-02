@@ -1,6 +1,7 @@
 package http3
 
 import "core:fmt"
+import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -8,10 +9,9 @@ import "core:time"
 // The request in its body phase as the server holds it, looked at after every
 // listener step: when it was first seen there, the deadline the server gave
 // it, and when it left. Only the server can time its reset. The test's upload
-// source spins on the client's thread, and the client reads it between the
-// datagrams it takes in one at a time, so the server's reset reaches the client
-// behind the ACKs already queued in its socket: up to 600 ms after the server
-// sent it on time, long enough for the whole upload to have been read.
+// source spins on the client's thread, and the client reads it between turns
+// that take in what its socket holds, so the client sees the reset a turn or
+// so after the server sent it on time, later under load.
 E2E_Phase_Watch :: struct {
 	armed, seen, left:   bool,
 	id:                  u64,
@@ -250,4 +250,149 @@ e2e_request_phase_expiry_resets_only_its_stream :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.listener.admitted, u64(1))
 	testing.expectf(t, f.death_count == 0, "the server ended a connection: %v", f.deaths[:f.death_count])
 	testing.expect_value(t, f.tunnel_drops, 1)
+}
+
+// An upload source that fills the lane's socket on its first read: datagrams
+// the lane must take in, and drop, before it reaches whatever the server sends
+// after them. Its later reads are counted once the server left the body phase.
+@(private = "file")
+E2E_Backlog_Upload :: struct {
+	upload:              E2E_Upload,
+	f:                   ^E2E,
+	watch:               ^E2E_Phase_Watch,
+	lane:                net.Endpoint,
+	junk:                int,
+	sent:                bool,
+	reads_after_reset:   int,
+}
+@(private = "file")
+e2e_backlog_upload_read :: proc(data: rawptr, dst: []u8) -> (int, bool) {
+	b := cast(^E2E_Backlog_Upload)data
+
+	if !b.sent {
+		b.sent = true
+		sender, sender_error := net.make_unbound_udp_socket(.IP4)
+		assert(sender_error == nil)
+		defer net.close(sender)
+		// A short-header packet for a connection ID the lane never issued.
+		datagram: [64]u8
+		datagram[0] = 0x40
+
+		for _ in 0 ..< b.junk {
+			_, send_error := net.send_udp(sender, datagram[:], b.lane)
+			assert(send_error == nil)
+		}
+	}
+
+	sync.lock(&b.f.lock)
+	if b.watch.left {
+		b.reads_after_reset += 1
+	}
+	sync.unlock(&b.f.lock)
+
+	return e2e_upload_read(&b.upload, dst)
+}
+
+// A lane whose upload source blocks on every read takes in every datagram
+// queued in its socket on each turn, not one: with one per turn, datagrams
+// that arrive faster than the source gives chunks (the server's ACKs, under
+// load) pile up, and the server's reset waits behind them while the upload
+// goes on, until the request's own deadline.
+@(test)
+e2e_phase_reset_reaches_a_lane_behind_queued_datagrams :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	f := new(E2E)
+	defer free(f)
+	config := Live_Config {
+		max_request_body = 2 << 20,
+		request_timeout  = 400 * time.Millisecond,
+		request_phases   = {
+			enabled              = true,
+			header               = 300 * time.Millisecond,
+			body                 = 300 * time.Millisecond,
+			large_body           = 300 * time.Millisecond,
+			response             = 400 * time.Millisecond,
+			connect_accept       = time.Second,
+			connect_close        = time.Second,
+			large_body_threshold = 20000,
+		},
+	}
+
+	if !e2e_start(t, f, config) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	assert(pool_init(pool, {max_lanes = 1}, context.allocator) == .None)
+	result := new(Client_Result)
+	defer free(result)
+	e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, budget = 3 * time.Second, result = result)
+
+	if !testing.expectf(t, result.error == .None && result.status == 200, "warm-up: %v %q", result.error, e2e_reason(result)) {
+		return
+	}
+
+	lane: ^Client
+
+	for &slot in pool.slots {
+		if slot.client != nil && !slot.client.dead {
+			lane = slot.client
+		}
+	}
+
+	if !testing.expect(t, lane != nil, "no lane after the warm-up") {
+		return
+	}
+
+	local, endpoint_error := net.bound_endpoint(lane.socket)
+	assert(endpoint_error == nil)
+	local.address = net.IP4_Loopback
+	watch: E2E_Phase_Watch
+	sync.lock(&f.lock)
+	f.hook = e2e_phase_watch
+	f.hook_data = &watch
+	watch = {armed = true}
+	before := f.calls
+	sync.unlock(&f.lock)
+	defer {
+		sync.lock(&f.lock)
+		f.hook = nil
+		f.hook_data = nil
+		sync.unlock(&f.lock)
+	}
+
+	// 1 MiB at 20 ms a read is far longer than the 300 ms body budget. A lane
+	// that takes one datagram a turn, reading the source once or twice a
+	// turn, takes 300 queued datagrams in about 5.5 s, so 600 hold the reset
+	// back past the 6 s deadline (a Deadline every time); a lane that takes
+	// in what its socket holds on every turn drains them in about 20 turns.
+	source := new(E2E_Backlog_Upload)
+	defer free(source)
+	source^ = {
+		upload = {total = 1 << 20, fail_at = -1, short_at = -1, delay = 20 * time.Millisecond},
+		f      = f,
+		watch  = &watch,
+		lane   = local,
+		junk   = 600,
+	}
+	upload := Upload_Source {
+		data           = source,
+		read           = e2e_backlog_upload_read,
+		content_length = 1 << 20,
+	}
+	started := time.now()
+	e2e_exchange(f, pool, {method = "POST", target = "/sum", upload = &upload}, budget = 6 * time.Second, result = result)
+	took := time.since(started)
+	sync.lock(&f.lock)
+	seen := watch
+	watch.armed = false
+	calls := f.calls
+	sync.unlock(&f.lock)
+
+	testing.expectf(t, result.error == .Peer_Reset && result.status == 0, "%v %q status %d after %v (%d read, %d reads after the reset), want a reset", result.error, e2e_reason(result), result.status, took, source.upload.at, source.reads_after_reset)
+	testing.expectf(t, seen.seen && seen.left, "body phase seen %v, left %v", seen.seen, seen.left)
+	testing.expect(t, calls == before, "the handler ran")
 }

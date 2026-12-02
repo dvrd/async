@@ -1490,19 +1490,37 @@ client_pump :: proc(c: ^Client) -> bool {
 		return false
 	}
 
-	// A non-blocking lane takes in every datagram already waiting before it
-	// drives again: a drive reads the upload and writes stream data, and an
-	// incoming ACK or packet that waits behind it inflates the peer's RTT and
-	// holds its window. A blocking socket would wait out its receive timeout
-	// on an empty queue, so it takes one per turn.
+	// A lane takes in every datagram already waiting before it drives again:
+	// a drive reads the upload and writes stream data, and an incoming ACK or
+	// packet that waits behind it inflates the peer's RTT and holds its
+	// window. A blocking lane waits for the first datagram and takes the rest
+	// without waiting: its socket does not block until the turn ends, or it
+	// would wait out its receive timeout on an empty queue. One datagram a
+	// turn is not enough: the source may block on every read, the peer's ACKs
+	// then arrive faster than the turns take them, and what the peer sends
+	// after them (a reset, a STOP_SENDING, a GOAWAY) waits behind a backlog
+	// that keeps growing while the upload goes on.
 	buf: [4096]u8
+	unblocked := false
+	// A lane that closed during the batch keeps the socket as its closing
+	// state found it (client_closing_service).
+	defer if unblocked && c.have_socket && !c.closing_nonblocking {
+		_ = net.set_blocking(c.socket, true)
+	}
 	for taken := 1; ; taken += 1 {
 		n, from, metadata, rerr := net.recv_udp_metadata(c.socket, buf[:])
 		// Linux reports a receive timeout as EAGAIN, which is Would_Block.
 		if rerr == .Timeout || rerr == .Would_Block || rerr == .Interrupted {
 			if taken > 1 {
 				// The queue is drained: the next turn drives with all of it
-				// taken in, the upload included.
+				// taken in, the upload included. A blocking lane drives on it
+				// now, as it drove on each datagram it took in one a turn: its
+				// next turn may wait on an empty socket, and a read source
+				// gives one chunk a drive.
+				if unblocked {
+					client_drive(c)
+				}
+
 				return true
 			}
 
@@ -1546,7 +1564,8 @@ client_pump :: proc(c: ^Client) -> bool {
 		c.incoming_metadata = metadata
 		// Within a batch the drive waits for the batch: one ACK then covers
 		// every packet of it, where a drive per datagram sends one each.
-		batch := c.nonblocking && c.adopted
+		batch := c.adopted && (c.nonblocking || unblocked || net.set_blocking(c.socket, false) == nil)
+		unblocked = batch && !c.nonblocking
 		c.ingest_batch = batch
 		ingested := client_ingest(c, buf[:n])
 		c.ingest_batch = false
@@ -1557,6 +1576,10 @@ client_pump :: proc(c: ^Client) -> bool {
 
 		if !batch || c.dead || taken >= CLIENT_DRAIN_DATAGRAMS {
 			// The next turn starts with the drive the batch held back.
+			if unblocked && !c.dead {
+				client_drive(c)
+			}
+
 			return true
 		}
 	}
