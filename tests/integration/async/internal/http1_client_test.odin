@@ -445,6 +445,8 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "http/1.2", response = "HTTP/1.2 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
 		{name = "surplus", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA", status = 200, length = 2, body = "ok", prefetch = "EXTRA"},
 		{name = "too many 1xx", response = strings.repeat("HTTP/1.1 102 Processing\r\n\r\n", 8, context.temp_allocator), error = .Capacity, failure = .Too_Many_Informational},
+		// Transfer-Encoding overrides Content-Length (RFC 9112 section 6.3).
+		{name = "chunked and length", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", status = 200, length = -1, body = "abc", reusable = true},
 		{name = "duplicate length", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok", error = protocol_failed(), failure = .Conflicting_Framing},
 		{name = "bad status", response = "HTTP/1.1 2000 OK\r\n\r\n", error = protocol_failed(), failure = .Invalid_Status},
 		// RFC 9110 section 15: 600-999 is processed as a 5xx, its code handed

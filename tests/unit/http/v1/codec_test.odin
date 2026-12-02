@@ -301,7 +301,6 @@ response_framing_rejects_ambiguity_and_preserves_partial_input :: proc(t: ^testi
 			kind: http.HTTP_Error,
 		} {
 			{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n", .Conflicting_Framing},
-			{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", .Conflicting_Framing},
 			{"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", .Unsupported_Transfer_Encoding},
 			// Field lines of one name combine into one list (RFC 9112
 			// section 6.1); two Transfer-Encoding lines are refused.
@@ -464,6 +463,24 @@ response_fields_refuse_malformed_lines_and_lengths :: proc(t: ^testing.T) {
 		testing.expectf(t, head.content_length == sample.length, "%q: %d", sample.fields, head.content_length)
 	}
 	free_all(context.temp_allocator)
+}
+
+// A response with Transfer-Encoding: chunked and Content-Length is read as
+// chunked, its Content-Length dropped (RFC 9112 section 6.3 item 3).
+@(test)
+response_transfer_encoding_overrides_length :: proc(t: ^testing.T) {
+	for wire in ([]string {
+			"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX: a\r\nTransfer-Encoding: chunked\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX: a\r\nContent-Length: 99\r\n\r\n",
+		}) {
+		head, consumed, error := response_header_decode(transmute([]u8)wire)
+		testing.expectf(t, error == nil && consumed == len(wire), "%q: %v", wire, error)
+		testing.expect(t, head.framing == .Chunked && head.content_length == 0)
+		testing.expect_value(t, head.header_count, 2)
+		for field in head.headers[:head.header_count] {
+			testing.expect(t, field.name != "Content-Length")
+		}
+	}
 }
 
 // The request line alone settles whether a request can be served, so the

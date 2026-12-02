@@ -184,8 +184,20 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 		}
 	}
 
+	// Transfer-Encoding overrides Content-Length (RFC 9112 section 6.3 item
+	// 3): the body is read as chunked and the Content-Length field is dropped,
+	// as Go and Gun do. The server side keeps refusing a request with both,
+	// where the mismatch is a smuggling attempt aimed at it.
 	if has_length && has_transfer {
-		return .Conflicting_Framing
+		head.framing, head.content_length = .Chunked, 0
+		kept := 0
+		for field in head.headers[:head.header_count] {
+			if !http.ascii_equal_fold(field.name, "Content-Length") {
+				head.headers[kept] = field
+				kept += 1
+			}
+		}
+		head.header_count = kept
 	}
 
 	return {}
