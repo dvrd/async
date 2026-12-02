@@ -107,13 +107,20 @@ in_package :: proc(kind: Suite_Kind) -> bool {
 // repository and the binaries beside it.
 job_directory: string
 job_begin :: proc() {
-	path, error := os.make_directory_temp("", "async-native-tools-", context.allocator)
-	require(error == nil, "temporary directory failed")
-	job_directory = path
-	temporaries := strings.concatenate({path, "/tmp"})
+	temporaries: string
+	job_directory, temporaries = job_make()
 	defer delete(temporaries)
-	require(os.make_directory(temporaries) == nil, "temporary directory failed")
 	require(os.set_env("TMPDIR", temporaries) == nil, "temporary directory selection failed")
+}
+// job_make creates a job directory and its tmp/ subdirectory and returns both
+// paths; it reads TMPDIR but does not change it.
+job_make :: proc() -> (path, temporaries: string) {
+	error: os.Error
+	path, error = os.make_directory_temp("", "async-native-tools-", context.allocator)
+	require(error == nil, "temporary directory failed")
+	temporaries = strings.concatenate({path, "/tmp"})
+	require(os.make_directory(temporaries) == nil, "temporary directory failed")
+	return
 }
 job_end :: proc() {
 	if job_directory != "" {
