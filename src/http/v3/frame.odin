@@ -552,7 +552,7 @@ request_target_check :: proc(
 		return false
 	}
 
-	if !connect && path != "*" && !http.field_uri_piece_valid(path, true) {
+	if !connect && path != "*" && !http.request_target_valid(path) {
 		return false
 	}
 

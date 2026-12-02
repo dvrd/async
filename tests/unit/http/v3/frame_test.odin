@@ -1155,7 +1155,6 @@ h3_section_check_request_malformed :: proc(t: ^testing.T) {
 		{3, ":path", ""},
 		{3, ":path", "relative"},
 		{3, ":path", "/a#fragment"},
-		{3, ":path", "/a%"},
 		{3, ":path", "/a b"},
 		{3, ":path", "*"},
 		{4, ":unknown", "a"},
@@ -1650,5 +1649,54 @@ h3_client_advertises_its_head_bound :: proc(t: ^testing.T) {
 		testing.expectf(t, has_section && section == u64(bound[1]), "advertised %v for %d", peer.max_field_section, bound[0])
 		qpack_transport_destroy(&c.qpack)
 		free(c)
+	}
+}
+
+// D2-5: :path follows the request-target rule HTTP/1.1, HTTP/2 and HTTP/3
+// share (http.request_target_valid): printable ASCII but '#', '\' only in
+// the query, '%' an ordinary octet with the target kept undecoded; SP, the
+// control octets, DEL and octets >= 0x80 refused. A refused :path makes the
+// request malformed, an H3_MESSAGE_ERROR stream error (RFC 9114 section
+// 4.1.2).
+@(test)
+h3_path_follows_the_request_target_rule :: proc(t: ^testing.T) {
+	fields := [4]Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "example.org", false},
+		{":path", "/", false},
+	}
+
+	accepted := [?]string {
+		"/a%",
+		"/a%G",
+		"/a%GG",
+		"/%00/%2F/%2E%2e",
+		"/[x]|y^z`{w}\"<>",
+		"/x?q=a\\b",
+		"/x?q=%zz&r=[1]",
+		"/~!$&'()*+,;=:@",
+	}
+	for path in accepted {
+		fields[3].value = path
+		error, _ := section_check(fields[:], .Request)
+		testing.expectf(t, error == nil, "%q: %v", path, error)
+	}
+
+	refused := [?]string {
+		"/a\\b",
+		"/a#b",
+		"/x?q=a#b",
+		"/a b",
+		"/a\tb",
+		"/a\x7f",
+		"/a\x80",
+		"/caf\xc3\xa9",
+		"/x?q=\xff",
+	}
+	for path in refused {
+		fields[3].value = path
+		error, scope := section_check(fields[:], .Request)
+		testing.expectf(t, error == Error_Code.H3_Message_Error && scope == .Stream, "%q: %v", path, error)
 	}
 }
