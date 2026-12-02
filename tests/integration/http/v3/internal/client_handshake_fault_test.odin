@@ -431,7 +431,7 @@ fault_from_client :: proc(p: ^Fault_Peer, data: []u8) {
 						p.close_code = code
 					}
 
-					p.closes += 1
+					sync.atomic_add(&p.closes, 1)
 				}
 
 				lone = false
@@ -486,9 +486,19 @@ Fault_Outcome :: struct {
 	elapsed: time.Duration,
 }
 
+// How long handshake_fault_run waits for the relay to read a close the
+// client already sent. The bound only decides how soon a missing close is
+// reported: the client sends the close before the request returns, and only
+// the delivery to the relay's socket and the relay's thread, which a loaded
+// host may hold back well past 50 ms, stand between it and the count.
+FAULT_CLOSE_WAIT :: 5 * time.Second
+
+// want_close: the client is expected to have closed; the run returns once the
+// relay has read that close, or after FAULT_CLOSE_WAIT.
 handshake_fault_run :: proc(
 	t: ^testing.T,
 	p: ^Fault_Peer,
+	want_close: bool,
 	roots_pem: []u8 = #load("../../../tests/testdata/credentials/rsa2048-valid.pem"),
 ) -> Fault_Outcome {
 	store := retry_test_store(t)
@@ -533,8 +543,20 @@ handshake_fault_run :: proc(
 	)
 	outcome.elapsed = time.tick_since(start)
 	pool_close(pool)
-	// Let the server read what the client sent last.
-	time.sleep(50 * time.Millisecond)
+
+	// The client sent its CONNECTION_CLOSE before the request returned, but
+	// the relay counts it only when its thread next runs.
+	if want_close {
+		until := time.tick_add(time.tick_now(), FAULT_CLOSE_WAIT)
+
+		for sync.atomic_load(&p.closes) == 0 && time.tick_diff(time.tick_now(), until) > 0 {
+			time.sleep(time.Millisecond)
+		}
+	} else {
+		// Let the server read what the client sent last.
+		time.sleep(50 * time.Millisecond)
+	}
+
 	sync.atomic_store(&p.stop, true)
 	thread.join(worker)
 	thread.destroy(worker)
@@ -546,7 +568,7 @@ handshake_fault_check :: proc(t: ^testing.T, fault: Handshake_Fault) {
 	p := new(Fault_Peer)
 	defer free(p)
 	p.fault = fault
-	o := handshake_fault_run(t, p)
+	o := handshake_fault_run(t, p, fault not_in HANDSHAKE_FAULT_POSITIVE && fault != .Close_Valid)
 	r := &o.result
 	scratch: [64]u8
 	_, code := handshake_fault_payload(fault, scratch[:])
@@ -648,7 +670,7 @@ h3_client_refuses_an_untrusted_server_with_crypto_error :: proc(t: ^testing.T) {
 	p := new(Fault_Peer)
 	defer free(p)
 	p.passthrough = true
-	o := handshake_fault_run(t, p, #load("../../../tests/testdata/mtls/root.pem"))
+	o := handshake_fault_run(t, p, true, #load("../../../tests/testdata/mtls/root.pem"))
 	testing.expectf(t, o.result.error == .Certificate && !o.result.sent, "error=%v sent=%v reason=%s", o.result.error, o.result.sent, string(o.result.reason[:o.result.reason_len]))
 	testing.expect_value(t, p.probe.calls, 0)
 	testing.expectf(t, p.closes > 0 && p.close_code == 0x100 + 48, "closes=%d code=0x%x", p.closes, p.close_code)
