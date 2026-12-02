@@ -136,7 +136,20 @@ persistence_allocation_free_and_connection_token_validation :: proc(t: ^testing.
 		testing.expect(t, !allowed && e != nil)
 	}
 
-	for status in ([]int{99, 600}) {
+	// 600-999 is a final response a client treats as a 5xx (RFC 9110
+	// section 15); below 100 and above 999 is no status.
+	for status in ([]int{600, 999}) {
+		head := Response_Head {
+			status  = status,
+			version = "HTTP/1.1",
+			framing = .Length,
+		}
+
+		allowed, e := response_reuse_allowed(&head, "GET")
+		testing.expect(t, allowed && e == nil)
+	}
+
+	for status in ([]int{99, 1000}) {
 		head := Response_Head {
 			status  = status,
 			version = "HTTP/1.1",

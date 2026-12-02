@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### An HTTP/1.1 response with status 600-999 reaches the caller
+
+RFC 9110 section 15 says a client SHOULD process a status outside 100..599 as a 5xx. The HTTP/1.1 client failed the exchange with `.Invalid_Status` on a three-digit 600-999; it now delivers the response with its code as sent, framed like any 5xx (`v1.response_header_decode`, `v1.response_reuse_allowed` take 100-999). 000-099 and anything but three digits still fail. **Hosts check:** a caller that switches on the status sees codes above 599 and should treat them as server errors.
+
 ### One request-target rule for HTTP/1.1, HTTP/2 and HTTP/3
 
 `http.request_target_valid` is the one check of a request's path and query on the three protocols: printable ASCII (0x21-0x7E) passes except `#`, and `\` passes only after the first `?`; SP, control octets, DEL and any octet at or above 0x80 are refused. `%` is an ordinary octet (`/100%`, `%GG` pass), and the target stays undecoded, so `%00`, `%2F` and `%2E` reach the handler as written. HTTP/1.1 used to refuse only SP, controls, DEL and `#`: a raw `\` in the path (`GET /a\b`) or a raw UTF-8 or Latin-1 byte in the target is now answered 400 and the connection closes (RFC 9112 section 3.2). **Hosts check:** a handler that took raw non-ASCII paths over HTTP/1.1 no longer sees them; clients that percent-encode, as browsers and curl do, are unaffected.

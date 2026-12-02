@@ -85,6 +85,7 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 // status-line = HTTP-version SP status-code SP [ reason-phrase ] (RFC 9112
 // section 4). A line that ends after the status code, without the second SP,
 // is taken as an empty reason phrase, as most clients do.
+// The status is 100-999.
 response_status_decode :: proc(line: string) -> (int, http.Error) {
 	if len(line) < 12 || (line[:8] != "HTTP/1.1" && line[:8] != "HTTP/1.0") || line[8] != ' ' {
 		return 0, .Invalid_Status
@@ -102,7 +103,11 @@ response_status_decode :: proc(line: string) -> (int, http.Error) {
 
 	status := cast(int)(line[9] - '0') * 100 + cast(int)(line[10] - '0') * 10 + cast(int)(line[11] - '0')
 
-	if status < 100 || status > 599 || !http.header_value_valid(reason) {
+	// RFC 9110 section 15: a code outside 100..599 is invalid, and a client
+	// SHOULD process it as a 5xx. A three-digit 600-999 is therefore a final
+	// response, handed over as sent and framed like any 5xx; 000-099 has no
+	// class to fall back on and fails.
+	if status < 100 || !http.header_value_valid(reason) {
 		return 0, .Invalid_Status
 	}
 

@@ -23,7 +23,7 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 		return false, .Invalid_Header
 	}
 
-	if head.version != "HTTP/1.1" && head.version != "HTTP/1.0" || head.status < 100 || head.status > 599 {
+	if head.version != "HTTP/1.1" && head.version != "HTTP/1.0" || head.status < 100 || head.status > 999 {
 		return false, .Invalid_Status
 	}
 

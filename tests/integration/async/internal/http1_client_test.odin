@@ -442,6 +442,10 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "too many 1xx", response = strings.repeat("HTTP/1.1 102 Processing\r\n\r\n", 8, context.temp_allocator), error = .Capacity, failure = .Too_Many_Informational},
 		{name = "duplicate length", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok", error = protocol_failed(), failure = .Conflicting_Framing},
 		{name = "bad status", response = "HTTP/1.1 2000 OK\r\n\r\n", error = protocol_failed(), failure = .Invalid_Status},
+		// RFC 9110 section 15: 600-999 is processed as a 5xx, its code handed
+		// over as sent; 000-099 is no status.
+		{name = "status 600", response = "HTTP/1.1 600 Odd\r\nContent-Length: 2\r\n\r\nok", status = 600, length = 2, body = "ok", reusable = true},
+		{name = "status 099", response = "HTTP/1.1 099 Low\r\nContent-Length: 2\r\n\r\nok", error = protocol_failed(), failure = .Invalid_Status},
 		{name = "bad chunk", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", status = 200, length = -1, error = protocol_failed(), failure = .Invalid_Chunk},
 		{name = "truncated", response = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort", close = true, status = 200, length = 9, body = "short", error = protocol_failed(), failure = .Unexpected_EOF},
 		{name = "101 unasked", response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n", error = protocol_failed(), failure = .Invalid_Status},

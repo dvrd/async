@@ -558,7 +558,14 @@ h1_gate_response_frames :: proc(t: ^testing.T) {
 		bare, bare_consumed, bare_err := response_header_decode(transmute([]u8)line)
 		testing.expectf(t, bare_err == nil && bare_consumed == len(line) && bare.status == 200, "%q: %v", line, bare_err)
 	}
-	for line in ([]string{"HTTP/1.1 20\r\n\r\n", "HTTP/1.1 2000\r\n\r\n", "HTTP/1.1 200x\r\n\r\n"}) {
+	// RFC 9110 section 15: 600-999 is a final response, treated as a 5xx and
+	// handed over as sent; 000-099 and anything but three digits fail.
+	for line in ([]string{"HTTP/1.1 600 Odd\r\nContent-Length: 2\r\n\r\n", "HTTP/1.1 999\r\nContent-Length: 2\r\n\r\n"}) {
+		high, high_consumed, high_err := response_header_decode(transmute([]u8)line)
+		testing.expectf(t, high_err == nil && high_consumed == len(line), "%q: %v", line, high_err)
+		testing.expect(t, (high.status == 600 || high.status == 999) && high.framing == .Length && high.content_length == 2)
+	}
+	for line in ([]string{"HTTP/1.1 20\r\n\r\n", "HTTP/1.1 2000\r\n\r\n", "HTTP/1.1 200x\r\n\r\n", "HTTP/1.1 000\r\n\r\n", "HTTP/1.1 099\r\n\r\n", "HTTP/1.1 -10\r\n\r\n"}) {
 		_, _, bad_err := response_header_decode(transmute([]u8)line)
 		testing.expectf(t, bad_err == .Invalid_Status, "%q: %v", line, bad_err)
 	}
