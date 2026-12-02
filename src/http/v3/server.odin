@@ -156,6 +156,12 @@ Live_Config :: struct {
 	on_request_user:         rawptr,
 	on_request_release:      Request_Release,
 	max_request_body:        int,
+	// How long a request may take, from its first octet until its handler
+	// answered. With request_phases off a request the peer never finished is
+	// reset alone, but a dispatched request whose handler is still pending at
+	// the deadline closes the connection with H3_REQUEST_CANCELLED
+	// (live_deadline_close), every other request on it included; with phases
+	// on, only that request's stream is reset.
 	request_timeout:         time.Duration,
 	// Bounds of one request's field section: how many fields, and how many
 	// octets of names and values together. Zero selects REQUEST_FIELDS and

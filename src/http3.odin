@@ -99,8 +99,13 @@ H3_Listener_Config :: struct {
 	get_certificate_user:        rawptr,
 	// Zero is the capsule's 30 s.
 	idle:                        H3_Idle_Config,
-	// How long a handshake and a request may take. Zero is
-	// H3_DEFAULT_TIMEOUT.
+	// How long a handshake may take, and how long a request may: from its
+	// first octet until its handler answered. Zero is H3_DEFAULT_TIMEOUT.
+	// With request_phases off (the default) a request the client never
+	// finished is reset alone, but a request whose handler is still pending
+	// at the deadline closes the whole connection with H3_REQUEST_CANCELLED,
+	// every other request on it included; with phases on, only that
+	// request's stream is reset.
 	handshake_timeout:           time.Duration,
 	request_timeout:             time.Duration,
 	// Per-phase request budgets; disabled by default.
