@@ -10,7 +10,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-1 A request watchdog beyond the HTTP/1.1 bound
 
-**Today:** this is split. The bound is built (see [migration.md](migration.md)): an HTTP/1.1 connection whose handler holds a request is watched for a reset (which ends the request) and for the end of the client's side (the response is still written, then the connection closes), and `response_deadline` (`src/server.odin`) is honoured on HTTP/1.1 as on HTTP/2 and HTTP/3 (503 before the head, abort after). Any further watchdog API is not built.
+**Today:** this is split. The bound is built (see [migration.md](migration.md)): an HTTP/1.1 connection whose handler holds a request is watched for a reset (which ends the request) and for the end of the client's side (the response is still written, then the connection closes), and `response_deadline` (`src/server.odin`) is honoured on HTTP/1.1 and HTTP/2 (503 before the head, abort after). On HTTP/3 the call returns nil and changes nothing. The wait for the head is `H3_Listener_Config.request_timeout`, and nothing bounds the response after the head. Any further watchdog API is not built.
 
 **Decision (2026-12):** "watch for disconnect while a handler holds a fully read H1 request; response_deadline on HTTP/1.1". Nothing past that bound is planned.
 
@@ -50,7 +50,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-28 HTTP/1.1 trailers
 
-**Today:** HTTP/1.1 request trailers are parsed, validated and dropped (`request_trailers` returns nil, `src/server.odin`); `response_trailers` works on HTTP/2 and HTTP/3 only; the client does not expose response trailers.
+**Today:** HTTP/1.1 request trailers are parsed, validated and dropped (`request_trailers` returns nil, `src/server.odin`); `response_trailers` works on HTTP/2 only and returns `.Unsupported_Operation` on HTTP/1.1 and HTTP/3 (`src/server.odin`). The HTTP/3 capsule can encode a trailer section; the server facade does not send one. The client does not expose response trailers.
 
 **Decision (2026-12):** "h1 trailers: expose request trailers (server) and response trailers (client); server sends response trailers on chunked responses when request had TE: trailers (dropped for HEAD/length-framed)".
 
