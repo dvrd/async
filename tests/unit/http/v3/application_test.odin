@@ -1421,16 +1421,31 @@ h3_phase_qpack_feedback_backpressure_cannot_retain_application_ownership :: proc
 }
 
 @(test)
-h3_phase_disabled_preserves_legacy_pending_connection_deadline :: proc(t: ^testing.T) {
+// With request phases off, a dispatched request whose handler has not
+// answered by request_timeout is reset alone (H3_REQUEST_CANCELLED) and
+// released, as HTTP/2's response_timeout resets only its stream; the
+// connection and the other requests on it go on. It closed the whole
+// connection before.
+h3_phase_disabled_resets_only_the_pending_request_at_its_deadline :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 	defer qpack_transport_destroy(&s.qpack)
-	slot := &s.in_streams[0]
-	slot.used = true
-	slot.dispatched = true
-	slot.request.deadline = time.time_add(time.now(), -time.Second)
-	testing.expect(t, !live_prepare_response(s, slot) && s.timeout_closing && slot.released)
+	late := &s.in_streams[0]
+	late.used = true
+	late.dispatched = true
+	late.id = 0
+	late.request.deadline = time.time_add(time.now(), -time.Second)
+	other := &s.in_streams[1]
+	other.used = true
+	other.dispatched = true
+	other.id = 4
+	other.request.deadline = time.time_add(time.now(), time.Hour)
+	testing.expect(t, live_prepare_response(s, late), "the connection goes on")
+	testing.expect(t, late.released && late.discard, "the late request is released")
+	testing.expect(t, !s.timeout_closing && !s.draining && !s.dead, "no connection close")
+	testing.expect(t, live_prepare_response(s, other) && !other.released, "the other request is untouched")
+	live_release(s, other)
 }
 
 @(test)

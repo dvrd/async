@@ -159,8 +159,15 @@ peer_close_worker :: proc(s: ^Peer_Close_Server) {
 	}
 }
 
+// A request whose handler is still pending at the listener's request_timeout
+// (phases off) is reset alone, H3_REQUEST_CANCELLED: the client sees that
+// request fail with .Peer_Reset well before its own deadline, the handler's
+// release runs once, and the lane stays alive for the next request. Before,
+// the listener closed the whole connection and the client saw .Network with
+// a dead lane. The authenticated close itself is covered by
+// h3_client_close_wire_preserves_FIN_completion_and_ignores_forgery.
 @(test)
-h3_client_authenticated_peer_close_ends_pending_request_before_deadline :: proc(t: ^testing.T) {
+h3_client_pending_request_past_the_server_deadline_is_reset_alone :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 15 * time.Second)
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
@@ -208,11 +215,11 @@ h3_client_authenticated_peer_close_ends_pending_request_before_deadline :: proc(
 		roots.roots[:roots.count],
 		time.time_add(time.now(), 4 * time.Second),
 	)
-	testing.expect_value(t, result.error, .Network)
+	testing.expect_value(t, result.error, .Peer_Reset)
 	testing.expect(t, time.tick_diff(started, time.tick_now()) < 2 * time.Second)
 	testing.expect(t, result.sent && sync.atomic_load(&server.polls) > 0)
 	testing.expect_value(t, sync.atomic_load(&server.releases), 1)
-	testing.expect(t, pool.slots[0].client != nil && pool.slots[0].client.dead)
+	testing.expect(t, pool.slots[0].client != nil && !pool.slots[0].client.dead, "the lane lives on")
 	pool_close(pool)
 	pool_close(pool)
 	testing.expect(t, pool.slots[0].client == nil)

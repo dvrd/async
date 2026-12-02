@@ -101,11 +101,11 @@ H3_Listener_Config :: struct {
 	idle:                        H3_Idle_Config,
 	// How long a handshake may take, and how long a request may: from its
 	// first octet until its handler answered. Zero is H3_DEFAULT_TIMEOUT.
-	// With request_phases off (the default) a request the client never
-	// finished is reset alone, but a request whose handler is still pending
-	// at the deadline closes the whole connection with H3_REQUEST_CANCELLED,
-	// every other request on it included; with phases on, only that
-	// request's stream is reset.
+	// A request past it, whether the client never finished it or its
+	// handler has not answered, is reset alone (H3_REQUEST_CANCELLED) and
+	// released, as HTTP/2's response_timeout resets only its stream; the
+	// connection and its other requests go on. With request_phases on, each
+	// phase's budget bounds the request instead, the same way.
 	handshake_timeout:           time.Duration,
 	request_timeout:             time.Duration,
 	// Per-phase request budgets; disabled by default.

@@ -1072,12 +1072,19 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		return true
 	}
 
+	// A dispatched request whose handler has not answered by the deadline:
+	// its stream alone is reset and the request released, as an unfinished
+	// request above and a request past its phase budget are. The other
+	// requests on the connection go on.
 	if slot.refused == 0 &&
 	   !s.config.request_phases.enabled &&
 	   !slot.extended &&
 	   time.diff(time.now(), slot.request.deadline) <= 0 {
-		live_deadline_close(s)
-		return false
+		if !live_stream_reset(s, slot, .H3_Request_Cancelled) {
+			return false
+		}
+
+		return live_cancel_request(s, slot)
 	}
 
 	if slot.request.early && s.complete && !slot.early_policy_checked {
