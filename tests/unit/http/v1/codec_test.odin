@@ -466,6 +466,30 @@ response_fields_refuse_malformed_lines_and_lengths :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
+// RFC 9110 section 2.5: a later HTTP/1.x request is processed as HTTP/1.1,
+// its version kept as sent; a later HTTP/1.x response is read as HTTP/1.1.
+@(test)
+later_minor_version_is_served_as_1_1 :: proc(t: ^testing.T) {
+	storage: [8]http.Header
+	head, status := request_head_decode("GET / HTTP/1.2\r\nHost: a.example\r\n\r\n", storage[:])
+	testing.expect_value(t, status, http.HTTP_Status.None)
+	testing.expect_value(t, head.version, "HTTP/1.2")
+	head, status = request_head_decode_framed("POST / HTTP/1.2\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\n\r\n", storage[:])
+	testing.expect(t, status == .None && head.chunked)
+
+	wire := "HTTP/1.2 200 OK\r\nContent-Length: 2\r\n\r\nok"
+	response, consumed, error := response_header_decode(transmute([]u8)wire)
+	testing.expect(t, error == nil && consumed == len(wire) - 2 && response.status == 200)
+	testing.expect_value(t, response.version, "HTTP/1.1")
+	reusable, reuse_error := response_reuse_allowed(&response, "GET")
+	testing.expect(t, reusable && reuse_error == nil)
+
+	for bad in ([]string{"HTTP/2.0 200 OK\r\n\r\n", "HTTP/0.9 200 OK\r\n\r\n", "HTTP/1.x 200 OK\r\n\r\n"}) {
+		_, _, bad_error := response_header_decode(transmute([]u8)bad)
+		testing.expectf(t, bad_error == .Invalid_Status, "%q: %v", bad, bad_error)
+	}
+}
+
 // RFC 9112 section 3.2: the absolute-form's authority replaces Host, and the
 // asterisk-form of OPTIONS names no resource.
 @(test)
@@ -1387,7 +1411,9 @@ REQUESTS :: [?]Request_Case {
 	{"legacy duplicate Host", "GET / HTTP/1.0\r\nHost: a.example\r\nHost: a.example\r\n\r\n", 400},
 	{"legacy transfer coding", "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", 400},
 	{"unsupported version", "GET / HTTP/2.0\r\nHost: example.com\r\n\r\n", 505},
-	{"unsupported minor version", "GET / HTTP/1.2\r\nHost: example.com\r\n\r\n", 505},
+	{"later minor version", "GET / HTTP/1.2\r\nHost: example.com\r\n\r\n", 0},
+	{"later minor version without Host", "GET / HTTP/1.9\r\n\r\n", 400},
+	{"version 0.9", "GET / HTTP/0.9\r\nHost: example.com\r\n\r\n", 505},
 	{"malformed version", "GET / HTTP/1.10\r\nHost: example.com\r\n\r\n", 400},
 	{"lowercase version", "GET / http/1.1\r\nHost: example.com\r\n\r\n", 400},
 	{"leading empty line", "\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", 0},

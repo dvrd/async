@@ -438,6 +438,8 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "1xx skipped", response = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
 		{name = "close asked", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", status = 200, length = 2, body = "ok"},
 		{name = "http/1.0", response = "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok"},
+		// RFC 9110 section 2.5: a later HTTP/1.x is read as HTTP/1.1.
+		{name = "http/1.2", response = "HTTP/1.2 200 OK\r\nContent-Length: 2\r\n\r\nok", status = 200, length = 2, body = "ok", reusable = true},
 		{name = "surplus", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA", status = 200, length = 2, body = "ok", prefetch = "EXTRA"},
 		{name = "too many 1xx", response = strings.repeat("HTTP/1.1 102 Processing\r\n\r\n", 8, context.temp_allocator), error = .Capacity, failure = .Too_Many_Informational},
 		{name = "duplicate length", response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok", error = protocol_failed(), failure = .Conflicting_Framing},

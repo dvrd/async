@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.10.0`. The sections down to the `v0.10.0` heading landed after it, so a consumer moving its pin from `v0.10.0` to the next release needs those.
 
+### HTTP/1.2 through HTTP/1.9 are processed as HTTP/1.1
+
+RFC 9110 section 2.5: a recipient SHOULD process a message with a higher minor version as the highest minor version it conforms to. The HTTP/1 server answered `GET / HTTP/1.2` with 505 and the client refused `HTTP/1.2 200 OK` with `.Invalid_Status`. The server now serves such a request as HTTP/1.1 and answers `HTTP/1.1`; the handler sees the version as sent in `request.version` (`v1.Request_Head.version`). The client reads such a response as HTTP/1.1, and its `version` is `"HTTP/1.1"`. HTTP/0.9, HTTP/2.0 and other majors keep their 505 or `.Invalid_Status`. **Hosts check:** a handler that compares `request.version` with `"HTTP/1.1"` should treat any version other than `"HTTP/1.0"` as 1.1.
+
 ### An HTTP/1.1 response with status 600-999 reaches the caller
 
 RFC 9110 section 15 says a client SHOULD process a status outside 100..599 as a 5xx. The HTTP/1.1 client failed the exchange with `.Invalid_Status` on a three-digit 600-999; it now delivers the response with its code as sent, framed like any 5xx (`v1.response_header_decode`, `v1.response_reuse_allowed` take 100-999). 000-099 and anything but three digits still fail. **Hosts check:** a caller that switches on the status sees codes above 599 and should treat them as server errors.

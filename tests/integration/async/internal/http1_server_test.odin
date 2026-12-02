@@ -507,6 +507,24 @@ h1_server_frames_length_and_keeps_alive :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.failure, nil)
 }
 
+// RFC 9110 section 2.5: an HTTP/1.2 request is served as HTTP/1.1, keep-alive
+// included, and the answer says HTTP/1.1.
+@(test)
+h1_server_serves_a_later_minor_version_as_1_1 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "hello"
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /one HTTP/1.2\r\nHost: a\r\n\r\nGET /two HTTP/1.9\r\nHost: a\r\n\r\n")
+		response := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+		expect_bytes(t, client, response)
+		expect_bytes(t, client, response)
+	})
+	testing.expect_value(t, f.requests, 2)
+	testing.expect_value(t, f.failure, nil)
+}
+
 // Two pipelined requests arrive together and the first handler takes longer
 // than head_timeout and idle_timeout. The second request's bytes were
 // buffered all along, but its head and idle deadlines start when it is taken

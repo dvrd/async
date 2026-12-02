@@ -64,6 +64,11 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 
 	head.status = status
 	head.version = cast(string)src[:8]
+	// A later HTTP/1.x response is processed as HTTP/1.1 (RFC 9110 section
+	// 2.5).
+	if head.version != HTTP_VERSION && head.version != HTTP_VERSION_1_0 {
+		head.version = HTTP_VERSION
+	}
 
 	for i := line_end + 2; i + 2 < consumed; i += 1 {
 		if src[i] == 13 && src[i + 1] == 10 && (src[i + 2] == ' ' || src[i + 2] == '\t') {
@@ -87,7 +92,7 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 // is taken as an empty reason phrase, as most clients do.
 // The status is 100-999.
 response_status_decode :: proc(line: string) -> (int, http.Error) {
-	if len(line) < 12 || (line[:8] != "HTTP/1.1" && line[:8] != "HTTP/1.0") || line[8] != ' ' {
+	if len(line) < 12 || (line[:8] != HTTP_VERSION_1_0 && !version_minor_above_0(line[:8])) || line[8] != ' ' {
 		return 0, .Invalid_Status
 	}
 	if len(line) > 12 && line[12] != ' ' {
@@ -583,7 +588,8 @@ HTTP_VERSION :: "HTTP/1.1"
 
 // Borrowed wire fields; caller owns raw bytes and header storage.
 Request_Head :: struct {
-	// version is "HTTP/1.1" or "HTTP/1.0". A 1.0 peer understands neither
+	// version is "HTTP/1.0" or "HTTP/1.1", or a later HTTP/1.x as sent, which
+	// is served as HTTP/1.1 (RFC 9110 section 2.5). A 1.0 peer understands neither
 	// chunked framing nor interim responses and closes after one exchange
 	// unless the driver implements its keep-alive extension.
 	//
@@ -659,6 +665,12 @@ request_head_length :: proc(raw: string) -> int {
 	return length
 }
 
+// Whether version is HTTP/1.x with x >= 1, which a recipient processes as
+// HTTP/1.1 (RFC 9110 section 2.5).
+version_minor_above_0 :: proc(version: string) -> bool {
+	return request_version_known(version) && version[5] == '1' && version[7] >= '1'
+}
+
 @(private)
 request_version_known :: proc(version: string) -> bool {
 	return(
@@ -717,7 +729,10 @@ request_head_decode_framed :: proc(
 		return
 	}
 	version := line[last_space + 1:]
-	if version != HTTP_VERSION && version != HTTP_VERSION_1_0 {
+	// HTTP/1.2 through HTTP/1.9 are served as HTTP/1.1, the highest minor
+	// version of the major this server conforms to (RFC 9110 section 2.5); the
+	// version string stays as sent.
+	if version != HTTP_VERSION_1_0 && !version_minor_above_0(version) {
 		if request_version_known(version) {
 			status = .HTTP_Version_Not_Supported
 		}
