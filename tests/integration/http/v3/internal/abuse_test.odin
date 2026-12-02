@@ -1844,3 +1844,86 @@ h3_hundred_concurrent_requests_reach_their_handlers :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.transport.peer_bidi_streams, u64(REQUEST_STREAMS) + 1)
 	testing.expect(t, quic.stream_admission(&c.transport, u64(4 + 4 * REQUEST_STREAMS)) != .None, "a stream past the limit was admitted")
 }
+
+
+// RFC 9000 section 10.2.1: a connection in the closing state answers the
+// peer's packets with its CONNECTION_CLOSE. The listener keeps a connection it
+// closed in its slot until quic.drain_complete: when the first close is lost,
+// the client's next packet brings it again, so the client learns the code at
+// once instead of waiting out its idle timeout. The slot is freed once the
+// closing period (three probe timeouts) ends.
+@(test)
+h3_closed_connection_resends_its_close_until_drained :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = abuse_handler,
+		on_request_user      = server,
+		idle                 = {timeout = 30 * time.Second},
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	c := abuse_connect(t, server, pool, port, roots)
+	peer: ^Live
+	for p in server.listener.peers {
+		if p != nil && p.adopted {
+			peer = p
+		}
+	}
+	if !testing.expect(t, peer != nil) {
+		return
+	}
+	// A closing period of about 1.6 s, long enough to watch on loopback.
+	peer.transport.model.smoothed_rtt = 500
+	peer.transport.model.rttvar = 0
+	die(peer, "test close")
+
+	// The close is lost: what reaches the client's socket now is dropped unread.
+	buf: [4096]u8
+	lost := false
+	for deadline := time.tick_add(time.tick_now(), 100 * time.Millisecond); time.tick_diff(time.tick_now(), deadline) > 0; {
+		n, _, e := net.recv_udp(c.socket, buf[:])
+		lost ||= e == nil && n > 0
+	}
+	testing.expect(t, lost, "the server sent no close")
+	_, _, closed := quic.peer_close(&c.transport)
+	testing.expect(t, !closed)
+
+	// The client's next packet is answered with the close.
+	abuse_drive(c, true)
+	for deadline := time.tick_add(time.tick_now(), time.Second); !closed && time.tick_diff(time.tick_now(), deadline) > 0; {
+		listener_step(&server.listener)
+		abuse_drive(c, false)
+		_, _, closed = quic.peer_close(&c.transport)
+	}
+	code, application, _ := quic.peer_close(&c.transport)
+	testing.expectf(t, closed && application && code == u64(Error_Code.H3_Internal_Error), "peer close: %v %v %#x", closed, application, code)
+	still := false
+	for p in server.listener.peers {
+		still ||= p == peer
+	}
+	testing.expect(t, still, "the closing connection left its slot early")
+	testing.expect_value(t, listener_occupied(&server.listener), 0)
+
+	// The closing period ends and the slot is freed.
+	for deadline := time.tick_add(time.tick_now(), 5 * time.Second); still && time.tick_diff(time.tick_now(), deadline) > 0; {
+		listener_step(&server.listener)
+		still = false
+		for p in server.listener.peers {
+			still ||= p != nil
+		}
+	}
+	testing.expect(t, !still, "the closing connection was never freed")
+}

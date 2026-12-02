@@ -613,10 +613,15 @@ live_die :: proc(state: ^Live, site: string, failure: Error, code: Error_Code) {
 }
 
 // Closes an established connection with an application error and writes the
-// packet that says so. A transport that has already failed or closed refuses,
-// and nothing is sent.
+// packet that says so. A transport that has already failed sends its own
+// CONNECTION_CLOSE, with its transport error, instead; one that closed or
+// drains refuses, and nothing is sent.
 live_close_notify :: proc(state: ^Live, code: Error_Code) {
-	if !state.adopted || quic.close_with_application_error(&state.transport, u64(code)) != .None {
+	if !state.adopted {
+		return
+	}
+
+	if quic.close_with_application_error(&state.transport, u64(code)) != .None && state.transport.phase != .Failed {
 		return
 	}
 
@@ -646,6 +651,54 @@ die_num :: proc(state: ^Live, label: string, value: u64) {
 	state.dead = true
 }
 
+// A connection this server ended keeps its closing state (RFC 9000 section
+// 10.2) until quic.drain_complete, about three probe timeouts: the listener
+// keeps it in its slot, gives it the peer's datagrams and sends what the
+// transport owes, the retained CONNECTION_CLOSE on the 1st, 2nd, 4th, ...
+// datagram (section 10.2.1). A lost close then costs the peer one round trip,
+// not its idle timeout. A newcomer may take the slot.
+live_closing :: proc(state: ^Live) -> bool {
+	return(
+		state != nil &&
+		state.dead &&
+		state.adopted &&
+		(state.transport.phase == .Draining || state.transport.phase == .Failed) &&
+		!quic.drain_complete(&state.transport, transport_now()) \
+	)
+}
+
+// A datagram for a connection in its closing state.
+live_closing_ingest :: proc(state: ^Live, datagram: []u8) {
+	if !live_closing(state) {
+		return
+	}
+
+	_ = quic.ingest(&state.transport, transport_now(), state.transport.model.path, datagram)
+	live_closing_send(state)
+}
+
+// Sends what a closing connection owes: a datagram the socket held back, then
+// the CONNECTION_CLOSE when it is due again.
+live_closing_send :: proc(state: ^Live) {
+	if !udp_flush(state.socket, &state.pending_output) {
+		return
+	}
+
+	packet: [1200]u8
+	n, to, _ := application_pump(&state.transport, state.migration_ready, state.peer, transport_now(), packet[:])
+
+	if n > 0 {
+		_ = udp_submit(
+			state.socket,
+			&state.pending_output,
+			packet[:n],
+			to,
+			quic.output_ecn(&state.transport),
+			&state.transport,
+		)
+	}
+}
+
 // Gives back the handshake reservation, once. Safe to call again.
 live_handshake_release :: proc(state: ^Live) {
 	if state == nil || !state.handshake_held {
@@ -661,12 +714,28 @@ live_close :: proc(state: ^Live) {
 	if state == nil {
 		return
 	}
-	live_handshake_release(state)
+	live_release_application(state)
 
 	if state.have_socket {
 		net.close(state.socket)
 		state.have_socket = false
 	}
+
+	if state.adopted || state.early_started {
+		quic.connection_destroy(&state.transport)
+		state.adopted = false
+		state.early_started = false
+	}
+
+	live_reset_release(state)
+}
+
+// Gives back everything of a connection but its transport, socket and reset
+// lease: the handshake reservation, TLS and QPACK state, and its requests to
+// the application. A connection in its closing state (live_closing) needs no
+// more; live_close does the rest. Safe to call again.
+live_release_application :: proc(state: ^Live) {
+	live_handshake_release(state)
 
 	if state.tls_ready {
 		tls.server_handshake_destroy(&state.owner)
@@ -683,13 +752,6 @@ live_close :: proc(state: ^Live) {
 		live_slot_free(state, &slot)
 	}
 
-	if state.adopted || state.early_started {
-		quic.connection_destroy(&state.transport)
-		state.adopted = false
-		state.early_started = false
-	}
-
-	live_reset_release(state)
 	qpack_transport_destroy(&state.qpack)
 }
 
@@ -917,6 +979,11 @@ live_step :: proc(state: ^Live) -> bool {
 }
 
 live_ingest :: proc(state: ^Live, datagram: []u8) {
+	if state.dead {
+		live_closing_ingest(state, datagram)
+		return
+	}
+
 	if !live_timing_tick(state) {
 		return
 	}
@@ -2477,7 +2544,7 @@ listener_occupied :: proc(s: ^Listener) -> int {
 	count := 0
 
 	for p in s.peers {
-		if p != nil {
+		if p != nil && !p.dead {
 			count += 1
 		}
 	}
@@ -2489,7 +2556,7 @@ listener_address_count :: proc(s: ^Listener, from: net.Endpoint) -> int {
 	count := 0
 
 	for p in s.peers {
-		if p != nil && p.have_peer && p.peer.address == from.address {
+		if p != nil && !p.dead && p.have_peer && p.peer.address == from.address {
 			count += 1
 		}
 	}
@@ -2685,7 +2752,9 @@ listener_refuse :: proc(s: ^Listener, packet: []u8, from: net.Endpoint, metadata
 listener_evict :: proc(s: ^Listener, victim: int) {
 	p := s.peers[victim]
 
-	if p.adopted {
+	if p.dead {
+		// A connection in its closing state: it was already told.
+	} else if p.adopted {
 		if !p.dead {
 			live_goaway_now(p)
 			live_close_notify(p, .H3_No_Error)
@@ -2976,6 +3045,15 @@ listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: 
 			write = true
 		}
 
+		// A connection in its closing state wakes the listener when that ends.
+		if live_closing(p) {
+			if timer := quic.connection_timer(&p.transport, now); timer.armed {
+				note(&earliest, timer.at)
+			}
+
+			continue
+		}
+
 		if p.dead {
 			note(&earliest, now)
 			continue
@@ -3248,6 +3326,17 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 						}
 					}
 
+					// A connection in its closing state gives its slot up.
+					if index < 0 {
+						for p, i in s.peers {
+							if p != nil && p.dead {
+								index = i
+								evict = true
+								break
+							}
+						}
+					}
+
 					// A full table gives up its stalest unfinished handshake.
 					// A draining listener gives nothing up to answer a refusal.
 					if index < 0 && !s.draining {
@@ -3384,6 +3473,12 @@ listener_service :: proc(s: ^Listener, complete: bool) {
 
 		if !p.dead && ready {
 			live_send(p)
+		}
+
+		if live_closing(p) {
+			live_release_application(p)
+			live_closing_send(p)
+			continue
 		}
 
 		if !live_timing_tick(p) || p.dead || p.adopted && quic.drain_complete(&p.transport, transport_now()) {
