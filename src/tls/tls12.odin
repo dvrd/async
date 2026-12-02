@@ -103,6 +103,15 @@ tls12_server_hello_accept :: proc(conn: ^Conn, message: []u8) -> Error {
 	return {}
 }
 
+// The negotiated parameters of a TLS 1.2 connection. Cipher_Suite holds
+// the TLS 1.3 suites and its tables are indexed by every member, so the
+// TLS 1.2 suite stays in conn.tls12.cipher (Connection_State.tls12_cipher_suite)
+// and cipher_suite is left zero.
+@(private)
+tls12_server_parameters :: proc(conn: ^Conn) -> Server_Hello {
+	return {random = conn.tls12.server_random, version = TLS12_VERSION}
+}
+
 @(private)
 tls12_hello_error_map :: proc(err: TLS12_Hello_Error) -> Error {
 	switch err {
@@ -295,11 +304,7 @@ tls12_client_establish :: proc(conn: ^Conn) -> Error {
 		return handshake_fail(conn, verified)
 	}
 
-	conn.server_parameters = {
-		random       = conn.tls12.server_random,
-		version      = TLS12_VERSION,
-		cipher_suite = cast(Cipher_Suite)conn.tls12.cipher,
-	}
+	conn.server_parameters = tls12_server_parameters(conn)
 	clear_ephemeral_keys(&conn.ephemeral)
 	tls12_prefix_release(conn)
 	conn.application.initialized = true

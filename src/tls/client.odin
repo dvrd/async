@@ -407,7 +407,14 @@ engine_dial :: proc(
 Connection_State :: struct {
 	handshake_complete: bool,
 	version:            u16,
+	// The TLS 1.3 suite. Zero after the TLS 1.2 fallback (version is
+	// TLS12_VERSION): Cipher_Suite's tables are indexed by every member, and
+	// the TLS 1.2 suite is tls12_cipher_suite.
 	cipher_suite:       Cipher_Suite,
+	// The TLS 1.2 suite (TLS12_ECDHE_RSA_AES128_GCM_SHA256 or
+	// TLS12_ECDHE_ECDSA_AES128_GCM_SHA256) when the connection fell back to
+	// TLS 1.2; zero otherwise.
+	tls12_cipher_suite: u16,
 	server_name:        string,
 	// Borrows fixed Conn storage until failure/close; empty before authentication
 	// and when the server omits ALPN. Does not borrow the server flight.
@@ -423,11 +430,16 @@ connection_state :: proc(conn: ^Conn) -> Connection_State {
 	if conn.phase == .Established && conn.handshake_complete {
 		protocol = string(conn.alpn_selected[:conn.alpn_selected_size])
 	}
+	tls12_cipher_suite: u16
+	if conn.tls12.negotiated {
+		tls12_cipher_suite = conn.tls12.cipher
+	}
 	return {
 		handshake_complete = conn.handshake_complete,
 		resumed=conn.handshake_complete&&conn.psk_selected,
 		version = conn.server_parameters.version,
 		cipher_suite = conn.server_parameters.cipher_suite,
+		tls12_cipher_suite = tls12_cipher_suite,
 		server_name = conn.config.server_name,
 		negotiated_protocol = protocol,
 	}

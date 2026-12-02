@@ -1232,6 +1232,31 @@ tls12_server_hello_rejects_offered_early_data :: proc(t: ^testing.T) {
 	}
 }
 
+// Cipher_Suite names the TLS 1.3 suites and its tables are indexed by every
+// member: the parameters of a TLS 1.2 connection leave cipher_suite zero and
+// keep the TLS 1.2 suite in tls12.cipher, which Connection_State reports as
+// tls12_cipher_suite.
+@(test)
+tls12_parameters_keep_cipher_suite_in_range :: proc(t: ^testing.T) {
+	conn := new(Conn)
+	defer free(conn)
+	conn.tls12.negotiated = true
+	conn.tls12.cipher = TLS12_ECDHE_ECDSA_AES128_GCM_SHA256
+	for i in 0 ..< 32 {conn.tls12.server_random[i] = u8(i)}
+	parameters := tls12_server_parameters(conn)
+	testing.expect_value(t, parameters.version, TLS12_VERSION)
+	testing.expect_value(t, parameters.cipher_suite, Cipher_Suite(0))
+	testing.expect(t, !cipher_suite_known(parameters.cipher_suite))
+	testing.expect(t, parameters.random == conn.tls12.server_random)
+	conn.server_parameters = parameters
+	conn.phase = .Established
+	conn.handshake_complete = true
+	state := connection_state(conn)
+	testing.expect_value(t, state.version, TLS12_VERSION)
+	testing.expect_value(t, state.cipher_suite, Cipher_Suite(0))
+	testing.expect_value(t, state.tls12_cipher_suite, TLS12_ECDHE_ECDSA_AES128_GCM_SHA256)
+}
+
 // An established TLS 1.2 connection reading wire with the all-zero key.
 renegotiation_test_read :: proc(t: ^testing.T, wire: []u8) -> (string, Error) {
 	state := Bytes_Test_Transport {
