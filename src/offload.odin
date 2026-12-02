@@ -131,6 +131,10 @@ Offload_Slot :: struct {
 	work:                                    Offload_Work,
 	notification:                            Offload_Notification,
 	resources:                               budget.Lease,
+	// The job's charged allocator for a managed lease, created at
+	// submission (offload_bind_resources); the worker takes it out of the
+	// slot for the run. Zero for an unmanaged job.
+	binding:                                 budget.Binding,
 }
 @(private)
 Offload_Disposal :: struct {
@@ -138,6 +142,8 @@ Offload_Disposal :: struct {
 	notification: Offload_Notification,
 	active:       bool,
 	resources:    budget.Lease,
+	// A binding no worker took: a job disposed of before it was dequeued.
+	binding:      budget.Binding,
 }
 @(thread_local, private)
 _worker_pool: ^Offload_Pool
@@ -294,6 +300,10 @@ offload_submit_scoped :: proc(
 		return {}, .Invalid_Config
 	}
 
+	// A lease taken and then refused is released after the unlock, as a
+	// disposal's is: a release may call the scope's allocator back.
+	refused: budget.Lease
+	defer budget.release(&refused)
 	sync.lock(&p._mu)
 	defer sync.unlock(&p._mu)
 	if p._stopping {
@@ -312,6 +322,14 @@ offload_submit_scoped :: proc(
 	if admission != .None {
 		return {}, admission
 	}
+	binding, bound := offload_bind_resources(p, lease)
+	if bound != .None {
+		// The job never enters the queue: the caller keeps its work and
+		// learns why, instead of a Failed outcome for a function that never
+		// ran.
+		refused = lease
+		return {}, bound
+	}
 	p._free_count -= 1
 	index := p._free[p._free_count]
 	slot := &p._slots[index]
@@ -320,6 +338,7 @@ offload_submit_scoped :: proc(
 	slot.live, slot.leased = true, true
 	slot.work, slot.notification, slot.deadline = work^, notice, deadline
 	slot.resources = lease
+	slot.binding = binding
 	work^ = {}
 
 	if notification != nil {
@@ -493,11 +512,15 @@ offload_worker_loop :: proc(p: ^Offload_Pool) {
 		run := slot.outcome == .Pending
 		slot.running = run
 		work := slot.work
+		binding := slot.binding
+		slot.binding = {}
 		sync.unlock(&p._mu)
 		success := false
 
 		if run {
-			success = offload_run_work(p, work, {p, generation, index})
+			success = offload_run_work(p, work, binding, {p, generation, index})
+		} else {
+			budget.binding_release(&binding)
 		}
 
 		offload_finish_work(p, index, generation, success)
@@ -535,19 +558,15 @@ offload_finish_work :: proc(p: ^Offload_Pool, index: int, generation: u64, succe
 
 // Temporary allocations cannot accumulate across unrelated jobs. Returned data
 // must belong to the work owner, never to this per-call temporary arena.
+// binding is the job's charged allocator (offload_bind_resources), released
+// here once run returns; zero for an unmanaged job.
 @(private)
-offload_run_work :: proc(p: ^Offload_Pool, work: Offload_Work, ctx: Offload_Work_Context) -> bool {
+offload_run_work :: proc(p: ^Offload_Pool, work: Offload_Work, binding: budget.Binding, ctx: Offload_Work_Context) -> bool {
 	backing := p._allocator
-	binding: budget.Binding
-	scope := offload_resources(ctx)
+	binding := binding
 
-	if offload_scope_managed(scope) {
-		owner, error := budget.create(scope)
-		if error != nil {
-			return false
-		}
-		binding = owner
-		backing = budget.allocator(owner)
+	if charged := budget.allocator(binding); charged.procedure != nil {
+		backing = charged
 	}
 
 	defer budget.binding_release(&binding)
@@ -738,6 +757,7 @@ offload_take_disposal_locked :: proc(p: ^Offload_Pool, index: int) -> Offload_Di
 		notification = slot.notification,
 		active       = true,
 		resources    = slot.resources,
+		binding      = slot.binding,
 	}
 
 	generation := slot.generation
@@ -772,6 +792,8 @@ offload_dispose :: proc(p: ^Offload_Pool, disposal: Offload_Disposal) {
 	if disposal.notification.drop != nil {
 		disposal.notification.drop(disposal.notification.data)
 	}
+	binding := disposal.binding
+	budget.binding_release(&binding)
 	lease := disposal.resources
 	budget.release(&lease)
 	_callback_pool = previous
@@ -822,6 +844,40 @@ offload_admit_resources :: proc(p: ^Offload_Pool, requested: budget.Scope, bytes
 	}
 
 	return lease, .None
+}
+
+// The job's charged allocator for a managed lease, created at submission so
+// that a job whose Binding cannot be created never enters the queue: the
+// submit is refused with the cause (Resources_Closed for a scope that closed
+// since the lease, Allocation_Failed for its metadata) instead of the job
+// ending Failed as if its function had run. The binding's metadata comes
+// from the pool's allocator, which the workers' arenas already share; the
+// backing stays the process heap. Called with the pool lock held: creating
+// it retains the scope and allocates one block from the pool's allocator,
+// no scope allocator callback. Zero for an unmanaged lease.
+@(private)
+offload_bind_resources :: proc(p: ^Offload_Pool, lease: budget.Lease) -> (budget.Binding, Offload_Error) {
+	scope := budget.scope_of(lease)
+
+	if !offload_scope_managed(scope) {
+		return {}, .None
+	}
+
+	binding, error := budget.create(scope, {metadata_allocator = p._allocator})
+
+	switch cause in error {
+	case nil:
+		return binding, .None
+	case budget.Scope_Error:
+		if cause == .Closed {
+			return {}, .Resources_Closed
+		}
+	case budget.Allocator_Error:
+	case mem.Allocator_Error:
+		return {}, .Allocation_Failed
+	}
+
+	return {}, .Invalid_Resources
 }
 
 @(private)
