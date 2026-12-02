@@ -113,6 +113,64 @@ dns_open_failure_that_is_not_the_servers_ends_the_query :: proc(t: ^testing.T) {
 	}
 }
 
+// With one reactor slot the second family waits for the first family's socket
+// to close. When the first family has resolved and another socket takes the
+// freed slot before the second family gets it, that family alone ends with
+// Capacity: the query succeeds with the addresses the first family found.
+@(test)
+dns_no_slot_after_one_family_resolved_ends_that_family_alone :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		r: Runtime
+		assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+		defer destroy(&r)
+		task := Task {
+			resume = proc(_: rawptr) -> Resume_Result {return .Done},
+		}
+
+		assert(register(&r, &task) == nil)
+		s: DNS_Test_State
+		config := DNS_Config {
+			nameservers     = []net.Endpoint{{net.IP4_Loopback, 53001}},
+			ids             = s.ids[:],
+			max_queries     = 4,
+			rounds          = 1,
+			attempt_timeout = time.Second,
+			max_messages    = 4,
+		}
+		work := DNS_Workspace{s.tx[:], s.rx[:], s.aliases[:], s.results[:]}
+		e := begin_dns(&r, &task, &s.q, "test.invalid", 443, .Both_A_First, config, work, deadline_after(&r, time.Second))
+		testing.expect_value(t, e.status, DNS_Status.Success)
+		// A holds the one slot; AAAA waits for it.
+		testing.expect(t, s.q._lanes[0]._phase == .Sending)
+		testing.expect(t, s.q._lanes[1]._phase == .Empty)
+		testing.expect_value(t, r.reactor.free_count, 0)
+		// A answers with one address, as dns_lane_answer records it, and its
+		// socket closes.
+		s.results[0] = {DNS_Fake_V4, 443}
+		s.q._count = 1
+		s.q._lanes[0]._first, s.q._lanes[0]._count = 0, 1
+		dns_lane_end(&s.q, 0, {})
+		testing.expect_value(t, r.reactor.free_count, 1)
+		// Another socket of the task takes the freed slot before AAAA does.
+		taken, bind_error := bind_udp(&r, &task, {net.IP4_Loopback, 0})
+		testing.expect_value(t, bind_error, nil)
+		defer _ = close(taken)
+		testing.expect_value(t, r.reactor.free_count, 0)
+		// AAAA's step opens its socket: no slot, and A is no longer live.
+		testing.expect(t, dns_lane_step(&s.q, 1))
+		testing.expect(t, s.q._lanes[1]._phase == .Done)
+		testing.expect_value(t, s.q._lanes[1]._error.status, DNS_Status.Network)
+		testing.expect_value(t, s.q._lanes[1]._error.cause, Error(General_Error.Capacity))
+		testing.expect(t, dns_settle(&s.q))
+		testing.expect_value(t, s.q._error.status, DNS_Status.Success)
+		results := dns_results(&s.q)
+		testing.expect_value(t, len(results), 1)
+		if len(results) == 1 {
+			testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V4, 443})
+		}
+	}
+}
+
 // A nameserver on loopback that the test answers by hand, question by question.
 DNS_Fake :: struct {
 	socket:   net.UDP_Socket,

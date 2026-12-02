@@ -604,8 +604,9 @@ dns_lane_open :: proc(q: ^DNS_Query, i: int) {
 }
 
 // A failure of this one server alone (skip) leaves the family's question live
-// for the next server. A family out of query IDs ends with Limit. Every other
-// failure ends the query.
+// for the next server. A family out of query IDs ends with Limit, and one that
+// finds no reactor slot once the other family has ended ends alone with
+// Capacity. Every other failure ends the query.
 dns_open_server :: proc(q: ^DNS_Query, i: int) -> (error: DNS_Error, skip: bool) {
 	l := &q._lanes[i]
 	if reactor_now(&q._runtime.reactor) >= q._deadline.at {
@@ -622,11 +623,18 @@ dns_open_server :: proc(q: ^DNS_Query, i: int) -> (error: DNS_Error, skip: bool)
 	sync.unlock(&r.scheduler.mu)
 	sync.unlock(&r.reactor.mu)
 	// Each family holds a socket. Without a free slot for the second, it waits
-	// for the first family's to close, and the families are asked in turn.
+	// for the first family's to close, and the families are asked in turn. A
+	// family that finds no slot once the other has ended ends alone: the
+	// addresses the other found stand, and dns_settle ends the query.
 	if admission == General_Error.Capacity && q._lane_count == 2 {
-		if dns_lane_live(&q._lanes[1 - i]) {
+		other := &q._lanes[1 - i]
+		if dns_lane_live(other) {
 			l._phase = .Empty
 			return {}, false
+		}
+		if other._phase == .Done {
+			dns_lane_end(q, i, {status = .Network, cause = admission})
+			return l._error, false
 		}
 	}
 	if admission != nil {
