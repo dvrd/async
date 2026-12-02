@@ -1114,41 +1114,28 @@ ws_session_ends_a_peer_that_answers_no_ping :: proc(t: ^testing.T) {
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 1500 * time.Millisecond, ping_interval = 50 * time.Millisecond, close_timeout = 200 * time.Millisecond})
+	// The timeouts are far away and the test passes each deadline by hand, so
+	// no assertion depends on how fast the machine runs.
+	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 60 * time.Second, ping_interval = 30 * time.Second, close_timeout = 60 * time.Second})
 	defer ws_session_destroy(&s)
 
-	// Every phase has a wide margin over the timeouts, and the clock decides
-	// what a slow machine may still assert.
-	start := time.tick_now()
-	pings := 0
-	for time.tick_since(start) < 400 * time.Millisecond {
-		_ = ws_session_resume(&s)
-		time.sleep(20 * time.Millisecond)
-	}
 	_ = ws_session_resume(&s)
-	still_before_idle := time.tick_since(start) < 1200 * time.Millisecond
-	for {
+	idle := s._idle
+	expired := Deadline{at = 1, epoch = r.epoch}
+	for _ in 0..<2 {
+		s._ping_at = expired
+		_ = ws_session_resume(&s)
 		header, _, ok := ws_memory_next(&m)
-		if !ok {
-			break
-		}
-		testing.expect_value(t, header.opcode, websocket.Opcode.Ping)
-		pings += 1
-	}
-	testing.expectf(t, pings >= 2, "%d Pings went out to the silent peer", pings)
-	if still_before_idle {
+		testing.expect(t, ok && header.opcode == .Ping, "a Ping went out to the silent peer")
 		testing.expect(t, !m.aborted && !m.finished, "the session is still open")
-	} else {
-		log.warn("the machine overslept the idle window; skipping the still-open check")
+		testing.expect_value(t, s._phase, WS_Phase.Open)
+		testing.expect_value(t, s._idle, idle)
 	}
 
-	// Past the idle deadline: Close 1001, then the close timeout.
-	for time.tick_since(start) < 1800 * time.Millisecond {
-		time.sleep(20 * time.Millisecond)
-	}
+	s._idle = expired
 	_ = ws_session_resume(&s)
 	ws_expect_close_code(t, &m, 1001)
-	time.sleep(400 * time.Millisecond)
+	s._close_deadline = expired
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect(t, m.aborted)
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Timeout)
