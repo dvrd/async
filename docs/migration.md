@@ -176,6 +176,10 @@ A `Server_Async_Conn` whose client sent nothing before `handshake_timeout` faile
 
 A server with `Server_Handshake_Config.tickets` issued a NewSessionTicket after every SHA-256 handshake, including to a client whose ClientHello carried no `psk_key_exchange_modes` or listed `psk_ke` alone, which cannot use the ticket: RFC 8446 section 4.2.9 says a server SHOULD NOT send one, and Go's server does not. Such a handshake now completes without resumption state (no ticket is built, sealed or queued). The TCP client sends `psk_dhe_ke` when `remember_tickets` is set and the QUIC client always does, so a client of this library that stores tickets still gets them. **Hosts check:** a test whose synthetic ClientHello expects a ticket adds `psk_key_exchange_modes` with `psk_dhe_ke`.
 
+### session_cache_put keeps a session that is the cache's own slot
+
+`session_cache_lookup` returns a pointer into the cache. Putting that pointer back (a `Config.session` set from a lookup, with `client_session_cache` on the same cache, after a NewSessionTicket) cleared the slot before copying it and stored the cleared struct, so the new ticket was lost and every later connection to that name did a full handshake. The put now leaves such a slot as it is and only marks it most recent. **Hosts check:** nothing.
+
 ### A refused NewSessionTicket leaves Config.session as it was
 
 With `Config.session` set and `remember_tickets` on, a NewSessionTicket the client refuses (lifetime 0, which RFC 8446 section 4.6.1 says to discard; a lifetime over seven days; a malformed body) left the session's ticket alone but still relabelled it with this connection's `verified`, `peer_not_after`, `roots_identity`, client identity and ALPN, and put it in `client_session_cache`. A session an `insecure_skip_verify` connection had stored could so become `verified` and be resumed by a verifying connection. A refused ticket now changes nothing: the session keeps the labels of the connection that stored it and is not put in the cache. **Hosts check:** nothing.

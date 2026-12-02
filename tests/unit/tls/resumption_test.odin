@@ -376,6 +376,51 @@ resumption_refused_ticket_leaves_the_borrowed_session_alone :: proc(t: ^testing.
 	crypto.zero_explicit(&before, size_of(before))
 }
 
+// session_cache_lookup returns the slot itself; putting that slot back (with
+// a newer ticket written through it) keeps it instead of clearing the slot
+// before the copy and storing the cleared struct.
+@(test)
+session_cache_put_of_the_slot_itself_keeps_the_ticket :: proc(t: ^testing.T) {
+	cache: Session_Cache
+	defer session_cache_clear(&cache)
+	session: Session
+	defer session_clear(&session)
+	master: [32]u8
+	for i in 0 ..< 32 {
+		master[i] = 0x66
+	}
+	body := [?]u8{
+		0, 0, 0, 100,
+		0, 0, 0, 9,
+		1, 7,
+		0, 4, 1, 2, 3, 4,
+		0, 0,
+	}
+	message: [4 + len(body)]u8
+	message[0] = NEW_SESSION_TICKET_TYPE
+	message[3] = u8(len(body))
+	copy(message[4:], body[:])
+	testing.expect(t, session_remember(&session, master, message[:], "example.com", time.now()))
+	testing.expect(t, session_cache_put(&cache, &session))
+
+	found := session_cache_lookup(&cache, "example.com", time.now())
+	testing.expect(t, found != nil)
+	if found == nil {
+		return
+	}
+	message[4 + 15] = 9
+	testing.expect(t, session_remember(found, master, message[:], "example.com", time.now()))
+	testing.expect(t, session_cache_put(&cache, found))
+	again := session_cache_lookup(&cache, "example.com", time.now())
+	testing.expect(t, again == found)
+	testing.expect(t, again != nil && again.usable)
+	testing.expect(t, again != nil && bytes.equal(again.ticket[:again.ticket_len], []u8{1, 2, 3, 9}))
+	copied: Session
+	defer session_clear(&copied)
+	testing.expect(t, session_cache_get(&cache, "example.com", time.now(), &copied))
+	testing.expect(t, bytes.equal(copied.ticket[:copied.ticket_len], []u8{1, 2, 3, 9}))
+}
+
 @(test)
 resumption_ticket_remember_refuses_early_data :: proc(t: ^testing.T) {
 	conn := new(Conn)

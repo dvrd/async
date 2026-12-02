@@ -215,10 +215,14 @@ session_cache_put :: proc(cache: ^Session_Cache, session: ^Session) -> bool {
 	if slot < 0 {
 		return false
 	}
-	if cache.live[slot] {
-		session_clear(&cache.slots[slot])
+	// session may be the slot itself, from session_cache_lookup: clearing
+	// it first would store the cleared copy and drop the ticket.
+	if session != &cache.slots[slot] {
+		if cache.live[slot] {
+			session_clear(&cache.slots[slot])
+		}
+		cache.slots[slot] = session^
 	}
-	cache.slots[slot] = session^
 	cache.live[slot] = true
 	if cache.clock < max(u64) {
 		cache.clock += 1
