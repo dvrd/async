@@ -65,8 +65,25 @@ require :: proc(condition: bool, message: string) {
 		quit(1)
 	}
 }
+// The harness's clock for deadlines and durations: time the machine was
+// awake. A suite's timeout bounds the time its tests ran, and nothing runs
+// while the machine sleeps; on macOS time.tick_now (CLOCK_MONOTONIC_RAW) keeps
+// counting through a sleep, so a suite that was running when the lid closed
+// was killed as a timeout the moment the machine woke, with its slowest tests
+// "left undone". CLOCK_UPTIME_RAW stops during a sleep. Linux's
+// CLOCK_MONOTONIC, which time.tick_now reads there, already does.
+when ODIN_OS == .Darwin {
+	AWAKE_CLOCK :: posix.Clock(8) // CLOCK_UPTIME_RAW
+}
+
 now_ns :: proc() -> i64 {
-	return time.tick_now()._nsec
+	when ODIN_OS == .Darwin {
+		t: posix.timespec
+		posix.clock_gettime(AWAKE_CLOCK, &t)
+		return i64(t.tv_sec) * 1e9 + i64(t.tv_nsec)
+	} else {
+		return time.tick_now()._nsec
+	}
 }
 // Published report objects share a map value with their parent. Reserve their
 // bounded field set before publishing so later updates cannot invalidate it.
