@@ -1731,6 +1731,10 @@ test_receive_events :: proc(c: ^Connection, capture: ^Test_Receive_Capture) -> b
 			capture.settings += 1
 		case Headers_Event:
 			capture.headers += 1
+			capture.header_stream = event.stream
+			if event.oversized {
+				capture.oversized_heads += 1
+			}
 			if event.end_stream {
 				capture.header_ends += 1
 			}

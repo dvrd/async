@@ -40,6 +40,9 @@ import owned "owned"
 // - reserved_streams 0 (128): a server never receives PUSH_PROMISE.
 // - header_block_bytes, header_list_bytes 16384 (65536): the largest head an
 //   exchange carries (http.MAX_HEADER_SIZE) and the request bound Saba uses.
+//   A request head past header_list_bytes or header_fields is answered 431
+//   without calling the handler (RFC 9113 section 10.5.1); trailers past them
+//   reset their stream with ENHANCE_YOUR_CALM.
 // - events 16, control_frames 8, pending_settings 4, pending_pings 4,
 //   continuation_frames 8 (128, 32, 16, 16, 32): one connection's working set;
 //   a peer that floods control frames meets backpressure sooner.
@@ -2544,8 +2547,10 @@ H2_Server_Stream :: struct {
 	// The body passed max_request_body_bytes: reads return .Capacity, more
 	// DATA is released unread, and the server answers 413 itself unless a
 	// head was already sent. unhandled: it was declared too large, so the
-	// handler never sees the request.
+	// handler never sees the request. head_oversized: its head passed the
+	// header list limits, and the answer is 431 instead.
 	oversized, unhandled:     bool,
+	head_oversized:           bool,
 }
 
 // Resolves a configuration: defaults, validity and the limits.
@@ -2847,7 +2852,9 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 	if allocation != nil {
 		return false
 	}
-	if !h2_server_resources(s, st) || !h2_server_copy_request(st, event.summary) {
+	// An oversized head has no fields: the request is copied empty.
+	summary := event.summary if !event.oversized else {}
+	if !h2_server_resources(s, st) || !h2_server_copy_request(st, summary) {
 		h2_server_free_stream(s, st)
 		return false
 	}
@@ -2862,7 +2869,13 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 		!s._config.no_continue && !event.end_stream && st.request.protocol == "" && h2_expects_continue(st.request.headers)
 	st.dirty = true
 	st.deadline = h2_server_stream_deadline(s, st)
-	if st.request.content_length > s._config.max_request_body_bytes && st.request.protocol == "" {
+	if event.oversized {
+		// The head passed limits.header_list_bytes or limits.header_fields
+		// and was dropped (RFC 9113 section 10.5.1): answered 431 by
+		// h2_server_output, as Go does; the handler never sees it.
+		st.unhandled, st.head_oversized = true, true
+		h2_server_oversized(s, st)
+	} else if st.request.content_length > s._config.max_request_body_bytes && st.request.protocol == "" {
 		// Answered 413 by h2_server_output; the handler never sees it.
 		st.unhandled = true
 		h2_server_oversized(s, st)
@@ -3477,9 +3490,11 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		return true
 	}
 	if st.oversized {
-		// 413 with END_STREAM in place of the handler's answer; the branch
-		// above then resets with NO_ERROR while the client still sends.
-		fields, built := h2_response_fields(d.fields, d.names, 413, nil, 0, true, st.request.method, true)
+		// 413 (431 for a head past the limits) with END_STREAM in place of
+		// the handler's answer; the branch above then resets with NO_ERROR
+		// while the client still sends.
+		status := 431 if st.head_oversized else 413
+		fields, built := h2_response_fields(d.fields, d.names, status, nil, 0, true, st.request.method, true)
 		sent: http2.Error = .Invalid_State
 		if built {
 			sent = http2.connection_send_headers(&d.engine, st.handle, fields, true)

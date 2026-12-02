@@ -2073,6 +2073,61 @@ h2_server_takes_the_authority_from_host :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(app.authority_path[:app.authority_path_n]), "//authority/../x")
 }
 
+// A request head past the server's header list limits (here 16 fields) is
+// decoded and dropped, the compression context kept (RFC 9113 section
+// 10.5.1): the server answers 431 (Request Header Fields Too Large) with
+// END_STREAM instead of resetting the stream, as Go does, the handler never
+// sees it, and the connection serves the next request, whose fields may
+// name what the dropped head put in the dynamic table.
+@(test)
+h2_server_answers_431_to_an_oversized_request_head :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	limits := async.H2_SERVER_DEFAULT_LIMITS
+	limits.header_fields = 16
+	h2e_app_start(&app, &r, {limits = limits})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	fields := make([dynamic]hpack.Field, context.temp_allocator)
+	append(&fields, hpack.Field{":method", "GET", false}, hpack.Field{":scheme", "http", false})
+	append(&fields, hpack.Field{":path", "/hello", false}, hpack.Field{":authority", "localhost", false})
+	for i in 0 ..< 20 {
+		append(&fields, hpack.Field{fmt.tprintf("x-field-%d", i), "v", false})
+	}
+	st: ^H2E_Client_Stream
+	for _ in 0 ..< 1000 {
+		handle, error := http2.connection_open(&cl.c, fields[:], true)
+		if error == http2.HTTP2_Error.Limit_Exceeded {
+			h2e_client_pump(&cl)
+			continue
+		}
+		if testing.expectf(t, error == nil, "connection_open: %v", error) {
+			st = &cl.streams[cl.count]
+			cl.count += 1
+			st^ = {handle = handle}
+		}
+		break
+	}
+	if testing.expect(t, st != nil, "the request opened") {
+		testing.expect(t, h2e_client_until(&cl, st, h2e_ended), "the request was answered")
+		testing.expect_value(t, st.status, 431)
+		testing.expect(t, !st.reset, "answered, not reset")
+	}
+	after := h2e_client_open(&cl, "GET", "/hello", true)
+	if testing.expect(t, after != nil, "/hello opened") {
+		testing.expect(t, h2e_client_until(&cl, after, h2e_ended), "/hello answered")
+		testing.expect_value(t, after.status, 200)
+	}
+	testing.expect(t, !cl.goaway, "the connection was closed")
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	testing.expect_value(t, app.handled, 1)
+}
+
 // Response trailers over HTTP/2: valid ones follow the body in a HEADERS
 // frame that ends the stream; an empty list sends none, and the body's last
 // DATA ends the stream (no empty HEADERS); a trailer value with a CR never

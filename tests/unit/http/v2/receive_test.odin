@@ -2255,9 +2255,11 @@ test_send_count_release :: proc(storage: []u8, user_data: rawptr) {
 	(cast(^int)user_data)^ += 1
 }
 
-// A field section larger than this endpoint's header list limit fails its own
-// stream (RFC 9113 section 10.5.1). The block is still decoded, so entries it
-// adds to the dynamic table stay usable by the next field section.
+// A field section larger than this endpoint's header list limit is not held
+// (RFC 9113 section 10.5.1). The block is still decoded, so entries it adds
+// to the dynamic table stay usable by the next field section. A server's
+// request head becomes an oversized Headers_Event with no fields, so the
+// server can answer 431; trailers and responses fail their own stream.
 
 @(private = "file")
 oversized_frame :: proc(dst: ^[dynamic]u8, kind, flags: u8, id: u32, payload: []u8) {
@@ -2318,7 +2320,7 @@ oversized_config :: proc(role: Role) -> Config {
 }
 
 @(test)
-h2_oversized_request_section_resets_its_stream_and_keeps_hpack :: proc(t: ^testing.T) {
+h2_oversized_request_section_is_delivered_for_a_431_and_keeps_hpack :: proc(t: ^testing.T) {
 	heap := rt.heap_allocator()
 	c: Connection
 	capture: Test_Receive_Capture
@@ -2344,13 +2346,19 @@ h2_oversized_request_section_resets_its_stream_and_keeps_hpack :: proc(t: ^testi
 	oversized_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block[:])
 	result := test_receive_drive(t, &c, &capture, wire[:], 64)
 	testing.expect_value(t, result.error, nil)
-	count, id, code, goaways := oversized_rst(&capture, .Server)
-	testing.expect_value(t, count, 1)
-	testing.expect_value(t, id, 1)
-	testing.expect_value(t, Error_Code(code), Error_Code.Enhance_Your_Calm)
+	count, _, _, goaways := oversized_rst(&capture, .Server)
+	testing.expect_value(t, count, 0)
 	testing.expect_value(t, goaways, 0)
-	testing.expect_value(t, capture.headers, 0)
+	testing.expect_value(t, capture.headers, 1)
+	testing.expect_value(t, capture.oversized_heads, 1)
+	testing.expect_value(t, capture.field_count, 0)
+	testing.expect_value(t, capture.header_ends, 1)
 	testing.expect_value(t, capture.terminals, 0)
+
+	// The stream is open for the answer: 431 with END_STREAM goes out.
+	answer := [1]hpack.Field{{":status", "431", false}}
+	testing.expect_value(t, capture.header_stream.stream_id, 1)
+	testing.expect_value(t, connection_send_headers(&c, capture.header_stream, answer[:], true), nil)
 
 	// The next request names both entries the dropped section added:
 	// 62 is x-after, 63 is x-keep.
@@ -2364,7 +2372,8 @@ h2_oversized_request_section_resets_its_stream_and_keeps_hpack :: proc(t: ^testi
 	capture.hold_headers = true
 	result = test_receive_drive(t, &c, &capture, wire[:], 64)
 	testing.expect_value(t, result.error, nil)
-	testing.expect_value(t, capture.headers, 1)
+	testing.expect_value(t, capture.headers, 2)
+	testing.expect_value(t, capture.oversized_heads, 1)
 	testing.expect_value(t, capture.terminals, 0)
 	fields, ready := headers_owner_fields(&capture.header_owner)
 	testing.expect(t, ready)
@@ -2507,11 +2516,11 @@ h2_request_sections_at_the_limit_are_served :: proc(t: ^testing.T) {
 		capture = {}
 		result = test_receive_drive(t, &c, &capture, wire[:], 64)
 		testing.expect_value(t, result.error, nil)
-		count, rst, _, _ := oversized_rst(&capture, .Server)
+		count, _, _, _ := oversized_rst(&capture, .Server)
 		if extra == 0 {
-			testing.expect(t, capture.headers == 1 && count == 0, "a section of exactly the limit was refused")
+			testing.expect(t, capture.headers == 1 && capture.oversized_heads == 0 && count == 0, "a section of exactly the limit was refused")
 		} else {
-			testing.expect(t, capture.headers == 0 && count == 1 && rst == id, "a section one octet over was served")
+			testing.expect(t, capture.headers == 1 && capture.oversized_heads == 1 && count == 0, "a section one octet over was served")
 		}
 		id += 2
 	}
@@ -2528,12 +2537,12 @@ h2_request_sections_at_the_limit_are_served :: proc(t: ^testing.T) {
 		capture = {}
 		result = test_receive_drive(t, &c, &capture, wire[:], 64)
 		testing.expect_value(t, result.error, nil)
-		count, rst, _, _ := oversized_rst(&capture, .Server)
+		count, _, _, _ := oversized_rst(&capture, .Server)
 		if extra == 0 {
-			testing.expect(t, capture.headers == 1 && count == 0, "exactly header_fields fields were refused")
+			testing.expect(t, capture.headers == 1 && capture.oversized_heads == 0 && count == 0, "exactly header_fields fields were refused")
 			testing.expect_value(t, capture.field_count, 16)
 		} else {
-			testing.expect(t, capture.headers == 0 && count == 1 && rst == id, "one field over was served")
+			testing.expect(t, capture.headers == 1 && capture.oversized_heads == 1 && count == 0, "one field over was served")
 		}
 		id += 2
 	}
@@ -2564,9 +2573,10 @@ h2_oversized_section_in_continuation_and_too_many_fields :: proc(t: ^testing.T) 
 	oversized_frame(&wire, 9, FLAG_END_HEADERS, 1, block[half:])
 	result := test_receive_drive(t, &c, &capture, wire[:], 64)
 	testing.expect_value(t, result.error, nil)
-	count, id, code, goaways := oversized_rst(&capture, .Server)
-	testing.expect(t, count == 1 && id == 1 && Error_Code(code) == .Enhance_Your_Calm && goaways == 0)
-	testing.expect_value(t, capture.headers, 0)
+	count, _, _, goaways := oversized_rst(&capture, .Server)
+	testing.expect(t, count == 0 && goaways == 0)
+	testing.expect_value(t, capture.headers, 1)
+	testing.expect_value(t, capture.oversized_heads, 1)
 
 	// A request that fits is still served, with the table the block left.
 	clear(&wire)
@@ -2577,7 +2587,8 @@ h2_oversized_section_in_continuation_and_too_many_fields :: proc(t: ^testing.T) 
 	oversized_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 3, block[:])
 	result = test_receive_drive(t, &c, &capture, wire[:], 64)
 	testing.expect_value(t, result.error, nil)
-	testing.expect_value(t, capture.headers, 1)
+	testing.expect_value(t, capture.headers, 2)
+	testing.expect_value(t, capture.oversized_heads, 1)
 	testing.expect_value(t, capture.field_count, 5)
 	testing.expect_value(t, capture.terminals, 0)
 	testing.expect_value(t, connection_destroy(&c), nil)
@@ -3480,6 +3491,10 @@ Test_Receive_Capture :: struct {
 	output:                                                                                     [4096]u8,
 	output_n:                                                                                   int,
 	ready, settings, headers, data, resets, terminals, ends, ping_acks, goaways, not_processed: int,
+	// Headers_Events of a request head too large to hold (oversized).
+	oversized_heads:                                                                            int,
+	// The last Headers_Event's stream.
+	header_stream:                                                                              Stream_Handle,
 	// Headers_Events that ended their stream.
 	header_ends:                                                                                int,
 	last_cutoff:                                                                                u32,

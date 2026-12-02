@@ -463,6 +463,10 @@ Headers_Event :: struct {
 	kind:           Header_Kind,
 	summary:        Header_Summary,
 	end_stream:     bool,
+	// Server only: a request head larger than the header list limits,
+	// decoded and dropped. summary is empty; the stream is open, and the
+	// server answers 431 (RFC 9113 section 10.5.1).
+	oversized:      bool,
 }
 // DATA of a stream arrived: octets more of its body (padding excluded) wait
 // in the stream's receive buffer, read with connection_read. Consecutive DATA
