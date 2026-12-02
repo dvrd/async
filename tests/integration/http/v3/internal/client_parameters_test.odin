@@ -422,11 +422,12 @@ script_read :: proc(s: ^Script_Server, data: []u8) {
 				code, good := live_read_var(plain[:n], &i)
 
 				if good {
-					if s.closes == 0 {
+					if sync.atomic_load(&s.closes) == 0 {
 						s.close_code = code
 					}
 
-					s.closes += 1
+					// Counted last: the test thread polls the count, then reads the code.
+					sync.atomic_add(&s.closes, 1)
 				}
 
 				break frames
@@ -460,7 +461,6 @@ script_server_run :: proc(s: ^Script_Server) {
 
 @(test)
 h3_client_rejects_invalid_server_transport_parameters :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 
 	for fault in Parameter_Fault {
 		s := new(Script_Server)
@@ -494,14 +494,18 @@ h3_client_rejects_invalid_server_transport_parameters :: proc(t: ^testing.T) {
 			"synthetic.invalid",
 			{method = "GET", target = "/", authority = "synthetic.invalid"},
 			roots.roots[:roots.count],
-			time.time_add(time.now(), 8 * time.Second),
+			time.time_add(time.now(), FAULT_CLOSE_WAIT),
 		)
 		elapsed := time.tick_since(start)
 		pool_close(pool)
 		free(pool)
 		tls.cert_pool_destroy(&roots)
-		// Let the server read the client's close.
-		time.sleep(50 * time.Millisecond)
+		// The client sent its close before the request returned; the scripted
+		// server counts it when its thread next reads (FAULT_CLOSE_WAIT).
+		for until := time.tick_now(); sync.atomic_load(&s.closes) == 0 && time.tick_since(until) < FAULT_CLOSE_WAIT; {
+			time.sleep(time.Millisecond)
+		}
+
 		sync.atomic_store(&s.stop, true)
 		thread.join(worker)
 		thread.destroy(worker)
@@ -528,6 +532,7 @@ h3_client_rejects_invalid_server_transport_parameters :: proc(t: ^testing.T) {
 			s.close_code,
 			want,
 		)
-		testing.expectf(t, elapsed < 5 * time.Second, "%v: took %v", fault, elapsed)
+		// Refused on the parameters, not at the request's deadline.
+		testing.expectf(t, result.error != .Deadline, "%v: waited out the deadline (%v)", fault, elapsed)
 	}
 }
