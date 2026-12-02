@@ -1414,6 +1414,41 @@ h3_client_tunnel_ignores_content_length_in_a_2xx_connect_response :: proc(t: ^te
 	}
 }
 
+@(test)
+h3_client_tunnel_rejects_status_101_before_a_later_success :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+	defer qpack_transport_destroy(&c.qpack)
+	tunnel := new(Client_Connect)
+	defer free(tunnel)
+	tunnel.owner = c
+	c.tunnels[0] = tunnel
+	s := &c.streams[0]
+	s.used = true
+	s.message.class = .Request
+
+	first: [64]u8
+	second: [64]u8
+	fields_101 := [?]Field{{":status", "101", false}}
+	fields_200 := [?]Field{{":status", "200", false}}
+	first_n, first_error, _ := headers_encode(&c.enc, 0, first[:], fields_101[:], .Response)
+	assert(first_error == nil)
+	second_n, second_error, _ := headers_encode(&c.enc, 0, second[:], fields_200[:], .Response)
+	assert(second_error == nil)
+	frame_n, frame_error := frame_encode(s.buf[:], FRAME_HEADERS, first[:first_n])
+	assert(frame_error == nil)
+	second_frame_n, second_frame_error := frame_encode(s.buf[frame_n:], FRAME_HEADERS, second[:second_n])
+	assert(second_frame_error == nil)
+	s.n = frame_n + second_frame_n
+
+	handled, ok := extended_client_receive(c, s)
+	testing.expect(t, handled && ok && !c.dead, "the tunnel response ended the connection")
+	testing.expect(t, !tunnel.ready && !tunnel.stream.accepted, "status 101 opened the tunnel")
+	testing.expect(t, tunnel.stream.failed && tunnel.stream.cancelled, "status 101 did not fail and reset the tunnel")
+	testing.expect(t, s.discard && s.parsed == s.n, "the later status 200 was not discarded")
+}
+
 // An exchange in flight holds its lane whether or not it was begun with a
 // holder: a second exchange for the origin never shares it (it would take
 // over the first's request and response), while a tunnel may.

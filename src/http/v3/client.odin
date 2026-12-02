@@ -3605,6 +3605,14 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 				}
 			}
 
+			if status == 101 {
+				t.stream.failed = true
+				connect_reset(&t.stream)
+				s.discard = true
+				s.parsed = s.n
+				return true, true
+			}
+
 			// A 2xx answer to CONNECT turns the stream into the tunnel: a
 			// client MUST ignore any Content-Length or Transfer-Encoding it
 			// carries (RFC 9110 section 9.3.6), so neither fails the tunnel.
