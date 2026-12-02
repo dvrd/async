@@ -110,6 +110,10 @@ Client_Test_Runner :: struct {
 	// keeps what each request failed with.
 	bad_first: bool,
 	errors:   [2]Error,
+	// Destroy each exchange as soon as its head arrived, its body unread,
+	// and Client_Config.http1.max_drain_bytes.
+	skip_body: bool,
+	max_drain: i64,
 }
 
 client_test_resume :: proc(data: rawptr) -> Resume_Result {
@@ -117,7 +121,7 @@ client_test_resume :: proc(data: rawptr) -> Resume_Result {
 	c := &run.client
 	if !run.begun {
 		run.begun = true
-		assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = run.port}, protocols = {.HTTP1}, http1 = {close = run.close}}) == nil)
+		assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = run.port}, protocols = {.HTTP1}, http1 = {close = run.close, max_drain_bytes = run.max_drain}}) == nil)
 	}
 	for run.round < 2 && !run.closing {
 		if run.refuse && run.round == 1 && run.refused == nil {
@@ -172,15 +176,17 @@ client_test_resume :: proc(data: rawptr) -> Resume_Result {
 			run.round += 1
 			continue
 		}
-		buffer: [8]u8
-		n, read := client_exchange_read(&run.x, buffer[:])
-		for read == nil {
-			n, read = client_exchange_read(&run.x, buffer[:])
+		if !run.skip_body {
+			buffer: [8]u8
+			n, read := client_exchange_read(&run.x, buffer[:])
+			for read == nil {
+				n, read = client_exchange_read(&run.x, buffer[:])
+			}
+			if read == .Pending {
+				break
+			}
+			_ = n
 		}
-		if read == .Pending {
-			break
-		}
-		_ = n
 		run.statuses[run.round] = head.status
 		if run.x._conn != nil {
 			run.served[run.round] = run.x._conn.served
@@ -337,6 +343,24 @@ client_reuses_an_idle_http1_connection :: proc(t: ^testing.T) {
 	testing.expect(t, run.idle, "and went back to the client idle")
 }
 
+// A response body the caller leaves unread is drained when it already
+// arrived within max_drain_bytes, as Go's transport drains up to 256 KiB:
+// the next request rides the same connection. With H1_DRAIN_OFF the
+// connection closes instead.
+@(test)
+client_drains_an_unread_http1_body_and_keeps_the_connection :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	run := client_test_two_requests(t, false, skip_body = true)
+	defer free(run)
+	testing.expect(t, run.statuses == {200, 200}, "both requests answered")
+	testing.expect(t, run.served == {1, 2}, "the second request rode the first's connection")
+
+	off := client_test_two_requests(t, false, skip_body = true, max_drain = H1_DRAIN_OFF)
+	defer free(off)
+	testing.expect(t, off.statuses == {200, 200}, "both requests answered")
+	testing.expect(t, off.served == {1, 1}, "without draining each request had a connection of its own")
+}
+
 // RFC 9112 section 9.6: a client that sends "close" MUST NOT send further
 // requests on that connection. With http1.close every request says close and
 // none is pooled: the second request dials a connection of its own.
@@ -370,7 +394,7 @@ client_refused_request_leaves_the_pool_usable :: proc(t: ^testing.T) {
 
 // Runs two GETs one after the other against an HTTP/1.1 server; the caller
 // frees the result.
-client_test_two_requests :: proc(t: ^testing.T, close: bool, bad_first := false) -> ^Client_Test_Runner {
+client_test_two_requests :: proc(t: ^testing.T, close: bool, bad_first := false, skip_body := false, max_drain: i64 = 0) -> ^Client_Test_Runner {
 	r: Runtime
 	assert(init(&r, {workers = 2, task_capacity = 8, io_capacity = 16}) == nil)
 	assert(start(&r) == nil)
@@ -381,6 +405,7 @@ client_test_two_requests :: proc(t: ^testing.T, close: bool, bad_first := false)
 
 	run := new(Client_Test_Runner)
 	run.r, run.port, run.close, run.bad_first = &r, site.port, close, bad_first
+	run.skip_body, run.max_drain = skip_body, max_drain
 	run.task = {
 		data = run,
 		resume = client_test_resume,

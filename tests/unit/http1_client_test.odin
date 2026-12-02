@@ -53,7 +53,12 @@ h1_client_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, resolved.body_idle_timeout, CLIENT_DEFAULT_BODY_IDLE_TIMEOUT)
 	off, off_valid := h1_client_config(nil, {body_idle_timeout = CLIENT_BODY_IDLE_OFF})
 	testing.expect(t, off_valid && off.body_idle_timeout == CLIENT_BODY_IDLE_OFF, "CLIENT_BODY_IDLE_OFF turns the bound off")
+	testing.expect_value(t, resolved.max_drain_bytes, i64(H1_DEFAULT_MAX_DRAIN_BYTES))
+	drain_off, drain_off_valid := h1_client_config(nil, {max_drain_bytes = H1_DRAIN_OFF})
+	testing.expect(t, drain_off_valid && drain_off.max_drain_bytes == H1_DRAIN_OFF, "H1_DRAIN_OFF never drains")
 	for config in ([]H1_Exchange_Config {
+			{max_drain_bytes = -2},
+			{max_drain_bytes = http.MAX_BODY_SIZE + 1},
 			{body_idle_timeout = -2},
 			{max_head_bytes = http.MAX_HEADER_SIZE + 1},
 			{max_head_bytes = -1},

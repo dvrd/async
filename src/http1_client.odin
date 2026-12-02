@@ -52,6 +52,17 @@ H1_Exchange_Config :: struct {
 	decode:                  bit_set[Coding],
 	// Sends Connection: close; the exchange is never reusable.
 	close:                   bool,
+	// A response body the caller did not read to its end when it destroys the
+	// exchange in the unified Client (client_exchange_destroy): the octets of
+	// it that already arrived are read and discarded, up to this many, and
+	// the connection is kept when the body ended within them, as Go's
+	// transport does (maxPostCloseReadBytes). A Content-Length remainder over
+	// it, a chunked body that does not end within it or within what arrived,
+	// a body that ends at the close, a cancel or a failure closes the
+	// connection instead. Zero is H1_DEFAULT_MAX_DRAIN_BYTES (256 KiB, the
+	// server's own bound); H1_DRAIN_OFF never drains; any other negative
+	// value, or one over HTTP_MAX_BODY_SIZE, is .Invalid_Config.
+	max_drain_bytes:         i64,
 	// Bounds the whole exchange. Zero is none.
 	deadline:                Deadline,
 	// Bounds the silence of the response body once its head arrived: a body
@@ -850,6 +861,43 @@ h1_exchange_response_complete :: proc(x: ^H1_Exchange) -> bool {
 	)
 }
 
+// Reads and discards what already arrived of a response body the caller did
+// not read to its end, up to max_drain_bytes, and true when the body ended
+// within it: the connection may then carry another exchange. Never waits: a
+// read that finds nothing ends the drain. A body that ends at the close, a
+// failed or unfinished exchange, or one that cannot be reused is not drained.
+@(private)
+h1_exchange_drain :: proc(x: ^H1_Exchange) -> bool {
+	if !h1_exchange_valid(x) ||
+	   x._error != nil ||
+	   !x._have_head ||
+	   !x._request_finished ||
+	   !x._reuse ||
+	   x._config.max_drain_bytes <= 0 ||
+	   x._head.framing == .EOF {
+		return false
+	}
+	if x._head.framing == .Length && x._remaining > u64(x._config.max_drain_bytes) {
+		return false
+	}
+	drained: i64
+	scratch: [4096]u8
+	for !x._body_done {
+		n, error := h1_exchange_wire(x, scratch[:])
+		drained += i64(n)
+		if error == .EOF {
+			break
+		}
+		if error != nil || drained > x._config.max_drain_bytes {
+			return false
+		}
+	}
+	// The coded body was read as it travelled: nothing is left to decode.
+	x._decoded_done = true
+
+	return h1_exchange_reusable(x)
+}
+
 // Why the exchange failed, its most specific cause: the budget's refusal
 // (Budget_Scope_Error), the body decoder's error (Coding_Decode_Error), the
 // encoder's, framing or limit error (HTTP_Error), else the Error its calls
@@ -949,6 +997,9 @@ h1_client_config :: proc(r: ^Runtime, config: H1_Exchange_Config) -> (H1_Exchang
 	if result.max_informational == 0 {
 		result.max_informational = H1_DEFAULT_INFORMATIONAL
 	}
+	if result.max_drain_bytes == 0 {
+		result.max_drain_bytes = H1_DEFAULT_MAX_DRAIN_BYTES
+	}
 	if result.allocator.procedure == nil {
 		result.allocator = context.allocator
 	}
@@ -965,6 +1016,8 @@ h1_client_config :: proc(r: ^Runtime, config: H1_Exchange_Config) -> (H1_Exchang
 			result.max_decoded_bytes > 0 &&
 			result.max_decoded_bytes <= http.MAX_BODY_SIZE &&
 			result.max_informational > 0 &&
+			(result.max_drain_bytes == H1_DRAIN_OFF ||
+					result.max_drain_bytes > 0 && result.max_drain_bytes <= http.MAX_BODY_SIZE) &&
 			deadline_valid(r, result.deadline))
 }
 

@@ -936,7 +936,9 @@ client_exchange_cancel :: proc(x: ^Client_Exchange) {
 // Releases the exchange: an HTTP/1.1 connection goes back to the client when
 // its exchange left it reusable and is closed otherwise, gracefully when the
 // response was read to its end and aborted at once when it was not (a
-// cancel, a timeout, a failure); an HTTP/2 stream still open is reset; an
+// cancel, a timeout, a failure). A body the caller left unread is first
+// drained from what already arrived, up to http1.max_drain_bytes, and the
+// connection kept when that ends it; an HTTP/2 stream still open is reset; an
 // HTTP/3 lane is given back. x is zero after it. Call it on the client's task
 // or on no task (on_done); a call from another task panics (docs/errors.md,
 // section 4).
@@ -950,6 +952,11 @@ client_exchange_destroy :: proc(x: ^Client_Exchange) {
 	}
 	#partial switch x._state {
 	case .HTTP1:
+		// A body the caller left unread is drained, when what arrived of it
+		// ends it within max_drain_bytes, so the connection is kept.
+		if x._error == nil && !x._cancelled && !h1_exchange_response_complete(&x._h1) {
+			_ = h1_exchange_drain(&x._h1)
+		}
 		reusable := h1_exchange_reusable(&x._h1) && x._error == nil
 		// Decided before the destroy clears the exchange: a response read to
 		// its end closes gracefully; one given up on (a cancel, a timeout, a
