@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:net"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -252,6 +253,7 @@ response_framing_rejects_ambiguous_streams :: proc(t: ^testing.T) {
 
 @(test)
 completed_child_records_remain_owned :: proc(t: ^testing.T) {
+	sync.guard(&children_lock)
 	folder := tool.workspace()
 	defer delete(folder)
 	defer os.remove_all(folder)

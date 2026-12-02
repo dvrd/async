@@ -54,7 +54,31 @@ AUTOBAHN_SERVER_OPTIONS :: `"openHandshakeTimeout": 50, "closeHandshakeTimeout":
 // Runs in the Autobahn container: the spec comes on stdin, and one JSON object
 // goes to stdout: "expected", every case id the spec selects (wstest's own
 // selection), and "cases", every case's verdict and texts.
-AUTOBAHN_SCRIPT :: `cat > /tmp/spec.json && wstest -m fuzzingclient -s /tmp/spec.json >&2 && python -c '
+// Runs first in each Autobahn container, in the background: every 10 s it
+// prints "progress BYTES" to stderr when the bytes the container's network
+// interfaces moved changed since the last line. A case whose peer is slow,
+// such as 9.6.2's 1 MiB sent in 128-octet chops to a starved peer, prints
+// nothing for minutes but moves bytes all the time; a run where nothing
+// answers moves none. child_drain_watched reads the stderr's growth as
+// progress.
+AUTOBAHN_PROGRESS :: `(last=; while sleep 10; do now=$(cat /sys/class/net/*/statistics/rx_bytes /sys/class/net/*/statistics/tx_bytes 2>/dev/null | awk '{s += $1} END {print s}'); if [ "$now" != "$last" ]; then echo "progress $now" >&2; last=$now; fi; done) &
+`
+
+// How long an Autobahn run may go without progress: no output from wstest
+// or the websocket client and no bytes moved by the container. A passing
+// case sits silent at most for one of wstest's scaled budgets, the longest
+// killAfter(10) * AUTOBAHN_TIMER_SCALE = 100 s, while the traffic of a
+// slow case shows as progress every 10 s (9.6.2 moved about 1 KiB/s under
+// 30 busy loops, when it took over 20 minutes). Five minutes is three
+// times that longest silence.
+AUTOBAHN_STALL_LIMIT :: 5 * time.Minute
+
+// The backstop for a run that keeps progressing but never ends: well above
+// the longest run measured (the client suite under 30 busy loops, past
+// 30 minutes) and only reached by a livelock.
+AUTOBAHN_HANG_LIMIT :: 3 * time.Hour
+
+AUTOBAHN_SCRIPT :: AUTOBAHN_PROGRESS + `cat > /tmp/spec.json && wstest -m fuzzingclient -s /tmp/spec.json >&2 && python -c '
 import json, os
 from autobahntestsuite.case import Cases, CaseCategories, CaseSubCategories, CaseSetname, CaseBasename
 from autobahntestsuite.caseset import CaseSet
@@ -77,7 +101,7 @@ print(json.dumps({"expected": expected, "cases": out}))
 // "EXITED <status>" for wstest, which runs in the background, followed by
 // one JSON object of the cases the server has reported: the verdicts of
 // each, and the texts of those that did not pass. End of input stops it.
-AUTOBAHN_CLIENT_SCRIPT :: `echo "$SPEC" > /tmp/spec.json
+AUTOBAHN_CLIENT_SCRIPT :: AUTOBAHN_PROGRESS + `echo "$SPEC" > /tmp/spec.json
 wstest -m fuzzingserver -s /tmp/spec.json -u 0 >&2 &
 tool=$!
 python -c '
@@ -520,8 +544,9 @@ conform_autobahn_client :: proc(work, binary: string) -> []Conform_Case {
 	label := interop_label("client")
 	// The server checks that Host names the port it listens on.
 	client := child_start({binary, "ws-client", published, "localhost:9001"}, work, label)
-	client_output, client_code := child_drain(client, 1800 * time.Second)
+	client_output, client_code, client_end := child_drain_watched(client, AUTOBAHN_STALL_LIMIT, AUTOBAHN_HANG_LIMIT, container)
 	delete(client_output)
+	conform_autobahn_watch(client_end, "the websocket client against Autobahn's fuzzing server")
 	// The fuzzing server reports whether wstest still runs before its
 	// verdicts: a client that failed because wstest died is the tool's
 	// failure, not the client's.
@@ -588,7 +613,9 @@ conform_autobahn_run :: proc(
 	)
 	feed := interop_feed(work, fmt.tprintf("%s-spec", label), spec)
 	command := make([dynamic]string, context.temp_allocator)
-	append(&command, docker, "run", "-i", "--rm", "--platform", platform)
+	// --init, as for the client suite: stopping a stalled run stops the
+	// container too.
+	append(&command, docker, "run", "-i", "--rm", "--init", "--platform", platform)
 	append(&command, "-e", fmt.tprintf("WSTEST_TIMER_SCALE=%d", AUTOBAHN_TIMER_SCALE))
 	// One source port per connection (tests/interop/conform/autobahn/
 	// patch_wstest.py): Colima's proxy to the host drops the SYN of a
@@ -598,8 +625,9 @@ conform_autobahn_run :: proc(
 	append(&command, ..network)
 	append(&command, image, "sh", "-c", AUTOBAHN_SCRIPT)
 	run_child := child_start(command[:], work, label, feed)
-	output, code := child_drain(run_child, 1800 * time.Second)
+	output, code, end := child_drain_watched(run_child, AUTOBAHN_STALL_LIMIT, AUTOBAHN_HANG_LIMIT)
 	os.close(feed)
+	conform_autobahn_watch(end, "Autobahn's fuzzing client against the websocket server")
 	if code != 0 {
 		log, _ := os.read_entire_file(join(work, fmt.tprintf("%s.stderr", label)), context.temp_allocator)
 		if signal := conform_tool_crash_signal(code); signal != "" {
@@ -675,6 +703,17 @@ conform_autobahn_stop_reason :: proc(work, label: string) -> string {
 		}
 	}
 	return "wstest printed no connection failure"
+}
+
+// Fails a watched Autobahn run that stalled or hung.
+conform_autobahn_watch :: proc(end: Drain_End, what: string) {
+	switch end {
+	case .Exited:
+	case .Stalled:
+		require(false, fmt.tprintf("%s made no progress for %v: no output and no network traffic", what, AUTOBAHN_STALL_LIMIT))
+	case .Hung:
+		require(false, fmt.tprintf("%s was still running after %v", what, AUTOBAHN_HANG_LIMIT))
+	}
 }
 
 // Autobahn's own passing verdicts.
