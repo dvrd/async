@@ -43,6 +43,40 @@ tcp_transport :: proc(tcp: ^net.TCP_Connection) -> net.Connection {
 	}
 }
 
+// What a recv's result means for the read loop.
+@(private)
+Tcp_Recv_Step :: enum {
+	// Return count and the error as recv reported them (nil included).
+	Return,
+	// Recv again: a signal, or the receive timeout of a deadline still ahead.
+	Retry,
+	// The receive timeout of an earlier deadline fired with none set now:
+	// clear it, wait for the socket and recv again.
+	Wait_Without_Timeout,
+	// The receive timeout fired and the deadline has passed.
+	Deadline_Passed,
+}
+
+// The receive timeout (SO_RCVTIMEO) expires as EAGAIN, .Would_Block, which
+// is the deadline's and is handled here; .Timeout is ETIMEDOUT, the kernel
+// giving the connection up, and is returned as received.
+@(private)
+tcp_transport_recv_step :: proc(recv_error: net.TCP_Recv_Error, count: int, deadline, now: time.Time) -> Tcp_Recv_Step {
+	if recv_error == .Interrupted && count == 0 {
+		return .Retry
+	}
+	if recv_error != .Would_Block {
+		return .Return
+	}
+	if deadline == (time.Time{}) {
+		return .Wait_Without_Timeout if count == 0 else .Return
+	}
+	if time.diff(now, deadline) > 0 {
+		return .Retry
+	}
+	return .Deadline_Passed
+}
+
 @(private)
 tcp_transport_read :: proc(data: rawptr, dst: []u8) -> (n: int, err: net.Network_Error) {
 	tcp := cast(^net.TCP_Connection)data
@@ -74,10 +108,10 @@ tcp_transport_read :: proc(data: rawptr, dst: []u8) -> (n: int, err: net.Network
 		}
 
 		count, recv_error := net.recv_tcp(tcp.socket, dst)
-		if recv_error == .Interrupted && count == 0 {
+		switch tcp_transport_recv_step(recv_error, count, tcp.read_deadline, time.now()) {
+		case .Retry:
 			continue
-		}
-		if (recv_error == .Timeout || recv_error == .Would_Block) && count == 0 && tcp.read_deadline == (time.Time{}) {
+		case .Wait_Without_Timeout:
 			// A timeout of an earlier deadline the socket would not let go
 			// of: no deadline means no bound.
 			_ = net.set_option(tcp.socket, .Receive_Timeout, time.Duration(0))
@@ -85,12 +119,9 @@ tcp_transport_read :: proc(data: rawptr, dst: []u8) -> (n: int, err: net.Network
 				return 0, recv_error
 			}
 			continue
-		}
-		if recv_error == .Timeout || recv_error == .Would_Block && tcp.read_deadline != (time.Time{}) {
-			if recv_error == .Would_Block && time.diff(time.now(), tcp.read_deadline) > 0 {
-				continue
-			}
+		case .Deadline_Passed:
 			return count, net.TCP_Recv_Error.Timeout
+		case .Return:
 		}
 		if recv_error != nil {
 			return count, recv_error
