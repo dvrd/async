@@ -697,3 +697,43 @@ h3_record_open_joins_cookie_fields :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, rec.request.content_length, 0)
 }
+
+// An empty cookie field is no cookie-pair (RFC 6265 section 4.2.1): the join
+// skips it, and a request whose cookie fields are all empty has none.
+@(test)
+h3_record_open_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
+	l: H3_Listener
+	l._self = &l
+	l._config.allocator = context.allocator
+	l._records = make([dynamic]^H3_Record)
+	defer delete(l._records)
+	Case :: struct {
+		headers: []http3.Field,
+		want:    []http.Header,
+	}
+	for sample in ([]Case {
+			{
+				{{"cookie", "a=1", true}, {"cookie", "", true}, {"accept", "*/*", false}, {"cookie", "b=2", true}},
+				{{"cookie", "a=1; b=2"}, {"accept", "*/*"}},
+			},
+			{{{"cookie", "", true}, {"accept", "*/*", false}, {"cookie", "", true}}, {{"accept", "*/*"}}},
+		}) {
+		r := http3.Server_Request {
+			method  = "GET",
+			target  = "/",
+			scheme  = "https",
+			headers = sample.headers,
+		}
+		rec := h3_record_open(&l, &r)
+		if !testing.expect(t, rec != nil, "opened") {
+			continue
+		}
+		testing.expectf(t, len(rec.request.headers) == len(sample.want), "%v from %v", rec.request.headers, sample.headers)
+		for header, i in rec.request.headers {
+			if i < len(sample.want) {
+				testing.expect_value(t, header, sample.want[i])
+			}
+		}
+		h3_record_free(&l, rec)
+	}
+}
