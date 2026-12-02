@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### A QUIC connection whose every packet slot is in flight still sends its PTO probe
+
+A QUIC connection tracks at most `CONNECTION_PACKETS` (64) packets in flight per packet number space. When all 64 were in flight and the peer's acknowledgements of them were lost, the probe timeout found no slot for its probe and sent nothing; the peer, which had acknowledged those packets already, sent no ACK again, and the connection stalled until its idle timeout (30 s by default), failing an HTTP/3 exchange with `.Deadline_Exceeded`. A burst of lost datagrams on a busy host was enough. The PTO now gives up the oldest packet's slot, as a lost packet does, and sends its frames again. Nothing changes for a consumer: an exchange that stalled this way now completes.
+
 ### An HTTP/3 request phase deadline waits for the octets already in the socket
 
 With `request_phases` on, a phase deadline that passed while the listener's thread was not scheduled was enforced on the first step after it, before the datagrams the client had sent in time were taken in: a client that finished its body before the deadline was reset because the server was busy. A deadline now waits while consecutive receives keep finding datagrams, for at most `http3.PHASE_RECEIVE_BACKLOG` (1024) of them, so the peer is charged only for octets it had not sent. New fields: `Live.receive_run`, `Live.phase_hold`, `Listener.receive_run`. **Hosts check:** nothing; a phase can end later than its budget by the time the server takes to read what was already queued.

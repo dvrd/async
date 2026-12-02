@@ -865,6 +865,88 @@ peer_update_while_ours_is_pending_still_converges :: proc(t: ^testing.T) {
 	key_update_exchange(t, p, 0, 1)
 }
 
+// RFC 9002 section 6.2.4: a PTO sends an ack-eliciting probe. A client with
+// as many packets in flight as its table holds (CONNECTION_PACKETS) whose
+// acknowledgements were all lost still sends one: without it nothing reaches
+// the server, whose next packets carry no ACK (it sent those already), and
+// the connection waits out its idle timeout.
+@(test)
+conn_pto_probe_goes_out_with_every_packet_slot_in_flight :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	// Windows as HTTP/3 sizes them, wide enough to keep the table full.
+	p := open_pair(t, wide_limits(), false, {send = 256 * 1024, recv = 1 << 20, allocator = context.allocator})
+	defer close_pair(p)
+	settle(t, p)
+	data := make([]u8, 1 << 20)
+	defer delete(data)
+	written := 0
+	now := i64(p.link.now)
+	// The paths the link gives each side's datagrams (endpoint).
+	client, server := u32(1), u32(2)
+	buf, reply: [quic.CONNECTION_MAX_DATAGRAM]u8
+	// A congestion window wider than the table: the table is the limit. The
+	// server takes every packet in; each of its ACKs is lost.
+	p.client.model.congestion_window = 1 << 20
+	full := false
+	for _ in 0 ..< 10_000 {
+		for written < len(data) {
+			n, e := quic.write(p.client, 0, data[written:min(written + 1000, len(data))], false)
+			if e != .None || n == 0 {
+				break
+			}
+			written += n
+		}
+		n, e := quic.pump(p.client, now, buf[:])
+		if e == .None && n > 0 {
+			testing.expect_value(t, quic.ingest(p.server, now, client, buf[:n]), quic.Connection_Error.None)
+			continue
+		}
+		if quic.connection_stats(p.client).live_packets >= quic.CONNECTION_PACKETS {
+			full = true
+			break
+		}
+		timer := quic.connection_timer(p.client, now)
+		if !timer.armed || timer.kind != .Pacing {
+			break
+		}
+		now = max(now, timer.at)
+		if tn, te := quic.connection_on_timeout(p.client, now, buf[:]); te == .None && tn > 0 {
+			testing.expect_value(t, quic.ingest(p.server, now, client, buf[:tn]), quic.Connection_Error.None)
+		}
+	}
+	if !testing.expect(t, full, "the client's packet table fills") {
+		return
+	}
+	// Every acknowledgement of those packets is lost.
+	for {
+		sn, se := quic.pump(p.server, now, reply[:])
+		if se != .None || sn == 0 {
+			break
+		}
+	}
+	timer := quic.connection_timer(p.client, now)
+	testing.expect(t, timer.armed && !timer.idle && timer.kind != .Loss, "a PTO is armed")
+	probe, pe := quic.connection_on_timeout(p.client, max(now, timer.at), buf[:])
+	testing.expect_value(t, pe, quic.Connection_Error.None)
+	if !testing.expect(t, probe > 0, "the PTO sends a probe") {
+		return
+	}
+	now = max(now, timer.at)
+	testing.expect_value(t, quic.ingest(p.server, now, client, buf[:probe]), quic.Connection_Error.None)
+	// The server acknowledges the probe, and with it the packets before it.
+	acked := false
+	for {
+		sn, se := quic.pump(p.server, now + 30, reply[:])
+		if se != .None || sn == 0 {
+			break
+		}
+		_ = quic.ingest(p.client, now + 30, server, reply[:sn])
+		acked = true
+	}
+	testing.expect(t, acked, "the server answers the probe")
+	testing.expect(t, quic.connection_stats(p.client).live_packets < quic.CONNECTION_PACKETS / 2, "the ACK frees the client's packet table")
+}
+
 @(test)
 review_stream_loss_must_retransmit_data :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), false)

@@ -137,6 +137,48 @@ on_timeout_counts_ptos_and_refuses_early_calls :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, Recovery_Error.Invalid_Input) // the backed-off probe is later
 }
 
+// RFC 9002 section 6.2.4: a PTO must send a probe. With every packet slot of
+// the space in flight, the oldest packet gives its slot up for it; with a
+// free slot, nothing is retired.
+@(test)
+pto_frees_a_slot_for_its_probe_only_when_the_space_is_full :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.handshake_confirmed = true
+	fill :: proc(m: ^Recovery, n: int) {
+		for i in 0 ..< n {
+			// Out of order in the table: the oldest is not the first slot.
+			m.packets[2][i] = {active = true, ack_eliciting = true, in_flight = true, number = u64(20 - i), sent_bytes = 1200, path = m.path, path_epoch = m.path_epoch, stream_slot = -1}
+		}
+		m.spaces[2].ack_eliciting_flight = n
+		m.spaces[2].last_ack_eliciting_at = 0
+		m.bytes_in_flight = n * 1200
+		m.live_packets = n
+	}
+	fill(m, len(h.ap) - 1)
+	_, kind, err := recovery_on_timeout(m, 10_000, nil)
+	testing.expect(t, err == .None && kind == .Probe)
+	testing.expect_value(t, m.live_packets, len(h.ap) - 1)
+	testing.expect_value(t, m.bytes_in_flight, (len(h.ap) - 1) * 1200)
+
+	full: Unit_Hold
+	unit_boot(t, &full, .Client)
+	f := &full.m
+	f.handshake_confirmed = true
+	fill(f, len(full.ap))
+	_, kind, err = recovery_on_timeout(f, 10_000, nil)
+	testing.expect(t, err == .None && kind == .Probe)
+	testing.expect_value(t, f.live_packets, len(full.ap) - 1)
+	testing.expect_value(t, f.bytes_in_flight, (len(full.ap) - 1) * 1200)
+	testing.expect_value(t, f.spaces[2].ack_eliciting_flight, len(full.ap) - 1)
+	oldest := u64(20 - (len(full.ap) - 1))
+	for p in f.packets[2] {
+		testing.expect(t, !p.active || p.number != oldest, "the oldest packet gave its slot up")
+	}
+	testing.expect(t, !f.packets[2][len(full.ap) - 1].active)
+}
+
 // RFC 9002 section 6.2.2.1 and Appendix A.8: a client with nothing in flight
 // before the handshake is confirmed arms the PTO from the event that set the
 // timer. A later look at the timer must not push it back, or it never fires.

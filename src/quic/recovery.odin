@@ -470,8 +470,31 @@ recovery_on_timeout :: proc(
 		return lost_n, .Loss, err
 	}
 	m.pto_count += 1
+	probe_room(m, int(timer.space))
 	rearm_timer(m)
 	return 0, timer.kind, .None
+}
+
+// A PTO sends an ack-eliciting probe (RFC 9002 section 6.2.4), which needs a
+// free packet slot in its space. When every slot holds a packet in flight
+// whose acknowledgement was lost, the oldest gives its slot up as a lost
+// packet does, and its frames are sent again: otherwise no probe could go
+// out, the peer, which acknowledged those packets already, would have
+// nothing to answer, and the connection would wait out its idle timeout.
+@(private)
+probe_room :: proc(m: ^Recovery, space: int) {
+	if free_packet(m, space) >= 0 {
+		return
+	}
+	oldest := -1
+	for p, i in m.packets[space] {
+		if p.active && (oldest < 0 || p.number < m.packets[space][oldest].number) {
+			oldest = i
+		}
+	}
+	if oldest >= 0 {
+		_ = retire_packet(m, space, oldest)
+	}
 }
 
 recovery_discard_space :: proc(m: ^Recovery, space: Space) -> Recovery_Error {
