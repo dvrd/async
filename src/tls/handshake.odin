@@ -348,7 +348,11 @@ handshake_flight_certificates_verify :: proc(
 			if len(conn.config.server_name) == 0 {
 				return handshake_fail(conn, .Invalid_SNI_Hostname)
 			}
-			err = verify_server_chain(&certs, conn.config.server_name, conn.config.root_cas, time.now(), conn.allocator)
+			if usage := leaf_signature_usage(&certs); usage != nil {
+				err = usage
+			} else {
+				err = verify_server_chain(&certs, conn.config.server_name, conn.config.root_cas, time.now(), conn.allocator)
+			}
 		} else {
 			err = engine_verify_server_certificates(
 				&certs,
@@ -2474,12 +2478,23 @@ engine_verify_server_certificates :: proc(
 			return .Invalid_Trust_Roots
 		}
 	}
+	if usage := leaf_signature_usage(certs); usage != nil {
+		return usage
+	}
+
+	return verify_server_chain(certs, server_name, roots, now, allocator)
+}
+
+@(private)
+leaf_signature_usage :: proc(certs: ^Server_Certificates) -> Error {
+	if certs == nil || certs.count < 1 {
+		return nil
+	}
 	leaf := &certs.chain[0]
 	if leaf.has_key_usage && .Digital_Signature not_in leaf.key_usage {
 		return x509.Error.Incompatible_Usage
 	}
-
-	return verify_server_chain(certs, server_name, roots, now, allocator)
+	return nil
 }
 
 // Path validation alone: the leaf chains to one of roots through the other

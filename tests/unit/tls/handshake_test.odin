@@ -1748,3 +1748,58 @@ client_hello_retry_shares_the_group_the_server_asks_for :: proc(t: ^testing.T) {
 		testing.expect_value(t, c.retry_client_hello_size, 0)
 	}
 }
+
+@(test)
+upstream_leaf_without_digital_signature_is_refused :: proc(t: ^testing.T) {
+	certs: Server_Certificates
+	certs.count = 1
+	leaf := &certs.chain[0]
+
+	leaf.has_key_usage = true
+	leaf.key_usage = {.Key_Encipherment}
+	testing.expect_value(t, leaf_signature_usage(&certs), Error(x509.Error.Incompatible_Usage))
+
+	leaf.key_usage = {.Digital_Signature}
+	testing.expect_value(t, leaf_signature_usage(&certs), nil)
+
+	leaf.has_key_usage = false
+	testing.expect_value(t, leaf_signature_usage(&certs), nil)
+
+	certs.count = 0
+	testing.expect_value(t, leaf_signature_usage(&certs), nil)
+}
+
+// rsa2048-valid passes the chain and fails only on the CertificateVerify
+// that this flight leaves out.
+@(test)
+upstream_flight_refuses_a_leaf_without_digital_signature :: proc(t: ^testing.T) {
+	Case :: struct {
+		cert:  []u8,
+		usage: bool,
+	}
+	cases := [?]Case {
+		{#load("../../tests/testdata/credentials/rsa2048-badku.pem"), true},
+		{#load("../../tests/testdata/credentials/rsa2048-valid.pem"), false},
+	}
+	for entry in cases {
+		roots: Cert_Pool
+		added, roots_error := engine_cert_pool_parse(&roots, entry.cert)
+		testing.expect(t, added && roots_error == nil, "the leaf did not load as its own root")
+		defer cert_pool_destroy(&roots)
+
+		conn := new(Conn)
+		defer free(conn)
+		defer handshake_keys_clear(conn)
+		conn.allocator = context.allocator
+		conn.upstream_client = true
+		conn.config = {server_name = "synthetic.invalid", root_cas = roots.roots[:roots.count]}
+		flight := mtls_certificate_wire(entry.cert)
+		defer delete(flight)
+		at := 0
+		transcript: Handshake_Transcript
+		transcript_init(&transcript, .SHA256)
+		failure := handshake_flight_certificates_verify(conn, flight, &at, &transcript)
+		usage := failure == Error(x509.Error.Incompatible_Usage)
+		testing.expectf(t, failure != nil && usage == entry.usage, "%v", failure)
+	}
+}
