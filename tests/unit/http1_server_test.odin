@@ -195,6 +195,10 @@ h1_server_stats_from_another_thread :: proc(t: ^testing.T) {
 		h1_server_destroy(&p.c)
 		sync.atomic_store(&p.destroyed, true)
 	})
+	for start := time.tick_now(); !sync.atomic_load(&p.c._gate.closed) && time.tick_since(start) < 2 * time.Second; {
+	}
+	testing.expect(t, sync.atomic_load(&p.c._gate.closed), "destroy did not reach the gate")
+	// The destroy is in the gate: one that did not wait would finish now.
 	time.sleep(50 * time.Millisecond)
 	testing.expect(t, !sync.atomic_load(&p.destroyed), "the destroy waited for the read in progress")
 	any_thread_leave(&p.c._gate)
