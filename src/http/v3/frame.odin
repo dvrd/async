@@ -1155,6 +1155,15 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 				return
 			}
 
+			// This client never sends MAX_PUSH_ID, so every push ID is above
+			// the limit: a promise is a connection error (RFC 9114 section
+			// 7.2.5), decided here on its type, since a payload longer than
+			// the stream buffer would never be read whole.
+			if kind == FRAME_PUSH_PROMISE {
+				client_fail_code(c, .Protocol, "push promise", .H3_Id_Error)
+				return
+			}
+
 			decoded: Error
 			frame, consumed, decoded, _ = frame_decode(stream.buf[stream.parsed:stream.n], 16 * 1024)
 
@@ -1178,13 +1187,6 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 			}
 
 			client_fail_code(c, .Protocol, "response sequence", error_code_or(sequence, sequence_scope, .H3_Frame_Unexpected))
-			return
-		}
-
-		// This client never sends MAX_PUSH_ID, so every push ID is above the
-		// limit: a promise is a connection error (RFC 9114 section 7.2.5).
-		if frame.type == FRAME_PUSH_PROMISE {
-			client_fail_code(c, .Protocol, "push promise", .H3_Id_Error)
 			return
 		}
 

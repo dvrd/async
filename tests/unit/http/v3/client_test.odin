@@ -1322,6 +1322,30 @@ h3_client_tunnel_head_that_cannot_fit_the_buffer_fails_only_the_tunnel :: proc(t
 	}
 }
 
+// A PUSH_PROMISE on a CONNECT stream is refused on its type: this client
+// never sends MAX_PUSH_ID, so the connection closes with H3_ID_ERROR whatever
+// the frame's length (RFC 9114 section 7.2.5), a payload that would never fit
+// the stream buffer included.
+@(test)
+h3_client_tunnel_push_promise_closes_the_connection_before_its_payload :: proc(t: ^testing.T) {
+	// Length 2 with the whole payload, and length 16384 with its first octet.
+	for wire, i in ([][]u8{{u8(FRAME_PUSH_PROMISE), 0x02, 0x00, 0x00}, {u8(FRAME_PUSH_PROMISE), 0x80, 0x00, 0x40, 0x00, 0x00}}) {
+		c := new(Client)
+		defer free(c)
+		tunnel := new(Client_Connect)
+		defer free(tunnel)
+		tunnel.owner = c
+		c.tunnels[0] = tunnel
+		s := &c.streams[0]
+		s.used = true
+		s.message.class = .Request
+		s.n = copy(s.buf[:], wire)
+		handled, ok := extended_client_receive(c, s)
+		testing.expectf(t, handled && !ok && c.dead && c.err == .Protocol, "%d: ok %v dead %v", i, ok, c.dead)
+		testing.expectf(t, string(c.reason_buf[:c.reason_len]) == "push promise", "%d: %q", i, string(c.reason_buf[:c.reason_len]))
+	}
+}
+
 // A DATA frame header that ends exactly where the octets read so far end is
 // a wait for input, not a tunnel queue without room: reported as blocked, the
 // stream would never be read again.

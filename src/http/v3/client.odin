@@ -3189,6 +3189,13 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 			return true, client_fail_code(c, .Protocol, "tunnel frame", error_code_or(header_error, .Connection, .H3_Frame_Error))
 		}
 
+		// This client never sends MAX_PUSH_ID, so every push ID is above the
+		// limit: a promise is a connection error (RFC 9114 section 7.2.5),
+		// decided on its type before a payload that may never fit is read.
+		if kind == FRAME_PUSH_PROMISE {
+			return true, client_fail_code(c, .Protocol, "push promise", .H3_Id_Error)
+		}
+
 		if !frame_reserved(kind) && length > u64(len(s.buf) - header) {
 			t.stream.failed = true
 			connect_reset(&t.stream)
@@ -3238,12 +3245,6 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 			s.discard = true
 			s.parsed = s.n
 			return true, true
-		}
-
-		// This client never sends MAX_PUSH_ID, so every push ID is above the
-		// limit (RFC 9114 section 7.2.5).
-		if frame.type == FRAME_PUSH_PROMISE {
-			return true, client_fail_code(c, .Protocol, "push promise", .H3_Id_Error)
 		}
 
 		switch frame.type {

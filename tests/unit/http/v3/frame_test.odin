@@ -736,6 +736,26 @@ h3_client_response_push_promise_closes_the_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(client.reason_buf[:client.reason_len]), "push promise")
 }
 
+// The promise is refused on its type: one whose payload (9000 octets) would
+// never fit the 8192-octet stream buffer closes the connection with
+// H3_ID_ERROR at once instead of waiting for input until the buffer is full
+// and failing the lane with Body_Limit, nothing sent.
+@(test)
+h3_client_response_push_promise_is_refused_before_its_payload :: proc(t: ^testing.T) {
+	client := new(Client)
+	defer free(client)
+	assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
+	defer qpack_transport_destroy(&client.qpack)
+	stream := &client.streams[0]
+	stream.used = true
+	stream.n = trailer_test_frame(client, stream.buf[:], []Field{{":status", "200", false}}, .Response)
+	// PUSH_PROMISE, length 9000 (0x2328), the push ID and a few octets.
+	stream.n += copy(stream.buf[stream.n:], []u8{u8(FRAME_PUSH_PROMISE), 0x63, 0x28, 0x00, 0x00, 0x00})
+	client_parse_response(client, stream)
+	testing.expect(t, client.dead && client.err == .Protocol)
+	testing.expect_value(t, string(client.reason_buf[:client.reason_len]), "push promise")
+}
+
 // A response whose content is longer or shorter than its Content-Length is
 // malformed (RFC 9114 section 4.1.2): the exchange fails with a protocol
 // error, and the connection lives on for the next one.
