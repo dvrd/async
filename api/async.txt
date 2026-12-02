@@ -155,6 +155,7 @@ H3_Listener	struct	struct
 H3_Listener_Config	struct	struct
 H3_MAX_RECEIVE_BUFFER_BYTES	alias	http3.LISTENER_RECEIVE_BUFFER_MAX
 H3_MAX_REQUEST_STREAMS	alias	http3.MAX_REQUEST_STREAMS
+H3_MAX_RESPONSE_HEAD_BYTES	alias	http3_api.CLIENT_HEAD_BYTES
 H3_Pool	struct	struct
 H3_Pool_Config	struct	struct
 H3_Qpack_Config	alias	http3_api.Qpack_Config

@@ -2072,7 +2072,9 @@ client_early_choose :: proc(c: ^Client) -> bool {
 }
 client_early_setup :: proc(c: ^Client) -> bool {
 	if !c.codec_ready {
-		if e := qpack_transport_init(&c.qpack, &c.enc, &c.dec, c.qpack.config); e != nil {
+		c.head_bytes = client_head_bytes(c.request)
+
+		if e := qpack_transport_init(&c.qpack, &c.enc, &c.dec, c.qpack.config, u64(c.head_bytes), c.head_bytes, CLIENT_HEAD_FIELDS); e != nil {
 			return client_fail(c, .Protocol, "early codec")
 		}
 
@@ -2085,7 +2087,7 @@ client_early_setup :: proc(c: ^Client) -> bool {
 	settings := [?]Setting {
 		{SETTING_QPACK_MAX_TABLE_CAPACITY, u64(c.qpack.config.table_capacity)},
 		{SETTING_QPACK_BLOCKED_STREAMS, u64(c.qpack.config.blocked_streams)},
-		{SETTING_MAX_FIELD_SECTION_SIZE, 8192},
+		{SETTING_MAX_FIELD_SECTION_SIZE, u64(c.head_bytes)},
 	}
 
 	n, e, _ := encode_control(c.control.data[:], settings[:])

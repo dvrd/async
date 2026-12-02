@@ -31,6 +31,15 @@ CLIENT_TUNNELS :: 4
 // whole allowance on streams of unknown type, which are read and discarded
 // (RFC 9114 section 6.2), therefore never leaves a request without a slot.
 CLIENT_STREAMS :: CLIENT_UNI_STREAMS + 1 + CLIENT_TUNNELS
+// The largest response head (and trailer section) a client takes, in octets
+// of names and values, and in fields: Client_Request.max_head_bytes may lower
+// the octets. Real sites send Set-Cookie and Content-Security-Policy heads
+// above 16 KiB (RFC 9110 section 5.4 leaves the limit to the recipient).
+CLIENT_HEAD_BYTES :: 64 * 1024
+CLIENT_HEAD_FIELDS :: 256
+// A HEADERS frame larger than a stream's buffer is gathered here: the
+// section's octets and QPACK's few octets of prefix per name and value.
+CLIENT_HEAD_FRAME :: CLIENT_HEAD_BYTES + 16 * CLIENT_HEAD_FIELDS + 64
 
 Client_Error :: enum {
 	None,
@@ -65,12 +74,12 @@ Client_Result :: struct {
 	goaway:                              Maybe(u64),
 	resumed, early_sent, early_accepted: bool,
 	trailer_count, trailer_bytes:        int,
-	trailer_offsets:                     [32]Header_Offset,
-	trailer_storage:                     [4096]u8,
+	trailer_offsets:                     [CLIENT_HEAD_FIELDS]Header_Offset,
+	trailer_storage:                     [CLIENT_HEAD_BYTES]u8,
 	qpack:                               Qpack_Stats,
 	header_count, header_bytes:          int,
-	header_offsets:                      [64]Header_Offset,
-	header_storage:                      [8192]u8,
+	header_offsets:                      [CLIENT_HEAD_FIELDS]Header_Offset,
+	header_storage:                      [CLIENT_HEAD_BYTES]u8,
 	status:                              int,
 	body:                                [CLIENT_BODY]u8,
 	body_len:                            int,
@@ -179,8 +188,8 @@ Client :: struct {
 	early_local_profile:                                                          [32]u8,
 	peer_bidi_local:                                                              u64,
 	trailer_count, trailer_bytes:                                                 int,
-	trailer_offsets:                                                              [32]Header_Offset,
-	trailer_storage:                                                              [4096]u8,
+	trailer_offsets:                                                              [CLIENT_HEAD_FIELDS]Header_Offset,
+	trailer_storage:                                                              [CLIENT_HEAD_BYTES]u8,
 	request_trailers_sent:                                                        bool,
 	tunnels:                                                                      [CLIENT_TUNNELS]^Client_Connect,
 	connect_allowed:                                                              bool,
@@ -228,8 +237,18 @@ Client :: struct {
 	adopted:                                                                      bool,
 	request:                                                                      Client_Request,
 	header_count, header_bytes:                                                   int,
-	header_offsets:                                                               [64]Header_Offset,
-	header_storage:                                                               [8192]u8,
+	header_offsets:                                                               [CLIENT_HEAD_FIELDS]Header_Offset,
+	header_storage:                                                               [CLIENT_HEAD_BYTES]u8,
+	// The octets a response head or trailer section may hold on this
+	// connection, as its SETTINGS_MAX_FIELD_SECTION_SIZE says (client_head_bytes).
+	head_bytes:                                                                   int,
+	// A HEADERS frame larger than its stream's buffer, gathered whole before
+	// it is decoded (client_parse_response), and the fields of a section.
+	head_frame:                                                                   [CLIENT_HEAD_FRAME]u8,
+	head_frame_stream:                                                            u64,
+	head_frame_len, head_frame_n:                                                 int,
+	head_fields:                                                                  [CLIENT_HEAD_FIELDS]Field,
+	head_decoded:                                                                 [CLIENT_HEAD_BYTES]u8,
 	request_wire:                                                                 [8192]u8,
 	request_n, request_at, request_body_at:                                       int,
 	upload_read:                                                                  i64,
@@ -1244,6 +1263,7 @@ client_request_open :: proc(c: ^Client, request: Client_Request, deadline: time.
 	c.request_trailers_sent = false
 	c.trailer_count = 0
 	c.trailer_bytes = 0
+	c.head_frame_len, c.head_frame_n = 0, 0
 	c.err = .None
 	c.reason_len = 0
 	c.reset_code = nil

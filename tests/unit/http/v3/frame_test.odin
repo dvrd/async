@@ -585,7 +585,8 @@ h3_stream_reset_accepts_terminal_state_and_preserves_core_failure :: proc(t: ^te
 scope_test_response :: proc(count: int, line: u8) -> (dead: bool, err: Client_Error, ready: bool) {
 	c := new(Client)
 	defer free(c)
-	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+	c.head_bytes = CLIENT_HEAD_BYTES
+	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}, u64(c.head_bytes), c.head_bytes, CLIENT_HEAD_FIELDS) == nil)
 	defer qpack_transport_destroy(&c.qpack)
 	c.request.method = "GET"
 	s := &c.streams[0]
@@ -606,15 +607,19 @@ scope_test_response :: proc(count: int, line: u8) -> (dead: bool, err: Client_Er
 }
 
 // A response with more fields or more octets than the client holds for one
-// fails its exchange; the section is well formed and the connection lives.
-// 0xdf is accept-encoding, 0xfa strict-transport-security (static table).
+// (CLIENT_HEAD_FIELDS, CLIENT_HEAD_BYTES) fails its exchange; the section is
+// well formed and the connection lives. 0xdf is accept-encoding and 0xfa
+// strict-transport-security, from the static table: 256 fit, 257 do not.
+// Octets past the bound are h3_client_takes_a_response_head_up_to_its_bound.
 @(test)
 h3_client_response_over_its_field_limits_fails_only_the_exchange :: proc(t: ^testing.T) {
-	dead, err, ready := scope_test_response(64, 0xdf)
-	testing.expect(t, !dead && err == .None)
+	for count in ([]int{64, 65, 128, 256}) {
+		dead, err, _ := scope_test_response(count, 0xdf)
+		testing.expectf(t, !dead && err == .None, "%d fields: dead %v error %v", count, dead, err)
+	}
 
-	for sample in ([][2]int{{65, 0xdf}, {128, 0xdf}, {129, 0xdf}, {90, 0xfa}}) {
-		dead, err, ready = scope_test_response(sample[0], u8(sample[1]))
+	for sample in ([][2]int{{257, 0xdf}, {300, 0xfa}}) {
+		dead, err, ready := scope_test_response(sample[0], u8(sample[1]))
 		testing.expectf(t, !dead && err == .Protocol && ready, "%d fields: dead %v error %v", sample[0], dead, err)
 	}
 }
@@ -1554,5 +1559,96 @@ h3_client_response_ignores_unknown_frames_anywhere :: proc(t: ^testing.T) {
 			qpack_transport_destroy(&client.qpack)
 			free(client)
 		}
+	}
+}
+
+// Feeds a response head of `octets` octets of field values, encoded as
+// literals, through a client stream buffer as the receive loop does: a
+// HEADERS frame larger than the buffer is gathered whole before it is decoded.
+@(private = "file")
+large_head_response :: proc(t: ^testing.T, octets: int, bound := CLIENT_HEAD_BYTES) -> (c: ^Client, s: ^Client_Stream) {
+	c = new(Client)
+	c.head_bytes = bound
+	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}, u64(c.head_bytes), c.head_bytes, CLIENT_HEAD_FIELDS) == nil)
+	c.request.method = "GET"
+	s = &c.streams[0]
+	s.used = true
+	s.message.class = .Request
+	peer: Qpack_Transport
+	peer_enc: Encoder
+	peer_dec: Decoder
+	assert(qpack_transport_init(&peer, &peer_enc, &peer_dec, {}) == nil)
+	defer qpack_transport_destroy(&peer)
+	value := strings.repeat("c", 4000)
+	defer delete(value)
+	fields := make([dynamic]Field)
+	defer delete(fields)
+	append(&fields, Field{":status", "200", false})
+	for left := octets; left > 0; left -= len(value) {
+		append(&fields, Field{"set-cookie", value[:min(left, len(value))], false})
+	}
+	block := make([]u8, CLIENT_HEAD_FRAME + 4096)
+	defer delete(block)
+	n, encoded := block_encode(&peer_enc, 0, block, fields[:])
+	assert(encoded == nil)
+	wire := make([]u8, n + 16)
+	defer delete(wire)
+	at, framed := frame_encode(wire, FRAME_HEADERS, block[:n])
+	assert(framed == nil)
+	for sent := 0; sent < at && !c.dead && !c.response_ready; {
+		take := min(len(s.buf) - s.n, at - sent)
+		copy(s.buf[s.n:], wire[sent:sent + take])
+		s.n += take
+		sent += take
+		s.fin = sent == at
+		client_parse_response(c, s)
+		copy(s.buf[:], s.buf[s.parsed:s.n])
+		s.n -= s.parsed
+		s.parsed = 0
+	}
+	return
+}
+
+// The client takes a response head up to its bound (CLIENT_HEAD_BYTES of
+// names and values unless Client_Request.max_head_bytes lowers it), which its
+// SETTINGS_MAX_FIELD_SECTION_SIZE advertises; a HEADERS frame above its
+// stream buffer (8 KiB) is gathered whole. A larger head fails only its
+// exchange.
+@(test)
+h3_client_takes_a_response_head_up_to_its_bound :: proc(t: ^testing.T) {
+	c, _ := large_head_response(t, 40 * 1024)
+	testing.expectf(t, !c.dead && c.err == .None, "a 40 KiB head: dead %v error %v", c.dead, c.err)
+	testing.expect_value(t, c.status, 200)
+	testing.expect_value(t, c.header_count, 11)
+	testing.expect_value(t, c.header_bytes, 11 * len("set-cookie") + 40 * 1024)
+	qpack_transport_destroy(&c.qpack)
+	free(c)
+
+	c, _ = large_head_response(t, 40 * 1024, 32 * 1024)
+	testing.expectf(t, !c.dead && c.err == .Protocol && c.response_ready, "a 40 KiB head over a 32 KiB bound: dead %v error %v", c.dead, c.err)
+	qpack_transport_destroy(&c.qpack)
+	free(c)
+}
+
+// The client advertises its head bound in SETTINGS_MAX_FIELD_SECTION_SIZE
+// (RFC 9114 section 7.2.4.1): 64 KiB unless the request that opens the
+// connection lowers it.
+@(test)
+h3_client_advertises_its_head_bound :: proc(t: ^testing.T) {
+	for bound in ([][2]int{{0, CLIENT_HEAD_BYTES}, {16 * 1024, 16 * 1024}}) {
+		c := new(Client)
+		c.request.max_head_bytes = bound[0]
+		testing.expect(t, client_early_setup(c))
+		frame, _, decoded, _ := frame_decode(c.control.data[1:c.control.n], 1024)
+		testing.expect_value(t, decoded, nil)
+		settings: [8]Setting
+		n, settings_error, _ := settings_decode(frame.payload, settings[:])
+		testing.expect_value(t, settings_error, nil)
+		peer, applied, _ := settings_apply(settings[:n])
+		testing.expect_value(t, applied, nil)
+		section, has_section := peer.max_field_section.?
+		testing.expectf(t, has_section && section == u64(bound[1]), "advertised %v for %d", peer.max_field_section, bound[0])
+		qpack_transport_destroy(&c.qpack)
+		free(c)
 	}
 }

@@ -17,6 +17,18 @@ h3_pool_init_makes_a_nonblocking_pool :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_pool_init(p, {max_response_body_bytes = -1}), General_Error.Invalid_Config)
 	testing.expect_value(t, h3_pool_init(p, {max_response_body_bytes = http.MAX_BODY_SIZE + 1}), General_Error.Invalid_Config)
 	testing.expect_value(t, h3_pool_init(p, {max_decoded_bytes = -1}), General_Error.Invalid_Config)
+	// The response head bound: zero is the most, 64 KiB, and it may only be
+	// lowered.
+	testing.expect_value(t, H3_MAX_RESPONSE_HEAD_BYTES, 64 * 1024)
+	testing.expect_value(t, h3_pool_init(p, {max_head_bytes = -1}), General_Error.Invalid_Config)
+	testing.expect_value(t, h3_pool_init(p, {max_head_bytes = H3_MAX_RESPONSE_HEAD_BYTES + 1}), General_Error.Invalid_Config)
+	request := http3.Client_Request{method = "GET", target = "/", authority = "example.invalid"}
+	testing.expect_value(t, http3.client_head_bytes(request), H3_MAX_RESPONSE_HEAD_BYTES)
+	request.max_head_bytes = 16 * 1024
+	testing.expect(t, http3.client_request_valid(request))
+	testing.expect_value(t, http3.client_head_bytes(request), 16 * 1024)
+	request.max_head_bytes = H3_MAX_RESPONSE_HEAD_BYTES + 1
+	testing.expect(t, !http3.client_request_valid(request))
 	resolved, valid := h3_pool_config_resolve({})
 	testing.expect(t, valid && resolved.allocator.procedure != nil)
 	testing.expect_value(t, resolved.max_response_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))

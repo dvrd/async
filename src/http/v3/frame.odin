@@ -772,21 +772,23 @@ headers_decode :: proc(
 
 // Trailer fields cannot redefine framing, routing, authentication or the
 // interpretation of a body already delivered to the application.
-trailers_check :: proc(fields: []Field) -> (Error, Error_Scope) {
-	if len(fields) > 32 {
+// A received section is bounded as the head it follows (max_fields and
+// max_bytes); a sent one by the defaults.
+trailers_check :: proc(fields: []Field, max_fields := TRAILER_FIELDS, max_bytes := TRAILER_FIELD_BYTES) -> (Error, Error_Scope) {
+	if len(fields) > max_fields {
 		return stream_error(.H3_Message_Error)
 	}
 
 	total := 0
 
 	for field in fields {
-		if len(field.name) > 4096 - total {
+		if len(field.name) > max_bytes - total {
 			return stream_error(.H3_Message_Error)
 		}
 
 		total += len(field.name)
 
-		if len(field.value) > 4096 - total {
+		if len(field.value) > max_bytes - total {
 			return stream_error(.H3_Message_Error)
 		}
 
@@ -1017,6 +1019,17 @@ live_stream_reset :: proc(s: ^Live, slot: ^In_Stream, code: Error_Code) -> bool 
 	return true
 }
 
+// A HEADERS frame gathered in head_frame is whole and not yet decoded.
+client_head_frame_whole :: proc(c: ^Client, stream: ^Client_Stream) -> bool {
+	return c.head_frame_len > 0 && c.head_frame_stream == stream.id && c.head_frame_n == c.head_frame_len
+}
+
+// The octets a response section may hold: the advertised bound, or the most
+// when the codec is not set up yet.
+client_head_limit :: proc(c: ^Client) -> int {
+	return c.head_bytes if c.head_bytes > 0 else CLIENT_HEAD_BYTES
+}
+
 client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 	if stream.discard {
 		return
@@ -1026,7 +1039,7 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 		return
 	}
 
-	for stream.parsed < stream.n {
+	for stream.parsed < stream.n || client_head_frame_whole(c, stream) {
 		if stream.frame_active {
 			amount := int(min(stream.frame_remaining, u64(stream.n - stream.parsed)))
 
@@ -1052,82 +1065,108 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 			continue
 		}
 
-		kind, length, header, he := normal_frame_header(stream.buf[stream.parsed:stream.n])
+		frame: Frame
+		consumed: int
+		gathered := c.head_frame_len > 0 && c.head_frame_stream == stream.id
 
-		if he == .Need_Input {
-			break
-		}
+		if gathered {
+			take := min(c.head_frame_len - c.head_frame_n, stream.n - stream.parsed)
+			copy(c.head_frame[c.head_frame_n:], stream.buf[stream.parsed:stream.parsed + take])
+			c.head_frame_n += take
+			stream.parsed += take
 
-		if he != nil {
-			client_fail_code(c, .Protocol, "frame header", error_code_or(he, .Connection, .H3_Frame_Error))
-			return
-		}
+			if c.head_frame_n < c.head_frame_len {
+				break
+			}
 
-		// A field section that can never fit this client's stream buffer is
-		// over a local limit: its exchange fails, like one with too many
-		// fields, and not the connection.
-		if kind == FRAME_HEADERS && length > u64(len(stream.buf) - header) {
-			client_message_error(c, stream, "response header limit")
-			return
-		}
+			frame = {FRAME_HEADERS, c.head_frame[:c.head_frame_len]}
+		} else {
+			kind, length, header, he := normal_frame_header(stream.buf[stream.parsed:stream.n])
 
-		if normal_incremental(kind) {
-			trial := stream.message
+			if he == .Need_Input {
+				break
+			}
 
-			if e, e_scope := stream_frame(&trial, .Server, kind); e != nil {
+			if he != nil {
+				client_fail_code(c, .Protocol, "frame header", error_code_or(he, .Connection, .H3_Frame_Error))
+				return
+			}
+
+			// A HEADERS frame larger than the stream's buffer is gathered in
+			// head_frame. One that cannot fit there either is over this client's
+			// head bound: its exchange fails, like one with too many fields, and
+			// not the connection.
+			if kind == FRAME_HEADERS && length > u64(len(stream.buf) - header) {
+				if length > u64(len(c.head_frame)) {
+					client_message_error(c, stream, "response header limit")
+					return
+				}
+
+				c.head_frame_stream, c.head_frame_len, c.head_frame_n = stream.id, int(length), 0
+				stream.parsed += header
+				continue
+			}
+
+			if normal_incremental(kind) {
+				trial := stream.message
+
+				if e, e_scope := stream_frame(&trial, .Server, kind); e != nil {
+					if e_scope == .Stream {
+						client_message_error(c, stream, "response sequence")
+						return
+					}
+
+					client_fail_code(c, .Protocol, "response sequence", error_code_or(e, e_scope, .H3_Frame_Unexpected))
+					return
+				}
+
+				if kind == FRAME_DATA {
+					if !c.have_status {
+						client_message_error(c, stream, "data before final status")
+						return
+					}
+
+					if length > 0 && !http.response_body_allowed(c.status, c.request.method) {
+						client_message_error(c, stream, "forbidden response body")
+						return
+					}
+				}
+
+				stream.message = trial
+				stream.parsed += header
+				stream.frame_kind = kind
+				stream.frame_remaining = length
+				stream.frame_active = length > 0
+				continue
+			}
+
+			// The type is admitted before its payload is read: a frame this
+			// stream may not carry is H3_FRAME_UNEXPECTED whatever it holds
+			// (SETTINGS or GOAWAY on a request stream, RFC 9114 section 7.2).
+			probe := stream.message
+
+			if e, e_scope := stream_frame(&probe, .Server, kind); e != nil {
 				if e_scope == .Stream {
 					client_message_error(c, stream, "response sequence")
 					return
 				}
 
-				client_fail_code(c, .Protocol, "response sequence", error_code_or(e, e_scope, .H3_Frame_Unexpected))
+				client_control_failure(c, e, e_scope)
 				return
 			}
 
-			if kind == FRAME_DATA {
-				if !c.have_status {
-					client_message_error(c, stream, "data before final status")
-					return
-				}
+			decoded: Error
+			frame, consumed, decoded, _ = frame_decode(stream.buf[stream.parsed:stream.n], 16 * 1024)
 
-				if length > 0 && !http.response_body_allowed(c.status, c.request.method) {
-					client_message_error(c, stream, "forbidden response body")
-					return
-				}
+			if decoded == .Need_Input {
+				break
 			}
 
-			stream.message = trial
-			stream.parsed += header
-			stream.frame_kind = kind
-			stream.frame_remaining = length
-			stream.frame_active = length > 0
-			continue
-		}
-
-		// The type is admitted before its payload is read: a frame this
-		// stream may not carry is H3_FRAME_UNEXPECTED whatever it holds
-		// (SETTINGS or GOAWAY on a request stream, RFC 9114 section 7.2).
-		probe := stream.message
-
-		if e, e_scope := stream_frame(&probe, .Server, kind); e != nil {
-			if e_scope == .Stream {
-				client_message_error(c, stream, "response sequence")
+			if decoded != nil {
+				client_fail_code(c, .Protocol, "http frame", error_code_or(decoded, .Connection, .H3_Frame_Error))
 				return
 			}
 
-			client_control_failure(c, e, e_scope)
-			return
-		}
-
-		frame, consumed, decoded, _ := frame_decode(stream.buf[stream.parsed:stream.n], 16 * 1024)
-
-		if decoded == .Need_Input {
-			break
-		}
-
-		if decoded != nil {
-			client_fail_code(c, .Protocol, "http frame", error_code_or(decoded, .Connection, .H3_Frame_Error))
-			return
 		}
 
 		trial := stream.message
@@ -1162,14 +1201,13 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 				kind = .Trailer
 			}
 
-			fields: [64]Field
-			storage: [8192]u8
+			fields := c.head_fields[:]
 			count, _, _, ack, header_error, header_error_scope := headers_decode(
 				&c.dec,
 				stream.id,
 				frame.payload,
-				fields[:],
-				storage[:],
+				fields,
+				c.head_decoded[:client_head_limit(c)],
 				kind,
 				true,
 			)
@@ -1210,7 +1248,7 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 			stream.qpack_waiting = false
 
 			if kind == .Trailer {
-				if checked, _ := trailers_check(fields[:count]); checked != nil {
+				if checked, _ := trailers_check(fields[:count], CLIENT_HEAD_FIELDS, client_head_limit(c)); checked != nil {
 					client_message_error(c, stream, "response trailers")
 					return
 				}
@@ -1258,6 +1296,10 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 
 		stream.message = trial
 		stream.parsed += consumed
+
+		if gathered {
+			c.head_frame_len, c.head_frame_n = 0, 0
+		}
 	}
 
 	if !stream.fin || stream.qpack_waiting {
@@ -1266,7 +1308,7 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 
 	// A stream that ends cleanly inside a frame carries a truncated frame: a
 	// connection error of type H3_FRAME_ERROR (RFC 9114 section 7.1).
-	if stream.frame_active || stream.parsed != stream.n {
+	if stream.frame_active || stream.parsed != stream.n || c.head_frame_len > 0 && c.head_frame_stream == stream.id {
 		client_fail_code(c, .Protocol, "truncated frame", .H3_Frame_Error)
 		return
 	}

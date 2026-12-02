@@ -272,6 +272,8 @@ REQUEST_FIELDS :: 128
 REQUEST_FIELD_BYTES :: 16 * 1024
 MAX_REQUEST_FIELDS :: 128
 MAX_REQUEST_FIELD_BYTES :: 48 * 1024
+// The trailer section this endpoint sends at most; a received one is
+// bounded as the head it follows.
 TRAILER_FIELDS :: 32
 TRAILER_FIELD_BYTES :: 4096
 RESPONSE_WIRE :: 8192
@@ -397,8 +399,8 @@ live_slot_fields :: proc(state: ^Live, slot: ^In_Stream, trailers: bool) -> bool
 	count, size := request_field_limit(state.config), request_field_bytes(state.config)
 
 	if trailers {
+		// Trailers are bounded as the request head (RFC 9110 section 6.5).
 		fields, storage = &slot.request_trailers, &slot.trailer_storage
-		count, size = TRAILER_FIELDS, TRAILER_FIELD_BYTES
 	}
 
 	if fields^ == nil {
@@ -795,15 +797,14 @@ live_prepare :: proc(state: ^Live) -> bool {
 
 	// The decoder takes every section the advertised size and the configured
 	// field octets allow; a smaller built-in ceiling would answer 431 to
-	// requests this server said it accepts. Trailers have bounds of their
-	// own, which a small request bound must not shrink.
+	// requests this server said it accepts. Trailers have the same bounds.
 	if error := qpack_transport_init(
 		&state.qpack,
 		&state.enc,
 		&state.dec,
 		state.config.qpack,
-		max(request_section_size(state.config), u64(TRAILER_FIELD_BYTES + 32 * TRAILER_FIELDS)),
-		max(request_field_bytes(state.config), TRAILER_FIELD_BYTES),
+		request_section_size(state.config),
+		request_field_bytes(state.config),
 	); error != nil {
 		die_h3(state, "qpack init", error, .None)
 		return false

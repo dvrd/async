@@ -106,6 +106,12 @@ Client_Request :: struct {
 	body:                      []u8,
 	upload:                    ^Upload_Source,
 	max_response_bytes:        int,
+	// The octets of names and values a response head, or its trailers, may
+	// hold, advertised in SETTINGS_MAX_FIELD_SECTION_SIZE when this request
+	// opens a connection; a larger section fails the exchange. Zero is
+	// CLIENT_HEAD_BYTES (64 KiB), the most; a negative value or one above it
+	// is refused.
+	max_head_bytes:            int,
 	// The UDP receive buffer the client's socket asks for, in bytes, when
 	// this request opens a connection: a burst of response datagrams waits
 	// there while the client is busy, and what does not fit is dropped
@@ -803,7 +809,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			}
 
 			if kind == .Trailer {
-				if checked, _ := trailers_check(fields[:count]); checked != nil {
+				if checked, _ := trailers_check(fields[:count], request_field_limit(s.config), request_field_bytes(s.config)); checked != nil {
 					return live_message_error(s, slot)
 				}
 
@@ -1931,6 +1937,10 @@ client_result_header :: proc(result: ^Client_Result, index: int) -> (Field, bool
 		},
 		true
 }
+// The head bound a connection advertises, from the request that opens it.
+client_head_bytes :: proc(request: Client_Request) -> int {
+	return request.max_head_bytes if request.max_head_bytes > 0 else CLIENT_HEAD_BYTES
+}
 client_save_header :: proc(c: ^Client, f: Field) -> bool {
 	if c.header_count >= len(c.header_offsets) || len(f.name) + len(f.value) > len(c.header_storage) - c.header_bytes {
 		return false
@@ -1973,6 +1983,8 @@ client_request_valid :: proc(r: Client_Request) -> bool {
 	   len(r.authority) > 300 ||
 	   len(r.headers) > 60 ||
 	   r.max_response_bytes < 0 ||
+	   r.max_head_bytes < 0 ||
+	   r.max_head_bytes > CLIENT_HEAD_BYTES ||
 	   !receive_buffer_valid(r.receive_buffer_bytes) {
 		return false
 	}
@@ -2130,7 +2142,9 @@ client_adopt :: proc(c: ^Client) -> bool {
 	handshake_ecn_adopt(&c.handshake_ecn, &c.transport)
 
 	if !c.codec_ready {
-		if e := qpack_transport_init(&c.qpack, &c.enc, &c.dec, c.qpack.config); e != nil {
+		c.head_bytes = client_head_bytes(c.request)
+
+		if e := qpack_transport_init(&c.qpack, &c.enc, &c.dec, c.qpack.config, u64(c.head_bytes), c.head_bytes, CLIENT_HEAD_FIELDS); e != nil {
 			return client_fail(c, .Protocol, "codec")
 		}
 
@@ -2143,7 +2157,7 @@ client_adopt :: proc(c: ^Client) -> bool {
 	settings := [?]Setting {
 		{SETTING_QPACK_MAX_TABLE_CAPACITY, u64(c.qpack.config.table_capacity)},
 		{SETTING_QPACK_BLOCKED_STREAMS, u64(c.qpack.config.blocked_streams)},
-		{SETTING_MAX_FIELD_SECTION_SIZE, 8192},
+		{SETTING_MAX_FIELD_SECTION_SIZE, u64(c.head_bytes)},
 	}
 
 	n, e2, _ := encode_control(c.control.data[:], settings[:])

@@ -327,6 +327,7 @@ H2_Error_Code :: http2_api.Error_Code
 // The names a host needs to configure a listener or a pool.
 
 H3_Idle_Config :: http3_api.Idle_Config
+H3_MAX_RESPONSE_HEAD_BYTES :: http3_api.CLIENT_HEAD_BYTES
 H3_Qpack_Config :: http3_api.Qpack_Config
 H3_Request_Phases :: http3_api.Request_Phase_Policy
 // The HTTP/3 client's causes. The root reports each as the root's Error

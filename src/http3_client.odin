@@ -62,6 +62,12 @@ H3_Pool_Config :: struct {
 	// h3_exchange_read fails with .Capacity (decode = .Decoded_Limit). Zero
 	// is max_response_body_bytes.
 	max_decoded_bytes:       i64,
+	// The octets of names and values a response head, or its trailers, may
+	// hold, advertised to the server in SETTINGS_MAX_FIELD_SECTION_SIZE; a
+	// larger one fails the exchange. Zero is H3_MAX_RESPONSE_HEAD_BYTES
+	// (64 KiB), the most; a negative value or one above it is
+	// .Invalid_Config.
+	max_head_bytes:          int,
 	// Codings to decode: accept-encoding is advertised when a request has
 	// none, and h3_exchange_read decodes a body sent with one of them in its
 	// one content-encoding field. A request with its own accept-encoding
@@ -403,6 +409,7 @@ h3_exchange_begin :: proc(
 	x._request.body_sink = &x._sink
 	x._request.max_response_bytes = int(p._config.max_response_body_bytes)
 	x._request.qpack = p._config.qpack
+	x._request.max_head_bytes = p._config.max_head_bytes
 	x._request.ecn = p._config.ecn
 	h3_target_request(&x._target, &x._request)
 	if !http3.client_request_valid(x._request) {
@@ -902,6 +909,7 @@ h3_tunnel_open :: proc(
 	}
 	t._connect = connect
 	t._request.qpack = p._config.qpack
+	t._request.max_head_bytes = p._config.max_head_bytes
 	t._request.ecn = p._config.ecn
 	h3_target_request(&t._target, &t._request)
 
@@ -2105,7 +2113,9 @@ h3_pool_config_resolve :: proc(config: H3_Pool_Config) -> (H3_Pool_Config, bool)
 		result.max_response_body_bytes > 0 &&
 		result.max_response_body_bytes <= http.MAX_BODY_SIZE &&
 		result.max_decoded_bytes > 0 &&
-		result.max_decoded_bytes <= http.MAX_BODY_SIZE
+		result.max_decoded_bytes <= http.MAX_BODY_SIZE &&
+		result.max_head_bytes >= 0 &&
+		result.max_head_bytes <= http3.CLIENT_HEAD_BYTES
 
 	return result, valid
 }

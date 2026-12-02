@@ -1796,8 +1796,9 @@ qpack_transport_destroy :: proc(q: ^Qpack_Transport) {
 	q^ = {}
 }
 // max_field_section is what this endpoint advertises in
-// SETTINGS_MAX_FIELD_SECTION_SIZE and max_field_bytes the octets one name or
-// value may hold: the decoder accepts every section within them.
+// SETTINGS_MAX_FIELD_SECTION_SIZE, max_field_bytes the octets one name or
+// value may hold and max_fields the fields of one section (zero is the
+// default): the decoder accepts every section within them.
 qpack_transport_init :: proc(
 	q: ^Qpack_Transport,
 	enc: ^Encoder,
@@ -1805,6 +1806,7 @@ qpack_transport_init :: proc(
 	config: Qpack_Config,
 	max_field_section: u64 = 8192,
 	max_field_bytes: int = 0,
+	max_fields: int = 0,
 ) -> Error {
 	if q == nil || enc == nil || dec == nil || q.ready || !qpack_config_valid(config) {
 		return .Invalid_Config
@@ -1888,6 +1890,13 @@ qpack_transport_init :: proc(
 
 	limits.max_field_section_size = max(limits.max_field_section_size, max_field_section)
 	limits.max_string_bytes = string_bytes
+
+	// More fields than the default, and the encoded block that carries them:
+	// QPACK spends a few octets of prefix on each name and value.
+	if max_fields > limits.max_fields {
+		limits.max_fields = max_fields
+		limits.max_encoded_block_bytes = max(limits.max_encoded_block_bytes, u32(min(max_field_section + 16 * u64(max_fields) + 64, u64(max(u32)))))
+	}
 	decoder_error := decoder_init(
 		dec,
 		q.decoder_entries,

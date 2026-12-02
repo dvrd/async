@@ -2399,9 +2399,10 @@ h3_request_authority_comes_from_host_without_authority :: proc(t: ^testing.T) {
 }
 
 // A request whose trailer section is malformed (RFC 9114 section 4.1.2) or
-// over the trailer bounds fails its own stream with H3_MESSAGE_ERROR: it is
-// never dispatched, and the connection lives on. A valid trailer reaches the
-// request.
+// over the configured head bounds (here 32 fields and 4096 octets) fails its
+// own stream with H3_MESSAGE_ERROR: it is never dispatched, and the
+// connection lives on. A valid trailer reaches the request; with the default
+// bounds (128 fields, 16 KiB) the larger sections are valid too.
 @(test)
 h3_request_with_a_bad_trailer_section_fails_its_stream :: proc(t: ^testing.T) {
 	many: [33]Field
@@ -2422,20 +2423,27 @@ h3_request_with_a_bad_trailer_section_fails_its_stream :: proc(t: ^testing.T) {
 		label:    string,
 		trailers: []Field,
 		valid:    bool,
+		bounded:  bool,
 	}
 
 	for sample in ([]Case {
-			{"valid", {{"x-checksum", "abc", false}}, true},
-			{"DEL in value", {{"x-checksum", "abc\x7fxyz", false}}, false},
-			{"empty name", {{"", "abc", false}}, false},
-			{"uppercase name", {{"KEY1", "abc", false}}, false},
-			{"pseudo-header", {{":path", "/", false}}, false},
-			{"content-length", {{"content-length", "1", false}}, false},
-			{"host", {{"host", "example.org", false}}, false},
-			{"33 fields", many[:], false},
-			{"over 4096 octets", {{"x-a", long, false}, {"x-b", long, false}}, false},
+			{"valid", {{"x-checksum", "abc", false}}, true, false},
+			{"DEL in value", {{"x-checksum", "abc\x7fxyz", false}}, false, false},
+			{"empty name", {{"", "abc", false}}, false, false},
+			{"uppercase name", {{"KEY1", "abc", false}}, false, false},
+			{"pseudo-header", {{":path", "/", false}}, false, false},
+			{"content-length", {{"content-length", "1", false}}, false, false},
+			{"host", {{"host", "example.org", false}}, false, false},
+			{"33 fields", many[:], false, true},
+			{"over 4096 octets", {{"x-a", long, false}, {"x-b", long, false}}, false, true},
+			{"33 fields, default bounds", many[:], true, false},
+			{"over 4096 octets, default bounds", {{"x-a", long, false}, {"x-b", long, false}}, true, false},
 		}) {
 		s := new(Live)
+		if sample.bounded {
+			s.config.max_request_fields = 32
+			s.config.max_request_field_bytes = 4096
+		}
 		assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 		peer: Qpack_Transport
 		peer_enc: Encoder
@@ -2471,7 +2479,7 @@ h3_request_with_a_bad_trailer_section_fails_its_stream :: proc(t: ^testing.T) {
 		testing.expectf(t, slot.dispatched == sample.valid, "%s: dispatched %v", sample.label, slot.dispatched)
 		testing.expectf(t, slot.discard == !sample.valid, "%s: discarded %v", sample.label, slot.discard)
 
-		if sample.valid {
+		if sample.valid && len(sample.trailers) == 1 {
 			testing.expect_value(t, len(slot.request.trailers), 1)
 			testing.expect_value(t, string(slot.request.body), "a")
 

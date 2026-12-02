@@ -52,6 +52,7 @@ output is bounded by input the caller itself supplies.
 | Response body a client accepts, as received (encoded) | `max_response_body_bytes` | `i64` | `HTTP_DEFAULT_MAX_BODY_SIZE` | at most `HTTP_MAX_BODY_SIZE`, negative refused |
 | Response body once decoded | `max_decoded_bytes` | `i64` | the config's `max_response_body_bytes` | at most `HTTP_MAX_BODY_SIZE`, negative refused |
 | A head (H1) | `max_head_bytes` | `int` | as today | unchanged |
+| A response head and its trailers (H3 client, `H3_Pool_Config`) | `max_head_bytes` | `int` | `H3_MAX_RESPONSE_HEAD_BYTES` (64 KiB), advertised in SETTINGS_MAX_FIELD_SECTION_SIZE | at most `H3_MAX_RESPONSE_HEAD_BYTES`, negative refused |
 | Allocator | `allocator` | `mem.Allocator` | R4 | - |
 | Budget | `scope` + `*_limits` | `Budget_Scope`, `Budget_Limits` | R5 | - |
 | A relative bound in time | `<phase>_timeout` | `time.Duration` | a named default (R6) | negative refused; at most the facade's `*_MAX_TIMEOUT` where it has one |
