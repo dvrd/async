@@ -30,6 +30,12 @@ H2Q_Result :: struct {
 	// thread read its start.
 	elapsed:    time.Duration,
 	after_head: time.Duration,
+	// On this client's clock, from before the request was sent to the
+	// stream's end: a timer the server arms when the request arrives
+	// (response_timeout) fires no sooner than its bound after the send, and
+	// a late read of the end only lengthens it. The handler's first call
+	// (elapsed) comes after that arming, so it is no lower bound for it.
+	since_sent: time.Duration,
 	// What the handler saw (H2E_App).
 	deadline_error: async.Error,
 	quiet_reset:    bool,
@@ -54,11 +60,13 @@ h2q_run :: proc(
 	cl: H2E_Client
 	h2e_client_init(&cl, app.port)
 
+	sent := time.tick_now()
 	st := h2e_client_open(&cl, "GET", path, true)
 	testing.expect(t, st != nil, "opened the GET")
 	if st != nil {
 		testing.expect(t, h2e_client_until(&cl, st, h2e_headed, 10 * time.Second), "a head or a reset came")
 		testing.expect(t, h2e_client_until(&cl, st, h2e_ended, 10 * time.Second), "the stream ended")
+		result.since_sent = time.tick_since(sent)
 		result.status, result.ended, result.reset, result.reset_code = st.status, st.ended, st.reset, st.reset_code
 		result.data = strings.clone(string(st.data[:]), context.temp_allocator)
 	}
@@ -122,7 +130,7 @@ h2_response_deadline_lets_a_long_poll_outwait_the_response_timeout :: proc(t: ^t
 	testing.expect(t, kept.reset, "without a deadline of its own the poll is reset")
 	testing.expect_value(t, kept.reset_code, http2.Error_Code.Cancel)
 	testing.expect_value(t, kept.status, 0)
-	testing.expectf(t, kept.elapsed >= 300 * time.Millisecond, "reset after %v", kept.elapsed)
+	testing.expectf(t, kept.since_sent >= 300 * time.Millisecond, "reset %v after the send", kept.since_sent)
 	testing.expect_value(t, kept.quiet_read, async.Error(.Deadline_Exceeded))
 
 	for mode in ([]H2E_Deadline{.After, .Clear}) {
