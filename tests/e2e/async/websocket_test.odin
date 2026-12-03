@@ -654,7 +654,7 @@ wse_raw_upgrade :: proc(port: int, version: string, frame_text: string, extra :=
 	if error != nil {
 		return
 	}
-	defer net.close(socket)
+	defer e2e_close_tcp(socket)
 	_ = net.set_option(socket, .Receive_Timeout, 5 * time.Second)
 	request := fmt.tprintf(
 		"GET /echo HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +

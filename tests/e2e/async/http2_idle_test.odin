@@ -56,7 +56,7 @@ h2i_dial :: proc(port: int) -> ^H2I_Raw {
 }
 
 h2i_close :: proc(p: ^H2I_Raw) {
-	net.close(p.socket)
+	e2e_close_tcp(p.socket)
 	free(p, runtime.heap_allocator())
 }
 
