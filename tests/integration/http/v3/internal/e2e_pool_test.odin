@@ -2,8 +2,10 @@ package http3
 
 import "shared:async/tls"
 import "shared:async/quic"
+import "base:runtime"
 import "core:fmt"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
@@ -451,4 +453,75 @@ e2e_resumption_and_early_data_across_two_connections :: proc(t: ^testing.T) {
 	}
 
 	testing.expectf(t, f.death_count == 0, "the server ended a connection: %v", f.deaths[:f.death_count])
+}
+
+// What the thread of pool_exchange_request_fits_a_small_thread_stack runs.
+@(private = "file")
+Small_Stack_Run :: struct {
+	ctx:    runtime.Context,
+	f:      ^E2E,
+	pool:   ^Pool,
+	result: ^Client_Result,
+}
+
+// A thread stack of 1 MiB, twice macOS's default for a secondary thread.
+// An exchange needs some 720 KiB at the default optimisation level: the
+// caller's copy of the result and pool_exchange_request's own (about 210 KiB
+// each, the result is returned by value) and some 300 KiB for the QUIC and
+// TLS frames below client_exchange.
+@(private = "file")
+SMALL_STACK_BYTES :: 1024 * 1024
+
+// pool_exchange_request runs on a thread with a 1 MiB stack, a new lane and
+// then a reused one, at the default optimisation level. A Client_Result is
+// some 210 KiB: when client_exchange returned one by value, each call site
+// left a copy in its caller's frame below -o:speed, and pool_exchange_request
+// with client_exchange and client_result took about 1.25 MiB of stack before
+// any QUIC frame, so the thread overflowed its stack. The address sanitizer
+// grows every frame, so the test does not run under it.
+@(test)
+pool_exchange_request_fits_a_small_thread_stack :: proc(t: ^testing.T) {
+	when .Address in ODIN_SANITIZER_FLAGS {
+		return
+	}
+
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	assert(pool_init(pool, {}, context.allocator) == .None)
+	result := new(Client_Result)
+	defer free(result)
+	run := Small_Stack_Run {
+		ctx    = context,
+		f      = f,
+		pool   = pool,
+		result = result,
+	}
+	attributes: posix.pthread_attr_t
+	assert(posix.pthread_attr_init(&attributes) == .NONE)
+	defer posix.pthread_attr_destroy(&attributes)
+	assert(posix.pthread_attr_setstacksize(&attributes, SMALL_STACK_BYTES) == .NONE)
+
+	for step in 0 ..< 2 {
+		thread: posix.pthread_t
+		created := posix.pthread_create(&thread, &attributes, proc "c" (data: rawptr) -> rawptr {
+			run := cast(^Small_Stack_Run)data
+			context = run.ctx
+			e2e_exchange(run.f, run.pool, {method = "GET", target = "/fix/300"}, result = run.result)
+			return nil
+		}, &run)
+		assert(created == .NONE)
+		assert(posix.pthread_join(thread, nil) == .NONE)
+		testing.expectf(t, result.error == .None && result.status == 200 && result.body_len == 300, "step %d: %v %q status %d body %d", step, result.error, e2e_reason(result), result.status, result.body_len)
+	}
+
+	testing.expectf(t, result.requests == 2, "the second exchange reused the lane: %d requests on it", result.requests)
 }

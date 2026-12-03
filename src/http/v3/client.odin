@@ -894,7 +894,7 @@ pool_exchange_request :: proc(
 	}
 	lane_request := request
 	lane_request.receive_buffer_bytes = pool.config.receive_buffer_bytes
-	result = client_exchange(slot.client, reuse, address, name, lane_request, cache, roots, deadline, pool.config.idle)
+	client_exchange(&result, slot.client, reuse, address, name, lane_request, cache, roots, deadline, pool.config.idle)
 
 	if !pool_exchange_retry_allowed(slot.client, reuse, request, deadline, &result) {
 		return result
@@ -909,7 +909,7 @@ pool_exchange_request :: proc(
 		return result
 	}
 
-	result = client_exchange(slot.client, reuse, address, name, lane_request, cache, roots, deadline, pool.config.idle)
+	client_exchange(&result, slot.client, reuse, address, name, lane_request, cache, roots, deadline, pool.config.idle)
 	result.retried = true
 
 	return result
@@ -1023,8 +1023,13 @@ client_request_acknowledged_note :: proc(c: ^Client) {
 // The request is borrowed for this one exchange: the client reads it while the
 // exchange runs and holds none of it afterwards, so a pooled client never points
 // into its caller's frame. The session cache and the client certificates outlive
-// the client by contract and are held in their own fields.
+// the client by contract and are held in their own fields. The result is
+// written through a pointer: a Client_Result is some 210 KiB, and one
+// returned by value costs its caller's frame a copy for each call site
+// below -o:speed, which a secondary thread's stack (512 KiB on macOS) cannot
+// spare.
 client_exchange :: proc(
+	result: ^Client_Result,
 	c: ^Client,
 	reuse: bool,
 	address: net.Endpoint,
@@ -1034,7 +1039,8 @@ client_exchange :: proc(
 	roots: []^x509.Certificate,
 	deadline: time.Time,
 	idle_config: Idle_Config,
-) -> Client_Result {
+) {
+	assert(result != nil)
 	defer c.request = {}
 	defer client_request_abandon(c)
 
@@ -1042,7 +1048,8 @@ client_exchange :: proc(
 		initial_request := request
 		initial_request.session_cache = session_cache
 		if !client_start(c, address, name, roots, deadline, &initial_request, idle_config) {
-			return client_result(c)
+			client_result_write(c, result)
+			return
 		}
 	} else {
 		c.deadline = deadline
@@ -1050,8 +1057,7 @@ client_exchange :: proc(
 	}
 
 	_ = client_request(c, request, deadline)
-
-	return client_result(c)
+	client_result_write(c, result)
 }
 
 // A response may complete, or the exchange may fail on a client that lives on for
@@ -1065,12 +1071,20 @@ client_request_abandon :: proc(c: ^Client) {
 	c.request_queued = false
 }
 
-client_result :: proc(c: ^Client) -> Client_Result {
-	result: Client_Result
+client_result :: proc(c: ^Client) -> (result: Client_Result) {
+	client_result_write(c, &result)
+	return result
+}
+
+// Fills result with what the client holds of its exchange, in place: every
+// field is written, as client_result's would be.
+client_result_write :: proc(c: ^Client, result: ^Client_Result) {
+	assert(result != nil)
+	result^ = {}
 
 	if c == nil {
 		result.error = .Protocol
-		return result
+		return
 	}
 
 	result.rejected = c.err == .Request_Rejected
@@ -1111,8 +1125,6 @@ client_result :: proc(c: ^Client) -> Client_Result {
 		result.early_accepted = c.early_sent && c.transport.hs.early_accepted
 		result.resumed = c.transport.hs.resumed
 	}
-
-	return result
 }
 
 client_close :: proc(c: ^Client) {
