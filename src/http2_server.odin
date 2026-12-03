@@ -3497,14 +3497,19 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 			}
 		}
 		h2_server_output_moved(s, st)
-		if st.deadline != {} && st.deadline != st.deadline_checked && deadline_expired(d.runtime, st.deadline) {
+		fixed := st.deadline_set && st.deadline == st.deadline_fixed
+		if st.deadline != {} && st.deadline != st.deadline_checked && !fixed && deadline_expired(d.runtime, st.deadline) {
 			// Input before timers, as nginx orders them: a deadline that
 			// passed while the task was not running, when the client's
 			// credit or body may already have come, is checked once more
 			// 1 ms on, after this resume read that input and wrote what the
 			// credit let out (h2_driver_write), which restarts the timer.
 			// Once only: a stream that did not move by then is reset, so
-			// input of the connection's other frames does not keep it.
+			// input of the connection's other frames does not keep it. A
+			// deadline the handler fixed (h2_response_deadline) is not
+			// checked again: nothing the stream does moves it, and each
+			// frame queued sets it back from the 1 ms on, which would
+			// re-grant it on every pass that queues one.
 			st.deadline = deadline_after(d.runtime, time.Millisecond)
 			st.deadline_checked = st.deadline
 		}

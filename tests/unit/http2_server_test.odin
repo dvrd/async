@@ -1618,3 +1618,172 @@ h2_server_open_drops_the_length_of_an_oversized_head :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// A server over an engine with one request open on stream 1, fed through a
+// peer in memory (H2_Pool_Peer), for tests that drive h2_server_outputs pass
+// by pass. The peer's SETTINGS open every stream window wide and its
+// WINDOW_UPDATE the connection's. The runtime's clock moves only when the
+// test moves it (h2_one_advance), so a deadline expires on the pass the test
+// chooses, however loaded the host.
+H2_One :: struct {
+	r:      Runtime,
+	s:      ^H2_Server,
+	st:     ^H2_Server_Stream,
+	x:      ^Exchange_Body,
+	peer:   H2_Pool_Peer,
+	wire:   [dynamic]u8,
+	fields: []hpack.Field,
+	names:  []u8,
+}
+
+// block: the request's header block, sent with END_HEADERS, and END_STREAM
+// when ended.
+h2_one_init :: proc(o: ^H2_One, block: []u8, ended: bool) {
+	heap := runtime.heap_allocator()
+	assert(init(&o.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	s := new(H2_Server, heap)
+	o.s = s
+	s._self = s
+	s._driver.runtime = &o.r
+	s._driver.allocator = heap
+	s._driver.engine_ready = true
+	s._driver.role = .Server
+	limits := H2_SERVER_DEFAULT_LIMITS
+	limits.streams = 1
+	s._driver.limits = limits
+	s._config.allocator = heap
+	s._config.body_timeout = time.Hour
+	s._config.response_timeout, s._config.response_idle_timeout = time.Hour, time.Hour
+	s._config.body_min_rate = -1
+	options := http2.Engine_Options {
+		max_stream_capacity = 2,
+		control_frame_bytes = 256,
+		header_sections     = 4,
+		enable_push         = false,
+		promise_policy      = .Decline,
+	}
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = limits,
+		initial_stream_capacity = 2,
+	}
+	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	o.fields = make([]hpack.Field, 32, heap)
+	o.names = make([]u8, 4096, heap)
+	s._driver.fields, s._driver.names = o.fields, o.names
+
+	o.wire = make([dynamic]u8, heap)
+	o.peer.out.allocator, o.peer.inbox.allocator = heap, heap
+	append(&o.wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&o.wire, 4, 0, 0, []u8{0, 4, 0x7f, 0xff, 0xff, 0xff})
+	h2_pool_frame(&o.wire, 8, 0, 0, []u8{0x7f, 0xff, 0, 0})
+	h2_pool_frame(&o.wire, 1, 4 | (1 if ended else 0), 1, block)
+	handle: http2.Stream_Handle
+	opened := false
+	at := 0
+	for _ in 0 ..< 1000 {
+		fed := http2.connection_feed(&s._driver.engine, o.wire[at:], 1 << 20)
+		assert(fed.error == nil)
+		at += fed.consumed
+		for {
+			view, ok := http2.connection_poll(&s._driver.engine)
+			if !ok {
+				break
+			}
+			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
+				handle, opened = event.stream, true
+			}
+			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
+		}
+		h2_pool_drain(&s._driver.engine, &o.peer, 1 << 30)
+		if at == len(o.wire) && opened && fed.status != .Yield {
+			break
+		}
+	}
+	assert(opened)
+	clear(&o.peer.out)
+	o.peer.parsed = 0
+
+	o.x = new(Exchange_Body, heap)
+	assert(exchange_init(o.x, .GET, {max_retained_bytes = 1 << 20}, heap) == nil)
+	o.st = new(H2_Server_Stream, heap)
+	o.st.handle = handle
+	o.st.exchange = o.x
+	o.st.input.end = ended
+	o.st.request.method = "GET"
+	s._requests = make([]^H2_Server_Stream, 1, heap)
+	s._requests[0] = o.st
+}
+
+h2_one_destroy :: proc(o: ^H2_One) {
+	heap := runtime.heap_allocator()
+	exchange_destroy(o.x)
+	free(o.x, heap)
+	free(o.st, heap)
+	delete(o.s._requests, heap)
+	assert(http2.connection_destroy(&o.s._driver.engine) == nil)
+	free(o.s, heap)
+	delete(o.fields, heap)
+	delete(o.names, heap)
+	delete(o.wire)
+	delete(o.peer.out)
+	delete(o.peer.inbox)
+	assert(destroy(&o.r) == nil)
+}
+
+// Moves the runtime's clock d on.
+h2_one_advance :: proc(o: ^H2_One, d: time.Duration) {
+	o.r.reactor.started._nsec -= i64(d)
+}
+
+// The request line GET / of authority a: :method GET, :scheme https, :path /,
+// :authority a.
+H2_ONE_GET :: [6]u8{0x82, 0x87, 0x84, 0x41, 0x01, 'a'}
+
+// A deadline the handler fixed (h2_response_deadline) is not moved by
+// anything the stream does, so the check once more 1 ms on that an expired
+// deadline gets (input before timers) does not apply to it: the response
+// queuing a frame on every pass, which sets the stream's deadline back to the
+// fixed one, does not re-grant it pass after pass. The stream is reset on the
+// first pass past its deadline.
+@(test)
+h2_server_resets_a_fixed_deadline_while_frames_keep_leaving :: proc(t: ^testing.T) {
+	CHUNK :: 16384
+	PASSES :: 16
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], true)
+	defer h2_one_destroy(&o)
+	heap := runtime.heap_allocator()
+	assert(exchange_respond(o.x, {status = 200, content_length = -1}) == nil)
+	body := make([]u8, 2 * PASSES * CHUNK, heap)
+	defer delete(body, heap)
+	chunk, made := owned.copy_bounded(body, len(body), heap)
+	assert(made == nil)
+	assert(exchange_submit(o.x, &chunk) == .Accepted)
+	o.st.deadline_set, o.st.deadline_fixed = true, deadline_after(&o.r, time.Second)
+	o.st.deadline = h2_server_stream_deadline(o.s, o.st)
+
+	// The head and a first frame leave before the deadline.
+	for _ in 0 ..< 4 {
+		h2_server_outputs(o.s)
+		h2_pool_drain(&o.s._driver.engine, &o.peer, 1 << 30)
+	}
+	testing.expect(t, o.st.head_sent && o.st.sent > 0 && !o.st.request.closed, "the response began")
+	h2_one_advance(&o, 2 * time.Second)
+	passes := 0
+	for passes < PASSES && !o.st.request.closed {
+		sent := o.st.sent
+		h2_server_outputs(o.s)
+		h2_pool_drain(&o.s._driver.engine, &o.peer, 1 << 30)
+		h2_one_advance(&o, 10 * time.Millisecond)
+		passes += 1
+		if o.st.request.closed {
+			break
+		}
+		testing.expectf(t, o.st.sent > sent, "pass %d queued no frame", passes)
+	}
+	testing.expectf(t, o.st.request.closed && o.st.request.reset, "not reset after %d passes past its deadline (%d octets sent)", passes, o.st.sent)
+	testing.expect_value(t, passes, 1)
+	testing.expect_value(t, o.st.reason, Error(.Deadline_Exceeded))
+}
