@@ -1285,7 +1285,9 @@ client_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 // stalls a task for: under 8 parallel copies beside the e2e suite the HTTP/3
 // handshake alone took more than the half of 600 ms the attempt had, and the
 // request never reached the wire. UC_STALL_LIMIT, the bound on when a failure
-// came, is a hang guard.
+// came, is a hang guard. The site's HTTP/2 server waits UC_STALL_LIMIT for a
+// head: its default response_timeout (5 s) would otherwise reset the stream
+// at or before the client's deadline.
 UC_STALL_DEADLINE :: 10 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 5 * time.Second
 UC_STALL_LIMIT :: 60 * time.Second
 
@@ -1303,7 +1305,8 @@ client_deadline_fires_while_the_server_stalls_the_head :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	#assert(UC_STALL_DEADLINE < UC_STALL_LIMIT)
+	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}, http2 = {response_timeout = UC_STALL_LIMIT}) {
 		uc_site_stop(t, site)
 		return
 	}
