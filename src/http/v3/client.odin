@@ -228,6 +228,10 @@ Client :: struct {
 	// Datagrams taken from the peer, and the count when the request in
 	// flight began: a peer silent for a whole exchange is taken for gone.
 	datagrams_in, exchange_datagrams:                                             u64,
+	// Turns of a blocking lane whose receive waited out its timeout while its
+	// read source still had octets to give and its stream had taken all it
+	// was offered (client_upload_ready): a wait the lane must not make.
+	upload_ready_waits:                                                           u64,
 	// When this connection began to drain (client_begin_shutdown).
 	drain_started:                                                                time.Time,
 	handshake_probes:                                                             int,
@@ -1507,6 +1511,20 @@ client_pump :: proc(c: ^Client) -> bool {
 	defer if unblocked && c.have_socket && !c.closing_nonblocking {
 		_ = net.set_blocking(c.socket, true)
 	}
+	// A blocking lane whose read source has the next chunk to give and whose
+	// stream can send it does not wait out its receive timeout first: it
+	// takes what the socket holds without waiting and drives again. Waiting
+	// there cost a source of small chunks one receive timeout (40 ms) a
+	// chunk whenever the peer had nothing to send, which a loaded server's
+	// request budget then reset. It waits only when the source has nothing
+	// left to give or the stream is blocked (client_upload_ready).
+	if !c.nonblocking {
+		if c.adopted {
+			if client_upload_ready(c) {
+				unblocked = net.set_blocking(c.socket, false) == nil
+			}
+		}
+	}
 	for taken := 1; ; taken += 1 {
 		n, from, metadata, rerr := net.recv_udp_metadata(c.socket, buf[:])
 		// Linux reports a receive timeout as EAGAIN, which is Would_Block.
@@ -1525,6 +1543,13 @@ client_pump :: proc(c: ^Client) -> bool {
 			}
 
 			c.recv_idle = true
+			if !c.nonblocking && !unblocked && rerr != .Interrupted {
+				// A blocking receive waited out its timeout (Linux reports it
+				// as Would_Block).
+				if client_upload_ready(c) {
+					c.upload_ready_waits += 1
+				}
+			}
 
 			if c.early_started && !c.finished_sent {
 				if !client_early_drive(c) {
@@ -1583,6 +1608,37 @@ client_pump :: proc(c: ^Client) -> bool {
 			return true
 		}
 	}
+}
+
+// The lane's read source has octets left to give and its stream took every
+// octet it was offered: the next drive can send, so a turn has no reason to
+// wait in receive first. False for a pushed source (next), which says itself
+// when it has nothing, and for a body given whole.
+client_upload_ready :: proc(c: ^Client) -> bool {
+	assert(c != nil)
+	upload := c.request.upload
+	if upload == nil {
+		return false
+	}
+	if upload.next != nil {
+		return false
+	}
+	if upload.read == nil {
+		return false
+	}
+	if !c.request_queued {
+		return false
+	}
+	if c.request_fin {
+		return false
+	}
+	assert(c.upload_read <= upload.content_length)
+	if c.upload_read == upload.content_length {
+		return false
+	}
+	// A frame still partly unwritten: the stream is blocked on flow control
+	// or congestion, and the lane waits for the peer.
+	return c.request_at >= c.request_n
 }
 
 client_drive :: proc(c: ^Client) {

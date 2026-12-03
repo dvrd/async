@@ -595,3 +595,89 @@ e2e_early_response_to_an_upload_is_delivered :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.calls, 11)
 	testing.expect_value(t, f.listener.admitted, u64(1))
 }
+
+// A blocking lane whose read source has the next chunk at once, and the
+// stream credit to send it, goes on pulling instead of waiting out its 40 ms
+// receive timeout between chunks: a source of 7-octet chunks moved about
+// 7 KB in 30 s that way on a loaded host, and the server's request budget
+// reset it. The server is held still (no ACK comes) until the client read
+// the whole source, so every receive the lane makes meanwhile would time
+// out; counted (Client.upload_ready_waits), not timed.
+E2E_Pull_Pause :: struct {
+	source: ^E2E_Upload,
+	armed:  bool,
+	waited: bool,
+}
+
+e2e_pull_pause_hook :: proc(f: ^E2E) {
+	pause := cast(^E2E_Pull_Pause)f.hook_data
+	if !sync.atomic_load(&pause.armed) || pause.waited {
+		return
+	}
+	pause.waited = true
+	// A hang guard only: the client reads the whole source while the server
+	// says nothing.
+	for started := time.tick_now(); time.tick_since(started) < 30 * time.Second; {
+		if sync.atomic_load(&pause.source.at) >= pause.source.total {
+			break
+		}
+		time.sleep(time.Millisecond)
+	}
+}
+
+@(test)
+e2e_blocking_lane_pulls_a_ready_source_without_waiting_in_receive :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	CHUNKS :: 100
+	CHUNK :: 7
+	f := new(E2E)
+	defer free(f)
+	source := E2E_Upload {
+		total    = CHUNKS * CHUNK,
+		chunk    = CHUNK,
+		fail_at  = -1,
+		short_at = -1,
+	}
+	pause := E2E_Pull_Pause {
+		source = &source,
+	}
+	f.hook, f.hook_data = e2e_pull_pause_hook, &pause
+
+	if !e2e_start(t, f) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	result := new(Client_Result)
+	defer free(result)
+	// The handshake first, on a server that is not held.
+	e2e_exchange(f, pool, {method = "GET", target = "/fix/10"}, result = result)
+	testing.expectf(t, result.error == .None && result.status == 200, "warm-up: %v %d", result.error, result.status)
+	lane: ^Client
+	for &slot in pool.slots {
+		if slot.client != nil {
+			lane = slot.client
+		}
+	}
+	if !testing.expect(t, lane != nil, "the warm-up left a lane") {
+		return
+	}
+
+	upload := Upload_Source {
+		data           = &source,
+		read           = e2e_upload_read,
+		content_length = CHUNKS * CHUNK,
+	}
+	data := make([]u8, CHUNKS * CHUNK)
+	defer delete(data)
+	e2e_fill(data, 0, 9)
+	sync.atomic_store(&pause.armed, true)
+	e2e_exchange(f, pool, {method = "POST", target = "/sum", upload = &upload}, budget = 60 * time.Second, result = result)
+	e2e_upload_check(t, result, "chunked source", CHUNKS * CHUNK, e2e_sum(data))
+	testing.expect(t, pause.waited, "the server was held while the client read")
+	testing.expect_value(t, source.reads, CHUNKS)
+	testing.expectf(t, lane.upload_ready_waits == 0, "the lane waited out its receive timeout %d times with a chunk ready to read", lane.upload_ready_waits)
+}
