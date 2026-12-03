@@ -23,6 +23,7 @@ tasks:
     desc: Run every library test suite; arguments after -- are Odin flags
     aliases: [default, test]
     cmds:
+      - task: style:check
       - task: test:odin
         vars:
           ARGS: '-- {{.CLI_ARGS}}'
@@ -51,6 +52,18 @@ tasks:
       - mkdir -p {{.BUILD}}/api {{.BUILD}}/collection
       - ln -sfn "$PWD/src" {{.BUILD}}/collection/async
       - '{{.COMPILER}} doc src -collection:shared={{.BUILD}}/collection > {{.BUILD}}/api/async.txt'
+
+  style:
+    desc: Rewrite src/ into the style of TIGER_STYLE.md (what style:check enforces)
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} style'
+
+  style:check:
+    desc: Check that src/ follows the style; task style fixes what it reports
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} style-check'
 
   api:update:
     desc: Rewrite api/async.txt, the public root API snapshot that task test compares
