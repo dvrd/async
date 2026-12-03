@@ -1556,23 +1556,26 @@ ws_write_pump :: proc(s: ^WS_Session) -> bool {
 	return progress
 }
 
-// Frames the next thing to send into _wire: the Close once the queue drained
-// (or at once when it is dropped), a Pong, a Ping, then the next frame of the
-// first queued message. False when nothing is due.
+// Frames the next thing to send into _wire: a Pong, the Close once the queue
+// drained (or at once when it is dropped), a Ping, then the next frame of the
+// first queued message. False when nothing is due. The Pong goes before the
+// Close: its Ping arrived before the peer's Close (RFC 6455 section 5.5.2),
+// though both may be read in one pass. A violation fails the connection, and
+// its Close goes alone.
 ws_next_frame :: proc(s: ^WS_Session) -> bool {
 	if s._close_sent {
 		return false
 	}
 
-	if s._close_queued && (s._drop_outputs || len(s._outputs) == 0) {
-		ws_outputs_clear(s)
-		ws_encode(s, true, .Close, s._close_payload[:s._close_n], .Close)
+	if s._pong_pending && !s._read_stop {
+		s._pong_pending = false
+		ws_encode(s, true, .Pong, s._pong[:s._pong_n], .Control)
 		return true
 	}
 
-	if s._pong_pending {
-		s._pong_pending = false
-		ws_encode(s, true, .Pong, s._pong[:s._pong_n], .Control)
+	if s._close_queued && (s._drop_outputs || len(s._outputs) == 0) {
+		ws_outputs_clear(s)
+		ws_encode(s, true, .Close, s._close_payload[:s._close_n], .Close)
 		return true
 	}
 
