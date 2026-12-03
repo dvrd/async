@@ -1,5 +1,6 @@
 package async
 
+import "base:runtime"
 import "core:mem"
 import "core:testing"
 import "core:time"
@@ -114,6 +115,17 @@ h2_client_fields_never_index_credentials :: proc(t: ^testing.T) {
 		sensitive := field.name == "authorization" || field.name == "cookie" || field.name == "proxy-authorization"
 		testing.expectf(t, field.never_indexed == sensitive, "%s never_indexed=%v", field.name, field.never_indexed)
 	}
+}
+
+// A Range request offers identity alone, as the HTTP/1.1 encoder writes it
+// (request_accept_encoding_value of an empty set); any other request offers
+// the client's codings, or nothing when it decodes none.
+@(test)
+h2_request_accept_offers_identity_for_a_range :: proc(t: ^testing.T) {
+	testing.expect_value(t, h2_request_accept(true, "br, gzip"), "identity")
+	testing.expect_value(t, h2_request_accept(true, ""), "identity")
+	testing.expect_value(t, h2_request_accept(false, "br, gzip"), "br, gzip")
+	testing.expect_value(t, h2_request_accept(false, ""), "")
 }
 
 // With codings to decode, accept-encoding is added when the request has none,
@@ -263,4 +275,204 @@ h2_client_close_all_marks_streams_past_the_goaway_not_processed :: proc(t: ^test
 	testing.expect(t, !below._failure.not_processed, "the processed stream was marked not processed")
 	testing.expect_value(t, above._error, General_Error.EOF)
 	testing.expect(t, above._failure.not_processed, "the stream past the GOAWAY was not marked not processed")
+}
+
+// RFC 9110 sections 8.6 and 9.3.2: a HEAD response (and a 304) may carry the
+// Content-Length of the selected representation without any content, so a
+// length past max_response_body_bytes is not a body over the limit: the head
+// is taken and the length recorded, as the HTTP/1.1 and HTTP/3 clients do.
+// The same length on a GET's 200 still fails the exchange (Body_Oversized).
+@(test)
+h2_client_head_takes_a_head_response_past_the_body_limit :: proc(t: ^testing.T) {
+	Case :: struct {
+		method: string,
+		status: u16,
+		taken:  bool,
+	}
+	cases := []Case{{"HEAD", 200, true}, {"GET", 304, true}, {"GET", 200, false}}
+	for row in cases {
+		c: H2_Client
+		c._self = &c
+		c._config.max_response_body_bytes = 8 << 20
+		reap: [2]http2.Stream_Handle
+		c._driver.reap = reap[:]
+		x: H2_Exchange
+		x._self, x._client, x._handle = &x, &c, {stream_id = 1}
+		x._method = row.method
+		x._allocator = context.allocator
+		event := http2.Headers_Event {
+			stream     = x._handle,
+			kind       = .Response,
+			summary    = {status = row.status, content_length = u64(4) << 30},
+			end_stream = true,
+		}
+		h2_client_head(&c, &x, event)
+		if row.taken {
+			testing.expectf(t, x._error == nil, "%s %d: %v", row.method, row.status, x._error)
+			testing.expectf(t, x._head && x._input.end, "%s %d: the head was not taken", row.method, row.status)
+			testing.expect_value(t, x._response.status, int(row.status))
+			testing.expect_value(t, x._response.content_length, i64(4) << 30)
+		} else {
+			testing.expect_value(t, x._error, .Capacity)
+			testing.expect_value(t, x._failure.http, http.HTTP_Error.Body_Oversized)
+		}
+	}
+}
+
+// h2_driver_shutdown leaves d.shutdown false when the engine refuses the
+// GOAWAY (Limit_Exceeded while the server's SETTINGS are still being applied
+// or the control pool is full, or an engine not ready yet), and
+// h2_driver_finished waits for d.shutdown. The client asked once: a refused
+// shutdown left the connection open with no deadline until the server closed
+// it. The pass after a refusal asks again, for h2_client_shutdown and for the
+// server's GOAWAY alike; only the first ask and the one that took are
+// progress.
+@(test)
+h2_client_asks_for_a_refused_shutdown_again :: proc(t: ^testing.T) {
+	for by_goaway in ([]bool{false, true}) {
+		heap := runtime.heap_allocator()
+		options := http2.Engine_Options {
+			max_stream_capacity = 2,
+			control_frame_bytes = 256,
+			header_sections     = 4,
+			enable_push         = false,
+			promise_policy      = .Decline,
+		}
+		config := http2.Config {
+			role                    = .Client,
+			limits                  = H2_CLIENT_DEFAULT_LIMITS,
+			initial_stream_capacity = 2,
+		}
+		c := new(H2_Client)
+		defer free(c)
+		c._self = c
+		d := &c._driver
+		assert(http2.connection_init(&d.engine, config, options, heap) == nil)
+		defer assert(http2.connection_destroy(&d.engine) == nil)
+		if by_goaway {
+			c._goaway = true
+		} else {
+			c._closing = true
+		}
+		// The engine refuses: the first ask is progress, the next is not.
+		testing.expect(t, h2_client_exchanges(c), "the first ask is progress")
+		testing.expect(t, !d.shutdown, "refused")
+		testing.expect(t, !h2_client_exchanges(c), "a refused ask again is no progress")
+		testing.expect(t, !d.shutdown, "still refused")
+		// The engine takes it: the pass asks again and the shutdown begins.
+		d.engine_ready = true
+		testing.expectf(t, h2_client_exchanges(c), "goaway %v: the ask that took is progress", by_goaway)
+		testing.expectf(t, d.shutdown, "goaway %v: the shutdown was not asked for again", by_goaway)
+		testing.expect(t, !h2_client_exchanges(c), "nothing more to do")
+	}
+}
+
+// RFC 9113 section 8.1 names NO_ERROR for a server that stops the request
+// body once its response is complete, but a server (or proxy) that cancels
+// the upload sends CANCEL after END_STREAM too. Such a reset cannot take
+// back a response that arrived whole: the exchange ends as complete with
+// its buffered octets still readable (Go's transport keeps them), and the
+// code stays in the failure for h2_exchange_peer_code. The same code before
+// END_STREAM is a reset like any other (.Peer_Reset, the input dropped).
+@(test)
+h2_client_keeps_a_complete_response_reset_with_a_code :: proc(t: ^testing.T) {
+	for ended in ([]bool{true, false}) {
+		c := new(H2_Client)
+		defer free(c)
+		c._self = c
+		reap: [2]http2.Stream_Handle
+		c._driver.reap = reap[:]
+		x := new(H2_Exchange)
+		defer free(x)
+		x._self, x._client, x._handle = x, c, {stream_id = 1}
+		x._method = "POST"
+		x._head, x._input.end = true, ended
+		x._response.status = 413
+		exchanges := []^H2_Exchange{x}
+		c._exchanges = exchanges
+		view := http2.Event_View {
+			payload = http2.Reset_Event{stream = x._handle, wire_stream_id = 1, code = .Cancel, remote = true},
+		}
+		_ = h2_client_event(c, view)
+		if ended {
+			testing.expectf(t, x._error == nil, "a complete response was failed: %v", x._error)
+			testing.expect(t, x._finished && x._closed, "the exchange did not end as complete")
+			testing.expect_value(t, x._failure.peer_code, u32(http2.Error_Code.Cancel))
+		} else {
+			testing.expect_value(t, x._error, .Peer_Reset)
+			testing.expect_value(t, x._failure.peer_code, u32(http2.Error_Code.Cancel))
+		}
+	}
+}
+
+// A Reset_Event the engine raised itself (remote false) is this side's
+// refusal of the response, not the server's reset: a head over
+// header_list_bytes or header_fields that the decoder dropped
+// (ENHANCE_YOUR_CALM) fails .Capacity with Header_Oversized, as the HTTP/1.1
+// client reports the same bound; a malformed head (PROTOCOL_ERROR) fails
+// Protocol_Failed with the code as the engine's cause, as invalid peer data
+// (docs/errors.md rows 7 and 19). Neither records a peer_code. The same codes
+// from the server's RST_STREAM are .Peer_Reset with the code (row 11).
+@(test)
+h2_client_reports_its_own_reset_as_a_bound_or_invalid_data :: proc(t: ^testing.T) {
+	for remote in ([]bool{false, true}) {
+		for code in ([]http2.Error_Code{.Enhance_Your_Calm, .Protocol_Error}) {
+			c := new(H2_Client)
+			defer free(c)
+			c._self = c
+			reap: [2]http2.Stream_Handle
+			c._driver.reap = reap[:]
+			x := new(H2_Exchange)
+			defer free(x)
+			x._self, x._client, x._handle = x, c, {stream_id = 1}
+			x._method = "GET"
+			exchanges := []^H2_Exchange{x}
+			c._exchanges = exchanges
+			view := http2.Event_View {
+				payload = http2.Reset_Event{stream = x._handle, wire_stream_id = 1, code = code, remote = remote},
+			}
+			_ = h2_client_event(c, view)
+			switch {
+			case remote:
+				testing.expectf(t, x._error == .Peer_Reset, "%v from the peer: %v", code, x._error)
+				testing.expect_value(t, x._failure.peer_code, u32(code))
+			case code == .Enhance_Your_Calm:
+				testing.expectf(t, x._error == .Capacity, "a local %v: %v", code, x._error)
+				testing.expect_value(t, h2_exchange_failure(x), Error(HTTP_Error.Header_Oversized))
+				testing.expect_value(t, x._failure.peer_code, u32(0))
+			case:
+				testing.expectf(t, x._error == protocol_failed(), "a local %v: %v", code, x._error)
+				testing.expect_value(t, h2_exchange_failure(x), Error(H2_Error_Code.Protocol_Error))
+				testing.expect_value(t, x._failure.peer_code, u32(0))
+			}
+		}
+	}
+}
+
+// h2_client_sent_code is the code of the client's own GOAWAY: zero before
+// the engine ended the connection, then the code of the GOAWAY it queued for
+// the server's violation (a flood: ENHANCE_YOUR_CALM), while
+// h2_client_failure says why as before and h2_client_peer_code stays the
+// server's (zero: it sent none). A connection the engine ended on a local
+// cause sent NO_ERROR: zero.
+@(test)
+h2_client_sent_code_is_the_code_of_its_own_goaway :: proc(t: ^testing.T) {
+	for code in ([]http2.Error_Code{.Enhance_Your_Calm, .Protocol_Error, .No_Error}) {
+		c := new(H2_Client)
+		defer free(c)
+		c._self = c
+		testing.expect_value(t, h2_client_sent_code(c), u32(0))
+		failure_before := h2_client_failure(c)
+		testing.expect_value(t, failure_before, nil)
+		view := http2.Event_View {
+			payload = http2.Terminal_Event{error = code, code = code},
+		}
+		_ = h2_client_event(c, view)
+		testing.expect_value(t, h2_client_sent_code(c), u32(code))
+		testing.expect_value(t, h2_client_peer_code(c), u32(0))
+		testing.expect(t, c._driver.failed, "the engine's end failed the connection")
+		testing.expect_value(t, c._failure.engine, http2.Error(code))
+	}
+	invalid: H2_Client
+	testing.expect_value(t, h2_client_sent_code(&invalid), u32(0))
 }

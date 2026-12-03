@@ -12,6 +12,7 @@ Lifecycle_Result :: struct {
 	reason:    Backpressure_Reason,
 	error:     Error,
 }
+
 Shutdown_Phase :: enum {
 	None,
 	Initial,
@@ -21,6 +22,7 @@ Shutdown_Phase :: enum {
 	Complete,
 	Aborted,
 }
+
 Shutdown_Stats :: struct {
 	phase:                                        Shutdown_Phase,
 	last_stream_id:                               u32,
@@ -29,19 +31,23 @@ Shutdown_Stats :: struct {
 
 Lifecycle_Reset :: struct {
 	accepted, remote, wire_queued, event_queued, barrier_queued: bool,
-	// after_end: the peer reset with NO_ERROR after its END_STREAM, so what
-	// it sent is a complete message the stream keeps until read (RFC 9113
-	// section 8.1).
+	// after_end: the peer reset after its END_STREAM, so what it sent is a
+	// complete message the stream keeps until read. RFC 9113 section 8.1
+	// names NO_ERROR for that reset, but a CANCEL after END_STREAM cannot
+	// take back a message that arrived whole either, so the code does not
+	// matter (Go's transport keeps the body for any code).
 	after_end:                                                   bool,
 	code:                                                        Error_Code,
 	wire_watermark:                                              u64,
 }
+
 Lifecycle_Outcome :: struct {
 	pending, emitted: bool,
 	reason:           Not_Processed_Reason,
 	code:             Error_Code,
 	cutoff:           u32,
 }
+
 Stream_Lifecycle :: struct {
 	retirement:                                                   ^Stream_Retirement,
 	command_lifetime:                                             ^Stream_Lifetime,
@@ -52,6 +58,7 @@ Stream_Lifecycle :: struct {
 	close_pending, mandatory_hold, receipts_done, active_command: bool,
 	close_wire_watermark:                                         u64,
 }
+
 Lifecycle_Disposal :: struct {
 	headers:        Headers_Owner,
 	body:           owned.Chunk,
@@ -60,6 +67,7 @@ Lifecycle_Disposal :: struct {
 	lifetime_count: int,
 	retirement:     ^Stream_Retirement,
 }
+
 Lifecycle_State :: struct {
 	disposal:                                            Lifecycle_Disposal,
 	cursor_id, goaway_cursor:                            u32,
@@ -93,12 +101,14 @@ lifecycle_disposal_pending :: proc(s: ^Connection_State) -> bool {
 		d.retirement != nil \
 	)
 }
+
 lifecycle_disposal_take :: proc(s: ^Connection_State) -> Lifecycle_Disposal {
 	d := s._lifecycle.disposal
 	s._lifecycle.disposal = {}
 
 	return d
 }
+
 lifecycle_disposal_destroy :: proc(owner: ^Lifecycle_Disposal) {
 	d := owner^
 	owner^ = {}
@@ -112,6 +122,7 @@ lifecycle_disposal_destroy :: proc(owner: ^Lifecycle_Disposal) {
 
 	stream_retirement_release(&d.retirement)
 }
+
 lifecycle_defer_lifetime :: proc(s: ^Connection_State, owner: ^^Stream_Lifetime) {
 	if owner == nil || owner^ == nil {
 		return
@@ -123,6 +134,7 @@ lifecycle_defer_lifetime :: proc(s: ^Connection_State, owner: ^^Stream_Lifetime)
 	d.lifetime_count += 1
 	owner^ = nil
 }
+
 lifecycle_defer_headers :: proc(s: ^Connection_State, owner: ^Headers_Owner) {
 	if owner == nil || owner._pool == nil {
 		return
@@ -132,15 +144,7 @@ lifecycle_defer_headers :: proc(s: ^Connection_State, owner: ^Headers_Owner) {
 	s._lifecycle.disposal.headers = owner^
 	owner^ = {}
 }
-lifecycle_defer_chunk :: proc(s: ^Connection_State, owner: ^owned.Chunk) {
-	if owner == nil || !owned.valid(owner) {
-		return
-	}
 
-	assert(!owned.valid(&s._lifecycle.disposal.body))
-	s._lifecycle.disposal.body = owner^
-	owner^ = {}
-}
 lifecycle_defer_body :: proc(s: ^Connection_State, owner: ^Owned_Buffer) {
 	if owner == nil || !owned.valid(&owner.chunk) {
 		return
@@ -150,6 +154,7 @@ lifecycle_defer_body :: proc(s: ^Connection_State, owner: ^Owned_Buffer) {
 	s._lifecycle.disposal.buffer = owner^
 	owner^ = {}
 }
+
 lifecycle_runtime_destroy :: proc(runtime: ^Stream_Runtime) {
 	command, witness := runtime._lifecycle.command_lifetime, runtime._lifecycle.retirement
 	runtime._lifecycle = {}
@@ -157,6 +162,7 @@ lifecycle_runtime_destroy :: proc(runtime: ^Stream_Runtime) {
 	stream_lifetime_release(&command)
 	stream_retirement_release(&witness)
 }
+
 lifecycle_state_destroy :: proc(s: ^Connection_State) {
 	d := lifecycle_disposal_take(s)
 	lifecycle_disposal_destroy(&d)
@@ -169,6 +175,7 @@ lifecycle_local_open_allowed :: proc(s: ^Connection_State) -> Error {
 
 	return {}
 }
+
 lifecycle_remote_open_allowed :: proc(s: ^Connection_State, wire_id: u32) -> bool {
 	if s._lifecycle.aborted {
 		return false
@@ -200,6 +207,7 @@ lifecycle_command_retain :: proc(runtime: ^Stream_Runtime) -> Error {
 
 	return {}
 }
+
 lifecycle_command_lifetime :: proc(runtime: ^Stream_Runtime) -> ^Stream_Lifetime {
 	if runtime._lifecycle.command_lifetime != nil {
 		return runtime._lifecycle.command_lifetime
@@ -207,6 +215,7 @@ lifecycle_command_lifetime :: proc(runtime: ^Stream_Runtime) -> ^Stream_Lifetime
 
 	return runtime._lifetime
 }
+
 lifecycle_hold :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> Error {
 	if runtime._lifecycle.mandatory_hold {
 		return {}
@@ -220,6 +229,7 @@ lifecycle_hold :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> Error 
 
 	return {}
 }
+
 lifecycle_unhold :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) {
 	if runtime._lifecycle.mandatory_hold {
 		runtime._lifecycle.mandatory_hold = false
@@ -236,11 +246,15 @@ lifecycle_reset_accept :: proc(
 	if control_settings_active(s) {
 		return HTTP2_Error.Limit_Exceeded, .Local
 	}
+
 	runtime := receive_runtime(s, handle)
+
 	if runtime == nil {
 		return .Invalid_Input, .Local
 	}
+
 	life := &runtime._lifecycle
+
 	if life.reset.accepted {
 		if life.reset.code == code && life.reset.remote == remote {
 			return {}, .Local
@@ -248,51 +262,62 @@ lifecycle_reset_accept :: proc(
 
 		return .Invalid_State, .Local
 	}
+
 	info, _ := stream_map_get(&s._streams, handle)
 	action := Stream_Action.Receive_Reset if remote else .Send_Reset
 	transition, error, scope := stream_transition(info.state, action, false, info.close_reason, info.grace)
+
 	if error != nil {
 		return error, scope
 	}
+
 	if transition.disposition == .Ignore {
 		return {}, .Local
 	}
+
 	// Counter capacity is checked before retaining or changing protocol state.
 	if !remote &&
 	   !life.mandatory_hold &&
 	   s._output._submission._mandatory_holds >= s._options.max_stream_capacity + 1 {
 		return HTTP2_Error.Limit_Exceeded, .Local
 	}
+
 	if error = lifecycle_command_retain(runtime); error != nil {
 		// A failed initial admission has metadata but deliberately has no lease.
 		if runtime._lifetime != nil {
 			return error, .Local
 		}
 	}
+
 	if !remote {
 		hold_error := lifecycle_hold(s, runtime)
 		assert(hold_error == nil)
 	}
+
 	_, stepped, _ := stream_map_step(&s._streams, handle, action)
 	assert(stepped == nil)
 	if runtime._promise.decision == .Pending {
 		runtime._promise.decision = .Declined
 	}
+
 	life.reset = {
 		accepted       = true,
 		remote         = remote,
 		wire_queued    = remote,
 		barrier_queued = remote,
 		code           = code,
-		after_end      = remote && code == .No_Error && info.state == .Half_Closed_Remote,
+		after_end      = remote && info.state == .Half_Closed_Remote,
 	}
+
 	if !remote {
 		s._lifecycle.reset_wire_pending = true
 	}
+
 	if !life.active_command {
 		life.active_command = true
 		s._lifecycle.pending_commands += 1
 	}
+
 	life.close_pending = true
 	life.receipts_done = false
 	s._send.wake = true
@@ -306,6 +331,7 @@ lifecycle_reset_accept :: proc(
 			code    = code,
 		}
 	}
+
 	return {}, .Local
 }
 
@@ -339,17 +365,21 @@ lifecycle_rst_enqueue :: proc(
 	if !ahead && output_control_pending(s, false) {
 		return HTTP2_Error.Limit_Exceeded
 	}
+
 	reference, error := stream_lifetime_retain(lifecycle_command_lifetime(runtime))
+
 	if error != nil {
 		return error
 	}
+
 	payload: [4]u8
 	frame_put_u32(payload[:], 0, u32(code))
-	error = control_enqueue_state(s, {length = 4, kind = .Rst_Stream, stream_id = handle.stream_id}, payload[:])
+	error = control_enqueue_state(s, { length = 4, kind = .Rst_Stream, stream_id = handle.stream_id }, payload[:])
 	if error != nil {
 		stream_lifetime_release(&reference)
 		return error
 	}
+
 	at := (s._output._head + s._output._count - 1) % len(s._output._entries)
 	s._output._entries[at].stream = handle
 	s._output._entries[at]._lifetime = reference
@@ -386,23 +416,23 @@ lifecycle_receipt_step :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -
 
 	if buffer._bytes > 0 || buffer._allocated > 0 {
 		if buffer._bytes > 0 && (!life.reset.accepted || life.reset.after_end) && !life.outcome.pending && !life.outcome.emitted && !s._lifecycle.aborted {
-			return {status = .Backpressure, reason = .Events}
+			return { status = .Backpressure, reason = .Events }
 		}
 
 		if error, scope := receive_buffer_drop(s, runtime); error != nil {
-			return {work_used = 1, error = error, scope = scope}
+			return { work_used = 1, error = error, scope = scope }
 		}
 
-		return {work_used = 1, status = .Yield}
+		return { work_used = 1, status = .Yield }
 	}
 
 	if s._inbound._credit.phase != .Idle && s._inbound._credit.stream == runtime._handle {
-		return {status = .Backpressure, reason = .Control}
+		return { status = .Backpressure, reason = .Control }
 	}
 
 	life.receipts_done = true
 
-	return {work_used = 1}
+	return { work_used = 1 }
 }
 
 // Whether any stream holds received DATA the application has not read.
@@ -513,6 +543,7 @@ lifecycle_resets_before_ack :: proc(s: ^Connection_State) -> bool {
 			if s._output._count == len(s._output._entries) || s._output._reserved != 0 {
 				return false
 			}
+
 			// Not a matter of queue space: the lifecycle step owns this reset.
 		}
 	}
@@ -577,6 +608,7 @@ lifecycle_command_turn :: proc(s: ^Connection_State) -> bool {
 				lifecycle_unhold(s, runtime)
 				return true
 			}
+
 			// The RST_STREAM is queued, so live output can no longer overtake
 			// it; only its checkpoint waits, for a barrier slot that an
 			// acknowledgement frees. A hold kept until then would hold every
@@ -594,7 +626,7 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 	runtime := receive_runtime(s, handle)
 
 	if runtime == nil {
-		return {work_used = 1, error = .Invalid_State}
+		return { work_used = 1, error = .Invalid_State }
 	}
 
 	life := &runtime._lifecycle
@@ -602,10 +634,10 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 
 	if reset.accepted && !reset.wire_queued {
 		if error := lifecycle_reset_wire(s, handle, runtime); error != nil {
-			return {status = .Backpressure, reason = .Control}
+			return { status = .Backpressure, reason = .Control }
 		}
 
-		return {work_used = 1, status = .Yield}
+		return { work_used = 1, status = .Yield }
 	}
 
 	// Event pressure cannot hold live DATA behind a command whose wire and later
@@ -618,7 +650,7 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 		if s._inbound._terminal != nil {
 			reset.barrier_queued = true
 			lifecycle_unhold(s, runtime)
-			return {work_used = 1, status = .Yield}
+			return { work_used = 1, status = .Yield }
 		}
 
 		error := lifecycle_barrier_after(s, life.close_wire_watermark)
@@ -626,44 +658,44 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 		if error == nil {
 			reset.barrier_queued = true
 			lifecycle_unhold(s, runtime)
-			return {work_used = 1, status = .Yield}
+			return { work_used = 1, status = .Yield }
 		}
 
 		if error != HTTP2_Error.Limit_Exceeded {
-			return {work_used = 1, error = error}
+			return { work_used = 1, error = error }
 		}
 	}
 
 	if reset.accepted && !reset.event_queued {
 		error := events_enqueue(
 			&s._events,
-			Reset_Event{handle, handle.stream_id, reset.code},
+			Reset_Event{ handle, handle.stream_id, reset.code, reset.remote },
 			lifecycle_command_lifetime(runtime),
 		)
 
 		if error != nil {
-			return {status = .Backpressure, reason = .Events}
+			return { status = .Backpressure, reason = .Events }
 		}
 
 		reset.event_queued = true
-		return {work_used = 1, status = .Yield}
+		return { work_used = 1, status = .Yield }
 	}
 
 	if life.outcome.pending && !life.outcome.emitted {
 		outcome := life.outcome
 		error := events_enqueue(
 			&s._events,
-			Not_Processed_Event{handle, handle.stream_id, outcome.reason, outcome.code, outcome.cutoff},
+			Not_Processed_Event{ handle, handle.stream_id, outcome.reason, outcome.code, outcome.cutoff },
 			lifecycle_command_lifetime(runtime),
 		)
 
 		if error != nil {
-			return {status = .Backpressure, reason = .Events}
+			return { status = .Backpressure, reason = .Events }
 		}
 
 		life.outcome.emitted = true
 		life.outcome.pending = false
-		return {work_used = 1, status = .Yield}
+		return { work_used = 1, status = .Yield }
 	}
 
 	if !life.receipts_done {
@@ -679,7 +711,7 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 	}
 
 	if lifecycle_parser_uses(s, handle) {
-		return {status = .Ready}
+		return { status = .Ready }
 	}
 
 	info, _ := stream_map_get(&s._streams, handle)
@@ -692,7 +724,7 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 			lifecycle_command_settle(s, runtime)
 		}
 
-		return {work_used = 1, status = .Ready}
+		return { work_used = 1, status = .Ready }
 	}
 
 	// A local reset whose checkpoint could not be queued yet. Its RST_STREAM
@@ -702,18 +734,18 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 	// send.
 	if info.grace && !reset.barrier_queued {
 		if error := lifecycle_hold(s, runtime); error != nil {
-			return {status = .Backpressure, reason = .Control}
+			return { status = .Backpressure, reason = .Control }
 		}
 
 		if error := lifecycle_barrier_after(s, life.close_wire_watermark); error != nil {
 			lifecycle_unhold(s, runtime)
 
-			return {status = .Backpressure, reason = .Control}
+			return { status = .Backpressure, reason = .Control }
 		}
 
 		reset.barrier_queued = true
 		lifecycle_unhold(s, runtime)
-		return {work_used = 1, status = .Yield}
+		return { work_used = 1, status = .Yield }
 	}
 
 	lifecycle_command_settle(s, runtime)
@@ -722,17 +754,18 @@ lifecycle_reset_progress :: proc(s: ^Connection_State, handle: Stream_Handle) ->
 		if info.grace {
 			grace_error := stream_map_end_grace(&s._streams, handle)
 			assert(grace_error == nil)
-			return {work_used = 1}
+			return { work_used = 1 }
 		}
 	}
 
-	return {status = .Ready}
+	return { status = .Ready }
 }
+
 lifecycle_receive_reset :: proc(s: ^Connection_State, handle: Stream_Handle, code: Error_Code) -> Receive_Step {
 	runtime := receive_runtime(s, handle)
 
 	if runtime == nil {
-		return {work_used = 1, error = .Invalid_State}
+		return { work_used = 1, error = .Invalid_State }
 	}
 
 	if !runtime._lifecycle.reset.accepted {
@@ -740,19 +773,19 @@ lifecycle_receive_reset :: proc(s: ^Connection_State, handle: Stream_Handle, cod
 		disposition, error, scope := stream_transition(info.state, .Receive_Reset, false, info.close_reason, info.grace)
 
 		if error != nil {
-			return {work_used = 1, error = error, scope = scope}
+			return { work_used = 1, error = error, scope = scope }
 		}
 
 		if disposition.disposition == .Ignore {
-			return {work_used = 1}
+			return { work_used = 1 }
 		}
 
 		if error, scope = lifecycle_reset_accept(s, handle, code, true); error != nil {
-			return {work_used = 1, error = error, scope = scope}
+			return { work_used = 1, error = error, scope = scope }
 		}
 
 		s._inbound._frame_reset_accepted = true
-		return {work_used = 1, status = .Yield}
+		return { work_used = 1, status = .Yield }
 	}
 
 	// The stream was reset before this frame arrived: an RST_STREAM that
@@ -760,11 +793,12 @@ lifecycle_receive_reset :: proc(s: ^Connection_State, handle: Stream_Handle, cod
 	// completed by the lifecycle, never by this frame. Its completion may wait
 	// for acknowledgements that are behind this very frame in the input.
 	if !s._inbound._frame_reset_accepted {
-		return {work_used = 1}
+		return { work_used = 1 }
 	}
 
 	return lifecycle_reset_progress(s, handle)
 }
+
 lifecycle_stream_failure :: proc(
 	s: ^Connection_State,
 	handle: Stream_Handle,
@@ -773,33 +807,36 @@ lifecycle_stream_failure :: proc(
 ) -> Receive_Step {
 	assert(handle != (Stream_Handle{}) && handle.stream_id == wire_id)
 	runtime := receive_runtime(s, handle)
+
 	if runtime == nil {
-		return {work_used = 1, error = .Invalid_State}
+		return { work_used = 1, error = .Invalid_State }
 	}
+
 	if !runtime._lifecycle.reset.accepted {
 		// A stream that finished and waits to be reaped has nothing left to
 		// reset: the peer's faulty frame is dropped, not turned into a
 		// connection failure.
 		if info, found := stream_map_get(&s._streams, handle); found && info.state == .Closed {
-			return {work_used = 1, status = .Ready}
+			return { work_used = 1, status = .Ready }
 		}
 
 		if error, scope := lifecycle_reset_accept(s, handle, code, false); error != nil {
-			return {work_used = 1, error = error, scope = scope}
+			return { work_used = 1, error = error, scope = scope }
 		}
 
 		s._inbound._frame_reset_accepted = true
-		return {work_used = 1, status = .Yield}
+		return { work_used = 1, status = .Yield }
 	}
 
 	// Already reset before this frame: its fault changes nothing, and the
 	// earlier reset is the lifecycle's to complete.
 	if !s._inbound._frame_reset_accepted {
-		return {work_used = 1, status = .Ready}
+		return { work_used = 1, status = .Ready }
 	}
 
 	return lifecycle_reset_progress(s, handle)
 }
+
 lifecycle_stream_close_pending :: proc(s: ^Connection_State, handle: Stream_Handle) {
 	runtime := receive_runtime(s, handle)
 
@@ -820,21 +857,26 @@ lifecycle_stream_close_pending :: proc(s: ^Connection_State, handle: Stream_Hand
 	}
 
 	life := &runtime._lifecycle
+
 	if life.reset.accepted &&
 	   life.reset.event_queued &&
 	   !life.outcome.pending &&
 	   life.receipts_done &&
 	   !lifecycle_parser_uses(s, handle) {
 		needed := 0
+
 		if runtime._lifetime != nil {
 			needed += 1
 		}
+
 		if life.command_lifetime != nil {
 			needed += 1
 		}
+
 		if needed > len(s._lifecycle.disposal.lifetimes) - s._lifecycle.disposal.lifetime_count {
 			return
 		}
+
 		lifecycle_defer_lifetime(s, &runtime._lifetime)
 		lifecycle_defer_lifetime(s, &life.command_lifetime)
 		if life.reset.barrier_queued {
@@ -850,6 +892,7 @@ lifecycle_command_settle :: proc(s: ^Connection_State, runtime: ^Stream_Runtime)
 		s._lifecycle.pending_commands -= 1
 	}
 }
+
 lifecycle_pending :: proc(s: ^Connection_State) -> bool {
 	phase := s._lifecycle.shutdown.phase
 
@@ -903,7 +946,7 @@ lifecycle_next :: proc(s: ^Connection_State, cursor: u32) -> (Stream_Handle, boo
 	index := registry._index[low]
 	slot := registry._slots[index]
 
-	return {registry._owner_id, index, slot.generation, slot.info.id}, true
+	return { registry._owner_id, index, slot.generation, slot.info.id }, true
 }
 
 lifecycle_goaway_step :: proc(s: ^Connection_State) -> Receive_Step {
@@ -913,20 +956,22 @@ lifecycle_goaway_step :: proc(s: ^Connection_State) -> Receive_Step {
 	if !found {
 		state.goaway_pending = false
 		state.goaway_cursor = 0
-		return {work_used = 1}
+		return { work_used = 1 }
 	}
 
 	runtime := receive_runtime(s, handle)
 	info, _ := stream_map_get(&s._streams, handle)
+
 	if handle.stream_id > state.goaway_cutoff &&
 	   (handle.stream_id & 1 == 1) == (s._config.role == .Client) &&
 	   info.state != .Closed &&
 	   !runtime._lifecycle.outcome.emitted {
 		if error := lifecycle_command_retain(runtime); error != nil {
 			if runtime._lifetime != nil {
-				return {work_used = 1, error = error}
+				return { work_used = 1, error = error }
 			}
 		}
+
 		_, error, _ := stream_map_step(&s._streams, handle, .Receive_Reset)
 		assert(error == nil)
 		life := &runtime._lifecycle
@@ -936,18 +981,20 @@ lifecycle_goaway_step :: proc(s: ^Connection_State) -> Receive_Step {
 			code    = state.goaway_code,
 			cutoff  = state.goaway_cutoff,
 		}
+
 		life.close_pending = true
 			life.receipts_done = false
 		if !life.active_command {
 			life.active_command = true
 			state.pending_commands += 1
 		}
+
 		s._send.wake = true
 	}
 
 	state.goaway_cursor = handle.stream_id
 
-	return {work_used = 1, status = .Yield}
+	return { work_used = 1, status = .Yield }
 }
 
 // Begins a graceful shutdown: no new local stream opens, and the connection
@@ -993,6 +1040,7 @@ connection_shutdown_begin :: proc(c: ^Connection, barrier := true) -> Error {
 
 	return {}
 }
+
 connection_shutdown_status :: proc(c: ^Connection) -> (Shutdown_Stats, bool) {
 	if !connection_valid(c) || c._busy {
 		return {}, false
@@ -1000,6 +1048,23 @@ connection_shutdown_status :: proc(c: ^Connection) -> (Shutdown_Stats, bool) {
 
 	return c._state._lifecycle.shutdown, true
 }
+
+// The error code of the GOAWAY this side queued when the connection ended
+// (Terminal_Event.code: the peer's violation, or NO_ERROR for a local cause),
+// and whether it ended. A role that stops polling events once the connection
+// failed still learns what it told the peer.
+connection_terminal_code :: proc(c: ^Connection) -> (code: Error_Code, ended: bool) {
+	if !connection_valid(c) || c._busy {
+		return .No_Error, false
+	}
+
+	if c._state._inbound._terminal == nil {
+		return .No_Error, false
+	}
+
+	return c._state._inbound._terminal_code, true
+}
+
 lifecycle_goaway_enqueue :: proc(s: ^Connection_State, cutoff: u32) -> Error {
 	if output_control_pending(s, false) {
 		return HTTP2_Error.Limit_Exceeded
@@ -1008,8 +1073,9 @@ lifecycle_goaway_enqueue :: proc(s: ^Connection_State, cutoff: u32) -> Error {
 	payload: [8]u8
 	frame_put_u32(payload[:], 0, cutoff)
 
-	return control_enqueue_state(s, {kind = .Goaway, length = 8}, payload[:])
+	return control_enqueue_state(s, { kind = .Goaway, length = 8 }, payload[:])
 }
+
 lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 	state := &s._lifecycle
 	shutdown := &state.shutdown
@@ -1021,7 +1087,7 @@ lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 			cutoff := max(s._inbound._last_processed_remote, s._streams._last_remote)
 
 			if error := lifecycle_goaway_enqueue(s, cutoff); error != nil {
-				return {status = .Backpressure, reason = .Control}
+				return { status = .Backpressure, reason = .Control }
 			}
 
 			if state.shutdown_hold {
@@ -1035,19 +1101,19 @@ lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 			shutdown.phase = .Draining
 			state.cursor_id = 0
 			state.sweep_quiescent = false
-			return {work_used = 1, status = .Yield}
+			return { work_used = 1, status = .Yield }
 		}
 
 		if error := lifecycle_goaway_enqueue(s, MAX_STREAM_ID); error != nil {
-			return {status = .Backpressure, reason = .Control}
+			return { status = .Backpressure, reason = .Control }
 		}
 
 		shutdown.initial_wire_watermark = s._output._group
 		shutdown.phase = .Barrier
-		return {work_used = 1, status = .Yield}
+		return { work_used = 1, status = .Yield }
 	case .Barrier:
 		if error := lifecycle_barrier(s); error != nil {
-			return {status = .Backpressure, reason = .Control}
+			return { status = .Backpressure, reason = .Control }
 		}
 
 		shutdown.phase = .Final
@@ -1057,16 +1123,16 @@ lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 			control_mandatory_release(s)
 		}
 
-		return {work_used = 1, status = .Yield}
+		return { work_used = 1, status = .Yield }
 	case .Final:
 		if !control_checkpoint_after(s, shutdown.initial_wire_watermark) {
-			return {status = .Ready}
+			return { status = .Ready }
 		}
 
 		cutoff := max(s._inbound._last_processed_remote, s._streams._last_remote)
 
 		if error := lifecycle_goaway_enqueue(s, cutoff); error != nil {
-			return {status = .Backpressure, reason = .Control}
+			return { status = .Backpressure, reason = .Control }
 		}
 
 		shutdown.last_stream_id = cutoff
@@ -1074,11 +1140,11 @@ lifecycle_shutdown_step :: proc(s: ^Connection_State) -> Receive_Step {
 		shutdown.phase = .Draining
 		state.cursor_id = 0
 		state.sweep_quiescent = false
-		return {work_used = 1, status = .Yield}
+		return { work_used = 1, status = .Yield }
 	case .None, .Draining, .Complete, .Aborted:
 	}
 
-	return {status = .Ready}
+	return { status = .Ready }
 }
 
 // Ends the connection as a connection error the driver decided on (for example
@@ -1121,6 +1187,7 @@ connection_fail :: proc(c: ^Connection, code: Error_Code) -> Error {
 
 	return {}
 }
+
 // Restores up to tokens of the Limits.unproductive_frames budget, never above
 // the limit. The driver calls this from its own clock.
 connection_unproductive_refill :: proc(c: ^Connection, tokens: int) -> Error {
@@ -1138,6 +1205,7 @@ connection_unproductive_refill :: proc(c: ^Connection, tokens: int) -> Error {
 
 	return {}
 }
+
 connection_abort :: proc(c: ^Connection, cause: Error = HTTP2_Error.Closed) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
@@ -1202,7 +1270,7 @@ lifecycle_abort_output :: proc(s: ^Connection_State) -> Receive_Step {
 	}
 
 	if output._borrowed {
-		return {status = .Backpressure, reason = .Output}
+		return { status = .Backpressure, reason = .Output }
 	}
 
 	entry := output._entries[output._head]
@@ -1213,7 +1281,7 @@ lifecycle_abort_output :: proc(s: ^Connection_State) -> Receive_Step {
 	lifecycle_defer_lifetime(s, &entry._lifetime)
 	lifecycle_defer_lifetime(s, &entry.related_lifetime)
 
-	return {work_used = 1, status = .Yield}
+	return { work_used = 1, status = .Yield }
 }
 
 lifecycle_abort_stream :: proc(s: ^Connection_State, handle: Stream_Handle, runtime: ^Stream_Runtime) -> Receive_Step {
@@ -1226,13 +1294,13 @@ lifecycle_abort_stream :: proc(s: ^Connection_State, handle: Stream_Handle, runt
 
 	if life.mandatory_hold {
 		lifecycle_unhold(s, runtime)
-		return {work_used = 1, status = .Yield}
+		return { work_used = 1, status = .Yield }
 	}
 
 	if info.state != .Closed {
 		if runtime._lifetime != nil {
 			if error := lifecycle_command_retain(runtime); error != nil {
-				return {work_used = 1, error = error}
+				return { work_used = 1, error = error }
 			}
 		}
 
@@ -1241,14 +1309,14 @@ lifecycle_abort_stream :: proc(s: ^Connection_State, handle: Stream_Handle, runt
 			life.receipts_done = false
 		life.close_pending = true
 		lifecycle_unhold(s, runtime)
-		return {work_used = 1, status = .Yield}
+		return { work_used = 1, status = .Yield }
 	}
 
 	if !life.receipts_done {
 		// The connection is aborted: no credit goes back.
 		_ = receive_buffer_clear(s, &runtime._receive_buffer)
 		life.receipts_done = true
-		return {work_used = 1, status = .Yield}
+		return { work_used = 1, status = .Yield }
 	}
 
 	if runtime._lifetime != nil || life.command_lifetime != nil {
@@ -1256,13 +1324,13 @@ lifecycle_abort_stream :: proc(s: ^Connection_State, handle: Stream_Handle, runt
 		lifecycle_defer_lifetime(s, &life.command_lifetime)
 		lifecycle_command_settle(s, runtime)
 		lifecycle_unhold(s, runtime)
-		return {work_used = 1, status = .Yield}
+		return { work_used = 1, status = .Yield }
 	}
 
 	life.outcome.pending = false
 	lifecycle_command_settle(s, runtime)
 
-	return {status = .Ready}
+	return { status = .Ready }
 }
 
 // Explicit calls may discover normal closed streams. Idle Feed uses pending()
@@ -1273,7 +1341,7 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 	}
 
 	if lifecycle_disposal_pending(s) {
-		return {status = .Yield}
+		return { status = .Yield }
 	}
 
 	for result.work_used < work {
@@ -1360,6 +1428,7 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 				if !s._lifecycle.abort_done {
 					result.status = .Yield
 				}
+
 			} else if s._lifecycle.shutdown.phase == .Draining &&
 			   s._lifecycle.sweep_quiescent &&
 			   s._streams._active == 0 &&
@@ -1381,7 +1450,7 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			waiting := 0
 
 			if block := &s._inbound._block; block._active {
-				candidates := [2]Stream_Handle{block._input.stream, block._input.related_stream}
+				candidates := [2]Stream_Handle{ block._input.stream, block._input.related_stream }
 
 				for candidate, i in candidates {
 					if candidate == (Stream_Handle{}) || i == 1 && candidate == candidates[0] {
@@ -1455,6 +1524,7 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		}
 
 		current, _ := stream_map_get(&s._streams, handle)
+
 		if current.state != .Closed ||
 		   runtime._lifetime != nil ||
 		   runtime._lifecycle.command_lifetime != nil ||
@@ -1499,11 +1569,11 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 connection_lifecycle :: proc(c: ^Connection, work: u32 = 0) -> Lifecycle_Result {
 	if !connection_valid(c) || c._busy {
-		return {error = .Invalid_State}
+		return { error = .Invalid_State }
 	}
 
 	if work > MAX_LOCAL_ITEMS {
-		return {error = .Invalid_Input}
+		return { error = .Invalid_Input }
 	}
 
 	s := c._state
@@ -1520,7 +1590,7 @@ connection_lifecycle :: proc(c: ^Connection, work: u32 = 0) -> Lifecycle_Result 
 		s._send.wake = true
 	}
 
-	result := Lifecycle_Result{step.work_used, step.status, step.reason, step.error}
+	result := Lifecycle_Result{ step.work_used, step.status, step.reason, step.error }
 	d := lifecycle_disposal_take(s)
 	c._busy = false
 	lifecycle_disposal_destroy(&d)
@@ -1544,12 +1614,11 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 
 	info, _ := stream_map_get(&s._streams, handle)
 	life := &runtime._lifecycle
-	if info.state != .Closed ||
-	   control_settings_active(s) ||
-	   lifecycle_disposal_pending(s) ||
-	   lifecycle_parser_uses(s, handle) {
-		return .Invalid_State
-	}
+
+	if info.state != .Closed { return .Invalid_State }
+	if control_settings_active(s) { return .Invalid_State }
+	if lifecycle_disposal_pending(s) { return .Invalid_State }
+	if lifecycle_parser_uses(s, handle) { return .Invalid_State }
 
 	if info.grace {
 		if !s._lifecycle.aborted && !control_checkpoint_after(s, life.close_wire_watermark) {
@@ -1557,14 +1626,12 @@ connection_reap :: proc(c: ^Connection, handle: Stream_Handle) -> Error {
 		}
 	}
 
-	if runtime._lifetime != nil ||
-	   life.command_lifetime != nil ||
-	   life.mandatory_hold ||
-	   life.outcome.pending ||
-	   life.active_command ||
-	   runtime._send_queue._count > 0 {
-		return .Invalid_State
-	}
+	if runtime._lifetime != nil { return .Invalid_State }
+	if life.command_lifetime != nil { return .Invalid_State }
+	if life.mandatory_hold { return .Invalid_State }
+	if life.outcome.pending { return .Invalid_State }
+	if life.active_command { return .Invalid_State }
+	if runtime._send_queue._count > 0 { return .Invalid_State }
 
 	if life.retirement != nil && !stream_retirement_retired(life.retirement) {
 		return .Invalid_State
@@ -1663,6 +1730,7 @@ Stream_Lifetime :: struct {
 	_retirement:            ^Stream_Retirement,
 	_admitted, _activating: bool,
 }
+
 // This owner carries metadata only. It never holds stream admission or a
 // Connection pointer, and can survive the tracked cell and its Resources.
 Stream_Retirement :: struct {
@@ -1671,7 +1739,6 @@ Stream_Retirement :: struct {
 	_retired:    bool,
 	_allocator:  mem.Allocator,
 }
-
 
 // Keep typed budget failures in tracked mode instead of flattening a managed
 // allocator's rejection into its ordinary Allocator_Error interface.
@@ -1704,9 +1771,11 @@ stream_lifetime_create_tracked :: proc(
 	Error,
 ) {
 	allocator := resources_allocator(resources)
+
 	if allocator.procedure == nil {
 		return nil, nil, .Invalid_State
 	}
+
 	binding, original_scope := resources._binding, resources._scope
 	scope: budget.Scope
 	if original_scope != (budget.Scope{}) {
@@ -1718,9 +1787,10 @@ stream_lifetime_create_tracked :: proc(
 
 		scope = retained
 	}
+
 	lease: budget.Lease
 	if admitted && scope != (budget.Scope{}) {
-		acquired, error := budget.reserve(scope, {streams = 1})
+		acquired, error := budget.reserve(scope, { streams = 1 })
 
 		if error != .None {
 			budget.release_scope(&scope)
@@ -1729,21 +1799,26 @@ stream_lifetime_create_tracked :: proc(
 
 		lease = acquired
 	}
+
 	witness, error := stream_lifetime_storage(Stream_Retirement, allocator, binding)
+
 	if error != nil {
 		budget.release(&lease)
 		budget.release_scope(&scope)
 		return nil, nil, error
 	}
+
 	witness._references = 1
 	witness._allocator = allocator
 	cell, cell_error := stream_lifetime_storage(Stream_Lifetime, allocator, binding)
+
 	if cell_error != nil {
 		stream_retirement_release(&witness)
 		budget.release(&lease)
 		budget.release_scope(&scope)
 		return nil, nil, cell_error
 	}
+
 	// Publication owns one runtime witness ref and one independent cell ref.
 	witness._references = 2
 	cell._references = 1
@@ -1787,7 +1862,7 @@ stream_lifetime_activation_prepare :: proc(cell: ^Stream_Lifetime) -> (Stream_Ac
 	lease: budget.Lease
 
 	if scope != (budget.Scope{}) {
-		acquired, error := budget.reserve(scope, {streams = 1})
+		acquired, error := budget.reserve(scope, { streams = 1 })
 
 		if error != .None {
 			failure: Error = error
@@ -1803,7 +1878,7 @@ stream_lifetime_activation_prepare :: proc(cell: ^Stream_Lifetime) -> (Stream_Ac
 		lease = acquired
 	}
 
-	return {cell, lease, true}, {}
+	return { cell, lease, true }, {}
 }
 
 // All preflight is complete. The caller must keep another cell owner (the
@@ -1843,7 +1918,6 @@ stream_lifetime_activation_cancel :: proc(owner: ^Stream_Activation) {
 	stream_lifetime_release(&cell)
 }
 
-
 stream_lifetime_retain :: proc(cell: ^Stream_Lifetime) -> (^Stream_Lifetime, Error) {
 	if cell == nil {
 		return nil, {}
@@ -1861,6 +1935,7 @@ stream_lifetime_retain :: proc(cell: ^Stream_Lifetime) -> (^Stream_Lifetime, Err
 
 	return cell, {}
 }
+
 stream_lifetime_release :: proc(owner: ^^Stream_Lifetime) {
 	if owner == nil || owner^ == nil {
 		return
@@ -1890,6 +1965,7 @@ stream_lifetime_release :: proc(owner: ^^Stream_Lifetime) {
 		}
 	}
 }
+
 stream_retirement_release :: proc(owner: ^^Stream_Retirement) {
 	if owner == nil || owner^ == nil {
 		return
@@ -1908,6 +1984,7 @@ stream_retirement_release :: proc(owner: ^^Stream_Retirement) {
 		free(source, allocator)
 	}
 }
+
 stream_retirement_retired :: proc(source: ^Stream_Retirement) -> bool {
 	if source == nil {
 		return false
@@ -1926,6 +2003,7 @@ Pool_Slot_State :: enum {
 	Returning,
 	Retired,
 }
+
 Header_Pool_Slot :: struct {
 	section:    hpack.Field_Section,
 	lifetime:   ^Stream_Lifetime,
@@ -1933,6 +2011,7 @@ Header_Pool_Slot :: struct {
 	next:       int,
 	state:      Pool_Slot_State,
 }
+
 Data_Pool_Slot :: struct {
 	buffer:     Owned_Buffer,
 	lifetime:   ^Stream_Lifetime,
@@ -1940,6 +2019,7 @@ Data_Pool_Slot :: struct {
 	next:       int,
 	state:      Pool_Slot_State,
 }
+
 // Stable initialized sections never relocate. Data metadata is fixed; actual
 // chunks enter only by checked whole-owner admission. One ref per checked-out
 // slot keeps this cell alive through recycling and arbitrary disposal callbacks.
@@ -1956,15 +2036,18 @@ Detached_Pool :: struct {
 	// its slot is acquired, with these limits, and kept until the pool goes.
 	_header_limits:                                           hpack.Limits,
 }
+
 Detached_Pool_Stats :: struct {
 	header_capacity, data_capacity, headers_used, data_used, backing_bytes, byte_limit: int,
 	references:                                                                         u64,
 }
+
 Headers_Owner :: struct {
 	_pool:       ^Detached_Pool,
 	_slot:       u32,
 	_generation: u64,
 }
+
 Incoming_Data :: struct {
 	_pool:       ^Detached_Pool,
 	_slot:       u32,
@@ -1981,45 +2064,52 @@ detached_pool_create :: proc(
 	^Detached_Pool,
 	Error,
 ) {
-	if header_capacity < 1 ||
-	   header_capacity > MAX_LOCAL_ITEMS ||
-	   data_capacity < 0 ||
-	   data_capacity > MAX_LOCAL_ITEMS ||
-	   data_byte_limit < 0 ||
-	   data_byte_limit > MAX_LOCAL_BYTES {
-		return nil, HTTP2_Error.Invalid_Config
-	}
+	if header_capacity < 1 { return nil, HTTP2_Error.Invalid_Config }
+	if header_capacity > MAX_LOCAL_ITEMS { return nil, HTTP2_Error.Invalid_Config }
+	if data_capacity < 0 { return nil, HTTP2_Error.Invalid_Config }
+	if data_capacity > MAX_LOCAL_ITEMS { return nil, HTTP2_Error.Invalid_Config }
+	if data_byte_limit < 0 { return nil, HTTP2_Error.Invalid_Config }
+	if data_byte_limit > MAX_LOCAL_BYTES { return nil, HTTP2_Error.Invalid_Config }
+
 	if error := hpack.limits_validate(limits); error != nil {
 		return nil, HTTP2_Error.Invalid_Config
 	}
+
 	temporary: Resources
 	if error := resources_init(&temporary, scope, allocator); error != nil {
 		return nil, error
 	}
+
 	selected := resources_allocator(&temporary)
 	storage, allocation := stream_metadata_allocate(Detached_Pool, 1, selected)
+
 	if allocation != nil {
 		resources_destroy(&temporary)
 		return nil, allocation
 	}
+
 	pool := &storage[0]
 	pool._header_free = -1
 	pool._data_free = -1
 	error := resources_init(&pool._resources, scope, selected)
+
 	if error != nil {
 		free(pool, selected)
 		resources_destroy(&temporary)
 		return nil, error
 	}
+
 	resources_destroy(&temporary)
 	pool._headers, allocation = stream_metadata_allocate(Header_Pool_Slot, header_capacity, selected)
 	if allocation == nil {
 		pool._data, allocation = stream_metadata_allocate(Data_Pool_Slot, data_capacity, selected)
 	}
+
 	if allocation != nil {
 		detached_pool_destroy_final(pool)
 		return nil, allocation
 	}
+
 	// Sections are initialized on first use (detached_pool_headers_acquire):
 	// a connection holds the storage of as many as it ever had in use at once,
 	// not header_capacity from the start.
@@ -2027,15 +2117,18 @@ detached_pool_create :: proc(
 	for i in 0 ..< len(pool._headers) {
 		pool._headers[i].next = i + 1
 	}
+
 	pool._headers[len(pool._headers) - 1].next = -1
 	pool._header_free = 0
 	for i in 0 ..< len(pool._data) {
 		pool._data[i].next = i + 1
 	}
+
 	if len(pool._data) > 0 {
 		pool._data[len(pool._data) - 1].next = -1
 		pool._data_free = 0
 	}
+
 	pool._references = 1
 	pool._data_byte_limit = data_byte_limit
 	return pool, {}
@@ -2063,6 +2156,7 @@ detached_pool_release :: proc(owner: ^^Detached_Pool) {
 		detached_pool_destroy_final(pool)
 	}
 }
+
 detached_pool_stats :: proc(pool: ^Detached_Pool) -> (Detached_Pool_Stats, bool) {
 	if pool == nil {
 		return {}, false
@@ -2086,6 +2180,7 @@ detached_pool_stats :: proc(pool: ^Detached_Pool) -> (Detached_Pool_Stats, bool)
 		},
 		true
 }
+
 detached_pool_destroy_final :: proc(pool: ^Detached_Pool) {
 	headers, data := pool._headers, pool._data
 	allocator, binding, scope := pool._resources._allocator, pool._resources._binding, pool._resources._scope
@@ -2120,16 +2215,20 @@ detached_pool_headers_acquire :: proc(
 	if pool == nil {
 		return {}, nil, .Invalid_State
 	}
+
 	retained, error := stream_lifetime_retain(lifetime)
+
 	if error != nil {
 		return {}, nil, error
 	}
+
 	sync.mutex_lock(&pool._mu)
 	if pool._closing || pool._references == max(u64) {
 		sync.mutex_unlock(&pool._mu)
 		stream_lifetime_release(&retained)
 		return {}, nil, HTTP2_Error.Limit_Exceeded
 	}
+
 	for pool._header_free >= 0 {
 		index := pool._header_free
 		slot := &pool._headers[index]
@@ -2145,7 +2244,7 @@ detached_pool_headers_acquire :: proc(
 		slot.lifetime = retained
 		pool._headers_used += 1
 		pool._references += 1
-		owner := Headers_Owner{pool, u32(index), slot.generation}
+		owner := Headers_Owner{ pool, u32(index), slot.generation }
 		section := &slot.section
 		sync.mutex_unlock(&pool._mu)
 		if !hpack.section_owns(section) {
@@ -2166,12 +2265,15 @@ detached_pool_headers_acquire :: proc(
 				return {}, nil, allocation_error(failure.(mem.Allocator_Error) or_else .None)
 			}
 		}
+
 		return owner, section, {}
 	}
+
 	sync.mutex_unlock(&pool._mu)
 	stream_lifetime_release(&retained)
 	return {}, nil, HTTP2_Error.Limit_Exceeded
 }
+
 headers_owner_fields :: proc(owner: ^Headers_Owner) -> ([]hpack.Field, bool) {
 	if owner == nil || owner._pool == nil {
 		return nil, false
@@ -2188,6 +2290,7 @@ headers_owner_fields :: proc(owner: ^Headers_Owner) -> ([]hpack.Field, bool) {
 
 	return hpack.section_fields(&slot.section)
 }
+
 // An internal decoder borrow must be aborted/completed first. Rejection keeps
 // the exact owner alive. Published immutable header owners have no busy decoder.
 headers_owner_destroy :: proc(owner: ^Headers_Owner) -> Error {
@@ -2229,6 +2332,7 @@ headers_owner_destroy :: proc(owner: ^Headers_Owner) -> Error {
 
 	return {}
 }
+
 pool_header_slot :: proc(pool: ^Detached_Pool, owner: Headers_Owner) -> ^Header_Pool_Slot {
 	if u64(owner._slot) >= u64(len(pool._headers)) {
 		return nil
@@ -2257,6 +2361,7 @@ detached_pool_data_acquire :: proc(
 	if pool == nil || !owned.valid(source) {
 		return {}, .Invalid_Input
 	}
+
 	if len(pool._data) > 0 {
 		pointer, base := uintptr(source), uintptr(raw_data(pool._data))
 
@@ -2264,12 +2369,16 @@ detached_pool_data_acquire :: proc(
 			return {}, .Invalid_Input
 		}
 	}
+
 	retained, error := stream_lifetime_retain(lifetime)
+
 	if error != nil {
 		return {}, error
 	}
+
 	sync.mutex_lock(&pool._mu)
 	index := -1
+
 	if !pool._closing &&
 	   pool._references < max(u64) &&
 	   len(source.storage) <= pool._data_byte_limit - pool._data_bytes {
@@ -2289,17 +2398,20 @@ detached_pool_data_acquire :: proc(
 			break
 		}
 	}
+
 	if index < 0 {
 		sync.mutex_unlock(&pool._mu)
 		stream_lifetime_release(&retained)
 		return {}, HTTP2_Error.Limit_Exceeded
 	}
+
 	pool._references += 1
 	pool._data_used += 1
 	pool._data_bytes += len(source.storage)
 	scope := pool._resources._scope
 	sync.mutex_unlock(&pool._mu)
 	lease, previous, failure := owned_chunk_admit(scope, source, backing)
+
 	if failure != nil {
 		sync.mutex_lock(&pool._mu)
 		slot := &pool._data[index]
@@ -2314,9 +2426,10 @@ detached_pool_data_acquire :: proc(
 		detached_pool_release(&keepalive)
 		return {}, failure
 	}
+
 	sync.mutex_lock(&pool._mu)
 	slot := &pool._data[index]
-	slot.buffer = {source^, lease}
+	slot.buffer = { source^, lease }
 	slot.lifetime = retained
 	slot.state = .Owned
 	result := Incoming_Data {
@@ -2324,11 +2437,13 @@ detached_pool_data_acquire :: proc(
 		_slot       = u32(index),
 		_generation = slot.generation,
 	}
+
 	source^ = {}
 	sync.mutex_unlock(&pool._mu)
 	budget.release_scope(&previous)
 	return result, {}
 }
+
 incoming_data_bytes :: proc(owner: ^Incoming_Data) -> ([]u8, bool) {
 	if owner == nil || owner._pool == nil {
 		return nil, false
@@ -2345,6 +2460,7 @@ incoming_data_bytes :: proc(owner: ^Incoming_Data) -> ([]u8, bool) {
 
 	return slot.buffer.chunk.data, true
 }
+
 incoming_data_destroy :: proc(owner: ^Incoming_Data) {
 	if owner == nil || owner._pool == nil {
 		return
@@ -2377,6 +2493,7 @@ incoming_data_destroy :: proc(owner: ^Incoming_Data) {
 	sync.mutex_unlock(&pool._mu)
 	detached_pool_release(&pool)
 }
+
 pool_data_slot :: proc(pool: ^Detached_Pool, owner: Incoming_Data) -> ^Data_Pool_Slot {
 	if u64(owner._slot) >= u64(len(pool._data)) {
 		return nil
@@ -2389,22 +2506,6 @@ pool_data_slot :: proc(pool: ^Detached_Pool, owner: Incoming_Data) -> ^Data_Pool
 	}
 
 	return slot
-}
-incoming_data_lifetime_retain :: proc(owner: ^Incoming_Data) -> (^Stream_Lifetime, Error) {
-	if owner == nil || owner._pool == nil {
-		return nil, .Invalid_State
-	}
-
-	pool := owner._pool
-	sync.mutex_lock(&pool._mu)
-	defer sync.mutex_unlock(&pool._mu)
-	slot := pool_data_slot(pool, owner^)
-
-	if slot == nil {
-		return nil, .Invalid_State
-	}
-
-	return stream_lifetime_retain(slot.lifetime)
 }
 
 // Exactly one provenance mode for custom chunks: a managed whole allocation,
@@ -2461,23 +2562,25 @@ owned_queue_init :: proc(
 	allocator := context.allocator,
 	on_demand := false,
 ) -> Error {
-	if queue == nil ||
-	   queue._self != nil ||
-	   capacity < 0 ||
-	   capacity > MAX_LOCAL_ITEMS ||
-	   byte_limit < 0 ||
-	   byte_limit > MAX_LOCAL_BYTES {
-		return HTTP2_Error.Invalid_Config
-	}
+	if queue == nil { return HTTP2_Error.Invalid_Config }
+	if queue._self != nil { return HTTP2_Error.Invalid_Config }
+	if capacity < 0 { return HTTP2_Error.Invalid_Config }
+	if capacity > MAX_LOCAL_ITEMS { return HTTP2_Error.Invalid_Config }
+	if byte_limit < 0 { return HTTP2_Error.Invalid_Config }
+	if byte_limit > MAX_LOCAL_BYTES { return HTTP2_Error.Invalid_Config }
+
 	if error := resources_init(&queue._resources, scope, allocator); error != nil {
 		return error
 	}
+
 	length := min(capacity, OWNED_QUEUE_FIRST_SLOTS) if on_demand else capacity
 	slots, allocation := stream_metadata_allocate(Owned_Buffer, length, queue._resources._allocator)
+
 	if allocation != nil {
 		resources_destroy(&queue._resources)
 		return allocation
 	}
+
 	queue._self = queue
 	queue._slots = slots
 	queue._capacity = capacity
@@ -2487,20 +2590,23 @@ owned_queue_init :: proc(
 
 // Moves the queue's buffers, in order, to the front of a ring of size; false,
 // and nothing changed, when the allocator refuses it.
-@(private)
 owned_queue_resize :: proc(queue: ^Owned_Queue, size: int) -> bool {
 	old := queue._slots
 	slots, allocation := stream_metadata_allocate(Owned_Buffer, size, queue._resources._allocator)
+
 	if allocation != nil || (size > 0 && slots == nil) {
 		return false
 	}
+
 	for i in 0 ..< queue._count {
 		slots[i] = old[(queue._head + i) % len(old)]
 	}
+
 	queue._slots, queue._head = slots, 0
 	if len(old) > 0 {
 		delete(old, queue._resources._allocator)
 	}
+
 	return true
 }
 
@@ -2511,10 +2617,13 @@ owned_queue_trim :: proc(queue: ^Owned_Queue) -> bool {
 	if queue == nil || queue._self != queue || queue._count > 0 {
 		return false
 	}
+
 	first := min(queue._capacity, OWNED_QUEUE_FIRST_SLOTS)
+
 	if len(queue._slots) <= first {
 		return true
 	}
+
 	return owned_queue_resize(queue, first)
 }
 
@@ -2561,7 +2670,7 @@ owned_queue_submit :: proc(queue: ^Owned_Queue, source: ^owned.Chunk, backing: C
 	}
 
 	index := (queue._head + queue._count) % len(queue._slots)
-	queue._slots[index] = {source^, lease}
+	queue._slots[index] = { source^, lease }
 	queue._count += 1
 	queue._bytes += len(source.storage)
 	source^ = {}
@@ -2579,6 +2688,7 @@ owned_queue_front :: proc(queue: ^Owned_Queue) -> ([]u8, bool) {
 
 	return queue._slots[queue._head].chunk.data, true
 }
+
 owned_queue_take :: proc(queue: ^Owned_Queue) -> (Owned_Buffer, bool) {
 	if queue == nil || queue._self != queue || queue._count == 0 {
 		return {}, false
@@ -2593,6 +2703,7 @@ owned_queue_take :: proc(queue: ^Owned_Queue) -> (Owned_Buffer, bool) {
 
 	return buffer, true
 }
+
 owned_queue_destroy :: proc(queue: ^Owned_Queue) {
 	if queue == nil || queue._self != queue {
 		return
@@ -2609,6 +2720,7 @@ owned_queue_destroy :: proc(queue: ^Owned_Queue) {
 	if len(slots) > 0 {
 		delete(slots, allocator)
 	}
+
 	budget.binding_release(&binding)
 	budget.release_scope(&scope)
 }
@@ -2646,6 +2758,7 @@ Send_Record_State :: enum {
 	Owned,
 	Returning,
 }
+
 Send_Record :: struct {
 	pool:        ^Send_Pool,
 	original:    Owned_Buffer,
@@ -2653,6 +2766,7 @@ Send_Record :: struct {
 	bytes, next: int,
 	state:       Send_Record_State,
 }
+
 // Independent stable owner; one reference per admitted/returning record. No
 // Connection pointer. Full backing stays counted THROUGH physical callbacks.
 Send_Pool :: struct {
@@ -2662,10 +2776,12 @@ Send_Pool :: struct {
 	records:                            []Send_Record,
 	free_head, used, bytes, byte_limit: int,
 }
+
 Send_Stats :: struct {
 	retained_chunks, retained_bytes, chunk_limit, byte_limit: int,
 	references:                                               u64,
 }
+
 send_pool_create :: proc(capacity, byte_limit: int, resources: ^Resources) -> (^Send_Pool, Error) {
 	if capacity < 0 || capacity > MAX_LOCAL_ITEMS || byte_limit < 0 || byte_limit > MAX_LOCAL_BYTES {
 		return nil, HTTP2_Error.Invalid_Config
@@ -2714,6 +2830,7 @@ send_pool_create :: proc(capacity, byte_limit: int, resources: ^Resources) -> (^
 
 	return pool, {}
 }
+
 send_pool_release :: proc(owner: ^^Send_Pool) {
 	if owner == nil || owner^ == nil {
 		return
@@ -2735,17 +2852,19 @@ send_pool_release :: proc(owner: ^^Send_Pool) {
 		free(pool, allocator)
 	}
 }
+
 send_pool_stats :: proc(pool: ^Send_Pool) -> (Send_Stats, bool) {
 	if pool == nil {
 		return {}, false
 	}
 
 	sync.mutex_lock(&pool.mu)
-	stats := Send_Stats{pool.used, pool.bytes, len(pool.records), pool.byte_limit, pool.references}
+	stats := Send_Stats{ pool.used, pool.bytes, len(pool.records), pool.byte_limit, pool.references }
 	sync.mutex_unlock(&pool.mu)
 
 	return stats, true
 }
+
 send_pool_submit :: proc(
 	pool: ^Send_Pool,
 	queue: ^Owned_Queue,
@@ -2756,16 +2875,20 @@ send_pool_submit :: proc(
 	if pool == nil || queue == nil || source == nil || !owned.valid(source) {
 		return .Invalid_Input
 	}
+
 	retained, error := stream_lifetime_retain(lifetime)
+
 	if error != nil {
 		return error
 	}
+
 	sync.mutex_lock(&pool.mu)
 	if pool.free_head < 0 || len(source.storage) > pool.byte_limit - pool.bytes || pool.references == max(u64) {
 		sync.mutex_unlock(&pool.mu)
 		stream_lifetime_release(&retained)
 		return HTTP2_Error.Limit_Exceeded
 	}
+
 	index := pool.free_head
 	record := &pool.records[index]
 	pool.free_head = record.next
@@ -2794,6 +2917,7 @@ send_pool_submit :: proc(
 		send_pool_release(&owner)
 		return error
 	}
+
 	slot := &queue._slots[(queue._head + queue._count - 1) % len(queue._slots)]
 	original := slot^
 	// The record owns the original lease/provenance exactly once. Replacement
@@ -2807,11 +2931,13 @@ send_pool_submit :: proc(
 			user_data = record,
 		},
 	}
+
 	sync.mutex_lock(&pool.mu)
 	record.state = .Owned
 	sync.mutex_unlock(&pool.mu)
 	return {}
 }
+
 send_record_dispose :: proc(storage: []u8, data: rawptr) {
 	record := cast(^Send_Record)data
 	pool := record.pool

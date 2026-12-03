@@ -132,19 +132,19 @@ error_from_runtime :: proc(e: Runtime_Error) -> Error {
 is_timeout :: proc(e: Error) -> bool {
 	#partial switch cause in e {
 	case General_Error:
-		return cause == .Deadline_Exceeded
+		return rt.is_timeout(cause)
 	case net.Dial_Error:
-		return cause == .Timeout
+		return rt.is_timeout(cause)
 	case net.Accept_Error:
-		return cause == .Timeout
+		return rt.is_timeout(cause)
 	case net.TCP_Send_Error:
-		return cause == .Timeout
+		return rt.is_timeout(cause)
 	case net.UDP_Send_Error:
-		return cause == .Timeout
+		return rt.is_timeout(cause)
 	case net.TCP_Recv_Error:
-		return cause == .Timeout
+		return rt.is_timeout(cause)
 	case net.UDP_Recv_Error:
-		return cause == .Timeout
+		return rt.is_timeout(cause)
 	case HTTP_Error:
 		return cause == .Deadline_Failed
 	case H2_Error_Code:
@@ -157,13 +157,39 @@ is_timeout :: proc(e: Error) -> bool {
 }
 
 // True when e is a cause core:net reported (one of its per-call enums), as
-// core:os's is_platform_error tells a Platform_Error.
+// core:os's is_platform_error tells a Platform_Error. The runtime's list is
+// the one for the socket enums; a resolver failure is only a root cause.
 is_network_error :: proc(e: Error) -> bool {
-	#partial switch _ in e {
-	case net.Create_Socket_Error, net.Dial_Error, net.Listen_Error, net.Accept_Error, net.Bind_Error,
-	     net.TCP_Send_Error, net.UDP_Send_Error, net.TCP_Recv_Error, net.UDP_Recv_Error,
-	     net.Socket_Info_Error, net.Socket_Option_Error, net.Set_Blocking_Error, net.Connection_Error,
-	     net.Resolve_Error, net.Shutdown_Error:
+	#partial switch cause in e {
+	case net.Create_Socket_Error:
+		return rt.is_network_error(cause)
+	case net.Dial_Error:
+		return rt.is_network_error(cause)
+	case net.Listen_Error:
+		return rt.is_network_error(cause)
+	case net.Accept_Error:
+		return rt.is_network_error(cause)
+	case net.Bind_Error:
+		return rt.is_network_error(cause)
+	case net.TCP_Send_Error:
+		return rt.is_network_error(cause)
+	case net.UDP_Send_Error:
+		return rt.is_network_error(cause)
+	case net.TCP_Recv_Error:
+		return rt.is_network_error(cause)
+	case net.UDP_Recv_Error:
+		return rt.is_network_error(cause)
+	case net.Socket_Info_Error:
+		return rt.is_network_error(cause)
+	case net.Socket_Option_Error:
+		return rt.is_network_error(cause)
+	case net.Set_Blocking_Error:
+		return rt.is_network_error(cause)
+	case net.Connection_Error:
+		return rt.is_network_error(cause)
+	case net.Shutdown_Error:
+		return rt.is_network_error(cause)
+	case net.Resolve_Error:
 		return true
 	}
 
@@ -171,7 +197,6 @@ is_network_error :: proc(e: Error) -> bool {
 }
 
 // An http.Error as the root's Error: its HTTP_Error, or the allocator's error.
-@(private)
 http_cause :: proc(e: http.Error) -> Error {
 	switch cause in e {
 	case HTTP_Error:
@@ -185,7 +210,6 @@ http_cause :: proc(e: http.Error) -> Error {
 
 // The HTTP/2 engine's error as the root's Error: each variant is one of the
 // root's.
-@(private)
 http2_cause :: proc(e: http2.Error) -> Error {
 	switch cause in e {
 	case HTTP2_Error:
@@ -205,7 +229,6 @@ http2_cause :: proc(e: http2.Error) -> Error {
 // its alert, the transport's or the allocator's error. What has no variant of
 // its own here (an io.Error, a certificate or key file's pem or os error) is
 // error_from_tls's translation.
-@(private)
 tls_cause :: proc(e: TLS_Error) -> Error {
 	#partial switch cause in e {
 	case nil:
@@ -256,14 +279,12 @@ tls_cause :: proc(e: TLS_Error) -> Error {
 // Invalid data from the peer (docs/errors.md, row 19): a malformed frame or
 // head, a framing conflict, a coding error, a truncated body. The handle's
 // failure says what was wrong.
-@(private)
 protocol_failed :: proc() -> Error {
 	return net.Connection_Error.Protocol_Failed
 }
 
 // A fault in the library's own contract (docs/errors.md, row 21): a capsule
 // refusing what the facade built, a bridge fault, an unreachable branch.
-@(private)
 internal_fault :: proc(cause := net.Connection_Error.Invalid_Operation) -> Error {
 	return error_from_net(cause)
 }
@@ -271,7 +292,6 @@ internal_fault :: proc(cause := net.Connection_Error.Invalid_Operation) -> Error
 // A body decoder's error as the runtime's Error: the peer's coded body (row
 // 19), a limit reached (row 7), an allocation (row 9), or a decoder the facade
 // misused (row 21). The Coding_Decode_Error itself goes in the failure.
-@(private)
 decode_failure :: proc(failure: Coding_Decode_Error) -> Error {
 	switch failure {
 	case .None:
@@ -292,7 +312,6 @@ decode_failure :: proc(failure: Coding_Decode_Error) -> Error {
 // A budget's answer as the runtime's Error (docs/errors.md, rows 1, 8, 9): a
 // refusal is .Capacity, a backing failure mem.Allocator_Error.Out_Of_Memory, a
 // misused scope .Invalid_Config. The budget.Scope_Error itself belongs in the failure's budget.
-@(private)
 budget_failure :: proc(error: budget.Scope_Error) -> Error {
 	switch error {
 	case .None:
@@ -309,7 +328,6 @@ budget_failure :: proc(error: budget.Scope_Error) -> Error {
 }
 
 // A budget allocator's answer as the runtime's Error, as budget_failure.
-@(private)
 budget_allocator_failure :: proc(error: budget.Error) -> Error {
 	switch cause in error {
 	case budget.Scope_Error:
@@ -338,7 +356,6 @@ budget_allocator_failure :: proc(error: budget.Error) -> Error {
 // the thread's and not the Binding's: a Binding shared with another thread
 // counts that thread's refusals too, which would make its out-of-memory read
 // as a refusal here.
-@(private)
 budget_rejections :: proc(allocator: mem.Allocator) -> u64 {
 	if !budget.is_managed_allocator(allocator) {
 		return 0
@@ -354,7 +371,6 @@ budget_rejections :: proc(allocator: mem.Allocator) -> u64 {
 // A budget allocator reports both as .Out_Of_Memory, so the count is what
 // tells them apart. A failure struct
 // with a budget field takes allocation_failure_budget's second result.
-@(private)
 allocation_failure :: proc(allocator: mem.Allocator, cause: mem.Allocator_Error, before: u64) -> Error {
 	error, _ := allocation_failure_budget(allocator, cause, before)
 
@@ -364,7 +380,6 @@ allocation_failure :: proc(allocator: mem.Allocator, cause: mem.Allocator_Error,
 // allocation_failure, and for a refusal the scope's reason (Limit_Exceeded,
 // Closed, ...), which row 8 puts in the failure's budget. .None when the
 // budget did not refuse.
-@(private)
 allocation_failure_budget :: proc(
 	allocator: mem.Allocator,
 	cause: mem.Allocator_Error,
@@ -375,10 +390,12 @@ allocation_failure_budget :: proc(
 ) {
 	if budget.is_managed_allocator(allocator) {
 		refusals := budget.thread_rejections()
+
 		if refusals.count > before {
 			return .Capacity, refusals.last
 		}
 	}
+
 	if cause == nil {
 		return mem.Allocator_Error.Out_Of_Memory, .None
 	}
@@ -391,12 +408,12 @@ allocation_failure_budget :: proc(
 // programming error. Such a proc returns no Error to report it in, and it
 // cannot be made safe: the owner may run at the same moment. It panics
 // (docs/errors.md, section 4).
-@(private)
 owner_or_idle :: proc(task: ^Task, name: string) -> bool {
 	// A handle no task owns yet (never bound) takes any caller.
 	if task == nil || rt.task_caller(task) != .Other {
 		return true
 	}
+
 	wrong_task(name)
 
 	return false
@@ -405,7 +422,6 @@ owner_or_idle :: proc(task: ^Task, name: string) -> bool {
 // The check of an I/O or state-changing proc (docs/errors.md, section 4):
 // .Wrong_Task unless the handle's task is the one running. A handle no task
 // owns yet (task nil) takes any caller. Nothing is touched before it.
-@(private)
 task_check :: proc(task: ^Task) -> Error {
 	if task != nil && !is_current_task(task) {
 		return .Wrong_Task
@@ -417,11 +433,11 @@ task_check :: proc(task: ^Task) -> Error {
 // The check of a resume or on_cancel driver: true on the owning task. From
 // another task it is a programming error, reported as wrong_task's panic; the
 // handle is left alone.
-@(private)
 owner_resume :: proc(task: ^Task, name: string) -> bool {
 	if task == nil || is_current_task(task) {
 		return true
 	}
+
 	wrong_task(name)
 
 	return false
@@ -430,7 +446,6 @@ owner_resume :: proc(task: ^Task, name: string) -> bool {
 // Panics for a void or query proc called from a task that does not own its
 // handle. Under `odin test` a test may install wrong_task_probe to observe the
 // call instead; the proc then returns without touching the handle.
-@(private)
 wrong_task :: proc(name: string, loc := #caller_location) {
 	when ODIN_TEST {
 		if wrong_task_probe != nil {
@@ -438,6 +453,7 @@ wrong_task :: proc(name: string, loc := #caller_location) {
 			return
 		}
 	}
+
 	buffer: [160]u8
 	message := fmt.bprintf(buffer[:], "async: %s called from a task that does not own its handle", name)
 	ensure(false, message, loc)
@@ -445,6 +461,5 @@ wrong_task :: proc(name: string, loc := #caller_location) {
 
 when ODIN_TEST {
 	// Set only by tests, which serialise on it; nil panics as in a release.
-	@(private)
 	wrong_task_probe: proc(name: string)
 }

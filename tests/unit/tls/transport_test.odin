@@ -51,6 +51,31 @@ tcp_transport_read_without_a_socket_call :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, net.Network_Error(net.Connection_Error.Closed))
 }
 
+// The receive timeout a deadline puts on the socket expires as EAGAIN
+// (.Would_Block), which the read loop handles: retried while the deadline is
+// ahead, Timeout once it passed, and with no deadline set a stale timeout is
+// cleared and waited out. ETIMEDOUT (.Timeout) is the kernel giving up the
+// connection and is returned as it came, deadline or not; so is every other
+// failure, and a read that returned bytes.
+@(test)
+tcp_transport_recv_step_retries_only_the_receive_timeout :: proc(t: ^testing.T) {
+	now := time.now()
+	none := time.Time{}
+	ahead := time.time_add(now, time.Second)
+	passed := time.time_add(now, -time.Second)
+	testing.expect_value(t, tcp_transport_recv_step(.Would_Block, 0, none, now), Tcp_Recv_Step.Wait_Without_Timeout)
+	testing.expect_value(t, tcp_transport_recv_step(.Would_Block, 0, ahead, now), Tcp_Recv_Step.Retry)
+	testing.expect_value(t, tcp_transport_recv_step(.Would_Block, 0, passed, now), Tcp_Recv_Step.Deadline_Passed)
+	testing.expect_value(t, tcp_transport_recv_step(.Interrupted, 0, none, now), Tcp_Recv_Step.Retry)
+	testing.expect_value(t, tcp_transport_recv_step(.Interrupted, 0, ahead, now), Tcp_Recv_Step.Retry)
+	testing.expect_value(t, tcp_transport_recv_step(.Timeout, 0, none, now), Tcp_Recv_Step.Return)
+	testing.expect_value(t, tcp_transport_recv_step(.Timeout, 0, ahead, now), Tcp_Recv_Step.Return)
+	testing.expect_value(t, tcp_transport_recv_step(.Timeout, 0, passed, now), Tcp_Recv_Step.Return)
+	testing.expect_value(t, tcp_transport_recv_step(.Connection_Closed, 0, ahead, now), Tcp_Recv_Step.Return)
+	testing.expect_value(t, tcp_transport_recv_step(.None, 4, ahead, now), Tcp_Recv_Step.Return)
+	testing.expect_value(t, tcp_transport_recv_step(.None, 0, none, now), Tcp_Recv_Step.Return)
+}
+
 // A closed connection keeps the deadlines it had; no connection has none to set.
 @(test)
 tcp_transport_deadlines_refuse_a_closed_or_missing_connection :: proc(t: ^testing.T) {

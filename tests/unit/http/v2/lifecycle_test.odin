@@ -1762,7 +1762,7 @@ test_receive_events :: proc(c: ^Connection, capture: ^Test_Receive_Capture) -> b
 				capture.body_n += n
 			}
 		case Reset_Event:
-			capture.resets += 1; capture.last_reset = event.code
+			capture.resets += 1; capture.last_reset = event.code; capture.last_reset_remote = event.remote
 		case Terminal_Event:
 			capture.terminals += 1; capture.terminal = event.error; capture.terminal_code = event.code
 		case Stream_End_Event:
@@ -2139,43 +2139,49 @@ h2_completed_streams_queue_no_barrier :: proc(t: ^testing.T) {
 
 // RFC 9113 section 8.1: RST_STREAM(NO_ERROR) after the peer's END_STREAM
 // stops the other direction only; the complete message it sent stays until
-// the application reads it. The same reset before END_STREAM cuts a message
-// short, and its unread octets go.
+// the application reads it. A reset with any other code after END_STREAM
+// (a CANCEL from a peer that stops the other direction once it is done)
+// cannot take back a message that arrived whole either, so it is kept the
+// same way, as Go's transport keeps it. The same reset before END_STREAM
+// cuts a message short, and its unread octets go.
 @(test)
 h2_reset_no_error_after_end_stream_keeps_the_unread_message :: proc(t: ^testing.T) {
-	for ended in ([2]bool{true, false}) {
-		c: Connection
-		test_control_start(t, &c, .Server, test_receive_config(.Server))
-		wire: Test_Receive_Wire
-		block: [128]u8
-		n := test_receive_request(block[:])
-		test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, block[:n])
-		test_receive_frame(&wire, 0, FLAG_END_STREAM if ended else 0, 1, []u8{'a', 'b', 'c'})
-		test_receive_frame(&wire, 3, 0, 1, []u8{0, 0, 0, 0})
-		capture := Test_Receive_Capture {
-			hold_data = true,
-		}
-		// A kept message holds the stream open until it is read, so the feed
-		// may wait on the application.
-		received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n], pressure = true)
-		assert(received.error == nil && received.consumed == wire.n)
-		testing.expect_value(t, capture.resets, 1)
-		testing.expect_value(t, capture.last_reset, Error_Code.No_Error)
-		handle, found := stream_map_find(&c._state._streams, 1)
-		testing.expect(t, found)
-		body: [8]u8
-		read, error := connection_read(&c, handle, body[:])
-		testing.expect_value(t, error, nil)
+	for code in ([2]Error_Code{.No_Error, .Cancel}) {
+		for ended in ([2]bool{true, false}) {
+			c: Connection
+			test_control_start(t, &c, .Server, test_receive_config(.Server))
+			wire: Test_Receive_Wire
+			block: [128]u8
+			n := test_receive_request(block[:])
+			test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, block[:n])
+			test_receive_frame(&wire, 0, FLAG_END_STREAM if ended else 0, 1, []u8{'a', 'b', 'c'})
+			test_receive_frame(&wire, 3, 0, 1, []u8{0, 0, 0, u8(code)})
+			capture := Test_Receive_Capture {
+				hold_data = true,
+			}
+			// A kept message holds the stream open until it is read, so the
+			// feed may wait on the application.
+			received := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n], pressure = true)
+			assert(received.error == nil && received.consumed == wire.n)
+			testing.expect_value(t, capture.resets, 1)
+			testing.expect_value(t, capture.last_reset, code)
+			testing.expect(t, capture.last_reset_remote, "the peer's RST_STREAM was published as this side's")
+			handle, found := stream_map_find(&c._state._streams, 1)
+			testing.expect(t, found)
+			body: [8]u8
+			read, error := connection_read(&c, handle, body[:])
+			testing.expect_value(t, error, nil)
 
-		if ended {
-			testing.expect_value(t, string(body[:read]), "abc")
-		} else {
-			testing.expect_value(t, read, 0)
-		}
+			if ended {
+				testing.expectf(t, string(body[:read]) == "abc", "%v after END_STREAM: the message was dropped (%q)", code, string(body[:read]))
+			} else {
+				testing.expectf(t, read == 0, "%v before END_STREAM: %d octets kept", code, read)
+			}
 
-		test_lifecycle_pump(t, &c, &capture)
-		testing.expectf(t, connection_reap(&c, handle) == nil, "ended %v: the stream was not reaped", ended)
-		testing.expect_value(t, connection_destroy(&c), nil)
+			test_lifecycle_pump(t, &c, &capture)
+			testing.expectf(t, connection_reap(&c, handle) == nil, "%v, ended %v: the stream was not reaped", code, ended)
+			testing.expect_value(t, connection_destroy(&c), nil)
+		}
 	}
 }
 
@@ -2213,4 +2219,30 @@ h2_connection_error_after_a_graceful_goaway_sends_a_second_goaway :: proc(t: ^te
 	code, last = test_goaway_code(&failed)
 	testing.expectf(t, code == int(Error_Code.Protocol_Error), "second GOAWAY code %d", code)
 	testing.expectf(t, last <= first, "second GOAWAY names %d after %d", last, first)
+}
+
+// connection_terminal_code: not ended before the connection fails, then the
+// code of the GOAWAY this side queued for it, whether or not the
+// Terminal_Event was polled; a local close (connection_fail with NO_ERROR)
+// queued NO_ERROR.
+@(test)
+h2_connection_terminal_code_is_the_code_of_its_goaway :: proc(t: ^testing.T) {
+	for code in ([]Error_Code{.Enhance_Your_Calm, .Protocol_Error, .No_Error}) {
+		c: Connection
+		assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()) == nil)
+		test_send_start(t, &c, .Client)
+		test_local_ack(t, &c)
+		before, ended_before := connection_terminal_code(&c)
+		testing.expect(t, !ended_before, "a connection that did not end")
+		testing.expect_value(t, before, Error_Code.No_Error)
+		assert(connection_fail(&c, code) == nil)
+		after, ended := connection_terminal_code(&c)
+		testing.expectf(t, ended, "%v: the connection ended", code)
+		testing.expect_value(t, after, code)
+		_ = connection_abort(&c)
+		_ = connection_destroy(&c)
+	}
+	invalid: Connection
+	_, ended := connection_terminal_code(&invalid)
+	testing.expect(t, !ended, "an invalid connection")
 }

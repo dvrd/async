@@ -63,6 +63,8 @@ State :: struct {
 	started:                                                             time.Tick,
 	large:                                                               []u8,
 	held_release_ms:                                                     i64,
+	// Stream 3 was done while stream 1's window was still held.
+	cheap_done_in_hold:                                                  bool,
 	cheap_done_ms:                                                       i64,
 	diagnostic_ms:                                                       i64,
 }
@@ -409,8 +411,13 @@ app_step :: proc(s: ^State) -> bool {
 				}; continue
 			}
 
-			if r.held && time.tick_since(r.hold_started) >= 200 * time.Millisecond {
+			// The hold lasts until the sibling stream 3 is done, or 30 s (a
+			// hang guard): a held window that stalled the siblings ends at
+			// the guard with stream 3 not done. It was 200 ms, and on a
+			// loaded host stream 3 took 435 ms beside an unstalled hold.
+			if r.held && (s.cheap_done_ms > 0 || time.tick_since(r.hold_started) >= 30 * time.Second) {
 				r.held = false
+				s.cheap_done_in_hold = s.cheap_done_ms > 0
 				read_record(s, &r)
 				end_record(s, &r)
 				s.held_release_ms = elapsed(s)
@@ -768,7 +775,7 @@ run :: proc(socket: net.TCP_Socket, expected: int, allocator: mem.Allocator) -> 
 	when ROLE == .Client {
 		assert(s.records[3].large >= 50000)
 		assert(s.records[4].request_trailer)
-		assert(s.held_release_ms > 0 && s.cheap_done_ms > 0 && s.cheap_done_ms < s.held_release_ms)
+		assert(s.held_release_ms > 0 && s.cheap_done_ms > 0 && s.cheap_done_in_hold)
 		assert(s.window_blocks > 0 && s.ping_acks > 0)
 	}
 

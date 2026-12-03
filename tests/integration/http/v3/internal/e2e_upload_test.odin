@@ -75,12 +75,16 @@ e2e_upload_check :: proc(t: ^testing.T, result: ^Client_Result, what: string, si
 // up to the configured request body limit, then one octet over it.
 @(test)
 e2e_uploads_at_size_boundaries_by_body_and_by_source :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
 	LIMIT :: 300000
 	f := new(E2E)
 	defer free(f)
 
-	if !e2e_start(t, f, {max_request_body = LIMIT}) {
+	// The request budget is not under test: a blocking lane reads its upload
+	// source once a turn and waits up to its receive timeout (40 ms) for an
+	// ACK between turns, so the 7-octet source moved only 6200-8176 of its
+	// 8191 octets in the default 30 s at load 430-614 and the server rightly
+	// reset the request. E2E_EXCHANGE_WAIT bounds the exchange instead.
+	if !e2e_start(t, f, {max_request_body = LIMIT, request_timeout = 10 * E2E_EXCHANGE_WAIT}) {
 		return
 	}
 
@@ -194,7 +198,6 @@ e2e_uploads_at_size_boundaries_by_body_and_by_source :: proc(t: ^testing.T) {
 // flow-control windows they advertise.
 @(test)
 e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
 	SIZE :: 1 << 20
 	f := new(E2E)
 	defer free(f)
@@ -220,7 +223,7 @@ e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.
 		data  = &echo,
 		write = e2e_sink_write,
 	}
-	e2e_exchange(f, pool, {method = "POST", target = "/echo", body = data, body_sink = &echo_sink, max_response_bytes = 2 * SIZE}, budget = 30 * time.Second, result = result)
+	e2e_exchange(f, pool, {method = "POST", target = "/echo", body = data, body_sink = &echo_sink, max_response_bytes = 2 * SIZE}, result = result)
 	testing.expectf(t, result.error == .None && result.status == 200, "upload: %v %q status %d", result.error, e2e_reason(result), result.status)
 	length, _ := e2e_header(result, "x-len")
 	sum, _ := e2e_header(result, "x-sum")
@@ -236,7 +239,7 @@ e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.
 		data  = &sink,
 		write = e2e_sink_write,
 	}
-	e2e_exchange(f, pool, {method = "GET", target = fmt.tprintf("/fix/%d", SIZE), body_sink = &download_sink, max_response_bytes = 2 * SIZE}, budget = 30 * time.Second, result = result)
+	e2e_exchange(f, pool, {method = "GET", target = fmt.tprintf("/fix/%d", SIZE), body_sink = &download_sink, max_response_bytes = 2 * SIZE}, result = result)
 	testing.expectf(t, result.error == .None && result.status == 200, "download: %v %q status %d", result.error, e2e_reason(result), result.status)
 	testing.expectf(t, sink.bytes == SIZE && sink.bad_at < 0, "download: %d bytes, first bad at %d", sink.bytes, sink.bad_at)
 	testing.expect_value(t, result.handshakes, 1)
@@ -272,7 +275,7 @@ e2e_mebibyte_upload_and_download_use_the_advertised_windows :: proc(t: ^testing.
 
 e2e_follow :: proc(t: ^testing.T, f: ^E2E, pool: ^Pool, result: ^Client_Result, data: []u8, after: string) {
 
-	e2e_exchange(f, pool, {method = "POST", target = "/sum", body = data[:333]}, budget = 2 * time.Second, result = result)
+	e2e_exchange(f, pool, {method = "POST", target = "/sum", body = data[:333]}, result = result)
 	e2e_upload_check(t, result, after, 333, e2e_sum(data[:333]))
 	testing.expectf(t, result.handshakes == 1, "%s: lane was replaced (handshakes %d)", after, result.handshakes)
 	testing.expectf(t, result.trailer_count == 0 && result.altsvc_len == 0, "%s: stale metadata", after)
@@ -282,7 +285,6 @@ e2e_follow :: proc(t: ^testing.T, f: ^E2E, pool: ^Pool, result: ^Client_Result, 
 // producer, each followed by an ordinary exchange on the same lane.
 @(test)
 e2e_failed_upload_source_stays_on_its_stream :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -347,7 +349,6 @@ e2e_failed_upload_source_stays_on_its_stream :: proc(t: ^testing.T) {
 // followed by an ordinary exchange on the same lane.
 @(test)
 e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -419,7 +420,6 @@ e2e_handler_and_producer_failures_stay_on_their_stream :: proc(t: ^testing.T) {
 // exchange that ends normally carries no code.
 @(test)
 e2e_response_reset_keeps_the_peer_code :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -470,7 +470,6 @@ response_reset_hook :: proc(f: ^E2E) {
 // the server already reset (RFC 9000 section 3.5).
 @(test)
 e2e_response_reset_mid_upload_cancels_the_request :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 	f.hook = response_reset_hook
@@ -530,7 +529,6 @@ e2e_response_reset_mid_upload_cancels_the_request :: proc(t: ^testing.T) {
 // for the field section): the response arrives and the lane goes on.
 @(test)
 e2e_early_response_to_an_upload_is_delivered :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -594,4 +592,206 @@ e2e_early_response_to_an_upload_is_delivered :: proc(t: ^testing.T) {
 	e2e_expect_idle(t, f, pool, "after refused uploads")
 	testing.expect_value(t, f.calls, 11)
 	testing.expect_value(t, f.listener.admitted, u64(1))
+}
+
+// A blocking lane whose read source has the next chunk at once, and the
+// stream credit to send it, goes on pulling instead of waiting out its 40 ms
+// receive timeout between chunks: a source of 7-octet chunks moved about
+// 7 KB in 30 s that way on a loaded host, and the server's request budget
+// reset it. The server is held still (no ACK comes) until the client read
+// the whole source, so every receive the lane makes meanwhile would time
+// out; counted (Client.upload_ready_waits), not timed.
+E2E_Pull_Pause :: struct {
+	source: ^E2E_Upload,
+	armed:  bool,
+	waited: bool,
+}
+
+e2e_pull_pause_hook :: proc(f: ^E2E) {
+	pause := cast(^E2E_Pull_Pause)f.hook_data
+	if !sync.atomic_load(&pause.armed) || pause.waited {
+		return
+	}
+	pause.waited = true
+	// A hang guard only: the client reads the whole source while the server
+	// says nothing.
+	for started := time.tick_now(); time.tick_since(started) < 30 * time.Second; {
+		if sync.atomic_load(&pause.source.at) >= pause.source.total {
+			break
+		}
+		time.sleep(time.Millisecond)
+	}
+}
+
+@(test)
+e2e_blocking_lane_pulls_a_ready_source_without_waiting_in_receive :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	CHUNKS :: 100
+	CHUNK :: 7
+	f := new(E2E)
+	defer free(f)
+	source := E2E_Upload {
+		total    = CHUNKS * CHUNK,
+		chunk    = CHUNK,
+		fail_at  = -1,
+		short_at = -1,
+	}
+	pause := E2E_Pull_Pause {
+		source = &source,
+	}
+	f.hook, f.hook_data = e2e_pull_pause_hook, &pause
+
+	if !e2e_start(t, f) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	result := new(Client_Result)
+	defer free(result)
+	// The handshake first, on a server that is not held.
+	e2e_exchange(f, pool, {method = "GET", target = "/fix/10"}, result = result)
+	testing.expectf(t, result.error == .None && result.status == 200, "warm-up: %v %d", result.error, result.status)
+	lane: ^Client
+	for &slot in pool.slots {
+		if slot.client != nil {
+			lane = slot.client
+		}
+	}
+	if !testing.expect(t, lane != nil, "the warm-up left a lane") {
+		return
+	}
+
+	upload := Upload_Source {
+		data           = &source,
+		read           = e2e_upload_read,
+		content_length = CHUNKS * CHUNK,
+	}
+	data := make([]u8, CHUNKS * CHUNK)
+	defer delete(data)
+	e2e_fill(data, 0, 9)
+	sync.atomic_store(&pause.armed, true)
+	e2e_exchange(f, pool, {method = "POST", target = "/sum", upload = &upload}, budget = 60 * time.Second, result = result)
+	e2e_upload_check(t, result, "chunked source", CHUNKS * CHUNK, e2e_sum(data))
+	testing.expect(t, pause.waited, "the server was held while the client read")
+	testing.expect_value(t, source.reads, CHUNKS)
+	testing.expectf(t, lane.upload_ready_waits == 0, "the lane waited out its receive timeout %d times with a chunk ready to read", lane.upload_ready_waits)
+}
+
+// The server of e2e_blocking_lane_waits_once_the_peer_closed_under_an_upload:
+// once the request stream opened it writes the first octets of a HEADERS frame on
+// the request stream, and once the client acknowledged them it closes the
+// connection with H3_NO_ERROR, so the client holds a response it can never
+// complete while its read source still has octets to give.
+E2E_Close_Under_Upload :: struct {
+	step:   int,
+	closed: bool,
+	// Turns the client lane ran after the close (its cancel callback, which
+	// client_pump calls on every turn).
+	turns:  int,
+}
+
+e2e_close_under_upload_hook :: proc(f: ^E2E) {
+	s := cast(^E2E_Close_Under_Upload)f.hook_data
+	if s.step == 2 {
+		return
+	}
+	live: ^Live
+	for p in f.listener.peers {
+		if p != nil && p.adopted && !p.dead {
+			live = live_of(p)
+		}
+	}
+	if live == nil {
+		return
+	}
+	// The handler runs only once the whole body arrived: the connection's
+	// stream slot tells that the request began.
+	began := false
+	for &slot in live.in_streams {
+		began ||= slot.used && slot.id == 0
+	}
+	if !began {
+		return
+	}
+	switch s.step {
+	case 0:
+		// HEADERS, a length of 32, and 3 of those octets.
+		partial := []u8{0x01, 32, 0x00, 0x00, 0xc0 | 25}
+		wrote, e := bounded_stream_write(&live.transport, 0, partial, false)
+		assert(wrote == len(partial) && e == .None)
+		s.step = 1
+	case 1:
+		if acknowledged, _ := quic.send_acknowledged(&live.transport, 0); acknowledged {
+			live_close_notify(live, .H3_No_Error)
+			live.reason = "test close"
+			live.dead = true
+			s.step = 2
+			sync.atomic_store(&s.closed, true)
+		}
+	}
+}
+
+// Turns a lane may take after the close: one receive timeout (40 ms) each,
+// over the exchange's budget below, is some 125; a lane that spins without
+// waiting takes thousands even on a loaded host.
+E2E_CLOSED_TURNS_MAX :: 1000
+
+// A blocking lane whose read source has octets left, when the server closes
+// cleanly with a response it can never complete in the lane's buffer: the
+// drive has nothing to send on a draining connection, and a lane that went
+// on taking its socket without waiting, because its source looked ready to
+// read, spun through the rest of the request's deadline. The lane waits in
+// receive between turns; counted (the request's cancel callback runs once a
+// turn), not timed.
+@(test)
+e2e_blocking_lane_waits_once_the_peer_closed_under_an_upload :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	f := new(E2E)
+	defer free(f)
+	server := E2E_Close_Under_Upload{}
+	f.hook, f.hook_data = e2e_close_under_upload_hook, &server
+
+	if !e2e_start(t, f) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	result := new(Client_Result)
+	defer free(result)
+	source := E2E_Upload {
+		total    = 1 << 20,
+		chunk    = 7,
+		delay    = time.Millisecond,
+		fail_at  = -1,
+		short_at = -1,
+	}
+	upload := Upload_Source {
+		data           = &source,
+		read           = e2e_upload_read,
+		content_length = 1 << 20,
+	}
+	request := Client_Request {
+		method      = "POST",
+		target      = "/sum",
+		upload      = &upload,
+		cancel_data = &server,
+		cancel      = proc(data: rawptr) -> bool {
+			s := cast(^E2E_Close_Under_Upload)data
+			if sync.atomic_load(&s.closed) {
+				s.turns += 1
+			}
+			return false
+		},
+	}
+	e2e_exchange(f, pool, request, budget = 5 * time.Second, result = result)
+	fmt.eprintfln("closed under an upload: %d turns after the close, %v", server.turns, result.error)
+	testing.expect(t, sync.atomic_load(&server.closed), "the server closed under the upload")
+	testing.expectf(t, result.error != .None, "the exchange ended without its response: %v %q status %d", result.error, e2e_reason(result), result.status)
+	testing.expectf(t, server.turns < E2E_CLOSED_TURNS_MAX, "the lane took %d turns after the close without waiting in receive", server.turns)
 }

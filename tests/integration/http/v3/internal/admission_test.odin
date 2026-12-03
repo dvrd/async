@@ -28,14 +28,14 @@ admission_strangers :: proc(t: ^testing.T, sender: net.UDP_Socket, port, count: 
 @(private = "file")
 ADMISSION_WAIT :: 5 * time.Second
 
-// Reads what has reached sender and counts the Retry packets among it.
+// Reads what the listener sent to sender and counts the Retry packets among it.
 @(private = "file")
-admission_retries :: proc(sender: net.UDP_Socket) -> int {
+admission_retries :: proc(server: ^Server, sender: net.UDP_Socket) -> int {
 	count := 0
 
 	for {
 		packet: [4096]u8
-		n, _, error := net.recv_udp(sender, packet[:])
+		n, error := listener_reply_recv(server, sender, packet[:])
 
 		if error != nil || n <= 0 {
 			return count
@@ -57,7 +57,7 @@ admission_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> Clie
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 }
 
@@ -67,7 +67,6 @@ admission_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> Clie
 // timeout (LISTENER_EVICT_QUIET) and then takes the slot of one.
 @(test)
 h3_full_table_evicts_an_unfinished_handshake_for_a_new_client :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 40 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	probe: Retry_Probe
@@ -133,10 +132,10 @@ h3_full_table_evicts_an_unfinished_handshake_for_a_new_client :: proc(t: ^testin
 }
 
 @(test)
-h3_listener_limits_connections_per_address :: proc(t: ^testing.T) {
+h3_server_limits_connections_per_address :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	listener := new(Listener)
+	listener := new(Server)
 	defer free(listener)
 	listener.config = {
 		endpoint                    = {net.IP4_Loopback, 0},
@@ -165,7 +164,7 @@ h3_listener_limits_connections_per_address :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener_occupied(listener), 2)
 	testing.expect_value(t, listener.refused_address, u64(3))
 	testing.expect_value(t, listener.evicted, u64(0))
-	bad := new(Listener)
+	bad := new(Server)
 	defer free(bad)
 	bad.config = {
 		endpoint                    = {net.IP4_Loopback, 0},
@@ -183,7 +182,6 @@ h3_listener_limits_connections_per_address :: proc(t: ^testing.T) {
 // handshake that never proved the address. Connections that did are kept.
 @(test)
 h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 40 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	tokens: quic.Retry_Tokens
@@ -218,7 +216,7 @@ h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 
 	for (server.listener.admitted < 2 || retries < 3) && time.since(start) < ADMISSION_WAIT {
 		listener_step(&server.listener)
-		retries += admission_retries(sender)
+		retries += admission_retries(&server.listener, sender)
 		thread.yield()
 	}
 
@@ -270,7 +268,6 @@ h3_address_at_its_limit_yields_to_a_validated_client :: proc(t: ^testing.T) {
 // connection: an idle listener admits directly, a busy one challenges first.
 @(test)
 h3_retry_is_required_only_above_the_pressure_threshold :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 40 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	tokens: quic.Retry_Tokens
@@ -348,14 +345,14 @@ h3_retry_is_required_only_above_the_pressure_threshold :: proc(t: ^testing.T) {
 	testing.expect_value(t, validated, 1)
 	// Strangers above the threshold are answered with a Retry and hold nothing.
 	admitted := server.listener.admitted
-	_ = admission_retries(sender)
+	_ = admission_retries(&server.listener, sender)
 	admission_strangers(t, sender, port, 3, 'd')
 	start = time.now()
 	retries := 0
 
 	for retries < 3 && time.since(start) < ADMISSION_WAIT {
 		listener_step(&server.listener)
-		retries += admission_retries(sender)
+		retries += admission_retries(&server.listener, sender)
 		thread.yield()
 	}
 

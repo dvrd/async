@@ -1191,6 +1191,72 @@ tls12_server_hello_after_retry_is_refused :: proc(t: ^testing.T) {
 	}
 }
 
+// RFC 8446 section 4.2.10: a server that negotiates TLS 1.2 ignored the
+// early_data extension, which rejects the early data offered with the PSK.
+// The connection records the rejection, so the caller's one effect for this
+// handshake is deferred by connection_early_data_apply and run by
+// connection_early_data_fallback, as after any other rejection.
+@(test)
+tls12_server_hello_rejects_offered_early_data :: proc(t: ^testing.T) {
+	storage: [512]u8
+	exts := [?]u8{0, 23, 0, 0, 0xff, 1, 0, 1, 0}
+	wire := tls12_test_server_hello(storage[:], exts[:])
+	policy := Early_Data_Policy {
+		allow = proc(method: string) -> bool {return method == "GET"},
+	}
+	for offered in ([]bool{false, true}) {
+		conn := new(Conn)
+		defer free(conn)
+		conn.phase = .Awaiting_Server_Hello
+		conn.config.server_name = "fixture.test"
+		conn.config.early_data = &policy
+		conn.early_offered = offered
+		testing.expect_value(t, tls12_server_hello_accept(conn, wire), nil)
+		testing.expect(t, conn.tls12.negotiated)
+		testing.expect_value(t, conn.early_rejected, offered)
+		testing.expect(t, !conn.early_accepted)
+		count := 0
+		effect :: proc(user: rawptr) {(cast(^int)user)^ += 1}
+		if offered {
+			testing.expect_value(t, connection_early_data_apply(conn, "GET", effect, &count), Early_Data_Result.Deferred)
+			testing.expect_value(t, count, 0)
+			testing.expect_value(t, connection_early_data_fallback(conn, "GET", effect, &count), Early_Data_Result.Applied)
+			testing.expect_value(t, count, 1)
+			testing.expect_value(t, connection_early_data_fallback(conn, "GET", effect, &count), Early_Data_Result.None)
+		} else {
+			// Nothing was offered: there is no effect to apply or fall back to.
+			testing.expect_value(t, connection_early_data_apply(conn, "GET", effect, &count), Early_Data_Result.Refused)
+			testing.expect_value(t, connection_early_data_fallback(conn, "GET", effect, &count), Early_Data_Result.Refused)
+			testing.expect_value(t, count, 0)
+		}
+	}
+}
+
+// Cipher_Suite names the TLS 1.3 suites and its tables are indexed by every
+// member: the parameters of a TLS 1.2 connection leave cipher_suite zero and
+// keep the TLS 1.2 suite in tls12.cipher, which Connection_State reports as
+// tls12_cipher_suite.
+@(test)
+tls12_parameters_keep_cipher_suite_in_range :: proc(t: ^testing.T) {
+	conn := new(Conn)
+	defer free(conn)
+	conn.tls12.negotiated = true
+	conn.tls12.cipher = TLS12_ECDHE_ECDSA_AES128_GCM_SHA256
+	for i in 0 ..< 32 {conn.tls12.server_random[i] = u8(i)}
+	parameters := tls12_server_parameters(conn)
+	testing.expect_value(t, parameters.version, TLS12_VERSION)
+	testing.expect_value(t, parameters.cipher_suite, Cipher_Suite(0))
+	testing.expect(t, !cipher_suite_known(parameters.cipher_suite))
+	testing.expect(t, parameters.random == conn.tls12.server_random)
+	conn.server_parameters = parameters
+	conn.phase = .Established
+	conn.handshake_complete = true
+	state := connection_state(conn)
+	testing.expect_value(t, state.version, TLS12_VERSION)
+	testing.expect_value(t, state.cipher_suite, Cipher_Suite(0))
+	testing.expect_value(t, state.tls12_cipher_suite, TLS12_ECDHE_ECDSA_AES128_GCM_SHA256)
+}
+
 // An established TLS 1.2 connection reading wire with the all-zero key.
 renegotiation_test_read :: proc(t: ^testing.T, wire: []u8) -> (string, Error) {
 	state := Bytes_Test_Transport {
@@ -1213,9 +1279,12 @@ renegotiation_test_read :: proc(t: ^testing.T, wire: []u8) -> (string, Error) {
 	return strings.clone(string(storage[:n]), context.temp_allocator), err
 }
 
-// RFC 5246 section 7.4.1.1: a client may refuse renegotiation. This one never
-// renegotiates: a HelloRequest or a ChangeCipherSpec after the handshake ends
-// the connection, while an application_data record is read.
+// RFC 5246 section 7.4.1.1: a client may refuse renegotiation, and "may
+// ignore" the HelloRequest that asks for it. This one never renegotiates: a
+// HelloRequest (type 0, empty body) is dropped and the read goes on to the
+// data behind it, as Go's client declines without ending the connection;
+// any other handshake message, or a ChangeCipherSpec, after the handshake
+// ends the connection while an application_data record is read.
 @(test)
 tls12_renegotiation_after_the_handshake_is_refused :: proc(t: ^testing.T) {
 	tx: TLS12_Record_Protection
@@ -1228,12 +1297,29 @@ tls12_renegotiation_after_the_handshake_is_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, nil)
 	testing.expect_value(t, read, "data")
 
-	// HelloRequest: type 0, empty body, under the current key.
+	// HelloRequest: type 0, empty body, under the current key, then data.
 	tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})
 	n, e = tls12_record_seal(&tx, wire[:], .Handshake, []u8{0, 0, 0, 0})
 	testing.expect_value(t, e, nil)
-	_, err = renegotiation_test_read(t, wire[:n])
-	testing.expect_value(t, err, Error(.Invalid_Post_Handshake))
+	then: [64]u8
+	m, de := tls12_record_seal(&tx, then[:], .Application_Data, transmute([]u8)string("after"))
+	testing.expect_value(t, de, nil)
+	both: [dynamic]u8
+	defer delete(both)
+	append(&both, ..wire[:n])
+	append(&both, ..then[:m])
+	read, err = renegotiation_test_read(t, both[:])
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, read, "after")
+
+	// A HelloRequest with a body, or any other handshake message, is invalid.
+	for message in ([][]u8{{0, 0, 0, 1, 0}, {1, 0, 0, 0}, {0, 0, 0}}) {
+		tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})
+		n, e = tls12_record_seal(&tx, wire[:], .Handshake, message)
+		testing.expect_value(t, e, nil)
+		_, err = renegotiation_test_read(t, wire[:n])
+		testing.expectf(t, err == Error(.Invalid_Post_Handshake), "% x: %v", message, err)
+	}
 
 	// ChangeCipherSpec under the current key, and in plaintext.
 	tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})

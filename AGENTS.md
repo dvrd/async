@@ -1,5 +1,27 @@
 # Working on async
 
+Beautiful is better than ugly.
+Explicit is better than implicit.
+Simple is better than complex.
+Complex is better than complicated.
+Flat is better than nested.
+Sparse is better than dense.
+Readability counts.
+Special cases aren't special enough to break the rules.
+Although practicality beats purity.
+Errors should never pass silently.
+Unless explicitly silenced.
+In the face of ambiguity, refuse the temptation to guess.
+There should be one-- and preferably only one --obvious way to do it.
+Although that way may not be obvious at first unless you're Dutch.
+Now is better than never.
+Although never is often better than *right* now.
+If the implementation is hard to explain, it's a bad idea.
+If the implementation is easy to explain, it may be a good idea.
+Namespaces are one honking great idea -- let's do more of those!
+
+our style is available in `TIGER_STYLE.md`
+
 async is the task scheduler, reactor, sockets, TLS bridge and offload pool used by the Saba web server. The runtime (scheduler, reactor, sockets, resolver) lives in `shared:async/runtime` (`src/runtime`) and `shared:async` re-exports the names a consumer needs from it (the internals stay public in `shared:async/runtime`). It also carries the protocol modules built on them: `tls`, `quic`, `http`, `websocket`, `compress`, `budget` (resource scopes and the allocator that charges them) and `owned` (owned byte chunks and queues), each imported as `shared:async/<module>`. This file describes how a change travels from a worktree to a published version.
 
 ```
@@ -11,6 +33,8 @@ worktree branch ──rebase, fast-forward──▶ develop ──pull request, 
 - Packages under `src/` are capsules with layers (`docs/architecture.md`); `task test` fails on an import that breaks them.
 - Consumers such as Saba and surf import `shared:async` alone: the root re-exports what they need and composes the capsules into facades, up to one HTTP server (`src/server.odin`) and one HTTP client (`src/client.odin`). A name a consumer needs belongs in the root, not in a new `shared:async/<package>` import. `tests/e2e/consumer/` is a consumer program; `task test` fails when it imports `shared:async/<package>` or reaches into `src/`. `docs/migration.md` lists what Saba and surf still import.
 - The API rules (nothing public is made private; the root covers the common case) are in `docs/architecture.md`; the README is the consumer's entry point.
+- Never make a procedure, type, constant or file private (`@(private)`, `@(private="file")`). It has no benefit and only brings problems: tests and hosts lose access, code gets duplicated to work around it, and the next change has to undo it. If a name is confusing, rename, move or document it; never hide it.
+- The code style is `TIGER_STYLE.md` as this repository applies it: `task style:check` enforces it on `src/` (and `task test` runs it), and `task style` rewrites a file into it.
 - The library builds only against the Odin fork at `~/dev/oss/Odin`. `odin` on `PATH` must be that compiler, or set `ODIN` to it. The modules still take `core:net` (including its `Async_Connection` types), `core:crypto/x509` and `core:encoding/pem` from the fork, which changes often, uncommitted work included: when a suite stops compiling, look at the fork's `core/net` first.
 - Change only this repository. The fork, Saba, surf and other projects have their own owners: describe a change they need instead of making it.
 - `task test` runs every suite. `docs/testing.md` explains the layout and the narrower runs (`task test:odin -- --package tls`, `--unit`, `--integration`, `--e2e`).

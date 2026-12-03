@@ -112,9 +112,8 @@ probe_resume :: proc(data: rawptr) -> Resume_Result {
 		assert(lookup == nil)
 		before: [size_of(Waiter)]u8
 		copy(before[:], (cast(^[size_of(Waiter)]u8)slot)[:])
-		active, at, previous, next :=
-			n.task.timer_active, n.task.timer_deadline, n.task.timer_previous, n.task.timer_next
-		timers := n.runtime.reactor.timers
+		active, at, heap_index := n.task.timer_active, n.task.timer_deadline, n.task.timer_heap_index
+		heap_length := n.runtime.reactor.timer_count
 		sync.unlock(&n.runtime.reactor.mu)
 		sync.lock(&n.track.mutex)
 		allocations, frees := n.track.total_allocation_count, n.track.total_free_count
@@ -132,9 +131,8 @@ probe_resume :: proc(data: rawptr) -> Resume_Result {
 		assert(
 			n.task.timer_active == active &&
 			n.task.timer_deadline == at &&
-			n.task.timer_previous == previous &&
-			n.task.timer_next == next &&
-			n.runtime.reactor.timers == timers,
+			n.task.timer_heap_index == heap_index &&
+			n.runtime.reactor.timer_count == heap_length,
 		)
 		sync.unlock(&n.runtime.reactor.mu)
 	case 1, 2:

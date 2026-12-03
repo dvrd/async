@@ -11,7 +11,6 @@ import "core:time"
 
 @(test)
 h3_peer_get :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
 	cert_buf: [512]u8
 	body_buf: [64]u8
 	port, cert, want, ok := h3_peer_env(cert_buf[:], body_buf[:])
@@ -23,7 +22,7 @@ h3_peer_get :: proc(t: ^testing.T) {
 		return
 	}
 	defer h3_roots_free(roots)
-	deadline := time.time_add(time.now(), 8 * time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	result := client_exchange_request(
 		{net.parse_address("127.0.0.1"), port},
 		"127.0.0.1",
@@ -41,7 +40,6 @@ h3_peer_get :: proc(t: ^testing.T) {
 
 @(test)
 h3_peer_bad_cert :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
 	cert_buf: [512]u8
 	body_buf: [64]u8
 	port, _, _, ok := h3_peer_env(cert_buf[:], body_buf[:])
@@ -58,7 +56,7 @@ h3_peer_bad_cert :: proc(t: ^testing.T) {
 		return
 	}
 	defer h3_roots_free(roots)
-	deadline := time.time_add(time.now(), 8 * time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	result := client_exchange_request(
 		{net.parse_address("127.0.0.1"), port},
 		"127.0.0.1",
@@ -73,7 +71,6 @@ h3_peer_bad_cert :: proc(t: ^testing.T) {
 
 @(test)
 h3_peer_udp_blocked :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
 	cert_buf: [512]u8
 	body_buf: [64]u8
 	_, cert, _, ok := h3_peer_env(cert_buf[:], body_buf[:])
@@ -100,7 +97,6 @@ h3_peer_udp_blocked :: proc(t: ^testing.T) {
 
 @(test)
 h3_peer_pool :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
 	cert_buf: [512]u8
 	body_buf: [64]u8
 	port, cert, want, ok := h3_peer_env(cert_buf[:], body_buf[:])
@@ -114,7 +110,7 @@ h3_peer_pool :: proc(t: ^testing.T) {
 	defer h3_roots_free(roots)
 	pool: Pool
 	defer pool_close(&pool)
-	deadline := time.time_add(time.now(), 8 * time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	endpoint := net.Endpoint{net.parse_address("127.0.0.1"), port}
 	view := roots.roots[:roots.count]
 	first := pool_exchange_request(&pool, endpoint, "127.0.0.1", h3_get_request(endpoint, "127.0.0.1", "/"), view, deadline)
@@ -138,7 +134,6 @@ h3_peer_pool :: proc(t: ^testing.T) {
 
 @(test)
 h3_peer_loss :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
 	cert_buf: [512]u8
 	body_buf: [64]u8
 	port, cert, want, ok := h3_peer_env(cert_buf[:], body_buf[:])
@@ -171,7 +166,7 @@ h3_peer_loss :: proc(t: ^testing.T) {
 	job := H3_Job {
 		endpoint = relay_ep,
 		roots    = roots.roots[:roots.count],
-		deadline = time.time_add(time.now(), 8 * time.Second),
+		deadline = time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	}
 
 	worker := thread.create_and_start_with_poly_data(&job, h3_job_exchange)

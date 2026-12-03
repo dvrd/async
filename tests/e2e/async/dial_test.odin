@@ -44,7 +44,6 @@ resolver_resume :: proc(data: rawptr) -> async.Resume_Result {
 
 resolve_once :: proc(r: ^async.Runtime, config: async.Dial_Config) -> (result: [4]net.Endpoint, count: int, error: async.Error) {
 	p := new(Resolver, runtime.heap_allocator())
-	defer free(p, runtime.heap_allocator())
 	p.r, p.config = r, config
 	p.task = {
 		data    = p,
@@ -52,7 +51,12 @@ resolve_once :: proc(r: ^async.Runtime, config: async.Dial_Config) -> (result: [
 		on_done = proc(data: rawptr) {sync.post(&(cast(^Resolver)data).finished)},
 	}
 	assert(async.spawn(r, &p.task) == nil)
-	assert(sync.sema_wait_with_timeout(&p.finished, 10 * time.Second))
+	// A hang guard: past it the resolver task still runs, so p is left to it
+	// and the caller sees .Deadline_Exceeded.
+	if !sync.sema_wait_with_timeout(&p.finished, 60 * time.Second) {
+		return {}, 0, .Deadline_Exceeded
+	}
+	defer free(p, runtime.heap_allocator())
 
 	return p.addresses, p.count, p.error
 }
@@ -196,7 +200,7 @@ dial_races_past_a_silent_address :: proc(t: ^testing.T) {
 	allocator := runtime.heap_allocator()
 	r: async.Runtime
 	new_runtime(&r)
-	listener, listen_error := net.listen_tcp({net.IP6_Loopback, 0})
+	listener, listen_error := e2e_listen_tcp({net.IP6_Loopback, 0})
 	if listen_error != nil {
 		testing.fail_now(t, "no IPv6 loopback listener")
 	}
@@ -222,7 +226,7 @@ dial_races_past_a_silent_address :: proc(t: ^testing.T) {
 	start := time.tick_now()
 	peer_dial(client, &r)
 
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	elapsed := time.tick_since(start)
 	testing.expect_value(t, accept_error, net.Accept_Error.None)
 	if accept_error == .None {
@@ -280,7 +284,7 @@ dial_tls_to_accept :: proc(t: ^testing.T) {
 	}
 	peer_dial(client, &r)
 
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	server := new(Peer, allocator)
 	defer free(server, allocator)
@@ -333,7 +337,7 @@ dial_policy_rejects_loopback :: proc(t: ^testing.T) {
 	testing.expect(t, client.quiescent_at_done)
 
 	assert(net.set_blocking(listener, false) == nil)
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	testing.expect_value(t, accept_error, net.Accept_Error.Would_Block)
 	if accept_error == .None {
 		net.close(accepted)
@@ -371,7 +375,7 @@ dial_handshake_deadline :: proc(t: ^testing.T) {
 	start := time.tick_now()
 	peer_dial(client, &r)
 
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	defer net.close(accepted)
 
@@ -413,7 +417,7 @@ dial_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 		tls = async.Dial_TLS{server_name = SERVER_NAME, root_cas = roots},
 	}
 	peer_dial(client, &r)
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	server := new(Peer, allocator)
 	defer free(server, allocator)
@@ -434,10 +438,14 @@ dial_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 // Dial_TLS.roots = nil means the platform's roots, as documented: the dial
 // reaches the handshake and fails because the platform does not trust the
 // synthetic certificate (an unknown CA), not before the dial with an
-// Invalid_Config for the omitted trust.
+// Invalid_Config for the omitted trust. The waits are hang guards: the first
+// use in a process loads the platform's roots through Security.framework's
+// trust daemon, which every process on the host shares; it took 0.1 to 0.35 s
+// alone and 8 to 10 s with 30 test processes loading at once, past the 10 s
+// the waits, the dial's deadline and the server's handshake bound were.
 @(test)
 dial_nil_roots_use_the_platform_roots :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 150 * time.Second)
 	allocator := runtime.heap_allocator()
 	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
 	assert(store_error == nil)
@@ -454,17 +462,23 @@ dial_nil_roots_use_the_platform_roots :: proc(t: ^testing.T) {
 		port = port,
 		tls = async.Dial_TLS{server_name = SERVER_NAME, root_cas = nil},
 	}
+	// The dial's own deadline: past the trust store load too.
+	client.timeout = 60 * time.Second
 	peer_dial(client, &r)
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	server := new(Peer, allocator)
 	defer free(server, allocator)
 	server.role = .Accept_TLS
-	server.accept = {certificates = {store}}
+	// The server's handshake bound (10 s by default) is past the trust store
+	// load too: a client still loading its roots is not done with its
+	// handshake, and the server ended it at 10 s (TLS Internal_Error at the
+	// client after some 11.5 s).
+	server.accept = {certificates = {store}, handshake_timeout = 60 * time.Second}
 	peer_accept(server, &r, accepted)
 
-	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
-	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 60 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 60 * time.Second))
 	testing.expectf(t, async.is_network_error(client.finish_error), "dial_finish: %v", client.finish_error)
 	testing.expectf(
 		t,
@@ -509,7 +523,7 @@ dial_tls_to_a_plaintext_http_server_fails_at_once :: proc(t: ^testing.T) {
 	start := time.tick_now()
 	peer_dial(client, &r)
 
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	defer net.close(accepted)
 	answer := "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

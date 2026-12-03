@@ -1294,6 +1294,58 @@ h3_client_tunnel_frame_over_the_local_cap_fails_only_the_tunnel :: proc(t: ^test
 	}
 }
 
+// A CONNECT response head that passes the 8192-octet cap but, with its
+// 3-octet frame header, cannot fit the 8192-octet stream buffer (8190 to 8192
+// octets) is decided on its header: the tunnel fails, as a larger head does,
+// instead of the buffer filling and the connection ending with Body_Limit.
+// One that fits (8189 octets) waits for its payload.
+@(test)
+h3_client_tunnel_head_that_cannot_fit_the_buffer_fails_only_the_tunnel :: proc(t: ^testing.T) {
+	for length in ([]int{8189, 8190, 8191, 8192}) {
+		c := new(Client)
+		defer free(c)
+		tunnel := new(Client_Connect)
+		defer free(tunnel)
+		tunnel.owner = c
+		c.tunnels[0] = tunnel
+		s := &c.streams[0]
+		s.used = true
+		s.message.class = .Request
+		// HEADERS, a two-octet length varint, and the first payload octets.
+		wire := [8]u8{u8(FRAME_HEADERS), 0x40 | u8(length >> 8), u8(length), 0, 0, 0, 0, 0}
+		s.n = copy(s.buf[:], wire[:])
+		handled, ok := extended_client_receive(c, s)
+		fits := length <= len(s.buf) - 3
+		testing.expectf(t, handled && ok && !c.dead, "%d: connection ended", length)
+		testing.expectf(t, tunnel.stream.failed != fits && tunnel.stream.cancelled != fits, "%d: tunnel failed %v, expected %v", length, tunnel.stream.failed, !fits)
+		testing.expectf(t, s.discard != fits, "%d: discard %v", length, s.discard)
+	}
+}
+
+// A PUSH_PROMISE on a CONNECT stream is refused on its type: this client
+// never sends MAX_PUSH_ID, so the connection closes with H3_ID_ERROR whatever
+// the frame's length (RFC 9114 section 7.2.5), a payload that would never fit
+// the stream buffer included.
+@(test)
+h3_client_tunnel_push_promise_closes_the_connection_before_its_payload :: proc(t: ^testing.T) {
+	// Length 2 with the whole payload, and length 16384 with its first octet.
+	for wire, i in ([][]u8{{u8(FRAME_PUSH_PROMISE), 0x02, 0x00, 0x00}, {u8(FRAME_PUSH_PROMISE), 0x80, 0x00, 0x40, 0x00, 0x00}}) {
+		c := new(Client)
+		defer free(c)
+		tunnel := new(Client_Connect)
+		defer free(tunnel)
+		tunnel.owner = c
+		c.tunnels[0] = tunnel
+		s := &c.streams[0]
+		s.used = true
+		s.message.class = .Request
+		s.n = copy(s.buf[:], wire)
+		handled, ok := extended_client_receive(c, s)
+		testing.expectf(t, handled && !ok && c.dead && c.err == .Protocol, "%d: ok %v dead %v", i, ok, c.dead)
+		testing.expectf(t, string(c.reason_buf[:c.reason_len]) == "push promise", "%d: %q", i, string(c.reason_buf[:c.reason_len]))
+	}
+}
+
 // A DATA frame header that ends exactly where the octets read so far end is
 // a wait for input, not a tunnel queue without room: reported as blocked, the
 // stream would never be read again.
@@ -1360,6 +1412,41 @@ h3_client_tunnel_ignores_content_length_in_a_2xx_connect_response :: proc(t: ^te
 			tunnel.stream.cancelled,
 		)
 	}
+}
+
+@(test)
+h3_client_tunnel_rejects_status_101_before_a_later_success :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
+	defer qpack_transport_destroy(&c.qpack)
+	tunnel := new(Client_Connect)
+	defer free(tunnel)
+	tunnel.owner = c
+	c.tunnels[0] = tunnel
+	s := &c.streams[0]
+	s.used = true
+	s.message.class = .Request
+
+	first: [64]u8
+	second: [64]u8
+	fields_101 := [?]Field{{":status", "101", false}}
+	fields_200 := [?]Field{{":status", "200", false}}
+	first_n, first_error, _ := headers_encode(&c.enc, 0, first[:], fields_101[:], .Response)
+	assert(first_error == nil)
+	second_n, second_error, _ := headers_encode(&c.enc, 0, second[:], fields_200[:], .Response)
+	assert(second_error == nil)
+	frame_n, frame_error := frame_encode(s.buf[:], FRAME_HEADERS, first[:first_n])
+	assert(frame_error == nil)
+	second_frame_n, second_frame_error := frame_encode(s.buf[frame_n:], FRAME_HEADERS, second[:second_n])
+	assert(second_frame_error == nil)
+	s.n = frame_n + second_frame_n
+
+	handled, ok := extended_client_receive(c, s)
+	testing.expect(t, handled && ok && !c.dead, "the tunnel response ended the connection")
+	testing.expect(t, !tunnel.ready && !tunnel.stream.accepted, "status 101 opened the tunnel")
+	testing.expect(t, tunnel.stream.failed && tunnel.stream.cancelled, "status 101 did not fail and reset the tunnel")
+	testing.expect(t, s.discard && s.parsed == s.n, "the later status 200 was not discarded")
 }
 
 // An exchange in flight holds its lane whether or not it was begun with a
@@ -1515,4 +1602,172 @@ h3_client_without_stream_credit_refuses_the_request_at_once :: proc(t: ^testing.
 	for stream in c.streams {
 		testing.expect(t, !stream.used, "a stream slot was taken")
 	}
+}
+
+// pool_lanes_held: true only when every lane the pool may keep is in use and
+// held; a free slot, or one lane nobody holds, leaves room.
+@(test)
+pool_lanes_held_needs_every_lane_held :: proc(t: ^testing.T) {
+	pool := new(Pool)
+	defer free(pool)
+	testing.expect(t, !pool_lanes_held(nil))
+	pool.config.max_lanes = 2
+	testing.expect(t, !pool_lanes_held(pool), "an empty pool")
+	pool.slots[0].used, pool.slots[0].holds = true, 1
+	testing.expect(t, !pool_lanes_held(pool), "a free slot")
+	pool.slots[1].used = true
+	testing.expect(t, !pool_lanes_held(pool), "a lane nobody holds")
+	pool.slots[1].holds = 2
+	testing.expect(t, pool_lanes_held(pool), "both lanes held")
+	// Slots past max_lanes do not count.
+	pool.config.max_lanes = 3
+	testing.expect(t, !pool_lanes_held(pool), "a third slot free")
+	pool.config.max_lanes = 0
+	testing.expect_value(t, DEFAULT_POOL_LANES, 4)
+	testing.expect(t, !pool_lanes_held(pool), "the default of four lanes")
+}
+
+// A lane counts as stale for a new request once it has been quiet for the
+// negotiated idle timeout less one PTO (RFC 9000 section 10.1.2): with a PTO
+// of 325 ms (RTT 100 ms, deviation 50 ms, max_ack_delay 25 ms) a 400 ms
+// timeout leaves 75 ms. A PTO of the timeout or more makes every lane stale.
+@(test)
+client_idle_stale_leaves_a_pto_before_the_negotiated_timeout :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.adopted = true
+	testing.expect(t, quic.idle_configure(&c.transport.idle, 400, 30_000, 1000))
+	c.transport.model.initialized = true
+	c.transport.model.granularity = 1
+	c.transport.model.smoothed_rtt = 100
+	c.transport.model.rttvar = 50
+	c.transport.model.max_ack_delay = 25
+	testing.expect_value(t, quic.recovery_base_pto(&c.transport.model), i64(325))
+	testing.expect(t, !client_idle_stale(c, 1000 + 74), "quiet for 74 ms")
+	testing.expect(t, client_idle_stale(c, 1000 + 75), "quiet for 75 ms")
+
+	c.transport.model.smoothed_rtt = 400
+	testing.expect(t, client_idle_stale(c, 1000), "a PTO past the timeout")
+
+	c.transport.idle.local_ms = 0
+	c.transport.idle.peer_ms = 0
+	testing.expect(t, !client_idle_stale(c, 1_000_000), "no idle timeout")
+}
+
+// pool_exchange_retry_allowed sends a request again only from a reused lane
+// that was lost, before any response octet (an interim head included), when the request never reached
+// the wire, or reached it unacknowledged with an idempotent method and a body
+// that can be sent again, and only within its deadline and uncancelled.
+@(test)
+pool_exchange_retry_allowed_only_for_a_request_the_server_cannot_have_read :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.lost = true
+	c.dead = true
+	result := new(Client_Result)
+	defer free(result)
+	result.sent = true
+	get := Client_Request {
+		method = "GET",
+	}
+	later := time.time_add(time.now(), time.Minute)
+	testing.expect(t, pool_exchange_retry_allowed(c, true, get, later, result), "a GET on a lost reused lane")
+	testing.expect(t, !pool_exchange_retry_allowed(c, false, get, later, result), "a new lane")
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, time.time_add(time.now(), -time.Second), result), "past its deadline")
+
+	post := Client_Request {
+		method = "POST",
+	}
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, post, later, result), "a POST that reached the wire")
+	result.sent = false
+	testing.expect(t, pool_exchange_retry_allowed(c, true, post, later, result), "a POST that never left")
+	result.sent = true
+
+	c.request_acknowledged = true
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, later, result), "the server acknowledged it")
+	c.request_acknowledged = false
+
+	result.status = 200
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, later, result), "a response arrived")
+	result.status = 0
+
+	// An interim head (100 or 103) shows the server read the request.
+	c.informational = 1
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, later, result), "an interim response arrived")
+	c.informational = 0
+
+	source: Upload_Source
+	upload := get
+	upload.upload = &source
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, upload, later, result), "an upload source")
+
+	cancelled := get
+	cancelled.cancel = proc(data: rawptr) -> bool {return true}
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, cancelled, later, result), "cancelled")
+
+	c.lost = false
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, later, result), "a lane that failed otherwise")
+}
+
+// The methods RFC 9110 section 9.2.2 calls idempotent are, and no other.
+@(test)
+client_method_idempotent_follows_rfc_9110 :: proc(t: ^testing.T) {
+	for method in ([]string{"GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"}) {
+		testing.expect(t, client_method_idempotent(method), method)
+	}
+
+	for method in ([]string{"POST", "PATCH", "CONNECT", "get", ""}) {
+		testing.expect(t, !client_method_idempotent(method), method)
+	}
+}
+
+// What the peer acknowledged of the request in flight is noted as packets
+// arrive, and stays noted once the transport has forgotten the stream.
+@(test)
+client_request_acknowledged_note_latches_the_acknowledgement :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.want_id = 4
+	c.request_queued = true
+	client_request_acknowledged_note(c)
+	testing.expect(t, !c.request_acknowledged, "no stream record")
+
+	c.transport.bufs[0] = {
+		used = true,
+		id   = 4,
+		n    = 30,
+	}
+	client_request_acknowledged_note(c)
+	testing.expect(t, !c.request_acknowledged, "nothing acknowledged")
+
+	c.transport.bufs[0].send_base = 10
+	client_request_acknowledged_note(c)
+	testing.expect(t, c.request_acknowledged, "a prefix acknowledged")
+
+	c.transport.bufs[0] = {}
+	client_request_acknowledged_note(c)
+	testing.expect(t, c.request_acknowledged, "kept once the stream is forgotten")
+
+	client_lane_lost(c)
+	testing.expect(t, c.lost, "the lane is lost")
+}
+
+// A tunnel its lane's clean close detached with only the peer's FIN left is
+// not reported closed until connect_read has handed over the End.
+@(test)
+client_connect_step_lets_a_clean_close_s_end_be_read :: proc(t: ^testing.T) {
+	later := time.time_add(time.now(), time.Minute)
+	tunnel: Client_Connect
+	tunnel.ready = true
+	tunnel.error = .Peer_Closed
+	tunnel.stream.accepted = true
+	tunnel.stream.remote_fin = true
+	testing.expect_value(t, client_connect_step(&tunnel, later), Client_Error.None)
+	testing.expect_value(t, client_connect_step(&tunnel, later), Client_Error.None)
+
+	buffer: [8]u8
+	n, status := connect_read(&tunnel.stream, buffer[:])
+	testing.expect_value(t, n, 0)
+	testing.expect_value(t, status, Connect_IO_Status.End)
+	testing.expect_value(t, client_connect_step(&tunnel, later), Client_Error.Cancelled)
 }

@@ -182,14 +182,27 @@ h3_stream_admission :: proc(t: ^testing.T) {
 	testing.expect(t, test_error(stream_frame(&request, .Client, FRAME_MAX_PUSH_ID)) == .H3_Frame_Unexpected)
 	testing.expect(t, test_error(stream_frame(&request, .Server, FRAME_MAX_PUSH_ID)) == .H3_Frame_Unexpected)
 
-	for _ in 0 ..< MAX_INFORMATIONAL {
+	// MAX_INFORMATIONAL interim heads and the final one pass; one more
+	// HEADERS frame before the final head is past the bound.
+	for _ in 0 ..= MAX_INFORMATIONAL {
 		testing.expect(t, test_error(stream_frame(&request, .Client, FRAME_HEADERS)) == nil)
 	}
 
-	testing.expect_value(t, request.headers, MAX_INFORMATIONAL)
+	testing.expect_value(t, request.headers, MAX_INFORMATIONAL + 1)
 	saved := request
 	testing.expect(t, error_code(stream_frame(&request, .Client, FRAME_HEADERS)) == .H3_Excessive_Load)
 	testing.expect(t, request == saved)
+	// A configured bound replaces it.
+	request = Stream {
+		class             = .Request,
+		max_informational = 2,
+	}
+
+	for _ in 0 ..< 3 {
+		testing.expect(t, test_error(stream_frame(&request, .Client, FRAME_HEADERS)) == nil)
+	}
+
+	testing.expect(t, error_code(stream_frame(&request, .Client, FRAME_HEADERS)) == .H3_Excessive_Load)
 	request = Stream {
 		class = .Request,
 	}
@@ -736,6 +749,26 @@ h3_client_response_push_promise_closes_the_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(client.reason_buf[:client.reason_len]), "push promise")
 }
 
+// The promise is refused on its type: one whose payload (9000 octets) would
+// never fit the 8192-octet stream buffer closes the connection with
+// H3_ID_ERROR at once instead of waiting for input until the buffer is full
+// and failing the lane with Body_Limit, nothing sent.
+@(test)
+h3_client_response_push_promise_is_refused_before_its_payload :: proc(t: ^testing.T) {
+	client := new(Client)
+	defer free(client)
+	assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
+	defer qpack_transport_destroy(&client.qpack)
+	stream := &client.streams[0]
+	stream.used = true
+	stream.n = trailer_test_frame(client, stream.buf[:], []Field{{":status", "200", false}}, .Response)
+	// PUSH_PROMISE, length 9000 (0x2328), the push ID and a few octets.
+	stream.n += copy(stream.buf[stream.n:], []u8{u8(FRAME_PUSH_PROMISE), 0x63, 0x28, 0x00, 0x00, 0x00})
+	client_parse_response(client, stream)
+	testing.expect(t, client.dead && client.err == .Protocol)
+	testing.expect_value(t, string(client.reason_buf[:client.reason_len]), "push promise")
+}
+
 // A response whose content is longer or shorter than its Content-Length is
 // malformed (RFC 9114 section 4.1.2): the exchange fails with a protocol
 // error, and the connection lives on for the next one.
@@ -1223,6 +1256,31 @@ h3_section_check_request_malformed :: proc(t: ^testing.T) {
 	}
 }
 
+// te is connection-specific; the one exception RFC 9114 section 4.2 makes is
+// te: trailers in a request. In a response or a trailer section it is
+// malformed whatever its value, as http.response_header_forbidden_h2_h3 says
+// of the fields this endpoint sends.
+@(test)
+h3_section_check_refuses_te_outside_a_request :: proc(t: ^testing.T) {
+	for value in ([]string{"trailers", "gzip"}) {
+		response := [2]Field{{":status", "200", false}, {"te", value, false}}
+		testing.expectf(t, test_error(section_check(response[:], .Response)) == Error_Code.H3_Message_Error, "response te: %s", value)
+		trailer := [1]Field{{"te", value, false}}
+		testing.expectf(t, test_error(section_check(trailer[:], .Trailer)) == Error_Code.H3_Message_Error, "trailer te: %s", value)
+		testing.expectf(t, test_error(trailers_check(trailer[:])) == Error_Code.H3_Message_Error, "trailers_check te: %s", value)
+	}
+
+	request := [5]Field{{":method", "GET", false}, {":scheme", "https", false}, {":authority", "example.org", false}, {":path", "/", false}, {"te", "trailers", false}}
+	testing.expect_value(t, test_error(section_check(request[:], .Request)), nil)
+	// Transfer-coding names are case-insensitive (RFC 9112 section 7):
+	// te: Trailers, which http.request_fields lets a caller send, is the one
+	// allowed value in any case, as the HTTP/2 check takes it.
+	for value in ([]string{"Trailers", "TRAILERS"}) {
+		request[4].value = value
+		testing.expectf(t, test_error(section_check(request[:], .Request)) == nil, "request te: %s", value)
+	}
+}
+
 // Host equal to :authority under the normalisation of RFC 3986 (case,
 // escaped unreserved bytes, IPv6 literal form, the scheme's default port),
 // and the other syntax a request may use, are accepted.
@@ -1264,6 +1322,13 @@ h3_section_check_request_accepted_forms :: proc(t: ^testing.T) {
 	fields[1].value = "custom+v1"
 	fields[2].value = "user@example.org"
 	testing.expect_value(t, test_error(section_check(fields[:4], .Request)), nil)
+	// :path MUST NOT be empty for http or https only (RFC 9114 section
+	// 4.3.1): another scheme may send an empty one, as HTTP/2 takes it.
+	fields[3].value = ""
+	testing.expect_value(t, test_error(section_check(fields[:4], .Request)), nil)
+	fields[1].value = "https"
+	fields[2].value = "example.org"
+	testing.expect_value(t, test_error(section_check(fields[:4], .Request)), Error_Code.H3_Message_Error)
 }
 
 // A CONNECT names host and port in :authority and nothing else (RFC 9114
@@ -1360,8 +1425,10 @@ client_saved_header :: proc(c: ^Client, name: string) -> bool {
 
 // Interim responses (1xx but 101) before the final one are skipped (RFC 9114
 // section 4.1): the final status, fields and body are delivered, no field of
-// an interim head among them. Up to MAX_INFORMATIONAL heads in all are
-// followed; one more fails the exchange and not the connection.
+// an interim head among them. Up to Client_Request.max_informational
+// interim heads (MAX_INFORMATIONAL when zero) are followed; one more fails
+// the exchange with Capacity, as over HTTP/1.1 and HTTP/2, and not the
+// connection.
 @(test)
 h3_client_skips_interim_responses_before_the_final_one :: proc(t: ^testing.T) {
 	final := Response_Frame {
@@ -1380,18 +1447,23 @@ h3_client_skips_interim_responses_before_the_final_one :: proc(t: ^testing.T) {
 		statuses: []string,
 		repeat:   int,
 		valid:    bool,
+		limit:    int,
 	}
 
 	for sample in ([]Case {
-			{{"100"}, 1, true},
-			{{"103"}, 1, true},
-			{{"102", "104", "103", "100"}, 1, true},
-			{{"103"}, MAX_INFORMATIONAL - 1, true},
-			{{"103"}, MAX_INFORMATIONAL, false},
+			{{"100"}, 1, true, 0},
+			{{"103"}, 1, true, 0},
+			{{"102", "104", "103", "100"}, 1, true, 0},
+			{{"103"}, MAX_INFORMATIONAL, true, 0},
+			{{"103"}, MAX_INFORMATIONAL + 1, false, 0},
+			{{"103"}, 2, true, 2},
+			{{"103"}, 3, false, 2},
+			{{"103"}, 20, true, 20},
 		}) {
 		client := new(Client)
 		assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
 		client.request.method = "GET"
+		client.request.max_informational = sample.limit
 		frames: [dynamic]Response_Frame
 		defer delete(frames)
 		heads := make([][2]Field, sample.repeat * len(sample.statuses))
@@ -1415,7 +1487,8 @@ h3_client_skips_interim_responses_before_the_final_one :: proc(t: ^testing.T) {
 			testing.expect_value(t, string(client.body[:client.body_len]), "ab")
 			testing.expectf(t, !client_saved_header(client, "link") && client_saved_header(client, "content-length"), "%s: interim fields kept", label)
 		} else {
-			testing.expectf(t, client.err == .Protocol, "%s: %v %q", label, client.err, reason)
+			testing.expectf(t, client.err == .Capacity, "%s: %v %q", label, client.err, reason)
+			testing.expectf(t, client_informational_exceeded(client), "%s: not reported as the interim bound", label)
 		}
 
 		qpack_transport_destroy(&client.qpack)

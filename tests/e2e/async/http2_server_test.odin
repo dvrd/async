@@ -59,6 +59,7 @@ H2E_Route :: enum {
 	// (http2_output_rate_test.odin).
 	Four,
 	Four_Free,
+	Sixty_Four,
 	// Server-sent events: the head and one event, H2E_App.quiet of silence
 	// (a worker's Deferred), a second event and the end
 	// (http2_response_idle_test.odin).
@@ -140,6 +141,13 @@ H2E_App :: struct {
 	// /defer: answered on the connection task after the worker completed.
 	deferred:   int,
 	off_task:   int,
+	// On the runtime's clock: when a handler last answered (its head handed
+	// to the server, before it was sent) and when one last saw its request
+	// closed (after the server closed or reset it).
+	head_at:      i64,
+	closed_at:    i64,
+	// When a handler was last called for a new request, on the same clock.
+	opened_at:    i64,
 	// /hold: the handler is waiting; then it saw closed and reset.
 	hold_open:  bool,
 	hold_reset: bool,
@@ -152,8 +160,9 @@ H2E_App :: struct {
 	direct:     H2E_Tunnel_Seen,
 	step:       H2E_Tunnel_Seen,
 	// /slow: server resumes while its handler waited on the Deferred; -1
-	// until it answered.
+	// until it answered. slow_pause: how long it waits, zero 200 ms.
 	slow_resumes: int,
+	slow_pause:   time.Duration,
 	// Requests the handler saw, and the first error other than .Pending a
 	// body read returned.
 	handled:    int,
@@ -271,6 +280,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Four
 	case "/four-free":
 		return .Four_Free
+	case "/sixty-four":
+		return .Sixty_Four
 	case "/events":
 		return .Events
 	case "/poll":
@@ -317,7 +328,7 @@ h2e_app_start :: proc(app: ^H2E_App, r: ^async.Runtime, config: async.H2_Server_
 // Accepts until stopped: each connection gets a task that serves HTTP/2.
 h2e_accept_loop :: proc(app: ^H2E_App) {
 	for !intrinsics.atomic_load(&app.stop) {
-		socket, _, error := net.accept_tcp(app.listener)
+		socket, _, error := e2e_accept_tcp(app.listener)
 		if error == .Would_Block || error == .Interrupted {
 			time.sleep(2 * time.Millisecond)
 			continue
@@ -495,7 +506,7 @@ h2e_runtime :: proc(r: ^async.Runtime) {
 // Starts the response: an exchange with one content-type field.
 h2e_respond :: proc(server: ^async.H2_Server, request: ^async.H2_Request, q: ^H2E_Req, status: int, length: i64) -> bool {
 	method := http.Method.HEAD if request.method == "HEAD" else http.Method.GET
-	if async.exchange_init(&q.x, method, {}, q.allocator) != nil {
+	if async.exchange_init(&q.x, method, {max_body_bytes = max(length, 0)}, q.allocator) != nil {
 		return false
 	}
 	headers := []http.Header{{"Content-Type", "application/octet-stream"}}
@@ -506,6 +517,7 @@ h2e_respond :: proc(server: ^async.H2_Server, request: ^async.H2_Request, q: ^H2
 		return false
 	}
 	q.responded = true
+	intrinsics.atomic_store(&q.app.head_at, async.deadline_after(q.app.r, 0).at)
 
 	return true
 }
@@ -583,8 +595,10 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 		q.task = &runtime.container_of(server, H2E_Conn, "server").task
 		request.user = q
 		intrinsics.atomic_add(&app.handled, 1)
+		intrinsics.atomic_store(&app.opened_at, async.deadline_after(app.r, 0).at)
 	}
 	if request.closed {
+		intrinsics.atomic_store(&app.closed_at, async.deadline_after(app.r, 0).at)
 		if request.reset && q.route == .Endless {
 			_, app.reset_read = async.h2_request_read(server, request.id, nil)
 			intrinsics.atomic_add(&app.resets, 1)
@@ -768,6 +782,12 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			}
 		}
 		_ = h2e_submit(q, H2O_FOUR, nil)
+	case .Sixty_Four:
+		if !q.responded && !h2e_respond(server, request, q, 200, H2O_SIXTY_FOUR) {
+			return .Done
+		}
+
+		_ = h2e_submit(q, H2O_SIXTY_FOUR, nil)
 	case .Defer:
 		if !q.deferring {
 			producer, error := async.h2_request_defer(server, request.id)
@@ -802,7 +822,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			q.deferring = true
 			q.resumes_at = async.h2_server_stats(server).resumes
 			job := new(H2E_Job, runtime.heap_allocator())
-			job^ = {producer = producer, worked = &q.worked, pause = 200 * time.Millisecond}
+			job^ = {producer = producer, worked = &q.worked, pause = app.slow_pause if app.slow_pause > 0 else 200 * time.Millisecond}
 			thread.create_and_start_with_poly_data(job, h2e_worker, self_cleanup = true)
 			return .Waiting
 		}
@@ -1155,7 +1175,7 @@ H2E_Client :: struct {
 // window, when above zero, is the stream receive window the client
 // advertises and keeps (stream_receive_window_bytes and its maximum).
 h2e_client_init :: proc(cl: ^H2E_Client, port: int, window := 0) {
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	assert(net.set_blocking(socket, false) == .None)
 	cl.socket = socket
@@ -1687,7 +1707,7 @@ h2_server_answers_a_peer_goaway_with_one_goaway :: proc(t: ^testing.T) {
 
 	p := new(H2E_Raw, runtime.heap_allocator())
 	defer free(p, runtime.heap_allocator())
-	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(dialed == nil)
 	p.socket = socket
 	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
@@ -1772,7 +1792,7 @@ h2e_raw_unread_case :: proc(t: ^testing.T, first: []u8) -> (goaway_code: u32, re
 
 	p := new(H2E_Raw, runtime.heap_allocator())
 	defer free(p, runtime.heap_allocator())
-	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(dialed == nil)
 	p.socket = socket
 	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
@@ -1855,7 +1875,7 @@ h2_server_idle_connection_sleeps :: proc(t: ^testing.T) {
 	app: H2E_App
 	h2e_app_start(&app, &r, {idle_timeout = 4 * time.Second, settings_timeout = 4 * time.Second})
 
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(error == nil)
 	hello := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
 	sent, send_error := net.send_tcp(socket, transmute([]u8)hello)
@@ -2234,6 +2254,69 @@ h2_server_hands_request_trailers_to_the_handler :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.trailers_in[1], http.Header{"x-checksum", "abc"})
 }
 
+// A request's trailer section past the header limits (here 16 fields) is
+// held to the head's bound, as HTTP/1.1 and HTTP/3 hold it: while no
+// response head left, the server answers 431 in place of the handler's
+// answer, whose body reads fail with .Capacity; once the head left (/duplex
+// answers at once) the stream is reset with ENHANCE_YOUR_CALM. The
+// compression context is kept, so the connection serves the next request.
+@(test)
+h2_server_answers_431_to_oversized_request_trailers :: proc(t: ^testing.T) {
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	limits := async.H2_SERVER_DEFAULT_LIMITS
+	limits.header_fields = 16
+	h2e_app_start(&app, &r, {limits = limits})
+	cl: H2E_Client
+	h2e_client_init(&cl, app.port)
+
+	trailers := make([dynamic]hpack.Field, context.temp_allocator)
+	for i in 0 ..< 20 {
+		append(&trailers, hpack.Field{fmt.tprintf("x-trailer-%d", i), "v", false})
+	}
+	send_trailers :: proc(cl: ^H2E_Client, st: ^H2E_Client_Stream, trailers: []hpack.Field) -> bool {
+		for _ in 0 ..< 1000 {
+			error := http2.connection_send_trailers(&cl.c, st.handle, trailers)
+			if error == http2.HTTP2_Error.Limit_Exceeded {
+				h2e_client_pump(cl)
+				continue
+			}
+			return error == nil
+		}
+		return false
+	}
+
+	before := h2e_client_open(&cl, "POST", "/trailers-in", false)
+	if testing.expect(t, before != nil, "/trailers-in opened") {
+		testing.expect(t, h2e_client_send(&cl, before, "body", false), "the body went out")
+		testing.expect(t, send_trailers(&cl, before, trailers[:]), "the trailers went out")
+		testing.expect(t, h2e_client_until(&cl, before, h2e_ended), "/trailers-in answered")
+		testing.expect_value(t, before.status, 431)
+		testing.expect(t, !before.reset, "answered, not reset")
+	}
+	after := h2e_client_open(&cl, "POST", "/duplex", false)
+	if testing.expect(t, after != nil, "/duplex opened") {
+		testing.expect(t, h2e_client_until(&cl, after, h2e_headed), "/duplex answered its head")
+		testing.expect_value(t, after.status, 200)
+		testing.expect(t, send_trailers(&cl, after, trailers[:]), "the trailers went out")
+		testing.expect(t, h2e_client_until(&cl, after, h2e_ended), "/duplex ended")
+		testing.expect(t, after.reset && after.reset_code == .Enhance_Your_Calm, "trailers after the head did not reset the stream")
+	}
+	next := h2e_client_open(&cl, "GET", "/hello", true)
+	if testing.expect(t, next != nil, "/hello opened") {
+		testing.expect(t, h2e_client_until(&cl, next, h2e_ended), "/hello answered")
+		testing.expect_value(t, next.status, 200)
+	}
+	testing.expect(t, !cl.goaway, "the connection was closed")
+
+	h2e_client_destroy(&cl)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	testing.expect_value(t, app.body_error, async.Error(.Capacity))
+	testing.expect_value(t, app.trailers_in_n, 0)
+}
+
 // The peer's end while a handler waits on its request: a TCP close ends
 // every open request closed and reset, a read then fails, and the
 // connection retires; DATA past the declared content-length is a stream
@@ -2538,14 +2621,18 @@ h2_server_settings_timeout_ends_the_connection :: proc(t: ^testing.T) {
 	app: H2E_App
 	h2e_app_start(&app, &r, {settings_timeout = H2E_SETTINGS_TIMEOUT})
 
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	// Timed from before the dial: the server's timer starts once it sent its
+	// own SETTINGS, at accept, which can come before this side sends its
+	// preface; timed from after the send, a thread the loaded host ran late
+	// measured 99 to 142 ms of a 200 ms timeout the server had kept.
+	start := time.tick_now()
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(error == nil)
 	assert(net.set_option(socket, .Receive_Timeout, H2E_SETTINGS_WAIT) == nil)
 	hello := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"
 	sent, send_error := net.send_tcp(socket, transmute([]u8)hello)
 	testing.expect(t, send_error == .None && sent == len(hello), "preface and SETTINGS sent")
 
-	start := time.tick_now()
 	received: [dynamic]u8
 	defer delete(received)
 	buffer: [4096]u8

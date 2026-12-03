@@ -1,0 +1,813 @@
+// A QUIC listener is the UDP socket and the connection-id table. It admits,
+// demuxes, challenges with Retry, answers an unknown version, and sends a
+// stateless reset. HTTP sits above it: the hooks allocate a connection,
+// prepare its handshake, and read what the listener demuxed. The listener
+// does not import that layer.
+//
+// A connection shares the listener's socket (have_socket stays false on the
+// connection). Do not free a ^Server_Conn: it is the first field of whatever
+// the accept hook allocated, and the evict hook frees that allocation.
+
+package quic
+
+import "core:crypto"
+import "core:mem"
+import "core:net"
+import "core:time"
+import async "shared:async/runtime"
+
+// Source connection ids this listener matches are 16 bytes, the length
+// HTTP/3 gives every live connection. Short headers are decoded with it.
+SERVER_CID_LEN :: 16
+LISTENER_CONNECTIONS :: 32
+// Datagrams one turn reads before it services senders and yields.
+LISTENER_RECEIVE_STEPS :: 32
+// How long a handshake with a proven address must have been quiet before a
+// full table gives it up for a newcomer.
+LISTENER_EVICT_QUIET :: time.Second
+// Retry tokens of a listener without its own store live this many seconds.
+LISTENER_RETRY_MAX_AGE :: i64(10)
+
+// What a Retry exchange decided before a connection was allocated.
+Retry_Admission :: struct {
+	validated: bool,
+	claims:    Retry_Claims,
+	// The Initial carried a token of this store that authenticated but had
+	// expired: it was answered with CONNECTION_CLOSE(INVALID_TOKEN) and must
+	// not be admitted as tokenless.
+	refused:   bool,
+}
+
+// One accepted QUIC connection, as the listener's table holds it. The owner
+// embeds this as its first field and sets user to that allocation.
+Server_Conn :: struct {
+	user:                                           rawptr,
+	transport:                                      Connection,
+	adopted, dead, have_peer, complete, validated: bool,
+	early_started, early_confirmed:                bool,
+	have_handshake, have_socket, ecn_capable:      bool,
+	handshake_held:                                bool,
+	peer, incoming_peer:                           net.Endpoint,
+	incoming_metadata:                             net.UDP_Metadata,
+	scid:                                          [SERVER_CID_LEN]u8,
+	odcid:                                         [20]u8,
+	odcid_len:                                     int,
+	retry:                                         Retry_Admission,
+	admitted_at:                                   time.Time,
+	request_quiet_at:                              i64,
+	bytes_in:                                      int,
+	socket:                                        net.UDP_Socket,
+	serial:                                        u64,
+}
+
+// HTTP (or any other user of the connection) fills these before stepping.
+// A nil proc is skipped. accept returns nil when it could not prepare a
+// connection; it then owns the reservation may_admit took. evict frees the
+// allocation user points at. The listener nils the slot after evict.
+Listener_Hooks :: struct {
+	user:                 rawptr,
+	may_admit:            proc(user: rawptr, reserved: ^bool) -> bool,
+	release_reservation:  proc(user: rawptr, reserved: bool),
+	accept:               proc(user: rawptr, admission: Retry_Admission, relaxed, reserved: bool) -> ^Server_Conn,
+	evict:                proc(user: rawptr, conn: ^Server_Conn),
+	bound:                proc(conn: ^Server_Conn),
+	ingest:               proc(conn: ^Server_Conn, datagram: []u8),
+	refuse:               proc(user: rawptr, packet: []u8, from: net.Endpoint, metadata: net.UDP_Metadata, admission: Retry_Admission),
+	close_refused:        proc(conn: ^Server_Conn),
+	service:              proc(s: ^Listener, complete: bool),
+	in_flight:            proc(conn: ^Server_Conn) -> bool,
+	authenticated:        proc(datagram: []u8) -> (Packet_View, bool),
+	admit_retry:          proc(tokens: ^Retry_Tokens, socket: net.UDP_Socket, view: Packet_View, peer: net.Endpoint, datagram_size: int, reset: ^Reset_Secrets) -> (Retry_Admission, bool),
+	reset_terminal:       proc(conn: ^Server_Conn),
+	receive:              proc(socket: net.UDP_Socket, buf: []u8) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error),
+	received:             proc(user: rawptr, consumed: bool),
+}
+
+// The bound UDP socket, the connection table, and Retry. endpoint and the
+// limits are copied from the caller's configuration before listener_listen.
+Listener :: struct {
+	endpoint:              net.Endpoint,
+	max_connections:       int,
+	max_per_address:       int,
+	retry_above:           int,
+	receive_wanted:        int,
+	retry:                 ^Retry_Tokens,
+	reset:                 ^Reset_Secrets,
+	allocator:             mem.Allocator,
+	socket:                net.UDP_Socket,
+	have_socket, draining: bool,
+	ecn_capable:           bool,
+	// Connections admitted since listener_listen, unfinished handshakes given
+	// up for a newcomer, and Initials refused by the per-address limit.
+	admitted:              u64,
+	evicted:               u64,
+	refused_address:       u64,
+	// Established connections with nothing in flight given up for a newcomer
+	// that proved its address.
+	evicted_idle:          u64,
+	// The last Server_Conn.serial given out.
+	serials:               u64,
+	peers:                 []^Server_Conn,
+	touched:               []time.Time,
+	// The Retry token key of a listener without retry (retry_above).
+	auto_retry:            Retry_Tokens,
+	auto_retry_ready:      bool,
+	hooks:                 Listener_Hooks,
+}
+
+// True when p owns cid for a packet of kind. A datagram whose id some
+// connection owns is never a new connection and never a stateless reset.
+server_conn_owns :: proc(p: ^Server_Conn, cid: []u8, kind: Packet_Kind) -> bool {
+	if p == nil {
+		return false
+	}
+
+	if p.adopted && accepts_destination_id(&p.transport, cid) {
+		return true
+	}
+
+	if string(cid) == string(p.scid[:]) {
+		return true
+	}
+
+	if kind == .Initial && string(cid) == string(p.odcid[:p.odcid_len]) {
+		return true
+	}
+
+	if kind == .Zero_RTT &&
+	   (p.early_started || p.early_confirmed) &&
+	   accepts_zero_rtt_destination(&p.transport, cid) {
+		return true
+	}
+
+	return false
+}
+
+listener_occupied :: proc(s: ^Listener) -> int {
+	count := 0
+
+	for p in s.peers {
+		if p != nil && !p.dead {
+			count += 1
+		}
+	}
+
+	return count
+}
+
+listener_address_count :: proc(s: ^Listener, from: net.Endpoint) -> int {
+	count := 0
+
+	for p in s.peers {
+		if p != nil && !p.dead && p.have_peer && p.peer.address == from.address {
+			count += 1
+		}
+	}
+
+	return count
+}
+
+// The slot of the least recently touched peer at an address whose handshake
+// has not completed and whose address was never validated, or -1.
+listener_address_victim :: proc(s: ^Listener, from: net.Endpoint) -> int {
+	victim := -1
+
+	for p, i in s.peers {
+		if p == nil || !p.have_peer || p.peer.address != from.address {
+			continue
+		}
+
+		if p.complete || p.adopted || p.validated || p.retry.validated {
+			continue
+		}
+
+		if victim < 0 || time.diff(s.touched[i], s.touched[victim]) > 0 {
+			victim = i
+		}
+	}
+
+	return victim
+}
+
+// Handshakes whose address was never validated, by Retry or by the client's
+// Handshake packets: what spoofed Initials can fill.
+listener_unvalidated :: proc(s: ^Listener) -> int {
+	count := 0
+
+	for p in s.peers {
+		if p != nil && !p.complete && !p.adopted && !p.validated && !p.retry.validated {
+			count += 1
+		}
+	}
+
+	return count
+}
+
+// Whether a listener without its own Retry store challenges new connections
+// now: its table is full, or unvalidated handshakes hold more than half of it.
+listener_pressed :: proc(s: ^Listener) -> bool {
+	return listener_occupied(s) >= len(s.peers) || 2 * listener_unvalidated(s) > len(s.peers)
+}
+
+// The slot a newcomer may take, or -1. newcomer_validated false does not
+// displace a handshake that began less than LISTENER_EVICT_QUIET ago.
+// Nothing is freed here.
+listener_evict_candidate :: proc(s: ^Listener, newcomer_validated: bool = true) -> int {
+	victim := -1
+	victim_validated := false
+
+	for p, i in s.peers {
+		if p == nil || p.complete || p.adopted {
+			continue
+		}
+
+		validated := p.validated || p.retry.validated
+
+		// A handshake whose address is proven and that is still moving is not
+		// given up: with Retry every newcomer is proven, and each would evict
+		// the one before it. Only one that has gone quiet is.
+		if validated && time.since(s.touched[i]) < LISTENER_EVICT_QUIET {
+			continue
+		}
+
+		if !newcomer_validated && time.since(p.admitted_at) < LISTENER_EVICT_QUIET {
+			continue
+		}
+
+		if victim < 0 ||
+		   (victim_validated && !validated) ||
+		   (victim_validated == validated && time.diff(s.touched[i], s.touched[victim]) > 0) {
+			victim = i
+			victim_validated = validated
+		}
+	}
+
+	if victim >= 0 || !newcomer_validated {
+		return victim
+	}
+
+	for p, i in s.peers {
+		if p == nil || !p.adopted || p.dead {
+			continue
+		}
+
+		if s.hooks.in_flight != nil && s.hooks.in_flight(p) {
+			continue
+		}
+
+		if victim < 0 || p.request_quiet_at < s.peers[victim].request_quiet_at {
+			victim = i
+		}
+	}
+
+	return victim
+}
+
+// Frees a slot listener_evict_candidate or listener_address_victim chose.
+// The counters are taken before the hook, which frees the allocation.
+listener_evict :: proc(s: ^Listener, victim: int) {
+	p := s.peers[victim]
+
+	if p == nil {
+		return
+	}
+
+	if p.dead {
+		// A connection in its closing state: it was already told.
+	} else if p.adopted {
+		s.evicted_idle += 1
+	} else {
+		s.evicted += 1
+	}
+
+	if s.hooks.evict != nil {
+		s.hooks.evict(s.hooks.user, p)
+	}
+
+	s.peers[victim] = nil
+}
+
+// The Retry token key of a listener without retry: random, the listener's
+// own, never shared. With stateless resets its tokens must not outlive what
+// the reset secrets retain. False leaves the listener without automatic Retry.
+listener_auto_retry :: proc(s: ^Listener) -> bool {
+	if s.retry != nil || s.retry_above < 0 {
+		return false
+	}
+
+	max_age := LISTENER_RETRY_MAX_AGE
+
+	if s.reset != nil {
+		max_age = min(max_age, reset_secrets_retention_ms(s.reset) / 1000)
+	}
+
+	if max_age <= 0 {
+		return false
+	}
+
+	secret: [RETRY_TOKEN_KEY_BYTES]u8
+	crypto.rand_bytes(secret[:])
+	defer crypto.zero_explicit(&secret, size_of(secret))
+
+	return retry_tokens_init(&s.auto_retry, secret[:], 1, max_age, time.to_unix_seconds(time.now())) == .None
+}
+
+listener_socket_open :: proc(family: net.Address_Family) -> (net.UDP_Socket, bool) {
+	socket, error := net.make_unbound_udp_socket(family)
+
+	if error != nil {
+		return {}, false
+	}
+
+	if async.set_close_on_exec(net.TCP_Socket(socket)) != nil {
+		net.close(socket)
+		return {}, false
+	}
+
+	return socket, true
+}
+
+// Binds s.endpoint and builds the connection table. The caller sets the
+// endpoint, the limits, retry, reset, receive_wanted and the hooks first.
+// A second call on a listening listener fails.
+listener_listen :: proc(s: ^Listener) -> (int, bool) {
+	if s == nil || s.have_socket {
+		return 0, false
+	}
+
+	capacity := s.max_connections
+
+	if capacity == 0 {
+		capacity = LISTENER_CONNECTIONS
+	}
+
+	s.allocator = context.allocator
+	peers, pe := make([]^Server_Conn, capacity, s.allocator)
+
+	if pe != nil {
+		return 0, false
+	}
+
+	s.peers = peers
+	touched, te := make([]time.Time, capacity, s.allocator)
+
+	if te != nil {
+		delete(s.peers, s.allocator)
+		s.peers = nil
+		return 0, false
+	}
+
+	s.touched = touched
+	family := net.family_from_endpoint(s.endpoint)
+	fd, opened := listener_socket_open(family)
+
+	if !opened {
+		listener_close(s)
+		return 0, false
+	}
+
+	if policy := net.udp_disable_fragmentation(fd, family); policy.status != .Configured {
+		net.close(fd)
+		listener_close(s)
+		return 0, false
+	}
+
+	s.socket = fd
+	s.have_socket = true
+	s.ecn_capable = net.udp_enable_ecn(fd, family)
+	s.auto_retry_ready = listener_auto_retry(s)
+
+	if s.receive_wanted > 0 {
+		_ = net.set_option(fd, .Receive_Buffer_Size, s.receive_wanted)
+	}
+
+	if net.bind(fd, s.endpoint) != .None {
+		listener_close(s)
+		return 0, false
+	}
+
+	if net.set_blocking(fd, false) != nil {
+		listener_close(s)
+		return 0, false
+	}
+
+	ep, be := net.bound_endpoint(fd)
+
+	return int(ep.port), be == .None
+}
+
+// Closes the socket and frees the table. Connections still in the table are
+// the caller's: HTTP closes those, then this. Idempotent.
+listener_close :: proc(s: ^Listener) {
+	if s == nil {
+		return
+	}
+
+	if s.peers != nil {
+		delete(s.peers, s.allocator)
+		s.peers = nil
+	}
+
+	if s.touched != nil {
+		delete(s.touched, s.allocator)
+		s.touched = nil
+	}
+
+	s.draining = false
+
+	if s.have_socket {
+		net.close(s.socket)
+		s.have_socket = false
+	}
+
+	if s.auto_retry_ready {
+		retry_tokens_destroy(&s.auto_retry)
+		s.auto_retry_ready = false
+	}
+}
+
+listener_step :: proc(s: ^Listener) -> bool {
+	alive, _ := listener_step_drained(s)
+
+	return alive
+}
+
+// listener_step that also reports whether the socket was drained: the turn
+// ended because a receive found nothing. A turn that stopped after
+// LISTENER_RECEIVE_STEPS datagrams or a handshake setup attempt may have
+// left datagrams queued.
+listener_step_drained :: proc(s: ^Listener) -> (alive, drained: bool) {
+	for index in 0 ..< LISTENER_RECEIVE_STEPS {
+		step_alive, consumed, attempted := listener_step_once(s, index == LISTENER_RECEIVE_STEPS - 1)
+
+		if !step_alive {
+			return false, false
+		}
+
+		if !consumed {
+			return true, true
+		}
+
+		if attempted {
+			return true, false
+		}
+	}
+
+	return true, false
+}
+
+listener_receive :: proc(s: ^Listener, buf: []u8) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
+	if receive := s.hooks.receive; receive != nil {
+		return receive(s.socket, buf)
+	}
+
+	return net.recv_udp_metadata(s.socket, buf)
+}
+
+listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, attempted: bool) {
+	if s == nil || !s.have_socket {
+		return false, false, false
+	}
+
+	context.allocator = s.allocator
+	packet: [4096]u8
+	n, from, metadata, e := listener_receive(s, packet[:])
+	now := time.now()
+	consumed = e == nil || n > 0
+
+	if received := s.hooks.received; received != nil {
+		received(s.hooks.user, consumed)
+	}
+
+	if e == nil && n > 0 {
+		view, _, de := packet_decode_v1(packet[:n], SERVER_CID_LEN)
+
+		if de == .Unsupported_Version {
+			_ = version_negotiation_reply(s.socket, from, packet[:n])
+		} else if de == .None {
+			index := -1
+			owned := false
+
+			for p, i in s.peers {
+				if p == nil {
+					continue
+				}
+
+				cid := view.invariant.destination_id
+
+				if server_conn_owns(p, cid, view.kind) {
+					// A peer that owns the id but refuses the source does not
+					// end the search: another may accept it. A datagram for an
+					// id some peer owns is never a new connection, nor a
+					// stateless reset: it is dropped.
+					owned = true
+
+					if p.adopted || from == p.peer {
+						index = i
+						break
+					}
+				}
+			}
+
+			// A draining listener still answers a new connection: it is told
+			// at once that it is refused, and holds nothing here.
+			refused := false
+
+			if index < 0 && !owned {
+				candidate: Packet_View
+				authenticated := false
+
+				if s.hooks.authenticated != nil {
+					candidate, authenticated = s.hooks.authenticated(packet[:n])
+				}
+
+				admission: Retry_Admission
+				allowed := false
+
+				// An address already holding its limit must prove itself before
+				// it is given more, or work: it is challenged like a table under
+				// pressure.
+				at_limit :=
+					authenticated &&
+					s.max_per_address > 0 &&
+					listener_address_count(s, from) >= s.max_per_address
+
+				// Below the pressure threshold a first Initial is admitted without
+				// the Retry round trip. One that already carries a token is always
+				// checked against it. A full table challenges: only a newcomer
+				// that proved its address may take a slot that is held.
+				relaxed :=
+					s.retry != nil &&
+					s.retry_above > 0 &&
+					authenticated &&
+					!at_limit &&
+					len(candidate.token) == 0 &&
+					listener_occupied(s) < min(s.retry_above, len(s.peers))
+
+				// Without retry the listener challenges with a key of its own
+				// while it is under pressure (retry_above), and checks a token it
+				// issued so. An address at its limit is refused as before.
+				tokens := s.retry
+
+				if tokens == nil &&
+				   s.auto_retry_ready &&
+				   !at_limit &&
+				   (listener_pressed(s) || len(view.token) > 0) {
+					tokens = &s.auto_retry
+				}
+
+				if authenticated && relaxed {
+					allowed = true
+				} else if authenticated {
+					if s.hooks.admit_retry != nil {
+						admission, allowed = s.hooks.admit_retry(tokens, s.socket, candidate, from, n, s.reset)
+					}
+
+					// A token this listener cannot open leaves the address
+					// unvalidated (RFC 9000 section 8.1.3): the Initial is taken
+					// as one without a token, admitted where that would be and
+					// challenged afresh where not. One it issued that has expired
+					// was refused with INVALID_TOKEN and is not.
+					if !allowed && tokens != nil && len(candidate.token) > 0 && !admission.refused {
+						unpressed := false
+
+						if !at_limit && s.retry != nil {
+							unpressed =
+								s.retry_above > 0 &&
+								listener_occupied(s) < min(s.retry_above, len(s.peers))
+						} else if !at_limit {
+							unpressed = !listener_pressed(s)
+						}
+
+						if unpressed {
+							allowed = true
+							admission = {}
+							relaxed = true
+						} else if s.hooks.admit_retry != nil {
+							bare := candidate
+							bare.token = nil
+							admission, allowed = s.hooks.admit_retry(tokens, s.socket, bare, from, n, s.reset)
+						}
+					}
+
+				} else if view.kind == .Initial {
+					// A stateless Retry may challenge an unverified Initial;
+					// failure to authenticate still never allocates a peer.
+					if s.hooks.admit_retry != nil {
+						_, _ = s.hooks.admit_retry(tokens, s.socket, view, from, n, s.reset)
+					}
+				}
+
+				// At the limit, a newcomer that returned a Retry token owns the
+				// address and replaces its stalest handshake that never proved
+				// it. A newcomer without that proof is refused.
+				address_victim := -1
+
+				if allowed && at_limit {
+					if admission.validated && !s.draining {
+						address_victim = listener_address_victim(s, from)
+					}
+
+					if address_victim < 0 {
+						allowed = false
+						s.refused_address += 1
+
+						if admission.validated && s.hooks.refuse != nil {
+							s.hooks.refuse(s.hooks.user, packet[:n], from, metadata, admission)
+						}
+					}
+				}
+
+				if allowed {
+					// A slot is given up only once the newcomer is known to have
+					// its own state: a failed allocation must not cost a
+					// handshake in progress as well.
+					evict := address_victim >= 0
+					index = address_victim
+
+					if index < 0 {
+						for p, i in s.peers {
+							if p == nil {
+								index = i
+								break
+							}
+						}
+					}
+
+					// A connection in its closing state gives its slot up.
+					if index < 0 {
+						for p, i in s.peers {
+							if p != nil && p.dead {
+								index = i
+								evict = true
+								break
+							}
+						}
+					}
+
+					// A full table gives up its stalest unfinished handshake.
+					// A draining listener gives nothing up to answer a refusal.
+					if index < 0 && !s.draining {
+						index = listener_evict_candidate(s, admission.validated)
+						evict = index >= 0
+					}
+
+					// No room at all: a newcomer that proved its address is told.
+					if index < 0 && admission.validated && s.hooks.refuse != nil {
+						s.hooks.refuse(s.hooks.user, packet[:n], from, metadata, admission)
+					}
+
+					reserved := false
+
+					if index >= 0 && s.hooks.may_admit != nil && !s.hooks.may_admit(s.hooks.user, &reserved) {
+						if admission.validated && s.hooks.refuse != nil {
+							s.hooks.refuse(s.hooks.user, packet[:n], from, metadata, admission)
+						}
+
+						index = -1
+					}
+
+					if index >= 0 {
+						attempted = true
+						conn: ^Server_Conn
+
+						if s.hooks.accept != nil {
+							conn = s.hooks.accept(s.hooks.user, admission, relaxed, reserved)
+						} else if reserved && s.hooks.release_reservation != nil {
+							s.hooks.release_reservation(s.hooks.user, reserved)
+						}
+
+						if conn == nil {
+							index = -1
+						} else {
+							if evict {
+								listener_evict(s, index)
+							}
+
+							conn.socket = s.socket
+							conn.have_socket = false
+							conn.ecn_capable = s.ecn_capable
+							conn.peer = from
+							conn.have_peer = true
+							conn.retry = admission
+							conn.admitted_at = now
+							s.serials += 1
+							conn.serial = s.serials
+
+							if s.hooks.bound != nil {
+								s.hooks.bound(conn)
+							}
+
+							s.peers[index] = conn
+
+							if s.draining {
+								refused = true
+							} else {
+								s.admitted += 1
+							}
+						}
+					}
+				}
+			}
+
+			if index < 0 && !owned {
+				listener_reset_unknown(s, packet[:n], from)
+			}
+
+			if index >= 0 {
+				p := s.peers[index]
+				s.touched[index] = now
+				p.bytes_in += n
+				p.incoming_peer = from
+				p.incoming_metadata = metadata
+
+				if s.hooks.ingest != nil {
+					s.hooks.ingest(p, packet[:n])
+				}
+
+				// CONNECTION_CLOSE with CONNECTION_REFUSED (RFC 9000 section
+				// 20.1), so the client need not wait for its deadline.
+				if refused && s.hooks.close_refused != nil {
+					s.hooks.close_refused(p)
+				}
+			}
+
+		} else {
+			listener_reset_unknown(s, packet[:n], from)
+		}
+	}
+
+	if s.hooks.service != nil {
+		s.hooks.service(s, finish || !consumed || attempted)
+	}
+
+	return true, consumed, attempted
+}
+
+// No admitted connection owned this datagram. A stateless reset is detected
+// before one is generated.
+listener_reset_unknown :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint) {
+	if len(packet) < 21 || packet[0] & 0xc0 != 0x40 {
+		return
+	}
+
+	detected := false
+
+	for p in s.peers {
+		if p != nil && p.adopted && observe_unrouted_reset(&p.transport, packet) {
+			if s.hooks.reset_terminal != nil {
+				s.hooks.reset_terminal(p)
+			}
+
+			detected = true
+		}
+	}
+
+	if detected || s.reset == nil || s.draining {
+		return
+	}
+
+	inv, ie := invariant_decode(packet, SERVER_CID_LEN)
+
+	if ie == .None {
+		for p in s.peers {
+			if p == nil {
+				continue
+			}
+
+			cid := inv.destination_id
+
+			if p.adopted && accepts_destination_id(&p.transport, cid) || string(cid) == string(p.scid[:]) {
+				return
+			}
+		}
+	}
+
+	response: [43]u8
+	n, err := reset_packet(s.reset, response[:], packet, peer, time.to_unix_nanoseconds(time.now()) / i64(time.Millisecond))
+
+	if err == .None && n > 0 {
+		_, _ = net.send_udp(s.socket, response[:n], peer)
+	}
+}
+
+// Unknown versions use only invariant fields. No peer state is allocated,
+// and a response is smaller than the admitted 1200-byte request datagram.
+version_negotiation_reply :: proc(socket: net.UDP_Socket, peer: net.Endpoint, datagram: []u8) -> bool {
+	inv, e := invariant_decode(datagram)
+
+	if e != .None || !inv.long_header || inv.version == 0 || inv.version == 1 || len(datagram) < 1200 {
+		return false
+	}
+
+	packet: [7 + 255 + 255 + 4]u8
+	n, error := version_negotiation_encode(packet[:], inv.source_id, inv.destination_id, []u32{ 1 })
+
+	if error != .None {
+		return false
+	}
+
+	written, se := net.send_udp(socket, packet[:n], peer)
+
+	return se == nil && written == n
+}

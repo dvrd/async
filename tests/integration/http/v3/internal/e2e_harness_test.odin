@@ -2,6 +2,7 @@ package http3
 
 import "shared:async/tls"
 import "core:fmt"
+import "core:mem"
 import "core:net"
 import "core:strconv"
 import "core:strings"
@@ -70,7 +71,7 @@ E2E_Call :: struct {
 }
 
 E2E :: struct {
-	listener:                               Listener,
+	listener:                               Server,
 	lock:                                   sync.Mutex,
 	stop:                                   bool,
 	worker:                                 ^thread.Thread,
@@ -97,6 +98,9 @@ E2E :: struct {
 	deaths:                                 [16]string,
 	death_peers:                            [16]^Live,
 	death_count:                            int,
+	// The test's allocator: the worker thread runs with a default context,
+	// and e2e_stop frees the deaths with the test's.
+	deaths_allocator:                       mem.Allocator,
 	graceful_peers:                         [16]^Live,
 	graceful_closes:                        int,
 }
@@ -460,7 +464,9 @@ e2e_worker :: proc(f: ^E2E) {
 		sync.lock(&f.lock)
 		listener_step(&f.listener)
 
-		for peer in f.listener.peers {
+		for c in f.listener.peers {
+			peer := live_of(c)
+
 			if peer != nil && peer.dead && peer.graceful && f.graceful_closes < len(f.graceful_peers) {
 				seen := false
 
@@ -483,7 +489,7 @@ e2e_worker :: proc(f: ^E2E) {
 
 				if !seen {
 					f.death_peers[f.death_count] = peer
-					f.deaths[f.death_count] = fmt.aprintf("%s", peer.reason, allocator = context.allocator)
+					f.deaths[f.death_count] = fmt.aprintf("%s", peer.reason, allocator = f.deaths_allocator)
 					f.death_count += 1
 				}
 			}
@@ -501,6 +507,7 @@ e2e_worker :: proc(f: ^E2E) {
 // config.endpoint, credentials and the handlers are filled in here.
 e2e_start :: proc(t: ^testing.T, f: ^E2E, config: Live_Config = {}) -> bool {
 	f.store = retry_test_store(t)
+	f.deaths_allocator = context.allocator
 	f.listener.config = config
 	// A caller's port is kept (a restart on the same port); zero picks one.
 	f.listener.config.endpoint = {net.IP4_Loopback, config.endpoint.port}
@@ -539,7 +546,7 @@ e2e_stop :: proc(f: ^E2E) {
 	listener_close(&f.listener)
 
 	for index in 0 ..< f.death_count {
-		delete(f.deaths[index])
+		delete(f.deaths[index], f.deaths_allocator)
 	}
 
 	tls.cert_pool_destroy(&f.roots)
@@ -600,11 +607,28 @@ e2e_sink :: proc() -> E2E_Sink {
 	return {bad_at = -1}
 }
 
+// How long an exchange, a tunnel's opening, or a tunnel run without progress
+// may take before the test calls it hung: a hang guard, not a speed bound. A
+// loaded host stretches the work, not its outcome: an upload read 7 octets at
+// a time takes 0.76 s on an idle host and went past 8 s at load 300 while
+// still sending (6400-8064 of its 8191 octets), and a 128 KiB upload in 256
+// octet turns ran at 5.5 KiB/s. A test that expects a deadline, or bounds a
+// wait on purpose, passes its own budget.
+E2E_EXCHANGE_WAIT :: 60 * time.Second
+
+// How soon a failure the test provoked must be reported for the test to tell
+// it was reported on the fault itself, not after a timer: half the default
+// idle timeout (30 s), the slowest timer a failure could ride other than the
+// exchange's own deadline (E2E_EXCHANGE_WAIT). A loaded host delays such a
+// failure by a second or two, so the margin is a hang guard's, not a speed
+// bound's; a test whose connections idle out sooner bounds by its own.
+E2E_PROMPT :: 15 * time.Second
+
 e2e_exchange :: proc(
 	f: ^E2E,
 	pool: ^Pool,
 	request: Client_Request,
-	budget: time.Duration = 8 * time.Second,
+	budget: time.Duration = E2E_EXCHANGE_WAIT,
 	result: ^Client_Result,
 ) {
 	r := request
@@ -695,7 +719,9 @@ e2e_snapshot :: proc(f: ^E2E, pool: ^Pool) -> E2E_Idle {
 
 	sync.lock(&f.lock)
 
-	for peer in f.listener.peers {
+	for c in f.listener.peers {
+		peer := live_of(c)
+
 		if peer == nil {
 			continue
 		}
@@ -739,7 +765,10 @@ e2e_snapshot :: proc(f: ^E2E, pool: ^Pool) -> E2E_Idle {
 // Lets both ends exchange their closing acknowledgements, then reports what is
 // still held. The client only moves while it is pumped, so its lanes are
 // maintained here.
-e2e_settle :: proc(f: ^E2E, pool: ^Pool, patience: time.Duration = 1500 * time.Millisecond) -> E2E_Idle {
+// Pumps the pool until both ends hold no request stream and no handler call,
+// E2E_EXCHANGE_WAIT as the hang guard (was 1.5 s, which a loaded host's
+// scheduling outlasts), and returns what they hold then.
+e2e_settle :: proc(f: ^E2E, pool: ^Pool, patience: time.Duration = E2E_EXCHANGE_WAIT) -> E2E_Idle {
 	until := time.time_add(time.now(), patience)
 	idle: E2E_Idle
 
@@ -816,7 +845,7 @@ e2e_lanes :: proc(pool: ^Pool) -> (used, alive: int) {
 	return
 }
 
-e2e_tunnel_open :: proc(f: ^E2E, pool: ^Pool, target: string, tunnel: ^Client_Connect, budget: time.Duration = 4 * time.Second) -> Client_Error {
+e2e_tunnel_open :: proc(f: ^E2E, pool: ^Pool, target: string, tunnel: ^Client_Connect, budget: time.Duration = E2E_EXCHANGE_WAIT) -> Client_Error {
 	return pool_connect_open(
 		pool,
 		e2e_endpoint(f),
@@ -846,7 +875,7 @@ e2e_tunnel_run :: proc(
 	send, expect: int,
 	finish: bool,
 	until_end: bool,
-	budget: time.Duration = 8 * time.Second,
+	budget: time.Duration = E2E_EXCHANGE_WAIT,
 	sent_base: int = 0,
 	received_base: int = 0,
 	chunk: int = 4096,
@@ -916,6 +945,11 @@ e2e_tunnel_run :: proc(
 
 		if done {
 			return r
+		}
+
+		// budget bounds a stretch with nothing moved, not the whole run.
+		if progressed {
+			deadline = time.time_add(time.now(), budget)
 		}
 
 		if e := client_connect_step(tunnel, deadline); e != .None {

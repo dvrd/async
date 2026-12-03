@@ -7,6 +7,7 @@ package async_e2e
 
 import "base:runtime"
 import "core:net"
+import "core:os"
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -412,8 +413,76 @@ end_runtime :: proc(t: ^testing.T, r: ^async.Runtime) {
 }
 
 // A loopback listener and its port.
+// The raw sockets of this suite. core:net creates and accepts them without
+// close-on-exec on Darwin, so a child process another test starts meanwhile
+// (curl, an nghttp2 peer) inherits them: a socket a test then closes stays open
+// in the child, and its peer never sees the close. A server waiting for that
+// close (h2_server_output_rate_with_an_opted_out_response_beside, after its
+// GOAWAY) waited out its close_timeout. Each is marked close-on-exec at once,
+// as the library marks its own (async.set_close_on_exec).
+e2e_dial_tcp :: proc(endpoint: net.Endpoint) -> (net.TCP_Socket, net.Network_Error) {
+	socket, error := net.dial_tcp(endpoint)
+	if error == nil {
+		_ = async.set_close_on_exec(socket)
+	}
+	return socket, error
+}
+
+e2e_listen_tcp :: proc(endpoint: net.Endpoint) -> (net.TCP_Socket, net.Network_Error) {
+	socket, error := net.listen_tcp(endpoint)
+	if error == nil {
+		_ = async.set_close_on_exec(socket)
+	}
+	return socket, error
+}
+
+e2e_accept_tcp :: proc(listener: net.TCP_Socket) -> (net.TCP_Socket, net.Endpoint, net.Accept_Error) {
+	socket, source, error := net.accept_tcp(listener)
+	if error == nil {
+		_ = async.set_close_on_exec(socket)
+	}
+	return socket, source, error
+}
+
+// Closes a raw test socket on the wire, then its descriptor. Marking a socket
+// close-on-exec just after core:net made it leaves a window: a child process
+// another test starts in it (an odin build, curl) still inherits the socket,
+// and a plain close then leaves the connection open in the child until it
+// exits. The websocket server waiting for a client's close waited out the
+// 10 s its test gave it while an odin build held the client. shutdown ends
+// the connection whoever holds a descriptor of it.
+e2e_close_tcp :: proc(socket: net.TCP_Socket) {
+	_ = net.shutdown(socket, .Both)
+	net.close(socket)
+}
+
+// A raw test socket closed while a child process runs is closed on the wire:
+// its peer reads the end at once, not when the child exits (e2e_dial_tcp).
+@(test)
+e2e_sockets_close_while_a_child_process_runs :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	listener, port := loopback_listener()
+	defer net.close(listener)
+	client, dial_error := e2e_dial_tcp({net.IP4_Loopback, port})
+	assert(dial_error == nil)
+	server, _, accept_error := e2e_accept_tcp(listener)
+	assert(accept_error == nil)
+	defer net.close(server)
+	child, started := os.process_start({command = {"/bin/sleep", "5"}})
+	testing.expect_value(t, started, nil)
+	net.close(client)
+	_ = net.set_option(server, .Receive_Timeout, 2 * time.Second)
+	buffer: [16]u8
+	n, error := net.recv_tcp(server, buffer[:])
+	testing.expectf(t, n == 0 && error == nil, "the peer read the close at once: %d octets, %v", n, error)
+	if started == nil {
+		_ = os.process_kill(child)
+		_, _ = os.process_wait(child, 5 * time.Second)
+	}
+}
+
 loopback_listener :: proc() -> (net.TCP_Socket, int) {
-	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	listener, listen_error := e2e_listen_tcp({net.IP4_Loopback, 0})
 	assert(listen_error == nil)
 	endpoint, endpoint_error := net.bound_endpoint(listener)
 	assert(endpoint_error == .None)
@@ -425,10 +494,10 @@ loopback_pair :: proc() -> (client, accepted: net.TCP_Socket) {
 	listener, port := loopback_listener()
 	defer net.close(listener)
 	dial_error: net.Network_Error
-	client, dial_error = net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	client, dial_error = e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(dial_error == nil)
 	accept_error: net.Accept_Error
-	accepted, _, accept_error = net.accept_tcp(listener)
+	accepted, _, accept_error = e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	return
 }
@@ -540,7 +609,7 @@ stream_write_parts_echoes_over_tls :: proc(t: ^testing.T) {
 	}
 	peer_dial(client, &r)
 
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	server := new(Peer, allocator)
 	defer free(server, allocator)
@@ -585,7 +654,7 @@ stream_write_parts_echoes_over_tcp :: proc(t: ^testing.T) {
 	client.dial = {host = "127.0.0.1", port = port}
 	peer_dial(client, &r)
 
-	accepted, _, accept_error := net.accept_tcp(listener)
+	accepted, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 	server := new(Peer, allocator)
 	defer free(server, allocator)
@@ -605,4 +674,224 @@ stream_write_parts_echoes_over_tcp :: proc(t: ^testing.T) {
 	testing.expect(t, client.quiescent_at_done && server.quiescent_at_done)
 
 	end_runtime(t, &r)
+}
+
+// A TLS server task that writes and then waits on something other than its
+// Stream: here a timer the test never lets fire, until it releases the task.
+Parked_Writer :: struct {
+	task:     async.Task,
+	r:        ^async.Runtime,
+	socket:   async.Socket,
+	accept:   async.Accept_TLS_Config,
+	stream:   async.Stream,
+	step:     enum {
+		Begin,
+		Handshake,
+		Write,
+		Parked,
+		Close,
+		Quiesce,
+		Finished,
+	},
+	written:  int,
+	error:    async.Error,
+	// Posted once stream_write took the whole message, before the task
+	// parks; the task leaves its park once released is set and it is woken.
+	parked:   sync.Sema,
+	released: bool,
+	finished: sync.Sema,
+}
+
+PARKED_MESSAGE :: "the head, then a long wait"
+
+parked_writer_fail :: proc(w: ^Parked_Writer, error: async.Error) -> async.Resume_Result {
+	if w.error == nil {
+		w.error = error
+	}
+	async.stream_abort(&w.stream)
+	w.step = .Quiesce
+	return .Yield
+}
+
+parked_writer_resume :: proc(data: rawptr) -> async.Resume_Result {
+	w := cast(^Parked_Writer)data
+	if w.step != .Begin && w.step != .Handshake && w.step != .Finished {
+		if error := async.stream_drive(&w.stream); error != nil && w.step != .Quiesce {
+			return parked_writer_fail(w, error)
+		}
+	}
+	for {
+		switch w.step {
+		case .Begin:
+			if error := async.accept_tls_begin(&w.stream, &w.task, w.socket, w.accept); error != nil {
+				w.error = error
+				_ = async.close(w.socket)
+				w.step = .Finished
+				continue
+			}
+			w.step = .Handshake
+		case .Handshake:
+			error := async.accept_tls_finish(&w.stream)
+			if error == .Pending {
+				switch waited := async.accept_tls_wait(&w.stream); waited {
+				case nil:
+					return .Yield
+				case .Pending:
+					return .Waiting
+				case:
+					return parked_writer_fail(w, waited)
+				}
+			}
+			if error != nil {
+				return parked_writer_fail(w, error)
+			}
+			w.step = .Write
+		case .Write:
+			message := transmute([]u8)string(PARKED_MESSAGE)
+			for w.written < len(message) {
+				n, error := async.stream_write(&w.stream, message[w.written:], {})
+				w.written += n
+				switch error {
+				case nil:
+					continue
+				case .Pending:
+					switch waited := async.stream_wait(&w.stream, false, true, {}); waited {
+					case nil:
+						return .Yield
+					case .Pending:
+						return .Waiting
+					case:
+						return parked_writer_fail(w, waited)
+					}
+				}
+				return parked_writer_fail(w, error)
+			}
+			w.step = .Parked
+			sync.post(&w.parked)
+		case .Parked:
+			// No stream_wait: the task waits on its own timer alone.
+			if !sync.atomic_load(&w.released) {
+				if async.sleep_until_earlier(w.r, async.deadline_after(w.r, 30 * time.Second)) == .Pending {
+					return .Waiting
+				}
+				return .Yield
+			}
+			w.step = .Close
+		case .Close:
+			error := async.stream_close(&w.stream, async.deadline_after(w.r, 5 * time.Second))
+			if error == .Pending {
+				switch waited := async.stream_wait(&w.stream, false, false, {}); waited {
+				case nil:
+					return .Yield
+				case .Pending:
+					return .Waiting
+				}
+				return .Yield
+			}
+			w.step = .Quiesce
+		case .Quiesce:
+			_ = async.stream_drive(&w.stream)
+			if async.stream_quiescent(&w.stream) {
+				async.stream_destroy(&w.stream)
+				w.step = .Finished
+				continue
+			}
+			if async.stream_wait(&w.stream, false, false, {}) == .Pending {
+				return .Waiting
+			}
+			return .Yield
+		case .Finished:
+			return .Done
+		}
+	}
+}
+
+// stream_write over TLS puts the record on the socket before it returns, as
+// Go's tls.Conn.Write does: a task that writes and then waits on something
+// other than its Stream (its own timer, another stream, a job) does not hold
+// the record back until its next resume. The server task here parks on a
+// timer the test never lets fire, and the client reads the message while it
+// is parked; a record left for the next drive would arrive only once the
+// task was woken, and the read would time out.
+@(test)
+stream_write_sends_a_tls_record_before_it_returns :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
+	assert(store_error == nil)
+	r: async.Runtime
+	new_runtime(&r)
+	client, accepted := loopback_pair()
+
+	w := new(Parked_Writer, allocator)
+	defer free(w, allocator)
+	w.r = &r
+	w.accept = {certificates = {store}, next_protos = ALPN_OFFER}
+	w.task = {
+		data      = w,
+		resume    = parked_writer_resume,
+		on_cancel = proc(data: rawptr) -> async.Resume_Result {
+			w := cast(^Parked_Writer)data
+			if w.step == .Begin {
+				_ = async.close(w.socket)
+				return .Done
+			}
+			if w.step == .Finished {
+				return .Done
+			}
+			async.stream_abort(&w.stream)
+			w.step = .Quiesce
+			return .Yield
+		},
+		on_done   = proc(data: rawptr) {sync.post(&(cast(^Parked_Writer)data).finished)},
+	}
+	assert(async.register(&r, &w.task) == nil)
+	adopted: async.Runtime_Error
+	w.socket, adopted = async.adopt(&r, &w.task, accepted)
+	assert(adopted == nil)
+	assert(async.wake(&r, &w.task))
+
+	roots := new(tls.Cert_Pool, allocator)
+	defer free(roots, allocator)
+	if added, roots_error := tls.cert_pool_parse(roots, ROOT, allocator); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer tls.cert_pool_destroy(roots)
+	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
+	assert(net.set_option(client, .Send_Timeout, 5 * time.Second) == .None)
+	transport := new(net.TCP_Connection, allocator)
+	defer free(transport, allocator)
+	transport.socket = client
+	conn := new(tls.Conn, allocator)
+	defer free(conn, allocator)
+	assert(tls.client(conn, net.tcp_connection(transport), {server_name = SERVER_NAME, root_cas = roots.roots[:roots.count], next_protos = ALPN_OFFER}, allocator) == nil)
+
+	handshake := tls.handshake_until(conn, time.time_add(time.now(), 5 * time.Second))
+	testing.expectf(t, handshake == nil, "client handshake: %v", handshake)
+	parked := sync.sema_wait_with_timeout(&w.parked, 10 * time.Second)
+	testing.expectf(t, parked, "the server wrote its message (%d bytes, %v)", w.written, w.error)
+	if handshake == nil && parked {
+		// The server task is parked: only what stream_write already sent can
+		// arrive. The read deadline only bounds the failure.
+		assert(tls.set_read_deadline(conn, time.time_add(time.now(), 5 * time.Second)) == nil)
+		received: [len(PARKED_MESSAGE)]u8
+		got := 0
+		for got < len(received) {
+			n, read_error := tls.read(conn, received[got:])
+			if read_error != nil || n <= 0 {
+				testing.expectf(t, false, "the client read %d of %d bytes while the server was parked: %v", got, len(received), read_error)
+				break
+			}
+			got += n
+		}
+		testing.expect_value(t, string(received[:got]), PARKED_MESSAGE)
+	}
+	tls.conn_close(conn)
+
+	sync.atomic_store(&w.released, true)
+	_ = async.wake(&r, &w.task)
+	testing.expect(t, sync.sema_wait_with_timeout(&w.finished, 10 * time.Second), "the server task finished")
+	testing.expectf(t, w.error == nil, "server: %v", w.error)
+	end_runtime(t, &r)
+	testing.expect(t, async.certificate_destroy(store) == nil)
 }

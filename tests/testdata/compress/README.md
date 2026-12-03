@@ -28,6 +28,14 @@ across input/output partitions and work budgets, against `brotli_decompress`, ev
 point, trailing bytes, limits, bit flips, and hand-assembled metadata/uncompressed
 meta-blocks.
 
+`trees256.br` is hand-assembled (`put_tree_count_stream` in
+`tests/unit/compress/brotli_decompress_test.odin` writes the same bytes): one
+compressed meta-block that declares 256 block types of each category and 256
+literal and distance trees, the most RFC 7932 allows, every tree a one-symbol
+code, decoding to the byte `t`. The reference `brotli` CLI 1.2.1 accepts it and
+decodes the same byte. It checks that the default table bound admits every
+conforming stream and that a lowered bound refuses it at its header.
+
 The Odin tests compare complete reference bytes across independent input/output
 partitions and work budgets, enforce exact limits and validate terminal errors.
 These are finite deterministic tests, not a claim of comprehensive fuzz coverage.

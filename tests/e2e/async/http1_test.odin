@@ -549,7 +549,7 @@ Early_Outcome :: enum {
 // that), then reads until the end. The answer must be status with a body of
 // expected.
 early_tcp_round :: proc(endpoint: net.Endpoint, head: string, status: string, expected: string) -> (Early_Outcome, int, net.Network_Error) {
-	client, dialed := net.dial_tcp(endpoint)
+	client, dialed := e2e_dial_tcp(endpoint)
 	if dialed != nil {
 		return .Lost, 0, dialed
 	}
@@ -664,7 +664,7 @@ h1_server_sleeps_while_a_handler_waits :: proc(t: ^testing.T) {
 	if !h1_site_start(t, site, r) {
 		return
 	}
-	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, site.port})
+	socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, site.port})
 	if testing.expectf(t, dialed == nil, "dial: %v", dialed) {
 		request := "GET /deferred-slow HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
 		sent, send_error := net.send_tcp(socket, transmute([]u8)request)
@@ -732,7 +732,7 @@ h1_server_keeps_alive_for_curl :: proc(t: ^testing.T) {
 // One raw client of a site over plain TCP: sends request, then reads until the
 // server closes.
 h1_raw_round :: proc(t: ^testing.T, port: int, request: string, location := #caller_location) -> string {
-	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	if !testing.expectf(t, dialed == nil, "dial: %v", dialed, loc = location) {
 		return ""
 	}
@@ -1350,7 +1350,7 @@ h1_client_rejects_malformed_responses :: proc(t: ^testing.T) {
 			on_done   = proc(data: rawptr) {sync.post(&(cast(^H1_Client)data).finished)},
 		}
 		assert(async.spawn(r, &c.task) == nil)
-		peer, _, accept_error := net.accept_tcp(listener)
+		peer, _, accept_error := e2e_accept_tcp(listener)
 		testing.expect_value(t, accept_error, net.Accept_Error.None)
 		assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == .None)
 		head: [512]u8

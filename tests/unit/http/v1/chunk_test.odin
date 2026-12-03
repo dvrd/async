@@ -79,6 +79,23 @@ chunk_encode_round_trips_through_the_decoder :: proc(t: ^testing.T) {
 	testing.expect_value(t, short_last, http.HTTP_Error.Destination_Undersized)
 }
 
+// An obs-fold in the trailer section continues the previous field's value
+// (RFC 9112 section 5.2), as the response head decoder reads one, so a client
+// keeps a response whose trailers an old server or intermediary folded.
+@(test)
+chunk_trailer_obs_fold_continues_the_previous_value :: proc(t: ^testing.T) {
+	for wire in ([]string {
+			"0\r\nX-Checksum: abc\r\n def\r\n\r\n",
+			"0\r\nX-A: a\r\n\tb\r\n  c\r\nX-B: d\r\n\r\n",
+		}) {
+		decoder: Chunk_Decoder
+		testing.expect_value(t, chunk_decoder_init(&decoder, 1024), nil)
+		body: [8]u8
+		consumed, _, done, failure := chunk_decoder_feed(&decoder, transmute([]u8)wire, body[:])
+		testing.expectf(t, failure == nil && done && consumed == len(wire), "%q: %v", wire, failure)
+	}
+}
+
 // Request trailers are checked as headers, and the fields that frame, route
 // or authenticate a message are refused as reserved, within the decoder's
 // bounds.
@@ -191,7 +208,10 @@ chunk_stream_invalid_eof_and_sticky_error :: proc(t: ^testing.T) {
 			{"3\r\nabc\r\n3\r\n", .Body_Oversized},
 			{"0\r\nContent-Length: 1\r\n\r\n", .Invalid_Trailer},
 			{"0\r\nCookie: spoof\r\n\r\n", .Invalid_Trailer},
+			// Whitespace on the first line of the section folds no field.
 			{"0\r\n folded\r\n\r\n", .Invalid_Trailer},
+			// A folded line is value octets.
+			{"0\r\nX: a\r\n \x7fb\r\n\r\n", .Invalid_Trailer},
 			// A trailer line is a field line (RFC 9112 section 7.1.2): one
 			// without a colon, or a value with DEL or NUL, is refused.
 			{"0\r\nbadtrailer\r\n\r\n", .Invalid_Trailer},

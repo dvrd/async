@@ -1244,9 +1244,10 @@ block_test_malformed :: proc(t: ^testing.T) {
 
 		result := block_test_decode(&d, &s, wire)
 
-		if mode == 0 {
-			// A section over its field count is decoded and dropped: the
-			// decoder stays usable (RFC 9113 section 10.5.1).
+		if mode <= 2 {
+			// A section over its field count, its decoded size or its string
+			// limit is decoded and dropped: no representation reached the
+			// table, so the decoder stays usable (RFC 9113 section 10.5.1).
 			testing.expect_value(t, result.status, Block_Status.Ready)
 			testing.expect(t, result.oversized)
 			fields, ready := section_fields(&s)
@@ -1255,8 +1256,7 @@ block_test_malformed :: proc(t: ^testing.T) {
 			testing.expect_value(t, decoder_begin(&d, &s), nil)
 			decoder_abort(&d)
 		} else {
-			// Limits under which a string cannot be held even alone, the
-			// wire buffer and the integer width stay fatal.
+			// The wire buffer and the integer width stay fatal.
 			testing.expect_value(t, result.error, .Limit_Exceeded)
 		}
 
@@ -1825,6 +1825,77 @@ hpack_discard_retry_charges_once :: proc(t: ^testing.T) {
 	// The compression context survived: the next block names the entry.
 	second := block_test_decode(&d, &s, []u8{0x82})
 	testing.expect_value(t, second.status, Block_Status.Ready)
+}
+
+// A table larger than the section storage does not turn every oversized
+// section into a lost compression context: a block of small fields past the
+// field count is decoded and dropped, whatever the table's size. Only a
+// literal with incremental indexing whose string the scratch cannot hold
+// while the table could still take the entry is fatal; one the table could
+// not take either empties the table (RFC 7541 section 4.4) and is dropped.
+@(test)
+hpack_discard_mode_with_a_table_larger_than_the_section :: proc(t: ^testing.T) {
+	limits := DEFAULT_LIMITS
+	limits.table_bytes = 131072
+	limits.decoded_field_bytes = 65536
+	limits.string_bytes = 65536
+	d: Decoder
+	s: Field_Section
+	testing.expect_value(t, decoder_init(&d, limits, 131072, rt.heap_allocator()), nil)
+	testing.expect_value(t, section_init(&s, limits, rt.heap_allocator()), nil)
+	block := make([]u8, int(limits.fields) + 1, rt.heap_allocator())
+	for &octet in block {
+		octet = 0x82
+	}
+	result := block_test_decode(&d, &s, block)
+	testing.expect_value(t, result.status, Block_Status.Ready)
+	testing.expect(t, result.oversized, "the fields were dropped")
+	fields, ready := section_fields(&s)
+	testing.expect(t, ready && len(fields) == 0)
+	testing.expect_value(t, section_reset(&s), nil)
+	// The compression context survived.
+	second := block_test_decode(&d, &s, []u8{0x82})
+	testing.expect_value(t, second.status, Block_Status.Ready)
+	fields, ready = section_fields(&s)
+	testing.expect(t, ready && len(fields) == 1)
+	delete(block, rt.heap_allocator())
+	decoder_destroy(&d)
+	section_destroy(&s)
+
+	// Name 10 + value 100: the value outgrows a 64-octet scratch even alone.
+	literal := make([dynamic]u8, 0, 128, rt.heap_allocator())
+	defer delete(literal)
+	append(&literal, 0x40, 0x0a)
+	append(&literal, ..transmute([]u8)string("x-abcdefgh"))
+	append(&literal, 0x64)
+	for _ in 0 ..< 100 {
+		append(&literal, 'v')
+	}
+
+	for table in ([]u32{200, 80}) {
+		small := DEFAULT_LIMITS
+		small.decoded_field_bytes = 64
+		small.table_bytes = table
+		testing.expect_value(t, decoder_init(&d, small, table, rt.heap_allocator()), nil)
+		testing.expect_value(t, section_init(&s, small, rt.heap_allocator()), nil)
+		outcome := block_test_decode(&d, &s, literal[:])
+
+		if table == 200 {
+			// 142 octets fit a 200-octet table: the entry cannot be built.
+			testing.expect_value(t, outcome.status, Block_Status.Failed)
+			testing.expect_value(t, outcome.error, .Limit_Exceeded)
+		} else {
+			// Larger than an 80-octet table: emptied, the block is dropped.
+			testing.expect_value(t, outcome.status, Block_Status.Ready)
+			testing.expect(t, outcome.oversized)
+			testing.expect_value(t, d._table._count, 0)
+			testing.expect_value(t, section_reset(&s), nil)
+			testing.expect_value(t, block_test_decode(&d, &s, []u8{0x82}).status, Block_Status.Ready)
+		}
+
+		decoder_destroy(&d)
+		section_destroy(&s)
+	}
 }
 
 // Fixed seed, bounded rounds: valid blocks from the encoder, then flipped,

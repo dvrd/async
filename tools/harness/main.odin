@@ -65,8 +65,25 @@ require :: proc(condition: bool, message: string) {
 		quit(1)
 	}
 }
+// The harness's clock for deadlines and durations: time the machine was
+// awake. A suite's timeout bounds the time its tests ran, and nothing runs
+// while the machine sleeps; on macOS time.tick_now (CLOCK_MONOTONIC_RAW) keeps
+// counting through a sleep, so a suite that was running when the lid closed
+// was killed as a timeout the moment the machine woke, with its slowest tests
+// "left undone". CLOCK_UPTIME_RAW stops during a sleep. Linux's
+// CLOCK_MONOTONIC, which time.tick_now reads there, already does.
+when ODIN_OS == .Darwin {
+	AWAKE_CLOCK :: posix.Clock(8) // CLOCK_UPTIME_RAW
+}
+
 now_ns :: proc() -> i64 {
-	return time.tick_now()._nsec
+	when ODIN_OS == .Darwin {
+		t: posix.timespec
+		posix.clock_gettime(AWAKE_CLOCK, &t)
+		return i64(t.tv_sec) * 1e9 + i64(t.tv_nsec)
+	} else {
+		return time.tick_now()._nsec
+	}
 }
 // Published report objects share a map value with their parent. Reserve their
 // bounded field set before publishing so later updates cannot invalidate it.
@@ -193,15 +210,17 @@ json_bytes :: proc(value: j.Value) -> []u8 {
 
 	return bytes
 }
-emit :: proc(prefix: string, value: j.Value) {
+// emit writes one control line, to stdout unless a destination is given.
+emit :: proc(prefix: string, value: j.Value, to: ^os.File = nil) {
 	bytes := json_bytes(value)
 	defer delete(bytes)
+	destination := to if to != nil else os.stdout
 
 	if prefix != "" {
-		fmt.printf("%s ", prefix)
+		fmt.fprintf(destination, "%s ", prefix)
 	}
 
-	fmt.println(string(bytes))
+	fmt.fprintln(destination, string(bytes))
 }
 save :: proc(path: string, value: j.Value) {
 	bytes := json_bytes(value)
@@ -261,7 +280,7 @@ main :: proc() {
 
 	if flag("--help") || flag("-h") || os.args[1] == "help" {
 		fmt.println(
-			"Native async tools: test, api-update, connect-compatibility, generator, vendor-project, connect-lifecycle, profile-run, profile-report, deadline-growth-load, interop-tls-flight, interop-tls-tcp, interop-tls-offer, interop-tls-signing, interop-tls-hello, interop-tls-mtls, interop-tls-resumption, interop-tls-alpn, interop-tls-verify, interop-quic-ecn, interop-quic-cross-path, interop-quic-zero-rtt, interop-h2spec, interop-h2specd, interop-autobahn, interop-autobahn-client, tls-gate, outbound-gate, request-budget-gate, load107, validate.",
+			"Native async tools: test, api-update, style, style-check, connect-compatibility, generator, vendor-project, connect-lifecycle, profile-run, profile-report, deadline-growth-load, interop-tls-flight, interop-tls-tcp, interop-tls-offer, interop-tls-signing, interop-tls-hello, interop-tls-mtls, interop-tls-resumption, interop-tls-alpn, interop-tls-verify, interop-quic-ecn, interop-quic-cross-path, interop-quic-zero-rtt, interop-h2spec, interop-h2specd, interop-autobahn, interop-autobahn-client, tls-gate, outbound-gate, request-budget-gate, load107, validate.",
 		)
 		fmt.println(
 			"Test: [--package async|consumer|PACKAGE] [--unit] [--integration] [--e2e] [--shared DIR] [--root DIR] [-- Odin flags]. Connect compatibility: --old-core-root PATH.",
@@ -285,8 +304,7 @@ main :: proc() {
 		require(os.set_env("PATH", path) == nil, "C toolchain selection failed")
 	}
 
-	// Suites keep the caller's temporary directory; controllers work inside the job.
-	job_begin(os.args[1] != "test")
+	job_begin()
 	defer job_end()
 	defer cleanup_children()
 
@@ -295,6 +313,10 @@ main :: proc() {
 		test_main()
 	case "api-update":
 		api_update_main()
+	case "style":
+		style_main(true)
+	case "style-check":
+		style_main(false)
 	case "connect-compatibility":
 		compatibility_main()
 	case "generator":

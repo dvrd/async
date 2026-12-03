@@ -18,6 +18,7 @@ package http3
 // acknowledge on their own, RFC 9000 section 13.2.1) and a CRYPTO stream split
 // into 33 one-byte gaps that the client must still acknowledge.
 
+import "base:runtime"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -132,7 +133,7 @@ handshake_fault_payload :: proc(fault: Handshake_Fault, dst: []u8) -> (n: int, c
 }
 
 Fault_Peer :: struct {
-	listener:       Listener,
+	listener:       Server,
 	probe:          Retry_Probe,
 	socket:         net.UDP_Socket,
 	server, client: net.Endpoint,
@@ -141,8 +142,11 @@ Fault_Peer :: struct {
 	fault:          Handshake_Fault,
 	injected:       bool,
 	injected_at:    time.Tick,
-	held:           [8][1200]u8,
-	held_len:       [8]int,
+	// The server's datagrams held back, in order. However many the server
+	// sends while it waits (its probe timeouts, answers to the client's) are
+	// all held: how many that is depends on how long the hold lasts on a
+	// loaded host, not on anything the test checks.
+	held:           [dynamic]Fault_Held,
 	held_n:         int,
 	released:       bool,
 	// The crafted packet: its level and number, and whether an ACK frame of
@@ -166,7 +170,9 @@ Fault_Peer :: struct {
 }
 
 fault_peer_live :: proc(p: ^Fault_Peer) -> ^Live {
-	for s in p.listener.peers {
+	for c in p.listener.peers {
+		s := live_of(c)
+
 		if s != nil && s.installed {
 			return s
 		}
@@ -218,6 +224,25 @@ fault_seal :: proc(p: ^Fault_Peer, s: ^Live, level: int, plain: []u8, dst: []u8,
 	return hn + n
 }
 
+Fault_Held :: struct {
+	data: [1200]u8,
+	n:    int,
+}
+
+// Holds a datagram of the server's. The relay's thread appends while the
+// test's thread allocates, so the array uses the heap allocator, which is
+// safe across threads.
+fault_hold :: proc(p: ^Fault_Peer, datagram: []u8) {
+	if p.held == nil {
+		p.held = make([dynamic]Fault_Held, runtime.heap_allocator())
+	}
+
+	held: Fault_Held
+	held.n = copy(held.data[:], datagram)
+	append(&p.held, held)
+	p.held_n = len(p.held)
+}
+
 fault_send :: proc(p: ^Fault_Peer, datagram: []u8) {
 	_, _ = net.send_udp(p.socket, datagram, p.client)
 }
@@ -235,13 +260,7 @@ fault_from_server :: proc(p: ^Fault_Peer, data: []u8) {
 
 	if p.injected {
 		if p.held_n > 0 && !p.released {
-			if p.held_n == len(p.held) {
-				p.failure = "more than eight datagrams were held"
-				return
-			}
-
-			p.held_len[p.held_n] = copy(p.held[p.held_n][:], data)
-			p.held_n += 1
+			fault_hold(p, data)
 			return
 		}
 
@@ -302,8 +321,7 @@ fault_from_server :: proc(p: ^Fault_Peer, data: []u8) {
 			cn += copy(combined[cn:], initial)
 		}
 
-		p.held_len[0] = copy(p.held[0][:], data)
-		p.held_n = 1
+		fault_hold(p, data)
 	case .Initial_Trailing_Crypto:
 		// Ahead of the genuine datagram, a padded Initial whose one CRYPTO
 		// byte follows the ServerHello: the client finds it behind the
@@ -431,7 +449,7 @@ fault_from_client :: proc(p: ^Fault_Peer, data: []u8) {
 						p.close_code = code
 					}
 
-					p.closes += 1
+					sync.atomic_add(&p.closes, 1)
 				}
 
 				lone = false
@@ -475,8 +493,8 @@ fault_peer_step :: proc(p: ^Fault_Peer) {
 	if p.held_n > 0 && !p.released && time.tick_since(p.injected_at) >= FAULT_HOLD {
 		p.released = true
 
-		for i in 0 ..< p.held_n {
-			fault_send(p, p.held[i][:p.held_len[i]])
+		for &held in p.held {
+			fault_send(p, held.data[:held.n])
 		}
 	}
 }
@@ -486,9 +504,20 @@ Fault_Outcome :: struct {
 	elapsed: time.Duration,
 }
 
+// How long handshake_fault_run waits for the relay to read a close the
+// client already sent: a hang guard, which only decides how soon a missing
+// close is reported. The client sends the close before the request returns,
+// and only the delivery to the relay's socket and the relay's thread, which
+// a loaded host holds back (up to 0.9 s measured at load 340), stand between
+// it and the count.
+FAULT_CLOSE_WAIT :: 20 * time.Second
+
+// want_close: the client is expected to have closed; the run returns once the
+// relay has read that close, or after FAULT_CLOSE_WAIT.
 handshake_fault_run :: proc(
 	t: ^testing.T,
 	p: ^Fault_Peer,
+	want_close: bool,
 	roots_pem: []u8 = #load("../../../tests/testdata/credentials/rsa2048-valid.pem"),
 ) -> Fault_Outcome {
 	store := retry_test_store(t)
@@ -529,15 +558,29 @@ handshake_fault_run :: proc(
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	outcome.elapsed = time.tick_since(start)
 	pool_close(pool)
-	// Let the server read what the client sent last.
-	time.sleep(50 * time.Millisecond)
+
+	// The client sent its CONNECTION_CLOSE before the request returned, but
+	// the relay counts it only when its thread next runs.
+	if want_close {
+		until := time.tick_add(time.tick_now(), FAULT_CLOSE_WAIT)
+
+		for sync.atomic_load(&p.closes) == 0 && time.tick_diff(time.tick_now(), until) > 0 {
+			time.sleep(time.Millisecond)
+		}
+	} else {
+		// Let the server read what the client sent last.
+		time.sleep(50 * time.Millisecond)
+	}
+
 	sync.atomic_store(&p.stop, true)
 	thread.join(worker)
 	thread.destroy(worker)
+	delete(p.held)
+	p.held = nil
 
 	return outcome
 }
@@ -546,13 +589,13 @@ handshake_fault_check :: proc(t: ^testing.T, fault: Handshake_Fault) {
 	p := new(Fault_Peer)
 	defer free(p)
 	p.fault = fault
-	o := handshake_fault_run(t, p)
+	o := handshake_fault_run(t, p, fault not_in HANDSHAKE_FAULT_POSITIVE && fault != .Close_Valid)
 	r := &o.result
 	scratch: [64]u8
 	_, code := handshake_fault_payload(fault, scratch[:])
 	testing.expectf(t, p.injected, "%v: nothing was injected", fault)
 	testing.expectf(t, p.failure == "", "%v: %s", fault, p.failure)
-	testing.expectf(t, o.elapsed < 5 * time.Second, "%v: took %v", fault, o.elapsed)
+	testing.expectf(t, o.elapsed < E2E_PROMPT, "%v: took %v", fault, o.elapsed)
 
 	if fault in HANDSHAKE_FAULT_POSITIVE {
 		testing.expectf(
@@ -619,7 +662,6 @@ handshake_fault_check :: proc(t: ^testing.T, fault: Handshake_Fault) {
 // reason.
 @(test)
 h3_client_does_not_acknowledge_non_eliciting_handshake_packets :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 
 	for fault in HANDSHAKE_FAULT_CONTROLS {
 		handshake_fault_check(t, fault)
@@ -630,7 +672,6 @@ h3_client_does_not_acknowledge_non_eliciting_handshake_packets :: proc(t: ^testi
 // carried the fault and Saba's binary was the client.
 @(test)
 h3_client_handshake_faults :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 
 	for fault in Handshake_Fault {
 		if fault not_in HANDSHAKE_FAULT_CONTROLS {
@@ -644,13 +685,12 @@ h3_client_handshake_faults :: proc(t: ^testing.T) {
 // section 4.8), in a Handshake packet, before it sends any request.
 @(test)
 h3_client_refuses_an_untrusted_server_with_crypto_error :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 	p := new(Fault_Peer)
 	defer free(p)
 	p.passthrough = true
-	o := handshake_fault_run(t, p, #load("../../../tests/testdata/mtls/root.pem"))
+	o := handshake_fault_run(t, p, true, #load("../../../tests/testdata/mtls/root.pem"))
 	testing.expectf(t, o.result.error == .Certificate && !o.result.sent, "error=%v sent=%v reason=%s", o.result.error, o.result.sent, string(o.result.reason[:o.result.reason_len]))
 	testing.expect_value(t, p.probe.calls, 0)
 	testing.expectf(t, p.closes > 0 && p.close_code == 0x100 + 48, "closes=%d code=0x%x", p.closes, p.close_code)
-	testing.expectf(t, o.elapsed < 5 * time.Second, "took %v", o.elapsed)
+	testing.expectf(t, o.elapsed < E2E_PROMPT, "took %v", o.elapsed)
 }

@@ -85,6 +85,10 @@ error_mappings_name_the_conditions_callers_branch_on :: proc(t: ^testing.T) {
 	testing.expect_value(t, handshake_error(.Unexpected_Extension), Error(Protocol_Error.Unsupported_Extension))
 	testing.expect_value(t, transport_error(net.TCP_Recv_Error.Timeout), Error(net.TCP_Recv_Error.Timeout))
 	testing.expect_value(t, transport_error(net.Connection_Error.Cancelled), Error(General_Error.Cancelled))
+	// A Server_Async_Conn whose handshake deadline passed reports the
+	// timeout itself, not an internal error of the server's.
+	testing.expect_value(t, server_async_failure_error(IO_Error.Handshake_Timeout), Error(IO_Error.Handshake_Timeout))
+	testing.expect_value(t, server_async_failure_error(IO_Error.Invalid_Post_Handshake), Error(Protocol_Error.Decode_Error))
 }
 
 // read and write take a nil Conn as every other call of the Conn does: an

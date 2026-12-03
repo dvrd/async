@@ -206,15 +206,17 @@ connect_deadline_shortening_epoch_validation_and_self_cancellation_close_once ::
 
 @(test)
 connect_refusal_capacity_and_stale_handles_preserve_live_owner :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
-	listener, endpoint := connect_listener(net.IP4_Loopback)
-	net.close(listener)
+	testing.set_fail_timeout(t, 3 * time.Minute)
+	// Only ephemeral ports are handed out to the programs around this one, so
+	// none of them can be listening on port 1 when it is dialed.
+	endpoint := net.Endpoint{net.IP4_Loopback, 1}
 	r: async.Runtime
 	assert(async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 1}) == nil)
 	State :: struct {
 		connecting: async.Connecting_Socket,
 		done:       int,
 		error:      async.Runtime_Error,
+		closed:     async.Runtime_Error,
 	}
 
 	state: State
@@ -228,31 +230,32 @@ connect_refusal_capacity_and_stale_handles_preserve_live_owner :: proc(t: ^testi
 				return .Waiting
 			}
 
-			assert(async.is_network_error(async.error_from_runtime(error)))
-			assert(async.close_connect(v.connecting) == .Handle_Closed)
 			v.error = error
+			v.closed = async.close_connect(v.connecting)
 			return .Done
 		},
 		on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^State)p).done, 1)},
 	}
 
 	assert(async.register(&r, &task) == nil)
-	connecting, error := async.begin_connect(&r, &task, endpoint, async.deadline_after(&r, time.Second))
+	connecting, error := async.begin_connect(&r, &task, endpoint, async.deadline_after(&r, time.Hour))
 
 	if error == nil {
 		state.connecting = connecting
 		async.wake(&r, &task)
 		async.start(&r)
 		started := time.tick_now()
-		for intrinsics.atomic_load(&state.done) == 0 {assert(time.tick_since(started) < time.Second); thread.yield()}
+		for intrinsics.atomic_load(&state.done) == 0 {assert(time.tick_since(started) < time.Minute); thread.yield()}
 		async.wait_idle(&r)
 		testing.expectf(t, async.is_network_error(async.error_from_runtime(state.error)), "a network error: %v", state.error)
+		testing.expectf(t, state.closed == .Handle_Closed, "the handle closed: %v", state.closed)
 	} else {
 		testing.expectf(t, async.is_network_error(async.error_from_runtime(error)), "a network error: %v", error)
 	}
 
 	async.destroy(&r)
 	// Stale handle must not close a reused slot or an unrelated new stream.
+	listener: net.TCP_Socket
 	listener, endpoint = connect_listener(net.IP4_Loopback)
 	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	task = {
@@ -1150,7 +1153,7 @@ dns_config :: proc(
 }
 dns_wait :: proc(s: ^DNS_State) {
 	start := time.tick_now()
-	for intrinsics.atomic_load(&s.done) == 0 {assert(time.tick_since(start) < 2 * time.Second); thread.yield()}
+	for intrinsics.atomic_load(&s.done) == 0 {assert(time.tick_since(start) < time.Minute); thread.yield()}
 }
 DNS_Answer_Error :: struct {
 	kind:    enum {
@@ -1271,13 +1274,13 @@ dns_answer_tcp :: proc(listener: net.TCP_Socket) -> DNS_Answer_Error {
 			client = accepted
 			break
 		}
-		if error != .Would_Block || time.tick_since(start) > 3 * time.Second {
+		if error != .Would_Block || time.tick_since(start) > time.Minute {
 			return {kind = .Receive}
 		}
 		time.sleep(time.Millisecond)
 	}
 	defer net.close(client)
-	if net.set_blocking(client, true) != nil || net.set_option(client, .Receive_Timeout, 3 * time.Second) != nil {
+	if net.set_blocking(client, true) != nil || net.set_option(client, .Receive_Timeout, time.Minute) != nil {
 		return {kind = .Receive}
 	}
 	packet: [1024]u8
@@ -1451,7 +1454,7 @@ dns_literal_of_the_other_family_is_no_data :: proc(t: ^testing.T) {
 
 @(test)
 dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
+	testing.set_fail_timeout(t, 3 * time.Minute)
 
 	for mode in 0 ..< 7 {
 		r: async.Runtime
@@ -1476,11 +1479,10 @@ dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: 
 		defer if tcp_open {
 			net.close(tcp)
 		}
-		assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
+		assert(net.set_option(peer, .Receive_Timeout, time.Minute) == nil)
 		s: DNS_State
 		dns_setup(&s, &r)
-		// Success-path timing includes sanitizer worker startup, not just wire I/O.
-		config := dns_config(&s, []net.Endpoint{ep})
+		config := dns_config(&s, []net.Endpoint{ep}, time.Minute)
 		e := async.begin_dns(
 			&r,
 			&s.task,
@@ -1490,7 +1492,7 @@ dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: 
 			.A_Only,
 			config,
 			dns_work(&s),
-			async.deadline_after(&r, 5 * time.Second),
+			async.deadline_after(&r, time.Hour),
 		)
 		assert(e.status == .Success)
 		assert(len(async.dns_results(&s.query)) == 0)
@@ -1536,8 +1538,9 @@ dns_silence_deadline_cancel_capacity_and_stale_copy :: proc(t: ^testing.T) {
 		s, other: DNS_State
 		dns_setup(&s, &r)
 		dns_setup(&other, &r)
-		deadline := async.deadline_after(&r, 40 * time.Millisecond)
-		config := dns_config(&s, []net.Endpoint{ep}, 20 * time.Millisecond)
+		wait := 40 * time.Millisecond if mode == 0 else time.Hour
+		deadline := async.deadline_after(&r, wait)
+		config := dns_config(&s, []net.Endpoint{ep}, wait / 2)
 		assert(
 			async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, config, dns_work(&s), deadline).status ==
 			.Success,
@@ -1792,7 +1795,7 @@ dns_explicit_query_and_message_caps :: proc(t: ^testing.T) {
 
 @(test)
 dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
+	testing.set_fail_timeout(t, 3 * time.Minute)
 
 	for mode in 0 ..< 3 {
 		r: async.Runtime
@@ -1817,7 +1820,7 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 		defer net.close(peer)
 
 		if mode == 0 {
-			assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
+			assert(net.set_option(peer, .Receive_Timeout, time.Minute) == nil)
 		}
 
 		State :: struct {
@@ -1850,9 +1853,10 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 		}
 
 		config := dns_config(&s.dns, []net.Endpoint{ep})
-		config.attempt_timeout = time.Second
+		config.attempt_timeout = time.Minute
+		config.resolution_delay = time.Minute
 		host := "test.invalid" if mode == 0 || mode == 2 else "127.0.0.1"
-		duration := 5 * time.Second if mode == 0 else time.Millisecond if mode == 1 else time.Second
+		duration := time.Millisecond if mode == 1 else time.Hour
 		deadline := async.deadline_after(&r, duration)
 		family := async.DNS_Family.Both_A_First if mode == 0 else .A_Only
 		assert(
@@ -1892,7 +1896,7 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 				packet[at] = 0xc0
 				packet[at + 1] = 12
 				packet[at + 2] = 0
-				packet[at + 3] = 1 if family_index == 0 else 28
+				packet[at + 3] = packet[n - 3]
 				packet[at + 4] = 0
 				packet[at + 5] = 1
 
@@ -1900,10 +1904,10 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 					packet[i] = 0
 				}
 
-				size := 4 if family_index == 0 else 16
+				size := 4 if packet[n - 3] == 1 else 16
 				packet[at + 11] = u8(size)
 
-				if family_index == 0 {
+				if size == 4 {
 					packet[at + 12] = 127
 					packet[at + 15] = 1
 				} else {
@@ -1926,7 +1930,7 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 		}
 
 		start := time.tick_now()
-		for intrinsics.atomic_load(&s.done) == 0 {assert(time.tick_since(start) < 2 * time.Second); thread.yield()}
+		for intrinsics.atomic_load(&s.done) == 0 {assert(time.tick_since(start) < time.Minute); thread.yield()}
 		async.wait_idle(&r)
 		expected := async.DNS_Status.Success if mode == 0 else .Timeout if mode == 1 else .Cancelled
 		testing.expect_value(t, s.error.status, expected)

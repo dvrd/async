@@ -50,6 +50,29 @@ coding_encode_smaller_returns_only_a_smaller_body :: proc(t: ^testing.T) {
 	testing.expect(t, coding_encode_smaller(.Gzip, large, allocator) == nil)
 }
 
+// The codec's scratch comes from the caller's allocator too, so a gauged or
+// budgeted allocator counts all of the encoding, and only the result is left
+// when the call returns.
+@(test)
+coding_encode_smaller_takes_its_scratch_from_the_allocator :: proc(t: ^testing.T) {
+	pattern := "abcdefgh"
+	text: [4096]u8
+	for &b, i in text {
+		b = pattern[i % len(pattern)]
+	}
+	for coding in ([]Coding{.Gzip, .Brotli}) {
+		tracking: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&tracking, runtime.heap_allocator())
+		defer mem.tracking_allocator_destroy(&tracking)
+		allocator := mem.tracking_allocator(&tracking)
+		encoded := coding_encode_smaller(coding, text[:], allocator)
+		testing.expectf(t, encoded != nil, "%v encoded", coding)
+		testing.expectf(t, tracking.peak_memory_allocated >= 64 * 1024, "%v: the scratch was charged (peak %d)", coding, tracking.peak_memory_allocated)
+		testing.expectf(t, tracking.current_memory_allocated == i64(len(encoded)), "%v: only the result is held (%d)", coding, tracking.current_memory_allocated)
+		delete(encoded, allocator)
+	}
+}
+
 @(test)
 body_encoder_init_checks_its_config :: proc(t: ^testing.T) {
 	e: Body_Encoder
@@ -70,6 +93,60 @@ body_encoder_init_checks_its_config :: proc(t: ^testing.T) {
 		testing.expect(t, e == {})
 		body_encoder_destroy(&e)
 	}
+}
+
+// A Coding_Limit admits max_encoders at once: past it body_encoder_init is
+// .Capacity and coding_encode_smaller encodes nothing; a destroyed encoder
+// gives its place back. A negative maximum is refused.
+@(test)
+coding_limit_refuses_encoders_past_its_maximum :: proc(t: ^testing.T) {
+	pattern := "abcdefgh"
+	text: [4096]u8
+	for &b, i in text {
+		b = pattern[i % len(pattern)]
+	}
+	allocator := runtime.heap_allocator()
+	limit := Coding_Limit {
+		max_encoders = 2,
+	}
+	first, second, third: Body_Encoder
+	testing.expect_value(t, body_encoder_init(&first, {coding = .Gzip, limit = &limit}), nil)
+	testing.expect_value(t, body_encoder_init(&second, {coding = .Brotli, limit = &limit}), nil)
+	testing.expect_value(t, coding_limit_active(&limit), 2)
+	testing.expect_value(t, body_encoder_init(&third, {coding = .Gzip, limit = &limit}), Error(.Capacity))
+	testing.expect(t, third == {})
+	testing.expect(t, coding_encode_smaller(.Gzip, text[:], allocator, limit = &limit) == nil, "a one-shot encode past the limit encodes nothing")
+	testing.expect_value(t, coding_limit_active(&limit), 2)
+
+	body_encoder_destroy(&first)
+	testing.expect_value(t, coding_limit_active(&limit), 1)
+	encoded := coding_encode_smaller(.Gzip, text[:], allocator, limit = &limit)
+	testing.expect(t, encoded != nil, "a one-shot encode under the limit encodes")
+	delete(encoded, allocator)
+	testing.expect_value(t, coding_limit_active(&limit), 1)
+	testing.expect_value(t, body_encoder_init(&third, {coding = .Gzip, limit = &limit}), nil)
+	body_encoder_destroy(&second)
+	body_encoder_destroy(&third)
+	testing.expect_value(t, coding_limit_active(&limit), 0)
+
+	// Zero is the default maximum.
+	unset: Coding_Limit
+	encoders: [CODING_DEFAULT_MAX_ENCODERS + 1]Body_Encoder
+	for &e in encoders[:CODING_DEFAULT_MAX_ENCODERS] {
+		testing.expect_value(t, body_encoder_init(&e, {coding = .Brotli, limit = &unset}), nil)
+	}
+	testing.expect_value(t, body_encoder_init(&encoders[CODING_DEFAULT_MAX_ENCODERS], {coding = .Brotli, limit = &unset}), Error(.Capacity))
+	for &e in encoders {
+		body_encoder_destroy(&e)
+	}
+	testing.expect_value(t, coding_limit_active(&unset), 0)
+
+	negative := Coding_Limit {
+		max_encoders = -1,
+	}
+	testing.expect_value(t, body_encoder_init(&first, {coding = .Gzip, limit = &negative}), Error(General_Error.Invalid_Config))
+	testing.expect(t, coding_encode_smaller(.Gzip, text[:], allocator, limit = &negative) == nil)
+	testing.expect_value(t, coding_limit_active(&negative), 0)
 }
 
 // An allocator that answers an allocation with no memory and no error.
@@ -168,12 +245,14 @@ body_decoder_init_checks_its_config :: proc(t: ^testing.T) {
 	d: Body_Decoder
 	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN - 1}), General_Error.Invalid_Config)
 	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MAX + 1}), General_Error.Invalid_Config)
+	testing.expect_value(t, body_decoder_init(&d, {coding = .Brotli, max_table_bytes = -1}), General_Error.Invalid_Config)
 	testing.expect(t, !d._initialized && d._gzip == nil && d._brotli == nil && d._window == nil)
 	testing.expect_value(t, body_decoder_step(&d, nil, nil, true).err, Coding_Decode_Error.Invalid_State)
 
 	for coding in ([]Coding{.Identity, .Gzip, .Brotli}) {
 		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN}) == nil)
 		testing.expect_value(t, d._max_decoded, u64(BODY_DECODER_DEFAULT_LIMIT))
+		testing.expect_value(t, d._max_table, BODY_DECODER_BROTLI_TABLE_BYTES)
 		body_decoder_destroy(&d)
 		testing.expect(t, !d._initialized && d._gzip == nil && d._brotli == nil && d._window == nil)
 		body_decoder_destroy(&d)
@@ -294,6 +373,33 @@ body_decoder_gzip_takes_several_members :: proc(t: ^testing.T) {
 	testing.expect(t, body_decoder_init(&d, {coding = .Gzip}) == nil)
 	output, result = coding_decode_all(&d, many[:], allocator)
 	testing.expect_value(t, result.err, Coding_Decode_Error.Member_Limit)
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+}
+
+// A brotli meta-block may declare 256 trees of each kind (RFC 7932 sections
+// 7.3 and 9.2), and the reference encoder does on a few megabytes of mixed
+// input: the default table bound takes such a stream, and a host that lowers
+// max_table_bytes refuses it with .Memory_Limit before its tables are
+// allocated.
+@(test)
+body_decoder_brotli_takes_the_most_trees :: proc(t: ^testing.T) {
+	allocator := runtime.heap_allocator()
+	trees := #load("../tests/testdata/compress/trees256.br")
+	testing.expect_value(t, BODY_DECODER_BROTLI_TABLE_BYTES, 2_856_960)
+
+	d: Body_Decoder
+	testing.expect(t, body_decoder_init(&d, {coding = .Brotli}) == nil)
+	output, result := coding_decode_all(&d, trees, allocator)
+	testing.expect(t, result.err == .None && result.status == .Done, "the stream of 256 trees of each kind decodes")
+	testing.expect_value(t, string(output), "t")
+	delete(output, allocator)
+	body_decoder_destroy(&d)
+
+	testing.expect(t, body_decoder_init(&d, {coding = .Brotli, max_table_bytes = 512 << 10}) == nil)
+	output, result = coding_decode_all(&d, trees, allocator)
+	testing.expect_value(t, result.err, Coding_Decode_Error.Memory_Limit)
+	testing.expect_value(t, len(output), 0)
 	delete(output, allocator)
 	body_decoder_destroy(&d)
 }

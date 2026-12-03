@@ -65,6 +65,8 @@ UC_Job :: struct {
 	protocol: async.Protocol,
 	bound:    bool,
 	received: [dynamic]u8,
+	// len(received), stored atomically for another thread.
+	received_count: int,
 	error:    async.Error,
 	// client_exchange_failure, and client_exchange_fallback_failure.
 	failure:  async.Error,
@@ -325,6 +327,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 		switch error {
 		case nil:
 			append(&j.received, ..buffer[:n])
+			sync.atomic_store(&j.received_count, len(j.received))
 			continue
 		case .Pending:
 			return
@@ -1154,7 +1157,7 @@ client_waits_at_an_http2_concurrency_limit_of_zero :: proc(t: ^testing.T) {
 	thread.destroy(peer.worker)
 	// The peer accepts one connection: a second dial would wait here.
 	assert(net.set_blocking(listener, false) == .None)
-	extra, _, accepted := net.accept_tcp(listener)
+	extra, _, accepted := e2e_accept_tcp(listener)
 	if accepted == nil {
 		net.close(extra)
 	}
@@ -1276,23 +1279,25 @@ client_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	uc_site_stop(t, site)
 }
 
-// client_deadline_fires_while_the_server_stalls_the_head's deadline: 600 ms.
-// Under the address sanitizer, with the suite's other tests running beside
-// it, the HTTP/3 handshake alone took the half the attempt has, so the request
-// never reached the wire; the deadline is scaled there, not the assertions.
-// At 2.4 s the HTTP/2 connect still missed it on a loaded Linux host, so it is
-// 4.8 s, and UC_STALL_LIMIT, the bound on when the failure came, 10 s.
-UC_STALL_DEADLINE :: 4800 * time.Millisecond when .Address in ODIN_SANITIZER_FLAGS else 600 * time.Millisecond
-UC_STALL_LIMIT :: 10 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 5 * time.Second
+// client_deadline_fires_while_the_server_stalls_the_head's deadline. Its
+// connections are warm before it begins, so it has only the request's write
+// to cover, not a dial and a handshake, and it is past what a loaded host
+// stalls a task for: under 8 parallel copies beside the e2e suite the HTTP/3
+// handshake alone took more than the half of 600 ms the attempt had, and the
+// request never reached the wire. UC_STALL_LIMIT, the bound on when a failure
+// came, is a hang guard. The site's HTTP/2 server waits UC_STALL_LIMIT for a
+// head: its default response_timeout (5 s) would otherwise reset the stream
+// at or before the client's deadline.
+UC_STALL_DEADLINE :: 10 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 5 * time.Second
+UC_STALL_LIMIT :: 60 * time.Second
 
 // The server stalls the response head (/hold): the exchange's deadline fires
 // on each protocol and the exchange fails with .Timeout, the same kind in the
-// Error and in client_exchange_failure (docs/errors.md row 15). The deadline
-// is UC_STALL_DEADLINE; HTTP/3 spends half of what remains on its attempt.
-// client_exchange_sent says nothing was on the wire right after the begin, and
-// that the request was on the wire (and no response) while the head was
-// awaited and at the failure: a failed request that reached the server is not
-// safely sent again.
+// Error and in client_exchange_failure (docs/errors.md row 15). Each client's
+// connection is opened by a /hello first. client_exchange_sent says nothing
+// was on the wire right after the begin, and that the request was on the
+// wire (and no response) while the head was awaited and at the failure: a
+// failed request that reached the server is not safely sent again.
 @(test)
 client_deadline_fires_while_the_server_stalls_the_head :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -1300,7 +1305,8 @@ client_deadline_fires_while_the_server_stalls_the_head :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	#assert(UC_STALL_DEADLINE < UC_STALL_LIMIT)
+	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}, http2 = {response_timeout = UC_STALL_LIMIT}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -1313,9 +1319,12 @@ client_deadline_fires_while_the_server_stalls_the_head :: proc(t: ^testing.T) {
 	}
 	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
 	jobs := [?]UC_Job {
-		{client = 0, method = .GET, path = "/hold", timeout = UC_STALL_DEADLINE},
-		{client = 1, method = .GET, path = "/hold", timeout = UC_STALL_DEADLINE},
-		{client = 2, method = .GET, path = "/hold", timeout = UC_STALL_DEADLINE},
+		{client = 0, method = .GET, path = "/hello"},
+		{client = 1, method = .GET, path = "/hello"},
+		{client = 2, method = .GET, path = "/hello"},
+		{client = 0, method = .GET, path = "/hold", timeout = UC_STALL_DEADLINE, after = 1},
+		{client = 1, method = .GET, path = "/hold", timeout = UC_STALL_DEADLINE, after = 2},
+		{client = 2, method = .GET, path = "/hold", timeout = UC_STALL_DEADLINE, after = 3},
 	}
 	run := UC_Runner {
 		port    = port,
@@ -1323,7 +1332,10 @@ client_deadline_fires_while_the_server_stalls_the_head :: proc(t: ^testing.T) {
 		jobs    = jobs[:],
 	}
 	uc_run(t, &run, &r)
-	for &j in jobs {
+	for &j in jobs[:3] {
+		testing.expectf(t, j.error == nil && j.status == 200, "%v: the warm-up answered: %v %d", expected[j.client], j.error, j.status)
+	}
+	for &j in jobs[3:] {
 		want := expected[j.client]
 		took := time.tick_diff(j.began, j.ended)
 		testing.expectf(t, j.error == .Deadline_Exceeded, "%v: %v", want, j.error)
@@ -1430,7 +1442,7 @@ client_trailers_follow_the_response_over_http2 :: proc(t: ^testing.T) {
 // An HTTP/3 server that is not the facade: the capsule's listener on a worker
 // thread, which can answer with trailers (the facade cannot).
 UC_H3_Peer :: struct {
-	listener: http3.Listener,
+	listener: http3.Server,
 	worker:   ^thread.Thread,
 	stop:     bool,
 	store:    ^async.Certificate,
@@ -1533,22 +1545,27 @@ UC_HEAD_SCALE :: 4 when .Address in ODIN_SANITIZER_FLAGS else 1
 
 // The head bound of client_test's default-deadline test: Client_Config's
 // head_timeout, which stands in for CLIENT_DEFAULT_TIMEOUT there so the test
-// takes seconds instead of the default's 30. UC_HEAD_SCALE seconds.
-UC_HEAD_TIMEOUT :: UC_HEAD_SCALE * time.Second
+// takes seconds instead of the default's 30. It covers the dial, the TLS
+// handshake and the server's head: at 1 s a loaded host (12 copies beside
+// the e2e suite and CPU hogs) missed it in 5 of 96 runs, some still dialing,
+// so it is UC_HEAD_SCALE * 5 s, a bound only a stalled exchange meets.
+UC_HEAD_TIMEOUT :: UC_HEAD_SCALE * 5 * time.Second
+// How long the paced downloads take at least: past UC_HEAD_TIMEOUT.
+UC_PACED_DOWNLOAD :: UC_HEAD_TIMEOUT + UC_HEAD_SCALE * 2 * time.Second
 
 // The client's default deadline (plan 082 review, F6): head_timeout
 // (CLIENT_DEFAULT_TIMEOUT, 30 s, when zero) bounds an exchange begun without
-// a deadline only until its head. With head_timeout at 1 s, a 4 MiB download
-// read over about 2 s completes over HTTP/1.1 and HTTP/2 (whose stream window
+// a deadline only until its head. With head_timeout at UC_HEAD_TIMEOUT, a 4 MiB
+// download read over UC_PACED_DOWNLOAD completes over HTTP/1.1 and HTTP/2 (whose stream window
 // is held to 256 KiB, so the stream stays open past the bound instead of
 // arriving whole into the client's buffers); a server that sends no head
 // fails at the bound; and CLIENT_NO_DEADLINE waits for a head that comes
-// past it (US_LATE_HEAD, 3 s): after the other exchanges ended, so only that
+// past it (US_LATE_HEAD): after the other exchanges ended, so only that
 // head's arrival wakes the client's task. Under the address sanitizer every
 // one of these times is UC_HEAD_SCALE times as long.
 @(test)
 client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, UC_HEAD_SCALE * 60 * time.Second)
+	testing.set_fail_timeout(t, UC_HEAD_SCALE * 120 * time.Second)
 	defer free_all(context.temp_allocator)
 	testing.expect_value(t, async.CLIENT_DEFAULT_TIMEOUT, 30 * time.Second)
 	r: async.Runtime
@@ -1572,15 +1589,15 @@ client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
 		{dial = dial, protocols = {.HTTP1}, head_timeout = UC_HEAD_TIMEOUT},
 		{dial = dial, protocols = {.HTTP1}, head_timeout = UC_HEAD_TIMEOUT},
 	}
-	// About 2 s (times UC_HEAD_SCALE) for H1R_STREAM_BYTES.
-	pace := H1R_STREAM_BYTES / (2 * UC_HEAD_SCALE)
+	// UC_PACED_DOWNLOAD at least for H1R_STREAM_BYTES.
+	pace := int(i64(H1R_STREAM_BYTES) * i64(time.Second) / i64(UC_PACED_DOWNLOAD))
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/stream", timeout = -1, pace = pace},
 		{client = 1, method = .GET, path = "/stream", timeout = -1, pace = pace},
 		{client = 2, method = .GET, path = "/hold", timeout = -1},
 		{client = 3, method = .GET, path = "/late-head", unbounded = true},
 	}
-	run := UC_Runner{port = port, configs = configs[:], jobs = jobs[:], limit = UC_HEAD_SCALE * 30 * time.Second}
+	run := UC_Runner{port = port, configs = configs[:], jobs = jobs[:], limit = UC_HEAD_SCALE * 60 * time.Second}
 	uc_run(t, &run, &r)
 	for &j, i in jobs {
 		log.infof("job %d (%s, client %d): %v, status %d, %d octets, after %v", i, j.path, j.client, j.error, j.status, len(j.received), time.tick_diff(j.began, j.ended))
@@ -1592,7 +1609,8 @@ client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
 	}
 	hold := &jobs[2]
 	waited := time.tick_diff(hold.began, hold.ended)
-	testing.expectf(t, hold.error == .Deadline_Exceeded && waited >= UC_HEAD_TIMEOUT - 100 * time.Millisecond && waited < UC_HEAD_TIMEOUT + UC_HEAD_SCALE * 2 * time.Second, "a missing head failed at the bound: %v after %v", hold.error, waited)
+	// Not before the bound; the upper end is a hang guard only.
+	testing.expectf(t, hold.error == .Deadline_Exceeded && waited >= UC_HEAD_TIMEOUT - 100 * time.Millisecond && waited < UC_HEAD_TIMEOUT + UC_HEAD_SCALE * 30 * time.Second, "a missing head failed at the bound: %v after %v", hold.error, waited)
 	late := &jobs[3]
 	testing.expectf(t, late.error == nil && late.status == 200 && string(late.received[:]) == "late", "CLIENT_NO_DEADLINE waited for the late head: %v %d %q", late.error, late.status, string(late.received[:]))
 	testing.expectf(t, time.tick_diff(late.began, late.ended) >= US_LATE_HEAD, "the late head came past the bound (%v)", time.tick_diff(late.began, late.ended))
@@ -1623,7 +1641,10 @@ uc_tls_cause :: proc(e: async.Error) -> bool {
 // An idle pooled HTTP/1.1 connection over TLS that the server closed (its
 // idle_timeout sends close_notify and closes) is not reused: the next
 // request, a POST the client never retries, goes out on a new connection and
-// succeeds (RFC 9112 section 9.3.1). The TCP case is pinned in-package.
+// succeeds (RFC 9112 section 9.3.1). The TCP case is pinned in-package. The
+// idle timeout also bounds the wait for the first request, so it is a hang
+// guard on that: with 100 ms a loaded host held the client past it, and the
+// server closed the new connection before the GET arrived.
 @(test)
 client_drops_an_idle_tls_connection_the_server_closed :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -1631,7 +1652,7 @@ client_drops_an_idle_tls_connection_the_server_closed :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1}, http1 = {idle_timeout = 100 * time.Millisecond}) {
+	if !uc_site_start(t, site, &r, {.HTTP1}, http1 = {idle_timeout = 2 * time.Second}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -1645,7 +1666,7 @@ client_drops_an_idle_tls_connection_the_server_closed :: proc(t: ^testing.T) {
 		port    = port,
 		configs = configs[:],
 		jobs    = jobs[:],
-		gap     = 400 * time.Millisecond,
+		gap     = 4 * time.Second,
 	}
 	uc_run(t, &run, &r)
 	for &j in jobs {
@@ -1905,7 +1926,7 @@ client_queue_refuses_past_max_queued :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	defer free_all(context.temp_allocator)
 	// The server accepts nothing: the dial stays in its handshake.
-	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	listener, listen_error := e2e_listen_tcp({net.IP4_Loopback, 0})
 	assert(listen_error == nil)
 	defer net.close(listener)
 	endpoint, endpoint_error := net.bound_endpoint(listener)
@@ -1959,4 +1980,113 @@ client_queue_refuses_past_max_queued :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.errors[2], async.Error(.Capacity))
 	testing.expect_value(t, async.destroy(&r), nil)
 	testing.expect_value(t, async.CLIENT_DEFAULT_MAX_QUEUED, 1024)
+}
+
+// The requests of one HTTP/3 client, for
+// client_h3_refuses_a_request_when_every_lane_is_held.
+UQ_H3_Probe :: struct {
+	task:     async.Task,
+	client:   async.Client,
+	config:   async.Client_Config,
+	url:      string,
+	requests: [2]async.HTTP_Request,
+	xs:       [2]async.Client_Exchange,
+	begin:    async.Error,
+	errors:   [2]async.Error,
+	failure:  async.Error,
+	started:  bool,
+	held:     bool,
+	done:     sync.Sema,
+}
+
+// An HTTP/3 pool of one lane, held by a request whose server never answers
+// (its handshake waits): a second request is refused at once from
+// client_exchange_begin with .Capacity, as a full TCP queue refuses one
+// (client_queue_refuses_past_max_queued), instead of beginning and failing
+// later from a resume.
+@(test)
+client_h3_refuses_a_request_when_every_lane_is_held :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	defer free_all(context.temp_allocator)
+	// A UDP socket that reads nothing: the lane's handshake never ends.
+	silent, bound := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	assert(bound == nil)
+	defer net.close(silent)
+	endpoint, endpoint_error := net.bound_endpoint(silent)
+	assert(endpoint_error == .None)
+	roots: async.Cert_Pool
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer async.cert_pool_destroy(&roots)
+	pool := new(async.H3_Pool)
+	defer free(pool)
+	assert(async.h3_pool_init(pool, {max_lanes = 1, allocator = runtime.heap_allocator()}) == nil)
+	defer async.h3_pool_destroy(pool)
+
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 4}) == nil)
+	p := new(UQ_H3_Probe)
+	defer free(p)
+	p.config = {
+		dial      = uc_dial(endpoint.port, &roots),
+		protocols = {.H3},
+		h3_pool   = pool,
+	}
+	p.url = fmt.tprintf("https://127.0.0.1:%d/", endpoint.port)
+	p.task = {
+		data = p,
+		resume = proc(data: rawptr) -> async.Resume_Result {
+			p := cast(^UQ_H3_Probe)data
+			if !p.started {
+				p.started = true
+				p.begin = async.client_begin(&p.client, &p.task, p.config)
+				if p.begin != nil {
+					sync.post(&p.done)
+					return .Done
+				}
+				p.requests[0] = {method = .GET, url = p.url}
+				p.errors[0] = async.client_exchange_begin(&p.client, &p.xs[0], &p.requests[0])
+			}
+			step := async.client_resume(&p.client)
+			if p.errors[0] == nil && !p.xs[0]._h3._begun && step != .Done {
+				// The first request's name is still resolving.
+				return step
+			}
+			p.held = p.xs[0]._h3._begun
+			p.requests[1] = {method = .POST, url = p.url}
+			p.errors[1] = async.client_exchange_begin(&p.client, &p.xs[1], &p.requests[1], 0)
+			p.failure = async.client_exchange_failure(&p.xs[1])
+			for &x in p.xs {
+				async.client_exchange_destroy(&x)
+			}
+			sync.post(&p.done)
+			return .Done
+		},
+		// A TLS client's task must say how it is cancelled.
+		on_cancel = proc(data: rawptr) -> async.Resume_Result {
+			p := cast(^UQ_H3_Probe)data
+			if p.begin == nil && p.started {
+				return async.client_cancel(&p.client)
+			}
+			return .Done
+		},
+		on_done = proc(data: rawptr) {
+			p := cast(^UQ_H3_Probe)data
+			if p.begin == nil {
+				async.client_destroy(&p.client)
+			}
+		},
+	}
+	assert(async.register(&r, &p.task) == nil)
+	assert(async.wake(&r, &p.task))
+	assert(async.start(&r) == nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 20 * time.Second))
+	assert(async.wait_idle(&r) == nil)
+	testing.expect_value(t, p.begin, nil)
+	testing.expect_value(t, p.errors[0], nil)
+	testing.expect(t, p.held, "the first request did not hold the lane")
+	testing.expect_value(t, p.errors[1], async.Error(.Capacity))
+	testing.expect_value(t, p.failure, async.Error(.Capacity))
+	testing.expect_value(t, async.destroy(&r), nil)
 }

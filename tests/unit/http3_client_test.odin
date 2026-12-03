@@ -34,6 +34,16 @@ h3_pool_init_makes_a_nonblocking_pool :: proc(t: ^testing.T) {
 	testing.expect_value(t, resolved.max_response_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.max_decoded_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
 	testing.expect_value(t, resolved.body_idle_timeout, CLIENT_DEFAULT_BODY_IDLE_TIMEOUT)
+	// 1xx heads skipped: the HTTP/1.1 and HTTP/2 clients' knob, defaulting
+	// to the capsule's bound; negative refused there and in the capsule.
+	testing.expect_value(t, H3_DEFAULT_INFORMATIONAL, 16)
+	testing.expect_value(t, resolved.max_informational, H3_DEFAULT_INFORMATIONAL)
+	testing.expect_value(t, h3_pool_init(p, {max_informational = -1}), General_Error.Invalid_Config)
+	request.max_head_bytes = 0
+	request.max_informational = -1
+	testing.expect(t, !http3.client_request_valid(request))
+	request.max_informational = 2
+	testing.expect(t, http3.client_request_valid(request))
 	testing.expect_value(t, h3_pool_init(p, {body_idle_timeout = -time.Second}), General_Error.Invalid_Config)
 	testing.expect_value(t, H3_DEFAULT_LANES, 4)
 	// The lanes' receive buffer takes the listener's values; zero is the
@@ -102,6 +112,21 @@ h3_exchange_fields_follow_request_fields :: proc(t: ^testing.T) {
 	}
 	h3_target_free(&x._target, p._allocator)
 
+	// A Range request offers identity alone, as over HTTP/1.1 and HTTP/2.
+	x._target.name = "example.invalid"
+	ranged := request
+	ranged.headers = {{"Range", "bytes=0-99"}}
+	_, error = h3_exchange_fields(x, ranged, -1)
+	testing.expect(t, error == nil, "built")
+	accept := ""
+	for field in x._target.fields {
+		if field.name == "accept-encoding" {
+			accept = field.value
+		}
+	}
+	testing.expect_value(t, accept, "identity")
+	h3_target_free(&x._target, p._allocator)
+
 	// HTTP/3 is https only.
 	x._target.name = "example.invalid"
 	plain := request
@@ -162,7 +187,10 @@ h3_client_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_client_error(.Certificate), protocol)
 	testing.expect_value(t, h3_client_error(.Protocol), protocol)
 	testing.expect_value(t, h3_client_error(.Source), net.Connection_Error.Invalid_Operation)
-	testing.expect_value(t, h3_client_error(.Network), net.Connection_Error.Invalid_Connection)
+	// A lane's transport failure is row 20 (a core:net cause), as HTTP/1.1
+	// and HTTP/2 report a failed socket, never row 21's Invalid_Connection,
+	// which docs/errors.md reserves for a contract fault inside async.
+	testing.expect_value(t, h3_client_error(.Network), net.UDP_Recv_Error.Connection_Refused)
 }
 
 // An exchange the server reset with H3_REQUEST_REJECTED fails .Peer_Reset, not
@@ -452,4 +480,162 @@ h3_tunnel_open_keeps_a_resolve_failure :: proc(t: ^testing.T) {
 	shutdown(&r)
 	testing.expect(t, join(&r) == nil)
 	testing.expect(t, destroy(&r) == nil)
+}
+
+// h3_client_tunnel_attach sets _step_again so the first ready pass runs the
+// step, but the step runs only once the tunnel is ready: before the CONNECT
+// is answered the flag is no reason for another pass, or the task yields on
+// every resume until the answer (one round trip, up to the deadline against a
+// slow server) instead of waiting on the lane's socket. A lane with work
+// left, or a read or write that wants another pass, still passes again.
+@(test)
+h3_tunnel_passes_again_for_an_attached_step_only_once_ready :: proc(t: ^testing.T) {
+	testing.expect(t, !h3_tunnel_pass_again(false, true, true, false), "a step attached before the tunnel is ready waits")
+	testing.expect(t, h3_tunnel_pass_again(true, true, true, false), "a ready tunnel runs the step")
+	testing.expect(t, !h3_tunnel_pass_again(true, true, false, false), "nothing to do: wait")
+	testing.expect(t, h3_tunnel_pass_again(false, false, false, false), "the lane has work left")
+	testing.expect(t, h3_tunnel_pass_again(false, true, false, true), "a read or write wants another pass")
+}
+
+Roots_Load :: struct {
+	calls:   int,
+	added:   bool,
+	failure: TLS_Error,
+}
+
+@(private = "file")
+roots_load: Roots_Load
+
+@(private = "file")
+roots_load_scripted :: proc(pool: ^Cert_Pool) -> (bool, TLS_Error) {
+	roots_load.calls += 1
+	return roots_load.added, roots_load.failure
+}
+
+// A dial without root_cas loads the system roots once for the pool. A store
+// that cannot be read fails that dial before anything is sent, with
+// .Invalid_Config and the store's error as the cause (as the TCP dial fails
+// through the TLS capsule), and the next dial tries the store again; a
+// store without a certificate fails the same way with Invalid_Trust_Roots.
+// Before, the error was discarded, the dial went on with no roots and failed
+// in the handshake as an untrusted certificate, and the store was re-read
+// under the pool's mutex on every dial for good.
+@(test)
+h3_target_reports_a_trust_store_that_cannot_be_loaded_and_tries_again :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	pool := new(H3_Pool)
+	defer free(pool)
+	pool._load_system_roots = roots_load_scripted
+	roots_load = {failure = TLS_Cert_Pool_Error.Bundle_Oversized}
+	dial := Dial_Config {
+		host     = "example.test",
+		port     = 443,
+		deadline = deadline_after(&r, time.Second),
+	}
+	for round in 1 ..= 2 {
+		target: H3_Target
+		error, tls := h3_target_init(&target, pool, &r, dial)
+		testing.expect_value(t, error, General_Error.Invalid_Config)
+		testing.expect_value(t, tls, TLS_Error(TLS_Cert_Pool_Error.Bundle_Oversized))
+		testing.expect_value(t, roots_load.calls, round)
+		testing.expect(t, !pool._have_system_roots && target.roots == nil)
+	}
+
+	// An empty store: no certificate to trust.
+	roots_load = {calls = roots_load.calls}
+	empty: H3_Target
+	error, tls := h3_target_init(&empty, pool, &r, dial)
+	testing.expect_value(t, error, General_Error.Invalid_Config)
+	testing.expect_value(t, tls, TLS_Error(TLS_General_Error.Invalid_Trust_Roots))
+	testing.expect_value(t, roots_load.calls, 3)
+
+	// The store comes back: loaded once, kept for the next dials.
+	roots_load = {calls = roots_load.calls, added = true}
+	for _ in 0 ..< 2 {
+		target: H3_Target
+		error, tls = h3_target_init(&target, pool, &r, dial)
+		testing.expect(t, error == nil && tls == nil, "the dial goes on with the roots")
+		testing.expect(t, pool._have_system_roots)
+	}
+	testing.expect_value(t, roots_load.calls, 4)
+	// The cause reaches h3_exchange_failure through the failure detail.
+	testing.expect_value(
+		t,
+		h3_failure_cause({error = General_Error.Invalid_Config, tls = TLS_Cert_Pool_Error.Bundle_Oversized}),
+		Error(TLS_Cert_Pool_Error.Bundle_Oversized),
+	)
+}
+
+// The server name an HTTP/3 dial takes is bounded as the TCP dial bounds its
+// host (DIAL_HOST_MAX, 253 octets, RFC 1035 section 2.3.4), so a name is
+// refused or accepted the same whatever the protocol; before, HTTP/3 took up
+// to 256.
+@(test)
+h3_target_bounds_the_name_as_the_tcp_dial_does :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	pool := new(H3_Pool)
+	defer free(pool)
+	// Caller's roots: the target takes them as given, no trust store is read.
+	roots: Cert_Pool
+	long: [DIAL_HOST_MAX + 1]u8
+	for &b in long {
+		b = 'a'
+	}
+	for size in ([]int{DIAL_HOST_MAX, DIAL_HOST_MAX + 1}) {
+		target: H3_Target
+		dial := Dial_Config {
+			host     = string(long[:size]),
+			port     = 443,
+			deadline = deadline_after(&r, time.Second),
+			tls      = Dial_TLS{root_cas = &roots},
+		}
+		error, _ := h3_target_init(&target, pool, &r, dial)
+		if size > DIAL_HOST_MAX {
+			testing.expect_value(t, error, General_Error.Invalid_Config)
+		} else {
+			testing.expectf(t, error == nil, "a %d-octet name: %v", size, error)
+			testing.expect_value(t, len(target.name), DIAL_HOST_MAX)
+		}
+	}
+}
+
+// A lane lost under an exchange counts as lost before the server read the
+// request only when it had served before, nothing of the response arrived (an
+// interim head included) and the server acknowledged none of the request.
+@(test)
+h3_exchange_lane_lost_needs_a_reused_unacknowledged_lane :: proc(t: ^testing.T) {
+	x: H3_Exchange
+	c := new(http3.Client)
+	defer free(c)
+	c.lost = true
+	c.requests = 2
+	testing.expect(t, h3_exchange_lane_lost(&x, c), "a reused lane lost before an acknowledgement")
+
+	c.request_acknowledged = true
+	testing.expect(t, !h3_exchange_lane_lost(&x, c), "the server acknowledged the request")
+	c.request_acknowledged = false
+
+	c.received_bytes = 1
+	testing.expect(t, !h3_exchange_lane_lost(&x, c), "a response octet arrived")
+	c.received_bytes = 0
+
+	// An interim head (100 or 103) shows the server read the request.
+	c.informational = 1
+	testing.expect(t, !h3_exchange_lane_lost(&x, c), "an interim response arrived")
+	c.informational = 0
+
+	x._head = true
+	testing.expect(t, !h3_exchange_lane_lost(&x, c), "the head arrived")
+	x._head = false
+
+	c.requests = 1
+	testing.expect(t, !h3_exchange_lane_lost(&x, c), "a new lane")
+
+	c.requests = 2
+	c.lost = false
+	testing.expect(t, !h3_exchange_lane_lost(&x, c), "a lane that was not lost")
 }

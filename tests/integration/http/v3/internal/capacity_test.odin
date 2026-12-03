@@ -9,7 +9,6 @@ import "core:time"
 
 @(test)
 h3_pool_rotates_before_lifetime_stream_exhaustion :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	probe: Retry_Probe
@@ -54,7 +53,7 @@ h3_pool_rotates_before_lifetime_stream_exhaustion :: proc(t: ^testing.T) {
 			"synthetic.invalid",
 			{method = "GET", target = "/", authority = "synthetic.invalid"},
 			roots.roots[:roots.count],
-			time.time_add(time.now(), 4 * time.Second),
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		)
 
 		if !testing.expect_value(t, result.error, .None) {
@@ -83,7 +82,7 @@ capacity_job :: proc(j: ^Capacity_Job) {
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		j.roots,
-		time.time_add(time.now(), 6 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 }
 // Sixteen clients, each on its own pool, hold a live connection to a listener
@@ -96,8 +95,7 @@ capacity_job :: proc(j: ^Capacity_Job) {
 // Linux kernel caps that at 208 KiB (net.core.rmem_max), so the test does not
 // count on the grant.
 @(test)
-h3_listener_admits_more_than_eight_live_clients_with_explicit_bound :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+h3_server_admits_more_than_eight_live_clients_with_explicit_bound :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	probe: Retry_Probe
@@ -203,7 +201,6 @@ capacity_ws_handler :: proc(data: rawptr, r: ^Server_Request, response: ^Server_
 }
 @(test)
 h3_pinned_websocket_lane_serves_requests_past_the_old_stream_lifetime :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	server := new(Retry_Server)
@@ -248,7 +245,7 @@ h3_pinned_websocket_lane_serves_requests_past_the_old_stream_lifetime :: proc(t:
 		"synthetic.invalid",
 		{method = "CONNECT", protocol = "websocket", target = "/socket", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 4 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		&tunnel,
 	)
 
@@ -265,7 +262,7 @@ h3_pinned_websocket_lane_serves_requests_past_the_old_stream_lifetime :: proc(t:
 			"synthetic.invalid",
 			{method = "GET", target = "/", authority = "synthetic.invalid"},
 			roots.roots[:roots.count],
-			time.time_add(time.now(), 4 * time.Second),
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		)
 
 		if !testing.expect_value(t, result.error, .None) {
@@ -283,7 +280,7 @@ h3_pinned_websocket_lane_serves_requests_past_the_old_stream_lifetime :: proc(t:
 			"synthetic.invalid",
 			{method = "GET", target = "/", authority = "synthetic.invalid"},
 			roots.roots[:roots.count],
-			time.time_add(time.now(), 4 * time.Second),
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		)
 
 		if !testing.expect_value(t, result.error, .None) {
@@ -296,7 +293,7 @@ h3_pinned_websocket_lane_serves_requests_past_the_old_stream_lifetime :: proc(t:
 	testing.expect(t, n == 4 && we == .None)
 	got: [16]u8
 	count := 0
-	deadline := time.time_add(time.now(), 2 * time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 
 	for count == 0 && time.diff(time.now(), deadline) > 0 {
 		if e := client_connect_step(&tunnel, deadline); e != .None {
@@ -311,8 +308,7 @@ h3_pinned_websocket_lane_serves_requests_past_the_old_stream_lifetime :: proc(t:
 }
 
 @(test)
-h3_listener_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 12 * time.Second)
+h3_server_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	probe: Retry_Probe
@@ -362,7 +358,7 @@ h3_listener_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing
 		"synthetic.invalid",
 		request,
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 4 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	assert(ready.error == .None)
 	denied := pool_exchange_request(
@@ -371,7 +367,7 @@ h3_listener_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing
 		"synthetic.invalid",
 		request,
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 4 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	// A full table answers a newcomer with the listener's own Retry, and the
 	// newcomer that proved its address takes the slot of the connection that
@@ -379,7 +375,7 @@ h3_listener_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing
 	testing.expect_value(t, denied.error, .None)
 	testing.expect_value(t, server.listener.evicted_idle, u64(1))
 	pool_drain(&first)
-	deadline := time.time_add(time.now(), 2 * time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 
 	for !client_retire_ready(first.slots[0].client) && time.diff(time.now(), deadline) > 0 {
 		_ = pool_maintain(&first, deadline)
@@ -393,7 +389,7 @@ h3_listener_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing
 		"synthetic.invalid",
 		request,
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 4 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	testing.expect_value(t, recovered.error, .None)
 	sync.atomic_store(&server.stop, true)

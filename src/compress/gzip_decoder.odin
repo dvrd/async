@@ -37,11 +37,15 @@ Gzip_Decoder_Config :: struct {
 	max_members:       u32,
 }
 
+// max_members is the ceiling: a gzip file is a series of members (RFC 1952
+// section 2.2; cat, pigz and streaming encoders write several), which Go's
+// gzip.Reader takes by default too. The encoded and decoded ceilings bound
+// the work whatever the count; a caller that wants one member alone sets 1.
 GZIP_DECODER_DEFAULT_CONFIG :: Gzip_Decoder_Config{
 	max_encoded_bytes = 64 << 20,
 	max_decoded_bytes = 64 << 20,
 	max_header_bytes  = 8192,
-	max_members       = 1,
+	max_members       = GZIP_DECODER_MEMBERS_MAX,
 }
 
 Gzip_Decoder_Phase :: enum {
@@ -96,7 +100,7 @@ inflate_gzip_decoder_init :: proc(d: ^Gzip_Decoder, config := GZIP_DECODER_DEFAU
 		return .Invalid_Config
 	}
 
-	d^ = Gzip_Decoder{config = config, phase = .Header}
+	d^ = Gzip_Decoder{ config = config, phase = .Header }
 
 	return .None
 }
@@ -268,7 +272,6 @@ inflate_gzip_decoder_step :: proc(d: ^Gzip_Decoder, input, output: []u8, final_i
 
 // Runs the raw decoder on the member's payload. Returns true when the payload
 // ended and the step goes on with the trailer.
-@(private)
 inflate_gzip_decoder_payload :: proc(d: ^Gzip_Decoder, input, output: []u8, final_input: bool, work_limit: int, r: ^Decode_Result) -> (ended: bool) {
 	p := inflate_decoder_step(&d.inflate, input[r.consumed:], output[r.produced:], final_input, work_limit - r.work)
 
@@ -302,7 +305,6 @@ inflate_gzip_decoder_payload :: proc(d: ^Gzip_Decoder, input, output: []u8, fina
 }
 
 // Reads one byte of the fixed header. Returns true when it needs more input.
-@(private)
 inflate_gzip_decoder_header :: proc(d: ^Gzip_Decoder, input: []u8, r: ^Decode_Result) -> (need_input: bool) {
 	value, ok := inflate_gzip_decoder_byte(d, input, r, true, true)
 
@@ -339,7 +341,7 @@ inflate_gzip_decoder_header :: proc(d: ^Gzip_Decoder, input: []u8, r: ^Decode_Re
 
 	header := (^deflate.Gzip_Header)(&d.header)^
 
-	if header.compression_method != .DEFLATE || header.flags & {.reserved_1, .reserved_2, .reserved_3} != {} {
+	if header.compression_method != .DEFLATE || header.flags & { .reserved_1, .reserved_2, .reserved_3 } != {} {
 		r.err = .Malformed
 		return false
 	}
@@ -352,7 +354,6 @@ inflate_gzip_decoder_header :: proc(d: ^Gzip_Decoder, input: []u8, r: ^Decode_Re
 
 // Reads one byte of the trailer and validates it once complete. Returns true when
 // it needs more input.
-@(private)
 inflate_gzip_decoder_trailer :: proc(d: ^Gzip_Decoder, input: []u8, r: ^Decode_Result) -> (need_input: bool) {
 	value, ok := inflate_gzip_decoder_byte(d, input, r, false, false)
 
@@ -386,23 +387,22 @@ inflate_gzip_decoder_trailer :: proc(d: ^Gzip_Decoder, input: []u8, r: ^Decode_R
 }
 
 // Moves on to the next optional header field the flags announce, or to the payload.
-@(private)
 inflate_gzip_decoder_next_field :: proc(d: ^Gzip_Decoder) {
 	d.index = 0
 	d.field = 0
 
 	switch {
 	case .extra in d.flags:
-		d.flags -= {.extra}
+		d.flags -= { .extra }
 		d.phase = .Extra_Length
 	case .name in d.flags:
-		d.flags -= {.name}
+		d.flags -= { .name }
 		d.phase = .Name
 	case .comment in d.flags:
-		d.flags -= {.comment}
+		d.flags -= { .comment }
 		d.phase = .Comment
 	case .header_crc in d.flags:
-		d.flags -= {.header_crc}
+		d.flags -= { .header_crc }
 		d.phase = .Header_CRC
 	case:
 		inflate_decoder_init(&d.inflate, d.config.max_encoded_bytes - d.encoded_bytes, d.config.max_decoded_bytes - d.decoded_bytes)
@@ -412,7 +412,6 @@ inflate_gzip_decoder_next_field :: proc(d: ^Gzip_Decoder) {
 	}
 }
 
-@(private)
 inflate_gzip_decoder_byte :: proc(d: ^Gzip_Decoder, input: []u8, r: ^Decode_Result, header, crc: bool) -> (value: u8, ok: bool) {
 	if r.consumed == len(input) {
 		return 0, false
@@ -437,7 +436,7 @@ inflate_gzip_decoder_byte :: proc(d: ^Gzip_Decoder, input: []u8, r: ^Decode_Resu
 	}
 
 	if crc {
-		b := [1]u8{value}
+		b := [1]u8{ value }
 		d.header_crc = hash.crc32(b[:], d.header_crc)
 	}
 

@@ -58,7 +58,7 @@ batch_test_queue_settled :: proc(sender, socket: net.UDP_Socket, port: int, data
 		assert(error == nil && sent == len(datagram))
 	}
 
-	until := time.tick_add(time.tick_now(), 5 * time.Second)
+	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 	for batch_test_queued_units(socket) - base < count * unit {
 		assert(time.tick_diff(time.tick_now(), until) > 0, "the queued datagrams did not all arrive")
 		time.sleep(time.Millisecond)
@@ -87,10 +87,10 @@ batch_test_remaining :: proc(socket: net.UDP_Socket) -> int {
 }
 
 @(test)
-h3_listener_receive_batch_stops_at_32_datagrams :: proc(t: ^testing.T) {
+h3_server_receive_batch_stops_at_32_datagrams :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
-	listener := new(Listener)
+	listener := new(Server)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
@@ -118,10 +118,10 @@ h3_listener_receive_batch_stops_at_32_datagrams :: proc(t: ^testing.T) {
 }
 
 @(test)
-h3_listener_receive_batch_answers_queued_version_negotiation :: proc(t: ^testing.T) {
+h3_server_receive_batch_answers_queued_version_negotiation :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
-	listener := new(Listener)
+	listener := new(Server)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
@@ -154,7 +154,7 @@ h3_listener_receive_batch_answers_queued_version_negotiation :: proc(t: ^testing
 	batch_test_ready(listener.socket)
 	// Readability promises one datagram, not that the entire burst arrived.
 	// Keep stepping the same bounded owner until all eight replies arrive.
-	until := time.tick_add(time.tick_now(), time.Second)
+	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 	replies := 0
 
 	for replies < 8 && time.tick_diff(time.tick_now(), until) > 0 {
@@ -179,7 +179,7 @@ Batch_Release_Probe :: struct {
 batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
-	listener := new(Listener)
+	listener := new(Server)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
@@ -210,7 +210,8 @@ batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 
 	peer.in_streams[0].used = true
 	peer.in_streams[0].dispatched = true
-	listener.peers[0] = peer
+	peer.conn.user = peer
+	listener.peers[0] = &peer.conn
 	batch_test_queue(sender, port, queued)
 
 	if queued > 0 {
@@ -225,20 +226,20 @@ batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 }
 
 @(test)
-h3_listener_receive_batch_runs_due_peer_timer_after_first_datagram :: proc(t: ^testing.T) {
+h3_server_receive_batch_runs_due_peer_timer_after_first_datagram :: proc(t: ^testing.T) {
 	batch_test_due_peer(t, 40)
 }
 
 @(test)
-h3_listener_receive_batch_runs_due_peer_timer_without_input :: proc(t: ^testing.T) {
+h3_server_receive_batch_runs_due_peer_timer_without_input :: proc(t: ^testing.T) {
 	batch_test_due_peer(t, 0)
 }
 
 @(test)
-h3_listener_receive_batch_yields_after_one_new_peer_admission :: proc(t: ^testing.T) {
+h3_server_receive_batch_yields_after_one_new_peer_admission :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
-	listener := new(Listener)
+	listener := new(Server)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
@@ -315,10 +316,10 @@ batch_test_fail_setup :: proc(
 }
 
 @(test)
-h3_listener_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^testing.T) {
+h3_server_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
-	listener := new(Listener)
+	listener := new(Server)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
@@ -349,7 +350,8 @@ h3_listener_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^te
 
 	peer.in_streams[0].used = true
 	peer.in_streams[0].dispatched = true
-	listener.peers[len(listener.peers) - 1] = peer
+	peer.conn.user = peer
+	listener.peers[len(listener.peers) - 1] = &peer.conn
 
 	for original in ([]string{"original", "another!"}) {
 		id := transmute([]u8)original
@@ -402,10 +404,10 @@ batch_test_fail_live :: proc(
 // The connection's own allocation failing refuses that peer and nothing else:
 // the listener keeps running and its table stays empty.
 @(test)
-h3_listener_survives_a_failed_connection_allocation :: proc(t: ^testing.T) {
+h3_server_survives_a_failed_connection_allocation :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
-	listener := new(Listener)
+	listener := new(Server)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},

@@ -79,7 +79,7 @@ h3_listen_config_resolves_defaults :: proc(t: ^testing.T) {
 	live, valid = h3_listen_config_resolve({endpoint = endpoint, certificates = certs, max_request_streams = H3_MAX_REQUEST_STREAMS})
 	testing.expect(t, valid && live.max_request_streams == H3_MAX_REQUEST_STREAMS, "the largest request stream limit")
 
-	for bad in ([]H3_Listener_Config {
+	for bad in ([]H3_Server_Config {
 			{endpoint = endpoint},
 			{certificates = certs},
 			{endpoint = endpoint, certificates = certs, max_connections = 257},
@@ -182,7 +182,7 @@ h3_response_fields_trim_padded_values :: proc(t: ^testing.T) {
 // values: a longer head is .Capacity and leaves the record as it was.
 @(test)
 h3_record_fields_bound_their_copy :: proc(t: ^testing.T) {
-	l: H3_Listener
+	l: H3_Server
 	l._config.allocator = context.allocator
 	rec: H3_Record
 	rec.listener = &l
@@ -209,7 +209,7 @@ h3_record_fields_bound_their_copy :: proc(t: ^testing.T) {
 // arguments without touching the listener.
 @(test)
 h3_calls_refuse_a_listener_that_never_began :: proc(t: ^testing.T) {
-	l: H3_Listener
+	l: H3_Server
 	_, error := h3_request_read(&l, {}, nil)
 	testing.expect_value(t, error, .Not_Initialized)
 	x: Exchange_Body
@@ -227,22 +227,22 @@ h3_calls_refuse_a_listener_that_never_began :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_tunnel_writable(&tunnel), 0)
 	h3_tunnel_reset(&tunnel, 0x10c)
 	h3_tunnel_attach(&tunnel, nil, nil)
-	testing.expect_value(t, h3_listener_port(&l), 0)
-	testing.expect_value(t, h3_listener_resume(&l), Resume_Result.Done)
-	h3_listener_wake(&l)
-	testing.expect_value(t, h3_listener_cancel(&l), Resume_Result.Done)
-	h3_listener_destroy(&l)
+	testing.expect_value(t, h3_server_port(&l), 0)
+	testing.expect_value(t, h3_server_resume(&l), Resume_Result.Done)
+	h3_server_wake(&l)
+	testing.expect_value(t, h3_server_cancel(&l), Resume_Result.Done)
+	h3_server_destroy(&l)
 	testing.expect(t, h3_request_trailers(&l, {}) == nil)
 
-	handler := proc(_: ^H3_Listener, _: ^H3_Request, _: rawptr) -> Resume_Result {return .Done}
-	testing.expect_value(t, h3_listener_begin(nil, nil, {}, handler, nil), General_Error.Invalid_Config)
+	handler := proc(_: ^H3_Server, _: ^H3_Request, _: rawptr) -> Resume_Result {return .Done}
+	testing.expect_value(t, h3_server_begin(nil, nil, {}, handler, nil), General_Error.Invalid_Config)
 	r: Runtime
 	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 2}) == nil)
 	defer destroy(&r)
 	task: Task
 	task.runtime = &r
-	testing.expect_value(t, h3_listener_begin(&l, &task, {}, nil, nil), General_Error.Invalid_Config)
-	testing.expect_value(t, h3_listener_begin(&l, &task, {}, handler, nil), .Wrong_Task)
+	testing.expect_value(t, h3_server_begin(&l, &task, {}, nil, nil), General_Error.Invalid_Config)
+	testing.expect_value(t, h3_server_begin(&l, &task, {}, handler, nil), .Wrong_Task)
 	testing.expect(t, l._self == nil, "nothing kept")
 }
 
@@ -250,10 +250,10 @@ h3_calls_refuse_a_listener_that_never_began :: proc(t: ^testing.T) {
 // request when the answer is handed over.
 @(test)
 h3_response_min_rate_reaches_the_capsule :: proc(t: ^testing.T) {
-	l: H3_Listener
+	l: H3_Server
 	l._self = &l
 	l._config.allocator = context.allocator
-	l._handler = proc(_: ^H3_Listener, _: ^H3_Request, _: rawptr) -> Resume_Result {return .Waiting}
+	l._handler = proc(_: ^H3_Server, _: ^H3_Request, _: rawptr) -> Resume_Result {return .Waiting}
 	rec := new(H3_Record)
 	defer free(rec)
 	rec.listener = &l
@@ -279,14 +279,14 @@ h3_response_min_rate_reaches_the_capsule :: proc(t: ^testing.T) {
 @(test)
 h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 	starts := 0
-	l: H3_Listener
+	l: H3_Server
 	l._self = &l
 	l._config.allocator = context.allocator
 	testing.expect_value(t, h3_request_streams(l._config), 100)
 	l._config.max_request_streams = 5
 	limit :: 5
 	l._user = &starts
-	l._handler = proc(_: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
+	l._handler = proc(_: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result {
 		if request.user == nil {
 			(cast(^int)user)^ += 1
 			request.user = user
@@ -325,11 +325,11 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 	testing.expect_value(t, h3_on_request(&l, waiting, &response), http3.Response_Status.Pending)
 	testing.expect(t, waiting.user_data == nil, "a reset request whose handler still runs keeps its place")
 	// Its handler returns .Done: the waiting request starts.
-	l._handler = proc(_: ^H3_Listener, request: ^H3_Request, _: rawptr) -> Resume_Result {
+	l._handler = proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
 		return .Done if request.closed else .Waiting
 	}
 	testing.expect(t, h3_run_changed(&l))
-	l._handler = proc(_: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
+	l._handler = proc(_: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result {
 		if request.user == nil {
 			(cast(^int)user)^ += 1
 			request.user = user
@@ -347,7 +347,7 @@ h3_handlers_per_connection_stay_within_the_stream_limit :: proc(t: ^testing.T) {
 // Stopping the listener gives every open record its closed handler call and
 // frees it: none is skipped while the records are removed one by one.
 @(test)
-h3_listener_stop_closes_and_frees_every_record :: proc(t: ^testing.T) {
+h3_server_stop_closes_and_frees_every_record :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
@@ -355,11 +355,11 @@ h3_listener_stop_closes_and_frees_every_record :: proc(t: ^testing.T) {
 	context.allocator = allocator
 
 	closed := 0
-	l: H3_Listener
+	l: H3_Server
 	l._self = &l
 	l._config.allocator = allocator
 	l._user = &closed
-	l._handler = proc(_: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
+	l._handler = proc(_: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result {
 		if request.closed {
 			(cast(^int)user)^ += 1
 			return .Done
@@ -377,7 +377,7 @@ h3_listener_stop_closes_and_frees_every_record :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, len(l._records), COUNT)
 
-	h3_listener_stop(&l)
+	h3_server_stop(&l)
 	testing.expect_value(t, closed, COUNT)
 	testing.expect_value(t, len(l._records), 0)
 	delete(l._records)
@@ -402,7 +402,7 @@ h3_early_policy_allocates_nothing :: proc(t: ^testing.T) {
 	allocator := mem.tracking_allocator(&track)
 
 	probe: H3_Early_Probe
-	l: H3_Listener
+	l: H3_Server
 	l._self = &l
 	l._config.allocator = allocator
 	l._config.early_user = &probe
@@ -465,7 +465,7 @@ H3_End_Probe :: struct {
 H3_END_NOTE :: "a value the exchange copies into its head storage"
 
 @(private = "file")
-h3_end_handler :: proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
+h3_end_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result {
 	c := cast(^H3_End_Probe)user
 	if request.closed {
 		return .Done
@@ -495,7 +495,7 @@ h3_end_handler :: proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> R
 // A listener on p's task with no capsule: h3_on_request and h3_run_changed
 // driven by hand.
 @(private = "file")
-h3_bare_listener :: proc(l: ^H3_Listener, p: ^Wait_Probe, user: rawptr, handler: H3_Handler) {
+h3_bare_listener :: proc(l: ^H3_Server, p: ^Wait_Probe, user: rawptr, handler: H3_Handler) {
 	l._self = l
 	l._task = &p.task
 	l._config.allocator = context.allocator
@@ -505,7 +505,7 @@ h3_bare_listener :: proc(l: ^H3_Listener, p: ^Wait_Probe, user: rawptr, handler:
 }
 
 @(private = "file")
-h3_bare_listener_free :: proc(l: ^H3_Listener) {
+h3_bare_listener_free :: proc(l: ^H3_Server) {
 	for len(l._records) > 0 {
 		h3_record_free(l, l._records[0])
 	}
@@ -527,7 +527,7 @@ h3_answer_then_end :: proc(p: ^Wait_Probe, mode: H3_End_Mode, later: bool) {
 	if later {
 		c.answer_at, c.end_at = 2, 3
 	}
-	l := new(H3_Listener)
+	l := new(H3_Server)
 	defer free(l)
 	h3_bare_listener(l, p, c, h3_end_handler)
 	defer h3_bare_listener_free(l)
@@ -614,9 +614,9 @@ h3_tunnel_accept_owns_its_header_values :: proc(t: ^testing.T) {
 		t := p.t
 		c := new(H3_Tunnel_Probe)
 		defer free(c)
-		l := new(H3_Listener)
+		l := new(H3_Server)
 		defer free(l)
-		h3_bare_listener(l, p, c, proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
+		h3_bare_listener(l, p, c, proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result {
 			c := cast(^H3_Tunnel_Probe)user
 			if request.closed {
 				return .Done
@@ -672,7 +672,7 @@ h3_duplicate_keeps_the_system_code :: proc(t: ^testing.T) {
 // field order and at the place of the first.
 @(test)
 h3_record_open_joins_cookie_fields :: proc(t: ^testing.T) {
-	l: H3_Listener
+	l: H3_Server
 	l._self = &l
 	l._config.allocator = context.allocator
 	l._records = make([dynamic]^H3_Record)
@@ -702,7 +702,7 @@ h3_record_open_joins_cookie_fields :: proc(t: ^testing.T) {
 // skips it, and a request whose cookie fields are all empty has none.
 @(test)
 h3_record_open_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
-	l: H3_Listener
+	l: H3_Server
 	l._self = &l
 	l._config.allocator = context.allocator
 	l._records = make([dynamic]^H3_Record)

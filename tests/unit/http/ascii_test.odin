@@ -30,6 +30,20 @@ ascii_classes_never_narrow_runes_to_bytes :: proc(t: ^testing.T) {
 }
 
 @(test)
+ascii_blank_is_space_or_horizontal_tab :: proc(t: ^testing.T) {
+	for c in 0 ..< 256 {
+		want := c == ' ' || c == '\t'
+		testing.expectf(t, is_blank(u8(c)) == want, "is_blank(%d)", c)
+	}
+
+	// RFC 9110 OWS never includes the line terminators, vertical tab or
+	// form feed, nor a non-breaking space.
+	for b in ([]u8{'\r', '\n', 0x0b, 0x0c, 0xa0, 0x00}) {
+		testing.expectf(t, !is_blank(b), "is_blank(%d)", b)
+	}
+}
+
+@(test)
 ascii_token_char_is_rfc_9110_tchar :: proc(t: ^testing.T) {
 	SPECIALS :: "!#$%&'*+-.^_`|~"
 	for c in 0 ..< 128 {

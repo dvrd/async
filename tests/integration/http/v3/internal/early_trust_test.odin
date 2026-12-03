@@ -8,7 +8,6 @@ import "core:time"
 
 @(test)
 early_pool_trust_policy_isolation_and_root_snapshot_lifetime :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
 	server := new(Retry_Server)
@@ -62,7 +61,7 @@ early_pool_trust_policy_isolation_and_root_snapshot_lifetime :: proc(t: ^testing
 		"synthetic.invalid",
 		request,
 		first.roots[:first.count],
-		time.time_add(time.now(), 5 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	testing.expect_value(t, result.error, .None)
 	testing.expect_value(t, result.status, 200)
@@ -96,7 +95,7 @@ early_pool_trust_policy_isolation_and_root_snapshot_lifetime :: proc(t: ^testing
 		"synthetic.invalid",
 		request,
 		same.roots[:same.count],
-		time.time_add(time.now(), 5 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	testing.expect_value(t, result.error, .None)
 	testing.expect(t, pool.slots[0].client == original)
@@ -107,7 +106,7 @@ early_pool_trust_policy_isolation_and_root_snapshot_lifetime :: proc(t: ^testing
 		"synthetic.invalid",
 		request,
 		wrong.roots[:wrong.count],
-		time.time_add(time.now(), 5 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	testing.expect_value(t, denied.error, .Certificate)
 	testing.expect(t, !denied.sent)

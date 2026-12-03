@@ -101,6 +101,88 @@ child_drain :: proc(c: ^Child, timeout: time.Duration) -> (stdout: string, exit_
 	return strings.clone(string(out[:])), int(state.exit_code)
 }
 
+// How a watched child ended (child_drain_watched).
+Drain_End :: enum {
+	Exited,
+	// Neither its output nor that of the watched companion grew for the
+	// stall limit.
+	Stalled,
+	// It kept making progress past the hang limit.
+	Hung,
+}
+
+// child_drain for a child that may run long but must keep making progress:
+// its stdout, its stderr or the stderr of companion (another child it talks
+// to) must grow within every stall interval, and the whole run must end
+// within hang. A child that stalls or hangs is stopped and its end says
+// which; the caller decides what that fails.
+child_drain_watched :: proc(
+	c: ^Child,
+	stall, hang: time.Duration,
+	companion: ^Child = nil,
+) -> (
+	stdout: string,
+	exit_code: int,
+	end: Drain_End,
+) {
+	if c.input != nil {
+		os.close(c.input)
+		c.input = nil
+	}
+	sizes :: proc(c, companion: ^Child) -> (total: i64) {
+		n, _ := os.file_size(c.errors)
+		total += n
+		if companion != nil && !companion.closed {
+			m, _ := os.file_size(companion.errors)
+			total += m
+		}
+		return
+	}
+	until := now_ns() + i64(hang)
+	moved := now_ns()
+	seen := sizes(c, companion)
+	out: [dynamic]u8
+	defer delete(out)
+	for {
+		now := now_ns()
+		if now >= until || now - moved >= i64(stall) {
+			end = .Hung if now >= until else .Stalled
+			child_stop(c)
+			return strings.clone(string(out[:])), -1, end
+		}
+		fd := posix.pollfd{fd = posix.FD(os.fd(c.output)), events = {.IN}}
+		count := posix.poll(&fd, 1, 1000)
+		if count < 0 && posix.errno() == .EINTR {
+			continue
+		}
+		require(count >= 0, "child output poll failed")
+		if size := sizes(c, companion); size != seen {
+			seen = size
+			moved = now_ns()
+		}
+		if count == 0 {
+			continue
+		}
+		buffer: [4096]u8
+		n, err := os.read(c.output, buffer[:])
+		if n == 0 {
+			break
+		}
+		require(err == nil && len(out) + n <= 8 << 20, "child output read failed")
+		append(&out, ..buffer[:n])
+		os.write(c.transcript, buffer[:n])
+		moved = now_ns()
+	}
+	state, err := os.process_wait(c.process, 30 * time.Second)
+	require(err == nil, "child completion timeout")
+	os.close(c.output)
+	os.close(c.errors)
+	os.close(c.transcript)
+	c.closed = true
+	child_record(c, int(state.exit_code))
+	return strings.clone(string(out[:])), int(state.exit_code), .Exited
+}
+
 interop_env :: proc(key, value: string) {
 	require(os.set_env(key, value) == nil, fmt.tprintf("set %s", key))
 }
@@ -997,7 +1079,7 @@ interop_zero_rtt :: proc(work: string, report: ^j.Object) {
 	native := join(work, "native")
 	interop_matrix_build(report, source, native, work, true, 120*time.Second)
 	// Families name client/server: nativeHTTP3 is the http/v3 pool as a client
-	// and the async H3_Listener as a server.
+	// and the async H3_Server as a server.
 	for family in ([]string{"nativeHTTP3/ngtcp2", "ngtcp2/nativeHTTP3", "nativeHTTP3/nativeHTTP3"}) {
 		scenarios: []string
 		switch family {

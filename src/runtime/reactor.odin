@@ -10,6 +10,7 @@ Direction :: enum {
 	Read,
 	Write,
 }
+
 Directions :: bit_set[Direction]
 
 Socket_Kind :: enum u8 {
@@ -43,7 +44,8 @@ Reactor :: struct {
 	allocator:        mem.Allocator,
 	enabled:          bool,
 	deadline_waiters: int,
-	timers:           ^Task,
+	timer_heap:       []^Task,
+	timer_count:      int,
 	wake_error:       i32,
 	deadline_head:    u32,
 }
@@ -53,7 +55,7 @@ Ready_Event :: struct {
 	directions: Directions,
 }
 
-reactor_init :: proc(r: ^Reactor, owner: ^Runtime, capacity: int, allocator: mem.Allocator) -> Error {
+reactor_init :: proc(r: ^Reactor, owner: ^Runtime, capacity: int, task_capacity: int, allocator: mem.Allocator) -> Error {
 	r.runtime = owner
 	r.allocator = allocator
 	r.kernel = -1
@@ -62,16 +64,27 @@ reactor_init :: proc(r: ^Reactor, owner: ^Runtime, capacity: int, allocator: mem
 	if capacity == 0 {
 		return {}
 	}
+
 	var_err: mem.Allocator_Error
-	r.slots, var_err = mem.make_slice([]Waiter, capacity, allocator)
+	r.timer_heap, var_err = mem.make_slice([]^Task, task_capacity, allocator)
 	if var_err != nil {
 		return var_err
 	}
+
+	r.slots, var_err = mem.make_slice([]Waiter, capacity, allocator)
+	if var_err != nil {
+		delete(r.timer_heap, allocator)
+		r.timer_heap = nil
+		return var_err
+	}
+
 	r.free_slots, var_err = mem.make_slice([]int, capacity, allocator)
 
 	if var_err != nil {
 		delete(r.slots, allocator)
+		delete(r.timer_heap, allocator)
 		r.slots = nil
+		r.timer_heap = nil
 		return var_err
 	}
 
@@ -84,8 +97,10 @@ reactor_init :: proc(r: ^Reactor, owner: ^Runtime, capacity: int, allocator: mem
 		reactor_kernel_destroy(r)
 		delete(r.slots, allocator)
 		delete(r.free_slots, allocator)
+		delete(r.timer_heap, allocator)
 		r.slots = nil
 		r.free_slots = nil
+		r.timer_heap = nil
 		return err
 	}
 
@@ -155,21 +170,76 @@ clear_wait_locked :: proc(r: ^Reactor, slot: ^Waiter) {
 	}
 }
 
+swap_timer_heap_locked :: proc(r: ^Reactor, a, b: int) {
+	r.timer_heap[a], r.timer_heap[b] = r.timer_heap[b], r.timer_heap[a]
+	r.timer_heap[a].timer_heap_index = u32(a + 1)
+	r.timer_heap[b].timer_heap_index = u32(b + 1)
+}
+
+sift_timer_heap_up_locked :: proc(r: ^Reactor, index: int) -> int {
+	i := index
+
+	for i > 0 {
+		parent := (i - 1) / 2
+
+		if r.timer_heap[parent].timer_deadline <= r.timer_heap[i].timer_deadline {
+			break
+		}
+
+		swap_timer_heap_locked(r, parent, i)
+		i = parent
+	}
+
+	return i
+}
+
+sift_timer_heap_down_locked :: proc(r: ^Reactor, index: int) {
+	i := index
+
+	for {
+		left := i * 2 + 1
+
+		if left >= r.timer_count {
+			break
+		}
+
+		soonest := left
+		right := left + 1
+
+		if right < r.timer_count && r.timer_heap[right].timer_deadline < r.timer_heap[left].timer_deadline {
+			soonest = right
+		}
+
+		if r.timer_heap[i].timer_deadline <= r.timer_heap[soonest].timer_deadline {
+			break
+		}
+
+		swap_timer_heap_locked(r, i, soonest)
+		i = soonest
+	}
+}
+
 remove_timer_locked :: proc(r: ^Reactor, task: ^Task) {
-	if !task.timer_active {
+	if task.timer_heap_index == 0 {
 		return
 	}
-	if task.timer_previous != nil {
-		task.timer_previous.timer_next = task.timer_next
-	} else {
-		r.timers = task.timer_next
+
+	index := int(task.timer_heap_index) - 1
+	last := r.timer_count - 1
+
+	if index != last {
+		r.timer_heap[index] = r.timer_heap[last]
+		r.timer_heap[index].timer_heap_index = u32(index + 1)
 	}
-	if task.timer_next != nil {
-		task.timer_next.timer_previous = task.timer_previous
-	}
-	task.timer_previous = nil
-	task.timer_next = nil
+
+	r.timer_heap[last] = nil
+	r.timer_count = last
+	task.timer_heap_index = 0
 	task.timer_active = false
+	if index < r.timer_count {
+		index = sift_timer_heap_up_locked(r, index)
+		sift_timer_heap_down_locked(r, index)
+	}
 }
 
 // Invalidate prior suspension interests before each execution. Readiness and
@@ -180,11 +250,13 @@ reactor_prepare_task :: proc(r: ^Reactor, task: ^Task) {
 	if !r.enabled {
 		return
 	}
+
 	sync.lock(&r.mu)
 	defer sync.unlock(&r.mu)
 	for index := task.io_head; index >= 0; index = r.slots[index].next {
 		clear_wait_locked(r, &r.slots[index])
 	}
+
 	remove_timer_locked(r, task)
 }
 
@@ -194,11 +266,13 @@ reactor_task_armed :: proc(r: ^Reactor, task: ^Task) -> bool {
 	if !r.enabled {
 		return false
 	}
+
 	sync.lock(&r.mu)
 	defer sync.unlock(&r.mu)
 	if task.timer_active {
 		return true
 	}
+
 	for index := task.io_head; index >= 0; index = r.slots[index].next {
 		if r.slots[index].waiting != {} {
 			return true
@@ -218,9 +292,11 @@ close_slot_locked :: proc(r: ^Reactor, index: int) {
 	} else {
 		owner.io_head = slot.next
 	}
+
 	if slot.next >= 0 {
 		r.slots[slot.next].previous = slot.previous
 	}
+
 	reactor_kernel_detach(r, slot.socket)
 	net.close(slot.socket)
 	slot.task = nil
@@ -232,6 +308,7 @@ reactor_release_task_locked :: proc(r: ^Reactor, task: ^Task) {
 	for task.io_head >= 0 {
 		close_slot_locked(r, task.io_head)
 	}
+
 	remove_timer_locked(r, task)
 }
 
@@ -239,6 +316,7 @@ reactor_release_task :: proc(r: ^Reactor, task: ^Task) {
 	if !r.enabled {
 		return
 	}
+
 	sync.lock(&r.mu)
 	reactor_release_task_locked(r, task)
 	sync.unlock(&r.mu)
@@ -251,16 +329,18 @@ reactor_release_task :: proc(r: ^Reactor, task: ^Task) {
 // does not time out once at the boundary.
 take_expiry_locked :: proc(slot: ^Waiter, directions: Directions, deadline_ns: i64) -> bool {
 	expired := slot.expired & directions
+
 	if expired == {} {
 		return false
 	}
+
 	slot.expired -= expired
 	return deadline_ns != 0 && deadline_ns <= slot.expired_at
 }
 
 // Called with r.mu held. Sticky readiness covers the failure-to-suspend race.
 reactor_wait_locked :: proc(r: ^Reactor, slot: ^Waiter, direction: Direction, deadline_ns: i64) -> Error {
-	if take_expiry_locked(slot, {direction}, deadline_ns) {
+	if take_expiry_locked(slot, { direction }, deadline_ns) {
 		return .Deadline_Exceeded
 	}
 
@@ -269,12 +349,12 @@ reactor_wait_locked :: proc(r: ^Reactor, slot: ^Waiter, direction: Direction, de
 	}
 
 	if direction in slot.ready {
-		slot.ready -= {direction}
+		slot.ready -= { direction }
 		return {}
 	}
 
 	clear_wait_locked(r, slot)
-	slot.waiting = {direction}
+	slot.waiting = { direction }
 	set_wait_deadline_locked(r, slot, deadline_ns)
 
 	return .Pending
@@ -290,11 +370,11 @@ reactor_sleep :: proc(r: ^Reactor, task: ^Task, deadline_ns: i64, preserve_earli
 
 	remove_timer_locked(r, task)
 	task.timer_deadline = deadline_ns
-	task.timer_next = r.timers
-	if r.timers != nil {
-		r.timers.timer_previous = task
-	}
-	r.timers = task
+	assert(r.timer_count < len(r.timer_heap), "more sleeping tasks than the runtime's task capacity")
+	r.timer_heap[r.timer_count] = task
+	r.timer_count += 1
+	task.timer_heap_index = u32(r.timer_count)
+	_ = sift_timer_heap_up_locked(r, r.timer_count - 1)
 	task.timer_active = true
 	sync.unlock(&r.mu)
 	reactor_interrupt(r)
@@ -331,6 +411,7 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 					}
 				}
 			}
+
 		} else {
 			for token := r.deadline_head; token != 0; token = r.slots[int(token) - 1].deadline_next {
 				slot := &r.slots[int(token) - 1]
@@ -342,8 +423,10 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 			}
 		}
 
-		for task := r.timers; task != nil; task = task.timer_next {
+		if r.timer_count > 0 {
+			task := r.timer_heap[0]
 			left := time.Duration(max(task.timer_deadline - now, 0))
+
 			if timeout < 0 || left < timeout {
 				timeout = left
 			}
@@ -373,14 +456,19 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 		if event.token == 0 {
 			continue
 		}
+
 		index := int(u32(event.token)) - 1
+
 		if index < 0 || index >= len(r.slots) {
 			continue
 		}
+
 		slot := &r.slots[index]
+
 		if slot.task == nil || slot.generation != u32(event.token >> 32) {
 			continue
 		}
+
 		slot.ready += event.directions
 
 		if slot.waiting & event.directions != {} {
@@ -396,6 +484,7 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 	for task in ready_tasks[:count] {
 		wake_locked(s, task)
 	}
+
 	sync.unlock(&s.mu)
 	now := reactor_now(r)
 
@@ -408,6 +497,7 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 				wake(r.runtime, slot.task)
 			}
 		}
+
 	} else {
 		for token := r.deadline_head; token != 0; {
 			slot := &r.slots[int(token) - 1]
@@ -424,15 +514,14 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 		}
 	}
 
-	for task := r.timers; task != nil; {
-		next := task.timer_next
+	expire_timers_locked(r, now)
+}
 
-		if task.timer_deadline <= now {
-			remove_timer_locked(r, task)
-			wake(r.runtime, task)
-		}
-
-		task = next
+expire_timers_locked :: proc(r: ^Reactor, now: i64) {
+	for r.timer_count > 0 && r.timer_heap[0].timer_deadline <= now {
+		task := r.timer_heap[0]
+		remove_timer_locked(r, task)
+		wake(r.runtime, task)
 	}
 }
 
@@ -444,5 +533,8 @@ reactor_destroy :: proc(r: ^Reactor) {
 
 	delete(r.slots, r.allocator)
 	delete(r.free_slots, r.allocator)
+	delete(r.timer_heap, r.allocator)
+	r.timer_heap = nil
+	r.timer_count = 0
 	r.enabled = false
 }

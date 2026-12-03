@@ -55,7 +55,8 @@ h2m_reset :: proc(id: u32) -> string {
 }
 
 // Pumps until the tracked bytes have not moved for 200 ms (at most 5 s): the
-// server has settled.
+// server has settled, or the host has not run its task for 200 ms. Where that
+// would fail the test, h2m_settle_to waits for the bytes to come down first.
 h2m_settle :: proc(p: ^H2I_Raw, m: ^H2M_Tracker) -> int {
 	last, since := -1, time.tick_now()
 	began := time.tick_now()
@@ -69,6 +70,18 @@ h2m_settle :: proc(p: ^H2I_Raw, m: ^H2M_Tracker) -> int {
 		}
 	}
 	return last
+}
+
+// Pumps until the tracked bytes are at most limit, then settles
+// (h2m_settle): what the server is to release is released however late the
+// host runs its task, and a server that keeps more than limit fails the test
+// once the 30 s hang guard passes.
+h2m_settle_to :: proc(p: ^H2I_Raw, m: ^H2M_Tracker, limit: int) -> int {
+	began := time.tick_now()
+	for h2m_current(m) > limit && time.tick_since(began) < 30 * time.Second {
+		h2i_pump(p)
+	}
+	return h2m_settle(p, m)
 }
 
 @(test)
@@ -86,18 +99,25 @@ h2_server_connection_memory :: proc(t: ^testing.T) {
 	h2e_app_start(&app, &r, {allocator = h2m_allocator(m), idle_timeout = time.Minute, response_timeout = time.Minute})
 	p := h2i_dial(app.port)
 	assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS))
+	// The server's SETTINGS and its ACK of ours: the connection is set up.
+	began := time.tick_now()
+	for p.frames[4] < 2 && time.tick_since(began) < H2I_HANG_GUARD {
+		h2i_pump(p)
+	}
+	testing.expectf(t, p.frames[4] >= 2, "the server's SETTINGS and ACK came: %d SETTINGS frames", p.frames[4])
 	idle := h2m_settle(p, m)
 
 	for i in 0 ..< 100 {
 		id := u32(2 * i + 1)
 		assert(h2i_send(p, h2i_get(id, "/hello")))
-		began := time.tick_now()
-		for !h2i_ended(p, id) && time.tick_since(began) < 5 * time.Second {
+		began = time.tick_now()
+		for !h2i_ended(p, id) && time.tick_since(began) < H2I_HANG_GUARD {
 			h2i_pump(p)
 		}
+		testing.expectf(t, h2i_ended(p, id), "request %d ended", i)
 		p.ends = 0
 	}
-	sequential := h2m_settle(p, m)
+	sequential := h2m_settle_to(p, m, idle + 32 * 1024 - 1)
 
 	for i in 0 ..< 100 {
 		assert(h2i_send(p, h2i_get(u32(201 + 2 * i), "/hold")))
@@ -106,7 +126,7 @@ h2_server_connection_memory :: proc(t: ^testing.T) {
 	for i in 0 ..< 100 {
 		assert(h2i_send(p, h2m_reset(u32(201 + 2 * i))))
 	}
-	after := h2m_settle(p, m)
+	after := h2m_settle_to(p, m, idle + 128 * 1024 - 1)
 
 	log.infof(
 		"an HTTP/2 connection through its allocator: idle %d, after 100 requests one by one %d, with 100 open %d, after they ended %d",
@@ -207,7 +227,17 @@ h2_server_releases_every_open_request_when_the_peer_drops :: proc(t: ^testing.T)
 	for i in 0 ..< OPEN {
 		assert(h2i_send(p, h2i_get(u32(1 + 2 * i), "/hold")))
 	}
+	// Every handler called, waited for as such: a quiet spell of the server's
+	// memory (h2m_settle) came while a loaded host had not run the server
+	// for 200 ms, with 65 of the 100 handled. 30 s is a hang guard; a request
+	// the server lost is never handled and fails here.
 	h2m_settle(p, m)
+	settled := int(sync.atomic_load(&app.handled))
+	began := time.tick_now()
+	for int(sync.atomic_load(&app.handled)) < OPEN && time.tick_since(began) < 30 * time.Second {
+		h2i_pump(p)
+	}
+	log.infof("%d of %d handled when the memory settled, all %d after %v more", settled, OPEN, int(sync.atomic_load(&app.handled)), time.tick_since(began))
 	testing.expect_value(t, int(sync.atomic_load(&app.handled)), OPEN)
 
 	h2i_close(p)

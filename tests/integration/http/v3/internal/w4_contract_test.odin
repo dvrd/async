@@ -482,7 +482,7 @@ w4_callbacks_tunnels :: proc(t: ^testing.T) {
 			continue
 		}
 
-		r := e2e_tunnel_run(tunnel, 300, 300, true, true, 2 * time.Second)
+		r := e2e_tunnel_run(tunnel, 300, 300, true, true, E2E_EXCHANGE_WAIT)
 		fmt.printfln("W4   run sent %d recv %d ended %v error %v read %v write %v", r.sent, r.received, r.ended, r.error, r.read_status, r.write_status)
 		client_connect_abort(tunnel)
 		client_connect_abort(tunnel)
@@ -634,7 +634,6 @@ w4_callbacks_phases_and_refusals :: proc(t: ^testing.T) {
 // slots come and go.
 @(test)
 w4_callbacks_slot_recycling_under_live_handlers :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
 	f := new(E2E)
 	defer free(f)
 	w: W4
@@ -652,7 +651,7 @@ w4_callbacks_slot_recycling_under_live_handlers :: proc(t: ^testing.T) {
 	for &tunnel, index in tunnels {
 		tunnel = new(Client_Connect)
 		testing.expect_value(t, e2e_tunnel_open(f, &pool, "/tunnel/echo", tunnel), Client_Error.None)
-		r := e2e_tunnel_run(tunnel, 100, 100, false, false, 2 * time.Second)
+		r := e2e_tunnel_run(tunnel, 100, 100, false, false, E2E_EXCHANGE_WAIT)
 		testing.expectf(t, r.received == 100, "tunnel %d", index)
 	}
 
@@ -688,7 +687,7 @@ w4_callbacks_slot_recycling_under_live_handlers :: proc(t: ^testing.T) {
 
 		if round % 10 == 0 {
 			tunnel := tunnels[round / 10 % len(tunnels)]
-			r := e2e_tunnel_run(tunnel, 50, 50, false, false, 2 * time.Second, tunnel.stream.id == 0 ? 0 : 0, 0)
+			r := e2e_tunnel_run(tunnel, 50, 50, false, false, E2E_EXCHANGE_WAIT, tunnel.stream.id == 0 ? 0 : 0, 0)
 			_ = r
 		}
 	}

@@ -13,10 +13,10 @@ Round_Probe :: struct {
 }
 
 @(private)
-round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool) {
+round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, fault: net.UDP_Recv_Error = nil, fault_after := 0) {
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
-	listener := new(Listener)
+	listener := new(Server)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
@@ -39,10 +39,11 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool) {
 	}
 
 	peer := new(Live)
-	listener.peers[len(listener.peers) - 1] = peer
+	peer.conn.user = peer
+	listener.peers[len(listener.peers) - 1] = &peer.conn
 	assert(qpack_transport_init(&peer.qpack, &peer.enc, &peer.dec, {}) == nil)
 	// Inject Core's existing draining state with a retained UDP output, without
-	// replacing protocol encryption tests. The socket still belongs to Listener.
+	// replacing protocol encryption tests. The socket still belongs to Server.
 	peer.socket = listener.socket
 	peer.peer = endpoint
 	peer.have_peer = true
@@ -78,6 +79,10 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool) {
 		batch_test_queue_settled(sender, listener.socket, port, []u8{0}, queued)
 	}
 
+	if fault != nil {
+		receive_fault, receive_fault_after = fault, fault_after
+	}
+	defer receive_fault = nil
 	assert(listener_step(listener))
 	testing.expect_value(t, probe.calls, 1)
 	expected := max(0, queued - 32)
@@ -92,25 +97,37 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool) {
 }
 
 @(test)
-h3_listener_nonselected_output_is_serviced_before_ingress_drains :: proc(t: ^testing.T) {
+h3_server_nonselected_output_is_serviced_before_ingress_drains :: proc(t: ^testing.T) {
 	round_test_nonselected(t, 40, false)
 }
 
+// A receive that a transient failure interrupts (a signal, the kernel short
+// of buffers for the datagram's control data under memory pressure) says
+// nothing about whether the socket is empty: the turn tries it again and
+// still takes its 32 datagrams before it serves the connections. Before, the
+// failure ended the turn as an empty socket would, one datagram short.
 @(test)
-h3_listener_nonselected_output_is_serviced_without_input :: proc(t: ^testing.T) {
+h3_listener_turn_outlasts_a_transient_receive_failure :: proc(t: ^testing.T) {
+	for fault in ([]net.UDP_Recv_Error{.Insufficient_Resources, .Interrupted}) {
+		round_test_nonselected(t, 40, false, fault, 31)
+	}
+}
+
+@(test)
+h3_server_nonselected_output_is_serviced_without_input :: proc(t: ^testing.T) {
 	round_test_nonselected(t, 0, false)
 }
 
 @(test)
-h3_listener_nonselected_output_is_serviced_on_admission_yield :: proc(t: ^testing.T) {
+h3_server_nonselected_output_is_serviced_on_admission_yield :: proc(t: ^testing.T) {
 	round_test_nonselected(t, 0, true)
 }
 
 @(test)
-h3_listener_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^testing.T) {
+h3_server_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
-	listener := new(Listener)
+	listener := new(Server)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
@@ -129,7 +146,8 @@ h3_listener_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^
 	}
 
 	peer := new(Live)
-	listener.peers[len(listener.peers) - 1] = peer
+	peer.conn.user = peer
+	listener.peers[len(listener.peers) - 1] = &peer.conn
 	peer.have_peer = true
 	peer.installed = true
 	peer.adopted = true
@@ -179,10 +197,10 @@ Round_Batch_Probe :: struct {
 // taken them all in, so one ACK covers them: a send per datagram acknowledged
 // each alone. The handler runs in that send and sees the socket empty.
 @(test)
-h3_listener_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) {
+h3_server_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
-	listener := new(Listener)
+	listener := new(Server)
 	defer free(listener)
 	listener.config = {
 		endpoint    = {net.IP4_Loopback, 0},
@@ -202,7 +220,8 @@ h3_listener_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T
 	}
 
 	peer := new(Live)
-	listener.peers[len(listener.peers) - 1] = peer
+	peer.conn.user = peer
+	listener.peers[len(listener.peers) - 1] = &peer.conn
 	assert(qpack_transport_init(&peer.qpack, &peer.enc, &peer.dec, {}) == nil)
 	for &b, i in peer.scid {
 		b = u8(0xa0 + i)

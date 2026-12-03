@@ -166,6 +166,47 @@ stop_sending_opens_a_peer_bidirectional_stream :: proc(t: ^testing.T) {
 	}
 }
 
+// STOP_SENDING for a stream whose sending part is fully acknowledged ("Data
+// Recvd", a terminal state, RFC 9000 section 3.1) is noted and nothing more:
+// no RESET_STREAM is owed from that state (section 3.5), and a stream the
+// application saw complete does not become a reset one. A FIN not yet
+// acknowledged ("Data Sent") is still reset.
+@(test)
+stop_sending_after_a_fully_acknowledged_fin_resets_nothing :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.recv_streams = {2, 2}
+	// The fixture is a client: 0 is its first bidirectional stream.
+	buf, oe := open_local(c, 0)
+	testing.expect_value(t, oe, Connection_Error.None)
+	buf.fin = true
+	buf.fin_acked = true
+	buf.send_base = 10
+	p: Parsed
+	p.stop_n = 1
+	p.stops[0] = {id = 0, error = 7}
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect(t, c.phase != .Failed)
+	buf = find_buf(c, 0)
+	if testing.expect(t, buf != nil, "the stream stays until its receiving part ends") {
+		testing.expect(t, buf.stop && !buf.reset)
+		testing.expect_value(t, buf.received_stop_error, u64(7))
+	}
+	// Sent and not yet acknowledged: reset with the frame's code.
+	d := new(Connection)
+	defer free(d)
+	cid_fixture(d)
+	d.recv_streams = {2, 2}
+	sent, se := open_local(d, 0)
+	testing.expect_value(t, se, Connection_Error.None)
+	sent.fin = true
+	sent.fin_sent = true
+	testing.expect_value(t, apply_parsed(d, .One_RTT, p), Connection_Error.None)
+	testing.expect(t, sent.stop && sent.reset)
+	testing.expect_value(t, sent.reset_error, u64(7))
+}
+
 // RESET_STREAM for a unidirectional stream this endpoint opened, which has no
 // receive side, is STREAM_STATE_ERROR (RFC 9000 section 19.4).
 @(test)
@@ -200,6 +241,78 @@ handshake_done_from_a_client_fails_the_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.Protocol)
 	testing.expect_value(t, c.phase, Connection_Phase.Failed)
 	testing.expect_value(t, c.fail_code, u64(0xa))
+}
+
+// NEW_TOKEN, HANDSHAKE_DONE and an application CONNECTION_CLOSE (0x1d) belong
+// to 1-RTT packets alone (RFC 9000 section 12.4, Table 3); in an Initial or
+// Handshake packet each is a PROTOCOL_VIOLATION (section 12.5), as the stream
+// and flow-control frames already were. A transport close (0x1c) and CRYPTO,
+// ACK, PING and PADDING are permitted at every level.
+@(test)
+one_rtt_only_frames_are_refused_below_one_rtt :: proc(t: ^testing.T) {
+	refused := [?]Parsed {
+		{handshake_done = true},
+		{new_token = true},
+		{close = true, close_application = true, close_error = 0x100},
+		{stream = true, stream_n = 1},
+		{max_data = true},
+		{new_id_n = 1},
+		{data_blocked_n = 1},
+		{data_blocked_frame = true},
+		{streams_blocked_frame = true},
+	}
+	for p in refused {
+		testing.expect(t, !level_permits_frames(.Initial, p))
+		testing.expect(t, !level_permits_frames(.Handshake, p))
+		testing.expect(t, level_permits_frames(.One_RTT, p))
+	}
+	permitted := [?]Parsed{{close = true, close_error = 0xa}, {crypto = true, crypto_n = 1}, {ack = true, ack_n = 1}, {ping = true}, {}}
+	for p in permitted {
+		testing.expect(t, level_permits_frames(.Initial, p))
+		testing.expect(t, level_permits_frames(.Handshake, p))
+		testing.expect(t, level_permits_frames(.One_RTT, p))
+	}
+}
+
+@(test)
+two_path_challenges_are_both_answered :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.migration.enabled = false
+	first := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	second := [8]u8{8, 7, 6, 5, 4, 3, 2, 1}
+	third := [8]u8{9, 9, 9, 9, 9, 9, 9, 9}
+	p := Parsed{path_n = 3}
+	p.paths[0] = Path_Frame{token = first}
+	p.paths[1] = Path_Frame{token = second}
+	p.paths[2] = Path_Frame{response = true, token = third}
+	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, c.path_response_n, 2)
+	testing.expect(t, c.path_response_pending)
+	testing.expect_value(t, c.path_response_queue[0], first)
+	testing.expect_value(t, c.path_response_queue[1], second)
+	for token in c.path_response_queue[:c.path_response_n] {
+		testing.expect(t, token != third)
+	}
+	got_first, ok_first := path_response_pop(&c.path_response_queue, &c.path_response_n)
+	got_second, ok_second := path_response_pop(&c.path_response_queue, &c.path_response_n)
+	testing.expect(t, ok_first && ok_second)
+	testing.expect_value(t, got_first, first)
+	testing.expect_value(t, got_second, second)
+	testing.expect_value(t, c.path_response_n, 0)
+	c.path_response_pending = c.path_response_n > 0
+	testing.expect(t, !c.path_response_pending)
+
+	full: [PATH_RESPONSE_SLOTS][8]u8
+	n := 0
+	for i in 0 ..< PATH_RESPONSE_SLOTS {
+		token := [8]u8{0 = u8(i)}
+		testing.expect(t, path_response_push(&full, &n, token))
+	}
+	extra := [8]u8{0 = 0xff}
+	testing.expect(t, !path_response_push(&full, &n, extra))
+	testing.expect_value(t, n, PATH_RESPONSE_SLOTS)
 }
 
 // A server that receives NEW_TOKEN closes with PROTOCOL_VIOLATION (RFC 9000
@@ -424,6 +537,33 @@ post_handshake_message_other_than_a_ticket_is_unexpected :: proc(t: ^testing.T) 
 	testing.expect_value(t, c.fail_code, u64(0x10a))
 }
 
+// A message whose four-byte header has not wholly arrived is held back from
+// peek_post_handshake, so a consumer cannot take part of a header before
+// post_handshake_check has read its type and length. Were it consumed, the
+// check would lose its place and never look at the messages after it.
+@(test)
+post_handshake_peek_withholds_a_partial_header :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.initialized = true
+	c.role = .Client
+	ticket := [?]u8{4, 0, 0, 1, 0}
+	testing.expect_value(t, post_handshake_received(c, 0, ticket[:]), Connection_Error.None)
+	testing.expect_value(t, len(peek_post_handshake(c)), 5)
+	// The next message's type byte alone: present, but not offered.
+	testing.expect_value(t, post_handshake_received(c, 5, []u8{4}), Connection_Error.None)
+	testing.expect_value(t, len(peek_post_handshake(c)), 5)
+	testing.expect_value(t, consume_post_handshake(c, 6), Connection_Error.Invalid)
+	testing.expect_value(t, consume_post_handshake(c, 5), Connection_Error.None)
+	testing.expect_value(t, len(peek_post_handshake(c)), 0)
+	// The rest of its header arrives: the message is whole and offered.
+	testing.expect_value(t, post_handshake_received(c, 6, []u8{0, 0, 1, 0}), Connection_Error.None)
+	testing.expect_value(t, len(peek_post_handshake(c)), 5)
+	testing.expect_value(t, consume_post_handshake(c, 5), Connection_Error.None)
+	// The message after it is still checked: a KeyUpdate is refused.
+	testing.expect_value(t, post_handshake_received(c, 10, []u8{24, 0, 0, 1, 0}), Connection_Error.Handshake)
+}
+
 @(test)
 post_handshake_owned_reorder_overlap_and_consumption :: proc(t: ^testing.T) {
 	c := new(Connection)
@@ -455,9 +595,14 @@ post_handshake_owned_reorder_overlap_and_consumption :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(peek_post_handshake(c)), 0)
 	testing.expect_value(t, post_handshake_received(c, 0, input[:]), .None)
 	testing.expect_value(t, len(peek_post_handshake(c)), 0)
+	// Two bytes of the next header: present and type-checked, but withheld
+	// from peek until the header is whole.
 	next := [?]u8{4, 9}
 	testing.expect_value(t, post_handshake_received(c, 7, next[:]), .None)
-	testing.expect_value(t, string(peek_post_handshake(c)), string(next[:]))
+	testing.expect_value(t, len(peek_post_handshake(c)), 0)
+	testing.expect_value(t, post_handshake_received(c, 9, []u8{0, 1}), .None)
+	whole := [?]u8{4, 9, 0, 1}
+	testing.expect_value(t, string(peek_post_handshake(c)), string(whole[:]))
 	testing.expect_value(
 		t,
 		post_handshake_received(c, 7 + POST_HANDSHAKE_CAP, next[:]),
@@ -590,6 +735,24 @@ ack_delay_field_scales_by_the_exponent :: proc(t: ^testing.T) {
 	big := ack_delay_ms(max(u64), 20)
 	testing.expect(t, big > 0, "a huge field stays positive")
 	testing.expect(t, ack_delay_field(max(i64)) < u64(1) << 62, "a huge delay stays a varint")
+}
+
+// The ACK Delay of a Handshake-space ACK adjusts its RTT sample like a 1-RTT
+// one; only the Initial space's is ignored (RFC 9002 section 5.3).
+@(test)
+ack_sample_delay_ignores_only_the_initial_space :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.model.peer_ack_delay_exponent = 3
+	p := Parsed {
+		ack       = true,
+		ack_delay = ack_delay_field(12),
+	}
+	testing.expect_value(t, ack_sample_delay(c, .Initial, p), i64(0))
+	testing.expect_value(t, ack_sample_delay(c, .Handshake, p), i64(12))
+	testing.expect_value(t, ack_sample_delay(c, .Application, p), i64(12))
+	testing.expect_value(t, ack_sample_delay(c, .Application, {}), i64(0))
 }
 
 @(test)

@@ -138,6 +138,7 @@ Adversarial_Capture :: struct {
 	last_wire_end:                                          u32,
 	last_handle:                                            Stream_Handle,
 	last_reset:                                             Error_Code,
+	last_reset_remote:                                      bool,
 	terminal:                                               Error,
 	failure_scope:                                          Error_Scope,
 	replies:                                                Adversarial_Wire,
@@ -191,7 +192,7 @@ adversarial_events :: proc(c: ^Connection, capture: ^Adversarial_Capture) {
 		case Stream_End_Event:
 			capture.ends += 1
 		case Reset_Event:
-			capture.resets += 1; capture.last_reset = event.code
+			capture.resets += 1; capture.last_reset = event.code; capture.last_reset_remote = event.remote
 		case Terminal_Event:
 			capture.terminals += 1; capture.terminal = event.error
 		}
@@ -563,6 +564,8 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 				capture.headers == 0 &&
 				capture.terminals == 0,
 			)
+			// The engine's own reset, not the peer's.
+			testing.expect(t, !capture.last_reset_remote, "a malformed head's reset was published as the peer's")
 
 			if role == .Client {
 				fields := adversarial_fields()
@@ -594,7 +597,11 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 	}
 
 	// Independent whole-engine resource ceilings. The local request fits each
-	// client profile; only the incoming peer block crosses the selected cap.
+	// client profile; only the incoming peer block crosses the selected cap. A
+	// block over the field count or the list size is decoded and dropped on
+	// its stream (RFC 9113 section 10.5.1): a server is handed the oversized
+	// head to answer, a client's stream is reset; only a block over the wire
+	// buffer ends the connection.
 	resource_caps := 0
 
 	for profile in 0 ..< 3 {
@@ -671,10 +678,23 @@ h2_adversarial_resources :: proc(t: ^testing.T) {
 				wire: Adversarial_Wire
 				adversarial_frame(&wire, 1, 5, 1, block[:n])
 				error := adversarial_drive(&c, wire.data[:wire.n], &seed, &capture)
-				testing.expect(
-					t,
-					capture.failure_scope == .Connection && error == Error_Code.Enhance_Your_Calm && capture.terminals == 1,
-				)
+
+				if profile == 1 {
+					testing.expect(
+						t,
+						capture.failure_scope == .Connection && error == Error_Code.Enhance_Your_Calm && capture.terminals == 1,
+					)
+				} else {
+					testing.expectf(t, error == nil && capture.terminals == 0, "profile %d %v: %v", profile, role, error)
+					adversarial_settle(&c, &seed, &capture)
+
+					if role == .Server {
+						testing.expect_value(t, capture.headers, 1)
+					} else {
+						testing.expect(t, capture.resets == 1 && capture.last_reset == .Enhance_Your_Calm)
+					}
+				}
+
 				assert(connection_destroy(&c) == nil)
 				usage, _ := budget.snapshot(scope)
 				testing.expect_value(t, usage.used, budget.Usage{})
@@ -2390,10 +2410,12 @@ h2_oversized_request_section_is_delivered_for_a_431_and_keeps_hpack :: proc(t: ^
 }
 
 // Request trailers go through the same limits as the head (RFC 9113 section
-// 10.5.1): an oversized trailer section resets its stream, and the HPACK
-// table stays in step with what the peer's encoder put into it.
+// 10.5.1): an oversized trailer section is delivered as an oversized
+// Trailers event with no fields, the stream half-closed and not reset, so
+// the server can answer 431 as it does for a head; the HPACK table stays in
+// step with what the peer's encoder put into it.
 @(test)
-h2_oversized_request_trailers_reset_their_stream_and_keep_hpack :: proc(t: ^testing.T) {
+h2_oversized_request_trailers_are_delivered_for_a_431_and_keep_hpack :: proc(t: ^testing.T) {
 	heap := rt.heap_allocator()
 	c: Connection
 	capture: Test_Receive_Capture
@@ -2424,15 +2446,22 @@ h2_oversized_request_trailers_reset_their_stream_and_keep_hpack :: proc(t: ^test
 	oversized_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block[:])
 	result := test_receive_drive(t, &c, &capture, wire[:], 64)
 	testing.expect_value(t, result.error, nil)
-	count, id, code, goaways := oversized_rst(&capture, .Server)
-	testing.expect_value(t, count, 1)
-	testing.expect_value(t, id, 1)
-	testing.expect_value(t, Error_Code(code), Error_Code.Enhance_Your_Calm)
+	count, _, _, goaways := oversized_rst(&capture, .Server)
+	testing.expect_value(t, count, 0)
 	testing.expect_value(t, goaways, 0)
-	testing.expect_value(t, capture.headers, 1)
+	testing.expect_value(t, capture.headers, 2)
+	testing.expect_value(t, capture.oversized_heads, 1)
+	testing.expect_value(t, capture.field_count, 0)
+	testing.expect_value(t, capture.header_ends, 1)
 	testing.expect_value(t, capture.terminals, 0)
 
-	// Too many trailer fields are refused the same way.
+	// The stream is half-closed and open for the answer: 431 with
+	// END_STREAM goes out.
+	answer := [1]hpack.Field{{":status", "431", false}}
+	testing.expect_value(t, capture.header_stream.stream_id, 1)
+	testing.expect_value(t, connection_send_headers(&c, capture.header_stream, answer[:], true), nil)
+
+	// Too many trailer fields are delivered the same way.
 	clear(&wire)
 	clear(&block)
 	append(&block, 0x83, 0x87, 0x84, 0x01, 11)
@@ -2446,9 +2475,11 @@ h2_oversized_request_trailers_reset_their_stream_and_keep_hpack :: proc(t: ^test
 	capture = {}
 	result = test_receive_drive(t, &c, &capture, wire[:], 64)
 	testing.expect_value(t, result.error, nil)
-	count, id, code, goaways = oversized_rst(&capture, .Server)
-	testing.expect(t, count == 1 && id == 3 && Error_Code(code) == .Enhance_Your_Calm && goaways == 0)
-	testing.expect_value(t, capture.headers, 1)
+	count, _, _, goaways = oversized_rst(&capture, .Server)
+	testing.expect(t, count == 0 && goaways == 0)
+	testing.expect_value(t, capture.headers, 2)
+	testing.expect_value(t, capture.oversized_heads, 1)
+	testing.expect_value(t, capture.header_ends, 1)
 
 	// The next request names both entries the dropped trailers added: 62 is
 	// x-after, 63 is x-keep.
@@ -2678,6 +2709,8 @@ h2_oversized_response_section_resets_its_stream :: proc(t: ^testing.T) {
 	testing.expect(t, count == 1 && id == first.stream_id && Error_Code(code) == .Enhance_Your_Calm && goaways == 0)
 	testing.expect_value(t, capture.resets, 1)
 	testing.expect_value(t, capture.last_reset, Error_Code.Enhance_Your_Calm)
+	// This side dropped the block: the event says the reset is not the peer's.
+	testing.expect(t, !capture.last_reset_remote, "an oversized block's reset was published as the peer's")
 	testing.expect_value(t, capture.headers, 1)
 	testing.expect_value(t, capture.field_count, 2)
 	testing.expect_value(t, capture.terminals, 0)
@@ -3507,6 +3540,7 @@ Test_Receive_Capture :: struct {
 	body:                                                                                       [128]u8,
 	body_n:                                                                                     int,
 	last_reset:                                                                                 Error_Code,
+	last_reset_remote:                                                                          bool,
 	terminal:                                                                                   Error,
 	terminal_code:                                                                              Error_Code,
 	// hold_data: the octets stay in the stream's buffer, unread.
@@ -4607,6 +4641,67 @@ h2_window_updates_that_return_sent_data_are_free :: proc(t: ^testing.T) {
 	testing.expect_value(t, sent, 327680)
 	stats, _ := connection_stats(&c)
 	testing.expect_value(t, stats.unproductive_left, 1)
+}
+
+// A server's own pushes take none of the request slots it advertised:
+// SETTINGS_MAX_CONCURRENT_STREAMS (limits.streams) bounds the peer's request
+// streams alone and a pushed stream counts against reserved_streams whether
+// reserved or active (RFC 9113 section 5.1.2: a stream counts against the
+// endpoint that opened it), so a client within the advertised value is
+// never refused for a push in flight. Before, one active-stream count
+// covered both and the push took a request slot.
+@(test)
+h2_pushes_do_not_take_the_advertised_request_slots :: proc(t: ^testing.T) {
+	config := test_receive_config(.Server)
+	limits, _ := config.limits.?
+	assert(limits.streams == 2)
+	// Slots for the two requests and the push at once: the admission is
+	// what is tested, not metadata growth.
+	config.initial_stream_capacity = 4
+	c: Connection
+	assert(connection_init(&c, config, {header_sections = 2}, rt.heap_allocator()) == nil)
+	defer _ = connection_destroy(&c)
+	test_send_start(t, &c, .Server)
+	test_local_ack(t, &c)
+	// Static GET/https/path plus an authority literal.
+	request := []u8{0x82, 0x87, 0x84, 0x41, 12, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 't', 'e', 's', 't'}
+	incoming: Test_Receive_Wire
+	test_receive_frame(&incoming, 1, 5, 1, request)
+	capture: Test_Receive_Capture
+	received := test_receive_drive(t, &c, &capture, incoming.bytes[:incoming.n])
+	assert(received.error == nil && capture.headers == 1)
+	parent, present := stream_map_find(&c._state._streams, 1)
+	assert(present)
+	fields := test_send_fields("GET", "0")
+	child, promised := connection_promise(&c, parent, fields[:], {true, true, true}, {use_huffman = false, indexing = .Without})
+	assert(promised == nil && child.stream_id == 2)
+	tape: Test_Send_Tape
+	test_send_output(t, &c, &tape)
+	// The push's response head without END_STREAM: the pushed stream stays
+	// active until its body ends.
+	response := [2]hpack.Field{{":status", "200", false}, {"content-length", "1", false}}
+	activated := connection_send_headers(&c, child, response[:], false)
+	testing.expectf(t, activated == nil, "the push's head: %v", activated)
+	tape.n = 0
+	test_send_output(t, &c, &tape)
+	directional, _ := stream_map_directional_stats(&c._state._streams)
+	assert(directional.local_active == 1 && directional.remote_active == 1)
+
+	// The client's second request, within the two advertised, is served.
+	second: Test_Receive_Wire
+	test_receive_frame(&second, 1, 5, 3, request)
+	received = test_receive_drive(t, &c, &capture, second.bytes[:second.n])
+	testing.expect(t, received.error == nil && capture.terminals == 0)
+	testing.expect_value(t, capture.headers, 2)
+	testing.expect_value(t, test_rst_code(&capture, 3), -1)
+
+	// A third is over the advertised value: refused on its own.
+	third: Test_Receive_Wire
+	test_receive_frame(&third, 1, 5, 5, request)
+	received = test_receive_drive(t, &c, &capture, third.bytes[:third.n])
+	testing.expect(t, received.error == nil && capture.terminals == 0)
+	testing.expect_value(t, capture.headers, 2)
+	testing.expect_value(t, test_rst_code(&capture, 5), int(Error_Code.Refused_Stream))
 }
 
 // Streams over the concurrency limit are refused one RST_STREAM at a time;

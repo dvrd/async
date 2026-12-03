@@ -14,17 +14,22 @@ vars:
   H2SPEC: '{{.BUILD}}/h2spec-{{.H2SPEC_VERSION}}/h2spec'
   # h2spec's client mode, from the same pinned module.
   H2SPECD: '{{.BUILD}}/h2spec-{{.H2SPEC_VERSION}}/h2specd'
+  # Autobahn|Testsuite built for the host from tests/interop/conform/autobahn;
+  # AUTOBAHN_IMAGE in tools/harness/conform.odin is the same tag.
+  AUTOBAHN_IMAGE: async-autobahn-testsuite:pypy2.7-7.3.20-wstest-25.10.1
 
 tasks:
   check:
     desc: Run every library test suite; arguments after -- are Odin flags
     aliases: [default, test]
     cmds:
+      - task: style:check
       - task: test:odin
         vars:
           ARGS: '-- {{.CLI_ARGS}}'
       - task: test:metrics
       - task: test:release
+      - task: test:harness
       - task: examples
 
   examples:
@@ -47,6 +52,18 @@ tasks:
       - mkdir -p {{.BUILD}}/api {{.BUILD}}/collection
       - ln -sfn "$PWD/src" {{.BUILD}}/collection/async
       - '{{.COMPILER}} doc src -collection:shared={{.BUILD}}/collection > {{.BUILD}}/api/async.txt'
+
+  style:
+    desc: Rewrite src/ into the style of TIGER_STYLE.md (what style:check enforces)
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} style'
+
+  style:check:
+    desc: Check that src/ follows the style; task style fixes what it reports
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} style-check'
 
   api:update:
     desc: Rewrite api/async.txt, the public root API snapshot that task test compares
@@ -85,6 +102,12 @@ tasks:
     deps: [build:directory]
     cmds:
       - '{{.COMPILER}} test tools/release/tests -vet -warnings-as-errors -out:{{.BUILD}}/release-tests'
+
+  test:harness:
+    desc: Run the tests of the harness itself (tools/harness/tests)
+    deps: [build:directory]
+    cmds:
+      - '{{.COMPILER}} test tools/harness/tests -vet -warnings-as-errors -out:{{.BUILD}}/harness-tests'
 
   test:vendor-project:
     desc: Build and exercise a project that vendors the runtime as a plain copy
@@ -178,15 +201,23 @@ tasks:
 
   interop:autobahn:
     desc: Run Autobahn|Testsuite against the websocket echo server, in Docker (--report PATH)
-    deps: [tools:build]
+    deps: [tools:build, tools:autobahn]
     cmds:
       - '{{.TOOLS}} interop-autobahn --odin {{.COMPILER}} {{.CLI_ARGS}}'
 
   interop:autobahn-client:
     desc: Run Autobahn|Testsuite's fuzzing server against the websocket client, in Docker (--report PATH)
-    deps: [tools:build]
+    deps: [tools:build, tools:autobahn]
     cmds:
       - '{{.TOOLS}} interop-autobahn-client --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
+  tools:autobahn:
+    internal: true
+    run: once
+    # For the host's own architecture, so wstest never runs under emulation.
+    # Docker's layer cache makes a rebuild of an unchanged Dockerfile a no-op.
+    cmds:
+      - docker build --quiet -t {{.AUTOBAHN_IMAGE}} tests/interop/conform/autobahn > /dev/null
 
   tools:h2spec:
     internal: true

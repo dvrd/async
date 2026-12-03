@@ -17,6 +17,9 @@ import "core:time"
 import async "shared:async"
 import "shared:async/tls"
 
+// How long an aborted Stream may take to become quiescent before the test
+// says the abort waited: a hang guard, well under the test's fail timeout.
+FLOOD_ABORT_GUARD :: 15 * time.Second
 // What the closing side reads before it closes: the sender is running.
 FLOOD_READ :: 64 * 1024
 // How long a sender goes on at most, should nothing stop it.
@@ -73,6 +76,15 @@ Flood_Closer :: struct {
 	// From the first close (or the abort) until stream_close returned, or
 	// until the aborted Stream was quiescent.
 	elapsed:     time.Duration,
+	// The resumes that returned .Waiting from the abort (or the close's
+	// return) until the Stream was quiescent: an abort waits on nothing (a
+	// TLS abort may take a pass or two to settle its bridge, without waiting).
+	quiesce_waits: int,
+	// Abort: FLOOD_ABORT_GUARD from the abort, and whether quiescence took
+	// longer (the abort waited).
+	abort_guard:   async.Deadline,
+	abort_at:      time.Tick,
+	abort_waited:  bool,
 	// What stream_close returned, or the first failure before it.
 	error:       async.Error,
 	failed:      bool,
@@ -208,6 +220,31 @@ flood_closer_wait :: proc(c: ^Flood_Closer, read: bool) -> async.Resume_Result {
 	return .Yield
 }
 
+// An aborted Stream that is not quiescent yet: waits for it, up to
+// FLOOD_ABORT_GUARD from the abort. Past it the abort waited, which the test
+// reports; the abort is then asked again on every pass, so a teardown that
+// lingers (a close's reads, ended by a later call) still finishes instead of
+// hanging the test.
+flood_abort_wait :: proc(c: ^Flood_Closer) -> async.Resume_Result {
+	if c.abort_guard == {} {
+		c.abort_guard = async.deadline_after(c.r, FLOOD_ABORT_GUARD)
+		c.abort_at = time.tick_now()
+	}
+	deadline := c.abort_guard
+	if time.tick_since(c.abort_at) >= FLOOD_ABORT_GUARD {
+		c.abort_waited = true
+		async.stream_abort(&c.stream)
+		deadline = async.deadline_after(c.r, 50 * time.Millisecond)
+	}
+	switch async.stream_wait(&c.stream, false, false, deadline) {
+	case .Pending:
+		c.quiesce_waits += 1
+		return .Waiting
+	}
+
+	return .Yield
+}
+
 // Waits, on the closer's worker, until the peer ended the connection and its
 // end is in the closer's socket: readable with nothing but the end to read,
 // since the peer sent exactly what the closer read.
@@ -319,7 +356,14 @@ flood_closer_resume :: proc(data: rawptr) -> async.Resume_Result {
 				c.step = .Finished
 				continue
 			}
-			return flood_closer_wait(c, false)
+			if c.mode == .Abort {
+				return flood_abort_wait(c)
+			}
+			result := flood_closer_wait(c, false)
+			if result == .Waiting {
+				c.quiesce_waits += 1
+			}
+			return result
 		case .Finished:
 			return .Done
 		}
@@ -414,7 +458,7 @@ flood_run :: proc(
 	assert(adopted == nil)
 	assert(async.wake(r, &closer.task))
 
-	testing.expect(t, sync.sema_wait_with_timeout(&closer.finished, 20 * time.Second), "the closing task finished")
+	testing.expect(t, sync.sema_wait_with_timeout(&closer.finished, FLOOD_ABORT_GUARD + 15 * time.Second), "the closing task finished")
 	testing.expect(t, sync.sema_wait_with_timeout(&sender.done, 40 * time.Second), "the sender stopped")
 	end_runtime(t, r)
 	if use_tls {
@@ -515,18 +559,23 @@ stream_close_lingers_no_longer_than_its_deadline :: proc(t: ^testing.T) {
 	}
 }
 
-// stream_abort does not linger: the Stream is quiescent at once.
+// stream_abort does not linger: the Stream becomes quiescent without its task
+// ever waiting, where a close would wait on its linger's reads. Told
+// by what the closer does, not by time: a loaded host may deschedule either
+// side for longer than any linger. An abort that lingers fails "the abort
+// waited", at most FLOOD_ABORT_GUARD later. The peer's sends then fail
+// (before its 30 s FLOOD_LIMIT, the hang guard).
 @(test)
 stream_abort_closes_at_once_against_an_endless_sender :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	// Two runs, each FLOOD_ABORT_GUARD at most when the abort waits.
+	testing.set_fail_timeout(t, 90 * time.Second)
 	for use_tls in ([]bool{false, true}) {
 		name := "TLS" if use_tls else "TCP"
 		closer, sender := flood_run(t, use_tls, .Abort, 0)
-		log.infof("%s: stream_abort settled in %v; the peer sent %d bytes, then %s", name, closer.elapsed, sender.sent, sender.failure)
+		log.infof("%s: stream_abort settled in %v after %d waits; the peer sent %d bytes, then %s, %v after the abort", name, closer.elapsed, closer.quiesce_waits, sender.sent, sender.failure, time.tick_diff(closer.started, sender.ended))
 		testing.expectf(t, !closer.failed, "%s: failed before the abort: %v", name, closer.error)
-		testing.expectf(t, closer.elapsed < 300 * time.Millisecond, "%s: the abort settled at once: %v", name, closer.elapsed)
+		testing.expectf(t, closer.quiesce_waits == 0 && !closer.abort_waited, "%s: the abort waited: %d waits, quiescent %v after it (past the %v guard: %v)", name, closer.quiesce_waits, closer.elapsed, FLOOD_ABORT_GUARD, closer.abort_waited)
 		testing.expectf(t, sender.failure != "", "%s: the peer's sends failed once the Stream closed", name)
-		testing.expectf(t, time.tick_diff(closer.started, sender.ended) < 2 * time.Second, "%s: the peer saw the close soon", name)
 		flood_free(closer, sender)
 	}
 }

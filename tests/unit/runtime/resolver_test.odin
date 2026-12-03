@@ -612,6 +612,21 @@ dns_host_bounds_names_and_labels :: proc(t: ^testing.T) {
 	}
 }
 
+// RFC 1123 section 2.1: a label neither starts nor ends with a hyphen, and a
+// name of digits and dots alone (10.0.0, neither an IPv4 literal nor a name to
+// ask the servers for) is not a host name, as Go's isDomainName refuses. An
+// underscore or a hyphen makes a name non-numeric, as there.
+@(test)
+dns_host_refuses_hyphen_edges_and_all_numeric_names :: proc(t: ^testing.T) {
+	name: DNS_Name
+	for host in ([]string{"-a", "-a.example", "a-", "a-.example", "a.-b", "a.b-", "a.b-.", "-", "0", "123", "1.2.3", "10.0.0", "1.2.3.4.5", "1.2.3.4.5."}) {
+		testing.expectf(t, !dns_host(host, &name), "%q is not a host name", host)
+	}
+	for host in ([]string{"a-b", "a--b.example", "0-0.example", "1.2.3.a", "a.1", "1a", "_1", "1-2.3", "1.2.3.4.a."}) {
+		testing.expectf(t, dns_host(host, &name), "%q is a host name", host)
+	}
+}
+
 // RFC 6761 section 6.3: "localhost" and the names under it, in any case and
 // with or without the root's dot; not a name that only starts or ends with it.
 @(test)

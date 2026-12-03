@@ -189,6 +189,9 @@ WSE_Site :: struct {
 	conns:    [WSE_MAX_CONNECTIONS]^WSE_Conn,
 	accepted: int,
 	config:   async.WS_Session_Config,
+	// Pull mode: no on_message; each connection takes its messages with
+	// ws_session_message_next before it steps the session.
+	pull:     bool,
 	stopped:  sync.Sema,
 }
 
@@ -371,6 +374,17 @@ wse_conn_resume :: proc(data: rawptr) -> async.Resume_Result {
 			}
 			c.step = .Session
 		case .Session:
+			if c.site.pull {
+				// What waits since the last step is echoed, then the step.
+				for {
+					message: async.WS_Message
+					if async.ws_session_message_next(&c.session, &message) != nil {
+						break
+					}
+					wse_record(&c.seen, &message)
+					_ = async.ws_session_message_send(&c.session, message.kind, message.payload)
+				}
+			}
 			result := async.ws_session_resume(&c.session)
 			if result != .Done {
 				return result
@@ -410,6 +424,9 @@ wse_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user: ra
 	}
 	config := c.site.config
 	config.events = wse_echo_events(&c.seen)
+	if c.site.pull {
+		config.events = {on_close = wse_on_close, user = &c.seen}
+	}
 	refusal, error := async.ws_accept_h1(conn, request, WSE_POLICY, &c.session, config)
 	c.refusal = refusal
 	if error == nil && refusal.status == 0 {
@@ -594,16 +611,50 @@ ws_h1_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	wse_end_runtime(t, r)
 }
 
+// The same script against a pull-mode server (WS_Events.on_message nil): the
+// step that holds a message returns .Yield, so the connection's next resume
+// takes it with ws_session_message_next and echoes it. The step used to arm
+// nothing and return .Waiting, which parked the connection's task for good
+// with the first message held.
+@(test)
+ws_h1_pull_mode_server_echoes :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	r := wse_runtime()
+	site := new(WSE_Site, allocator)
+	defer free(site, allocator)
+	site.pull = true
+	if !wse_site_start(t, site, r, {max_frame_bytes = WSE_FRAME}) {
+		return
+	}
+	c := new(WSE_Client, allocator)
+	defer free(c, allocator)
+	wse_client_run(t, c, r, site.port, "/echo")
+	wse_site_stop(t, site)
+
+	testing.expectf(t, c.error == nil, "the client ran: %v", c.error)
+	testing.expect_value(t, site.accepted, 1)
+	if site.accepted == 1 {
+		server := &site.conns[0].seen
+		wse_expect_script(t, "HTTP/1.1 pull", &c.seen, server)
+		testing.expect_value(t, len(server.texts), 1)
+		testing.expect_value(t, len(server.binaries), 2)
+	}
+	wse_seen_free(&c.seen)
+	wse_site_free(site)
+	wse_end_runtime(t, r)
+}
+
 // --- raw clients: the prefetched first frame, and a refused version ---
 
 // One upgrade request and a masked text frame in one send; returns the
 // response head and what followed it.
 wse_raw_upgrade :: proc(port: int, version: string, frame_text: string, extra := "") -> (head: string, rest: []u8, ok: bool) {
-	socket, error := net.dial_tcp({net.IP4_Loopback, port})
+	socket, error := e2e_dial_tcp({net.IP4_Loopback, port})
 	if error != nil {
 		return
 	}
-	defer net.close(socket)
+	defer e2e_close_tcp(socket)
 	_ = net.set_option(socket, .Receive_Timeout, 5 * time.Second)
 	request := fmt.tprintf(
 		"GET /echo HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
@@ -701,7 +752,9 @@ ws_h1_prefetched_first_frame_and_refusal :: proc(t: ^testing.T) {
 // refused with 400 and no 101: the handshake is a GET (RFC 6455 section 4.1),
 // whose content has no defined semantics (RFC 9110 section 9.3.1), and bytes
 // after the head would be read as frames. An Origin the accept policy
-// rejects is refused with 403 (RFC 6455 section 4.2.1).
+// rejects is refused with 403 (RFC 6455 section 4.2.1), also when a version 8
+// client (hybi draft 08-10) carries it in Sec-WebSocket-Origin, the drafts'
+// name for the field.
 @(test)
 ws_h1_upgrade_refused_for_a_body_or_a_foreign_origin :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -726,14 +779,18 @@ ws_h1_upgrade_refused_for_a_body_or_a_foreign_origin :: proc(t: ^testing.T) {
 	head, _, answered := wse_raw_upgrade(site.port, "13", "", "Origin: http://evil.example\r\n\r\n")
 	testing.expect(t, answered, "the foreign origin was answered")
 	testing.expectf(t, strings.has_prefix(head, "HTTP/1.1 403 "), "foreign origin: %q", head)
+	draft, _, draft_answered := wse_raw_upgrade(site.port, "8", "", "Sec-WebSocket-Origin: http://evil.example\r\n\r\n")
+	testing.expect(t, draft_answered, "the draft's foreign origin was answered")
+	testing.expectf(t, strings.has_prefix(draft, "HTTP/1.1 403 "), "draft foreign origin: %q", draft)
 	wse_site_stop(t, site)
-	testing.expect_value(t, site.accepted, len(bodies) + 1)
+	testing.expect_value(t, site.accepted, len(bodies) + 2)
 	for i in 0 ..< min(site.accepted, len(bodies)) {
 		testing.expect_value(t, site.conns[i].refusal.status, 400)
 		testing.expect_value(t, site.conns[i].refusal.upgrade, websocket.Upgrade_Error.Unexpected_Field)
 	}
-	if site.accepted == len(bodies) + 1 {
+	if site.accepted == len(bodies) + 2 {
 		testing.expect_value(t, site.conns[len(bodies)].refusal.upgrade, websocket.Upgrade_Error.Invalid_Origin)
+		testing.expect_value(t, site.conns[len(bodies) + 1].refusal.upgrade, websocket.Upgrade_Error.Invalid_Origin)
 	}
 	wse_site_free(site)
 	wse_end_runtime(t, r)
@@ -802,7 +859,10 @@ wse_peer_program :: proc(port: int) -> (stdout, stderr: string, ran: bool) {
 }
 
 // curl's ws:// client (a second independent HTTP/1.1 client) reads the
-// greeting the facade server sends, and the server's Close ends it.
+// greeting the facade server sends, and the server's Close ends it. curl
+// answers no Close of its own: it either leaves (the server's input ends,
+// reason .Local_Close) or lingers until the close timeout (.Timeout); the
+// server sent 1000 either way.
 @(test)
 ws_h1_curl_reads_a_greeting :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -839,7 +899,7 @@ ws_h1_curl_reads_a_greeting :: proc(t: ^testing.T) {
 	if site.accepted == 1 {
 		seen := &site.conns[0].seen
 		testing.expect(t, seen.closed, "the session ended")
-		testing.expectf(t, seen.close.reason == .Local_Close, "the server closed: %v", seen.close)
+		testing.expectf(t, seen.close.reason == .Local_Close || seen.close.reason == .Timeout, "the server closed: %v", seen.close)
 		testing.expectf(t, seen.close.code == 1000, "with 1000: %v", seen.close)
 	}
 	wse_site_free(site)
@@ -1059,7 +1119,7 @@ wse_h2_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H2_Server, cli
 	}
 	assert(async.spawn(r, &client.task) == nil)
 
-	socket, _, accept_error := net.accept_tcp(listener)
+	socket, _, accept_error := e2e_accept_tcp(listener)
 	assert(accept_error == nil)
 	server.task = {
 		data      = server,
@@ -1217,7 +1277,7 @@ ws_h2_server_reports_a_clean_close_a_reset_follows :: proc(t: ^testing.T) {
 	listener, port := loopback_listener()
 	cl: H2E_Client
 	h2e_client_init(&cl, port)
-	socket, _, accept_error := net.accept_tcp(listener)
+	socket, _, accept_error := e2e_accept_tcp(listener)
 	net.close(listener)
 	assert(accept_error == nil)
 	server.task = {
@@ -1334,7 +1394,7 @@ ws_h2_server_idle_timeout_fires_without_traffic :: proc(t: ^testing.T) {
 WSE_H3_Server :: struct {
 	r:           ^async.Runtime,
 	task:        async.Task,
-	listener:    async.H3_Listener,
+	listener:    async.H3_Server,
 	store:       ^async.Certificate,
 	config:      async.WS_Session_Config,
 	port:        int,
@@ -1359,15 +1419,15 @@ wse_h3_server_resume :: proc(data: rawptr) -> async.Resume_Result {
 	s := cast(^WSE_H3_Server)data
 	if !s.begun {
 		s.begun = true
-		config := async.H3_Listener_Config {
+		config := async.H3_Server_Config {
 			endpoint                = {net.IP4_Loopback, 0},
 			get_certificate         = e2e_certificate,
 			get_certificate_user    = s.store,
 			enable_connect_protocol = true,
 		}
-		s.begin_error = async.h3_listener_begin(&s.listener, &s.task, config, wse_h3_handler, s)
+		s.begin_error = async.h3_server_begin(&s.listener, &s.task, config, wse_h3_handler, s)
 		if s.begin_error == nil {
-			s.port = async.h3_listener_port(&s.listener)
+			s.port = async.h3_server_port(&s.listener)
 		}
 		sync.post(&s.ready)
 		if s.begin_error != nil {
@@ -1375,14 +1435,14 @@ wse_h3_server_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 	}
 	if sync.atomic_load(&s.stop) {
-		async.h3_listener_destroy(&s.listener)
+		async.h3_server_destroy(&s.listener)
 		return .Done
 	}
 
-	return async.h3_listener_resume(&s.listener)
+	return async.h3_server_resume(&s.listener)
 }
 
-wse_h3_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: rawptr) -> async.Resume_Result {
+wse_h3_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawptr) -> async.Resume_Result {
 	s := cast(^WSE_H3_Server)user
 	q := cast(^WSE_H3_Request)request.user
 	if q == nil {
@@ -1508,7 +1568,7 @@ wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, cli
 		async.cert_pool_destroy(&roots)
 	}
 	sync.atomic_store(&server.stop, true)
-	async.h3_listener_wake(&server.listener)
+	async.h3_server_wake(&server.listener)
 	testing.expect(t, sync.sema_wait_with_timeout(&server.done, 10 * time.Second), "the listener retired")
 	end_runtime(t, r)
 	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")

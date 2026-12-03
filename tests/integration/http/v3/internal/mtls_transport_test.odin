@@ -55,7 +55,6 @@ h3_mutual_digest :: proc(s: ^tls.Certificate) -> [32]u8 {
 }
 @(test)
 h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 45 * time.Second)
 	server := h3_mutual_store(#load("../../../tests/testdata/mtls/server.pem"), #load("../../../tests/testdata/mtls/server-key.pem"))
 	defer tls.certificate_destroy(server)
 	roots: tls.Cert_Pool
@@ -159,7 +158,7 @@ h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
 				qpack = qpack,
 			},
 			roots.roots[:roots.count],
-			time.time_add(time.now(), 3 * time.Second),
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		)
 
 		if result.error != .None {
@@ -204,7 +203,6 @@ h3_mutual_tls_full_auth_flight_identity_and_rejections :: proc(t: ^testing.T) {
 }
 @(test)
 h3_mutual_tls_pool_does_not_reuse_authenticated_identity_for_anonymous_request :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 15 * time.Second)
 	server := h3_mutual_store(#load("../../../tests/testdata/mtls/server.pem"), #load("../../../tests/testdata/mtls/server-key.pem"))
 	defer tls.certificate_destroy(server)
 	client := h3_mutual_store(#load("../../../tests/testdata/mtls/client.pem"), #load("../../../tests/testdata/mtls/client-key.pem"))
@@ -256,7 +254,7 @@ h3_mutual_tls_pool_does_not_reuse_authenticated_identity_for_anonymous_request :
 				certificates = []^tls.Certificate{identity} if identity != nil else nil,
 			},
 			roots.roots[:roots.count],
-			time.time_add(time.now(), 3 * time.Second),
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		)
 		testing.expect_value(t, result.error, .None)
 		testing.expect_value(
@@ -330,7 +328,8 @@ mutual_auth_relay_run :: proc(r: ^Mutual_Auth_Relay) {
 
 @(test)
 h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 25 * time.Second)
+	// curl's --max-time is 90 s for each of its runs, a hang guard.
+	testing.set_fail_timeout(t, 300 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return
@@ -372,7 +371,10 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 			state,
 			proc(s: ^Application_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener)}},
 		)
-		path := temp_path(fmt.tprintf("webtools-mtls-h3-curl-%v.txt", present))
+		// The listener's port names the file: another run of this suite on the
+		// host shares the temporary directory, and its O_TRUNC must not empty
+		// this one.
+		path := temp_path(fmt.tprintf("webtools-mtls-h3-curl-%v-%d.txt", present, port))
 		file, oe := os.open(path, {.Read, .Write, .Create, .Trunc})
 		assert(oe == nil)
 		command := []string {
@@ -382,7 +384,9 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 			"*",
 			"--fail",
 			"--max-time",
-			"5",
+			"90",
+			"--connect-timeout",
+			"60",
 			"--cacert",
 			#directory + "/../../../tests/testdata/mtls/root.pem",
 			"--resolve",
@@ -397,7 +401,9 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 			"*",
 			"--fail",
 			"--max-time",
-			"5",
+			"90",
+			"--connect-timeout",
+			"60",
 			"--cacert",
 			#directory + "/../../../tests/testdata/mtls/root.pem",
 			"--cert",
@@ -425,6 +431,7 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 		output: [4096]u8
 		n, _ := os.read(file, output[:])
 		os.close(file)
+		os.remove(path)
 
 		if present {
 			testing.expect(t, we == nil && result.exit_code == 0, string(output[:n]))
@@ -442,7 +449,6 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 // long before its deadline, instead of waiting out its handshake timeout.
 @(test)
 h3_mutual_tls_missing_identity_is_closed_with_certificate_required :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 	server := h3_mutual_store(#load("../../../tests/testdata/mtls/server.pem"), #load("../../../tests/testdata/mtls/server-key.pem"))
 	defer tls.certificate_destroy(server)
 	roots: tls.Cert_Pool
@@ -479,7 +485,7 @@ h3_mutual_tls_missing_identity_is_closed_with_certificate_required :: proc(t: ^t
 		"localhost",
 		{method = "GET", target = "/private", authority = "localhost"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	elapsed := time.tick_since(start)
 	pool_close(&pool)
@@ -489,6 +495,6 @@ h3_mutual_tls_missing_identity_is_closed_with_certificate_required :: proc(t: ^t
 	listener_close(&state.listener)
 	testing.expect_value(t, result.error, Client_Error.Protocol)
 	testing.expect_value(t, string(result.reason[:result.reason_len]), "peer close 372")
-	testing.expectf(t, elapsed < 3 * time.Second, "the client waited %v", elapsed)
+	testing.expectf(t, elapsed < E2E_PROMPT, "the client waited %v", elapsed)
 	testing.expect_value(t, probe.calls, 0)
 }

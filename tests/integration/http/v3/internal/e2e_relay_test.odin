@@ -160,7 +160,7 @@ E2E_Tally :: struct {
 // any wrong octet, is a defect.
 e2e_tally :: proc(t: ^testing.T, tally: ^E2E_Tally, what: string, error: Client_Error, reason: string, took, budget: time.Duration) -> bool {
 	tally.slowest = max(tally.slowest, took)
-	testing.expectf(t, took < budget + 500 * time.Millisecond, "%s: returned after %v with a budget of %v", what, took, budget)
+	testing.expectf(t, took < budget + E2E_PROMPT, "%s: returned after %v with a budget of %v", what, took, budget)
 
 	#partial switch error {
 	case .None:
@@ -335,33 +335,27 @@ e2e_relay_case :: proc(t: ^testing.T, seed: u64, drop, duplicate, delay: int) {
 
 @(test)
 e2e_relay_duplicates_only :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 280 * time.Second)
 	e2e_relay_case(t, 1, 0, 100, 0)
 }
 @(test)
 e2e_relay_reordering_only :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 280 * time.Second)
 	e2e_relay_case(t, 2, 0, 0, 100)
 }
 @(test)
 e2e_relay_loss_only :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 280 * time.Second)
 	e2e_relay_case(t, 3, 30, 0, 0)
 }
 @(test)
 e2e_relay_loss_duplication_and_reordering :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 280 * time.Second)
 	e2e_relay_case(t, 4, 30, 30, 50)
 }
 @(test)
 e2e_relay_clean :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 280 * time.Second)
 	e2e_relay_case(t, 5, 0, 0, 0)
 }
 
 @(test)
 e2e_relay_seeds_a :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 290 * time.Second)
 
 	for seed in 10 ..< 13 {
 		e2e_relay_case(t, u64(seed), 30, 30, 50)
@@ -369,7 +363,6 @@ e2e_relay_seeds_a :: proc(t: ^testing.T) {
 }
 @(test)
 e2e_relay_seeds_b :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 290 * time.Second)
 
 	for seed in 13 ..< 16 {
 		e2e_relay_case(t, u64(seed), 30, 30, 50)
@@ -377,6 +370,5 @@ e2e_relay_seeds_b :: proc(t: ^testing.T) {
 }
 @(test)
 e2e_relay_heavy :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 290 * time.Second)
 	e2e_relay_case(t, 20, 100, 50, 100)
 }

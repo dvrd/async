@@ -10,7 +10,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-1 A request watchdog beyond the HTTP/1.1 bound
 
-**Today:** this is split. The bound is built (see [migration.md](migration.md)): an HTTP/1.1 connection whose handler holds a request is watched for EOF and RST, and `response_deadline` (`src/server.odin`) is honoured on HTTP/1.1 as on HTTP/2 and HTTP/3 (503 before the head, abort after). Any further watchdog API is not built.
+**Today:** this is split. The bound is built (see [migration.md](migration.md)): an HTTP/1.1 connection whose handler holds a request is watched for a reset (which ends the request) and for the end of the client's side (the response is still written, then the connection closes), and `response_deadline` (`src/server.odin`) is honoured on HTTP/1.1 and HTTP/2 (503 before the head, abort after). On HTTP/3 the call returns nil and changes nothing. The wait for the head is `H3_Server_Config.request_timeout`, and nothing bounds the response after the head. Any further watchdog API is not built.
 
 **Decision (2026-12):** "watch for disconnect while a handler holds a fully read H1 request; response_deadline on HTTP/1.1". Nothing past that bound is planned.
 
@@ -50,7 +50,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-28 HTTP/1.1 trailers
 
-**Today:** HTTP/1.1 request trailers are parsed, validated and dropped (`request_trailers` returns nil, `src/server.odin`); `response_trailers` works on HTTP/2 and HTTP/3 only; the client does not expose response trailers.
+**Today:** HTTP/1.1 request trailers are parsed, validated and dropped (`request_trailers` returns nil, `src/server.odin`); `response_trailers` works on HTTP/2 only and returns `.Unsupported_Operation` on HTTP/1.1 and HTTP/3 (`src/server.odin`). The HTTP/3 capsule can encode a trailer section; the server facade does not send one. The client does not expose response trailers.
 
 **Decision (2026-12):** "h1 trailers: expose request trailers (server) and response trailers (client); server sends response trailers on chunked responses when request had TE: trailers (dropped for HEAD/length-framed)".
 
@@ -173,6 +173,19 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ## QUIC
 
+### D2-96 An application close before the handshake is confirmed, in Handshake packets too
+
+**Today:** `send_close_with` (`src/quic/connection.odin`) seals an application CONNECTION_CLOSE (type 0x1d) in the 1-RTT space whenever the application asks for it, before the handshake is confirmed included; a transport close before confirmation goes out in the Initial or Handshake space (fixed in the adversarial review: "send a CONNECTION_CLOSE for a failure before Handshake keys", [migration.md](migration.md)). A peer that cannot yet open 1-RTT packets (it has not received the server's Finished) learns of an application close only from its idle timeout.
+
+**Decision (2026-12):** not implemented. RFC 9000 section 10.2.3 says an endpoint SHOULD send the close in both Handshake and 1-RTT packets before the handshake is confirmed, and MUST then replace a 0x1d frame by a 0x1c frame with APPLICATION_ERROR and no reason phrase in Initial and Handshake packets. The closes an application sends during the handshake here are the HTTP/3 layer's (a refused ALPN or SETTINGS), which reach a client that has the server's Finished in the same flight; the gap is the client that lost that flight.
+
+**Elsewhere:**
+- quic-go: before confirmation, packs the close for every encryption level it holds keys for, converting an application close to 0x1c with APPLICATION_ERROR and an empty reason in Initial and Handshake.
+- Go: x/net/quic sends the close in every space with keys, converting the same way.
+- Envoy/quiche: the same, per the RFC.
+
+**Size:** S. **Build when:** an interop run or a host shows a client timing out instead of reading an application close that the server sent during the handshake, or when 0.5-RTT data (D2-95) makes application closes before confirmation common.
+
 ### D2-45 Delayed ACKs
 
 **Today:** this is split. Every ACK range the receive bitmap holds is emitted; ACKs still go out immediately (`src/quic/recovery_wire.odin`), which the RFC allows.
@@ -214,7 +227,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-50 Keep the previous read keys after a key update
 
-**Today:** old read keys are dropped at a peer key update (`src/quic/packet.odin`); packets reordered across it are retransmitted.
+**Today:** previous read keys are kept for three PTOs after a peer key update (`previous_keys_until` in `src/quic/connection.odin`); packets reordered across it open with those keys. A KEY_UPDATE_ERROR close is not sent.
 
 **Decision (2026-12):** "keep previous read keys 3 PTO; MAY-level KEY_UPDATE_ERROR closes stay off".
 
@@ -265,7 +278,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-54 Receive-window auto-tuning
 
-**Today:** fixed windows, 256 KiB per stream and 4 MiB per connection (`src/quic/connection.odin`), about 20 Mbit/s per stream at 100 ms RTT.
+**Today:** fixed windows. QUIC's default per-stream window is 256 bytes (`CONNECTION_STREAM_BYTES` in `src/quic/connection.odin`). HTTP/3 advertises 256 KiB per stream and 4 MiB per connection (`RECEIVE_STREAM_WINDOW` and `RECEIVE_CONNECTION_WINDOW` in `src/http/v3/server.odin`).
 
 **Decision (2026-12):** "receive-window auto-tuning up to a configurable maximum (quic-go rule)".
 
@@ -665,7 +678,8 @@ These decisions keep or settle current behaviour; nothing is planned for them.
 
 Audit observations, not decisions, that stay open:
 
+- **Late AAAA answers:** the DNS dial does not add an AAAA answer that arrives after it settled on A (RFC 8305 section 3 suggests adding it).
 - **Wake latency:** one e2e run under load showed 412 ms between a connection's readiness and its task's resume. Not reproduced; the reactor's readiness path is the place to look.
-- **HTTP/1 encoder refusal:** when the HTTP/1 encoder refuses a request, `client_exchange_failure` reports `.Invalid_Config` rather than `.Reserved_Header`, and records no detail.
-- **HTTP/3 `MAX_INFORMATIONAL` (16):** it counts every head, the final one included, so 15 interim heads and a final pass and 16 fail. Whether the name means 16 interim heads is open.
+- **HTTP/1 encoder refusal:** when the HTTP/1 encoder refuses a request for a reason other than a connection-specific field (those are refused at `client_exchange_begin` with `.Reserved_Header` on every protocol since the consistency review), `client_exchange_failure` reports `.Invalid_Config` and records no detail.
+- **One request-head ceiling:** `Server_Config{}` serves a request head under three 16 KiB defaults in three units (docs/configs.md, "Request-head ceilings per protocol": raw head on HTTP/1.1, decoded list with 32 octets per field on HTTP/2, names and values on HTTP/3). Whether `Server_Config` should derive the three from one value is open; no RFC fixes one.
 - **Fork notes for `core:crypto` (TLS F5, F6):** an RSA modulus over 8192 bits must fail to parse rather than truncate, and a dNSName SAN with an embedded NUL must not match the name before the NUL. Both belong to the Odin fork's owner.

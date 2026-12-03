@@ -11,7 +11,7 @@ import "core:thread"
 import "core:time"
 
 Reset_Server :: struct {
-	listener:                          Listener,
+	listener:                          Server,
 	stop, forget, forgotten, captured: bool,
 	// The worker moves the adopted connection onto a fresh client-issued ID,
 	// then records the token of that ID (in use) and of one still unused.
@@ -33,11 +33,13 @@ reset_test_release :: proc(user: rawptr, r: ^Server_Request) {
 reset_test_worker :: proc(s: ^Reset_Server) {
 	for !sync.atomic_load(&s.stop) {
 		if sync.atomic_load(&s.forget) && !sync.atomic_load(&s.forgotten) {
-			for &p in s.listener.peers {
+			for &c in s.listener.peers {
+				p := live_of(c)
+
 				if p != nil {
 					live_close(p)
 					free(p, s.listener.allocator)
-					p = nil
+					c = nil
 				}
 			}
 
@@ -114,7 +116,6 @@ reset_test_init :: proc(s: ^Reset_Server, secrets: ^quic.Reset_Secrets, store: ^
 }
 @(test)
 h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 15 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	secrets: quic.Reset_Secrets
@@ -157,15 +158,28 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 		"synthetic.invalid",
 		request,
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 
 	if !testing.expect_value(t, first.error, .None) {
 		return
 	}
 
+	// The lane sends what it still owes (the acknowledgement of the first
+	// response, due within max_ack_delay) while the server still knows the
+	// connection. The POST below is then the only datagram the forgotten
+	// server answers with a stateless reset, and it is on the wire when the
+	// reset arrives: a lane takes in what its socket holds before it sends
+	// (client_take_queued), so a reset that answered an earlier datagram would
+	// end the lane before the POST left, and the pool would rightly send the
+	// POST once on a new lane.
+	lane := pool.slots[0].client
+	for flushed := time.tick_now(); time.tick_since(flushed) < 200 * time.Millisecond; {
+		_ = client_pump(lane)
+		thread.yield()
+	}
 	sync.atomic_store(&server.forget, true)
-	deadline := time.time_add(time.now(), time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	for !sync.atomic_load(&server.forgotten) && time.diff(time.now(), deadline) > 0 {thread.yield()}
 	assert(sync.atomic_load(&server.forgotten))
 	// A lane pins no generation of its client certificate: the handshake
@@ -173,14 +187,20 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	pins, pe := tls.certificate_stats(store)
 	testing.expect_value(t, pe, nil)
 	testing.expect_value(t, pins.active_leases, 0)
+	// A POST: the pool sends an idempotent request on a lost lane again on a
+	// new one (pool_exchange_retry_allowed), and this test is about the lane
+	// the reset ends.
+	posted := request
+	posted.method = "POST"
 	second := pool_exchange_request(
 		&pool,
 		endpoint,
 		"synthetic.invalid",
-		request,
+		posted,
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 4 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
+	testing.expect(t, !second.retried, "a POST that reached the wire was sent again")
 	testing.expect_value(t, second.error, .Network)
 	testing.expect_value(t, string(second.reason[:second.reason_len]), "stateless reset")
 	c := pool.slots[0].client
@@ -195,7 +215,7 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 		"synthetic.invalid",
 		request,
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 4 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	testing.expect_value(t, third.error, .None)
 	sync.atomic_store(&server.stop, true)
@@ -205,8 +225,7 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	testing.expect_value(t, server.releases, 2)
 }
 @(test)
-h3_listener_detects_unknown_prefix_reset_of_id_in_use_and_releases_request_once :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 12 * time.Second)
+h3_server_detects_unknown_prefix_reset_of_id_in_use_and_releases_request_once :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	secrets: quic.Reset_Secrets
@@ -240,14 +259,14 @@ h3_listener_detects_unknown_prefix_reset_of_id_in_use_and_releases_request_once 
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 
 	if !testing.expect_value(t, first.error, .None) {
 		return
 	}
 
-	deadline := time.time_add(time.now(), time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 
 	for !sync.atomic_load(&server.captured) && time.diff(time.now(), deadline) > 0 {
 		thread.yield()
@@ -270,7 +289,13 @@ h3_listener_detects_unknown_prefix_reset_of_id_in_use_and_releases_request_once 
 	copy(packet[5:], server.peer_token[:])
 	n, se = net.send_udp(socket, packet[:], {net.IP4_Loopback, port})
 	assert(se == nil && n == 21)
-	time.sleep(40 * time.Millisecond)
+
+	// The listener ends the connection when its thread next reads, which a
+	// loaded host delays past any fixed wait (40 ms was not always enough).
+	for until := time.tick_now(); sync.atomic_load(&server.live) > 0 && time.tick_since(until) < E2E_EXCHANGE_WAIT; {
+		time.sleep(time.Millisecond)
+	}
+
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	joined = true
@@ -288,8 +313,10 @@ h3_listener_detects_unknown_prefix_reset_of_id_in_use_and_releases_request_once 
 }
 
 @(test)
+// No per-test time limit: most of this test is compiling the peer, which
+// took 24 s of wall clock for 1.4 s of CPU at load 157 and more than the
+// former 30 s limit at load 350. The suite deadline guards against a hang.
 h3_independent_odin_peer_validates_reset_token_and_loop_guards :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	secrets: quic.Reset_Secrets
@@ -366,7 +393,9 @@ h3_independent_odin_peer_validates_reset_token_and_loop_guards :: proc(t: ^testi
 	testing.expectf(t, be == nil && built.exit_code == 0, "building the reset peer: %s", string(build_output))
 	process, pe := os.process_start({command = []string{peer, port_text, string(hex[:])}})
 	assert(pe == nil)
-	status, we := os.process_wait(process, 30 * time.Second)
+	// A hang guard: the peer waits at most 20 s (RESET_PEER_ANSWER_WAIT) for the
+	// reset, then a fraction of a second for the silences it checks.
+	status, we := os.process_wait(process, 60 * time.Second)
 
 	if we != nil || !status.exited {
 		_ = os.process_kill(process)
@@ -388,7 +417,8 @@ h3_independent_odin_peer_validates_reset_token_and_loop_guards :: proc(t: ^testi
 
 @(test)
 h3_independent_curl_accepts_reset_transport_parameter_and_keyed_cid :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
+	// curl's --max-time is 90 s for each of its runs, a hang guard.
+	testing.set_fail_timeout(t, 240 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return
@@ -428,7 +458,9 @@ h3_independent_curl_accepts_reset_transport_parameter_and_keyed_cid :: proc(t: ^
 				"--noproxy",
 				"*",
 				"--max-time",
-				"6",
+				"90",
+				"--connect-timeout",
+				"60",
 				"-sS",
 				url,
 			},

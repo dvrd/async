@@ -86,6 +86,9 @@ trailer_field_forbidden_lists_framing_routing_auth_and_cookies :: proc(t: ^testi
 			"content-length", "Transfer-Encoding", "trailer", "TE", "connection", "content-encoding", "content-type",
 			"content-range", "Host", "location", "max-forwards", "cache-control", "Authorization",
 			"proxy-authorization", "www-authenticate", "proxy-authenticate", "cookie", "SET-COOKIE",
+			// Request modifiers and connection fields (RFC 9110 section 6.5.1).
+			"Expect", "range", "If-Match", "if-none-match", "if-modified-since", "If-Unmodified-Since", "if-range",
+			"keep-alive", "Proxy-Connection", "upgrade", "pragma",
 		}) {
 		testing.expectf(t, trailer_field_forbidden(name), "%q may not be a trailer", name)
 	}

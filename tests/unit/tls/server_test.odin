@@ -2133,7 +2133,9 @@ flight_test_store :: proc(t: ^testing.T, large := false, repeat := 1) -> ^Certif
 	return store
 }
 
-flight_test_hello :: proc(dst: []u8, session: []u8 = nil, certificate_offer := true) -> ([]u8, [32]u8) {
+// psk_modes adds psk_key_exchange_modes with psk_dhe_ke, as a client that
+// wants a ticket sends it.
+flight_test_hello :: proc(dst: []u8, session: []u8 = nil, certificate_offer := true, psk_modes := false) -> ([]u8, [32]u8) {
 	private: [32]u8
 	for &b, i in private[:] {b = u8(i + 1)}
 	public: [32]u8
@@ -2142,10 +2144,19 @@ flight_test_hello :: proc(dst: []u8, session: []u8 = nil, certificate_offer := t
 	copy(share[6:], public[:])
 	base := hello_test_extensions(share[:])
 	signatures := [4]u8{0, 2, 4, 1}
-	extensions: [6]Hello_Test_Extension
+	modes := [2]u8{1, PSK_DHE_KE}
+	extensions: [7]Hello_Test_Extension
 	copy(extensions[:], base[:])
-	extensions[5] = {50, signatures[:]}
-	return hello_test_wire(dst, extensions[:6 if certificate_offer else 5], session), private
+	count := 5
+	if certificate_offer {
+		extensions[count] = {50, signatures[:]}
+		count += 1
+	}
+	if psk_modes {
+		extensions[count] = {45, modes[:]}
+		count += 1
+	}
+	return hello_test_wire(dst, extensions[:count], session), private
 }
 
 flight_test_start :: proc(
@@ -2867,7 +2878,7 @@ ticket_test_issue :: proc(t: ^testing.T, identity: ^Certificate, config: Server_
 	assert(engine_server_handshake_init(&owner, config, context.allocator) == nil)
 	defer engine_server_handshake_destroy(&owner)
 	wire: [1024]u8
-	hello, _ := flight_test_hello(wire[:])
+	hello, _ := flight_test_hello(wire[:], psk_modes = true)
 	_, _, e := engine_server_handshake_feed(&owner, .Initial, hello)
 	assert(e == nil)
 	event, _ := engine_server_handshake_peek(&owner)
@@ -3772,7 +3783,116 @@ psk_test_admit :: proc(
 	defer engine_server_handshake_destroy(&owner)
 	defer engine_server_handshake_abort(&owner)
 	testing.expect_value(t, early_test_admit(&owner, s.config, identity, hello, now), nil)
-	return owner._resumed, server_handshake_early_accepted(&owner), owner._resumption.selected_index
+	if owner._resumption != nil {
+		index = owner._resumption.selected_index
+	}
+	return owner._resumed, server_handshake_early_accepted(&owner), index
+}
+
+// RFC 8446 section 4.2.9: the server's tickets resume with psk_dhe_ke, so a
+// client that advertised no psk_key_exchange_modes, or psk_ke alone, is sent
+// no NewSessionTicket (the section's SHOULD NOT, as Go's server does): the
+// handshake completes with no resumption state at all. One that lists
+// psk_dhe_ke gets the ticket.
+@(test)
+server_issues_no_ticket_without_psk_dhe_ke :: proc(t: ^testing.T) {
+	identity := mtls_store(t, #load("../../tests/testdata/mtls/server.pem"), #load("../../tests/testdata/mtls/server-key.pem"))
+	defer certificate_destroy(identity)
+	keys: Server_Ticket_Keys
+	assert(engine_server_ticket_keys_init(&keys, time.Hour) == .None)
+	defer server_ticket_keys_close(&keys)
+	ticket := Server_Ticket_Config {
+		keys         = &keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+	}
+	config := SERVER_HANDSHAKE_DEFAULT_CONFIG
+	config.tickets = &ticket
+	for mode in 0 ..< 3 {
+		owner: Server_Handshake
+		assert(engine_server_handshake_init(&owner, config, context.allocator) == nil)
+		defer engine_server_handshake_destroy(&owner)
+		wire: [1024]u8
+		hello, _ := flight_test_hello(wire[:], psk_modes = mode > 0)
+		if mode == 1 {
+			// psk_ke alone: the extension is the last one, its mode its last byte.
+			at := resumption_extension_offset(hello, EXTENSION_PSK_MODES)
+			assert(at >= 0 && hello[at + 5] == PSK_DHE_KE)
+			hello[at + 5] = 0
+		}
+		_, _, e := engine_server_handshake_feed(&owner, .Initial, hello)
+		testing.expect_value(t, e, nil)
+		event, _ := engine_server_handshake_peek(&owner)
+		assert(engine_server_handshake_accept(&owner, event.id) == nil)
+		testing.expect_value(t, engine_server_handshake_start_flight(&owner, identity, time.now()), nil)
+		for _ in 0 ..< 100 {
+			event, _ = engine_server_handshake_peek(&owner)
+			if event.kind == .None {
+				break
+			}
+			assert(event.kind != .Fatal)
+			assert(engine_server_handshake_accept(&owner, event.id) == nil)
+		}
+		testing.expectf(t, (owner._resumption != nil) == (mode == 2), "mode %d: resumption state %v", mode, owner._resumption != nil)
+		finished: [36]u8
+		_, fe := finished_encode(finished[:], server_test_client_secret(&owner), transcript_snapshot(&owner._transcript))
+		assert(fe == nil)
+		_, _, e = engine_server_handshake_feed(&owner, .Handshake, finished[:])
+		testing.expect_value(t, e, nil)
+		event, _ = engine_server_handshake_peek(&owner)
+		if mode == 2 {
+			testing.expectf(t, event.kind == .Handshake_Bytes && event.level == .Application, "mode %d: %v", mode, event.kind)
+			assert(engine_server_handshake_accept(&owner, event.id) == nil)
+			event, _ = engine_server_handshake_peek(&owner)
+		}
+		testing.expectf(t, event.kind == .Complete, "mode %d: %v", mode, event.kind)
+		assert(engine_server_handshake_accept(&owner, event.id) == nil)
+		testing.expect_value(t, owner._stats.live_bytes, 0)
+	}
+}
+
+// RFC 8446 section 6.2: a Certificate or CertificateVerify whose body is
+// shorter than its smallest well-formed value is the client's decode_error,
+// not a limit of the server's; one past the server's cap is Limit_Exceeded.
+@(test)
+server_short_client_authentication_message_is_malformed :: proc(t: ^testing.T) {
+	roots: Cert_Pool
+	defer cert_pool_destroy(&roots)
+	if added, roots_error := engine_cert_pool_parse(&roots, #load("../../tests/testdata/mtls/root.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	policy := Client_Auth_Config {
+		client_auth = .Require_And_Verify_Client_Cert,
+		client_cas  = roots.roots[:roots.count],
+	}
+	config := SERVER_HANDSHAKE_DEFAULT_CONFIG
+	config.client_auth = &policy
+	Row :: struct {
+		header: [4]u8,
+		error:  Error,
+	}
+	rows := [?]Row {
+		{{11, 0, 0, 2}, .Malformed_Message},
+		{{11, 0, 0, 0}, .Malformed_Message},
+		{{11, 0x7f, 0xff, 0xff}, .Limit_Exceeded},
+		{{11, 0, 0, 4}, nil},
+	}
+	for row in rows {
+		owner: Server_Handshake
+		assert(engine_server_handshake_init(&owner, config, context.allocator) == nil)
+		defer engine_server_handshake_destroy(&owner)
+		owner._phase = .Await_Client_Finished
+		header := row.header
+		n, status, e := engine_server_handshake_feed(&owner, .Handshake, header[:])
+		testing.expectf(t, e == row.error, "% x: %v", header[:], e)
+		if row.error != nil {
+			testing.expectf(t, status == .Terminal && n == 4, "% x: %v after %d", header[:], status, n)
+			testing.expect_value(t, owner._phase, .Failed)
+		} else {
+			testing.expectf(t, status == .Need_Input, "% x: %v", header[:], status)
+		}
+		engine_server_handshake_abort(&owner)
+	}
 }
 
 // RFC 8446 §4.2.9: a PSK is usable only in a mode the client offers, and the

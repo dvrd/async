@@ -73,6 +73,7 @@ deflate_encoder_init :: proc(e: ^Deflate_Encoder, format: deflate.Format, level 
 	if format == .Raw64 {
 		return deflate.General_Error.Incompatible_Options
 	}
+
 	block := deflate.compress_gzip_bound(deflate.DEFLATE_BLOCK_MAX)
 	// The writer's state and its one-block output buffer, with room for alignment.
 	state := size_of(deflate.Deflate) + block + 256
@@ -100,10 +101,11 @@ deflate_encoder_reset :: proc(e: ^Deflate_Encoder, format: deflate.Format, level
 		e.err = deflate.General_Error.Incompatible_Options
 		return e.err
 	}
+
 	// The writer allocates its state from this arena, so a reset allocates nothing.
 	mem.arena_init(&e.arena, e.state)
-	sink := io.Stream{procedure = deflate_encoder_sink, data = e}
-	e.err = deflate.writer_init(&e.writer, sink, format, level, {buffer = e.window}, mem.arena_allocator(&e.arena))
+	sink := io.Stream{ procedure = deflate_encoder_sink, data = e }
+	e.err = deflate.writer_init(&e.writer, sink, format, level, { buffer = e.window }, mem.arena_allocator(&e.arena))
 	return e.err
 }
 
@@ -118,6 +120,7 @@ deflate_encoder_write :: proc(e: ^Deflate_Encoder, input: []u8) -> (consumed: in
 	if !deflate_encoder_accepts_input(e) {
 		return 0
 	}
+
 	consumed, e.err = deflate.writer_write(&e.writer, input[:min(len(input), DEFLATE_ENCODER_WRITE_MAX)])
 	return
 }
@@ -129,6 +132,7 @@ deflate_encoder_flush :: proc(e: ^Deflate_Encoder) -> (flushed: bool) {
 	if !deflate_encoder_accepts_input(e) {
 		return false
 	}
+
 	e.err = deflate.writer_flush(&e.writer)
 	return e.err == nil
 }
@@ -141,9 +145,11 @@ deflate_encoder_finish :: proc(e: ^Deflate_Encoder) -> (finished: bool) {
 	if e.finished {
 		return true
 	}
+
 	if e.err != nil || e.head != e.tail {
 		return false
 	}
+
 	e.err = deflate.writer_finish(&e.writer)
 	e.finished = e.err == nil
 	return e.finished
@@ -155,6 +161,7 @@ deflate_encoder_pull :: proc(e: ^Deflate_Encoder, output: []u8) -> (count: int) 
 	if e.head == e.tail {
 		e.head, e.tail = 0, 0
 	}
+
 	return
 }
 
@@ -181,7 +188,6 @@ deflate_encoder_overflow :: proc(e: ^Deflate_Encoder) -> bool {
 	return e.overflow
 }
 
-@(private)
 deflate_encoder_sink :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []byte, offset: i64, whence: io.Seek_From) -> (n: i64, err: io.Error) {
 	e := (^Deflate_Encoder)(stream_data)
 	#partial switch mode {
@@ -190,15 +196,18 @@ deflate_encoder_sink :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []byt
 			e.overflow = true
 			return 0, .Short_Write
 		}
+
 		if len(p) > len(e.sink) - e.tail {
 			return 0, .Short_Write
 		}
+
 		copy(e.sink[e.tail:], p)
 		e.tail += len(p)
 		e.produced += i64(len(p))
 		return i64(len(p)), nil
 	case .Query:
-		return io.query_utility({.Write, .Query})
+		return io.query_utility({ .Write, .Query })
 	}
+
 	return 0, .Empty
 }

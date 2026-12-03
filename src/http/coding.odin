@@ -18,6 +18,7 @@ content_coding_token :: proc(coding: Content_Coding) -> string {
 		return "br"
 	case .Identity:
 	}
+
 	return "identity"
 }
 
@@ -41,11 +42,13 @@ accept_encoding_from_value :: proc(value: string) -> Accept_Encoding {
 // to case, as one list. x-gzip counts as gzip.
 accept_encoding_from_headers :: proc(headers: []Header) -> Accept_Encoding {
 	choice := accept_encoding_empty()
+
 	for header in headers {
 		if !ascii_equal_fold(header.name, "Accept-Encoding") do continue
 		choice.present = true
 		if !accept_encoding_parse(&choice, header.value) do return accept_encoding_malformed()
 	}
+
 	return choice
 }
 
@@ -55,10 +58,11 @@ accept_encoding_from_headers :: proc(headers: []Header) -> Accept_Encoding {
 // below identity loses to it.
 accept_encoding_negotiate :: proc(
 	choice: Accept_Encoding,
-	offered := bit_set[Content_Coding]{.Gzip, .Brotli},
+	offered := bit_set[Content_Coding]{ .Gzip, .Brotli },
 ) -> Content_Coding {
 	if !choice.present || !choice.valid do return .Identity
 	brotli, gzip := 0, 0
+
 	if .Brotli in offered do brotli = accept_encoding_quality(choice, choice.brotli)
 	if .Gzip in offered do gzip = accept_encoding_quality(choice, choice.gzip)
 	if brotli > 0 && brotli >= gzip do return .Brotli
@@ -71,6 +75,7 @@ accept_encoding_negotiate :: proc(
 // for any other coding, an empty value or a list.
 content_encoding_parse :: proc(value: string) -> (coding: Content_Coding, ok: bool) {
 	name := strings.trim(value, " \t")
+
 	switch {
 	case ascii_equal_fold(name, "identity"):
 		return .Identity, true
@@ -79,6 +84,7 @@ content_encoding_parse :: proc(value: string) -> (coding: Content_Coding, ok: bo
 	case ascii_equal_fold(name, "br"):
 		return .Brotli, true
 	}
+
 	return .Identity, false
 }
 
@@ -97,87 +103,93 @@ request_coding_fields :: proc(headers: []Header) -> (caller_accept, ranged: bool
 			ranged = true
 		}
 	}
+
 	return
 }
 
-@(private)
 accept_encoding_empty :: proc() -> Accept_Encoding {
-	return {gzip = -1, brotli = -1, identity = -1, star = -1, valid = true}
+	return { gzip = -1, brotli = -1, identity = -1, star = -1, valid = true }
 }
 
-@(private)
 accept_encoding_malformed :: proc() -> Accept_Encoding {
-	return {gzip = -1, brotli = -1, identity = -1, star = -1, present = true}
+	return { gzip = -1, brotli = -1, identity = -1, star = -1, present = true }
 }
 
 // Effective q-value of one coding: explicit, else the wildcard, else refused.
 // An identity entry ranked above the coding makes identity the better answer.
-@(private)
 accept_encoding_quality :: proc(choice: Accept_Encoding, explicit: int) -> int {
 	quality := explicit
+
 	if quality < 0 do quality = max(choice.star, 0)
 	if quality <= 0 do return 0
 	if choice.identity > quality do return 0
 	return quality
 }
 
-@(private)
-accept_encoding_blank :: proc(c: u8) -> bool {
-	return c == ' ' || c == '\t'
-}
-
 // #( codings [ OWS ";" OWS "q=" qvalue ] ), with empty list elements allowed.
-@(private)
 accept_encoding_parse :: proc(choice: ^Accept_Encoding, value: string) -> bool {
 	index := 0
+
 	for index < len(value) {
-		for index < len(value) && (accept_encoding_blank(value[index]) || value[index] == ',') {
+		for index < len(value) && (is_blank(value[index]) || value[index] == ',') {
 			index += 1
 		}
+
 		if index >= len(value) do return true
 		start := index
+
 		if value[index] == '*' {
 			index += 1
 		} else {
 			for index < len(value) && is_token_char(rune(value[index])) {
 				index += 1
 			}
+
 			if index == start do return false
 		}
+
 		name := value[start:index]
 		quality := 1000
 		cursor := index
-		for cursor < len(value) && accept_encoding_blank(value[cursor]) {
+
+		for cursor < len(value) && is_blank(value[cursor]) {
 			cursor += 1
 		}
+
 		if cursor < len(value) && value[cursor] == ';' {
 			cursor += 1
-			for cursor < len(value) && accept_encoding_blank(value[cursor]) {
+			for cursor < len(value) && is_blank(value[cursor]) {
 				cursor += 1
 			}
+
 			if cursor + 1 >= len(value) || (value[cursor] != 'q' && value[cursor] != 'Q') || value[cursor + 1] != '=' {
 				return false
 			}
+
 			parsed, consumed, ok := accept_encoding_qvalue(value[cursor + 2:])
+
 			if !ok do return false
 			quality = parsed
 			cursor += 2 + consumed
 			index = cursor
 		}
+
 		// The element ends here: whitespace or a comma comes next.
-		if index < len(value) && !accept_encoding_blank(value[index]) && value[index] != ',' {
+		if index < len(value) && !is_blank(value[index]) && value[index] != ',' {
 			return false
 		}
+
 		accept_encoding_record(choice, name, quality)
 	}
+
 	return true
 }
 
 // qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] ), in thousandths.
-@(private)
 accept_encoding_qvalue :: proc(value: string) -> (q, consumed: int, ok: bool) {
 	if len(value) == 0 do return
 	index := 1
+
 	switch value[0] {
 	case '1':
 		q = 1000
@@ -192,6 +204,7 @@ accept_encoding_qvalue :: proc(value: string) -> (q, consumed: int, ok: bool) {
 		if index < len(value) && value[index] == '.' {
 			index += 1
 			weight := 100
+
 			for digits := 0; digits < 3 && index < len(value) && is_digit(value[index]); digits += 1 {
 				q += int(value[index] - '0') * weight
 				weight /= 10
@@ -201,11 +214,11 @@ accept_encoding_qvalue :: proc(value: string) -> (q, consumed: int, ok: bool) {
 	case:
 		return
 	}
+
 	if index < len(value) && is_digit(value[index]) do return 0, 0, false
 	return q, index, true
 }
 
-@(private)
 accept_encoding_record :: proc(choice: ^Accept_Encoding, name: string, q: int) {
 	slot: ^int
 	switch {
@@ -220,5 +233,6 @@ accept_encoding_record :: proc(choice: ^Accept_Encoding, name: string, q: int) {
 	case:
 		return
 	}
+
 	if slot^ < 0 do slot^ = q
 }

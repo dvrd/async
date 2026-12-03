@@ -63,7 +63,6 @@ ecn_relay_step :: proc(r: ^ECN_Relay) {
 }
 @(test)
 h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 
 	for mode in 0 ..< 4 {
 		store := retry_test_store(t)
@@ -116,7 +115,7 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 				"synthetic.invalid",
 				request,
 				roots.roots[:roots.count],
-				time.time_add(time.now(), 8 * time.Second),
+				time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 			)
 			testing.expect_value(t, result.error, .None)
 			testing.expect_value(t, string(result.body[:result.body_len]), "retry-validated")
@@ -171,7 +170,8 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 
 @(test)
 h3_independent_curl_ecn_marked_handshake_and_payload :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 15 * time.Second)
+	// curl's --max-time is 90 s for each of its runs, a hang guard.
+	testing.set_fail_timeout(t, 240 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return
@@ -222,7 +222,11 @@ h3_independent_curl_ecn_marked_handshake_and_payload :: proc(t: ^testing.T) {
 		thread.join(relay_worker)
 	}
 
-	output, oe := os.open(temp_path("webtools388-curl-ecn.txt"), {.Read, .Write, .Create, .Trunc})
+	// The relay's port names the file: another run of this suite on the host
+	// shares the temporary directory, and its O_TRUNC must not empty this one.
+	output_path := temp_path(fmt.tprintf("webtools388-curl-ecn-%d.txt", endpoint.port))
+	defer os.remove(output_path)
+	output, oe := os.open(output_path, {.Read, .Write, .Create, .Trunc})
 	assert(oe == nil)
 	defer os.close(output)
 	storage: [96]u8
@@ -236,7 +240,9 @@ h3_independent_curl_ecn_marked_handshake_and_payload :: proc(t: ^testing.T) {
 				"--noproxy",
 				"*",
 				"--max-time",
-				"10",
+				"90",
+				"--connect-timeout",
+				"60",
 				"-sS",
 				url,
 				url,

@@ -23,6 +23,9 @@ WS_Memory :: struct {
 	out_at:      int,
 	// Bytes a write takes at most; zero takes everything.
 	write_limit: int,
+	// Bytes the tunnel takes in all before it reports .Pending; zero is
+	// unbounded.
+	write_budget: int,
 	// No write is taken.
 	blocked:     bool,
 	finished:    bool,
@@ -30,6 +33,7 @@ WS_Memory :: struct {
 	armed:       Deadline,
 	armed_read:  bool,
 	// What the callbacks saw.
+	writable:    int,
 	messages:    [dynamic]WS_Message,
 	payloads:    [dynamic][]u8,
 	close:       WS_Close,
@@ -63,6 +67,13 @@ WS_MEMORY_OPS :: WS_Ops {
 		n := len(data)
 		if m.write_limit > 0 {
 			n = min(n, m.write_limit)
+		}
+		if m.write_budget > 0 {
+			room := m.write_budget - len(m.outbound)
+			if room <= 0 {
+				return 0, .Pending
+			}
+			n = min(n, room)
 		}
 		append(&m.outbound, ..data[:n])
 		return n, {}
@@ -125,10 +136,11 @@ ws_memory_session :: proc(t: ^testing.T, s: ^WS_Session, r: ^Runtime, m: ^WS_Mem
 	testing.expect_value(t, ws_session_bind_ops(s, WS_MEMORY_OPS, m, r, .Custom, nil), nil)
 }
 
-// Queues one frame from the peer: masked when the peer is a client.
-ws_memory_send :: proc(m: ^WS_Memory, fin: bool, opcode: websocket.Opcode, payload: []u8, masked := true) {
+// Queues one frame from the peer: masked when the peer is a client; version
+// is the peer's, for the Close codes it may send.
+ws_memory_send :: proc(m: ^WS_Memory, fin: bool, opcode: websocket.Opcode, payload: []u8, masked := true, version := websocket.VERSION_RFC) {
 	wire: [256]u8
-	n, error := websocket.frame_encode(wire[:], fin, opcode, payload, {1, 2, 3, 4}, masked)
+	n, error := websocket.frame_encode(wire[:], fin, opcode, payload, {1, 2, 3, 4}, masked, version)
 	assert(error == .None)
 	append(&m.inbound, ..wire[:n])
 }
@@ -313,7 +325,8 @@ ws_session_fragments_both_ways :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_message_send(&s, .Text, []u8{0xff}), General_Error.Invalid_Config)
 }
 
-// A Ping is answered with its payload; ws_session_ping sends one; a client masks.
+// A Ping is answered with its payload; ws_session_ping sends one, written at
+// once outside a step; a client masks.
 @(test)
 ws_session_answers_pings :: proc(t: ^testing.T) {
 	r: Runtime
@@ -327,8 +340,8 @@ ws_session_answers_pings :: proc(t: ^testing.T) {
 
 	ws_memory_send(&m, true, .Ping, transmute([]u8)string("abc"), false)
 	ws_memory_send(&m, true, .Pong, nil, false)
-	testing.expect_value(t, ws_session_ping(&s, transmute([]u8)string("hi")), nil)
 	_ = ws_session_resume(&s)
+	testing.expect_value(t, ws_session_ping(&s, transmute([]u8)string("hi")), nil)
 	pong, pong_payload, pong_ok := ws_memory_next(&m, true)
 	testing.expect(t, pong_ok && pong.opcode == .Pong && pong.masked && string(pong_payload) == "abc", "the pong echoes the ping")
 	ping, ping_payload, ping_ok := ws_memory_next(&m, true)
@@ -604,6 +617,112 @@ ws_session_client_refuses_a_masked_frame :: proc(t: ^testing.T) {
 	testing.expect(t, !m.close.clean)
 }
 
+// A session a server accepted at version 8 or 7 (the hybi drafts) speaks
+// their close codes: a frame too big closes with 1004 in place of 1009, a
+// version 7 peer's invalid UTF-8 with 1002 in place of 1007, and a peer's
+// 1004 is a valid Close, echoed and reported as its code. WS_Close.code is
+// the code sent on the wire.
+@(test)
+ws_draft_session_speaks_the_drafts_close_codes :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+
+	// Too big, to a version 8 peer.
+	{
+		m: WS_Memory
+		defer ws_memory_free(&m)
+		s: WS_Session
+		ws_memory_session(t, &s, &r, &m, .Server, {max_frame_bytes = 8})
+		defer ws_session_destroy(&s)
+		s._version = websocket.VERSION_DRAFT_8
+		ws_memory_send(&m, true, .Binary, make([]u8, 16, context.temp_allocator))
+		_ = ws_session_resume(&s)
+		ws_expect_close_code(t, &m, 1004)
+		testing.expect_value(t, s._close.reason, WS_Close_Reason.Too_Big)
+		testing.expect_value(t, s._sent_code, 1004)
+	}
+	// Invalid UTF-8, to a version 7 peer.
+	{
+		m: WS_Memory
+		defer ws_memory_free(&m)
+		s: WS_Session
+		ws_memory_session(t, &s, &r, &m, .Server, {})
+		defer ws_session_destroy(&s)
+		s._version = websocket.VERSION_DRAFT_7
+		ws_memory_send(&m, true, .Text, []u8{0xff, 0xfe})
+		_ = ws_session_resume(&s)
+		ws_expect_close_code(t, &m, 1002)
+		testing.expect_value(t, s._close.reason, WS_Close_Reason.Invalid_Data)
+	}
+	// A version 8 peer's 1004 is a valid Close; a version 13 peer's is not.
+	for version in ([]int{websocket.VERSION_DRAFT_8, websocket.VERSION_RFC}) {
+		m: WS_Memory
+		defer ws_memory_free(&m)
+		s: WS_Session
+		ws_memory_session(t, &s, &r, &m, .Server, {})
+		defer ws_session_destroy(&s)
+		s._version = version
+		// The peer's Close 1004, as a draft peer frames it.
+		ws_memory_send(&m, true, .Close, []u8{0x03, 0xec}, true, websocket.VERSION_DRAFT_8)
+		m.inbound_end = true
+		for _ in 0 ..< 8 {
+			if ws_session_resume(&s) == .Done {
+				break
+			}
+		}
+		if version == websocket.VERSION_RFC {
+			ws_expect_close_code(t, &m, 1002)
+			testing.expect_value(t, m.close.reason, WS_Close_Reason.Protocol_Error)
+			testing.expect_value(t, m.close.frame, websocket.Frame_Error.Invalid_Close_Code)
+			continue
+		}
+		ws_expect_close_code(t, &m, 1004)
+		testing.expect_value(t, m.close.reason, WS_Close_Reason.Peer_Close)
+		testing.expect(t, m.close.clean)
+		testing.expect_value(t, m.close.code, 1004)
+		testing.expect_value(t, m.close.peer_code, 1004)
+	}
+}
+
+// on_close may destroy the session: the step returns .Done and touches it no
+// more. The run loop used to go on with the zeroed session, find it not
+// closed, and call its nil arm_wake.
+@(test)
+ws_session_destroy_in_on_close :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	events := ws_memory_events(&m)
+	events.on_close = proc(s: ^WS_Session, close: ^WS_Close, user: rawptr) {
+		m := cast(^WS_Memory)user
+		m.close = close^
+		m.closes += 1
+		ws_session_destroy(s)
+	}
+	ws_memory_session(t, &s, &r, &m, .Server, {events = events})
+
+	ws_memory_send(&m, true, .Close, []u8{0x03, 0xe8})
+	m.inbound_end = true
+	result: Resume_Result
+	for _ in 0 ..< 8 {
+		result = ws_session_resume(&s)
+		if result == .Done {
+			break
+		}
+	}
+	testing.expect_value(t, result, Resume_Result.Done)
+	testing.expect_value(t, m.closes, 1)
+	testing.expect(t, m.close.clean)
+	testing.expect(t, s._self == nil, "the session was destroyed in on_close")
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
+	// A second destroy is harmless.
+	ws_session_destroy(&s)
+}
+
 // Pull mode: a message waits for ws_session_message_next and holds reading back.
 @(test)
 ws_session_pull_mode :: proc(t: ^testing.T) {
@@ -641,7 +760,9 @@ ws_session_pull_mode :: proc(t: ^testing.T) {
 
 // Pull mode: the time the application holds a message, when the session reads
 // nothing, does not count against the peer's idle timeout; taking it starts
-// that timeout again.
+// that timeout again. The step that holds the message arms nothing and
+// returns .Yield once, so the application's next resume can take it; a step
+// with the message still held waits.
 @(test)
 ws_session_pull_hold_is_not_idle :: proc(t: ^testing.T) {
 	r: Runtime
@@ -654,9 +775,11 @@ ws_session_pull_hold_is_not_idle :: proc(t: ^testing.T) {
 	defer ws_session_destroy(&s)
 
 	ws_memory_send(&m, true, .Text, transmute([]u8)string("one"))
-	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Yield)
 	testing.expect(t, s._held)
 	testing.expect_value(t, m.armed, Deadline{})
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect(t, s._held)
 	time.sleep(50 * time.Millisecond)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect_value(t, len(m.outbound), 0)
@@ -672,6 +795,93 @@ ws_session_pull_hold_is_not_idle :: proc(t: ^testing.T) {
 	time.sleep(40 * time.Millisecond)
 	_ = ws_session_resume(&s)
 	ws_expect_close_code(t, &m, 1001)
+}
+
+// A message sent from on_writable, which a flush outside a step fired (here a
+// Ping's), queues for the pump that is running: a nested pump framed it, the
+// tunnel took part of the frame, and the outer pump's bookkeeping lost the
+// frame's kind, so the message stayed queued and an empty FIN Continuation
+// went out for it afterwards.
+@(test)
+ws_on_writable_send_outside_a_step_joins_the_running_pump :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	events := ws_memory_events(&m)
+	events.on_writable = proc(s: ^WS_Session, user: rawptr) {
+		m := cast(^WS_Memory)user
+		m.writable += 1
+		_ = ws_session_message_send(s, .Text, transmute([]u8)string("second"))
+	}
+	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8, events = events})
+	defer ws_session_destroy(&s)
+
+	// The first message is framed but the tunnel takes nothing yet; the
+	// second has no room in the queue.
+	m.blocked = true
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("first")), nil)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("second")), .Pending)
+	// The Ping flushes outside a step: the tunnel takes the first frame (7
+	// bytes), the Ping (2) and 3 bytes of the second message's frame, then
+	// stalls.
+	m.blocked = false
+	m.write_budget = 7 + 2 + 3
+	testing.expect_value(t, ws_session_ping(&s, nil), nil)
+	testing.expect_value(t, m.writable, 1)
+	m.write_budget = 0
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+
+	header, payload, ok := ws_memory_next(&m)
+	testing.expect(t, ok && header.opcode == .Text && header.fin && string(payload) == "first", "the first message")
+	header, payload, ok = ws_memory_next(&m)
+	testing.expect(t, ok && header.opcode == .Ping, "the Ping")
+	header, payload, ok = ws_memory_next(&m)
+	testing.expect(t, ok && header.opcode == .Text && header.fin && string(payload) == "second", "the second message, whole")
+	_, _, ok = ws_memory_next(&m)
+	testing.expect(t, !ok, "nothing follows the second message")
+	testing.expect_value(t, len(s._outputs), 0)
+	testing.expect_value(t, s._queued, 0)
+	testing.expect_value(t, s._stats.messages_out, 2)
+}
+
+// The same with a close from on_writable: a nested pump framed the Close, the
+// tunnel took part of it, and the outer pump never recorded it as sent, so a
+// second Close followed.
+@(test)
+ws_on_writable_close_outside_a_step_sends_one_close :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	events := ws_memory_events(&m)
+	events.on_writable = proc(s: ^WS_Session, user: rawptr) {
+		_ = ws_session_close(s, 1000, "")
+	}
+	ws_memory_session(t, &s, &r, &m, .Server, {max_output_bytes = 8, events = events})
+	defer ws_session_destroy(&s)
+
+	m.blocked = true
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("first")), nil)
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("second")), .Pending)
+	// The first frame (7 bytes) and half of the 4-byte Close.
+	m.blocked = false
+	m.write_budget = 7 + 2
+	testing.expect_value(t, ws_session_ping(&s, nil), nil)
+	testing.expect_value(t, s._phase, WS_Phase.Closing)
+	m.write_budget = 0
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect(t, s._close_sent)
+
+	header, payload, ok := ws_memory_next(&m)
+	testing.expect(t, ok && header.opcode == .Text && string(payload) == "first", "the first message")
+	ws_expect_close_code(t, &m, 1000)
+	_, _, ok = ws_memory_next(&m)
+	testing.expect(t, !ok, "one Close and nothing after it")
 }
 
 // A message above max_message_bytes is a bound reached (.Capacity), not the
@@ -722,11 +932,111 @@ ws_session_idle_timeout_via_wake :: proc(t: ^testing.T) {
 	testing.expect(t, !m.close.clean)
 }
 
+// The close timeout measures the peer's Close after ours, so it runs from the
+// moment the Close frame was written, not from ws_session_close, which writes
+// the queued messages first: a queue the tunnel drained slowly was aborted
+// before the Close ever went out. When the peer never answers, on_close
+// reports .Timeout as the reason, as the write timeout does, with
+// .Deadline_Exceeded as the error.
+@(test)
+ws_close_timeout_runs_from_the_close_frame :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {ping_interval = -1, close_timeout = 30 * time.Millisecond})
+	defer ws_session_destroy(&s)
+
+	// A message queued and a close asked for while the tunnel takes nothing.
+	m.blocked = true
+	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("queued")), nil)
+	testing.expect_value(t, ws_session_close(&s, 1000, "bye"), nil)
+	testing.expect_value(t, s._phase, WS_Phase.Closing)
+	time.sleep(40 * time.Millisecond)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect(t, !m.aborted, "the queue is still draining: no close timeout runs yet")
+	testing.expect_value(t, s._phase, WS_Phase.Closing)
+
+	// The tunnel takes everything: the message, then the Close, which starts
+	// the timeout.
+	m.blocked = false
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	header, payload, ok := ws_memory_next(&m)
+	testing.expect(t, ok && header.opcode == .Text && string(payload) == "queued", "the queued message went first")
+	ws_expect_close_code(t, &m, 1000)
+	testing.expect(t, s._close_sent)
+	testing.expect(t, !deadline_expired(&r, s._close_deadline), "the close timeout runs from the Close frame")
+	testing.expect_value(t, m.armed, s._close_deadline)
+	time.sleep(40 * time.Millisecond)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
+	testing.expect(t, m.aborted)
+	testing.expect_value(t, m.close.reason, WS_Close_Reason.Timeout)
+	testing.expect_value(t, m.close.error, .Deadline_Exceeded)
+	testing.expect_value(t, m.close.code, 1000)
+	testing.expect_value(t, m.close.peer_code, 1006)
+	testing.expect(t, !m.close.clean)
+}
+
+// The peer's Close that came while the task was not running is read before
+// the close deadline is judged: a step that runs only after the deadline
+// passed ends the session cleanly, not with .Timeout.
+@(test)
+ws_close_timeout_spares_a_close_that_waited_for_the_step :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {ping_interval = -1, close_timeout = 60 * time.Second})
+	defer ws_session_destroy(&s)
+
+	testing.expect_value(t, ws_session_close(&s, 1000, "bye"), nil)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	ws_expect_close_code(t, &m, 1000)
+	testing.expect(t, s._close_sent)
+
+	close: [2]u8 = {0x03, 0xe8}
+	ws_memory_send(&m, true, .Close, close[:])
+	m.inbound_end = true
+	s._close_deadline = Deadline{at = 1, epoch = r.epoch}
+	for _ in 0 ..< 4 {
+		if ws_session_resume(&s) == .Done {
+			break
+		}
+	}
+	testing.expect_value(t, m.closes, 1)
+	testing.expect_value(t, m.close.reason, WS_Close_Reason.Local_Close)
+	testing.expect_value(t, m.close.error, nil)
+	testing.expect_value(t, m.close.peer_code, 1000)
+	testing.expect(t, m.close.clean)
+}
+
 // Every received byte starts the idle timeout again, a byte that does not
 // yet complete a frame included: input at two thirds of the timeout keeps the
 // session open past the first deadline, and silence after it closes with 1001.
+// The test's thread can be descheduled past the second deadline too on a
+// loaded host, after which closing is right; "open past the first deadline"
+// is therefore asserted only for a step that ended before the second deadline
+// on the runtime's clock, and an attempt whose step ended later is run again.
 @(test)
 ws_session_idle_timeout_restarts_on_input :: proc(t: ^testing.T) {
+	judged := false
+	for attempt := 0; attempt < WS_IDLE_ATTEMPTS && !judged; attempt += 1 {
+		judged = ws_idle_restart_attempt(t)
+	}
+	testing.expectf(t, judged, "none of %d attempts stepped between the two deadlines", WS_IDLE_ATTEMPTS)
+}
+
+@(private = "file")
+WS_IDLE_ATTEMPTS :: 5
+
+// One attempt of ws_session_idle_timeout_restarts_on_input. False when the
+// step between the two deadlines ended after the second one.
+@(private = "file")
+ws_idle_restart_attempt :: proc(t: ^testing.T) -> bool {
 	r: Runtime
 	ws_test_runtime(t, &r)
 	defer destroy(&r)
@@ -740,18 +1050,68 @@ ws_session_idle_timeout_restarts_on_input :: proc(t: ^testing.T) {
 	first := m.armed
 	testing.expect(t, first != {} && first == s._idle)
 	time.sleep(100 * time.Millisecond)
-	// One octet of a Ping frame's header.
+	// One octet of a Ping frame's header. It is read before the deadline is
+	// judged, so the step keeps the session open even when it ran late.
 	at := len(m.inbound)
 	ws_memory_send(&m, true, .Ping, transmute([]u8)string("x"))
 	resize(&m.inbound, at + 1)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
-	testing.expect(t, s._idle != first, "the octet moved the idle deadline")
-	time.sleep(100 * time.Millisecond)
+	second := s._idle
+	testing.expect(t, second.at > first.at, "the octet moved the idle deadline")
+	testing.expect_value(t, m.armed, second)
+
 	// Past the first deadline, within the second.
+	for !deadline_expired(&r, first) {
+		time.sleep(time.Millisecond)
+	}
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	if deadline_expired(&r, second) {
+		return false
+	}
+	testing.expect_value(t, len(m.outbound), 0)
+	testing.expect_value(t, s._phase, WS_Phase.Open)
+
+	// Silence past the second deadline closes with 1001.
+	for !deadline_expired(&r, second) {
+		time.sleep(time.Millisecond)
+	}
+	_ = ws_session_resume(&s)
+	ws_expect_close_code(t, &m, 1001)
+
+	return true
+}
+
+// Input already queued is read before the idle deadline is judged: a session
+// whose task ran only after its deadline passed, while the peer's octet waited
+// in the tunnel, takes the octet in and stays open, as the handshake and
+// HTTP/3 deadlines do (docs/configs.md). Silence past the deadline still
+// closes with 1001.
+@(test)
+ws_session_reads_queued_input_before_its_idle_deadline :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 60 * time.Second, ping_interval = -1})
+	defer ws_session_destroy(&s)
+
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	// One octet of a Ping frame's header waits, and the deadline passed before
+	// the session's task ran again.
+	at := len(m.inbound)
+	ws_memory_send(&m, true, .Ping, transmute([]u8)string("x"))
+	resize(&m.inbound, at + 1)
+	passed := Deadline{at = 1, epoch = r.epoch}
+	s._idle = passed
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect_value(t, len(m.outbound), 0)
 	testing.expect_value(t, s._phase, WS_Phase.Open)
-	time.sleep(100 * time.Millisecond)
+	testing.expect(t, !deadline_expired(&r, s._idle), "the octet started the idle deadline again")
+
+	// Nothing more comes: the passed deadline closes with 1001.
+	s._idle = passed
 	_ = ws_session_resume(&s)
 	ws_expect_close_code(t, &m, 1001)
 }
@@ -789,41 +1149,28 @@ ws_session_ends_a_peer_that_answers_no_ping :: proc(t: ^testing.T) {
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 1500 * time.Millisecond, ping_interval = 50 * time.Millisecond, close_timeout = 200 * time.Millisecond})
+	// The timeouts are far away and the test passes each deadline by hand, so
+	// no assertion depends on how fast the machine runs.
+	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 60 * time.Second, ping_interval = 30 * time.Second, close_timeout = 60 * time.Second})
 	defer ws_session_destroy(&s)
 
-	// Every phase has a wide margin over the timeouts, and the clock decides
-	// what a slow machine may still assert.
-	start := time.tick_now()
-	pings := 0
-	for time.tick_since(start) < 400 * time.Millisecond {
-		_ = ws_session_resume(&s)
-		time.sleep(20 * time.Millisecond)
-	}
 	_ = ws_session_resume(&s)
-	still_before_idle := time.tick_since(start) < 1200 * time.Millisecond
-	for {
+	idle := s._idle
+	expired := Deadline{at = 1, epoch = r.epoch}
+	for _ in 0..<2 {
+		s._ping_at = expired
+		_ = ws_session_resume(&s)
 		header, _, ok := ws_memory_next(&m)
-		if !ok {
-			break
-		}
-		testing.expect_value(t, header.opcode, websocket.Opcode.Ping)
-		pings += 1
-	}
-	testing.expectf(t, pings >= 2, "%d Pings went out to the silent peer", pings)
-	if still_before_idle {
+		testing.expect(t, ok && header.opcode == .Ping, "a Ping went out to the silent peer")
 		testing.expect(t, !m.aborted && !m.finished, "the session is still open")
-	} else {
-		log.warn("the machine overslept the idle window; skipping the still-open check")
+		testing.expect_value(t, s._phase, WS_Phase.Open)
+		testing.expect_value(t, s._idle, idle)
 	}
 
-	// Past the idle deadline: Close 1001, then the close timeout.
-	for time.tick_since(start) < 1800 * time.Millisecond {
-		time.sleep(20 * time.Millisecond)
-	}
+	s._idle = expired
 	_ = ws_session_resume(&s)
 	ws_expect_close_code(t, &m, 1001)
-	time.sleep(400 * time.Millisecond)
+	s._close_deadline = expired
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect(t, m.aborted)
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Timeout)
@@ -878,6 +1225,33 @@ ws_calls_on_an_unbound_session_fail :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_bind(&s, H1_Upgrade{}), .Not_Initialized)
 	ws_session_destroy(&s)
 	testing.expect(t, s._self == nil)
+}
+
+@(test)
+ws_session_cancel_aborts_a_live_session :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {})
+	defer ws_session_destroy(&s)
+
+	_ = ws_session_resume(&s)
+	testing.expect_value(t, s._phase, WS_Phase.Open)
+	testing.expect_value(t, ws_session_message_send(&s, .Binary, transmute([]u8)string("payload")), nil)
+
+	result := ws_session_cancel(&s)
+	for resumes := 0; result == .Waiting && resumes < 5; resumes += 1 {
+		result = ws_session_resume(&s)
+	}
+	testing.expect_value(t, result, Resume_Result.Done)
+	testing.expect_value(t, s._close.reason, WS_Close_Reason.Cancelled)
+	testing.expect_value(t, s._close.error, .Host_Cancelled)
+	testing.expect_value(t, s._phase, WS_Phase.Finished)
+	testing.expect_value(t, ws_session_message_send(&s, .Binary, transmute([]u8)string("after cancel")), .Handle_Closed)
+	testing.expect(t, m.aborted, "the memory transport was aborted")
 }
 
 // A valid 101 whose exchange will not hand its Stream over (here a body that
@@ -974,7 +1348,7 @@ ws_tunnel_entry_points_check_the_task_first :: proc(t: ^testing.T) {
 	testing.expect_value(t, accepted, .Wrong_Task)
 	testing.expect(t, s._self == nil, "ws_accept_h2 left the session alone")
 
-	l: H3_Listener
+	l: H3_Server
 	l._task = &other
 	h3_request := H3_Request{method = "CONNECT", protocol = "websocket", authority = "example.com", path = "/"}
 	_, accepted = ws_accept_h3(&l, &h3_request, {}, &s, {})

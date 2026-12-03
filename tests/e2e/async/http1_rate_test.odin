@@ -22,7 +22,7 @@ import "shared:async/owned"
 // Sends head, then one octet of a 100-octet body every interval for d or
 // until the server answered or closed. What came back, if anything, and when.
 h1r_trickle :: proc(port: int, head: string, interval, d: time.Duration) -> (answer: string, closed: bool, after: time.Duration, octets: int) {
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	defer net.close(socket)
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
@@ -179,7 +179,7 @@ h1r_sleepy_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^as
 
 // Sends head, then the 10-octet body 300 ms later: the answer.
 h1r_send_late :: proc(port: int, head: string) -> string {
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	defer net.close(socket)
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
@@ -271,14 +271,16 @@ h1r_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_
 	return .Done
 }
 
-// GETs path with a 32 KiB receive buffer and reads at most piece octets
-// every interval, in bursts: the octets received after the head and whether
-// the server closed before they were all there.
+// GETs path and reads piece octets every interval, by the clock: a pass of
+// this thread that runs late reads what it owes, so the client keeps its rate
+// however it is scheduled. The octets received after the head and whether
+// the server closed before they were all there. The receive buffer is the
+// system's: shrunk after the connection advertised its window, it sometimes
+// stalled the connection's TCP for seconds on a loaded host.
 h1r_slow_read :: proc(port: int, path: string, piece: int, interval: time.Duration) -> (body: int, cut: bool, after: time.Duration) {
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	defer net.close(socket)
-	_ = net.set_option(socket, .Receive_Buffer_Size, 32 * 1024)
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
 	head := fmt.tprintf("GET %s HTTP/1.1\r\nHost: x\r\n\r\n", path)
 	_, _ = net.send_tcp(socket, transmute([]u8)head)
@@ -287,17 +289,17 @@ h1r_slow_read :: proc(port: int, path: string, piece: int, interval: time.Durati
 	total := 0
 	head_end := -1
 	window: [4]u8
-	// Long enough to see the end after the machine stalled for a while.
-	for time.tick_since(began) < 60 * time.Second {
-		for burst := 0; burst < piece; {
-			n, e := net.recv_tcp(socket, buffer[:min(len(buffer), piece - burst)])
+	// A hang guard, long past the slowest reader's response.
+	for time.tick_since(began) < 90 * time.Second {
+		owed := (int(time.tick_since(began) / interval) + 1) * piece
+		for total < owed {
+			n, e := net.recv_tcp(socket, buffer[:min(len(buffer), owed - total)])
 			if e == nil && n == 0 || e != nil && e != .Would_Block && e != .Timeout && e != .Interrupted {
 				return max(0, total - head_end), true, time.tick_since(began)
 			}
 			if e != nil {
 				break
 			}
-			burst += n
 			for b in buffer[:n] {
 				total += 1
 				window[0], window[1], window[2], window[3] = window[1], window[2], window[3], b
@@ -309,7 +311,7 @@ h1r_slow_read :: proc(port: int, path: string, piece: int, interval: time.Durati
 				return total - head_end, false, time.tick_since(began)
 			}
 		}
-		time.sleep(interval)
+		time.sleep(10 * time.Millisecond)
 	}
 	return max(0, total - head_end), false, time.tick_since(began)
 }
@@ -317,7 +319,7 @@ h1r_slow_read :: proc(port: int, path: string, piece: int, interval: time.Durati
 // Sends head, then body in pieces of piece octets every interval: the answer
 // and when it came.
 h1r_upload :: proc(port: int, head: string, size, piece: int, interval: time.Duration) -> (answer: string, after: time.Duration) {
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	defer net.close(socket)
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
@@ -415,30 +417,40 @@ h1r_site_end :: proc(t: ^testing.T, r: ^async.Runtime, site: ^H1_Site) {
 	free(site, runtime.heap_allocator())
 }
 
-// A body sent at twice the minimum rate completes; one trickled below it is
-// answered 408 once measured for its stall window; with the rule turned off
-// for the request (h1_request_body_min_rate) the same trickle lasts three
-// stall windows and completes.
+// A body sent at twice the minimum rate completes; with the rule turned off
+// for the request (h1_request_body_min_rate) a trickle below the rate
+// completes after 3 s; the same trickle with the rule on is answered 408 once
+// it fell its 1 s stall window behind.
 @(test)
 h1_server_rate_measures_the_request_body :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 120 * time.Second)
 	defer free_all(context.temp_allocator)
-	r, site, ok := h1r_site(t, {body_timeout = time.Second, min_transfer_rate = 2000})
+	// Uploads that must complete run under a 10 s body window (the rate's
+	// grace too): with 1 s, an upload thread the loaded host did not run for
+	// a second was a client below the rate, and the server rightly answered
+	// 408.
+	r, site, ok := h1r_site(t, {body_timeout = 10 * time.Second, min_transfer_rate = 2000})
 	if ok {
 		steady := "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 8000\r\n\r\n"
 		answer, after := h1r_upload(site.port, steady, 8000, 100, 25 * time.Millisecond)
 		log.infof("8000 octets at 4000 a second: %q after %v", answer, after)
 		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200") && strings.contains(answer, "\r\n\r\n8000 "), "a steady upload above the rate completed: %q", answer)
 
-		trickle := "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n"
-		answer, after = h1r_upload(site.port, trickle, 10, 1, 300 * time.Millisecond)
-		log.infof("a trickle below the rate: %q after %v", answer, after)
-		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 408") && after < 2500 * time.Millisecond, "the trickle was answered 408 at its bound: %q after %v", answer, after)
-
 		free := "POST /upload?free HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n"
 		answer, after = h1r_upload(site.port, free, 10, 1, 300 * time.Millisecond)
 		log.infof("the same trickle with the rule off: %q after %v", answer, after)
 		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200") && after > 2500 * time.Millisecond, "the trickle with the rule off completed: %q after %v", answer, after)
+	}
+	h1r_site_end(t, r, site)
+
+	// The trickle is answered 408 once it fell its 1 s window behind the
+	// rate; how soon after is not measured.
+	r, site, ok = h1r_site(t, {body_timeout = time.Second, min_transfer_rate = 2000})
+	if ok {
+		trickle := "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n"
+		answer, after := h1r_upload(site.port, trickle, 10, 1, 300 * time.Millisecond)
+		log.infof("a trickle below the rate: %q after %v", answer, after)
+		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 408"), "the trickle was answered 408: %q after %v", answer, after)
 	}
 	h1r_site_end(t, r, site)
 }
@@ -530,21 +542,25 @@ server_h1_rate_opt_outs :: proc(t: ^testing.T) {
 	us_end(t, &app)
 }
 
-// The response side: a client that reads 256 KiB every half second from a
-// server whose rate is 4 MiB a second is cut once the response was measured
-// for its 1 s stall window, though no stall window passes without an octet;
-// the same response with the rule turned off (h1_response_min_rate), as
-// server-sent events need, reaches a client reading 512 KiB every half second
-// whole over more than three stall windows; and a server whose rate that
-// client keeps (100 KiB a second) sends it whole too. Only the time the Stream takes
-// nothing of what the handler queued is measured.
+// The response side: a client that reads 32 KiB every half second from a
+// server whose rate is 4 MiB a second is cut once the response fell its 10 s
+// stall window behind the rate, though no stall window passes without an
+// octet; the same response with the rule turned off (h1_response_min_rate),
+// as server-sent events need, reaches a client reading 512 KiB every half
+// second whole; and a server whose rate that client keeps (100 KiB a second)
+// sends it whole too. Only the time the Stream takes nothing of what the
+// handler queued is measured. The stall window is 10 s: with 1 s, a test
+// thread the loaded host did not run for a second was a client that stopped
+// reading, and the server rightly cut it.
 @(test)
 h1_server_rate_measures_the_response :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 180 * time.Second)
 	defer free_all(context.temp_allocator)
-	r, site, ok := h1r_site(t, {write_timeout = time.Second, min_transfer_rate = 4 << 20})
+	r, site, ok := h1r_site(t, {write_timeout = 10 * time.Second, min_transfer_rate = 4 << 20})
 	if ok {
-		body, cut, after := h1r_slow_read(site.port, "/stream", 256 * 1024, 500 * time.Millisecond)
+		// A 64th of the rate: a loaded host that runs the server slowly still
+		// fills the socket faster than this client empties it.
+		body, cut, after := h1r_slow_read(site.port, "/stream", 32 * 1024, 500 * time.Millisecond)
 		log.infof("a slow reader: %d octets, cut %v, after %v", body, cut, after)
 		testing.expectf(t, cut && body < H1R_STREAM_BYTES, "the slow reader was cut (%d octets after %v)", body, after)
 
@@ -554,11 +570,45 @@ h1_server_rate_measures_the_response :: proc(t: ^testing.T) {
 	}
 	h1r_site_end(t, r, site)
 
-	r, site, ok = h1r_site(t, {write_timeout = time.Second, min_transfer_rate = 100 * 1024})
+	r, site, ok = h1r_site(t, {write_timeout = 10 * time.Second, min_transfer_rate = 100 * 1024})
 	if ok {
 		body, cut, after := h1r_slow_read(site.port, "/stream", 512 * 1024, 500 * time.Millisecond)
 		log.infof("a steady reader above the rate: %d octets, cut %v, after %v", body, cut, after)
 		testing.expectf(t, !cut && body == H1R_STREAM_BYTES, "the steady reader got the whole response (%d octets after %v)", body, after)
+	}
+	h1r_site_end(t, r, site)
+}
+
+// The server holds the client's response back by not running, not the client
+// by not reading (Kestrel's starvation rule, http.Rate_Account): a client that
+// reads 512 KiB a second by the clock, at a min_transfer_rate of 256 KiB a
+// second and a 2 s write_timeout, gets the whole response though the
+// server's one worker, which also polls its sockets, is held for 5 s in the
+// middle of it. The hold is charged one tick (1 s) to the stall window and
+// the rate; charged whole, 5 s, it passed both.
+@(test)
+h1_server_rate_spares_a_reader_while_the_server_is_held :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
+	defer free_all(context.temp_allocator)
+	r := new(async.Runtime, runtime.heap_allocator())
+	assert(async.init(r, {workers = 1, task_capacity = 24, io_capacity = 48}) == nil)
+	assert(async.start(r) == nil)
+	site := new(H1_Site, runtime.heap_allocator())
+	site.config = {write_timeout = 2 * time.Second, min_transfer_rate = 256 * 1024}
+	site.send_buffer = 32 * 1024
+	if h1_site_start(t, site, r) {
+		hog := H2O_Hog{hold = 5 * time.Second}
+		hog.task = {data = &hog, resume = h2o_hog_resume}
+		holder := thread.create_and_start_with_poly_data2(r, &hog, proc(r: ^async.Runtime, hog: ^H2O_Hog) {
+			// The response is flowing, and the sockets full, by now.
+			time.sleep(2 * time.Second)
+			assert(async.spawn(r, &hog.task) == nil)
+		})
+		body, cut, after := h1r_slow_read(site.port, "/stream", 64 * 1024, 125 * time.Millisecond)
+		thread.join(holder)
+		thread.destroy(holder)
+		log.infof("a reader at twice the rate, the server held 5 s: %d octets, cut %v, after %v", body, cut, after)
+		testing.expectf(t, !cut && body == H1R_STREAM_BYTES, "the reader got the whole response (%d octets after %v)", body, after)
 	}
 	h1r_site_end(t, r, site)
 }
@@ -609,7 +659,7 @@ h1_server_rate_keeps_continue_and_chunked_uploads :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	r, site, ok := h1r_site(t, {body_timeout = time.Second, min_transfer_rate = 2000})
 	if ok {
-		socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, site.port})
+		socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, site.port})
 		assert(error == nil)
 		_ = net.set_option(socket, .Receive_Timeout, 3 * time.Second)
 		head := "POST /upload HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 4000\r\n\r\n"
@@ -631,7 +681,7 @@ h1_server_rate_keeps_continue_and_chunked_uploads :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.has_prefix(interim, "HTTP/1.1 100"), "the client was told to continue: %q", interim)
 		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200") && strings.contains(answer, "\r\n\r\n4000 "), "the continued upload completed: %q", answer)
 
-		socket, error = net.dial_tcp(net.Endpoint{net.IP4_Loopback, site.port})
+		socket, error = e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, site.port})
 		assert(error == nil)
 		_ = net.set_option(socket, .Receive_Timeout, 3 * time.Second)
 		chunked := "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"

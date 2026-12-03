@@ -27,7 +27,7 @@ Accept_TLS_Config :: struct {
 	get_certificate:                        Get_Certificate,
 	get_certificate_user:                   rawptr,
 	// ALPN protocols in server preference order (Go's NextProtos), such as
-	// {ALPN_H2, ALPN_HTTP1}. Nil negotiates none. With require_alpn a client
+	// { ALPN_H2, ALPN_HTTP1 }. Nil negotiates none. With require_alpn a client
 	// that offers none of them fails the handshake.
 	next_protos:                            []string,
 	require_alpn:                           bool,
@@ -41,7 +41,9 @@ Accept_TLS_Config :: struct {
 	// Zero is ACCEPT_DEFAULT_MAX_OWNED_BYTES and
 	// ACCEPT_DEFAULT_HANDSHAKE_RECORDS.
 	max_owned_bytes, max_handshake_records: int,
-	// Optional client certificates and session tickets. Borrowed.
+	// Optional client certificates and session tickets. Borrowed. TLS over
+	// TCP never accepts early data: its tickets resume and allow none, and
+	// tickets.early_data, which HTTP/3 uses, is ignored.
 	client_auth:                            ^Client_Auth_Config,
 	tickets:                                ^Server_Ticket_Config,
 	stream:                                 Stream_Config,
@@ -53,13 +55,17 @@ accept_tcp :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Stream_Confi
 	if error := stream_begin_check(s, task); error != nil {
 		return error
 	}
+
 	settings, valid := stream_config(task.runtime, config)
+
 	if !valid {
 		return General_Error.Invalid_Config
 	}
+
 	if error := check_stream_owner(socket); error != nil {
 		return error_from_runtime(error)
 	}
+
 	s^ = {
 		kind       = .TCP,
 		_self      = s,
@@ -83,20 +89,23 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	if error := stream_begin_check(s, task); error != nil {
 		return error
 	}
+
 	r := task.runtime
 	settings, valid := stream_config(r, config.stream)
+
 	if !valid || len(config.certificates) == 0 && config.get_certificate == nil || task.on_cancel == nil || !deadline_valid(r, deadline) {
 		return General_Error.Invalid_Config
 	}
-	if config.handshake_timeout < 0 ||
-	   config.close_timeout < 0 ||
-	   config.max_owned_bytes < 0 ||
-	   config.max_handshake_records < 0 {
-		return General_Error.Invalid_Config
-	}
+
+	if config.handshake_timeout < 0 { return General_Error.Invalid_Config }
+	if config.close_timeout < 0 { return General_Error.Invalid_Config }
+	if config.max_owned_bytes < 0 { return General_Error.Invalid_Config }
+	if config.max_handshake_records < 0 { return General_Error.Invalid_Config }
+
 	if error := check_stream_owner(socket); error != nil {
 		return error_from_runtime(error)
 	}
+
 	s^ = {
 		kind       = .TLS_Server,
 		_self      = s,
@@ -112,9 +121,11 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	if error := stream_tls_new(s); error != nil {
 		return stream_unwind(s, error)
 	}
+
 	if error := stream_bind(s); error != nil {
 		return stream_unwind(s, error)
 	}
+
 	t, b := s._tls, s._bridge
 	allocation: mem.Allocator_Error
 	t.server, allocation = new(tls_api.Server_Async_Conn, s._allocator)
@@ -131,8 +142,8 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 		close_timeout = accept_default(config.close_timeout, ACCEPT_DEFAULT_CLOSE_TIMEOUT),
 		max_owned_bytes = accept_default(config.max_owned_bytes, ACCEPT_DEFAULT_MAX_OWNED_BYTES),
 		max_handshake_records = accept_default(config.max_handshake_records, ACCEPT_DEFAULT_HANDSHAKE_RECORDS),
-		parameters = {next_protos = config.next_protos, require_alpn = config.require_alpn},
-		handshake = {client_auth = config.client_auth, tickets = config.tickets},
+		parameters = { next_protos = config.next_protos, require_alpn = config.require_alpn },
+		handshake = { client_auth = config.client_auth, tickets = config.tickets },
 	}
 
 	if failure := tls_api.server_async_server(
@@ -148,20 +159,26 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 		// stream_failure(s) says which.
 		return stream_unwind(s, stream_tls_error(s, failure), failure)
 	}
+
 	t.server_handshake = {
 		callback  = stream_server_handshake_done,
 		user_data = s,
 	}
+
 	duration := accept_default(config.handshake_timeout, ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT)
 	s._deadline = deadline_after(r, duration)
 	if deadline != {} && deadline.at < s._deadline.at {
 		s._deadline = deadline
 	}
 
-	// The handshake's raw reads and writes end at its deadline too.
+	// The handshake's raw reads and writes end at its deadline too, but take
+	// in what the socket holds first: the server does not charge the client
+	// for the time its own task waited to be scheduled.
 	if error := connection_set_request_budget(&b.executor, s._deadline); error != nil {
 		return stream_unwind(s, error_from_runtime(error))
 	}
+
+	b.executor._input_first = true
 	if failure := tls_api.server_async_handshake(t.server, &t.server_handshake, connection_wall_budget(&b.executor));
 	   failure != nil {
 		return stream_unwind(s, stream_tls_error(s, failure), failure)
@@ -169,6 +186,14 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 
 	return {}
 }
+
+// The most drives accept_tls_finish and dial_finish give a handshake whose
+// deadline passed to take in what the socket holds before they judge it.
+// They stop as soon as no completed operation or queued callback is left;
+// each drive moves one operation of a record along, and a server's flight
+// with its certificate chain took 42 in a test, so the cap only bounds a
+// handshake that keeps finding input.
+HANDSHAKE_DEADLINE_PASSES :: 1024
 
 // Advances the handshake. Call it on each resume until it stops returning
 // .Pending; it drives the Stream itself (stream_drive). On .Pending call
@@ -181,26 +206,49 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return .Not_Initialized
 	}
+
 	if error := task_check(s._task); error != nil {
 		return error
 	}
+
 	if s.kind != .TLS_Server {
 		return General_Error.Invalid_Config
 	}
+
 	if s._phase != .Handshaking {
 		return stream_phase_error(s)
 	}
+
 	if error := stream_drive(s); error != nil {
 		return error
 	}
+
 	t, b := s._tls, s._bridge
+
+	if !t.handshake_done && deadline_expired(s._runtime, s._deadline) {
+		// I/O before timers: what the socket held when the deadline was found
+		// passed is taken in and the handshake driven with it; only a
+		// handshake that still waits on the client fails. Each pass completes
+		// the operations the last one made progress on.
+		for _ in 0 ..< HANDSHAKE_DEADLINE_PASSES {
+			if t.handshake_done || !connection_local_work(&b.executor) {
+				break
+			}
+
+			if error := stream_drive(s); error != nil {
+				return error
+			}
+		}
+	}
 
 	if !t.handshake_done {
 		if deadline_expired(s._runtime, s._deadline) {
 			return stream_fail(s, .Deadline_Exceeded)
 		}
+
 		return .Pending
 	}
+
 	if error := stream_handshake_error(s); error != nil {
 		return error
 	}
@@ -212,8 +260,11 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 			s._yield = true
 			return .Pending
 		}
+
 		return stream_fail(s, error_from_runtime(error))
 	}
+
+	b.executor._input_first = false
 	state := tls_api.server_async_connection_state(t.server)
 	stream_set_protocol(s, state.negotiated_protocol)
 	s._phase, s._deadline = .Open, {}
@@ -227,9 +278,11 @@ accept_tls_wait :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return .Not_Initialized
 	}
+
 	if error := task_check(s._task); error != nil {
 		return error
 	}
+
 	if s.kind != .TLS_Server {
 		return General_Error.Invalid_Config
 	}
@@ -237,21 +290,18 @@ accept_tls_wait :: proc(s: ^Stream) -> Error {
 	return stream_wait(s, false, false, s._deadline)
 }
 
-@(private)
 stream_server_handshake_done :: proc(op: ^tls_api.Server_Async_Handshake_Operation) {
 	s := cast(^Stream)op.user_data
 	t := s._tls
 	t.handshake_done = true
 	t.handshake_error = op.err
 	t.handshake_failed = tls_api.server_async_handshake_error(op)
-
-	if t.handshake_error == nil && t.handshake_failed == nil {
-		t.handshake_error = connection_budget_error(&s._bridge.executor)
-	}
+	// A handshake that completed is not failed for completing past its
+	// deadline: it completed from input the socket held when the server
+	// looked (_input_first), which arrived in time or was there to take.
 }
 
 // value, or fallback when value is zero.
-@(private)
 accept_default :: proc(value, fallback: $T) -> T {
 	return fallback if value == 0 else value
 }

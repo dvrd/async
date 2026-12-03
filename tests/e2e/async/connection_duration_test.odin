@@ -5,6 +5,7 @@ package async_e2e
 // Connection: close, HTTP/2 and HTTP/3 with GOAWAY), and a client stops
 // giving requests to a connection past it and closes it once idle.
 
+import "core:log"
 import "core:net"
 import "core:strconv"
 import "core:strings"
@@ -57,6 +58,14 @@ cd_h1_get :: proc(conn: net.TCP_Socket, path: string, wait: time.Duration) -> (h
 // answered before the bound stays open (no Connection: close) and is closed
 // when the bound passes while it is idle; a response still being made when
 // it passes carries Connection: close and the connection closes after it.
+//
+// Every wait is a hang guard. The bound runs from the server's accept, which
+// comes no sooner than this dial began, so the idle connection closes no
+// sooner than the bound after it. Whether the first answer left before the
+// bound is read off this client's clock: one that arrived sooner than the
+// bound after the dial began was sent before the bound, and must keep the
+// connection; on a host too loaded for that, the answer may rightly carry
+// Connection: close, and only that check is skipped.
 @(test)
 server_h1_max_connection_duration :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -70,45 +79,68 @@ server_h1_max_connection_duration :: proc(t: ^testing.T) {
 		us_end(t, &app)
 		return
 	}
-	idle, dial_error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
-	assert(dial_error == nil)
 	began := time.tick_now()
-	head, _, _ := cd_h1_get(idle, "/hello", 50 * time.Millisecond)
+	idle, dial_error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	assert(dial_error == nil)
+	sent := time.tick_since(began)
+	head, closed, took := cd_h1_get(idle, "/hello", 10 * time.Second)
+	// cd_h1_get then waits for the close: the answer came took after the send.
+	answered := sent + took
 	testing.expectf(t, strings.has_prefix(head, "HTTP/1.1 200"), "the first answer: %q", head)
-	testing.expectf(t, !strings.contains(strings.to_lower(head, context.temp_allocator), "connection: close"), "an answer before the bound keeps the connection: %q", head)
-	probe: [16]u8
-	_ = net.set_option(idle, .Receive_Timeout, 5 * time.Second)
-	n, error := net.recv_tcp(idle, probe[:])
+	if answered < duration {
+		testing.expectf(t, !strings.contains(strings.to_lower(head, context.temp_allocator), "connection: close"), "an answer %v after the dial, before the bound, keeps the connection: %q", answered, head)
+	} else {
+		log.infof("the first answer came %v after the dial, past the bound: its Connection field is not checked", answered)
+	}
+	if !closed {
+		probe: [16]u8
+		_ = net.set_option(idle, .Receive_Timeout, 10 * time.Second)
+		n, error := net.recv_tcp(idle, probe[:])
+		testing.expectf(t, error == nil && n == 0, "the idle connection was closed: %d %v", n, error)
+	}
 	closed_after := time.tick_since(began)
-	testing.expectf(t, error == nil && n == 0, "the idle connection was closed: %d %v", n, error)
-	testing.expectf(t, closed_after >= duration - 50 * time.Millisecond && closed_after < duration + 2 * time.Second, "closed at the bound: %v", closed_after)
+	testing.expectf(t, closed_after >= duration, "closed no sooner than the bound: %v", closed_after)
 	net.close(idle)
 
-	busy, busy_error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	busy, busy_error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(busy_error == nil)
-	polled, closed, took := cd_h1_get(busy, "/poll", 5 * time.Second)
-	testing.expectf(t, strings.has_prefix(polled, "HTTP/1.1 200") && took >= US_POLL - 50 * time.Millisecond, "the long poll finished past the bound: %q after %v", polled, took)
+	polled, busy_closed, busy_took := cd_h1_get(busy, "/poll", 10 * time.Second)
+	testing.expectf(t, strings.has_prefix(polled, "HTTP/1.1 200") && busy_took >= US_POLL - 50 * time.Millisecond, "the long poll finished past the bound: %q after %v", polled, busy_took)
 	testing.expectf(t, strings.contains(strings.to_lower(polled, context.temp_allocator), "connection: close"), "its answer carries Connection: close: %q", polled)
-	testing.expect(t, closed, "the connection closed after it")
+	testing.expect(t, busy_closed, "the connection closed after it")
 	net.close(busy)
 	us_stop(t, &app)
 	us_end(t, &app)
 }
 
 // HTTP/2: the connection sends GOAWAY at the bound while /slow is open, which
-// still finishes; a request after the bound goes to a new connection.
+// still finishes; the request begun after it goes to a new connection.
+//
+// The bound runs from the server's begin, and a request that reaches the
+// connection after it is not processed (GOAWAY with the last id before it):
+// a bound shorter than the time a loaded host takes to bring a request
+// across never serves one, and the client dials connection after connection
+// until the request's deadline. So the bound is 2 s, past any delay a loaded
+// host put between a dial and its request, and /slow waits a bound and a
+// half: whenever it arrived within the bound, it is open when the bound
+// passes. The later request begins once /slow ended, after the GOAWAY that
+// came before /slow's answer on the same connection. The deadlines are hang
+// guards.
+CD_H2_DURATION :: 2 * time.Second
+
 @(test)
 server_h2_max_connection_duration :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 90 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	h2e_runtime(&r)
 	app: H2E_App
-	h2e_app_start(&app, &r, {max_connection_duration = 100 * time.Millisecond})
+	app.slow_pause = CD_H2_DURATION + CD_H2_DURATION / 2
+	h2e_app_start(&app, &r, {max_connection_duration = CD_H2_DURATION})
 	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = app.port}, protocols = {.H2}}}
 	jobs := [?]UC_Job {
-		{client = 0, method = .GET, path = "/slow", timeout = 5 * time.Second},
-		{client = 0, method = .GET, path = "/hello", timeout = 5 * time.Second, delay = 600 * time.Millisecond},
+		{client = 0, method = .GET, path = "/slow", timeout = 30 * time.Second},
+		{client = 0, method = .GET, path = "/hello", timeout = 30 * time.Second, after = 1},
 	}
 	run := UC_Runner {
 		port      = app.port,
@@ -129,15 +161,20 @@ server_h2_max_connection_duration :: proc(t: ^testing.T) {
 }
 
 // HTTP/3: as HTTP/2, the GOAWAY goes out while /slow is open, and the request
-// after the bound arrives on a new connection (a new UDP socket's port).
+// begun after /slow ended arrives on a new connection (a new UDP socket's
+// port). The bound runs from the connection's first packet, so it also
+// covers the handshake, which a loaded host can stretch to seconds: 4 s.
+CD_H3_DURATION :: 4 * time.Second
+
 @(test)
 server_h3_max_connection_duration :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 90 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	app := new(H3E_App)
 	defer free(app)
-	if !h3e_start(t, app, &r, {max_connection_duration = 300 * time.Millisecond}) {
+	app.slow_pause = CD_H3_DURATION + CD_H3_DURATION / 2
+	if !h3e_start(t, app, &r, {max_connection_duration = CD_H3_DURATION}) {
 		h3e_stop(t, app)
 		return
 	}
@@ -151,8 +188,8 @@ server_h3_max_connection_duration :: proc(t: ^testing.T) {
 	assert(async.h3_pool_init(pool, {}) == nil)
 	configs := [?]async.Client_Config{{dial = uc_dial(app.port, roots), protocols = {.H3}, h3_pool = pool}}
 	jobs := [?]UC_Job {
-		{client = 0, method = .GET, path = "/slow", timeout = 10 * time.Second},
-		{client = 0, method = .GET, path = "/hello", timeout = 10 * time.Second, delay = 1500 * time.Millisecond},
+		{client = 0, method = .GET, path = "/slow", timeout = 30 * time.Second},
+		{client = 0, method = .GET, path = "/hello", timeout = 30 * time.Second, after = 1},
 	}
 	run := UC_Runner {
 		port    = app.port,

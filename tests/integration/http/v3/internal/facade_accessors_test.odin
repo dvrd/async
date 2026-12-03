@@ -55,13 +55,13 @@ listener_config_default_is_valid_once_credentials_and_endpoint_are_set :: proc(t
 	testing.expect(t, !live_config_valid(bad), "QPACK out of range")
 
 	// listener_listen refuses what the check refuses and accepts the default.
-	refused: Listener
+	refused: Server
 	refused.config = bad
 	_, listened := listener_listen(&refused)
 	testing.expect(t, !listened, "listener_listen refuses an invalid config")
 	listener_close(&refused)
 
-	l: Listener
+	l: Server
 	l.config = config
 	_, socket_before := listener_socket(&l)
 	testing.expect(t, !socket_before, "no socket before listener_listen")
@@ -103,7 +103,6 @@ facade_release :: proc(user: rawptr, r: ^Server_Request) {
 
 @(test)
 pool_lookup_reads_the_pool_without_changing_it :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 	seen := new(Facade_Seen)

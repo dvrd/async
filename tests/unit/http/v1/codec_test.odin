@@ -484,6 +484,32 @@ response_transfer_encoding_overrides_length :: proc(t: ^testing.T) {
 	}
 }
 
+// Transfer-Encoding is a list (RFC 9110 section 5.6.1): empty elements are
+// skipped, as the server does for a request, and chunked must be the only
+// coding.
+@(test)
+response_transfer_encoding_is_read_as_a_list :: proc(t: ^testing.T) {
+	for wire in ([]string {
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked,\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: , chunked\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: ,\tChunked ,,\r\n\r\n",
+		}) {
+		head, consumed, error := response_header_decode(transmute([]u8)wire)
+		testing.expectf(t, error == nil && consumed == len(wire), "%q: %v", wire, error)
+		testing.expect_value(t, head.framing, Framing.Chunked)
+	}
+
+	for wire in ([]string {
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: ,\r\n\r\n",
+		}) {
+		_, _, error := response_header_decode(transmute([]u8)wire)
+		testing.expectf(t, error == .Unsupported_Transfer_Encoding, "%q: %v", wire, error)
+	}
+}
+
 // The request line alone settles whether a request can be served, so the
 // server answers it at its CRLF.
 @(test)
@@ -685,16 +711,28 @@ h1_gate_request_frames :: proc(t: ^testing.T) {
 	head, status := request_head_decode(truncated, storage[:])
 	testing.expect(t, status != .None && head.method == "", "truncated request head accepted")
 
-	raw: [http.MAX_RECEIVED_HEADER_SIZE]u8
+	// A head that fills the octet bound without ending (RFC 9112 section 3):
+	// no SP yet is a method longer than any served, 501; a request line that
+	// long is a target longer than the server parses, 414; field lines past
+	// the bound are 431. A complete head over the bound follows the same rule.
+	raw: [http.MAX_RECEIVED_HEADER_SIZE + 64]u8
 	for &c in raw {
 		c = 'A'
 	}
+	head, status = request_head_decode(string(raw[:http.MAX_RECEIVED_HEADER_SIZE]), storage[:])
+	testing.expect(t, status == .Not_Implemented && head.method == "", "oversize method accepted")
+	copy(raw[:], "GET /")
+	head, status = request_head_decode(string(raw[:http.MAX_RECEIVED_HEADER_SIZE]), storage[:])
+	testing.expect(t, status == .URI_Too_Long && head.method == "", "oversize request line accepted")
+	copy(raw[len(raw) - 13:], " HTTP/1.1\r\n\r\n")
 	head, status = request_head_decode(string(raw[:]), storage[:])
-	testing.expect(
-		t,
-		status == .Request_Header_Fields_Too_Large && head.method == "",
-		"oversize request head accepted",
-	)
+	testing.expect(t, status == .URI_Too_Long && head.method == "", "oversize complete request line accepted")
+	copy(raw[:], "GET / HTTP/1.1\r\nX: AAA")
+	head, status = request_head_decode(string(raw[:http.MAX_RECEIVED_HEADER_SIZE]), storage[:])
+	testing.expect(t, status == .Request_Header_Fields_Too_Large && head.method == "", "oversize fields accepted")
+	copy(raw[len(raw) - 4:], "\r\n\r\n")
+	head, status = request_head_decode(string(raw[:]), storage[:])
+	testing.expect(t, status == .Request_Header_Fields_Too_Large && head.method == "", "oversize complete head accepted")
 
 	head, status = request_head_decode("GET /index HTTP/1.1\r\nHost: example.test\r\n\r\n", storage[:])
 	testing.expect(t, status == .None && head.method == "GET" && head.path == "/index" && !head.chunked)
@@ -1666,6 +1704,63 @@ request_profile_upgrade_rules :: proc(t: ^testing.T) {
 	)
 }
 
+// The connection-specific fields follow the rule HTTP/2 and HTTP/3 apply
+// (RFC 9113 section 8.2.2, RFC 9114 section 4.2), so a request valid for one
+// protocol is valid for the three: Keep-Alive and Proxy-Connection are
+// reserved like Connection and Upgrade (RFC 9110 section 7.6.1 lists them);
+// TE is admitted with the one value trailers, in any case (RFC 9112 section
+// 7), and the encoder then lists TE in Connection (RFC 9110 section 10.1.4);
+// Expect and Trailer are ordinary fields. Before, TE, Expect and Trailer were
+// reserved and Keep-Alive and Proxy-Connection went out raw.
+@(test)
+request_validate_connection_specific_fields :: proc(t: ^testing.T) {
+	for sample in ([]struct {
+			header: http.Header,
+			kind:   http.HTTP_Error,
+		} {
+			{{"TE", "trailers"}, .None},
+			{{"te", "Trailers"}, .None},
+			{{"TE", " trailers "}, .None},
+			{{"TE", "gzip"}, .Reserved_Header},
+			{{"TE", "trailers, gzip"}, .Reserved_Header},
+			{{"Expect", "100-continue"}, .None},
+			{{"Trailer", "X-Checksum"}, .None},
+			{{"Keep-Alive", "timeout=5"}, .Reserved_Header},
+			{{"Proxy-Connection", "keep-alive"}, .Reserved_Header},
+			{{"Host", "example.test"}, .Reserved_Header},
+			{{"Connection", "close"}, .Reserved_Header},
+			{{"Upgrade", "h2c"}, .Reserved_Header},
+			{{"Transfer-Encoding", "chunked"}, .Reserved_Header},
+			{{"Content-Length", "0"}, .Reserved_Header},
+		}) {
+		error := request_validate({url = "http://example.test/", headers = {sample.header}})
+		testing.expectf(t, error == sample.kind, "%v: %v, want %v", sample.header, error, sample.kind)
+	}
+
+	buffer: [512]u8
+	request := http.Request {
+		method  = .GET,
+		url     = "http://example.test/",
+		headers = {{"TE", "trailers"}, {"Expect", "100-continue"}},
+	}
+	n, error := request_encode_profile(buffer[:], request, .Keep_Alive, {})
+	testing.expect_value(t, error, nil)
+	testing.expect_value(
+		t,
+		string(buffer[:n]),
+		"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: keep-alive, TE\r\n" +
+		"Accept-Encoding: identity\r\nTE: trailers\r\nExpect: 100-continue\r\n\r\n",
+	)
+	n, error = request_encode_profile(buffer[:], request, .Close, {})
+	testing.expect_value(t, error, nil)
+	testing.expect(t, strings.contains(string(buffer[:n]), "\r\nConnection: close, TE\r\n"), "close lists TE")
+	// Without TE the Connection field is as before.
+	request.headers = {{"Expect", "100-continue"}}
+	n, error = request_encode_profile(buffer[:], request, .Keep_Alive, {})
+	testing.expect_value(t, error, nil)
+	testing.expect(t, strings.contains(string(buffer[:n]), "\r\nConnection: keep-alive\r\n"), "no TE, no option")
+}
+
 // Accept-Encoding follows the coding set; identity is always listed, and the
 // legacy enum forms write what they wrote before.
 @(test)
@@ -1696,6 +1791,27 @@ request_profile_accept_encoding_set :: proc(t: ^testing.T) {
 		testing.expect(t, e == nil && f == nil)
 		testing.expect(t, x == y && bytes.equal(a[:x], b[:y]))
 	}
+}
+
+// A padded value goes out trimmed, as from every other encoder of a field
+// section (http.header_value_trim).
+@(test)
+response_head_encode_trims_field_values :: proc(t: ^testing.T) {
+	buffer: [256]u8
+	head := http.Response_Head {
+		status         = 200,
+		content_length = 0,
+		headers        = []http.Header{{"X-Trace", " \tabc \t"}, {"X-Blank", "  "}},
+	}
+	n, error := response_head_encode(buffer[:], head)
+	testing.expect_value(t, error, nil)
+	testing.expect(t, strings.contains(string(buffer[:n]), "\r\nX-Trace: abc\r\nX-Blank: \r\n"), string(buffer[:n]))
+	// The size pass counts the trimmed value: a destination of exactly that
+	// size takes the head.
+	exact := make([]u8, n, context.temp_allocator)
+	again, exact_error := response_head_encode(exact, head)
+	testing.expect(t, exact_error == nil && again == n)
+	free_all(context.temp_allocator)
 }
 
 // Every head response_head_encode accepts is one the decoder reads: the field

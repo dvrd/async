@@ -4,6 +4,7 @@ package http3
 // drives again, and acknowledges them together; and it reports more to do
 // when its pushed upload ran dry on a step, so its owner can refill it.
 
+import "core:sync"
 import "core:testing"
 import "core:time"
 
@@ -25,7 +26,7 @@ nb_trickle_next :: proc(data: rawptr, dst: []u8) -> (int, Upload_Status) {
 }
 
 // Steps x until its request is on the wire and a step finds the lane idle.
-nb_settle :: proc(x: ^Pool_Exchange, budget: time.Duration = 5 * time.Second) -> bool {
+nb_settle :: proc(x: ^Pool_Exchange, budget: time.Duration = E2E_EXCHANGE_WAIT) -> bool {
 	until := time.time_add(time.now(), budget)
 	for time.diff(time.now(), until) > 0 {
 		done, idle, _ := pool_exchange_step(x)
@@ -48,7 +49,6 @@ nb_settle :: proc(x: ^Pool_Exchange, budget: time.Duration = 5 * time.Second) ->
 // silent while it waits.
 @(test)
 nonblocking_lane_is_not_idle_when_its_upload_ran_dry :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 	if !e2e_start(t, f) {
@@ -74,7 +74,7 @@ nonblocking_lane_is_not_idle_when_its_upload_ran_dry :: proc(t: ^testing.T) {
 		upload    = &upload,
 	}
 	x: Pool_Exchange
-	deadline := time.time_add(time.now(), 10 * time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	roots := f.roots.roots[:f.roots.count]
 	begun := pool_exchange_begin(pool, &x, e2e_endpoint(f), "synthetic.invalid", request, roots, deadline, false, nil)
 	if !testing.expectf(t, begun == .None, "begin: %v", begun) {
@@ -101,7 +101,6 @@ nonblocking_lane_is_not_idle_when_its_upload_ran_dry :: proc(t: ^testing.T) {
 // ACK for each.
 @(test)
 nonblocking_lane_takes_in_waiting_datagrams_together :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 	if !e2e_start(t, f) {
@@ -118,7 +117,7 @@ nonblocking_lane_takes_in_waiting_datagrams_together :: proc(t: ^testing.T) {
 		authority = "synthetic.invalid",
 	}
 	x: Pool_Exchange
-	deadline := time.time_add(time.now(), 10 * time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	roots := f.roots.roots[:f.roots.count]
 	begun := pool_exchange_begin(pool, &x, e2e_endpoint(f), "synthetic.invalid", request, roots, deadline, false, nil)
 	if !testing.expectf(t, begun == .None, "begin: %v", begun) {
@@ -136,8 +135,46 @@ nonblocking_lane_takes_in_waiting_datagrams_together :: proc(t: ^testing.T) {
 		return
 	}
 
-	// The server's flight waits on the socket.
-	time.sleep(100 * time.Millisecond)
+	// The server's flight waits on the socket: the server has sent at least
+	// two more 1-RTT packets than when the request went out (its congestion
+	// window allows ten before any ACK), and the client's socket holds them.
+	// A fixed 100 ms was not always enough for the server's thread to run.
+	// The server's 1-RTT packets so far, and its octets in flight: the client
+	// acknowledges nothing until it is pumped again, so what the server sent
+	// since only adds to them.
+	server_sent :: proc(f: ^E2E) -> (packets: u64, octets: int) {
+		sync.lock(&f.lock)
+		defer sync.unlock(&f.lock)
+
+		for peer in f.listener.peers {
+			if peer != nil && !peer.dead {
+				packets = max(packets, peer.transport.model.spaces[2].next_send)
+				octets = max(octets, peer.transport.model.bytes_in_flight)
+			}
+		}
+
+		return
+	}
+
+	sent_before, octets_before := server_sent(f)
+	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+	// Sent is not yet in the client's socket: macOS hands a loopback
+	// datagram to the receiving socket from its own input thread, which a
+	// loaded host runs late, so the pump below found nothing (0 taken, 1 of
+	// 100 at load 300, on develop too). The socket's queue is waited for as
+	// well: the kernel counts at least a datagram's octets for each, so it
+	// holds everything the server sent since once it counts as much.
+	for time.diff(time.now(), until) > 0 {
+		sent, octets := server_sent(f)
+		if sent >= sent_before + 2 && batch_test_queued_units(c.socket) >= octets - octets_before {
+			break
+		}
+		time.sleep(time.Millisecond)
+	}
+
+	sent_after, octets_after := server_sent(f)
+	testing.expectf(t, sent_after >= sent_before + 2, "the server sent %d packets of its flight", sent_after - sent_before)
+	testing.expectf(t, batch_test_queued_units(c.socket) >= octets_after - octets_before, "the client's socket holds what the server sent")
 	before_in := c.datagrams_in
 	before_sent := c.transport.model.spaces[2].next_send
 	testing.expect(t, client_pump(c) && !c.dead)

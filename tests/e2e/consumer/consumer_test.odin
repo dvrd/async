@@ -20,6 +20,10 @@ CERT :: #load("../../testdata/credentials/rsa2048-valid.pem")
 KEY :: #load("../../testdata/credentials/rsa2048.pem")
 SERVER_NAME :: "synthetic.invalid"
 BODY_BYTES :: 30000
+// Each side's wait for the other's Close and end. The default (a second) is
+// a judgement on the peer; here it is only a hang guard, so a host that stalls
+// a task for longer still sees the exchange complete.
+WS_CLOSE_GUARD :: 20 * time.Second
 
 // ---- The server side ----
 
@@ -94,6 +98,7 @@ handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawpt
 	case "/ws":
 		// An echo session over whichever protocol carried the request.
 		config := async.WS_Session_Config {
+			close_timeout = WS_CLOSE_GUARD,
 			events = {on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
 					_ = async.ws_session_message_send(s, message.kind, message.payload)
 				}},
@@ -578,7 +583,7 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 			config := async.WS_Dial_Config {
 				dial    = wsc_dial(c),
 				options = wsc_options(c),
-				session = {events = wsc_events(c)},
+				session = {events = wsc_events(c), close_timeout = WS_CLOSE_GUARD},
 			}
 			if error := async.ws_dial_begin(&c.dial, &c.task, &c.stream, config); error != nil {
 				c.error, c.failed = error, true
@@ -645,7 +650,7 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 			c.h2_on = true
 		}
 		if !c.connected && !c.ended {
-			error := async.ws_connect_h2(&c.h2, &c.x, wsc_options(c), &c.session, {events = wsc_events(c)})
+			error := async.ws_connect_h2(&c.h2, &c.x, wsc_options(c), &c.session, {events = wsc_events(c), close_timeout = WS_CLOSE_GUARD})
 			if error == .Pending {
 				return async.h2_client_resume(&c.h2)
 			}
@@ -671,7 +676,7 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 	case .H3:
 		if !c.started {
 			c.started = true
-			error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, wsc_options(c), wsc_dial(c), &c.session, {events = wsc_events(c)})
+			error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, wsc_options(c), wsc_dial(c), &c.session, {events = wsc_events(c), close_timeout = WS_CLOSE_GUARD})
 			if error != nil {
 				c.error, c.failed = error, true
 				return .Done

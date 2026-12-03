@@ -269,20 +269,19 @@ tcp_transport_cleared_write_deadline_is_unbounded :: proc(t: ^testing.T) {
 }
 
 // End to end: dial_until bounds the handshake, then a read with no deadline
-// waits as long as the peer takes (1.5 s here, past what was left of the
-// handshake's bound).
+// waits as long as the peer takes, past what was left of the handshake's
+// bound.
 //
-// Under the address sanitizer, beside the rest of the package's tests on a
-// loaded runner, the handshake can take seconds (more than 3.2 s on a Linux
-// VM with 8 cores and 16 busy loops), so both times scale together. The
-// peer's delay starts after the dial returned, and what the handshake left on
-// the socket is less than the whole bound, so a delay longer than the bound
-// outlives that leftover timeout in either build.
-TRD_SCALE :: 10 when .Address in ODIN_SANITIZER_FLAGS else 1
-TRD_HANDSHAKE_BOUND :: TRD_SCALE * 800 * time.Millisecond
-TRD_PEER_DELAY :: TRD_SCALE * 1500 * time.Millisecond
-#assert(TRD_PEER_DELAY > TRD_HANDSHAKE_BOUND)
-TRD_FAIL_TIMEOUT :: max(30 * time.Second, 2 * (TRD_HANDSHAKE_BOUND + TRD_PEER_DELAY))
+// The bound is a hang guard, generous for a loaded host (a handshake beside
+// the rest of the package's tests took more than 3.2 s under the address
+// sanitizer on a Linux VM with 8 cores and 16 busy loops, and more than
+// 800 ms on a Mac at a load of 300), so the test takes as long as the
+// bound. The peer answers only once the bound has passed, half a second
+// after it, measured from the dial's start: a read that inherited the
+// handshake's deadline would time out first.
+TRD_HANDSHAKE_BOUND :: 20 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 5 * time.Second
+TRD_PAST_BOUND :: 500 * time.Millisecond
+TRD_FAIL_TIMEOUT :: 3 * TRD_HANDSHAKE_BOUND
 
 @(test)
 tls_read_without_deadline_after_dial_until :: proc(t: ^testing.T) {
@@ -304,9 +303,15 @@ tls_read_without_deadline_after_dial_until :: proc(t: ^testing.T) {
 		socket_test_join(&server)
 		return
 	}
-	th := thread.create_and_start_with_poly_data(conn, proc(c: ^Conn) {
-		time.sleep(TRD_PEER_DELAY)
-		_, _ = write(c, transmute([]u8)string("ping"))
+	// The peer's delay ends half a second past the handshake's bound.
+	Late_Ping :: struct {
+		conn:  ^Conn,
+		delay: time.Duration,
+	}
+	late := Late_Ping{conn, TRD_HANDSHAKE_BOUND + TRD_PAST_BOUND - time.tick_since(dial_began)}
+	th := thread.create_and_start_with_poly_data(&late, proc(l: ^Late_Ping) {
+		time.sleep(l.delay)
+		_, _ = write(l.conn, transmute([]u8)string("ping"))
 	})
 	began := time.tick_now()
 	reply: [16]u8

@@ -2,6 +2,7 @@
 package async_runtime
 
 import "core:net"
+import kq "core:sys/kqueue"
 import "core:sys/posix"
 import "core:testing"
 import "core:time"
@@ -117,4 +118,129 @@ kqueue_reused_dup_number_attaches_again :: proc(t: ^testing.T) {
 	testing.expect_value(t, sent, 1)
 	testing.expect_value(t, send_error, nil)
 	testing.expect(t, .Read in kqueue_collect(t, &r, second, {.Read}))
+}
+
+kqueue_test_socket_pair :: proc(t: ^testing.T) -> (client, peer: net.TCP_Socket, valid: bool) {
+	fds: [2]posix.FD
+	if !testing.expect_value(t, posix.socketpair(.UNIX, .STREAM, posix.Protocol(0), &fds), .OK) do return
+	client = net.TCP_Socket(fds[0])
+	peer = net.TCP_Socket(fds[1])
+	return client, peer, true
+}
+
+@(test)
+kqueue_closed_peer_is_reported_as_readiness :: proc(t: ^testing.T) {
+	first, first_peer, first_valid := kqueue_test_socket_pair(t)
+	if !first_valid do return
+	defer net.close(first)
+	defer net.close(first_peer)
+	second, second_peer, second_valid := kqueue_test_socket_pair(t)
+	if !second_valid do return
+	defer net.close(second)
+	defer net.close(second_peer)
+	r := Reactor {
+		kernel  = -1,
+		wake_fd = -1,
+	}
+	if !testing.expect_value(t, reactor_kernel_init(&r), nil) do return
+	defer reactor_kernel_destroy(&r)
+	first_token := u64(0x1_0000_0001)
+	second_token := u64(0x2_0000_0002)
+	if !testing.expect_value(t, reactor_kernel_attach(&r, first, first_token), nil) do return
+	if !testing.expect_value(t, reactor_kernel_attach(&r, second, second_token), nil) do return
+	net.close(first_peer)
+	first_peer = -1
+	events: [128]Ready_Event
+	count, error := reactor_kernel_wait(&r, events[:], time.Second)
+	if !testing.expect_value(t, error, nil) do return
+	first_read := false
+	for event in events[:count] {
+		if event.token == first_token && .Read in event.directions {
+			first_read = true
+		}
+	}
+	testing.expect(t, first_read, "closed peer did not report Read readiness for its socket")
+}
+
+@(test)
+kqueue_refused_connect_is_not_ev_error :: proc(t: ^testing.T) {
+	r := Reactor {
+		kernel  = -1,
+		wake_fd = -1,
+	}
+	if !testing.expect_value(t, reactor_kernel_init(&r), nil) do return
+	defer reactor_kernel_destroy(&r)
+	socket := posix.socket(.INET, .STREAM, .TCP)
+	if !testing.expect(t, socket >= 0) do return
+	defer posix.close(socket)
+	flags := posix.fcntl(socket, .GETFL)
+	if !testing.expect(t, posix.fcntl(socket, .SETFL, flags | posix.O_NONBLOCK) >= 0) do return
+	address := posix.sockaddr_in {
+		sin_family = .INET,
+		sin_port   = 1,
+		sin_addr   = {s_addr = 0x7f000001},
+	}
+	when ODIN_OS == .Darwin {
+		address.sin_len = u8(size_of(address))
+	}
+	connected := posix.connect(socket, cast(^posix.sockaddr)&address, posix.socklen_t(size_of(address)))
+	if connected != .OK && posix.get_errno() != .EINPROGRESS {
+		return
+	}
+	token := u64(0x1_0000_0001)
+	if !testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(socket), token), nil) do return
+	events: [128]kq.KEvent
+	timeout := posix.timespec {
+		tv_sec = 1,
+	}
+	count, error := reactor_kevent(&r, nil, events[:], &timeout)
+	if !testing.expect_value(t, error, nil) do return
+	for event in events[:count] {
+		testing.expect(t, !(uintptr(event.udata) == uintptr(token) && .Error in event.flags))
+	}
+}
+
+@(test)
+kqueue_closed_descriptor_reports_nothing :: proc(t: ^testing.T) {
+	r := Reactor {
+		kernel  = -1,
+		wake_fd = -1,
+	}
+	if !testing.expect_value(t, reactor_kernel_init(&r), nil) do return
+	defer reactor_kernel_destroy(&r)
+	closed, peer, valid := kqueue_test_socket_pair(t)
+	if !valid do return
+	defer net.close(peer)
+	token := u64(0x2_0000_0002)
+	if !testing.expect_value(t, reactor_kernel_attach(&r, closed, token), nil) do return
+	net.close(closed)
+	events: [128]kq.KEvent
+	timeout := posix.timespec {
+		tv_nsec = i64(100 * time.Millisecond),
+	}
+	count, error := reactor_kevent(&r, nil, events[:], &timeout)
+	if !testing.expect_value(t, error, nil) do return
+	for event in events[:count] {
+		testing.expect(t, uintptr(event.udata) != uintptr(token))
+	}
+}
+
+@(test)
+kqueue_rejected_changelist_entry_is_ev_error :: proc(t: ^testing.T) {
+	r := Reactor {
+		kernel  = -1,
+		wake_fd = -1,
+	}
+	if !testing.expect_value(t, reactor_kernel_init(&r), nil) do return
+	defer reactor_kernel_destroy(&r)
+	bogus := [1]kq.KEvent{{ident = 999999, filter = .Read, flags = {.Add}}}
+	events: [128]kq.KEvent
+	timeout: posix.timespec
+	count, error := reactor_kevent(&r, bogus[:], events[:], &timeout)
+	if !testing.expect_value(t, error, nil) do return
+	rejected := false
+	for event in events[:count] {
+		rejected ||= .Error in event.flags
+	}
+	testing.expect(t, rejected)
 }

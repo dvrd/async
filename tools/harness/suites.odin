@@ -12,7 +12,36 @@ import "core:time"
 // checkout. The staged src/ provides the shared:async self-imports; every
 // other shared:<dependency> is copied from the shared collection.
 LIBRARY :: "async"
-SUITE_TIMEOUT :: 300 * time.Second
+// A suite's deadline is a hang guard, not a speed bound, so it is counted in
+// the CPU time its process group uses (SUITE_CPU_BUDGET), which a loaded host
+// does not inflate the way it inflates wall time: the compress unit suite
+// used 113 s of CPU in 265 s of wall time at load 420-680, and the former
+// 300 s wall-time deadline failed it under such load. The heaviest suite of a
+// full run used 134 s of CPU (compress; next e2e/async at 67 s), so the
+// budget is about seven times that. A suite that spins exhausts it; one that
+// blocks uses little CPU (an idle test runner about a quarter of a core), so
+// SUITE_HANG_LIMIT, in awake time, stops it: about seven times the slowest
+// suite measured under load, and inside CI's 60 minute job.
+SUITE_CPU_BUDGET :: 15 * time.Minute
+SUITE_HANG_LIMIT :: 30 * time.Minute
+// A sanitizer makes the code 5 to 20 times slower: under the address
+// sanitizer on CI the compress and tls unit suites used SUITE_CPU_BUDGET in
+// 4 to 5 minutes of wall time, still running their tests, and were stopped.
+// A sanitized suite gets this many times the budget; SUITE_HANG_LIMIT still
+// stops one that blocks.
+SUITE_SANITIZER_SCALE :: 4
+#assert(SUITE_SANITIZER_SCALE > 1)
+
+// The CPU budget of a suite built with flags.
+suite_cpu_budget :: proc(flags: []string) -> time.Duration {
+	for flag in flags {
+		if strings.has_prefix(flag, "-sanitize:") {
+			return SUITE_SANITIZER_SCALE * SUITE_CPU_BUDGET
+		}
+	}
+
+	return SUITE_CPU_BUDGET
+}
 
 // Packages whose unit suite holds exactly one <source>_test.odin for each
 // source file (layout_valid); the harness and load107 metrics tests have
@@ -88,16 +117,28 @@ in_package :: proc(kind: Suite_Kind) -> bool {
 	return kind == .Unit || kind == .Internal
 }
 
-// The job directory owns every temporary file of one tool invocation.
+// The job directory owns every temporary file of one tool invocation. TMPDIR
+// points at its tmp/ subdirectory for the invocation and every process it
+// starts, test runs included: two runs on one host (two worktrees, parallel
+// stress copies) then never share a scratch path, and the files a suite
+// leaves go with the job. The subdirectory keeps them apart from the staged
+// repository and the binaries beside it.
 job_directory: string
-job_begin :: proc(redirect_temporaries: bool) {
-	path, error := os.make_directory_temp("", "async-native-tools-", context.allocator)
+job_begin :: proc() {
+	temporaries: string
+	job_directory, temporaries = job_make()
+	defer delete(temporaries)
+	require(os.set_env("TMPDIR", temporaries) == nil, "temporary directory selection failed")
+}
+// job_make creates a job directory and its tmp/ subdirectory and returns both
+// paths; it reads TMPDIR but does not change it.
+job_make :: proc() -> (path, temporaries: string) {
+	error: os.Error
+	path, error = os.make_directory_temp("", "async-native-tools-", context.allocator)
 	require(error == nil, "temporary directory failed")
-	job_directory = path
-
-	if redirect_temporaries {
-		require(os.set_env("TMPDIR", path) == nil, "temporary directory selection failed")
-	}
+	temporaries = strings.concatenate({path, "/tmp"})
+	require(os.make_directory(temporaries) == nil, "temporary directory failed")
+	return
 }
 job_end :: proc() {
 	if job_directory != "" {
@@ -239,7 +280,10 @@ group_stop :: proc() {
 	posix.waitpid(group, &status, {})
 	group = 0
 }
-group_run :: proc(command: []string, directory: string, timeout: time.Duration, label: string) -> int {
+// group_run runs command in a process group of its own and waits for it: for
+// at most timeout of awake time and, when cpu_budget is positive, at most
+// cpu_budget of CPU time summed over the group's processes.
+group_run :: proc(command: []string, directory: string, timeout: time.Duration, label: string, cpu_budget: time.Duration = 0) -> int {
 	arguments := make([]cstring, len(command) + 1)
 	defer delete(arguments)
 
@@ -273,6 +317,9 @@ group_run :: proc(command: []string, directory: string, timeout: time.Duration, 
 	group = pid
 	until := now_ns() + i64(timeout)
 	status: i32
+	used := make(map[posix.pid_t]i64)
+	defer delete(used)
+	sampled := now_ns()
 
 	for {
 		if posix.waitpid(pid, &status, {.NOHANG}) == pid {
@@ -286,9 +333,25 @@ group_run :: proc(command: []string, directory: string, timeout: time.Duration, 
 		}
 
 		if now_ns() > until {
-			fmt.eprintfln("Test timeout: %s", label)
+			fmt.eprintfln("Test timeout: %s ran %v without finishing", label, timeout)
 			group_stop()
 			return 124
+		}
+
+		if cpu_budget > 0 && now_ns() - sampled >= i64(time.Second) {
+			sampled = now_ns()
+			group_cpu_sample(pid, &used)
+			total: i64
+
+			for _, cpu in used {
+				total += cpu
+			}
+
+			if total > i64(cpu_budget) {
+				fmt.eprintfln("Test timeout: %s used %v of CPU without finishing", label, time.Duration(total))
+				group_stop()
+				return 124
+			}
 		}
 
 		time.sleep(20 * time.Millisecond)
@@ -1036,7 +1099,7 @@ test_main :: proc() {
 		}
 
 		fmt.printfln("Testing %s", suite.relative)
-		status := group_run(command[:], repository, SUITE_TIMEOUT, suite.relative)
+		status := group_run(command[:], repository, SUITE_HANG_LIMIT, suite.relative, suite_cpu_budget(flags[:]))
 
 		if status != 0 {
 			quit(status)
@@ -1052,7 +1115,7 @@ vet_library :: proc(directory, repository, shared: string) {
 		command := []string{compiler(), "check", directory, "-vet", "-no-entry-point", fmt.aprintf("-collection:shared=%s", shared)}
 		label := strings.trim_prefix(directory, repository)
 		fmt.printfln("Vetting %s", label)
-		status := group_run(command, repository, SUITE_TIMEOUT, strings.concatenate({"vet ", label}))
+		status := group_run(command, repository, SUITE_HANG_LIMIT, strings.concatenate({"vet ", label}), SUITE_CPU_BUDGET)
 
 		if status != 0 {
 			quit(status)

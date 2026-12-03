@@ -26,11 +26,8 @@ CLIENT_DRAIN_DATAGRAMS :: 32
 CLIENT_HANDSHAKE_WAIT :: 40 * time.Millisecond
 CLIENT_MAX_WAIT :: time.Second
 
-@(private = "file")
 EXCHANGE_HANDSHAKE :: 1
-@(private = "file")
 EXCHANGE_REQUEST :: 2
-@(private = "file")
 EXCHANGE_DONE :: 3
 
 // One request on a non-blocking pool, from pool_exchange_begin to
@@ -84,6 +81,7 @@ client_pump_once :: proc(c: ^Client) -> (alive, idle: bool) {
 // yet: the owner may have more to give it.
 client_upload_drained :: proc(c: ^Client, taken: i64) -> bool {
 	upload := c.request.upload
+
 	return c.request_queued && upload != nil && upload.next != nil && !c.upload_ended && c.upload_read != taken
 }
 
@@ -213,21 +211,23 @@ pool_exchange_begin :: proc(
 	if x == nil {
 		return .Invalid_Request
 	}
+
 	x^ = {}
-	if pool == nil ||
-	   !pool.config.nonblocking ||
-	   !client_request_valid(request) ||
-	   !idle_config_valid(pool.config.idle) ||
-	   pool.config.max_lanes < 0 ||
-	   pool.config.max_lanes > POOL_CAP {
-		return .Invalid_Request
-	}
+	if pool == nil { return .Invalid_Request }
+	if !pool.config.nonblocking { return .Invalid_Request }
+	if !client_request_valid(request) { return .Invalid_Request }
+	if !idle_config_valid(pool.config.idle) { return .Invalid_Request }
+	if pool.config.max_lanes < 0 { return .Invalid_Request }
+	if pool.config.max_lanes > POOL_CAP { return .Invalid_Request }
+
 	if request.cancel != nil && request.cancel(request.cancel_data) {
 		return .Cancelled
 	}
+
 	if len(name) == 0 || len(name) > 256 || address.port <= 0 {
 		return .Protocol
 	}
+
 	if time.diff(time.now(), deadline) <= 0 {
 		return .Deadline
 	}
@@ -235,10 +235,12 @@ pool_exchange_begin :: proc(
 	x.request = request
 	x.holder = holder
 	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, false, reuse_only, holder)
+
 	if admit_error != .None {
 		x^ = {}
 		return admit_error
 	}
+
 	x.slot = slot
 	x.client = slot.client
 	context.allocator = pool_allocator(pool)
@@ -251,11 +253,13 @@ pool_exchange_begin :: proc(
 		if initial.session_cache == nil {
 			initial.session_cache = &pool.sessions
 		}
+
 		if !client_start_open(c, address, name, roots, deadline, &initial, pool.config.idle, true) {
 			error := client_record_failure(c, .Network)
 			pool_exchange_end(x)
 			return error
 		}
+
 		x.phase = EXCHANGE_HANDSHAKE
 		return .None
 	}
@@ -267,9 +271,21 @@ pool_exchange_begin :: proc(
 		pool_exchange_end(x)
 		return error
 	}
+
 	x.phase = EXCHANGE_REQUEST
 
 	return .None
+}
+
+// Moves the exchange's deadline: the lane's request bound from now on. A
+// caller that bounded the request until its head lifts the bound once the
+// head arrived.
+pool_exchange_deadline :: proc(x: ^Pool_Exchange, deadline: time.Time) {
+	if x == nil || x.client == nil {
+		return
+	}
+
+	x.client.deadline = deadline
 }
 
 // Moves the exchange on without waiting: done once the response is complete
@@ -279,6 +295,7 @@ pool_exchange_step :: proc(x: ^Pool_Exchange) -> (done, idle: bool, error: Clien
 	if x == nil || x.client == nil {
 		return true, true, .Invalid_Request
 	}
+
 	c := x.client
 
 	if x.phase == EXCHANGE_DONE {
@@ -287,25 +304,31 @@ pool_exchange_step :: proc(x: ^Pool_Exchange) -> (done, idle: bool, error: Clien
 
 	if x.phase == EXCHANGE_HANDSHAKE {
 		alive, quiet := client_pump_once(c)
+
 		if !alive {
 			x.phase = EXCHANGE_DONE
 			return true, true, client_record_failure(c, .Network)
 		}
+
 		if !c.authed {
 			return false, quiet, .None
 		}
+
 		if !client_request_open(c, x.request, c.deadline) {
 			x.phase = EXCHANGE_DONE
 			return true, true, client_record_failure(c, .Protocol)
 		}
+
 		x.phase = EXCHANGE_REQUEST
 	}
 
 	alive, quiet := client_pump_once(c)
+
 	if c.response_ready {
 		x.phase = EXCHANGE_DONE
 		return true, true, c.err
 	}
+
 	if !alive {
 		x.phase = EXCHANGE_DONE
 		return true, true, client_record_failure(c, .Network)
@@ -321,7 +344,9 @@ pool_exchange_end :: proc(x: ^Pool_Exchange) {
 	if x == nil {
 		return
 	}
+
 	c := x.client
+
 	if c != nil && !c.dead {
 		if c.request_queued && !c.response_ready && c.adopted {
 			if stream := client_stream(c, c.want_id); stream != nil {
@@ -329,18 +354,22 @@ pool_exchange_end :: proc(x: ^Pool_Exchange) {
 				client_drive(c)
 			}
 		}
+
 		client_request_abandon(c)
 	}
+
 	if c != nil {
 		c.request_queued = false
 		c.request = {}
 	}
+
 	if slot := x.slot; slot != nil && x.holder != nil && slot.holder == x.holder && slot.holds > 0 {
 		slot.holds -= 1
 		if slot.holds == 0 {
 			slot.holder = nil
 		}
 	}
+
 	x^ = {}
 }
 
@@ -364,14 +393,18 @@ pool_connect_begin :: proc(
 	if pool == nil || !pool.config.nonblocking || tunnel == nil || tunnel.owner != nil {
 		return .Invalid_Request
 	}
+
 	fields: [64]Field
 	if _, checked := pool_connect_check(address, name, request, deadline, fields[:]); checked != .None {
 		return checked
 	}
+
 	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, true, reuse_only, holder)
+
 	if admit_error != .None {
 		return admit_error
 	}
+
 	context.allocator = pool_allocator(pool)
 	c := slot.client
 	tunnel^ = {
@@ -381,7 +414,7 @@ pool_connect_begin :: proc(
 		slot    = slot,
 		holder  = holder,
 		// No stream yet: an id no stream has, past any GOAWAY boundary.
-		stream  = {id = max(u64)},
+		stream  = { id = max(u64) },
 	}
 
 	if !reuse {
@@ -396,32 +429,38 @@ pool_connect_begin :: proc(
 			session_cache               = request.session_cache,
 			receive_buffer_bytes        = pool.config.receive_buffer_bytes,
 		}
+
 		if open_request.session_cache == nil {
 			open_request.session_cache = &pool.sessions
 		}
+
 		if !client_start_open(c, address, name, roots, deadline, &open_request, pool.config.idle, true) {
 			error := client_record_failure(c, .Network)
 			client_connect_release(tunnel)
 			tunnel^ = {}
 			return error
 		}
+
 	} else if !c.request_queued {
 		// An exchange in flight on the lane keeps its own deadline.
 		c.deadline = deadline
 	}
 
 	entry := -1
+
 	for t, i in c.tunnels {
 		if t == nil {
 			entry = i
 			break
 		}
 	}
+
 	if entry < 0 {
 		client_connect_release(tunnel)
 		tunnel^ = {}
 		return .Capacity
 	}
+
 	c.tunnels[entry] = tunnel
 
 	return .None
@@ -436,9 +475,11 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 	if t == nil {
 		return false, true, .Invalid_Request
 	}
+
 	if t.owner == nil {
 		return client_connect_left(t)
 	}
+
 	c := t.owner
 
 	if time.diff(time.now(), deadline) <= 0 && (t.opening || !t.ready) {
@@ -451,32 +492,40 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 		if c.authed && !c.request_queued {
 			c.deadline = time.time_add(time.now(), time.Second)
 		}
+
 		alive, quiet := client_pump_once(c)
+
 		if !alive || t.owner == nil {
 			failure := client_connect_record_failure(t, client_record_failure(c, .Network))
 			client_connect_abort(t)
 			return false, true, failure
 		}
+
 		if t.ready && t.error != .None {
 			// Turned away (GOAWAY) before its stream opened.
 			failure := t.error
 			client_connect_abort(t)
 			return true, true, failure
 		}
+
 		if !c.adopted || !client_connect_settings(c) {
 			return false, quiet, .None
 		}
+
 		fields: [64]Field
-		count, checked := pool_connect_check({port = 1}, "-", t.request, deadline, fields[:])
+		count, checked := pool_connect_check({ port = 1 }, "-", t.request, deadline, fields[:])
+
 		if checked == .None {
 			checked = client_connect_start(c, t, fields[:count])
 		}
+
 		t.request = {}
 		if checked != .None {
 			failure := client_connect_record_failure(t, checked)
 			client_connect_abort(t)
 			return false, true, failure
 		}
+
 		return false, false, .None
 	}
 
@@ -489,6 +538,7 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 	if t.owner == nil {
 		return client_connect_left(t)
 	}
+
 	if !alive {
 		failure := client_connect_record_failure(t, client_record_failure(c, .Network))
 		client_connect_abort(t)
@@ -501,7 +551,9 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 			client_connect_abort(t)
 			return false, true, failure
 		}
+
 		failure := Client_Error.None
+
 		if t.error != .None && t.stream.cancelled {
 			failure = t.error
 		} else if t.stream.cancelled {
@@ -509,11 +561,13 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 		} else if t.stream.failed {
 			failure = .Protocol
 		}
+
 		if failure != .None {
 			failure = client_connect_record_failure(t, failure)
 			client_connect_abort(t)
 			return false, true, failure
 		}
+
 		if !t.ready {
 			return false, quiet, .None
 		}
@@ -535,9 +589,11 @@ client_connect_left :: proc(t: ^Client_Connect) -> (ready, idle: bool, error: Cl
 	if client_connect_draining(t) {
 		return true, true, .None
 	}
+
 	if t.error != .None {
 		return t.ready, true, t.error
 	}
+
 	return t.ready, true, .Cancelled
 }
 
@@ -550,6 +606,7 @@ client_connect_lane_timer :: proc(c: ^Client) {
 	if c.request_queued {
 		return
 	}
+
 	c.deadline = time.time_add(time.now(), time.Second)
 	c.request.cancel = nil
 	c.request.cancel_data = nil

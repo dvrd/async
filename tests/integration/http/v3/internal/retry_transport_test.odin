@@ -4,6 +4,7 @@ import "core:crypto"
 import "core:crypto/x25519"
 import "shared:async/tls"
 import "core:fmt"
+import "core:log"
 import "core:net"
 import "shared:async/quic"
 import "core:os"
@@ -16,7 +17,7 @@ Retry_Probe :: struct {
 	calls: int,
 }
 Retry_Server :: struct {
-	listener: Listener,
+	listener: Server,
 	stop:     bool,
 }
 retry_test_store :: proc(t: ^testing.T) -> ^tls.Certificate {
@@ -53,7 +54,6 @@ h3_retry_loss_repeated_retry_and_token_initial_recover :: proc(t: ^testing.T) {
 	retry_test_loopback(t, true)
 }
 retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
-	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	tokens: quic.Retry_Tokens
@@ -122,7 +122,7 @@ retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 
 	if loss {
@@ -167,7 +167,8 @@ retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
 }
 @(test)
 h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 12 * time.Second)
+	// curl's --max-time is 90 s for each of its runs, a hang guard.
+	testing.set_fail_timeout(t, 240 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return
@@ -201,9 +202,13 @@ h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) 
 		}
 	})
 	defer thread.destroy(worker)
-	output, error := os.open(temp_path("webtools-h3-retry-curl.txt"), {.Read, .Write, .Create, .Trunc})
+	// The listener's port names the file: another run of this suite on the
+	// host shares the temporary directory, and its O_TRUNC must not empty this one.
+	output_path := temp_path(fmt.tprintf("webtools-h3-retry-curl-%d.txt", port))
+	defer os.remove(output_path)
+	output, error := os.open(output_path, {.Read, .Write, .Create, .Trunc})
 
-	if !testing.expect(t, error == nil) {
+	if !testing.expectf(t, error == nil, "open %s: %v", output_path, error) {
 		sync.atomic_store(&server.stop, true)
 		thread.join(worker)
 		return
@@ -219,7 +224,9 @@ h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) 
 				"--noproxy",
 				"*",
 				"--max-time",
-				"8",
+				"90",
+				"--connect-timeout",
+				"60",
 				"-sS",
 				url,
 			},
@@ -290,7 +297,7 @@ h3_retry_invalid_tokens_never_allocate_peer_state :: proc(t: ^testing.T) {
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)
-	server := new(Listener)
+	server := new(Server)
 	defer free(server)
 	server.config = {
 		endpoint    = {net.IP4_Loopback, 0},
@@ -324,7 +331,7 @@ h3_retry_invalid_tokens_never_allocate_peer_state :: proc(t: ^testing.T) {
 	sent, se := net.send_udp(client, packet[:n], {net.IP4_Loopback, port})
 	assert(se == nil && sent == n)
 	received: [1200]u8
-	rn, re := retry_test_poll(server, client, received[:])
+	rn, re := retry_test_poll(server, client, received[:], RETRY_TEST_REPLY_WAIT)
 
 	if !testing.expect(t, re == nil && rn > 0) {
 		return
@@ -376,7 +383,7 @@ h3_retry_expired_token_is_closed_with_invalid_token :: proc(t: ^testing.T) {
 	issued_at := time.to_unix_seconds(time.now()) - 100
 	assert(quic.retry_tokens_init(&tokens, secret[:], 17, 30, issued_at) == .None)
 	defer quic.retry_tokens_destroy(&tokens)
-	server := new(Listener)
+	server := new(Server)
 	defer free(server)
 	server.config = {
 		endpoint             = {net.IP4_Loopback, 0},
@@ -411,7 +418,7 @@ h3_retry_expired_token_is_closed_with_invalid_token :: proc(t: ^testing.T) {
 	assert(n == 1200)
 	_, _ = net.send_udp(client, packet[:n], {net.IP4_Loopback, port})
 	received: [1200]u8
-	rn, re := retry_test_poll(server, client, received[:])
+	rn, re := retry_test_poll(server, client, received[:], RETRY_TEST_REPLY_WAIT)
 
 	if !testing.expect(t, re == nil && rn > 0) {
 		return
@@ -515,12 +522,68 @@ h3_retry_client_preserves_packet_numbers_and_hello :: proc(t: ^testing.T) {
 	testing.expect_value(t, fields.packet_number, 1)
 }
 
-retry_test_poll :: proc(server: ^Listener, socket: net.UDP_Socket, dst: []u8) -> (int, net.UDP_Recv_Error) {
-	until := time.tick_add(time.tick_now(), 100 * time.Millisecond)
+// How long retry_test_poll waits for a datagram the test expects: a hang
+// guard, which only decides how soon a listener that never answers is
+// reported. A loaded host delivers the datagram to the listener's socket,
+// or runs the stepping thread, late (up to a second measured at load 340),
+// and the listener answers within a millisecond of reading it.
+RETRY_TEST_REPLY_WAIT :: 60 * time.Second
+// How long retry_test_poll listens for a datagram the test expects never to
+// come.
+RETRY_TEST_SILENCE :: 100 * time.Millisecond
+
+// Receives one datagram that the listener server sent to socket. The test
+// sockets sit on loopback ports that another test or a parallel run may have
+// used a moment ago, so a datagram from any other source is logged and
+// dropped: a stray can neither satisfy nor fail an assertion about the
+// listener's answer. The listener's replies come from its bound port.
+listener_reply_recv :: proc(
+	server: ^Server,
+	socket: net.UDP_Socket,
+	dst: []u8,
+	loc := #caller_location,
+) -> (
+	int,
+	net.UDP_Recv_Error,
+) {
+	listening, listening_ok := listener_socket(server)
+	assert(listening_ok, "the listener is not listening", loc)
+	bound, bound_error := net.bound_endpoint(listening)
+	assert(bound_error == nil, "the listener has no bound endpoint", loc)
+
+	for {
+		n, from, error := net.recv_udp(socket, dst)
+
+		if error != nil || n <= 0 || from.port == bound.port {
+			return n, error
+		}
+
+		log.warnf(
+			"ignored a %d-byte datagram from %s: the listener is at port %d",
+			n,
+			net.endpoint_to_string(from, context.temp_allocator),
+			bound.port,
+			location = loc,
+		)
+	}
+}
+
+// Steps the listener until a datagram from it reaches socket, for at most
+// within.
+retry_test_poll :: proc(
+	server: ^Server,
+	socket: net.UDP_Socket,
+	dst: []u8,
+	within := RETRY_TEST_SILENCE,
+) -> (
+	int,
+	net.UDP_Recv_Error,
+) {
+	until := time.tick_add(time.tick_now(), within)
 
 	for {
 		listener_step(server)
-		n, _, error := net.recv_udp(socket, dst)
+		n, error := listener_reply_recv(server, socket, dst)
 
 		if error == nil && n > 0 {
 			return n, nil
@@ -594,7 +657,6 @@ retry_cancel_after_retry :: proc(data: rawptr) -> bool {
 }
 @(test)
 h3_retry_cancellation_is_observed_before_application_request :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	tokens: quic.Retry_Tokens
@@ -647,7 +709,7 @@ h3_retry_cancellation_is_observed_before_application_request :: proc(t: ^testing
 			cancel_data = &cancel,
 		},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
@@ -684,7 +746,7 @@ h3_short_original_destination_is_dropped_without_state :: proc(t: ^testing.T) {
 	for with_retry in ([2]bool{false, true}) {
 		for odcid in ([2]string{"7-bytes", "8-bytes!"}) {
 			tokens: quic.Retry_Tokens
-			server := new(Listener)
+			server := new(Server)
 			defer free(server)
 			server.config = {
 				endpoint             = {net.IP4_Loopback, 0},
@@ -711,7 +773,44 @@ h3_short_original_destination_is_dropped_without_state :: proc(t: ^testing.T) {
 			sent, se := net.send_udp(client, packet[:], {net.IP4_Loopback, port})
 			assert(se == nil && sent == 1200)
 			received: [1500]u8
-			rn, _ := retry_test_poll(server, client, received[:])
+			rn := 0
+
+			// The listener takes the datagram in and finds its socket empty:
+			// whatever it answers on that datagram is sent by then. Then an
+			// answer is waited for (8 bytes) or found absent (7 bytes). The
+			// bounds are hang guards: the listener's step does not take 100
+			// ms when it is scheduled, but under load it may not be.
+			guard := time.tick_add(time.tick_now(), 5 * time.Second)
+			taken := false
+
+			for time.tick_diff(time.tick_now(), guard) > 0 {
+				_, consumed, _ := quic.listener_step_once(&server.ln, true)
+
+				if taken && !consumed {
+					break
+				}
+
+				taken ||= consumed
+			}
+
+			testing.expectf(t, taken, "retry %v: the listener never took the Initial in", with_retry)
+
+			for time.tick_diff(time.tick_now(), guard) > 0 {
+				n, _, re := net.recv_udp(client, received[:])
+
+				if re == nil && n > 0 {
+					rn = n
+					break
+				}
+
+				if len(odcid) < 8 {
+					break
+				}
+
+				listener_step(server)
+				thread.yield()
+			}
+
 			peers := 0
 			for p in server.peers {
 				if p != nil {

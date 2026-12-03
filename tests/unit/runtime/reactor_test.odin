@@ -2,6 +2,8 @@
 package async_runtime
 
 import "base:intrinsics"
+import "base:runtime"
+import "core:mem"
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -38,8 +40,8 @@ deadline_index_survives_growth_and_all_unlink_positions :: proc(t: ^testing.T) {
 		testing.expect_value(t, size_of(Waiter), 64)
 		// 328 before the scheduler gained its dedicated poller thread handle
 		// and its count of parked workers; 344 before last_error became a
-		// union.
-		testing.expect_value(t, size_of(Runtime), 336)
+		// union; 352 before the workers' temp arenas.
+		testing.expect_value(t, size_of(Runtime), 376)
 	}
 }
 
@@ -105,7 +107,7 @@ deadline_index_poll_expires_multiple_entries_without_skipping_neighbors :: proc(
 @(test)
 composed_timer_preserves_earlier_cutoff_and_io_state :: proc(t: ^testing.T) {
 	r: Runtime
-	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	assert(init(&r, {workers = 1, task_capacity = 2, io_capacity = 1}) == nil)
 	defer destroy(&r)
 	task, other: Task
 	task.io_head, other.io_head = -1, -1
@@ -115,17 +117,49 @@ composed_timer_preserves_earlier_cutoff_and_io_state :: proc(t: ^testing.T) {
 	slot := r.reactor.slots[0]
 	testing.expect_value(t, reactor_sleep(&r.reactor, &task, first + 1, true), .Pending)
 	testing.expect_value(t, task.timer_deadline, first)
-	testing.expect_value(t, r.reactor.timers, &other)
+	testing.expect_value(t, r.reactor.timer_heap[0], &task)
 	testing.expect_value(t, reactor_sleep(&r.reactor, &task, first - 1, true), .Pending)
 	testing.expect_value(t, task.timer_deadline, first - 1)
-	testing.expect_value(t, r.reactor.timers, &task)
+	testing.expect_value(t, r.reactor.timer_heap[0], &task)
 	testing.expect_value(t, r.reactor.slots[0], slot)
 	// Existing replacement semantics remain available explicitly.
 	assert(reactor_sleep(&r.reactor, &task, first + 50) == .Pending)
 	testing.expect_value(t, task.timer_deadline, first + 50)
 	reactor_prepare_task(&r.reactor, &task)
 	testing.expect(t, !task.timer_active)
-	testing.expect_value(t, r.reactor.timers, &other)
+	testing.expect_value(t, task.timer_heap_index, u32(0))
+	testing.expect_value(t, r.reactor.timer_heap[0], &other)
+}
+
+@(test)
+task_timer_heap_expires_in_order_after_indexed_removal :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 8, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	tasks: [8]Task
+	base := reactor_now(&r.reactor) + i64(time.Hour)
+	offsets := [?]i64{8, 1, 5, 2, 7, 3, 6, 4}
+
+	for &task, i in tasks {
+		task.io_head = -1
+		assert(reactor_sleep(&r.reactor, &task, base + offsets[i]) == .Pending)
+	}
+	testing.expect_value(t, r.reactor.timer_heap[0], &tasks[1])
+	reactor_prepare_task(&r.reactor, &tasks[5])
+	testing.expect(t, !tasks[5].timer_active)
+	sync.lock(&r.reactor.mu)
+	expire_timers_locked(&r.reactor, base + 4)
+	sync.unlock(&r.reactor.mu)
+
+	for &task, i in tasks {
+		if offsets[i] == 1 || offsets[i] == 2 || offsets[i] == 4 || offsets[i] == 3 {
+			testing.expect(t, !task.timer_active)
+		} else {
+			testing.expect(t, task.timer_active)
+		}
+	}
+	testing.expect_value(t, r.reactor.timer_count, 4)
+	testing.expect_value(t, r.reactor.timer_heap[0], &tasks[2])
 }
 
 @(test)
@@ -229,4 +263,79 @@ composed_timer_wakes_at_the_earliest_cutoff_then_rearms :: proc(t: ^testing.T) {
 	testing.expect(t, completed, "Later operation timer extended the protocol cutoff")
 	testing.expect_value(t, p.phase, 2)
 	testing.expect(t, time.tick_diff(p.first_tick, p.second_tick) > 0)
+}
+
+Full_Sleep_Probe :: struct {
+	r:        Runtime,
+	refusing: bool,
+	tasks:    [64]Task,
+	until:    Deadline,
+	sleeping: int,
+	done:     int,
+}
+
+@(test)
+every_admitted_task_sleeps_at_once :: proc(t: ^testing.T) {
+	p := new(Full_Sleep_Probe)
+	defer free(p)
+	// Once the runtime is up, its allocator refuses: no sleep may allocate.
+	refusing := mem.Allocator {
+		data = p,
+		procedure = proc(
+			data: rawptr,
+			mode: mem.Allocator_Mode,
+			size, alignment: int,
+			old: rawptr,
+			old_size: int,
+			location := #caller_location,
+		) -> ([]u8, mem.Allocator_Error) {
+			p := cast(^Full_Sleep_Probe)data
+			if sync.atomic_load(&p.refusing) && (mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed) {
+				return nil, .Out_Of_Memory
+			}
+			return runtime.heap_allocator_proc(nil, mode, size, alignment, old, old_size, location)
+		},
+	}
+	assert(init(&p.r, {workers = 2, task_capacity = len(p.tasks), io_capacity = 1, allocator = refusing}) == nil)
+	assert(start(&p.r) == nil)
+	p.until = deadline_after(&p.r, time.Hour)
+	sync.atomic_store(&p.refusing, true)
+	for &task in p.tasks {
+		task = {
+			data = p,
+			resume = proc(data: rawptr) -> Resume_Result {
+				p := cast(^Full_Sleep_Probe)data
+				assert(sleep_until(&p.r, p.until) == .Pending)
+				sync.atomic_add(&p.sleeping, 1)
+				return .Waiting
+			},
+			on_cancel = proc(data: rawptr) -> Resume_Result {return .Done},
+			on_done = proc(data: rawptr) {sync.atomic_add(&(cast(^Full_Sleep_Probe)data).done, 1)},
+		}
+		testing.expect_value(t, spawn(&p.r, &task), nil)
+	}
+	extra := Task {
+		resume = proc(data: rawptr) -> Resume_Result {return .Done},
+	}
+	testing.expect_value(t, spawn(&p.r, &extra), Error(.Capacity))
+
+	for start := time.tick_now(); sync.atomic_load(&p.sleeping) < len(p.tasks) && time.tick_since(start) < time.Minute; {
+		time.sleep(time.Millisecond)
+	}
+	sync.lock(&p.r.reactor.mu)
+	sleeping := p.r.reactor.timer_count
+	sync.unlock(&p.r.reactor.mu)
+	testing.expect_value(t, sleeping, len(p.tasks))
+
+	for &task in p.tasks {
+		testing.expect_value(t, cancel(&p.r, &task), nil)
+	}
+	for start := time.tick_now(); sync.atomic_load(&p.done) < len(p.tasks) && time.tick_since(start) < time.Minute; {
+		time.sleep(time.Millisecond)
+	}
+	testing.expect_value(t, sync.atomic_load(&p.done), len(p.tasks))
+	sync.atomic_store(&p.refusing, false)
+	shutdown(&p.r)
+	testing.expect_value(t, join(&p.r), nil)
+	testing.expect_value(t, destroy(&p.r), nil)
 }

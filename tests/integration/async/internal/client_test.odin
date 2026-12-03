@@ -754,7 +754,7 @@ client_uploads_a_body_of_unknown_length_over_http1 :: proc(t: ^testing.T) {
 // connections answer "ok".
 @(private = "file")
 H3_Reject_Server :: struct {
-	listener: http3.Listener,
+	listener: http3.Server,
 	stop:     bool,
 	calls:    int,
 	first:    ^http3.Live,
@@ -770,7 +770,7 @@ h3_reject_handler :: proc(user: rawptr, r: ^http3.Server_Request, response: ^htt
 	live: ^http3.Live
 	for p in s.listener.peers {
 		if p != nil && uintptr(r) >= uintptr(p) && uintptr(r) < uintptr(p) + size_of(http3.Live) {
-			live = p
+			live = http3.live_of(p)
 		}
 	}
 	if live == nil {

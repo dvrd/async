@@ -54,7 +54,7 @@ receive_buffer_granted :: proc(t: ^testing.T, wanted: int) -> int {
 
 // The receive buffer of a listener with receive_buffer_bytes set to wanted.
 receive_buffer_of_listener :: proc(t: ^testing.T, store: ^tls.Certificate, wanted: int) -> int {
-	l: Listener
+	l: Server
 	l.config = listener_config_default()
 	l.config.get_certificate = h3_test_get_certificate
 	l.config.get_certificate_user = store
@@ -115,7 +115,7 @@ listener_refuses_an_invalid_receive_buffer :: proc(t: ^testing.T) {
 	for invalid in ([]int{-2, min(int), LISTENER_RECEIVE_BUFFER_MAX + 1}) {
 		config.receive_buffer_bytes = invalid
 		testing.expectf(t, !live_config_valid(config), "receive_buffer_bytes %d is refused", invalid)
-		l: Listener
+		l: Server
 		l.config = config
 		_, listened := listener_listen(&l)
 		testing.expectf(t, !listened, "listener_listen refuses receive_buffer_bytes %d", invalid)
@@ -134,7 +134,7 @@ receive_buffer_of_client :: proc(t: ^testing.T, wanted: int) -> int {
 		authority            = "synthetic.invalid",
 		receive_buffer_bytes = wanted,
 	}
-	deadline := time.time_add(time.now(), 5 * time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	opened := client_start_open(c, {net.IP4_Loopback, 9}, "synthetic.invalid", nil, deadline, &request, {}, true)
 	defer client_close(c)
 	if !testing.expectf(t, opened && c.have_socket, "a client with receive_buffer_bytes %d", wanted) {
@@ -164,7 +164,7 @@ receive_buffer_of_lane :: proc(t: ^testing.T, wanted: int) -> int {
 		receive_buffer_bytes = RECEIVE_BUFFER_OFF if wanted != RECEIVE_BUFFER_OFF else 0,
 	}
 	x: Pool_Exchange
-	deadline := time.time_add(time.now(), 5 * time.Second)
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	begun := pool_exchange_begin(pool, &x, {net.IP4_Loopback, 9}, "synthetic.invalid", request, nil, deadline, false, nil)
 	if !testing.expectf(t, begun == .None, "a lane with receive_buffer_bytes %d: %v", wanted, begun) {
 		return 0

@@ -20,7 +20,7 @@ import "core:time"
 import "shared:async/tls"
 
 Trailer_Server :: struct {
-	listener: Listener,
+	listener: Server,
 	stop:     bool,
 	bad:      int,
 	good:     int,
@@ -50,7 +50,7 @@ trailer_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Serv
 
 	for p in s.listener.peers {
 		if p != nil && uintptr(r) >= uintptr(p) && uintptr(r) < uintptr(p) + size_of(Live) {
-			live = p
+			live = live_of(p)
 		}
 	}
 
@@ -80,7 +80,6 @@ trailer_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Serv
 
 @(test)
 h3_client_rejects_content_length_in_trailers :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	s := new(Trailer_Server)
 	defer free(s)
 	store := retry_test_store(t)
@@ -116,7 +115,7 @@ h3_client_rejects_content_length_in_trailers :: proc(t: ^testing.T) {
 		"synthetic.invalid",
 		{method = "GET", target = "/bad", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 4 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	elapsed := time.tick_since(start)
 	testing.expectf(
@@ -128,7 +127,7 @@ h3_client_rejects_content_length_in_trailers :: proc(t: ^testing.T) {
 		bad.trailer_count,
 		string(bad.reason[:bad.reason_len]),
 	)
-	testing.expectf(t, elapsed < 3 * time.Second, "took %v", elapsed)
+	testing.expectf(t, elapsed < E2E_PROMPT, "took %v", elapsed)
 
 	for _ in 0 ..< 2 {
 		good := pool_exchange_request(
@@ -137,7 +136,7 @@ h3_client_rejects_content_length_in_trailers :: proc(t: ^testing.T) {
 			"synthetic.invalid",
 			{method = "GET", target = "/good", authority = "synthetic.invalid"},
 			roots.roots[:roots.count],
-			time.time_add(time.now(), 4 * time.Second),
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		)
 		testing.expectf(
 			t,

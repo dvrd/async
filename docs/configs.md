@@ -75,6 +75,34 @@ decoded however far it inflates, so set the limit to the most one body may
 cost, not to the largest body expected on the wire. An opt-in ratio limit is
 recorded, not built, in docs/roadmap.md.
 
+**Request-head ceilings per protocol.** One `Server_Config{}` serves a
+request head under three defaults of 16 KiB, each tuned by its own field,
+with its own unit:
+
+| Protocol | Default | Counts | Field |
+| --- | --- | --- | --- |
+| HTTP/1.1 | `H1_DEFAULT_HEAD_BYTES` (16 KiB), `http.MAX_HEADERS` (128) fields | the whole head: request line, names, values, separators | `http1.max_head_bytes`, `http1.max_headers` |
+| HTTP/2 | `H2_SERVER_DEFAULT_LIMITS.header_list_bytes` (16 KiB), `header_fields` (128) | the decoded field list, 32 octets added per field (RFC 9113 section 6.5.2) | `http2.limits.header_list_bytes`, `http2.limits.header_fields` |
+| HTTP/3 | `H3_DEFAULT_REQUEST_FIELD_BYTES` (16 KiB), `H3_DEFAULT_REQUEST_FIELDS` (128) | names and values only; SETTINGS_MAX_FIELD_SECTION_SIZE advertises bytes + 32 x fields | `http3.max_request_field_bytes`, `http3.max_request_fields` |
+
+All three answer 431 past their ceiling, and to a request trailer section
+past the same bounds (HTTP/2 and HTTP/3 reset the stream instead once the
+response head left). The units still differ at the edge:
+a head of 12 KiB (large cookies) is served on all three, while 15 KiB of
+names and values in 128 fields is served over HTTP/3 and 431 over HTTP/2
+(15 KiB + 4 KiB > 16 KiB). A host that wants one ceiling sets the three
+fields; whether `Server_Config` should derive them from one value is open
+(docs/roadmap.md). The clients'
+response-head bounds differ in unit the same way and agree at 64 KiB
+(`H1_Exchange_Config.max_head_bytes` of the raw head, the HTTP/2 client's
+`header_list_bytes` with the 32-octet rule, `H3_Pool_Config.max_head_bytes` of
+names and values). Interim (1xx) responses: each client skips at most
+`max_informational` of them and fails the exchange with `.Capacity`
+(`Too_Many_Informational`) on one more: `H1_Exchange_Config` and
+`H2_Client_Config` default to 7 (`H1_DEFAULT_INFORMATIONAL`,
+`H2_DEFAULT_INFORMATIONAL`), `H3_Pool_Config` to 16
+(`H3_DEFAULT_INFORMATIONAL`, the capsule's `http3.MAX_INFORMATIONAL`).
+
 **R3. Doc wording.** Every field's comment ends its default with
 "Zero is X." (not "Zero uses", "zero selects", "zero:" or an inline default
 without the word zero). X is a named constant, another field ("Zero is
@@ -98,7 +126,7 @@ created on one task and stepped from an offload worker.
 - A borrowed pointer for an object the caller owns, may share and must keep
   alive (`^H3_Pool`, `^Client_Auth_Config`,
   `^Server_Ticket_Config`, `^QUIC_Reset_Secrets`, `^QUIC_Retry_Tokens`,
-  `^Cert_Pool`, `^Session`, `^Session_Cache`). Nil is "not used", except where
+  `^Cert_Pool`, `^Session`, `^Session_Cache`, `^Coding_Limit`). Nil is "not used", except where
   the field says *Required*. The certificates are a borrowed slice,
   `certificates: []^Certificate`, as Go's `Config.Certificates`, with the
   callback `get_certificate` (server) or `get_client_certificate` (client)
@@ -187,19 +215,20 @@ Zero meanings at b20905e, checked in code:
 | `H2_Client_Config` | `settings_timeout` | literal 10 s (http2_client.odin:967) | `H2_DEFAULT_SETTINGS_TIMEOUT` |
 | `H2_Server_Config` | `idle_timeout`, `settings_timeout`, `body_timeout`, `response_timeout` | literals 5, 10, 30, 5 s (http2_server.odin:1995-2005) | `H2_DEFAULT_IDLE_TIMEOUT`, `H2_DEFAULT_SETTINGS_TIMEOUT`, `H2_DEFAULT_BODY_TIMEOUT`, `H2_DEFAULT_RESPONSE_TIMEOUT` |
 | `H2_Server_Config` | `body_min_rate`, `body_rate_grace` (plan 079) | 500 octets a second after 20 s; a negative rate is off | `H2_DEFAULT_BODY_MIN_RATE`, `H2_DEFAULT_BODY_RATE_GRACE`: a request body must average the rate once measured for the grace, counting only time the client had room (a window of at least the smallest of a frame, the rate and a quarter of the window, on the stream and the connection); a handler turns it off or sets its own rate for a request with `request_body_min_rate` (`h2_request_body_min_rate`), as a streaming body needs |
-| `H2_Server_Config` | `body_min_rate`, `body_rate_grace` (plan 082) | as above | counts only time the connection waited with room, as a balance with at most one grace of credit: a body that stops after a fast start is reset within two graces |
+| `H2_Server_Config` | `body_min_rate`, `body_rate_grace` (plan 082) | as above | counts only time the connection waited with room, as a balance with at most one grace of credit: a body that stops after a fast start is reset within two graces; a request with `expect: 100-continue` is not measured until the handler's first read sent the 100 |
 | `H2_Server_Config` | `idle_timeout` (plan 082) | 5 s while no request is open | armed when the connection begins and when its last request closes; nothing the client sends without opening a request re-arms it (PING, WINDOW_UPDATE, SETTINGS, PRIORITY, unknown and partial frames), so a PING keepalive does not keep an idle connection, as with Go's server |
 | `H2_Server_Config`, `H2_Client_Config` | `settings_timeout` (plan 082) | 10 s | also the frame-read bound: a frame other than a DATA payload, or a header block with its CONTINUATIONs, must all arrive within it from its first octet, or the connection fails with `.Timeout`, streams open or not |
 | `H2_Server_Config` | `response_min_rate`, `response_rate_grace` (plan 082) | 500 octets a second after 20 s (`H2_DEFAULT_BODY_MIN_RATE`, `H2_DEFAULT_BODY_RATE_GRACE`); a negative rate is off | the connection's output: the time the task waited while the Stream refused writes that include a frame of a request keeping the rule, less what the octets written cover, must stay within the grace (one grace of credit at most); flow control's wait is not measured; `response_min_rate` (`h2_response_min_rate`) turns it off for a response, and an opted-out response sharing a connection with a slow normal one is closed with it |
 | `H2_Server_Config` | `response_timeout`, `response_idle_timeout` | `H2_DEFAULT_RESPONSE_TIMEOUT` (5 s), `H2_DEFAULT_RESPONSE_IDLE_TIMEOUT` (5 min); a negative value is `.Invalid_Config` | `response_timeout` bounds the wait for the response head alone, from the end of the request body (or the handler's answer while the body is open); once the head was sent, `response_idle_timeout` bounds the silence on the stream: each frame the response queues or the Stream takes, and each DATA received, restarts it (was: `response_timeout`, restarted only by a queued frame, so server-sent events pausing over 5 s were reset). `h2_response_deadline` (`response_deadline`) replaces both for one request, zero meaning none, as Go's `http.ResponseController.SetWriteDeadline` |
 | `H2_Server_Config` | `body_timeout` (plan 079) | 30 s since the body last moved | re-armed by the handler's reads, and by DATA only while the request held nothing unread before it: a request whose handler does not read is answered 408 (then reset with NO_ERROR) 30 s after its last read, whatever trickles in, unless a response head left |
-| `H3_Listener_Config` | `handshake_timeout`, `request_timeout` | the capsule's 30 s (`http3.listener_config_default`, src/http/v3/server.odin:167-168; facade http3.odin:952-957); undocumented on the fields | field docs say "Zero is `H3_DEFAULT_TIMEOUT` (30 s)"; new public constant equal to the capsule's |
+| `H3_Listener_Config` | `handshake_timeout`, `request_timeout` | the capsule's 30 s (`http3.listener_config_default`, src/http/v3/server.odin:167-168; facade http3.odin:952-957); undocumented on the fields | field docs say "Zero is `H3_DEFAULT_TIMEOUT` (30 s)"; new public constant equal to the capsule's. `request_timeout` runs from a request's first octet until its handler answered; a request past it, whether the client never finished it or its handler is still pending, is reset alone (H3_REQUEST_CANCELLED) and released, as HTTP/2's `response_timeout` resets only its stream, and the connection's other requests go on; with `request_phases` on, each phase's budget bounds the request the same way |
 | `WS_Session_Config` | five timeouts | literals 60, 5, 30, 5, 1 s (websocket.odin:792-805) | `WS_DEFAULT_IDLE_TIMEOUT`, `..._FRAME_...`, `..._MESSAGE_...`, `..._WRITE_...`, `..._CLOSE_...`; field docs "Zero is ..." |
 | `WS_Session_Config` | `ping_interval` | `idle_timeout / 2`; negative = off | negative other than `WS_PING_OFF` is `.Invalid_Config` (today any negative is off) |
 | `Client_Config` | `dial_timeout` | `CLIENT_DEFAULT_DIAL_TIMEOUT` | none |
-| `client_exchange_begin` | `deadline` (plan 082) | zero: `CLIENT_DEFAULT_TIMEOUT` (30 s) from the call, or from the fallback to TCP after HTTP/3 failed, until the final response head arrived, then none, over HTTP/1.1 and HTTP/2 (was: none); `CLIENT_NO_DEADLINE` is none at all | a deadline the caller passes bounds the whole exchange; HTTP/3 still bounds the whole exchange by 30 s without one (half the remaining deadline with one) |
+| TLS async client (`Stream`, `Client`, the TLS `Socket`) | none: the answer to a peer's KeyUpdate | the deadline of the write in progress, else 1 s (src/tls/client.odin, the application drive) | kept (adversarial review 2026-12): RFC 8446 section 4.6.3 only orders the answer before the next application record; the second is the backstop against a peer that requested the update and stopped taking records, and a send that misses it fails the connection as a torn control record does. Not configurable |
+| `client_exchange_begin` | `deadline` (plan 082) | zero: `CLIENT_DEFAULT_TIMEOUT` (30 s) from the call, or from the fallback to TCP after HTTP/3 failed, until the final response head arrived, then none, over HTTP/1.1 and HTTP/2 (was: none); `CLIENT_NO_DEADLINE` is none at all | a deadline the caller passes bounds the whole exchange; HTTP/3 bounds its attempt by 30 s (`CLIENT_H3_TIMEOUT`) without one, zero or `CLIENT_NO_DEADLINE`, until the head arrived and then not at all, the body idle bound guarding the body (was: the whole exchange); with one, by half the remaining deadline, absolute |
 | `Client_Config` | `head_timeout` (plan 087) | `CLIENT_DEFAULT_TIMEOUT` | the head bound of an exchange begun with a zero deadline (the row above); a negative value is `.Invalid_Config` |
-| `Server_Config`, `H1_Server_Config`, `H2_Server_Config`, `H3_Listener_Config`, `Client_Config` | `max_connection_duration` (D5b) | off; a negative value is `.Invalid_Config` | **new**, as Envoy's `max_connection_duration`: how long a connection takes new requests. Off by default, an exception to R1 as `memory_limit` is: a bound that only spreads load needs no default. Server: HTTP/1.1 answers with `Connection: close` and closes once the response was written (an idle connection at once); HTTP/2 drains as `h2_server_shutdown(s, {})` does (GOAWAY, open requests finish under their own timeouts, a later shutdown's deadline still applies); HTTP/3 sends GOAWAY and closes with H3_NO_ERROR once nothing is in flight (`http3.Live_Config.max_connection_duration`, measured from admission). Client: from the end of the dial, no new request goes to the connection, an idle HTTP/1.1 one closes (a busy one when its exchange ends), an HTTP/2 one shuts down (GOAWAY); HTTP/3 lanes belong to the shared pool and are not covered |
+| `Server_Config`, `H1_Server_Config`, `H2_Server_Config`, `H3_Listener_Config`, `Client_Config` | `max_connection_duration` (D5b) | off; a negative value is `.Invalid_Config` | **new**, as Envoy's `max_connection_duration`: how long a connection takes new requests. Off by default, an exception to R1 as `memory_limit` is: a bound that only spreads load needs no default. Server: HTTP/1.1 answers with `Connection: close` and closes once the response was written (an idle connection at once); HTTP/2 drains as an idle or peer-GOAWAY close does: one GOAWAY (NO_ERROR) with the highest request it processed, at once and without the PING barrier `h2_server_shutdown` runs (a client that reads an aged connection may not answer a PING; a request racing the GOAWAY comes back not processed and is retried), open requests finish under their own timeouts, a later shutdown's deadline still applies; HTTP/3 sends GOAWAY and closes with H3_NO_ERROR once nothing is in flight (`http3.Live_Config.max_connection_duration`, measured from admission). Client: from the end of the dial, no new request goes to the connection, an idle HTTP/1.1 one closes (a busy one when its exchange ends), an HTTP/2 one shuts down (GOAWAY); HTTP/3 lanes belong to the shared pool and are not covered |
 | `Client_Config`, `H1_Exchange_Config`, `H2_Client_Config`, `H3_Pool_Config` | `body_idle_timeout` (D5a) | `CLIENT_DEFAULT_BODY_IDLE_TIMEOUT` (30 s); `CLIENT_BODY_IDLE_OFF` (-1) is off; any other negative value `.Invalid_Config` | **new**, as Envoy's `per_try_idle_timeout`: the silence a response body may keep once its head arrived, whatever the exchange's deadline. A body read that finds nothing starts it and every body octet received stops it, so only time the caller waits on the server counts; a caller that does not read holds the server back by flow control and is never failed for it (over HTTP/2 the timer also starts over while the server has no stream or connection window). Expiry fails the exchange with `.Deadline_Exceeded`: HTTP/2 resets the stream (CANCEL), HTTP/3 resets the request, HTTP/1.1 is not reusable and the client aborts the connection. `Client_Config` owns `http1.body_idle_timeout` and `http2.body_idle_timeout` (section 4) and sets its own on its HTTP/3 exchanges in place of the pool's |
 
 ### No unbounded timeouts (D2-68, decided 2026-12)
@@ -234,6 +263,90 @@ long one connection serves, use `max_connection_duration`: past it no new
 request is served on the connection, and it closes once the response in
 progress was written (that response is not cut).
 
+### Minimum-rate rules and the server's own stalls (decided 2026-12)
+
+The minimum-rate rules (HTTP/1.1 `min_transfer_rate` and its stall windows
+`body_timeout`, `write_timeout`; HTTP/2 `body_min_rate` and
+`response_min_rate`; HTTP/3 `response_min_rate`) share one account,
+`http.Rate_Account` (src/http/rate.odin), after Kestrel's `TimeoutControl`.
+Time is charged on ticks, only while the server waits on the peer (it has
+octets the peer will not take, or wants body octets the peer could send: a
+request that asked for 100 (Continue) is not waited on before the handler's
+first read sends the 100),
+and at most `http.RATE_TICK` (1 s) between two ticks. A waiting server ticks
+at least that often, so on time the cap changes nothing.
+
+Guarantee: time the server was not running, or not waiting on the peer, is
+never charged, nor is the time its handlers run (HTTP/1.1 ticks before it
+calls the handler, HTTP/2 ticks around each handler pass, HTTP/3 ticks
+every response of the connection around each request's handler); a late check
+charges at most one tick. A host that leaves the
+server unscheduled, or a task that holds its worker or its poller, costs a
+client that keeps the rate one tick, not the time lost, and a client below
+the rate is still cut. The balance banks at most one grace of credit and
+fails once it passes the grace. tests/unit/http/rate_test.odin pins the
+account; each protocol's e2e suite stalls the server under a client at twice
+the rate.
+
+The clients' `body_idle_timeout` (HTTP/1.1, HTTP/2, HTTP/3) is measured the
+same way: a check charges the time since the last one, at most one tick, and
+the client checks at least once a tick while it waits. A client task that was
+not running (an overloaded host, a task holding its worker) is charged one
+tick, not the time the server's bytes waited in its socket; a server that is
+silent for the bound still ends the exchange. The caller's own `deadline` is
+not measured this way: it is wall clock by contract (R2).
+
+### A handshake deadline takes in queued input first (decided 2026-12)
+
+`Accept_TLS_Config.handshake_timeout` stays a wall-clock bound on the
+handshake, as Go's handshake deadline is, but the server does not charge the
+client for time its own task waited to be scheduled. When the server finds
+the deadline passed, it first takes in what the socket holds and drives the
+handshake with it, and fails with `.Deadline_Exceeded` (`Handshake_Timeout`)
+only if the handshake still waits on the client: I/O is processed before
+timers, in nginx's order. A client whose Finished has not arrived when the
+server looks still times out; a client whose Finished sits in the socket is
+served. This is the rule Kestrel's rate limits and the HTTP/3 request phase
+timers follow (a phase deadline waits for the octets already in the socket).
+The same holds on the other deadlines judged during a handshake:
+- a TLS dial (`Dial_Config.deadline`): the client drives its handshake with
+  the server's flight already in its socket before it fails the dial, and a
+  handshake that completed is never failed for completing past the deadline;
+- an HTTP/3 server connection (`H3_Listener_Config.handshake_timeout`,
+  `Live_Config` and the idle timeout): a connection reads its socket before
+  it judges the handshake deadline and the idle timer, and while the socket
+  keeps giving datagrams those timers wait, as the request phase deadlines
+  do. The count of datagrams in a row (at most `PHASE_RECEIVE_BACKLOG`) is
+  kept per socket, not per connection: on a listener's socket, which its
+  connections share, any connection's datagrams hold every connection's
+  timers, and past the count none waits until the socket is found empty;
+- an HTTP/3 client lane (the pool's `idle` timeout, the request's
+  deadline): each turn takes in the datagrams already in its socket, at most
+  `PHASE_RECEIVE_BACKLOG` and without waiting, before it judges them, and the
+  transport's own idle timer waits meanwhile (`quic.Connection.idle_hold`);
+- a websocket session (`idle_timeout`, `frame_timeout`, `message_timeout`,
+  `write_timeout`, the close timeout): each step reads what the tunnel holds
+  before it judges the deadlines;
+- an HTTP/2 connection, server or client (`settings_timeout` for the
+  SETTINGS ACK and for a frame or header block begun, `idle_timeout`): each
+  pass reads and feeds what the socket holds before it judges them. Its
+  stream deadlines are judged once more on the pass after the one that found
+  them expired, after that pass's write.
+The capsule's `tls.Server_Async_Conn` judges the deadline the same way and
+counts on its transport's read deadline to end a read that finds nothing;
+over a transport that does not honor that deadline it still fails with
+`Handshake_Timeout` once a read past the deadline came back short (the
+socket held nothing more), so a client that trickles its flight cannot hold
+it open. A handshake record the client does not take by the deadline (the
+transport's write times out) fails with `Handshake_Timeout` too, so a client
+that will not read is covered as well as one that will not send.
+The blocking TLS API (`tls.handshake_until`) is outside it: its transport,
+core:net's `tcp_conn_read`, fails a read whose deadline passed before it
+reads.
+This read-first rule covers the protocol layers (WebSocket, the TLS handshake,
+HTTP/2, HTTP/3); raw runtime socket operations (`read`, `write`, `finish_connect`)
+judge a passed deadline first, as Go's do.
+
 ## 4. Fields a parent overwrites or ignores (ARCH-09, ARCH-11)
 
 Checked in code at b20905e. "Reject" means R9: the parent's begin returns
@@ -250,7 +363,7 @@ Checked in code at b20905e. "Reject" means R9: the parent's begin returns
 | `Server_Config` | `http3.handshake_admit`, `http3.handshake_release`, `http3.handshake_user` | the server sets them | **reject** | unfinished HTTP/3 handshakes share `max_handshakes`, and a new Initial is refused at 98% of `memory_limit`; a host leaves them zero. A listener begun on its own may set them |
 | `Server_Config` | `http3.certificates`, `http3.get_certificate`, `http3.get_certificate_user` | both nil take `tls.certificates`, `tls.get_certificate` and `tls.get_certificate_user` (server.odin) | **derived default** | a separate QUIC certificate is legitimate; "both nil are `tls`'s." (`credentials`/`tls.store` before "One Certificate, chosen per handshake") |
 | `Server_Config` | `http3.client_auth` | nil takes `tls.client_auth` (server.odin:405-409 at 6a8b2ff) | **derived default** | a server that asks TCP clients for a certificate asks HTTP/3 clients too, unless `http3.client_auth` says otherwise |
-| `Server_Config` | `http3.tickets` | nil takes `tls.tickets` (server.odin:410-413 at 6a8b2ff) | **derived default** | HTTP/3 resumes with the tickets TCP uses; early data also needs `http3.early` |
+| `Server_Config` | `http3.tickets` | nil takes `tls.tickets` (server.odin:410-413 at 6a8b2ff) | **derived default** | HTTP/3 resumes with the tickets TCP uses; early data also needs `http3.early`. TCP ignores `tickets.early_data`: its tickets resume and allow no early data |
 | `Server_Config` | `http1.max_connection_duration`, `http2.max_connection_duration`, `http3.max_connection_duration` (D5b) | - | **derived default** | zero takes `max_connection_duration`; a protocol may set its own |
 | `Server_Config` | `http2.allocator`, `http3.allocator`, `http1.allocator` (new, section 6) | nil takes `allocator` (server.odin:1409, 339) | **derived default** | "Zero is `Server_Config.allocator`." |
 | `Server_Config` | `tls.next_protos` (`tls.alpn` before) | overwritten from `protocols` (server.odin:1273) | **reject** | the server chooses the facade from the negotiated ALPN (`server_choose`); a caller's list could negotiate a protocol nothing serves |
@@ -293,9 +406,13 @@ test that fails first (step 2).
 | Struct | Field | Old | New | Behaviour | Tests, docs |
 | --- | --- | --- | --- | --- | --- |
 | `Body_Decoder_Config` | `max_encoded_bytes`, `max_decoded_bytes` | `u64`, zero `BODY_DECODER_DEFAULT_LIMIT` (64 MiB) | `i64`, same zero; negative `.Invalid_Config` | type only | tests/unit/coding_test.odin:159, tests/e2e/async/coding_test.odin:67 |
+| `Body_Decoder_Config` | `max_table_bytes` | absent: the brotli decoder's `compress.BROTLI_DEFAULT_MAX_TABLE_BYTES`, fixed at 512 KiB, below what valid streams declare | **new** `int`, zero `BODY_DECODER_BROTLI_TABLE_BYTES` (2,856,960 bytes: the tables of 256 trees of each kind, the most a meta-block can declare, RFC 7932 sections 7.3 and 9.2); negative `.Invalid_Config`; gzip ignores it | **yes**: a `br` body of a few megabytes of mixed content, whose meta-block declares more than 512 KiB of tables, failed `.Memory_Limit` (`Content_Decoding_Failed` in the clients); it decodes. A host that must spend less lowers the bound | tests/unit/coding_test.odin, tests/unit/compress/brotli_decoder_test.odin, tests/unit/compress/brotli_decompress_test.odin |
 | `Body_Encoder_Config` | `max_output` | `int`, **zero = unlimited** | unchanged: zero is unlimited (D4) | wording | tests/unit/coding_test.odin, tests/e2e/async/coding_test.odin |
 | both | `allocator` | "Zero selects the process heap" | "Zero is the process heap." (D5) | none | - |
 | `Body_Encoder_Config` | `gzip_level` | "zero selects 6" | "Zero is `CODING_DEFAULT_GZIP_LEVEL` (6)." | none | - |
+| `Body_Encoder_Config` | `limit` | absent: nothing capped how many encoders ran at once | **new** `^Coding_Limit`, borrowed (R5), nil is no cap; the encoder holds a place from init to destroy and init returns `.Capacity` when the limit is full. `coding_encode_smaller` takes the same `limit` for the length of the call and returns nil when it is full. `Coding_Limit.max_encoders`: zero is `CODING_DEFAULT_MAX_ENCODERS` (16), negative `.Invalid_Config` | **new**: one limit shared by the tasks and workers that encode bounds the codec state they hold together (up to about 3.2 MiB per Brotli encode) | tests/unit/coding_test.odin |
+| (call) | `coding_encode_smaller` scratch | the process heap, whatever `allocator` was | `allocator`, freed before the call returns | **yes**: `request_allocator(r)` charges the whole encoding to the request's scope or the server's load gauge | tests/unit/coding_test.odin |
+| `compress.Gzip_Decoder_Config` | `max_members` (`GZIP_DECODER_DEFAULT_CONFIG`) | 1: a second member failed the stream with `.Member_Limit` | `GZIP_DECODER_MEMBERS_MAX` (1024), the ceiling, as `Body_Decoder` already took (`BODY_DECODER_GZIP_MEMBERS`) and as Go's `gzip.Reader` does by default | **yes**: a direct user of the compress layer with the default config decodes a multi-member stream (RFC 1952 section 2.2) to the members' concatenation; `max_encoded_bytes` and `max_decoded_bytes` bound the work as before; set 1 to refuse a second member | tests/unit/compress/gzip_decoder_test.odin |
 
 ### 5.3 HTTP/1.1
 
@@ -352,6 +469,7 @@ test that fails first (step 2).
 | `H3_Pool_Config` | `max_decoded_bytes` | absent: decoded bound = `max_response_bytes`, or 64 MiB (`BODY_DECODER_DEFAULT_LIMIT`) at zero (http3_client.odin:1505-1509) | **new** `i64`, zero = `max_response_body_bytes` | at zero, 64 MiB becomes 8 MiB | section 6.2 |
 | `H3_Pool_Config` | `allocator` | absent; `h3_pool_init(p, config, allocator := context.allocator)` parameter | **new** field "Zero is context.allocator at h3_pool_init."; the parameter is removed (R4) | signature | api/async.txt:401; every `h3_pool_init` call: tests/e2e/consumer/consumer_test.odin:334, tests/e2e/async/client_test.odin:278, 692, tests/e2e/async/server_test.odin:836, tests/e2e/async/websocket_test.odin:1277, tests/e2e/async/http3_client_test.odin:229, 278, 327, 507, 548, 593, 632, 633, tests/unit/http3_client_test.odin:16-31, 227, 301, 396; surf src/origin.odin:231; docs/naming.md:228 (name kept) |
 | `H3_Pool_Config` | `max_lanes` | "zero: 4" | "Zero is `H3_DEFAULT_LANES`." | none | - |
+| `H3_Pool_Config` | `idle` (which lane a request reuses) | a lane quiet for its negotiated idle timeout less the peer's `max_ack_delay` (25 ms) was given a new request; when the server had already let it go (its idle timer runs a one-way delay ahead of the client's, more on a loaded host) nothing answered and the request failed with `.Deadline` ("idle timeout") once the lane's own timer ran out | unchanged field; a lane quiet for the negotiated idle timeout, min(ours, the peer's), **less one PTO** is retired and the request opens a new one (RFC 9000 section 10.1.2; quic-go and Go's x/net/quic send a PING at half the timeout instead, and the pool sends no keep-alives). A request whose reused lane is lost (its idle timer, a stateless reset) before any response octet and before the server acknowledged any of it is sent once more on a new lane: always when it never left, otherwise for an idempotent method with a body that can be sent again (`http3.Client_Result.retried`; through the root client `H3_Failure_Detail.lane_lost`, retried by `client_h3_retry` as a rejected request is). A request the server acknowledged or answered is not sent again | **yes**: lanes are reused for a shorter quiet time, and such a request now succeeds instead of failing after the lane's idle timeout | tests/integration/http/v3/internal/e2e_idle_reuse_test.odin, tests/unit/http/v3/client_test.odin, tests/unit/client_test.odin, tests/unit/http3_client_test.odin, tests/unit/quic/stream_test.odin |
 | `H3_Pool_Config` | `receive_buffer_bytes` | absent: each lane's socket kept the system's UDP receive buffer (about 208 KiB on Linux) | **new** `int` (plan 075): the listener's values, zero is `H3_DEFAULT_RECEIVE_BUFFER_BYTES` (4 MiB), `H3_RECEIVE_BUFFER_OFF` keeps the system's, other negatives and values over `H3_MAX_RECEIVE_BUFFER_BYTES` (1 GiB) are `.Invalid_Config` at `h3_pool_init`; passed to the capsule's `Pool_Config.receive_buffer_bytes`, which replaces `Client_Request.receive_buffer_bytes` when a lane opens (`RECEIVE_BUFFER*`, aliases of `LISTENER_RECEIVE_BUFFER*`). Best effort as the listener's | **yes**: a zero config now asks for 4 MiB per lane | tests/integration/http/v3/internal/receive_buffer_test.odin, tests/unit/http3_client_test.odin |
 
 ### 5.6 WebSocket
@@ -370,6 +488,7 @@ test that fails first (step 2).
 | --- | --- | --- | --- | --- | --- |
 | `Server_Config` | nested fields | section 4 | section 4 | **yes** (rejections) | tests/unit/server_test.odin:31-32 (expects the overwrite: becomes a rejection test plus a pass-through test), 219-222 (unchanged) |
 | `Server_Config` | `http1.allocator` | - | derived default | none | - |
+| `Server_Config` | `max_encoders` | absent: the handlers' encoders were uncapped | **new** `int`, zero `CODING_DEFAULT_MAX_ENCODERS` (16), negative off (as `max_handshakes`); the server owns a `Coding_Limit` of that size and `request_coding_limit(r)` hands it to the handler (nil when off), which passes it to `coding_encode_smaller` or `Body_Encoder_Config.limit` and sends the body unencoded when refused | **new**: the server does not encode responses itself (content coding is the host's), so the cap counts what its handlers encode through it | tests/unit/server_test.odin, tests/e2e/async/server_test.odin |
 | `Server_Config` | `max_connections_per_address` | absent | **new** `int` (plan 082): zero no per-address limit (the default: a server behind a proxy sees one address), negative `.Invalid_Config`; the key is the whole address, as `H3_Listener_Config.max_connections_per_address`'s; a connection over it is closed at accept | none at zero | tests/e2e/async/server_limit_test.odin, tests/unit/server_test.odin |
 | `Server_Config` | `connection_limits` zero | a child that admits nothing | no child (section 2) | **yes** | new test |
 | `Server_Config` | `max_handshakes` | absent: no cap on TLS handshakes in progress | **new** `int`: zero `SERVER_DEFAULT_HANDSHAKES` (128), negative off; a TCP connection past it is closed at accept and a new HTTP/3 Initial refused (HTTP/3 shares the cap through `http3.handshake_admit`, section 4); cleartext and established connections hold no slot | **yes**: at most 128 handshakes at once by default | tests/unit/server_test.odin |
@@ -378,7 +497,7 @@ test that fails first (step 2).
 | `Client_Config`, `H1_Exchange_Config`, `H2_Client_Config`, `H3_Pool_Config` | `body_idle_timeout` | absent: a body that stalled after its head was bounded only by the exchange's own deadline (none by default once the head arrived) | **new** `time.Duration` (D5a, section 3): zero `CLIENT_DEFAULT_BODY_IDLE_TIMEOUT` (30 s), `CLIENT_BODY_IDLE_OFF` off | **yes**: a body silent for 30 s while the caller reads fails with `.Deadline_Exceeded` | tests/e2e/async/client_idle_test.odin, tests/unit/client_test.odin, tests/unit/http1_client_test.odin, tests/unit/http2_client_test.odin, tests/unit/http3_client_test.odin |
 | `Server_Config`, `H1_Server_Config`, `H2_Server_Config`, `H3_Listener_Config`, `Client_Config` | `max_connection_duration` | absent: a connection lived until it was idle, failed or shut down | **new** `time.Duration` (D5b, section 3): zero off, negative `.Invalid_Config`; the server's is the derived default of its three protocols' (section 4) | none at zero | tests/e2e/async/connection_duration_test.odin, tests/unit/server_test.odin, tests/unit/client_test.odin, tests/unit/http1_server_test.odin, tests/unit/http2_server_test.odin, tests/unit/http3_test.odin, tests/unit/http/v3/transport_test.odin |
 | `Server_Config`, `H2_Server_Config`, `H3_Listener_Config` (and `http3.Live_Config`) | `no_continue` | absent: HTTP/2 and HTTP/3 always sent 100 (Continue) to a request with `expect: 100-continue`; only `H1_Server_Config.no_continue` turned it off | **new** `bool`, as `H1_Server_Config.no_continue`: true never sends the 100. `Server_Config.no_continue` sets the three protocols' (section 4) | none at zero | tests/unit/server_test.odin, tests/unit/http3_test.odin, tests/unit/http/v3/application_test.odin, tests/e2e/async/http2_server_test.odin, tests/e2e/async/server_test.odin |
-| `Client_Config` | `max_queued` | absent: a request that found no free HTTP/2 stream and no idle HTTP/1.1 connection waited until its deadline, in a queue with no bound | **new** `int` (D2-4): zero `CLIENT_DEFAULT_MAX_QUEUED` (1024, Envoy's `max_pending_requests`), negative `.Invalid_Config`; a request that would wait while `max_queued` already do is refused by `client_exchange_begin` with `.Capacity`. A request a retry or an HTTP/3 fallback queues again was admitted before and is not refused. HTTP/3 exchanges go to `h3_pool` and do not count | **yes**: the 1025th waiting request is refused | tests/unit/client_test.odin, tests/e2e/async/client_test.odin |
+| `Client_Config` | `max_queued` | absent: a request that found no free HTTP/2 stream and no idle HTTP/1.1 connection waited until its deadline, in a queue with no bound | **new** `int` (D2-4): zero `CLIENT_DEFAULT_MAX_QUEUED` (1024, Envoy's `max_pending_requests`), negative `.Invalid_Config`; a request that would wait while `max_queued` already do is refused by `client_exchange_begin` with `.Capacity`. A request a retry or an HTTP/3 fallback queues again was admitted before and is not refused. HTTP/3 exchanges go to `h3_pool` and do not count; the pool has no queue, so one that finds every lane held is refused by `client_exchange_begin` with `.Capacity` too (a GET or HEAD without a body falls back to TCP instead) | **yes**: the 1025th waiting request is refused | tests/unit/client_test.odin, tests/e2e/async/client_test.odin |
 | `Client_Config` | nested fields | section 4 | section 4 | **yes** (rejections) | tests/unit/client_test.odin:12-17 (passes a `dial.deadline` and expects it cleared: becomes `.Invalid_Config`); tests/e2e/async/client_test.odin:767-790 (`client_dials_with_fresh_dns_ids` passes `dns_ids` and checks that two dials send different IDs: kept, D1); surf src/origin.odin:146 |
 
 ## 6. Additions
@@ -444,6 +563,10 @@ decoded size is above `max_decoded_bytes` but whose encoded size is below
 | `H1_Server_Config` | `context.allocator` at `h1_server_begin` (`_backing`, http1_server.odin:284) backs the connection's budget tree: the head input and staging buffers (`max_head_bytes` each) and the response head buffer (`HTTP_MAX_HEADER_SIZE`) (300-305), each request's header array (806) and the request operation scope's binding (795). The unified server's connection runs on a task, so this is the context of the connection task's first resume | **add** `allocator`, zero = context.allocator at `h1_server_begin`; in `Server_Config`, a derived default from `Server_Config.allocator` (as http2/http3 already do) |
 | `H3_Pool_Config` | the `allocator` parameter of `h3_pool_init` (http3_client.odin:184): the capsule pool's lanes (195), each exchange's upload and response buffers (293-294), heads, trailers, field storage (527-528, 1554-1555), tunnels (749), decoders (1510). Used from every task that runs on the pool, so it must be thread-safe | **move** into the config (R4); the parameter goes |
 | others | already have `allocator` | wording (R3) only |
+
+### 6.4 Temporary allocations (`Config.temp_bytes`)
+
+`Config` (the runtime's, `rt.Config`) gains `temp_bytes`. Each worker's `context.temp_allocator` in a task callback (resume, `on_cancel`, `on_done`) is a fixed arena of that many bytes, taken from `Config.allocator` at `init` and emptied when each callback returns; an allocation past it fails with `.Out_Of_Memory`. Zero is `DEFAULT_TEMP_BYTES` (64 KiB), negative is `.Invalid_Config`. Before, a callback got the fork's default temp allocator, which takes 4 MiB per thread on first use, grows, and was never emptied by the runtime. The library itself takes nothing from it on a task: the one use, the URL `ws_connect_h3` built, comes from the pool's allocator. An offload job keeps its own temp arena, charged to the job. Tests: tests/unit/runtime/scheduler_test.odin.
 
 ## 7. What consumers use
 

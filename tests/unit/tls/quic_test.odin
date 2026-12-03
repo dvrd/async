@@ -7,6 +7,7 @@ import "core:crypto/hkdf"
 import "core:crypto/sha2"
 import "core:encoding/hex"
 import "core:io"
+import "core:mem"
 import "core:testing"
 import "core:time"
 
@@ -102,11 +103,20 @@ quic_secret_errors_map_to_the_package_error :: proc(t: ^testing.T) {
 		{Handshake_Error.Parameters_Oversized, General_Error.Limit_Exceeded},
 		{Handshake_Error.Malformed_Message, Protocol_Error.Decode_Error},
 		{Handshake_Error.Unsupported_By_QUIC, Protocol_Error.Handshake_Failure},
-		// A ServerHello that was refused: QUIC takes no retry and no
-		// extension it did not offer, and anything else is malformed.
+		// A ServerHello that was refused: QUIC takes no extension it did not
+		// offer; a second retry is unexpected_message, a key_share or a retry
+		// that breaks RFC 8446 section 4.1.4 or 4.2.8 is illegal_parameter,
+		// and anything else is malformed.
 		{Handshake_Error.Truncated, Protocol_Error.Decode_Error},
-		{Hello_Error.Hello_Retry_Unsupported, Protocol_Error.Handshake_Failure},
+		{Hello_Error.Hello_Retry_Unsupported, Protocol_Error.Unexpected_Message},
+		{Hello_Error.Repeated_Hello_Retry, Protocol_Error.Unexpected_Message},
+		{Hello_Error.Missing_Retry_Cookie, Protocol_Error.Illegal_Parameter},
+		{Hello_Error.Invalid_Retry_Group, Protocol_Error.Illegal_Parameter},
+		{Hello_Error.Unoffered_Group, Protocol_Error.Illegal_Parameter},
+		{Hello_Error.Key_Share_Size_Mismatch, Protocol_Error.Illegal_Parameter},
 		{Hello_Error.Unsolicited_Extension, Protocol_Error.Handshake_Failure},
+		// The allocator's cause stays its own.
+		{mem.Allocator_Error.Out_Of_Memory, mem.Allocator_Error.Out_Of_Memory},
 		{Handshake_Error.Verification_Failed, Protocol_Error.Decrypt_Error},
 		{Handshake_Error.Key_Derivation_Failed, Protocol_Error.Internal_Error},
 		{Handshake_Error.Invalid_Secret_Length, Protocol_Error.Internal_Error},
@@ -211,6 +221,46 @@ quic_keys_clear_erases_and_takes_nil :: proc(t: ^testing.T) {
 }
 
 // A failed QUIC handshake is reported as CRYPTO_ERROR, 0x0100 plus the TLS
+// The variant for client authentication reports a ServerHello it refuses by
+// its cause, as quic_handshake_secrets does, so the CRYPTO_ERROR names the
+// alert of that cause rather than decode_error for every one.
+@(test)
+quic_application_secrets_mutual_keeps_the_server_hello_cause :: proc(t: ^testing.T) {
+	params := []u8{1, 2, 3}
+	hello_storage: [1024]u8
+	hello := quic_retry_test_first(hello_storage[:])
+	// quic_transport_parameters, as the HTTP/3 client appends them.
+	layout, valid := client_hello_layout_decode(hello)
+	assert(valid)
+	at := len(hello)
+	resumption_put_u16(hello_storage[:], &at, QUIC_EXTENSION_PARAMETERS)
+	resumption_put_u16(hello_storage[:], &at, u16(len(params)))
+	at += copy(hello_storage[at:], params)
+	retry_put_u24(hello_storage[:], 1, at - 4)
+	retry_put_u16(hello_storage[:], layout.extensions_length_offset, u16(layout.extensions_size + 4 + len(params)))
+	hello = hello_storage[:at]
+	testing.expect_value(t, quic_client_hello_policy(hello, params), nil)
+
+	secret: [32]u8
+	for i in 0 ..< 32 {secret[i] = u8(i + 1)}
+	flight := []u8{8, 0, 0, 2, 0, 0, 20, 0, 0, 1, 0}
+	Row :: struct {
+		server_hello: []u8,
+		cause:        Error,
+	}
+	rows := [?]Row {
+		{{2, 0, 0, 1, 0}, Handshake_Error.Truncated},
+		{{2, 0, 0, 9, 0}, Handshake_Error.Length_Mismatch},
+		{{8, 0, 0, 1, 0}, Hello_Error.Not_A_Server_Hello},
+	}
+	for row in rows {
+		keys, client_flight, e := engine_quic_application_secrets_mutual(secret, hello, row.server_hello, flight, "example.com", nil, time.now(), params, params, nil, context.allocator)
+		defer quic_application_keys_clear(&keys)
+		testing.expectf(t, e == row.cause, "% x: %v", row.server_hello, e)
+		testing.expect(t, client_flight == nil)
+	}
+}
+
 // alert (RFC 9001 section 4.8), whichever layer of the package reported it.
 @(test)
 quic_crypto_error_is_0x100_plus_the_alert :: proc(t: ^testing.T) {
@@ -363,11 +413,15 @@ quic_client_hello_retry_shares_the_group_asked_for :: proc(t: ^testing.T) {
 		testing.expect(t, bytes.equal(transcript[4:36], digest[:]))
 		testing.expect(t, bytes.equal(transcript[36:tn], retry))
 
-		// The ServerHello must select the group of the retry.
+		// The ServerHello must select the group of the retry: another one is
+		// illegal_parameter (RFC 8446 section 4.2.8), CRYPTO_ERROR 0x12f.
 		sh_storage: [256]u8
 		x := quic_retry_test_server_hello(sh_storage[:], .X25519, 32)
 		_, xe := quic_server_hello_decode(x, false, transcript[:tn])
 		testing.expect_value(t, xe, Error(Hello_Error.Unoffered_Group))
+		_, public_xe := server_hello_decode(x, false, transcript[:tn])
+		testing.expect_value(t, public_xe, Error(Protocol_Error.Illegal_Parameter))
+		testing.expect_value(t, quic_crypto_error(xe), u64(0x12f))
 		g := quic_retry_test_server_hello(sh_storage[:], c.group, share_size)
 		hello, ge := quic_server_hello_decode(g, false, transcript[:tn])
 		testing.expect_value(t, ge, nil)
@@ -375,20 +429,28 @@ quic_client_hello_retry_shares_the_group_asked_for :: proc(t: ^testing.T) {
 		_, plain := quic_server_hello_decode(g, false, nil)
 		testing.expect_value(t, plain, Error(Hello_Error.Unoffered_Group))
 
-		// A second retry is unexpected_message (RFC 8446 section 4.1.4).
+		// A second retry is unexpected_message (RFC 8446 section 4.1.4),
+		// CRYPTO_ERROR 0x10a, from the decoder and from the key schedule.
 		_, again := server_hello_decode(retry, false, transcript[:tn])
 		testing.expect_value(t, again, Error(Protocol_Error.Unexpected_Message))
+		_, again_cause := quic_server_hello_decode(retry, false, transcript[:tn])
+		testing.expect_value(t, again_cause, Error(Hello_Error.Hello_Retry_Unsupported))
+		testing.expect_value(t, quic_crypto_error(again_cause), u64(0x10a))
 
 		// A share of another size is refused.
 		_, _, wrong := quic_client_hello_retry(second_storage[:], transcript[:], first, retry, share[:32])
 		testing.expect(t, wrong != nil)
 	}
 
-	// X25519 was shared already: a retry for it makes no change.
+	// X25519 was shared already: a retry for it is illegal_parameter (RFC
+	// 8446 section 4.2.8), as is one that asks for nothing (section 4.1.4).
 	retry_storage: [128]u8
 	is_retry, _, err := quic_hello_retry(first, quic_retry_test_request(retry_storage[:], .X25519))
 	testing.expect(t, is_retry)
-	testing.expect(t, err != nil)
+	testing.expect_value(t, err, Error(Protocol_Error.Illegal_Parameter))
+	is_retry, _, err = quic_hello_retry(first, compat_test_server_hello(retry_storage[:], HELLO_RETRY_REQUEST_RANDOM[:], nil, {0, 43, 0, 2, 3, 4}))
+	testing.expect(t, is_retry)
+	testing.expect_value(t, err, Error(Protocol_Error.Illegal_Parameter))
 	// A ServerHello is not a retry.
 	sh_storage: [256]u8
 	is_retry, _, err = quic_hello_retry(first, quic_retry_test_server_hello(sh_storage[:], .X25519, 32))

@@ -31,6 +31,7 @@ tcp_transport :: proc(tcp: ^net.TCP_Connection) -> net.Connection {
 	if tcp == nil {
 		return {}
 	}
+
 	fork := net.tcp_connection(tcp)
 
 	return {
@@ -43,12 +44,49 @@ tcp_transport :: proc(tcp: ^net.TCP_Connection) -> net.Connection {
 	}
 }
 
-@(private)
+// What a recv's result means for the read loop.
+Tcp_Recv_Step :: enum {
+	// Return count and the error as recv reported them (nil included).
+	Return,
+	// Recv again: a signal, or the receive timeout of a deadline still ahead.
+	Retry,
+	// The receive timeout of an earlier deadline fired with none set now:
+	// clear it, wait for the socket and recv again.
+	Wait_Without_Timeout,
+	// The receive timeout fired and the deadline has passed.
+	Deadline_Passed,
+}
+
+// The receive timeout (SO_RCVTIMEO) expires as EAGAIN, .Would_Block, which
+// is the deadline's and is handled here; .Timeout is ETIMEDOUT, the kernel
+// giving the connection up, and is returned as received.
+tcp_transport_recv_step :: proc(recv_error: net.TCP_Recv_Error, count: int, deadline, now: time.Time) -> Tcp_Recv_Step {
+	if recv_error == .Interrupted && count == 0 {
+		return .Retry
+	}
+
+	if recv_error != .Would_Block {
+		return .Return
+	}
+
+	if deadline == (time.Time{}) {
+		return .Wait_Without_Timeout if count == 0 else .Return
+	}
+
+	if time.diff(now, deadline) > 0 {
+		return .Retry
+	}
+
+	return .Deadline_Passed
+}
+
 tcp_transport_read :: proc(data: rawptr, dst: []u8) -> (n: int, err: net.Network_Error) {
 	tcp := cast(^net.TCP_Connection)data
+
 	if tcp.closed {
 		return 0, net.Connection_Error.Closed
 	}
+
 	if len(dst) == 0 {
 		return 0, nil
 	}
@@ -56,17 +94,21 @@ tcp_transport_read :: proc(data: rawptr, dst: []u8) -> (n: int, err: net.Network
 	for {
 		if tcp.read_deadline != (time.Time{}) {
 			remaining := time.diff(time.now(), tcp.read_deadline)
+
 			if remaining <= 0 {
 				return 0, net.TCP_Recv_Error.Timeout
 			}
+
 			// Never a sub-millisecond positive timeout the OS could take for
 			// none at all (an unbounded wait).
 			remaining = max(remaining, time.Millisecond)
 			if option_error := net.set_option(tcp.socket, .Receive_Timeout, remaining); option_error != nil {
 				ready, wait_error := tcp_transport_wait(tcp.socket, remaining)
+
 				if wait_error != nil {
 					return 0, option_error
 				}
+
 				if !ready {
 					continue
 				}
@@ -74,27 +116,28 @@ tcp_transport_read :: proc(data: rawptr, dst: []u8) -> (n: int, err: net.Network
 		}
 
 		count, recv_error := net.recv_tcp(tcp.socket, dst)
-		if recv_error == .Interrupted && count == 0 {
+
+		switch tcp_transport_recv_step(recv_error, count, tcp.read_deadline, time.now()) {
+		case .Retry:
 			continue
-		}
-		if (recv_error == .Timeout || recv_error == .Would_Block) && count == 0 && tcp.read_deadline == (time.Time{}) {
+		case .Wait_Without_Timeout:
 			// A timeout of an earlier deadline the socket would not let go
 			// of: no deadline means no bound.
 			_ = net.set_option(tcp.socket, .Receive_Timeout, time.Duration(0))
 			if _, wait_error := tcp_transport_wait(tcp.socket, 0); wait_error != nil {
 				return 0, recv_error
 			}
+
 			continue
-		}
-		if recv_error == .Timeout || recv_error == .Would_Block && tcp.read_deadline != (time.Time{}) {
-			if recv_error == .Would_Block && time.diff(time.now(), tcp.read_deadline) > 0 {
-				continue
-			}
+		case .Deadline_Passed:
 			return count, net.TCP_Recv_Error.Timeout
+		case .Return:
 		}
+
 		if recv_error != nil {
 			return count, recv_error
 		}
+
 		if count == 0 {
 			return 0, net.Connection_Error.Peer_Closed
 		}
@@ -106,23 +149,27 @@ tcp_transport_read :: proc(data: rawptr, dst: []u8) -> (n: int, err: net.Network
 // Whether the socket became readable (or failed, or hung up: recv then says
 // which) within timeout, or with no bound when it is zero; an error when it
 // cannot be waited for at all.
-@(private)
 tcp_transport_wait :: proc(socket: net.TCP_Socket, timeout: time.Duration) -> (ready: bool, err: net.Network_Error) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
 		bound := i32(-1)
+
 		if timeout > 0 {
 			milliseconds := max(i64(1), i64((timeout + time.Millisecond - 1) / time.Millisecond))
 			bound = i32(min(milliseconds, i64(max(i32))))
 		}
+
 		descriptor := posix.pollfd {
 			fd     = posix.FD(socket),
-			events = {.IN},
+			events = { .IN },
 		}
+
 		result := posix.poll(&descriptor, 1, bound)
+
 		if result < 0 {
 			if posix.errno() == .EINTR {
 				return false, nil
 			}
+
 			return false, net.TCP_Recv_Error.Unknown
 		}
 
@@ -132,7 +179,6 @@ tcp_transport_wait :: proc(socket: net.TCP_Socket, timeout: time.Duration) -> (r
 	}
 }
 
-@(private)
 tcp_transport_set_read_deadline :: proc(data: rawptr, deadline: time.Time) -> net.Network_Error {
 	tcp := cast(^net.TCP_Connection)data
 	tcp_transport_deadline_check(tcp, deadline) or_return
@@ -142,7 +188,6 @@ tcp_transport_set_read_deadline :: proc(data: rawptr, deadline: time.Time) -> ne
 	return nil
 }
 
-@(private)
 tcp_transport_set_write_deadline :: proc(data: rawptr, deadline: time.Time) -> net.Network_Error {
 	tcp := cast(^net.TCP_Connection)data
 	tcp_transport_deadline_check(tcp, deadline) or_return
@@ -155,25 +200,26 @@ tcp_transport_set_write_deadline :: proc(data: rawptr, deadline: time.Time) -> n
 // The timeout deadline calls for, on the socket now: none for the zero
 // deadline, what remains (at least 1 ms) otherwise. A socket that refuses it
 // (EINVAL once reset, on Darwin) keeps the deadline all the same.
-@(private)
 tcp_transport_apply :: proc(tcp: ^net.TCP_Connection, option: net.Socket_Option, deadline: time.Time) {
 	when net.TCP_DEADLINES_SUPPORTED {
 		timeout: time.Duration
 		if deadline != (time.Time{}) {
 			timeout = max(time.diff(time.now(), deadline), time.Millisecond)
 		}
+
 		_ = net.set_option(tcp.socket, option, timeout)
 	}
 }
 
-@(private)
 tcp_transport_deadline_check :: proc(tcp: ^net.TCP_Connection, deadline: time.Time) -> net.Network_Error {
 	if tcp == nil {
 		return net.Connection_Error.Invalid_Connection
 	}
+
 	if tcp.closed {
 		return net.Connection_Error.Closed
 	}
+
 	if !net.TCP_DEADLINES_SUPPORTED && deadline != (time.Time{}) {
 		return net.Connection_Error.Deadline_Unsupported
 	}

@@ -18,16 +18,19 @@ curl_log_dir :: proc() -> string {
 
 @(test)
 h3_quic_curl_get :: proc(t: ^testing.T) {
+	// curl's --max-time is 90 s for each of its runs, a hang guard.
+	testing.set_fail_timeout(t, 240 * time.Second)
 	curl_get_fixture(t, false)
 }
 
 @(test)
 h3_qpack_independent_curl_zero_capacity_fallback :: proc(t: ^testing.T) {
+	// curl's --max-time is 90 s for each of its runs, a hang guard.
+	testing.set_fail_timeout(t, 240 * time.Second)
 	curl_get_fixture(t, true)
 }
 
 curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
-	testing.set_fail_timeout(t, 20 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return
@@ -85,7 +88,7 @@ curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
 	}
 	url: [80]u8
 	target := fmt.bprintf(url[:], "https://127.0.0.1:%d/", port)
-	command := [?]string{curl, "--http3-only", "-k", "--max-time", "5", "-sS", target}
+	command := [?]string{curl, "--http3-only", "-k", "--max-time", "90", "--connect-timeout", "60", "-sS", target}
 	// Both curl cases and sanitizer processes can run concurrently. The bound
 	// listener port distinguishes their live output files without shared truncation.
 	output_path_buffer, error_path_buffer: [256]u8
@@ -119,7 +122,8 @@ curl_get_fixture :: proc(t: ^testing.T, use_qpack: bool) {
 	start := time.tick_now()
 	state: os.Process_State
 
-	for time.tick_since(start) < 8 * time.Second {
+	// A hang guard past curl's own --max-time.
+	for time.tick_since(start) < 120 * time.Second {
 		st, werr := os.process_wait(child, 0)
 
 		if werr == nil && st.exited {

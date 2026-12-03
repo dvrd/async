@@ -293,9 +293,18 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 	summary, e = headers_validate(response[:], .Response); testing.expect_value(t, e, nil)
 	value, present = summary.content_length.?; testing.expect(t, present); testing.expect_value(t, value, max(u64))
 
+	// Content-Length on a 1xx or 204 is the sender's fault (RFC 9110 section
+	// 8.6): refused when this side sends it, tolerated when received, as the
+	// HTTP/1.1 and HTTP/3 clients do.
 	for status in ([3]string{"100", "103", "204"}) {
 		response[0].value = status; _, error := headers_validate(response[:], .Response)
+		testing.expect_value(t, error, nil)
+		sending, _ := message_init(.Response, "GET", .Send)
+		_, error = message_headers(&sending, response[:], false)
 		testing.expect_value(t, error, Error_Code.Protocol_Error)
+		receiving, _ := message_init(.Response, "GET", .Receive)
+		_, error = message_headers(&receiving, response[:], status == "204")
+		testing.expect_value(t, error, nil)
 	}
 
 	response[0].value = "304"; _, e = headers_validate(response[:], .Response); testing.expect_value(t, e, nil)
@@ -714,6 +723,30 @@ h2_message_review_regressions :: proc(t: ^testing.T) {
 	_, e = message_headers(&state, response[:], false, {max_fields = -1, max_list_bytes = 65536})
 	testing.expect_value(t, e, HTTP2_Error.Invalid_Config)
 	testing.expect_value(t, state, before)
+}
+
+// A PUSH_PROMISE whose :method is not safe is a stream PROTOCOL_ERROR on the
+// promised stream (RFC 9113 section 8.4.1); the safe methods are GET, HEAD,
+// OPTIONS and TRACE (RFC 9110 section 9.2.1).
+@(test)
+h2_promise_with_an_unsafe_method_is_refused :: proc(t: ^testing.T) {
+	c: Connection
+	config := test_receive_config(.Client)
+	assert(connection_init(&c, config, {promise_policy = .Offer, header_sections = 2}, rt.heap_allocator()) == nil)
+	defer assert(connection_destroy(&c) == nil)
+	fields := [4]hpack.Field{{":method", "GET", false}, {":scheme", "https", false}, {":authority", "example.test", false}, {":path", "/", false}}
+
+	for method in ([]string{"GET", "HEAD", "OPTIONS", "TRACE"}) {
+		fields[0].value = method
+		_, _, error := promise_receive_validate(c._state, fields[:])
+		testing.expectf(t, error == nil, "%s refused: %v", method, error)
+	}
+
+	for method in ([]string{"POST", "PUT", "DELETE", "PATCH", "CONNECT", "PURGE", "get"}) {
+		fields[0].value = method
+		_, _, error := promise_receive_validate(c._state, fields[:])
+		testing.expectf(t, error == Error_Code.Protocol_Error, "%s accepted: %v", method, error)
+	}
 }
 
 @(test)

@@ -865,6 +865,88 @@ peer_update_while_ours_is_pending_still_converges :: proc(t: ^testing.T) {
 	key_update_exchange(t, p, 0, 1)
 }
 
+// RFC 9002 section 6.2.4: a PTO sends an ack-eliciting probe. A client with
+// as many packets in flight as its table holds (CONNECTION_PACKETS) whose
+// acknowledgements were all lost still sends one: without it nothing reaches
+// the server, whose next packets carry no ACK (it sent those already), and
+// the connection waits out its idle timeout.
+@(test)
+conn_pto_probe_goes_out_with_every_packet_slot_in_flight :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	// Windows as HTTP/3 sizes them, wide enough to keep the table full.
+	p := open_pair(t, wide_limits(), false, {send = 256 * 1024, recv = 1 << 20, allocator = context.allocator})
+	defer close_pair(p)
+	settle(t, p)
+	data := make([]u8, 1 << 20)
+	defer delete(data)
+	written := 0
+	now := i64(p.link.now)
+	// The paths the link gives each side's datagrams (endpoint).
+	client, server := u32(1), u32(2)
+	buf, reply: [quic.CONNECTION_MAX_DATAGRAM]u8
+	// A congestion window wider than the table: the table is the limit. The
+	// server takes every packet in; each of its ACKs is lost.
+	p.client.model.congestion_window = 1 << 20
+	full := false
+	for _ in 0 ..< 10_000 {
+		for written < len(data) {
+			n, e := quic.write(p.client, 0, data[written:min(written + 1000, len(data))], false)
+			if e != .None || n == 0 {
+				break
+			}
+			written += n
+		}
+		n, e := quic.pump(p.client, now, buf[:])
+		if e == .None && n > 0 {
+			testing.expect_value(t, quic.ingest(p.server, now, client, buf[:n]), quic.Connection_Error.None)
+			continue
+		}
+		if quic.connection_stats(p.client).live_packets >= quic.CONNECTION_PACKETS {
+			full = true
+			break
+		}
+		timer := quic.connection_timer(p.client, now)
+		if !timer.armed || timer.kind != .Pacing {
+			break
+		}
+		now = max(now, timer.at)
+		if tn, te := quic.connection_on_timeout(p.client, now, buf[:]); te == .None && tn > 0 {
+			testing.expect_value(t, quic.ingest(p.server, now, client, buf[:tn]), quic.Connection_Error.None)
+		}
+	}
+	if !testing.expect(t, full, "the client's packet table fills") {
+		return
+	}
+	// Every acknowledgement of those packets is lost.
+	for {
+		sn, se := quic.pump(p.server, now, reply[:])
+		if se != .None || sn == 0 {
+			break
+		}
+	}
+	timer := quic.connection_timer(p.client, now)
+	testing.expect(t, timer.armed && !timer.idle && timer.kind != .Loss, "a PTO is armed")
+	probe, pe := quic.connection_on_timeout(p.client, max(now, timer.at), buf[:])
+	testing.expect_value(t, pe, quic.Connection_Error.None)
+	if !testing.expect(t, probe > 0, "the PTO sends a probe") {
+		return
+	}
+	now = max(now, timer.at)
+	testing.expect_value(t, quic.ingest(p.server, now, client, buf[:probe]), quic.Connection_Error.None)
+	// The server acknowledges the probe, and with it the packets before it.
+	acked := false
+	for {
+		sn, se := quic.pump(p.server, now + 30, reply[:])
+		if se != .None || sn == 0 {
+			break
+		}
+		_ = quic.ingest(p.client, now + 30, server, reply[:sn])
+		acked = true
+	}
+	testing.expect(t, acked, "the server answers the probe")
+	testing.expect(t, quic.connection_stats(p.client).live_packets < quic.CONNECTION_PACKETS / 2, "the ACK frees the client's packet table")
+}
+
 @(test)
 review_stream_loss_must_retransmit_data :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), false)
@@ -1756,6 +1838,233 @@ failed_connection_sends_its_error_code :: proc(t: ^testing.T) {
 	testing.expect_value(t, m, 0)
 	testing.expect_value(t, e, .Failed)
 	testing.expect_value(t, p.client.phase, .Failed)
+}
+
+// Runs the handshake up to the client's receipt of the server's first flight:
+// the client holds Handshake and 1-RTT keys but has seen no HANDSHAKE_DONE.
+half_handshake :: proc(t: ^testing.T, p: ^Pair) {
+	_, ce := post(p, p.client, {})
+	testing.expect_value(t, ce, .None)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), .None)
+	for _ in 0 ..< 8 {
+		n, se := post(p, p.server, {})
+		testing.expect(t, se == .None || se == .Congestion)
+		if n == 0 {
+			break
+		}
+	}
+	testing.expect_value(t, deliver(p, i64(p.link.now)), .None)
+	testing.expect(t, !p.client.seen_done)
+}
+
+// Seals plain into a Handshake packet from the server to the client.
+server_handshake_packet :: proc(p: ^Pair, dst, plain: []u8) -> int {
+	pn := p.server.model.spaces[1].next_send
+	hn, _, he := quic.long_header_encode_v1(
+		dst,
+		{
+			kind = .Handshake,
+			destination_id = p.client.local_cid[:p.client.local_cid_len],
+			source_id = p.server.local_cid[:p.server.local_cid_len],
+			packet_number = u32(pn),
+			packet_number_length = 4,
+			ciphertext_length = u64(len(plain) + 16),
+			length_width = 2,
+		},
+	); assert(he == .None)
+	n, e := quic.handshake_payload_seal(&p.server.hs, dst[hn:], dst[:hn], plain, .Handshake, pn)
+	assert(e == .None)
+	assert(quic.handshake_header_protection_apply(&p.server.hs, dst[:hn + n], .Handshake) == .None)
+	return hn + n
+}
+
+// HANDSHAKE_DONE, NEW_TOKEN and an application CONNECTION_CLOSE (0x1d) may
+// only appear in 1-RTT packets (RFC 9000 section 12.4, Table 3). In a
+// Handshake packet each is a PROTOCOL_VIOLATION (section 12.5): the client
+// fails at once instead of discarding its Handshake keys on a HANDSHAKE_DONE
+// the server could not legitimately have sent yet, or reporting an
+// application close the peer never made.
+@(test)
+one_rtt_frames_in_a_handshake_packet_are_a_protocol_violation :: proc(t: ^testing.T) {
+	frames := [?][]u8 {
+		{0x1e, 0, 0, 0},
+		{0x07, 1, 9, 0},
+		{0x1d, 0x40, 0x11, 0},
+	}
+	for plain in frames {
+		p := open_pair(t, wide_limits(), false)
+		defer close_pair(p)
+		half_handshake(t, p)
+		testing.expect(t, !p.client.hs.handshake_discarded)
+		packet: [256]u8
+		n := server_handshake_packet(p, packet[:], plain)
+		testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, packet[:n]), .Protocol)
+		testing.expect_value(t, p.client.phase, .Failed)
+		testing.expect_value(t, p.client.fail_code, u64(0xa))
+		testing.expect(t, !p.client.seen_done && !p.client.peer_closed)
+	}
+	// A transport close (0x1c) in a Handshake packet is permitted and taken.
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	half_handshake(t, p)
+	packet: [256]u8
+	n := server_handshake_packet(p, packet[:], []u8{0x1c, 0x0a, 0, 0})
+	testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, packet[:n]), .None)
+	testing.expect(t, p.client.peer_closed && !p.client.peer_close_application)
+}
+
+// A packet with two ACK frames acknowledging different packets acknowledges
+// both (RFC 9000 section 12.4 allows any number of ACK frames; section 13.2.4
+// lets a peer split its ranges over several). A packet acknowledged only by
+// the second frame used to stay in flight and be declared lost later.
+@(test)
+every_ack_frame_in_a_packet_acknowledges :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	first := p.client.model.spaces[2].next_send
+	held: [2][quic.CONNECTION_MAX_DATAGRAM]u8
+	for &buf in held {
+		testing.expect_value(t, quic.queue_ping(p.client), .None)
+		n, e := quic.pump(p.client, i64(p.link.now), buf[:])
+		testing.expect(t, e == .None && n > 0)
+	}
+	testing.expect_value(t, p.client.model.spaces[2].next_send, first + 2)
+	active :: proc(c: ^quic.Connection, pn: u64) -> bool {
+		for packet in c.model.packets[2] {
+			if packet.active && packet.number == pn {
+				return true
+			}
+		}
+		return false
+	}
+	testing.expect(t, active(p.client, first) && active(p.client, first + 1))
+	// ACK{first + 1}, ACK{first}: the second frame alone names first.
+	plain: [64]u8
+	at, ok := quic.encode_ack(plain[:], 0, first + 1, first + 1)
+	testing.expect(t, ok)
+	at, ok = quic.encode_ack(plain[:], at, first, first)
+	testing.expect(t, ok)
+	packet: [256]u8
+	n := migration_peer_packet(p, packet[:], plain[:at], p.server.model.spaces[2].next_send)
+	testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, packet[:n]), .None)
+	testing.expect(t, !active(p.client, first + 1), "the first frame's packet is acknowledged")
+	testing.expect(t, !active(p.client, first), "the second frame's packet is acknowledged")
+}
+
+// After the peer's key update, a packet it sent under the old keys that
+// arrives after the first packet of the new phase is still read (RFC 9001
+// section 6.5: old read keys are retained for three PTOs) instead of failing
+// authentication and being dropped; after the three PTOs it is refused.
+@(test)
+peer_packets_reordered_across_a_key_update_are_read :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	held: [3][quic.CONNECTION_MAX_DATAGRAM]u8
+	sizes: [3]int
+	for i in 0 ..< 2 {
+		testing.expect_value(t, quic.queue_ping(p.server), .None)
+		n, e := quic.pump(p.server, i64(p.link.now), held[i][:])
+		testing.expect(t, e == .None && n > 0)
+		sizes[i] = n
+	}
+	phase := p.server.hs.one_rtt_write.phase
+	testing.expect_value(t, quic.update_keys(p.server), .None)
+	testing.expect_value(t, quic.queue_ping(p.server), .None)
+	n, e := quic.pump(p.server, i64(p.link.now), held[2][:])
+	testing.expect(t, e == .None && n > 0)
+	sizes[2] = n
+	now := i64(p.link.now)
+	testing.expect_value(t, quic.ingest(p.client, now, 2, held[2][:sizes[2]]), .None)
+	testing.expect(t, p.client.hs.one_rtt_read.phase != phase)
+	// The first old packet, reordered behind the update, is read.
+	testing.expect_value(t, quic.ingest(p.client, now, 2, held[0][:sizes[0]]), .None)
+	testing.expect_value(t, p.client.aead_failed, u64(0))
+	testing.expect(t, p.client.hs.one_rtt_read.phase != phase, "the current phase is kept")
+	// Past three PTOs the old keys are discarded and the second is refused.
+	later := now + 3 * quic.recovery_base_pto(&p.client.model) + 1
+	testing.expect_value(t, quic.ingest(p.client, later, 2, held[1][:sizes[1]]), .Discarded)
+	testing.expect_value(t, p.client.aead_failed, u64(1))
+}
+
+// The ACK Delay of a Handshake-space ACK comes out of the RTT sample, as a
+// 1-RTT one's does; RFC 9002 section 5.3 excuses only the Initial space. It
+// used to be dropped, inflating the handshake's RTT estimate.
+@(test)
+handshake_ack_delay_adjusts_the_rtt_sample :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	half_handshake(t, p)
+	// The client's Finished goes out now; the server's ACK for it arrives
+	// 100 ms later, reporting that the server held it 40 ms.
+	sent := i64(p.link.now)
+	pn := p.client.model.spaces[1].next_send
+	_, ce := post(p, p.client, {})
+	testing.expect_value(t, ce, .None)
+	testing.expect_value(t, p.client.model.spaces[1].next_send, pn + 1)
+	testing.expect(t, p.client.model.has_first_rtt)
+	before := p.client.model.smoothed_rtt
+	min_rtt := p.client.model.min_rtt
+	plain: [32]u8
+	at, ok := quic.encode_ack(plain[:], 0, pn, pn, quic.ack_delay_field(40))
+	testing.expect(t, ok)
+	packet: [256]u8
+	n := server_handshake_packet(p, packet[:], plain[:at])
+	testing.expect_value(t, quic.ingest(p.client, sent + 100, 2, packet[:n]), .None)
+	testing.expect_value(t, p.client.model.latest_rtt, i64(100))
+	adjusted: i64 = 60 if 100 >= min_rtt + 40 else 100
+	testing.expect_value(t, p.client.model.smoothed_rtt, (7 * before + adjusted) / 8)
+}
+
+// A server that fails on the client's first flight, before it has Handshake
+// keys, still sends a CONNECTION_CLOSE, in an Initial packet (RFC 9000 section
+// 10.2.3), so the client learns why instead of retrying until its idle
+// timeout. It used to close its model at once and send nothing.
+@(test)
+failure_before_handshake_keys_closes_in_the_initial_space :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	// The client's first Initial carries HANDSHAKE_DONE, which no Initial
+	// packet may (section 12.4): PROTOCOL_VIOLATION before any key is armed.
+	packet: [1200]u8
+	pn := p.client.model.spaces[0].next_send
+	header := quic.Long_Header {
+		kind                 = .Initial,
+		destination_id       = p.server.local_cid[:p.server.local_cid_len],
+		source_id            = p.client.local_cid[:p.client.local_cid_len],
+		packet_number        = u32(pn),
+		packet_number_length = 4,
+		length_width         = 2,
+	}
+	// The header's size does not depend on the length it carries.
+	hn, _, he := quic.long_header_encode_v1(packet[:], header)
+	testing.expect_value(t, he, .None)
+	plain := make([]u8, len(packet) - hn - 16)
+	defer delete(plain)
+	plain[0] = 0x1e
+	header.ciphertext_length = u64(len(plain) + 16)
+	hn, _, he = quic.long_header_encode_v1(packet[:], header)
+	testing.expect_value(t, he, .None)
+	n, se := quic.handshake_payload_seal(&p.client.hs, packet[hn:], packet[:hn], plain, .Initial, pn)
+	testing.expect_value(t, se, .None)
+	testing.expect_value(t, hn + n, len(packet))
+	testing.expect_value(t, quic.handshake_header_protection_apply(&p.client.hs, packet[:], .Initial), .None)
+	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), 1, packet[:]), .Protocol)
+	testing.expect_value(t, p.server.phase, .Failed)
+	testing.expect(t, !p.server.model.handshake_armed, "no Handshake keys yet")
+	out: [1500]u8
+	m, e := quic.pump(p.server, i64(p.link.now), out[:])
+	testing.expect_value(t, e, .None)
+	testing.expect(t, m > 0, "a CONNECTION_CLOSE goes out")
+	if m > 0 {
+		testing.expect(t, out[0] & 0xf0 == 0xc0, "an Initial packet")
+		testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, out[:m]), .None)
+		testing.expect_value(t, p.client.phase, .Draining)
+		testing.expect(t, p.client.peer_closed && p.client.peer_close_error == 0xa)
+	}
+	m, e = quic.pump(p.server, i64(p.link.now), out[:])
+	testing.expect(t, m == 0 && e == .Failed)
 }
 
 @(test)

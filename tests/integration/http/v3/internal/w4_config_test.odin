@@ -18,7 +18,6 @@ W4_Config_Case :: struct {
 // Every configuration is either refused by listener_listen, or serves.
 @(test)
 w4_listener_config_is_refused_or_serves :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 240 * time.Second)
 	phases := Request_Phase_Policy {
 		enabled              = true,
 		header               = time.Second,
@@ -89,32 +88,43 @@ w4_listener_config_is_refused_or_serves :: proc(t: ^testing.T) {
 
 	for c in cases {
 		store := retry_test_store(t)
-		probe := new(Listener)
+		probe := new(Server)
 		probe.config = c.config
 		probe.config.endpoint = {net.IP4_Loopback, c.config.endpoint.port}
 		probe.config.get_certificate = h3_test_get_certificate
 		probe.config.get_certificate_user = store
+		expected := live_config_valid(probe.config)
 		port, accepted := listener_listen(probe)
+		testing.expect_value(t, accepted, expected)
 		listener_close(probe)
 		free(probe)
 		tls.certificate_destroy(store)
 
-		if !accepted {
+		if !expected {
 			fmt.printfln("W4K %-32s refused", c.name)
 			continue
 		}
+		testing.expect(t, port != 0)
 
 		f := new(E2E)
 
-		if !e2e_start(t, f, c.config) {
+		started_ok := e2e_start(t, f, c.config)
+		if c.name == "defaults" {
+			testing.expect(t, started_ok)
+		}
+		if !started_ok {
 			free(f)
 			continue
 		}
 
 		pool := new(Pool)
 		started := time.now()
-		e2e_exchange(f, pool, {method = "GET", target = "/fix/300", qpack = c.config.qpack if qpack_config_valid(c.config.qpack) else Qpack_Config{}}, 2 * time.Second, result)
+		wait := E2E_EXCHANGE_WAIT if c.name == "defaults" else 2 * time.Second
+		e2e_exchange(f, pool, {method = "GET", target = "/fix/300", qpack = c.config.qpack if qpack_config_valid(c.config.qpack) else Qpack_Config{}}, wait, result)
 		first, first_status, first_reason := result.error, result.status, fmt.tprintf("%s", e2e_reason(result))
+		if c.name == "defaults" {
+			testing.expect(t, first == nil && first_status == 200)
+		}
 		e2e_exchange(f, pool, {method = "POST", target = "/echo", body = data, qpack = c.config.qpack if qpack_config_valid(c.config.qpack) else Qpack_Config{}}, 2 * time.Second, result)
 		sync.lock(&f.lock)
 		deaths := f.death_count
@@ -162,7 +172,14 @@ w4_live_listen_config :: proc(t: ^testing.T) {
 		s := new(Live)
 		s.config = c.config
 		s.config.endpoint.address = net.IP4_Loopback
+		expected := live_config_valid(s.config)
 		port, ok := live_listen(s)
+		testing.expect_value(t, ok, expected)
+		if expected {
+			testing.expect(t, port != 0)
+		} else {
+			testing.expect_value(t, port, 0)
+		}
 		fmt.printfln("W4L %-28s -> ok %v port %d dead %v reason %q", c.name, ok, port, s.dead, s.reason)
 		// A second listen on the same state, and steps and closes in any order.
 		port2, ok2 := live_listen(s)
@@ -184,7 +201,7 @@ w4_live_listen_config :: proc(t: ^testing.T) {
 	free(zero)
 	live_close(nil)
 	testing.expect(t, !live_step(nil))
-	listener: Listener
+	listener: Server
 	testing.expect(t, !listener_step(&listener))
 	testing.expect(t, !listener_pending(&listener))
 	listener_drain(&listener)
@@ -195,7 +212,7 @@ w4_live_listen_config :: proc(t: ^testing.T) {
 	_, ok := listener_listen(nil)
 	testing.expect(t, !ok)
 	// Listen twice; listen after close.
-	twice := new(Listener)
+	twice := new(Server)
 	defer free(twice)
 	twice.config = {
 		endpoint    = {net.IP4_Loopback, 0},
@@ -361,7 +378,6 @@ w4_client_lifecycle :: proc(f: ^E2E, pool: ^Pool, result: ^Client_Result, budget
 
 @(test)
 w4_client_allocator_discipline :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 240 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -389,7 +405,7 @@ w4_client_allocator_discipline :: proc(t: ^testing.T) {
 
 		{
 			context.allocator = ambient_allocator
-			first, opened = w4_client_lifecycle(f, pool, result, 3 * time.Second)
+			first, opened = w4_client_lifecycle(f, pool, result, E2E_EXCHANGE_WAIT)
 		}
 
 		total = owned.count
@@ -422,12 +438,12 @@ w4_client_allocator_discipline :: proc(t: ^testing.T) {
 
 		{
 			context.allocator = owned_allocator
-			e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, 3 * time.Second, result)
+			e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, E2E_EXCHANGE_WAIT, result)
 		}
 
 		{
 			context.allocator = ambient_allocator
-			_, _ = w4_client_lifecycle(f, pool, result, 3 * time.Second)
+			_, _ = w4_client_lifecycle(f, pool, result, E2E_EXCHANGE_WAIT)
 		}
 
 		fmt.printfln(
@@ -474,7 +490,7 @@ w4_client_allocator_discipline :: proc(t: ^testing.T) {
 }
 
 W4_Server :: struct {
-	listener: Listener,
+	listener: Server,
 	lock:     sync.Mutex,
 	stop:     bool,
 	calls:    int,
@@ -537,7 +553,6 @@ w4_server_worker :: proc(s: ^W4_Server) {
 
 @(test)
 w4_server_allocator_discipline :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 400 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	// The fixture is used for its roots and exchange helpers only.
@@ -649,7 +664,7 @@ w4_server_allocator_discipline :: proc(t: ^testing.T) {
 		return
 	}
 
-	listened, first, second, opened, calls, releases := run(t, f, store, owned_allocator, ambient_allocator, result, 3 * time.Second)
+	listened, first, second, opened, calls, releases := run(t, f, store, owned_allocator, ambient_allocator, result, E2E_EXCHANGE_WAIT)
 	total = owned.count
 	fmt.printfln(
 		"W4A server: listen %v first %v second %v tunnel %v calls %d releases %d; listener allocator: %d allocations, %d bytes, %d live, %d bad frees; other context.allocator: %d allocations, %d live, %d bad frees",
@@ -709,7 +724,6 @@ w4_live_worker :: proc(r: ^W4_Live_Run) {
 // context.allocators: each allocation must return to the allocator it came from.
 @(test)
 w4_live_standalone_allocators :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	f := new(E2E)
@@ -766,9 +780,9 @@ w4_live_standalone_allocators :: proc(t: ^testing.T) {
 		blocked_streams = 16,
 	}
 	fields := [1]Field{{"x-custom-one", "a-value-worth-indexing", false}}
-	e2e_exchange(f, pool, {method = "GET", target = "/a", qpack = qpack, headers = fields[:]}, 3 * time.Second, result)
+	e2e_exchange(f, pool, {method = "GET", target = "/a", qpack = qpack, headers = fields[:]}, E2E_EXCHANGE_WAIT, result)
 	first := result.error
-	e2e_exchange(f, pool, {method = "POST", target = "/b", qpack = qpack, headers = fields[:], body = data[:], trailers = {{"x-t", "v", false}}}, 3 * time.Second, result)
+	e2e_exchange(f, pool, {method = "POST", target = "/b", qpack = qpack, headers = fields[:], body = data[:], trailers = {{"x-t", "v", false}}}, E2E_EXCHANGE_WAIT, result)
 	second := result.error
 	// A request left pending in its body when the connection is closed.
 	f.port = saved

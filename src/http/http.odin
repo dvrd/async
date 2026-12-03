@@ -9,9 +9,11 @@ import "core:time"
 MAX_HEADER_SIZE :: 16384
 MAX_HEADERS :: 128
 // The most a received HTTP/1.1 field section (a request or response head, or
-// a chunked body's trailers) may be configured to take: octets and field
-// lines. Real sites send Set-Cookie and CSP heads above MAX_HEADER_SIZE;
-// Envoy's ceiling is about 60 KiB, Go's server default 1 MiB.
+// a chunked body's trailers) may be configured to take in octets, and the
+// most field lines a request head or a trailer section may be configured to
+// take; a response head holds MAX_HEADERS field lines (v1.Response_Head).
+// Real sites send Set-Cookie and CSP heads above MAX_HEADER_SIZE; Envoy's
+// ceiling is about 60 KiB, Go's server default 1 MiB.
 MAX_RECEIVED_HEADER_SIZE :: 64 * 1024
 MAX_RECEIVED_HEADERS :: 256
 MAX_BODY_SIZE :: 64 << 20
@@ -27,9 +29,11 @@ Method :: enum {
 	DELETE,
 	OPTIONS,
 }
+
 Header :: struct {
 	name, value: string,
 }
+
 URL :: struct {
 	// All strings borrow input. host excludes IPv6 brackets/port;
 	// authority retains them for Host. Empty target means '/'.
@@ -37,6 +41,7 @@ URL :: struct {
 	port:                            int,
 	secure:                          bool,
 }
+
 HTTP_Error :: enum {
 	None,
 	Invalid_URL,
@@ -78,9 +83,11 @@ HTTP_Error :: enum {
 // Repeated field lines must be combined by the caller ("*" is only valid alone).
 if_none_match :: proc(value, current: string) -> (matches, valid: bool) {
 	trimmed := strings.trim(value, " \t")
+
 	if trimmed == "*" {
 		return true, true
 	}
+
 	remaining := trimmed
 	seen := false
 	// Weak comparison ignores the weakness indicator on both sides.
@@ -91,25 +98,31 @@ if_none_match :: proc(value, current: string) -> (matches, valid: bool) {
 		if len(remaining) == 0 {
 			break
 		}
+
 		if strings.has_prefix(remaining, "W/") {
 			remaining = remaining[2:]
 		}
+
 		if len(remaining) == 0 || remaining[0] != '"' {
 			return false, false
 		}
+
 		end := 1
 
 		for end < len(remaining) && remaining[end] != '"' {
 			c := remaining[end]
+
 			if !(c == 0x21 || (c >= 0x23 && c <= 0x7e) || c >= 0x80) {
 				return false, false
 			}
+
 			end += 1
 		}
 
 		if end == len(remaining) {
 			return false, false
 		}
+
 		seen = true
 		matches = matches || remaining[:end + 1] == opaque
 		remaining = strings.trim_left(remaining[end + 1:], " \t")
@@ -134,6 +147,7 @@ header_name_valid :: proc(s: string) -> bool {
 
 	return true
 }
+
 // True for a response field that HTTP/2 and HTTP/3 forbid (RFC 9113 section
 // 8.2.2, RFC 9114 section 4.2): the connection-specific fields connection,
 // proxy-connection, keep-alive, upgrade, transfer-encoding and te, in any case,
@@ -145,7 +159,7 @@ response_header_forbidden_h2_h3 :: proc(name: string) -> bool {
 		return true
 	}
 
-	for forbidden in ([?]string{"connection", "proxy-connection", "keep-alive", "upgrade", "transfer-encoding", "te"}) {
+	for forbidden in ([?]string{ "connection", "proxy-connection", "keep-alive", "upgrade", "transfer-encoding", "te" }) {
 		if ascii_equal_fold(name, forbidden) {
 			return true
 		}
@@ -157,12 +171,17 @@ response_header_forbidden_h2_h3 :: proc(name: string) -> bool {
 // True for a field name that may not appear in a trailer section, sent or
 // received, on HTTP/1.1, HTTP/2 and HTTP/3 alike: the fields that frame the
 // message (content-length, transfer-encoding, trailer, te, connection,
-// content-encoding, content-type, content-range), route it (host, location,
-// max-forwards, cache-control), authenticate it (authorization,
-// proxy-authorization, www-authenticate, proxy-authenticate) or carry
-// cookies (cookie, set-cookie). RFC 9110 section 6.5.1: a sender MUST NOT
-// generate a trailer field whose definition does not permit it there, and
-// RFC 9110 section 6.5.2 lists these kinds of field. Compared in any case.
+// keep-alive, proxy-connection, upgrade, content-encoding, content-type,
+// content-range), route it (host, location, max-forwards, cache-control,
+// pragma), modify the request (expect, range, if-match, if-none-match,
+// if-modified-since, if-unmodified-since, if-range), authenticate it
+// (authorization, proxy-authorization, www-authenticate,
+// proxy-authenticate) or carry cookies (cookie, set-cookie). RFC 9110
+// section 6.5.1: a sender MUST NOT generate a trailer field whose definition
+// does not permit it there, and names the kinds of field whose evaluation is
+// necessary before the content is received (framing, routing,
+// authentication, request modifiers, response controls, content format).
+// Compared in any case.
 trailer_field_forbidden :: proc(name: string) -> bool {
 	for forbidden in ([?]string {
 			"content-length",
@@ -170,6 +189,9 @@ trailer_field_forbidden :: proc(name: string) -> bool {
 			"trailer",
 			"te",
 			"connection",
+			"keep-alive",
+			"proxy-connection",
+			"upgrade",
 			"content-encoding",
 			"content-type",
 			"content-range",
@@ -177,6 +199,14 @@ trailer_field_forbidden :: proc(name: string) -> bool {
 			"location",
 			"max-forwards",
 			"cache-control",
+			"pragma",
+			"expect",
+			"range",
+			"if-match",
+			"if-none-match",
+			"if-modified-since",
+			"if-unmodified-since",
+			"if-range",
 			"authorization",
 			"proxy-authorization",
 			"www-authenticate",
@@ -210,15 +240,7 @@ header_value_valid :: proc(s: string) -> bool {
 // padded value would be malformed (RFC 9113 section 8.2.1, RFC 9114 section
 // 4.2). Other bytes are left for header_value_valid to judge.
 header_value_trim :: proc(value: string) -> string {
-	start, end := 0, len(value)
-	for start < end && (value[start] == ' ' || value[start] == '\t') {
-		start += 1
-	}
-	for end > start && (value[end - 1] == ' ' || value[end - 1] == '\t') {
-		end -= 1
-	}
-
-	return value[start:end]
+	return trim_ows(value)
 }
 
 method_text :: proc(method: Method) -> string {
@@ -258,6 +280,7 @@ Byte_Range_Kind :: enum {
 	Partial,
 	Unsatisfiable,
 }
+
 Byte_Range :: struct {
 	kind:          Byte_Range_Kind,
 	start, length: i64,
@@ -270,62 +293,76 @@ byte_range :: proc(raw_value: string, size: i64) -> Byte_Range {
 	if size < 0 || len(raw_value) > 1024 {
 		return {}
 	}
+
 	value := strings.trim(raw_value, " \t")
 	equal := strings.index_byte(value, '=')
+
 	if equal < 0 || !ascii_equal_fold(value[:equal], "bytes") {
 		return {}
 	}
+
 	spec := value[equal + 1:]
 	dash := strings.index_byte(spec, '-')
+
 	if dash < 0 {
 		return {}
 	}
+
 	left, right := spec[:dash], spec[dash + 1:]
 
 	if len(left) == 0 {
 		suffix, ok := range_decimal(right)
+
 		if !ok {
 			return {}
 		}
+
 		if suffix == 0 || size == 0 {
-			return {kind = .Unsatisfiable}
+			return { kind = .Unsatisfiable }
 		}
+
 		length := min(size, suffix)
-		return {.Partial, size - length, length}
+
+		return { .Partial, size - length, length }
 	}
 
 	first, valid := range_decimal(left)
+
 	if !valid {
 		return {}
 	}
+
 	last := max(i64(0), size - 1)
 
 	if len(right) > 0 {
 		parsed, ok := range_decimal(right)
+
 		if !ok || range_decimal_less(right, left) {
 			return {}
 		}
+
 		last = min(last, parsed)
 	}
 
 	if first >= size {
-		return {kind = .Unsatisfiable}
+		return { kind = .Unsatisfiable }
 	}
 
-	return {.Partial, first, last - first + 1}
+	return { .Partial, first, last - first + 1 }
 }
 
-@(private)
 range_decimal :: proc(value: string) -> (i64, bool) {
 	if len(value) == 0 {
 		return 0, false
 	}
+
 	result: i64
 
 	for c in value {
 		if !is_digit(c) {
 			return 0, false
 		}
+
 		digit := i64(c - '0')
 
 		if result > (max(i64) - digit) / 10 {
@@ -338,10 +375,10 @@ range_decimal :: proc(value: string) -> (i64, bool) {
 	return result, true
 }
 
-@(private)
 range_decimal_less :: proc(left, right: string) -> bool {
 	a := strings.trim_left(left, "0")
 	b := strings.trim_left(right, "0")
+
 	if len(a) != len(b) {
 		return len(a) < len(b)
 	}
@@ -376,21 +413,27 @@ response_head_validate :: proc(
 	if head.status < 100 || head.status > 599 {
 		return .Invalid_Status
 	}
+
 	if head.content_length < -1 {
 		return .Invalid_Content_Length
 	}
+
 	// No content in a 1xx or 204 (RFC 9110 section 8.6), nor in a 205: "a
 	// server MUST NOT generate content in a 205 response" (section 15.3.6).
 	if (head.status < 200 || head.status == 204 || head.status == 205) && head.content_length > 0 {
 		return .Invalid_Content_Length
 	}
+
 	if max_bytes < 0 || max_bytes > MAX_HEADER_SIZE || max_headers < 0 || max_headers > MAX_HEADERS {
 		return .Invalid_Config
 	}
+
 	if len(head.headers) > max_headers {
 		return .Header_Limit
 	}
+
 	remaining := max_bytes
+
 	for header in head.headers {
 		if !header_name_valid(header.name) || !header_value_valid(header.value) {
 			return .Invalid_Header
@@ -435,6 +478,7 @@ response_head_validate :: proc(
 
 		remaining -= 4 // ': ' and CRLF on the HTTP/1 wire
 	}
+
 	return {}
 }
 
@@ -601,6 +645,7 @@ url_parse :: proc(src: string) -> (url: URL, err: Error) {
 	}
 
 	separator := strings.index(src, "://")
+
 	if separator < 0 {
 		return {}, .Invalid_URL
 	}
@@ -617,9 +662,11 @@ url_parse :: proc(src: string) -> (url: URL, err: Error) {
 
 	rest := src[separator + 3:]
 	end := strings.index_any(rest, "/?")
+
 	if end < 0 {
 		end = len(rest)
 	}
+
 	url.authority, url.target = rest[:end], rest[end:]
 
 	if authority_error := url_authority_parse(&url); authority_error != nil {
@@ -642,7 +689,6 @@ url_is_websocket :: proc(url: URL) -> bool {
 }
 
 // Exactly four dec-octets separated by dots (RFC 3986 IPv4address).
-@(private)
 ipv4_tail_valid :: proc(text: string) -> bool {
 	parts, digits, value := 0, 0, 0
 
@@ -686,6 +732,7 @@ url_authority_parse :: proc(url: ^URL) -> Error {
 
 	if url.authority[0] == '[' {
 		closing := strings.index_byte(url.authority, ']')
+
 		if closing < 0 {
 			return .Invalid_URL
 		}
@@ -714,6 +761,7 @@ url_authority_parse :: proc(url: ^URL) -> Error {
 				return .Invalid_URL
 			}
 		}
+
 	} else {
 		colon := strings.index_byte(url.authority, ':')
 		url.host = url.authority
@@ -782,9 +830,19 @@ url_hostname_valid :: proc(host: string) -> bool {
 	return true
 }
 
+// url_target_valid reports whether target, the path and query of a URL a
+// client of this library sends, is a valid request-target by RFC 3986: no
+// '\\', no '#', no control or non-ASCII octet, and every '%' followed by two
+// hex digits. It is stricter than request_target_valid, the rule the three
+// servers apply to what they receive, which lets a bare '%' and a '\\' in the
+// query through because browsers send them (RFC 9110 section 2.2: be
+// conservative in what is sent, liberal in what is accepted). A consumer that
+// forwards a received target verbatim through the client percent-encodes
+// those octets first.
 url_target_valid :: proc(target: string) -> bool {
 	for i := 0; i < len(target); i += 1 {
 		c := target[i]
+
 		if is_target_forbidden(c) {
 			return false
 		}
@@ -866,8 +924,9 @@ date_format :: proc(dst: []u8, t: time.Time) -> string {
 	if len(dst) < DATE_LENGTH {
 		return ""
 	}
-	DAYS :: [7]string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
-	MONTHS :: [12]string{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+
+	DAYS :: [7]string{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" }
+	MONTHS :: [12]string{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
 	year, month, day := time.date(t)
 	hour, minute, second := time.clock(t)
 	days, months := DAYS, MONTHS
@@ -875,6 +934,7 @@ date_format :: proc(dst: []u8, t: time.Time) -> string {
 		dst[0] = u8('0' + value / 10 % 10)
 		dst[1] = u8('0' + value % 10)
 	}
+
 	copy(dst[0:3], days[int(time.weekday(t))])
 	copy(dst[3:5], ", ")
 	two(dst[5:7], day)

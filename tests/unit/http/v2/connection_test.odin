@@ -1451,15 +1451,19 @@ h2_stream_peer_ids_and_reservations :: proc(t: ^testing.T) {
 	_, wrong_parity, _ := stream_map_remote(&registry, 6)
 	testing.expect_value(t, wrong_parity, Error_Code.Protocol_Error)
 	stream_map_destroy(&registry)
-	// Reserved streams do not consume concurrent active admission. Opening a
-	// reserved response must separately acquire active capacity.
+	// A pushed stream counts against max_reserved, reserved or active: the
+	// promised response activates within that count and takes no request
+	// slot, while a request stream is refused by max_active alone.
 	testing.expect_value(t, stream_map_init(&registry, {.Client, 2, 0, 1}), nil)
 	promise, pe, _ := stream_map_remote(&registry, 2, promised = true)
 	testing.expect_value(t, pe, nil)
 	_, opening, _ := stream_map_step(&registry, promise, .Receive_Headers)
-	testing.expect_value(t, opening, HTTP2_Error.Limit_Exceeded)
+	testing.expect_value(t, opening, nil)
 	info, _ := stream_map_get(&registry, promise)
-	testing.expect_value(t, info.state, .Reserved_Remote)
+	testing.expect_value(t, info.state, .Half_Closed_Local)
+	testing.expect_value(t, stream_map_push_count(&registry), 1)
+	_, request := stream_map_local(&registry)
+	testing.expect_value(t, request, Error(HTTP2_Error.Limit_Exceeded))
 	_, reset, _ := stream_map_step(&registry, promise, .Receive_Reset)
 	testing.expect_value(t, reset, nil)
 	testing.expect_value(t, stream_map_reap(&registry, promise), nil)
@@ -1829,6 +1833,47 @@ h2_stream_unusual_success_grants :: proc(t: ^testing.T) {
 			mem.tracking_allocator_destroy(&track)
 		}
 	}
+}
+
+// max_active bounds the request streams (the peer's on a server) alone and
+// max_reserved the pushes, reserved or active, so an active push never takes
+// a request slot: with one push active a server still admits max_active
+// peer streams and refuses the next; a third push is refused by its own bound.
+// Before, one active count covered both and the second peer stream was
+// refused with a push active.
+@(test)
+h2_stream_map_counts_pushes_apart_from_request_streams :: proc(t: ^testing.T) {
+	registry: Stream_Map
+	assert(
+		stream_map_init(&registry, {role = .Server, initial_capacity = 8, max_active = 2, max_reserved = 2}, rt.heap_allocator()) ==
+		nil,
+	)
+	defer stream_map_destroy(&registry)
+	push, pe := stream_map_local(&registry, true, false)
+	assert(pe == nil)
+	_, activated, _ := stream_map_step(&registry, push, .Send_Headers, false)
+	assert(activated == nil)
+	testing.expect_value(t, stream_map_push_count(&registry), 1)
+	testing.expect_value(t, stream_map_request_active(&registry), 0)
+
+	for id in ([]u32{1, 3}) {
+		_, error, _ := stream_map_remote(&registry, id, false, false)
+		testing.expectf(t, error == nil, "peer stream %d refused with a push active: %v", id, error)
+	}
+	testing.expect_value(t, stream_map_request_active(&registry), 2)
+	_, over, scope := stream_map_remote(&registry, 5, false, false)
+	testing.expect(t, over == HTTP2_Error.Limit_Exceeded && scope == .Stream, "the third peer stream is over max_active")
+
+	// Pushes have their own bound, reserved or active.
+	second, se := stream_map_local(&registry, true, false)
+	testing.expect(t, se == nil)
+	_, third := stream_map_local(&registry, true, false)
+	testing.expect_value(t, third, Error(HTTP2_Error.Limit_Exceeded))
+	_, activated, _ = stream_map_step(&registry, second, .Send_Headers, false)
+	testing.expect(t, activated == nil, "a reserved push activates within its count")
+	testing.expect_value(t, stream_map_push_count(&registry), 2)
+	stats, _ := stream_map_stats(&registry)
+	testing.expect_value(t, stats.active, 4)
 }
 
 @(test)

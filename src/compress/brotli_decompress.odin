@@ -16,7 +16,11 @@ import "core:math/bits"
 	as specified in RFC 7932.
 
 	Decoding reads from a `compress.Context`, writes to its `[dynamic]u8`
-	output and reports `Error`.
+	output and reports `Error`. Input that ends before the stream does is
+	`General_Error.Stream_Too_Short` wherever it ends: a read past the end
+	yields zero bits and sets `short`, and every check that could take that
+	zero for a format error tests `short` first, so the one-shot decoder and
+	brotli_decoder_step (`.Truncated`) name the same cause.
 */
 
 // Default bound on the output of `brotli_decompress`.
@@ -40,7 +44,7 @@ Brotli_Load_Decoder :: struct {
 	tables:        [dynamic]Brotli_Entry,
 }
 
-brotli_decompress :: proc{brotli_decompress_from_bytes, brotli_decompress_from_context}
+brotli_decompress :: proc{ brotli_decompress_from_bytes, brotli_decompress_from_context }
 
 // Decodes the complete Brotli stream `input` into `output`, which is
 // overwritten and grown as needed with `allocator`. The limits are those of
@@ -63,12 +67,14 @@ brotli_decompress_from_bytes :: proc(output: ^[dynamic]u8, input: []u8, expected
 // The output grows with the data decoded, not with the lengths the stream
 // declares. What was decoded before an error stays in `z.output`.
 //
-// The prefix-code tables of one meta-block never exceed `max_table_bytes`: a
-// meta-block that declares more trees fails with `.Table_Limit`.
+// The prefix-code tables of one meta-block never exceed `max_table_bytes`
+// (zero is BROTLI_DEFAULT_MAX_TABLE_BYTES, a negative value is
+// `.Incompatible_Options`): a meta-block that declares more trees fails with
+// `.Table_Limit`.
 brotli_decompress_from_context :: proc(z: ^compress.Context, expected_output_size := -1, max_output_size := BROTLI_DEFAULT_MAX_OUTPUT_SIZE, allocator := context.allocator, max_table_bytes := BROTLI_DEFAULT_MAX_TABLE_BYTES) -> (err: Error) {
 	context.allocator = allocator
 
-	if z.output == nil || max_output_size < 0 {
+	if z.output == nil || max_output_size < 0 || max_table_bytes < 0 {
 		return E_General.Incompatible_Options
 	}
 
@@ -96,7 +102,7 @@ brotli_decompress_from_context :: proc(z: ^compress.Context, expected_output_siz
 	defer delete(d.tables)
 
 	d.limit = limit
-	d.table_limit = max_table_bytes
+	d.table_limit = max_table_bytes if max_table_bytes > 0 else BROTLI_DEFAULT_MAX_TABLE_BYTES
 	d.tables = make([dynamic]Brotli_Entry) or_return
 
 	for &entry, symbol in d.commands {
@@ -268,6 +274,7 @@ read_prefix_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: [
 				fill_table(meta[:], symbol)
 			}
 		}
+
 	} else if !build_table(meta[:], meta_lengths[:]) {
 		return E_Brotli.Invalid_Prefix_Code
 	}
@@ -315,6 +322,10 @@ read_prefix_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: [
 		repeat += int(read_bits(z, d, extra)) + 3
 		delta := repeat - before
 
+		if d.short {
+			return E_General.Stream_Too_Short
+		}
+
 		if symbol + delta > alphabet {
 			return E_Brotli.Invalid_Prefix_Code
 		}
@@ -327,6 +338,10 @@ read_prefix_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: [
 		if fill != 0 {
 			room -= delta << (15 - fill)
 		}
+	}
+
+	if d.short {
+		return E_General.Stream_Too_Short
 	}
 
 	if room != 0 || !build_table(table, lengths[:alphabet]) {
@@ -343,6 +358,10 @@ read_simple_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: [
 
 	for index in 0 ..< count {
 		symbols[index] = int(read_bits(z, d, width))
+
+		if d.short {
+			return E_General.Stream_Too_Short
+		}
 
 		if symbols[index] >= alphabet {
 			return E_Brotli.Invalid_Prefix_Code
@@ -371,6 +390,7 @@ read_simple_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: [
 			for index in 0 ..< 4 {
 				lengths[symbols[index]] = 2
 			}
+
 		} else {
 			lengths[symbols[0]] = 1
 			lengths[symbols[1]] = 2
@@ -480,6 +500,10 @@ read_context_map :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, values: 
 		case symbol <= run_max:
 			run := 1 << uint(symbol) + int(read_bits(z, d, u8(symbol)))
 
+			if d.short {
+				return trees, E_General.Stream_Too_Short
+			}
+
 			if index + run > len(values) {
 				return trees, E_Brotli.Invalid_Context_Map
 			}
@@ -544,7 +568,7 @@ decode_stream :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> Error {
 	}
 
 	window_max := 1 << uint(window_bits) - 16
-	distances := [4]int{4, 11, 15, 16}
+	distances := [4]int{ 4, 11, 15, 16 }
 	dictionary_offsets: [DICTIONARY_WORD_MAX + 2]int
 
 	for length in DICTIONARY_WORD_MIN ..= DICTIONARY_WORD_MAX {
@@ -570,6 +594,10 @@ decode_stream :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> Error {
 
 		for index in 0 ..< nibbles {
 			nibble := int(read_bits(z, d, 4))
+
+			if d.short {
+				return E_General.Stream_Too_Short
+			}
 
 			if index == nibbles - 1 && nibbles > 4 && nibble == 0 {
 				return E_Brotli.Invalid_Meta_Block
@@ -630,6 +658,10 @@ skip_metadata :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> Error {
 
 	if size_bytes > 0 {
 		skip = int(read_bits(z, d, 8 * size_bytes)) + 1
+
+		if d.short {
+			return E_General.Stream_Too_Short
+		}
 
 		if size_bytes > 1 && skip - 1 < 1 << (8 * (size_bytes - 1)) {
 			return E_Brotli.Invalid_Meta_Block
@@ -756,6 +788,12 @@ decode_meta_block :: proc(
 		insert_length := int(command.insert_base) + int(read_bits(z, d, command.insert_extra))
 		copy_length := int(command.copy_base) + int(read_bits(z, d, command.copy_extra))
 
+		// A length or distance read past the end is a zero that the checks
+		// below would take for a format error: the stream is short first.
+		if d.short {
+			return E_General.Stream_Too_Short
+		}
+
 		if insert_length > remaining {
 			return E_Brotli.Invalid_Command
 		}
@@ -805,6 +843,11 @@ decode_meta_block :: proc(
 			}
 		}
 
+		// Literals read past the end are zeros: short before the copy is judged.
+		if d.short {
+			return E_General.Stream_Too_Short
+		}
+
 		if remaining == 0 {
 			break
 		}
@@ -847,6 +890,10 @@ decode_meta_block :: proc(
 				low := value & postfix_mask
 				offset := (2 + high & 1) << extra_bits - 4
 				distance = (offset + int(read_bits(z, d, extra_bits))) << postfix + low + direct + 1
+			}
+
+			if d.short {
+				return E_General.Stream_Too_Short
 			}
 
 			if distance <= 0 {

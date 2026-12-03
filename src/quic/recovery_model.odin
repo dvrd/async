@@ -55,11 +55,13 @@ Recovery_Role :: enum u8 {
 	Client,
 	Server,
 }
+
 Space :: enum u8 {
 	Initial,
 	Handshake,
 	Application,
 }
+
 Recovery_Send_State :: enum u8 {
 	Empty,
 	Send,
@@ -68,6 +70,7 @@ Recovery_Send_State :: enum u8 {
 	Data_Recvd,
 	Reset_Recvd,
 }
+
 Recovery_Recv_State :: enum u8 {
 	Empty,
 	Recv,
@@ -95,6 +98,7 @@ Recovery_Packet :: struct {
 	acked_after:    bool,
 	acked_after_at: i64,
 }
+
 Recovery_Stream :: struct {
 	active:                       bool,
 	id:                           u64,
@@ -117,6 +121,7 @@ Recovery_Stream :: struct {
 	// retention stays separate when both halves of a bidi stream are live.
 	consumed:                     u64,
 }
+
 Recovery_Space_State :: struct {
 	discarded:             bool,
 	next_send:             u64,
@@ -217,6 +222,7 @@ Recovery_Limits :: struct {
 	max_data, max_stream_data, max_streams:                u64,
 	recv_max_data, recv_max_stream_data, recv_max_streams: u64,
 }
+
 Recovery_Stats :: struct {
 	live_packets, live_streams, retained:          int,
 	peak_packets, peak_streams, peak_retained:     int,
@@ -227,6 +233,7 @@ Recovery_Stats :: struct {
 	app_limited, in_recovery, handshake_confirmed: bool,
 	smoothed_rtt, rttvar, latest_rtt:              i64,
 }
+
 Recovery_Emit :: struct {
 	space:               Space,
 	bytes:               int,
@@ -253,6 +260,7 @@ Recovery_Emit :: struct {
 	connection_close:    bool,
 	handshake_confirmed: bool,
 }
+
 Recovery_Timer_Kind :: enum u8 {
 	None,
 	Loss,
@@ -263,6 +271,7 @@ Recovery_Timer_Kind :: enum u8 {
 	// or probed, the connection only sends again.
 	Pacing,
 }
+
 Recovery_Timer :: struct {
 	armed: bool,
 	at:    i64,
@@ -281,21 +290,19 @@ recovery_init :: proc(
 	if m == nil || m.initialized {
 		return .Invalid_State
 	}
-	if len(local_cid) > 20 ||
-	   len(peer_cid) > 20 ||
-	   max_datagram_size < K_MIN_INITIAL_DATAGRAM ||
-	   max_datagram_size > K_MAX_DATAGRAM {
-		return .Invalid_Input
-	}
-	if len(initial_packets) == 0 ||
-	   len(initial_packets) > K_MAX_PACKETS_PER_SPACE ||
-	   len(handshake_packets) == 0 ||
-	   len(handshake_packets) > K_MAX_PACKETS_PER_SPACE ||
-	   len(application_packets) == 0 ||
-	   len(application_packets) > K_MAX_PACKETS_PER_SPACE ||
-	   len(streams) > K_MAX_STREAMS {
-		return .Capacity
-	}
+
+	if len(local_cid) > 20 { return .Invalid_Input }
+	if len(peer_cid) > 20 { return .Invalid_Input }
+	if max_datagram_size < K_MIN_INITIAL_DATAGRAM { return .Invalid_Input }
+	if max_datagram_size > K_MAX_DATAGRAM { return .Invalid_Input }
+	if len(initial_packets) == 0 { return .Capacity }
+	if len(initial_packets) > K_MAX_PACKETS_PER_SPACE { return .Capacity }
+	if len(handshake_packets) == 0 { return .Capacity }
+	if len(handshake_packets) > K_MAX_PACKETS_PER_SPACE { return .Capacity }
+	if len(application_packets) == 0 { return .Capacity }
+	if len(application_packets) > K_MAX_PACKETS_PER_SPACE { return .Capacity }
+	if len(streams) > K_MAX_STREAMS { return .Capacity }
+
 	owner := (cast([^]u8)m)[:size_of(Recovery)]
 	tables := [4][]u8 {
 		mem.slice_to_bytes(initial_packets),
@@ -303,24 +310,29 @@ recovery_init :: proc(
 		mem.slice_to_bytes(application_packets),
 		mem.slice_to_bytes(streams),
 	}
+
 	for t, i in tables {
 		if bytes.alias(owner, t) {
 			return .Overlap
 		}
+
 		for u in tables[i + 1:] {
 			if bytes.alias(t, u) {
 				return .Overlap
 			}
 		}
 	}
+
 	for &p in initial_packets {p = {}; p.stream_slot = -1}
 	for &p in handshake_packets {p = {}; p.stream_slot = -1}
 	for &p in application_packets {p = {}; p.stream_slot = -1}
 	for &s in streams {s = {}}
 	cwnd := initial_window(max_datagram_size)
+
 	if cwnd <= 0 {
 		return .Invalid_Input
 	}
+
 	m^ = {
 		initialized       = true,
 		role              = role,
@@ -338,6 +350,7 @@ recovery_init :: proc(
 		next_send_stream  = 0 if role == .Client else 1,
 		next_recv_stream  = 1 if role == .Client else 0,
 	}
+
 	m.peer_ack_delay_exponent = K_ACK_DELAY_EXPONENT
 	copy(m.local_cid[:], local_cid)
 	copy(m.peer_cid[:], peer_cid)
@@ -352,9 +365,11 @@ recovery_destroy :: proc(m: ^Recovery) {
 	if m == nil {
 		return
 	}
+
 	if m.initialized {
 		release_all(m)
 	}
+
 	m^ = {}
 }
 
@@ -363,9 +378,11 @@ when ODIN_TEST {
 		if m == nil || !m.initialized || count < 0 {
 			return .Invalid_State
 		}
+
 		if count > max(int) - m.allocation_failures {
 			return .Invalid_Input
 		}
+
 		m.allocation_failures += count
 		return .None
 	}
@@ -399,22 +416,26 @@ recovery_audit :: proc(m: ^Recovery) -> bool {
 	if m == nil || !m.initialized {
 		return false
 	}
+
 	if m.retained < 0 || m.live_packets < 0 || m.live_streams < 0 || m.bytes_in_flight < 0 {
 		return false
 	}
-	if m.peak_packets < m.live_packets ||
-	   m.peak_streams < m.live_streams ||
-	   m.peak_retained < m.retained {
-		return false
-	}
+
+	if m.peak_packets < m.live_packets { return false }
+	if m.peak_streams < m.live_streams { return false }
+	if m.peak_retained < m.retained { return false }
+
 	if m.live_packets > K_MAX_PACKETS_PER_SPACE * 3 || m.live_streams > len(m.streams) {
 		return false
 	}
+
 	live, retained, streams := 0, 0, 0
+
 	for space in 0 ..< 3 {
 		if len(m.packets[space]) > K_MAX_PACKETS_PER_SPACE {
 			return false
 		}
+
 		for p in m.packets[space] {
 			if p.active {
 				live += 1
@@ -424,15 +445,18 @@ recovery_audit :: proc(m: ^Recovery) -> bool {
 			}
 		}
 	}
+
 	for s in m.streams {
 		if s.active {
 			streams += 1
 			if s.retained < 0 {
 				return false
 			}
+
 			retained += s.retained
 		}
 	}
+
 	return live == m.live_packets && streams == m.live_streams && retained == m.retained
 }
 
@@ -441,15 +465,19 @@ initial_window :: proc(max_datagram_size: int) -> int {
 	if max_datagram_size <= 0 || max_datagram_size > max(int) / K_INITIAL_WINDOW_PACKETS {
 		return 0
 	}
+
 	ten := K_INITIAL_WINDOW_PACKETS * max_datagram_size
 	twice := K_MINIMUM_WINDOW_PACKETS * max_datagram_size
 	limit := K_INITIAL_WINDOW_BYTE_CAP
+
 	if twice > limit {
 		limit = twice
 	}
+
 	if ten < limit {
 		return ten
 	}
+
 	return limit
 }
 
@@ -457,6 +485,7 @@ minimum_window :: proc(max_datagram_size: int) -> int {
 	if max_datagram_size <= 0 || max_datagram_size > max(int) / K_MINIMUM_WINDOW_PACKETS {
 		return 0
 	}
+
 	return K_MINIMUM_WINDOW_PACKETS * max_datagram_size
 }
 
@@ -466,9 +495,11 @@ minimum_window :: proc(max_datagram_size: int) -> int {
 initial_handshake_pto :: proc() -> i64 {
 	rttvar := K_INITIAL_RTT_MS / 2
 	varied := 4 * rttvar
+
 	if varied < K_GRANULARITY_MS {
 		varied = K_GRANULARITY_MS
 	}
+
 	return K_INITIAL_RTT_MS + varied
 }
 
@@ -482,26 +513,32 @@ persistent_congestion_example :: proc() -> (period, duration: int, persistent: b
 
 recovery_self_check :: proc() -> bool {
 	n, trunc, err := pn_wire_length(0xac5c02, true, 0xabe8b3)
+
 	if err != .None || n != 2 || trunc != 0x5c02 {
 		return false
 	}
+
 	n, trunc, err = pn_wire_length(0xace8fe, true, 0xabe8b3)
 	if err != .None || n != 3 || trunc != 0xace8fe {
 		return false
 	}
+
 	full, ok := pn_decode(true, 0xa82f30ea, 0x9b32, 16)
+
 	if !ok || full != 0xa82f9b32 {
 		return false
 	}
-	if initial_window(1200) != 12000 ||
-	   minimum_window(1200) != 2400 ||
-	   initial_window(2000) != 14720 {
-		return false
-	}
+
+	if initial_window(1200) != 12000 { return false }
+	if minimum_window(1200) != 2400 { return false }
+	if initial_window(2000) != 14720 { return false }
+
 	period, duration, persistent := persistent_congestion_example()
+
 	if period != 7 || duration != 6 || !persistent || initial_handshake_pto() != 997 {
 		return false
 	}
+
 	return(
 		K_PACKET_THRESHOLD == 3 &&
 		K_MAX_ACK_DELAY_MS == 25 &&
@@ -524,6 +561,7 @@ recovery_migrate_path :: proc(m: ^Recovery, now: i64) {
 	if m == nil || !m.initialized {
 		return
 	}
+
 	observe_time(m, now)
 	m.path_epoch += 1
 	m.bytes_in_flight = 0
@@ -548,12 +586,13 @@ recovery_ecn_congestion :: proc(m: ^Recovery, now, sent_at: i64) {
 }
 
 // The smallest n with 2^n >= v; 0 for v <= 1.
-@(private)
 ceil_log2 :: proc(v: u64) -> int {
 	n := 0
+
 	for n < 64 && u64(1) << uint(n) < v {
 		n += 1
 	}
+
 	return n
 }
 
@@ -562,6 +601,7 @@ pn_wire_length :: proc(full_pn: u64, has_largest_acked: bool, largest_acked: u64
 	if full_pn >= u64(1) << 62 {
 		return 0, 0, .Invalid_Input
 	}
+
 	unacked: u64
 	if !has_largest_acked {
 		unacked = full_pn + 1
@@ -570,6 +610,7 @@ pn_wire_length :: proc(full_pn: u64, has_largest_acked: bool, largest_acked: u64
 	} else {
 		unacked = full_pn - largest_acked
 	}
+
 	// RFC 9000 A.2 takes the exact logarithm, so the bits round up: the
 	// encoding must span more than twice the unacknowledged range (section
 	// 17.1), and one bit too few lets the peer decode another packet number.
@@ -578,9 +619,11 @@ pn_wire_length :: proc(full_pn: u64, has_largest_acked: bool, largest_acked: u64
 	if nbytes < 1 {
 		nbytes = 1
 	}
+
 	if nbytes > 4 {
 		return 0, 0, .Invalid_Input
 	}
+
 	truncated = full_pn & ((u64(1) << uint(nbytes * 8)) - 1)
 	return nbytes, truncated, .None
 }
@@ -591,29 +634,37 @@ pn_decode :: proc(has_largest: bool, largest, truncated: u64, pn_nbits: int) -> 
 	if pn_nbits != 8 && pn_nbits != 16 && pn_nbits != 24 && pn_nbits != 32 {
 		return 0, false
 	}
+
 	pn_win := u64(1) << uint(pn_nbits)
+
 	if truncated >= pn_win {
 		return 0, false
 	}
+
 	expected: u64
 	if has_largest {
 		if largest >= (u64(1) << 62) - 1 {
 			return 0, false
 		}
+
 		expected = largest + 1
 	}
+
 	pn_hwin := pn_win / 2
 	pn_mask := pn_win - 1
 	candidate := (expected & ~pn_mask) | truncated
 	limit := (u64(1) << 62) - pn_win
+
 	if expected >= pn_hwin && candidate <= expected - pn_hwin && candidate < limit {
 		candidate += pn_win
 	} else if expected <= max(u64) - pn_hwin && candidate > expected + pn_hwin && candidate >= pn_win {
 		candidate -= pn_win
 	}
+
 	if candidate >= u64(1) << 62 {
 		return 0, false
 	}
+
 	return candidate, true
 }
 
@@ -623,11 +674,13 @@ recovery_reject_early_packets :: proc(model: ^Recovery) -> Recovery_Error {
 	if model == nil || !model.initialized {
 		return .Invalid_State
 	}
+
 	for i in 0 ..< len(model.packets[int(Space.Application)]) {
 		if model.packets[int(Space.Application)][i].active {
 			retire_packet(model, int(Space.Application), i)
 		}
 	}
+
 	model.spaces[int(Space.Application)].has_loss_at = false
 	model.spaces[int(Space.Application)].ack_eliciting_flight = 0
 	model.pto_count = 0
@@ -639,5 +692,6 @@ recovery_reject_early_packets :: proc(model: ^Recovery) -> Recovery_Error {
 // arithmetic, when retaining server early keys for reordered packets.
 recovery_early_key_discard_at :: proc(model: ^Recovery, now: i64) -> i64 {
 	duration := pto_duration(model, .Application)
+
 	return recovery_saturating_add(now, recovery_saturating_add(duration, recovery_saturating_add(duration, duration)))
 }

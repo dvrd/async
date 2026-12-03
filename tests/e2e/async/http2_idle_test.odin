@@ -36,6 +36,9 @@ H2I_Raw :: struct {
 }
 
 H2I_PREFACE :: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+// How long a test waits for the server to close or answer: a hang guard,
+// past any delay a loaded host puts in, never a measure of its speed.
+H2I_HANG_GUARD :: 30 * time.Second
 H2I_SETTINGS :: "\x00\x00\x00\x04\x00\x00\x00\x00\x00"
 H2I_SETTINGS_ACK :: "\x00\x00\x00\x04\x01\x00\x00\x00\x00"
 H2I_PING :: "\x00\x00\x08\x06\x00\x00\x00\x00\x00keepaliv"
@@ -45,7 +48,7 @@ H2I_UNKNOWN_HEAD :: "\x00\x3e\x80\xfa\x00\x00\x00\x00\x00"
 
 h2i_dial :: proc(port: int) -> ^H2I_Raw {
 	p := new(H2I_Raw, runtime.heap_allocator())
-	socket, error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
 	p.socket = socket
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
@@ -53,7 +56,7 @@ h2i_dial :: proc(port: int) -> ^H2I_Raw {
 }
 
 h2i_close :: proc(p: ^H2I_Raw) {
-	net.close(p.socket)
+	e2e_close_tcp(p.socket)
 	free(p, runtime.heap_allocator())
 }
 
@@ -172,7 +175,7 @@ h2i_trickle :: proc(p: ^H2I_Raw, tail: string, interval, d: time.Duration) -> in
 // connection gets the idle timeout, PINGs or not, as from Go's server.
 @(test)
 h2_server_idle_ignores_frames_without_a_stream :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 120 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	h2e_runtime(&r)
@@ -187,7 +190,10 @@ h2_server_idle_ignores_frames_without_a_stream :: proc(t: ^testing.T) {
 		began := time.tick_now()
 		last := began
 		sent := 0
-		for !p.eof && time.tick_since(began) < 4 * time.Second {
+		// A hang guard. Frames every 400 ms of a 1 s idle period would keep
+		// a connection whose timer they restart open for good, so a close
+		// within it is the idle timeout's however late it came.
+		for !p.eof && time.tick_since(began) < H2I_HANG_GUARD {
 			h2i_pump(p)
 			if frame != "" && time.tick_since(last) >= 400 * time.Millisecond {
 				last = time.tick_now()
@@ -198,7 +204,7 @@ h2_server_idle_ignores_frames_without_a_stream :: proc(t: ^testing.T) {
 		}
 		held := time.tick_since(began)
 		log.infof("%s peer: closed %v after %v, %d frames sent, GOAWAY %d", names[i], p.eof, held, sent, p.frames[7])
-		testing.expectf(t, p.eof && held < 3 * time.Second, "the %s peer's connection closed at its idle timeout (%v)", names[i], held)
+		testing.expectf(t, p.eof, "the %s peer's connection closed at its idle timeout (%v)", names[i], held)
 		testing.expectf(t, p.frames[7] == 1 && p.goaway == 0, "the %s peer got one GOAWAY NO_ERROR", names[i])
 		h2i_close(p)
 	}
@@ -214,7 +220,7 @@ h2_server_idle_ignores_frames_without_a_stream :: proc(t: ^testing.T) {
 // way, now end at the idle timeout.
 @(test)
 h2_server_idle_ignores_a_trickled_frame :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 90 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	h2e_runtime(&r)
@@ -237,10 +243,12 @@ h2_server_idle_ignores_a_trickled_frame :: proc(t: ^testing.T) {
 		}
 		assert(h2i_send(p, head))
 		began := time.tick_now()
-		octets := h2i_trickle(p, string(tail), 200 * time.Millisecond, 4 * time.Second)
+		// The 200 octets last 40 s, past the hang guard: a timer each octet
+		// restarted would never fire within it.
+		octets := h2i_trickle(p, string(tail), 200 * time.Millisecond, H2I_HANG_GUARD)
 		held := time.tick_since(began)
 		log.infof("%s trickled: closed %v after %v, %d octets", names[i], p.eof, held, octets)
-		testing.expectf(t, p.eof && held < 3 * time.Second, "a trickled %s ended at the idle timeout (%v)", names[i], held)
+		testing.expectf(t, p.eof && octets < len(tail), "a trickled %s ended at the idle timeout (%v)", names[i], held)
 		h2i_close(p)
 	}
 
@@ -251,6 +259,9 @@ h2_server_idle_ignores_a_trickled_frame :: proc(t: ^testing.T) {
 // A frame the peer began must be whole within settings_timeout even while a
 // request is open: a peer with a request held open by its handler that
 // trickles an unknown frame is closed then, not at the request's own timeout.
+// The request's timeout is past the hang guard, and the open request stops
+// the idle timer, so settings_timeout is the only bound that can close the
+// connection within it.
 @(test)
 h2_server_ends_a_trickled_frame_beside_an_open_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -258,7 +269,7 @@ h2_server_ends_a_trickled_frame_beside_an_open_request :: proc(t: ^testing.T) {
 	r: async.Runtime
 	h2e_runtime(&r)
 	app: H2E_App
-	h2e_app_start(&app, &r, {idle_timeout = time.Second, settings_timeout = time.Second, response_timeout = 20 * time.Second})
+	h2e_app_start(&app, &r, {idle_timeout = time.Second, settings_timeout = time.Second, response_timeout = 10 * time.Minute})
 
 	tail := make([]u8, 200, context.temp_allocator)
 	p := h2i_dial(app.port)
@@ -266,10 +277,10 @@ h2_server_ends_a_trickled_frame_beside_an_open_request :: proc(t: ^testing.T) {
 	h2i_pump_for(p, 300 * time.Millisecond)
 	assert(h2i_send(p, H2I_UNKNOWN_HEAD))
 	began := time.tick_now()
-	octets := h2i_trickle(p, string(tail), 200 * time.Millisecond, 5 * time.Second)
+	octets := h2i_trickle(p, string(tail), 200 * time.Millisecond, H2I_HANG_GUARD)
 	held := time.tick_since(began)
 	log.infof("a frame trickled beside /hold: closed %v after %v, %d octets", p.eof, held, octets)
-	testing.expectf(t, p.eof && held < 3 * time.Second, "the trickled frame ended the connection at settings_timeout (%v)", held)
+	testing.expectf(t, p.eof && octets < len(tail), "the trickled frame ended the connection at settings_timeout (%v)", held)
 	h2i_close(p)
 
 	h2e_app_stop(t, &app)
@@ -303,13 +314,19 @@ h2_server_keepalive_pings_beside_a_long_request :: proc(t: ^testing.T) {
 			}
 		}
 	}
+	// The answers to the last PINGs may still be on their way: wait for
+	// them (a hang guard; a close stops the wait).
+	waited := time.tick_now()
+	for !p.eof && p.frames[6] < pings && time.tick_since(waited) < H2I_HANG_GUARD {
+		h2i_pump(p)
+	}
 	acks := p.frames[6]
 	log.infof("PINGs beside /hold: open %v after %v, %d PINGs, %d answers", !p.eof, time.tick_since(began), pings, acks)
 	testing.expect(t, !p.eof, "the connection with a request open stayed open")
-	testing.expectf(t, acks >= pings - 1 && acks > 0, "the PINGs were answered (%d of %d)", acks, pings)
+	testing.expectf(t, acks == pings && acks > 0, "the PINGs were answered (%d of %d)", acks, pings)
 	assert(h2i_send(p, h2i_get(3, "/hello")))
 	began = time.tick_now()
-	for !p.eof && !h2i_ended(p, 3) && time.tick_since(began) < 3 * time.Second {
+	for !p.eof && !h2i_ended(p, 3) && time.tick_since(began) < H2I_HANG_GUARD {
 		h2i_pump(p)
 	}
 	testing.expect(t, h2i_ended(p, 3), "a request on the kept connection was answered")
@@ -332,7 +349,7 @@ H2I_Hostile :: struct {
 
 h2i_hostile_serve :: proc(h: ^H2I_Hostile) {
 	defer sync.post(&h.done)
-	socket, _, error := net.accept_tcp(h.listener)
+	socket, _, error := e2e_accept_tcp(h.listener)
 	if error != nil {
 		return
 	}
@@ -399,32 +416,33 @@ h2_client_ends_a_trickled_frame :: proc(t: ^testing.T) {
 }
 
 // The idle timer starts again when the last open stream ends, not only after
-// the preface: a GET sent 600 ms into a one-second idle period is answered,
-// and the connection then stays open one more idle period after the answer
-// before its GOAWAY(NO_ERROR) and close.
+// the preface: a GET of /slow, answered a second and a half after it
+// arrived, is answered whole although the one-second idle period from the
+// preface passed meanwhile, and the connection then stays open one more idle
+// period before its GOAWAY(NO_ERROR) and close. Measured on the client from
+// before its send, the close comes no sooner than the answer's wait and the
+// idle period, as the server counts both from later; a timer counted from the
+// preface would close at the answer. The pumps' limits are hang guards.
 @(test)
 h2_server_idle_timeout_runs_from_the_last_request :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 90 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	h2e_runtime(&r)
 	app: H2E_App
+	app.slow_pause = 1500 * time.Millisecond
 	h2e_app_start(&app, &r, {idle_timeout = time.Second})
 
 	p := h2i_dial(app.port)
-	assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS))
-	h2i_pump_for(p, 600 * time.Millisecond)
-	testing.expect(t, !p.eof, "the connection closed before its first request")
-	assert(h2i_send(p, h2i_get(1, "/hello")))
-	began := time.tick_now()
-	for !h2i_ended(p, 1) && !p.eof && time.tick_since(began) < 5 * time.Second {
+	sent := time.tick_now()
+	assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS) && h2i_send(p, h2i_get(1, "/slow")))
+	for !h2i_ended(p, 1) && !p.eof && time.tick_since(sent) < H2I_HANG_GUARD {
 		h2i_pump(p)
 	}
-	testing.expect(t, h2i_ended(p, 1), "the request was answered")
-	answered := time.tick_now()
-	h2i_pump_for(p, 5 * time.Second)
-	held := time.tick_since(answered)
-	testing.expectf(t, p.eof && held >= 800 * time.Millisecond && held < 3 * time.Second, "closed %v, %v after the answer", p.eof, held)
+	testing.expectf(t, h2i_ended(p, 1) && p.data == 5, "the request was answered: %d octets", p.data)
+	h2i_pump_for(p, H2I_HANG_GUARD)
+	held := time.tick_since(sent)
+	testing.expectf(t, p.eof && held >= app.slow_pause + time.Second, "closed %v, %v after the send", p.eof, held)
 	testing.expectf(t, p.frames[7] == 1 && p.goaway == 0, "one GOAWAY NO_ERROR: %d, code %d", p.frames[7], p.goaway)
 	h2i_close(p)
 
@@ -434,7 +452,9 @@ h2_server_idle_timeout_runs_from_the_last_request :: proc(t: ^testing.T) {
 
 // max_connection_duration holds for a connection that never sends a request:
 // a peer that sends its preface and stays silent, well inside idle_timeout,
-// gets GOAWAY(NO_ERROR) and the close at the bound.
+// gets GOAWAY(NO_ERROR) and the close at the bound. The bound runs from the
+// server's begin, after the accept, so it is measured from before the dial;
+// the 5 s pump is the hang guard.
 @(test)
 h2_server_max_connection_duration_without_a_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -444,12 +464,12 @@ h2_server_max_connection_duration_without_a_request :: proc(t: ^testing.T) {
 	app: H2E_App
 	h2e_app_start(&app, &r, {idle_timeout = 10 * time.Second, max_connection_duration = 200 * time.Millisecond})
 
-	p := h2i_dial(app.port)
 	began := time.tick_now()
+	p := h2i_dial(app.port)
 	assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS))
 	h2i_pump_for(p, 5 * time.Second)
 	held := time.tick_since(began)
-	testing.expectf(t, p.eof && held >= 150 * time.Millisecond && held < 3 * time.Second, "closed %v after %v", p.eof, held)
+	testing.expectf(t, p.eof && held >= 200 * time.Millisecond, "closed %v after %v", p.eof, held)
 	testing.expectf(t, p.frames[7] >= 1 && p.goaway == 0, "GOAWAY NO_ERROR: %d, code %d", p.frames[7], p.goaway)
 	h2i_close(p)
 

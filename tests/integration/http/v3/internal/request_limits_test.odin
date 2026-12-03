@@ -91,7 +91,7 @@ limits_exchange :: proc(f: ^Limits_Fixture, headers: []Field) -> Client_Result {
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid", headers = headers},
 		f.roots.roots[:f.roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 }
 
@@ -111,7 +111,6 @@ limits_connections :: proc(f: ^Limits_Fixture) -> int {
 // What browsers send: dozens of fields and a cookie of several kilobytes.
 @(test)
 h3_request_with_many_fields_or_a_large_cookie_is_served :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 40 * time.Second)
 	probe: Limits_Probe
 	fixture: Limits_Fixture
 	limits_start(t, &fixture, &probe, 0, 0)
@@ -148,7 +147,6 @@ h3_request_with_many_fields_or_a_large_cookie_is_served :: proc(t: ^testing.T) {
 // handler never sees it and the connection goes on serving.
 @(test)
 h3_request_over_the_field_limits_fails_alone :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 40 * time.Second)
 	probe: Limits_Probe
 	fixture: Limits_Fixture
 	limits_start(t, &fixture, &probe, 8, 1024)

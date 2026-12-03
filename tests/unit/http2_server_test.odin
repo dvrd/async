@@ -258,7 +258,7 @@ h2_earlier_picks_the_nearest_deadline :: proc(t: ^testing.T) {
 }
 
 // h2_server_shutdown keeps the first call's deadline, epoch included, as
-// server_shutdown and h3_listener_shutdown do: the drain uses it as given.
+// server_shutdown and h3_server_shutdown do: the drain uses it as given.
 @(test)
 h2_server_shutdown_keeps_the_first_deadline :: proc(t: ^testing.T) {
 	r: Runtime
@@ -310,8 +310,40 @@ h2_server_reports_a_reset_tunnel_as_peer_reset :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_server_closed(st), Error(.Peer_Reset))
 }
 
+// The server's Reset_Event branch tells the engine's own reset of a request
+// stream from the client's: the client's RST_STREAM closes the request
+// .Peer_Reset; a trailer section the engine dropped for its size
+// (ENHANCE_YOUR_CALM) is this side's bound, .Capacity; any other code the
+// engine sent is the client's fault (a malformed trailer section, DATA past
+// content-length), Protocol_Failed, never a reset the client did not send.
+@(test)
+h2_server_reports_the_engines_own_reset_by_its_cause :: proc(t: ^testing.T) {
+	for sample in ([]struct {
+			code:   http2.Error_Code,
+			remote: bool,
+			reason: Error,
+		}{{.Cancel, true, .Peer_Reset}, {.Enhance_Your_Calm, false, .Capacity}, {.Protocol_Error, false, protocol_failed()}}) {
+		s := new(H2_Server)
+		defer free(s)
+		s._self = s
+		reap: [2]http2.Stream_Handle
+		s._driver.reap = reap[:]
+		st := new(H2_Server_Stream)
+		defer free(st)
+		st.handle = {stream_id = 1}
+		requests := [1]^H2_Server_Stream{st}
+		s._requests = requests[:]
+		view := http2.Event_View {
+			payload = http2.Reset_Event{stream = st.handle, wire_stream_id = 1, code = sample.code, remote = sample.remote},
+		}
+		_ = h2_server_event(s, view)
+		testing.expectf(t, st.request.closed && st.request.reset, "%v (remote %v): the request did not close", sample.code, sample.remote)
+		testing.expectf(t, st.reason == sample.reason, "%v (remote %v): reason %v, want %v", sample.code, sample.remote, st.reason, sample.reason)
+	}
+}
+
 // A stream's deadline by phase: body_timeout while the body is open and
-// unanswered, response_timeout until the head was sent, response_idle_timeout
+// unanswered, response_timeout until the handler answered, response_idle_timeout
 // from each move after it, and the handler's own deadline (h2_response_deadline)
 // in place of the last two, zero meaning none.
 @(test)
@@ -336,6 +368,11 @@ h2_server_stream_deadline_follows_the_response_phases :: proc(t: ^testing.T) {
 	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Hour), "the open body: body_timeout")
 	st.input.end = true
 	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Second), "waiting for the head: response_timeout")
+	// The handler answered, its head not sent yet (queued behind the other
+	// streams' output): response_idle_timeout, not response_timeout.
+	st.answered = true
+	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Minute), "answered, the head not sent: response_idle_timeout")
+	st.answered = false
 	st.head_sent = true
 	testing.expect(t, near(&r, h2_server_stream_deadline(s, st), time.Minute), "the head sent: response_idle_timeout")
 	st.input.end = false
@@ -1081,6 +1118,10 @@ h2_server_stats_from_another_thread :: proc(t: ^testing.T) {
 		h2_server_destroy(&p.s)
 		sync.atomic_store(&p.destroyed, true)
 	})
+	for start := time.tick_now(); !sync.atomic_load(&p.s._gate.closed) && time.tick_since(start) < 2 * time.Second; {
+	}
+	testing.expect(t, sync.atomic_load(&p.s._gate.closed), "destroy did not reach the gate")
+	// The destroy is in the gate: one that did not wait would finish now.
 	time.sleep(50 * time.Millisecond)
 	testing.expect(t, !sync.atomic_load(&p.destroyed), "the destroy waited for the read in progress")
 	any_thread_leave(&p.s._gate)
@@ -1298,4 +1339,624 @@ h2_response_fields_trim_padded_values :: proc(t: ^testing.T) {
 	// Trailers (status 0) are trimmed the same way.
 	trailers, trailed := h2_response_fields(fields[:], names[:], 0, []http.Header{{"X-Sum", "\tabc "}}, -1, false)
 	testing.expect(t, trailed && len(trailers) == 1 && trailers[0].value == "abc")
+}
+
+// The frames the engine wrote to the peer, as (kind, flags, stream, length).
+H2_Wire_Frame :: struct {
+	kind, flags: u8,
+	stream:      u32,
+	length:      int,
+}
+
+h2_wire_frames :: proc(out: []u8, allocator := context.allocator) -> []H2_Wire_Frame {
+	frames := make([dynamic]H2_Wire_Frame, allocator)
+	at := 0
+	for at + 9 <= len(out) {
+		length := int(out[at]) << 16 | int(out[at + 1]) << 8 | int(out[at + 2])
+		stream := (u32(out[at + 5]) & 0x7f) << 24 | u32(out[at + 6]) << 16 | u32(out[at + 7]) << 8 | u32(out[at + 8])
+		append(&frames, H2_Wire_Frame{out[at + 3], out[at + 4], stream, length})
+		at += 9 + length
+	}
+	return frames[:]
+}
+
+// RFC 9113 section 8.1.1: a response to HEAD has no content. H2_Request's doc
+// asks the handler to initialise its exchange with .HEAD, but a handler
+// shared with HTTP/1.1 (whose server drops the body from request.method)
+// may answer a HEAD with a .GET exchange and a body. The server frames no
+// DATA with octets for it: the head goes out with the body's content-length,
+// the chunks are released unsent, and an empty DATA with END_STREAM ends the
+// stream.
+@(test)
+h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
+	heap := runtime.heap_allocator()
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+
+	s := new(H2_Server)
+	defer free(s)
+	s._self = s
+	s._driver.runtime = &r
+	s._driver.allocator = heap
+	s._driver.engine_ready = true
+	s._driver.role = .Server
+	limits := H2_SERVER_DEFAULT_LIMITS
+	limits.streams = 1
+	s._driver.limits = limits
+	s._config.response_timeout, s._config.response_idle_timeout = time.Hour, time.Hour
+	s._config.body_min_rate = -1
+	options := http2.Engine_Options {
+		max_stream_capacity = 2,
+		control_frame_bytes = 256,
+		header_sections     = 4,
+		enable_push         = false,
+		promise_policy      = .Decline,
+	}
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = limits,
+		initial_stream_capacity = 2,
+	}
+	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	defer assert(http2.connection_destroy(&s._driver.engine) == nil)
+	fields := make([]hpack.Field, 32, heap)
+	names := make([]u8, 4096, heap)
+	defer delete(fields, heap)
+	defer delete(names, heap)
+	s._driver.fields, s._driver.names = fields, names
+
+	wire := make([dynamic]u8, heap)
+	defer delete(wire)
+	peer: H2_Pool_Peer
+	peer.out.allocator, peer.inbox.allocator = heap, heap
+	defer {
+		delete(peer.out)
+		delete(peer.inbox)
+	}
+	append(&wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&wire, 4, 0, 0, nil)
+	// :method HEAD (a literal, name index 2), :scheme https, :path /,
+	// :authority a; END_HEADERS and END_STREAM.
+	block := [11]u8{0x02, 4, 'H', 'E', 'A', 'D', 0x87, 0x84, 0x41, 0x01, 'a'}
+	h2_pool_frame(&wire, 1, 5, 1, block[:])
+	handle: http2.Stream_Handle
+	opened := false
+	at := 0
+	for _ in 0 ..< 1000 {
+		fed := http2.connection_feed(&s._driver.engine, wire[at:], 1 << 20)
+		assert(fed.error == nil)
+		at += fed.consumed
+		for {
+			view, ok := http2.connection_poll(&s._driver.engine)
+			if !ok {
+				break
+			}
+			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
+				handle, opened = event.stream, true
+			}
+			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
+		}
+		h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
+		if at == len(wire) && opened && fed.status != .Yield {
+			break
+		}
+	}
+	assert(opened)
+	clear(&peer.out)
+	peer.parsed = 0
+
+	x := new(Exchange_Body, heap)
+	defer {
+		exchange_destroy(x)
+		free(x, heap)
+	}
+	assert(exchange_init(x, .GET, {}, heap) == nil)
+	assert(exchange_respond(x, {status = 200, content_length = 2}) == nil)
+	chunk, made := owned.copy_bounded(transmute([]u8)string("ok"), 2, heap)
+	assert(made == nil)
+	assert(exchange_submit(x, &chunk) == .Accepted)
+	assert(exchange_finish(x) == nil)
+	st := new(H2_Server_Stream, heap)
+	defer free(st, heap)
+	st.handle = handle
+	st.exchange = x
+	st.input.end = true
+	st.request.method = "HEAD"
+	streams := []^H2_Server_Stream{st}
+	s._requests = streams
+
+	for _ in 0 ..< 40 {
+		h2_server_outputs(s)
+		h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
+		if st.final_sent {
+			break
+		}
+	}
+	testing.expectf(t, st.final_sent, "the response did not end: head_sent %v offset %d state %v frames %v", st.head_sent, st.offset, x.state, h2_wire_frames(peer.out[:], heap))
+	frames := h2_wire_frames(peer.out[:], heap)
+	defer delete(frames, heap)
+	heads, data_with_octets, empty_ends := 0, 0, 0
+	for frame in frames {
+		if frame.stream != 1 {
+			continue
+		}
+		switch frame.kind {
+		case 1:
+			heads += 1
+		case 0:
+			if frame.length > 0 {
+				data_with_octets += 1
+			} else if frame.flags & 1 != 0 {
+				empty_ends += 1
+			}
+		}
+	}
+	testing.expect_value(t, heads, 1)
+	testing.expectf(t, data_with_octets == 0, "%d DATA frames with octets on a HEAD response: %v", data_with_octets, frames)
+	testing.expect_value(t, empty_ends, 1)
+}
+
+// A plain CONNECT (no :protocol) asks for a TCP tunnel, which no handler can
+// open (h2_tunnel_accept takes an extended CONNECT only): the server answers
+// 501 itself, as HTTP/1.1 and HTTP/3 do, and the handler never sees it. An
+// extended CONNECT is admitted for the handler as before.
+@(test)
+h2_server_open_answers_a_plain_connect_501 :: proc(t: ^testing.T) {
+	heap := runtime.heap_allocator()
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	for protocol in ([]string{"", "websocket"}) {
+		s := new(H2_Server, heap)
+		defer free(s, heap)
+		s._self = s
+		s._driver.runtime = &r
+		s._driver.allocator = heap
+		s._config.allocator = heap
+		s._config.body_timeout, s._config.response_timeout = time.Hour, time.Hour
+		s._config.max_request_body_bytes = 1 << 20
+		slots := [1]^H2_Server_Stream{}
+		s._requests = slots[:]
+		fields := []hpack.Field{{":method", "CONNECT", false}, {":authority", "example.com:443", false}}
+		event := http2.Headers_Event {
+			stream  = {stream_id = 1},
+			kind    = .Request,
+			summary = {fields = fields, method = "CONNECT", authority = "example.com:443", protocol = protocol, path = "/chat" if protocol != "" else ""},
+		}
+		testing.expect(t, h2_server_open(s, event), "the request was not admitted")
+		st := s._requests[0]
+		if st == nil {
+			continue
+		}
+		defer h2_server_free_stream(s, st)
+		if protocol == "" {
+			testing.expect_value(t, st.answer, 501)
+			testing.expect(t, st.oversized && st.unhandled, "a plain CONNECT reaches the handler")
+		} else {
+			testing.expect_value(t, st.answer, 0)
+			testing.expect(t, !st.unhandled, "an extended CONNECT was refused")
+			testing.expect_value(t, st.request.protocol, "websocket")
+		}
+	}
+}
+
+// Request trailers past the header limits, dropped by the engine, are
+// answered as an oversized head is while no response head left: 431 in
+// place of the handler's answer, its reads failing with .Capacity.
+@(test)
+h2_server_answers_oversized_trailers_431_before_the_head :: proc(t: ^testing.T) {
+	heap := runtime.heap_allocator()
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	s := new(H2_Server, heap)
+	defer free(s, heap)
+	s._self = s
+	s._driver.runtime = &r
+	s._driver.allocator = heap
+	s._config.allocator = heap
+	s._config.body_timeout, s._config.response_timeout = time.Hour, time.Hour
+	s._config.max_request_body_bytes = 1 << 20
+	slots := [1]^H2_Server_Stream{}
+	s._requests = slots[:]
+	fields := []hpack.Field{{":method", "POST", false}, {":path", "/", false}}
+	event := http2.Headers_Event {
+		stream  = {stream_id = 1},
+		kind    = .Request,
+		summary = {fields = fields, method = "POST", path = "/"},
+	}
+	testing.expect(t, h2_server_open(s, event), "the request was not admitted")
+	st := s._requests[0]
+	if st == nil {
+		return
+	}
+	defer h2_server_free_stream(s, st)
+	h2_server_trailers_oversized(s, st)
+	testing.expect_value(t, st.answer, 431)
+	testing.expect(t, st.oversized && st.input.end && !st.request.closed, "not answered by the server")
+	testing.expect_value(t, st.reason, Error(.Capacity))
+}
+
+// An oversized head (past the header list limits) is dropped by the engine
+// and the request copied empty for the 431: its declared content-length goes
+// with the fields, so nothing of the dropped head reaches the stream's
+// record. A head within the limits keeps its length.
+@(test)
+h2_server_open_drops_the_length_of_an_oversized_head :: proc(t: ^testing.T) {
+	heap := runtime.heap_allocator()
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	for oversized in ([]bool{true, false}) {
+		s := new(H2_Server, heap)
+		defer free(s, heap)
+		s._self = s
+		s._driver.runtime = &r
+		s._driver.allocator = heap
+		s._config.allocator = heap
+		s._config.body_timeout, s._config.response_timeout = time.Hour, time.Hour
+		s._config.max_request_body_bytes = 1 << 20
+		slots := [1]^H2_Server_Stream{}
+		s._requests = slots[:]
+		fields := []hpack.Field{{":method", "POST", false}, {":path", "/", false}}
+		event := http2.Headers_Event {
+			stream    = {stream_id = 1},
+			kind      = .Request,
+			summary   = {fields = fields, method = "POST", path = "/", content_length = 5},
+			oversized = oversized,
+		}
+		testing.expect(t, h2_server_open(s, event), "the request was not admitted")
+		st := s._requests[0]
+		if st == nil {
+			continue
+		}
+		defer h2_server_free_stream(s, st)
+		if oversized {
+			testing.expect_value(t, st.request.content_length, i64(-1))
+			testing.expect_value(t, st.answer, 431)
+			testing.expect(t, st.oversized && st.unhandled, "answered by the server itself")
+		} else {
+			testing.expect_value(t, st.request.content_length, i64(5))
+			testing.expect(t, !st.oversized, "a head within the limits")
+		}
+	}
+}
+
+// A server over an engine with one request open on stream 1, fed through a
+// peer in memory (H2_Pool_Peer), for tests that drive h2_server_outputs pass
+// by pass. The peer's SETTINGS open every stream window wide and its
+// WINDOW_UPDATE the connection's. The runtime's clock moves only when the
+// test moves it (h2_one_advance), so a deadline expires on the pass the test
+// chooses, however loaded the host.
+H2_One :: struct {
+	r:      Runtime,
+	s:      ^H2_Server,
+	st:     ^H2_Server_Stream,
+	x:      ^Exchange_Body,
+	peer:   H2_Pool_Peer,
+	wire:   [dynamic]u8,
+	fields: []hpack.Field,
+	names:  []u8,
+}
+
+// block: the request's header block, sent with END_HEADERS, and END_STREAM
+// when ended.
+h2_one_init :: proc(o: ^H2_One, block: []u8, ended: bool) {
+	heap := runtime.heap_allocator()
+	assert(init(&o.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	s := new(H2_Server, heap)
+	o.s = s
+	s._self = s
+	s._driver.runtime = &o.r
+	s._driver.allocator = heap
+	s._driver.engine_ready = true
+	s._driver.role = .Server
+	limits := H2_SERVER_DEFAULT_LIMITS
+	limits.streams = 1
+	s._driver.limits = limits
+	s._config.allocator = heap
+	s._config.body_timeout = time.Hour
+	s._config.response_timeout, s._config.response_idle_timeout = time.Hour, time.Hour
+	s._config.body_min_rate = -1
+	options := http2.Engine_Options {
+		max_stream_capacity = 2,
+		control_frame_bytes = 256,
+		header_sections     = 4,
+		enable_push         = false,
+		promise_policy      = .Decline,
+	}
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = limits,
+		initial_stream_capacity = 2,
+	}
+	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	o.fields = make([]hpack.Field, 32, heap)
+	o.names = make([]u8, 4096, heap)
+	s._driver.fields, s._driver.names = o.fields, o.names
+
+	o.wire = make([dynamic]u8, heap)
+	o.peer.out.allocator, o.peer.inbox.allocator = heap, heap
+	append(&o.wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&o.wire, 4, 0, 0, []u8{0, 4, 0x7f, 0xff, 0xff, 0xff})
+	h2_pool_frame(&o.wire, 8, 0, 0, []u8{0x7f, 0xff, 0, 0})
+	h2_pool_frame(&o.wire, 1, 4 | (1 if ended else 0), 1, block)
+	handle: http2.Stream_Handle
+	opened := false
+	at := 0
+	for _ in 0 ..< 1000 {
+		fed := http2.connection_feed(&s._driver.engine, o.wire[at:], 1 << 20)
+		assert(fed.error == nil)
+		at += fed.consumed
+		for {
+			view, ok := http2.connection_poll(&s._driver.engine)
+			if !ok {
+				break
+			}
+			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
+				handle, opened = event.stream, true
+			}
+			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
+		}
+		h2_pool_drain(&s._driver.engine, &o.peer, 1 << 30)
+		if at == len(o.wire) && opened && fed.status != .Yield {
+			break
+		}
+	}
+	assert(opened)
+	clear(&o.peer.out)
+	o.peer.parsed = 0
+
+	o.x = new(Exchange_Body, heap)
+	assert(exchange_init(o.x, .GET, {max_retained_bytes = 1 << 20}, heap) == nil)
+	o.st = new(H2_Server_Stream, heap)
+	o.st.handle = handle
+	o.st.exchange = o.x
+	o.st.input.end = ended
+	o.st.request.method = "GET"
+	s._requests = make([]^H2_Server_Stream, 1, heap)
+	s._requests[0] = o.st
+}
+
+h2_one_destroy :: proc(o: ^H2_One) {
+	heap := runtime.heap_allocator()
+	exchange_destroy(o.x)
+	free(o.x, heap)
+	free(o.st, heap)
+	delete(o.s._requests, heap)
+	assert(http2.connection_destroy(&o.s._driver.engine) == nil)
+	free(o.s, heap)
+	delete(o.fields, heap)
+	delete(o.names, heap)
+	delete(o.wire)
+	delete(o.peer.out)
+	delete(o.peer.inbox)
+	assert(destroy(&o.r) == nil)
+}
+
+// Moves the runtime's clock d on.
+h2_one_advance :: proc(o: ^H2_One, d: time.Duration) {
+	o.r.reactor.started._nsec -= i64(d)
+}
+
+// The request line GET / of authority a: :method GET, :scheme https, :path /,
+// :authority a.
+H2_ONE_GET :: [6]u8{0x82, 0x87, 0x84, 0x41, 0x01, 'a'}
+
+// A deadline the handler fixed (h2_response_deadline) is not moved by
+// anything the stream does, so the check once more 1 ms on that an expired
+// deadline gets (input before timers) does not apply to it: the response
+// queuing a frame on every pass, which sets the stream's deadline back to the
+// fixed one, does not re-grant it pass after pass. The stream is reset on the
+// first pass past its deadline.
+@(test)
+h2_server_resets_a_fixed_deadline_while_frames_keep_leaving :: proc(t: ^testing.T) {
+	CHUNK :: 16384
+	PASSES :: 16
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], true)
+	defer h2_one_destroy(&o)
+	heap := runtime.heap_allocator()
+	assert(exchange_respond(o.x, {status = 200, content_length = -1}) == nil)
+	body := make([]u8, 2 * PASSES * CHUNK, heap)
+	defer delete(body, heap)
+	chunk, made := owned.copy_bounded(body, len(body), heap)
+	assert(made == nil)
+	assert(exchange_submit(o.x, &chunk) == .Accepted)
+	o.st.deadline_set, o.st.deadline_fixed = true, deadline_after(&o.r, time.Second)
+	o.st.deadline = h2_server_stream_deadline(o.s, o.st)
+
+	// The head and a first frame leave before the deadline.
+	for _ in 0 ..< 4 {
+		h2_server_outputs(o.s)
+		h2_pool_drain(&o.s._driver.engine, &o.peer, 1 << 30)
+	}
+	testing.expect(t, o.st.head_sent && o.st.sent > 0 && !o.st.request.closed, "the response began")
+	h2_one_advance(&o, 2 * time.Second)
+	passes := 0
+	for passes < PASSES && !o.st.request.closed {
+		sent := o.st.sent
+		h2_server_outputs(o.s)
+		h2_pool_drain(&o.s._driver.engine, &o.peer, 1 << 30)
+		h2_one_advance(&o, 10 * time.Millisecond)
+		passes += 1
+		if o.st.request.closed {
+			break
+		}
+		testing.expectf(t, o.st.sent > sent, "pass %d queued no frame", passes)
+	}
+	testing.expectf(t, o.st.request.closed && o.st.request.reset, "not reset after %d passes past its deadline (%d octets sent)", passes, o.st.sent)
+	testing.expect_value(t, passes, 1)
+	testing.expect_value(t, o.st.reason, Error(.Deadline_Exceeded))
+}
+
+// A response idle deadline found expired on a pass is judged once more on the
+// next pass, not on a clock 1 ms on: the pass's write goes first, so a stream
+// that moved (here, an event its handler queued while the task was not
+// running) is kept, and one that did not is reset on the next pass however
+// little time passed. With the old 1 ms re-check, a task preempted for 1 ms
+// between the re-check and the judgment reset the first stream before its
+// DATA left, and the second was not reset until 1 ms had passed. The
+// runtime's clock moves only when the test moves it.
+@(test)
+h2_server_judges_an_expired_deadline_on_the_next_pass :: proc(t: ^testing.T) {
+	for moves in ([]bool{true, false}) {
+		o: H2_One
+		block := H2_ONE_GET
+		h2_one_init(&o, block[:], true)
+		o.s._config.response_idle_timeout = time.Second
+		heap := runtime.heap_allocator()
+		assert(exchange_respond(o.x, {status = 200, content_length = -1}) == nil)
+		for _ in 0 ..< 4 {
+			h2_server_outputs(o.s)
+			h2_pool_drain(&o.s._driver.engine, &o.peer, 1 << 30)
+		}
+		testing.expectf(t, o.st.head_sent && o.st.sent == 0 && !o.st.request.closed, "moves %v: the head left alone", moves)
+
+		h2_one_advance(&o, 2 * time.Second)
+		if moves {
+			event := "data: 1\n\n"
+			chunk, made := owned.copy_bounded(transmute([]u8)event, len(event), heap)
+			assert(made == nil)
+			assert(exchange_submit(o.x, &chunk) == .Accepted)
+		}
+		h2_server_outputs(o.s)
+		h2_pool_drain(&o.s._driver.engine, &o.peer, 1 << 30)
+		testing.expectf(t, !o.st.request.closed, "moves %v: reset on the pass that found the deadline expired", moves)
+		if moves {
+			testing.expect_value(t, o.st.sent, i64(9))
+		}
+
+		h2_server_outputs(o.s)
+		h2_pool_drain(&o.s._driver.engine, &o.peer, 1 << 30)
+		if moves {
+			testing.expect(t, !o.st.request.closed, "the stream that moved was reset")
+		} else {
+			testing.expect(t, o.st.request.closed && o.st.request.reset, "the stream that did not move was not reset on the next pass")
+			testing.expect_value(t, o.st.reason, Error(.Deadline_Exceeded))
+		}
+		h2_one_destroy(&o)
+	}
+}
+
+// The write stall's bound (close_timeout) holds on a connection whatever its
+// earlier stalls charged: each stall begins an account of its own. A
+// connection whose writes stalled for 30 h in all, 2 s at a time, is still cut
+// once a stall lasts close_timeout. The runtime's clock moves only when the
+// test moves it.
+@(test)
+h2_driver_write_stall_restarts_per_stall :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	d := new(H2_Driver)
+	defer free(d)
+	d.runtime = &r
+	d.engine_ready = true
+	d.close_timeout = 3 * time.Second
+	advance :: proc(r: ^Runtime, d: time.Duration) {
+		r.reactor.started._nsec -= i64(d)
+	}
+
+	// 30 h of stalls of 2 s each, ticked on time, none past the bound.
+	for _ in 0 ..< 30 * 60 * 30 {
+		h2_driver_stall_begin(d)
+		for _ in 0 ..< 2 {
+			advance(&r, time.Second)
+			h2_driver_write_stall(d)
+		}
+		h2_driver_stall_end(d)
+		if d.peer_gone {
+			break
+		}
+	}
+	testing.expect(t, !d.peer_gone, "a stall within close_timeout cut the connection")
+
+	h2_driver_stall_begin(d)
+	ticks := 0
+	for ticks < 10 && !d.peer_gone {
+		advance(&r, time.Second)
+		h2_driver_write_stall(d)
+		ticks += 1
+	}
+	testing.expect(t, d.peer_gone, "a stall past close_timeout after 30 h of stalls was not cut")
+	testing.expect_value(t, ticks, 3)
+	testing.expect_value(t, d.error, Error(.Deadline_Exceeded))
+}
+
+// body_min_rate charges only while the server wants the body: a request with
+// expect: 100-continue whose handler has not read yet (no 100 sent) is not
+// charged, however long the handler takes, as a compliant client sends
+// nothing until the 100. Once the handler reads and the 100 goes, a client
+// that sends below the rate is cut as any other.
+@(test)
+h2_server_body_rate_waits_for_the_continue :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], false)
+	defer h2_one_destroy(&o)
+	o.s._config.body_min_rate = 1000
+	o.s._config.body_rate_grace = 2 * time.Second
+	o.st.expects_continue = true
+
+	for i in 0 ..< 30 {
+		if !testing.expectf(t, h2_server_body_rate(o.s, o.st), "charged %d s before the handler read", i) {
+			return
+		}
+		h2_one_advance(&o, time.Second)
+	}
+	testing.expect_value(t, o.st.rate.charged, time.Duration(0))
+
+	// The handler's first read sent the 100: the body is wanted from now.
+	o.st.expects_continue = false
+	ticks := 0
+	for ticks < 30 && h2_server_body_rate(o.s, o.st) {
+		h2_one_advance(&o, time.Second)
+		o.st.received += 100
+		ticks += 1
+	}
+	testing.expectf(t, ticks < 30, "a body below the rate was not cut")
+	testing.expectf(t, ticks >= 2, "cut after %d ticks, within the grace", ticks)
+}
+
+// The time handlers run is the server's: neither the request body's account
+// (body_min_rate) nor the connection's output account (response_min_rate) is
+// charged for it, while the wait before them is. The handler here takes 1.5 s
+// of the runtime's clock on each call, with both gates open (the runtime's
+// real clock still runs beneath the test's moves).
+@(test)
+h2_server_rate_accounts_skip_handler_time :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], false)
+	defer h2_one_destroy(&o)
+	o.s._config.body_min_rate = 1000
+	o.s._config.body_rate_grace = time.Hour
+	o.s._user = &o
+	o.s._handler = proc(s: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result {
+		h2_one_advance(cast(^H2_One)user, 1500 * time.Millisecond)
+		return .Waiting
+	}
+	d := &o.s._driver
+	http.rate_begin(&d.output, 1000, time.Hour)
+	d.output_blocked, d.output_charged = true, true
+
+	testing.expect(t, h2_server_body_rate(o.s, o.st), "the body's account began")
+	h2_driver_output_tick(d)
+	for _ in 0 ..< 4 {
+		// 200 ms waited on the client, then a handler call.
+		h2_one_advance(&o, 200 * time.Millisecond)
+		o.st.dirty = true
+		h2_server_run_handlers(o.s)
+		testing.expect(t, h2_server_body_rate(o.s, o.st), "the body's account failed")
+		h2_driver_output_tick(d)
+	}
+	// The waits, 800 ms, and whatever the host's real clock added between the
+	// steps; charged with the handlers, each call would have cost a tick (4 s
+	// in all).
+	for charged in ([]time.Duration{o.st.rate.charged, d.output.charged}) {
+		testing.expectf(t, charged >= 800 * time.Millisecond && charged < 1800 * time.Millisecond, "charged %v for 800 ms of waits", charged)
+	}
 }

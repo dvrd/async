@@ -139,17 +139,21 @@ message_prepare :: proc(
 	case .Close, .Ping, .Pong:
 		return nil, .Invalid_Message_Type
 	}
+
 	if header.payload_length > cast(u64)(limit - len(state.message)) {
 		return nil, .Message_Oversized
 	}
+
 	if state.message.allocator.procedure == nil {
 		state.message.allocator = allocator
 	}
+
 	old_size := len(state.message)
 	needed := old_size + cast(int)header.payload_length
 
 	if cap(state.message) < needed {
 		grown := cap(state.message)
+
 		if grown > max(int) / 2 {
 			grown = limit
 		} else {
@@ -190,6 +194,7 @@ message_receive :: proc(state: ^Message_State, count: int) -> Error {
 	if state.message_opcode != .Text {
 		return {}
 	}
+
 	state.utf8_state = utf8_scan(state.utf8_state, state.message[state.utf8_checked:][:count])
 	state.utf8_checked += count
 	if state.utf8_state == .Reject {
@@ -222,7 +227,6 @@ message_finish :: proc(state: ^Message_State, final: bool) -> Error {
 }
 
 // Forgets a text message that is not UTF-8.
-@(private)
 message_drop_invalid :: proc(state: ^Message_State) {
 	clear(&state.message)
 	state.fragmented = false

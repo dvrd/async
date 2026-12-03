@@ -146,23 +146,10 @@ upgrade_request_fields :: proc(t: ^testing.T) {
 }
 
 @(test)
-ascii_classification :: proc(t: ^testing.T) {
-	testing.expect(t, is_alpha(u8('a')) && is_alpha(u8('Z')) && is_alpha(rune('m')))
-	testing.expect(t, !is_alpha(u8('0')) && !is_alpha(u8(' ')) && !is_alpha(u8(0xE9)))
-	testing.expect(t, !is_alpha(rune('é')) && !is_alpha(rune(0xE9)))
-
-	testing.expect(t, is_digit(u8('0')) && is_digit(u8('9')) && is_digit(rune('5')))
-	testing.expect(t, !is_digit(u8('a')) && !is_digit(rune('é')))
-
-	testing.expect(t, is_alphanumeric(u8('a')) && is_alphanumeric(u8('9')) && is_alphanumeric(rune('Z')))
-	testing.expect(t, !is_alphanumeric(u8('-')) && !is_alphanumeric(rune('é')))
-
+hex_digit_is_ascii_only :: proc(t: ^testing.T) {
 	testing.expect(t, is_hex_digit(u8('0')) && is_hex_digit(u8('a')) && is_hex_digit(u8('f')))
 	testing.expect(t, is_hex_digit(u8('A')) && is_hex_digit(u8('F')) && is_hex_digit(rune('b')))
 	testing.expect(t, !is_hex_digit(u8('g')) && !is_hex_digit(u8('G')) && !is_hex_digit(rune('é')))
-
-	testing.expect(t, is_ows(u8(' ')) && is_ows(u8('\t')))
-	testing.expect(t, !is_ows(u8('a')) && !is_ows(u8('\n')))
 }
 
 // The request of RFC 6455 section 1.3, with a subprotocol offer.
@@ -269,7 +256,12 @@ upgrade_request_validate_answers_426_for_version_12 :: proc(t: ^testing.T) {
 		request, accepted := upgrade_request_validate("GET", "HTTP/1.1", headers[:], offered[:])
 		testing.expectf(t, accepted == .None, "version %s: %v", draft, accepted)
 		testing.expect_value(t, request.key, headers[3].value)
+		testing.expect_value(t, request.version, upgrade_version_number(draft))
 	}
+	testing.expect_value(t, upgrade_version_number("13"), VERSION_RFC)
+	testing.expect_value(t, upgrade_version_number("8"), VERSION_DRAFT_8)
+	testing.expect_value(t, upgrade_version_number("7"), VERSION_DRAFT_7)
+	testing.expect_value(t, upgrade_version_number("12"), 0)
 	for other in ([]string{"12", "9", "6", "0", "13, 8", " 13", ""}) {
 		testing.expectf(t, !upgrade_version_supported(other), "version %q", other)
 	}
@@ -286,6 +278,66 @@ upgrade_request_validate_answers_426_for_version_12 :: proc(t: ^testing.T) {
 	testing.expect_value(t, upgrade_error_status(.Missing_Key), 400)
 	testing.expect_value(t, upgrade_refusal_headers(.Missing_Key, out[:]), 0)
 	testing.expect_value(t, upgrade_refusal_headers(.Unsupported_Version, out[:1]), 1)
+}
+
+// The hybi drafts 07 to 10 (versions 7 and 8) carry the client's origin in
+// Sec-WebSocket-Origin: on a draft request it is the Origin the policy sees,
+// both fields at once are a duplicate, and an invalid one is refused; a
+// version 13 request's Sec-WebSocket-Origin is ignored, valid or not.
+@(test)
+upgrade_request_validate_reads_the_drafts_origin :: proc(t: ^testing.T) {
+	headers := upgrade_sample_headers()
+	offered: [4]string
+	headers[4] = {"Sec-WebSocket-Origin", "http://draft.example"}
+	for draft in ([]string{"8", "7"}) {
+		headers[6].value = draft
+		request, error := upgrade_request_validate("GET", "HTTP/1.1", headers[:], offered[:])
+		testing.expectf(t, error == .None, "version %s: %v", draft, error)
+		testing.expectf(t, request.has_origin && request.origin == "http://draft.example", "version %s: the draft origin %q", draft, request.origin)
+	}
+	headers[6].value = "13"
+	request, error := upgrade_request_validate("GET", "HTTP/1.1", headers[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.None)
+	testing.expect(t, !request.has_origin, "version 13 ignores Sec-WebSocket-Origin")
+	testing.expect_value(t, request.version, VERSION_RFC)
+	headers[4].value = "not an origin"
+	_, error = upgrade_request_validate("GET", "HTTP/1.1", headers[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.None)
+	headers[6].value = "8"
+	_, error = upgrade_request_validate("GET", "HTTP/1.1", headers[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.Invalid_Origin)
+
+	// Both names on one draft request, in either order, and the draft name twice.
+	both := [?]http.Header {
+		{"Host", "server.example.com"},
+		{"Upgrade", "websocket"},
+		{"Connection", "Upgrade"},
+		{"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="},
+		{"Sec-WebSocket-Origin", "http://draft.example"},
+		{"Origin", "http://draft.example"},
+		{"Sec-WebSocket-Version", "8"},
+	}
+	_, error = upgrade_request_validate("GET", "HTTP/1.1", both[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.Duplicate_Origin)
+	both[4], both[5] = {"Origin", "http://draft.example"}, {"Sec-WebSocket-Origin", "http://draft.example"}
+	_, error = upgrade_request_validate("GET", "HTTP/1.1", both[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.Duplicate_Origin)
+	both[4] = {"Sec-WebSocket-Origin", "http://draft.example"}
+	_, error = upgrade_request_validate("GET", "HTTP/1.1", both[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.Duplicate_Origin)
+	// Version 13 with both: the Origin counts, the other is ignored.
+	both[6].value = "13"
+	both[5] = {"Origin", "http://rfc.example"}
+	request, error = upgrade_request_validate("GET", "HTTP/1.1", both[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.None)
+	testing.expect_value(t, request.origin, "http://rfc.example")
+
+	// An extended CONNECT of a draft client.
+	connect := [?]http.Header{{"sec-websocket-version", "8"}, {"sec-websocket-origin", "https://draft.example"}}
+	request, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", connect[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.None)
+	testing.expect(t, request.has_origin && request.origin == "https://draft.example", "the extended CONNECT's draft origin")
+	testing.expect_value(t, request.version, VERSION_DRAFT_8)
 }
 
 @(test)
@@ -324,9 +376,18 @@ extended_connect_validate_checks_the_pseudo_headers :: proc(t: ^testing.T) {
 	_, error = extended_connect_validate("CONNECT", "websocket", "example.com", "chat", headers[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Invalid_Target)
 
+	// RFC 8441 section 5 forbids Upgrade and Connection; Sec-WebSocket-Key
+	// is not processed, so a client that sends it anyway is not refused (it
+	// used to be).
 	keyed := [?]http.Header{{"sec-websocket-version", "13"}, {"sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="}}
-	_, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", keyed[:], offered[:])
-	testing.expect_value(t, error, Upgrade_Error.Unexpected_Field)
+	request, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", keyed[:], offered[:])
+	testing.expect_value(t, error, Upgrade_Error.None)
+	testing.expect_value(t, request.key, "")
+	for forbidden in ([]http.Header{{"upgrade", "websocket"}, {"connection", "upgrade"}}) {
+		fields := [?]http.Header{{"sec-websocket-version", "13"}, forbidden}
+		_, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", fields[:], offered[:])
+		testing.expectf(t, error == .Unexpected_Field, "%s: %v", forbidden.name, error)
+	}
 	draft := [?]http.Header{{"sec-websocket-version", "8"}}
 	_, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", draft[:], offered[:])
 	testing.expect_value(t, error, Upgrade_Error.None)
@@ -335,6 +396,28 @@ extended_connect_validate_checks_the_pseudo_headers :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, Upgrade_Error.Unsupported_Version)
 	_, error = extended_connect_validate("CONNECT", "websocket", "example.com", "/", nil, offered[:])
 	testing.expect_value(t, error, Upgrade_Error.Missing_Version)
+}
+
+// An offer is bounded by MAX_SUBPROTOCOLS on every client path, raw HTTP/1.1
+// (upgrade_request_encode) and the response checks included, as
+// upgrade_request_headers already bounded it; the count used to be measured
+// against MAX_UPGRADE_HEADER_SIZE, a byte bound.
+@(test)
+upgrade_protocols_validate_bounds_the_offer :: proc(t: ^testing.T) {
+	names: [MAX_SUBPROTOCOLS + 1]string
+	for &name, i in names {
+		name = fmt.aprintf("p%d", i, allocator = context.temp_allocator)
+	}
+	testing.expect_value(t, upgrade_protocols_validate(names[:MAX_SUBPROTOCOLS]), Upgrade_Error.None)
+	testing.expect_value(t, upgrade_protocols_validate(names[:]), Upgrade_Error.Too_Many_Subprotocols)
+	dst: [MAX_UPGRADE_HEADER_SIZE]u8
+	key: [16]u8
+	_, error := upgrade_request_encode(dst[:], {host = "example.com", target = "/", subprotocols = names[:]}, key)
+	testing.expect_value(t, error, Upgrade_Error.Too_Many_Subprotocols)
+	_, _, error = upgrade_response_validate(transmute([]u8)string("HTTP/1.1 101 Switching Protocols\r\n\r\n"), key, names[:])
+	testing.expect_value(t, error, Upgrade_Error.Too_Many_Subprotocols)
+	_, error = upgrade_response_headers_validate(101, nil, key, names[:], false)
+	testing.expect_value(t, error, Upgrade_Error.Too_Many_Subprotocols)
 }
 
 @(test)

@@ -205,7 +205,8 @@ Brotli_Decoder :: struct {
 //
 // A meta-block whose prefix codes need more than `max_table_bytes` of tables
 // ends with Memory_Limit; a table allocation that fails ends with
-// Allocation_Failed.
+// Allocation_Failed. Zero is BROTLI_DEFAULT_MAX_TABLE_BYTES; a negative value
+// is Invalid_Config.
 brotli_decoder_init :: proc(
 	d: ^Brotli_Decoder,
 	window: []u8,
@@ -217,7 +218,7 @@ brotli_decoder_init :: proc(
 		return .Invalid_State
 	}
 
-	if len(window) < BROTLI_DECODER_WINDOW_MIN {
+	if len(window) < BROTLI_DECODER_WINDOW_MIN || max_table_bytes < 0 {
 		return .Invalid_Config
 	}
 
@@ -232,11 +233,11 @@ brotli_decoder_init :: proc(
 	d^ = Brotli_Decoder {
 		window            = window,
 		tables            = tables,
-		max_table_bytes   = max_table_bytes,
+		max_table_bytes   = max_table_bytes if max_table_bytes > 0 else BROTLI_DEFAULT_MAX_TABLE_BYTES,
 		max_encoded_bytes = max_encoded_bytes,
 		max_decoded_bytes = max_decoded_bytes,
 		phase             = .Window_1,
-		distances         = {4, 11, 15, 16},
+		distances         = { 4, 11, 15, 16 },
 	}
 
 	return .None
@@ -400,6 +401,7 @@ build_simple :: proc(d: ^Brotli_Decoder) -> bool {
 			for index in 0 ..< 4 {
 				lengths[symbols[index]] = 2
 			}
+
 		} else {
 			lengths[symbols[0]] = 1
 			lengths[symbols[1]] = 2
@@ -586,6 +588,7 @@ brotli_decoder_step :: proc(
 		#partial switch d.phase {
 		case .Window_1:
 			v, ok := take_bits(d, input, &r, 1)
+
 			if !ok {
 				need_input = true
 				break
@@ -599,6 +602,7 @@ brotli_decoder_step :: proc(
 			}
 		case .Window_2:
 			v, ok := take_bits(d, input, &r, 3)
+
 			if !ok {
 				need_input = true
 				break
@@ -612,6 +616,7 @@ brotli_decoder_step :: proc(
 			}
 		case .Window_3:
 			v, ok := take_bits(d, input, &r, 3)
+
 			if !ok {
 				need_input = true
 				break
@@ -634,6 +639,7 @@ brotli_decoder_step :: proc(
 			}
 
 			v, ok := take_bits(d, input, &r, 1)
+
 			if !ok {
 				need_input = true
 				break
@@ -643,6 +649,7 @@ brotli_decoder_step :: proc(
 			d.phase = .Header_Last_Empty if d.last else .Header_Nibbles
 		case .Header_Last_Empty:
 			v, ok := take_bits(d, input, &r, 1)
+
 			if !ok {
 				need_input = true
 				break
@@ -651,6 +658,7 @@ brotli_decoder_step :: proc(
 			d.phase = .Final_Padding if v == 1 else .Header_Nibbles
 		case .Header_Nibbles:
 			v, ok := take_bits(d, input, &r, 2)
+
 			if !ok {
 				need_input = true
 				break
@@ -664,6 +672,7 @@ brotli_decoder_step :: proc(
 			}
 		case .Header_Length:
 			v, ok := take_bits(d, input, &r, u8(4 * d.nibbles))
+
 			if !ok {
 				need_input = true
 				break
@@ -684,6 +693,7 @@ brotli_decoder_step :: proc(
 			}
 		case .Header_Uncompressed:
 			v, ok := take_bits(d, input, &r, 1)
+
 			if !ok {
 				need_input = true
 				break
@@ -698,6 +708,7 @@ brotli_decoder_step :: proc(
 			}
 		case .Metadata_Reserved:
 			v, ok := take_bits(d, input, &r, 1)
+
 			if !ok {
 				need_input = true
 				break
@@ -711,6 +722,7 @@ brotli_decoder_step :: proc(
 			d.phase = .Metadata_Size_Bytes
 		case .Metadata_Size_Bytes:
 			v, ok := take_bits(d, input, &r, 2)
+
 			if !ok {
 				need_input = true
 				break
@@ -721,6 +733,7 @@ brotli_decoder_step :: proc(
 			d.phase = .Metadata_Length if v > 0 else .Metadata_Align
 		case .Metadata_Length:
 			v, ok := take_bits(d, input, &r, u8(8 * d.nibbles))
+
 			if !ok {
 				need_input = true
 				break
@@ -808,6 +821,7 @@ brotli_decoder_step :: proc(
 			r.work += count - 1
 		case .Var_Flag:
 			v, ok := take_bits(d, input, &r, 1)
+
 			if !ok {
 				need_input = true
 				break
@@ -821,6 +835,7 @@ brotli_decoder_step :: proc(
 			}
 		case .Var_Width:
 			v, ok := take_bits(d, input, &r, 3)
+
 			if !ok {
 				need_input = true
 				break
@@ -835,6 +850,7 @@ brotli_decoder_step :: proc(
 			}
 		case .Var_Extra:
 			v, ok := take_bits(d, input, &r, d.var_width)
+
 			if !ok {
 				need_input = true
 				break
@@ -864,6 +880,7 @@ brotli_decoder_step :: proc(
 			d.phase = .Count_Symbol
 		case .Count_Symbol:
 			v, ok := take_symbol(d, input, &r, d.blocks[d.category].count_table[:])
+
 			if !ok {
 				need_input = true
 				break
@@ -873,6 +890,7 @@ brotli_decoder_step :: proc(
 			d.phase = .Count_Extra
 		case .Count_Extra:
 			v, ok := take_bits(d, input, &r, BLOCK_COUNT_EXTRA[d.count_symbol])
+
 			if !ok {
 				need_input = true
 				break
@@ -885,6 +903,7 @@ brotli_decoder_step :: proc(
 			d.phase = .Distance_Params if d.category == 3 else .Block_Types_Start
 		case .Distance_Params:
 			v, ok := take_bits(d, input, &r, 6)
+
 			if !ok {
 				need_input = true
 				break
@@ -901,6 +920,7 @@ brotli_decoder_step :: proc(
 			}
 
 			v, ok := take_bits(d, input, &r, 2)
+
 			if !ok {
 				need_input = true
 				break
@@ -940,6 +960,7 @@ brotli_decoder_step :: proc(
 			d.phase = .Map_Rle_Flag if d.map_trees >= 2 else d.map_after
 		case .Map_Rle_Flag:
 			v, ok := take_bits(d, input, &r, 1)
+
 			if !ok {
 				need_input = true
 				break
@@ -952,6 +973,7 @@ brotli_decoder_step :: proc(
 			}
 		case .Map_Rle_Bits:
 			v, ok := take_bits(d, input, &r, 4)
+
 			if !ok {
 				need_input = true
 				break
@@ -966,6 +988,7 @@ brotli_decoder_step :: proc(
 			}
 
 			v, ok := take_symbol(d, input, &r, d.scratch[:])
+
 			if !ok {
 				need_input = true
 				break
@@ -985,6 +1008,7 @@ brotli_decoder_step :: proc(
 			}
 		case .Map_Run:
 			v, ok := take_bits(d, input, &r, u8(d.map_symbol))
+
 			if !ok {
 				need_input = true
 				break
@@ -1001,6 +1025,7 @@ brotli_decoder_step :: proc(
 			d.phase = .Map_Symbol
 		case .Map_Imtf_Flag:
 			v, ok := take_bits(d, input, &r, 1)
+
 			if !ok {
 				need_input = true
 				break
@@ -1111,6 +1136,7 @@ brotli_decoder_step :: proc(
 			d.phase = .Tree_Next
 		case .Code_Kind:
 			v, ok := take_bits(d, input, &r, 2)
+
 			if !ok {
 				need_input = true
 				break
@@ -1127,6 +1153,7 @@ brotli_decoder_step :: proc(
 			}
 		case .Simple_Count:
 			v, ok := take_bits(d, input, &r, 2)
+
 			if !ok {
 				need_input = true
 				break
@@ -1138,6 +1165,7 @@ brotli_decoder_step :: proc(
 			d.phase = .Simple_Symbol
 		case .Simple_Symbol:
 			v, ok := take_bits(d, input, &r, d.simple_width)
+
 			if !ok {
 				need_input = true
 				break
@@ -1169,6 +1197,7 @@ brotli_decoder_step :: proc(
 			}
 		case .Simple_Shape:
 			v, ok := take_bits(d, input, &r, 1)
+
 			if !ok {
 				need_input = true
 				break
@@ -1220,6 +1249,7 @@ brotli_decoder_step :: proc(
 						fill_table(d.meta[:], symbol)
 					}
 				}
+
 			} else if !build_table(d.meta[:], d.meta_lengths[:]) {
 				r.err = .Malformed
 				break
@@ -1238,6 +1268,7 @@ brotli_decoder_step :: proc(
 			}
 
 			v, ok := take_symbol(d, input, &r, d.meta[:])
+
 			if !ok {
 				need_input = true
 				break
@@ -1254,6 +1285,7 @@ brotli_decoder_step :: proc(
 					d.code_previous = value
 					d.code_room -= 32768 >> value
 				}
+
 			} else {
 				d.code_repeat_symbol = int(value)
 				d.phase = .Lengths_Repeat
@@ -1261,6 +1293,7 @@ brotli_decoder_step :: proc(
 		case .Lengths_Repeat:
 			extra: u8 = 2 if d.code_repeat_symbol == 16 else 3
 			v, ok := take_bits(d, input, &r, extra)
+
 			if !ok {
 				need_input = true
 				break
@@ -1307,6 +1340,7 @@ brotli_decoder_step :: proc(
 		case .Switch_Type:
 			state := &d.blocks[d.category]
 			v, ok := take_symbol(d, input, &r, state.type_table[:])
+
 			if !ok {
 				need_input = true
 				break
@@ -1346,6 +1380,7 @@ brotli_decoder_step :: proc(
 
 			table := d.tables[d.command_base + state.current * LARGE_TABLE_SIZE:][:LARGE_TABLE_SIZE]
 			v, ok := take_symbol(d, input, &r, table)
+
 			if !ok {
 				need_input = true
 				break
@@ -1357,6 +1392,7 @@ brotli_decoder_step :: proc(
 		case .Insert_Extra:
 			entry := command_entry(d.cmd_symbol)
 			v, ok := take_bits(d, input, &r, entry.insert_extra)
+
 			if !ok {
 				need_input = true
 				break
@@ -1367,6 +1403,7 @@ brotli_decoder_step :: proc(
 		case .Copy_Extra:
 			entry := command_entry(d.cmd_symbol)
 			v, ok := take_bits(d, input, &r, entry.copy_extra)
+
 			if !ok {
 				need_input = true
 				break
@@ -1417,6 +1454,7 @@ brotli_decoder_step :: proc(
 			literal_context := int(CONTEXT_LOOKUP[mode + p1] | CONTEXT_LOOKUP[mode + 256 + p2])
 			tree := int(d.literal_map[state.current * 64 + literal_context])
 			v, ok := take_symbol(d, input, &r, d.tables[tree * BROTLI_LITERAL_TABLE_SIZE:][:BROTLI_LITERAL_TABLE_SIZE])
+
 			if !ok {
 				need_input = true
 				break
@@ -1448,6 +1486,7 @@ brotli_decoder_step :: proc(
 			tree := int(d.distance_map[state.current * 4 + slot])
 			table := d.tables[d.distance_base + tree * LARGE_TABLE_SIZE:][:LARGE_TABLE_SIZE]
 			v, ok := take_symbol(d, input, &r, table)
+
 			if !ok {
 				need_input = true
 				break
@@ -1457,6 +1496,7 @@ brotli_decoder_step :: proc(
 			d.phase = .Distance_Extra if apply_distance_code(d, int(v)) else .Copy_Prepare
 		case .Distance_Extra:
 			v, ok := take_bits(d, input, &r, d.distance_bits)
+
 			if !ok {
 				need_input = true
 				break

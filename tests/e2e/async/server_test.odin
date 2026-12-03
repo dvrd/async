@@ -28,7 +28,7 @@ US_SLOW :: 100 * time.Millisecond
 // /late-head answers this long after it arrived: past UC_HEAD_TIMEOUT, the
 // head_timeout of the client that asks, and after that test's other
 // exchanges ended (client_test.odin). Scaled with that bound (UC_HEAD_SCALE).
-US_LATE_HEAD :: UC_HEAD_SCALE * 3 * time.Second
+US_LATE_HEAD :: UC_PACED_DOWNLOAD + UC_HEAD_SCALE * 2 * time.Second
 // /poll answers this long after it arrived, with a deadline of its own
 // (response_deadline) 10 s away.
 US_POLL :: time.Second
@@ -41,6 +41,9 @@ US_Route :: enum {
 	Hold,
 	// A head and five of a hundred body bytes, then nothing.
 	Part,
+	// A head and five of a hundred body bytes, the rest US_LATE_BODY after
+	// the request arrived (client_idle_test.odin).
+	Late_Body,
 	// "trailed" and the trailer x-checksum: abc (HTTP/2 only; response_trailers
 	// says .Unsupported_Operation elsewhere).
 	Trailers,
@@ -62,8 +65,12 @@ US_Route :: enum {
 	// The request's x-padded value in brackets, answered with the field
 	// x-padded set to US_PADDED, which carries SP and HTAB at either end.
 	Padded,
-	// H1_GZIP_TEXT gzip-coded, with Content-Length and Content-Encoding.
+	// H1_GZIP_TEXT gzip-coded, with Content-Length and Content-Encoding,
+	// under the server's coding limit; unencoded when the limit is full.
 	Gzip,
+	// Holds a gzip encoder in the server's coding limit until the test
+	// destroys it (US_App.coding_held); 503 when the limit refuses it.
+	Coding_Hold,
 	// "ok", with two set-cookie fields: a=1 and b=2.
 	Set_Cookies,
 }
@@ -119,6 +126,8 @@ US_App :: struct {
 	peers:         [async.Protocol][2]async.Peer_Identity,
 	// What response_deadline returned for /poll.
 	deadline_error: async.Error,
+	// /coding-hold: the encoder held in the server's coding limit.
+	coding_held:    async.Body_Encoder,
 }
 
 // One request's handler state, in request.user.
@@ -156,6 +165,8 @@ us_route :: proc(path: string) -> US_Route {
 		return .Ws_Strict
 	case "/hold":
 		return .Hold
+	case "/late-body":
+		return .Late_Body
 	case "/part":
 		return .Part
 	case "/trailers":
@@ -180,6 +191,8 @@ us_route :: proc(path: string) -> US_Route {
 		return .Gzip
 	case "/set-cookies":
 		return .Set_Cookies
+	case "/coding-hold":
+		return .Coding_Hold
 	}
 
 	return .Missing
@@ -320,7 +333,9 @@ us_stop :: proc(t: ^testing.T, app: ^US_App, grace: time.Duration = time.Second)
 	if !intrinsics.atomic_load(&app.finished) {
 		async.server_shutdown(&app.server, async.deadline_after(app.r, grace))
 	}
-	retired := sync.sema_wait_with_timeout(&app.done, 15 * time.Second)
+	// A hang guard: the server retires at the shutdown's deadline, however
+	// late a loaded host runs it.
+	retired := sync.sema_wait_with_timeout(&app.done, 30 * time.Second)
 	testing.expect(t, retired, "the server retired after its shutdown")
 	if !retired {
 		_ = async.cancel(app.r, &app.task)
@@ -510,6 +525,8 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		q.answered = true
 	case .Stream:
 		return us_stream(r, w, q)
+	case .Late_Body:
+		return us_late_body(r, w, q)
 	case .Cookie:
 		value, _ := async.request_header(r, "cookie")
 		text := fmt.bprintf(q.out[:], "%s", value)
@@ -531,20 +548,32 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		assert(async.response_send(w, &q.x) == nil)
 		q.answered = true
 	case .Gzip:
-		encoded := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), context.temp_allocator)
-		assert(async.response_exchange_init(w, &q.x) == nil)
+		allocator := async.request_allocator(r)
+		encoded := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), allocator, limit = async.request_coding_limit(r))
+		defer delete(encoded, allocator)
+		body := encoded
 		head := async.HTTP_Response_Head {
-			status         = 200,
-			content_length = i64(len(encoded)),
-			headers        = {{"Content-Encoding", "gzip"}},
+			status  = 200,
+			headers = {{"Content-Encoding", "gzip"}},
 		}
+		if encoded == nil {
+			body, head.headers = transmute([]u8)string(H1_GZIP_TEXT), nil
+		}
+		head.content_length = i64(len(body))
+		assert(async.response_exchange_init(w, &q.x) == nil)
 		assert(async.exchange_respond(&q.x, head) == nil)
-		chunk, copied := async.owned_copy_bounded(encoded, len(encoded))
+		chunk, copied := async.owned_copy_bounded(body, len(body))
 		assert(copied == nil)
 		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
 		assert(async.exchange_finish(&q.x) == nil)
 		assert(async.response_send(w, &q.x) == nil)
 		q.answered = true
+	case .Coding_Hold:
+		if async.body_encoder_init(&app.coding_held, {coding = .Gzip, limit = async.request_coding_limit(r)}) == nil {
+			us_answer(w, q, 200, transmute([]u8)string("held"))
+		} else {
+			us_answer(w, q, 503, transmute([]u8)string("full"))
+		}
 	case .Set_Cookies:
 		assert(async.response_exchange_init(w, &q.x) == nil)
 		head := async.HTTP_Response_Head {
@@ -588,7 +617,7 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, 200, app.big)
 	case .Huge:
 		error = async.response_bytes(w, 200, app.huge)
-	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies:
+	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Late_Body, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies, .Coding_Hold:
 		error = async.response_text(w, 404, "missing")
 	}
 	if error != nil {
@@ -638,7 +667,7 @@ us_count :: proc(counts: ^[async.Protocol]int, p: async.Protocol) -> int {
 // HTTP/3.
 @(test)
 server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 600 * time.Second)
 	defer free_all(context.temp_allocator)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -680,7 +709,7 @@ server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 		port := app.quic_port if p == .H3 else app.port
 		base := fmt.tprintf("https://127.0.0.1:%d", port)
 		hello := [?]string {
-			curl, flags[p], "-k", "-sS", "--max-time", "15",
+			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 			"-w", " %{http_version}", "-o", "-", fmt.tprintf("%s/hello", base),
 		}
 		code, output, ok := h3e_execute(hello[:])
@@ -695,7 +724,7 @@ server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 
 		echoed_path := strings.concatenate({work, "/echoed"}, context.temp_allocator)
 		post := [?]string {
-			curl, flags[p], "-k", "-sS", "--max-time", "15",
+			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 			"--data-binary", strings.concatenate({"@", upload_path}, context.temp_allocator),
 			"-o", echoed_path, fmt.tprintf("%s/echo", base),
 		}
@@ -718,7 +747,7 @@ server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 // with "; " in field order (RFC 9113 section 8.2.3, RFC 9114 section 4.2.1).
 @(test)
 server_joins_split_cookie_fields :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 240 * time.Second)
 	defer free_all(context.temp_allocator)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -737,7 +766,7 @@ server_joins_split_cookie_fields :: proc(t: ^testing.T) {
 	for p in ([]async.Protocol{.H2, .H3}) {
 		port := app.quic_port if p == .H3 else app.port
 		command := [?]string {
-			curl, "--http3-only" if p == .H3 else "--http2", "-k", "-sS", "--max-time", "15",
+			curl, "--http3-only" if p == .H3 else "--http2", "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 			"-H", "cookie: a=1", "-H", "x-between: 1", "-H", "cookie: b=2",
 			fmt.tprintf("https://127.0.0.1:%d/cookie", port),
 		}
@@ -755,7 +784,7 @@ server_joins_split_cookie_fields :: proc(t: ^testing.T) {
 // section 4.2): curl receives "padded value" and the response itself.
 @(test)
 server_trims_padded_response_values_over_each_protocol :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 300 * time.Second)
 	defer free_all(context.temp_allocator)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -779,7 +808,7 @@ server_trims_padded_response_values_over_each_protocol :: proc(t: ^testing.T) {
 	for p in async.Protocol {
 		port := app.quic_port if p == .H3 else app.port
 		command := [?]string {
-			curl, flags[p], "-k", "-sS", "--max-time", "15", "-D", "-",
+			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "-D", "-",
 			"-H", "x-padded: v", fmt.tprintf("https://127.0.0.1:%d/padded", port),
 		}
 		code, output, ok := h3e_execute(command[:])
@@ -797,11 +826,13 @@ server_trims_padded_response_values_over_each_protocol :: proc(t: ^testing.T) {
 
 // A client that sends expect: 100-continue waits for a 100 (Continue) before it
 // sends the body (RFC 9110 section 10.1.1). curl waits up to its
-// --expect100-timeout, here 20 s: over each protocol the 100 comes at once
-// and the POST is answered in well under that.
+// --expect100-timeout, here past its --max-time: over each protocol the POST
+// is answered, which it can only be when the 100 came. Both times are hang
+// guards, as is --connect-timeout, which also bounds curl's QUIC handshake
+// (10 s without it, which a loaded host can pass).
 @(test)
 server_answers_expect_continue_over_each_protocol :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 300 * time.Second)
 	defer free_all(context.temp_allocator)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -837,16 +868,13 @@ server_answers_expect_continue_over_each_protocol :: proc(t: ^testing.T) {
 		port := app.quic_port if p == .H3 else app.port
 		echoed_path := strings.concatenate({work, "/echoed"}, context.temp_allocator)
 		post := [?]string {
-			curl, flags[p], "-k", "-sS", "--max-time", "60", "--expect100-timeout", "20",
+			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "--expect100-timeout", "1000",
 			"-H", "Expect: 100-continue", "-w", "%{response_code}",
 			"--data-binary", strings.concatenate({"@", upload_path}, context.temp_allocator),
 			"-o", echoed_path, fmt.tprintf("https://127.0.0.1:%d/echo", port),
 		}
-		start := time.tick_now()
 		code, output, ok := h3e_execute(post[:])
-		elapsed := time.tick_since(start)
 		testing.expectf(t, ok && code == 0 && output == "200", "%v POST: %d %s", p, code, output)
-		testing.expectf(t, elapsed < 10 * time.Second, "%v: the body went without waiting out the client's timer (%v)", p, elapsed)
 		echoed, read_error := os.read_entire_file_from_path(echoed_path, context.temp_allocator)
 		testing.expectf(t, read_error == nil && string(echoed) == string(upload), "%v echoed the body (%d bytes)", p, len(echoed))
 	}
@@ -859,7 +887,7 @@ server_answers_expect_continue_over_each_protocol :: proc(t: ^testing.T) {
 // the POST is still answered.
 @(test)
 server_no_continue_sends_no_100_over_each_protocol :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 300 * time.Second)
 	defer free_all(context.temp_allocator)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -895,7 +923,7 @@ server_no_continue_sends_no_100_over_each_protocol :: proc(t: ^testing.T) {
 		port := app.quic_port if p == .H3 else app.port
 		echoed_path := strings.concatenate({work, "/echoed"}, context.temp_allocator)
 		post := [?]string {
-			curl, flags[p], "-k", "-sS", "--max-time", "60", "--expect100-timeout", "2",
+			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "--expect100-timeout", "2",
 			"-H", "Expect: 100-continue", "-w", "%{response_code}",
 			"--data-binary", strings.concatenate({"@", upload_path}, context.temp_allocator),
 			"-o", echoed_path, fmt.tprintf("https://127.0.0.1:%d/echo", port),
@@ -1033,7 +1061,9 @@ server_response_deadline_outwaits_the_h2_response_timeout :: proc(t: ^testing.T)
 }
 
 // A shutdown lets a request still open at its deadline be reset: its handler
-// sees request_closed with request_reset, and the server finishes.
+// sees request_closed with request_reset, and the server finishes. /hold is
+// never answered and no timer of the server ends it, so only the shutdown's
+// deadline lets the server retire within us_stop's hang guard.
 @(test)
 server_shutdown_resets_what_is_open_at_its_deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -1046,20 +1076,18 @@ server_shutdown_resets_what_is_open_at_its_deadline :: proc(t: ^testing.T) {
 		end_runtime(t, &r)
 		return
 	}
-	client, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	client, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(dialed == nil)
 	request := "GET /hold HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
 	_, sent := net.send_tcp(client, transmute([]u8)request)
 	testing.expect(t, sent == nil, "the request went out")
 	start := time.tick_now()
-	for !intrinsics.atomic_load(&app.hold_open) && time.tick_since(start) < 5 * time.Second {
+	for !intrinsics.atomic_load(&app.hold_open) && time.tick_since(start) < 30 * time.Second {
 		time.sleep(time.Millisecond)
 	}
 	testing.expect(t, intrinsics.atomic_load(&app.hold_open), "the handler holds the request")
 
-	start = time.tick_now()
 	us_stop(t, app, 200 * time.Millisecond)
-	testing.expect(t, time.tick_since(start) < 5 * time.Second, "the server finished soon after its deadline")
 	testing.expect(t, intrinsics.atomic_load(&app.hold_reset), "the held request was reset")
 	net.close(client)
 	end_runtime(t, &r)
@@ -1068,7 +1096,7 @@ server_shutdown_resets_what_is_open_at_its_deadline :: proc(t: ^testing.T) {
 // Sends bytes on a raw TCP connection to the server and reads what comes back
 // until the server closes.
 us_raw_exchange :: proc(t: ^testing.T, port: int, request: string, received: []u8) -> int {
-	client, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, port})
+	client, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
 		return 0
 	}
@@ -1085,6 +1113,41 @@ us_raw_exchange :: proc(t: ^testing.T, port: int, request: string, received: []u
 		got += n
 	}
 	return got
+}
+
+// Server_Config.max_encoders caps the encoders the handlers run at once
+// through request_coding_limit: with one held, a response the handler would
+// compress goes out unencoded, and once it is released the next is encoded
+// again.
+@(test)
+server_sends_a_response_unencoded_past_its_coding_limit :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	if !us_start(t, app, &r, {protocols = {.HTTP1}, max_encoders = 1}) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	received: [4096]u8
+	gzip :: "GET /gzip HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+	n := us_raw_exchange(t, app.port, gzip, received[:])
+	testing.expectf(t, strings.contains(string(received[:n]), "Content-Encoding: gzip"), "encoded under the limit: %q", string(received[:n]))
+
+	n = us_raw_exchange(t, app.port, "GET /coding-hold HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", received[:])
+	testing.expectf(t, strings.has_prefix(string(received[:n]), "HTTP/1.1 200"), "the encoder is held: %q", string(received[:n]))
+	n = us_raw_exchange(t, app.port, gzip, received[:])
+	answer := string(received[:n])
+	testing.expectf(t, !strings.contains(answer, "Content-Encoding"), "unencoded past the limit: %q", answer)
+	testing.expectf(t, strings.has_suffix(answer, H1_GZIP_TEXT), "the plain body: %q", answer)
+
+	async.body_encoder_destroy(&app.coding_held)
+	n = us_raw_exchange(t, app.port, gzip, received[:])
+	testing.expectf(t, strings.contains(string(received[:n]), "Content-Encoding: gzip"), "encoded again: %q", string(received[:n]))
+	us_stop(t, app)
+	us_end(t, app)
 }
 
 // A plaintext HTTP request sent to the TLS listener is answered as Go's
@@ -1554,7 +1617,7 @@ ub_fill :: proc(n: int) -> []u8 {
 // retired. The test fails, never skips, without a curl that speaks HTTP/3.
 @(test)
 server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 900 * time.Second)
 	defer free_all(context.temp_allocator)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -1590,7 +1653,7 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 	for p in async.Protocol {
 		port := app.quic_port if p == .H3 else app.port
 		base := fmt.tprintf("https://127.0.0.1:%d", port)
-		get := [?]string{curl, flags[p], "-k", "-sS", "--max-time", "15", "-i", fmt.tprintf("%s/bytes", base)}
+		get := [?]string{curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "-i", fmt.tprintf("%s/bytes", base)}
 		code, output, ok := h3e_execute(get[:])
 		testing.expectf(t, ok && code == 0, "%v GET: %d %s", p, code, output)
 		lower := strings.to_lower(output, context.temp_allocator)
@@ -1599,7 +1662,7 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(lower, "x-answer: one-call"), "%v: the header: %q", p, output)
 		testing.expectf(t, strings.has_suffix(output, body), "%v: the body: %q", p, output)
 
-		head := [?]string{curl, flags[p], "-k", "-sS", "--max-time", "15", "-I", fmt.tprintf("%s/bytes", base)}
+		head := [?]string{curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "-I", fmt.tprintf("%s/bytes", base)}
 		code, output, ok = h3e_execute(head[:])
 		testing.expectf(t, ok && code == 0, "%v HEAD: %d %s", p, code, output)
 		lower = strings.to_lower(output, context.temp_allocator)
@@ -1609,7 +1672,7 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 
 		// curl gives up once the head announces more than it accepts.
 		big := [?]string {
-			curl, flags[p], "-k", "-sS", "--max-time", "15", "--max-filesize", "1000",
+			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "--max-filesize", "1000",
 			"-o", "/dev/null", fmt.tprintf("%s/big", base),
 		}
 		code, output, ok = h3e_execute(big[:])
@@ -1655,7 +1718,9 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 		allocator         = mem.tracking_allocator(&tracking),
 		scope             = scope,
 		connection_limits = {bytes = 128 << 20, streams = 16, jobs = 16},
-		http1             = {request_limits = {bytes = UB_REQUEST_BYTES, streams = 4, jobs = 4}},
+		// The client that stops reading is held by no stall window within
+		// us_stop's hang guard: only the shutdown's deadline ends it.
+		http1             = {request_limits = {bytes = UB_REQUEST_BYTES, streams = 4, jobs = 4}, write_timeout = 10 * time.Minute},
 	}
 	if !us_start(t, app, &r, config) {
 		us_stop(t, app)
@@ -1665,7 +1730,7 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 	endpoint := net.Endpoint{net.IP4_Loopback, app.port}
 
 	// Over the budget: .Capacity, then the 500 of an abandoned request.
-	refused, dialed := net.dial_tcp(endpoint)
+	refused, dialed := e2e_dial_tcp(endpoint)
 	assert(dialed == nil)
 	request := "GET /huge HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
 	_, sent := net.send_tcp(refused, transmute([]u8)request)
@@ -1687,7 +1752,7 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 
 	// A reset in the middle of the answer: the client reads a little and
 	// closes with unread bytes, which resets the connection.
-	reset, reset_dialed := net.dial_tcp(endpoint)
+	reset, reset_dialed := e2e_dial_tcp(endpoint)
 	assert(reset_dialed == nil)
 	request = "GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
 	_, sent = net.send_tcp(reset, transmute([]u8)request)
@@ -1698,15 +1763,13 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 	net.close(reset)
 
 	// A client that stops reading: the shutdown's deadline cancels it.
-	stuck, stuck_dialed := net.dial_tcp(endpoint)
+	stuck, stuck_dialed := e2e_dial_tcp(endpoint)
 	assert(stuck_dialed == nil)
 	_, sent = net.send_tcp(stuck, transmute([]u8)request)
 	testing.expect(t, sent == nil, "the request went out")
 	n, received = net.recv_tcp(stuck, first[:])
 	testing.expectf(t, received == nil && n > 0, "the answer began")
-	start := time.tick_now()
 	us_stop(t, app, 200 * time.Millisecond)
-	testing.expect(t, time.tick_since(start) < 5 * time.Second, "the server finished soon after its deadline")
 	net.close(stuck)
 
 	testing.expect_value(t, us_count(&app.requests, .HTTP1), 3)
@@ -1780,7 +1843,7 @@ server_http1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 		head := fmt.bprintf(head_buffer[:], "POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1048576\r\n\r\n", path)
 		clean, reset, lost: int
 		for round in 0 ..< US_EARLY_ROUNDS {
-			client, dialed := net.dial_tcp(endpoint)
+			client, dialed := e2e_dial_tcp(endpoint)
 			if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
 				break
 			}
@@ -1859,7 +1922,7 @@ early_tls_round :: proc(
 	string,
 ) {
 	allocator := runtime.heap_allocator()
-	socket, dialed := net.dial_tcp(endpoint)
+	socket, dialed := e2e_dial_tcp(endpoint)
 	if dialed != nil {
 		return .Lost, 0, fmt.tprintf("dial: %v", dialed)
 	}
@@ -2184,7 +2247,7 @@ server_request_path_of_an_absolute_form_target :: proc(t: ^testing.T) {
 		end_runtime(t, &r)
 		return
 	}
-	client, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	client, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(dialed == nil)
 	request := "GET http://127.0.0.1/hello?x HTTP/1.1\r\nHost: other.example\r\nConnection: close\r\n\r\n"
 	_, sent := net.send_tcp(client, transmute([]u8)request)

@@ -71,8 +71,8 @@ H3E_Tunnel_Seen :: struct {
 H3E_App :: struct {
 	r:           ^async.Runtime,
 	task:        async.Task,
-	listener:    async.H3_Listener,
-	config:      async.H3_Listener_Config,
+	listener:    async.H3_Server,
+	config:      async.H3_Server_Config,
 	store:       ^async.Certificate,
 	begun:       bool,
 	begin_error: async.Error,
@@ -100,10 +100,11 @@ H3E_App :: struct {
 	past_set:    time.Tick,
 	past_fired:  time.Tick,
 	timer_steps: int,
-	// The /slow route: h3_listener_open_requests and whether the request
-	// carried the listener's allocator.
+	// The /slow route: h3_server_open_requests and whether the request
+	// carried the listener's allocator; how long it waits, zero 600 ms.
 	open_seen:   int,
 	allocator:   bool,
+	slow_pause:  time.Duration,
 	// The /bulk tunnel: bytes echoed, and whether it finished.
 	bulk_echoed:   int,
 	bulk_finished: bool,
@@ -183,7 +184,7 @@ h3e_byte :: proc(i: int) -> u8 {
 }
 
 // Starts a runtime and the listener task; returns once the listener is bound.
-h3e_start :: proc(t: ^testing.T, app: ^H3E_App, r: ^async.Runtime, config: async.H3_Listener_Config) -> bool {
+h3e_start :: proc(t: ^testing.T, app: ^H3E_App, r: ^async.Runtime, config: async.H3_Server_Config) -> bool {
 	assert(async.init(r, {workers = 2, task_capacity = 8, io_capacity = 8}) == nil)
 	assert(async.start(r) == nil)
 	store, store_error := async.certificate_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
@@ -207,7 +208,7 @@ h3e_start :: proc(t: ^testing.T, app: ^H3E_App, r: ^async.Runtime, config: async
 		return false
 	}
 
-	return testing.expectf(t, app.begin_error == nil && app.port > 0, "h3_listener_begin: %v port %d", app.begin_error, app.port)
+	return testing.expectf(t, app.begin_error == nil && app.port > 0, "h3_server_begin: %v port %d", app.begin_error, app.port)
 }
 
 h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
@@ -215,9 +216,9 @@ h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
 	intrinsics.atomic_add(&app.resumes, 1)
 	if !app.begun {
 		app.begun = true
-		app.begin_error = async.h3_listener_begin(&app.listener, &app.task, app.config, h3e_handler, app)
+		app.begin_error = async.h3_server_begin(&app.listener, &app.task, app.config, h3e_handler, app)
 		if app.begin_error == nil {
-			app.port = async.h3_listener_port(&app.listener)
+			app.port = async.h3_server_port(&app.listener)
 		}
 		sync.post(&app.ready)
 		if app.begin_error != nil {
@@ -225,11 +226,11 @@ h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 	}
 	if intrinsics.atomic_load(&app.stop) {
-		async.h3_listener_destroy(&app.listener)
+		async.h3_server_destroy(&app.listener)
 		return .Done
 	}
 
-	return async.h3_listener_resume(&app.listener)
+	return async.h3_server_resume(&app.listener)
 }
 
 h3e_done :: proc(data: rawptr) {
@@ -240,13 +241,13 @@ h3e_done :: proc(data: rawptr) {
 // Stops the listener task, waits for it to retire and ends the runtime.
 h3e_stop :: proc(t: ^testing.T, app: ^H3E_App) {
 	intrinsics.atomic_store(&app.stop, true)
-	async.h3_listener_wake(&app.listener)
+	async.h3_server_wake(&app.listener)
 	testing.expect(t, sync.sema_wait_with_timeout(&app.done, 10 * time.Second), "the listener retired")
 	end_runtime(t, app.r)
 	testing.expect(t, async.certificate_destroy(app.store) == nil, "store destroyed")
 }
 
-h3e_respond :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, q: ^H3E_Req, status: int, length: i64) -> bool {
+h3e_respond :: proc(l: ^async.H3_Server, request: ^async.H3_Request, q: ^H3E_Req, status: int, length: i64) -> bool {
 	method := http.Method.HEAD if request.method == "HEAD" else http.Method.GET
 	// Up to the largest body, so a client's own limit is what a test meets.
 	if async.exchange_init(&q.x, method, {max_body_bytes = http.MAX_BODY_SIZE}, runtime.heap_allocator()) != nil {
@@ -290,7 +291,7 @@ h3e_submit :: proc(q: ^H3E_Req, total: int, source: []u8) {
 	}
 }
 
-h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: rawptr) -> async.Resume_Result {
+h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawptr) -> async.Resume_Result {
 	app := cast(^H3E_App)user
 	q := cast(^H3E_Req)request.user
 	if q == nil {
@@ -435,7 +436,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 		h3e_submit(q, len(q.body), q.body[:])
 	case .Slow:
 		if !q.deferring {
-			app.open_seen = async.h3_listener_open_requests(l)
+			app.open_seen = async.h3_server_open_requests(l)
 			app.allocator = request.allocator.procedure != nil && request.allocator.data == app.listener._config.allocator.data
 			producer, error := async.h3_request_defer(l, request.id)
 			if error != nil {
@@ -443,7 +444,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 			}
 			q.deferring = true
 			job := new(H3E_Job, runtime.heap_allocator())
-			job^ = {producer = producer, worked = &q.worked, pause = 600 * time.Millisecond}
+			job^ = {producer = producer, worked = &q.worked, pause = app.slow_pause if app.slow_pause > 0 else 600 * time.Millisecond}
 			thread.create_and_start_with_poly_data(job, h3e_worker, self_cleanup = true)
 			return .Waiting
 		}
@@ -692,8 +693,8 @@ h3e_execute :: proc(command: []string) -> (exit: int, output: string, ok: bool) 
 // an answer after work on another thread. The test fails, never skips,
 // without a curl that speaks HTTP/3.
 @(test)
-h3_listener_serves_curl :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
+h3_server_serves_curl :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 400 * time.Second)
 	defer free_all(context.temp_allocator)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -721,7 +722,7 @@ h3_listener_serves_curl :: proc(t: ^testing.T) {
 	base := fmt.tprintf("https://127.0.0.1:%d", app.port)
 
 	hello := [?]string {
-		curl, "--http3-only", "-k", "-sS", "--max-time", "15",
+		curl, "--http3-only", "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 		"-w", "%{http_version} %{response_code}", "-o", "-", fmt.tprintf("%s/hello", base),
 	}
 	code, output, ok := h3e_execute(hello[:])
@@ -729,7 +730,7 @@ h3_listener_serves_curl :: proc(t: ^testing.T) {
 	testing.expectf(t, output == "hello\n3 200", "an HTTP/3 answer: %q", output)
 
 	post := [?]string {
-		curl, "--http3-only", "-k", "-sS", "--max-time", "15",
+		curl, "--http3-only", "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 		"--data-binary", strings.concatenate({"@", path(work, "upload")}, context.temp_allocator),
 		"-o", path(work, "echoed"), fmt.tprintf("%s/echo", base),
 	}
@@ -740,7 +741,7 @@ h3_listener_serves_curl :: proc(t: ^testing.T) {
 	testing.expect(t, read_error == nil && string(echoed) == string(upload), "the POST body came back unchanged")
 
 	big := [?]string {
-		curl, "--http3-only", "-k", "-sS", "--max-time", "30",
+		curl, "--http3-only", "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 		"-w", "%{http_version} %{response_code} %{size_download}",
 		"-o", path(work, "big"), fmt.tprintf("%s/big", base),
 	}
@@ -758,7 +759,7 @@ h3_listener_serves_curl :: proc(t: ^testing.T) {
 	testing.expect(t, same, "the big body arrived intact")
 
 	others := [?]string {
-		curl, "--http3-only", "-k", "-sS", "--max-time", "15",
+		curl, "--http3-only", "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 		"-w", "%{response_code}\n", "-o", "-", fmt.tprintf("%s/missing", base),
 		"-o", "-", fmt.tprintf("%s/defer", base),
 	}
@@ -778,7 +779,7 @@ h3_listener_serves_curl :: proc(t: ^testing.T) {
 // A listener nobody talks to sleeps: a handful of resumes in two seconds, not
 // one per millisecond.
 @(test)
-h3_listener_idle_sleeps :: proc(t: ^testing.T) {
+h3_server_idle_sleeps :: proc(t: ^testing.T) {
 	r: async.Runtime
 	app: H3E_App
 	if !h3e_start(t, &app, &r, {}) {
@@ -797,7 +798,7 @@ h3_listener_idle_sleeps :: proc(t: ^testing.T) {
 // support it, answers 501 (RFC 9110 section 15.6.2). The capsule's client
 // takes the non-2xx answer as a tunnel refused (.Protocol), not a reset.
 @(test)
-h3_listener_extended_connect_other_protocol_reaches_the_handler :: proc(t: ^testing.T) {
+h3_server_extended_connect_other_protocol_reaches_the_handler :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	r: async.Runtime
 	app: H3E_App
@@ -840,8 +841,8 @@ h3_listener_extended_connect_other_protocol_reaches_the_handler :: proc(t: ^test
 // handler through h3_tunnel_read/write, one by a step attached to the tunnel
 // and run from the listener's stream callback on the listener task.
 @(test)
-h3_listener_tunnels_both_ways :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+h3_server_tunnels_both_ways :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 150 * time.Second)
 	r: async.Runtime
 	app: H3E_App
 	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
@@ -857,7 +858,8 @@ h3_listener_tunnels_both_ways :: proc(t: ^testing.T) {
 	for target in ([]string{"/direct", "/step"}) {
 		tunnel := new(http3.Client_Connect)
 		defer free(tunnel)
-		deadline := time.time_add(time.now(), 10 * time.Second)
+		// A hang guard: 10 s, as it was, was outlasted at load 250.
+		deadline := time.time_add(time.now(), 60 * time.Second)
 		opened := http3.pool_connect_open(
 			pool,
 			{net.IP4_Loopback, app.port},

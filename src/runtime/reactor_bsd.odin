@@ -101,6 +101,7 @@ reactor_kevent :: proc(
 			if err != nil {
 				return 0, Platform_Error(i32(err))
 			}
+
 			return int(n), {}
 		}
 	}
@@ -108,15 +109,18 @@ reactor_kevent :: proc(
 
 reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 	fd, err := kq.kqueue()
+
 	if err != nil {
 		return Platform_Error(i32(err))
 	}
+
 	r.kernel = i32(fd)
 	// A kqueue is not inherited across fork, but it survives an exec.
 	if error := set_close_on_exec(net.TCP_Socket(fd)); error != nil {
 		return error
 	}
-	change := [1]kq.KEvent{{ident = 0, filter = .User, flags = {.Add, .Clear}}}
+
+	change := [1]kq.KEvent{{ident = 0, filter = .User, flags = { .Add, .Clear }}}
 	zero: posix.timespec
 	_, result := reactor_kevent(r, change[:], nil, &zero)
 
@@ -125,8 +129,8 @@ reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 
 reactor_kernel_attach :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -> Error {
 	changes := [2]kq.KEvent {
-		{ident = uintptr(socket), filter = .Read, flags = {.Add, .Clear}, udata = rawptr(uintptr(token))},
-		{ident = uintptr(socket), filter = .Write, flags = {.Add, .Clear}, udata = rawptr(uintptr(token))},
+		{ident = uintptr(socket), filter = .Read, flags = { .Add, .Clear }, udata = rawptr(uintptr(token))},
+		{ident = uintptr(socket), filter = .Write, flags = { .Add, .Clear }, udata = rawptr(uintptr(token))},
 	}
 
 	zero: posix.timespec
@@ -140,7 +144,7 @@ reactor_kernel_attach :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -
 reactor_kernel_detach :: proc(_: ^Reactor, _: net.TCP_Socket) {}
 
 reactor_kernel_interrupt :: proc(r: ^Reactor) -> Error {
-	change := [1]kq.KEvent{{ident = 0, filter = .User, fflags = {user = {.Trigger}}}}
+	change := [1]kq.KEvent{{ident = 0, filter = .User, fflags = {user = { .Trigger }}}}
 	zero: posix.timespec
 	_, err := reactor_kevent(r, change[:], nil, &zero)
 
@@ -166,25 +170,31 @@ reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Du
 	}
 
 	n, err := reactor_kevent(r, nil, events[:], ptr)
+
 	if err != nil {
 		return 0, err
 	}
+
 	count := 0
 
 	for event in events[:n] {
 		if event.filter == .User {
 			continue
 		}
+
 		if .Error in event.flags {
 			return 0, Platform_Error(i32(event.data))
 		}
+
 		directions: Directions
 		if event.filter == .Read {
-			directions += {.Read}
+			directions += { .Read }
 		}
+
 		if event.filter == .Write {
-			directions += {.Write}
+			directions += { .Write }
 		}
+
 		output[count] = {
 			token      = u64(uintptr(event.udata)),
 			directions = directions,

@@ -44,6 +44,7 @@ ecn_mark :: proc(s: ^ECN_Sender) -> net.ECN_Codepoint {
 	if s != nil && (s.state == .Testing || s.state == .Capable) {
 		return .ECT_0
 	}
+
 	return .Not_ECT
 }
 
@@ -51,6 +52,7 @@ ecn_sent :: proc(s: ^ECN_Sender, space: int, codepoint: net.ECN_Codepoint) {
 	if s == nil || space < 0 || space >= 3 {
 		return
 	}
+
 	ecn_receive(&s.spaces[space].sent, codepoint, true)
 }
 
@@ -60,6 +62,7 @@ ecn_receive :: proc(counts: ^ECN_Counts, codepoint: net.ECN_Codepoint, valid: bo
 	if counts == nil || !valid {
 		return
 	}
+
 	#partial switch codepoint {
 	case .ECT_0:
 		counts.ect0 = min(ECN_MAX_COUNT, counts.ect0 + 1)
@@ -70,8 +73,7 @@ ecn_receive :: proc(counts: ^ECN_Counts, codepoint: net.ECN_Codepoint, valid: bo
 	}
 }
 
-@(private)
-ecn_fail :: proc(s: ^ECN_Sender) -> ECN_Feedback {s.state = .Failed; return {disabled = true}}
+ecn_fail :: proc(s: ^ECN_Sender) -> ECN_Feedback {s.state = .Failed; return { disabled = true }}
 
 ecn_validate :: proc(
 	s: ^ECN_Sender,
@@ -84,42 +86,48 @@ ecn_validate :: proc(
 	if s == nil || space < 0 || space >= 3 || s.state == .Disabled || s.state == .Failed {
 		return {}
 	}
+
 	sp := &s.spaces[space]
 	// RFC9000 13.4.2.1: reordered ACK frames MUST NOT fail ECN validation.
 	if sp.has_largest && largest <= sp.largest {
 		return {}
 	}
+
 	sp.largest = largest
 	sp.has_largest = true
 	if !present {
 		if newly_acked.ect0 > 0 || newly_acked.ect1 > 0 {
 			return ecn_fail(s)
 		}
+
 		return {}
 	}
-	if counts.ect0 > ECN_MAX_COUNT ||
-	   counts.ect1 > ECN_MAX_COUNT ||
-	   counts.ce > ECN_MAX_COUNT ||
-	   counts.ect0 < sp.peer.ect0 ||
-	   counts.ect1 < sp.peer.ect1 ||
-	   counts.ce < sp.peer.ce ||
-	   counts.ect0 > sp.sent.ect0 ||
-	   counts.ect1 > sp.sent.ect1 ||
-	   counts.ce > sp.sent.ect0 + sp.sent.ect1 ||
-	   counts.ect0 + counts.ect1 + counts.ce > sp.sent.ect0 + sp.sent.ect1 {
-		return ecn_fail(s)
-	}
+
+	if counts.ect0 > ECN_MAX_COUNT { return ecn_fail(s) }
+	if counts.ect1 > ECN_MAX_COUNT { return ecn_fail(s) }
+	if counts.ce > ECN_MAX_COUNT { return ecn_fail(s) }
+	if counts.ect0 < sp.peer.ect0 { return ecn_fail(s) }
+	if counts.ect1 < sp.peer.ect1 { return ecn_fail(s) }
+	if counts.ce < sp.peer.ce { return ecn_fail(s) }
+	if counts.ect0 > sp.sent.ect0 { return ecn_fail(s) }
+	if counts.ect1 > sp.sent.ect1 { return ecn_fail(s) }
+	if counts.ce > sp.sent.ect0 + sp.sent.ect1 { return ecn_fail(s) }
+	if counts.ect0 + counts.ect1 + counts.ce > sp.sent.ect0 + sp.sent.ect1 { return ecn_fail(s) }
+
 	d0 := counts.ect0 - sp.peer.ect0
 	d1 := counts.ect1 - sp.peer.ect1
 	dc := counts.ce - sp.peer.ce
+
 	if d0 + dc < newly_acked.ect0 || d1 + dc < newly_acked.ect1 || d0 + d1 + dc < newly_acked.ect0 + newly_acked.ect1 {
 		return ecn_fail(s)
 	}
+
 	sp.peer = counts
 	if newly_acked.ect0 > 0 || newly_acked.ect1 > 0 {
 		s.state = .Capable
 	}
-	return {accepted = true, congestion = dc > 0}
+
+	return { accepted = true, congestion = dc > 0 }
 }
 
 // Per-space cumulative feedback survives migration. A new path must prove ECN

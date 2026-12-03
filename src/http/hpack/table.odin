@@ -24,6 +24,7 @@ Table :: struct {
 	// _oldest is the slot of the oldest live entry, _tail the next free octet.
 	_count, _oldest, _used, _tail:           int,
 }
+
 Table_Stats :: struct {
 	capacity_bytes, allowed_bytes, max_bytes, logical_bytes: u32,
 	entries, entry_capacity:                                 int,
@@ -97,6 +98,7 @@ table_set_allowed :: proc(table: ^Table, bytes: u32) -> Error {
 
 	return {}
 }
+
 table_set_max :: proc(table: ^Table, bytes: u32) -> Error {
 	if !table_owns(table) {
 		return .Invalid_Input
@@ -158,7 +160,7 @@ table_get :: proc(table: ^Table, index: u64, dst: []u8) -> (Field, bool) {
 		table_read(table, int(entry.offset), dst[:size])
 	}
 
-	return {name = string(dst[:name_size]), value = string(dst[name_size:size])}, true
+	return { name = string(dst[:name_size]), value = string(dst[name_size:size]) }, true
 }
 
 // table_get for the name alone: dst needs only the name's octets.
@@ -247,7 +249,7 @@ table_insert :: proc(table: ^Table, field: Field) -> Error {
 		slot -= len(table._entries)
 	}
 
-	table._entries[slot] = {u32(table._tail), u32(name_size), u32(value_size)}
+	table._entries[slot] = { u32(table._tail), u32(name_size), u32(value_size) }
 	table_write(table, field.name)
 	table_write(table, field.value)
 	table._count += 1
@@ -312,6 +314,7 @@ table_allocate_exact :: proc(
 	mem.Allocator_Error,
 ) {
 	grant, error := allocator.procedure(allocator.data, .Alloc, size, alignment, nil, 0, location)
+
 	if error != nil ||
 	   raw_data(grant) == nil ||
 	   len(grant) != size ||
@@ -319,11 +322,14 @@ table_allocate_exact :: proc(
 		if raw_data(grant) != nil {
 			_, _ = allocator.procedure(allocator.data, .Free, 0, 0, raw_data(grant), len(grant), location)
 		}
+
 		if error == nil {
 			error = .Out_Of_Memory
 		}
+
 		return nil, error
 	}
+
 	mem.zero(raw_data(grant), size)
 	return grant, nil
 }
@@ -409,6 +415,7 @@ table_evict_last :: proc(table: ^Table) {
 		table._oldest, table._tail = 0, 0
 	}
 }
+
 table_empty :: proc(table: ^Table) {
 	table._count, table._oldest, table._used, table._tail, table._logical = 0, 0, 0, 0, 0
 }
@@ -417,67 +424,67 @@ table_empty :: proc(table: ^Table) {
 STATIC_TABLE_SIZE :: u64(61)
 @(rodata)
 HPACK_STATIC_TABLE := [?]Field {
-	{":authority", "", false},
-	{":method", "GET", false},
-	{":method", "POST", false},
-	{":path", "/", false},
-	{":path", "/index.html", false},
-	{":scheme", "http", false},
-	{":scheme", "https", false},
-	{":status", "200", false},
-	{":status", "204", false},
-	{":status", "206", false},
-	{":status", "304", false},
-	{":status", "400", false},
-	{":status", "404", false},
-	{":status", "500", false},
-	{"accept-charset", "", false},
-	{"accept-encoding", "gzip, deflate", false},
-	{"accept-language", "", false},
-	{"accept-ranges", "", false},
-	{"accept", "", false},
-	{"access-control-allow-origin", "", false},
-	{"age", "", false},
-	{"allow", "", false},
-	{"authorization", "", false},
-	{"cache-control", "", false},
-	{"content-disposition", "", false},
-	{"content-encoding", "", false},
-	{"content-language", "", false},
-	{"content-length", "", false},
-	{"content-location", "", false},
-	{"content-range", "", false},
-	{"content-type", "", false},
-	{"cookie", "", false},
-	{"date", "", false},
-	{"etag", "", false},
-	{"expect", "", false},
-	{"expires", "", false},
-	{"from", "", false},
-	{"host", "", false},
-	{"if-match", "", false},
-	{"if-modified-since", "", false},
-	{"if-none-match", "", false},
-	{"if-range", "", false},
-	{"if-unmodified-since", "", false},
-	{"last-modified", "", false},
-	{"link", "", false},
-	{"location", "", false},
-	{"max-forwards", "", false},
-	{"proxy-authenticate", "", false},
-	{"proxy-authorization", "", false},
-	{"range", "", false},
-	{"referer", "", false},
-	{"refresh", "", false},
-	{"retry-after", "", false},
-	{"server", "", false},
-	{"set-cookie", "", false},
-	{"strict-transport-security", "", false},
-	{"transfer-encoding", "", false},
-	{"user-agent", "", false},
-	{"vary", "", false},
-	{"via", "", false},
-	{"www-authenticate", "", false},
+	{ ":authority", "", false },
+	{ ":method", "GET", false },
+	{ ":method", "POST", false },
+	{ ":path", "/", false },
+	{ ":path", "/index.html", false },
+	{ ":scheme", "http", false },
+	{ ":scheme", "https", false },
+	{ ":status", "200", false },
+	{ ":status", "204", false },
+	{ ":status", "206", false },
+	{ ":status", "304", false },
+	{ ":status", "400", false },
+	{ ":status", "404", false },
+	{ ":status", "500", false },
+	{ "accept-charset", "", false },
+	{ "accept-encoding", "gzip, deflate", false },
+	{ "accept-language", "", false },
+	{ "accept-ranges", "", false },
+	{ "accept", "", false },
+	{ "access-control-allow-origin", "", false },
+	{ "age", "", false },
+	{ "allow", "", false },
+	{ "authorization", "", false },
+	{ "cache-control", "", false },
+	{ "content-disposition", "", false },
+	{ "content-encoding", "", false },
+	{ "content-language", "", false },
+	{ "content-length", "", false },
+	{ "content-location", "", false },
+	{ "content-range", "", false },
+	{ "content-type", "", false },
+	{ "cookie", "", false },
+	{ "date", "", false },
+	{ "etag", "", false },
+	{ "expect", "", false },
+	{ "expires", "", false },
+	{ "from", "", false },
+	{ "host", "", false },
+	{ "if-match", "", false },
+	{ "if-modified-since", "", false },
+	{ "if-none-match", "", false },
+	{ "if-range", "", false },
+	{ "if-unmodified-since", "", false },
+	{ "last-modified", "", false },
+	{ "link", "", false },
+	{ "location", "", false },
+	{ "max-forwards", "", false },
+	{ "proxy-authenticate", "", false },
+	{ "proxy-authorization", "", false },
+	{ "range", "", false },
+	{ "referer", "", false },
+	{ "refresh", "", false },
+	{ "retry-after", "", false },
+	{ "server", "", false },
+	{ "set-cookie", "", false },
+	{ "strict-transport-security", "", false },
+	{ "transfer-encoding", "", false },
+	{ "user-agent", "", false },
+	{ "vary", "", false },
+	{ "via", "", false },
+	{ "www-authenticate", "", false },
 }
 
 // Static table lookup without scanning: name length selects a few candidates,

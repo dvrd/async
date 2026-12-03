@@ -11,7 +11,6 @@ E2E_SIZES :: [?]int{0, 1, 255, 256, 257, 1023, 1024, 1025, 8191, 8192, 8193, 655
 // and request body sizes.
 @(test)
 e2e_many_sequential_requests_share_one_connection :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -171,7 +170,6 @@ e2e_response_case :: proc(
 // with and without trailers, all on one connection.
 @(test)
 e2e_response_sizes_fixed_and_streamed_with_and_without_trailers :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -218,7 +216,6 @@ e2e_response_sizes_fixed_and_streamed_with_and_without_trailers :: proc(t: ^test
 // Scenario 1c: HEAD, 204 and 304 handlers that supply a body anyway.
 @(test)
 e2e_bodiless_responses_drop_a_body_the_handler_supplied :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 

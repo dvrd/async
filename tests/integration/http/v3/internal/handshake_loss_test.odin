@@ -113,7 +113,7 @@ handshake_loss_exchange :: proc(t: ^testing.T, retry: bool, kind: quic.Packet_Ki
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	pool_close(pool)
 	sync.atomic_store(&relay.stop, true)
@@ -128,7 +128,6 @@ handshake_loss_exchange :: proc(t: ^testing.T, retry: bool, kind: quic.Packet_Ki
 
 @(test)
 h3_handshake_recovers_a_lost_server_initial :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 	r, relay := handshake_loss_exchange(t, false, .Initial)
 	testing.expect_value(t, r.error, Client_Error.None)
 	testing.expect_value(t, r.status, 200)
@@ -137,7 +136,6 @@ h3_handshake_recovers_a_lost_server_initial :: proc(t: ^testing.T) {
 
 @(test)
 h3_handshake_recovers_a_lost_server_initial_after_retry :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 	r, relay := handshake_loss_exchange(t, true, .Initial)
 	testing.expect_value(t, r.error, Client_Error.None)
 	testing.expect_value(t, r.status, 200)
@@ -146,7 +144,6 @@ h3_handshake_recovers_a_lost_server_initial_after_retry :: proc(t: ^testing.T) {
 
 @(test)
 h3_handshake_recovers_a_lost_server_handshake_after_retry :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 	r, relay := handshake_loss_exchange(t, true, .Handshake)
 	testing.expect_value(t, r.error, Client_Error.None)
 	testing.expect_value(t, r.status, 200)
@@ -155,7 +152,6 @@ h3_handshake_recovers_a_lost_server_handshake_after_retry :: proc(t: ^testing.T)
 
 @(test)
 h3_handshake_recovers_a_lost_server_handshake :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
 	r, relay := handshake_loss_exchange(t, false, .Handshake)
 	testing.expect_value(t, r.error, Client_Error.None)
 	testing.expect_value(t, r.status, 200)

@@ -244,7 +244,7 @@ h3c_free_jobs :: proc(jobs: []H3C_Job) {
 // the next exchange resolves again and succeeds on a new lane.
 @(test)
 h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
+	testing.set_fail_timeout(t, 180 * time.Second)
 	r: async.Runtime
 	app: H3E_App
 	if !h3e_start(t, &app, &r, {max_request_body_bytes = 2 * H3C_MIB}) {
@@ -268,8 +268,11 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 	defer h3c_free_jobs(jobs)
 	client := new(H3C_Client)
 	defer free(client)
+	// A hang guard: the 1 MiB echo took more than the default 20 s at load
+	// 250, and failed with .Deadline_Exceeded halfway.
+	client.deadline = 90 * time.Second
 	h3c_run(client, &app, pool, &roots, jobs)
-	finished := sync.sema_wait_with_timeout(&client.done, 60 * time.Second)
+	finished := sync.sema_wait_with_timeout(&client.done, 150 * time.Second)
 	testing.expect(t, finished, "the client finished")
 	if finished {
 		echo := &jobs[0]
@@ -452,18 +455,20 @@ h3_client_two_tasks_share_a_pool :: proc(t: ^testing.T) {
 
 // A zero pool config bounds a response at HTTP_DEFAULT_MAX_BODY_SIZE, never
 // "no limit" (docs/configs.md R1): a 9 MiB echo fails with .Capacity. The
-// exchange moves 18 MiB, which takes 6 s idle and over a minute on a loaded
-// machine: the client deadline (100 s) sits under the semaphore wait (110 s)
-// and the fail timeout (150 s).
+// exchange moves 18 MiB, which takes seconds idle and minutes on a loaded
+// machine. Its wall-clock bounds are hang guards only: what fails a stall is
+// that nothing progresses, the lane's QUIC idle timeout and the pool's body
+// idle timeout (30 s each), while the client deadline (5 min), the listener's
+// request timeout above it, the semaphore wait and the fail timeout only end
+// a test that hangs outright.
 @(test)
 h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 150 * time.Second)
+	testing.set_fail_timeout(t, 7 * time.Minute)
 	r: async.Runtime
 	app: H3E_App
-	// The listener's request timeout sits above the client's deadline, so only
-	// the client bounds the exchange: under load the 9 MiB echo can outlast
-	// H3_DEFAULT_TIMEOUT, and the listener would cancel it (H3_REQUEST_CANCELLED).
-	if !h3e_start(t, &app, &r, {max_request_body_bytes = 10 * H3C_MIB, request_timeout = 120 * time.Second}) {
+	// The listener's request timeout sits above the client's deadline, so it
+	// never cuts off an exchange that still progresses.
+	if !h3e_start(t, &app, &r, {max_request_body_bytes = 10 * H3C_MIB, request_timeout = 6 * time.Minute}) {
 		return
 	}
 	roots: async.Cert_Pool
@@ -479,9 +484,9 @@ h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
 	defer h3c_free_jobs(jobs)
 	client := new(H3C_Client)
 	defer free(client)
-	client.deadline = 100 * time.Second
+	client.deadline = 5 * time.Minute
 	h3c_run(client, &app, pool, &roots, jobs)
-	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 110 * time.Second), "the client finished") {
+	if testing.expect(t, sync.sema_wait_with_timeout(&client.done, 330 * time.Second), "the client finished") {
 		j := &jobs[0]
 		testing.expectf(t, j.error == .Capacity, "a 9 MiB response under a zero config: %v %d, %d bytes, %v", j.error, j.status, len(j.received), j.failure)
 		testing.expect(t, len(j.received) <= async.HTTP_DEFAULT_MAX_BODY_SIZE, "no more than the default was read")
@@ -875,6 +880,9 @@ h3c_bulk_step :: proc(tunnel: ^async.H3_Client_Tunnel, user: rawptr) -> async.Re
 	return .Waiting
 }
 
+// How long a tunnel of these tests may take to open.
+H3C_TUNNEL_OPEN :: 60 * time.Second
+
 h3c_tunnel_resume :: proc(data: rawptr) -> async.Resume_Result {
 	c := cast(^H3C_Tunnel)data
 	if !c.opened {
@@ -882,7 +890,8 @@ h3c_tunnel_resume :: proc(data: rawptr) -> async.Resume_Result {
 		dial := async.Dial_Config {
 			host = "127.0.0.1",
 			port = c.port,
-			deadline = async.deadline_after(c.r, 20 * time.Second),
+			// A hang guard on the open: 20 s was a speed bound at load 300.
+			deadline = async.deadline_after(c.r, H3C_TUNNEL_OPEN),
 			tls = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = c.roots},
 		}
 		headers := []http.Header{{"Sec-WebSocket-Version", "13"}}
@@ -939,7 +948,7 @@ h3c_tunnel_run :: proc(c: ^H3C_Tunnel, app: ^H3E_App, pool: ^async.H3_Pool, root
 // the tunnel closes.
 @(test)
 h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 150 * time.Second)
 	r: async.Runtime
 	app: H3E_App
 	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
@@ -955,7 +964,7 @@ h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 	c := new(H3C_Tunnel)
 	defer free(c)
 	h3c_tunnel_run(c, &app, pool, &roots, "/step")
-	if testing.expect(t, sync.sema_wait_with_timeout(&c.done, 30 * time.Second), "the tunnel task finished") {
+	if testing.expect(t, sync.sema_wait_with_timeout(&c.done, 90 * time.Second), "the tunnel task finished") {
 		testing.expectf(t, c.error == nil, "tunnel: %v", c.error)
 		testing.expect_value(t, c.status, 200)
 		testing.expect(t, c.wrote, "the client wrote hello")
@@ -979,7 +988,7 @@ h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 // h3_tunnel_failure keeps it with the peer's code (docs/errors.md row 11).
 @(test)
 h3_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 150 * time.Second)
 	r: async.Runtime
 	app: H3E_App
 	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
@@ -995,7 +1004,7 @@ h3_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 	c := new(H3C_Tunnel)
 	defer free(c)
 	h3c_tunnel_run(c, &app, pool, &roots, "/reset")
-	if testing.expect(t, sync.sema_wait_with_timeout(&c.done, 30 * time.Second), "the tunnel task finished") {
+	if testing.expect(t, sync.sema_wait_with_timeout(&c.done, 90 * time.Second), "the tunnel task finished") {
 		testing.expect_value(t, c.status, 200)
 		testing.expect(t, c.wrote, "the client wrote hello")
 		testing.expectf(t, c.end == .Peer_Reset, "the first end the client read: %v", c.end)
@@ -1015,7 +1024,7 @@ h3_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 // The server's request is the one that sees a reset.
 @(test)
 h3_tunnel_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 150 * time.Second)
 	r: async.Runtime
 	app: H3E_App
 	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
@@ -1031,7 +1040,7 @@ h3_tunnel_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 	c := new(H3C_Tunnel)
 	defer free(c)
 	h3c_tunnel_run(c, &app, pool, &roots, "/local")
-	if testing.expect(t, sync.sema_wait_with_timeout(&c.done, 30 * time.Second), "the tunnel task finished") {
+	if testing.expect(t, sync.sema_wait_with_timeout(&c.done, 90 * time.Second), "the tunnel task finished") {
 		testing.expectf(t, string(c.received[:c.length]) == "echo:hello", "received %q", string(c.received[:c.length]))
 		testing.expectf(t, c.end == .Handle_Closed, "the read after the local reset: %v", c.end)
 		testing.expectf(t, c.failure == .Handle_Closed, "h3_tunnel_failure(...): %v", c.failure)
@@ -1052,7 +1061,7 @@ H3C_BULK :: 256 * 1024
 // output drains, step the tunnels on by themselves.
 @(test)
 h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 240 * time.Second)
 	r: async.Runtime
 	app: H3E_App
 	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
@@ -1071,7 +1080,8 @@ h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
 	defer free(c)
 	start := time.tick_now()
 	h3c_tunnel_run(c, &app, pool, &roots, "/bulk", bulk)
-	finished := sync.sema_wait_with_timeout(&c.done, 20 * time.Second)
+	// A hang guard: the echo takes a few seconds on an idle host.
+	finished := sync.sema_wait_with_timeout(&c.done, 180 * time.Second)
 	took := time.tick_since(start)
 	log.infof("256 KiB each way through an HTTP/3 tunnel: finished %v in %v, %d sent, %d echoed back, %d client steps", finished, took, c.sent, len(c.echo), c.steps)
 	if testing.expectf(t, finished, "the tunnel task finished (%d of %d sent, %d echoed)", c.sent, H3C_BULK, len(c.echo)) {
@@ -1099,7 +1109,7 @@ h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
 // on the next listener resume.
 @(test)
 h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 150 * time.Second)
 	r: async.Runtime
 	app: H3E_App
 	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
@@ -1115,7 +1125,7 @@ h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
 	c := new(H3C_Tunnel)
 	defer free(c)
 	h3c_tunnel_run(c, &app, pool, &roots, "/timer")
-	finished := sync.sema_wait_with_timeout(&c.done, 30 * time.Second)
+	finished := sync.sema_wait_with_timeout(&c.done, 90 * time.Second)
 	testing.expect(t, finished, "the tunnel task finished")
 
 	async.h3_pool_destroy(pool)
@@ -1135,11 +1145,14 @@ h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
 	}
 }
 
-// h3_listener_shutdown with a request open: that request completes, a new
+// The shutdown deadline of the test below.
+H3C_SHUTDOWN_GUARD :: 120 * time.Second
+
+// h3_server_shutdown with a request open: that request completes, a new
 // connection is refused, and the listener ends before the deadline.
 @(test)
-h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+h3_server_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 180 * time.Second)
 	r: async.Runtime
 	app: H3E_App
 	if !h3e_start(t, &app, &r, {}) {
@@ -1165,8 +1178,12 @@ h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 		time.sleep(10 * time.Millisecond)
 	}
 	testing.expect(t, intrinsics.atomic_load(&app.requests) == 1, "the slow request arrived")
-	started := time.tick_now()
-	async.h3_listener_shutdown(&app.listener, async.deadline_after(app.r, 5 * time.Second))
+	// The shutdown deadline is a hang guard: a listener that waited for it
+	// instead of ending once its open request completed would take this
+	// long, past the wait for its end below. It once was 5 s and checked by
+	// the clock, which a loaded host outlasted (5 to 13 s at load 250)
+	// though the listener ended on its own.
+	async.h3_server_shutdown(&app.listener, async.deadline_after(app.r, H3C_SHUTDOWN_GUARD))
 	for i := 0; i < 500 && !intrinsics.atomic_load(&app.listener._draining); i += 1 {
 		time.sleep(2 * time.Millisecond)
 	}
@@ -1185,9 +1202,8 @@ h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 		j := &late[0]
 		testing.expectf(t, j.error != nil && j.status == 0, "a new connection is refused: %v %d", j.error, j.status)
 	}
-	ended := sync.sema_wait_with_timeout(&app.done, 10 * time.Second)
-	testing.expect(t, ended, "the listener ended on its own")
-	testing.expectf(t, time.tick_since(started) < 5 * time.Second, "before the deadline: %v", time.tick_since(started))
+	ended := sync.sema_wait_with_timeout(&app.done, H3C_SHUTDOWN_GUARD / 2)
+	testing.expect(t, ended, "the listener ended on its own, well before its deadline")
 	testing.expect_value(t, app.closed, app.requests)
 	testing.expect_value(t, app.open_seen, 1)
 	testing.expect(t, app.allocator, "the request carries the listener's allocator")

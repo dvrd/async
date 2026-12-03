@@ -4,6 +4,74 @@ import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:time"
+import http "http"
+
+// One rule for a request's connection-specific fields, applied at begin so
+// the outcome does not depend on the protocol the connection ends up on
+// (RFC 9113 section 8.2.2, RFC 9114 section 4.2): Host, Content-Length, a
+// Connection of close or keep-alive members and Transfer-Encoding: chunked
+// are taken out (close kept as the intent); Keep-Alive, Proxy-Connection,
+// Upgrade, another Connection member or Transfer-Encoding, and TE other than
+// trailers are .Invalid_Config with .Reserved_Header; TE: trailers, Expect
+// and Trailer go through. Before, Host and TE were refused over HTTP/1.1 and
+// dropped or sent over HTTP/2 and HTTP/3, and Keep-Alive went out raw over
+// HTTP/1.1 and was refused over the other two, each at connection time.
+@(test)
+client_request_map_applies_one_rule_at_begin :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c._config.allocator = context.allocator
+	for sample in ([]struct {
+			header:  HTTP_Header,
+			kept:    bool,
+			refused: bool,
+			close:   bool,
+		} {
+			{{"Host", "example.test"}, false, false, false},
+			{{"content-length", "4"}, false, false, false},
+			{{"Connection", "close"}, false, false, true},
+			{{"Connection", "keep-alive, Close"}, false, false, true},
+			{{"Connection", "keep-alive"}, false, false, false},
+			{{"Connection", ""}, false, false, false},
+			{{"Transfer-Encoding", "chunked"}, false, false, false},
+			{{"TE", "trailers"}, true, false, false},
+			{{"te", "Trailers"}, true, false, false},
+			{{"Expect", "100-continue"}, true, false, false},
+			{{"Trailer", "X-Checksum"}, true, false, false},
+			{{"X-Token", "abc"}, true, false, false},
+			{{"Keep-Alive", "timeout=5"}, false, true, false},
+			{{"Proxy-Connection", "keep-alive"}, false, true, false},
+			{{"Upgrade", "websocket"}, false, true, false},
+			{{"Connection", "Upgrade"}, false, true, false},
+			{{"Transfer-Encoding", "gzip, chunked"}, false, true, false},
+			{{"TE", "gzip"}, false, true, false},
+		}) {
+		x := new(Client_Exchange)
+		defer free(x)
+		request := HTTP_Request {
+			method  = .GET,
+			url     = "http://example.test/",
+			headers = {{"Accept", "*/*"}, sample.header},
+		}
+		x._request = &request
+		error, reason := client_request_map(c, x, &request)
+		defer client_request_unmap(x)
+		if sample.refused {
+			testing.expectf(t, error == General_Error.Invalid_Config && reason == HTTP_Error.Reserved_Header, "%v: %v %v", sample.header, error, reason)
+			continue
+		}
+		testing.expectf(t, error == nil, "%v: %v", sample.header, error)
+		testing.expectf(t, x._close == sample.close, "%v: close %v", sample.header, x._close)
+		seen := false
+		for header in x._request.headers {
+			if header.name == sample.header.name {
+				seen = true
+			}
+		}
+		testing.expectf(t, seen == sample.kept, "%v: kept %v, want %v (%v)", sample.header, seen, sample.kept, x._request.headers)
+		testing.expectf(t, len(x._request.headers) == (2 if sample.kept else 1), "%v: %v", sample.header, x._request.headers)
+	}
+}
 
 // Defaults, and the pool HTTP/3 needs.
 @(test)
@@ -618,4 +686,194 @@ client_refuses_websocket_urls :: proc(t: ^testing.T) {
 	shutdown(&r)
 	testing.expect_value(t, join(&r), nil)
 	testing.expect_value(t, destroy(&r), nil)
+}
+
+// A dial that failed with a TLS cause while another connection could still
+// serve the queue leaves that cause for the queued requests that fail after
+// it (Failure.tls says why the dial did). A later dial that succeeded makes
+// it stale: a request that queues behind the live pool and fails for its own
+// reason (its deadline) must not report a certificate problem from a dial
+// that has since been retried with success.
+@(test)
+client_forgets_a_dial_tls_failure_once_a_dial_succeeds :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	c := Client {
+		_runtime = &r,
+		_config  = {protocols = {.HTTP1, .H2}, max_connections = 4},
+		_known   = true,
+	}
+	get := HTTP_Request {
+		method = .GET,
+	}
+	failed := Client_Connection {
+		state = .Quiesce,
+	}
+	busy := Client_Connection {
+		state = .Busy,
+	}
+	append(&c._conns, &failed, &busy)
+	defer delete(c._conns)
+	bad_certificate: TLS_Error = TLS_Protocol_Error.Bad_Certificate
+	client_dial_failed(&c, &failed, net.Connection_Error.Protocol_Failed, bad_certificate)
+	testing.expect_value(t, c._dial_tls, bad_certificate)
+
+	// While no dial succeeded, a queued request that fails carries the cause.
+	before := Client_Exchange {
+		_state   = .Queued,
+		_request = &get,
+		_client  = &c,
+	}
+	client_exchange_fail(&before, .Deadline_Exceeded)
+	testing.expect_value(t, before._failure.tls, bad_certificate)
+
+	// A dial succeeded: the cause is stale, and a later queued failure has none.
+	client_dial_succeeded(&c)
+	testing.expect_value(t, c._dial_tls, nil)
+	testing.expect_value(t, c._dial_failures, 0)
+	after := Client_Exchange {
+		_state   = .Queued,
+		_request = &get,
+		_client  = &c,
+	}
+	client_exchange_fail(&after, .Deadline_Exceeded)
+	testing.expect_value(t, after._error, .Deadline_Exceeded)
+	testing.expect_value(t, after._failure.tls, nil)
+}
+
+// A request HTTP/3 did not process (H3_REQUEST_REJECTED) is sent again; when
+// HTTP/3 cannot begin it again, it goes to TCP by the same rules as the first
+// fallback (client_h3_fallback): without a caller's deadline, head_timeout
+// bounds the TCP attempt from here, not the remainder of what HTTP/3 spent.
+// Before, this branch queued the request with its old deadline, which could
+// already have passed.
+@(test)
+client_h3_retry_to_tcp_refreshes_a_head_bound_deadline :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	// A pool that was never begun: the second h3 begin fails at once.
+	pool: H3_Pool
+	settings, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 443}, protocols = {.HTTP1, .H3}, h3_pool = &pool})
+	testing.expect(t, valid)
+	c := Client {
+		_runtime = &r,
+		_config  = settings,
+	}
+	get := HTTP_Request {
+		method = .GET,
+	}
+	passed := Deadline{at = 1, epoch = r.epoch}
+	x := Client_Exchange {
+		_request        = &get,
+		_content_length = -1,
+		_state          = .H3,
+		_tcp_deadline   = passed,
+		_head_bound     = true,
+	}
+	x._h3._error = .Peer_Reset
+	x._h3._failure.client = .Request_Rejected
+	testing.expect(t, client_h3_retry(&c, &x), "the request was sent again")
+	testing.expect_value(t, x._state, Client_Exchange_State.Queued)
+	testing.expect(t, x._retried && x._fell_back, "retried, then queued for TCP")
+	testing.expect_value(t, x._failure.h3.client, H3_Client_Error.Request_Rejected)
+	left := time.Duration(x._tcp_deadline.at - deadline_after(&r, 0).at)
+	testing.expectf(t, left > CLIENT_DEFAULT_TIMEOUT - time.Second, "TCP gets head_timeout from the retry: %v", left)
+}
+
+// client_h3_retry sends an HTTP/3 request again when the server rejected it,
+// and when its reused lane was lost before the server acknowledged any of it:
+// always when the request never left, otherwise only for an idempotent
+// method, since the acknowledgement can be lost after the server read it.
+@(test)
+client_h3_retry_cause_takes_a_lost_lane_for_a_request_the_server_cannot_have_read :: proc(t: ^testing.T) {
+	get := HTTP_Request {
+		method = .GET,
+	}
+	post := HTTP_Request {
+		method = .POST,
+	}
+	x := Client_Exchange {
+		_request = &get,
+	}
+	testing.expect(t, !client_h3_retry_cause(&x), "nothing to retry for")
+
+	x._h3._failure.client = .Request_Rejected
+	testing.expect(t, client_h3_retry_cause(&x), "a rejected request")
+
+	x._h3._failure.client = .Deadline
+	x._h3._failure.lane_lost = true
+	testing.expect(t, client_h3_retry_cause(&x), "a GET on a lost lane")
+
+	x._request = &post
+	x._h3._on_wire = true
+	testing.expect(t, !client_h3_retry_cause(&x), "a POST that reached the wire on a lost lane")
+
+	// The server cannot have read a request that never left, whatever its
+	// method (RFC 9114 section 4.1.1), as the pool decides.
+	x._h3._on_wire = false
+	testing.expect(t, client_h3_retry_cause(&x), "a POST that never left a lost lane")
+}
+
+// client_shutdown refuses a Deadline of another runtime's epoch with
+// .Invalid_Config, as client_exchange_begin does, instead of draining for
+// whatever its clock value means here; nothing is shut down.
+@(test)
+client_shutdown_refuses_a_deadline_of_another_runtime :: proc(t: ^testing.T) {
+	_, error, closing := run_on_task(t, proc(p: ^Wait_Probe) {
+		c := new(Client)
+		defer free(c)
+		c._self = c
+		c._task = &p.task
+		c._runtime = &p.r
+		p.error = client_shutdown(c, {at = 1, epoch = p.r.epoch + 1})
+		p.flag = c._closing
+	})
+	testing.expect_value(t, error, General_Error.Invalid_Config)
+	testing.expect(t, !closing, "an invalid deadline shut the client down")
+}
+
+// Client_Config.dial.connect_attempt_delay below zero is refused at
+// client_begin (client_config_resolve), as dial_begin refuses it, instead of
+// failing the first request's dial with .Invalid_Config.
+@(test)
+client_config_refuses_a_negative_connect_attempt_delay :: proc(t: ^testing.T) {
+	_, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 80, connect_attempt_delay = -time.Millisecond}})
+	testing.expect(t, !valid, "a negative delay was accepted")
+	_, zero := client_config_resolve({dial = {host = "127.0.0.1", port = 80}})
+	testing.expect(t, zero, "the default delay")
+}
+
+// The clients' body idle clock (Idle_Clock): a check that comes 5 s late,
+// the client task not having run, charges one tick (http.RATE_TICK), so a 2 s
+// bound does not expire on it; checks a tick apart do, once they charged the
+// bound; the deadline is a tick on at most; stopping clears it.
+@(test)
+idle_clock_charges_a_late_check_one_tick :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	c: Idle_Clock
+	testing.expect(t, !idle_clock_expired(&c, &r), "a clock that does not run")
+	testing.expect_value(t, idle_clock_deadline(&c, &r), Deadline{})
+	idle_clock_arm(&c, &r, 2 * time.Second)
+	testing.expect(t, c.armed)
+	// The task last checked 5 s ago.
+	c.account.last -= i64(5 * time.Second)
+	testing.expect(t, !idle_clock_expired(&c, &r), "a late check expired the clock")
+	testing.expect_value(t, c.account.charged, http.RATE_TICK)
+	// On-time checks charge the rest: 0.5 s more is not the bound yet, 0.6 s
+	// more passes it.
+	c.account.last -= i64(500 * time.Millisecond)
+	testing.expect(t, !idle_clock_expired(&c, &r), "1.5 s charged of 2 s")
+	c.account.last -= i64(600 * time.Millisecond)
+	testing.expect(t, idle_clock_expired(&c, &r), "a peer silent for the bound")
+	deadline := idle_clock_deadline(&c, &r)
+	testing.expect(t, deadline.at - deadline_after(&r, 0).at <= i64(time.Millisecond), "the deadline of an expired clock")
+	idle_clock_stop(&c)
+	testing.expect(t, !c.armed && !idle_clock_expired(&c, &r))
+	idle_clock_arm(&c, &r, 10 * time.Second)
+	deadline = idle_clock_deadline(&c, &r)
+	testing.expect(t, deadline.at - deadline_after(&r, 0).at <= i64(http.RATE_TICK), "a check at most a tick on")
 }

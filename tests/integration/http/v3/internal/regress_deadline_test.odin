@@ -7,7 +7,6 @@ import "core:time"
 // A request deadline shorter than the round trip, on a lane that carries a tunnel.
 @(test)
 probe_short_deadline_keeps_tunnels :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(E2E)
 	defer free(f)
 
@@ -34,7 +33,7 @@ probe_short_deadline_keeps_tunnels :: proc(t: ^testing.T) {
 		return
 	}
 
-	r := e2e_tunnel_run(tunnel, 100, 100, false, false, 10 * time.Second)
+	r := e2e_tunnel_run(tunnel, 100, 100, false, false, E2E_EXCHANGE_WAIT)
 	testing.expectf(t, r.error == .None && r.received == 100, "tunnel before: %v", r)
 	// Let the lane go quiet.
 	quiet := time.tick_now()
@@ -50,7 +49,7 @@ probe_short_deadline_keeps_tunnels :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.error, Client_Error.Deadline)
 	fmt.printfln("PROBE datagrams after=%d dead=%v", pool.slots[0].client.datagrams_in, pool.slots[0].client.dead)
 	fmt.printfln("PROBE tunnel owner=%v cancelled=%v", tunnel.owner != nil, tunnel.stream.cancelled)
-	r = e2e_tunnel_run(tunnel, 100, 100, false, false, 10 * time.Second, 100, 100)
+	r = e2e_tunnel_run(tunnel, 100, 100, false, false, E2E_EXCHANGE_WAIT, 100, 100)
 	fmt.printfln("PROBE tunnel after: %v", r)
 	testing.expectf(t, r.error == .None && r.received == 100, "tunnel after a request deadline: %v", r)
 }

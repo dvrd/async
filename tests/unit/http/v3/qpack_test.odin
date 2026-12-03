@@ -1016,6 +1016,39 @@ qpack_transport_feedback_backpressure_preserves_unconsumed_bytes :: proc(t: ^tes
 	testing.expect(t, e == nil && used == 1 && len(q.encoder_input) == 0)
 }
 
+// max_fields raises the encoder's field count as it raises the decoder's: a
+// section with more fields than the default (128) but within the configured
+// count encodes, before and after the peer's SETTINGS rebuild the encoder; one
+// over the count is refused.
+@(test)
+h3_qpack_encoder_takes_the_configured_field_count :: proc(t: ^testing.T) {
+	FIELDS :: 200
+	q: Qpack_Transport
+	enc: Encoder
+	dec: Decoder
+	assert(qpack_transport_init(&q, &enc, &dec, {table_capacity = 4096}, 8192, 0, FIELDS) == nil)
+	defer qpack_transport_destroy(&q)
+	fields: [FIELDS + 1]Field
+
+	for &field in fields {
+		field = {"x-n", "v", false}
+	}
+
+	wire := make([]u8, 16 * 1024)
+	defer delete(wire)
+	_, encoded := block_encode(&enc, 0, wire, fields[:FIELDS])
+	testing.expect_value(t, encoded, nil)
+	_, encoded = block_encode(&enc, 0, wire, fields[:])
+	testing.expect_value(t, encoded, Error(.Limit_Exceeded))
+	instructions := new(Out_Stream)
+	defer free(instructions)
+	testing.expect_value(t, test_error(qpack_peer_settings(&q, &enc, instructions, {qpack_max_table = 4096, qpack_blocked_streams = 2})), nil)
+	_, encoded = block_encode(&enc, 4, wire, fields[:FIELDS])
+	testing.expect_value(t, encoded, nil)
+	_, encoded = block_encode(&enc, 4, wire, fields[:])
+	testing.expect_value(t, encoded, Error(.Limit_Exceeded))
+}
+
 // A peer may advertise a larger table and blocked allowance than this
 // endpoint ever uses: the encoder takes its own capacity and keeps the
 // advertised maximum, which Required Insert Counts are encoded against.

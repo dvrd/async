@@ -9,10 +9,10 @@ import "core:testing"
 import "core:time"
 
 @(test)
-h3_listener_version_negotiation_is_stateless_and_version_independent :: proc(t: ^testing.T) {
+h3_server_version_negotiation_is_stateless_and_version_independent :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	server := new(Listener)
+	server := new(Server)
 	defer free(server)
 	server.config = {
 		endpoint    = {net.IP4_Loopback, 0},
@@ -49,7 +49,7 @@ h3_listener_version_negotiation_is_stateless_and_version_independent :: proc(t: 
 	sent, se := net.send_udp(socket, packet[:1200], {net.IP4_Loopback, port})
 	assert(se == nil && sent == 1200)
 	received: [1200]u8
-	rn, re := retry_test_poll(server, socket, received[:])
+	rn, re := retry_test_poll(server, socket, received[:], RETRY_TEST_REPLY_WAIT)
 	assert(re == nil && rn == 521)
 	view, used, de := quic.packet_decode_v1(received[:rn])
 	assert(de == .None && used == rn && view.kind == .Version_Negotiation)
@@ -322,7 +322,7 @@ raw_client_initial :: proc(h: ^quic.Handshake, odcid: string, plain: []u8, pn: u
 h3_client_hello_without_transport_parameters_is_refused :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	server := new(Listener)
+	server := new(Server)
 	defer free(server)
 	server.config = {
 		endpoint             = {net.IP4_Loopback, 0},
@@ -362,7 +362,7 @@ h3_client_hello_without_transport_parameters_is_refused :: proc(t: ^testing.T) {
 	assert(sende == nil && sent == 1200)
 
 	received: [1500]u8
-	rn, re := retry_test_poll(server, socket, received[:])
+	rn, re := retry_test_poll(server, socket, received[:], RETRY_TEST_REPLY_WAIT)
 	if !testing.expect(t, re == nil && rn > 0, "the listener sent nothing") {
 		return
 	}
@@ -380,15 +380,32 @@ h3_client_hello_without_transport_parameters_is_refused :: proc(t: ^testing.T) {
 
 // Bytes the listener sends to socket while it steps for wait.
 @(private)
-amplification_drain :: proc(server: ^Listener, socket: net.UDP_Socket, wait: time.Duration) -> int {
+// Steps the listener and counts the bytes it sends to socket: until more
+// than at_least arrived (or deadline passes, a hang guard), then for after
+// more, the window in which anything past a limit would show. How soon the
+// bytes come is not the point: a loaded host signs the RSA 4096 flight
+// seconds late (2.8 s measured at load 300).
+amplification_drain :: proc(
+	server: ^Server,
+	socket: net.UDP_Socket,
+	at_least: int,
+	deadline: time.Tick,
+	after: time.Duration,
+) -> int {
 	total := 0
-	until := time.tick_add(time.tick_now(), wait)
+	until := deadline
+	reached := false
+
 	for time.tick_diff(time.tick_now(), until) > 0 {
 		listener_step(server)
 		datagram: [1500]u8
-		n, _, error := net.recv_udp(socket, datagram[:])
+		n, error := listener_reply_recv(server, socket, datagram[:])
 		if error == nil && n > 0 {
 			total += n
+		}
+		if !reached && total > at_least {
+			reached = true
+			until = time.tick_add(time.tick_now(), after)
 		}
 	}
 	return total
@@ -400,8 +417,9 @@ amplification_drain :: proc(server: ^Listener, socket: net.UDP_Socket, wait: tim
 // the certificate flight and however many probe timeouts pass; one more
 // 1200-byte datagram from the address raises the limit to 7200.
 @(test)
-h3_listener_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
+h3_server_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
+	// A hang guard for both drains, not a latency bound.
+	deadline := time.tick_add(time.tick_now(), 60 * time.Second)
 	// The RSA 4096 leaf with three more certificates behind it: the flight
 	// is several datagrams more than three.
 	chain := strings.concatenate(
@@ -416,7 +434,7 @@ h3_listener_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
 	store, se := tls.certificate_from_pem(transmute([]u8)chain, #load("../../../tests/testdata/credentials/rsa4096.pem"))
 	assert(se == nil)
 	defer tls.certificate_destroy(store)
-	server := new(Listener)
+	server := new(Server)
 	defer free(server)
 	server.config = {
 		endpoint             = {net.IP4_Loopback, 0},
@@ -460,8 +478,8 @@ h3_listener_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
 	sent, sende := net.send_udp(socket, packet[:], {net.IP4_Loopback, port})
 	assert(sende == nil && sent == 1200)
 
-	// Past two probe timeouts of the flight.
-	first := amplification_drain(server, socket, 2500 * time.Millisecond)
+	// The flight, then past two probe timeouts of it.
+	first := amplification_drain(server, socket, 2 * 1200, deadline, 2500 * time.Millisecond)
 	testing.expectf(t, first > 2 * 1200 && first <= 3 * 1200, "%d bytes for one datagram", first)
 
 	// A PING from the same address: three times 2400 bytes in all.
@@ -469,7 +487,7 @@ h3_listener_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
 	raw_client_initial(&h, odcid, ping[:], 1, packet[:])
 	sent, sende = net.send_udp(socket, packet[:], {net.IP4_Loopback, port})
 	assert(sende == nil && sent == 1200)
-	second := amplification_drain(server, socket, 1500 * time.Millisecond)
+	second := amplification_drain(server, socket, 3 * 1200 - first, deadline, 1500 * time.Millisecond)
 	testing.expectf(
 		t,
 		first + second > 3 * 1200 && first + second <= 3 * 2400,

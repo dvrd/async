@@ -14,7 +14,7 @@ Application_Probe :: struct {
 	stream_at, drops: int,
 }
 Application_Server :: struct {
-	listener: Listener,
+	listener: Server,
 	stop:     bool,
 }
 application_handler :: proc(user: rawptr, r: ^Server_Request, out: ^Server_Response) -> Response_Status {
@@ -95,7 +95,6 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 		}
 	}
 
-	testing.set_fail_timeout(t, 25 * time.Second)
 	store, se := tls.certificate_from_pem(
 		#load("../../../tests/testdata/credentials/rsa2048-valid.pem"),
 		#load("../../../tests/testdata/credentials/rsa2048.pem"),
@@ -180,7 +179,7 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 			"synthetic.invalid",
 			{method = "GET", target = "/", authority = "synthetic.invalid"},
 			nil,
-			time.time_add(time.now(), 3 * time.Second),
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		)
 		testing.expect_value(t, untrusted.error, .Certificate)
 		testing.expect(t, !untrusted.sent)
@@ -189,7 +188,7 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 			"wrong.invalid",
 			{method = "GET", target = "/", authority = "wrong.invalid"},
 			roots.roots[:roots.count],
-			time.time_add(time.now(), 3 * time.Second),
+			time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 		)
 		testing.expect_value(t, mismatch.error, .Certificate)
 		testing.expect(t, !mismatch.sent)
@@ -210,7 +209,7 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 			body = transmute([]u8)string("request body"),
 		},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	upload_at := 0
 	source := Upload_Source {
@@ -234,7 +233,7 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 		"synthetic.invalid",
 		{qpack = qpack, method = "POST", target = "/upload", authority = "synthetic.invalid:9443", upload = &source},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	testing.expect(t, h3_pool_holds_no_request(&pool))
 	bad_source := Upload_Source {
@@ -248,7 +247,7 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 		"synthetic.invalid",
 		{method = "POST", target = "/upload", authority = "synthetic.invalid:9443", upload = &bad_source},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	testing.expect_value(t, failed.error, .Source)
 
@@ -275,7 +274,9 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 		testing.expect(t, uploaded.qpack.encoded_inserts > 0 && uploaded.qpack.decoded_inserts > 0)
 		observed := false
 
-		for peer in server.listener.peers {
+		for c in server.listener.peers {
+			peer := live_of(c)
+
 			if peer != nil && peer.qpack.stats.encoded_inserts > 0 && peer.qpack.stats.decoded_inserts > 0 {
 				observed = true
 				_, _, secret, _ := table_find(&peer.dec.table, "authorization", "Bearer synthetic-test")

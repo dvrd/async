@@ -2,9 +2,43 @@
 package tls
 
 import "core:log"
+import "core:mem"
 import CF "core:sys/darwin/CoreFoundation"
 import Sec "core:sys/darwin/Security"
 import "core:testing"
+
+@(private)
+darwin_test_fail_allocation :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> ([]u8, mem.Allocator_Error) {
+	#partial switch mode {
+	case .Alloc:
+		return nil, .Out_Of_Memory
+	case .Free:
+		return nil, .None
+	case:
+		return nil, .Mode_Not_Implemented
+	}
+}
+
+@(test)
+darwin_trust_lists_push_returns_copy_allocation_failure :: proc(t: ^testing.T) {
+	old_allocator := context.allocator
+	context.allocator = mem.Allocator{procedure = darwin_test_fail_allocation}
+	defer context.allocator = old_allocator
+
+	lists: Darwin_Trust_Lists
+	defer darwin_trust_lists_destroy(&lists)
+	error := darwin_trust_lists_push(&lists, .Deny, []u8{1, 2, 3})
+	testing.expect_value(t, error, Error(mem.Allocator_Error.Out_Of_Memory))
+	testing.expect_value(t, len(lists.denied), 0)
+	testing.expect_value(t, len(lists.trusted), 0)
+}
 
 // cert_pool_load_darwin fills only a fresh pool.
 @(test)

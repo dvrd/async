@@ -6,6 +6,7 @@ import "core:bytes"
 import "core:fmt"
 import "core:mem"
 import "core:net"
+import "core:sys/posix"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -24,6 +25,12 @@ Connection_Probe :: struct {
 	payload:                                                          []u8,
 	peer_begin:                                                       sync.Sema,
 	read_before_write:                                                bool,
+	// Mode 6: what the peer drained, and how its drain ended when it ended
+	// short: the receive's error and count, or a mismatch.
+	drained:                                                          int,
+	drain_error:                                                      net.Network_Error,
+	drain_count:                                                      int,
+	drain_mismatch, drain_began:                                      bool,
 	read_at, write_at, peer_at:                                       time.Tick,
 	mode, resumes, read_calls, write_calls, close_calls, done, owner: int,
 	initialized, submitting, close_submitted:                         bool,
@@ -55,7 +62,9 @@ probe_complete :: proc(op: ^net.Async_Operation) {
 }
 
 probe_start :: proc(s: ^Connection_Probe) {
-	budget := async.deadline_after(&s.r, 5 * time.Second if s.mode == 6 else time.Second)
+	// The executor's budget is only a hang guard: mode 6 moves 32 MiB through
+	// 4 KiB buffers, which took more than the 5 s it had on a loaded host.
+	budget := async.deadline_after(&s.r, PROBE_HANG_GUARD)
 	assert(async.connection_init_executor(&s.loop, &s.r, &s.task, budget) == nil)
 	assert(async.connection_init_transport(&s.backend, &s.loop, s.socket) == nil)
 	s.owner = sync.current_thread_id()
@@ -165,16 +174,19 @@ probe_cancel :: proc(p: rawptr) -> async.Resume_Result {
 	return result
 }
 
+// How long a probe may take before the test calls it hung: only a guard.
+PROBE_HANG_GUARD :: 60 * time.Second
+
 pair :: proc() -> (client, peer: net.TCP_Socket) {
-	listener, error := net.listen_tcp({net.IP4_Loopback, 0})
+	listener, error := e2e_listen_tcp({net.IP4_Loopback, 0})
 	assert(error == nil)
 	defer net.close(listener)
 	endpoint, cause := net.bound_endpoint(listener)
 	assert(cause == .None)
-	client, error = net.dial_tcp(endpoint)
+	client, error = e2e_dial_tcp(endpoint)
 	assert(error == nil)
 	accept_error: net.Accept_Error
-	peer, _, accept_error = net.accept_tcp(listener)
+	peer, _, accept_error = e2e_accept_tcp(listener)
 	assert(accept_error == .None)
 
 	return client, peer
@@ -197,13 +209,22 @@ peer_exchange :: proc(peer: net.TCP_Socket) {
 }
 
 run_probe :: proc(t: ^testing.T, mode: int) {
+	// Set when the probe outlived its hang guard: then nothing is freed or
+	// closed under the task that may still run.
+	hung := false
 	s := new(Connection_Probe)
-	defer free(s)
+	defer if !hung {
+		free(s)
+	}
 	s.mode = mode
 	assert(async.init(&s.r, {workers = 4, task_capacity = 1, io_capacity = 1}) == nil)
-	defer async.destroy(&s.r)
+	defer if !hung {
+		async.destroy(&s.r)
+	}
 	client, peer := pair()
-	defer net.close(peer)
+	defer if !hung {
+		net.close(peer)
+	}
 
 	if mode == 6 {
 		s.payload = make([]u8, 32 << 20)
@@ -224,7 +245,7 @@ run_probe :: proc(t: ^testing.T, mode: int) {
 		}
 	}
 
-	defer if s.payload != nil {
+	defer if s.payload != nil && !hung {
 		delete(s.payload)
 	}
 	s.task = {
@@ -251,7 +272,7 @@ run_probe :: proc(t: ^testing.T, mode: int) {
 		assert(peer_thread != nil)
 	}
 
-	defer if peer_thread != nil {
+	defer if peer_thread != nil && !hung {
 		thread.destroy(peer_thread)
 	}
 	assert(async.wake(&s.r, &s.task))
@@ -264,9 +285,12 @@ run_probe :: proc(t: ^testing.T, mode: int) {
 
 	start := time.tick_now()
 
-	for intrinsics.atomic_load(&s.done) == 0 {
-		assert(time.tick_since(start) < 10 * time.Second)
+	for intrinsics.atomic_load(&s.done) == 0 && time.tick_since(start) < PROBE_HANG_GUARD {
 		thread.yield()
+	}
+	if !testing.expectf(t, intrinsics.atomic_load(&s.done) == 1, "mode %d: the probe finished", mode) {
+		hung = true
+		return
 	}
 
 	assert(async.wait_idle(&s.r) == nil)
@@ -305,6 +329,7 @@ check_probe :: proc(t: ^testing.T, s: ^Connection_Probe) {
 			time.tick_diff(s.peer_at, s.read_at),
 			time.tick_diff(s.peer_at, s.write_at),
 		)
+		testing.expectf(t, s.drain_began && s.drained == 32 << 20 && !s.drain_mismatch, "the peer drained %d of %d octets (began %v, mismatch %v); its receive ended with %v, %d", s.drained, 32 << 20, s.drain_began, s.drain_mismatch, s.drain_error, s.drain_count)
 		testing.expect(t, s.read_before_write)
 		testing.expect(t, s.read_result.err == net.TCP_Recv_Error.Timeout)
 		testing.expect_value(t, s.write_result.err, nil)
@@ -319,27 +344,37 @@ check_probe :: proc(t: ^testing.T, s: ^Connection_Probe) {
 
 @(test)
 transport_deferred_overlap_empty_cancel_deadline_close_and_runtime_cancel :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
+	testing.set_fail_timeout(t, 120 * time.Second)
 	for mode in 0 ..< 7 {
 		run_probe(t, mode)
 	}
 }
 
 // Force a real Pending write while the unrelated read's earlier budget expires.
+// What it got is recorded for check_probe: a failed receive on this thread
+// must not bring the whole suite down.
 delayed_drain :: proc(s: ^Connection_Probe, peer: net.TCP_Socket) {
-	assert(sync.sema_wait_with_timeout(&s.peer_begin, 2 * time.Second))
+	if !sync.sema_wait_with_timeout(&s.peer_begin, PROBE_HANG_GUARD) {
+		return
+	}
+	s.drain_began = true
 	time.sleep(50 * time.Millisecond)
 	s.peer_at = time.tick_now()
 	buffer: [4096]u8
-	used := 0
 
-	for used < 32 << 20 {
+	for s.drained < 32 << 20 {
 		n, error := net.recv_tcp(peer, buffer[:])
-		assert(error == nil && n > 0)
-		for c, i in buffer[:n] {
-			assert(c == u8((used + i) % 251))
+		if error != nil || n <= 0 {
+			s.drain_error, s.drain_count = error, n
+			return
 		}
-		used += n
+		for c, i in buffer[:n] {
+			if c != u8((s.drained + i) % 251) {
+				s.drain_mismatch = true
+				return
+			}
+		}
+		s.drained += n
 	}
 }
 
@@ -417,17 +452,27 @@ release_resume :: proc(p: rawptr) -> async.Resume_Result {
 
 @(test)
 raw_close_callback_may_free_transport_while_task_data_survives :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
+	testing.set_fail_timeout(t, 2 * PROBE_HANG_GUARD)
+	// Set when the probe outlived its hang guard: nothing is freed under it.
+	hung := false
 	s := new(Release_Probe)
-	defer free(s)
+	defer if !hung {
+		free(s)
+	}
 	mem.tracking_allocator_init(&s.track, runtime.heap_allocator(), runtime.heap_allocator())
-	defer mem.tracking_allocator_destroy(&s.track)
+	defer if !hung {
+		mem.tracking_allocator_destroy(&s.track)
+	}
 	s.allocator = mem.tracking_allocator(&s.track)
 	s.backend = new(async.Connection_Transport, s.allocator)
 	assert(async.init(&s.r, {workers = 2, task_capacity = 1, io_capacity = 1}) == nil)
-	defer async.destroy(&s.r)
+	defer if !hung {
+		async.destroy(&s.r)
+	}
 	client, peer := pair()
-	defer net.close(peer)
+	defer if !hung {
+		net.close(peer)
+	}
 	s.task = {
 		data = s,
 		resume = release_resume,
@@ -441,9 +486,12 @@ raw_close_callback_may_free_transport_while_task_data_survives :: proc(t: ^testi
 	assert(async.start(&s.r) == nil)
 	start := time.tick_now()
 
-	for intrinsics.atomic_load(&s.done) == 0 {
-		assert(time.tick_since(start) < 3 * time.Second)
+	for intrinsics.atomic_load(&s.done) == 0 && time.tick_since(start) < PROBE_HANG_GUARD {
 		thread.yield()
+	}
+	if !testing.expect(t, intrinsics.atomic_load(&s.done) == 1, "the probe finished") {
+		hung = true
+		return
 	}
 
 	assert(async.wait_idle(&s.r) == nil)
@@ -681,6 +729,24 @@ Lease_Probe :: struct {
 	tx:                                   []u8,
 	phase, mode, callbacks, closes, jobs: int,
 	done, foreign_done:                   int,
+	// The first check that failed on the task (lease_expect): reported by
+	// the test, never asserted, so a failure ends this test and no other.
+	failure:                              string,
+	failure_line:                         i32,
+}
+
+// The request cap the probe sets, and mode 1's connection lifetime above it:
+// spans the synchronous checks after them never outlast on a loaded host,
+// where 6 ms and 10 ms did. The probe waits past both (LEASE_WAIT) to see
+// them expire.
+LEASE_CAP :: 600 * time.Millisecond
+LEASE_LIFETIME :: time.Second
+LEASE_WAIT :: LEASE_LIFETIME + 100 * time.Millisecond
+
+lease_expect :: proc(s: ^Lease_Probe, ok: bool, what: string, loc := #caller_location) {
+	if !ok && s.failure == "" {
+		s.failure, s.failure_line = what, loc.line
+	}
 }
 
 lease_set :: proc(s: ^Lease_Probe, cap: async.Deadline, want: async.General_Error) {
@@ -688,9 +754,9 @@ lease_set :: proc(s: ^Lease_Probe, cap: async.Deadline, want: async.General_Erro
 	data := (cast(^[size_of(async.Connection_Executor)]u8)&s.loop)[:]
 	copy(before[:], data)
 	result := async.connection_set_request_budget(&s.loop, cap)
-	assert(result == want)
+	lease_expect(s, result == want, "connection_set_request_budget returned what it should")
 	if want != nil {
-		assert(bytes.equal(before[:], data))
+		lease_expect(s, bytes.equal(before[:], data), "a refused budget left the executor unchanged")
 	}
 }
 // Other tests open and close descriptors on their own threads, so only the
@@ -699,6 +765,17 @@ lease_fd_count :: proc(client, peer: net.Endpoint) -> int {
 	n := 0
 
 	for fd in 0 ..< 1024 {
+		// Only IP sockets: core:net panics on another family, and the suite's
+		// other tests open Unix-domain sockets (a child process's stdio) as
+		// this scans.
+		storage: posix.sockaddr_storage
+		size := posix.socklen_t(size_of(storage))
+		if posix.getsockname(posix.FD(fd), cast(^posix.sockaddr)&storage, &size) != .OK {
+			continue
+		}
+		if storage.ss_family != .INET && storage.ss_family != .INET6 {
+			continue
+		}
 		bound, bound_error := net.bound_endpoint(net.TCP_Socket(fd))
 		if bound_error != .None {
 			continue
@@ -723,15 +800,15 @@ lease_io :: proc(op: ^net.Async_Operation) {
 
 	if op.kind == .Read {
 		if s.mode == 2 || s.phase == 6 {
-			assert(op.result.err == net.TCP_Recv_Error.Timeout)
+			lease_expect(s, op.result.err == net.TCP_Recv_Error.Timeout, "the read timed out at the cap")
 		}
 		if s.mode != 2 && s.phase != 6 {
-			assert(op.result.err == nil && op.result.count == 1 && s.rx[0] == 'B')
+			lease_expect(s, op.result.err == nil && op.result.count == 1 && s.rx[0] == 'B', "the read took the peer's B")
 		}
 	}
 
 	if s.mode == 2 && op.kind == .Write {
-		assert(op.result.err == net.TCP_Send_Error.Timeout && op.result.count > 0 && op.result.count < len(s.tx))
+		lease_expect(s, op.result.err == net.TCP_Send_Error.Timeout && op.result.count > 0 && op.result.count < len(s.tx), "the write timed out part way at the cap")
 	}
 
 	s.callbacks += 1
@@ -781,19 +858,22 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 	if s.phase == 0 {
 		lifetime := async.Deadline{}
 		if s.mode == 1 {
-			lifetime = async.deadline_after(&s.r, 10 * time.Millisecond)
+			lifetime = async.deadline_after(&s.r, LEASE_LIFETIME)
 		}
 		assert(async.connection_init_executor(&s.loop, &s.r, &s.task, lifetime) == nil)
 		// Request lease can start before socket binding, so DNS/TLS shares its cap.
 		lifetime_wall := async.connection_wall_budget(&s.loop)
-		s.cap = async.deadline_after(&s.r, 60 * time.Millisecond if s.mode == 2 else 6 * time.Millisecond)
+		s.cap = async.deadline_after(&s.r, LEASE_CAP)
 		lease_set(s, s.cap, nil)
 		assert(async.connection_wall_budget(&s.loop) != (time.Time{}))
 
-		// The tick form of the budget is the same distance ahead as the wall form.
+		// The tick form of the budget is the same distance ahead as the wall
+		// form: they differ by no more than the time between the two reads.
+		read_from := time.tick_now()
 		ahead := time.tick_diff(time.tick_now(), async.connection_tick_budget(&s.loop))
 		wall_ahead := time.diff(time.now(), async.connection_wall_budget(&s.loop))
-		assert(ahead > 0 && abs(ahead - wall_ahead) < 50 * time.Millisecond)
+		between := time.tick_since(read_from)
+		lease_expect(s, ahead > 0 && abs(ahead - wall_ahead) <= between + time.Millisecond, "the tick budget is as far ahead as the wall budget")
 
 		if s.mode == 1 {
 			lease_set(s, async.deadline_after(&s.r, time.Second), nil)
@@ -829,9 +909,9 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		bad = s.cap
 		bad.at = 1
 		lease_set(s, bad, .Deadline_Exceeded)
-		assert(async.connection_budget_error(&s.loop) == nil)
+		lease_expect(s, async.connection_budget_error(&s.loop) == nil, "the cap has not passed yet")
 		assert(async.wake(&s.r, &s.other_task))
-		s.wait = async.deadline_after(&s.r, 20 * time.Millisecond)
+		s.wait = async.deadline_after(&s.r, LEASE_WAIT)
 
 		if s.mode == 2 {
 			assert(net.async_read(async.connection_stream(&s.transport), &s.read, s.rx[:]) == nil)
@@ -853,7 +933,7 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 			return .Yield
 		}
 
-		assert(async.connection_budget_error(&s.loop) == net.TCP_Recv_Error.Timeout)
+		lease_expect(s, async.connection_budget_error(&s.loop) == net.TCP_Recv_Error.Timeout, "the cap passed")
 
 		if s.mode == 1 {
 			lease_set(s, {}, .Deadline_Exceeded)
@@ -861,9 +941,9 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 			s.phase = 8
 		} else {
 			// This same socket/task survives requestA's expired cap.
-			s.cap = async.deadline_after(&s.r, 60 * time.Millisecond)
+			s.cap = async.deadline_after(&s.r, LEASE_CAP)
 			lease_set(s, s.cap, nil)
-			assert(async.connection_budget_error(&s.loop) == nil)
+			lease_expect(s, async.connection_budget_error(&s.loop) == nil, "the new cap has not passed yet")
 			assert(net.async_read(async.connection_stream(&s.transport), &s.read, s.rx[:]) == nil)
 			assert(net.async_write(async.connection_stream(&s.transport), &s.write, s.marker[:]) == nil)
 			lease_set(s, {}, .Task_Busy)
@@ -879,7 +959,7 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		}
 
 		// Completed timed-out A cannot extend its accepted cutoff via a new lease.
-		assert(async.connection_budget_error(&s.loop) == net.TCP_Recv_Error.Timeout)
+		lease_expect(s, async.connection_budget_error(&s.loop) == net.TCP_Recv_Error.Timeout, "the timed-out cap stays passed")
 		lease_set(s, async.deadline_after(&s.r, time.Second), nil)
 		s.phase = 4
 	}
@@ -899,7 +979,7 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 		if s.callbacks != 3 {
 			return async.connection_drive(&s.loop)
 		}
-		assert(async.connection_budget_error(&s.loop) == net.TCP_Recv_Error.Timeout)
+		lease_expect(s, async.connection_budget_error(&s.loop) == net.TCP_Recv_Error.Timeout, "the second cap passed")
 		lease_set(s, {}, nil)
 		assert(async.connection_wall_budget(&s.loop) == (time.Time{}))
 		assert(async.connection_tick_budget(&s.loop) == (time.Tick{}))
@@ -956,7 +1036,8 @@ lease_resume :: proc(p: rawptr) -> async.Resume_Result {
 
 @(test)
 request_leases_preserve_session_and_pending_operation_deadlines :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
+	// Each mode waits LEASE_WAIT, then a cap at most.
+	testing.set_fail_timeout(t, 120 * time.Second)
 
 	for mode in 0 ..< 4 {
 		s := new(Lease_Probe)
@@ -1002,12 +1083,16 @@ request_leases_preserve_session_and_pending_operation_deadlines :: proc(t: ^test
 		assert(async.start(&s.r) == nil)
 		start := time.tick_now()
 
-		for intrinsics.atomic_load(&s.done) == 0 {
-			assert(time.tick_since(start) < 5 * time.Second)
+		for intrinsics.atomic_load(&s.done) == 0 && time.tick_since(start) < PROBE_HANG_GUARD {
 			thread.yield()
+		}
+		if !testing.expectf(t, intrinsics.atomic_load(&s.done) == 1, "mode %d: the probe finished (failed check: %q at line %d)", mode, s.failure, s.failure_line) {
+			// Hung: the probe is left as it is rather than freed under its task.
+			return
 		}
 
 		assert(async.wait_idle(&s.r) == nil)
+		testing.expectf(t, s.failure == "", "mode %d: %s (line %d)", mode, s.failure, s.failure_line)
 		testing.expect_value(t, s.closes, 1)
 		testing.expect_value(t, intrinsics.atomic_load(&s.foreign_done), 1)
 		if mode != 1 {

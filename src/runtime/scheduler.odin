@@ -51,17 +51,22 @@ Scheduler :: struct {
 	driver:                                              Driver,
 	polling, poll_blocked, poll_interrupted:             bool,
 	foreground, foreground_running, foreground_finished: bool,
+	// The workers' temp arenas, temp_bytes each: worker n has the nth.
+	temp:                                                []u8,
+	temp_bytes:                                          int,
 }
 
 // Initial storage (or explicit reserve) bounds queue usage:
 // each task can have at most one entry, so _scheduler_wake never allocates or overflows.
-_scheduler_init :: proc(s: ^Scheduler, workers: int, task_capacity: int, allocator: mem.Allocator) -> Error {
+_scheduler_init :: proc(s: ^Scheduler, workers: int, task_capacity: int, allocator: mem.Allocator, temp_bytes: int) -> Error {
 	if s.initialized {
 		return .Already_Initialized
 	}
-	if workers <= 0 || task_capacity <= 0 {
+
+	if workers <= 0 || task_capacity <= 0 || temp_bytes <= 0 || temp_bytes > max(int) / workers {
 		return .Invalid_Config
 	}
+
 	s.allocator = allocator
 	var_err: mem.Allocator_Error
 	s.ready, var_err = mem.make_slice([]^Task, task_capacity, allocator)
@@ -80,6 +85,18 @@ _scheduler_init :: proc(s: ^Scheduler, workers: int, task_capacity: int, allocat
 		return var_err
 	}
 
+	s.temp, var_err = mem.make_slice([]u8, workers * temp_bytes, allocator)
+
+	if var_err != nil {
+		s.allocation_error = var_err
+		delete(s.threads, allocator)
+		delete(s.ready, allocator)
+		s.threads, s.ready = nil, nil
+		return var_err
+	}
+
+	s.temp_bytes = temp_bytes
+
 	s.initialized = true
 
 	return nil
@@ -91,18 +108,23 @@ _scheduler_register_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Erro
 	if !s.initialized {
 		return .Not_Initialized
 	}
+
 	if s.stopping {
 		return .Stopping
 	}
+
 	if task == nil || task.resume == nil {
 		return .Invalid_Task
 	}
+
 	if task.owner != nil {
 		return .Already_Registered
 	}
+
 	if s.registered + s.retiring == len(s.ready) {
 		return .Capacity
 	}
+
 	task.owner = s
 	task.runtime = s.runtime
 	task.state = .Waiting
@@ -113,10 +135,12 @@ _scheduler_register_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Erro
 	if s.tasks != nil {
 		s.tasks.previous = task
 	}
+
 	s.tasks = task
 	intrinsics.atomic_store_explicit(&task.cancel_requested, false, .Release)
 	task.io_head = -1
 	task.timer_active = false
+	task.timer_heap_index = 0
 	s.registered += 1
 
 	return .None
@@ -128,20 +152,25 @@ _scheduler_unregister_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Er
 	if !s.initialized {
 		return .Not_Initialized
 	}
+
 	if task == nil || task.owner != s {
 		return .Not_Registered
 	}
+
 	if task.state == .Running || task.state == .Queued {
 		return .Task_Busy
 	}
+
 	if task.previous != nil {
 		task.previous.next = task.next
 	} else {
 		s.tasks = task.next
 	}
+
 	if task.next != nil {
 		task.next.previous = task.previous
 	}
+
 	s.registered -= 1
 	task.owner = nil
 	task.previous = nil
@@ -160,7 +189,6 @@ _scheduler_wake :: proc(s: ^Scheduler, task: ^Task) -> bool {
 	return wake_locked(s, task)
 }
 
-@(private)
 wake_locked :: proc(s: ^Scheduler, task: ^Task) -> bool {
 	if !s.initialized || s.stopping || task == nil || task.owner != s {
 		return false
@@ -180,7 +208,6 @@ wake_locked :: proc(s: ^Scheduler, task: ^Task) -> bool {
 	return true
 }
 
-@(private)
 enqueue_locked :: proc(s: ^Scheduler, task: ^Task) {
 	assert(s.count < len(s.ready))
 	task.state = .Queued
@@ -191,6 +218,7 @@ enqueue_locked :: proc(s: ^Scheduler, task: ^Task) {
 	} else {
 		sync.cond_broadcast(&s.ready_changed)
 	}
+
 	// A polling worker must return to run the task. A dedicated poller never
 	// runs tasks, so it keeps waiting for readiness.
 	if !s.dedicated {
@@ -228,6 +256,7 @@ _scheduler_start :: proc(s: ^Scheduler, use_current_thread := false) -> Schedule
 		if use_current_thread && i == len(s.threads) - 1 {
 			break
 		}
+
 		saved_allocator := context.allocator
 		context.allocator = s.allocator
 		handle = thread.create_and_start_with_poly_data2(s, u32(i + 1), worker_loop)
@@ -281,12 +310,15 @@ _scheduler_set_driver :: proc(s: ^Scheduler, driver: Driver, dedicated := false)
 	if !s.initialized {
 		return .Not_Initialized
 	}
+
 	if s.started || s.starting {
 		return .Already_Started
 	}
+
 	if driver.poll == nil || driver.interrupt == nil {
 		return .Invalid_Driver
 	}
+
 	s.driver = driver
 	s.dedicated = dedicated
 
@@ -301,7 +333,6 @@ _scheduler_driver_awake :: proc(s: ^Scheduler) {
 	sync.unlock(&s.mu)
 }
 
-@(private)
 interrupt_poll_locked :: proc(s: ^Scheduler) {
 	if s.poll_blocked && !s.poll_interrupted {
 		s.poll_interrupted = true
@@ -335,7 +366,6 @@ _scheduler_run_current :: proc(s: ^Scheduler) -> Scheduler_Error {
 	return .None
 }
 
-@(private)
 poll_locked :: proc(s: ^Scheduler, block: bool) {
 	s.polling = true
 	s.poll_blocked = block
@@ -350,7 +380,6 @@ poll_locked :: proc(s: ^Scheduler, block: bool) {
 // The dedicated poller blocks in the driver and never executes a task. Stop
 // interrupts its wait; wakes are rejected from then on, so it has nothing left
 // to publish and exits without draining.
-@(private)
 poller_loop :: proc(s: ^Scheduler) {
 	sync.lock(&s.mu)
 	for s.starting {
@@ -364,7 +393,6 @@ poller_loop :: proc(s: ^Scheduler) {
 	sync.unlock(&s.mu)
 }
 
-@(private)
 worker_loop :: proc(s: ^Scheduler, worker: u32) {
 	previous_worker := _worker_number
 	_worker_number = worker
@@ -382,15 +410,22 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 	for s.starting {
 		sync.cond_wait(&s.ready_changed, &s.mu)
 	}
+
 	started := s.started
 	sync.unlock(&s.mu)
 	if !started {
 		return
 	}
+
+	assert(worker >= 1 && int(worker) <= len(s.threads))
+	temp: mem.Arena
+	mem.arena_init(&temp, s.temp[int(worker - 1) * s.temp_bytes:][:s.temp_bytes])
+	temp_allocator := mem.arena_allocator(&temp)
 	dispatched := 0
 	poll_started: time.Tick
 	// Immutable after start. False for CPU-only runtimes and dedicated pollers.
 	polls := s.driver.poll != nil && !s.dedicated
+
 	if polls {
 		poll_started = time.tick_now()
 	}
@@ -454,6 +489,7 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		_current_task = task
 		callback := task.resume
 		tearing_down := cancelled(task)
+
 		if tearing_down {
 			callback = task.on_cancel
 		}
@@ -462,14 +498,17 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 			reactor_prepare_task(&s.runtime.reactor, task)
 			callback_context := context
 			context.allocator = runtime.heap_allocator()
+			context.temp_allocator = temp_allocator
 			result = callback(task.data)
 			context = callback_context
+			mem.arena_free_all(&temp)
 		}
 
 		// An on_cancel that armed a timer or an I/O wait (both carry a
 		// deadline for a cancelled task) waits for it instead of spinning.
 		// Checked before the scheduler lock: the reactor's is taken first.
 		armed := false
+
 		if tearing_down && callback != nil && result == .Waiting {
 			armed = reactor_task_armed(&s.runtime.reactor, task)
 		}
@@ -519,8 +558,10 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 				sync.unlock(&s.mu)
 				cleanup_context := context
 				context.allocator = runtime.heap_allocator()
+				context.temp_allocator = temp_allocator
 				done(data)
 				context = cleanup_context
+				mem.arena_free_all(&temp)
 				// Task storage may have been freed. Access only the scheduler now.
 				sync.lock(&s.mu)
 				s.retiring -= 1
@@ -531,6 +572,7 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		if s.active == 0 && s.count == 0 {
 			sync.cond_broadcast(&s.state_changed)
 		}
+
 		sync.unlock(&s.mu)
 	}
 }
@@ -544,6 +586,7 @@ _scheduler_request_stop :: proc(s: ^Scheduler) {
 	if !s.initialized {
 		return
 	}
+
 	s.stopping = true
 
 	for task := s.tasks; task != nil; task = task.next {
@@ -614,6 +657,7 @@ _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
 	if !s.initialized {
 		return .Not_Initialized
 	}
+
 	_scheduler_request_stop(s)
 
 	if s.started {
@@ -636,9 +680,11 @@ _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
 
 	for task != nil {
 		next := task.next
+
 		if task.state == .Queued {
 			task.state = .Waiting
 		}
+
 		task.wake_pending = false
 		task.owner = nil
 		task.previous = nil
@@ -648,6 +694,7 @@ _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
 
 	delete(s.ready, s.allocator)
 	delete(s.threads, s.allocator)
+	delete(s.temp, s.allocator)
 	// All users and workers are quiescent, so resetting synchronization is safe.
 	s^ = {}
 
@@ -656,11 +703,11 @@ _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
 
 // The ordinary FIFO head costs one lookup. Affined work remains ordered among
 // eligible tasks; bounded prefix shifts preserve the order of skipped owners.
-@(private)
 take_ready_locked :: #force_inline proc(s: ^Scheduler, worker: u32) -> ^Task {
 	if s.count == 0 {
 		return nil
 	}
+
 	task := s.ready[s.head]
 
 	if task.affinity_worker == 0 || task.affinity_worker == worker {
@@ -675,10 +722,10 @@ take_ready_locked :: #force_inline proc(s: ^Scheduler, worker: u32) -> ^Task {
 
 // Only an ineligible pinned head takes the bounded scan/shift path. Ordinary
 // FIFO dispatch does not pay a second ring-index remainder or a prefix loop.
-@(private)
 take_affined_ready_locked :: proc(s: ^Scheduler, worker: u32) -> ^Task {
 	for i in 1 ..< s.count {
 		task := s.ready[(s.head + i) % len(s.ready)]
+
 		if task.affinity_worker != 0 && task.affinity_worker != worker {
 			continue
 		}

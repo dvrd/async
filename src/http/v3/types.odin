@@ -97,6 +97,10 @@ MAX_FIELDS :: int(4096)
 MAX_TABLE_CAPACITY :: u32(1 << 20)
 MAX_BLOCKED_STREAMS :: int(1024)
 MAX_SETTINGS :: int(64)
+// The interim (1xx) heads one message's receiver skips before the final head
+// when nothing else is configured (Stream.max_informational,
+// Client_Request.max_informational): sixteen interim heads pass, a
+// seventeenth fails the message.
 MAX_INFORMATIONAL :: int(16)
 MAX_INTEGER_OCTETS :: u8(16)
 // Also the bound of QPACK prefixed integers (RFC 9204 section 4.1.1).
@@ -127,23 +131,21 @@ DEFAULT_LIMITS :: Limits {
 }
 
 limits_validate :: proc(limits: Limits) -> Error {
-	if limits.max_frame_payload == 0 ||
-	   limits.max_frame_payload > MAX_FRAME_PAYLOAD ||
-	   limits.max_field_section_size == 0 ||
-	   limits.max_field_section_size > MAX_FIELD_SECTION ||
-	   limits.max_string_bytes == 0 ||
-	   limits.max_string_bytes > MAX_STRING_BYTES ||
-	   limits.max_encoded_block_bytes == 0 ||
-	   limits.max_encoded_block_bytes > MAX_ENCODED_BLOCK_BYTES ||
-	   limits.max_fields < 1 ||
-	   limits.max_fields > MAX_FIELDS ||
-	   limits.max_table_capacity > MAX_TABLE_CAPACITY ||
-	   limits.max_blocked_streams < 0 ||
-	   limits.max_blocked_streams > MAX_BLOCKED_STREAMS ||
-	   limits.max_integer_octets < 1 ||
-	   limits.max_integer_octets > MAX_INTEGER_OCTETS {
-		return .Invalid_Config
-	}
+	if limits.max_frame_payload == 0 { return .Invalid_Config }
+	if limits.max_frame_payload > MAX_FRAME_PAYLOAD { return .Invalid_Config }
+	if limits.max_field_section_size == 0 { return .Invalid_Config }
+	if limits.max_field_section_size > MAX_FIELD_SECTION { return .Invalid_Config }
+	if limits.max_string_bytes == 0 { return .Invalid_Config }
+	if limits.max_string_bytes > MAX_STRING_BYTES { return .Invalid_Config }
+	if limits.max_encoded_block_bytes == 0 { return .Invalid_Config }
+	if limits.max_encoded_block_bytes > MAX_ENCODED_BLOCK_BYTES { return .Invalid_Config }
+	if limits.max_fields < 1 { return .Invalid_Config }
+	if limits.max_fields > MAX_FIELDS { return .Invalid_Config }
+	if limits.max_table_capacity > MAX_TABLE_CAPACITY { return .Invalid_Config }
+	if limits.max_blocked_streams < 0 { return .Invalid_Config }
+	if limits.max_blocked_streams > MAX_BLOCKED_STREAMS { return .Invalid_Config }
+	if limits.max_integer_octets < 1 { return .Invalid_Config }
+	if limits.max_integer_octets > MAX_INTEGER_OCTETS { return .Invalid_Config }
 
 	return {}
 }
@@ -201,6 +203,7 @@ Peer_Settings :: struct {
 connection_error :: proc(code: Error_Code) -> (Error, Error_Scope) {
 	return code, .Connection
 }
+
 stream_error :: proc(code: Error_Code) -> (Error, Error_Scope) {
 	return code, .Stream
 }
@@ -221,6 +224,7 @@ client_stream_budget :: proc(c: ^Client) -> bool {
 	// Leave room for bounded peer/control bookkeeping before native metadata fills.
 	return quic.remaining_stream_records(&c.transport) > 2 && quic.stream_admission(&c.transport, c.next_bidi) == .None
 }
+
 pool_allocator :: proc(p: ^Pool) -> mem.Allocator {
 	if p.have_allocator {
 		return p.allocator
@@ -228,6 +232,7 @@ pool_allocator :: proc(p: ^Pool) -> mem.Allocator {
 
 	return context.allocator
 }
+
 pool_has_retiring_lane :: proc(p: ^Pool) -> bool {
 	for slot in p.slots {
 		if slot.client != nil &&
@@ -241,18 +246,17 @@ pool_has_retiring_lane :: proc(p: ^Pool) -> bool {
 
 	return false
 }
+
 // Pool and allocator must outlive all admitted lanes and their pinned tunnels.
 pool_init :: proc(p: ^Pool, config: Pool_Config = {}, allocator := context.allocator) -> Client_Error {
-	if p == nil ||
-	   p.have_allocator ||
-	   config.max_lanes < 0 ||
-	   config.max_lanes > POOL_CAP ||
-	   !idle_config_valid(config.idle) ||
-	   !receive_buffer_valid(config.receive_buffer_bytes) ||
-	   allocator.procedure == nil ||
-	   .Free not_in mem.query_features(allocator) {
-		return .Invalid_Request
-	}
+	if p == nil { return .Invalid_Request }
+	if p.have_allocator { return .Invalid_Request }
+	if config.max_lanes < 0 { return .Invalid_Request }
+	if config.max_lanes > POOL_CAP { return .Invalid_Request }
+	if !idle_config_valid(config.idle) { return .Invalid_Request }
+	if !receive_buffer_valid(config.receive_buffer_bytes) { return .Invalid_Request }
+	if allocator.procedure == nil { return .Invalid_Request }
+	if .Free not_in mem.query_features(allocator) { return .Invalid_Request }
 
 	for slot in p.slots {
 		if slot.used || slot.client != nil {
@@ -270,41 +274,22 @@ pool_init :: proc(p: ^Pool, config: Pool_Config = {}, allocator := context.alloc
 // Unknown versions use only invariant fields. No TLS/peer state is allocated,
 // and a response is smaller than the admitted 1200-byte request datagram.
 version_negotiation_reply :: proc(socket: net.UDP_Socket, peer: net.Endpoint, datagram: []u8) -> bool {
-	inv, e := quic.invariant_decode(datagram)
-
-	if e != .None || !inv.long_header || inv.version == 0 || inv.version == 1 || len(datagram) < 1200 {
-		return false
-	}
-
-	packet: [7 + 255 + 255 + 4]u8
-	n, error := quic.version_negotiation_encode(packet[:], inv.source_id, inv.destination_id, []u32{1})
-
-	if error != .None {
-		return false
-	}
-
-	written, se := net.send_udp(socket, packet[:n], peer)
-
-	return se == nil && written == n
+	return quic.version_negotiation_reply(socket, peer, datagram)
 }
 
 client_receive_version_negotiation :: proc(c: ^Client, view: quic.Packet_View) -> bool {
 	// A processed Retry or authenticated packet fixes the current attempt. VN
 	// never changes its keys, CIDs, version or request delivery state afterward.
-	if c.retry.accepted ||
-	   c.accepted ||
-	   c.authed ||
-	   c.adopted ||
-	   c.hs.have_largest[0] ||
-	   c.hs.have_largest[1] ||
-	   c.hs.have_largest[2] {
-		return true
-	}
+	if c.retry.accepted { return true }
+	if c.accepted { return true }
+	if c.authed { return true }
+	if c.adopted { return true }
+	if c.hs.have_largest[0] { return true }
+	if c.hs.have_largest[1] { return true }
+	if c.hs.have_largest[2] { return true }
 
-	if string(view.invariant.destination_id) != string(c.scid[:c.scid_len]) ||
-	   string(view.invariant.source_id) != string(c.odcid[:c.odcid_len]) {
-		return true
-	}
+	if string(view.invariant.destination_id) != string(c.scid[:c.scid_len]) { return true }
+	if string(view.invariant.source_id) != string(c.odcid[:c.odcid_len]) { return true }
 
 	for i in 0 ..< len(view.versions) / 4 {
 		v, ok := quic.version_at(view, i)

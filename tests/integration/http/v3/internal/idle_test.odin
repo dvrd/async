@@ -51,10 +51,10 @@ h3_idle_unauthenticated_initial_does_not_refresh_and_release_is_once :: proc(t: 
 }
 
 @(test)
-h3_listener_request_budget_is_not_connection_idle_and_handshake_closes :: proc(t: ^testing.T) {
+h3_server_request_budget_is_not_connection_idle_and_handshake_closes :: proc(t: ^testing.T) {
 	identity := retry_test_store(t)
 	defer assert(tls.certificate_destroy(identity) == nil)
-	listener := new(Listener)
+	listener := new(Server)
 	defer free(listener)
 	listener.config = {
 		endpoint        = {net.IP4_Loopback, 0},
@@ -75,7 +75,7 @@ h3_listener_request_budget_is_not_connection_idle_and_handshake_closes :: proc(t
 	packet := auth_test_initial(t, .Client, original, transmute([]u8)string("clientid"), original)
 	_, se := net.send_udp(peer, packet[:], {net.IP4_Loopback, port})
 	assert(se == nil)
-	until := time.tick_add(time.tick_now(), time.Second)
+	until := time.tick_add(time.tick_now(), E2E_EXCHANGE_WAIT)
 
 	for listener.peers[0] == nil && time.tick_diff(time.tick_now(), until) > 0 {
 		assert(listener_step(listener))
@@ -86,10 +86,10 @@ h3_listener_request_budget_is_not_connection_idle_and_handshake_closes :: proc(t
 	listener.touched[0] = time.time_add(time.now(), -time.Second)
 	assert(listener_step(listener))
 	testing.expect(t, listener.peers[0] != nil && !listener.peers[0].dead)
-	s := listener.peers[0]
+	s := live_of(listener.peers[0])
 	s.handshake_deadline = transport_now() - 1
 	assert(listener_step(listener))
-	testing.expect(t, s.timeout_closing && s.timeout_sent && !s.dead && listener.peers[0] == s)
+	testing.expect(t, s.timeout_closing && s.timeout_sent && !s.dead && live_of(listener.peers[0]) == s)
 	// The local handshake deadline emits protected Initial CONNECTION_CLOSE,
 	// rather than silently abandoning before the advertised idle commitment.
 	h: quic.Handshake

@@ -14,6 +14,7 @@ Exchange_State :: enum {
 	Cancelled,
 	Failed,
 }
+
 Exchange_Submit_Result :: enum {
 	Accepted,
 	Backpressure,
@@ -94,18 +95,19 @@ exchange_init :: proc(exchange: ^Exchange_Body, method: http.Method, config: Exc
 		limits.max_headers = http.MAX_HEADERS
 	}
 
-	if limits.chunk_capacity < 1 ||
-	   limits.max_retained_bytes < 0 ||
-	   limits.max_body_bytes < 0 ||
-	   limits.max_header_bytes < 0 ||
-	   limits.max_header_bytes > http.MAX_HEADER_SIZE ||
-	   limits.max_headers < 0 ||
-	   limits.max_headers > http.MAX_HEADERS {
+	if limits.chunk_capacity < 1 { return General_Error.Invalid_Config }
+	if limits.max_retained_bytes < 0 { return General_Error.Invalid_Config }
+	if limits.max_body_bytes < 0 { return General_Error.Invalid_Config }
+	if limits.max_header_bytes < 0 { return General_Error.Invalid_Config }
+	if limits.max_header_bytes > http.MAX_HEADER_SIZE { return General_Error.Invalid_Config }
+	if limits.max_headers < 0 { return General_Error.Invalid_Config }
+	if limits.max_headers > http.MAX_HEADERS { return General_Error.Invalid_Config }
+
+	if limits.chunk_capacity > max(int) / size_of(owned.Chunk) {
 		return General_Error.Invalid_Config
 	}
 
-	if limits.chunk_capacity > max(int) / size_of(owned.Chunk) ||
-	   limits.chunk_capacity > max(int) / size_of(budget.Lease) {
+	if limits.chunk_capacity > max(int) / size_of(budget.Lease) {
 		return General_Error.Invalid_Config
 	}
 
@@ -188,9 +190,11 @@ exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> 
 	}
 
 	headers, header_error := exchange_allocate_slice(exchange, http.Header, len(head.headers))
+
 	if header_error != nil {
 		return header_error
 	}
+
 	storage, storage_error := exchange_allocate_slice(exchange, u8, bytes)
 
 	if storage_error != nil {
@@ -205,7 +209,7 @@ exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> 
 		at += copy(storage[at:], header.name)
 		value_at := at
 		at += copy(storage[at:], header.value)
-		headers[index] = {string(storage[name_at:value_at]), string(storage[value_at:at])}
+		headers[index] = { string(storage[name_at:value_at]), string(storage[value_at:at]) }
 	}
 
 	exchange._head = {
@@ -258,6 +262,7 @@ exchange_submit_backing :: proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk, b
 	}
 
 	queue := &exchange._body
+
 	if queue.closed || len(queue.slots) == 0 {
 		return .Closed
 	}
@@ -273,9 +278,11 @@ exchange_submit_backing :: proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk, b
 	}
 
 	admission, result := exchange_admit_backing(exchange, chunk, backing)
+
 	if result != .Accepted {
 		return result
 	}
+
 	// No callback, allocation or fallible admission follows the budget change.
 	// Serialized ownership and the validated free slot make this move infallible.
 	index := (queue.head + queue.count) % len(queue.slots)
@@ -289,6 +296,7 @@ exchange_submit_backing :: proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk, b
 	if exchange._managed {
 		exchange._charges[index] = admission.lease
 	}
+
 	exchange.produced_bytes += bytes
 	budget.release_scope(&admission.previous)
 
@@ -332,6 +340,7 @@ exchange_head :: proc(exchange: ^Exchange_Body) -> (http.Response_Head, bool) {
 
 	return exchange._head, true
 }
+
 exchange_body :: proc(exchange: ^Exchange_Body) -> ([]u8, bool) {
 	if !exchange_serving(exchange) {
 		return nil, false
@@ -339,6 +348,7 @@ exchange_body :: proc(exchange: ^Exchange_Body) -> ([]u8, bool) {
 
 	return owned.queue_front(&exchange._body)
 }
+
 exchange_release_body :: proc(exchange: ^Exchange_Body) -> bool {
 	if !exchange_serving(exchange) {
 		return false
@@ -364,7 +374,6 @@ exchange_release_body :: proc(exchange: ^Exchange_Body) -> bool {
 	return released
 }
 
-@(private)
 exchange_serving :: proc(exchange: ^Exchange_Body) -> bool {
 	return exchange != nil && (exchange.state == .Producing || exchange.state == .Finishing)
 }
@@ -393,6 +402,7 @@ exchange_complete :: proc(exchange: ^Exchange_Body) -> Error {
 
 	return {}
 }
+
 exchange_cancel :: proc(exchange: ^Exchange_Body) -> bool {
 	if !exchange_active(exchange) {
 		return false
@@ -403,6 +413,7 @@ exchange_cancel :: proc(exchange: ^Exchange_Body) -> bool {
 
 	return true
 }
+
 exchange_fail :: proc(exchange: ^Exchange_Body, reason: Error) -> bool {
 	if !exchange_active(exchange) || reason == nil {
 		return false
@@ -414,6 +425,7 @@ exchange_fail :: proc(exchange: ^Exchange_Body, reason: Error) -> bool {
 
 	return true
 }
+
 exchange_destroy :: proc(exchange: ^Exchange_Body) {
 	if exchange == nil {
 		return
@@ -426,14 +438,13 @@ exchange_destroy :: proc(exchange: ^Exchange_Body) {
 	exchange_release_storage(&old)
 }
 
-@(private)
 exchange_active :: proc(exchange: ^Exchange_Body) -> bool {
 	return(
 		exchange != nil &&
 		(exchange.state == .Awaiting_Head || exchange.state == .Producing || exchange.state == .Finishing) \
 	)
 }
-@(private)
+
 exchange_release_storage :: proc(exchange: ^Exchange_Body) {
 	queue := exchange._body
 	headers, storage, allocator := exchange._head.headers, exchange._head_storage, exchange._allocator
@@ -469,29 +480,32 @@ exchange_release_storage :: proc(exchange: ^Exchange_Body) {
 // as an arena charged to it, sets allocator_scope and is not charged again.
 Exchange_Backing :: budget.Chunk_Backing
 
-@(private)
 exchange_prepare_resources :: proc(item: ^Exchange_Body) -> Error {
 	if item._config.scope == (budget.Scope{}) {
 		return {}
 	}
+
 	item._managed = true
-	lease, error := budget.reserve(item._config.scope, {streams = 1})
+	lease, error := budget.reserve(item._config.scope, { streams = 1 })
+
 	if error != .None {
 		return error
 	}
+
 	item._stream = lease
 	// A managed allocator must already charge a scope covering the exchange's;
 	// any other allocator gets a Binding on the exchange's scope.
 	allocator, allocation := budget.scope_tree_adopt_operation(&item._tree, item._config.scope, item._allocator)
+
 	if allocation != nil {
 		return exchange_resource_error(allocation)
 	}
+
 	item._allocator = allocator
 
 	return {}
 }
 
-@(private)
 exchange_allocate_slice :: proc(item: ^Exchange_Body, $T: typeid, count: int) -> ([]T, Error) {
 	if count < 0 || count > max(int) / size_of(T) {
 		return nil, General_Error.Invalid_Config
@@ -499,6 +513,7 @@ exchange_allocate_slice :: proc(item: ^Exchange_Body, $T: typeid, count: int) ->
 
 	// A managed allocator reports the scope's refusal rather than Out_Of_Memory.
 	bytes, error := budget.allocate_pinned(item._allocator, count * size_of(T), align_of(T))
+
 	if error != nil {
 		return nil, exchange_resource_error(error)
 	}
@@ -506,7 +521,6 @@ exchange_allocate_slice :: proc(item: ^Exchange_Body, $T: typeid, count: int) ->
 	return (cast([^]T)raw_data(bytes))[:count], {}
 }
 
-@(private)
 exchange_resource_error :: proc(error: budget.Error) -> Error {
 	switch cause in error {
 	case budget.Scope_Error:
@@ -518,6 +532,7 @@ exchange_resource_error :: proc(error: budget.Error) -> Error {
 		case .Allocation_Failed:
 			return mem.Allocator_Error.Out_Of_Memory
 		}
+
 		return cause
 	case mem.Allocator_Error:
 		return cause
@@ -533,18 +548,17 @@ exchange_resource_error :: proc(error: budget.Error) -> Error {
 	return mem.Allocator_Error.Out_Of_Memory
 }
 
-@(private)
 Exchange_Chunk_Admission :: struct {
 	lease:    budget.Lease,
 	previous: budget.Scope,
 }
 
-@(private)
 exchange_admit_backing :: proc(item: ^Exchange_Body, chunk: ^owned.Chunk, backing: Exchange_Backing) -> (Exchange_Chunk_Admission, Exchange_Submit_Result) {
 	scope: budget.Scope
 	if item._managed {
 		scope = item._config.scope
 	}
+
 	lease, previous, error, rejection := budget.admit_chunk(
 		scope,
 		chunk.storage,
@@ -561,7 +575,7 @@ exchange_admit_backing :: proc(item: ^Exchange_Body, chunk: ^owned.Chunk, backin
 		return {}, .Budget_Rejected
 	}
 
-	return {lease = lease, previous = previous}, .Accepted
+	return { lease = lease, previous = previous }, .Accepted
 }
 
 // Last scope rejection; local payload/queue limits remain separate results.

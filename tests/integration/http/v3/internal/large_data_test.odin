@@ -10,7 +10,7 @@ import "core:thread"
 import "core:time"
 
 Raw_Body_Server :: struct {
-	listener:                            Listener,
+	listener:                            Server,
 	stop:                                bool,
 	header:                              [16]u8,
 	header_n, header_at, body_at, drops: int,
@@ -35,7 +35,9 @@ raw_body_worker :: proc(s: ^Raw_Body_Server) {
 	for !sync.atomic_load(&s.stop) {
 		listener_step(&s.listener)
 
-		for p in s.listener.peers {
+		for c in s.listener.peers {
+			p := live_of(c)
+
 			if p == nil || !p.adopted || p.dead {
 				continue
 			}
@@ -106,9 +108,17 @@ large_sink_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_S
 		}
 	}; p.bytes += u64(len(chunk)); return len(chunk), .Ready
 }
+// How long a 128 KiB exchange of these tests may take, and how long the
+// incremental upload may go without moving its body on: hang guards, not
+// throughput bounds. The incremental upload writes 256 octets a turn and a
+// turn waits up to the lane's receive timeout (40 ms) for the server's ACKs,
+// so a loaded host stretches its 512 turns from 1.6 s to over 20 s (at load
+// 330-390 it moved about 5.5 KiB/s, 45 ms a turn) while every turn makes
+// progress. curl gets 60 s (--max-time) for the same reason.
+LARGE_DATA_WAIT :: 30 * time.Second
+
 @(test)
 h3_native_wire_streams_single_128k_data_frame_into_pending_sink :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	s := new(Raw_Body_Server)
@@ -162,7 +172,7 @@ h3_native_wire_streams_single_128k_data_frame_into_pending_sink :: proc(t: ^test
 			max_response_bytes = 256 * 1024,
 		},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 8 * time.Second),
+		time.time_add(time.now(), LARGE_DATA_WAIT),
 	)
 	sync.atomic_store(&s.stop, true)
 	thread.join(worker)
@@ -178,7 +188,8 @@ h3_native_wire_streams_single_128k_data_frame_into_pending_sink :: proc(t: ^test
 
 @(test)
 h3_independent_curl_reads_single_large_data_frame :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 12 * time.Second)
+	// curl's --max-time is 90 s for each of its runs, a hang guard.
+	testing.set_fail_timeout(t, 240 * time.Second)
 	peer_path, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return
@@ -225,7 +236,9 @@ h3_independent_curl_reads_single_large_data_frame :: proc(t: ^testing.T) {
 				"--noproxy",
 				"*",
 				"--max-time",
-				"8",
+				"90",
+				"--connect-timeout",
+				"60",
 				"-sS",
 				url,
 			},
@@ -244,7 +257,7 @@ h3_independent_curl_reads_single_large_data_frame :: proc(t: ^testing.T) {
 }
 
 Large_Request_Server :: struct {
-	listener: Listener,
+	listener: Server,
 	stop:     bool,
 	calls:    int,
 	valid:    bool,
@@ -272,7 +285,6 @@ large_request_handler :: proc(data: rawptr, r: ^Server_Request, response: ^Serve
 }
 @(test)
 h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 12 * time.Second)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	s := new(Large_Request_Server)
@@ -282,6 +294,10 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 		get_certificate      = h3_test_get_certificate,
 		get_certificate_user = store,
 		max_request_body = 256 * 1024,
+		// Not under test: the upload's own guard (LARGE_DATA_WAIT without
+		// progress) bounds it, and at 5.5 KiB/s or less under load it can
+		// outlast the default 30 s request budget.
+		request_timeout  = 10 * LARGE_DATA_WAIT,
 		on_request       = large_request_handler,
 		on_request_user  = s,
 	}
@@ -313,7 +329,7 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 		"synthetic.invalid",
 		{method = "GET", target = "/", authority = "synthetic.invalid"},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 6 * time.Second),
+		time.time_add(time.now(), LARGE_DATA_WAIT),
 	)
 	assert(first.error == .None)
 	c := pool.slots[0].client
@@ -334,7 +350,7 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 		authority = "synthetic.invalid",
 	}
 
-	c.deadline = time.time_add(time.now(), 8 * time.Second)
+	c.deadline = time.time_add(time.now(), LARGE_DATA_WAIT)
 	fields := []Field {
 		{":method", "POST", false},
 		{":scheme", "https", false},
@@ -359,6 +375,8 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 	fin := false
 
 	for !c.response_ready && !c.dead && !client_due(c) {
+		before := at + body + int(fin)
+
 		if at < hn {
 			w, we := quic.write(&c.transport, c.want_id, header[at:min(hn, at + 256)], false)
 			assert(we == .None || we == .Capacity)
@@ -377,6 +395,11 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 			} else {
 				assert(fe == .Capacity)
 			}
+		}
+
+		// The guard counts from the last turn that moved the upload on.
+		if at + body + int(fin) != before {
+			c.deadline = time.time_add(time.now(), LARGE_DATA_WAIT)
 		}
 
 		if !client_pump(c) {
