@@ -974,7 +974,7 @@ live_step :: proc(state: ^Live) -> bool {
 
 	if receive_idle(rerr) {
 		state.receive_run = 0
-		state.phase_hold = false
+		live_hold(state, false)
 
 		if !live_timing_tick(state) {
 			return false
@@ -988,7 +988,7 @@ live_step :: proc(state: ^Live) -> bool {
 	}
 
 	if rerr != nil || n <= 0 {
-		state.phase_hold = false
+		live_hold(state, false)
 		if !live_timing_tick(state) {
 			return false
 		}
@@ -996,7 +996,7 @@ live_step :: proc(state: ^Live) -> bool {
 	}
 
 	state.receive_run += 1
-	state.phase_hold = state.receive_run <= PHASE_RECEIVE_BACKLOG
+	live_hold(state, state.receive_run <= PHASE_RECEIVE_BACKLOG)
 
 	if !state.phase_hold && !live_timing_tick(state) {
 		return false
@@ -3251,6 +3251,20 @@ listener_may_admit :: proc(s: ^Listener, reserved: ^bool) -> bool {
 	return true
 }
 
+// Sets whether the connection's timers wait for the datagrams its socket
+// still gives (phase_hold): the request phase deadlines, the handshake
+// deadline and the idle timer, the transport's own included
+// (quic.Connection.idle_hold), which every transport entry point judges
+// before it takes a datagram in. A request the peer sent before the idle
+// deadline is then credited to the connection when it is read, not lost to
+// a timer the server judged late. The hold lasts at most
+// PHASE_RECEIVE_BACKLOG datagrams in a row and ends when a receive finds the
+// socket empty, so a peer cannot keep a connection alive with it.
+live_hold :: proc(state: ^Live, hold: bool) {
+	state.phase_hold = hold
+	state.transport.idle_hold = hold
+}
+
 // The allocation failed before a Live existed to carry the reservation.
 listener_release_reservation :: proc(s: ^Listener, reserved: bool) {
 	if !reserved {
@@ -3276,7 +3290,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 
 	for p in s.peers {
 		if p != nil {
-			p.phase_hold = hold
+			live_hold(p, hold)
 		}
 	}
 

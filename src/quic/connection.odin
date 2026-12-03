@@ -159,6 +159,13 @@ Buf :: struct {
 
 Connection :: struct {
 	idle:                                        Idle_State,
+	// While set, idle_tick does not judge the idle timer: the owner is
+	// still taking in datagrams that were queued for it, which may carry
+	// the peer's activity from before the deadline (I/O before timers). The
+	// owner bounds the hold (the HTTP/3 server clears it when its socket is
+	// found empty and after PHASE_RECEIVE_BACKLOG datagrams in a row); a
+	// timer that already expired stays expired.
+	idle_hold:                                   bool,
 	idle_expired:                                bool,
 	idle_expiry_pto:                             i64,
 	output_eliciting:                            bool,
@@ -2865,6 +2872,9 @@ idle_tick :: proc(c: ^Connection, now: i64) -> bool {
 		return true
 	}
 	if c.phase == .Closed || c.phase == .Draining || c.phase == .Failed || c.want_close {
+		return false
+	}
+	if c.idle_hold {
 		return false
 	}
 	pto := recovery_base_pto(&c.model)
