@@ -1148,10 +1148,10 @@ h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
 // The shutdown deadline of the test below.
 H3C_SHUTDOWN_GUARD :: 120 * time.Second
 
-// h3_listener_shutdown with a request open: that request completes, a new
+// h3_server_shutdown with a request open: that request completes, a new
 // connection is refused, and the listener ends before the deadline.
 @(test)
-h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
+h3_server_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 180 * time.Second)
 	r: async.Runtime
 	app: H3E_App
@@ -1183,7 +1183,7 @@ h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 	// long, past the wait for its end below. It once was 5 s and checked by
 	// the clock, which a loaded host outlasted (5 to 13 s at load 250)
 	// though the listener ended on its own.
-	async.h3_listener_shutdown(&app.listener, async.deadline_after(app.r, H3C_SHUTDOWN_GUARD))
+	async.h3_server_shutdown(&app.listener, async.deadline_after(app.r, H3C_SHUTDOWN_GUARD))
 	for i := 0; i < 500 && !intrinsics.atomic_load(&app.listener._draining); i += 1 {
 		time.sleep(2 * time.Millisecond)
 	}

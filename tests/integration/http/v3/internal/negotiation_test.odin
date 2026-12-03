@@ -9,10 +9,10 @@ import "core:testing"
 import "core:time"
 
 @(test)
-h3_listener_version_negotiation_is_stateless_and_version_independent :: proc(t: ^testing.T) {
+h3_server_version_negotiation_is_stateless_and_version_independent :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	server := new(Listener)
+	server := new(Server)
 	defer free(server)
 	server.config = {
 		endpoint    = {net.IP4_Loopback, 0},
@@ -322,7 +322,7 @@ raw_client_initial :: proc(h: ^quic.Handshake, odcid: string, plain: []u8, pn: u
 h3_client_hello_without_transport_parameters_is_refused :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	server := new(Listener)
+	server := new(Server)
 	defer free(server)
 	server.config = {
 		endpoint             = {net.IP4_Loopback, 0},
@@ -386,7 +386,7 @@ h3_client_hello_without_transport_parameters_is_refused :: proc(t: ^testing.T) {
 // bytes come is not the point: a loaded host signs the RSA 4096 flight
 // seconds late (2.8 s measured at load 300).
 amplification_drain :: proc(
-	server: ^Listener,
+	server: ^Server,
 	socket: net.UDP_Socket,
 	at_least: int,
 	deadline: time.Tick,
@@ -417,7 +417,7 @@ amplification_drain :: proc(
 // the certificate flight and however many probe timeouts pass; one more
 // 1200-byte datagram from the address raises the limit to 7200.
 @(test)
-h3_listener_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
+h3_server_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
 	// A hang guard for both drains, not a latency bound.
 	deadline := time.tick_add(time.tick_now(), 60 * time.Second)
 	// The RSA 4096 leaf with three more certificates behind it: the flight
@@ -434,7 +434,7 @@ h3_listener_unvalidated_flight_stays_within_three_times :: proc(t: ^testing.T) {
 	store, se := tls.certificate_from_pem(transmute([]u8)chain, #load("../../../tests/testdata/credentials/rsa4096.pem"))
 	assert(se == nil)
 	defer tls.certificate_destroy(store)
-	server := new(Listener)
+	server := new(Server)
 	defer free(server)
 	server.config = {
 		endpoint             = {net.IP4_Loopback, 0},

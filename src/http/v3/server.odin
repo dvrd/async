@@ -175,14 +175,14 @@ Live_Config :: struct {
 	// initial_max_streams_bidi and raised as they close. Zero is
 	// REQUEST_STREAMS; at most MAX_REQUEST_STREAMS.
 	max_request_streams:     int,
-	// Listener only. Connections one address may hold at once; zero is no limit.
+	// Server only. Connections one address may hold at once; zero is no limit.
 	// Without retry, every Initial counts, so spoofed Initials can hold an
 	// address until their handshakes time out. With retry, an address at its
 	// limit is challenged, and a newcomer that returns the token replaces the
 	// address's stalest handshake that never validated it; it is refused when
 	// every held connection has.
 	max_connections_per_address: int,
-	// Listener only. With retry set: zero challenges every new connection
+	// Server only. With retry set: zero challenges every new connection
 	// with a Retry; a positive value admits connections directly while fewer
 	// than that many are held and challenges once the table is that full, so
 	// the round trip is paid only under pressure. A full table challenges
@@ -193,7 +193,7 @@ Live_Config :: struct {
 	// so spoofed Initials cannot fill it. A negative value turns that off (no
 	// Retry at all); with retry set a negative value is refused.
 	retry_above:             int,
-	// Listener only. The UDP receive buffer the listener asks its socket for,
+	// Server only. The UDP receive buffer the listener asks its socket for,
 	// in bytes: a burst of handshakes arriving while the listener is busy
 	// waits there, and what does not fit is dropped (Linux's default is about
 	// 208 KiB). Zero is LISTENER_RECEIVE_BUFFER; LISTENER_RECEIVE_BUFFER_OFF
@@ -208,7 +208,7 @@ Live_Config :: struct {
 	// so a peer cannot keep a quiet connection, and its slot, past it; QUIC's
 	// idle timeout (idle) still applies as negotiated, and is all that ends a
 	// connection with an open request. Zero is the idle timeout (none when
-	// idle is disabled); negative turns it off. Listener: a full table also
+	// idle is disabled); negative turns it off. Server: a full table also
 	// gives up its quietest connection with no open request to a newcomer
 	// that proved its address, before this limit.
 	request_idle_timeout:    time.Duration,
@@ -463,9 +463,12 @@ live_slot_free :: proc(state: ^Live, slot: ^In_Stream) {
 }
 
 Live :: struct {
-	// The listener's number for this connection, counted from one
-	// (Server_Request.connection); zero for a Live without a listener.
-	serial:                                                    u64,
+	// The QUIC connection the listener demuxes. First field, so the table's
+	// ^quic.Server_Conn is this allocation. serial is the listener's number
+	// for it, counted from one (Server_Request.connection); zero without one.
+	// admitted_at is when the listener admitted it. request_quiet_at is when
+	// it last held an open request (transport_now).
+	using conn:                                                quic.Server_Conn,
 	// Datagrams the connection's socket (or its listener's) gave on the
 	// consecutive receives just made, and whether request phase deadlines
 	// wait meanwhile (PHASE_RECEIVE_BACKLOG).
@@ -476,11 +479,7 @@ Live :: struct {
 	unproductive_left:                                         int,
 	unproductive_at:                                           i64,
 	unproductive_ready:                                        bool,
-	// When the listener admitted the connection.
-	admitted_at:                                               time.Time,
-	// When the connection last held an open request (transport_now), and
-	// whether request_idle_timeout already sent GOAWAY for it.
-	request_quiet_at:                                          i64,
+	// Whether request_idle_timeout already sent GOAWAY for it.
 	request_idle_closing:                                      bool,
 	// max_connection_duration already sent GOAWAY for it.
 	duration_closing:                                          bool,
@@ -491,56 +490,39 @@ Live :: struct {
 	handshake_deadline, timeout_until, timeout_last_sent:      i64,
 	timeout_closing, timeout_sent, handshake_output_eliciting: bool,
 	shutdown:                                                  Goaway_State,
-	early_started:                                             bool,
-	early_confirmed:                                           bool,
 	early_policy:                                              tls.Server_Early_Data_Config,
 	ticket_policy:                                             tls.Server_Ticket_Config,
 	early_profile:                                             [EARLY_PROFILE_SIZE]u8,
 	reset_lease:                                               quic.Reset_CID_Lease,
 	handshake_ecn:                                             Handshake_ECN,
-	ecn_capable:                                               bool,
 	migration_ready:                                           bool,
-	incoming_peer:                                             net.Endpoint,
-	incoming_metadata:                                         net.UDP_Metadata,
 	pending_output:                                            Pending_Datagram,
 	peer_disables_migration:                                   bool,
 	peer_identity:                                             tls.Peer_Identity,
 	qpack:                                                     Qpack_Transport,
-	retry:                                                     Live_Retry,
 	config:                                                    Live_Config,
 	on_request:                                                Request_Handler,
 	on_request_user:                                           rawptr,
 	on_request_release:                                        Request_Release,
 	allocator:                                                 mem.Allocator,
-	transport:                                                 quic.Connection,
-	adopted:                                                   bool,
 	hs:                                                        quic.Handshake,
 	owner:                                                     tls.Server_Handshake,
 	initial_mem:                                               [3][64]u8,
-	odcid:                                                     [20]u8,
-	odcid_len:                                                 int,
-	scid:                                                      [LIVE_SCID_LEN]u8,
 	client_scid:                                               [20]u8,
 	client_scid_len:                                           int,
 	extra_cid:                                                 [LIVE_SCID_LEN]u8,
 	extra_token:                                               [16]u8,
 	installed:                                                 bool,
-	have_handshake:                                            bool,
 	have_app:                                                  bool,
 	await_finished:                                            bool,
-	complete:                                                  bool,
-	// handshake_admit returned true for this connection and release has not
-	// run. Established connections do not keep it.
-	handshake_held:                                            bool,
-	validated:                                                 bool,
+	// handshake_held (on the QUIC connection) is set when handshake_admit
+	// returned true and release has not run. Established connections do not
+	// keep it.
 	hs_ready:                                                  bool,
 	tls_ready:                                                 bool,
-	have_socket:                                               bool,
-	have_peer:                                                 bool,
 	limits_set:                                                bool,
 	request_decoded:                                           bool,
 	response_built:                                            bool,
-	dead:                                                      bool,
 	// The peer ended the connection with transport NO_ERROR or H3_NO_ERROR
 	// (live_peer_closed, live_close_reason): its end was no fault. A close
 	// this server started (GOAWAY then H3_NO_ERROR, an eviction) does not set
@@ -563,7 +545,6 @@ Live :: struct {
 	ack_win:                                                   [3]Ack_Window,
 	ack_dirty:                                                 [3]bool,
 	next_pn:                                                   [3]u64,
-	bytes_in:                                                  int,
 	bytes_out:                                                 int,
 	peer_max_data:                                             u64,
 	peer_bidi_local:                                           u64,
@@ -572,8 +553,6 @@ Live :: struct {
 	peer_active_cid:                                           u64,
 	peer_raw:                                                  [1024]u8,
 	peer_raw_n:                                                int,
-	socket:                                                    net.UDP_Socket,
-	peer:                                                      net.Endpoint,
 	enc:                                                       Encoder,
 	dec:                                                       Decoder,
 	refs:                                                      [4]Section_Ref,
@@ -2671,98 +2650,48 @@ MAX_LISTENER_CONNECTIONS :: 256
 LISTENER_RECEIVE_BUFFER :: 4 * 1024 * 1024
 LISTENER_RECEIVE_BUFFER_MAX :: 1024 * 1024 * 1024
 LISTENER_RECEIVE_BUFFER_OFF :: -1
-Listener :: struct {
-	config:                Live_Config,
-	allocator:             mem.Allocator,
-	socket:                net.UDP_Socket,
-	have_socket, draining: bool,
-	ecn_capable:           bool,
-	// Connections admitted since listener_listen, unfinished handshakes given
-	// up for a newcomer (a full table, or an address at its limit), and
-	// Initials refused by the per-address limit.
-	admitted:              u64,
-	evicted:               u64,
-	refused_address:       u64,
-	// Established connections with no open request given up for a newcomer
-	// that proved its address.
-	evicted_idle:          u64,
-	// The last Live.serial given out.
-	serials:               u64,
+// The HTTP/3 server. The QUIC listener (the UDP socket, the connection-id
+// table, Retry, version negotiation and the stateless reset) is ln. This
+// server keeps the handler and one Live per accepted connection.
+Server :: struct {
+	using ln:    quic.Listener,
+	config:      Live_Config,
 	// Datagrams the consecutive receives just made gave (Live.phase_hold).
-	receive_run:           int,
-	peers:                 []^Live,
-	touched:               []time.Time,
-	// The Retry token key of a listener without retry (retry_above).
-	auto_retry:            quic.Retry_Tokens,
-	auto_retry_ready:      bool,
+	receive_run: int,
 }
 
-listener_occupied :: proc(s: ^Listener) -> int {
-	count := 0
-
-	for p in s.peers {
-		if p != nil && !p.dead {
-			count += 1
-		}
+// The Live an accepted connection belongs to. The listener stores the QUIC
+// connection, which is Live's first field; accept also sets user.
+live_of :: proc(c: ^quic.Server_Conn) -> ^Live {
+	if c == nil {
+		return nil
 	}
 
-	return count
-}
-
-listener_address_count :: proc(s: ^Listener, from: net.Endpoint) -> int {
-	count := 0
-
-	for p in s.peers {
-		if p != nil && !p.dead && p.have_peer && p.peer.address == from.address {
-			count += 1
-		}
+	if c.user != nil {
+		return cast(^Live)c.user
 	}
 
-	return count
+	return cast(^Live)c
 }
 
-// The slot of the least recently touched peer at an address whose handshake
-// has not completed and whose address was never validated, or -1. Nothing is
-// freed here (listener_evict).
-listener_address_victim :: proc(s: ^Listener, from: net.Endpoint) -> int {
-	victim := -1
-
-	for p, i in s.peers {
-		if p == nil || !p.have_peer || p.peer.address != from.address {
-			continue
-		}
-
-		if p.complete || p.adopted || p.validated || p.retry.validated {
-			continue
-		}
-
-		if victim < 0 || time.diff(s.touched[i], s.touched[victim]) > 0 {
-			victim = i
-		}
-	}
-
-	return victim
+listener_occupied :: proc(s: ^Server) -> int {
+	return quic.listener_occupied(&s.ln)
 }
 
-// Handshakes whose address was never validated, by Retry or by the client's
-// Handshake packets: what spoofed Initials can fill.
-listener_unvalidated :: proc(s: ^Listener) -> int {
-	count := 0
-
-	for p in s.peers {
-		if p != nil && !p.complete && !p.adopted && !p.validated && !p.retry.validated {
-			count += 1
-		}
-	}
-
-	return count
+listener_address_count :: proc(s: ^Server, from: net.Endpoint) -> int {
+	return quic.listener_address_count(&s.ln, from)
 }
 
-// Whether a listener without retry challenges new connections now
-// (Live_Config.retry_above): its table is full, or unvalidated handshakes hold
-// more than half of it.
-listener_pressed :: proc(s: ^Listener) -> bool {
-	return listener_occupied(s) >= len(s.peers) || 2 * listener_unvalidated(s) > len(s.peers)
+listener_address_victim :: proc(s: ^Server, from: net.Endpoint) -> int {
+	return quic.listener_address_victim(&s.ln, from)
+}
+
+listener_unvalidated :: proc(s: ^Server) -> int {
+	return quic.listener_unvalidated(&s.ln)
+}
+
+listener_pressed :: proc(s: ^Server) -> bool {
+	return quic.listener_pressed(&s.ln)
 }
 
 // Whether the connection has a request in flight: a request stream with a
@@ -2799,70 +2728,15 @@ live_requests_in_flight :: proc(s: ^Live) -> bool {
 	return false
 }
 
-// The slot of the least recently touched peer whose handshake has not
-// completed, preferring one whose address was never validated: spoofed
-// Initials are sent once and never touched again. A newcomer that has not
-// proved its address itself (newcomer_validated false) does not displace a handshake
-// that began less than LISTENER_EVICT_QUIET (about one probe timeout) ago: it
-// is dropped and retransmits, so a burst of spoofed Initials cannot cycle a
-// real client's handshake out before its next flight. With no such handshake,
-// a newcomer that proved its address takes the slot of the established
-// connection that has gone longest without an open request; one with a
-// request in flight is never given up. Returns the slot, or -1. Nothing is
-// freed here: the newcomer is prepared first (listener_evict).
-listener_evict_candidate :: proc(s: ^Listener, newcomer_validated: bool = true) -> int {
-	victim := -1
-	victim_validated := false
-
-	for p, i in s.peers {
-		if p == nil || p.complete || p.adopted {
-			continue
-		}
-
-		validated := p.validated || p.retry.validated
-
-		// A handshake whose address is proven and that is still moving is not
-		// given up for a newcomer: with Retry every newcomer is proven, and
-		// each would evict the one before it until none completes. Only one
-		// that has gone quiet is.
-		if validated && time.since(s.touched[i]) < LISTENER_EVICT_QUIET {
-			continue
-		}
-
-		if !newcomer_validated && time.since(p.admitted_at) < LISTENER_EVICT_QUIET {
-			continue
-		}
-
-		if victim < 0 ||
-		   (victim_validated && !validated) ||
-		   (victim_validated == validated && time.diff(s.touched[i], s.touched[victim]) > 0) {
-			victim = i
-			victim_validated = validated
-		}
-	}
-
-	if victim >= 0 || !newcomer_validated {
-		return victim
-	}
-
-	for p, i in s.peers {
-		if p == nil || !p.adopted || p.dead || live_requests_in_flight(p) {
-			continue
-		}
-
-		if victim < 0 || p.request_quiet_at < s.peers[victim].request_quiet_at {
-			victim = i
-		}
-	}
-
-	return victim
+listener_evict_candidate :: proc(s: ^Server, newcomer_validated: bool = true) -> int {
+	return quic.listener_evict_candidate(&s.ln, newcomer_validated)
 }
 
 // Tells a newcomer that proved its address (a Retry token) that it is refused,
 // with CONNECTION_CLOSE at the Initial level, so it need not wait for its
 // deadline. The state this takes is built and freed here; unproven senders
 // are refused in silence, so this work cannot be had for a spoofed datagram.
-listener_refuse :: proc(s: ^Listener, packet: []u8, from: net.Endpoint, metadata: net.UDP_Metadata, admission: Live_Retry) {
+listener_refuse :: proc(s: ^Server, packet: []u8, from: net.Endpoint, metadata: net.UDP_Metadata, admission: quic.Retry_Admission) {
 	p, allocation := new(Live)
 
 	if allocation != nil {
@@ -2874,6 +2748,7 @@ listener_refuse :: proc(s: ^Listener, packet: []u8, from: net.Endpoint, metadata
 		free(p)
 	}
 
+	p.conn.user = p
 	p.config = s.config
 	p.config.endpoint.port = 0
 
@@ -2902,27 +2777,23 @@ listener_refuse :: proc(s: ^Listener, packet: []u8, from: net.Endpoint, metadata
 	_ = live_send_close(p, frames[:])
 }
 
-// Frees a slot listener_evict_candidate or listener_address_victim chose. An
-// established connection is told it is over with H3_NO_ERROR (it had no
-// request open), so its client opens a new one instead of waiting out its
-// deadlines.
-listener_evict :: proc(s: ^Listener, victim: int) {
-	p := s.peers[victim]
+// The listener counted the eviction and nils the slot. An established
+// connection is told it is over with H3_NO_ERROR (it had no request open).
+server_evict :: proc(_: rawptr, conn: ^quic.Server_Conn) {
+	p := live_of(conn)
 
-	if p.dead {
-		// A connection in its closing state: it was already told.
-	} else if p.adopted {
+	if p == nil {
+		return
+	}
+
+	if !p.dead && p.adopted {
 		live_goaway_now(p)
 		live_close_notify(p, .H3_No_Error)
 		_ = udp_flush(p.socket, &p.pending_output)
-		s.evicted_idle += 1
-	} else {
-		s.evicted += 1
 	}
 
 	live_close(p)
 	free(p)
-	s.peers[victim] = nil
 }
 
 // Queues GOAWAY with the first stream ID this connection has not processed
@@ -2957,96 +2828,142 @@ live_goaway_now :: proc(p: ^Live) {
 	}
 }
 
-// The Retry token key of a listener without retry: random, the listener's
-// own, never shared. With stateless resets its tokens must not outlive what
-// the reset secrets retain (reset_config_valid). False leaves the listener
-// without automatic Retry.
-listener_auto_retry :: proc(s: ^Listener) -> bool {
-	if s.config.retry != nil || s.config.retry_above < 0 {
-		return false
+server_install :: proc(s: ^Server) {
+	s.hooks = {
+		user = s,
+		may_admit = server_may_admit,
+		release_reservation = server_release,
+		accept = server_accept,
+		evict = server_evict,
+		bound = server_bound,
+		ingest = server_ingest,
+		refuse = server_refuse,
+		close_refused = server_close_refused,
+		service = server_service,
+		in_flight = server_in_flight,
+		authenticated = initial_datagram_authenticated,
+		admit_retry = retry_admit,
+		reset_terminal = server_reset_terminal,
+		receive = udp_receive,
+		received = server_received,
 	}
-
-	max_age := LISTENER_RETRY_MAX_AGE
-
-	if s.config.reset != nil {
-		max_age = min(max_age, quic.reset_secrets_retention_ms(s.config.reset) / 1000)
-	}
-
-	if max_age <= 0 {
-		return false
-	}
-
-	secret: [quic.RETRY_TOKEN_KEY_BYTES]u8
-	crypto.rand_bytes(secret[:])
-	defer crypto.zero_explicit(&secret, size_of(secret))
-
-	return quic.retry_tokens_init(&s.auto_retry, secret[:], 1, max_age, time.to_unix_seconds(time.now())) == .None
 }
 
-listener_listen :: proc(s: ^Listener) -> (int, bool) {
+server_received :: proc(user: rawptr, consumed: bool) {
+	s := cast(^Server)user
+	s.receive_run = s.receive_run + 1 if consumed else 0
+	hold := consumed && s.receive_run <= PHASE_RECEIVE_BACKLOG
+
+	for c in s.peers {
+		if p := live_of(c); p != nil {
+			live_hold(p, hold)
+		}
+	}
+}
+
+server_may_admit :: proc(user: rawptr, reserved: ^bool) -> bool {
+	return listener_may_admit(cast(^Server)user, reserved)
+}
+
+server_release :: proc(user: rawptr, reserved: bool) {
+	listener_release_reservation(cast(^Server)user, reserved)
+}
+
+// Allocates the Live and prepares its handshake. Nil means it could not: an
+// allocation failure has released the reservation, and a failed prepare has
+// closed the Live, which releases a reservation it was holding.
+server_accept :: proc(user: rawptr, admission: quic.Retry_Admission, relaxed, reserved: bool) -> ^quic.Server_Conn {
+	s := cast(^Server)user
+	p, allocation := new(Live)
+
+	if allocation != nil {
+		listener_release_reservation(s, reserved)
+		return nil
+	}
+
+	p.conn.user = p
+	p.handshake_held = reserved
+	p.config = s.config
+	p.config.endpoint.port = 0
+
+	// A newcomer that answered the listener's own Retry completes it against
+	// the same key.
+	if admission.validated && s.config.retry == nil {
+		p.config.retry = &s.auto_retry
+	}
+
+	if relaxed {
+		// Admitted unchallenged: the peer must not issue a Retry of its own.
+		p.config.retry = nil
+	}
+
+	if !live_prepare(p) {
+		live_close(p)
+		free(p)
+		return nil
+	}
+
+	return &p.conn
+}
+
+server_bound :: proc(conn: ^quic.Server_Conn) {
+	p := live_of(conn)
+	handshake_ecn_init(&p.handshake_ecn, p.config.ecn, p.ecn_capable)
+}
+
+server_ingest :: proc(conn: ^quic.Server_Conn, datagram: []u8) {
+	live_ingest(live_of(conn), datagram)
+}
+
+server_refuse :: proc(user: rawptr, packet: []u8, from: net.Endpoint, metadata: net.UDP_Metadata, admission: quic.Retry_Admission) {
+	listener_refuse(cast(^Server)user, packet, from, metadata, admission)
+}
+
+server_close_refused :: proc(conn: ^quic.Server_Conn) {
+	p := live_of(conn)
+	// It goes at the Initial level: the client has no Handshake keys before
+	// it sees a ServerHello, which is never sent.
+	frames := [4]u8{ 0x1c, 0x02, 0, 0 }
+	p.have_handshake = false
+	_ = live_send_close(p, frames[:])
+	die(p, "draining")
+}
+
+server_in_flight :: proc(conn: ^quic.Server_Conn) -> bool {
+	p := live_of(conn)
+
+	if p == nil {
+		return false
+	}
+
+	return live_requests_in_flight(p)
+}
+
+server_reset_terminal :: proc(conn: ^quic.Server_Conn) {
+	p := live_of(conn)
+
+	if p != nil {
+		live_reset_terminal(p)
+	}
+}
+
+listener_listen :: proc(s: ^Server) -> (int, bool) {
 	// What live_prepare would refuse for every connection is refused here,
 	// once, instead of dropping each Initial in silence.
 	if s == nil || !live_config_valid(s.config) || s.have_socket {
 		return 0, false
 	}
 
-	capacity := s.config.max_connections
+	s.endpoint = s.config.endpoint
+	s.max_connections = s.config.max_connections
+	s.max_per_address = s.config.max_connections_per_address
+	s.retry = s.config.retry
+	s.retry_above = s.config.retry_above
+	s.reset = s.config.reset
+	s.receive_wanted = listener_receive_buffer(s.config)
+	server_install(s)
 
-	if capacity == 0 {
-		capacity = LISTENER_CONNECTIONS
-	}
-
-	s.allocator = context.allocator
-	peers, pe := make([]^Live, capacity, s.allocator)
-
-	if pe != nil {
-		return 0, false
-	}
-
-	s.peers = peers
-	touched, te := make([]time.Time, capacity, s.allocator)
-
-	if te != nil {
-		delete(s.peers, s.allocator)
-		s.peers = nil
-		return 0, false
-	}
-
-	s.touched = touched
-	fd, opened := udp_socket_open(net.family_from_endpoint(s.config.endpoint))
-
-	if !opened {
-		listener_close(s)
-		return 0, false
-	}
-
-	if policy := net.udp_disable_fragmentation(fd, net.family_from_endpoint(s.config.endpoint));
-	   policy.status != .Configured {
-		net.close(fd)
-		listener_close(s)
-		return 0, false
-	}
-
-	s.socket = fd
-	s.have_socket = true
-	s.ecn_capable = net.udp_enable_ecn(fd, net.family_from_endpoint(s.config.endpoint))
-	s.auto_retry_ready = listener_auto_retry(s)
-
-	udp_ask_receive_buffer(fd, listener_receive_buffer(s.config))
-
-	if net.bind(fd, s.config.endpoint) != .None {
-		listener_close(s)
-		return 0, false
-	}
-
-	if net.set_blocking(fd, false) != nil {
-		listener_close(s)
-		return 0, false
-	}
-
-	ep, be := net.bound_endpoint(fd)
-
-	return int(ep.port), be == .None
+	return quic.listener_listen(&s.ln)
 }
 
 // The UDP receive buffer a listener with config asks for, in bytes; zero when
@@ -3055,66 +2972,49 @@ listener_receive_buffer :: proc(config: Live_Config) -> int {
 	return receive_buffer_wanted(config.receive_buffer_bytes)
 }
 
-listener_drain :: proc(s: ^Listener) {
+listener_drain :: proc(s: ^Server) {
 	if s == nil {
 		return
 	}
 
 	s.draining = true
 
-	for p in s.peers {
-		if p != nil {
+	for c in s.peers {
+		if p := live_of(c); p != nil {
 			_ = live_begin_shutdown(p)
 		}
 	}
 }
 
-listener_close :: proc(s: ^Listener) {
+listener_close :: proc(s: ^Server) {
 	if s == nil {
 		return
 	}
 
 	context.allocator = s.allocator
 
-	for &p in s.peers {
-		if p != nil {
-			// Each live connection is told, so that its client does not
-			// wait out its deadlines on a server that is gone.
-			if !p.dead {
-				live_close_notify(p, .H3_No_Error)
-				_ = udp_flush(p.socket, &p.pending_output)
-			}
+	for &c in s.peers {
+		p := live_of(c)
 
-			live_close(p)
-			free(p)
-			p = nil
+		if p == nil {
+			continue
 		}
+
+		// Each live connection is told, so that its client does not
+		// wait out its deadlines on a server that is gone.
+		if !p.dead {
+			live_close_notify(p, .H3_No_Error)
+			_ = udp_flush(p.socket, &p.pending_output)
+		}
+
+		live_close(p)
+		free(p)
+		c = nil
 	}
 
-	s.draining = false
-
-	if s.peers != nil {
-		delete(s.peers, s.allocator)
-		s.peers = nil
-	}
-
-	if s.touched != nil {
-		delete(s.touched, s.allocator)
-		s.touched = nil
-	}
-
-	if s.have_socket {
-		net.close(s.socket)
-		s.have_socket = false
-	}
-
-	if s.auto_retry_ready {
-		quic.retry_tokens_destroy(&s.auto_retry)
-		s.auto_retry_ready = false
-	}
+	quic.listener_close(&s.ln)
 }
 
-LISTENER_RECEIVE_STEPS :: 32
 // A request phase deadline (Live_Config.request_phases) bounds the peer, not
 // the server: one that passed while octets the peer sent in time still wait in
 // the socket, because the server's thread was not scheduled, is not enforced
@@ -3131,39 +3031,29 @@ LISTENER_MAX_WAIT :: time.Second
 
 // Each turn makes touched-peer and timer progress per receive, then services
 // every sender before yielding. TLS setup attempts still end the turn early.
-listener_step :: proc(s: ^Listener) -> bool {
-	alive, _ := listener_step_drained(s)
+listener_step :: proc(s: ^Server) -> bool {
+	if s == nil {
+		return false
+	}
 
-	return alive
+	return quic.listener_step(&s.ln)
 }
 
 // listener_step that also reports whether the socket was drained: the turn
 // ended because a receive found nothing. A turn that stopped after
 // LISTENER_RECEIVE_STEPS datagrams or a TLS setup attempt may have left
 // datagrams queued; step again before waiting on the socket.
-listener_step_drained :: proc(s: ^Listener) -> (alive, drained: bool) {
-	for index in 0 ..< LISTENER_RECEIVE_STEPS {
-		step_alive, consumed, attempted := listener_step_once(s, index == LISTENER_RECEIVE_STEPS - 1)
-
-		if !step_alive {
-			return false, false
-		}
-
-		if !consumed {
-			return true, true
-		}
-
-		if attempted {
-			return true, false
-		}
+listener_step_drained :: proc(s: ^Server) -> (alive, drained: bool) {
+	if s == nil {
+		return false, false
 	}
 
-	return true, false
+	return quic.listener_step_drained(&s.ln)
 }
 
 // The listener's socket, borrowed: listener_close still closes it. ok is
 // false before listener_listen succeeds and after listener_close.
-listener_socket :: proc(s: ^Listener) -> (socket: net.UDP_Socket, ok: bool) {
+listener_socket :: proc(s: ^Server) -> (socket: net.UDP_Socket, ok: bool) {
 	if s == nil || !s.have_socket {
 		return {}, false
 	}
@@ -3180,7 +3070,7 @@ listener_socket :: proc(s: ^Listener) -> (socket: net.UDP_Socket, ok: bool) {
 // clock, request phase and handler deadlines, request deadlines, CONNECT
 // closing deadlines and the no-request limit); while any connection is held the wait is capped at
 // LISTENER_MAX_WAIT. A dead connection is due now: the next step frees it.
-listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: bool) {
+listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bool) {
 	if s == nil || !s.have_socket {
 		return 0, false, false
 	}
@@ -3205,7 +3095,9 @@ listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: 
 		note(earliest, now + max(left, 0))
 	}
 
-	for p in s.peers {
+	for c in s.peers {
+		p := live_of(c)
+
 		if p == nil {
 			continue
 		}
@@ -3311,7 +3203,7 @@ listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: 
 // True when a new connection may be allocated. Nil admit allows it and
 // reserves nothing. A proc that returns true has reserved; the caller sets
 // the Live's handshake_held so release runs once.
-listener_may_admit :: proc(s: ^Listener, reserved: ^bool) -> bool {
+listener_may_admit :: proc(s: ^Server, reserved: ^bool) -> bool {
 	admit := s.config.handshake_admit
 
 	if admit == nil {
@@ -3342,7 +3234,7 @@ live_hold :: proc(state: ^Live, hold: bool) {
 }
 
 // The allocation failed before a Live existed to carry the reservation.
-listener_release_reservation :: proc(s: ^Listener, reserved: bool) {
+listener_release_reservation :: proc(s: ^Server, reserved: bool) {
 	if !reserved {
 		return
 	}
@@ -3352,316 +3244,17 @@ listener_release_reservation :: proc(s: ^Listener, reserved: bool) {
 	}
 }
 
-listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, attempted: bool) {
-	if s == nil || !s.have_socket {
-		return false, false, false
-	}
-
-	context.allocator = s.allocator
-	packet: [4096]u8
-	n, from, metadata, e := udp_receive(s.socket, packet[:])
-	now := time.now()
-	consumed = e == nil || n > 0
-	s.receive_run = s.receive_run + 1 if consumed else 0
-	hold := consumed && s.receive_run <= PHASE_RECEIVE_BACKLOG
-
-	for p in s.peers {
-		if p != nil {
-			live_hold(p, hold)
-		}
-	}
-
-	if e == nil && n > 0 {
-		view, _, de := quic.packet_decode_v1(packet[:n], LIVE_SCID_LEN)
-
-		if de == .Unsupported_Version {
-			_ = version_negotiation_reply(s.socket, from, packet[:n])
-		} else if de == .None {
-			index := -1
-			// Some peer owns the datagram's connection ID.
-			owned := false
-
-			for p, i in s.peers {
-				if p == nil {
-					continue
-				}
-
-				cid := view.invariant.destination_id
-
-				if (p.adopted && quic.accepts_destination_id(&p.transport, cid)) ||
-				   string(cid) == string(p.scid[:]) ||
-				   (view.kind == .Initial && string(cid) == string(p.odcid[:p.odcid_len])) ||
-				   (view.kind == .Zero_RTT &&
-						   (p.early_started || p.early_confirmed) &&
-						   quic.accepts_zero_rtt_destination(&p.transport, cid)) {
-					// A peer that owns the ID but refuses the source does not
-					// end the search: another may accept it. A datagram for an
-					// ID some peer owns is never taken for a new connection, nor
-					// answered with a stateless reset: it is dropped.
-					owned = true
-
-					if p.adopted || from == p.peer {
-						index = i
-						break
-					}
-				}
-			}
-
-			// A draining listener still answers a new connection: it is told
-			// at once that it is refused, and holds nothing here.
-			refused := false
-
-			if index < 0 && !owned {
-				candidate, authenticated := initial_datagram_authenticated(packet[:n])
-				admission: Live_Retry
-				allowed := false
-
-				// An address already holding its limit must prove itself before
-				// it is given more, or work: it is challenged like a table under
-				// pressure.
-				at_limit :=
-					authenticated &&
-					s.config.max_connections_per_address > 0 &&
-					listener_address_count(s, from) >= s.config.max_connections_per_address
-
-				// Below the pressure threshold a first Initial is admitted without
-				// the Retry round trip. One that already carries a token is always
-				// checked against it. A full table challenges: only a newcomer
-				// that proved its address may take a slot that is held.
-				relaxed :=
-					s.config.retry != nil &&
-					s.config.retry_above > 0 &&
-					authenticated &&
-					!at_limit &&
-					len(candidate.token) == 0 &&
-					listener_occupied(s) < min(s.config.retry_above, len(s.peers))
-
-				// Without retry the listener challenges with a key of its own
-				// while it is under pressure (retry_above), and checks a token it
-				// issued so. An address at its limit is refused as before.
-				tokens := s.config.retry
-
-				if tokens == nil &&
-				   s.auto_retry_ready &&
-				   !at_limit &&
-				   (listener_pressed(s) || len(view.token) > 0) {
-					tokens = &s.auto_retry
-				}
-
-				if authenticated && relaxed {
-					allowed = true
-				} else if authenticated {
-					admission, allowed = retry_admit(tokens, s.socket, candidate, from, n, s.config.reset)
-
-					// A token this listener cannot open (a NEW_TOKEN token of other
-					// software under the same name, a Retry token of an earlier
-					// process or key) leaves the address unvalidated (RFC 9000
-					// section 8.1.3): the Initial is taken as one without a token,
-					// admitted where that would be and challenged afresh where not.
-					// One it issued that has expired was refused with
-					// INVALID_TOKEN (retry_admit) and is not.
-					if !allowed && tokens != nil && len(candidate.token) > 0 && !admission.refused {
-						unpressed := false
-
-						if !at_limit && s.config.retry != nil {
-							unpressed =
-								s.config.retry_above > 0 &&
-								listener_occupied(s) < min(s.config.retry_above, len(s.peers))
-						} else if !at_limit {
-							unpressed = !listener_pressed(s)
-						}
-
-						if unpressed {
-							allowed = true
-							admission = {}
-							relaxed = true
-						} else {
-							bare := candidate
-							bare.token = nil
-							admission, allowed = retry_admit(tokens, s.socket, bare, from, n, s.config.reset)
-						}
-					}
-
-				} else if view.kind == .Initial {
-					// A stateless Retry may challenge an unverified Initial;
-					// failure to authenticate still never allocates a peer.
-					_, _ = retry_admit(tokens, s.socket, view, from, n, s.config.reset)
-				}
-
-				// At the limit, a newcomer that returned a Retry token owns the
-				// address and replaces its stalest handshake that never proved
-				// it: spoofed Initials cannot hold an address against its owner.
-				// A newcomer without that proof is refused, so a spoofed flood
-				// neither displaces a handshake in progress nor buys handshake
-				// work past the limit.
-				address_victim := -1
-
-				if allowed && at_limit {
-					if admission.validated && !s.draining {
-						address_victim = listener_address_victim(s, from)
-					}
-
-					if address_victim < 0 {
-						allowed = false
-						s.refused_address += 1
-
-						if admission.validated {
-							listener_refuse(s, packet[:n], from, metadata, admission)
-						}
-					}
-				}
-
-				if allowed {
-					// A slot is given up only once the newcomer is known to have
-					// its own state: a failed allocation must not cost a
-					// handshake in progress as well.
-					evict := address_victim >= 0
-					index = address_victim
-
-					if index < 0 {
-						for p, i in s.peers {
-							if p == nil {
-								index = i
-								break
-							}
-						}
-					}
-
-					// A connection in its closing state gives its slot up.
-					if index < 0 {
-						for p, i in s.peers {
-							if p != nil && p.dead {
-								index = i
-								evict = true
-								break
-							}
-						}
-					}
-
-					// A full table gives up its stalest unfinished handshake.
-					// A draining listener gives nothing up to answer a refusal.
-					if index < 0 && !s.draining {
-						index = listener_evict_candidate(s, admission.validated)
-						evict = index >= 0
-					}
-
-					// No room at all: a newcomer that proved its address is told.
-					if index < 0 && admission.validated {
-						listener_refuse(s, packet[:n], from, metadata, admission)
-					}
-
-					reserved := false
-
-					if index >= 0 && !listener_may_admit(s, &reserved) {
-						if admission.validated {
-							listener_refuse(s, packet[:n], from, metadata, admission)
-						}
-
-						index = -1
-					}
-
-					if index >= 0 {
-						attempted = true
-						p, allocation := new(Live)
-
-						if allocation != nil {
-							listener_release_reservation(s, reserved)
-							index = -1
-						} else {
-							p.handshake_held = reserved
-							p.config = s.config
-							p.config.endpoint.port = 0
-
-							// A newcomer that answered the listener's own Retry
-							// completes it against the same key.
-							if admission.validated && s.config.retry == nil {
-								p.config.retry = &s.auto_retry
-							}
-
-							if relaxed {
-								// Admitted unchallenged: the peer must not issue a
-								// Retry of its own.
-								p.config.retry = nil
-							}
-
-							if !live_prepare(p) {
-								live_close(p)
-								free(p)
-								index = -1
-							}
-						}
-
-						if index >= 0 {
-							if evict {
-								listener_evict(s, index)
-							}
-
-							// The peer sends and receives on the listener's socket.
-							p.socket = s.socket
-							p.have_socket = false
-							p.ecn_capable = s.ecn_capable
-							handshake_ecn_init(&p.handshake_ecn, p.config.ecn, p.ecn_capable)
-							p.peer = from
-							p.have_peer = true
-							p.retry = admission
-							p.admitted_at = now
-							s.serials += 1
-							p.serial = s.serials
-							s.peers[index] = p
-
-							if s.draining {
-								refused = true
-							} else {
-								s.admitted += 1
-							}
-						}
-					}
-				}
-			}
-
-			if index < 0 && !owned {
-				listener_reset_unknown(s, packet[:n], from)
-			}
-
-			if index >= 0 {
-				p := s.peers[index]
-				s.touched[index] = now
-				p.bytes_in += n
-				p.incoming_peer = from
-				p.incoming_metadata = metadata
-				live_ingest(p, packet[:n])
-
-				// CONNECTION_CLOSE with CONNECTION_REFUSED (RFC 9000 section
-				// 20.1), so the client need not wait for its deadline.
-				if refused {
-					// It goes at the Initial level: the client has no Handshake
-					// keys before it sees a ServerHello, which is never sent.
-					frames := [4]u8{ 0x1c, 0x02, 0, 0 }
-					p.have_handshake = false
-					_ = live_send_close(p, frames[:])
-					die(p, "draining")
-				}
-			}
-
-		} else {
-			listener_reset_unknown(s, packet[:n], from)
-		}
-	}
-
-	listener_service(s, finish || !consumed || attempted)
-
-	return true, consumed, attempted
-}
-
 // Sends what each connection has. An established connection that took a
 // datagram waits for the turn's last step (complete: the socket is empty, or
 // the turn ends), so one ACK covers every packet the turn took in for it, where
 // a send per datagram would acknowledge each alone. A connection still in its
 // handshake is served on every step, and any whose timer is due.
-listener_service :: proc(s: ^Listener, complete: bool) {
+server_service :: proc(s: ^quic.Listener, complete: bool) {
 	context.allocator = s.allocator
 
-	for &p in s.peers {
+	for &c in s.peers {
+		p := live_of(c)
+
 		if p == nil {
 			continue
 		}
@@ -3687,19 +3280,21 @@ listener_service :: proc(s: ^Listener, complete: bool) {
 		if !live_timing_tick(p) || p.dead || p.adopted && quic.drain_complete(&p.transport, transport_now()) {
 			live_close(p)
 			free(p)
-			p = nil
+			c = nil
 		}
 	}
 }
 
 // Admission/producer ownership and retained transport ownership are separate.
 // Drain callers must keep pumping while either remains until their deadline.
-listener_pending :: proc(s: ^Listener) -> bool {
+listener_pending :: proc(s: ^Server) -> bool {
 	if s == nil {
 		return false
 	}
 
-	for p in s.peers {
+	for c in s.peers {
+		p := live_of(c)
+
 		if p == nil || p.dead {
 			continue
 		}

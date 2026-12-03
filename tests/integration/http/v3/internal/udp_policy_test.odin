@@ -6,13 +6,13 @@ import "core:testing"
 import "shared:async/tls"
 
 @(test)
-h3_listener_and_standalone_publish_nonfragmenting_sockets :: proc(t: ^testing.T) {
+h3_server_and_standalone_publish_nonfragmenting_sockets :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	endpoints := [?]net.Endpoint{{net.IP4_Loopback, 0}, {net.IP6_Loopback, 0}}
 
 	for endpoint in endpoints {
-		listener := new(Listener)
+		listener := new(Server)
 		defer free(listener)
 		listener.config = {
 			endpoint    = endpoint,

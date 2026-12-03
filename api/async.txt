@@ -155,10 +155,8 @@ H3_DEFAULT_UNPRODUCTIVE_FRAMES	alias	http3.UNPRODUCTIVE_FRAMES
 H3_DEFAULT_UNPRODUCTIVE_REFILL	alias	http3.UNPRODUCTIVE_REFILL
 H3_Early_Policy	type	#type proc(request: ^H3_Request, user: rawptr) -> bool
 H3_Exchange	struct	struct
-H3_Handler	type	#type proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result
+H3_Handler	type	#type proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
 H3_Idle_Config	alias	http3_api.Idle_Config
-H3_Listener	struct	struct
-H3_Listener_Config	struct	struct
 H3_MAX_RECEIVE_BUFFER_BYTES	alias	http3.LISTENER_RECEIVE_BUFFER_MAX
 H3_MAX_REQUEST_STREAMS	alias	http3.MAX_REQUEST_STREAMS
 H3_MAX_RESPONSE_HEAD_BYTES	alias	http3_api.CLIENT_HEAD_BYTES
@@ -169,6 +167,8 @@ H3_RECEIVE_BUFFER_OFF	alias	http3.LISTENER_RECEIVE_BUFFER_OFF
 H3_Request	struct	struct
 H3_Request_Phases	alias	http3_api.Request_Phase_Policy
 H3_Response	struct	struct
+H3_Server	struct	struct
+H3_Server_Config	struct	struct
 H3_Server_Tunnel	struct	struct
 H3_Server_Tunnel_Step	type	#type proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resume_Result
 H3_Stream_Id	struct	struct
@@ -526,22 +526,21 @@ h3_exchange_resume	proc	proc(x: ^H3_Exchange) -> Resume_Result
 h3_exchange_sent	proc	proc(x: ^H3_Exchange) -> (on_wire: bool, response_started: bool)
 h3_exchange_trailers	proc	proc(x: ^H3_Exchange) -> []http.Header
 h3_exchange_write	proc	proc(x: ^H3_Exchange, data: []u8) -> (int, Error)
-h3_listener_begin	proc	proc(l: ^H3_Listener, task: ^Task, config: H3_Listener_Config, handler: H3_Handler, user: rawptr) -> Error
-h3_listener_cancel	proc	proc(l: ^H3_Listener) -> Resume_Result
-h3_listener_destroy	proc	proc(l: ^H3_Listener)
-h3_listener_failure	proc	proc(l: ^H3_Listener) -> Error
-h3_listener_open_requests	proc	proc(l: ^H3_Listener) -> int
-h3_listener_port	proc	proc(l: ^H3_Listener) -> int
-h3_listener_resume	proc	proc(l: ^H3_Listener) -> Resume_Result
-h3_listener_shutdown	proc	proc(l: ^H3_Listener, deadline: Deadline)
-h3_listener_wake	proc	proc(l: ^H3_Listener)
 h3_pool_destroy	proc	proc(p: ^H3_Pool) -> Error
 h3_pool_init	proc	proc(p: ^H3_Pool, config: H3_Pool_Config) -> Error
-h3_request_defer	proc	proc(l: ^H3_Listener, id: H3_Stream_Id) -> (Deferred_Producer, Error)
-h3_request_read	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, buffer: []u8) -> (int, Error)
-h3_request_trailers	proc	proc(l: ^H3_Listener, id: H3_Stream_Id) -> []http.Header
-h3_respond	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, x: ^Exchange_Body) -> Error
-h3_response_min_rate	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, rate: int) -> Error
+h3_request_defer	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> (Deferred_Producer, Error)
+h3_request_read	proc	proc(l: ^H3_Server, id: H3_Stream_Id, buffer: []u8) -> (int, Error)
+h3_request_trailers	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> []http.Header
+h3_respond	proc	proc(l: ^H3_Server, id: H3_Stream_Id, x: ^Exchange_Body) -> Error
+h3_response_min_rate	proc	proc(l: ^H3_Server, id: H3_Stream_Id, rate: int) -> Error
+h3_server_begin	proc	proc(l: ^H3_Server, task: ^Task, config: H3_Server_Config, handler: H3_Handler, user: rawptr) -> Error
+h3_server_cancel	proc	proc(l: ^H3_Server) -> Resume_Result
+h3_server_destroy	proc	proc(l: ^H3_Server)
+h3_server_failure	proc	proc(l: ^H3_Server) -> Error
+h3_server_open_requests	proc	proc(l: ^H3_Server) -> int
+h3_server_port	proc	proc(l: ^H3_Server) -> int
+h3_server_resume	proc	proc(l: ^H3_Server) -> Resume_Result
+h3_server_shutdown	proc	proc(l: ^H3_Server, deadline: Deadline)
 h3_server_tunnel_attach	proc	proc(t: ^H3_Server_Tunnel, step: H3_Server_Tunnel_Step, user: rawptr)
 h3_server_tunnel_finish	proc	proc(t: ^H3_Server_Tunnel) -> Error
 h3_server_tunnel_read	proc	proc(t: ^H3_Server_Tunnel, buffer: []u8) -> (int, Error)
@@ -550,7 +549,8 @@ h3_server_tunnel_reset	proc	proc(t: ^H3_Server_Tunnel, code: u64)
 h3_server_tunnel_wake_at	proc	proc(t: ^H3_Server_Tunnel, deadline: Deadline)
 h3_server_tunnel_writable	proc	proc(t: ^H3_Server_Tunnel) -> int
 h3_server_tunnel_write	proc	proc(t: ^H3_Server_Tunnel, data: []u8) -> (int, Error)
-h3_tunnel_accept	proc	proc(l: ^H3_Listener, id: H3_Stream_Id, status: int, headers: []http.Header, out: ^H3_Server_Tunnel) -> Error
+h3_server_wake	proc	proc(l: ^H3_Server)
+h3_tunnel_accept	proc	proc(l: ^H3_Server, id: H3_Stream_Id, status: int, headers: []http.Header, out: ^H3_Server_Tunnel) -> Error
 h3_tunnel_attach	proc	proc
 h3_tunnel_destroy	proc	proc(t: ^H3_Client_Tunnel)
 h3_tunnel_failure	proc	proc(t: ^H3_Client_Tunnel) -> Error

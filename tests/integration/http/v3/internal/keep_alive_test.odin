@@ -74,7 +74,9 @@ h3_one_connection_serves_a_hundred_sequential_requests :: proc(t: ^testing.T) {
 	testing.expect_value(t, server.listener.admitted, u64(1))
 	connections, used := 0, 0
 
-	for peer in server.listener.peers {
+	for c in server.listener.peers {
+		peer := live_of(c)
+
 		if peer == nil {
 			continue
 		}

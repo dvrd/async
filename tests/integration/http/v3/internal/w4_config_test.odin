@@ -88,7 +88,7 @@ w4_listener_config_is_refused_or_serves :: proc(t: ^testing.T) {
 
 	for c in cases {
 		store := retry_test_store(t)
-		probe := new(Listener)
+		probe := new(Server)
 		probe.config = c.config
 		probe.config.endpoint = {net.IP4_Loopback, c.config.endpoint.port}
 		probe.config.get_certificate = h3_test_get_certificate
@@ -201,7 +201,7 @@ w4_live_listen_config :: proc(t: ^testing.T) {
 	free(zero)
 	live_close(nil)
 	testing.expect(t, !live_step(nil))
-	listener: Listener
+	listener: Server
 	testing.expect(t, !listener_step(&listener))
 	testing.expect(t, !listener_pending(&listener))
 	listener_drain(&listener)
@@ -212,7 +212,7 @@ w4_live_listen_config :: proc(t: ^testing.T) {
 	_, ok := listener_listen(nil)
 	testing.expect(t, !ok)
 	// Listen twice; listen after close.
-	twice := new(Listener)
+	twice := new(Server)
 	defer free(twice)
 	twice.config = {
 		endpoint    = {net.IP4_Loopback, 0},
@@ -490,7 +490,7 @@ w4_client_allocator_discipline :: proc(t: ^testing.T) {
 }
 
 W4_Server :: struct {
-	listener: Listener,
+	listener: Server,
 	lock:     sync.Mutex,
 	stop:     bool,
 	calls:    int,

@@ -338,7 +338,7 @@ H3_Client_Error :: http3_api.Client_Error
 
 // ---- quic (shared:async/quic) ----
 // Retry tokens and stateless reset secrets a listener host keeps across
-// listeners (H3_Listener_Config).
+// listeners (H3_Server_Config).
 
 QUIC_Retry_Tokens :: quic_api.Retry_Tokens
 QUIC_Retry_Token_Error :: quic_api.Retry_Token_Error

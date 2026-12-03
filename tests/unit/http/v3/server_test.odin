@@ -249,7 +249,7 @@ handshake_release_count :: proc(user: rawptr) {
 // reserves nothing. A hook that allows sets the reservation.
 @(test)
 listener_handshake_admit_is_optional :: proc(t: ^testing.T) {
-	s: Listener
+	s: Server
 	reserved := false
 	testing.expect(t, listener_may_admit(&s, &reserved), "no hook admits")
 	testing.expect(t, !reserved, "no hook reserves nothing")
@@ -462,13 +462,14 @@ h3_request_stream_limit_is_configured_and_advertised :: proc(t: ^testing.T) {
 // the one before it. One that has gone quiet is given up.
 @(test)
 h3_full_table_keeps_a_validated_handshake_in_progress :: proc(t: ^testing.T) {
-	s := new(Listener)
+	s := new(Server)
 	defer free(s)
 	peers := [2]^Live{new(Live), new(Live)}
 	defer free(peers[0])
 	defer free(peers[1])
 	touched := [2]time.Time{time.now(), time.now()}
-	s.peers = peers[:]
+	conns := [2]^quic.Server_Conn{&peers[0].conn, &peers[1].conn}
+	s.peers = conns[:]
 	s.touched = touched[:]
 	peers[0].retry.validated = true
 	peers[1].validated = true

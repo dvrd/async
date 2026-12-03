@@ -70,7 +70,7 @@ E2E_Call :: struct {
 }
 
 E2E :: struct {
-	listener:                               Listener,
+	listener:                               Server,
 	lock:                                   sync.Mutex,
 	stop:                                   bool,
 	worker:                                 ^thread.Thread,
@@ -460,7 +460,9 @@ e2e_worker :: proc(f: ^E2E) {
 		sync.lock(&f.lock)
 		listener_step(&f.listener)
 
-		for peer in f.listener.peers {
+		for c in f.listener.peers {
+			peer := live_of(c)
+
 			if peer != nil && peer.dead && peer.graceful && f.graceful_closes < len(f.graceful_peers) {
 				seen := false
 
@@ -712,7 +714,9 @@ e2e_snapshot :: proc(f: ^E2E, pool: ^Pool) -> E2E_Idle {
 
 	sync.lock(&f.lock)
 
-	for peer in f.listener.peers {
+	for c in f.listener.peers {
+		peer := live_of(c)
+
 		if peer == nil {
 			continue
 		}

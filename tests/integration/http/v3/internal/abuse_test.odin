@@ -16,7 +16,7 @@ import "core:time"
 
 @(private = "file")
 Abuse_Server :: struct {
-	listener: Listener,
+	listener: Server,
 	stop:     bool,
 	calls:    int,
 	releases: int,
@@ -193,7 +193,7 @@ abuse_get :: proc(c: ^Client, id: u64, target: string) -> bool {
 }
 
 @(private = "file")
-abuse_held :: proc(s: ^Listener) -> int {
+abuse_held :: proc(s: ^Server) -> int {
 	held := 0
 	for p in s.peers {
 		if p != nil && p.adopted && !p.dead {
@@ -216,7 +216,7 @@ abuse_strangers :: proc(t: ^testing.T, sender: net.UDP_Socket, port, count: int,
 }
 
 @(private = "file")
-abuse_retries :: proc(server: ^Listener, sender: net.UDP_Socket) -> int {
+abuse_retries :: proc(server: ^Server, sender: net.UDP_Socket) -> int {
 	count := 0
 	for {
 		packet: [4096]u8
@@ -365,7 +365,7 @@ h3_initial_flood_does_not_evict_a_real_handshake :: proc(t: ^testing.T) {
 h3_young_handshake_is_not_displaced_by_an_unproven_newcomer :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	listener := new(Listener)
+	listener := new(Server)
 	defer free(listener)
 	listener.config = {
 		endpoint          = {net.IP4_Loopback, 0},
@@ -415,10 +415,10 @@ h3_young_handshake_is_not_displaced_by_an_unproven_newcomer :: proc(t: ^testing.
 // F2 (ii): without retry, the listener answers Initials with a Retry of its
 // own once unvalidated handshakes hold more than half its table.
 @(test)
-h3_listener_challenges_under_pressure_without_retry :: proc(t: ^testing.T) {
+h3_server_challenges_under_pressure_without_retry :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	listener := new(Listener)
+	listener := new(Server)
 	defer free(listener)
 	listener.config = {
 		endpoint          = {net.IP4_Loopback, 0},
@@ -697,8 +697,10 @@ h3_connection_with_periodic_requests_stays_open :: proc(t: ^testing.T) {
 
 // The request's slot on its connection: held (not released) or gone.
 @(private = "file")
-abuse_slot_held :: proc(s: ^Listener, id: u64) -> (held, alive: bool) {
-	for p in s.peers {
+abuse_slot_held :: proc(s: ^Server, id: u64) -> (held, alive: bool) {
+	for c in s.peers {
+		p := live_of(c)
+
 		if p == nil || !p.adopted || p.dead {
 			continue
 		}
@@ -1117,7 +1119,7 @@ h3_foreign_token_is_taken_as_no_token :: proc(t: ^testing.T) {
 	}
 	for mode in ([]Mode{{0, nil}, {-1, nil}, {8, &tokens}}) {
 		store := retry_test_store(t)
-		listener := new(Listener)
+		listener := new(Server)
 		listener.config = {
 			endpoint          = {net.IP4_Loopback, 0},
 			get_certificate       = h3_test_get_certificate,
@@ -1156,7 +1158,7 @@ h3_foreign_token_is_taken_as_no_token :: proc(t: ^testing.T) {
 h3_foreign_token_under_pressure_gets_a_fresh_retry :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	listener := new(Listener)
+	listener := new(Server)
 	defer free(listener)
 	listener.config = {
 		endpoint          = {net.IP4_Loopback, 0},
@@ -1243,7 +1245,7 @@ h3_eviction_spares_a_response_in_transit :: proc(t: ^testing.T) {
 		listener_step(&server.listener)
 		thread.yield()
 	}
-	p := server.listener.peers[0]
+	p := live_of(server.listener.peers[0])
 	testing.expect(t, p != nil && live_requests_in_flight(p), "the response in the transport is in flight")
 	newcomer := new(Abuse_Newcomer)
 	defer free(newcomer)
@@ -1395,7 +1397,7 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 	defer free(pool)
 	defer pool_close(pool)
 	c := abuse_connect(t, server, pool, port, roots)
-	p := server.listener.peers[0]
+	p := live_of(server.listener.peers[0])
 	assert(p != nil && p.adopted)
 	// The setup request is done once its response is acknowledged.
 	start := time.now()
@@ -1608,7 +1610,9 @@ close_worker :: proc(s: ^Close_Server) {
 	for !sync.atomic_load(&s.stop) {
 		listener_step(&s.listener)
 		if !s.closed && sync.atomic_load(&s.calls) > 0 {
-			for peer in s.listener.peers {
+			for c in s.listener.peers {
+				peer := live_of(c)
+
 				if peer != nil && peer.adopted && !peer.dead {
 					live_close_notify(peer, s.code)
 					peer.reason = "test close"
@@ -2024,7 +2028,7 @@ h3_closed_connection_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	peer: ^Live
 	for p in server.listener.peers {
 		if p != nil && p.adopted {
-			peer = p
+			peer = live_of(p)
 		}
 	}
 	if !testing.expect(t, peer != nil) {
@@ -2057,7 +2061,7 @@ h3_closed_connection_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	testing.expectf(t, closed && application && code == u64(Error_Code.H3_Internal_Error), "peer close: %v %v %#x", closed, application, code)
 	still := false
 	for p in server.listener.peers {
-		still ||= p == peer
+		still ||= live_of(p) == peer
 	}
 	testing.expect(t, still, "the closing connection left its slot early")
 	testing.expect_value(t, listener_occupied(&server.listener), 0)
@@ -2076,8 +2080,10 @@ h3_closed_connection_resends_its_close_until_drained :: proc(t: ^testing.T) {
 // The response account of the request on stream id, and whether its
 // response has waited on the peer yet.
 @(private = "file")
-abuse_response_rate :: proc(s: ^Listener, id: u64) -> (charged: time.Duration, started: bool) {
-	for p in s.peers {
+abuse_response_rate :: proc(s: ^Server, id: u64) -> (charged: time.Duration, started: bool) {
+	for c in s.peers {
+		p := live_of(c)
+
 		if p == nil || !p.adopted || p.dead {
 			continue
 		}

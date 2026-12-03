@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### The HTTP/3 server is `H3_Server`; the UDP socket is `quic.Listener`
+
+`H3_Listener`, `H3_Listener_Config` and every `h3_listener_*` procedure are `H3_Server`, `H3_Server_Config` and `h3_server_*`. `Server_Config.http3` and the handler take the new names. The capsule type is `http3.Server`: it holds the handler and one `Live` per connection. The bound UDP socket, the connection-id table, Retry, version negotiation and the stateless reset are `quic.Listener` (`listener_listen`, `listener_step`). A `Live` starts with the QUIC connection (`quic.Server_Conn`) the listener demuxes. **Hosts check:** rename the facade. A host that reached into `http3.Listener` uses `http3.Server`. Nothing about a request or a response changes.
+
 ### `Server_Config.max_encoders` caps the encoders a server's handlers run
 
 New: `Server_Config.max_encoders` (zero is `CODING_DEFAULT_MAX_ENCODERS`, 16; negative turns the cap off, as `max_handshakes` does) and `request_coding_limit(r)`, which gives a handler the server's `Coding_Limit` (nil when off). The server leaves content coding to the host, so the cap counts the encoders the handlers run through it: pass it as `coding_encode_smaller(..., limit = request_coding_limit(r))` or `Body_Encoder_Config.limit`, and send the body unencoded when the call returns nil or init `.Capacity`. **Hosts check:** a host that compresses responses passes the limit on each encode, and with `request_allocator(r)` its scratch is charged as well.

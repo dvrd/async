@@ -1348,7 +1348,7 @@ ws_tunnel_entry_points_check_the_task_first :: proc(t: ^testing.T) {
 	testing.expect_value(t, accepted, .Wrong_Task)
 	testing.expect(t, s._self == nil, "ws_accept_h2 left the session alone")
 
-	l: H3_Listener
+	l: H3_Server
 	l._task = &other
 	h3_request := H3_Request{method = "CONNECT", protocol = "websocket", authority = "example.com", path = "/"}
 	_, accepted = ws_accept_h3(&l, &h3_request, {}, &s, {})

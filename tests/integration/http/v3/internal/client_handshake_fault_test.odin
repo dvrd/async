@@ -133,7 +133,7 @@ handshake_fault_payload :: proc(fault: Handshake_Fault, dst: []u8) -> (n: int, c
 }
 
 Fault_Peer :: struct {
-	listener:       Listener,
+	listener:       Server,
 	probe:          Retry_Probe,
 	socket:         net.UDP_Socket,
 	server, client: net.Endpoint,
@@ -170,7 +170,9 @@ Fault_Peer :: struct {
 }
 
 fault_peer_live :: proc(p: ^Fault_Peer) -> ^Live {
-	for s in p.listener.peers {
+	for c in p.listener.peers {
+		s := live_of(c)
+
 		if s != nil && s.installed {
 			return s
 		}

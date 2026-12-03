@@ -27,8 +27,8 @@ e2e_shutdown_hook :: proc(f: ^E2E) {
 
 	switch h.mode {
 	case .Peer_Goaway:
-		for peer in f.listener.peers {
-			if peer != nil {
+		for c in f.listener.peers {
+			if peer := live_of(c); peer != nil {
 				_ = live_begin_shutdown(peer)
 			}
 		}
@@ -46,11 +46,11 @@ e2e_shutdown_hook :: proc(f: ^E2E) {
 e2e_shutdown_holds :: proc(peer: ^Live) -> bool {
 	return !peer.dead && peer.transport.phase != .Draining && peer.transport.phase != .Closed
 }
-e2e_shutdown_held :: proc(s: ^Listener) -> int {
+e2e_shutdown_held :: proc(s: ^Server) -> int {
 	count := 0
 
-	for peer in s.peers {
-		if peer != nil && e2e_shutdown_holds(peer) {
+	for c in s.peers {
+		if peer := live_of(c); peer != nil && e2e_shutdown_holds(peer) {
 			count += 1
 		}
 	}
@@ -185,7 +185,8 @@ e2e_shutdown_case :: proc(t: ^testing.T, mode: E2E_Shutdown_Mode, in_flight: boo
 	peers := e2e_shutdown_held(&f.listener)
 	draining := 0
 
-	for peer in f.listener.peers {
+	for c in f.listener.peers {
+		peer := live_of(c)
 		if peer == nil || !e2e_shutdown_holds(peer) {
 			continue
 		}

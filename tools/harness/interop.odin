@@ -1079,7 +1079,7 @@ interop_zero_rtt :: proc(work: string, report: ^j.Object) {
 	native := join(work, "native")
 	interop_matrix_build(report, source, native, work, true, 120*time.Second)
 	// Families name client/server: nativeHTTP3 is the http/v3 pool as a client
-	// and the async H3_Listener as a server.
+	// and the async H3_Server as a server.
 	for family in ([]string{"nativeHTTP3/ngtcp2", "ngtcp2/nativeHTTP3", "nativeHTTP3/nativeHTTP3"}) {
 		scenarios: []string
 		switch family {

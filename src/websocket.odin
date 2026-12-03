@@ -2553,7 +2553,7 @@ ws_accept_h2 :: proc(
 // Keep returning .Waiting from the handler until request.closed, then destroy
 // s.
 ws_accept_h3 :: proc(
-	l: ^H3_Listener,
+	l: ^H3_Server,
 	request: ^H3_Request,
 	policy: WS_Accept_Policy,
 	s: ^WS_Session,

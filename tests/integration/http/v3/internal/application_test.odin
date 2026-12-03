@@ -14,7 +14,7 @@ Application_Probe :: struct {
 	stream_at, drops: int,
 }
 Application_Server :: struct {
-	listener: Listener,
+	listener: Server,
 	stop:     bool,
 }
 application_handler :: proc(user: rawptr, r: ^Server_Request, out: ^Server_Response) -> Response_Status {
@@ -274,7 +274,9 @@ application_loopback :: proc(t: ^testing.T, loss: bool, use_dynamic: bool = fals
 		testing.expect(t, uploaded.qpack.encoded_inserts > 0 && uploaded.qpack.decoded_inserts > 0)
 		observed := false
 
-		for peer in server.listener.peers {
+		for c in server.listener.peers {
+			peer := live_of(c)
+
 			if peer != nil && peer.qpack.stats.encoded_inserts > 0 && peer.qpack.stats.decoded_inserts > 0 {
 				observed = true
 				_, _, secret, _ := table_find(&peer.dec.table, "authorization", "Bearer synthetic-test")

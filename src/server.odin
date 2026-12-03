@@ -126,7 +126,7 @@ Server_Config :: struct {
 	// http3.max_connection_duration is max_connection_duration.
 	http1:             H1_Server_Config,
 	http2:             H2_Server_Config,
-	http3:             H3_Listener_Config,
+	http3:             H3_Server_Config,
 	// Accept websockets (ws_accept) over HTTP/2 and HTTP/3 too:
 	// sets http2.enable_connect_protocol and http3.enable_connect_protocol
 	// (each stays set when the caller set it), so the server advertises
@@ -222,7 +222,7 @@ Server :: struct {
 	_listener:    Socket,
 	_listening:   bool,
 	_port:        int,
-	_h3:          H3_Listener,
+	_h3:          H3_Server,
 	_h3_on:       bool,
 	_quic_port:   int,
 	// Wakes the accept task; each connection holds a retained copy, so a
@@ -264,7 +264,7 @@ Server :: struct {
 
 // Why the server stopped serving on its own (docs/errors.md, section 2): the
 // listener's fatal accept error, or the HTTP/3 listener's failure
-// (h3_listener_failure), whichever came first. One connection's failure is
+// (h3_server_failure), whichever came first. One connection's failure is
 // never the server's. nil while it serves, after a shutdown or cancel too;
 // valid until server_destroy. On the server's task, or on no task (on_done).
 server_failure :: proc(s: ^Server) -> Error {
@@ -290,7 +290,7 @@ Server_H2 :: struct {
 
 @(private)
 Server_H3 :: struct {
-	listener: ^H3_Listener,
+	listener: ^H3_Server,
 	request:  ^H3_Request,
 }
 
@@ -472,13 +472,13 @@ server_begin :: proc(s: ^Server, task: ^Task, config: Server_Config, handler: Ha
 		h3.handshake_admit = server_h3_handshake_admit
 		h3.handshake_release = server_h3_handshake_release
 		h3.handshake_user = s
-		if error := h3_listener_begin(&s._h3, task, h3, server_h3_handler, s); error != nil {
+		if error := h3_server_begin(&s._h3, task, h3, server_h3_handler, s); error != nil {
 			server_release(s)
 			return error
 		}
 
 		s._h3_on = true
-		s._quic_port = h3_listener_port(&s._h3)
+		s._quic_port = h3_server_port(&s._h3)
 	}
 
 	return {}
@@ -510,12 +510,12 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 	}
 
 	if s._h3_on {
-		if step := h3_listener_resume(&s._h3); step == .Done {
-			if failure := h3_listener_failure(&s._h3); failure != nil && s._failure == nil {
+		if step := h3_server_resume(&s._h3); step == .Done {
+			if failure := h3_server_failure(&s._h3); failure != nil && s._failure == nil {
 				s._failure = failure
 			}
 
-			h3_listener_destroy(&s._h3)
+			h3_server_destroy(&s._h3)
 			s._h3_on = false
 		} else {
 			result = server_combine(result, step)
@@ -596,8 +596,8 @@ server_shutdown :: proc(s: ^Server, deadline: Deadline) {
 }
 
 // The guard of a record that a procedure may reach from another thread
-// (server_shutdown, h2_server_shutdown, h3_listener_wake and
-// h3_listener_shutdown, h1_server_shutdown, h1_server_stats and
+// (server_shutdown, h2_server_shutdown, h3_server_wake and
+// h3_server_shutdown, h1_server_shutdown, h1_server_stats and
 // h2_server_stats). Such a call enters before it
 // reads the record and leaves when it is done. The record's release closes the
 // gate and waits for the calls inside, then zeroes the record before the gate
@@ -665,8 +665,8 @@ server_cancel :: proc(s: ^Server) -> Resume_Result {
 		}
 
 		if s._h3_on {
-			_ = h3_listener_cancel(&s._h3)
-			h3_listener_destroy(&s._h3)
+			_ = h3_server_cancel(&s._h3)
+			h3_server_destroy(&s._h3)
 			s._h3_on = false
 		}
 	}
@@ -855,7 +855,7 @@ request_content_length :: proc(r: ^Server_Request) -> i64 {
 
 // The client certificate the TLS handshake of the request's connection
 // authenticated (Accept_TLS_Config.client_auth over TCP,
-// H3_Listener_Config.client_auth over HTTP/3): authenticated, and the SHA-256
+// H3_Server_Config.client_auth over HTTP/3): authenticated, and the SHA-256
 // of the leaf certificate. The zero value over cleartext, without client_auth,
 // and when the client sent no certificate. A request that arrived as HTTP/3
 // early data sees the identity the resumed session carried.
@@ -1092,7 +1092,7 @@ request_body_min_rate :: proc(r: ^Server_Request, rate: int) -> Error {
 // client is what holds it back, in octets a second: on HTTP/1.1
 // H1_Server_Config.min_transfer_rate (h1_response_min_rate), on HTTP/2 the
 // connection's H2_Server_Config.response_min_rate (h2_response_min_rate), on
-// HTTP/3 the response's H3_Listener_Config.response_min_rate
+// HTTP/3 the response's H3_Server_Config.response_min_rate
 // (h3_response_min_rate). A negative rate turns the rule off for this
 // response, zero restores the server's; on HTTP/2 a positive rate keeps the
 // connection's, which is not measured while every open request turned it
@@ -1134,7 +1134,7 @@ response_min_rate :: proc(w: ^Server_Response, rate: int) -> Error {
 // answered by then gets 503 and the connection closes, and a response that
 // began is cut off; the request closes with .Deadline_Exceeded too. HTTP/3
 // has no such per-request deadline: .None, nothing changes; it bounds the
-// wait for the head by H3_Listener_Config.request_timeout and nothing after
+// wait for the head by H3_Server_Config.request_timeout and nothing after
 // it.
 // On the request's task; a request that already closed says why.
 response_deadline :: proc(w: ^Server_Response, deadline: Deadline) -> Error {
@@ -2057,7 +2057,7 @@ server_drain :: proc(s: ^Server) {
 	}
 
 	if s._h3_on {
-		h3_listener_shutdown(&s._h3, s._stop)
+		h3_server_shutdown(&s._h3, s._stop)
 	}
 
 	sync.lock(&s._mutex)
@@ -2093,7 +2093,7 @@ server_release :: proc(s: ^Server) {
 	}
 
 	if s._h3_on {
-		h3_listener_destroy(&s._h3)
+		h3_server_destroy(&s._h3)
 		s._h3_on = false
 	}
 
@@ -2601,7 +2601,7 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 
 // HTTP/3, on the accept task: as HTTP/2.
 @(private)
-server_h3_handler :: proc(l: ^H3_Listener, request: ^H3_Request, user: rawptr) -> Resume_Result {
+server_h3_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result {
 	s := cast(^Server)user
 	rec := cast(^Server_Request)request.user
 

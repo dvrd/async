@@ -1,7 +1,7 @@
 package main
 
 // The QUIC 0-RTT interop program. As "server" it runs this library's HTTP/3
-// listener (async.H3_Listener) with session tickets, an early-data policy, Retry
+// listener (async.H3_Server) with session tickets, an early-data policy, Retry
 // tokens or client certificates as the scenario asks, counts the requests it
 // served and how many arrived as early data, and prints READY and RESULT lines
 // for the harness. Otherwise it is the client: two requests through the http/v3
@@ -24,8 +24,8 @@ import "shared:async/tls"
 State :: struct {
 	runtime:                          async.Runtime,
 	task:                             async.Task,
-	listener:                         async.H3_Listener,
-	config:                           async.H3_Listener_Config,
+	listener:                         async.H3_Server,
+	config:                           async.H3_Server_Config,
 	begun, stopping:                  bool,
 	begin_error:                      async.Error,
 	port:                             int,
@@ -45,7 +45,7 @@ early_policy :: proc(request: ^async.H3_Request, user: rawptr) -> bool {
 	return request.method == "GET" && request.path == "/allow"
 }
 
-handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: rawptr) -> async.Resume_Result {
+handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawptr) -> async.Resume_Result {
 	s := cast(^State)user
 	q := cast(^Reply)request.user
 	if q == nil {
@@ -84,9 +84,9 @@ server_resume :: proc(data: rawptr) -> async.Resume_Result {
 	s := cast(^State)data
 	if !s.begun {
 		s.begun = true
-		s.begin_error = async.h3_listener_begin(&s.listener, &s.task, s.config, handler, s)
+		s.begin_error = async.h3_server_begin(&s.listener, &s.task, s.config, handler, s)
 		if s.begin_error == nil {
-			s.port = async.h3_listener_port(&s.listener)
+			s.port = async.h3_server_port(&s.listener)
 		}
 		sync.post(&s.ready)
 		if s.begin_error != nil {
@@ -96,10 +96,10 @@ server_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if intrinsics.atomic_load(&s.stop) && !s.stopping {
 		// Let the last response reach the client, as a drain does.
 		s.stopping = true
-		async.h3_listener_shutdown(&s.listener, async.deadline_after(&s.runtime, time.Second))
+		async.h3_server_shutdown(&s.listener, async.deadline_after(&s.runtime, time.Second))
 	}
 
-	return async.h3_listener_resume(&s.listener)
+	return async.h3_server_resume(&s.listener)
 }
 
 server_done :: proc(data: rawptr) {
@@ -191,7 +191,7 @@ server :: proc(directory, scenario: string) {
 		time.sleep(5 * time.Millisecond)
 	}
 	intrinsics.atomic_store(&state.stop, true)
-	async.h3_listener_wake(&state.listener)
+	async.h3_server_wake(&state.listener)
 	assert(sync.sema_wait_with_timeout(&state.done, 10 * time.Second))
 	assert(async.wait_idle(r) == nil)
 	async.shutdown(r)

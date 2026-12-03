@@ -1394,7 +1394,7 @@ ws_h2_server_idle_timeout_fires_without_traffic :: proc(t: ^testing.T) {
 WSE_H3_Server :: struct {
 	r:           ^async.Runtime,
 	task:        async.Task,
-	listener:    async.H3_Listener,
+	listener:    async.H3_Server,
 	store:       ^async.Certificate,
 	config:      async.WS_Session_Config,
 	port:        int,
@@ -1419,15 +1419,15 @@ wse_h3_server_resume :: proc(data: rawptr) -> async.Resume_Result {
 	s := cast(^WSE_H3_Server)data
 	if !s.begun {
 		s.begun = true
-		config := async.H3_Listener_Config {
+		config := async.H3_Server_Config {
 			endpoint                = {net.IP4_Loopback, 0},
 			get_certificate         = e2e_certificate,
 			get_certificate_user    = s.store,
 			enable_connect_protocol = true,
 		}
-		s.begin_error = async.h3_listener_begin(&s.listener, &s.task, config, wse_h3_handler, s)
+		s.begin_error = async.h3_server_begin(&s.listener, &s.task, config, wse_h3_handler, s)
 		if s.begin_error == nil {
-			s.port = async.h3_listener_port(&s.listener)
+			s.port = async.h3_server_port(&s.listener)
 		}
 		sync.post(&s.ready)
 		if s.begin_error != nil {
@@ -1435,14 +1435,14 @@ wse_h3_server_resume :: proc(data: rawptr) -> async.Resume_Result {
 		}
 	}
 	if sync.atomic_load(&s.stop) {
-		async.h3_listener_destroy(&s.listener)
+		async.h3_server_destroy(&s.listener)
 		return .Done
 	}
 
-	return async.h3_listener_resume(&s.listener)
+	return async.h3_server_resume(&s.listener)
 }
 
-wse_h3_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: rawptr) -> async.Resume_Result {
+wse_h3_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawptr) -> async.Resume_Result {
 	s := cast(^WSE_H3_Server)user
 	q := cast(^WSE_H3_Request)request.user
 	if q == nil {
@@ -1568,7 +1568,7 @@ wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, cli
 		async.cert_pool_destroy(&roots)
 	}
 	sync.atomic_store(&server.stop, true)
-	async.h3_listener_wake(&server.listener)
+	async.h3_server_wake(&server.listener)
 	testing.expect(t, sync.sema_wait_with_timeout(&server.done, 10 * time.Second), "the listener retired")
 	end_runtime(t, r)
 	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")

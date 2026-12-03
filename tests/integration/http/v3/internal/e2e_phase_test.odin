@@ -26,7 +26,9 @@ e2e_phase_watch :: proc(f: ^E2E) {
 
 	now := transport_now()
 
-	for peer in f.listener.peers {
+	for c in f.listener.peers {
+		peer := live_of(c)
+
 		if peer == nil {
 			continue
 		}
@@ -86,8 +88,8 @@ e2e_phase_budgets :: proc(f: ^E2E, phases: Request_Phase_Policy, request_timeout
 	sync.lock(&f.lock)
 	defer sync.unlock(&f.lock)
 
-	for peer in f.listener.peers {
-		if peer != nil {
+	for c in f.listener.peers {
+		if peer := live_of(c); peer != nil {
 			peer.config.request_phases = phases
 			peer.config.request_timeout = request_timeout
 		}
@@ -525,7 +527,9 @@ e2e_phase_stall :: proc(f: ^E2E) {
 		return
 	}
 
-	for peer in f.listener.peers {
+	for c in f.listener.peers {
+		peer := live_of(c)
+
 		if peer == nil {
 			continue
 		}

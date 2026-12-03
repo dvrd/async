@@ -20,7 +20,7 @@ import "core:time"
 import "shared:async/tls"
 
 Trailer_Server :: struct {
-	listener: Listener,
+	listener: Server,
 	stop:     bool,
 	bad:      int,
 	good:     int,
@@ -50,7 +50,7 @@ trailer_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Serv
 
 	for p in s.listener.peers {
 		if p != nil && uintptr(r) >= uintptr(p) && uintptr(r) < uintptr(p) + size_of(Live) {
-			live = p
+			live = live_of(p)
 		}
 	}
 

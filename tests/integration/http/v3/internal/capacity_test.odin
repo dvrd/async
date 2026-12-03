@@ -95,7 +95,7 @@ capacity_job :: proc(j: ^Capacity_Job) {
 // Linux kernel caps that at 208 KiB (net.core.rmem_max), so the test does not
 // count on the grant.
 @(test)
-h3_listener_admits_more_than_eight_live_clients_with_explicit_bound :: proc(t: ^testing.T) {
+h3_server_admits_more_than_eight_live_clients_with_explicit_bound :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	probe: Retry_Probe
@@ -308,7 +308,7 @@ h3_pinned_websocket_lane_serves_requests_past_the_old_stream_lifetime :: proc(t:
 }
 
 @(test)
-h3_listener_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing.T) {
+h3_server_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	probe: Retry_Probe

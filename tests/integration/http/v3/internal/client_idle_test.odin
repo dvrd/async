@@ -26,7 +26,7 @@ import "shared:async/tls"
 CLIENT_IDLE :: 400 * time.Millisecond
 
 Idle_Server :: struct {
-	listener:   Listener,
+	listener:   Server,
 	stop:       bool,
 	// The slow response is held until release is set, with PINGs every
 	// ping_every meanwhile.

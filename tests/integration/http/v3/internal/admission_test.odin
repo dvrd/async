@@ -30,7 +30,7 @@ ADMISSION_WAIT :: 5 * time.Second
 
 // Reads what the listener sent to sender and counts the Retry packets among it.
 @(private = "file")
-admission_retries :: proc(server: ^Listener, sender: net.UDP_Socket) -> int {
+admission_retries :: proc(server: ^Server, sender: net.UDP_Socket) -> int {
 	count := 0
 
 	for {
@@ -132,10 +132,10 @@ h3_full_table_evicts_an_unfinished_handshake_for_a_new_client :: proc(t: ^testin
 }
 
 @(test)
-h3_listener_limits_connections_per_address :: proc(t: ^testing.T) {
+h3_server_limits_connections_per_address :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
-	listener := new(Listener)
+	listener := new(Server)
 	defer free(listener)
 	listener.config = {
 		endpoint                    = {net.IP4_Loopback, 0},
@@ -164,7 +164,7 @@ h3_listener_limits_connections_per_address :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener_occupied(listener), 2)
 	testing.expect_value(t, listener.refused_address, u64(3))
 	testing.expect_value(t, listener.evicted, u64(0))
-	bad := new(Listener)
+	bad := new(Server)
 	defer free(bad)
 	bad.config = {
 		endpoint                    = {net.IP4_Loopback, 0},

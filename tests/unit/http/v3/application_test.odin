@@ -1004,9 +1004,9 @@ qpack_cancel_feedback_backpressure_releases_application_and_preserves_other_requ
 	testing.expect_value(t, string(unrelated.response.body), "unrelated request survives")
 	testing.expect_value(t, probe.handled, 1)
 	live_release(server, unrelated)
-	listener := Listener {
-		peers = []^Live{server},
-	}
+	server.conn.user = server
+	listener: Server
+	listener.peers = []^quic.Server_Conn{&server.conn}
 
 	// The full feedback prefix was accepted by Core; the cancellation is still
 	// pending and independently keeps drain alive after both applications retire.

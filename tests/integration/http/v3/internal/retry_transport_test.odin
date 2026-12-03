@@ -17,7 +17,7 @@ Retry_Probe :: struct {
 	calls: int,
 }
 Retry_Server :: struct {
-	listener: Listener,
+	listener: Server,
 	stop:     bool,
 }
 retry_test_store :: proc(t: ^testing.T) -> ^tls.Certificate {
@@ -297,7 +297,7 @@ h3_retry_invalid_tokens_never_allocate_peer_state :: proc(t: ^testing.T) {
 	tokens: quic.Retry_Tokens
 	retry_test_tokens(&tokens)
 	defer quic.retry_tokens_destroy(&tokens)
-	server := new(Listener)
+	server := new(Server)
 	defer free(server)
 	server.config = {
 		endpoint    = {net.IP4_Loopback, 0},
@@ -383,7 +383,7 @@ h3_retry_expired_token_is_closed_with_invalid_token :: proc(t: ^testing.T) {
 	issued_at := time.to_unix_seconds(time.now()) - 100
 	assert(quic.retry_tokens_init(&tokens, secret[:], 17, 30, issued_at) == .None)
 	defer quic.retry_tokens_destroy(&tokens)
-	server := new(Listener)
+	server := new(Server)
 	defer free(server)
 	server.config = {
 		endpoint             = {net.IP4_Loopback, 0},
@@ -538,7 +538,7 @@ RETRY_TEST_SILENCE :: 100 * time.Millisecond
 // dropped: a stray can neither satisfy nor fail an assertion about the
 // listener's answer. The listener's replies come from its bound port.
 listener_reply_recv :: proc(
-	server: ^Listener,
+	server: ^Server,
 	socket: net.UDP_Socket,
 	dst: []u8,
 	loc := #caller_location,
@@ -571,7 +571,7 @@ listener_reply_recv :: proc(
 // Steps the listener until a datagram from it reaches socket, for at most
 // within.
 retry_test_poll :: proc(
-	server: ^Listener,
+	server: ^Server,
 	socket: net.UDP_Socket,
 	dst: []u8,
 	within := RETRY_TEST_SILENCE,
@@ -746,7 +746,7 @@ h3_short_original_destination_is_dropped_without_state :: proc(t: ^testing.T) {
 	for with_retry in ([2]bool{false, true}) {
 		for odcid in ([2]string{"7-bytes", "8-bytes!"}) {
 			tokens: quic.Retry_Tokens
-			server := new(Listener)
+			server := new(Server)
 			defer free(server)
 			server.config = {
 				endpoint             = {net.IP4_Loopback, 0},
@@ -784,7 +784,7 @@ h3_short_original_destination_is_dropped_without_state :: proc(t: ^testing.T) {
 			taken := false
 
 			for time.tick_diff(time.tick_now(), guard) > 0 {
-				_, consumed, _ := listener_step_once(server, true)
+				_, consumed, _ := quic.listener_step_once(&server.ln, true)
 
 				if taken && !consumed {
 					break

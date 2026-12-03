@@ -258,7 +258,7 @@ h2_earlier_picks_the_nearest_deadline :: proc(t: ^testing.T) {
 }
 
 // h2_server_shutdown keeps the first call's deadline, epoch included, as
-// server_shutdown and h3_listener_shutdown do: the drain uses it as given.
+// server_shutdown and h3_server_shutdown do: the drain uses it as given.
 @(test)
 h2_server_shutdown_keeps_the_first_deadline :: proc(t: ^testing.T) {
 	r: Runtime

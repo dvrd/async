@@ -701,7 +701,7 @@ e2e_close_under_upload_hook :: proc(f: ^E2E) {
 	live: ^Live
 	for p in f.listener.peers {
 		if p != nil && p.adopted && !p.dead {
-			live = p
+			live = live_of(p)
 		}
 	}
 	if live == nil {

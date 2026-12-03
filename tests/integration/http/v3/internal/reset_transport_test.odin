@@ -11,7 +11,7 @@ import "core:thread"
 import "core:time"
 
 Reset_Server :: struct {
-	listener:                          Listener,
+	listener:                          Server,
 	stop, forget, forgotten, captured: bool,
 	// The worker moves the adopted connection onto a fresh client-issued ID,
 	// then records the token of that ID (in use) and of one still unused.
@@ -33,11 +33,13 @@ reset_test_release :: proc(user: rawptr, r: ^Server_Request) {
 reset_test_worker :: proc(s: ^Reset_Server) {
 	for !sync.atomic_load(&s.stop) {
 		if sync.atomic_load(&s.forget) && !sync.atomic_load(&s.forgotten) {
-			for &p in s.listener.peers {
+			for &c in s.listener.peers {
+				p := live_of(c)
+
 				if p != nil {
 					live_close(p)
 					free(p, s.listener.allocator)
-					p = nil
+					c = nil
 				}
 			}
 
@@ -223,7 +225,7 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	testing.expect_value(t, server.releases, 2)
 }
 @(test)
-h3_listener_detects_unknown_prefix_reset_of_id_in_use_and_releases_request_once :: proc(t: ^testing.T) {
+h3_server_detects_unknown_prefix_reset_of_id_in_use_and_releases_request_once :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	secrets: quic.Reset_Secrets

@@ -25,7 +25,7 @@ Connect_Fault :: enum {
 }
 
 Connect_Server :: struct {
-	listener:  Listener,
+	listener:  Server,
 	stop:      bool,
 	fault:     Connect_Fault,
 	rewritten: int,
@@ -84,7 +84,9 @@ connect_server_run :: proc(s: ^Connect_Server) {
 	for !sync.atomic_load(&s.stop) {
 		listener_step(&s.listener)
 
-		peers: for p in s.listener.peers {
+		peers: for c in s.listener.peers {
+			p := live_of(c)
+
 			if p == nil || p.control.sent > 0 || p.control.n == 0 {
 				continue
 			}

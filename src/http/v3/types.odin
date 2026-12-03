@@ -274,22 +274,7 @@ pool_init :: proc(p: ^Pool, config: Pool_Config = {}, allocator := context.alloc
 // Unknown versions use only invariant fields. No TLS/peer state is allocated,
 // and a response is smaller than the admitted 1200-byte request datagram.
 version_negotiation_reply :: proc(socket: net.UDP_Socket, peer: net.Endpoint, datagram: []u8) -> bool {
-	inv, e := quic.invariant_decode(datagram)
-
-	if e != .None || !inv.long_header || inv.version == 0 || inv.version == 1 || len(datagram) < 1200 {
-		return false
-	}
-
-	packet: [7 + 255 + 255 + 4]u8
-	n, error := quic.version_negotiation_encode(packet[:], inv.source_id, inv.destination_id, []u32{ 1 })
-
-	if error != .None {
-		return false
-	}
-
-	written, se := net.send_udp(socket, packet[:n], peer)
-
-	return se == nil && written == n
+	return quic.version_negotiation_reply(socket, peer, datagram)
 }
 
 client_receive_version_negotiation :: proc(c: ^Client, view: quic.Packet_View) -> bool {

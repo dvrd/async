@@ -30,7 +30,7 @@ Conformance_Case :: enum {
 }
 
 Conformance_Relay :: struct {
-	listener:       Listener,
+	listener:       Server,
 	probe:          Retry_Probe,
 	socket:         net.UDP_Socket,
 	server, client: net.Endpoint,

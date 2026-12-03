@@ -10,7 +10,7 @@ import "core:thread"
 import "core:time"
 
 Peer_Close_Server :: struct {
-	listener:                            Listener,
+	listener:                            Server,
 	stop:                                bool,
 	polls, releases:                     int,
 	mode:                                Peer_Close_Mode,
@@ -127,7 +127,9 @@ peer_close_worker :: proc(s: ^Peer_Close_Server) {
 			listener_step(&s.listener)
 
 			if s.mode != .Timer && sync.atomic_load(&s.polls) > 0 {
-				for p in s.listener.peers {
+				for c in s.listener.peers {
+					p := live_of(c)
+
 					if p != nil && p.adopted {
 						for slot in p.in_streams {
 							if slot.dispatched && !slot.released {
@@ -374,7 +376,7 @@ h3_client_close_wire_preserves_FIN_completion_and_ignores_forgery :: proc(t: ^te
 
 @(private = "file")
 Closing_Server :: struct {
-	listener: Listener,
+	listener: Server,
 	stop:     bool,
 }
 
@@ -464,7 +466,7 @@ h3_client_closed_lane_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	peer: ^Live
 	for p in server.listener.peers {
 		if p != nil && p.adopted {
-			peer = p
+			peer = live_of(p)
 		}
 	}
 	if !testing.expect(t, c != nil && peer != nil) {

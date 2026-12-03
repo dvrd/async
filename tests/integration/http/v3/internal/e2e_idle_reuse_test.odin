@@ -32,7 +32,8 @@ E2E_IDLE_REUSE_TIMEOUT :: 30 * time.Second
 // went on talking to a lane the test takes for forgotten.
 e2e_idle_server_forget :: proc(t: ^testing.T, f: ^E2E) -> bool {
 	sync.lock(&f.lock)
-	for peer in f.listener.peers {
+	for c in f.listener.peers {
+		peer := live_of(c)
 		if peer != nil && !peer.dead {
 			peer.transport.idle.last_activity = transport_now() - 120_000
 			peer.idle.last_activity = transport_now() - 120_000

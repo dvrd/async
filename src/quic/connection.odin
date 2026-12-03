@@ -3,10 +3,9 @@
 // protection and stream bytes. 0-RTT stays refused unless a caller opts in elsewhere. This connection
 // does not enable it. There is no replay policy on this path.
 //
-// Not implemented here: version negotiation (unknown versions and Version
-// Negotiation packets are discarded), Retry, preferred address, coalesced
-// packets, multipath, and
-// more streams open at once than the bounded stream table holds. STREAM
+// Not implemented here: preferred address, coalesced packets, multipath, and
+// more streams open at once than the bounded stream table holds. Version
+// negotiation and Retry belong to the listener (listener.odin). STREAM
 // bytes and FIN/RESET are retained until acknowledged and retransmitted on loss.
 // Receive fragments are buffered inside a sliding window; consumed bytes return
 // MAX_DATA/MAX_STREAM_DATA credit. CRYPTO retries remain handshake-driver owned.

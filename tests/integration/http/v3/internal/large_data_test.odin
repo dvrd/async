@@ -10,7 +10,7 @@ import "core:thread"
 import "core:time"
 
 Raw_Body_Server :: struct {
-	listener:                            Listener,
+	listener:                            Server,
 	stop:                                bool,
 	header:                              [16]u8,
 	header_n, header_at, body_at, drops: int,
@@ -35,7 +35,9 @@ raw_body_worker :: proc(s: ^Raw_Body_Server) {
 	for !sync.atomic_load(&s.stop) {
 		listener_step(&s.listener)
 
-		for p in s.listener.peers {
+		for c in s.listener.peers {
+			p := live_of(c)
+
 			if p == nil || !p.adopted || p.dead {
 				continue
 			}
@@ -255,7 +257,7 @@ h3_independent_curl_reads_single_large_data_frame :: proc(t: ^testing.T) {
 }
 
 Large_Request_Server :: struct {
-	listener: Listener,
+	listener: Server,
 	stop:     bool,
 	calls:    int,
 	valid:    bool,

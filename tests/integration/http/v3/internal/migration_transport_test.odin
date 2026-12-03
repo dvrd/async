@@ -139,7 +139,7 @@ migration_pool_test :: proc(t: ^testing.T, ipv6: bool) {
 }
 
 Migration_Server :: struct {
-	listener:        Listener,
+	listener:        Server,
 	stop, validated: bool,
 	rebound_port:    int,
 }

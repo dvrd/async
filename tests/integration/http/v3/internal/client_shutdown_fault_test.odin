@@ -35,7 +35,7 @@ Goaway_Fault :: enum {
 }
 
 Goaway_Server :: struct {
-	listener:       Listener,
+	listener:       Server,
 	stop:           bool,
 	fault:          Goaway_Fault,
 	calls, posts:   int,
@@ -47,7 +47,7 @@ Goaway_Server :: struct {
 goaway_server_live :: proc(s: ^Goaway_Server, r: ^Server_Request) -> ^Live {
 	for p in s.listener.peers {
 		if p != nil && uintptr(r) >= uintptr(p) && uintptr(r) < uintptr(p) + size_of(Live) {
-			return p
+			return live_of(p)
 		}
 	}
 
@@ -171,7 +171,9 @@ goaway_server_run :: proc(s: ^Goaway_Server) {
 	for !sync.atomic_load(&s.stop) {
 		listener_step(&s.listener)
 
-		for p in s.listener.peers {
+		for c in s.listener.peers {
+			p := live_of(c)
+
 			if p != nil && p.shutdown.received {
 				s.client_goaway = true
 			}

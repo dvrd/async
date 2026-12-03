@@ -54,7 +54,7 @@ receive_buffer_granted :: proc(t: ^testing.T, wanted: int) -> int {
 
 // The receive buffer of a listener with receive_buffer_bytes set to wanted.
 receive_buffer_of_listener :: proc(t: ^testing.T, store: ^tls.Certificate, wanted: int) -> int {
-	l: Listener
+	l: Server
 	l.config = listener_config_default()
 	l.config.get_certificate = h3_test_get_certificate
 	l.config.get_certificate_user = store
@@ -115,7 +115,7 @@ listener_refuses_an_invalid_receive_buffer :: proc(t: ^testing.T) {
 	for invalid in ([]int{-2, min(int), LISTENER_RECEIVE_BUFFER_MAX + 1}) {
 		config.receive_buffer_bytes = invalid
 		testing.expectf(t, !live_config_valid(config), "receive_buffer_bytes %d is refused", invalid)
-		l: Listener
+		l: Server
 		l.config = config
 		_, listened := listener_listen(&l)
 		testing.expectf(t, !listened, "listener_listen refuses receive_buffer_bytes %d", invalid)

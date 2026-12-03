@@ -1708,50 +1708,6 @@ live_reset_terminal :: proc(s: ^Live) {
 	live_close(s)
 }
 
-// Listener calls this only when no admitted/draining CID matched, including
-// packets too short for packet_decode_v1. Detection precedes optional generation.
-listener_reset_unknown :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint) {
-	if len(packet) < 21 || packet[0] & 0xc0 != 0x40 {
-		return
-	}
-
-	detected := false
-
-	for p in s.peers {
-		if p != nil && p.adopted && quic.observe_unrouted_reset(&p.transport, packet) {
-			live_reset_terminal(p)
-			detected = true
-		}
-	}
-
-	if detected || s.config.reset == nil || s.draining {
-		return
-	}
-
-	inv, ie := quic.invariant_decode(packet, LIVE_SCID_LEN)
-
-	if ie == .None {
-		for p in s.peers {
-			if p == nil {
-				continue
-			}
-
-			cid := inv.destination_id
-
-			if p.adopted && quic.accepts_destination_id(&p.transport, cid) || string(cid) == string(p.scid[:]) {
-				return
-			}
-		}
-	}
-
-	response: [43]u8
-	n, e := quic.reset_packet(s.config.reset, response[:], packet, peer, reset_wall_now())
-
-	if e == .None && n > 0 {
-		_, _ = net.send_udp(s.socket, response[:n], peer)
-	}
-}
-
 // Retry is an address-validation exchange, not a new application request or TLS
 // transcript. The original ClientHello and private key survive a valid Retry.
 CLIENT_RETRY_TOKEN_CAP :: 1024
@@ -1762,15 +1718,6 @@ Client_Retry :: struct {
 	source_id:     [20]u8,
 	source_id_len: int,
 	saw_parameter: bool,
-}
-
-Live_Retry :: struct {
-	validated: bool,
-	claims:    quic.Retry_Claims,
-	// The Initial carried a Retry token of this store that authenticated but
-	// had expired: it was answered with CONNECTION_CLOSE(INVALID_TOKEN), or
-	// dropped past the refusal budget, and must not be admitted as tokenless.
-	refused:   bool,
 }
 
 // Runs before allocating peer TLS/QUIC state. A returned token that
@@ -1786,7 +1733,7 @@ retry_admit :: proc(
 	datagram_size: int,
 	reset: ^quic.Reset_Secrets = nil,
 ) -> (
-	Live_Retry,
+	quic.Retry_Admission,
 	bool,
 ) {
 	if tokens == nil {
@@ -1853,7 +1800,7 @@ retry_admit :: proc(
 	return {}, false
 }
 
-// Standalone Live also supports Retry. Listener users arrive with an already
+// Standalone Live also supports Retry. Server users arrive with an already
 // verified claim so no second challenge or token verification is necessary.
 live_retry_initial :: proc(state: ^Live, view: quic.Packet_View, datagram_size: int) -> bool {
 	if state.retry.validated &&

@@ -1,7 +1,7 @@
 package async_e2e
 
 // response_min_rate through the unified server over HTTP/3: the response
-// rule of the HTTP/3 listener (H3_Listener_Config.response_min_rate, plan
+// rule of the HTTP/3 listener (H3_Server_Config.response_min_rate, plan
 // 081) resets a response whose client does not read, and the root's
 // response_min_rate turns it off for one, as on HTTP/1.1 and HTTP/2.
 
