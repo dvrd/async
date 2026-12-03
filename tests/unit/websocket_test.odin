@@ -982,8 +982,26 @@ ws_close_timeout_runs_from_the_close_frame :: proc(t: ^testing.T) {
 // Every received byte starts the idle timeout again, a byte that does not
 // yet complete a frame included: input at two thirds of the timeout keeps the
 // session open past the first deadline, and silence after it closes with 1001.
+// The test's thread can be descheduled past the second deadline too on a
+// loaded host, after which closing is right; "open past the first deadline"
+// is therefore asserted only for a step that ended before the second deadline
+// on the runtime's clock, and an attempt whose step ended later is run again.
 @(test)
 ws_session_idle_timeout_restarts_on_input :: proc(t: ^testing.T) {
+	judged := false
+	for attempt := 0; attempt < WS_IDLE_ATTEMPTS && !judged; attempt += 1 {
+		judged = ws_idle_restart_attempt(t)
+	}
+	testing.expectf(t, judged, "none of %d attempts stepped between the two deadlines", WS_IDLE_ATTEMPTS)
+}
+
+@(private = "file")
+WS_IDLE_ATTEMPTS :: 5
+
+// One attempt of ws_session_idle_timeout_restarts_on_input. False when the
+// step between the two deadlines ended after the second one.
+@(private = "file")
+ws_idle_restart_attempt :: proc(t: ^testing.T) -> bool {
 	r: Runtime
 	ws_test_runtime(t, &r)
 	defer destroy(&r)
@@ -997,20 +1015,35 @@ ws_session_idle_timeout_restarts_on_input :: proc(t: ^testing.T) {
 	first := m.armed
 	testing.expect(t, first != {} && first == s._idle)
 	time.sleep(100 * time.Millisecond)
-	// One octet of a Ping frame's header.
+	// One octet of a Ping frame's header. It is read before the deadline is
+	// judged, so the step keeps the session open even when it ran late.
 	at := len(m.inbound)
 	ws_memory_send(&m, true, .Ping, transmute([]u8)string("x"))
 	resize(&m.inbound, at + 1)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
-	testing.expect(t, s._idle != first, "the octet moved the idle deadline")
-	time.sleep(100 * time.Millisecond)
+	second := s._idle
+	testing.expect(t, second.at > first.at, "the octet moved the idle deadline")
+	testing.expect_value(t, m.armed, second)
+
 	// Past the first deadline, within the second.
+	for !deadline_expired(&r, first) {
+		time.sleep(time.Millisecond)
+	}
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	if deadline_expired(&r, second) {
+		return false
+	}
 	testing.expect_value(t, len(m.outbound), 0)
 	testing.expect_value(t, s._phase, WS_Phase.Open)
-	time.sleep(100 * time.Millisecond)
+
+	// Silence past the second deadline closes with 1001.
+	for !deadline_expired(&r, second) {
+		time.sleep(time.Millisecond)
+	}
 	_ = ws_session_resume(&s)
 	ws_expect_close_code(t, &m, 1001)
+
+	return true
 }
 
 // Input already queued is read before the idle deadline is judged: a session
