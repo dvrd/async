@@ -463,6 +463,33 @@ ws_session_echoes_the_peers_close :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.close.peer_code, 1001)
 }
 
+// A Ping that arrives with the peer's Close, read in one pass, is answered
+// before the Close is echoed (RFC 6455 section 5.5.2: a Ping received before
+// the Close gets its Pong). The Close went first and the Pong was lost: a
+// pull-mode server that held a message read the client's Ping only once the
+// client's Close had arrived behind it.
+@(test)
+ws_session_answers_a_ping_that_arrived_with_the_close :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {})
+	defer ws_session_destroy(&s)
+
+	ws_memory_send(&m, true, .Ping, transmute([]u8)string("p1"))
+	ws_memory_send(&m, true, .Close, []u8{0x03, 0xe8})
+	m.inbound_end = true
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
+	pong, pong_payload, pong_ok := ws_memory_next(&m)
+	testing.expect(t, pong_ok && pong.opcode == .Pong && string(pong_payload) == "p1", "the Ping is answered first")
+	close, _, close_ok := ws_memory_next(&m)
+	testing.expect(t, close_ok && close.opcode == .Close, "then the Close is echoed")
+	testing.expect(t, m.close.clean, "the close is clean")
+}
+
 ws_expect_close_code :: proc(t: ^testing.T, m: ^WS_Memory, code: u16, loc := #caller_location) {
 	for {
 		header, payload, ok := ws_memory_next(m)

@@ -86,12 +86,16 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 	// a quiet second, and on a loaded host a stall bound passed while the
 	// test waited ended the connection (streams_open 0). The client reads a
 	// frame between the phases, so each starts a stall of its own.
+	app.send_buffer = async.SERVER_SEND_BUFFER
 	h2e_app_start(&app, &r, {idle_timeout = time.Minute, response_rate_grace = time.Minute, response_timeout = 8 * time.Second})
 
 	// The system's receive buffer: shrunk after the connection advertised
 	// its window, the kernel let a little more through every half second or
 	// so (TCP's probes of a closed window), and each let the server write
-	// and resume. 4 MiB is far past what both sockets hold.
+	// and resume. The server's send buffer is the unified server's: Linux
+	// grows a socket's own up to 4 MiB (tcp_wmem), which took the whole
+	// response, and the handler was done before the client stopped reading.
+	// 4 MiB is then far past what both sockets hold.
 	p := h2i_dial(app.port)
 	assert(h2i_send(p, H2I_PREFACE + H2O_SETTINGS_WIDE + H2O_WINDOW_WIDE))
 	// The server's SETTINGS, answered, so no SETTINGS deadline runs.

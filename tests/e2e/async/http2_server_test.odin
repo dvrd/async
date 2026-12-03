@@ -119,6 +119,9 @@ H2E_App :: struct {
 	config:     async.H2_Server_Config,
 	// Non-nil: connections are TLS with this configuration.
 	tls:        ^async.Accept_TLS_Config,
+	// A send buffer size each accepted socket asks for (zero: the system's),
+	// as the unified server asks for async.SERVER_SEND_BUFFER.
+	send_buffer: int,
 	listener:   net.TCP_Socket,
 	port:       int,
 	acceptor:   ^thread.Thread,
@@ -341,6 +344,9 @@ h2e_accept_loop :: proc(app: ^H2E_App) {
 			sync.unlock(&app.mu)
 			net.close(socket)
 			continue
+		}
+		if app.send_buffer > 0 {
+			_ = net.set_option(socket, .Send_Buffer_Size, app.send_buffer)
 		}
 		c := new(H2E_Conn, runtime.heap_allocator())
 		c.index = app.conn_count

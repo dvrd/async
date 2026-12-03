@@ -1,11 +1,14 @@
 package http3
 
 // A non-blocking lane takes in every datagram waiting on its socket before it
-// drives again, and acknowledges them together; and it reports more to do
-// when its pushed upload ran dry on a step, so its owner can refill it.
+// drives again, and acknowledges them together; it reports more to do when
+// its pushed upload ran dry on a step, so its owner can refill it; and a
+// pump returns within its span however long its turns take.
 
+import "core:net"
 import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
 Nb_Trickle :: struct {
@@ -183,4 +186,90 @@ nonblocking_lane_takes_in_waiting_datagrams_together :: proc(t: ^testing.T) {
 	testing.expect(t, client_pump(c) && !c.dead)
 	acks := c.transport.model.spaces[2].next_send - before_sent
 	testing.expectf(t, acks >= 1 && acks < taken, "%d packets sent for %d datagrams taken in", acks, taken)
+}
+
+// Sends the lane junk 1-RTT datagrams until stopped: its connection ID, then
+// octets that change from one to the next, so each fails authentication only
+// once the lane decrypted all of it.
+Nb_Flood :: struct {
+	to:   net.Endpoint,
+	cid:  []u8,
+	stop: bool,
+	sent: int,
+}
+
+nb_flood :: proc(f: ^Nb_Flood) {
+	socket, error := net.make_unbound_udp_socket(.IP4)
+	if error != nil {
+		return
+	}
+	defer net.close(socket)
+	junk: [1200]u8
+	junk[0] = 0x41
+	copy(junk[1:], f.cid)
+	for !sync.atomic_load(&f.stop) {
+		junk[len(f.cid) + 1] = u8(f.sent)
+		junk[len(f.cid) + 2] = u8(f.sent >> 8)
+		if _, send_error := net.send_udp(socket, junk[:], f.to); send_error == nil {
+			sync.atomic_add(&f.sent, 1)
+		}
+	}
+}
+
+// A lane under a flood of junk: one pump takes turns for CLIENT_PUMP_SPAN at
+// most, not CLIENT_PUMP_TURNS whatever they cost. Its owner checks its clocks between pumps, each check charging
+// at most a tick (http.RATE_TICK), so a pump must end well inside one: under
+// the address sanitizer the 32 turns took 1.6 s, and the facade's body idle
+// bound counted each such pump as one second.
+@(test)
+nonblocking_lane_pump_ends_within_its_span_under_a_flood :: proc(t: ^testing.T) {
+	f := new(E2E)
+	defer free(f)
+	if !e2e_start(t, f) {
+		return
+	}
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	assert(pool_init(pool, {nonblocking = true}, context.allocator) == .None)
+	defer pool_close(pool)
+	request := Client_Request {
+		method    = "GET",
+		target    = "/wait/30000",
+		authority = "synthetic.invalid",
+	}
+	x: Pool_Exchange
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+	roots := f.roots.roots[:f.roots.count]
+	begun := pool_exchange_begin(pool, &x, e2e_endpoint(f), "synthetic.invalid", request, roots, deadline, false, nil)
+	if !testing.expectf(t, begun == .None, "begin: %v", begun) {
+		return
+	}
+	defer pool_exchange_end(&x)
+	if !testing.expect(t, nb_settle(&x), "the request went out and the lane went idle") {
+		return
+	}
+	c := x.client
+	local, endpoint_error := net.bound_endpoint(c.socket)
+	assert(endpoint_error == nil)
+
+	flood := new(Nb_Flood)
+	defer free(flood)
+	flood.to = {net.IP4_Loopback, local.port}
+	flood.cid = c.scid[:c.scid_len]
+	worker := thread.create_and_start_with_poly_data(flood, nb_flood)
+	// The flood is under way: junk waits on the socket.
+	waited := time.tick_now()
+	for batch_test_queued_units(c.socket) < 64 * 1200 && time.tick_since(waited) < E2E_EXCHANGE_WAIT {
+		time.sleep(time.Millisecond)
+	}
+	began := time.tick_now()
+	alive, _ := client_pump_once(c)
+	took := time.tick_since(began)
+	sync.atomic_store(&flood.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+
+	testing.expect(t, alive, "the flooded lane lives")
+	testing.expectf(t, took < time.Second, "one pump took %v (%d junk datagrams sent)", took, flood.sent)
 }

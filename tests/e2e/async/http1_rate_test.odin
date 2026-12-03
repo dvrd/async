@@ -531,7 +531,10 @@ server_h1_rate_opt_outs :: proc(t: ^testing.T) {
 		log.infof("a trickled body with the rule off: %q after %v", answer, after)
 		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200") && strings.has_suffix(answer, "uuuuuuuuuu"), "the trickled body with the rule off was echoed: %q", answer)
 
-		body, cut, read_for := h1r_slow_read(app.port, "/stream", 128 * 1024, 500 * time.Millisecond)
+		// 32 KiB every half second: the whole response would take 64 s. At
+		// 128 KiB, the rule that fired after 16 s under the address
+		// sanitizer on a loaded host found the response read whole.
+		body, cut, read_for := h1r_slow_read(app.port, "/stream", 32 * 1024, 500 * time.Millisecond)
 		log.infof("a slow reader: %d octets, cut %v, after %v", body, cut, read_for)
 		testing.expectf(t, cut && body < H1R_STREAM_BYTES, "the slow reader was cut (%d octets)", body)
 		body, cut, read_for = h1r_slow_read(app.port, "/stream?free", 512 * 1024, 500 * time.Millisecond)

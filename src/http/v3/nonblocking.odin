@@ -16,6 +16,13 @@ import "shared:async/quic"
 
 // Pump turns client_pump_once takes before it reports more to do.
 CLIENT_PUMP_TURNS :: 32
+// How long client_pump_once turns before it reports more to do, whatever
+// turns are left. Its owner checks its clocks between calls (the facade's
+// body idle bound), and a check charges at most a tick (http.RATE_TICK) as
+// time the owner may not have run: a flood of junk took the 32 turns 1.6 s
+// under the address sanitizer, so each second and a half of silence counted
+// as one, and the bound fired three times late.
+CLIENT_PUMP_SPAN :: 100 * time.Millisecond
 // Datagrams a non-blocking lane takes in on one turn before it drives again,
 // and so acknowledges them: half the transport's received-packet window
 // (quic.K_RECV_WINDOW), which one ACK range must cover.
@@ -41,7 +48,8 @@ Pool_Exchange :: struct {
 	phase:   u8,
 }
 
-// Pumps the lane until its socket is empty or CLIENT_PUMP_TURNS turns ran.
+// Pumps the lane until its socket is empty, CLIENT_PUMP_TURNS turns ran or
+// CLIENT_PUMP_SPAN passed.
 // alive: the lane lives. idle: the socket was found empty and no request body
 // moved on the last turn, so wait (client_next_wait) before the next call;
 // otherwise call again soon.
@@ -51,8 +59,13 @@ client_pump_once :: proc(c: ^Client) -> (alive, idle: bool) {
 	}
 
 	taken := c.upload_read
+	began := time.tick_now()
 
-	for _ in 0 ..< CLIENT_PUMP_TURNS {
+	for turn in 0 ..< CLIENT_PUMP_TURNS {
+		if turn > 0 && time.tick_since(began) >= CLIENT_PUMP_SPAN {
+			break
+		}
+
 		upload, at, n, fin := c.upload_read, c.request_at, c.request_n, c.request_fin
 		_ = client_pump(c)
 
