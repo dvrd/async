@@ -311,7 +311,10 @@ The same holds on the other deadlines judged during a handshake:
   timeout): a connection reads its socket before it judges the handshake
   deadline and the idle timer, and while the socket keeps giving datagrams
   (up to `PHASE_RECEIVE_BACKLOG` in a row) those timers wait, as the request
-  phase deadlines do.
+  phase deadlines do;
+- a websocket session (`idle_timeout`, `frame_timeout`, `message_timeout`,
+  `write_timeout`, the close timeout): each step reads what the tunnel holds
+  before it judges the deadlines.
 The blocking TLS API (`tls.handshake_until`) is outside it: its transport,
 core:net's `tcp_conn_read`, fails a read whose deadline passed before it
 reads.

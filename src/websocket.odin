@@ -947,15 +947,18 @@ ws_advance :: proc(s: ^WS_Session) -> bool {
 	if s._phase == .Opening {
 		progress = ws_open_step(s)
 	}
+	// I/O before timers: the input already in the tunnel is read before the
+	// deadlines are judged, so a deadline that passed while this task was not
+	// scheduled is not charged to a peer whose octets were waiting.
 	if s._phase == .Open || s._phase == .Closing {
+		if ws_read_pump(s) {
+			progress = true
+		}
 		if ws_check_deadlines(s) {
 			progress = true
 		}
 	}
 	if s._phase == .Open || s._phase == .Closing {
-		if ws_read_pump(s) {
-			progress = true
-		}
 		if ws_write_pump(s) {
 			progress = true
 		}

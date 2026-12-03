@@ -1013,6 +1013,41 @@ ws_session_idle_timeout_restarts_on_input :: proc(t: ^testing.T) {
 	ws_expect_close_code(t, &m, 1001)
 }
 
+// Input already queued is read before the idle deadline is judged: a session
+// whose task ran only after its deadline passed, while the peer's octet waited
+// in the tunnel, takes the octet in and stays open, as the handshake and
+// HTTP/3 deadlines do (docs/configs.md). Silence past the deadline still
+// closes with 1001.
+@(test)
+ws_session_reads_queued_input_before_its_idle_deadline :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 60 * time.Second, ping_interval = -1})
+	defer ws_session_destroy(&s)
+
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	// One octet of a Ping frame's header waits, and the deadline passed before
+	// the session's task ran again.
+	at := len(m.inbound)
+	ws_memory_send(&m, true, .Ping, transmute([]u8)string("x"))
+	resize(&m.inbound, at + 1)
+	passed := Deadline{at = 1, epoch = r.epoch}
+	s._idle = passed
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	testing.expect_value(t, len(m.outbound), 0)
+	testing.expect_value(t, s._phase, WS_Phase.Open)
+	testing.expect(t, !deadline_expired(&r, s._idle), "the octet started the idle deadline again")
+
+	// Nothing more comes: the passed deadline closes with 1001.
+	s._idle = passed
+	_ = ws_session_resume(&s)
+	ws_expect_close_code(t, &m, 1001)
+}
+
 // A ping interval sends a Ping when nothing arrived for that long.
 @(test)
 ws_session_pings_a_quiet_peer :: proc(t: ^testing.T) {
