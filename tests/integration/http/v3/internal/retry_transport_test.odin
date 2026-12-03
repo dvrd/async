@@ -206,7 +206,7 @@ h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) 
 	defer os.remove(output_path)
 	output, error := os.open(output_path, {.Read, .Write, .Create, .Trunc})
 
-	if !testing.expect(t, error == nil) {
+	if !testing.expectf(t, error == nil, "open %s: %v", output_path, error) {
 		sync.atomic_store(&server.stop, true)
 		thread.join(worker)
 		return
