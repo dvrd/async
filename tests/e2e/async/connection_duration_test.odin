@@ -114,19 +114,33 @@ server_h1_max_connection_duration :: proc(t: ^testing.T) {
 }
 
 // HTTP/2: the connection sends GOAWAY at the bound while /slow is open, which
-// still finishes; a request after the bound goes to a new connection.
+// still finishes; the request begun after it goes to a new connection.
+//
+// The bound runs from the server's begin, and a request that reaches the
+// connection after it is not processed (GOAWAY with the last id before it):
+// a bound shorter than the time a loaded host takes to bring a request
+// across never serves one, and the client dials connection after connection
+// until the request's deadline. So the bound is 2 s, past any delay a loaded
+// host put between a dial and its request, and /slow waits a bound and a
+// half: whenever it arrived within the bound, it is open when the bound
+// passes. The later request begins once /slow ended, after the GOAWAY that
+// came before /slow's answer on the same connection. The deadlines are hang
+// guards.
+CD_H2_DURATION :: 2 * time.Second
+
 @(test)
 server_h2_max_connection_duration :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 90 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	h2e_runtime(&r)
 	app: H2E_App
-	h2e_app_start(&app, &r, {max_connection_duration = 100 * time.Millisecond})
+	app.slow_pause = CD_H2_DURATION + CD_H2_DURATION / 2
+	h2e_app_start(&app, &r, {max_connection_duration = CD_H2_DURATION})
 	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = app.port}, protocols = {.H2}}}
 	jobs := [?]UC_Job {
-		{client = 0, method = .GET, path = "/slow", timeout = 5 * time.Second},
-		{client = 0, method = .GET, path = "/hello", timeout = 5 * time.Second, delay = 600 * time.Millisecond},
+		{client = 0, method = .GET, path = "/slow", timeout = 30 * time.Second},
+		{client = 0, method = .GET, path = "/hello", timeout = 30 * time.Second, after = 1},
 	}
 	run := UC_Runner {
 		port      = app.port,
@@ -147,15 +161,20 @@ server_h2_max_connection_duration :: proc(t: ^testing.T) {
 }
 
 // HTTP/3: as HTTP/2, the GOAWAY goes out while /slow is open, and the request
-// after the bound arrives on a new connection (a new UDP socket's port).
+// begun after /slow ended arrives on a new connection (a new UDP socket's
+// port). The bound runs from the connection's first packet, so it also
+// covers the handshake, which a loaded host can stretch to seconds: 4 s.
+CD_H3_DURATION :: 4 * time.Second
+
 @(test)
 server_h3_max_connection_duration :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 90 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	app := new(H3E_App)
 	defer free(app)
-	if !h3e_start(t, app, &r, {max_connection_duration = 300 * time.Millisecond}) {
+	app.slow_pause = CD_H3_DURATION + CD_H3_DURATION / 2
+	if !h3e_start(t, app, &r, {max_connection_duration = CD_H3_DURATION}) {
 		h3e_stop(t, app)
 		return
 	}
@@ -169,8 +188,8 @@ server_h3_max_connection_duration :: proc(t: ^testing.T) {
 	assert(async.h3_pool_init(pool, {}) == nil)
 	configs := [?]async.Client_Config{{dial = uc_dial(app.port, roots), protocols = {.H3}, h3_pool = pool}}
 	jobs := [?]UC_Job {
-		{client = 0, method = .GET, path = "/slow", timeout = 10 * time.Second},
-		{client = 0, method = .GET, path = "/hello", timeout = 10 * time.Second, delay = 1500 * time.Millisecond},
+		{client = 0, method = .GET, path = "/slow", timeout = 30 * time.Second},
+		{client = 0, method = .GET, path = "/hello", timeout = 30 * time.Second, after = 1},
 	}
 	run := UC_Runner {
 		port    = app.port,

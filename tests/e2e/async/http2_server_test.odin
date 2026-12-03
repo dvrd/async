@@ -159,8 +159,9 @@ H2E_App :: struct {
 	direct:     H2E_Tunnel_Seen,
 	step:       H2E_Tunnel_Seen,
 	// /slow: server resumes while its handler waited on the Deferred; -1
-	// until it answered.
+	// until it answered. slow_pause: how long it waits, zero 200 ms.
 	slow_resumes: int,
+	slow_pause:   time.Duration,
 	// Requests the handler saw, and the first error other than .Pending a
 	// body read returned.
 	handled:    int,
@@ -812,7 +813,7 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			q.deferring = true
 			q.resumes_at = async.h2_server_stats(server).resumes
 			job := new(H2E_Job, runtime.heap_allocator())
-			job^ = {producer = producer, worked = &q.worked, pause = 200 * time.Millisecond}
+			job^ = {producer = producer, worked = &q.worked, pause = app.slow_pause if app.slow_pause > 0 else 200 * time.Millisecond}
 			thread.create_and_start_with_poly_data(job, h2e_worker, self_cleanup = true)
 			return .Waiting
 		}

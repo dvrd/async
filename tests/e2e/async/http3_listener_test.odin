@@ -101,9 +101,10 @@ H3E_App :: struct {
 	past_fired:  time.Tick,
 	timer_steps: int,
 	// The /slow route: h3_listener_open_requests and whether the request
-	// carried the listener's allocator.
+	// carried the listener's allocator; how long it waits, zero 600 ms.
 	open_seen:   int,
 	allocator:   bool,
+	slow_pause:  time.Duration,
 	// The /bulk tunnel: bytes echoed, and whether it finished.
 	bulk_echoed:   int,
 	bulk_finished: bool,
@@ -443,7 +444,7 @@ h3e_handler :: proc(l: ^async.H3_Listener, request: ^async.H3_Request, user: raw
 			}
 			q.deferring = true
 			job := new(H3E_Job, runtime.heap_allocator())
-			job^ = {producer = producer, worked = &q.worked, pause = 600 * time.Millisecond}
+			job^ = {producer = producer, worked = &q.worked, pause = app.slow_pause if app.slow_pause > 0 else 600 * time.Millisecond}
 			thread.create_and_start_with_poly_data(job, h3e_worker, self_cleanup = true)
 			return .Waiting
 		}
