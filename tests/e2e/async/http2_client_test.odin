@@ -2218,6 +2218,7 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 				}
 				if p.mode == .Continue_Then_Close && stream == 1 {
 					h2c_script_status(conn, stream, 100, false)
+					h2c_script_end(conn)
 					return
 				}
 				h2c_script_answer(p, conn, stream)
@@ -2225,6 +2226,21 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 		}
 		copy(input[:], input[at:have])
 		have -= at
+	}
+}
+
+// The peer's clean end: its FIN, then what the client still sends (an ACK
+// it owed) is read until the client closes, a hang guard of the 10 s receive
+// timeout. A socket closed over unread input, or written to after its close,
+// answers with a reset, which the client reads in place of the end.
+h2c_script_end :: proc(conn: net.TCP_Socket) {
+	_ = net.shutdown(conn, .Send)
+	drain: [4096]u8
+	for {
+		n, error := net.recv_tcp(conn, drain[:])
+		if error != nil || n <= 0 {
+			return
+		}
 	}
 }
 
