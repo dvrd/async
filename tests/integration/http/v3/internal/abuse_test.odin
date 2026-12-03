@@ -20,12 +20,21 @@ Abuse_Server :: struct {
 	stop:     bool,
 	calls:    int,
 	releases: int,
+	// /slow-handler: the calls its handler took, and the time they ran.
+	slow_calls: int,
+	slow_ran:   time.Duration,
 }
+
+// /slow-handler's handler takes this long on each of its calls, and answers
+// on the last.
+ABUSE_SLOW_HANDLER :: 300 * time.Millisecond
+ABUSE_SLOW_CALLS :: 10
 
 @(private = "file")
 abuse_big_body: [2 * 1024 * 1024]u8
 
-// /big answers 2 MiB, /hold never answers, anything else "ok".
+// /big answers 2 MiB, /hold never answers, /slow-handler answers "ok" after
+// ABUSE_SLOW_CALLS calls of ABUSE_SLOW_HANDLER each, anything else "ok".
 @(private = "file")
 abuse_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	s := cast(^Abuse_Server)user
@@ -52,6 +61,15 @@ abuse_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respon
 		}
 	case "/hold":
 		return .Pending
+	case "/slow-handler":
+		started := time.tick_now()
+		time.sleep(ABUSE_SLOW_HANDLER)
+		s.slow_ran += time.tick_since(started)
+		s.slow_calls += 1
+		if s.slow_calls < ABUSE_SLOW_CALLS {
+			return .Pending
+		}
+		response^ = {status = 200, body = transmute([]u8)string("ok")}
 	case:
 		response^ = {status = 200, body = transmute([]u8)string("ok")}
 	}
@@ -2053,4 +2071,80 @@ h3_closed_connection_resends_its_close_until_drained :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, !still, "the closing connection was never freed")
+}
+
+// The response account of the request on stream id, and whether its
+// response has waited on the peer yet.
+@(private = "file")
+abuse_response_rate :: proc(s: ^Listener, id: u64) -> (charged: time.Duration, started: bool) {
+	for p in s.peers {
+		if p == nil || !p.adopted || p.dead {
+			continue
+		}
+		for &slot in p.in_streams {
+			if slot.used && slot.id == id {
+				return slot.rate.charged, slot.rate_started
+			}
+		}
+	}
+	return
+}
+
+// Handler time is the server's, never the client's (A4): a response held
+// back by a client that does not read is charged the time the connection
+// waits on that client, not the time another request's handler runs on the
+// listener's thread. /big fills the client's stream window and waits; then
+// /slow-handler's handler takes ABUSE_SLOW_HANDLER on each of its
+// ABUSE_SLOW_CALLS calls, one a pass. Before, each pass charged /big the
+// handler's run since its last tick, up to a tick, so it was charged about
+// all of the handler time; now it is charged only the passes' gaps.
+@(test)
+h3_response_rate_does_not_charge_another_requests_handler :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	server := new(Abuse_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = abuse_handler,
+		on_request_user      = server,
+		on_request_release   = abuse_release,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	roots := abuse_roots()
+	defer abuse_roots_free(roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	c := abuse_connect(t, server, pool, port, roots)
+
+	testing.expect(t, abuse_get(c, 4, "/big"))
+	// A hang guard: the window fills in a few steps.
+	for until := time.tick_now(); time.tick_since(until) < 30 * time.Second; {
+		abuse_drive(c, false)
+		listener_step(&server.listener)
+		if _, started := abuse_response_rate(&server.listener, 4); started {
+			break
+		}
+	}
+	before, started := abuse_response_rate(&server.listener, 4)
+	if !testing.expect(t, started, "/big waited on the client") {
+		return
+	}
+
+	testing.expect(t, abuse_get(c, 8, "/slow-handler"))
+	for until := time.tick_now(); server.slow_calls < ABUSE_SLOW_CALLS && time.tick_since(until) < 60 * time.Second; {
+		abuse_drive(c, false)
+		listener_step(&server.listener)
+	}
+	after, _ := abuse_response_rate(&server.listener, 4)
+	charged := after - before
+	fmt.eprintfln("handlers ran %v in %d calls; /big was charged %v meanwhile", server.slow_ran, server.slow_calls, charged)
+	testing.expect_value(t, server.slow_calls, ABUSE_SLOW_CALLS)
+	testing.expectf(t, charged < server.slow_ran / 2, "/big was charged %v of the %v the other handler ran", charged, server.slow_ran)
 }

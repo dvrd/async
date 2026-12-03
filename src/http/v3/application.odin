@@ -1630,8 +1630,21 @@ live_send_application :: proc(s: ^Live) {
 
 	for index in order[:count] {
 		slot := &s.in_streams[index]
+		// The handler's time is the server's, never the client's: the
+		// response accounts are ticked up to its start and skip its run.
+		handler := slot.used && slot.dispatched && slot.refused == 0 && !slot.ready && !slot.released && !slot.cancel_pending
 
-		if !live_prepare_response(s, slot) {
+		if handler {
+			live_rate_accounts(s, transport_now(), false)
+		}
+
+		prepared := live_prepare_response(s, slot)
+
+		if handler {
+			live_rate_accounts(s, transport_now(), true)
+		}
+
+		if !prepared {
 			return
 		}
 
@@ -1730,6 +1743,25 @@ live_send_application :: proc(s: ^Live) {
 // waited, pay it down at the rate. A response whose balance passes the grace
 // is reset with H3_REQUEST_CANCELLED and released. False only when the
 // connection failed.
+// Ticks each response account of the connection up to now, its gate as it
+// is (before a handler runs), or skips the time since that tick (after it):
+// a handler's run is the server's time, not the client's, as HTTP/1.1
+// (h1_transfer_resume) and HTTP/2 (h2_server_rate_accounts) keep it out.
+// The skip is what http.rate_skip does.
+live_rate_accounts :: proc(s: ^Live, now: i64, skip: bool) {
+	at := now * i64(time.Millisecond)
+	for &slot in s.in_streams {
+		if !slot.used || !slot.rate_started {
+			continue
+		}
+		if !skip {
+			http.rate_tick(&slot.rate, at, slot.rate.waiting)
+		} else if slot.rate.last != 0 && at > slot.rate.last {
+			slot.rate.last = at
+		}
+	}
+}
+
 live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	if !slot.used || !slot.ready || slot.extended || slot.cancel_pending || slot.id & 3 != 0 {
 		return true
