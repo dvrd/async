@@ -1735,6 +1735,24 @@ live_send_application :: proc(s: ^Live) {
 	}
 }
 
+// Ticks each response account of the connection up to now, its gate as it
+// is (before a handler runs), or skips the time since that tick (after it):
+// a handler's run is the server's time, not the client's, as HTTP/1.1
+// (h1_transfer_resume) and HTTP/2 (h2_server_rate_accounts) keep it out.
+live_rate_accounts :: proc(s: ^Live, now: i64, skip: bool) {
+	at := now * i64(time.Millisecond)
+	for &slot in s.in_streams {
+		if !slot.used || !slot.rate_started {
+			continue
+		}
+		if skip {
+			http.rate_skip(&slot.rate, at)
+		} else {
+			http.rate_tick(&slot.rate, at, slot.rate.waiting)
+		}
+	}
+}
+
 // The minimum-progress rule for responses (Live_Config.response_min_rate):
 // ticks the response's account (http.Rate_Account) after a write pass. The
 // interval since the last tick is charged when the transport refused part of
@@ -1743,25 +1761,6 @@ live_send_application :: proc(s: ^Live) {
 // waited, pay it down at the rate. A response whose balance passes the grace
 // is reset with H3_REQUEST_CANCELLED and released. False only when the
 // connection failed.
-// Ticks each response account of the connection up to now, its gate as it
-// is (before a handler runs), or skips the time since that tick (after it):
-// a handler's run is the server's time, not the client's, as HTTP/1.1
-// (h1_transfer_resume) and HTTP/2 (h2_server_rate_accounts) keep it out.
-// The skip is what http.rate_skip does.
-live_rate_accounts :: proc(s: ^Live, now: i64, skip: bool) {
-	at := now * i64(time.Millisecond)
-	for &slot in s.in_streams {
-		if !slot.used || !slot.rate_started {
-			continue
-		}
-		if !skip {
-			http.rate_tick(&slot.rate, at, slot.rate.waiting)
-		} else if slot.rate.last != 0 && at > slot.rate.last {
-			slot.rate.last = at
-		}
-	}
-}
-
 live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	if !slot.used || !slot.ready || slot.extended || slot.cancel_pending || slot.id & 3 != 0 {
 		return true
