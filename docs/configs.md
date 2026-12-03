@@ -277,7 +277,9 @@ and at most `http.RATE_TICK` (1 s) between two ticks. A waiting server ticks
 at least that often, so on time the cap changes nothing.
 
 Guarantee: time the server was not running, or not waiting on the peer, is
-never charged; a late check charges at most one tick. A host that leaves the
+never charged, nor is the time its handlers run (HTTP/1.1 ticks before it
+calls the handler, HTTP/2 ticks around each handler pass); a late check
+charges at most one tick. A host that leaves the
 server unscheduled, or a task that holds its worker or its poller, costs a
 client that keeps the rate one tick, not the time lost, and a client below
 the rate is still cut. The balance banks at most one grace of credit and

@@ -73,6 +73,15 @@ rate_tick :: proc(a: ^Rate_Account, now: i64, waiting: bool) -> time.Duration {
 	return charged
 }
 
+// The time from the last tick to now was the server's own (it ran a handler):
+// nothing is charged for it, and the gate stays as it was. Tick first up to
+// the start of that time, so the wait before it is charged.
+rate_skip :: proc(a: ^Rate_Account, now: i64) {
+	if a.last != 0 && now > a.last {
+		a.last = now
+	}
+}
+
 // octets the peer moved: the balance comes down by the time they cover at the
 // rate, to no less than minus grace. Computed in floating point, so no count
 // of octets overflows it.

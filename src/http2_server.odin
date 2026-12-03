@@ -3392,6 +3392,10 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 	if count == 0 {
 		return false
 	}
+	// The handlers' time is the server's, never the client's: the rate
+	// accounts are ticked up to their start and skip what they take.
+	h2_server_rate_accounts(s, false)
+	defer h2_server_rate_accounts(s, true)
 	start := s._cursor
 	s._cursor = (s._cursor + 1) % count
 
@@ -4048,6 +4052,31 @@ h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 	}
 
 	return wake
+}
+
+// Ticks the connection's output account and each request body's account up
+// to now, each gate as it is (before the handlers run), or skips the time
+// since that tick (after them): handler time is not charged to the client,
+// as HTTP/1.1's h1_transfer_resume keeps it out.
+@(private)
+h2_server_rate_accounts :: proc(s: ^H2_Server, skip: bool) {
+	d := &s._driver
+	now := deadline_after(d.runtime, 0).at
+	if skip {
+		http.rate_skip(&d.output, now)
+	} else {
+		http.rate_tick(&d.output, now, d.output.waiting)
+	}
+	for st in s._requests {
+		if st == nil || !st.rate_begun {
+			continue
+		}
+		if skip {
+			http.rate_skip(&st.rate, now)
+		} else {
+			http.rate_tick(&st.rate, now, st.rate.waiting)
+		}
+	}
 }
 
 // The minimum-progress rule (H2_Server_Config.body_min_rate): ticks the

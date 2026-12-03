@@ -1867,3 +1867,43 @@ h2_server_body_rate_waits_for_the_continue :: proc(t: ^testing.T) {
 	testing.expectf(t, ticks < 30, "a body below the rate was not cut")
 	testing.expectf(t, ticks >= 2, "cut after %d ticks, within the grace", ticks)
 }
+
+// The time handlers run is the server's: neither the request body's account
+// (body_min_rate) nor the connection's output account (response_min_rate) is
+// charged for it, while the wait before them is. The handler here takes 1.5 s
+// of the runtime's clock on each call, with both gates open (the runtime's
+// real clock still runs beneath the test's moves).
+@(test)
+h2_server_rate_accounts_skip_handler_time :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], false)
+	defer h2_one_destroy(&o)
+	o.s._config.body_min_rate = 1000
+	o.s._config.body_rate_grace = time.Hour
+	o.s._user = &o
+	o.s._handler = proc(s: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result {
+		h2_one_advance(cast(^H2_One)user, 1500 * time.Millisecond)
+		return .Waiting
+	}
+	d := &o.s._driver
+	http.rate_begin(&d.output, 1000, time.Hour)
+	d.output_blocked, d.output_charged = true, true
+
+	testing.expect(t, h2_server_body_rate(o.s, o.st), "the body's account began")
+	h2_driver_output_tick(d)
+	for _ in 0 ..< 4 {
+		// 200 ms waited on the client, then a handler call.
+		h2_one_advance(&o, 200 * time.Millisecond)
+		o.st.dirty = true
+		h2_server_run_handlers(o.s)
+		testing.expect(t, h2_server_body_rate(o.s, o.st), "the body's account failed")
+		h2_driver_output_tick(d)
+	}
+	// The waits, 800 ms, and whatever the host's real clock added between the
+	// steps; charged with the handlers, each call would have cost a tick (4 s
+	// in all).
+	for charged in ([]time.Duration{o.st.rate.charged, d.output.charged}) {
+		testing.expectf(t, charged >= 800 * time.Millisecond && charged < 1800 * time.Millisecond, "charged %v for 800 ms of waits", charged)
+	}
+}

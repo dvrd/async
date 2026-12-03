@@ -166,3 +166,21 @@ rate_tick_charges_past_a_day :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, a.charged - moved, 5 * RATE_TICK)
 }
+
+// rate_skip drops the time since the last tick (the server ran a handler)
+// and keeps the gate: the wait after it is charged again.
+@(test)
+rate_skip_charges_nothing_for_the_servers_time :: proc(t: ^testing.T) {
+	a: Rate_Account
+	rate_begin(&a, 1000, time.Second)
+	rate_tick(&a, at(0), true)
+	rate_tick(&a, at(200 * time.Millisecond), true)
+	rate_skip(&a, at(3 * time.Second))
+	testing.expect_value(t, a.charged, 200 * time.Millisecond)
+	testing.expect(t, a.waiting, "the gate stays open")
+	testing.expect_value(t, rate_tick(&a, at(3 * time.Second + 300 * time.Millisecond), true), 300 * time.Millisecond)
+	// An account never ticked has no time to skip.
+	b: Rate_Account
+	rate_skip(&b, at(time.Second))
+	testing.expect_value(t, b.last, i64(0))
+}
