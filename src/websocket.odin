@@ -988,7 +988,7 @@ ws_check_deadlines :: proc(s: ^WS_Session) -> bool {
 		ws_fail(s, .Timeout, .Deadline_Exceeded)
 		return true
 	}
-	if s._phase == .Closing && s._close_sent && deadline_expired(r, s._close_deadline) {
+	if s._phase == .Closing && s._close_sent && !s._close_received && deadline_expired(r, s._close_deadline) {
 		// The peer's Close did not come after ours.
 		ws_fail(s, .Timeout, .Deadline_Exceeded)
 		return true

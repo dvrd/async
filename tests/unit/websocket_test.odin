@@ -979,6 +979,41 @@ ws_close_timeout_runs_from_the_close_frame :: proc(t: ^testing.T) {
 	testing.expect(t, !m.close.clean)
 }
 
+// The peer's Close that came while the task was not running is read before
+// the close deadline is judged: a step that runs only after the deadline
+// passed ends the session cleanly, not with .Timeout.
+@(test)
+ws_close_timeout_spares_a_close_that_waited_for_the_step :: proc(t: ^testing.T) {
+	r: Runtime
+	ws_test_runtime(t, &r)
+	defer destroy(&r)
+	m: WS_Memory
+	defer ws_memory_free(&m)
+	s: WS_Session
+	ws_memory_session(t, &s, &r, &m, .Server, {ping_interval = -1, close_timeout = 60 * time.Second})
+	defer ws_session_destroy(&s)
+
+	testing.expect_value(t, ws_session_close(&s, 1000, "bye"), nil)
+	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
+	ws_expect_close_code(t, &m, 1000)
+	testing.expect(t, s._close_sent)
+
+	close: [2]u8 = {0x03, 0xe8}
+	ws_memory_send(&m, true, .Close, close[:])
+	m.inbound_end = true
+	s._close_deadline = Deadline{at = 1, epoch = r.epoch}
+	for _ in 0 ..< 4 {
+		if ws_session_resume(&s) == .Done {
+			break
+		}
+	}
+	testing.expect_value(t, m.closes, 1)
+	testing.expect_value(t, m.close.reason, WS_Close_Reason.Local_Close)
+	testing.expect_value(t, m.close.error, nil)
+	testing.expect_value(t, m.close.peer_code, 1000)
+	testing.expect(t, m.close.clean)
+}
+
 // Every received byte starts the idle timeout again, a byte that does not
 // yet complete a frame included: input at two thirds of the timeout keeps the
 // session open past the first deadline, and silence after it closes with 1001.
