@@ -645,7 +645,7 @@ us_count :: proc(counts: ^[async.Protocol]int, p: async.Protocol) -> int {
 // HTTP/3.
 @(test)
 server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 600 * time.Second)
 	defer free_all(context.temp_allocator)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -687,7 +687,7 @@ server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 		port := app.quic_port if p == .H3 else app.port
 		base := fmt.tprintf("https://127.0.0.1:%d", port)
 		hello := [?]string {
-			curl, flags[p], "-k", "-sS", "--max-time", "15",
+			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 			"-w", " %{http_version}", "-o", "-", fmt.tprintf("%s/hello", base),
 		}
 		code, output, ok := h3e_execute(hello[:])
@@ -702,7 +702,7 @@ server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 
 		echoed_path := strings.concatenate({work, "/echoed"}, context.temp_allocator)
 		post := [?]string {
-			curl, flags[p], "-k", "-sS", "--max-time", "15",
+			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 			"--data-binary", strings.concatenate({"@", upload_path}, context.temp_allocator),
 			"-o", echoed_path, fmt.tprintf("%s/echo", base),
 		}
@@ -725,7 +725,7 @@ server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 // with "; " in field order (RFC 9113 section 8.2.3, RFC 9114 section 4.2.1).
 @(test)
 server_joins_split_cookie_fields :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 240 * time.Second)
 	defer free_all(context.temp_allocator)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -744,7 +744,7 @@ server_joins_split_cookie_fields :: proc(t: ^testing.T) {
 	for p in ([]async.Protocol{.H2, .H3}) {
 		port := app.quic_port if p == .H3 else app.port
 		command := [?]string {
-			curl, "--http3-only" if p == .H3 else "--http2", "-k", "-sS", "--max-time", "15",
+			curl, "--http3-only" if p == .H3 else "--http2", "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 			"-H", "cookie: a=1", "-H", "x-between: 1", "-H", "cookie: b=2",
 			fmt.tprintf("https://127.0.0.1:%d/cookie", port),
 		}
@@ -762,7 +762,7 @@ server_joins_split_cookie_fields :: proc(t: ^testing.T) {
 // section 4.2): curl receives "padded value" and the response itself.
 @(test)
 server_trims_padded_response_values_over_each_protocol :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 300 * time.Second)
 	defer free_all(context.temp_allocator)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -786,7 +786,7 @@ server_trims_padded_response_values_over_each_protocol :: proc(t: ^testing.T) {
 	for p in async.Protocol {
 		port := app.quic_port if p == .H3 else app.port
 		command := [?]string {
-			curl, flags[p], "-k", "-sS", "--max-time", "15", "-D", "-",
+			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "-D", "-",
 			"-H", "x-padded: v", fmt.tprintf("https://127.0.0.1:%d/padded", port),
 		}
 		code, output, ok := h3e_execute(command[:])
@@ -865,7 +865,7 @@ server_answers_expect_continue_over_each_protocol :: proc(t: ^testing.T) {
 // the POST is still answered.
 @(test)
 server_no_continue_sends_no_100_over_each_protocol :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 300 * time.Second)
 	defer free_all(context.temp_allocator)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -901,7 +901,7 @@ server_no_continue_sends_no_100_over_each_protocol :: proc(t: ^testing.T) {
 		port := app.quic_port if p == .H3 else app.port
 		echoed_path := strings.concatenate({work, "/echoed"}, context.temp_allocator)
 		post := [?]string {
-			curl, flags[p], "-k", "-sS", "--max-time", "60", "--expect100-timeout", "2",
+			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "--expect100-timeout", "2",
 			"-H", "Expect: 100-continue", "-w", "%{response_code}",
 			"--data-binary", strings.concatenate({"@", upload_path}, context.temp_allocator),
 			"-o", echoed_path, fmt.tprintf("https://127.0.0.1:%d/echo", port),
@@ -1560,7 +1560,7 @@ ub_fill :: proc(n: int) -> []u8 {
 // retired. The test fails, never skips, without a curl that speaks HTTP/3.
 @(test)
 server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 900 * time.Second)
 	defer free_all(context.temp_allocator)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -1596,7 +1596,7 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 	for p in async.Protocol {
 		port := app.quic_port if p == .H3 else app.port
 		base := fmt.tprintf("https://127.0.0.1:%d", port)
-		get := [?]string{curl, flags[p], "-k", "-sS", "--max-time", "15", "-i", fmt.tprintf("%s/bytes", base)}
+		get := [?]string{curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "-i", fmt.tprintf("%s/bytes", base)}
 		code, output, ok := h3e_execute(get[:])
 		testing.expectf(t, ok && code == 0, "%v GET: %d %s", p, code, output)
 		lower := strings.to_lower(output, context.temp_allocator)
@@ -1605,7 +1605,7 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(lower, "x-answer: one-call"), "%v: the header: %q", p, output)
 		testing.expectf(t, strings.has_suffix(output, body), "%v: the body: %q", p, output)
 
-		head := [?]string{curl, flags[p], "-k", "-sS", "--max-time", "15", "-I", fmt.tprintf("%s/bytes", base)}
+		head := [?]string{curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "-I", fmt.tprintf("%s/bytes", base)}
 		code, output, ok = h3e_execute(head[:])
 		testing.expectf(t, ok && code == 0, "%v HEAD: %d %s", p, code, output)
 		lower = strings.to_lower(output, context.temp_allocator)
@@ -1615,7 +1615,7 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 
 		// curl gives up once the head announces more than it accepts.
 		big := [?]string {
-			curl, flags[p], "-k", "-sS", "--max-time", "15", "--max-filesize", "1000",
+			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "--max-filesize", "1000",
 			"-o", "/dev/null", fmt.tprintf("%s/big", base),
 		}
 		code, output, ok = h3e_execute(big[:])

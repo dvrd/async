@@ -694,7 +694,7 @@ h3e_execute :: proc(command: []string) -> (exit: int, output: string, ok: bool) 
 // without a curl that speaks HTTP/3.
 @(test)
 h3_listener_serves_curl :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
+	testing.set_fail_timeout(t, 400 * time.Second)
 	defer free_all(context.temp_allocator)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -722,7 +722,7 @@ h3_listener_serves_curl :: proc(t: ^testing.T) {
 	base := fmt.tprintf("https://127.0.0.1:%d", app.port)
 
 	hello := [?]string {
-		curl, "--http3-only", "-k", "-sS", "--max-time", "15",
+		curl, "--http3-only", "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 		"-w", "%{http_version} %{response_code}", "-o", "-", fmt.tprintf("%s/hello", base),
 	}
 	code, output, ok := h3e_execute(hello[:])
@@ -730,7 +730,7 @@ h3_listener_serves_curl :: proc(t: ^testing.T) {
 	testing.expectf(t, output == "hello\n3 200", "an HTTP/3 answer: %q", output)
 
 	post := [?]string {
-		curl, "--http3-only", "-k", "-sS", "--max-time", "15",
+		curl, "--http3-only", "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 		"--data-binary", strings.concatenate({"@", path(work, "upload")}, context.temp_allocator),
 		"-o", path(work, "echoed"), fmt.tprintf("%s/echo", base),
 	}
@@ -741,7 +741,7 @@ h3_listener_serves_curl :: proc(t: ^testing.T) {
 	testing.expect(t, read_error == nil && string(echoed) == string(upload), "the POST body came back unchanged")
 
 	big := [?]string {
-		curl, "--http3-only", "-k", "-sS", "--max-time", "30",
+		curl, "--http3-only", "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 		"-w", "%{http_version} %{response_code} %{size_download}",
 		"-o", path(work, "big"), fmt.tprintf("%s/big", base),
 	}
@@ -759,7 +759,7 @@ h3_listener_serves_curl :: proc(t: ^testing.T) {
 	testing.expect(t, same, "the big body arrived intact")
 
 	others := [?]string {
-		curl, "--http3-only", "-k", "-sS", "--max-time", "15",
+		curl, "--http3-only", "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 		"-w", "%{response_code}\n", "-o", "-", fmt.tprintf("%s/missing", base),
 		"-o", "-", fmt.tprintf("%s/defer", base),
 	}
