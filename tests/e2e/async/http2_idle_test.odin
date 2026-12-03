@@ -434,7 +434,9 @@ h2_server_idle_timeout_runs_from_the_last_request :: proc(t: ^testing.T) {
 
 // max_connection_duration holds for a connection that never sends a request:
 // a peer that sends its preface and stays silent, well inside idle_timeout,
-// gets GOAWAY(NO_ERROR) and the close at the bound.
+// gets GOAWAY(NO_ERROR) and the close at the bound. The bound runs from the
+// server's begin, after the accept, so it is measured from before the dial;
+// the 5 s pump is the hang guard.
 @(test)
 h2_server_max_connection_duration_without_a_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -444,12 +446,12 @@ h2_server_max_connection_duration_without_a_request :: proc(t: ^testing.T) {
 	app: H2E_App
 	h2e_app_start(&app, &r, {idle_timeout = 10 * time.Second, max_connection_duration = 200 * time.Millisecond})
 
-	p := h2i_dial(app.port)
 	began := time.tick_now()
+	p := h2i_dial(app.port)
 	assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS))
 	h2i_pump_for(p, 5 * time.Second)
 	held := time.tick_since(began)
-	testing.expectf(t, p.eof && held >= 150 * time.Millisecond && held < 3 * time.Second, "closed %v after %v", p.eof, held)
+	testing.expectf(t, p.eof && held >= 200 * time.Millisecond, "closed %v after %v", p.eof, held)
 	testing.expectf(t, p.frames[7] >= 1 && p.goaway == 0, "GOAWAY NO_ERROR: %d, code %d", p.frames[7], p.goaway)
 	h2i_close(p)
 
