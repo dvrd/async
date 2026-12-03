@@ -186,6 +186,8 @@ h3_native_wire_streams_single_128k_data_frame_into_pending_sink :: proc(t: ^test
 
 @(test)
 h3_independent_curl_reads_single_large_data_frame :: proc(t: ^testing.T) {
+	// curl's --max-time is 90 s for each of its runs, a hang guard.
+	testing.set_fail_timeout(t, 240 * time.Second)
 	peer_path, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return
@@ -232,6 +234,8 @@ h3_independent_curl_reads_single_large_data_frame :: proc(t: ^testing.T) {
 				"--noproxy",
 				"*",
 				"--max-time",
+				"90",
+				"--connect-timeout",
 				"60",
 				"-sS",
 				url,

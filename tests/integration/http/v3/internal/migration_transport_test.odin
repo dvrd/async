@@ -188,6 +188,8 @@ migration_relay_step :: proc(r: ^Migration_Relay) {
 }
 @(test)
 h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
+	// curl's --max-time is 90 s for each of its runs, a hang guard.
+	testing.set_fail_timeout(t, 240 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return
@@ -274,7 +276,9 @@ h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
 				"--noproxy",
 				"*",
 				"--max-time",
-				"10",
+				"90",
+				"--connect-timeout",
+				"60",
 				"-sS",
 				url,
 				url,

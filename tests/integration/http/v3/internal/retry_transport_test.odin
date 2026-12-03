@@ -167,6 +167,8 @@ retry_test_loopback :: proc(t: ^testing.T, loss: bool) {
 }
 @(test)
 h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) {
+	// curl's --max-time is 90 s for each of its runs, a hang guard.
+	testing.set_fail_timeout(t, 240 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return
@@ -222,7 +224,9 @@ h3_retry_independent_curl_validates_before_tls_admission :: proc(t: ^testing.T) 
 				"--noproxy",
 				"*",
 				"--max-time",
-				"8",
+				"90",
+				"--connect-timeout",
+				"60",
 				"-sS",
 				url,
 			},

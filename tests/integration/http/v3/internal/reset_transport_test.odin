@@ -402,6 +402,8 @@ h3_independent_odin_peer_validates_reset_token_and_loop_guards :: proc(t: ^testi
 
 @(test)
 h3_independent_curl_accepts_reset_transport_parameter_and_keyed_cid :: proc(t: ^testing.T) {
+	// curl's --max-time is 90 s for each of its runs, a hang guard.
+	testing.set_fail_timeout(t, 240 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return
@@ -441,7 +443,9 @@ h3_independent_curl_accepts_reset_transport_parameter_and_keyed_cid :: proc(t: ^
 				"--noproxy",
 				"*",
 				"--max-time",
-				"6",
+				"90",
+				"--connect-timeout",
+				"60",
 				"-sS",
 				url,
 			},

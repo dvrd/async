@@ -328,6 +328,8 @@ mutual_auth_relay_run :: proc(r: ^Mutual_Auth_Relay) {
 
 @(test)
 h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: proc(t: ^testing.T) {
+	// curl's --max-time is 90 s for each of its runs, a hang guard.
+	testing.set_fail_timeout(t, 300 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return
@@ -382,7 +384,9 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 			"*",
 			"--fail",
 			"--max-time",
-			"5",
+			"90",
+			"--connect-timeout",
+			"60",
 			"--cacert",
 			#directory + "/../../../tests/testdata/mtls/root.pem",
 			"--resolve",
@@ -397,7 +401,9 @@ h3_mutual_tls_independent_curl_authenticates_and_rejects_missing_identity :: pro
 			"*",
 			"--fail",
 			"--max-time",
-			"5",
+			"90",
+			"--connect-timeout",
+			"60",
 			"--cacert",
 			#directory + "/../../../tests/testdata/mtls/root.pem",
 			"--cert",

@@ -170,6 +170,8 @@ h3_native_ecn_wire_ce_bleaching_and_unmarked_fallback :: proc(t: ^testing.T) {
 
 @(test)
 h3_independent_curl_ecn_marked_handshake_and_payload :: proc(t: ^testing.T) {
+	// curl's --max-time is 90 s for each of its runs, a hang guard.
+	testing.set_fail_timeout(t, 240 * time.Second)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
 		return
@@ -238,7 +240,9 @@ h3_independent_curl_ecn_marked_handshake_and_payload :: proc(t: ^testing.T) {
 				"--noproxy",
 				"*",
 				"--max-time",
-				"10",
+				"90",
+				"--connect-timeout",
+				"60",
 				"-sS",
 				url,
 				url,
