@@ -184,6 +184,10 @@ H2_Failure_Detail :: struct {
 	engine:        http2.Error,
 	// The HTTP/2 error code of the server's RST_STREAM or GOAWAY.
 	peer_code:     u32,
+	// The HTTP/2 error code of this client's own GOAWAY, when its engine
+	// ended the connection (http2.Terminal_Event.code); zero when it sent
+	// none or a graceful one.
+	sent_code:     u32,
 	// The first 256 octets of the server's GOAWAY debug data, for logs
 	// (RFC 9113 section 6.8); it points into H2_Client._goaway_debug.
 	peer_debug:    []u8,
@@ -594,6 +598,20 @@ h2_client_peer_code :: proc(c: ^H2_Client) -> u32 {
 	}
 
 	return c._failure.peer_code
+}
+
+// The code of this client's own GOAWAY, the one its engine queued when it ended
+// the connection for the server's violation (an H2_Error_Code, such as
+// ENHANCE_YOUR_CALM for a flood, RFC 9113 section 10.5); zero when it sent
+// none, or a graceful NO_ERROR. h2_client_failure says why the connection
+// ended as an Error; this is the code the server was told. Valid until
+// h2_client_destroy.
+h2_client_sent_code :: proc(c: ^H2_Client) -> u32 {
+	if !h2_client_valid(c) || !owner_or_idle(c._driver.task, "h2_client_sent_code") {
+		return 0
+	}
+
+	return c._failure.sent_code
 }
 
 // The debug data of the server's GOAWAY, its first 256 octets, for logs: RFC
@@ -1664,6 +1682,7 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 	case http2.Terminal_Event:
 		d.failed = true
 		c._failure.engine = value.error
+		c._failure.sent_code = u32(value.code)
 		h2_driver_record(d, h2_terminal_error(value.error))
 	}
 
@@ -2074,6 +2093,12 @@ h2_client_pass :: proc(c: ^H2_Client) -> bool {
 @(private)
 h2_client_close_step :: proc(c: ^H2_Client) -> (result: Resume_Result, finished: bool) {
 	d := &c._driver
+	// The code of its own GOAWAY, when the engine ended the connection: the
+	// Terminal_Event that carries it may still wait unpolled once the feed
+	// failed the connection (h2_client_sent_code).
+	if code, ended := http2.connection_terminal_code(&d.engine); ended && c._failure.sent_code == 0 {
+		c._failure.sent_code = u32(code)
+	}
 
 	if !d.stream_closed {
 		if h2_driver_abortive(d) {

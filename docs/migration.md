@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### `h2_client_sent_code` names the code of the HTTP/2 client's own GOAWAY
+
+New: `h2_client_sent_code(c) -> u32`, beside `h2_client_peer_code`. It returns the error code of the GOAWAY the client sent when it ended the connection for the server's violation (ENHANCE_YOUR_CALM for a flood past its unproductive budget, PROTOCOL_ERROR for a malformed frame), and zero when it sent none or a graceful NO_ERROR. `h2_client_failure` is unchanged: a flood still reads `.Protocol_Failed`. The capsule `http2` gains `connection_terminal_code`, the engine's record of the code it queued, which the client reads when it closes. **Hosts check:** nothing; a host that logged only `h2_client_failure` can now also log the code the server was told.
+
 ### The clients' body idle bound charges at most one tick for a client stall
 
 `body_idle_timeout` (`Client_Config`, `H1_Exchange_Config`, `H2_Client_Config`, `H3_Pool_Config`) was a wall-clock deadline from the read that found nothing. A client task that was not running past it (an overloaded host, another task holding its worker) failed with `.Deadline_Exceeded` when it ran again, though the server had sent the body meanwhile and it waited in the socket. The bound is now counted as the servers' rate rules count (`http.RATE_TICK`): at most one second for a check that came late, the client waking once a second while it waits. **Hosts check:** nothing; a body idle bound can fire up to one second later than before when the client itself was stalled. The exchange `deadline` is unchanged.

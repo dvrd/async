@@ -448,3 +448,31 @@ h2_client_reports_its_own_reset_as_a_bound_or_invalid_data :: proc(t: ^testing.T
 		}
 	}
 }
+
+// h2_client_sent_code is the code of the client's own GOAWAY: zero before
+// the engine ended the connection, then the code of the GOAWAY it queued for
+// the server's violation (a flood: ENHANCE_YOUR_CALM), while
+// h2_client_failure says why as before and h2_client_peer_code stays the
+// server's (zero: it sent none). A connection the engine ended on a local
+// cause sent NO_ERROR: zero.
+@(test)
+h2_client_sent_code_is_the_code_of_its_own_goaway :: proc(t: ^testing.T) {
+	for code in ([]http2.Error_Code{.Enhance_Your_Calm, .Protocol_Error, .No_Error}) {
+		c := new(H2_Client)
+		defer free(c)
+		c._self = c
+		testing.expect_value(t, h2_client_sent_code(c), u32(0))
+		failure_before := h2_client_failure(c)
+		testing.expect_value(t, failure_before, nil)
+		view := http2.Event_View {
+			payload = http2.Terminal_Event{error = code, code = code},
+		}
+		_ = h2_client_event(c, view)
+		testing.expect_value(t, h2_client_sent_code(c), u32(code))
+		testing.expect_value(t, h2_client_peer_code(c), u32(0))
+		testing.expect(t, c._driver.failed, "the engine's end failed the connection")
+		testing.expect_value(t, c._failure.engine, http2.Error(code))
+	}
+	invalid: H2_Client
+	testing.expect_value(t, h2_client_sent_code(&invalid), u32(0))
+}

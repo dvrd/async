@@ -1002,6 +1002,21 @@ connection_shutdown_status :: proc(c: ^Connection) -> (Shutdown_Stats, bool) {
 
 	return c._state._lifecycle.shutdown, true
 }
+
+// The error code of the GOAWAY this side queued when the connection ended
+// (Terminal_Event.code: the peer's violation, or NO_ERROR for a local cause),
+// and whether it ended. A role that stops polling events once the connection
+// failed still learns what it told the peer.
+connection_terminal_code :: proc(c: ^Connection) -> (code: Error_Code, ended: bool) {
+	if !connection_valid(c) || c._busy {
+		return .No_Error, false
+	}
+	if c._state._inbound._terminal == nil {
+		return .No_Error, false
+	}
+
+	return c._state._inbound._terminal_code, true
+}
 lifecycle_goaway_enqueue :: proc(s: ^Connection_State, cutoff: u32) -> Error {
 	if output_control_pending(s, false) {
 		return HTTP2_Error.Limit_Exceeded

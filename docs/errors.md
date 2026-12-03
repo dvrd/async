@@ -256,7 +256,7 @@ accessor of its own, named for the fact:
 | `H1_Exchange` | `h1_exchange_failure(x)` | |
 | (a request, unsent) | `h1_exchange_check(request, content_length)`: the `HTTP_Error` of the rule it breaks, nil when it would encode | |
 | `H1_Server` | `h1_server_failure(c)` | |
-| `H2_Client` | `h2_client_failure(c)` | `h2_client_peer_code(c) -> u32`: the server's GOAWAY code; `h2_client_peer_debug(c) -> []u8`: its debug data, the first 256 octets, for logs |
+| `H2_Client` | `h2_client_failure(c)` | `h2_client_peer_code(c) -> u32`: the server's GOAWAY code; `h2_client_peer_debug(c) -> []u8`: its debug data, the first 256 octets, for logs; `h2_client_sent_code(c) -> u32`: the code of the client's own GOAWAY when it ended the connection for the server's violation (ENHANCE_YOUR_CALM for a flood), zero when it sent none or NO_ERROR; `h2_client_failure` still says why as an Error (`.Protocol_Failed` for a flood) |
 | `H2_Exchange` | `h2_exchange_failure(x)` | `h2_exchange_peer_code(x) -> u32`, `h2_exchange_not_processed(x) -> bool` |
 | `H2_Server` | `h2_server_failure(s)`; while it runs, the budget's refusal of a request's allocation that the connection survived | `h2_server_peer_code(s) -> u32`: the peer's GOAWAY code |
 | `H2_Tunnel` | `h2_tunnel_failure(t)`: `.Peer_Reset` or `.Handle_Closed` | `h2_tunnel_peer_code(t) -> u32` |

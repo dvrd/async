@@ -2220,3 +2220,29 @@ h2_connection_error_after_a_graceful_goaway_sends_a_second_goaway :: proc(t: ^te
 	testing.expectf(t, code == int(Error_Code.Protocol_Error), "second GOAWAY code %d", code)
 	testing.expectf(t, last <= first, "second GOAWAY names %d after %d", last, first)
 }
+
+// connection_terminal_code: not ended before the connection fails, then the
+// code of the GOAWAY this side queued for it, whether or not the
+// Terminal_Event was polled; a local close (connection_fail with NO_ERROR)
+// queued NO_ERROR.
+@(test)
+h2_connection_terminal_code_is_the_code_of_its_goaway :: proc(t: ^testing.T) {
+	for code in ([]Error_Code{.Enhance_Your_Calm, .Protocol_Error, .No_Error}) {
+		c: Connection
+		assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()) == nil)
+		test_send_start(t, &c, .Client)
+		test_local_ack(t, &c)
+		before, ended_before := connection_terminal_code(&c)
+		testing.expect(t, !ended_before, "a connection that did not end")
+		testing.expect_value(t, before, Error_Code.No_Error)
+		assert(connection_fail(&c, code) == nil)
+		after, ended := connection_terminal_code(&c)
+		testing.expectf(t, ended, "%v: the connection ended", code)
+		testing.expect_value(t, after, code)
+		_ = connection_abort(&c)
+		_ = connection_destroy(&c)
+	}
+	invalid: Connection
+	_, ended := connection_terminal_code(&invalid)
+	testing.expect(t, !ended, "an invalid connection")
+}
