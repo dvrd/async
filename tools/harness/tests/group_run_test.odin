@@ -24,6 +24,17 @@ group_run_bounds_a_suite_by_cpu_time_and_by_awake_time :: proc(t: ^testing.T) {
 	testing.expect_value(t, status, 124)
 }
 
+// A suite built with a sanitizer runs several times slower, so its CPU
+// budget is scaled; any other flag leaves the budget as it is.
+@(test)
+suite_cpu_budget_scales_under_a_sanitizer :: proc(t: ^testing.T) {
+	testing.expect_value(t, tool.suite_cpu_budget({}), tool.SUITE_CPU_BUDGET)
+	testing.expect_value(t, tool.suite_cpu_budget({"-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-o:speed"}), tool.SUITE_CPU_BUDGET)
+	scaled := tool.SUITE_SANITIZER_SCALE * tool.SUITE_CPU_BUDGET
+	testing.expect_value(t, tool.suite_cpu_budget({"-sanitize:address", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"}), scaled)
+	testing.expect_value(t, tool.suite_cpu_budget({"-o:speed", "-sanitize:thread"}), scaled)
+}
+
 // isolated runs script in a shell that first closes every descriptor above
 // stderr. The forked child inherits the descriptors the tests running beside
 // this one have open, and a child that outlives them for seconds would keep

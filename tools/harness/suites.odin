@@ -24,6 +24,24 @@ LIBRARY :: "async"
 // suite measured under load, and inside CI's 60 minute job.
 SUITE_CPU_BUDGET :: 15 * time.Minute
 SUITE_HANG_LIMIT :: 30 * time.Minute
+// A sanitizer makes the code 5 to 20 times slower: under the address
+// sanitizer on CI the compress and tls unit suites used SUITE_CPU_BUDGET in
+// 4 to 5 minutes of wall time, still running their tests, and were stopped.
+// A sanitized suite gets this many times the budget; SUITE_HANG_LIMIT still
+// stops one that blocks.
+SUITE_SANITIZER_SCALE :: 4
+#assert(SUITE_SANITIZER_SCALE > 1)
+
+// The CPU budget of a suite built with flags.
+suite_cpu_budget :: proc(flags: []string) -> time.Duration {
+	for flag in flags {
+		if strings.has_prefix(flag, "-sanitize:") {
+			return SUITE_SANITIZER_SCALE * SUITE_CPU_BUDGET
+		}
+	}
+
+	return SUITE_CPU_BUDGET
+}
 
 // Packages whose unit suite holds exactly one <source>_test.odin for each
 // source file (layout_valid); the harness and load107 metrics tests have
@@ -1081,7 +1099,7 @@ test_main :: proc() {
 		}
 
 		fmt.printfln("Testing %s", suite.relative)
-		status := group_run(command[:], repository, SUITE_HANG_LIMIT, suite.relative, SUITE_CPU_BUDGET)
+		status := group_run(command[:], repository, SUITE_HANG_LIMIT, suite.relative, suite_cpu_budget(flags[:]))
 
 		if status != 0 {
 			quit(status)
