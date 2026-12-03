@@ -451,17 +451,27 @@ release_resume :: proc(p: rawptr) -> async.Resume_Result {
 
 @(test)
 raw_close_callback_may_free_transport_while_task_data_survives :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
+	testing.set_fail_timeout(t, 2 * PROBE_HANG_GUARD)
+	// Set when the probe outlived its hang guard: nothing is freed under it.
+	hung := false
 	s := new(Release_Probe)
-	defer free(s)
+	defer if !hung {
+		free(s)
+	}
 	mem.tracking_allocator_init(&s.track, runtime.heap_allocator(), runtime.heap_allocator())
-	defer mem.tracking_allocator_destroy(&s.track)
+	defer if !hung {
+		mem.tracking_allocator_destroy(&s.track)
+	}
 	s.allocator = mem.tracking_allocator(&s.track)
 	s.backend = new(async.Connection_Transport, s.allocator)
 	assert(async.init(&s.r, {workers = 2, task_capacity = 1, io_capacity = 1}) == nil)
-	defer async.destroy(&s.r)
+	defer if !hung {
+		async.destroy(&s.r)
+	}
 	client, peer := pair()
-	defer net.close(peer)
+	defer if !hung {
+		net.close(peer)
+	}
 	s.task = {
 		data = s,
 		resume = release_resume,
@@ -475,9 +485,12 @@ raw_close_callback_may_free_transport_while_task_data_survives :: proc(t: ^testi
 	assert(async.start(&s.r) == nil)
 	start := time.tick_now()
 
-	for intrinsics.atomic_load(&s.done) == 0 {
-		assert(time.tick_since(start) < 3 * time.Second)
+	for intrinsics.atomic_load(&s.done) == 0 && time.tick_since(start) < PROBE_HANG_GUARD {
 		thread.yield()
+	}
+	if !testing.expect(t, intrinsics.atomic_load(&s.done) == 1, "the probe finished") {
+		hung = true
+		return
 	}
 
 	assert(async.wait_idle(&s.r) == nil)

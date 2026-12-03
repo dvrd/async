@@ -12,7 +12,20 @@ import "shared:async/budget"
 
 Counts :: struct {
 	runs, drops, wakes, notice_drops, cancelled: int,
+	// Blocked works whose proceed did not come within OFFLOAD_HANG_GUARD:
+	// they returned anyway, and the test reports them.
+	stuck:                                       int,
 }
+
+// How long a blocked work, or the test thread, waits for the other side
+// before it gives up and reports it: only a hang guard. Under 16 parallel
+// copies of this file beside the e2e suite and CPU hogs (load ~250) a blocked
+// work waited up to 3.7 s for its proceed while the test thread ran 128
+// round trips on another lane, which a 3 s assert on the worker turned into
+// a crash of the whole suite. Every test that waits sets OFFLOAD_FAIL_TIMEOUT,
+// above it, so a timed-out test never leaves a worker waiting on its stack.
+OFFLOAD_HANG_GUARD :: 30 * time.Second
+OFFLOAD_FAIL_TIMEOUT :: 4 * OFFLOAD_HANG_GUARD
 Payload :: struct {
 	entered, proceed: ^sync.Sema,
 	allocator:        mem.Allocator,
@@ -24,7 +37,9 @@ blocked_run :: proc(p: rawptr, ctx: async.Offload_Work_Context) -> bool {
 	data := cast(^Payload)p
 	intrinsics.atomic_add(&data.counts.runs, 1)
 	sync.post(data.entered)
-	assert(sync.sema_wait_with_timeout(data.proceed, 3 * time.Second))
+	if !sync.sema_wait_with_timeout(data.proceed, OFFLOAD_HANG_GUARD) {
+		intrinsics.atomic_add(&data.counts.stuck, 1)
+	}
 	if async.offload_cancelled(ctx) {
 		intrinsics.atomic_add(&data.counts.cancelled, 1)
 	}
@@ -48,7 +63,7 @@ drop_notice :: proc(p: rawptr) {
 
 @(test)
 shutdown_notifies_while_work_is_still_blocked_and_released_owner_is_safe :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
+	testing.set_fail_timeout(t, OFFLOAD_FAIL_TIMEOUT)
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
@@ -66,7 +81,7 @@ shutdown_notifies_while_work_is_still_blocked_and_released_owner_is_safe :: proc
 	assert(error == .None)
 	testing.expect_value(t, work.data, nil)
 	testing.expect_value(t, notice.data, nil)
-	assert(sync.sema_wait_with_timeout(&entered, time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	async.offload_shutdown(&p)
 	testing.expect_value(t, intrinsics.atomic_load(&counts.wakes), 1)
 	view, result := async.offload_poll(handle)
@@ -86,18 +101,20 @@ shutdown_notifies_while_work_is_still_blocked_and_released_owner_is_safe :: proc
 	assert(async.offload_destroy(&p) == .None)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
+	testing.expectf(t, intrinsics.atomic_load(&counts.stuck) == 0, "a blocked work waited out the hang guard: %d", intrinsics.atomic_load(&counts.stuck))
 }
 
+// The work's outcome once it is not .Pending, or .Pending past
+// OFFLOAD_HANG_GUARD, which the caller's expectation then reports.
 wait_result :: proc(handle: async.Offload_Handle) -> async.Offload_View {
 	start := time.tick_now()
 
 	for {
 		view, error := async.offload_poll(handle)
 		assert(error == .None)
-		if view.outcome != .Pending {
+		if view.outcome != .Pending || time.tick_since(start) >= OFFLOAD_HANG_GUARD {
 			return view
 		}
-		assert(time.tick_since(start) < time.Second)
 		thread.yield()
 	}
 }
@@ -185,7 +202,7 @@ queued_cancel_and_expiry_skip_functions_and_keep_signal_delivery_exact :: proc(t
 	data.entered, data.proceed = &entered, &proceed
 	first, e := async.offload_submit(&p, &first_work)
 	assert(e == .None)
-	assert(sync.sema_wait_with_timeout(&entered, time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	second_work := new_work(allocator, &counts[1])
 	notice := async.Offload_Notification{&counts[1], wake_count, drop_notice}
 	second, e2 := async.offload_submit(&p, &second_work, &notice, time.tick_add(time.tick_now(), 30 * time.Millisecond))
@@ -221,6 +238,7 @@ queued_cancel_and_expiry_skip_functions_and_keep_signal_delivery_exact :: proc(t
 	}
 
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	testing.expectf(t, intrinsics.atomic_load(&counts[0].stuck) == 0, "a blocked work waited out the hang guard: %d", intrinsics.atomic_load(&counts[0].stuck))
 }
 
 Release_Notice :: struct {
@@ -263,12 +281,14 @@ notification_can_release_last_owner_without_freeing_its_active_callback :: proc(
 	assert(e == .None)
 	signal.handle = handle
 	handle = {} // Transfer this one logical lease to the signal.
-	assert(sync.sema_wait_with_timeout(&entered, time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	sync.post(&proceed)
 	start := time.tick_now()
 
 	for intrinsics.atomic_load(&counts.notice_drops) == 0 {
-		assert(time.tick_since(start) < time.Second)
+		if !testing.expect(t, time.tick_since(start) < OFFLOAD_HANG_GUARD, "the wait ended within the hang guard") {
+			break
+		}
 		thread.yield()
 	}
 
@@ -280,6 +300,7 @@ notification_can_release_last_owner_without_freeing_its_active_callback :: proc(
 	testing.expect_value(t, counts.wakes, 1)
 	testing.expect_value(t, counts.notice_drops, 1)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	testing.expectf(t, intrinsics.atomic_load(&counts.stuck) == 0, "a blocked work waited out the hang guard: %d", intrinsics.atomic_load(&counts.stuck))
 }
 
 Worker_Probe :: struct {
@@ -349,7 +370,7 @@ blocking_pool_lifecycle_is_rejected_in_runtime_callbacks_including_on_done :: pr
 wait_abandoned :: proc(p: ^async.Offload_Pool, abandoned, retained: int) -> bool {
 	start := time.tick_now()
 
-	for time.tick_since(start) < 3 * time.Second {
+	for time.tick_since(start) < OFFLOAD_HANG_GUARD {
 		stats := async.offload_stats(p)
 		if stats.abandoned == abandoned && stats.retained == retained {
 			return true
@@ -365,7 +386,7 @@ wait_abandoned :: proc(p: ^async.Offload_Pool, abandoned, retained: int) -> bool
 wait_drops :: proc(counts: ^Counts, drops: int) -> bool {
 	start := time.tick_now()
 
-	for time.tick_since(start) < 3 * time.Second {
+	for time.tick_since(start) < OFFLOAD_HANG_GUARD {
 		if intrinsics.atomic_load(&counts.drops) == drops {
 			return true
 		}
@@ -377,7 +398,7 @@ wait_drops :: proc(counts: ^Counts, drops: int) -> bool {
 
 @(test)
 released_running_job_is_counted_abandoned_until_its_slot_returns :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
+	testing.set_fail_timeout(t, OFFLOAD_FAIL_TIMEOUT)
 	counts: Counts
 	entered, proceed: sync.Sema
 	data := new(Payload)
@@ -388,7 +409,7 @@ released_running_job_is_counted_abandoned_until_its_slot_returns :: proc(t: ^tes
 	assert(async.offload_init(&p, {workers = 1, capacity = 1}) == .None)
 	handle, error := async.offload_submit(&p, &work)
 	assert(error == .None)
-	assert(sync.sema_wait_with_timeout(&entered, time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	testing.expect_value(t, async.offload_stats(&p).abandoned, 0)
 
 	// A cancelled job that still has an owner is not abandoned.
@@ -426,11 +447,12 @@ released_running_job_is_counted_abandoned_until_its_slot_returns :: proc(t: ^tes
 	async.offload_shutdown(&p)
 	assert(async.offload_join(&p) == .None)
 	assert(async.offload_destroy(&p) == .None)
+	testing.expectf(t, intrinsics.atomic_load(&counts.stuck) == 0, "a blocked work waited out the hang guard: %d", intrinsics.atomic_load(&counts.stuck))
 }
 
 @(test)
 submit_is_rejected_while_abandoned_jobs_exceed_the_configured_limit :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
+	testing.set_fail_timeout(t, OFFLOAD_FAIL_TIMEOUT)
 	p: async.Offload_Pool
 	testing.expect_value(t, async.offload_init(&p, {workers = 1, capacity = 1, max_abandoned = -1}), async.Offload_Error.Invalid_Config)
 
@@ -451,7 +473,7 @@ submit_is_rejected_while_abandoned_jobs_exceed_the_configured_limit :: proc(t: ^
 		work := async.Offload_Work{data, blocked_run, drop_payload}
 		handle, error := async.offload_submit(&p, &work)
 		assert(error == .None)
-		assert(sync.sema_wait_with_timeout(&entered, time.Second))
+		testing.expect(t, sync.sema_wait_with_timeout(&entered, OFFLOAD_HANG_GUARD), "entered was posted")
 		assert(async.offload_release(&handle) == .None)
 		testing.expect_value(t, async.offload_stats(&p).abandoned, expected)
 
@@ -486,6 +508,7 @@ submit_is_rejected_while_abandoned_jobs_exceed_the_configured_limit :: proc(t: ^
 	async.offload_shutdown(&p)
 	assert(async.offload_join(&p) == .None)
 	assert(async.offload_destroy(&p) == .None)
+	testing.expectf(t, intrinsics.atomic_load(&counts.stuck) == 0, "a blocked work waited out the hang guard: %d", intrinsics.atomic_load(&counts.stuck))
 }
 
 Fail_Allocator :: struct {
@@ -516,7 +539,7 @@ fail_allocation :: proc(
 
 @(test)
 allocation_and_partial_worker_startup_roll_back_and_allow_retry :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
+	testing.set_fail_timeout(t, OFFLOAD_FAIL_TIMEOUT)
 	// Four fixed arrays followed by two thread allocations. Failing the last
 	// allocation leaves one real worker waiting on the pool condition variable.
 	for fail_at in 1 ..= 6 {
@@ -596,7 +619,7 @@ rejections_preserve_both_owners_and_failed_results_are_never_exposed :: proc(t: 
 
 @(test)
 saturated_lane_does_not_consume_another_lanes_workers_or_slots :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
+	testing.set_fail_timeout(t, OFFLOAD_FAIL_TIMEOUT)
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
@@ -619,7 +642,7 @@ saturated_lane_does_not_consume_another_lanes_workers_or_slots :: proc(t: ^testi
 	}
 
 	for _ in 0 ..< 2 {
-		assert(sync.sema_wait_with_timeout(&entered, time.Second))
+		testing.expect(t, sync.sema_wait_with_timeout(&entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	}
 	state := async.offload_stats(&busy)
 	testing.expect_value(t, state.running, 2)
@@ -657,6 +680,9 @@ saturated_lane_does_not_consume_another_lanes_workers_or_slots :: proc(t: ^testi
 		testing.expect_value(t, count.drops, 1)
 	}
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	for &count in counts[:4] {
+	testing.expectf(t, intrinsics.atomic_load(&count.stuck) == 0, "a blocked work waited out the hang guard: %d", intrinsics.atomic_load(&count.stuck))
+	}
 }
 
 @(test)
@@ -743,6 +769,9 @@ release_original_scopes :: proc(f: ^Resource_Fixture) {
 
 resource_fixture_finish :: proc(t: ^testing.T, f: ^Resource_Fixture) {
 	f.metadata.target = nil
+	for &count in f.counts {
+		testing.expectf(t, intrinsics.atomic_load(&count.stuck) == 0, "a blocked work waited out the hang guard: %d", intrinsics.atomic_load(&count.stuck))
+	}
 
 	for &lane in f.lanes {
 		async.offload_shutdown(&lane)
@@ -760,7 +789,7 @@ resource_fixture_finish :: proc(t: ^testing.T, f: ^Resource_Fixture) {
 
 @(test)
 shared_job_budget_survives_owner_cancel_and_bounds_other_lanes :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
+	testing.set_fail_timeout(t, OFFLOAD_FAIL_TIMEOUT)
 	f: Resource_Fixture
 	resource_fixture_init(&f)
 	work := new_work(f.allocator, &f.counts[0])
@@ -770,7 +799,7 @@ shared_job_budget_survives_owner_cancel_and_bounds_other_lanes :: proc(t: ^testi
 	bytes := u64(size_of(Payload))
 	handle, error := async.offload_submit_scoped(&f.lanes[0], &work, nil, {}, f.first, bytes)
 	assert(error == .None)
-	assert(sync.sema_wait_with_timeout(&f.entered, time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&f.entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	testing.expect_value(t, resource_usage(f.observer), budget.Usage{bytes = bytes, jobs = 1, running = 1})
 	next := new_work(f.allocator, &f.counts[1])
 	notice := async.Offload_Notification{&f.counts[1], wake_count, drop_notice}
@@ -867,7 +896,7 @@ resource_blocked_run :: proc(p: rawptr, ctx: async.Offload_Work_Context) -> bool
 
 @(test)
 queued_and_running_charges_persist_through_closed_scope_shutdown :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
+	testing.set_fail_timeout(t, OFFLOAD_FAIL_TIMEOUT)
 	f: Resource_Fixture
 	resource_fixture_init(&f, 2)
 	bytes := u64(size_of(Payload))
@@ -877,7 +906,7 @@ queued_and_running_charges_persist_through_closed_scope_shutdown :: proc(t: ^tes
 	data.entered, data.proceed = &f.entered, &f.proceed
 	first, error := async.offload_submit_scoped(&f.lanes[0], &work, nil, {}, f.first, bytes)
 	assert(error == .None)
-	assert(sync.sema_wait_with_timeout(&f.entered, time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&f.entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	next := new_work(f.allocator, &f.counts[1])
 	second, queued := async.offload_submit_scoped(&f.lanes[0], &next, nil, {}, f.second, bytes)
 	assert(queued == .None)
@@ -907,7 +936,7 @@ queued_and_running_charges_persist_through_closed_scope_shutdown :: proc(t: ^tes
 
 @(test)
 resource_owner_is_not_leaked_on_partial_pool_initialization :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
+	testing.set_fail_timeout(t, OFFLOAD_FAIL_TIMEOUT)
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
 	defer mem.tracking_allocator_destroy(&track)
@@ -941,7 +970,7 @@ resource_temporary_run :: proc(p: rawptr, ctx: async.Offload_Work_Context) -> bo
 
 @(test)
 job_temporary_arena_is_charged_until_actual_call_return :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
+	testing.set_fail_timeout(t, OFFLOAD_FAIL_TIMEOUT)
 	f: Resource_Fixture
 	resource_fixture_init(&f)
 	work := new_work(f.allocator, &f.counts[0])
@@ -951,7 +980,7 @@ job_temporary_arena_is_charged_until_actual_call_return :: proc(t: ^testing.T) {
 	bytes := u64(size_of(Payload))
 	handle, error := async.offload_submit_scoped(&f.lanes[0], &work, nil, {}, f.first, bytes)
 	assert(error == .None)
-	assert(sync.sema_wait_with_timeout(&f.entered, time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&f.entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	usage := resource_usage(f.observer)
 	testing.expect(t, usage.bytes > bytes)
 	testing.expect_value(t, usage.running, u64(1))
@@ -1123,11 +1152,15 @@ concurrent_admission_cancellation_and_shutdown_dispose_every_source_once :: proc
 
 Walk_Race :: struct {
 	started, release_blocker, entered, proceed, dropped: sync.Sema,
+	// Waits on a worker or the walker that gave up (OFFLOAD_HANG_GUARD).
+	stuck:                                               int,
 }
 walk_race_blocker_run :: proc(p: rawptr, _: async.Offload_Work_Context) -> bool {
 	state := cast(^Walk_Race)p
 	sync.post(&state.started)
-	assert(sync.sema_wait_with_timeout(&state.release_blocker, 5 * time.Second))
+	if !sync.sema_wait_with_timeout(&state.release_blocker, OFFLOAD_HANG_GUARD) {
+		intrinsics.atomic_add(&state.stuck, 1)
+	}
 
 	return true
 }
@@ -1135,7 +1168,9 @@ walk_race_noop :: proc(_: rawptr) {}
 walk_race_wake :: proc(p: rawptr) {
 	state := cast(^Walk_Race)p
 	sync.post(&state.entered)
-	assert(sync.sema_wait_with_timeout(&state.proceed, 5 * time.Second))
+	if !sync.sema_wait_with_timeout(&state.proceed, OFFLOAD_HANG_GUARD) {
+		intrinsics.atomic_add(&state.stuck, 1)
+	}
 }
 walk_race_drop :: proc(p: rawptr) {
 	sync.post(&(cast(^Walk_Race)p).dropped)
@@ -1149,14 +1184,14 @@ walk_race_shutdown :: proc(p: ^async.Offload_Pool) {
 // walk must not go on to index freed or zeroed slot storage.
 @(test)
 destroy_refuses_while_shutdown_walks :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
+	testing.set_fail_timeout(t, OFFLOAD_FAIL_TIMEOUT)
 	state: Walk_Race
 	p: async.Offload_Pool
 	assert(async.offload_init(&p, {workers = 1, capacity = async.OFFLOAD_MAX_CAPACITY}) == .None)
 	blocker_work := async.Offload_Work{&state, walk_race_blocker_run, walk_race_noop}
 	blocker, error := async.offload_submit(&p, &blocker_work)
 	assert(error == .None)
-	assert(sync.sema_wait_with_timeout(&state.started, time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&state.started, OFFLOAD_HANG_GUARD), "started was posted")
 
 	// Queued behind the blocker, the target sits early in the walk; its
 	// notification holds the walk until the owner has joined.
@@ -1166,13 +1201,13 @@ destroy_refuses_while_shutdown_walks :: proc(t: ^testing.T) {
 	assert(target_error == .None)
 	walker := thread.create_and_start_with_poly_data(&p, walk_race_shutdown)
 	assert(walker != nil)
-	assert(sync.sema_wait_with_timeout(&state.entered, 5 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&state.entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	assert(async.offload_release(&target) == .None)
 	sync.post(&state.release_blocker)
 	assert(async.offload_release(&blocker) == .None)
 	testing.expect_value(t, async.offload_join(&p), async.Offload_Error.None)
 	sync.post(&state.proceed)
-	assert(sync.sema_wait_with_timeout(&state.dropped, 5 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&state.dropped, OFFLOAD_HANG_GUARD), "dropped was posted")
 
 	result := async.offload_destroy(&p)
 	for result == .Busy {
@@ -1183,4 +1218,5 @@ destroy_refuses_while_shutdown_walks :: proc(t: ^testing.T) {
 	testing.expect_value(t, result, async.Offload_Error.None)
 	thread.join(walker)
 	thread.destroy(walker)
+	testing.expectf(t, intrinsics.atomic_load(&state.stuck) == 0, "a blocked work waited out the hang guard: %d", intrinsics.atomic_load(&state.stuck))
 }

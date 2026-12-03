@@ -44,7 +44,6 @@ resolver_resume :: proc(data: rawptr) -> async.Resume_Result {
 
 resolve_once :: proc(r: ^async.Runtime, config: async.Dial_Config) -> (result: [4]net.Endpoint, count: int, error: async.Error) {
 	p := new(Resolver, runtime.heap_allocator())
-	defer free(p, runtime.heap_allocator())
 	p.r, p.config = r, config
 	p.task = {
 		data    = p,
@@ -52,7 +51,12 @@ resolve_once :: proc(r: ^async.Runtime, config: async.Dial_Config) -> (result: [
 		on_done = proc(data: rawptr) {sync.post(&(cast(^Resolver)data).finished)},
 	}
 	assert(async.spawn(r, &p.task) == nil)
-	assert(sync.sema_wait_with_timeout(&p.finished, 10 * time.Second))
+	// A hang guard: past it the resolver task still runs, so p is left to it
+	// and the caller sees .Deadline_Exceeded.
+	if !sync.sema_wait_with_timeout(&p.finished, 60 * time.Second) {
+		return {}, 0, .Deadline_Exceeded
+	}
+	defer free(p, runtime.heap_allocator())
 
 	return p.addresses, p.count, p.error
 }
