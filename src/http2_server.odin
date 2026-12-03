@@ -2569,8 +2569,8 @@ H2_Server_Stream :: struct {
 	tunnel:                   ^H2_Tunnel_State,
 	// When the stream is reset for not moving: its body, then its response.
 	deadline:                 Deadline,
-	// The deadline h2_server_outputs put 1 ms past one that expired: when it
-	// expires, the stream's timeout ends it.
+	// The expired deadline h2_server_outputs judged once more on the next
+	// pass: if the stream still has it then, its timeout ends it.
 	deadline_checked:         Deadline,
 	// h2_response_deadline: the handler's deadline replaces the response's
 	// timeouts (zero: none), and nothing the stream does moves it.
@@ -3517,22 +3517,27 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 		}
 		h2_server_output_moved(s, st)
 		fixed := st.deadline_set && st.deadline == st.deadline_fixed
+		rechecked := false
 		if st.deadline != {} && st.deadline != st.deadline_checked && !fixed && deadline_expired(d.runtime, st.deadline) {
 			// Input before timers, as nginx orders them: a deadline that
 			// passed while the task was not running, when the client's
-			// credit or body may already have come, is checked once more
-			// 1 ms on, after this resume read that input and wrote what the
-			// credit let out (h2_driver_write), which restarts the timer.
+			// credit or body may already have come, is judged once more on
+			// the next pass, after this one read that input and wrote what
+			// the credit let out (h2_driver_write), which restarts the timer.
+			// On the next pass, not on a clock a little on: a task the host
+			// held between the two would be judged at once, before its write.
 			// Once only: a stream that did not move by then is reset, so
 			// input of the connection's other frames does not keep it. A
 			// deadline the handler fixed (h2_response_deadline) is not
 			// checked again: nothing the stream does moves it, and each
-			// frame queued sets it back from the 1 ms on, which would
-			// re-grant it on every pass that queues one.
-			st.deadline = deadline_after(d.runtime, time.Millisecond)
+			// frame queued sets it back, which would re-grant it on every
+			// pass that queues one.
 			st.deadline_checked = st.deadline
+			rechecked = true
+			progress = true
 		}
-		if st.deadline != {} &&
+		if !rechecked &&
+		   st.deadline != {} &&
 		   deadline_expired(d.runtime, st.deadline) &&
 		   !st.input.end &&
 		   st.exchange == nil &&
@@ -3549,7 +3554,7 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 			st.deadline = h2_server_stream_deadline(s, st)
 			progress = true
 		}
-		if st.deadline != {} && deadline_expired(d.runtime, st.deadline) || !h2_server_body_rate(s, st) {
+		if !rechecked && st.deadline != {} && deadline_expired(d.runtime, st.deadline) || !h2_server_body_rate(s, st) {
 			_ = http2.connection_reset(&d.engine, st.handle, .Cancel)
 			st.reason = .Deadline_Exceeded
 			h2_server_close(s, st, true)

@@ -1792,6 +1792,55 @@ h2_server_resets_a_fixed_deadline_while_frames_keep_leaving :: proc(t: ^testing.
 	testing.expect_value(t, o.st.reason, Error(.Deadline_Exceeded))
 }
 
+// A response idle deadline found expired on a pass is judged once more on the
+// next pass, not on a clock 1 ms on: the pass's write goes first, so a stream
+// that moved (here, an event its handler queued while the task was not
+// running) is kept, and one that did not is reset on the next pass however
+// little time passed. With the old 1 ms re-check, a task preempted for 1 ms
+// between the re-check and the judgment reset the first stream before its
+// DATA left, and the second was not reset until 1 ms had passed. The
+// runtime's clock moves only when the test moves it.
+@(test)
+h2_server_judges_an_expired_deadline_on_the_next_pass :: proc(t: ^testing.T) {
+	for moves in ([]bool{true, false}) {
+		o: H2_One
+		block := H2_ONE_GET
+		h2_one_init(&o, block[:], true)
+		o.s._config.response_idle_timeout = time.Second
+		heap := runtime.heap_allocator()
+		assert(exchange_respond(o.x, {status = 200, content_length = -1}) == nil)
+		for _ in 0 ..< 4 {
+			h2_server_outputs(o.s)
+			h2_pool_drain(&o.s._driver.engine, &o.peer, 1 << 30)
+		}
+		testing.expectf(t, o.st.head_sent && o.st.sent == 0 && !o.st.request.closed, "moves %v: the head left alone", moves)
+
+		h2_one_advance(&o, 2 * time.Second)
+		if moves {
+			event := "data: 1\n\n"
+			chunk, made := owned.copy_bounded(transmute([]u8)event, len(event), heap)
+			assert(made == nil)
+			assert(exchange_submit(o.x, &chunk) == .Accepted)
+		}
+		h2_server_outputs(o.s)
+		h2_pool_drain(&o.s._driver.engine, &o.peer, 1 << 30)
+		testing.expectf(t, !o.st.request.closed, "moves %v: reset on the pass that found the deadline expired", moves)
+		if moves {
+			testing.expect_value(t, o.st.sent, i64(9))
+		}
+
+		h2_server_outputs(o.s)
+		h2_pool_drain(&o.s._driver.engine, &o.peer, 1 << 30)
+		if moves {
+			testing.expect(t, !o.st.request.closed, "the stream that moved was reset")
+		} else {
+			testing.expect(t, o.st.request.closed && o.st.request.reset, "the stream that did not move was not reset on the next pass")
+			testing.expect_value(t, o.st.reason, Error(.Deadline_Exceeded))
+		}
+		h2_one_destroy(&o)
+	}
+}
+
 // The write stall's bound (close_timeout) holds on a connection whatever its
 // earlier stalls charged: each stall begins an account of its own. A
 // connection whose writes stalled for 30 h in all, 2 s at a time, is still cut
