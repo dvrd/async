@@ -1638,7 +1638,10 @@ uc_tls_cause :: proc(e: async.Error) -> bool {
 // An idle pooled HTTP/1.1 connection over TLS that the server closed (its
 // idle_timeout sends close_notify and closes) is not reused: the next
 // request, a POST the client never retries, goes out on a new connection and
-// succeeds (RFC 9112 section 9.3.1). The TCP case is pinned in-package.
+// succeeds (RFC 9112 section 9.3.1). The TCP case is pinned in-package. The
+// idle timeout also bounds the wait for the first request, so it is a hang
+// guard on that: with 100 ms a loaded host held the client past it, and the
+// server closed the new connection before the GET arrived.
 @(test)
 client_drops_an_idle_tls_connection_the_server_closed :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -1646,7 +1649,7 @@ client_drops_an_idle_tls_connection_the_server_closed :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1}, http1 = {idle_timeout = 100 * time.Millisecond}) {
+	if !uc_site_start(t, site, &r, {.HTTP1}, http1 = {idle_timeout = 2 * time.Second}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -1660,7 +1663,7 @@ client_drops_an_idle_tls_connection_the_server_closed :: proc(t: ^testing.T) {
 		port    = port,
 		configs = configs[:],
 		jobs    = jobs[:],
-		gap     = 400 * time.Millisecond,
+		gap     = 4 * time.Second,
 	}
 	uc_run(t, &run, &r)
 	for &j in jobs {
