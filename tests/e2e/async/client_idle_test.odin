@@ -71,13 +71,16 @@ client_body_idle_timeout_ends_a_stalled_body :: proc(t: ^testing.T) {
 // when the server stops; the caller's own wait is twice it and more.
 UI_SPARED_IDLE :: 10 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 5 * time.Second
 
+// The HTTP/3 download's deadline in the test below.
+UI_SPARED_H3_DEADLINE :: 240 * time.Second
+
 // A caller that reads its body only once a /hello begun 2 * UI_SPARED_IDLE
 // later answered leaves each protocol's flow control to hold the server back
 // for twice the body idle bound and more: that wait is the caller's, so every
 // download completes once it reads.
 @(test)
 client_body_idle_timeout_spares_a_caller_that_does_not_read :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 180 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
@@ -100,7 +103,12 @@ client_body_idle_timeout_spares_a_caller_that_does_not_read :: proc(t: ^testing.
 		{client = 3, method = .GET, path = "/hello", delay = 2 * idle + time.Second},
 		{client = 0, method = .GET, path = "/stream", timeout = -1, read_after = 1},
 		{client = 1, method = .GET, path = "/stream", timeout = -1, read_after = 1},
-		{client = 2, method = .GET, path = "/stream", timeout = -1, read_after = 1},
+		// HTTP/3 bounds a whole exchange without a deadline, body included,
+		// by CLIENT_H3_TIMEOUT (30 s; docs/migration.md, plan 082), which
+		// the 11 s the caller does not read and the download outlasted at
+		// load 160. The deadline it gets instead is a hang guard: half of it
+		// bounds the HTTP/3 attempt.
+		{client = 2, method = .GET, path = "/stream", timeout = UI_SPARED_H3_DEADLINE, read_after = 1},
 	}
 	run := UC_Runner {
 		port    = port,
