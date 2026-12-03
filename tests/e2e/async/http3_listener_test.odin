@@ -842,7 +842,7 @@ h3_listener_extended_connect_other_protocol_reaches_the_handler :: proc(t: ^test
 // and run from the listener's stream callback on the listener task.
 @(test)
 h3_listener_tunnels_both_ways :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 150 * time.Second)
 	r: async.Runtime
 	app: H3E_App
 	if !h3e_start(t, &app, &r, {enable_connect_protocol = true}) {
@@ -858,7 +858,8 @@ h3_listener_tunnels_both_ways :: proc(t: ^testing.T) {
 	for target in ([]string{"/direct", "/step"}) {
 		tunnel := new(http3.Client_Connect)
 		defer free(tunnel)
-		deadline := time.time_add(time.now(), 10 * time.Second)
+		// A hang guard: 10 s, as it was, was outlasted at load 250.
+		deadline := time.time_add(time.now(), 60 * time.Second)
 		opened := http3.pool_connect_open(
 			pool,
 			{net.IP4_Loopback, app.port},

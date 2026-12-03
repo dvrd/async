@@ -405,7 +405,7 @@ w4_client_allocator_discipline :: proc(t: ^testing.T) {
 
 		{
 			context.allocator = ambient_allocator
-			first, opened = w4_client_lifecycle(f, pool, result, 3 * time.Second)
+			first, opened = w4_client_lifecycle(f, pool, result, E2E_EXCHANGE_WAIT)
 		}
 
 		total = owned.count
@@ -438,12 +438,12 @@ w4_client_allocator_discipline :: proc(t: ^testing.T) {
 
 		{
 			context.allocator = owned_allocator
-			e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, 3 * time.Second, result)
+			e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, E2E_EXCHANGE_WAIT, result)
 		}
 
 		{
 			context.allocator = ambient_allocator
-			_, _ = w4_client_lifecycle(f, pool, result, 3 * time.Second)
+			_, _ = w4_client_lifecycle(f, pool, result, E2E_EXCHANGE_WAIT)
 		}
 
 		fmt.printfln(
@@ -664,7 +664,7 @@ w4_server_allocator_discipline :: proc(t: ^testing.T) {
 		return
 	}
 
-	listened, first, second, opened, calls, releases := run(t, f, store, owned_allocator, ambient_allocator, result, 3 * time.Second)
+	listened, first, second, opened, calls, releases := run(t, f, store, owned_allocator, ambient_allocator, result, E2E_EXCHANGE_WAIT)
 	total = owned.count
 	fmt.printfln(
 		"W4A server: listen %v first %v second %v tunnel %v calls %d releases %d; listener allocator: %d allocations, %d bytes, %d live, %d bad frees; other context.allocator: %d allocations, %d live, %d bad frees",
@@ -780,9 +780,9 @@ w4_live_standalone_allocators :: proc(t: ^testing.T) {
 		blocked_streams = 16,
 	}
 	fields := [1]Field{{"x-custom-one", "a-value-worth-indexing", false}}
-	e2e_exchange(f, pool, {method = "GET", target = "/a", qpack = qpack, headers = fields[:]}, 3 * time.Second, result)
+	e2e_exchange(f, pool, {method = "GET", target = "/a", qpack = qpack, headers = fields[:]}, E2E_EXCHANGE_WAIT, result)
 	first := result.error
-	e2e_exchange(f, pool, {method = "POST", target = "/b", qpack = qpack, headers = fields[:], body = data[:], trailers = {{"x-t", "v", false}}}, 3 * time.Second, result)
+	e2e_exchange(f, pool, {method = "POST", target = "/b", qpack = qpack, headers = fields[:], body = data[:], trailers = {{"x-t", "v", false}}}, E2E_EXCHANGE_WAIT, result)
 	second := result.error
 	// A request left pending in its body when the connection is closed.
 	f.port = saved

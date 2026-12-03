@@ -244,7 +244,7 @@ h3c_free_jobs :: proc(jobs: []H3C_Job) {
 // the next exchange resolves again and succeeds on a new lane.
 @(test)
 h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 90 * time.Second)
+	testing.set_fail_timeout(t, 180 * time.Second)
 	r: async.Runtime
 	app: H3E_App
 	if !h3e_start(t, &app, &r, {max_request_body_bytes = 2 * H3C_MIB}) {
@@ -268,8 +268,11 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 	defer h3c_free_jobs(jobs)
 	client := new(H3C_Client)
 	defer free(client)
+	// A hang guard: the 1 MiB echo took more than the default 20 s at load
+	// 250, and failed with .Deadline_Exceeded halfway.
+	client.deadline = 90 * time.Second
 	h3c_run(client, &app, pool, &roots, jobs)
-	finished := sync.sema_wait_with_timeout(&client.done, 60 * time.Second)
+	finished := sync.sema_wait_with_timeout(&client.done, 150 * time.Second)
 	testing.expect(t, finished, "the client finished")
 	if finished {
 		echo := &jobs[0]
@@ -1137,11 +1140,14 @@ h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
 	}
 }
 
+// The shutdown deadline of the test below.
+H3C_SHUTDOWN_GUARD :: 120 * time.Second
+
 // h3_listener_shutdown with a request open: that request completes, a new
 // connection is refused, and the listener ends before the deadline.
 @(test)
 h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 180 * time.Second)
 	r: async.Runtime
 	app: H3E_App
 	if !h3e_start(t, &app, &r, {}) {
@@ -1167,8 +1173,12 @@ h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 		time.sleep(10 * time.Millisecond)
 	}
 	testing.expect(t, intrinsics.atomic_load(&app.requests) == 1, "the slow request arrived")
-	started := time.tick_now()
-	async.h3_listener_shutdown(&app.listener, async.deadline_after(app.r, 5 * time.Second))
+	// The shutdown deadline is a hang guard: a listener that waited for it
+	// instead of ending once its open request completed would take this
+	// long, past the wait for its end below. It once was 5 s and checked by
+	// the clock, which a loaded host outlasted (5 to 13 s at load 250)
+	// though the listener ended on its own.
+	async.h3_listener_shutdown(&app.listener, async.deadline_after(app.r, H3C_SHUTDOWN_GUARD))
 	for i := 0; i < 500 && !intrinsics.atomic_load(&app.listener._draining); i += 1 {
 		time.sleep(2 * time.Millisecond)
 	}
@@ -1187,9 +1197,8 @@ h3_listener_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 		j := &late[0]
 		testing.expectf(t, j.error != nil && j.status == 0, "a new connection is refused: %v %d", j.error, j.status)
 	}
-	ended := sync.sema_wait_with_timeout(&app.done, 10 * time.Second)
-	testing.expect(t, ended, "the listener ended on its own")
-	testing.expectf(t, time.tick_since(started) < 5 * time.Second, "before the deadline: %v", time.tick_since(started))
+	ended := sync.sema_wait_with_timeout(&app.done, H3C_SHUTDOWN_GUARD / 2)
+	testing.expect(t, ended, "the listener ended on its own, well before its deadline")
 	testing.expect_value(t, app.closed, app.requests)
 	testing.expect_value(t, app.open_seen, 1)
 	testing.expect(t, app.allocator, "the request carries the listener's allocator")
