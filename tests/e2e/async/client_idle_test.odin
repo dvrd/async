@@ -7,6 +7,7 @@ package async_e2e
 
 import "base:runtime"
 import "core:log"
+import "core:sync"
 import "core:thread"
 import "core:testing"
 import "core:time"
@@ -165,7 +166,8 @@ us_late_body :: proc(r: ^async.Server_Request, w: ^async.Server_Response, q: ^US
 
 // The client task held, not the server silent: each protocol's exchange
 // reads five octets of /late-body, finds nothing and arms its 4 s body idle
-// bound; then the client's runtime, one worker, is held 7 s by another task
+// bound; once all three did, the client's runtime, one worker, is held 7 s by
+// another task
 // while the server sends the other 95 octets into the socket. The bound
 // counts the time on its ticks, at most one (1 s) for a check that came
 // late because the client did not run (Idle_Clock), so the download
@@ -210,11 +212,29 @@ client_body_idle_timeout_spares_a_held_client :: proc(t: ^testing.T) {
 	}
 	hog := H2O_Hog{hold = 7 * time.Second}
 	hog.task = {data = &hog, resume = h2o_hog_resume}
-	holder := thread.create_and_start_with_poly_data2(&client, &hog, proc(r: ^async.Runtime, hog: ^H2O_Hog) {
-		// The five octets were read and the bound armed by now; the rest
-		// comes at 2.5 s, while the client is held.
-		time.sleep(time.Second)
-		assert(async.spawn(r, &hog.task) == nil)
+	Holder :: struct {
+		r:    ^async.Runtime,
+		hog:  ^H2O_Hog,
+		jobs: []UC_Job,
+	}
+	holding := Holder{&client, &hog, jobs[:]}
+	holder := thread.create_and_start_with_poly_data(&holding, proc(h: ^Holder) {
+		// Once every exchange read its five octets and armed its bound (a
+		// hang guard bounds the wait): the rest comes 2.5 s after each
+		// request arrived, mostly while the client is held. A host that ran
+		// the client late is not mistaken for this test's hold.
+		began := time.tick_now()
+		for time.tick_since(began) < 60 * time.Second {
+			read := true
+			for &j in h.jobs {
+				read = read && sync.atomic_load(&j.received_count) >= 5
+			}
+			if read {
+				break
+			}
+			time.sleep(10 * time.Millisecond)
+		}
+		assert(async.spawn(h.r, &h.hog.task) == nil)
 	})
 	uc_run(t, &run, &client)
 	thread.join(holder)
