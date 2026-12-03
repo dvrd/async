@@ -1973,6 +1973,8 @@ H2C_Script :: struct {
 	mode:      H2C_Script_Mode,
 	interims:  int,
 	worker:    ^thread.Thread,
+	// Ping_Flood: the thread that sends the flood and the response.
+	flood:     ^thread.Thread,
 	// What the client sent: requests (HEADERS), DATA octets on stream 1,
 	// and its RST_STREAM frames with the last one's stream and code.
 	requests:  int,
@@ -2011,7 +2013,23 @@ H2C_Script :: struct {
 	zero_quiet:   int,
 }
 
+// The Ping_Flood peer's flood: 300 PINGs, past the client's budget, then the
+// response.
+h2c_script_flood :: proc(conn: net.TCP_Socket, stream: u32) {
+	for i in 0 ..< 300 {
+		ping := [8]u8{1, 2, 3, 4, 5, 6, u8(i >> 8), u8(i)}
+		h2c_script_send(conn, 6, 0, 0, ping[:])
+	}
+	h2c_script_status(conn, stream, 200, true)
+}
+
+// One frame at a time: the Ping_Flood peer sends from a thread of its own
+// while its reading loop answers frames (h2c_script_flood).
+h2c_script_send_lock: sync.Mutex
+
 h2c_script_send :: proc(conn: net.TCP_Socket, kind, flags: u8, stream: u32, payload: []u8) {
+	sync.mutex_lock(&h2c_script_send_lock)
+	defer sync.mutex_unlock(&h2c_script_send_lock)
 	head := [9]u8 {
 		u8(len(payload) >> 16), u8(len(payload) >> 8), u8(len(payload)), kind, flags,
 		u8(stream >> 24), u8(stream >> 16), u8(stream >> 8), u8(stream),
@@ -2041,6 +2059,12 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 		return
 	}
 	defer net.close(conn)
+	// Before the close: the flood's thread sends on conn.
+	defer if p.flood != nil {
+		thread.join(p.flood)
+		thread.destroy(p.flood)
+		p.flood = nil
+	}
 	if p.mode == .Close_At_Once {
 		return
 	}
@@ -2238,11 +2262,17 @@ h2c_script_answer :: proc(p: ^H2C_Script, conn: net.TCP_Socket, stream: u32) {
 		refused := [4]u8{0, 0, 0, 7}
 		h2c_script_send(conn, 3, 0, stream, refused[:])
 	case .Ping_Flood:
-		if stream == 1 {
-			for i in 0 ..< 300 {
-				ping := [8]u8{1, 2, 3, 4, 5, 6, u8(i >> 8), u8(i)}
-				h2c_script_send(conn, 6, 0, 0, ping[:])
-			}
+		if stream == 1 && p.flood == nil {
+			// From a thread of its own, so this peer goes on reading while
+			// it floods: the client answers with its GOAWAY and closes,
+			// reading the peer out for one second at most
+			// (STREAM_CLOSE_LINGER). A peer that read only once it had sent
+			// everything read after that, on a loaded host, when the
+			// client's reset (its close with the flood unread) had
+			// discarded the GOAWAY from its receive queue: 0 GOAWAYs in 14
+			// of 36 runs, the client ending with ENHANCE_YOUR_CALM in all.
+			p.flood = thread.create_and_start_with_poly_data2(conn, stream, h2c_script_flood)
+			return
 		}
 		h2c_script_status(conn, stream, 200, true)
 	case .Trailers_Then_Reset:
