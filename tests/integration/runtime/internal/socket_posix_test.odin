@@ -239,6 +239,16 @@ reset_resume :: proc(p: rawptr) -> Resume_Result {
 	return .Done
 }
 
+// Waits, without consuming it, until the peer's reset reached client: writes
+// made before it lands are buffered and succeed.
+reset_arrived :: proc(client: net.TCP_Socket) -> bool {
+	descriptor := posix.pollfd {
+		fd     = posix.FD(client),
+		events = {.IN},
+	}
+	return posix.poll(&descriptor, 1, 60_000) == 1
+}
+
 // RFC 9293 section 3.10.7.4: an RST in ESTABLISHED makes outstanding receives
 // and sends fail with "reset". The peer aborts with SO_LINGER {1, 0}: a read
 // reports a connection error, not the orderly end (.EOF) and not a timeout; a
@@ -275,6 +285,7 @@ operations_on_a_reset_connection_fail_without_a_signal :: proc(t: ^testing.T) {
 		}
 		assert(posix.setsockopt(posix.FD(peer), posix.SOL_SOCKET, .LINGER, &linger, size_of(linger)) == .OK)
 		net.close(peer)
+		testing.expectf(t, reset_arrived(client), "%v: the reset never arrived", n.operation)
 		assert(wake(&runtime, &n.task) && start(&runtime) == nil)
 		completed := sync.sema_wait_with_timeout(&n.completed, 5 * time.Second)
 		if !completed {
