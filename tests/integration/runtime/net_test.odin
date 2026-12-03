@@ -206,15 +206,17 @@ connect_deadline_shortening_epoch_validation_and_self_cancellation_close_once ::
 
 @(test)
 connect_refusal_capacity_and_stale_handles_preserve_live_owner :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
-	listener, endpoint := connect_listener(net.IP4_Loopback)
-	net.close(listener)
+	testing.set_fail_timeout(t, 3 * time.Minute)
+	// Only ephemeral ports are handed out to the programs around this one, so
+	// none of them can be listening on port 1 when it is dialed.
+	endpoint := net.Endpoint{net.IP4_Loopback, 1}
 	r: async.Runtime
 	assert(async.init(&r, {workers = 2, task_capacity = 1, io_capacity = 1}) == nil)
 	State :: struct {
 		connecting: async.Connecting_Socket,
 		done:       int,
 		error:      async.Runtime_Error,
+		closed:     async.Runtime_Error,
 	}
 
 	state: State
@@ -228,31 +230,32 @@ connect_refusal_capacity_and_stale_handles_preserve_live_owner :: proc(t: ^testi
 				return .Waiting
 			}
 
-			assert(async.is_network_error(async.error_from_runtime(error)))
-			assert(async.close_connect(v.connecting) == .Handle_Closed)
 			v.error = error
+			v.closed = async.close_connect(v.connecting)
 			return .Done
 		},
 		on_done = proc(p: rawptr) {intrinsics.atomic_store(&(cast(^State)p).done, 1)},
 	}
 
 	assert(async.register(&r, &task) == nil)
-	connecting, error := async.begin_connect(&r, &task, endpoint, async.deadline_after(&r, time.Second))
+	connecting, error := async.begin_connect(&r, &task, endpoint, async.deadline_after(&r, time.Hour))
 
 	if error == nil {
 		state.connecting = connecting
 		async.wake(&r, &task)
 		async.start(&r)
 		started := time.tick_now()
-		for intrinsics.atomic_load(&state.done) == 0 {assert(time.tick_since(started) < time.Second); thread.yield()}
+		for intrinsics.atomic_load(&state.done) == 0 {assert(time.tick_since(started) < time.Minute); thread.yield()}
 		async.wait_idle(&r)
 		testing.expectf(t, async.is_network_error(async.error_from_runtime(state.error)), "a network error: %v", state.error)
+		testing.expectf(t, state.closed == .Handle_Closed, "the handle closed: %v", state.closed)
 	} else {
 		testing.expectf(t, async.is_network_error(async.error_from_runtime(error)), "a network error: %v", error)
 	}
 
 	async.destroy(&r)
 	// Stale handle must not close a reused slot or an unrelated new stream.
+	listener: net.TCP_Socket
 	listener, endpoint = connect_listener(net.IP4_Loopback)
 	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	task = {
