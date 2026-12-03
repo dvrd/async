@@ -50,9 +50,12 @@ idle_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_
 			s.slow_since = time.tick_now()
 		}
 
-		// Held past the idle period by another negotiated period, so that
-		// the connection outlives it only through the PINGs.
-		if held := time.tick_since(s.slow_since); held < s.hold || held < s.effective + CLIENT_IDLE {
+		// Held past twice the idle period the server computes, and another
+		// negotiated period, so that the connection outlives it only through
+		// the PINGs: the client computes its own from its own PTO, which a
+		// loaded host can make larger than the server's (3.7 s against a
+		// 3.5 s hold at load 300).
+		if held := time.tick_since(s.slow_since); held < s.hold || held < 2 * s.effective + CLIENT_IDLE {
 			return .Pending
 		}
 	} else {
