@@ -7,6 +7,7 @@ package async_e2e
 
 import "base:runtime"
 import "core:log"
+import "core:net"
 import "core:sync"
 import "core:thread"
 import "core:testing"
@@ -247,5 +248,196 @@ client_body_idle_timeout_spares_a_held_client :: proc(t: ^testing.T) {
 	}
 	uc_free(&run)
 	end_runtime(t, &client)
+	uc_site_stop(t, site)
+}
+
+// A UDP relay between an HTTP/3 client and the server that, once flooding
+// is set, also sends the client copies of a datagram the server sent
+// earlier, without pause, from UI_FLOOD_THREADS threads: the client drops
+// each one, but its socket is never found empty and every pass of its
+// exchange takes datagrams.
+UI_Flood_Relay :: struct {
+	outer:     net.UDP_Socket,
+	inner:     net.UDP_Socket,
+	port:      int,
+	server:    net.Endpoint,
+	client:    net.Endpoint,
+	have:      bool,
+	lock:      sync.Mutex,
+	stop:      bool,
+	// The job whose octets arm the flood, and how many it must have read.
+	job:       ^UC_Job,
+	arm_at:    int,
+	flooding:  bool,
+	// The flood ran out its hang guard before the job ended.
+	expired:   bool,
+	junk:      int,
+	// The largest 1-RTT datagram the server sent, which the flood replays.
+	replay:    [2048]u8,
+	replay_n:  int,
+	threads:   [UI_FLOOD_THREADS]^thread.Thread,
+}
+
+UI_FLOOD_THREADS :: 2
+
+// A hang guard: the flood goes on at most this long, well inside the
+// connection's own idle timeout (30 s), which would end the exchange too.
+UI_FLOOD_GUARD :: 10 * time.Second
+
+ui_flood_relay_start :: proc(relay: ^UI_Flood_Relay, server_port: int) -> bool {
+	relay.server = {net.IP4_Loopback, server_port}
+	outer, outer_error := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	if outer_error != nil {
+		return false
+	}
+	inner, inner_error := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	if inner_error != nil {
+		net.close(outer)
+		return false
+	}
+	relay.outer, relay.inner = outer, inner
+	endpoint, bound_error := net.bound_endpoint(outer)
+	assert(bound_error == nil)
+	relay.port = endpoint.port
+	assert(net.set_blocking(outer, false) == nil)
+	assert(net.set_blocking(inner, false) == nil)
+	relay.threads[0] = thread.create_and_start_with_poly_data(relay, ui_flood_relay_forward)
+	for index in 1 ..< UI_FLOOD_THREADS {
+		relay.threads[index] = thread.create_and_start_with_poly_data(relay, ui_flood_relay_junk)
+	}
+	return true
+}
+
+ui_flood_relay_stop :: proc(relay: ^UI_Flood_Relay) {
+	sync.atomic_store(&relay.stop, true)
+	for worker in relay.threads {
+		thread.join(worker)
+		thread.destroy(worker)
+	}
+	net.close(relay.outer)
+	net.close(relay.inner)
+}
+
+// Forwards both ways, arms the flood once the job read arm_at octets, and
+// floods.
+ui_flood_relay_forward :: proc(relay: ^UI_Flood_Relay) {
+	buffer: [2048]u8
+	armed: time.Tick
+	for !sync.atomic_load(&relay.stop) {
+		if n, from, error := net.recv_udp(relay.outer, buffer[:]); error == nil && n > 0 {
+			sync.lock(&relay.lock)
+			relay.client, relay.have = from, true
+			sync.unlock(&relay.lock)
+			_, _ = net.send_udp(relay.inner, buffer[:n], relay.server)
+		}
+		if n, _, error := net.recv_udp(relay.inner, buffer[:]); error == nil && n > 0 {
+			sync.lock(&relay.lock)
+			client, have := relay.client, relay.have
+			sync.unlock(&relay.lock)
+			if have {
+				_, _ = net.send_udp(relay.outer, buffer[:n], client)
+			}
+			if buffer[0] & 0x80 == 0 && !sync.atomic_load(&relay.flooding) && n >= relay.replay_n {
+				sync.lock(&relay.lock)
+				relay.replay_n = copy(relay.replay[:], buffer[:n])
+				sync.unlock(&relay.lock)
+			}
+		}
+		if !sync.atomic_load(&relay.flooding) {
+			if sync.atomic_load(&relay.job.octets) >= relay.arm_at {
+				armed = time.tick_now()
+				sync.atomic_store(&relay.flooding, true)
+			}
+			continue
+		}
+		if sync.atomic_load(&relay.job.done) {
+			continue
+		}
+		if time.tick_since(armed) > UI_FLOOD_GUARD {
+			sync.atomic_store(&relay.expired, true)
+			sync.atomic_store(&relay.flooding, false)
+			sync.atomic_store(&relay.arm_at, max(int))
+			continue
+		}
+		ui_flood_relay_burst(relay)
+	}
+}
+
+ui_flood_relay_junk :: proc(relay: ^UI_Flood_Relay) {
+	for !sync.atomic_load(&relay.stop) {
+		if sync.atomic_load(&relay.flooding) && !sync.atomic_load(&relay.job.done) {
+			ui_flood_relay_burst(relay)
+		} else {
+			time.sleep(time.Millisecond)
+		}
+	}
+}
+
+// 64 datagrams made from the server's largest 1-RTT datagram from before
+// the flood: its connection ID, then octets that change from one to the
+// next where the header protection takes its sample, padded to 1200 octets,
+// so that each one decodes to another packet number and fails
+// authentication only once the client decrypted all of it.
+ui_flood_relay_burst :: proc(relay: ^UI_Flood_Relay) {
+	junk: [1200]u8
+	sync.lock(&relay.lock)
+	client := relay.client
+	copy(junk[:], relay.replay[:relay.replay_n])
+	sync.unlock(&relay.lock)
+	for index in 0 ..< 64 {
+		junk[20] = u8(index)
+		junk[21] = u8(sync.atomic_load(&relay.junk))
+		_, _ = net.send_udp(relay.outer, junk[:], client)
+	}
+	sync.atomic_add(&relay.junk, 64)
+}
+
+// The HTTP/3 body idle bound under a flood: /part sends its head and five
+// octets of a 100-octet body, then nothing, while a relay sends the client
+// copies of an old datagram without pause. Every pass of the exchange takes datagrams,
+// none of them body octets, so the body stayed silent and the exchange fails
+// with .Deadline_Exceeded at the bound, while the flood still runs. Before,
+// a pass that took datagrams yielded before it checked the bound, and a
+// client whose socket was never found empty was never charged.
+@(test)
+client_body_idle_timeout_ends_a_stalled_body_under_a_datagram_flood :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !uc_site_start(t, site, &r, {.HTTP1, .H3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	relay := new(UI_Flood_Relay, runtime.heap_allocator())
+	defer free(relay, runtime.heap_allocator())
+	jobs := [?]UC_Job{{client = 0, method = .GET, path = "/part", timeout = -1}}
+	relay.job, relay.arm_at = &jobs[0], 5
+	if !testing.expect(t, ui_flood_relay_start(relay, site.app.quic_port), "the relay started") {
+		uc_site_stop(t, site)
+		return
+	}
+	configs := [?]async.Client_Config {
+		{dial = uc_dial(relay.port, &site.roots), protocols = {.H3}, h3_pool = &site.pool, body_idle_timeout = UI_BODY_IDLE},
+	}
+	run := UC_Runner {
+		port    = relay.port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	flooding := sync.atomic_load(&relay.flooding)
+	expired := sync.atomic_load(&relay.expired)
+	ui_flood_relay_stop(relay)
+	j := &jobs[0]
+	log.infof("under a flood of %d datagrams: %v after %v, %d octets", relay.junk, j.error, time.tick_diff(j.began, j.ended), len(j.received))
+	testing.expectf(t, j.status == 200 && string(j.received[:]) == "part\n", "the head and the first octets arrived: %d %q", j.status, string(j.received[:]))
+	testing.expectf(t, j.error == .Deadline_Exceeded, "the stalled body: %v", j.error)
+	testing.expectf(t, j.bound && j.protocol == .H3, "ran on %v", j.protocol)
+	// The flood may not have begun when the bound fired on a loaded host;
+	// what matters is that the bound did not wait for the flood to end.
+	testing.expectf(t, !expired, "the bound fired only after the flood stopped (flooding %v)", flooding)
+	uc_free(&run)
 	uc_site_stop(t, site)
 }

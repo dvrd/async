@@ -606,18 +606,23 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 		x._state = .Done
 		return .Done
 	}
-	if !idle {
-		sync.unlock(&p._mutex)
-		return .Yield
-	}
+	// The body idle clock is checked on every pass, whether the lane found
+	// its socket empty or not: a body octet that arrived in this pass
+	// stopped it already (h3_sink_write), and a pass that only took other
+	// datagrams (a flood of PINGs, of duplicates, of junk) is time the body
+	// stayed silent. Checked only on a pass that found the socket empty, as
+	// it was, a peer that never let the socket empty was never charged.
 	if idle_clock_expired(&x._idle, x._runtime) {
 		// The body stayed silent past body_idle_timeout while the caller
-		// waited for it, and the lane has nothing more: the request is reset
-		// and its lane given back.
+		// waited for it: the request is reset and its lane given back.
 		sync.unlock(&p._mutex)
 		h3_exchange_release(x)
 		h3_exchange_fail(x, .Deadline_Exceeded, .Deadline)
 		return .Done
+	}
+	if !idle {
+		sync.unlock(&p._mutex)
+		return .Yield
 	}
 	if !x._watched {
 		if error := h3_watch_open(&x._watch, &x._watched, x._task, c); error != nil {
