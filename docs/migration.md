@@ -24,7 +24,7 @@ An HTTP/2 connection (server or client) whose Stream refuses its writes for `clo
 
 ### `h2_client_sent_code` names the code of the HTTP/2 client's own GOAWAY
 
-New: `h2_client_sent_code(c) -> u32`, beside `h2_client_peer_code`. It returns the error code of the GOAWAY the client sent when it ended the connection for the server's violation (ENHANCE_YOUR_CALM for a flood past its unproductive budget, PROTOCOL_ERROR for a malformed frame), and zero when it sent none or a graceful NO_ERROR. `h2_client_failure` is unchanged: a flood still reads `.Protocol_Failed`. The capsule `http2` gains `connection_terminal_code`, the engine's record of the code it queued, which the client reads when it closes. **Hosts check:** nothing; a host that logged only `h2_client_failure` can now also log the code the server was told.
+New: `h2_client_sent_code(c) -> u32`, beside `h2_client_peer_code`. It returns the error code of the GOAWAY the client queued when it ended the connection for the server's violation (ENHANCE_YOUR_CALM for a flood past its unproductive budget, PROTOCOL_ERROR for a malformed frame), and zero when it queued none or a graceful NO_ERROR; when the transport failed, that GOAWAY may not have reached the server. `h2_client_failure` is unchanged: a flood still reads `.Protocol_Failed`. The capsule `http2` gains `connection_terminal_code`, the engine's record of the code it queued, which the client reads when it closes. **Hosts check:** nothing; a host that logged only `h2_client_failure` can now also log the code the client queued.
 
 ### The clients' body idle bound charges at most one tick for a client stall
 

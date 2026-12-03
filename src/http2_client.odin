@@ -602,10 +602,11 @@ h2_client_peer_code :: proc(c: ^H2_Client) -> u32 {
 
 // The code of this client's own GOAWAY, the one its engine queued when it ended
 // the connection for the server's violation (an H2_Error_Code, such as
-// ENHANCE_YOUR_CALM for a flood, RFC 9113 section 10.5); zero when it sent
+// ENHANCE_YOUR_CALM for a flood, RFC 9113 section 10.5); zero when it queued
 // none, or a graceful NO_ERROR. h2_client_failure says why the connection
-// ended as an Error; this is the code the server was told. Valid until
-// h2_client_destroy.
+// ended as an Error; this is the code the client queued in its GOAWAY, which
+// may not have reached the server when the transport failed or the
+// connection was aborted. Valid until h2_client_destroy.
 h2_client_sent_code :: proc(c: ^H2_Client) -> u32 {
 	if !h2_client_valid(c) || !owner_or_idle(c._driver.task, "h2_client_sent_code") {
 		return 0
