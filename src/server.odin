@@ -83,6 +83,12 @@ Server_Config :: struct {
 	// counted: it has no handshake. An established connection does not hold a
 	// slot. HTTP/3's own table still bounds it.
 	max_handshakes:      int,
+	// Response encoders the handlers run at once, counted through the
+	// limit request_coding_limit gives them: a handler passes it to
+	// coding_encode_smaller (nil past the limit) or Body_Encoder_Config.limit
+	// (.Capacity past it) and sends the body unencoded when refused. Zero is
+	// CODING_DEFAULT_MAX_ENCODERS. Negative turns the cap off.
+	max_encoders:        int,
 	// Bytes the server may hold. The count is the uncharged gauge (TLS, Stream
 	// staging, an unmanaged HTTP/2 connection, HTTP/3) plus the root scope's
 	// used bytes when scope is managed; a managed connection's buffers are in
@@ -231,6 +237,9 @@ Server :: struct {
 	// finishes, fails, or the connection retires first. HTTP/3's unfinished
 	// handshakes share it. Under _mutex.
 	_handshakes:  int,
+	// The handlers' encoders (max_encoders), handed out by
+	// request_coding_limit.
+	_coding:      Coding_Limit,
 	// Uncharged bytes. Atomic. Connections and the HTTP/3 listener add to it.
 	_gauge:       Load_Gauge,
 	// The HTTP/3 listener's counting allocator. A connection keeps its own.
@@ -389,6 +398,7 @@ server_begin :: proc(s: ^Server, task: ^Task, config: Server_Config, handler: Ha
 		_allocator = settings.allocator,
 		_max       = settings.max_connections,
 		_tcp       = settings.protocols & {.HTTP1, .H2} != {},
+		_coding    = {max_encoders = max(settings.max_encoders, 0)},
 	}
 	s._alpn, s._alpn_count = server_alpn(settings.protocols)
 	s._connections = make([dynamic]^Server_Connection, settings.allocator)
@@ -905,6 +915,16 @@ request_allocator :: proc(r: ^Server_Request) -> mem.Allocator {
 	return {}
 }
 
+// The server's cap on the encoders its handlers run at once
+// (Server_Config.max_encoders), for coding_encode_smaller and
+// Body_Encoder_Config.limit. Nil when the server turned the cap off.
+request_coding_limit :: proc(r: ^Server_Request) -> ^Coding_Limit {
+	if r == nil || r._server == nil || r._server._config.max_encoders < 0 {
+		return nil
+	}
+	return &r._server._coding
+}
+
 // The request ended: its response was sent whole, or it was reset
 // (request_reset). Nothing the handler does reaches the peer any more; it
 // releases what it holds, its exchange included, and returns .Done.
@@ -1401,6 +1421,9 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	}
 	if result.max_handshakes == 0 {
 		result.max_handshakes = SERVER_DEFAULT_HANDSHAKES
+	}
+	if result.max_encoders == 0 {
+		result.max_encoders = CODING_DEFAULT_MAX_ENCODERS
 	}
 	if result.max_connections == 0 && r != nil {
 		result.max_connections = capacity(r).tasks

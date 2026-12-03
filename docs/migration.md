@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### `Server_Config.max_encoders` caps the encoders a server's handlers run
+
+New: `Server_Config.max_encoders` (zero is `CODING_DEFAULT_MAX_ENCODERS`, 16; negative turns the cap off, as `max_handshakes` does) and `request_coding_limit(r)`, which gives a handler the server's `Coding_Limit` (nil when off). The server leaves content coding to the host, so the cap counts the encoders the handlers run through it: pass it as `coding_encode_smaller(..., limit = request_coding_limit(r))` or `Body_Encoder_Config.limit`, and send the body unencoded when the call returns nil or init `.Capacity`. **Hosts check:** a host that compresses responses passes the limit on each encode, and with `request_allocator(r)` its scratch is charged as well.
+
 ### A task callback's temp allocator is a fixed arena emptied after each callback
 
 `context.temp_allocator` inside a task callback (resume, `on_cancel`, `on_done`) was the fork's default temp allocator: 4 MiB per worker thread on first use, growing, and never emptied by the runtime, so a handler's `fmt.tprintf` accumulated for the life of the worker. It is now a fixed arena per worker of `Config.temp_bytes` (zero is `DEFAULT_TEMP_BYTES`, 64 KiB), taken from `Config.allocator` at `init` and emptied when each callback returns; an allocation past it fails with `.Out_Of_Memory`. `ws_connect_h3` no longer takes its URL from the temp allocator. **Hosts check:** nothing a callback takes from `context.temp_allocator` may outlive the callback (keep it in the task's own allocator instead), and a callback that formats more than 64 KiB at once raises `Config.temp_bytes`.

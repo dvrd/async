@@ -6,6 +6,23 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
+// A handler gets the server's coding limit, and none when the server turned
+// it off (a negative max_encoders) or the request has no server.
+@(test)
+request_coding_limit_is_the_servers_unless_off :: proc(t: ^testing.T) {
+	s: Server
+	s._config.max_encoders = 2
+	s._coding.max_encoders = 2
+	request := Server_Request {
+		_server = &s,
+	}
+	testing.expect(t, request_coding_limit(&request) == &s._coding)
+	s._config.max_encoders = -1
+	testing.expect(t, request_coding_limit(&request) == nil)
+	testing.expect(t, request_coding_limit(&Server_Request{}) == nil)
+	testing.expect(t, request_coding_limit(nil) == nil)
+}
+
 // Defaults, the TLS that HTTP/3 needs, and the budget the HTTP/1.1 facade
 // takes from the server's.
 @(test)
@@ -49,6 +66,11 @@ server_config_fills_defaults_and_refuses_http3_without_tls :: proc(t: ^testing.T
 	testing.expect(t, valid && resolved.max_handshakes == 4, "an explicit handshake cap")
 	_, valid = server_config_resolve(nil, {max_connections_per_address = -1})
 	testing.expect(t, !valid, "a negative per-address limit")
+	testing.expect_value(t, resolved.max_encoders, CODING_DEFAULT_MAX_ENCODERS)
+	resolved, valid = server_config_resolve(nil, {max_encoders = -1})
+	testing.expect(t, valid && resolved.max_encoders == -1, "a negative coding limit is off")
+	resolved, valid = server_config_resolve(nil, {max_encoders = 3})
+	testing.expect(t, valid && resolved.max_encoders == 3, "an explicit coding limit")
 
 	limits := Budget_Limits {
 		streams = 3,

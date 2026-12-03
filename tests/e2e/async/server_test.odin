@@ -65,8 +65,12 @@ US_Route :: enum {
 	// The request's x-padded value in brackets, answered with the field
 	// x-padded set to US_PADDED, which carries SP and HTAB at either end.
 	Padded,
-	// H1_GZIP_TEXT gzip-coded, with Content-Length and Content-Encoding.
+	// H1_GZIP_TEXT gzip-coded, with Content-Length and Content-Encoding,
+	// under the server's coding limit; unencoded when the limit is full.
 	Gzip,
+	// Holds a gzip encoder in the server's coding limit until the test
+	// destroys it (US_App.coding_held); 503 when the limit refuses it.
+	Coding_Hold,
 	// "ok", with two set-cookie fields: a=1 and b=2.
 	Set_Cookies,
 }
@@ -122,6 +126,8 @@ US_App :: struct {
 	peers:         [async.Protocol][2]async.Peer_Identity,
 	// What response_deadline returned for /poll.
 	deadline_error: async.Error,
+	// /coding-hold: the encoder held in the server's coding limit.
+	coding_held:    async.Body_Encoder,
 }
 
 // One request's handler state, in request.user.
@@ -185,6 +191,8 @@ us_route :: proc(path: string) -> US_Route {
 		return .Gzip
 	case "/set-cookies":
 		return .Set_Cookies
+	case "/coding-hold":
+		return .Coding_Hold
 	}
 
 	return .Missing
@@ -540,21 +548,32 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		assert(async.response_send(w, &q.x) == nil)
 		q.answered = true
 	case .Gzip:
-		encoded := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), async.request_allocator(r))
-		defer delete(encoded, async.request_allocator(r))
-		assert(async.response_exchange_init(w, &q.x) == nil)
+		allocator := async.request_allocator(r)
+		encoded := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), allocator, limit = async.request_coding_limit(r))
+		defer delete(encoded, allocator)
+		body := encoded
 		head := async.HTTP_Response_Head {
-			status         = 200,
-			content_length = i64(len(encoded)),
-			headers        = {{"Content-Encoding", "gzip"}},
+			status  = 200,
+			headers = {{"Content-Encoding", "gzip"}},
 		}
+		if encoded == nil {
+			body, head.headers = transmute([]u8)string(H1_GZIP_TEXT), nil
+		}
+		head.content_length = i64(len(body))
+		assert(async.response_exchange_init(w, &q.x) == nil)
 		assert(async.exchange_respond(&q.x, head) == nil)
-		chunk, copied := async.owned_copy_bounded(encoded, len(encoded))
+		chunk, copied := async.owned_copy_bounded(body, len(body))
 		assert(copied == nil)
 		assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
 		assert(async.exchange_finish(&q.x) == nil)
 		assert(async.response_send(w, &q.x) == nil)
 		q.answered = true
+	case .Coding_Hold:
+		if async.body_encoder_init(&app.coding_held, {coding = .Gzip, limit = async.request_coding_limit(r)}) == nil {
+			us_answer(w, q, 200, transmute([]u8)string("held"))
+		} else {
+			us_answer(w, q, 503, transmute([]u8)string("full"))
+		}
 	case .Set_Cookies:
 		assert(async.response_exchange_init(w, &q.x) == nil)
 		head := async.HTTP_Response_Head {
@@ -598,7 +617,7 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, 200, app.big)
 	case .Huge:
 		error = async.response_bytes(w, 200, app.huge)
-	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Late_Body, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies:
+	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Late_Body, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies, .Coding_Hold:
 		error = async.response_text(w, 404, "missing")
 	}
 	if error != nil {
@@ -1094,6 +1113,41 @@ us_raw_exchange :: proc(t: ^testing.T, port: int, request: string, received: []u
 		got += n
 	}
 	return got
+}
+
+// Server_Config.max_encoders caps the encoders the handlers run at once
+// through request_coding_limit: with one held, a response the handler would
+// compress goes out unencoded, and once it is released the next is encoded
+// again.
+@(test)
+server_sends_a_response_unencoded_past_its_coding_limit :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	if !us_start(t, app, &r, {protocols = {.HTTP1}, max_encoders = 1}) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	received: [4096]u8
+	gzip :: "GET /gzip HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+	n := us_raw_exchange(t, app.port, gzip, received[:])
+	testing.expectf(t, strings.contains(string(received[:n]), "Content-Encoding: gzip"), "encoded under the limit: %q", string(received[:n]))
+
+	n = us_raw_exchange(t, app.port, "GET /coding-hold HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", received[:])
+	testing.expectf(t, strings.has_prefix(string(received[:n]), "HTTP/1.1 200"), "the encoder is held: %q", string(received[:n]))
+	n = us_raw_exchange(t, app.port, gzip, received[:])
+	answer := string(received[:n])
+	testing.expectf(t, !strings.contains(answer, "Content-Encoding"), "unencoded past the limit: %q", answer)
+	testing.expectf(t, strings.has_suffix(answer, H1_GZIP_TEXT), "the plain body: %q", answer)
+
+	async.body_encoder_destroy(&app.coding_held)
+	n = us_raw_exchange(t, app.port, gzip, received[:])
+	testing.expectf(t, strings.contains(string(received[:n]), "Content-Encoding: gzip"), "encoded again: %q", string(received[:n]))
+	us_stop(t, app)
+	us_end(t, app)
 }
 
 // A plaintext HTTP request sent to the TLS listener is answered as Go's

@@ -617,6 +617,7 @@ request_authority	proc	proc(r: ^Server_Request) -> string
 request_body_min_rate	proc	proc(r: ^Server_Request, rate: int) -> Error
 request_body_read	proc	proc(r: ^Server_Request, buffer: []u8) -> (int, Error)
 request_closed	proc	proc(r: ^Server_Request) -> bool
+request_coding_limit	proc	proc(r: ^Server_Request) -> ^Coding_Limit
 request_content_length	proc	proc(r: ^Server_Request) -> i64
 request_defer	proc	proc(r: ^Server_Request) -> (Deferred_Producer, Error)
 request_failure	proc	proc(r: ^Server_Request) -> Error
