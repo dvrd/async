@@ -783,11 +783,11 @@ client_h3_retry_to_tcp_refreshes_a_head_bound_deadline :: proc(t: ^testing.T) {
 }
 
 // client_h3_retry sends an HTTP/3 request again when the server rejected it,
-// and when its reused lane was lost before the server acknowledged any of it,
-// but then only for an idempotent method: the acknowledgement can be lost
-// after the server read the request.
+// and when its reused lane was lost before the server acknowledged any of it:
+// always when the request never left, otherwise only for an idempotent
+// method, since the acknowledgement can be lost after the server read it.
 @(test)
-client_h3_retry_cause_takes_a_lost_lane_for_idempotent_methods_only :: proc(t: ^testing.T) {
+client_h3_retry_cause_takes_a_lost_lane_for_a_request_the_server_cannot_have_read :: proc(t: ^testing.T) {
 	get := HTTP_Request {
 		method = .GET,
 	}
@@ -807,7 +807,13 @@ client_h3_retry_cause_takes_a_lost_lane_for_idempotent_methods_only :: proc(t: ^
 	testing.expect(t, client_h3_retry_cause(&x), "a GET on a lost lane")
 
 	x._request = &post
-	testing.expect(t, !client_h3_retry_cause(&x), "a POST on a lost lane")
+	x._h3._on_wire = true
+	testing.expect(t, !client_h3_retry_cause(&x), "a POST that reached the wire on a lost lane")
+
+	// The server cannot have read a request that never left, whatever its
+	// method (RFC 9114 section 4.1.1), as the pool decides.
+	x._h3._on_wire = false
+	testing.expect(t, client_h3_retry_cause(&x), "a POST that never left a lost lane")
 }
 
 // client_shutdown refuses a Deadline of another runtime's epoch with

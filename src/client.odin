@@ -34,9 +34,10 @@ package async
 //   refused or left past its GOAWAY (not processed, RFC 9113 section 8.7).
 //   HTTP/3 does the same for a request reset with H3_REQUEST_REJECTED or
 //   above a GOAWAY's id (client_h3_retry, RFC 9114 sections 4.1.1 and 5.2),
-//   and for an idempotent one whose reused lane was lost before the server
-//   acknowledged any of it (H3_Failure_Detail.lane_lost): it goes to h3_pool
-//   again, or to TCP when HTTP/3 cannot begin.
+//   and for one whose reused lane was lost before the server acknowledged
+//   any of it (H3_Failure_Detail.lane_lost) when it never left the client or
+//   its method is idempotent: it goes to h3_pool again, or to TCP when
+//   HTTP/3 cannot begin.
 
 import "core:mem"
 import "core:strings"
@@ -1652,9 +1653,12 @@ client_fallback_allowed :: proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) 
 
 // Why client_h3_retry may send an HTTP/3 request again: the server rejected
 // it (H3_REQUEST_REJECTED, or above its GOAWAY's id), or the lane it went out
-// on was lost before the server acknowledged any of it (lane_lost), for an
-// idempotent method only, since an acknowledgement can be lost after the
-// server read the request (RFC 9110 section 9.2.2).
+// on was lost before the server acknowledged any of it (lane_lost). After a
+// lost lane, a request that never left the client goes again whatever its
+// method, since the server cannot have read it (RFC 9114 section 4.1.1);
+// one that left goes again only for an idempotent method, since an
+// acknowledgement can be lost after the server read the request (RFC 9110
+// section 9.2.2). The pool decides the same (pool_exchange_retry_allowed).
 @(private)
 client_h3_retry_cause :: proc(x: ^Client_Exchange) -> bool {
 	assert(x != nil)
@@ -1668,13 +1672,17 @@ client_h3_retry_cause :: proc(x: ^Client_Exchange) -> bool {
 		return false
 	}
 
+	if !x._h3._on_wire {
+		return true
+	}
+
 	return client_method_idempotent(x._request.method)
 }
 
 // After a resume of an HTTP/3 exchange: a request the server did not
-// process (H3_REQUEST_REJECTED, or above its GOAWAY's id), or an idempotent
-// one whose lane was lost before the server could have read it
-// (client_h3_retry_cause), is sent once more,
+// process (H3_REQUEST_REJECTED, or above its GOAWAY's id), or one whose lane
+// was lost before the server could have read it (client_h3_retry_cause), is
+// sent once more,
 // as HTTP/2's are (client_retry_allowed), when its caller pushed no body
 // octet: RFC 9114 section 4.1.1 lets such a request be treated "as though
 // [it] had never been sent at all", and section 5.2 says the same of one

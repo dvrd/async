@@ -157,7 +157,9 @@ H3_Failure_Detail :: struct {
 	// octet and before the server acknowledged any of the request: the
 	// server let the connection go first, most likely, and did not read it.
 	// Not proof, as not_processed is (an acknowledgement can be lost), so
-	// only an idempotent request is sent again for it (client_h3_retry).
+	// a request that left the client is sent again for it only for an
+	// idempotent method; one that never left is sent again whatever its
+	// method (client_h3_retry).
 	lane_lost:     bool,
 }
 
