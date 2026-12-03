@@ -887,13 +887,38 @@ abuse_held_worker :: proc(h: ^Abuse_Held) {
 	}
 }
 
-// The server holds the response back by not running, not the client by not
-// reading (Kestrel's starvation rule, http.Rate_Account): a client that takes
-// 512 KiB a second by the clock from a listener whose response_min_rate is
-// 256 KiB a second, with a 2 s grace, gets the whole 2 MiB though the
-// listener's thread is held for 5 s in the middle of it. The listener steps a
-// connection at least every LISTENER_MAX_WAIT, the rule's tick: the hold is
-// charged one tick, within the credit the client banked.
+// Accepts response octets at rate octets a second until until has passed
+// since the first octet, and every octet offered after it.
+@(private = "file")
+Abuse_Paced_Sink :: struct {
+	slow:  Abuse_Slow_Sink,
+	until: time.Duration,
+}
+
+@(private = "file")
+abuse_paced_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_Status) {
+	s := cast(^Abuse_Paced_Sink)data
+	if !final && s.slow.start != {} && time.since(s.slow.start) >= s.until {
+		s.slow.accepted += len(chunk)
+		return len(chunk), .Ready
+	}
+	return abuse_slow_write(&s.slow, chunk, final)
+}
+
+// The rule of the test below: the client's stream window
+// (RECEIVE_STREAM_WINDOW, 256 KiB) holds the server back from the start, and
+// a reader at twice the rate banks credit. The rate is a quarter of what
+// the test once asked: a reader asking for 512 KiB a second against
+// 256 KiB took 427 KiB in its first 1.5 s at load 250, barely above the
+// rate, and the one tick the hold is charged then reset it, rightly. The
+// hold is long enough that a rule charging it whole still fails: on the
+// first pass after it the window the reader emptied meanwhile pays
+// 256 KiB / ABUSE_HELD_RATE (4 s) and the banked credit at most the grace
+// (2 s), so a 10 s charge leaves 4 s, past the 2 s grace.
+ABUSE_HELD_RATE :: 64 * 1024
+ABUSE_HELD_GRACE :: 2 * time.Second
+ABUSE_HELD_HOLD :: 10 * time.Second
+
 @(test)
 h3_response_rate_spares_a_reader_while_the_listener_is_held :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -907,8 +932,8 @@ h3_response_rate_spares_a_reader_while_the_listener_is_held :: proc(t: ^testing.
 		get_certificate_user = store,
 		on_request           = abuse_handler,
 		on_request_user      = server,
-		response_min_rate    = 256 * 1024,
-		response_rate_grace  = 2 * time.Second,
+		response_min_rate    = ABUSE_HELD_RATE,
+		response_rate_grace  = ABUSE_HELD_GRACE,
 	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
@@ -918,17 +943,18 @@ h3_response_rate_spares_a_reader_while_the_listener_is_held :: proc(t: ^testing.
 	held := Abuse_Held {
 		server = server,
 		at     = 1500 * time.Millisecond,
-		hold   = 5 * time.Second,
+		hold   = ABUSE_HELD_HOLD,
 	}
 	worker := thread.create_and_start_with_poly_data(&held, abuse_held_worker)
 	pool := new(Pool)
 	defer free(pool)
-	reader := Abuse_Slow_Sink {
-		rate = 512 * 1024,
+	reader := Abuse_Paced_Sink {
+		slow = {rate = 2 * ABUSE_HELD_RATE},
+		until = held.at + held.hold + 2 * ABUSE_HELD_GRACE,
 	}
 	sink := Body_Sink {
 		data  = &reader,
-		write = abuse_slow_write,
+		write = abuse_paced_write,
 	}
 	r := pool_exchange_request(
 		pool,
@@ -942,8 +968,8 @@ h3_response_rate_spares_a_reader_while_the_listener_is_held :: proc(t: ^testing.
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	thread.destroy(worker)
-	testing.expectf(t, r.error == .None && r.status == 200, "the reader at twice the rate failed: %v", r.error)
-	testing.expect_value(t, reader.accepted, 2 * 1024 * 1024)
+	testing.expectf(t, r.error == .None && r.status == 200, "the reader at twice the rate failed: %v after %d octets", r.error, reader.slow.accepted)
+	testing.expect_value(t, reader.slow.accepted, 2 * 1024 * 1024)
 }
 
 // F4: Rapid Reset on one connection: open a request, wait until its handler
