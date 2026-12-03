@@ -1681,7 +1681,8 @@ h3_client_error :: proc(e: http3.Client_Error) -> Error {
 // Whether the lane x's request went out on was lost under it before the
 // server can have read the request (H3_Failure_Detail.lane_lost): the lane
 // had served a request before, it ended without a word from its peer, no
-// response octet arrived, and the peer acknowledged none of the request.
+// response octet arrived (an interim head included), and the peer
+// acknowledged none of the request.
 // Read under the pool's lock, before the lane is given back.
 @(private)
 h3_exchange_lane_lost :: proc(x: ^H3_Exchange, c: ^http3.Client) -> bool {
@@ -1692,7 +1693,9 @@ h3_exchange_lane_lost :: proc(x: ^H3_Exchange, c: ^http3.Client) -> bool {
 		return false
 	}
 
-	if c.received_bytes > 0 {
+	// An interim head (100, 103) is a response octet too: the server read
+	// the request to answer it.
+	if c.received_bytes > 0 || c.informational > 0 {
 		return false
 	}
 

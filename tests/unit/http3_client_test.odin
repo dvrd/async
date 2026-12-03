@@ -604,8 +604,8 @@ h3_target_bounds_the_name_as_the_tcp_dial_does :: proc(t: ^testing.T) {
 }
 
 // A lane lost under an exchange counts as lost before the server read the
-// request only when it had served before, nothing of the response arrived and
-// the server acknowledged none of the request.
+// request only when it had served before, nothing of the response arrived (an
+// interim head included) and the server acknowledged none of the request.
 @(test)
 h3_exchange_lane_lost_needs_a_reused_unacknowledged_lane :: proc(t: ^testing.T) {
 	x: H3_Exchange
@@ -622,6 +622,11 @@ h3_exchange_lane_lost_needs_a_reused_unacknowledged_lane :: proc(t: ^testing.T) 
 	c.received_bytes = 1
 	testing.expect(t, !h3_exchange_lane_lost(&x, c), "a response octet arrived")
 	c.received_bytes = 0
+
+	// An interim head (100 or 103) shows the server read the request.
+	c.informational = 1
+	testing.expect(t, !h3_exchange_lane_lost(&x, c), "an interim response arrived")
+	c.informational = 0
 
 	x._head = true
 	testing.expect(t, !h3_exchange_lane_lost(&x, c), "the head arrived")

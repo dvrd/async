@@ -925,7 +925,7 @@ pool_exchange_request :: proc(
 // - the lane ended without a word from its peer (client_lane_lost: its idle
 //   timer or a stateless reset), not at the request's deadline, by its
 //   cancel or by an error either end reported;
-// - no response octet arrived;
+// - no response octet arrived, not even an interim head;
 // - the request never reached the wire, or the peer acknowledged none of it.
 //   A server reads a request from its first octet, the HEADERS frame, and
 //   the peer may still have read it with its acknowledgement lost, so a
@@ -947,6 +947,12 @@ pool_exchange_retry_allowed :: proc(
 	}
 
 	if result.received_bytes > 0 || result.status != 0 || result.header_count > 0 {
+		return false
+	}
+
+	// An interim head (100, 103) is a response octet too: the server read
+	// the request to answer it.
+	if c.informational > 0 {
 		return false
 	}
 

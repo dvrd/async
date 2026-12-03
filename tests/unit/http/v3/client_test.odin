@@ -1620,7 +1620,7 @@ client_idle_stale_leaves_a_pto_before_the_negotiated_timeout :: proc(t: ^testing
 }
 
 // pool_exchange_retry_allowed sends a request again only from a reused lane
-// that was lost, before any response octet, when the request never reached
+// that was lost, before any response octet (an interim head included), when the request never reached
 // the wire, or reached it unacknowledged with an idempotent method and a body
 // that can be sent again, and only within its deadline and uncancelled.
 @(test)
@@ -1655,6 +1655,11 @@ pool_exchange_retry_allowed_only_for_a_request_the_server_cannot_have_read :: pr
 	result.status = 200
 	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, later, result), "a response arrived")
 	result.status = 0
+
+	// An interim head (100 or 103) shows the server read the request.
+	c.informational = 1
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, later, result), "an interim response arrived")
+	c.informational = 0
 
 	source: Upload_Source
 	upload := get
