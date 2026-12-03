@@ -678,6 +678,7 @@ These decisions keep or settle current behaviour; nothing is planned for them.
 
 Audit observations, not decisions, that stay open:
 
+- **Late AAAA answers:** the DNS dial does not add an AAAA answer that arrives after it settled on A (RFC 8305 section 3 suggests adding it).
 - **Wake latency:** one e2e run under load showed 412 ms between a connection's readiness and its task's resume. Not reproduced; the reactor's readiness path is the place to look.
 - **HTTP/1 encoder refusal:** when the HTTP/1 encoder refuses a request for a reason other than a connection-specific field (those are refused at `client_exchange_begin` with `.Reserved_Header` on every protocol since the consistency review), `client_exchange_failure` reports `.Invalid_Config` and records no detail.
 - **One request-head ceiling:** `Server_Config{}` serves a request head under three 16 KiB defaults in three units (docs/configs.md, "Request-head ceilings per protocol": raw head on HTTP/1.1, decoded list with 32 octets per field on HTTP/2, names and values on HTTP/3). Whether `Server_Config` should derive the three from one value is open; no RFC fixes one.
