@@ -540,7 +540,8 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		assert(async.response_send(w, &q.x) == nil)
 		q.answered = true
 	case .Gzip:
-		encoded := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), context.temp_allocator)
+		encoded := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), async.request_allocator(r))
+		defer delete(encoded, async.request_allocator(r))
 		assert(async.response_exchange_init(w, &q.x) == nil)
 		head := async.HTTP_Response_Head {
 			status         = 200,

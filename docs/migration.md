@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### A task callback's temp allocator is a fixed arena emptied after each callback
+
+`context.temp_allocator` inside a task callback (resume, `on_cancel`, `on_done`) was the fork's default temp allocator: 4 MiB per worker thread on first use, growing, and never emptied by the runtime, so a handler's `fmt.tprintf` accumulated for the life of the worker. It is now a fixed arena per worker of `Config.temp_bytes` (zero is `DEFAULT_TEMP_BYTES`, 64 KiB), taken from `Config.allocator` at `init` and emptied when each callback returns; an allocation past it fails with `.Out_Of_Memory`. `ws_connect_h3` no longer takes its URL from the temp allocator. **Hosts check:** nothing a callback takes from `context.temp_allocator` may outlive the callback (keep it in the task's own allocator instead), and a callback that formats more than 64 KiB at once raises `Config.temp_bytes`.
+
 ### `Coding_Limit` caps the encoders that run at once
 
 New: `Coding_Limit` (`max_encoders`, zero is `CODING_DEFAULT_MAX_ENCODERS`, 16) and `coding_limit_active`. `Body_Encoder_Config.limit` makes an encoder hold a place in it from `body_encoder_init` to `body_encoder_destroy`, and init returns `.Capacity` when it is full; `coding_encode_smaller(..., limit = &l)` holds a place while it encodes and returns nil when it is full. Nil, the default, caps nothing, as before. **Hosts check:** a server that compresses responses shares one `Coding_Limit` among its handlers and sends a body unencoded when the limit refuses it.

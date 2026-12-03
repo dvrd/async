@@ -563,6 +563,10 @@ decoded size is above `max_decoded_bytes` but whose encoded size is below
 | `H3_Pool_Config` | the `allocator` parameter of `h3_pool_init` (http3_client.odin:184): the capsule pool's lanes (195), each exchange's upload and response buffers (293-294), heads, trailers, field storage (527-528, 1554-1555), tunnels (749), decoders (1510). Used from every task that runs on the pool, so it must be thread-safe | **move** into the config (R4); the parameter goes |
 | others | already have `allocator` | wording (R3) only |
 
+### 6.4 Temporary allocations (`Config.temp_bytes`)
+
+`Config` (the runtime's, `rt.Config`) gains `temp_bytes`. Each worker's `context.temp_allocator` in a task callback (resume, `on_cancel`, `on_done`) is a fixed arena of that many bytes, taken from `Config.allocator` at `init` and emptied when each callback returns; an allocation past it fails with `.Out_Of_Memory`. Zero is `DEFAULT_TEMP_BYTES` (64 KiB), negative is `.Invalid_Config`. Before, a callback got the fork's default temp allocator, which takes 4 MiB per thread on first use, grows, and was never emptied by the runtime. The library itself takes nothing from it on a task: the one use, the URL `ws_connect_h3` built, comes from the pool's allocator. An offload job keeps its own temp arena, charged to the job. Tests: tests/unit/runtime/scheduler_test.odin.
+
 ## 7. What consumers use
 
 Read-only inventory at b20905e of `~/dev/projects/surf` and

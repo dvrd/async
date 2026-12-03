@@ -67,6 +67,7 @@ Platform_Error :: rt.Platform_Error
 Runtime_Error :: rt.Error
 Config :: rt.Config
 DEFAULT_CONFIG :: rt.DEFAULT_CONFIG
+DEFAULT_TEMP_BYTES :: rt.DEFAULT_TEMP_BYTES
 Runtime :: rt.Runtime
 Deadline :: rt.Deadline
 init :: rt.init

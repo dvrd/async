@@ -51,15 +51,18 @@ Scheduler :: struct {
 	driver:                                              Driver,
 	polling, poll_blocked, poll_interrupted:             bool,
 	foreground, foreground_running, foreground_finished: bool,
+	// The workers' temp arenas, temp_bytes each: worker n has the nth.
+	temp:                                                []u8,
+	temp_bytes:                                          int,
 }
 
 // Initial storage (or explicit reserve) bounds queue usage:
 // each task can have at most one entry, so _scheduler_wake never allocates or overflows.
-_scheduler_init :: proc(s: ^Scheduler, workers: int, task_capacity: int, allocator: mem.Allocator) -> Error {
+_scheduler_init :: proc(s: ^Scheduler, workers: int, task_capacity: int, allocator: mem.Allocator, temp_bytes: int) -> Error {
 	if s.initialized {
 		return .Already_Initialized
 	}
-	if workers <= 0 || task_capacity <= 0 {
+	if workers <= 0 || task_capacity <= 0 || temp_bytes <= 0 || temp_bytes > max(int) / workers {
 		return .Invalid_Config
 	}
 	s.allocator = allocator
@@ -79,6 +82,17 @@ _scheduler_init :: proc(s: ^Scheduler, workers: int, task_capacity: int, allocat
 		s.ready = nil
 		return var_err
 	}
+
+	s.temp, var_err = mem.make_slice([]u8, workers * temp_bytes, allocator)
+
+	if var_err != nil {
+		s.allocation_error = var_err
+		delete(s.threads, allocator)
+		delete(s.ready, allocator)
+		s.threads, s.ready = nil, nil
+		return var_err
+	}
+	s.temp_bytes = temp_bytes
 
 	s.initialized = true
 
@@ -388,6 +402,10 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 	if !started {
 		return
 	}
+	assert(worker >= 1 && int(worker) <= len(s.threads))
+	temp: mem.Arena
+	mem.arena_init(&temp, s.temp[int(worker - 1) * s.temp_bytes:][:s.temp_bytes])
+	temp_allocator := mem.arena_allocator(&temp)
 	dispatched := 0
 	poll_started: time.Tick
 	// Immutable after start. False for CPU-only runtimes and dedicated pollers.
@@ -463,8 +481,10 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 			reactor_prepare_task(&s.runtime.reactor, task)
 			callback_context := context
 			context.allocator = runtime.heap_allocator()
+			context.temp_allocator = temp_allocator
 			result = callback(task.data)
 			context = callback_context
+			mem.arena_free_all(&temp)
 		}
 
 		// An on_cancel that armed a timer or an I/O wait (both carry a
@@ -520,8 +540,10 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 				sync.unlock(&s.mu)
 				cleanup_context := context
 				context.allocator = runtime.heap_allocator()
+				context.temp_allocator = temp_allocator
 				done(data)
 				context = cleanup_context
+				mem.arena_free_all(&temp)
 				// Task storage may have been freed. Access only the scheduler now.
 				sync.lock(&s.mu)
 				s.retiring -= 1
@@ -649,6 +671,7 @@ _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
 
 	delete(s.ready, s.allocator)
 	delete(s.threads, s.allocator)
+	delete(s.temp, s.allocator)
 	// All users and workers are quiescent, so resetting synchronization is safe.
 	s^ = {}
 

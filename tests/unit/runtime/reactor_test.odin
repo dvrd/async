@@ -40,8 +40,8 @@ deadline_index_survives_growth_and_all_unlink_positions :: proc(t: ^testing.T) {
 		testing.expect_value(t, size_of(Waiter), 64)
 		// 328 before the scheduler gained its dedicated poller thread handle
 		// and its count of parked workers; 344 before last_error became a
-		// union.
-		testing.expect_value(t, size_of(Runtime), 352)
+		// union; 352 before the workers' temp arenas.
+		testing.expect_value(t, size_of(Runtime), 376)
 	}
 }
 

@@ -64,6 +64,7 @@ Connection_Executor	struct	struct
 Connection_Fault	enum	enum u8
 Connection_Transport	struct	struct
 DEFAULT_CONFIG	alias	rt.DEFAULT_CONFIG
+DEFAULT_TEMP_BYTES	alias	rt.DEFAULT_TEMP_BYTES
 DIAL_DNS_ATTEMPT_TIMEOUT	alias	time.Second
 DIAL_DNS_IDS	const	64
 DIAL_DNS_ROUNDS	const	2

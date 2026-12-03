@@ -953,13 +953,20 @@ h3_tunnel_open :: proc(
 		t._failure = {tls = tls}
 		return error
 	}
-	url := strings.concatenate({"https://", authority, path}, context.temp_allocator)
+	url, url_error := strings.concatenate({"https://", authority, path}, t._allocator)
+	if url_error != nil {
+		h3_tunnel_free(t)
+		t._error = url_error
+		return url_error
+	}
 	request := http.Request {
 		method  = .GET,
 		url     = url,
 		headers = headers,
 	}
-	if built := h3_target_fields(&t._target, request, -1, protocol, ""); built != nil {
+	built := h3_target_fields(&t._target, request, -1, protocol, "")
+	delete(url, t._allocator)
+	if built != nil {
 		h3_tunnel_free(t)
 		// t holds nothing, but h3_tunnel_failure still says why.
 		t._failure.http = built

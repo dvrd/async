@@ -203,7 +203,16 @@ Config :: struct {
 	// worker. Each readiness costs one thread handoff. No effect when
 	// io_capacity is zero.
 	dedicated_poller: bool,
+	// Each worker's context.temp_allocator in a task callback (resume,
+	// on_cancel, on_done): a fixed arena of this many bytes, taken from
+	// allocator at init and emptied when each callback returns. An allocation
+	// past it fails with .Out_Of_Memory; the fork's default temp allocator,
+	// which takes 4 MiB per thread and grows, is not used. Negative is
+	// refused. Zero is DEFAULT_TEMP_BYTES.
+	temp_bytes:       int,
 }
+
+DEFAULT_TEMP_BYTES :: 64 * 1024
 
 DEFAULT_CONFIG :: Config {
 	workers       = 1,
@@ -252,7 +261,12 @@ init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 	   config.workers > max(int) / size_of(rawptr) ||
 	   config.task_capacity > max(int) / size_of(^Task) ||
 	   config.io_capacity > max(int) / size_of(Waiter) ||
-	   u64(config.io_capacity) > u64(max(u32)) - 1 {
+	   u64(config.io_capacity) > u64(max(u32)) - 1 ||
+	   config.temp_bytes < 0 {
+		return .Invalid_Config
+	}
+	temp_bytes := config.temp_bytes if config.temp_bytes > 0 else DEFAULT_TEMP_BYTES
+	if temp_bytes > max(int) / config.workers {
 		return .Invalid_Config
 	}
 
@@ -261,7 +275,7 @@ init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 		allocator = runtime.heap_allocator()
 	}
 
-	if err := _scheduler_init(&r.scheduler, config.workers, config.task_capacity, allocator); err != nil {
+	if err := _scheduler_init(&r.scheduler, config.workers, config.task_capacity, allocator, temp_bytes); err != nil {
 		r^ = {}
 		return err
 	}
@@ -651,6 +665,10 @@ destroy :: proc(r: ^Runtime) -> Error {
 				previous_runtime := _worker_runtime
 				_worker_runtime = r
 				context.allocator = runtime.heap_allocator()
+				// The workers have stopped: the first one's arena is free.
+				temp: mem.Arena
+				mem.arena_init(&temp, s.temp[:s.temp_bytes])
+				context.temp_allocator = mem.arena_allocator(&temp)
 				done(data)
 				context = callback_context
 				_worker_runtime = previous_runtime
@@ -983,7 +1001,8 @@ runtime_snapshot :: proc(r: ^Runtime) -> (Runtime_Snapshot, Error) {
 		bookkeeping_storage_bytes = u64(len(s.ready)) * u64(size_of(^Task)) +
 		u64(len(rx.slots)) * u64(size_of(Waiter)) +
 		u64(len(rx.free_slots)) * u64(size_of(int)) +
-		u64(len(s.threads)) * u64(size_of(^thread.Thread)),
+		u64(len(s.threads)) * u64(size_of(^thread.Thread)) +
+		u64(len(s.temp)),
 	}, {}
 }
 

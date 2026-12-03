@@ -1,6 +1,7 @@
 package async_runtime
 
 import "base:intrinsics"
+import "core:mem"
 import "core:sync"
 import "core:testing"
 import "core:time"
@@ -689,4 +690,59 @@ cancelled_task_waits_for_its_teardown_timer :: proc(t: ^testing.T) {
 	shutdown(&p.r)
 	testing.expect_value(t, join(&p.r), nil)
 	testing.expect_value(t, destroy(&p.r), nil)
+}
+
+Temp_Probe :: struct {
+	r:                Runtime,
+	task:             Task,
+	stopped:          sync.Sema,
+	calls:            int,
+	first, second:    rawptr,
+	over:             mem.Allocator_Error,
+	inside_after:     bool,
+}
+
+temp_probe_resume :: proc(data: rawptr) -> Resume_Result {
+	p := cast(^Temp_Probe)data
+	p.calls += 1
+	block, error := mem.alloc_bytes(1024, 16, context.temp_allocator)
+	assert(error == nil)
+	if p.calls == 1 {
+		p.first = raw_data(block)
+		_, p.over = mem.alloc_bytes(TEMP_PROBE_BYTES, 16, context.temp_allocator)
+		return .Yield
+	}
+	p.second = raw_data(block)
+	shutdown(&p.r)
+	sync.post(&p.stopped)
+	return .Done
+}
+
+TEMP_PROBE_BYTES :: 4096
+
+// A callback's context.temp_allocator is its worker's fixed arena of
+// Config.temp_bytes, taken from the runtime's allocator at init: more than it
+// holds is refused, and it is empty again when the next callback runs.
+@(test)
+worker_temp_allocator_is_a_fixed_arena_emptied_per_callback :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 5 * time.Second)
+	p := new(Temp_Probe)
+	defer free(p)
+	assert(init(&p.r, {workers = 1, task_capacity = 1, io_capacity = 0, temp_bytes = TEMP_PROBE_BYTES}) == nil)
+	defer destroy(&p.r)
+	p.task = {
+		data   = p,
+		resume = temp_probe_resume,
+	}
+	assert(spawn(&p.r, &p.task) == nil)
+	assert(start(&p.r) == nil)
+	assert(sync.sema_wait_with_timeout(&p.stopped, 3 * time.Second))
+	assert(join(&p.r) == nil)
+
+	temp := p.r.scheduler.temp
+	testing.expect_value(t, len(temp), TEMP_PROBE_BYTES)
+	start := uintptr(raw_data(temp))
+	testing.expect(t, uintptr(p.first) >= start && uintptr(p.first) < start + uintptr(len(temp)), "the temp block came from the worker's arena")
+	testing.expect_value(t, p.over, mem.Allocator_Error.Out_Of_Memory)
+	testing.expect_value(t, p.second, p.first)
 }
