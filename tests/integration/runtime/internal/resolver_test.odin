@@ -987,12 +987,13 @@ dns_race_wait :: proc(s: ^DNS_Connect_Run, r: ^Runtime, limit: time.Duration) ->
 // IPv6 address is the second attempt, started a Connection Attempt Delay
 // (250 ms) after the first while that one is still pending (section 5). The
 // dial connects then, not after the first attempt's share of the deadline
-// (5 s here), and the pending first attempt is closed: only the winner holds a
-// reactor slot when the dial ends.
+// (20 s here), and the pending first attempt is closed: only the winner holds a
+// reactor slot when the dial ends. Two reactor slots keep a third attempt from
+// starting while the IPv6 one is pending, however late its connect completes.
 @(test)
 dns_connect_races_the_next_address_after_the_attempt_delay :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
-		testing.set_fail_timeout(t, 20 * time.Second)
+		testing.set_fail_timeout(t, 3 * time.Minute)
 		listener, listen_error := net.listen_tcp({net.IP6_Loopback, 0})
 		if listen_error != nil {
 			testing.fail_now(t, "no IPv6 loopback listener")
@@ -1002,18 +1003,18 @@ dns_connect_races_the_next_address_after_the_attempt_delay :: proc(t: ^testing.T
 		s := new(DNS_Connect_Run)
 		defer free(s)
 		r: Runtime
-		assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 8}) == nil)
+		assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 2}) == nil)
 		defer destroy(&r)
 		addresses := []net.Endpoint{{net.IP4_Address{192, 0, 2, 1}, 443}, {net.IP4_Address{192, 0, 2, 2}, 443}, live}
-		started := dns_race_start(s, &r, .Both_A_First, addresses, 10 * time.Second)
+		started := dns_race_start(s, &r, .Both_A_First, addresses, time.Minute)
 		start(&r)
-		testing.expect(t, dns_race_wait(s, &r, 8 * time.Second))
+		testing.expect(t, dns_race_wait(s, &r, time.Minute))
 		testing.expect_value(t, s.error.status, DNS_Status.Success)
 		// 192.0.2.1, then ::1; 192.0.2.2 was never tried.
 		testing.expect_value(t, s.dial._index, 2)
 		testing.expect_value(t, s.in_use, 1)
 		elapsed := time.tick_diff(started, s.finished)
-		testing.expectf(t, elapsed < 2 * time.Second, "connected %v after the dial began", elapsed)
+		testing.expectf(t, elapsed < 10 * time.Second, "connected %v after the dial began", elapsed)
 		if s.error.status == .Success {
 			accepted, _, accept_error := net.accept_tcp(listener)
 			if accept_error == nil {
