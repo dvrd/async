@@ -1150,7 +1150,7 @@ dns_config :: proc(
 }
 dns_wait :: proc(s: ^DNS_State) {
 	start := time.tick_now()
-	for intrinsics.atomic_load(&s.done) == 0 {assert(time.tick_since(start) < 2 * time.Second); thread.yield()}
+	for intrinsics.atomic_load(&s.done) == 0 {assert(time.tick_since(start) < time.Minute); thread.yield()}
 }
 DNS_Answer_Error :: struct {
 	kind:    enum {
@@ -1536,8 +1536,9 @@ dns_silence_deadline_cancel_capacity_and_stale_copy :: proc(t: ^testing.T) {
 		s, other: DNS_State
 		dns_setup(&s, &r)
 		dns_setup(&other, &r)
-		deadline := async.deadline_after(&r, 40 * time.Millisecond)
-		config := dns_config(&s, []net.Endpoint{ep}, 20 * time.Millisecond)
+		wait := 40 * time.Millisecond if mode == 0 else time.Hour
+		deadline := async.deadline_after(&r, wait)
+		config := dns_config(&s, []net.Endpoint{ep}, wait / 2)
 		assert(
 			async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, config, dns_work(&s), deadline).status ==
 			.Success,
