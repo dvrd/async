@@ -278,7 +278,8 @@ at least that often, so on time the cap changes nothing.
 
 Guarantee: time the server was not running, or not waiting on the peer, is
 never charged, nor is the time its handlers run (HTTP/1.1 ticks before it
-calls the handler, HTTP/2 ticks around each handler pass); a late check
+calls the handler, HTTP/2 ticks around each handler pass, HTTP/3 ticks
+every response of the connection around each request's handler); a late check
 charges at most one tick. A host that leaves the
 server unscheduled, or a task that holds its worker or its poller, costs a
 client that keeps the rate one tick, not the time lost, and a client below
