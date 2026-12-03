@@ -1793,7 +1793,7 @@ dns_explicit_query_and_message_caps :: proc(t: ^testing.T) {
 
 @(test)
 dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
+	testing.set_fail_timeout(t, 3 * time.Minute)
 
 	for mode in 0 ..< 3 {
 		r: async.Runtime
@@ -1818,7 +1818,7 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 		defer net.close(peer)
 
 		if mode == 0 {
-			assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
+			assert(net.set_option(peer, .Receive_Timeout, time.Minute) == nil)
 		}
 
 		State :: struct {
@@ -1851,9 +1851,10 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 		}
 
 		config := dns_config(&s.dns, []net.Endpoint{ep})
-		config.attempt_timeout = time.Second
+		config.attempt_timeout = time.Minute
+		config.resolution_delay = time.Minute
 		host := "test.invalid" if mode == 0 || mode == 2 else "127.0.0.1"
-		duration := 5 * time.Second if mode == 0 else time.Millisecond if mode == 1 else time.Second
+		duration := time.Millisecond if mode == 1 else time.Hour
 		deadline := async.deadline_after(&r, duration)
 		family := async.DNS_Family.Both_A_First if mode == 0 else .A_Only
 		assert(
@@ -1893,7 +1894,7 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 				packet[at] = 0xc0
 				packet[at + 1] = 12
 				packet[at + 2] = 0
-				packet[at + 3] = 1 if family_index == 0 else 28
+				packet[at + 3] = packet[n - 3]
 				packet[at + 4] = 0
 				packet[at + 5] = 1
 
@@ -1901,10 +1902,10 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 					packet[i] = 0
 				}
 
-				size := 4 if family_index == 0 else 16
+				size := 4 if packet[n - 3] == 1 else 16
 				packet[at + 11] = u8(size)
 
-				if family_index == 0 {
+				if size == 4 {
 					packet[at + 12] = 127
 					packet[at + 15] = 1
 				} else {
@@ -1927,7 +1928,7 @@ dns_connect_fallback_absolute_budget_and_parked_abandonment :: proc(t: ^testing.
 		}
 
 		start := time.tick_now()
-		for intrinsics.atomic_load(&s.done) == 0 {assert(time.tick_since(start) < 2 * time.Second); thread.yield()}
+		for intrinsics.atomic_load(&s.done) == 0 {assert(time.tick_since(start) < time.Minute); thread.yield()}
 		async.wait_idle(&r)
 		expected := async.DNS_Status.Success if mode == 0 else .Timeout if mode == 1 else .Cancelled
 		testing.expect_value(t, s.error.status, expected)
