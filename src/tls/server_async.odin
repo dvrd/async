@@ -16,7 +16,9 @@ SERVER_ASYNC_MAX_OWNED_BYTES :: 256 * 1024
 // the content type byte; one byte more fails the handshake with
 // bad_record_mac. The server issues no ticket that allows early data over TCP,
 // so no ticket supplies a max_early_data_size; the bound is one record of
-// plaintext, the receive limit OpenSSL's server applies by default.
+// plaintext, the receive limit OpenSSL's server applies by default. The
+// early_data of Server_Ticket_Config, which only QUIC uses, is therefore
+// ignored here: its tickets resume and allow no early data.
 SERVER_SKIPPED_EARLY_DATA_MAX :: 16384
 
 @(private)
@@ -152,6 +154,8 @@ Server_Async_Conn :: struct {
 	_alpn_size, _name_size:                                             int,
 	_peer_identity:                                                     Peer_Identity,
 	_resumed:                                                           bool,
+	// The caller's tickets without early_data, which the handshake uses.
+	_tickets:                                                           Server_Ticket_Config,
 }
 
 @(private)
@@ -175,6 +179,12 @@ engine_server_async_server :: proc(
 		return .Invalid_Transport
 	}
 	config := source
+	tickets: Server_Ticket_Config
+	if config.handshake.tickets != nil {
+		tickets = config.handshake.tickets^
+		tickets.early_data = nil
+		config.handshake.tickets = &tickets
+	}
 	if config.handshake_timeout == 0 {
 		config.handshake_timeout = 10 * time.Second
 	}
@@ -229,7 +239,11 @@ engine_server_async_server :: proc(
 	}
 	s._self, s._transport, s._executor, s._allocator, s._config, s._phase =
 		s, transport, executor, allocator, config, .Ready
-	if engine_server_handshake_init(&s._engine, config.handshake, {server_async_allocator, s}) != nil {
+	if config.handshake.tickets != nil {
+		s._tickets = tickets
+		s._config.handshake.tickets = &s._tickets
+	}
+	if engine_server_handshake_init(&s._engine, s._config.handshake, {server_async_allocator, s}) != nil {
 		s^ = {}
 		return .Invalid_Config
 	}

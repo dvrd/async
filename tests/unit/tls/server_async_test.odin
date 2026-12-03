@@ -1382,6 +1382,48 @@ server_async_skips_early_data_it_does_not_accept :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
+// Tickets whose early_data only an HTTP/3 binding completes (no profile, no
+// compatible) are taken: the handshake gets them without early_data.
+@(test)
+server_async_takes_tickets_without_their_early_data :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	keys: Server_Ticket_Keys
+	testing.expect_value(t, engine_server_ticket_keys_init(&keys, time.Hour), .None)
+	defer server_ticket_keys_close(&keys)
+	replay: Anti_Replay
+	testing.expect_value(t, engine_anti_replay_init(&replay, 8), .None)
+	defer anti_replay_close(&replay)
+	early := Server_Early_Data_Config {
+		replay  = &replay,
+		max_age = 10 * time.Second,
+	}
+	tickets := Server_Ticket_Config {
+		keys         = &keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+		early_data   = &early,
+	}
+	s: Server_Async_Conn
+	tcp_test_init(t, &s, &stream, &a, store, {handshake = {tickets = &tickets}})
+	if s._self == nil {
+		return
+	}
+	taken := s._engine._config.tickets
+	testing.expect(t, taken != nil && taken != &tickets)
+	testing.expect(t, taken.keys == &keys)
+	testing.expect_value(t, taken.lifetime, time.Hour)
+	testing.expect_value(t, taken.policy_epoch, 1)
+	testing.expect(t, taken.early_data == nil)
+	testing.expect(t, tickets.early_data == &early)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
 // Past the bound, the records that fail to decrypt end the handshake with
 // bad_record_mac; one byte over is enough.
 @(test)

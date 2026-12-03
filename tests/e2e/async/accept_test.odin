@@ -227,6 +227,7 @@ accept_tls_case :: proc(
 	config: async.Accept_TLS_Config,
 	server_name: string,
 	root: []u8,
+	cache: ^async.Session_Cache = nil,
 ) -> (
 	client, server: ^Peer,
 ) {
@@ -249,7 +250,12 @@ accept_tls_case :: proc(
 	client.dial = {
 		host = "127.0.0.1",
 		port = port,
-		tls = async.Dial_TLS{server_name = server_name, root_cas = roots},
+		tls = async.Dial_TLS {
+			server_name = server_name,
+			root_cas = roots,
+			client_session_cache = cache,
+			remember_tickets = cache != nil,
+		},
 	}
 	peer_dial(client, &r)
 	accepted, _, accept_error := e2e_accept_tcp(listener)
@@ -298,6 +304,60 @@ accept_tls_serves_the_certificate_that_names_the_server :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, async.certificate_destroy(localhost) == nil)
 	testing.expect(t, async.certificate_destroy(synthetic) == nil)
+}
+
+// Tickets that allow early data, as a host shares them with HTTP/3, serve
+// TCP too: TLS over TCP issues tickets that offer no 0-RTT, and a client
+// that offers one is served.
+@(test)
+accept_tls_serves_tickets_that_allow_early_data :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
+	assert(store_error == nil)
+	keys := new(async.Server_Ticket_Keys, allocator)
+	defer free(keys, allocator)
+	assert(async.server_ticket_keys_init(keys) == nil)
+	replay := new(tls.Anti_Replay, allocator)
+	defer free(replay, allocator)
+	assert(tls.anti_replay_init(replay, 64, allocator) == nil)
+	early := tls.Server_Early_Data_Config {
+		replay  = replay,
+		max_age = 10 * time.Second,
+	}
+	tickets := async.Server_Ticket_Config {
+		keys         = keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+		early_data   = &early,
+	}
+	cache := new(async.Session_Cache, allocator)
+	defer free(cache, allocator)
+	config := async.Accept_TLS_Config {
+		certificates = {store},
+		tickets      = &tickets,
+	}
+
+	client, server := accept_tls_case(t, config, SERVER_NAME, ROOT, cache)
+	peer_expect_no_error(t, "full client", client)
+	peer_expect_no_error(t, "full server", server)
+	testing.expect(t, client.received == ECHO_BYTES, "the full handshake's echo came back")
+	free(client, allocator)
+	free(server, allocator)
+	session: tls.Session
+	testing.expect(t, tls.session_cache_get(cache, SERVER_NAME, time.now(), &session), "a ticket was stored")
+	testing.expect(t, !session.saw_early_data, "the ticket offers no early data")
+
+	client, server = accept_tls_case(t, config, SERVER_NAME, ROOT, cache)
+	peer_expect_no_error(t, "resumed client", client)
+	peer_expect_no_error(t, "resumed server", server)
+	testing.expect(t, client.received == ECHO_BYTES, "the resumed handshake's echo came back")
+	free(client, allocator)
+	free(server, allocator)
+
+	async.server_ticket_keys_destroy(keys)
+	tls.anti_replay_close(replay)
+	testing.expect(t, async.certificate_destroy(store) == nil)
 }
 
 Accept_Chooser :: struct {

@@ -41,7 +41,9 @@ Accept_TLS_Config :: struct {
 	// Zero is ACCEPT_DEFAULT_MAX_OWNED_BYTES and
 	// ACCEPT_DEFAULT_HANDSHAKE_RECORDS.
 	max_owned_bytes, max_handshake_records: int,
-	// Optional client certificates and session tickets. Borrowed.
+	// Optional client certificates and session tickets. Borrowed. TLS over
+	// TCP never accepts early data: its tickets resume and allow none, and
+	// tickets.early_data, which HTTP/3 uses, is ignored.
 	client_auth:                            ^Client_Auth_Config,
 	tickets:                                ^Server_Ticket_Config,
 	stream:                                 Stream_Config,

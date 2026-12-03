@@ -114,7 +114,8 @@ Server_Config :: struct {
 	// http3.certificates and http3.get_certificate, both nil, are tls's
 	// (with tls.get_certificate_user), a nil http3.client_auth is
 	// tls.client_auth, a nil http3.tickets is tls.tickets (resumption;
-	// HTTP/3 early data also needs http3.early), and a zero
+	// HTTP/3 early data also needs http3.early, and TCP ignores
+	// tickets.early_data), and a zero
 	// http1.max_connection_duration, http2.max_connection_duration or
 	// http3.max_connection_duration is max_connection_duration.
 	http1:             H1_Server_Config,

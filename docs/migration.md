@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### TCP TLS serves tickets that allow early data
+
+A `Server_Ticket_Config` with `early_data` set, given as `Accept_TLS_Config.tickets` (`Server_Config.tls.tickets`, which HTTP/3 also takes), failed every TCP TLS handshake: `accept_tls_begin` returned `.Invalid_Config` and the server closed the socket, so clients saw a reset after their ClientHello. Only the HTTP/3 binding completes that config (it supplies the profile and the compatibility check), and the TCP binding validated it as it was. `tls.Server_Async_Conn` now takes the tickets without `early_data`: TCP handshakes succeed and resume, their tickets allow no early data, and HTTP/3 keeps 0-RTT. **Hosts check:** a host that gave TCP a copy of its tickets without `early_data` to work around this can pass the same config to both.
+
 ### `tls.Server_Async_Conn` keeps a last-resort handshake deadline and names a write timeout
 
 Since the handshake deadline takes in queued input first, `tls.Server_Async_Conn` left a read that found nothing to the transport's own read deadline. Over a transport that does not honor it, a client that trickled its flight past `handshake_timeout` kept the handshake open. It now fails with `Handshake_Timeout` once a read made past the deadline comes back short, the socket holding nothing more; a flight already queued is still taken in. A handshake write that times out now fails with `Handshake_Timeout` as its detail, where it was the transport's send `Timeout`; through `accept_tls` that reads `.Deadline_Exceeded`. **Hosts check:** a host of `shared:async/tls` that matched `TCP_Send_Error.Timeout` in the handshake's detail matches `Handshake_Timeout`; the operation's error is still the transport's.
