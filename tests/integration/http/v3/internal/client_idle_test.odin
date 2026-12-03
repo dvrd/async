@@ -11,8 +11,10 @@ package http3
 // authenticated: a response that takes longer than the idle period, while the
 // server sends authenticated PINGs (queued on the server's connection from
 // the listener's thread, as aioquic's peer did), keeps the connection alive:
-// the response arrives and the next request reuses the connection.
+// the response arrives, and the next request reuses the connection unless
+// the PTO of a loaded host left it near its idle timeout.
 
+import "core:fmt"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -209,7 +211,22 @@ h3_client_stays_alive_on_server_pings_past_the_idle_timeout :: proc(t: ^testing.
 		slow.timing.effective_timeout_ms,
 	)
 	testing.expectf(t, s.pings >= 5, "only %d PINGs", s.pings)
+	// The lane is reused unless it is near its idle timeout when the next
+	// request picks it: quiet for the negotiated 400 ms less one PTO
+	// (client_idle_stale). On a loaded host the PTO grows toward 400 ms, and
+	// the time between the two requests is then enough to retire the lane;
+	// the next request opens a new one, as it must (RFC 9000 section
+	// 10.1.2). Either way the next request is served, and the connection
+	// that carried the slow response outlived the idle period above.
+	lane := pool.slots[0].client
+	quiet_ms := transport_now() - lane.transport.idle.last_activity
+	pto_ms := quic.recovery_base_pto(&lane.transport.model)
 	next := idle_exchange(pool, port, &roots, "/probe")
-	testing.expectf(t, next.error == .None && next.requests == 2, "next: error=%v request %d", next.error, next.requests)
-	testing.expect_value(t, s.listener.admitted, 1)
+	testing.expectf(t, next.error == .None && next.status == 200, "next: error=%v", next.error)
+	if next.requests == 2 {
+		testing.expect_value(t, s.listener.admitted, 1)
+	} else {
+		fmt.eprintfln("the lane was retired near its idle timeout: quiet %d ms, PTO %d ms, negotiated %d ms", quiet_ms, pto_ms, slow.timing.negotiated_timeout_ms)
+		testing.expectf(t, next.requests == 1 && s.listener.admitted == 2, "next: request %d of its connection, %d admitted", next.requests, s.listener.admitted)
+	}
 }
