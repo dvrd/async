@@ -2,6 +2,7 @@ package http3
 
 import "shared:async/tls"
 import "core:fmt"
+import "core:mem"
 import "core:net"
 import "core:strconv"
 import "core:strings"
@@ -97,6 +98,9 @@ E2E :: struct {
 	deaths:                                 [16]string,
 	death_peers:                            [16]^Live,
 	death_count:                            int,
+	// The test's allocator: the worker thread runs with a default context,
+	// and e2e_stop frees the deaths with the test's.
+	deaths_allocator:                       mem.Allocator,
 	graceful_peers:                         [16]^Live,
 	graceful_closes:                        int,
 }
@@ -485,7 +489,7 @@ e2e_worker :: proc(f: ^E2E) {
 
 				if !seen {
 					f.death_peers[f.death_count] = peer
-					f.deaths[f.death_count] = fmt.aprintf("%s", peer.reason, allocator = context.allocator)
+					f.deaths[f.death_count] = fmt.aprintf("%s", peer.reason, allocator = f.deaths_allocator)
 					f.death_count += 1
 				}
 			}
@@ -503,6 +507,7 @@ e2e_worker :: proc(f: ^E2E) {
 // config.endpoint, credentials and the handlers are filled in here.
 e2e_start :: proc(t: ^testing.T, f: ^E2E, config: Live_Config = {}) -> bool {
 	f.store = retry_test_store(t)
+	f.deaths_allocator = context.allocator
 	f.listener.config = config
 	// A caller's port is kept (a restart on the same port); zero picks one.
 	f.listener.config.endpoint = {net.IP4_Loopback, config.endpoint.port}
@@ -541,7 +546,7 @@ e2e_stop :: proc(f: ^E2E) {
 	listener_close(&f.listener)
 
 	for index in 0 ..< f.death_count {
-		delete(f.deaths[index])
+		delete(f.deaths[index], f.deaths_allocator)
 	}
 
 	tls.cert_pool_destroy(&f.roots)
