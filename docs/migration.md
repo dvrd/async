@@ -6,6 +6,18 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### A TLS `stream_write` puts its record on the socket before it returns
+
+Over TLS, `stream_write` and `stream_write_parts` handed the plaintext to the engine, and the record was sealed and offered to the socket only at the task's next `stream_drive` or `stream_wait`. A task that wrote and then waited on something other than its Stream (a timer, a Deferred) left the record unsent. Both calls now seal the record and offer it to the socket before they return, as a TCP write does; what the socket refuses still goes out as the task drives and waits on the Stream. **Hosts check:** nothing to change; when that work made progress, the task's next `stream_wait` returns at once (one extra immediate yield) instead of waiting.
+
+### An HTTP/2 stream deadline found expired is checked once more after the pass's write
+
+An HTTP/2 stream whose `body_timeout`, `response_timeout` or `response_idle_timeout` passed while the server's task was not running was reset on the first pass after it, before that pass wrote what the client's credit, already in the socket, let out. Such a deadline is now checked once more, 1 ms later, after the pass read its input and wrote: a stream that moved meanwhile has its timer restarted, one that did not is reset. Once per deadline, so other frames on the connection cannot keep a stalled stream. A deadline the handler fixed with `h2_response_deadline` (`response_deadline`) is not checked again: nothing the stream does moves it, and it resets the stream on the first pass past it. **Hosts check:** nothing; a stream deadline can fire up to 1 ms (one more pass) later than before.
+
+### The HTTP/2 stalled-write bound is counted on ticks and judged after the write
+
+An HTTP/2 connection (server or client) whose Stream refuses its writes for `close_timeout` (`H2_Server_Config.response_timeout` on the server) is cut, as before. The stall is now counted as the minimum-rate rules count (`http.Rate_Account`, at most `http.RATE_TICK`, a second, for a check that came late), each stall on an account of its own, and it is judged after the pass tried the write: a connection whose task was not running while the peer drained its socket is not cut for a stall that ended meanwhile. Before, it was an absolute deadline from the refusal, judged before the write, so a server the host did not run past it cut a peer that had kept reading. **Hosts check:** nothing; a peer that stopped reading is cut up to one second later when the server itself was stalled.
+
 ### HTTP/2 `body_min_rate` waits for the handler's first read of a 100-continue request
 
 `H2_Server_Config.body_min_rate` charged a request carrying `expect: 100-continue` from its first pass, though the server sends the 100 only at the handler's first read and a compliant client sends nothing before it. A handler that took longer than `body_rate_grace` (20 s) before reading, such as one that defers to a backend authorisation first, had the stream reset with CANCEL before it asked for the body. The rule now charges such a request only once the 100 was sent, as HTTP/1.1 does. **Hosts check:** nothing; `body_timeout` still bounds a request whose handler never reads.
