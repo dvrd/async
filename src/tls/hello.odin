@@ -50,11 +50,13 @@ Client_Hello :: struct {
 @(private)
 server_name_valid :: proc(server_name: string) -> bool {
 	name := server_name
+
 	if len(name) == 0 do return false
 
 	if strings.contains(name, ":") {
 		// Accept bare IPv6, excluding bracketed endpoints and IPv4:port.
 		_, valid_ipv6 := net.parse_ip6_address(name)
+
 		return valid_ipv6 && name[0] != '['
 	}
 
@@ -66,6 +68,7 @@ server_name_valid :: proc(server_name: string) -> bool {
 	}
 
 	label_size := 0
+
 	for c, i in name {
 		if c == '.' {
 			if label_size == 0 || name[i - 1] == '-' {
@@ -85,6 +88,7 @@ server_name_valid :: proc(server_name: string) -> bool {
 		label_size += 1
 		if label_size > 63 do return false
 	}
+
 	return label_size > 0 && name[len(name) - 1] != '-'
 }
 
@@ -104,19 +108,25 @@ engine_client_hello_encode :: proc(
 	}
 
 	alpn_size, alpn_valid := alpn_protocols_size(hello.alpn_protocols)
-	if !alpn_valid {return 0,.Invalid_ALPN}
+
+	if !alpn_valid { return 0,.Invalid_ALPN }
+
 	name := strings.trim_suffix(hello.server_name, ".")
+
 	if net.parse_address(hello.server_name) != nil {
 		name = ""
 	}
 
 	sni_size := 0
+
 	if len(name) > 0 do sni_size = 9 + len(name)
 
 	// supported_versions, groups, signatures, certificate signatures, key_share.
 	extensions_size := sni_size + 7 + 6 + 2 * len(COMPATIBLE_GROUPS_LISTED) + 6 + 2 * len(COMPATIBLE_SIGNATURE_SCHEMES) + 6 + 2 * len(COMPATIBLE_HELLO_SIGNATURE_SCHEMES) + 42
-	if alpn_size > 0 {extensions_size += 6 + alpn_size}
+
+	if alpn_size > 0 { extensions_size += 6 + alpn_size }
 	body_size := 43 + extensions_size
+
 	if len(dst) < 4 + body_size {
 		return 0, .Destination_Undersized
 	}
@@ -159,6 +169,7 @@ engine_client_hello_encode :: proc(
 			written += len(protocol)
 		}
 	}
+
 	return written, nil
 }
 
@@ -175,9 +186,11 @@ client_hello_extensions_encode :: proc(dst: []u8, hello: Client_Hello, at: ^int)
 	for group in COMPATIBLE_GROUPS_LISTED do hello_put_u16(dst, at, u16(group))
 
 	// PKCS#1 is allowed for certificate signatures, but not CertificateVerify.
-	signature_extensions := [?]Extension_Type{.Signature_Algorithms, .Signature_Algorithms_Cert}
+	signature_extensions := [?]Extension_Type{ .Signature_Algorithms, .Signature_Algorithms_Cert }
+
 	for extension in signature_extensions {
 		schemes := COMPATIBLE_SIGNATURE_SCHEMES
+
 		if extension == .Signature_Algorithms_Cert {
 			schemes = COMPATIBLE_HELLO_SIGNATURE_SCHEMES
 		}
@@ -186,6 +199,7 @@ client_hello_extensions_encode :: proc(dst: []u8, hello: Client_Hello, at: ^int)
 		hello_put_u16(dst, at, cast(u16)(2 * len(schemes)))
 		for scheme in schemes do hello_put_u16(dst, at, cast(u16)scheme)
 	}
+
 	hello_put_extension(dst, at, .Key_Share, 38)
 	hello_put_u16(dst, at, 36)
 	hello_put_u16(dst, at, cast(u16)Named_Group.X25519)
@@ -216,21 +230,29 @@ compatible_client_hello_encode :: proc(
 	if !server_name_valid(hello.server_name) {
 		return 0, .Invalid_Server_Name
 	}
+
 	alpn_size, alpn_valid := alpn_protocols_size(hello.alpn_protocols)
+
 	if !alpn_valid {
 		return 0, .Invalid_ALPN
 	}
+
 	name := strings.trim_suffix(hello.server_name, ".")
+
 	if net.parse_address(hello.server_name) != nil {
 		name = ""
 	}
+
 	sni_size := 0
+
 	if len(name) > 0 {
 		sni_size = 9 + len(name)
 	}
+
 	if len(session_id) > LEGACY_SESSION_ID_SIZE {
 		return 0, .Destination_Undersized
 	}
+
 	schemes := COMPATIBLE_HELLO_SIGNATURE_SCHEMES
 	groups := COMPATIBLE_GROUPS_LISTED
 	// versions, groups, points, signatures, certificate signatures, key share,
@@ -238,19 +260,24 @@ compatible_client_hello_encode :: proc(
 	signatures_size := 6 + 2 * len(schemes)
 	extensions_size := sni_size + 9 + 6 + 2 * len(groups) + 6 + 2 * signatures_size + 42 + 4 + 5
 	suites := 3
+
 	if !tls12 {
 		// One version, no points, extended master secret or renegotiation info.
 		extensions_size -= 2 + 6 + 4 + 5
 		suites = 1
 	}
+
 	if alpn_size > 0 {
 		extensions_size += 6 + alpn_size
 	}
+
 	// version, random, session, the ciphers, null compression, extensions.
 	body_size := 41 + len(session_id) + 2 * suites + extensions_size
+
 	if len(dst) < 4+body_size {
 		return 0, .Destination_Undersized
 	}
+
 	dst[0] = u8(Handshake_Type.Client_Hello)
 	dst[1] = u8(body_size >> 16)
 	dst[2] = u8(body_size >> 8)
@@ -260,6 +287,7 @@ compatible_client_hello_encode :: proc(
 	for value, i in hello.random {
 		dst[at+i] = value
 	}
+
 	at += 32
 	dst[at] = u8(len(session_id))
 	at += 1
@@ -271,6 +299,7 @@ compatible_client_hello_encode :: proc(
 		hello_put_u16(dst, &at, u16(Tls12_Cipher_Suite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256))
 		hello_put_u16(dst, &at, u16(Tls12_Cipher_Suite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256))
 	}
+
 	dst[at] = 1
 	dst[at+1] = 0
 	at += 2
@@ -284,6 +313,7 @@ compatible_client_hello_encode :: proc(
 		copy(dst[at:][:len(name)], transmute([]u8)name)
 		at += len(name)
 	}
+
 	versions := 2 if tls12 else 1
 	hello_put_extension(dst, &at, .Supported_Versions, 1 + 2 * versions)
 	dst[at] = u8(2 * versions)
@@ -292,11 +322,13 @@ compatible_client_hello_encode :: proc(
 	if tls12 {
 		hello_put_u16(dst, &at, TLS12_VERSION)
 	}
+
 	hello_put_extension(dst, &at, .Supported_Groups, 2 + 2 * len(groups))
 	hello_put_u16(dst, &at, u16(2 * len(groups)))
 	for group in groups {
 		hello_put_u16(dst, &at, u16(group))
 	}
+
 	if tls12 {
 		hello_put_extension(dst, &at, .Ec_Point_Formats, 2)
 		dst[at] = 1
@@ -304,16 +336,19 @@ compatible_client_hello_encode :: proc(
 		dst[at] = 0
 		at += 1
 	}
+
 	hello_put_extension(dst, &at, .Signature_Algorithms, 2+2*len(schemes))
 	hello_put_u16(dst, &at, u16(2*len(schemes)))
 	for scheme in schemes {
 		hello_put_u16(dst, &at, u16(scheme))
 	}
+
 	hello_put_extension(dst, &at, .Signature_Algorithms_Cert, 2+2*len(schemes))
 	hello_put_u16(dst, &at, u16(2*len(schemes)))
 	for scheme in schemes {
 		hello_put_u16(dst, &at, u16(scheme))
 	}
+
 	hello_put_extension(dst, &at, .Key_Share, 38)
 	hello_put_u16(dst, &at, 36)
 	hello_put_u16(dst, &at, u16(Named_Group.X25519))
@@ -321,6 +356,7 @@ compatible_client_hello_encode :: proc(
 	for value, i in hello.x25519_public_key {
 		dst[at+i] = value
 	}
+
 	at += 32
 	if tls12 {
 		hello_put_extension(dst, &at, EXTENSION_EXTENDED_MASTER_SECRET, 0)
@@ -328,6 +364,7 @@ compatible_client_hello_encode :: proc(
 		dst[at] = 0
 		at += 1
 	}
+
 	if alpn_size > 0 {
 		hello_put_extension(dst, &at, .Application_Layer_Protocol_Negotiation, 2+alpn_size)
 		hello_put_u16(dst, &at, u16(alpn_size))
@@ -338,9 +375,11 @@ compatible_client_hello_encode :: proc(
 			at += len(protocol)
 		}
 	}
+
 	if at != 4+body_size {
 		return 0, .Destination_Undersized
 	}
+
 	return at, nil
 }
 
@@ -375,38 +414,46 @@ upstream_client_hello_encode :: proc(
 	}
 
 	max_protocols := MAX_ALPN_PROTOCOLS
+
 	if verbatim {
 		max_protocols = max(int)
 	}
 
 	alpn_size, alpn_valid := alpn_protocols_size(hello.alpn_protocols, max_protocols)
+
 	if !alpn_valid {
 		return 0, .Invalid_ALPN
 	}
 
 	name := hello.server_name
+
 	if !verbatim {
 		name = strings.trim_suffix(name, ".")
 	}
+
 	if net.parse_address(hello.server_name) != nil {
 		name = ""
 	}
 
 	groups := keys.supported_groups
 	shares_size := 0
+
 	for group in groups {
 		shares_size += 4 + named_group_share_size(group, false)
 	}
 
 	extensions_size := 7 + 6 + 2 * len(SIGNATURE_SCHEMES) + 6 + 2 * len(groups) + 6 + shares_size + 5 + 6
+
 	if len(name) > 0 {
 		extensions_size += 9 + len(name)
 	}
+
 	if alpn_size > 0 {
 		extensions_size += 6 + alpn_size
 	}
 
 	body_size := 2 + 32 + 1 + len(session_id) + 2 + 2 * len(suites) + 2 + 2 + extensions_size
+
 	if len(dst) < 4 + body_size || extensions_size > 0xffff {
 		return 0, .Destination_Undersized
 	}
@@ -428,6 +475,7 @@ upstream_client_hello_encode :: proc(
 	for suite in suites {
 		hello_put_u16(dst, &at, u16(suite))
 	}
+
 	dst[at] = 1 // One legacy compression method: null.
 	dst[at + 1] = 0
 	at += 2
@@ -491,6 +539,7 @@ upstream_client_hello_encode :: proc(
 	if at != 4 + body_size {
 		return 0, .Destination_Undersized
 	}
+
 	return at, nil
 }
 
@@ -589,6 +638,7 @@ server_hello_decode_offered :: proc(
 
 	at := 39 + len(session_id)
 	suite := Cipher_Suite(hello_u16(wire, at))
+
 	if !cipher_suite_offered(suites, suite) {
 		return {}, .Unoffered_Cipher
 	}
@@ -618,6 +668,7 @@ hello_session_echoed :: proc(wire: []u8, session_id: []u8) -> bool {
 			return false
 		}
 	}
+
 	return true
 }
 
@@ -634,6 +685,7 @@ server_hello_extensions_decode :: proc(
 ) {
 	version_seen, share_seen, psk_seen: bool
 	at := extensions_at
+
 	for at < len(wire) {
 		if len(wire) - at < 4 do return {}, .Truncated
 
@@ -659,7 +711,6 @@ server_hello_extensions_decode :: proc(
 			if hello.version != VERSION_TLS_1_3 {
 				return {}, .Unsupported_TLS_Version
 			}
-
 		case cast(u16)Extension_Type.Key_Share:
 			if share_seen do return {}, .Repeated_Extension
 
@@ -670,11 +721,13 @@ server_hello_extensions_decode :: proc(
 			}
 
 			group := Named_Group(hello_u16(wire, at))
+
 			if !named_group_offered(groups, group) {
 				return {}, .Unoffered_Group
 			}
 
 			share_size := named_group_share_size(group, true)
+
 			if share_size == 0 || size != 4 + share_size {
 				return {}, .Key_Share_Size_Mismatch
 			}
@@ -688,6 +741,7 @@ server_hello_extensions_decode :: proc(
 			if !allow_psk || psk_seen || size != 2 || hello_u16(wire, at) != 0 {
 				return {}, .Unsolicited_Extension
 			}
+
 			psk_seen = true
 			hello.psk_selected = true
 		case 42:
@@ -695,6 +749,7 @@ server_hello_extensions_decode :: proc(
 		case:
 			return {}, .Unsolicited_Extension
 		}
+
 		at += size
 	}
 
@@ -733,20 +788,21 @@ Client_Hello_Layout :: struct {
 @(private)
 client_hello_layout_decode :: proc(wire: []u8) -> (layout: Client_Hello_Layout, valid: bool) {
 	if len(wire) < 47 || len(wire) > MAX_CLIENT_HELLO_SIZE do return
-	if wire[0] != u8(Handshake_Type.Client_Hello) ||
-	   handshake_body_size(wire) + 4 != len(wire) ||
-	   hello_u16(wire, 4) != 0x0303 {
-		return
-	}
+	if wire[0] != u8(Handshake_Type.Client_Hello) { return }
+	if handshake_body_size(wire) + 4 != len(wire) { return }
+	if hello_u16(wire, 4) != 0x0303 { return }
+
 	layout.session_size = int(wire[38])
 	if layout.session_size > 32 do return
 	at := 39 + layout.session_size
+
 	if len(wire) - at < 2 do return
 	layout.cipher_size = int(hello_u16(wire, at))
 	at += 2
 	if layout.cipher_size == 0 || layout.cipher_size % 2 != 0 || layout.cipher_size > len(wire) - at {
 		return
 	}
+
 	layout.cipher_offset = at
 	at += layout.cipher_size
 	// TLS1.3 permits only null compression. This is also the existing native
@@ -767,11 +823,13 @@ client_hello_layout_decode :: proc(wire: []u8) -> (layout: Client_Hello_Layout, 
 		at += 4
 		if size > len(wire) - at do return
 		index, bit := kind / 64, u64(1) << uint(kind % 64)
+
 		if seen[index] & bit != 0 do return
 		seen[index] |= bit
 		if kind == int(RETRY_COOKIE_EXTENSION) do layout.has_cookie = true
 		at += size
 	}
+
 	return layout, true
 }
 
@@ -780,6 +838,7 @@ client_hello_layout_has_cipher :: proc(wire: []u8, layout: Client_Hello_Layout, 
 	for at := layout.cipher_offset; at < layout.cipher_offset + layout.cipher_size; at += 2 {
 		if hello_u16(wire, at) == suite do return true
 	}
+
 	return false
 }
 
@@ -790,6 +849,7 @@ client_hello_layout_has_cipher :: proc(wire: []u8, layout: Client_Hello_Layout, 
 client_hello_retry_inputs_disjoint :: proc(conn: ^Conn, retry, cookie: []u8, new_size: int) -> bool {
 	hello := conn.retry_client_hello[:new_size]
 	transcript := conn.retry_transcript[:MAX_MESSAGE_HASH_SIZE + len(retry)]
+
 	return !bytes.alias(hello, retry) &&
 		!bytes.alias(hello, cookie) &&
 		!bytes.alias(transcript, retry) &&
@@ -811,19 +871,19 @@ Client_Offer :: enum u8 {
 
 @(rodata)
 @(private)
-COMPATIBLE_CIPHER_SUITES := []Cipher_Suite{.TLS_AES_128_GCM_SHA256}
+COMPATIBLE_CIPHER_SUITES := []Cipher_Suite{ .TLS_AES_128_GCM_SHA256 }
 
 // The groups the Compatible offer sends a share for.
 @(rodata)
 @(private)
-COMPATIBLE_GROUPS := []Named_Group{.X25519}
+COMPATIBLE_GROUPS := []Named_Group{ .X25519 }
 
 // The groups its supported_groups lists: a server that takes none of the
 // shared ones asks for a share of another with a HelloRetryRequest (RFC 8446
 // section 4.1.4). P-384 is what some public CAs' servers use.
 @(rodata)
 @(private)
-COMPATIBLE_GROUPS_LISTED := []Named_Group{.X25519, .Secp256r1, .Secp384r1}
+COMPATIBLE_GROUPS_LISTED := []Named_Group{ .X25519, .Secp256r1, .Secp384r1 }
 
 // The schemes accepted in a CertificateVerify, as Go's client accepts them:
 // ECDSA P-256 and P-384, RSA-PSS-RSAE with SHA-256/384/512 and Ed25519.
@@ -868,6 +928,7 @@ client_offer_cipher_suites :: proc(offer: Client_Offer) -> []Cipher_Suite {
 	if aes.is_hardware_accelerated() {
 		return CIPHER_SUITES_HW_AES
 	}
+
 	return CIPHER_SUITES
 }
 
@@ -877,6 +938,7 @@ client_offer_groups :: proc(offer: Client_Offer) -> []Named_Group {
 	if offer == .Compatible {
 		return COMPATIBLE_GROUPS
 	}
+
 	return SUPPORTED_GROUPS
 }
 
@@ -886,6 +948,7 @@ client_offer_signature_schemes :: proc(offer: Client_Offer) -> []Signature_Schem
 	if offer == .Compatible {
 		return COMPATIBLE_SIGNATURE_SCHEMES
 	}
+
 	return SIGNATURE_SCHEMES
 }
 
@@ -896,6 +959,7 @@ cipher_suite_offered :: proc(suites: []Cipher_Suite, suite: Cipher_Suite) -> boo
 			return true
 		}
 	}
+
 	return false
 }
 
@@ -906,6 +970,7 @@ named_group_offered :: proc(groups: []Named_Group, group: Named_Group) -> bool {
 			return true
 		}
 	}
+
 	return false
 }
 
@@ -916,6 +981,7 @@ signature_scheme_offered :: proc(schemes: []Signature_Scheme, scheme: Signature_
 			return true
 		}
 	}
+
 	return false
 }
 
@@ -936,8 +1002,10 @@ named_group_share_size :: proc(group: Named_Group, server: bool) -> int {
 		if server {
 			return mlkem.CIPHERTEXT_SIZES[.ML_KEM_768] + ecdh.PUBLIC_KEY_SIZES[.X25519]
 		}
+
 		return mlkem.ENCAPSULATION_KEY_SIZES[.ML_KEM_768] + ecdh.PUBLIC_KEY_SIZES[.X25519]
 	}
+
 	return 0
 }
 
@@ -962,6 +1030,7 @@ client_key_share_bytes :: proc(keys: ^Ephemeral_Keys, group: Named_Group, dst: [
 		mlkem.decapsulation_key_encaps_bytes(&keys.pqt_x25519mlkem768_decaps, share[:kem_size])
 		ecdh.private_key_public_bytes(&keys.pqt_x25519_priv, share[kem_size:])
 	}
+
 	return share
 }
 
@@ -977,13 +1046,14 @@ Server_Offer :: enum u8 {
 
 @(rodata)
 @(private)
-COMPATIBLE_SERVER_GROUPS := []Named_Group{.X25519, .Secp256r1}
+COMPATIBLE_SERVER_GROUPS := []Named_Group{ .X25519, .Secp256r1 }
 
 @(private)
 server_offer_groups :: proc(offer: Server_Offer) -> []Named_Group {
 	if offer == .Compatible {
 		return COMPATIBLE_SERVER_GROUPS
 	}
+
 	return SUPPORTED_GROUPS
 }
 
@@ -992,6 +1062,7 @@ server_offer_cipher_suites :: proc(offer: Server_Offer) -> []Cipher_Suite {
 	if offer == .Compatible {
 		return COMPATIBLE_CIPHER_SUITES
 	}
+
 	return CIPHER_SUITES
 }
 
@@ -1001,6 +1072,7 @@ config_cipher_suites :: proc(config: ^Config) -> []Cipher_Suite {
 	if config.offer == .Upstream && len(config._cipher_suites) > 0 {
 		return config._cipher_suites
 	}
+
 	return client_offer_cipher_suites(config.offer)
 }
 
@@ -1009,6 +1081,7 @@ config_groups :: proc(config: ^Config) -> []Named_Group {
 	if config.offer == .Upstream && len(config._groups) > 0 {
 		return config._groups
 	}
+
 	return client_offer_groups(config.offer)
 }
 
@@ -1031,6 +1104,7 @@ config_offer_valid :: proc(config: Config) -> bool {
 			return false
 		}
 	}
+
 	return true
 }
 
@@ -1045,16 +1119,21 @@ alpn_protocols_size :: proc(protocols: []string, max_protocols: int = MAX_ALPN_P
 	if len(protocols) > max_protocols {
 		return 0, false
 	}
+
 	size := 0
+
 	for protocol in protocols {
 		if len(protocol) == 0 || len(protocol) > MAX_ALPN_PROTOCOL_SIZE {
 			return 0, false
 		}
+
 		if 1 + len(protocol) > MAX_ALPN_OFFER_BYTES - size {
 			return 0, false
 		}
+
 		size += 1 + len(protocol)
 	}
+
 	return size, true
 }
 
@@ -1063,20 +1142,26 @@ alpn_selection_decode :: proc(data: []u8, offers: []string) -> ([]u8, Error) {
 	if len(offers) == 0 {
 		return nil, .Unexpected_Extension
 	}
+
 	if len(data) < 4 {
 		return nil, .Malformed_Message
 	}
+
 	list_size := int(data[0]) << 8 | int(data[1])
 	name_size := int(data[2])
+
 	if list_size != len(data) - 2 || name_size == 0 || name_size != len(data) - 3 {
 		return nil, .Malformed_Message
 	}
+
 	selected := data[3:]
+
 	for offer in offers {
 		if string(selected) == offer {
 			return selected, {}
 		}
 	}
+
 	return nil, .Unoffered_ALPN
 }
 
@@ -1106,6 +1191,7 @@ engine_alpn_transport_offers :: proc(transport: ALPN_Transport, protocols: []str
 	if _, valid := alpn_protocols_size(protocols); !valid {
 		return .Invalid_ALPN
 	}
+
 	switch transport {
 	case .TCP:
 		for protocol in protocols {
@@ -1113,13 +1199,16 @@ engine_alpn_transport_offers :: proc(transport: ALPN_Transport, protocols: []str
 				return .Invalid_ALPN
 			}
 		}
+
 		return .None
 	case .QUIC:
 		if len(protocols) != 1 || protocols[0] != ALPN_H3 {
 			return .Invalid_ALPN
 		}
+
 		return .None
 	}
+
 	unreachable()
 }
 
@@ -1131,5 +1220,6 @@ alpn_tcp_rejects_h3 :: proc(protocols: []string) -> Client_Error {
 			return .Invalid_ALPN
 		}
 	}
+
 	return .None
 }

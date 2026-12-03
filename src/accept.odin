@@ -27,7 +27,7 @@ Accept_TLS_Config :: struct {
 	get_certificate:                        Get_Certificate,
 	get_certificate_user:                   rawptr,
 	// ALPN protocols in server preference order (Go's NextProtos), such as
-	// {ALPN_H2, ALPN_HTTP1}. Nil negotiates none. With require_alpn a client
+	// { ALPN_H2, ALPN_HTTP1 }. Nil negotiates none. With require_alpn a client
 	// that offers none of them fails the handshake.
 	next_protos:                            []string,
 	require_alpn:                           bool,
@@ -55,13 +55,17 @@ accept_tcp :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Stream_Confi
 	if error := stream_begin_check(s, task); error != nil {
 		return error
 	}
+
 	settings, valid := stream_config(task.runtime, config)
+
 	if !valid {
 		return General_Error.Invalid_Config
 	}
+
 	if error := check_stream_owner(socket); error != nil {
 		return error_from_runtime(error)
 	}
+
 	s^ = {
 		kind       = .TCP,
 		_self      = s,
@@ -85,20 +89,23 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	if error := stream_begin_check(s, task); error != nil {
 		return error
 	}
+
 	r := task.runtime
 	settings, valid := stream_config(r, config.stream)
+
 	if !valid || len(config.certificates) == 0 && config.get_certificate == nil || task.on_cancel == nil || !deadline_valid(r, deadline) {
 		return General_Error.Invalid_Config
 	}
-	if config.handshake_timeout < 0 ||
-	   config.close_timeout < 0 ||
-	   config.max_owned_bytes < 0 ||
-	   config.max_handshake_records < 0 {
-		return General_Error.Invalid_Config
-	}
+
+	if config.handshake_timeout < 0 { return General_Error.Invalid_Config }
+	if config.close_timeout < 0 { return General_Error.Invalid_Config }
+	if config.max_owned_bytes < 0 { return General_Error.Invalid_Config }
+	if config.max_handshake_records < 0 { return General_Error.Invalid_Config }
+
 	if error := check_stream_owner(socket); error != nil {
 		return error_from_runtime(error)
 	}
+
 	s^ = {
 		kind       = .TLS_Server,
 		_self      = s,
@@ -114,9 +121,11 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	if error := stream_tls_new(s); error != nil {
 		return stream_unwind(s, error)
 	}
+
 	if error := stream_bind(s); error != nil {
 		return stream_unwind(s, error)
 	}
+
 	t, b := s._tls, s._bridge
 	allocation: mem.Allocator_Error
 	t.server, allocation = new(tls_api.Server_Async_Conn, s._allocator)
@@ -133,8 +142,8 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 		close_timeout = accept_default(config.close_timeout, ACCEPT_DEFAULT_CLOSE_TIMEOUT),
 		max_owned_bytes = accept_default(config.max_owned_bytes, ACCEPT_DEFAULT_MAX_OWNED_BYTES),
 		max_handshake_records = accept_default(config.max_handshake_records, ACCEPT_DEFAULT_HANDSHAKE_RECORDS),
-		parameters = {next_protos = config.next_protos, require_alpn = config.require_alpn},
-		handshake = {client_auth = config.client_auth, tickets = config.tickets},
+		parameters = { next_protos = config.next_protos, require_alpn = config.require_alpn },
+		handshake = { client_auth = config.client_auth, tickets = config.tickets },
 	}
 
 	if failure := tls_api.server_async_server(
@@ -150,10 +159,12 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 		// stream_failure(s) says which.
 		return stream_unwind(s, stream_tls_error(s, failure), failure)
 	}
+
 	t.server_handshake = {
 		callback  = stream_server_handshake_done,
 		user_data = s,
 	}
+
 	duration := accept_default(config.handshake_timeout, ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT)
 	s._deadline = deadline_after(r, duration)
 	if deadline != {} && deadline.at < s._deadline.at {
@@ -166,6 +177,7 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	if error := connection_set_request_budget(&b.executor, s._deadline); error != nil {
 		return stream_unwind(s, error_from_runtime(error))
 	}
+
 	b.executor._input_first = true
 	if failure := tls_api.server_async_handshake(t.server, &t.server_handshake, connection_wall_budget(&b.executor));
 	   failure != nil {
@@ -195,18 +207,23 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return .Not_Initialized
 	}
+
 	if error := task_check(s._task); error != nil {
 		return error
 	}
+
 	if s.kind != .TLS_Server {
 		return General_Error.Invalid_Config
 	}
+
 	if s._phase != .Handshaking {
 		return stream_phase_error(s)
 	}
+
 	if error := stream_drive(s); error != nil {
 		return error
 	}
+
 	t, b := s._tls, s._bridge
 
 	if !t.handshake_done && deadline_expired(s._runtime, s._deadline) {
@@ -218,17 +235,21 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 			if t.handshake_done || !connection_local_work(&b.executor) {
 				break
 			}
+
 			if error := stream_drive(s); error != nil {
 				return error
 			}
 		}
 	}
+
 	if !t.handshake_done {
 		if deadline_expired(s._runtime, s._deadline) {
 			return stream_fail(s, .Deadline_Exceeded)
 		}
+
 		return .Pending
 	}
+
 	if error := stream_handshake_error(s); error != nil {
 		return error
 	}
@@ -240,8 +261,10 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 			s._yield = true
 			return .Pending
 		}
+
 		return stream_fail(s, error_from_runtime(error))
 	}
+
 	b.executor._input_first = false
 	state := tls_api.server_async_connection_state(t.server)
 	stream_set_protocol(s, state.negotiated_protocol)
@@ -256,9 +279,11 @@ accept_tls_wait :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return .Not_Initialized
 	}
+
 	if error := task_check(s._task); error != nil {
 		return error
 	}
+
 	if s.kind != .TLS_Server {
 		return General_Error.Invalid_Config
 	}

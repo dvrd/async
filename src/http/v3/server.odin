@@ -296,7 +296,7 @@ LISTENER_RETRY_MAX_AGE :: i64(10)
 // certificates are unset: a listener needs both.
 listener_config_default :: proc() -> Live_Config {
 	return {
-		idle = {timeout = 30 * time.Second},
+		idle = { timeout = 30 * time.Second },
 		handshake_timeout = 30 * time.Second,
 		request_timeout = 30 * time.Second,
 		max_connections = LISTENER_CONNECTIONS,
@@ -313,6 +313,7 @@ live_certificates_valid :: proc(config: Live_Config) -> bool {
 			return false
 		}
 	}
+
 	return len(config.certificates) > 0 || config.get_certificate != nil
 }
 
@@ -725,6 +726,7 @@ live_handshake_release :: proc(state: ^Live) {
 	if state == nil || !state.handshake_held {
 		return
 	}
+
 	state.handshake_held = false
 	if release := state.config.handshake_release; release != nil {
 		release(state.config.handshake_user)
@@ -735,6 +737,7 @@ live_close :: proc(state: ^Live) {
 	if state == nil {
 		return
 	}
+
 	live_release_application(state)
 
 	if state.have_socket {
@@ -852,7 +855,7 @@ live_prepare :: proc(state: ^Live) -> bool {
 	if quic.handshake_init(
 		   &state.hs,
 		   .Server,
-		   []string{"h3"},
+		   []string{ "h3" },
 		   state.initial_mem[0][:],
 		   state.initial_mem[1][:],
 		   state.initial_mem[2][:],
@@ -894,10 +897,10 @@ live_prepare :: proc(state: ^Live) -> bool {
 	}
 
 	settings := [?]Setting {
-		{SETTING_QPACK_MAX_TABLE_CAPACITY, u64(state.config.qpack.table_capacity)},
-		{SETTING_QPACK_BLOCKED_STREAMS, u64(state.config.qpack.blocked_streams)},
-		{SETTING_MAX_FIELD_SECTION_SIZE, request_section_size(state.config)},
-		{SETTING_ENABLE_CONNECT_PROTOCOL, 0},
+		{ SETTING_QPACK_MAX_TABLE_CAPACITY, u64(state.config.qpack.table_capacity) },
+		{ SETTING_QPACK_BLOCKED_STREAMS, u64(state.config.qpack.blocked_streams) },
+		{ SETTING_MAX_FIELD_SECTION_SIZE, request_section_size(state.config) },
+		{ SETTING_ENABLE_CONNECT_PROTOCOL, 0 },
 	}
 
 	if state.config.enable_connect_protocol {
@@ -950,6 +953,7 @@ udp_receive_once :: proc(socket: net.UDP_Socket, buf: []u8) -> (int, net.Endpoin
 				receive_fault = nil
 				return 0, {}, {}, fault
 			}
+
 			receive_fault_after -= 1
 		}
 	}
@@ -1044,6 +1048,7 @@ live_step :: proc(state: ^Live) -> bool {
 		if !live_timing_tick(state) {
 			return false
 		}
+
 		return !state.dead
 	}
 
@@ -1205,6 +1210,7 @@ live_ingest :: proc(state: ^Live, datagram: []u8) {
 					live_reset_terminal(state)
 					return
 				}
+
 				die_num(state, "application packet", u64(e))
 				return
 			}
@@ -1269,10 +1275,8 @@ live_open_initial :: proc(state: ^Live, packet: []u8, datagram_size: int = 0) {
 
 	if !state.installed {
 		handshake = &candidate
-		if len(view.invariant.destination_id) > len(state.odcid) ||
-		   len(view.invariant.source_id) > len(state.client_scid) {
-			return
-		}
+		if len(view.invariant.destination_id) > len(state.odcid) { return }
+		if len(view.invariant.source_id) > len(state.client_scid) { return }
 
 		pe, se := quic.handshake_install_initial(handshake, view.invariant.destination_id)
 
@@ -1453,7 +1457,7 @@ live_open_protected :: proc(state: ^Live, packet: []u8, level: Live_Level, dcid_
 	)
 
 	if perr == .Invalid_Header {
-		live_handshake_error(state, {error_code = 0x0a})
+		live_handshake_error(state, { error_code = 0x0a })
 		return false
 	}
 
@@ -1468,7 +1472,7 @@ live_open_protected :: proc(state: ^Live, packet: []u8, level: Live_Level, dcid_
 	}
 
 	if local[0] & reserved_mask != 0 {
-		live_handshake_error(state, {error_code = 0x0a})
+		live_handshake_error(state, { error_code = 0x0a })
 		return false
 	}
 
@@ -1552,7 +1556,7 @@ live_take_crypto :: proc(state: ^Live, level: Live_Level, plain: []u8, admitted:
 		id, n, error := quic.varint_decode(plain[at:])
 
 		if error != .None {
-			live_handshake_error(state, {error_code = 1})
+			live_handshake_error(state, { error_code = 1 })
 			return false
 		}
 
@@ -1564,7 +1568,7 @@ live_take_crypto :: proc(state: ^Live, level: Live_Level, plain: []u8, admitted:
 			ack, used, valid := handshake_ack_decode(plain[at:], id == 3)
 
 			if !valid || ack.largest >= state.next_pn[int(level)] {
-				live_handshake_error(state, {error_code = 1, frame_type = id})
+				live_handshake_error(state, { error_code = 1, frame_type = id })
 				return false
 			}
 
@@ -1575,7 +1579,7 @@ live_take_crypto :: proc(state: ^Live, level: Live_Level, plain: []u8, admitted:
 			length, good := live_read_var(plain, &at)
 
 			if !ok || !good || length > u64(len(plain) - at) {
-				live_handshake_error(state, {error_code = 1, frame_type = 6})
+				live_handshake_error(state, { error_code = 1, frame_type = 6 })
 				return false
 			}
 
@@ -1590,7 +1594,7 @@ live_take_crypto :: proc(state: ^Live, level: Live_Level, plain: []u8, admitted:
 			live_close_reason(state, plain[at:], false)
 			return false
 		case:
-			live_handshake_error(state, {error_code = 1, frame_type = id})
+			live_handshake_error(state, { error_code = 1, frame_type = id })
 			return false
 		}
 	}
@@ -1702,9 +1706,11 @@ live_drain :: proc(state: ^Live) -> bool {
 				live_crypto_error(state, "transport parameters missing", 0x100 + 109)
 				return false
 			}
+
 			if !live_accept_peer_parameters(state, event.peer.quic_transport_parameters) {
 				return false
 			}
+
 			params: [256]u8
 			n := live_transport_parameters(
 				params[:],
@@ -1718,12 +1724,13 @@ live_drain :: proc(state: ^Live) -> bool {
 			se := tls.server_handshake_select_parameters(
 				&state.owner,
 				event.id,
-				{mode = .QUIC, next_protos = []string{"h3"}, quic_transport_parameters = params[:n]},
+				{mode = .QUIC, next_protos = []string{ "h3" }, quic_transport_parameters = params[:n]},
 			)
 			if se != nil {
 				live_crypto_error(state, "parameters", tls.quic_crypto_error(se))
 				return false
 			}
+
 			cert := tls.server_handshake_select_certificate(
 				&state.owner,
 				state.config.certificates,
@@ -1731,6 +1738,7 @@ live_drain :: proc(state: ^Live) -> bool {
 				state.config.get_certificate_user,
 			)
 			fe := tls.server_handshake_start_flight(&state.owner, cert, time.now())
+
 			if fe != nil {
 				live_crypto_error(state, "flight", tls.quic_crypto_error(fe))
 				return false
@@ -1739,6 +1747,7 @@ live_drain :: proc(state: ^Live) -> bool {
 			if !live_queue_send(state, live_level_from_tls(event.level), event.bytes) {
 				return false
 			}
+
 			if tls.server_handshake_accept(&state.owner, event.id) != nil {
 				die(state, "accept bytes")
 				return false
@@ -1747,6 +1756,7 @@ live_drain :: proc(state: ^Live) -> bool {
 			if !live_early_start(state, event.secret[:]) {
 				return false
 			}
+
 			if tls.server_handshake_accept(&state.owner, event.id) != nil {
 				die(state, "accept early secret")
 				return false
@@ -1755,6 +1765,7 @@ live_drain :: proc(state: ^Live) -> bool {
 			if !live_install_secret(state, event) {
 				return false
 			}
+
 			if tls.server_handshake_accept(&state.owner, event.id) != nil {
 				die(state, "accept secret")
 				return false
@@ -2091,6 +2102,7 @@ live_seal_long :: proc(state: ^Live, dst: []u8, kind: quic.Packet_Kind, frames: 
 		if plain_len < len(frames) {
 			return -1
 		}
+
 	} else {
 		length_value := u64(LIVE_PN_LEN + plain_len + 16)
 		width := 1
@@ -2684,6 +2696,7 @@ Listener :: struct {
 	auto_retry:            quic.Retry_Tokens,
 	auto_retry_ready:      bool,
 }
+
 listener_occupied :: proc(s: ^Listener) -> int {
 	count := 0
 
@@ -2884,7 +2897,7 @@ listener_refuse :: proc(s: ^Listener, packet: []u8, from: net.Endpoint, metadata
 	p.incoming_metadata = metadata
 	live_ingest(p, packet)
 	// CONNECTION_REFUSED (RFC 9000 section 20.1).
-	frames := [4]u8{0x1c, 0x02, 0, 0}
+	frames := [4]u8{ 0x1c, 0x02, 0, 0 }
 	p.have_handshake = false
 	_ = live_send_close(p, frames[:])
 }
@@ -3035,11 +3048,13 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 
 	return int(ep.port), be == .None
 }
+
 // The UDP receive buffer a listener with config asks for, in bytes; zero when
 // it leaves the system's default.
 listener_receive_buffer :: proc(config: Live_Config) -> int {
 	return receive_buffer_wanted(config.receive_buffer_bytes)
 }
+
 listener_drain :: proc(s: ^Listener) {
 	if s == nil {
 		return
@@ -3053,6 +3068,7 @@ listener_drain :: proc(s: ^Listener) {
 		}
 	}
 }
+
 listener_close :: proc(s: ^Listener) {
 	if s == nil {
 		return
@@ -3097,6 +3113,7 @@ listener_close :: proc(s: ^Listener) {
 		s.auto_retry_ready = false
 	}
 }
+
 LISTENER_RECEIVE_STEPS :: 32
 // A request phase deadline (Live_Config.request_phases) bounds the peer, not
 // the server: one that passed while octets the peer sent in time still wait in
@@ -3178,10 +3195,12 @@ listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: 
 			earliest^ = at
 		}
 	}
+
 	note_time :: proc(earliest: ^i64, now: i64, wall, at: time.Time) {
 		if at == (time.Time{}) {
 			return
 		}
+
 		left := i64(time.diff(wall, at) / time.Millisecond)
 		note(earliest, now + max(left, 0))
 	}
@@ -3229,6 +3248,7 @@ listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: 
 			if timer.armed {
 				note(&earliest, timer.at)
 			}
+
 		} else if !established && p.idle.initialized {
 			if at, idle_armed := quic.idle_deadline(&p.idle, 1000); idle_armed {
 				note(&earliest, at)
@@ -3266,6 +3286,7 @@ listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: 
 				if slot.phase != .None && slot.phase != .Tunnel && slot.phase != .Terminal {
 					note(&earliest, slot.phase_until)
 				}
+
 			} else if slot.opened && !slot.extended {
 				note_time(&earliest, now, wall, slot.request.deadline)
 			}
@@ -3292,12 +3313,15 @@ listener_next_wait :: proc(s: ^Listener) -> (wait: time.Duration, armed, write: 
 // the Live's handshake_held so release runs once.
 listener_may_admit :: proc(s: ^Listener, reserved: ^bool) -> bool {
 	admit := s.config.handshake_admit
+
 	if admit == nil {
 		return true
 	}
+
 	if !admit(s.config.handshake_user) {
 		return false
 	}
+
 	reserved^ = true
 
 	return true
@@ -3322,6 +3346,7 @@ listener_release_reservation :: proc(s: ^Listener, reserved: bool) {
 	if !reserved {
 		return
 	}
+
 	if release := s.config.handshake_release; release != nil {
 		release(s.config.handshake_user)
 	}
@@ -3362,6 +3387,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 				}
 
 				cid := view.invariant.destination_id
+
 				if (p.adopted && quic.accepts_destination_id(&p.transport, cid)) ||
 				   string(cid) == string(p.scid[:]) ||
 				   (view.kind == .Initial && string(cid) == string(p.odcid[:p.odcid_len])) ||
@@ -3455,6 +3481,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 							admission, allowed = retry_admit(tokens, s.socket, bare, from, n, s.config.reset)
 						}
 					}
+
 				} else if view.kind == .Initial {
 					// A stateless Retry may challenge an unverified Initial;
 					// failure to authenticate still never allocates a peer.
@@ -3529,6 +3556,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 						if admission.validated {
 							listener_refuse(s, packet[:n], from, metadata, admission)
 						}
+
 						index = -1
 					}
 
@@ -3608,12 +3636,13 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 				if refused {
 					// It goes at the Initial level: the client has no Handshake
 					// keys before it sees a ServerHello, which is never sent.
-					frames := [4]u8{0x1c, 0x02, 0, 0}
+					frames := [4]u8{ 0x1c, 0x02, 0, 0 }
 					p.have_handshake = false
 					_ = live_send_close(p, frames[:])
 					die(p, "draining")
 				}
 			}
+
 		} else {
 			listener_reset_unknown(s, packet[:n], from)
 		}
@@ -3779,25 +3808,32 @@ endpoint_init :: proc(
 	if ep == nil || connection == nil || !connection.initialized {
 		return .Invalid_Config
 	}
+
 	if role != .Client && role != .Server {
 		return .Invalid_Config
 	}
+
 	want := quic.Role.Client if role == .Client else quic.Role.Server
+
 	if connection.role != want {
 		return .Invalid_Config
 	}
+
 	if error := limits_validate(limits); error != nil {
 		return error
 	}
+
 	enc: Encoder
 	dec: Decoder
 	if error := encoder_init(&enc, enc_entries, enc_storage, refs, max_capacity, peer_blocked, limits);
 	   error != nil {
 		return error
 	}
+
 	if error := decoder_init(&dec, dec_entries, dec_storage, blocked, max_capacity, nil, limits); error != nil {
 		return error
 	}
+
 	ep^ = {}
 	ep.quic = connection
 	ep.role = role
@@ -3902,27 +3938,37 @@ encode_message :: proc(
 	if ep == nil || (ep.role != .Client && ep.role != .Server) {
 		return 0, .Invalid_Config, .None
 	}
+
 	if id % 4 > 1 {
 		return 0, .Invalid_Input, .None
 	}
+
 	slot := drive_slot(ep, id, true)
+
 	if slot == nil {
 		return 0, .Limit_Exceeded, .None
 	}
+
 	if !slot.sending {
 		slot.send.class = .Request
 		slot.sending = true
 	}
+
 	block: [STREAM_CAP]u8
 	bn, berr, berr_scope := headers_encode(&ep.enc, id, block[:], fields, kind)
+
 	if berr != nil {
 		return 0, berr, berr_scope
 	}
+
 	hn, herr := frame_encode(dst, FRAME_HEADERS, block[:bn])
+
 	if herr != nil {
 		return 0, herr, .None
 	}
+
 	total := hn
+
 	if len(body) > 0 {
 		dn, derr := frame_encode(dst[total:], FRAME_DATA, body)
 
@@ -3932,15 +3978,19 @@ encode_message :: proc(
 
 		total += dn
 	}
+
 	trial := slot.send
+
 	if error, scope := stream_frame(&trial, ep.role, FRAME_HEADERS); error != nil {
 		return 0, error, scope
 	}
+
 	if len(body) > 0 {
 		if error, scope := stream_frame(&trial, ep.role, FRAME_DATA); error != nil {
 			return 0, error, scope
 		}
 	}
+
 	slot.send = trial
 	return total, {}, .None
 }
@@ -3967,10 +4017,13 @@ write_message :: proc(
 	quic.Connection_Error,
 ) {
 	n, err, _ := encode_message(ep, id, dst, fields, body, kind)
+
 	if err != nil {
 		return 0, err, .None
 	}
+
 	wn, qerr := write_stream(ep, id, dst[:n], fin)
+
 	return wn, {}, qerr
 }
 
@@ -4011,11 +4064,13 @@ accept_frame :: proc(
 	quic.Connection_Error,
 ) {
 	if ep == nil || ep.quic == nil {
-		return {error = .Invalid_Config}, .Invalid
+		return { error = .Invalid_Config }, .Invalid
 	}
+
 	if qerr := read_stream(ep, id); qerr != .None {
 		return {}, qerr
 	}
+
 	return decode_one(ep, id, fields, storage, data_dst, settings_dst, scratch, kind), .None
 }
 
@@ -4107,9 +4162,11 @@ decode_one :: proc(
 	kind: Section_Kind,
 ) -> Inbound {
 	slot := drive_slot(ep, id, false)
+
 	if slot == nil {
-		return {error = .Need_Input}
+		return { error = .Need_Input }
 	}
+
 	if slot.parsed == slot.n {
 		out: Inbound
 		out.fin = slot.fin
@@ -4120,6 +4177,7 @@ decode_one :: proc(
 
 		return out
 	}
+
 	if !slot.opened {
 		if id % 4 <= 1 {
 			slot.recv.class = .Request
@@ -4128,18 +4186,19 @@ decode_one :: proc(
 			class, _, consumed, error := uni_preamble(slot.raw[slot.parsed:slot.n])
 
 			if error != nil {
-				return {error = error}
+				return { error = error }
 			}
 
 			if accept, accept_scope := uni_accept(&ep.ends, class); accept != nil {
-				return {error = accept, scope = accept_scope}
+				return { error = accept, scope = accept_scope }
 			}
 
 			// Only a server pushes: a push stream from a client is
 			// H3_STREAM_CREATION_ERROR (RFC 9114 section 6.2.2).
 			if class == .Push && ep.role == .Server {
 				refused, refused_scope := connection_error(.H3_Stream_Creation_Error)
-				return {error = refused, scope = refused_scope}
+
+				return { error = refused, scope = refused_scope }
 			}
 
 			slot.recv.class = class
@@ -4151,42 +4210,47 @@ decode_one :: proc(
 			}
 		}
 	}
+
 	if slot.discard {
 		taken := slot.n - slot.parsed
 		slot.parsed = slot.n
-		return {consumed = taken, fin = slot.fin}
+		return { consumed = taken, fin = slot.fin }
 	}
+
 	if slot.parsed == slot.n {
 		return {fin = slot.fin, error = {} if slot.fin else .Need_Input}
 	}
+
 	rest := slot.raw[slot.parsed:slot.n]
+
 	switch slot.recv.class {
 	case .Encoder:
 		n, error, scope := encoder_stream_decode(&ep.dec.table, rest, scratch, ep.limits, slot.fin)
 
 		if error != nil {
-			return {error = error, scope = scope}
+			return { error = error, scope = scope }
 		}
 
 		slot.parsed += n
-		return {consumed = n, fin = slot.fin && slot.parsed == slot.n}
+		return { consumed = n, fin = slot.fin && slot.parsed == slot.n }
 	case .Decoder:
 		n, error, scope := decoder_instruction(&ep.enc, rest, slot.fin)
 
 		if error != nil {
-			return {error = error, scope = scope}
+			return { error = error, scope = scope }
 		}
 
 		slot.parsed += n
-		return {consumed = n, fin = slot.fin && slot.parsed == slot.n}
+		return { consumed = n, fin = slot.fin && slot.parsed == slot.n }
 	case .Grease:
 		taken := slot.n - slot.parsed
 		slot.parsed = slot.n
-		return {consumed = taken, fin = slot.fin}
+		return { consumed = taken, fin = slot.fin }
 	case .Control, .Request, .Push:
 		return decode_frame(ep, slot, fields, storage, data_dst, settings_dst, kind)
 	}
-	return {error = .Invalid_Input}
+
+	return { error = .Invalid_Input }
 }
 
 decode_frame :: proc(
@@ -4205,20 +4269,25 @@ decode_frame :: proc(
 	if error == .Need_Input {
 		if _, length, header, header_error := normal_frame_header(rest); header_error == nil {
 			if length > u64(STREAM_CAP - header) {
-				return {error = .Limit_Exceeded, scope = .Connection}
+				return { error = .Limit_Exceeded, scope = .Connection }
 			}
 		}
 	}
+
 	if error != nil {
-		return {error = error, scope = scope}
+		return { error = error, scope = scope }
 	}
+
 	trial := slot.recv
+
 	if error, scope = stream_frame(&trial, peer_role(ep.role), frame.type); error != nil {
-		return {error = error, scope = scope}
+		return { error = error, scope = scope }
 	}
+
 	out := Inbound {
 		type = frame.type,
 	}
+
 	switch frame.type {
 	case FRAME_HEADERS:
 		count, _, _, acknowledge, decoded, decoded_scope := headers_decode(
@@ -4232,7 +4301,7 @@ decode_frame :: proc(
 		)
 
 		if decoded != nil && decoded != Error_Code.H3_Message_Error {
-			return {error = decoded, scope = decoded_scope}
+			return { error = decoded, scope = decoded_scope }
 		}
 
 		out.headers = count
@@ -4240,7 +4309,7 @@ decode_frame :: proc(
 		out.error = decoded
 	case FRAME_DATA:
 		if len(data_dst) < len(frame.payload) {
-			return {error = .Destination_Undersized}
+			return { error = .Destination_Undersized }
 		}
 
 		if len(frame.payload) > 0 {
@@ -4252,18 +4321,19 @@ decode_frame :: proc(
 		count, decoded, decoded_scope := settings_decode(frame.payload, settings_dst)
 
 		if decoded != nil {
-			return {error = decoded, scope = decoded_scope}
+			return { error = decoded, scope = decoded_scope }
 		}
 
 		applied, aerr, aerr_scope := settings_apply(settings_dst[:count])
 
 		if aerr != nil {
-			return {error = aerr, scope = aerr_scope}
+			return { error = aerr, scope = aerr_scope }
 		}
 
 		ep.peer = applied
 		out.settings = count
 	}
+
 	slot.recv = trial
 	slot.parsed += consumed
 	out.consumed = consumed

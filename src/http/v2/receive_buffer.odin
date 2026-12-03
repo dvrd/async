@@ -49,6 +49,7 @@ RECEIVE_CHUNK_MAX :: 4096
 // streams about 1.6 MiB in all.
 receive_buffer_slack :: proc(unread, streams: int) -> int {
 	header := size_of(Receive_Chunk)
+
 	return (RECEIVE_CHUNK_MAX - 1) * streams + (RECEIVE_CHUNK_MIN - 1) * streams + header * (unread / RECEIVE_CHUNK_MIN + 2 * streams)
 }
 
@@ -58,31 +59,38 @@ receive_buffer_slack :: proc(unread, streams: int) -> int {
 @(private)
 receive_buffer_reserve :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, octets: int) -> Error {
 	room := 0
+
 	if buffer._tail != nil {
 		room = len(buffer._tail.data) - buffer._tail.end
 	}
+
 	last: ^Receive_Chunk
 	for chunk := buffer._spare; chunk != nil; chunk = chunk.next {
 		room += len(chunk.data)
 		last = chunk
 	}
+
 	for room < octets {
 		need := octets - room
 		size := min(RECEIVE_CHUNK_MAX, (need + RECEIVE_CHUNK_MIN - 1) / RECEIVE_CHUNK_MIN * RECEIVE_CHUNK_MIN)
 		total := size_of(Receive_Chunk) + size
 		storage, error := connection_bytes(s, total, align_of(Receive_Chunk))
+
 		if error != nil {
 			return error
 		}
+
 		chunk := cast(^Receive_Chunk)raw_data(storage)
 		chunk^ = {
 			data = storage[size_of(Receive_Chunk):],
 		}
+
 		if last != nil {
 			last.next = chunk
 		} else {
 			buffer._spare = chunk
 		}
+
 		last = chunk
 		buffer._allocated += total
 		room += size
@@ -95,11 +103,13 @@ receive_buffer_reserve :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, oc
 @(private)
 receive_buffer_append :: proc(buffer: ^Receive_Buffer, data: []u8) {
 	left := data
+
 	if tail := buffer._tail; tail != nil {
 		n := copy(tail.data[tail.end:], left)
 		tail.end += n
 		left = left[n:]
 	}
+
 	for len(left) > 0 {
 		chunk := buffer._spare
 		assert(chunk != nil, "receive_buffer_append without room")
@@ -112,8 +122,10 @@ receive_buffer_append :: proc(buffer: ^Receive_Buffer, data: []u8) {
 		} else {
 			buffer._head = chunk
 		}
+
 		buffer._tail = chunk
 	}
+
 	buffer._bytes += len(data)
 }
 
@@ -123,6 +135,7 @@ receive_buffer_front :: proc(buffer: ^Receive_Buffer) -> []u8 {
 	if buffer._head == nil {
 		return nil
 	}
+
 	return buffer._head.data[buffer._head.start:buffer._head.end]
 }
 
@@ -141,13 +154,16 @@ receive_buffer_advance :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, oc
 		if chunk.start < chunk.end {
 			break
 		}
+
 		if chunk.next == nil {
 			chunk.start, chunk.end = 0, 0
 			break
 		}
+
 		buffer._head = chunk.next
 		receive_chunk_free(s, buffer, chunk)
 	}
+
 	assert(left == 0)
 }
 
@@ -167,11 +183,13 @@ receive_buffer_destroy :: proc(buffer: ^Receive_Buffer, allocator: mem.Allocator
 		buffer._head = chunk.next
 		receive_chunk_release(buffer, chunk, allocator)
 	}
+
 	for buffer._spare != nil {
 		chunk := buffer._spare
 		buffer._spare = chunk.next
 		receive_chunk_release(buffer, chunk, allocator)
 	}
+
 	assert(buffer._allocated == 0)
 	buffer^ = {}
 }

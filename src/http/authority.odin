@@ -146,6 +146,7 @@ field_authority_parse :: proc(
 			authority.explicit_port = true
 			authority.port = tail[1:]
 		}
+
 	} else {
 		colon := -1
 
@@ -183,12 +184,15 @@ field_authority_parse :: proc(
 	}
 
 	value := 0
+
 	for i in 0 ..< len(authority.port) {
 		if !is_digit(authority.port[i]) {
 			return {}, false
 		}
+
 		value = min(value * 10 + int(authority.port[i] - '0'), 65536)
 	}
+
 	if authority.explicit_port && (value == 0 || value > 65535) {
 		return {}, false
 	}
@@ -217,6 +221,7 @@ field_authority_equal :: proc(a, b: Field_Authority, scheme: string) -> bool {
 		if ip_a != ip_b {
 			return false
 		}
+
 	} else {
 		i, j := 0, 0
 

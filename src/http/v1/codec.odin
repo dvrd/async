@@ -12,6 +12,7 @@ Framing :: enum {
 	Chunked,
 	EOF,
 }
+
 Response_Head :: struct {
 	status:         int,
 	headers:        [http.MAX_HEADERS]http.Header,
@@ -21,6 +22,7 @@ Response_Head :: struct {
 	// Borrows the validated status-line bytes, like header strings.
 	version:        string,
 }
+
 // RFC 9112 sections 4-7. http.Header names/values borrow src. Ambiguous
 // framing, duplicate Content-Length and unsupported transfer codings fail
 // closed. An obs-fold inside the field section is unfolded in src itself:
@@ -31,15 +33,16 @@ Response_Head :: struct {
 // http.MAX_RECEIVED_HEADER_SIZE octets and http.MAX_HEADERS fields; the
 // caller bounds it further.
 response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int, err: http.Error) {
-	end := bytes.index(src, []u8{13, 10, 13, 10})
+	end := bytes.index(src, []u8{ 13, 10, 13, 10 })
 
 	// A bare LF ends no line here (bare_lf_index): a status line cut by one is
 	// .Invalid_Status, a field line .Invalid_Header, and either fails at once
 	// rather than waiting for a CRLF CRLF.
 	if bare := bare_lf_index(cast(string)(src if end < 0 else src[:end + 4])); bare >= 0 {
-		if bytes.index(src[:bare], []u8{13, 10}) < 0 {
+		if bytes.index(src[:bare], []u8{ 13, 10 }) < 0 {
 			return {}, 0, .Invalid_Status
 		}
+
 		return {}, 0, .Invalid_Header
 	}
 
@@ -57,7 +60,7 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 		return {}, 0, .Header_Oversized
 	}
 
-	line_end := bytes.index(src[:consumed], []u8{13, 10})
+	line_end := bytes.index(src[:consumed], []u8{ 13, 10 })
 	status, status_error := response_status_decode(cast(string)src[:line_end])
 
 	if status_error != nil {
@@ -97,9 +100,11 @@ response_status_decode :: proc(line: string) -> (int, http.Error) {
 	if len(line) < 12 || (line[:8] != HTTP_VERSION_1_0 && !version_minor_above_0(line[:8])) || line[8] != ' ' {
 		return 0, .Invalid_Status
 	}
+
 	if len(line) > 12 && line[12] != ' ' {
 		return 0, .Invalid_Status
 	}
+
 	reason := line[13:] if len(line) > 13 else ""
 
 	for c in line[9:12] {
@@ -127,12 +132,14 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 	head.framing = .EOF
 
 	for at < consumed - 2 {
-		n := bytes.index(src[at:consumed], []u8{13, 10})
+		n := bytes.index(src[at:consumed], []u8{ 13, 10 })
+
 		if n < 0 {
 			return .Invalid_Header
 		}
 
 		h, e := header_line_decode(cast(string)src[at:at + n])
+
 		if e != nil {
 			return e
 		}
@@ -195,12 +202,14 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 	if has_length && has_transfer {
 		head.framing, head.content_length = .Chunked, 0
 		kept := 0
+
 		for field in head.headers[:head.header_count] {
 			if !http.ascii_equal_fold(field.name, "Content-Length") {
 				head.headers[kept] = field
 				kept += 1
 			}
 		}
+
 		head.header_count = kept
 	}
 
@@ -247,6 +256,7 @@ request_validate_profile :: proc(request: http.Request, upgrade: bool) -> http.E
 			if http.trim_ows(h.value) == "" {
 				return .Invalid_Header
 			}
+
 			upgrades += 1
 		} else if reserved_header(h.name) {
 			return .Reserved_Header
@@ -303,6 +313,7 @@ request_header_size_connection :: proc(
 	accept_encoding: string,
 ) -> int {
 	required := 0
+
 	for part in ([?]string {
 			method,
 			" ",
@@ -319,10 +330,12 @@ request_header_size_connection :: proc(
 		if len(part) > http.MAX_HEADER_SIZE - required {
 			return http.MAX_HEADER_SIZE + 1
 		}
+
 		required += len(part)
 	}
+
 	if http.request_body_allowed(request.method) {
-		for part in ([?]string{"Content-Length: ", length_text, "\r\n"}) {
+		for part in ([?]string{ "Content-Length: ", length_text, "\r\n" }) {
 			if len(part) > http.MAX_HEADER_SIZE - required {
 				return http.MAX_HEADER_SIZE + 1
 			}
@@ -330,8 +343,9 @@ request_header_size_connection :: proc(
 			required += len(part)
 		}
 	}
+
 	for header in request.headers {
-		for part in ([?]string{header.name, ": ", http.header_value_trim(header.value), "\r\n"}) {
+		for part in ([?]string{ header.name, ": ", http.header_value_trim(header.value), "\r\n" }) {
 			if len(part) > http.MAX_HEADER_SIZE - required {
 				return http.MAX_HEADER_SIZE + 1
 			}
@@ -339,6 +353,7 @@ request_header_size_connection :: proc(
 			required += len(part)
 		}
 	}
+
 	return required
 }
 
@@ -372,7 +387,7 @@ request_encode_content :: proc(
 	switch encoding {
 	case .Identity:
 	case .Gzip:
-		accept = {.Gzip}
+		accept = { .Gzip }
 	case:
 		return 0, .Invalid_Config
 	}
@@ -388,9 +403,11 @@ request_accept_encoding_value :: proc(accept: bit_set[http.Content_Coding]) -> s
 	if gzip && brotli {
 		return "gzip, br, identity"
 	}
+
 	if gzip {
 		return "gzip, identity"
 	}
+
 	if brotli {
 		return "br, identity"
 	}
@@ -460,12 +477,15 @@ request_encode_framed :: proc(
 	// 15.3.7: the range of a coded representation cannot be decoded alone).
 	caller_accept, ranged := http.request_coding_fields(request.headers)
 	accept_encoding := ""
+
 	if !caller_accept {
 		accept_encoding = request_accept_encoding_value({} if ranged else accept)
 	}
+
 	// A sender of TE lists it in Connection (RFC 9110 section 10.1.4).
 	te := request_carries_te(request.headers)
 	connection := ""
+
 	switch profile {
 	case .Close:
 		connection = "close, TE" if te else "close"
@@ -476,7 +496,9 @@ request_encode_framed :: proc(
 	case:
 		return 0, .Invalid_Config
 	}
+
 	u, e := http.url_parse(request.url)
+
 	if e != nil {
 		return 0, e
 	}
@@ -484,27 +506,35 @@ request_encode_framed :: proc(
 	if validation_error := request_validate_profile(request, profile == .Upgrade); validation_error != nil {
 		return 0, validation_error
 	}
+
 	if content_length < -1 || (content_length >= 0 && len(request.body) != 0) {
 		return 0, .Invalid_Content_Length
 	}
+
 	if chunked && len(request.body) != 0 {
 		return 0, .Invalid_Content_Length
 	}
+
 	if (content_length > 0 || chunked) && !http.request_body_allowed(request.method) {
 		return 0, .Invalid_Method
 	}
+
 	declared_length := content_length
+
 	if declared_length < 0 {
 		declared_length = i64(len(request.body))
 	}
+
 	method := http.method_text(request.method)
 
 	target := u.target
+
 	if target == "" {
 		target = "/"
 	}
 
 	prefix := ""
+
 	if target[0] == '?' {
 		prefix = "/"
 	}
@@ -525,6 +555,7 @@ request_encode_framed :: proc(
 		// Transfer-Encoding takes the place of the Content-Length field.
 		required += len(CHUNKED_FIELD) - len("Content-Length: ") - len(length_text)
 	}
+
 	if required > http.MAX_HEADER_SIZE {
 		return 0, .Header_Oversized
 	}
@@ -552,22 +583,24 @@ request_encode_framed :: proc(
 		}) {
 		written += copy(dst[written:], part)
 	}
+
 	if chunked {
 		written += copy(dst[written:], CHUNKED_FIELD)
-		written += copy(dst[written:], []u8{13, 10})
+		written += copy(dst[written:], []u8{ 13, 10 })
 	} else if http.request_body_allowed(request.method) {
 		written += copy(dst[written:], "Content-Length: ")
 		written += copy(dst[written:], transmute([]u8)length_text)
-		written += copy(dst[written:], []u8{13, 10})
+		written += copy(dst[written:], []u8{ 13, 10 })
 	}
 
 	for h in request.headers {
 		written += copy(dst[written:], transmute([]u8)h.name)
-		written += copy(dst[written:], []u8{':', ' '})
+		written += copy(dst[written:], []u8{ ':', ' ' })
 		written += copy(dst[written:], http.header_value_trim(h.value))
-		written += copy(dst[written:], []u8{13, 10})
+		written += copy(dst[written:], []u8{ 13, 10 })
 	}
-	written += copy(dst[written:], []u8{13, 10})
+
+	written += copy(dst[written:], []u8{ 13, 10 })
 	return written, {}
 }
 
@@ -584,8 +617,9 @@ header_line_decode :: proc(line: string) -> (http.Header, http.Error) {
 		return {}, .Invalid_Header
 	}
 
-	return {line[:colon], value}, {}
+	return { line[:colon], value }, {}
 }
+
 // True for a request field the encoder writes itself (Host, Connection,
 // Content-Length, Transfer-Encoding) or that HTTP/2 and HTTP/3 forbid as
 // connection-specific (RFC 9113 section 8.2.2, RFC 9114 section 4.2: Upgrade,
@@ -691,9 +725,11 @@ bare_lf_index :: proc(s: string) -> int {
 		if found < 0 {
 			return -1
 		}
+
 		if at + found == 0 || s[at + found - 1] != '\r' {
 			return at + found
 		}
+
 		at += found + 1
 	}
 }
@@ -746,9 +782,11 @@ request_line_decode :: proc(line: string, request: ^Request_Head) -> (status: ht
 	if first_space <= 0 || last_space <= first_space + 1 {
 		return
 	}
+
 	if !http.header_name_valid(line[:first_space]) {
 		return
 	}
+
 	version := line[last_space + 1:]
 	// HTTP/1.2 through HTTP/1.9 are served as HTTP/1.1, the highest minor
 	// version of the major this server conforms to (RFC 9110 section 2.5); the
@@ -757,6 +795,7 @@ request_line_decode :: proc(line: string, request: ^Request_Head) -> (status: ht
 		if request_version_known(version) {
 			status = .HTTP_Version_Not_Supported
 		}
+
 		return
 	}
 
@@ -777,10 +816,11 @@ request_line_decode :: proc(line: string, request: ^Request_Head) -> (status: ht
 		if line[:first_space] != "OPTIONS" {
 			return
 		}
+
 	} else if !strings.has_prefix(target, "/") {
 		rest := ""
 
-		for scheme in ([?]string{"http://", "https://"}) {
+		for scheme in ([?]string{ "http://", "https://" }) {
 			if len(target) > len(scheme) && http.ascii_equal_fold(target[:len(scheme)], scheme) {
 				rest = target[len(scheme):]
 			}
@@ -849,15 +889,19 @@ request_head_decode_framed :: proc(
 	// The size limits count the empty lines too, so they cannot pad a head.
 	skipped := request_leading_empty(raw)
 	header_end := strings.index(raw[skipped:], HTTP_HEADERS_END)
+
 	if bare_lf_index(raw if header_end < 0 else raw[:skipped + header_end + len(HTTP_HEADERS_END)]) >= 0 {
 		return
 	}
+
 	if header_end < 0 {
 		if len(raw) >= http.MAX_RECEIVED_HEADER_SIZE {
 			status = request_head_oversized_status(raw[skipped:])
 		}
+
 		return
 	}
+
 	if skipped + header_end + len(HTTP_HEADERS_END) > http.MAX_RECEIVED_HEADER_SIZE {
 		status = request_head_oversized_status(raw[skipped:])
 		return
@@ -866,6 +910,7 @@ request_head_decode_framed :: proc(
 	head := raw[skipped:]
 	line_end := strings.index(head, CRLF)
 	line := head[:line_end]
+
 	if status = request_line_decode(line, &request); status != .None {
 		return
 	}
@@ -942,7 +987,7 @@ request_fields_decode_framed :: proc(
 			return status
 		}
 
-		header_storage[count] = {name, value}
+		header_storage[count] = { name, value }
 		count += 1
 
 		if http.ascii_equal_fold(name, "Content-Length") {
@@ -964,6 +1009,7 @@ request_fields_decode_framed :: proc(
 			if has_transfer_encoding {
 				return status
 			}
+
 			has_transfer_encoding = true
 
 			// RFC 9112 section 6.3 item 4: a request whose final transfer
@@ -994,10 +1040,12 @@ request_fields_decode_framed :: proc(
 	if !has_host && !legacy {
 		return status
 	}
+
 	if has_transfer_encoding {
 		if request.has_content_length || legacy {
 			return status
 		}
+
 		if !allow_chunked || !request.chunked {
 			return .Not_Implemented
 		}
@@ -1097,6 +1145,7 @@ request_content_length :: proc(value: string) -> (int, bool) {
 		}
 
 		digit := int(character - '0')
+
 		if length > (max(int) - digit) / 10 {
 			return 0, false
 		}
@@ -1122,6 +1171,7 @@ response_head_encode :: proc(
 	if http.method_text(method) == "" {
 		return 0, .Invalid_Method
 	}
+
 	if validation := http.response_head_validate(head, upgrade = head.status == 426); validation != nil {
 		return 0, validation
 	}
@@ -1153,42 +1203,57 @@ response_head_encode :: proc(
 	status_buffer, length_buffer: [32]u8
 	status_text := http.status_text(cast(http.HTTP_Status)head.status)
 	extra_space := ""
+
 	if status_text == "" {
 		status_text = strconv.write_int(status_buffer[:], i64(head.status), 10)
 		extra_space = " " // Empty reason phrase is permitted.
 	}
+
 	emit_length := head.content_length >= 0 && head.status >= 200 && head.status != 204
 	length_text := ""
+
 	if emit_length {
 		length_text = strconv.write_int(length_buffer[:], head.content_length, 10)
 	}
+
 	required := len("HTTP/1.1 ") + len(status_text) + len(extra_space) + len(connection) + 2
+
 	if emit_length {
 		required += len("Content-Length: ") + len(length_text) + 2
 	}
+
 	for header in head.headers {
 		required += len(header.name) + len(http.header_value_trim(header.value)) + 4
 	}
+
 	if required > http.MAX_HEADER_SIZE {
 		return 0, .Header_Oversized
 	}
+
 	if len(dst) < required {
 		return 0, .Destination_Undersized
 	}
+
 	for header in head.headers {
-		if bytes.alias(dst[:required], transmute([]u8)header.name) ||
-		   bytes.alias(dst[:required], transmute([]u8)header.value) {
+		if bytes.alias(dst[:required], transmute([]u8)header.name) {
+			return 0, .Overlapping_Buffers
+		}
+
+		if bytes.alias(dst[:required], transmute([]u8)header.value) {
 			return 0, .Overlapping_Buffers
 		}
 	}
-	for part in ([?]string{"HTTP/1.1 ", status_text, extra_space, connection}) {
+
+	for part in ([?]string{ "HTTP/1.1 ", status_text, extra_space, connection }) {
 		written += copy(dst[written:], part)
 	}
+
 	if emit_length {
 		written += copy(dst[written:], "Content-Length: ")
 		written += copy(dst[written:], length_text)
 		written += copy(dst[written:], "\r\n")
 	}
+
 	for header in head.headers {
 		written += copy(dst[written:], header.name)
 		written += copy(dst[written:], ": ")
@@ -1196,6 +1261,7 @@ response_head_encode :: proc(
 		written += copy(dst[written:], http.header_value_trim(header.value))
 		written += copy(dst[written:], "\r\n")
 	}
+
 	written += copy(dst[written:], "\r\n")
 	return written, {}
 }

@@ -41,7 +41,7 @@ Load_Header :: struct {
 
 @(private)
 load_allocator :: proc(source: ^Load_Source) -> mem.Allocator {
-	return {procedure = load_allocator_proc, data = source}
+	return { procedure = load_allocator_proc, data = source }
 }
 
 @(private)
@@ -63,8 +63,10 @@ load_span :: proc(size, alignment: int) -> (total, user_align: int, ok: bool) {
 	if size < 0 || alignment < 1 || !mem.is_power_of_two(uintptr(alignment)) {
 		return 0, 0, false
 	}
+
 	user_align = max(alignment, align_of(Load_Header))
 	overhead := size_of(Load_Header) + user_align - 1
+
 	if size > max(int) - overhead {
 		return 0, user_align, false
 	}
@@ -77,13 +79,17 @@ load_alloc :: proc(source: ^Load_Source, size, alignment: int, zeroed: bool) -> 
 	if source == nil || source.backing.procedure == nil {
 		return nil, .Invalid_Argument
 	}
+
 	if size == 0 {
 		return nil, nil
 	}
+
 	total, user_align, ok := load_span(size, alignment)
+
 	if !ok {
 		return nil, .Invalid_Argument if size < 0 || alignment < 1 || !mem.is_power_of_two(uintptr(alignment)) else .Out_Of_Memory
 	}
+
 	storage: []u8
 	allocation: mem.Allocator_Error
 	if zeroed {
@@ -94,13 +100,17 @@ load_alloc :: proc(source: ^Load_Source, size, alignment: int, zeroed: bool) -> 
 			storage, allocation = mem.alloc_bytes(total, align_of(Load_Header), source.backing)
 		}
 	}
+
 	base := raw_data(storage)
+
 	if allocation != nil || base == nil || len(storage) < total {
 		if base != nil {
 			mem.free(base, source.backing)
 		}
+
 		return nil, .Out_Of_Memory if allocation == nil else allocation
 	}
+
 	user := mem.align_forward(rawptr(uintptr(base) + size_of(Load_Header)), uintptr(user_align))
 	header := load_header(user)
 	header^ = {
@@ -110,10 +120,13 @@ load_alloc :: proc(source: ^Load_Source, size, alignment: int, zeroed: bool) -> 
 		gauge     = source.gauge,
 		backing   = source.backing,
 	}
+
 	result := ([^]u8)(user)[:size]
+
 	if zeroed {
 		mem.zero_slice(result)
 	}
+
 	load_gauge_add(source.gauge, i64(size))
 
 	return result, nil
@@ -124,6 +137,7 @@ load_free :: proc(user: rawptr) -> mem.Allocator_Error {
 	if user == nil {
 		return nil
 	}
+
 	header := load_header(user)
 	size := header.size
 	gauge := header.gauge
@@ -145,25 +159,34 @@ load_resize :: proc(source: ^Load_Source, old_memory: rawptr, old_size, size, al
 		if old_size != 0 {
 			return nil, .Invalid_Argument
 		}
+
 		return load_alloc(source, size, alignment, zeroed)
 	}
+
 	if size == 0 {
 		return nil, load_free(old_memory)
 	}
+
 	if alignment < 1 || !mem.is_power_of_two(uintptr(alignment)) {
 		return nil, .Invalid_Argument
 	}
+
 	header := load_header(old_memory)
+
 	if old_size != 0 && old_size != header.size {
 		return nil, .Invalid_Argument
 	}
+
 	if size == header.size && uintptr(old_memory) % uintptr(alignment) == 0 {
 		return ([^]u8)(old_memory)[:size], nil
 	}
+
 	grown, error := load_alloc(source, size, alignment, zeroed)
+
 	if error != nil {
 		return nil, error
 	}
+
 	kept := min(header.size, size)
 	mem.copy(raw_data(grown), old_memory, kept)
 	if error = load_free(old_memory); error != nil {
@@ -188,11 +211,13 @@ load_allocator_proc :: proc(
 ) {
 	_ = loc
 	source := cast(^Load_Source)data
+
 	switch mode {
 	case .Query_Features:
 		if old_memory == nil {
 			return nil, .Invalid_Argument
 		}
+
 		(cast(^mem.Allocator_Mode_Set)old_memory)^ = {
 			.Alloc,
 			.Alloc_Non_Zeroed,
@@ -202,15 +227,19 @@ load_allocator_proc :: proc(
 			.Query_Features,
 			.Query_Info,
 		}
+
 		return nil, nil
 	case .Query_Info:
 		if old_memory == nil {
 			return nil, .Invalid_Argument
 		}
+
 		info := cast(^mem.Allocator_Query_Info)old_memory
+
 		if info.pointer == nil {
 			return nil, .Invalid_Pointer
 		}
+
 		header := load_header(info.pointer)
 		info.size = header.size
 		info.alignment = header.alignment
@@ -228,5 +257,6 @@ load_allocator_proc :: proc(
 	case .Resize_Non_Zeroed:
 		return load_resize(source, old_memory, old_size, size, alignment, false)
 	}
+
 	return nil, .Mode_Not_Implemented
 }

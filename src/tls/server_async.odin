@@ -159,7 +159,7 @@ Server_Async_Conn :: struct {
 }
 
 @(private)
-server_async_valid :: proc(s: ^Server_Async_Conn) -> bool {return s != nil && s._self == s}
+server_async_valid :: proc(s: ^Server_Async_Conn) -> bool { return s != nil && s._self == s }
 
 @(private)
 engine_server_async_server :: proc(
@@ -172,12 +172,15 @@ engine_server_async_server :: proc(
 	if s == nil {
 		return .Invalid_Owner
 	}
+
 	if s._self != nil {
 		return .Invalid_State
 	}
+
 	if transport.submit == nil || transport.cancel == nil || executor.schedule == nil {
 		return .Invalid_Transport
 	}
+
 	config := source
 	tickets: Server_Ticket_Config
 	if config.handshake.tickets != nil {
@@ -185,44 +188,54 @@ engine_server_async_server :: proc(
 		tickets.early_data = nil
 		config.handshake.tickets = &tickets
 	}
+
 	if config.handshake_timeout == 0 {
 		config.handshake_timeout = 10 * time.Second
 	}
+
 	if config.close_timeout == 0 {
 		config.close_timeout = time.Second
 	}
+
 	if config.max_owned_bytes == 0 {
 		config.max_owned_bytes = SERVER_ASYNC_MAX_OWNED_BYTES
 	}
+
 	if config.max_handshake_records == 0 {
 		config.max_handshake_records = 4096
 	}
+
 	if config.handshake.max_client_hello_bytes == 0 && config.handshake.max_extensions == 0 {
 		config.handshake.max_client_hello_bytes = SERVER_CLIENT_HELLO_MAX_WIRE
 		config.handshake.max_extensions = SERVER_CLIENT_HELLO_MAX_ENTRIES
 	}
+
 	_, valid := alpn_protocols_size(config.parameters.next_protos)
+
 	for cert in config.certificates {
 		if cert == nil {
 			return .Invalid_Config
 		}
 	}
-	if !server_ticket_config_valid(config.handshake.tickets) ||
-	   !client_auth_config_valid(config.handshake.client_auth) ||
-	   allocator.procedure == nil ||
-	   len(config.certificates) == 0 && config.get_certificate == nil ||
-	   !valid ||
-	   config.parameters.mode != .TCP ||
-	   len(config.parameters.quic_transport_parameters) != 0 ||
-	   config.handshake_timeout < 0 ||
-	   config.close_timeout < 0 ||
-	   config.max_owned_bytes < 1024 ||
-	   config.max_owned_bytes > SERVER_ASYNC_MAX_OWNED_BYTES ||
-	   config.max_handshake_records < 1 ||
-	   config.max_handshake_records > 65536 ||
-	   config.parameters.require_alpn && len(config.parameters.next_protos) == 0 {
+
+	if !server_ticket_config_valid(config.handshake.tickets) { return .Invalid_Config }
+	if !client_auth_config_valid(config.handshake.client_auth) { return .Invalid_Config }
+	if allocator.procedure == nil { return .Invalid_Config }
+	if len(config.certificates) == 0 && config.get_certificate == nil { return .Invalid_Config }
+	if !valid { return .Invalid_Config }
+	if config.parameters.mode != .TCP { return .Invalid_Config }
+	if len(config.parameters.quic_transport_parameters) != 0 { return .Invalid_Config }
+	if config.handshake_timeout < 0 { return .Invalid_Config }
+	if config.close_timeout < 0 { return .Invalid_Config }
+	if config.max_owned_bytes < 1024 { return .Invalid_Config }
+	if config.max_owned_bytes > SERVER_ASYNC_MAX_OWNED_BYTES { return .Invalid_Config }
+	if config.max_handshake_records < 1 { return .Invalid_Config }
+	if config.max_handshake_records > 65536 { return .Invalid_Config }
+
+	if config.parameters.require_alpn && len(config.parameters.next_protos) == 0 {
 		return .Invalid_Config
 	}
+
 	for name, i in config.parameters.next_protos {
 		for old in config.parameters.next_protos[:i] {
 			if name == old {
@@ -230,35 +243,44 @@ engine_server_async_server :: proc(
 			}
 		}
 	}
+
 	// Validate all engine limits without mutating the destination/transport.
-	if config.handshake.max_client_hello_bytes < 45 ||
-	   config.handshake.max_client_hello_bytes > SERVER_CLIENT_HELLO_MAX_WIRE ||
-	   config.handshake.max_extensions < 1 ||
-	   config.handshake.max_extensions > SERVER_CLIENT_HELLO_MAX_ENTRIES {
+	if config.handshake.max_client_hello_bytes < 45 { return .Invalid_Config }
+
+	if config.handshake.max_client_hello_bytes > SERVER_CLIENT_HELLO_MAX_WIRE {
 		return .Invalid_Config
 	}
+
+	if config.handshake.max_extensions < 1 { return .Invalid_Config }
+	if config.handshake.max_extensions > SERVER_CLIENT_HELLO_MAX_ENTRIES { return .Invalid_Config }
+
 	s._self, s._transport, s._executor, s._allocator, s._config, s._phase =
 		s, transport, executor, allocator, config, .Ready
 	if config.handshake.tickets != nil {
 		s._tickets = tickets
 		s._config.handshake.tickets = &s._tickets
 	}
-	if engine_server_handshake_init(&s._engine, s._config.handshake, {server_async_allocator, s}) != nil {
+
+	if engine_server_handshake_init(&s._engine, s._config.handshake, { server_async_allocator, s }) != nil {
 		s^ = {}
 		return .Invalid_Config
 	}
+
 	s._rx = {
 		callback  = server_async_receive_done,
 		user_data = s,
 	}
+
 	s._tx = {
 		callback  = server_async_send_done,
 		user_data = s,
 	}
+
 	s._shutdown = {
 		callback  = server_async_shutdown_done,
 		user_data = s,
 	}
+
 	return .None
 }
 
@@ -271,21 +293,27 @@ engine_server_async_handshake :: proc(
 	if !server_async_valid(s) {
 		return net.Connection_Error.Invalid_Connection
 	}
+
 	if op == nil || op.callback == nil {
 		return net.Connection_Error.Invalid_Operation
 	}
+
 	if s._closing || s._transport_closed {
 		return net.Connection_Error.Closed
 	}
+
 	if op.pending || s._handshake_op != nil {
 		return net.Connection_Error.Operation_Pending
 	}
+
 	if s._failure != nil {
 		return s._failure
 	}
+
 	if s._phase != .Ready && s._phase != .Established {
 		return net.Connection_Error.Invalid_Connection
 	}
+
 	op.pending, op.err, op.result = true, {}, {}
 	s._handshake_op = op
 	if s._phase == .Ready {
@@ -295,6 +323,7 @@ engine_server_async_handshake :: proc(
 			s._handshake_deadline = deadline
 		}
 	}
+
 	server_async_queue(s)
 	return {}
 }
@@ -304,9 +333,11 @@ engine_server_async_cancel_handshake :: proc(s: ^Server_Async_Conn) -> net.Netwo
 	if !server_async_valid(s) {
 		return net.Connection_Error.Invalid_Connection
 	}
+
 	if s._handshake_op != nil && s._phase != .Established {
 		server_async_fail(s, net.Connection_Error.Cancelled, General_Error.Cancelled)
 	}
+
 	return {}
 }
 
@@ -314,13 +345,15 @@ server_async_connection :: proc(s: ^Server_Async_Conn) -> net.Async_Connection {
 	if !server_async_valid(s) {
 		return {}
 	}
-	return {data = s, submit = server_async_submit, cancel = server_async_cancel}
+
+	return { data = s, submit = server_async_submit, cancel = server_async_cancel }
 }
 
 server_async_connection_state :: proc(s: ^Server_Async_Conn) -> Connection_State {
 	if !server_async_valid(s) || s._phase != .Established || s._failure != nil || s._closing {
 		return {}
 	}
+
 	return {
 		handshake_complete = true,
 		version = VERSION_TLS_1_3,
@@ -337,6 +370,7 @@ engine_server_async_failure :: proc(s: ^Server_Async_Conn) -> Error {
 	if !server_async_valid(s) {
 		return .Invalid_State
 	}
+
 	return s._detail
 }
 
@@ -344,6 +378,7 @@ server_async_stats :: proc(s: ^Server_Async_Conn) -> Server_Async_Stats {
 	if !server_async_valid(s) {
 		return {}
 	}
+
 	result := s._stats
 	result.engine, _ = engine_server_handshake_stats(&s._engine)
 	return result
@@ -356,18 +391,23 @@ engine_server_async_key_update :: proc(s: ^Server_Async_Conn, request_peer := fa
 	if !server_async_valid(s) || s._phase != .Established {
 		return net.Connection_Error.Invalid_Connection
 	}
+
 	if s._closing || s._transport_closed {
 		return net.Connection_Error.Closed
 	}
+
 	if s._failure != nil {
 		return s._failure
 	}
+
 	if s._write_failure != nil {
 		return s._write_failure
 	}
+
 	if s._key_update_pending || s._tx_kind == .Key_Update {
 		return net.Connection_Error.Operation_Pending
 	}
+
 	s._key_update_pending, s._key_update_request = true, request_peer
 	server_async_queue(s)
 	return {}
@@ -393,14 +433,18 @@ server_async_allocator :: proc(
 		if size < 0 || size > s._config.max_owned_bytes - s._stats.live_bytes {
 			return nil, .Out_Of_Memory
 		}
+
 		grant, e := s._allocator.procedure(s._allocator.data, mode, size, alignment, nil, 0, loc)
+
 		if e != nil || len(grant) != size || raw_data(grant) == nil {
 			if raw_data(grant) != nil {
 				crypto.zero_explicit(raw_data(grant), len(grant))
 				_, _ = s._allocator.procedure(s._allocator.data, .Free, 0, alignment, raw_data(grant), len(grant), loc)
 			}
+
 			return nil, .Out_Of_Memory
 		}
+
 		crypto.zero_explicit(raw_data(grant), len(grant))
 		s._stats.live_bytes += size
 		s._stats.peak_bytes = max(s._stats.peak_bytes, s._stats.live_bytes)
@@ -410,6 +454,7 @@ server_async_allocator :: proc(
 			crypto.zero_explicit(old, old_size)
 			s._stats.live_bytes -= old_size
 		}
+
 		return s._allocator.procedure(s._allocator.data, mode, size, alignment, old, old_size, loc)
 	case:
 		return nil, .Mode_Not_Implemented
@@ -421,11 +466,14 @@ server_async_grant :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int, alignm
 	if len(slot^) != 0 {
 		return true
 	}
+
 	grant, e := server_async_allocator(s, .Alloc, size, alignment, nil, 0)
+
 	if e != nil {
 		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
 		return false
 	}
+
 	slot^ = grant
 	return true
 }
@@ -435,6 +483,7 @@ server_async_free :: proc(s: ^Server_Async_Conn, slot: ^[]u8, alignment := 1) {
 	if raw_data(slot^) == nil {
 		return
 	}
+
 	_, _ = server_async_allocator(s, .Free, 0, alignment, raw_data(slot^), len(slot^))
 	slot^ = nil
 }
@@ -459,10 +508,12 @@ server_async_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, detail: E
 		if s._write_failure == nil {
 			s._detail = detail
 		}
+
 		// No alert follows a torn record: the send direction is corrupt.
 		// None answers a lost connection or the peer's own alert either.
 		_, lost := detail.(net.Network_Error)
 		_, alerted := detail.(Protocol_Error)
+
 		if s._write_failure == nil &&
 		   e == net.Connection_Error.Protocol_Failed &&
 		   !lost &&
@@ -474,6 +525,7 @@ server_async_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, detail: E
 			s._close_deadline = time.time_add(time.now(), s._config.close_timeout)
 		}
 	}
+
 	server_async_queue(s)
 }
 
@@ -487,6 +539,7 @@ server_async_write_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, det
 	if s._failure == nil && s._write_failure == nil {
 		s._write_failure, s._detail = e, detail
 	}
+
 	s._notify_allowed = false
 	server_async_queue(s)
 }
@@ -494,9 +547,11 @@ server_async_write_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, det
 @(private)
 server_async_emit :: proc(s: ^Server_Async_Conn, kind: net.Async_Operation_Kind, e: net.Network_Error) {
 	op := s._read_op if kind == .Read else s._write_op
+
 	if op == nil {
 		return
 	}
+
 	if kind == .Read {
 		s._read_op = nil
 		s._read_buffer = nil
@@ -504,6 +559,7 @@ server_async_emit :: proc(s: ^Server_Async_Conn, kind: net.Async_Operation_Kind,
 		s._write_op = nil
 		s._write_buffer = nil
 	}
+
 	op.pending, op._owner, op.result.err = false, nil, e
 	op.callback(op)
 }
@@ -511,9 +567,11 @@ server_async_emit :: proc(s: ^Server_Async_Conn, kind: net.Async_Operation_Kind,
 @(private)
 server_async_handshake_emit :: proc(s: ^Server_Async_Conn, e: net.Network_Error) {
 	op := s._handshake_op
+
 	if op == nil {
 		return
 	}
+
 	s._handshake_op = nil
 	op.pending, op.err, op.result = false, e, s._detail
 	op.callback(op)
@@ -529,13 +587,16 @@ server_async_submit :: proc(
 ) -> net.Network_Error {
 	s := cast(^Server_Async_Conn)data
 	deadline := deadline_time(tick)
+
 	if !server_async_valid(s) {
 		return net.Connection_Error.Invalid_Connection
 	}
+
 	if s._abandoned {
 		// Not even close: its callback could never be delivered.
 		return net.Connection_Error.Closed
 	}
+
 	if kind != .Close {
 		// A failure is reported to later reads and writes even once the
 		// transport has closed: a read that took the last buffered plaintext
@@ -543,40 +604,49 @@ server_async_submit :: proc(
 		if !s._closing && s._failure != nil {
 			return s._failure
 		}
+
 		if s._closing || s._transport_closed {
 			return net.Connection_Error.Closed
 		}
+
 		if s._failure != nil {
 			return s._failure
 		}
+
 		// Reads go on after a write failure; writes never do.
 		if kind == .Write && s._write_failure != nil {
 			return s._write_failure
 		}
+
 		if s._phase != .Established {
 			return net.Connection_Error.Invalid_Connection
 		}
 	}
+
 	switch kind {
 	case .Read:
 		if s._read_op != nil {
 			return net.Connection_Error.Operation_Pending
 		}
+
 		s._read_op, s._read_buffer, s._read_deadline, s._read_cancel = op, buffer, deadline, false
 	case .Write:
 		if s._write_op != nil {
 			return net.Connection_Error.Operation_Pending
 		}
+
 		s._write_op, s._write_buffer, s._write_deadline, s._write_cancel = op, buffer, deadline, false
 	case .Close:
 		if s._close_op != nil {
 			return net.Connection_Error.Operation_Pending
 		}
+
 		s._close_op, s._closing = op, true
 		s._close_deadline = time.time_add(time.now(), s._config.close_timeout)
 		s._notify_allowed =
 			s._phase == .Established && s._failure == nil && s._write_failure == nil && !s._tx.pending && !s._tx_done
 	}
+
 	op.kind, op.pending, op.result, op._owner = kind, true, {}, s
 	server_async_queue(s)
 	return {}
@@ -585,28 +655,35 @@ server_async_submit :: proc(
 @(private)
 server_async_cancel :: proc(data: rawptr, op: ^net.Async_Operation) -> net.Network_Error {
 	s := cast(^Server_Async_Conn)data
+
 	if !server_async_valid(s) {
 		return net.Connection_Error.Invalid_Connection
 	}
+
 	if !op.pending {
 		return {}
 	}
+
 	if op._owner != s || op.kind == .Close {
 		return net.Connection_Error.Invalid_Operation
 	}
+
 	if op == s._read_op {
 		s._read_cancel = true
 		if s._rx.pending {
 			_ = net.async_cancel(s._transport, &s._rx)
 		}
+
 	} else if op == s._write_op {
 		s._write_cancel = true
 		if s._tx.pending && s._tx_kind == .Data {
 			_ = net.async_cancel(s._transport, &s._tx)
 		}
+
 	} else {
 		return net.Connection_Error.Invalid_Operation
 	}
+
 	server_async_queue(s)
 	return {}
 }
@@ -618,23 +695,28 @@ server_async_pump :: proc(data: rawptr) {
 	if s._abandoned {
 		return
 	}
+
 	if s._tx_done {
 		s._tx_done = false
 		server_async_send_process(s)
 	}
+
 	if s._closing || s._failure != nil {
 		server_async_shutdown_drive(s)
 		return
 	}
+
 	if s._phase == .Handshaking {
 		server_async_handshake_drive(s)
 		return
 	}
+
 	if s._phase == .Established {
 		if s._handshake_op != nil {
 			server_async_handshake_emit(s, {})
 			return
 		}
+
 		server_async_application_drive(s)
 	}
 }
@@ -646,6 +728,7 @@ server_async_shutdown_done :: proc(op: ^net.Async_Operation) {
 	if s._close_error == nil {
 		s._close_error = op.result.err
 	}
+
 	server_async_queue(s)
 }
 
@@ -654,6 +737,7 @@ server_async_cleanup :: proc(s: ^Server_Async_Conn) {
 	if s._cleaned {
 		return
 	}
+
 	s._cleaned = true
 	_ = engine_server_handshake_destroy(&s._engine)
 	server_async_free(s, &s._key_grant, align_of(Server_Async_Keys))
@@ -680,6 +764,7 @@ engine_server_async_abandon :: proc(s: ^Server_Async_Conn) {
 	if !server_async_valid(s) || s._abandoned {
 		return
 	}
+
 	s._abandoned = true
 	server_async_cleanup(s)
 	closed := net.Network_Error(net.Connection_Error.Closed)
@@ -689,15 +774,15 @@ engine_server_async_abandon :: proc(s: ^Server_Async_Conn) {
 		s._handshake_op = nil
 	}
 
-	for slot in ([3]^^net.Async_Operation{&s._read_op, &s._write_op, &s._close_op}) {
+	for slot in ([3]^^net.Async_Operation{ &s._read_op, &s._write_op, &s._close_op }) {
 		if op := slot^; op != nil {
-			op.pending, op._owner, op.result = false, nil, {err = closed}
+			op.pending, op._owner, op.result = false, nil, { err = closed }
 			slot^ = nil
 		}
 	}
 
 	// The transport no longer refers to the connection's own operations.
-	for op in ([3]^net.Async_Operation{&s._rx, &s._tx, &s._shutdown}) {
+	for op in ([3]^net.Async_Operation{ &s._rx, &s._tx, &s._shutdown }) {
 		op.pending, op._owner, op._backend = false, nil, nil
 	}
 
@@ -719,18 +804,23 @@ server_async_shutdown_drive :: proc(s: ^Server_Async_Conn) {
 		s._read_op.result.count = n
 		server_async_emit(s, .Read, {})
 	}
+
 	if s._rx.pending {
 		_ = net.async_cancel(s._transport, &s._rx)
 	}
+
 	if s._tx.pending {
 		if s._tx_kind != .Notify && s._tx_kind != .Fatal_Alert {
 			_ = net.async_cancel(s._transport, &s._tx)
 		}
+
 		return
 	}
+
 	if s._rx.pending {
 		return
 	}
+
 	if s._fatal_alert_allowed && !s._fatal_alert_sent {
 		s._fatal_alert_allowed = false
 		sent: bool
@@ -739,44 +829,53 @@ server_async_shutdown_drive :: proc(s: ^Server_Async_Conn) {
 			// a TLS port: a client of HTTP shows it, where an alert says nothing.
 			sent = server_async_send_raw(s, transmute([]u8)string(SERVER_PLAINTEXT_HTTP_ANSWER), .Fatal_Alert, s._close_deadline)
 		} else {
-			sent = server_async_send_record(s, .Alert, []u8{2, s._fatal_alert}, .Fatal_Alert, s._close_deadline)
+			sent = server_async_send_record(s, .Alert, []u8{ 2, s._fatal_alert }, .Fatal_Alert, s._close_deadline)
 		}
+
 		if sent {
 			return
 		}
 	}
+
 	if s._notify_allowed &&
 	   !s._notify_sent &&
 	   s._failure == nil &&
 	   s._write_failure == nil &&
 	   time.diff(time.now(), s._close_deadline) > 0 {
 		s._notify_allowed = false
-		if server_async_send_record(s, .Alert, []u8{1, 0}, .Notify, s._close_deadline) {
+		if server_async_send_record(s, .Alert, []u8{ 1, 0 }, .Notify, s._close_deadline) {
 			return
 		}
 	}
+
 	if !s._transport_closing {
 		s._transport_closing = true
 		e := net.async_close(s._transport, &s._shutdown)
+
 		if e != nil {
 			s._close_error = e
 			s._transport_closed = true
 		}
 	}
+
 	if !s._transport_closed || s._queued {
 		return
 	}
+
 	server_async_cleanup(s)
 	e := s._failure
+
 	if s._closing {
 		e = net.Connection_Error.Closed
 	}
+
 	server_async_handshake_emit(s, e)
 	server_async_emit(s, .Read, e)
 	server_async_emit(s, .Write, e)
 	if s._queued {
 		return
 	}
+
 	if s._close_op != nil {
 		op := s._close_op
 		s._close_op = nil
@@ -792,6 +891,7 @@ server_async_alert :: proc(detail: Error) -> u8 {
 	if alert, ok := server_peer_failure_alert(detail); ok {
 		return u8(alert)
 	}
+
 	switch detail {
 	case .No_Common_Protocol:
 		return 120
@@ -812,10 +912,12 @@ server_async_alert :: proc(detail: Error) -> u8 {
 	case .Wrong_Level, .Invalid_Post_Handshake:
 		return 10
 	}
+
 	// Any other record is unexpected; any other failure is the server's own.
 	if _, record := detail.(Record_Error); record {
 		return 10
 	}
+
 	return 80
 }
 
@@ -824,6 +926,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 	if s._tx.pending || s._tx_done {
 		return
 	}
+
 	// The handshake deadline is judged where the handshake would wait: a
 	// record read past it (server_async_receive_record, and the transport's
 	// own deadline on the read) fails with Handshake_Timeout only when the
@@ -831,10 +934,12 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 	// in first, as a server looks at its I/O before its timers.
 	for _ in 0 ..< 32 {
 		event, event_error := engine_server_handshake_peek(&s._engine)
+
 		if event_error != nil {
 			server_async_fail(s, net.Connection_Error.Protocol_Failed, event_error)
 			return
 		}
+
 		switch event.kind {
 		case .Fatal:
 			if event.error == nil {
@@ -842,6 +947,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			} else {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, event.error)
 			}
+
 			return
 		case .Peer_Parameters:
 			s._ccs_allowed = true
@@ -851,14 +957,18 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			s._early_skip = s._engine._hello.early_data
 			s._name_size = copy(s._name[:], event.peer.server_name)
 			e := engine_server_handshake_select_parameters(&s._engine, event.id, s._config.parameters)
+
 			if e != nil {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 				return
 			}
+
 			now := s._config.current_time
+
 			if now == (time.Time{}) {
 				now = time.now()
 			}
+
 			cert := server_handshake_select_certificate(
 				&s._engine,
 				s._config.certificates,
@@ -870,6 +980,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 				return
 			}
+
 			// The engine accepts early data only in QUIC mode; this binding
 			// has no early traffic key and never delivers 0-RTT data.
 			if server_handshake_early_accepted(&s._engine) {
@@ -883,11 +994,13 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			if s._engine._hello.early_data {
 				s._early_skip = true
 			}
+
 			s._ccs_allowed = true
 			if event.level != .Application && (event.level == .Handshake) != s._write_keys {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Wrong_Level)
 				return
 			}
+
 			s._engine_event = event.id
 			_ = server_async_send_record(s, .Handshake, event.bytes, .Handshake, s._handshake_deadline)
 			return
@@ -898,6 +1011,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			if !server_async_grant(s, &s._key_grant, size_of(Server_Async_Keys), align_of(Server_Async_Keys)) {
 				return
 			}
+
 			s._cipher = event.cipher
 			if event.level == .Handshake {
 				server_async_install(s, event.direction, event.cipher, event.secret)
@@ -909,10 +1023,12 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 					s._application_secrets |= 2
 					server_async_application_install(s, .Write)
 				}
+
 			} else {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Wrong_Level)
 				return
 			}
+
 			// The secret event is wiped by acceptance; only active protections
 			// and the two pending/current application secrets survive here. The
 			// server write direction changes after its Finished, including alerts;
@@ -926,11 +1042,14 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_State)
 				return
 			}
+
 			p, e := engine_server_handshake_parameters(&s._engine)
+
 			if e != nil || !p.authenticated {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_State)
 				return
 			}
+
 			s._alpn_size = copy(s._alpn[:], p.alpn)
 			s._peer_identity = server_handshake_peer_identity(&s._engine)
 			s._resumed = server_handshake_resumed(&s._engine)
@@ -938,6 +1057,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Event)
 				return
 			}
+
 			server_async_application_install(s, .Read)
 			_ = engine_server_handshake_destroy(&s._engine)
 			s._phase = .Established
@@ -948,16 +1068,20 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			return
 		case .None:
 			header, ready := server_async_receive_record(s, s._handshake_deadline)
+
 			if !ready {
 				return
 			}
+
 			s._handshake_records += 1
 			if s._handshake_records > s._config.max_handshake_records {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
 				return
 			}
+
 			kind := header.content_type
 			body := s._rx_wire[5:s._rx_expected]
+
 			if kind == .Change_Cipher_Spec {
 				if !s._ccs_allowed || len(body) != 1 || body[0] != 1 {
 					server_async_fail(
@@ -966,10 +1090,13 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 						.Unexpected_Content_Type,
 					); return
 				}
+
 				server_async_record_consumed(s)
 				continue
 			}
+
 			level := Server_Handshake_Level.Initial
+
 			if kind == .Application_Data && s._early_skip && server_retry_active(&s._engine) {
 				// After a HelloRetryRequest there is no key to try: every
 				// application_data record before the second ClientHello is
@@ -977,6 +1104,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 				if !server_async_skip_early(s, header) {
 					return
 				}
+
 				continue
 			} else if kind == .Application_Data && s._early_skip {
 				// Records that fail under the handshake key are 0-RTT data;
@@ -984,24 +1112,31 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 				if !server_async_grant(s, &s._rx_plain, MAX_CIPHERTEXT_SIZE) {
 					return
 				}
+
 				k, b, e := record_trial_open(&server_async_keys(s).read, s._rx_plain, s._rx_wire[:s._rx_expected])
+
 				if e == .Tag_Mismatch {
 					if !server_async_skip_early(s, header) {
 						return
 					}
+
 					continue
 				}
+
 				s._early_skip = false
 				if e != nil {
 					server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 					return
 				}
+
 				kind, body, level = k, b, .Handshake
 			} else if kind == .Application_Data {
 				k, b, ok := server_async_open(s)
+
 				if !ok {
 					return
 				}
+
 				kind, body, level = k, b, .Handshake
 			} else if s._read_keys {
 				server_async_fail(
@@ -1010,6 +1145,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 					.Unexpected_Outer_Content_Type,
 				); return
 			}
+
 			if kind == .Alert {
 				server_async_fail(
 					s,
@@ -1017,21 +1153,27 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 					peer_alert_error(body[0], body[1]),
 				); return
 			}
+
 			if kind != .Handshake {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Unexpected_Content_Type)
 				return
 			}
+
 			n, _, e := engine_server_handshake_feed(&s._engine, level, body)
+
 			if e != nil || n != len(body) {
 				if e == nil {
 					e = .Malformed_Message
 				}
+
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 				return
 			}
+
 			server_async_record_consumed(s)
 		}
 	}
+
 	server_async_queue(s) // Bound one pump's in-memory work without losing progress.
 }
 
@@ -1045,6 +1187,7 @@ server_async_skip_early :: proc(s: ^Server_Async_Conn, header: Record_Header) ->
 		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Tag_Mismatch)
 		return false
 	}
+
 	server_async_record_consumed(s)
 	return true
 }
@@ -1054,6 +1197,7 @@ server_async_receive_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Server_Async_Conn)op.user_data
 	remaining := 5 - s._rx_header_used if s._rx_into_header else s._rx_expected - s._rx_used
 	n := op.result.count
+
 	if n < 0 || n > remaining {
 		s._rx_error = net.Connection_Error.Invalid_Count
 	} else {
@@ -1062,6 +1206,7 @@ server_async_receive_done :: proc(op: ^net.Async_Operation) {
 		} else {
 			s._rx_used += n
 		}
+
 		s._rx_dry =
 			s._phase == .Handshaking &&
 			n < remaining &&
@@ -1071,26 +1216,31 @@ server_async_receive_done :: proc(op: ^net.Async_Operation) {
 			s._rx_error = net.Connection_Error.No_Progress
 		}
 	}
+
 	server_async_queue(s)
 }
 
 @(private)
 server_async_receive_error :: proc(s: ^Server_Async_Conn) -> bool {
 	e := s._rx_error
+
 	if e == nil {
 		return false
 	}
+
 	if s._phase == .Established && (e == net.TCP_Recv_Error.Timeout || e == net.Connection_Error.Cancelled) {
 		s._rx_error = nil
 		if s._read_cancel {
 			e = net.Connection_Error.Cancelled
 		}
+
 		server_async_emit(s, .Read, e)
 	} else {
 		// An end of stream without close_notify: the detail keeps Peer_Closed.
 		if e == net.Connection_Error.Peer_Closed {
 			e = net.Connection_Error.Protocol_Failed
 		}
+
 		if s._phase != .Established && e == net.TCP_Recv_Error.Timeout {
 			// The handshake read found nothing past the deadline.
 			server_async_fail(s, e, .Handshake_Timeout)
@@ -1098,6 +1248,7 @@ server_async_receive_error :: proc(s: ^Server_Async_Conn) -> bool {
 			server_async_fail(s, e, s._rx_error)
 		}
 	}
+
 	return true
 }
 
@@ -1106,17 +1257,21 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 	if s._rx.pending {
 		return {}, false
 	}
+
 	if s._rx_header_used == 5 && s._rx_expected == 0 {
 		h, e := record_header_decode(s._rx_header)
+
 		if e != nil {
 			// A plaintext HTTP request where the first record was due is
 			// answered with a 400 rather than an alert (server_async_shutdown_drive).
 			if s._phase == .Handshaking && s._handshake_records == 0 && record_header_looks_like_http(s._rx_header) {
 				e = Record_Error.Plaintext_HTTP
 			}
+
 			server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 			return {}, false
 		}
+
 		// legacy_record_version is not checked: RFC 8446 section 5.1 says it
 		// MUST be ignored for all purposes, and this server speaks only TLS 1.3.
 		if h.content_type == .Application_Data {
@@ -1125,10 +1280,12 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .No_Read_Keys)
 				return {}, false
 			}
+
 			if int(h.length) > MAX_CIPHERTEXT_SIZE {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Ciphertext_Oversized)
 				return {}, false
 			}
+
 			// Too short for the tag and the content type: it cannot decrypt,
 			// which is bad_record_mac (RFC 8446 section 5.2). It is never
 			// skipped as early data either.
@@ -1136,19 +1293,23 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Ciphertext_Too_Short)
 				return {}, false
 			}
+
 		} else {
 			if error := record_header_validate_plaintext(h); error != nil {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, error)
 				return {}, false
 			}
 		}
+
 		if !server_async_grant(s, &s._rx_wire, RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE) {
 			return {}, false
 		}
+
 		copy(s._rx_wire, s._rx_header[:])
 		s._rx_used = 5
 		s._rx_expected = 5 + int(h.length)
 	}
+
 	if s._rx_expected != 0 && s._rx_used == s._rx_expected {
 		h, _ := record_header_decode(s._rx_header)
 		// Complete authenticated records win transient cancellation/deadline
@@ -1156,19 +1317,24 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 		if s._rx_error == net.TCP_Recv_Error.Timeout || s._rx_error == net.Connection_Error.Cancelled {
 			s._rx_error = nil
 		}
+
 		return h, true
 	}
+
 	if server_async_receive_error(s) {
 		return {}, false
 	}
+
 	if s._phase == .Established && s._read_cancel {
 		server_async_emit(s, .Read, net.Connection_Error.Cancelled)
 		return {}, false
 	}
+
 	if s._phase == .Established && deadline != (time.Time{}) && time.diff(time.now(), deadline) <= 0 {
 		server_async_emit(s, .Read, net.TCP_Recv_Error.Timeout)
 		return {}, false
 	}
+
 	// During the handshake a read past the deadline is still made: the
 	// transport takes what the socket holds and times out only when it would
 	// wait (server_async_receive_error reports that as Handshake_Timeout).
@@ -1179,16 +1345,21 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 		server_async_fail(s, net.TCP_Recv_Error.Timeout, .Handshake_Timeout)
 		return {}, false
 	}
+
 	s._rx_into_header = s._rx_header_used < 5
 	dst := s._rx_header[s._rx_header_used:]
+
 	if !s._rx_into_header {
 		dst = s._rx_wire[s._rx_used:s._rx_expected]
 	}
+
 	e := net.async_read(s._transport, &s._rx, dst, deadline_tick(deadline))
+
 	if e != nil {
 		s._rx_error = e
 		server_async_queue(s)
 	}
+
 	return {}, false
 }
 
@@ -1200,11 +1371,13 @@ server_async_record_consumed :: proc(s: ^Server_Async_Conn, keep_plain := false,
 	if s._stats.read_records < max(int) {
 		s._stats.read_records += 1
 	}
+
 	if release {
 		server_async_free(s, &s._rx_wire)
 	} else if len(s._rx_wire) > 0 {
 		crypto.zero_explicit(raw_data(s._rx_wire), len(s._rx_wire))
 	}
+
 	crypto.zero_explicit(&s._rx_header, size_of(s._rx_header))
 	s._rx_header_used, s._rx_used, s._rx_expected = 0, 0, 0
 	if !keep_plain {
@@ -1219,6 +1392,7 @@ server_async_plain_consumed :: proc(s: ^Server_Async_Conn, release := false) {
 	} else if len(s._rx_plain) > 0 {
 		crypto.zero_explicit(raw_data(s._rx_plain), len(s._rx_plain))
 	}
+
 	s._plain_at, s._plain_size = 0, 0
 }
 
@@ -1227,11 +1401,14 @@ server_async_open :: proc(s: ^Server_Async_Conn) -> (TLS_Content_Type, []u8, boo
 	if !server_async_grant(s, &s._rx_plain, MAX_CIPHERTEXT_SIZE) {
 		return {}, nil, false
 	}
+
 	kind, body, e := engine_record_open(&server_async_keys(s).read, s._rx_plain, s._rx_wire[:s._rx_expected])
+
 	if e != nil {
 		server_async_fail(s, net.Connection_Error.Protocol_Failed, e)
 		return {}, nil, false
 	}
+
 	return kind, body, true
 }
 
@@ -1246,26 +1423,32 @@ server_async_send_record :: proc(
 	if !server_async_grant(s, &s._tx_wire, RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE) {
 		return false
 	}
+
 	n := 0
+
 	if s._write_keys {
 		size, e := engine_record_seal(&server_async_keys(s).write, s._tx_wire, content, body)
+
 		if e != nil {
 			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Seal_Failed)
 			return false
 		}
+
 		n = size
 	} else {
 		if len(body) > MAX_PLAINTEXT_SIZE {
 			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
 			return false
 		}
+
 		header := record_header_encode(
-			{content_type = content, legacy_version = LEGACY_TLS_1_2, length = u16(len(body))},
+			{ content_type = content, legacy_version = LEGACY_TLS_1_2, length = u16(len(body)) },
 		)
 		copy(s._tx_wire, header[:])
 		copy(s._tx_wire[5:], body)
 		n = 5 + len(body)
 	}
+
 	server_async_send_wire(s, n, kind, deadline)
 	return true
 }
@@ -1280,6 +1463,7 @@ server_async_send_raw :: proc(s: ^Server_Async_Conn, bytes: []u8, kind: Server_A
 	if !server_async_grant(s, &s._tx_wire, RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE) {
 		return false
 	}
+
 	server_async_send_wire(s, copy(s._tx_wire, bytes), kind, deadline)
 	return true
 }
@@ -1289,10 +1473,12 @@ server_async_send_raw :: proc(s: ^Server_Async_Conn, bytes: []u8, kind: Server_A
 server_async_send_wire :: proc(s: ^Server_Async_Conn, n: int, kind: Server_Async_Send, deadline: time.Time) {
 	s._tx_kind, s._tx_size = kind, n
 	e := net.async_write(s._transport, &s._tx, s._tx_wire[:n], deadline_tick(deadline))
+
 	if e != nil {
 		s._tx.result = {
 			err = e,
 		}
+
 		s._tx_done = true
 		server_async_queue(s)
 	}
@@ -1310,19 +1496,24 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 	kind := s._tx_kind
 	s._tx_kind = .None
 	n, e := s._tx.result.count, s._tx.result.err
+
 	if n < 0 || n > s._tx_size {
 		e = net.Connection_Error.Invalid_Count
 	}
+
 	if n == s._tx_size && (e == net.Connection_Error.Cancelled || e == net.TCP_Send_Error.Timeout) {
 		e = {}
 	}
+
 	if n != s._tx_size || e != nil {
 		if e == nil {
 			e = net.TCP_Send_Error.Unknown
 		}
+
 		if kind == .Notify {
 			s._close_error = e
 		}
+
 		// A torn application record corrupts only the send direction. Every
 		// other record (handshake, KeyUpdate, alert, close_notify) ends both.
 		// How much of the record went out stays in s._tx.result.count.
@@ -1335,11 +1526,14 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 		} else {
 			server_async_fail(s, e, e)
 		}
+
 		return
 	}
+
 	if s._stats.written_records < max(int) {
 		s._stats.written_records += 1
 	}
+
 	if kind == .Data {
 		// As the receive buffers: the next record takes it again (the free
 		// zeroes it).
@@ -1347,6 +1541,7 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 	} else if len(s._tx_wire) > 0 {
 		crypto.zero_explicit(raw_data(s._tx_wire), len(s._tx_wire))
 	}
+
 	switch kind {
 	case .Handshake:
 		e := engine_server_handshake_accept(&s._engine, s._engine_event)
@@ -1372,6 +1567,7 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 		s._fatal_alert_sent = true
 	case .None:
 	}
+
 	s._tx_size, s._tx_plain_count = 0, 0
 }
 
@@ -1384,6 +1580,7 @@ server_async_install :: proc(
 	secret: []u8,
 ) {
 	keys := server_async_keys(s)
+
 	if direction == .Read {
 		record_protection_init(&keys.read, suite, secret)
 		s._read_keys = true
@@ -1412,6 +1609,7 @@ server_async_application_secret :: proc(
 @(private)
 server_async_application_install :: proc(s: ^Server_Async_Conn, direction: Server_Handshake_Direction) {
 	keys := server_async_keys(s)
+
 	if direction == .Read {
 		update_connection_aead(&keys.application, true, false)
 		record_protection_init(&keys.read, &keys.application.client_aead)
@@ -1444,27 +1642,33 @@ server_async_post_handshake :: proc(s: ^Server_Async_Conn, body: []u8) -> bool {
 			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Post_Handshake)
 			return false
 		}
+
 		s._post[s._post_used] = b
 		s._post_used += 1
 		if s._post[0] != 24 || s._post_used >= 4 && (s._post[1] != 0 || s._post[2] != 0 || s._post[3] != 1) {
 			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Post_Handshake)
 			return false
 		}
+
 		if s._post_used == 5 {
 			if b > 1 || i != len(body) - 1 {
 				server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Post_Handshake)
 				return false
 			}
+
 			server_async_rotate(s, .Read)
 			if s._stats.received_key_updates < max(int) {
 				s._stats.received_key_updates += 1
 			}
+
 			if b == 1 {
 				s._key_update_pending = true
 			}
+
 			s._post, s._post_used = {}, 0
 		}
 	}
+
 	return true
 }
 
@@ -1480,12 +1684,14 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 			if s._plain_at == s._plain_size {
 				server_async_plain_consumed(s, release = true)
 			}
+
 			s._non_application_records = 0
 			server_async_emit(s, .Read, {})
 		} else if s._peer_closed {
 			server_async_emit(s, .Read, net.Connection_Error.Peer_Closed)
 		} else {
 			header, ready := server_async_receive_record(s, s._read_deadline)
+
 			if ready {
 				if header.content_type != .Application_Data {
 					server_async_fail(
@@ -1494,14 +1700,18 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 						.Unexpected_Outer_Content_Type,
 					); return
 				}
+
 				kind, body, ok := server_async_open(s)
+
 				if !ok {
 					return
 				}
+
 				if s._post_used > 0 && kind != .Handshake {
 					server_async_fail(s, net.Connection_Error.Protocol_Failed, .Invalid_Post_Handshake)
 					return
 				}
+
 				keep := false
 				#partial switch kind {
 				case .Application_Data:
@@ -1535,6 +1745,7 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 						.Unexpected_Content_Type,
 					); return
 				}
+
 				// An established connection holds a record buffer only while
 				// it uses it: an idle one holds none (the next record takes
 				// them again), so a connection that waits costs its keys and
@@ -1547,13 +1758,16 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 						return
 					}
 				}
+
 				server_async_queue(s)
 			}
 		}
 	}
+
 	if s._closing || s._failure != nil || s._tx.pending || s._tx_done {
 		return
 	}
+
 	if s._write_failure != nil {
 		// Nothing is sent after a torn record. A KeyUpdate the peer requested
 		// needs no answer: the write key never protects another record.
@@ -1561,6 +1775,7 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 		server_async_emit(s, .Write, s._write_failure)
 		return
 	}
+
 	keys := server_async_keys(s)
 	// The peer reached its rekey bound: ask it once per key to update, before
 	// it reaches the abort bound where its records are refused. A peer that sent
@@ -1572,32 +1787,41 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 		s._key_update_pending, s._key_update_request = true, true
 		s._peer_rekey_requested = true
 	}
+
 	if s._key_update_pending || s._write_op != nil && keys.write.seq >= record_protection_limit(&keys.write) - 1 {
 		request := u8(1) if s._key_update_request else u8(0)
 		s._key_update_pending, s._key_update_request = false, false
 		deadline := time.time_add(time.now(), s._config.close_timeout)
+
 		if s._write_op != nil && s._write_deadline != (time.Time{}) && time.diff(s._write_deadline, deadline) > 0 {
 			deadline = s._write_deadline
 		}
-		_ = server_async_send_record(s, .Handshake, []u8{24, 0, 0, 1, request}, .Key_Update, deadline)
+
+		_ = server_async_send_record(s, .Handshake, []u8{ 24, 0, 0, 1, request }, .Key_Update, deadline)
 		return
 	}
+
 	if s._write_op == nil {
 		return
 	}
+
 	if s._write_cancel {
 		server_async_emit(s, .Write, net.Connection_Error.Cancelled)
 		return
 	}
+
 	written := s._write_op.result.count
+
 	if written == len(s._write_buffer) {
 		server_async_emit(s, .Write, {})
 		return
 	}
+
 	if s._write_deadline != (time.Time{}) && time.diff(time.now(), s._write_deadline) <= 0 {
 		server_async_emit(s, .Write, net.TCP_Send_Error.Timeout)
 		return
 	}
+
 	count := min(MAX_PLAINTEXT_SIZE, len(s._write_buffer) - written)
 	s._tx_plain_count = count
 	_ = server_async_send_record(

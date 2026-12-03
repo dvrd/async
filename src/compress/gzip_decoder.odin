@@ -100,7 +100,7 @@ inflate_gzip_decoder_init :: proc(d: ^Gzip_Decoder, config := GZIP_DECODER_DEFAU
 		return .Invalid_Config
 	}
 
-	d^ = Gzip_Decoder{config = config, phase = .Header}
+	d^ = Gzip_Decoder{ config = config, phase = .Header }
 
 	return .None
 }
@@ -343,7 +343,7 @@ inflate_gzip_decoder_header :: proc(d: ^Gzip_Decoder, input: []u8, r: ^Decode_Re
 
 	header := (^deflate.Gzip_Header)(&d.header)^
 
-	if header.compression_method != .DEFLATE || header.flags & {.reserved_1, .reserved_2, .reserved_3} != {} {
+	if header.compression_method != .DEFLATE || header.flags & { .reserved_1, .reserved_2, .reserved_3 } != {} {
 		r.err = .Malformed
 		return false
 	}
@@ -397,16 +397,16 @@ inflate_gzip_decoder_next_field :: proc(d: ^Gzip_Decoder) {
 
 	switch {
 	case .extra in d.flags:
-		d.flags -= {.extra}
+		d.flags -= { .extra }
 		d.phase = .Extra_Length
 	case .name in d.flags:
-		d.flags -= {.name}
+		d.flags -= { .name }
 		d.phase = .Name
 	case .comment in d.flags:
-		d.flags -= {.comment}
+		d.flags -= { .comment }
 		d.phase = .Comment
 	case .header_crc in d.flags:
-		d.flags -= {.header_crc}
+		d.flags -= { .header_crc }
 		d.phase = .Header_CRC
 	case:
 		inflate_decoder_init(&d.inflate, d.config.max_encoded_bytes - d.encoded_bytes, d.config.max_decoded_bytes - d.decoded_bytes)
@@ -441,7 +441,7 @@ inflate_gzip_decoder_byte :: proc(d: ^Gzip_Decoder, input: []u8, r: ^Decode_Resu
 	}
 
 	if crc {
-		b := [1]u8{value}
+		b := [1]u8{ value }
 		d.header_crc = hash.crc32(b[:], d.header_crc)
 	}
 

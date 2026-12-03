@@ -41,14 +41,14 @@ SCORE_MIN :: 2020
 
 // Transform that drops the last k bytes of a dictionary word, k = 0..9.
 @(rodata)
-OMIT_LAST_TRANSFORM := [10]u8{0, 12, 27, 23, 42, 63, 56, 48, 59, 64}
+OMIT_LAST_TRANSFORM := [10]u8{ 0, 12, 27, 23, 42, 63, 56, 48, 59, 64 }
 
 // Recent distance candidates in probe order: ring entry and offset.
 @(rodata)
-CACHE_INDEX := [16]u8{0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1}
+CACHE_INDEX := [16]u8{ 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1 }
 
 @(rodata)
-CACHE_OFFSET := [16]i8{0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3}
+CACHE_OFFSET := [16]i8{ 0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3 }
 
 // Tables of the levels 5..9: 2^block_bits positions per bucket in a ring and
 // the number of positions ever entered beside it, and the newest position
@@ -120,7 +120,7 @@ fill_dictionary_filter :: proc "contextless" () #no_bounds_check {
 // Best static dictionary word, whole or with up to nine trailing bytes
 // dropped, that src[position:] starts with.
 dictionary_match :: proc(src: []u8, position, limit, reach: int) -> Match #no_bounds_check {
-	best := Match{score = SCORE_MIN}
+	best := Match{ score = SCORE_MIN }
 	hash := hash4(src, position)
 	filter := hash >> (32 - DICTIONARY_FILTER_BITS)
 
@@ -151,7 +151,7 @@ dictionary_match :: proc(src: []u8, position, limit, reach: int) -> Match #no_bo
 		score := match_score(matched, distance)
 
 		if score > best.score {
-			best = {matched, distance, score, omit}
+			best = { matched, distance, score, omit }
 		}
 	}
 
@@ -509,7 +509,7 @@ lazy_find :: #force_inline proc(
 	limit := end - position
 	reach := min(position, window)
 	word := fast_word(src, position)
-	best = {length = floor, score = SCORE_MIN}
+	best = { length = floor, score = SCORE_MIN }
 
 	for index in 0 ..< CACHE {
 		distance := int(ring[index])
@@ -532,7 +532,7 @@ lazy_find :: #force_inline proc(
 		}
 
 		if score > best.score {
-			best = {length, distance, score, 0}
+			best = { length, distance, score, 0 }
 		}
 	}
 
@@ -562,7 +562,7 @@ lazy_find :: #force_inline proc(
 		score := match_score(length, distance)
 
 		if score > best.score {
-			best = {length, distance, score, 0}
+			best = { length, distance, score, 0 }
 		}
 	}
 
@@ -737,7 +737,7 @@ Deep_Table :: struct {
 }
 
 deep_table :: proc(f: ^Finder) -> Deep_Table {
-	return {raw_data(f.counts), raw_data(f.short), raw_data(f.buckets), f.bucket_shift, f.block_bits}
+	return { raw_data(f.counts), raw_data(f.short), raw_data(f.buckets), f.bucket_shift, f.block_bits }
 }
 
 deep_key :: #force_inline proc(word: u64, shift: u32) -> int {
@@ -792,7 +792,7 @@ deep_find :: #force_inline proc(
 	limit := end - position
 	reach := min(position, window)
 	word := fast_word(src, position)
-	best = {length = floor, score = SCORE_MIN}
+	best = { length = floor, score = SCORE_MIN }
 
 	for index in 0 ..< CACHE {
 		distance := int(ring[CACHE_INDEX[index]]) + int(CACHE_OFFSET[index])
@@ -815,7 +815,7 @@ deep_find :: #force_inline proc(
 		}
 
 		if score > best.score {
-			best = {length, distance, score, 0}
+			best = { length, distance, score, 0 }
 		}
 	}
 
@@ -852,7 +852,7 @@ deep_find :: #force_inline proc(
 		score := match_score(length, distance)
 
 		if score > best.score {
-			best = {length, distance, score, 0}
+			best = { length, distance, score, 0 }
 
 			// There is no byte after the end to tell a longer copy by.
 			if length == limit {
@@ -876,7 +876,7 @@ deep_find :: #force_inline proc(
 			score := match_score(length, distance)
 
 			if score > best.score {
-				best = {length, distance, score, 0}
+				best = { length, distance, score, 0 }
 			}
 		}
 	}
@@ -1184,7 +1184,7 @@ write_fast_meta_block :: proc(e: ^Brotli_Encoder, records: []Fast_Record, start,
 		reserve(&w.out, max(raw.cap * 2, raw.len + coded / 8 + 16)) or_return
 	}
 
-	b := Fast_Bits{w.accumulator, w.count, uintptr(raw.data) + uintptr(raw.len)}
+	b := Fast_Bits{ w.accumulator, w.count, uintptr(raw.data) + uintptr(raw.len) }
 	fast_flush(&b)
 	position := start
 
@@ -1385,7 +1385,7 @@ group_transforms :: proc(o: ^Optimal) {
 			continue
 		}
 
-		group := Transform_Group{transform.prefix, class, u8(members), 0}
+		group := Transform_Group{ transform.prefix, class, u8(members), 0 }
 
 		for other, other_id in TRANSFORMS[id:] {
 			other_class, other_whole := word_class(other.kind)
@@ -1524,7 +1524,7 @@ offer_word :: #force_inline proc(found: ^Found_Words, covered, size, distance: i
 	had := found.lengths & (1 << uint(covered)) != 0
 
 	if !had || u32(distance) < slot.distance {
-		slot^ = {u32(covered), u32(size), u32(distance)}
+		slot^ = { u32(covered), u32(size), u32(distance) }
 		found.lengths |= 1 << uint(covered)
 	}
 }
@@ -1657,7 +1657,7 @@ tree_search :: proc(e: ^Brotli_Encoder, o: ^Optimal, position, limit, best: int,
 
 		if collect && length > longest {
 			longest = length
-			append(&o.matches, Cached_Match{u32(length), u32(length), u32(distance)}) or_return
+			append(&o.matches, Cached_Match{ u32(length), u32(length), u32(distance) }) or_return
 		}
 
 		if length >= compare {
@@ -1719,7 +1719,7 @@ near_matches :: proc(o: ^Optimal, src: []u8, position, limit: int) -> (best: int
 
 					if length > best {
 						best = length
-						append(&o.matches, Cached_Match{u32(length), u32(length), u32(near)}) or_return
+						append(&o.matches, Cached_Match{ u32(length), u32(length), u32(near) }) or_return
 					}
 				}
 			}
@@ -1739,7 +1739,7 @@ near_matches :: proc(o: ^Optimal, src: []u8, position, limit: int) -> (best: int
 
 		if length > best {
 			best = length
-			append(&o.matches, Cached_Match{u32(length), u32(length), u32(distance)}) or_return
+			append(&o.matches, Cached_Match{ u32(length), u32(length), u32(distance) }) or_return
 		}
 	}
 
@@ -1920,7 +1920,7 @@ offer_sizes :: #force_inline proc(o: ^Optimal, at, first, last: int, cost: f64, 
 	for size in first ..= last {
 		if cost < o.costs[at + size] {
 			o.costs[at + size] = cost
-			o.nodes[at + size] = {u32(run), u32(size), u32(size + omit), u32(distance), ring}
+			o.nodes[at + size] = { u32(run), u32(size), u32(size + omit), u32(distance), ring }
 		}
 	}
 }
@@ -1937,6 +1937,7 @@ push_start :: #force_inline proc(starts: []Start, count: ^int, start: Start) #no
 		if starts[slot].relative <= start.relative {
 			return
 		}
+
 	} else {
 		count^ += 1
 	}
@@ -2209,7 +2210,7 @@ relax :: proc(e: ^Brotli_Encoder, o: ^Optimal, starts: []Start, at, position, li
 
 	// The starts come cheapest first, so no start's bound lies below that of
 	// the one before it and each scan goes on where the last one stopped.
-	scan := Scan{2, 4, 10, 0}
+	scan := Scan{ 2, 4, 10, 0 }
 
 	for start, rank in starts {
 		run := at - start.position
@@ -2236,10 +2237,10 @@ relax :: proc(e: ^Brotli_Encoder, o: ^Optimal, starts: []Start, at, position, li
 		}
 
 		if rank == 0 {
-			o.scanned = {at, lowest, scan.shortest}
+			o.scanned = { at, lowest, scan.shortest }
 		}
 
-		offer := Offer{at, position, limit, min(position, e.window_max), run, insert, arrival + f64(INSERT_EXTRA[insert]), start.ring}
+		offer := Offer{ at, position, limit, min(position, e.window_max), run, insert, arrival + f64(INSERT_EXTRA[insert]), start.ring }
 		recent_copies(e.src, o, &offer, scan.shortest - 1)
 
 		if rank < matched {
@@ -2258,8 +2259,8 @@ shortest_path :: proc(e: ^Brotli_Encoder, o: ^Optimal, start, end: int) -> runti
 	}
 
 	costs[0] = 0
-	nodes[0] = {ring = e.ring}
-	o.scanned = {at = -2}
+	nodes[0] = { ring = e.ring }
+	o.scanned = { at = -2 }
 	// Below the top level only the cheapest start is extended.
 	starts: [STARTS_RECENT]Start
 	kept := STARTS_RECENT if e.level >= .Optimal else 1
@@ -2269,7 +2270,7 @@ shortest_path :: proc(e: ^Brotli_Encoder, o: ^Optimal, start, end: int) -> runti
 	for at in 0 ..< count {
 		// Only ends of commands that beat plain literals are worth starting from.
 		if costs[at] <= o.literal_sum[at] {
-			push_start(starts[:kept], &started, {at, costs[at] - o.literal_sum[at], nodes[at].ring})
+			push_start(starts[:kept], &started, { at, costs[at] - o.literal_sum[at], nodes[at].ring })
 		}
 
 		if skip > 0 {

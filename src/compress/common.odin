@@ -91,7 +91,7 @@ INSERT_BASE := [24]u32 {
 }
 
 @(rodata)
-INSERT_EXTRA := [24]u8{0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24}
+INSERT_EXTRA := [24]u8{ 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24 }
 
 @(rodata)
 COPY_BASE := [24]u32 {
@@ -99,7 +99,7 @@ COPY_BASE := [24]u32 {
 }
 
 @(rodata)
-COPY_EXTRA := [24]u8{0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24}
+COPY_EXTRA := [24]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24 }
 
 @(rodata)
 BLOCK_COUNT_BASE := [26]u32 {
@@ -108,17 +108,17 @@ BLOCK_COUNT_BASE := [26]u32 {
 }
 
 @(rodata)
-BLOCK_COUNT_EXTRA := [26]u8{2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24}
+BLOCK_COUNT_EXTRA := [26]u8{ 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24 }
 
 // Insert and copy code bases for each of the 11 cells of the command alphabet.
 @(rodata)
-COMMAND_INSERT_CELL := [11]u8{0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16}
+COMMAND_INSERT_CELL := [11]u8{ 0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16 }
 
 @(rodata)
-COMMAND_COPY_CELL := [11]u8{0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16}
+COMMAND_COPY_CELL := [11]u8{ 0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16 }
 
 @(rodata)
-CODE_LENGTH_ORDER := [18]u8{1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+CODE_LENGTH_ORDER := [18]u8{ 1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15 }
 
 LITERAL_ALPHABET     :: 256
 COMMAND_ALPHABET     :: 704
@@ -177,7 +177,7 @@ command_entry :: proc(symbol: int) -> Command_Entry {
 	insert := int(COMMAND_INSERT_CELL[cell]) + symbol >> 3 & 7
 	copy   := int(COMMAND_COPY_CELL[cell]) + symbol & 7
 
-	return {u16(INSERT_BASE[insert]), u16(COPY_BASE[copy]), INSERT_EXTRA[insert], COPY_EXTRA[copy]}
+	return { u16(INSERT_BASE[insert]), u16(COPY_BASE[copy]), INSERT_EXTRA[insert], COPY_EXTRA[copy] }
 }
 
 // --------------------------------------------------------------- prefix codes
@@ -225,7 +225,7 @@ build_table :: proc(table: []Brotli_Entry, lengths: []u8) -> bool {
 
 			if length <= ROOT_BITS {
 				for slot := key; slot < 1 << ROOT_BITS; slot += 1 << uint(length) {
-					table[slot] = {u8(length), symbol}
+					table[slot] = { u8(length), symbol }
 				}
 
 				continue
@@ -257,11 +257,11 @@ build_table :: proc(table: []Brotli_Entry, lengths: []u8) -> bool {
 					return false
 				}
 
-				table[root] = {u8(longest), u16(next)}
+				table[root] = { u8(longest), u16(next) }
 			}
 
 			for slot := key >> ROOT_BITS; slot < sub_size; slot += 1 << uint(length - ROOT_BITS) {
-				table[next + slot] = {u8(length - ROOT_BITS), symbol}
+				table[next + slot] = { u8(length - ROOT_BITS), symbol }
 			}
 		}
 
@@ -274,7 +274,7 @@ build_table :: proc(table: []Brotli_Entry, lengths: []u8) -> bool {
 // A code with one symbol takes no bits.
 fill_table :: proc(table: []Brotli_Entry, symbol: int) {
 	for &entry in table[:1 << ROOT_BITS] {
-		entry = {0, u16(symbol)}
+		entry = { 0, u16(symbol) }
 	}
 }
 
@@ -445,6 +445,7 @@ Decode_Error :: enum {
 	Allocation_Failed,
 	Memory_Limit,
 }
+
 Decode_Result :: struct {
 	consumed, produced, work: int,
 	status: Decode_Status,
@@ -459,7 +460,10 @@ DECODE_MAX_WORK :: 65536
 // Empty slices never overlap. Neither buffer is retained by a decoder.
 decode_buffers_overlap :: proc(input, output: []u8) -> bool {
 	if len(input) == 0 || len(output) == 0 { return false }
+
 	a, b := uintptr(raw_data(input)), uintptr(raw_data(output))
+
 	if a <= b { return b-a < uintptr(len(input)) }
+
 	return a-b < uintptr(len(output))
 }

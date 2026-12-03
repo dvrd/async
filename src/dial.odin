@@ -20,7 +20,7 @@ Dial_TLS :: struct {
 	// Go). Borrowed until the handshake completes.
 	root_cas:                    ^Cert_Pool,
 	// ALPN protocols in preference order (Go's NextProtos), such as
-	// {ALPN_H2, ALPN_HTTP1}. Nil offers none. Borrowed until the handshake
+	// { ALPN_H2, ALPN_HTTP1 }. Nil offers none. Borrowed until the handshake
 	// completes.
 	next_protos:                 []string,
 	// Resumption: a ticket to offer and, with remember_tickets, where new
@@ -169,12 +169,15 @@ dial_begin :: proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error {
 	if error := stream_begin_check(s, task); error != nil {
 		return error
 	}
+
 	r := task.runtime
 	settings, valid := stream_config(r, config.stream)
 	_, secure := config.tls.?
+
 	if !valid || (secure && task.on_cancel == nil) || config.connect_attempt_delay < 0 {
 		return General_Error.Invalid_Config
 	}
+
 	s^ = {
 		kind       = .TLS_Client if secure else .TCP,
 		_self      = s,
@@ -186,27 +189,33 @@ dial_begin :: proc(s: ^Stream, task: ^Task, config: Dial_Config) -> Error {
 		_deadline  = config.deadline,
 		_resume    = .Yield,
 	}
+
 	d, allocation := new(Stream_Dial, settings.allocator)
 
 	if allocation != nil {
 		return stream_unwind(s, allocation)
 	}
+
 	s._dial = d
 	d.tls, d.deadline, d.delay = config.tls, config.deadline, config.connect_attempt_delay
 
 	if options, ok := config.tls.?; ok {
 		name := options.server_name if options.server_name != "" else config.host
+
 		if len(name) == 0 || len(name) > DIAL_HOST_MAX {
 			return stream_unwind(s, General_Error.Invalid_Config)
 		}
+
 		d.name_size = copy(d.server_name[:], name)
 	}
+
 	resolve := config
 	resolve.stream.allocator = settings.allocator
 
 	if error := resolve_begin(&d.resolve, task, resolve); error != nil {
 		return stream_unwind(s, error)
 	}
+
 	d.resolving = true
 
 	return {}
@@ -223,44 +232,54 @@ dial_finish :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return .Not_Initialized
 	}
+
 	if error := task_check(s._task); error != nil {
 		return error
 	}
+
 	if s.kind == .TLS_Server {
 		return General_Error.Invalid_Config
 	}
+
 	if error := stream_drive(s); error != nil {
 		return error
 	}
+
 	d := s._dial
 
 	if s._phase == .Resolving {
 		_, error := resolve_finish(&d.resolve)
+
 		if error == .Pending {
 			s._resume = d.resolve._resume
 			return error
 		}
+
 		if error != nil {
 			s._dns_error = d.resolve._dns_error
 			stream_dial_release(s)
 			return stream_fail(s, error)
 		}
+
 		// Connect to the very set the policy accepted, racing its addresses.
 		if begin := begin_dns_connect(&d.connect, &d.resolve._query, d.delay); begin.status != .Success {
 			s._dns_error = begin
 			stream_dial_release(s)
 			return stream_fail(s, error_from_dns(begin))
 		}
+
 		d.connecting = true
 		s._phase = .Connecting
 	}
 
 	if s._phase == .Connecting {
 		socket, result, error := finish_dns_connect(&d.connect)
+
 		if result != .Done {
 			s._resume = result
 			return .Pending
 		}
+
 		d.connecting = false
 		stream_dial_release(s)
 
@@ -268,23 +287,27 @@ dial_finish :: proc(s: ^Stream) -> Error {
 			s._dns_error = error
 			return stream_fail(s, error_from_dns(error))
 		}
+
 		s._socket = socket
 
 		if _, secure := d.tls.?; !secure {
 			s._phase, s._deadline = .Open, {}
 			return {}
 		}
+
 		s._phase = .Handshaking
 
 		if error := stream_dial_tls(s); error != nil {
 			return error
 		}
+
 		s._yield = true
 		return .Pending
 	}
 
 	if s._phase == .Handshaking {
 		t, b := s._tls, s._bridge
+
 		if !t.handshake_done && deadline_expired(s._runtime, s._deadline) {
 			// I/O before timers, as accept_tls_finish: what the socket held
 			// when the deadline was found passed is taken in and the
@@ -294,21 +317,26 @@ dial_finish :: proc(s: ^Stream) -> Error {
 				if t.handshake_done || !connection_local_work(&b.executor) {
 					break
 				}
+
 				if error := stream_drive(s); error != nil {
 					return error
 				}
 			}
 		}
+
 		if !t.handshake_done {
 			if deadline_expired(s._runtime, s._deadline) {
 				return stream_fail(s, .Deadline_Exceeded)
 			}
+
 			return .Pending
 		}
+
 		b.executor._input_first = false
 		if error := stream_handshake_error(s); error != nil {
 			return error
 		}
+
 		state := tls_api.async_connection_state(t.client)
 		stream_set_protocol(s, state.negotiated_protocol)
 		s._phase, s._deadline = .Open, {}
@@ -324,9 +352,11 @@ dial_wait :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return .Not_Initialized
 	}
+
 	if error := task_check(s._task); error != nil {
 		return error
 	}
+
 	if s.kind == .TLS_Server {
 		return General_Error.Invalid_Config
 	}
@@ -342,17 +372,21 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 	options := d.tls.?
 	failed :: proc(s: ^Stream, error: Error, failure: TLS_Error = nil) -> Error {
 		allocator := s._allocator
+
 		if t := s._tls; t != nil {
 			if t.client != nil {
 				tls_api.async_abandon(t.client)
 			}
+
 			stream_tls_free(t, allocator)
 			s._tls = nil
 		}
+
 		if b := s._bridge; b != nil {
 			free(b, allocator)
 			s._bridge = nil
 		}
+
 		_ = close_stream(s._socket)
 		s._socket = {}
 		return stream_fail(s, error, failure)
@@ -361,9 +395,11 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 	if error := stream_tls_new(s); error != nil {
 		return failed(s, error)
 	}
+
 	if error := stream_bind(s); error != nil {
 		return failed(s, error)
 	}
+
 	t, b := s._tls, s._bridge
 	allocation: mem.Allocator_Error
 	t.client, allocation = new(tls_api.Async_Conn, s._allocator)
@@ -371,10 +407,13 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 	if allocation != nil {
 		return failed(s, allocation)
 	}
+
 	left := time.Duration(s._deadline.at - deadline_after(s._runtime, 0).at)
+
 	if left <= 0 {
 		return failed(s, .Deadline_Exceeded)
 	}
+
 	config := tls_api.Config {
 		server_name        = string(d.server_name[:d.name_size]),
 		handshake_timeout  = left,
@@ -386,6 +425,7 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 		get_client_certificate      = options.get_client_certificate,
 		get_client_certificate_user = options.get_client_certificate_user,
 	}
+
 	if options.root_cas != nil {
 		config.root_cas = options.root_cas.roots[:options.root_cas.count]
 		config.no_system_roots = true
@@ -408,10 +448,12 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 		// allocation failure its own kind; stream_failure(s) says which.
 		return failed(s, stream_tls_error(s, failure), failure)
 	}
+
 	t.client_handshake = {
 		callback  = stream_client_handshake_done,
 		user_data = s,
 	}
+
 	// The handshake's reads and writes end at the dial's deadline, but take
 	// in what the socket holds first: the client does not charge the server
 	// for the time its own task waited to be scheduled.
@@ -442,13 +484,16 @@ stream_client_handshake_done :: proc(op: ^tls_api.Async_Handshake_Operation) {
 @(private)
 stream_dial_release :: proc(s: ^Stream) {
 	d := s._dial
+
 	if d == nil {
 		return
 	}
+
 	if d.connecting {
 		_ = close_dns_connect(&d.connect)
 		d.connecting = false
 	}
+
 	if d.resolving {
 		resolve_destroy(&d.resolve)
 		d.resolving = false
@@ -462,23 +507,31 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 	if r == nil || task == nil || task.runtime == nil {
 		return General_Error.Invalid_Config
 	}
+
 	if r._self != nil {
 		return General_Error.Already_Initialized
 	}
+
 	if !is_current_task(task) {
 		return .Wrong_Task
 	}
+
 	runtime := task.runtime
+
 	if config.deadline == {} || !deadline_valid(runtime, config.deadline) {
 		return General_Error.Invalid_Config
 	}
+
 	if len(config.host) == 0 || len(config.host) > DIAL_HOST_MAX || config.port <= 0 || config.port > 65535 {
 		return General_Error.Invalid_Config
 	}
+
 	allocator := config.stream.allocator
+
 	if allocator.procedure == nil {
 		allocator = context.allocator
 	}
+
 	r^ = {
 		_self      = r,
 		_task      = task,
@@ -487,14 +540,17 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 		_user      = config.policy_user,
 		_resume    = .Yield,
 	}
+
 	r._host = string(r._host_data[:copy(r._host_data[:], config.host)])
 
 	if error := resolve_workspace(r); error != nil {
 		resolve_free(r)
 		return error
 	}
+
 	family := config.family.? or_else DNS_Family.Both_A_First
 	ids := config.dns_ids
+
 	if len(ids) == 0 {
 		// Unpredictable and new for every dial. crypto.rand_bytes does not
 		// block once the system's entropy pool is ready (only Linux's
@@ -502,6 +558,7 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 		crypto.rand_bytes(mem.slice_to_bytes(r._id_data[:]))
 		ids = r._id_data[:]
 	}
+
 	dns := DNS_Config {
 		nameservers      = config.nameservers,
 		ids              = ids,
@@ -529,18 +586,22 @@ resolve_finish :: proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 	if r == nil || r._self != r {
 		return nil, .Not_Initialized
 	}
+
 	if r._done {
 		return r._addresses, r._error
 	}
+
 	if !is_current_task(r._task) {
 		return nil, .Wrong_Task
 	}
+
 	result, failure := finish_dns(&r._query)
 	r._resume = result
 
 	if result != .Done {
 		return nil, .Pending
 	}
+
 	r._done = true
 
 	if failure.status != .Success {
@@ -548,6 +609,7 @@ resolve_finish :: proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 		r._error = error_from_dns(failure)
 		return nil, r._error
 	}
+
 	results := dns_results(&r._query)
 
 	// One refused address refuses the set.
@@ -555,6 +617,7 @@ resolve_finish :: proc(r: ^Resolve) -> (addresses: []net.Endpoint, error: Error)
 		r._error = .Policy_Refused
 		return nil, r._error
 	}
+
 	r._addresses = results
 
 	return results, {}
@@ -566,9 +629,11 @@ resolve_wait :: proc(r: ^Resolve) -> Error {
 	if r == nil || r._self != r {
 		return .Not_Initialized
 	}
+
 	if error := task_check(r._task); error != nil {
 		return error
 	}
+
 	if r._done || r._resume != .Waiting {
 		return {}
 	}
@@ -585,12 +650,14 @@ resolve_destroy :: proc(r: ^Resolve) {
 	if r == nil || r._self != r || !owner_or_idle(r._task, "resolve_destroy") {
 		return
 	}
+
 	if r._query._self == &r._query {
 		if closed := close_dns(&r._query); closed.status == .Network && closed.cause == .Task_Busy {
 			wrong_task("resolve_destroy")
 			return
 		}
 	}
+
 	resolve_free(r)
 }
 
@@ -602,12 +669,15 @@ resolve_workspace :: proc(r: ^Resolve) -> Error {
 	if allocation == nil {
 		w.rx, allocation = make([]u8, DIAL_DNS_RX, r._allocator)
 	}
+
 	if allocation == nil {
 		w.aliases, allocation = make([]DNS_Name, DIAL_DNS_ALIASES, r._allocator)
 	}
+
 	if allocation == nil {
 		w.results, allocation = make([]net.Endpoint, DIAL_DNS_RESULTS, r._allocator)
 	}
+
 	if allocation != nil {
 		return allocation
 	}
@@ -697,6 +767,7 @@ address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawpt
 		case ip[0] >= 224:
 			return true
 		}
+
 		return false
 	}
 
@@ -705,9 +776,11 @@ address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawpt
 		for word, i in ip {
 			w[i] = u16(word)
 		}
+
 		embedded :: proc(hi, lo: u16) -> net.IP4_Address {
-			return {u8(hi >> 8), u8(hi), u8(lo >> 8), u8(lo)}
+			return { u8(hi >> 8), u8(hi), u8(lo >> 8), u8(lo) }
 		}
+
 		switch {
 		case w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0:
 			switch w[5] {
@@ -717,6 +790,7 @@ address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawpt
 			case 0xffff:
 				return ip4_refused(embedded(w[6], w[7]))
 			}
+
 			return false
 		case w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0xffff && w[5] == 0:
 			return true
@@ -741,12 +815,14 @@ address_public_only :: proc(host: string, addresses: []net.Endpoint, user: rawpt
 			// fc00::/7; fe80::/10 and fec0::/10; ff00::/8.
 			return true
 		}
+
 		return false
 	}
 
 	if len(addresses) == 0 {
 		return false
 	}
+
 	for address in addresses {
 		switch ip in address.address {
 		case net.IP4_Address:

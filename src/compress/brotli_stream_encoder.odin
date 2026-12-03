@@ -64,7 +64,7 @@ brotli_stream_reset :: proc(e: ^Brotli_Stream_Encoder, max_output := 0) {
 	e.filled = 0
 	e.produced = 0
 	e.max_output = max_output
-	e.ring = {4, 11, 15, 16}
+	e.ring = { 4, 11, 15, 16 }
 	e.opened = false
 	e.finished = false
 	e.overflow = false
@@ -76,7 +76,7 @@ brotli_stream_reset :: proc(e: ^Brotli_Stream_Encoder, max_output := 0) {
 
 // A fixed-capacity dynamic array over `backing`; it must never grow.
 brotli_stream_buffer :: proc(backing: []$T, length: int) -> [dynamic]T {
-	return transmute([dynamic]T)runtime.Raw_Dynamic_Array{raw_data(backing), length, len(backing), runtime.panic_allocator()}
+	return transmute([dynamic]T)runtime.Raw_Dynamic_Array{ raw_data(backing), length, len(backing), runtime.panic_allocator() }
 }
 
 // Drops the history that fell out of the window to make room for a block.
@@ -151,7 +151,7 @@ brotli_stream_emit :: proc(e: ^Brotli_Stream_Encoder) {
 	x.window_max = BROTLI_STREAM_WINDOW - 16
 	x.huffman = &e.scratch
 	x.commands = brotli_stream_buffer(e.commands[:], 0)
-	x.writer = {brotli_stream_buffer(e.out[:], e.out_len), e.accumulator, e.count, nil}
+	x.writer = { brotli_stream_buffer(e.out[:], e.out_len), e.accumulator, e.count, nil }
 	w := &x.writer
 
 	if !e.opened {
@@ -234,7 +234,7 @@ brotli_stream_finish :: proc(e: ^Brotli_Stream_Encoder) -> bool {
 	brotli_stream_emit(e)
 
 	// An empty last meta-block.
-	w := Bit_Writer{brotli_stream_buffer(e.out[:], e.out_len), e.accumulator, e.count, nil}
+	w := Bit_Writer{ brotli_stream_buffer(e.out[:], e.out_len), e.accumulator, e.count, nil }
 	write_bits(&w, 3, 2)
 	flush_bits(&w)
 	e.accumulator = 0

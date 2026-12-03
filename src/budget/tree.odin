@@ -29,6 +29,7 @@ scope_tree_open_connection :: proc(t: ^Scope_Tree, server: Scope, limits: Limits
 	if managed(t.connection) do return .Invalid_Config
 	if !managed(server) do return .None
 	child, error := create_child(server, limits)
+
 	if error != .None do return error
 	t.connection, t._owns_connection = child, true
 	return .None
@@ -42,6 +43,7 @@ scope_tree_share_connection :: proc(t: ^Scope_Tree, connection: Scope) -> Scope_
 	if managed(t.connection) do return .Invalid_Config
 	if !managed(connection) do return .None
 	retained, error := retain_scope(connection)
+
 	if error != .None do return error
 	t.connection, t._owns_connection = retained, false
 	return .None
@@ -58,16 +60,20 @@ scope_tree_open_operation :: proc(
 ) -> (mem.Allocator, Error) {
 	if t == nil do return {}, Allocator_Error.Invalid_Handle
 	source := tree_backing(backing)
+
 	if operation_open(t) do return {}, Allocator_Error.Invalid_Config
 	if !managed(t.connection) do return source, {}
 	child, failure := create_child(t.connection, limits)
+
 	if failure != .None do return {}, failure
-	binding, created := create(child, {backing = source})
+	binding, created := create(child, { backing = source })
+
 	if created != nil {
 		_ = close(child)
 		release_scope(&child)
 		return {}, created
 	}
+
 	t.operation, t.binding, t._owns_operation = child, binding, true
 	return allocator(binding), {}
 }
@@ -89,37 +95,47 @@ scope_tree_adopt_operation :: proc(
 ) -> (mem.Allocator, Error) {
 	if t == nil do return {}, Allocator_Error.Invalid_Handle
 	source := tree_backing(backing)
+
 	if operation_open(t) do return {}, Allocator_Error.Invalid_Config
 	inherited := is_managed_allocator(source)
+
 	if !inherited && !managed(scope) do return source, {}
 	if inherited && managed(scope) {
 		current, _ := allocator_scope(source)
+
 		if !covers(current, scope) {
 			cause := Scope_Error.Invalid_Config
+
 			if !same_root(current, scope) do cause = .Foreign_Root
 			return {}, cause
 		}
 	}
+
 	if !inherited && (is_cached_allocator(source) || .Free not_in mem.query_features(source)) {
 		return {}, Allocator_Error.Invalid_Config
 	}
+
 	retained: Scope
 	if managed(scope) {
 		owner, refused := retain_scope(scope)
+
 		if refused != .None do return {}, refused
 		retained = owner
 	}
+
 	binding: Binding
 	failure: Error
 	if inherited {
 		binding, failure = retain_allocator(source)
 	} else {
-		binding, failure = create(retained, {backing = source})
+		binding, failure = create(retained, { backing = source })
 	}
+
 	if failure != nil {
 		release_scope(&retained)
 		return {}, failure
 	}
+
 	t.operation, t.binding, t._owns_operation = retained, binding, false
 	return allocator(binding), {}
 }
@@ -131,12 +147,15 @@ scope_tree_adopt_operation :: proc(
 scope_tree_connection_allocator :: proc(t: ^Scope_Tree, backing: mem.Allocator = {}) -> (mem.Allocator, Error) {
 	if t == nil do return {}, Allocator_Error.Invalid_Handle
 	source := tree_backing(backing)
+
 	if !managed(t.connection) do return source, {}
 	if t.connection_binding._state == nil {
-		binding, error := create(t.connection, {backing = source})
+		binding, error := create(t.connection, { backing = source })
+
 		if error != nil do return {}, error
 		t.connection_binding = binding
 	}
+
 	return allocator(t.connection_binding), {}
 }
 

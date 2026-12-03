@@ -43,7 +43,7 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 	bytes := 0
 
 	for header in head.headers[:head.header_count] {
-		for size in ([2]int{len(header.name), len(header.value)}) {
+		for size in ([2]int{ len(header.name), len(header.value) }) {
 			if size > http.MAX_RECEIVED_HEADER_SIZE - bytes {
 				return false, .Header_Oversized
 			}
@@ -163,6 +163,7 @@ response_stream_head_encode :: proc(
 	if head.status < 200 || profile == .Upgrade {
 		return 0, .Invalid_Config
 	}
+
 	return response_profile_encode(dst, head, profile, method, max_bytes, true, date)
 }
 
@@ -204,7 +205,9 @@ response_field_fault :: proc(
 	if !http.header_name_valid(field.name) {
 		return .Invalid_Name
 	}
+
 	field_value := http.header_value_trim(field.value)
+
 	if !http.header_value_valid(field_value) {
 		return .Invalid_Value
 	}
@@ -229,7 +232,7 @@ response_field_fault :: proc(
 		return .None
 	}
 
-	for reserved in ([?]string{"Transfer-Encoding", "Connection", "Keep-Alive", "Proxy-Connection", "Trailer", "TE"}) {
+	for reserved in ([?]string{ "Transfer-Encoding", "Connection", "Keep-Alive", "Proxy-Connection", "Trailer", "TE" }) {
 		if http.ascii_equal_fold(field.name, reserved) {
 			return .Reserved
 		}
@@ -239,6 +242,7 @@ response_field_fault :: proc(
 		if profile != .Upgrade && status != 426 {
 			return .Upgrade_Outside_101
 		}
+
 		if http.trim_ows(field_value) == "" {
 			return .Upgrade_Empty
 		}
@@ -294,13 +298,16 @@ response_profile_encode :: proc(
 	if max_bytes < 0 || max_bytes > http.MAX_HEADER_SIZE {
 		return 0, .Invalid_Config
 	}
+
 	if http.method_text(method) == "" {
 		return 0, .Invalid_Method
 	}
-	if validation := http.response_head_validate({status = head.status, content_length = head.content_length});
+
+	if validation := http.response_head_validate({ status = head.status, content_length = head.content_length });
 	   validation != nil {
 		return 0, validation
 	}
+
 	connection: string
 	switch profile {
 	case .Close:
@@ -344,10 +351,12 @@ response_profile_encode :: proc(
 	status_buffer, length_buffer: [32]u8
 	status := http.status_text(cast(http.HTTP_Status)head.status)
 	extra_space := ""
+
 	if status == "" {
 		status = strconv.write_int(status_buffer[:], i64(head.status), 10)
 		extra_space = " "
 	}
+
 	// A 304 or a HEAD answer may state the representation's length itself.
 	representation := head.status == 304 || (method == .HEAD && http.response_body_allowed(head.status))
 	stated := false
@@ -368,33 +377,44 @@ response_profile_encode :: proc(
 	emit_chunked :=
 		streaming && head.content_length < 0 && http.response_body_allowed(head.status, http.method_text(method))
 	length := ""
+
 	if emit_length {
 		length = strconv.write_int(length_buffer[:], head.content_length, 10)
 	}
+
 	emit_date := date != "" && head.status >= 200
+
 	if emit_date {
 		if !http.header_value_valid(date) || http.header_value_trim(date) != date {
 			return 0, .Invalid_Header
 		}
+
 		for field in head.headers {
 			emit_date = emit_date && !http.ascii_equal_fold(field.name, "Date")
 		}
 	}
+
 	required := len("HTTP/1.1 ") + len(status) + len(extra_space) + 2 + len("Connection: ") + len(connection) + 4
+
 	if emit_date {
 		required += len("Date: ") + len(date) + 2
 	}
+
 	if emit_length {
 		required += len("Content-Length: ") + len(length) + 2
 	}
+
 	if emit_chunked {
 		required += len("Transfer-Encoding: chunked\r\n")
 	}
+
 	if required > max_bytes {
 		return 0, .Header_Oversized
 	}
+
 	remaining := max_bytes - required
 	upgrade_present := false
+
 	for field in head.headers {
 		#partial switch response_field_fault(field, profile, head.content_length, representation, head.status) {
 		case .None:
@@ -419,6 +439,7 @@ response_profile_encode :: proc(
 		remaining -= len(field.name)
 
 		value := http.header_value_trim(field.value)
+
 		if len(value) > remaining {
 			return 0, .Header_Oversized
 		}
@@ -431,30 +452,38 @@ response_profile_encode :: proc(
 
 		remaining -= 4
 	}
+
 	if profile == .Upgrade && !upgrade_present {
 		return 0, .Invalid_Header
 	}
+
 	required = max_bytes - remaining
 	if len(dst) < required {
 		return 0, .Destination_Undersized
 	}
+
 	for field in head.headers {
-		if bytes.alias(dst[:required], transmute([]u8)field.name) ||
-		   bytes.alias(dst[:required], transmute([]u8)field.value) {
+		if bytes.alias(dst[:required], transmute([]u8)field.name) { return 0, .Overlapping_Buffers }
+
+		if bytes.alias(dst[:required], transmute([]u8)field.value) {
 			return 0, .Overlapping_Buffers
 		}
 	}
+
 	if emit_date && bytes.alias(dst[:required], transmute([]u8)date) {
 		return 0, .Overlapping_Buffers
 	}
-	for part in ([?]string{"HTTP/1.1 ", status, extra_space, "\r\n"}) {
+
+	for part in ([?]string{ "HTTP/1.1 ", status, extra_space, "\r\n" }) {
 		written += copy(dst[written:], part)
 	}
+
 	if emit_date {
-		for part in ([?]string{"Date: ", date, "\r\n"}) {
+		for part in ([?]string{ "Date: ", date, "\r\n" }) {
 			written += copy(dst[written:], part)
 		}
 	}
+
 	for field in head.headers {
 		if !stated && http.ascii_equal_fold(field.name, "Content-Length") {
 			continue
@@ -465,16 +494,20 @@ response_profile_encode :: proc(
 		written += copy(dst[written:], http.header_value_trim(field.value))
 		written += copy(dst[written:], "\r\n")
 	}
+
 	if emit_length {
 		written += copy(dst[written:], "Content-Length: ")
 		written += copy(dst[written:], length)
 		written += copy(dst[written:], "\r\n")
 	}
+
 	if emit_chunked {
 		written += copy(dst[written:], "Transfer-Encoding: chunked\r\n")
 	}
-	for part in ([?]string{"Connection: ", connection, "\r\n\r\n"}) {
+
+	for part in ([?]string{ "Connection: ", connection, "\r\n\r\n" }) {
 		written += copy(dst[written:], part)
 	}
+
 	return written, {}
 }

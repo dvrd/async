@@ -48,25 +48,32 @@ deferred_begin :: proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error {
 	if d == nil || r == nil || task == nil {
 		return General_Error.Invalid_Config
 	}
+
 	if d._state != nil {
 		return General_Error.Already_Initialized
 	}
+
 	state, allocation := new(Deferred_State, runtime.heap_allocator())
+
 	if allocation != nil || state == nil {
 		return allocation
 	}
+
 	s, created := signal_create(r, task)
+
 	if !created {
 		// Its arguments were checked above: what is left is its allocation.
 		free(state, runtime.heap_allocator())
 		return runtime.Allocator_Error.Out_Of_Memory
 	}
+
 	state.references = 1
 	d^ = {
 		_runtime = r,
 		_signal  = s,
 		_state   = state,
 	}
+
 	return {}
 }
 
@@ -76,12 +83,15 @@ deferred_producer :: proc(d: ^Deferred) -> (Deferred_Producer, Error) {
 	if d == nil || d._state == nil {
 		return {}, .Not_Initialized
 	}
+
 	retained, ok := signal_retain(d._signal)
+
 	if !ok {
 		return {}, .Not_Initialized
 	}
+
 	intrinsics.atomic_add(&d._state.references, 1)
-	return {_signal = retained, _state = d._state}, {}
+	return { _signal = retained, _state = d._state }, {}
 }
 
 // Marks the work complete and wakes the task. Any thread. True only for the
@@ -92,9 +102,11 @@ deferred_producer_complete :: proc(p: ^Deferred_Producer) -> bool {
 	if p == nil || p._state == nil {
 		return false
 	}
+
 	if _, first := intrinsics.atomic_compare_exchange_strong(&p._state.completed, false, true); !first {
 		return false
 	}
+
 	_ = signal_wake(p._signal)
 	return true
 }
@@ -104,6 +116,7 @@ deferred_producer_release :: proc(p: ^Deferred_Producer) {
 	if p == nil {
 		return
 	}
+
 	state := p._state
 	signal_release(&p._signal)
 	p^ = {}
@@ -116,9 +129,11 @@ deferred_poll :: proc(d: ^Deferred) -> bool {
 	if d == nil || d._state == nil || d._observed {
 		return false
 	}
+
 	if !intrinsics.atomic_load(&d._state.completed) {
 		return false
 	}
+
 	d._observed = true
 	return true
 }
@@ -129,6 +144,7 @@ deferred_destroy :: proc(d: ^Deferred) {
 	if d == nil || d._state == nil {
 		return
 	}
+
 	state := d._state
 	signal_detach(d._signal)
 	signal_release(&d._signal)
@@ -157,21 +173,27 @@ offload_submit_deferred :: proc(
 	if d == nil || d._state == nil {
 		return {}, .Invalid_Config
 	}
+
 	producer, produced := deferred_producer(d)
+
 	if produced != nil {
 		return {}, .Invalid_Config
 	}
+
 	box, allocation := new(Deferred_Producer, runtime.heap_allocator())
+
 	if allocation != nil || box == nil {
 		deferred_producer_release(&producer)
 		return {}, .Allocation_Failed
 	}
+
 	box^ = producer
 	notification := Offload_Notification {
 		data = box,
 		wake = deferred_notification_wake,
 		drop = deferred_notification_drop,
 	}
+
 	handle, error := offload_submit_scoped(
 		p,
 		work,
@@ -185,6 +207,7 @@ offload_submit_deferred :: proc(
 		deferred_notification_drop(box)
 		return {}, error
 	}
+
 	return handle, .None
 }
 
@@ -205,6 +228,7 @@ deferred_state_release :: proc(state: ^Deferred_State) {
 	if state == nil {
 		return
 	}
+
 	if intrinsics.atomic_sub(&state.references, 1) == 1 {
 		free(state, runtime.heap_allocator())
 	}

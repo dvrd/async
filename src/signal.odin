@@ -12,6 +12,7 @@ import "core:sync"
 Signal :: struct {
 	_state: ^Signal_State,
 }
+
 @(private)
 Signal_State :: struct {
 	mu:         sync.Mutex,
@@ -29,20 +30,24 @@ signal_create :: proc(runtime: ^async_runtime.Runtime, task: ^async_runtime.Task
 	if runtime == nil || task == nil {
 		return {}, false
 	}
+
 	allocator := rt.heap_allocator()
 	state, error := new(Signal_State, allocator)
+
 	if error != nil || state == nil {
 		return {}, false
 	}
+
 	state.references, state.runtime, state.task, state.allocator = 1, runtime, task, allocator
 
-	return {state}, true
+	return { state }, true
 }
 
 signal_retain :: proc(source: Signal) -> (Signal, bool) {
 	if source._state == nil {
 		return {}, false
 	}
+
 	state := source._state
 	sync.lock(&state.mu)
 	assert(state.references > 0 && state.references < max(int))
@@ -56,9 +61,11 @@ signal_retain :: proc(source: Signal) -> (Signal, bool) {
 // scheduler coalesces a signal_wake before suspension with the current task execution.
 signal_wake :: proc(source: Signal) -> bool {
 	state := source._state
+
 	if state == nil {
 		return false
 	}
+
 	sync.lock(&state.mu)
 	defer sync.unlock(&state.mu)
 	if state.task == nil {
@@ -72,9 +79,11 @@ signal_wake :: proc(source: Signal) -> bool {
 // a producer that entered signal_wake before signal_detach. Call outside scheduler locks.
 signal_detach :: proc(source: Signal) {
 	state := source._state
+
 	if state == nil {
 		return
 	}
+
 	sync.lock(&state.mu)
 	state.task, state.runtime = nil, nil
 	sync.unlock(&state.mu)
@@ -86,11 +95,13 @@ signal_release :: proc(owner: ^Signal) {
 	if owner == nil {
 		return
 	}
+
 	state := owner._state
 	owner^ = {}
 	if state == nil {
 		return
 	}
+
 	sync.lock(&state.mu)
 	assert(state.references > 0)
 	state.references -= 1

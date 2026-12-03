@@ -26,18 +26,15 @@ adopt_early :: proc(
 	cfg: Adopt_Config,
 	original_destination_id: []u8 = nil,
 ) -> Connection_Error {
-	if c == nil ||
-	   owner == nil ||
-	   owner.failed ||
-	   !owner.have_zero_rtt ||
-	   owner.role != cfg.role ||
-	   len(original_destination_id) > CID_CAP {
-		return .Invalid
-	}
-	if cfg.role == .Client && !owner.zero_rtt_write.initialized ||
-	   cfg.role == .Server && !owner.zero_rtt_read.initialized {
-		return .Invalid
-	}
+	if c == nil { return .Invalid }
+	if owner == nil { return .Invalid }
+	if owner.failed { return .Invalid }
+	if !owner.have_zero_rtt { return .Invalid }
+	if owner.role != cfg.role { return .Invalid }
+	if len(original_destination_id) > CID_CAP { return .Invalid }
+	if cfg.role == .Client && !owner.zero_rtt_write.initialized { return .Invalid }
+	if cfg.role == .Server && !owner.zero_rtt_read.initialized { return .Invalid }
+
 	provisional := Handshake {
 		role                = cfg.role,
 		have_one_rtt        = true,
@@ -48,16 +45,20 @@ adopt_early :: proc(
 		zero_rtt_read       = owner.zero_rtt_read,
 		handshake_discarded = true,
 	}
+
 	e := adopt_established(c, &provisional, cfg)
+
 	if e != .None {
 		handshake_fail(&provisional)
 		return e
 	}
+
 	c.early_state = {
 		active     = true,
 		first_pn   = cfg.next_send_pn,
 		original_n = len(original_destination_id),
 	}
+
 	copy(c.early_state.original[:], original_destination_id)
 	c.authed = false
 	c.done_sent = true
@@ -69,6 +70,7 @@ early_update_peer_id :: proc(c: ^Connection, id: []u8) -> Connection_Error {
 	if !early(c) || len(id) > CID_CAP {
 		return .Invalid
 	}
+
 	c.peer_cid = {}
 	copy(c.peer_cid[:], id)
 	c.peer_cid_len = len(id)
@@ -88,28 +90,30 @@ confirm_early :: proc(
 	now: i64,
 	endpoint: net.Endpoint = {},
 ) -> Connection_Error {
-	if !early(c) ||
-	   owner == nil ||
-	   owner.failed ||
-	   !owner.have_one_rtt ||
-	   !owner.handshake_complete ||
-	   !owner.peer_authenticated ||
-	   owner.role != c.role ||
-	   now < 0 {
-		return .Invalid
-	}
+	if !early(c) { return .Invalid }
+	if owner == nil { return .Invalid }
+	if owner.failed { return .Invalid }
+	if !owner.have_one_rtt { return .Invalid }
+	if !owner.handshake_complete { return .Invalid }
+	if !owner.peer_authenticated { return .Invalid }
+	if owner.role != c.role { return .Invalid }
+	if now < 0 { return .Invalid }
+
 	if len(cfg.local_cid) > CID_CAP || len(cfg.peer_cid) > CID_CAP || cfg.next_send_pn >= u64(1) << 62 {
 		return .Invalid
 	}
+
 	if !accepted && c.role == .Server {
 		return .Invalid
 	}
+
 	if !accepted {
 		c.early_state.rejected_end = c.model.spaces[2].next_send
 		_ = recovery_reject_early_packets(&c.model)
 		for &sent in c.tx {sent = {}}
 		retransmit_unacknowledged(c)
 	}
+
 	early_read := c.hs.zero_rtt_read
 	handshake_fail(&c.hs)
 	c.hs = owner^
@@ -121,10 +125,12 @@ confirm_early :: proc(
 		crypto.zero_explicit(&early_read, size_of(early_read))
 		handshake_discard_zero_rtt(&c.hs)
 	}
+
 	c.early_state.endpoint = endpoint
 	if endpoint.address == nil {
 		c.early_state.endpoint = c.early_state.incoming
 	}
+
 	c.early_state.confirmed = true
 	c.early_state.accepted = accepted
 	c.early_state.retire_at = recovery_early_key_discard_at(&c.model, now)
@@ -148,16 +154,19 @@ confirm_early :: proc(
 	if c.seen_done {
 		c.fin_off = c.hs.client_finished_len
 	}
+
 	c.model.spaces[2].next_send = max(c.model.spaces[2].next_send, cfg.next_send_pn)
 	if c.model.spaces[2].has_largest_recv {
 		c.hs.largest_pn[2] = c.model.spaces[2].largest_recv
 		c.hs.have_largest[2] = true
 	}
+
 	if c.role == .Client && !c.hs.handshake_discarded {
 		c.model.handshake_armed = true
 		c.model.spaces[1].discarded = false
 		c.model.spaces[1].next_send = cfg.next_handshake_send_pn
 	}
+
 	if cfg.directional_limits {
 		c.directional_limits = true
 		c.model.max_data = cfg.peer_max_data
@@ -167,6 +176,7 @@ confirm_early :: proc(
 		c.peer_bidi_streams = cfg.peer_bidi_streams
 		c.peer_uni_streams = cfg.peer_uni_streams
 	}
+
 	return .None
 }
 
@@ -175,6 +185,7 @@ early_tick :: proc(c: ^Connection, now: i64) {
 	if c.early_state.confirmed && c.hs.have_zero_rtt && now >= c.early_state.retire_at {
 		handshake_discard_zero_rtt(&c.hs)
 	}
+
 	if e := early_flush_control(c); e != .None {
 		fail(c, "early control")
 	}
@@ -183,15 +194,19 @@ early_tick :: proc(c: ^Connection, now: i64) {
 @(private)
 early_ack_valid :: proc(c: ^Connection, p: Parsed) -> bool {
 	state := c.early_state
+
 	if !state.confirmed || state.accepted || state.rejected_end <= state.first_pn || !p.ack {
 		return true
 	}
+
 	for i in 0 ..< p.ack_n {
 		interval := p.ack_ranges[i]
+
 		if interval[0] < state.rejected_end && interval[1] >= state.first_pn {
 			return false
 		}
 	}
+
 	return true
 }
 
@@ -200,6 +215,7 @@ early_pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Erro
 	if c.role == .Server {
 		return 0, .None
 	}
+
 	c.early_state.pumping = true
 	defer c.early_state.pumping = false
 	// 0RTT cannot acknowledge packets or carry post-handshake CRYPTO/control.
@@ -207,6 +223,7 @@ early_pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Erro
 	if n, e, sent := send_stream_progress(c, now, dst); sent {
 		return n, e
 	}
+
 	return 0, .None
 }
 
@@ -224,17 +241,22 @@ early_seal_and_emit :: proc(
 	if !early(c) || c.role != .Client || request.space != .Application || request.attach_ack {
 		return 0, .Protocol
 	}
+
 	space := c.model.spaces[2]
 	pn_len, truncated, pe := pn_wire_length(space.next_send, space.has_largest_acked, space.largest_acked)
+
 	if pe != .None {
 		return 0, map_recovery(pe)
 	}
+
 	plain_n := max(4, len(content))
 	header_n := 7 + c.local_cid_len + c.peer_cid_len + 2 + pn_len
 	total := header_n + plain_n + 16
+
 	if total > c.max_datagram || total > len(dst) {
 		return 0, .Capacity
 	}
+
 	plain: [CONNECTION_MAX_DATAGRAM]u8
 	copy(plain[:], content)
 	packet: [CONNECTION_MAX_DATAGRAM]u8
@@ -253,23 +275,30 @@ early_seal_and_emit :: proc(
 	if he != .None || hn != header_n {
 		return 0, .Protocol
 	}
+
 	n, e := handshake_zero_rtt_payload_seal(&c.hs, packet[hn:], packet[:hn], plain[:plain_n], space.next_send)
+
 	if e != .None || n != plain_n + 16 {
 		return 0, .Handshake
 	}
+
 	if handshake_zero_rtt_header_protection_apply(&c.hs, packet[:total]) != .None {
 		return 0, .Handshake
 	}
+
 	req := request
 	req.bytes = total
 	discard: [CONNECTION_MAX_DATAGRAM]u8
 	written, err := recovery_emit(&c.model, now, discard[:], req)
+
 	if err != .None {
 		return 0, map_recovery(err)
 	}
+
 	if written != total {
 		return 0, .Protocol
 	}
+
 	c.output_eliciting = false
 	for p in c.model.packets[2] {
 		if p.active && p.number == space.next_send {
@@ -277,6 +306,7 @@ early_seal_and_emit :: proc(
 			break
 		}
 	}
+
 	copy(dst, packet[:total])
 	return total, .None
 }
@@ -286,38 +316,50 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 	if c.role != .Server || !c.hs.have_zero_rtt || c.early_state.confirmed && !c.early_state.accepted {
 		return .Discarded
 	}
+
 	early_tick(c, now)
 	if c.phase == .Failed {
 		return .Protocol
 	}
+
 	if !c.hs.have_zero_rtt {
 		return .Discarded
 	}
+
 	view, size, e := packet_decode_v1(datagram, c.local_cid_len)
+
 	if e != .None || view.kind != .Zero_RTT || size != len(datagram) || size > CONNECTION_MAX_DATAGRAM {
 		c.reason = "early packet shape"
 		return .Discarded
 	}
+
 	destination := view.invariant.destination_id
+
 	if !accepts_destination_id(c, destination) &&
 	   string(destination) != string(c.early_state.original[:c.early_state.original_n]) {
 		c.reason = "early destination"
 		return .Discarded
 	}
+
 	packet: [CONNECTION_MAX_DATAGRAM]u8
 	copy(packet[:], datagram)
 	if handshake_zero_rtt_header_protection_remove(&c.hs, packet[:size]) != .None {
 		c.reason = "early header protection"
 		return .Discarded
 	}
+
 	decoded, _, de := packet_decode_v1(packet[:size], c.local_cid_len)
+
 	if de != .None {
 		return .Discarded
 	}
+
 	fields, fe := unprotected_fields_decode(decoded, packet[:size])
+
 	if fe != .None {
 		return .Discarded
 	}
+
 	sp := c.model.spaces[2]
 	full, valid := pn_decode(
 		sp.has_largest_recv,
@@ -327,52 +369,64 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 	); if !valid {
 		return .Discarded
 	}
+
 	header := fields_header_end(packet[:size], c.local_cid_len)
+
 	if header <= 0 || header >= size {
 		return .Discarded
 	}
+
 	plain: [CONNECTION_MAX_DATAGRAM]u8
 	n, oe := handshake_zero_rtt_payload_open(&c.hs, plain[:], packet[:header], packet[header:size], full)
+
 	if oe == .Invalid_Header {
 		fail(c, "early reserved bits")
 		return .Protocol
 	}
+
 	if oe != .None {
 		c.reason = "early decrypt"
 		return .Discarded
 	}
+
 	parsed, ok := parse_frames(plain[:n])
 	paths_walk := Parsed_Walk {
 		chunk = parsed,
 	}
+
 	for frame in walk_paths(&paths_walk) {
 		if frame.response {
 			ok = false
 		}
 	}
+
 	if n == 0 || !ok || parsed.new_token || parsed.ack || parsed.crypto || parsed.handshake_done {
 		fail(c, "0RTT frame")
 		return .Protocol
 	}
+
 	duplicate := already_received(sp, full)
 	recv_blocks := 0
 	streams_walk := Parsed_Walk {
 		chunk = parsed,
 	}
+
 	for stream in walk_streams(&streams_walk) {
 		fits, beyond_credit := stream_fits_recv(
 			c,
-			{stream_id = stream.id, stream_off = stream.offset, stream_data = stream.data},
+			{ stream_id = stream.id, stream_off = stream.offset, stream_data = stream.data },
 			&recv_blocks,
 		)
 		if beyond_credit {
 			fail(c, "early stream flow control", 0x3)
 			return .Flow_Control
 		}
+
 		if !fits {
 			return .Capacity
 		}
 	}
+
 	req := shadow_from_parsed(parsed)
 	req.stream = false
 	req.reset = false
@@ -393,27 +447,34 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 	if !shadow_packet(c, shadow[:size], .Application, fields.packet_number_length, u64(fields.packet_number), req, 0) {
 		return .Protocol
 	}
+
 	model_path := path
+
 	if c.migration.enabled {
 		model_path = c.model.path
 	}
+
 	if re := recovery_receive(&c.model, now, model_path, shadow[:size]); re != .None {
 		return map_recovery(re)
 	}
+
 	if !duplicate {
 		if re := early_defer_control(c, parsed, destination); re != .None {
 			fail(c, "early control capacity", 0x1)
 			return re
 		}
+
 		ecn_received(c, 2)
 		payload := parsed
 		payload.path_challenge = false
 		if re := apply_parsed(c, .One_RTT, payload); re != .None {
 			return re
 		}
+
 		handshake_note_authenticated_pn(&c.hs, .One_RTT, full)
 		idle_received(&c.idle, now)
 	}
+
 	return .None
 }
 
@@ -430,13 +491,16 @@ ingest_early_ecn :: proc(
 	if c == nil {
 		return .Invalid
 	}
+
 	c.early_state.incoming = from
 	if c.migration.enabled {
 		if from != c.migration.paths[c.migration.active].endpoint {
 			return .Discarded
 		}
+
 		return ingest_from_ecn(c, now, from, datagram, mark, valid)
 	}
+
 	c.ecn.incoming = mark
 	c.ecn.incoming_valid = valid
 	defer c.ecn.incoming_valid = false
@@ -445,15 +509,14 @@ ingest_early_ecn :: proc(
 
 // Routing hint only; packet authentication and endpoint policy remain mandatory.
 accepts_zero_rtt_destination :: proc(c: ^Connection, id: []u8) -> bool {
-	if c == nil ||
-	   !c.initialized ||
-	   c.role != .Server ||
-	   !c.hs.have_zero_rtt ||
-	   !c.hs.zero_rtt_read.initialized ||
-	   !c.early_state.active ||
-	   c.early_state.confirmed && !c.early_state.accepted {
-		return false
-	}
+	if c == nil { return false }
+	if !c.initialized { return false }
+	if c.role != .Server { return false }
+	if !c.hs.have_zero_rtt { return false }
+	if !c.hs.zero_rtt_read.initialized { return false }
+	if !c.early_state.active { return false }
+	if c.early_state.confirmed && !c.early_state.accepted { return false }
+
 	return accepts_destination_id(c, id) || string(id) == string(c.early_state.original[:c.early_state.original_n])
 }
 
@@ -481,23 +544,28 @@ early_defer_control :: proc(c: ^Connection, p: Parsed, destination: []u8) -> Con
 	if p.new_id_n > 0 && c.peer_cid_len == 0 || p.retire_id_n > 0 && c.local_cid_len == 0 {
 		return .Protocol
 	}
+
 	state := &c.early_state
 	pending := state.controls
 	n := state.control_n
 	new_ids_walk := Parsed_Walk {
 		chunk = p,
 	}
+
 	retire_ids_walk := Parsed_Walk {
 		chunk = p,
 	}
+
 	paths_walk := Parsed_Walk {
 		chunk = p,
 	}
+
 	for {
 		item := Early_Control {
 			destination_n = len(destination),
 			origin        = state.incoming,
 		}
+
 		copy(item.destination[:], destination)
 		if f, more := walk_new_ids(&new_ids_walk); more {
 			item.kind = .New_ID
@@ -515,22 +583,28 @@ early_defer_control :: proc(c: ^Connection, p: Parsed, destination: []u8) -> Con
 		} else {
 			break
 		}
+
 		duplicate := false
+
 		for j in 0 ..< n {
 			if pending[j] == item {
 				duplicate = true
 				break
 			}
 		}
+
 		if duplicate {
 			continue
 		}
+
 		if n == len(pending) {
 			return .Protocol
 		}
+
 		pending[n] = item
 		n += 1
 	}
+
 	state.controls = pending
 	state.control_n = n
 	return early_flush_control(c)
@@ -541,54 +615,68 @@ early_flush_control :: proc(c: ^Connection) -> Connection_Error {
 	if !c.early_state.confirmed {
 		return .None
 	}
+
 	state := &c.early_state
 	at := 0
+
 	for at < state.control_n {
 		item := &state.controls[at]
+
 		if item.kind == .Challenge && !c.migration.enabled {
 			// A zero-length CID disables migration, but not path challenge responses.
 			if c.local_cid_len != 0 && c.peer_cid_len != 0 {
 				at += 1
 				continue
 			}
+
 			if state.endpoint.address == nil || item.origin.address != nil && item.origin != state.endpoint {
 				return .Protocol
 			}
+
 			token: [8]u8
 			copy(token[:], item.token[:8])
 			if !path_response_push(&c.path_response_queue, &c.path_response_n, token) {
 				at += 1
 				continue
 			}
+
 			c.path_response_pending = true
 			c.path_response_token = c.path_response_queue[0]
 		} else if item.kind == .Challenge {
 			// Never create or promote a path from replayable traffic. The caller must
 			// already have admitted this exact endpoint through the initial handshake.
 			origin := item.origin
+
 			if origin.address == nil {
 				origin = c.migration.paths[c.migration.active].endpoint
 			}
+
 			index := path_index(c, origin)
+
 			if index != c.migration.active || index < 0 {
 				return .Protocol
 			}
+
 			path := &c.migration.paths[index]
+
 			if !path.validated {
 				return .Protocol
 			}
+
 			token: [8]u8
 			copy(token[:], item.token[:8])
 			if !path_response_push(&path.responses, &path.response_n, token) {
 				at += 1
 				continue
 			}
+
 			path.response_pending = true
 		} else {
 			if !c.migration.enabled {
 				at += 1
 				continue
 			}
+
 			parsed: Parsed
 			if item.kind == .New_ID {
 				parsed.new_id_n = 1
@@ -598,17 +686,21 @@ early_flush_control :: proc(c: ^Connection) -> Connection_Error {
 					id              = item.id[:item.id_n],
 					token           = item.token,
 				}
+
 			} else {
 				parsed.retire_id_n = 1
 				parsed.retire_ids[0] = item.sequence
 			}
+
 			if e := apply_ids(c, parsed, item.destination[:item.destination_n]); e != .None {
 				return e
 			}
 		}
-		for j in at ..< state.control_n - 1 {state.controls[j] = state.controls[j + 1]}
+
+		for j in at ..< state.control_n - 1 { state.controls[j] = state.controls[j + 1] }
 		state.control_n -= 1
 		state.controls[state.control_n] = {}
 	}
+
 	return .None
 }

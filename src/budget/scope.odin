@@ -8,18 +8,22 @@ MAX_DEPTH :: 8
 Limits :: struct {
 	bytes, streams, jobs: u64,
 }
+
 Cost :: struct {
 	bytes, streams, jobs: u64,
 }
+
 Usage :: struct {
 	bytes, streams, jobs, queued, running, held: u64,
 }
+
 Job_Phase :: enum {
 	None,
 	Queued,
 	Running,
 	Held,
 }
+
 Scope_Error :: enum {
 	None,
 	Invalid_Config,
@@ -37,6 +41,7 @@ Scope_Error :: enum {
 Scope :: struct {
 	_node: ^Node,
 }
+
 // Move-only by convention. Copies do not own another reservation. Mutating or
 // releasing aliases concurrently is unsupported, as with owned memory chunks.
 Lease :: struct {
@@ -44,6 +49,7 @@ Lease :: struct {
 	_cost:  Cost,
 	_phase: Job_Phase,
 }
+
 Snapshot :: struct {
 	limits:                            Limits,
 	used, peak:                        Usage,
@@ -73,21 +79,25 @@ Node :: struct {
 // support thread-safe allocation/free and outlive every child, lease and owner.
 create_root :: proc(limits: Limits, allocator: mem.Allocator = {}) -> (Scope, Scope_Error) {
 	backing := allocator
+
 	if backing.procedure == nil do backing = rt.heap_allocator()
 	node, error := new(Node, backing)
+
 	if error != nil || node == nil do return {}, .Allocation_Failed
 	node.root, node.references, node.limits, node.depth = node, 1, limits, 1
 	node.allocator = backing
 	node.scope_nodes, node.scope_metadata_bytes = 1, size_of(Node)
-	return {node}, .None
+	return { node }, .None
 }
 
 create_child :: proc(parent: Scope, limits: Limits) -> (Scope, Scope_Error) {
 	source := parent._node
+
 	if source == nil do return {}, .Invalid_Handle
 	if source.depth >= MAX_DEPTH do return {}, .Depth_Exceeded
 	root := source.root
 	node, error := new(Node, root.allocator)
+
 	if error != nil || node == nil do return {}, .Allocation_Failed
 	node.root, node.parent, node.references = root, source, 1
 	node.limits, node.depth, node.allocator = limits, source.depth + 1, root.allocator
@@ -95,24 +105,28 @@ create_child :: proc(parent: Scope, limits: Limits) -> (Scope, Scope_Error) {
 	result: Scope_Error
 	identities_full := source.references == max(u64) || root.scope_nodes == max(u64)
 	metadata_full := root.scope_metadata_bytes > max(u64) - size_of(Node)
+
 	if path_closed(source) do result = .Closed
 	else if identities_full || metadata_full {
 		result = .Overflow
 	}
+
 	if result != .None {
 		sync.unlock(&root.mu)
 		free(node, root.allocator)
 		return {}, result
 	}
+
 	source.references += 1
 	root.scope_nodes += 1
 	root.scope_metadata_bytes += size_of(Node)
 	sync.unlock(&root.mu)
-	return {node}, .None
+	return { node }, .None
 }
 
 retain_scope :: proc(source: Scope) -> (Scope, Scope_Error) {
 	node := source._node
+
 	if node == nil do return {}, .Invalid_Handle
 	root := node.root
 	sync.lock(&root.mu)
@@ -144,12 +158,14 @@ release_scope :: proc(owner: ^Scope) {
 		root.scope_metadata_bytes -= size_of(Node)
 		node = node.parent
 	}
+
 	sync.unlock(&root.mu)
 	for dead in retired[:count] do free(dead, dead.allocator)
 }
 
 close :: proc(scope: Scope) -> Scope_Error {
 	node := scope._node
+
 	if node == nil do return .Invalid_Handle
 	sync.lock(&node.root.mu)
 	node.closed = true
@@ -159,6 +175,7 @@ close :: proc(scope: Scope) -> Scope_Error {
 
 snapshot :: proc(scope: Scope) -> (Snapshot, Scope_Error) {
 	node := scope._node
+
 	if node == nil do return {}, .Invalid_Handle
 	root := node.root
 	sync.lock(&root.mu)
@@ -176,12 +193,12 @@ snapshot :: proc(scope: Scope) -> (Snapshot, Scope_Error) {
 		.None
 }
 
-same_scope :: proc(a, b: Scope) -> bool {return a._node != nil && a._node == b._node}
+same_scope :: proc(a, b: Scope) -> bool { return a._node != nil && a._node == b._node }
 
 // Whether scope refers to a scope node (not the zero Scope). release_scope
 // zeroes the Scope it releases; copies taken before the release are not
 // detected.
-managed :: proc(scope: Scope) -> bool {return same_scope(scope, scope)}
+managed :: proc(scope: Scope) -> bool { return same_scope(scope, scope) }
 
 same_root :: proc(a, b: Scope) -> bool {
 	return a._node != nil && b._node != nil && a._node.root == b._node.root
@@ -196,25 +213,30 @@ covers :: proc(charged, required: Scope) -> bool {
 @(private)
 in_path :: proc(needle, start: ^Node) -> bool {
 	node := start
+
 	for node != nil {
 		if node == needle do return true
 		node = node.parent
 	}
+
 	return false
 }
 
 @(private)
 path_closed :: proc(start: ^Node) -> bool {
 	node := start
+
 	for node != nil {
 		if node.closed do return true
 		node = node.parent
 	}
+
 	return false
 }
 
 reserve :: proc(scope: Scope, cost: Cost, phase: Job_Phase = .None) -> (Lease, Scope_Error) {
 	node := scope._node
+
 	if node == nil do return {}, .Invalid_Handle
 	if !phase_valid(cost, phase) do return {}, .Invalid_Config
 	root := node.root
@@ -229,15 +251,18 @@ reserve :: proc(scope: Scope, cost: Cost, phase: Job_Phase = .None) -> (Lease, S
 			if error != .None do break
 		}
 	}
+
 	if error != .None {
 		reject(node)
 		return {}, error
 	}
+
 	for ancestor := node; ancestor != nil; ancestor = ancestor.parent {
 		change_usage(ancestor, {}, cost, .None, phase)
 	}
+
 	node.references += 1
-	return {node, cost, phase}, .None
+	return { node, cost, phase }, .None
 }
 
 // Atomically replace all three resource counts. Increasing costs after close
@@ -247,6 +272,7 @@ replace :: proc(owner: ^Lease, cost: Cost) -> Scope_Error {
 	node := owner._node
 	old := owner._cost
 	phase := owner._phase
+
 	if cost.jobs == 0 do phase = .None
 	if !phase_valid(cost, phase) do return .Invalid_Config
 	sync.lock(&node.root.mu)
@@ -255,19 +281,23 @@ replace :: proc(owner: ^Lease, cost: Cost) -> Scope_Error {
 	if (cost.bytes > old.bytes || cost.streams > old.streams || cost.jobs > old.jobs) && path_closed(node) {
 		error = .Closed
 	}
+
 	if error == .None {
 		for ancestor := node; ancestor != nil; ancestor = ancestor.parent {
 			error = admit(ancestor, old, cost)
 			if error != .None do break
 		}
 	}
+
 	if error != .None {
 		reject(node)
 		return error
 	}
+
 	for ancestor := node; ancestor != nil; ancestor = ancestor.parent {
 		change_usage(ancestor, old, cost, owner._phase, phase)
 	}
+
 	owner._cost, owner._phase = cost, phase
 	return .None
 }
@@ -283,6 +313,7 @@ set_job_phase :: proc(owner: ^Lease, phase: Job_Phase) -> Scope_Error {
 	for ancestor := node; ancestor != nil; ancestor = ancestor.parent {
 		change_usage(ancestor, owner._cost, owner._cost, owner._phase, phase)
 	}
+
 	owner._phase = phase
 	return .None
 }
@@ -292,11 +323,13 @@ set_job_phase :: proc(owner: ^Lease, phase: Job_Phase) -> Scope_Error {
 rebind :: proc(owner: ^Lease, destination: Scope) -> Scope_Error {
 	if owner == nil || owner._node == nil || destination._node == nil do return .Invalid_Handle
 	old, target := owner._node, destination._node
+
 	if old.root != target.root do return .Foreign_Root
 	if old == target do return .None
 	root := old.root
 	sync.lock(&root.mu)
 	common := old
+
 	for !in_path(common, target) do common = common.parent
 	error: Scope_Error
 	if path_closed(target) do error = .Closed
@@ -307,21 +340,25 @@ rebind :: proc(owner: ^Lease, destination: Scope) -> Scope_Error {
 			if error != .None do break
 		}
 	}
+
 	if error != .None {
 		reject(target)
 		sync.unlock(&root.mu)
 		return error
 	}
+
 	for ancestor := old; ancestor != common; ancestor = ancestor.parent {
 		change_usage(ancestor, owner._cost, {}, owner._phase, .None)
 	}
+
 	for ancestor := target; ancestor != common; ancestor = ancestor.parent {
 		change_usage(ancestor, {}, owner._cost, .None, owner._phase)
 	}
+
 	target.references += 1
 	owner._node = target
 	sync.unlock(&root.mu)
-	previous := Scope{old}
+	previous := Scope{ old }
 	release_scope(&previous)
 	return .None
 }
@@ -336,15 +373,16 @@ release :: proc(owner: ^Lease) {
 	for ancestor := node; ancestor != nil; ancestor = ancestor.parent {
 		change_usage(ancestor, old._cost, {}, old._phase, .None)
 	}
+
 	sync.unlock(&node.root.mu)
-	scope := Scope{node}
+	scope := Scope{ node }
 	release_scope(&scope)
 }
 
 // These return borrowed views; retaining scope_of explicitly creates an owner.
-scope_of :: proc(source: Lease) -> Scope {return {source._node}}
-cost_of :: proc(source: Lease) -> Cost {return source._cost}
-phase_of :: proc(source: Lease) -> Job_Phase {return source._phase}
+scope_of :: proc(source: Lease) -> Scope {return { source._node }}
+cost_of :: proc(source: Lease) -> Cost { return source._cost }
+phase_of :: proc(source: Lease) -> Job_Phase { return source._phase }
 
 @(private)
 phase_valid :: proc(cost: Cost, phase: Job_Phase) -> bool {
@@ -362,16 +400,14 @@ admit :: proc(node: ^Node, remove, add: Cost) -> Scope_Error {
 	bytes := node.used.bytes - remove.bytes
 	streams := node.used.streams - remove.streams
 	jobs := node.used.jobs - remove.jobs
-	if add.bytes > max(u64) - bytes ||
-	   add.streams > max(u64) - streams ||
-	   add.jobs > max(u64) - jobs {
-		return .Overflow
-	}
-	if add.bytes > node.limits.bytes - bytes ||
-	   add.streams > node.limits.streams - streams ||
-	   add.jobs > node.limits.jobs - jobs {
-		return .Limit_Exceeded
-	}
+
+	if add.bytes > max(u64) - bytes { return .Overflow }
+	if add.streams > max(u64) - streams { return .Overflow }
+	if add.jobs > max(u64) - jobs { return .Overflow }
+	if add.bytes > node.limits.bytes - bytes { return .Limit_Exceeded }
+	if add.streams > node.limits.streams - streams { return .Limit_Exceeded }
+	if add.jobs > node.limits.jobs - jobs { return .Limit_Exceeded }
+
 	return .None
 }
 
@@ -389,6 +425,7 @@ change_usage :: proc(node: ^Node, remove, add: Cost, before, after: Job_Phase) {
 	case .Held:
 		node.used.held -= remove.jobs
 	}
+
 	switch after {
 	case .None:
 	case .Queued:
@@ -398,6 +435,7 @@ change_usage :: proc(node: ^Node, remove, add: Cost, before, after: Job_Phase) {
 	case .Held:
 		node.used.held += add.jobs
 	}
+
 	node.peak.bytes = max(node.peak.bytes, node.used.bytes)
 	node.peak.streams = max(node.peak.streams, node.used.streams)
 	node.peak.jobs = max(node.peak.jobs, node.used.jobs)
@@ -409,6 +447,7 @@ change_usage :: proc(node: ^Node, remove, add: Cost, before, after: Job_Phase) {
 @(private)
 reject :: proc(start: ^Node) {
 	node := start
+
 	for node != nil {
 		if node.rejected != max(u64) do node.rejected += 1
 		node = node.parent

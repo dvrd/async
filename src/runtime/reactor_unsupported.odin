@@ -16,16 +16,20 @@ _Platform_Error :: enum i32 {
 reactor_kernel_init :: proc(_: ^Reactor) -> Error {
 	return .Unsupported_Operation
 }
+
 reactor_kernel_attach :: proc(_: ^Reactor, _: net.TCP_Socket, _: u64) -> Error {
 	return .Unsupported_Operation
 }
+
 reactor_kernel_detach :: proc(_: ^Reactor, _: net.TCP_Socket) {}
 reactor_kernel_interrupt :: proc(_: ^Reactor) -> Error {
 	return .Unsupported_Operation
 }
+
 reactor_kernel_wait :: proc(_: ^Reactor, _: []Ready_Event, _: time.Duration) -> (int, Error) {
 	return 0, .Unsupported_Operation
 }
+
 reactor_kernel_destroy :: proc(_: ^Reactor) {}
 
 // set_close_on_exec has nothing to mark without a reactor backend.
@@ -41,19 +45,23 @@ socket_send_once :: proc(_: net.TCP_Socket, _: []byte) -> (int, Error) {
 // writes them (which has nothing to write to here either).
 socket_send_parts_once :: proc(socket: net.TCP_Socket, parts: [][]byte) -> (int, Error) {
 	total := 0
+
 	for part in parts {
 		if len(part) == 0 {
 			continue
 		}
+
 		n, error := socket_send_once(socket, part)
 		total += n
 		if error != nil {
 			return total, {} if total > 0 else error
 		}
+
 		if n < len(part) {
 			break
 		}
 	}
+
 	return total, {}
 }
 

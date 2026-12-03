@@ -28,6 +28,7 @@ quic_handshake_secrets :: proc(
 	retry: Quic_Hello_Retry = {},
 ) -> (Quic_Handshake_Keys, Error) {
 	r0, failure := engine_quic_handshake_secrets(shared_secret, client_hello, server_hello, local_parameters, session, early_allowed, retry)
+
 	return r0, quic_secret_error(failure)
 }
 
@@ -53,6 +54,7 @@ quic_application_secrets :: proc(
 	peer_parameters: []u8,
 ) -> (Quic_Application_Keys, [FINISHED_MESSAGE_SIZE]u8, Error) {
 	r0, r1, failure := engine_quic_application_secrets(handshake_secret, client_hello, server_hello, handshake_messages, server_name, roots, now, local_parameters, peer_parameters)
+
 	return r0, r1, quic_secret_error(failure)
 }
 
@@ -77,6 +79,7 @@ quic_application_secrets_mutual :: proc(
 	retry_transcript: []u8 = nil,
 ) -> (Quic_Application_Keys, []u8, Error) {
 	r0, r1, failure := engine_quic_application_secrets_mutual(handshake_secret, client_hello, server_hello, handshake_messages, server_name, roots, now, local_parameters, peer_parameters, certificates, allocator, get_client_certificate, get_client_certificate_user, session, early_allowed, retry_transcript)
+
 	return r0, r1, quic_secret_error(failure)
 }
 
@@ -88,6 +91,7 @@ quic_early_packet_keys :: proc(
 	client_hello: []u8 = nil,
 ) -> (Quic_Direction_Keys, Error) {
 	r0, failure := engine_quic_early_packet_keys(early_secret, policy, client_hello)
+
 	return r0, quic_secret_error(failure)
 }
 
@@ -95,6 +99,7 @@ quic_early_packet_keys :: proc(
 @(require_results)
 quic_packet_keys_derive :: proc(traffic_secret: [32]u8, level: Quic_Secret_Level) -> (Quic_Direction_Keys, Error) {
 	r0, failure := engine_quic_packet_keys_derive(traffic_secret, level)
+
 	return r0, quic_secret_error(failure)
 }
 
@@ -109,6 +114,7 @@ quic_client_hello_offer :: proc(
 	early: bool = false,
 ) -> (int, Error) {
 	r0, failure := engine_quic_client_hello_offer(dst, hello_len, session, scope, now, early)
+
 	return r0, quic_secret_error(failure)
 }
 
@@ -131,9 +137,11 @@ Quic_Hello_Retry :: struct {
 @(require_results)
 quic_hello_retry :: proc(first, message: []u8) -> (retry: bool, curve: ecdh.Curve, err: Error) {
 	r0, group, failure := engine_quic_hello_retry(first, message)
+
 	if failure != nil || group == .Unallocated_RESERVED {
 		return r0, .Invalid, quic_server_hello_error(failure)
 	}
+
 	return r0, server_flight_curve(group), nil
 }
 
@@ -151,6 +159,7 @@ quic_client_hello_retry :: proc(
 	now: time.Time = {},
 ) -> (hello_size, transcript_size: int, err: Error) {
 	r0, r1, failure := engine_quic_client_hello_retry(dst, transcript, first, retry, share, session, now)
+
 	return r0, r1, quic_server_hello_error(failure)
 }
 
@@ -190,6 +199,7 @@ finished_verify :: proc(message: []u8, traffic_secret: [32]u8, transcript_hash: 
 @(require_results)
 server_hello_decode :: proc(wire: []u8, allow_psk: bool = false, retry_transcript: []u8 = nil) -> (Server_Hello, Error) {
 	r0, failure := quic_server_hello_decode(wire, allow_psk, retry_transcript)
+
 	return r0, quic_server_hello_error(failure)
 }
 
@@ -197,6 +207,7 @@ server_hello_decode :: proc(wire: []u8, allow_psk: bool = false, retry_transcrip
 @(require_results)
 client_hello_encode :: proc(dst: []u8, hello: Client_Hello) -> (int, Error) {
 	r0, failure := engine_client_hello_encode(dst, hello)
+
 	return r0, client_hello_encode_error(failure)
 }
 
@@ -210,6 +221,7 @@ client_hello_prepare :: proc(conn: ^Conn) -> Error {
 @(require_results)
 server_certificates_parse :: proc(message: []u8, allocator := context.allocator) -> (Server_Certificates, Error) {
 	r0, failure := engine_server_certificates_parse(message, allocator)
+
 	return r0, authentication_error(failure)
 }
 
@@ -251,6 +263,7 @@ encrypted_extensions_validate :: proc(message: []u8, server_name: string) -> Err
 @(require_results)
 record_open :: proc(state: ^Record_Protection, dst: []u8, wire: []u8) -> (TLS_Content_Type, []u8, Error) {
 	r0, r1, failure := engine_record_open(state, dst, wire)
+
 	return r0, r1, record_protection_error(failure)
 }
 
@@ -263,6 +276,7 @@ record_seal :: proc(
 	body: []u8,
 ) -> (int, Error) {
 	r0, failure := engine_record_seal(state, dst, content_type, body)
+
 	return r0, record_protection_error(failure)
 }
 
@@ -286,6 +300,7 @@ quic_crypto_error :: proc(failure: Error) -> u64 {
 	case:
 		mapped = quic_secret_error(failure)
 	}
+
 	return 0x100 + u64(error_to_alert(mapped))
 }
 
@@ -304,6 +319,7 @@ quic_server_hello_error :: proc(failure: Error) -> Error {
 	case .Hello_Retry_Unsupported, .Repeated_Hello_Retry:
 		return Protocol_Error.Unexpected_Message
 	}
+
 	return socket_server_hello_error(failure)
 }
 
@@ -320,6 +336,7 @@ quic_secret_error :: proc(failure: Error) -> Error {
 		// The allocator's own cause (docs/errors.md), not a key schedule's.
 		return failure
 	}
+
 	switch failure {
 	case .Invalid_Input, .Invalid_ALPN:
 		return General_Error.Invalid_Config
@@ -345,10 +362,12 @@ quic_secret_error :: proc(failure: Error) -> Error {
 	case .Invalid_Trust_Roots, .Invalid_SNI_Hostname:
 		return failed(socket_authentication_error(failure))
 	}
+
 	// Any other ServerHello that was refused is malformed.
 	if _, hello := failure.(Hello_Error); hello {
 		return Protocol_Error.Decode_Error
 	}
+
 	// The key schedule, and a step without a cause of its own.
 	return Protocol_Error.Internal_Error
 }
@@ -358,6 +377,7 @@ key_schedule_error :: proc(failure: Error) -> Error {
 	if failure == nil {
 		return nil
 	}
+
 	return Protocol_Error.Internal_Error
 }
 
@@ -375,6 +395,7 @@ finished_error :: proc(failure: Error) -> Error {
 	case .Invalid_Finished_Length:
 		return Protocol_Error.Decode_Error
 	}
+
 	return Protocol_Error.Internal_Error
 }
 
@@ -388,6 +409,7 @@ client_hello_encode_error :: proc(failure: Error) -> Error {
 	case .Destination_Undersized:
 		return io.Error.Short_Buffer
 	}
+
 	return General_Error.Invalid_Config
 }
 
@@ -397,6 +419,7 @@ client_hello_send_error :: proc(failure: Error) -> Error {
 	if failure == nil {
 		return nil
 	}
+
 	return socket_client_hello_error(failure)
 }
 
@@ -405,6 +428,7 @@ authentication_error :: proc(failure: Error) -> Error {
 	if failure == nil {
 		return nil
 	}
+
 	return socket_authentication_error(failure)
 }
 
@@ -413,6 +437,7 @@ record_protection_error :: proc(failure: Error) -> Error {
 	if failure == nil {
 		return nil
 	}
+
 	return socket_protection_error(failure, .Decode_Error)
 }
 
@@ -488,11 +513,14 @@ engine_quic_packet_keys_derive :: proc(
 	switch level {
 	case .Handshake, .Application:
 	}
+
 	local.secret = secret
 	schedule := quic_expand_aead(&local)
+
 	if schedule != nil {
 		return {}, schedule
 	}
+
 	return local, {}
 }
 
@@ -510,15 +538,18 @@ engine_quic_early_packet_keys :: proc(
 ) {
 	secret := early_secret
 	defer crypto.zero_explicit(&secret, size_of(secret))
-	if policy == nil ||
-	   policy.allow == nil ||
-	   len(client_hello) == 0 ||
-	   resumption_extension_offset(client_hello, EXTENSION_EARLY_DATA) < 0 {
+	if policy == nil { return {}, .Early_Data_Disabled }
+	if policy.allow == nil { return {}, .Early_Data_Disabled }
+	if len(client_hello) == 0 { return {}, .Early_Data_Disabled }
+
+	if resumption_extension_offset(client_hello, EXTENSION_EARLY_DATA) < 0 {
 		return {}, .Early_Data_Disabled
 	}
+
 	if !schedule_message_valid(client_hello, .Client_Hello) {
 		return {}, .Malformed_Message
 	}
+
 	local: Quic_Direction_Keys
 	defer quic_direction_keys_clear(&local)
 	hash := quic_hash(client_hello)
@@ -527,6 +558,7 @@ engine_quic_early_packet_keys :: proc(
 	if schedule := quic_expand_aead(&local); schedule != nil {
 		return {}, schedule
 	}
+
 	return local, {}
 }
 
@@ -551,41 +583,51 @@ engine_quic_handshake_secrets :: proc(
 	if len(local_parameters) > SERVER_QUIC_PARAMETERS_CAP {
 		return {}, .Parameters_Oversized
 	}
+
 	if e := quic_client_hello_policy(client_hello, local_parameters, early_allowed); e != nil {
 		return {}, e
 	}
+
 	hello, hello_error := quic_server_hello_decode(server_hello, session != nil, retry.transcript)
 	defer crypto.zero_explicit(&hello, size_of(hello))
 	if hello_error != nil {
 		return {}, hello_error
 	}
+
 	psk: []u8
 	if hello.psk_selected {
 		if session == nil || !session.usable {
 			return {}, .Invalid_Input
 		}
+
 		psk = session.psk[:]
 	}
+
 	agreed := shared[:]
+
 	if retry.shared_secret != nil {
 		agreed = retry.shared_secret
 	}
+
 	secrets, schedule := quic_handshake_secrets_derive(agreed, retry.transcript, client_hello, server_hello, psk)
 	defer crypto.zero_explicit(&secrets, size_of(secrets))
 	if schedule != nil {
 		return {}, schedule
 	}
+
 	local.handshake_secret = secrets.handshake_secret
 	client, client_error := engine_quic_packet_keys_derive(secrets.client_traffic_secret, .Handshake)
 	defer quic_direction_keys_clear(&client)
 	if client_error != nil {
 		return {}, client_error
 	}
+
 	server, server_error := engine_quic_packet_keys_derive(secrets.server_traffic_secret, .Handshake)
 	defer quic_direction_keys_clear(&server)
 	if server_error != nil {
 		return {}, server_error
 	}
+
 	local.client = client
 	local.server = server
 	return local, {}
@@ -617,40 +659,54 @@ engine_quic_application_secrets :: proc(
 	if crypto.is_zero_constant_time(secret[:]) == 1 {
 		return {}, {}, .Key_Derivation_Failed
 	}
+
 	if len(local_parameters) > SERVER_QUIC_PARAMETERS_CAP || len(peer_parameters) > SERVER_QUIC_PARAMETERS_CAP {
 		return {}, {}, .Parameters_Oversized
 	}
+
 	if e := quic_client_hello_policy(client_hello, local_parameters); e != nil {
 		return {}, {}, e
 	}
+
 	messages: [4][]u8
 	if !quic_split_messages(handshake_messages, messages[:]) {
 		return {}, {}, .Malformed_Message
 	}
-	if messages[0][0] != u8(Handshake_Type.Encrypted_Extensions) ||
-	   messages[1][0] != u8(Handshake_Type.Certificate) ||
-	   messages[2][0] != u8(Handshake_Type.Certificate_Verify) ||
-	   messages[3][0] != u8(Handshake_Type.Finished) {
+
+	if messages[0][0] != u8(Handshake_Type.Encrypted_Extensions) {
 		return {}, {}, .Unsupported_By_QUIC
 	}
+
+	if messages[1][0] != u8(Handshake_Type.Certificate) { return {}, {}, .Unsupported_By_QUIC }
+
+	if messages[2][0] != u8(Handshake_Type.Certificate_Verify) {
+		return {}, {}, .Unsupported_By_QUIC
+	}
+
+	if messages[3][0] != u8(Handshake_Type.Finished) { return {}, {}, .Unsupported_By_QUIC }
+
 	if e := quic_encrypted_extensions_policy(messages[0], peer_parameters); e != nil {
 		return {}, {}, e
 	}
+
 	certs, auth := engine_server_certificates_parse(messages[1], allocator)
 	defer server_certificates_destroy(&certs, allocator)
 	if auth != nil {
 		return {}, {}, auth
 	}
+
 	auth = engine_verify_server_certificates(&certs, server_name, roots, now, allocator)
 	if auth != nil {
 		return {}, {}, auth
 	}
+
 	through_certificate := quic_hash(client_hello, server_hello, messages[0], messages[1])
 	auth = engine_verify_server_certificate_signature(&certs, messages[2], through_certificate)
 	crypto.zero_explicit(&through_certificate, size_of(through_certificate))
 	if auth != nil {
 		return {}, {}, auth
 	}
+
 	through_verify := quic_hash(client_hello, server_hello, messages[0], messages[1], messages[2])
 	server_traffic := quic_server_traffic(secret, client_hello, server_hello)
 	defer crypto.zero_explicit(&server_traffic, size_of(server_traffic))
@@ -659,6 +715,7 @@ engine_quic_application_secrets :: proc(
 	if finished != nil {
 		return {}, {}, finished
 	}
+
 	through_server_finished := quic_hash(
 		client_hello,
 		server_hello,
@@ -671,11 +728,13 @@ engine_quic_application_secrets :: proc(
 	client_traffic := quic_client_traffic(secret, client_hello, server_hello)
 	defer crypto.zero_explicit(&client_traffic, size_of(client_traffic))
 	n, finished_error := finished_encode(finished_message[:], client_traffic, through_server_finished)
+
 	if finished_error != nil || n != FINISHED_MESSAGE_SIZE {
 		// A Finished of the wrong size without a cause of its own.
 		if finished_error == nil do finished_error = .Invalid_Finished_Length
 		return {}, {}, finished_error
 	}
+
 	application := application_secrets_derive(secret, through_server_finished)
 	defer crypto.zero_explicit(&application, size_of(application))
 	client, client_error := engine_quic_packet_keys_derive(application.client_traffic_secret, .Application)
@@ -683,11 +742,13 @@ engine_quic_application_secrets :: proc(
 	if client_error != nil {
 		return {}, {}, client_error
 	}
+
 	server, server_error := engine_quic_packet_keys_derive(application.server_traffic_secret, .Application)
 	defer quic_direction_keys_clear(&server)
 	if server_error != nil {
 		return {}, {}, server_error
 	}
+
 	local.client = client
 	local.server = server
 	local.peer_not_after = certs.chain[0].not_after
@@ -712,9 +773,11 @@ quic_expand_aead :: proc(keys: ^Quic_Direction_Keys) -> Error {
 	if e := engine_hkdf_expand_label(keys.secret[:], "quic key", nil, keys.key[:]); e != nil {
 		return e
 	}
+
 	if e := engine_hkdf_expand_label(keys.secret[:], "quic iv", nil, keys.iv[:]); e != nil {
 		return e
 	}
+
 	return engine_hkdf_expand_label(keys.secret[:], "quic hp", nil, keys.hp[:])
 }
 
@@ -746,6 +809,7 @@ quic_hash :: proc(parts: ..[]u8) -> [32]u8 {
 	for part in parts {
 		sha2.update(&t, part)
 	}
+
 	out: [32]u8
 	sha2.final(&t, out[:])
 	return out
@@ -754,9 +818,11 @@ quic_hash :: proc(parts: ..[]u8) -> [32]u8 {
 @(private)
 quic_client_hello_policy :: proc(message, parameters: []u8, allow_early: bool = false) -> Error {
 	at, end, e := quic_client_hello_extensions(message)
+
 	if e != nil {
 		return e
 	}
+
 	return quic_scan_extensions(message[at:end], parameters, true, allow_early)
 }
 
@@ -765,13 +831,17 @@ quic_encrypted_extensions_policy :: proc(message, parameters: []u8, allow_early:
 	if len(message) < 6 || message[0] != u8(Handshake_Type.Encrypted_Extensions) {
 		return .Malformed_Message
 	}
+
 	if handshake_body_size(message) + 4 != len(message) {
 		return .Malformed_Message
 	}
+
 	ext_len := int(hello_u16(message, 4))
+
 	if ext_len != len(message) - 6 {
 		return .Malformed_Message
 	}
+
 	return quic_scan_extensions(message[6:], parameters, false, allow_early)
 }
 
@@ -780,46 +850,56 @@ quic_client_hello_extensions :: proc(message: []u8) -> (at, end: int, err: Error
 	if len(message) < 4 || message[0] != u8(Handshake_Type.Client_Hello) {
 		return 0, 0, .Malformed_Message
 	}
+
 	if handshake_body_size(message) + 4 != len(message) {
 		return 0, 0, .Malformed_Message
 	}
+
 	at = 4
 	if len(message) - at < 35 {
 		return 0, 0, .Malformed_Message
 	}
+
 	at += 34 // legacy_version + random
 	sid := int(message[at])
 	at += 1
 	if sid > len(message) - at {
 		return 0, 0, .Malformed_Message
 	}
+
 	at += sid
 	if len(message) - at < 2 {
 		return 0, 0, .Malformed_Message
 	}
+
 	cs := int(hello_u16(message, at))
 	at += 2
 	if cs > len(message) - at {
 		return 0, 0, .Malformed_Message
 	}
+
 	at += cs
 	if len(message) - at < 1 {
 		return 0, 0, .Malformed_Message
 	}
+
 	comp := int(message[at])
 	at += 1
 	if comp > len(message) - at {
 		return 0, 0, .Malformed_Message
 	}
+
 	at += comp
 	if len(message) - at < 2 {
 		return 0, 0, .Malformed_Message
 	}
+
 	ext := int(hello_u16(message, at))
 	at += 2
 	if ext != len(message) - at {
 		return 0, 0, .Malformed_Message
 	}
+
 	return at, len(message), {}
 }
 
@@ -829,24 +909,29 @@ quic_scan_extensions :: proc(data, parameters: []u8, offer: bool, allow_early: b
 	seen_n := 0
 	have_alpn, have_parameters := false, false
 	at := 0
+
 	for at < len(data) {
 		if len(data) - at < 4 {
 			return .Malformed_Message
 		}
+
 		kind := hello_u16(data, at)
 		size := int(hello_u16(data, at + 2))
 		at += 4
 		if size > len(data) - at {
 			return .Malformed_Message
 		}
+
 		if seen_n == len(seen) {
 			return .Malformed_Message
 		}
+
 		for previous in seen[:seen_n] {
 			if previous == kind {
 				return .Malformed_Message
 			}
 		}
+
 		seen[seen_n] = kind
 		seen_n += 1
 		payload := data[at:at + size]
@@ -860,10 +945,13 @@ quic_scan_extensions :: proc(data, parameters: []u8, offer: bool, allow_early: b
 			if size > SERVER_QUIC_PARAMETERS_CAP {
 				return .Parameters_Oversized
 			}
-			if len(payload) != len(parameters) ||
-			   (len(payload) > 0 && crypto.compare_constant_time(payload, parameters) != 1) {
+
+			if len(payload) != len(parameters) { return .Transcript_Mismatch }
+
+			if (len(payload) > 0 && crypto.compare_constant_time(payload, parameters) != 1) {
 				return .Transcript_Mismatch
 			}
+
 			have_parameters = true
 		case u16(Extension_Type.Application_Layer_Protocol_Negotiation):
 			if refused := quic_alpn_exact_h3(payload, offer); refused != nil {
@@ -872,17 +960,22 @@ quic_scan_extensions :: proc(data, parameters: []u8, offer: bool, allow_early: b
 				if !offer && refused == .Invalid_ALPN {
 					return Protocol_Error.No_Application_Protocol
 				}
+
 				return refused
 			}
+
 			have_alpn = true
 		}
 	}
+
 	if !have_parameters {
 		return .Parameters_Missing
 	}
+
 	if !have_alpn {
 		return .Invalid_ALPN if offer else Protocol_Error.No_Application_Protocol
 	}
+
 	return {}
 }
 
@@ -891,52 +984,67 @@ quic_alpn_exact_h3 :: proc(payload: []u8, offer: bool) -> Error {
 	if len(payload) < 2 {
 		return .Malformed_Message
 	}
+
 	list := int(hello_u16(payload, 0))
+
 	if list != len(payload) - 2 {
 		return .Malformed_Message
 	}
+
 	names: [1]string
 	count := 0
 	at := 2
+
 	for at < len(payload) {
 		n := int(payload[at])
 		at += 1
 		if n == 0 || n > len(payload) - at {
 			return .Malformed_Message
 		}
+
 		if count == len(names) {
 			return .Invalid_ALPN
 		}
+
 		names[count] = string(payload[at:at + n])
 		count += 1
 		at += n
 	}
+
 	if at != len(payload) {
 		return .Malformed_Message
 	}
+
 	if engine_alpn_transport_offers(.QUIC, names[:count]) != .None {
 		return .Invalid_ALPN
 	}
+
 	if !offer && (count != 1 || names[0] != ALPN_H3) {
 		return .Invalid_ALPN
 	}
+
 	return nil
 }
 
 @(private)
 quic_split_messages :: proc(src: []u8, dst: [][]u8) -> bool {
 	at := 0
+
 	for _, i in dst {
 		if len(src) - at < 4 {
 			return false
 		}
+
 		n := handshake_body_size(src[at:]) + 4
+
 		if n < 4 || n > len(src) - at {
 			return false
 		}
+
 		dst[i] = src[at:at + n]
 		at += n
 	}
+
 	return at == len(src)
 }
 
@@ -971,38 +1079,50 @@ engine_quic_application_secrets_mutual :: proc(
 	if crypto.is_zero_constant_time(secret[:]) == 1 {
 		return {}, nil, .Key_Derivation_Failed
 	}
+
 	if len(local_parameters) > SERVER_QUIC_PARAMETERS_CAP || len(peer_parameters) > SERVER_QUIC_PARAMETERS_CAP {
 		return {}, nil, .Parameters_Oversized
 	}
+
 	if e := quic_client_hello_policy(client_hello, local_parameters, early_allowed); e != nil {
 		return {}, nil, e
 	}
+
 	messages: [5][]u8
 	count, at := 0, 0
+
 	for at < len(handshake_messages) {
 		if count == len(messages) || len(handshake_messages) - at < 4 {
 			return {}, nil, .Malformed_Message
 		}
+
 		n := 4 + handshake_body_size(handshake_messages[at:])
+
 		if n > len(handshake_messages) - at {
 			return {}, nil, .Malformed_Message
 		}
+
 		messages[count] = handshake_messages[at:at + n]
 		count += 1
 		at += n
 	}
+
 	hello, hello_error := quic_server_hello_decode(server_hello, session != nil, retry_transcript)
 	defer crypto.zero_explicit(&hello, size_of(hello))
 	if hello_error != nil {
 		return {}, nil, hello_error
 	}
+
 	resumed := hello.psk_selected && session != nil && session.usable
+
 	if count < 2 || messages[0][0] != 8 || resumed && count != 2 || !resumed && count < 4 {
 		return {}, nil, .Malformed_Message
 	}
+
 	if e := quic_encrypted_extensions_policy(messages[0], peer_parameters, early_allowed); e != nil {
 		return {}, nil, e
 	}
+
 	transcript: Handshake_Transcript
 	transcript_init(&transcript)
 	defer crypto.zero_explicit(&transcript, size_of(transcript))
@@ -1022,45 +1142,57 @@ engine_quic_application_secrets_mutual :: proc(
 		if requested {
 			request := messages[1]
 			parsed, e := client_certificate_request_schemes(request)
+
 			if e != nil {
 				return {}, nil, .Malformed_Message
 			}
+
 			schemes = parsed.schemes
 			scheme_count = parsed.count
 			transcript_update(&transcript, request)
 			cert_at = 2
 		}
+
 		if messages[cert_at][0] != 11 || messages[cert_at + 1][0] != 15 || messages[cert_at + 2][0] != 20 {
 			return {}, nil, .Unsupported_By_QUIC
 		}
+
 		certs, ae := engine_server_certificates_parse(messages[cert_at], allocator)
 		defer server_certificates_destroy(&certs, allocator)
 		if ae != nil {
 			return {}, nil, ae
 		}
+
 		if ae = engine_verify_server_certificates(&certs, server_name, roots, now, allocator); ae != nil {
 			return {}, nil, ae
 		}
+
 		peer_not_after = certs.chain[0].not_after
 		transcript_update(&transcript, messages[cert_at])
 		if ae = engine_verify_server_certificate_signature(&certs, messages[cert_at + 1], transcript_snapshot(&transcript));
 		   ae != nil {
 			return {}, nil, ae
 		}
+
 		transcript_update(&transcript, messages[cert_at + 1])
 	}
+
 	finished_at := cert_at + 2
+
 	if resumed {
 		finished_at = 1
 	}
+
 	if messages[finished_at][0] != 20 {
 		return {}, nil, .Malformed_Message
 	}
+
 	server_traffic := quic_server_traffic(secret, client_hello, server_hello, retry_transcript)
 	defer crypto.zero_explicit(&server_traffic, size_of(server_traffic))
 	if e := engine_finished_verify(messages[finished_at], server_traffic, transcript_snapshot(&transcript)); e != nil {
 		return {}, nil, e
 	}
+
 	transcript_update(&transcript, messages[finished_at])
 	application := application_secrets_derive(secret, transcript_snapshot(&transcript))
 	defer crypto.zero_explicit(&application, size_of(application))
@@ -1071,16 +1203,19 @@ engine_quic_application_secrets_mutual :: proc(
 	if ce != nil {
 		return {}, nil, ce
 	}
+
 	server, se := engine_quic_packet_keys_derive(application.server_traffic_secret, .Application)
 	defer quic_direction_keys_clear(&server)
 	if se != nil {
 		return {}, nil, se
 	}
+
 	local = {
 		client         = client,
 		server         = server,
 		peer_not_after = peer_not_after,
 	}
+
 	auth: []u8
 	if requested {
 		wire, e := client_certificates_flight(
@@ -1096,22 +1231,29 @@ engine_quic_application_secrets_mutual :: proc(
 			if _, is_authentication := e.(Authentication_Error); is_authentication {
 				return {}, nil, e
 			}
+
 			return {}, nil, .Authentication_Failed
 		}
+
 		auth = wire
 	}
+
 	defer if raw_data(auth) != nil {
 		crypto.zero_explicit(raw_data(auth), len(auth))
 		delete(auth, allocator)
 	}
+
 	flight, e := make([]u8, len(auth) + FINISHED_MESSAGE_SIZE, allocator)
+
 	if e != nil {
 		return {}, nil, e
 	}
+
 	copy(flight, auth)
 	client_traffic := quic_client_traffic(secret, client_hello, server_hello, retry_transcript)
 	defer crypto.zero_explicit(&client_traffic, size_of(client_traffic))
 	n, fe := finished_encode(flight[len(auth):], client_traffic, transcript_snapshot(&transcript))
+
 	if fe != nil || n != FINISHED_MESSAGE_SIZE {
 		crypto.zero_explicit(raw_data(flight), len(flight))
 		delete(flight, allocator)
@@ -1119,6 +1261,7 @@ engine_quic_application_secrets_mutual :: proc(
 		if fe == nil do fe = .Invalid_Finished_Length
 		return {}, nil, fe
 	}
+
 	transcript_update(&transcript, flight[len(auth):])
 	hash := transcript_snapshot(&transcript)
 	schedule_expand(.SHA256, application.master_secret[:], "res master", hash[:], local.resumption_master[:])
@@ -1128,6 +1271,7 @@ engine_quic_application_secrets_mutual :: proc(
 		delete(flight, allocator)
 		return {}, nil, .Malformed_Message
 	}
+
 	return local, flight, {}
 }
 
@@ -1136,7 +1280,9 @@ quic_ee_has_early :: proc(message: []u8) -> bool {
 	if len(message) < 6 {
 		return false
 	}
+
 	at := 6
+
 	for at + 4 <= len(message) {
 		kind := hello_u16(message, at)
 		n := int(hello_u16(message, at + 2))
@@ -1144,11 +1290,14 @@ quic_ee_has_early :: proc(message: []u8) -> bool {
 		if n > len(message) - at {
 			return false
 		}
+
 		if kind == 42 {
 			return n == 0
 		}
+
 		at += n
 	}
+
 	return false
 }
 
@@ -1181,6 +1330,7 @@ quic_scope_roots :: proc(scope: Quic_Session_Scope) -> [32]u8 {
 	if scope.has_roots_identity {
 		return scope.roots_identity
 	}
+
 	return quic_roots_identity(scope.roots)
 }
 
@@ -1190,6 +1340,7 @@ quic_roots_identity :: proc(roots: []^x509.Certificate) -> (out: [32]u8) {
 	if len(roots) == 0 {
 		return
 	}
+
 	hash: sha2.Context_256
 	sha2.init_256(&hash)
 	for root in roots {
@@ -1197,21 +1348,22 @@ quic_roots_identity :: proc(roots: []^x509.Certificate) -> (out: [32]u8) {
 			sha2.update(&hash, root.raw)
 		}
 	}
+
 	sha2.final(&hash, out[:])
 	return
 }
 
 quic_session_scope_matches :: proc(session: ^Session, scope: Quic_Session_Scope, now: time.Time) -> bool {
-	if !session_offerable(session, scope.server_name, now) ||
-	   !session.is_quic ||
-	   session.quic_port != scope.port ||
-	   session.alpn_len != 2 ||
-	   string(session.alpn[:2]) != "h3" ||
-	   session.quic_profile_len < 0 ||
-	   session.quic_profile_len > len(session.quic_profile) {
-		return false
-	}
+	if !session_offerable(session, scope.server_name, now) { return false }
+	if !session.is_quic { return false }
+	if session.quic_port != scope.port { return false }
+	if session.alpn_len != 2 { return false }
+	if string(session.alpn[:2]) != "h3" { return false }
+	if session.quic_profile_len < 0 { return false }
+	if session.quic_profile_len > len(session.quic_profile) { return false }
+
 	identity, present, valid := quic_scope_identity(scope)
+
 	return valid &&
 		session.has_client_identity == present &&
 		(!present || identity == session.client_identity) &&
@@ -1235,21 +1387,29 @@ engine_quic_client_hello_offer :: proc(
 	if hello_len < 0 || hello_len > len(dst) {
 		return hello_len, .Invalid_Input
 	}
+
 	if session != nil {
-		if !quic_session_scope_matches(session, scope, now) ||
-		   early && (!session.saw_early_data || session.early_data_max != max(u32) || session.quic_profile_len == 0) {
+		if !quic_session_scope_matches(session, scope, now) { return hello_len, .Invalid_Input }
+
+		if early && (!session.saw_early_data || session.early_data_max != max(u32) || session.quic_profile_len == 0) {
 			return hello_len, .Invalid_Input
 		}
+
 		n, ok := resumption_client_hello_offer(dst, hello_len, session, now, early)
+
 		if !ok {
 			return hello_len, .Malformed_Message
 		}
+
 		return n, {}
 	}
+
 	layout, valid := client_hello_layout_decode(dst[:hello_len])
+
 	if !valid || hello_len + 6 > len(dst) {
 		return hello_len, .Malformed_Message
 	}
+
 	at := hello_len
 	resumption_put_u16(dst, &at, 45)
 	resumption_put_u16(dst, &at, 2)
@@ -1273,19 +1433,24 @@ engine_quic_session_remember :: proc(
 	if len(scope.profile) > SERVER_EARLY_CONTEXT_MAX {
 		return .Parameters_Oversized
 	}
+
 	next: Session
 	if !session_remember(&next, master, message, scope.server_name, now) {
 		return .Malformed_Message
 	}
+
 	if next.saw_early_data && next.early_data_max != max(u32) {
 		session_clear(&next)
 		return .Malformed_Message
 	}
+
 	identity, present, valid := quic_scope_identity(scope)
+
 	if !valid || time.to_unix_nanoseconds(scope.peer_not_after) == 0 {
 		session_clear(&next)
 		return .Invalid_Input
 	}
+
 	next.is_quic = true
 	next.peer_not_after = scope.peer_not_after
 	next.quic_port = scope.port
@@ -1324,15 +1489,19 @@ quic_handshake_secrets_derive :: proc(
 	if !schedule_message_valid(client_hello, .Client_Hello) {
 		return {}, .Invalid_Client_Hello
 	}
+
 	if !schedule_message_valid(server_hello, .Server_Hello) {
 		return {}, .Invalid_Server_Hello
 	}
+
 	if len(psk) != 0 && len(psk) != 32 {
 		return {}, .Invalid_Secret_Length
 	}
+
 	if len(shared_secret) == 0 || crypto.is_zero_constant_time(shared_secret) == 1 {
 		return {}, .Invalid_Shared_Secret
 	}
+
 	digest := quic_hash(retry_transcript, client_hello, server_hello)
 	defer crypto.zero_explicit(&digest, size_of(digest))
 	keys: Handshake_Keys
@@ -1352,15 +1521,19 @@ quic_handshake_secrets_derive :: proc(
 @(private)
 quic_server_hello_decode :: proc(wire: []u8, allow_psk: bool, retry_transcript: []u8) -> (Server_Hello, Error) {
 	groups := COMPATIBLE_GROUPS
+
 	if len(retry_transcript) > 0 {
 		retry, valid := quic_retry_message(retry_transcript)
+
 		if !valid {
 			return {}, .Invalid_Retry
 		}
+
 		if group := hello_retry_group(retry); group != .Unallocated_RESERVED {
 			groups = client_retry_group_slice(group)
 		}
 	}
+
 	return server_hello_decode_offered(wire, COMPATIBLE_CIPHER_SUITES, groups, allow_psk)
 }
 
@@ -1370,10 +1543,13 @@ quic_retry_message :: proc(transcript: []u8) -> ([]u8, bool) {
 	if len(transcript) < 4 || transcript[0] != u8(Handshake_Type.Message_Hash) {
 		return nil, false
 	}
+
 	at := 4 + handshake_body_size(transcript)
+
 	if at + 4 > len(transcript) || at + 4 + handshake_body_size(transcript[at:]) != len(transcript) {
 		return nil, false
 	}
+
 	return transcript[at:], true
 }
 
@@ -1382,6 +1558,7 @@ engine_quic_hello_retry :: proc(first, message: []u8) -> (retry: bool, group: Na
 	if !hello_is_retry(message) {
 		return false, .Unallocated_RESERVED, nil
 	}
+
 	retry_groups: [MAX_RETRY_GROUPS]Named_Group
 	if _, e := hello_retry_request_decode(
 		message,
@@ -1391,6 +1568,7 @@ engine_quic_hello_retry :: proc(first, message: []u8) -> (retry: bool, group: Na
 	); e != nil {
 		return true, .Unallocated_RESERVED, e
 	}
+
 	return true, hello_retry_group(message), nil
 }
 
@@ -1406,9 +1584,11 @@ engine_quic_client_hello_retry :: proc(
 	err: Error,
 ) {
 	layout, valid := client_hello_layout_decode(first)
+
 	if !valid || layout.session_size != 0 || layout.has_cookie {
 		return 0, 0, .Invalid_Retry_Client_Hello
 	}
+
 	retry_groups: [MAX_RETRY_GROUPS]Named_Group
 	cookie, cookie_error := hello_retry_request_decode(
 		retry,
@@ -1419,9 +1599,11 @@ engine_quic_client_hello_retry :: proc(
 	if cookie_error != nil {
 		return 0, 0, cookie_error
 	}
+
 	if len(retry) > MAX_HELLO_RETRY_REQUEST_SIZE {
 		return 0, 0, .Retry_Cookie_Oversized
 	}
+
 	if MAX_MESSAGE_HASH_SIZE + len(retry) > len(transcript) || bytes.alias(dst, first) || bytes.alias(dst, retry) {
 		return 0, 0, .Invalid_Retry
 	}
@@ -1431,14 +1613,18 @@ engine_quic_client_hello_retry :: proc(
 	defer crypto.zero_explicit(&reshared, size_of(reshared))
 	base := first
 	group := hello_retry_group(retry)
+
 	if group != .Unallocated_RESERVED {
 		if len(share) != named_group_share_size(group, false) {
 			return 0, 0, .Invalid_Retry
 		}
+
 		n, replaced := client_hello_key_share_replace(reshared[:], first, layout, group, share)
+
 		if !replaced {
 			return 0, 0, .Invalid_Retry_Client_Hello
 		}
+
 		base = reshared[:n]
 	}
 
@@ -1447,12 +1633,16 @@ engine_quic_client_hello_retry :: proc(
 	defer crypto.zero_explicit(&stripped, size_of(stripped))
 	if resumption_extension_offset(base, EXTENSION_EARLY_DATA) >= 0 {
 		n, ok := resumption_strip_extension(stripped[:], base, EXTENSION_EARLY_DATA)
+
 		if !ok {
 			return 0, 0, .Invalid_Retry_Client_Hello
 		}
+
 		base = stripped[:n]
 	}
+
 	base_layout, base_valid := client_hello_layout_decode(base)
+
 	if !base_valid {
 		return 0, 0, .Invalid_Retry_Client_Hello
 	}
@@ -1460,17 +1650,22 @@ engine_quic_client_hello_retry :: proc(
 	// The cookie goes before pre_shared_key, which stays last.
 	psk_at := resumption_extension_offset(base, EXTENSION_PRE_SHARED_KEY)
 	insert_at := len(base)
+
 	if psk_at >= 0 {
 		if psk_at != resumption_last_extension_offset(base) || session == nil || !session.usable {
 			return 0, 0, .Invalid_Retry_Client_Hello
 		}
+
 		insert_at = psk_at
 	}
+
 	insert := 0 if len(cookie) == 0 else 6 + len(cookie)
 	size := len(base) + insert
+
 	if size > len(dst) || base_layout.extensions_size + insert > 65535 {
 		return 0, 0, .Invalid_Retry
 	}
+
 	copy(dst, base[:insert_at])
 	copy(dst[insert_at + insert:], base[insert_at:])
 	if insert > 0 {
@@ -1479,6 +1674,7 @@ engine_quic_client_hello_retry :: proc(
 		retry_put_u16(dst, insert_at + 4, u16(len(cookie)))
 		copy(dst[insert_at + 6:], cookie)
 	}
+
 	retry_put_u24(dst, 1, size - 4)
 	retry_put_u16(dst, base_layout.extensions_length_offset, u16(base_layout.extensions_size + insert))
 
@@ -1493,21 +1689,26 @@ engine_quic_client_hello_retry :: proc(
 		// A fresh ticket age, and the binder over the retry transcript
 		// (RFC 8446 section 4.2.11.2).
 		at := psk_at + insert
+
 		if size - at < 10 {
 			return 0, 0, .Invalid_Retry_Client_Hello
 		}
+
 		age_at := at + 8 + int(hello_u16(dst, at + 6))
+
 		if age_at + 4 > size - RESUMPTION_BINDERS_TAIL {
 			return 0, 0, .Invalid_Retry_Client_Hello
 		}
+
 		age := session_obfuscated_age(session, now)
 		dst[age_at] = u8(age >> 24)
 		dst[age_at + 1] = u8(age >> 16)
 		dst[age_at + 2] = u8(age >> 8)
 		dst[age_at + 3] = u8(age)
-		if !resumption_write_binder(dst[:size], session.psk, [][]u8{transcript[:transcript_size]}) {
+		if !resumption_write_binder(dst[:size], session.psk, [][]u8{ transcript[:transcript_size] }) {
 			return 0, 0, .Invalid_Retry_Client_Hello
 		}
 	}
+
 	return size, transcript_size, nil
 }

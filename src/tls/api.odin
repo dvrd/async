@@ -18,8 +18,6 @@ import "core:sync"
 import "core:time"
 import async_runtime "shared:async/runtime"
 
-
-
 // Error is the common error returned from all TLS calls.
 //
 // A cause has one name in the package: each enum below is one area, and no
@@ -416,7 +414,7 @@ Socket_State :: struct {
 Stream :: io.Stream
 
 // close closes a Socket (`socket_close`) or a Conn (`conn_close`).
-close :: proc{socket_close, conn_close}
+close :: proc{ socket_close, conn_close }
 
 // close will close a Socket, and release related resources.  This will
 // also close the underlying TCP socket.
@@ -429,7 +427,9 @@ socket_close :: proc(socket: ^Socket, max_close_wait := 100 * time.Millisecond) 
 	if sync.atomic_exchange(&socket._state.closed, true) {
 		return
 	}
+
 	orig_err := socket_error(socket)
+
 	switch orig_err {
 	case nil:
 		orig_err = io.Error.Closed
@@ -467,9 +467,11 @@ send :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error) {
 	if !socket._state.handshaked {
 		return 0, io.Error.Closed
 	}
+
 	if err = socket_error(socket); err != nil {
 		return
 	}
+
 	if len(buf) == 0 {
 		return
 	}
@@ -489,14 +491,17 @@ recv :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error) {
 	if !socket._state.handshaked {
 		return 0, io.Error.Closed
 	}
+
 	if err = socket_error(socket); err != nil {
 		return
 	}
+
 	if socket._state.rx_closed == true {
 		return 0, Protocol_Error.Close_Notify
 	}
 
 	l := len(buf)
+
 	if l == 0 {
 		return 0, nil
 	}
@@ -515,6 +520,7 @@ socket_error :: proc(socket: ^Socket) -> (err: Error) {
 	if sync.guard(&socket._state.err_lock) {
 		err = socket._state.err
 	}
+
 	return
 }
 
@@ -538,6 +544,7 @@ socket_set_error :: proc(socket: ^Socket, err: Error) -> Error {
 			socket._state.err = err
 		}
 	}
+
 	return err
 }
 
@@ -554,9 +561,11 @@ stream_proc :: proc(
 	#partial switch mode {
 	case .Read:
 		n_, tls_err := recv(socket, p)
+
 		return i64(n_), to_io_error(tls_err, true)
 	case .Write:
 		n_, tls_err := send(socket, p)
+
 		return i64(n_), to_io_error(tls_err, false)
 	case .Flush:
 		return 0, nil
@@ -564,8 +573,9 @@ stream_proc :: proc(
 		socket_close(socket)
 		return 0, nil
 	case .Query:
-		return io.query_utility({.Read, .Write, .Flush, .Close, .Destroy, .Query})
+		return io.query_utility({ .Read, .Write, .Flush, .Close, .Destroy, .Query })
 	}
+
 	return 0, .Unsupported
 }
 
@@ -690,9 +700,11 @@ dial :: proc(conn: ^Conn, host: string, port: int, config: Config, allocator := 
 	if failure != nil && conn != nil && failure == conn.handshake_error {
 		return handshake_error(failure)
 	}
+
 	if cause, refused := failure.(Client_Error); refused {
 		return client_error(cause)
 	}
+
 	return failure
 }
 
@@ -719,32 +731,42 @@ dial_until :: proc(
 	if conn == nil || conn.phase != .Uninitialized {
 		return General_Error.Invalid_State
 	}
+
 	settings := config
+
 	if settings.server_name == "" {
 		settings.server_name = host
 	}
+
 	if failure := engine_config_validate(settings); failure != .None {
 		return client_error(failure)
 	}
+
 	// Before any socket, as engine_dial: h3 never enters this record stack.
 	if failure := alpn_tcp_rejects_h3(settings.next_protos); failure != .None {
 		return client_error(failure)
 	}
+
 	if settings.handshake_timeout < 0 {
 		return General_Error.Invalid_Config
 	}
 
 	endpoints, resolve_error := net.resolve_endpoints_until(host, port, deadline, allocator = allocator)
+
 	if resolve_error != nil {
 		return dial_network_error(resolve_error)
 	}
+
 	if policy != nil && !policy(host, endpoints.items[:endpoints.count], user) {
 		return General_Error.Address_Refused
 	}
+
 	socket, dial_error := net.dial_tcp_candidates_until(endpoints, deadline)
+
 	if dial_error != nil {
 		return dial_network_error(dial_error)
 	}
+
 	if !dial_close_on_exec(socket) {
 		return net.Dial_Error.Unknown
 	}
@@ -752,13 +774,16 @@ dial_until :: proc(
 	// client overwrites Conn, so the socket goes in after wrapping the stable
 	// embedded adapter, as engine_dial does.
 	underlying := tcp_transport(&conn.tcp)
+
 	if failure := engine_client(conn, underlying, settings, allocator); failure != .None {
 		net.close(socket)
 		return client_error(failure)
 	}
+
 	conn.tcp = {
 		socket = socket,
 	}
+
 	if failure := engine_handshake_until(conn, deadline); failure != nil {
 		engine_close(conn)
 		return handshake_error(failure)
@@ -791,6 +816,7 @@ dial_network_error :: proc(failure: net.Network_Error) -> Error {
 			return net.Dial_Error.Timeout
 		}
 	}
+
 	return General_Error.Name_Resolution_Failed
 }
 
@@ -819,12 +845,14 @@ read :: proc(conn: ^Conn, dst: []u8) -> (received: int, err: Error) {
 	if failure == nil {
 		return
 	}
+
 	if conn != nil && failure == conn.handshake_error {
 		// The transfer ran the handshake, and it failed.
 		err = handshake_error(failure)
 	} else {
 		err = failed(socket_recv_error(conn, failure))
 	}
+
 	return
 }
 
@@ -838,6 +866,7 @@ write :: proc(conn: ^Conn, src: []u8) -> (written: int, err: Error) {
 		// The transfer ran the handshake, and it failed.
 		return written, failed(socket_handshake_error(failure))
 	}
+
 	return written, io_error(failure)
 }
 
@@ -877,9 +906,11 @@ conn_error :: proc(conn: ^Conn) -> Error {
 	if conn == nil {
 		return General_Error.Invalid_State
 	}
+
 	if conn.handshake_error != nil {
 		return handshake_error(conn.handshake_error)
 	}
+
 	return io_error(conn.application.failure)
 }
 
@@ -891,9 +922,11 @@ handshake_error :: proc(failure: Error) -> Error {
 	if failure == nil {
 		return nil
 	}
+
 	if failure == .Unexpected_Extension {
 		return Protocol_Error.Unsupported_Extension
 	}
+
 	return failed(socket_handshake_error(failure))
 }
 
@@ -903,6 +936,7 @@ io_error :: proc(failure: Error) -> Error {
 	if failure == nil {
 		return nil
 	}
+
 	return failed(socket_io_error(failure))
 }
 
@@ -913,6 +947,7 @@ failed :: proc(err: Error) -> Error {
 	if err == nil {
 		return Protocol_Error.Internal_Error
 	}
+
 	return err
 }
 
@@ -930,6 +965,7 @@ client_error :: proc(failure: Client_Error) -> Error {
 	case .Invalid_Timeout, .Invalid_ALPN, .Invalid_Client_Certificate, .Invalid_Offer:
 		return General_Error.Invalid_Config
 	}
+
 	return General_Error.Invalid_Config
 }
 
@@ -954,6 +990,7 @@ transport_error :: proc(failure: net.Network_Error) -> Error {
 		// A deadline the transport could not set.
 		return General_Error.Deadline_Unsupported
 	}
+
 	return failed(socket_transport_error(failure))
 }
 
@@ -993,10 +1030,12 @@ async_cancel_handshake :: proc(conn: ^Async_Conn) -> Error {
 @(require_results)
 async_failure :: proc(conn: ^Async_Conn) -> Error {
 	failure := engine_async_failure(conn)
+
 	if failure != nil && conn != nil && failure == conn.protocol.handshake_error {
 		// The connection failed as its handshake did.
 		return failed(socket_handshake_error(failure))
 	}
+
 	return io_error(failure)
 }
 
@@ -1074,6 +1113,7 @@ async_handshake_error :: proc(op: ^Async_Handshake_Operation) -> Error {
 	if op.result != nil {
 		return handshake_error(op.result)
 	}
+
 	return transport_error(op.err)
 }
 
@@ -1083,6 +1123,7 @@ server_async_handshake_error :: proc(op: ^Server_Async_Handshake_Operation) -> E
 	if op.result != nil {
 		return server_async_failure_error(op.result)
 	}
+
 	return transport_error(op.err)
 }
 
@@ -1096,6 +1137,7 @@ server_async_init_error :: proc(failure: Server_Async_Init_Error) -> Error {
 	case .Invalid_Config:
 		return General_Error.Invalid_Config
 	}
+
 	return Protocol_Error.Internal_Error
 }
 
@@ -1112,6 +1154,7 @@ server_async_failure_error :: proc(failure: Error) -> Error {
 		// The alert the peer sent.
 		return failure
 	}
+
 	switch failure {
 	case .Handshake_Timeout:
 		// The deadline passed: the caller's is_timeout tells it apart from
@@ -1125,9 +1168,11 @@ server_async_failure_error :: proc(failure: Error) -> Error {
 	     .Invalid_Change_Cipher_Spec_Length, .Plaintext_HTTP:
 		return Protocol_Error.Unexpected_Message
 	}
+
 	// Any other record could not be opened or sealed.
 	if _, record := failure.(Record_Error); record {
 		return Protocol_Error.Bad_Record_Mac
 	}
+
 	return failed(server_handshake_error(failure))
 }

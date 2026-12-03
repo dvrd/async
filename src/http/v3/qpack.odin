@@ -51,22 +51,28 @@ encoder_init :: proc(
 	if enc == nil {
 		return .Invalid_Config
 	}
+
 	if error := limits_validate(limits); error != nil {
 		return error
 	}
+
 	if peer_blocked < 0 || peer_blocked > limits.max_blocked_streams {
 		return .Invalid_Config
 	}
+
 	if max_capacity > limits.max_table_capacity {
 		return .Invalid_Config
 	}
+
 	table: Table
 	if error := table_init(&table, entries, storage, max_capacity, limits.max_string_bytes); error != nil {
 		return error
 	}
+
 	for &ref in refs {
 		ref = {}
 	}
+
 	enc^ = Encoder {
 		table             = table,
 		peer_max_capacity = u64(max_capacity),
@@ -75,6 +81,7 @@ encoder_init :: proc(
 		limits            = limits,
 		ready             = true,
 	}
+
 	return {}
 }
 
@@ -90,24 +97,31 @@ decoder_init :: proc(
 	if dec == nil {
 		return .Invalid_Config
 	}
+
 	if error := limits_validate(limits); error != nil {
 		return error
 	}
+
 	if len(blocked) > limits.max_blocked_streams {
 		return .Invalid_Config
 	}
+
 	if max_capacity > limits.max_table_capacity {
 		return .Invalid_Config
 	}
+
 	table: Table
 	if error := table_init(&table, entries, storage, max_capacity, limits.max_string_bytes); error != nil {
 		return error
 	}
+
 	for &slot in blocked {
 		slot = {}
 	}
+
 	section: u64
 	set := false
+
 	if value, ok := max_field_section.?; ok {
 		if value > limits.max_field_section_size {
 			return .Invalid_Config
@@ -116,6 +130,7 @@ decoder_init :: proc(
 		section = value
 		set = true
 	}
+
 	dec^ = Decoder {
 		table             = table,
 		blocked           = blocked,
@@ -124,6 +139,7 @@ decoder_init :: proc(
 		limits            = limits,
 		ready             = true,
 	}
+
 	return {}
 }
 
@@ -234,18 +250,24 @@ prefix_decode :: proc(
 	scope: Error_Scope,
 ) {
 	encoded, first, decoded := integer_decode(src, 8, MAX_VARINT, limits.max_integer_octets)
+
 	if decoded != nil {
 		return 0, 0, 0, decoded, .None
 	}
+
 	required, ric_error, ric_error_scope := qpack_decode_required(encoded, total, max_capacity)
+
 	if ric_error != nil {
 		return 0, 0, 0, ric_error, ric_error_scope
 	}
+
 	ric = required
 	delta, second, delta_error := integer_decode(src[first:], 7, MAX_VARINT, limits.max_integer_octets)
+
 	if delta_error != nil {
 		return 0, 0, 0, delta_error, .None
 	}
+
 	if src[first] & 0x80 != 0 {
 		if ric <= delta {
 			return 0, 0, 0, connection_error(.Qpack_Decompression_Failed)
@@ -259,6 +281,7 @@ prefix_decode :: proc(
 
 		base = ric + delta
 	}
+
 	return ric, base, first + second, {}, .None
 }
 
@@ -400,6 +423,7 @@ represent :: proc(
 	if len(src) == 0 {
 		return {}, .Need_Input, .None
 	}
+
 	head := src[0]
 	cursor := 0
 	name_from := Name_From.Literal
@@ -584,6 +608,7 @@ represent :: proc(
 		absolute  = absolute,
 		table_ref = table_ref,
 	}
+
 	if !apply {
 		return line, {}, .None
 	}
@@ -591,6 +616,7 @@ represent :: proc(
 	if at > len(storage) || name_len > len(storage) - at || value_len > (len(storage) - at) - name_len {
 		return {}, .Destination_Undersized, .None
 	}
+
 	name, value: string
 	if name_from == .Literal {
 		decoded, _, decoded_error := string_decode_valid(storage[at:at + name_len], src[name_at:], 3, limits)
@@ -609,6 +635,7 @@ represent :: proc(
 
 		name = copied
 	}
+
 	if value_literal {
 		decoded, _, decoded_error := string_decode_valid(
 			storage[at + name_len:at + name_len + value_len],
@@ -631,11 +658,13 @@ represent :: proc(
 
 		value = copied
 	}
+
 	line.field = Field {
 		name          = name,
 		value         = value,
 		never_indexed = never,
 	}
+
 	return line, {}, .None
 }
 
@@ -752,6 +781,7 @@ walk_fields :: proc(
 		at = line.at_next
 		off += line.consumed
 	}
+
 	return count, at, min_abs, required, {}, .None
 }
 
@@ -786,13 +816,17 @@ block_decode :: proc(
 	if dec == nil || !dec.ready || !dec.table.ready {
 		return 0, 0, 0, false, .Invalid_Config, .None
 	}
+
 	ric, base, prefix, decoded, decoded_scope := prefix_decode(src, dec.table.max_capacity, dec.table.insert_count, dec.limits)
+
 	if decoded != nil {
 		return 0, 0, 0, false, as_qpack(decoded, decoded_scope, complete, .Qpack_Decompression_Failed)
 	}
+
 	if ric > dec.table.insert_count {
 		return 0, 0, 0, false, block_wait(dec, stream_id)
 	}
+
 	body := src[prefix:]
 	measured, need, _, required, walked, walked_scope := walk_fields(
 		&dec.table,
@@ -808,18 +842,23 @@ block_decode :: proc(
 	if walked != nil {
 		return 0, 0, 0, false, as_qpack(walked, walked_scope, complete, .Qpack_Decompression_Failed)
 	}
+
 	if !complete {
 		return 0, 0, 0, false, .Need_Input, .None
 	}
+
 	if required > ric {
 		return 0, 0, 0, false, connection_error(.Qpack_Decompression_Failed)
 	}
+
 	if measured > len(fields) || need > len(storage) {
 		return 0, 0, 0, false, .Destination_Undersized, .None
 	}
+
 	if need > 0 && bytes.alias(storage[:need], src) {
 		return 0, 0, 0, false, .Overlapping_Buffers, .None
 	}
+
 	wrote, stored_bytes, _, _, applied, applied_scope := walk_fields(
 		&dec.table,
 		body,
@@ -834,9 +873,11 @@ block_decode :: proc(
 	if applied != nil {
 		return 0, 0, 0, false, as_qpack(applied, applied_scope, true, .Qpack_Decompression_Failed)
 	}
+
 	if wrote != measured || stored_bytes != need {
 		return 0, 0, 0, false, connection_error(.Qpack_Decompression_Failed)
 	}
+
 	blocked_clear(dec.blocked, stream_id)
 	return wrote, stored_bytes, len(src), ric != 0, {}, .None
 }
@@ -889,22 +930,22 @@ choose_rep :: proc(table: ^Table, known: u64, field: Field, free_ref, allow_unac
 	dyn_full, dyn_name, found_full, found_name := table_find(table, field.name, field.value)
 
 	if !field.never_indexed && full >= 0 {
-		return Rep{kind = .Static_Full, index = u64(full)}
+		return Rep{ kind = .Static_Full, index = u64(full) }
 	}
 
 	if !field.never_indexed && found_full && free_ref && (dyn_full < known || allow_unacked) {
-		return Rep{kind = .Dynamic_Full, absolute = dyn_full, table_ref = true}
+		return Rep{ kind = .Dynamic_Full, absolute = dyn_full, table_ref = true }
 	}
 
 	if name_only >= 0 {
-		return Rep{kind = .Lit_Static, index = u64(name_only), never = field.never_indexed}
+		return Rep{ kind = .Lit_Static, index = u64(name_only), never = field.never_indexed }
 	}
 
 	if found_name && free_ref && (dyn_name < known || allow_unacked) {
-		return Rep{kind = .Lit_Dynamic, absolute = dyn_name, table_ref = true, never = field.never_indexed}
+		return Rep{ kind = .Lit_Dynamic, absolute = dyn_name, table_ref = true, never = field.never_indexed }
 	}
 
-	return Rep{kind = .Lit_Both, never = field.never_indexed}
+	return Rep{ kind = .Lit_Both, never = field.never_indexed }
 }
 
 rep_size :: proc(limits: Limits, field: Field, rep: Rep, base: u64, huffman: bool) -> (int, Error) {
@@ -1245,6 +1286,7 @@ stage_pair :: proc(scratch: []u8, name, value: string) -> (string, string, Error
 
 	name_bytes := transmute([]u8)name
 	value_bytes := transmute([]u8)value
+
 	if nbytes > 0 &&
 	   (len(name_bytes) > 0 && bytes.alias(name_bytes, scratch[:nbytes]) ||
 			   len(value_bytes) > 0 && bytes.alias(value_bytes, scratch[:nbytes])) {
@@ -1679,9 +1721,13 @@ decoder_one :: proc(enc: ^Encoder, src: []u8, limits: Limits) -> (int, Error, Er
 		return 0, decoded, .None
 	}
 
-	if increment == 0 ||
-	   enc.known_received > enc.table.insert_count ||
-	   increment > enc.table.insert_count - enc.known_received {
+	if increment == 0 { return 0, connection_error(.Qpack_Decoder_Stream_Error) }
+
+	if enc.known_received > enc.table.insert_count {
+		return 0, connection_error(.Qpack_Decoder_Stream_Error)
+	}
+
+	if increment > enc.table.insert_count - enc.known_received {
 		return 0, connection_error(.Qpack_Decoder_Stream_Error)
 	}
 
@@ -1744,9 +1790,11 @@ Qpack_Config :: struct {
 	table_capacity:  u32,
 	blocked_streams: int,
 }
+
 Qpack_Stats :: struct {
 	encoded_inserts, decoded_inserts, blocked_sections, section_acks, cancellations: u64,
 }
+
 Qpack_Transport :: struct {
 	config:                                Qpack_Config,
 	allocator:                             mem.Allocator,
@@ -1766,6 +1814,7 @@ Qpack_Transport :: struct {
 	reported_inserts:                      u64,
 	stats:                                 Qpack_Stats,
 }
+
 QPACK_PENDING_LIMIT :: 2 * int(DEFAULT_LIMITS.max_string_bytes) + 128
 
 qpack_pending_limit :: proc(max_string_bytes: u32) -> int {
@@ -1779,6 +1828,7 @@ qpack_config_valid :: proc(config: Qpack_Config) -> bool {
 		config.blocked_streams <= MAX_BLOCKED_STREAMS \
 	)
 }
+
 qpack_transport_destroy :: proc(q: ^Qpack_Transport) {
 	if q == nil {
 		return
@@ -1798,6 +1848,7 @@ qpack_transport_destroy :: proc(q: ^Qpack_Transport) {
 
 	q^ = {}
 }
+
 // max_field_section is what this endpoint advertises in
 // SETTINGS_MAX_FIELD_SECTION_SIZE, max_field_bytes the octets one name or
 // value may hold and max_fields the fields of one section (zero is the
@@ -1905,6 +1956,7 @@ qpack_transport_init :: proc(
 		limits.max_fields = max_fields
 		limits.max_encoded_block_bytes = max(limits.max_encoded_block_bytes, u32(min(max_field_section + 16 * u64(max_fields) + 64, u64(max(u32)))))
 	}
+
 	decoder_error := decoder_init(
 		dec,
 		q.decoder_entries,
@@ -1924,6 +1976,7 @@ qpack_transport_init :: proc(
 
 	return {}
 }
+
 // Bytes accepted by Core have independent retention, so their queue prefix can
 // be reused even while QUIC is waiting for the peer to acknowledge delivery.
 qpack_out_room :: proc(out: ^Out_Stream, amount: int) -> bool {
@@ -1939,6 +1992,7 @@ qpack_out_room :: proc(out: ^Out_Stream, amount: int) -> bool {
 
 	return amount <= len(out.data) - out.n
 }
+
 qpack_peer_settings :: proc(q: ^Qpack_Transport, enc: ^Encoder, out: ^Out_Stream, peer: Peer_Settings) -> (Error, Error_Scope) {
 	if !q.ready || q.peer_settings {
 		return connection_error(.H3_Settings_Error)
@@ -1996,6 +2050,7 @@ qpack_peer_settings :: proc(q: ^Qpack_Transport, enc: ^Encoder, out: ^Out_Stream
 
 	return {}, .None
 }
+
 qpack_sensitive :: proc(name: string) -> bool {
 	return(
 		strings.equal_fold(name, "authorization") ||
@@ -2004,6 +2059,7 @@ qpack_sensitive :: proc(name: string) -> bool {
 		strings.equal_fold(name, "set-cookie") \
 	)
 }
+
 qpack_prepare_fields :: proc(q: ^Qpack_Transport, enc: ^Encoder, out: ^Out_Stream, fields: []Field) -> Error {
 	for &field in fields {
 		field.never_indexed = field.never_indexed || qpack_sensitive(field.name)
@@ -2047,6 +2103,7 @@ qpack_prepare_fields :: proc(q: ^Qpack_Transport, enc: ^Encoder, out: ^Out_Strea
 
 	return {}
 }
+
 qpack_ack_section :: proc(q: ^Qpack_Transport, out: ^Out_Stream, id: u64) -> Error {
 	if !qpack_out_room(out, 16) {
 		return .Destination_Undersized
@@ -2063,6 +2120,7 @@ qpack_ack_section :: proc(q: ^Qpack_Transport, out: ^Out_Stream, id: u64) -> Err
 
 	return {}
 }
+
 qpack_cancel_section :: proc(q: ^Qpack_Transport, dec: ^Decoder, out: ^Out_Stream, id: u64) -> Error {
 	if !qpack_out_room(out, 16) {
 		return .Destination_Undersized
@@ -2079,6 +2137,7 @@ qpack_cancel_section :: proc(q: ^Qpack_Transport, dec: ^Decoder, out: ^Out_Strea
 
 	return {}
 }
+
 qpack_feed_encoder :: proc(q: ^Qpack_Transport, dec: ^Decoder, out: ^Out_Stream, fragment: []u8) -> (int, Error, Error_Scope) {
 	drain_error, drain_error_scope := qpack_drain_encoder(q, dec, out)
 
@@ -2106,6 +2165,7 @@ qpack_feed_encoder :: proc(q: ^Qpack_Transport, dec: ^Decoder, out: ^Out_Stream,
 
 	return amount, qpack_drain_encoder(q, dec, out)
 }
+
 qpack_drain_encoder :: proc(q: ^Qpack_Transport, dec: ^Decoder, out: ^Out_Stream) -> (Error, Error_Scope) {
 	at := 0
 
@@ -2205,6 +2265,7 @@ huffman_error :: proc(error: hpack.Error) -> Error {
 	if error == nil {
 		return {}
 	}
+
 	#partial switch error.(hpack.HPACK_Error) or_else .None {
 	case .Invalid_Config:
 		return .Invalid_Config
@@ -2227,6 +2288,7 @@ integer_error :: proc(error: hpack.Error) -> Error {
 	if error == nil {
 		return {}
 	}
+
 	#partial switch error.(hpack.HPACK_Error) or_else .None {
 	case .Need_Input:
 		return .Need_Input
@@ -2316,6 +2378,7 @@ string_parse_valid :: proc(
 	if length_prefix < 1 || length_prefix > 7 {
 		return nil, false, 0, 0, .Invalid_Config
 	}
+
 	wire, prefix, decoded := integer_decode(
 		src,
 		length_prefix,
@@ -2325,13 +2388,16 @@ string_parse_valid :: proc(
 	if decoded != nil {
 		return nil, false, 0, 0, decoded
 	}
+
 	if wire > u64(len(src) - prefix) {
 		return nil, false, 0, 0, .Need_Input
 	}
+
 	consumed = prefix + int(wire)
 	if u64(consumed) > u64(limits.max_encoded_block_bytes) {
 		return nil, false, 0, 0, .Limit_Exceeded
 	}
+
 	payload = src[prefix:consumed]
 	huffman = (src[0] >> uint(length_prefix)) & 1 == 1
 	plain = len(payload)
@@ -2346,6 +2412,7 @@ string_parse_valid :: proc(
 	} else if u64(plain) > u64(limits.max_string_bytes) {
 		return nil, false, 0, 0, .Limit_Exceeded
 	}
+
 	return
 }
 
@@ -2366,24 +2433,30 @@ string_decode_valid :: proc(
 	error: Error,
 ) {
 	payload, huffman, plain, total, parsed := string_parse_valid(src, length_prefix, limits)
+
 	if parsed != nil {
 		return "", 0, parsed
 	}
+
 	if len(dst) < plain {
 		return "", 0, .Destination_Undersized
 	}
+
 	if plain > 0 && bytes.alias(dst[:plain], src[:total]) {
 		return "", 0, .Overlapping_Buffers
 	}
+
 	if huffman {
 		_, wrote := hpack.huffman_decode(dst[:plain], payload, limits.max_string_bytes)
 
 		if wrote != nil {
 			return "", 0, huffman_error(wrote)
 		}
+
 	} else {
 		copy(dst[:plain], payload)
 	}
+
 	return string(dst[:plain]), total, {}
 }
 
@@ -2401,6 +2474,7 @@ string_plan :: proc(
 	if u64(len(src)) > u64(limits.max_string_bytes) {
 		return 0, 0, .Limit_Exceeded
 	}
+
 	payload = len(src)
 	if huffman {
 		size, encoded := hpack.huffman_encoded_size(src, limits.max_string_bytes)
@@ -2411,20 +2485,25 @@ string_plan :: proc(
 
 		payload = size
 	}
+
 	if u64(payload) > u64(limits.max_encoded_block_bytes) {
 		return 0, 0, .Limit_Exceeded
 	}
+
 	prefix_error: Error
 	prefix, prefix_error = integer_encoded_size(u64(payload), length_prefix)
 	if prefix_error != nil {
 		return 0, 0, prefix_error
 	}
+
 	if prefix > int(limits.max_integer_octets) {
 		return 0, 0, .Limit_Exceeded
 	}
+
 	if u64(prefix + payload) > u64(limits.max_encoded_block_bytes) {
 		return 0, 0, .Limit_Exceeded
 	}
+
 	return
 }
 
@@ -2452,39 +2531,53 @@ string_encode_valid :: proc(
 	if length_prefix < 1 || length_prefix > 7 {
 		return 0, .Invalid_Config
 	}
+
 	hbit := u8(1) << uint(length_prefix)
+
 	if u64(leading) & ((u64(1) << uint(length_prefix)) - 1) != 0 || leading & hbit != 0 {
 		return 0, .Invalid_Config
 	}
+
 	src := transmute([]u8)value
 	prefix, payload, planned := string_plan(src, length_prefix, huffman, limits)
+
 	if planned != nil {
 		return 0, planned
 	}
+
 	total := prefix + payload
+
 	if len(dst) < total {
 		return 0, .Destination_Undersized
 	}
+
 	if payload > 0 && bytes.alias(dst[:total], src) {
 		return 0, .Overlapping_Buffers
 	}
+
 	flag := leading
+
 	if huffman {
 		flag |= hbit
 	}
+
 	wrote, encoded := integer_encode(dst[:prefix], u64(payload), length_prefix, flag)
+
 	if encoded != nil || wrote != prefix {
 		return 0, encoded
 	}
+
 	if huffman {
 		_, body := hpack.huffman_encode(dst[prefix:total], src, limits.max_string_bytes)
 
 		if body != nil {
 			return 0, huffman_error(body)
 		}
+
 	} else if payload > 0 {
 		copy(dst[prefix:total], src)
 	}
+
 	return total, {}
 }
 
@@ -2554,7 +2647,6 @@ string_encode :: proc(
 
 	return string_encode_valid(dst, value, length_prefix, leading, huffman, limits)
 }
-
 
 // Caller-owned QPACK dynamic table. entries is a ring; bytes holds name and
 // value octets in eviction order. Strings returned by table_field alias bytes
@@ -2677,6 +2769,7 @@ entry_cost :: proc(name_len, value_len: int) -> (u32, bool) {
 
 	return u32(sum + 32), true
 }
+
 table_live_entry :: proc(table: ^Table, nth_oldest: int) -> Entry {
 	return table.entries[(table.oldest + nth_oldest) % len(table.entries)]
 }
@@ -2785,6 +2878,7 @@ table_plan :: proc(
 		absolute += 1
 		evict += 1
 	}
+
 	return evict, {}
 }
 
@@ -2798,16 +2892,21 @@ table_set_capacity :: proc(
 	if table == nil || !table.ready {
 		return .Invalid_Config
 	}
+
 	if capacity > table.max_capacity {
 		return .Limit_Exceeded
 	}
+
 	evict, error := table_plan(table, 0, capacity, known_received, refs, enforce)
+
 	if error != nil {
 		return error
 	}
+
 	for _ in 0 ..< evict {
 		table_evict_one(table)
 	}
+
 	table.capacity = capacity
 	return {}
 }
@@ -2826,46 +2925,68 @@ table_insert :: proc(
 	if table == nil || !table.ready {
 		return .Invalid_Config
 	}
+
 	if len(name) > int(table.max_name) || len(value) > int(table.max_name) {
 		return .Limit_Exceeded
 	}
+
 	cost, ok := entry_cost(len(name), len(value))
+
 	if !ok {
 		return .Invalid_Input
 	}
+
 	if cost > table.capacity {
 		return .Limit_Exceeded
 	}
+
 	evict, error := table_plan(table, cost, table.capacity, known_received, refs, enforce)
+
 	if error != nil {
 		return error
 	}
+
 	freed := 0
+
 	for nth in 0 ..< evict {
 		entry := table_live_entry(table, nth)
 		freed += int(entry.name_len + entry.value_len)
 	}
+
 	nbytes := len(name) + len(value)
+
 	if table.used - freed + nbytes > len(table.bytes) {
 		return .Limit_Exceeded
 	}
+
 	if table.live - evict + 1 > len(table.entries) {
 		return .Limit_Exceeded
 	}
+
 	if len(scratch) < nbytes {
 		return .Destination_Undersized
 	}
+
 	if staged && nbytes > 0 && bytes.alias(scratch[:nbytes], table.bytes) {
 		return .Overlapping_Buffers
 	}
+
 	stable_name := name
 	stable_value := value
+
 	if !staged {
 		name_bytes := transmute([]u8)name
 		value_bytes := transmute([]u8)value
-		if (len(name_bytes) > 0 && bytes.alias(name_bytes, scratch[:nbytes])) ||
-		   (len(value_bytes) > 0 && bytes.alias(value_bytes, scratch[:nbytes])) ||
-		   (nbytes > 0 && bytes.alias(scratch[:nbytes], table.bytes)) {
+
+		if (len(name_bytes) > 0 && bytes.alias(name_bytes, scratch[:nbytes])) {
+			return .Overlapping_Buffers
+		}
+
+		if (len(value_bytes) > 0 && bytes.alias(value_bytes, scratch[:nbytes])) {
+			return .Overlapping_Buffers
+		}
+
+		if (nbytes > 0 && bytes.alias(scratch[:nbytes], table.bytes)) {
 			return .Overlapping_Buffers
 		}
 
@@ -2874,9 +2995,11 @@ table_insert :: proc(
 		stable_name = string(scratch[:len(name)])
 		stable_value = string(scratch[len(name):nbytes])
 	}
+
 	for _ in 0 ..< evict {
 		table_evict_one(table)
 	}
+
 	// Evicted octets are reclaimed only when the tail has no room. Storage of
 	// twice the capacity (qpack_transport_init) makes that once per capacity
 	// of inserted octets, so a peer cannot buy a move of the whole table with
@@ -2889,15 +3012,18 @@ table_insert :: proc(
 	copy(table.bytes[off:], stable_name)
 	copy(table.bytes[off + len(stable_name):], stable_value)
 	index := 0
+
 	if len(table.entries) > 0 {
 		index = (table.oldest + table.live) % len(table.entries)
 	}
+
 	table.entries[index] = Entry {
 		name_off  = u32(off),
 		name_len  = u32(len(name)),
 		value_off = u32(off + len(name)),
 		value_len = u32(len(value)),
 	}
+
 	table.used += nbytes
 	table.size += cost
 	table.live += 1
@@ -2910,105 +3036,105 @@ table_insert :: proc(
 
 @(rodata)
 STATIC_TABLE := [?]Field {
-	{":authority", "", false},
-	{":path", "/", false},
-	{"age", "0", false},
-	{"content-disposition", "", false},
-	{"content-length", "0", false},
-	{"cookie", "", false},
-	{"date", "", false},
-	{"etag", "", false},
-	{"if-modified-since", "", false},
-	{"if-none-match", "", false},
-	{"last-modified", "", false},
-	{"link", "", false},
-	{"location", "", false},
-	{"referer", "", false},
-	{"set-cookie", "", false},
-	{":method", "CONNECT", false},
-	{":method", "DELETE", false},
-	{":method", "GET", false},
-	{":method", "HEAD", false},
-	{":method", "OPTIONS", false},
-	{":method", "POST", false},
-	{":method", "PUT", false},
-	{":scheme", "http", false},
-	{":scheme", "https", false},
-	{":status", "103", false},
-	{":status", "200", false},
-	{":status", "304", false},
-	{":status", "404", false},
-	{":status", "503", false},
-	{"accept", "*/*", false},
-	{"accept", "application/dns-message", false},
-	{"accept-encoding", "gzip, deflate, br", false},
-	{"accept-ranges", "bytes", false},
-	{"access-control-allow-headers", "cache-control", false},
-	{"access-control-allow-headers", "content-type", false},
-	{"access-control-allow-origin", "*", false},
-	{"cache-control", "max-age=0", false},
-	{"cache-control", "max-age=2592000", false},
-	{"cache-control", "max-age=604800", false},
-	{"cache-control", "no-cache", false},
-	{"cache-control", "no-store", false},
-	{"cache-control", "public, max-age=31536000", false},
-	{"content-encoding", "br", false},
-	{"content-encoding", "gzip", false},
-	{"content-type", "application/dns-message", false},
-	{"content-type", "application/javascript", false},
-	{"content-type", "application/json", false},
-	{"content-type", "application/x-www-form-urlencoded", false},
-	{"content-type", "image/gif", false},
-	{"content-type", "image/jpeg", false},
-	{"content-type", "image/png", false},
-	{"content-type", "text/css", false},
-	{"content-type", "text/html; charset=utf-8", false},
-	{"content-type", "text/plain", false},
-	{"content-type", "text/plain;charset=utf-8", false},
-	{"range", "bytes=0-", false},
-	{"strict-transport-security", "max-age=31536000", false},
-	{"strict-transport-security", "max-age=31536000; includesubdomains", false},
-	{"strict-transport-security", "max-age=31536000; includesubdomains; preload", false},
-	{"vary", "accept-encoding", false},
-	{"vary", "origin", false},
-	{"x-content-type-options", "nosniff", false},
-	{"x-xss-protection", "1; mode=block", false},
-	{":status", "100", false},
-	{":status", "204", false},
-	{":status", "206", false},
-	{":status", "302", false},
-	{":status", "400", false},
-	{":status", "403", false},
-	{":status", "421", false},
-	{":status", "425", false},
-	{":status", "500", false},
-	{"accept-language", "", false},
-	{"access-control-allow-credentials", "FALSE", false},
-	{"access-control-allow-credentials", "TRUE", false},
-	{"access-control-allow-headers", "*", false},
-	{"access-control-allow-methods", "get", false},
-	{"access-control-allow-methods", "get, post, options", false},
-	{"access-control-allow-methods", "options", false},
-	{"access-control-expose-headers", "content-length", false},
-	{"access-control-request-headers", "content-type", false},
-	{"access-control-request-method", "get", false},
-	{"access-control-request-method", "post", false},
-	{"alt-svc", "clear", false},
-	{"authorization", "", false},
-	{"content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'", false},
-	{"early-data", "1", false},
-	{"expect-ct", "", false},
-	{"forwarded", "", false},
-	{"if-range", "", false},
-	{"origin", "", false},
-	{"purpose", "prefetch", false},
-	{"server", "", false},
-	{"timing-allow-origin", "*", false},
-	{"upgrade-insecure-requests", "1", false},
-	{"user-agent", "", false},
-	{"x-forwarded-for", "", false},
-	{"x-frame-options", "deny", false},
-	{"x-frame-options", "sameorigin", false},
+	{ ":authority", "", false },
+	{ ":path", "/", false },
+	{ "age", "0", false },
+	{ "content-disposition", "", false },
+	{ "content-length", "0", false },
+	{ "cookie", "", false },
+	{ "date", "", false },
+	{ "etag", "", false },
+	{ "if-modified-since", "", false },
+	{ "if-none-match", "", false },
+	{ "last-modified", "", false },
+	{ "link", "", false },
+	{ "location", "", false },
+	{ "referer", "", false },
+	{ "set-cookie", "", false },
+	{ ":method", "CONNECT", false },
+	{ ":method", "DELETE", false },
+	{ ":method", "GET", false },
+	{ ":method", "HEAD", false },
+	{ ":method", "OPTIONS", false },
+	{ ":method", "POST", false },
+	{ ":method", "PUT", false },
+	{ ":scheme", "http", false },
+	{ ":scheme", "https", false },
+	{ ":status", "103", false },
+	{ ":status", "200", false },
+	{ ":status", "304", false },
+	{ ":status", "404", false },
+	{ ":status", "503", false },
+	{ "accept", "*/*", false },
+	{ "accept", "application/dns-message", false },
+	{ "accept-encoding", "gzip, deflate, br", false },
+	{ "accept-ranges", "bytes", false },
+	{ "access-control-allow-headers", "cache-control", false },
+	{ "access-control-allow-headers", "content-type", false },
+	{ "access-control-allow-origin", "*", false },
+	{ "cache-control", "max-age=0", false },
+	{ "cache-control", "max-age=2592000", false },
+	{ "cache-control", "max-age=604800", false },
+	{ "cache-control", "no-cache", false },
+	{ "cache-control", "no-store", false },
+	{ "cache-control", "public, max-age=31536000", false },
+	{ "content-encoding", "br", false },
+	{ "content-encoding", "gzip", false },
+	{ "content-type", "application/dns-message", false },
+	{ "content-type", "application/javascript", false },
+	{ "content-type", "application/json", false },
+	{ "content-type", "application/x-www-form-urlencoded", false },
+	{ "content-type", "image/gif", false },
+	{ "content-type", "image/jpeg", false },
+	{ "content-type", "image/png", false },
+	{ "content-type", "text/css", false },
+	{ "content-type", "text/html; charset=utf-8", false },
+	{ "content-type", "text/plain", false },
+	{ "content-type", "text/plain;charset=utf-8", false },
+	{ "range", "bytes=0-", false },
+	{ "strict-transport-security", "max-age=31536000", false },
+	{ "strict-transport-security", "max-age=31536000; includesubdomains", false },
+	{ "strict-transport-security", "max-age=31536000; includesubdomains; preload", false },
+	{ "vary", "accept-encoding", false },
+	{ "vary", "origin", false },
+	{ "x-content-type-options", "nosniff", false },
+	{ "x-xss-protection", "1; mode=block", false },
+	{ ":status", "100", false },
+	{ ":status", "204", false },
+	{ ":status", "206", false },
+	{ ":status", "302", false },
+	{ ":status", "400", false },
+	{ ":status", "403", false },
+	{ ":status", "421", false },
+	{ ":status", "425", false },
+	{ ":status", "500", false },
+	{ "accept-language", "", false },
+	{ "access-control-allow-credentials", "FALSE", false },
+	{ "access-control-allow-credentials", "TRUE", false },
+	{ "access-control-allow-headers", "*", false },
+	{ "access-control-allow-methods", "get", false },
+	{ "access-control-allow-methods", "get, post, options", false },
+	{ "access-control-allow-methods", "options", false },
+	{ "access-control-expose-headers", "content-length", false },
+	{ "access-control-request-headers", "content-type", false },
+	{ "access-control-request-method", "get", false },
+	{ "access-control-request-method", "post", false },
+	{ "alt-svc", "clear", false },
+	{ "authorization", "", false },
+	{ "content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'", false },
+	{ "early-data", "1", false },
+	{ "expect-ct", "", false },
+	{ "forwarded", "", false },
+	{ "if-range", "", false },
+	{ "origin", "", false },
+	{ "purpose", "prefetch", false },
+	{ "server", "", false },
+	{ "timing-allow-origin", "*", false },
+	{ "upgrade-insecure-requests", "1", false },
+	{ "user-agent", "", false },
+	{ "x-forwarded-for", "", false },
+	{ "x-frame-options", "deny", false },
+	{ "x-frame-options", "sameorigin", false },
 }
 
 STATIC_COUNT :: len(STATIC_TABLE)

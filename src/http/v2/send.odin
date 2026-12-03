@@ -9,10 +9,12 @@ Send_Header_Options :: struct {
 	use_huffman: bool,
 	indexing:    hpack.Indexing,
 }
+
 DEFAULT_SEND_HEADER_OPTIONS :: Send_Header_Options {
 	use_huffman = true,
 	indexing    = .Incremental,
 }
+
 @(private)
 Send_State :: struct {
 	cursor_id:                 u32,
@@ -28,6 +30,7 @@ Send_State :: struct {
 	// (receive_window_update_free).
 	data_frames:               u64,
 }
+
 @(private)
 Send_Stream_State :: struct {
 	offset:       int,
@@ -43,6 +46,7 @@ connection_send_stats :: proc(c: ^Connection) -> (Send_Stats, bool) {
 
 	return send_pool_stats(c._state._send._pool)
 }
+
 // Client ordinary request+header admission is one compression transaction. No
 // wire ID, message or lifetime is consumed on any rejection.
 connection_open :: proc(
@@ -57,43 +61,59 @@ connection_open :: proc(
 	if !connection_valid(c) || c._busy {
 		return {}, .Invalid_State
 	}
+
 	s := c._state
+
 	if s._config.role != .Client {
 		return {}, .Invalid_State
 	}
+
 	if error := send_mutation_check(s); error != nil {
 		return {}, error
 	}
+
 	if error := lifecycle_local_open_allowed(s); error != nil {
 		return {}, error
 	}
+
 	if s._inbound._peer_goaway_seen {
 		return {}, HTTP2_Error.Closed
 	}
+
 	id, error := send_open_id(s)
+
 	if error != nil {
 		return {}, error
 	}
+
 	message, _ := message_init(.Request, "", .Send)
 	summary, semantic := message_headers(&message, fields, end_stream, send_header_limits(s))
+
 	if semantic != nil {
 		return {}, send_local_error(semantic, violation_scope(semantic, .Stream))
 	}
+
 	response, association := message_init(.Response, summary.method, .Receive)
+
 	if association != nil {
 		return {}, send_local_error(association)
 	}
+
 	c._busy = true
 	lifetime, witness, admission := stream_lifetime_create_tracked(&s._resources, true)
+
 	if admission != nil {
 		c._busy = false
 		return {}, admission
 	}
+
 	cleanup := Send_Header_Cleanup {
 		base    = lifetime,
 		witness = witness,
 	}
+
 	handle, encoded := send_header_group(s, {}, id, fields, end_stream, options, lifetime, &cleanup)
+
 	if encoded == nil {
 		runtime := s._runtime[handle.slot]
 		runtime._handle = handle
@@ -111,10 +131,12 @@ connection_open :: proc(
 		runtime._receive_message = response
 		s._send.wake = true
 	}
+
 	c._busy = false
 	send_header_cleanup(&cleanup)
 	return handle, encoded
 }
+
 connection_send_headers :: proc(
 	c: ^Connection,
 	handle: Stream_Handle,
@@ -124,6 +146,7 @@ connection_send_headers :: proc(
 ) -> Error {
 	return send_headers(c, handle, fields, end_stream, options, false)
 }
+
 connection_send_trailers :: proc(
 	c: ^Connection,
 	handle: Stream_Handle,
@@ -132,6 +155,7 @@ connection_send_trailers :: proc(
 ) -> Error {
 	return send_headers(c, handle, fields, true, options, true)
 }
+
 @(private)
 send_headers :: proc(
 	c: ^Connection,
@@ -144,36 +168,49 @@ send_headers :: proc(
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
 	}
+
 	s := c._state
+
 	if error := send_mutation_check(s); error != nil {
 		return error
 	}
+
 	runtime := receive_runtime(s, handle)
+
 	if runtime == nil {
 		return .Invalid_Input
 	}
+
 	if send_peer_excluded(s, handle) {
 		return HTTP2_Error.Closed
 	}
+
 	if runtime._send_queue._count > 0 || runtime._send.offset != 0 {
 		return HTTP2_Error.Limit_Exceeded
 	}
+
 	if runtime._send.final_queued {
 		return .Invalid_State
 	}
+
 	if trailers && runtime._send_message.phase != .Content {
 		return .Invalid_State
 	}
+
 	message := runtime._send_message
 	_, semantic := message_headers(&message, fields, end_stream, send_header_limits(s))
+
 	if semantic != nil {
 		return send_local_error(semantic, violation_scope(semantic, .Stream))
 	}
+
 	info, _ := stream_map_get(&s._streams, handle)
+
 	if _, error, scope := stream_transition(info.state, .Send_Headers, end_stream, info.close_reason, info.grace);
 	   error != nil {
 		return send_local_error(error, scope)
 	}
+
 	c._busy = true
 	cleanup: Send_Header_Cleanup
 	_, error := send_header_group(
@@ -195,6 +232,7 @@ send_headers :: proc(
 			lifecycle_stream_close_pending(s, handle)
 		}
 	}
+
 	c._busy = false
 	send_header_cleanup(&cleanup)
 	return error
@@ -216,32 +254,44 @@ connection_send_data :: proc(
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
 	}
+
 	s := c._state
+
 	if error := send_mutation_check(s); error != nil {
 		return error
 	}
+
 	runtime := receive_runtime(s, handle)
+
 	if runtime == nil {
 		return .Invalid_Input
 	}
+
 	if send_peer_excluded(s, handle) {
 		return HTTP2_Error.Closed
 	}
+
 	if source == nil || !owned.valid(source) {
 		return .Invalid_Input
 	}
+
 	if runtime._send.final_queued {
 		return .Invalid_State
 	}
+
 	info, _ := stream_map_get(&s._streams, handle)
+
 	if _, error, scope := stream_transition(info.state, .Send_Data, end_stream, info.close_reason, info.grace);
 	   error != nil {
 		return send_local_error(error, scope)
 	}
+
 	message := runtime._send_message
+
 	if error := message_data(&message, u64(len(source.data)), end_stream); error != nil {
 		return send_local_error(error, violation_scope(error, .Stream))
 	}
+
 	c._busy = true
 	// A truly zero-storage chunk needs no retained body record. It can still
 	// carry a custom disposal callback, so clear all state before releasing it.
@@ -264,11 +314,13 @@ connection_send_data :: proc(
 		assert(previous == {})
 		return {}
 	}
+
 	if error := send_pool_submit(s._send._pool, &runtime._send_queue, source, runtime._lifetime, backing);
 	   error != nil {
 		c._busy = false
 		return error
 	}
+
 	runtime._send_message = message
 	runtime._send.final_queued = end_stream
 	s._send.wake = true
@@ -288,6 +340,7 @@ send_mutation_check :: proc(s: ^Connection_State) -> Error {
 
 	return {}
 }
+
 @(private)
 send_header_limits :: proc(s: ^Connection_State, outbound: bool = true) -> Header_Options {
 	list_bytes := s._config.limits.header_list_bytes
@@ -304,6 +357,7 @@ send_header_limits :: proc(s: ^Connection_State, outbound: bool = true) -> Heade
 		extended_connect_enabled = s._config.role == .Client && s._peer.enable_connect_protocol,
 	}
 }
+
 @(private)
 // What the receive path would call the peer's violation is, on the send path,
 // the caller's bad input.
@@ -314,6 +368,7 @@ send_local_error :: proc(error: Error, scope: Error_Scope = .Local) -> Error {
 
 	return error
 }
+
 @(private)
 send_open_id :: proc(s: ^Connection_State) -> (u32, Error) {
 	registry := &s._streams
@@ -365,20 +420,27 @@ send_header_group :: proc(
 	if options.indexing != .Incremental && options.indexing != .Without {
 		return {}, HTTP2_Error.Invalid_Config
 	}
+
 	maximum := s._config.limits.header_block_bytes
 	frames := max(1, (maximum + int(s._peer.max_frame_size) - 1) / int(s._peer.max_frame_size))
+
 	if frames > max(int) / FRAME_HEADER_SIZE || maximum > max(int) - frames * FRAME_HEADER_SIZE {
 		return {}, HTTP2_Error.Invalid_Config
 	}
+
 	capacity := maximum + frames * FRAME_HEADER_SIZE
 	reservation, preflight := output_group_preflight(s, handle, capacity)
+
 	if preflight != nil {
 		return {}, preflight
 	}
+
 	life, retained := stream_lifetime_retain(lifetime)
+
 	if retained != nil {
 		return {}, retained
 	}
+
 	cleanup.wire_lifetime = life
 	if handle != (Stream_Handle{}) {
 		info, valid := stream_map_get(&s._streams, handle)
@@ -394,16 +456,21 @@ send_header_group :: proc(
 			cleanup.activation = guard
 		}
 	}
+
 	storage, allocation := connection_bytes(s, capacity, align_of(u8))
+
 	if allocation != nil {
 		return {}, allocation
 	}
+
 	cleanup.backing = {
-		chunk = {storage = storage, data = storage, allocator = s._allocator},
+		chunk = { storage = storage, data = storage, allocator = s._allocator },
 	}
+
 	// Allocator callbacks occurred under the public mutation guard. Recheck the
 	// exact ring reservation before compression state can become irreversible.
 	check, checked := output_group_preflight(s, handle, capacity)
+
 	if checked != nil || check != reservation {
 		if checked != nil {
 			return {}, checked
@@ -411,6 +478,7 @@ send_header_group :: proc(
 
 		return {}, .Invalid_State
 	}
+
 	encoded, error := hpack.encoder_encode(
 		&s._encoder,
 		storage[:maximum],
@@ -421,11 +489,15 @@ send_header_group :: proc(
 	if error != nil {
 		return {}, send_encoding_error(error)
 	}
+
 	wire_size := output_headers_frame(storage, encoded, id, s._peer.max_frame_size, end_stream)
+
 	if cleanup.activation.active {
 		promise_activation_commit(s, handle, &cleanup.activation)
 	}
+
 	result := handle
+
 	if handle == (Stream_Handle{}) {
 		created, admission := stream_map_local(&s._streams, false, end_stream)
 		assert(admission == nil && created.stream_id == id)
@@ -434,6 +506,7 @@ send_header_group :: proc(
 		_, transition, _ := stream_map_step(&s._streams, handle, .Send_Headers, end_stream)
 		assert(transition == nil)
 	}
+
 	cleanup.backing.chunk.data = storage[:wire_size]
 	reservation.stream = result
 	output_group_publish(s, reservation, &cleanup.backing, wire_size, &cleanup.wire_lifetime, true)
@@ -447,6 +520,7 @@ Send_Header_Cleanup :: struct {
 	witness:             ^Stream_Retirement,
 	activation:          Stream_Activation,
 }
+
 // Caller has snapshotted return state and cleared busy. Cancel is last because
 // dropping its temporary cell reference may physically free Connection/State.
 @(private)
@@ -459,6 +533,7 @@ send_header_cleanup :: proc(owner: ^Send_Header_Cleanup) {
 	stream_retirement_release(&cleanup.witness)
 	stream_lifetime_activation_cancel(&cleanup.activation)
 }
+
 @(private)
 send_encoding_error :: proc(error: hpack.Error) -> Error {
 	if allocation, failed := error.(mem.Allocator_Error); failed {
@@ -486,19 +561,23 @@ send_peer_excluded :: proc(s: ^Connection_State, handle: Stream_Handle) -> bool 
 Control_Barrier :: struct {
 	owner_id, generation: u64,
 }
+
 Peer_Checkpoint :: struct {
 	owner_id, generation, wire_watermark: u64,
 }
+
 Control_Stats :: struct {
 	settings_pending, settings_capacity, pings_pending, pings_capacity: int,
 	last_issued:                                                        u64,
 	observed:                                                           Peer_Checkpoint,
 	advertised, acknowledged:                                           Peer_Settings,
 }
+
 @(private)
 Control_Mark :: struct {
 	generation, wire_watermark: u64,
 }
+
 @(private)
 Control_Submission_State :: struct {
 	owner_id, last_issued: u64,
@@ -531,6 +610,7 @@ control_mandatory_acquire :: proc(s: ^Connection_State) -> Error {
 
 	return {}
 }
+
 @(private)
 control_mandatory_release :: proc(s: ^Connection_State) {
 	assert(s != nil && s._output._submission.owner_id > 0 && s._output._submission.owner_id == s._streams._owner_id)
@@ -555,6 +635,7 @@ submission_init :: proc(s: ^Connection_State) -> Error {
 
 	return ping_init(&state.ping, s._config.limits.pending_pings, s._allocator)
 }
+
 @(private)
 submission_destroy :: proc(state: ^Control_Submission_State, allocator: mem.Allocator) {
 	marks, ping := state.settings_marks, state.ping
@@ -582,6 +663,7 @@ control_issue_preflight :: proc(s: ^Connection_State) -> (u64, Error) {
 
 	return state.last_issued + 1, {}
 }
+
 @(private)
 control_issue_commit :: proc(s: ^Connection_State, generation, wire_watermark: u64) {
 	state := &s._output._submission
@@ -593,6 +675,7 @@ control_issue_commit :: proc(s: ^Connection_State, generation, wire_watermark: u
 	)
 	state.last_issued = generation
 }
+
 @(private)
 control_observe :: proc(s: ^Connection_State, mark: Control_Mark) {
 	state := &s._output._submission
@@ -605,9 +688,10 @@ control_observe :: proc(s: ^Connection_State, mark: Control_Mark) {
 
 	if mark.wire_watermark > state.observed.wire_watermark {
 		assert(mark.generation > state.observed.generation)
-		state.observed = {state.owner_id, mark.generation, mark.wire_watermark}
+		state.observed = { state.owner_id, mark.generation, mark.wire_watermark }
 	}
 }
+
 @(private)
 control_checkpoint_after :: proc(s: ^Connection_State, command_wire_watermark: u64) -> bool {
 	fact := s._output._submission.observed
@@ -634,6 +718,7 @@ connection_barrier_observed :: proc(c: ^Connection, barrier: Control_Barrier) ->
 
 	return state.observed.generation >= barrier.generation, {}
 }
+
 connection_peer_checkpoint :: proc(c: ^Connection) -> (Peer_Checkpoint, bool) {
 	if !connection_valid(c) || c._busy {
 		return {}, false
@@ -643,6 +728,7 @@ connection_peer_checkpoint :: proc(c: ^Connection) -> (Peer_Checkpoint, bool) {
 
 	return fact, fact.generation > 0
 }
+
 connection_control_stats :: proc(c: ^Connection) -> (Control_Stats, bool) {
 	if !connection_valid(c) || c._busy {
 		return {}, false
@@ -711,11 +797,9 @@ control_settings_guard :: proc(s: ^Connection_State, entries: []Setting, priorit
 		return .Invalid_Input
 	}
 
-	if output_control_pending(s, !priority) ||
-	   output._count == len(output._entries) ||
-	   pending._count == len(pending._records) {
-		return HTTP2_Error.Limit_Exceeded
-	}
+	if output_control_pending(s, !priority) { return HTTP2_Error.Limit_Exceeded }
+	if output._count == len(output._entries) { return HTTP2_Error.Limit_Exceeded }
+	if pending._count == len(pending._records) { return HTTP2_Error.Limit_Exceeded }
 
 	if output._group == max(u64) {
 		return HTTP2_Error.Limit_Exceeded
@@ -757,40 +841,62 @@ control_submit_settings_state :: proc(
 	if error := control_settings_guard(s, entries, priority); error != nil {
 		return {}, error
 	}
+
 	output := &s._output
 	pending := &s._local_settings
 	source := mem.byte_slice(raw_data(entries), len(entries) * size_of(Setting))
-	if bytes.alias(source, connection_header) ||
-	   bytes.alias(source, mem.byte_slice(s, size_of(Connection_State))) ||
-	   bytes.alias(source, output._storage) ||
-	   bytes.alias(source, mem.byte_slice(raw_data(output._entries), len(output._entries) * size_of(Output_Entry))) ||
-	   bytes.alias(
-		   source,
-		   mem.byte_slice(raw_data(pending._records), len(pending._records) * size_of(Settings_Preview)),
-	   ) ||
-	   bytes.alias(
-		   source,
-		   mem.byte_slice(
-			   raw_data(output._submission.settings_marks),
-			   len(output._submission.settings_marks) * size_of(Control_Mark),
-		   ),
-	   ) {
+
+	if bytes.alias(source, connection_header) { return {}, .Overlapping_Buffers }
+
+	if bytes.alias(source, mem.byte_slice(s, size_of(Connection_State))) {
 		return {}, .Overlapping_Buffers
 	}
+
+	if bytes.alias(source, output._storage) { return {}, .Overlapping_Buffers }
+
+	if bytes.alias(source, mem.byte_slice(raw_data(output._entries), len(output._entries) * size_of(Output_Entry))) {
+		return {}, .Overlapping_Buffers
+	}
+
+	if bytes.alias(
+		source,
+		mem.byte_slice(raw_data(pending._records), len(pending._records) * size_of(Settings_Preview)),
+	) {
+		return {}, .Overlapping_Buffers
+	}
+
+	if bytes.alias(
+		source,
+		mem.byte_slice(
+			raw_data(output._submission.settings_marks),
+			len(output._submission.settings_marks) * size_of(Control_Mark),
+		),
+	) {
+		return {}, .Overlapping_Buffers
+	}
+
 	preview, error := settings_preview(pending._advertised, s._config.role, entries, len(entries))
+
 	if error != nil {
 		return {}, send_local_error(error, violation_scope(error, .Connection))
 	}
+
 	for entry in entries {
-		if entry.id == .Header_Table_Size && entry.value > s._options.protocol_table_capacity ||
-		   entry.id == .Max_Frame_Size && entry.value > u32(s._config.limits.frame_payload_bytes) {
+		if entry.id == .Header_Table_Size && entry.value > s._options.protocol_table_capacity {
+			return {}, .Invalid_Input
+		}
+
+		if entry.id == .Max_Frame_Size && entry.value > u32(s._config.limits.frame_payload_bytes) {
 			return {}, .Invalid_Input
 		}
 	}
+
 	generation, issued := control_issue_preflight(s)
+
 	if issued != nil {
 		return {}, issued
 	}
+
 	index := (output._head + output._count) % len(output._entries)
 	wire := output._storage[index * output._slot_bytes:(index + 1) * output._slot_bytes]
 	// Encoder validation is now guaranteed by the checks above; no callback or
@@ -804,15 +910,16 @@ control_submit_settings_state :: proc(
 	output._group += 1
 	output._entries[index] = {
 		wire = wire[:n],
-		header = {length = u32(len(entries) * 6), kind = .Settings},
+		header = { length = u32(len(entries) * 6), kind = .Settings },
 		payload = wire[FRAME_HEADER_SIZE:n],
 		group = output._group,
 	}
+
 	output._count += 1
-	output._submission.settings_marks[at] = {generation, output._group}
+	output._submission.settings_marks[at] = { generation, output._group }
 	control_issue_commit(s, generation, output._group)
 	s._send.wake = true
-	return {output._submission.owner_id, generation}, {}
+	return { output._submission.owner_id, generation }, {}
 }
 
 Flush_Result :: struct {
@@ -844,18 +951,24 @@ output_group_preflight :: proc(
 	if s == nil || max_wire < FRAME_HEADER_SIZE || max_wire > MAX_LOCAL_BYTES {
 		return {}, .Invalid_Input
 	}
+
 	if s._inbound._terminal != nil {
 		return {}, s._inbound._terminal
 	}
+
 	output := &s._output
+
 	if output_control_pending(s) || output._count == len(output._entries) {
 		return {}, HTTP2_Error.Limit_Exceeded
 	}
+
 	if output._group == max(u64) {
 		return {}, HTTP2_Error.Limit_Exceeded
 	}
+
 	index := (output._head + output._count) % len(output._entries)
-	return {index, output._group + 1, stream, max_wire}, {}
+
+	return { index, output._group + 1, stream, max_wire }, {}
 }
 
 // Encoded bytes initially occupy storage[:encoded_len]. Move fragments from
@@ -930,6 +1043,7 @@ output_group_publish :: proc(
 		assert(related_lifetime != lifetime)
 		related = related_lifetime^
 	}
+
 	assert((related_stream == (Stream_Handle{})) == (related == nil))
 	if related != nil {
 		assert(
@@ -941,6 +1055,7 @@ output_group_publish :: proc(
 			related_stream.slot < MAX_LOCAL_ITEMS,
 		)
 	}
+
 	output._entries[reservation.index] = {
 		wire                  = backing.chunk.data[:wire_len],
 		backing               = backing^,
@@ -951,11 +1066,13 @@ output_group_publish :: proc(
 		related_stream        = related_stream,
 		compression_committed = compression_committed,
 	}
+
 	backing^ = {}
 	lifetime^ = nil
 	if related_lifetime != nil {
 		related_lifetime^ = nil
 	}
+
 	output._group = reservation.group
 	output._count += 1
 }
@@ -1038,11 +1155,11 @@ output_turn :: proc(s: ^Connection_State) -> bool {
 // may destroy/free both the public connection and its stable State.
 connection_flush :: proc(c: ^Connection, work: u32 = 0) -> Flush_Result {
 	if !connection_valid(c) || c._busy {
-		return {error = .Invalid_State}
+		return { error = .Invalid_State }
 	}
 
 	if work > MAX_LOCAL_ITEMS {
-		return {error = .Invalid_Input}
+		return { error = .Invalid_Input }
 	}
 
 	budget := work
@@ -1087,7 +1204,7 @@ output_next_stream :: proc(s: ^Connection_State) -> (Stream_Handle, ^Stream_Runt
 
 	index := registry._index[low]
 	slot := registry._slots[index]
-	handle := Stream_Handle{registry._owner_id, index, slot.generation, slot.info.id}
+	handle := Stream_Handle{ registry._owner_id, index, slot.generation, slot.info.id }
 	assert(int(index) < len(s._runtime))
 
 	return handle, s._runtime[index]
@@ -1109,6 +1226,7 @@ output_sweep_result :: proc(s: ^Connection_State, partial: Flush_Result, termina
 
 	return result
 }
+
 // Take the queue head for disposal and restart the sweep after the disposal.
 @(private)
 output_sweep_dispose :: proc(
@@ -1129,6 +1247,7 @@ output_sweep_dispose :: proc(
 	_ = output_hold_body(&s._output, handle, &dispose)
 	return dispose
 }
+
 // Whether a stream's open window, the smaller of its own and the
 // connection's, is too small for its next DATA frame: below
 // min(data_frame_min_effective, the stream's queued body from remaining on).
@@ -1151,6 +1270,7 @@ output_window_short :: proc(s: ^Connection_State, runtime: ^Stream_Runtime, rema
 
 	return queued > window
 }
+
 @(private)
 output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Buffer, bool) {
 	result := Flush_Result {
@@ -1211,6 +1331,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 
 			if present {
 				dispose := output_sweep_dispose(s, runtime, handle, &result)
+
 				return result, dispose, true
 			}
 		}
@@ -1273,6 +1394,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 
 		if remaining == 0 && !end_stream {
 			dispose := output_sweep_dispose(s, runtime, handle, &result)
+
 			return result, dispose, true
 		}
 
@@ -1310,7 +1432,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		output._entries[index] = {
 			wire      = wire[:FRAME_HEADER_SIZE],
 			tail      = tail,
-			header    = {u32(payload), .Data, flags, handle.stream_id},
+			header    = { u32(payload), .Data, flags, handle.stream_id },
 			payload   = tail,
 			_lifetime = lifetime,
 			group     = output._group,
@@ -1342,6 +1464,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 			if output_hold_body(output, handle, &dispose) {
 				return result, {}, false
 			}
+
 			return result, dispose, true
 		}
 	}

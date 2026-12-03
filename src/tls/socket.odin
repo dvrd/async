@@ -105,7 +105,7 @@ socket_engine_handshake :: proc(
 	// The configuration is taken as given: upstream validates no more than
 	// the length of the host name.
 	conn := new(Conn, allocator) or_return
-	conn.transport = {data = socket, read = socket_transport_read, write = socket_transport_write, close = socket_transport_close}
+	conn.transport = { data = socket, read = socket_transport_read, write = socket_transport_write, close = socket_transport_close }
 	conn.config = {
 		server_name          = host_name,
 		root_cas             = trust_roots,
@@ -115,6 +115,7 @@ socket_engine_handshake :: proc(
 		key_log_writer       = unsafe_secret_logger,
 		no_system_roots      = true,
 	}
+
 	conn.phase = .Handshake_Pending
 	conn.allocator = allocator
 	conn.upstream_client = true
@@ -128,6 +129,7 @@ socket_engine_handshake :: proc(
 
 	socket.cipher_suite = conn.server_parameters.cipher_suite
 	selected := string(conn.alpn_selected[:conn.alpn_selected_size])
+
 	for candidate in alpn_protocols {
 		if selected == ALPN_STRINGS[candidate] {
 			socket.alpn_protocol = candidate
@@ -136,7 +138,7 @@ socket_engine_handshake :: proc(
 	}
 
 	// Everything the configuration borrowed was for the handshake.
-	conn.config = {offer = .Upstream}
+	conn.config = { offer = .Upstream }
 	state.conn = conn
 	state.handshaked = true
 	return nil
@@ -179,6 +181,7 @@ socket_engine_send :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error)
 			return n, socket_engine_failure(socket, socket_io_error(failure))
 		}
 	}
+
 	return n, nil
 }
 
@@ -188,6 +191,7 @@ socket_engine_recv :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error)
 	sync.guard(&state.rx_lock)
 
 	conn := state.conn
+
 	if conn == nil {
 		return 0, io.Error.Closed
 	}
@@ -229,6 +233,7 @@ socket_engine_recv :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error)
 	if failure == nil {
 		return received, nil
 	}
+
 	switch failure {
 	case .Close_Notify:
 		// Not sticky: the socket can still send.
@@ -265,9 +270,11 @@ socket_peer_rekey_due :: proc(state: ^Socket_State, receive: ^Record_Protection)
 	if !receive.initialized || receive.seq < record_protection_limit(receive) || !record_protection_can_rekey(receive) {
 		return false
 	}
+
 	if state.peer_key_update_asked && state.peer_key_update_gen == receive.gen {
 		return false
 	}
+
 	state.peer_key_update_asked = true
 	state.peer_key_update_gen = receive.gen
 	return true
@@ -278,6 +285,7 @@ socket_engine_owed_key_update :: proc(socket: ^Socket) -> Error {
 	state := &socket._state
 	answer := sync.atomic_exchange(&state.key_update_owed, false)
 	prod := sync.atomic_exchange(&state.peer_key_update_owed, false)
+
 	if !answer && !prod {
 		return nil
 	}
@@ -287,6 +295,7 @@ socket_engine_owed_key_update :: proc(socket: ^Socket) -> Error {
 	if failure := application_send_key_update(state.conn, update_requested); failure != nil {
 		return socket_engine_failure(socket, socket_io_error(failure))
 	}
+
 	return nil
 }
 
@@ -295,11 +304,12 @@ socket_engine_owed_key_update :: proc(socket: ^Socket) -> Error {
 @(private)
 socket_engine_alert :: proc(socket: ^Socket, alert: Alert_Description) {
 	state := &socket._state
+
 	if sync.atomic_load(&state.closing) || !sync.mutex_try_lock(&state.tx_lock) {
 		return
 	}
 
-	content := [2]u8{u8(alert_to_level(alert)), u8(alert)}
+	content := [2]u8{ u8(alert_to_level(alert)), u8(alert) }
 	application_record_write(state.conn, .Alert, content[:])
 	state.conn.send_ended = true
 	sync.mutex_unlock(&state.tx_lock)
@@ -312,6 +322,7 @@ socket_engine_failure :: proc(socket: ^Socket, err: Error) -> Error {
 	if sync.atomic_load(&socket._state.closing) {
 		return io.Error.Closed
 	}
+
 	return socket_set_error(socket, err)
 }
 
@@ -335,6 +346,7 @@ socket_engine_close :: proc(socket: ^Socket, max_close_wait: time.Duration) {
 		net.shutdown(socket.fd, .Both)
 		sync.lock(&state.tx_lock)
 	}
+
 	sync.lock(&state.rx_lock)
 
 	if state.conn != nil {
@@ -350,6 +362,7 @@ socket_engine_close :: proc(socket: ^Socket, max_close_wait: time.Duration) {
 @(private, require_results)
 socket_lock_within :: proc(lock: ^sync.Mutex, wait: time.Duration) -> bool {
 	start := time.tick_now()
+
 	for {
 		if sync.mutex_try_lock(lock) {
 			return true
@@ -358,6 +371,7 @@ socket_lock_within :: proc(lock: ^sync.Mutex, wait: time.Duration) -> bool {
 		if time.tick_since(start) >= wait {
 			return false
 		}
+
 		time.sleep(time.Millisecond)
 	}
 }
@@ -368,6 +382,7 @@ socket_lock_within :: proc(lock: ^sync.Mutex, wait: time.Duration) -> bool {
 socket_transport_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
 	socket := cast(^Socket)data
 	n, err := net.recv_tcp(socket.fd, dst)
+
 	if err != nil {
 		return n, err
 	}
@@ -375,6 +390,7 @@ socket_transport_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Erro
 	if n == 0 && len(dst) > 0 {
 		return 0, net.Connection_Error.Peer_Closed
 	}
+
 	return n, nil
 }
 
@@ -382,9 +398,11 @@ socket_transport_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Erro
 socket_transport_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
 	socket := cast(^Socket)data
 	n, err := net.send_tcp(socket.fd, src)
+
 	if err != nil {
 		return n, err
 	}
+
 	return n, nil
 }
 
@@ -413,6 +431,7 @@ socket_transport_error :: proc(failure: net.Network_Error) -> Error {
 			return net.TCP_Recv_Error.Connection_Closed
 		}
 	}
+
 	return io.Error.Unknown
 }
 
@@ -422,6 +441,7 @@ socket_transport_error :: proc(failure: net.Network_Error) -> Error {
 @(private, require_results)
 socket_encrypted_extensions_check :: proc(message: []u8, host_name: string, offers: []string) -> Error {
 	body := message[4:]
+
 	if len(body) < 2 || int(hello_u16(body, 0)) != len(body) - 2 {
 		return .Malformed_Message
 	}
@@ -429,6 +449,7 @@ socket_encrypted_extensions_check :: proc(message: []u8, host_name: string, offe
 	sni_sent := len(host_name) > 0 && net.parse_address(host_name) == nil
 	got_sni, got_alpn: bool
 	at := 2
+
 	for len(body) - at >= 4 {
 		extension := Extension_Type(hello_u16(body, at))
 		size := int(hello_u16(body, at + 2))
@@ -445,6 +466,7 @@ socket_encrypted_extensions_check :: proc(message: []u8, host_name: string, offe
 			if got_sni || !sni_sent || len(data) != 0 {
 				return .Unexpected_Extension
 			}
+
 			got_sni = true
 		case .Application_Layer_Protocol_Negotiation:
 			if len(data) < 3 || len(offers) == 0 {
@@ -462,6 +484,7 @@ socket_encrypted_extensions_check :: proc(message: []u8, host_name: string, offe
 			if !socket_alpn_offered(offers, string(data[3:])) {
 				return .Unoffered_ALPN
 			}
+
 			got_alpn = true
 		case:
 			return .Unexpected_Extension
@@ -471,6 +494,7 @@ socket_encrypted_extensions_check :: proc(message: []u8, host_name: string, offe
 	if at != len(body) {
 		return .Malformed_Message
 	}
+
 	return {}
 }
 
@@ -480,14 +504,17 @@ socket_encrypted_extensions_check :: proc(message: []u8, host_name: string, offe
 @(private, require_results)
 socket_certificate_request_check :: proc(message: []u8) -> Error {
 	body := message[4:]
+
 	if len(body) < 1 || len(body) < 3 + int(body[0]) {
 		return .Malformed_Message
 	}
 
 	at := 1 + int(body[0])
+
 	if int(hello_u16(body, at)) != len(body) - at - 2 {
 		return .Malformed_Message
 	}
+
 	at += 2
 
 	got_signature_algorithms, got_duplicate: bool
@@ -540,7 +567,8 @@ socket_certificate_request_check :: proc(message: []u8) -> Error {
 				got_duplicate = true
 				break extension_loop
 			}
-			seen += {index}
+
+			seen += { index }
 		}
 	}
 
@@ -567,6 +595,7 @@ socket_certificate_request_forbids :: proc(extension: Extension_Type) -> bool {
 			return CERTIFICATE_FORBIDDEN_EXTENSIONS[extension]
 		}
 	}
+
 	return false
 }
 
@@ -577,6 +606,7 @@ socket_alpn_offered :: proc(offers: []string, protocol: string) -> bool {
 			return true
 		}
 	}
+
 	return false
 }
 
@@ -591,9 +621,11 @@ socket_handshake_alert :: proc(failure: Error, peer_alerted := false) -> (alert:
 	if failure == nil || peer_alerted {
 		return
 	}
+
 	if _, lost := failure.(net.Network_Error); lost {
 		return
 	}
+
 	switch failure {
 	case .Invalid_State, .Seal_Failed, .Unprotected_Alert:
 		return
@@ -605,6 +637,7 @@ socket_handshake_alert :: proc(failure: Error, peer_alerted := false) -> (alert:
 	case .Extensions_Overrun:
 		plaintext = true
 	}
+
 	return error_to_alert(socket_handshake_error(failure)), plaintext, true
 }
 
@@ -626,6 +659,7 @@ socket_handshake_error :: proc(failure: Error) -> Error {
 	case Authentication_Error, x509.Error:
 		return socket_authentication_error(failure)
 	}
+
 	switch failure {
 	// The handshake's messages.
 	case .Unexpected_Handshake_Message, .Client_Authentication_Unsupported, .Not_A_Finished:
@@ -678,6 +712,7 @@ socket_handshake_error :: proc(failure: Error) -> Error {
 	case .Invalid_Trust_Roots:
 		return Protocol_Error.Unknown_Ca
 	}
+
 	// Invalid_State, Server_Flight_Oversized, Authentication_Failed,
 	// Invalid_Retry, and what has no name of upstream's.
 	return Protocol_Error.Internal_Error
@@ -689,6 +724,7 @@ socket_client_hello_error :: proc(failure: Error) -> Error {
 	if cause, lost := failure.(net.Network_Error); lost {
 		return socket_transport_error(cause)
 	}
+
 	switch failure {
 	case .Entropy_Unavailable:
 		return General_Error.Failed_Key_Share_Generation
@@ -697,6 +733,7 @@ socket_client_hello_error :: proc(failure: Error) -> Error {
 	case .Invalid_ALPN, .Destination_Undersized:
 		return io.Error.Short_Buffer
 	}
+
 	return Protocol_Error.Internal_Error
 }
 
@@ -716,6 +753,7 @@ socket_server_hello_error :: proc(failure: Error) -> Error {
 	case .Invalid_Retry:
 		return Protocol_Error.Internal_Error
 	}
+
 	return socket_server_hello_decode_error(failure)
 }
 
@@ -741,6 +779,7 @@ socket_server_hello_decode_error :: proc(failure: Error) -> Error {
 		// Upstream finds these when the key agreement fails.
 		return Protocol_Error.General_Error
 	}
+
 	// Session_ID_Mismatch, Unoffered_Cipher, Invalid_Compression,
 	// Repeated_Extension, Missing_Supported_Versions, Unsupported_TLS_Version.
 	return Protocol_Error.Illegal_Parameter
@@ -750,7 +789,6 @@ socket_server_hello_decode_error :: proc(failure: Error) -> Error {
 // answer to a handshake record without content, which depends on the stage.
 @(private, require_results)
 socket_protection_error :: proc(failure: Error, empty_handshake: Protocol_Error) -> Error {
-
 	switch failure {
 	case .Ciphertext_Too_Short:
 		return Protocol_Error.Decode_Error
@@ -763,6 +801,7 @@ socket_protection_error :: proc(failure: Error, empty_handshake: Protocol_Error)
 	case .Invalid_State, .Key_Usage_Limit, .Destination_Undersized, .Overlapping_Buffers:
 		return Protocol_Error.Internal_Error
 	}
+
 	return Protocol_Error.Bad_Record_Mac
 }
 
@@ -775,6 +814,7 @@ socket_authentication_error :: proc(failure: Error) -> Error {
 		// socket_chain_error names otherwise.
 		return socket_chain_error(cause)
 	}
+
 	switch failure {
 	case .Invalid_Certificate_Usage, .Empty_Certificate:
 		return Protocol_Error.Bad_Certificate
@@ -791,6 +831,7 @@ socket_authentication_error :: proc(failure: Error) -> Error {
 	case .Unsupported_Signature_Scheme, .Signature_Key_Mismatch, .Invalid_Public_Key, .Invalid_Signature:
 		return Protocol_Error.Decrypt_Error
 	}
+
 	return Protocol_Error.Internal_Error
 }
 
@@ -813,6 +854,7 @@ socket_chain_error :: proc(failure: x509.Error) -> Error {
 	case:
 		alert = .Bad_Certificate
 	}
+
 	return alert_to_error(.Fatal, alert)
 }
 
@@ -823,9 +865,11 @@ socket_recv_error :: proc(conn: ^Conn, failure: Error) -> Error {
 	switch failure {
 	case .Invalid_Post_Handshake:
 		state := &conn.application
+
 		if state.post_used >= 5 && state.post_expected == 5 && state.post_handshake[4] > 1 {
 			return Protocol_Error.Illegal_Parameter
 		}
+
 		return Protocol_Error.Decode_Error
 	case .Key_Usage_Limit, .Overlapping_Buffers, .Header_Incomplete, .Unexpected_Outer_Content_Type,
 	     .Invalid_Record_Version, .Record_Length_Mismatch, .Ciphertext_Too_Short, .Ciphertext_Oversized,
@@ -834,6 +878,7 @@ socket_recv_error :: proc(conn: ^Conn, failure: Error) -> Error {
 		// The record that just failed to open names its own alert.
 		return socket_protection_error(failure, .Decode_Error)
 	}
+
 	return socket_io_error(failure)
 }
 
@@ -850,6 +895,7 @@ socket_io_error :: proc(failure: Error) -> Error {
 	case io.Error, Protocol_Error:
 		return failure
 	}
+
 	switch failure {
 	case .Record_Oversized:
 		return Protocol_Error.Record_Overflow
@@ -864,6 +910,7 @@ socket_io_error :: proc(failure: Error) -> Error {
 		// A record that did not open, once the connection has failed on it.
 		return Protocol_Error.Bad_Record_Mac
 	}
+
 	// Invalid_State and Seal_Failed.
 	return Protocol_Error.Internal_Error
 }

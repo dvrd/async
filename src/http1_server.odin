@@ -365,19 +365,25 @@ h1_server_begin :: proc(
 	if c == nil || task == nil || task.runtime == nil || handler == nil {
 		return General_Error.Invalid_Config
 	}
+
 	if c._self != nil {
 		return General_Error.Already_Initialized
 	}
+
 	if !stream_valid(stream) || stream._handed {
 		return .Not_Initialized
 	}
+
 	if stream._phase != .Open {
 		return stream_phase_error(stream)
 	}
+
 	resolved, valid := h1_server_config(config)
+
 	if !valid {
 		return General_Error.Invalid_Config
 	}
+
 	candidate := H1_Server {
 		_runtime = task.runtime,
 		_task    = task,
@@ -387,17 +393,21 @@ h1_server_begin :: proc(
 		_user    = user,
 		_backing = resolved.allocator,
 	}
+
 	if failure := h1_server_open_connection(&candidate._tree, resolved.scope, resolved.connection_limits);
 	   failure != .None {
-		c^ = {_error = budget_failure(failure), _budget_failure = failure}
+		c^ = { _error = budget_failure(failure), _budget_failure = failure }
 		return c._error
 	}
+
 	allocator, allocation := budget.scope_tree_connection_allocator(&candidate._tree, candidate._backing)
+
 	if allocation != nil {
 		budget.scope_tree_close(&candidate._tree)
-		c^ = {_error = budget_allocator_failure(allocation), _budget_failure = allocation.(budget.Scope_Error) or_else .None}
+		c^ = { _error = budget_allocator_failure(allocation), _budget_failure = allocation.(budget.Scope_Error) or_else .None }
 		return c._error
 	}
+
 	candidate._allocator = allocator
 	error: mem.Allocator_Error
 	rejected := budget_rejections(allocator)
@@ -405,16 +415,19 @@ h1_server_begin :: proc(
 	if error == nil {
 		candidate._staging, error = make([]u8, resolved.max_head_bytes, allocator)
 	}
+
 	if error == nil {
 		// Room for the rest of a 100 Continue ahead of the largest head.
 		candidate._out, error = make([]u8, http.MAX_HEADER_SIZE + len(v1.RESPONSE_CONTINUE), allocator)
 	}
+
 	if error != nil {
 		failure, refusal := allocation_failure_budget(allocator, error, rejected)
 		h1_server_free(&candidate)
-		c^ = {_error = failure, _budget_failure = refusal}
+		c^ = { _error = failure, _budget_failure = refusal }
 		return failure
 	}
+
 	c^ = candidate
 	c._self = c
 	c._phase = .Head
@@ -434,12 +447,15 @@ h1_server_resume :: proc(c: ^H1_Server) -> Resume_Result {
 	if !h1_server_valid(c) || c._phase == .Closed {
 		return .Done
 	}
+
 	if !owner_resume(c._task, "h1_server_resume") {
 		return .Done
 	}
+
 	if error := stream_drive(c._stream); error != nil {
 		return h1_server_fail(c, error)
 	}
+
 	if c._phase == .Request && !(c._handler_done && c._response_done) {
 		// A request whose response was served and whose handler returned
 		// is only draining its unread body: the drain ends at once under a
@@ -469,6 +485,7 @@ h1_server_resume :: proc(c: ^H1_Server) -> Resume_Result {
 		case .Answer, .Upgrade:
 			result, more = h1_final_step(c)
 		}
+
 		if !more {
 			return result
 		}
@@ -489,21 +506,27 @@ h1_request_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 	if !h1_server_valid(c) {
 		return 0, .Not_Initialized
 	}
+
 	if error := task_check(c._task); error != nil {
 		return 0, error
 	}
+
 	if c._phase != .Request {
 		return 0, .Handle_Closed if c._phase == .Closed else .Wrong_Phase
 	}
+
 	if c._body_error != nil {
 		return 0, c._body_error
 	}
+
 	if c._body_done {
 		return 0, .EOF
 	}
+
 	if len(buffer) == 0 {
 		return 0, {}
 	}
+
 	if c._continue {
 		if c._responded {
 			c._continue = false
@@ -511,6 +534,7 @@ h1_request_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 			return 0, error
 		}
 	}
+
 	// A wait the connection yielded for ends here; the read comes first, and
 	// only a read that finds nothing is held to the stall window and the
 	// rate, so octets that arrived are never answered with a timeout.
@@ -528,58 +552,75 @@ h1_request_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 			c._at += n
 		} else {
 			count, error := h1_body_read(c, buffer[:want])
+
 			if error != nil {
 				return 0, error
 			}
+
 			n = count
 		}
+
 		c._remaining -= u64(n)
 		if c._remaining == 0 {
 			c._body_done = true
 		}
+
 		return n, {}
 	case .Chunked:
 		for {
 			source: []u8
 			from_input := c._at < c._used
+
 			if from_input {
 				source = c._input[c._at:c._used]
 			} else {
 				if c._staged_at == c._staged_used {
 					count, error := h1_body_read(c, c._staging)
+
 					if error != nil {
 						return 0, error
 					}
+
 					c._staged_at, c._staged_used = 0, count
 				}
+
 				source = c._staging[c._staged_at:c._staged_used]
 			}
+
 			if len(source) == 0 {
 				return 0, h1_read_pending(c)
 			}
+
 			consumed, written, done, failure := v1.chunk_decoder_feed(&c._chunk, source, buffer)
+
 			if from_input {
 				c._at += consumed
 			} else {
 				c._staged_at += consumed
 			}
+
 			if failure != nil {
 				if failure == .Body_Oversized {
 					return 0, h1_body_fail(c, .Capacity, .Content_Too_Large, failure)
 				}
+
 				if c._chunk.trailers_oversized {
 					// Trailers past the head's bounds, as an oversized head:
 					// 431 (RFC 6585 section 5), as Envoy answers.
 					return 0, h1_body_fail(c, .Capacity, .Request_Header_Fields_Too_Large, failure)
 				}
+
 				return 0, h1_body_fail(c, protocol_failed(), .Bad_Request, failure)
 			}
+
 			if done {
 				c._body_done = true
 			}
+
 			if written > 0 {
 				return written, {}
 			}
+
 			if done {
 				return 0, .EOF
 			}
@@ -605,19 +646,25 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 	if !h1_server_valid(c) {
 		return .Not_Initialized
 	}
+
 	if error := task_check(c._task); error != nil {
 		return error
 	}
+
 	if x == nil {
 		return General_Error.Invalid_Config
 	}
+
 	if c._phase != .Request || c._responded {
 		return .Handle_Closed if c._phase == .Closed else .Wrong_Phase
 	}
+
 	head, committed := exchange_head(x)
+
 	if !committed {
 		return .Wrong_Phase
 	}
+
 	request := &c._request
 	is_head := request.method == "HEAD"
 	legacy := request.version == v1.HTTP_VERSION_1_0
@@ -634,16 +681,19 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 	interim := h1_continue_rest(c)
 	date_buffer: [http.DATE_LENGTH]u8
 	date := http.date_format(date_buffer[:], time.now())
+
 	if unframed {
 		// No chunked framing for HTTP/1.0: the close ends the body.
 		n, failure = v1.response_head_encode_profile(c._out[len(interim):], head, .Close, method, date = date)
 	} else {
 		n, failure = v1.response_stream_head_encode(c._out[len(interim):], head, profile, method, date = date)
 	}
+
 	if failure != nil {
 		// The handler's head: its answer, not the connection's end.
 		return General_Error.Invalid_Config
 	}
+
 	n += h1_continue_settle(c, interim)
 	c._body_allowed = http.response_body_allowed(head.status, request.method)
 	c._chunked = c._body_allowed && head.content_length < 0 && !legacy
@@ -666,12 +716,15 @@ h1_request_body_min_rate :: proc(c: ^H1_Server, rate: int) -> Error {
 	if !h1_server_valid(c) {
 		return .Not_Initialized
 	}
+
 	if error := task_check(c._task); error != nil {
 		return error
 	}
+
 	if c._phase != .Request {
 		return .Handle_Closed if c._phase == .Closed else .Wrong_Phase
 	}
+
 	c._read_rate = rate
 
 	return {}
@@ -688,12 +741,15 @@ h1_response_min_rate :: proc(c: ^H1_Server, rate: int) -> Error {
 	if !h1_server_valid(c) {
 		return .Not_Initialized
 	}
+
 	if error := task_check(c._task); error != nil {
 		return error
 	}
+
 	if c._phase != .Request {
 		return .Handle_Closed if c._phase == .Closed else .Wrong_Phase
 	}
+
 	c._write_rate = rate
 
 	return {}
@@ -713,15 +769,19 @@ h1_response_deadline :: proc(c: ^H1_Server, deadline: Deadline) -> Error {
 	if !h1_server_valid(c) {
 		return .Not_Initialized
 	}
+
 	if error := task_check(c._task); error != nil {
 		return error
 	}
+
 	if c._phase != .Request {
 		return .Handle_Closed if c._phase == .Closed else .Wrong_Phase
 	}
+
 	if deadline != {} && !deadline_valid(c._runtime, deadline) {
 		return General_Error.Invalid_Config
 	}
+
 	c._deadline = deadline
 
 	return {}
@@ -736,20 +796,26 @@ h1_respond_upgrade :: proc(c: ^H1_Server, headers: []http.Header) -> Error {
 	if !h1_server_valid(c) {
 		return .Not_Initialized
 	}
+
 	if error := task_check(c._task); error != nil {
 		return error
 	}
+
 	if c._phase != .Request || c._responded {
 		return .Handle_Closed if c._phase == .Closed else .Wrong_Phase
 	}
+
 	if c._request.upgrade == "" || !c._body_done {
 		return .Wrong_Phase
 	}
+
 	interim := h1_continue_rest(c)
-	n, failure := v1.response_head_encode_profile(c._out[len(interim):], {status = 101, headers = headers, content_length = -1}, .Upgrade)
+	n, failure := v1.response_head_encode_profile(c._out[len(interim):], { status = 101, headers = headers, content_length = -1 }, .Upgrade)
+
 	if failure != nil {
 		return General_Error.Invalid_Config
 	}
+
 	n += h1_continue_settle(c, interim)
 	c._out_at, c._out_used = 0, n
 	c._responded = true
@@ -766,12 +832,14 @@ h1_server_detach :: proc(c: ^H1_Server) -> (H1_Upgrade, bool) {
 	if !h1_server_valid(c) || !c._upgraded || c._taken {
 		return {}, false
 	}
+
 	if !owner_or_idle(c._task, "h1_server_detach") {
 		return {}, false
 	}
+
 	c._taken = true
 
-	return {stream = c._stream, prefetched = c._prefetched}, true
+	return { stream = c._stream, prefetched = c._prefetched }, true
 }
 
 // Asks the connection to finish: from any thread. An idle connection closes at
@@ -786,15 +854,18 @@ h1_server_shutdown :: proc(c: ^H1_Server, deadline: Deadline) {
 	if c == nil || !any_thread_enter(&c._gate) {
 		return
 	}
+
 	defer any_thread_leave(&c._gate)
 	if c._self != c {
 		return
 	}
+
 	if _, claimed := sync.atomic_compare_exchange_strong(&c._stopping, false, true); claimed {
 		sync.atomic_store(&c._stop_at, deadline.at)
 		sync.atomic_store(&c._stop_epoch, deadline.epoch)
 		sync.atomic_store(&c._shutdown, true)
 	}
+
 	// A record that was never begun has no task to wake. The flag still stands.
 	if c._runtime != nil {
 		_ = wake(c._runtime, c._task)
@@ -811,13 +882,16 @@ h1_server_cancel :: proc(c: ^H1_Server) -> Resume_Result {
 	if !h1_server_valid(c) {
 		return .Done
 	}
+
 	if !owner_resume(c._task, "h1_server_cancel") {
 		return .Done
 	}
+
 	if c._taken {
 		_ = h1_server_close(c)
 		return .Done
 	}
+
 	h1_server_abort(c)
 
 	return stream_teardown(c._stream)
@@ -834,18 +908,23 @@ h1_request_defer :: proc(c: ^H1_Server) -> (Deferred_Producer, Error) {
 	if !h1_server_valid(c) {
 		return {}, .Not_Initialized
 	}
+
 	if error := task_check(c._task); error != nil {
 		return {}, error
 	}
+
 	if c._phase != .Request {
 		return {}, .Handle_Closed if c._phase == .Closed else .Wrong_Phase
 	}
+
 	if !c._deferred_on {
 		if begun := deferred_begin(&c._deferred, c._runtime, c._task); begun != nil {
 			return {}, begun
 		}
+
 		c._deferred_on = true
 	}
+
 	return deferred_producer(&c._deferred)
 }
 
@@ -868,6 +947,7 @@ h1_server_failure :: proc(c: ^H1_Server) -> Error {
 	if c == nil {
 		return nil
 	}
+
 	if !owner_or_idle(c._task, "h1_server_failure") {
 		return nil
 	}
@@ -882,6 +962,7 @@ h1_server_stats :: proc(c: ^H1_Server) -> H1_Server_Stats {
 	if c == nil || !any_thread_enter(&c._gate) {
 		return {}
 	}
+
 	defer any_thread_leave(&c._gate)
 	if c._self != c {
 		return {}
@@ -901,9 +982,11 @@ h1_server_destroy :: proc(c: ^H1_Server) {
 	if c == nil || c._self != c {
 		return
 	}
+
 	if !owner_or_idle(c._task, "h1_server_destroy") {
 		return
 	}
+
 	any_thread_close(&c._gate)
 	h1_request_release(c)
 	h1_server_free(c)
@@ -919,39 +1002,51 @@ h1_server_valid :: proc(c: ^H1_Server) -> bool {
 @(private)
 h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 	result := config
+
 	if result.max_head_bytes == 0 {
 		result.max_head_bytes = H1_DEFAULT_HEAD_BYTES
 	}
+
 	if result.max_headers == 0 {
 		result.max_headers = http.MAX_HEADERS
 	}
+
 	if result.max_request_body_bytes == 0 {
 		result.max_request_body_bytes = http.DEFAULT_MAX_BODY_SIZE
 	}
+
 	if result.allocator.procedure == nil {
 		result.allocator = context.allocator
 	}
+
 	if result.max_requests == 0 {
 		result.max_requests = H1_DEFAULT_MAX_REQUESTS
 	}
+
 	if result.head_timeout == 0 {
 		result.head_timeout = H1_DEFAULT_TIMEOUT
 	}
+
 	if result.idle_timeout == 0 {
 		result.idle_timeout = result.head_timeout
 	}
+
 	if result.body_timeout == 0 {
 		result.body_timeout = H1_DEFAULT_TIMEOUT
 	}
+
 	if result.write_timeout == 0 {
 		result.write_timeout = H1_DEFAULT_TIMEOUT
 	}
+
 	if result.min_transfer_rate == 0 {
 		result.min_transfer_rate = H1_DEFAULT_MIN_TRANSFER_RATE
 	}
+
 	if result.max_drain_bytes == 0 {
 		result.max_drain_bytes = H1_DEFAULT_MAX_DRAIN_BYTES
 	}
+
 	valid :=
 		result.max_head_bytes > 0 &&
 		result.max_head_bytes <= http.MAX_RECEIVED_HEADER_SIZE &&
@@ -965,7 +1060,7 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 		(result.max_drain_bytes == H1_DRAIN_OFF ||
 				result.max_drain_bytes > 0 && result.max_drain_bytes <= http.MAX_BODY_SIZE)
 
-	for timeout in ([4]time.Duration{result.idle_timeout, result.head_timeout, result.body_timeout, result.write_timeout}) {
+	for timeout in ([4]time.Duration{ result.idle_timeout, result.head_timeout, result.body_timeout, result.write_timeout }) {
 		valid = valid && timeout > 0 && timeout <= H1_MAX_TIMEOUT
 	}
 
@@ -981,10 +1076,12 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		h1_request_begin(c, length)
 		return .Yield, true
 	}
+
 	// A request line is answered as soon as its CRLF arrives when it alone
 	// cannot be served (RFC 9112 section 2.2): a scanner that sends one line
 	// and stays silent does not hold the connection until head_timeout.
 	started := raw[v1.request_leading_empty(raw):]
+
 	if end := strings.index(started, v1.CRLF); end >= 0 {
 		probe: v1.Request_Head
 		if status := v1.request_line_decode(started[:end], &probe); status != .None {
@@ -992,19 +1089,23 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			return .Yield, true
 		}
 	}
+
 	// Empty lines before a request line are ignored (RFC 9112 section 2.2), so
 	// they leave the connection waiting idle: head_timeout starts with the
 	// first octet of a request line, not with a stray CRLF.
 	idle := h1_head_not_started(raw)
+
 	if idle && (sync.atomic_load(&c._shutdown) || h1_server_aged(c)) {
 		return h1_server_close(c), false
 	}
+
 	if c._used == len(c._input) {
 		// A request line that does not end within the limit is a target longer
 		// than the server parses (RFC 9112 section 3): 414, or 501 for a
 		// method that long. Fields that overflow it are 431.
 		line := raw[v1.request_leading_empty(raw):]
 		status := http.HTTP_Status.Request_Header_Fields_Too_Large
+
 		if len(line) > 0 && !strings.contains(line, v1.CRLF) {
 			status = .URI_Too_Long
 			// No SP yet: the method itself is longer than any the server
@@ -1013,14 +1114,18 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 				status = .Not_Implemented
 			}
 		}
+
 		h1_answer(c, status, .Capacity, .Header_Oversized)
 		return .Yield, true
 	}
+
 	deadline := c._idle if idle else c._head
+
 	if idle {
 		// An idle connection also closes when max_connection_duration ends.
 		deadline = h2_earlier(deadline, c._aged_at)
 	}
+
 	n, error := stream_read(c._stream, c._input[c._used:], deadline)
 
 	switch error {
@@ -1028,6 +1133,7 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		if n > 0 && idle && !h1_head_not_started(string(c._input[:c._used + n])) {
 			c._head = deadline_after(c._runtime, c._config.head_timeout)
 		}
+
 		c._used += n
 		intrinsics.atomic_add_explicit(&c._stats.bytes_received, u64(n), .Relaxed)
 		return .Yield, true
@@ -1038,6 +1144,7 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			// An idle connection that times out has no request to answer.
 			return h1_server_close(c), false
 		}
+
 		h1_answer(c, .Request_Timeout, .Deadline_Exceeded, .Deadline_Failed)
 		return .Yield, true
 	case .EOF:
@@ -1045,6 +1152,7 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			// A head cut off by the peer's close is invalid peer data.
 			h1_server_record(c, protocol_failed(), .Header_Incomplete)
 		}
+
 		return h1_server_close(c), false
 	}
 
@@ -1068,29 +1176,36 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	raw := string(c._input[:length])
 	intrinsics.atomic_add_explicit(&c._stats.requests, 1, .Relaxed)
 	allocator, allocation := h1_server_open_request(&c._tree, c._config.request_limits, c._backing)
+
 	if allocation != nil {
 		if c._budget_failure == .None {
 			c._budget_failure = allocation.(budget.Scope_Error) or_else .None
 		}
+
 		h1_answer(c, .Service_Unavailable, budget_allocator_failure(allocation), allocation.(mem.Allocator_Error) or_else .Out_Of_Memory)
 		return
 	}
+
 	// Header entries follow the lines that arrived, not the maximum table.
 	count := min(strings.count(raw, v1.CRLF), c._config.max_headers)
 	rejected := budget_rejections(allocator)
 	headers, error := make([]http.Header, count, allocator)
+
 	if error != nil {
 		failure, refusal := allocation_failure_budget(allocator, error, rejected)
 		budget.scope_tree_close_operation(&c._tree)
 		if c._budget_failure == .None {
 			c._budget_failure = refusal
 		}
+
 		h1_answer(c, .Service_Unavailable, failure, error)
 		return
 	}
+
 	c._headers = headers
 	c._request.allocator = allocator
 	head, status := v1.request_head_decode_framed(raw, headers, true)
+
 	if status == .None && c._config.max_header_value_bytes > 0 {
 		for field in head.headers {
 			if len(field.value) > c._config.max_header_value_bytes {
@@ -1099,6 +1214,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 			}
 		}
 	}
+
 	if status != .None {
 		// Too many field lines is a bound reached (the head's size was bounded
 		// before it was read); anything else the peer's head.
@@ -1107,24 +1223,30 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 		} else {
 			h1_answer(c, status, protocol_failed(), http.HTTP_Error.Invalid_Header)
 		}
+
 		return
 	}
+
 	limit := c._config.max_request_body_bytes
+
 	if head.content_length > 0 && i64(head.content_length) > limit {
 		h1_answer(c, .Content_Too_Large, .Capacity, .Body_Oversized)
 		return
 	}
 
 	path, path_error := h1_request_target(raw, allocator)
+
 	if path_error != nil {
 		failure, refusal := allocation_failure_budget(allocator, path_error, rejected)
 		budget.scope_tree_close_operation(&c._tree)
 		if c._budget_failure == .None {
 			c._budget_failure = refusal
 		}
+
 		h1_answer(c, .Service_Unavailable, failure, path_error)
 		return
 	}
+
 	c._request = {
 		method           = head.method,
 		path             = path,
@@ -1137,6 +1259,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 		upgrade          = h1_request_upgrade(head.version, head.headers),
 		allocator        = allocator,
 	}
+
 	c._at = length
 	c._body_done = false
 
@@ -1155,6 +1278,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 		c._framing = .None
 		c._body_done = true
 	}
+
 	c._keep_alive =
 		!h1_request_wants_close(&c._request) &&
 		c._requests + 1 < c._config.max_requests &&
@@ -1178,6 +1302,7 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	if c._deadline != {} && !c._response_done && deadline_expired(c._runtime, c._deadline) {
 		return h1_response_expired(c)
 	}
+
 	if h1_peer_watched(c) {
 		if gone, error := h1_peer_left(c); gone {
 			if error == .EOF {
@@ -1197,10 +1322,13 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			}
 		}
 	}
+
 	progress, error := h1_response_pump(c)
+
 	if error != nil && error != .Pending {
 		return h1_server_fail(c, error), false
 	}
+
 	called := false
 	step := Resume_Result.Waiting
 
@@ -1215,14 +1343,17 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			// The handler upgraded the connection; it is not called again.
 			return .Yield, true
 		}
+
 		if step == .Done {
 			c._handler_done = true
 		}
+
 		more_progress: bool
 		more_progress, error = h1_response_pump(c)
 		if error != nil && error != .Pending {
 			return h1_server_fail(c, error), false
 		}
+
 		progress = progress || more_progress
 	}
 
@@ -1235,12 +1366,15 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			h1_answer(c, status, cause, c._failure if c._failure != nil else .Invalid_Config)
 			return .Yield, true
 		}
+
 		if c._response_done {
 			if !c._body_done && !c._close_after {
 				return h1_drain_step(c)
 			}
+
 			return h1_request_end(c)
 		}
+
 		if c._out_at == c._out_used && c._view_at == len(c._view) && c._exchange.state == .Producing {
 			// Nothing will finish the response: its framing cannot end. The
 			// handler returned .Done before finishing its exchange.
@@ -1248,9 +1382,11 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			return h1_server_close(c), false
 		}
 	}
+
 	if progress || (called && step == .Yield) || (called && step == .Done) {
 		return .Yield, true
 	}
+
 	write := error == .Pending
 	deadline: Deadline
 	if write {
@@ -1262,6 +1398,7 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	} else if c._want_read {
 		deadline = h1_transfer_wait(c, &c._read, h1_transfer_rate(c, c._read_rate))
 	}
+
 	if c._deadline != {} && (deadline == {} || c._deadline.at < deadline.at) {
 		deadline = c._deadline
 	}
@@ -1299,6 +1436,7 @@ h1_peer_watched :: proc(c: ^H1_Server) -> bool {
 @(private)
 h1_peer_left :: proc(c: ^H1_Server) -> (bool, Error) {
 	n, error := stream_read(c._stream, c._input[c._used:], {})
+
 	if n > 0 {
 		c._used += n
 		c._watch_off = true
@@ -1323,6 +1461,7 @@ h1_response_expired :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool
 		h1_server_abort(c)
 		return .Done, false
 	}
+
 	holding := !c._handler_done
 	h1_answer(c, .Service_Unavailable, .Deadline_Exceeded, .Deadline_Failed)
 	if holding {
@@ -1340,10 +1479,12 @@ h1_final_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	h1_transfer_resume(c, &c._write)
 	for c._out_at < c._out_used {
 		n, error := stream_write(c._stream, c._out[c._out_at:c._out_used], {})
+
 		if n > 0 {
 			c._out_at += n
 			h1_written(c, n)
 		}
+
 		switch error {
 		case nil:
 			continue
@@ -1351,11 +1492,15 @@ h1_final_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			if h1_transfer_expired(&c._write, h1_transfer_rate(c, c._write_rate)) {
 				return h1_server_fail(c, .Deadline_Exceeded), false
 			}
+
 			deadline := h1_transfer_wait(c, &c._write, h1_transfer_rate(c, c._write_rate))
+
 			return h1_server_wait(c, false, true, deadline), false
 		}
+
 		return h1_server_fail(c, error), false
 	}
+
 	if c._phase == .Upgrade {
 		// The bytes read past the request belong to the new protocol.
 		if c._at < c._used {
@@ -1363,6 +1508,7 @@ h1_final_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		} else if c._staged_at < c._staged_used {
 			c._prefetched = c._staging[c._staged_at:c._staged_used]
 		}
+
 		c._upgraded = true
 		c._requests += 1
 	}
@@ -1378,6 +1524,7 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 	if !c._responded || c._response_done {
 		return
 	}
+
 	x := c._exchange
 	// A wait the connection yielded for ends here. The writes come first;
 	// only a write the Stream refuses is held to the stall window and the
@@ -1387,26 +1534,33 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 	for {
 		if c._out_at < c._out_used {
 			n, written := stream_write(c._stream, c._out[c._out_at:c._out_used], {})
+
 			if n > 0 {
 				c._out_at += n
 				progress = true
 				h1_written(c, n)
 			}
+
 			if written != nil {
 				return progress, h1_write_refused(c, written)
 			}
+
 			continue
 		}
+
 		if c._view_at < len(c._view) {
 			n, written := stream_write(c._stream, c._view[c._view_at:], {})
+
 			if n > 0 {
 				c._view_at += n
 				progress = true
 				h1_written(c, n)
 			}
+
 			if written != nil {
 				return progress, h1_write_refused(c, written)
 			}
+
 			if c._view_at == len(c._view) {
 				c._view, c._view_at = nil, 0
 				_ = exchange_release_body(x)
@@ -1414,8 +1568,10 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 					c._out_at, c._out_used = 0, copy(c._out, v1.CRLF)
 				}
 			}
+
 			continue
 		}
+
 		c._out_at, c._out_used = 0, 0
 
 		#partial switch x.state {
@@ -1427,32 +1583,39 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 					_ = exchange_release_body(x)
 					continue
 				}
+
 				if c._chunked {
 					size := strconv.write_uint(c._out, u64(len(data)), 16)
 					c._out_used = len(size) + copy(c._out[len(size):], v1.CRLF)
 				}
+
 				c._view, c._view_at = data, 0
 				continue
 			}
+
 			if x.state == .Producing {
 				return
 			}
+
 			if c._chunked && !c._terminal {
 				c._terminal = true
 				c._out_used = copy(c._out, "0\r\n\r\n")
 				continue
 			}
+
 			if failure := exchange_complete(x); failure != nil {
 				// The handler's exchange was not in a state to complete.
 				h1_server_record(c, .Wrong_Phase, nil)
 				return progress, .Wrong_Phase
 			}
+
 			c._response_done = true
 			return true, {}
 		case .Complete:
 			c._response_done = true
 			return true, {}
 		}
+
 		// Cancelled or failed mid-response by the handler: its framing cannot be
 		// finished.
 		reason, _ := x.failure.(HTTP_Error)
@@ -1469,9 +1632,11 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 @(private)
 h1_drain_allowed :: proc(c: ^H1_Server) -> bool {
 	limit := c._config.max_drain_bytes
+
 	if limit <= 0 || c._body_error != nil {
 		return false
 	}
+
 	if c._awaiting && c._continue_sent == 0 {
 		return false
 	}
@@ -1492,6 +1657,7 @@ h1_drain_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		// The connection closes after this request anyway.
 		return h1_request_end(c)
 	}
+
 	scratch: [4 * mem.Kilobyte]u8
 	error, failure := c._error, c._failure
 	n, read := h1_request_read(c, scratch[:])
@@ -1503,16 +1669,20 @@ h1_drain_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			c._close_after = true
 			return h1_request_end(c)
 		}
+
 		if c._body_done {
 			return h1_request_end(c)
 		}
+
 		return .Yield, true
 	case .EOF:
 		return h1_request_end(c)
 	case .Pending:
 		deadline := h1_transfer_wait(c, &c._read, h1_transfer_rate(c, c._read_rate))
+
 		return h1_server_wait(c, true, false, deadline), false
 	}
+
 	c._error, c._failure = error, failure
 	c._close_after = true
 
@@ -1546,6 +1716,7 @@ h1_request_end :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	} else {
 		c._used = 0
 	}
+
 	c._at, c._staged_at, c._staged_used = 0, 0, 0
 	c._idle = deadline_after(c._runtime, c._config.idle_timeout)
 	if !h1_head_not_started(string(c._input[:c._used])) {
@@ -1562,9 +1733,11 @@ h1_request_release :: proc(c: ^H1_Server) {
 		deferred_destroy(&c._deferred)
 		c._deferred_on = false
 	}
+
 	if c._headers != nil {
 		delete(c._headers, c._request.allocator if c._request.allocator.procedure != nil else c._backing)
 	}
+
 	budget.scope_tree_close_operation(&c._tree)
 	c._request = {}
 	c._headers = nil
@@ -1606,13 +1779,16 @@ h1_answer :: proc(c: ^H1_Server, status: http.HTTP_Status, error: Error, failure
 		c._out_at, c._out_used = 0, 0
 		return
 	}
+
 	interim := h1_continue_rest(c)
 	date_buffer: [http.DATE_LENGTH]u8
 	date := http.date_format(date_buffer[:], time.now())
-	n, error := v1.response_head_encode_profile(c._out[len(interim):], {status = int(status), content_length = 0}, .Close, date = date)
+	n, error := v1.response_head_encode_profile(c._out[len(interim):], { status = int(status), content_length = 0 }, .Close, date = date)
+
 	if error != nil {
 		n = 0
 	}
+
 	n += h1_continue_settle(c, interim)
 	c._out_at, c._out_used = 0, n
 	c._responded = true
@@ -1625,6 +1801,7 @@ h1_answer :: proc(c: ^H1_Server, status: http.HTTP_Status, error: Error, failure
 @(private)
 h1_continue_rest :: proc(c: ^H1_Server) -> string {
 	interim := v1.RESPONSE_CONTINUE
+
 	if !c._continue || c._continue_sent <= 0 || c._continue_sent >= len(interim) {
 		return ""
 	}
@@ -1654,11 +1831,13 @@ h1_continue_write :: proc(c: ^H1_Server) -> Error {
 	c._continue_blocked = false
 	for c._continue_sent < len(interim) {
 		n, error := stream_write(c._stream, transmute([]u8)interim[c._continue_sent:], {})
+
 		if n > 0 {
 			c._continue_sent += n
 			intrinsics.atomic_add_explicit(&c._stats.bytes_sent, u64(n), .Relaxed)
 			h1_transfer_progress(&c._continue_wait, n, 0)
 		}
+
 		switch error {
 		case nil:
 			continue
@@ -1668,13 +1847,16 @@ h1_continue_write :: proc(c: ^H1_Server) -> Error {
 			if h1_transfer_expired(&c._continue_wait, 0) {
 				return h1_body_fail(c, .Deadline_Exceeded, .Request_Timeout, .Deadline_Failed)
 			}
+
 			c._continue_blocked = true
 			return error
 		case .Deadline_Exceeded:
 			return h1_body_fail(c, error, .Request_Timeout, .Deadline_Failed)
 		}
+
 		return h1_body_fail(c, error, .None, .IO_Failed)
 	}
+
 	c._continue = false
 
 	return {}
@@ -1684,6 +1866,7 @@ h1_continue_write :: proc(c: ^H1_Server) -> Error {
 @(private)
 h1_body_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 	n, error := stream_read(c._stream, buffer, {})
+
 	if n > 0 {
 		c._awaiting = false
 		intrinsics.atomic_add_explicit(&c._stats.bytes_received, u64(n), .Relaxed)
@@ -1722,11 +1905,13 @@ h1_body_fail :: proc(c: ^H1_Server, error: Error, status: http.HTTP_Status, fail
 @(private)
 h1_server_wait :: proc(c: ^H1_Server, read, write: bool, deadline: Deadline) -> Resume_Result {
 	deadline := deadline
+
 	if c._phase == .Request {
 		if stop := h1_server_stop(c); stop != {} && (deadline == {} || stop.at < deadline.at) {
 			deadline = stop
 		}
 	}
+
 	error := stream_wait(c._stream, read, write, deadline)
 
 	switch error {
@@ -1780,7 +1965,7 @@ h1_server_stop :: proc(c: ^H1_Server) -> Deadline {
 		return {}
 	}
 
-	return {at = sync.atomic_load(&c._stop_at), epoch = sync.atomic_load(&c._stop_epoch)}
+	return { at = sync.atomic_load(&c._stop_at), epoch = sync.atomic_load(&c._stop_epoch) }
 }
 
 // Keeps the first failure: its Error and its HTTP detail.
@@ -1789,6 +1974,7 @@ h1_server_record :: proc(c: ^H1_Server, error: Error, failure: http.Error) {
 	if c._error == nil {
 		c._error = error
 	}
+
 	if c._failure == nil {
 		c._failure = failure
 	}
@@ -1815,11 +2001,13 @@ h1_server_aged :: proc(c: ^H1_Server) -> bool {
 @(private)
 h1_server_free :: proc(c: ^H1_Server) {
 	allocator := c._allocator
+
 	if allocator.procedure != nil {
 		delete(c._input, allocator)
 		delete(c._staging, allocator)
 		delete(c._out, allocator)
 	}
+
 	c._input, c._staging, c._out, c._prefetched = nil, nil, nil, nil
 	budget.scope_tree_close(&c._tree)
 }
@@ -1827,7 +2015,7 @@ h1_server_free :: proc(c: ^H1_Server) {
 // Starts a transfer: nothing measured until the connection waits on the peer.
 @(private)
 h1_transfer_begin :: proc(t: ^H1_Transfer, stall: time.Duration) {
-	t^ = {stall = stall}
+	t^ = { stall = stall }
 	http.rate_begin(&t.account, 0, stall)
 }
 
@@ -1836,6 +2024,7 @@ h1_transfer_begin :: proc(t: ^H1_Transfer, stall: time.Duration) {
 @(private)
 h1_transfer_rate :: proc(c: ^H1_Server, override: int) -> i64 {
 	rate := override if override != 0 else c._config.min_transfer_rate
+
 	return i64(max(rate, 0))
 }
 
@@ -1857,6 +2046,7 @@ h1_transfer_resume :: proc(c: ^H1_Server, t: ^H1_Transfer) {
 	if !t.account.waiting {
 		return
 	}
+
 	http.rate_tick(&t.account, deadline_after(c._runtime, 0).at, false)
 }
 
@@ -1865,9 +2055,11 @@ h1_transfer_resume :: proc(c: ^H1_Server, t: ^H1_Transfer) {
 @(private)
 h1_transfer_left :: proc(t: ^H1_Transfer, rate: i64) -> time.Duration {
 	left := t.stall - (t.account.charged - t.moved)
+
 	if rate > 0 {
 		left = min(left, t.stall - t.account.debt)
 	}
+
 	return left
 }
 
@@ -1884,6 +2076,7 @@ h1_read_pending :: proc(c: ^H1_Server) -> Error {
 	if h1_transfer_expired(&c._read, h1_transfer_rate(c, c._read_rate)) {
 		return h1_body_fail(c, .Deadline_Exceeded, .Request_Timeout, .Deadline_Failed)
 	}
+
 	c._want_read = true
 	return .Pending
 }
@@ -1895,6 +2088,7 @@ h1_write_refused :: proc(c: ^H1_Server, error: Error) -> Error {
 	if error == .Pending && h1_transfer_expired(&c._write, h1_transfer_rate(c, c._write_rate)) {
 		return .Deadline_Exceeded
 	}
+
 	return error
 }
 
@@ -1921,24 +2115,33 @@ h1_transfer_wait :: proc(c: ^H1_Server, t: ^H1_Transfer, rate: i64) -> Deadline 
 @(private)
 h1_request_target :: proc(raw: string, allocator := context.allocator) -> (string, mem.Allocator_Error) {
 	line := raw[v1.request_leading_empty(raw):]
+
 	if end := strings.index(line, v1.CRLF); end >= 0 {
 		line = line[:end]
 	}
+
 	first := strings.index_byte(line, ' ')
 	last := strings.last_index_byte(line, ' ')
+
 	if first < 0 || last <= first {
 		return "", nil
 	}
+
 	target := line[first + 1:last]
+
 	if target == "*" || strings.has_prefix(target, "/") {
 		return target, nil
 	}
+
 	scheme := strings.index(target, "://")
+
 	if scheme < 0 {
 		return target, nil
 	}
+
 	rest := target[scheme + 3:]
 	end := strings.index_any(rest, "/?")
+
 	switch {
 	case end < 0:
 		return "/", nil
@@ -1946,7 +2149,7 @@ h1_request_target :: proc(raw: string, allocator := context.allocator) -> (strin
 		return rest[end:], nil
 	}
 
-	return strings.concatenate({"/", rest[end:]}, allocator)
+	return strings.concatenate({ "/", rest[end:] }, allocator)
 }
 
 // The Upgrade field's value when a Connection field lists "upgrade". An
@@ -1958,6 +2161,7 @@ h1_request_upgrade :: proc(version: string, headers: []http.Header) -> string {
 	if version == v1.HTTP_VERSION_1_0 {
 		return ""
 	}
+
 	listed := false
 	value := ""
 
@@ -1965,10 +2169,13 @@ h1_request_upgrade :: proc(version: string, headers: []http.Header) -> string {
 		if http.ascii_equal_fold(header.name, "Upgrade") {
 			value = http.trim_ows(header.value)
 		}
+
 		if !http.ascii_equal_fold(header.name, "Connection") {
 			continue
 		}
+
 		remaining := header.value
+
 		for token in strings.split_iterator(&remaining, ",") {
 			listed = listed || http.ascii_equal_fold(http.trim_ows(token), "upgrade")
 		}
@@ -1990,22 +2197,26 @@ h1_request_wants_close :: proc(request: ^H1_Request) -> bool {
 		if !http.ascii_equal_fold(header.name, "Connection") {
 			continue
 		}
+
 		remaining := header.value
+
 		for token in strings.split_iterator(&remaining, ",") {
 			value := http.trim_ows(token)
+
 			if value == "" {
 				continue
 			}
+
 			if !http.header_name_valid(value) || http.ascii_equal_fold(value, "close") {
 				return true
 			}
+
 			keep_alive = keep_alive || http.ascii_equal_fold(value, "keep-alive")
 		}
 	}
 
 	return request.version == v1.HTTP_VERSION_1_0 && !keep_alive
 }
-
 
 // The connection's scope: a child of server with limits, or, for zero limits,
 // server itself (docs/configs.md section 2).
@@ -2014,6 +2225,7 @@ h1_server_open_connection :: proc(tree: ^budget.Scope_Tree, server: Budget_Scope
 	if limits == {} {
 		return budget.scope_tree_share_connection(tree, server)
 	}
+
 	return budget.scope_tree_open_connection(tree, server, limits)
 }
 
@@ -2031,5 +2243,6 @@ h1_server_open_request :: proc(
 	if limits == {} {
 		return budget.scope_tree_adopt_operation(tree, tree.connection, backing)
 	}
+
 	return budget.scope_tree_open_operation(tree, limits, backing)
 }

@@ -44,7 +44,7 @@ Brotli_Load_Decoder :: struct {
 	tables:        [dynamic]Brotli_Entry,
 }
 
-brotli_decompress :: proc{brotli_decompress_from_bytes, brotli_decompress_from_context}
+brotli_decompress :: proc{ brotli_decompress_from_bytes, brotli_decompress_from_context }
 
 // Decodes the complete Brotli stream `input` into `output`, which is
 // overwritten and grown as needed with `allocator`. The limits are those of
@@ -274,6 +274,7 @@ read_prefix_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: [
 				fill_table(meta[:], symbol)
 			}
 		}
+
 	} else if !build_table(meta[:], meta_lengths[:]) {
 		return E_Brotli.Invalid_Prefix_Code
 	}
@@ -389,6 +390,7 @@ read_simple_code :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder, table: [
 			for index in 0 ..< 4 {
 				lengths[symbols[index]] = 2
 			}
+
 		} else {
 			lengths[symbols[0]] = 1
 			lengths[symbols[1]] = 2
@@ -566,7 +568,7 @@ decode_stream :: proc(z: ^compress.Context, d: ^Brotli_Load_Decoder) -> Error {
 	}
 
 	window_max := 1 << uint(window_bits) - 16
-	distances := [4]int{4, 11, 15, 16}
+	distances := [4]int{ 4, 11, 15, 16 }
 	dictionary_offsets: [DICTIONARY_WORD_MAX + 2]int
 
 	for length in DICTIONARY_WORD_MIN ..= DICTIONARY_WORD_MAX {

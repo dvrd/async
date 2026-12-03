@@ -14,31 +14,40 @@ import "core:sys/posix"
 set_close_on_exec :: proc(socket: net.TCP_Socket) -> Error {
 	fd := posix.FD(socket)
 	flags := posix.fcntl(fd, .GETFD)
+
 	if flags < 0 {
 		return Platform_Error(i32(posix.errno()))
 	}
+
 	if flags & posix.FD_CLOEXEC != 0 {
 		return {}
 	}
+
 	if posix.fcntl(fd, .SETFD, flags | posix.FD_CLOEXEC) < 0 {
 		return Platform_Error(i32(posix.errno()))
 	}
+
 	return {}
 }
 
 socket_send_once :: proc(socket: net.TCP_Socket, src: []byte) -> (int, Error) {
 	for {
-		n := posix.send(posix.FD(socket), raw_data(src), len(src), {.NOSIGNAL})
+		n := posix.send(posix.FD(socket), raw_data(src), len(src), { .NOSIGNAL })
+
 		if n >= 0 {
 			return int(n), {}
 		}
+
 		err := posix.errno()
+
 		if err == .EINTR {
 			continue
 		}
+
 		if err == .EAGAIN {
 			return 0, .Pending
 		}
+
 		return 0, Platform_Error(i32(err))
 	}
 }
@@ -47,52 +56,67 @@ socket_send_once :: proc(socket: net.TCP_Socket, src: []byte) -> (int, Error) {
 socket_send_parts_once :: proc(socket: net.TCP_Socket, parts: [][]byte) -> (int, Error) {
 	vector: [WRITE_PARTS_MAX]posix.iovec
 	count := 0
+
 	for part in parts {
 		if len(part) == 0 {
 			continue
 		}
+
 		if count == len(vector) {
 			break
 		}
-		vector[count] = {raw_data(part), len(part)}
+
+		vector[count] = { raw_data(part), len(part) }
 		count += 1
 	}
+
 	if count == 0 {
 		return 0, {}
 	}
+
 	message: posix.msghdr
 	message.msg_iov = raw_data(vector[:])
 	message.msg_iovlen = auto_cast count
 
 	for {
-		n := posix.sendmsg(posix.FD(socket), &message, {.NOSIGNAL})
+		n := posix.sendmsg(posix.FD(socket), &message, { .NOSIGNAL })
+
 		if n >= 0 {
 			return int(n), {}
 		}
+
 		err := posix.errno()
+
 		if err == .EINTR {
 			continue
 		}
+
 		if err == .EAGAIN {
 			return 0, .Pending
 		}
+
 		return 0, Platform_Error(i32(err))
 	}
 }
 
 socket_probe_once :: proc(socket: net.TCP_Socket) -> (Stream_Probe, Error) {
 	byte: u8
-	count := posix.recv(posix.FD(socket), &byte, 1, {.PEEK})
+	count := posix.recv(posix.FD(socket), &byte, 1, { .PEEK })
+
 	if count > 0 {
 		return .Data, {}
 	}
+
 	if count == 0 {
 		return .Closed, {}
 	}
+
 	cause := posix.errno()
+
 	if cause == .EAGAIN || cause == .EWOULDBLOCK {
 		return .Empty, {}
 	}
+
 	// EINTR is deliberately returned: a bounded probe never loops on signals.
 	return .Invalid, Platform_Error(i32(cause))
 }

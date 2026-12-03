@@ -16,6 +16,7 @@ deadline_time :: proc(tick: time.Tick) -> time.Time {
 	if tick == {} {
 		return {}
 	}
+
 	return time.time_add(time.now(), time.tick_diff(time.tick_now(), tick))
 }
 
@@ -24,11 +25,13 @@ deadline_tick :: proc(deadline: time.Time) -> time.Tick {
 	if deadline == {} {
 		return {}
 	}
+
 	tick := time.tick_add(time.tick_now(), time.diff(time.now(), deadline))
 	// The zero tick means no deadline; a real one never maps onto it.
 	if tick == {} {
-		return time.Tick{_nsec = 1}
+		return time.Tick{ _nsec = 1 }
 	}
+
 	return tick
 }
 
@@ -49,7 +52,6 @@ LEGACY_TLS_1_2 :: cast(TLS_Legacy_Record_Version)0x0303
 
 TLS_Content_Type :: Content_Type
 
-
 @(private)
 Record_Header :: struct {
 	content_type:   TLS_Content_Type,
@@ -60,6 +62,7 @@ Record_Header :: struct {
 @(private)
 record_header_encode :: proc(header: Record_Header) -> [5]u8 {
 	version := cast(u16)header.legacy_version
+
 	return {
 		cast(u8)header.content_type,
 		cast(u8)(version >> 8) & 0xff,
@@ -96,12 +99,14 @@ record_header_decode :: proc(data: [5]u8) -> (header: Record_Header, error: Erro
 @(private)
 record_header_looks_like_http :: proc(data: [5]u8) -> bool {
 	bytes := data
-	methods := [?]string{"GET ", "PUT ", "HEAD ", "POST ", "PATCH", "TRACE", "DELET", "OPTIO", "CONNE"}
+	methods := [?]string{ "GET ", "PUT ", "HEAD ", "POST ", "PATCH", "TRACE", "DELET", "OPTIO", "CONNE" }
+
 	for method in methods {
 		if string(bytes[:len(method)]) == method {
 			return true
 		}
 	}
+
 	return false
 }
 
@@ -111,6 +116,7 @@ is_plaintext :: proc(content_type: TLS_Content_Type) -> bool {
 	case .Change_Cipher_Spec, .Alert, .Handshake:
 		return true
 	}
+
 	return false
 }
 
@@ -129,12 +135,10 @@ record_header_validate_plaintext :: proc(header: Record_Header) -> Error {
 		if header.length == 0 {
 			return .Empty_Handshake
 		}
-
 	case .Alert:
 		if header.length != 2 {
 			return .Invalid_Alert_Length
 		}
-
 	case .Change_Cipher_Spec:
 		if header.length != 1 {
 			return .Invalid_Change_Cipher_Spec_Length
@@ -177,6 +181,7 @@ record_read_plaintext_tcp :: proc(
 	tcp := transport.TCP_Connection {
 		socket = socket,
 	}
+
 	return record_read_plaintext_conn(transport.tcp_connection(&tcp), dst)
 }
 
@@ -203,6 +208,7 @@ record_read_plaintext_conn :: proc(
 	}
 
 	decoded, decode_err := record_header_decode(wire_header)
+
 	if decode_err != nil {
 		return {}, nil, header_received, decode_err
 	}
@@ -210,6 +216,7 @@ record_read_plaintext_conn :: proc(
 	header = decoded
 
 	validation_err := record_header_validate_plaintext(header)
+
 	if validation_err != nil {
 		return header, nil, header_received, validation_err
 	}
@@ -314,6 +321,7 @@ record_protection_limit :: proc(state: ^Record_Protection) -> u64 {
 @(private)
 record_receive_limit :: proc(state: ^Record_Protection) -> u64 {
 	limit := AEAD_ABORT_SEQ[aead.algorithm(&state.ctx)]
+
 	return limit if limit != 0 else AEAD_REKEY_SEQ[aead.algorithm(&state.ctx)]
 }
 
@@ -324,6 +332,7 @@ record_protection_can_rekey :: proc(state: ^Record_Protection) -> bool {
 	if aead.algorithm(&state.ctx) == .AES_GCM_128 {
 		return state.gen + 1 != 1 << 48
 	}
+
 	return true
 }
 
@@ -351,6 +360,7 @@ engine_record_seal :: proc(
 	inner_size := len(body) + 1
 	encrypted_size := inner_size + GCM_TAG_SIZE
 	wire_size := RECORD_HEADER_SIZE + encrypted_size
+
 	if len(dst) < wire_size {
 		return 0, .Destination_Undersized
 	}
@@ -435,6 +445,7 @@ record_open_any :: proc(
 	}
 
 	inner_size, size_error := record_open_inner_size(state, wire)
+
 	if size_error != nil {
 		return {}, nil, size_error
 	}
@@ -464,13 +475,16 @@ record_open_any :: proc(
 		if trial {
 			return {}, nil, .Tag_Mismatch
 		}
+
 		return {}, nil, protection_fail(state, .Tag_Mismatch)
 	}
 
 	at := inner_size - 1
+
 	for at >= 0 && inner[at] == 0 {
 		at -= 1
 	}
+
 	if at < 0 {
 		crypto.zero_explicit(raw_data(inner), len(inner))
 		return {}, nil, protection_fail(state, .Missing_Content_Type)
@@ -507,6 +521,7 @@ record_open_inner_size :: proc(
 	// part of the additional data.
 
 	encrypted_size := cast(int)wire[3] << 8 | cast(int)wire[4]
+
 	if encrypted_size > MAX_CIPHERTEXT_SIZE {
 		return 0, protection_fail(state, .Ciphertext_Oversized)
 	}
@@ -543,15 +558,14 @@ protection_content_validate :: proc(
 		if size == 0 {
 			return .Empty_Inner_Handshake
 		}
-
 	case .Alert:
 		if size != 2 {
 			return .Invalid_Inner_Alert_Length
 		}
-
 	case:
 		return .Unexpected_Inner_Content_Type
 	}
+
 	return nil
 }
 
@@ -570,6 +584,7 @@ protection_state_validate :: proc(state: ^Record_Protection, receive: bool) -> E
 	}
 
 	limit := record_receive_limit(state) if receive else record_protection_limit(state)
+
 	if state.seq >= limit {
 		return protection_fail(state, .Key_Usage_Limit)
 	}
@@ -580,9 +595,11 @@ protection_state_validate :: proc(state: ^Record_Protection, receive: bool) -> E
 @(private)
 protection_nonce :: proc(state: ^Record_Protection) -> [AEAD_IV_SIZE]u8 {
 	nonce := state.iv
+
 	for i in 0 ..< 8 {
 		nonce[11 - i] ~= cast(u8)(state.seq >> cast(uint)(i * 8))
 	}
+
 	return nonce
 }
 
@@ -598,7 +615,6 @@ protection_fail :: proc(
 	return err
 }
 
-
 // Asynchronous record operations
 
 @(private)
@@ -609,6 +625,7 @@ async_receive_start :: proc(conn: ^Async_Conn, deadline: time.Time) {
 		async_queue(conn)
 		return
 	}
+
 	error := transport.async_read(
 		conn.transport,
 		&conn.rx,
@@ -624,6 +641,7 @@ async_receive_start :: proc(conn: ^Async_Conn, deadline: time.Time) {
 async_receive_done :: proc(op: ^transport.Async_Operation) {
 	conn := cast(^Async_Conn)op.user_data
 	n := op.result.count
+
 	if n < 0 || n > conn.rx_expected - conn.rx_used {
 		conn.rx_error = transport.Connection_Error.Invalid_Count
 	} else {
@@ -631,6 +649,7 @@ async_receive_done :: proc(op: ^transport.Async_Operation) {
 		conn.rx_error = op.result.err
 		if n == 0 && conn.rx_error == nil do conn.rx_error = transport.Connection_Error.No_Progress
 	}
+
 	async_queue(conn)
 }
 
@@ -644,13 +663,16 @@ async_receive_record :: proc(conn: ^Async_Conn, deadline: time.Time) -> (Record_
 		header_bytes: [RECORD_HEADER_SIZE]u8
 		copy(header_bytes[:], conn.rx_wire[:RECORD_HEADER_SIZE])
 		header, err := record_header_decode(header_bytes)
+
 		if err != nil || int(header.length) > MAX_CIPHERTEXT_SIZE {
 			if err == nil do err = .Record_Oversized
 			async_protocol_fail(conn, err)
 			return {}, false
 		}
+
 		conn.rx_expected += int(header.length)
 	}
+
 	if conn.rx_used == conn.rx_expected {
 		header_bytes: [RECORD_HEADER_SIZE]u8
 		copy(header_bytes[:], conn.rx_wire[:RECORD_HEADER_SIZE])
@@ -659,8 +681,10 @@ async_receive_record :: proc(conn: ^Async_Conn, deadline: time.Time) -> (Record_
 		if conn.rx_error == transport.Connection_Error.Cancelled || conn.rx_error == transport.TCP_Recv_Error.Timeout do conn.rx_error = nil
 		return header, true
 	}
+
 	if conn.rx_error != nil {
 		error := conn.rx_error
+
 		if conn.protocol.phase == .Established &&
 		   (error == transport.Connection_Error.Cancelled || error == transport.TCP_Recv_Error.Timeout) {
 			conn.rx_error = nil
@@ -674,8 +698,10 @@ async_receive_record :: proc(conn: ^Async_Conn, deadline: time.Time) -> (Record_
 				error,
 			)
 		}
+
 		return {}, false
 	}
+
 	async_receive_start(conn, deadline)
 	return {}, false
 }
@@ -695,10 +721,12 @@ async_send_start :: proc(
 ) {
 	conn.tx_kind, conn.tx_size = kind, size
 	error := transport.async_write(conn.transport, &conn.tx, conn.tx_wire[:size], deadline_tick(deadline))
+
 	if error != nil {
 		conn.tx.result = {
 			err = error,
 		}
+
 		conn.tx_done = true
 		async_queue(conn)
 	}
@@ -716,6 +744,7 @@ async_send_process :: proc(conn: ^Async_Conn) {
 	kind := conn.tx_kind
 	conn.tx_kind = .None
 	error := conn.tx.result.err
+
 	if conn.tx.result.count == conn.tx_size && (error == transport.Connection_Error.Cancelled || error == transport.TCP_Send_Error.Timeout) do error = nil
 	if conn.tx.result.count != conn.tx_size || error != nil {
 		if error == nil do error = transport.TCP_Send_Error.Unknown
@@ -729,8 +758,10 @@ async_send_process :: proc(conn: ^Async_Conn) {
 		} else {
 			async_terminal(conn, error, details)
 		}
+
 		return
 	}
+
 	switch kind {
 	case .Client_Auth:
 		// The next handshake drive emits the remaining auth records or Finished.
@@ -774,6 +805,7 @@ engine_hkdf_expand_label :: proc(
 	algorithm: hash.Algorithm = .SHA256,
 ) -> Error {
 	digest_size := hash.DIGEST_SIZES[algorithm]
+
 	if digest_size == 0 || len(secret) != digest_size {
 		return .Invalid_Secret_Length
 	}
@@ -874,6 +906,7 @@ schedule_message_valid :: proc(wire: []u8, message_type: Handshake_Type) -> bool
 	}
 
 	body_size := int(wire[1]) << 16 | int(wire[2]) << 8 | int(wire[3])
+
 	return body_size == len(wire) - 4
 }
 
@@ -1202,6 +1235,7 @@ certificate_verify_content :: proc(dst: []u8, transcript_hash: []u8, server: boo
 	}
 
 	label := CLIENT_CERTIFICATE_VERIFY_CONTEXT
+
 	if server {
 		label = SERVER_CERTIFICATE_VERIFY_CONTEXT
 	}

@@ -65,12 +65,15 @@ ascii_equal_fold :: proc(a, b: string) -> bool {
 
 	for i in 0 ..< len(a) {
 		x, y := a[i], b[i]
+
 		if x >= 'A' && x <= 'Z' {
 			x += 'a' - 'A'
 		}
+
 		if y >= 'A' && y <= 'Z' {
 			y += 'a' - 'A'
 		}
+
 		if x != y {
 			return false
 		}
@@ -84,9 +87,11 @@ ascii_equal_fold :: proc(a, b: string) -> bool {
 // as U+00A0, which a field value may carry as obs-text and which is not OWS.
 trim_ows :: proc(value: string) -> string {
 	start, end := 0, len(value)
+
 	for start < end && (value[start] == ' ' || value[start] == '\t') {
 		start += 1
 	}
+
 	for end > start && (value[end - 1] == ' ' || value[end - 1] == '\t') {
 		end -= 1
 	}

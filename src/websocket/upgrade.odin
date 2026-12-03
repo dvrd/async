@@ -118,45 +118,56 @@ upgrade_request_validate :: proc(
 	if method != "GET" {
 		return {}, .Invalid_Method
 	}
+
 	if version != "HTTP/1.1" {
 		return {}, .Invalid_HTTP_Version
 	}
+
 	fields: Upgrade_Request_Fields
 	fields.offered = offered
 
 	for header in headers {
 		name, value := header.name, upgrade_trim_ows(header.value)
+
 		switch {
 		case http.ascii_equal_fold(name, "host"):
 			if fields.host_seen {
 				return {}, .Duplicate_Host
 			}
+
 			fields.host_seen = true
 			if !upgrade_host_valid(value) {
 				return {}, .Invalid_Host
 			}
 		case http.ascii_equal_fold(name, "upgrade"):
 			found, valid := upgrade_list_contains(value, "websocket", true)
+
 			if !valid {
 				return {}, .Malformed_Header
 			}
+
 			fields.upgrade_seen = fields.upgrade_seen || found
 		case http.ascii_equal_fold(name, "connection"):
 			found, valid := upgrade_list_contains(value, "upgrade", false)
+
 			if !valid {
 				return {}, .Malformed_Header
 			}
+
 			fields.connection_seen = fields.connection_seen || found
 		case http.ascii_equal_fold(name, "sec-websocket-key"):
 			if fields.key_seen {
 				return {}, .Duplicate_Key
 			}
+
 			fields.key_seen = true
 			nonce: [16]u8
-			decoded, error := base64.decode_into_buf(nonce[:], value, options = {.Strict})
+			decoded, error := base64.decode_into_buf(nonce[:], value, options = { .Strict })
+
 			if error != nil || len(decoded) != len(nonce) {
 				return {}, .Invalid_Key
 			}
+
 			fields.request.key = value
 		case:
 			if error := upgrade_request_common_field(&fields, name, value); error != .None {
@@ -175,9 +186,11 @@ upgrade_request_validate :: proc(
 	case !fields.key_seen:
 		return {}, .Missing_Key
 	}
+
 	if error := upgrade_request_version_check(&fields); error != .None {
 		return {}, error
 	}
+
 	fields.request.subprotocols = offered[:fields.offered_count]
 
 	return fields.request, .None
@@ -204,23 +217,29 @@ extended_connect_validate :: proc(
 	if method != "CONNECT" {
 		return {}, .Invalid_Method
 	}
+
 	if !http.ascii_equal_fold(protocol, "websocket") {
 		return {}, .Invalid_Protocol
 	}
+
 	if authority == "" {
 		return {}, .Missing_Host
 	}
+
 	if !upgrade_host_valid(authority) {
 		return {}, .Invalid_Host
 	}
+
 	if path == "" || path[0] != '/' {
 		return {}, .Invalid_Target
 	}
+
 	fields: Upgrade_Request_Fields
 	fields.offered = offered
 
 	for header in headers {
 		name, value := header.name, upgrade_trim_ows(header.value)
+
 		switch {
 		case http.ascii_equal_fold(name, "upgrade"), http.ascii_equal_fold(name, "connection"):
 			return {}, .Unexpected_Field
@@ -233,9 +252,11 @@ extended_connect_validate :: proc(
 			}
 		}
 	}
+
 	if error := upgrade_request_version_check(&fields); error != .None {
 		return {}, error
 	}
+
 	fields.request.subprotocols = offered[:fields.offered_count]
 
 	return fields.request, .None
@@ -262,6 +283,7 @@ upgrade_error_status :: proc(error: Upgrade_Error) -> int {
 	case .Invalid_Protocol:
 		return 501
 	}
+
 	return 400
 }
 
@@ -272,7 +294,8 @@ upgrade_refusal_headers :: proc(error: Upgrade_Error, out: []http.Header) -> int
 	if error != .Unsupported_Version {
 		return 0
 	}
-	fields := [2]http.Header{{"Upgrade", "websocket"}, {"Sec-WebSocket-Version", "13, 8, 7"}}
+
+	fields := [2]http.Header{{ "Upgrade", "websocket" }, { "Sec-WebSocket-Version", "13, 8, 7" }}
 
 	return copy(out, fields[:])
 }
@@ -286,12 +309,14 @@ upgrade_refusal_headers :: proc(error: Upgrade_Error, out: []http.Header) -> int
 upgrade_response_headers :: proc(accept, protocol: string, out: []http.Header) -> int {
 	fields: [3]http.Header
 	count := 0
+
 	if accept != "" {
-		fields[0], fields[1] = {"Upgrade", "websocket"}, {"Sec-WebSocket-Accept", accept}
+		fields[0], fields[1] = { "Upgrade", "websocket" }, { "Sec-WebSocket-Accept", accept }
 		count = 2
 	}
+
 	if protocol != "" {
-		fields[count] = {"Sec-WebSocket-Protocol", protocol}
+		fields[count] = { "Sec-WebSocket-Protocol", protocol }
 		count += 1
 	}
 
@@ -319,47 +344,60 @@ upgrade_request_headers :: proc(
 	if !upgrade_origin_valid(origin) {
 		return 0, .Invalid_Origin
 	}
+
 	if len(subprotocols) > MAX_SUBPROTOCOLS {
 		return 0, .Too_Many_Subprotocols
 	}
+
 	if protocols_error := upgrade_protocols_validate(subprotocols); protocols_error != .None {
 		return 0, protocols_error
 	}
+
 	needed := 0 if extended else 24
+
 	for protocol, i in subprotocols {
 		needed += len(protocol) + (2 if i > 0 else 0)
 	}
+
 	fields := 1 + (0 if extended else 2) + (1 if origin != "" else 0) + (1 if len(subprotocols) > 0 else 0)
+
 	if len(storage) < needed || len(out) < fields {
 		return 0, .Destination_Undersized
 	}
+
 	at := 0
+
 	if extended {
-		out[count] = {"sec-websocket-version", "13"}
+		out[count] = { "sec-websocket-version", "13" }
 		count += 1
 	} else {
 		key_copy := key
 		encoded, encode_error := base64.encode_into_buf(storage[:24], key_copy[:])
 		assert(encode_error == nil)
 		at = len(encoded)
-		out[0] = {"Upgrade", "websocket"}
-		out[1] = {"Sec-WebSocket-Key", string(encoded)}
-		out[2] = {"Sec-WebSocket-Version", "13"}
+		out[0] = { "Upgrade", "websocket" }
+		out[1] = { "Sec-WebSocket-Key", string(encoded) }
+		out[2] = { "Sec-WebSocket-Version", "13" }
 		count = 3
 	}
+
 	if origin != "" {
-		out[count] = {"origin" if extended else "Origin", origin}
+		out[count] = { "origin" if extended else "Origin", origin }
 		count += 1
 	}
+
 	if len(subprotocols) > 0 {
 		start := at
+
 		for protocol, i in subprotocols {
 			if i > 0 {
 				at += copy(storage[at:], ", ")
 			}
+
 			at += copy(storage[at:], protocol)
 		}
-		out[count] = {"sec-websocket-protocol" if extended else "Sec-WebSocket-Protocol", string(storage[start:at])}
+
+		out[count] = { "sec-websocket-protocol" if extended else "Sec-WebSocket-Protocol", string(storage[start:at]) }
 		count += 1
 	}
 
@@ -387,30 +425,37 @@ upgrade_response_headers_validate :: proc(
 		if status < 200 || status > 299 {
 			return {}, .Invalid_Status
 		}
+
 	} else if status != 101 {
 		return {}, .Invalid_Status
 	}
+
 	if error := upgrade_protocols_validate(offered); error != .None {
 		return {}, error
 	}
+
 	fields := Upgrade_Response_Fields {
 		offered_protocols = offered,
 	}
+
 	if !extended {
 		fields.expected = upgrade_accept(key)
 	}
 
 	for header in headers {
 		name, value := header.name, upgrade_trim_ows(header.value)
+
 		if extended &&
 		   !http.ascii_equal_fold(name, "sec-websocket-protocol") &&
 		   !http.ascii_equal_fold(name, "sec-websocket-extensions") {
 			continue
 		}
+
 		if error := upgrade_response_field_validate(&fields, name, value); error != .None {
 			return {}, error
 		}
 	}
+
 	if !extended {
 		switch {
 		case !fields.upgrade_seen:
@@ -451,26 +496,32 @@ upgrade_request_common_field :: proc(fields: ^Upgrade_Request_Fields, name, valu
 		if fields.version_seen {
 			return .Duplicate_Version
 		}
+
 		fields.version_seen = true
 		fields.version = upgrade_version_number(value)
 	case http.ascii_equal_fold(name, "origin"):
 		if fields.request.has_origin {
 			return .Duplicate_Origin
 		}
+
 		if !upgrade_origin_valid(value) {
 			return .Invalid_Origin
 		}
+
 		fields.request.origin, fields.request.has_origin = value, true
 	case http.ascii_equal_fold(name, "sec-websocket-origin"):
 		if fields.has_draft_origin {
 			return .Duplicate_Origin
 		}
+
 		fields.draft_origin, fields.has_draft_origin = value, true
 	case http.ascii_equal_fold(name, "sec-websocket-protocol"):
 		count, error := subprotocols_parse_into(value, fields.offered, fields.offered_count)
+
 		if error != .None {
 			return error
 		}
+
 		fields.offered_count = count
 	}
 
@@ -484,17 +535,21 @@ upgrade_request_version_check :: proc(fields: ^Upgrade_Request_Fields) -> Upgrad
 	if !fields.version_seen {
 		return .Missing_Version
 	}
+
 	if fields.version == 0 {
 		return .Unsupported_Version
 	}
+
 	fields.request.version = fields.version
 	if fields.version != VERSION_RFC && fields.has_draft_origin {
 		if fields.request.has_origin {
 			return .Duplicate_Origin
 		}
+
 		if !upgrade_origin_valid(fields.draft_origin) {
 			return .Invalid_Origin
 		}
+
 		fields.request.origin, fields.request.has_origin = fields.draft_origin, true
 	}
 
@@ -534,29 +589,36 @@ subprotocols_parse_into :: proc(value: string, out: []string, count: int) -> (in
 
 	for at <= len(value) {
 		end := strings.index_byte(value[at:], ',')
+
 		if end < 0 {
 			end = len(value) - at
 		}
+
 		token := upgrade_trim_ows(value[at:at + end])
 		at += end + 1
 		if len(token) == 0 {
 			continue
 		}
+
 		if len(token) > MAX_SUBPROTOCOL_SIZE || !http.header_name_valid(token) {
 			return count, .Invalid_Subprotocol
 		}
+
 		for previous in out[:count] {
 			if previous == token {
 				return count, .Duplicate_Subprotocol
 			}
 		}
+
 		if count >= limit {
 			return count, .Too_Many_Subprotocols
 		}
+
 		out[count] = token
 		count += 1
 		tokens += 1
 	}
+
 	if tokens == 0 {
 		return count, .Invalid_Subprotocol
 	}
@@ -615,7 +677,9 @@ upgrade_request_encode :: proc(
 		cast(string)encoded_key[:],
 		"\r\nSec-WebSocket-Version: 13\r\n",
 	}
+
 	size, size_error := upgrade_request_size_validate(dst, options, parts[:])
+
 	if size_error != .None {
 		return 0, size_error
 	}
@@ -623,6 +687,7 @@ upgrade_request_encode :: proc(
 	for part in parts {
 		written += copy(dst[written:], part)
 	}
+
 	if options.origin != "" {
 		written += copy(dst[written:], "Origin: ")
 		written += copy(dst[written:], options.origin)
@@ -683,6 +748,7 @@ upgrade_request_size_validate :: proc(
 
 		for protocol, i in options.subprotocols {
 			extra := len(protocol)
+
 			if i > 0 {
 				extra += 2
 			}
@@ -736,21 +802,28 @@ upgrade_response_validate :: proc(
 	}
 
 	end, header_error := upgrade_response_header_size(src)
+
 	if header_error != .None {
 		return {}, 0, header_error
 	}
+
 	header := cast(string)src[:end]
 	line_end := strings.index(header, "\r\n")
+
 	if status_error := upgrade_response_status_validate(header, line_end); status_error != .None {
 		return {}, 0, status_error
 	}
+
 	fields := Upgrade_Response_Fields {
 		expected          = upgrade_accept(key),
 		offered_protocols = offered_protocols,
 	}
+
 	at := line_end + 2
+
 	for at < end - 2 {
 		next := strings.index(header[at:], "\r\n")
+
 		if next < 0 {
 			return {}, 0, .Malformed_Header
 		}
@@ -776,6 +849,7 @@ upgrade_response_validate :: proc(
 			return {}, 0, field_error
 		}
 	}
+
 	if !fields.upgrade_seen {
 		return {}, 0, .Missing_Upgrade
 	}
@@ -792,7 +866,7 @@ upgrade_response_validate :: proc(
 }
 
 upgrade_response_header_size :: proc(src: []u8) -> (int, Upgrade_Error) {
-	end := bytes.index(src[:min(len(src), MAX_UPGRADE_HEADER_SIZE)], {'\r', '\n', '\r', '\n'})
+	end := bytes.index(src[:min(len(src), MAX_UPGRADE_HEADER_SIZE)], { '\r', '\n', '\r', '\n' })
 
 	if end < 0 {
 		return 0, .Header_Oversized if len(src) >= MAX_UPGRADE_HEADER_SIZE else .Header_Incomplete
@@ -804,11 +878,9 @@ upgrade_response_header_size :: proc(src: []u8) -> (int, Upgrade_Error) {
 upgrade_response_status_validate :: proc(header: string, line_end: int) -> Upgrade_Error {
 	status := header[:line_end]
 
-	if len(status) < 12 ||
-	   status[:12] != "HTTP/1.1 101" ||
-	   (len(status) > 12 && status[12] != ' ') {
-		return .Invalid_Status
-	}
+	if len(status) < 12 { return .Invalid_Status }
+	if status[:12] != "HTTP/1.1 101" { return .Invalid_Status }
+	if (len(status) > 12 && status[12] != ' ') { return .Invalid_Status }
 
 	for c in status {
 		if c < 32 || c > 126 {
@@ -833,6 +905,7 @@ upgrade_response_field_validate :: proc(
 	switch {
 	case http.ascii_equal_fold(name, "upgrade"):
 		found, valid := upgrade_list_contains(value, "websocket", true)
+
 		if !valid {
 			return .Malformed_Header
 		}
@@ -840,6 +913,7 @@ upgrade_response_field_validate :: proc(
 		fields.upgrade_seen = fields.upgrade_seen || found
 	case http.ascii_equal_fold(name, "connection"):
 		found, valid := upgrade_list_contains(value, "upgrade", false)
+
 		if !valid {
 			return .Malformed_Header
 		}
@@ -855,7 +929,6 @@ upgrade_response_field_validate :: proc(
 		if value != cast(string)fields.expected[:] {
 			return .Invalid_Accept
 		}
-
 	case http.ascii_equal_fold(name, "sec-websocket-protocol"):
 		if fields.protocol_seen {
 			return .Duplicate_Subprotocol
@@ -913,9 +986,11 @@ upgrade_protocols_validate :: proc(protocols: []string) -> Upgrade_Error {
 
 upgrade_trim_ows :: proc(value: string) -> string {
 	start, end := 0, len(value)
+
 	for start < end && is_ows(value[start]) {
 		start += 1
 	}
+
 	for end > start && is_ows(value[end - 1]) {
 		end -= 1
 	}
@@ -928,6 +1003,7 @@ upgrade_list_contains :: proc(value, wanted: string, versions: bool) -> (found, 
 
 	for at <= len(value) {
 		end := strings.index_byte(value[at:], ',')
+
 		if end < 0 {
 			end = len(value) - at
 		}
@@ -937,12 +1013,11 @@ upgrade_list_contains :: proc(value, wanted: string, versions: bool) -> (found, 
 		if len(token) > 0 {
 			if !http.header_name_valid(token) {
 				slash := strings.index_byte(token, '/')
-				if !versions ||
-				   slash < 1 ||
-				   !http.header_name_valid(token[:slash]) ||
-				   !http.header_name_valid(token[slash + 1:]) {
-					return false, false
-				}
+
+				if !versions { return false, false }
+				if slash < 1 { return false, false }
+				if !http.header_name_valid(token[:slash]) { return false, false }
+				if !http.header_name_valid(token[slash + 1:]) { return false, false }
 			}
 
 			if http.ascii_equal_fold(token, wanted) {
@@ -965,11 +1040,13 @@ upgrade_host_valid :: proc(host: string) -> bool {
 
 	if host[0] == '[' {
 		close := strings.index_byte(host, ']')
+
 		if close < 2 {
 			return false
 		}
 
 		_, valid := net.parse_ip6_address(host[1:close])
+
 		if !valid {
 			return false
 		}
@@ -1027,6 +1104,7 @@ upgrade_target_valid :: proc(target: string) -> bool {
 
 	for i := 0; i < len(target); i += 1 {
 		c := target[i]
+
 		if is_alphanumeric(c) {
 			continue
 		}
@@ -1035,11 +1113,9 @@ upgrade_target_valid :: proc(target: string) -> bool {
 		case '-', '.', '_', '~':
 		case '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', ':', '@', '/', '?':
 		case '%':
-			if i + 2 >= len(target) ||
-			   !is_hex_digit(target[i + 1]) ||
-			   !is_hex_digit(target[i + 2]) {
-				return false
-			}
+			if i + 2 >= len(target) { return false }
+			if !is_hex_digit(target[i + 1]) { return false }
+			if !is_hex_digit(target[i + 2]) { return false }
 
 			i += 2
 		case:
@@ -1056,6 +1132,7 @@ upgrade_origin_valid :: proc(origin: string) -> bool {
 	}
 
 	separator := strings.index(origin, "://")
+
 	if separator < 1 {
 		return false
 	}
@@ -1090,7 +1167,7 @@ upgrade_accept_encoded :: proc(key: string) -> [28]u8 {
 // Validates inbound HTTP upgrade fields; routing and method policy belong to the server.
 upgrade_request_fields_valid :: proc(key, version, upgrade, connection: string) -> bool {
 	nonce: [16]u8
-	decoded, error := base64.decode_into_buf(nonce[:], key, options = {.Strict})
+	decoded, error := base64.decode_into_buf(nonce[:], key, options = { .Strict })
 
 	if error != nil || len(decoded) != len(nonce) {
 		return false

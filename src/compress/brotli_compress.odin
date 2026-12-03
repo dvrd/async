@@ -86,18 +86,18 @@ Brotli_Parameters :: struct {
 // use the modelling flags.
 @(rodata)
 BROTLI_PARAMETERS := [12]Brotli_Parameters {
-	{0, 4, false, false},
-	{2, 4, false, false},
-	{1, 1, false, false},
-	{2, 2, false, false},
-	{3, 2, false, false},
-	{4, 4, true, false},
-	{5, 4, true, false},
-	{6, 10, true, false},
-	{7, 10, true, false},
-	{8, 16, true, true},
-	{0, 0, true, true},
-	{0, 0, true, true},
+	{ 0, 4, false, false },
+	{ 2, 4, false, false },
+	{ 1, 1, false, false },
+	{ 2, 2, false, false },
+	{ 3, 2, false, false },
+	{ 4, 4, true, false },
+	{ 5, 4, true, false },
+	{ 6, 10, true, false },
+	{ 7, 10, true, false },
+	{ 8, 16, true, true },
+	{ 0, 0, true, true },
+	{ 0, 0, true, true },
 }
 
 Bit_Writer :: struct {
@@ -152,7 +152,7 @@ when size_of(int) == 8 {
 	BROTLI_COMPRESS_INPUT_MAX :: max(int) / 2
 }
 
-brotli_compress :: proc{brotli_compress_to_slice, brotli_compress_to_dynamic}
+brotli_compress :: proc{ brotli_compress_to_slice, brotli_compress_to_dynamic }
 
 // Size of the output `brotli_compress_to_slice` asks for to compress `length` bytes,
 // which no stream of `brotli_compress` at any level exceeds; -1 when `length` is
@@ -309,7 +309,7 @@ compress_meta_blocks :: proc(output: ^[dynamic]u8, input: []u8, level: Brotli_Le
 // stream.
 brotli_encoder_begin :: proc(e: ^Brotli_Encoder, src: []u8, level: Brotli_Level) -> (window_bits: int) {
 	e.src = src
-	e.ring = {4, 11, 15, 16}
+	e.ring = { 4, 11, 15, 16 }
 	e.level = Brotli_Level(min(int(level), len(BROTLI_PARAMETERS) - 1))
 	e.parameters = BROTLI_PARAMETERS[e.level]
 	window_bits = clamp(bits.len_u32(u32(min(len(src) + 15, 1 << 30))), BROTLI_WINDOW_BITS_MIN, BROTLI_WINDOW_BITS_MAX)
@@ -333,7 +333,7 @@ fixed_allocator_proc :: proc(
 // An empty dynamic array over `backing` that reports an error instead of
 // growing past it.
 fixed_buffer :: proc(backing: []u8) -> [dynamic]u8 {
-	return transmute([dynamic]u8)runtime.Raw_Dynamic_Array{raw_data(backing), 0, len(backing), {fixed_allocator_proc, nil}}
+	return transmute([dynamic]u8)runtime.Raw_Dynamic_Array{raw_data(backing), 0, len(backing), { fixed_allocator_proc, nil }}
 }
 
 // Writes the whole stream for e.src to e.writer, at most `meta_block_max`
@@ -622,7 +622,7 @@ copy_code :: #force_inline proc(length: int) -> int {
 	return 23
 }
 
-COMMAND_CELLS := [3][3]int{{2, 3, 6}, {4, 5, 8}, {7, 9, 10}}
+COMMAND_CELLS := [3][3]int{{ 2, 3, 6 }, { 4, 5, 8 }, { 7, 9, 10 }}
 
 // Symbol of the 704-symbol command alphabet for an insert and a copy code.
 command_symbol :: proc(insert, copy: int, implicit_distance: bool) -> int {
@@ -1216,6 +1216,7 @@ write_complex_code :: proc(e: ^Brotli_Encoder, lengths: []u8) {
 					symbols[total] = 0
 					total += 1
 				}
+
 			} else {
 				total = push_repeat(symbols[:], extras[:], total, 17, run, 3)
 			}
@@ -1235,6 +1236,7 @@ write_complex_code :: proc(e: ^Brotli_Encoder, lengths: []u8) {
 				symbols[total] = value
 				total += 1
 			}
+
 		} else {
 			total = push_repeat(symbols[:], extras[:], total, 16, run, 2)
 		}
@@ -1262,6 +1264,7 @@ write_complex_code :: proc(e: ^Brotli_Encoder, lengths: []u8) {
 				meta_lengths[symbol] = 3
 			}
 		}
+
 	} else {
 		huffman_lengths(e.huffman, histogram[:], 5, meta_lengths[:])
 		canonical_codes(meta_lengths[:], meta_codes[:])
@@ -1280,8 +1283,8 @@ write_complex_code :: proc(e: ^Brotli_Encoder, lengths: []u8) {
 	write_bits(w, u64(skip), 2)
 
 	// Fixed variable-length code for the lengths 0..5 of the code-length code.
-	fixed_values := [6]u64{0, 7, 3, 2, 1, 15}
-	fixed_widths := [6]uint{2, 4, 3, 2, 2, 4}
+	fixed_values := [6]u64{ 0, 7, 3, 2, 1, 15 }
+	fixed_widths := [6]uint{ 2, 4, 3, 2, 2, 4 }
 	space := 32
 
 	for index := skip; index < 18; index += 1 {
@@ -1566,6 +1569,7 @@ huffman_lengths :: proc(scratch: ^Huffman_Scratch, frequencies: []u32, limit: in
 			right  = -1,
 			symbol = symbol,
 		}
+
 		scratch.node_count += 1
 	}
 
@@ -1597,6 +1601,7 @@ huffman_lengths :: proc(scratch: ^Huffman_Scratch, frequencies: []u32, limit: in
 				right  = right,
 				symbol = -1,
 			}
+
 			scratch.node_count += 1
 		}
 
@@ -1878,7 +1883,7 @@ distance_is_implicit :: #force_inline proc(symbol: u16) -> bool {
 }
 
 cursor_start :: proc(split: ^Split) -> Cursor {
-	return {type = int(split.types[0]), remaining = split.lengths[0], second = 1}
+	return { type = int(split.types[0]), remaining = split.lengths[0], second = 1 }
 }
 
 // Consumes one symbol; true when it is the first of a new block.
@@ -1931,7 +1936,7 @@ gather :: proc(e: ^Brotli_Encoder, block: ^Meta_Block, start, end: int, split: b
 		gather_splits(e, block, start, end) or_return
 	} else {
 		// One block per category: only the number of its symbols matters.
-		totals := [Category]int{.Literal = 0, .Command = len(e.commands), .Distance = 0}
+		totals := [Category]int{ .Literal = 0, .Command = len(e.commands), .Distance = 0 }
 
 		for command in e.commands {
 			totals[.Literal] += int(command.insert_length)
@@ -2052,7 +2057,7 @@ gather_splits :: proc(e: ^Brotli_Encoder, block: ^Meta_Block, start, end: int) -
 	assert(position == end)
 
 	distance_alphabet := 16 + int(block.direct) + 48 << block.postfix
-	alphabets := [Category]int{.Literal = LITERAL_ALPHABET, .Command = COMMAND_ALPHABET, .Distance = distance_alphabet}
+	alphabets := [Category]int{ .Literal = LITERAL_ALPHABET, .Command = COMMAND_ALPHABET, .Distance = distance_alphabet }
 
 	for category in Category {
 		if category == .Literal && !split_literals {
@@ -2247,7 +2252,7 @@ write_split :: proc(e: ^Brotli_Encoder, block: ^Meta_Block, category: Category) 
 
 	type_histogram: [BLOCK_TYPE_ALPHABET]u32
 	count_histogram: [BLOCK_COUNT_ALPHABET]u32
-	cursor := Cursor{second = 1}
+	cursor := Cursor{ second = 1 }
 
 	for type, index in split.types {
 		count_histogram[block_count_symbol(split.lengths[index])] += 1
@@ -2543,7 +2548,7 @@ write_unsplit_commands :: proc(e: ^Brotli_Encoder, block: ^Meta_Block, start: in
 		entry = u32(block.command_codes[symbol]) | u32(block.command_lengths[symbol]) << 16
 	}
 
-	b := Fast_Bits{w.accumulator, w.count, 0}
+	b := Fast_Bits{ w.accumulator, w.count, 0 }
 	position := start
 
 	for command in e.commands {
@@ -3120,9 +3125,9 @@ Split_Parameters :: struct {
 }
 
 SPLIT_PARAMETERS := [Category]Split_Parameters {
-	.Literal  = {544, 100, 70, 28.1},
-	.Command  = {530, 50, 40, 13.5},
-	.Distance = {544, 50, 40, 14.6},
+	.Literal  = { 544, 100, 70, 28.1 },
+	.Command  = { 530, 50, 40, 13.5 },
+	.Distance = { 544, 50, 40, 14.6 },
 }
 
 SPLIT_LENGTH_MIN :: 128

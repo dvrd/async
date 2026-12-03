@@ -210,15 +210,19 @@ h2_failure_cause :: proc(f: H2_Failure_Detail) -> Error {
 	if f.error == nil {
 		return nil
 	}
+
 	if f.budget != .None {
 		return f.budget
 	}
+
 	if f.decode != .None {
 		return f.decode
 	}
+
 	if f.engine != nil {
 		return http2_cause(f.engine)
 	}
+
 	if f.http != nil && f.http != .IO_Failed && f.http != .Deadline_Failed {
 		return http_cause(f.http)
 	}
@@ -309,28 +313,37 @@ h2_client_begin :: proc(c: ^H2_Client, task: ^Task, stream: ^Stream, config: H2_
 	if c == nil || task == nil || task.runtime == nil || stream == nil {
 		return General_Error.Invalid_Config
 	}
+
 	if c._self != nil {
 		return General_Error.Already_Initialized
 	}
+
 	if !is_current_task(task) {
 		return .Wrong_Task
 	}
+
 	if !stream_valid(stream) || stream._handed {
 		return .Not_Initialized
 	}
+
 	if stream._task != task {
 		return .Wrong_Task
 	}
+
 	if stream.kind == .TLS_Server {
 		return General_Error.Invalid_Config
 	}
+
 	if stream._phase != .Open {
 		return stream_phase_error(stream)
 	}
+
 	if stream.kind == .TLS_Client && stream.protocol != ALPN_H2 {
 		return .Unsupported_Operation
 	}
+
 	settings, limits, valid := h2_client_config_resolve(config)
+
 	if !valid {
 		return General_Error.Invalid_Config
 	}
@@ -339,20 +352,26 @@ h2_client_begin :: proc(c: ^H2_Client, task: ^Task, stream: ^Stream, config: H2_
 	allocator := settings.allocator
 	slots := max(2, 2 * limits.streams)
 	exchanges, allocation := make([]^H2_Exchange, slots, allocator)
+
 	if allocation != nil {
 		return allocation
 	}
+
 	headers, failure := make([]http.Header, limits.header_fields + 2, allocator)
+
 	if failure != nil {
 		delete(exchanges, allocator)
 		return failure
 	}
+
 	url, unmade := make([]u8, H2_CLIENT_URL_BYTES, allocator)
+
 	if unmade != nil {
 		delete(headers, allocator)
 		delete(exchanges, allocator)
 		return unmade
 	}
+
 	capacity := max(limits.streams, 4)
 	options := http2.Engine_Options {
 		max_stream_capacity = capacity,
@@ -360,6 +379,7 @@ h2_client_begin :: proc(c: ^H2_Client, task: ^Task, stream: ^Stream, config: H2_
 		enable_push         = false,
 		promise_policy      = .Decline,
 	}
+
 	driver := H2_Driver_Config {
 		role             = .Client,
 		limits           = limits,
@@ -372,12 +392,14 @@ h2_client_begin :: proc(c: ^H2_Client, task: ^Task, stream: ^Stream, config: H2_
 		tunnels          = slots,
 		allocator        = allocator,
 	}
+
 	hooks := H2_Driver_Hooks {
 		owner   = c,
 		event   = h2_client_event,
 		tunnel  = h2_client_tunnel_changed,
 		streams = h2_client_has_streams,
 	}
+
 	if error := h2_driver_init(&c._driver, task, stream, driver, hooks); error != nil {
 		delete(url, allocator)
 		delete(headers, allocator)
@@ -385,6 +407,7 @@ h2_client_begin :: proc(c: ^H2_Client, task: ^Task, stream: ^Stream, config: H2_
 		c^ = {}
 		return error
 	}
+
 	c._self = c
 	c._config = settings
 	c._exchanges = exchanges
@@ -410,14 +433,17 @@ h2_client_resume :: proc(c: ^H2_Client) -> Resume_Result {
 	if !h2_client_valid(c) {
 		return .Done
 	}
+
 	if !owner_resume(c._driver.task, "h2_client_resume") {
 		return .Done
 	}
+
 	d := &c._driver
 	h2_client_enter(c)
 	defer c._driven = false
 	d.yield = false
 	before := h2_client_can_open_now(c)
+
 	for x in c._exchanges {
 		if x != nil {
 			x._seen = h2_exchange_readiness(c, x)
@@ -425,6 +451,7 @@ h2_client_resume :: proc(c: ^H2_Client) -> Resume_Result {
 	}
 
 	progressed, moved := false, false
+
 	for _ in 0 ..< H2_PASSES {
 		progressed = h2_client_pass(c)
 		moved = moved || progressed
@@ -432,13 +459,16 @@ h2_client_resume :: proc(c: ^H2_Client) -> Resume_Result {
 			if result, finished := h2_client_close_step(c); finished {
 				return result
 			}
+
 			progressed = false
 			break
 		}
+
 		if !progressed || d.yield {
 			break
 		}
 	}
+
 	if progressed {
 		d.yield = true
 	}
@@ -449,14 +479,17 @@ h2_client_resume :: proc(c: ^H2_Client) -> Resume_Result {
 		c._open_blocked = false
 		changed = true
 	}
+
 	for x in c._exchanges {
 		if x != nil && h2_exchange_readiness(c, x) != x._seen {
 			changed = true
 		}
 	}
+
 	if d.yield || changed {
 		return .Yield
 	}
+
 	if d.closing {
 		return h2_driver_wait_closing(d, h2_client_next_deadline(c))
 	}
@@ -472,9 +505,11 @@ h2_client_cancel :: proc(c: ^H2_Client) -> Resume_Result {
 	if !h2_client_valid(c) {
 		return .Done
 	}
+
 	if !owner_resume(c._driver.task, "h2_client_cancel") {
 		return .Done
 	}
+
 	d := &c._driver
 	_ = stream_drive(d.stream)
 
@@ -489,6 +524,7 @@ h2_client_cancel :: proc(c: ^H2_Client) -> Resume_Result {
 				h2_exchange_fail(x, .Host_Cancelled, {}, false)
 			}
 		}
+
 		if d.engine_ready {
 			_ = http2.connection_abort(&d.engine, http2.HTTP2_Error.Closed)
 		}
@@ -506,26 +542,33 @@ h2_client_destroy :: proc(c: ^H2_Client) {
 	if c == nil || c._self != c {
 		return
 	}
+
 	if !owner_or_idle(c._driver.task, "h2_client_destroy") {
 		return
 	}
+
 	d := &c._driver
+
 	for &x in c._exchanges {
 		if x == nil {
 			continue
 		}
+
 		h2_input_discard(d, &x._input)
 		if x._tunnel != nil {
 			h2_tunnel_release(d, x._tunnel)
 			x._tunnel = nil
 		}
+
 		if x._error == nil && !x._closed {
 			x._error = .Handle_Closed
 		}
+
 		x._closed = true
 		x._client = nil
 		x = nil
 	}
+
 	allocator := c._config.allocator
 	h2_driver_destroy(d)
 	delete(c._exchanges, allocator)
@@ -542,9 +585,11 @@ h2_client_shutdown :: proc(c: ^H2_Client, deadline: Deadline) -> Error {
 	if !h2_client_valid(c) {
 		return .Not_Initialized
 	}
+
 	if !is_current_task(c._driver.task) {
 		return .Wrong_Task
 	}
+
 	h2_client_enter(c)
 	if !c._closing {
 		c._closing = true
@@ -574,9 +619,11 @@ h2_client_failure :: proc(c: ^H2_Client) -> Error {
 	if !h2_client_valid(c) {
 		return nil
 	}
+
 	if !owner_or_idle(c._driver.task, "h2_client_failure") {
 		return nil
 	}
+
 	failure := c._failure
 	failure.error = c._driver.error
 	if failure.error == nil && c._goaway && c._driver.closing {
@@ -585,6 +632,7 @@ h2_client_failure :: proc(c: ^H2_Client) -> Error {
 		// GOAWAY's code. While requests drain it is still zero.
 		failure.error = .EOF
 	}
+
 	if c._driver.transport_failed && failure.http == nil {
 		failure.http = .IO_Failed
 	}
@@ -655,44 +703,55 @@ h2_exchange_begin :: proc(
 	if x == nil || request == nil {
 		return General_Error.Invalid_Config
 	}
+
 	if !h2_client_valid(c) {
 		return .Not_Initialized
 	}
+
 	if !is_current_task(c._driver.task) {
 		return .Wrong_Task
 	}
+
 	if x._self == x {
 		return General_Error.Already_Initialized
 	}
+
 	h2_client_enter(c)
 	if len(request.body) > 0 || len(request.trailers) > 0 {
 		return General_Error.Invalid_Config
 	}
+
 	if url, parsed := http.url_parse(request.url); parsed == nil && http.url_is_websocket(url) {
 		// A WebSocket URL parses, but it is not an HTTP request; the begin
 		// keeps the failure for h2_exchange_failure.
 		x._error = General_Error.Invalid_Config
-		x._failure = {http = .Invalid_URL}
+		x._failure = { http = .Invalid_URL }
 		return x._error
 	}
+
 	if !h2_client_open_allowed(c) {
 		return h2_client_closed_error(c)
 	}
+
 	d := &c._driver
 	// A caller's accept-encoding is sent as given and turns decoding off for
 	// the exchange; a Range request offers no coding.
 	caller_accept, ranged := http.request_coding_fields(request.headers)
 	accept := h2_request_accept(ranged, c._accept)
 	count, mapped := h2_client_fields(d.fields, d.names, c._headers, request^, content_length, "", accept)
+
 	if mapped != nil {
 		return h2_fields_error(mapped)
 	}
+
 	end_stream := content_length == 0 || !http.request_body_allowed(request.method)
 	opened := h2_client_open(c, x, d.fields[:count], end_stream, http.method_text(request.method), deadline)
+
 	if opened == nil {
 		x._body_left = content_length if content_length > 0 && !end_stream else -1
 		x._decode_off = caller_accept
 	}
+
 	return opened
 }
 
@@ -707,52 +766,69 @@ h2_exchange_begin :: proc(
 // the exchange's error after it failed.
 h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 	c, error := h2_exchange_client(x)
+
 	if error != nil {
 		return 0, error
 	}
+
 	if x._error != nil {
 		return 0, x._error
 	}
+
 	if x._tunnel != nil || x._finished {
 		return 0, .Wrong_Phase
 	}
+
 	if x._input.end {
 		return 0, .EOF
 	}
+
 	if x._closed {
 		return 0, .Handle_Closed
 	}
+
 	if len(data) == 0 {
 		return 0, {}
 	}
+
 	d := &c._driver
 	output, ok := http2.connection_stream_output(&d.engine, x._handle)
+
 	if !ok {
 		return 0, .Handle_Closed
 	}
+
 	if !h2_output_writable(output) {
 		return 0, .Pending
 	}
+
 	amount := min(len(data), d.limits.frame_payload_bytes)
 	chunk, copied := owned.copy_bounded(data[:amount], amount, d.allocator)
+
 	if copied != nil {
 		cause, _ := copied.(mem.Allocator_Error)
+
 		return 0, cause if cause != nil else mem.Allocator_Error.Out_Of_Memory
 	}
+
 	// The chunk that reaches content_length ends the stream (RFC 9113
 	// section 8.1), as Go's transport does: no empty DATA frame follows.
 	last := x._body_left >= 0 && i64(amount) == x._body_left
 	sent := http2.connection_send_data(&d.engine, x._handle, &chunk, last)
+
 	if sent != nil {
 		owned.destroy(&chunk)
 		if sent == http2.HTTP2_Error.Limit_Exceeded {
 			return 0, .Pending
 		}
+
 		return 0, h2_engine_error(sent)
 	}
+
 	if x._body_left >= 0 {
 		x._body_left = max(x._body_left - i64(amount), 0)
 	}
+
 	if last {
 		x._finished, x._length_ended = true, true
 	}
@@ -773,30 +849,38 @@ h2_exchange_write :: proc(x: ^H2_Exchange, data: []u8) -> (int, Error) {
 // .Reserved_Header.
 h2_exchange_finish :: proc(x: ^H2_Exchange, trailers: []http.Header = nil) -> Error {
 	c, error := h2_exchange_client(x)
+
 	if error != nil {
 		return error
 	}
+
 	if x._error != nil {
 		return x._error
 	}
+
 	if x._tunnel != nil {
 		return .Wrong_Phase
 	}
+
 	if x._finished {
 		if x._length_ended && len(trailers) > 0 {
 			return .Unsupported_Operation
 		}
+
 		return {}
 	}
+
 	if x._closed {
 		return .Handle_Closed
 	}
+
 	for field in trailers {
 		if http.trailer_field_forbidden(field.name) {
 			// RFC 9110 section 6.5.1, the rule HTTP/1.1 and HTTP/3 share.
 			return http.HTTP_Error.Reserved_Header
 		}
 	}
+
 	if sent := h2_exchange_end(c, x, trailers); sent != nil {
 		return sent
 	}
@@ -808,15 +892,19 @@ h2_exchange_finish :: proc(x: ^H2_Exchange, trailers: []http.Header = nil) -> Er
 // heads. .Pending before it; the exchange's error when it failed first.
 h2_exchange_head :: proc(x: ^H2_Exchange) -> (H2_Response, Error) {
 	_, error := h2_exchange_client(x)
+
 	if error != nil {
 		return {}, error
 	}
+
 	if x._head {
 		return x._response, {}
 	}
+
 	if x._error != nil {
 		return {}, x._error
 	}
+
 	if x._closed {
 		return {}, .Handle_Closed
 	}
@@ -831,42 +919,57 @@ h2_exchange_head :: proc(x: ^H2_Exchange) -> (H2_Response, Error) {
 // it did. A 2xx tunnel's exchange is .Wrong_Phase: read the tunnel.
 h2_exchange_read :: proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error) {
 	c, error := h2_exchange_client(x)
+
 	if error != nil {
 		return 0, error
 	}
+
 	if x._tunnel != nil && !x._tunnel.refused {
 		return 0, .Wrong_Phase
 	}
+
 	if x._error != nil {
 		return 0, x._error
 	}
+
 	if !x._head {
 		if x._closed {
 			return 0, .Handle_Closed
 		}
+
 		return 0, .Pending
 	}
+
 	d := &c._driver
+
 	if x._decoding {
 		n, read := h2_exchange_decode(x, d, buffer)
+
 		if read == .Pending {
 			h2_exchange_idle_arm(c, x)
 		}
+
 		return n, read
 	}
+
 	n := h2_input_read(d, &x._input, buffer)
+
 	if n > 0 {
 		return n, {}
 	}
+
 	if len(buffer) == 0 && h2_input_bytes(d, &x._input) > 0 {
 		return 0, {}
 	}
+
 	if x._input.end && h2_input_bytes(d, &x._input) == 0 {
 		return 0, .EOF
 	}
+
 	if x._closed {
 		return 0, .Handle_Closed
 	}
+
 	h2_exchange_idle_arm(c, x)
 
 	return 0, .Pending
@@ -887,9 +990,11 @@ h2_exchange_idle_arm :: proc(c: ^H2_Client, x: ^H2_Exchange) {
 @(private)
 h2_exchange_idle_check :: proc(c: ^H2_Client, x: ^H2_Exchange) -> bool {
 	d := &c._driver
+
 	if !x._idle.armed || x._input.end || !idle_clock_expired(&x._idle, d.runtime) {
 		return true
 	}
+
 	if receive, ok := http2.connection_stream_receive(&d.engine, x._input.handle);
 	   ok && (receive.window <= 0 || receive.connection_window <= 0) {
 		idle_clock_stop(&x._idle)
@@ -906,6 +1011,7 @@ h2_exchange_trailers :: proc(x: ^H2_Exchange) -> []http.Header {
 	if !h2_exchange_owner_or_idle(x, "h2_exchange_trailers") {
 		return nil
 	}
+
 	if _, error := h2_exchange_client(x); error != nil {
 		return nil
 	}
@@ -920,12 +1026,15 @@ h2_exchange_cancel :: proc(x: ^H2_Exchange) {
 	if !h2_exchange_owner_or_idle(x, "h2_exchange_cancel") {
 		return
 	}
+
 	if _, error := h2_exchange_client(x); error != nil {
 		return
 	}
+
 	if x._closed {
 		return
 	}
+
 	h2_exchange_fail(x, .Host_Cancelled, {}, true)
 }
 
@@ -945,18 +1054,23 @@ h2_exchange_destroy :: proc(x: ^H2_Exchange) {
 	if x == nil || x._self != x {
 		return
 	}
+
 	c := x._client
+
 	if c != nil && c._self == c {
 		if !owner_or_idle(c._driver.task, "h2_exchange_destroy") {
 			return
 		}
+
 		d := &c._driver
+
 		if state := x._tunnel; !x._closed && state != nil && state.fin_sent && state.input.end && !state.remote_reset && !state.reset_sent {
 			// A tunnel that ended both ways: the END_STREAM it queued still
 			// goes out and closes the stream. A reset now would cancel a
 			// stream the server saw end cleanly.
 			h2_exchange_close(x)
 		}
+
 		if !x._closed && x._error == nil && x._tunnel == nil && x._input.end {
 			// The response ended but the upload did not: the exchange
 			// succeeded and only its request body is left, so the stream
@@ -967,24 +1081,30 @@ h2_exchange_destroy :: proc(x: ^H2_Exchange) {
 				_ = http2.connection_reset(&d.engine, x._handle, .No_Error)
 				x._reset_sent = true
 			}
+
 			h2_exchange_close(x)
 		}
+
 		if !x._closed {
 			h2_exchange_fail(x, .Host_Cancelled, {}, true)
 		}
+
 		h2_input_discard(d, &x._input)
 		if x._tunnel != nil {
 			h2_tunnel_release(d, x._tunnel)
 			x._tunnel = nil
 		}
+
 		for &slot in c._exchanges {
 			if slot == x {
 				slot = nil
 			}
 		}
+
 		h2_driver_remember(d, x._handle)
 		c._changed = true
 	}
+
 	allocator := x._allocator
 	h2_headers_free(&x._response.headers, &x._header_storage, allocator)
 	h2_headers_free(&x._trailers, &x._trailer_storage, allocator)
@@ -999,6 +1119,7 @@ h2_exchange_sent :: proc(x: ^H2_Exchange) -> (on_wire: bool, response_started: b
 	if x == nil || x._self != x {
 		return false, false
 	}
+
 	if c := x._client; c != nil && c._self == c && !owner_or_idle(c._driver.task, "h2_exchange_sent") {
 		return false, false
 	}
@@ -1013,6 +1134,7 @@ h2_exchange_sent :: proc(x: ^H2_Exchange) -> (on_wire: bool, response_started: b
 // After a begin that refused a ws or wss URL, that refusal.
 h2_exchange_failure :: proc(x: ^H2_Exchange) -> Error {
 	failure, ok := h2_exchange_detail(x, "h2_exchange_failure")
+
 	if !ok {
 		return nil
 	}
@@ -1041,15 +1163,18 @@ h2_exchange_detail :: proc(x: ^H2_Exchange, name: string) -> (H2_Failure_Detail,
 	if x == nil {
 		return {}, false
 	}
+
 	if x._self != x {
 		// A begin that refused the request keeps why; a zero x has nothing.
 		failure := x._failure
 		failure.error = x._error
 		return failure, true
 	}
+
 	if c := x._client; c != nil && c._self == c && !owner_or_idle(c._driver.task, name) {
 		return {}, false
 	}
+
 	failure := x._failure
 	failure.error = x._error
 
@@ -1077,55 +1202,70 @@ h2_tunnel_open :: proc(
 	if x == nil || out == nil || protocol == "" {
 		return General_Error.Invalid_Config
 	}
+
 	if !h2_client_valid(c) {
 		return .Not_Initialized
 	}
+
 	if !is_current_task(c._driver.task) {
 		return .Wrong_Task
 	}
+
 	if x._self == x {
 		return General_Error.Already_Initialized
 	}
+
 	h2_client_enter(c)
 	if !h2_client_open_allowed(c) {
 		return h2_client_closed_error(c)
 	}
+
 	if !c._ready {
 		// As h2_exchange_begin's .Pending: the resume that takes the
 		// server's SETTINGS yields, so the caller retries.
 		c._open_blocked = true
 		return .Pending
 	}
+
 	d := &c._driver
 	send, _, known := http2.connection_connect_protocol(&d.engine)
+
 	if !known {
 		// c._ready says the server's SETTINGS arrived.
 		return internal_fault()
 	}
+
 	if !send {
 		return .Unsupported_Operation
 	}
+
 	if path != "" && path[0] != '/' {
 		return General_Error.Invalid_Config
 	}
+
 	room := false
+
 	for state in d.tunnels {
 		if state == nil {
 			room = true
 			break
 		}
 	}
+
 	if !room {
 		// Every tunnel slot is taken; one frees when its tunnel ends, and the
 		// resume that frees it yields, as for h2_exchange_begin.
 		c._open_blocked = true
 		return .Pending
 	}
+
 	scheme := "https://" if d.stream.kind == .TLS_Client else "http://"
 	url := c._url
+
 	if len(scheme) + len(authority) + len(path) > len(url) {
 		return .Capacity
 	}
+
 	at := copy(url, scheme)
 	at += copy(url[at:], authority)
 	at += copy(url[at:], path)
@@ -1133,18 +1273,24 @@ h2_tunnel_open :: proc(
 		url     = string(url[:at]),
 		headers = headers,
 	}
+
 	count, mapped := h2_client_fields(d.fields, d.names, c._headers, request, -1, protocol, "")
+
 	if mapped != nil {
 		return h2_fields_error(mapped)
 	}
+
 	if error := h2_client_open(c, x, d.fields[:count], false, "CONNECT", {}); error != nil {
 		return error
 	}
+
 	state, created := h2_tunnel_create(d, x._handle, x)
+
 	if !created {
-		h2_exchange_fail(x, mem.Allocator_Error.Out_Of_Memory, {http = .Out_Of_Memory}, true)
+		h2_exchange_fail(x, mem.Allocator_Error.Out_Of_Memory, { http = .Out_Of_Memory }, true)
 		return mem.Allocator_Error.Out_Of_Memory
 	}
+
 	state.head_pending = true
 	x._tunnel = state
 	out^ = state.view
@@ -1167,8 +1313,10 @@ h2_client_enter :: proc(c: ^H2_Client) {
 	if c._driven {
 		return
 	}
+
 	c._driven = true
 	d := &c._driver
+
 	if error := stream_drive(d.stream); error != nil && !d.closing {
 		h2_driver_lost(d, error)
 	}
@@ -1183,6 +1331,7 @@ h2_exchange_owner_or_idle :: proc(x: ^H2_Exchange, name: string) -> bool {
 	if x == nil || x._self != x {
 		return true
 	}
+
 	if c := x._client; c != nil && c._self == c {
 		return owner_or_idle(c._driver.task, name)
 	}
@@ -1193,6 +1342,7 @@ h2_exchange_owner_or_idle :: proc(x: ^H2_Exchange, name: string) -> bool {
 @(private)
 h2_client_closed_error :: proc(c: ^H2_Client) -> Error {
 	d := &c._driver
+
 	switch {
 	case c._goaway:
 		return .EOF
@@ -1223,41 +1373,48 @@ h2_client_config_resolve :: proc(config: H2_Client_Config) -> (H2_Client_Config,
 	if result.allocator.procedure == nil {
 		result.allocator = context.allocator
 	}
+
 	if result.ingress_bytes == 0 {
 		result.ingress_bytes = H2_DEFAULT_INGRESS
 	}
+
 	if result.settings_timeout == 0 {
 		result.settings_timeout = H2_DEFAULT_SETTINGS_TIMEOUT
 	}
+
 	if result.max_response_body_bytes == 0 {
 		result.max_response_body_bytes = http.DEFAULT_MAX_BODY_SIZE
 	}
+
 	if result.max_decoded_bytes == 0 {
 		result.max_decoded_bytes = result.max_response_body_bytes
 	}
+
 	if result.max_informational == 0 {
 		result.max_informational = H2_DEFAULT_INFORMATIONAL
 	}
+
 	idle, idle_valid := client_body_idle_resolve(result.body_idle_timeout)
 	result.body_idle_timeout = idle
-	if !idle_valid ||
-	   result.ingress_bytes < http2.FRAME_HEADER_SIZE ||
-	   result.settings_timeout < 0 ||
-	   result.max_informational < 0 ||
-	   result.max_response_body_bytes < 0 ||
-	   result.max_response_body_bytes > http.MAX_BODY_SIZE ||
-	   result.max_decoded_bytes < 0 ||
-	   result.max_decoded_bytes > http.MAX_BODY_SIZE {
-		return result, limits, false
-	}
+	if !idle_valid { return result, limits, false }
+	if result.ingress_bytes < http2.FRAME_HEADER_SIZE { return result, limits, false }
+	if result.settings_timeout < 0 { return result, limits, false }
+	if result.max_informational < 0 { return result, limits, false }
+	if result.max_response_body_bytes < 0 { return result, limits, false }
+	if result.max_response_body_bytes > http.MAX_BODY_SIZE { return result, limits, false }
+	if result.max_decoded_bytes < 0 { return result, limits, false }
+	if result.max_decoded_bytes > http.MAX_BODY_SIZE { return result, limits, false }
+
 	if streams, managed, ok := h2_scope_streams(config.scope, config.connection_limits); !ok {
 		return result, limits, false
 	} else if managed && streams < u64(limits.streams) {
 		limits.streams = int(streams)
 	}
+
 	if limits.streams < 1 || http2.limits_validate(limits) != nil {
 		return result, limits, false
 	}
+
 	result.limits = limits
 
 	return result, limits, true
@@ -1307,26 +1464,33 @@ h2_client_fields :: proc(
 	http.Error,
 ) {
 	limit := min(len(fields), len(headers))
+
 	if limit < 1 {
 		return 0, .Header_Limit
 	}
+
 	count, error := http.request_fields(request, names, headers[:limit - 1], content_length, protocol)
+
 	if error != nil {
 		return 0, error
 	}
+
 	if accept != "" {
 		present := false
+
 		for header in headers[:count] {
 			if header.name == "accept-encoding" {
 				present = true
 				break
 			}
 		}
+
 		if !present {
-			headers[count] = {"accept-encoding", accept}
+			headers[count] = { "accept-encoding", accept }
 			count += 1
 		}
 	}
+
 	for header, i in headers[:count] {
 		name := header.name
 		fields[i] = {
@@ -1350,6 +1514,7 @@ h2_client_open_allowed :: proc(c: ^H2_Client) -> bool {
 @(private)
 h2_client_open_count :: proc(c: ^H2_Client) -> int {
 	count := 0
+
 	for x in c._exchanges {
 		if x != nil && !x._closed {
 			count += 1
@@ -1364,13 +1529,17 @@ h2_client_can_open_now :: proc(c: ^H2_Client) -> bool {
 	if !h2_client_open_allowed(c) {
 		return false
 	}
+
 	open := h2_client_open_count(c)
+
 	if open >= c._driver.limits.streams {
 		return false
 	}
+
 	if peer, present := c._peer_streams.?; present && u64(open) >= u64(peer) {
 		return false
 	}
+
 	for x in c._exchanges {
 		if x == nil {
 			return true
@@ -1393,36 +1562,45 @@ h2_client_open :: proc(
 ) -> Error {
 	d := &c._driver
 	slot := -1
+
 	for registered, i in c._exchanges {
 		if registered == nil {
 			slot = i
 			break
 		}
 	}
+
 	busy := h2_client_open_count(c) > 0 || d.reap_count > 0 || !c._ready
+
 	if slot < 0 {
 		if busy {
 			c._open_blocked = true
 			return .Pending
 		}
+
 		return .Capacity
 	}
+
 	handle, opened := http2.connection_open(&d.engine, fields, end_stream)
 	// The engine refuses a stream once its metadata slots are taken; it
 	// starts with 8 of them.
 	if opened == http2.HTTP2_Error.Limit_Exceeded && h2_driver_grow(d) {
 		handle, opened = http2.connection_open(&d.engine, fields, end_stream)
 	}
+
 	if opened == http2.HTTP2_Error.Limit_Exceeded {
 		if busy {
 			c._open_blocked = true
 			return .Pending
 		}
+
 		return .Capacity
 	}
+
 	if opened != nil {
 		return h2_engine_error(opened)
 	}
+
 	x^ = {
 		_self      = x,
 		_client    = c,
@@ -1433,6 +1611,7 @@ h2_client_open :: proc(
 		_finished  = end_stream,
 		_body_left = -1,
 	}
+
 	x._response.content_length = -1
 	c._exchanges[slot] = x
 
@@ -1446,13 +1625,17 @@ h2_exchange_client :: proc(x: ^H2_Exchange) -> (^H2_Client, Error) {
 	if x == nil || x._self != x {
 		return nil, .Not_Initialized
 	}
+
 	c := x._client
+
 	if c == nil || c._self != c {
 		return nil, .Handle_Closed
 	}
+
 	if !is_current_task(c._driver.task) {
 		return nil, .Wrong_Task
 	}
+
 	h2_client_enter(c)
 
 	return c, {}
@@ -1463,6 +1646,7 @@ h2_client_find :: proc(c: ^H2_Client, handle: http2.Stream_Handle) -> ^H2_Exchan
 	if handle.stream_id == 0 {
 		return nil
 	}
+
 	for x in c._exchanges {
 		if x != nil && x._handle == handle {
 			return x
@@ -1489,6 +1673,7 @@ h2_exchange_close :: proc(x: ^H2_Exchange) {
 	if x._closed {
 		return
 	}
+
 	x._closed = true
 	h2_driver_remember(&x._client._driver, x._handle)
 }
@@ -1501,16 +1686,21 @@ h2_exchange_fail :: proc(x: ^H2_Exchange, error: Error, failure: H2_Failure_Deta
 	if x._error != nil {
 		return
 	}
+
 	d := &x._client._driver
+
 	if reset && !x._closed && !x._reset_sent && d.engine_ready && !d.aborted {
 		_ = http2.connection_reset(&d.engine, x._handle, .Cancel)
 		x._reset_sent = true
 	}
+
 	x._error = error
 	merged := failure
+
 	if merged.http == nil {
 		merged.http = x._failure.http
 	}
+
 	x._failure = merged
 	h2_input_discard(d, &x._input)
 	if state := x._tunnel; state != nil && !state.closed {
@@ -1518,9 +1708,11 @@ h2_exchange_fail :: proc(x: ^H2_Exchange, error: Error, failure: H2_Failure_Deta
 		if reset {
 			state.reset_sent = true
 		}
+
 		h2_input_discard(d, &state.input)
 		state.dirty = true
 	}
+
 	h2_exchange_close(x)
 }
 
@@ -1536,7 +1728,9 @@ h2_exchange_readiness :: proc(c: ^H2_Client, x: ^H2_Exchange) -> H2_Exchange_Rea
 		trailers      = x._trailers != nil,
 		closed        = x._closed,
 	}
+
 	d := &c._driver
+
 	if x._tunnel == nil && !x._finished && !x._closed && x._error == nil && d.engine_ready {
 		output, ok := http2.connection_stream_output(&d.engine, x._handle)
 		r.writable = ok && h2_output_writable(output)
@@ -1559,41 +1753,51 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		c._peer_streams = value.settings.max_concurrent_streams
 	case http2.Headers_Event:
 		x := h2_client_find(c, value.stream)
+
 		if x == nil || x._error != nil {
 			break
 		}
+
 		#partial switch value.kind {
 		case .Response:
 			h2_client_head(c, x, value)
 		case .Trailers:
 			if x._trailers == nil {
 				headers, storage, ok := h2_fields_clone(value.summary.fields, x._allocator)
+
 				if !ok {
-					h2_exchange_fail(x, mem.Allocator_Error.Out_Of_Memory, {http = .Out_Of_Memory}, true)
+					h2_exchange_fail(x, mem.Allocator_Error.Out_Of_Memory, { http = .Out_Of_Memory }, true)
 					break
 				}
+
 				x._trailers, x._trailer_storage = headers, storage
 			}
+
 			x._input.end = true
 		}
 	case http2.Data_Event:
 		x := h2_client_find(c, value.stream)
+
 		if x == nil || x._error != nil {
 			return .Release
 		}
+
 		if value.octets > 0 && !http.response_body_allowed(x._response.status, x._method) {
-			h2_exchange_fail(x, protocol_failed(), {http = .Conflicting_Framing}, true)
+			h2_exchange_fail(x, protocol_failed(), { http = .Conflicting_Framing }, true)
 			return .Release
 		}
+
 		if x._received + u64(value.octets) > u64(c._config.max_response_body_bytes) {
-			h2_exchange_fail(x, .Capacity, {http = .Body_Oversized}, true)
+			h2_exchange_fail(x, .Capacity, { http = .Body_Oversized }, true)
 			return .Release
 		}
+
 		h2_input_push(&x._input, value)
 		x._received += u64(value.octets)
 		if value.octets > 0 {
 			idle_clock_stop(&x._idle)
 		}
+
 		return .Taken
 	case http2.Stream_End_Event:
 		if x := h2_client_find(c, value.stream); x != nil && x._error == nil {
@@ -1601,13 +1805,16 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		}
 	case http2.Reset_Event:
 		x := h2_client_find(c, value.stream)
+
 		if x == nil {
 			h2_driver_remember(d, value.stream)
 			break
 		}
+
 		if x._reset_sent || x._error != nil {
 			break
 		}
+
 		if x._input.end && (value.code == .No_Error || x._head) {
 			// RFC 9113 section 8.1: with NO_ERROR the response is complete
 			// and the server wants no more of the request body. Any other
@@ -1620,10 +1827,12 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			if value.code != .No_Error {
 				x._failure.peer_code = u32(value.code)
 			}
+
 			x._finished = true
 			h2_exchange_close(x)
 			break
 		}
+
 		if x._head && x._method == "HEAD" && x._tunnel == nil {
 			// A HEAD response has no content (RFC 9113 section 8.1.1): the
 			// final head is the whole response. DATA after it was discarded
@@ -1633,6 +1842,7 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			h2_exchange_close(x)
 			break
 		}
+
 		if !value.remote {
 			// The engine reset the stream itself (its RST_STREAM is already
 			// queued): a response head over header_list_bytes or header_fields
@@ -1643,12 +1853,14 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			// peer data like HTTP/1.1's. Neither is the server's reset, so
 			// peer_code stays zero.
 			if value.code == .Enhance_Your_Calm {
-				h2_exchange_fail(x, .Capacity, {http = .Header_Oversized}, false)
+				h2_exchange_fail(x, .Capacity, { http = .Header_Oversized }, false)
 			} else {
-				h2_exchange_fail(x, protocol_failed(), {http = .Invalid_Header, engine = value.code}, false)
+				h2_exchange_fail(x, protocol_failed(), { http = .Invalid_Header, engine = value.code }, false)
 			}
+
 			break
 		}
+
 		// REFUSED_STREAM: the server did not process the request (RFC 9113
 		// section 8.7). The engine's Not_Processed_Event for it comes after
 		// this reset, which already failed the exchange.
@@ -1657,6 +1869,7 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			peer_code     = u32(value.code),
 			not_processed = value.code == .Refused_Stream,
 		}
+
 		h2_exchange_fail(x, .Peer_Reset, failure, false)
 	case http2.Not_Processed_Event:
 		if x := h2_client_find(c, value.stream); x != nil && x._error == nil {
@@ -1665,22 +1878,26 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 				peer_code     = u32(value.code),
 				not_processed = true,
 			}
+
 			// REFUSED_STREAM resets the stream; a GOAWAY below its id closes
 			// the connection to it. Either way it may be retried elsewhere.
 			error := .Peer_Reset if value.reason == .Peer_Refused else General_Error.EOF
 			h2_exchange_fail(x, error, failure, false)
 		}
+
 		h2_driver_remember(d, value.stream)
 	case http2.Goaway_Event:
 		if !c._goaway || value.last_stream_id < c._goaway_last {
 			c._goaway_last = value.last_stream_id
 		}
+
 		c._goaway = true
 		c._failure.peer_code = u32(value.code)
 		c._failure.peer_debug = c._goaway_debug[:copy(c._goaway_debug[:], value.debug)]
 		if !d.peer_gone && value.code != .No_Error {
 			d.peer_gone, d.peer_goaway = true, true
 		}
+
 		h2_driver_shutdown(d)
 	case http2.Terminal_Event:
 		d.failed = true
@@ -1700,29 +1917,36 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 	if status < 200 {
 		x._informational += 1
 		if x._informational > c._config.max_informational {
-			h2_exchange_fail(x, .Capacity, {http = .Too_Many_Informational}, true)
+			h2_exchange_fail(x, .Capacity, { http = .Too_Many_Informational }, true)
 		}
+
 		return
 	}
+
 	if x._head {
-		h2_exchange_fail(x, protocol_failed(), {http = .Invalid_Status}, true)
+		h2_exchange_fail(x, protocol_failed(), { http = .Invalid_Status }, true)
 		return
 	}
+
 	headers, storage, ok := h2_fields_clone(value.summary.fields, x._allocator)
+
 	if !ok {
-		h2_exchange_fail(x, mem.Allocator_Error.Out_Of_Memory, {http = .Out_Of_Memory}, true)
+		h2_exchange_fail(x, mem.Allocator_Error.Out_Of_Memory, { http = .Out_Of_Memory }, true)
 		return
 	}
+
 	x._response = {
 		status         = status,
 		headers        = headers,
 		content_length = -1,
 	}
+
 	x._header_storage = storage
 	x._head = true
 	if x._deadline_head {
 		x._deadline = {}
 	}
+
 	if length, present := value.summary.content_length.?; present {
 		// A response to HEAD, a 204 or a 304 carries no content: its
 		// Content-Length names the selected representation, not octets
@@ -1732,20 +1956,24 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 		// framing before its check) and the HTTP/3 client, which only
 		// records the value.
 		if length > u64(c._config.max_response_body_bytes) && http.response_body_allowed(status, x._method) {
-			h2_exchange_fail(x, .Capacity, {http = .Body_Oversized}, true)
+			h2_exchange_fail(x, .Capacity, { http = .Body_Oversized }, true)
 			return
 		}
+
 		x._response.content_length = i64(length)
 	}
+
 	if value.end_stream {
 		x._input.end = true
 	}
+
 	if state := x._tunnel; state != nil {
 		h2_tunnel_head_received(state, status)
 		if !state.refused {
 			return
 		}
 	}
+
 	// A 206 carries a range of the coded representation, which cannot be
 	// decoded on its own (RFC 9110 section 15.3.7): it passes through.
 	if c._config.decode != {} && !x._decode_off && status != 206 && http.response_body_allowed(status, x._method) && h2_one_content_encoding(headers) {
@@ -1753,24 +1981,30 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 			if header.name != "content-encoding" {
 				continue
 			}
+
 			coding, known := http.content_encoding_parse(header.value)
+
 			if !known || coding == .Identity || coding not_in c._config.decode {
 				break
 			}
+
 			config := Body_Decoder_Config {
 				coding            = coding,
 				max_encoded_bytes = c._config.max_response_body_bytes,
 				max_decoded_bytes = c._config.max_decoded_bytes,
 				allocator         = x._allocator,
 			}
+
 			if error := body_decoder_init(&x._decoder, config); error != nil {
 				detail: http.Error = .Content_Decoding_Failed
 				if allocation, failed := error.(mem.Allocator_Error); failed {
 					detail = allocation
 				}
-				h2_exchange_fail(x, error, {http = detail}, true)
+
+				h2_exchange_fail(x, error, { http = detail }, true)
 				return
 			}
+
 			x._decoding = true
 			x._response.coding = coding
 			x._response.content_length = -1
@@ -1785,11 +2019,13 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 @(private)
 h2_one_content_encoding :: proc(headers: []http.Header) -> bool {
 	count := 0
+
 	for header in headers {
 		if http.ascii_equal_fold(header.name, "content-encoding") {
 			count += 1
 		}
 	}
+
 	return count == 1
 }
 
@@ -1797,34 +2033,43 @@ h2_one_content_encoding :: proc(headers: []http.Header) -> bool {
 @(private)
 h2_fields_clone :: proc(fields: []hpack.Field, allocator: mem.Allocator) -> ([]http.Header, []u8, bool) {
 	count, bytes := 0, 0
+
 	for field in fields {
 		if len(field.name) > 0 && field.name[0] != ':' {
 			count += 1
 			bytes += len(field.name) + len(field.value)
 		}
 	}
+
 	if count == 0 {
 		return nil, nil, true
 	}
+
 	storage, failed := make([]u8, max(bytes, 1), allocator)
+
 	if failed != nil {
 		return nil, nil, false
 	}
+
 	headers, failure := make([]http.Header, count, allocator)
+
 	if failure != nil {
 		delete(storage, allocator)
 		return nil, nil, false
 	}
+
 	at, index := 0, 0
+
 	for field in fields {
 		if len(field.name) == 0 || field.name[0] == ':' {
 			continue
 		}
+
 		name_at := at
 		at += copy(storage[at:], field.name)
 		value_at := at
 		at += copy(storage[at:], field.value)
-		headers[index] = {string(storage[name_at:value_at]), string(storage[value_at:at])}
+		headers[index] = { string(storage[name_at:value_at]), string(storage[value_at:at]) }
 		index += 1
 	}
 
@@ -1837,37 +2082,48 @@ h2_fields_clone :: proc(fields: []hpack.Field, allocator: mem.Allocator) -> ([]h
 h2_exchange_end :: proc(c: ^H2_Client, x: ^H2_Exchange, trailers: []http.Header) -> Error {
 	d := &c._driver
 	output, ok := http2.connection_stream_output(&d.engine, x._handle)
+
 	if !ok {
 		return .Handle_Closed
 	}
+
 	if !h2_output_room(output) {
 		return .Pending
 	}
+
 	if len(trailers) > 0 {
 		fields, built := h2_response_fields(d.fields, d.names, 0, trailers, -1, false)
+
 		if !built {
 			// More trailers than the field scratch holds.
 			return .Capacity
 		}
+
 		sent := http2.connection_send_trailers(&d.engine, x._handle, fields)
+
 		if sent == http2.HTTP2_Error.Limit_Exceeded {
 			return .Pending
 		}
+
 		if sent != nil {
 			return h2_engine_error(sent)
 		}
+
 	} else {
 		empty: owned.Chunk
 		empty, _ = owned.copy_bounded(nil, 0, d.allocator)
 		sent := http2.connection_send_data(&d.engine, x._handle, &empty, true)
+
 		if sent != nil {
 			owned.destroy(&empty)
 			if sent == http2.HTTP2_Error.Limit_Exceeded {
 				return .Pending
 			}
+
 			return h2_engine_error(sent)
 		}
 	}
+
 	x._finished = true
 
 	return {}
@@ -1880,64 +2136,80 @@ h2_exchange_decode :: proc(x: ^H2_Exchange, d: ^H2_Driver, buffer: []u8) -> (int
 	input := &x._input
 	read := 0
 	decode_failed :: proc(x: ^H2_Exchange, failure: Coding_Decode_Error) -> (int, Error) {
-		h2_exchange_fail(x, decode_failure(failure), {http = .Content_Decoding_Failed, decode = failure}, !x._input.end)
+		h2_exchange_fail(x, decode_failure(failure), { http = .Content_Decoding_Failed, decode = failure }, !x._input.end)
 		return 0, x._error
 	}
 
 	for read < len(buffer) && !x._decode_done {
 		unread := h2_input_bytes(d, input)
+
 		if unread == 0 {
 			if !input.end {
 				break
 			}
+
 			if !x._coded_seen {
 				// Content-Encoding on an empty body: empty, as Go reads it.
 				x._decode_done = true
 				break
 			}
+
 			r := body_decoder_step(&x._decoder, nil, buffer[read:], true)
+
 			if r.err != .None {
 				return decode_failed(x, r.err)
 			}
+
 			read += r.produced
 			if r.status == .Done {
 				x._decode_done = true
 			} else if r.produced == 0 {
 				break
 			}
+
 			continue
 		}
+
 		x._coded_seen = true
 		view, _ := http2.connection_read_view(&d.engine, input.handle)
 		last := input.end && len(view) == unread
 		r := body_decoder_step(&x._decoder, view, buffer[read:], last)
+
 		if r.err != .None {
 			return decode_failed(x, r.err)
 		}
+
 		if r.consumed > 0 {
 			_ = http2.connection_read_advance(&d.engine, input.handle, r.consumed)
 		}
+
 		read += r.produced
 		if r.consumed == 0 && r.produced == 0 {
 			break
 		}
+
 		if r.status == .Done {
 			x._decode_done = true
 		}
 	}
+
 	if x._decode_done && h2_input_bytes(d, input) > 0 {
 		// Bytes after the end of the coded body.
 		return decode_failed(x, .Trailing_Data)
 	}
+
 	if read > 0 {
 		return read, {}
 	}
+
 	if x._decode_done && input.end && h2_input_bytes(d, input) == 0 {
 		return 0, .EOF
 	}
+
 	if len(buffer) == 0 {
 		return 0, {}
 	}
+
 	if x._closed && !input.end {
 		return 0, .Handle_Closed
 	}
@@ -1965,36 +2237,45 @@ h2_client_exchanges :: proc(c: ^H2_Client) -> bool {
 		if d.shutdown || !c._close_seen {
 			progress = true
 		}
+
 		c._close_seen = true
 	}
+
 	drained := c._closing && c._drain != {} && deadline_expired(d.runtime, c._drain)
+
 	if drained {
 		c._drain = {}
 	}
+
 	for x in c._exchanges {
 		if x == nil || x._closed {
 			continue
 		}
+
 		if drained ||
 		   (x._deadline != {} && deadline_expired(d.runtime, x._deadline)) ||
 		   !h2_exchange_idle_check(c, x) {
-			h2_exchange_fail(x, .Deadline_Exceeded, {http = .Deadline_Failed}, true)
+			h2_exchange_fail(x, .Deadline_Exceeded, { http = .Deadline_Failed }, true)
 			progress = true
 			continue
 		}
+
 		if state := x._tunnel; state != nil && !state.refused {
 			if state.closed {
 				h2_exchange_close(x)
 				progress = true
 			}
+
 			continue
 		}
+
 		if x._input.end && !x._finished && x._tunnel != nil {
 			// A refused tunnel: its response ended, so end the request too.
 			if h2_exchange_end(c, x, nil) == nil {
 				progress = true
 			}
 		}
+
 		if x._finished && x._input.end {
 			h2_exchange_close(x)
 			progress = true
@@ -2008,21 +2289,26 @@ h2_client_exchanges :: proc(c: ^H2_Client) -> bool {
 @(private)
 h2_client_close_all :: proc(c: ^H2_Client) {
 	d := &c._driver
+
 	for x in c._exchanges {
 		if x == nil || x._closed {
 			continue
 		}
+
 		if x._input.end && x._head && x._tunnel == nil {
 			h2_exchange_close(x)
 			continue
 		}
+
 		// The connection's own Error when it failed (the Stream's with its
 		// cause, the engine's, a timeout), .EOF after the server's
 		// GOAWAY, .Handle_Closed when it closed here.
 		error := d.error
+
 		if error == nil {
 			error = .EOF if c._goaway else .Handle_Closed
 		}
+
 		failure := H2_Failure_Detail {
 			http      = .IO_Failed,
 			engine    = c._failure.engine,
@@ -2034,6 +2320,7 @@ h2_client_close_all :: proc(c: ^H2_Client) {
 			// read as its GOAWAY.
 			not_processed = c._goaway && x._handle.stream_id > c._goaway_last,
 		}
+
 		h2_exchange_fail(x, error, failure, false)
 	}
 }
@@ -2047,36 +2334,46 @@ h2_client_pass :: proc(c: ^H2_Client) -> bool {
 	if d.closing {
 		return false
 	}
+
 	if h2_driver_read(d) {
 		progress = true
 	}
+
 	if h2_driver_feed(d) {
 		progress = true
 	}
+
 	// Input before timers, as nginx orders them: what the peer sent while the
 	// task was not running (a SETTINGS ACK, the rest of a frame, a request)
 	// is read before the connection's deadlines are judged.
 	if h2_driver_deadlines(d) {
 		progress = true
 	}
+
 	if h2_driver_pump(d) {
 		progress = true
 	}
+
 	if h2_client_exchanges(c) {
 		progress = true
 	}
+
 	if h2_driver_tunnels(d) {
 		progress = true
 	}
+
 	if h2_driver_reap(d) {
 		progress = true
 	}
+
 	if h2_driver_engine(d) {
 		progress = true
 	}
+
 	if h2_driver_pump(d) {
 		progress = true
 	}
+
 	if h2_driver_write(d) {
 		progress = true
 		for x in c._exchanges {
@@ -2085,10 +2382,12 @@ h2_client_pass :: proc(c: ^H2_Client) -> bool {
 			}
 		}
 	}
+
 	// After the write: see h2_driver_write_stall.
 	if h2_driver_write_stall(d) {
 		progress = true
 	}
+
 	if h2_driver_finished(d) {
 		d.closing = true
 		h2_client_close_all(c)
@@ -2116,21 +2415,25 @@ h2_client_close_step :: proc(c: ^H2_Client) -> (result: Resume_Result, finished:
 			d.stream_closed = true
 		} else {
 			deadline := d.close_deadline
+
 			if deadline == {} {
 				deadline = deadline_after(d.runtime, d.close_timeout)
 				d.close_deadline = deadline
 			}
+
 			if stream_close(d.stream, deadline) != .Pending {
 				d.stream_closed = true
 			}
 		}
 	}
+
 	if d.stream_closed && (d.stream_settled || stream_quiescent(d.stream)) {
 		for x in c._exchanges {
 			if x != nil {
 				return .Waiting, false
 			}
 		}
+
 		return .Done, true
 	}
 
@@ -2141,6 +2444,7 @@ h2_client_close_step :: proc(c: ^H2_Client) -> (result: Resume_Result, finished:
 @(private)
 h2_client_next_deadline :: proc(c: ^H2_Client) -> Deadline {
 	wake := c._drain if c._closing else {}
+
 	for x in c._exchanges {
 		if x != nil && !x._closed {
 			wake = h2_earlier(wake, x._deadline)

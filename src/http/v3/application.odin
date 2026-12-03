@@ -35,22 +35,26 @@ Server_Request :: struct {
 	// events). The application may change it until the request is released.
 	response_min_rate:         int,
 }
+
 Response_Status :: enum {
 	Pending,
 	Ready,
 	Failed,
 }
+
 Stream_Status :: enum {
 	Chunk,
 	Pending,
 	Done,
 	Failed,
 }
+
 Response_Stream :: struct {
 	data: rawptr,
 	next: proc(data: rawptr, destination: []u8) -> (n: int, status: Stream_Status),
 	drop: proc(data: rawptr),
 }
+
 Server_Response :: struct {
 	// Positive finite total response phase budget; zero inherits policy. No timer when phases disabled.
 	response_timeout: time.Duration,
@@ -61,6 +65,7 @@ Server_Response :: struct {
 	body:             []u8,
 	stream:           Response_Stream,
 }
+
 Request_Handler :: #type proc(user: rawptr, request: ^Server_Request, response: ^Server_Response) -> Response_Status
 Request_Release :: #type proc(user: rawptr, request: ^Server_Request)
 
@@ -80,6 +85,7 @@ Upload_Status :: enum {
 	End,
 	Failed,
 }
+
 Upload_Source :: struct {
 	data:           rawptr,
 	read:           proc(data: rawptr, destination: []u8) -> (n: int, ok: bool),
@@ -87,6 +93,7 @@ Upload_Source :: struct {
 	next:           proc(data: rawptr, destination: []u8) -> (int, Upload_Status),
 	trailers:       proc(data: rawptr) -> []Field,
 }
+
 Client_Request :: struct {
 	body_sink:                 ^Body_Sink,
 	early_data:                bool,
@@ -145,6 +152,7 @@ Body_Status :: enum {
 	Pending,
 	Failed,
 }
+
 // Chunks are borrowed for this call. Return exactly how many bytes were accepted.
 // Pending pauses native reads; the callback is polled again with retained bytes,
 // or an empty non-final chunk if it accepted the entire previous chunk.
@@ -152,6 +160,7 @@ Body_Sink :: struct {
 	data:  rawptr,
 	write: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_Status),
 }
+
 body_deliver :: proc(c: ^Client, s: ^Client_Stream, chunk: []u8) -> int {
 	if c.request.max_response_bytes > 0 &&
 	   u64(len(chunk)) > u64(c.request.max_response_bytes) - min(u64(c.request.max_response_bytes), c.received_bytes) {
@@ -190,6 +199,7 @@ body_deliver :: proc(c: ^Client, s: ^Client_Stream, chunk: []u8) -> int {
 
 	return n
 }
+
 body_finish :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 	if s.body_final || c.request.body_sink == nil {
 		return true
@@ -212,6 +222,7 @@ body_finish :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 
 	return true
 }
+
 body_resume :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 	if !s.body_backpressure {
 		return true
@@ -243,6 +254,7 @@ body_resume :: proc(c: ^Client, s: ^Client_Stream) -> bool {
 
 	return !s.body_backpressure
 }
+
 normal_frame_header :: proc(src: []u8) -> (u64, u64, int, Error) {
 	kind, kn, e := varint_decode(src)
 
@@ -254,6 +266,7 @@ normal_frame_header :: proc(src: []u8) -> (u64, u64, int, Error) {
 
 	return kind, length, kn + ln, le
 }
+
 normal_incremental :: proc(kind: u64) -> bool {
 	if kind == FRAME_DATA {
 		return true
@@ -1113,6 +1126,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		slot.response = {
 			status = slot.refused,
 		}
+
 	} else if s.on_request != nil {
 		slot.unhandled = false
 
@@ -1123,6 +1137,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			return live_stream_error(s, slot, .H3_Internal_Error)
 		case .Ready:
 		}
+
 	} else {
 		body := CURL_BODY
 
@@ -1155,7 +1170,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 
 	fields: [64]Field
 	status: [3]u8
-	fields[0] = {":status", fmt.bprintf(status[:], "%d", slot.response.status), false}
+	fields[0] = { ":status", fmt.bprintf(status[:], "%d", slot.response.status), false }
 	copy(fields[1:], slot.response.headers)
 	count := len(slot.response.headers) + 1
 	// An origin server with a clock MUST send Date in a final response (RFC
@@ -1165,13 +1180,16 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	// client bound it to.
 	date_buffer: [http.DATE_LENGTH]u8
 	dated := count == len(fields)
+
 	for field in slot.response.headers {
 		dated = dated || http.ascii_equal_fold(field.name, "date")
 	}
+
 	if !dated {
-		fields[count] = {"date", http.date_format(date_buffer[:], time.now()), false}
+		fields[count] = { "date", http.date_format(date_buffer[:], time.now()), false }
 		count += 1
 	}
+
 	block: [7000]u8
 
 	if e, _ := section_check(fields[:count], .Response); e != nil {
@@ -1269,7 +1287,7 @@ live_owes_continue :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 // Encodes the 100 (Continue) head of slot's request into slot.interim, which
 // live_write_interim sends ahead of the response.
 live_interim_continue :: proc(s: ^Live, slot: ^In_Stream) -> bool {
-	fields := [1]Field{{":status", "100", false}}
+	fields := [1]Field{{ ":status", "100", false }}
 
 	if e := qpack_prepare_fields(&s.qpack, &s.enc, &s.encoder, fields[:]); e != nil {
 		die_h3(s, "interim compression", e, .None)
@@ -1470,6 +1488,7 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 					return
 				}
 			}
+
 		} else {
 			slot.stream_done = true
 		}
@@ -1741,10 +1760,12 @@ live_send_application :: proc(s: ^Live) {
 // (h1_transfer_resume) and HTTP/2 (h2_server_rate_accounts) keep it out.
 live_rate_accounts :: proc(s: ^Live, now: i64, skip: bool) {
 	at := now * i64(time.Millisecond)
+
 	for &slot in s.in_streams {
 		if !slot.used || !slot.rate_started {
 			continue
 		}
+
 		if skip {
 			http.rate_skip(&slot.rate, at)
 		} else {
@@ -1917,7 +1938,7 @@ live_cancel_request :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 // takes one recv_max_streams for both kinds, and the transport raises each
 // kind from its own as streams close.
 live_stream_limits :: proc(s: ^Live) {
-	s.transport.recv_streams = {u64(request_stream_limit(s.config)), PEER_UNI_STREAMS}
+	s.transport.recv_streams = { u64(request_stream_limit(s.config)), PEER_UNI_STREAMS }
 }
 
 live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
@@ -1974,10 +1995,12 @@ client_result_header :: proc(result: ^Client_Result, index: int) -> (Field, bool
 		},
 		true
 }
+
 // The head bound a connection advertises, from the request that opens it.
 client_head_bytes :: proc(request: Client_Request) -> int {
 	return request.max_head_bytes if request.max_head_bytes > 0 else CLIENT_HEAD_BYTES
 }
+
 client_save_header :: proc(c: ^Client, f: Field) -> bool {
 	if c.header_count >= len(c.header_offsets) || len(f.name) + len(f.value) > len(c.header_storage) - c.header_bytes {
 		return false
@@ -1998,6 +2021,7 @@ client_save_header :: proc(c: ^Client, f: Field) -> bool {
 
 	return true
 }
+
 client_request_valid :: proc(r: Client_Request) -> bool {
 	if r.body_sink != nil && r.body_sink.write == nil {
 		return false
@@ -2011,21 +2035,19 @@ client_request_valid :: proc(r: Client_Request) -> bool {
 		return false
 	}
 
-	if len(r.method) == 0 ||
-	   len(r.method) > 16 ||
-	   len(r.target) == 0 ||
-	   len(r.target) > 256 ||
-	   r.target[0] != '/' ||
-	   len(r.authority) == 0 ||
-	   len(r.authority) > 300 ||
-	   len(r.headers) > 60 ||
-	   r.max_response_bytes < 0 ||
-	   r.max_head_bytes < 0 ||
-	   r.max_head_bytes > CLIENT_HEAD_BYTES ||
-	   r.max_informational < 0 ||
-	   !receive_buffer_valid(r.receive_buffer_bytes) {
-		return false
-	}
+	if len(r.method) == 0 { return false }
+	if len(r.method) > 16 { return false }
+	if len(r.target) == 0 { return false }
+	if len(r.target) > 256 { return false }
+	if r.target[0] != '/' { return false }
+	if len(r.authority) == 0 { return false }
+	if len(r.authority) > 300 { return false }
+	if len(r.headers) > 60 { return false }
+	if r.max_response_bytes < 0 { return false }
+	if r.max_head_bytes < 0 { return false }
+	if r.max_head_bytes > CLIENT_HEAD_BYTES { return false }
+	if r.max_informational < 0 { return false }
+	if !receive_buffer_valid(r.receive_buffer_bytes) { return false }
 
 	if r.upload != nil {
 		if len(r.body) > 0 {
@@ -2036,6 +2058,7 @@ client_request_valid :: proc(r: Client_Request) -> bool {
 			if r.upload.content_length < -1 {
 				return false
 			}
+
 		} else if r.upload.read == nil || r.upload.content_length < 0 {
 			return false
 		}
@@ -2044,10 +2067,10 @@ client_request_valid :: proc(r: Client_Request) -> bool {
 	// A field the section rules refuse is the caller's mistake, found before
 	// a connection is involved and not when the request is written on one.
 	fields: [64]Field
-	fields[0] = {":method", r.method, false}
-	fields[1] = {":scheme", "https", false}
-	fields[2] = {":authority", r.authority, false}
-	fields[3] = {":path", r.target, false}
+	fields[0] = { ":method", r.method, false }
+	fields[1] = { ":scheme", "https", false }
+	fields[2] = { ":authority", r.authority, false }
+	fields[3] = { ":path", r.target, false }
 	copy(fields[4:], r.headers)
 
 	if checked, _ := section_check(fields[:4 + len(r.headers)], .Request); checked != nil {
@@ -2084,6 +2107,7 @@ client_request_valid :: proc(r: Client_Request) -> bool {
 
 	return total <= 6500
 }
+
 client_exchange_request :: proc(
 	address: net.Endpoint,
 	name: string,
@@ -2095,6 +2119,7 @@ client_exchange_request :: proc(
 	defer pool_close(&pool)
 	return pool_exchange_request(&pool, address, name, request, roots, deadline)
 }
+
 client_adopt :: proc(c: ^Client) -> bool {
 	if c.early_started && c.finished_sent && quic.early(&c.transport) {
 		return client_early_confirm(c)
@@ -2159,6 +2184,7 @@ client_adopt :: proc(c: ^Client) -> bool {
 		if c.have_peer_reset_token {
 			token = c.peer_reset_token[:]
 		}
+
 		if migration_error := quic.migration_enable(
 			&c.transport,
 			c.peer,
@@ -2169,6 +2195,7 @@ client_adopt :: proc(c: ^Client) -> bool {
 		); migration_error != .None {
 			return client_fail(c, .Protocol, "migration config")
 		}
+
 		c.migration_ready = true
 	}
 
@@ -2193,9 +2220,9 @@ client_adopt :: proc(c: ^Client) -> bool {
 	c.encoder_out.id = 6
 	c.decoder_out.id = 10
 	settings := [?]Setting {
-		{SETTING_QPACK_MAX_TABLE_CAPACITY, u64(c.qpack.config.table_capacity)},
-		{SETTING_QPACK_BLOCKED_STREAMS, u64(c.qpack.config.blocked_streams)},
-		{SETTING_MAX_FIELD_SECTION_SIZE, u64(c.head_bytes)},
+		{ SETTING_QPACK_MAX_TABLE_CAPACITY, u64(c.qpack.config.table_capacity) },
+		{ SETTING_QPACK_BLOCKED_STREAMS, u64(c.qpack.config.blocked_streams) },
+		{ SETTING_MAX_FIELD_SECTION_SIZE, u64(c.head_bytes) },
 	}
 
 	n, e2, _ := encode_control(c.control.data[:], settings[:])
@@ -2210,6 +2237,7 @@ client_adopt :: proc(c: ^Client) -> bool {
 
 	return true
 }
+
 client_application_receive :: proc(c: ^Client) -> bool {
 	if critical_stream_stopped(&c.transport, c.control.id, c.encoder_out.id, c.decoder_out.id) {
 		return client_fail_code(c, .Protocol, "critical stream stopped", .H3_Closed_Critical_Stream)
@@ -2285,6 +2313,7 @@ client_application_receive :: proc(c: ^Client) -> bool {
 					c.reset_code = code
 				}
 			}
+
 			if id & 2 != 0 && (!stream.opened || !qpack_critical_stream(stream.class)) {
 				stream.discard = true
 				continue
@@ -2416,6 +2445,7 @@ client_application_receive :: proc(c: ^Client) -> bool {
 
 	return true
 }
+
 client_application_out :: proc(c: ^Client, out: ^Out_Stream) -> bool {
 	if out.sent >= out.n {
 		return true
@@ -2441,6 +2471,7 @@ client_application_out :: proc(c: ^Client, out: ^Out_Stream) -> bool {
 
 	return true
 }
+
 client_application_request :: proc(c: ^Client) -> bool {
 	if !c.request_queued || c.request_fin {
 		return true
@@ -2448,10 +2479,10 @@ client_application_request :: proc(c: ^Client) -> bool {
 
 	if !c.request_headers_ready {
 		fields: [65]Field
-		fields[0] = {":method", c.request.method, false}
-		fields[1] = {":scheme", "https", false}
-		fields[2] = {":authority", c.request.authority, false}
-		fields[3] = {":path", c.request.target, false}
+		fields[0] = { ":method", c.request.method, false }
+		fields[1] = { ":scheme", "https", false }
+		fields[2] = { ":authority", c.request.authority, false }
+		fields[3] = { ":path", c.request.target, false }
 		copy(fields[4:], c.request.headers)
 		count := 4 + len(c.request.headers)
 		length: [24]u8
@@ -2472,7 +2503,7 @@ client_application_request :: proc(c: ^Client) -> bool {
 				n = c.request.upload.content_length
 			}
 
-			fields[count] = {"content-length", fmt.bprintf(length[:], "%d", n), false}
+			fields[count] = { "content-length", fmt.bprintf(length[:], "%d", n), false }
 			count += 1
 		}
 
@@ -2585,6 +2616,7 @@ client_application_request :: proc(c: ^Client) -> bool {
 
 				c.upload_read += i64(n)
 			}
+
 		} else if c.request.upload != nil {
 			left := c.request.upload.content_length - c.upload_read
 
@@ -2612,6 +2644,7 @@ client_application_request :: proc(c: ^Client) -> bool {
 
 				c.upload_read += i64(n)
 			}
+
 		} else if c.request_body_at < len(c.request.body) {
 			n = copy(chunk[:], c.request.body[c.request_body_at:])
 			c.request_body_at += n
@@ -2679,6 +2712,7 @@ client_application_request :: proc(c: ^Client) -> bool {
 
 	return true
 }
+
 client_application_drive :: proc(c: ^Client) -> bool {
 	if !client_adopt(c) {
 		return false
@@ -2694,16 +2728,15 @@ client_application_drive :: proc(c: ^Client) -> bool {
 		if c.response_ready || client_response_buffered(c) {
 			return true
 		}
+
 		// client_peer_draining holds only for a clean close.
 		return client_fail(c, .Peer_Closed, "peer closed")
 	}
 
-	if !client_application_out(c, &c.control) ||
-	   !client_application_out(c, &c.encoder_out) ||
-	   !client_application_out(c, &c.decoder_out) ||
-	   !client_application_request(c) {
-		return false
-	}
+	if !client_application_out(c, &c.control) { return false }
+	if !client_application_out(c, &c.encoder_out) { return false }
+	if !client_application_out(c, &c.decoder_out) { return false }
+	if !client_application_request(c) { return false }
 
 	if !goaway_write_pending(&c.shutdown, .Client, &c.control) {
 		return client_fail(c, .Protocol, "goaway queue")
@@ -2910,7 +2943,7 @@ live_early_policy_valid :: proc(tickets: ^tls.Server_Ticket_Config, policy: Earl
 
 	copy := tickets^
 	early: tls.Server_Early_Data_Config
-	profile := [1]u8{1}
+	profile := [1]u8{ 1 }
 
 	if policy == nil {
 		copy.early_data = nil
@@ -2923,6 +2956,7 @@ live_early_policy_valid :: proc(tickets: ^tls.Server_Ticket_Config, policy: Earl
 
 	return tls.server_ticket_config_valid(&copy)
 }
+
 live_early_configure :: proc(s: ^Live) -> ^tls.Server_Ticket_Config {
 	if s.config.tickets == nil {
 		return nil
@@ -2964,6 +2998,7 @@ live_early_configure :: proc(s: ^Live) -> ^tls.Server_Ticket_Config {
 
 	return &s.ticket_policy
 }
+
 live_early_start :: proc(s: ^Live, secret: []u8) -> bool {
 	if s.early_started || !tls.server_handshake_early_accepted(&s.owner) || s.config.early_request_policy == nil {
 		die(s, "early secret state")
@@ -2999,6 +3034,7 @@ live_early_start :: proc(s: ^Live, secret: []u8) -> bool {
 
 	return true
 }
+
 live_early_ingest :: proc(s: ^Live, packet: []u8) -> bool {
 	if !s.early_started && !s.early_confirmed {
 		return true
@@ -3038,6 +3074,7 @@ live_early_ingest :: proc(s: ^Live, packet: []u8) -> bool {
 
 	return !s.dead
 }
+
 live_early_confirm :: proc(s: ^Live) -> bool {
 	if !s.early_started || !s.complete {
 		return false
@@ -3086,6 +3123,7 @@ Request_Phase_Policy :: struct {
 	header, body, large_body, response, connect_accept, connect_close: time.Duration,
 	large_body_threshold:                                              int,
 }
+
 Request_Phase :: enum {
 	None,
 	Header,
@@ -3208,14 +3246,12 @@ request_phase_tick_at :: proc(s: ^Live, now: i64) -> bool {
 }
 
 request_phase_tick_slot_at :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
-	if !s.config.request_phases.enabled ||
-	   !slot.used ||
-	   slot.released ||
-	   slot.phase == .None ||
-	   slot.phase == .Tunnel ||
-	   slot.phase == .Terminal {
-		return true
-	}
+	if !s.config.request_phases.enabled { return true }
+	if !slot.used { return true }
+	if slot.released { return true }
+	if slot.phase == .None { return true }
+	if slot.phase == .Tunnel { return true }
+	if slot.phase == .Terminal { return true }
 
 	// Octets the peer sent in time may still wait in the socket
 	// (PHASE_RECEIVE_BACKLOG): they are taken in first.
@@ -3278,11 +3314,13 @@ Goaway_State :: struct {
 	// (transport_now milliseconds; live_goaway_tick).
 	final_at:                                i64,
 }
+
 GOAWAY_SERVER_MAX :: MAX_VARINT - 3
 
 goaway_id_valid :: proc(sender: Role, id: u64) -> bool {
 	return id <= MAX_VARINT && (sender == .Client || (sender == .Server && id & 3 == 0))
 }
+
 goaway_decode :: proc(src: []u8, sender: Role) -> (u64, Error, Error_Scope) {
 	id, n, e := varint_decode(src)
 
@@ -3296,6 +3334,7 @@ goaway_decode :: proc(src: []u8, sender: Role) -> (u64, Error, Error_Scope) {
 
 	return id, {}, .None
 }
+
 goaway_receive :: proc(state: ^Goaway_State, sender: Role, src: []u8) -> (Error, Error_Scope) {
 	id, e, e_scope := goaway_decode(src, sender)
 
@@ -3312,6 +3351,7 @@ goaway_receive :: proc(state: ^Goaway_State, sender: Role, src: []u8) -> (Error,
 
 	return {}, .None
 }
+
 goaway_queue :: proc(state: ^Goaway_State, sender: Role, id: u64) -> (Error, Error_Scope) {
 	if !goaway_id_valid(sender, id) || (state.sent && id > state.sent_id) || (state.pending && id > state.pending_id) {
 		return connection_error(.H3_Id_Error)
@@ -3323,6 +3363,7 @@ goaway_queue :: proc(state: ^Goaway_State, sender: Role, id: u64) -> (Error, Err
 
 	return {}, .None
 }
+
 goaway_encode :: proc(dst: []u8, sender: Role, id: u64) -> (int, Error, Error_Scope) {
 	if !goaway_id_valid(sender, id) {
 		return 0, connection_error(.H3_Id_Error)
@@ -3337,6 +3378,7 @@ goaway_encode :: proc(dst: []u8, sender: Role, id: u64) -> (int, Error, Error_Sc
 
 	return frame_encode(dst, FRAME_GOAWAY, payload[:n]), .None
 }
+
 goaway_write_pending :: proc(state: ^Goaway_State, sender: Role, out: ^Out_Stream) -> bool {
 	if !state.pending {
 		return true
@@ -3370,6 +3412,7 @@ goaway_write_pending :: proc(state: ^Goaway_State, sender: Role, out: ^Out_Strea
 client_accepts_new :: proc(c: ^Client) -> bool {
 	return c != nil && !c.dead && !c.shutdown.received && !c.shutdown.local_draining
 }
+
 // Existing request/duplex owners are admitted before this high-water mark moves.
 server_request_admitted :: proc(s: ^Live, id: u64) {
 	if !s.shutdown.have_admitted || id > s.shutdown.highest_admitted {
@@ -3377,6 +3420,7 @@ server_request_admitted :: proc(s: ^Live, id: u64) {
 		s.shutdown.have_admitted = true
 	}
 }
+
 // Per-peer shutdown leaves the listener free to accept a replacement connection.
 // It takes two GOAWAY frames (RFC 9114 section 5.2, as RFC 9113 section 6.8
 // recommends for HTTP/2): the first carries the largest request stream ID, so
@@ -3406,13 +3450,11 @@ live_goaway_tick :: proc(s: ^Live, now: i64) -> bool {
 		return false
 	}
 
-	if s.draining ||
-	   !s.shutdown.local_draining ||
-	   s.shutdown.pending ||
-	   !s.shutdown.sent ||
-	   now < s.shutdown.final_at {
-		return true
-	}
+	if s.draining { return true }
+	if !s.shutdown.local_draining { return true }
+	if s.shutdown.pending { return true }
+	if !s.shutdown.sent { return true }
+	if now < s.shutdown.final_at { return true }
 
 	s.draining = true
 	boundary := u64(0)
@@ -3428,6 +3470,7 @@ live_goaway_tick :: proc(s: ^Live, now: i64) -> bool {
 
 	return true
 }
+
 server_goaway_frame :: proc(s: ^Live, src: []u8) -> bool {
 	if e, e_scope := goaway_receive(&s.shutdown, .Client, src); e != nil {
 		return server_control_failure(s, e, e_scope)
@@ -3435,6 +3478,7 @@ server_goaway_frame :: proc(s: ^Live, src: []u8) -> bool {
 
 	return live_begin_shutdown(s)
 }
+
 server_reject_request :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	_ = quic.stop_sending_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Rejected))
 	_ = quic.reset_stream_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Rejected))
@@ -3444,6 +3488,7 @@ server_reject_request :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 
 	return true
 }
+
 client_goaway_frame :: proc(c: ^Client, src: []u8) -> bool {
 	if e, e_scope := goaway_receive(&c.shutdown, .Server, src); e != nil {
 		return client_control_failure(c, e, e_scope)
@@ -3472,6 +3517,7 @@ client_goaway_frame :: proc(c: ^Client, src: []u8) -> bool {
 
 	return true
 }
+
 // Closes an established lane with an application error and sends the packet
 // that says so. A transport that has already failed sends its own
 // CONNECTION_CLOSE, with its transport error, instead; one that closed or
@@ -3488,6 +3534,7 @@ client_close_application :: proc(c: ^Client, code: Error_Code) {
 		_ = udp_submit(c.socket, &c.pending_output, packet[:n], to, quic.output_ecn(&c.transport), &c.transport)
 	}
 }
+
 // A lane that closed its connection keeps its closing state (RFC 9000 section
 // 10.2) until quic.drain_complete, about three probe timeouts: the pool reads
 // its socket on each service turn (client_closing_service) and sends what the
@@ -3575,6 +3622,7 @@ client_control_failure :: proc(c: ^Client, error: Error, scope: Error_Scope) -> 
 
 	return client_fail_code(c, .Protocol, "control error", code)
 }
+
 server_control_failure :: proc(s: ^Live, error: Error, scope: Error_Scope) -> bool {
 	code := error_code(error, scope)
 
@@ -3586,6 +3634,7 @@ server_control_failure :: proc(s: ^Live, error: Error, scope: Error_Scope) -> bo
 
 	return false
 }
+
 // A pool drain is global admission shutdown. Per-peer GOAWAY instead allows
 // another bounded lane to carry future requests while old WebSockets stay live.
 pool_drain :: proc(pool: ^Pool) {
@@ -3599,12 +3648,14 @@ pool_drain :: proc(pool: ^Pool) {
 		client_begin_shutdown(slot.client)
 	}
 }
+
 client_begin_shutdown :: proc(c: ^Client) {
 	if c != nil && !c.dead && !c.shutdown.local_draining {
 		c.drain_started = time.now()
 		_, _ = goaway_queue(&c.shutdown, .Client, 0)
 	}
 }
+
 client_retire_ready :: proc(c: ^Client) -> bool {
 	return(
 		c == nil ||
@@ -3615,9 +3666,11 @@ client_retire_ready :: proc(c: ^Client) -> bool {
 						(c.transport.phase == .Draining || c.transport.phase == .Closed)) \
 	)
 }
+
 client_shutdown_pending :: proc(c: ^Client) -> bool {
 	return c != nil && (c.shutdown.pending || c.shutdown.local_draining && !c.shutdown.close_started)
 }
+
 pool_pending :: proc(pool: ^Pool) -> bool {
 	if pool == nil {
 		return false
@@ -3630,12 +3683,10 @@ pool_pending :: proc(pool: ^Pool) -> bool {
 			continue
 		}
 
-		if client_has_tunnels(c) ||
-		   client_shutdown_pending(c) ||
-		   c.pending_output.n > 0 ||
-		   c.control.sent < c.control.n {
-			return true
-		}
+		if client_has_tunnels(c) { return true }
+		if client_shutdown_pending(c) { return true }
+		if c.pending_output.n > 0 { return true }
+		if c.control.sent < c.control.n { return true }
 
 		if c.shutdown.close_started && c.transport.phase != .Draining && c.transport.phase != .Closed {
 			return true
@@ -3653,6 +3704,7 @@ pool_pending :: proc(pool: ^Pool) -> bool {
 
 	return false
 }
+
 // Owner-serialized drain progress; it never retries an application request.
 // An expired deadline leaves the pool intact for explicit caller close/abort.
 pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
@@ -3759,6 +3811,7 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 
 	return .None
 }
+
 server_shutdown_progress :: proc(s: ^Live) {
 	if !s.shutdown.local_draining &&
 	   s.adopted &&
@@ -3772,14 +3825,12 @@ server_shutdown_progress :: proc(s: ^Live) {
 		return
 	}
 
-	if !s.draining ||
-	   !s.adopted ||
-	   s.shutdown.pending ||
-	   !s.shutdown.sent ||
-	   s.shutdown.close_started ||
-	   s.control.sent < s.control.n {
-		return
-	}
+	if !s.draining { return }
+	if !s.adopted { return }
+	if s.shutdown.pending { return }
+	if !s.shutdown.sent { return }
+	if s.shutdown.close_started { return }
+	if s.control.sent < s.control.n { return }
 
 	for &slot in s.in_streams {
 		if slot.used &&

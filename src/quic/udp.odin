@@ -25,29 +25,37 @@ exchange_udp :: proc(
 	if c == nil || !c.initialized || now < 0 || peer.address == nil {
 		return 0, 0, .Invalid
 	}
+
 	if c.cancelled {
 		return 0, 0, .Cancelled
 	}
+
 	if idle_tick(c, now) {
 		return 0, 0, .Closed
 	}
+
 	if _, policy_error := configure_udp(socket); policy_error != .None {
 		return 0, 0, policy_error
 	}
 
 	sent, blocked, serr := flush_udp(c, socket, peer, send_buf, now, deadline)
+
 	if blocked {
 		return sent, 0, serr
 	}
+
 	if len(recv_buf) == 0 {
 		return sent, 0, serr
 	}
+
 	n, from, metadata, rerr := async.receive_udp_metadata(socket, recv_buf, deadline)
+
 	switch rerr {
 	case nil:
 		if n == 0 {
 			return sent, 0, serr
 		}
+
 		e: Connection_Error
 		if c.migration.enabled {
 			e = ingest_from_ecn(
@@ -61,9 +69,11 @@ exchange_udp :: proc(
 		} else {
 			e = ingest(c, now, path_of(from), recv_buf[:n])
 		}
+
 		if e != .None {
 			return sent, n, e
 		}
+
 		return sent, n, serr
 	case .Pending:
 		return sent, 0, .Pending
@@ -95,14 +105,18 @@ flush_udp :: proc(
 ) {
 	if c.udp_hold_len > 0 {
 		n, err := send_hold(c, socket, peer, deadline, now)
+
 		return n, err != .None, err
 	}
+
 	// A closing connection sends only the CONNECTION_CLOSE it owes.
-	if len(send_buf) == 0 ||
-	   c.phase == .Closed ||
-	   (c.phase == .Draining || c.phase == .Failed && !c.fail_close_pending) && !c.closing_due {
+	if len(send_buf) == 0 { return 0, false, .None }
+	if c.phase == .Closed { return 0, false, .None }
+
+	if (c.phase == .Draining || c.phase == .Failed && !c.fail_close_pending) && !c.closing_due {
 		return 0, false, .None
 	}
+
 	target := peer
 	n: int
 	err: Connection_Error
@@ -111,20 +125,24 @@ flush_udp :: proc(
 	} else {
 		n, err = pump(c, now, send_buf)
 	}
+
 	if err != .None || n <= 0 {
 		soft :=
 			err == .None || err == .Congestion || err == .Anti_Amplification || err == .Discarded || err == .Not_Ready
 		return 0, !soft, err
 	}
+
 	if n > len(c.udp_hold) {
 		return 0, true, .Capacity
 	}
+
 	copy(c.udp_hold[:n], send_buf[:n])
 	c.udp_hold_len = n
 	c.udp_hold_peer = target
 	c.udp_hold_ecn = output_ecn(c)
 	c.udp_hold_eliciting = output_ack_eliciting(c)
 	sent, serr := send_hold(c, socket, peer, deadline, now)
+
 	return sent, serr != .None, serr
 }
 
@@ -140,10 +158,13 @@ send_hold :: proc(
 	Connection_Error,
 ) {
 	target := peer
+
 	if c.udp_hold_peer.address != nil {
 		target = c.udp_hold_peer
 	}
+
 	n, err := async.send_udp_ecn(socket, target, c.udp_hold[:c.udp_hold_len], c.udp_hold_ecn, deadline)
+
 	switch err {
 	case nil:
 		output_sent(c, now, c.udp_hold_eliciting)
@@ -175,6 +196,7 @@ path_of :: proc(peer: net.Endpoint) -> u32 {
 			h = (h ~ u32(w)) * 16777619
 		}
 	}
+
 	return h ~ u32(peer.port)
 }
 
@@ -183,32 +205,42 @@ path_of :: proc(peer: net.Endpoint) -> u32 {
 // (not the peer family) so mapped IPv4 retains an IPv6 dual-stack socket.
 configure_udp :: proc(socket: async.Datagram_Socket) -> (net.UDP_Fragmentation_Result, Connection_Error) {
 	endpoint, error := async.udp_bound_endpoint(socket)
+
 	if error != nil {
 		if error == .Handle_Closed {
-			return {status = .Invalid_Socket}, .Closed
+			return { status = .Invalid_Socket }, .Closed
 		}
-		return {status = .Invalid_Socket}, .Invalid
+
+		return { status = .Invalid_Socket }, .Invalid
 	}
+
 	family := net.family_from_endpoint(endpoint)
 	policy, query_error := async.udp_fragmentation_policy(socket, family)
+
 	if query_error == nil && policy.status == .Configured {
 		return policy, .None
 	}
+
 	if query_error == nil && policy.status == .Not_Configured {
 		policy, query_error = async.udp_disable_fragmentation(socket, family)
 	}
+
 	if query_error == nil && policy.status == .Configured {
 		return policy, .None
 	}
+
 	if policy.status == .Unsupported || query_error == .Unsupported {
 		return policy, .Unsupported
 	}
+
 	if query_error == .Handle_Closed {
 		return policy, .Closed
 	}
+
 	if policy.status == .Invalid_Family || policy.status == .Invalid_Socket {
 		return policy, .Invalid
 	}
+
 	return policy, .Failed
 }
 
@@ -240,6 +272,7 @@ ecn_continue_space :: proc(c: ^Connection, space: int, sent: ECN_Space, received
 	if c == nil || space < 0 || space >= 2 {
 		return
 	}
+
 	c.ecn.sender.spaces[space] = sent
 	c.ecn.received[space] = received
 	c.ecn.receive_valid[space] = receive_valid
@@ -249,6 +282,7 @@ output_ecn :: proc(c: ^Connection) -> net.ECN_Codepoint {
 	if c == nil {
 		return .Not_ECT
 	}
+
 	return c.ecn.output
 }
 
@@ -263,6 +297,7 @@ ingest_from_ecn :: proc(
 	if c == nil {
 		return .Invalid
 	}
+
 	c.ecn.incoming = mark
 	c.ecn.incoming_valid = valid
 	defer c.ecn.incoming_valid = false
@@ -282,21 +317,27 @@ ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: Parsed) {
 	if !p.ack {
 		return
 	}
+
 	newly: ECN_Counts
 	largest_sent: i64 = -1
 	epoch := c.model.path_epoch
+
 	for packet in c.model.packets[space] {
 		if !packet.active || !acked_number(p, packet.number) {
 			continue
 		}
+
 		if packet.path_epoch == epoch && packet.path == c.model.path {
 			ecn_receive(&newly, net.ECN_Codepoint(packet.ecn_mark), true)
 		}
+
 		if packet.number == p.ack_largest && packet.path_epoch == epoch && packet.path == c.model.path {
 			largest_sent = packet.sent_at
 		}
 	}
+
 	feedback := ecn_validate(&c.ecn.sender, space, p.ack_largest, newly, p.ack_ecn, p.ecn_counts)
+
 	if feedback.congestion && largest_sent >= 0 {
 		recovery_ecn_congestion(&c.model, now, largest_sent)
 	}
@@ -332,35 +373,45 @@ encode_transport_ack :: proc(
 	// bitmap: each bit below it is a packet received or not.
 	if sp.has_recv && smallest > sp.recv_base && smallest - sp.recv_base < K_RECV_WINDOW {
 		i := int(smallest - sp.recv_base) - 1
+
 		if sp.recv_bits & (u64(1) << uint(i)) == 0 {
 			for i >= 0 && count < len(ranges) {
 				for i >= 0 && sp.recv_bits & (u64(1) << uint(i)) == 0 {
 					i -= 1
 				}
+
 				if i < 0 {
 					break
 				}
+
 				hi := i
+
 				for i >= 0 && sp.recv_bits & (u64(1) << uint(i)) != 0 {
 					i -= 1
 				}
-				ranges[count] = {sp.recv_base + u64(hi), sp.recv_base + u64(i + 1)}
+
+				ranges[count] = { sp.recv_base + u64(hi), sp.recv_base + u64(i + 1) }
 				count += 1
 			}
 		}
 	}
+
 	at, ok := encode_ack(dst, start, largest, smallest, delay, ranges[:count])
+
 	if !ok || !c.ecn.receive_valid[space] {
 		return at, ok
 	}
+
 	dst[start] = 0x03
 	counts := c.ecn.received[space]
-	values := [3]u64{counts.ect0, counts.ect1, counts.ce}
+	values := [3]u64{ counts.ect0, counts.ect1, counts.ce }
+
 	for value in values {
 		at, ok = put_varint(dst, at, value)
 		if !ok {
 			return at, false
 		}
 	}
+
 	return at, true
 }

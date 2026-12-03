@@ -36,7 +36,6 @@ ALPN_MAX :: 255
 // Bytes of TLS plaintext a Stream stages when Stream_Config.staging_bytes is zero.
 STREAM_DEFAULT_STAGING :: 16 * mem.Kilobyte
 
-
 Stream_Kind :: enum {
 	TCP,
 	TLS_Client,
@@ -174,12 +173,15 @@ stream_drive :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return .Not_Initialized
 	}
+
 	if error := task_check(s._task); error != nil {
 		return error
 	}
+
 	if s._bridge == nil {
 		return {}
 	}
+
 	_, error := stream_pump(s)
 
 	return error
@@ -197,39 +199,49 @@ stream_read :: proc(s: ^Stream, buffer: []u8, deadline: Deadline) -> (int, Error
 	if error := stream_io_check(s, deadline); error != nil {
 		return 0, error
 	}
+
 	if s._phase != .Open {
 		return 0, stream_phase_error(s)
 	}
+
 	if s.kind == .TCP {
 		n, error := read(s._socket, buffer, deadline)
+
 		return n, error_from_runtime(error)
 	}
+
 	t := s._tls
 
 	for {
 		if len(buffer) == 0 {
 			return 0, {}
 		}
+
 		if t.staged_at < t.staged_end {
 			n := copy(buffer, t.staging[t.staged_at:t.staged_end])
 			t.staged_at += n
 			return n, {}
 		}
+
 		if t.read_done {
 			t.read_started, t.read_done = false, false
 			t.staged_at, t.staged_end = 0, clamp(t.read.result.count, 0, len(t.staging))
 			if t.read.result.err != nil {
 				t.read_error = t.read.result.err
 			}
+
 			continue
 		}
+
 		if t.read_error != nil {
 			stream_note_tls(s)
 			return 0, stream_net_error(s, t.read_error)
 		}
+
 		if deadline_expired(s._runtime, deadline) {
 			return 0, .Deadline_Exceeded
 		}
+
 		if error := stream_tls_submit_read(s); error != nil {
 			return 0, error
 		}
@@ -250,16 +262,21 @@ stream_write :: proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error)
 	if error := stream_io_check(s, deadline); error != nil {
 		return 0, error
 	}
+
 	if s._phase != .Open {
 		return 0, stream_phase_error(s)
 	}
+
 	if s.kind == .TCP {
 		n, error := write(s._socket, data, deadline)
+
 		return n, error_from_runtime(error)
 	}
+
 	if error := stream_tls_write_ready(s, len(data), deadline); error != nil || len(data) == 0 {
 		return 0, error
 	}
+
 	t := s._tls
 	n := copy(t.outgoing, data)
 
@@ -280,22 +297,30 @@ stream_write_parts :: proc(s: ^Stream, parts: [][]u8, deadline: Deadline) -> (in
 	if error := stream_io_check(s, deadline); error != nil {
 		return 0, error
 	}
+
 	if s._phase != .Open {
 		return 0, stream_phase_error(s)
 	}
+
 	if s.kind == .TCP {
 		n, error := write_parts(s._socket, parts, deadline)
+
 		return n, error_from_runtime(error)
 	}
+
 	total := 0
+
 	for part in parts {
 		total += len(part)
 	}
+
 	if error := stream_tls_write_ready(s, total, deadline); error != nil || total == 0 {
 		return 0, error
 	}
+
 	t := s._tls
 	n := 0
+
 	for part in parts {
 		n += copy(t.outgoing[n:], part)
 		if n == len(t.outgoing) {
@@ -319,17 +344,21 @@ stream_tls_write_ready :: proc(s: ^Stream, size: int, deadline: Deadline) -> Err
 			t.write_error = t.write.result.err
 		}
 	}
+
 	if t.write_error != nil {
 		stream_note_tls(s)
 		return stream_net_error(s, t.write_error)
 	}
+
 	if size == 0 {
 		return {}
 	}
+
 	if t.write_started {
 		if deadline_expired(s._runtime, deadline) {
 			return .Deadline_Exceeded
 		}
+
 		return .Pending
 	}
 
@@ -346,6 +375,7 @@ stream_tls_submit_write :: proc(s: ^Stream, n: int) -> (int, Error) {
 		stream_note_tls(s)
 		return 0, stream_net_error(s, error)
 	}
+
 	t.write_started = true
 	stream_tls_flush(s)
 
@@ -384,24 +414,31 @@ stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error 
 	if !stream_valid(s) {
 		return .Not_Initialized
 	}
+
 	if error := task_check(s._task); error != nil {
 		return error
 	}
+
 	if !deadline_valid(s._runtime, deadline) {
 		return General_Error.Invalid_Config
 	}
+
 	if s._yield {
 		s._yield = false
 		return {}
 	}
+
 	if stream_quiescent(s) && s._phase != .Open {
 		return {}
 	}
+
 	open := s._phase == .Open && !s._handed
 	wake := deadline
+
 	if s._phase != .Open && s._deadline != {} && (wake == {} || s._deadline.at < wake.at) {
 		wake = s._deadline
 	}
+
 	if s._linger.active {
 		// A lingering close armed the read; its bound wakes the task too.
 		wake = h2_earlier(wake, s._linger.until)
@@ -411,38 +448,46 @@ stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error 
 		if open && (read || write) {
 			return error_from_runtime(wait_stream(s._socket, read, write, deadline))
 		}
+
 		if open {
 			// Neither direction on an open TCP Stream: the socket has nothing
 			// to wake the task for, only the deadline does (or the task's own
 			// wakes, such as a Deferred's). As on TLS, not a yield.
 			return stream_sleep(s, wake)
 		}
+
 		if s._resume != .Waiting {
 			return {}
 		}
+
 		return stream_sleep(s, wake)
 	}
 
 	t := s._tls
+
 	if open && t != nil {
 		if read {
 			if t.staged_at < t.staged_end || t.read_done || t.read_error != nil {
 				return {}
 			}
+
 			if error := stream_tls_submit_read(s); error != nil {
 				return error
 			}
 		}
+
 		if write && (!t.write_started || t.write_done) {
 			return {}
 		}
 	}
+
 	before := stream_progress(s)
 	result, error := stream_pump(s)
 
 	if error != nil {
 		return error
 	}
+
 	if result == .Yield || stream_progress(s) != before || s._yield {
 		s._yield = false
 		return {}
@@ -470,15 +515,19 @@ stream_close :: proc(s: ^Stream, deadline: Deadline) -> Error {
 	if !stream_valid(s) {
 		return .Not_Initialized
 	}
+
 	if error := task_check(s._task); error != nil {
 		return error
 	}
+
 	if !deadline_valid(s._runtime, deadline) {
 		return General_Error.Invalid_Config
 	}
+
 	if s._bridge == nil {
 		return stream_close_tcp(s, deadline)
 	}
+
 	b := s._bridge
 
 	if !b.close_submitted {
@@ -494,6 +543,7 @@ stream_close :: proc(s: ^Stream, deadline: Deadline) -> Error {
 			_ = connection_linger(&b.transport, h2_earlier(deadline, deadline_after(s._runtime, STREAM_CLOSE_LINGER)))
 			stream_submit_close(s)
 		}
+
 	} else if !b.aborted && deadline_expired(s._runtime, deadline) {
 		stream_abort(s)
 	}
@@ -501,6 +551,7 @@ stream_close :: proc(s: ^Stream, deadline: Deadline) -> Error {
 	if !stream_quiescent(s) {
 		return .Pending
 	}
+
 	// A Stream that failed keeps its failure for the calls after the close.
 	if s._phase != .Failed {
 		s._phase = .Closed
@@ -520,16 +571,20 @@ stream_abort :: proc(s: ^Stream) {
 	if !stream_valid(s) || !owner_or_idle(s._task, "stream_abort") {
 		return
 	}
+
 	if s._bridge == nil {
 		// A lingering close ends here too.
 		s._linger.active = false
 		_ = stream_close_bare(s)
 		return
 	}
+
 	b := s._bridge
+
 	if b.abandoned {
 		return
 	}
+
 	if t := s._tls; t != nil && !t.handshake_done {
 		if t.server != nil {
 			_ = tls_api.server_async_cancel_handshake(t.server)
@@ -537,9 +592,11 @@ stream_abort :: proc(s: ^Stream) {
 			_ = tls_api.async_cancel_handshake(t.client)
 		}
 	}
+
 	if !b.close_submitted {
 		stream_submit_close(s)
 	}
+
 	if !b.aborted && !b.abandoned {
 		b.aborted = true
 		connection_abort(&b.executor)
@@ -553,9 +610,11 @@ stream_quiescent :: proc(s: ^Stream) -> bool {
 	if s == nil || s._self != s {
 		return true
 	}
+
 	if !owner_or_idle(s._task, "stream_quiescent") {
 		return false
 	}
+
 	if b := s._bridge; b != nil {
 		return b.close_done && (b.abandoned || connection_quiescent(&b.executor))
 	}
@@ -578,31 +637,35 @@ stream_idle :: proc(s: ^Stream) -> bool {
 	if !stream_valid(s) || s._phase != .Open || s._handed || s._error != nil || s._tls_error != nil {
 		return false
 	}
+
 	if !owner_or_idle(s._task, "stream_idle") {
 		return false
 	}
+
 	if b := s._bridge; b != nil && (b.abandoned || b.aborted || b.close_submitted) {
 		return false
 	}
+
 	if t := s._tls; t != nil {
-		if t.staged_at < t.staged_end ||
-		   t.read_started ||
-		   t.read_done ||
-		   t.read_error != nil ||
-		   t.write_error != nil ||
-		   (t.write_started && !t.write_done) ||
-		   (t.write_done && t.write.result.err != nil) ||
-		   !t.handshake_done {
-			return false
-		}
+		if t.staged_at < t.staged_end { return false }
+		if t.read_started { return false }
+		if t.read_done { return false }
+		if t.read_error != nil { return false }
+		if t.write_error != nil { return false }
+		if (t.write_started && !t.write_done) { return false }
+		if (t.write_done && t.write.result.err != nil) { return false }
+		if !t.handshake_done { return false }
+
 		if t.server != nil {
 			if !tls_api.server_async_connection_state(t.server).handshake_complete {
 				return false
 			}
+
 		} else if t.client == nil || tls_api.async_idle_state(t.client) != .Ready {
 			return false
 		}
 	}
+
 	probe, error := probe_stream(s._socket)
 
 	return error == nil && probe == .Empty
@@ -616,31 +679,38 @@ stream_destroy :: proc(s: ^Stream) {
 	if s == nil {
 		return
 	}
+
 	if s._self != s {
 		s^ = {}
 		return
 	}
+
 	if !owner_or_idle(s._task, "stream_destroy") {
 		return
 	}
+
 	allocator := s._allocator
 	stream_dial_release(s)
 
 	if d := s._dial; d != nil {
 		free(d, allocator)
 	}
+
 	if b := s._bridge; b != nil {
 		if !b.close_done {
 			stream_abandon(s)
 			_ = close_stream(s._socket)
 		}
+
 		free(b, allocator)
 	} else if s._phase == .Open || s._phase == .Closing {
 		_ = close_stream(s._socket)
 	}
+
 	if t := s._tls; t != nil {
 		stream_tls_free(t, allocator)
 	}
+
 	s^ = {}
 }
 
@@ -657,25 +727,32 @@ stream_connection :: proc(s: ^Stream) -> (net.Async_Connection, Error) {
 	if !stream_valid(s) {
 		return {}, .Not_Initialized
 	}
+
 	if error := task_check(s._task); error != nil {
 		return {}, error
 	}
+
 	if s._phase != .Open {
 		return {}, stream_phase_error(s)
 	}
+
 	if t := s._tls; t != nil && (t.read_started || t.write_started || t.staged_at < t.staged_end) {
 		// The Stream's own operations still use the engine's slots or bytes.
 		return {}, .Wrong_Phase
 	}
+
 	if s._bridge == nil {
 		if error := stream_bind(s); error != nil {
 			return {}, error
 		}
 	}
+
 	connection := stream_engine(s)
+
 	if connection.submit == nil {
 		return {}, internal_fault(.Invalid_Connection)
 	}
+
 	s._handed = true
 
 	return connection, {}
@@ -687,6 +764,7 @@ stream_peer :: proc(s: ^Stream) -> Peer_Identity {
 	if !stream_valid(s) || s._tls == nil || s._tls.server == nil || s._phase != .Open {
 		return {}
 	}
+
 	if !owner_or_idle(s._task, "stream_peer") {
 		return {}
 	}
@@ -705,6 +783,7 @@ stream_failure :: proc(s: ^Stream) -> Error {
 	if s == nil || s._self != s || !owner_or_idle(s._task, "stream_failure") {
 		return nil
 	}
+
 	if tls := stream_tls_failure(s); tls != nil {
 		return tls_cause(tls)
 	}
@@ -730,13 +809,17 @@ stream_tls_failure :: proc(s: ^Stream) -> TLS_Error {
 	if s._tls_error != nil {
 		return s._tls_error
 	}
+
 	t := s._tls
+
 	if t == nil || (s._bridge != nil && (s._bridge.abandoned || s._bridge.close_done)) {
 		return nil
 	}
+
 	if t.server != nil {
 		return tls_api.server_async_failure(t.server)
 	}
+
 	if t.client != nil {
 		return tls_api.async_failure(t.client)
 	}
@@ -751,17 +834,20 @@ deadline_to_tick :: proc(r: ^Runtime, d: Deadline) -> time.Tick {
 	if d == {} {
 		return {}
 	}
+
 	now := time.tick_now()
+
 	if r == nil || d.epoch != r.epoch {
 		return time.tick_add(now, -time.Nanosecond)
 	}
+
 	at := i128(now._nsec) + i128(d.at) - i128(deadline_after(r, 0).at)
 	tick := time.Tick {
 		_nsec = i64(clamp(at, i128(min(i64)), i128(max(i64)))),
 	}
 
 	// Zero means no deadline: one that lands exactly there stays a deadline.
-	return tick if tick != {} else time.Tick{_nsec = 1}
+	return tick if tick != {} else time.Tick{ _nsec = 1 }
 }
 
 // A runtime deadline as wall time, for calls that take one, such as the TLS
@@ -771,16 +857,19 @@ deadline_to_time :: proc(r: ^Runtime, d: Deadline) -> time.Time {
 	if d == {} {
 		return {}
 	}
+
 	now := time.now()
+
 	if r == nil || d.epoch != r.epoch {
 		return time.time_add(now, -time.Nanosecond)
 	}
+
 	at := i128(time.time_to_unix_nano(now)) + i128(d.at) - i128(deadline_after(r, 0).at)
 	result := time.Time {
 		_nsec = i64(clamp(at, i128(min(i64)), i128(max(i64)))),
 	}
 
-	return result if result != {} else time.Time{_nsec = 1}
+	return result if result != {} else time.Time{ _nsec = 1 }
 }
 
 // A monotonic tick as a deadline of r. A zero tick is no deadline.
@@ -788,10 +877,11 @@ deadline_from_tick :: proc(r: ^Runtime, t: time.Tick) -> Deadline {
 	if t == {} || r == nil {
 		return {}
 	}
+
 	now := time.tick_now()
 	at := i128(deadline_after(r, 0).at) + i128(t._nsec) - i128(now._nsec)
 
-	return {at = i64(clamp(at, 1, i128(max(i64)))), epoch = r.epoch}
+	return { at = i64(clamp(at, 1, i128(max(i64)))), epoch = r.epoch }
 }
 
 // A wall time as a deadline of r, measured from now. A zero time is no
@@ -800,10 +890,11 @@ deadline_from_time :: proc(r: ^Runtime, t: time.Time) -> Deadline {
 	if t == {} || r == nil {
 		return {}
 	}
+
 	now := time.now()
 	at := i128(deadline_after(r, 0).at) + i128(time.time_to_unix_nano(t)) - i128(time.time_to_unix_nano(now))
 
-	return {at = i64(clamp(at, 1, i128(max(i64)))), epoch = r.epoch}
+	return { at = i64(clamp(at, 1, i128(max(i64)))), epoch = r.epoch }
 }
 
 // True when d has passed on r's clock. A zero deadline never expires; a
@@ -812,6 +903,7 @@ deadline_expired :: proc(r: ^Runtime, d: Deadline) -> bool {
 	if d == {} {
 		return false
 	}
+
 	if r == nil || d.epoch != r.epoch {
 		return true
 	}
@@ -885,6 +977,7 @@ error_from_tls :: proc(e: TLS_Error) -> Error {
 		case .EOF:
 			return .EOF
 		}
+
 		// A truncated record (Unexpected_EOF) is invalid peer data too.
 		return protocol_failed()
 	case net.TCP_Send_Error:
@@ -924,11 +1017,13 @@ error_from_tls :: proc(e: TLS_Error) -> Error {
 		case .Early_Data_Rejected:
 			return protocol_failed()
 		}
+
 		return protocol_failed()
 	case tls_api.Protocol_Error:
 		if cause == .Close_Notify {
 			return .EOF
 		}
+
 		return protocol_failed()
 	case tls_api.Certificate_Error:
 		// The caller's certificates: a chain or key that cannot be used, or a
@@ -944,6 +1039,7 @@ error_from_tls :: proc(e: TLS_Error) -> Error {
 		case .Too_Many_Generations, .Identity_Exhausted:
 			return .Capacity
 		}
+
 		return General_Error.Invalid_Config
 	}
 
@@ -966,10 +1062,12 @@ stream_net_error :: proc(s: ^Stream, e: net.Network_Error) -> Error {
 		case net.Connection_Error:
 			flattened = cause == .Close_Failed
 		}
+
 		if flattened {
 			return error_from_runtime(b.transport.cause)
 		}
 	}
+
 	// What connection_translate made of the runtime's own events, which the
 	// TLS engine hands back: the Stream reports them as the runtime did. A
 	// cause core:net itself reported stays as it is.
@@ -1029,9 +1127,11 @@ stream_io_check :: proc(s: ^Stream, deadline: Deadline) -> Error {
 	if !stream_valid(s) || s._handed {
 		return .Not_Initialized
 	}
+
 	if error := task_check(s._task); error != nil {
 		return error
 	}
+
 	if !deadline_valid(s._runtime, deadline) {
 		return General_Error.Invalid_Config
 	}
@@ -1048,9 +1148,11 @@ stream_valid :: proc(s: ^Stream) -> bool {
 @(private)
 stream_config :: proc(r: ^Runtime, config: Stream_Config) -> (Stream_Config, bool) {
 	result := config
+
 	if result.allocator.procedure == nil {
 		result.allocator = context.allocator
 	}
+
 	if result.staging_bytes == 0 {
 		result.staging_bytes = STREAM_DEFAULT_STAGING
 	}
@@ -1064,9 +1166,11 @@ stream_begin_check :: proc(s: ^Stream, task: ^Task) -> Error {
 	if s == nil || task == nil || task.runtime == nil {
 		return General_Error.Invalid_Config
 	}
+
 	if s._self != nil && !s._begin_failed {
 		return General_Error.Already_Initialized
 	}
+
 	if !is_current_task(task) {
 		return .Wrong_Task
 	}
@@ -1090,6 +1194,7 @@ stream_phase_error :: proc(s: ^Stream) -> Error {
 		if s._error != nil {
 			return s._error
 		}
+
 		return .Handle_Closed
 	}
 
@@ -1105,9 +1210,11 @@ stream_fail :: proc(s: ^Stream, error: Error, failure: TLS_Error = nil) -> Error
 			s._error = internal_fault()
 		}
 	}
+
 	if s._tls_error == nil {
 		s._tls_error = failure
 	}
+
 	if s._phase != .Closing && s._phase != .Closed {
 		s._phase = .Failed
 	}
@@ -1123,11 +1230,14 @@ stream_engine :: proc(s: ^Stream) -> net.Async_Connection {
 		if t.server != nil {
 			return tls_api.server_async_connection(t.server)
 		}
+
 		if t.client != nil {
 			return tls_api.async_connection(t.client)
 		}
+
 		return {}
 	}
+
 	if b := s._bridge; b != nil {
 		return connection_stream(&b.transport)
 	}
@@ -1139,21 +1249,26 @@ stream_engine :: proc(s: ^Stream) -> net.Async_Connection {
 @(private)
 stream_bind :: proc(s: ^Stream) -> Error {
 	b, allocation := new(Stream_Bridge, s._allocator)
+
 	if allocation != nil {
 		return allocation
 	}
+
 	if error := connection_init_executor(&b.executor, s._runtime, s._task, s._config.lifetime); error != nil {
 		free(b, s._allocator)
 		return error_from_runtime(error)
 	}
+
 	if error := connection_init_transport(&b.transport, &b.executor, s._socket); error != nil {
 		free(b, s._allocator)
 		return error_from_runtime(error)
 	}
+
 	b.close = {
 		callback  = stream_close_done,
 		user_data = s,
 	}
+
 	s._bridge = b
 
 	return {}
@@ -1164,25 +1279,31 @@ stream_bind :: proc(s: ^Stream) -> Error {
 stream_tls_new :: proc(s: ^Stream) -> Error {
 	allocator := s._allocator
 	t, allocation := new(Stream_TLS, allocator)
+
 	if allocation != nil {
 		return allocation
 	}
+
 	t.staging, allocation = make([]u8, s._config.staging_bytes, allocator)
 	if allocation == nil {
 		t.outgoing, allocation = make([]u8, s._config.staging_bytes, allocator)
 	}
+
 	if allocation != nil {
 		stream_tls_free(t, allocator)
 		return allocation
 	}
+
 	t.read = {
 		callback  = stream_read_done,
 		user_data = s,
 	}
+
 	t.write = {
 		callback  = stream_write_done,
 		user_data = s,
 	}
+
 	s._tls = t
 
 	return {}
@@ -1194,9 +1315,11 @@ stream_tls_free :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
 	if t.server != nil {
 		free(t.server, allocator)
 	}
+
 	if t.client != nil {
 		free(t.client, allocator)
 	}
+
 	delete(t.staging, allocator)
 	delete(t.outgoing, allocator)
 	free(t, allocator)
@@ -1209,21 +1332,27 @@ stream_tls_free :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
 stream_unwind :: proc(s: ^Stream, error: Error, failure: TLS_Error = nil) -> Error {
 	allocator := s._allocator
 	kind, runtime, task := s.kind, s._runtime, s._task
+
 	if t := s._tls; t != nil {
 		if t.server != nil {
 			tls_api.server_async_abandon(t.server)
 		}
+
 		if t.client != nil {
 			tls_api.async_abandon(t.client)
 		}
+
 		stream_tls_free(t, allocator)
 	}
+
 	if b := s._bridge; b != nil {
 		free(b, allocator)
 	}
+
 	if d := s._dial; d != nil {
 		free(d, allocator)
 	}
+
 	// What is left is the failure: stream_failure reads it, stream_destroy
 	// zeroes it, and a new begin starts over.
 	s^ = {
@@ -1245,17 +1374,21 @@ stream_unwind :: proc(s: ^Stream, error: Error, failure: TLS_Error = nil) -> Err
 @(private)
 stream_abandon :: proc(s: ^Stream) {
 	b := s._bridge
+
 	if b == nil || b.abandoned {
 		return
 	}
+
 	if t := s._tls; t != nil {
 		if t.server != nil {
 			tls_api.server_async_abandon(t.server)
 		}
+
 		if t.client != nil {
 			tls_api.async_abandon(t.client)
 		}
 	}
+
 	b.abandoned, b.close_done = true, true
 }
 
@@ -1264,9 +1397,11 @@ stream_abandon :: proc(s: ^Stream) {
 @(private)
 stream_pump :: proc(s: ^Stream) -> (Resume_Result, Error) {
 	b := s._bridge
+
 	if b.abandoned {
 		return .Done, s._error if s._error != nil else .Handle_Closed
 	}
+
 	result := connection_drive(&b.executor)
 
 	if fault := connection_fault(&b.executor); fault != .None {
@@ -1276,6 +1411,7 @@ stream_pump :: proc(s: ^Stream) -> (Resume_Result, Error) {
 		case .Wrong_Owner, .Reentrant_Drive:
 			cause = .Invalid_Operation
 		}
+
 		return .Done, stream_fail(s, internal_fault(cause))
 	}
 
@@ -1287,8 +1423,9 @@ stream_pump :: proc(s: ^Stream) -> (Resume_Result, Error) {
 stream_progress :: proc(s: ^Stream) -> [5]bool {
 	result: [5]bool
 	if t := s._tls; t != nil {
-		result = {t.read_done, t.write_done, t.handshake_done, false, false}
+		result = { t.read_done, t.write_done, t.handshake_done, false, false }
 	}
+
 	if b := s._bridge; b != nil {
 		result[3] = b.close_done
 		result[4] = b.close_done && (b.abandoned || connection_quiescent(&b.executor))
@@ -1308,19 +1445,24 @@ stream_teardown :: proc(s: ^Stream) -> Resume_Result {
 	if stream_quiescent(s) || !stream_valid(s) {
 		return .Done
 	}
+
 	if s._teardown == {} {
 		s._teardown = deadline_after(s._runtime, STREAM_TEARDOWN_TIMEOUT)
 	}
+
 	if s._bridge == nil && s._linger.active {
 		// A lingering close goes on, bounded by the teardown too.
 		if stream_close_tcp(s, s._teardown) != .Pending {
 			return .Done
 		}
 	}
+
 	if deadline_expired(s._runtime, s._teardown) {
 		return .Done
 	}
+
 	error := stream_wait(s, false, false, s._teardown)
+
 	switch error {
 	case .Pending:
 		return .Waiting
@@ -1339,6 +1481,7 @@ stream_sleep :: proc(s: ^Stream, wake: Deadline) -> Error {
 	if wake == {} {
 		return .Pending
 	}
+
 	error := sleep_until_earlier(s._runtime, wake)
 
 	switch error {
@@ -1354,15 +1497,18 @@ stream_sleep :: proc(s: ^Stream, wake: Deadline) -> Error {
 @(private)
 stream_tls_submit_read :: proc(s: ^Stream) -> Error {
 	t := s._tls
+
 	if t.read_started || t.read_error != nil {
 		return {}
 	}
+
 	t.staged_at, t.staged_end = 0, 0
 
 	if error := net.async_read(stream_engine(s), &t.read, t.staging); error != nil {
 		t.read_error = error
 		return error_from_net(error)
 	}
+
 	t.read_started = true
 
 	return {}
@@ -1373,13 +1519,16 @@ stream_tls_submit_read :: proc(s: ^Stream) -> Error {
 @(private)
 stream_submit_close :: proc(s: ^Stream) {
 	b := s._bridge
+
 	if b.close_submitted || b.abandoned {
 		return
 	}
+
 	b.close_submitted = true
 	if s._phase != .Failed {
 		s._phase = .Closing
 	}
+
 	if error := net.async_close(stream_engine(s), &b.close); error != nil {
 		b.close_error = error
 		stream_abandon(s)
@@ -1400,19 +1549,25 @@ stream_shutdown_write :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return .Not_Initialized
 	}
+
 	if s.kind != .TCP || s._bridge != nil || s._handed || s._phase != .Open {
 		return .Wrong_Phase
 	}
+
 	r := s._socket._runtime
+
 	if r == nil {
 		return .Handle_Closed
 	}
+
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
 	slot, error := rt.owned_socket_locked(s._socket, .Stream)
+
 	if error != nil {
 		return error_from_runtime(error)
 	}
+
 	if cause := net.shutdown(slot.socket, .Send); cause != nil {
 		return error_from_net(cause)
 	}
@@ -1430,6 +1585,7 @@ stream_discard_input :: proc(s: ^Stream) -> Resume_Result {
 	for _ in 0 ..< 16 {
 		// The socket itself: the closing Stream no longer reads.
 		_, error := read(s._socket, scratch[:], {})
+
 		switch error {
 		case nil:
 		case .Pending:
@@ -1472,17 +1628,22 @@ stream_linger :: proc(s: ^Stream, l: ^Stream_Linger, deadline: Deadline) -> Resu
 	if l.done || s._bridge != nil {
 		return .Done
 	}
+
 	r := s._socket._runtime
+
 	if !l.active {
 		if s._phase != .Open || stream_shutdown_write(s) != nil {
 			l.done = true
 			return .Done
 		}
+
 		s._phase = .Closing
 		l.active = true
 		l.until = h2_earlier(deadline, deadline_after(r, STREAM_CLOSE_LINGER))
 	}
+
 	result := stream_discard_input(s)
+
 	if result == .Done || deadline_expired(r, l.until) {
 		l.active, l.done = false, true
 		return .Done
@@ -1495,6 +1656,7 @@ stream_linger :: proc(s: ^Stream, l: ^Stream_Linger, deadline: Deadline) -> Resu
 @(private)
 stream_close_tcp :: proc(s: ^Stream, deadline: Deadline) -> Error {
 	result := stream_linger(s, &s._linger, deadline)
+
 	if result != .Done {
 		// stream_wait sleeps (.Waiting: the read is armed) or yields.
 		s._resume = result
@@ -1516,6 +1678,7 @@ stream_close_bare :: proc(s: ^Stream) -> Error {
 			error = {}
 		}
 	}
+
 	if s._phase != .Failed {
 		s._phase = .Closed
 	}
@@ -1556,9 +1719,11 @@ stream_set_protocol :: proc(s: ^Stream, protocol: string) {
 @(private)
 stream_handshake_error :: proc(s: ^Stream) -> Error {
 	t := s._tls
+
 	if t.handshake_error != nil {
 		return stream_fail(s, stream_net_error(s, t.handshake_error), t.handshake_failed)
 	}
+
 	if t.handshake_failed != nil {
 		return stream_fail(s, stream_tls_error(s, t.handshake_failed), t.handshake_failed)
 	}

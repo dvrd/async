@@ -375,10 +375,12 @@ allocation_failure_budget :: proc(
 ) {
 	if budget.is_managed_allocator(allocator) {
 		refusals := budget.thread_rejections()
+
 		if refusals.count > before {
 			return .Capacity, refusals.last
 		}
 	}
+
 	if cause == nil {
 		return mem.Allocator_Error.Out_Of_Memory, .None
 	}
@@ -397,6 +399,7 @@ owner_or_idle :: proc(task: ^Task, name: string) -> bool {
 	if task == nil || rt.task_caller(task) != .Other {
 		return true
 	}
+
 	wrong_task(name)
 
 	return false
@@ -422,6 +425,7 @@ owner_resume :: proc(task: ^Task, name: string) -> bool {
 	if task == nil || is_current_task(task) {
 		return true
 	}
+
 	wrong_task(name)
 
 	return false
@@ -438,6 +442,7 @@ wrong_task :: proc(name: string, loc := #caller_location) {
 			return
 		}
 	}
+
 	buffer: [160]u8
 	message := fmt.bprintf(buffer[:], "async: %s called from a task that does not own its handle", name)
 	ensure(false, message, loc)

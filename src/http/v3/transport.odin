@@ -13,6 +13,7 @@ Handshake_ACK :: struct {
 	ranges_wire:             []u8,
 	counts:                  quic.ECN_Counts,
 }
+
 Handshake_ACK_Cursor :: struct {
 	index:    u64,
 	at:       int,
@@ -40,7 +41,7 @@ handshake_ack_decode :: proc(src: []u8, has_ecn: bool) -> (ack: Handshake_ACK, c
 	}
 
 	ack.largest = largest
-	ack.first = {largest - first, largest}
+	ack.first = { largest - first, largest }
 	ack.count = count + 1
 	smallest := largest - first
 	start := consumed
@@ -116,7 +117,7 @@ handshake_ack_next :: proc(ack: Handshake_ACK, cursor: ^Handshake_ACK_Cursor) ->
 			return
 		}
 
-		interval = {upper - length, upper}
+		interval = { upper - length, upper }
 	}
 
 	cursor.smallest = interval[0]
@@ -124,6 +125,7 @@ handshake_ack_next :: proc(ack: Handshake_ACK, cursor: ^Handshake_ACK_Cursor) ->
 
 	return interval, true
 }
+
 handshake_ack_contains :: proc(ack: Handshake_ACK, pn: u64) -> bool {
 	if pn > ack.largest || pn < ack.minimum {
 		return false
@@ -167,15 +169,18 @@ handshake_frames_validate :: proc(
 		check.error_code = 1
 		return
 	}
+
 	if len(plain) == 0 {
 		check.error_code = 0x0a
 		return
 	}
+
 	scratch: [LIVE_CAP]u8
 	defer crypto.zero_explicit(&scratch, size_of(scratch))
 	preview: quic.Crypto_Reassembly
 	preview_ready := false
 	at := 0
+
 	for at < len(plain) {
 		kind, width, error := quic.varint_decode(plain[at:])
 		check.frame_type = kind
@@ -289,6 +294,7 @@ handshake_frames_validate :: proc(
 			return
 		}
 	}
+
 	check.frame_type = 0
 	return
 }
@@ -301,7 +307,7 @@ handshake_close_encode :: proc(dst: []u8, code, frame_type: u64) -> int {
 	dst[0] = 0x1c
 	at := 1
 
-	for value in ([3]u64{code, frame_type, 0}) {
+	for value in ([3]u64{ code, frame_type, 0 }) {
 		n, e := quic.varint_encode(dst[at:], value)
 
 		if e != .None {
@@ -599,7 +605,7 @@ client_retransmit_due :: proc(c: ^Client) -> bool {
 		wait := i64(1000) << uint(min(c.handshake_probes, 6))
 
 		if !outstanding && c.initial_probe_at != 0 && now - c.initial_probe_at >= wait {
-			frames := [4]u8{0x01, 0, 0, 0}
+			frames := [4]u8{ 0x01, 0, 0, 0 }
 
 			if flight := client_new_flight(c, 0, frames[:], true); flight != nil {
 				if !client_transmit(c, flight) {
@@ -610,6 +616,7 @@ client_retransmit_due :: proc(c: ^Client) -> bool {
 				c.handshake_probes += 1
 				c.initial_probe_at = now
 			}
+
 		} else if !outstanding && c.initial_probe_at == 0 {
 			c.initial_probe_at = now
 		}
@@ -704,10 +711,12 @@ Handshake_ECN_Packet :: struct {
 	pn:          u64,
 	mark:        net.ECN_Codepoint,
 }
+
 Handshake_ECN_Receive :: struct {
 	have:          bool,
 	largest, bits: u64,
 }
+
 // Initial and Handshake accounting is separate from the established Core
 // connection. History is bounded; exhaustion falls back to unmarked traffic.
 Handshake_ECN :: struct {
@@ -719,11 +728,13 @@ Handshake_ECN :: struct {
 	probe_started:      bool,
 	probe_start:        i64,
 }
+
 handshake_ecn_init :: proc(h: ^Handshake_ECN, enabled, metadata_supported: bool) {
 	h^ = {}
 	h.metadata_supported = metadata_supported
 	quic.ecn_init(&h.sender, enabled && metadata_supported)
 }
+
 // Hands the Initial and Handshake spaces' accounting to the connection that
 // adopted the handshake, right after its quic.ecn_enable: it numbers those
 // spaces on from here, and the peer's counts there include every packet this
@@ -737,6 +748,7 @@ handshake_ecn_adopt :: proc(h: ^Handshake_ECN, transport: ^quic.Connection) {
 		quic.ecn_continue_space(transport, level, h.sender.spaces[level], h.received[level], h.metadata_supported)
 	}
 }
+
 handshake_ecn_mark :: proc(h: ^Handshake_ECN, level: int) -> net.ECN_Codepoint {
 	if h == nil || level < 0 || level >= 2 {
 		return .Not_ECT
@@ -752,6 +764,7 @@ handshake_ecn_mark :: proc(h: ^Handshake_ECN, level: int) -> net.ECN_Codepoint {
 
 	return .Not_ECT
 }
+
 handshake_ecn_sent :: proc(h: ^Handshake_ECN, level: int, pn: u64, mark: net.ECN_Codepoint) {
 	if h == nil || level < 0 || level >= 2 || mark == .Not_ECT {
 		return
@@ -778,6 +791,7 @@ handshake_ecn_sent :: proc(h: ^Handshake_ECN, level: int, pn: u64, mark: net.ECN
 
 	h.sender.state = .Failed
 }
+
 // Invoked only after authentication and frame admission. The bounded packet
 // window additionally prevents repeated datagrams from inflating counters.
 handshake_ecn_receive :: proc(h: ^Handshake_ECN, level: int, pn: u64, metadata: net.UDP_Metadata) {
@@ -807,6 +821,7 @@ handshake_ecn_receive :: proc(h: ^Handshake_ECN, level: int, pn: u64, metadata: 
 
 	quic.ecn_receive(&h.received[level], metadata.ecn, metadata.ecn_valid && !metadata.control_truncated)
 }
+
 // A borrowed ACK view can contain every range legal in the received packet.
 // Aggregate once, rather than resetting ECN feedback for bounded range batches.
 handshake_ecn_ack :: proc(h: ^Handshake_ECN, level: int, ack: Handshake_ACK, present: bool) -> quic.ECN_Feedback {
@@ -827,6 +842,7 @@ handshake_ecn_ack :: proc(h: ^Handshake_ECN, level: int, ack: Handshake_ACK, pre
 
 	return quic.ecn_validate(&h.sender, level, ack.largest, newly, present, ack.counts)
 }
+
 handshake_ecn_write_ack :: proc(h: ^Handshake_ECN, level: int, dst: []u8, w: ^Ack_Window) -> int {
 	// Reserve worst-case three 8-byte counters before the existing writer.
 	if h == nil || level < 0 || level >= 2 || !h.metadata_supported {
@@ -846,7 +862,7 @@ handshake_ecn_write_ack :: proc(h: ^Handshake_ECN, level: int, dst: []u8, w: ^Ac
 	dst[0] = 0x03
 	c := h.received[level]
 
-	for value in ([3]u64{c.ect0, c.ect1, c.ce}) {
+	for value in ([3]u64{ c.ect0, c.ect1, c.ce }) {
 		wrote, error := quic.varint_encode(dst[n:], value)
 
 		if error != .None {
@@ -885,17 +901,16 @@ initial_packet_authenticated :: proc(packet: []u8, datagram_size: int) -> bool {
 	}
 
 	view, consumed, decode_error := quic.packet_decode_v1(packet)
-	if decode_error != .None ||
-	   consumed != len(packet) ||
-	   view.kind != .Initial ||
-	   len(view.invariant.destination_id) < 8 {
-		return false
-	}
+
+	if decode_error != .None { return false }
+	if consumed != len(packet) { return false }
+	if view.kind != .Initial { return false }
+	if len(view.invariant.destination_id) < 8 { return false }
 
 	handshake: quic.Handshake
 	buffers: [3][1]u8
 
-	if quic.handshake_init(&handshake, .Server, []string{"h3"}, buffers[0][:], buffers[1][:], buffers[2][:]) != .None {
+	if quic.handshake_init(&handshake, .Server, []string{ "h3" }, buffers[0][:], buffers[1][:], buffers[2][:]) != .None {
 		return false
 	}
 
@@ -1009,7 +1024,7 @@ client_parameter_error :: proc(c: ^Client, error: quic.Transport_Parameter_Error
 
 live_parameter_error :: proc(s: ^Live, error: quic.Transport_Parameter_Error = .Malformed) {
 	if s.installed && s.have_peer {
-		frames := [4]u8{0x1c, transport_parameter_error_code(error), 0, 0}
+		frames := [4]u8{ 0x1c, transport_parameter_error_code(error), 0, 0 }
 		_ = live_send_close(s, frames[:])
 	}
 
@@ -1077,9 +1092,11 @@ Pending_Datagram :: struct {
 // descriptor. False when either step fails; the socket is then closed.
 udp_socket_open :: proc(family: net.Address_Family) -> (net.UDP_Socket, bool) {
 	socket, error := net.make_unbound_udp_socket(family)
+
 	if error != nil {
 		return {}, false
 	}
+
 	if async_runtime.set_close_on_exec(net.TCP_Socket(socket)) != nil {
 		net.close(socket)
 		return {}, false
@@ -1157,6 +1174,7 @@ udp_submit :: proc(
 	if pending.n != 0 || len(packet) > len(pending.bytes) {
 		return false
 	}
+
 	pending.n = copy(pending.bytes[:], packet)
 	pending.peer = peer
 	pending.ecn = mark
@@ -1187,7 +1205,9 @@ application_pump :: proc(
 	if migration {
 		return quic.pump_to(transport, now, packet)
 	}
+
 	n, error := quic.pump(transport, now, packet)
+
 	return n, original, error
 }
 
@@ -1214,7 +1234,7 @@ client_migrate :: proc(c: ^Client) -> Client_Error {
 	}
 
 	family := net.family_from_endpoint(c.peer)
-	local := net.Endpoint{net.IP4_Any, 0}
+	local := net.Endpoint{ net.IP4_Any, 0 }
 
 	if family == .IP6 {
 		local.address = net.IP6_Any
@@ -1266,9 +1286,11 @@ Idle_Config :: struct {
 	timeout: time.Duration,
 	disable: bool,
 }
+
 idle_config_valid :: proc(config: Idle_Config) -> bool {
 	return config.timeout >= 0 && !(config.disable && config.timeout > 0)
 }
+
 idle_config_ms :: proc(config: Idle_Config) -> u64 {
 	if config.disable {
 		return 0
@@ -1280,6 +1302,7 @@ idle_config_ms :: proc(config: Idle_Config) -> u64 {
 
 	return u64((config.timeout - 1) / time.Millisecond + 1)
 }
+
 handshake_budget_ms :: proc(duration: time.Duration) -> i64 {
 	if duration <= 0 {
 		return 30000
@@ -1287,6 +1310,7 @@ handshake_budget_ms :: proc(duration: time.Duration) -> i64 {
 
 	return i64((duration - 1) / time.Millisecond + 1)
 }
+
 frames_eliciting :: proc(frames: []u8) -> bool {
 	at := 0
 
@@ -1317,6 +1341,7 @@ frames_eliciting :: proc(frames: []u8) -> bool {
 
 	return false
 }
+
 client_timing_tick :: proc(c: ^Client) -> bool {
 	if c == nil || c.dead {
 		return false
@@ -1348,6 +1373,7 @@ client_timing_tick :: proc(c: ^Client) -> bool {
 
 	return false
 }
+
 idle_expired :: proc(transport: ^quic.Connection, idle: ^quic.Idle_State, established: bool, now: i64) -> bool {
 	if established {
 		return quic.idle_tick(transport, now)
@@ -1355,6 +1381,7 @@ idle_expired :: proc(transport: ^quic.Connection, idle: ^quic.Idle_State, establ
 
 	return quic.idle_expired(idle, 1000, now)
 }
+
 client_timing_adopt :: proc(c: ^Client) -> bool {
 	if c.transport.idle.initialized {
 		c.idle.last_activity = c.transport.idle.last_activity
@@ -1363,12 +1390,14 @@ client_timing_adopt :: proc(c: ^Client) -> bool {
 
 	return quic.configure_timing(&c.transport, c.idle, c.peer_ack_delay_ms, c.peer_ack_delay_exponent) == .None
 }
+
 live_timing_start :: proc(s: ^Live, now: i64) {
 	if !s.idle.initialized {
 		_ = quic.idle_configure(&s.idle, idle_config_ms(s.config.idle), s.peer_idle_ms, now)
 		s.handshake_deadline = quic.idle_saturating_add(now, handshake_budget_ms(s.config.handshake_timeout))
 	}
 }
+
 live_timing_tick :: proc(s: ^Live) -> bool {
 	if s == nil || s.dead {
 		return false
@@ -1391,6 +1420,7 @@ live_timing_tick :: proc(s: ^Live) -> bool {
 				live_close(s)
 				return false
 			}
+
 		} else if now >= s.timeout_until {
 			die(s, "handshake deadline")
 			live_close(s)
@@ -1425,6 +1455,7 @@ live_timing_tick :: proc(s: ^Live) -> bool {
 		live_deadline_close(s)
 		return !s.dead
 	}
+
 	live_duration_tick(s)
 
 	return live_request_idle_tick(s, now)
@@ -1434,14 +1465,13 @@ live_timing_tick :: proc(s: ^Live) -> bool {
 // admission: past it GOAWAY goes out once and server_shutdown_progress closes
 // with H3_NO_ERROR once nothing is in flight, as for request_idle_timeout.
 live_duration_tick :: proc(s: ^Live) {
-	if s.duration_closing ||
-	   !s.adopted ||
-	   s.dead ||
-	   s.config.max_connection_duration <= 0 ||
-	   s.admitted_at == (time.Time{}) ||
-	   time.since(s.admitted_at) < s.config.max_connection_duration {
-		return
-	}
+	if s.duration_closing { return }
+	if !s.adopted { return }
+	if s.dead { return }
+	if s.config.max_connection_duration <= 0 { return }
+	if s.admitted_at == (time.Time{}) { return }
+	if time.since(s.admitted_at) < s.config.max_connection_duration { return }
+
 	s.duration_closing = true
 	_ = live_begin_shutdown(s)
 }
@@ -1500,6 +1530,7 @@ live_request_idle_tick :: proc(s: ^Live, now: i64) -> bool {
 
 	return false
 }
+
 live_timing_adopt :: proc(s: ^Live) -> bool {
 	if s.transport.idle.initialized {
 		s.idle.last_activity = s.transport.idle.last_activity
@@ -1508,6 +1539,7 @@ live_timing_adopt :: proc(s: ^Live) -> bool {
 
 	return quic.configure_timing(&s.transport, s.idle, s.peer_ack_delay_ms, s.peer_ack_delay_exponent) == .None
 }
+
 // Closing is explicit for local budgets; idle expiry instead releases silently.
 live_deadline_close :: proc(s: ^Live) {
 	if s.timeout_closing || s.dead {
@@ -1532,6 +1564,7 @@ live_deadline_close :: proc(s: ^Live) {
 	s.timeout_until = quic.idle_saturating_add(transport_now(), 3000)
 	live_deadline_send(s)
 }
+
 live_deadline_send :: proc(s: ^Live) {
 	if s.adopted {
 		if !udp_flush(s.socket, &s.pending_output) {
@@ -1561,13 +1594,14 @@ live_deadline_send :: proc(s: ^Live) {
 		return
 	}
 
-	frames := [4]u8{0x1c, 0x0c, 0, 0}
+	frames := [4]u8{ 0x1c, 0x0c, 0, 0 }
 
 	if live_send_close(s, frames[:]) {
 		s.timeout_sent = true
 		s.timeout_last_sent = transport_now()
 	}
 }
+
 client_deadline_close :: proc(c: ^Client) -> bool {
 	if c.adopted {
 		client_close_application(c, .H3_Request_Cancelled)
@@ -1598,6 +1632,7 @@ client_deadline_close :: proc(c: ^Client) -> bool {
 reset_wall_now :: proc() -> i64 {
 	return time.to_unix_nanoseconds(time.now()) / i64(time.Millisecond)
 }
+
 reset_config_valid :: proc(reset: ^quic.Reset_Secrets, retry: ^quic.Retry_Tokens) -> bool {
 	if reset == nil {
 		return true
@@ -1607,6 +1642,7 @@ reset_config_valid :: proc(reset: ^quic.Reset_Secrets, retry: ^quic.Retry_Tokens
 
 	return retention > 0 && retention >= quic.retry_tokens_max_age(retry) * 1000
 }
+
 // Called after Retry selected its final server CID, before ServerHello/TP output.
 live_reset_bind :: proc(s: ^Live) -> bool {
 	if s.config.reset == nil {
@@ -1632,11 +1668,13 @@ live_reset_bind :: proc(s: ^Live) -> bool {
 
 	return true
 }
+
 live_reset_release :: proc(s: ^Live) {
 	if s != nil && s.config.reset != nil && s.reset_lease.held {
 		_ = quic.reset_cid_release(s.config.reset, &s.reset_lease, reset_wall_now())
 	}
 }
+
 live_reset_parameters :: proc(s: ^Live, dst: []u8, n: int) -> int {
 	if !s.reset_lease.held {
 		return n
@@ -1647,6 +1685,7 @@ live_reset_parameters :: proc(s: ^Live, dst: []u8, n: int) -> int {
 
 	return at
 }
+
 retry_reset_source :: proc(reset: ^quic.Reset_Secrets, dst: []u8) -> bool {
 	if reset == nil {
 		crypto.rand_bytes(dst)
@@ -1655,6 +1694,7 @@ retry_reset_source :: proc(reset: ^quic.Reset_Secrets, dst: []u8) -> bool {
 
 	return quic.reset_cid_random(reset, dst, reset_wall_now()) == .None
 }
+
 client_reset_terminal :: proc(c: ^Client) -> bool {
 	client_lane_lost(c)
 	client_fail(c, .Network, "stateless reset")
@@ -1662,10 +1702,12 @@ client_reset_terminal :: proc(c: ^Client) -> bool {
 
 	return false
 }
+
 live_reset_terminal :: proc(s: ^Live) {
 	die(s, "stateless reset")
 	live_close(s)
 }
+
 // Listener calls this only when no admitted/draining CID matched, including
 // packets too short for packet_decode_v1. Detection precedes optional generation.
 listener_reset_unknown :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint) {
@@ -1721,6 +1763,7 @@ Client_Retry :: struct {
 	source_id_len: int,
 	saw_parameter: bool,
 }
+
 Live_Retry :: struct {
 	validated: bool,
 	claims:    quic.Retry_Claims,
@@ -1749,13 +1792,14 @@ retry_admit :: proc(
 	if tokens == nil {
 		return {}, true
 	}
-	if view.kind != .Initial ||
-	   datagram_size < 1200 ||
-	   len(view.invariant.destination_id) < 8 ||
-	   len(view.invariant.destination_id) > 20 {
-		return {}, false
-	}
+
+	if view.kind != .Initial { return {}, false }
+	if datagram_size < 1200 { return {}, false }
+	if len(view.invariant.destination_id) < 8 { return {}, false }
+	if len(view.invariant.destination_id) > 20 { return {}, false }
+
 	now := time.to_unix_seconds(time.now())
+
 	if len(view.token) > 0 {
 		claims, e := quic.retry_token_open(tokens, view.token, peer, view.invariant.destination_id, now)
 
@@ -1770,33 +1814,40 @@ retry_admit :: proc(
 				_, _ = net.send_udp(socket, reply[:rn], peer)
 			}
 
-			return {refused = true}, false
+			return { refused = true }, false
 		}
 
 		if e != .None || claims.retry_source_id_len != LIVE_SCID_LEN {
 			return {}, false
 		}
 
-		return {validated = true, claims = claims}, true
+		return { validated = true, claims = claims }, true
 	}
+
 	source: [LIVE_SCID_LEN]u8
 	if !retry_reset_source(reset, source[:]) {
 		return {}, false
 	}
+
 	token: [quic.RETRY_TOKEN_CAP]u8
 	n, e := quic.retry_token_issue(tokens, token[:], peer, view.invariant.destination_id, source[:], now)
+
 	if e != .None {
 		return {}, false
 	}
+
 	packet: [256]u8
 	tag: [16]u8
 	pn, pe := quic.retry_encode_v1(packet[:], view.invariant.source_id, source[:], token[:n], tag[:])
+
 	if pe != .None || pn <= 16 || pn > datagram_size {
 		return {}, false
 	}
+
 	if quic.retry_integrity_tag(tag[:], view.invariant.destination_id, packet[:pn - 16]) != .None {
 		return {}, false
 	}
+
 	copy(packet[pn - 16:pn], tag[:])
 	_, _ = net.send_udp(socket, packet[:pn], peer)
 	return {}, false
@@ -1855,6 +1906,7 @@ live_retry_original_id :: proc(state: ^Live, initial_destination: []u8) {
 		)
 	}
 }
+
 live_retry_parameters :: proc(state: ^Live, dst: []u8, n: int) -> int {
 	if !state.retry.validated {
 		return n
@@ -1873,16 +1925,14 @@ client_receive_retry :: proc(c: ^Client, packet: []u8, view: quic.Packet_View) -
 		return true
 	}
 
-	if view.kind != .Retry ||
-	   view.invariant.version != 1 ||
-	   string(view.invariant.destination_id) != string(c.scid[:c.scid_len]) ||
-	   len(view.invariant.source_id) == 0 ||
-	   len(view.invariant.source_id) > 20 ||
-	   string(view.invariant.source_id) == string(c.odcid[:c.odcid_len]) ||
-	   len(view.token) == 0 ||
-	   len(view.token) > CLIENT_RETRY_TOKEN_CAP {
-		return true
-	}
+	if view.kind != .Retry { return true }
+	if view.invariant.version != 1 { return true }
+	if string(view.invariant.destination_id) != string(c.scid[:c.scid_len]) { return true }
+	if len(view.invariant.source_id) == 0 { return true }
+	if len(view.invariant.source_id) > 20 { return true }
+	if string(view.invariant.source_id) == string(c.odcid[:c.odcid_len]) { return true }
+	if len(view.token) == 0 { return true }
+	if len(view.token) > CLIENT_RETRY_TOKEN_CAP { return true }
 
 	if quic.retry_integrity_verify(c.odcid[:c.odcid_len], packet) != .None {
 		return true
@@ -1897,7 +1947,7 @@ client_receive_retry :: proc(c: ^Client, packet: []u8, view: quic.Packet_View) -
 	if quic.handshake_init(
 		   &c.hs,
 		   .Client,
-		   []string{"h3"},
+		   []string{ "h3" },
 		   c.crypto_buf[0][:],
 		   c.crypto_buf[1][:],
 		   c.crypto_buf[2][:],
@@ -1924,6 +1974,7 @@ client_receive_retry :: proc(c: ^Client, packet: []u8, view: quic.Packet_View) -
 
 	return client_send_initial(c)
 }
+
 client_retry_token :: proc(c: ^Client, level: int) -> []u8 {
 	if level == 0 && c.retry.accepted {
 		return c.retry.token[:c.retry.token_len]
@@ -1931,10 +1982,12 @@ client_retry_token :: proc(c: ^Client, level: int) -> []u8 {
 
 	return nil
 }
+
 client_retry_peer_parameter :: proc(c: ^Client, value: []u8) -> bool {
-	if !c.retry.accepted ||
-	   c.retry.saw_parameter ||
-	   string(value) != string(c.retry.source_id[:c.retry.source_id_len]) {
+	if !c.retry.accepted { return client_fail(c, .Protocol, "retry source id") }
+	if c.retry.saw_parameter { return client_fail(c, .Protocol, "retry source id") }
+
+	if string(value) != string(c.retry.source_id[:c.retry.source_id_len]) {
 		return client_fail(c, .Protocol, "retry source id")
 	}
 
@@ -1949,6 +2002,7 @@ early_put64 :: proc(dst: []u8, value: u64) {
 		dst[i] = u8(value >> u64(56 - 8 * i))
 	}
 }
+
 early_get64 :: proc(src: []u8) -> (value: u64) {
 	for b in src[:8] {
 		value = value << 8 | u64(b)
@@ -1956,6 +2010,7 @@ early_get64 :: proc(src: []u8) -> (value: u64) {
 
 	return
 }
+
 // Excludes per-connection IDs/tokens/ACK-delay; active_connection_id_limit is a
 // remembered limit required by RFC9000 section7.4.1, not a connection ID value.
 early_profile_context :: proc(parameters: []u8, settings: Peer_Settings, dst: []u8) -> (int, bool) {
@@ -2037,15 +2092,14 @@ early_profile_context :: proc(parameters: []u8, settings: Peer_Settings, dst: []
 
 	return EARLY_PROFILE_SIZE, true
 }
-early_profile_compatible :: proc(previous, current: []u8) -> bool {
-	if len(previous) != EARLY_PROFILE_SIZE ||
-	   len(current) != EARLY_PROFILE_SIZE ||
-	   early_get64(previous) != 1 ||
-	   early_get64(current) != 1 {
-		return false
-	}
 
-	for i in ([]int{2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14}) {
+early_profile_compatible :: proc(previous, current: []u8) -> bool {
+	if len(previous) != EARLY_PROFILE_SIZE { return false }
+	if len(current) != EARLY_PROFILE_SIZE { return false }
+	if early_get64(previous) != 1 { return false }
+	if early_get64(current) != 1 { return false }
+
+	for i in ([]int{ 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14 }) {
 		if early_get64(current[i * 8:]) < early_get64(previous[i * 8:]) {
 			return false
 		}
@@ -2056,6 +2110,7 @@ early_profile_compatible :: proc(previous, current: []u8) -> bool {
 		early_get64(previous[80:]) == early_get64(current[80:]) \
 	)
 }
+
 client_session_scope :: proc(c: ^Client, profile: []u8 = nil) -> tls.Quic_Session_Scope {
 	early_put64(c.early_local_profile[:], u64(c.qpack.config.table_capacity))
 	early_put64(c.early_local_profile[8:], u64(c.qpack.config.blocked_streams))
@@ -2073,6 +2128,7 @@ client_session_scope :: proc(c: ^Client, profile: []u8 = nil) -> tls.Quic_Sessio
 		roots_identity = c.roots_identity,
 	}
 }
+
 client_offered_session :: proc(c: ^Client) -> ^tls.Session {
 	if c.have_session {
 		return &c.offered_session
@@ -2080,6 +2136,7 @@ client_offered_session :: proc(c: ^Client) -> ^tls.Session {
 
 	return nil
 }
+
 client_early_choose :: proc(c: ^Client) -> bool {
 	if c.session_cache == nil {
 		return true
@@ -2090,6 +2147,7 @@ client_early_choose :: proc(c: ^Client) -> bool {
 	if !tls.session_cache_get(c.session_cache, c.name, time.now(), &c.offered_session) {
 		return true
 	}
+
 	session := &c.offered_session
 	scope := client_session_scope(c)
 
@@ -2106,6 +2164,7 @@ client_early_choose :: proc(c: ^Client) -> bool {
 
 	return true
 }
+
 client_early_setup :: proc(c: ^Client) -> bool {
 	if !c.codec_ready {
 		c.head_bytes = client_head_bytes(c.request)
@@ -2121,9 +2180,9 @@ client_early_setup :: proc(c: ^Client) -> bool {
 	c.encoder_out.id = 6
 	c.decoder_out.id = 10
 	settings := [?]Setting {
-		{SETTING_QPACK_MAX_TABLE_CAPACITY, u64(c.qpack.config.table_capacity)},
-		{SETTING_QPACK_BLOCKED_STREAMS, u64(c.qpack.config.blocked_streams)},
-		{SETTING_MAX_FIELD_SECTION_SIZE, u64(c.head_bytes)},
+		{ SETTING_QPACK_MAX_TABLE_CAPACITY, u64(c.qpack.config.table_capacity) },
+		{ SETTING_QPACK_BLOCKED_STREAMS, u64(c.qpack.config.blocked_streams) },
+		{ SETTING_MAX_FIELD_SECTION_SIZE, u64(c.head_bytes) },
 	}
 
 	n, e, _ := encode_control(c.control.data[:], settings[:])
@@ -2140,6 +2199,7 @@ client_early_setup :: proc(c: ^Client) -> bool {
 
 	return true
 }
+
 // Bidirectional streams the client lets the server open, as its transport
 // parameters advertise them (initial_max_streams_bidi).
 CLIENT_BIDI_STREAMS :: 16
@@ -2151,7 +2211,7 @@ CLIENT_BIDI_STREAMS :: 16
 // holds one per kind, and the unidirectional one is lowered here after each
 // adoption.
 client_receive_limits :: proc(c: ^Client) {
-	c.transport.recv_streams = {CLIENT_BIDI_STREAMS, CLIENT_UNI_STREAMS}
+	c.transport.recv_streams = { CLIENT_BIDI_STREAMS, CLIENT_UNI_STREAMS }
 }
 
 client_early_config :: proc(c: ^Client) -> quic.Adopt_Config {
@@ -2190,9 +2250,11 @@ client_early_config :: proc(c: ^Client) -> quic.Adopt_Config {
 		peer_uni_streams = c.peer_uni_n,
 	}
 }
+
 client_early_permission :: proc(method: string) -> bool {
 	return true
 }
+
 client_early_start :: proc(c: ^Client, request: Client_Request) -> bool {
 	profile := c.offered_session.quic_profile[:c.offered_session.quic_profile_len]
 
@@ -2259,6 +2321,7 @@ client_early_start :: proc(c: ^Client, request: Client_Request) -> bool {
 
 	return client_early_drive(c)
 }
+
 // Early data is not permitted after a HelloRetryRequest (RFC 8446 section
 // 4.1.2), and a server that sent one rejects 0-RTT and processes no 0-RTT
 // packet (RFC 9001 section 4.6.2): once the client answered a retry, nothing
@@ -2271,12 +2334,10 @@ client_early_drive :: proc(c: ^Client) -> bool {
 		return true
 	}
 
-	if !client_application_out(c, &c.control) ||
-	   !client_application_out(c, &c.encoder_out) ||
-	   !client_application_out(c, &c.decoder_out) ||
-	   !client_application_request(c) {
-		return false
-	}
+	if !client_application_out(c, &c.control) { return false }
+	if !client_application_out(c, &c.encoder_out) { return false }
+	if !client_application_out(c, &c.decoder_out) { return false }
+	if !client_application_request(c) { return false }
 
 	if !udp_flush(c.socket, &c.pending_output) {
 		return client_fail(c, .Network, "early pending")
@@ -2335,6 +2396,7 @@ client_early_drive :: proc(c: ^Client) -> bool {
 
 	return true
 }
+
 client_early_confirm :: proc(c: ^Client) -> bool {
 	if !c.finished_sent || !c.early_started {
 		return client_fail(c, .Protocol, "early confirm state")
@@ -2371,6 +2433,7 @@ client_early_confirm :: proc(c: ^Client) -> bool {
 
 	return true
 }
+
 client_early_retry :: proc(c: ^Client) -> bool {
 	if !c.early_started {
 		return true
@@ -2390,6 +2453,7 @@ client_early_retry :: proc(c: ^Client) -> bool {
 
 	return true
 }
+
 early_client_peer_settings :: proc(c: ^Client, settings: Peer_Settings) -> bool {
 	c.early_settings = settings
 	c.early_settings_ready = true
@@ -2397,17 +2461,20 @@ early_client_peer_settings :: proc(c: ^Client, settings: Peer_Settings) -> bool 
 	if c.early_offered && c.adopted && c.transport.hs.early_accepted {
 		profile: [EARLY_PROFILE_SIZE]u8
 		n, ok := early_profile_context(c.early_parameters[:c.early_parameters_n], settings, profile[:])
-		if !ok ||
-		   !early_profile_compatible(
-				   c.offered_session.quic_profile[:c.offered_session.quic_profile_len],
-				   profile[:n],
-			   ) {
+
+		if !ok { return client_fail(c, .Protocol, "incompatible early settings") }
+
+		if !early_profile_compatible(
+			c.offered_session.quic_profile[:c.offered_session.quic_profile_len],
+			profile[:n],
+		) {
 			return client_fail(c, .Protocol, "incompatible early settings")
 		}
 	}
 
 	return true
 }
+
 client_early_capture :: proc(c: ^Client) -> bool {
 	if !c.adopted {
 		return true
@@ -2500,6 +2567,7 @@ client_hold_application :: proc(c: ^Client, packet: []u8) -> bool {
 
 	return true
 }
+
 client_drain_held_application :: proc(c: ^Client) -> bool {
 	if c.held_application_n == 0 {
 		return true

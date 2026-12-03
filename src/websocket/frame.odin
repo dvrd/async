@@ -51,11 +51,13 @@ frame_header_decode :: proc(
 	if len(src) < 2 {
 		return {}, 0, .Header_Incomplete
 	}
+
 	if src[0] & 0x70 != 0 {
 		return {}, 0, .RSV_Unsupported
 	}
 
 	opcode := cast(Opcode)(src[0] & 0x0f)
+
 	if !frame_opcode_valid(opcode) {
 		return {}, 0, .Invalid_Opcode
 	}
@@ -63,31 +65,38 @@ frame_header_decode :: proc(
 	fin := src[0] & 0x80 != 0
 	masked := src[1] & 0x80 != 0
 	control := cast(u8)opcode >= 8
+
 	if masked != expected_masked {
 		return {}, 0, .Unexpected_Masking
 	}
+
 	if control && !fin {
 		return {}, 0, .Fragmented_Control_Frame
 	}
 
 	payload_length := cast(u64)(src[1] & 0x7f)
 	at := 2
+
 	if payload_length == 126 {
 		if len(src) < 4 {
 			return {}, 0, .Header_Incomplete
 		}
+
 		payload_length = cast(u64)src[2] << 8 | cast(u64)src[3]
 		if payload_length < 126 {
 			return {}, 0, .Nonminimal_Length
 		}
+
 		at = 4
 	} else if payload_length == 127 {
 		if len(src) < 10 {
 			return {}, 0, .Header_Incomplete
 		}
+
 		if src[2] & 0x80 != 0 {
 			return {}, 0, .Invalid_Length
 		}
+
 		payload_length = 0
 
 		for value in src[2:10] {
@@ -97,8 +106,10 @@ frame_header_decode :: proc(
 		if payload_length < 65536 {
 			return {}, 0, .Nonminimal_Length
 		}
+
 		at = 10
 	}
+
 	if control && payload_length > 125 {
 		return {}, 0, .Control_Payload_Oversized
 	}
@@ -109,13 +120,16 @@ frame_header_decode :: proc(
 		payload_length = payload_length,
 		masked         = masked,
 	}
+
 	if masked {
 		if len(src) - at < 4 {
 			return {}, 0, .Header_Incomplete
 		}
+
 		copy(header.masking_key[:], src[at:])
 		at += 4
 	}
+
 	return header, at, .None
 }
 
@@ -137,12 +151,15 @@ frame_encode :: proc(
 	error: Frame_Error,
 ) {
 	header_size, header_error := frame_encoded_header_size(fin, opcode, payload, version)
+
 	if header_error != .None {
 		return 0, header_error
 	}
+
 	if !masked {
 		header_size -= 4
 	}
+
 	payload_length := cast(u64)len(payload)
 
 	// Subtract before adding so a large payload cannot overflow int.
@@ -156,6 +173,7 @@ frame_encode :: proc(
 	if masked {
 		mask_payload(dst[header_size:written], mask)
 	}
+
 	dst[0] = cast(u8)opcode
 
 	if fin {
@@ -186,6 +204,7 @@ frame_encode :: proc(
 	} else {
 		dst[1] &= 0x7f
 	}
+
 	return written, .None
 }
 
@@ -235,6 +254,7 @@ frame_encoded_header_size :: proc(fin: bool, opcode: Opcode, payload: []u8, vers
 // already processed, allowing callers to decode a frame in transport chunks.
 mask_payload :: proc(payload: []u8, mask: [4]u8, offset: u64 = 0) {
 	start := cast(int)(offset & 3)
+
 	for &value, i in payload {
 		value ~= mask[((i & 3) + start) & 3]
 	}
@@ -266,6 +286,7 @@ close_code_for_version :: proc(code: u16, version: int) -> u16 {
 	if version != VERSION_DRAFT_8 && version != VERSION_DRAFT_7 {
 		return code
 	}
+
 	switch code {
 	case 1009:
 		return 1004
@@ -295,6 +316,7 @@ close_payload_validate :: proc(payload: []u8, version := VERSION_RFC) -> Frame_E
 	}
 
 	code := cast(u16)payload[0] << 8 | cast(u16)payload[1]
+
 	if !close_code_valid(code, version) {
 		return .Invalid_Close_Code
 	}
