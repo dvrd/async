@@ -139,18 +139,29 @@ e2e_lane_is_replaced_after_the_server_idle_timeout :: proc(t: ^testing.T) {
 		// Within the timeout the lane is reused, unless the pool counts it as
 		// stale: quiet for the negotiated timeout less a PTO
 		// (client_idle_stale), which an RTT estimate inflated by a loaded
-		// host can bring under 100 ms. A lane reused after the server let it
-		// go loses no request: the pool sends it again on a new lane.
+		// host can bring under 100 ms. Reuse is required only when the
+		// second exchange ended inside that window as it stood before the
+		// request, counted from the first exchange's start: a loaded host
+		// can take longer between the check and the pool's own choice. A
+		// lane reused after the server let it go loses no request: the pool
+		// sends it again on a new lane.
 		time.sleep(100 * time.Millisecond)
 		lane := e2e_live_lane(pool)
-		stale := lane == nil || client_idle_stale(lane, transport_now())
+		window := time.Duration(0)
+
+		if lane != nil && !client_idle_stale(lane, transport_now()) {
+			pto_ms := quic.recovery_base_pto(&lane.transport.model)
+			window = time.Duration(400 - pto_ms) * time.Millisecond
+		}
+
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/301"}, result = result)
 		testing.expectf(t, result.error == .None && result.body_len == 301, "round %d second: %v %q", round, result.error, e2e_reason(result))
+		gap := time.since(first_began)
 
-		if !stale && !result.retried {
-			testing.expectf(t, result.requests == 2, "round %d reuse within the idle timeout (%v after the first began): requests %d", round, time.since(first_began), result.requests)
-		} else {
-			fmt.eprintfln("round %d: the second request went to a new lane (stale %v, retried %v)", round, stale, result.retried)
+		if gap < window && !result.retried {
+			testing.expectf(t, result.requests == 2, "round %d reuse within the idle timeout (%v after the first began, window %v): requests %d", round, gap, window, result.requests)
+		} else if result.requests != 2 {
+			fmt.eprintfln("round %d: the second request went to a new lane (%v after the first began, window %v, retried %v)", round, gap, window, result.retried)
 		}
 
 		want_admitted += 2 if result.requests == 2 else 3
