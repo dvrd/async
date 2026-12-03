@@ -137,30 +137,44 @@ nonblocking_lane_takes_in_waiting_datagrams_together :: proc(t: ^testing.T) {
 
 	// The server's flight waits on the socket: the server has sent at least
 	// two more 1-RTT packets than when the request went out (its congestion
-	// window allows ten before any ACK), and loopback delivers what it sent.
+	// window allows ten before any ACK), and the client's socket holds them.
 	// A fixed 100 ms was not always enough for the server's thread to run.
-	server_sent :: proc(f: ^E2E) -> u64 {
+	// The server's 1-RTT packets so far, and its octets in flight: the client
+	// acknowledges nothing until it is pumped again, so what the server sent
+	// since only adds to them.
+	server_sent :: proc(f: ^E2E) -> (packets: u64, octets: int) {
 		sync.lock(&f.lock)
 		defer sync.unlock(&f.lock)
-		sent := u64(0)
 
 		for peer in f.listener.peers {
 			if peer != nil && !peer.dead {
-				sent = max(sent, peer.transport.model.spaces[2].next_send)
+				packets = max(packets, peer.transport.model.spaces[2].next_send)
+				octets = max(octets, peer.transport.model.bytes_in_flight)
 			}
 		}
 
-		return sent
+		return
 	}
 
-	sent_before := server_sent(f)
+	sent_before, octets_before := server_sent(f)
 	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
-
-	for server_sent(f) < sent_before + 2 && time.diff(time.now(), until) > 0 {
+	// Sent is not yet in the client's socket: macOS hands a loopback
+	// datagram to the receiving socket from its own input thread, which a
+	// loaded host runs late, so the pump below found nothing (0 taken, 1 of
+	// 100 at load 300, on develop too). The socket's queue is waited for as
+	// well: the kernel counts at least a datagram's octets for each, so it
+	// holds everything the server sent since once it counts as much.
+	for time.diff(time.now(), until) > 0 {
+		sent, octets := server_sent(f)
+		if sent >= sent_before + 2 && batch_test_queued_units(c.socket) >= octets - octets_before {
+			break
+		}
 		time.sleep(time.Millisecond)
 	}
 
-	testing.expectf(t, server_sent(f) >= sent_before + 2, "the server sent %d packets of its flight", server_sent(f) - sent_before)
+	sent_after, octets_after := server_sent(f)
+	testing.expectf(t, sent_after >= sent_before + 2, "the server sent %d packets of its flight", sent_after - sent_before)
+	testing.expectf(t, batch_test_queued_units(c.socket) >= octets_after - octets_before, "the client's socket holds what the server sent")
 	before_in := c.datagrams_in
 	before_sent := c.transport.model.spaces[2].next_send
 	testing.expect(t, client_pump(c) && !c.dead)
