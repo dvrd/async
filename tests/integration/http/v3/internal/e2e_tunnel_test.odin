@@ -375,3 +375,56 @@ e2e_four_tunnels_then_a_fifth :: proc(t: ^testing.T) {
 		e2e_tunnel_fixture_end(&x)
 	}
 }
+
+// A lane that carries only tunnels has no request deadline of its own: while
+// it is driven for them, its deadline is a placeholder a second ahead
+// (client_connect_lane_timer, client_connect_poll, pool_maintain), set
+// before each pass. A pass the host stalls for more than that second, as a
+// loaded host does, leaves the placeholder behind. Before, the next turn
+// took it for the request deadline and closed the lane ("deadline"), so
+// every tunnel on it failed with Deadline (as h3_tunnel_echoes_256_kib_without_polling
+// did at 3.5 s under load). The test leaves the lane in that state, the
+// placeholder past, and turns it: the lane and its tunnel live on.
+@(test)
+e2e_tunnel_lane_outlives_a_stalled_pass :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f, {enable_connect_protocol = true}) {
+		return
+	}
+
+	defer e2e_stop(f)
+	p := new(Pool)
+	defer free(p)
+	defer pool_close(p)
+	testing.expect_value(t, pool_init(p, {max_lanes = 1}), Client_Error.None)
+	connect := Client_Request {
+		method    = "CONNECT",
+		protocol  = "websocket",
+		target    = "/tunnel/echo",
+		authority = "synthetic.invalid",
+	}
+	tunnel := new(Client_Connect)
+	defer free(tunnel)
+	opened := pool_connect_open(p, e2e_endpoint(f), "synthetic.invalid", connect, f.roots.roots[:f.roots.count], time.time_add(time.now(), E2E_EXCHANGE_WAIT), tunnel)
+	if !testing.expectf(t, opened == .None, "open: %v", opened) {
+		return
+	}
+	defer client_connect_abort(tunnel)
+	first := e2e_tunnel_run(tunnel, 200, 200, false, false)
+	testing.expect(t, first.received == 200 && first.bad_at < 0, "the tunnel echoed")
+
+	c := tunnel.owner
+	if !testing.expect(t, c != nil && !c.request_queued, "the lane carries the tunnel alone") {
+		return
+	}
+	// The pass that set the placeholder was held past it.
+	client_connect_lane_timer(c)
+	c.deadline = time.time_add(time.now(), -time.Millisecond)
+	alive := client_pump(c)
+	testing.expectf(t, alive && !c.dead, "the lane closed: %s", string(c.reason_buf[:c.reason_len]))
+	after := e2e_tunnel_run(tunnel, 200, 200, false, false, sent_base = 200, received_base = 200)
+	testing.expect(t, after.received == 200 && after.bad_at < 0, "the tunnel echoes after the stalled pass")
+}

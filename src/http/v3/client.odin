@@ -1589,7 +1589,14 @@ client_pump :: proc(c: ^Client) -> bool {
 	handshake_ecn_tick(&c.handshake_ecn, transport_now(), 1000)
 	tunnels := c.authed && client_has_tunnels(c)
 
-	if client_due(c) && !(tunnels && c.response_ready) {
+	// The deadline bounds a request, or a handshake. An authenticated lane
+	// with no request in flight (its tunnels, a drain) has none: what it
+	// holds then is a placeholder a second ahead (client_connect_lane_timer,
+	// pool_maintain), set before each pass, which a pass the host stalls
+	// leaves behind, and the lane must not close for it.
+	due := client_due(c) && (c.request_queued || !c.authed)
+
+	if due && !(tunnels && c.response_ready) {
 		// On an established connection a deadline ends its request, which is
 		// reset; the connection goes back to the pool for the next one. Not
 		// so when the peer sent nothing at all since the request began: that
