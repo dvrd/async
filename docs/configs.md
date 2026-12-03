@@ -319,9 +319,11 @@ The same holds on the other deadlines judged during a handshake:
   do. The count of datagrams in a row (at most `PHASE_RECEIVE_BACKLOG`) is
   kept per socket, not per connection: on a listener's socket, which its
   connections share, any connection's datagrams hold every connection's
-  timers, and past the count none waits until the socket is found empty.
-  The HTTP/3 client is outside the rule: a lane judges its deadline and its
-  idle timer before it reads;
+  timers, and past the count none waits until the socket is found empty;
+- an HTTP/3 client lane (the pool's `idle` timeout, the request's
+  deadline): each turn takes in the datagrams already in its socket, at most
+  `PHASE_RECEIVE_BACKLOG` and without waiting, before it judges them, and the
+  transport's own idle timer waits meanwhile (`quic.Connection.idle_hold`);
 - a websocket session (`idle_timeout`, `frame_timeout`, `message_timeout`,
   `write_timeout`, the close timeout): each step reads what the tunnel holds
   before it judges the deadlines;

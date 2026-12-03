@@ -1575,6 +1575,10 @@ client_pump :: proc(c: ^Client) -> bool {
 		return false
 	}
 
+	if !client_take_queued(c) {
+		return false
+	}
+
 	// Before the idle check, which forgets the streams of a lane it ends:
 	// an acknowledgement taken in may have come into effect after the turn
 	// that read it (client_request_acknowledged_note).
@@ -1772,6 +1776,59 @@ client_pump :: proc(c: ^Client) -> bool {
 			return true
 		}
 	}
+}
+
+// Input before timers, as the server's connections take theirs
+// (live_hold): the datagrams already in the lane's socket are taken in before
+// its idle timer and its deadline are judged, so a lane whose thread was not
+// run is not ended for a peer whose packets arrived in time. The transport's
+// own idle timer waits meanwhile (quic.Connection.idle_hold). At most
+// PHASE_RECEIVE_BACKLOG datagrams, and none is waited for: a socket that
+// never empties cannot hold the timers back for long, and a silent peer
+// leaves nothing to take. Nothing is driven here; the turn that follows
+// drives on all of it. False once the lane is dead.
+client_take_queued :: proc(c: ^Client) -> bool {
+	if c.dead {
+		return false
+	}
+	if !c.have_socket || c.closing_nonblocking {
+		return true
+	}
+	if !c.nonblocking {
+		if net.set_blocking(c.socket, false) != nil {
+			return true
+		}
+	}
+	defer if !c.nonblocking && c.have_socket && !c.closing_nonblocking {
+		_ = net.set_blocking(c.socket, true)
+	}
+	c.transport.idle_hold = true
+	defer c.transport.idle_hold = false
+	buf: [4096]u8
+
+	for _ in 0 ..< PHASE_RECEIVE_BACKLOG {
+		n, from, metadata, rerr := net.recv_udp_metadata(c.socket, buf[:])
+		if rerr != nil && rerr != .Excess_Truncated {
+			// Empty, or a failure the turn's own receive reports.
+			return true
+		}
+		if rerr == .Excess_Truncated || n <= 0 {
+			continue
+		}
+		if !c.adopted && from != c.peer {
+			continue
+		}
+		c.incoming_peer = from
+		c.incoming_metadata = metadata
+		c.ingest_batch = c.adopted
+		ingested := client_ingest(c, buf[:n])
+		c.ingest_batch = false
+		if !ingested || c.dead {
+			return false
+		}
+	}
+
+	return true
 }
 
 // The lane's read source has octets left to give and its stream took every

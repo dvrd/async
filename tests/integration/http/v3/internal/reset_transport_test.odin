@@ -163,6 +163,19 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 		return
 	}
 
+	// The lane sends what it still owes (the acknowledgement of the first
+	// response, due within max_ack_delay) while the server still knows the
+	// connection. The POST below is then the only datagram the forgotten
+	// server answers with a stateless reset, and it is on the wire when the
+	// reset arrives: a lane takes in what its socket holds before it sends
+	// (client_take_queued), so a reset that answered an earlier datagram would
+	// end the lane before the POST left, and the pool would rightly send the
+	// POST once on a new lane.
+	lane := pool.slots[0].client
+	for flushed := time.tick_now(); time.tick_since(flushed) < 200 * time.Millisecond; {
+		_ = client_pump(lane)
+		thread.yield()
+	}
 	sync.atomic_store(&server.forget, true)
 	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 	for !sync.atomic_load(&server.forgotten) && time.diff(time.now(), deadline) > 0 {thread.yield()}
