@@ -272,6 +272,16 @@ pool_exchange_begin :: proc(
 	return .None
 }
 
+// Moves the exchange's deadline: the lane's request bound from now on. A
+// caller that bounded the request until its head lifts the bound once the
+// head arrived.
+pool_exchange_deadline :: proc(x: ^Pool_Exchange, deadline: time.Time) {
+	if x == nil || x.client == nil {
+		return
+	}
+	x.client.deadline = deadline
+}
+
 // Moves the exchange on without waiting: done once the response is complete
 // (error .None) or the exchange failed; idle when the lane's socket is empty
 // (wait before the next step, see client_next_wait).

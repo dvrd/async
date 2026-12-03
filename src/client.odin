@@ -75,7 +75,8 @@ CLIENT_DEFAULT_BODY_IDLE_TIMEOUT :: 30 * time.Second
 CLIENT_BODY_IDLE_OFF :: time.Duration(-1)
 
 // The HTTP/3 attempt's bound for a request without a deadline: the pool
-// needs one, and it bounds the whole exchange.
+// needs one. It bounds the request until its head arrives, as head_timeout
+// does over HTTP/1.1 and HTTP/2; body_idle_timeout guards the body.
 @(private)
 CLIENT_H3_TIMEOUT :: CLIENT_DEFAULT_TIMEOUT
 // Bounds a connection's graceful TLS close.
@@ -657,7 +658,9 @@ client_destroy :: proc(c: ^Client) {
 // Client_Config.head_timeout (CLIENT_DEFAULT_TIMEOUT unless set) from this
 // call, or from the fallback after HTTP/3 failed, until the final response
 // head arrived, then not at all, so a long download needs no deadline of its own;
-// CLIENT_NO_DEADLINE bounds nothing, the head's wait included. Whatever the
+// CLIENT_NO_DEADLINE bounds nothing, the head's wait included. HTTP/3 bounds
+// its attempt by CLIENT_H3_TIMEOUT without a deadline (zero or
+// CLIENT_NO_DEADLINE), until the head arrived, then not at all. Whatever the
 // deadline, Client_Config.body_idle_timeout bounds the body's silence. An
 // exchange past its bound fails with .Deadline_Exceeded.
 //
@@ -1623,6 +1626,9 @@ client_h3_begin :: proc(c: ^Client, x: ^Client_Exchange) -> Error {
 		return error
 	}
 	x._h3._idle_timeout = c._config.body_idle_timeout
+	// Without a caller's deadline the attempt's is CLIENT_H3_TIMEOUT, and it
+	// bounds the request until its head only.
+	x._h3._head_bound = x._deadline == {}
 	x._state = .H3
 	x._seen = client_h3_seen(x)
 

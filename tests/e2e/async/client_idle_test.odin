@@ -71,16 +71,13 @@ client_body_idle_timeout_ends_a_stalled_body :: proc(t: ^testing.T) {
 // when the server stops; the caller's own wait is twice it and more.
 UI_SPARED_IDLE :: 10 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 5 * time.Second
 
-// The HTTP/3 download's deadline in the test below.
-UI_SPARED_H3_DEADLINE :: 240 * time.Second
-
 // A caller that reads its body only once a /hello begun 2 * UI_SPARED_IDLE
 // later answered leaves each protocol's flow control to hold the server back
 // for twice the body idle bound and more: that wait is the caller's, so every
 // download completes once it reads.
 @(test)
 client_body_idle_timeout_spares_a_caller_that_does_not_read :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 180 * time.Second)
+	testing.set_fail_timeout(t, 120 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
@@ -103,12 +100,7 @@ client_body_idle_timeout_spares_a_caller_that_does_not_read :: proc(t: ^testing.
 		{client = 3, method = .GET, path = "/hello", delay = 2 * idle + time.Second},
 		{client = 0, method = .GET, path = "/stream", timeout = -1, read_after = 1},
 		{client = 1, method = .GET, path = "/stream", timeout = -1, read_after = 1},
-		// HTTP/3 bounds a whole exchange without a deadline, body included,
-		// by CLIENT_H3_TIMEOUT (30 s; docs/migration.md, plan 082), which
-		// the 11 s the caller does not read and the download outlasted at
-		// load 160. The deadline it gets instead is a hang guard: half of it
-		// bounds the HTTP/3 attempt.
-		{client = 2, method = .GET, path = "/stream", timeout = UI_SPARED_H3_DEADLINE, read_after = 1},
+		{client = 2, method = .GET, path = "/stream", timeout = -1, read_after = 1},
 	}
 	run := UC_Runner {
 		port    = port,
@@ -446,6 +438,50 @@ client_body_idle_timeout_ends_a_stalled_body_under_a_datagram_flood :: proc(t: ^
 	// The flood may not have begun when the bound fired on a loaded host;
 	// what matters is that the bound did not wait for the flood to end.
 	testing.expectf(t, !expired, "the bound fired only after the flood stopped (flooding %v)", flooding)
+	uc_free(&run)
+	uc_site_stop(t, site)
+}
+
+// The pace of the download below: H1R_STREAM_BYTES at this many octets a
+// second takes some 35 s, past CLIENT_H3_TIMEOUT.
+UI_LONG_PACE :: 120_000
+
+// A download without a deadline that keeps moving is not bounded once its
+// head arrived, over HTTP/3 as over HTTP/1.1 and HTTP/2: CLIENT_H3_TIMEOUT
+// (30 s) bounds the HTTP/3 attempt only until the head, and from there
+// body_idle_timeout guards the body (client_body_idle_timeout_ends_a_stalled_body).
+// The caller reads /stream at UI_LONG_PACE, so the server sends it at that
+// pace through flow control and the body never stays silent for the bound.
+// Before, the exchange failed with .Deadline_Exceeded at 30 s, mid-body.
+@(test)
+client_h3_download_without_a_deadline_outlives_the_head_bound :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 240 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !uc_site_start(t, site, &r, {.HTTP1, .H3}, {write_timeout = 120 * time.Second}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.H3}, h3_pool = &site.pool, body_idle_timeout = UI_SPARED_IDLE},
+	}
+	jobs := [?]UC_Job{{client = 0, method = .GET, path = "/stream", timeout = -1, pace = UI_LONG_PACE}}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	j := &jobs[0]
+	took := time.tick_diff(j.began, j.ended)
+	log.infof("H3 download at %d octets a second: %v after %v, %d octets", UI_LONG_PACE, j.error, took, len(j.received))
+	testing.expectf(t, j.error == nil && len(j.received) == H1R_STREAM_BYTES, "the download completed: %v, %d octets after %v", j.error, len(j.received), took)
+	testing.expectf(t, j.protocol == .H3, "ran on %v", j.protocol)
+	testing.expectf(t, took > 30 * time.Second, "the download outlived CLIENT_H3_TIMEOUT: %v", took)
 	uc_free(&run)
 	uc_site_stop(t, site)
 }

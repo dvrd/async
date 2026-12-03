@@ -163,6 +163,11 @@ H3_Failure_Detail :: struct {
 	lane_lost:     bool,
 }
 
+// The lane deadline of an exchange whose head lifted its bound: later than
+// any clock reading.
+@(private)
+H3_NO_DEADLINE :: time.Time{_nsec = max(i64)}
+
 // The most specific cause of an HTTP/3 failure: the body decoder's error, the
 // HTTP-level reason (a request the facade refused), what the capsule's
 // Client_Error says beyond the Error (a certificate the roots do not trust is
@@ -243,6 +248,10 @@ H3_Exchange :: struct {
 	// nothing, stopped once body octets came in.
 	_idle_timeout:    time.Duration,
 	_idle:            Idle_Clock,
+	// The deadline is the Client's default bound for a request without
+	// one (CLIENT_H3_TIMEOUT): it ends once the head arrived, as over
+	// HTTP/1.1 and HTTP/2, and the body idle bound guards the body.
+	_head_bound:      bool,
 	_error:           Error,
 	_failure:         H3_Failure_Detail,
 }
@@ -1793,6 +1802,11 @@ h3_exchange_on_head :: proc(x: ^H3_Exchange, c: ^http3.Client, status: int) {
 		return
 	}
 	x._head = true
+	if x._head_bound {
+		// The lane's deadline bounded the request until its head; from here
+		// the exchange has none (H3_Exchange._head_bound).
+		http3.pool_exchange_deadline(&x._px, H3_NO_DEADLINE)
+	}
 	x._header_storage = storage
 	x._response = {
 		status         = status,
