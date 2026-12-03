@@ -2803,7 +2803,10 @@ h2_client_settings_ack_timeout :: proc(t: ^testing.T) {
 
 // A server that answers the prior-knowledge preface in HTTP/1.1 sends no
 // SETTINGS: an invalid preface, a PROTOCOL_ERROR (RFC 9113 section 3.4). The
-// exchange fails at once instead of waiting for a response.
+// exchange fails at once instead of waiting for a response. Its begin is
+// .Pending until the client's first pass; when that pass already finds the
+// answer in the socket, the client fails and finishes before the exchange
+// could begin, and the connection's failure is the exchange's.
 @(test)
 h2_client_fails_on_an_http1_answer :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2814,7 +2817,13 @@ h2_client_fails_on_an_http1_answer :: proc(t: ^testing.T) {
 	h2c_script_run(t, &peer, &run, nil, false)
 	elapsed := time.tick_since(start)
 	f := &run.first
-	testing.expectf(t, f.done && (f.error != nil || f.begin_error != nil), "the exchange: %v %v", f.end, f.failure)
+	protocol_failed := async.Error(net.Connection_Error.Protocol_Failed)
+	if f.done {
+		testing.expectf(t, f.error == protocol_failed || f.begin_error == protocol_failed, "the exchange: %v %v %v", f.begin_error, f.end, f.failure)
+	} else {
+		testing.expectf(t, !f.begun, "the exchange began and never ended: %v %v", f.end, f.failure)
+	}
+	testing.expect_value(t, run.final.failure, protocol_failed)
 	testing.expect_value(t, peer.goaway_code, u32(1))
 	testing.expectf(t, elapsed < 5 * time.Second, "the exchange failed after %v", elapsed)
 	h2c_fetch_free(f)
