@@ -50,6 +50,29 @@ coding_encode_smaller_returns_only_a_smaller_body :: proc(t: ^testing.T) {
 	testing.expect(t, coding_encode_smaller(.Gzip, large, allocator) == nil)
 }
 
+// The codec's scratch comes from the caller's allocator too, so a gauged or
+// budgeted allocator counts all of the encoding, and only the result is left
+// when the call returns.
+@(test)
+coding_encode_smaller_takes_its_scratch_from_the_allocator :: proc(t: ^testing.T) {
+	pattern := "abcdefgh"
+	text: [4096]u8
+	for &b, i in text {
+		b = pattern[i % len(pattern)]
+	}
+	for coding in ([]Coding{.Gzip, .Brotli}) {
+		tracking: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&tracking, runtime.heap_allocator())
+		defer mem.tracking_allocator_destroy(&tracking)
+		allocator := mem.tracking_allocator(&tracking)
+		encoded := coding_encode_smaller(coding, text[:], allocator)
+		testing.expectf(t, encoded != nil, "%v encoded", coding)
+		testing.expectf(t, tracking.peak_memory_allocated >= 64 * 1024, "%v: the scratch was charged (peak %d)", coding, tracking.peak_memory_allocated)
+		testing.expectf(t, tracking.current_memory_allocated == i64(len(encoded)), "%v: only the result is held (%d)", coding, tracking.current_memory_allocated)
+		delete(encoded, allocator)
+	}
+}
+
 @(test)
 body_encoder_init_checks_its_config :: proc(t: ^testing.T) {
 	e: Body_Encoder

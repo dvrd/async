@@ -39,13 +39,15 @@ coding_negotiate :: proc(accept_encoding: string, offered := bit_set[Coding]{.Gz
 // it is smaller than input; nil otherwise, and for Identity, an empty input,
 // an input over CODING_ONE_SHOT_MAX_INPUT or any failure. best selects the
 // strongest level (for assets encoded once) over a quick one (per request).
-// Scratch space comes from the process heap, so an arena allocator is charged
-// only for the result.
+// The codec's scratch comes from allocator as well and is freed before the
+// call returns: up to about 3.2 MiB for Brotli and 530 KiB for gzip, so a
+// gauged or budgeted allocator, such as request_allocator, counts the whole
+// encoding. An arena keeps the scratch until it is reset.
 coding_encode_smaller :: proc(coding: Coding, input: []u8, allocator: mem.Allocator, best := false) -> []u8 {
 	if allocator.procedure == nil || len(input) == 0 || len(input) > CODING_ONE_SHOT_MAX_INPUT {
 		return nil
 	}
-	scratch := runtime.heap_allocator()
+	scratch := allocator
 	packed: [dynamic]u8
 	failed: bool
 	switch coding {

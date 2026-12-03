@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### `coding_encode_smaller` takes its scratch from the caller's allocator
+
+`coding_encode_smaller` allocated the codec's scratch from the process heap whatever allocator it was given, about 3.2 MiB for a Brotli encode and 530 KiB for a gzip one, which no budget scope or server load gauge saw. The scratch now comes from `allocator` and is freed before the call returns, so `request_allocator(r)` charges the whole encoding to the request (HTTP/1.1 and HTTP/2) or the server's load gauge (HTTP/3), and a scope too small for it makes the call return nil (send the body unencoded). **Hosts check:** a host that passed an arena only for the result now has the scratch in that arena until it is reset; pass `runtime.heap_allocator()` to keep the old behaviour, and size budgets that encode for the scratch.
+
 ### A websocket Close read past the close timeout ends the session cleanly
 
 A `WS_Session` that sent its Close judged `close_timeout` after reading its input, but whether or not that input held the peer's Close. A session whose task ran only after the timeout passed read the peer's Close, which had come in time, and still ended with `.Timeout` and `.Deadline_Exceeded` in `on_close` (with `clean` set). The close timeout now stops once the peer's Close was read, and such a session ends as `.Local_Close` with no error. **Hosts check:** nothing; `.Timeout` after a Close now means the peer's Close did not come.
