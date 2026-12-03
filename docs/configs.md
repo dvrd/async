@@ -318,6 +318,9 @@ The same holds on the other deadlines judged during a handshake:
 The blocking TLS API (`tls.handshake_until`) is outside it: its transport,
 core:net's `tcp_conn_read`, fails a read whose deadline passed before it
 reads.
+This read-first rule covers the protocol layers (WebSocket, the TLS handshake,
+HTTP/3); raw runtime socket operations (`read`, `write`, `finish_connect`)
+judge a passed deadline first, as Go's do.
 
 ## 4. Fields a parent overwrites or ignores (ARCH-09, ARCH-11)
 
