@@ -19,7 +19,6 @@ RECOVERY_FLAG_STOP :: u8(32)
 RECOVERY_FLAG_CLOSE :: u8(64)
 RECOVERY_FLAG_CONFIRM :: u8(128)
 
-@(private)
 get_u16 :: proc(src: []u8) -> (u16, bool) {
 	if len(src) < 2 {
 		return 0, false
@@ -28,7 +27,6 @@ get_u16 :: proc(src: []u8) -> (u16, bool) {
 	return u16(src[0]) << 8 | u16(src[1]), true
 }
 
-@(private)
 get_u32 :: proc(src: []u8) -> (u32, bool) {
 	if len(src) < 4 {
 		return 0, false
@@ -42,7 +40,6 @@ get_u32 :: proc(src: []u8) -> (u32, bool) {
 	return v, true
 }
 
-@(private)
 get_u64 :: proc(src: []u8) -> (u64, bool) {
 	if len(src) < 8 {
 		return 0, false
@@ -56,12 +53,10 @@ get_u64 :: proc(src: []u8) -> (u64, bool) {
 	return v, true
 }
 
-@(private)
 ack_eliciting_emit :: proc(req: Recovery_Emit) -> bool {
 	return req.ping || req.stream || req.reset || req.stop_sending || req.max_data || req.handshake_confirmed
 }
 
-@(private)
 free_packet :: proc(m: ^Recovery, space: int) -> int {
 	for p, i in m.packets[space] {
 		if !p.active {
@@ -72,7 +67,6 @@ free_packet :: proc(m: ^Recovery, space: int) -> int {
 	return -1
 }
 
-@(private)
 storage_alias :: proc(m: ^Recovery, data: []u8) -> bool {
 	if len(data) == 0 {
 		return false
@@ -93,7 +87,6 @@ storage_alias :: proc(m: ^Recovery, data: []u8) -> bool {
 	return bytes.alias(data, mem.slice_to_bytes(m.streams))
 }
 
-@(private)
 long_header_size :: proc(m: ^Recovery, space: Space, pn_len, body: int) -> (int, Recovery_Error) {
 	token: int
 	if space == .Initial {
@@ -546,7 +539,6 @@ recovery_pending_ack_delay :: proc(m: ^Recovery, space: Space, now: i64) -> i64 
 	return now - sp.largest_recv_at
 }
 
-@(private)
 mark_received :: proc(sp: ^Recovery_Space_State, pn: u64) -> bool {
 	if !sp.has_recv {
 		sp.has_recv = true
@@ -1158,20 +1150,6 @@ recovery_stream_receive_release :: proc(m: ^Recovery, id: u64, n: int) -> Recove
 	m.recv_max_data += u64(n)
 	if resumed_slot := find_stream(m, id); resumed_slot >= 0 {
 		m.streams[resumed_slot].recv_max = stream_limit
-	}
-
-	return .None
-}
-
-recovery_stream_send_limit :: proc(m: ^Recovery, id, limit: u64) -> Recovery_Error {
-	slot := find_stream(m, id)
-
-	if slot < 0 {
-		return .Protocol
-	}
-
-	if limit > m.streams[slot].max_send {
-		m.streams[slot].max_send = limit
 	}
 
 	return .None

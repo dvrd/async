@@ -20,7 +20,6 @@ import "base:intrinsics"
 import "base:runtime"
 
 // Shared by a Deferred and its producers; the last of them frees it.
-@(private)
 Deferred_State :: struct {
 	completed:  bool,
 	references: int,
@@ -211,19 +210,16 @@ offload_submit_deferred :: proc(
 	return handle, .None
 }
 
-@(private)
 deferred_notification_wake :: proc(data: rawptr) {
 	_ = deferred_producer_complete(cast(^Deferred_Producer)data)
 }
 
-@(private)
 deferred_notification_drop :: proc(data: rawptr) {
 	box := cast(^Deferred_Producer)data
 	deferred_producer_release(box)
 	free(box, runtime.heap_allocator())
 }
 
-@(private)
 deferred_state_release :: proc(state: ^Deferred_State) {
 	if state == nil {
 		return

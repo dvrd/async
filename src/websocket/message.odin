@@ -227,7 +227,6 @@ message_finish :: proc(state: ^Message_State, final: bool) -> Error {
 }
 
 // Forgets a text message that is not UTF-8.
-@(private)
 message_drop_invalid :: proc(state: ^Message_State) {
 	clear(&state.message)
 	state.fragmented = false

@@ -91,7 +91,6 @@ Dial_Config :: struct {
 
 // Backs the empty, non-nil root_cas that asks the TLS capsule for the platform's
 // roots. Nothing reads or writes it.
-@(private)
 dial_platform_roots: [1]^x509.Certificate
 
 // The query IDs a dial draws for itself when Dial_Config.dns_ids is empty:
@@ -102,21 +101,15 @@ DIAL_DNS_IDS :: 64
 // Resolver defaults when Dial_Config leaves them zero (surf's values).
 DIAL_DNS_ROUNDS :: 2
 DIAL_DNS_ATTEMPT_TIMEOUT :: time.Second
-@(private)
 DIAL_DNS_MESSAGES :: 64
 
 // The resolver workspace a Resolve allocates.
-@(private)
 DIAL_DNS_TX :: 512
-@(private)
 DIAL_DNS_RX :: 2048
-@(private)
 DIAL_DNS_ALIASES :: 8
-@(private)
 DIAL_DNS_RESULTS :: 16
 
 // The longest DNS name.
-@(private)
 DIAL_HOST_MAX :: 253
 
 // DNS plus the address policy without connecting, for transports that are not
@@ -144,7 +137,6 @@ Resolve :: struct {
 }
 
 // Dial state of a Stream between dial_begin and the end of the handshake.
-@(private)
 Stream_Dial :: struct {
 	resolve:     Resolve,
 	connect:     DNS_Connect,
@@ -366,7 +358,6 @@ dial_wait :: proc(s: ^Stream) -> Error {
 
 // Starts the TLS client over the connected socket.
 // A failure closes the socket and leaves the Stream failed and quiescent.
-@(private)
 stream_dial_tls :: proc(s: ^Stream) -> Error {
 	d := s._dial
 	options := d.tls.?
@@ -467,7 +458,6 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 	return {}
 }
 
-@(private)
 stream_client_handshake_done :: proc(op: ^tls_api.Async_Handshake_Operation) {
 	s := cast(^Stream)op.user_data
 	t := s._tls
@@ -481,7 +471,6 @@ stream_client_handshake_done :: proc(op: ^tls_api.Async_Handshake_Operation) {
 
 // Ends the dial's DNS query and connect attempts, if any, and frees the
 // resolver workspace. The Stream keeps its dial state for the server name.
-@(private)
 stream_dial_release :: proc(s: ^Stream) {
 	d := s._dial
 
@@ -661,7 +650,6 @@ resolve_destroy :: proc(r: ^Resolve) {
 	resolve_free(r)
 }
 
-@(private)
 resolve_workspace :: proc(r: ^Resolve) -> Error {
 	allocation: mem.Allocator_Error
 	w := &r._workspace
@@ -685,7 +673,6 @@ resolve_workspace :: proc(r: ^Resolve) -> Error {
 	return {}
 }
 
-@(private)
 resolve_free :: proc(r: ^Resolve) {
 	w := r._workspace
 	allocator := r._allocator
@@ -700,7 +687,6 @@ resolve_free :: proc(r: ^Resolve) {
 // servers that all answered SERVFAIL or REFUSED (.Server_Failure, which
 // stream_dns_status tells apart), are net.Resolve_Error.Unable_To_Resolve;
 // only a lookup that ran out of time is .Deadline_Exceeded.
-@(private)
 error_from_dns :: proc(e: DNS_Error) -> Error {
 	#partial switch e.status {
 	case .Success:

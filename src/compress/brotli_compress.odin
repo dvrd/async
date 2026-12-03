@@ -1670,35 +1670,6 @@ sort_symbols :: proc(order: []i32, frequencies: []u32) {
 	}
 }
 
-// Canonical codes, already bit-reversed for the LSB-first bit order.
-huffman_codes :: proc(lengths: []u8, codes: []u16) {
-	counts: [16]u32
-	first: [16]u32
-
-	for length in lengths {
-		counts[length] += 1
-	}
-
-	counts[0] = 0
-	code: u32
-
-	for length in 1 ..= 15 {
-		code = (code + counts[length - 1]) << 1
-		first[length] = code
-	}
-
-	for length, symbol in lengths {
-		if length == 0 {
-			codes[symbol] = 0
-			continue
-		}
-
-		value := first[length]
-		first[length] += 1
-		codes[symbol] = u16(bits.reverse_bits(value) >> (32 - u32(length)))
-	}
-}
-
 // A meta-block: the commands of e.commands split into block types per
 // category, their histograms clustered into prefix codes, and the bit stream.
 

@@ -90,7 +90,6 @@ exchange_udp :: proc(
 	}
 }
 
-@(private)
 flush_udp :: proc(
 	c: ^Connection,
 	socket: async.Datagram_Socket,
@@ -146,7 +145,6 @@ flush_udp :: proc(
 	return sent, serr != .None, serr
 }
 
-@(private)
 send_hold :: proc(
 	c: ^Connection,
 	socket: async.Datagram_Socket,
@@ -183,7 +181,6 @@ send_hold :: proc(
 	}
 }
 
-@(private)
 path_of :: proc(peer: net.Endpoint) -> u32 {
 	h: u32 = 2166136261
 	switch a in peer.address {
@@ -304,7 +301,6 @@ ingest_from_ecn :: proc(
 	return ingest_from(c, now, from, datagram)
 }
 
-@(private)
 ecn_received :: proc(c: ^Connection, space: int) {
 	if c.ecn.incoming_valid {
 		ecn_receive(&c.ecn.received[space], c.ecn.incoming, true)
@@ -312,7 +308,6 @@ ecn_received :: proc(c: ^Connection, space: int) {
 	}
 }
 
-@(private)
 ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: Parsed) {
 	if !p.ack {
 		return
@@ -347,14 +342,12 @@ ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: Parsed) {
 // Acknowledged, ACK Delay, the range count and the first range, at most one
 // octet each for the gaps and lengths of the 31 further ranges the receive
 // bitmap can hold, and the three ECN counts.
-@(private)
 ACK_FRAME_MAX :: 1 + 8 + 8 + 1 + 1 + 2 * (K_RECV_WINDOW / 2 - 1) + 3 * 8
 
 // encode_transport_ack writes the ACK for largest down to smallest and every
 // further run the space's receive bitmap holds below them (RFC 9000 section
 // 13.2.3), so packets past a gap are not acknowledged only by earlier ACKs
 // that may have been lost.
-@(private)
 encode_transport_ack :: proc(
 	c: ^Connection,
 	dst: []u8,

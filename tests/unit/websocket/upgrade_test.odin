@@ -146,23 +146,10 @@ upgrade_request_fields :: proc(t: ^testing.T) {
 }
 
 @(test)
-ascii_classification :: proc(t: ^testing.T) {
-	testing.expect(t, is_alpha(u8('a')) && is_alpha(u8('Z')) && is_alpha(rune('m')))
-	testing.expect(t, !is_alpha(u8('0')) && !is_alpha(u8(' ')) && !is_alpha(u8(0xE9)))
-	testing.expect(t, !is_alpha(rune('é')) && !is_alpha(rune(0xE9)))
-
-	testing.expect(t, is_digit(u8('0')) && is_digit(u8('9')) && is_digit(rune('5')))
-	testing.expect(t, !is_digit(u8('a')) && !is_digit(rune('é')))
-
-	testing.expect(t, is_alphanumeric(u8('a')) && is_alphanumeric(u8('9')) && is_alphanumeric(rune('Z')))
-	testing.expect(t, !is_alphanumeric(u8('-')) && !is_alphanumeric(rune('é')))
-
+hex_digit_is_ascii_only :: proc(t: ^testing.T) {
 	testing.expect(t, is_hex_digit(u8('0')) && is_hex_digit(u8('a')) && is_hex_digit(u8('f')))
 	testing.expect(t, is_hex_digit(u8('A')) && is_hex_digit(u8('F')) && is_hex_digit(rune('b')))
 	testing.expect(t, !is_hex_digit(u8('g')) && !is_hex_digit(u8('G')) && !is_hex_digit(rune('é')))
-
-	testing.expect(t, is_ows(u8(' ')) && is_ows(u8('\t')))
-	testing.expect(t, !is_ows(u8('a')) && !is_ows(u8('\n')))
 }
 
 // The request of RFC 6455 section 1.3, with a subprotocol offer.

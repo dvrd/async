@@ -67,7 +67,6 @@ alt_svc_parse :: proc(value: string, out: []Alt_Svc) -> (count: int, clear: bool
 	return count, false, {}
 }
 
-@(private)
 alt_svc_ows :: proc(value: string, at: int) -> int {
 	i := at
 
@@ -78,7 +77,6 @@ alt_svc_ows :: proc(value: string, at: int) -> int {
 	return i
 }
 
-@(private)
 alt_svc_token :: proc(value: string, at, end: int) -> (string, int) {
 	i := at
 
@@ -91,7 +89,6 @@ alt_svc_token :: proc(value: string, at, end: int) -> (string, int) {
 
 // A quoted-string starting at value[at] == '"'. raw is its content without
 // the quotes; escaped reports a quoted-pair inside it.
-@(private)
 alt_svc_quoted :: proc(value: string, at, end: int) -> (raw: string, next: int, escaped, ok: bool) {
 	if at >= end || value[at] != '"' {
 		return
@@ -123,7 +120,6 @@ alt_svc_quoted :: proc(value: string, at, end: int) -> (raw: string, next: int, 
 }
 
 // RFC 9110 section 5.6.4 qdtext (or quoted-pair content when pair is set).
-@(private)
 alt_svc_qdtext :: proc(c: u8, pair: bool) -> bool {
 	if c == '\t' || c == ' ' || c >= 0x80 {
 		return true
@@ -136,7 +132,6 @@ alt_svc_qdtext :: proc(c: u8, pair: bool) -> bool {
 	return pair || (c != '"' && c != '\\')
 }
 
-@(private)
 alt_svc_alternative :: proc(value: string, at, end: int) -> (entry: Alt_Svc, next: int, ok: bool) {
 	protocol, i := alt_svc_token(value, at, end)
 
@@ -216,7 +211,6 @@ alt_svc_alternative :: proc(value: string, at, end: int) -> (entry: Alt_Svc, nex
 	return entry, i, true
 }
 
-@(private)
 alt_svc_name_is :: proc(name, want: string) -> bool {
 	if len(name) != len(want) {
 		return false
@@ -238,7 +232,6 @@ alt_svc_name_is :: proc(name, want: string) -> bool {
 }
 
 // delta-seconds (RFC 9111 section 1.2.2), clamped to max(u32).
-@(private)
 alt_svc_delta_seconds :: proc(text: string) -> (u32, bool) {
 	if len(text) == 0 {
 		return 0, false
@@ -260,7 +253,6 @@ alt_svc_delta_seconds :: proc(text: string) -> (u32, bool) {
 
 // alt-authority = [ uri-host ] ":" port. The host is a reg-name, an IPv4
 // address or a bracketed IPv6 address; brackets are removed.
-@(private)
 alt_svc_authority :: proc(authority: string) -> (host: string, port: int, ok: bool) {
 	colon := -1
 

@@ -625,14 +625,6 @@ live_receive_application :: proc(s: ^Live) {
 	}
 }
 
-request_body_limit :: proc(s: ^Live) -> int {
-	if s.config.max_request_body <= 0 {
-		return 64 * 1024
-	}
-
-	return s.config.max_request_body
-}
-
 live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	if !slot.opened && s.draining {
 		return server_reject_request(s, slot)
@@ -1246,25 +1238,8 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 // A request field section that asks for 100 (Continue): an expect field whose
 // value is 100-continue, without case (RFC 9110 section 10.1.1).
 request_expects_continue :: proc(headers: []Field) -> bool {
-	want := "100-continue"
-
 	for field in headers {
-		if field.name != "expect" || len(field.value) != len(want) {
-			continue
-		}
-
-		same := true
-
-		for c, i in transmute([]u8)field.value {
-			lower := c + 32 if c >= 'A' && c <= 'Z' else c
-
-			if lower != want[i] {
-				same = false
-				break
-			}
-		}
-
-		if same {
+		if field.name == "expect" && http.ascii_equal_fold(field.value, "100-continue") {
 			return true
 		}
 	}

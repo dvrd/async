@@ -187,7 +187,6 @@ peer_reset_tokens :: proc(c: ^Connection, dst: [][16]u8) -> int {
 	return n
 }
 
-@(private)
 replenish_ids :: proc(c: ^Connection) -> Connection_Error {
 	if c.local_cid_len == 0 {
 		return .None
@@ -245,7 +244,6 @@ replenish_ids :: proc(c: ^Connection) -> Connection_Error {
 	return .None
 }
 
-@(private)
 queue_retirement :: proc(c: ^Connection, sequence: u64) -> Connection_Error {
 	for &entry in c.migration.retire {
 		if entry.used && entry.sequence == sequence {
@@ -267,7 +265,6 @@ queue_retirement :: proc(c: ^Connection, sequence: u64) -> Connection_Error {
 	return .Capacity
 }
 
-@(private)
 select_peer_id :: proc(c: ^Connection, sequence: u64) -> bool {
 	for &entry in c.migration.peer {
 		if entry.used && entry.sequence == sequence {
@@ -320,7 +317,6 @@ rotate_peer_id :: proc(c: ^Connection) -> Connection_Error {
 	return .None
 }
 
-@(private)
 apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection_Error {
 	m := &c.migration
 
@@ -459,7 +455,6 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 	return replenish_ids(c)
 }
 
-@(private)
 packet_active :: proc(c: ^Connection, pn: u64) -> bool {
 	for packet in c.model.packets[2] {
 		if packet.active && packet.number == pn {
@@ -470,7 +465,6 @@ packet_active :: proc(c: ^Connection, pn: u64) -> bool {
 	return false
 }
 
-@(private)
 acked_number :: proc(p: Parsed, pn: u64) -> bool {
 	for i in 0 ..< p.ack_n {
 		if pn >= p.ack_ranges[i][0] && pn <= p.ack_ranges[i][1] {
@@ -481,7 +475,6 @@ acked_number :: proc(p: Parsed, pn: u64) -> bool {
 	return false
 }
 
-@(private)
 migration_ack :: proc(c: ^Connection, p: Parsed) {
 	if !c.migration.enabled {
 		return
@@ -501,7 +494,6 @@ migration_ack :: proc(c: ^Connection, p: Parsed) {
 	}
 }
 
-@(private)
 migration_control :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
 	if !c.migration.enabled {
 		return 0, .None, false
@@ -584,7 +576,6 @@ migration_control :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 	return 0, .None, false
 }
 
-@(private)
 path_index :: proc(c: ^Connection, peer: net.Endpoint) -> int {
 	for path, i in c.migration.paths {
 		if path.used && path.endpoint == peer {
@@ -595,7 +586,6 @@ path_index :: proc(c: ^Connection, peer: net.Endpoint) -> int {
 	return -1
 }
 
-@(private)
 candidate_slot :: proc(c: ^Connection) -> int {
 	m := &c.migration
 
@@ -741,7 +731,6 @@ migrate :: proc(c: ^Connection, now: i64, peer: net.Endpoint) -> Connection_Erro
 	return .None
 }
 
-@(private)
 migration_receive :: proc(
 	c: ^Connection,
 	now: i64,
@@ -867,7 +856,6 @@ migration_receive :: proc(
 	return .None
 }
 
-@(private)
 promote_path :: proc(c: ^Connection, index: int, now: i64) {
 	m := &c.migration
 
@@ -1135,7 +1123,6 @@ Declined_Preferred_Id :: struct {
 	token: [16]u8,
 }
 
-@(private)
 peer_was_retired :: proc(c: ^Connection, sequence: u64) -> bool {
 	if sequence < c.migration.retired_peer.base {
 		return true
@@ -1150,7 +1137,6 @@ peer_was_retired :: proc(c: ^Connection, sequence: u64) -> bool {
 	return false
 }
 
-@(private)
 retired_peer_advance :: proc(r: ^Retired_Peer_Ids, base: u64) {
 	r.base = max(r.base, base)
 	at := 0
@@ -1174,7 +1160,6 @@ retired_peer_advance :: proc(r: ^Retired_Peer_Ids, base: u64) {
 	}
 }
 
-@(private)
 retired_peer_record :: proc(r: ^Retired_Peer_Ids, sequence: u64) -> Connection_Error {
 	if sequence < r.base {
 		return .None
@@ -1200,7 +1185,6 @@ retired_peer_record :: proc(r: ^Retired_Peer_Ids, sequence: u64) -> Connection_E
 	return .None
 }
 
-@(private)
 peer_id_index :: proc(c: ^Connection, sequence: u64) -> int {
 	for entry, i in c.migration.peer {
 		if entry.used && entry.sequence == sequence {
@@ -1211,7 +1195,6 @@ peer_id_index :: proc(c: ^Connection, sequence: u64) -> int {
 	return -1
 }
 
-@(private)
 unused_peer_id :: proc(c: ^Connection) -> int {
 	for entry, i in c.migration.peer {
 		if entry.used && !entry.bound {
@@ -1222,14 +1205,12 @@ unused_peer_id :: proc(c: ^Connection) -> int {
 	return -1
 }
 
-@(private)
 bind_peer_id :: proc(c: ^Connection, index: int, endpoint: net.Endpoint) {
 	entry := &c.migration.peer[index]
 	entry.bound = true
 	entry.destination = endpoint
 }
 
-@(private)
 retire_peer_id :: proc(c: ^Connection, sequence: u64) -> Connection_Error {
 	next := c.migration.retired_peer
 
@@ -1258,7 +1239,6 @@ retire_peer_id :: proc(c: ^Connection, sequence: u64) -> Connection_Error {
 	return .None
 }
 
-@(private)
 withdraw_peer_binding :: proc(c: ^Connection, sequence: u64) {
 	if c.migration.peer_sequence == sequence {
 		c.migration.peer_blocked = true
@@ -1271,7 +1251,6 @@ withdraw_peer_binding :: proc(c: ^Connection, sequence: u64) {
 	}
 }
 
-@(private)
 ensure_current_peer_id :: proc(c: ^Connection) {
 	m := &c.migration
 

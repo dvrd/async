@@ -17,20 +17,17 @@ import "core:sync"
 
 // Bytes held. Adds and subtracts are atomic. Do not move it while a source
 // or a header still points at it.
-@(private)
 Load_Gauge :: struct {
 	bytes: i64,
 }
 
 // One counting allocator. Do not move it while an allocator's data points at
 // it. gauge is the server's counter; backing allocates the real blocks.
-@(private)
 Load_Source :: struct {
 	gauge:   ^Load_Gauge,
 	backing: mem.Allocator,
 }
 
-@(private)
 Load_Header :: struct {
 	base:      rawptr,
 	size:      int,
@@ -39,26 +36,22 @@ Load_Header :: struct {
 	backing:   mem.Allocator,
 }
 
-@(private)
 load_allocator :: proc(source: ^Load_Source) -> mem.Allocator {
 	return { procedure = load_allocator_proc, data = source }
 }
 
-@(private)
 load_gauge_add :: proc(gauge: ^Load_Gauge, n: i64) {
 	if gauge != nil && n != 0 {
 		sync.atomic_add(&gauge.bytes, n)
 	}
 }
 
-@(private)
 load_header :: proc(user: rawptr) -> ^Load_Header {
 	return cast(^Load_Header)(uintptr(user) - size_of(Load_Header))
 }
 
 // total is the backing allocation: the header, the caller's bytes and enough
 // padding to align the pointer the caller sees (and, with it, the header).
-@(private)
 load_span :: proc(size, alignment: int) -> (total, user_align: int, ok: bool) {
 	if size < 0 || alignment < 1 || !mem.is_power_of_two(uintptr(alignment)) {
 		return 0, 0, false
@@ -74,7 +67,6 @@ load_span :: proc(size, alignment: int) -> (total, user_align: int, ok: bool) {
 	return size + overhead, user_align, true
 }
 
-@(private)
 load_alloc :: proc(source: ^Load_Source, size, alignment: int, zeroed: bool) -> ([]u8, mem.Allocator_Error) {
 	if source == nil || source.backing.procedure == nil {
 		return nil, .Invalid_Argument
@@ -132,7 +124,6 @@ load_alloc :: proc(source: ^Load_Source, size, alignment: int, zeroed: bool) -> 
 	return result, nil
 }
 
-@(private)
 load_free :: proc(user: rawptr) -> mem.Allocator_Error {
 	if user == nil {
 		return nil
@@ -153,7 +144,6 @@ load_free :: proc(user: rawptr) -> mem.Allocator_Error {
 	return nil
 }
 
-@(private)
 load_resize :: proc(source: ^Load_Source, old_memory: rawptr, old_size, size, alignment: int, zeroed: bool) -> ([]u8, mem.Allocator_Error) {
 	if old_memory == nil {
 		if old_size != 0 {
@@ -197,7 +187,6 @@ load_resize :: proc(source: ^Load_Source, old_memory: rawptr, old_size, size, al
 	return grown, nil
 }
 
-@(private)
 load_allocator_proc :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,

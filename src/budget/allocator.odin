@@ -59,7 +59,7 @@ Thread_Rejections :: struct {
 	last:  Scope_Error,
 }
 
-@(private, thread_local)
+@(thread_local)
 thread_refusals: Thread_Rejections
 // The calling thread's refusals, of every budget allocator. Read it before an
 // allocation and after: a larger count means a scope refused that allocation,
@@ -76,7 +76,6 @@ Allocation_Info :: struct {
 	backing_bytes:   u64,
 }
 
-@(private)
 State :: struct {
 	references:                  i64,
 	mu:                          sync.Mutex,
@@ -87,7 +86,6 @@ State :: struct {
 	stats:                       Stats,
 }
 
-@(private)
 Header :: struct {
 	previous, next:  ^Header,
 	binding:         ^State,
@@ -157,7 +155,6 @@ stats :: proc(source: Binding) -> Stats {
 	return state.stats
 }
 
-@(private)
 retain_state :: proc(state: ^State) -> bool {
 	sync.lock(&state.mu); defer sync.unlock(&state.mu)
 	previous := intrinsics.atomic_load(&state.references)
@@ -172,7 +169,6 @@ retain_state :: proc(state: ^State) -> bool {
 	return true
 }
 
-@(private)
 release_state :: proc(state: ^State) {
 	sync.lock(&state.mu)
 	previous := intrinsics.atomic_load(&state.references)
@@ -195,7 +191,6 @@ release_state :: proc(state: ^State) {
 
 // Registry lookup never probes memory before an arbitrary/interior input pointer.
 // The allocation owner serializes free/rebind/resize and preserves its lifetime.
-@(private)
 find_header :: proc(state: ^State, pointer: rawptr) -> ^Header {
 	sync.lock(&state.mu); defer sync.unlock(&state.mu)
 	header := state.first
@@ -422,7 +417,6 @@ allocate_pinned :: proc(allocator: mem.Allocator, size: int, alignment: int = me
 
 // The standard allocator enum cannot carry budget errors. Both a denied budget
 // and backing OOM map to Out_Of_Memory; use typed allocate/resize for attribution.
-@(private)
 allocator_proc :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -499,7 +493,6 @@ allocator_proc :: proc(
 	return nil, .Mode_Not_Implemented
 }
 
-@(private)
 query_info :: proc(state: ^State, data: rawptr) -> mem.Allocator_Error {
 	if data == nil do return .Invalid_Argument
 	info := cast(^mem.Allocator_Query_Info)data
@@ -510,7 +503,6 @@ query_info :: proc(state: ^State, data: rawptr) -> mem.Allocator_Error {
 	return nil
 }
 
-@(private)
 allocator_error :: proc(error: Error) -> mem.Allocator_Error {
 	switch cause in error {
 	case Scope_Error:
@@ -557,7 +549,6 @@ allocate :: proc(source: Binding, size: int, alignment: int = mem.DEFAULT_ALIGNM
 	return allocate_in_scope(source._state, source._state.default_scope, size, alignment, true)
 }
 
-@(private)
 allocate_in_scope :: proc(state: ^State, scope: Scope, size, alignment: int, zeroed: bool) -> ([]u8, Error) {
 	cost, validation := allocation_cost(size, alignment)
 
@@ -605,7 +596,6 @@ allocate_in_scope :: proc(state: ^State, scope: Scope, size, alignment: int, zer
 	return result, {}
 }
 
-@(private)
 register_header :: proc(state: ^State, header: ^Header, cost: u64) {
 	sync.lock(&state.mu)
 	defer sync.unlock(&state.mu)
@@ -619,7 +609,6 @@ register_header :: proc(state: ^State, header: ^Header, cost: u64) {
 	state.stats.peak_backing_bytes = max(state.stats.peak_backing_bytes, state.stats.backing_bytes)
 }
 
-@(private)
 record_failure :: proc(state: ^State, allocation: bool, rejection: Scope_Error) {
 	sync.lock(&state.mu)
 	defer sync.unlock(&state.mu)
@@ -646,7 +635,6 @@ deallocate :: proc(source: Binding, whole_base: rawptr) -> Error {
 	return free_header(state, header)
 }
 
-@(private)
 free_header :: proc(state: ^State, header: ^Header) -> Error {
 	storage, lease := header.storage, header.lease
 	cost := cost_of(lease).bytes
@@ -668,7 +656,6 @@ free_header :: proc(state: ^State, header: ^Header) -> Error {
 	return {}
 }
 
-@(private)
 unregister_header :: proc(state: ^State, header: ^Header) {
 	sync.lock(&state.mu)
 	defer sync.unlock(&state.mu)
@@ -679,7 +666,6 @@ unregister_header :: proc(state: ^State, header: ^Header) {
 	state.registered -= 1
 }
 
-@(private)
 reregister_header :: proc(state: ^State, header: ^Header) {
 	sync.lock(&state.mu)
 	defer sync.unlock(&state.mu)
@@ -705,7 +691,6 @@ resize :: proc(source: Binding, previous: []u8, size: int, alignment: int = mem.
 	return resize_header(source._state, header, size, alignment, true)
 }
 
-@(private)
 resize_header :: proc(state: ^State, header: ^Header, size, alignment: int, zeroed: bool) -> ([]u8, Error) {
 	_, validation := allocation_cost(size, alignment)
 

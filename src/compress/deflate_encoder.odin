@@ -188,7 +188,6 @@ deflate_encoder_overflow :: proc(e: ^Deflate_Encoder) -> bool {
 	return e.overflow
 }
 
-@(private)
 deflate_encoder_sink :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []byte, offset: i64, whence: io.Seek_From) -> (n: i64, err: io.Error) {
 	e := (^Deflate_Encoder)(stream_data)
 	#partial switch mode {

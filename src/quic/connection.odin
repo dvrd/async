@@ -281,7 +281,6 @@ Connection :: struct {
 	streams_blocked, streams_blocked_dirty:      [2]bool,
 }
 
-@(private)
 path_response_push :: proc(queue: ^[PATH_RESPONSE_SLOTS][8]u8, n: ^int, token: [8]u8) -> bool {
 	if n^ < 0 || n^ >= PATH_RESPONSE_SLOTS {
 		return false
@@ -292,7 +291,6 @@ path_response_push :: proc(queue: ^[PATH_RESPONSE_SLOTS][8]u8, n: ^int, token: [
 	return true
 }
 
-@(private)
 path_response_pop :: proc(queue: ^[PATH_RESPONSE_SLOTS][8]u8, n: ^int) -> (token: [8]u8, ok: bool) {
 	if n^ <= 0 || n^ > PATH_RESPONSE_SLOTS {
 		n^ = 0
@@ -727,7 +725,6 @@ reset_stream_with_error :: proc(c: ^Connection, id, code: u64) -> Connection_Err
 // is still open: the peer's data or RESET_STREAM on it would then be refused
 // as if the stream were never opened. Admitting it with no bytes makes the
 // record the connection's, released with the stream (reap).
-@(private)
 own_model_stream :: proc(c: ^Connection, id: u64) {
 	if find_stream(&c.model, id) >= 0 || id % 2 != u64(c.role) {
 		return
@@ -877,7 +874,6 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 // ack_delay_exponent yet (section 5.3 allows it). A Handshake or 1-RTT frame's
 // delay is taken; update_rtt caps it at the peer's max_ack_delay once the
 // handshake is confirmed.
-@(private)
 ack_sample_delay :: proc(c: ^Connection, space: Space, parsed: Parsed) -> i64 {
 	if !parsed.ack || space == .Initial {
 		return 0
@@ -891,7 +887,6 @@ ack_sample_delay :: proc(c: ^Connection, space: Space, parsed: Parsed) -> i64 {
 // path frames, NEW_TOKEN, HANDSHAKE_DONE and the application close (0x1d)
 // belong to 1-RTT packets alone; a frame in a packet type that does not permit
 // it is a PROTOCOL_VIOLATION (section 12.5). 0-RTT packets never reach here.
-@(private)
 level_permits_frames :: proc(level: Encryption_Level, parsed: Parsed) -> bool {
 	if level == .One_RTT {
 		return true
@@ -1449,7 +1444,6 @@ pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 	return 0, .None
 }
 
-@(private)
 usable :: proc(c: ^Connection) -> Connection_Error {
 	if c == nil || !c.initialized {
 		return .Invalid
@@ -1470,7 +1464,6 @@ usable :: proc(c: ^Connection) -> Connection_Error {
 	return .None
 }
 
-@(private)
 fail :: proc(c: ^Connection, reason: string, code: u64 = 0xa) {
 	migration_release_secrets(c)
 	post_handshake_clear(c)
@@ -1488,18 +1481,15 @@ fail :: proc(c: ^Connection, reason: string, code: u64 = 0xa) {
 	}
 }
 
-@(private)
 our_stream :: proc(c: ^Connection, id: u64) -> bool {
 	want: u64 = 0 if c.role == .Client else 1
 	return id % 4 == want
 }
 
-@(private)
 buf_index :: proc(c: ^Connection, buf: ^Buf) -> int {
 	return int((uintptr(buf) - uintptr(&c.bufs[0])) / size_of(Buf))
 }
 
-@(private)
 find_buf :: proc(c: ^Connection, id: u64) -> ^Buf {
 	for &buf in c.bufs {
 		if buf.used && buf.id == id {
@@ -1510,7 +1500,6 @@ find_buf :: proc(c: ^Connection, id: u64) -> ^Buf {
 	return nil
 }
 
-@(private)
 free_records :: proc(c: ^Connection) -> int {
 	n := 0
 
@@ -1523,7 +1512,6 @@ free_records :: proc(c: ^Connection) -> int {
 	return n
 }
 
-@(private)
 new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
 	for &buf in c.bufs {
 		if !buf.used {
@@ -1538,13 +1526,11 @@ new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
 }
 
 // The stream was opened and its record has been released.
-@(private)
 stream_closed :: proc(c: ^Connection, id: u64) -> bool {
 	return id < u64(1) << 62 && id >> 2 < c.opened[id & 3] && find_buf(c, id) == nil
 }
 
 // The record for a stream this endpoint may open, opening it if it is next.
-@(private)
 open_local :: proc(c: ^Connection, id: u64) -> (^Buf, Connection_Error) {
 	buf := find_buf(c, id)
 
@@ -1575,7 +1561,6 @@ open_local :: proc(c: ^Connection, id: u64) -> (^Buf, Connection_Error) {
 }
 
 // Undoes open_local for a stream that then could not be used.
-@(private)
 unopen :: proc(c: ^Connection, buf: ^Buf) {
 	c.opened[buf.id & 3] -= 1
 	buf^ = {}
@@ -1584,7 +1569,6 @@ unopen :: proc(c: ^Connection, buf: ^Buf) {
 // The record a frame from the peer refers to. A stream the peer opens also
 // opens every lower stream of its kind, so each gets a record now and frames
 // that arrive out of order find theirs. closed means the frame is stale.
-@(private)
 peer_record :: proc(c: ^Connection, id: u64) -> (buf: ^Buf, closed: bool, err: Connection_Error) {
 	if buf = find_buf(c, id); buf != nil {
 		return buf, false, .None
@@ -1627,7 +1611,6 @@ peer_record :: proc(c: ^Connection, id: u64) -> (buf: ^Buf, closed: bool, err: C
 
 // A frame of parsed names a stream of the peer beyond the limit this endpoint
 // advertised for its kind.
-@(private)
 stream_limit_exceeded :: proc(c: ^Connection, parsed: Parsed) -> bool {
 	beyond :: proc(c: ^Connection, id: u64) -> bool {
 		return id % 2 != u64(c.role) && id >> 2 >= c.recv_streams[id >> 1 & 1] && find_buf(c, id) == nil
@@ -1682,7 +1665,6 @@ stream_limit_exceeded :: proc(c: ^Connection, parsed: Parsed) -> bool {
 // Releases every record whose stream is closed in both directions: all sent
 // bytes and the FIN or RESET_STREAM acknowledged, and the received end handed
 // to the application or abandoned by it with STOP_SENDING.
-@(private)
 reap :: proc(c: ^Connection) {
 	for &b in c.bufs {
 		if !b.used {
@@ -1730,7 +1712,6 @@ reap :: proc(c: ^Connection) {
 	}
 }
 
-@(private)
 map_recovery :: proc(err: Recovery_Error) -> Connection_Error {
 	switch err {
 	case .None:
@@ -1756,7 +1737,6 @@ map_recovery :: proc(err: Recovery_Error) -> Connection_Error {
 	return .Protocol
 }
 
-@(private)
 level_of :: proc(kind: Packet_Kind) -> Encryption_Level {
 	switch kind {
 	case .Initial:
@@ -1772,7 +1752,6 @@ level_of :: proc(kind: Packet_Kind) -> Encryption_Level {
 	return .Initial
 }
 
-@(private)
 space_of :: proc(level: Encryption_Level) -> Space {
 	switch level {
 	case .Initial:
@@ -1786,12 +1765,10 @@ space_of :: proc(level: Encryption_Level) -> Space {
 	return .Initial
 }
 
-@(private)
 cid_equal :: proc(a, b: []u8) -> bool {
 	return len(a) == len(b) && bytes.equal(a, b)
 }
 
-@(private)
 note_unparsed :: proc(c: ^Connection, path: u32, n: int) {
 	if c.migration.enabled {
 		return
@@ -1814,7 +1791,6 @@ note_unparsed :: proc(c: ^Connection, path: u32, n: int) {
 	m.path_received += n
 }
 
-@(private)
 enter_drain :: proc(c: ^Connection, now: i64) {
 	if c.phase == .Closed || c.phase == .Failed {
 		return
@@ -1830,12 +1806,10 @@ enter_drain :: proc(c: ^Connection, now: i64) {
 
 // The end of the closing or draining period: three times the current PTO,
 // the peer's max_ack_delay included (RFC 9000 section 10.2).
-@(private)
 closing_deadline :: proc(c: ^Connection, now: i64) -> i64 {
 	return three_ptos_after(c, now)
 }
 
-@(private)
 three_ptos_after :: proc(c: ^Connection, now: i64) -> i64 {
 	pto := recovery_base_pto(&c.model, .Application)
 	period := pto * 3 if pto <= max(i64) / 3 else max(i64)
@@ -1845,7 +1819,6 @@ three_ptos_after :: proc(c: ^Connection, now: i64) -> i64 {
 
 // Discards the previous generation's read keys once their period is over
 // (RFC 9001 section 6.5).
-@(private)
 previous_keys_tick :: proc(c: ^Connection, now: i64) {
 	if c.hs.one_rtt_read.has_prev && c.previous_keys_until != 0 && now >= c.previous_keys_until {
 		packet_keys_discard_previous(&c.hs.one_rtt_read)
@@ -1856,7 +1829,6 @@ previous_keys_tick :: proc(c: ^Connection, now: i64) {
 // A datagram for a closing connection. The answers are rate-limited (RFC
 // 9000 section 10.2.1): the 1st, 2nd, 4th, 8th, ... datagram since the
 // close went out is answered, so a peer that keeps sending gets fewer.
-@(private)
 closing_received :: proc(c: ^Connection, now: i64) {
 	if c.closing_len == 0 || now >= c.draining_until {
 		return
@@ -1875,7 +1847,6 @@ closing_received :: proc(c: ^Connection, now: i64) {
 // owed. RFC 9000 section 10.2.1 allows the same packet, packet number
 // included, to be sent again. A server that has not validated the
 // client's address stays within the anti-amplification limit.
-@(private)
 closing_resend :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, bool) {
 	if !c.closing_due || c.closing_len == 0 {
 		return 0, false
@@ -1905,14 +1876,12 @@ closing_resend :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, bool) {
 	return copy(dst, c.closing_packet[:c.closing_len]), true
 }
 
-@(private)
 closing_end :: proc(c: ^Connection) {
 	crypto.zero_explicit(&c.closing_packet, size_of(c.closing_packet))
 	c.closing_len = 0
 	c.closing_due = false
 }
 
-@(private)
 rewind :: proc(c: ^Connection, space: Space) {
 	switch space {
 	case .Initial:
@@ -1936,12 +1905,10 @@ rewind :: proc(c: ^Connection, space: Space) {
 	}
 }
 
-@(private)
 prefix_ok :: proc(buf, expect: []u8) -> bool {
 	return len(buf) >= len(expect) && bytes.equal(buf[:len(expect)], expect)
 }
 
-@(private)
 advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 	if c.role == .Server && !c.server_keys {
 		got, err := handshake_crypto_bytes(&c.hs, .Initial)
@@ -2030,7 +1997,6 @@ advance_crypto :: proc(c: ^Connection) -> Connection_Error {
 	return .None
 }
 
-@(private)
 install_server_keys :: proc(c: ^Connection) -> Connection_Error {
 	shared := c.shared
 	defer crypto.zero_explicit(&shared, size_of(shared))
@@ -2119,7 +2085,6 @@ install_server_keys :: proc(c: ^Connection) -> Connection_Error {
 	return .None
 }
 
-@(private)
 shadow_from_parsed :: proc(parsed: Parsed) -> Recovery_Emit {
 	req: Recovery_Emit
 	req.attach_ack = parsed.ack
@@ -2152,7 +2117,6 @@ shadow_from_parsed :: proc(parsed: Parsed) -> Recovery_Emit {
 // blocks earlier frames of the same packet already claimed. beyond_credit is
 // set when the frame ends past the stream data limit this endpoint has
 // granted, which no retransmission can do.
-@(private)
 stream_fits_recv :: proc(c: ^Connection, p: Parsed, need: ^int) -> (fits: bool, beyond_credit: bool) {
 	if u64(len(p.stream_data)) > max(u64) - p.stream_off {
 		return false, false
@@ -2194,7 +2158,6 @@ stream_fits_recv :: proc(c: ^Connection, p: Parsed, need: ^int) -> (fits: bool, 
 	return need^ <= pool_room(c, .Recv), false
 }
 
-@(private)
 apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) -> Connection_Error {
 	streams_walk := Parsed_Walk {
 		chunk = parsed,
@@ -2460,7 +2423,6 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: Parsed) ->
 // 19.5, 19.10). A frame for a stream with no sending part here, or for a
 // stream of this endpoint not yet opened, fails the connection with
 // STREAM_STATE_ERROR. closed means the frame is stale.
-@(private)
 sending_record :: proc(c: ^Connection, id: u64, stop: bool) -> (buf: ^Buf, closed: bool, err: Connection_Error) {
 	local := id % 2 == u64(c.role)
 
@@ -2490,14 +2452,12 @@ sending_record :: proc(c: ^Connection, id: u64, stop: bool) -> (buf: ^Buf, close
 	return
 }
 
-@(private)
 view_from :: proc(packet: []u8, dcid: int) -> Packet_View {
 	view, _, _ := packet_decode_v1(packet, dcid)
 
 	return view
 }
 
-@(private)
 fields_header_end :: proc(packet: []u8, dcid: int) -> int {
 	view, _, err := packet_decode_v1(packet, dcid)
 
@@ -2514,7 +2474,6 @@ fields_header_end :: proc(packet: []u8, dcid: int) -> int {
 	return view.packet_number_offset + fields.packet_number_length
 }
 
-@(private)
 send_crypto :: proc(
 	c: ^Connection,
 	now: i64,
@@ -2590,7 +2549,6 @@ send_crypto :: proc(
 	return n, .None
 }
 
-@(private)
 send_done :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 	if !journal_room(c) {
 		return 0, .Capacity
@@ -2633,7 +2591,6 @@ send_done :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error
 	return n, .None
 }
 
-@(private)
 send_probe :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 	if !c.model.spaces[int(Space.Initial)].discarded {
 		return send_ping_in(c, now, dst, .Initial)
@@ -2646,12 +2603,10 @@ send_probe :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Erro
 	return 0, .None
 }
 
-@(private)
 send_ping :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 	return send_ping_in(c, now, dst, .Application)
 }
 
-@(private)
 send_ping_in :: proc(c: ^Connection, now: i64, dst: []u8, space: Space) -> (int, Connection_Error) {
 	req := Recovery_Emit {
 		space     = space,
@@ -2687,14 +2642,12 @@ send_ping_in :: proc(c: ^Connection, now: i64, dst: []u8, space: Space) -> (int,
 	return n, .None
 }
 
-@(private)
 send_close :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 	return send_close_with(c, now, dst, c.close_error, c.close_application)
 }
 
 // Sends one CONNECTION_CLOSE: a transport close (0x1c) carrying code, or an
 // application close (0x1d) when application is set.
-@(private)
 send_close_with :: proc(c: ^Connection, now: i64, dst: []u8, code: u64, application: bool) -> (int, Connection_Error) {
 	space := Space.Initial
 
@@ -2744,7 +2697,6 @@ send_close_with :: proc(c: ^Connection, now: i64, dst: []u8, code: u64, applicat
 	return n, .None
 }
 
-@(private)
 send_ack_only :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
 	spaces := [?]Space{ .Application, .Handshake, .Initial }
 
@@ -2786,12 +2738,10 @@ send_ack_only :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_E
 	return 0, .None, false
 }
 
-@(private)
 send_stream_progress :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
 	return send_owned_stream(c, now, dst)
 }
 
-@(private)
 attach_ack :: proc(c: ^Connection, req: ^Recovery_Emit, space: Space, now: i64) {
 	lo, hi, ready := recovery_pending_ack(&c.model, space)
 
@@ -2805,7 +2755,6 @@ attach_ack :: proc(c: ^Connection, req: ^Recovery_Emit, space: Space, now: i64) 
 	req.ack_delay = recovery_pending_ack_delay(&c.model, space, now)
 }
 
-@(private)
 encode_ack_if :: proc(c: ^Connection, dst: []u8, at: int, req: Recovery_Emit) -> (int, bool) {
 	if !req.attach_ack {
 		return at, true
@@ -2838,7 +2787,6 @@ ack_delay_ms :: proc(field, exponent: u64) -> i64 {
 	return i64((min(field, u64(1) << 40) << exponent) / 1000)
 }
 
-@(private)
 seal_and_emit :: proc(
 	c: ^Connection,
 	now: i64,
@@ -3059,7 +3007,6 @@ seal_and_emit :: proc(
 // acknowledgment of the last update must have allowed; a key still in use at
 // the limit closes the connection with AEAD_LIMIT_REACHED (RFC 9001 section
 // 6.6).
-@(private)
 aead_packet_sealed :: proc(c: ^Connection) {
 	keys := &c.hs.one_rtt_write
 
@@ -3090,7 +3037,6 @@ aead_packet_sealed :: proc(c: ^Connection) {
 // Counts a received packet that failed authentication, and reports whether
 // that reached the integrity limit, which fails the connection with
 // AEAD_LIMIT_REACHED (RFC 9001 section 6.6).
-@(private)
 aead_open_failed :: proc(c: ^Connection) -> bool {
 	c.aead_failed += 1
 	limit := AEAD_INTEGRITY_LIMIT_AES_GCM
@@ -3107,7 +3053,6 @@ aead_open_failed :: proc(c: ^Connection) -> bool {
 	return true
 }
 
-@(private)
 send_header_len :: proc(c: ^Connection, space: Space, pn_len, plain_len: int) -> int {
 	if space == .Application && c.hs.have_one_rtt {
 		return 1 + c.peer_cid_len + pn_len
@@ -3272,7 +3217,6 @@ receive_stop_error :: proc(c: ^Connection, id: u64) -> (u64, bool) {
 	return 0, false
 }
 
-@(private)
 send_stop_progress :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
 	if !journal_room(c) {
 		return 0, .None, false
@@ -3413,29 +3357,24 @@ idle_tick :: proc(c: ^Connection, now: i64) -> bool {
 	return true
 }
 
-@(private)
 application_pto_confirmed :: proc(c: ^Connection) -> bool {
 	return c != nil && !early(c) && (c.role == .Server || c.seen_done)
 }
 
-@(private)
 reset_now :: proc() -> i64 { return time.to_unix_nanoseconds(time.now()) / i64(time.Millisecond) }
 
-@(private)
 migration_release_local :: proc(c: ^Connection, entry: ^CID_Entry) {
 	if c.migration.reset_secrets != nil && entry.reset_lease.held {
 		_ = reset_cid_release(c.migration.reset_secrets, &entry.reset_lease, reset_now())
 	}
 }
 
-@(private)
 migration_release_secrets :: proc(c: ^Connection) {
 	for &entry in c.migration.local { migration_release_local(c, &entry) }
 }
 
 was_stateless_reset :: proc(c: ^Connection) -> bool { return c != nil && c.stateless_reset }
 
-@(private)
 reset_terminal :: proc(c: ^Connection) {
 	cancel(c)
 	recovery_destroy(&c.model)
@@ -3447,7 +3386,6 @@ reset_terminal :: proc(c: ^Connection) {
 	c.stateless_reset = true
 }
 
-@(private)
 discard_reset :: proc(c: ^Connection, packet: []u8) -> Connection_Error {
 	if observe_unrouted_reset(c, packet) {
 		return .Stateless_Reset
@@ -3491,7 +3429,6 @@ observe_unrouted_reset :: proc(c: ^Connection, packet: []u8) -> bool {
 	return false
 }
 
-@(private)
 reset_packet_authenticated :: proc(c: ^Connection, packet: []u8) -> bool {
 	keys := c.hs.one_rtt_read
 	defer packet_keys_clear(&keys)
@@ -3840,14 +3777,12 @@ shadow_packet :: proc(
 
 POST_HANDSHAKE_CAP :: 4096
 
-@(private)
 Post_Handshake_Packet :: struct {
 	active:     bool,
 	pn, offset: u64,
 	n:          int,
 }
 
-@(private)
 Post_Handshake_State :: struct {
 	send, receive:           [POST_HANDSHAKE_CAP]u8,
 	acked, present:          [POST_HANDSHAKE_CAP]bool,
@@ -3922,13 +3857,10 @@ consume_post_handshake :: proc(c: ^Connection, n: int) -> Connection_Error {
 	return .None
 }
 
-@(private)
 post_handshake_clear :: proc(c: ^Connection) { crypto.zero_explicit(&c.post_handshake, size_of(c.post_handshake)) }
 
-@(private)
 post_handshake_rewind :: proc(c: ^Connection) { c.post_handshake.send_off = 0 }
 
-@(private)
 post_handshake_received :: proc(c: ^Connection, offset: u64, data: []u8) -> Connection_Error {
 	state := &c.post_handshake
 	off := offset
@@ -3971,7 +3903,6 @@ post_handshake_received :: proc(c: ^Connection, offset: u64, data: []u8) -> Conn
 // any message from a client, is .Handshake, which closes the connection
 // with unexpected_message (0x010a). Each message is checked as soon as its
 // type byte arrives, whether or not anything reads it.
-@(private)
 post_handshake_check :: proc(c: ^Connection) -> Connection_Error {
 	state := &c.post_handshake
 
@@ -3997,7 +3928,6 @@ post_handshake_check :: proc(c: ^Connection) -> Connection_Error {
 	return .None
 }
 
-@(private)
 post_handshake_ack :: proc(c: ^Connection, p: Parsed) {
 	if !p.ack {
 		return
@@ -4054,7 +3984,6 @@ post_handshake_ack :: proc(c: ^Connection, p: Parsed) {
 // packets from the journal, so a journal entry whose packet the model no
 // longer holds was lost (RFC 9000 section 13.3). Without this only a PTO
 // would resend them.
-@(private)
 post_handshake_lost :: proc(c: ^Connection) {
 	state := &c.post_handshake
 
@@ -4087,7 +4016,6 @@ post_handshake_lost :: proc(c: ^Connection) {
 	}
 }
 
-@(private)
 post_handshake_pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
 	state := &c.post_handshake
 

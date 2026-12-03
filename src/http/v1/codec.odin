@@ -108,7 +108,7 @@ response_status_decode :: proc(line: string) -> (int, http.Error) {
 	reason := line[13:] if len(line) > 13 else ""
 
 	for c in line[9:12] {
-		if !is_digit(c) {
+		if !http.is_digit(c) {
 			return 0, .Invalid_Status
 		}
 	}
@@ -164,7 +164,7 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 			}
 
 			for c in h.value {
-				if !is_digit(c) {
+				if !http.is_digit(c) {
 					return .Invalid_Content_Length
 				}
 			}
@@ -223,7 +223,6 @@ request_validate :: proc(request: http.Request) -> http.Error {
 // request_validate, with the Upgrade field of the Upgrade request profile
 // admitted when upgrade is set: then exactly one nonempty Upgrade field is
 // required (RFC 9110 section 7.8).
-@(private)
 request_validate_profile :: proc(request: http.Request, upgrade: bool) -> http.Error {
 	if len(request.trailers) > 0 {
 		return .Invalid_Config
@@ -455,12 +454,10 @@ request_encode_chunked :: proc(
 }
 
 // The framing field of request_encode_chunked's head, without its CRLF.
-@(private)
 CHUNKED_FIELD :: "Transfer-Encoding: chunked"
 
 // The head of request_encode_profile (content_length) or of
 // request_encode_chunked (chunked).
-@(private)
 request_encode_framed :: proc(
 	dst: []u8,
 	request: http.Request,
@@ -647,7 +644,6 @@ reserved_header :: proc(s: string) -> bool {
 
 // True when the request carries a TE field: the encoder then lists TE in
 // Connection (RFC 9110 section 10.1.4).
-@(private)
 request_carries_te :: proc(headers: []http.Header) -> bool {
 	for h in headers {
 		if http.ascii_equal_fold(h.name, "TE") {
@@ -757,14 +753,13 @@ version_minor_above_0 :: proc(version: string) -> bool {
 	return request_version_known(version) && version[5] == '1' && version[7] >= '1'
 }
 
-@(private)
 request_version_known :: proc(version: string) -> bool {
 	return(
 		len(version) == 8 &&
 		version[:5] == "HTTP/" &&
-		is_digit(version[5]) &&
+		http.is_digit(version[5]) &&
 		version[6] == '.' &&
-		is_digit(version[7])
+		http.is_digit(version[7])
 	)
 }
 
@@ -930,7 +925,6 @@ request_head_decode_framed :: proc(
 // the server parses, 414 (RFC 9112 section 3), or, with no SP yet, a method
 // longer than any the server implements, 501 (same section). The server
 // facade applies the same rule to a full input buffer.
-@(private)
 request_head_oversized_status :: proc(head: string) -> http.HTTP_Status {
 	line_end := strings.index(head, CRLF)
 
@@ -1067,7 +1061,6 @@ request_fields_decode_framed :: proc(
 // skipped) of a request or a response head. final_chunked: the last coding
 // is chunked, compared case-insensitively, and no earlier one is.
 // only_chunked: chunked is the sole coding.
-@(private)
 request_transfer_codings :: proc(value: string) -> (final_chunked, only_chunked: bool) {
 	remaining := value
 	codings := 0
@@ -1140,7 +1133,7 @@ request_content_length :: proc(value: string) -> (int, bool) {
 	length := 0
 
 	for character in value {
-		if !is_digit(character) {
+		if !http.is_digit(character) {
 			return 0, false
 		}
 

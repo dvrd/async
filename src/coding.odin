@@ -18,13 +18,9 @@ CODING_ONE_SHOT_MAX_INPUT :: 1 << 20
 
 // Brotli levels for coding_encode_smaller: quick for a response compressed per
 // request, best for an asset compressed once.
-@(private)
 CODING_BROTLI_QUICK :: compress_api.Brotli_Level(4)
-@(private)
 CODING_BROTLI_BEST :: compress_api.Brotli_Level(11)
-@(private)
 CODING_GZIP_QUICK :: deflate.Deflate_Level.Level_4
-@(private)
 CODING_GZIP_BEST :: deflate.Deflate_Level.Best
 
 // The coding to answer a request with, given its Accept-Encoding value (empty
@@ -108,7 +104,6 @@ coding_limit_active :: proc(l: ^Coding_Limit) -> int {
 
 // Takes a place in l: .Capacity when it is full, .Invalid_Config for a
 // negative maximum. A nil l admits everything.
-@(private)
 coding_limit_acquire :: proc(l: ^Coding_Limit) -> Error {
 	if l == nil {
 		return nil
@@ -128,7 +123,6 @@ coding_limit_acquire :: proc(l: ^Coding_Limit) -> Error {
 	return nil
 }
 
-@(private)
 coding_limit_release :: proc(l: ^Coding_Limit) {
 	if l == nil {
 		return
@@ -222,7 +216,6 @@ body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Erro
 	return {}
 }
 
-@(private)
 body_encoder_state :: proc(e: ^Body_Encoder, config: Body_Encoder_Config, allocator: mem.Allocator) -> Error {
 	switch config.coding {
 	case .Gzip:
@@ -385,7 +378,6 @@ body_encoder_failure :: proc(e: ^Body_Encoder) -> Error {
 
 // A deflate failure as the runtime's Error: an allocation's cause, or a fault
 // in how the encoder was set up (docs/errors.md, row 21).
-@(private)
 coding_deflate_error :: proc(failure: deflate.Error) -> Error {
 	if allocation, ok := failure.(runtime.Allocator_Error); ok {
 		return allocation
@@ -645,7 +637,6 @@ body_decoder_destroy :: proc(d: ^Body_Decoder) {
 // RFC 7932 section 9.1) and starts the decoder over it. A first byte that
 // declares no valid window, or no byte at all, gets the smallest history:
 // the decoder then reports the stream's own error.
-@(private)
 body_decoder_brotli_begin :: proc(d: ^Body_Decoder, input: []u8) -> Coding_Decode_Error {
 	bits := 0
 
@@ -691,7 +682,6 @@ body_decoder_brotli_begin :: proc(d: ^Body_Decoder, input: []u8) -> Coding_Decod
 
 // Identity: a bounded copy. Encoded and decoded bytes are the same bytes, so
 // the smaller limit applies and names the error.
-@(private)
 body_decoder_identity :: proc(
 	d: ^Body_Decoder,
 	input, output: []u8,

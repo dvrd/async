@@ -98,12 +98,10 @@ Certificate_Stats :: struct {
 	retained_bytes, metadata_bytes:                                          int,
 }
 
-@(private)
 Certificate_Config :: struct {
 	max_generations, max_leases, max_retained_bytes: int,
 }
 
-@(private)
 CERTIFICATE_DEFAULT_CONFIG :: Certificate_Config {
 	CERTIFICATE_MAX_GENERATIONS,
 	CERTIFICATE_MAX_HANDSHAKES,
@@ -112,13 +110,11 @@ CERTIFICATE_DEFAULT_CONFIG :: Certificate_Config {
 
 // A pin on one generation. An owning value: do not copy, forge or release it
 // while what it borrows is in use. Distinct leases may be used concurrently.
-@(private)
 Certificate_Lease :: struct {
 	_epoch, _id, _generation: u64,
 	_slot:                    int,
 }
 
-@(private)
 Certificate_Generation_State :: enum u8 {
 	Free,
 	Current,
@@ -126,7 +122,6 @@ Certificate_Generation_State :: enum u8 {
 	Destroying,
 }
 
-@(private)
 Certificate_Generation :: struct {
 	owner:         ^Credential,
 	id:            u64,
@@ -134,14 +129,12 @@ Certificate_Generation :: struct {
 	state:         Certificate_Generation_State,
 }
 
-@(private)
 Certificate_Lease_Record :: struct {
 	id, generation: u64,
 	index:          int,
 	active:         bool,
 }
 
-@(private)
 Certificate_Owner :: struct {
 	mutex:                                                                                          sync.Mutex,
 	allocator:                                                                                      mem.Allocator,
@@ -154,12 +147,10 @@ Certificate_Owner :: struct {
 	generation_count, retired_count, destroying_count, lease_count, retained_bytes, metadata_bytes: int,
 }
 
-@(private)
 _next_certificate_epoch: u64
 
 // Saturating CAS allocation: exhaustion never wraps into a live identity.
 // The counter argument also permits testing exhaustion without resetting globals.
-@(private)
 certificate_next_identity :: proc(counter: ^u64) -> (u64, bool) {
 	for {
 		prior := intrinsics.atomic_load(counter)
@@ -176,7 +167,6 @@ certificate_next_identity :: proc(counter: ^u64) -> (u64, bool) {
 	}
 }
 
-@(private)
 certificate_next_local_identity :: proc(counter: ^u64) -> (u64, bool) {
 	if counter^ == max(u64) {
 		return 0, false
@@ -186,7 +176,6 @@ certificate_next_local_identity :: proc(counter: ^u64) -> (u64, bool) {
 	return counter^, true
 }
 
-@(private)
 certificate_config_normalize :: proc(config: Certificate_Config) -> (Certificate_Config, bool) {
 	out := config
 
@@ -215,7 +204,6 @@ certificate_config_normalize :: proc(config: Certificate_Config) -> (Certificate
 	return out, out.max_leases <= remaining / size_of(Certificate_Lease_Record)
 }
 
-@(private)
 certificate_wipe_free :: proc(allocator: mem.Allocator, data: []u8, alignment: int) {
 	if raw_data(data) == nil {
 		return
@@ -225,7 +213,6 @@ certificate_wipe_free :: proc(allocator: mem.Allocator, data: []u8, alignment: i
 	_, _ = allocator.procedure(allocator.data, .Free, 0, alignment, raw_data(data), len(data))
 }
 
-@(private)
 certificate_allocate :: proc(allocator: mem.Allocator, size, alignment: int) -> ([]u8, mem.Allocator_Error) {
 	data, error := allocator.procedure(allocator.data, .Alloc, size, alignment, nil, 0)
 
@@ -240,7 +227,6 @@ certificate_allocate :: proc(allocator: mem.Allocator, size, alignment: int) -> 
 
 // Allocates all certificate metadata up front. This does not load files, parse a key,
 // choose a clock/policy or take ownership of any credential.
-@(private)
 certificate_create :: proc(config: Certificate_Config, allocator: mem.Allocator) -> (^Certificate, Error) {
 	normalized, valid := certificate_config_normalize(config)
 
@@ -324,7 +310,6 @@ certificate_stats :: proc(cert: ^Certificate) -> (Certificate_Stats, Error) {
 
 // Called under the metadata lock only. The record remains charged/unavailable
 // until credential_destroy completes outside the lock and certificate_finish_destroy clears it.
-@(private)
 certificate_mark_destroying :: proc(owner: ^Certificate_Owner, index: int) {
 	generation := &owner.generations[index]
 	assert(generation.state == .Retired && generation.leases == 0)
@@ -333,7 +318,6 @@ certificate_mark_destroying :: proc(owner: ^Certificate_Owner, index: int) {
 	owner.destroying_count += 1
 }
 
-@(private)
 certificate_finish_destroy :: proc(owner: ^Certificate_Owner, index: int) {
 	generation := &owner.generations[index]
 	// No other operation can reuse/change a Destroying record.
@@ -350,7 +334,6 @@ certificate_finish_destroy :: proc(owner: ^Certificate_Owner, index: int) {
 
 // Consumes candidate only on success. Existing current/retired owners and the
 // incoming candidate must fit simultaneously, including any in-flight destroys.
-@(private)
 certificate_publish :: proc(cert: ^Certificate, candidate: ^^Credential) -> Error {
 	if cert == nil {
 		return .Invalid_Handle
@@ -425,7 +408,6 @@ certificate_publish :: proc(cert: ^Certificate, candidate: ^^Credential) -> Erro
 	return {}
 }
 
-@(private)
 certificate_acquire :: proc(cert: ^Certificate) -> (Certificate_Lease, Error) {
 	if cert == nil {
 		return {}, .Invalid_Handle
@@ -468,7 +450,6 @@ certificate_acquire :: proc(cert: ^Certificate) -> (Certificate_Lease, Error) {
 	return { _epoch = owner.epoch, _id = identity, _generation = generation.id, _slot = slot }, {}
 }
 
-@(private)
 certificate_lookup_lease :: proc(owner: ^Certificate_Owner, lease: Certificate_Lease) -> (int, Error) {
 	if lease._epoch != owner.epoch || lease._id == 0 || lease._slot < 0 || lease._slot >= len(owner.leases) {
 		return -1, .Invalid_Lease
@@ -491,7 +472,6 @@ certificate_lookup_lease :: proc(owner: ^Certificate_Owner, lease: Certificate_L
 
 // Failure preserves the input lease (e.g. retry on its correct certificate). Success
 // clears it before any destruction callback; an already cleared lease is a no-op.
-@(private)
 certificate_release :: proc(cert: ^Certificate, lease: ^Certificate_Lease) -> Error {
 	if lease == nil {
 		return .Invalid_Input
@@ -620,7 +600,6 @@ certificate_destroy :: proc(cert: ^Certificate) -> Error {
 
 // Internal borrow only: caller keeps this owning lease live through the entire
 // forwarded call and every returned DER borrow. No owning pointer is published.
-@(private)
 certificate_borrow :: proc(cert: ^Certificate, lease: Certificate_Lease) -> (^Credential, Error) {
 	if cert == nil {
 		return nil, .Invalid_Handle
@@ -648,7 +627,7 @@ certificate_from_pem :: proc(chain_pem, key_pem: []u8, allocator := context.allo
 	return certificate_from_pem_config(chain_pem, key_pem, CERTIFICATE_DEFAULT_CONFIG, allocator)
 }
 
-@(private, require_results)
+@(require_results)
 certificate_from_pem_config :: proc(
 	chain_pem, key_pem: []u8,
 	config: Certificate_Config,
@@ -763,7 +742,6 @@ certificate_der :: proc(cert: ^Certificate, index: int, allocator := context.all
 
 // Selects a generation for a handshake: the current one, pinned until the
 // handshake releases the lease.
-@(private)
 certificate_pin :: proc(cert: ^Certificate) -> (Certificate_Lease, ^Credential, Error) {
 	lease, error := certificate_acquire(cert)
 
@@ -779,7 +757,6 @@ certificate_pin :: proc(cert: ^Certificate) -> (Certificate_Lease, ^Credential, 
 // Identifies the exact pinned credential snapshot, including a retired
 // generation. Reading the certificate's current stats is not a substitute: publication
 // may rotate between selecting a connection's identity and signing its handshake.
-@(private)
 certificate_lease_generation :: proc(cert: ^Certificate, lease: Certificate_Lease) -> (u64, Error) {
 	if cert == nil {
 		return 0, .Invalid_Handle
@@ -800,7 +777,6 @@ certificate_lease_generation :: proc(cert: ^Certificate, lease: Certificate_Leas
 // Creates an independent owner of the same generation, never silently the
 // current replacement. Copies of a Certificate_Lease are aliases; this consumes one
 // of the certificate's bounded lease slots. Failure leaves the borrowed source unchanged.
-@(private)
 certificate_lease_retain :: proc(cert: ^Certificate, source: Certificate_Lease) -> (Certificate_Lease, Error) {
 	if cert == nil {
 		return {}, .Invalid_Handle

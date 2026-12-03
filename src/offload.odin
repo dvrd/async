@@ -125,7 +125,6 @@ Offload_Pool :: struct {
 	_accepted, _disposed, _notifications:                              u64,
 }
 
-@(private)
 Offload_Slot :: struct {
 	generation:                              u64,
 	live, leased, done, cancelled, notified: bool,
@@ -143,7 +142,6 @@ Offload_Slot :: struct {
 	binding:                                 budget.Binding,
 }
 
-@(private)
 Offload_Disposal :: struct {
 	work:         Offload_Work,
 	notification: Offload_Notification,
@@ -153,16 +151,13 @@ Offload_Disposal :: struct {
 	binding:      budget.Binding,
 }
 
-@(thread_local, private)
+@(thread_local)
 _worker_pool: ^Offload_Pool
-@(thread_local, private)
+@(thread_local)
 _callback_pool: ^Offload_Pool
-@(private)
 _epoch_mu: sync.Mutex
-@(private)
 _next_epoch: u64 = 1
 
-@(private)
 offload_blocking_forbidden :: proc() -> bool {
 	return async_runtime.worker_thread_active() || _worker_pool != nil || _callback_pool != nil
 }
@@ -253,7 +248,6 @@ offload_init_scoped :: proc(p: ^Offload_Pool, config: Offload_Config, resources:
 	return .None
 }
 
-@(private)
 offload_allocate_storage :: proc(p: ^Offload_Pool, config: Offload_Config) -> Offload_Error {
 	error: mem.Allocator_Error
 	p._threads, error = make([]^thread.Thread, config.workers, p._allocator)
@@ -279,7 +273,6 @@ offload_allocate_storage :: proc(p: ^Offload_Pool, config: Offload_Config) -> Of
 	return .None
 }
 
-@(private)
 offload_free_storage :: proc(p: ^Offload_Pool) {
 	delete(p._threads, p._allocator)
 	delete(p._slots, p._allocator)
@@ -514,12 +507,10 @@ offload_stats :: proc(p: ^Offload_Pool) -> Offload_Stats {
 	}
 }
 
-@(private)
 offload_expired :: proc(deadline: time.Tick) -> bool {
 	return deadline != (time.Tick{}) && time.tick_diff(time.tick_now(), deadline) <= 0
 }
 
-@(private)
 offload_worker_loop :: proc(p: ^Offload_Pool) {
 	_worker_pool = p
 	defer {
@@ -566,7 +557,6 @@ offload_worker_loop :: proc(p: ^Offload_Pool) {
 	}
 }
 
-@(private)
 offload_finish_work :: proc(p: ^Offload_Pool, index: int, generation: u64, success: bool) {
 	sync.lock(&p._mu)
 	slot := &p._slots[index]
@@ -599,7 +589,6 @@ offload_finish_work :: proc(p: ^Offload_Pool, index: int, generation: u64, succe
 // must belong to the work owner, never to this per-call temporary arena.
 // binding is the job's charged allocator (offload_bind_resources), released
 // here once run returns; zero for an unmanaged job.
-@(private)
 offload_run_work :: proc(p: ^Offload_Pool, work: Offload_Work, binding: budget.Binding, ctx: Offload_Work_Context) -> bool {
 	backing := p._allocator
 	binding := binding
@@ -750,7 +739,6 @@ offload_cancelled :: proc(ctx: Offload_Work_Context) -> bool {
 	return slot.cancelled || slot.outcome != .Pending || offload_expired(slot.deadline)
 }
 
-@(private)
 offload_lookup_locked :: proc(handle: Offload_Handle) -> (^Offload_Slot, bool) {
 	p := handle._pool
 
@@ -763,7 +751,6 @@ offload_lookup_locked :: proc(handle: Offload_Handle) -> (^Offload_Slot, bool) {
 	return slot, slot.live && slot.leased && slot.generation == handle._generation
 }
 
-@(private)
 offload_prepare_notice_locked :: proc(p: ^Offload_Pool, slot: ^Offload_Slot) -> (Offload_Notification, bool) {
 	if slot.outcome == .Pending || slot.notified {
 		return {}, false
@@ -780,7 +767,6 @@ offload_prepare_notice_locked :: proc(p: ^Offload_Pool, slot: ^Offload_Slot) -> 
 	return slot.notification, true
 }
 
-@(private)
 offload_deliver_notice :: proc(p: ^Offload_Pool, index: int, generation: u64, notice: Offload_Notification) {
 	previous := _callback_pool
 	_callback_pool = p
@@ -795,7 +781,6 @@ offload_deliver_notice :: proc(p: ^Offload_Pool, index: int, generation: u64, no
 	offload_dispose(p, disposal)
 }
 
-@(private)
 offload_take_disposal_locked :: proc(p: ^Offload_Pool, index: int) -> Offload_Disposal {
 	slot := &p._slots[index]
 
@@ -831,7 +816,6 @@ offload_take_disposal_locked :: proc(p: ^Offload_Pool, index: int) -> Offload_Di
 	return disposal
 }
 
-@(private)
 offload_dispose :: proc(p: ^Offload_Pool, disposal: Offload_Disposal) {
 	if !disposal.active {
 		return
@@ -863,12 +847,10 @@ offload_dispose :: proc(p: ^Offload_Pool, disposal: Offload_Disposal) {
 // Called with the pool lock held: reserve and phase changes execute no allocator
 // callbacks. Releases are deferred to disposal outside the pool lock.
 // A zero Scope is unmanaged; same_scope(scope, scope) is exactly "scope is set".
-@(private)
 offload_scope_managed :: proc(scope: budget.Scope) -> bool {
 	return budget.same_scope(scope, scope)
 }
 
-@(private)
 offload_admit_resources :: proc(p: ^Offload_Pool, requested: budget.Scope, bytes: u64) -> (budget.Lease, Offload_Error) {
 	scope := requested
 
@@ -914,7 +896,6 @@ offload_admit_resources :: proc(p: ^Offload_Pool, requested: budget.Scope, bytes
 // backing stays the process heap. Called with the pool lock held: creating
 // it retains the scope and allocates one block from the pool's allocator,
 // no scope allocator callback. Zero for an unmanaged lease.
-@(private)
 offload_bind_resources :: proc(p: ^Offload_Pool, lease: budget.Lease) -> (budget.Binding, Offload_Error) {
 	scope := budget.scope_of(lease)
 
@@ -939,7 +920,6 @@ offload_bind_resources :: proc(p: ^Offload_Pool, lease: budget.Lease) -> (budget
 	return {}, .Invalid_Resources
 }
 
-@(private)
 offload_resource_phase :: proc(slot: ^Offload_Slot, phase: budget.Job_Phase) {
 	if !offload_scope_managed(budget.scope_of(slot.resources)) {
 		return

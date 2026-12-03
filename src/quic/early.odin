@@ -180,7 +180,6 @@ confirm_early :: proc(
 	return .None
 }
 
-@(private)
 early_tick :: proc(c: ^Connection, now: i64) {
 	if c.early_state.confirmed && c.hs.have_zero_rtt && now >= c.early_state.retire_at {
 		handshake_discard_zero_rtt(&c.hs)
@@ -191,7 +190,6 @@ early_tick :: proc(c: ^Connection, now: i64) {
 	}
 }
 
-@(private)
 early_ack_valid :: proc(c: ^Connection, p: Parsed) -> bool {
 	state := c.early_state
 
@@ -210,7 +208,6 @@ early_ack_valid :: proc(c: ^Connection, p: Parsed) -> bool {
 	return true
 }
 
-@(private)
 early_pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 	if c.role == .Server {
 		return 0, .None
@@ -227,7 +224,6 @@ early_pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Erro
 	return 0, .None
 }
 
-@(private)
 early_seal_and_emit :: proc(
 	c: ^Connection,
 	now: i64,
@@ -311,7 +307,6 @@ early_seal_and_emit :: proc(
 	return total, .None
 }
 
-@(private)
 early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connection_Error {
 	if c.role != .Server || !c.hs.have_zero_rtt || c.early_state.confirmed && !c.early_state.accepted {
 		return .Discarded
@@ -539,7 +534,6 @@ Early_Control :: struct {
 	origin:          net.Endpoint,
 }
 
-@(private)
 early_defer_control :: proc(c: ^Connection, p: Parsed, destination: []u8) -> Connection_Error {
 	if p.new_id_n > 0 && c.peer_cid_len == 0 || p.retire_id_n > 0 && c.local_cid_len == 0 {
 		return .Protocol
@@ -610,7 +604,6 @@ early_defer_control :: proc(c: ^Connection, p: Parsed, destination: []u8) -> Con
 	return early_flush_control(c)
 }
 
-@(private)
 early_flush_control :: proc(c: ^Connection) -> Connection_Error {
 	if !c.early_state.confirmed {
 		return .None

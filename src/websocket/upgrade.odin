@@ -5,7 +5,6 @@ import "core:crypto/legacy/sha1"
 import "core:encoding/base64"
 import "core:net"
 import "core:strings"
-import "core:unicode"
 import "shared:async/http"
 
 MAX_UPGRADE_HEADER_SIZE :: 16384
@@ -471,7 +470,6 @@ upgrade_response_headers_validate :: proc(
 }
 
 // What request validation has seen so far.
-@(private)
 Upgrade_Request_Fields :: struct {
 	request:                                       Upgrade_Request,
 	offered:                                       []string,
@@ -489,7 +487,6 @@ Upgrade_Request_Fields :: struct {
 // Origin, Sec-WebSocket-Origin, Sec-WebSocket-Version and
 // Sec-WebSocket-Protocol, which both request forms share. Other fields are
 // ignored.
-@(private)
 upgrade_request_common_field :: proc(fields: ^Upgrade_Request_Fields, name, value: string) -> Upgrade_Error {
 	switch {
 	case http.ascii_equal_fold(name, "sec-websocket-version"):
@@ -530,7 +527,6 @@ upgrade_request_common_field :: proc(fields: ^Upgrade_Request_Fields, name, valu
 
 // The version, and with it the origin: a draft request's Sec-WebSocket-Origin
 // is its Origin, a version 13 request's is ignored.
-@(private)
 upgrade_request_version_check :: proc(fields: ^Upgrade_Request_Fields) -> Upgrade_Error {
 	if !fields.version_seen {
 		return .Missing_Version
@@ -580,7 +576,6 @@ upgrade_version_number :: proc(value: string) -> int {
 
 // Parses value's tokens into out[count:], checking duplicates against the
 // whole of out[:count] too. Returns the new count.
-@(private)
 subprotocols_parse_into :: proc(value: string, out: []string, count: int) -> (int, Upgrade_Error) {
 	count := count
 	limit := min(len(out), MAX_SUBPROTOCOLS)
@@ -985,17 +980,7 @@ upgrade_protocols_validate :: proc(protocols: []string) -> Upgrade_Error {
 }
 
 upgrade_trim_ows :: proc(value: string) -> string {
-	start, end := 0, len(value)
-
-	for start < end && is_ows(value[start]) {
-		start += 1
-	}
-
-	for end > start && is_ows(value[end - 1]) {
-		end -= 1
-	}
-
-	return value[start:end]
+	return http.trim_ows(value)
 }
 
 upgrade_list_contains :: proc(value, wanted: string, versions: bool) -> (found, valid: bool) {
@@ -1087,7 +1072,7 @@ upgrade_host_valid :: proc(host: string) -> bool {
 	number := 0
 
 	for c in port {
-		if !is_digit(c) {
+		if !http.is_digit(c) {
 			return false
 		}
 
@@ -1105,7 +1090,7 @@ upgrade_target_valid :: proc(target: string) -> bool {
 	for i := 0; i < len(target); i += 1 {
 		c := target[i]
 
-		if is_alphanumeric(c) {
+		if http.is_alphanumeric(c) {
 			continue
 		}
 
@@ -1139,8 +1124,8 @@ upgrade_origin_valid :: proc(origin: string) -> bool {
 
 	for c, i in origin[:separator] {
 		switch {
-		case is_alpha(c):
-		case i > 0 && (is_digit(c) || c == '+' || c == '-' || c == '.'):
+		case http.is_alpha(c):
+		case i > 0 && (http.is_digit(c) || c == '+' || c == '-' || c == '.'):
 		case:
 			return false
 		}
@@ -1187,34 +1172,6 @@ upgrade_request_fields_valid :: proc(key, version, upgrade, connection: string) 
 	return valid && found
 }
 
-// Accept bytes and string-loop runes without narrowing non-ASCII code points
-// into bytes.
-@(private)
-is_alpha :: proc(c: $T) -> bool where T == u8 || T == rune {
-	r := cast(rune)c
-
-	return r >= 0 && r < 128 && unicode.is_alpha(r)
-}
-
-@(private)
-is_digit :: proc(c: $T) -> bool where T == u8 || T == rune {
-	r := cast(rune)c
-
-	return r >= 0 && r < 128 && unicode.is_digit(r)
-}
-
-@(private)
-is_alphanumeric :: proc(c: $T) -> bool where T == u8 || T == rune {
-	return is_alpha(c) || is_digit(c)
-}
-
-@(private)
 is_hex_digit :: proc(c: $T) -> bool where T == u8 || T == rune {
-	return is_digit(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
-}
-
-// HTTP optional whitespace (RFC 9110 section 5.6.3).
-@(private)
-is_ows :: proc(c: u8) -> bool {
-	return c == ' ' || c == '\t'
+	return http.is_digit(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
 }

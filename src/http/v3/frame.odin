@@ -497,7 +497,7 @@ status_value :: proc(value: string) -> bool {
 	number := 0
 
 	for digit in transmute([]u8)value {
-		if !is_digit(digit) {
+		if !http.is_digit(digit) {
 			return false
 		}
 
@@ -513,23 +513,7 @@ status_value :: proc(value: string) -> bool {
 // Schemes whose URIs have a mandatory authority component. Scheme names are
 // case-insensitive (RFC 3986 section 3.1).
 scheme_authority :: proc(scheme: string) -> bool {
-	lower :: proc(c: u8) -> u8 {
-		return c + 32 if c >= 'A' && c <= 'Z' else c
-	}
-
-	if len(scheme) != 4 && len(scheme) != 5 {
-		return false
-	}
-
-	want := "https"
-
-	for i in 0 ..< len(scheme) {
-		if lower(scheme[i]) != want[i] {
-			return false
-		}
-	}
-
-	return true
+	return http.ascii_equal_fold(scheme, "http") || http.ascii_equal_fold(scheme, "https")
 }
 
 // The syntax of :scheme, :path and :authority and the agreement of Host with
@@ -822,20 +806,6 @@ trailers_check :: proc(fields: []Field, max_fields := TRAILER_FIELDS, max_bytes 
 	return {}, .None
 }
 
-client_result_trailer :: proc(result: ^Client_Result, index: int) -> (Field, bool) {
-	if result == nil || index < 0 || index >= result.trailer_count {
-		return {}, false
-	}
-
-	h := result.trailer_offsets[index]
-
-	return {
-			name = string(result.trailer_storage[h.name:h.name + h.length_name]),
-			value = string(result.trailer_storage[h.value:h.value + h.length_value]),
-		},
-		true
-}
-
 client_save_trailer :: proc(c: ^Client, field: Field) -> bool {
 	if c.trailer_count == len(c.trailer_offsets) { return false }
 
@@ -998,7 +968,7 @@ content_length_value :: proc(value: string) -> (length: i64, valid: bool) {
 	}
 
 	for digit in transmute([]u8)value {
-		if !is_digit(digit) || length > (max(i64) - 9) / 10 {
+		if !http.is_digit(digit) || length > (max(i64) - 9) / 10 {
 			return 0, false
 		}
 

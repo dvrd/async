@@ -104,7 +104,6 @@ H1_Response :: struct {
 // .Capacity, the body decoder's error, the encoder's, framing or limit error
 // (failure), else error, the Error the handle's calls return. failure's
 // IO_Failed and Deadline_Failed only repeat error. nil while error is.
-@(private)
 h1_failure_cause :: proc(
 	error: Error,
 	failure: http.Error,
@@ -200,7 +199,6 @@ H1_Exchange :: struct {
 }
 
 // Bytes of coded body read from the wire per decoder step.
-@(private)
 H1_ENCODED_BYTES :: 16 * mem.Kilobyte
 
 // Checks request as h1_exchange_begin would encode it, without a buffer: the
@@ -682,7 +680,6 @@ h1_exchange_read :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 // Body_Decoder, which bounds the decoded size by max_decoded_bytes. The body
 // ends when the decoder and the framing both ended; bytes after the coded
 // body are an error.
-@(private)
 h1_exchange_decode :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	stalls := 0
 
@@ -761,10 +758,8 @@ h1_exchange_decode :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 
 // Steps in one read that may take no input and give no output before the
 // decoder counts as stuck.
-@(private)
 H1_DECODE_STALLS :: 64
 
-@(private)
 h1_exchange_decode_fail :: proc(x: ^H1_Exchange, failure: Coding_Decode_Error) -> Error {
 	if x._decode_failure == .None {
 		x._decode_failure = failure
@@ -774,7 +769,6 @@ h1_exchange_decode_fail :: proc(x: ^H1_Exchange, failure: Coding_Decode_Error) -
 }
 
 // Reads de-chunked body bytes as they travel into buffer.
-@(private)
 h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	if x._body_done {
 		return 0, .EOF
@@ -975,7 +969,6 @@ h1_exchange_wait :: proc(x: ^H1_Exchange) -> Error {
 
 // True while the request body is still to come from the caller: some of a
 // Content-Length body, or a chunked body not yet ended.
-@(private)
 h1_exchange_body_pending :: proc(x: ^H1_Exchange) -> bool {
 	return !x._request_finished && !x._ending && (x._chunked || x._body_sent != x._content_length)
 }
@@ -992,7 +985,6 @@ h1_exchange_reusable :: proc(x: ^H1_Exchange) -> bool {
 // (an early final response). What is left on the connection is then only what
 // the client sent and the server has not read, which a graceful close
 // protects; a response not read to its end is dropped by aborting instead.
-@(private)
 h1_exchange_response_complete :: proc(x: ^H1_Exchange) -> bool {
 	return(
 		h1_exchange_valid(x) &&
@@ -1006,7 +998,6 @@ h1_exchange_response_complete :: proc(x: ^H1_Exchange) -> bool {
 // Whether a 101's fields switch protocols: a nonempty Upgrade field and a
 // Connection field that lists "upgrade" (RFC 9110 section 7.8). Which
 // protocol it names is the caller's to check.
-@(private)
 h1_response_switches :: proc(headers: []http.Header) -> bool {
 	upgrade, listed := false, false
 
@@ -1034,7 +1025,6 @@ h1_response_switches :: proc(headers: []http.Header) -> bool {
 // within it: the connection may then carry another exchange. Never waits: a
 // read that finds nothing ends the drain. A body that ends at the close, a
 // failed or unfinished exchange, or one that cannot be reused is not drained.
-@(private)
 h1_exchange_drain :: proc(x: ^H1_Exchange) -> bool {
 	if !h1_exchange_valid(x) { return false }
 	if x._error != nil { return false }
@@ -1153,12 +1143,10 @@ h1_exchange_destroy :: proc(x: ^H1_Exchange) {
 	x^ = {}
 }
 
-@(private)
 h1_exchange_valid :: proc(x: ^H1_Exchange) -> bool {
 	return x != nil && x._self == x
 }
 
-@(private)
 h1_client_config :: proc(r: ^Runtime, config: H1_Exchange_Config) -> (H1_Exchange_Config, bool) {
 	result := config
 
@@ -1206,7 +1194,6 @@ h1_client_config :: proc(r: ^Runtime, config: H1_Exchange_Config) -> (H1_Exchang
 
 // The profile a request is encoded with: Upgrade when it carries an Upgrade
 // field, else close or keep-alive.
-@(private)
 h1_request_profile :: proc(request: ^http.Request, close: bool) -> v1.Request_Profile {
 	for header in request.headers {
 		if http.ascii_equal_fold(header.name, "Upgrade") {
@@ -1219,7 +1206,6 @@ h1_request_profile :: proc(request: ^http.Request, close: bool) -> v1.Request_Pr
 
 // Writes what is left of the request head. .Pending when the Stream took no
 // more.
-@(private)
 h1_exchange_flush :: proc(x: ^H1_Exchange) -> Error {
 	for x._out_at < x._out_used {
 		n, error := stream_write(x._stream, x._out[x._out_at:x._out_used], x._config.deadline)
@@ -1248,7 +1234,6 @@ h1_exchange_flush :: proc(x: ^H1_Exchange) -> Error {
 }
 
 // The free tail of _out, after what is still to write moved to its start.
-@(private)
 h1_exchange_out_room :: proc(x: ^H1_Exchange) -> []u8 {
 	if x._out_at > 0 {
 		x._out_used = copy(x._out, x._out[x._out_at:x._out_used])
@@ -1260,7 +1245,6 @@ h1_exchange_out_room :: proc(x: ^H1_Exchange) -> []u8 {
 
 // Encodes request's head: with Content-Length (content_length; -1 is
 // request.body's own length), or chunked for a body of unknown length.
-@(private)
 h1_request_encode :: proc(
 	dst: []u8,
 	request: ^http.Request,
@@ -1281,7 +1265,6 @@ h1_request_encode :: proc(
 
 // While the request is still going out: true once a final response head has
 // arrived, which stops the upload.
-@(private)
 h1_exchange_early :: proc(x: ^H1_Exchange) -> bool {
 	if x._have_head {
 		return x._early
@@ -1318,7 +1301,6 @@ h1_exchange_early :: proc(x: ^H1_Exchange) -> bool {
 // upload waiting for its body), so no write will see a TCP end or failure:
 // the head read takes it instead, and the exchange fails with
 // { .Network_Error, Unexpected_EOF } or the read's error.
-@(private)
 h1_exchange_probe :: proc(x: ^H1_Exchange, idle := false) -> bool {
 	if x._have_head || x._request_bytes == 0 {
 		return x._early
@@ -1355,7 +1337,6 @@ h1_exchange_probe :: proc(x: ^H1_Exchange, idle := false) -> bool {
 }
 
 // Reads from the Stream into buffer, counting what arrived.
-@(private)
 h1_exchange_read_input :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 	n, error := stream_read(x._stream, buffer, x._config.deadline)
 
@@ -1387,7 +1368,6 @@ h1_exchange_read_input :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 
 // Decodes the next response head from what was read, reading more when it is
 // incomplete. decoded: the final head is set. A 1xx is skipped.
-@(private)
 h1_exchange_decode_head :: proc(x: ^H1_Exchange) -> (decoded: bool, error: Error) {
 	for {
 		available := x._in[x._in_at:x._in_used]
@@ -1458,7 +1438,6 @@ h1_exchange_decode_head :: proc(x: ^H1_Exchange) -> (decoded: bool, error: Error
 
 // Takes the final head: a copy the response borrows, its framing, limits and
 // coding, and whether the connection may be reused after it.
-@(private)
 h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 	rejected := budget_rejections(x._allocator)
 	copied, allocation := make([]u8, len(raw), x._allocator)
@@ -1602,7 +1581,6 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 
 // The body ended. Bytes after it belong to no exchange: the Stream is not
 // reused, unless a 101 handed them to the next protocol.
-@(private)
 h1_exchange_body_end :: proc(x: ^H1_Exchange) {
 	x._body_done = true
 	if x._in_at < x._in_used && !x._upgraded {
@@ -1613,14 +1591,12 @@ h1_exchange_body_end :: proc(x: ^H1_Exchange) {
 // Records a failure: sticky, and the exchange is not reusable.
 // Keeps the budget's reason for the exchange's first failure, if it is the
 // one a refusal ends it with (h1_exchange_failure).
-@(private)
 h1_exchange_refused :: proc(x: ^H1_Exchange, refusal: budget.Scope_Error) {
 	if x._error == nil && x._budget_failure == .None {
 		x._budget_failure = refusal
 	}
 }
 
-@(private)
 h1_exchange_fail :: proc(x: ^H1_Exchange, error: Error, failure: http.Error) -> Error {
 	if x._error == nil {
 		x._error = error
@@ -1635,7 +1611,6 @@ h1_exchange_fail :: proc(x: ^H1_Exchange, error: Error, failure: http.Error) -> 
 	return x._error
 }
 
-@(private)
 h1_io_failure :: proc(error: Error) -> http.Error {
 	if is_timeout(error) {
 		return .Deadline_Failed
@@ -1644,7 +1619,6 @@ h1_io_failure :: proc(error: Error) -> http.Error {
 	return .IO_Failed
 }
 
-@(private)
 h1_exchange_free :: proc(x: ^H1_Exchange) {
 	allocator := x._allocator
 

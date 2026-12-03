@@ -18,7 +18,6 @@ import Sec "core:sys/darwin/Security"
 // is added, and one they Deny is removed, from the anchors too, whatever
 // another domain says. See darwin_trust_settings_result for how one
 // certificate's settings combine.
-@(private)
 cert_pool_load_darwin :: proc(pool: ^Cert_Pool) -> Error {
 	if pool == nil || pool.count != 0 || pool.allocator.procedure != nil {
 		return .Invalid_State
@@ -52,7 +51,6 @@ cert_pool_load_darwin :: proc(pool: ^Cert_Pool) -> Error {
 	return {}
 }
 
-@(private)
 cert_pool_consume_certificates :: proc(pool: ^Cert_Pool, certificates: CF.ArrayRef, denied: [][]u8 = nil) -> bool {
 	if certificates == nil {
 		return false
@@ -97,7 +95,6 @@ cert_pool_consume_certificates :: proc(pool: ^Cert_Pool, certificates: CF.ArrayR
 	return admitted
 }
 
-@(private)
 cert_pool_load_anchor_certificates :: proc(pool: ^Cert_Pool, denied: [][]u8 = nil) -> bool {
 	anchors: CF.ArrayRef
 	status := Sec.SecTrustCopyAnchorCertificates(&anchors)
@@ -111,7 +108,6 @@ cert_pool_load_anchor_certificates :: proc(pool: ^Cert_Pool, denied: [][]u8 = ni
 
 // One trust setting (a dictionary of a certificate's trust settings array),
 // reduced to what the decision reads.
-@(private)
 Darwin_Trust_Setting :: struct {
 	// kSecTrustSettingsPolicy names a policy other than SSL (or one whose
 	// properties cannot be read).
@@ -130,7 +126,6 @@ Darwin_Trust_Setting :: struct {
 // counts, except that Deny stops the walk. None that applies is Unspecified.
 // (Apple's SecTrustSettingsCopyTrustSettings documentation; Go's
 // sslTrustSettingsResult.)
-@(private)
 darwin_trust_settings_result :: proc(settings: []Darwin_Trust_Setting) -> Sec.SecTrustSettingsResult {
 	if len(settings) == 0 {
 		return .TrustRoot
@@ -156,7 +151,6 @@ darwin_trust_settings_result :: proc(settings: []Darwin_Trust_Setting) -> Sec.Se
 	return result
 }
 
-@(private)
 Darwin_Trust_Decision :: enum {
 	Ignore,
 	Trust,
@@ -169,7 +163,6 @@ Darwin_Trust_Decision :: enum {
 // certificates; the latter can only be applied to non-root certificates");
 // a certificate whose names could not be compared is ignored for both.
 // Unspecified means trusted through a chain only, and adds nothing.
-@(private)
 darwin_trust_decision :: proc(
 	result: Sec.SecTrustSettingsResult,
 	self_signed: bool,
@@ -189,13 +182,11 @@ darwin_trust_decision :: proc(
 
 // DER copies of the certificates the admin and user trust settings add and
 // remove.
-@(private)
 Darwin_Trust_Lists :: struct {
 	trusted: [dynamic][]u8,
 	denied:  [dynamic][]u8,
 }
 
-@(private)
 darwin_trust_lists_destroy :: proc(lists: ^Darwin_Trust_Lists) {
 	for der in lists.trusted {
 		delete(der)
@@ -210,7 +201,6 @@ darwin_trust_lists_destroy :: proc(lists: ^Darwin_Trust_Lists) {
 	lists^ = {}
 }
 
-@(private)
 darwin_der_listed :: proc(list: [][]u8, der: []u8) -> bool {
 	for listed in list {
 		if bytes.equal(listed, der) {
@@ -221,7 +211,6 @@ darwin_der_listed :: proc(list: [][]u8, der: []u8) -> bool {
 	return false
 }
 
-@(private)
 darwin_pool_holds :: proc(pool: ^Cert_Pool, der: []u8) -> bool {
 	for i in 0 ..< pool.count {
 		if bytes.equal(pool.owned[i], der) || bytes.equal(pool.certificates[i].raw, der) {
@@ -232,7 +221,6 @@ darwin_pool_holds :: proc(pool: ^Cert_Pool, der: []u8) -> bool {
 	return false
 }
 
-@(private)
 darwin_trust_lists_push :: proc(lists: ^Darwin_Trust_Lists, decision: Darwin_Trust_Decision, source: []u8) -> Error {
 	der, allocation_error := make([]u8, len(source))
 
@@ -253,7 +241,6 @@ darwin_trust_lists_push :: proc(lists: ^Darwin_Trust_Lists, decision: Darwin_Tru
 }
 
 // Sorts the certificates that carry trust settings in domain into lists.
-@(private)
 darwin_trust_lists_collect :: proc(lists: ^Darwin_Trust_Lists, domain: Sec.SecTrustSettingsDomain) -> Error {
 	certificates: CF.ArrayRef
 	if Sec.SecTrustSettingsCopyCertificates(domain, &certificates) != 0 || certificates == nil {
@@ -301,7 +288,6 @@ darwin_trust_lists_collect :: proc(lists: ^Darwin_Trust_Lists, domain: Sec.SecTr
 // The SSL trust result of certificate: the user domain's settings when it
 // has any, else the admin domain's ("user trust settings overrule admin trust
 // settings"), else Unspecified.
-@(private)
 darwin_ssl_trust_result :: proc(certificate: Sec.SecCertificateRef) -> Sec.SecTrustSettingsResult {
 	settings: CF.ArrayRef
 	status := Sec.SecTrustSettingsCopyTrustSettings(certificate, .User, &settings)
@@ -342,7 +328,6 @@ darwin_ssl_trust_result :: proc(certificate: Sec.SecCertificateRef) -> Sec.SecTr
 
 // Reads one trust settings dictionary. Something that is not one applies to
 // no policy.
-@(private)
 darwin_trust_setting_read :: proc(item: rawptr) -> (setting: Darwin_Trust_Setting) {
 	if item == nil || CF.GetTypeID(item) != CF.DictionaryGetTypeID() {
 		setting.other_policy = true
@@ -370,7 +355,6 @@ darwin_trust_setting_read :: proc(item: rawptr) -> (setting: Darwin_Trust_Settin
 	return
 }
 
-@(private)
 darwin_policy_is_ssl :: proc(policy: rawptr) -> bool {
 	if policy == nil || CF.GetTypeID(policy) != Sec.SecPolicyGetTypeID() {
 		return false
@@ -393,7 +377,6 @@ darwin_policy_is_ssl :: proc(policy: rawptr) -> bool {
 
 // Whether certificate's normalized subject equals its normalized issuer, and
 // whether the two could be read at all.
-@(private)
 darwin_certificate_self_signed :: proc(certificate: Sec.SecCertificateRef) -> (self_signed, known: bool) {
 	subject_error, issuer_error: CF.ErrorRef
 	subject := Sec.SecCertificateCopyNormalizedSubjectContent(certificate, &subject_error)
@@ -412,7 +395,6 @@ darwin_certificate_self_signed :: proc(certificate: Sec.SecCertificateRef) -> (s
 	return bool(CF.Equal(cast(CF.TypeRef)subject, cast(CF.TypeRef)issuer)), true
 }
 
-@(private)
 cert_pool_load_system_keychain :: proc(pool: ^Cert_Pool, denied: [][]u8 = nil) -> bool {
 	keychain: Sec.SecKeychainRef
 	opened := Sec.SecKeychainOpen(

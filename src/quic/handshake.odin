@@ -435,7 +435,6 @@ handshake_discard_handshake_keys :: proc(h: ^Handshake) -> Session_Error {
 	return .None
 }
 
-@(private)
 handshake_release_client_flight :: proc(h: ^Handshake) {
 	if h == nil {
 		return
@@ -476,7 +475,6 @@ handshake_confirm_one_rtt :: proc(h: ^Handshake) -> Session_Error {
 	return .None
 }
 
-@(private)
 handshake_one_rtt_ready :: proc(h: ^Handshake) -> Session_Error {
 	if h == nil || h.failed {
 		return .Discarded
@@ -641,13 +639,11 @@ handshake_header_protection_remove :: proc(
 	return handshake_header_protection(h, packet, level, destination_id_len, true, implementation)
 }
 
-@(private)
 Direction_Keys :: struct {
 	initial: ^Initial_Keys,
 	packet:  ^Packet_Keys,
 }
 
-@(private)
 handshake_direction_keys :: proc(
 	h: ^Handshake,
 	level: Encryption_Level,
@@ -706,7 +702,6 @@ handshake_direction_keys :: proc(
 	return {}, .Invalid_Header
 }
 
-@(private)
 handshake_header_protection :: proc(
 	h: ^Handshake,
 	packet: []u8,
@@ -741,7 +736,6 @@ handshake_header_protection :: proc(
 	return header_protection_apply(packet, keys.packet, kind, destination_id_len, implementation)
 }
 
-@(private)
 quic_server_resumed :: proc(hello: []u8) -> bool {
 	parameters, e := tls.server_hello_decode(hello, true)
 
@@ -764,10 +758,6 @@ Crypto_Error :: enum {
 	Coverage_Required,
 }
 
-Crypto_Span :: struct {
-	start, end: int,
-}
-
 // buf and optional external coverage are borrowed. Inline coverage is a value,
 // never a self-referential slice. Use clone for an independent transactional
 // preview: copying only buf would alias external coverage supplied by a caller.
@@ -788,12 +778,10 @@ crypto_reassembly_coverage_size :: proc(storage_bytes: int) -> int {
 	return storage_bytes / 8 + int(storage_bytes % 8 != 0)
 }
 
-@(private)
 crypto_reassembly_state_bytes :: proc(r: ^Crypto_Reassembly) -> []u8 {
 	return (cast([^]u8)r)[:size_of(Crypto_Reassembly)]
 }
 
-@(private)
 crypto_reassembly_coverage :: proc(r: ^Crypto_Reassembly) -> []u8 {
 	count := crypto_reassembly_coverage_size(len(r.buf))
 
@@ -931,7 +919,6 @@ crypto_reassembly_clone :: proc(dst, source: ^Crypto_Reassembly, storage: []u8, 
 	return .None
 }
 
-@(private)
 crypto_coverage_has :: proc(bits: []u8, offset: int) -> bool {
 	return bits[offset / 8] & (u8(1) << uint(offset % 8)) != 0
 }

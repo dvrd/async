@@ -1,4 +1,3 @@
-#+private
 package tls
 
 import "base:runtime"
@@ -23,10 +22,7 @@ TLS13_PROTOCOL_VERSION : u16 : 0x0304
 
 TLS_RECORD_HEADER_SIZE :: 1 + 2 + 2
 
-TLS13_MAX_RECORD_SIZE   :: 1 << 14
-TLS13_AEAD_OVERHEAD     :: 1 + AEAD_TAG_SIZE
-TLS13_MAX_AEAD_OVERHEAD :: 255
-TLS13_MAX_PAYLOAD_SIZE  :: TLS13_MAX_RECORD_SIZE - TLS_RECORD_HEADER_SIZE
+TLS13_MAX_RECORD_SIZE :: 1 << 14
 
 RANDOM_SIZE            :: 32
 LEGACY_SESSION_ID_SIZE :: 32
@@ -422,7 +418,7 @@ alert_to_error :: proc(level: Alert_Level, alert: Alert_Description) -> Error {
 // alert as they arrived: a level that is neither warning nor fatal is a
 // decode error (RFC 8446 section 6), and a description this package has no
 // error for is an internal error.
-@(private, require_results)
+@(require_results)
 peer_alert_error :: proc(level, description: u8) -> Protocol_Error {
 	if level != u8(Alert_Level.Warning) && level != u8(Alert_Level.Fatal) {
 		return .Decode_Error
@@ -690,7 +686,6 @@ buffer_write_opaque_bytes :: proc(buf: ^Buffer, b: []byte, $LEN_BYTES: int) -> i
 AEAD_IV_SIZE  :: 12
 AEAD_TAG_SIZE :: 16
 
-@(private="file")
 ZEROES: [hash.MAX_DIGEST_SIZE]byte
 
 AEAD_REKEY_SEQ := #partial [aead.Algorithm]u64 {
@@ -812,14 +807,13 @@ clear_handshake_keys :: proc(keys: ^Handshake_Keys) {
 }
 
 update_handshake_keys :: proc(keys: ^Handshake_Keys, entropy: []byte) {
-	LABEL_DERIVED :: []byte{ 'd', 'e', 'r', 'i', 'v', 'e', 'd' }
+	LABEL_DERIVED :: "derived"
 
 	secret := handshake_keys_secret(keys)
 	empty_transcript_hash := keys.zero_hash[:len(secret)]
 
 	// secret = Derive-Secret(secret, "derived", "")
-	err := hkdf_expand_label(keys.hash, secret, LABEL_DERIVED, empty_transcript_hash, secret)
-	ensure(err == nil, "tls: HKDF-Expand-Label failed")
+	schedule_expand(keys.hash, secret, LABEL_DERIVED, empty_transcript_hash, secret)
 
 	// secret = HKDF-Extract(secret, entropy)
 	hkdf.extract(keys.hash, secret, entropy, secret)
@@ -883,44 +877,9 @@ update_handshake_keys_ephemeral :: proc(
 	return true
 }
 
-@(require_results, private="file")
+@(require_results)
 handshake_keys_secret :: proc(keys: ^Handshake_Keys) -> []byte {
 	return keys.secret[:hash.DIGEST_SIZES[keys.hash]]
-}
-
-@(require_results, private="file")
-hkdf_expand_label :: proc(
-	hash_algo: hash.Algorithm,
-	secret:    []byte,
-	label:     []byte,
-	ctx:       []byte,
-	dst:       []byte,
-) -> Error {
-	PREFIX_LABEL :: []byte{ 't', 'l', 's', '1', '3', ' ' }
-	MAX_LABEL_SIZE :: 2 + 1 + 255 + 1 + 255
-
-	hkdf_label_buf: [MAX_LABEL_SIZE]byte
-	buf: Buffer
-	buffer_init(&buf, hkdf_label_buf[:])
-	defer buffer_sanitize(&buf)
-
-	buffer_write_u16(&buf, u16(len(dst))) or_return
-
-	l := len(PREFIX_LABEL) + len(label)
-
-	if l > int(max(u8)) {
-		return io.Error.Short_Buffer
-	}
-
-	buffer_write_u8(&buf, u8(l)) or_return
-	buffer_write_bytes(&buf, PREFIX_LABEL) or_return
-	buffer_write_bytes(&buf, label) or_return
-
-	buffer_write_opaque_bytes(&buf, ctx, 1) or_return
-
-	hkdf.expand(hash_algo, secret, buffer_bytes(&buf), dst)
-
-	return nil
 }
 
 Aead_State :: struct {
@@ -957,8 +916,8 @@ init_connection_secrets :: proc(
 	client_random:        []byte,
 	unsafe_secret_logger: ^os.File = nil,
 ) {
-	LABEL_CLIENT :: []byte{ 'c', ' ', 'h', 's', ' ', 't', 'r', 'a', 'f', 'f', 'i', 'c' }
-	LABEL_SERVER :: []byte{ 's', ' ', 'h', 's', ' ', 't', 'r', 'a', 'f', 'f', 'i', 'c' }
+	LABEL_CLIENT :: "c hs traffic"
+	LABEL_SERVER :: "s hs traffic"
 
 	secrets.hash = handshake_keys.hash
 	secrets.aead = aead_algo
@@ -974,23 +933,20 @@ init_connection_secrets :: proc(
 	secret_client := secrets.client_secret[:hash_len]
 	secret_server := secrets.server_secret[:hash_len]
 
-	err := hkdf_expand_label(
+	schedule_expand(
 		secrets.hash,
 		handshake_keys_secret(handshake_keys),
 		LABEL_CLIENT,
 		transcript_hash,
 		secret_client,
 	)
-	ensure(err == nil, "tls: HKDF-Expand-Label failed")
-
-	err = hkdf_expand_label(
+	schedule_expand(
 		secrets.hash,
 		handshake_keys_secret(handshake_keys),
 		LABEL_SERVER,
 		transcript_hash,
 		secret_server,
 	)
-	ensure(err == nil, "tls: HKDF-Expand-Label failed")
 
 	if client_random != nil || unsafe_secret_logger != nil {
 		ensure(len(client_random) == RANDOM_SIZE, "tls: invalid client_random")
@@ -1030,8 +986,8 @@ finished_connection_secrets :: proc(
 	handshake_keys: ^Handshake_Keys,
 	running_hash:   ^hash.Context,
 ) {
-	LABEL_CLIENT :: []byte{ 'c', ' ', 'a', 'p', ' ', 't', 'r', 'a', 'f', 'f', 'i', 'c' }
-	LABEL_SERVER :: []byte{ 's', ' ', 'a', 'p', ' ', 't', 'r', 'a', 'f', 'f', 'i', 'c' }
+	LABEL_CLIENT :: "c ap traffic"
+	LABEL_SERVER :: "s ap traffic"
 
 	hash_len := hash.DIGEST_SIZES[secrets.hash]
 	zeroes := ZEROES[:hash_len]
@@ -1046,23 +1002,20 @@ finished_connection_secrets :: proc(
 	secret_client := secrets.client_secret[:hash_len]
 	secret_server := secrets.server_secret[:hash_len]
 
-	err := hkdf_expand_label(
+	schedule_expand(
 		secrets.hash,
 		handshake_keys_secret(handshake_keys),
 		LABEL_CLIENT,
 		transcript_hash,
 		secret_client,
 	)
-	ensure(err == nil, "tls: HKDF-Expand-Label failed")
-
-	err = hkdf_expand_label(
+	schedule_expand(
 		secrets.hash,
 		handshake_keys_secret(handshake_keys),
 		LABEL_SERVER,
 		transcript_hash,
 		secret_server,
 	)
-	ensure(err == nil, "tls: HKDF-Expand-Label failed")
 
 	secrets.client_aead.gen = 0
 	secrets.server_aead.gen = 0
@@ -1103,7 +1056,7 @@ update_connection_secret :: proc(
 	secrets: ^Connection_Secrets,
 	is_send: bool,
 ) {
-	LABEL_UPDATE :: []byte{ 't', 'r', 'a', 'f', 'f', 'i', 'c', ' ', 'u', 'p', 'd' }
+	LABEL_UPDATE :: "traffic upd"
 
 	hash_len := hash.DIGEST_SIZES[secrets.hash]
 
@@ -1115,14 +1068,13 @@ update_connection_secret :: proc(
 		secret = is_send ? secrets.server_secret[:hash_len] : secrets.client_secret[:hash_len]
 	}
 
-	err := hkdf_expand_label(
+	schedule_expand(
 		secrets.hash,
 		secret,
 		LABEL_UPDATE,
 		nil,
 		secret,
 	)
-	ensure(err == nil, "tls: HKDF-Expand-Label failed")
 
 	update_connection_aead(secrets, is_send == secrets.is_client)
 }
@@ -1141,24 +1093,22 @@ update_connection_aead :: proc(
 	aead_state := is_client ? &secrets.client_aead : &secrets.server_aead
 	secret := is_client ? secrets.client_secret[:hash_len] : secrets.server_secret[:hash_len]
 
-	err := hkdf_expand_label(
+	schedule_expand(
 		secrets.hash,
 		secret,
-		[]byte{ 'k', 'e', 'y' },
+		"key",
 		nil,
 		key,
 	)
-	ensure(err == nil, "tls: HKDF-Expand-Label failed")
 	aead.init(&aead_state.ctx, secrets.aead, key)
 
-	err = hkdf_expand_label(
+	schedule_expand(
 		secrets.hash,
 		secret,
-		[]byte{ 'i', 'v', },
+		"iv",
 		nil,
 		aead_state.iv[:],
 	)
-	ensure(err == nil, "tls: HKDF-Expand-Label failed")
 
 	if secrets.unsafe_secret_logger != nil && debug_log {
 		random_hex := hex.encode(secrets.client_random[:], secrets.allocator)
@@ -1201,14 +1151,13 @@ derive_connection_finished :: proc(secrets: ^Connection_Secrets, transcript_hash
 	key := tmp[:hash_len]
 	secret := is_client ? secrets.client_secret[:hash_len] : secrets.server_secret[:hash_len]
 
-	err := hkdf_expand_label(
+	schedule_expand(
 		secrets.hash,
 		secret,
-		[]byte{ 'f', 'i', 'n', 'i', 's', 'h', 'e', 'd' },
+		"finished",
 		nil,
 		key,
 	)
-	ensure(err == nil, "tls: HKDF-Expand-Label failed")
 
 	hash.final(transcript_hash, dst, true)
 	hmac.sum(secrets.hash, dst, dst, key)

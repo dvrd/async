@@ -1,7 +1,6 @@
-#+private
 /*
 One generation of a Certificate: an immutable, bounded parse of a chain and its
-RSA or P-256 key. No transport or file I/O. Private: a handshake reaches it
+RSA or P-256 key. No transport or file I/O. A handshake reaches it
 through the lease that pins it (certificate.odin).
 */
 package tls
@@ -31,15 +30,12 @@ Credential_Storage_Usage :: struct {
 	retained_bytes, peak_bytes: int,
 }
 
-@(private)
 CREDENTIAL_MAX_CERTIFICATES :: 16
-@(private)
 Credential_Allocation :: struct {
 	pointer:         rawptr,
 	size, alignment: int,
 }
 
-@(private)
 Credential_Owner :: struct {
 	backing:                      mem.Allocator,
 	limits:                       Credential_Limits,
@@ -55,7 +51,6 @@ Credential_Owner :: struct {
 	count:                        int,
 }
 
-@(private)
 credential_limits_normalize :: proc(limits: Credential_Limits) -> (Credential_Limits, bool) {
 	out := limits
 	defaults := Credential_Limits{ 16, 1 << 20, 2 << 20, 96 << 10, 4 << 20 }
@@ -323,7 +318,6 @@ credential_check_client_leaf :: proc(credential: ^Credential, now: time.Time) ->
  return credential_check_leaf_usage(credential,now,.Client_Auth)
 }
 
-@(private)
 credential_check_leaf_usage :: proc(credential: ^Credential, now: time.Time, usage:x509.EKU_Bit) -> Error {
 	if credential == nil {
 		return .Invalid_Handle
@@ -419,7 +413,6 @@ credential_sign_digest_pss_sha256 :: proc(
 // credential_block_opens_input reports whether the first line of input is the BEGIN
 // boundary of the decoded block. pem.decode skips malformed BEGIN lines in
 // front of a valid block; a credential must not accept such input.
-@(private)
 credential_block_opens_input :: proc(input: []u8, label: string) -> bool {
 	end := 0
 
@@ -437,7 +430,6 @@ credential_block_opens_input :: proc(input: []u8, label: string) -> bool {
 	return line[:len(prefix)] == prefix && line[len(prefix):][:len(label)] == label && line[len(prefix) + len(label):] == suffix
 }
 
-@(private)
 credential_trim_whitespace :: proc(data: []u8) -> []u8 {
 	start, end := 0, len(data)
 
@@ -446,7 +438,6 @@ credential_trim_whitespace :: proc(data: []u8) -> []u8 {
 	return data[start:end]
 }
 
-@(private)
 credential_overlaps :: proc(a: rawptr, an: int, b: rawptr, bn: int) -> bool {
 	if an <= 0 || bn <= 0 {
 		return false
@@ -461,7 +452,6 @@ credential_overlaps :: proc(a: rawptr, an: int, b: rawptr, bn: int) -> bool {
 	return x - y < uintptr(bn)
 }
 
-@(private)
 credential_allocation_error :: proc(owner: ^Credential_Owner, fallback: Error) -> Error {
 	if owner.limit_hit {
 		return .Storage_Limit
@@ -474,7 +464,6 @@ credential_allocation_error :: proc(owner: ^Credential_Owner, fallback: Error) -
 	return fallback
 }
 
-@(private)
 credential_is_whitespace :: proc(b: u8) -> bool { return b == 32 || b == 9 || b == 13 || b == 10 }
 
 // Parsed construction-time metadata by value; never exposes mutable X509/key storage.
@@ -493,19 +482,15 @@ credential_certificate_algorithms :: proc(credential: ^Credential, index: int) -
 	return { cert.signature_algorithm, cert.public_key_algorithm }, nil
 }
 
-@(private)
 CREDENTIAL_EC_KEY_OID :: []u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1 }
 
-@(private)
 CREDENTIAL_P256_OID :: []u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7 }
 
-@(private)
 CREDENTIAL_RSA_KEY_OID :: []u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1 }
 
 // Narrow allocation-free import; caller's unpublished owner is wiped on failure.
 // SEC1 requires named P-256 parameters; PKCS8 supplies them in AlgorithmIdentifier.
 // If an inner curve/public point is present it must agree, never override policy.
-@(private)
 credential_parse_key :: proc(owner: ^Credential_Owner, label: string, der: []u8) -> Error {
 	if label == "RSA PRIVATE KEY" {
 		if x509.parse_pkcs1_rsa(&owner.key, der).kind != .None {
@@ -582,7 +567,6 @@ credential_parse_key :: proc(owner: ^Credential_Owner, label: string, der: []u8)
 	return credential_parse_ec_key(owner, encoded, true)
 }
 
-@(private)
 credential_finish_rsa_key :: proc(owner: ^Credential_Owner) -> Error {
 	modulus: [512]u8
 	n := rsa.private_key_n(&owner.key, modulus[:])
@@ -595,7 +579,6 @@ credential_finish_rsa_key :: proc(owner: ^Credential_Owner) -> Error {
 	return nil
 }
 
-@(private)
 credential_parse_ec_key :: proc(owner: ^Credential_Owner, der: []u8, outer_p256: bool) -> Error {
 	if len(der) > 512 {
 		return .Input_Limit
@@ -792,7 +775,6 @@ credential_sign_sha256 :: proc(credential: ^Credential, scheme: Credential_Signa
 }
 
 // Free the whole granted range, including abnormal allocator returns.
-@(private)
 credential_wipe_grant :: proc(allocator: mem.Allocator, grant: []u8, alignment: int) {
 	if raw_data(grant) == nil {
 		return
@@ -802,7 +784,6 @@ credential_wipe_grant :: proc(allocator: mem.Allocator, grant: []u8, alignment: 
 	_, _ = allocator.procedure(allocator.data, .Free, 0, alignment, raw_data(grant), len(grant))
 }
 
-@(private)
 credential_allocation_release :: proc(owner: ^Credential_Owner, a: ^Credential_Allocation) {
 	credential_wipe_grant(owner.backing, (cast([^]u8)a.pointer)[:a.size], a.alignment)
 	owner.used -= a.size
@@ -811,7 +792,6 @@ credential_allocation_release :: proc(owner: ^Credential_Owner, a: ^Credential_A
 
 // Fixed metadata lives inside the prepaid owner. Resize charges the overlap
 // before wiping/freeing the old grant; parser temporaries share the same budget.
-@(private)
 credential_budget_proc :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,

@@ -21,7 +21,6 @@ SERVER_ASYNC_MAX_OWNED_BYTES :: 256 * 1024
 // ignored here: its tickets resume and allow no early data.
 SERVER_SKIPPED_EARLY_DATA_MAX :: 16384
 
-@(private)
 Server_Async_Init_Error :: enum {
 	None,
 	Invalid_Owner,
@@ -82,7 +81,6 @@ Server_Async_Send :: enum {
 	Fatal_Alert,
 }
 
-@(private)
 Server_Async_Keys :: struct {
 	read, write: Record_Protection,
 	// Application traffic secrets of the negotiated suite, in upstream's
@@ -158,10 +156,8 @@ Server_Async_Conn :: struct {
 	_tickets:                                                           Server_Ticket_Config,
 }
 
-@(private)
 server_async_valid :: proc(s: ^Server_Async_Conn) -> bool { return s != nil && s._self == s }
 
-@(private)
 engine_server_async_server :: proc(
 	s: ^Server_Async_Conn,
 	transport: net.Async_Connection,
@@ -284,7 +280,6 @@ engine_server_async_server :: proc(
 	return .None
 }
 
-@(private)
 engine_server_async_handshake :: proc(
 	s: ^Server_Async_Conn,
 	op: ^Server_Async_Handshake_Operation,
@@ -328,7 +323,6 @@ engine_server_async_handshake :: proc(
 	return {}
 }
 
-@(private)
 engine_server_async_cancel_handshake :: proc(s: ^Server_Async_Conn) -> net.Network_Error {
 	if !server_async_valid(s) {
 		return net.Connection_Error.Invalid_Connection
@@ -365,7 +359,6 @@ server_async_connection_state :: proc(s: ^Server_Async_Conn) -> Connection_State
 	}
 }
 
-@(private)
 engine_server_async_failure :: proc(s: ^Server_Async_Conn) -> Error {
 	if !server_async_valid(s) {
 		return .Invalid_State
@@ -386,7 +379,6 @@ server_async_stats :: proc(s: ^Server_Async_Conn) -> Server_Async_Stats {
 
 // Bounded control request, serialized with all record writes. Completion/error
 // belongs to the connection; this does not borrow an operation or caller bytes.
-@(private)
 engine_server_async_key_update :: proc(s: ^Server_Async_Conn, request_peer := false) -> net.Network_Error {
 	if !server_async_valid(s) || s._phase != .Established {
 		return net.Connection_Error.Invalid_Connection
@@ -413,7 +405,6 @@ engine_server_async_key_update :: proc(s: ^Server_Async_Conn, request_peer := fa
 	return {}
 }
 
-@(private)
 server_async_allocator :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -461,7 +452,6 @@ server_async_allocator :: proc(
 	}
 }
 
-@(private)
 server_async_grant :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int, alignment := 1) -> bool {
 	if len(slot^) != 0 {
 		return true
@@ -478,7 +468,6 @@ server_async_grant :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int, alignm
 	return true
 }
 
-@(private)
 server_async_free :: proc(s: ^Server_Async_Conn, slot: ^[]u8, alignment := 1) {
 	if raw_data(slot^) == nil {
 		return
@@ -488,12 +477,10 @@ server_async_free :: proc(s: ^Server_Async_Conn, slot: ^[]u8, alignment := 1) {
 	slot^ = nil
 }
 
-@(private)
 server_async_keys :: proc(s: ^Server_Async_Conn) -> ^Server_Async_Keys {
 	return cast(^Server_Async_Keys)raw_data(s._key_grant)
 }
 
-@(private)
 server_async_queue :: proc(s: ^Server_Async_Conn) {
 	if !s._queued && !s._abandoned {
 		s._queued = true
@@ -501,7 +488,6 @@ server_async_queue :: proc(s: ^Server_Async_Conn) {
 	}
 }
 
-@(private)
 server_async_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, detail: Error) {
 	if s._failure == nil {
 		s._failure = e
@@ -534,7 +520,6 @@ server_async_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, detail: E
 // alert, not a KeyUpdate; the read direction has its own key and sequence
 // number and keeps delivering plaintext until the peer closes, a read fails or
 // the caller closes. The application drive completes the pending write.
-@(private)
 server_async_write_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, detail: Error) {
 	if s._failure == nil && s._write_failure == nil {
 		s._write_failure, s._detail = e, detail
@@ -544,7 +529,6 @@ server_async_write_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, det
 	server_async_queue(s)
 }
 
-@(private)
 server_async_emit :: proc(s: ^Server_Async_Conn, kind: net.Async_Operation_Kind, e: net.Network_Error) {
 	op := s._read_op if kind == .Read else s._write_op
 
@@ -564,7 +548,6 @@ server_async_emit :: proc(s: ^Server_Async_Conn, kind: net.Async_Operation_Kind,
 	op.callback(op)
 }
 
-@(private)
 server_async_handshake_emit :: proc(s: ^Server_Async_Conn, e: net.Network_Error) {
 	op := s._handshake_op
 
@@ -577,7 +560,6 @@ server_async_handshake_emit :: proc(s: ^Server_Async_Conn, e: net.Network_Error)
 	op.callback(op)
 }
 
-@(private)
 server_async_submit :: proc(
 	data: rawptr,
 	op: ^net.Async_Operation,
@@ -652,7 +634,6 @@ server_async_submit :: proc(
 	return {}
 }
 
-@(private)
 server_async_cancel :: proc(data: rawptr, op: ^net.Async_Operation) -> net.Network_Error {
 	s := cast(^Server_Async_Conn)data
 
@@ -688,7 +669,6 @@ server_async_cancel :: proc(data: rawptr, op: ^net.Async_Operation) -> net.Netwo
 	return {}
 }
 
-@(private)
 server_async_pump :: proc(data: rawptr) {
 	s := cast(^Server_Async_Conn)data
 	s._queued = false
@@ -721,7 +701,6 @@ server_async_pump :: proc(data: rawptr) {
 	}
 }
 
-@(private)
 server_async_shutdown_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Server_Async_Conn)op.user_data
 	s._transport_closed = true
@@ -732,7 +711,6 @@ server_async_shutdown_done :: proc(op: ^net.Async_Operation) {
 	server_async_queue(s)
 }
 
-@(private)
 server_async_cleanup :: proc(s: ^Server_Async_Conn) {
 	if s._cleaned {
 		return
@@ -759,7 +737,6 @@ server_async_cleanup :: proc(s: ^Server_Async_Conn) {
 // failed and never will, this is the only way to erase the keys and return the
 // connection's memory. Accepted operations are dropped: their pending flags
 // are cleared and no callback runs, now or later.
-@(private)
 engine_server_async_abandon :: proc(s: ^Server_Async_Conn) {
 	if !server_async_valid(s) || s._abandoned {
 		return
@@ -794,7 +771,6 @@ engine_server_async_abandon :: proc(s: ^Server_Async_Conn) {
 	}
 }
 
-@(private)
 server_async_shutdown_drive :: proc(s: ^Server_Async_Conn) {
 	// Plaintext opened before the failure goes to the reader first; the next
 	// read gets the failure from server_async_submit.
@@ -886,7 +862,6 @@ server_async_shutdown_drive :: proc(s: ^Server_Async_Conn) {
 }
 
 // The alert a server sends for the failure that ended the connection.
-@(private)
 server_async_alert :: proc(detail: Error) -> u8 {
 	if alert, ok := server_peer_failure_alert(detail); ok {
 		return u8(alert)
@@ -921,7 +896,6 @@ server_async_alert :: proc(detail: Error) -> u8 {
 	return 80
 }
 
-@(private)
 server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 	if s._tx.pending || s._tx_done {
 		return
@@ -1179,7 +1153,6 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 
 // Drops the received record as skipped 0-RTT data. Past
 // SERVER_SKIPPED_EARLY_DATA_MAX the handshake fails with bad_record_mac.
-@(private)
 server_async_skip_early :: proc(s: ^Server_Async_Conn, header: Record_Header) -> bool {
 	// The header check refuses shorter records; no record lowers the count.
 	s._early_skipped += max(0, int(header.length) - GCM_TAG_SIZE - 1)
@@ -1192,7 +1165,6 @@ server_async_skip_early :: proc(s: ^Server_Async_Conn, header: Record_Header) ->
 	return true
 }
 
-@(private)
 server_async_receive_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Server_Async_Conn)op.user_data
 	remaining := 5 - s._rx_header_used if s._rx_into_header else s._rx_expected - s._rx_used
@@ -1220,7 +1192,6 @@ server_async_receive_done :: proc(op: ^net.Async_Operation) {
 	server_async_queue(s)
 }
 
-@(private)
 server_async_receive_error :: proc(s: ^Server_Async_Conn) -> bool {
 	e := s._rx_error
 
@@ -1252,7 +1223,6 @@ server_async_receive_error :: proc(s: ^Server_Async_Conn) -> bool {
 	return true
 }
 
-@(private)
 server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) -> (Record_Header, bool) {
 	if s._rx.pending {
 		return {}, false
@@ -1363,7 +1333,6 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 	return {}, false
 }
 
-@(private)
 // release: the buffers are given back (an established connection holds them
 // only while it uses them); the free zeroes them, so they are not zeroed here
 // first. Otherwise they are zeroed and kept.
@@ -1385,7 +1354,6 @@ server_async_record_consumed :: proc(s: ^Server_Async_Conn, keep_plain := false,
 	}
 }
 
-@(private)
 server_async_plain_consumed :: proc(s: ^Server_Async_Conn, release := false) {
 	if release {
 		server_async_free(s, &s._rx_plain)
@@ -1396,7 +1364,6 @@ server_async_plain_consumed :: proc(s: ^Server_Async_Conn, release := false) {
 	s._plain_at, s._plain_size = 0, 0
 }
 
-@(private)
 server_async_open :: proc(s: ^Server_Async_Conn) -> (TLS_Content_Type, []u8, bool) {
 	if !server_async_grant(s, &s._rx_plain, MAX_CIPHERTEXT_SIZE) {
 		return {}, nil, false
@@ -1412,7 +1379,6 @@ server_async_open :: proc(s: ^Server_Async_Conn) -> (TLS_Content_Type, []u8, boo
 	return kind, body, true
 }
 
-@(private)
 server_async_send_record :: proc(
 	s: ^Server_Async_Conn,
 	content: TLS_Content_Type,
@@ -1454,11 +1420,9 @@ server_async_send_record :: proc(
 }
 
 // The answer to a plaintext HTTP request on the TLS port (Record_Error.Plaintext_HTTP).
-@(private)
 SERVER_PLAINTEXT_HTTP_ANSWER :: "HTTP/1.0 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nClient sent an HTTP request to an HTTPS server.\n"
 
 // Sends bytes as they are, outside any record.
-@(private)
 server_async_send_raw :: proc(s: ^Server_Async_Conn, bytes: []u8, kind: Server_Async_Send, deadline: time.Time) -> bool {
 	if !server_async_grant(s, &s._tx_wire, RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE) {
 		return false
@@ -1469,7 +1433,6 @@ server_async_send_raw :: proc(s: ^Server_Async_Conn, bytes: []u8, kind: Server_A
 }
 
 // Writes the first n bytes of s._tx_wire.
-@(private)
 server_async_send_wire :: proc(s: ^Server_Async_Conn, n: int, kind: Server_Async_Send, deadline: time.Time) {
 	s._tx_kind, s._tx_size = kind, n
 	e := net.async_write(s._transport, &s._tx, s._tx_wire[:n], deadline_tick(deadline))
@@ -1484,14 +1447,12 @@ server_async_send_wire :: proc(s: ^Server_Async_Conn, n: int, kind: Server_Async
 	}
 }
 
-@(private)
 server_async_send_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Server_Async_Conn)op.user_data
 	s._tx_done = true
 	server_async_queue(s)
 }
 
-@(private)
 server_async_send_process :: proc(s: ^Server_Async_Conn) {
 	kind := s._tx_kind
 	s._tx_kind = .None
@@ -1572,7 +1533,6 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 }
 
 // Installs a handshake traffic secret of suite for one direction.
-@(private)
 server_async_install :: proc(
 	s: ^Server_Async_Conn,
 	direction: Server_Handshake_Direction,
@@ -1592,7 +1552,6 @@ server_async_install :: proc(
 
 // Keeps an application traffic secret for KeyUpdate. The client's secret
 // protects what this server reads.
-@(private)
 server_async_application_secret :: proc(
 	s: ^Server_Async_Conn,
 	direction: Server_Handshake_Direction,
@@ -1606,7 +1565,6 @@ server_async_application_secret :: proc(
 
 // Derives the keys of the current application secret of one direction
 // (upstream's update_connection_aead) and moves them into its protection.
-@(private)
 server_async_application_install :: proc(s: ^Server_Async_Conn, direction: Server_Handshake_Direction) {
 	keys := server_async_keys(s)
 
@@ -1623,7 +1581,6 @@ server_async_application_install :: proc(s: ^Server_Async_Conn, direction: Serve
 
 // KeyUpdate: the next generation of one direction (upstream's
 // update_connection_secret), installed at sequence zero.
-@(private)
 server_async_rotate :: proc(s: ^Server_Async_Conn, direction: Server_Handshake_Direction) {
 	keys := server_async_keys(s)
 	update_connection_secret(&keys.application, direction == .Write)
@@ -1635,7 +1592,6 @@ server_async_rotate :: proc(s: ^Server_Async_Conn, direction: Server_Handshake_D
 	}
 }
 
-@(private)
 server_async_post_handshake :: proc(s: ^Server_Async_Conn, body: []u8) -> bool {
 	for b, i in body {
 		if s._post_used >= 5 {
@@ -1672,7 +1628,6 @@ server_async_post_handshake :: proc(s: ^Server_Async_Conn, body: []u8) -> bool {
 	return true
 }
 
-@(private)
 server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 	if s._read_op != nil {
 		if len(s._read_buffer) == 0 {

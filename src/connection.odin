@@ -83,21 +83,17 @@ Connection_Transport :: struct {
 }
 
 // Lingering reads per drive before it yields to other tasks.
-@(private)
 CONNECTION_LINGER_ROUNDS :: 16
 
 // Sends per drive for one write operation the socket takes only in part,
 // before the drive moves on (and the task yields to others).
-@(private)
 CONNECTION_WRITE_ROUNDS :: 8
 
-@(private)
 Connection_Job :: struct {
 	callback: proc(_: rawptr),
 	data:     rawptr,
 }
 
-@(private)
 Connection_Operation :: struct {
 	op:       ^net.Async_Operation,
 	buffer:   []u8,
@@ -179,7 +175,6 @@ connection_init_transport :: proc(s: ^Connection_Transport, e: ^Connection_Execu
 	return {}
 }
 
-@(private)
 connection_owns_executor :: proc(e: ^Connection_Executor) -> bool {
 	return e != nil && e._self == e && rt.is_current_task(e._task)
 }
@@ -202,7 +197,6 @@ connection_fault :: proc(e: ^Connection_Executor) -> Connection_Fault {
 
 // True once the owning task has finished: in its on_done and afterwards. No
 // connection is left to fail then, so a query from on_done is not a fault.
-@(private)
 connection_retired :: proc(e: ^Connection_Executor) -> bool {
 	state, error := rt.task_state(e._runtime, e._task)
 
@@ -212,7 +206,6 @@ connection_retired :: proc(e: ^Connection_Executor) -> bool {
 // Records the first fault and makes the owner run again to act on it. A caller
 // that is not the owner touches nothing else. An uninitialized executor has no
 // connection to fail.
-@(private)
 connection_raise :: proc(e: ^Connection_Executor, kind: Connection_Fault) {
 	if e == nil || e._self != e || connection_retired(e) {
 		return
@@ -223,7 +216,6 @@ connection_raise :: proc(e: ^Connection_Executor, kind: Connection_Fault) {
 	}
 }
 
-@(private)
 connection_owns :: proc(s: ^Connection_Transport) -> bool {
 	return s != nil && s._self == s && connection_owns_executor(s._executor)
 }
@@ -248,14 +240,12 @@ connection_executor :: proc(s: ^Connection_Executor) -> net.Async_Executor {
 
 // net.Async_Executor.schedule returns nothing, so a rejected callback is
 // dropped and the fault recorded by connection_try_schedule fails the connection.
-@(private)
 connection_schedule :: proc(p: rawptr, callback: proc(_: rawptr), data: rawptr) {
 	_ = connection_try_schedule(cast(^Connection_Executor)p, callback, data)
 }
 
 // A rejection leaves the queue unchanged and, unless the connection had already
 // failed, records the fault that fails it.
-@(private)
 connection_try_schedule :: proc(s: ^Connection_Executor, callback: proc(_: rawptr), data: rawptr) -> rt.Error {
 	if !connection_owns_executor(s) {
 		connection_raise(s, .Wrong_Owner)
@@ -329,7 +319,6 @@ connection_tick_budget :: proc(s: ^Connection_Executor) -> time.Tick {
 }
 
 // The runtime clock and the tick clock read at one instant.
-@(private)
 Connection_Clock_Sample :: struct {
 	at:   i64,
 	tick: time.Tick,
@@ -337,7 +326,6 @@ Connection_Clock_Sample :: struct {
 
 // Both clocks are monotonic and advance together, so a tick deadline passes
 // through as the same distance from the sample: no wall clock is involved.
-@(private)
 connection_monotonic_deadline :: proc(s: ^Connection_Executor, deadline: time.Tick, sample: Connection_Clock_Sample) -> i64 {
 	at := i64(0)
 
@@ -376,7 +364,6 @@ connection_budget_error :: proc(s: ^Connection_Executor) -> net.Network_Error {
 	return {}
 }
 
-@(private)
 connection_submit :: proc(
 	p: rawptr,
 	op: ^net.Async_Operation,
@@ -440,7 +427,6 @@ connection_submit :: proc(
 	return {}
 }
 
-@(private)
 connection_cancel :: proc(p: rawptr, op: ^net.Async_Operation) -> net.Network_Error {
 	s := cast(^Connection_Transport)p
 
@@ -463,7 +449,6 @@ connection_cancel :: proc(p: rawptr, op: ^net.Async_Operation) -> net.Network_Er
 	return {}
 }
 
-@(private)
 connection_finish_pending :: proc(op: ^Connection_Operation, error: net.Network_Error) {
 	if op.op != nil && !op.done {
 		op.done = true
@@ -471,7 +456,6 @@ connection_finish_pending :: proc(op: ^Connection_Operation, error: net.Network_
 	}
 }
 
-@(private)
 connection_emit :: proc(s: ^Connection_Executor, channel: ^Connection_Operation) {
 	op := channel.op
 	result := net.Async_Result {
@@ -496,7 +480,6 @@ connection_emit :: proc(s: ^Connection_Executor, channel: ^Connection_Operation)
 	callback(op) // No access to op after callback; it may reuse or free that storage.
 }
 
-@(private)
 connection_progress :: proc(s: ^Connection_Transport, channel: ^Connection_Operation, write: bool) {
 	if channel.op == nil || channel.done {
 		return
@@ -589,7 +572,6 @@ connection_progress :: proc(s: ^Connection_Transport, channel: ^Connection_Opera
 
 // connection_translate, keeping the runtime Error in s.cause when core:net cannot carry
 // it (the first one wins).
-@(private)
 connection_translate_kept :: proc(s: ^Connection_Transport, error: rt.Error, write: bool) -> net.Network_Error {
 	result := connection_translate(error, write)
 	#partial switch cause in result {
@@ -606,14 +588,12 @@ connection_translate_kept :: proc(s: ^Connection_Transport, error: rt.Error, wri
 	return result
 }
 
-@(private)
 connection_keep_cause :: proc(s: ^Connection_Transport, error: rt.Error) {
 	if s.cause == nil {
 		s.cause = error
 	}
 }
 
-@(private)
 connection_translate :: proc(error: rt.Error, write: bool) -> net.Network_Error {
 	switch error {
 	case nil:
@@ -671,7 +651,6 @@ connection_translate :: proc(error: rt.Error, write: bool) -> net.Network_Error 
 
 // net has no timeout of its own for a connection: an expired operation reports
 // the timeout of the socket call it stands for, as core:net's transports do.
-@(private)
 connection_timed_out :: proc(write: bool) -> net.Network_Error {
 	if write {
 		return net.TCP_Send_Error.Timeout
@@ -819,7 +798,6 @@ connection_drive :: proc(e: ^Connection_Executor) -> rt.Resume_Result {
 // Owner only. Terminal teardown after a fault: protocol state can no longer be
 // trusted to make progress, so nothing is delivered to it. Accepted operations
 // and deferred callbacks are dropped and the stream is closed now.
-@(private)
 connection_fail :: proc(e: ^Connection_Executor) -> rt.Resume_Result {
 	e._jobs = {}
 	e._head, e._count = 0, 0
@@ -840,7 +818,6 @@ connection_fail :: proc(e: ^Connection_Executor) -> rt.Resume_Result {
 	return .Done
 }
 
-@(private)
 connection_local_work :: proc(e: ^Connection_Executor) -> bool {
 	if e._count > 0 {
 		return true
@@ -859,7 +836,6 @@ connection_local_work :: proc(e: ^Connection_Executor) -> bool {
 	)
 }
 
-@(private)
 connection_suspend :: proc(s: ^Connection_Transport) -> rt.Resume_Result {
 	read := s._read.op != nil && !s._read.done
 	write := s._write.op != nil && !s._write.done
@@ -962,7 +938,6 @@ connection_linger :: proc(s: ^Connection_Transport, until: rt.Deadline) -> rt.Er
 }
 
 // What one drive of a closing transport's linger asks for.
-@(private)
 Connection_Linger_Step :: enum u8 {
 	// The linger ended, or there is none: close the socket.
 	Done,
@@ -973,7 +948,6 @@ Connection_Linger_Step :: enum u8 {
 }
 
 // One step of the linger of a closing transport (see connection_linger).
-@(private)
 connection_linger_step :: proc(s: ^Connection_Transport) -> Connection_Linger_Step {
 	if s._linger == {} || s._aborted || s._close.op == nil {
 		return .Done
@@ -1021,7 +995,6 @@ connection_linger_step :: proc(s: ^Connection_Transport) -> Connection_Linger_St
 
 // Shuts the write side of the transport's socket: the peer reads what was sent,
 // then the end, while this side can still read.
-@(private)
 connection_shutdown_write :: proc(socket: rt.Socket) -> rt.Error {
 	r := socket._runtime
 
@@ -1120,7 +1093,6 @@ connection_set_request_budget :: proc(e: ^Connection_Executor, budget: rt.Deadli
 	return {}
 }
 
-@(private)
 connection_effective_budget :: proc(e: ^Connection_Executor) -> rt.Deadline {
 	budget := e._budget
 	request := e._request_budget

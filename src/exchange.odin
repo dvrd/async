@@ -374,7 +374,6 @@ exchange_release_body :: proc(exchange: ^Exchange_Body) -> bool {
 	return released
 }
 
-@(private)
 exchange_serving :: proc(exchange: ^Exchange_Body) -> bool {
 	return exchange != nil && (exchange.state == .Producing || exchange.state == .Finishing)
 }
@@ -439,7 +438,6 @@ exchange_destroy :: proc(exchange: ^Exchange_Body) {
 	exchange_release_storage(&old)
 }
 
-@(private)
 exchange_active :: proc(exchange: ^Exchange_Body) -> bool {
 	return(
 		exchange != nil &&
@@ -447,7 +445,6 @@ exchange_active :: proc(exchange: ^Exchange_Body) -> bool {
 	)
 }
 
-@(private)
 exchange_release_storage :: proc(exchange: ^Exchange_Body) {
 	queue := exchange._body
 	headers, storage, allocator := exchange._head.headers, exchange._head_storage, exchange._allocator
@@ -483,7 +480,6 @@ exchange_release_storage :: proc(exchange: ^Exchange_Body) {
 // as an arena charged to it, sets allocator_scope and is not charged again.
 Exchange_Backing :: budget.Chunk_Backing
 
-@(private)
 exchange_prepare_resources :: proc(item: ^Exchange_Body) -> Error {
 	if item._config.scope == (budget.Scope{}) {
 		return {}
@@ -510,7 +506,6 @@ exchange_prepare_resources :: proc(item: ^Exchange_Body) -> Error {
 	return {}
 }
 
-@(private)
 exchange_allocate_slice :: proc(item: ^Exchange_Body, $T: typeid, count: int) -> ([]T, Error) {
 	if count < 0 || count > max(int) / size_of(T) {
 		return nil, General_Error.Invalid_Config
@@ -526,7 +521,6 @@ exchange_allocate_slice :: proc(item: ^Exchange_Body, $T: typeid, count: int) ->
 	return (cast([^]T)raw_data(bytes))[:count], {}
 }
 
-@(private)
 exchange_resource_error :: proc(error: budget.Error) -> Error {
 	switch cause in error {
 	case budget.Scope_Error:
@@ -554,13 +548,11 @@ exchange_resource_error :: proc(error: budget.Error) -> Error {
 	return mem.Allocator_Error.Out_Of_Memory
 }
 
-@(private)
 Exchange_Chunk_Admission :: struct {
 	lease:    budget.Lease,
 	previous: budget.Scope,
 }
 
-@(private)
 exchange_admit_backing :: proc(item: ^Exchange_Body, chunk: ^owned.Chunk, backing: Exchange_Backing) -> (Exchange_Chunk_Admission, Exchange_Submit_Result) {
 	scope: budget.Scope
 	if item._managed {

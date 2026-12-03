@@ -193,7 +193,6 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 // each drive moves one operation of a record along, and a server's flight
 // with its certificate chain took 42 in a test, so the cap only bounds a
 // handshake that keeps finding input.
-@(private)
 HANDSHAKE_DEADLINE_PASSES :: 1024
 
 // Advances the handshake. Call it on each resume until it stops returning
@@ -291,7 +290,6 @@ accept_tls_wait :: proc(s: ^Stream) -> Error {
 	return stream_wait(s, false, false, s._deadline)
 }
 
-@(private)
 stream_server_handshake_done :: proc(op: ^tls_api.Server_Async_Handshake_Operation) {
 	s := cast(^Stream)op.user_data
 	t := s._tls
@@ -304,7 +302,6 @@ stream_server_handshake_done :: proc(op: ^tls_api.Server_Async_Handshake_Operati
 }
 
 // value, or fallback when value is zero.
-@(private)
 accept_default :: proc(value, fallback: $T) -> T {
 	return fallback if value == 0 else value
 }

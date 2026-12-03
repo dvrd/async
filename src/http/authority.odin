@@ -239,19 +239,16 @@ field_authority_equal :: proc(a, b: Field_Authority, scheme: string) -> bool {
 	return field_port_normal(a.port, scheme) == field_port_normal(b.port, scheme)
 }
 
-@(private)
 field_unreserved :: proc(c: u8) -> bool {
 	return is_alphanumeric(c) || c == '-' || c == '.' || c == '_' || c == '~'
 }
 
-@(private)
 field_lower :: proc(c: u8) -> u8 {
 	return c + 32 if c >= 'A' && c <= 'Z' else c
 }
 
 // IPvFuture: "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" ), a URI
 // literal independent of local IP support.
-@(private)
 field_ip_future :: proc(h: string) -> bool {
 	if len(h) < 4 || field_lower(h[0]) != 'v' {
 		return false
@@ -283,7 +280,6 @@ field_ip_future :: proc(h: string) -> bool {
 	return true
 }
 
-@(private)
 field_normalized_byte :: proc(s: string, i: ^int) -> u8 {
 	c := s[i^]
 	i^ += 1
@@ -300,14 +296,13 @@ field_normalized_byte :: proc(s: string, i: ^int) -> u8 {
 	return field_lower(c)
 }
 
-@(private)
 field_port_normal :: proc(port, scheme: string) -> string {
 	p := port
 
 	if len(p) == 0 {
-		if field_scheme_is(scheme, "http") {
+		if ascii_equal_fold(scheme, "http") {
 			p = "80"
-		} else if field_scheme_is(scheme, "https") {
+		} else if ascii_equal_fold(scheme, "https") {
 			p = "443"
 		}
 	}
@@ -317,19 +312,4 @@ field_port_normal :: proc(port, scheme: string) -> string {
 	}
 
 	return p
-}
-
-@(private)
-field_scheme_is :: proc(scheme, want: string) -> bool {
-	if len(scheme) != len(want) {
-		return false
-	}
-
-	for i in 0 ..< len(scheme) {
-		if field_lower(scheme[i]) != want[i] {
-			return false
-		}
-	}
-
-	return true
 }

@@ -39,7 +39,7 @@ package hpack
 Huffman_Code :: struct { bits: u32, width: u8 }
 Huffman_Node :: struct { child: [2]i16, symbol: i16 }
 
-@(rodata, private)
+@(rodata)
 HUFFMAN_CODES := [257]Huffman_Code {
 	{ 0x1ff8, 13 }, // 0
 	{ 0x7fffd8, 23 }, // 1
@@ -300,7 +300,7 @@ HUFFMAN_CODES := [257]Huffman_Code {
 	{ 0x3fffffff, 30 }, // 256
 }
 
-@(rodata, private)
+@(rodata)
 HUFFMAN_NODES := [513]Huffman_Node {
 	{{ 98,1 }, -1}, // 0
 	{{ 151,2 }, -1}, // 1
@@ -823,7 +823,7 @@ HUFFMAN_NODES := [513]Huffman_Node {
 // Mechanically derived from HUFFMAN_CODES/HUFFMAN_NODES (see huffman_table_test.odin).
 Huffman_Fast :: struct { symbol, width: u8, node: i16 }
 
-@(rodata, private)
+@(rodata)
 HUFFMAN_FAST := [256]Huffman_Fast {
 	{ 48, 5, 0 }, // 0x00
 	{ 48, 5, 0 }, // 0x01

@@ -189,7 +189,6 @@ _scheduler_wake :: proc(s: ^Scheduler, task: ^Task) -> bool {
 	return wake_locked(s, task)
 }
 
-@(private)
 wake_locked :: proc(s: ^Scheduler, task: ^Task) -> bool {
 	if !s.initialized || s.stopping || task == nil || task.owner != s {
 		return false
@@ -209,7 +208,6 @@ wake_locked :: proc(s: ^Scheduler, task: ^Task) -> bool {
 	return true
 }
 
-@(private)
 enqueue_locked :: proc(s: ^Scheduler, task: ^Task) {
 	assert(s.count < len(s.ready))
 	task.state = .Queued
@@ -335,7 +333,6 @@ _scheduler_driver_awake :: proc(s: ^Scheduler) {
 	sync.unlock(&s.mu)
 }
 
-@(private)
 interrupt_poll_locked :: proc(s: ^Scheduler) {
 	if s.poll_blocked && !s.poll_interrupted {
 		s.poll_interrupted = true
@@ -369,7 +366,6 @@ _scheduler_run_current :: proc(s: ^Scheduler) -> Scheduler_Error {
 	return .None
 }
 
-@(private)
 poll_locked :: proc(s: ^Scheduler, block: bool) {
 	s.polling = true
 	s.poll_blocked = block
@@ -384,7 +380,6 @@ poll_locked :: proc(s: ^Scheduler, block: bool) {
 // The dedicated poller blocks in the driver and never executes a task. Stop
 // interrupts its wait; wakes are rejected from then on, so it has nothing left
 // to publish and exits without draining.
-@(private)
 poller_loop :: proc(s: ^Scheduler) {
 	sync.lock(&s.mu)
 	for s.starting {
@@ -398,7 +393,6 @@ poller_loop :: proc(s: ^Scheduler) {
 	sync.unlock(&s.mu)
 }
 
-@(private)
 worker_loop :: proc(s: ^Scheduler, worker: u32) {
 	previous_worker := _worker_number
 	_worker_number = worker
@@ -709,7 +703,6 @@ _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
 
 // The ordinary FIFO head costs one lookup. Affined work remains ordered among
 // eligible tasks; bounded prefix shifts preserve the order of skipped owners.
-@(private)
 take_ready_locked :: #force_inline proc(s: ^Scheduler, worker: u32) -> ^Task {
 	if s.count == 0 {
 		return nil
@@ -729,7 +722,6 @@ take_ready_locked :: #force_inline proc(s: ^Scheduler, worker: u32) -> ^Task {
 
 // Only an ineligible pinned head takes the bounded scan/shift path. Ordinary
 // FIFO dispatch does not pay a second ring-index remainder or a prefix loop.
-@(private)
 take_affined_ready_locked :: proc(s: ^Scheduler, worker: u32) -> ^Task {
 	for i in 1 ..< s.count {
 		task := s.ready[(s.head + i) % len(s.ready)]

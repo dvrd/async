@@ -13,7 +13,6 @@ Signal :: struct {
 	_state: ^Signal_State,
 }
 
-@(private)
 Signal_State :: struct {
 	mu:         sync.Mutex,
 	references: int,

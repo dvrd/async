@@ -4,36 +4,6 @@ import http "shared:async/http"
 import "core:strconv"
 import "core:bytes"
 
-@(private)
-is_token_byte :: proc(c: u8) -> bool {
-	switch c {
-	case '0' ..=
-	     '9',
-	     'a' ..=
-	     'z',
-	     'A' ..=
-	     'Z',
-	     '!',
-	     '#',
-	     '$',
-	     '%',
-	     '&',
-	     '\'',
-	     '*',
-	     '+',
-	     '-',
-	     '.',
-	     '^',
-	     '_',
-	     '`',
-	     '|',
-	     '~':
-		return true
-	}
-
-	return false
-}
-
 chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 	at := 0
 	size: u64
@@ -55,7 +25,7 @@ chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 
 	// RFC9112 chunk-ext = *(BWS ';' BWS token [BWS '=' BWS (token/quoted)]).
 	for at < len(line) {
-		for at < len(line) && is_blank(line[at]) {
+		for at < len(line) && http.is_blank(line[at]) {
 			at += 1
 		}
 
@@ -65,13 +35,13 @@ chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 
 		at += 1
 
-		for at < len(line) && is_blank(line[at]) {
+		for at < len(line) && http.is_blank(line[at]) {
 			at += 1
 		}
 
 		start := at
 
-		for at < len(line) && is_token_byte(line[at]) {
+		for at < len(line) && http.is_token_char(rune(line[at])) {
 			at += 1
 		}
 
@@ -79,14 +49,14 @@ chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 			return 0, .Invalid_Chunk
 		}
 
-		for at < len(line) && is_blank(line[at]) {
+		for at < len(line) && http.is_blank(line[at]) {
 			at += 1
 		}
 
 		if at < len(line) && line[at] == '=' {
 			at += 1
 
-			for at < len(line) && is_blank(line[at]) {
+			for at < len(line) && http.is_blank(line[at]) {
 				at += 1
 			}
 
@@ -124,7 +94,7 @@ chunk_size_decode :: proc(line: string) -> (u64, http.Error) {
 			} else {
 				start = at
 
-				for at < len(line) && is_token_byte(line[at]) {
+				for at < len(line) && http.is_token_char(rune(line[at])) {
 					at += 1
 				}
 
@@ -160,7 +130,6 @@ CHUNK_FAIR_SIZE :: 256
 CHUNK_TRAILER_LIMIT :: 8192
 CHUNK_TRAILER_COUNT_LIMIT :: 32
 
-@(private)
 Chunk_Phase :: enum {
 	Size,
 	Data,
@@ -226,7 +195,6 @@ chunk_decoder_init :: proc(
 // field line is an obs-fold, more of that field's value (RFC 9112 section
 // 5.2: a user agent MUST read it so; a server MAY), checked as value octets.
 // done at the empty line that ends the section.
-@(private)
 chunk_trailer_octet :: proc(state: ^Chunk_Decoder, c: u8) -> (done: bool, error: http.Error) {
 	state.trailer_bytes += 1
 	if state.trailer_bytes > state.trailer_limit {
@@ -300,7 +268,6 @@ chunk_trailer_octet :: proc(state: ^Chunk_Decoder, c: u8) -> (done: bool, error:
 	return false, {}
 }
 
-@(private)
 chunk_fail :: proc(state: ^Chunk_Decoder, cause: http.Error) -> http.Error {
 	state.phase = .Failed
 	state.failure = cause
@@ -449,20 +416,6 @@ chunk_decoder_finish :: proc(state: ^Chunk_Decoder) -> http.Error {
 	}
 
 	return {}
-}
-
-// Exact non-overreading read bound for blocking adapters without persistent
-// scratch storage. Buffered/async adapters should feed larger borrowed spans.
-chunk_decoder_read_limit :: proc(state: ^Chunk_Decoder, maximum: int) -> int {
-	if state == nil || !state.initialized || maximum <= 0 || state.phase == .Done || state.phase == .Failed {
-		return 0
-	}
-
-	if state.phase == .Data {
-		return int(min(state.remaining, u64(maximum)))
-	}
-
-	return 1
 }
 
 // The longest line chunk_size_encode writes: 16 hex digits and CRLF.

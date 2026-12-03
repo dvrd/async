@@ -586,7 +586,6 @@ recovery_ecn_congestion :: proc(m: ^Recovery, now, sent_at: i64) {
 }
 
 // The smallest n with 2^n >= v; 0 for v <= 1.
-@(private)
 ceil_log2 :: proc(v: u64) -> int {
 	n := 0
 

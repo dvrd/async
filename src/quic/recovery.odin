@@ -1,6 +1,5 @@
 package quic
 
-@(private)
 peer_completed :: proc(m: ^Recovery) -> bool {
 	if m.role == .Server {
 		return true
@@ -9,7 +8,6 @@ peer_completed :: proc(m: ^Recovery) -> bool {
 	return m.peer_validated_us || m.handshake_confirmed
 }
 
-@(private)
 any_ack_eliciting :: proc(m: ^Recovery) -> bool {
 	for s in m.spaces {
 		if s.ack_eliciting_flight > 0 {
@@ -20,7 +18,6 @@ any_ack_eliciting :: proc(m: ^Recovery) -> bool {
 	return false
 }
 
-@(private)
 server_at_amp_limit :: proc(m: ^Recovery) -> bool {
 	if m.role != .Server || m.address_validated {
 		return false
@@ -51,7 +48,6 @@ recovery_amplification_budget :: proc(m: ^Recovery) -> int {
 	return room
 }
 
-@(private)
 recovery_saturating_add :: proc(a, b: i64) -> i64 {
 	if b < 0 {
 		return a
@@ -66,7 +62,6 @@ recovery_saturating_add :: proc(a, b: i64) -> i64 {
 
 // Every event procedure that is handed a time records it, so an event that
 // is not (keys discarded, the handshake armed) happens at the latest one.
-@(private)
 observe_time :: proc(m: ^Recovery, now: i64) {
 	if now > m.clock {
 		m.clock = now
@@ -75,13 +70,11 @@ observe_time :: proc(m: ^Recovery, now: i64) {
 
 // The events at which RFC 9002 calls SetLossDetectionTimer anchor the
 // anti-deadlock timer, which then runs one PTO from that event.
-@(private)
 rearm_timer :: proc(m: ^Recovery) {
 	m.timer_anchor = m.clock
 	m.has_timer_anchor = true
 }
 
-@(private)
 pto_duration :: proc(m: ^Recovery, space: Space) -> i64 {
 	varied := m.rttvar
 
@@ -226,7 +219,6 @@ recovery_loss_detection_timer :: proc(m: ^Recovery, now: i64, allow_application_
 	return { armed = true, at = best, space = best_space, kind = .Probe }
 }
 
-@(private)
 loss_delay :: proc(m: ^Recovery) -> i64 {
 	hi := m.latest_rtt
 
@@ -249,7 +241,6 @@ loss_delay :: proc(m: ^Recovery) -> i64 {
 	return delay
 }
 
-@(private)
 retire_packet :: proc(m: ^Recovery, space, index: int) -> Recovery_Packet {
 	p := &m.packets[space][index]
 	copy := p^
@@ -276,7 +267,6 @@ retire_packet :: proc(m: ^Recovery, space, index: int) -> Recovery_Packet {
 	return copy
 }
 
-@(private)
 update_rtt :: proc(m: ^Recovery, now, ack_delay: i64, sent_at: i64) {
 	if sent_at > now {
 		return
@@ -323,7 +313,6 @@ update_rtt :: proc(m: ^Recovery, now, ack_delay: i64, sent_at: i64) {
 	m.smoothed_rtt = (7 * m.smoothed_rtt + adjusted) / 8
 }
 
-@(private)
 detect_lost :: proc(m: ^Recovery, now: i64, space: int, lost_out: []u64) -> (n: int, err: Recovery_Error) {
 	if lost_out != nil && len(lost_out) < len(m.packets[space]) {
 		return 0, .Destination_Undersized
@@ -587,7 +576,6 @@ recovery_on_timeout :: proc(
 // packet does, and its frames are sent again: otherwise no probe could go
 // out, the peer, which acknowledged those packets already, would have
 // nothing to answer, and the connection would wait out its idle timeout.
-@(private)
 probe_room :: proc(m: ^Recovery, space: int) {
 	if free_packet(m, space) >= 0 {
 		return
@@ -687,7 +675,6 @@ recovery_reject_zero_rtt :: proc(m: ^Recovery) -> Recovery_Error {
 // a token bucket that holds the initial window and refills at N = 5/4 times
 // the congestion window per smoothed RTT, the rate section 7.7 suggests. A
 // sender that has been idle starts with a full bucket, one initial window.
-@(private)
 pacer_refill :: proc(m: ^Recovery, now: i64) {
 	if m.pacer_at < 0 || now < m.pacer_at {
 		m.pacer_at = max(m.pacer_at, now)
@@ -757,14 +744,12 @@ recovery_base_pto :: proc(m: ^Recovery, space: Space = .Application) -> i64 {
 	return max(result, m.granularity)
 }
 
-@(private)
 in_recovery_at :: proc(m: ^Recovery, sent_at: i64) -> bool {
 	return m.in_recovery && sent_at <= m.recovery_start
 }
 
 // RFC 9002 Appendix B.6. Half the congestion window, not bytes in flight.
 // in_recovery stays set so a later loss of an older packet does not reduce again.
-@(private)
 on_congestion_event :: proc(m: ^Recovery, now, sent_at: i64) {
 	if in_recovery_at(m, sent_at) {
 		return
@@ -783,7 +768,6 @@ on_congestion_event :: proc(m: ^Recovery, now, sent_at: i64) {
 	}
 }
 
-@(private)
 on_packet_acked_cc :: proc(m: ^Recovery, sent_at: i64, sent_bytes: int) {
 	if m.app_limited || m.flow_limited || sent_bytes <= 0 {
 		return
@@ -816,7 +800,6 @@ on_packet_acked_cc :: proc(m: ^Recovery, sent_at: i64, sent_bytes: int) {
 	}
 }
 
-@(private)
 persistent_duration :: proc(m: ^Recovery) -> i64 {
 	varied := m.rttvar
 
@@ -839,7 +822,6 @@ persistent_duration :: proc(m: ^Recovery) -> i64 {
 // duration apart, with no packet sent between them acknowledged. The lost
 // packets are walked in send order; an acknowledged packet between two of
 // them starts a new period at the later one.
-@(private)
 note_persistent :: proc(m: ^Recovery, lost: []Recovery_Packet) {
 	if !m.has_first_rtt || len(lost) == 0 {
 		return
@@ -893,7 +875,6 @@ note_persistent :: proc(m: ^Recovery, lost: []Recovery_Packet) {
 	}
 }
 
-@(private)
 on_packets_lost_cc :: proc(m: ^Recovery, now: i64, lost: []Recovery_Packet) {
 	last := i64(-1)
 
@@ -945,7 +926,6 @@ recovery_configure :: proc(m: ^Recovery, limits: Recovery_Limits) -> Recovery_Er
 	return .None
 }
 
-@(private)
 note_peaks :: proc(m: ^Recovery) {
 	if m.live_packets > m.peak_packets {
 		m.peak_packets = m.live_packets
@@ -960,14 +940,12 @@ note_peaks :: proc(m: ^Recovery) {
 	}
 }
 
-@(private)
 add_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
 	s.retained += n
 	m.retained += n
 	note_peaks(m)
 }
 
-@(private)
 sub_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
 	drop := n
 
@@ -982,27 +960,22 @@ sub_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
 	}
 }
 
-@(private)
 add_send_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
 	s.send_retained += n; add_retained(m, s, n)
 }
 
-@(private)
 sub_send_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
 	drop := min(n, s.send_retained); s.send_retained -= drop; sub_retained(m, s, drop)
 }
 
-@(private)
 add_recv_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
 	s.recv_retained += n; add_retained(m, s, n)
 }
 
-@(private)
 sub_recv_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
 	drop := min(n, s.recv_retained); s.recv_retained -= drop; sub_retained(m, s, drop)
 }
 
-@(private)
 find_stream :: proc(m: ^Recovery, id: u64) -> int {
 	for s, i in m.streams {
 		if s.active && s.id == id {
@@ -1013,7 +986,6 @@ find_stream :: proc(m: ^Recovery, id: u64) -> int {
 	return -1
 }
 
-@(private)
 free_stream_slots :: proc(m: ^Recovery) -> int {
 	n := 0
 
@@ -1026,7 +998,6 @@ free_stream_slots :: proc(m: ^Recovery) -> int {
 	return n
 }
 
-@(private)
 alloc_stream :: proc(m: ^Recovery) -> int {
 	for &s, i in m.streams {
 		if !s.active {
@@ -1041,7 +1012,6 @@ alloc_stream :: proc(m: ^Recovery) -> int {
 	return -1
 }
 
-@(private)
 stream_in_flight :: proc(m: ^Recovery, index: int) -> bool {
 	for space in 0 ..< 3 {
 		for p in m.packets[space] {
@@ -1054,7 +1024,6 @@ stream_in_flight :: proc(m: ^Recovery, index: int) -> bool {
 	return false
 }
 
-@(private)
 maybe_free_stream :: proc(m: ^Recovery, index: int) {
 	s := &m.streams[index]
 
@@ -1071,7 +1040,6 @@ maybe_free_stream :: proc(m: ^Recovery, index: int) {
 	}
 }
 
-@(private)
 release_all :: proc(m: ^Recovery) {
 	for space in 0 ..< 3 {
 		for &p in m.packets[space] {
@@ -1094,18 +1062,15 @@ release_all :: proc(m: ^Recovery) {
 	m.closed = true
 }
 
-@(private)
 our_bidi :: proc(role: Recovery_Role, id: u64) -> bool {
 	return id % 4 == (0 if role == .Client else 1)
 }
 
-@(private)
 peer_bidi :: proc(role: Recovery_Role, id: u64) -> bool {
 	return id % 4 == (1 if role == .Client else 0)
 }
 
 // Dry-run. Does not allocate. Gaps are rejected; lower ids are not implied open.
-@(private)
 plan_send_stream :: proc(
 	m: ^Recovery,
 	id: u64,
@@ -1188,7 +1153,6 @@ plan_send_stream :: proc(
 	return slot, fresh, .None
 }
 
-@(private)
 commit_send_stream :: proc(m: ^Recovery, id: u64, n: int, fin, reset: bool, reset_final: u64) -> int {
 	slot := find_stream(m, id)
 
@@ -1231,7 +1195,6 @@ commit_send_stream :: proc(m: ^Recovery, id: u64, n: int, fin, reset: bool, rese
 	return slot
 }
 
-@(private)
 retire_stream_ack :: proc(m: ^Recovery, p: Recovery_Packet) {
 	if p.stream_slot < 0 || p.stream_slot >= len(m.streams) {
 		return
@@ -1322,7 +1285,6 @@ recovery_consume_recv :: proc(m: ^Recovery, id: u64, n: int) -> Recovery_Error {
 	return .None
 }
 
-@(private)
 accept_recv_stream :: proc(m: ^Recovery, id: u64) -> (int, Recovery_Error) {
 	slot := find_stream(m, id)
 
@@ -1345,7 +1307,6 @@ accept_recv_stream :: proc(m: ^Recovery, id: u64) -> (int, Recovery_Error) {
 	return -1, .None
 }
 
-@(private)
 open_recv_stream :: proc(m: ^Recovery, id: u64) -> int {
 	slot := find_stream(m, id)
 
@@ -1363,7 +1324,6 @@ open_recv_stream :: proc(m: ^Recovery, id: u64) -> int {
 	return slot
 }
 
-@(private)
 commit_recv_data :: proc(m: ^Recovery, id: u64, offset: u64, n: int, fin: bool) -> Recovery_Error {
 	if n < 0 || u64(n) > max(u64) - offset {
 		return .Invalid_Input
@@ -1453,7 +1413,6 @@ commit_recv_data :: proc(m: ^Recovery, id: u64, offset: u64, n: int, fin: bool) 
 	return .None
 }
 
-@(private)
 commit_recv_reset :: proc(m: ^Recovery, id, final_size: u64) -> Recovery_Error {
 	slot, err := accept_recv_stream(m, id)
 	when ODIN_TEST {

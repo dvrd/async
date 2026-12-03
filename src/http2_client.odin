@@ -66,10 +66,8 @@ H2_CLIENT_DEFAULT_LIMITS :: H2_Limits {
 
 // Bounds the GOAWAY flush when the client closes, and a write the Stream takes
 // nothing of.
-@(private)
 H2_CLIENT_CLOSE_TIMEOUT :: 10 * time.Second
 // The longest scheme, authority and path h2_tunnel_open takes.
-@(private)
 H2_CLIENT_URL_BYTES :: 2048
 
 // Settings for one HTTP/2 client connection. Zero values select the defaults
@@ -173,7 +171,6 @@ H2_Client :: struct {
 // What ended an HTTP/2 exchange or connection (docs/errors.md, section 2), as
 // the handles keep it: h2_failure_cause reads the cause out of it, and the
 // peer's code and not_processed have accessors of their own.
-@(private)
 H2_Failure_Detail :: struct {
 	// The terminal Error, the one the handle's calls return.
 	error:         Error,
@@ -205,7 +202,6 @@ H2_Failure_Detail :: struct {
 // H2_Error_Code of the peer's violation), the HTTP-level reason, else the
 // Error the handle's calls return. The HTTP-level IO_Failed and
 // Deadline_Failed only repeat that Error. nil while it has not failed.
-@(private)
 h2_failure_cause :: proc(f: H2_Failure_Detail) -> Error {
 	if f.error == nil {
 		return nil
@@ -296,7 +292,6 @@ H2_Exchange :: struct {
 	_coded_seen:      bool,
 }
 
-@(private)
 H2_Exchange_Readiness :: struct {
 	bytes, informational:                      int,
 	error:                                     Error,
@@ -976,7 +971,6 @@ h2_exchange_read :: proc(x: ^H2_Exchange, buffer: []u8) -> (int, Error) {
 }
 
 // A body read found nothing: the body idle timer starts, unless it runs.
-@(private)
 h2_exchange_idle_arm :: proc(c: ^H2_Client, x: ^H2_Exchange) {
 	if !x._idle.armed && c._config.body_idle_timeout > 0 && !x._input.end {
 		idle_clock_arm(&x._idle, c._driver.runtime, c._config.body_idle_timeout)
@@ -987,7 +981,6 @@ h2_exchange_idle_arm :: proc(c: ^H2_Client, x: ^H2_Exchange) {
 // free to send. While the server has no window left on the stream or the
 // connection, the wait is the application's (it holds unread bytes), so the
 // timer starts over.
-@(private)
 h2_exchange_idle_check :: proc(c: ^H2_Client, x: ^H2_Exchange) -> bool {
 	d := &c._driver
 
@@ -1158,7 +1151,6 @@ h2_exchange_not_processed :: proc(x: ^H2_Exchange) -> bool {
 	return failure.not_processed
 }
 
-@(private)
 h2_exchange_detail :: proc(x: ^H2_Exchange, name: string) -> (H2_Failure_Detail, bool) {
 	if x == nil {
 		return {}, false
@@ -1301,14 +1293,12 @@ h2_tunnel_open :: proc(
 // ---------------------------------------------------------------------------
 // The client role on the shared driver.
 
-@(private)
 h2_client_valid :: proc(c: ^H2_Client) -> bool {
 	return c != nil && c._self == c
 }
 
 // The first h2_ call of a resume drives the Stream, so TLS callbacks that
 // completed since the last resume are seen.
-@(private)
 h2_client_enter :: proc(c: ^H2_Client) {
 	if c._driven {
 		return
@@ -1326,7 +1316,6 @@ h2_client_enter :: proc(c: ^H2_Client) {
 // (.Handle_Closed), the server sent GOAWAY (.EOF), or the connection's own
 // failure.
 // owner_or_idle for a live exchange's client task.
-@(private)
 h2_exchange_owner_or_idle :: proc(x: ^H2_Exchange, name: string) -> bool {
 	if x == nil || x._self != x {
 		return true
@@ -1339,7 +1328,6 @@ h2_exchange_owner_or_idle :: proc(x: ^H2_Exchange, name: string) -> bool {
 	return true
 }
 
-@(private)
 h2_client_closed_error :: proc(c: ^H2_Client) -> Error {
 	d := &c._driver
 
@@ -1355,7 +1343,6 @@ h2_client_closed_error :: proc(c: ^H2_Client) -> Error {
 
 // h2_client_fields' refusal: a field section that does not fit is a bound
 // reached, anything else the caller's request.
-@(private)
 h2_fields_error :: proc(mapped: http.Error) -> Error {
 	if mapped == .Header_Limit {
 		return .Capacity
@@ -1365,7 +1352,6 @@ h2_fields_error :: proc(mapped: http.Error) -> Error {
 }
 
 // Resolves a configuration: defaults, validity and the limits.
-@(private)
 h2_client_config_resolve :: proc(config: H2_Client_Config) -> (H2_Client_Config, H2_Limits, bool) {
 	result := config
 	limits := config.limits if config.limits != {} else H2_CLIENT_DEFAULT_LIMITS
@@ -1421,7 +1407,6 @@ h2_client_config_resolve :: proc(config: H2_Client_Config) -> (H2_Client_Config,
 }
 
 // The accept-encoding value for the codings a client decodes; "" for none.
-@(private)
 h2_accept_encoding :: proc(decode: bit_set[Coding]) -> string {
 	switch {
 	case .Brotli in decode && .Gzip in decode:
@@ -1441,7 +1426,6 @@ h2_accept_encoding :: proc(decode: bit_set[Coding]) -> string {
 // writes it (RFC 9110 section 15.3.7: the range of a coded representation
 // cannot be decoded alone, and an absent field would let the server code a
 // 200 it answers in place of the range).
-@(private)
 h2_request_accept :: proc(ranged: bool, accept: string) -> string {
 	return "identity" if ranged else accept
 }
@@ -1450,7 +1434,6 @@ h2_request_accept :: proc(ranged: bool, accept: string) -> string {
 // src/http2.odin:1091-1177): http.request_fields into headers, then
 // accept-encoding when accept is not "" and the request has none, copied to
 // fields with the sensitive names never indexed.
-@(private)
 h2_client_fields :: proc(
 	fields: []hpack.Field,
 	names: []u8,
@@ -1504,14 +1487,12 @@ h2_client_fields :: proc(
 }
 
 // New exchanges are allowed: no close, GOAWAY or failure.
-@(private)
 h2_client_open_allowed :: proc(c: ^H2_Client) -> bool {
 	d := &c._driver
 
 	return !c._closing && !c._goaway && !d.closing && !d.failed && !d.peer_gone && !d.write_failed && !d.shutdown && d.engine_ready
 }
 
-@(private)
 h2_client_open_count :: proc(c: ^H2_Client) -> int {
 	count := 0
 
@@ -1524,7 +1505,6 @@ h2_client_open_count :: proc(c: ^H2_Client) -> int {
 	return count
 }
 
-@(private)
 h2_client_can_open_now :: proc(c: ^H2_Client) -> bool {
 	if !h2_client_open_allowed(c) {
 		return false
@@ -1551,7 +1531,6 @@ h2_client_can_open_now :: proc(c: ^H2_Client) -> bool {
 
 // Opens the stream and registers x (surf h2_submit and h2_open,
 // src/http2.odin:1029-1089).
-@(private)
 h2_client_open :: proc(
 	c: ^H2_Client,
 	x: ^H2_Exchange,
@@ -1620,7 +1599,6 @@ h2_client_open :: proc(
 
 // The client of a live exchange, on its task; drives the Stream when this is
 // the resume's first call.
-@(private)
 h2_exchange_client :: proc(x: ^H2_Exchange) -> (^H2_Client, Error) {
 	if x == nil || x._self != x {
 		return nil, .Not_Initialized
@@ -1641,7 +1619,6 @@ h2_exchange_client :: proc(x: ^H2_Exchange) -> (^H2_Client, Error) {
 	return c, {}
 }
 
-@(private)
 h2_client_find :: proc(c: ^H2_Client, handle: http2.Stream_Handle) -> ^H2_Exchange {
 	if handle.stream_id == 0 {
 		return nil
@@ -1656,19 +1633,16 @@ h2_client_find :: proc(c: ^H2_Client, handle: http2.Stream_Handle) -> ^H2_Exchan
 	return nil
 }
 
-@(private)
 h2_client_has_streams :: proc(owner: rawptr) -> bool {
 	return h2_client_open_count(cast(^H2_Client)owner) > 0
 }
 
-@(private)
 h2_client_tunnel_changed :: proc(owner: rawptr, state: ^H2_Tunnel_State) {
 	c := cast(^H2_Client)owner
 	c._changed = true
 }
 
 // Marks the exchange's stream ended and hands it to the reaper.
-@(private)
 h2_exchange_close :: proc(x: ^H2_Exchange) {
 	if x._closed {
 		return
@@ -1681,7 +1655,6 @@ h2_exchange_close :: proc(x: ^H2_Exchange) {
 // Fails the exchange once (surf h2_fail, src/http2.odin:738-755): error is
 // what its calls return from now on. reset sends RST_STREAM(CANCEL) when the
 // stream is still open. Unread input is dropped.
-@(private)
 h2_exchange_fail :: proc(x: ^H2_Exchange, error: Error, failure: H2_Failure_Detail, reset: bool) {
 	if x._error != nil {
 		return
@@ -1717,7 +1690,6 @@ h2_exchange_fail :: proc(x: ^H2_Exchange, error: Error, failure: H2_Failure_Deta
 }
 
 // The readiness the caller acts on; a change makes the resume yield.
-@(private)
 h2_exchange_readiness :: proc(c: ^H2_Client, x: ^H2_Exchange) -> H2_Exchange_Readiness {
 	r := H2_Exchange_Readiness {
 		bytes         = h2_input_bytes(&c._driver, &x._input),
@@ -1741,7 +1713,6 @@ h2_exchange_readiness :: proc(c: ^H2_Client, x: ^H2_Exchange) -> H2_Exchange_Rea
 
 // The client's engine events (surf h2_apply, src/http2.odin:1407-1552). A
 // tunnel's DATA, END_STREAM and reset never reach it (the driver's).
-@(private)
 h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outcome {
 	c := cast(^H2_Client)owner
 	d := &c._driver
@@ -1910,7 +1881,6 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 }
 
 // A response head (surf 1433-1484 and h2_copy_headers 1563-1651).
-@(private)
 h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Event) {
 	status := int(value.summary.status)
 	x._started = true
@@ -2016,7 +1986,6 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 // Exactly one content-encoding field: codings stacked over two fields pass
 // through undecoded, as over HTTP/1.1, since decoding only the outermost
 // would leave a body the caller cannot tell apart (RFC 9110 section 8.4).
-@(private)
 h2_one_content_encoding :: proc(headers: []http.Header) -> bool {
 	count := 0
 
@@ -2030,7 +1999,6 @@ h2_one_content_encoding :: proc(headers: []http.Header) -> bool {
 }
 
 // A copy of a field section's regular fields in one block from allocator.
-@(private)
 h2_fields_clone :: proc(fields: []hpack.Field, allocator: mem.Allocator) -> ([]http.Header, []u8, bool) {
 	count, bytes := 0, 0
 
@@ -2078,7 +2046,6 @@ h2_fields_clone :: proc(fields: []hpack.Field, allocator: mem.Allocator) -> ([]h
 
 // Ends the request: trailers, or an empty DATA with END_STREAM (surf
 // h2_send_body, src/http2.odin:1207-1303).
-@(private)
 h2_exchange_end :: proc(c: ^H2_Client, x: ^H2_Exchange, trailers: []http.Header) -> Error {
 	d := &c._driver
 	output, ok := http2.connection_stream_output(&d.engine, x._handle)
@@ -2131,7 +2098,6 @@ h2_exchange_end :: proc(c: ^H2_Client, x: ^H2_Exchange, trailers: []http.Header)
 
 // Reads and decodes buffered input into buffer, returning credit for the
 // encoded bytes taken.
-@(private)
 h2_exchange_decode :: proc(x: ^H2_Exchange, d: ^H2_Driver, buffer: []u8) -> (int, Error) {
 	input := &x._input
 	read := 0
@@ -2219,7 +2185,6 @@ h2_exchange_decode :: proc(x: ^H2_Exchange, d: ^H2_Driver, buffer: []u8) -> (int
 
 // Per-exchange upkeep after the events: deadlines, finished tunnels, ended
 // streams, and the drain of h2_client_shutdown.
-@(private)
 h2_client_exchanges :: proc(c: ^H2_Client) -> bool {
 	d := &c._driver
 	progress := false
@@ -2286,7 +2251,6 @@ h2_client_exchanges :: proc(c: ^H2_Client) -> bool {
 }
 
 // Fails every exchange whose response did not end: the connection closed.
-@(private)
 h2_client_close_all :: proc(c: ^H2_Client) {
 	d := &c._driver
 
@@ -2326,7 +2290,6 @@ h2_client_close_all :: proc(c: ^H2_Client) {
 }
 
 // One pass of the resume loop: the driver's steps around the client's.
-@(private)
 h2_client_pass :: proc(c: ^H2_Client) -> bool {
 	d := &c._driver
 	progress := false
@@ -2399,7 +2362,6 @@ h2_client_pass :: proc(c: ^H2_Client) -> bool {
 
 // The closing connection: close the Stream, then wait for its quiescence and
 // for every exchange to be destroyed. finished reports that result is final.
-@(private)
 h2_client_close_step :: proc(c: ^H2_Client) -> (result: Resume_Result, finished: bool) {
 	d := &c._driver
 	// The code of its own GOAWAY, when the engine ended the connection: the
@@ -2441,7 +2403,6 @@ h2_client_close_step :: proc(c: ^H2_Client) -> (result: Resume_Result, finished:
 }
 
 // The earliest exchange deadline and the drain deadline.
-@(private)
 h2_client_next_deadline :: proc(c: ^H2_Client) -> Deadline {
 	wake := c._drain if c._closing else {}
 

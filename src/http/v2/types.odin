@@ -618,7 +618,6 @@ Event_View :: struct {
 
 // The optional scalar/related reference is independent of the child owner.
 // Each pointer owns one retain, even when two owners refer to the same cell.
-@(private)
 Queued_Event :: struct {
 	payload:    Event_Payload,
 	headers:    Headers_Owner,
@@ -684,12 +683,10 @@ events_stats :: proc(state: ^Event_State) -> (Event_Stats, bool) {
 	return { len(state._slots), state._count, state._borrowed }, true
 }
 
-@(private)
 events_valid :: proc(state: ^Event_State) -> bool {
 	return state != nil && state._self == state && state._owner_id != 0
 }
 
-@(private)
 events_enqueue_index :: proc(state: ^Event_State) -> (int, Error) {
 	if !events_valid(state) {
 		return 0, .Invalid_State
@@ -895,7 +892,6 @@ events_poll :: proc(state: ^Event_State) -> (Event_View, bool) {
 	return {{ state._owner_id, slot.generation, u32(state._head) }, slot.payload}, true
 }
 
-@(private)
 events_front_matches :: proc(state: ^Event_State, token: Event_Token) -> bool {
 	return(
 		events_valid(state) &&
@@ -907,7 +903,6 @@ events_front_matches :: proc(state: ^Event_State, token: Event_Token) -> bool {
 	)
 }
 
-@(private)
 events_pop :: proc(state: ^Event_State) -> Queued_Event {
 	slot := &state._slots[state._head]
 	result := slot^
@@ -1039,7 +1034,6 @@ connection_headers_take :: proc(c: ^Connection, token: Event_Token, destination:
 	return events_headers_take(&c._state._events, token, destination)
 }
 
-@(private)
 // Event_State validates shape; the Connection producer establishes local
 // origin, live registry provenance and once-only outcome delivery.
 events_not_processed_valid :: proc(state: ^Event_State, event: Not_Processed_Event) -> bool {
@@ -1062,7 +1056,6 @@ events_not_processed_valid :: proc(state: ^Event_State, event: Not_Processed_Eve
 	return false
 }
 
-@(private)
 events_owner_alias :: proc(state: ^Event_State, pointer: rawptr, size: int) -> bool {
 	source := mem.byte_slice(pointer, size)
 
@@ -1072,7 +1065,6 @@ events_owner_alias :: proc(state: ^Event_State, pointer: rawptr, size: int) -> b
 	)
 }
 
-@(private)
 events_summary_borrows :: proc(summary: Header_Summary, fields: []hpack.Field) -> bool {
 	if raw_data(summary.fields) != raw_data(fields) || len(summary.fields) != len(fields) {
 		return false

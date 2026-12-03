@@ -15,7 +15,6 @@ DEFAULT_SEND_HEADER_OPTIONS :: Send_Header_Options {
 	indexing    = .Incremental,
 }
 
-@(private)
 Send_State :: struct {
 	cursor_id:                 u32,
 	_pool:                     ^Send_Pool,
@@ -31,7 +30,6 @@ Send_State :: struct {
 	data_frames:               u64,
 }
 
-@(private)
 Send_Stream_State :: struct {
 	offset:       int,
 	final_queued: bool,
@@ -156,7 +154,6 @@ connection_send_trailers :: proc(
 	return send_headers(c, handle, fields, true, options, true)
 }
 
-@(private)
 send_headers :: proc(
 	c: ^Connection,
 	handle: Stream_Handle,
@@ -328,7 +325,6 @@ connection_send_data :: proc(
 	return {}
 }
 
-@(private)
 send_mutation_check :: proc(s: ^Connection_State) -> Error {
 	if s._inbound._terminal != nil {
 		return HTTP2_Error.Closed
@@ -341,7 +337,6 @@ send_mutation_check :: proc(s: ^Connection_State) -> Error {
 	return {}
 }
 
-@(private)
 send_header_limits :: proc(s: ^Connection_State, outbound: bool = true) -> Header_Options {
 	list_bytes := s._config.limits.header_list_bytes
 
@@ -358,7 +353,6 @@ send_header_limits :: proc(s: ^Connection_State, outbound: bool = true) -> Heade
 	}
 }
 
-@(private)
 // What the receive path would call the peer's violation is, on the send path,
 // the caller's bad input.
 send_local_error :: proc(error: Error, scope: Error_Scope = .Local) -> Error {
@@ -369,7 +363,6 @@ send_local_error :: proc(error: Error, scope: Error_Scope = .Local) -> Error {
 	return error
 }
 
-@(private)
 send_open_id :: proc(s: ^Connection_State) -> (u32, Error) {
 	registry := &s._streams
 
@@ -403,7 +396,6 @@ send_open_id :: proc(s: ^Connection_State) -> (u32, Error) {
 
 // All fallible effects precede encoder commit. After it returns success only
 // prevalidated map/message publication and infallible framing/moves remain.
-@(private)
 send_header_group :: proc(
 	s: ^Connection_State,
 	handle: Stream_Handle,
@@ -513,7 +505,6 @@ send_header_group :: proc(
 	return result, {}
 }
 
-@(private)
 Send_Header_Cleanup :: struct {
 	backing:             Owned_Buffer,
 	wire_lifetime, base: ^Stream_Lifetime,
@@ -523,7 +514,6 @@ Send_Header_Cleanup :: struct {
 
 // Caller has snapshotted return state and cleared busy. Cancel is last because
 // dropping its temporary cell reference may physically free Connection/State.
-@(private)
 send_header_cleanup :: proc(owner: ^Send_Header_Cleanup) {
 	cleanup := owner^
 	owner^ = {}
@@ -534,7 +524,6 @@ send_header_cleanup :: proc(owner: ^Send_Header_Cleanup) {
 	stream_lifetime_activation_cancel(&cleanup.activation)
 }
 
-@(private)
 send_encoding_error :: proc(error: hpack.Error) -> Error {
 	if allocation, failed := error.(mem.Allocator_Error); failed {
 		return allocation
@@ -549,7 +538,6 @@ send_encoding_error :: proc(error: hpack.Error) -> Error {
 
 // Received GOAWAY excludes only our initiated streams above the peer cutoff.
 // Remote-origin response streams are unrelated to that directional watermark.
-@(private)
 send_peer_excluded :: proc(s: ^Connection_State, handle: Stream_Handle) -> bool {
 	return(
 		s._inbound._peer_goaway_seen &&
@@ -573,12 +561,10 @@ Control_Stats :: struct {
 	advertised, acknowledged:                                           Peer_Settings,
 }
 
-@(private)
 Control_Mark :: struct {
 	generation, wire_watermark: u64,
 }
 
-@(private)
 Control_Submission_State :: struct {
 	owner_id, last_issued: u64,
 	_mandatory_holds:      int,
@@ -589,7 +575,6 @@ Control_Submission_State :: struct {
 
 // A later lifecycle command owns one balanced counter hold. No C pointer,
 // allocation or protocol transaction is manufactured by this primitive.
-@(private)
 control_mandatory_acquire :: proc(s: ^Connection_State) -> Error {
 	if s == nil || s._output._submission.owner_id == 0 || s._output._submission.owner_id != s._streams._owner_id {
 		return .Invalid_State
@@ -611,7 +596,6 @@ control_mandatory_acquire :: proc(s: ^Connection_State) -> Error {
 	return {}
 }
 
-@(private)
 control_mandatory_release :: proc(s: ^Connection_State) {
 	assert(s != nil && s._output._submission.owner_id > 0 && s._output._submission.owner_id == s._streams._owner_id)
 	state := &s._output._submission
@@ -620,7 +604,6 @@ control_mandatory_release :: proc(s: ^Connection_State) {
 	s._send.wake = true
 }
 
-@(private)
 submission_init :: proc(s: ^Connection_State) -> Error {
 	state := &s._output._submission
 	assert(state.owner_id == 0)
@@ -636,7 +619,6 @@ submission_init :: proc(s: ^Connection_State) -> Error {
 	return ping_init(&state.ping, s._config.limits.pending_pings, s._allocator)
 }
 
-@(private)
 submission_destroy :: proc(state: ^Control_Submission_State, allocator: mem.Allocator) {
 	marks, ping := state.settings_marks, state.ping
 	state^ = {}
@@ -649,7 +631,6 @@ submission_destroy :: proc(state: ^Control_Submission_State, allocator: mem.Allo
 
 // Called before any immutable output or pending-record publication. Generation
 // is assigned only at commit; failures cannot consume a causal token.
-@(private)
 control_issue_preflight :: proc(s: ^Connection_State) -> (u64, Error) {
 	state := &s._output._submission
 
@@ -664,7 +645,6 @@ control_issue_preflight :: proc(s: ^Connection_State) -> (u64, Error) {
 	return state.last_issued + 1, {}
 }
 
-@(private)
 control_issue_commit :: proc(s: ^Connection_State, generation, wire_watermark: u64) {
 	state := &s._output._submission
 	assert(
@@ -676,7 +656,6 @@ control_issue_commit :: proc(s: ^Connection_State, generation, wire_watermark: u
 	state.last_issued = generation
 }
 
-@(private)
 control_observe :: proc(s: ^Connection_State, mark: Control_Mark) {
 	state := &s._output._submission
 	assert(
@@ -692,7 +671,6 @@ control_observe :: proc(s: ^Connection_State, mark: Control_Mark) {
 	}
 }
 
-@(private)
 control_checkpoint_after :: proc(s: ^Connection_State, command_wire_watermark: u64) -> bool {
 	fact := s._output._submission.observed
 
@@ -780,7 +758,6 @@ connection_submit_settings :: proc(c: ^Connection, entries: []Setting) -> (Contr
 	return barrier, error
 }
 
-@(private)
 control_settings_guard :: proc(s: ^Connection_State, entries: []Setting, priority: bool) -> Error {
 	if s == nil || s._output._submission.owner_id == 0 || s._output._submission.owner_id != s._streams._owner_id {
 		return .Invalid_State
@@ -828,7 +805,6 @@ control_settings_guard :: proc(s: ^Connection_State, entries: []Setting, priorit
 // Caller owns the Connection mutation guard. Priority bypasses only the local
 // mandatory hold; every protocol/control/credit/output and FIFO bound remains.
 // Source/header spans are borrowed for this synchronous call, never retained.
-@(private)
 control_submit_settings_state :: proc(
 	s: ^Connection_State,
 	entries: []Setting,
@@ -931,7 +907,6 @@ Flush_Result :: struct {
 
 // A transient reservation is valid only inside one serialized submission.
 // No allocator or other callback may intervene between encode and publication.
-@(private)
 Output_Reservation :: struct {
 	index:    int,
 	group:    u64,
@@ -939,7 +914,6 @@ Output_Reservation :: struct {
 	max_wire: int,
 }
 
-@(private)
 output_group_preflight :: proc(
 	s: ^Connection_State,
 	stream: Stream_Handle,
@@ -974,7 +948,6 @@ output_group_preflight :: proc(
 // Encoded bytes initially occupy storage[:encoded_len]. Move fragments from
 // last to first, copying individual octets backward so overlap never destroys
 // unread input. All size/stream/peer bounds were checked before HPACK commit.
-@(private)
 output_headers_frame :: proc(storage: []u8, encoded_len: int, stream_id, peer_max: u32, end_stream: bool) -> int {
 	assert(encoded_len >= 0 && peer_max >= INITIAL_MAX_FRAME_SIZE && peer_max <= MAX_FRAME_SIZE)
 	assert(stream_id > 0 && stream_id <= MAX_STREAM_ID)
@@ -1010,7 +983,6 @@ output_headers_frame :: proc(storage: []u8, encoded_len: int, stream_id, peer_ma
 
 // Infallible commit seam: all fallible work, including reference retention,
 // precedes encoder commit. The helper only moves initialized local owners.
-@(private)
 output_group_publish :: proc(
 	s: ^Connection_State,
 	reservation: Output_Reservation,
@@ -1079,7 +1051,6 @@ output_group_publish :: proc(
 
 // Internal callers already validated the envelope. Avoid a new failure branch
 // after compression/window state has committed.
-@(private)
 output_header_write :: proc(dst: []u8, length: u32, kind: Frame_Type, flags: u8, stream_id: u32) {
 	assert(len(dst) >= FRAME_HEADER_SIZE && length <= MAX_FRAME_SIZE && stream_id <= MAX_STREAM_ID)
 	dst[0] = u8(length >> 16)
@@ -1093,7 +1064,6 @@ output_header_write :: proc(dst: []u8, length: u32, kind: Frame_Type, flags: u8,
 	dst[8] = u8(stream_id)
 }
 
-@(private)
 output_control_pending :: proc(s: ^Connection_State, include_local: bool = true) -> bool {
 	r := &s._inbound
 
@@ -1122,7 +1092,6 @@ output_control_pending :: proc(s: ^Connection_State, include_local: bool = true)
 // whenever both wait, so neither waits for more than one turn of the other,
 // whatever the length of the queue. Frames only ever join the end of the
 // queue, so nothing that is already ordered is reordered.
-@(private)
 output_turn :: proc(s: ^Connection_State) -> bool {
 	state := &s._lifecycle
 
@@ -1181,7 +1150,6 @@ connection_flush :: proc(c: ^Connection, work: u32 = 0) -> Flush_Result {
 
 // Upper bound in the occupied sorted index avoids scanning reserved metadata.
 // The wire-ID cursor remains meaningful after an insertion between calls.
-@(private)
 output_next_stream :: proc(s: ^Connection_State) -> (Stream_Handle, ^Stream_Runtime) {
 	registry := &s._streams
 	assert(registry._occupied > 0)
@@ -1210,7 +1178,6 @@ output_next_stream :: proc(s: ^Connection_State) -> (Stream_Handle, ^Stream_Runt
 	return handle, s._runtime[index]
 }
 
-@(private)
 output_sweep_result :: proc(s: ^Connection_State, partial: Flush_Result, terminal, held: bool) -> Flush_Result {
 	result := partial
 
@@ -1228,7 +1195,6 @@ output_sweep_result :: proc(s: ^Connection_State, partial: Flush_Result, termina
 }
 
 // Take the queue head for disposal and restart the sweep after the disposal.
-@(private)
 output_sweep_dispose :: proc(
 	s: ^Connection_State,
 	runtime: ^Stream_Runtime,
@@ -1253,7 +1219,6 @@ output_sweep_dispose :: proc(
 // min(data_frame_min_effective, the stream's queued body from remaining on).
 // The frame then waits for more credit (CVE-2019-9511, data dribble); a
 // window that holds the whole queued body never waits.
-@(private)
 output_window_short :: proc(s: ^Connection_State, runtime: ^Stream_Runtime, remaining: int) -> bool {
 	window := min(s._inbound._send_window, runtime._send_window)
 
@@ -1271,7 +1236,6 @@ output_window_short :: proc(s: ^Connection_State, runtime: ^Stream_Runtime, rema
 	return queued > window
 }
 
-@(private)
 output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Buffer, bool) {
 	result := Flush_Result {
 		status = .Ready,

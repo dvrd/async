@@ -60,7 +60,6 @@ Snapshot :: struct {
 	scope_nodes, scope_metadata_bytes: u64,
 }
 
-@(private)
 Node :: struct {
 	root, parent:                      ^Node,
 	mu:                                sync.Mutex,
@@ -210,7 +209,6 @@ covers :: proc(charged, required: Scope) -> bool {
 	return same_root(charged, required) && in_path(required._node, charged._node)
 }
 
-@(private)
 in_path :: proc(needle, start: ^Node) -> bool {
 	node := start
 
@@ -222,7 +220,6 @@ in_path :: proc(needle, start: ^Node) -> bool {
 	return false
 }
 
-@(private)
 path_closed :: proc(start: ^Node) -> bool {
 	node := start
 
@@ -384,13 +381,11 @@ scope_of :: proc(source: Lease) -> Scope {return { source._node }}
 cost_of :: proc(source: Lease) -> Cost { return source._cost }
 phase_of :: proc(source: Lease) -> Job_Phase { return source._phase }
 
-@(private)
 phase_valid :: proc(cost: Cost, phase: Job_Phase) -> bool {
 	if cost.jobs == 0 do return phase == .None
 	return phase == .Queued || phase == .Running || phase == .Held
 }
 
-@(private)
 admit :: proc(node: ^Node, remove, add: Cost) -> Scope_Error {
 	assert(
 		node.used.bytes >= remove.bytes &&
@@ -411,7 +406,6 @@ admit :: proc(node: ^Node, remove, add: Cost) -> Scope_Error {
 	return .None
 }
 
-@(private)
 change_usage :: proc(node: ^Node, remove, add: Cost, before, after: Job_Phase) {
 	node.used.bytes = node.used.bytes - remove.bytes + add.bytes
 	node.used.streams = node.used.streams - remove.streams + add.streams
@@ -444,7 +438,6 @@ change_usage :: proc(node: ^Node, remove, add: Cost, before, after: Job_Phase) {
 	node.peak.held = max(node.peak.held, node.used.held)
 }
 
-@(private)
 reject :: proc(start: ^Node) {
 	node := start
 

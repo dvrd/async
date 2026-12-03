@@ -1257,7 +1257,6 @@ error_code_or :: proc(error: Error, scope: Error_Scope, fallback: Error_Code) ->
 // The request still holds response bytes the application has not taken: in
 // the HTTP/3 stream buffer, or in the transport, which read returns after a
 // close.
-@(private)
 client_response_buffered :: proc(c: ^Client) -> bool {
 	if c == nil || !c.request_queued {
 		return false
@@ -1274,7 +1273,6 @@ client_response_buffered :: proc(c: ^Client) -> bool {
 
 // A clean finish: transport NO_ERROR, or HTTP/3's H3_NO_ERROR. An error close
 // still fails the exchange.
-@(private)
 client_clean_close :: proc(c: ^Client) -> bool {
 	code, application, closed := quic.peer_close(&c.transport)
 
@@ -1291,7 +1289,6 @@ client_clean_close :: proc(c: ^Client) -> bool {
 
 // The peer has closed cleanly and this lane is only delivering what it
 // already received. Sends have nothing to do.
-@(private)
 client_peer_draining :: proc(c: ^Client) -> bool {
 	if c == nil {
 		return false

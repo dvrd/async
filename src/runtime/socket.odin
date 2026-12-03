@@ -1115,7 +1115,6 @@ wait_datagram :: proc(socket: Datagram_Socket, read, write: bool, deadline: Dead
 }
 
 // The body of wait_stream and wait_datagram, for a slot of kind.
-@(private)
 wait_directions :: proc(socket: Socket, kind: Socket_Kind, read, write: bool, deadline: Deadline) -> Error {
 	if !read && !write {
 		return .Invalid_Config

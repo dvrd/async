@@ -107,19 +107,16 @@ request_coding_fields :: proc(headers: []Header) -> (caller_accept, ranged: bool
 	return
 }
 
-@(private)
 accept_encoding_empty :: proc() -> Accept_Encoding {
 	return { gzip = -1, brotli = -1, identity = -1, star = -1, valid = true }
 }
 
-@(private)
 accept_encoding_malformed :: proc() -> Accept_Encoding {
 	return { gzip = -1, brotli = -1, identity = -1, star = -1, present = true }
 }
 
 // Effective q-value of one coding: explicit, else the wildcard, else refused.
 // An identity entry ranked above the coding makes identity the better answer.
-@(private)
 accept_encoding_quality :: proc(choice: Accept_Encoding, explicit: int) -> int {
 	quality := explicit
 
@@ -129,18 +126,12 @@ accept_encoding_quality :: proc(choice: Accept_Encoding, explicit: int) -> int {
 	return quality
 }
 
-@(private)
-accept_encoding_blank :: proc(c: u8) -> bool {
-	return c == ' ' || c == '\t'
-}
-
 // #( codings [ OWS ";" OWS "q=" qvalue ] ), with empty list elements allowed.
-@(private)
 accept_encoding_parse :: proc(choice: ^Accept_Encoding, value: string) -> bool {
 	index := 0
 
 	for index < len(value) {
-		for index < len(value) && (accept_encoding_blank(value[index]) || value[index] == ',') {
+		for index < len(value) && (is_blank(value[index]) || value[index] == ',') {
 			index += 1
 		}
 
@@ -161,13 +152,13 @@ accept_encoding_parse :: proc(choice: ^Accept_Encoding, value: string) -> bool {
 		quality := 1000
 		cursor := index
 
-		for cursor < len(value) && accept_encoding_blank(value[cursor]) {
+		for cursor < len(value) && is_blank(value[cursor]) {
 			cursor += 1
 		}
 
 		if cursor < len(value) && value[cursor] == ';' {
 			cursor += 1
-			for cursor < len(value) && accept_encoding_blank(value[cursor]) {
+			for cursor < len(value) && is_blank(value[cursor]) {
 				cursor += 1
 			}
 
@@ -184,7 +175,7 @@ accept_encoding_parse :: proc(choice: ^Accept_Encoding, value: string) -> bool {
 		}
 
 		// The element ends here: whitespace or a comma comes next.
-		if index < len(value) && !accept_encoding_blank(value[index]) && value[index] != ',' {
+		if index < len(value) && !is_blank(value[index]) && value[index] != ',' {
 			return false
 		}
 
@@ -195,7 +186,6 @@ accept_encoding_parse :: proc(choice: ^Accept_Encoding, value: string) -> bool {
 }
 
 // qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] ), in thousandths.
-@(private)
 accept_encoding_qvalue :: proc(value: string) -> (q, consumed: int, ok: bool) {
 	if len(value) == 0 do return
 	index := 1
@@ -229,7 +219,6 @@ accept_encoding_qvalue :: proc(value: string) -> (q, consumed: int, ok: bool) {
 	return q, index, true
 }
 
-@(private)
 accept_encoding_record :: proc(choice: ^Accept_Encoding, name: string, q: int) {
 	slot: ^int
 	switch {

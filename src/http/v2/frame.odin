@@ -87,14 +87,12 @@ frame_decode :: proc(src: []u8, max_frame_size: u32) -> (Frame_View, Decode_Resu
 	return view, { consumed = size }
 }
 
-@(private)
 frame_protocol_error :: proc(code: Error_Code, scope: Error_Scope = .Connection) -> (Error, Error_Scope) {
 	return code, scope
 }
 
 // Only universal header constraints. Unknown types/unused flags are preserved.
 // A connection engine supplies all stateful or sender-role interpretation.
-@(private)
 frame_header_rules :: proc(header: Frame_Header) -> (Error, Error_Scope) {
 	length := header.length
 	#partial switch header.kind {
@@ -158,7 +156,6 @@ frame_header_rules :: proc(header: Frame_Header) -> (Error, Error_Scope) {
 	return {}, .Local
 }
 
-@(private)
 frame_payload_input :: proc(view: Frame_View, expected: Frame_Type) -> (Error, Error_Scope) {
 	if view.header.kind != expected { return .Invalid_Input, .Local }
 	if view.header.stream_id > MAX_STREAM_ID { return .Invalid_Input, .Local }
@@ -168,22 +165,18 @@ frame_payload_input :: proc(view: Frame_View, expected: Frame_Type) -> (Error, E
 	return frame_header_rules(view.header)
 }
 
-@(private)
 frame_u16 :: proc(src: []u8, at: int) -> u16 {
 	return u16(src[at]) << 8 | u16(src[at + 1])
 }
 
-@(private)
 frame_u32 :: proc(src: []u8, at: int) -> u32 {
 	return u32(src[at]) << 24 | u32(src[at + 1]) << 16 | u32(src[at + 2]) << 8 | u32(src[at + 3])
 }
 
-@(private)
 frame_put_u16 :: proc(dst: []u8, at: int, value: u16) {
 	dst[at], dst[at + 1] = u8(value >> 8), u8(value)
 }
 
-@(private)
 frame_put_u32 :: proc(dst: []u8, at: int, value: u32) {
 	dst[at], dst[at + 1], dst[at + 2], dst[at + 3] = u8(value >> 24), u8(value >> 16), u8(value >> 8), u8(value)
 }
@@ -645,7 +638,6 @@ continuation_frame_encode :: proc(dst: []u8, stream_id: u32, value: Continuation
 	)
 }
 
-@(private)
 frame_payload_validate :: proc(frame: Frame_View) -> (Error, Error_Scope) {
 	#partial switch frame.header.kind {
 	case .Data:
@@ -673,7 +665,6 @@ frame_payload_validate :: proc(frame: Frame_View) -> (Error, Error_Scope) {
 	return {}, .Local
 }
 
-@(private)
 frame_unpad :: proc(frame: Frame_View) -> ([]u8, Maybe(u8), Error, Error_Scope) {
 	if frame.header.flags & FLAG_PADDED == 0 {
 		return frame.payload, nil, {}, .Local
@@ -693,14 +684,12 @@ frame_unpad :: proc(frame: Frame_View) -> ([]u8, Maybe(u8), Error, Error_Scope) 
 // itself is read like any other: RFC 9113 keeps the fields only for
 // interoperability (sections 5.3.2, 6.3) and dropped RFC 7540's rule that
 // made it a stream error, so a self-dependency is no fault.
-@(private)
 frame_priority_read :: proc(src: []u8) -> Priority_Payload {
 	value := frame_u32(src, 0)
 
 	return { dependency = value & MAX_STREAM_ID, exclusive = value >> 31 != 0, weight = src[4] }
 }
 
-@(private)
 frame_priority_write :: proc(dst: []u8, value: Priority_Payload) {
 	dependency := value.dependency
 
@@ -714,7 +703,6 @@ frame_priority_write :: proc(dst: []u8, value: Priority_Payload) {
 
 // Prefix bytes are already staged locally. Full encoded output may not alias a
 // borrowed source, even partially. Every failure preserves all caller bytes.
-@(private)
 frame_encode_parts :: proc(dst: []u8, base: Frame_Header, prefix, body: []u8, padding: u8) -> (int, Error) {
 	if len(prefix) > int(MAX_FRAME_SIZE) { return 0, HTTP2_Error.Limit_Exceeded }
 	if len(body) > int(MAX_FRAME_SIZE) - len(prefix) { return 0, HTTP2_Error.Limit_Exceeded }
@@ -755,7 +743,6 @@ frame_encode_parts :: proc(dst: []u8, base: Frame_Header, prefix, body: []u8, pa
 	return needed, {}
 }
 
-@(private)
 Header_Block_Input :: struct {
 	kind:                               Frame_Type,
 	wire_stream_id:                     u32,
@@ -769,7 +756,6 @@ Header_Block_Input :: struct {
 	related_stream:                     Stream_Handle,
 }
 
-@(private)
 Continuation_State :: struct {
 	_active, _ready:                                                  bool,
 	_input:                                                           Header_Block_Input,
@@ -788,7 +774,6 @@ Continuation_State :: struct {
 	_oversized:                                                       bool,
 }
 
-@(private)
 Continuation_Result :: struct {
 	consumed:  int,
 	work_used: u32,
@@ -799,7 +784,6 @@ Continuation_Result :: struct {
 }
 
 // Called once for each completed frame header, before unknown-type skipping.
-@(private)
 continuation_frame_gate :: proc(block: ^Continuation_State, header: Frame_Header) -> (Error, Error_Scope) {
 	if block._active {
 		if block._ready || header.kind != .Continuation || header.stream_id != block._input.wire_stream_id {
@@ -818,7 +802,6 @@ continuation_frame_gate :: proc(block: ^Continuation_State, header: Frame_Header
 	return {}, .Local
 }
 
-@(private)
 continuation_begin :: proc(s: ^Connection_State, input: ^Header_Block_Input) -> Receive_Step {
 	block := &s._inbound._block
 
@@ -860,7 +843,6 @@ continuation_begin :: proc(s: ^Connection_State, input: ^Header_Block_Input) -> 
 	return { status = .Ready, work_used = 1 }
 }
 
-@(private)
 continuation_fragment :: proc(
 	s: ^Connection_State,
 	fragment: []u8,
@@ -920,7 +902,6 @@ continuation_fragment :: proc(
 	return result
 }
 
-@(private)
 continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 	block := &s._inbound._block
 
@@ -1235,7 +1216,6 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 // promises and trailers without END_STREAM keep the reset with
 // ENHANCE_YOUR_CALM; so does a stream the peer may not open (the failure
 // stays). The unproductive budget was already spent (continuation_fragment).
-@(private)
 continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
 	block := &s._inbound._block
 
@@ -1318,7 +1298,6 @@ continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
 	return {}
 }
 
-@(private)
 continuation_finish :: proc(s: ^Connection_State) {
 	block := &s._inbound._block
 	input, owner := block._input, block._owner
@@ -1338,7 +1317,6 @@ continuation_finish :: proc(s: ^Connection_State) {
 	}
 }
 
-@(private)
 continuation_abort :: proc(s: ^Connection_State) {
 	block := &s._inbound._block
 
@@ -1350,7 +1328,6 @@ continuation_abort :: proc(s: ^Connection_State) {
 	continuation_finish(s)
 }
 
-@(private)
 continuation_hpack_error :: proc(error: hpack.Error) -> (Error, Error_Scope) {
 	if error == .Limit_Exceeded || error == .Destination_Undersized {
 		return flow_peer_error(.Enhance_Your_Calm, 0)

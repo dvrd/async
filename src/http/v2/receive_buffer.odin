@@ -24,7 +24,6 @@ Receive_Buffer :: struct {
 	_allocated:   int,
 }
 
-@(private)
 Receive_Chunk :: struct {
 	next:       ^Receive_Chunk,
 	// The unread octets are data[start:end].
@@ -56,7 +55,6 @@ receive_buffer_slack :: proc(unread, streams: int) -> int {
 // Makes room for octets more: the tail chunk's free room, the spare chunks
 // and, when that is short, new spare chunks for the rest. receive_buffer_append
 // then cannot fail for up to octets.
-@(private)
 receive_buffer_reserve :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, octets: int) -> Error {
 	room := 0
 
@@ -100,7 +98,6 @@ receive_buffer_reserve :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, oc
 }
 
 // Appends data after the unread octets; receive_buffer_reserve made room.
-@(private)
 receive_buffer_append :: proc(buffer: ^Receive_Buffer, data: []u8) {
 	left := data
 
@@ -130,7 +127,6 @@ receive_buffer_append :: proc(buffer: ^Receive_Buffer, data: []u8) {
 }
 
 // The unread octets at the front, contiguous: the head chunk's.
-@(private)
 receive_buffer_front :: proc(buffer: ^Receive_Buffer) -> []u8 {
 	if buffer._head == nil {
 		return nil
@@ -141,7 +137,6 @@ receive_buffer_front :: proc(buffer: ^Receive_Buffer) -> []u8 {
 
 // Drops octets from the front and frees every chunk read to its end but the
 // tail, which is emptied and kept for the next append.
-@(private)
 receive_buffer_advance :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, octets: int) {
 	assert(octets >= 0 && octets <= buffer._bytes)
 	left := octets
@@ -168,7 +163,6 @@ receive_buffer_advance :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, oc
 }
 
 // Frees every chunk and returns how many octets were unread.
-@(private)
 receive_buffer_clear :: proc(s: ^Connection_State, buffer: ^Receive_Buffer) -> int {
 	unread := buffer._bytes
 	receive_buffer_destroy(buffer, s._allocator)
@@ -176,7 +170,6 @@ receive_buffer_clear :: proc(s: ^Connection_State, buffer: ^Receive_Buffer) -> i
 }
 
 // receive_buffer_clear with the allocator the chunks came from.
-@(private)
 receive_buffer_destroy :: proc(buffer: ^Receive_Buffer, allocator: mem.Allocator) {
 	for buffer._head != nil {
 		chunk := buffer._head
@@ -194,12 +187,10 @@ receive_buffer_destroy :: proc(buffer: ^Receive_Buffer, allocator: mem.Allocator
 	buffer^ = {}
 }
 
-@(private)
 receive_chunk_free :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, chunk: ^Receive_Chunk) {
 	receive_chunk_release(buffer, chunk, s._allocator)
 }
 
-@(private)
 receive_chunk_release :: proc(buffer: ^Receive_Buffer, chunk: ^Receive_Chunk, allocator: mem.Allocator) {
 	total := size_of(Receive_Chunk) + len(chunk.data)
 	buffer._allocated -= total

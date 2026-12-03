@@ -160,7 +160,7 @@ anti_replay_init :: proc(
 // are (socket_chain_error), a CertificateVerify that does not verify is
 // decrypt_error, and a message other than the one due unexpected_message.
 // ok is false for any other failure.
-@(private, require_results)
+@(require_results)
 server_peer_failure_alert :: proc(failure: Error) -> (alert: Alert_Description, ok: bool) {
 	if cause, chain := failure.(x509.Error); chain {
 		return error_to_alert(socket_chain_error(cause)), true
@@ -200,7 +200,7 @@ server_peer_failure_alert :: proc(failure: Error) -> (alert: Alert_Description, 
 	return .Internal_Error, false
 }
 
-@(private, require_results)
+@(require_results)
 server_handshake_error :: proc(failure: Error) -> Error {
 	if alert, ok := server_peer_failure_alert(failure); ok {
 		return alert_to_error(.Fatal, alert)
@@ -238,7 +238,7 @@ server_handshake_error :: proc(failure: Error) -> Error {
 	return Protocol_Error.Internal_Error
 }
 
-@(private, require_results)
+@(require_results)
 ticket_error :: proc(failure: Server_Ticket_Error) -> Error {
 	switch failure {
 	case .None:
@@ -256,7 +256,7 @@ ticket_error :: proc(failure: Server_Ticket_Error) -> Error {
 	return Protocol_Error.Internal_Error
 }
 
-@(private, require_results)
+@(require_results)
 anti_replay_error :: proc(failure: Anti_Replay_Error) -> Error {
 	switch failure {
 	case .None:
@@ -278,7 +278,6 @@ anti_replay_error :: proc(failure: Anti_Replay_Error) -> Error {
 	return Protocol_Error.Internal_Error
 }
 
-@(private)
 SERVER_HANDSHAKE_OUTPUT_CAP :: 2048
 
 Server_Handshake_Level :: enum {
@@ -302,7 +301,6 @@ Server_Handshake_Event_Kind :: enum {
 	Fatal,
 }
 
-@(private)
 Server_Handshake_Status :: enum {
 	Need_Input,
 	Need_Event_Drain,
@@ -371,7 +369,6 @@ Client_Hello_Info :: struct {
 Get_Certificate :: proc(hello: ^Client_Hello_Info, user: rawptr) -> ^Certificate
 
 // Fills hello from the ClientHello the handshake is answering.
-@(private)
 server_client_hello_info :: proc(owner: ^Server_Handshake, hello: ^Client_Hello_Info) {
 	view := &owner._hello
 	hello^ = {
@@ -412,7 +409,6 @@ server_client_hello_info :: proc(owner: ^Server_Handshake, hello: ^Client_Hello_
 // (client_hello_supports_certificate). When none is, the first whose leaf
 // names the server, else the first: its handshake then fails on what the
 // client cannot verify.
-@(private)
 certificate_select :: proc(
 	certificates: []^Certificate,
 	get_certificate: Get_Certificate,
@@ -498,7 +494,6 @@ client_hello_supports_certificate :: proc(hello: ^Client_Hello_Info, cert: ^Cert
 }
 
 // Whether the current leaf of cert names host (its SAN, RFC 6125).
-@(private)
 certificate_names :: proc(cert: ^Certificate, host: string) -> bool {
 	lease, credential, error := certificate_pin(cert)
 
@@ -572,7 +567,6 @@ Server_Handshake :: struct {
 	_binder_transcript:       Handshake_Transcript,
 }
 
-@(private)
 engine_server_handshake_init :: proc(
 	owner: ^Server_Handshake,
 	config: Server_Handshake_Config,
@@ -600,12 +594,10 @@ engine_server_handshake_init :: proc(
 	return nil
 }
 
-@(private)
 server_handshake_valid :: proc(owner: ^Server_Handshake) -> bool {
 	return owner != nil && owner._self == owner
 }
 
-@(private)
 server_handshake_wipe_free :: proc(owner: ^Server_Handshake, grant: []u8, alignment: int = 1) {
 	if raw_data(grant) == nil {
 		return
@@ -615,7 +607,6 @@ server_handshake_wipe_free :: proc(owner: ^Server_Handshake, grant: []u8, alignm
 	_, _ = owner._allocator.procedure(owner._allocator.data, .Free, 0, alignment, raw_data(grant), len(grant))
 }
 
-@(private)
 server_handshake_allocate :: proc(owner: ^Server_Handshake, size: int, alignment: int = 1) -> ([]u8, bool) {
 	owner._stats.allocation_attempts += 1
 	owner._stats.requested_bytes += size
@@ -633,7 +624,6 @@ server_handshake_allocate :: proc(owner: ^Server_Handshake, size: int, alignment
 	return grant, true
 }
 
-@(private)
 server_handshake_release_input :: proc(owner: ^Server_Handshake) {
 	owner._hello, owner._selection = {}, {}
 	owner._stats.live_bytes -= len(owner._input)
@@ -643,7 +633,6 @@ server_handshake_release_input :: proc(owner: ^Server_Handshake) {
 	owner._received, owner._message_size = 0, 0
 }
 
-@(private)
 server_handshake_clear_event :: proc(owner: ^Server_Handshake) {
 	crypto.zero_explicit(&owner._secret, size_of(owner._secret))
 	if len(owner._output) > 0 {
@@ -653,7 +642,6 @@ server_handshake_clear_event :: proc(owner: ^Server_Handshake) {
 	owner._event = {}
 }
 
-@(private)
 server_handshake_cleanup :: proc(owner: ^Server_Handshake, keep_parameters := false) {
 	if !keep_parameters {
 		server_resumption_clear(owner)
@@ -673,7 +661,6 @@ server_handshake_cleanup :: proc(owner: ^Server_Handshake, keep_parameters := fa
 	crypto.zero_explicit(&owner._transcript, size_of(owner._transcript))
 }
 
-@(private)
 server_handshake_id :: proc(owner: ^Server_Handshake) -> bool {
 	if owner._next_id == max(u64) {
 		return false
@@ -683,7 +670,6 @@ server_handshake_id :: proc(owner: ^Server_Handshake) -> bool {
 	return true
 }
 
-@(private)
 server_handshake_fail :: proc(owner: ^Server_Handshake, error: Error) {
 	// A producer may already have published failure. Preserve that borrow/ID.
 	if owner._phase == .Failed {
@@ -703,7 +689,6 @@ server_handshake_fail :: proc(owner: ^Server_Handshake, error: Error) {
 
 // Input borrows end on return. Only consumed bytes have transferred; resubmit
 // the untouched suffix. Finished input must contain Handshake-level bytes only.
-@(private)
 engine_server_handshake_feed :: proc(
 	owner: ^Server_Handshake,
 	level: Server_Handshake_Level,
@@ -886,7 +871,6 @@ engine_server_handshake_feed :: proc(
 	return consumed, .Need_Event_Drain, nil
 }
 
-@(private)
 engine_server_handshake_peek :: proc(owner: ^Server_Handshake) -> (Server_Handshake_Event, Error) {
 	if !server_handshake_valid(owner) {
 		return {}, .Invalid_Owner
@@ -903,7 +887,6 @@ engine_server_handshake_peek :: proc(owner: ^Server_Handshake) -> (Server_Handsh
 	return owner._event, nil
 }
 
-@(private)
 engine_server_handshake_accept :: proc(owner: ^Server_Handshake, id: u64) -> Error {
 	if !server_handshake_valid(owner) {
 		return .Invalid_Owner
@@ -955,7 +938,6 @@ engine_server_handshake_accept :: proc(owner: ^Server_Handshake, id: u64) -> Err
 }
 
 // No alert callback or network close: the transport owns those decisions.
-@(private)
 engine_server_handshake_abort :: proc(owner: ^Server_Handshake) -> Error {
 	if !server_handshake_valid(owner) {
 		return .Invalid_Owner
@@ -974,7 +956,6 @@ engine_server_handshake_abort :: proc(owner: ^Server_Handshake) -> Error {
 	return nil
 }
 
-@(private)
 engine_server_handshake_destroy :: proc(owner: ^Server_Handshake) -> Error {
 	if !server_handshake_valid(owner) {
 		return .Invalid_Owner
@@ -990,7 +971,6 @@ engine_server_handshake_destroy :: proc(owner: ^Server_Handshake) -> Error {
 	return nil
 }
 
-@(private)
 engine_server_handshake_stats :: proc(owner: ^Server_Handshake) -> (Server_Handshake_Stats, Error) {
 	if !server_handshake_valid(owner) {
 		return {}, .Invalid_Owner
@@ -1003,7 +983,6 @@ engine_server_handshake_stats :: proc(owner: ^Server_Handshake) -> (Server_Hands
 // manufacture success or install keys through the event consumer interface.
 // A borrowed DER chunk must remain pinned by its producer through acceptance
 // or cleanup. The flight producer owns that pin.
-@(private)
 server_handshake_publish :: proc(
 	owner: ^Server_Handshake,
 	source: Server_Handshake_Event,
@@ -1131,7 +1110,6 @@ Server_Client_Hello_Selection :: struct {
 
 // Inspect a complete or partial four-byte header without retaining it. A
 // coalesced suffix is allowed here; decode requires exactly one full message.
-@(private)
 server_client_hello_size :: proc(prefix: []u8, limits := Server_Client_Hello_Limits{ SERVER_CLIENT_HELLO_MAX_WIRE, SERVER_CLIENT_HELLO_MAX_ENTRIES }) -> (int, Server_Hello_Codec_Status) {
 	if limits.max_wire_bytes < 4 { return 0, .Limit }
 	if limits.max_wire_bytes > SERVER_CLIENT_HELLO_MAX_WIRE { return 0, .Limit }
@@ -1147,7 +1125,6 @@ server_client_hello_size :: proc(prefix: []u8, limits := Server_Client_Hello_Lim
 	return size, .None
 }
 
-@(private)
 server_hello_vector :: proc(data: []u8, prefix: int, minimum: int, multiple: int) -> ([]u8, bool) {
 	if len(data) < prefix { return nil, false }
 
@@ -1159,7 +1136,6 @@ server_hello_vector :: proc(data: []u8, prefix: int, minimum: int, multiple: int
 	return data[prefix:], true
 }
 
-@(private)
 server_hello_offer_contains :: proc(offers: []u8, value: u16) -> bool {
 	if len(offers)%2 != 0 { return false }
 
@@ -1353,7 +1329,6 @@ server_client_hello_decode :: proc(wire: []u8, limits := Server_Client_Hello_Lim
 	return hello, .None
 }
 
-@(private)
 server_hello_dns_name_valid :: proc(name: []u8) -> bool {
 	if len(name) == 0 || len(name) > MAX_SERVER_NAME_SIZE || name[len(name)-1] == '.' { return false }
 
@@ -1381,7 +1356,6 @@ server_hello_dns_name_valid :: proc(name: []u8) -> bool {
 	return label > 0 && name[len(name)-1] != '-'
 }
 
-@(private)
 server_hello_psk_valid :: proc(identities, binders: []u8) -> bool {
 	identity_count, binder_count := 0, 0
 
@@ -1506,7 +1480,6 @@ server_client_hello_negotiate :: proc(
 
 // The first suite of the client's list this offer selects. sha256_only keeps
 // the suites whose PSKs the ticket format can carry.
-@(private)
 server_negotiate_cipher :: proc(
 	hello: Server_Client_Hello_View,
 	offer: Server_Offer,
@@ -1543,7 +1516,6 @@ server_negotiate_cipher :: proc(
 
 // The client's share for group. Retry_Required when it sent none; Malformed
 // when the list is damaged or the share has the wrong shape for its group.
-@(private)
 server_key_share_find :: proc(key_shares: []u8, group: Named_Group) -> ([]u8, Server_Hello_Codec_Status) {
 	for n := 0; n < len(key_shares); {
 		if len(key_shares) - n < 4 {
@@ -1590,14 +1562,12 @@ Server_Handshake_Parameters_Config :: struct {
 	quic_transport_parameters: []u8,
 }
 
-@(private)
 Server_Handshake_Parameters :: struct {
 	mode:                        Server_Handshake_Mode,
 	alpn, peer_quic, local_quic: []u8,
 	authenticated:               bool,
 }
 
-@(private)
 Server_Parameters :: struct {
 	storage:  []u8,
 	value:    Server_Handshake_Parameters,
@@ -1609,7 +1579,6 @@ Server_Parameters :: struct {
 // validate peer transport-parameter semantics and its own local parameters.
 // Configuration is borrowed for this call only. API/config errors preserve the
 // pending event; protocol/resource rejection terminates and revokes all borrows.
-@(private)
 engine_server_handshake_select_parameters :: proc(
 	owner: ^Server_Handshake,
 	id: u64,
@@ -1645,7 +1614,6 @@ engine_server_handshake_select_parameters :: proc(
 // authenticated value does not permit application delivery until Complete is
 // accepted. Copy durable values before accepting Complete; all borrows end then,
 // or on failure/abort/destroy. This query never exposes the raw offer as selected.
-@(private)
 engine_server_handshake_parameters :: proc(
 	owner: ^Server_Handshake,
 ) -> (
@@ -1665,7 +1633,6 @@ engine_server_handshake_parameters :: proc(
 	return value, nil
 }
 
-@(private)
 server_parameters_select :: proc(
 	owner: ^Server_Handshake,
 	config: Server_Handshake_Parameters_Config,
@@ -1766,7 +1733,6 @@ server_parameters_select :: proc(
 	return nil
 }
 
-@(private)
 server_parameters_clear :: proc(owner: ^Server_Handshake) {
 	owner._stats.live_bytes -= len(owner._parameters.storage)
 	server_handshake_wipe_free(owner, owner._parameters.storage)
@@ -1774,7 +1740,6 @@ server_parameters_clear :: proc(owner: ^Server_Handshake) {
 }
 
 // Bounded by 6 + (4+2+1+255) + (4+1024) = 1296 bytes, below scratch.
-@(private)
 server_parameters_extensions :: proc(owner: ^Server_Handshake) -> Error {
 	wire: [1300]u8
 	at := 6
@@ -1810,17 +1775,14 @@ server_parameters_extensions :: proc(owner: ^Server_Handshake) -> Error {
 
 // Reuses application-secret storage before any flight/credentials exist. The
 // first hello stays immutable while the second is assembled in ordinary input.
-@(private)
 Server_Retry :: struct {
 	first_hello: []u8,
 }
 
-@(private)
 server_retry_active :: proc(owner: ^Server_Handshake) -> bool {
 	return owner._flight.stage == .Retry_Wait
 }
 
-@(private)
 server_retry_clear :: proc(owner: ^Server_Handshake) {
 	grant := owner._flight.retry.first_hello
 	owner._stats.live_bytes -= len(grant)
@@ -1831,7 +1793,6 @@ server_retry_clear :: proc(owner: ^Server_Handshake) {
 
 // No cookie is emitted: this is a stateful single key-share retry. The cookie
 // budget is zero; unsolicited cookies are rejected by the hello decoder.
-@(private)
 server_retry_begin :: proc(owner: ^Server_Handshake) -> Error {
 	owner._flight.stage = .Retry_Wait
 	owner._flight.retry.first_hello = owner._input
@@ -1863,7 +1824,6 @@ server_retry_begin :: proc(owner: ^Server_Handshake) -> Error {
 	return server_flight_bytes(owner, mem.slice_ptr(cast(^u8)(cast(rawptr)&wire), at), true)
 }
 
-@(private)
 server_retry_extensions_at :: proc(hello: Server_Client_Hello_View) -> int {
 	at := 39 + len(hello.session_id)
 	at += 2 + int(hello_u16(hello.wire, at))
@@ -1874,7 +1834,6 @@ server_retry_extensions_at :: proc(hello: Server_Client_Hello_View) -> int {
 // Both inputs have already passed the bounded codec. Unknown extensions and
 // ordering must stay identical too. Only key_share, PSK update, early_data
 // removal and zero padding are exceptions to exact equality.
-@(private)
 server_retry_invariants :: proc(first, second: Server_Client_Hello_View, group: Named_Group) -> bool {
 	if second.early_data { return false }
 	if len(second.key_shares) < 4 { return false }
@@ -1933,7 +1892,6 @@ server_retry_invariants :: proc(first, second: Server_Client_Hello_View, group: 
 // We never select PSK. The client may update ages/binder values and remove
 // identities incompatible with SHA256 (binder size !=32), retaining order and
 // unchanged identity bytes/compatible binder sizes. No PSK may be added.
-@(private)
 server_retry_psk_invariants :: proc(first, second: Server_Client_Hello_View) -> bool {
 	a, b, ab, bb := 0, 0, 0, 0
 
@@ -2012,7 +1970,6 @@ Server_Application_Secrets :: struct {
 }
 
 // Bytes of one traffic secret of the flight's suite.
-@(private)
 server_flight_secret_size :: proc(f: ^Server_Flight) -> int {
 	return hash.DIGEST_SIZES[CIPHER_SUITE_HASH[f.cipher]]
 }
@@ -2021,7 +1978,6 @@ server_flight_secret_size :: proc(f: ^Server_Flight) -> int {
 // cert alive until destroy/abort. Pins its current generation, which a later
 // certificate_replace or certificate_close does not change. Parameters are
 // explicitly selected, or default to optional TCP/no ALPN.
-@(private)
 engine_server_handshake_start_flight :: proc(
 	owner: ^Server_Handshake,
 	cert: ^Certificate,
@@ -2122,7 +2078,6 @@ engine_server_handshake_start_flight :: proc(
 	return nil
 }
 
-@(private)
 server_flight_cleanup :: proc(owner: ^Server_Handshake) {
 	if server_retry_active(owner) {
 		server_retry_clear(owner)
@@ -2135,14 +2090,12 @@ server_flight_cleanup :: proc(owner: ^Server_Handshake) {
 	crypto.zero_explicit(&owner._flight, size_of(owner._flight))
 }
 
-@(private)
 server_flight_put24 :: proc(dst: []u8, value: int) {
 	dst[0], dst[1], dst[2] = u8(value >> 16), u8(value >> 8), u8(value)
 }
 
 // Explicit pointer views at stack-backed call sites preserve the copy contract:
 // publish uses borrow_bytes=false and copies bytes before returning.
-@(private)
 server_flight_bytes :: proc(owner: ^Server_Handshake, bytes: []u8, initial := false) -> Error {
 	return server_handshake_publish(
 		owner,
@@ -2150,7 +2103,6 @@ server_flight_bytes :: proc(owner: ^Server_Handshake, bytes: []u8, initial := fa
 	)
 }
 
-@(private)
 server_flight_secret :: proc(
 	owner: ^Server_Handshake,
 	secret: []u8,
@@ -2172,7 +2124,6 @@ server_flight_secret :: proc(
 // Called only with no outstanding borrow. State advances when publishing; the
 // next stage cannot execute until that entire event was accepted. Hashing occurs
 // exactly once in accept, so SH/CV/Finished snapshots include accepted bytes only.
-@(private)
 server_flight_next :: proc(owner: ^Server_Handshake) -> Error {
 	f := &owner._flight
 
@@ -2370,14 +2321,12 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Error {
 }
 
 // Keep the X25519 wrapper used by deterministic fixtures.
-@(private)
 server_flight_hello :: proc(dst: []u8, session: []u8, public, random: [32]u8) -> int {
 	pub := public
 
 	return server_flight_group_hello(dst, session, .X25519, pub[:], random)
 }
 
-@(private)
 server_flight_group_hello :: proc(
 	dst: []u8,
 	session: []u8,
@@ -2411,7 +2360,6 @@ server_flight_group_hello :: proc(
 	return at
 }
 
-@(private)
 server_flight_curve :: proc(group: Named_Group) -> ecdh.Curve {
 	#partial switch group {
 	case .X448:
@@ -2427,7 +2375,6 @@ server_flight_curve :: proc(group: Named_Group) -> ecdh.Curve {
 }
 
 // The group of a curve of Server_Handshake_Config.curve_preferences.
-@(private)
 server_curve_group :: proc(curve: ecdh.Curve) -> Named_Group {
 	switch curve {
 	case .Invalid:
@@ -2446,7 +2393,6 @@ server_curve_group :: proc(curve: ecdh.Curve) -> Named_Group {
 
 // Private deterministic seam; production uses OS-generated keys through the
 // pointer API, never a by-value ECDH union or a persistent per-owner key.
-@(private)
 server_flight_prepare_hello :: proc(owner: ^Server_Handshake, private_key, random: [32]u8) -> Error {
 	private: ecdh.Private_Key
 	defer ecdh.private_key_clear(&private)
@@ -2465,7 +2411,6 @@ server_flight_prepare_hello :: proc(owner: ^Server_Handshake, private_key, rando
 // into share_dst and the shared secret into secret_dst. X25519MLKEM768
 // encapsulates to the client's ML-KEM key and adds X25519 with private
 // (RFC 8446 section 4.2.8; the hybrid concatenates KEM then ECDH).
-@(private)
 server_flight_key_exchange :: proc(
 	group: Named_Group,
 	private: ^ecdh.Private_Key,
@@ -2513,7 +2458,6 @@ server_flight_key_exchange :: proc(
 
 // Emits ServerHello for the selected suite and group, then runs upstream's
 // schedule to the handshake traffic secrets over the transcript through it.
-@(private)
 server_flight_prepare_ecdh :: proc(
 	owner: ^Server_Handshake,
 	private: ^ecdh.Private_Key,
@@ -2583,7 +2527,6 @@ server_flight_prepare_ecdh :: proc(
 
 // Reuse the now unborrowed output grant for at most 36 input bytes. No new
 // allocation or persistent owner storage is needed after draining the flight.
-@(private)
 server_handshake_finished_feed :: proc(
 	owner: ^Server_Handshake,
 	level: Server_Handshake_Level,
@@ -2686,7 +2629,6 @@ server_handshake_finished_feed :: proc(
 // Constant-time check of the client's verify_data against the MAC of the
 // client handshake traffic secret over the transcript through server Finished
 // and any client authentication flight.
-@(private)
 server_finished_matches :: proc(owner: ^Server_Handshake, verify_data: []u8) -> bool {
 	algorithm := CIPHER_SUITE_HASH[owner._flight.cipher]
 	digest_size := hash.DIGEST_SIZES[algorithm]
@@ -2720,7 +2662,6 @@ server_handshake_peer_identity :: proc(owner: ^Server_Handshake) -> Peer_Identit
 	return owner._peer_identity
 }
 
-@(private)
 server_client_auth_clear :: proc(owner: ^Server_Handshake) {
 	if owner._client_auth == nil {
 		return
@@ -2738,7 +2679,6 @@ server_client_auth_clear :: proc(owner: ^Server_Handshake) {
 	owner._client_auth = nil
 }
 
-@(private)
 server_client_auth_verify_chain :: proc(owner: ^Server_Handshake, message: []u8) -> Error {
 	auth := owner._client_auth
 	certs, e := engine_server_certificates_parse(message, owner._allocator)
@@ -2787,7 +2727,6 @@ server_client_auth_verify_chain :: proc(owner: ^Server_Handshake, message: []u8)
 // may also be signed with PKCS#1 v1.5, which signature_algorithms_cert adds
 // (section 4.2.3), as Go's server lists them.
 @(rodata)
-@(private)
 SERVER_CLIENT_VERIFY_SCHEMES := []Signature_Scheme {
 	.Ecdsa_Secp256r1_Sha256,
 	.Ecdsa_Secp384r1_Sha384,
@@ -2802,7 +2741,6 @@ SERVER_CLIENT_VERIFY_SCHEMES := []Signature_Scheme {
 // signature_algorithms_cert with those and rsa_pkcs1_sha256/384/512. A
 // client whose key signs with any of them can answer; with only the first
 // three, one with a P-384 or a PSS-SHA384 key had nothing to send.
-@(private)
 SERVER_CERTIFICATE_REQUEST :: [?]u8 {
 	13, 0, 0, 45, // CertificateRequest, 45 bytes.
 	0, // certificate_request_context
@@ -2811,7 +2749,6 @@ SERVER_CERTIFICATE_REQUEST :: [?]u8 {
 	0, 50, 0, 20, 0, 18, 4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 8, 7, 4, 1, 5, 1, 6, 1,
 }
 
-@(private)
 server_client_auth_verify_signature :: proc(owner: ^Server_Handshake, message: []u8) -> Error {
 	if len(message) < 8 || message[0] != 15 || handshake_body_size(message) + 4 != len(message) {
 		return Authentication_Error.Certificate_Verify_Length_Mismatch
@@ -2850,7 +2787,6 @@ server_client_auth_verify_signature :: proc(owner: ^Server_Handshake, message: [
 	return nil
 }
 
-@(private)
 server_client_auth_feed :: proc(
 	owner: ^Server_Handshake,
 	level: Server_Handshake_Level,
@@ -2990,7 +2926,6 @@ server_client_auth_feed :: proc(
 	}
 }
 
-@(private)
 Server_Resumption :: struct {
 	claims:                           Server_Ticket_Claims,
 	master:                           [32]u8,
@@ -3005,12 +2940,10 @@ Server_Resumption :: struct {
 	now:                              time.Time,
 }
 
-@(private)
 server_handshake_resumed :: proc(owner: ^Server_Handshake) -> bool {
 	return server_handshake_valid(owner) && owner._phase == .Complete && owner._resumed
 }
 
-@(private)
 server_resumption_clear :: proc(owner: ^Server_Handshake) {
 	if owner._resumption == nil {
 		return
@@ -3024,7 +2957,6 @@ server_resumption_clear :: proc(owner: ^Server_Handshake) {
 	); owner._resumption = nil
 }
 
-@(private)
 server_resumption_policy :: proc(owner: ^Server_Handshake) -> (out: [32]u8) {
 	h: sha2.Context_256
 	sha2.init_256(&h)
@@ -3043,7 +2975,6 @@ server_resumption_policy :: proc(owner: ^Server_Handshake) -> (out: [32]u8) {
 	return
 }
 
-@(private)
 server_resumption_prepare :: proc(owner: ^Server_Handshake, now: time.Time) -> Error {
 	config := owner._config.tickets
 
@@ -3218,7 +3149,6 @@ server_resumption_prepare :: proc(owner: ^Server_Handshake, now: time.Time) -> E
 }
 
 // Whether the client's psk_key_exchange_modes lists psk_dhe_ke.
-@(private)
 server_psk_dhe_offered :: proc(modes: []u8) -> bool {
 	for mode in modes {
 		if mode == PSK_DHE_KE {
@@ -3229,7 +3159,6 @@ server_psk_dhe_offered :: proc(modes: []u8) -> bool {
 	return false
 }
 
-@(private)
 server_resumption_issue :: proc(owner: ^Server_Handshake, finished: []u8) -> bool {
 	state := owner._resumption
 
@@ -3310,10 +3239,8 @@ server_handshake_early_identity :: proc(owner: ^Server_Handshake) -> Peer_Identi
 	return { authenticated = owner._resumption.claims.authenticated, certificate_sha256 = owner._resumption.claims.peer }
 }
 
-@(private)
 SERVER_TICKET_MAX_LIFETIME :: 7 * 24 * time.Hour
 
-@(private)
 Server_Ticket_Error :: enum {
 	None,
 	Invalid,
@@ -3322,7 +3249,6 @@ Server_Ticket_Error :: enum {
 	Clock,
 }
 
-@(private)
 Server_Ticket_Key :: struct {
 	valid:   bool,
 	id:      u64,
@@ -3346,7 +3272,6 @@ Server_Ticket_Config :: struct {
 	early_data:   ^Server_Early_Data_Config,
 }
 
-@(private)
 engine_server_ticket_keys_init :: proc(
 	keys: ^Server_Ticket_Keys,
 	max_lifetime: time.Duration = 24 * time.Hour,
@@ -3378,7 +3303,6 @@ engine_server_ticket_keys_init :: proc(
 
 // Retain at most one previous key for max_lifetime. A second rotation revokes
 // older tickets immediately. Secret keys are always freshly generated.
-@(private)
 engine_server_ticket_keys_rotate :: proc(keys: ^Server_Ticket_Keys, now: time.Time) -> Server_Ticket_Error {
 	if keys == nil {
 		return .Invalid
@@ -3417,12 +3341,10 @@ engine_server_ticket_keys_rotate :: proc(keys: ^Server_Ticket_Keys, now: time.Ti
 // handshakes that read the clock in one order and take the lock in the
 // other, or a small step of the system clock. Further back is a clock that
 // ran backwards, which could reopen expired tickets, and is refused.
-@(private)
 SERVER_TICKET_CLOCK_SKEW :: i64(60)
 
 // Called under keys._mutex. Moves the keys' clock to sec unless sec is
 // further than the skew behind it; the clock itself never runs backwards.
-@(private)
 server_ticket_clock_advance :: proc(keys: ^Server_Ticket_Keys, sec: i64) -> bool {
 	if sec > max(i64) - keys._max_age {
 		return false
@@ -3464,17 +3386,14 @@ server_ticket_config_valid :: proc(config: ^Server_Ticket_Config) -> bool {
 	return keys._initialized && !keys._closed && i64(config.lifetime / time.Second) <= keys._max_age
 }
 
-@(private)
 TICKET_PLAIN_SIZE :: 8 * 5 + 32 * 6 + 1 + 4 + 2 + SERVER_EARLY_CONTEXT_MAX + 1 + 2
 
-@(private)
 TICKET_WIRE_SIZE :: 8 + 12 + TICKET_PLAIN_SIZE + 16
 
 // A ticket of another size (one sealed before the cipher suite was a claim)
 // is skipped unopened. The NewSessionTicket fits Server_Resumption.wire.
 #assert(4 + 4 + 4 + 1 + 16 + 2 + TICKET_WIRE_SIZE + 2 + 8 <= 512)
 
-@(private)
 Server_Ticket_Claims :: struct {
 	issued, expires, peer_expires:            i64,
 	generation, policy_epoch:                 u64,
@@ -3488,13 +3407,10 @@ Server_Ticket_Claims :: struct {
 	cipher:                                   u16,
 }
 
-@(private)
 ticket_put64 :: proc(out: []u8, n: u64) {for i in 0 ..< 8 { out[i] = u8(n >> u64(56 - 8 * i)) }}
 
-@(private)
 ticket_get64 :: proc(input: []u8) -> (n: u64) {for b in input[:8] { n = (n << 8) | u64(b) }; return}
 
-@(private)
 ticket_hash :: proc(input: []u8) -> (out: [32]u8) {
 	h: sha2.Context_256
 	sha2.init_256(&h)
@@ -3503,7 +3419,6 @@ ticket_hash :: proc(input: []u8) -> (out: [32]u8) {
 	return
 }
 
-@(private)
 server_ticket_crypt :: proc(
 	config: ^Server_Ticket_Config,
 	claims: ^Server_Ticket_Claims,

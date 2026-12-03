@@ -222,7 +222,6 @@ Conn :: struct {
 	client_auth_offset: int,
 }
 
-@(private)
 engine_config_validate :: proc(config: Config) -> Client_Error {
 	for cert in config.certificates {
 		if cert == nil do return .Invalid_Client_Certificate
@@ -262,7 +261,6 @@ engine_config_validate :: proc(config: Config) -> Client_Error {
 // Like Go's tls.Client, wrapping performs no network I/O.
 // Ownership of the transport transfers only on success. On failure the caller
 // retains it. A closed Conn cannot be reinitialized accidentally.
-@(private)
 engine_client :: proc(
 	conn: ^Conn,
 	underlying: trans.Connection,
@@ -300,7 +298,6 @@ engine_client :: proc(
 }
 
 // Whether the configuration may leave root_cas empty.
-@(private)
 config_roots_optional :: proc(config: Config) -> bool {
 	return config.insecure_skip_verify || config.no_system_roots
 }
@@ -309,7 +306,6 @@ config_roots_optional :: proc(config: Config) -> bool {
 // process-wide pool (system_roots_cache), loaded by the first connection
 // that needs it and borrowed read-only by every one after. A nil list is
 // omitted trust. An explicit slice is not combined with the system store.
-@(private)
 client_trust :: proc(
 	config: Config,
 	allocator: mem.Allocator,
@@ -343,7 +339,6 @@ client_trust :: proc(
 
 // Drops the connection's view of the shared system roots. The pool itself
 // belongs to system_roots_cache and is never freed here.
-@(private)
 system_roots_release :: proc(conn: ^Conn) {
 	if conn == nil || conn.system_roots == nil do return
 	conn.config.root_cas = nil
@@ -361,7 +356,6 @@ system_roots_release :: proc(conn: ^Conn) {
 // its Client_Error, a TCP connection that was not made its net.Dial_Error
 // (General_Error.Name_Resolution_Failed when core:net has another error), and
 // a failed handshake the error of engine_handshake.
-@(private)
 engine_dial :: proc(
 	conn: ^Conn,
 	host: string,
@@ -471,7 +465,6 @@ connection_state :: proc(conn: ^Conn) -> Connection_State {
 
 // Zero clears a deadline. Like read/write, callers must serialize these
 // operations; this client does not yet support concurrent connection access.
-@(private)
 engine_set_read_deadline :: proc(conn: ^Conn, deadline: time.Time) -> trans.Network_Error {
 	if conn == nil || conn.phase == .Uninitialized {
 		return trans.Connection_Error.Invalid_Connection
@@ -482,7 +475,6 @@ engine_set_read_deadline :: proc(conn: ^Conn, deadline: time.Time) -> trans.Netw
 	return trans.set_read_deadline(conn.transport, deadline)
 }
 
-@(private)
 engine_set_write_deadline :: proc(conn: ^Conn, deadline: time.Time) -> trans.Network_Error {
 	if conn == nil || conn.phase == .Uninitialized {
 		return trans.Connection_Error.Invalid_Connection
@@ -493,7 +485,6 @@ engine_set_write_deadline :: proc(conn: ^Conn, deadline: time.Time) -> trans.Net
 	return trans.set_write_deadline(conn.transport, deadline)
 }
 
-@(private)
 engine_set_deadline :: proc(conn: ^Conn, deadline: time.Time) -> trans.Network_Error {
 	if conn == nil || conn.phase == .Uninitialized {
 		return trans.Connection_Error.Invalid_Connection
@@ -508,7 +499,6 @@ engine_set_deadline :: proc(conn: ^Conn, deadline: time.Time) -> trans.Network_E
 
 // Releases a connection without sending close_notify. Use after protocol/I/O
 // failure when a graceful write cannot safely complete within a deadline.
-@(private)
 engine_abort :: proc(conn: ^Conn) -> Error {
 	if conn == nil || conn.phase == .Uninitialized {
 		return .Invalid_State
@@ -613,7 +603,6 @@ Async_Send_Kind :: enum {
 
 // Wraps without I/O. Success transfers transport ownership; failure leaves it
 // with the caller. Roots and allocator are explicit, as in the blocking client.
-@(private)
 engine_async_client :: proc(
 	conn: ^Async_Conn,
 	underlying: trans.Async_Connection,
@@ -666,7 +655,6 @@ engine_async_client :: proc(
 
 // The handshake occupies its own operation. Read/write submissions are rejected
 // until it succeeds. Cancellation is terminal for a partially exchanged handshake.
-@(private)
 engine_async_handshake :: proc(
 	conn: ^Async_Conn,
 	op: ^Async_Handshake_Operation,
@@ -688,7 +676,6 @@ engine_async_handshake :: proc(
 	return {}
 }
 
-@(private)
 engine_async_cancel_handshake :: proc(conn: ^Async_Conn) -> trans.Network_Error {
 	if conn == nil || !conn.initialized do return trans.Connection_Error.Invalid_Connection
 	if conn.handshake_op == nil || conn.protocol.phase == .Established do return {}
@@ -703,13 +690,11 @@ async_connection :: proc(conn: ^Async_Conn) -> trans.Async_Connection {
 	return { data = conn, submit = async_submit, cancel = async_cancel }
 }
 
-@(private)
 engine_async_failure :: proc(conn: ^Async_Conn) -> Error {
 	if conn == nil do return .Invalid_State
 	return conn.io_error
 }
 
-@(private)
 async_submit :: proc(
 	data: rawptr,
 	op: ^trans.Async_Operation,
@@ -756,7 +741,6 @@ async_submit :: proc(
 	return {}
 }
 
-@(private)
 async_cancel :: proc(data: rawptr, op: ^trans.Async_Operation) -> trans.Network_Error {
 	conn := cast(^Async_Conn)data
 
@@ -776,7 +760,6 @@ async_cancel :: proc(data: rawptr, op: ^trans.Async_Operation) -> trans.Network_
 	return {}
 }
 
-@(private)
 async_queue :: proc(conn: ^Async_Conn) {
 	if !conn.queued {
 		conn.queued = true
@@ -784,7 +767,6 @@ async_queue :: proc(conn: ^Async_Conn) {
 	}
 }
 
-@(private)
 async_pump :: proc(data: rawptr) {
 	conn := cast(^Async_Conn)data
 
@@ -810,7 +792,6 @@ async_pump :: proc(data: rawptr) {
 	}
 }
 
-@(private)
 async_terminal :: proc(conn: ^Async_Conn, error: trans.Network_Error, details: Error) {
 	if conn.failure == nil {
 		conn.failure = error
@@ -845,7 +826,6 @@ async_terminal :: proc(conn: ^Async_Conn, error: trans.Network_Error, details: E
 // handshake_alert_stage's alert; after it, the alert is sealed under the
 // current send key. Nothing is sent behind a record already on its way or
 // after a torn write, whose sequence number is lost.
-@(private)
 async_protocol_fail :: proc(conn: ^Async_Conn, details: Error) {
 	p := &conn.protocol
 
@@ -864,7 +844,6 @@ async_protocol_fail :: proc(conn: ^Async_Conn, details: Error) {
 	async_terminal(conn, trans.Connection_Error.Protocol_Failed, details)
 }
 
-@(private)
 async_write_terminal :: proc(conn: ^Async_Conn, error: trans.Network_Error, details: Error) {
 	if conn.failure == nil && conn.write_failure == nil {
 		conn.write_failure = error
@@ -875,7 +854,6 @@ async_write_terminal :: proc(conn: ^Async_Conn, error: trans.Network_Error, deta
 	async_queue(conn)
 }
 
-@(private)
 async_emit :: proc(
 	conn: ^Async_Conn,
 	kind: trans.Async_Operation_Kind,
@@ -894,7 +872,6 @@ async_emit :: proc(
 	op.callback(op)
 }
 
-@(private)
 async_handshake_complete :: proc(conn: ^Async_Conn, error: trans.Network_Error) {
 	op := conn.handshake_op
 
@@ -904,7 +881,6 @@ async_handshake_complete :: proc(conn: ^Async_Conn, error: trans.Network_Error) 
 	op.callback(op)
 }
 
-@(private)
 async_shutdown_drive :: proc(conn: ^Async_Conn) {
 	if conn.rx.pending do trans.async_cancel(conn.transport, &conn.rx)
 	if conn.tx.pending {
@@ -969,7 +945,6 @@ async_shutdown_drive :: proc(conn: ^Async_Conn) {
 }
 
 // Erases the keys and buffers and frees what the connection allocated.
-@(private)
 async_cleanup :: proc(conn: ^Async_Conn) {
 	alpn_clear(&conn.protocol)
 	application_clear(&conn.protocol.application)
@@ -987,7 +962,6 @@ async_cleanup :: proc(conn: ^Async_Conn) {
 // Accepted operations are dropped with pending cleared and no callback runs.
 // closing then makes every later operation, close included, return Closed, and
 // queued keeps the dead executor from being asked to run the pump again.
-@(private)
 engine_async_abandon :: proc(conn: ^Async_Conn) {
 	if conn == nil || !conn.initialized || conn.abandoned do return
 	conn.abandoned = true
@@ -1017,7 +991,6 @@ engine_async_abandon :: proc(conn: ^Async_Conn) {
 	if conn.failure == nil do conn.failure = closed
 }
 
-@(private)
 async_shutdown_done :: proc(op: ^trans.Async_Operation) {
 	conn := cast(^Async_Conn)op.user_data
 	conn.transport_closed = true
@@ -1027,12 +1000,9 @@ async_shutdown_done :: proc(op: ^trans.Async_Operation) {
 
 // Bounds memory and processing for peers that never produce application data.
 MAX_NEW_SESSION_TICKET_BODY_SIZE :: 4 + 4 + 1 + 255 + 2 + 65535 + 2 + 65534
-@(private)
 MAX_NON_APPLICATION_RECORDS :: 1024
 // Upstream's client gives up a recv after this many records without data.
-@(private)
 UPSTREAM_MAX_USELESS_RECORDS :: 16
-@(private)
 NEW_SESSION_TICKET_TYPE :: cast(u8)4
 
 // Internal connection-owned state. Its fixed post-handshake buffer covers the
@@ -1066,7 +1036,6 @@ application_init :: proc {
 
 // Takes over the client's application traffic secrets and AEAD state from
 // the schedule. A nonempty resumption_master allows tickets to be remembered.
-@(private)
 application_init_schedule :: proc(
 	state: ^Application_State,
 	secrets: ^Connection_Secrets,
@@ -1097,7 +1066,6 @@ application_init_schedule :: proc(
 // TLS_AES_128_GCM_SHA256 application secrets by value, for peers that drive
 // the pure codecs. The protections use the keys and IVs exactly as given; a
 // later KeyUpdate derives from the traffic secrets.
-@(private)
 application_init_secrets :: proc(
 	state: ^Application_State,
 	secrets: Application_Secrets,
@@ -1126,7 +1094,6 @@ application_init_secrets :: proc(
 	state.initialized = true
 }
 
-@(private)
 application_clear :: proc(state: ^Application_State) {
 	if state != nil {
 		clear_connection_secrets(&state.secrets)
@@ -1138,7 +1105,6 @@ application_clear :: proc(state: ^Application_State) {
 // destination retains the rest of the decrypted record for later calls. EOF
 // means authenticated close_notify; a raw transport close is the transport's
 // Peer_Closed.
-@(private)
 engine_read :: proc(conn: ^Conn, dst: []u8) -> (received: int, error: Error) {
 	if err := application_ensure(conn); err != nil {
 		return 0, err
@@ -1160,7 +1126,6 @@ engine_read :: proc(conn: ^Conn, dst: []u8) -> (received: int, error: Error) {
 // application_write_records. A failure is returned, not recorded: the caller
 // owns the connection's terminal state. A KeyUpdate request is answered here
 // unless conn.defer_key_updates leaves key_update_pending for the caller.
-@(private)
 application_read_records :: proc(conn: ^Conn, dst: []u8) -> (received: int, error: Error) {
 	if len(dst) == 0 {
 		return 0, {}
@@ -1223,7 +1188,6 @@ application_read_records :: proc(conn: ^Conn, dst: []u8) -> (received: int, erro
 	return 0, io.Error.No_Progress
 }
 
-@(private)
 application_alert_read :: proc(conn: ^Conn, content: []u8) -> Error {
 	err := application_alert_apply(&conn.application, content)
 	// close_notify is the end of the stream; any other alert is a failure.
@@ -1236,7 +1200,6 @@ application_alert_read :: proc(conn: ^Conn, content: []u8) -> Error {
 
 // close_notify ends the receive direction (EOF) and user_canceled is
 // ignored; any other alert is the peer's fatal error, returned unrecorded.
-@(private)
 application_alert_apply :: proc(state: ^Application_State, content: []u8) -> Error {
 	switch content[1] {
 	case 0:
@@ -1254,7 +1217,6 @@ application_alert_apply :: proc(state: ^Application_State, content: []u8) -> Err
 // Splits application bytes into records of at most 16KiB. A partial transport
 // write is terminal: its record cannot be retried under a reused nonce. The
 // returned count includes only complete records successfully sent.
-@(private)
 engine_write :: proc(conn: ^Conn, src: []u8) -> (written: int, error: Error) {
 	if err := application_ensure(conn); err != nil {
 		return 0, err
@@ -1273,7 +1235,6 @@ engine_write :: proc(conn: ^Conn, src: []u8) -> (written: int, error: Error) {
 // The send direction of an established TLS 1.3 connection: it touches only
 // the send protection and the client's traffic secret. A failure is
 // returned, not recorded.
-@(private)
 application_write_records :: proc(conn: ^Conn, src: []u8) -> (written: int, error: Error) {
 	for written < len(src) {
 		// Reserve the final allowed old-key record for KeyUpdate itself.
@@ -1297,7 +1258,6 @@ application_write_records :: proc(conn: ^Conn, src: []u8) -> (written: int, erro
 
 // Sends close_notify under the current application keys, then always closes
 // the transport once and destroys key material. It does not wait for a reply.
-@(private)
 engine_close :: proc(conn: ^Conn) -> Error {
 	if conn == nil do return .Invalid_State
 
@@ -1331,7 +1291,6 @@ engine_close :: proc(conn: ^Conn) -> Error {
 	return err
 }
 
-@(private)
 application_ensure :: proc(conn: ^Conn) -> Error {
 	if conn == nil do return .Invalid_State
 
@@ -1360,7 +1319,6 @@ application_ensure :: proc(conn: ^Conn) -> Error {
 	return {}
 }
 
-@(private)
 application_record_write :: proc(
 	conn: ^Conn,
 	content_type: TLS_Content_Type,
@@ -1385,7 +1343,6 @@ application_record_write :: proc(
 	return written, nil
 }
 
-@(private)
 application_record_read :: proc(conn: ^Conn) -> (TLS_Content_Type, []u8, Error) {
 	wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
 	wire_size, wire_error := application_record_wire_read(conn, wire[:])
@@ -1407,7 +1364,6 @@ application_record_read :: proc(conn: ^Conn) -> (TLS_Content_Type, []u8, Error) 
 // record taken from the transport, header included: the size of the record
 // when the read completed. A transport error of Peer_Closed is an end of
 // stream without close_notify.
-@(private)
 application_record_wire_read :: proc(conn: ^Conn, wire: []u8) -> (received: int, error: Error) {
 	header_err: trans.Network_Error
 	received, header_err = trans.read_exact(conn.transport, wire[:RECORD_HEADER_SIZE])
@@ -1443,7 +1399,6 @@ application_record_wire_read :: proc(conn: ^Conn, wire: []u8) -> (received: int,
 	return received, nil
 }
 
-@(private)
 application_post_handshake :: proc(conn: ^Conn, content: []u8) -> Error {
 	state := &conn.application
 
@@ -1494,7 +1449,6 @@ application_post_handshake :: proc(conn: ^Conn, content: []u8) -> Error {
 	return {}
 }
 
-@(private)
 application_post_message :: proc(conn: ^Conn, message: []u8, record_ended: bool) -> Error {
 	state := &conn.application
 
@@ -1532,7 +1486,6 @@ application_post_message :: proc(conn: ^Conn, message: []u8, record_ended: bool)
 	return {}
 }
 
-@(private)
 application_post_header_validate :: proc(state: ^Application_State) -> Error {
 	size := handshake_body_size(state.post_handshake[:4])
 	message_type := state.post_handshake[0]
@@ -1558,7 +1511,6 @@ application_post_header_validate :: proc(state: ^Application_State) -> Error {
 	return {}
 }
 
-@(private)
 application_send_key_update :: proc(conn: ^Conn, update_requested := Key_Update_Request.Update_Not_Requested) -> Error {
 	response := [?]u8{ cast(u8)Handshake_Type.Key_Update, 0, 0, 1, u8(update_requested) }
 
@@ -1572,7 +1524,6 @@ application_send_key_update :: proc(conn: ^Conn, update_requested := Key_Update_
 
 // Advances the client's send secret one generation (upstream's
 // update_connection_secret) and installs its keys at sequence zero.
-@(private)
 application_rotate_send_key :: proc(conn: ^Conn) {
 	state := &conn.application
 	update_connection_secret(&state.secrets, true)
@@ -1581,14 +1532,12 @@ application_rotate_send_key :: proc(conn: ^Conn) {
 
 // True when the next record must be a KeyUpdate: the final record allowed
 // under the current send key is reserved for it.
-@(private)
 application_send_key_exhausted :: proc(state: ^Application_State) -> bool {
 	return state.send.seq >= record_protection_limit(&state.send) - 1
 }
 
 // Validate every nested vector. Tickets are stored only by session_remember.
 // early_data is checked for shape here and never becomes a key.
-@(private)
 application_ticket_valid :: proc(body: []u8) -> bool {
 	if len(body) < 13 do return false
 
@@ -1639,7 +1588,6 @@ application_ticket_valid :: proc(body: []u8) -> bool {
 	return true
 }
 
-@(private)
 application_fail :: proc(conn: ^Conn, err: Error) -> Error {
 	conn.phase = .Failed
 	alpn_clear(conn)
@@ -1651,7 +1599,6 @@ application_fail :: proc(conn: ^Conn, err: Error) -> Error {
 
 // Asynchronous application operations
 
-@(private)
 async_application_drive :: proc(conn: ^Async_Conn) {
 	p := &conn.protocol
 	state := &p.application

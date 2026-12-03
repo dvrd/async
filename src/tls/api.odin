@@ -372,7 +372,6 @@ Socket :: struct {
 	_state: Socket_State,
 }
 
-@(private)
 Socket_State :: struct {
 	err:      Error,
 	err_lock: sync.Benaphore,
@@ -536,7 +535,6 @@ to_stream :: proc(socket: ^Socket) -> Stream {
 	}
 }
 
-@(private)
 socket_set_error :: proc(socket: ^Socket, err: Error) -> Error {
 	if sync.guard(&socket._state.err_lock) {
 		// Preserve the exiting error.
@@ -548,7 +546,6 @@ socket_set_error :: proc(socket: ^Socket, err: Error) -> Error {
 	return err
 }
 
-@(private="file")
 stream_proc :: proc(
 	stream_data: rawptr,
 	mode:        io.Stream_Mode,
@@ -579,7 +576,6 @@ stream_proc :: proc(
 	return 0, .Unsupported
 }
 
-@(private="file")
 to_io_error :: proc(err: Error, is_read: bool) -> io.Error {
 	if err == nil {
 		return nil
@@ -795,7 +791,7 @@ dial_until :: proc(
 // Marks a socket a dial opened close-on-exec, as the runtime marks its own:
 // core:net leaves the flag clear on Darwin, and a child process started with
 // exec would inherit the connection. A failure closes the socket.
-@(private, require_results)
+@(require_results)
 dial_close_on_exec :: proc(socket: net.TCP_Socket) -> bool {
 	if async_runtime.set_close_on_exec(socket) != nil {
 		net.close(socket)
@@ -806,7 +802,7 @@ dial_close_on_exec :: proc(socket: net.TCP_Socket) -> bool {
 }
 
 // A resolution or connect failure of dial_until. Every timeout is the dial's.
-@(private, require_results)
+@(require_results)
 dial_network_error :: proc(failure: net.Network_Error) -> Error {
 	#partial switch cause in failure {
 	case net.Dial_Error:
@@ -917,7 +913,7 @@ conn_error :: proc(conn: ^Conn) -> Error {
 // A handshake failure as a Conn reports it. A Socket names an extension the
 // client did not ask for the way upstream's client does, as an illegal
 // parameter; everywhere else it is the alert RFC 8446 gives it.
-@(private, require_results)
+@(require_results)
 handshake_error :: proc(failure: Error) -> Error {
 	if failure == nil {
 		return nil
@@ -931,7 +927,7 @@ handshake_error :: proc(failure: Error) -> Error {
 }
 
 // A failure as a Conn reports it from `read`, `write` and `conn_close`.
-@(private, require_results)
+@(require_results)
 io_error :: proc(failure: Error) -> Error {
 	if failure == nil {
 		return nil
@@ -942,7 +938,7 @@ io_error :: proc(failure: Error) -> Error {
 
 // A failure is never reported as no error: where its cause was not recorded,
 // it is an internal error.
-@(private, require_results)
+@(require_results)
 failed :: proc(err: Error) -> Error {
 	if err == nil {
 		return Protocol_Error.Internal_Error
@@ -951,7 +947,7 @@ failed :: proc(err: Error) -> Error {
 	return err
 }
 
-@(private, require_results)
+@(require_results)
 client_error :: proc(failure: Client_Error) -> Error {
 	switch failure {
 	case .None:
@@ -970,7 +966,7 @@ client_error :: proc(failure: Client_Error) -> Error {
 }
 
 // A transport failure outside the handshake and the record layer.
-@(private, require_results)
+@(require_results)
 transport_error :: proc(failure: net.Network_Error) -> Error {
 	if failure == nil {
 		return nil
@@ -1127,7 +1123,7 @@ server_async_handshake_error :: proc(op: ^Server_Async_Handshake_Operation) -> E
 	return transport_error(op.err)
 }
 
-@(private, require_results)
+@(require_results)
 server_async_init_error :: proc(failure: Server_Async_Init_Error) -> Error {
 	switch failure {
 	case .None:
@@ -1141,7 +1137,7 @@ server_async_init_error :: proc(failure: Server_Async_Init_Error) -> Error {
 	return Protocol_Error.Internal_Error
 }
 
-@(private, require_results)
+@(require_results)
 server_async_failure_error :: proc(failure: Error) -> Error {
 	#partial switch cause in failure {
 	case nil:

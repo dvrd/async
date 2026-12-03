@@ -50,7 +50,6 @@ headers_validate :: proc(
 	return headers_validate_internal(fields, kind, options, false)
 }
 
-@(private)
 headers_protocol_error :: proc() -> Error {
 	return Error_Code.Protocol_Error
 }
@@ -66,51 +65,8 @@ violation_scope :: proc(error: Error, scope: Error_Scope) -> Error_Scope {
 	return .Local
 }
 
-@(private)
 headers_token :: proc(s: string) -> bool {
-	if len(s) == 0 {
-		return false
-	}
-
-	for i in 0 ..< len(s) {
-		c := s[i]
-
-		if is_alphanumeric(c) {
-			continue
-		}
-
-		switch c {
-		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
-		case:
-			return false
-		}
-	}
-
-	return true
-}
-
-@(private)
-headers_lower :: proc(c: u8) -> u8 {
-	if c >= 'A' && c <= 'Z' {
-		return c + 32
-	}
-
-	return c
-}
-
-@(private)
-headers_equal_fold :: proc(a, b: string) -> bool {
-	if len(a) != len(b) {
-		return false
-	}
-
-	for i in 0 ..< len(a) {
-		if headers_lower(a[i]) != headers_lower(b[i]) {
-			return false
-		}
-	}
-
-	return true
+	return http.header_name_valid(s)
 }
 
 // One Content-Length value: decimal digits, optionally between blanks. A
@@ -125,14 +81,14 @@ headers_length :: proc(s: string, prior: Maybe(u64)) -> (Maybe(u64), bool) {
 
 	i := 0
 
-	for i < len(s) && is_blank(s[i]) {
+	for i < len(s) && http.is_blank(s[i]) {
 		i += 1
 	}
 
 	start := i
 	value := u64(0)
 
-	for i < len(s) && is_digit(s[i]) {
+	for i < len(s) && http.is_digit(s[i]) {
 		digit := u64(s[i] - '0')
 
 		if value > (max(u64) - digit) / 10 {
@@ -147,7 +103,7 @@ headers_length :: proc(s: string, prior: Maybe(u64)) -> (Maybe(u64), bool) {
 		return nil, false
 	}
 
-	for i < len(s) && is_blank(s[i]) {
+	for i < len(s) && http.is_blank(s[i]) {
 		i += 1
 	}
 
@@ -158,7 +114,6 @@ headers_length :: proc(s: string, prior: Maybe(u64)) -> (Maybe(u64), bool) {
 	return value, true
 }
 
-@(private)
 headers_validate_internal :: proc(
 	fields: []hpack.Field,
 	kind: Header_Kind,
@@ -208,7 +163,7 @@ headers_validate_internal :: proc(
 			}
 		}
 
-		if len(value) > 0 && (is_blank(value[0]) || is_blank(value[len(value) - 1])) {
+		if len(value) > 0 && (http.is_blank(value[0]) || http.is_blank(value[len(value) - 1])) {
 			return {}, headers_protocol_error()
 		}
 
@@ -245,7 +200,7 @@ headers_validate_internal :: proc(
 				// RFC 9110 15: a status outside 100..599 is processed like a
 				// 5xx, so any three digits from 100 to 999 pass; RFC 9113
 				// 8.1.1 makes only a value that is not three digits malformed.
-				if len(value) != 3 || value[0] < '1' || value[0] > '9' || !is_digit(value[1]) || !is_digit(value[2]) {
+				if len(value) != 3 || value[0] < '1' || value[0] > '9' || !http.is_digit(value[1]) || !http.is_digit(value[2]) {
 					return {}, headers_protocol_error()
 				}
 
@@ -284,7 +239,7 @@ headers_validate_internal :: proc(
 					return {}, headers_protocol_error()
 				}
 			case "te":
-				if kind != .Request || !headers_equal_fold(value, "trailers") {
+				if kind != .Request || !http.ascii_equal_fold(value, "trailers") {
 					return {}, headers_protocol_error()
 				}
 			case "host":
@@ -346,7 +301,7 @@ headers_validate_internal :: proc(
 					return {}, headers_protocol_error()
 				}
 
-				if headers_equal_fold(summary.scheme, "http") || headers_equal_fold(summary.scheme, "https") {
+				if http.ascii_equal_fold(summary.scheme, "http") || http.ascii_equal_fold(summary.scheme, "https") {
 					if len(summary.path) == 0 || summary.path[0] != '/' {
 						return {}, headers_protocol_error()
 					}
@@ -359,10 +314,10 @@ headers_validate_internal :: proc(
 		}
 
 		allow_userinfo :=
-			!headers_equal_fold(summary.scheme, "http") && !headers_equal_fold(summary.scheme, "https") && !connect
+			!http.ascii_equal_fold(summary.scheme, "http") && !http.ascii_equal_fold(summary.scheme, "https") && !connect
 		allow_empty_host :=
-			!headers_equal_fold(summary.scheme, "http") &&
-			!headers_equal_fold(summary.scheme, "https") &&
+			!http.ascii_equal_fold(summary.scheme, "http") &&
+			!http.ascii_equal_fold(summary.scheme, "https") &&
 			!(connect && !extended)
 		authority: http.Field_Authority
 
@@ -390,7 +345,7 @@ headers_validate_internal :: proc(
 
 		// HTTP(S) target URIs require a nonempty authority; Host fallback is
 		// accepted for translated requests. Other schemes may have none.
-		if (headers_equal_fold(summary.scheme, "http") || headers_equal_fold(summary.scheme, "https")) &&
+		if (http.ascii_equal_fold(summary.scheme, "http") || http.ascii_equal_fold(summary.scheme, "https")) &&
 		   seen & 4 == 0 &&
 		   !host_seen {
 			return {}, headers_protocol_error()
@@ -406,7 +361,6 @@ headers_validate_internal :: proc(
 
 // Preflight caller-controlled counts/lengths before any semantic scan (including
 // the CONNECT response status lookahead). Bounds are checked by subtraction.
-@(private)
 headers_preflight :: proc(fields: []hpack.Field, kind: Header_Kind, options: Header_Options) -> (int, Error) {
 	if kind < .Request { return 0, HTTP2_Error.Invalid_Config }
 	if kind > .Trailers { return 0, HTTP2_Error.Invalid_Config }
@@ -451,7 +405,6 @@ Promise_Decision :: enum {
 	Accept,
 }
 
-@(private)
 Promise_Decision_State :: enum {
 	None,
 	Pending,
@@ -459,19 +412,16 @@ Promise_Decision_State :: enum {
 	Declined,
 }
 
-@(private)
 Promise_State :: struct {
 	parent:                    Stream_Handle,
 	decision:                  Promise_Decision_State,
 	offered, response_started: bool,
 }
 
-@(private)
 promise_attested :: proc(a: Promise_Attestation) -> bool { return a.safe && a.cacheable && a.authoritative }
 
 // Parent ownership is established before child allocation or a caller yield.
 // A valid observed child ID is never retried through admission on pressure.
-@(private)
 promise_receive_input :: proc(
 	s: ^Connection_State,
 	parent_id, promised_id: u32,
@@ -595,7 +545,6 @@ promise_receive_input :: proc(
 	return input, { work_used = 1 }
 }
 
-@(private)
 promise_receive_validate :: proc(
 	s: ^Connection_State,
 	fields: []hpack.Field,
@@ -634,7 +583,6 @@ promise_receive_validate :: proc(
 	return summary, response, {}
 }
 
-@(private)
 promise_receive_publish :: proc(
 	s: ^Connection_State,
 	input: ^Header_Block_Input,
@@ -684,7 +632,6 @@ promise_receive_publish :: proc(
 }
 
 // This gate applies even when END_STREAM would make the final map state Closed.
-@(private)
 promise_activation_prepare :: proc(s: ^Connection_State, handle: Stream_Handle) -> (Stream_Activation, Error) {
 	runtime := receive_runtime(s, handle)
 
@@ -727,7 +674,6 @@ promise_activation_prepare :: proc(s: ^Connection_State, handle: Stream_Handle) 
 	return stream_lifetime_activation_prepare(runtime._lifetime)
 }
 
-@(private)
 promise_activation_commit :: proc(s: ^Connection_State, handle: Stream_Handle, owner: ^Stream_Activation) {
 	runtime := receive_runtime(s, handle)
 	assert(runtime != nil && owner != nil && owner.active && owner.cell == runtime._lifetime)
@@ -802,7 +748,6 @@ connection_promise_decide :: proc(
 	return child, {}
 }
 
-@(private)
 promise_frame :: proc(storage: []u8, encoded_len: int, parent_id, promised_id, peer_max: u32) -> int {
 	assert(
 		encoded_len >= 0 &&
@@ -854,14 +799,12 @@ promise_frame :: proc(storage: []u8, encoded_len: int, parent_id, promised_id, p
 	return total
 }
 
-@(private)
 Promise_Cleanup :: struct {
 	wire:                Owned_Buffer,
 	parent, child, base: ^Stream_Lifetime,
 	witness:             ^Stream_Retirement,
 }
 
-@(private)
 promise_cleanup :: proc(owner: ^Promise_Cleanup) {
 	local := owner^
 	owner^ = {}
@@ -893,7 +836,6 @@ connection_promise :: proc(
 	return handle, error
 }
 
-@(private)
 promise_send :: proc(
 	s: ^Connection_State,
 	parent: Stream_Handle,
@@ -1165,8 +1107,8 @@ message_headers :: proc(
 			if field.name == ":status" &&
 			   len(field.value) == 3 &&
 			   field.value[0] == '2' &&
-			   is_digit(field.value[1]) &&
-			   is_digit(field.value[2]) {
+			   http.is_digit(field.value[1]) &&
+			   http.is_digit(field.value[2]) {
 				ignore_connect_framing = true
 			}
 		}

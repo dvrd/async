@@ -62,7 +62,7 @@ client_handshake :: proc(
 	return socket_set_error(socket, err)
 }
 
-@(private, require_results)
+@(require_results)
 socket_engine_handshake :: proc(
 	socket:               ^Socket,
 	net_socket:           net.TCP_Socket,
@@ -145,7 +145,6 @@ socket_engine_handshake :: proc(
 }
 
 // Sanitizes and frees the engine. The TCP socket is not the engine's.
-@(private)
 socket_engine_release :: proc(conn: ^Conn, allocator: runtime.Allocator) {
 	if conn == nil {
 		return
@@ -156,7 +155,7 @@ socket_engine_release :: proc(conn: ^Conn, allocator: runtime.Allocator) {
 	free(conn, allocator)
 }
 
-@(private, require_results)
+@(require_results)
 socket_engine_send :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error) {
 	state := &socket._state
 	sync.guard(&state.tx_lock)
@@ -185,7 +184,7 @@ socket_engine_send :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error)
 	return n, nil
 }
 
-@(private, require_results)
+@(require_results)
 socket_engine_recv :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error) {
 	state := &socket._state
 	sync.guard(&state.rx_lock)
@@ -265,7 +264,7 @@ socket_engine_recv :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error)
 // Whether to ask the peer for a new key: its current one has protected as
 // many records as a key should, it can still be replaced, and it has not been
 // asked about this one before. Called with the receive lock held.
-@(private, require_results)
+@(require_results)
 socket_peer_rekey_due :: proc(state: ^Socket_State, receive: ^Record_Protection) -> bool {
 	if !receive.initialized || receive.seq < record_protection_limit(receive) || !record_protection_can_rekey(receive) {
 		return false
@@ -280,7 +279,7 @@ socket_peer_rekey_due :: proc(state: ^Socket_State, receive: ^Record_Protection)
 	return true
 }
 
-@(private, require_results)
+@(require_results)
 socket_engine_owed_key_update :: proc(socket: ^Socket) -> Error {
 	state := &socket._state
 	answer := sync.atomic_exchange(&state.key_update_owed, false)
@@ -301,7 +300,6 @@ socket_engine_owed_key_update :: proc(socket: ^Socket) -> Error {
 
 // Tells the peer why recv gave up, as upstream's receiver does through its
 // sender: best effort, and never behind a send in progress.
-@(private)
 socket_engine_alert :: proc(socket: ^Socket, alert: Alert_Description) {
 	state := &socket._state
 
@@ -317,7 +315,7 @@ socket_engine_alert :: proc(socket: ^Socket, alert: Alert_Description) {
 
 // Records err as the socket's error, unless close is what interrupted the
 // call.
-@(private, require_results)
+@(require_results)
 socket_engine_failure :: proc(socket: ^Socket, err: Error) -> Error {
 	if sync.atomic_load(&socket._state.closing) {
 		return io.Error.Closed
@@ -331,7 +329,6 @@ socket_engine_failure :: proc(socket: ^Socket, err: Error) -> Error {
 // transport. A sender blocked in the TCP stack is waited for at most
 // max_close_wait; after that the connection is shut down under it, which is
 // what makes it return (and costs the close_notify).
-@(private)
 socket_engine_close :: proc(socket: ^Socket, max_close_wait: time.Duration) {
 	state := &socket._state
 
@@ -359,7 +356,7 @@ socket_engine_close :: proc(socket: ^Socket, max_close_wait: time.Duration) {
 	sync.unlock(&state.tx_lock)
 }
 
-@(private, require_results)
+@(require_results)
 socket_lock_within :: proc(lock: ^sync.Mutex, wait: time.Duration) -> bool {
 	start := time.tick_now()
 
@@ -378,7 +375,6 @@ socket_lock_within :: proc(lock: ^sync.Mutex, wait: time.Duration) -> bool {
 
 // The engine's blocking transport over the socket's descriptor.
 
-@(private)
 socket_transport_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Error) {
 	socket := cast(^Socket)data
 	n, err := net.recv_tcp(socket.fd, dst)
@@ -394,7 +390,6 @@ socket_transport_read :: proc(data: rawptr, dst: []u8) -> (int, net.Network_Erro
 	return n, nil
 }
 
-@(private)
 socket_transport_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Error) {
 	socket := cast(^Socket)data
 	n, err := net.send_tcp(socket.fd, src)
@@ -408,7 +403,6 @@ socket_transport_write :: proc(data: rawptr, src: []u8) -> (int, net.Network_Err
 
 // Reached through conn_close only: a failed handshake releases the engine
 // without closing, and the descriptor stays the caller's until close.
-@(private)
 socket_transport_close :: proc(data: rawptr) -> net.Network_Error {
 	socket := cast(^Socket)data
 	net.close(socket.fd)
@@ -419,7 +413,7 @@ socket_transport_close :: proc(data: rawptr) -> net.Network_Error {
 // returns and the alert it sends to the peer. A TCP failure keeps its cause
 // and sends nothing.
 
-@(private, require_results)
+@(require_results)
 socket_transport_error :: proc(failure: net.Network_Error) -> Error {
 	#partial switch e in failure {
 	case net.TCP_Send_Error:
@@ -438,7 +432,7 @@ socket_transport_error :: proc(failure: net.Network_Error) -> Error {
 // Upstream's validation of EncryptedExtensions: a server_name
 // acknowledgement (empty, once, and only when a name was sent) and one ALPN
 // selection among the offers; anything else is an illegal parameter.
-@(private, require_results)
+@(require_results)
 socket_encrypted_extensions_check :: proc(message: []u8, host_name: string, offers: []string) -> Error {
 	body := message[4:]
 
@@ -501,7 +495,7 @@ socket_encrypted_extensions_check :: proc(message: []u8, host_name: string, offe
 // Upstream's validation of CertificateRequest: any context, no extension
 // that TLS 1.3 forbids there, signature_algorithms exactly once and none of
 // the extensions it knows twice. Extensions it does not know are ignored.
-@(private, require_results)
+@(require_results)
 socket_certificate_request_check :: proc(message: []u8) -> Error {
 	body := message[4:]
 
@@ -588,7 +582,7 @@ socket_certificate_request_check :: proc(message: []u8) -> Error {
 	return {}
 }
 
-@(private, require_results)
+@(require_results)
 socket_certificate_request_forbids :: proc(extension: Extension_Type) -> bool {
 	for known in Extension_Type {
 		if known == extension {
@@ -599,7 +593,7 @@ socket_certificate_request_forbids :: proc(extension: Extension_Type) -> bool {
 	return false
 }
 
-@(private, require_results)
+@(require_results)
 socket_alpn_offered :: proc(offers: []string, protocol: string) -> bool {
 	for offer in offers {
 		if offer == protocol {
@@ -616,7 +610,7 @@ socket_alpn_offered :: proc(offers: []string, protocol: string) -> bool {
 // (peer_alerted), and a CertificateVerify whose signature length disagrees
 // with the message is reported as a decode error but alerted as a decrypt
 // error.
-@(private, require_results)
+@(require_results)
 socket_handshake_alert :: proc(failure: Error, peer_alerted := false) -> (alert: Alert_Description, plaintext: bool, send: bool) {
 	if failure == nil || peer_alerted {
 		return
@@ -645,7 +639,7 @@ socket_handshake_alert :: proc(failure: Error, peer_alerted := false) -> (alert:
 // one of the Error's first seven variants out. A Protocol_Error is the alert
 // the peer sent, or the one upstream names for a failure of its own checks,
 // and stays.
-@(private, require_results)
+@(require_results)
 socket_handshake_error :: proc(failure: Error) -> Error {
 	#partial switch cause in failure {
 	case nil:
@@ -719,7 +713,7 @@ socket_handshake_error :: proc(failure: Error) -> Error {
 }
 
 // A ClientHello that was not sent.
-@(private, require_results)
+@(require_results)
 socket_client_hello_error :: proc(failure: Error) -> Error {
 	if cause, lost := failure.(net.Network_Error); lost {
 		return socket_transport_error(cause)
@@ -738,7 +732,7 @@ socket_client_hello_error :: proc(failure: Error) -> Error {
 }
 
 // A ServerHello or HelloRetryRequest that was not accepted.
-@(private, require_results)
+@(require_results)
 socket_server_hello_error :: proc(failure: Error) -> Error {
 	switch failure {
 	case .Invalid_Compatibility_Record:
@@ -758,7 +752,7 @@ socket_server_hello_error :: proc(failure: Error) -> Error {
 }
 
 // A ServerHello that did not decode.
-@(private, require_results)
+@(require_results)
 socket_server_hello_decode_error :: proc(failure: Error) -> Error {
 	switch failure {
 	case nil:
@@ -787,7 +781,7 @@ socket_server_hello_decode_error :: proc(failure: Error) -> Error {
 
 // A protected record the engine refused. empty_handshake is upstream's
 // answer to a handshake record without content, which depends on the stage.
-@(private, require_results)
+@(require_results)
 socket_protection_error :: proc(failure: Error, empty_handshake: Protocol_Error) -> Error {
 	switch failure {
 	case .Ciphertext_Too_Short:
@@ -806,7 +800,7 @@ socket_protection_error :: proc(failure: Error, empty_handshake: Protocol_Error)
 }
 
 // A peer that was not authenticated.
-@(private, require_results)
+@(require_results)
 socket_authentication_error :: proc(failure: Error) -> Error {
 	if cause, chain := failure.(x509.Error); chain {
 		// A certificate that does not parse is a bad certificate too:
@@ -839,7 +833,7 @@ socket_authentication_error :: proc(failure: Error) -> Error {
 // signature that does not verify is bad_certificate, a signature algorithm
 // this side cannot verify unsupported_certificate, and only a validity
 // period that excludes now certificate_expired.
-@(private, require_results)
+@(require_results)
 socket_chain_error :: proc(failure: x509.Error) -> Error {
 	alert: Alert_Description
 	#partial switch failure {
@@ -860,7 +854,7 @@ socket_chain_error :: proc(failure: x509.Error) -> Error {
 
 // A failed recv. After the handshake upstream takes handshake records one
 // at a time: a KeyUpdate has to be alone in its record and whole.
-@(private, require_results)
+@(require_results)
 socket_recv_error :: proc(conn: ^Conn, failure: Error) -> Error {
 	switch failure {
 	case .Invalid_Post_Handshake:
@@ -885,7 +879,7 @@ socket_recv_error :: proc(conn: ^Conn, failure: Error) -> Error {
 // A failed transfer of application data. io.Error is a closed Conn or a
 // receiver that made no progress, and a Protocol_Error the alert the peer
 // sent, close_notify among them.
-@(private, require_results)
+@(require_results)
 socket_io_error :: proc(failure: Error) -> Error {
 	#partial switch cause in failure {
 	case nil:

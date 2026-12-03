@@ -240,17 +240,7 @@ header_value_valid :: proc(s: string) -> bool {
 // padded value would be malformed (RFC 9113 section 8.2.1, RFC 9114 section
 // 4.2). Other bytes are left for header_value_valid to judge.
 header_value_trim :: proc(value: string) -> string {
-	start, end := 0, len(value)
-
-	for start < end && (value[start] == ' ' || value[start] == '\t') {
-		start += 1
-	}
-
-	for end > start && (value[end - 1] == ' ' || value[end - 1] == '\t') {
-		end -= 1
-	}
-
-	return value[start:end]
+	return trim_ows(value)
 }
 
 method_text :: proc(method: Method) -> string {
@@ -361,7 +351,6 @@ byte_range :: proc(raw_value: string, size: i64) -> Byte_Range {
 	return { .Partial, first, last - first + 1 }
 }
 
-@(private)
 range_decimal :: proc(value: string) -> (i64, bool) {
 	if len(value) == 0 {
 		return 0, false
@@ -386,7 +375,6 @@ range_decimal :: proc(value: string) -> (i64, bool) {
 	return result, true
 }
 
-@(private)
 range_decimal_less :: proc(left, right: string) -> bool {
 	a := strings.trim_left(left, "0")
 	b := strings.trim_left(right, "0")
@@ -701,7 +689,6 @@ url_is_websocket :: proc(url: URL) -> bool {
 }
 
 // Exactly four dec-octets separated by dots (RFC 3986 IPv4address).
-@(private)
 ipv4_tail_valid :: proc(text: string) -> bool {
 	parts, digits, value := 0, 0, 0
 

@@ -73,7 +73,6 @@ ecn_receive :: proc(counts: ^ECN_Counts, codepoint: net.ECN_Codepoint, valid: bo
 	}
 }
 
-@(private)
 ecn_fail :: proc(s: ^ECN_Sender) -> ECN_Feedback {s.state = .Failed; return { disabled = true }}
 
 ecn_validate :: proc(

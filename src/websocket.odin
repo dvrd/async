@@ -51,23 +51,16 @@ WS_PING_OFF :: time.Duration(-1)
 // refuses a larger one.
 WS_MAX_TIMEOUT :: 24 * time.Hour
 // Bytes read from the tunnel at a time.
-@(private)
 WS_READ_BYTES :: 16 * mem.Kilobyte
 // Rounds of one step before it yields to other tasks.
-@(private)
 WS_STEP_LIMIT :: 64
-@(private)
 WS_PUMP_ROUNDS :: 32
 // Close codes that never travel (RFC 6455 section 7.4.1).
-@(private)
 WS_CLOSE_NO_STATUS :: 1005
-@(private)
 WS_CLOSE_ABNORMAL :: 1006
 // HTTP/2 CANCEL and HTTP/3 H3_REQUEST_CANCELLED, for a tunnel the session
 // abandons.
-@(private)
 WS_H2_CANCEL :: 0x8
-@(private)
 WS_H3_CANCEL :: 0x10c
 
 WS_Role :: enum {
@@ -303,7 +296,6 @@ WS_Session :: struct {
 	_stats:            WS_Stats,
 }
 
-@(private)
 WS_Transport :: enum u8 {
 	None,
 	Stream,
@@ -315,7 +307,6 @@ WS_Transport :: enum u8 {
 	Custom,
 }
 
-@(private)
 WS_Phase :: enum u8 {
 	// Initialised, not bound to a tunnel.
 	Unbound,
@@ -331,7 +322,6 @@ WS_Phase :: enum u8 {
 }
 
 // What the frame in _wire is.
-@(private)
 WS_Wire :: enum u8 {
 	None,
 	Control,
@@ -340,7 +330,6 @@ WS_Wire :: enum u8 {
 	Final,
 }
 
-@(private)
 WS_Output :: struct {
 	kind:    WS_Message_Kind,
 	payload: []u8,
@@ -353,7 +342,6 @@ WS_Output :: struct {
 // abort abandons the tunnel; quiescent reports that no teardown is left;
 // arm_wake arms the waits for read, write and deadline and returns what the
 // step returns.
-@(private)
 WS_Ops :: struct {
 	read:      proc(s: ^WS_Session, buffer: []u8) -> (int, Error),
 	write:     proc(s: ^WS_Session, data: []u8) -> (int, Error),
@@ -499,7 +487,6 @@ ws_session_resume :: proc(s: ^WS_Session) -> Resume_Result {
 
 // The engine's step itself: what ws_session_resume runs, and what an attached
 // tunnel step runs.
-@(private)
 ws_session_run :: proc(s: ^WS_Session) -> Resume_Result {
 	if !ws_session_valid(s) || s._closed {
 		return .Done
@@ -834,7 +821,6 @@ ws_session_protocol :: proc(s: ^WS_Session) -> string {
 
 // allocation_failure for the session's allocator, keeping a budget's reason
 // in WS_Close.budget.
-@(private)
 ws_allocation_failure :: proc(s: ^WS_Session, cause: mem.Allocator_Error, rejected: u64) -> Error {
 	error, refusal := allocation_failure_budget(s._allocator, cause, rejected)
 
@@ -905,7 +891,6 @@ ws_session_destroy :: proc(s: ^WS_Session) {
 // ---------------------------------------------------------------------------
 // The engine.
 
-@(private)
 ws_session_valid :: proc(s: ^WS_Session) -> bool {
 	return s != nil && s._self == s
 }
@@ -990,7 +975,6 @@ ws_session_config_resolve :: proc(config: WS_Session_Config) -> (WS_Session_Conf
 }
 
 // Gives the session its operations and buffers and starts its timers.
-@(private)
 ws_session_bind_ops :: proc(
 	s: ^WS_Session,
 	ops: WS_Ops,
@@ -1029,7 +1013,6 @@ ws_session_bind_ops :: proc(
 }
 
 // One round of the engine. True when anything moved.
-@(private)
 ws_advance :: proc(s: ^WS_Session) -> bool {
 	progress := false
 
@@ -1076,7 +1059,6 @@ ws_advance :: proc(s: ^WS_Session) -> bool {
 }
 
 // Retires the timers that passed. True on a change.
-@(private)
 ws_check_deadlines :: proc(s: ^WS_Session) -> bool {
 	r := s._runtime
 
@@ -1120,7 +1102,6 @@ ws_check_deadlines :: proc(s: ^WS_Session) -> bool {
 }
 
 // The earliest timer the session waits on.
-@(private)
 ws_next_deadline :: proc(s: ^WS_Session) -> Deadline {
 	wake := s._write_deadline
 
@@ -1149,14 +1130,12 @@ ws_next_deadline :: proc(s: ^WS_Session) -> Deadline {
 // Pull mode with a message held: the session reads nothing until the
 // application takes it, so the idle and ping timers, which measure the peer's
 // silence, stand still; ws_session_message_next starts them again.
-@(private)
 ws_idle_paused :: proc(s: ^WS_Session) -> bool {
 	return s._held && !s._close_queued
 }
 
 // Something arrived, or reading resumes after a held message: the idle and
 // ping timers start again.
-@(private)
 ws_activity :: proc(s: ^WS_Session) {
 	r := s._runtime
 	s._idle = deadline_after(r, s._config.idle_timeout)
@@ -1166,7 +1145,6 @@ ws_activity :: proc(s: ^WS_Session) {
 }
 
 // Reads and handles frames while input moves. True on progress.
-@(private)
 ws_read_pump :: proc(s: ^WS_Session) -> bool {
 	progress := false
 
@@ -1259,7 +1237,6 @@ ws_read_pump :: proc(s: ^WS_Session) -> bool {
 
 // Reads more input. False when nothing arrived (the read is armed, or the
 // input ended or failed).
-@(private)
 ws_fill :: proc(s: ^WS_Session) -> bool {
 	if s._in_at == s._in_used {
 		s._in_at, s._in_used = 0, 0
@@ -1293,7 +1270,6 @@ ws_fill :: proc(s: ^WS_Session) -> bool {
 }
 
 // The peer ended its side without a Close of its own.
-@(private)
 ws_peer_gone :: proc(s: ^WS_Session) {
 	if s._close_received {
 		return
@@ -1309,7 +1285,6 @@ ws_peer_gone :: proc(s: ^WS_Session) {
 
 // Starts reading a frame whose header was decoded. False when it broke a limit
 // or the protocol (the session is closing).
-@(private)
 ws_frame_begin :: proc(s: ^WS_Session, header: websocket.Frame_Header) -> bool {
 	s._frame = header
 	s._frame_left = header.payload_length
@@ -1379,7 +1354,6 @@ ws_frame_begin :: proc(s: ^WS_Session, header: websocket.Frame_Header) -> bool {
 }
 
 // A frame's payload is complete.
-@(private)
 ws_frame_end :: proc(s: ^WS_Session) {
 	s._reading = false
 	s._frame_deadline = {}
@@ -1431,7 +1405,6 @@ ws_frame_end :: proc(s: ^WS_Session) {
 }
 
 // The peer's Close: validated, recorded and answered.
-@(private)
 ws_peer_close :: proc(s: ^WS_Session, payload: []u8) {
 	s._close_received = true
 	s._peer_code = WS_CLOSE_NO_STATUS
@@ -1466,7 +1439,6 @@ ws_peer_close :: proc(s: ^WS_Session, payload: []u8) {
 // Closes for a violation or a timeout: queued output is dropped, nothing more
 // is parsed after a violation, and a Close with code (RFC 6455's; a draft
 // peer gets its own, close_code_for_version) is sent.
-@(private)
 ws_protocol_close :: proc(s: ^WS_Session, code: u16, reason: WS_Close_Reason) {
 	wire := websocket.close_code_for_version(code, s._version)
 
@@ -1493,7 +1465,6 @@ ws_protocol_close :: proc(s: ^WS_Session, code: u16, reason: WS_Close_Reason) {
 	ws_queue_close(s, payload[:], true)
 }
 
-@(private)
 ws_queue_close :: proc(s: ^WS_Session, payload: []u8, drop: bool) {
 	s._close_n = copy(s._close_payload[:], payload)
 	s._close_queued = true
@@ -1509,7 +1480,6 @@ ws_queue_close :: proc(s: ^WS_Session, payload: []u8, drop: bool) {
 }
 
 // The tunnel failed: no Close can be exchanged any more.
-@(private)
 ws_fail :: proc(s: ^WS_Session, reason: WS_Close_Reason, error: Error) {
 	if s._phase >= .Teardown {
 		return
@@ -1527,7 +1497,6 @@ ws_fail :: proc(s: ^WS_Session, reason: WS_Close_Reason, error: Error) {
 }
 
 // Writes queued frames while the tunnel takes them. True on progress.
-@(private)
 ws_write_pump :: proc(s: ^WS_Session) -> bool {
 	progress := false
 
@@ -1590,7 +1559,6 @@ ws_write_pump :: proc(s: ^WS_Session) -> bool {
 // Frames the next thing to send into _wire: the Close once the queue drained
 // (or at once when it is dropped), a Pong, a Ping, then the next frame of the
 // first queued message. False when nothing is due.
-@(private)
 ws_next_frame :: proc(s: ^WS_Session) -> bool {
 	if s._close_sent {
 		return false
@@ -1640,7 +1608,6 @@ ws_next_frame :: proc(s: ^WS_Session) -> bool {
 }
 
 // Frames payload into _wire, masked with a fresh key for a client.
-@(private)
 ws_encode :: proc(s: ^WS_Session, fin: bool, opcode: websocket.Opcode, payload: []u8, what: WS_Wire) {
 	mask: [4]u8
 	masked := s._role == .Client
@@ -1657,7 +1624,6 @@ ws_encode :: proc(s: ^WS_Session, fin: bool, opcode: websocket.Opcode, payload: 
 }
 
 // The first queued message is written.
-@(private)
 ws_output_done :: proc(s: ^WS_Session) {
 	if len(s._outputs) == 0 {
 		return
@@ -1676,7 +1642,6 @@ ws_output_done :: proc(s: ^WS_Session) {
 	}
 }
 
-@(private)
 ws_outputs_clear :: proc(s: ^WS_Session) {
 	for output in s._outputs {
 		delete(output.payload, s._allocator)
@@ -1687,7 +1652,6 @@ ws_outputs_clear :: proc(s: ^WS_Session) {
 }
 
 // Begins the transport's teardown: aborted at once, or finished gracefully.
-@(private)
 ws_teardown_begin :: proc(s: ^WS_Session, abort: bool) {
 	if s._phase >= .Teardown {
 		return
@@ -1701,7 +1665,6 @@ ws_teardown_begin :: proc(s: ^WS_Session, abort: bool) {
 	}
 }
 
-@(private)
 ws_abort :: proc(s: ^WS_Session) {
 	if !s._aborted {
 		s._aborted = true
@@ -1718,7 +1681,6 @@ ws_abort :: proc(s: ^WS_Session) {
 // waits for the server's close (RFC 6455 section 7.1.1); a tunnel ends its
 // side, then waits for the peer's. Past the teardown deadline the transport
 // is aborted.
-@(private)
 ws_teardown_step :: proc(s: ^WS_Session) -> bool {
 	if s._aborted {
 		if s._ops.quiescent(s) {
@@ -1770,7 +1732,6 @@ ws_teardown_step :: proc(s: ^WS_Session) -> bool {
 }
 
 // Reads and drops what the peer still sends until its side ends.
-@(private)
 ws_drain :: proc(s: ^WS_Session) -> bool {
 	progress := false
 
@@ -1799,7 +1760,6 @@ ws_drain :: proc(s: ^WS_Session) -> bool {
 }
 
 // Reports the end once: on_close, then .Done from the step.
-@(private)
 ws_finish :: proc(s: ^WS_Session) {
 	if s._closed {
 		return
@@ -1819,7 +1779,6 @@ ws_finish :: proc(s: ^WS_Session) {
 }
 
 // Releases a message ws_session_message_next handed out.
-@(private)
 ws_release_taken :: proc(s: ^WS_Session) {
 	if s._taken {
 		s._taken = false
@@ -1827,13 +1786,11 @@ ws_release_taken :: proc(s: ^WS_Session) {
 	}
 }
 
-@(private)
 ws_message_drop :: proc(s: ^WS_Session) {
 	s._message.message_ready = false
 	clear(&s._message.message)
 }
 
-@(private)
 ws_message_kind :: proc(opcode: websocket.Opcode) -> WS_Message_Kind {
 	return .Text if opcode == .Text else .Binary
 }
@@ -1848,7 +1805,6 @@ ws_message_kind :: proc(opcode: websocket.Opcode) -> WS_Message_Kind {
 // it, this pump's bookkeeping (_wire_what = .None) lost the frame's kind, so
 // its completion removed no output (an empty FIN Continuation followed) or
 // recorded no Close as sent (a second Close followed).
-@(private)
 ws_flush_outside :: proc(s: ^WS_Session) {
 	if s._stepping || s._phase < .Open || s._phase > .Closing || !ws_on_owner_task(s) {
 		return
@@ -1862,7 +1818,6 @@ ws_flush_outside :: proc(s: ^WS_Session) {
 
 // The task that steps the session: the Stream's, the tunnel's connection or
 // listener task. nil while it has none.
-@(private)
 ws_owner_task :: proc(s: ^WS_Session) -> ^Task {
 	switch s._transport {
 	case .Stream:
@@ -1887,7 +1842,6 @@ ws_owner_task :: proc(s: ^WS_Session) -> ^Task {
 }
 
 // Whether the running task steps the session.
-@(private)
 ws_on_owner_task :: proc(s: ^WS_Session) -> bool {
 	switch s._transport {
 	case .Stream:
@@ -1914,7 +1868,6 @@ ws_on_owner_task :: proc(s: ^WS_Session) -> bool {
 // ---------------------------------------------------------------------------
 // A Stream taken out of HTTP/1.1.
 
-@(private)
 WS_STREAM_OPS :: WS_Ops {
 	read      = ws_stream_read,
 	write     = ws_stream_write,
@@ -1924,37 +1877,30 @@ WS_STREAM_OPS :: WS_Ops {
 	arm_wake  = ws_stream_arm,
 }
 
-@(private)
 ws_stream :: proc(s: ^WS_Session) -> ^Stream {
 	return s._tunnel.(H1_Upgrade).stream
 }
 
-@(private)
 ws_stream_read :: proc(s: ^WS_Session, buffer: []u8) -> (int, Error) {
 	return stream_read(ws_stream(s), buffer, {})
 }
 
-@(private)
 ws_stream_write :: proc(s: ^WS_Session, data: []u8) -> (int, Error) {
 	return stream_write(ws_stream(s), data, {})
 }
 
-@(private)
 ws_stream_finish :: proc(s: ^WS_Session) -> Error {
 	return stream_close(ws_stream(s), s._teardown)
 }
 
-@(private)
 ws_stream_abort :: proc(s: ^WS_Session) {
 	stream_abort(ws_stream(s))
 }
 
-@(private)
 ws_stream_quiescent :: proc(s: ^WS_Session) -> bool {
 	return stream_quiescent(ws_stream(s))
 }
 
-@(private)
 ws_stream_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) -> Resume_Result {
 	stream := ws_stream(s)
 
@@ -1984,7 +1930,6 @@ ws_stream_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) -> 
 // HTTP/2 tunnels (RFC 8441), lifted from Saba's adapter (core/http2.odin
 // 856-1234) and surf's (http2_websocket.odin 38-640).
 
-@(private)
 WS_H2_SERVER_OPS :: WS_Ops {
 	read      = ws_h2_read,
 	write     = ws_h2_write,
@@ -1994,7 +1939,6 @@ WS_H2_SERVER_OPS :: WS_Ops {
 	arm_wake  = ws_h2_server_arm,
 }
 
-@(private)
 WS_H2_CLIENT_OPS :: WS_Ops {
 	read      = ws_h2_read,
 	write     = ws_h2_write,
@@ -2006,7 +1950,6 @@ WS_H2_CLIENT_OPS :: WS_Ops {
 
 // A server's tunnel gets the session attached as its step; a client's is
 // stepped by the client's task and opens once its response head was checked.
-@(private)
 ws_session_bind_h2 :: proc(s: ^WS_Session, t: H2_Tunnel) -> Error {
 	t := t
 	state, error := h2_tunnel_get(&t)
@@ -2049,7 +1992,6 @@ ws_session_bind_h2 :: proc(s: ^WS_Session, t: H2_Tunnel) -> Error {
 // The attached step of a server's tunnel. A server shutting down closes the
 // session with 1001 (going away, RFC 6455 section 7.4.1), as the HTTP/1.1
 // connection does for a session over its Stream.
-@(private)
 ws_h2_step :: proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result {
 	s := cast(^WS_Session)user
 
@@ -2060,7 +2002,6 @@ ws_h2_step :: proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result {
 	return ws_session_resume(s)
 }
 
-@(private)
 ws_h2_client :: proc(s: ^WS_Session) -> ^H2_Client {
 	if s._transport != .H2_Client || s._h2_exchange == nil || s._h2_exchange._self != s._h2_exchange {
 		return nil
@@ -2071,7 +2012,6 @@ ws_h2_client :: proc(s: ^WS_Session) -> ^H2_Client {
 
 // Steps an attached session again at deadline (a past one: at the next
 // pass of its owner).
-@(private)
 ws_tunnel_wake :: proc(s: ^WS_Session, deadline: Deadline) {
 	#partial switch s._transport {
 	case .H2_Server:
@@ -2087,7 +2027,6 @@ ws_tunnel_wake :: proc(s: ^WS_Session, deadline: Deadline) {
 // upgrade_response_headers_validate opens the session; anything else ends it
 // as Refused with the status, and the teardown resets the tunnel (CANCEL), so
 // the response body is not read.
-@(private)
 ws_open_step :: proc(s: ^WS_Session) -> bool {
 	if deadline_expired(s._runtime, s._idle) {
 		ws_fail(s, .Timeout, .Deadline_Exceeded)
@@ -2140,34 +2079,28 @@ ws_open_step :: proc(s: ^WS_Session) -> bool {
 	return true
 }
 
-@(private)
 ws_h2_read :: proc(s: ^WS_Session, buffer: []u8) -> (int, Error) {
 	return h2_tunnel_read(&s._h2, buffer)
 }
 
-@(private)
 ws_h2_write :: proc(s: ^WS_Session, data: []u8) -> (int, Error) {
 	return h2_tunnel_write(&s._h2, data)
 }
 
-@(private)
 ws_h2_finish :: proc(s: ^WS_Session) -> Error {
 	return h2_tunnel_finish(&s._h2)
 }
 
-@(private)
 ws_h2_abort :: proc(s: ^WS_Session) {
 	h2_tunnel_reset(&s._h2, WS_H2_CANCEL)
 }
 
-@(private)
 ws_h2_quiescent :: proc(s: ^WS_Session) -> bool {
 	return true
 }
 
 // The connection steps the session on readiness; its timers come back
 // through h2_tunnel_wake_at.
-@(private)
 ws_h2_server_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) -> Resume_Result {
 	h2_tunnel_wake_at(&s._h2, deadline)
 
@@ -2176,7 +2109,6 @@ ws_h2_server_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) 
 
 // The session's timer, then the client's own resume, which arms the
 // connection's waits and yields when the tunnel changed.
-@(private)
 ws_h2_client_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) -> Resume_Result {
 	c := ws_h2_client(s)
 
@@ -2208,7 +2140,6 @@ ws_h2_client_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) 
 // h3_tunnel_resume on the tunnel's own task. Timers come back through
 // h3_tunnel_wake_at.
 
-@(private)
 WS_H3_SERVER_OPS :: WS_Ops {
 	read      = ws_h3_server_read,
 	write     = ws_h3_server_write,
@@ -2218,7 +2149,6 @@ WS_H3_SERVER_OPS :: WS_Ops {
 	arm_wake  = ws_h3_arm,
 }
 
-@(private)
 WS_H3_CLIENT_OPS :: WS_Ops {
 	read      = ws_h3_client_read,
 	write     = ws_h3_client_write,
@@ -2228,7 +2158,6 @@ WS_H3_CLIENT_OPS :: WS_Ops {
 	arm_wake  = ws_h3_arm,
 }
 
-@(private)
 ws_session_bind_h3_server :: proc(s: ^WS_Session, t: H3_Server_Tunnel) -> Error {
 	t := t
 	rec, error := h3_tunnel_record(&t)
@@ -2251,7 +2180,6 @@ ws_session_bind_h3_server :: proc(s: ^WS_Session, t: H3_Server_Tunnel) -> Error 
 	return {}
 }
 
-@(private)
 ws_session_bind_h3_client :: proc(s: ^WS_Session, t: ^H3_Client_Tunnel) -> Error {
 	if t == nil || t._self != t {
 		return .Not_Initialized
@@ -2278,7 +2206,6 @@ ws_session_bind_h3_client :: proc(s: ^WS_Session, t: ^H3_Client_Tunnel) -> Error
 
 // The attached steps. A step the tunnel runs while the session is already
 // stepping (an abort that closes the tunnel runs it once more) does nothing.
-@(private)
 ws_h3_server_step :: proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resume_Result {
 	s := cast(^WS_Session)user
 
@@ -2294,7 +2221,6 @@ ws_h3_server_step :: proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resume_Result {
 	return ws_session_run(s)
 }
 
-@(private)
 ws_h3_client_step :: proc(t: ^H3_Client_Tunnel, user: rawptr) -> Resume_Result {
 	s := cast(^WS_Session)user
 
@@ -2308,7 +2234,6 @@ ws_h3_client_step :: proc(t: ^H3_Client_Tunnel, user: rawptr) -> Resume_Result {
 // ws_session_resume over an HTTP/3 client tunnel: the tunnel's resume, which
 // runs the session as its step; then, once the session ended, the tunnel's
 // resume until it closed and freed itself.
-@(private)
 ws_h3_client_resume :: proc(s: ^WS_Session) -> Resume_Result {
 	t := s._h3c
 
@@ -2338,49 +2263,40 @@ ws_h3_client_resume :: proc(s: ^WS_Session) -> Resume_Result {
 	return .Done
 }
 
-@(private)
 ws_h3_server_read :: proc(s: ^WS_Session, buffer: []u8) -> (int, Error) {
 	return h3_tunnel_read(&s._h3s, buffer)
 }
 
-@(private)
 ws_h3_server_write :: proc(s: ^WS_Session, data: []u8) -> (int, Error) {
 	return h3_tunnel_write(&s._h3s, data)
 }
 
-@(private)
 ws_h3_server_finish :: proc(s: ^WS_Session) -> Error {
 	return h3_tunnel_finish(&s._h3s)
 }
 
-@(private)
 ws_h3_server_abort :: proc(s: ^WS_Session) {
 	h3_tunnel_reset(&s._h3s, WS_H3_CANCEL)
 }
 
-@(private)
 ws_h3_client_read :: proc(s: ^WS_Session, buffer: []u8) -> (int, Error) {
 	return h3_tunnel_read(s._h3c, buffer)
 }
 
-@(private)
 ws_h3_client_write :: proc(s: ^WS_Session, data: []u8) -> (int, Error) {
 	return h3_tunnel_write(s._h3c, data)
 }
 
-@(private)
 ws_h3_client_finish :: proc(s: ^WS_Session) -> Error {
 	return h3_tunnel_finish(s._h3c)
 }
 
-@(private)
 ws_h3_client_abort :: proc(s: ^WS_Session) {
 	h3_tunnel_reset(s._h3c, WS_H3_CANCEL)
 }
 
 // The tunnel steps the session on readiness changes; its timers come back
 // through h3_tunnel_wake_at.
-@(private)
 ws_h3_arm :: proc(s: ^WS_Session, read, write: bool, deadline: Deadline) -> Resume_Result {
 	ws_tunnel_wake(s, deadline)
 
@@ -2614,7 +2530,6 @@ ws_accept_h3 :: proc(
 }
 
 // The refusal of an invalid request. HTTP/2 carries no Upgrade field.
-@(private)
 ws_refusal :: proc(failure: websocket.Upgrade_Error, extended: bool) -> WS_Refusal {
 	refusal := WS_Refusal {
 		status  = websocket.upgrade_error_status(failure),
@@ -2638,7 +2553,6 @@ ws_refusal :: proc(failure: websocket.Upgrade_Error, extended: bool) -> WS_Refus
 
 // Origin and subprotocol policy: the selected
 // subprotocol, or a refusal.
-@(private)
 ws_policy_apply :: proc(policy: WS_Accept_Policy, upgrade: websocket.Upgrade_Request) -> (string, WS_Refusal) {
 	if upgrade.has_origin && (policy.origin == nil || !policy.origin(upgrade.origin, policy.user)) {
 		return "", { status = 403, upgrade = .Invalid_Origin }
@@ -2723,7 +2637,6 @@ WS_Dial :: struct {
 	_tls:      TLS_Error,
 }
 
-@(private)
 WS_Dial_Phase :: enum u8 {
 	Dialing,
 	Begin,
@@ -2733,7 +2646,6 @@ WS_Dial_Phase :: enum u8 {
 }
 
 // The ALPN a websocket dial offers.
-@(private)
 ws_alpn := [1]string{ ALPN_HTTP1 }
 
 // Starts an HTTP/1.1 upgrade on stream from task, the running task: dials it
@@ -3044,7 +2956,6 @@ ws_dial_status :: proc(d: ^WS_Dial) -> int {
 }
 
 // A ws_dial_begin that failed: d keeps only its failure.
-@(private)
 ws_dial_begin_failed :: proc(d: ^WS_Dial, error: Error, upgrade: websocket.Upgrade_Error) -> Error {
 	d^ = { _phase = .Failed, _error = error, _upgrade = upgrade }
 
@@ -3069,7 +2980,6 @@ ws_dial_destroy :: proc(d: ^WS_Dial) {
 	d^ = {}
 }
 
-@(private)
 ws_dial_fail :: proc(d: ^WS_Dial, error: Error) -> Error {
 	d._phase = .Failed
 	d._error = error
@@ -3081,7 +2991,6 @@ ws_dial_fail :: proc(d: ^WS_Dial, error: Error) -> Error {
 }
 
 // Records why the session is ending, first wins.
-@(private)
 ws_close_error :: proc(s: ^WS_Session, error: Error) {
 	if s._close.error == nil {
 		s._close.error = error
@@ -3250,7 +3159,6 @@ ws_connect_h3 :: proc(
 }
 
 // Keeps a copy of the offered subprotocols for the response check.
-@(private)
 ws_offer_copy :: proc(s: ^WS_Session, subprotocols: []string) -> Error {
 	bytes := 0
 

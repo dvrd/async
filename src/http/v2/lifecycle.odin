@@ -145,16 +145,6 @@ lifecycle_defer_headers :: proc(s: ^Connection_State, owner: ^Headers_Owner) {
 	owner^ = {}
 }
 
-lifecycle_defer_chunk :: proc(s: ^Connection_State, owner: ^owned.Chunk) {
-	if owner == nil || !owned.valid(owner) {
-		return
-	}
-
-	assert(!owned.valid(&s._lifecycle.disposal.body))
-	s._lifecycle.disposal.body = owner^
-	owner^ = {}
-}
-
 lifecycle_defer_body :: proc(s: ^Connection_State, owner: ^Owned_Buffer) {
 	if owner == nil || !owned.valid(&owner.chunk) {
 		return
@@ -2518,23 +2508,6 @@ pool_data_slot :: proc(pool: ^Detached_Pool, owner: Incoming_Data) -> ^Data_Pool
 	return slot
 }
 
-incoming_data_lifetime_retain :: proc(owner: ^Incoming_Data) -> (^Stream_Lifetime, Error) {
-	if owner == nil || owner._pool == nil {
-		return nil, .Invalid_State
-	}
-
-	pool := owner._pool
-	sync.mutex_lock(&pool._mu)
-	defer sync.mutex_unlock(&pool._mu)
-	slot := pool_data_slot(pool, owner^)
-
-	if slot == nil {
-		return nil, .Invalid_State
-	}
-
-	return stream_lifetime_retain(slot.lifetime)
-}
-
 // Exactly one provenance mode for custom chunks: a managed whole allocation,
 // an already charged enclosing scope, or physical disposal of the full storage.
 // A return-to-pool callback alone is not physical disposal. Normal chunks leave
@@ -2617,7 +2590,6 @@ owned_queue_init :: proc(
 
 // Moves the queue's buffers, in order, to the front of a ring of size; false,
 // and nothing changed, when the allocator refuses it.
-@(private)
 owned_queue_resize :: proc(queue: ^Owned_Queue, size: int) -> bool {
 	old := queue._slots
 	slots, allocation := stream_metadata_allocate(Owned_Buffer, size, queue._resources._allocator)

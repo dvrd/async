@@ -182,7 +182,6 @@ Tx_Packet :: struct {
 	streams_blocked:                [2]bool,
 }
 
-@(private)
 send_direction :: proc(c: ^Connection, id: u64) -> bool {
 	if id >= u64(1) << 62 {
 		return false
@@ -223,7 +222,6 @@ send_acknowledged :: proc(c: ^Connection, id: u64) -> (acknowledged: bool, known
 	return win_run(c, buf, .Send, .Acked, buf.send_base, 1, true) > 0, true
 }
 
-@(private)
 send_limits :: proc(c: ^Connection, id: u64) -> (u64, u64) {
 	if !c.directional_limits {
 		// One configured limit for every kind; MAX_STREAMS raises a kind's own.
@@ -243,7 +241,6 @@ send_limits :: proc(c: ^Connection, id: u64) -> (u64, u64) {
 	return c.peer_bidi_local, c.peer_bidi_streams
 }
 
-@(private)
 compact_send :: proc(c: ^Connection, b: ^Buf) {
 	n := win_run(c, b, .Send, .Acked, b.send_base, b.n, true)
 
@@ -263,7 +260,6 @@ compact_send :: proc(c: ^Connection, b: ^Buf) {
 	b.send_base += u64(n)
 }
 
-@(private)
 receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
 	// A stream this endpoint only sends on (RFC 9000 section 19.8).
 	if p.stream_id % 2 == u64(c.role) && p.stream_id & 2 != 0 {
@@ -391,7 +387,6 @@ receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
 }
 
 // The part of [offset, offset+n) the stream still retains.
-@(private)
 retained_range :: proc(b: ^Buf, offset: u64, n: int) -> (u64, int) {
 	lo := max(offset, b.send_base)
 	hi := min(offset + u64(n), b.send_base + u64(b.n))
@@ -403,7 +398,6 @@ retained_range :: proc(b: ^Buf, offset: u64, n: int) -> (u64, int) {
 	return lo, int(hi - lo)
 }
 
-@(private)
 mark_retry :: proc(c: ^Connection, t: Tx_Packet) {
 	if t.done {
 		c.done_sent = false
@@ -471,7 +465,6 @@ mark_retry :: proc(c: ^Connection, t: Tx_Packet) {
 	}
 }
 
-@(private)
 sync_tx :: proc(c: ^Connection) {
 	for &t in c.tx {
 		if t.active {
@@ -492,7 +485,6 @@ sync_tx :: proc(c: ^Connection) {
 	}
 }
 
-@(private)
 retry_oldest :: proc(c: ^Connection) {
 	best := max(u64)
 	slot := -1
@@ -509,7 +501,6 @@ retry_oldest :: proc(c: ^Connection) {
 	}
 }
 
-@(private)
 acknowledge_tx :: proc(c: ^Connection, p: Parsed) {
 	if !p.ack {
 		return
@@ -566,7 +557,6 @@ acknowledge_tx :: proc(c: ^Connection, p: Parsed) {
 	}
 }
 
-@(private)
 record_tx :: proc(c: ^Connection, t: Tx_Packet) -> bool {
 	for &slot in c.tx {
 		if !slot.active {
@@ -579,7 +569,6 @@ record_tx :: proc(c: ^Connection, t: Tx_Packet) -> bool {
 	return false
 }
 
-@(private)
 send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
 	if !journal_room(c) {
 		return 0, .None, false
@@ -789,7 +778,6 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 	return 0, .None, false
 }
 
-@(private)
 send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 	req := Recovery_Emit {
 		space = .Application,
@@ -827,7 +815,6 @@ send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 	return n, e
 }
 
-@(private)
 journal_room :: proc(c: ^Connection) -> bool {
 	sync_tx(c)
 	for t in c.tx {
@@ -840,7 +827,6 @@ journal_room :: proc(c: ^Connection) -> bool {
 }
 
 // STREAM payload bytes that fit one packet after the frames already encoded.
-@(private)
 stream_frame_room :: proc(c: ^Connection, dst, used: int, id, offset: u64) -> int {
 	header := 1 + c.peer_cid_len + 4
 
@@ -859,7 +845,6 @@ stream_frame_room :: proc(c: ^Connection, dst, used: int, id, offset: u64) -> in
 // MAX_DATA and MAX_STREAMS that are due, in one packet. Each is retained in the
 // journal and due again if the packet is lost; a resend carries the current
 // limit, which is never lower.
-@(private)
 send_connection_limits :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
 	// A BLOCKED frame whose limit has since risen reports nothing.
 	if c.data_blocked_dirty && c.model.max_data != c.data_blocked_at {
@@ -944,7 +929,6 @@ send_connection_limits :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Con
 
 // The peer's limit on streams of this endpoint of one kind (0 bidirectional,
 // 1 unidirectional).
-@(private)
 streams_limit :: proc(c: ^Connection, kind: int) -> u64 {
 	_, count := send_limits(c, u64(kind) << 1 | u64(c.role))
 
@@ -952,7 +936,6 @@ streams_limit :: proc(c: ^Connection, kind: int) -> u64 {
 }
 
 // The peer's limit on the bytes of one stream, as write applies it.
-@(private)
 stream_send_limit :: proc(c: ^Connection, b: ^Buf) -> u64 {
 	limit, _ := send_limits(c, b.id)
 
@@ -963,7 +946,6 @@ stream_send_limit :: proc(c: ^Connection, b: ^Buf) -> u64 {
 // section 4.1: "A sender SHOULD send a STREAM_DATA_BLOCKED or DATA_BLOCKED
 // frame to indicate to the receiver that it has data to write but is blocked
 // by flow control limits". One frame goes out for each limit value.
-@(private)
 note_blocked :: proc(c: ^Connection, b: ^Buf, end: u64, n: int, limit: u64) {
 	if u64(n) > limit || end > limit - u64(n) {
 		if !b.blocked || b.blocked_at != limit {
@@ -986,7 +968,6 @@ note_blocked :: proc(c: ^Connection, b: ^Buf, end: u64, n: int, limit: u64) {
 
 // Opening stream id was refused at the peer's stream limit (RFC 9000 section
 // 19.14): one STREAMS_BLOCKED goes out for each limit value.
-@(private)
 note_streams_blocked :: proc(c: ^Connection, id, limit: u64) {
 	if id % 2 != u64(c.role) {
 		return
@@ -1002,7 +983,6 @@ note_streams_blocked :: proc(c: ^Connection, id, limit: u64) {
 }
 
 // MAX_DATA (0x10) or MAX_STREAMS (0x12 bidirectional, 0x13 unidirectional).
-@(private)
 encode_limit :: proc(dst: []u8, at: int, kind: u8, value: u64) -> (int, bool) {
 	if at >= len(dst) {
 		return at, false
@@ -1040,16 +1020,12 @@ receive_reset :: proc(c: ^Connection, id: u64) -> bool {
 STREAM_WINDOW_MAX :: 1 << 24
 POOL_BLOCK :: 1024
 
-@(private)
 INLINE_BLOCK :: 128
 
-@(private)
 INLINE_SLOTS :: CONNECTION_STREAM_BYTES / INLINE_BLOCK + 1
 
-@(private)
 INLINE_BLOCKS :: CONNECTION_STREAMS * 2 * INLINE_SLOTS
 
-@(private)
 INLINE_STRIDE :: INLINE_BLOCK + INLINE_BLOCK / 4
 
 Stream_Windows :: struct {
@@ -1068,14 +1044,12 @@ Direction :: enum u8 {
 	Recv,
 }
 
-@(private)
 Bits :: enum u8 {
 	Acked,
 	Retry,
 }
 
 // A received block uses the first bitmap for the bytes it holds.
-@(private)
 PRESENT :: Bits.Acked
 
 Stream_Pool :: struct {
@@ -1138,7 +1112,6 @@ stream_send_room :: proc(c: ^Connection, id: u64) -> int {
 	return max(0, min(room, spare))
 }
 
-@(private)
 pool_inline :: proc(c: ^Connection) {
 	p := &c.streams
 	p^ = {
@@ -1159,7 +1132,6 @@ pool_inline :: proc(c: ^Connection) {
 #assert(1 << 10 == POOL_BLOCK)
 
 // Call on a zeroed, uninitialized connection. Failure leaves no pool behind.
-@(private)
 pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Connection_Error {
 	send := w.send if w.send != 0 else CONNECTION_STREAM_BYTES
 	recv := w.recv if w.recv != 0 else CONNECTION_STREAM_BYTES
@@ -1250,7 +1222,6 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 	return .None
 }
 
-@(private)
 pool_release :: proc(c: ^Connection) {
 	p := &c.streams
 
@@ -1264,7 +1235,6 @@ pool_release :: proc(c: ^Connection) {
 }
 
 // Drops every stream byte and returns all blocks. Records must be cleared too.
-@(private)
 pool_reset :: proc(c: ^Connection) {
 	p := &c.streams
 
@@ -1278,7 +1248,6 @@ pool_reset :: proc(c: ^Connection) {
 	pool_chain(p)
 }
 
-@(private)
 pool_chain :: proc(p: ^Stream_Pool) {
 	count := len(p.blocks) / p.stride
 
@@ -1290,7 +1259,6 @@ pool_chain :: proc(p: ^Stream_Pool) {
 	p.free = 1 if count > 0 else 0
 }
 
-@(private)
 pool_link :: proc(block: []u8, next: u32) {
 	block[0] = u8(next)
 	block[1] = u8(next >> 8)
@@ -1298,14 +1266,12 @@ pool_link :: proc(block: []u8, next: u32) {
 	block[3] = u8(next >> 24)
 }
 
-@(private)
 pool_block :: proc(p: ^Stream_Pool, entry: u32) -> []u8 {
 	at := int(entry - 1) * p.stride
 
 	return p.blocks[at:at + p.stride]
 }
 
-@(private)
 pool_take :: proc(p: ^Stream_Pool, d: Direction) -> u32 {
 	if p.free == 0 || p.held[d] >= p.quota[d] {
 		return 0
@@ -1319,7 +1285,6 @@ pool_take :: proc(p: ^Stream_Pool, d: Direction) -> u32 {
 	return entry
 }
 
-@(private)
 pool_give :: proc(p: ^Stream_Pool, d: Direction, entry: u32) {
 	block := pool_block(p, entry)
 	crypto.zero_explicit(raw_data(block), len(block))
@@ -1328,12 +1293,10 @@ pool_give :: proc(p: ^Stream_Pool, d: Direction, entry: u32) {
 	p.held[d] -= 1
 }
 
-@(private)
 pool_room :: proc(c: ^Connection, d: Direction) -> int {
 	return c.streams.quota[d] - c.streams.held[d]
 }
 
-@(private)
 win_ring :: proc(c: ^Connection, b: ^Buf, d: Direction) -> []u32 {
 	p := &c.streams
 
@@ -1352,7 +1315,6 @@ win_ring :: proc(c: ^Connection, b: ^Buf, d: Direction) -> []u32 {
 	return p.table[at:at + n]
 }
 
-@(private)
 win_base :: proc(b: ^Buf, d: Direction) -> (u64, ^int) {
 	if d == .Send {
 		return b.send_base, &b.send_head
@@ -1362,7 +1324,6 @@ win_base :: proc(b: ^Buf, d: Direction) -> (u64, ^int) {
 }
 
 // Ring position of block number k (offset >> shift), or -1 outside the ring.
-@(private)
 win_slot :: proc(c: ^Connection, b: ^Buf, d: Direction, ring: []u32, k: u64) -> int {
 	base, head := win_base(b, d)
 	first := base >> c.streams.shift
@@ -1376,7 +1337,6 @@ win_slot :: proc(c: ^Connection, b: ^Buf, d: Direction, ring: []u32, k: u64) -> 
 
 // The block covering off (nil when none is held), the position of off in it,
 // and how many of the n bytes from off it covers.
-@(private)
 win_segment :: proc(c: ^Connection, b: ^Buf, d: Direction, off: u64, n: int) -> (block: []u8, at, count: int) {
 	p := &c.streams
 
@@ -1396,7 +1356,6 @@ win_segment :: proc(c: ^Connection, b: ^Buf, d: Direction, off: u64, n: int) -> 
 }
 
 // Blocks [lo, hi) still needs. Counts blocks outside the window as missing.
-@(private)
 win_missing :: proc(c: ^Connection, b: ^Buf, d: Direction, lo, hi: u64) -> int {
 	p := &c.streams
 
@@ -1426,7 +1385,6 @@ win_missing :: proc(c: ^Connection, b: ^Buf, d: Direction, lo, hi: u64) -> int {
 }
 
 // Takes the blocks [lo, hi) needs, all or none. The range must be in the window.
-@(private)
 win_reserve :: proc(c: ^Connection, b: ^Buf, d: Direction, lo, hi: u64) -> bool {
 	p := &c.streams
 
@@ -1459,7 +1417,6 @@ win_reserve :: proc(c: ^Connection, b: ^Buf, d: Direction, lo, hi: u64) -> bool 
 }
 
 // Returns the blocks wholly below to. The caller then moves the base to to.
-@(private)
 win_advance :: proc(c: ^Connection, b: ^Buf, d: Direction, to: u64) {
 	p := &c.streams
 	ring := win_ring(c, b, d)
@@ -1486,7 +1443,6 @@ win_advance :: proc(c: ^Connection, b: ^Buf, d: Direction, to: u64) {
 	}
 }
 
-@(private)
 win_clear :: proc(c: ^Connection, b: ^Buf, d: Direction) {
 	ring := win_ring(c, b, d)
 
@@ -1502,7 +1458,6 @@ win_clear :: proc(c: ^Connection, b: ^Buf, d: Direction) {
 }
 
 // Every block under src must be held.
-@(private)
 win_write :: proc(c: ^Connection, b: ^Buf, d: Direction, off: u64, src: []u8) {
 	done := 0
 
@@ -1517,7 +1472,6 @@ win_write :: proc(c: ^Connection, b: ^Buf, d: Direction, off: u64, src: []u8) {
 	}
 }
 
-@(private)
 win_read :: proc(c: ^Connection, b: ^Buf, d: Direction, off: u64, dst: []u8) {
 	done := 0
 
@@ -1534,7 +1488,6 @@ win_read :: proc(c: ^Connection, b: ^Buf, d: Direction, off: u64, dst: []u8) {
 	}
 }
 
-@(private)
 win_bitmap :: proc(c: ^Connection, block: []u8, which: Bits) -> []u8 {
 	size := c.streams.block
 	at := size + int(which) * (size / 8)
@@ -1543,7 +1496,6 @@ win_bitmap :: proc(c: ^Connection, block: []u8, which: Bits) -> []u8 {
 }
 
 // Length of the run of bits equal to value starting at off, at most limit.
-@(private)
 win_run :: proc(c: ^Connection, b: ^Buf, d: Direction, which: Bits, off: u64, limit: int, value: bool) -> int {
 	done := 0
 
@@ -1583,7 +1535,6 @@ win_run :: proc(c: ^Connection, b: ^Buf, d: Direction, which: Bits, off: u64, li
 	return limit
 }
 
-@(private)
 win_bit :: proc(c: ^Connection, b: ^Buf, d: Direction, which: Bits, off: u64) -> bool {
 	block, at, _ := win_segment(c, b, d, off, 1)
 
@@ -1596,7 +1547,6 @@ win_bit :: proc(c: ^Connection, b: ^Buf, d: Direction, which: Bits, off: u64) ->
 
 // Sets or clears n bits from off and returns how many changed. Bytes without
 // a block are skipped.
-@(private)
 win_set :: proc(c: ^Connection, b: ^Buf, d: Direction, which: Bits, off: u64, n: int, value: bool) -> int {
 	done, changed := 0, 0
 
@@ -1624,7 +1574,6 @@ win_set :: proc(c: ^Connection, b: ^Buf, d: Direction, which: Bits, off: u64, n:
 }
 
 // Marks the unacknowledged bytes of [off, off+n) for retransmission.
-@(private)
 win_retry :: proc(c: ^Connection, b: ^Buf, off: u64, n: int) {
 	done := 0
 
@@ -1651,7 +1600,6 @@ win_retry :: proc(c: ^Connection, b: ^Buf, off: u64, n: int) {
 }
 
 // Marks the newly acknowledged bytes of [off, off+n) and returns their count.
-@(private)
 win_ack :: proc(c: ^Connection, b: ^Buf, off: u64, n: int) -> int {
 	done, fresh := 0, 0
 
@@ -1820,7 +1768,6 @@ Parsed :: struct {
 // descending order and disjoint: a run that overlaps or touches kept ones is
 // merged with them. The list holds the highest runs when it is full; a run
 // below all of them is validated but not kept, as before.
-@(private)
 ack_range_add :: proc(parsed: ^Parsed, low, high: u64) {
 	lo, hi := low, high
 	// The kept runs are in descending order, so those that overlap or touch

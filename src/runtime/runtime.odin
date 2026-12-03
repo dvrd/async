@@ -238,16 +238,15 @@ Deadline :: struct {
 	epoch: u64,
 }
 
-@(private)
 _next_epoch: u64
 
-@(thread_local, private = "package")
+@(thread_local)
 _current_task: ^Task
 
-@(thread_local, private = "package")
+@(thread_local)
 _worker_runtime: ^Runtime
 
-@(thread_local, private = "package")
+@(thread_local)
 _worker_number: u32
 
 init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
@@ -631,7 +630,6 @@ sleep_until_earlier :: proc(r: ^Runtime, deadline: Deadline) -> Error {
 	return sleep_current_task(r, deadline, true)
 }
 
-@(private)
 sleep_current_task :: proc(r: ^Runtime, deadline: Deadline, preserve_earlier: bool) -> Error {
 	task := _current_task
 
@@ -782,7 +780,6 @@ reserve :: proc(r: ^Runtime, requested: Capacity) -> Error {
 	return reserve_internal(r, requested, nil)
 }
 
-@(private)
 reserve_internal :: proc(r: ^Runtime, requested: Capacity, metrics: ^Reserve_Metrics) -> Error {
 	if requested.tasks <= 0 { return .Invalid_Config }
 	if requested.io < 0 { return .Invalid_Config }
@@ -881,14 +878,12 @@ reserve_internal :: proc(r: ^Runtime, requested: Capacity, metrics: ^Reserve_Met
 	return {}
 }
 
-@(private)
 Capacity_Storage :: struct {
 	ready:      []^Task,
 	slots:      []Waiter,
 	free_slots: []int,
 }
 
-@(private)
 capacity_storage_allocate :: proc(r: ^Runtime, requested: Capacity, staged: ^Capacity_Storage) -> mem.Allocator_Error {
 	err: mem.Allocator_Error
 
@@ -914,7 +909,6 @@ capacity_storage_allocate :: proc(r: ^Runtime, requested: Capacity, staged: ^Cap
 	return nil
 }
 
-@(private)
 capacity_storage_commit :: proc(r: ^Runtime, staged: ^Capacity_Storage, metrics: ^Reserve_Metrics = nil) {
 	s := &r.scheduler
 	rx := &r.reactor
@@ -956,7 +950,6 @@ capacity_storage_commit :: proc(r: ^Runtime, staged: ^Capacity_Storage, metrics:
 	}
 }
 
-@(private)
 capacity_storage_free :: proc(staged: ^Capacity_Storage, allocator: mem.Allocator) {
 	delete(staged.ready, allocator)
 	delete(staged.slots, allocator)

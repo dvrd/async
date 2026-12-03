@@ -26,47 +26,33 @@ is the simpler call.
 
 INFLATE_WINDOW_SIZE :: 32768
 
-@(private)
 WINDOW_MASK :: INFLATE_WINDOW_SIZE - 1
 
-@(private)
 LITERAL_SYMBOLS :: 288
-@(private)
 DISTANCE_SYMBOLS :: 32
-@(private)
 PRECODE_SYMBOLS :: 19
-@(private)
 MATCH_MAX :: 258
-@(private)
 INFLATE_CODE_LENGTH_MAX :: 15
 
 // Bits that index the first level of each table. A longer code continues in a
 // second level of its own, sized for the longest code that shares its prefix.
-@(private)
 LITERAL_ROOT :: 10
-@(private)
 DISTANCE_ROOT :: 8
-@(private)
 PRECODE_ROOT :: 7
 
 // A complete code leaves every prefix with a full subtree, and a full subtree of
 // depth d has at least d+1 leaves. The second levels are largest when every long
 // code sits in a subtree of the greatest depth: 288/6 subtrees of 32 entries for
 // literals, 30/8 of 128 for distances.
-@(private)
 INFLATE_LITERAL_TABLE_SIZE :: 1 << LITERAL_ROOT + 1536
-@(private)
 DISTANCE_TABLE_SIZE :: 1 << DISTANCE_ROOT + 512
-@(private)
 PRECODE_TABLE_SIZE :: 1 << PRECODE_ROOT
 
 // A table entry: the bits it consumes in the low byte, extra bits to read next,
 // what it is, and its value (a literal, a base length or distance, a code length
 // or the offset of a second level).
-@(private)
 Inflate_Entry :: u32
 
-@(private)
 Inflate_Entry_Kind :: enum u32 {
 	Invalid,
 	Literal,
@@ -77,29 +63,24 @@ Inflate_Entry_Kind :: enum u32 {
 	Code_Length,
 }
 
-@(private)
 inflate_entry :: #force_inline proc "contextless" (kind: Inflate_Entry_Kind, value: u32, extra: u32 = 0) -> Inflate_Entry {
 	return value << 16 | u32(kind) << 12 | extra << 8
 }
 
-@(private)
 inflate_entry_bits :: #force_inline proc "contextless" (e: Inflate_Entry) -> u8 { return u8(e) }
-@(private)
 inflate_entry_extra :: #force_inline proc "contextless" (e: Inflate_Entry) -> u8 { return u8(e >> 8) & 0xf }
-@(private)
 inflate_entry_kind :: #force_inline proc "contextless" (e: Inflate_Entry) -> Inflate_Entry_Kind { return Inflate_Entry_Kind(e >> 12 & 0xf) }
-@(private)
 inflate_entry_value :: #force_inline proc "contextless" (e: Inflate_Entry) -> int { return int(e >> 16) }
 
-@(private, rodata)
+@(rodata)
 LENGTH_BASE := [29]u16{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 }
-@(private, rodata)
+@(rodata)
 LENGTH_EXTRA := [29]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 }
-@(private, rodata)
+@(rodata)
 DISTANCE_BASE := [30]u16{ 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 }
-@(private, rodata)
+@(rodata)
 DISTANCE_EXTRA := [30]u8{ 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 }
-@(private, rodata)
+@(rodata)
 PRECODE_ORDER := [PRECODE_SYMBOLS]u8{ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 }
 
 Inflate_Decoder_Phase :: enum u8 {
@@ -124,7 +105,6 @@ Inflate_Decoder_Phase :: enum u8 {
 	Failed,
 }
 
-@(private)
 Alphabet :: enum u8 {
 	Precode,
 	Literal,
@@ -253,7 +233,6 @@ inflate_decoder_step :: proc(d: ^Inflate_Decoder, input, output: []u8, final_inp
 	return
 }
 
-@(private)
 inflate_run :: proc(d: ^Inflate_Decoder, input, output: []u8, final_input: bool, work_limit: int, r: ^Decode_Result) {
 	for r.work < work_limit {
 		if d.phase == .Symbol {
@@ -597,14 +576,12 @@ inflate_run :: proc(d: ^Inflate_Decoder, input, output: []u8, final_input: bool,
 	}
 }
 
-@(private)
 inflate_fail :: proc(d: ^Inflate_Decoder, r: ^Decode_Result) {
 	d.error = r.err
 	d.phase = .Failed
 }
 
 // Adds what this step produced to the history later steps copy from.
-@(private)
 inflate_remember :: proc(d: ^Inflate_Decoder, produced: []u8) {
 	n := len(produced)
 
@@ -629,7 +606,6 @@ inflate_remember :: proc(d: ^Inflate_Decoder, produced: []u8) {
 // Copies `count` bytes of a match to output[at:]. Its source starts `distance`
 // bytes back: in the history while that reaches before this step's output, then
 // in the output itself. The caller has checked the distance and the room.
-@(private)
 inflate_copy :: proc(d: ^Inflate_Decoder, output: []u8, at, distance, count: int) #no_bounds_check {
 	done := 0
 
@@ -649,7 +625,6 @@ inflate_copy :: proc(d: ^Inflate_Decoder, output: []u8, at, distance, count: int
 }
 
 // Moves the next input byte into the bit buffer, if there is one within the encoded ceiling.
-@(private)
 inflate_pull :: #force_inline proc(d: ^Inflate_Decoder, input: []u8, r: ^Decode_Result) -> bool {
 	if r.consumed == len(input) {
 		return false
@@ -669,7 +644,6 @@ inflate_pull :: #force_inline proc(d: ^Inflate_Decoder, input: []u8, r: ^Decode_
 
 // Takes `count` bits, pulling a byte only while there are too few. Fewer than
 // eight bits are left behind, so nothing past this value has been read.
-@(private)
 inflate_bits :: proc(d: ^Inflate_Decoder, input: []u8, r: ^Decode_Result, count: u8) -> (value: u32, ok: bool) {
 	for d.bit_count < count {
 		if !inflate_pull(d, input, r) {
@@ -687,7 +661,6 @@ inflate_bits :: proc(d: ^Inflate_Decoder, input: []u8, r: ^Decode_Result, count:
 // entry found is the code they begin, and it is the code once it needs no more
 // bits than are in hand. Only then is another byte left unread, so a code is
 // never read past its last bit. Not ok with no error set means more input.
-@(private)
 inflate_code :: proc(d: ^Inflate_Decoder, table: []Inflate_Entry, $ROOT: uint, input: []u8, r: ^Decode_Result) -> (e: Inflate_Entry, ok: bool) #no_bounds_check {
 	for {
 		e = table[d.bit_buffer & (1 << ROOT - 1)]
@@ -713,7 +686,6 @@ inflate_code :: proc(d: ^Inflate_Decoder, table: []Inflate_Entry, $ROOT: uint, i
 // Decodes symbols for as long as a whole match fits the input in hand, the output
 // room and the work budget, and leaves the rest to the careful path. It reads up
 // to eight bytes ahead and returns every whole byte it did not use.
-@(private)
 inflate_fast :: proc(d: ^Inflate_Decoder, input, output: []u8, work_limit: int, r: ^Decode_Result) #no_bounds_check {
 	// Neither ceiling can be crossed: the loop only sees what is left of them.
 	in_end := int(min(u64(len(input) - r.consumed), d.max_encoded_bytes - d.encoded_bytes)) + r.consumed
@@ -829,7 +801,6 @@ inflate_fast :: proc(d: ^Inflate_Decoder, input, output: []u8, work_limit: int, 
 // Builds a two-level decoding table for a canonical Huffman code. The code must
 // be complete; a literal or distance code may instead be a single code of one
 // bit, and a distance code may be empty for a block of literals only.
-@(private)
 inflate_build :: proc(table: []Inflate_Entry, lengths: []u8, $ROOT: uint, alphabet: Alphabet) -> bool #no_bounds_check {
 	counts: [INFLATE_CODE_LENGTH_MAX + 1]int
 	for length in lengths {

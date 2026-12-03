@@ -275,12 +275,10 @@ unprotected_fields_decode :: proc(
 	return f, .None
 }
 
-@(private)
 read_u32 :: proc(s: []u8) -> u32 {
 	return (u32(s[0]) << 24) | (u32(s[1]) << 16) | (u32(s[2]) << 8) | u32(s[3])
 }
 
-@(private)
 write_u32 :: proc(s: []u8, v: u32) {
 	for i in 0 ..< 4 {
 		s[i] = u8((v >> uint((3 - i) * 8)) & 255)
@@ -616,7 +614,6 @@ version_negotiation_encode :: proc(
 	return need, .None
 }
 
-@(private)
 pn_fits :: proc(pn: u32, n: int) -> bool {
 	if n < 1 || n > 4 {
 		return false
@@ -625,14 +622,12 @@ pn_fits :: proc(pn: u32, n: int) -> bool {
 	return n == 4 || u64(pn) < (u64(1) << uint(n * 8))
 }
 
-@(private)
 write_pn :: proc(dst: []u8, pn: u32, n: int) {
 	for i in 0 ..< n {
 		dst[i] = u8((pn >> uint((n - 1 - i) * 8)) & 255)
 	}
 }
 
-@(private)
 write_long_prefix :: proc(dst: []u8, first: u8, version: u32, dcid, scid: []u8) -> int {
 	dst[0] = first
 	write_u32(dst[1:], version)
@@ -773,7 +768,6 @@ packet_keys_advance :: proc(keys: ^Packet_Keys) -> Protection_Error {
 
 // Derives the next 1-RTT generation into keys' next fields, unless they
 // already hold it.
-@(private)
 packet_keys_prepare_next :: proc(keys: ^Packet_Keys) -> Protection_Error {
 	if keys.has_next {
 		return .None
@@ -793,7 +787,6 @@ packet_keys_prepare_next :: proc(keys: ^Packet_Keys) -> Protection_Error {
 // Makes the prepared next generation current, flips the key phase and
 // prepares the generation after it. Read keys retain the generation they
 // replace for reordered packets; write keys have no use for it.
-@(private)
 packet_keys_install_next :: proc(keys: ^Packet_Keys, retain_previous: bool) {
 	if retain_previous {
 		keys.prev_key = keys.key
@@ -838,7 +831,6 @@ packet_keys_confirm_update :: proc(keys: ^Packet_Keys) -> Protection_Error {
 	return .None
 }
 
-@(private)
 packet_keys_next :: proc(keys: ^Packet_Keys, secret: ^[32]u8, key: ^[32]u8, iv: ^[12]u8) -> Protection_Error {
 	if keys == nil || secret == nil || key == nil || iv == nil || !keys.has_secret {
 		return .Invalid_Keys
@@ -871,7 +863,6 @@ packet_nonce :: proc(keys: ^Packet_Keys, full_packet_number: u64) -> ([12]u8, Pr
 	return nonce_from_iv(keys.iv, full_packet_number)
 }
 
-@(private)
 nonce_from_iv :: proc(iv: [12]u8, full_packet_number: u64) -> ([12]u8, Protection_Error) {
 	if full_packet_number > MAX_VARINT {
 		return {}, .Invalid_Packet_Number
@@ -981,7 +972,6 @@ header_protection_remove :: proc(
 	return header_protection(packet, keys, kind, destination_id_len, true, implementation)
 }
 
-@(private)
 payload_aead :: proc(
 	dst, header, text: []u8,
 	keys: ^Packet_Keys,
@@ -1132,7 +1122,6 @@ payload_aead :: proc(
 
 // Opens a packet of the previous key phase, reordered across a key update,
 // with the retained previous generation. Nothing about the keys changes.
-@(private)
 payload_open_previous :: proc(
 	dst, header, ciphertext, tag: []u8,
 	keys: ^Packet_Keys,
@@ -1165,7 +1154,6 @@ payload_open_previous :: proc(
 // only after AEAD success. A failure keeps the prepared generation (RFC 9001
 // section 6.3: once generated, the next keys are retained) and leaves the
 // current one, including its header protection key, unchanged.
-@(private)
 payload_open_next :: proc(
 	dst, header, ciphertext, tag: []u8,
 	keys: ^Packet_Keys,
@@ -1200,7 +1188,6 @@ payload_open_next :: proc(
 	return len(dst), .None
 }
 
-@(private)
 reserved_rejected :: proc(header: []u8, kind: Packet_Kind) -> bool {
 	if len(header) == 0 {
 		return true
@@ -1213,7 +1200,6 @@ reserved_rejected :: proc(header: []u8, kind: Packet_Kind) -> bool {
 	return header[0] & 0x0c != 0
 }
 
-@(private)
 protected_header_kind :: proc(
 	header: []u8,
 	pn: u64,
@@ -1300,7 +1286,6 @@ protected_header_kind :: proc(
 	return kind, .None
 }
 
-@(private)
 aead_seal :: proc(
 	keys: ^Packet_Keys,
 	dst, tag, nonce, aad, plaintext: []u8,
@@ -1322,7 +1307,6 @@ aead_seal :: proc(
 	return .None
 }
 
-@(private)
 aead_open :: proc(
 	aead: Aead,
 	key, dst, nonce, aad, ciphertext, tag: []u8,
@@ -1358,12 +1342,10 @@ aead_open :: proc(
 	return .None
 }
 
-@(private)
 packet_key_storage :: proc(keys: ^Packet_Keys) -> []u8 {
 	return (cast([^]u8)keys)[:size_of(Packet_Keys)]
 }
 
-@(private)
 header_protection :: proc(
 	packet: []u8,
 	keys: ^Packet_Keys,
@@ -1439,7 +1421,6 @@ header_protection :: proc(
 	return .None
 }
 
-@(private)
 header_protection_mask :: proc(
 	keys: ^Packet_Keys,
 	sample: []u8,
@@ -1721,27 +1702,16 @@ initial_header_protection_remove :: proc(
 	return initial_header_protection(packet, keys, true, implementation)
 }
 
-@(private)
 INITIAL_GCM_TEXT_MAX :: u64(0xfffffffe0)
-@(private)
 initial_key_storage :: proc(keys: ^Initial_Keys) -> []u8 {
 	return (cast([^]u8)keys)[:size_of(Initial_Keys)]
 }
 
-@(private)
 expand_initial_label :: proc(dst, secret: []u8, label: string) {
-	// All call sites use fixed labels of at most9 ASCII bytes, with empty context.
-	info: [20]u8
-	info[0] = u8(len(dst) >> 8)
-	info[1] = u8(len(dst) & 255)
-	info[2] = u8(6 + len(label))
-	copy(info[3:], "tls13 ")
-	copy(info[9:], label)
-	info[9 + len(label)] = 0
-	hkdf.expand(.SHA256, secret, info[:10 + len(label)], dst)
+	err := tls.hkdf_expand_label(secret, label, nil, dst)
+	assert(err == nil, "quic: Initial HKDF-Expand-Label failed")
 }
 
-@(private)
 initial_header_check :: proc(
 	header: []u8,
 	ciphertext_length: u64,
@@ -1803,7 +1773,6 @@ initial_header_check :: proc(
 	return .None
 }
 
-@(private)
 initial_header_protection :: proc(
 	packet: []u8,
 	keys: ^Initial_Keys,

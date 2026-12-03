@@ -8,17 +8,14 @@ import "core:net"
 import "core:sync"
 
 // RFC 9001 section 5.8. v1 fixed key and nonce. Not a traffic secret.
-@(private)
 RETRY_INTEGRITY_KEY :: [16]u8 {
 	0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e,
 }
 
-@(private)
 RETRY_INTEGRITY_NONCE :: [12]u8 {
 	0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
 }
 
-@(private)
 RETRY_PSEUDO_CAP :: 2048
 
 // original_destination_id is the DCID of the Initial that triggered this Retry.
@@ -117,7 +114,6 @@ Retry_Claims :: struct {
 	issued_at:                   i64,
 }
 
-@(private)
 Retry_Key :: struct {
 	present: bool,
 	id:      u64,
@@ -210,7 +206,6 @@ retry_tokens_destroy :: proc(store: ^Retry_Tokens) {
 	store._last_now = 0
 }
 
-@(private)
 retry_endpoint :: proc(dst: []u8, peer: net.Endpoint) -> (int, bool) {
 	if len(dst) < 19 || peer.port < 0 || peer.port > 65535 {
 		return 0, false
@@ -231,7 +226,6 @@ retry_endpoint :: proc(dst: []u8, peer: net.Endpoint) -> (int, bool) {
 	return 0, false
 }
 
-@(private)
 retry_token_mac :: proc(tag: []u8, payload, endpoint, key: []u8) {
 	ctx: hmac.Context
 	hmac.init(&ctx, .SHA256, key)
@@ -507,7 +501,6 @@ Reset_CID_Lease :: struct {
 	owner:          rawptr,
 }
 
-@(private)
 Reset_Key :: struct {
 	present:      bool,
 	id:           u16,
@@ -517,13 +510,11 @@ Reset_Key :: struct {
 	retain_until: i64,
 }
 
-@(private)
 Reset_Lease_Record :: struct {
 	used:           bool,
 	id, generation: u64,
 }
 
-@(private)
 Reset_Rate :: struct {
 	used:   bool,
 	peer:   net.Endpoint,
@@ -613,7 +604,6 @@ reset_secrets_init :: proc(
 	return .None
 }
 
-@(private)
 reset_clock :: proc(s: ^Reset_Secrets, now: i64) -> Reset_Error {
 	if !s._initialized {
 		return .Invalid
@@ -699,7 +689,6 @@ reset_secrets_retention_ms :: proc(s: ^Reset_Secrets) -> i64 {
 	return s._config.retention_ms
 }
 
-@(private)
 reset_key :: proc(s: ^Reset_Secrets, cid: []u8, now: i64) -> ^Reset_Key {
 	if len(cid) != RESET_CID_LEN {
 		return nil
@@ -718,7 +707,6 @@ reset_key :: proc(s: ^Reset_Secrets, cid: []u8, now: i64) -> ^Reset_Key {
 	return nil
 }
 
-@(private)
 reset_token :: proc(key: ^Reset_Key, cid: []u8) -> [16]u8 {
 	h: hmac.Context
 	hmac.init(&h, .SHA256, key.secret[:])
@@ -842,7 +830,6 @@ reset_cid_release :: proc(s: ^Reset_Secrets, lease: ^Reset_CID_Lease, now_unix_m
 	return .Invalid
 }
 
-@(private)
 reset_rate_take :: proc(bucket: ^Reset_Rate, rate, burst: u32, now: i64) -> bool {
 	elapsed := u64(now - bucket.at)
 	ceiling := u64(burst) * 1000

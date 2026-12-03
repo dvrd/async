@@ -337,7 +337,6 @@ connection_read_advance :: proc(c: ^Connection, handle: Stream_Handle, octets: i
 
 // Frees the chunk an emptied buffer keeps for the next frame once the peer
 // can send no more on the stream.
-@(private)
 receive_buffer_settle :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) {
 	buffer := &runtime._receive_buffer
 
@@ -436,7 +435,6 @@ receive_stream_window :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) ->
 // growth would (an application may raise the initial window near 2^31-1
 // with connection_submit_settings; control_settings_guard refuses a raise
 // that a stream's growth would push past it).
-@(private)
 receive_credit_read :: proc(s: ^Connection_State, runtime: ^Stream_Runtime, octets: i64) {
 	limits := s._config.limits
 	growth := stream_receive_window_max_effective(limits) - stream_receive_window_effective(limits) - runtime._receive_grown
@@ -450,7 +448,6 @@ receive_credit_read :: proc(s: ^Connection_State, runtime: ^Stream_Runtime, octe
 
 // The largest SETTINGS_INITIAL_WINDOW_SIZE this side acknowledged or
 // submitted: what any stream's window may be raised to.
-@(private)
 receive_initial_window_largest :: proc(s: ^Connection_State) -> i64 {
 	pending := &s._local_settings
 
@@ -458,7 +455,6 @@ receive_initial_window_largest :: proc(s: ^Connection_State) -> i64 {
 }
 
 // The most window any stream gained by growth (receive_credit_read).
-@(private)
 receive_grown_largest :: proc(s: ^Connection_State) -> i64 {
 	largest := i64(0)
 
@@ -473,7 +469,6 @@ receive_grown_largest :: proc(s: ^Connection_State) -> i64 {
 
 // Drops a stream's unread octets: the connection's credit for them comes
 // back (Connection_Discard), the stream's does not.
-@(private)
 receive_buffer_drop :: proc(s: ^Connection_State, runtime: ^Stream_Runtime) -> (Error, Error_Scope) {
 	unread := receive_buffer_clear(s, &runtime._receive_buffer)
 
@@ -1688,7 +1683,6 @@ PRIORITY_UPDATE_LIMIT :: 1024
 // bounds the work of reading them. WINDOW_UPDATE is excluded: a receiver
 // legitimately sends one per DATA frame it consumes, so it has an allowance
 // of its own (receive_window_update_free).
-@(private)
 receive_frame_unproductive :: proc(header: Frame_Header) -> bool {
 	#partial switch header.kind {
 	case .Ping, .Settings:
@@ -1714,14 +1708,12 @@ WINDOW_UPDATE_FREE :: 5
 WINDOW_UPDATE_PER_STREAM :: 2
 WINDOW_UPDATE_PER_DATA_FRAME :: 20
 
-@(private)
 receive_window_update_free :: proc(s: ^Connection_State) -> u64 {
 	return WINDOW_UPDATE_FREE + WINDOW_UPDATE_PER_STREAM * s._streams._opened + WINDOW_UPDATE_PER_DATA_FRAME * s._send.data_frames
 }
 
 // Counts a WINDOW_UPDATE for stream 0 or an open stream: true when it is past
 // receive_window_update_free and the unproductive budget is exhausted.
-@(private)
 receive_window_update_spend :: proc(s: ^Connection_State) -> bool {
 	s._inbound._window_updates += 1
 
@@ -1733,7 +1725,6 @@ receive_window_update_spend :: proc(s: ^Connection_State) -> bool {
 }
 
 // True when Limits.unproductive_frames is enabled and exhausted.
-@(private)
 receive_unproductive_spend :: proc(s: ^Connection_State) -> bool {
 	if s._config.limits.unproductive_frames == 0 {
 		return false

@@ -30,31 +30,26 @@ TLS12_Client :: struct {
 
 // Certificate chains in the compatibility probes fit well under this. A larger
 // message is refused instead of growing the flight without a bound.
-@(private)
 TLS12_FLIGHT_STORAGE :: 256 * 1024
 
-@(private)
 tls12_client_clear :: proc(conn: ^Conn) {
 	if conn == nil do return
 	tls12_prefix_release(conn)
 	crypto.zero_explicit(&conn.tls12, size_of(conn.tls12))
 }
 
-@(private)
 tls12_prefix_release :: proc(conn: ^Conn) {
 	if conn == nil || conn.tls12.prefix == nil do return
 	delete(conn.tls12.prefix, conn.allocator)
 	conn.tls12.prefix = nil
 }
 
-@(private)
 tls12_server_hello_selected :: proc(message: []u8) -> bool {
 	cipher, ok := tls12_server_hello_cipher(message)
 
 	return ok && (cipher == TLS12_ECDHE_RSA_AES128_GCM_SHA256 || cipher == TLS12_ECDHE_ECDSA_AES128_GCM_SHA256)
 }
 
-@(private)
 tls12_server_hello_cipher :: proc(message: []u8) -> (u16, bool) {
 	if len(message) < 39 do return 0, false
 	session := int(message[38])
@@ -66,7 +61,6 @@ tls12_server_hello_cipher :: proc(message: []u8) -> (u16, bool) {
 	return hello_u16(message, at), true
 }
 
-@(private)
 tls12_server_hello_accept :: proc(conn: ^Conn, message: []u8) -> Error {
 	// RFC 8446 section 4.1.4: the ServerHello after a HelloRetryRequest
 	// negotiates the version the retry did, TLS 1.3.
@@ -117,12 +111,10 @@ tls12_server_hello_accept :: proc(conn: ^Conn, message: []u8) -> Error {
 // the TLS 1.3 suites and its tables are indexed by every member, so the
 // TLS 1.2 suite stays in conn.tls12.cipher (Connection_State.tls12_cipher_suite)
 // and cipher_suite is left zero.
-@(private)
 tls12_server_parameters :: proc(conn: ^Conn) -> Server_Hello {
 	return { random = conn.tls12.server_random, version = TLS12_VERSION }
 }
 
-@(private)
 tls12_hello_error_map :: proc(err: TLS12_Hello_Error) -> Error {
 	switch err {
 	case .None:
@@ -152,7 +144,6 @@ tls12_hello_error_map :: proc(err: TLS12_Hello_Error) -> Error {
 	return .Unsolicited_Extension
 }
 
-@(private)
 tls12_client_establish :: proc(conn: ^Conn) -> Error {
 	if conn == nil || !conn.tls12.negotiated || conn.phase != .Server_Hello_Received {
 		return handshake_fail(conn, .Invalid_State)
@@ -352,7 +343,6 @@ tls12_client_establish :: proc(conn: ^Conn) -> Error {
 	return {}
 }
 
-@(private)
 tls12_take_handshake :: proc(
 	conn: ^Conn,
 	framer: ^TLS12_Handshake_Framer,
@@ -391,7 +381,6 @@ tls12_take_handshake :: proc(
 	return copied, {}
 }
 
-@(private)
 tls12_next_handshake :: proc(
 	conn: ^Conn,
 	framer: ^TLS12_Handshake_Framer,
@@ -444,7 +433,6 @@ tls12_next_handshake :: proc(
 	}
 }
 
-@(private)
 tls12_plaintext_fail :: proc(conn: ^Conn, err: Error) -> Error {
 	// Inside a flight a handshake record without content is a refused header
 	// like any other.
@@ -455,7 +443,6 @@ tls12_plaintext_fail :: proc(conn: ^Conn, err: Error) -> Error {
 	return handshake_fail(conn, err)
 }
 
-@(private)
 tls12_send_plaintext :: proc(conn: ^Conn, content: TLS_Content_Type, body: []u8) -> Error {
 	if len(body) > 256 {
 		return handshake_fail(conn, .Invalid_State)
@@ -474,7 +461,6 @@ tls12_send_plaintext :: proc(conn: ^Conn, content: TLS_Content_Type, body: []u8)
 	return {}
 }
 
-@(private)
 tls12_send_encrypted :: proc(conn: ^Conn, content: TLS_Content_Type, body: []u8) -> Error {
 	wire: [RECORD_HEADER_SIZE + 256]u8
 	written, protection_error := tls12_record_seal(&conn.tls12.send, wire[:], content, body)
@@ -492,7 +478,6 @@ tls12_send_encrypted :: proc(conn: ^Conn, content: TLS_Content_Type, body: []u8)
 	return {}
 }
 
-@(private)
 tls12_expect_server_ccs :: proc(conn: ^Conn, scratch: []u8) -> Error {
 	header, body, _, read_error := record_read_plaintext(conn.transport, scratch)
 
@@ -511,7 +496,6 @@ tls12_expect_server_ccs :: proc(conn: ^Conn, scratch: []u8) -> Error {
 
 // received counts the bytes of the record taken from the transport, header
 // included, whether or not the read completed.
-@(private)
 tls12_read_encrypted :: proc(conn: ^Conn) -> (content: TLS_Content_Type, body: []u8, received: int, error: Error) {
 	wire: [RECORD_HEADER_SIZE + TLS12_MAX_CIPHERTEXT_SIZE]u8
 	header_error: transport.Network_Error
@@ -550,7 +534,6 @@ tls12_read_encrypted :: proc(conn: ^Conn) -> (content: TLS_Content_Type, body: [
 	return content, conn.application.inbound[:len(opened)], received, nil
 }
 
-@(private)
 tls12_encrypted_alert :: proc(conn: ^Conn, body: []u8) -> Error {
 	if len(body) < 2 {
 		return handshake_fail(conn, .Malformed_Message)
@@ -560,7 +543,6 @@ tls12_encrypted_alert :: proc(conn: ^Conn, body: []u8) -> Error {
 	return handshake_fail(conn, peer_alert_error(body[0], body[1]))
 }
 
-@(private)
 tls12_application_read :: proc(conn: ^Conn, dst: []u8) -> (int, Error) {
 	if err := application_ensure(conn); err != nil do return 0, err
 	if len(dst) == 0 do return 0, {}
@@ -613,7 +595,6 @@ tls12_application_read :: proc(conn: ^Conn, dst: []u8) -> (int, Error) {
 	return 0, application_fail(conn, io.Error.No_Progress)
 }
 
-@(private)
 tls12_application_write :: proc(conn: ^Conn, src: []u8) -> (written: int, error: Error) {
 	if err := application_ensure(conn); err != nil do return 0, err
 	for written < len(src) {
@@ -633,7 +614,6 @@ tls12_application_write :: proc(conn: ^Conn, src: []u8) -> (written: int, error:
 	return written, {}
 }
 
-@(private)
 tls12_application_close_notify :: proc(conn: ^Conn) -> Error {
 	alert := [?]u8{ 1, 0 }
 	_, err := tls12_application_record_write(conn, .Alert, alert[:])
@@ -641,7 +621,6 @@ tls12_application_close_notify :: proc(conn: ^Conn) -> Error {
 	return err
 }
 
-@(private)
 tls12_application_record_write :: proc(conn: ^Conn, content: TLS_Content_Type, payload: []u8) -> (written: int, error: Error) {
 	wire: [RECORD_HEADER_SIZE + TLS12_MAX_CIPHERTEXT_SIZE]u8
 	size, protection_error := tls12_record_seal(&conn.tls12.send, wire[:], content, payload)
@@ -662,7 +641,6 @@ tls12_application_record_write :: proc(conn: ^Conn, content: TLS_Content_Type, p
 // received counts the bytes of the record taken from the transport, header
 // included, whether or not the read completed. A transport error of
 // Peer_Closed is an end of stream without close_notify.
-@(private)
 tls12_application_record_read :: proc(conn: ^Conn) -> (content: TLS_Content_Type, payload: []u8, received: int, error: Error) {
 	wire: [RECORD_HEADER_SIZE + TLS12_MAX_CIPHERTEXT_SIZE]u8
 	header_error: transport.Network_Error
@@ -698,32 +676,26 @@ tls12_application_record_read :: proc(conn: ^Conn) -> (content: TLS_Content_Type
 
 // TLS 1.2 hello codec. The live client offers these suites on the same
 // connection as TLS 1.3; this encoder itself stays TLS 1.2-only for tests.
-@(private)
 TLS12_VERSION :: u16(0x0303)
 
 // The TLS 1.2 suites of the fallback profile. Cipher_Suite holds the TLS 1.3
 // suites only, and its tables are indexed by every member, so these stay in
 // their own enumeration.
-@(private)
 Tls12_Cipher_Suite :: enum u16 {
 	TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 = 0xc02b,
 	TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256   = 0xc02f,
 }
 
-@(private)
 TLS12_ECDHE_RSA_AES128_GCM_SHA256 :: u16(Tls12_Cipher_Suite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)
-@(private)
 TLS12_ECDHE_ECDSA_AES128_GCM_SHA256 :: u16(Tls12_Cipher_Suite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
 TLS12_MAX_SERVER_HELLO_SIZE :: 1024
 
-@(private)
 TLS12_Client_Hello :: struct {
 	server_name:    string,
 	random:         [32]u8,
 	alpn_protocols: []string,
 }
 
-@(private)
 TLS12_Server_Hello :: struct {
 	random:                 [32]u8,
 	cipher_suite:           u16,
@@ -734,7 +706,6 @@ TLS12_Server_Hello :: struct {
 	secure_renegotiation:   bool,
 }
 
-@(private)
 TLS12_Hello_Error :: enum {
 	None,
 	Invalid_Server_Name,
@@ -758,7 +729,6 @@ TLS12_Hello_Error :: enum {
 // Validates complete handshake framing and exactly the offered extensions.
 // tls13_offered enables RFC8446 downgrade-sentinel enforcement for a future
 // dual-version offer; do not retry a failed TLS1.3 connection as TLS1.2.
-@(private)
 tls12_server_hello_decode :: proc(
 	wire: []u8,
 	offer: TLS12_Client_Hello,
@@ -924,7 +894,6 @@ tls12_server_hello_decode :: proc(
 	return hello, .None
 }
 
-@(private)
 TLS12_Framing_Error :: enum {
 	None,
 	Invalid_State,
@@ -935,14 +904,12 @@ TLS12_Framing_Error :: enum {
 // Single-writer framing cursor over caller-owned storage. Input is copied and
 // never retained; returned complete messages borrow storage until next/reset.
 // It frames handshake messages, not TLS records or authenticated protocol order.
-@(private)
 TLS12_Handshake_Framer :: struct {
 	storage:        []u8,
 	used, expected: int,
 	failure:        TLS12_Framing_Error,
 }
 
-@(private)
 tls12_framing_init :: proc(storage: []u8) -> (TLS12_Handshake_Framer, TLS12_Framing_Error) {
 	if len(storage) < 4 || len(storage) > MAX_CERTIFICATE_MESSAGE_SIZE {
 		return {}, .Invalid_State
@@ -957,7 +924,6 @@ tls12_framing_init :: proc(storage: []u8) -> (TLS12_Handshake_Framer, TLS12_Fram
 // the cursor after consuming its header; no body is copied or allocated.
 // Alias/local state errors consume/write nothing. Ownership, record types and
 // the per-operation deadline remain the connection driver's responsibility.
-@(private)
 tls12_framing_push :: proc(
 	state: ^TLS12_Handshake_Framer,
 	input: []u8,
@@ -1026,7 +992,6 @@ tls12_framing_push :: proc(
 // Reset only a complete accepted message. The owner must first discard all
 // borrowed message views. A failed/partial cursor requires explicit reinit or
 // teardown rather than silently forgetting consumed protocol bytes.
-@(private)
 tls12_framing_next :: proc(state: ^TLS12_Handshake_Framer) -> TLS12_Framing_Error {
 	if state == nil { return .Invalid_State }
 	if len(state.storage) < 4 { return .Invalid_State }
@@ -1040,15 +1005,11 @@ tls12_framing_next :: proc(state: ^TLS12_Handshake_Framer) -> TLS12_Framing_Erro
 	return .None
 }
 
-@(private)
 TLS12_GCM_EXPLICIT_NONCE_SIZE :: 8
-@(private)
 TLS12_GCM_OVERHEAD :: TLS12_GCM_EXPLICIT_NONCE_SIZE + GCM_TAG_SIZE
-@(private)
 TLS12_MAX_CIPHERTEXT_SIZE :: MAX_PLAINTEXT_SIZE + TLS12_GCM_OVERHEAD
 // RFC9325 section4.4 recommends the TLS1.3 2^24.5 full-record ceiling also
 // for TLS1.2 AESGCM. A conservative2^24 cap applies to each direction/key.
-@(private)
 TLS12_MAX_RECORDS_PER_KEY :: u64(1 << 24)
 
 // Separate type prevents accidentally treating TLS1.2 explicit-nonce/AAD records
@@ -1062,12 +1023,10 @@ TLS12_Record_Protection :: struct {
 	failure: Error,
 }
 
-@(private)
 tls12_record_protection_clear :: proc(state: ^TLS12_Record_Protection) {
 	if state != nil { crypto.zero_explicit(state, size_of(state^)) }
 }
 
-@(private)
 tls12_record_protection_init :: proc(state: ^TLS12_Record_Protection, key: [16]u8, iv: [4]u8) {
 	if state == nil { return }
 
@@ -1082,7 +1041,6 @@ tls12_record_protection_init :: proc(state: ^TLS12_Record_Protection, key: [16]u
 // Complete TLS1.2 record, RFC5246 section6.2.3.3/RFC5288. The deterministic
 // explicit nonce is sequence in network order (RFC9325 section4.2). Validation
 // preserves all inputs/dst and consumes no sequence; body and dst cannot alias.
-@(private)
 tls12_record_seal :: proc(
 	state: ^TLS12_Record_Protection,
 	dst: []u8,
@@ -1114,7 +1072,6 @@ tls12_record_seal :: proc(
 // its own monotonically increasing sequence authenticates AAD. Local size/alias
 // errors are retryable. Malformed/authenticated-content failures erase/poison
 // the direction. Tag failure returns no plaintext and zeros the affected dst.
-@(private)
 tls12_record_open :: proc(
 	state: ^TLS12_Record_Protection,
 	dst: []u8,
@@ -1151,7 +1108,6 @@ tls12_record_open :: proc(
 	return content_type, dst[:plain_size], nil
 }
 
-@(private)
 tls12_protection_validate :: proc(state: ^TLS12_Record_Protection) -> Error {
 	if state == nil { return .Invalid_State }
 	if state.failure != nil { return state.failure }
@@ -1161,14 +1117,12 @@ tls12_protection_validate :: proc(state: ^TLS12_Record_Protection) -> Error {
 	return nil
 }
 
-@(private)
 tls12_protection_fail :: proc(state: ^TLS12_Record_Protection, error: Error) -> Error {
 	tls12_record_protection_clear(state)
 	state.failure = error
 	return error
 }
 
-@(private)
 tls12_content_validate :: proc(content_type: TLS_Content_Type, size: int) -> Error {
 	if size > MAX_PLAINTEXT_SIZE { return .Ciphertext_Oversized }
 
@@ -1189,12 +1143,10 @@ tls12_content_validate :: proc(content_type: TLS_Content_Type, size: int) -> Err
 	return .Unexpected_Outer_Content_Type
 }
 
-@(private)
 tls12_sequence_encode :: proc(dst: []u8, sequence: u64) {
 	for i in 0 ..< 8 { dst[i] = u8(sequence >> uint(8 * (7-i))) }
 }
 
-@(private)
 tls12_aad :: proc(sequence: u64, content_type: TLS_Content_Type, size: int) -> (aad: [13]u8) {
 	tls12_sequence_encode(aad[:8], sequence)
 	aad[8], aad[9], aad[10] = u8(content_type), 3, 3
@@ -1202,14 +1154,10 @@ tls12_aad :: proc(sequence: u64, content_type: TLS_Content_Type, size: int) -> (
 	return
 }
 
-@(private)
 TLS12_FINISHED_SIZE :: 12
-@(private)
 TLS12_FINISHED_MESSAGE_SIZE :: 4 + TLS12_FINISHED_SIZE
-@(private)
 TLS12_PRF_MAX_OUTPUT :: 4096
 
-@(private)
 TLS12_Schedule_Error :: enum {
 	None,
 	Invalid_Secret_Length,
@@ -1223,7 +1171,6 @@ TLS12_Schedule_Error :: enum {
 // The label excludes a trailing NUL. Validation writes no destination bytes;
 // dst must not alias any input. Empty output is valid. Secret material owned
 // by the caller is never modified; intermediate keyed states are erased.
-@(private)
 tls12_prf_sha256 :: proc(secret: []u8, label: string, seed, dst: []u8) -> TLS12_Schedule_Error {
 	if len(secret) < 1 || len(secret) > 512 { return .Invalid_Secret_Length }
 	if len(label) < 1 || len(label) > 64 { return .Invalid_Label_Length }
@@ -1262,7 +1209,6 @@ tls12_prf_sha256 :: proc(secret: []u8, label: string, seed, dst: []u8) -> TLS12_
 
 // session_hash is SHA256(ClientHello through ClientKeyExchange), including
 // handshake headers, excluding TLS record/CCS headers (RFC7627 sections3–4).
-@(private)
 tls12_extended_master_secret :: proc(
 	pre_master: []u8,
 	session_hash: [32]u8,
@@ -1274,18 +1220,15 @@ tls12_extended_master_secret :: proc(
 
 // RFC5288 AES128GCM has no separate MAC keys: two16-byte keys, two4-byte salts.
 // Owns key material. Clear after installing both independent record directions.
-@(private)
 TLS12_Key_Block :: struct {
 	client_key, server_key: [16]u8,
 	client_iv, server_iv: [4]u8,
 }
 
-@(private)
 tls12_key_block_clear :: proc(keys: ^TLS12_Key_Block) {
 	if keys != nil { crypto.zero_explicit(keys, size_of(keys^)) }
 }
 
-@(private)
 tls12_key_block :: proc(
 	master: [48]u8,
 	client_random, server_random: [32]u8,
@@ -1305,7 +1248,6 @@ tls12_key_block :: proc(
 
 // RFC5246 section7.4.9. Hash excludes the Finished being computed; the server
 // hash includes the client's Finished in a full client-initiated handshake.
-@(private)
 tls12_finished_verify_data :: proc(
 	master: [48]u8,
 	transcript_hash: [32]u8,
@@ -1320,7 +1262,6 @@ tls12_finished_verify_data :: proc(
 	return
 }
 
-@(private)
 tls12_finished_encode :: proc(
 	dst: []u8,
 	master: [48]u8,
@@ -1336,7 +1277,6 @@ tls12_finished_encode :: proc(
 	return TLS12_FINISHED_MESSAGE_SIZE, nil
 }
 
-@(private)
 tls12_finished_verify :: proc(
 	message: []u8,
 	master: [48]u8,
@@ -1357,16 +1297,13 @@ tls12_finished_verify :: proc(
 	return nil
 }
 
-@(private)
 TLS12_MAX_SIGNATURE_SIZE :: rsa.MODULUS_MAX_SIZE / 8
-@(private)
 TLS12_MAX_SERVER_KEY_EXCHANGE_SIZE :: 4 + 4 + 97 + 4 + TLS12_MAX_SIGNATURE_SIZE
 
 // The ServerKeyExchange signatures the dual hello's signature_algorithms
 // lets a TLS 1.2 server choose: COMPATIBLE_HELLO_SIGNATURE_SCHEMES without
 // Ed25519, which RFC 8422 ties to its own certificate type.
 @(rodata)
-@(private)
 TLS12_SIGNATURE_SCHEMES := []Signature_Scheme {
 	.Ecdsa_Secp256r1_Sha256,
 	.Rsa_Pss_Rsae_Sha256,
@@ -1378,14 +1315,12 @@ TLS12_SIGNATURE_SCHEMES := []Signature_Scheme {
 	.Rsa_Pkcs1_Sha512,
 }
 
-@(private)
 TLS12_SERVER_KEY_EXCHANGE_TYPE :: u8(12)
 
 // Borrowed immutable views into one complete ServerKeyExchange message.
 // parse alone establishes NO authentication. Never mutate any backing until
 // verification/use finishes. The verifying entrypoints reparse the exact message,
 // not a caller-modifiable view. No shared secret is computed or returned here.
-@(private)
 TLS12_Server_Key_Exchange :: struct {
 	group: Named_Group,
 	public_key: []u8,
@@ -1398,7 +1333,6 @@ TLS12_Server_Key_Exchange :: struct {
 // extension vectors. Returned certificates borrow message DER and own parsed
 // tables through allocator; destroy with server_certificates_destroy and that
 // same allocator. Every failed parse destroys all admitted entries.
-@(private)
 tls12_server_certificates_parse :: proc(
 	message: []u8,
 	allocator := context.allocator,
@@ -1438,7 +1372,6 @@ tls12_server_certificates_parse :: proc(
 // operation MUST reject an all-zero shared secret (core:crypto/ecdh does so).
 // Signatures are bounded to the existing native RSA4096/P256 profile. This pure
 // syntax/offers decoder returns an UNAUTHENTICATED view and performs no ECDH.
-@(private)
 tls12_server_key_exchange_parse :: proc(
 	message: []u8,
 	offered_groups: []Named_Group,
@@ -1492,7 +1425,6 @@ tls12_server_key_exchange_parse :: proc(
 // establish certificate trust/name/time/usage, e.g. through its platform policy.
 // Use authenticate below for the existing native certificate policy. Only success
 // returns a view; no ECDH/shared secret occurs before certificate+SKE validation.
-@(private)
 tls12_verify_server_key_exchange :: proc(
 	certs: ^Server_Certificates,
 	message: []u8,
@@ -1577,7 +1509,6 @@ tls12_verify_server_key_exchange :: proc(
 // exact SKE to the selected key/cipher.
 // Roots, certificates, message and offer slices must remain stable/immutable
 // throughout. Caller retains certificate/message ownership on every path.
-@(private)
 tls12_authenticate_server_key_exchange :: proc(
 	certs: ^Server_Certificates,
 	message: []u8,
@@ -1600,13 +1531,11 @@ tls12_authenticate_server_key_exchange :: proc(
 	return tls12_verify_server_key_exchange(certs, message, client_random, server_random, cipher_suite, offered_groups, offered_schemes)
 }
 
-@(private)
 tls12_group_offered :: proc(groups: []Named_Group, group: Named_Group) -> bool {
 	for offered in groups {if offered == group { return true }}
 	return false
 }
 
-@(private)
 tls12_scheme_offered :: proc(schemes: []Signature_Scheme, scheme: Signature_Scheme) -> bool {
 	for offered in schemes {if offered == scheme { return true }}
 	return false

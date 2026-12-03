@@ -1941,7 +1941,6 @@ stream_map_push_count :: proc(registry: ^Stream_Map) -> int {
 // Whether a stream of id may be counted in state: a request stream against
 // max_active while active, a pushed stream against max_reserved while
 // reserved or active.
-@(private)
 stream_map_room :: proc(registry: ^Stream_Map, id: u32, state: Stream_State) -> bool {
 	if id & 1 == 1 {
 		return !stream_active(state) || stream_map_request_active(registry) < registry._config.max_active

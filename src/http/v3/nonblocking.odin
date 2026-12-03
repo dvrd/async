@@ -26,11 +26,8 @@ CLIENT_DRAIN_DATAGRAMS :: 32
 CLIENT_HANDSHAKE_WAIT :: 40 * time.Millisecond
 CLIENT_MAX_WAIT :: time.Second
 
-@(private = "file")
 EXCHANGE_HANDSHAKE :: 1
-@(private = "file")
 EXCHANGE_REQUEST :: 2
-@(private = "file")
 EXCHANGE_DONE :: 3
 
 // One request on a non-blocking pool, from pool_exchange_begin to

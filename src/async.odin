@@ -21,6 +21,8 @@ import tls_api "tls"
 import "budget"
 import owned_api "owned"
 import http_api "http"
+import v1_api "http/v1"
+import hpack_api "http/hpack"
 import http2_api "http/v2"
 import http3_api "http/v3"
 import quic_api "quic"
@@ -191,6 +193,11 @@ Get_Certificate :: tls_api.Get_Certificate
 client_hello_supports_certificate :: tls_api.client_hello_supports_certificate
 Certificate_Request_Info :: tls_api.Certificate_Request_Info
 Get_Client_Certificate :: tls_api.Get_Client_Certificate
+// The non-blocking socket handshake the transport drives.
+TLS_Async_Conn :: tls_api.Async_Conn
+TLS_Async_Handshake_Operation :: tls_api.Async_Handshake_Operation
+TLS_Server_Async_Conn :: tls_api.Server_Async_Conn
+TLS_Server_Async_Handshake_Operation :: tls_api.Server_Async_Handshake_Operation
 
 // ---- budget (shared:async/budget) ----
 // The helpers built on budgets, owned chunks, signals and the offload pool are
@@ -297,6 +304,7 @@ http_method_text :: http_api.method_text
 http_header_name_valid :: http_api.header_name_valid
 http_header_value_valid :: http_api.header_value_valid
 http_request_body_allowed :: http_api.request_body_allowed
+HTTP_Rate_Account :: http_api.Rate_Account
 
 // http/alt_svc.odin: an Alt-Svc header value, every alternative with clear,
 // ma and persist.
@@ -309,6 +317,14 @@ http_alt_svc_parse :: http_api.alt_svc_parse
 Coding :: http_api.Content_Coding
 // The coding's Content-Encoding token: "identity", "gzip" or "br".
 coding_token :: http_api.content_coding_token
+
+// ---- http/v1 (shared:async/http/v1) ----
+
+H1_Request_Profile :: v1_api.Request_Profile
+
+// ---- http/hpack (shared:async/http/hpack) ----
+
+Hpack_Field :: hpack_api.Field
 
 // ---- http/v2 (shared:async/http/v2) ----
 
@@ -323,6 +339,26 @@ HTTP2_Error :: http2_api.HTTP2_Error
 // The RFC 9113 error codes (section 7): the code of the peer's violation the
 // engine found, and the code GOAWAY and RST_STREAM carry.
 H2_Error_Code :: http2_api.Error_Code
+H2_Connection :: http2_api.Connection
+H2_Data_Event :: http2_api.Data_Event
+H2_Engine_Options :: http2_api.Engine_Options
+H2_Error :: http2_api.Error
+H2_Event_Payload :: http2_api.Event_Payload
+H2_Ready_Event :: http2_api.Ready_Event
+H2_Stream_End_Event :: http2_api.Stream_End_Event
+H2_Reset_Event :: http2_api.Reset_Event
+H2_Promise_Event :: http2_api.Promise_Event
+H2_Peer_Settings_Event :: http2_api.Peer_Settings_Event
+H2_Ping_Ack_Event :: http2_api.Ping_Ack_Event
+H2_Goaway_Event :: http2_api.Goaway_Event
+H2_Terminal_Event :: http2_api.Terminal_Event
+H2_Not_Processed_Event :: http2_api.Not_Processed_Event
+H2_Event_View :: http2_api.Event_View
+H2_Header_Summary :: http2_api.Header_Summary
+H2_Headers_Event :: http2_api.Headers_Event
+H2_Role :: http2_api.Role
+H2_Stream_Handle :: http2_api.Stream_Handle
+H2_Stream_Output :: http2_api.Stream_Output
 
 // ---- http/v3 (shared:async/http/v3) ----
 // The names a host needs to configure a listener or a pool.
@@ -335,6 +371,19 @@ H3_Request_Phases :: http3_api.Request_Phase_Policy
 // (h3_exchange_failure), because Capacity and Peer_Reset are names of
 // General_Error too.
 H3_Client_Error :: http3_api.Client_Error
+H3_Body_Status :: http3_api.Body_Status
+H3_Client :: http3_api.Client
+H3_Client_Request :: http3_api.Client_Request
+H3_Connect_IO_Status :: http3_api.Connect_IO_Status
+H3_Connect_Stream :: http3_api.Connect_Stream
+H3_Duplex_Status :: http3_api.Duplex_Status
+H3_Field :: http3_api.Field
+H3_Live_Config :: http3_api.Live_Config
+H3_Response_Status :: http3_api.Response_Status
+H3_Server_Request :: http3_api.Server_Request
+H3_Server_Response :: http3_api.Server_Response
+H3_Stream_Status :: http3_api.Stream_Status
+H3_Upload_Status :: http3_api.Upload_Status
 
 // ---- quic (shared:async/quic) ----
 // Retry tokens and stateless reset secrets a listener host keeps across
@@ -359,6 +408,7 @@ quic_reset_secrets_destroy :: quic_api.reset_secrets_destroy
 Coding_Decode_Result :: compress_api.Decode_Result
 Coding_Decode_Status :: compress_api.Decode_Status
 Coding_Decode_Error :: compress_api.Decode_Error
+Coding_Brotli_Level :: compress_api.Brotli_Level
 
 // ---- websocket (shared:async/websocket) ----
 // The failures that WS_Close and WS_Refusal carry. WS_Upgrade_Error is a
@@ -369,3 +419,6 @@ WS_Frame_Error :: websocket_api.Frame_Error
 WS_Error :: websocket_api.Error
 WS_Message_Error :: websocket_api.Message_Error
 WS_Upgrade_Error :: websocket_api.Upgrade_Error
+WS_Frame_Header :: websocket_api.Frame_Header
+WS_Opcode :: websocket_api.Opcode
+WS_Upgrade_Request :: websocket_api.Upgrade_Request

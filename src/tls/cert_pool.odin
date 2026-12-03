@@ -12,7 +12,6 @@ import "core:strings"
 import "core:sync"
 
 MAX_ROOT_CERTIFICATES :: 512
-@(private)
 MAX_ROOT_BUNDLE_SIZE :: 4 << 20
 
 // Keep the pool at a stable address while TLS Config.root_cas refers to it.
@@ -46,7 +45,6 @@ cert_pool_destroy :: proc(pool: ^Cert_Pool) {
 
 // Copies one DER certificate into the pool. Unparseable inputs are refused
 // without disturbing certificates already admitted.
-@(private)
 cert_pool_add_der :: proc(
 	pool: ^Cert_Pool,
 	der: []u8,
@@ -95,7 +93,6 @@ cert_pool_add_der :: proc(
 // AppendCertsFromPEM: a pool takes any number of bundles, all with the
 // allocator of its first. A bundle that fails adds none of its certificates
 // and leaves the earlier ones in place.
-@(private)
 engine_cert_pool_parse :: proc(
 	pool: ^Cert_Pool,
 	data: []u8,
@@ -180,7 +177,6 @@ engine_cert_pool_parse :: proc(
 
 // The file's bundle, added with the pool's allocator, or context.allocator
 // for a pool that holds none yet.
-@(private)
 engine_cert_pool_load_file :: proc(pool: ^Cert_Pool, path: string) -> (added: bool, failure: Error) {
 	if pool == nil {
 		return false, .Invalid_State
@@ -197,7 +193,6 @@ engine_cert_pool_load_file :: proc(pool: ^Cert_Pool, path: string) -> (added: bo
 }
 
 // Reads one bundle of at most MAX_ROOT_BUNDLE_SIZE bytes with context.allocator.
-@(private)
 root_bundle_read :: proc(path: string) -> (data: []u8, failure: Error) {
 	file, open_err := os.open(path)
 
@@ -234,7 +229,6 @@ root_bundle_read :: proc(path: string) -> (data: []u8, failure: Error) {
 }
 
 // The DER bytes of the pool's certificate i.
-@(private)
 cert_pool_der :: proc(pool: ^Cert_Pool, i: int) -> []u8 {
 	if pool.blocks[i] != nil do return pem.block_bytes(pool.blocks[i])
 	return pool.owned[i]
@@ -249,7 +243,6 @@ cert_pool_der :: proc(pool: ^Cert_Pool, i: int) -> []u8 {
 // DER) is dropped without being counted, so two files that hold the same
 // certificates do not fill the pool twice. Only an allocation failure is an
 // error; the certificates admitted before it stay in the pool.
-@(private)
 cert_pool_append_tolerant :: proc(
 	pool: ^Cert_Pool,
 	data: []u8,
@@ -339,7 +332,6 @@ cert_pool_append_tolerant :: proc(
 // read the conventional PEM bundle, or the SSL_CERT_FILE and SSL_CERT_DIR
 // the environment names (cert_pool_load_system_files).
 // Verification is never disabled.
-@(private)
 engine_cert_pool_load_system :: proc(pool: ^Cert_Pool) -> (added: bool, failure: Error) {
 	failure, _ = cert_pool_load_system_counted(pool)
 	return failure == nil && pool != nil && pool.count > 0, failure
@@ -347,7 +339,6 @@ engine_cert_pool_load_system :: proc(pool: ^Cert_Pool) -> (added: bool, failure:
 
 // engine_cert_pool_load_system, also returning how many certificates of the
 // store were skipped as unreadable.
-@(private)
 cert_pool_load_system_counted :: proc(pool: ^Cert_Pool) -> (failure: Error, skipped: int) {
 	if pool == nil || pool.count != 0 || pool.allocator.procedure != nil {
 		return .Invalid_State, 0
@@ -395,7 +386,6 @@ cert_pool_load_system_counted :: proc(pool: ^Cert_Pool) -> (failure: Error, skip
 // entry that cannot be read is passed over, and a certificate that cannot be
 // parsed is skipped and counted (cert_pool_append_tolerant). The result is
 // an error only when no certificate was admitted.
-@(private)
 cert_pool_load_system_files :: proc(
 	pool: ^Cert_Pool,
 	cert_file := "",
@@ -475,7 +465,6 @@ cert_pool_load_system_files :: proc(
 // connection only borrows it. A failed load is not kept; the next connection
 // tries again. A change to the store on disk is seen after a restart, as
 // with Go's SystemCertPool.
-@(private)
 System_Roots_Cache :: struct {
 	ready:    bool,
 	lock:     sync.Mutex,
@@ -487,13 +476,11 @@ System_Roots_Cache :: struct {
 	loads:    int,
 }
 
-@(private)
 system_roots_cache: System_Roots_Cache
 
 // The cached pool, loaded with load on first use; nil when that load fails.
 // Once loaded this is one acquire load, with no lock on the connection path.
 // The lock serializes first uses, so concurrent first use loads once.
-@(private)
 system_roots_cache_get :: proc(
 	cache: ^System_Roots_Cache,
 	load: proc(pool: ^Cert_Pool) -> (Error, int) = cert_pool_load_system_counted,
@@ -520,7 +507,6 @@ system_roots_cache_get :: proc(
 
 // Whether a file of an SSL_CERT_DIR directory is read: `*.pem`, `*.crt`, or
 // a subject hash link as c_rehash makes them (eight hex digits, '.', digits).
-@(private)
 root_file_name_admitted :: proc(name: string) -> bool {
 	if strings.has_suffix(name, ".pem") || strings.has_suffix(name, ".crt") do return true
 	if len(name) < 10 || name[8] != '.' do return false
@@ -541,7 +527,6 @@ root_file_name_admitted :: proc(name: string) -> bool {
 
 // Reads path and appends its certificates. A file that cannot be read sets
 // last; an oversized one also counts as skipped.
-@(private)
 cert_pool_append_file :: proc(
 	pool: ^Cert_Pool,
 	path: string,
@@ -602,7 +587,7 @@ cert_pool_load_system :: proc(pool: ^Cert_Pool) -> (added: bool, failure: Error)
 	return added, root_error(failure)
 }
 
-@(private, require_results)
+@(require_results)
 root_error :: proc(failure: Error) -> Error {
 	if _, allocation := failure.(runtime.Allocator_Error); allocation {
 		return failure

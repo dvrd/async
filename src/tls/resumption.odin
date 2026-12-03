@@ -19,13 +19,9 @@ RESUMPTION_BINDERS_TAIL :: 2 + 1 + RESUMPTION_BINDER_LEN
 // psk_key_exchange_modes plus one pre_shared_key identity and one SHA-256 binder.
 MAX_RESUMPTION_EXTENSION :: 6 + 4 + 2 + 2 + SESSION_TICKET_MAX + 4 + RESUMPTION_BINDERS_TAIL
 
-@(private)
 EXTENSION_PRE_SHARED_KEY :: u16(41)
-@(private)
 EXTENSION_EARLY_DATA :: u16(42)
-@(private)
 EXTENSION_PSK_MODES :: u16(45)
-@(private)
 PSK_DHE_KE :: u8(1)
 
 Session :: struct {
@@ -87,7 +83,6 @@ Early_Data_Policy :: struct {
 	allow: proc(method: string) -> bool,
 }
 
-@(private)
 Early_Data_Result :: enum {
 	None,
 	Applied,
@@ -286,7 +281,6 @@ session_cache_get :: proc(cache: ^Session_Cache, server_name: string, now: time.
 }
 
 // session_cache_lookup with the cache's lock held.
-@(private)
 session_cache_slot :: proc(cache: ^Session_Cache, server_name: string, now: time.Time) -> ^Session {
 	if len(server_name) == 0 || len(server_name) > MAX_SERVER_NAME_SIZE {
 		return nil
@@ -317,7 +311,6 @@ session_cache_slot :: proc(cache: ^Session_Cache, server_name: string, now: time
 	return nil
 }
 
-@(private)
 session_offerable :: proc(session: ^Session, server_name: string, now: time.Time) -> bool {
 	if session == nil { return false }
 	if !session.usable { return false }
@@ -469,7 +462,6 @@ session_remember :: proc(
 	return true
 }
 
-@(private)
 session_psk :: proc(master: [32]u8, nonce: []u8) -> (psk: [32]u8) {
 	secret := master
 	defer crypto.zero_explicit(&secret, size_of(secret))
@@ -477,7 +469,6 @@ session_psk :: proc(master: [32]u8, nonce: []u8) -> (psk: [32]u8) {
 	return
 }
 
-@(private)
 session_obfuscated_age :: proc(session: ^Session, now: time.Time) -> u32 {
 	age := time.diff(session.received, now)
 
@@ -501,7 +492,6 @@ session_obfuscated_age :: proc(session: ^Session, now: time.Time) -> u32 {
 // Append psk_dhe_ke and pre_shared_key. early appends an empty early_data
 // extension before pre_shared_key, which stays last. Lengths count the binder,
 // which is then written over the truncated ClientHello.
-@(private)
 resumption_client_hello_offer :: proc(
 	dst: []u8,
 	hello_len: int,
@@ -597,7 +587,6 @@ resumption_client_hello_offer :: proc(
 // CH2 keeps pre_shared_key last. The binder covers message_hash(ClientHello1) ||
 // HRR || Truncate(CH2).
 // HelloRetryRequest rejects 0-RTT, so early_data is removed before the cookie insert.
-@(private)
 resumption_retry_prepare :: proc(
 	conn: ^Conn,
 	original, first, retry, cookie: []u8,
@@ -700,7 +689,6 @@ resumption_retry_prepare :: proc(
 
 // Writes the PSK binder over the truncated ClientHello (RFC 8446 section
 // 4.2.11.2): a Finished MAC keyed from the PSK's early secret. SHA-256 PSKs.
-@(private)
 resumption_write_binder :: proc(hello: []u8, psk: [32]u8, prefix: [][]u8) -> bool {
 	if len(hello) < RESUMPTION_BINDERS_TAIL + 4 {
 		return false
@@ -723,7 +711,6 @@ resumption_write_binder :: proc(hello: []u8, psk: [32]u8, prefix: [][]u8) -> boo
 	return true
 }
 
-@(private)
 resumption_binder_key :: proc(psk: [32]u8) -> (key: [32]u8) {
 	secret := psk
 	defer crypto.zero_explicit(&secret, size_of(secret))
@@ -738,7 +725,6 @@ resumption_binder_key :: proc(psk: [32]u8) -> (key: [32]u8) {
 
 // Derives the resumption master secret once the schedule holds the master
 // secret and the digest through client Finished is known.
-@(private)
 resumption_capture :: proc(conn: ^Conn) {
 	// Tickets are scoped to negotiated ALPN and the exact configured client identity.
 	if conn == nil || !conn.config.remember_tickets || !conn.have_client_finished_hash {
@@ -759,7 +745,6 @@ resumption_capture :: proc(conn: ^Conn) {
 	conn.have_resumption_master = true
 }
 
-@(private)
 resumption_extension_offset :: proc(wire: []u8, kind: u16) -> int {
 	layout, valid := client_hello_layout_decode(wire)
 
@@ -788,7 +773,6 @@ resumption_extension_offset :: proc(wire: []u8, kind: u16) -> int {
 	return -1
 }
 
-@(private)
 resumption_last_extension_offset :: proc(wire: []u8) -> int {
 	layout, valid := client_hello_layout_decode(wire)
 
@@ -818,14 +802,12 @@ resumption_last_extension_offset :: proc(wire: []u8) -> int {
 	return last
 }
 
-@(private)
 resumption_put_u16 :: proc(dst: []u8, at: ^int, value: u16) {
 	dst[at^] = u8(value >> 8)
 	dst[at^ + 1] = u8(value)
 	at^ += 2
 }
 
-@(private)
 resumption_strip_extension :: proc(dst, src: []u8, kind: u16) -> (int, bool) {
 	layout, valid := client_hello_layout_decode(src)
 
@@ -861,7 +843,6 @@ resumption_strip_extension :: proc(dst, src: []u8, kind: u16) -> (int, bool) {
 	return n, true
 }
 
-@(private)
 session_resume_candidate :: proc(conn: ^Conn, now: time.Time) -> ^Session {
 	// Scope selection before any PSK is put onto the wire.
 
@@ -896,7 +877,6 @@ session_resume_candidate :: proc(conn: ^Conn, now: time.Time) -> ^Session {
 	return &conn.offered
 }
 
-@(private)
 resumption_remember_ticket :: proc(conn: ^Conn, message: []u8) {
 	if conn == nil || !conn.config.remember_tickets || !conn.application.have_resumption {
 		return
@@ -939,7 +919,6 @@ resumption_remember_ticket :: proc(conn: ^Conn, message: []u8) {
 	}
 }
 
-@(private)
 early_data_usable :: proc(conn: ^Conn, method: string) -> bool {
 	return conn != nil &&
 		conn.phase != .Failed &&
@@ -1015,7 +994,6 @@ connection_early_data_fallback :: proc(
 	return .Applied
 }
 
-@(private)
 resumption_client_identity :: proc(conn: ^Conn) -> (fingerprint: [32]u8, present, valid: bool) {
 	return client_certificates_identity(
 		conn.config.certificates,
@@ -1026,7 +1004,6 @@ resumption_client_identity :: proc(conn: ^Conn) -> (fingerprint: [32]u8, present
 
 // Whether a client presents exactly one certificate, so a session is scoped by
 // the leaf it sent.
-@(private)
 client_certificates_single :: proc(certificates: []^Certificate, get_client_certificate: Get_Client_Certificate) -> bool {
 	return len(certificates) == 1 && get_client_certificate == nil
 }
@@ -1034,7 +1011,6 @@ client_certificates_single :: proc(certificates: []^Certificate, get_client_cert
 // The identity a client's sessions are scoped by: none without certificates;
 // the current leaf's SHA-256 for one certificate; otherwise the SHA-256 of
 // every certificate's leaf digest and of the callback that chooses among them.
-@(private)
 client_certificates_identity :: proc(
 	certificates: []^Certificate,
 	get_client_certificate: Get_Client_Certificate,
@@ -1073,7 +1049,6 @@ client_certificates_identity :: proc(
 	return fingerprint, true, true
 }
 
-@(private)
 resumption_scope_matches :: proc(conn: ^Conn, session: ^Session) -> bool {
 	if session == nil {
 		return false
@@ -1108,7 +1083,6 @@ resumption_scope_matches :: proc(conn: ^Conn, session: ^Session) -> bool {
 	return false
 }
 
-@(private)
 resumption_scope_bind :: proc(conn: ^Conn, session: ^Session) {
 	if !session.usable {
 		return
@@ -1142,7 +1116,6 @@ resumption_scope_bind :: proc(conn: ^Conn, session: ^Session) {
 	session.alpn_len = copy(session.alpn[:], conn.alpn_selected[:conn.alpn_selected_size])
 }
 
-@(private)
 resumption_roots_identity :: proc(conn: ^Conn) -> (out: [32]u8) {
 	if len(conn.config.root_cas) == 0 {
 		return
@@ -1160,7 +1133,6 @@ resumption_roots_identity :: proc(conn: ^Conn) -> (out: [32]u8) {
 	return
 }
 
-@(private)
 Anti_Replay_Error :: enum {
 	None,
 	Invalid,
@@ -1172,7 +1144,6 @@ Anti_Replay_Error :: enum {
 	Allocation,
 }
 
-@(private)
 Anti_Replay_Entry :: struct {
 	used:     bool,
 	identity: [32]u8,
@@ -1189,7 +1160,6 @@ Anti_Replay :: struct {
 	_last_now:             i64,
 }
 
-@(private)
 engine_anti_replay_init :: proc(
 	owner: ^Anti_Replay,
 	capacity: int = 1024,
@@ -1233,7 +1203,6 @@ anti_replay_close :: proc(owner: ^Anti_Replay) {
 	owner._closed = true
 }
 
-@(private)
 anti_replay_reserve :: proc(owner: ^Anti_Replay, identity: [32]u8, expires: i64, now: i64) -> Anti_Replay_Error {
 	if owner == nil || now < 0 || expires <= now {
 		return .Expired
@@ -1289,7 +1258,6 @@ Server_Early_Data_Config :: struct {
 
 SERVER_EARLY_CONTEXT_MAX :: 192
 
-@(private)
 server_early_data_config_valid :: proc(config: ^Server_Early_Data_Config) -> bool {
 	if config == nil {
 		return true

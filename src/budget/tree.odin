@@ -181,13 +181,11 @@ scope_tree_close :: proc(t: ^Scope_Tree) {
 	t^ = {}
 }
 
-@(private)
 tree_backing :: proc(backing: mem.Allocator) -> mem.Allocator {
 	if backing.procedure == nil do return rt.heap_allocator()
 	return backing
 }
 
-@(private)
 operation_open :: proc(t: ^Scope_Tree) -> bool {
 	return managed(t.operation) || t.binding._state != nil
 }

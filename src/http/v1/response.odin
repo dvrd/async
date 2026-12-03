@@ -218,7 +218,7 @@ response_field_fault :: proc(
 		}
 
 		for character in transmute([]u8)field_value {
-			if !is_digit(character) {
+			if !http.is_digit(character) {
 				return .Content_Length_Mismatch
 			}
 		}
@@ -282,7 +282,6 @@ response_fields_fault :: proc(
 	return -1, .None
 }
 
-@(private)
 response_profile_encode :: proc(
 	dst: []u8,
 	head: http.Response_Head,
