@@ -319,6 +319,14 @@ The same holds on the other deadlines judged during a handshake:
 - a websocket session (`idle_timeout`, `frame_timeout`, `message_timeout`,
   `write_timeout`, the close timeout): each step reads what the tunnel holds
   before it judges the deadlines.
+The capsule's `tls.Server_Async_Conn` judges the deadline the same way and
+counts on its transport's read deadline to end a read that finds nothing;
+over a transport that does not honor that deadline it still fails with
+`Handshake_Timeout` once a read past the deadline came back short (the
+socket held nothing more), so a client that trickles its flight cannot hold
+it open. A handshake record the client does not take by the deadline (the
+transport's write times out) fails with `Handshake_Timeout` too, so a client
+that will not read is covered as well as one that will not send.
 The blocking TLS API (`tls.handshake_until`) is outside it: its transport,
 core:net's `tcp_conn_read`, fails a read whose deadline passed before it
 reads.

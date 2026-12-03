@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### `tls.Server_Async_Conn` keeps a last-resort handshake deadline and names a write timeout
+
+Since the handshake deadline takes in queued input first, `tls.Server_Async_Conn` left a read that found nothing to the transport's own read deadline. Over a transport that does not honor it, a client that trickled its flight past `handshake_timeout` kept the handshake open. It now fails with `Handshake_Timeout` once a read made past the deadline comes back short, the socket holding nothing more; a flight already queued is still taken in. A handshake write that times out now fails with `Handshake_Timeout` as its detail, where it was the transport's send `Timeout`; through `accept_tls` that reads `.Deadline_Exceeded`. **Hosts check:** a host of `shared:async/tls` that matched `TCP_Send_Error.Timeout` in the handshake's detail matches `Handshake_Timeout`; the operation's error is still the transport's.
+
 ### A TLS `stream_write` puts its record on the socket before it returns
 
 Over TLS, `stream_write` and `stream_write_parts` handed the plaintext to the engine, and the record was sealed and offered to the socket only at the task's next `stream_drive` or `stream_wait`. A task that wrote and then waited on something other than its Stream (a timer, a Deferred) left the record unsent. Both calls now seal the record and offer it to the socket before they return, as a TCP write does; what the socket refuses still goes out as the task drives and waits on the Stream. **Hosts check:** nothing to change; when that work made progress, the task's next `stream_wait` returns at once (one extra immediate yield) instead of waiting.

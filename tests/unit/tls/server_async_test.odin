@@ -25,6 +25,9 @@ TCP_Test_Stream :: struct {
 	read_deadline:                   time.Tick,
 	destination, source:             []u8,
 	read_queued, hold_write, closed: bool,
+	// The transport does not honor a read's deadline: a read waits for
+	// input however long.
+	ignore_deadline:                 bool,
 	fragment, max_write:             int,
 	read_error, write_error:         net.Network_Error,
 	close_calls:                     int,
@@ -146,7 +149,7 @@ tcp_test_wake :: proc(s: ^TCP_Test_Stream) {
 	if s.read != nil && !s.read_queued && (s.input_at < len(s.input) || s.read_error != nil) {
 		s.read_queued = true
 		tcp_test_schedule(s, tcp_test_receive, s)
-	} else if s.read != nil && !s.read_queued && s.read_deadline != {} && time.tick_diff(s.read_deadline, time.tick_now()) >= 0 {
+	} else if s.read != nil && !s.read_queued && !s.ignore_deadline && s.read_deadline != {} && time.tick_diff(s.read_deadline, time.tick_now()) >= 0 {
 		// Nothing to read past the deadline: the read times out.
 		op := s.read
 		s.read, s.destination = nil, nil
@@ -1910,4 +1913,94 @@ server_async_writes_after_the_peer_closes :: proc(t: ^testing.T) {
 		at += n
 	}
 	testing.expect_value(t, len(stream.output), at)
+}
+
+// Over a transport that does not honor a read's deadline, the handshake
+// deadline still holds as a last resort: a client that trickles its
+// ClientHello past the deadline fails with Handshake_Timeout once a read past
+// it came back short (the socket held nothing more), not while octets keep
+// coming. A ClientHello whose octets are all queued when the server looks
+// past the deadline is still taken in and answered (input before timers).
+@(test)
+server_async_handshake_deadline_holds_over_a_transport_that_ignores_it :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	for queued in ([]bool{false, true}) {
+		stream := TCP_Test_Stream {
+			ignore_deadline = true,
+		}
+		defer tcp_test_destroy(&stream)
+		a := TCP_Test_Audit {
+			backing = context.allocator,
+		}
+		s: Server_Async_Conn
+		tcp_test_init(t, &s, &stream, &a, store)
+		storage: [1024]u8
+		hello, _ := flight_test_hello(storage[:])
+		record := make([dynamic]u8, context.temp_allocator)
+		header := record_header_encode({content_type = .Handshake, legacy_version = LEGACY_TLS_1_2, length = u16(len(hello))})
+		append(&record, ..header[:])
+		append(&record, ..hello)
+		r: TCP_Test_Result
+		op := Server_Async_Handshake_Operation {
+			callback  = tcp_test_handshake,
+			user_data = &r,
+		}
+		engine_server_async_handshake(&s, &op, time.time_add(time.now(), -time.Second))
+		if queued {
+			append(&stream.input, ..record[:])
+			tcp_test_wake(&stream)
+			tcp_test_run(&stream)
+			testing.expect_value(t, r.calls, 0)
+			testing.expect(t, len(stream.output) > 0, "the queued ClientHello was not answered")
+			testing.expect_value(t, engine_server_async_failure(&s), nil)
+		} else {
+			// One octet at a time, each read past the deadline.
+			for octet in record[:] {
+				if r.calls > 0 {
+					break
+				}
+				append(&stream.input, octet)
+				tcp_test_wake(&stream)
+				tcp_test_run(&stream)
+			}
+			testing.expect_value(t, r.calls, 1)
+			testing.expect_value(t, r.detail, Error(.Handshake_Timeout))
+			testing.expect_value(t, len(stream.output), 0)
+		}
+		tcp_test_close(t, &s, &stream, &a)
+	}
+}
+
+// A handshake record the client does not take by the deadline (the
+// transport's write times out) fails the handshake with Handshake_Timeout,
+// as a read that finds nothing does.
+@(test)
+server_async_handshake_write_timeout_is_a_handshake_timeout :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream := TCP_Test_Stream {
+		max_write   = 1,
+		write_error = net.TCP_Send_Error.Timeout,
+	}
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	tcp_test_init(t, &s, &stream, &a, store)
+	storage: [1024]u8
+	hello, _ := flight_test_hello(storage[:])
+	tcp_test_plain(&stream, .Handshake, hello)
+	r: TCP_Test_Result
+	op := Server_Async_Handshake_Operation {
+		callback  = tcp_test_handshake,
+		user_data = &r,
+	}
+	engine_server_async_handshake(&s, &op, {})
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, net.Network_Error(net.TCP_Send_Error.Timeout))
+	testing.expect_value(t, r.detail, Error(.Handshake_Timeout))
+	tcp_test_close(t, &s, &stream, &a)
 }

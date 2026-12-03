@@ -122,6 +122,10 @@ Server_Async_Conn :: struct {
 	_rx_header:                                                         [5]u8,
 	_rx_header_used, _rx_used, _rx_expected:                            int,
 	_rx_into_header:                                                    bool,
+	// A handshake read completed past the handshake deadline with fewer
+	// octets than it asked for: the socket held no more, so the handshake
+	// would now wait on the client (server_async_receive_record).
+	_rx_dry:                                                            bool,
 	_rx_error:                                                          net.Network_Error,
 	_rx_wire, _rx_plain, _tx_wire, _key_grant:                          []u8,
 	_read_keys, _write_keys:                                            bool,
@@ -1044,6 +1048,10 @@ server_async_receive_done :: proc(op: ^net.Async_Operation) {
 		} else {
 			s._rx_used += n
 		}
+		s._rx_dry =
+			s._phase == .Handshaking &&
+			n < remaining &&
+			time.diff(time.now(), s._handshake_deadline) <= 0
 		s._rx_error = op.result.err
 		if n == 0 && s._rx_error == nil {
 			s._rx_error = net.Connection_Error.No_Progress
@@ -1150,6 +1158,13 @@ server_async_receive_record :: proc(s: ^Server_Async_Conn, deadline: time.Time) 
 	// During the handshake a read past the deadline is still made: the
 	// transport takes what the socket holds and times out only when it would
 	// wait (server_async_receive_error reports that as Handshake_Timeout).
+	// The last resort, for a transport that does not honor the read's
+	// deadline: once a read past the deadline came back short, the socket
+	// had nothing more, and the next read would wait on the client.
+	if s._phase == .Handshaking && s._rx_dry && deadline != (time.Time{}) && time.diff(time.now(), deadline) <= 0 {
+		server_async_fail(s, net.TCP_Recv_Error.Timeout, .Handshake_Timeout)
+		return {}, false
+	}
 	s._rx_into_header = s._rx_header_used < 5
 	dst := s._rx_header[s._rx_header_used:]
 	if !s._rx_into_header {
@@ -1299,6 +1314,10 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 		// How much of the record went out stays in s._tx.result.count.
 		if kind == .Data && s._phase == .Established {
 			server_async_write_fail(s, e, e)
+		} else if s._phase == .Handshaking && e == net.TCP_Send_Error.Timeout {
+			// A handshake write the client did not take by the deadline: the
+			// handshake timed out, as a read that found nothing does.
+			server_async_fail(s, e, .Handshake_Timeout)
 		} else {
 			server_async_fail(s, e, e)
 		}
