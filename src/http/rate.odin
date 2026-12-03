@@ -30,7 +30,9 @@ Rate_Account :: struct {
 	debt:    time.Duration,
 	// The time charged in all: the time the peer was waited on, each tick at
 	// most RATE_TICK (an idle window such as HTTP/1.1's stall window is
-	// measured on it).
+	// measured on it, as the difference from an earlier value). Not capped:
+	// it grows no faster than the clock, so it cannot overflow, and a cap
+	// would freeze every window measured on it.
 	charged: time.Duration,
 	// The clock of the last tick (rate_tick's now), and whether the peer has
 	// been waited on since.
@@ -46,7 +48,8 @@ Rate_Account :: struct {
 // later than the rule's deadline.
 RATE_TICK :: time.Second
 
-// The largest balance: far past any grace, so the sum cannot overflow.
+// The largest balance: far past any grace, so the sum cannot overflow. Only
+// the balance is capped, not charged.
 RATE_MAX_DEBT :: 24 * time.Hour
 
 // Starts or restarts an account for a transfer at rate with grace: nothing
@@ -64,7 +67,7 @@ rate_tick :: proc(a: ^Rate_Account, now: i64, waiting: bool) -> time.Duration {
 	if a.waiting && a.last != 0 && now > a.last {
 		charged = min(time.Duration(now - a.last), RATE_TICK)
 		a.debt = min(a.debt + charged, RATE_MAX_DEBT)
-		a.charged = min(a.charged + charged, RATE_MAX_DEBT)
+		a.charged += charged
 	}
 	a.last, a.waiting = now, waiting
 	return charged

@@ -1260,13 +1260,12 @@ H2_Driver :: struct {
 	// Set once the connection closes: bounds the GOAWAY flush.
 	close_deadline:                             Deadline,
 	// Set while output waits on a Stream that takes nothing: the next tick of
-	// the write stall's account (http.Rate_Account, no rate), whose time
-	// charged since stall_moved, the refusal that began the stall, must stay
-	// under close_timeout. A tick charges at most http.RATE_TICK, so time the
-	// task was not running is not the peer's.
+	// the write stall's account (http.Rate_Account, no rate), begun at the
+	// refusal that began the stall, whose time charged must stay under
+	// close_timeout. A tick charges at most http.RATE_TICK, so time the task
+	// was not running is not the peer's.
 	write_deadline:                             Deadline,
 	stall:                                      http.Rate_Account,
-	stall_moved:                                time.Duration,
 	// The output's minimum-rate rule over one busy period (hooks.rated): its
 	// account (http.Rate_Account), whether the Stream refuses writes now and
 	// whether a frame of a stream that keeps the rule is among them (the
@@ -1915,12 +1914,7 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 		n, error := stream_write_parts(d.stream, parts[:count], {})
 		if error == .Pending || (error == nil && n == 0) {
 			_ = http2.connection_output_advance(&d.engine, token, 0)
-			if d.write_deadline == {} {
-				now := deadline_after(d.runtime, 0).at
-				http.rate_tick(&d.stall, now, true)
-				d.stall_moved = d.stall.charged
-				d.write_deadline = deadline_after(d.runtime, min(d.close_timeout, http.RATE_TICK))
-			}
+			h2_driver_stall_begin(d)
 			if !d.output_blocked {
 				// The client holds the output back from now, when a frame of
 				// a stream that keeps the rule is among what was refused.
@@ -1955,14 +1949,23 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 	return progress
 }
 
-// A write went through, or nothing waits to be written: the write stall ends,
-// its account ticked up to now.
+// The Stream refused a write: a write stall begins, unless one is under way.
+// Each stall has an account of its own, so what earlier stalls charged never
+// counts against this one.
+@(private)
+h2_driver_stall_begin :: proc(d: ^H2_Driver) {
+	if d.write_deadline != {} {
+		return
+	}
+	http.rate_begin(&d.stall, 0, 0)
+	http.rate_tick(&d.stall, deadline_after(d.runtime, 0).at, true)
+	d.write_deadline = deadline_after(d.runtime, min(d.close_timeout, http.RATE_TICK))
+}
+
+// A write went through, or nothing waits to be written: the write stall ends.
 @(private)
 h2_driver_stall_end :: proc(d: ^H2_Driver) {
-	if d.write_deadline != {} {
-		http.rate_tick(&d.stall, deadline_after(d.runtime, 0).at, false)
-		d.write_deadline = {}
-	}
+	d.write_deadline = {}
 }
 
 // The output's minimum-rate rule (H2_Server_Config.response_min_rate). A busy
@@ -2075,7 +2078,7 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 	if d.write_deadline != {} && !d.peer_gone && deadline_expired(d.runtime, d.write_deadline) {
 		now := deadline_after(d.runtime, 0).at
 		http.rate_tick(&d.stall, now, true)
-		stalled := d.stall.charged - d.stall_moved
+		stalled := d.stall.charged
 		if stalled >= d.close_timeout {
 			// The peer stopped reading: the write stalled past close_timeout.
 			d.peer_gone = true

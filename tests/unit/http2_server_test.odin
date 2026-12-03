@@ -1787,3 +1787,51 @@ h2_server_resets_a_fixed_deadline_while_frames_keep_leaving :: proc(t: ^testing.
 	testing.expect_value(t, passes, 1)
 	testing.expect_value(t, o.st.reason, Error(.Deadline_Exceeded))
 }
+
+// The write stall's bound (close_timeout) holds on a connection whatever its
+// earlier stalls charged: each stall begins an account of its own. A
+// connection whose writes stalled for 30 h in all, 2 s at a time, is still cut
+// once a stall lasts close_timeout. The runtime's clock moves only when the
+// test moves it.
+@(test)
+h2_driver_write_stall_restarts_per_stall :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	d := new(H2_Driver)
+	defer free(d)
+	d.runtime = &r
+	d.engine_ready = true
+	d.close_timeout = 3 * time.Second
+	d.hooks.streams = proc(owner: rawptr) -> bool {
+		return true
+	}
+	advance :: proc(r: ^Runtime, d: time.Duration) {
+		r.reactor.started._nsec -= i64(d)
+	}
+
+	// 30 h of stalls of 2 s each, ticked on time, none past the bound.
+	for _ in 0 ..< 30 * 60 * 30 {
+		h2_driver_stall_begin(d)
+		for _ in 0 ..< 2 {
+			advance(&r, time.Second)
+			h2_driver_deadlines(d)
+		}
+		h2_driver_stall_end(d)
+		if d.peer_gone {
+			break
+		}
+	}
+	testing.expect(t, !d.peer_gone, "a stall within close_timeout cut the connection")
+
+	h2_driver_stall_begin(d)
+	ticks := 0
+	for ticks < 10 && !d.peer_gone {
+		advance(&r, time.Second)
+		h2_driver_deadlines(d)
+		ticks += 1
+	}
+	testing.expect(t, d.peer_gone, "a stall past close_timeout after 30 h of stalls was not cut")
+	testing.expect_value(t, ticks, 3)
+	testing.expect_value(t, d.error, Error(.Deadline_Exceeded))
+}

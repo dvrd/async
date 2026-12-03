@@ -144,3 +144,25 @@ rate_pay_neither_overflows_nor_fails_a_steady_transfer :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, !rate_failed(steady), "a steady transfer above the rate")
 }
+
+// charged is not capped: a window measured on it as the difference from an
+// earlier value (HTTP/1.1's stall window, the client's body idle clock) still
+// runs once more than RATE_MAX_DEBT was charged in all, as on a long-lived
+// transfer that waited on its peer for days in short spells.
+@(test)
+rate_tick_charges_past_a_day :: proc(t: ^testing.T) {
+	a: Rate_Account
+	rate_begin(&a, 0, time.Second)
+	now := at(0)
+	rate_tick(&a, now, true)
+	for _ in 0 ..< int((RATE_MAX_DEBT + time.Hour) / RATE_TICK) {
+		now += i64(RATE_TICK)
+		rate_tick(&a, now, true)
+	}
+	moved := a.charged
+	for _ in 0 ..< 5 {
+		now += i64(RATE_TICK)
+		rate_tick(&a, now, true)
+	}
+	testing.expect_value(t, a.charged - moved, 5 * RATE_TICK)
+}
