@@ -218,3 +218,140 @@ h2_server_write_stall_spares_a_client_that_drained_while_the_server_was_held :: 
 	testing.expectf(t, c.ended && !c.gone, "the connection was cut: %d of %d octets, ended %v", c.data, H2S_BODY, c.ended)
 	testing.expect_value(t, c.data, H2S_BODY)
 }
+
+// The connection's deadlines (settings_timeout, idle_timeout, a frame begun
+// and not finished) are judged after the pass read the socket, as the
+// stream deadlines and the write stall are: a client whose SETTINGS ACK
+// arrived while the server's task was not running is not cut for the ACK
+// the server had yet to read.
+
+H2S_SETTINGS_TIMEOUT :: time.Second
+// The hog holds the worker past the settings deadline.
+H2S_SETTINGS_HOLD :: 2 * time.Second
+
+H2S_Settings_Run :: struct {
+	r:        Runtime,
+	s:        Server,
+	task:     Task,
+	begin:    Error,
+	port:     int,
+	ready:    sync.Sema,
+	begun:    bool,
+	hog:      Task,
+	holding:  bool,
+	released: bool,
+}
+
+// The preface and an empty SETTINGS, and later the request alone: HEADERS
+// on stream 1 (:method GET, :scheme http, :path /, :authority a) with
+// END_HEADERS and END_STREAM.
+H2S_PREFACE_SETTINGS :: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + "\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+H2S_GET :: "\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x01a"
+
+// A client acknowledges the server's SETTINGS while the server's one worker
+// is held past settings_timeout. Once released, the server reads the ACK
+// before it judges the settings deadline: the connection stays, and answers
+// a request.
+@(test)
+h2_server_reads_a_settings_ack_before_its_settings_deadline :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	run := new(H2S_Settings_Run)
+	defer free(run)
+	testing.expect(t, init(&run.r, {workers = 1, task_capacity = 16, io_capacity = 32}) == nil)
+	testing.expect(t, start(&run.r) == nil)
+	run.task = {
+		data = run,
+		resume = proc(data: rawptr) -> Resume_Result {
+			run := cast(^H2S_Settings_Run)data
+			if !run.begun {
+				run.begun = true
+				handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
+					_ = response_bytes(response, 200, transmute([]u8)string("ok"))
+					return .Done
+				}
+				config := Server_Config {
+					endpoint  = {net.IP4_Loopback, 0},
+					protocols = {.H2},
+					http2     = {settings_timeout = H2S_SETTINGS_TIMEOUT},
+				}
+				run.begin = server_begin(&run.s, &run.task, config, handler, run)
+				if run.begin != nil {
+					sync.post(&run.ready)
+					return .Done
+				}
+				run.port = server_port(&run.s)
+				sync.post(&run.ready)
+			}
+			return server_resume(&run.s)
+		},
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			return server_cancel(&(cast(^H2S_Settings_Run)data).s)
+		},
+		on_done = proc(data: rawptr) {
+			server_destroy(&(cast(^H2S_Settings_Run)data).s)
+		},
+	}
+	testing.expect(t, spawn(&run.r, &run.task) == nil)
+	defer {
+		shutdown(&run.r)
+		testing.expect(t, join(&run.r) == nil)
+		testing.expect(t, destroy(&run.r) == nil)
+	}
+	if !testing.expect(t, sync.sema_wait_with_timeout(&run.ready, 10 * time.Second), "the server began") ||
+	   !testing.expectf(t, run.begin == nil, "server_begin: %v", run.begin) {
+		return
+	}
+
+	c: H2S_Client
+	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, run.port})
+	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
+		return
+	}
+	c.socket = socket
+	defer net.close(c.socket)
+	defer delete(c.buffer)
+	_ = net.set_option(c.socket, .Receive_Timeout, 100 * time.Millisecond)
+	preface := H2S_PREFACE_SETTINGS
+	_, sent := net.send_tcp(c.socket, transmute([]u8)preface)
+	testing.expect(t, sent == nil, "sent the preface")
+	// The server's SETTINGS: its settings deadline runs from here.
+	began := time.tick_now()
+	for !c.settings && !c.gone && time.tick_since(began) < 30 * time.Second {
+		h2s_read(&c)
+	}
+	testing.expect(t, c.settings, "the server's SETTINGS came")
+
+	// The worker is held past the settings deadline; the ACK arrives
+	// meanwhile.
+	run.hog = {
+		data = run,
+		resume = proc(data: rawptr) -> Resume_Result {
+			run := cast(^H2S_Settings_Run)data
+			intrinsics.atomic_store(&run.holding, true)
+			time.sleep(H2S_SETTINGS_HOLD)
+			intrinsics.atomic_store(&run.released, true)
+			return .Done
+		},
+	}
+	testing.expect(t, spawn(&run.r, &run.hog) == nil)
+	for !intrinsics.atomic_load(&run.holding) && time.tick_since(began) < 30 * time.Second {
+		time.sleep(time.Millisecond)
+	}
+	testing.expect(t, intrinsics.atomic_load(&run.holding), "the worker was held")
+	ack := H2S_SETTINGS_ACK
+	_, sent = net.send_tcp(c.socket, transmute([]u8)ack)
+	testing.expect(t, sent == nil, "acknowledged the server's SETTINGS")
+	for !intrinsics.atomic_load(&run.released) && time.tick_since(began) < 30 * time.Second {
+		time.sleep(time.Millisecond)
+	}
+
+	get := H2S_GET
+	_, sent = net.send_tcp(c.socket, transmute([]u8)get)
+	testing.expect(t, sent == nil, "sent the request")
+	// A hang guard: the answer comes once the server runs.
+	for !c.ended && !c.gone && time.tick_since(began) < 60 * time.Second {
+		h2s_read(&c)
+	}
+	testing.expectf(t, c.ended && !c.gone, "the connection was cut: answered %v, gone %v", c.ended, c.gone)
+	testing.expect_value(t, c.data, 2)
+}

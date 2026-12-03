@@ -324,7 +324,12 @@ The same holds on the other deadlines judged during a handshake:
   idle timer before it reads;
 - a websocket session (`idle_timeout`, `frame_timeout`, `message_timeout`,
   `write_timeout`, the close timeout): each step reads what the tunnel holds
-  before it judges the deadlines.
+  before it judges the deadlines;
+- an HTTP/2 connection, server or client (`settings_timeout` for the
+  SETTINGS ACK and for a frame or header block begun, `idle_timeout`): each
+  pass reads and feeds what the socket holds before it judges them. Its
+  stream deadlines are judged once more on the pass after the one that found
+  them expired, after that pass's write.
 The capsule's `tls.Server_Async_Conn` judges the deadline the same way and
 counts on its transport's read deadline to end a read that finds nothing;
 over a transport that does not honor that deadline it still fails with
@@ -337,7 +342,7 @@ The blocking TLS API (`tls.handshake_until`) is outside it: its transport,
 core:net's `tcp_conn_read`, fails a read whose deadline passed before it
 reads.
 This read-first rule covers the protocol layers (WebSocket, the TLS handshake,
-HTTP/3); raw runtime socket operations (`read`, `write`, `finish_connect`)
+HTTP/2, HTTP/3); raw runtime socket operations (`read`, `write`, `finish_connect`)
 judge a passed deadline first, as Go's do.
 
 ## 4. Fields a parent overwrites or ignores (ARCH-09, ARCH-11)

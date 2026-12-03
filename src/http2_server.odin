@@ -3912,13 +3912,16 @@ h2_server_pass :: proc(s: ^H2_Server) -> bool {
 		if h2_server_check_shutdown(s) {
 			progress = true
 		}
-		if h2_driver_deadlines(d) {
-			progress = true
-		}
 		if h2_driver_read(d) {
 			progress = true
 		}
 		if h2_driver_feed(d) {
+			progress = true
+		}
+		// Input before timers, as nginx orders them: what the peer sent while the
+		// task was not running (a SETTINGS ACK, the rest of a frame, a request)
+		// is read before the connection's deadlines are judged.
+		if h2_driver_deadlines(d) {
 			progress = true
 		}
 		if h2_driver_pump(d) {
