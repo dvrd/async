@@ -756,7 +756,10 @@ e2e_snapshot :: proc(f: ^E2E, pool: ^Pool) -> E2E_Idle {
 // Lets both ends exchange their closing acknowledgements, then reports what is
 // still held. The client only moves while it is pumped, so its lanes are
 // maintained here.
-e2e_settle :: proc(f: ^E2E, pool: ^Pool, patience: time.Duration = 1500 * time.Millisecond) -> E2E_Idle {
+// Pumps the pool until both ends hold no request stream and no handler call,
+// E2E_EXCHANGE_WAIT as the hang guard (was 1.5 s, which a loaded host's
+// scheduling outlasts), and returns what they hold then.
+e2e_settle :: proc(f: ^E2E, pool: ^Pool, patience: time.Duration = E2E_EXCHANGE_WAIT) -> E2E_Idle {
 	until := time.time_add(time.now(), patience)
 	idle: E2E_Idle
 

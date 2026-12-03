@@ -791,7 +791,13 @@ abuse_slow_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_S
 }
 
 // A client that reads slowly but steadily, above the minimum rate, gets the
-// whole response.
+// whole response. The minimum rate is low (1 KiB/s), so that the steady
+// reader stays above it on any host: at 50 KiB/s a reader asking for
+// 300 KiB/s was held under it by a host at load 430-614 (67 KiB in its first
+// seconds) and rightly reset. The MiB is more than the receive window, so the
+// server sends it at the reader's pace and the rate rule applies throughout.
+// The reader below the rate asks for 256 octets a second, at which the
+// response would take more than an hour.
 @(test)
 h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -804,8 +810,11 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 		get_certificate_user = store,
 		on_request          = abuse_handler,
 		on_request_user     = server,
-		response_min_rate   = 50 * 1024,
-		response_rate_grace = time.Second,
+		response_min_rate   = 1024,
+		// Not under test here: a reader the host pauses for longer than the
+		// grace loses its banked credit (h3_fast_then_stalled_reader_is_reset_within_a_grace),
+		// and a 1 s grace was outlasted at load 280-311.
+		response_rate_grace = 10 * time.Second,
 	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
@@ -828,13 +837,13 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 		"synthetic.invalid",
 		{method = "GET", target = "/mid", authority = "synthetic.invalid", body_sink = &sink},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 40 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	testing.expectf(t, r.error == .None && r.status == 200, "the slow download failed: %v", r.error)
 	testing.expect_value(t, slow.accepted, 1024 * 1024)
 	// The same download read below the minimum rate is reset.
 	slower := Abuse_Slow_Sink {
-		rate = 8 * 1024,
+		rate = 256,
 	}
 	sink.data = &slower
 	started := time.now()
@@ -844,15 +853,14 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 		"synthetic.invalid",
 		{method = "GET", target = "/mid", authority = "synthetic.invalid", body_sink = &sink},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 40 * time.Second),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	pool_close(pool)
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	thread.destroy(worker)
 	took := time.since(started)
-	// Before the client's own deadline (the body needs some 120 s at this
-	// rate): the server reset it.
+	// Before the client's own deadline: the server reset it.
 	testing.expectf(t, cut.error != .None && cut.error != .Deadline, "a download below the minimum rate: %v after %v", cut.error, took)
 	testing.expect(t, slower.accepted < 1024 * 1024)
 }
@@ -1179,8 +1187,13 @@ abuse_stall_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_
 }
 
 // Review (F3): a client that read fast and then stopped had banked credit for
-// as long as its early octets covered at the rate (1 MiB at 50 KiB/s: 20 s).
-// Credit is banked for one grace period at most: it is reset soon after.
+// as long as its early octets covered at the rate. Credit is banked for one
+// grace period at most: it is reset soon after. The minimum rate is low
+// (1 KiB/s) and the fast phase short (64 KiB), so that the fast phase is fast
+// on any host: at 50 KiB/s a reader at load 430-614 fell under the rate
+// before its first MiB and was rightly reset then. Banked whole, the 64 KiB
+// would hold the stalled reader for 64 s; the reset comes a grace period
+// after the stall, and the request's 40 s deadline tells the two apart.
 @(test)
 h3_fast_then_stalled_reader_is_reset_within_a_grace :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -1194,7 +1207,7 @@ h3_fast_then_stalled_reader_is_reset_within_a_grace :: proc(t: ^testing.T) {
 		on_request          = abuse_handler,
 		on_request_user     = server,
 		idle                = {timeout = 30 * time.Second},
-		response_min_rate   = 50 * 1024,
+		response_min_rate   = 1024,
 		response_rate_grace = time.Second,
 	}
 	port, ok := listener_listen(&server.listener)
@@ -1206,7 +1219,7 @@ h3_fast_then_stalled_reader_is_reset_within_a_grace :: proc(t: ^testing.T) {
 	pool := new(Pool)
 	defer free(pool)
 	stall := Abuse_Stall_Sink {
-		limit = 1024 * 1024,
+		limit = 64 * 1024,
 	}
 	sink := Body_Sink {
 		data  = &stall,
@@ -1219,15 +1232,15 @@ h3_fast_then_stalled_reader_is_reset_within_a_grace :: proc(t: ^testing.T) {
 		"synthetic.invalid",
 		{method = "GET", target = "/big", authority = "synthetic.invalid", body_sink = &sink},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), 15 * time.Second),
+		time.time_add(time.now(), 40 * time.Second),
 	)
 	took := time.since(started)
 	pool_close(pool)
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	thread.destroy(worker)
-	testing.expect_value(t, stall.accepted, 1024 * 1024)
-	testing.expectf(t, r.error != .None && r.error != .Deadline, "the stalled reader: %v after %v, want a reset well before 15 s", r.error, took)
+	testing.expect_value(t, stall.accepted, 64 * 1024)
+	testing.expectf(t, r.error != .None && r.error != .Deadline, "the stalled reader: %v after %v, want a reset well before 40 s", r.error, took)
 }
 
 // Review (F1): request octets the transport took in this receive turn, not
@@ -1333,17 +1346,16 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 	testing.expectf(t, goaway, "no GOAWAY(8) on the control stream: % x", control[:got])
 }
 
-// The hold starts when the first body octet is offered. The server's request
-// idle (GOAWAY, then H3_NO_ERROR) is a few hundred milliseconds of wall time
-// after the response is acknowledged, and the drain that follows is a few
-// round trips. The hold outlasts both, including under the sanitizer, where
-// the same wall-time close takes longer to be stepped.
-tail_hold :: 10 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 2500 * time.Millisecond
-tail_budget :: 30 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 20 * time.Second
-tail_fail :: 45 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 30 * time.Second
+// The hold starts when the first body octet is offered and lasts until the
+// client has the server's close: the server's request idle (GOAWAY, then
+// H3_NO_ERROR) a few hundred milliseconds after the response is acknowledged,
+// and the drain that follows, which a loaded host or the sanitizer stretches
+// past any fixed hold (2.5 s was not always enough at load 430-614).
+// E2E_EXCHANGE_WAIT is the hang guard.
 
 @(private = "file")
 Tail_Hold :: struct {
+	pool:    ^Pool,
 	got:     int,
 	first:   time.Time,
 	started: bool,
@@ -1356,11 +1368,25 @@ tail_hold_write :: proc(data: rawptr, chunk: []u8, _: bool) -> (int, Body_Status
 		s.started = true
 		s.first = time.now()
 	}
-	if time.since(s.first) < tail_hold {
+	if !tail_hold_closed(s.pool) && time.since(s.first) < E2E_EXCHANGE_WAIT {
 		return 0, .Pending
 	}
 	s.got += len(chunk)
 	return len(chunk), .Ready
+}
+
+// Whether the pool's lane has the server's close.
+@(private = "file")
+tail_hold_closed :: proc(pool: ^Pool) -> bool {
+	client := abuse_client(pool)
+
+	if client == nil {
+		return false
+	}
+
+	_, _, closed := quic.peer_close(&client.transport)
+
+	return closed
 }
 
 // A response the transport has already received, and the application has not
@@ -1370,7 +1396,6 @@ tail_hold_write :: proc(data: rawptr, chunk: []u8, _: bool) -> (int, Body_Status
 // connection goes quiet while the bytes sit in the buffer.
 @(test)
 h3_client_reads_a_buffered_tail_after_a_clean_close :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, tail_fail)
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
 	server := new(Abuse_Server)
@@ -1398,7 +1423,9 @@ h3_client_reads_a_buffered_tail_after_a_clean_close :: proc(t: ^testing.T) {
 	}
 	pool := new(Pool)
 	defer free(pool)
-	hold := Tail_Hold{}
+	hold := Tail_Hold {
+		pool = pool,
+	}
 	sink := Body_Sink {
 		data  = &hold,
 		write = tail_hold_write,
@@ -1415,7 +1442,7 @@ h3_client_reads_a_buffered_tail_after_a_clean_close :: proc(t: ^testing.T) {
 			max_response_bytes = 200 * 1024,
 		},
 		roots.roots[:roots.count],
-		time.time_add(time.now(), tail_budget),
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
 	defer pool_close(pool)
 	testing.expectf(

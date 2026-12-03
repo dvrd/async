@@ -274,7 +274,13 @@ h3_listener_detects_unknown_prefix_reset_of_id_in_use_and_releases_request_once 
 	copy(packet[5:], server.peer_token[:])
 	n, se = net.send_udp(socket, packet[:], {net.IP4_Loopback, port})
 	assert(se == nil && n == 21)
-	time.sleep(40 * time.Millisecond)
+
+	// The listener ends the connection when its thread next reads, which a
+	// loaded host delays past any fixed wait (40 ms was not always enough).
+	for until := time.tick_now(); sync.atomic_load(&server.live) > 0 && time.tick_since(until) < E2E_EXCHANGE_WAIT; {
+		time.sleep(time.Millisecond)
+	}
+
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	joined = true
