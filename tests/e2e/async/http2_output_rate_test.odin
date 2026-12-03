@@ -142,9 +142,12 @@ h2o_read_for :: proc(p: ^H2I_Raw, piece: int, interval, d: time.Duration, upto :
 // Stream: the slow reading is the opted-out response's alone and the rule
 // does not fire (response_timeout is what bounds a stream flow control holds).
 //
-// The first case reads until the connection closes or both responses (8 MiB)
+// The first case reads until the connection closes or both responses
 // arrived, which a rule that never fires lets happen: not for a time window.
-// The rule counts the time the task waited on the client, less what the
+// The normal response is 64 MiB: with 4 MiB, the rule that fired after 14 s
+// on Linux found the client had read nearly all of it and the sockets held
+// the rest (Linux grows a socket's buffers to megabytes), so the close came
+// with both responses whole. The rule counts the time the task waited on the client, less what the
 // client's reads cover; on a loaded host the task spends more of each read's
 // interval running or ready to run, and less waiting, so the rule fires
 // later: after 2.5 s on an idle host, after 5 to 11.7 s under the address
@@ -160,14 +163,14 @@ h2_server_output_rate_with_an_opted_out_response_beside :: proc(t: ^testing.T) {
 	app: H2E_App
 	h2e_app_start(&app, &r, {response_min_rate = 4 << 20, response_rate_grace = time.Second, response_timeout = 30 * time.Second})
 
-	// Both flowing: stream 1 /four-free, stream 3 /four.
+	// Both flowing: stream 1 /four-free, stream 3 /sixty-four.
 	p := h2i_dial(app.port)
 	assert(h2i_send(p, H2I_PREFACE + H2O_SETTINGS_WIDE + H2O_WINDOW_WIDE))
-	assert(h2i_send(p, h2i_get(1, "/four-free")) && h2i_send(p, h2i_get(3, "/four")))
+	assert(h2i_send(p, h2i_get(1, "/four-free")) && h2i_send(p, h2i_get(3, "/sixty-four")))
 	began := time.tick_now()
-	closed := h2o_read_for(p, 256 * 1024, 500 * time.Millisecond, 60 * time.Second, 2 * H2O_FOUR)
+	closed := h2o_read_for(p, 256 * 1024, 500 * time.Millisecond, 60 * time.Second, H2O_FOUR + H2O_SIXTY_FOUR)
 	log.infof("opted out beside a normal response, both read slowly: closed %v after %v, %d octets", closed, time.tick_since(began), p.data)
-	testing.expectf(t, closed && p.data < 2 * H2O_FOUR, "the connection was closed with the opted-out response on it (%d octets)", p.data)
+	testing.expectf(t, closed && p.data < H2O_FOUR + H2O_SIXTY_FOUR, "the connection was closed with the opted-out response on it (%d octets)", p.data)
 	h2i_close(p)
 
 	// The normal one held by flow control: credit for stream 1 only.
