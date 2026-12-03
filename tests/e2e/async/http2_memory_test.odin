@@ -207,7 +207,17 @@ h2_server_releases_every_open_request_when_the_peer_drops :: proc(t: ^testing.T)
 	for i in 0 ..< OPEN {
 		assert(h2i_send(p, h2i_get(u32(1 + 2 * i), "/hold")))
 	}
+	// Every handler called, waited for as such: a quiet spell of the server's
+	// memory (h2m_settle) came while a loaded host had not run the server
+	// for 200 ms, with 65 of the 100 handled. 30 s is a hang guard; a request
+	// the server lost is never handled and fails here.
 	h2m_settle(p, m)
+	settled := int(sync.atomic_load(&app.handled))
+	began := time.tick_now()
+	for int(sync.atomic_load(&app.handled)) < OPEN && time.tick_since(began) < 30 * time.Second {
+		h2i_pump(p)
+	}
+	log.infof("%d of %d handled when the memory settled, all %d after %v more", settled, OPEN, int(sync.atomic_load(&app.handled)), time.tick_since(began))
 	testing.expect_value(t, int(sync.atomic_load(&app.handled)), OPEN)
 
 	h2i_close(p)
