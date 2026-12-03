@@ -35,9 +35,14 @@ Idle_Server :: struct {
 	slow:       bool,
 	pings:      int,
 	calls:      int,
-	// Once the slow request arrived the server is not stepped again: it
-	// sends nothing more, not even ACKs.
+	// Once the client's driving thread is held (frozen) the server is not
+	// stepped again: it sends nothing more, not even ACKs.
 	freeze:     bool,
+	frozen:     bool,
+	// How long the server thread sleeps after each step, as a loaded host's
+	// scheduler may hold it: a datagram the client sends after its request
+	// then arrives in a later step than the one that ran the handler.
+	step_pause: time.Duration,
 	// The server's own idle clock is held at now: a client that sends
 	// nothing while its thread is held does not lose the connection at the
 	// server, so only the client's timer is under test.
@@ -74,11 +79,15 @@ idle_server_run :: proc(s: ^Idle_Server) {
 	last := time.tick_now()
 
 	for !sync.atomic_load(&s.stop) {
-		if s.freeze && s.slow {
+		if s.freeze && sync.atomic_load(&s.frozen) {
 			time.sleep(time.Millisecond)
 			continue
 		}
 		listener_step(&s.listener)
+
+		if s.step_pause > 0 {
+			time.sleep(s.step_pause)
+		}
 
 		if s.keep_open {
 			for p in s.listener.peers {
@@ -310,9 +319,11 @@ Idle_Stall :: struct {
 }
 
 // Holds the driving thread, once, past the lane's idle period: the first
-// time the server's slow request is pending and acknowledged (and, unless
-// the server is frozen, a PING was queued for the lane), then lets the
-// server answer.
+// time the server's slow request is pending and acknowledged with nothing of
+// the lane's in flight (and, unless the server freezes, a PING was queued
+// for the lane), then lets the server answer. A freezing server stops at the
+// hold, not at the request: a datagram the lane sent after its request is
+// acknowledged first.
 idle_stall_waiting :: proc(c: ^Client, data: rawptr) {
 	w := cast(^Idle_Stall)data
 	if w.held || !c.adopted || !sync.atomic_load(&w.server.slow) {
@@ -330,6 +341,9 @@ idle_stall_waiting :: proc(c: ^Client, data: rawptr) {
 	timing := quic.timing_stats(&c.transport, transport_now())
 	w.period = time.Duration(timing.effective_timeout_ms) * time.Millisecond
 	w.held = true
+	if w.server.freeze {
+		sync.atomic_store(&w.server.frozen, true)
+	}
 	time.sleep(w.period + w.past)
 	sync.atomic_store(&w.server.release, true)
 }
@@ -375,15 +389,17 @@ h3_client_takes_queued_pings_before_its_idle_timer :: proc(t: ^testing.T) {
 	testing.expectf(t, slow.handshakes == 1, "one connection carried the response: %d handshakes", slow.handshakes)
 }
 
-// The same hold against a server that sends nothing once the request
-// arrived: nothing waits in the socket, and the lane's idle timer ends the
-// exchange.
+// The same hold against a server that sends nothing once the hold began:
+// nothing waits in the socket, and the lane's idle timer ends the exchange.
+// The server pauses after each step, so the lane's datagrams that follow the
+// request reach it after the handler ran.
 @(test)
 h3_client_idle_timer_ends_a_silent_server_after_a_held_thread :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
 	s := new(Idle_Server)
 	defer free(s)
 	s.freeze = true
+	s.step_pause = 5 * time.Millisecond
 	store: ^tls.Certificate
 	port, worker := idle_server_start(t, s, &store)
 	defer idle_server_stop(s, worker, &store)
