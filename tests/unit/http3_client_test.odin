@@ -602,3 +602,35 @@ h3_target_bounds_the_name_as_the_tcp_dial_does :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// A lane lost under an exchange counts as lost before the server read the
+// request only when it had served before, nothing of the response arrived and
+// the server acknowledged none of the request.
+@(test)
+h3_exchange_lane_lost_needs_a_reused_unacknowledged_lane :: proc(t: ^testing.T) {
+	x: H3_Exchange
+	c := new(http3.Client)
+	defer free(c)
+	c.lost = true
+	c.requests = 2
+	testing.expect(t, h3_exchange_lane_lost(&x, c), "a reused lane lost before an acknowledgement")
+
+	c.request_acknowledged = true
+	testing.expect(t, !h3_exchange_lane_lost(&x, c), "the server acknowledged the request")
+	c.request_acknowledged = false
+
+	c.received_bytes = 1
+	testing.expect(t, !h3_exchange_lane_lost(&x, c), "a response octet arrived")
+	c.received_bytes = 0
+
+	x._head = true
+	testing.expect(t, !h3_exchange_lane_lost(&x, c), "the head arrived")
+	x._head = false
+
+	c.requests = 1
+	testing.expect(t, !h3_exchange_lane_lost(&x, c), "a new lane")
+
+	c.requests = 2
+	c.lost = false
+	testing.expect(t, !h3_exchange_lane_lost(&x, c), "a lane that was not lost")
+}

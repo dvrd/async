@@ -1339,6 +1339,7 @@ client_timing_tick :: proc(c: ^Client) -> bool {
 	}
 
 	c.last_timing.expired = true
+	client_lane_lost(c)
 	client_fail(c, .Deadline, "idle timeout")
 
 	if c.have_socket || c.adopted || c.early_started {
@@ -1653,6 +1654,7 @@ retry_reset_source :: proc(reset: ^quic.Reset_Secrets, dst: []u8) -> bool {
 	return quic.reset_cid_random(reset, dst, reset_wall_now()) == .None
 }
 client_reset_terminal :: proc(c: ^Client) -> bool {
+	client_lane_lost(c)
 	client_fail(c, .Network, "stateless reset")
 	client_close(c)
 

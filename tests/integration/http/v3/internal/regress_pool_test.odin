@@ -40,7 +40,6 @@ probe_pool_does_not_reuse_a_lane_idle_past_the_negotiated_timeout :: proc(t: ^te
 		return
 	}
 
-	testing.expect(t, pool_lookup(pool, "synthetic.invalid", port, request, roots), "a lane just used is found")
 	lane: ^Client
 
 	for slot in pool.slots {
@@ -52,6 +51,13 @@ probe_pool_does_not_reuse_a_lane_idle_past_the_negotiated_timeout :: proc(t: ^te
 	if !testing.expect(t, lane != nil && lane.adopted, "no adopted lane after the exchange") {
 		return
 	}
+
+	// A lane is stale a PTO before the negotiated timeout (client_idle_stale);
+	// the RTT estimate is pinned low so that the lane just used is fresh
+	// whatever the rest of the suite did to the estimate.
+	lane.transport.model.smoothed_rtt = 1
+	lane.transport.model.rttvar = 0
+	testing.expect(t, pool_lookup(pool, "synthetic.invalid", port, request, roots), "a lane just used is found")
 
 	// An RTT estimate of 300 ms gives a base PTO above 300 ms, so 3 x PTO
 	// outlasts the 400 ms the two ends negotiated. The lane has been quiet

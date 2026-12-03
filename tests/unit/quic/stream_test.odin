@@ -789,3 +789,32 @@ parse_accepts_and_ignores_blocked_frames :: proc(t: ^testing.T) {
 		testing.expect(t, !p.max_data && !p.max_stream_data && !p.max_streams_bidi && !p.max_streams_uni)
 	}
 }
+
+// send_acknowledged reports a stream's acknowledged prefix and FIN, and says
+// when the connection holds no record of the stream to tell from.
+@(test)
+send_acknowledged_reports_the_acknowledged_prefix_and_fin :: proc(t: ^testing.T) {
+	c: Connection
+	acknowledged, known := send_acknowledged(&c, 4)
+	testing.expect(t, !acknowledged && !known, "a stream without a record is unknown")
+
+	c.bufs[0] = {
+		used = true,
+		id   = 4,
+		n    = 30,
+	}
+	acknowledged, known = send_acknowledged(&c, 4)
+	testing.expect(t, !acknowledged && known, "nothing acknowledged yet")
+
+	c.bufs[0].send_base = 1
+	acknowledged, known = send_acknowledged(&c, 4)
+	testing.expect(t, acknowledged && known, "the first octet was acknowledged")
+
+	c.bufs[0].send_base = 0
+	c.bufs[0].fin_acked = true
+	acknowledged, known = send_acknowledged(&c, 4)
+	testing.expect(t, acknowledged && known, "the FIN was acknowledged")
+
+	acknowledged, known = send_acknowledged(&c, 8)
+	testing.expect(t, !acknowledged && !known, "another stream is unknown")
+}

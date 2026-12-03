@@ -1591,3 +1591,123 @@ pool_lanes_held_needs_every_lane_held :: proc(t: ^testing.T) {
 	testing.expect_value(t, DEFAULT_POOL_LANES, 4)
 	testing.expect(t, !pool_lanes_held(pool), "the default of four lanes")
 }
+
+// A lane counts as stale for a new request once it has been quiet for the
+// negotiated idle timeout less one PTO (RFC 9000 section 10.1.2): with a PTO
+// of 325 ms (RTT 100 ms, deviation 50 ms, max_ack_delay 25 ms) a 400 ms
+// timeout leaves 75 ms. A PTO of the timeout or more makes every lane stale.
+@(test)
+client_idle_stale_leaves_a_pto_before_the_negotiated_timeout :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.adopted = true
+	testing.expect(t, quic.idle_configure(&c.transport.idle, 400, 30_000, 1000))
+	c.transport.model.initialized = true
+	c.transport.model.granularity = 1
+	c.transport.model.smoothed_rtt = 100
+	c.transport.model.rttvar = 50
+	c.transport.model.max_ack_delay = 25
+	testing.expect_value(t, quic.recovery_base_pto(&c.transport.model), i64(325))
+	testing.expect(t, !client_idle_stale(c, 1000 + 74), "quiet for 74 ms")
+	testing.expect(t, client_idle_stale(c, 1000 + 75), "quiet for 75 ms")
+
+	c.transport.model.smoothed_rtt = 400
+	testing.expect(t, client_idle_stale(c, 1000), "a PTO past the timeout")
+
+	c.transport.idle.local_ms = 0
+	c.transport.idle.peer_ms = 0
+	testing.expect(t, !client_idle_stale(c, 1_000_000), "no idle timeout")
+}
+
+// pool_exchange_retry_allowed sends a request again only from a reused lane
+// that was lost, before any response octet, when the request never reached
+// the wire, or reached it unacknowledged with an idempotent method and a body
+// that can be sent again, and only within its deadline and uncancelled.
+@(test)
+pool_exchange_retry_allowed_only_for_a_request_the_server_cannot_have_read :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.lost = true
+	c.dead = true
+	result := new(Client_Result)
+	defer free(result)
+	result.sent = true
+	get := Client_Request {
+		method = "GET",
+	}
+	later := time.time_add(time.now(), time.Minute)
+	testing.expect(t, pool_exchange_retry_allowed(c, true, get, later, result), "a GET on a lost reused lane")
+	testing.expect(t, !pool_exchange_retry_allowed(c, false, get, later, result), "a new lane")
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, time.time_add(time.now(), -time.Second), result), "past its deadline")
+
+	post := Client_Request {
+		method = "POST",
+	}
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, post, later, result), "a POST that reached the wire")
+	result.sent = false
+	testing.expect(t, pool_exchange_retry_allowed(c, true, post, later, result), "a POST that never left")
+	result.sent = true
+
+	c.request_acknowledged = true
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, later, result), "the server acknowledged it")
+	c.request_acknowledged = false
+
+	result.status = 200
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, later, result), "a response arrived")
+	result.status = 0
+
+	source: Upload_Source
+	upload := get
+	upload.upload = &source
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, upload, later, result), "an upload source")
+
+	cancelled := get
+	cancelled.cancel = proc(data: rawptr) -> bool {return true}
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, cancelled, later, result), "cancelled")
+
+	c.lost = false
+	testing.expect(t, !pool_exchange_retry_allowed(c, true, get, later, result), "a lane that failed otherwise")
+}
+
+// The methods RFC 9110 section 9.2.2 calls idempotent are, and no other.
+@(test)
+client_method_idempotent_follows_rfc_9110 :: proc(t: ^testing.T) {
+	for method in ([]string{"GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"}) {
+		testing.expect(t, client_method_idempotent(method), method)
+	}
+
+	for method in ([]string{"POST", "PATCH", "CONNECT", "get", ""}) {
+		testing.expect(t, !client_method_idempotent(method), method)
+	}
+}
+
+// What the peer acknowledged of the request in flight is noted as packets
+// arrive, and stays noted once the transport has forgotten the stream.
+@(test)
+client_request_acknowledged_note_latches_the_acknowledgement :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.want_id = 4
+	c.request_queued = true
+	client_request_acknowledged_note(c)
+	testing.expect(t, !c.request_acknowledged, "no stream record")
+
+	c.transport.bufs[0] = {
+		used = true,
+		id   = 4,
+		n    = 30,
+	}
+	client_request_acknowledged_note(c)
+	testing.expect(t, !c.request_acknowledged, "nothing acknowledged")
+
+	c.transport.bufs[0].send_base = 10
+	client_request_acknowledged_note(c)
+	testing.expect(t, c.request_acknowledged, "a prefix acknowledged")
+
+	c.transport.bufs[0] = {}
+	client_request_acknowledged_note(c)
+	testing.expect(t, c.request_acknowledged, "kept once the stream is forgotten")
+
+	client_lane_lost(c)
+	testing.expect(t, c.lost, "the lane is lost")
+}

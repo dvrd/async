@@ -172,14 +172,20 @@ h3_reset_after_peer_removed_terminates_client_and_releases_pool_owners :: proc(t
 	pins, pe := tls.certificate_stats(store)
 	testing.expect_value(t, pe, nil)
 	testing.expect_value(t, pins.active_leases, 0)
+	// A POST: the pool sends an idempotent request on a lost lane again on a
+	// new one (pool_exchange_retry_allowed), and this test is about the lane
+	// the reset ends.
+	posted := request
+	posted.method = "POST"
 	second := pool_exchange_request(
 		&pool,
 		endpoint,
 		"synthetic.invalid",
-		request,
+		posted,
 		roots.roots[:roots.count],
 		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
 	)
+	testing.expect(t, !second.retried, "a POST that reached the wire was sent again")
 	testing.expect_value(t, second.error, .Network)
 	testing.expect_value(t, string(second.reason[:second.reason_len]), "stateless reset")
 	c := pool.slots[0].client

@@ -136,22 +136,21 @@ e2e_lane_is_replaced_after_the_server_idle_timeout :: proc(t: ^testing.T) {
 		first_began := time.now()
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
 		testing.expectf(t, result.error == .None && result.body_len == 300, "round %d first: %v %q", round, result.error, e2e_reason(result))
-		// Within the timeout the lane is reused. The server's idle period
-		// runs at least 400 ms from its last receipt, which came after
-		// first_began, so a second exchange over within 400 ms of first_began
-		// must find the lane open. A loaded host can take longer than that to
-		// exchange, sleep 100 ms and exchange again, and the server then
-		// rightly closes the lane first: the test checks reuse when the timing
-		// allows it, and otherwise that the request still succeeds.
+		// Within the timeout the lane is reused, unless the pool counts it as
+		// stale: quiet for the negotiated timeout less a PTO
+		// (client_idle_stale), which an RTT estimate inflated by a loaded
+		// host can bring under 100 ms. A lane reused after the server let it
+		// go loses no request: the pool sends it again on a new lane.
 		time.sleep(100 * time.Millisecond)
+		lane := e2e_live_lane(pool)
+		stale := lane == nil || client_idle_stale(lane, transport_now())
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/301"}, result = result)
-		gap := time.since(first_began)
 		testing.expectf(t, result.error == .None && result.body_len == 301, "round %d second: %v %q", round, result.error, e2e_reason(result))
 
-		if gap < 400 * time.Millisecond {
-			testing.expectf(t, result.requests == 2, "round %d reuse within the idle timeout (%v after the first began): requests %d", round, gap, result.requests)
-		} else if result.requests != 2 {
-			fmt.eprintfln("round %d: the second request ended %v after the first began, past the idle timeout, on a new lane", round, gap)
+		if !stale && !result.retried {
+			testing.expectf(t, result.requests == 2, "round %d reuse within the idle timeout (%v after the first began): requests %d", round, time.since(first_began), result.requests)
+		} else {
+			fmt.eprintfln("round %d: the second request went to a new lane (stale %v, retried %v)", round, stale, result.retried)
 		}
 
 		want_admitted += 2 if result.requests == 2 else 3
@@ -177,7 +176,7 @@ e2e_lane_is_replaced_after_the_server_idle_timeout :: proc(t: ^testing.T) {
 		fmt.eprintfln("round %d: the server let go %v after the minimum wait", round, time.since(waited))
 		testing.expectf(t, occupied == 0, "round %d: the server still holds %d connections %v after its idle timeout", round, occupied, E2E_EXCHANGE_WAIT)
 		// How the client saw its lane when it chose one for the next request.
-		lane := e2e_lane_timing(pool)
+		timing := e2e_lane_timing(pool)
 		fmt.eprintfln("round %d before the request: %s", round, lane)
 		started := time.now()
 		e2e_exchange(f, pool, {method = "GET", target = "/fix/302"}, result = result)
@@ -209,6 +208,17 @@ e2e_lane_is_replaced_after_the_server_idle_timeout :: proc(t: ^testing.T) {
 	}
 
 	testing.expectf(t, alive <= 1, "%d live lanes for one origin", alive)
+}
+
+// The pool's first live lane, or nil.
+e2e_live_lane :: proc(pool: ^Pool) -> ^Client {
+	for slot in pool.slots {
+		if slot.used && slot.client != nil && !slot.client.dead {
+			return slot.client
+		}
+	}
+
+	return nil
 }
 
 // The pool's first live lane as the client sees its idle lifetime: the base

@@ -781,6 +781,34 @@ client_h3_retry_to_tcp_refreshes_a_head_bound_deadline :: proc(t: ^testing.T) {
 	testing.expectf(t, left > CLIENT_DEFAULT_TIMEOUT - time.Second, "TCP gets head_timeout from the retry: %v", left)
 }
 
+// client_h3_retry sends an HTTP/3 request again when the server rejected it,
+// and when its reused lane was lost before the server acknowledged any of it,
+// but then only for an idempotent method: the acknowledgement can be lost
+// after the server read the request.
+@(test)
+client_h3_retry_cause_takes_a_lost_lane_for_idempotent_methods_only :: proc(t: ^testing.T) {
+	get := HTTP_Request {
+		method = .GET,
+	}
+	post := HTTP_Request {
+		method = .POST,
+	}
+	x := Client_Exchange {
+		_request = &get,
+	}
+	testing.expect(t, !client_h3_retry_cause(&x), "nothing to retry for")
+
+	x._h3._failure.client = .Request_Rejected
+	testing.expect(t, client_h3_retry_cause(&x), "a rejected request")
+
+	x._h3._failure.client = .Deadline
+	x._h3._failure.lane_lost = true
+	testing.expect(t, client_h3_retry_cause(&x), "a GET on a lost lane")
+
+	x._request = &post
+	testing.expect(t, !client_h3_retry_cause(&x), "a POST on a lost lane")
+}
+
 // client_shutdown refuses a Deadline of another runtime's epoch with
 // .Invalid_Config, as client_exchange_begin does, instead of draining for
 // whatever its clock value means here; nothing is shut down.

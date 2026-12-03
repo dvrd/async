@@ -33,8 +33,10 @@ package async
 //   as the request went out, RFC 9112 section 9.3.1), and any request HTTP/2
 //   refused or left past its GOAWAY (not processed, RFC 9113 section 8.7).
 //   HTTP/3 does the same for a request reset with H3_REQUEST_REJECTED or
-//   above a GOAWAY's id (client_h3_retry, RFC 9114 sections 4.1.1 and 5.2):
-//   it goes to h3_pool again, or to TCP when HTTP/3 cannot begin.
+//   above a GOAWAY's id (client_h3_retry, RFC 9114 sections 4.1.1 and 5.2),
+//   and for an idempotent one whose reused lane was lost before the server
+//   acknowledged any of it (H3_Failure_Detail.lane_lost): it goes to h3_pool
+//   again, or to TCP when HTTP/3 cannot begin.
 
 import "core:mem"
 import "core:strings"
@@ -1648,8 +1650,31 @@ client_fallback_allowed :: proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) 
 	)
 }
 
+// Why client_h3_retry may send an HTTP/3 request again: the server rejected
+// it (H3_REQUEST_REJECTED, or above its GOAWAY's id), or the lane it went out
+// on was lost before the server acknowledged any of it (lane_lost), for an
+// idempotent method only, since an acknowledgement can be lost after the
+// server read the request (RFC 9110 section 9.2.2).
+@(private)
+client_h3_retry_cause :: proc(x: ^Client_Exchange) -> bool {
+	assert(x != nil)
+	failure := &x._h3._failure
+
+	if failure.client == .Request_Rejected {
+		return true
+	}
+
+	if !failure.lane_lost {
+		return false
+	}
+
+	return client_method_idempotent(x._request.method)
+}
+
 // After a resume of an HTTP/3 exchange: a request the server did not
-// process (H3_REQUEST_REJECTED, or above its GOAWAY's id) is sent once more,
+// process (H3_REQUEST_REJECTED, or above its GOAWAY's id), or an idempotent
+// one whose lane was lost before the server could have read it
+// (client_h3_retry_cause), is sent once more,
 // as HTTP/2's are (client_retry_allowed), when its caller pushed no body
 // octet: RFC 9114 section 4.1.1 lets such a request be treated "as though
 // [it] had never been sent at all", and section 5.2 says the same of one
@@ -1659,8 +1684,7 @@ client_fallback_allowed :: proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) 
 @(private)
 client_h3_retry :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 	h3 := &x._h3
-	if h3._error == nil ||
-	   h3._failure.client != .Request_Rejected ||
+	if h3._error == nil || !client_h3_retry_cause(x) ||
 	   x._retried ||
 	   x._cancelled ||
 	   x._error != nil ||

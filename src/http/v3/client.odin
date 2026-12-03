@@ -94,6 +94,11 @@ Client_Result :: struct {
 	altsvc_len:                          int,
 	// The peer's RESET_STREAM error code when it reset the response stream.
 	reset_code:                          Maybe(u64),
+	// pool_exchange_request sent the request a second time, on a new lane:
+	// the lane it first went out on was lost before the server could have
+	// processed it (pool_exchange_retry_allowed). The rest of the result is
+	// the second attempt's.
+	retried:                             bool,
 }
 
 Pool_Slot :: struct {
@@ -317,6 +322,12 @@ Client :: struct {
 	informational:                                                                int,
 	dead:                                                                         bool,
 	err:                                                                          Client_Error,
+	// The lane ended without a word from its peer, by its idle timer or a
+	// stateless reset (client_lane_lost).
+	lost:                                                                         bool,
+	// The peer acknowledged some of the request in flight
+	// (client_request_acknowledged_note): it may have read it.
+	request_acknowledged:                                                         bool,
 	// The peer's RESET_STREAM error code when it reset the current request's
 	// stream (client_result's reset_code).
 	reset_code:                                                                   Maybe(u64),
@@ -649,37 +660,50 @@ client_idle_expired :: proc(c: ^Client, now: i64) -> bool {
 }
 
 // Whether a lane has been quiet long enough that its peer may have discarded
-// it, so that a new request must not be given to it. RFC 9000 10.1 gives each
-// end an idle period of max(negotiated, 3 x PTO), each with its own PTO: a
-// client whose RTT estimate is inflated (a loaded machine delays its reads)
-// still holds a lane its peer dropped at the negotiated timeout, and a request
-// sent on it is answered by nothing and waits out its budget. The limit is the
-// negotiated timeout less the peer's max_ack_delay, a margin for the peer
-// having last heard from this end a little before this end last heard from it
-// (at most half the timeout). The connection's own idle timer keeps the PTO
-// floor (client_timing_tick); this only decides what a new request reuses.
+// it, so that a new request must not be given to it (RFC 9000 section
+// 10.1.2). The peer lets an idle connection go silently at the negotiated
+// timeout, min(ours, its own) (section 10.1), counted from what it last
+// received, which is about a one-way delay before what this end last heard
+// from it; and the request still has to reach it. The lane is stale once it
+// has been quiet for the negotiated timeout less one PTO (smoothed RTT plus
+// four deviations plus the peer's max_ack_delay), the round trip and its
+// variation that section 10.1.2 names as the window in which "the peer could
+// time out soon". quic-go and Go's x/net/quic keep a lane alive instead with
+// a PING at half the timeout, "to ensure we have time for the ping to
+// arrive"; this pool sends no keep-alives, so it retires the lane and opens a
+// new one. A lane whose PTO is the timeout or more is always stale. A lane lost
+// anyway, its peer's timer having run further ahead than the PTO allows for,
+// does not lose an unprocessed request (pool_exchange_retry_allowed). The
+// connection's own idle timer keeps the PTO floor (client_timing_tick); this
+// only decides what a new request reuses.
 client_idle_stale :: proc(c: ^Client, now: i64) -> bool {
 	if c == nil {
 		return false
 	}
 
 	state := &c.idle
-	margin: i64 = 0
+	margin_ms: i64 = 0
 
 	if c.adopted || c.early_started {
 		state = &c.transport.idle
-		margin = max(c.transport.model.max_ack_delay, 0)
+		margin_ms = max(quic.recovery_base_pto(&c.transport.model), 0)
 	}
 
-	negotiated := quic.idle_negotiated(state)
+	negotiated_ms := quic.idle_negotiated(state)
 
-	if negotiated == 0 || negotiated > u64(max(i64)) {
+	if negotiated_ms == 0 {
 		return false
 	}
 
-	limit := max(i64(negotiated) - margin, i64(negotiated) / 2)
+	if negotiated_ms > u64(max(i64)) {
+		return false
+	}
 
-	return now - state.last_activity >= limit
+	assert(margin_ms >= 0)
+	limit_ms := i64(negotiated_ms) - margin_ms
+	assert(limit_ms <= i64(negotiated_ms))
+
+	return now - state.last_activity >= limit_ms
 }
 
 pool_close :: proc(pool: ^Pool) {
@@ -870,18 +894,124 @@ pool_exchange_request :: proc(
 	}
 	lane_request := request
 	lane_request.receive_buffer_bytes = pool.config.receive_buffer_bytes
+	result = client_exchange(slot.client, reuse, address, name, lane_request, cache, roots, deadline, pool.config.idle)
 
-	return client_exchange(
-		slot.client,
-		reuse,
-		address,
-		name,
-		lane_request,
-		cache,
-		roots,
-		deadline,
-		pool.config.idle,
-	)
+	if !pool_exchange_retry_allowed(slot.client, reuse, request, deadline, &result) {
+		return result
+	}
+
+	// The lane is gone and the server never processed the request: it goes
+	// out once more, on the lane pool_admit gives now (a new one, in the
+	// slot the lost lane gives up), with what is left of its deadline.
+	slot, reuse, admit_error = pool_admit(pool, address, name, request, roots, deadline)
+
+	if admit_error != .None {
+		return result
+	}
+
+	result = client_exchange(slot.client, reuse, address, name, lane_request, cache, roots, deadline, pool.config.idle)
+	result.retried = true
+
+	return result
+}
+
+// Whether pool_exchange_request may send a request once more on another lane
+// after its lane was lost, because the server cannot have processed it, as
+// Go's Transport decides for HTTP/1.1 (shouldRetryRequest) and the root
+// client does (client_retry_allowed):
+//
+// - the lane served a request before: a new lane's failure is the server's
+//   or the path's, and is not retried;
+// - the lane ended without a word from its peer (client_lane_lost: its idle
+//   timer or a stateless reset), not at the request's deadline, by its
+//   cancel or by an error either end reported;
+// - no response octet arrived;
+// - the request never reached the wire, or the peer acknowledged none of it.
+//   A server reads a request from its first octet, the HEADERS frame, and
+//   the peer may still have read it with its acknowledgement lost, so a
+//   request that reached the wire is retried only for an idempotent method
+//   (RFC 9110 section 9.2.2), whose second delivery does no harm;
+// - its body can be sent again: a slice, not an upload source already read;
+// - it was not cancelled, and its deadline has not passed.
+pool_exchange_retry_allowed :: proc(
+	c: ^Client,
+	reuse: bool,
+	request: Client_Request,
+	deadline: time.Time,
+	result: ^Client_Result,
+) -> bool {
+	assert(result != nil)
+
+	if c == nil || !reuse || !c.lost {
+		return false
+	}
+
+	if result.received_bytes > 0 || result.status != 0 || result.header_count > 0 {
+		return false
+	}
+
+	if result.sent {
+		if c.request_acknowledged {
+			return false
+		}
+
+		if !client_method_idempotent(request.method) {
+			return false
+		}
+	}
+
+	if request.upload != nil {
+		return false
+	}
+
+	if request.cancel != nil && request.cancel(request.cancel_data) {
+		return false
+	}
+
+	assert(c.dead)
+
+	return time.diff(time.now(), deadline) > 0
+}
+
+// The methods RFC 9110 section 9.2.2 calls idempotent: sending one twice has
+// the effect of sending it once.
+client_method_idempotent :: proc(method: string) -> bool {
+	switch method {
+	case "GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE":
+		return true
+	}
+
+	return false
+}
+
+// Records that the lane ended without a word from its peer: its idle timer
+// ran out or a stateless reset came. The peer may have let the connection go
+// before the request in flight reached it (pool_exchange_retry_allowed).
+client_lane_lost :: proc(c: ^Client) {
+	assert(c != nil)
+	c.lost = true
+	assert(c.lost)
+}
+
+// Notes, after the transport took in an authenticated packet and at the start
+// of every turn, whether the peer has acknowledged any of the request in
+// flight. It is noted as it happens because the transport forgets its streams
+// the moment the lane is lost (quic.idle_tick), and a request the peer
+// acknowledged may have been read: it is not sent again.
+client_request_acknowledged_note :: proc(c: ^Client) {
+	assert(c != nil)
+
+	if !c.request_queued || c.request_acknowledged {
+		return
+	}
+
+	acknowledged, known := quic.send_acknowledged(&c.transport, c.want_id)
+
+	if known && acknowledged {
+		c.request_acknowledged = true
+	}
+
+	assert(c.request_queued)
 }
 
 // The request is borrowed for this one exchange: the client reads it while the
@@ -1029,6 +1159,7 @@ client_fail :: proc(c: ^Client, err: Client_Error, reason: string) -> bool {
 	idle := c.transport.idle_expired
 
 	if idle {
+		client_lane_lost(c)
 		c.last_timing = quic.timing_stats(&c.transport, transport_now())
 		failure_error = .Deadline
 		failure_reason = "idle timeout"
@@ -1338,6 +1469,7 @@ client_request_open :: proc(c: ^Client, request: Client_Request, deadline: time.
 	// Nothing of the previous exchange is reported for this one, whichever
 	// way it ends.
 	c.request_on_wire = false
+	c.request_acknowledged = false
 	c.response_ready = false
 	c.have_status = false
 	c.informational = 0
@@ -1423,6 +1555,13 @@ client_pump :: proc(c: ^Client) -> bool {
 
 	if c.dead {
 		return false
+	}
+
+	// Before the idle check, which forgets the streams of a lane it ends:
+	// an acknowledgement taken in may have come into effect after the turn
+	// that read it (client_request_acknowledged_note).
+	if c.adopted {
+		client_request_acknowledged_note(c)
 	}
 
 	if !client_timing_tick(c) {
@@ -2231,6 +2370,10 @@ client_ingest :: proc(c: ^Client, datagram: []u8) -> bool {
 
 				return client_fail(c, .Protocol, "application packet")
 			}
+
+			// A datagram whose packets were partly discarded may still have
+			// carried an ACK of the request.
+			client_request_acknowledged_note(c)
 
 			// Only a packet the transport authenticated is a sign of life.
 			if e == .None {

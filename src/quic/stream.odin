@@ -174,6 +174,36 @@ send_direction :: proc(c: ^Connection, id: u64) -> bool {
 	return local || id & 2 == 0 && find_buf(c, id) != nil
 }
 
+// Whether the peer acknowledged the first octet of what this end sent on
+// stream id: the acknowledged prefix moved past it, the octet at the
+// unacknowledged base is acknowledged but not yet compacted away
+// (compact_send runs when the stream next writes), or its FIN (or a reset)
+// was acknowledged. A peer that acknowledged none of it cannot be known to
+// have read the first octet. known is false when the connection holds no
+// record of the stream: never opened, or freed once both of its sides ended,
+// so the caller cannot tell.
+send_acknowledged :: proc(c: ^Connection, id: u64) -> (acknowledged: bool, known: bool) {
+	assert(c != nil)
+	buf := find_buf(c, id)
+
+	if buf == nil {
+		return false, false
+	}
+
+	assert(buf.used)
+	assert(buf.id == id)
+
+	if buf.send_base > 0 || buf.fin_acked {
+		return true, true
+	}
+
+	if buf.n == 0 {
+		return false, true
+	}
+
+	return win_run(c, buf, .Send, .Acked, buf.send_base, 1, true) > 0, true
+}
+
 @(private)
 send_limits :: proc(c: ^Connection, id: u64) -> (u64, u64) {
 	if !c.directional_limits {

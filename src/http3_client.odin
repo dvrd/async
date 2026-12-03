@@ -152,6 +152,13 @@ H3_Failure_Detail :: struct {
 	// The server did not process the request (it was refused before
 	// processing, or never reached it): safe to retry elsewhere.
 	not_processed: bool,
+	// The request went out on a lane that had served before, and the lane
+	// was lost (its idle timer, or a stateless reset) before any response
+	// octet and before the server acknowledged any of the request: the
+	// server let the connection go first, most likely, and did not read it.
+	// Not proof, as not_processed is (an acknowledgement can be lost), so
+	// only an idempotent request is sent again for it (client_h3_retry).
+	lane_lost:     bool,
 }
 
 // The most specific cause of an HTTP/3 failure: the body decoder's error, the
@@ -576,6 +583,7 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 		// Read under the lock: once the lane is given back another exchange
 		// may begin on it.
 		too_many := e == .Capacity && http3.client_informational_exceeded(c)
+		lane_lost := e != .None && c != nil && h3_exchange_lane_lost(x, c)
 		http3.pool_exchange_end(&x._px)
 		x._begun = false
 		sync.unlock(&p._mutex)
@@ -584,6 +592,9 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 			first := x._error == nil
 			code, reset := reset_code.?
 			h3_exchange_fail(x, h3_client_error(e), e, code if reset else 0)
+			if first {
+				x._failure.lane_lost = lane_lost
+			}
 			if first && too_many {
 				// Too many 1xx heads: the HTTP-level reason the HTTP/1.1 and
 				// HTTP/2 clients report for it.
@@ -1665,6 +1676,27 @@ h3_client_error :: proc(e: http3.Client_Error) -> Error {
 	}
 
 	return internal_fault()
+}
+
+// Whether the lane x's request went out on was lost under it before the
+// server can have read the request (H3_Failure_Detail.lane_lost): the lane
+// had served a request before, it ended without a word from its peer, no
+// response octet arrived, and the peer acknowledged none of the request.
+// Read under the pool's lock, before the lane is given back.
+@(private)
+h3_exchange_lane_lost :: proc(x: ^H3_Exchange, c: ^http3.Client) -> bool {
+	assert(x != nil)
+	assert(c != nil)
+
+	if !c.lost || c.request_acknowledged || x._head {
+		return false
+	}
+
+	if c.received_bytes > 0 {
+		return false
+	}
+
+	return c.requests > 1
 }
 
 @(private)
