@@ -43,26 +43,32 @@ h2b_data :: proc(id: u32, payload: []u8, end := false) -> string {
 
 // Once nothing can change until the client reads, the server does not spin:
 // it resumes fewer than 20 times and passes fewer than 40 in a second (its
-// ticks wake it once a second). Measured in the second after the first
-// quiet one, not in the second after a fixed sleep: the work before the
+// ticks wake it once a second). Measured in a steady second: one in which no
+// octet reached the client (its receive queue did not move), after a second
+// that was quiet and steady too. Not after a fixed sleep: the work before the
 // stall (the sockets filling, which took 36 to 47 resumes over the first
-// second, an upload taken in) spilled into a fixed second on a loaded host,
-// and a second in which it ended partway counted 19. A server that spins
-// never has a quiet second; 30 s is the hang guard. The resumes and passes
-// of the second measured, and how many seconds it took.
-h2b_quiet_second :: proc(server: ^async.H2_Server) -> (resumes, passes: u64, seconds: int) {
+// second, an upload taken in) spilled into a fixed second on a loaded host.
+// Not in any second after a quiet one either: the client's kernel may open
+// its receive window by itself (macOS grows a socket's receive buffer), and
+// the server then writes into it, 210 resumes and 3.4 MB in a second, which
+// is progress, not a spin. A server that spins never has a steady second
+// that is quiet; 30 s is the hang guard. The resumes and passes of the second
+// measured, and how many seconds it took.
+h2b_quiet_second :: proc(server: ^async.H2_Server, client: net.TCP_Socket) -> (resumes, passes: u64, seconds: int) {
 	began := time.tick_now()
 	quiet := false
 	for {
 		before := async.h2_server_stats(server)
+		queued := e2e_tcp_queued(client)
 		time.sleep(time.Second)
 		after := async.h2_server_stats(server)
+		moved := e2e_tcp_queued(client) != queued
 		resumes, passes = after.resumes - before.resumes, after.passes - before.passes
 		seconds += 1
-		if quiet || time.tick_since(began) >= 30 * time.Second {
+		if quiet && !moved || time.tick_since(began) >= 30 * time.Second {
 			return
 		}
-		quiet = resumes < 20 && passes < 40
+		quiet = !moved && resumes < 20 && passes < 40
 	}
 }
 
@@ -103,7 +109,7 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 	server := h2e_first_server(&app, 2 * time.Second)
 	testing.expect(t, server != nil, "the connection serves")
 	if server != nil {
-		resumes, passes, seconds := h2b_quiet_second(server)
+		resumes, passes, seconds := h2b_quiet_second(server, p.socket)
 		after := async.h2_server_stats(server)
 		log.infof("a server whose peer stopped reading: %d resumes, %d passes in the quiet second, %d seconds in (%d octets read)", resumes, passes, seconds, p.data)
 		testing.expect_value(t, after.streams_open, 1)
@@ -123,7 +129,7 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 		assert(h2i_send(p, h2b_data(3, piece)))
 	}
 	if server != nil {
-		resumes, passes, seconds := h2b_quiet_second(server)
+		resumes, passes, seconds := h2b_quiet_second(server, p.socket)
 		log.infof("the same with credit owed for an upload: %d resumes, %d passes in the quiet second, %d seconds in", resumes, passes, seconds)
 		testing.expectf(t, resumes < 20 && passes < 40, "%d resumes, %d passes in 1 s with credit owed", resumes, passes)
 	}
@@ -134,7 +140,7 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 	// took for progress: it passed and resumed thousands of times a second.
 	if server != nil {
 		async.h2_server_shutdown(server, async.deadline_after(app.r, 30 * time.Second))
-		resumes, passes, seconds := h2b_quiet_second(server)
+		resumes, passes, seconds := h2b_quiet_second(server, p.socket)
 		log.infof("the same, shut down: %d resumes, %d passes in the quiet second, %d seconds in", resumes, passes, seconds)
 		testing.expectf(t, resumes < 20 && passes < 40, "%d resumes, %d passes in 1 s shut down", resumes, passes)
 	}
