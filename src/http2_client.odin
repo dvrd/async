@@ -2079,6 +2079,10 @@ h2_client_pass :: proc(c: ^H2_Client) -> bool {
 			}
 		}
 	}
+	// After the write: see h2_driver_write_stall.
+	if h2_driver_write_stall(d) {
+		progress = true
+	}
 	if h2_driver_finished(d) {
 		d.closing = true
 		h2_client_close_all(c)

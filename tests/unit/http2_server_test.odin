@@ -1803,9 +1803,6 @@ h2_driver_write_stall_restarts_per_stall :: proc(t: ^testing.T) {
 	d.runtime = &r
 	d.engine_ready = true
 	d.close_timeout = 3 * time.Second
-	d.hooks.streams = proc(owner: rawptr) -> bool {
-		return true
-	}
 	advance :: proc(r: ^Runtime, d: time.Duration) {
 		r.reactor.started._nsec -= i64(d)
 	}
@@ -1815,7 +1812,7 @@ h2_driver_write_stall_restarts_per_stall :: proc(t: ^testing.T) {
 		h2_driver_stall_begin(d)
 		for _ in 0 ..< 2 {
 			advance(&r, time.Second)
-			h2_driver_deadlines(d)
+			h2_driver_write_stall(d)
 		}
 		h2_driver_stall_end(d)
 		if d.peer_gone {
@@ -1828,7 +1825,7 @@ h2_driver_write_stall_restarts_per_stall :: proc(t: ^testing.T) {
 	ticks := 0
 	for ticks < 10 && !d.peer_gone {
 		advance(&r, time.Second)
-		h2_driver_deadlines(d)
+		h2_driver_write_stall(d)
 		ticks += 1
 	}
 	testing.expect(t, d.peer_gone, "a stall past close_timeout after 30 h of stalls was not cut")

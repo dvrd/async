@@ -1968,6 +1968,28 @@ h2_driver_stall_end :: proc(d: ^H2_Driver) {
 	d.write_deadline = {}
 }
 
+// Ticks a write stall that is due and cuts the connection once it lasted
+// close_timeout: the peer stopped reading. Called after h2_driver_write, not
+// with the other deadlines: output the peer made room for while the task was
+// not running goes first and ends the stall, and only a write the Stream
+// still refuses can cut the connection. True on a state change.
+@(private)
+h2_driver_write_stall :: proc(d: ^H2_Driver) -> bool {
+	if d.write_deadline == {} || d.peer_gone || !deadline_expired(d.runtime, d.write_deadline) {
+		return false
+	}
+	http.rate_tick(&d.stall, deadline_after(d.runtime, 0).at, true)
+	stalled := d.stall.charged
+	if stalled >= d.close_timeout {
+		d.peer_gone = true
+		h2_driver_record(d, .Deadline_Exceeded)
+		return true
+	}
+	d.write_deadline = deadline_after(d.runtime, min(d.close_timeout - stalled, http.RATE_TICK))
+
+	return false
+}
+
 // The output's minimum-rate rule (H2_Server_Config.response_min_rate). A busy
 // period lasts while a stream that keeps the rule has response octets waiting
 // (hooks.busy); over it, the time the Stream refused writes with a frame of
@@ -2073,19 +2095,6 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 			d.peer_gone = true
 			h2_driver_record(d, .Deadline_Exceeded)
 			progress = true
-		}
-	}
-	if d.write_deadline != {} && !d.peer_gone && deadline_expired(d.runtime, d.write_deadline) {
-		now := deadline_after(d.runtime, 0).at
-		http.rate_tick(&d.stall, now, true)
-		stalled := d.stall.charged
-		if stalled >= d.close_timeout {
-			// The peer stopped reading: the write stalled past close_timeout.
-			d.peer_gone = true
-			h2_driver_record(d, .Deadline_Exceeded)
-			progress = true
-		} else {
-			d.write_deadline = deadline_after(d.runtime, min(d.close_timeout - stalled, http.RATE_TICK))
 		}
 	}
 	if d.frame_deadline != {} && !d.peer_gone && deadline_expired(d.runtime, d.frame_deadline) {
@@ -3933,6 +3942,9 @@ h2_server_pass :: proc(s: ^H2_Server) -> bool {
 		// After the write, not with the other deadlines: output the client
 		// made room for while the task was not running goes first, and only
 		// a write the Stream still refuses can cut the connection.
+		if h2_driver_write_stall(d) {
+			progress = true
+		}
 		if h2_driver_output_rate(d) {
 			progress = true
 		}
