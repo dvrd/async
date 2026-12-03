@@ -162,7 +162,10 @@ H2_Server_Config :: struct {
 	// start is reset within two graces). Only time the connection waited while
 	// the client had room to send a full frame, on the stream and the
 	// connection, is measured: while the application leaves the window full,
-	// or the connection runs handlers, the client is not the slow side. A one-octet trickle that keeps
+	// or the connection runs handlers, the client is not the slow side. Nor
+	// is it on a request with expect: 100-continue before the handler's first
+	// read sends the 100: a client waits for it before it sends the body. A
+	// one-octet trickle that keeps
 	// body_timeout from firing cannot hold a stream past the grace this way.
 	// "Room" is a window of at least the smallest of a frame
 	// (frame_payload_bytes), the rate and a quarter of the window's size, on
@@ -4084,7 +4087,9 @@ h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	frame := i64(d.limits.frame_payload_bytes)
 	stream_room := max(1, min(frame, rate, receive.size / 4))
 	connection_room := max(1, min(frame, rate, receive.connection_size / 4))
-	room := receive.window >= stream_room && receive.connection_window >= connection_room
+	// A client that asked for 100 (Continue) waits for it, which the
+	// handler's first read sends: until then the body is not wanted.
+	room := !st.expects_continue && receive.window >= stream_room && receive.connection_window >= connection_room
 	now := deadline_after(d.runtime, 0).at
 	http.rate_tick(&st.rate, now, room)
 	http.rate_pay(&st.rate, st.received - st.rate_received)

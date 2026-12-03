@@ -1832,3 +1832,38 @@ h2_driver_write_stall_restarts_per_stall :: proc(t: ^testing.T) {
 	testing.expect_value(t, ticks, 3)
 	testing.expect_value(t, d.error, Error(.Deadline_Exceeded))
 }
+
+// body_min_rate charges only while the server wants the body: a request with
+// expect: 100-continue whose handler has not read yet (no 100 sent) is not
+// charged, however long the handler takes, as a compliant client sends
+// nothing until the 100. Once the handler reads and the 100 goes, a client
+// that sends below the rate is cut as any other.
+@(test)
+h2_server_body_rate_waits_for_the_continue :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], false)
+	defer h2_one_destroy(&o)
+	o.s._config.body_min_rate = 1000
+	o.s._config.body_rate_grace = 2 * time.Second
+	o.st.expects_continue = true
+
+	for i in 0 ..< 30 {
+		if !testing.expectf(t, h2_server_body_rate(o.s, o.st), "charged %d s before the handler read", i) {
+			return
+		}
+		h2_one_advance(&o, time.Second)
+	}
+	testing.expect_value(t, o.st.rate.charged, time.Duration(0))
+
+	// The handler's first read sent the 100: the body is wanted from now.
+	o.st.expects_continue = false
+	ticks := 0
+	for ticks < 30 && h2_server_body_rate(o.s, o.st) {
+		h2_one_advance(&o, time.Second)
+		o.st.received += 100
+		ticks += 1
+	}
+	testing.expectf(t, ticks < 30, "a body below the rate was not cut")
+	testing.expectf(t, ticks >= 2, "cut after %d ticks, within the grace", ticks)
+}

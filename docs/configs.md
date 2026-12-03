@@ -215,7 +215,7 @@ Zero meanings at b20905e, checked in code:
 | `H2_Client_Config` | `settings_timeout` | literal 10 s (http2_client.odin:967) | `H2_DEFAULT_SETTINGS_TIMEOUT` |
 | `H2_Server_Config` | `idle_timeout`, `settings_timeout`, `body_timeout`, `response_timeout` | literals 5, 10, 30, 5 s (http2_server.odin:1995-2005) | `H2_DEFAULT_IDLE_TIMEOUT`, `H2_DEFAULT_SETTINGS_TIMEOUT`, `H2_DEFAULT_BODY_TIMEOUT`, `H2_DEFAULT_RESPONSE_TIMEOUT` |
 | `H2_Server_Config` | `body_min_rate`, `body_rate_grace` (plan 079) | 500 octets a second after 20 s; a negative rate is off | `H2_DEFAULT_BODY_MIN_RATE`, `H2_DEFAULT_BODY_RATE_GRACE`: a request body must average the rate once measured for the grace, counting only time the client had room (a window of at least the smallest of a frame, the rate and a quarter of the window, on the stream and the connection); a handler turns it off or sets its own rate for a request with `request_body_min_rate` (`h2_request_body_min_rate`), as a streaming body needs |
-| `H2_Server_Config` | `body_min_rate`, `body_rate_grace` (plan 082) | as above | counts only time the connection waited with room, as a balance with at most one grace of credit: a body that stops after a fast start is reset within two graces |
+| `H2_Server_Config` | `body_min_rate`, `body_rate_grace` (plan 082) | as above | counts only time the connection waited with room, as a balance with at most one grace of credit: a body that stops after a fast start is reset within two graces; a request with `expect: 100-continue` is not measured until the handler's first read sent the 100 |
 | `H2_Server_Config` | `idle_timeout` (plan 082) | 5 s while no request is open | armed when the connection begins and when its last request closes; nothing the client sends without opening a request re-arms it (PING, WINDOW_UPDATE, SETTINGS, PRIORITY, unknown and partial frames), so a PING keepalive does not keep an idle connection, as with Go's server |
 | `H2_Server_Config`, `H2_Client_Config` | `settings_timeout` (plan 082) | 10 s | also the frame-read bound: a frame other than a DATA payload, or a header block with its CONTINUATIONs, must all arrive within it from its first octet, or the connection fails with `.Timeout`, streams open or not |
 | `H2_Server_Config` | `response_min_rate`, `response_rate_grace` (plan 082) | 500 octets a second after 20 s (`H2_DEFAULT_BODY_MIN_RATE`, `H2_DEFAULT_BODY_RATE_GRACE`); a negative rate is off | the connection's output: the time the task waited while the Stream refused writes that include a frame of a request keeping the rule, less what the octets written cover, must stay within the grace (one grace of credit at most); flow control's wait is not measured; `response_min_rate` (`h2_response_min_rate`) turns it off for a response, and an opted-out response sharing a connection with a slow normal one is closed with it |
@@ -270,7 +270,9 @@ The minimum-rate rules (HTTP/1.1 `min_transfer_rate` and its stall windows
 `response_min_rate`; HTTP/3 `response_min_rate`) share one account,
 `http.Rate_Account` (src/http/rate.odin), after Kestrel's `TimeoutControl`.
 Time is charged on ticks, only while the server waits on the peer (it has
-octets the peer will not take, or wants body octets the peer could send),
+octets the peer will not take, or wants body octets the peer could send: a
+request that asked for 100 (Continue) is not waited on before the handler's
+first read sends the 100),
 and at most `http.RATE_TICK` (1 s) between two ticks. A waiting server ticks
 at least that often, so on time the cap changes nothing.
 

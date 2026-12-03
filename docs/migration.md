@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### HTTP/2 `body_min_rate` waits for the handler's first read of a 100-continue request
+
+`H2_Server_Config.body_min_rate` charged a request carrying `expect: 100-continue` from its first pass, though the server sends the 100 only at the handler's first read and a compliant client sends nothing before it. A handler that took longer than `body_rate_grace` (20 s) before reading, such as one that defers to a backend authorisation first, had the stream reset with CANCEL before it asked for the body. The rule now charges such a request only once the 100 was sent, as HTTP/1.1 does. **Hosts check:** nothing; `body_timeout` still bounds a request whose handler never reads.
+
 ### `h2_client_sent_code` names the code of the HTTP/2 client's own GOAWAY
 
 New: `h2_client_sent_code(c) -> u32`, beside `h2_client_peer_code`. It returns the error code of the GOAWAY the client sent when it ended the connection for the server's violation (ENHANCE_YOUR_CALM for a flood past its unproductive budget, PROTOCOL_ERROR for a malformed frame), and zero when it sent none or a graceful NO_ERROR. `h2_client_failure` is unchanged: a flood still reads `.Protocol_Failed`. The capsule `http2` gains `connection_terminal_code`, the engine's record of the code it queued, which the client reads when it closes. **Hosts check:** nothing; a host that logged only `h2_client_failure` can now also log the code the server was told.
