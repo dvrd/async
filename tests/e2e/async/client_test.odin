@@ -67,8 +67,6 @@ UC_Job :: struct {
 	received: [dynamic]u8,
 	// len(received), stored atomically for another thread.
 	received_count: int,
-	// len(received), for another thread to read.
-	octets:   int,
 	error:    async.Error,
 	// client_exchange_failure, and client_exchange_fallback_failure.
 	failure:  async.Error,
@@ -330,7 +328,6 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 		case nil:
 			append(&j.received, ..buffer[:n])
 			sync.atomic_store(&j.received_count, len(j.received))
-			sync.atomic_store(&j.octets, len(j.received))
 			continue
 		case .Pending:
 			return

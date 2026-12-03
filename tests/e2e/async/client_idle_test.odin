@@ -344,7 +344,7 @@ ui_flood_relay_forward :: proc(relay: ^UI_Flood_Relay) {
 			}
 		}
 		if !sync.atomic_load(&relay.flooding) {
-			if sync.atomic_load(&relay.job.octets) >= relay.arm_at {
+			if sync.atomic_load(&relay.job.received_count) >= relay.arm_at {
 				armed = time.tick_now()
 				sync.atomic_store(&relay.flooding, true)
 			}
