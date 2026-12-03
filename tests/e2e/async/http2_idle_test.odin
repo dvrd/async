@@ -314,10 +314,16 @@ h2_server_keepalive_pings_beside_a_long_request :: proc(t: ^testing.T) {
 			}
 		}
 	}
+	// The answers to the last PINGs may still be on their way: wait for
+	// them (a hang guard; a close stops the wait).
+	waited := time.tick_now()
+	for !p.eof && p.frames[6] < pings && time.tick_since(waited) < H2I_HANG_GUARD {
+		h2i_pump(p)
+	}
 	acks := p.frames[6]
 	log.infof("PINGs beside /hold: open %v after %v, %d PINGs, %d answers", !p.eof, time.tick_since(began), pings, acks)
 	testing.expect(t, !p.eof, "the connection with a request open stayed open")
-	testing.expectf(t, acks >= pings - 1 && acks > 0, "the PINGs were answered (%d of %d)", acks, pings)
+	testing.expectf(t, acks == pings && acks > 0, "the PINGs were answered (%d of %d)", acks, pings)
 	assert(h2i_send(p, h2i_get(3, "/hello")))
 	began = time.tick_now()
 	for !p.eof && !h2i_ended(p, 3) && time.tick_since(began) < H2I_HANG_GUARD {
