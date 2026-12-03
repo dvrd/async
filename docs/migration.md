@@ -68,7 +68,7 @@ With `request_phases` on, a phase deadline that passed while the listener's thre
 
 ### A blocking HTTP/3 lane reads a ready upload source without waiting in receive
 
-A lane of a blocking `h3_pool` read its upload source (`Upload_Source.read`) once a turn and then waited for a datagram up to its 40 ms receive timeout. With a source of small chunks and a peer with nothing to send, the upload moved one chunk per 40 ms: 7-octet chunks moved about 7 KB in 30 s on a loaded host, and the server's request budget reset the request. Now a lane whose source has octets left and whose stream took everything offered takes the queued datagrams without waiting and reads on; it waits in receive only when the source is done or the stream is blocked by flow control or congestion. Nothing changes for a host.
+A lane of a blocking `h3_pool` read its upload source (`Upload_Source.read`) once a turn and then waited for a datagram up to its 40 ms receive timeout. With a source of small chunks and a peer with nothing to send, the upload moved one chunk per 40 ms: 7-octet chunks moved about 7 KB in 30 s on a loaded host, and the server's request budget reset the request. Now a lane whose source has octets left and whose stream took everything offered takes the queued datagrams without waiting and reads on; it waits in receive only when the source is done, the stream is blocked by flow control or congestion, or the connection is no longer established (the server closed it: nothing more is sent). Nothing changes for a host.
 
 ### A blocking HTTP/3 lane takes in every queued datagram on each turn
 

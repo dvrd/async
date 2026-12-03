@@ -1770,7 +1770,8 @@ client_pump :: proc(c: ^Client) -> bool {
 // The lane's read source has octets left to give and its stream took every
 // octet it was offered: the next drive can send, so a turn has no reason to
 // wait in receive first. False for a pushed source (next), which says itself
-// when it has nothing, and for a body given whole.
+// when it has nothing, for a body given whole, and once the connection is
+// no longer established.
 client_upload_ready :: proc(c: ^Client) -> bool {
 	assert(c != nil)
 	upload := c.request.upload
@@ -1787,6 +1788,13 @@ client_upload_ready :: proc(c: ^Client) -> bool {
 		return false
 	}
 	if c.request_fin {
+		return false
+	}
+	// A connection that closes, drains or closed sends nothing more: the
+	// drive does not read the source (client_application_drive), so the
+	// source would look ready on every turn and the lane would spin on its
+	// socket instead of waiting for the close to finish or the deadline.
+	if c.transport.phase != .Established {
 		return false
 	}
 	assert(c.upload_read <= upload.content_length)

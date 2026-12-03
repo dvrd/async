@@ -679,3 +679,119 @@ e2e_blocking_lane_pulls_a_ready_source_without_waiting_in_receive :: proc(t: ^te
 	testing.expect_value(t, source.reads, CHUNKS)
 	testing.expectf(t, lane.upload_ready_waits == 0, "the lane waited out its receive timeout %d times with a chunk ready to read", lane.upload_ready_waits)
 }
+
+// The server of e2e_blocking_lane_waits_once_the_peer_closed_under_an_upload:
+// once the request stream opened it writes the first octets of a HEADERS frame on
+// the request stream, and once the client acknowledged them it closes the
+// connection with H3_NO_ERROR, so the client holds a response it can never
+// complete while its read source still has octets to give.
+E2E_Close_Under_Upload :: struct {
+	step:   int,
+	closed: bool,
+	// Turns the client lane ran after the close (its cancel callback, which
+	// client_pump calls on every turn).
+	turns:  int,
+}
+
+e2e_close_under_upload_hook :: proc(f: ^E2E) {
+	s := cast(^E2E_Close_Under_Upload)f.hook_data
+	if s.step == 2 {
+		return
+	}
+	live: ^Live
+	for p in f.listener.peers {
+		if p != nil && p.adopted && !p.dead {
+			live = p
+		}
+	}
+	if live == nil {
+		return
+	}
+	// The handler runs only once the whole body arrived: the connection's
+	// stream slot tells that the request began.
+	began := false
+	for &slot in live.in_streams {
+		began ||= slot.used && slot.id == 0
+	}
+	if !began {
+		return
+	}
+	switch s.step {
+	case 0:
+		// HEADERS, a length of 32, and 3 of those octets.
+		partial := []u8{0x01, 32, 0x00, 0x00, 0xc0 | 25}
+		wrote, e := bounded_stream_write(&live.transport, 0, partial, false)
+		assert(wrote == len(partial) && e == .None)
+		s.step = 1
+	case 1:
+		if acknowledged, _ := quic.send_acknowledged(&live.transport, 0); acknowledged {
+			live_close_notify(live, .H3_No_Error)
+			live.reason = "test close"
+			live.dead = true
+			s.step = 2
+			sync.atomic_store(&s.closed, true)
+		}
+	}
+}
+
+// Turns a lane may take after the close: one receive timeout (40 ms) each,
+// over the exchange's budget below, is some 125; a lane that spins without
+// waiting takes thousands even on a loaded host.
+E2E_CLOSED_TURNS_MAX :: 1000
+
+// A blocking lane whose read source has octets left, when the server closes
+// cleanly with a response it can never complete in the lane's buffer: the
+// drive has nothing to send on a draining connection, and a lane that went
+// on taking its socket without waiting, because its source looked ready to
+// read, spun through the rest of the request's deadline. The lane waits in
+// receive between turns; counted (the request's cancel callback runs once a
+// turn), not timed.
+@(test)
+e2e_blocking_lane_waits_once_the_peer_closed_under_an_upload :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	f := new(E2E)
+	defer free(f)
+	server := E2E_Close_Under_Upload{}
+	f.hook, f.hook_data = e2e_close_under_upload_hook, &server
+
+	if !e2e_start(t, f) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	result := new(Client_Result)
+	defer free(result)
+	source := E2E_Upload {
+		total    = 1 << 20,
+		chunk    = 7,
+		delay    = time.Millisecond,
+		fail_at  = -1,
+		short_at = -1,
+	}
+	upload := Upload_Source {
+		data           = &source,
+		read           = e2e_upload_read,
+		content_length = 1 << 20,
+	}
+	request := Client_Request {
+		method      = "POST",
+		target      = "/sum",
+		upload      = &upload,
+		cancel_data = &server,
+		cancel      = proc(data: rawptr) -> bool {
+			s := cast(^E2E_Close_Under_Upload)data
+			if sync.atomic_load(&s.closed) {
+				s.turns += 1
+			}
+			return false
+		},
+	}
+	e2e_exchange(f, pool, request, budget = 5 * time.Second, result = result)
+	fmt.eprintfln("closed under an upload: %d turns after the close, %v", server.turns, result.error)
+	testing.expect(t, sync.atomic_load(&server.closed), "the server closed under the upload")
+	testing.expectf(t, result.error != .None, "the exchange ended without its response: %v %q status %d", result.error, e2e_reason(result), result.status)
+	testing.expectf(t, server.turns < E2E_CLOSED_TURNS_MAX, "the lane took %d turns after the close without waiting in receive", server.turns)
+}
