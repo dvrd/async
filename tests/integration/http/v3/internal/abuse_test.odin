@@ -1647,7 +1647,10 @@ abuse_post_head :: proc(c: ^Client, id: u64) -> bool {
 // alone: the server answers RESET_STREAM H3_REQUEST_CANCELLED on the response
 // side (RFC 9114 section 4.1.1), never calls the handler, gives the slot back
 // and serves the next request on the same connection. A reset is a glitch:
-// enough of them close the connection.
+// enough of them close the connection. The budget refills one token a
+// second (RAPID_RESET_REFILL), as in h3_rapid_reset_exhausts_the_glitch_budget:
+// the default 50 a second is spent within the test's 20 s only by more than
+// 60 resets a second, and the loop below made 58 a second at load 144.
 @(test)
 h3_reset_without_stop_sending_cancels_only_its_request :: proc(t: ^testing.T) {
 	store := retry_test_store(t)
@@ -1661,6 +1664,8 @@ h3_reset_without_stop_sending_cancels_only_its_request :: proc(t: ^testing.T) {
 		on_request           = abuse_handler,
 		on_request_user      = server,
 		on_request_release   = abuse_release,
+		unproductive_frames  = RAPID_RESET_BURST,
+		unproductive_refill  = RAPID_RESET_REFILL,
 	}
 	port, ok := listener_listen(&server.listener)
 	assert(ok)
