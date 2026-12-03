@@ -455,7 +455,7 @@ UI_LONG_PACE :: 120_000
 // Before, the exchange failed with .Deadline_Exceeded at 30 s, mid-body.
 @(test)
 client_h3_download_without_a_deadline_outlives_the_head_bound :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 240 * time.Second)
+	testing.set_fail_timeout(t, 600 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
@@ -466,8 +466,11 @@ client_h3_download_without_a_deadline_outlives_the_head_bound :: proc(t: ^testin
 	}
 	port := site.app.port
 	dial := uc_dial(port, &site.roots)
+	// The body idle bound is a hang guard here: it is not what the test is
+	// about, and at 5 s a host at load 160 held the server long enough to
+	// reach it mid-body.
 	configs := [?]async.Client_Config {
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool, body_idle_timeout = UI_SPARED_IDLE},
+		{dial = dial, protocols = {.H3}, h3_pool = &site.pool, body_idle_timeout = 60 * time.Second},
 	}
 	jobs := [?]UC_Job{{client = 0, method = .GET, path = "/stream", timeout = -1, pace = UI_LONG_PACE}}
 	run := UC_Runner {
