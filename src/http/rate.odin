@@ -44,8 +44,10 @@ Rate_Account :: struct {
 // HTTP/3 listener steps every connection that holds anything
 // (http3.LISTENER_MAX_WAIT) and Kestrel's heartbeat. A server waiting on a
 // peer wakes this often at most to tick, one wake a second per waiting
-// connection, and a late tick charges at most this; the cut itself comes no
-// later than the rule's deadline.
+// connection, and a late tick charges at most this. HTTP/1.1 and HTTP/2 wake
+// just past the moment the rule fails (rate_next), so their cut comes on
+// time; the HTTP/3 listener ticks only on its steps, so its cut comes at the
+// first step past that moment, at most one tick late.
 RATE_TICK :: time.Second
 
 // The largest balance: far past any grace, so the sum cannot overflow. Only
