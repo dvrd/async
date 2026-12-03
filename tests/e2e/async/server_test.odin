@@ -804,11 +804,13 @@ server_trims_padded_response_values_over_each_protocol :: proc(t: ^testing.T) {
 
 // A client that sends expect: 100-continue waits for a 100 (Continue) before it
 // sends the body (RFC 9110 section 10.1.1). curl waits up to its
-// --expect100-timeout, here 20 s: over each protocol the 100 comes at once
-// and the POST is answered in well under that.
+// --expect100-timeout, here past its --max-time: over each protocol the POST
+// is answered, which it can only be when the 100 came. Both times are hang
+// guards, as is --connect-timeout, which also bounds curl's QUIC handshake
+// (10 s without it, which a loaded host can pass).
 @(test)
 server_answers_expect_continue_over_each_protocol :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 120 * time.Second)
+	testing.set_fail_timeout(t, 300 * time.Second)
 	defer free_all(context.temp_allocator)
 	curl, has_curl := interop_curl(t, .Curl_HTTP3)
 	if !has_curl {
@@ -844,16 +846,13 @@ server_answers_expect_continue_over_each_protocol :: proc(t: ^testing.T) {
 		port := app.quic_port if p == .H3 else app.port
 		echoed_path := strings.concatenate({work, "/echoed"}, context.temp_allocator)
 		post := [?]string {
-			curl, flags[p], "-k", "-sS", "--max-time", "60", "--expect100-timeout", "20",
+			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "--expect100-timeout", "1000",
 			"-H", "Expect: 100-continue", "-w", "%{response_code}",
 			"--data-binary", strings.concatenate({"@", upload_path}, context.temp_allocator),
 			"-o", echoed_path, fmt.tprintf("https://127.0.0.1:%d/echo", port),
 		}
-		start := time.tick_now()
 		code, output, ok := h3e_execute(post[:])
-		elapsed := time.tick_since(start)
 		testing.expectf(t, ok && code == 0 && output == "200", "%v POST: %d %s", p, code, output)
-		testing.expectf(t, elapsed < 10 * time.Second, "%v: the body went without waiting out the client's timer (%v)", p, elapsed)
 		echoed, read_error := os.read_entire_file_from_path(echoed_path, context.temp_allocator)
 		testing.expectf(t, read_error == nil && string(echoed) == string(upload), "%v echoed the body (%d bytes)", p, len(echoed))
 	}
