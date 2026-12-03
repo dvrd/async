@@ -38,6 +38,7 @@ CLIENT_DEFAULT_MAX_QUEUED	const	1024
 CLIENT_DEFAULT_TIMEOUT	const	30 * time.Second
 CLIENT_NO_DEADLINE	const	Deadline{at = max(i64), epoch = 0}
 CODING_DEFAULT_GZIP_LEVEL	const	6
+CODING_DEFAULT_MAX_ENCODERS	const	16
 CODING_ONE_SHOT_MAX_INPUT	const	1 << 20
 Capacity	alias	rt.Capacity
 Cert_Pool	alias	tls_api.Cert_Pool
@@ -56,6 +57,7 @@ Coding	alias	http_api.Content_Coding
 Coding_Decode_Error	alias	compress_api.Decode_Error
 Coding_Decode_Result	alias	compress_api.Decode_Result
 Coding_Decode_Status	alias	compress_api.Decode_Status
+Coding_Limit	struct	struct
 Config	alias	rt.Config
 Connecting_Socket	alias	rt.Connecting_Socket
 Connection_Executor	struct	struct
@@ -367,7 +369,8 @@ close_connect	alias	rt.close_connect
 close_dns	alias	rt.close_dns
 close_dns_connect	alias	rt.close_dns_connect
 close_stream	alias	rt.close_stream
-coding_encode_smaller	proc	proc(coding: Coding, input: []u8, allocator: mem.Allocator, best := false) -> []u8
+coding_encode_smaller	proc	proc(coding: Coding, input: []u8, allocator: mem.Allocator, best := false, limit: ^Coding_Limit = nil) -> []u8
+coding_limit_active	proc	proc(l: ^Coding_Limit) -> int
 coding_negotiate	proc	proc(accept_encoding: string, offered := bit_set[Coding]{.Gzip, .Brotli}) -> Coding
 coding_token	alias	http_api.content_coding_token
 connect_bound_endpoint	alias	rt.connect_bound_endpoint

@@ -8,6 +8,7 @@ package async
 import "base:runtime"
 import "core:compress/deflate"
 import "core:mem"
+import "core:sync"
 import compress_api "compress"
 import http_api "http"
 
@@ -42,11 +43,16 @@ coding_negotiate :: proc(accept_encoding: string, offered := bit_set[Coding]{.Gz
 // The codec's scratch comes from allocator as well and is freed before the
 // call returns: up to about 3.2 MiB for Brotli and 530 KiB for gzip, so a
 // gauged or budgeted allocator, such as request_allocator, counts the whole
-// encoding. An arena keeps the scratch until it is reset.
-coding_encode_smaller :: proc(coding: Coding, input: []u8, allocator: mem.Allocator, best := false) -> []u8 {
-	if allocator.procedure == nil || len(input) == 0 || len(input) > CODING_ONE_SHOT_MAX_INPUT {
+// encoding. An arena keeps the scratch until it is reset. With limit the
+// call holds a place in it while it encodes, and returns nil when it is full.
+coding_encode_smaller :: proc(coding: Coding, input: []u8, allocator: mem.Allocator, best := false, limit: ^Coding_Limit = nil) -> []u8 {
+	if allocator.procedure == nil || len(input) == 0 || len(input) > CODING_ONE_SHOT_MAX_INPUT || coding == .Identity {
 		return nil
 	}
+	if coding_limit_acquire(limit) != nil {
+		return nil
+	}
+	defer coding_limit_release(limit)
 	scratch := allocator
 	packed: [dynamic]u8
 	failed: bool
@@ -72,6 +78,54 @@ coding_encode_smaller :: proc(coding: Coding, input: []u8, allocator: mem.Alloca
 	return result
 }
 
+// The encoders a Coding_Limit admits at once when max_encoders is zero.
+CODING_DEFAULT_MAX_ENCODERS :: 16
+
+// Caps how many encoders run at once: each Body_Encoder from init to destroy
+// and each coding_encode_smaller call while it encodes, which hold up to a few
+// MiB of codec state each. Share one among every task and worker that encodes,
+// such as one per server, and do not move it while an encoder holds it.
+Coding_Limit :: struct {
+	// Negative is refused. Zero is CODING_DEFAULT_MAX_ENCODERS.
+	max_encoders: int,
+	_active:      int,
+}
+
+// The encoders that hold a place in l now.
+coding_limit_active :: proc(l: ^Coding_Limit) -> int {
+	if l == nil {
+		return 0
+	}
+	return sync.atomic_load(&l._active)
+}
+
+// Takes a place in l: .Capacity when it is full, .Invalid_Config for a
+// negative maximum. A nil l admits everything.
+@(private)
+coding_limit_acquire :: proc(l: ^Coding_Limit) -> Error {
+	if l == nil {
+		return nil
+	}
+	if l.max_encoders < 0 {
+		return General_Error.Invalid_Config
+	}
+	most := l.max_encoders if l.max_encoders > 0 else CODING_DEFAULT_MAX_ENCODERS
+	if sync.atomic_add(&l._active, 1) >= most {
+		sync.atomic_sub(&l._active, 1)
+		return .Capacity
+	}
+	return nil
+}
+
+@(private)
+coding_limit_release :: proc(l: ^Coding_Limit) {
+	if l == nil {
+		return
+	}
+	left := sync.atomic_sub(&l._active, 1)
+	assert(left > 0)
+}
+
 // The gzip level a Body_Encoder_Config takes when it leaves gzip_level zero.
 CODING_DEFAULT_GZIP_LEVEL :: 6
 
@@ -91,6 +145,10 @@ Body_Encoder_Config :: struct {
 	// an encoder may be created on one task and stepped from an offload
 	// worker).
 	allocator:  mem.Allocator,
+	// The cap the encoder counts against, borrowed: it holds a place from
+	// init to destroy, and init returns .Capacity when the cap is full. Nil
+	// is no cap.
+	limit:      ^Coding_Limit,
 }
 
 // A streaming gzip or brotli encoder. Write input, pull output, finish:
@@ -110,13 +168,15 @@ Body_Encoder :: struct {
 	_gzip:      ^compress_api.Deflate_Encoder,
 	_brotli:    ^compress_api.Brotli_Stream_Encoder,
 	_allocator: mem.Allocator,
+	_limit:     ^Coding_Limit,
 }
 
 // .Already_Initialized for an encoder not destroyed since its last init, which
-// is left as it was; .Invalid_Config for Identity, a negative max_output or a
-// gzip_level outside 0-10; the allocator's mem.Allocator_Error (.Out_Of_Memory
-// when it gave none) when the state cannot be allocated. Any other failure
-// leaves e zero.
+// is left as it was; .Invalid_Config for Identity, a negative max_output, a
+// gzip_level outside 0-10 or a limit with a negative maximum; .Capacity when
+// the limit is full; the allocator's mem.Allocator_Error (.Out_Of_Memory when
+// it gave none) when the state cannot be allocated. Any other failure leaves
+// e zero.
 body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Error {
 	if e == nil {
 		return General_Error.Invalid_Config
@@ -124,14 +184,27 @@ body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Erro
 	if e._gzip != nil || e._brotli != nil {
 		return General_Error.Already_Initialized
 	}
-	if config.max_output < 0 || config.gzip_level < 0 || config.gzip_level > 10 {
+	if config.max_output < 0 || config.gzip_level < 0 || config.gzip_level > 10 || config.coding == .Identity {
 		return General_Error.Invalid_Config
 	}
 	e^ = {}
+	if error := coding_limit_acquire(config.limit); error != nil {
+		return error
+	}
 	allocator := config.allocator
 	if allocator.procedure == nil {
 		allocator = runtime.heap_allocator()
 	}
+	if error := body_encoder_state(e, config, allocator); error != nil {
+		coding_limit_release(config.limit)
+		return error
+	}
+	e._coding, e._allocator, e._limit = config.coding, allocator, config.limit
+	return {}
+}
+
+@(private)
+body_encoder_state :: proc(e: ^Body_Encoder, config: Body_Encoder_Config, allocator: mem.Allocator) -> Error {
 	switch config.coding {
 	case .Gzip:
 		encoder, allocation := new(compress_api.Deflate_Encoder, allocator)
@@ -158,7 +231,6 @@ body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Erro
 	case .Identity:
 		return General_Error.Invalid_Config
 	}
-	e._coding, e._allocator = config.coding, allocator
 	return {}
 }
 
@@ -292,6 +364,9 @@ body_encoder_destroy :: proc(e: ^Body_Encoder) {
 	}
 	if e._brotli != nil {
 		free(e._brotli, e._allocator)
+	}
+	if e._gzip != nil || e._brotli != nil {
+		coding_limit_release(e._limit)
 	}
 	e^ = {}
 }

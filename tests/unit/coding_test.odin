@@ -95,6 +95,60 @@ body_encoder_init_checks_its_config :: proc(t: ^testing.T) {
 	}
 }
 
+// A Coding_Limit admits max_encoders at once: past it body_encoder_init is
+// .Capacity and coding_encode_smaller encodes nothing; a destroyed encoder
+// gives its place back. A negative maximum is refused.
+@(test)
+coding_limit_refuses_encoders_past_its_maximum :: proc(t: ^testing.T) {
+	pattern := "abcdefgh"
+	text: [4096]u8
+	for &b, i in text {
+		b = pattern[i % len(pattern)]
+	}
+	allocator := runtime.heap_allocator()
+	limit := Coding_Limit {
+		max_encoders = 2,
+	}
+	first, second, third: Body_Encoder
+	testing.expect_value(t, body_encoder_init(&first, {coding = .Gzip, limit = &limit}), nil)
+	testing.expect_value(t, body_encoder_init(&second, {coding = .Brotli, limit = &limit}), nil)
+	testing.expect_value(t, coding_limit_active(&limit), 2)
+	testing.expect_value(t, body_encoder_init(&third, {coding = .Gzip, limit = &limit}), Error(.Capacity))
+	testing.expect(t, third == {})
+	testing.expect(t, coding_encode_smaller(.Gzip, text[:], allocator, limit = &limit) == nil, "a one-shot encode past the limit encodes nothing")
+	testing.expect_value(t, coding_limit_active(&limit), 2)
+
+	body_encoder_destroy(&first)
+	testing.expect_value(t, coding_limit_active(&limit), 1)
+	encoded := coding_encode_smaller(.Gzip, text[:], allocator, limit = &limit)
+	testing.expect(t, encoded != nil, "a one-shot encode under the limit encodes")
+	delete(encoded, allocator)
+	testing.expect_value(t, coding_limit_active(&limit), 1)
+	testing.expect_value(t, body_encoder_init(&third, {coding = .Gzip, limit = &limit}), nil)
+	body_encoder_destroy(&second)
+	body_encoder_destroy(&third)
+	testing.expect_value(t, coding_limit_active(&limit), 0)
+
+	// Zero is the default maximum.
+	unset: Coding_Limit
+	encoders: [CODING_DEFAULT_MAX_ENCODERS + 1]Body_Encoder
+	for &e in encoders[:CODING_DEFAULT_MAX_ENCODERS] {
+		testing.expect_value(t, body_encoder_init(&e, {coding = .Brotli, limit = &unset}), nil)
+	}
+	testing.expect_value(t, body_encoder_init(&encoders[CODING_DEFAULT_MAX_ENCODERS], {coding = .Brotli, limit = &unset}), Error(.Capacity))
+	for &e in encoders {
+		body_encoder_destroy(&e)
+	}
+	testing.expect_value(t, coding_limit_active(&unset), 0)
+
+	negative := Coding_Limit {
+		max_encoders = -1,
+	}
+	testing.expect_value(t, body_encoder_init(&first, {coding = .Gzip, limit = &negative}), Error(General_Error.Invalid_Config))
+	testing.expect(t, coding_encode_smaller(.Gzip, text[:], allocator, limit = &negative) == nil)
+	testing.expect_value(t, coding_limit_active(&negative), 0)
+}
+
 // An allocator that answers an allocation with no memory and no error.
 coding_test_nil_allocator :: proc(
 	_: rawptr,
