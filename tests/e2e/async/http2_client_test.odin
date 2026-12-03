@@ -120,13 +120,19 @@ h2c_cancel :: proc(data: rawptr) -> async.Resume_Result {
 H2C_Ended :: struct {
 	failure:       async.Error,
 	peer_code:     u32,
+	// h2_client_sent_code: the code of the client's own GOAWAY.
+	sent_code:     u32,
 	not_processed: bool,
 	debug_len:     int,
 	debug_head:    [8]u8,
 }
 
 h2c_ended :: proc(c: ^async.H2_Client) -> H2C_Ended {
-	ended := H2C_Ended{failure = async.h2_client_failure(c), peer_code = async.h2_client_peer_code(c)}
+	ended := H2C_Ended {
+		failure   = async.h2_client_failure(c),
+		peer_code = async.h2_client_peer_code(c),
+		sent_code = async.h2_client_sent_code(c),
+	}
 	debug := async.h2_client_peer_debug(c)
 	ended.debug_len = len(debug)
 	copy(ended.debug_head[:], debug)
@@ -2351,6 +2357,8 @@ H2C_Script_Run :: struct {
 	head:          bool,
 	// The first fetch's upload goes with content_length -1.
 	unknown_length: bool,
+	// What the client said once it retired (H2C.final).
+	final:         H2C_Ended,
 }
 
 h2c_script_step :: proc(h: ^H2C) -> bool {
@@ -2384,6 +2392,7 @@ h2c_script_run :: proc(
 	run.again = again
 	client := new(H2C, runtime.heap_allocator())
 	h2c_run(t, &r, client, port, config, h2c_script_step, run)
+	run.final = client.final
 	thread.join(peer.worker)
 	thread.destroy(peer.worker)
 	net.close(listener)
@@ -2684,7 +2693,12 @@ h2c_script_fetches :: proc(t: ^testing.T, peer: ^H2C_Script, fetches: []H2C_Fetc
 
 // The flood budgets hold on the client too (RFC 9113 section 10.5): a server
 // that sends 300 PINGs, past the client's unproductive budget, loses the
-// connection with ENHANCE_YOUR_CALM, and the exchange fails.
+// connection with ENHANCE_YOUR_CALM, and the exchange fails. The code is the
+// client's own record of its GOAWAY (h2_client_sent_code). The peer's copy
+// is checked only when it arrived: the client closes reading the peer out
+// for one second at most (STREAM_CLOSE_LINGER), and a peer the loaded host
+// did not run meanwhile can lose the GOAWAY to the reset that ends the
+// connection, whether it reads as it floods (it does) or after.
 @(test)
 h2_client_ends_a_ping_flood :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2694,7 +2708,11 @@ h2_client_ends_a_ping_flood :: proc(t: ^testing.T) {
 	h2c_script_run(t, &peer, &run, nil, false)
 	f := &run.first
 	testing.expectf(t, f.done && (f.error != nil || f.begin_error != nil), "the exchange: %v %v", f.end, f.failure)
-	testing.expect_value(t, peer.goaway_code, u32(0xb))
+	log.infof("a ping flood: the client sent %d, its failure %v; the peer read %d GOAWAY(s), code %d", run.final.sent_code, run.final.failure, peer.goaways, peer.goaway_code)
+	testing.expect_value(t, run.final.sent_code, u32(async.H2_Error_Code.Enhance_Your_Calm))
+	if peer.goaways > 0 {
+		testing.expect_value(t, peer.goaway_code, u32(async.H2_Error_Code.Enhance_Your_Calm))
+	}
 	h2c_fetch_free(f)
 }
 
