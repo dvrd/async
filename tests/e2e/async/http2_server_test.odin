@@ -59,6 +59,7 @@ H2E_Route :: enum {
 	// (http2_output_rate_test.odin).
 	Four,
 	Four_Free,
+	Sixty_Four,
 	// Server-sent events: the head and one event, H2E_App.quiet of silence
 	// (a worker's Deferred), a second event and the end
 	// (http2_response_idle_test.odin).
@@ -279,6 +280,8 @@ h2e_route :: proc(path: string) -> H2E_Route {
 		return .Four
 	case "/four-free":
 		return .Four_Free
+	case "/sixty-four":
+		return .Sixty_Four
 	case "/events":
 		return .Events
 	case "/poll":
@@ -503,7 +506,7 @@ h2e_runtime :: proc(r: ^async.Runtime) {
 // Starts the response: an exchange with one content-type field.
 h2e_respond :: proc(server: ^async.H2_Server, request: ^async.H2_Request, q: ^H2E_Req, status: int, length: i64) -> bool {
 	method := http.Method.HEAD if request.method == "HEAD" else http.Method.GET
-	if async.exchange_init(&q.x, method, {}, q.allocator) != nil {
+	if async.exchange_init(&q.x, method, {max_body_bytes = max(length, 0)}, q.allocator) != nil {
 		return false
 	}
 	headers := []http.Header{{"Content-Type", "application/octet-stream"}}
@@ -779,6 +782,12 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			}
 		}
 		_ = h2e_submit(q, H2O_FOUR, nil)
+	case .Sixty_Four:
+		if !q.responded && !h2e_respond(server, request, q, 200, H2O_SIXTY_FOUR) {
+			return .Done
+		}
+
+		_ = h2e_submit(q, H2O_SIXTY_FOUR, nil)
 	case .Defer:
 		if !q.deferring {
 			producer, error := async.h2_request_defer(server, request.id)
