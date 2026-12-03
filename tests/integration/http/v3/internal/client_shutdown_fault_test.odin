@@ -13,13 +13,16 @@ package http3
 // is answered. reject: a GOAWAY of 0 rejects the POST in flight; the client
 // reports it rejected, does not replay it, and the next request goes out on a
 // new connection. graceful: the client's own GOAWAY reaches the server and
-// the connection ends with H3_NO_ERROR.
+// the connection ends with H3_NO_ERROR, closed by whichever end found its
+// side done first.
 
+import "core:fmt"
 import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import "shared:async/quic"
 import "shared:async/tls"
 
 Goaway_Fault :: enum {
@@ -189,6 +192,20 @@ goaway_lane_close :: proc(pool: ^Pool) -> (code: u64, application, closed: bool)
 	return
 }
 
+// The close the lane's connection received from the server, read before the
+// pool frees it.
+goaway_lane_peer_close :: proc(pool: ^Pool) -> (code: u64, application, closed: bool) {
+	for slot in pool.slots {
+		if slot.used && slot.client != nil {
+			if c, a, done := quic.peer_close(&slot.client.transport); done {
+				return c, a, true
+			}
+		}
+	}
+
+	return
+}
+
 @(test)
 h3_client_goaway_faults :: proc(t: ^testing.T) {
 
@@ -299,23 +316,49 @@ h3_client_goaway_faults :: proc(t: ^testing.T) {
 			pool_drain(pool)
 			deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 
+			// Both ends drain: the server answers the client's GOAWAY with its
+			// own, and whichever end finds its side done first closes with
+			// H3_NO_ERROR. Which one that is depends on how the two threads
+			// are scheduled, and either close ends the connection gracefully.
+			peer_code: u64
+			peer_application, peer_closed: bool
+
 			for pool_pending(pool) && time.diff(time.now(), deadline) > 0 {
+				if c, a, done := goaway_lane_peer_close(pool); done {
+					peer_code, peer_application, peer_closed = c, a, done
+				}
+
 				_ = pool_maintain(pool, deadline)
 
 				if c, a, done := goaway_lane_close(pool); done {
 					code, application, closed = c, a, done
 				}
+
+				if c, a, done := goaway_lane_peer_close(pool); done {
+					peer_code, peer_application, peer_closed = c, a, done
+				}
 			}
 
 			testing.expectf(t, !pool_pending(pool), "%v: the pool did not drain", fault)
+			lane_state: string
+			for slot in pool.slots {
+				if slot.used && slot.client != nil {
+					c := slot.client
+					lane_state = fmt.tprintf("dead=%v phase=%v close_started=%v err=%v reason=%s", c.dead, c.transport.phase, c.shutdown.close_started, c.err, string(c.reason_buf[:c.reason_len]))
+				}
+			}
 			testing.expectf(
 				t,
-				closed && application && code == 0x100,
-				"%v: closed=%v application=%v code=0x%x",
+				closed && application && code == 0x100 || peer_closed && peer_application && peer_code == 0x100,
+				"%v: sent closed=%v application=%v code=0x%x, received closed=%v application=%v code=0x%x; lane %s",
 				fault,
 				closed,
 				application,
 				code,
+				peer_closed,
+				peer_application,
+				peer_code,
+				lane_state,
 			)
 			// The server reads the last datagrams when its thread next runs.
 			for until := time.tick_now(); !sync.atomic_load(&s.client_goaway) && time.tick_since(until) < E2E_EXCHANGE_WAIT; {
