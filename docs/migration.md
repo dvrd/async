@@ -14,6 +14,10 @@ Since the handshake deadline takes in queued input first, `tls.Server_Async_Conn
 
 Over TLS, `stream_write` and `stream_write_parts` handed the plaintext to the engine, and the record was sealed and offered to the socket only at the task's next `stream_drive` or `stream_wait`. A task that wrote and then waited on something other than its Stream (a timer, a Deferred) left the record unsent. Both calls now seal the record and offer it to the socket before they return, as a TCP write does; what the socket refuses still goes out as the task drives and waits on the Stream. **Hosts check:** nothing to change; when that work made progress, the task's next `stream_wait` returns at once (one extra immediate yield) instead of waiting.
 
+### An HTTP/3 server takes a transiently failed receive again
+
+The HTTP/3 listener and a standalone connection (`live_step`) took a receive that failed with `.Interrupted` or `.Insufficient_Resources` (a signal, the kernel short of buffers under memory pressure) for an empty socket: the listener's turn ended short of its datagrams, and the hold on the connections' timers was dropped while their peers' datagrams still waited. Such a receive is now tried again, up to `RECEIVE_RETRIES` (4) times. **Hosts check:** nothing.
+
 ### An HTTP/3 client lane reads its socket before it judges its idle timer and deadline
 
 An HTTP/3 client lane judged its idle timer and its request deadline before it read its socket. A lane whose thread was not run past its idle period was ended with `.Deadline` ("idle timeout") even when the server's PINGs or its response had arrived in time and waited to be read. Each turn now takes in the datagrams already queued, at most `PHASE_RECEIVE_BACKLOG` and without waiting, before it judges them, as the server's connections do; the transport's idle timer waits meanwhile (`quic.Connection.idle_hold`). A server that sends nothing still ends the lane at its idle timeout. **Hosts check:** nothing; an acknowledgement that waited through such a stall is an RTT sample as long as the stall, so the lane's idle period (three PTOs) can grow after one.

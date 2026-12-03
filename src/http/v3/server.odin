@@ -932,6 +932,58 @@ live_prepare :: proc(state: ^Live) -> bool {
 	return true
 }
 
+when ODIN_TEST {
+	// A receive failure a test injects on its own thread (udp_receive): the
+	// receive after receive_fault_after real ones fails with it, once.
+	@(thread_local)
+	receive_fault: net.UDP_Recv_Error
+	@(thread_local)
+	receive_fault_after: int
+}
+
+// One receive. A test may inject a failure (receive_fault).
+udp_receive_once :: proc(socket: net.UDP_Socket, buf: []u8) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
+	when ODIN_TEST {
+		if receive_fault != nil {
+			if receive_fault_after == 0 {
+				fault := receive_fault
+				receive_fault = nil
+				return 0, {}, {}, fault
+			}
+			receive_fault_after -= 1
+		}
+	}
+
+	return net.recv_udp_metadata(socket, buf)
+}
+
+// How many times a receive that a transient failure interrupted is tried
+// again (udp_receive).
+RECEIVE_RETRIES :: 4
+
+// A receive failure that says nothing about the socket: a signal, or the
+// kernel short of buffers for the datagram or its control data (memory
+// pressure). The socket may still hold datagrams.
+receive_transient :: proc(e: net.UDP_Recv_Error) -> bool {
+	return e == .Interrupted || e == .Insufficient_Resources
+}
+
+// One datagram from socket. A receive a transient failure interrupts
+// (receive_transient) is tried again, up to RECEIVE_RETRIES times: taken as
+// an empty socket, it ended a listener's turn short of its datagrams and
+// dropped the hold on the connections' timers (live_hold) while their peers'
+// datagrams still waited, so a deadline could be judged before them.
+udp_receive :: proc(socket: net.UDP_Socket, buf: []u8) -> (n: int, from: net.Endpoint, metadata: net.UDP_Metadata, e: net.UDP_Recv_Error) {
+	for _ in 0 ..= RECEIVE_RETRIES {
+		n, from, metadata, e = udp_receive_once(socket, buf)
+		if !receive_transient(e) {
+			return
+		}
+	}
+
+	return
+}
+
 // A receive that found nothing to read before the socket's receive timeout.
 // The fork reports an expired SO_RCVTIMEO as EAGAIN, which is .Would_Block,
 // and only ETIMEDOUT as .Timeout; a signal is .Interrupted. Each is a quiet
@@ -970,7 +1022,7 @@ live_step :: proc(state: ^Live) -> bool {
 	// datagrams in a row. A step that takes a datagram holds them
 	// (phase_hold): more of the peer's may wait behind it.
 	buf: [4096]u8
-	n, from, metadata, rerr := net.recv_udp_metadata(state.socket, buf[:])
+	n, from, metadata, rerr := udp_receive(state.socket, buf[:])
 
 	if receive_idle(rerr) {
 		state.receive_run = 0
@@ -3282,7 +3334,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 
 	context.allocator = s.allocator
 	packet: [4096]u8
-	n, from, metadata, e := net.recv_udp_metadata(s.socket, packet[:])
+	n, from, metadata, e := udp_receive(s.socket, packet[:])
 	now := time.now()
 	consumed = e == nil || n > 0
 	s.receive_run = s.receive_run + 1 if consumed else 0

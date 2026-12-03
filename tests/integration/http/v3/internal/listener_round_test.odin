@@ -13,7 +13,7 @@ Round_Probe :: struct {
 }
 
 @(private)
-round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool) {
+round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, fault: net.UDP_Recv_Error = nil, fault_after := 0) {
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
 	listener := new(Listener)
@@ -78,6 +78,10 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool) {
 		batch_test_queue_settled(sender, listener.socket, port, []u8{0}, queued)
 	}
 
+	if fault != nil {
+		receive_fault, receive_fault_after = fault, fault_after
+	}
+	defer receive_fault = nil
 	assert(listener_step(listener))
 	testing.expect_value(t, probe.calls, 1)
 	expected := max(0, queued - 32)
@@ -94,6 +98,18 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool) {
 @(test)
 h3_listener_nonselected_output_is_serviced_before_ingress_drains :: proc(t: ^testing.T) {
 	round_test_nonselected(t, 40, false)
+}
+
+// A receive that a transient failure interrupts (a signal, the kernel short
+// of buffers for the datagram's control data under memory pressure) says
+// nothing about whether the socket is empty: the turn tries it again and
+// still takes its 32 datagrams before it serves the connections. Before, the
+// failure ended the turn as an empty socket would, one datagram short.
+@(test)
+h3_listener_turn_outlasts_a_transient_receive_failure :: proc(t: ^testing.T) {
+	for fault in ([]net.UDP_Recv_Error{.Insufficient_Resources, .Interrupted}) {
+		round_test_nonselected(t, 40, false, fault, 31)
+	}
 }
 
 @(test)
