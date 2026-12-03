@@ -1439,7 +1439,7 @@ client_trailers_follow_the_response_over_http2 :: proc(t: ^testing.T) {
 // An HTTP/3 server that is not the facade: the capsule's listener on a worker
 // thread, which can answer with trailers (the facade cannot).
 UC_H3_Peer :: struct {
-	listener: http3.Listener,
+	listener: http3.Server,
 	worker:   ^thread.Thread,
 	stop:     bool,
 	store:    ^async.Certificate,
