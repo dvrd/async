@@ -192,22 +192,23 @@ e2e_lane_is_replaced_after_the_server_idle_timeout :: proc(t: ^testing.T) {
 	// A lane the server let go stays in the pool until the client's own idle
 	// period, max(negotiated, 3 x PTO), runs out: with an RTT estimate that a
 	// loaded host inflated, that is well after the server's (1500 ms against
-	// 400 ms measured). It goes then.
-	used := 0
+	// 400 ms measured). It goes then. A dead lane's slot stays marked used
+	// until a request takes it, so the live lanes are counted.
+	alive := 0
 	lanes_until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 
 	for {
 		_ = pool_maintain(pool, time.time_add(time.now(), 50 * time.Millisecond))
-		used, _ = e2e_lanes(pool)
+		_, alive = e2e_lanes(pool)
 
-		if used <= 1 || time.diff(time.now(), lanes_until) <= 0 {
+		if alive <= 1 || time.diff(time.now(), lanes_until) <= 0 {
 			break
 		}
 
 		time.sleep(25 * time.Millisecond)
 	}
 
-	testing.expectf(t, used <= 1, "%d lanes in use for one origin", used)
+	testing.expectf(t, alive <= 1, "%d live lanes for one origin", alive)
 }
 
 // The pool's first live lane as the client sees its idle lifetime: the base
