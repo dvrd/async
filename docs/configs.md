@@ -311,11 +311,16 @@ The same holds on the other deadlines judged during a handshake:
 - a TLS dial (`Dial_Config.deadline`): the client drives its handshake with
   the server's flight already in its socket before it fails the dial, and a
   handshake that completed is never failed for completing past the deadline;
-- HTTP/3 (`H3_Listener_Config.handshake_timeout`, `Live_Config` and the idle
-  timeout): a connection reads its socket before it judges the handshake
-  deadline and the idle timer, and while the socket keeps giving datagrams
-  (up to `PHASE_RECEIVE_BACKLOG` in a row) those timers wait, as the request
-  phase deadlines do;
+- an HTTP/3 server connection (`H3_Listener_Config.handshake_timeout`,
+  `Live_Config` and the idle timeout): a connection reads its socket before
+  it judges the handshake deadline and the idle timer, and while the socket
+  keeps giving datagrams those timers wait, as the request phase deadlines
+  do. The count of datagrams in a row (at most `PHASE_RECEIVE_BACKLOG`) is
+  kept per socket, not per connection: on a listener's socket, which its
+  connections share, any connection's datagrams hold every connection's
+  timers, and past the count none waits until the socket is found empty.
+  The HTTP/3 client is outside the rule: a lane judges its deadline and its
+  idle timer before it reads;
 - a websocket session (`idle_timeout`, `frame_timeout`, `message_timeout`,
   `write_timeout`, the close timeout): each step reads what the tunnel holds
   before it judges the deadlines.
