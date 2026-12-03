@@ -332,24 +332,42 @@ DNS_Run :: struct {
 	runtime:     Runtime,
 	task:        Task,
 	fake:        DNS_Fake,
+	listener:    net.TCP_Socket,
+	listening:   bool,
 	status:      DNS_Status,
 	finished:    time.Tick,
 	done:        int,
 }
 
 // next, when set, is a second nameserver the query asks after the fake one.
+// With tcp the fake also listens over TCP, on a port free for both protocols.
 dns_run_begin :: proc(
 	s: ^DNS_Run,
 	family: DNS_Family,
 	attempt: time.Duration,
 	delay: time.Duration = 0,
 	next: ^DNS_Fake = nil,
+	tcp := false,
 ) -> bool {
-	fake, ok := dns_fake_open()
-	if !ok {
+	for _ in 0 ..< 64 {
+		fake, ok := dns_fake_open()
+		if !ok {
+			return false
+		}
+		if !tcp {
+			s.fake = fake
+			break
+		}
+		s.listener, s.listening = dns_fake_tcp_listen(&fake)
+		if s.listening {
+			s.fake = fake
+			break
+		}
+		net.close(fake.socket)
+	}
+	if s.fake == {} {
 		return false
 	}
-	s.fake = fake
 	assert(init(&s.runtime, {workers = 1, task_capacity = 1, io_capacity = 2}) == nil)
 	s.ids = {1, 2, 3, 4}
 	s.task = Task {
@@ -429,6 +447,9 @@ dns_run_end :: proc(t: ^testing.T, s: ^DNS_Run, ok: bool) {
 	}
 	destroy(&s.runtime)
 	net.close(s.fake.socket)
+	if s.listening {
+		net.close(s.listener)
+	}
 }
 
 dns_run_results :: proc(s: ^DNS_Run) -> []net.Endpoint {
@@ -1210,15 +1231,12 @@ dns_truncated_family_asks_again_over_tcp_while_the_other_answers :: proc(t: ^tes
 		testing.set_fail_timeout(t, 20 * time.Second)
 		s := new(DNS_Run)
 		defer free(s)
-		if !dns_run_begin(s, .Both_A_First, 2 * time.Second, time.Second) {
+		if !dns_run_begin(s, .Both_A_First, 2 * time.Second, time.Second, tcp = true) {
 			testing.fail_now(t, "no fake nameserver")
 		}
-		listener, listening := dns_fake_tcp_listen(&s.fake)
-		defer if listening {
-			net.close(listener)
-		}
+		listener := s.listener
 		a, aaaa, again: DNS_Fake_Question
-		ok := listening && dns_run_questions(s, &a, &aaaa)
+		ok := dns_run_questions(s, &a, &aaaa)
 		ok = ok && dns_fake_answer(&s.fake, &aaaa, 0, false, 0x8380)
 		client: net.TCP_Socket
 		accepted := false
@@ -1267,15 +1285,12 @@ dns_udp_answer_is_read_while_the_other_familys_tcp_answer_holds_rx :: proc(t: ^t
 		testing.set_fail_timeout(t, 20 * time.Second)
 		s := new(DNS_Run)
 		defer free(s)
-		if !dns_run_begin(s, .Both_A_First, 2 * time.Second, 200 * time.Millisecond) {
+		if !dns_run_begin(s, .Both_A_First, 2 * time.Second, 200 * time.Millisecond, tcp = true) {
 			testing.fail_now(t, "no fake nameserver")
 		}
-		listener, listening := dns_fake_tcp_listen(&s.fake)
-		defer if listening {
-			net.close(listener)
-		}
+		listener := s.listener
 		a, aaaa, again: DNS_Fake_Question
-		ok := listening && dns_run_questions(s, &a, &aaaa)
+		ok := dns_run_questions(s, &a, &aaaa)
 		ok = ok && dns_fake_answer(&s.fake, &aaaa, 0, false, 0x8380)
 		client: net.TCP_Socket
 		accepted := false
@@ -1318,15 +1333,12 @@ dns_both_families_over_tcp_read_their_answers_one_at_a_time :: proc(t: ^testing.
 		testing.set_fail_timeout(t, 20 * time.Second)
 		s := new(DNS_Run)
 		defer free(s)
-		if !dns_run_begin(s, .Both_A_First, 2 * time.Second, time.Second) {
+		if !dns_run_begin(s, .Both_A_First, 2 * time.Second, time.Second, tcp = true) {
 			testing.fail_now(t, "no fake nameserver")
 		}
-		listener, listening := dns_fake_tcp_listen(&s.fake)
-		defer if listening {
-			net.close(listener)
-		}
+		listener := s.listener
 		a, aaaa: DNS_Fake_Question
-		ok := listening && dns_run_questions(s, &a, &aaaa)
+		ok := dns_run_questions(s, &a, &aaaa)
 		ok = ok && dns_fake_answer(&s.fake, &a, 0, false, 0x8380) && dns_fake_answer(&s.fake, &aaaa, 0, false, 0x8380)
 		// Both families connect, in either order: again[0] is AAAA's question.
 		clients: [2]net.TCP_Socket
@@ -1401,15 +1413,12 @@ dns_failed_tcp_answer_moves_to_the_next_server :: proc(t: ^testing.T) {
 				testing.fail_now(t, "no second fake nameserver")
 			}
 			defer net.close(next.socket)
-			if !dns_run_begin(s, .A_Only, 2 * time.Second, 0, &next) {
+			if !dns_run_begin(s, .A_Only, 2 * time.Second, 0, &next, tcp = true) {
 				testing.fail_now(t, "no fake nameserver")
 			}
-			listener, listening := dns_fake_tcp_listen(&s.fake)
-			defer if listening {
-				net.close(listener)
-			}
+			listener := s.listener
 			first, again, second: DNS_Fake_Question
-			ok := listening && dns_fake_receive(&s.fake, &first)
+			ok := dns_fake_receive(&s.fake, &first)
 			ok = ok && dns_fake_answer(&s.fake, &first, 0, false, 0x8380)
 			client: net.TCP_Socket
 			accepted := false
@@ -1457,15 +1466,12 @@ dns_tcp_answer_ignores_tc_and_is_truncated_only_past_rx :: proc(t: ^testing.T) {
 		for oversize in ([]bool{false, true}) {
 			s := new(DNS_Run)
 			defer free(s)
-			if !dns_run_begin(s, .A_Only, 2 * time.Second) {
+			if !dns_run_begin(s, .A_Only, 2 * time.Second, tcp = true) {
 				testing.fail_now(t, "no fake nameserver")
 			}
-			listener, listening := dns_fake_tcp_listen(&s.fake)
-			defer if listening {
-				net.close(listener)
-			}
+			listener := s.listener
 			first, again: DNS_Fake_Question
-			ok := listening && dns_fake_receive(&s.fake, &first)
+			ok := dns_fake_receive(&s.fake, &first)
 			ok = ok && dns_fake_answer(&s.fake, &first, 0, false, 0x8380)
 			client: net.TCP_Socket
 			accepted := false
@@ -1512,15 +1518,12 @@ dns_close_and_cancel_close_a_family_on_tcp :: proc(t: ^testing.T) {
 		for by_task in ([]bool{false, true}) {
 			s := new(DNS_Run)
 			defer free(s)
-			if !dns_run_begin(s, .A_Only, 2 * time.Second) {
+			if !dns_run_begin(s, .A_Only, 2 * time.Second, tcp = true) {
 				testing.fail_now(t, "no fake nameserver")
 			}
-			listener, listening := dns_fake_tcp_listen(&s.fake)
-			defer if listening {
-				net.close(listener)
-			}
+			listener := s.listener
 			a, again: DNS_Fake_Question
-			ok := listening && dns_fake_receive(&s.fake, &a) && dns_fake_answer(&s.fake, &a, 0, false, 0x8380)
+			ok := dns_fake_receive(&s.fake, &a) && dns_fake_answer(&s.fake, &a, 0, false, 0x8380)
 			client: net.TCP_Socket
 			accepted := false
 			if ok {
