@@ -8,7 +8,7 @@ package http3
 // request its server never processed because the lane turned out to be gone.
 //
 // Nothing here waits for a timer to run out. The server's connection is made
-// to idle-expire at its next step (e2e_idle_server_forget), as when the
+// to idle-expire at once (e2e_idle_server_forget), as when the
 // server's idle timer runs ahead of the client's by a one-way delay, which a
 // loaded host stretches; and the client's lane is made to idle-expire at the
 // moment the test chooses (e2e_idle_lane_expire), from a cancel callback the
@@ -22,15 +22,25 @@ import "core:time"
 
 E2E_IDLE_REUSE_TIMEOUT :: 30 * time.Second
 
-// Makes the server's connections idle-expire at its next step: it lets them
-// go without telling the client. Returns once the server holds none,
-// E2E_EXCHANGE_WAIT as the hang guard.
+// Makes the server's connections idle-expire now: they let go without
+// telling the client, and the listener frees them at its next step. Returns
+// once the server holds none, E2E_EXCHANGE_WAIT as the hang guard. The
+// transport's timer is run here, under the lock, rather than left to the
+// next step: the listener takes the datagrams its socket still holds before
+// it judges an idle timer (quic.Connection.idle_hold), and one the client
+// sent before (an acknowledgement) would keep the connection, which then
+// went on talking to a lane the test takes for forgotten.
 e2e_idle_server_forget :: proc(t: ^testing.T, f: ^E2E) -> bool {
 	sync.lock(&f.lock)
 	for peer in f.listener.peers {
 		if peer != nil && !peer.dead {
 			peer.transport.idle.last_activity = transport_now() - 120_000
 			peer.idle.last_activity = transport_now() - 120_000
+			if peer.adopted {
+				peer.transport.idle_hold = false
+				expired := quic.idle_tick(&peer.transport, transport_now())
+				assert(expired)
+			}
 		}
 	}
 	sync.unlock(&f.lock)
