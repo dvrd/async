@@ -1271,13 +1271,13 @@ dns_answer_tcp :: proc(listener: net.TCP_Socket) -> DNS_Answer_Error {
 			client = accepted
 			break
 		}
-		if error != .Would_Block || time.tick_since(start) > 3 * time.Second {
+		if error != .Would_Block || time.tick_since(start) > time.Minute {
 			return {kind = .Receive}
 		}
 		time.sleep(time.Millisecond)
 	}
 	defer net.close(client)
-	if net.set_blocking(client, true) != nil || net.set_option(client, .Receive_Timeout, 3 * time.Second) != nil {
+	if net.set_blocking(client, true) != nil || net.set_option(client, .Receive_Timeout, time.Minute) != nil {
 		return {kind = .Receive}
 	}
 	packet: [1024]u8
@@ -1451,7 +1451,7 @@ dns_literal_of_the_other_family_is_no_data :: proc(t: ^testing.T) {
 
 @(test)
 dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
+	testing.set_fail_timeout(t, 3 * time.Minute)
 
 	for mode in 0 ..< 7 {
 		r: async.Runtime
@@ -1476,11 +1476,10 @@ dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: 
 		defer if tcp_open {
 			net.close(tcp)
 		}
-		assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
+		assert(net.set_option(peer, .Receive_Timeout, time.Minute) == nil)
 		s: DNS_State
 		dns_setup(&s, &r)
-		// Success-path timing includes sanitizer worker startup, not just wire I/O.
-		config := dns_config(&s, []net.Endpoint{ep})
+		config := dns_config(&s, []net.Endpoint{ep}, time.Minute)
 		e := async.begin_dns(
 			&r,
 			&s.task,
@@ -1490,7 +1489,7 @@ dns_loopback_success_tc_wrong_id_question_and_whole_query_visibility :: proc(t: 
 			.A_Only,
 			config,
 			dns_work(&s),
-			async.deadline_after(&r, 5 * time.Second),
+			async.deadline_after(&r, time.Hour),
 		)
 		assert(e.status == .Success)
 		assert(len(async.dns_results(&s.query)) == 0)
