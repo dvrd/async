@@ -3408,9 +3408,9 @@ extended_client_detach :: proc(c: ^Client, failure := Client_Error.None, keep :=
 	}
 }
 
-// A tunnel its lane's clean close detached with data still to read:
-// client_connect_poll and client_connect_step report nothing until
-// connect_read has taken it.
+// A tunnel its lane's clean close detached with data or its peer's FIN still
+// to read: client_connect_poll and client_connect_step report nothing until
+// connect_read has handed over the data and the End.
 client_connect_draining :: proc(t: ^Client_Connect) -> bool {
 	return(
 		t.owner == nil &&
@@ -3418,7 +3418,7 @@ client_connect_draining :: proc(t: ^Client_Connect) -> bool {
 		t.ready &&
 		!t.stream.cancelled &&
 		!t.stream.failed &&
-		t.stream.input_n > 0 \
+		(t.stream.input_n > 0 || t.stream.remote_fin && !t.stream.end_read) \
 	)
 }
 
@@ -3464,6 +3464,11 @@ client_connect_step :: proc(t: ^Client_Connect, deadline: time.Time) -> Client_E
 	client_connect_lane_timer(c)
 
 	if !client_pump(c) {
+		// A clean close this pass took in left the tunnel what it received.
+		if client_connect_draining(t) {
+			return .None
+		}
+
 		return c.err
 	}
 
@@ -4117,6 +4122,8 @@ Connect_Stream :: struct {
 	input_n, output_n, output_at:                                 int,
 	remote_fin, local_fin, fin_sent, cancelled, failed, accepted: bool,
 	app_done, dropped:                                            bool,
+	// connect_read has reported End.
+	end_read:                                                     bool,
 	// The peer's RESET_STREAM error code, once it reset the stream: on a
 	// client tunnel cancelled is set then too; a server tunnel sees it in the
 	// resume that follows the reset. A server tunnel that the client's
@@ -4158,6 +4165,7 @@ connect_read :: proc(s: ^Connect_Stream, dst: []u8) -> (int, Connect_IO_Status) 
 	}
 
 	if s.remote_fin {
+		s.end_read = true
 		return 0, .End
 	}
 

@@ -1751,3 +1751,23 @@ client_request_acknowledged_note_latches_the_acknowledgement :: proc(t: ^testing
 	client_lane_lost(c)
 	testing.expect(t, c.lost, "the lane is lost")
 }
+
+// A tunnel its lane's clean close detached with only the peer's FIN left is
+// not reported closed until connect_read has handed over the End.
+@(test)
+client_connect_step_lets_a_clean_close_s_end_be_read :: proc(t: ^testing.T) {
+	later := time.time_add(time.now(), time.Minute)
+	tunnel: Client_Connect
+	tunnel.ready = true
+	tunnel.error = .Peer_Closed
+	tunnel.stream.accepted = true
+	tunnel.stream.remote_fin = true
+	testing.expect_value(t, client_connect_step(&tunnel, later), Client_Error.None)
+	testing.expect_value(t, client_connect_step(&tunnel, later), Client_Error.None)
+
+	buffer: [8]u8
+	n, status := connect_read(&tunnel.stream, buffer[:])
+	testing.expect_value(t, n, 0)
+	testing.expect_value(t, status, Connect_IO_Status.End)
+	testing.expect_value(t, client_connect_step(&tunnel, later), Client_Error.Cancelled)
+}

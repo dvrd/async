@@ -428,3 +428,88 @@ e2e_tunnel_lane_outlives_a_stalled_pass :: proc(t: ^testing.T) {
 	after := e2e_tunnel_run(tunnel, 200, 200, false, false, sent_base = 200, received_base = 200)
 	testing.expect(t, after.received == 200 && after.bad_at < 0, "the tunnel echoes after the stalled pass")
 }
+
+// Closes every established connection of the listener cleanly, once one of
+// them has sent the FIN of a request stream whole.
+e2e_close_after_fin_hook :: proc(f: ^E2E) {
+	closed := cast(^bool)f.hook_data
+	fin_sent := false
+
+	for c in f.listener.peers {
+		p := live_of(c)
+
+		if p == nil || !p.adopted || p.dead {
+			continue
+		}
+
+		for &b in p.transport.bufs {
+			if b.used && b.id & 3 == 0 && b.fin && b.sent >= b.n {
+				fin_sent = true
+			}
+		}
+	}
+
+	if !fin_sent {
+		return
+	}
+
+	for c in f.listener.peers {
+		p := live_of(c)
+
+		if p == nil || !p.adopted || p.dead {
+			continue
+		}
+
+		live_close_notify(p, .H3_No_Error)
+		_ = udp_flush(p.socket, &p.pending_output)
+	}
+
+	sync.atomic_store(closed, true)
+	f.hook = nil
+}
+
+// The server ends a tunnel with its FIN, then closes the connection cleanly,
+// both before the client turns again (as a draining server does once its FIN
+// is acknowledged, and the acknowledgement and the close can meet in one
+// client pass): one pass takes in the FIN and the close, and the tunnel
+// reports its End, not the close.
+@(test)
+e2e_tunnel_end_survives_a_clean_close_in_the_same_pass :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	x: E2E_Tunnel_Fixture
+
+	if !e2e_tunnel_fixture(t, &x) {
+		return
+	}
+
+	defer e2e_tunnel_fixture_end(&x)
+	tunnel := new(Client_Connect)
+	defer free(tunnel)
+
+	if !testing.expect_value(t, e2e_tunnel_open(x.f, x.pool, "/tunnel/echo", tunnel), Client_Error.None) {
+		return
+	}
+
+	echoed := e2e_tunnel_run(tunnel, 200, 200, false, false)
+	testing.expect(t, echoed.received == 200 && echoed.bad_at < 0, "the tunnel echoed")
+
+	closed := false
+	sync.lock(&x.f.lock)
+	x.f.hook, x.f.hook_data = e2e_close_after_fin_hook, &closed
+	sync.unlock(&x.f.lock)
+	finished := client_connect_finish(tunnel, time.time_add(time.now(), E2E_EXCHANGE_WAIT))
+	testing.expect_value(t, finished, Client_Error.None)
+
+	// A hang guard: the server's FIN and close follow the client's FIN.
+	began := time.tick_now()
+
+	for !sync.atomic_load(&closed) && time.tick_since(began) < E2E_EXCHANGE_WAIT {
+		time.sleep(time.Millisecond)
+	}
+
+	testing.expect(t, sync.atomic_load(&closed), "the server closed after its FIN")
+
+	ended := e2e_tunnel_run(tunnel, 0, 0, false, true)
+	testing.expectf(t, ended.error == .None && ended.ended && ended.received == 0, "the tunnel's end: %v ended %v read %v", ended.error, ended.ended, ended.read_status)
+	client_connect_detach(tunnel)
+}
