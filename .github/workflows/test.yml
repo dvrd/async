@@ -124,9 +124,11 @@ jobs:
       - name: Run the suites
         run: |
           uname -a; nproc; sysctl net.ipv4.tcp_wmem net.ipv4.tcp_rmem net.core.wmem_max net.core.rmem_max net.ipv4.tcp_moderate_rcvbuf || true
-          for i in 1 2 3; do
-            WEBTOOLS_SHARED="$RUNNER_TEMP/shared" ODIN="$GITHUB_WORKSPACE/odin/odin" task test:odin -- --package async --e2e -- -define:ODIN_TEST_NAMES=async_e2e.h2_server_ends_an_outbound_flood_its_peer_never_reads || true
-          done
+          nstat -n
+          (for k in $(seq 1 240); do sleep 0.5; echo "SS $k"; ss -tmoin state established '( sport > :1024 and dport > :1024 )' 2>/dev/null | grep -A2 -E "^tcp +[0-9]+ +[0-9]{5,}|^tcp +[0-9]{5,}" | head -12; done) &
+          WEBTOOLS_SHARED="$RUNNER_TEMP/shared" ODIN="$GITHUB_WORKSPACE/odin/odin" task test:odin -- --package async --e2e -- -define:ODIN_TEST_NAMES=async_e2e.h2_server_ends_an_outbound_flood_its_peer_never_reads || true
+          echo NSTAT; nstat -a | grep -i -E "drop|prune|collapse|zero|backlog|probe|ofo|rcvq|memory|pressure" || true
+          kill %1 || true
 
   # Every suite of the facades and of every layer under them (the
   # decoders of untrusted bytes in compress, http, http/hpack, http/v1 and
