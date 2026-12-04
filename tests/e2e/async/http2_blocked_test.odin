@@ -297,6 +297,14 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 			config.response_idle_timeout = time.Second
 			config.idle_timeout = time.Second
 		}
+		// The server's send buffer is the unified server's. Linux grows a
+		// socket's own from 16 KiB up to 4 MiB (tcp_wmem), and each time it
+		// grew it took another write the client never read, which ended the
+		// write stall: the PINGs ended the connection 10 s after the flood
+		// stalled or not at all, and the requests filled the first 16 KiB
+		// before the refusals spent the budget, so the stall ended them
+		// instead.
+		app.send_buffer = async.SERVER_SEND_BUFFER
 		h2e_app_start(&app, &r, config)
 		p := h2i_dial(app.port)
 		_ = net.set_option(p.socket, .Receive_Buffer_Size, 4096)
