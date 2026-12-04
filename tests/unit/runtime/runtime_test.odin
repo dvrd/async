@@ -72,6 +72,37 @@ measured_reserve_reports_actual_copies_and_coherent_occupancy :: proc(t: ^testin
 	assert(destroy(&r) == nil)
 }
 
+@(test)
+reserve_grows_the_timer_heap_so_every_task_can_sleep :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 2, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	tasks: [8]Task
+	base := reactor_now(&r.reactor) + i64(time.Hour)
+	offsets := [?]i64{8, 1, 5, 2, 7, 3, 6, 4}
+
+	for &task, i in tasks[:2] {
+		task.io_head = -1
+		assert(reactor_sleep(&r.reactor, &task, base + offsets[i]) == .Pending)
+	}
+	assert(reserve(&r, {tasks = 8, io = 1}) == nil)
+	testing.expect_value(t, len(r.reactor.timer_heap), 8)
+
+	for &task, i in tasks[2:] {
+		task.io_head = -1
+		assert(reactor_sleep(&r.reactor, &task, base + offsets[i + 2]) == .Pending)
+	}
+	testing.expect_value(t, r.reactor.timer_count, 8)
+
+	for offset in i64(1) ..= 8 {
+		sync.lock(&r.reactor.mu)
+		soonest := r.reactor.timer_heap[0]
+		remove_timer_locked(&r.reactor, soonest)
+		sync.unlock(&r.reactor.mu)
+		testing.expect_value(t, soonest.timer_deadline, base + offset)
+	}
+}
+
 Metrics_Test_Allocator :: struct {
 	backing:                       mem.Allocator,
 	runtime:                       ^Runtime,
@@ -122,7 +153,7 @@ metrics_test_allocate :: proc(
 
 @(test)
 measured_growth_includes_locked_allocator_and_free_work_and_atomic_failure :: proc(t: ^testing.T) {
-	for fail_at in 0 ..= 3 {
+	for fail_at in 0 ..= 4 {
 		r: Runtime
 		p := Metrics_Test_Allocator {
 			backing    = context.allocator,
@@ -144,7 +175,7 @@ measured_growth_includes_locked_allocator_and_free_work_and_atomic_failure :: pr
 			testing.expect(t, error == nil && metrics.changed)
 			testing.expect(
 				t,
-				metrics.allocation_ns >= 3 * i64(time.Millisecond) && metrics.free_ns >= 3 * i64(time.Millisecond),
+				metrics.allocation_ns >= 4 * i64(time.Millisecond) && metrics.free_ns >= 4 * i64(time.Millisecond),
 			)
 		} else {
 			testing.expect(t, error == .Out_Of_Memory && !metrics.changed && metrics.before == metrics.after)

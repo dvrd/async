@@ -880,6 +880,7 @@ reserve_internal :: proc(r: ^Runtime, requested: Capacity, metrics: ^Reserve_Met
 
 Capacity_Storage :: struct {
 	ready:      []^Task,
+	timer_heap: []^Task,
 	slots:      []Waiter,
 	free_slots: []int,
 }
@@ -891,6 +892,14 @@ capacity_storage_allocate :: proc(r: ^Runtime, requested: Capacity, staged: ^Cap
 		staged.ready, err = make([]^Task, requested.tasks, r.allocator)
 		if err != nil {
 			return err
+		}
+
+		// Every registered task may sleep at once, so the timer heap holds as many.
+		if r.reactor.enabled {
+			staged.timer_heap, err = make([]^Task, requested.tasks, r.allocator)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -927,6 +936,11 @@ capacity_storage_commit :: proc(r: ^Runtime, staged: ^Capacity_Storage, metrics:
 		s.head = 0
 	}
 
+	if staged.timer_heap != nil {
+		copy(staged.timer_heap, rx.timer_heap[:rx.timer_count])
+		rx.timer_heap, staged.timer_heap = staged.timer_heap, rx.timer_heap
+	}
+
 	if staged.slots != nil {
 		old_count := len(rx.slots)
 
@@ -952,6 +966,7 @@ capacity_storage_commit :: proc(r: ^Runtime, staged: ^Capacity_Storage, metrics:
 
 capacity_storage_free :: proc(staged: ^Capacity_Storage, allocator: mem.Allocator) {
 	delete(staged.ready, allocator)
+	delete(staged.timer_heap, allocator)
 	delete(staged.slots, allocator)
 	delete(staged.free_slots, allocator)
 }
@@ -991,7 +1006,7 @@ Runtime_Snapshot :: struct {
 	task_capacity, io_capacity:                                       int,
 	registered_tasks, retiring_tasks, ready_tasks, running_callbacks: int,
 	io_reserved, workers_configured:                                  int,
-	// Actual currently owned backing for ready/IO/free-index/worker-pointer
+	// Actual currently owned backing for ready/timer/IO/free-index/worker-pointer
 	// arrays, excluding Runtime/Task payloads, OS allocations and allocator cache.
 	bookkeeping_storage_bytes:                                        u64,
 }
@@ -1026,6 +1041,7 @@ runtime_snapshot :: proc(r: ^Runtime) -> (Runtime_Snapshot, Error) {
 		io_reserved = len(rx.slots) - rx.free_count,
 		workers_configured = len(s.threads),
 		bookkeeping_storage_bytes = u64(len(s.ready)) * u64(size_of(^Task)) +
+		u64(len(rx.timer_heap)) * u64(size_of(^Task)) +
 		u64(len(rx.slots)) * u64(size_of(Waiter)) +
 		u64(len(rx.free_slots)) * u64(size_of(int)) +
 		u64(len(s.threads)) * u64(size_of(^thread.Thread)) +
