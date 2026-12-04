@@ -306,17 +306,33 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 			config.response_idle_timeout = time.Second
 			config.idle_timeout = time.Second
 		}
-		// The server's send buffer is the unified server's. Linux grows a
-		// socket's own from 16 KiB up to 4 MiB (tcp_wmem), and each time it
-		// grew it took another write the client never read, which ended the
-		// write stall: the PINGs ended the connection 10 s after the flood
-		// stalled or not at all, and the requests filled the first 16 KiB
-		// before the refusals spent the budget, so the stall ended them
-		// instead.
-		app.send_buffer = async.SERVER_SEND_BUFFER
+		// The client never reads, so its receive queue fills, and on Linux 7.0
+		// a full queue stops the client's own flood: the next segment from
+		// the server fails the queue's memory check (PROTO_MEM), the client
+		// takes its window back, and it then drops every later segment from
+		// the server, ACKs included, as out of window
+		// (TCP_INVALID_SEQUENCE), so it never learns its data was received
+		// and backs off retransmitting it. The server, which read everything
+		// that reached it, has nothing to write and waits for input, which
+		// only the 10 s frame deadline or the idle timeout ends.
+		//
+		// So the server's write must be refused before that. The PING
+		// acknowledgements are small segments, whose overhead fills any
+		// receive queue long before its window, so their row gives the server
+		// the smallest send buffer: what the server still answers after the
+		// client stops does not fit, and the write stalls. The requests' row
+		// needs room for the responses that spend the client's window before
+		// the refusals spend the budget: the unified server's send buffer,
+		// and a client queue that holds a whole loopback segment (64 KiB, as
+		// the kernel doubles it), which then fills only past the budget.
+		if requests {
+			app.send_buffer = async.SERVER_SEND_BUFFER
+		} else {
+			app.send_buffer = 4096
+		}
 		h2e_app_start(&app, &r, config)
 		p := h2i_dial(app.port)
-		_ = net.set_option(p.socket, .Receive_Buffer_Size, 4096)
+		_ = net.set_option(p.socket, .Receive_Buffer_Size, 64 * 1024 if requests else 4096)
 		// A send that times out asks whether the connection ended.
 		_ = net.set_option(p.socket, .Send_Timeout, 100 * time.Millisecond)
 		assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS))
