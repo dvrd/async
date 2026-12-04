@@ -231,6 +231,9 @@ h2_server_blocked_tls_output_waits :: proc(t: ^testing.T) {
 	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")
 }
 
+dbg_server: ^async.H2_Server
+dbg_tick, dbg_began: time.Tick
+
 // Sends frame whole for the flood, through send timeouts, until the
 // connection retired (retired set) or the socket failed: false then. last is
 // when an octet last went out.
@@ -245,6 +248,10 @@ h2b_flood_send :: proc(p: ^H2I_Raw, frame: string, app: ^H2E_App, last: ^time.Ti
 		#partial switch error {
 		case .None:
 		case .Timeout, .Would_Block, .Interrupted:
+			if dbg_server != nil && time.tick_since(dbg_tick) >= 250 * time.Millisecond {
+				dbg_tick = time.tick_now()
+				h2b_debug("blocked", dbg_server, p, -1, dbg_began)
+			}
 			if sync.sema_wait_with_timeout(&app.retired, time.Millisecond) {
 				retired^ = true
 				return false
@@ -356,7 +363,8 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 		peak := 0
 		stalled := time.tick_now()
 		retired := false
-		dbg_server := h2e_first_server(&app, 2 * time.Second)
+		dbg_server = h2e_first_server(&app, 2 * time.Second)
+		dbg_began = began
 		dbg_last := time.tick_now()
 		for !retired && time.tick_since(began) < 60 * time.Second {
 			if time.tick_since(dbg_last) >= 500 * time.Millisecond {
