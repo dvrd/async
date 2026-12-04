@@ -1,9 +1,11 @@
 name: Release async
 
+# A release pull request's merge commit reaching main. Not pull_request_target:
+# GitHub refuses that trigger on public repositories by default, and a run it
+# refuses fails at startup without publishing anything.
 on:
-  pull_request_target:
+  push:
     branches: [main]
-    types: [closed]
 
 permissions:
   contents: write
@@ -11,9 +13,8 @@ permissions:
 jobs:
   publish:
     if: >-
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.head.ref == 'develop' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      startsWith(github.event.head_commit.message, 'Merge pull request #') &&
+      contains(github.event.head_commit.message, format(' from {0}/develop', github.repository_owner))
     concurrency:
       group: async-main-releases
       cancel-in-progress: false
@@ -28,7 +29,7 @@ jobs:
       - name: Publish the version that the merged commits produce
         env:
           GH_TOKEN: ${{ github.token }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          MERGE_SHA: ${{ github.sha }}
         shell: bash
         run: |
           set -euo pipefail
