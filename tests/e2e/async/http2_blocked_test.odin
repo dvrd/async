@@ -72,6 +72,15 @@ h2b_quiet_second :: proc(server: ^async.H2_Server, client: net.TCP_Socket) -> (r
 	}
 }
 
+// Reads until the client has taken more of the response: the server can
+// write again, and the write stall it was in ends.
+h2b_read_more :: proc(p: ^H2I_Raw, began: time.Tick) {
+	seen := p.data
+	for p.data == seen && !p.eof && time.tick_since(began) < 60 * time.Second {
+		h2i_pump(p)
+	}
+}
+
 @(test)
 h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -85,7 +94,9 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 	// h2e_app_stop waits for the close it also bounds: each phase waits for
 	// a quiet second, and on a loaded host a stall bound passed while the
 	// test waited ended the connection (streams_open 0). The client reads a
-	// frame between the phases, so each starts a stall of its own.
+	// frame before each phase after the first, so each starts a stall of its
+	// own: two phases on one stall took 7 s under the address sanitizer, and
+	// the bound cut the connection in the middle of the second.
 	app.send_buffer = async.SERVER_SEND_BUFFER
 	h2e_app_start(&app, &r, {idle_timeout = time.Minute, response_rate_grace = time.Minute, response_timeout = 8 * time.Second})
 
@@ -120,10 +131,7 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 		testing.expectf(t, resumes < 20 && passes < 40, "%d resumes, %d passes in 1 s while the output was blocked", resumes, passes)
 	}
 	// One more frame read: the server writes again and its stall starts over.
-	seen := p.data
-	for p.data == seen && !p.eof && time.tick_since(began) < 60 * time.Second {
-		h2i_pump(p)
-	}
+	h2b_read_more(p, began)
 	// An upload on a second stream while the output stays blocked: the
 	// handler reads it, so the server owes WINDOW_UPDATEs it cannot queue.
 	// Nothing can change until the client reads either.
@@ -138,6 +146,7 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 		testing.expectf(t, resumes < 20 && passes < 40, "%d resumes, %d passes in 1 s with credit owed", resumes, passes)
 	}
 	assert(h2i_send(p, h2b_data(3, nil, true)))
+	h2b_read_more(p, began)
 	// Shut down while still blocked: the GOAWAY waits behind the output too,
 	// and nothing changes until the client reads. The engine reported a
 	// little work on every feed with nothing to read, which the connection
