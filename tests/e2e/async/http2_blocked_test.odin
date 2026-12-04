@@ -12,6 +12,7 @@ import "core:log"
 import "core:mem"
 import "core:net"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -255,6 +256,29 @@ h2b_flood_send :: proc(p: ^H2I_Raw, frame: string, app: ^H2E_App, last: ^time.Ti
 	return true
 }
 
+// h2i_dial with the window the client advertises held to window octets
+// before it connects: a window advertised in the SYN is never taken back.
+h2b_dial :: proc(port: int, window: int) -> ^H2I_Raw {
+	fd := posix.socket(.INET, .STREAM)
+	assert(fd >= 0)
+	socket := net.TCP_Socket(fd)
+	_ = async.set_close_on_exec(socket)
+	e2e_tcp_small_window(socket, window)
+	address := posix.sockaddr_in {
+		sin_family = .INET,
+		sin_port   = u16be(port),
+		sin_addr   = {s_addr = u32be(0x7f000001)},
+	}
+	when ODIN_OS == .Darwin {
+		address.sin_len = size_of(address)
+	}
+	assert(posix.connect(fd, (^posix.sockaddr)(&address), size_of(address)) == .OK)
+	p := new(H2I_Raw, runtime.heap_allocator())
+	p.socket = socket
+	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
+	return p
+}
+
 // An outbound flood against a peer that never reads (RFC 9113 section 10.5:
 // credit withheld at the TCP layer): the peer sends PINGs, or GET requests
 // for a short body, as fast as the server takes them and reads nothing.
@@ -306,33 +330,17 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 			config.response_idle_timeout = time.Second
 			config.idle_timeout = time.Second
 		}
-		// The client never reads, so its receive queue fills, and on Linux 7.0
-		// a full queue stops the client's own flood: the next segment from
-		// the server fails the queue's memory check (PROTO_MEM), the client
-		// takes its window back, and it then drops every later segment from
-		// the server, ACKs included, as out of window
-		// (TCP_INVALID_SEQUENCE), so it never learns its data was received
-		// and backs off retransmitting it. The server, which read everything
-		// that reached it, has nothing to write and waits for input, which
-		// only the 10 s frame deadline or the idle timeout ends.
-		//
-		// So the server's write must be refused before that. The PING
-		// acknowledgements are small segments, whose overhead fills any
-		// receive queue long before its window, so their row gives the server
-		// the smallest send buffer: what the server still answers after the
-		// client stops does not fit, and the write stalls. The requests' row
-		// needs room for the responses that spend the client's window before
-		// the refusals spend the budget: the unified server's send buffer,
-		// and a client queue that holds a whole loopback segment (64 KiB, as
-		// the kernel doubles it), which then fills only past the budget.
-		if requests {
-			app.send_buffer = async.SERVER_SEND_BUFFER
-		} else {
-			app.send_buffer = 4096
-		}
+		// The client never reads, and its window is small from its SYN on, so
+		// the server's output soon waits on it (e2e_tcp_small_window: on
+		// Linux 7.0 a small receive buffer instead stopped the client's own
+		// flood, and the server, with nothing to write, waited for input
+		// until the 10 s frame deadline or the idle timeout). The requests'
+		// window holds the responses that spend the client's connection
+		// window, so the refusals then spend the budget before the output
+		// waits.
+		app.send_buffer = async.SERVER_SEND_BUFFER
 		h2e_app_start(&app, &r, config)
-		p := h2i_dial(app.port)
-		_ = net.set_option(p.socket, .Receive_Buffer_Size, 64 * 1024 if requests else 4096)
+		p := h2b_dial(app.port, 64 * 1024 if requests else 4096)
 		// A send that times out asks whether the connection ended.
 		_ = net.set_option(p.socket, .Send_Timeout, 100 * time.Millisecond)
 		assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS))
