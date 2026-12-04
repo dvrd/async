@@ -17,6 +17,7 @@ import "core:thread"
 import "core:time"
 import async "shared:async"
 import http2 "shared:async/http/v2"
+import art "shared:async/runtime"
 
 // HEADERS (END_HEADERS) for POST path on stream id.
 h2b_post :: proc(id: u32, path: string) -> string {
@@ -272,6 +273,18 @@ h2b_debug :: proc(tag: string, server: ^async.H2_Server, p: ^H2I_Raw, sent: int,
 	st := async.h2_server_stats(server)
 	es, _ := http2.connection_stats(&d.engine)
 	rp, _ := http2.connection_receive_progress(&d.engine)
+	{
+		sock := d.stream._socket
+		rr := sock._runtime
+		sync.lock(&rr.reactor.mu)
+		slot, _, lerr := art.lookup_socket_locked(sock)
+		if lerr == nil {
+			log.infof("DBG slot waiting=%v ready=%v expired=%v dl=%d srvq=%d task_state=%v", slot.waiting, slot.ready, slot.expired, slot.deadline_ns, e2e_tcp_queued(slot.socket), slot.task.state)
+		} else {
+			log.infof("DBG slot lookup %v", lerr)
+		}
+		sync.unlock(&rr.reactor.mu)
+	}
 	log.infof(
 		"DBG %s t=%v sent=%d cq=%d res=%d pass=%d wd=%v chg=%v frame_dl=%v ing=%d out_n=%d out_b=%d out_cap=%d ctl_b=%d borrowed=%v recv=%v frames=%d unprod=%d gone=%v closing=%v fed=%v",
 		tag, time.tick_since(began), sent, e2e_tcp_queued(p.socket), st.resumes, st.passes,
