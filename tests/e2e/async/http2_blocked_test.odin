@@ -16,6 +16,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import async "shared:async"
+import http2 "shared:async/http/v2"
 
 // HEADERS (END_HEADERS) for POST path on stream id.
 h2b_post :: proc(id: u32, path: string) -> string {
@@ -255,6 +256,24 @@ h2b_flood_send :: proc(p: ^H2I_Raw, frame: string, app: ^H2E_App, last: ^time.Ti
 	return true
 }
 
+h2b_debug :: proc(tag: string, server: ^async.H2_Server, p: ^H2I_Raw, sent: int, began: time.Tick) {
+	if server == nil {
+		log.infof("DBG %s t=%v sent=%d no server", tag, time.tick_since(began), sent)
+		return
+	}
+	d := &server._driver
+	st := async.h2_server_stats(server)
+	es, _ := http2.connection_stats(&d.engine)
+	rp, _ := http2.connection_receive_progress(&d.engine)
+	log.infof(
+		"DBG %s t=%v sent=%d cq=%d res=%d pass=%d wd=%v chg=%v frame_dl=%v ing=%d out_n=%d out_b=%d out_cap=%d ctl_b=%d borrowed=%v recv=%v frames=%d unprod=%d gone=%v closing=%v fed=%v",
+		tag, time.tick_since(began), sent, e2e_tcp_queued(p.socket), st.resumes, st.passes,
+		d.write_deadline.at != 0, d.stall.charged, d.frame_deadline.at != 0, d.ingress_len,
+		es.output_count, es.output_bytes, es.output_capacity, es.control_frame_bytes, es.output_borrowed,
+		rp.receiving, rp.frames, es.unproductive_left, d.peer_gone, d.closing, d.fed,
+	)
+}
+
 // An outbound flood against a peer that never reads (RFC 9113 section 10.5:
 // credit withheld at the TCP layer): the peer sends PINGs, or GET requests
 // for a short body, as fast as the server takes them and reads nothing.
@@ -337,7 +356,13 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 		peak := 0
 		stalled := time.tick_now()
 		retired := false
+		dbg_server := h2e_first_server(&app, 2 * time.Second)
+		dbg_last := time.tick_now()
 		for !retired && time.tick_since(began) < 60 * time.Second {
+			if time.tick_since(dbg_last) >= 500 * time.Millisecond {
+				dbg_last = time.tick_now()
+				h2b_debug("flood", dbg_server, p, sent, began)
+			}
 			frame := h2i_get(u32(2 * sent + 1), "/hello") if requests else H2I_PING
 			if !h2b_flood_send(p, frame, &app, &stalled, &retired) {
 				break
@@ -348,7 +373,12 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 				free_all(context.temp_allocator)
 			}
 		}
+		log.infof("DBG stalled at t=%v sent=%d", time.tick_diff(began, stalled), sent)
 		for !retired && time.tick_since(stalled) < 60 * time.Second {
+			if time.tick_since(dbg_last) >= 500 * time.Millisecond {
+				dbg_last = time.tick_now()
+				h2b_debug("wait", dbg_server, p, sent, began)
+			}
 			peak = max(peak, h2m_current(m))
 			retired = sync.sema_wait_with_timeout(&app.retired, 50 * time.Millisecond)
 		}
