@@ -226,6 +226,30 @@ us_shared_port :: proc() -> int {
 	return 0
 }
 
+// Completes producer from another thread once delay has passed since
+// started by the tick clock the handlers compare with. Not after a plain
+// time.sleep(delay): on Linux it sleeps on CLOCK_MONOTONIC, which NTP may run
+// up to 500 ppm fast against the CLOCK_MONOTONIC_RAW of tick_now, so a 36 s
+// sleep could end before 36 s of ticks had passed. The handler then saw its
+// time not yet come, returned .Waiting, and nothing woke it again.
+us_complete_after :: proc(producer: async.Deferred_Producer, started: time.Tick, delay: time.Duration) {
+	US_Completion :: struct {
+		producer: async.Deferred_Producer,
+		started:  time.Tick,
+		delay:    time.Duration,
+	}
+	job := new(US_Completion, runtime.heap_allocator())
+	job^ = {producer, started, delay}
+	thread.run_with_poly_data(job, proc(job: ^US_Completion) {
+		for elapsed := time.tick_since(job.started); elapsed < job.delay; elapsed = time.tick_since(job.started) {
+			time.sleep(job.delay - elapsed)
+		}
+		async.deferred_producer_complete(&job.producer)
+		async.deferred_producer_release(&job.producer)
+		free(job, runtime.heap_allocator())
+	})
+}
+
 us_runtime :: proc(r: ^async.Runtime) {
 	assert(async.init(r, {workers = 2, task_capacity = 64, io_capacity = 128}) == nil)
 	assert(async.start(r) == nil)
@@ -425,14 +449,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 			q.deferred = true
 			producer, error := async.request_defer(r)
 			assert(error == nil)
-			job := new(async.Deferred_Producer, runtime.heap_allocator())
-			job^ = producer
-			thread.run_with_poly_data(job, proc(job: ^async.Deferred_Producer) {
-				time.sleep(US_LATE_HEAD)
-				async.deferred_producer_complete(job)
-				async.deferred_producer_release(job)
-				free(job, runtime.heap_allocator())
-			})
+			us_complete_after(producer, q.started, US_LATE_HEAD)
 		}
 		if time.tick_since(q.started) < US_LATE_HEAD {
 			return .Waiting
@@ -444,14 +461,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 			app.deadline_error = async.response_deadline(w, async.deadline_after(app.r, 10 * time.Second))
 			producer, error := async.request_defer(r)
 			assert(error == nil)
-			job := new(async.Deferred_Producer, runtime.heap_allocator())
-			job^ = producer
-			thread.run_with_poly_data(job, proc(job: ^async.Deferred_Producer) {
-				time.sleep(US_POLL)
-				async.deferred_producer_complete(job)
-				async.deferred_producer_release(job)
-				free(job, runtime.heap_allocator())
-			})
+			us_complete_after(producer, q.started, US_POLL)
 		}
 		if time.tick_since(q.started) < US_POLL {
 			return .Waiting
@@ -462,14 +472,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 			q.deferred = true
 			producer, error := async.request_defer(r)
 			assert(error == nil)
-			job := new(async.Deferred_Producer, runtime.heap_allocator())
-			job^ = producer
-			thread.run_with_poly_data(job, proc(job: ^async.Deferred_Producer) {
-				time.sleep(US_SLOW)
-				async.deferred_producer_complete(job)
-				async.deferred_producer_release(job)
-				free(job, runtime.heap_allocator())
-			})
+			us_complete_after(producer, q.started, US_SLOW)
 		}
 		if time.tick_since(q.started) < US_SLOW {
 			// Woken before the worker finished: not the completion.
