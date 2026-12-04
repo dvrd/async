@@ -140,14 +140,7 @@ us_late_body :: proc(r: ^async.Server_Request, w: ^async.Server_Response, q: ^US
 		q.streaming = true
 		producer, error := async.request_defer(r)
 		assert(error == nil)
-		job := new(async.Deferred_Producer, runtime.heap_allocator())
-		job^ = producer
-		thread.run_with_poly_data(job, proc(job: ^async.Deferred_Producer) {
-			time.sleep(US_LATE_BODY)
-			async.deferred_producer_complete(job)
-			async.deferred_producer_release(job)
-			free(job, runtime.heap_allocator())
-		})
+		us_complete_after(producer, q.started, US_LATE_BODY)
 		return .Waiting
 	}
 	if time.tick_since(q.started) < US_LATE_BODY {

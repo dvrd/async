@@ -71,7 +71,7 @@ require :: proc(condition: bool, message: string) {
 // counting through a sleep, so a suite that was running when the lid closed
 // was killed as a timeout the moment the machine woke, with its slowest tests
 // "left undone". CLOCK_UPTIME_RAW stops during a sleep. Linux's
-// CLOCK_MONOTONIC, which time.tick_now reads there, already does.
+// CLOCK_MONOTONIC_RAW, which time.tick_now reads there, already does.
 when ODIN_OS == .Darwin {
 	AWAKE_CLOCK :: posix.Clock(8) // CLOCK_UPTIME_RAW
 }

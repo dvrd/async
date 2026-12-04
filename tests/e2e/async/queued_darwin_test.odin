@@ -13,3 +13,9 @@ e2e_tcp_queued :: proc(socket: net.TCP_Socket) -> int {
 
 	return int(n)
 }
+
+// Holds the window a TCP socket advertises to about window octets. macOS has
+// no window clamp, and its receive buffer sets the window.
+e2e_tcp_small_window :: proc(socket: net.TCP_Socket, window: int) {
+	assert(net.set_option(socket, .Receive_Buffer_Size, window) == nil)
+}

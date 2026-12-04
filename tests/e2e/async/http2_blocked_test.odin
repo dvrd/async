@@ -12,6 +12,7 @@ import "core:log"
 import "core:mem"
 import "core:net"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -72,6 +73,15 @@ h2b_quiet_second :: proc(server: ^async.H2_Server, client: net.TCP_Socket) -> (r
 	}
 }
 
+// Reads until the client has taken more of the response: the server can
+// write again, and the write stall it was in ends.
+h2b_read_more :: proc(p: ^H2I_Raw, began: time.Tick) {
+	seen := p.data
+	for p.data == seen && !p.eof && time.tick_since(began) < 60 * time.Second {
+		h2i_pump(p)
+	}
+}
+
 @(test)
 h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -85,7 +95,9 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 	// h2e_app_stop waits for the close it also bounds: each phase waits for
 	// a quiet second, and on a loaded host a stall bound passed while the
 	// test waited ended the connection (streams_open 0). The client reads a
-	// frame between the phases, so each starts a stall of its own.
+	// frame before each phase after the first, so each starts a stall of its
+	// own: two phases on one stall took 7 s under the address sanitizer, and
+	// the bound cut the connection in the middle of the second.
 	app.send_buffer = async.SERVER_SEND_BUFFER
 	h2e_app_start(&app, &r, {idle_timeout = time.Minute, response_rate_grace = time.Minute, response_timeout = 8 * time.Second})
 
@@ -120,10 +132,7 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 		testing.expectf(t, resumes < 20 && passes < 40, "%d resumes, %d passes in 1 s while the output was blocked", resumes, passes)
 	}
 	// One more frame read: the server writes again and its stall starts over.
-	seen := p.data
-	for p.data == seen && !p.eof && time.tick_since(began) < 60 * time.Second {
-		h2i_pump(p)
-	}
+	h2b_read_more(p, began)
 	// An upload on a second stream while the output stays blocked: the
 	// handler reads it, so the server owes WINDOW_UPDATEs it cannot queue.
 	// Nothing can change until the client reads either.
@@ -138,6 +147,7 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 		testing.expectf(t, resumes < 20 && passes < 40, "%d resumes, %d passes in 1 s with credit owed", resumes, passes)
 	}
 	assert(h2i_send(p, h2b_data(3, nil, true)))
+	h2b_read_more(p, began)
 	// Shut down while still blocked: the GOAWAY waits behind the output too,
 	// and nothing changes until the client reads. The engine reported a
 	// little work on every feed with nothing to read, which the connection
@@ -246,6 +256,29 @@ h2b_flood_send :: proc(p: ^H2I_Raw, frame: string, app: ^H2E_App, last: ^time.Ti
 	return true
 }
 
+// h2i_dial with the window the client advertises held to window octets
+// before it connects: a window advertised in the SYN is never taken back.
+h2b_dial :: proc(port: int, window: int) -> ^H2I_Raw {
+	fd := posix.socket(.INET, .STREAM)
+	assert(fd >= 0)
+	socket := net.TCP_Socket(fd)
+	_ = async.set_close_on_exec(socket)
+	e2e_tcp_small_window(socket, window)
+	address := posix.sockaddr_in {
+		sin_family = .INET,
+		sin_port   = u16be(port),
+		sin_addr   = {s_addr = u32be(0x7f000001)},
+	}
+	when ODIN_OS == .Darwin {
+		address.sin_len = size_of(address)
+	}
+	assert(posix.connect(fd, (^posix.sockaddr)(&address), size_of(address)) == .OK)
+	p := new(H2I_Raw, runtime.heap_allocator())
+	p.socket = socket
+	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
+	return p
+}
+
 // An outbound flood against a peer that never reads (RFC 9113 section 10.5:
 // credit withheld at the TCP layer): the peer sends PINGs, or GET requests
 // for a short body, as fast as the server takes them and reads nothing.
@@ -297,9 +330,17 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 			config.response_idle_timeout = time.Second
 			config.idle_timeout = time.Second
 		}
+		// The client never reads, and its window is small from its SYN on, so
+		// the server's output soon waits on it (e2e_tcp_small_window: on
+		// Linux 7.0 a small receive buffer instead stopped the client's own
+		// flood, and the server, with nothing to write, waited for input
+		// until the 10 s frame deadline or the idle timeout). The requests'
+		// window holds the responses that spend the client's connection
+		// window, so the refusals then spend the budget before the output
+		// waits.
+		app.send_buffer = async.SERVER_SEND_BUFFER
 		h2e_app_start(&app, &r, config)
-		p := h2i_dial(app.port)
-		_ = net.set_option(p.socket, .Receive_Buffer_Size, 4096)
+		p := h2b_dial(app.port, 64 * 1024 if requests else 4096)
 		// A send that times out asks whether the connection ended.
 		_ = net.set_option(p.socket, .Send_Timeout, 100 * time.Millisecond)
 		assert(h2i_send(p, H2I_PREFACE + H2I_SETTINGS))
