@@ -91,8 +91,9 @@ jobs:
         run: WEBTOOLS_SHARED="$RUNNER_TEMP/shared" ODIN="$GITHUB_WORKSPACE/odin/odin" task test
 
   # The same suites on Linux (epoll, io_uring through core:nbio). Ubuntu's curl
-  # has neither HTTP/3 nor the ws protocol, so those interop tests are declined
-  # with `none` and skip with a warning; everything else is strict (CI is set).
+  # has neither HTTP/3 nor the ws protocol, so the job builds one (OpenSSL 3.5,
+  # ngtcp2, nghttp3, curl; each pinned by SHA-256, cached by version) for the
+  # curl interop tests; CI is set, so a missing tool fails.
   # Ubuntu's libnghttp3 (0.8) predates the API the QPACK peer uses, so 1.x is
   # built from its release tarball.
   test-linux:
@@ -100,8 +101,12 @@ jobs:
     timeout-minutes: 60
     env:
       ASYNC_STRICT_ODIN: "1"
-      ASYNC_HTTP3_CURL: none
-      ASYNC_WS_CURL: none
+      OPENSSL_VERSION: 3.5.10
+      OPENSSL_SHA256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+      NGTCP2_VERSION: 1.26.0
+      NGTCP2_SHA256: 7804aa0fa1c39942ba322a90805824c37231f7675b08d0c3cc4332858a7b085e
+      CURL_VERSION: 8.23.0
+      CURL_SHA256: 8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
       NGHTTP3_VERSION: 1.19.0
       NGHTTP3_SHA256: 228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155
       TASK_VERSION: v3.40.1
@@ -149,6 +154,59 @@ jobs:
           make -j"$(nproc)"
           make install
           echo "ASYNC_NGHTTP3_PREFIX=$RUNNER_TEMP/nghttp3" >> "$GITHUB_ENV"
+
+      - name: Cache curl with HTTP/3 and ws
+        id: curl-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/curl-quic
+          key: curl-quic-${{ runner.os }}-${{ runner.arch }}-openssl-${{ env.OPENSSL_VERSION }}-ngtcp2-${{ env.NGTCP2_VERSION }}-nghttp3-${{ env.NGHTTP3_VERSION }}-curl-${{ env.CURL_VERSION }}
+
+      - name: Build curl with HTTP/3 and ws
+        if: steps.curl-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          P="$RUNNER_TEMP/curl-quic"
+          fetch() {
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/$1" "$2"
+            echo "$3  $RUNNER_TEMP/$1" | sha256sum -c -
+            tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/$1"
+          }
+          export PKG_CONFIG_PATH="$P/lib/pkgconfig:$ASYNC_NGHTTP3_PREFIX/lib/pkgconfig"
+
+          fetch openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz" "$OPENSSL_SHA256"
+          (
+            cd "$RUNNER_TEMP/openssl-$OPENSSL_VERSION"
+            ./Configure --prefix="$P" --libdir=lib no-shared no-tests
+            make -j"$(nproc)" build_libs
+            make install_dev
+          )
+
+          fetch ngtcp2.tar.xz "https://github.com/ngtcp2/ngtcp2/releases/download/v$NGTCP2_VERSION/ngtcp2-$NGTCP2_VERSION.tar.xz" "$NGTCP2_SHA256"
+          (
+            cd "$RUNNER_TEMP/ngtcp2-$NGTCP2_VERSION"
+            ./configure --prefix="$P" --enable-lib-only --with-openssl --disable-shared
+            make -j"$(nproc)"
+            make install
+          )
+
+          fetch curl.tar.xz "https://curl.se/download/curl-$CURL_VERSION.tar.xz" "$CURL_SHA256"
+          (
+            cd "$RUNNER_TEMP/curl-$CURL_VERSION"
+            ./configure --prefix="$P" --disable-shared --with-openssl="$P" --with-ngtcp2="$P" \
+              --with-nghttp3="$ASYNC_NGHTTP3_PREFIX" --with-nghttp2 --enable-websockets \
+              --without-libpsl --without-brotli --without-zstd --disable-docs --disable-manual
+            make -j"$(nproc)"
+            make install
+          )
+
+      - name: Use the curl with HTTP/3 and ws
+        run: |
+          curl_quic="$RUNNER_TEMP/curl-quic/bin/curl"
+          "$curl_quic" -V | grep -q HTTP3
+          "$curl_quic" -V | grep -qw ws
+          echo "ASYNC_HTTP3_CURL=$curl_quic" >> "$GITHUB_ENV"
+          echo "ASYNC_WS_CURL=$curl_quic" >> "$GITHUB_ENV"
 
       - name: Check curl supports HTTP/2
         run: curl -V | grep -q HTTP2
@@ -199,8 +257,12 @@ jobs:
     timeout-minutes: 60
     env:
       ASYNC_STRICT_ODIN: "1"
-      ASYNC_HTTP3_CURL: none
-      ASYNC_WS_CURL: none
+      OPENSSL_VERSION: 3.5.10
+      OPENSSL_SHA256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+      NGTCP2_VERSION: 1.26.0
+      NGTCP2_SHA256: 7804aa0fa1c39942ba322a90805824c37231f7675b08d0c3cc4332858a7b085e
+      CURL_VERSION: 8.23.0
+      CURL_SHA256: 8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
       NGHTTP3_VERSION: 1.19.0
       NGHTTP3_SHA256: 228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155
       TASK_VERSION: v3.40.1
@@ -248,6 +310,59 @@ jobs:
           make -j"$(nproc)"
           make install
           echo "ASYNC_NGHTTP3_PREFIX=$RUNNER_TEMP/nghttp3" >> "$GITHUB_ENV"
+
+      - name: Cache curl with HTTP/3 and ws
+        id: curl-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/curl-quic
+          key: curl-quic-${{ runner.os }}-${{ runner.arch }}-openssl-${{ env.OPENSSL_VERSION }}-ngtcp2-${{ env.NGTCP2_VERSION }}-nghttp3-${{ env.NGHTTP3_VERSION }}-curl-${{ env.CURL_VERSION }}
+
+      - name: Build curl with HTTP/3 and ws
+        if: steps.curl-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          P="$RUNNER_TEMP/curl-quic"
+          fetch() {
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/$1" "$2"
+            echo "$3  $RUNNER_TEMP/$1" | sha256sum -c -
+            tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/$1"
+          }
+          export PKG_CONFIG_PATH="$P/lib/pkgconfig:$ASYNC_NGHTTP3_PREFIX/lib/pkgconfig"
+
+          fetch openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz" "$OPENSSL_SHA256"
+          (
+            cd "$RUNNER_TEMP/openssl-$OPENSSL_VERSION"
+            ./Configure --prefix="$P" --libdir=lib no-shared no-tests
+            make -j"$(nproc)" build_libs
+            make install_dev
+          )
+
+          fetch ngtcp2.tar.xz "https://github.com/ngtcp2/ngtcp2/releases/download/v$NGTCP2_VERSION/ngtcp2-$NGTCP2_VERSION.tar.xz" "$NGTCP2_SHA256"
+          (
+            cd "$RUNNER_TEMP/ngtcp2-$NGTCP2_VERSION"
+            ./configure --prefix="$P" --enable-lib-only --with-openssl --disable-shared
+            make -j"$(nproc)"
+            make install
+          )
+
+          fetch curl.tar.xz "https://curl.se/download/curl-$CURL_VERSION.tar.xz" "$CURL_SHA256"
+          (
+            cd "$RUNNER_TEMP/curl-$CURL_VERSION"
+            ./configure --prefix="$P" --disable-shared --with-openssl="$P" --with-ngtcp2="$P" \
+              --with-nghttp3="$ASYNC_NGHTTP3_PREFIX" --with-nghttp2 --enable-websockets \
+              --without-libpsl --without-brotli --without-zstd --disable-docs --disable-manual
+            make -j"$(nproc)"
+            make install
+          )
+
+      - name: Use the curl with HTTP/3 and ws
+        run: |
+          curl_quic="$RUNNER_TEMP/curl-quic/bin/curl"
+          "$curl_quic" -V | grep -q HTTP3
+          "$curl_quic" -V | grep -qw ws
+          echo "ASYNC_HTTP3_CURL=$curl_quic" >> "$GITHUB_ENV"
+          echo "ASYNC_WS_CURL=$curl_quic" >> "$GITHUB_ENV"
 
       - name: Build the Odin compiler
         run: cd odin && ./build_odin.sh release
