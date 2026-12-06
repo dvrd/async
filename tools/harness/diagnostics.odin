@@ -180,6 +180,13 @@ vendor_main :: proc() {
 	held, error := net.dial_tcp_until({net.IP4_Loopback, port}, {_nsec = time.now()._nsec + 5 * i64(time.Second)})
 	require(error == nil, "held client setup"); defer net.close(held)
 	require(socket_deadline(held, now_ns() + 5 * i64(time.Second)), "held client deadline")
+	// One echoed byte proves the server accepted the connection: a connection
+	// still in the listener's backlog is reset when the listener closes, which
+	// says nothing about how the shutdown treats an accepted one.
+	probe: [1]u8 = {'x'}
+	require(wire_write(held, probe[:], now_ns() + 5 * i64(time.Second)), "held client write")
+	echoed, echo_error := net.recv_tcp(held, probe[:])
+	require(echoed == 1 && echo_error == nil, "held client echo")
 	child_send(c, "")
 	// Read while the server shuts down, before waiting for it to exit: once
 	// it has exited the OS has closed every socket it had, so a close seen
