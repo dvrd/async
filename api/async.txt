@@ -335,6 +335,7 @@ SERVER_ACCEPT_RETRY	const	100 * time.Millisecond
 SERVER_CLOSE_TIMEOUT	const	5 * time.Second
 SERVER_DEFAULT_BACKLOG	const	128
 SERVER_DEFAULT_HANDSHAKES	const	128
+SERVER_HANDSHAKE_EVICT_QUIET	alias	time.Second
 SERVER_LOAD_SHED	const	95
 SERVER_LOAD_STOP	const	98
 SERVER_SEND_BUFFER	const	512 * 1024
@@ -1248,7 +1249,9 @@ server_h2_handler	proc	proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) 
 server_h3_handler	proc	proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
 server_h3_handshake_admit	proc	proc(user: rawptr) -> bool
 server_h3_handshake_release	proc	proc(user: rawptr)
+server_handshake_evict	proc	proc(s: ^Server, victim: ^Server_Connection)
 server_handshake_release	proc	proc(conn: ^Server_Connection)
+server_handshake_victim	proc	proc(s: ^Server, now: time.Tick) -> ^Server_Connection
 server_limit_send_buffer	proc	proc(socket: net.TCP_Socket)
 server_load_admit	proc	proc(s: ^Server) -> bool
 server_load_reached	proc	proc(used, limit: i64, percent: int) -> bool

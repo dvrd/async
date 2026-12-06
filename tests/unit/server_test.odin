@@ -638,6 +638,67 @@ server_h3_handshakes_share_the_cap_and_the_memory_limit :: proc(t: ^testing.T) {
 	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed for the Initial")
 }
 
+// A newcomer at a full cap may take the slot of the oldest TCP handshake that
+// holds one, has not delivered a complete TLS record and was admitted at
+// least SERVER_HANDSHAKE_EVICT_QUIET ago. One with a record, one without a
+// slot and one younger than the window are never chosen.
+@(test)
+server_handshake_victim_takes_the_oldest_silent_handshake :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	s._connections = make([dynamic]^Server_Connection)
+	defer delete(s._connections)
+	now := time.Tick{_nsec = i64(100 * time.Second)}
+	at :: proc(now: time.Tick, ago: time.Duration) -> time.Tick {
+		return time.Tick{_nsec = now._nsec - i64(ago)}
+	}
+	conns := new([6]Server_Connection)
+	defer free(conns)
+	silent, oldest, greeted, established, young, edge := &conns[0], &conns[1], &conns[2], &conns[3], &conns[4], &conns[5]
+	silent^ = {handshake = true, admitted = at(now, 2 * time.Second)}
+	oldest^ = {handshake = true, admitted = at(now, 5 * time.Second)}
+	greeted^ = {handshake = true, hello = true, admitted = at(now, 9 * time.Second)}
+	established^ = {admitted = at(now, 9 * time.Second)}
+	young^ = {handshake = true, admitted = at(now, SERVER_HANDSHAKE_EVICT_QUIET - time.Millisecond)}
+	edge^ = {handshake = true, admitted = at(now, SERVER_HANDSHAKE_EVICT_QUIET)}
+
+	testing.expect(t, server_handshake_victim(s, now) == nil, "no connection: no victim")
+	append(&s._connections, greeted, established, young)
+	testing.expect(t, server_handshake_victim(s, now) == nil, "nothing eligible: no victim")
+	append(&s._connections, silent)
+	testing.expect(t, server_handshake_victim(s, now) == silent, "the one silent handshake past the window")
+	append(&s._connections, oldest, edge)
+	testing.expect(t, server_handshake_victim(s, now) == oldest, "the oldest silent handshake")
+	oldest.handshake = false
+	silent.handshake = false
+	testing.expect(t, server_handshake_victim(s, now) == edge, "a handshake exactly at the window")
+}
+
+// A connection whose slot an eviction handed over releases nothing; one that
+// holds a slot gives it back once, and a second release does nothing.
+@(test)
+server_handshake_release_counts_once :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	s._handshakes = 2
+	evicted := new(Server_Connection)
+	defer free(evicted)
+	evicted.server = s
+	server_handshake_release(evicted)
+	testing.expect_value(t, s._handshakes, 2)
+
+	held := new(Server_Connection)
+	defer free(held)
+	held.server, held.handshake = s, true
+	server_handshake_release(held)
+	testing.expect_value(t, s._handshakes, 1)
+	testing.expect(t, !held.handshake, "the slot was given back")
+	server_handshake_release(held)
+	testing.expect_value(t, s._handshakes, 1)
+	server_handshake_release(nil)
+	testing.expect_value(t, s._handshakes, 1)
+}
+
 // A server_shutdown from another thread that is still inside its call when
 // the server's task finishes and destroys the server: the release waits for
 // it before it frees the wake signal, and a shutdown after the release does

@@ -33,6 +33,7 @@ import "core:time"
 import "budget"
 import http_api "http"
 import owned_api "owned"
+import tls_api "tls"
 
 // The protocols the server and the client speak.
 Protocol :: enum {
@@ -46,6 +47,10 @@ SERVER_DEFAULT_BACKLOG :: 128
 
 // Concurrent TLS handshakes when Server_Config.max_handshakes is zero.
 SERVER_DEFAULT_HANDSHAKES :: 128
+
+// How long a TCP handshake must have held its slot, without a complete TLS
+// record from the client, before a newcomer at a full cap takes the slot.
+SERVER_HANDSHAKE_EVICT_QUIET :: time.Second
 
 // Settings of a Server. Zero values select the defaults named.
 Server_Config :: struct {
@@ -78,7 +83,10 @@ Server_Config :: struct {
 	// bounds them all.
 	max_connections_per_address: int,
 	// TLS handshakes in progress. One more TCP connection is closed as soon as
-	// it is accepted, and a new HTTP/3 Initial is refused. Zero is
+	// it is accepted, and a new HTTP/3 Initial is refused, unless a TCP
+	// handshake has held its slot for SERVER_HANDSHAKE_EVICT_QUIET without a
+	// complete TLS record from its client: that connection is closed and the
+	// newcomer takes its slot. Zero is
 	// SERVER_DEFAULT_HANDSHAKES. Negative turns the cap off. Cleartext is not
 	// counted: it has no handshake. An established connection does not hold a
 	// slot. HTTP/3's own table still bounds it.
@@ -305,8 +313,14 @@ Server_Connection :: struct {
 	protocol: Protocol,
 	// The peer's address (max_connections_per_address), when it was read.
 	peer:     net.Address,
-	// This connection holds one of the server's handshake slots.
+	// This connection holds one of the server's handshake slots. Under the
+	// server's _mutex once the connection is in its list.
 	handshake: bool,
+	// When server_admit took the connection in (server_handshake_victim).
+	admitted:  time.Tick,
+	// The TLS server consumed a complete record from the client. Atomic;
+	// published by the connection's task.
+	hello:     bool,
 	// Counts the stream's and, when the scope is unmanaged, the HTTP/2
 	// facade's allocations. Points at the server's gauge.
 	_load:     Load_Source,
@@ -1839,7 +1853,15 @@ server_h3_handshake_admit :: proc(user: rawptr) -> bool {
 	sync.lock(&s._mutex)
 	defer sync.unlock(&s._mutex)
 	if s._handshakes >= cap {
-		return false
+		victim := server_handshake_victim(s, time.tick_now())
+
+		if victim == nil {
+			return false
+		}
+
+		server_handshake_evict(s, victim)
+
+		return true
 	}
 
 	s._handshakes += 1
@@ -1859,17 +1881,53 @@ server_h3_handshake_release :: proc(user: rawptr) {
 	sync.unlock(&s._mutex)
 }
 
-// Gives back one handshake slot reserved at accept. Safe to call again.
+// Gives back one handshake slot reserved at accept. Safe to call again, and
+// after server_handshake_evict handed the slot to a newcomer.
 server_handshake_release :: proc(conn: ^Server_Connection) {
-	if conn == nil || !conn.handshake {
+	if conn == nil {
 		return
 	}
 
-	conn.handshake = false
 	s := conn.server
 	sync.lock(&s._mutex)
-	s._handshakes -= 1
+	if conn.handshake {
+		conn.handshake = false
+		s._handshakes -= 1
+	}
+
 	sync.unlock(&s._mutex)
+}
+
+// The TCP handshake a newcomer at a full cap may take the slot of: the
+// oldest that holds a slot, has not delivered a complete TLS record and was
+// admitted at least SERVER_HANDSHAKE_EVICT_QUIET before now. Nil when none.
+// The caller holds s._mutex.
+server_handshake_victim :: proc(s: ^Server, now: time.Tick) -> ^Server_Connection {
+	victim: ^Server_Connection
+
+	for conn in s._connections {
+		if !conn.handshake || sync.atomic_load(&conn.hello) {
+			continue
+		}
+
+		if time.tick_diff(conn.admitted, now) < SERVER_HANDSHAKE_EVICT_QUIET {
+			continue
+		}
+
+		if victim == nil || time.tick_diff(conn.admitted, victim.admitted) > 0 {
+			victim = conn
+		}
+	}
+
+	return victim
+}
+
+// Cancels victim's connection and hands its handshake slot to the caller's
+// newcomer. The caller holds s._mutex, so the victim cannot retire meanwhile.
+server_handshake_evict :: proc(s: ^Server, victim: ^Server_Connection) {
+	// The slot changes hands, so the count stays: the newcomer releases it.
+	victim.handshake = false
+	_ = cancel(s._runtime, &victim.task)
 }
 
 // Gives an accepted socket a connection task, or closes it when the server is
@@ -1922,7 +1980,13 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 
 	if !full && secure && cap >= 0 {
 		if s._handshakes >= cap {
-			full = true
+			if victim := server_handshake_victim(s, time.tick_now()); victim != nil {
+				server_handshake_evict(s, victim)
+				handshake = true
+			} else {
+				full = true
+			}
+
 		} else {
 			s._handshakes += 1
 			handshake = true
@@ -1990,6 +2054,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 
 	conn.socket = adopted
 	sync.lock(&s._mutex)
+	conn.admitted = time.tick_now()
 	_, appended := append(&s._connections, conn)
 	sync.unlock(&s._mutex)
 	if appended != nil {
@@ -2137,6 +2202,10 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 			}
 
 			error := accept_tls_finish(&conn.stream)
+
+			if tls := conn.stream._tls; tls != nil && tls.server != nil && tls_api.server_async_stats(tls.server).read_records > 0 {
+				sync.atomic_store(&conn.hello, true)
+			}
 
 			if error == .Pending {
 				result, failed := server_stream_wait(s._runtime, &conn.stream)

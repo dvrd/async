@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### A full handshake cap gives up a silent TCP handshake
+
+At a full `Server_Config.max_handshakes` a new TCP connection was closed at accept and a new HTTP/3 Initial refused, while a connection that sent nothing held its slot until `handshake_timeout` (10 s by default). About 13 silent connections a second from one host kept every TLS and HTTP/3 client out. Now a newcomer at the full cap takes the slot of the oldest TCP handshake that has held it for `SERVER_HANDSHAKE_EVICT_QUIET` (1 s) without a complete TLS record from its client, and that connection is closed. A client whose ClientHello arrived is never chosen, nor an HTTP/3 handshake. The cap, its default (`SERVER_DEFAULT_HANDSHAKES`, 128), `max_connections_per_address` (off by default) and the `memory_limit` refusal, which still comes first, are unchanged. **Hosts check:** nothing to change; a host behind no proxy still sets `max_connections_per_address` to bound one address.
+
 ### The HTTP/3 server is `H3_Server`; the UDP socket is `quic.Listener`
 
 `H3_Listener`, `H3_Listener_Config` and every `h3_listener_*` procedure are `H3_Server`, `H3_Server_Config` and `h3_server_*`. `Server_Config.http3` and the handler take the new names. The capsule type is `http3.Server`: it holds the handler and one `Live` per connection. The bound UDP socket, the connection-id table, Retry, version negotiation and the stateless reset are `quic.Listener` (`listener_listen`, `listener_step`). A `Live` starts with the QUIC connection (`quic.Server_Conn`) the listener demuxes. **Hosts check:** rename the facade. A host that reached into `http3.Listener` uses `http3.Server`. Nothing about a request or a response changes.

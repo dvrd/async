@@ -1,5 +1,6 @@
 package async
 
+import "core:fmt"
 import "core:log"
 import "core:mem"
 import "core:net"
@@ -707,4 +708,377 @@ server_sheds_idle_connections_while_they_retire :: proc(t: ^testing.T) {
 
 	server_shutdown(&run.s, {})
 	testing.expect(t, sync.sema_wait_with_timeout(&run.done, 20 * time.Second), "the server retired every connection")
+}
+
+// A unified TLS server over HTTP/1.1, HTTP/2 and HTTP/3 at one port, on its
+// accept task, for server_silent_handshakes_do_not_lock_out_clients.
+Server_Lockout_Run :: struct {
+	task:   Task,
+	s:      Server,
+	config: Server_Config,
+	begun:  bool,
+	begin:  Error,
+	port:   int,
+	ready:  sync.Sema,
+	done:   sync.Sema,
+}
+
+server_lockout_resume :: proc(data: rawptr) -> Resume_Result {
+	run := cast(^Server_Lockout_Run)data
+	if !run.begun {
+		run.begun = true
+		handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
+			_ = response_text(response, 200, "hello")
+			return .Done
+		}
+		run.begin = server_begin(&run.s, &run.task, run.config, handler, run)
+		if run.begin == nil {
+			run.port = server_port(&run.s)
+		}
+		sync.post(&run.ready)
+		if run.begin != nil {
+			return .Done
+		}
+	}
+
+	return server_resume(&run.s)
+}
+
+// Starts the server at a port free for TCP and UDP both, so one Client
+// reaches its TCP listener and its HTTP/3 listener at the same port. Tests
+// run in parallel, so another may take the port between the probe and the
+// bind: a bind failure tries another.
+server_lockout_start :: proc(t: ^testing.T, r: ^Runtime, config: Server_Config) -> ^Server_Lockout_Run {
+	for _ in 0 ..< 8 {
+		probe, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+		if listen_error != nil {
+			continue
+		}
+		bound, bound_error := net.bound_endpoint(probe)
+		net.close(probe)
+		if bound_error != nil {
+			continue
+		}
+		udp, udp_error := net.make_bound_udp_socket(net.IP4_Loopback, bound.port)
+		if udp_error != nil {
+			continue
+		}
+		net.close(udp)
+
+		run := new(Server_Lockout_Run)
+		run.config = config
+		run.config.endpoint = {net.IP4_Loopback, bound.port}
+		run.config.quic_port = bound.port
+		run.task = {
+			data      = run,
+			resume    = server_lockout_resume,
+			on_cancel = proc(data: rawptr) -> Resume_Result {
+				return server_cancel(&(cast(^Server_Lockout_Run)data).s)
+			},
+			on_done   = proc(data: rawptr) {
+				run := cast(^Server_Lockout_Run)data
+				server_destroy(&run.s)
+				sync.post(&run.done)
+			},
+		}
+		if !testing.expect(t, spawn(r, &run.task) == nil, "the server task spawned") {
+			free(run)
+			return nil
+		}
+		if !testing.expect(t, sync.sema_wait_with_timeout(&run.ready, 10 * time.Second), "the server began") {
+			return nil
+		}
+		if run.begin == nil {
+			return run
+		}
+		_ = sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
+		if !is_network_error(run.begin) {
+			testing.expectf(t, false, "server_begin: %v", run.begin)
+			free(run)
+			return nil
+		}
+		free(run)
+	}
+
+	testing.expect(t, false, "no port was free for TCP and UDP both")
+	return nil
+}
+
+// The server's handshake slots in use, read under its mutex.
+server_lockout_handshakes :: proc(s: ^Server) -> int {
+	sync.lock(&s._mutex)
+	defer sync.unlock(&s._mutex)
+	return s._handshakes
+}
+
+// Waits until the server holds want handshake slots; false past the guard.
+server_lockout_await :: proc(s: ^Server, want: int, guard: time.Duration) -> bool {
+	began := time.tick_now()
+	for server_lockout_handshakes(s) != want {
+		if time.tick_since(began) >= guard {
+			return false
+		}
+		time.sleep(time.Millisecond)
+	}
+
+	return true
+}
+
+// One client task that sends GET /hello once and records the answer.
+Server_Lockout_Client :: struct {
+	r:        ^Runtime,
+	task:     Task,
+	client:   Client,
+	config:   Client_Config,
+	port:     int,
+	begun:    bool,
+	url:      [64]u8,
+	request:  HTTP_Request,
+	x:        Client_Exchange,
+	stage:    int,
+	status:   int,
+	protocol: Protocol,
+	body:     [16]u8,
+	body_n:   int,
+	error:    Error,
+	done:     sync.Sema,
+}
+
+server_lockout_client_resume :: proc(data: rawptr) -> Resume_Result {
+	run := cast(^Server_Lockout_Client)data
+	c := &run.client
+	if !run.begun {
+		run.begun = true
+		if error := client_begin(c, &run.task, run.config); error != nil {
+			run.error = error
+			return .Done
+		}
+		run.request = {method = .GET, url = fmt.bprintf(run.url[:], "https://synthetic.invalid:%d/hello", run.port)}
+		// Each attempt is bounded, so a refused one fails and the test tries again.
+		if error := client_exchange_begin(c, &run.x, &run.request, -1, deadline_after(run.r, 3 * time.Second)); error != nil {
+			run.error, run.stage = error, 3
+			_ = client_shutdown(c, {})
+		}
+	}
+	loop: for run.stage < 3 {
+		error: Error
+		switch run.stage {
+		case 0:
+			if error = client_exchange_finish(&run.x); error == nil {
+				run.stage = 1
+			}
+		case 1:
+			head: Client_Response
+			if head, error = client_exchange_head(&run.x); error == nil {
+				run.status, run.protocol = head.status, head.protocol
+				run.stage = 2
+			}
+		case 2:
+			n: int
+			n, error = client_exchange_read(&run.x, run.body[run.body_n:])
+			run.body_n += n
+			if error == .EOF {
+				error = nil
+				run.stage = 3
+				client_exchange_destroy(&run.x)
+				_ = client_shutdown(c, {})
+			}
+		}
+		switch error {
+		case nil:
+		case .Pending:
+			break loop
+		case:
+			run.error, run.stage = error, 3
+			client_exchange_destroy(&run.x)
+			_ = client_shutdown(c, {})
+		}
+	}
+
+	return client_resume(c)
+}
+
+// GET /hello with a fresh client of config until one answers 200 or the
+// guard passes. Returns the protocol of the answer.
+server_lockout_get :: proc(r: ^Runtime, port: int, config: Client_Config, guard: time.Duration) -> (protocol: Protocol, answered: bool) {
+	began := time.tick_now()
+	for time.tick_since(began) < guard {
+		run := new(Server_Lockout_Client)
+		defer free(run)
+		run.r, run.port, run.config = r, port, config
+		run.task = {
+			data      = run,
+			resume    = server_lockout_client_resume,
+			on_cancel = proc(data: rawptr) -> Resume_Result {
+				return client_cancel(&(cast(^Server_Lockout_Client)data).client)
+			},
+			on_done   = proc(data: rawptr) {
+				run := cast(^Server_Lockout_Client)data
+				client_exchange_destroy(&run.x)
+				client_destroy(&run.client)
+				sync.post(&run.done)
+			},
+		}
+		if spawn(r, &run.task) != nil {
+			return
+		}
+		if !sync.sema_wait_with_timeout(&run.done, 20 * time.Second) {
+			_ = cancel(r, &run.task)
+			_ = sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
+			return
+		}
+		if run.error == nil && run.status == 200 && string(run.body[:run.body_n]) == "hello" {
+			return run.protocol, true
+		}
+		log.infof("GET /hello over %v: %v, status %d", config.protocols, run.error, run.status)
+		time.sleep(50 * time.Millisecond)
+	}
+
+	return
+}
+
+// Whether the server closed socket, without waiting for it: the socket is
+// non-blocking, so an open one reads Would_Block.
+server_lockout_closed :: proc(socket: net.TCP_Socket) -> bool {
+	buffer: [64]u8
+	n, error := net.recv_tcp(socket, buffer[:])
+	return error == nil && n == 0 || error != nil && error != .Would_Block && error != .Timeout && error != .Interrupted
+}
+
+// TCP sockets that send nothing hold every handshake slot at the default cap,
+// with a handshake timeout far past the test's guards. A newcomer at the full
+// cap takes the slot of the oldest one that has been silent for
+// SERVER_HANDSHAKE_EVICT_QUIET, so an HTTP/2 client and then an HTTP/3 client
+// are still served, and the server closed a silent socket.
+@(test)
+server_silent_handshakes_do_not_lock_out_clients :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	when ODIN_OS != .Windows {
+		// The silent sockets at both ends and the server's own pass macOS's
+		// default soft limit of 256.
+		limits: posix.rlimit
+		if !testing.expect(t, posix.getrlimit(.NOFILE, &limits) == .OK, "the descriptor limit was read") {
+			return
+		}
+		if u64(limits.rlim_cur) < 1024 {
+			if !testing.expectf(t, u64(limits.rlim_max) >= 1024, "the hard descriptor limit %v is below 1024", limits.rlim_max) {
+				return
+			}
+			limits.rlim_cur = 1024
+			if !testing.expect(t, posix.setrlimit(.NOFILE, &limits) == .OK, "the descriptor limit was raised") {
+				return
+			}
+		}
+	}
+
+	pem := #load("../tests/testdata/credentials/rsa2048-valid.pem")
+	store, loaded := certificate_from_pem(pem, #load("../tests/testdata/credentials/rsa2048.pem"), context.allocator)
+	if !testing.expectf(t, loaded == nil, "credentials: %v", loaded) {
+		return
+	}
+	defer testing.expect(t, certificate_destroy(store) == nil)
+	roots: Cert_Pool
+	if added, roots_error := cert_pool_parse(&roots, pem); !added || roots_error != nil {
+		testing.expectf(t, false, "the trust roots did not load: %v", roots_error)
+		return
+	}
+	defer cert_pool_destroy(&roots)
+	pool: H3_Pool
+	if !testing.expect(t, h3_pool_init(&pool, {}) == nil, "the HTTP/3 pool began") {
+		return
+	}
+	defer {
+		_ = h3_pool_destroy(&pool)
+	}
+
+	r: Runtime
+	if !testing.expect(t, init(&r, {workers = 2, task_capacity = 512, io_capacity = 1024}) == nil, "the runtime began") {
+		return
+	}
+	testing.expect(t, start(&r) == nil)
+	run := server_lockout_start(t, &r, {
+		tls            = Accept_TLS_Config{certificates = {store}, handshake_timeout = 60 * time.Second},
+		protocols      = {.HTTP1, .H2, .H3},
+		max_handshakes = 0,
+	})
+	defer {
+		if run != nil {
+			server_shutdown(&run.s, {})
+			testing.expect(t, sync.sema_wait_with_timeout(&run.done, 30 * time.Second), "the server retired")
+			free(run)
+		}
+		testing.expect(t, wait_idle(&r) == nil)
+		shutdown(&r)
+		testing.expect(t, join(&r) == nil)
+		testing.expect(t, destroy(&r) == nil)
+	}
+	if run == nil {
+		return
+	}
+
+	silent := make([dynamic]net.TCP_Socket)
+	defer {
+		for socket in silent {
+			net.close(socket)
+		}
+		delete(silent)
+	}
+	for _ in 0 ..< SERVER_DEFAULT_HANDSHAKES {
+		socket, dial_error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, run.port})
+		if !testing.expectf(t, dial_error == nil, "dial: %v", dial_error) {
+			return
+		}
+		append(&silent, socket)
+	}
+	if !testing.expectf(t, server_lockout_await(&run.s, SERVER_DEFAULT_HANDSHAKES, 15 * time.Second), "the silent sockets hold %d slots", server_lockout_handshakes(&run.s)) {
+		return
+	}
+
+	dial := Dial_Config {
+		host = "127.0.0.1",
+		port = run.port,
+		tls  = Dial_TLS{server_name = "synthetic.invalid", root_cas = &roots},
+	}
+	h2, h2_answered := server_lockout_get(&r, run.port, {dial = dial, protocols = {.H2}}, 20 * time.Second)
+	if testing.expect(t, h2_answered, "an HTTP/2 client was served while silent sockets held every slot") {
+		testing.expect_value(t, h2, Protocol.H2)
+	}
+
+	// The HTTP/2 client's handshake gave its slot back: fill the cap again,
+	// so the HTTP/3 client meets a full one too.
+	missing := SERVER_DEFAULT_HANDSHAKES - server_lockout_handshakes(&run.s)
+	for _ in 0 ..< missing {
+		socket, dial_error := net.dial_tcp(net.Endpoint{net.IP4_Loopback, run.port})
+		if !testing.expectf(t, dial_error == nil, "dial: %v", dial_error) {
+			return
+		}
+		append(&silent, socket)
+	}
+	if !testing.expectf(t, server_lockout_await(&run.s, SERVER_DEFAULT_HANDSHAKES, 15 * time.Second), "the silent sockets hold %d slots again", server_lockout_handshakes(&run.s)) {
+		return
+	}
+	h3, h3_answered := server_lockout_get(&r, run.port, {dial = dial, protocols = {.H3}, h3_pool = &pool}, 20 * time.Second)
+	if testing.expect(t, h3_answered, "an HTTP/3 client was served while silent sockets held every slot") {
+		testing.expect_value(t, h3, Protocol.H3)
+	}
+
+	// The server closes an evicted socket from the victim's task, so look
+	// until one is seen closed or a hang guard passes.
+	for socket in silent {
+		_ = net.set_blocking(socket, false)
+	}
+	closed := false
+	began := time.tick_now()
+	for !closed && time.tick_since(began) < 10 * time.Second {
+		for socket in silent {
+			if server_lockout_closed(socket) {
+				closed = true
+				break
+			}
+		}
+		if !closed {
+			time.sleep(time.Millisecond)
+		}
+	}
+	testing.expect(t, closed, "the server closed a silent socket")
 }
