@@ -3388,7 +3388,7 @@ internal	h2_server_busy	proc	proc(owner: rawptr) -> bool
 internal	h2_server_cancel	proc	proc(s: ^H2_Server) -> Resume_Result
 internal	h2_server_check_shutdown	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_close	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, reset: bool)
-internal	h2_server_close_all	proc	proc(s: ^H2_Server)
+internal	h2_server_close_all	proc	proc(s: ^H2_Server, fallback: Error = .Handle_Closed)
 internal	h2_server_close_step	proc	proc(s: ^H2_Server) -> (result: Resume_Result, finished: bool)
 internal	h2_server_closed	proc	proc(st: ^H2_Server_Stream) -> Error
 internal	h2_server_config_resolve	proc	proc(config: H2_Server_Config) -> (H2_Server_Config, H2_Limits, bool)

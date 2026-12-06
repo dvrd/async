@@ -1119,12 +1119,10 @@ server_shutdown_resets_what_is_open_at_its_deadline :: proc(t: ^testing.T) {
 }
 
 // request_failure of a request the shutdown reset at its deadline is
-// .Host_Cancelled over HTTP/1.1 and HTTP/3: /hold is open on each protocol,
-// and the server stops 200 ms after the shutdown began. HTTP/2 is not asserted:
-// its drain deadline closes the requests with no driver error and they read
-// .Handle_Closed (h2_server_close_all), which the contract does not say.
+// .Host_Cancelled on every protocol: /hold is open on each, and the server
+// stops 200 ms after the shutdown began.
 @(test)
-server_shutdown_failure_is_host_cancelled_over_http1_and_http3 :: proc(t: ^testing.T) {
+server_shutdown_failure_is_host_cancelled_on_every_protocol :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
@@ -1167,7 +1165,7 @@ server_shutdown_failure_is_host_cancelled_over_http1_and_http3 :: proc(t: ^testi
 	thread.destroy(stopping)
 	uc_free(&run)
 	uc_site_stop(t, site)
-	for p in ([]async.Protocol{.HTTP1, .H3}) {
+	for p in ([]async.Protocol{.HTTP1, .H2, .H3}) {
 		if us_wait_failure(t, app, p) {
 			testing.expectf(t, app.failure[p] == .Host_Cancelled, "%v: request_failure after the shutdown deadline: %v", p, app.failure[p])
 		}

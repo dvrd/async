@@ -3616,7 +3616,7 @@ h2_server_tunnel_reason :: proc(st: ^H2_Server_Stream) {
 }
 
 // Closes every open request with a reset: the connection ended.
-h2_server_close_all :: proc(s: ^H2_Server) {
+h2_server_close_all :: proc(s: ^H2_Server, fallback: Error = .Handle_Closed) {
 	for st in s._requests {
 		if st != nil && !st.request.closed {
 			if t := st.tunnel; t != nil && t.closed && !t.remote_reset && !t.reset_sent {
@@ -3633,7 +3633,7 @@ h2_server_close_all :: proc(s: ^H2_Server) {
 
 			// The connection ended under the request: its Error says why.
 			if st.reason == nil {
-				st.reason = s._driver.error if s._driver.error != nil else .Handle_Closed
+				st.reason = s._driver.error if s._driver.error != nil else fallback
 			}
 
 			h2_server_close(s, st, true)
@@ -4409,7 +4409,7 @@ h2_server_check_shutdown :: proc(s: ^H2_Server) -> bool {
 	h2_driver_shutdown(d, barrier = s._stop_seen)
 	if s._drain != {} && deadline_expired(d.runtime, s._drain) {
 		s._drain = {}
-		h2_server_close_all(s)
+		h2_server_close_all(s, .Host_Cancelled)
 		return true
 	}
 
