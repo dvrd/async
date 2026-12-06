@@ -34,6 +34,28 @@ Server_Request :: struct {
 	// off for it (a response that streams by design, such as server-sent
 	// events). The application may change it until the request is released.
 	response_min_rate:         int,
+	// Why the request ended; set before on_request_release.
+	release_reason:            Release_Reason,
+}
+
+// Why the listener released a request (Server_Request.release_reason).
+Release_Reason :: enum u8 {
+	// The response finished, or the tunnel ended both ways.
+	Completed,
+	// The peer cancelled: STOP_SENDING or RESET_STREAM.
+	Peer_Reset,
+	// A deadline of this side: the request timer, a phase budget, the
+	// response rate, the handshake or an idle expiry.
+	Deadline,
+	// The application's response failed: its handler, its stream or a
+	// response the capsule refused.
+	Handler,
+	// This side could not get memory or a buffer.
+	Local,
+	// The peer sent invalid or incomplete data.
+	Malformed,
+	// The connection or the stream's transport ended under the request.
+	Connection,
 }
 
 Response_Status :: enum {
@@ -528,7 +550,7 @@ live_receive_application :: proc(s: ^Live) {
 		}
 
 		if _, stopped := quic.receive_stop_error(&s.transport, id); stopped && id & 2 == 0 {
-			if !live_unproductive_spend(s) || !live_cancel_request(s, slot) {
+			if !live_unproductive_spend(s) || !live_cancel_request(s, slot, .Peer_Reset) {
 				return
 			}
 
@@ -543,7 +565,7 @@ live_receive_application :: proc(s: ^Live) {
 				}
 
 				slot.discard = true
-				live_release(s, slot)
+				live_release(s, slot, .Peer_Reset)
 				// Taking the reset is what lets the transport drop the record:
 				// nothing else reads a unidirectional stream that was released.
 				taken: [1]u8
@@ -551,7 +573,7 @@ live_receive_application :: proc(s: ^Live) {
 				continue
 			}
 
-			if !live_unproductive_spend(s) || !live_cancel_request(s, slot) {
+			if !live_unproductive_spend(s) || !live_cancel_request(s, slot, .Peer_Reset) {
 				return
 			}
 
@@ -578,7 +600,7 @@ live_receive_application :: proc(s: ^Live) {
 			// Memory for one request is that request's failure.
 			if !live_slot_buffer(s, slot) {
 				if slot.id & 2 == 0 {
-					if !live_stream_error(s, slot, .H3_Internal_Error) {
+					if !live_stream_error(s, slot, .H3_Internal_Error, .Local) {
 						return
 					}
 
@@ -665,7 +687,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				}
 
 				if _, ae := append(&slot.request_body, ..slot.buf[slot.parsed:slot.parsed + amount]); ae != nil {
-					return live_stream_error(s, slot, .H3_Internal_Error)
+					return live_stream_error(s, slot, .H3_Internal_Error, .Local)
 				}
 			}
 
@@ -766,7 +788,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			}
 
 			if !live_slot_fields(s, slot, kind == .Trailer) {
-				return live_stream_error(s, slot, .H3_Internal_Error)
+				return live_stream_error(s, slot, .H3_Internal_Error, .Local)
 			}
 
 			fields := slot.request_fields
@@ -906,7 +928,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				tunnel, failed := new(Connect_Stream, live_allocator(s))
 
 				if failed != nil {
-					return live_stream_error(s, slot, .H3_Internal_Error)
+					return live_stream_error(s, slot, .H3_Internal_Error, .Local)
 				}
 
 				tunnel.transport = &s.transport
@@ -951,7 +973,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		// A stream that ends before its request is whole fails alone (RFC 9114
 		// section 4.1).
 		if slot.request.method == "" || slot.request.target == "" {
-			return live_stream_error(s, slot, .H3_Request_Incomplete)
+			return live_stream_error(s, slot, .H3_Request_Incomplete, .Malformed)
 		}
 
 		slot.request.body = slot.request_body[:]
@@ -1021,12 +1043,13 @@ live_refuse_request :: proc(s: ^Live, slot: ^In_Stream, status: int) -> bool {
 	return true
 }
 
-live_release :: proc(s: ^Live, slot: ^In_Stream) {
+live_release :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) {
 	if slot.released {
 		return
 	}
 
 	slot.released = true
+	slot.request.release_reason = reason
 
 	if s.config.request_phases.enabled {
 		slot.phase = .Terminal
@@ -1073,7 +1096,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			return false
 		}
 
-		return live_cancel_request(s, slot)
+		return live_cancel_request(s, slot, .Deadline)
 	}
 
 	if (!slot.dispatched && slot.refused == 0) || slot.ready || slot.released || slot.cancel_pending {
@@ -1092,7 +1115,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			return false
 		}
 
-		return live_cancel_request(s, slot)
+		return live_cancel_request(s, slot, .Deadline)
 	}
 
 	if slot.request.early && s.complete && !slot.early_policy_checked {
@@ -1126,7 +1149,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		case .Pending:
 			return true
 		case .Failed:
-			return live_stream_error(s, slot, .H3_Internal_Error)
+			return live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 		case .Ready:
 		}
 
@@ -1146,18 +1169,18 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	}
 
 	if slot.response.response_timeout < 0 || slot.response.response_timeout > 24 * time.Hour {
-		return live_stream_error(s, slot, .H3_Internal_Error)
+		return live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 	}
 
 	if checked, _ := trailers_check(slot.response.trailers); checked != nil {
-		return live_stream_error(s, slot, .H3_Internal_Error)
+		return live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 	}
 
 	// A response the handler built wrongly is that request's failure. Nothing
 	// has been written for the stream yet, so it is reset and its peers on the
 	// connection continue.
 	if slot.response.status < 200 || slot.response.status > 599 || len(slot.response.headers) > 63 {
-		return live_stream_error(s, slot, .H3_Internal_Error)
+		return live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 	}
 
 	fields: [64]Field
@@ -1185,7 +1208,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	block: [7000]u8
 
 	if e, _ := section_check(fields[:count], .Response); e != nil {
-		return live_stream_error(s, slot, .H3_Internal_Error)
+		return live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 	}
 
 	if e := qpack_prepare_fields(&s.qpack, &s.enc, &s.encoder, fields[:count]);
@@ -1199,7 +1222,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	// block_encode sizes the section before it writes or records a reference,
 	// so a section too large for the block leaves the encoder untouched.
 	if e == .Limit_Exceeded || e == .Destination_Undersized {
-		return live_stream_error(s, slot, .H3_Internal_Error)
+		return live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 	}
 
 	if e != nil {
@@ -1208,7 +1231,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	}
 
 	if !live_slot_response_wire(s, slot) {
-		return live_stream_error(s, slot, .H3_Internal_Error)
+		return live_stream_error(s, slot, .H3_Internal_Error, .Local)
 	}
 
 	hn, he := frame_encode(slot.response_wire[:], FRAME_HEADERS, block[:bn])
@@ -1307,7 +1330,7 @@ live_write_interim :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 
 	if e != .None && !stream_write_wait(e) {
 		if _, stopped := quic.receive_stop_error(&s.transport, slot.id); stopped {
-			_ = live_cancel_request(s, slot)
+			_ = live_cancel_request(s, slot, .Peer_Reset)
 			return false
 		}
 
@@ -1362,7 +1385,7 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 	}
 
 	if !live_slot_response_wire(s, slot) {
-		_ = live_stream_error(s, slot, .H3_Internal_Error)
+		_ = live_stream_error(s, slot, .H3_Internal_Error, .Local)
 		return
 	}
 
@@ -1381,7 +1404,7 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 				// A peer that asked for this one response to stop (it may do so
 				// without ending or resetting its request) cancelled a stream.
 				if _, stopped := quic.receive_stop_error(&s.transport, slot.id); stopped {
-					_ = live_cancel_request(s, slot)
+					_ = live_cancel_request(s, slot, .Peer_Reset)
 					return
 				}
 
@@ -1441,25 +1464,25 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 			// A producer that breaks its contract is a fault of its own
 			// response, like one that reports failure.
 			if count < 0 || count > len(chunk) {
-				_ = live_stream_error(s, slot, .H3_Internal_Error)
+				_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 				return
 			}
 
 			switch status {
 			case .Pending:
 				if count != 0 {
-					_ = live_stream_error(s, slot, .H3_Internal_Error)
+					_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 				}
 
 				return
 			case .Failed:
-				_ = live_stream_error(s, slot, .H3_Internal_Error)
+				_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 				return
 			case .Done:
 				slot.stream_done = true
 			case .Chunk:
 				if count == 0 {
-					_ = live_stream_error(s, slot, .H3_Internal_Error)
+					_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 					return
 				}
 			}
@@ -1494,7 +1517,7 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 				// Trailers the peer's field section limit does not admit are
 				// the handler's to answer for, on its stream.
 				if trailer_error == .Limit_Exceeded || trailer_error == .Destination_Undersized {
-					_ = live_stream_error(s, slot, .H3_Internal_Error)
+					_ = live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 					return
 				}
 
@@ -1518,7 +1541,7 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 
 			if e != .None {
 				if _, stopped := quic.receive_stop_error(&s.transport, slot.id); stopped {
-					_ = live_cancel_request(s, slot)
+					_ = live_cancel_request(s, slot, .Peer_Reset)
 					return
 				}
 
@@ -1535,7 +1558,7 @@ live_write_response :: proc(s: ^Live, slot: ^In_Stream) {
 
 			slot.request.completed = true
 			slot.sent = true
-			live_release(s, slot)
+			live_release(s, slot, .Completed)
 			return
 		}
 	}
@@ -1562,7 +1585,7 @@ live_send_application :: proc(s: ^Live) {
 		}
 
 		if slot.cancel_pending {
-			if !live_cancel_request(s, &slot) {
+			if !live_cancel_request(s, &slot, .Local) {
 				return
 			}
 		}
@@ -1827,7 +1850,7 @@ live_response_rate :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool {
 	}
 
 	if tail == nil {
-		return live_stream_error(s, slot, .H3_Request_Cancelled)
+		return live_stream_error(s, slot, .H3_Request_Cancelled, .Deadline)
 	}
 
 	// The tail of a released response is reset: RESET_STREAM abandons a
@@ -1888,11 +1911,11 @@ live_unproductive_spend :: proc(s: ^Live) -> bool {
 // Application ownership is retired promptly, independently of feedback credit.
 // A queued cancellation remains bounded by the admitted request slot and is
 // retried after the independent decoder stream makes output progress.
-live_cancel_request :: proc(s: ^Live, slot: ^In_Stream) -> bool {
+live_cancel_request :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) -> bool {
 	slot.cancel_pending = true
 	slot.qpack_waiting = false
 	slot.discard = true
-	live_release(s, slot)
+	live_release(s, slot, reason)
 	e := qpack_cancel_section(&s.qpack, &s.dec, &s.decoder, slot.id)
 
 	if e == .Destination_Undersized {
@@ -3240,7 +3263,7 @@ request_phase_tick_slot_at :: proc(s: ^Live, slot: ^In_Stream, now: i64) -> bool
 		return false
 	}
 
-	return live_cancel_request(s, slot)
+	return live_cancel_request(s, slot, .Deadline)
 }
 
 stream_write_wait :: proc(error: quic.Connection_Error) -> bool {
@@ -3459,7 +3482,7 @@ server_reject_request :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	_ = quic.reset_stream_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Rejected))
 	slot.discard = true
 	slot.parsed = slot.contig
-	live_release(s, slot)
+	live_release(s, slot, .Connection)
 
 	return true
 }

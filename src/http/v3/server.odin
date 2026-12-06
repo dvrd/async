@@ -473,6 +473,9 @@ Live :: struct {
 	// consecutive receives just made, and whether request phase deadlines
 	// wait meanwhile (PHASE_RECEIVE_BACKLOG).
 	receive_run:                                               int,
+	// Why live_release_application releases the requests still open: the
+	// connection ended (.Connection), or its idle timer did (.Deadline).
+	release_reason:                                            Release_Reason,
 	phase_hold:                                                bool,
 	// The glitch budget (unproductive_frames): tokens left, when it was last
 	// refilled (transport_now), and whether it was filled.
@@ -751,7 +754,7 @@ live_release_application :: proc(state: ^Live) {
 	}
 
 	for &slot in state.in_streams {
-		live_release(state, &slot)
+		live_release(state, &slot, state.release_reason)
 		live_slot_free(state, &slot)
 	}
 
@@ -2750,6 +2753,7 @@ listener_refuse :: proc(s: ^Server, packet: []u8, from: net.Endpoint, metadata: 
 
 	p.conn.user = p
 	p.config = s.config
+	p.release_reason = .Connection
 	p.config.endpoint.port = 0
 
 	if admission.validated && s.config.retry == nil && s.auto_retry_ready {
@@ -2884,6 +2888,7 @@ server_accept :: proc(user: rawptr, admission: quic.Retry_Admission, relaxed, re
 	p.conn.user = p
 	p.handshake_held = reserved
 	p.config = s.config
+	p.release_reason = .Connection
 	p.config.endpoint.port = 0
 
 	// A newcomer that answered the listener's own Retry completes it against

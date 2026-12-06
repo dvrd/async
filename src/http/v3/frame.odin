@@ -920,14 +920,14 @@ client_exchange_error :: proc(
 	_ = client_cancel_sections(c)
 }
 
-live_message_error :: proc(s: ^Live, slot: ^In_Stream) -> bool { return live_stream_error(s, slot, .H3_Message_Error) }
+live_message_error :: proc(s: ^Live, slot: ^In_Stream) -> bool { return live_stream_error(s, slot, .H3_Message_Error, .Malformed) }
 
-live_stream_error :: proc(s: ^Live, slot: ^In_Stream, code: Error_Code) -> bool {
+live_stream_error :: proc(s: ^Live, slot: ^In_Stream, code: Error_Code, reason: Release_Reason) -> bool {
 	if !live_stream_reset(s, slot, code) {
 		return false
 	}
 
-	return live_cancel_request(s, slot)
+	return live_cancel_request(s, slot, reason)
 }
 
 trailer_frame :: proc(

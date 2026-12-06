@@ -1442,6 +1442,7 @@ live_timing_tick :: proc(s: ^Live) -> bool {
 	}
 
 	if idle_expired(&s.transport, &s.idle, s.adopted || s.early_started, now) {
+		s.release_reason = .Deadline
 		die(s, "idle timeout")
 
 		if s.have_socket || s.tls_ready || s.hs_ready || s.adopted || s.early_started {
@@ -1550,7 +1551,7 @@ live_deadline_close :: proc(s: ^Live) {
 	s.draining = true
 
 	for &slot in s.in_streams {
-		live_release(s, &slot)
+		live_release(s, &slot, .Deadline)
 	}
 
 	if s.adopted {

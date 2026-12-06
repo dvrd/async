@@ -4357,7 +4357,7 @@ extended_server_step :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 
 	if !connect_flush(endpoint) {
 		connect_reset(endpoint)
-		live_release(s, slot)
+		live_release(s, slot, .Connection)
 		return true
 	}
 
@@ -4389,14 +4389,14 @@ extended_server_step :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			// The handler is done with the tunnel: release does not resume it.
 			endpoint.app_done = true
 			connect_reset(endpoint)
-			live_release(s, slot)
+			live_release(s, slot, .Handler)
 			return true
 		}
 	}
 
 	if !connect_flush(endpoint) {
 		connect_reset(endpoint)
-		live_release(s, slot)
+		live_release(s, slot, .Connection)
 		return true
 	}
 
@@ -4405,12 +4405,12 @@ extended_server_step :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	if endpoint.fin_sent && endpoint.remote_fin && (endpoint.app_done || slot.response.duplex.resume == nil) {
 		slot.request.completed = true
 		slot.sent = true
-		live_release(s, slot)
+		live_release(s, slot, .Completed)
 	} else if endpoint.app_done &&
 	   endpoint.closing_deadline != (time.Time{}) &&
 	   time.diff(time.now(), endpoint.closing_deadline) <= 0 {
 		connect_reset(endpoint)
-		live_release(s, slot)
+		live_release(s, slot, .Deadline)
 	}
 
 	return true

@@ -181,7 +181,7 @@ h3_request_section_within_the_advertised_size_is_accepted :: proc(t: ^testing.T)
 	_ = live_request_frames(s, slot)
 	testing.expect_value(t, slot.refused, 0)
 	testing.expect_value(t, slot.request.method, "GET")
-	live_release(s, slot)
+	live_release(s, slot, .Connection)
 }
 
 // A plain CONNECT (no :protocol) asks for a TCP tunnel, which no handler
@@ -219,7 +219,7 @@ h3_plain_connect_is_answered_501 :: proc(t: ^testing.T) {
 	_ = live_request_frames(s, slot)
 	testing.expect_value(t, slot.refused, 501)
 	testing.expect(t, !slot.dispatched && !slot.extended, "a plain CONNECT was dispatched")
-	live_release(s, slot)
+	live_release(s, slot, .Connection)
 }
 
 @(test)
@@ -927,6 +927,7 @@ h3_client_critical_stream_closed_with_fin :: proc(t: ^testing.T) {
 
 Qpack_Cancel_Probe :: struct {
 	released, dropped, handled: int,
+	reason:                     Release_Reason,
 }
 @(private)
 qpack_cancel_probe_release :: proc(data: rawptr, r: ^Server_Request) {
@@ -934,6 +935,7 @@ qpack_cancel_probe_release :: proc(data: rawptr, r: ^Server_Request) {
 
 	if r.id == 0 {
 		probe.released += 1
+		probe.reason = r.release_reason
 	}
 }
 @(private)
@@ -986,6 +988,7 @@ qpack_cancel_feedback_backpressure_releases_application_and_preserves_other_requ
 	testing.expect(t, cancelled.request_body == nil)
 	testing.expect_value(t, probe.released, 1)
 	testing.expect_value(t, probe.dropped, 1)
+	testing.expect_value(t, probe.reason, Release_Reason.Peer_Reset)
 	// Repeated terminal observation cannot repeat application destruction.
 	live_receive_application(server)
 	testing.expect_value(t, probe.released, 1)
@@ -1003,7 +1006,7 @@ qpack_cancel_feedback_backpressure_releases_application_and_preserves_other_requ
 	testing.expect(t, unrelated.ready && !server.dead)
 	testing.expect_value(t, string(unrelated.response.body), "unrelated request survives")
 	testing.expect_value(t, probe.handled, 1)
-	live_release(server, unrelated)
+	live_release(server, unrelated, .Connection)
 	server.conn.user = server
 	listener: Server
 	listener.peers = []^quic.Server_Conn{&server.conn}
@@ -1012,7 +1015,7 @@ qpack_cancel_feedback_backpressure_releases_application_and_preserves_other_requ
 	// pending and independently keeps drain alive after both applications retire.
 	server.decoder.sent = server.decoder.n
 	testing.expect(t, listener_pending(&listener))
-	testing.expect(t, live_cancel_request(server, cancelled))
+	testing.expect(t, live_cancel_request(server, cancelled, .Peer_Reset))
 	testing.expect(t, !server.dead && !cancelled.cancel_pending)
 	testing.expect_value(t, server.qpack.stats.cancellations, 1)
 	testing.expect_value(t, probe.released, 1)
@@ -1129,7 +1132,7 @@ probe_rejected_stream_is_adopted_later :: proc(t: ^testing.T) {
 		fmt.printfln("PROBE handler calls=%d dead=%v reason=%q", calls.calls, s.dead, s.reason)
 		testing.expect_value(t, calls.calls, 0)
 		testing.expect(t, !s.dead, "connection died")
-		live_release(s, slot)
+		live_release(s, slot, .Connection)
 		live_slot_free(s, slot)
 	}
 }
@@ -1318,7 +1321,8 @@ h3_phase_expiry_releases_once_while_healthy_handler_continues :: proc(t: ^testin
 	assert(request_phase_tick_at(s, 100))
 	assert(live_prepare_response(s, healthy))
 	assert(request_phase_tick_at(s, 101))
-	live_release(s, expired)
+	testing.expect_value(t, probe.reason, Release_Reason.Deadline)
+	live_release(s, expired, .Connection)
 	testing.expect(
 		t,
 		probe.released == 1 &&
@@ -1329,7 +1333,7 @@ h3_phase_expiry_releases_once_while_healthy_handler_continues :: proc(t: ^testin
 		!s.timeout_closing &&
 		!s.dead,
 	)
-	live_release(s, healthy)
+	live_release(s, healthy, .Connection)
 }
 
 @(test)
@@ -1417,7 +1421,7 @@ h3_phase_parser_waits_for_complete_headers_then_arms_body_until_fin :: proc(t: ^
 	slot.phase_until = 12345
 	assert(live_request_frames(s, slot))
 	testing.expect(t, slot.phase == .Response && slot.phase_until == 12345)
-	live_release(s, slot)
+	live_release(s, slot, .Connection)
 }
 
 @(test)
@@ -1440,7 +1444,7 @@ h3_phase_qpack_feedback_backpressure_cannot_retain_application_ownership :: proc
 	assert(request_phase_tick_at(s, 110))
 	testing.expect(t, slot.released && slot.cancel_pending && slot.request_body == nil && !s.dead)
 	s.decoder.sent = s.decoder.n
-	assert(live_cancel_request(s, slot))
+	assert(live_cancel_request(s, slot, .Peer_Reset))
 	assert(request_phase_tick_at(s, 111))
 	testing.expect(t, !slot.cancel_pending && s.qpack.stats.cancellations == 1)
 }
@@ -1470,7 +1474,7 @@ h3_phase_disabled_resets_only_the_pending_request_at_its_deadline :: proc(t: ^te
 	testing.expect(t, late.released && late.discard, "the late request is released")
 	testing.expect(t, !s.timeout_closing && !s.draining && !s.dead, "no connection close")
 	testing.expect(t, live_prepare_response(s, other) && !other.released, "the other request is untouched")
-	live_release(s, other)
+	live_release(s, other, .Connection)
 }
 
 @(test)
@@ -1694,7 +1698,7 @@ h3_phase_transport_blocked_qpack_feedback_retires_once_and_sibling_completes :: 
 	s.transport.peer_uni = 17
 	live_write_out(s, &s.decoder)
 	testing.expect(t, s.decoder.sent > 0 && s.decoder.sent <= 17 && !s.dead)
-	assert(live_cancel_request(s, cancelled))
+	assert(live_cancel_request(s, cancelled, .Peer_Reset))
 	assert(request_phase_tick_at(s, 101))
 	testing.expect(
 		t,
@@ -1726,7 +1730,7 @@ h3_phase_transport_blocked_qpack_feedback_retires_once_and_sibling_completes :: 
 	}
 
 	testing.expect(t, reset_seen)
-	live_release(s, producer)
+	live_release(s, producer, .Connection)
 	testing.expect_value(t, probe.dropped, 2)
 	s.transport.phase = .Failed
 	live_write_out(s, &s.decoder)
@@ -1789,7 +1793,7 @@ h3_phase_explicit_response_budget_is_finite_total_and_invalid_releases_once :: p
 	end := explicit.phase_until
 	assert(request_phase_tick_at(s, end))
 	assert(request_phase_tick_at(s, end + 1))
-	live_release(s, explicit)
+	live_release(s, explicit, .Connection)
 	testing.expect(t, explicit.released && probe.released == 1 && !s.dead && !s.timeout_closing)
 	testing.expect_value(t, probe.dropped, 4)
 	s.config.request_phases = {}
@@ -1800,7 +1804,7 @@ h3_phase_explicit_response_budget_is_finite_total_and_invalid_releases_once :: p
 	assert(live_prepare_response(s, legacy))
 	assert(request_phase_tick_at(s, max(i64)))
 	testing.expect(t, !legacy.released && legacy.phase == .None)
-	live_release(s, legacy)
+	live_release(s, legacy, .Connection)
 }
 
 @(private)
@@ -1829,9 +1833,10 @@ producer_failure_case :: proc(t: ^testing.T, phases: bool) {
 		next = proc(_: rawptr, _: []u8) -> (int, Stream_Status) {return 0, .Failed},
 	}
 
-	defer live_release(s, failed)
+	defer live_release(s, failed, .Connection)
 	live_write_response(s, failed)
 	testing.expect(t, failed.released && !s.dead && !s.timeout_closing && probe.dropped == 1 && probe.released == 1)
+	testing.expect_value(t, probe.reason, Release_Reason.Handler)
 
 	if s.dead {
 		return
@@ -1845,9 +1850,9 @@ producer_failure_case :: proc(t: ^testing.T, phases: bool) {
 	healthy.request.deadline = time.time_add(time.now(), 10 * time.Second)
 	assert(live_prepare_response(s, healthy))
 	testing.expect(t, healthy.ready && !healthy.released)
-	live_release(s, failed)
+	live_release(s, failed, .Connection)
 	testing.expect(t, probe.dropped == 1 && probe.released == 1)
-	live_release(s, healthy)
+	live_release(s, healthy, .Connection)
 }
 
 @(test)
@@ -1893,7 +1898,7 @@ handler_failure_case :: proc(t: ^testing.T, phases: bool) {
 	failed.phase = .Handler
 	failed.phase_until = transport_now() + 10000
 	failed.request.deadline = time.time_add(time.now(), 10 * time.Second)
-	defer live_release(s, failed)
+	defer live_release(s, failed, .Connection)
 	alive := live_prepare_response(s, failed)
 	testing.expect(
 		t,
@@ -1912,8 +1917,8 @@ handler_failure_case :: proc(t: ^testing.T, phases: bool) {
 	healthy.request.deadline = time.time_add(time.now(), 10 * time.Second)
 	assert(live_prepare_response(s, healthy))
 	testing.expect(t, healthy.ready && !s.dead)
-	live_release(s, failed)
-	live_release(s, healthy)
+	live_release(s, failed, .Connection)
+	live_release(s, healthy, .Connection)
 	testing.expect(t, probe.dropped == 1 && probe.released == 1)
 }
 
@@ -1965,7 +1970,7 @@ h3_phase_handler_budget_starts_when_the_request_is_complete :: proc(t: ^testing.
 	testing.expect(t, !slot.released && !s.dead)
 	testing.expect_value(t, probe.calls, 1)
 	testing.expect_value(t, probe.released, 0)
-	live_release(s, slot)
+	live_release(s, slot, .Connection)
 }
 
 @(private = "file")
@@ -2042,7 +2047,7 @@ h3_invalid_response_fails_only_its_stream :: proc(t: ^testing.T) {
 
 	testing.expect(t, !s.dead && s.reason == "")
 	testing.expect_value(t, released, 6)
-	live_release(s, live_in_stream(s, 24))
+	live_release(s, live_in_stream(s, 24), .Connection)
 	testing.expect_value(t, released, 7)
 }
 
@@ -2125,7 +2130,7 @@ h3_server_tunnel_truncated_in_a_frame_header_is_a_frame_error :: proc(t: ^testin
 	testing.expect(t, live_request_frames(s, slot) && !s.dead && slot.parsed == slot.contig)
 	slot.fin = true
 	testing.expect(t, !live_request_frames(s, slot) && s.dead)
-	live_release(s, slot)
+	live_release(s, slot, .Connection)
 	live_slot_free(s, slot)
 }
 
@@ -2164,7 +2169,7 @@ h3_server_tunnel_resumes_after_input_backpressure :: proc(t: ^testing.T) {
 	testing.expect(t, !slot.connect_backpressure)
 	testing.expect_value(t, slot.parsed, slot.contig)
 	testing.expect_value(t, slot.connect.input_n, 100)
-	live_release(s, slot)
+	live_release(s, slot, .Connection)
 	live_slot_free(s, slot)
 }
 
@@ -2264,7 +2269,7 @@ h3_server_tunnel_stays_open_until_the_handler_is_done :: proc(t: ^testing.T) {
 		state.resumes,
 		state.drops,
 	)
-	live_release(s, slot)
+	live_release(s, slot, .Connection)
 	live_slot_free(s, slot)
 }
 
@@ -2295,7 +2300,7 @@ h3_server_tunnel_reaches_the_peers_end_after_the_handler_is_done :: proc(t: ^tes
 		slot.parsed,
 		slot.contig,
 	)
-	live_release(s, slot)
+	live_release(s, slot, .Connection)
 	live_slot_free(s, slot)
 }
 
@@ -2428,7 +2433,7 @@ h3_request_body_must_match_its_content_length :: proc(t: ^testing.T) {
 			testing.expect_value(t, string(slot.request.body), sample.body)
 		}
 
-		live_release(s, slot)
+		live_release(s, slot, .Connection)
 		live_slot_free(s, slot)
 		qpack_transport_destroy(&peer)
 		qpack_transport_destroy(&s.qpack)
@@ -2468,7 +2473,7 @@ h3_request_authority_comes_from_host_without_authority :: proc(t: ^testing.T) {
 		live_request_frames(s, slot)
 		testing.expectf(t, !s.dead && slot.dispatched, "%v: dead %v (%q), dispatched %v", sample.fields, s.dead, s.reason, slot.dispatched)
 		testing.expect_value(t, slot.request.authority, sample.authority)
-		live_release(s, slot)
+		live_release(s, slot, .Connection)
 		live_slot_free(s, slot)
 		qpack_transport_destroy(&peer)
 		qpack_transport_destroy(&s.qpack)
@@ -2570,7 +2575,7 @@ h3_request_with_a_bad_trailer_section_fails_its_stream :: proc(t: ^testing.T) {
 			}
 		}
 
-		live_release(s, slot)
+		live_release(s, slot, .Connection)
 		live_slot_free(s, slot)
 		qpack_transport_destroy(&peer)
 		qpack_transport_destroy(&s.qpack)
@@ -2594,7 +2599,7 @@ h3_request_ending_inside_a_frame_is_a_frame_error :: proc(t: ^testing.T) {
 	slot.fin = true
 	testing.expect(t, !live_request_frames(s, slot) && s.dead)
 	testing.expectf(t, strings.contains(s.reason, "H3_Frame_Error"), "closed for %q", s.reason)
-	live_release(s, slot)
+	live_release(s, slot, .Connection)
 }
 
 // SETTINGS on a request stream is H3_FRAME_UNEXPECTED, even when its payload
@@ -2611,7 +2616,7 @@ h3_request_stream_settings_frame_is_unexpected_before_its_payload :: proc(t: ^te
 	slot.contig = copy(slot.buf, []u8{0x04, 0x04, 0x01, 0x01, 0x01, 0x02})
 	testing.expect(t, !live_request_frames(s, slot) && s.dead)
 	testing.expectf(t, strings.contains(s.reason, "H3_Frame_Unexpected"), "closed for %q", s.reason)
-	live_release(s, slot)
+	live_release(s, slot, .Connection)
 }
 
 // A server unidirectional stream of unknown type is discarded, and its slot
@@ -2696,7 +2701,7 @@ bench_open :: proc() -> ^Request_Bench {
 @(private)
 bench_close :: proc(b: ^Request_Bench, slot: ^In_Stream) {
 	if slot != nil {
-		live_release(b.s, slot)
+		live_release(b.s, slot, .Connection)
 		live_slot_free(b.s, slot)
 	}
 
@@ -3047,6 +3052,40 @@ h3_response_rate_resets_a_stalled_tail_whose_fin_left :: proc(t: ^testing.T) {
 	testing.expect(t, live_response_rate(s, slot, 2000), "the connection failed")
 	testing.expect(t, !s.timeout_closing && !s.dead, "one stalled tail closed the connection")
 	testing.expect(t, s.transport.bufs[0].reset && !slot.sent, "the tail was not reset")
+}
+
+// A response that is still being written and falls under the minimum rate is
+// reset and released to the application as a deadline of this side.
+@(test)
+h3_response_rate_releases_an_unfinished_response_as_a_deadline :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	s.adopted = true
+	s.transport.initialized = true
+	s.transport.phase = .Established
+	s.transport.bufs[0] = {
+		used = true,
+		id   = 0,
+	}
+	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
+	defer qpack_transport_destroy(&s.qpack)
+	probe: Qpack_Cancel_Probe
+	s.on_request_user = &probe
+	s.on_request_release = qpack_cancel_probe_release
+	slot := &s.in_streams[0]
+	slot.used = true
+	slot.id = 0
+	slot.dispatched = true
+	slot.ready = true
+	slot.rate_blocked = true
+	slot.rate_started = true
+	slot.rate.debt = RESPONSE_RATE_GRACE
+	slot.rate.last = 1000 * i64(time.Millisecond)
+	slot.rate.waiting = true
+	testing.expect(t, live_response_rate(s, slot, 2000), "the connection failed")
+	testing.expect(t, slot.released && !s.dead, "the response was not released alone")
+	testing.expect_value(t, probe.released, 1)
+	testing.expect_value(t, probe.reason, Release_Reason.Deadline)
 }
 
 // A receive pass that ended the connection leaves the send pass nothing to

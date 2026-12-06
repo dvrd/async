@@ -78,7 +78,7 @@ raw_body_worker :: proc(s: ^Raw_Body_Server) {
 				_, e := quic.write(&p.transport, slot.id, nil, true)
 
 				if e == .None {
-					slot.request.completed = true; slot.sent = true; live_release(p, &slot)
+					slot.request.completed = true; slot.sent = true; live_release(p, &slot, .Completed)
 				}
 			}
 		}
