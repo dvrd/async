@@ -608,7 +608,7 @@ kinds as `HTTP2_Error` members of the same name.
 | client 381 | `h2_client_cancel` | `.Cancelled` with `http = IO_Failed` | `.Cancelled`, `http` zero |
 | client 440, 499, 768, 1069 | `h2_client_shutdown`, `h2_exchange_begin`, `h2_tunnel_open`, `h2_exchange_client` | `.Invalid_Config` (invalid client/exchange) | `.Not_Initialized` |
 | client 512, 778 | `h2_exchange_begin`, `h2_tunnel_open` | `.Closed` for local shutdown, GOAWAY, engine failure, lost transport | local shutdown → `.Closed`; GOAWAY → `.Peer_Closed`; engine/transport failure → the client's failure `error` |
-| client 517, 821 | `h2_exchange_begin`, `h2_tunnel_open` | `h2_client_fields` `http.Error` dropped → `.Invalid_Config` | `.Invalid_Config` (bad URL/method) or `.Capacity` (`Header_Limit`), `http` kept |
+| client 517, 821 | `h2_exchange_begin`, `h2_tunnel_open` | `h2_client_fields` `http.Error` dropped → `.Invalid_Config` | `.Invalid_Config` (bad URL/method, or a field section over `header_fields`: `http = Header_Limit`), `http` kept |
 | client 538, 585, 631, server 436, 526 | exchange/tunnel/request misuse | `.Invalid_Config` (write on a tunnel's exchange, read on an accepted tunnel) | `.Wrong_Phase` |
 | client 541 | `h2_exchange_write` | `.Closed` for after finish, closed, response ended | `.Wrong_Phase` / `.Closed` / `.Peer_Closed` |
 | client 1033, 1043 | `h2_client_open` | `.Capacity` (every slot held by an undestroyed exchange) | unchanged |

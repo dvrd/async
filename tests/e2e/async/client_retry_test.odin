@@ -6,6 +6,7 @@ package async_e2e
 // 9.3.1), and a request HTTP/2 refused (RFC 9113 section 8.7). Raw peers on a
 // thread play the server.
 
+import "core:fmt"
 import "core:net"
 import "core:strings"
 import "core:sync"
@@ -253,7 +254,7 @@ ur_h2_refuse :: proc(p: ^UR_H2_Peer, conn: net.TCP_Socket, stream: u32) {
 	sync.atomic_add(&p.refused, 1)
 }
 
-ur_h2_run :: proc(t: ^testing.T, method: async.HTTP_Method, body: []u8, answer_first := 0) -> (job: UC_Job, requests: int) {
+ur_h2_run :: proc(t: ^testing.T, method: async.HTTP_Method, body: []u8, answer_first := 0, headers: []async.HTTP_Header = nil, unbounded := false) -> (job: UC_Job, requests: int) {
 	r: async.Runtime
 	us_runtime(&r)
 	peer := new(UR_H2_Peer)
@@ -263,7 +264,7 @@ ur_h2_run :: proc(t: ^testing.T, method: async.HTTP_Method, body: []u8, answer_f
 	peer.listener = listener
 	peer.worker = thread.create_and_start_with_poly_data(peer, ur_h2_serve)
 	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = port}, protocols = {.H2}}}
-	jobs := [?]UC_Job{{client = 0, method = method, path = "/refused", body = body, timeout = 5 * time.Second}}
+	jobs := [?]UC_Job{{client = 0, method = method, path = "/refused", body = body, headers = headers, unbounded = unbounded, timeout = 5 * time.Second}}
 	run := UC_Runner {
 		port      = port,
 		configs   = configs[:],
@@ -313,6 +314,27 @@ client_does_not_retry_a_request_refused_after_an_interim_head :: proc(t: ^testin
 	job, requests := ur_h2_run(t, .GET, nil, 103)
 	testing.expectf(t, job.error != nil, "the refusal after the interim head: %v %d", job.error, job.status)
 	testing.expect_value(t, requests, 1)
+}
+
+// A request whose field section is over the client's header_fields cannot be
+// sent on any connection: it fails at once as the caller's request, as over
+// HTTP/1.1 and HTTP/3, and does not wait for a connection with room (with no
+// deadline, forever). No request reaches the server.
+@(test)
+client_fails_an_http2_request_with_too_many_fields_at_once :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	headers := make([]async.HTTP_Header, 129)
+	defer delete(headers)
+	for i in 0 ..< len(headers) {
+		headers[i] = {strings.clone(fmt.tprintf("x-f%d", i)), "v"}
+	}
+	defer for header in headers {
+		delete(header.name)
+	}
+	job, requests := ur_h2_run(t, .GET, nil, 0, headers, true)
+	testing.expectf(t, job.error == async.General_Error.Invalid_Config, "the request: %v %d (%v)", job.error, job.status, job.failure)
+	testing.expectf(t, job.failure == async.HTTP_Error.Header_Limit, "the reason: %v", job.failure)
+	testing.expect_value(t, requests, 0)
 }
 
 // A refused request whose caller already pushed body octets cannot be pushed

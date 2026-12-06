@@ -682,11 +682,12 @@ h2_client_peer_debug :: proc(c: ^H2_Client) -> []u8 {
 // then. The request is borrowed only during the call.
 //
 // .Pending: the stream limit is reached while other exchanges are open; the
-// client yields when one ends. .Capacity: no exchange is open and none can be,
-// or the request's fields do not fit. .Handle_Closed: h2_client_shutdown was called;
+// client yields when one ends. .Capacity: no exchange is open and none can be.
+// .Handle_Closed: h2_client_shutdown was called;
 // .EOF: the server sent GOAWAY; the connection's Error once it
-// failed. .Invalid_Config: the request does not map to HTTP/2 fields, or its
-// URL is ws or wss (http.url_is_websocket; h2_exchange_failure's http is
+// failed. .Invalid_Config: the request does not map to HTTP/2 fields, its
+// fields do not fit (h2_exchange_failure's http is .Header_Limit), or its URL
+// is ws or wss (http.url_is_websocket; h2_exchange_failure's http is
 // .Invalid_URL then).
 h2_exchange_begin :: proc(
 	c: ^H2_Client,
@@ -736,7 +737,9 @@ h2_exchange_begin :: proc(
 	count, mapped := h2_client_fields(d.fields, d.names, c._headers, request^, content_length, "", accept)
 
 	if mapped != nil {
-		return h2_fields_error(mapped)
+		x._error = h2_fields_error(mapped)
+		x._failure = { http = mapped }
+		return x._error
 	}
 
 	end_stream := content_length == 0 || !http.request_body_allowed(request.method)
@@ -1269,7 +1272,9 @@ h2_tunnel_open :: proc(
 	count, mapped := h2_client_fields(d.fields, d.names, c._headers, request, -1, protocol, "")
 
 	if mapped != nil {
-		return h2_fields_error(mapped)
+		x._error = h2_fields_error(mapped)
+		x._failure = { http = mapped }
+		return x._error
 	}
 
 	if error := h2_client_open(c, x, d.fields[:count], false, "CONNECT", {}); error != nil {
@@ -1341,13 +1346,9 @@ h2_client_closed_error :: proc(c: ^H2_Client) -> Error {
 	return .Handle_Closed
 }
 
-// h2_client_fields' refusal: a field section that does not fit is a bound
-// reached, anything else the caller's request.
+// h2_client_fields' refusal: a field section the client cannot send, one that
+// does not fit included, is the caller's request.
 h2_fields_error :: proc(mapped: http.Error) -> Error {
-	if mapped == .Header_Limit {
-		return .Capacity
-	}
-
 	return General_Error.Invalid_Config
 }
 

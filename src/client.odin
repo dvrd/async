@@ -1928,6 +1928,7 @@ client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: E
 			continue
 		}
 
+		x._failure.protocol, x._failure.http = .H2, x._h2._failure.http
 		return false, begun
 	}
 
