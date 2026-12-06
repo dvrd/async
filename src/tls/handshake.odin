@@ -27,7 +27,10 @@ engine_handshake :: proc(conn: ^Conn) -> Error {
 // Authenticates within the earlier of the configured handshake budget and the
 // caller's absolute deadline. Zero preserves handshake's existing behavior.
 // Synchronous callbacks cannot be interrupted; expiry is checked on return.
+// An established connection returns nil at once, whatever the deadline.
 engine_handshake_until :: proc(conn: ^Conn, deadline: time.Time) -> Error {
+	if conn != nil && conn.phase == .Established do return {}
+
 	effective := deadline
 	// Preserve one effective absolute cutoff, including for callbacks which
 	// return success after the earlier configured handshake budget elapsed.

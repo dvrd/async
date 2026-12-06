@@ -28,6 +28,10 @@ Over HTTP/3 `request_failure` (and every `h3_*` request call that returns the cl
 
 `tls.Config.key_log_writer` and the Socket's `unsafe_secret_logger` were closed (and the `^os.File` freed) when the connection's secrets were cleared, except after a handshake that failed before the ServerHello. A key log shared by several connections was written after it was freed. The file is now the caller's, as Go's `KeyLogWriter` is: no connection closes it, and one file may serve any number of connections. **Hosts check:** a host that sets a key log closes it after its last connection; Saba and surf set none, nothing to change.
 
+### `tls.handshake_until` on an established Conn returns nil
+
+`handshake_until` with a deadline already past, on a Conn whose handshake had completed, failed the connection (keys cleared, `.Failed`) and returned a timeout. It now returns nil and leaves the connection as it is, as its doc and Go's `HandshakeContext` say; a handshake that completes after its deadline still fails. **Hosts check:** nothing; Saba and surf do not call it.
+
 ### The HTTP/3 server is `H3_Server`; the UDP socket is `quic.Listener`
 
 `H3_Listener`, `H3_Listener_Config` and every `h3_listener_*` procedure are `H3_Server`, `H3_Server_Config` and `h3_server_*`. `Server_Config.http3` and the handler take the new names. The capsule type is `http3.Server`: it holds the handler and one `Live` per connection. The bound UDP socket, the connection-id table, Retry, version negotiation and the stateless reset are `quic.Listener` (`listener_listen`, `listener_step`). A `Live` starts with the QUIC connection (`quic.Server_Conn`) the listener demuxes. **Hosts check:** rename the facade. A host that reached into `http3.Listener` uses `http3.Server`. Nothing about a request or a response changes.

@@ -516,13 +516,24 @@ handshake_until_requires_bounded_transport_and_preserves_old_signature :: proc(t
 	testing.expect(t,error != nil && state.writes == 1)
 }
 
+// An established Conn has nothing left to do: handshake_until returns nil
+// whatever the deadline, does no I/O and leaves the connection as it was
+// (Go's HandshakeContext). A handshake that completes after its deadline
+// still fails (handshake_until_check).
 @(test)
-handshake_until_expired_terminal_success_cannot_expose_application_state :: proc(t: ^testing.T) {
-	conn := Conn{phase=.Established,handshake_complete=true}
-	error := engine_handshake_until(&conn,time.time_add(time.now(),-time.Second))
-	testing.expect_value(t,error,Error(net.Network_Error(net.TCP_Recv_Error.Timeout)))
-	testing.expect_value(t,conn.phase,.Failed)
-	testing.expect(t,!conn.handshake_complete)
+handshake_until_on_an_established_conn_is_a_no_op :: proc(t: ^testing.T) {
+	state: Deadline_Test_Transport
+	conn := deadline_test_conn(&state)
+	conn.phase = .Established
+	conn.handshake_complete = true
+	for deadline in ([?]time.Time{time.time_add(time.now(), -time.Second), {}, time.time_add(time.now(), time.Second)}) {
+		error := engine_handshake_until(&conn, deadline)
+		testing.expect_value(t, error, nil)
+		testing.expect_value(t, conn.phase, Conn_Phase.Established)
+		testing.expect(t, conn.handshake_complete)
+	}
+	testing.expect_value(t, state.writes, 0)
+	testing.expect_value(t, state.first, time.Time{})
 }
 
 Early_Alert_Transport :: struct {

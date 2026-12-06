@@ -823,6 +823,7 @@ handshake :: proc(conn: ^Conn) -> Error {
 }
 
 // handshake_until is `handshake` with an absolute deadline for the whole of it.
+// On an established Conn it returns nil and does nothing.
 @(require_results)
 handshake_until :: proc(conn: ^Conn, deadline: time.Time) -> Error {
 	return handshake_error(engine_handshake_until(conn, deadline))
