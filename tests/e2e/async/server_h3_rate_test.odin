@@ -62,6 +62,9 @@ server_h3_response_min_rate_opt_out :: proc(t: ^testing.T) {
 			log.infof("%s, never read: status %d, error %v, after %v", target, result.status, result.error, took)
 			if target == "/stream" {
 				testing.expectf(t, result.error != .None && result.error != .Deadline && took < budget, "the unread response was reset before the deadline: %v after %v", result.error, took)
+				if us_wait_failure(t, &app, .H3) {
+					testing.expectf(t, app.failure[.H3] == .Deadline_Exceeded, "request_failure after the response-rate reset: %v", app.failure[.H3])
+				}
 			} else {
 				testing.expectf(t, result.error == .Deadline && took >= budget - 100 * time.Millisecond, "the opted-out response was held until the client's deadline: %v after %v", result.error, took)
 			}

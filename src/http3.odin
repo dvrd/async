@@ -729,6 +729,10 @@ h3_server_stop :: proc(l: ^H3_Server) {
 	for len(l._records) > 0 {
 		rec := l._records[0]
 		h3_record_closed(rec, true)
+		if rec.reason == nil {
+			rec.reason = l._error if l._error != nil else .Host_Cancelled
+		}
+
 		if !rec.handler_done && l._handler != nil {
 			_ = l._handler(l, &rec.request, l._user)
 		}
@@ -923,7 +927,7 @@ h3_tunnel_accept :: proc(l: ^H3_Server, id: H3_Stream_Id, status: int, headers: 
 }
 
 // Reads tunnel bytes into buffer. .Pending: nothing buffered yet.
-// .EOF: the peer finished. .Host_Cancelled: the peer reset the stream.
+// .EOF: the peer finished. .Peer_Reset: the peer reset the stream.
 // .Handle_Closed: the tunnel closed here.
 h3_server_tunnel_read :: proc(t: ^H3_Server_Tunnel, buffer: []u8) -> (int, Error) {
 	rec, error := h3_tunnel_record(t)
@@ -951,7 +955,7 @@ h3_server_tunnel_read :: proc(t: ^H3_Server_Tunnel, buffer: []u8) -> (int, Error
 // Queues a prefix of data on the tunnel and returns its length: as much as
 // the tunnel's output buffer takes now (h3_tunnel_writable). .Pending: the
 // buffer is full; the tunnel's readiness changes when it drained. .Handle_Closed
-// after h3_tunnel_finish or a reset here; .Host_Cancelled after a peer reset.
+// after h3_tunnel_finish or a reset here; .Peer_Reset after a peer reset.
 h3_server_tunnel_write :: proc(t: ^H3_Server_Tunnel, data: []u8) -> (int, Error) {
 	rec, error := h3_tunnel_record(t)
 
@@ -1189,6 +1193,8 @@ H3_Record :: struct {
 	step_done:           bool,
 	finished:            bool,
 	reset_sent:          bool,
+	// Why the request closed, once it closed with a reset (h3_release_error).
+	reason:              Error,
 	readiness:           H3_Readiness,
 	// Call the handler at the next handler pass.
 	dirty:               bool,
@@ -1365,14 +1371,53 @@ h3_record_get :: proc(l: ^H3_Server, id: H3_Stream_Id) -> (^H3_Record, Error) {
 	return nil, .Not_Initialized
 }
 
-// Why a closed request closed: .Peer_Reset when it was reset (not by this
-// side), .Handle_Closed otherwise.
+// Why a closed request closed: .Handle_Closed when it ended here (it
+// completed, or this side reset it). A reset says why: .Peer_Reset (the
+// peer's), .Deadline_Exceeded (a deadline of the server), .Host_Cancelled (the
+// handler's cancel or failure, or the server's stop), protocol_failed() (the
+// peer sent invalid data), mem.Allocator_Error.Out_Of_Memory, or the
+// connection's Error (internal_fault(.Invalid_Connection) when it is not
+// known). .Peer_Reset when the capsule gave no reason.
 h3_record_closed_error :: proc(rec: ^H3_Record) -> Error {
-	if rec.request.reset && !rec.reset_sent {
-		return .Peer_Reset
+	if !rec.request.reset || rec.reset_sent {
+		return .Handle_Closed
 	}
 
-	return .Handle_Closed
+	if rec.reason != nil {
+		return rec.reason
+	}
+
+	return .Peer_Reset
+}
+
+// The root Error for a capsule release: nil when the request completed.
+h3_release_error :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> Error {
+	switch r.release_reason {
+	case .Completed:
+		return nil
+	case .Peer_Reset:
+		return .Peer_Reset
+	case .Deadline:
+		return .Deadline_Exceeded
+	case .Handler:
+		return .Host_Cancelled
+	case .Local:
+		return mem.Allocator_Error.Out_Of_Memory
+	case .Malformed:
+		return protocol_failed()
+	case .Connection:
+		if !l._stopped {
+			return internal_fault(.Invalid_Connection)
+		}
+
+		if l._error != nil {
+			return l._error
+		}
+
+		return .Host_Cancelled
+	}
+
+	return nil
 }
 
 // owner_or_idle for a server tunnel's listener task.
@@ -1913,6 +1958,10 @@ h3_on_release :: proc(user: rawptr, r: ^http3.Server_Request) {
 	}
 
 	h3_record_closed(rec, !r.completed)
+	if !r.completed {
+		rec.reason = h3_release_error(l, r)
+	}
+
 	l._again = true
 }
 

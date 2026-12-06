@@ -2276,6 +2276,7 @@ internal	H3_Record.step_again	field	bool
 internal	H3_Record.step_done	field	bool
 internal	H3_Record.finished	field	bool
 internal	H3_Record.reset_sent	field	bool
+internal	H3_Record.reason	field	Error
 internal	H3_Record.readiness	field	H3_Readiness
 internal	H3_Record.dirty	field	bool
 internal	H3_Record.handler_done	field	bool
@@ -2380,6 +2381,7 @@ internal	H3_Server_Request.body	field	[]u8
 internal	H3_Server_Request.user_data	field	rawptr
 internal	H3_Server_Request.connection	field	u64
 internal	H3_Server_Request.response_min_rate	field	int
+internal	H3_Server_Request.release_reason	field	Release_Reason
 internal	H3_Server_Response	alias	http3_api.Server_Response
 internal	H3_Server_Response	target	struct
 internal	H3_Server_Response.response_timeout	field	time.Duration
@@ -3507,6 +3509,7 @@ internal	h3_record_get	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> (^H3_Record
 internal	h3_record_open	proc	proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record
 internal	h3_record_readiness	proc	proc(rec: ^H3_Record, endpoint: ^http3.Connect_Stream) -> H3_Readiness
 internal	h3_record_run	proc	proc(l: ^H3_Server, rec: ^H3_Record)
+internal	h3_release_error	proc	proc(l: ^H3_Server, r: ^http3.Server_Request) -> Error
 internal	h3_request_defer	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> (Deferred_Producer, Error)
 internal	h3_request_read	proc	proc(l: ^H3_Server, id: H3_Stream_Id, buffer: []u8) -> (int, Error)
 internal	h3_request_streams	proc	proc(config: H3_Server_Config) -> int

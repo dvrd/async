@@ -698,6 +698,58 @@ h3_record_open_joins_cookie_fields :: proc(t: ^testing.T) {
 	testing.expect_value(t, rec.request.content_length, 0)
 }
 
+// What a closed request reads for each reason the capsule released it with
+// (h3_release_error), and for the ends that are no reset.
+@(test)
+h3_release_reason_maps_to_the_root_error :: proc(t: ^testing.T) {
+	Row :: struct {
+		reason:     http3.Release_Reason,
+		completed:  bool,
+		stopped:    bool,
+		cause:      Error,
+		reset_sent: bool,
+		want:       Error,
+	}
+	rows := [?]Row {
+		{reason = .Completed, completed = true, want = .Handle_Closed},
+		{reason = .Peer_Reset, want = .Peer_Reset},
+		{reason = .Deadline, want = .Deadline_Exceeded},
+		{reason = .Handler, want = .Host_Cancelled},
+		{reason = .Local, want = mem.Allocator_Error.Out_Of_Memory},
+		{reason = .Malformed, want = protocol_failed()},
+		{reason = .Connection, want = internal_fault(.Invalid_Connection)},
+		{reason = .Connection, stopped = true, want = .Host_Cancelled},
+		{reason = .Connection, stopped = true, cause = .Deadline_Exceeded, want = .Deadline_Exceeded},
+		{reason = .Deadline, reset_sent = true, want = .Handle_Closed},
+	}
+	for row, i in rows {
+		l: H3_Server
+		l._self = &l
+		l._config.allocator = context.allocator
+		l._records = make([dynamic]^H3_Record)
+		defer delete(l._records)
+		r := http3.Server_Request {
+			method = "GET",
+			target = "/",
+			scheme = "https",
+		}
+		rec := h3_record_open(&l, &r)
+		if !testing.expectf(t, rec != nil, "row %d: opened", i) {
+			return
+		}
+		defer h3_record_free(&l, rec)
+		r.user_data = rec
+		r.completed = row.completed
+		r.release_reason = row.reason
+		l._stopped = row.stopped
+		l._error = row.cause
+		rec.reset_sent = row.reset_sent
+		h3_on_release(&l, &r)
+		testing.expectf(t, rec.request.closed && rec.request.reset == !row.completed, "row %d: closed, reset %v", i, rec.request.reset)
+		testing.expect_value(t, h3_record_closed_error(rec), row.want)
+	}
+}
+
 // An empty cookie field is no cookie-pair (RFC 6265 section 4.2.1): the join
 // skips it, and a request whose cookie fields are all empty has none.
 @(test)

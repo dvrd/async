@@ -108,6 +108,11 @@ US_App :: struct {
 	ws_refused:  int,
 	// What response_trailers returned for /trailers, per protocol.
 	trailer_error: [async.Protocol]async.Error,
+	// What request_failure returned on a handler's closing call, per
+	// protocol, and how many closing calls recorded one (the count is
+	// stored last, so it is the flag to wait on).
+	failure:       [async.Protocol]async.Error,
+	failure_seen:  [async.Protocol]int,
 	// The handler; nil is us_handler.
 	handler:       async.Handler,
 	// ub_handler: the bodies of /big and /huge, and per protocol the answers
@@ -374,12 +379,29 @@ us_end :: proc(t: ^testing.T, app: ^US_App) {
 	}
 }
 
+// Records request_failure on a handler's closing call.
+us_record_failure :: proc(app: ^US_App, r: ^async.Server_Request, protocol: async.Protocol) {
+	app.failure[protocol] = async.request_failure(r)
+	intrinsics.atomic_add(&app.failure_seen[protocol], 1)
+}
+
+// Waits, as a hang guard, until the handler recorded a failure on protocol.
+us_wait_failure :: proc(t: ^testing.T, app: ^US_App, protocol: async.Protocol) -> bool {
+	start := time.tick_now()
+	for intrinsics.atomic_load(&app.failure_seen[protocol]) == 0 && time.tick_since(start) < 30 * time.Second {
+		time.sleep(time.Millisecond)
+	}
+
+	return testing.expectf(t, intrinsics.atomic_load(&app.failure_seen[protocol]) > 0, "%v: the handler saw its request close", protocol)
+}
+
 us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	q := cast(^US_Req)r.user
 	protocol := async.request_protocol(r)
 	if async.request_closed(r) {
 		if q != nil {
+			us_record_failure(app, r, protocol)
 			if async.request_reset(r) {
 				intrinsics.atomic_add(&app.resets[protocol], 1)
 				if q.route == .Hold {
@@ -1094,6 +1116,107 @@ server_shutdown_resets_what_is_open_at_its_deadline :: proc(t: ^testing.T) {
 	testing.expect(t, intrinsics.atomic_load(&app.hold_reset), "the held request was reset")
 	net.close(client)
 	end_runtime(t, &r)
+}
+
+// request_failure of a request the shutdown reset at its deadline is
+// .Host_Cancelled over HTTP/1.1 and HTTP/3: /hold is open on each protocol,
+// and the server stops 200 ms after the shutdown began. HTTP/2 is not asserted:
+// its drain deadline closes the requests with no driver error and they read
+// .Handle_Closed (h2_server_close_all), which the contract does not say.
+@(test)
+server_shutdown_failure_is_host_cancelled_over_http1_and_http3 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	app := &site.app
+	port := app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.H2}},
+		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+	}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/hold", timeout = -1},
+		{client = 1, method = .GET, path = "/hold", timeout = -1},
+		{client = 2, method = .GET, path = "/hold", timeout = -1},
+	}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	stopping := thread.create_and_start_with_poly_data(app, proc(app: ^US_App) {
+		start := time.tick_now()
+		for time.tick_since(start) < 30 * time.Second {
+			if intrinsics.atomic_load(&app.requests[.HTTP1]) > 0 && intrinsics.atomic_load(&app.requests[.H2]) > 0 && intrinsics.atomic_load(&app.requests[.H3]) > 0 {
+				break
+			}
+			time.sleep(time.Millisecond)
+		}
+		async.server_shutdown(&app.server, async.deadline_after(app.r, 200 * time.Millisecond))
+	})
+	uc_run(t, &run, &r)
+	thread.join(stopping)
+	thread.destroy(stopping)
+	uc_free(&run)
+	uc_site_stop(t, site)
+	for p in ([]async.Protocol{.HTTP1, .H3}) {
+		if us_wait_failure(t, app, p) {
+			testing.expectf(t, app.failure[p] == .Host_Cancelled, "%v: request_failure after the shutdown deadline: %v", p, app.failure[p])
+		}
+	}
+}
+
+// A request nobody answers ends at its server's timer: request_failure is
+// .Deadline_Exceeded, over HTTP/3 (request_timeout) as over HTTP/2
+// (response_timeout).
+@(test)
+server_request_timeout_reads_deadline_exceeded :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	for protocol in ([]async.Protocol{.H2, .H3}) {
+		r: async.Runtime
+		site := new(UC_Site, runtime.heap_allocator())
+		defer free(site, runtime.heap_allocator())
+		us_runtime(&r)
+		if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
+			panic("the trust roots did not load")
+		}
+		assert(async.h3_pool_init(&site.pool, {}) == nil)
+		config := async.Server_Config {
+			tls       = us_tls(&site.app),
+			protocols = {.HTTP1, .H2, .H3},
+			http2    = {response_timeout = 300 * time.Millisecond},
+			http3     = {request_timeout = 300 * time.Millisecond},
+		}
+		if !us_start_shared(t, &site.app, &r, config) {
+			uc_site_stop(t, site)
+			return
+		}
+		app := &site.app
+		dial := uc_dial(app.port, &site.roots)
+		configs := [?]async.Client_Config{{dial = dial, protocols = {protocol}, h3_pool = &site.pool}}
+		jobs := [?]UC_Job{{client = 0, method = .GET, path = "/hold", timeout = 10 * time.Second}}
+		run := UC_Runner {
+			port    = app.port,
+			configs = configs[:],
+			jobs    = jobs[:],
+		}
+		uc_run(t, &run, &r)
+		testing.expectf(t, jobs[0].error != nil, "%v: the held request did not succeed", protocol)
+		if us_wait_failure(t, app, protocol) {
+			testing.expectf(t, app.failure[protocol] == .Deadline_Exceeded, "%v: request_failure after the timer: %v", protocol, app.failure[protocol])
+		}
+		uc_free(&run)
+		uc_site_stop(t, site)
+	}
 }
 
 // Sends bytes on a raw TCP connection to the server and reads what comes back
@@ -2040,6 +2163,7 @@ uz_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 	protocol := async.request_protocol(r)
 	if async.request_closed(r) {
 		if q != nil {
+			us_record_failure(app, r, protocol)
 			if async.request_reset(r) {
 				intrinsics.atomic_add(&app.resets[protocol], 1)
 			}
@@ -2129,6 +2253,7 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 		testing.expectf(t, us_count(&app.send_failed, p) == 0, "%v: response_send took the answer", p)
 		testing.expectf(t, us_count(&app.cancelled, p) == 1, "%v: exchange_cancel ended it", p)
 		testing.expectf(t, us_count(&app.resets, p) == 1, "%v: the server saw one reset", p)
+		testing.expectf(t, app.failure[p] == .Host_Cancelled, "%v: request_failure after the handler's cancel: %v", p, app.failure[p])
 	}
 }
 

@@ -999,7 +999,7 @@ request_closed :: proc(r: ^Server_Request) -> bool {
 
 // Why the request was reset (request_reset): .Peer_Reset for the peer's
 // reset, .Deadline_Exceeded for a deadline, .Host_Cancelled for a server cancel or a handler
-// that cancelled its response, the connection's Error when it ended under the
+// that cancelled or failed its response, the connection's Error when it ended under the
 // request, the websocket session's for an unclean close. Zero while the
 // request is open and after a clean end. On the request's task.
 request_failure :: proc(r: ^Server_Request) -> Error {
