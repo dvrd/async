@@ -20,6 +20,17 @@ ROOTS_TEST_BAD_PEM :: "-----BEGIN CERTIFICATE-----\nnot*base64\n-----END CERTIFI
 // Valid PEM whose body ("hello") is no certificate.
 ROOTS_TEST_BAD_DER :: "-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n"
 
+// trust_store_required is true where a missing system trust store is a broken
+// host, not a reason to skip: under CI, ASYNC_STRICT=1 or
+// ASYNC_REQUIRE_INTEROP=1, as for the interop tools.
+trust_store_required :: proc() -> bool {
+	ci := os.get_env("CI", context.temp_allocator)
+	strict := os.get_env("ASYNC_STRICT", context.temp_allocator)
+	required := os.get_env("ASYNC_REQUIRE_INTEROP", context.temp_allocator)
+
+	return ci != "" || strict == "1" || required == "1"
+}
+
 roots_test_bundle :: proc(parts: ..string) -> []u8 {
 	size := 0
 	for part in parts do size += len(part)

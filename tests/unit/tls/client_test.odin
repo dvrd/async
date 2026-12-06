@@ -981,6 +981,10 @@ client_connections_share_the_system_roots :: proc(t: ^testing.T) {
 	}
 	first, first_roots, first_err := client_trust(config, context.allocator)
 	if first_err == .Missing_Trust_Roots {
+		if trust_store_required() {
+			testing.expect(t, false, "no system trust store, and CI (or ASYNC_STRICT / ASYNC_REQUIRE_INTEROP) requires one")
+			return
+		}
 		log.info("Skipping: this system has no trust store")
 		return
 	}

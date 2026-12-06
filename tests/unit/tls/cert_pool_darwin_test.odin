@@ -74,6 +74,10 @@ darwin_roots_load_the_system_anchors :: proc(t: ^testing.T) {
 	loaded := cert_pool_load_darwin(pool)
 	if loaded == nil && pool.count == 0 {
 		testing.expect_value(t, pool.count, 0)
+		if trust_store_required() {
+			testing.expect(t, false, "no system trust store, and CI (or ASYNC_STRICT / ASYNC_REQUIRE_INTEROP) requires one")
+			return
+		}
 		log.info("Skipping: this system has no trust store")
 		return
 	}
