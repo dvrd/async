@@ -304,7 +304,15 @@ e2e_pool_drain_and_close_with_work_open :: proc(t: ^testing.T) {
 	// They close; the drain then finishes and the server's connection ends.
 	for &tunnel, index in tunnels {
 		r := e2e_tunnel_run(&tunnel, 0, 0, true, true, E2E_EXCHANGE_WAIT)
-		testing.expectf(t, r.error == .None && r.ended, "tunnel %d close during the drain: %v ended %v", index, r.error, r.ended)
+		testing.expectf(
+			t,
+			r.error == .None && r.ended,
+			"tunnel %d close during the drain: %v ended %v (%s)",
+			index,
+			r.error,
+			r.ended,
+			e2e_tunnel_report(x.pool, &tunnel),
+		)
 		client_connect_detach(&tunnel)
 	}
 

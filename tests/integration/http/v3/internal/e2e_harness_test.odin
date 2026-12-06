@@ -1,5 +1,6 @@
 package http3
 
+import "shared:async/quic"
 import "shared:async/tls"
 import "core:fmt"
 import "core:mem"
@@ -958,6 +959,45 @@ e2e_tunnel_run :: proc(
 			return r
 		}
 	}
+}
+
+// Describes a tunnel and every lane of its pool, for a failed tunnel
+// assertion: which side closed each lane, with what, and what the tunnel's
+// stream still holds. The text lives in the temp allocator.
+e2e_tunnel_report :: proc(pool: ^Pool, tunnel: ^Client_Connect) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(
+		&b,
+		"tunnel: error %v remote_fin %v input_n %d end_read %v fin_sent %v",
+		tunnel.error,
+		tunnel.stream.remote_fin,
+		tunnel.stream.input_n,
+		tunnel.stream.end_read,
+		tunnel.stream.fin_sent,
+	)
+
+	for &slot, index in pool.slots[:pool.config.max_lanes] {
+		c := slot.client
+
+		if c == nil {
+			continue
+		}
+
+		code, application, closed := quic.peer_close(&c.transport)
+		fmt.sbprintf(
+			&b,
+			"; lane %d: dead %v peer_close (code %d application %v closed %v) close_started %v err %v",
+			index,
+			c.dead,
+			code,
+			application,
+			closed,
+			c.shutdown.close_started,
+			c.err,
+		)
+	}
+
+	return strings.to_string(b)
 }
 
 // Serves the certificate the config's get_certificate_user points at: a
