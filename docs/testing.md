@@ -158,6 +158,8 @@ Each suite must run every case it has: 146 for h2spec, 57 for h2specd, 301 for A
 
 CI runs all four in the `conformance` job on Ubuntu 24.04.
 
+CI runs the `interop:tls-*` and `interop:quic-*` commands (and `test:vendor-project`, `test:connect-lifecycle`) in the `Interop async` workflow (`.github/workflows/interop.yml`) on macOS: nightly, on pull requests into `main`, and on demand; each run keeps its JSON reports as the `interop-reports` artifact. `test:connect-compatibility` is left out: it needs an older Core source root whose `core:net` predates the fork's asynchronous connect, and the upstream tags `dev-2026-10` and `dev-2026-11` make the fork's compiler fail an assertion (`runtime.Type_Info.variant must be a union of pointers`), so no Core that both predates the connect and builds is known. The QUIC peers build against OpenSSL 4 (`openssl@4`): Homebrew's `libngtcp2_crypto_ossl` links it and the zero-RTT peer calls `SSL_set1_dnsname`, which OpenSSL 3.5 does not declare, so the QUIC steps put `openssl@4`'s `pkgconfig` directory first on `PKG_CONFIG_PATH`; the TLS steps use `openssl@3`.
+
 ## The Odin fork
 
 `ODIN_COMMIT` names the Odin fork commit that CI tests with. The harness prints, at the start of every run, whether the local fork, the compiler binary and the fork working tree match it. `task odin:pin` records the current fork commit in `ODIN_COMMIT`. `ASYNC_STRICT_ODIN=1` makes a mismatch fatal; CI sets it. CI sets `WEBTOOLS_SHARED` to an empty directory because the suites need no shared libraries other than `async` itself.

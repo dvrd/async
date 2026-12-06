@@ -1,0 +1,170 @@
+name: Interop async
+
+# The TLS and QUIC interop commands (docs/testing.md) against Go, OpenSSL and
+# ngtcp2 peers, plus the vendored-copy and connect-lifecycle programs. They
+# take about twelve minutes, so they run nightly, on pull requests into main
+# and on demand instead of on every pull request (test.yml).
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interop-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  interop:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      ASYNC_STRICT_ODIN: "1"
+      NGHTTP3_VERSION: 1.19.0
+      NGHTTP3_SHA256: 228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned Odin fork commit
+        run: echo "ODIN_COMMIT=$(cat ODIN_COMMIT)" >> "$GITHUB_ENV"
+
+      - name: Check out the Odin fork
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ vars.ODIN_FORK_REPOSITORY }}
+          ref: ${{ env.ODIN_COMMIT }}
+          path: odin
+          token: ${{ secrets.ODIN_FORK_TOKEN || github.token }}
+          persist-credentials: false
+
+      # libngtcp2_crypto_ossl links OpenSSL 4 (Homebrew's libngtcp2 depends on
+      # openssl@4), and the QUIC peer calls SSL_set1_dnsname, which only
+      # OpenSSL 4 declares. The TLS peers keep using openssl@3.
+      - name: Install dependencies
+        run: |
+          for attempt in 1 2 3; do
+            brew install llvm go-task go openssl@3 openssl@4 libngtcp2 && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 10
+          done
+
+      - name: Build libnghttp3
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/nghttp3.tar.xz" \
+            "https://github.com/ngtcp2/nghttp3/releases/download/v$NGHTTP3_VERSION/nghttp3-$NGHTTP3_VERSION.tar.xz"
+          echo "$NGHTTP3_SHA256  $RUNNER_TEMP/nghttp3.tar.xz" | shasum -a 256 -c -
+          tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/nghttp3.tar.xz"
+          cd "$RUNNER_TEMP/nghttp3-$NGHTTP3_VERSION"
+          CC=clang ./configure --prefix="$RUNNER_TEMP/nghttp3" --enable-lib-only --disable-shared
+          make -j"$(sysctl -n hw.ncpu)"
+          make install
+          echo "ASYNC_NGHTTP3_PREFIX=$RUNNER_TEMP/nghttp3" >> "$GITHUB_ENV"
+
+      - name: Build the Odin compiler
+        run: cd odin && PATH="$(brew --prefix llvm)/bin:$PATH" ./build_odin.sh release
+
+      - name: Prepare the interop environment
+        run: |
+          mkdir -p "$RUNNER_TEMP/interop"
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/nghttp3/lib/pkgconfig:$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "QUIC_PKG_CONFIG_PATH=$RUNNER_TEMP/nghttp3/lib/pkgconfig:$(brew --prefix openssl@4)/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Record tool versions
+        run: |
+          set +e
+          echo "::group::kernel and sources"
+          uname -a
+          cat ODIN_COMMIT
+          "$GITHUB_WORKSPACE/odin/odin" version
+          echo "::endgroup::"
+          echo "::group::toolchain"
+          clang --version
+          go version
+          task --version
+          "$(brew --prefix openssl@3)/bin/openssl" version
+          "$(brew --prefix openssl@4)/bin/openssl" version
+          echo "::endgroup::"
+          echo "::group::macOS packages"
+          sw_vers
+          brew list --versions llvm go-task go openssl@3 openssl@4 libngtcp2
+          echo "::endgroup::"
+
+      - name: Interop TLS flight
+        if: ${{ !cancelled() }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-flight -- --report "$RUNNER_TEMP/interop/tls-flight.json" --openssl "$(brew --prefix openssl@3)/bin/openssl" 2>&1 | tee "$RUNNER_TEMP/interop/tls-flight.log"
+
+      - name: Interop TLS over TCP
+        if: ${{ !cancelled() }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-tcp -- --report "$RUNNER_TEMP/interop/tls-tcp.json" 2>&1 | tee "$RUNNER_TEMP/interop/tls-tcp.log"
+
+      - name: Interop TLS offer
+        if: ${{ !cancelled() }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-offer -- --report "$RUNNER_TEMP/interop/tls-offer.json" 2>&1 | tee "$RUNNER_TEMP/interop/tls-offer.log"
+
+      - name: Interop TLS signing
+        if: ${{ !cancelled() }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-signing -- --report "$RUNNER_TEMP/interop/tls-signing.json" 2>&1 | tee "$RUNNER_TEMP/interop/tls-signing.log"
+
+      - name: Interop TLS hello
+        if: ${{ !cancelled() }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-hello 2>&1 | tee "$RUNNER_TEMP/interop/tls-hello.log"
+
+      - name: Interop TLS mutual authentication
+        if: ${{ !cancelled() }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-mtls -- --report "$RUNNER_TEMP/interop/tls-mtls.json" 2>&1 | tee "$RUNNER_TEMP/interop/tls-mtls.log"
+
+      - name: Interop TLS resumption
+        if: ${{ !cancelled() }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-resumption -- --report "$RUNNER_TEMP/interop/tls-resumption.json" 2>&1 | tee "$RUNNER_TEMP/interop/tls-resumption.log"
+
+      - name: Interop TLS ALPN
+        if: ${{ !cancelled() }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-alpn 2>&1 | tee "$RUNNER_TEMP/interop/tls-alpn.log"
+
+      - name: Interop TLS verify
+        if: ${{ !cancelled() }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-verify -- --report "$RUNNER_TEMP/interop/tls-verify.json" 2>&1 | tee "$RUNNER_TEMP/interop/tls-verify.log"
+
+      - name: Interop QUIC ECN
+        if: ${{ !cancelled() }}
+        env:
+          PKG_CONFIG_PATH: ${{ env.QUIC_PKG_CONFIG_PATH }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:quic-ecn 2>&1 | tee "$RUNNER_TEMP/interop/quic-ecn.log"
+
+      - name: Interop QUIC cross-path migration
+        if: ${{ !cancelled() }}
+        env:
+          PKG_CONFIG_PATH: ${{ env.QUIC_PKG_CONFIG_PATH }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:quic-cross-path -- --report "$RUNNER_TEMP/interop/quic-cross-path.json" 2>&1 | tee "$RUNNER_TEMP/interop/quic-cross-path.log"
+
+      - name: Interop QUIC 0-RTT
+        if: ${{ !cancelled() }}
+        env:
+          PKG_CONFIG_PATH: ${{ env.QUIC_PKG_CONFIG_PATH }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:quic-zero-rtt -- --report "$RUNNER_TEMP/interop/quic-zero-rtt.json" 2>&1 | tee "$RUNNER_TEMP/interop/quic-zero-rtt.log"
+      - name: Build and run a project that vendors the runtime
+        if: ${{ !cancelled() }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task test:vendor-project 2>&1 | tee "$RUNNER_TEMP/interop/vendor-project.log"
+
+      - name: Run the connect lifecycle program under the address sanitizer
+        if: ${{ !cancelled() }}
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task test:connect-lifecycle 2>&1 | tee "$RUNNER_TEMP/interop/connect-lifecycle.log"
+
+      - name: Keep the reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: interop-reports
+          path: ${{ runner.temp }}/interop
+          retention-days: 30
