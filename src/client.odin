@@ -1655,7 +1655,8 @@ client_method_idempotent :: proc(method: http.Method) -> bool {
 //   idle connection as the request went out (RFC 9112 section 9.3.1). A
 //   new connection's failure is never retried, nor a timeout;
 // - HTTP/2: any method the server refused (REFUSED_STREAM) or left past its
-//   GOAWAY's last stream ID: not processed (RFC 9113 section 8.7).
+//   GOAWAY's last stream ID, and no response head, 1xx included, arrived: not
+//   processed (RFC 9113 section 8.7).
 client_retry_allowed :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 	if c == nil { return false }
 	if x._retried { return false }
@@ -1683,7 +1684,7 @@ client_retry_allowed :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 	case .H2:
 		h2 := &x._h2
 
-		return h2._self == h2 && h2._error != nil && h2._failure.not_processed
+		return h2._self == h2 && h2._error != nil && !h2._started && h2._failure.not_processed
 	}
 
 	return false
@@ -1818,8 +1819,9 @@ client_h3_retry_cause :: proc(x: ^Client_Exchange) -> bool {
 // was lost before the server could have read it (client_h3_retry_cause), is
 // sent once more,
 // as HTTP/2's are (client_retry_allowed), when its caller pushed no body
-// octet: RFC 9114 section 4.1.1 lets such a request be treated "as though
-// [it] had never been sent at all", and section 5.2 says the same of one
+// octet and no response head, 1xx included, arrived: RFC 9114 section 4.1.1
+// lets such a request be treated "as though [it] had never been sent at
+// all", and section 5.2 says the same of one
 // above a GOAWAY. It goes to the pool again, which opens a new lane when the
 // old one is going away, or to TCP when HTTP/3 cannot begin. True when it
 // was sent again (or failed trying).
@@ -1827,6 +1829,7 @@ client_h3_retry :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 	h3 := &x._h3
 
 	if h3._error == nil { return false }
+	if h3._head || h3._started { return false }
 	if !client_h3_retry_cause(x) { return false }
 	if x._retried { return false }
 	if x._cancelled { return false }

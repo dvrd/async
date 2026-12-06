@@ -1838,7 +1838,7 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		failure := H2_Failure_Detail {
 			http          = .IO_Failed,
 			peer_code     = u32(value.code),
-			not_processed = value.code == .Refused_Stream,
+			not_processed = !x._started && value.code == .Refused_Stream,
 		}
 
 		h2_exchange_fail(x, .Peer_Reset, failure, false)
@@ -1847,7 +1847,7 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			failure := H2_Failure_Detail {
 				http          = .IO_Failed,
 				peer_code     = u32(value.code),
-				not_processed = true,
+				not_processed = !x._started,
 			}
 
 			// REFUSED_STREAM resets the stream; a GOAWAY below its id closes
@@ -2282,7 +2282,7 @@ h2_client_close_all :: proc(c: ^H2_Client) {
 			// Not_Processed_Event for it was delivered before the
 			// connection closed: the peer's close can arrive in the same
 			// read as its GOAWAY.
-			not_processed = c._goaway && x._handle.stream_id > c._goaway_last,
+			not_processed = !x._started && c._goaway && x._handle.stream_id > c._goaway_last,
 		}
 
 		h2_exchange_fail(x, error, failure, false)

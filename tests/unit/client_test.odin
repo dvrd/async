@@ -207,6 +207,9 @@ client_retry_follows_gos_rule :: proc(t: ^testing.T) {
 	testing.expect(t, !client_retry_allowed(&c, x), "an HTTP/2 request the server processed")
 	x._h2._failure.not_processed = true
 	testing.expect(t, client_retry_allowed(&c, x), "any method HTTP/2 did not process")
+	x._h2._started = true
+	testing.expect(t, !client_retry_allowed(&c, x), "not once a head arrived")
+	x._h2._started = false
 	x._written = 3
 	testing.expect(t, !client_retry_allowed(&c, x), "not once body octets were pushed")
 }
@@ -780,6 +783,33 @@ client_h3_retry_to_tcp_refreshes_a_head_bound_deadline :: proc(t: ^testing.T) {
 	testing.expect_value(t, x._failure.h3.client, H3_Client_Error.Request_Rejected)
 	left := time.Duration(x._tcp_deadline.at - deadline_after(&r, 0).at)
 	testing.expectf(t, left > CLIENT_DEFAULT_TIMEOUT - time.Second, "TCP gets head_timeout from the retry: %v", left)
+}
+
+// A server that began to answer did process the request: once a head, 1xx
+// included, arrived, H3_REQUEST_REJECTED no longer lets the request go again.
+@(test)
+client_h3_retry_refuses_a_request_whose_response_started :: proc(t: ^testing.T) {
+	get := HTTP_Request {
+		method = .GET,
+	}
+	for field in ([]string{"head", "started"}) {
+		c: Client
+		x := Client_Exchange {
+			_request        = &get,
+			_content_length = -1,
+			_state          = .H3,
+		}
+		x._h3._error = .Peer_Reset
+		x._h3._failure.client = .Request_Rejected
+		if field == "head" {
+			x._h3._head = true
+		} else {
+			x._h3._started = true
+		}
+		testing.expectf(t, !client_h3_retry(&c, &x), "%s: the request was sent again", field)
+		testing.expect_value(t, x._state, Client_Exchange_State.H3)
+		testing.expect(t, !x._retried, "marked retried")
+	}
 }
 
 // client_h3_retry sends an HTTP/3 request again when the server rejected it,

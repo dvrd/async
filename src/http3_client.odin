@@ -231,6 +231,8 @@ H3_Exchange :: struct {
 	_in_at, _in_n:    int,
 	_in_end:          bool,
 	_head:            bool,
+	// A head, 1xx included, arrived.
+	_started:         bool,
 	_response:        H3_Response,
 	_header_storage:  []u8,
 	_trailers:        []http.Header,
@@ -615,6 +617,8 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 				h3_exchange_on_head(x, c, status)
 			}
 		}
+
+		x._started = x._started || x._head || c.informational > 0
 	}
 
 	if x._state == .Done {
@@ -909,8 +913,8 @@ h3_exchange_trailers :: proc(x: ^H3_Exchange) -> []http.Header {
 	return x._trailers
 }
 
-// Whether any request bytes may have reached the server, and whether the
-// response head arrived. Nothing on the wire means the request can be sent
+// Whether any request bytes may have reached the server, and whether a
+// response head, 1xx included, arrived (as h2_exchange_sent). Nothing on the wire means the request can be sent
 // again elsewhere.
 h3_exchange_sent :: proc(x: ^H3_Exchange) -> (on_wire: bool, response_started: bool) {
 	if x != nil && x._self == x && !owner_or_idle(x._task, "h3_exchange_sent") {
@@ -921,7 +925,7 @@ h3_exchange_sent :: proc(x: ^H3_Exchange) -> (on_wire: bool, response_started: b
 		return false, false
 	}
 
-	return x._on_wire, x._head
+	return x._on_wire, x._started
 }
 
 // Why the exchange failed, its most specific cause (h3_failure_cause); nil
@@ -1919,7 +1923,7 @@ h3_exchange_fail :: proc(x: ^H3_Exchange, error: Error, client: http3.Client_Err
 	if x._error == nil {
 		x._error = error
 		x._failure.client = client
-		x._failure.not_processed = client == .Request_Rejected || !x._on_wire
+		x._failure.not_processed = !x._started && (client == .Request_Rejected || !x._on_wire)
 		if error == .Peer_Reset {
 			x._failure.peer_code = peer_code
 			if peer_code == 0 && client == .Request_Rejected {

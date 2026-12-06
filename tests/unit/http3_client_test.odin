@@ -209,6 +209,23 @@ h3_exchange_rejected_keeps_the_peer_code :: proc(t: ^testing.T) {
 	testing.expect_value(t, y._failure.peer_code, u64(0))
 }
 
+// A reset after a head, 1xx included, is no proof that the server did not
+// process the request: H3_REQUEST_REJECTED then is not "not processed", so it
+// is not sent again.
+@(test)
+h3_exchange_rejected_after_a_head_is_processed :: proc(t: ^testing.T) {
+	x: H3_Exchange
+	x._started = true
+	h3_exchange_fail(&x, h3_client_error(.Request_Rejected), .Request_Rejected)
+	testing.expect_value(t, x._error, .Peer_Reset)
+	testing.expect(t, !x._failure.not_processed, "a request the server began to answer was marked not processed")
+
+	y: H3_Exchange
+	y._started = true
+	h3_exchange_fail(&y, h3_client_error(.Network), .Network)
+	testing.expect(t, !y._failure.not_processed, "a lost request not on the wire, after a head, was marked not processed")
+}
+
 @(private = "file")
 H3_Wait_Probe :: struct {
 	r:       ^Runtime,

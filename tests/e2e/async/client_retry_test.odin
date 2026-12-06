@@ -175,6 +175,9 @@ UR_H2_Peer :: struct {
 	worker:   ^thread.Thread,
 	requests: int,
 	refused:  int,
+	// The status the server sends on the first request before it refuses it;
+	// zero refuses it without an answer.
+	answer_first: int,
 }
 
 ur_h2_serve :: proc(p: ^UR_H2_Peer) {
@@ -243,15 +246,19 @@ ur_h2_serve :: proc(p: ^UR_H2_Peer) {
 // REFUSED_STREAM (0x7): not processed.
 ur_h2_refuse :: proc(p: ^UR_H2_Peer, conn: net.TCP_Socket, stream: u32) {
 	code := [4]u8{0, 0, 0, 7}
+	if p.answer_first != 0 {
+		h2c_script_status(conn, stream, p.answer_first, false)
+	}
 	h2c_script_send(conn, 3, 0, stream, code[:])
 	sync.atomic_add(&p.refused, 1)
 }
 
-ur_h2_run :: proc(t: ^testing.T, method: async.HTTP_Method, body: []u8) -> (job: UC_Job, requests: int) {
+ur_h2_run :: proc(t: ^testing.T, method: async.HTTP_Method, body: []u8, answer_first := 0) -> (job: UC_Job, requests: int) {
 	r: async.Runtime
 	us_runtime(&r)
 	peer := new(UR_H2_Peer)
 	defer free(peer)
+	peer.answer_first = answer_first
 	listener, port := loopback_listener()
 	peer.listener = listener
 	peer.worker = thread.create_and_start_with_poly_data(peer, ur_h2_serve)
@@ -284,6 +291,28 @@ client_retries_a_refused_http2_request :: proc(t: ^testing.T) {
 	job, requests := ur_h2_run(t, .POST, nil)
 	testing.expectf(t, job.error == nil && job.status == 200, "the retried request: %v %d (%v)", job.error, job.status, job.failure)
 	testing.expect_value(t, requests, 2)
+}
+
+// A server that answers and then refuses did process the request: a response
+// head makes REFUSED_STREAM no proof that it did not (RFC 9113 section 8.7),
+// so even a request with no body is not sent again, and its caller sees the
+// reset.
+@(test)
+client_does_not_retry_a_request_refused_after_its_head :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	job, requests := ur_h2_run(t, .POST, nil, 200)
+	testing.expectf(t, job.error != nil, "the refusal after the head: %v %d", job.error, job.status)
+	testing.expectf(t, job.error == .Peer_Reset, "the error: %v (%v)", job.error, job.failure)
+	testing.expect_value(t, requests, 1)
+}
+
+// The same with an interim head: a 103 is an answer too.
+@(test)
+client_does_not_retry_a_request_refused_after_an_interim_head :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	job, requests := ur_h2_run(t, .GET, nil, 103)
+	testing.expectf(t, job.error != nil, "the refusal after the interim head: %v %d", job.error, job.status)
+	testing.expect_value(t, requests, 1)
 }
 
 // A refused request whose caller already pushed body octets cannot be pushed

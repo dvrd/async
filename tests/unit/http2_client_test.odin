@@ -319,6 +319,62 @@ h2_client_head_takes_a_head_response_past_the_body_limit :: proc(t: ^testing.T) 
 	}
 }
 
+// A server that answers and then refuses did process the request: once a head,
+// 1xx included, arrived, REFUSED_STREAM, the engine's Not_Processed_Event and
+// the loss of the connection past a GOAWAY no longer say "not processed", so
+// the unified client does not send the request again (RFC 9113 section 8.7).
+@(test)
+h2_client_failure_after_a_head_is_not_unprocessed :: proc(t: ^testing.T) {
+	Event :: enum {
+		Refused,
+		Not_Processed,
+		Closed,
+	}
+	for status in ([]u16{0, 103, 200}) {
+		for event in Event {
+			c := new(H2_Client)
+			defer free(c)
+			c._self = c
+			c._config.max_informational = 4
+			reap: [2]http2.Stream_Handle
+			c._driver.reap = reap[:]
+			x := new(H2_Exchange)
+			defer free(x)
+			x._self, x._client, x._handle = x, c, {stream_id = 3}
+			x._method = "GET"
+			x._allocator = context.allocator
+			exchanges := []^H2_Exchange{x}
+			c._exchanges = exchanges
+			if status != 0 {
+				h2_client_head(c, x, http2.Headers_Event{stream = x._handle, kind = .Response, summary = {status = status}})
+				testing.expect(t, x._started, "a head did not start the response")
+			}
+			view: http2.Event_View
+			switch event {
+			case .Refused:
+				view.payload = http2.Reset_Event{stream = x._handle, wire_stream_id = 3, code = .Refused_Stream, remote = true}
+			case .Not_Processed:
+				view.payload = http2.Not_Processed_Event{stream = x._handle, code = .Refused_Stream, reason = .Peer_Refused}
+			case .Closed:
+				c._goaway, c._goaway_last = true, 1
+				h2_client_close_all(c)
+			}
+			if event != .Closed {
+				_ = h2_client_event(c, view)
+			}
+			testing.expectf(t, x._error != nil, "status %d, %v: the exchange did not fail", status, event)
+			testing.expectf(
+				t,
+				h2_exchange_not_processed(x) == (status == 0),
+				"status %d, %v: not processed was %v",
+				status,
+				event,
+				h2_exchange_not_processed(x),
+			)
+		}
+	}
+}
+
 // h2_driver_shutdown leaves d.shutdown false when the engine refuses the
 // GOAWAY (Limit_Exceeded while the server's SETTINGS are still being applied
 // or the control pool is full, or an engine not ready yet), and
