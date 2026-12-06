@@ -182,6 +182,11 @@ reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Du
 			continue
 		}
 
+		// kevent sets EV_ERROR on a changelist entry it rejected, with errno
+		// in data. This wait passes a nil changelist. A fault on one socket
+		// arrives as EV_EOF on that filter and is reported as readiness below,
+		// as EPOLLERR is on Linux. EV_ERROR here fails the wait, and a failed
+		// wait stops the runtime.
 		if .Error in event.flags {
 			return 0, Platform_Error(i32(event.data))
 		}
