@@ -1497,6 +1497,121 @@ h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
 	testing.expect_value(t, empty_ends, 1)
 }
 
+// A handler that cancels its exchange, or whose exchange failed, ends the
+// stream with a reset that reads .Host_Cancelled, as on HTTP/1.1
+// (request_failure).
+@(test)
+h2_server_reads_host_cancelled_for_an_exchange_the_handler_ended :: proc(t: ^testing.T) {
+	h2_host_cancelled_case(t, false)
+	h2_host_cancelled_case(t, true)
+}
+
+// failed: the exchange failed; otherwise the handler cancelled it.
+h2_host_cancelled_case :: proc(t: ^testing.T, failed: bool) {
+	heap := runtime.heap_allocator()
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+
+	s := new(H2_Server)
+	defer free(s)
+	s._self = s
+	s._driver.runtime = &r
+	s._driver.allocator = heap
+	s._driver.engine_ready = true
+	s._driver.role = .Server
+	limits := H2_SERVER_DEFAULT_LIMITS
+	limits.streams = 1
+	s._driver.limits = limits
+	s._config.response_timeout, s._config.response_idle_timeout = time.Hour, time.Hour
+	s._config.body_min_rate = -1
+	options := http2.Engine_Options {
+		max_stream_capacity = 2,
+		control_frame_bytes = 256,
+		header_sections     = 4,
+		enable_push         = false,
+		promise_policy      = .Decline,
+	}
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = limits,
+		initial_stream_capacity = 2,
+	}
+	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	defer assert(http2.connection_destroy(&s._driver.engine) == nil)
+	fields := make([]hpack.Field, 32, heap)
+	names := make([]u8, 4096, heap)
+	defer delete(fields, heap)
+	defer delete(names, heap)
+	s._driver.fields, s._driver.names = fields, names
+
+	wire := make([dynamic]u8, heap)
+	defer delete(wire)
+	peer: H2_Pool_Peer
+	peer.out.allocator, peer.inbox.allocator = heap, heap
+	defer {
+		delete(peer.out)
+		delete(peer.inbox)
+	}
+	append(&wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&wire, 4, 0, 0, nil)
+	// :method GET (index 2), :scheme https, :path /, :authority a;
+	// END_HEADERS and END_STREAM.
+	block := [6]u8{0x82, 0x87, 0x84, 0x41, 0x01, 'a'}
+	h2_pool_frame(&wire, 1, 5, 1, block[:])
+	handle: http2.Stream_Handle
+	opened := false
+	at := 0
+	for _ in 0 ..< 1000 {
+		fed := http2.connection_feed(&s._driver.engine, wire[at:], 1 << 20)
+		assert(fed.error == nil)
+		at += fed.consumed
+		for {
+			view, ok := http2.connection_poll(&s._driver.engine)
+			if !ok {
+				break
+			}
+			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
+				handle, opened = event.stream, true
+			}
+			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
+		}
+		h2_pool_drain(&s._driver.engine, &peer, 1 << 30)
+		if at == len(wire) && opened && fed.status != .Yield {
+			break
+		}
+	}
+	assert(opened)
+	clear(&peer.out)
+	peer.parsed = 0
+
+	{
+		x := new(Exchange_Body, heap)
+		defer {
+			exchange_destroy(x)
+			free(x, heap)
+		}
+		assert(exchange_init(x, .GET, {}, heap) == nil)
+		assert(exchange_respond(x, {status = 200, content_length = 2}) == nil)
+		if failed {
+			assert(exchange_fail(x, .Wrong_Phase))
+		} else {
+			assert(exchange_cancel(x))
+		}
+		st := new(H2_Server_Stream, heap)
+		defer free(st, heap)
+		st.handle = handle
+		st.exchange = x
+		st.input.end = true
+		st.request.method = "GET"
+		s._requests = []^H2_Server_Stream{st}
+		h2_server_outputs(s)
+		testing.expectf(t, st.request.closed && st.request.reset, "failed %v: the stream was reset", failed)
+		want: Error = .Host_Cancelled
+		testing.expect_value(t, h2_server_closed(st), want)
+	}
+}
+
 // A plain CONNECT (no :protocol) asks for a TCP tunnel, which no handler can
 // open (h2_tunnel_accept takes an extended CONNECT only): the server answers
 // 501 itself, as HTTP/1.1 and HTTP/3 do, and the handler never sees it. An

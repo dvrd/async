@@ -4008,10 +4008,12 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 	case .Producing, .Finishing:
 	case .Cancelled:
 		_ = http2.connection_reset(&d.engine, st.handle, .Cancel)
+		st.reason = .Host_Cancelled
 		h2_server_close(s, st, true)
 		return true
 	case:
 		_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
+		st.reason = .Host_Cancelled
 		h2_server_close(s, st, true)
 		return true
 	}
