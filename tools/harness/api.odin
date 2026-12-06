@@ -19,22 +19,32 @@ import "core:strings"
 //   unions included: a type switch must name each variant, so for
 //   X :: pkg.Name with a union Name, every variant of Name that a capsule
 //   declares needs a root alias too.
-// - api_snapshot_valid: the public names, each with its kind and the first
-//   line of its declaration, match the committed api/async.txt, so a change to
-//   the public API is a visible diff. task api:update rewrites the file.
+// - api_snapshot_valid: the public names and what each freezes match the
+//   committed api/async.txt, so a change to the public API is a visible diff.
+//   Each line is key, kind and detail, tab-separated: a procedure's full
+//   signature, a type's header and then one line per non-_ field, enum member,
+//   union variant or group member in source order, a constant's type (not its
+//   value), and for an alias to a capsule its target's declaration one level
+//   deep. Texts are normalised: whitespace outside literals collapses and
+//   trailing commas go. task api:update rewrites the file.
 //
 // Only top-level declarations at column 0 count: a declaration inside a
 // top-level when block is not listed.
 
 API_SNAPSHOT :: "api/async.txt"
-API_SNAPSHOT_HEADER :: "# The public names of shared:async (src/*.odin): name, kind, first line.\n# task test fails when it differs from the tree; task api:update rewrites it.\n"
+API_SNAPSHOT_HEADER :: "# The public names of shared:async (src/*.odin) and what each freezes: key, kind, detail (tools/harness/api.odin).\n# task test fails when it differs from the tree; task api:update rewrites it.\n"
 
 Root_Declaration :: struct {
-	name, kind, first, file: string,
+	name, kind, file: string,
 	// The part a caller sees: a procedure's signature, a type's body or a
 	// constant's value. Empty for an alias.
-	visible:                 string,
-	private:                 bool,
+	visible:          string,
+	// visible with comments blanked and literals intact, for the snapshot.
+	code_text:        string,
+	// An alias's target as written, and the capsule path its package selects
+	// (empty when it is not a capsule of this library).
+	target, capsule:  string,
+	private:          bool,
 }
 
 Root_Use :: struct {
@@ -204,7 +214,7 @@ api_kind :: proc(value: string, variable: bool) -> (kind: string, procedure: boo
 	switch {
 	case api_word(rest, "proc"):
 		if strings.has_prefix(strings.trim_left(rest[4:], " \t"), "{") {
-			return "proc", false // a procedure group
+			return "group", false
 		}
 
 		return "type" if directive == "#type" else "proc", true
@@ -396,12 +406,9 @@ root_api_parse_file :: proc(api: ^Root_API, name, source: string) {
 		start := p + value
 		kind, procedure := api_kind(bare[start:], variable)
 		visible, end := api_extent(bare, start, procedure)
-		first := strings.trim_space(code[start:min(visible, line_end)])
-		first = strings.trim_space(strings.trim_suffix(first, "{"))
 		declaration := Root_Declaration {
 			name    = strings.clone(line[:length]),
 			kind    = kind,
-			first   = strings.clone(first),
 			file    = name,
 			private = private || file_private,
 		}
@@ -409,13 +416,20 @@ root_api_parse_file :: proc(api: ^Root_API, name, source: string) {
 		target := strings.trim_space(bare[start:line_end])
 
 		if kind == "alias" {
-			if pkg, target_name, qualified := api_qualified(target); qualified && !declaration.private {
+			declaration.target = strings.clone(target)
+
+			if pkg, target_name, qualified := api_qualified(target); qualified {
 				if path, capsule := imports[pkg]; capsule {
-					api.aliases[fmt.aprintf("%s.%s", path, target_name)] = declaration.name
+					declaration.capsule = path
+
+					if !declaration.private {
+						api.aliases[fmt.aprintf("%s.%s", path, target_name)] = declaration.name
+					}
 				}
 			}
 		} else {
 			declaration.visible = bare[start:visible]
+			declaration.code_text = code[start:visible]
 		}
 
 		if !declaration.private && declaration.visible != "" {
@@ -883,24 +897,454 @@ root_union_variants_named :: proc(root: string, api: ^Root_API) -> bool {
 }
 
 
-// api_snapshot renders the public root names, sorted, one per line.
-api_snapshot :: proc(root: string) -> string {
-	api := root_api_parse(root)
-	lines: [dynamic]string
+// api_literal_end returns the index just past the string, raw string or rune
+// literal that starts at text[from].
+api_literal_end :: proc(text: string, from: int) -> int {
+	quote := text[from]
+	i := from + 1
 
-	for declaration in api.declarations {
-		if !declaration.private {
-			append(&lines, fmt.aprintf("%s\t%s\t%s", declaration.name, declaration.kind, declaration.first))
+	for i < len(text) && text[i] != quote {
+		if quote != '`' && text[i] == '\\' {
+			i += 1
+		}
+
+		i += 1
+	}
+
+	return min(i + 1, len(text))
+}
+
+// api_normalize collapses the whitespace of a declaration's text outside its
+// literals, drops it inside brackets and before commas, and drops trailing
+// commas, so a layout change is not an API change.
+api_normalize :: proc(text: string) -> string {
+	builder := strings.builder_make()
+	space := false
+	i := 0
+
+	for i < len(text) {
+		c := text[i]
+
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			space = true
+			i += 1
+			continue
+		}
+
+		written := strings.to_string(builder)
+		last := written[len(written) - 1] if len(written) > 0 else 0
+
+		if (c == ')' || c == '}') && last == ',' {
+			strings.pop_byte(&builder)
+			written = strings.to_string(builder)
+			last = written[len(written) - 1] if len(written) > 0 else 0
+		}
+
+		if space && len(written) > 0 && strings.index_byte("([{", last) < 0 && strings.index_byte(")]},", c) < 0 {
+			strings.write_byte(&builder, ' ')
+		}
+
+		space = false
+
+		if c == '"' || c == '\'' || c == '`' {
+			end := api_literal_end(text, i)
+			strings.write_string(&builder, text[i:end])
+			i = end
+			continue
+		}
+
+		strings.write_byte(&builder, c)
+		i += 1
+	}
+
+	return strings.to_string(builder)
+}
+
+// api_depth_index returns the first c in text outside brackets and literals,
+// or -1.
+api_depth_index :: proc(text: string, c: u8) -> int {
+	bare := api_clean(text, true)
+	depth := 0
+
+	for i in 0 ..< len(bare) {
+		switch bare[i] {
+		case '(', '[', '{':
+			if bare[i] == c && depth == 0 {
+				return i
+			}
+
+			depth += 1
+		case ')', ']', '}':
+			depth -= 1
+		case:
+			if bare[i] == c && depth == 0 {
+				return i
+			}
 		}
 	}
 
-	slice.sort(lines[:])
+	return -1
+}
+
+// api_body splits a type's text at its first { outside brackets: the header
+// before it and the body between it and its matching }.
+api_body :: proc(text: string) -> (head, body: string) {
+	bare := api_clean(text, true)
+	depth := 0
+	open := -1
+
+	for i in 0 ..< len(bare) {
+		switch bare[i] {
+		case '(', '[', '{':
+			if bare[i] == '{' && depth == 0 && open < 0 {
+				open = i
+			}
+
+			depth += 1
+		case ')', ']', '}':
+			depth -= 1
+
+			if depth == 0 && open >= 0 {
+				return text[:open], text[open + 1:i]
+			}
+		}
+	}
+
+	return text, ""
+}
+
+// api_items splits a body at the commas and newlines outside brackets and
+// literals, and normalises each non-empty item.
+api_items :: proc(body: string) -> []string {
+	bare := api_clean(body, true)
+	items: [dynamic]string
+	depth, start := 0, 0
+
+	for i := 0; i <= len(bare); i += 1 {
+		if i < len(bare) {
+			switch bare[i] {
+			case '(', '[', '{':
+				depth += 1
+				continue
+			case ')', ']', '}':
+				depth -= 1
+				continue
+			case ',', '\n':
+				if depth > 0 {
+					continue
+				}
+			case:
+				continue
+			}
+		}
+
+		item := api_normalize(body[start:i])
+		start = i + 1
+
+		if item != "" {
+			append(&items, item)
+		}
+	}
+
+	return items[:]
+}
+
+// api_name_end returns where the name (an identifier, or up to most_dots + 1
+// identifiers joined by dots) that starts at text[from] ends, and its dots.
+api_name_end :: proc(text: string, from, most_dots: int) -> (end, dots: int) {
+	end = from
+
+	for end < len(text) && api_ident_byte(text[end]) {
+		end += 1
+	}
+
+	for dots < most_dots && end + 1 < len(text) && text[end] == '.' && api_ident_byte(text[end + 1]) && !(text[end + 1] >= '0' && text[end + 1] <= '9') {
+		end += 1
+		dots += 1
+
+		for end < len(text) && api_ident_byte(text[end]) {
+			end += 1
+		}
+	}
+
+	return
+}
+
+API_CONST_BUILTINS :: [?]string{"size_of", "align_of", "offset_of", "len", "cap", "min", "max", "abs"}
+
+// api_const_type returns the type a constant's value gives it, without its
+// value, so tuning a default is not an API change.
+api_const_type :: proc(value: string) -> string {
+	v := api_normalize(value)
+	bare := api_clean(v, true)
+
+	switch {
+	case v == "":
+		return "-"
+	case v[0] == '"' || v[0] == '`':
+		return "untyped string"
+	case v[0] == '\'':
+		return "untyped rune"
+	case v == "true" || v == "false":
+		return "untyped boolean"
+	}
+
+	if strings.has_suffix(v, "}") {
+		if head, _ := api_body(v); strings.trim_space(head) != "" {
+			return strings.trim_space(head)
+		}
+	}
+
+	if api_ident_byte(v[0]) && !(v[0] >= '0' && v[0] <= '9') {
+		end, dots := api_name_end(v, 0, 2)
+		call := dots <= 1 && end < len(v) && v[end] == '('
+		builtins := API_CONST_BUILTINS
+
+		if call && !slice.contains(builtins[:], v[:end]) && api_close(bare, end) == len(v) - 1 {
+			return v[:end]
+		}
+
+		if dots == 2 && end == len(v) {
+			return v[:strings.last_index_byte(v, '.')]
+		}
+	}
+
+	float := false
+
+	for i := 0; i < len(bare); i += 1 {
+		c := bare[i]
+
+		if !api_ident_byte(c) || (i > 0 && (api_ident_byte(bare[i - 1]) || bare[i - 1] == '.')) {
+			continue
+		}
+
+		if c >= '0' && c <= '9' {
+			radix := i + 1 < len(bare) && c == '0' && strings.index_byte("xbozh", bare[i + 1]) >= 0
+			j := i
+
+			for j < len(bare) {
+				if api_ident_byte(bare[j]) {
+					float ||= !radix && (bare[j] == 'e' || bare[j] == 'E')
+					j += 1
+				} else if bare[j] == '.' && j + 1 < len(bare) && bare[j + 1] >= '0' && bare[j + 1] <= '9' {
+					float ||= !radix
+					j += 1
+				} else if (bare[j] == '+' || bare[j] == '-') && !radix && (bare[j - 1] == 'e' || bare[j - 1] == 'E') {
+					j += 1
+				} else {
+					break
+				}
+			}
+
+			i = j - 1
+			continue
+		}
+
+		end, _ := api_name_end(bare, i, 1)
+
+		return fmt.aprintf("type_of(%s)", v[i:end])
+	}
+
+	return "untyped float" if float else "untyped integer"
+}
+
+// api_close returns the index of the bracket that closes the one at text[open].
+api_close :: proc(text: string, open: int) -> int {
+	depth := 0
+
+	for i in open ..< len(text) {
+		switch text[i] {
+		case '(', '[', '{':
+			depth += 1
+		case ')', ']', '}':
+			depth -= 1
+
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+
+	return -1
+}
+
+api_line :: proc(key, kind, detail: string) -> string {
+	return fmt.aprintf("%s\t%s\t%s", key, kind, detail if detail != "" else "-")
+}
+
+// api_render_value appends the lines of a declaration's value: its header,
+// then its members in source order. A target writes its header as an alias's
+// target line.
+api_render_value :: proc(lines: ^[dynamic]string, key, kind, text: string, target: bool) {
+	header := "target" if target else kind
+
+	switch kind {
+	case "group":
+		append(lines, api_line(key, header, "group" if target else "proc"))
+		_, body := api_body(text)
+
+		for item in api_items(body) {
+			append(lines, api_line(key, "procedure", item))
+		}
+	case "union":
+		head, body := api_body(text)
+		append(lines, api_line(key, header, api_normalize(head)))
+
+		for item in api_items(body) {
+			append(lines, api_line(key, "variant", item))
+		}
+	case "enum":
+		head, body := api_body(text)
+		append(lines, api_line(key, header, api_normalize(head)))
+
+		for item in api_items(body) {
+			name, value := item, "-"
+
+			if equals := api_depth_index(item, '='); equals >= 0 {
+				name = strings.trim_space(item[:equals])
+				value = fmt.aprintf("= %s", strings.trim_space(item[equals + 1:]))
+			}
+
+			append(lines, api_line(fmt.aprintf("%s.%s", key, name), "member", value))
+		}
+	case "struct", "bit_field":
+		head, body := api_body(text)
+		append(lines, api_line(key, header, api_normalize(head)))
+		names: [dynamic]string
+
+		for item in api_items(body) {
+			colon := api_depth_index(item, ':')
+
+			if colon < 0 {
+				append(&names, item)
+				continue
+			}
+
+			field := strings.trim_space(item[:colon])
+			prefix := ""
+
+			for marker in ([]string{"using ", "#subtype "}) {
+				if strings.has_prefix(field, marker) {
+					prefix = marker
+					field = strings.trim_space(field[len(marker):])
+				}
+			}
+
+			append(&names, field)
+			type := strings.concatenate({prefix, strings.trim_space(item[colon + 1:])})
+
+			for name in names {
+				if !strings.has_prefix(name, "_") {
+					append(lines, api_line(fmt.aprintf("%s.%s", key, name), "field", type))
+				}
+			}
+
+			clear(&names)
+		}
+	case "alias":
+		written := api_normalize(text)
+		append(lines, api_line(key, header, fmt.aprintf("alias %s", written) if target else written))
+	case "const":
+		append(lines, api_line(key, header, api_const_type(text)))
+	case:
+		append(lines, api_line(key, header, api_normalize(text)))
+	}
+}
+
+// api_target_declaration is api_declaration that also finds a declaration
+// whose :: is aligned with more spaces or tabs (NAME    :: 1024).
+api_target_declaration :: proc(sources: []string, name: string) -> (rest: string, ok: bool) {
+	needle := strings.concatenate({"\n", name}, context.temp_allocator)
+
+	for code in sources {
+		from := 0
+
+		for at := strings.index(code, needle); at >= 0; at = strings.index(code[from:], needle) {
+			i := from + at + len(needle)
+
+			for i < len(code) && (code[i] == ' ' || code[i] == '\t') {
+				i += 1
+			}
+
+			if strings.has_prefix(code[i:], "::") {
+				return code[i + 2:], true
+			}
+
+			from += at + 1
+		}
+	}
+
+	return
+}
+
+// api_render returns the snapshot lines of one public root declaration in
+// order: its header and members, or for an alias the alias line and, when it
+// names a capsule declaration, that declaration as its target.
+api_render :: proc(root: string, declaration: Root_Declaration) -> []string {
+	lines: [dynamic]string
+	name := declaration.name
+
+	switch declaration.kind {
+	case "var":
+		text := api_normalize(declaration.code_text)
+		detail := text
+
+		if strings.has_prefix(text, "=") {
+			detail = api_const_type(text[1:])
+		} else if equals := api_depth_index(text, '='); equals >= 0 {
+			detail = strings.trim_space(text[:equals])
+		}
+
+		append(&lines, api_line(name, "var", detail))
+	case "alias":
+		append(&lines, api_line(name, "alias", declaration.target))
+
+		if declaration.capsule == "" {
+			break
+		}
+
+		_, target_name, _ := api_qualified(declaration.target)
+		sources, _ := api_capsule_source(root, declaration.capsule)
+		rest, declared := api_target_declaration(sources[:], target_name)
+
+		if !declared {
+			append(&lines, api_line(name, "target", "unresolved"))
+			break
+		}
+
+		kind, procedure := api_kind(rest, false)
+		visible, _ := api_extent(api_clean(rest, true), 0, procedure)
+		api_render_value(&lines, name, kind, rest[:visible], true)
+	case:
+		api_render_value(&lines, name, declaration.kind, declaration.code_text, false)
+	}
+
+	return lines[:]
+}
+
+// api_snapshot renders the public root declarations sorted by name, each
+// followed by its members in source order.
+api_snapshot :: proc(root: string) -> string {
+	api := root_api_parse(root)
+	public: [dynamic]Root_Declaration
+
+	for declaration in api.declarations {
+		if !declaration.private {
+			append(&public, declaration)
+		}
+	}
+
+	slice.sort_by(public[:], proc(a, b: Root_Declaration) -> bool {
+		return a.name < b.name
+	})
 	builder := strings.builder_make()
 	strings.write_string(&builder, API_SNAPSHOT_HEADER)
 
-	for line in lines {
-		strings.write_string(&builder, line)
-		strings.write_byte(&builder, '\n')
+	for declaration in public {
+		for line in api_render(root, declaration) {
+			strings.write_string(&builder, line)
+			strings.write_byte(&builder, '\n')
+		}
 	}
 
 	return strings.to_string(builder)
@@ -926,17 +1370,24 @@ api_snapshot_valid :: proc(root: string) -> bool {
 	fmt.eprintfln("The public root API differs from %s; if the change is intended, run task api:update and commit it:", API_SNAPSHOT)
 	old_lines := strings.split_lines(recorded)
 	new_lines := strings.split_lines(current)
+	listed := false
 
 	for line in old_lines {
 		if line != "" && !slice.contains(new_lines, line) {
 			fmt.eprintfln("- %s", line)
+			listed = true
 		}
 	}
 
 	for line in new_lines {
 		if line != "" && !slice.contains(old_lines, line) {
 			fmt.eprintfln("+ %s", line)
+			listed = true
 		}
+	}
+
+	if !listed {
+		fmt.eprintln("The same lines are in a different order: a field, a member, a variant or a procedure moved.")
 	}
 
 	return false
