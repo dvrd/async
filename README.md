@@ -108,16 +108,16 @@ handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr
 
 Start at the top and go down only when the common case does not fit:
 
-| Layer | Names | What it is |
-| --- | --- | --- |
-| Unified | `Server`, `server_*`, `Client`, `client_*` | One handler or one request API over HTTP/1.1, HTTP/2 and HTTP/3 |
-| Per protocol | `H1_*`, `H2_*`, `H3_*` | The protocol facades the unified ones pick from, for a host that wants one version |
-| Transport | `Stream`, `dial_*`, `accept_*`, `stream_*` | A plain or TLS byte stream with DNS, an address policy and ALPN |
-| WebSocket | `WS_Session`, `ws_*` | Sessions over any of the three versions |
-| Helpers | `Deferred`, `Body_Encoder`, `Body_Decoder`, `coding_*`, `Budget_*`, `owned_*` | Wake a task from another thread, gzip and brotli a step at a time, resource scopes, owned byte chunks |
-| Runtime | `Runtime`, `Task`, `init`, `spawn`, `register`, `listen`, `read`, `write` | The scheduler, the reactor and sockets |
+| Layer | Names | What it is | v1 promise |
+| --- | --- | --- | --- |
+| Unified | `Server`, `server_*`, `Client`, `client_*` | One handler or one request API over HTTP/1.1, HTTP/2 and HTTP/3 | Stable |
+| Per protocol | `H1_*`, `H2_*`, `H3_*` | The protocol facades the unified ones pick from, for a host that wants one version | Internal (their configs are named by the unified configs, contents not promised) |
+| Transport | `Stream`, `dial_*`, `accept_*`, `stream_*` | A plain or TLS byte stream with DNS, an address policy and ALPN | Stable: `Stream`, `dial_*` and the `stream_*` a caller drives; internal: `accept_tls_*` |
+| WebSocket | `WS_Session`, `ws_*` | Sessions over any of the three versions | Stable: `ws_accept`, `ws_dial_*`, `ws_session_*` operations; internal: `ws_connect_h2`/`ws_connect_h3` |
+| Helpers | `Deferred`, `Body_Encoder`, `Body_Decoder`, `coding_*`, `Budget_*`, `owned_*` | Wake a task from another thread, gzip and brotli a step at a time, resource scopes, owned byte chunks | Stable: `Deferred`, `coding_encode_smaller`, `coding_token`, `Signal`, `offload_*`; internal: `Body_Encoder`/`Body_Decoder`, `budget_*`, `owned_*` |
+| Runtime | `Runtime`, `Task`, `init`, `spawn`, `register`, `listen`, `read`, `write` | The scheduler, the reactor and sockets | Stable: the lifecycle (`init` … `destroy`, `spawn`, `cancel`, `deadline_*`); internal: raw socket I/O (`listen`, `accept`, `read`, `write`, `register`, ...) |
 
-`api/async.txt` lists every public name of the root. A name the root does not have is public in its own package (`shared:async/runtime`, `shared:async/http/v2`, `shared:async/tls`, ...): nothing is made private to tidy the API.
+`api/async.txt` lists every public name of the root in two tiers. The **stable** tier, the names in `api/stable-names.txt`, is what v1 promises: from v1.0.0 a release that removes or changes one of its lines is a major. Every other root name is the **internal** tier: public, recorded in the same file, and free to change in a minor release. A name the root does not have is public in its own package (`shared:async/runtime`, `shared:async/http/v2`, `shared:async/tls`, ...): nothing is made private to tidy the API.
 
 ## API rules
 

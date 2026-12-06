@@ -27,4 +27,4 @@ From v1.0.0:
 - A breaking change ships only in a major release (`feat!:`, `fix!:` or a `BREAKING CHANGE:` footer).
 - `feat:` adds names, fields and behaviour without breaking a program that compiled and ran before.
 - `fix:` changes behaviour only to match what the documentation already says.
-- `api/async.txt` is the review gate: a pull request that removes or changes a line of it is a major, and a pull request that only adds lines is at most a minor. Nothing is made private to avoid that (`docs/architecture.md`, "API rules").
+- `api/async.txt` is the review gate, in two tiers that `api/stable-names.txt` chooses. A pull request that removes or changes a `stable` line, or takes a name out of the stable tier, is a major; one that only adds `stable` lines is at most a minor. `internal` lines carry no promise: they may change in a minor release, and migration.md still lists each change. A new root name is internal until it is added to `api/stable-names.txt`. Nothing is made private to avoid that (`docs/architecture.md`, "API rules").

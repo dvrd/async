@@ -60,11 +60,12 @@ The per-protocol facades share one vocabulary: a handler or step returns `Resume
 
 ## API rules
 
-Three rules decide where a name lives:
+Four rules decide where a name lives:
 
 1. Nothing public is made private. A name that leaves the root stays public in its own package; the fix for an untidy API is renaming, aligning or documenting it, never `@(private)`.
 2. `shared:async` covers the common case, about 90% of programs, and a consumer imports it alone. A niche customisation may import a deeper public package (`shared:async/runtime`, `shared:async/http/v2`, `shared:async/tls`, ...). When a consumer needs many deep names, the facade has a gap and the fix is in the facade.
 3. Breaking changes land before v1.0.0 without deprecation aliases ([releases.md](releases.md) has the policy after v1.0.0).
+4. The root has two tiers. `api/stable-names.txt` lists the stable names, the unified layer that v1 promises; every other root name is public with no compatibility promise. A new name starts internal; promoting it is a line in that file. A stable declaration may name only stable names, or names listed `opaque`, whose fields, members and variants stay internal.
 
 ## Not built
 
