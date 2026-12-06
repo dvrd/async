@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: macos-15
@@ -35,14 +39,19 @@ jobs:
           persist-credentials: false
 
       - name: Install dependencies
-        run: brew install llvm go-task go openssl@3 curl libnghttp2 libngtcp2 brotli
+        run: |
+          for attempt in 1 2 3; do
+            brew install llvm go-task go openssl@3 curl libnghttp2 libngtcp2 brotli && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 10
+          done
 
       - name: Check curl supports HTTP/3
         run: /opt/homebrew/opt/curl/bin/curl -V | grep -q HTTP3
 
       - name: Build libnghttp3
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/nghttp3.tar.xz" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/nghttp3.tar.xz" \
             "https://github.com/ngtcp2/nghttp3/releases/download/v$NGHTTP3_VERSION/nghttp3-$NGHTTP3_VERSION.tar.xz"
           echo "$NGHTTP3_SHA256  $RUNNER_TEMP/nghttp3.tar.xz" | shasum -a 256 -c -
           tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/nghttp3.tar.xz"
@@ -54,6 +63,26 @@ jobs:
 
       - name: Build the Odin compiler
         run: cd odin && PATH="$(brew --prefix llvm)/bin:$PATH" ./build_odin.sh release
+
+      - name: Record tool versions
+        run: |
+          set +e
+          echo "::group::kernel and sources"
+          uname -a
+          uname -r
+          cat ODIN_COMMIT
+          "$GITHUB_WORKSPACE/odin/odin" version
+          echo "::endgroup::"
+          echo "::group::toolchain"
+          clang --version
+          go version
+          task --version
+          echo "::endgroup::"
+          echo "::group::macOS packages"
+          sw_vers
+          /opt/homebrew/opt/curl/bin/curl -V
+          brew list --versions llvm go-task go openssl@3 curl libnghttp2 libngtcp2 brotli
+          echo "::endgroup::"
 
       - name: Create an empty shared collection
         run: mkdir -p "$RUNNER_TEMP/shared"
@@ -95,19 +124,23 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             clang llvm llvm-dev lld pkg-config curl \
             libnghttp2-dev libngtcp2-dev libssl-dev libbrotli-dev golang-go python3
 
       - name: Install task
         run: |
-          GOBIN="$RUNNER_TEMP/bin" go install "github.com/go-task/task/v3/cmd/task@$TASK_VERSION"
+          for attempt in 1 2 3; do
+            GOBIN="$RUNNER_TEMP/bin" go install "github.com/go-task/task/v3/cmd/task@$TASK_VERSION" && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 10
+          done
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Build libnghttp3
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/nghttp3.tar.xz" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/nghttp3.tar.xz" \
             "https://github.com/ngtcp2/nghttp3/releases/download/v$NGHTTP3_VERSION/nghttp3-$NGHTTP3_VERSION.tar.xz"
           echo "$NGHTTP3_SHA256  $RUNNER_TEMP/nghttp3.tar.xz" | sha256sum -c -
           tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/nghttp3.tar.xz"
@@ -122,6 +155,26 @@ jobs:
 
       - name: Build the Odin compiler
         run: cd odin && ./build_odin.sh release
+
+      - name: Record tool versions
+        run: |
+          set +e
+          echo "::group::kernel and sources"
+          uname -a
+          uname -r
+          cat ODIN_COMMIT
+          "$GITHUB_WORKSPACE/odin/odin" version
+          echo "::endgroup::"
+          echo "::group::toolchain"
+          clang --version
+          go version
+          task --version
+          echo "::endgroup::"
+          echo "::group::Ubuntu packages"
+          curl -V
+          dpkg-query -W clang llvm lld curl libnghttp2-dev libngtcp2-dev libssl-dev libbrotli-dev golang-go python3
+          ls "$ASYNC_NGHTTP3_PREFIX/lib"
+          echo "::endgroup::"
 
       - name: Create an empty shared collection
         run: mkdir -p "$RUNNER_TEMP/shared"
@@ -167,19 +220,23 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
             clang llvm llvm-dev lld libclang-rt-18-dev pkg-config curl \
             libnghttp2-dev libngtcp2-dev libssl-dev libbrotli-dev golang-go python3
 
       - name: Install task
         run: |
-          GOBIN="$RUNNER_TEMP/bin" go install "github.com/go-task/task/v3/cmd/task@$TASK_VERSION"
+          for attempt in 1 2 3; do
+            GOBIN="$RUNNER_TEMP/bin" go install "github.com/go-task/task/v3/cmd/task@$TASK_VERSION" && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 10
+          done
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Build libnghttp3
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/nghttp3.tar.xz" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/nghttp3.tar.xz" \
             "https://github.com/ngtcp2/nghttp3/releases/download/v$NGHTTP3_VERSION/nghttp3-$NGHTTP3_VERSION.tar.xz"
           echo "$NGHTTP3_SHA256  $RUNNER_TEMP/nghttp3.tar.xz" | sha256sum -c -
           tar -C "$RUNNER_TEMP" -xf "$RUNNER_TEMP/nghttp3.tar.xz"
@@ -191,6 +248,26 @@ jobs:
 
       - name: Build the Odin compiler
         run: cd odin && ./build_odin.sh release
+
+      - name: Record tool versions
+        run: |
+          set +e
+          echo "::group::kernel and sources"
+          uname -a
+          uname -r
+          cat ODIN_COMMIT
+          "$GITHUB_WORKSPACE/odin/odin" version
+          echo "::endgroup::"
+          echo "::group::toolchain"
+          clang --version
+          go version
+          task --version
+          echo "::endgroup::"
+          echo "::group::Ubuntu packages"
+          curl -V
+          dpkg-query -W clang llvm lld curl libnghttp2-dev libngtcp2-dev libssl-dev libbrotli-dev golang-go python3 libclang-rt-18-dev
+          ls "$ASYNC_NGHTTP3_PREFIX/lib"
+          echo "::endgroup::"
 
       - name: Create an empty shared collection
         run: mkdir -p "$RUNNER_TEMP/shared"
