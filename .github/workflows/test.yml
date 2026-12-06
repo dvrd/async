@@ -19,6 +19,8 @@ jobs:
       NGHTTP3_SHA256: 228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Read the pinned Odin fork commit
         run: echo "ODIN_COMMIT=$(cat ODIN_COMMIT)" >> "$GITHUB_ENV"
@@ -30,6 +32,7 @@ jobs:
           ref: ${{ env.ODIN_COMMIT }}
           path: odin
           token: ${{ secrets.ODIN_FORK_TOKEN || github.token }}
+          persist-credentials: false
 
       - name: Install dependencies
         run: brew install llvm go-task go openssl@3 curl libnghttp2 libngtcp2 brotli
@@ -75,6 +78,8 @@ jobs:
       TASK_VERSION: v3.40.1
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Read the pinned Odin fork commit
         run: echo "ODIN_COMMIT=$(cat ODIN_COMMIT)" >> "$GITHUB_ENV"
@@ -86,6 +91,7 @@ jobs:
           ref: ${{ env.ODIN_COMMIT }}
           path: odin
           token: ${{ secrets.ODIN_FORK_TOKEN || github.token }}
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
@@ -144,6 +150,8 @@ jobs:
       TASK_VERSION: v3.40.1
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
 
       - name: Read the pinned Odin fork commit
         run: echo "ODIN_COMMIT=$(cat ODIN_COMMIT)" >> "$GITHUB_ENV"
@@ -155,6 +163,7 @@ jobs:
           ref: ${{ env.ODIN_COMMIT }}
           path: odin
           token: ${{ secrets.ODIN_FORK_TOKEN || github.token }}
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
