@@ -401,6 +401,10 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 		// At high density, contiguous scans avoid dependent link loads. In this
 		// branch capacity is less than four times active timers, so work still
 		// follows active load rather than the historical capacity peak.
+		// The list below this threshold is unordered: set_wait_deadline_locked
+		// inserts at deadline_head. That is the decision. A heap has to beat
+		// this scan on a measurement before it replaces either walk. Task timers
+		// are a separate structure.
 		if r.deadline_waiters > len(r.slots) / 4 {
 			for &slot in r.slots {
 				if slot.waiting != {} && slot.deadline_ns > 0 {
