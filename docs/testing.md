@@ -71,7 +71,7 @@ The suites find curl and the nghttp libraries on any platform (`interop_tools_te
 
 ## The address sanitizer
 
-CI's `test-asan` job (Ubuntu 24.04, the `test-linux` setup plus `libclang-rt-18-dev`, clang's sanitizer runtimes, which the pinned Odin links for `-sanitize:address`) runs every suite of `async`, `runtime`, `budget`, `owned`, `compress`, `http`, `http/hpack`, `http/v1`, `websocket`, `tls`, `http/v2`, `quic` and `http/v3` with `-sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true`. A use-after-free that a normal build survives in silence fails there. To run one locally:
+CI's `test-asan` job (Ubuntu 24.04, the `test-linux` setup plus `libclang-rt-18-dev`, clang's sanitizer runtimes, which the pinned Odin links for `-sanitize:address`) runs every suite of `async`, `runtime`, `budget`, `owned`, `compress`, `http`, `http/hpack`, `http/v1`, `websocket`, `tls`, `http/v2`, `quic`, `http/v3`, `http/v2/interop` and `consumer` with `-sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true`. A use-after-free that a normal build survives in silence fails there. `test:metrics`, `test:release`, `test:harness` and `examples` are not run under the sanitizer: they test the repository's own tools and compile the examples, and no peer input reaches them. To run one locally:
 
 ```sh
 task test:odin -- --package async --e2e -- -sanitize:address -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true

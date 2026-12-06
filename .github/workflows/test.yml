@@ -190,7 +190,10 @@ jobs:
   # use-after-free that a normal build survives silently (plan 088: the HTTP/3
   # listener read a cancelled exchange's freed head) fails here. A test whose
   # timing bound cannot hold under the sanitizer scales its bound when
-  # `.Address in ODIN_SANITIZER_FLAGS` (docs/testing.md).
+  # `.Address in ODIN_SANITIZER_FLAGS` (docs/testing.md). test:metrics,
+  # test:release, test:harness and examples are not run under the sanitizer:
+  # they test the repository's own tools and compile the examples, and no peer
+  # input reaches them.
   test-asan:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -275,7 +278,7 @@ jobs:
       - name: Run the suites under the address sanitizer
         run: |
           failed=""
-          for package in async runtime budget owned compress http http/hpack http/v1 websocket tls http/v2 quic http/v3; do
+          for package in async runtime budget owned compress http http/hpack http/v1 websocket tls http/v2 quic http/v3 http/v2/interop consumer; do
             echo "::group::$package"
             WEBTOOLS_SHARED="$RUNNER_TEMP/shared" ODIN="$GITHUB_WORKSPACE/odin/odin" \
               task test:odin -- --package "$package" -- \
