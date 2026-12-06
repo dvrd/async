@@ -63,7 +63,9 @@ Config :: struct {
 	// Debugging options that destroy security, as Go's InsecureSkipVerify and
 	// KeyLogWriter: the certificate chain is parsed but not verified (the
 	// CertificateVerify signature still is), and the traffic secrets are
-	// written in NSS key log format to a file the connection then closes.
+	// written in NSS key log format to key_log_writer. The file stays the
+	// caller's: no connection closes it, so one file may serve several
+	// connections (Go's KeyLogWriter); close it after the last of them.
 	insecure_skip_verify: bool,
 	key_log_writer: ^os.File,
 	// An empty root_cas stays empty instead of loading the platform anchors:
@@ -1047,8 +1049,8 @@ application_init_schedule :: proc(
 
 	application_clear(state)
 	state.secrets = secrets^
-	// The key log moves with the secrets: later KeyUpdates are logged too,
-	// and application_clear closes the file, as upstream's close does.
+	// The key log moves with the secrets so later KeyUpdates are logged too;
+	// the file stays the caller's.
 	secrets.unsafe_secret_logger = nil
 	record_protection_init(&state.send, &state.secrets.client_aead)
 	record_protection_init(&state.receive, &state.secrets.server_aead)

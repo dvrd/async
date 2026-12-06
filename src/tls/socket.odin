@@ -30,7 +30,8 @@ import "core:time"
 // Debugging options (that destroy security):
 // - unsafe_skip_verify: Omits checking the certificate chain.
 // - unsafe_secret_logger: Writes the handshake key material for use
-//   with Wireshark and similar tools.
+//   with Wireshark and similar tools. The file stays the caller's:
+//   close it after `close`.
 //
 // Once this function returns with a non-error result `close` MUST
 // be called to free up resources.

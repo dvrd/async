@@ -5,6 +5,9 @@ import "core:crypto/ecdh"
 import "core:crypto/hash"
 import "core:encoding/hex"
 import "core:io"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 
 // The Upstream ClientHello sends SIGNATURE_SCHEMES verbatim as its
@@ -318,4 +321,29 @@ connection_finished_verifies_at_the_peer :: proc(t: ^testing.T) {
 
 	client_finished[0] ~= 1
 	testing.expect(t, !verify_connection_finished(&secrets, &transcript, client_finished[:], false))
+}
+
+// Go's KeyLogWriter: the key log is the caller's. Clearing a connection's
+// secrets forgets it and leaves it open for the next connection.
+@(test)
+clear_connection_secrets_leaves_the_key_log_open :: proc(t: ^testing.T) {
+	logger, create_error := os.create_temp_file("", "odin-tls-keylog-*.txt")
+	if !testing.expect(t, create_error == nil) {
+		return
+	}
+	path := strings.clone(os.name(logger))
+	defer delete(path)
+	defer os.remove(path)
+	fd := posix.FD(os.fd(logger))
+
+	secrets: Connection_Secrets
+	secrets.unsafe_secret_logger = logger
+	clear_connection_secrets(&secrets)
+
+	testing.expect(t, secrets.unsafe_secret_logger == nil)
+	open := posix.fcntl(fd, .GETFD) != -1
+	testing.expect(t, open, "the key log was closed")
+	if open {
+		testing.expect_value(t, os.close(logger), nil)
+	}
 }

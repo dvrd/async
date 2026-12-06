@@ -1181,8 +1181,5 @@ clear_connection_secrets :: proc(secrets: ^Connection_Secrets) {
 	aead.reset(&secrets.client_aead.ctx)
 	aead.reset(&secrets.server_aead.ctx)
 
-	if secrets.unsafe_secret_logger != nil {
-		os.close(secrets.unsafe_secret_logger)
-		secrets.unsafe_secret_logger = nil
-	}
+	secrets.unsafe_secret_logger = nil
 }

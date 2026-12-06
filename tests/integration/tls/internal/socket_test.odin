@@ -611,6 +611,7 @@ socket_logs_secrets_to_the_callers_file :: proc(t: ^testing.T) {
 	path := strings.clone(os.name(logger))
 	defer delete(path)
 	defer os.remove(path)
+	defer os.close(logger)
 
 	socket: Socket
 	established := client_handshake(&socket, socket_test_dial(t, &server), "localhost", nil, unsafe_skip_verify = true, unsafe_secret_logger = logger)
@@ -621,7 +622,24 @@ socket_logs_secrets_to_the_callers_file :: proc(t: ^testing.T) {
 	close(&socket)
 	socket_test_join(&server)
 
-	// close closed the file. All four secrets of the handshake are in it,
+	// The file is still the caller's: a second connection logs to it too.
+	_, write_error := os.write_string(logger, "# still open\n")
+	testing.expect_value(t, write_error, nil)
+
+	second: Socket_Test_Server
+	if !socket_test_start(t, &second, .Echo_After_Key_Update_Request) {
+		return
+	}
+	other: Socket
+	established = client_handshake(&other, socket_test_dial(t, &second), "localhost", nil, unsafe_skip_verify = true, unsafe_secret_logger = logger)
+	testing.expect_value(t, established, nil)
+	if established == nil {
+		socket_test_echo(t, &other, "logged again")
+	}
+	close(&other)
+	socket_test_join(&second)
+
+	// All four secrets of each handshake are in the file,
 	// and as upstream logs them, those of the key updates that followed.
 	log, read_error := os.read_entire_file(path, context.allocator)
 	defer delete(log)
@@ -637,6 +655,7 @@ socket_logs_secrets_to_the_callers_file :: proc(t: ^testing.T) {
 	for label in labels {
 		testing.expectf(t, strings.contains(string(log), label), "missing %s", label)
 	}
+	testing.expect_value(t, strings.count(string(log), "CLIENT_HANDSHAKE_TRAFFIC_SECRET "), 2)
 }
 
 // close is one name for both connection types.
