@@ -1,7 +1,9 @@
 package http3
 
+import "shared:async/quic"
 import "core:fmt"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
@@ -338,6 +340,107 @@ e2e_pool_drain_and_close_with_work_open :: proc(t: ^testing.T) {
 	testing.expectf(t, listener_occupied(&x.f.listener) == 0, "the server holds %d connections after the pool drained", listener_occupied(&x.f.listener))
 	testing.expect_value(t, x.f.tunnel_drops, 2)
 	testing.expectf(t, x.f.live == 0, "%d handler calls unreleased", x.f.live)
+	testing.expectf(t, x.f.death_count == 0, "the server ended a connection: %v", x.f.deaths[:x.f.death_count])
+	sync.unlock(&x.f.lock)
+}
+
+// The server has turned the lane's requests away: its second GOAWAY went
+// out, and it closes the connection once its streams are done.
+e2e_server_drained :: proc(f: ^E2E) -> bool {
+	sync.lock(&f.lock)
+	defer sync.unlock(&f.lock)
+
+	for c in f.listener.peers {
+		if p := live_of(c); p != nil && p.draining && p.shutdown.sent {
+			return true
+		}
+	}
+
+	return false
+}
+
+// The server put its FIN for stream id on the wire.
+e2e_server_fin_sent :: proc(f: ^E2E, id: u64) -> bool {
+	sync.lock(&f.lock)
+	defer sync.unlock(&f.lock)
+
+	for c in f.listener.peers {
+		if p := live_of(c); p != nil {
+			if b := quic.find_buf(&p.transport, id); b != nil && b.fin_sent {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// A drained lane's last tunnel ends, and the server closes the connection
+// with H3_NO_ERROR once the client acknowledges the server's FIN. With that
+// FIN waiting in the lane's socket, one client_connect_step takes it in,
+// acknowledges it and reads the close while it waits for input. The tunnel
+// still reads its End.
+@(test)
+e2e_tunnel_end_read_when_the_drain_close_follows_it :: proc(t: ^testing.T) {
+	x: E2E_Tunnel_Fixture
+
+	if !e2e_tunnel_fixture(t, &x) {
+		return
+	}
+
+	defer e2e_tunnel_fixture_end(&x)
+	tunnel := new(Client_Connect)
+	defer free(tunnel)
+	defer client_connect_detach(tunnel)
+
+	if !testing.expect_value(t, e2e_tunnel_open(x.f, x.pool, "/tunnel/echo", tunnel), Client_Error.None) {
+		return
+	}
+
+	// A lane that answered a request keeps its response when the peer
+	// closes, and its pump reports the close as a success.
+	if !e2e_tunnel_request(t, &x, "beside the tunnel") {
+		return
+	}
+
+	pool_drain(x.pool)
+	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+
+	for !e2e_server_drained(x.f) {
+		if !testing.expect(t, time.diff(time.now(), until) > 0, "the server never drained") {
+			return
+		}
+
+		if e := client_connect_step(tunnel, until); !testing.expect_value(t, e, Client_Error.None) {
+			return
+		}
+	}
+
+	// The FIN goes out while the server waits, so that its answer cannot
+	// reach this step: it waits in the socket for the next one.
+	_ = connect_finish(&tunnel.stream)
+	sync.lock(&x.f.lock)
+	stepped := client_connect_step(tunnel, until)
+	sync.unlock(&x.f.lock)
+
+	if !testing.expectf(t, stepped == .None && tunnel.stream.fin_sent && !tunnel.stream.remote_fin, "the FIN step: %v fin_sent %v remote_fin %v", stepped, tunnel.stream.fin_sent, tunnel.stream.remote_fin) {
+		return
+	}
+
+	// The datagram that carries the FIN waits in the lane's socket.
+	waiting := [1]posix.pollfd{{fd = posix.FD(tunnel.owner.socket), events = {.IN}}}
+
+	for !e2e_server_fin_sent(x.f, tunnel.stream.id) || posix.poll(&waiting[0], 1, 0) <= 0 {
+		if !testing.expect(t, time.diff(time.now(), until) > 0, "the server never sent its FIN") {
+			return
+		}
+
+		time.sleep(time.Millisecond)
+	}
+
+	r := e2e_tunnel_run(tunnel, 0, 0, true, true, E2E_EXCHANGE_WAIT)
+	testing.expectf(t, r.error == .None && r.ended, "the tunnel's end before the close: %v ended %v (%s)", r.error, r.ended, e2e_tunnel_report(x.pool, tunnel))
+	sync.lock(&x.f.lock)
 	testing.expectf(t, x.f.death_count == 0, "the server ended a connection: %v", x.f.deaths[:x.f.death_count])
 	sync.unlock(&x.f.lock)
 }

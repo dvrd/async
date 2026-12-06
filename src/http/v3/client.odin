@@ -3462,13 +3462,16 @@ client_connect_step :: proc(t: ^Client_Connect, deadline: time.Time) -> Client_E
 
 	c := t.owner
 	client_connect_lane_timer(c)
+	alive := client_pump(c)
 
-	if !client_pump(c) {
-		// A clean close this pass took in left the tunnel what it received.
-		if client_connect_draining(t) {
-			return .None
-		}
+	// A clean close this pass took in left the tunnel what it received. The
+	// pass reports such a close as a success when the lane keeps a response
+	// (client_peer_closed), and as its end otherwise.
+	if client_connect_draining(t) {
+		return .None
+	}
 
+	if !alive {
 		return c.err
 	}
 
