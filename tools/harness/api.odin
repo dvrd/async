@@ -21,18 +21,25 @@ import "core:strings"
 //   declares needs a root alias too.
 // - api_snapshot_valid: the public names and what each freezes match the
 //   committed api/async.txt, so a change to the public API is a visible diff.
-//   Each line is key, kind and detail, tab-separated: a procedure's full
+//   Each line is tier, key, kind and detail, tab-separated: a procedure's full
 //   signature, a type's header and then one line per non-_ field, enum member,
 //   union variant or group member in source order, a constant's type (not its
 //   value), and for an alias to a capsule its target's declaration one level
 //   deep. Texts are normalised: whitespace outside literals collapses and
 //   trailing commas go. task api:update rewrites the file.
+// - api_stable_names_valid: api/stable-names.txt, the stable tier (the names
+//   v1 promises), is sorted and lists public root names only, and a stable
+//   line names no internal root name. A name it lists makes all its lines
+//   stable; "opaque Name" makes its header, alias and target lines stable and
+//   its fields, members, variants and procedures internal. Every other line is
+//   internal. The snapshot writes the stable lines first.
 //
 // Only top-level declarations at column 0 count: a declaration inside a
 // top-level when block is not listed.
 
 API_SNAPSHOT :: "api/async.txt"
-API_SNAPSHOT_HEADER :: "# The public names of shared:async (src/*.odin) and what each freezes: key, kind, detail (tools/harness/api.odin).\n# task test fails when it differs from the tree; task api:update rewrites it.\n"
+API_SNAPSHOT_HEADER :: "# The public names of shared:async (src/*.odin): tier, key, kind, detail. api/stable-names.txt chooses the stable tier.\n# task test fails when it differs from the tree; task api:update rewrites it (never api/stable-names.txt).\n"
+API_STABLE_NAMES :: "api/stable-names.txt"
 
 Root_Declaration :: struct {
 	name, kind, file: string,
@@ -44,7 +51,27 @@ Root_Declaration :: struct {
 	// An alias's target as written, and the capsule path its package selects
 	// (empty when it is not a capsule of this library).
 	target, capsule:  string,
+	// The capsule paths that the declaration's file imports, by local name.
+	imports:          map[string]string,
 	private:          bool,
+}
+
+// Api_Line is one line of the snapshot with what its detail's names resolve
+// through: capsule is the capsule of an alias's target (empty for a line of
+// the root declaration itself) and imports are the capsule paths that the
+// line's source file imports.
+Api_Line :: struct {
+	key, kind, detail: string,
+	declaration:       string,
+	capsule:           string,
+	imports:           map[string]string,
+	stable:            bool,
+}
+
+Stable_Name :: struct {
+	name:   string,
+	opaque: bool,
+	line:   int,
 }
 
 Root_Use :: struct {
@@ -410,6 +437,7 @@ root_api_parse_file :: proc(api: ^Root_API, name, source: string) {
 			name    = strings.clone(line[:length]),
 			kind    = kind,
 			file    = name,
+			imports = imports,
 			private = private || file_private,
 		}
 
@@ -1168,34 +1196,38 @@ api_close :: proc(text: string, open: int) -> int {
 	return -1
 }
 
-api_line :: proc(key, kind, detail: string) -> string {
-	return fmt.aprintf("%s\t%s\t%s", key, kind, detail if detail != "" else "-")
+api_line :: proc(origin: Api_Line, key, kind, detail: string) -> Api_Line {
+	line := origin
+	line.key, line.kind, line.detail = key, kind, detail if detail != "" else "-"
+
+	return line
 }
 
 // api_render_value appends the lines of a declaration's value: its header,
-// then its members in source order. A target writes its header as an alias's
-// target line.
-api_render_value :: proc(lines: ^[dynamic]string, key, kind, text: string, target: bool) {
+// then its members in source order. A line from a capsule (an alias's target)
+// writes its header as a target line.
+api_render_value :: proc(lines: ^[dynamic]Api_Line, origin: Api_Line, key, kind, text: string) {
+	target := origin.capsule != ""
 	header := "target" if target else kind
 
 	switch kind {
 	case "group":
-		append(lines, api_line(key, header, "group" if target else "proc"))
+		append(lines, api_line(origin, key, header, "group" if target else "proc"))
 		_, body := api_body(text)
 
 		for item in api_items(body) {
-			append(lines, api_line(key, "procedure", item))
+			append(lines, api_line(origin, key, "procedure", item))
 		}
 	case "union":
 		head, body := api_body(text)
-		append(lines, api_line(key, header, api_normalize(head)))
+		append(lines, api_line(origin, key, header, api_normalize(head)))
 
 		for item in api_items(body) {
-			append(lines, api_line(key, "variant", item))
+			append(lines, api_line(origin, key, "variant", item))
 		}
 	case "enum":
 		head, body := api_body(text)
-		append(lines, api_line(key, header, api_normalize(head)))
+		append(lines, api_line(origin, key, header, api_normalize(head)))
 
 		for item in api_items(body) {
 			name, value := item, "-"
@@ -1205,11 +1237,11 @@ api_render_value :: proc(lines: ^[dynamic]string, key, kind, text: string, targe
 				value = fmt.aprintf("= %s", strings.trim_space(item[equals + 1:]))
 			}
 
-			append(lines, api_line(fmt.aprintf("%s.%s", key, name), "member", value))
+			append(lines, api_line(origin, fmt.aprintf("%s.%s", key, name), "member", value))
 		}
 	case "struct", "bit_field":
 		head, body := api_body(text)
-		append(lines, api_line(key, header, api_normalize(head)))
+		append(lines, api_line(origin, key, header, api_normalize(head)))
 		names: [dynamic]string
 
 		for item in api_items(body) {
@@ -1235,7 +1267,7 @@ api_render_value :: proc(lines: ^[dynamic]string, key, kind, text: string, targe
 
 			for name in names {
 				if !strings.has_prefix(name, "_") {
-					append(lines, api_line(fmt.aprintf("%s.%s", key, name), "field", type))
+					append(lines, api_line(origin, fmt.aprintf("%s.%s", key, name), "field", type))
 				}
 			}
 
@@ -1243,11 +1275,11 @@ api_render_value :: proc(lines: ^[dynamic]string, key, kind, text: string, targe
 		}
 	case "alias":
 		written := api_normalize(text)
-		append(lines, api_line(key, header, fmt.aprintf("alias %s", written) if target else written))
+		append(lines, api_line(origin, key, header, fmt.aprintf("alias %s", written) if target else written))
 	case "const":
-		append(lines, api_line(key, header, api_const_type(text)))
+		append(lines, api_line(origin, key, header, api_const_type(text)))
 	case:
-		append(lines, api_line(key, header, api_normalize(text)))
+		append(lines, api_line(origin, key, header, api_normalize(text)))
 	}
 }
 
@@ -1280,9 +1312,13 @@ api_target_declaration :: proc(sources: []string, name: string) -> (rest: string
 // api_render returns the snapshot lines of one public root declaration in
 // order: its header and members, or for an alias the alias line and, when it
 // names a capsule declaration, that declaration as its target.
-api_render :: proc(root: string, declaration: Root_Declaration) -> []string {
-	lines: [dynamic]string
+api_render :: proc(root: string, declaration: Root_Declaration) -> []Api_Line {
+	lines: [dynamic]Api_Line
 	name := declaration.name
+	origin := Api_Line {
+		declaration = name,
+		imports     = declaration.imports,
+	}
 
 	switch declaration.kind {
 	case "var":
@@ -1295,38 +1331,100 @@ api_render :: proc(root: string, declaration: Root_Declaration) -> []string {
 			detail = strings.trim_space(text[:equals])
 		}
 
-		append(&lines, api_line(name, "var", detail))
+		append(&lines, api_line(origin, name, "var", detail))
 	case "alias":
-		append(&lines, api_line(name, "alias", declaration.target))
+		append(&lines, api_line(origin, name, "alias", declaration.target))
 
 		if declaration.capsule == "" {
 			break
 		}
 
 		_, target_name, _ := api_qualified(declaration.target)
-		sources, _ := api_capsule_source(root, declaration.capsule)
+		sources, imports := api_capsule_source(root, declaration.capsule)
+		target := origin
+		target.capsule, target.imports = declaration.capsule, imports
 		rest, declared := api_target_declaration(sources[:], target_name)
 
 		if !declared {
-			append(&lines, api_line(name, "target", "unresolved"))
+			append(&lines, api_line(target, name, "target", "unresolved"))
 			break
 		}
 
 		kind, procedure := api_kind(rest, false)
 		visible, _ := api_extent(api_clean(rest, true), 0, procedure)
-		api_render_value(&lines, name, kind, rest[:visible], true)
+		api_render_value(&lines, target, name, kind, rest[:visible])
 	case:
-		api_render_value(&lines, name, declaration.kind, declaration.code_text, false)
+		api_render_value(&lines, origin, name, declaration.kind, declaration.code_text)
 	}
 
 	return lines[:]
 }
 
-// api_snapshot renders the public root declarations sorted by name, each
-// followed by its members in source order.
-api_snapshot :: proc(root: string) -> string {
-	api := root_api_parse(root)
+// api_stable_names_parse reads the stable tier's list: one "Name" or
+// "opaque Name" per line, sorted by name and unique; # starts a comment line.
+api_stable_names_parse :: proc(text: string) -> (entries: [dynamic]Stable_Name, problems: [dynamic]string) {
+	remaining := text
+	number := 0
+	previous := ""
+
+	for raw in strings.split_lines_iterator(&remaining) {
+		number += 1
+		line := strings.trim_space(raw)
+
+		if line == "" || strings.has_prefix(line, "#") {
+			continue
+		}
+
+		entry := Stable_Name {
+			name = line,
+			line = number,
+		}
+
+		if strings.has_prefix(line, "opaque ") {
+			entry.name, entry.opaque = line[len("opaque "):], true
+		}
+
+		if !api_identifier(entry.name) {
+			append(&problems, fmt.aprintf("%s:%d: expected \"Name\" or \"opaque Name\"", API_STABLE_NAMES, number))
+			continue
+		}
+
+		if entry.name == previous {
+			append(&problems, fmt.aprintf("%s:%d: %s is listed twice", API_STABLE_NAMES, number, entry.name))
+		} else if entry.name < previous {
+			append(&problems, fmt.aprintf("%s:%d: %s is out of order (sorted by name, byte order)", API_STABLE_NAMES, number, entry.name))
+		}
+
+		previous = entry.name
+		append(&entries, entry)
+	}
+
+	return
+}
+
+// api_stable_names_read parses the committed list; a missing file is an
+// empty list and a problem.
+api_stable_names_read :: proc(root: string) -> (entries: [dynamic]Stable_Name, problems: [dynamic]string) {
+	data, error := os.read_entire_file(join(root, API_STABLE_NAMES), context.allocator)
+
+	if error != nil {
+		append(&problems, fmt.aprintf("No %s: it lists the stable root names; create it and commit it", API_STABLE_NAMES))
+		return
+	}
+
+	return api_stable_names_parse(string(data))
+}
+
+// api_snapshot_lines renders the public root declarations sorted by name, each
+// followed by its members in source order, marks each line's tier and puts
+// the stable lines first.
+api_snapshot_lines :: proc(root: string, api: ^Root_API, entries: []Stable_Name) -> []Api_Line {
 	public: [dynamic]Root_Declaration
+	listed: map[string]bool
+
+	for entry in entries {
+		listed[entry.name] = entry.opaque
+	}
 
 	for declaration in api.declarations {
 		if !declaration.private {
@@ -1337,60 +1435,428 @@ api_snapshot :: proc(root: string) -> string {
 	slice.sort_by(public[:], proc(a, b: Root_Declaration) -> bool {
 		return a.name < b.name
 	})
+	stable, internal: [dynamic]Api_Line
+
+	for declaration in public {
+		opaque, found := listed[declaration.name]
+
+		for line in api_render(root, declaration) {
+			line := line
+
+			switch line.kind {
+			case "field", "member", "variant", "procedure":
+				line.stable = found && !opaque
+			case:
+				line.stable = found
+			}
+
+			append(&stable if line.stable else &internal, line)
+		}
+	}
+
+	append(&stable, ..internal[:])
+
+	return stable[:]
+}
+
+api_line_text :: proc(line: Api_Line) -> string {
+	return fmt.aprintf("%s\t%s\t%s\t%s", "stable" if line.stable else "internal", line.key, line.kind, line.detail)
+}
+
+// api_snapshot renders the snapshot file: its header, the stable lines, then
+// the internal lines.
+api_snapshot :: proc(root: string) -> string {
+	api := root_api_parse(root)
+	entries, _ := api_stable_names_read(root)
 	builder := strings.builder_make()
 	strings.write_string(&builder, API_SNAPSHOT_HEADER)
 
-	for declaration in public {
-		for line in api_render(root, declaration) {
-			strings.write_string(&builder, line)
-			strings.write_byte(&builder, '\n')
-		}
+	for line in api_snapshot_lines(root, &api, entries[:]) {
+		strings.write_string(&builder, api_line_text(line))
+		strings.write_byte(&builder, '\n')
 	}
 
 	return strings.to_string(builder)
 }
 
-// api_snapshot_valid compares the tree with the committed snapshot and lists
-// the lines that differ.
-api_snapshot_valid :: proc(root: string) -> bool {
+// api_declared_name reports whether the identifier at text[start:end] names a
+// parameter or field: it is followed by :, or it starts a list of names
+// (read, write: bool) that ends in :.
+api_declared_name :: proc(text: string, start, end: int) -> bool {
+	before := start - 1
+
+	for before >= 0 && text[before] == ' ' {
+		before -= 1
+	}
+
+	starts_item := before < 0 || strings.index_byte("(,{", text[before]) >= 0
+	i := end
+
+	for {
+		for i < len(text) && text[i] == ' ' {
+			i += 1
+		}
+
+		if i < len(text) && text[i] == ':' {
+			return true
+		}
+
+		if !starts_item || i >= len(text) || text[i] != ',' {
+			return false
+		}
+
+		i += 1
+
+		for i < len(text) && text[i] == ' ' {
+			i += 1
+		}
+
+		name := i
+
+		for i < len(text) && api_ident_byte(text[i]) {
+			i += 1
+		}
+
+		if i == name {
+			return false
+		}
+	}
+}
+
+// api_line_references returns the root names a line's detail names: a bare
+// name resolves to a public root name (on a root line) or to the root alias of
+// the capsule's own name (on a target line), and pkg.Name to the root alias of
+// the capsule that pkg imports. A parameter or field name names nothing.
+// unaliased lists the capsule names (path.Name) that the root does not alias.
+api_line_references :: proc(
+	line: Api_Line,
+	public: map[string]bool,
+	aliases: map[string]string,
+) -> (
+	references: [dynamic]string,
+	unaliased: [dynamic]string,
+) {
+	text := api_clean(line.detail, true)
+
+	for i := 0; i < len(text); i += 1 {
+		if !api_ident_byte(text[i]) || (i > 0 && (api_ident_byte(text[i - 1]) || text[i - 1] == '.')) {
+			continue
+		}
+
+		start := i
+		end, dots := api_name_end(text, i, 1)
+		name := text[i:end]
+		i = end
+
+		if (name[0] >= '0' && name[0] <= '9') || api_declared_name(text, start, end) {
+			continue
+		}
+
+		reference, key := "", ""
+
+		if dots == 1 {
+			dot := strings.index_byte(name, '.')
+
+			if path, capsule := line.imports[name[:dot]]; capsule {
+				key = fmt.aprintf("%s.%s", path, name[dot + 1:])
+			}
+		} else if line.capsule != "" {
+			key = fmt.aprintf("%s.%s", line.capsule, name)
+		} else if name in public {
+			reference = name
+		}
+
+		if key != "" {
+			found: bool
+			reference, found = aliases[key]
+
+			if !found && !slice.contains(unaliased[:], key) {
+				append(&unaliased, key)
+			}
+		}
+
+		if reference != "" && reference != line.declaration && !slice.contains(references[:], reference) {
+			append(&references, reference)
+		}
+	}
+
+	return
+}
+
+Capsule_Source :: struct {
+	sources: [dynamic]string,
+	imports: map[string]string,
+}
+
+// api_capsule_type_name follows a capsule name (path.Name) through the
+// capsule's own aliases (Same :: Base, X :: pkg.Y) to the root alias that
+// names it. is_type is false when the name is no type of this library (a
+// procedure, a constant, a parameter or a type of core:).
+api_capsule_type_name :: proc(
+	root: string,
+	aliases: map[string]string,
+	cache: ^map[string]Capsule_Source,
+	key: string,
+) -> (
+	name: string,
+	is_type: bool,
+) {
+	current := key
+
+	for _ in 0 ..< 8 {
+		if alias, found := aliases[current]; found {
+			return alias, true
+		}
+
+		dot := strings.last_index_byte(current, '.')
+		capsule := current[:dot]
+
+		if capsule not_in cache {
+			sources, imports := api_capsule_source(root, capsule)
+			cache[capsule] = {sources, imports}
+		}
+
+		source := cache[capsule]
+		rest, declared := api_target_declaration(source.sources[:], current[dot + 1:])
+
+		if !declared {
+			return "", false
+		}
+
+		kind, _ := api_kind(rest, false)
+
+		switch kind {
+		case "struct", "union", "enum", "bit_field", "type":
+			return "", true
+		case "alias":
+			newline := strings.index_byte(rest, '\n')
+			target := strings.trim_space(rest if newline < 0 else rest[:newline])
+
+			if pkg, target_name, qualified := api_qualified(target); qualified {
+				path, capsule_import := source.imports[pkg]
+
+				if !capsule_import {
+					return "", false
+				}
+
+				current = fmt.aprintf("%s.%s", path, target_name)
+			} else {
+				current = fmt.aprintf("%s.%s", capsule, target)
+			}
+		case:
+			return "", false
+		}
+	}
+
+	return "", false
+}
+
+// api_stable_names_problems checks the list against the tree: it parses, it
+// names public root declarations only, and a stable line names no internal
+// root name and no capsule type that has no root name.
+api_stable_names_problems :: proc(root: string) -> []string {
+	entries, problems := api_stable_names_read(root)
+	api := root_api_parse(root)
+	public: map[string]bool
+	listed: map[string]bool
+
+	for declaration in api.declarations {
+		if !declaration.private {
+			public[declaration.name] = true
+		}
+	}
+
+	for entry in entries {
+		listed[entry.name] = true
+
+		if entry.name not_in public {
+			append(
+				&problems,
+				fmt.aprintf(
+					"%s:%d: %s is not a public root name (renamed or removed? a stable name changes only in a major release)",
+					API_STABLE_NAMES,
+					entry.line,
+					entry.name,
+				),
+			)
+		}
+	}
+
+	closure: [dynamic]string
+	cache: map[string]Capsule_Source
+
+	for line in api_snapshot_lines(root, &api, entries[:]) {
+		if !line.stable {
+			continue
+		}
+
+		references, unaliased := api_line_references(line, public, api.aliases)
+
+		for key in unaliased {
+			name, is_type := api_capsule_type_name(root, api.aliases, &cache, key)
+
+			if name != "" && name != line.declaration && !slice.contains(references[:], name) {
+				append(&references, name)
+			} else if name == "" && is_type {
+				problem := fmt.aprintf(
+					"%s: %s (stable) names %s, a capsule type with no root name; alias it in src/async.odin and list it",
+					API_STABLE_NAMES,
+					line.key,
+					key,
+				)
+
+				if !slice.contains(closure[:], problem) {
+					append(&closure, problem)
+				}
+			}
+		}
+
+		for reference in references {
+			if reference in listed {
+				continue
+			}
+
+			problem := fmt.aprintf(
+				"%s: %s (stable) names %s, which is internal; list it as \"%s\" or \"opaque %s\"",
+				API_STABLE_NAMES,
+				line.declaration,
+				reference,
+				reference,
+				reference,
+			)
+
+			if !slice.contains(closure[:], problem) {
+				append(&closure, problem)
+			}
+		}
+	}
+
+	slice.sort(closure[:])
+	append(&problems, ..closure[:])
+
+	return problems[:]
+}
+
+api_stable_names_valid :: proc(root: string) -> bool {
+	problems := api_stable_names_problems(root)
+
+	for problem in problems {
+		fmt.eprintln(problem)
+	}
+
+	return len(problems) == 0
+}
+
+// api_line_tier returns the tier of a snapshot line, or "" for a comment.
+api_line_tier :: proc(line: string) -> string {
+	switch {
+	case strings.has_prefix(line, "#"):
+		return ""
+	case strings.has_prefix(line, "stable\t"):
+		return "stable"
+	}
+
+	return "internal"
+}
+
+api_tier_lines :: proc(lines: []string, tier: string) -> []string {
+	kept: [dynamic]string
+
+	for line in lines {
+		if line != "" && api_line_tier(line) == tier {
+			append(&kept, line)
+		}
+	}
+
+	return kept[:]
+}
+
+// api_snapshot_report compares the tree with the committed snapshot and
+// lists the lines that differ, per tier; it is empty when they match.
+api_snapshot_report :: proc(root: string) -> []string {
+	report: [dynamic]string
 	current := api_snapshot(root)
 	data, error := os.read_entire_file(join(root, API_SNAPSHOT), context.allocator)
 
 	if error != nil {
-		fmt.eprintfln("No %s: run task api:update and commit it", API_SNAPSHOT)
-		return false
+		append(&report, fmt.aprintf("No %s: run task api:update and commit it", API_SNAPSHOT))
+		return report[:]
 	}
 
 	recorded := string(data)
 
 	if recorded == current {
-		return true
+		return nil
 	}
 
-	fmt.eprintfln("The public root API differs from %s; if the change is intended, run task api:update and commit it:", API_SNAPSHOT)
 	old_lines := strings.split_lines(recorded)
 	new_lines := strings.split_lines(current)
-	listed := false
+	Tier :: struct {
+		name, heading: string,
+	}
+	tiers := [?]Tier {
+		{
+			"stable",
+			fmt.aprintf(
+				"The stable tier of the root API differs from %s (the v1 promise: from v1.0.0 a removed or changed stable line needs a major release):",
+				API_SNAPSHOT,
+			),
+		},
+		{"internal", fmt.aprintf("The internal tier of the root API differs from %s:", API_SNAPSHOT)},
+	}
 
-	for line in old_lines {
-		if line != "" && !slice.contains(new_lines, line) {
-			fmt.eprintfln("- %s", line)
-			listed = true
+	for tier in tiers {
+		old_tier := api_tier_lines(old_lines, tier.name)
+		new_tier := api_tier_lines(new_lines, tier.name)
+		section: [dynamic]string
+
+		for line in old_tier {
+			if !slice.contains(new_tier, line) {
+				append(&section, fmt.aprintf("- %s", line))
+			}
+		}
+
+		for line in new_tier {
+			if !slice.contains(old_tier, line) {
+				append(&section, fmt.aprintf("+ %s", line))
+			}
+		}
+
+		if len(section) == 0 && !slice.equal(old_tier, new_tier) {
+			append(
+				&section,
+				fmt.aprintf(
+					"The same lines of the %s tier are in a different order: a field, a member, a variant or a procedure moved.",
+					tier.name,
+				),
+			)
+		}
+
+		if len(section) > 0 {
+			append(&report, tier.heading)
+			append(&report, ..section[:])
 		}
 	}
 
-	for line in new_lines {
-		if line != "" && !slice.contains(old_lines, line) {
-			fmt.eprintfln("+ %s", line)
-			listed = true
-		}
+	if len(report) == 0 {
+		append(&report, fmt.aprintf("The header or the layout of %s differs from the tree.", API_SNAPSHOT))
 	}
 
-	if !listed {
-		fmt.eprintln("The same lines are in a different order: a field, a member, a variant or a procedure moved.")
+	append(&report, "If the change is intended, run task api:update and commit it.")
+
+	return report[:]
+}
+
+// api_snapshot_valid compares the tree with the committed snapshot and prints
+// the lines that differ, per tier.
+api_snapshot_valid :: proc(root: string) -> bool {
+	report := api_snapshot_report(root)
+
+	for line in report {
+		fmt.eprintln(line)
 	}
 
-	return false
+	return len(report) == 0
 }
 
 // api_update_main rewrites the snapshot from the tree.

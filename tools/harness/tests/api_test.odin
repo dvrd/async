@@ -109,61 +109,61 @@ limits_make :: proc(bytes: u64) -> Limits {
 }
 `
 
-API_FIXTURE_EXPECTED :: tool.API_SNAPSHOT_HEADER + `Again	alias	cap.Again
-Again	target	alias Base
-Base	alias	cap.Base
-Base	target	struct
-Base.id	field	int
-COUNT	const	untyped integer
-Config	struct	struct
-Config.endpoint	field	string
-Config.a	field	int
-Config.b	field	int
-Config.base	field	using cap.Base
-DEFAULTS	const	Config
-Failure	union	union #shared_nil
-Failure	variant	Kind
-Failure	variant	cap.Fault
-Gone	alias	cap.Missing
-Gone	target	unresolved
-Handler	type	#type proc(c: ^Config) -> bool
-Ids	type	distinct [4]u8
-Kind	enum	enum u8
-Kind.First	member	-
-Kind.Second	member	= 4
-Kind.Third	member	-
-LEVEL	const	cap.Level
-Limits	alias	cap.Limits
-Limits	target	struct
-Limits.bytes	field	u64
-Limits.streams	field	u64
-Max	alias	cap.MAX
-Max	target	untyped integer
-NAME	const	untyped string
-NEG	const	time.Duration
-RATIO	const	untyped float
-TIMEOUT	const	type_of(time.Second)
-WINDOW	const	untyped integer
-Wait	alias	time.Second
-begin	proc	proc(c: ^Config, deadline := time.Duration(0), name: string = "x  y") -> Failure
-counter	var	u64
-make_limits	alias	cap.limits_make
-make_limits	target	proc(bytes: u64) -> Limits
-names	var	[1]string
-step	group	proc
-step	procedure	step_a
-step	procedure	step_b
-step_a	proc	proc(c: ^Config)
-step_b	proc	proc(k: Kind)
+API_FIXTURE_EXPECTED :: tool.API_SNAPSHOT_HEADER + `internal	Again	alias	cap.Again
+internal	Again	target	alias Base
+internal	Base	alias	cap.Base
+internal	Base	target	struct
+internal	Base.id	field	int
+internal	COUNT	const	untyped integer
+internal	Config	struct	struct
+internal	Config.endpoint	field	string
+internal	Config.a	field	int
+internal	Config.b	field	int
+internal	Config.base	field	using cap.Base
+internal	DEFAULTS	const	Config
+internal	Failure	union	union #shared_nil
+internal	Failure	variant	Kind
+internal	Failure	variant	cap.Fault
+internal	Gone	alias	cap.Missing
+internal	Gone	target	unresolved
+internal	Handler	type	#type proc(c: ^Config) -> bool
+internal	Ids	type	distinct [4]u8
+internal	Kind	enum	enum u8
+internal	Kind.First	member	-
+internal	Kind.Second	member	= 4
+internal	Kind.Third	member	-
+internal	LEVEL	const	cap.Level
+internal	Limits	alias	cap.Limits
+internal	Limits	target	struct
+internal	Limits.bytes	field	u64
+internal	Limits.streams	field	u64
+internal	Max	alias	cap.MAX
+internal	Max	target	untyped integer
+internal	NAME	const	untyped string
+internal	NEG	const	time.Duration
+internal	RATIO	const	untyped float
+internal	TIMEOUT	const	type_of(time.Second)
+internal	WINDOW	const	untyped integer
+internal	Wait	alias	time.Second
+internal	begin	proc	proc(c: ^Config, deadline := time.Duration(0), name: string = "x  y") -> Failure
+internal	counter	var	u64
+internal	make_limits	alias	cap.limits_make
+internal	make_limits	target	proc(bytes: u64) -> Limits
+internal	names	var	[1]string
+internal	step	group	proc
+internal	step	procedure	step_a
+internal	step	procedure	step_b
+internal	step_a	proc	proc(c: ^Config)
+internal	step_b	proc	proc(k: Kind)
 `
 
 api_fixture_root :: proc(t: ^testing.T, files: []Fixture_File) -> string {
 	root, err := os.make_directory_temp("", "harness-api-*", context.temp_allocator)
 	testing.expect(t, err == nil)
-	testing.expect(t, os.make_directory_all(strings.concatenate({root, "/src/cap"}, context.temp_allocator)) == nil)
 
 	for file in files {
 		path := strings.concatenate({root, "/", file.path}, context.temp_allocator)
+		testing.expect(t, os.make_directory_all(path[:strings.last_index_byte(path, '/')]) == nil)
 		testing.expect(t, os.write_entire_file(path, transmute([]u8)file.text) == nil)
 	}
 
@@ -195,13 +195,265 @@ api_snapshot_valid_rejects_a_reorder :: proc(t: ^testing.T) {
 
 	reordered, _ := strings.replace(
 		tool.api_snapshot(root),
-		"Kind.First\tmember\t-\nKind.Second\tmember\t= 4\n",
-		"Kind.Second\tmember\t= 4\nKind.First\tmember\t-\n",
+		"internal\tKind.First\tmember\t-\ninternal\tKind.Second\tmember\t= 4\n",
+		"internal\tKind.Second\tmember\t= 4\ninternal\tKind.First\tmember\t-\n",
 		1,
 		context.temp_allocator,
 	)
 	testing.expect(t, os.write_entire_file(snapshot, transmute([]u8)reordered) == nil)
 	testing.expect(t, !tool.api_snapshot_valid(root))
+	testing.expect_value(
+		t,
+		strings.join(tool.api_snapshot_report(root), "\n"),
+		"The internal tier of the root API differs from api/async.txt:\n" +
+		"The same lines of the internal tier are in a different order: a field, a member, a variant or a procedure moved.\n" +
+		"If the change is intended, run task api:update and commit it.",
+	)
+}
+
+api_fixture_with_list :: proc(t: ^testing.T, list: string) -> string {
+	files := [?]Fixture_File {
+		{"src/fixture.odin", API_FIXTURE_ROOT},
+		{"src/cap/cap.odin", API_FIXTURE_CAPSULE},
+		{tool.API_STABLE_NAMES, list},
+	}
+
+	return api_fixture_root(t, files[:])
+}
+
+API_FIXTURE_TIERED :: tool.API_SNAPSHOT_HEADER + `stable	Config	struct	struct
+stable	Config.endpoint	field	string
+stable	Config.a	field	int
+stable	Config.b	field	int
+stable	Config.base	field	using cap.Base
+stable	Failure	union	union #shared_nil
+stable	Failure	variant	Kind
+stable	Failure	variant	cap.Fault
+stable	Kind	enum	enum u8
+stable	Kind.First	member	-
+stable	Kind.Second	member	= 4
+stable	Kind.Third	member	-
+stable	Limits	alias	cap.Limits
+stable	Limits	target	struct
+stable	begin	proc	proc(c: ^Config, deadline := time.Duration(0), name: string = "x  y") -> Failure
+internal	Again	alias	cap.Again
+internal	Again	target	alias Base
+internal	Base	alias	cap.Base
+internal	Base	target	struct
+internal	Base.id	field	int
+internal	COUNT	const	untyped integer
+internal	DEFAULTS	const	Config
+internal	Gone	alias	cap.Missing
+internal	Gone	target	unresolved
+internal	Handler	type	#type proc(c: ^Config) -> bool
+internal	Ids	type	distinct [4]u8
+internal	LEVEL	const	cap.Level
+internal	Limits.bytes	field	u64
+internal	Limits.streams	field	u64
+internal	Max	alias	cap.MAX
+internal	Max	target	untyped integer
+internal	NAME	const	untyped string
+internal	NEG	const	time.Duration
+internal	RATIO	const	untyped float
+internal	TIMEOUT	const	type_of(time.Second)
+internal	WINDOW	const	untyped integer
+internal	Wait	alias	time.Second
+internal	counter	var	u64
+internal	make_limits	alias	cap.limits_make
+internal	make_limits	target	proc(bytes: u64) -> Limits
+internal	names	var	[1]string
+internal	step	group	proc
+internal	step	procedure	step_a
+internal	step	procedure	step_b
+internal	step_a	proc	proc(c: ^Config)
+internal	step_b	proc	proc(k: Kind)
+`
+
+@(test)
+api_snapshot_marks_tiers :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	root := api_fixture_with_list(t, "# The stable names.\nConfig\nFailure\nKind\nopaque Limits\nbegin\n")
+	defer os.remove_all(root)
+
+	testing.expect_value(t, tool.api_snapshot(root), API_FIXTURE_TIERED)
+}
+
+@(test)
+api_stable_names_rejects_bad_lists :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	Case :: struct {
+		list, problem: string,
+	}
+
+	cases := [?]Case {
+		{"Kind\nCOUNT\n", "api/stable-names.txt:2: COUNT is out of order (sorted by name, byte order)"},
+		{"Kind\nKind\n", "api/stable-names.txt:2: Kind is listed twice"},
+		{"# A comment.\n\nopaquely Kind\n", `api/stable-names.txt:3: expected "Name" or "opaque Name"`},
+		{"Kind\nNope\n", "api/stable-names.txt:2: Nope is not a public root name (renamed or removed? a stable name changes only in a major release)"},
+		{"hidden\n", "api/stable-names.txt:1: hidden is not a public root name (renamed or removed? a stable name changes only in a major release)"},
+	}
+
+	for c in cases {
+		root := api_fixture_with_list(t, c.list)
+		defer os.remove_all(root)
+
+		problems := tool.api_stable_names_problems(root)
+		testing.expect_value(t, strings.join(problems, "\n"), c.problem)
+		testing.expect(t, !tool.api_stable_names_valid(root))
+	}
+}
+
+@(test)
+api_stable_closure_names_internal :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	Case :: struct {
+		list:     string,
+		problems: []string,
+	}
+
+	cases := [?]Case {
+		{
+			"begin\n",
+			{
+				`api/stable-names.txt: begin (stable) names Config, which is internal; list it as "Config" or "opaque Config"`,
+				`api/stable-names.txt: begin (stable) names Failure, which is internal; list it as "Failure" or "opaque Failure"`,
+			},
+		},
+		{
+			"Config\nopaque Failure\nKind\nbegin\n",
+			{`api/stable-names.txt: Config (stable) names Base, which is internal; list it as "Base" or "opaque Base"`},
+		},
+		{"Base\nConfig\nopaque Failure\nKind\nbegin\n", {}},
+		{"opaque Config\nopaque Failure\nKind\nbegin\n", {}},
+		{
+			"opaque Config\nFailure\nKind\nbegin\n",
+			{"api/stable-names.txt: Failure (stable) names cap.Fault, a capsule type with no root name; alias it in src/async.odin and list it"},
+		},
+		{"opaque Limits\n", {}},
+		{
+			"make_limits\n",
+			{`api/stable-names.txt: make_limits (stable) names Limits, which is internal; list it as "Limits" or "opaque Limits"`},
+		},
+		{"opaque Limits\nmake_limits\n", {}},
+	}
+
+	for c in cases {
+		root := api_fixture_with_list(t, c.list)
+		defer os.remove_all(root)
+
+		problems := tool.api_stable_names_problems(root)
+		testing.expect_value(t, strings.join(problems, "\n"), strings.join(c.problems, "\n"))
+		testing.expect_value(t, tool.api_stable_names_valid(root), len(c.problems) == 0)
+	}
+}
+
+API_UNNAMED_ROOT :: `package fixture
+
+import cap "cap"
+
+Policy :: cap.Policy
+Base :: cap.Base
+`
+
+API_UNNAMED_CAPSULE :: `package cap
+
+Policy :: struct {
+	early: ^Early,
+	same:  Same,
+	limit: int,
+}
+
+Early :: struct {
+	on: bool,
+}
+
+Base :: struct {
+	id: int,
+}
+
+Same :: Base
+`
+
+@(test)
+api_stable_closure_rejects_unnamed_capsule_types :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	Case :: struct {
+		list:     string,
+		problems: []string,
+	}
+
+	cases := [?]Case {
+		{
+			"Policy\n",
+			{
+				`api/stable-names.txt: Policy (stable) names Base, which is internal; list it as "Base" or "opaque Base"`,
+				"api/stable-names.txt: Policy.early (stable) names cap.Early, a capsule type with no root name; alias it in src/async.odin and list it",
+			},
+		},
+		{
+			"Base\nPolicy\n",
+			{"api/stable-names.txt: Policy.early (stable) names cap.Early, a capsule type with no root name; alias it in src/async.odin and list it"},
+		},
+		{"opaque Policy\n", {}},
+	}
+
+	for c in cases {
+		files := [?]Fixture_File {
+			{"src/fixture.odin", API_UNNAMED_ROOT},
+			{"src/cap/cap.odin", API_UNNAMED_CAPSULE},
+			{tool.API_STABLE_NAMES, c.list},
+		}
+		root := api_fixture_root(t, files[:])
+		defer os.remove_all(root)
+
+		testing.expect_value(t, strings.join(tool.api_stable_names_problems(root), "\n"), strings.join(c.problems, "\n"))
+	}
+}
+
+@(test)
+api_snapshot_valid_reports_the_tier :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	root := api_fixture_with_list(t, "Config\nFailure\nKind\nopaque Limits\nbegin\n")
+	defer os.remove_all(root)
+
+	snapshot := strings.concatenate({root, "/", tool.API_SNAPSHOT}, context.temp_allocator)
+	testing.expect(t, os.write_entire_file(snapshot, transmute([]u8)tool.api_snapshot(root)) == nil)
+	testing.expect_value(t, len(tool.api_snapshot_report(root)), 0)
+
+	changed, _ := strings.replace(
+		tool.api_snapshot(root),
+		"internal\tCOUNT\tconst\tuntyped integer\n",
+		"internal\tCOUNT\tconst\tuntyped float\n",
+		1,
+		context.temp_allocator,
+	)
+	testing.expect(t, os.write_entire_file(snapshot, transmute([]u8)changed) == nil)
+	testing.expect(t, !tool.api_snapshot_valid(root))
+	testing.expect_value(
+		t,
+		strings.join(tool.api_snapshot_report(root), "\n"),
+		"The internal tier of the root API differs from api/async.txt:\n" +
+		"- internal\tCOUNT\tconst\tuntyped float\n" +
+		"+ internal\tCOUNT\tconst\tuntyped integer\n" +
+		"If the change is intended, run task api:update and commit it.",
+	)
+
+	changed, _ = strings.replace(
+		tool.api_snapshot(root),
+		"stable\tKind.Second\tmember\t= 4\n",
+		"stable\tKind.Second\tmember\t= 5\n",
+		1,
+		context.temp_allocator,
+	)
+	testing.expect(t, os.write_entire_file(snapshot, transmute([]u8)changed) == nil)
+	testing.expect_value(
+		t,
+		strings.join(tool.api_snapshot_report(root), "\n"),
+		"The stable tier of the root API differs from api/async.txt (the v1 promise: from v1.0.0 a removed or changed stable line needs a major release):\n" +
+		"- stable\tKind.Second\tmember\t= 5\n" +
+		"+ stable\tKind.Second\tmember\t= 4\n" +
+		"If the change is intended, run task api:update and commit it.",
+	)
 }
 
 @(test)
@@ -248,5 +500,36 @@ api_const_type_reads_the_value :: proc(t: ^testing.T) {
 
 	for c in cases {
 		testing.expect_value(t, tool.api_const_type(c.value), c.type)
+	}
+}
+
+@(test)
+api_line_references_skip_declared_names :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	public: map[string]bool
+
+	for name in ([]string{"Config", "Kind", "step", "names"}) {
+		public[name] = true
+	}
+
+	Case :: struct {
+		detail, references: string,
+	}
+
+	cases := [?]Case {
+		{"proc(c: ^Config, step, names: bool) -> Kind", "Config Kind"},
+		{"proc(c: Config, names: int) -> (step: Kind)", "Config Kind"},
+		{"proc(Config, Kind)", "Config Kind"},
+		{"proc(a: Config, step: Kind)", "Config Kind"},
+		{"proc(s: step) -> names", "step names"},
+	}
+
+	for c in cases {
+		line := tool.Api_Line {
+			declaration = "begin",
+			detail      = c.detail,
+		}
+		references, _ := tool.api_line_references(line, public, {})
+		testing.expect_value(t, strings.join(references[:], " "), c.references)
 	}
 }
