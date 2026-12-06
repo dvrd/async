@@ -20,6 +20,16 @@ import async "shared:async/runtime"
 // HTTP/3 gives every live connection. Short headers are decoded with it.
 SERVER_CID_LEN :: 16
 LISTENER_CONNECTIONS :: 32
+LISTENER_CID_SLOTS :: 1024
+
+Listener_CID_Slot :: struct {
+	occupied:   bool,
+	tombstone:  bool,
+	length:     u8,
+	id:         [20]u8,
+	peer_index: u16,
+}
+
 // Datagrams one turn reads before it services senders and yields.
 LISTENER_RECEIVE_STEPS :: 32
 // How long a handshake with a proven address must have been quiet before a
@@ -52,6 +62,11 @@ Server_Conn :: struct {
 	scid:                                          [SERVER_CID_LEN]u8,
 	odcid:                                         [20]u8,
 	odcid_len:                                     int,
+	cid_slot:                                      [2]u16,
+	cid_scid:                                      [20]u8,
+	cid_scid_len:                                  u8,
+	cid_odcid:                                     [20]u8,
+	cid_odcid_len:                                 u8,
 	retry:                                         Retry_Admission,
 	admitted_at:                                   time.Time,
 	request_quiet_at:                              i64,
@@ -112,7 +127,195 @@ Listener :: struct {
 	// The Retry token key of a listener without retry (retry_above).
 	auto_retry:            Retry_Tokens,
 	auto_retry_ready:      bool,
+	cid_index:             [LISTENER_CID_SLOTS]Listener_CID_Slot,
 	hooks:                 Listener_Hooks,
+}
+
+listener_cid_hash :: proc(cid: []u8) -> int {
+	hash := 0
+
+	for b in cid {
+		hash = (hash * 33 + int(b)) % LISTENER_CID_SLOTS
+	}
+
+	return hash
+}
+
+listener_cid_insert :: proc(s: ^Listener, cid: []u8, peer_index: int) -> u16 {
+	if len(cid) == 0 || len(cid) > 20 || peer_index < 0 || peer_index > 0xffff {
+		return 0
+	}
+
+	start := listener_cid_hash(cid)
+	tombstone := -1
+
+	for offset in 0 ..< LISTENER_CID_SLOTS {
+		at := (start + offset) & (LISTENER_CID_SLOTS - 1)
+		slot := &s.cid_index[at]
+
+		if slot.occupied {
+			if slot.length == u8(len(cid)) && string(slot.id[:slot.length]) == string(cid) {
+				if slot.peer_index == u16(peer_index) {
+					return u16(at + 1)
+				}
+
+				return 0
+			}
+
+			continue
+		}
+
+		if slot.tombstone {
+			if tombstone < 0 {
+				tombstone = at
+			}
+
+			continue
+		}
+
+		if tombstone >= 0 {
+			at = tombstone
+			slot = &s.cid_index[at]
+		}
+
+		slot^ = Listener_CID_Slot {
+			occupied   = true,
+			length     = u8(len(cid)),
+			peer_index = u16(peer_index),
+		}
+
+		copy(slot.id[:], cid)
+		return u16(at + 1)
+	}
+
+	if tombstone >= 0 {
+		slot := &s.cid_index[tombstone]
+		slot^ = Listener_CID_Slot {
+			occupied   = true,
+			length     = u8(len(cid)),
+			peer_index = u16(peer_index),
+		}
+
+		copy(slot.id[:], cid)
+		return u16(tombstone + 1)
+	}
+
+	return 0
+}
+
+listener_cid_forget :: proc(s: ^Listener, peer_index: int) {
+	if peer_index < 0 || peer_index >= len(s.peers) {
+		return
+	}
+
+	p := s.peers[peer_index]
+
+	if p == nil {
+		return
+	}
+
+	for encoded in p.cid_slot {
+		if encoded == 0 {
+			continue
+		}
+
+		at := int(encoded - 1)
+
+		if at < 0 || at >= LISTENER_CID_SLOTS {
+			continue
+		}
+
+		slot := &s.cid_index[at]
+
+		if slot.occupied && slot.peer_index == u16(peer_index) {
+			slot.occupied = false
+			slot.tombstone = true
+			slot.length = 0
+			slot.id = {}
+		}
+	}
+
+	p.cid_slot = {}
+	p.cid_scid = {}
+	p.cid_scid_len = 0
+	p.cid_odcid = {}
+	p.cid_odcid_len = 0
+}
+
+listener_cid_note :: proc(s: ^Listener, peer_index: int) {
+	if peer_index < 0 || peer_index >= len(s.peers) {
+		return
+	}
+
+	p := s.peers[peer_index]
+
+	if p == nil {
+		return
+	}
+
+	listener_cid_forget(s, peer_index)
+	p.cid_slot[0] = listener_cid_insert(s, p.scid[:], peer_index)
+	p.cid_scid_len = u8(copy(p.cid_scid[:], p.scid[:]))
+	if p.odcid_len > 0 && p.odcid_len <= len(p.odcid) {
+		p.cid_slot[1] = listener_cid_insert(s, p.odcid[:p.odcid_len], peer_index)
+		p.cid_odcid_len = u8(copy(p.cid_odcid[:], p.odcid[:p.odcid_len]))
+	}
+}
+
+listener_cid_lookup :: proc(s: ^Listener, cid: []u8) -> int {
+	if len(cid) == 0 || len(cid) > 20 {
+		return -1
+	}
+
+	start := listener_cid_hash(cid)
+
+	for offset in 0 ..< LISTENER_CID_SLOTS {
+		at := (start + offset) & (LISTENER_CID_SLOTS - 1)
+		slot := &s.cid_index[at]
+
+		if !slot.occupied {
+			if !slot.tombstone {
+				return -1
+			}
+
+			continue
+		}
+
+		if slot.length != u8(len(cid)) || string(slot.id[:slot.length]) != string(cid) {
+			continue
+		}
+
+		peer_index := int(slot.peer_index)
+
+		if peer_index < 0 || peer_index >= len(s.peers) {
+			return -1
+		}
+
+		p := s.peers[peer_index]
+
+		if p == nil {
+			return -1
+		}
+
+		if string(p.scid[:]) == string(cid) {
+			return peer_index
+		}
+
+		if p.odcid_len > 0 && string(p.odcid[:p.odcid_len]) == string(cid) {
+			return peer_index
+		}
+
+		return -1
+	}
+
+	return -1
+}
+
+listener_cid_changed :: proc(p: ^Server_Conn) -> bool {
+	return p.cid_scid_len != u8(len(p.scid)) ||
+	       string(p.cid_scid[:p.cid_scid_len]) != string(p.scid[:]) ||
+	       p.cid_odcid_len != u8(p.odcid_len) ||
+	       (p.odcid_len > 0 && string(p.cid_odcid[:p.cid_odcid_len]) != string(p.odcid[:p.odcid_len]))
 }
 
 // True when p owns cid for a packet of kind. A datagram whose id some
@@ -280,6 +483,8 @@ listener_evict :: proc(s: ^Listener, victim: int) {
 		s.evicted += 1
 	}
 
+	listener_cid_forget(s, victim)
+
 	if s.hooks.evict != nil {
 		s.hooks.evict(s.hooks.user, p)
 	}
@@ -406,6 +611,7 @@ listener_close :: proc(s: ^Listener) {
 	if s.peers != nil {
 		delete(s.peers, s.allocator)
 		s.peers = nil
+		s.cid_index = {}
 	}
 
 	if s.touched != nil {
@@ -487,24 +693,35 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 		} else if de == .None {
 			index := -1
 			owned := false
+			cid := view.invariant.destination_id
+			indexed := listener_cid_lookup(s, cid)
 
-			for p, i in s.peers {
-				if p == nil {
-					continue
-				}
+			if indexed >= 0 {
+				p := s.peers[indexed]
 
-				cid := view.invariant.destination_id
-
-				if server_conn_owns(p, cid, view.kind) {
-					// A peer that owns the id but refuses the source does not
-					// end the search: another may accept it. A datagram for an
-					// id some peer owns is never a new connection, nor a
-					// stateless reset: it is dropped.
+				if server_conn_owns(p, cid, view.kind) && (p.adopted || from == p.peer) {
+					index = indexed
 					owned = true
+				}
+			}
 
-					if p.adopted || from == p.peer {
-						index = i
-						break
+			if index < 0 {
+				for p, i in s.peers {
+					if p == nil {
+						continue
+					}
+
+					if server_conn_owns(p, cid, view.kind) {
+						// A peer that owns the id but refuses the source does not
+						// end the search: another may accept it. A datagram for an
+						// id some peer owns is never a new connection, nor a
+						// stateless reset: it is dropped.
+						owned = true
+
+						if p.adopted || from == p.peer {
+							index = i
+							break
+						}
 					}
 				}
 			}
@@ -699,6 +916,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 							}
 
 							s.peers[index] = conn
+							listener_cid_note(s, index)
 
 							if s.draining {
 								refused = true
@@ -723,6 +941,10 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 
 				if s.hooks.ingest != nil {
 					s.hooks.ingest(p, packet[:n])
+				}
+
+				if listener_cid_changed(p) {
+					listener_cid_note(s, index)
 				}
 
 				// CONNECTION_CLOSE with CONNECTION_REFUSED (RFC 9000 section
