@@ -2075,3 +2075,24 @@ h2_server_rate_accounts_skip_handler_time :: proc(t: ^testing.T) {
 		testing.expectf(t, charged >= 800 * time.Millisecond && charged < 1800 * time.Millisecond, "charged %v for 800 ms of waits", charged)
 	}
 }
+
+// request_cookies_join writes the cookie values in field order, joined with
+// "; ", as many octets as request_cookies_size counted, and moves the cursor.
+@(test)
+request_cookies_join_joins_in_field_order :: proc(t: ^testing.T) {
+	fields := []hpack.Field {
+		{"cookie", "a=1", true},
+		{"accept", "*/*", false},
+		{"cookie", "", true},
+		{"cookie", "b=2", true},
+		{"cookie", "c=3", true},
+	}
+	_, size := request_cookies_size(fields)
+	storage := make([]u8, size + 4)
+	defer delete(storage)
+	at := 2
+	joined := request_cookies_join(storage, &at, fields)
+	testing.expect_value(t, joined, "a=1; b=2; c=3")
+	testing.expect_value(t, len(joined), size)
+	testing.expect_value(t, at, 2 + size)
+}
