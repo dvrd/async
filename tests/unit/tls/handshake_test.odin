@@ -10,6 +10,7 @@ import "core:crypto/rsa"
 import "core:crypto/sha2"
 import "core:crypto/x509"
 import "core:encoding/pem"
+import "core:log"
 import "core:mem"
 import "core:net"
 import "core:strings"
@@ -1853,4 +1854,65 @@ upstream_flight_refuses_a_leaf_without_digital_signature :: proc(t: ^testing.T) 
 		usage := failure == Error(x509.Error.Incompatible_Usage)
 		testing.expectf(t, failure != nil && usage == entry.usage, "%v", failure)
 	}
+}
+
+// Fixed seed, bounded rounds: EncryptedExtensions carrying server_name,
+// supported_groups, ALPN and early_data in a varying subset, then mutated
+// copies. The decoder must return an error, or a selected protocol that lies
+// inside the input; the unmutated seed must decode.
+@(test)
+encrypted_extensions_decode_survives_mutated_and_random_messages :: proc(t: ^testing.T) {
+	state := u64(0xe7037ed1a0b428db)
+	accepted := 0
+	offers := []string{"http/1.1", "h2"}
+	parts := [4][]u8 {
+		{0, 0, 0, 0},
+		{0, 10, 0, 6, 0, 4, 0, 29, 0, 23},
+		{0, 16, 0, 5, 0, 3, 2, 'h', '2'},
+		{0, 42, 0, 0},
+	}
+	for _ in 0 ..< FUZZ_ROUNDS {
+		message: [64]u8
+		at := 6
+		for part, i in parts {
+			if fuzz_next(&state) % 2 == 0 || i == 2 {
+				at += copy(message[at:], part)
+			}
+		}
+		message[0] = u8(Handshake_Type.Encrypted_Extensions)
+		retry_put_u24(message[:], 1, at - 4)
+		retry_put_u16(message[:], 4, u16(at - 6))
+		input, mutated := fuzz_mutate_bytes(&state, message[:at])
+		selected, _, err := encrypted_extensions_decode(input, "example.com", offers, true)
+		if !mutated do testing.expect_value(t, err, nil)
+		if err != nil do continue
+		accepted += 1
+		testing.expect(t, fuzz_inside(selected, input))
+	}
+	log.infof("encrypted_extensions_decode: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
+}
+
+// Fixed seed, bounded rounds: HelloRetryRequests from layout_test_retry with a
+// cookie of varying length, then mutated copies. The decoder must return an
+// error, or a cookie that lies inside the input and fits the cookie bound;
+// the unmutated seed must decode.
+@(test)
+hello_retry_request_decode_survives_mutated_and_random_messages :: proc(t: ^testing.T) {
+	state := u64(0x8ebc6af09c88c6e3)
+	accepted := 0
+	for _ in 0 ..< FUZZ_ROUNDS {
+		cookie_storage: [MAX_RETRY_COOKIE_SIZE]u8
+		cookie := cookie_storage[:1 + fuzz_next(&state) % 40]
+		for &value in cookie do value = u8(fuzz_next(&state))
+		storage: [MAX_HELLO_RETRY_REQUEST_SIZE]u8
+		wire := layout_test_retry(storage[:], cookie)
+		input, mutated := fuzz_mutate_bytes(&state, wire)
+		parsed, err := hello_retry_request_decode(input)
+		if !mutated do testing.expect_value(t, err, nil)
+		if err != nil do continue
+		accepted += 1
+		testing.expect(t, fuzz_inside(parsed, input))
+		testing.expect(t, len(parsed) <= MAX_RETRY_COOKIE_SIZE)
+	}
+	log.infof("hello_retry_request_decode: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
 }

@@ -2,6 +2,7 @@ package tls
 
 import "core:bytes"
 import "core:crypto/x509"
+import "core:log"
 import "core:mem"
 import "core:net"
 import "core:testing"
@@ -407,4 +408,65 @@ compatible_hello_offers_the_wider_lists :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, nil)
 	at := resumption_extension_offset(storage[:size], u16(Extension_Type.Signature_Algorithms))
 	testing.expect_value(t, int(hello_u16(storage[:], at + 4)), 2 * len(COMPATIBLE_SIGNATURE_SCHEMES))
+}
+
+// Fixed seed, bounded rounds: TLS 1.3 ServerHellos from sh_test_server_hello
+// (suite, share and pre_shared_key vary), then flipped, overwritten,
+// truncated and noise copies. The decoder must return an error, or a hello
+// whose suite is compatible, whose key share fits its storage and whose PSK
+// flag only appears when allowed; the unmutated seed must decode.
+@(test)
+engine_server_hello_decode_survives_mutated_and_random_hellos :: proc(t: ^testing.T) {
+	state := u64(0xd1b54a32d192ed03)
+	accepted := 0
+	for _ in 0 ..< FUZZ_ROUNDS {
+		storage: [128]u8
+		suite := u16(0x1301)
+		if fuzz_next(&state) % 4 == 0 do suite = u16(fuzz_next(&state))
+		psk_index := int(fuzz_next(&state) % 3) - 1
+		allow_psk := fuzz_next(&state) % 2 == 0
+		wire := sh_test_server_hello(storage[:], suite, true, psk_index)
+		input, mutated := fuzz_mutate_bytes(&state, wire)
+		hello, err := engine_server_hello_decode(input, allow_psk)
+		if !mutated && suite == 0x1301 && (psk_index < 0 || (psk_index == 0 && allow_psk)) {
+			testing.expect_value(t, err, nil)
+		}
+		if err != nil do continue
+		accepted += 1
+		suite_ok := false
+		for compatible in COMPATIBLE_CIPHER_SUITES {
+			suite_ok ||= hello.cipher_suite == compatible
+		}
+		testing.expect(t, suite_ok)
+		testing.expect(t, hello.key_share_size >= 0 && hello.key_share_size <= MAX_KEY_SHARE_SIZE)
+		testing.expect(t, allow_psk || !hello.psk_selected)
+	}
+	log.infof("engine_server_hello_decode: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
+}
+
+// Fixed seed, bounded rounds: ClientHellos written by engine_client_hello_encode
+// (with and without the two extra legacy suites), then mutated copies. The
+// layout decoder must report invalid, or offsets that lie inside the wire in
+// order; the unmutated seed must be valid.
+@(test)
+client_hello_layout_decode_survives_mutated_and_random_hellos :: proc(t: ^testing.T) {
+	state := u64(0xa0761d6478bd642f)
+	accepted := 0
+	conn := new(Conn)
+	defer free(conn)
+	for _ in 0 ..< FUZZ_ROUNDS {
+		size := layout_test_hello(conn, fuzz_next(&state) % 2 == 0)
+		input, mutated := fuzz_mutate_bytes(&state, conn.client_hello[:size])
+		layout, valid := client_hello_layout_decode(input)
+		if !mutated do testing.expect(t, valid)
+		if !valid do continue
+		accepted += 1
+		n := len(input)
+		testing.expect(t, layout.session_size >= 0 && layout.session_size <= 32)
+		testing.expect(t, layout.cipher_offset >= 0 && layout.cipher_offset + layout.cipher_size <= n)
+		testing.expect(t, layout.extensions_length_offset >= layout.cipher_offset + layout.cipher_size)
+		testing.expect(t, layout.extensions_offset >= layout.extensions_length_offset)
+		testing.expect(t, layout.extensions_offset + layout.extensions_size <= n)
+	}
+	log.infof("client_hello_layout_decode: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
 }

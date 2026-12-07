@@ -2,6 +2,7 @@ package tls
 
 import "core:crypto/aead"
 import "core:crypto/hash"
+import "core:log"
 import "core:crypto/sha2"
 import "core:encoding/hex"
 import "core:fmt"
@@ -684,4 +685,106 @@ async_finished_without_application_keys_fails_the_handshake :: proc(t: ^testing.
 	testing.expect_value(t, calls, 1)
 	record_protection_clear(&c.protocol.application.send)
 	record_protection_clear(&c.protocol.application.receive)
+}
+
+FUZZ_ROUNDS :: 100_000
+
+fuzz_next :: proc(state: ^u64) -> u64 {
+	state^ ~= state^ << 13
+	state^ ~= state^ >> 7
+	state^ ~= state^ << 17
+	return state^
+}
+
+// Whether inner lies inside outer's memory (an empty inner always does).
+fuzz_inside :: proc(inner, outer: []u8) -> bool {
+	if len(inner) == 0 do return true
+	start := uintptr(raw_data(inner))
+	base := uintptr(raw_data(outer))
+	return start >= base && start + uintptr(len(inner)) <= base + uintptr(len(outer))
+}
+
+// Applies one of the five mutations of the pattern to input in place: it
+// stays as it is, one bit flips, one byte is overwritten, it is truncated, or
+// it becomes noise of a random length. Returns the mutated view and whether
+// it differs from a valid encoding by construction (false for mode 0).
+fuzz_mutate_bytes :: proc(state: ^u64, input: []u8) -> (out: []u8, mutated: bool) {
+	out = input
+	if len(input) == 0 do return
+	switch fuzz_next(state) % 5 {
+	case 0:
+		return input, false
+	case 1:
+		input[fuzz_next(state) % u64(len(input))] ~= u8(1) << (fuzz_next(state) % 8)
+	case 2:
+		input[fuzz_next(state) % u64(len(input))] = u8(fuzz_next(state))
+	case 3:
+		out = input[:fuzz_next(state) % u64(len(input) + 1)]
+	case:
+		for i in 0 ..< len(input) {
+			input[i] = u8(fuzz_next(state))
+		}
+		out = input[:fuzz_next(state) % u64(len(input) + 1)]
+	}
+	return out, true
+}
+
+// Fixed seed, bounded rounds: record headers written by record_header_encode,
+// then flipped, overwritten and noise copies, and every value of byte 0 once.
+// The decoder must return an error, or a header with a known content type
+// whose fields are the five bytes read back; callers bound the length.
+@(test)
+record_header_decode_survives_mutated_and_random_headers :: proc(t: ^testing.T) {
+	state := u64(0x9e3779b97f4a7c15)
+	accepted := 0
+	kinds := [4]TLS_Content_Type{.Change_Cipher_Spec, .Alert, .Handshake, .Application_Data}
+	seed := Record_Header{.Handshake, LEGACY_TLS_1_2, 0}
+	valid, seed_err := record_header_decode(record_header_encode(seed))
+	testing.expect_value(t, seed_err, nil)
+	testing.expect_value(t, valid, seed)
+
+	for value in 0 ..< 256 {
+		bytes := record_header_encode(seed)
+		bytes[0] = u8(value)
+		header, err := record_header_decode(bytes)
+		expected := value >= 20 && value <= 23
+		testing.expect_value(t, err == nil, expected)
+		if err == nil {
+			testing.expect_value(t, u8(header.content_type), u8(value))
+		}
+	}
+
+	for _ in 0 ..< FUZZ_ROUNDS {
+		header := Record_Header {
+			content_type   = kinds[fuzz_next(&state) % 4],
+			legacy_version = LEGACY_TLS_1_2,
+			length         = u16(fuzz_next(&state) % (MAX_CIPHERTEXT_SIZE + 1)),
+		}
+		bytes := record_header_encode(header)
+		switch fuzz_next(&state) % 4 {
+		case 0:
+		case 1:
+			bytes[fuzz_next(&state) % 5] ~= u8(1) << (fuzz_next(&state) % 8)
+		case 2:
+			bytes[fuzz_next(&state) % 5] = u8(fuzz_next(&state))
+		case:
+			for i in 0 ..< 5 {
+				bytes[i] = u8(fuzz_next(&state))
+			}
+		}
+		decoded, err := record_header_decode(bytes)
+		if err != nil do continue
+		accepted += 1
+		is_kind := false
+		for kind in kinds {
+			is_kind ||= decoded.content_type == kind
+		}
+		testing.expect(t, is_kind)
+		testing.expect_value(t, decoded, Record_Header{
+			content_type   = TLS_Content_Type(bytes[0]),
+			legacy_version = TLS_Legacy_Record_Version(u16(bytes[1]) << 8 | u16(bytes[2])),
+			length         = u16(bytes[3]) << 8 | u16(bytes[4]),
+		})
+	}
+	log.infof("record_header_decode: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
 }
