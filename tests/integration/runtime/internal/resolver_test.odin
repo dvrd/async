@@ -479,6 +479,46 @@ dns_run_results :: proc(s: ^DNS_Run) -> []net.Endpoint {
 	return dns_results(&s.q)
 }
 
+// The lane of the family whose question has type: 1 is A, 28 AAAA.
+dns_run_lane :: proc(s: ^DNS_Run, type: int) -> ^DNS_Lane {
+	for &l in s.q._lanes {
+		if l._type == type {
+			return &l
+		}
+	}
+	panic("no lane asks that type")
+}
+
+// Waits until the family reads its TCP answer and holds at least at octets of
+// it, the 2-byte length included. The worker only moves a lane forward, so the
+// test thread can watch it; 30 s is a hang guard.
+dns_run_wait_receiving :: proc(s: ^DNS_Run, type, at: int) -> bool {
+	l := dns_run_lane(s, type)
+	began := time.tick_now()
+	for time.tick_since(began) < 30 * time.Second {
+		if intrinsics.atomic_load(&l._phase) == .Receiving && intrinsics.atomic_load(&l._tcp_at) >= at {
+			return true
+		}
+		time.sleep(time.Millisecond)
+	}
+
+	return false
+}
+
+// Waits until the family has its answer (30 s hang guard).
+dns_run_wait_answered :: proc(s: ^DNS_Run, type: int) -> bool {
+	l := dns_run_lane(s, type)
+	began := time.tick_now()
+	for time.tick_since(began) < 30 * time.Second {
+		if intrinsics.atomic_load(&l._phase) == .Done {
+			return true
+		}
+		time.sleep(time.Millisecond)
+	}
+
+	return false
+}
+
 // A answers and AAAA never does: the query succeeds with A once the
 // Resolution Delay after A has passed, not after AAAA's attempt timeout.
 @(test)
@@ -892,7 +932,7 @@ DNS_Connect_Run :: struct {
 @(test)
 dns_connect_gives_a_silent_address_only_its_share_of_the_deadline :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
-		testing.set_fail_timeout(t, 20 * time.Second)
+		testing.set_fail_timeout(t, 60 * time.Second)
 		listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
 		if listen_error != nil {
 			testing.fail_now(t, "no listener")
@@ -920,7 +960,9 @@ dns_connect_gives_a_silent_address_only_its_share_of_the_deadline :: proc(t: ^te
 		}
 		assert(register(&r, &s.task) == nil)
 		work := DNS_Workspace{s.tx[:], s.rx[:], s.aliases[:], s.results[:]}
-		deadline := deadline_after(&r, 4500 * time.Millisecond)
+		// The first attempt's share is 5 s. A dial that gave it the whole
+		// deadline would fail: the 5 s left are a slow host's room.
+		deadline := deadline_after(&r, 10 * time.Second)
 		e := begin_dns(&r, &s.task, &s.q, "192.0.2.1", live.port, .A_Only, {}, work, deadline)
 		assert(e.status == .Success)
 		// A second address after it, as a lookup of both families gives.
@@ -930,16 +972,16 @@ dns_connect_gives_a_silent_address_only_its_share_of_the_deadline :: proc(t: ^te
 		started := time.tick_now()
 		wake(&r, &s.task)
 		start(&r)
-		for intrinsics.atomic_load(&s.done) == 0 && time.tick_since(started) < 8 * time.Second {
+		for intrinsics.atomic_load(&s.done) == 0 && time.tick_since(started) < 30 * time.Second {
 			thread.yield()
 		}
 		wait_idle(&r)
 		testing.expect_value(t, intrinsics.atomic_load(&s.done), 1)
+		// Connected to the second address, before the deadline.
 		testing.expect_value(t, s.error.status, DNS_Status.Success)
 		testing.expect_value(t, s.dial._index, 2)
 		elapsed := time.tick_diff(started, s.finished)
-		// The first attempt's share is 2.25 s; the deadline is 4.5 s.
-		testing.expectf(t, elapsed < 4 * time.Second, "connected %v after the dial began", elapsed)
+		testing.expectf(t, elapsed < 30 * time.Second, "connected %v after the dial began", elapsed)
 		if s.error.status == .Success {
 			accepted, _, accept_error := net.accept_tcp(listener)
 			if accept_error == nil {
@@ -1016,7 +1058,7 @@ dns_race_wait :: proc(s: ^DNS_Connect_Run, r: ^Runtime, limit: time.Duration) ->
 // IPv6 address is the second attempt, started a Connection Attempt Delay
 // (250 ms) after the first while that one is still pending (section 5). The
 // dial connects then, not after the first attempt's share of the deadline
-// (20 s here), and the pending first attempt is closed: only the winner holds a
+// (20 minutes here), and the pending first attempt is closed: only the winner holds a
 // reactor slot when the dial ends. Two reactor slots keep a third attempt from
 // starting while the IPv6 one is pending, however late its connect completes.
 @(test)
@@ -1035,15 +1077,15 @@ dns_connect_races_the_next_address_after_the_attempt_delay :: proc(t: ^testing.T
 		assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 2}) == nil)
 		defer destroy(&r)
 		addresses := []net.Endpoint{{net.IP4_Address{192, 0, 2, 1}, 443}, {net.IP4_Address{192, 0, 2, 2}, 443}, live}
-		started := dns_race_start(s, &r, .Both_A_First, addresses, time.Minute)
+		started := dns_race_start(s, &r, .Both_A_First, addresses, time.Hour)
 		start(&r)
-		testing.expect(t, dns_race_wait(s, &r, time.Minute))
+		testing.expect(t, dns_race_wait(s, &r, 30 * time.Second))
 		testing.expect_value(t, s.error.status, DNS_Status.Success)
 		// 192.0.2.1, then ::1; 192.0.2.2 was never tried.
 		testing.expect_value(t, s.dial._index, 2)
 		testing.expect_value(t, s.in_use, 1)
 		elapsed := time.tick_diff(started, s.finished)
-		testing.expectf(t, elapsed < 10 * time.Second, "connected %v after the dial began", elapsed)
+		testing.expectf(t, elapsed < 30 * time.Second, "connected %v after the dial began", elapsed)
 		if s.error.status == .Success {
 			accepted, _, accept_error := net.accept_tcp(listener)
 			if accept_error == nil {
@@ -1200,7 +1242,7 @@ dns_connect_synchronous_failure_moves_to_the_next_address :: proc(t: ^testing.T)
 @(test)
 dns_connect_bounds_the_attempts_in_flight :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
-		testing.set_fail_timeout(t, 20 * time.Second)
+		testing.set_fail_timeout(t, 60 * time.Second)
 		s := new(DNS_Connect_Run)
 		defer free(s)
 		r: Runtime
@@ -1210,13 +1252,23 @@ dns_connect_bounds_the_attempts_in_flight :: proc(t: ^testing.T) {
 		for &e, i in silent {
 			e = {net.IP4_Address{192, 0, 2, u8(i + 1)}, 443}
 		}
-		// Every attempt's share is at least 2 s; the fifth would start at 1 s.
-		started := dns_race_start(s, &r, .A_Only, silent[:], 2500 * time.Millisecond)
+		// Every attempt's share is at least 36 s, past the hang guards: no
+		// attempt ends and frees its slot while the test looks.
+		_ = dns_race_start(s, &r, .A_Only, silent[:], 3 * time.Minute)
 		start(&r)
-		time.sleep(1500 * time.Millisecond - time.tick_since(started))
+		began := time.tick_now()
+		for dns_race_slots(&r) < DNS_CONNECT_RACE && time.tick_since(began) < 30 * time.Second {
+			time.sleep(time.Millisecond)
+		}
 		testing.expect_value(t, dns_race_slots(&r), DNS_CONNECT_RACE)
-		testing.expect(t, dns_race_wait(s, &r, 8 * time.Second))
-		testing.expect_value(t, s.error.status, DNS_Status.Timeout)
+		// The fifth would start a delay after the fourth. A slow host only
+		// gives it longer to show.
+		time.sleep(2 * DNS_CONNECT_ATTEMPT_DELAY)
+		testing.expect_value(t, dns_race_slots(&r), DNS_CONNECT_RACE)
+		assert(cancel(&r, &s.task) == nil)
+		testing.expect(t, dns_race_wait(s, &r, 30 * time.Second))
+		testing.expect_value(t, s.error.status, DNS_Status.Cancelled)
+		testing.expect_value(t, s.dial._index, DNS_CONNECT_RACE)
 		testing.expect_value(t, s.in_use, 0)
 	}
 }
@@ -1234,9 +1286,13 @@ dns_connect_cancel_closes_every_attempt :: proc(t: ^testing.T) {
 			r: Runtime
 			assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 8}) == nil)
 			defer destroy(&r)
-			started := dns_race_start(s, &r, .A_Only, silent, 10 * time.Second)
+			// Each attempt's share is 30 s: both are in flight until the cancel.
+			_ = dns_race_start(s, &r, .A_Only, silent, time.Minute)
 			start(&r)
-			time.sleep(600 * time.Millisecond - time.tick_since(started))
+			began := time.tick_now()
+			for dns_race_slots(&r) < 2 && time.tick_since(began) < 30 * time.Second {
+				time.sleep(time.Millisecond)
+			}
 			wait_idle(&r)
 			testing.expect_value(t, dns_race_slots(&r), 2)
 			if outside {
@@ -1285,10 +1341,13 @@ dns_truncated_family_asks_again_over_tcp_while_the_other_answers :: proc(t: ^tes
 			dns_put16(framed[:], 0, len(message))
 			copy(framed[2:], message)
 			all := framed[:2 + len(message)]
+			// AAAA holds rx with part of its answer when A's arrives, and A has
+			// read its answer before AAAA's rest comes.
 			_, first := net.send_tcp(client, all[:9])
-			time.sleep(100 * time.Millisecond)
-			ok = first == nil && dns_fake_answer(&s.fake, &a, 0, true)
-			time.sleep(100 * time.Millisecond)
+			ok = first == nil
+			testing.expect(t, ok && dns_run_wait_receiving(s, 28, 9), "AAAA read the start of its answer")
+			ok = ok && dns_fake_answer(&s.fake, &a, 0, true)
+			testing.expect(t, ok && dns_run_wait_answered(s, 1), "A read its answer")
 			_, rest := net.send_tcp(client, all[9:])
 			ok = ok && rest == nil
 		}
@@ -1338,8 +1397,9 @@ dns_udp_answer_is_read_while_the_other_familys_tcp_answer_holds_rx :: proc(t: ^t
 			dns_put16(framed[:], 0, len(message))
 			copy(framed[2:], message)
 			_, first := net.send_tcp(client, framed[:9])
-			time.sleep(100 * time.Millisecond)
-			ok = first == nil && dns_fake_answer(&s.fake, &a, 0, true)
+			ok = first == nil
+			testing.expect(t, ok && dns_run_wait_receiving(s, 28, 9), "AAAA read the start of its answer")
+			ok = ok && dns_fake_answer(&s.fake, &a, 0, true)
 			if ok {
 				dns_run_wait(s)
 				testing.expect_value(t, s.status, DNS_Status.Success)
@@ -1398,18 +1458,21 @@ dns_both_families_over_tcp_read_their_answers_one_at_a_time :: proc(t: ^testing.
 				copy(framed[k][2:], message)
 				all[k] = framed[k][:2 + len(message)]
 			}
-			// The length and the start of AAAA's answer, then of A's; then the
-			// rest of AAAA's, then of A's.
-			for k in 0 ..< 2 {
-				_, first := net.send_tcp(clients[k], all[k][:9])
-				ok = ok && first == nil
-				time.sleep(100 * time.Millisecond)
-			}
-			for k in 0 ..< 2 {
-				_, rest := net.send_tcp(clients[k], all[k][9:])
-				ok = ok && rest == nil
-				time.sleep(100 * time.Millisecond)
-			}
+			// The length and the start of AAAA's answer, which takes rx; then
+			// of A's, of which A reads only the length while rx is held; then
+			// the rest of AAAA's, which completes it, then of A's.
+			_, first := net.send_tcp(clients[0], all[0][:9])
+			ok = ok && first == nil
+			testing.expect(t, ok && dns_run_wait_receiving(s, 28, 9), "AAAA read the start of its answer")
+			_, second := net.send_tcp(clients[1], all[1][:9])
+			ok = ok && second == nil
+			testing.expect(t, ok && dns_run_wait_receiving(s, 1, 2), "A read the length of its answer")
+			testing.expect_value(t, intrinsics.atomic_load(&dns_run_lane(s, 1)._tcp_at), 2)
+			_, rest := net.send_tcp(clients[0], all[0][9:])
+			ok = ok && rest == nil
+			testing.expect(t, ok && dns_run_wait_answered(s, 28), "AAAA read its answer")
+			_, last := net.send_tcp(clients[1], all[1][9:])
+			ok = ok && last == nil
 		}
 		for client in clients[:accepted] {
 			net.close(client)
