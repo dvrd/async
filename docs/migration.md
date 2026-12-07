@@ -4,7 +4,7 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 ## Unreleased
 
-The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
+The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
 ### `response_send` refuses a head its protocol cannot carry
 
@@ -214,6 +214,14 @@ Over HTTP/3 `request_failure` (and every `h3_*` request call that returns the cl
 The unified `Client` sent a request again when HTTP/2 refused it (REFUSED_STREAM, or a stream above a GOAWAY's last stream id) or HTTP/3 rejected it (H3_REQUEST_REJECTED) even after a response head, an interim 1xx head included, had arrived, so a POST could go out twice and its caller see two heads. Such a failure is no longer "not processed" (`h2_exchange_not_processed`, `H2_Failure_Detail.not_processed`, `H3_Failure_Detail.not_processed`) and the client does not send the request again; the caller sees `.Peer_Reset` or `.EOF`. `h3_exchange_sent`'s `response_started` now includes interim heads, as `h2_exchange_sent`'s does.
 
 An HTTP/2 request whose field section exceeds `header_fields` made `h2_exchange_begin` and `h2_tunnel_open` return `.Capacity`, which the unified client read as a full connection: the request waited until `head_timeout`, or forever with `CLIENT_NO_DEADLINE`. They now return `.Invalid_Config` with `h2_exchange_failure` naming `Header_Limit`, as HTTP/1.1 and HTTP/3 do, and the unified client fails the request at once with `client_exchange_failure` naming `Header_Limit`. `.Capacity` from them now means only that no exchange is open and none can be. **Hosts check:** `grep -rn "h2_exchange_begin\|h2_tunnel_open\|h3_exchange_sent" ~/dev/projects/saba/src ~/dev/projects/surf/src` finds no call, so nothing to change; a host that calls them and read `.Capacity` as "fields too large" matches `.Invalid_Config` with `Header_Limit` instead, and one that relied on a retry after a response head must not.
+
+### HTTP/3 client deadlines are monotonic
+
+A `time.Time` deadline given to `pool_exchange_begin`, `pool_connect_begin`, `pool_exchange_deadline`, `client_connect_poll`, `client_connect_step`, `client_connect_finish`, `pool_maintain`, `pool_exchange_request` or `pool_connect_open` is read against the wall clock once, when the call starts; from then on the pool counts the remaining time on the monotonic clock. A wall-clock step (NTP, a VM resume, a manual set) used to expire every HTTP/3 exchange, tunnel open and lane drain in flight at once, or extend them by the step. `Client.deadline` and `Client.drain_started` are `time.Tick`. **Hosts check**: nothing to change; a wall-clock step no longer fails HTTP/3 requests in flight.
+
+## v0.13.0
+
+`v0.13.0` carries every section below, down to the `v0.12.0` heading, so a consumer moving its pin from `v0.12.0` to `v0.13.0` needs all of them. The sections run newest first. `v0.13.1` and `v0.13.2` are fixes with no section here: nothing for a consumer to change.
 
 ### The HTTP/3 server is `H3_Server`; the UDP socket is `quic.Listener`
 
@@ -646,10 +654,6 @@ Only the first ACK frame of a packet was applied; later ones were validated and 
 ### QUIC refuses 1-RTT-only frames in Initial and Handshake packets
 
 A peer that put HANDSHAKE_DONE, NEW_TOKEN or an application CONNECTION_CLOSE (0x1d) in an Initial or Handshake packet was obeyed: a client discarded its Handshake keys on a HANDSHAKE_DONE the server could not legitimately have sent before reading the client's Finished, and then idled out, or reported an application close the peer never made. Those frames belong to 1-RTT packets alone (RFC 9000 section 12.4, Table 3), so `quic.ingest` now fails the connection with PROTOCOL_VIOLATION (section 12.5), as it already did for stream and flow-control frames below 1-RTT. A transport close (0x1c) is still taken at every level. **Hosts check:** nothing; only a non-conforming peer sees the difference.
-
-### HTTP/3 client deadlines are monotonic
-
-A `time.Time` deadline given to `pool_exchange_begin`, `pool_connect_begin`, `pool_exchange_deadline`, `client_connect_poll`, `client_connect_step`, `client_connect_finish`, `pool_maintain`, `pool_exchange_request` or `pool_connect_open` is read against the wall clock once, when the call starts; from then on the pool counts the remaining time on the monotonic clock. A wall-clock step (NTP, a VM resume, a manual set) used to expire every HTTP/3 exchange, tunnel open and lane drain in flight at once, or extend them by the step. `Client.deadline` and `Client.drain_started` are `time.Tick`. **Hosts check**: nothing to change; a wall-clock step no longer fails HTTP/3 requests in flight.
 
 ## v0.12.0
 
