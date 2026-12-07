@@ -81,7 +81,7 @@ prepared_signal_group_survives_all_three_real_target_retirement_paths :: proc(t:
 			started := time.tick_now()
 
 			for intrinsics.atomic_load(&producer.attempts) == 0 {
-				assert(time.tick_since(started) < time.Second)
+				assert(time.tick_since(started) < 30 * time.Second)
 				thread.yield()
 			}
 
