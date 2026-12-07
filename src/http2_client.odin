@@ -1275,7 +1275,11 @@ h2_tunnel_open :: proc(
 
 	if !created {
 		h2_exchange_fail(x, mem.Allocator_Error.Out_Of_Memory, { http = .Out_Of_Memory }, true)
-		return mem.Allocator_Error.Out_Of_Memory
+		failure, error := x._failure, x._error
+		h2_exchange_destroy(x)
+		x._error, x._failure = error, failure
+
+		return error
 	}
 
 	state.head_pending = true

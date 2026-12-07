@@ -987,6 +987,99 @@ h2_client_talks_to_the_server_facade :: proc(t: ^testing.T) {
 	free(client, runtime.heap_allocator())
 }
 
+// An allocator that refuses the next allocation of one size, once, and passes
+// everything else to the heap.
+H2C_Refuse_Once :: struct {
+	size:     int,
+	refusals: int,
+}
+
+h2c_refuse_once :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	state := cast(^H2C_Refuse_Once)data
+	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+		if size == state.size && state.refusals > 0 {
+			state.refusals -= 1
+			return nil, .Out_Of_Memory
+		}
+	}
+	heap := runtime.heap_allocator()
+
+	return heap.procedure(heap.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+H2C_Tunnel_Oom :: struct {
+	x:         async.H2_Exchange,
+	tunnel:    async.H2_Tunnel,
+	attempted: bool,
+	first:     async.Error,
+	begun:     bool,
+	failure:   async.Error,
+	refused:   H2C_Refused,
+}
+
+h2c_tunnel_oom_step :: proc(h: ^H2C) -> bool {
+	s := cast(^H2C_Tunnel_Oom)h.user
+	if !s.attempted {
+		s.first = async.h2_tunnel_open(&h.client, &s.x, "localhost", "/nowhere", "websocket", nil, &s.tunnel)
+		if s.first == .Pending {
+			return false
+		}
+		s.attempted = true
+		s.begun = s.x._self == &s.x
+		s.failure = async.h2_exchange_failure(&s.x)
+		async.h2_exchange_destroy(&s.x)
+	}
+	if !s.refused.done {
+		h2c_refused_step(h, &s.refused)
+	}
+
+	return s.refused.done
+}
+
+// An h2_tunnel_open that fails after its stream opened (the tunnel state
+// cannot be allocated) leaves the exchange not begun with its reason kept, so
+// the caller's exchange is not registered on the client. Before, it stayed
+// begun and registered, a dangling pointer once the caller freed it. The same
+// client then opens a tunnel.
+@(test)
+h2_tunnel_open_that_fails_after_its_stream_opened_releases_the_exchange :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {enable_connect_protocol = true})
+	refuse := H2C_Refuse_Once {
+		size     = size_of(async.H2_Tunnel_State),
+		refusals = 1,
+	}
+	s: H2C_Tunnel_Oom
+	client := new(H2C, runtime.heap_allocator())
+	config := async.H2_Client_Config {
+		allocator = {procedure = h2c_refuse_once, data = &refuse},
+	}
+	h2c_run(t, &r, client, app.port, config, h2c_tunnel_oom_step, &s)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+
+	testing.expect_value(t, s.first, mem.Allocator_Error.Out_Of_Memory)
+	testing.expect(t, !s.begun, "the failed open left the exchange not begun")
+	testing.expect_value(t, s.failure, mem.Allocator_Error.Out_Of_Memory)
+	testing.expect_value(t, refuse.refusals, 0)
+	testing.expectf(t, s.refused.error == nil, "the next tunnel: %v", s.refused.error)
+	testing.expect_value(t, s.refused.status, 404)
+	free(client, runtime.heap_allocator())
+}
+
 // --- waits that must not spin ---
 
 H2C_Slow :: struct {

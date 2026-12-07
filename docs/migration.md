@@ -30,6 +30,10 @@ Nothing in the library calls `server_ticket_keys_rotate`, so a `Server_Ticket_Ke
 
 `client_exchange_begin` compared nothing between the URL's scheme and the client's transport, so an `https://` request on a `Client` without `Client_Config.dial.tls` went out in clear text. It now fails with `.Invalid_Config` and `client_exchange_failure` names `.Insecure_URL`; an `http://` request on a `Client` with TLS fails the same way with `.Invalid_URL`. The URL's host and port are still sent as written and need not equal the dial target. **Hosts check:** surf keys each `Client` by the URL's `secure` and sets `dial.tls` exactly when `o.secure` (`src/origin.odin:178`), so nothing changes; Saba builds no `Client` of its own (it goes through surf).
 
+### A failed `h2_tunnel_open` leaves the exchange not begun
+
+An `h2_tunnel_open` that failed after its stream opened (the tunnel state could not be allocated) returned `Out_Of_Memory` but left the caller's `H2_Exchange` begun and registered on the client, a dangling pointer once the caller freed it. It now releases the exchange as `h2_exchange_destroy` does and keeps the reason, so `h2_exchange_failure(x)` still reports it and the exchange may begin again, as after any other failed begin. **Hosts check:** nothing to change (`ws_connect_h2` returns the error after destroying its session, and Saba and surf do not call `h2_tunnel_open`).
+
 ### A caller that holds an HTTP/1.1-over-TLS response head no longer spins
 
 A `Client_Exchange` over HTTP/1.1 and TLS that had its response head and was not read yet asked to run again on every resume while decrypted bytes waited unread, so the task used a CPU core. It now waits for readable only until the head arrived, and after that only once a read found nothing; a deadline still fires. **Hosts check:** nothing to change.
