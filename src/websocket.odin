@@ -2917,8 +2917,9 @@ ws_dial_wait :: proc(d: ^WS_Dial) -> Error {
 // Why the upgrade failed, its most specific cause: the handshake field that
 // was wrong (WS_Upgrade_Error), the exchange's body decoder's or HTTP failure,
 // the dial's TLS failure (a certificate, an alert, a refused configuration),
-// else the Error ws_dial_finish returns (.Policy_Refused for an answer other than 101,
-// whose status is ws_dial_status). nil while it has not failed; valid until
+// else the Error ws_dial_finish returns. An answer other than 101 is
+// .Invalid_Status here and .Policy_Refused from ws_dial_finish; its status is
+// ws_dial_status. nil while it has not failed; valid until
 // ws_dial_destroy, after a failed ws_dial_begin too.
 ws_dial_failure :: proc(d: ^WS_Dial) -> Error {
 	if d == nil || (d._self == d && !owner_or_idle(d._task, "ws_dial_failure")) {
