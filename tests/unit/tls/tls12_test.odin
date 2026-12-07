@@ -1316,6 +1316,35 @@ renegotiation_test_read :: proc(t: ^testing.T, wire: []u8) -> (string, Error) {
 	return strings.clone(string(storage[:n]), context.temp_allocator), err
 }
 
+// RFC 5246 section 7.2.2: user_canceled is generally a warning, and a
+// warning need not end the connection. A warning one is dropped and the read
+// goes on to the data behind it, as on TLS 1.3; a fatal one still fails.
+@(test)
+tls12_warning_user_canceled_is_ignored :: proc(t: ^testing.T) {
+	tx: TLS12_Record_Protection
+	tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})
+	defer tls12_record_protection_clear(&tx)
+	wire: [64]u8
+	n, e := tls12_record_seal(&tx, wire[:], .Alert, []u8{1, 90})
+	testing.expect_value(t, e, nil)
+	then: [64]u8
+	m, de := tls12_record_seal(&tx, then[:], .Application_Data, transmute([]u8)string("after"))
+	testing.expect_value(t, de, nil)
+	both: [dynamic]u8
+	defer delete(both)
+	append(&both, ..wire[:n])
+	append(&both, ..then[:m])
+	read, err := renegotiation_test_read(t, both[:])
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, read, "after")
+
+	tls12_record_protection_init(&tx, [16]u8{}, [4]u8{})
+	n, e = tls12_record_seal(&tx, wire[:], .Alert, []u8{2, 90})
+	testing.expect_value(t, e, nil)
+	_, err = renegotiation_test_read(t, wire[:n])
+	testing.expect(t, err != nil)
+}
+
 // RFC 5246 section 7.4.1.1: a client may refuse renegotiation, and "may
 // ignore" the HelloRequest that asks for it. This one never renegotiates: a
 // HelloRequest (type 0, empty body) is dropped and the read goes on to the

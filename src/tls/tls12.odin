@@ -577,6 +577,12 @@ tls12_application_read :: proc(conn: ^Conn, dst: []u8) -> (int, Error) {
 				return 0, .Close_Notify
 			}
 
+			// RFC 5246 section 7.2.2: user_canceled is generally a warning,
+			// followed by close_notify; TLS 1.3 ignores it too.
+			if payload[0] == u8(Alert_Level.Warning) && payload[1] == u8(Alert_Description.User_Canceled) {
+				continue
+			}
+
 			return 0, application_fail(conn, peer_alert_error(payload[0], payload[1]))
 		case .Handshake:
 			// RFC 5246 section 7.4.1.1: a HelloRequest (type 0, empty body)
