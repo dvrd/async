@@ -242,7 +242,7 @@ dial_races_past_a_silent_address :: proc(t: ^testing.T) {
 	elapsed := time.tick_since(start)
 	testing.expect_value(t, accept_error, net.Accept_Error.None)
 	if accept_error == .None {
-		net.close(accepted)
+		e2e_close_tcp(accepted)
 	}
 	thread.join(worker)
 	thread.destroy(worker)

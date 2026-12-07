@@ -41,7 +41,7 @@ ur_h1_start :: proc(p: ^UR_H1_Peer, drop_at: int) -> int {
 			}
 			sync.atomic_add(&p.connections, 1)
 			ur_h1_serve(p, conn, sync.atomic_load(&p.connections) == 1)
-			net.close(conn)
+			e2e_close_tcp(conn)
 		}
 	})
 
@@ -188,7 +188,7 @@ ur_h2_serve :: proc(p: ^UR_H2_Peer) {
 	if accepted != nil {
 		return
 	}
-	defer net.close(conn)
+	defer e2e_close_tcp(conn)
 	_ = net.set_option(conn, .Receive_Timeout, 10 * time.Second)
 	h2c_script_send(conn, 4, 0, 0, nil)
 	input: [65536]u8
@@ -443,7 +443,7 @@ client_retries_a_request_left_past_a_goaway :: proc(t: ^testing.T) {
 			}
 			first := sync.atomic_add(&p.connections, 1) == 0
 			ur_h2_goaway_serve(p, conn, first)
-			net.close(conn)
+			e2e_close_tcp(conn)
 		}
 	})
 	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = port}, protocols = {.HTTP2}}}

@@ -56,7 +56,7 @@ server_limits_connections_per_address :: proc(t: ^testing.T) {
 		testing.expect(t, closed, "the third connection from the address was closed")
 		net.close(c)
 
-		net.close(a)
+		e2e_close_tcp(a)
 		// The server retires the closed connection, then admits a new one;
 		// 30 s is the hang guard.
 		served := false
@@ -64,13 +64,13 @@ server_limits_connections_per_address :: proc(t: ^testing.T) {
 		for !served && time.tick_since(began) < 30 * time.Second {
 			d := usl_dial(app.port)
 			served = usl_hello(d)
-			net.close(d)
+			e2e_close_tcp(d)
 			if !served {
 				time.sleep(50 * time.Millisecond)
 			}
 		}
 		testing.expect(t, served, "a new connection was served once one closed")
-		net.close(b)
+		e2e_close_tcp(b)
 		us_stop(t, &app)
 	}
 	us_end(t, &app)
@@ -85,7 +85,7 @@ server_limits_connections_per_address :: proc(t: ^testing.T) {
 			testing.expectf(t, usl_hello(socket), "connection %d served without a per-address limit", i)
 		}
 		for socket in sockets {
-			net.close(socket)
+			e2e_close_tcp(socket)
 		}
 		us_stop(t, &open)
 	}

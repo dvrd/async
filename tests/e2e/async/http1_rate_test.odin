@@ -25,7 +25,7 @@ import "shared:async/owned"
 h1r_trickle :: proc(port: int, head: string, interval, d: time.Duration) -> (answer: string, closed: bool, after: time.Duration, octets: int) {
 	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
-	defer net.close(socket)
+	defer e2e_close_tcp(socket)
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
 	_, _ = net.send_tcp(socket, transmute([]u8)head)
 	began := time.tick_now()
@@ -185,7 +185,7 @@ h1r_sleepy_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^as
 h1r_send_late :: proc(port: int, head: string) -> string {
 	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
-	defer net.close(socket)
+	defer e2e_close_tcp(socket)
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
 	_, _ = net.send_tcp(socket, transmute([]u8)head)
 	time.sleep(300 * time.Millisecond)
@@ -284,7 +284,7 @@ h1r_stream :: proc(conn: ^async.H1_Server, c: ^H1_Site_Conn, request: ^async.H1_
 h1r_slow_read :: proc(port: int, path: string, piece: int, interval: time.Duration) -> (body: int, cut: bool, after: time.Duration) {
 	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
-	defer net.close(socket)
+	defer e2e_close_tcp(socket)
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
 	head := fmt.tprintf("GET %s HTTP/1.1\r\nHost: x\r\n\r\n", path)
 	_, _ = net.send_tcp(socket, transmute([]u8)head)
@@ -325,7 +325,7 @@ h1r_slow_read :: proc(port: int, path: string, piece: int, interval: time.Durati
 h1r_upload :: proc(port: int, head: string, size, piece: int, interval: time.Duration) -> (answer: string, after: time.Duration) {
 	socket, error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, port})
 	assert(error == nil)
-	defer net.close(socket)
+	defer e2e_close_tcp(socket)
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
 	_, _ = net.send_tcp(socket, transmute([]u8)head)
 	body := make([]u8, size, context.temp_allocator)
@@ -691,7 +691,7 @@ h1_server_rate_keeps_continue_and_chunked_uploads :: proc(t: ^testing.T) {
 			time.sleep(300 * time.Millisecond)
 		}
 		answer := h1r_read_answer(socket)
-		net.close(socket)
+		e2e_close_tcp(socket)
 		log.infof("100-continue: %q, then %q", interim, answer)
 		testing.expectf(t, strings.has_prefix(interim, "HTTP/1.1 100"), "the client was told to continue: %q", interim)
 		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200") && strings.contains(answer, "\r\n\r\n4000 "), "the continued upload completed: %q", answer)
@@ -709,7 +709,7 @@ h1_server_rate_keeps_continue_and_chunked_uploads :: proc(t: ^testing.T) {
 		}
 		_, _ = net.send_tcp(socket, transmute([]u8)string("0\r\n\r\n"))
 		answer = h1r_read_answer(socket)
-		net.close(socket)
+		e2e_close_tcp(socket)
 		log.infof("chunked with gaps: %q", answer)
 		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200") && strings.contains(answer, "\r\n\r\n5000 "), "the chunked upload completed: %q", answer)
 	}

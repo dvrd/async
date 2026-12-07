@@ -100,7 +100,7 @@ server_h1_max_connection_duration :: proc(t: ^testing.T) {
 	}
 	closed_after := time.tick_since(began)
 	testing.expectf(t, closed_after >= duration, "closed no sooner than the bound: %v", closed_after)
-	net.close(idle)
+	e2e_close_tcp(idle)
 
 	busy, busy_error := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(busy_error == nil)
@@ -108,7 +108,7 @@ server_h1_max_connection_duration :: proc(t: ^testing.T) {
 	testing.expectf(t, strings.has_prefix(polled, "HTTP/1.1 200") && busy_took >= US_POLL - 50 * time.Millisecond, "the long poll finished past the bound: %q after %v", polled, busy_took)
 	testing.expectf(t, strings.contains(strings.to_lower(polled, context.temp_allocator), "connection: close"), "its answer carries Connection: close: %q", polled)
 	testing.expect(t, busy_closed, "the connection closed after it")
-	net.close(busy)
+	e2e_close_tcp(busy)
 	us_stop(t, &app)
 	us_end(t, &app)
 }

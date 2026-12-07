@@ -1262,7 +1262,7 @@ cs_server_start :: proc(s: ^CS_Server) -> int {
 		if error != nil {
 			return
 		}
-		defer net.close(conn)
+		defer e2e_close_tcp(conn)
 		s.accepted = true
 		_ = net.set_option(conn, .Receive_Timeout, 10 * time.Second)
 		head: [1024]u8

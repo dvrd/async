@@ -1241,7 +1241,7 @@ us_raw_exchange :: proc(t: ^testing.T, port: int, request: string, received: []u
 	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
 		return 0
 	}
-	defer net.close(client)
+	defer e2e_close_tcp(client)
 	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == .None)
 	_, sent := net.send_tcp(client, transmute([]u8)request)
 	testing.expectf(t, sent == nil, "send: %v", sent)
@@ -1887,7 +1887,7 @@ server_response_bytes_ends_with_its_request :: proc(t: ^testing.T) {
 		}
 		append(&answer, ..buffer[:n])
 	}
-	net.close(refused)
+	e2e_close_tcp(refused)
 	testing.expectf(t, strings.has_prefix(string(answer[:]), "HTTP/1.1 500"), "answered 500: %q", string(answer[:min(len(answer), 80)]))
 	testing.expect_value(t, us_count(&app.capacity, .HTTP1), 1)
 
@@ -2014,7 +2014,7 @@ server_http1_early_answer_reaches_an_uploading_client :: proc(t: ^testing.T) {
 				}
 				append(&answer, ..buffer[:n])
 			}
-			net.close(client)
+			e2e_close_tcp(client)
 			text := string(answer[:])
 			split := strings.index(text, "\r\n\r\n")
 			whole := strings.has_prefix(text, "HTTP/1.1 413") && split >= 0 && text[split + 4:] == expected
@@ -2692,7 +2692,7 @@ server_request_path_of_an_absolute_form_target :: proc(t: ^testing.T) {
 		}
 		n += got
 	}
-	net.close(client)
+	e2e_close_tcp(client)
 	answer := string(buffer[:n])
 	testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200 "), "status line: %q", answer)
 	testing.expectf(t, strings.has_suffix(answer, "\r\n\r\nHTTP1 GET /hello?x"), "body: %q", answer)

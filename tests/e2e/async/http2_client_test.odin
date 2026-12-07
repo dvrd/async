@@ -1711,7 +1711,7 @@ h2c_raw_serve :: proc(p: ^H2C_Raw) {
 			have += n
 		}
 		p.client_end = time.tick_now()
-		net.close(conn)
+		e2e_close_tcp(conn)
 		open = false
 		p.closed = time.tick_now()
 		h2c_raw_count(p, input[:have])
@@ -1770,7 +1770,7 @@ h2c_raw_serve :: proc(p: ^H2C_Raw) {
 		}
 	}
 	p.client_end = time.tick_now()
-	net.close(conn)
+	e2e_close_tcp(conn)
 	open = false
 	p.closed = time.tick_now()
 	h2c_raw_count(p, input[:have])
@@ -2164,7 +2164,13 @@ h2c_script_serve :: proc(p: ^H2C_Script) {
 	if accepted != nil {
 		return
 	}
-	defer net.close(conn)
+	// A reset mid-upload sets a zero linger: its close must be the reset
+	// alone, without a FIN first.
+	defer if p.mode == .Reset_Mid_Upload {
+		net.close(conn)
+	} else {
+		e2e_close_tcp(conn)
+	}
 	// Before the close: the flood's thread sends on conn.
 	defer if p.flood != nil {
 		thread.join(p.flood)

@@ -553,7 +553,7 @@ early_tcp_round :: proc(endpoint: net.Endpoint, head: string, status: string, ex
 	if dialed != nil {
 		return .Lost, 0, dialed
 	}
-	defer net.close(client)
+	defer e2e_close_tcp(client)
 	_ = net.set_option(client, .Receive_Timeout, 10 * time.Second)
 	_ = net.set_option(client, .Send_Timeout, 10 * time.Second)
 	body: [16 * 1024]u8
@@ -680,7 +680,7 @@ h1_server_sleeps_while_a_handler_waits :: proc(t: ^testing.T) {
 		}
 		answer := string(buffer[:total])
 		testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 200") && strings.has_suffix(answer, H1_DEFERRED_ANSWER), "answer: %q", answer)
-		net.close(socket)
+		e2e_close_tcp(socket)
 	}
 	h1_site_stop(t, site)
 	h1_site_free(site)
@@ -736,7 +736,7 @@ h1_raw_round :: proc(t: ^testing.T, port: int, request: string, location := #cal
 	if !testing.expectf(t, dialed == nil, "dial: %v", dialed, loc = location) {
 		return ""
 	}
-	defer net.close(socket)
+	defer e2e_close_tcp(socket)
 	assert(net.set_option(socket, .Receive_Timeout, 5 * time.Second) == .None)
 	sent, send_error := net.send_tcp(socket, transmute([]u8)request)
 	testing.expect(t, send_error == nil && sent == len(request), "request sent", loc = location)
@@ -1363,7 +1363,7 @@ h1_client_rejects_malformed_responses :: proc(t: ^testing.T) {
 			have += n
 		}
 		_, _ = net.send_tcp(peer, transmute([]u8)test.response)
-		net.close(peer)
+		e2e_close_tcp(peer)
 		testing.expect(t, sync.sema_wait_with_timeout(&c.finished, 10 * time.Second))
 		got := &c.results[0]
 		// A body over its limit is a bound reached (docs/errors.md, row 7); the

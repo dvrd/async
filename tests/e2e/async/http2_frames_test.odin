@@ -141,7 +141,7 @@ h2_server_facade_fills_data_frames :: proc(t: ^testing.T) {
 	}
 	goaway := "\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
 	_, _ = net.send_tcp(socket, transmute([]u8)goaway)
-	net.close(socket)
+	e2e_close_tcp(socket)
 	log.infof("server facade: %d DATA frames (and %d empty) for %d bytes, the largest %d", count.frames, count.empty, count.bytes, count.largest)
 	testing.expect(t, ended, "the response ended")
 	testing.expect_value(t, count.bytes, H2E_BIG)
@@ -170,7 +170,7 @@ h2f_sink_serve :: proc(p: ^H2F_Sink) {
 	if accepted != nil {
 		return
 	}
-	defer net.close(conn)
+	defer e2e_close_tcp(conn)
 	_ = net.set_option(conn, .Receive_Timeout, 10 * time.Second)
 	open := [?]u8 {
 		0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0x7f, 0xff, 0xff, 0xff,

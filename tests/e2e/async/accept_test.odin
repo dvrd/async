@@ -81,7 +81,7 @@ accept_tcp_echo :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, echoed, ECHO_BYTES)
 	testing.expect(t, received == payload)
-	net.close(client)
+	e2e_close_tcp(client)
 
 	testing.expect(t, sync.sema_wait_with_timeout(&server.finished, 10 * time.Second))
 	testing.expect_value(t, server.echoed, ECHO_BYTES)

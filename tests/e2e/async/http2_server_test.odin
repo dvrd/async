@@ -1201,7 +1201,7 @@ h2e_client_init :: proc(cl: ^H2E_Client, port: int, window := 0) {
 
 h2e_client_destroy :: proc(cl: ^H2E_Client) {
 	assert(http2.connection_destroy(&cl.c) == nil)
-	net.close(cl.socket)
+	e2e_close_tcp(cl.socket)
 	for &st in cl.streams[:cl.count] {
 		delete(st.data)
 	}
@@ -1786,7 +1786,7 @@ h2_server_answers_a_peer_goaway_with_one_goaway :: proc(t: ^testing.T) {
 		}
 	}
 	closed := time.tick_since(start)
-	net.close(socket)
+	e2e_close_tcp(socket)
 	log.infof("the server closed %v after the peer's GOAWAY (PINGs before its GOAWAY: %d)", closed, early_pings)
 	testing.expect_value(t, goaways, 1)
 	testing.expect_value(t, last, u32(1))
@@ -1857,7 +1857,7 @@ h2e_raw_unread_case :: proc(t: ^testing.T, first: []u8) -> (goaway_code: u32, re
 		}
 		p.have += n
 	}
-	net.close(socket)
+	e2e_close_tcp(socket)
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
 
@@ -1944,7 +1944,7 @@ h2_server_idle_connection_sleeps :: proc(t: ^testing.T) {
 		testing.expectf(t, resumes <= 2 + 2 * seconds, "%d resumes in %d s of silence", resumes, seconds)
 	}
 
-	net.close(socket)
+	e2e_close_tcp(socket)
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
 }
@@ -2394,7 +2394,7 @@ h2_server_peer_loss_mid_request_reaches_the_handler :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, st != nil && intrinsics.atomic_load(&app.hold_open), "the request reached its handler")
 		if close_socket {
-			net.close(cl.socket)
+			e2e_close_tcp(cl.socket)
 			cl.socket = {}
 		} else if st != nil {
 			// The engine refuses to send past content-length, so the frame
@@ -2722,7 +2722,7 @@ h2_server_settings_timeout_ends_the_connection :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, code == int(http2.Error_Code.Settings_Timeout), "GOAWAY code %d", code)
 
-	net.close(socket)
+	e2e_close_tcp(socket)
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
 	// The settings timeout ended the connection (docs/errors.md, row 15):

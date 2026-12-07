@@ -353,7 +353,7 @@ h2i_hostile_serve :: proc(h: ^H2I_Hostile) {
 	if error != nil {
 		return
 	}
-	defer net.close(socket)
+	defer e2e_close_tcp(socket)
 	_ = net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond)
 	buffer: [4096]u8
 	have := 0
