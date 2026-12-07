@@ -4561,9 +4561,11 @@ extended_server_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 MAX_CLIENT_CERTIFICATES :: 8
 
 // The key a lane is matched by for a request's client certificates: zero
-// without any; otherwise the SHA-256 of the list, of each certificate's
-// current generation and of the callback, so that a request presenting other
-// certificates, or a certificate replaced since, opens a new lane.
+// without any; otherwise the SHA-256 of each certificate's leaf fingerprint
+// and current generation and of the callback and its user pointer, so that a
+// request presenting other certificates, or a certificate replaced since,
+// opens a new lane. Two certificate objects with the same leaf and
+// generation share lanes.
 // .Certificate when one of them can serve no handshake (closed or destroyed).
 client_certificates_key :: proc(request: Client_Request) -> (key: [32]u8, error: Client_Error) {
 	if len(request.certificates) == 0 && request.get_client_certificate == nil {
@@ -4583,9 +4585,14 @@ client_certificates_key :: proc(request: Client_Request) -> (key: [32]u8, error:
 			return {}, .Certificate
 		}
 
-		identity := cert
+		fingerprint, fingerprint_error := tls.certificate_fingerprint(cert)
+
+		if fingerprint_error != nil {
+			return {}, .Certificate
+		}
+
 		generation := stats.current_generation
-		sha2.update(&h, mem.ptr_to_bytes(&identity))
+		sha2.update(&h, fingerprint[:])
 		sha2.update(&h, mem.ptr_to_bytes(&generation))
 	}
 

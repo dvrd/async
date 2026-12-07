@@ -1,9 +1,11 @@
 package http3
 
 import "core:crypto/aes"
+import "core:mem"
 import "core:testing"
 import "core:time"
 import "shared:async/quic"
+import "shared:async/tls"
 
 @(test)
 h3_client_hello_carries_quic_params :: proc(t: ^testing.T) {
@@ -1770,4 +1772,46 @@ client_connect_step_lets_a_clean_close_s_end_be_read :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 0)
 	testing.expect_value(t, status, Connect_IO_Status.End)
 	testing.expect_value(t, client_connect_step(&tunnel, later), Client_Error.Cancelled)
+}
+
+// Two certificate objects at one address, the first destroyed before the
+// second was loaded, are keyed apart: the key is the leaf's content.
+@(test)
+client_certificates_key_survives_address_reuse :: proc(t: ^testing.T) {
+	buffer := make([]u8, 256 * mem.Kilobyte)
+	defer delete(buffer)
+	arena: mem.Arena
+	mem.arena_init(&arena, buffer)
+	alloc := mem.arena_allocator(&arena)
+
+	first, first_error := tls.certificate_from_pem(
+		#load("../../../tests/testdata/credentials/p256-valid.pem"),
+		#load("../../../tests/testdata/credentials/p256.pem"),
+		alloc,
+	)
+	if !testing.expectf(t, first_error == nil, "first certificate: %v", first_error) {
+		return
+	}
+	first_list := [1]^tls.Certificate{first}
+	first_key, first_key_error := client_certificates_key({certificates = first_list[:]})
+	testing.expect_value(t, first_key_error, Client_Error.None)
+	testing.expect_value(t, tls.certificate_destroy(first), tls.Error(nil))
+	mem.arena_free_all(&arena)
+
+	second, second_error := tls.certificate_from_pem(
+		#load("../../../tests/testdata/credentials/p256-other-valid.pem"),
+		#load("../../../tests/testdata/credentials/p256-other.pem"),
+		alloc,
+	)
+	if !testing.expectf(t, second_error == nil, "second certificate: %v", second_error) {
+		return
+	}
+	defer _ = tls.certificate_destroy(second)
+	if !testing.expect(t, second == first, "the second certificate takes the first one's address") {
+		return
+	}
+	second_list := [1]^tls.Certificate{second}
+	second_key, second_key_error := client_certificates_key({certificates = second_list[:]})
+	testing.expect_value(t, second_key_error, Client_Error.None)
+	testing.expect(t, first_key != second_key, "another leaf at the same address has another key")
 }
