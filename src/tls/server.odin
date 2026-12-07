@@ -131,13 +131,13 @@ server_handshake_select_certificate :: proc(
 	return certificate_select(certificates, get_certificate, get_certificate_user, &hello)
 }
 
-// server_ticket_keys_init creates the first ticket key.
+// server_ticket_keys_init creates the first ticket key. The library never rotates it: call server_ticket_keys_rotate on a timer, at least once per max_lifetime (Go rotates daily), or every ticket stays decryptable with one key for the life of the process (RFC 5077 section 5.5).
 @(require_results)
 server_ticket_keys_init :: proc(keys: ^Server_Ticket_Keys, max_lifetime: time.Duration = 24 * time.Hour) -> Error {
 	return ticket_error(engine_server_ticket_keys_init(keys, max_lifetime))
 }
 
-// server_ticket_keys_rotate replaces the ticket key, keeping the previous one for tickets already issued.
+// server_ticket_keys_rotate replaces the ticket key, keeping the previous one for max_lifetime for tickets already issued; a second rotation within that time revokes the older one. The host calls it; nothing in the library does.
 @(require_results)
 server_ticket_keys_rotate :: proc(keys: ^Server_Ticket_Keys, now: time.Time) -> Error {
 	return ticket_error(engine_server_ticket_keys_rotate(keys, now))
@@ -3256,7 +3256,7 @@ Server_Ticket_Key :: struct {
 	expires: i64,
 }
 
-// Stable caller-owned keyring; keep alive through every configured connection.
+// Stable caller-owned keyring; keep alive through every configured connection. The caller rotates it (server_ticket_keys_rotate).
 // Concurrent issue/open/rotation are serialized; no per-ticket cache is retained.
 Server_Ticket_Keys :: struct {
 	_mutex:                sync.Mutex,

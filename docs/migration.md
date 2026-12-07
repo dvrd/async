@@ -22,6 +22,10 @@ A callback's user value is named after the callback (`get_certificate_user`, `ge
 
 `Exchange_Config`, which `response_exchange_init` and `exchange_init` take, bounds the response body an `Exchange_Body` produces; docs/configs.md R2 names that bound `max_response_body_bytes` (as `H1_Exchange_Config` does). Every field of the config now has its "Zero is X." comment (R3), and the two literal defaults are `EXCHANGE_DEFAULT_CHUNK_CAPACITY` (4) and `EXCHANGE_DEFAULT_MAX_RETAINED_BYTES` (64 KiB), as R6 asks. Values and behaviour are unchanged; `max_header_bytes` and `max_headers` keep their names. **Hosts check:** rename the field wherever it is set: Saba and surf, grep `max_body_bytes` next to `exchange_init` or `response_exchange_init`.
 
+### The session-ticket key is the host's to rotate
+
+Nothing in the library calls `server_ticket_keys_rotate`, so a `Server_Ticket_Keys` keeps the key `server_ticket_keys_init` made for the life of the process. The doc comments now say so. **Hosts check:** a host that creates ticket keys calls `server_ticket_keys_rotate` on a timer (daily, or once per `max_lifetime`). Saba forwards a `Server_Ticket_Config` (`src/core/connection.odin`, `src/core/http3.odin`) but creates no keys: its embedder rotates them. surf: nothing.
+
 ### `Protocol` members are `HTTP1`, `HTTP2` and `HTTP3`
 
 `Protocol.H2` is `.HTTP2` and `Protocol.H3` is `.HTTP3`, so the members read as the `Server_Config.http1`, `http2` and `http3` fields they select; `.HTTP1` is unchanged. The old names are gone (no alias). `Client_Exchange_State` and `Client_Connection_State` keep their own `.H2` and `.H3` members. **Hosts check:** Saba uses no member. surf uses `.H2` and `.H3` as `Protocol` members at `src/origin.odin:157` (`protocols = {.HTTP1, .H2}`) and `:190` (`config.protocols += {.H3}`), and in its tests (`tests/unit/origin_test.odin`, `tests/integration/alpn/alpn_test.odin`, `tests/integration/protocols/http3_test.odin`, `tests/integration/loopback/tls_test.odin`, `tests/support/loopback/tls.odin`, `tests/support/site/site.odin`; `tests/support/http2/peer.odin` may use its own enum): rename each use of the async member before bumping the pin.
