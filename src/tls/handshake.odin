@@ -519,8 +519,11 @@ handshake_client_finished_encode :: proc(
 // The client's EndOfEarlyData record (RFC 8446 section 4.5): owed once the
 // server accepted 0-RTT, that is answered early_data in its
 // EncryptedExtensions. It is sealed under the client early traffic key of the
-// PSK and the first ClientHello, ends the early data (none, or what the
-// caller sent), and precedes every record under the handshake key. The
+// PSK and the first ClientHello, ends the early data and precedes every
+// record under the handshake key. It is sealed at sequence 0 of a fresh
+// protection, which is right only because this client sends no 0-RTT records
+// over TCP: a path that sends them must seal EndOfEarlyData under the same
+// protection, after them (RFC 8446 section 5.3). The
 // message enters the transcript of the client's second flight and Finished,
 // not the application secrets, which end at server Finished. QUIC never sends
 // it (RFC 9001 section 8.3) and does not come here. Returns 0 when nothing is
