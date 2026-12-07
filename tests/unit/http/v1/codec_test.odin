@@ -477,11 +477,17 @@ response_transfer_encoding_overrides_length :: proc(t: ^testing.T) {
 		head, consumed, error := response_header_decode(transmute([]u8)wire)
 		testing.expectf(t, error == nil && consumed == len(wire), "%q: %v", wire, error)
 		testing.expect(t, head.framing == .Chunked && head.content_length == 0)
+		testing.expect(t, head.length_overridden, "the connection must close after it")
 		testing.expect_value(t, head.header_count, 2)
 		for field in head.headers[:head.header_count] {
 			testing.expect(t, field.name != "Content-Length")
 		}
 	}
+
+	wire := "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+	head, _, error := response_header_decode(transmute([]u8)wire)
+	testing.expect_value(t, error, nil)
+	testing.expect(t, !head.length_overridden, "chunked alone keeps its connection")
 }
 
 // Transfer-Encoding is a list (RFC 9110 section 5.6.1): empty elements are

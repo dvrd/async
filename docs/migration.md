@@ -30,6 +30,10 @@ Nothing in the library calls `server_ticket_keys_rotate`, so a `Server_Ticket_Ke
 
 `client_exchange_begin` compared nothing between the URL's scheme and the client's transport, so an `https://` request on a `Client` without `Client_Config.dial.tls` went out in clear text. It now fails with `.Invalid_Config` and `client_exchange_failure` names `.Insecure_URL`; an `http://` request on a `Client` with TLS fails the same way with `.Invalid_URL`. The URL's host and port are still sent as written and need not equal the dial target. **Hosts check:** surf keys each `Client` by the URL's `secure` and sets `dial.tls` exactly when `o.secure` (`src/origin.odin:178`), so nothing changes; Saba builds no `Client` of its own (it goes through surf).
 
+### A response with Content-Length and Transfer-Encoding closes its connection
+
+An HTTP/1.1 response carrying both fields was read as chunked, as before, and its connection went back to the pool; RFC 9112 section 6.3 says such a message may be a smuggling or splitting attempt. The body is still read as chunked, but the connection now closes after it (`v1.Response_Head.length_overridden`, honoured by `response_reuse_allowed`), so the next request goes on a new one. **Hosts check:** nothing to change.
+
 ### `Protocol` members are `HTTP1`, `HTTP2` and `HTTP3`
 
 `Protocol.H2` is `.HTTP2` and `Protocol.H3` is `.HTTP3`, so the members read as the `Server_Config.http1`, `http2` and `http3` fields they select; `.HTTP1` is unchanged. The old names are gone (no alias). `Client_Exchange_State` and `Client_Connection_State` keep their own `.H2` and `.H3` members. **Hosts check:** Saba uses no member. surf uses `.H2` and `.H3` as `Protocol` members at `src/origin.odin:157` (`protocols = {.HTTP1, .H2}`) and `:190` (`config.protocols += {.H3}`), and in its tests (`tests/unit/origin_test.odin`, `tests/integration/alpn/alpn_test.odin`, `tests/integration/protocols/http3_test.odin`, `tests/integration/loopback/tls_test.odin`, `tests/support/loopback/tls.odin`, `tests/support/site/site.odin`; `tests/support/http2/peer.odin` may use its own enum): rename each use of the async member before bumping the pin.

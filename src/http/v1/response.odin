@@ -105,6 +105,10 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 		return false, {}
 	}
 
+	if head.length_overridden {
+		return false, {}
+	}
+
 	persistent := head.version == "HTTP/1.1" || keep_alive
 
 	if !persistent {

@@ -19,6 +19,9 @@ Response_Head :: struct {
 	header_count:   int,
 	framing:        Framing,
 	content_length: u64,
+	// The message carried Content-Length and Transfer-Encoding; the connection
+	// must close after it (RFC 9112 section 6.3).
+	length_overridden: bool,
 	// Borrows the validated status-line bytes, like header strings.
 	version:        string,
 }
@@ -197,10 +200,12 @@ response_fields_decode :: proc(head: ^Response_Head, src: []u8, start: int) -> h
 
 	// Transfer-Encoding overrides Content-Length (RFC 9112 section 6.3 item
 	// 3): the body is read as chunked and the Content-Length field is dropped,
-	// as Go and Gun do. The server side keeps refusing a request with both,
-	// where the mismatch is a smuggling attempt aimed at it.
+	// as Go and Gun do, and the connection closes after it. The server side
+	// keeps refusing a request with both, where the mismatch is a smuggling
+	// attempt aimed at it.
 	if has_length && has_transfer {
 		head.framing, head.content_length = .Chunked, 0
+		head.length_overridden = true
 		kept := 0
 
 		for field in head.headers[:head.header_count] {

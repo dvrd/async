@@ -39,6 +39,8 @@ persistence_response_literal_reuse_matrix :: proc(t: ^testing.T) {
 		{"HTTP/1.1 200 Connected\r\nContent-Length: 0\r\n\r\n", "CONNECT", false},
 		{"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n", "CONNECT", true},
 		{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "CUSTOM", true},
+		{"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", "GET", false},
+		{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\n", "GET", false},
 	}
 
 	for sample in cases {
