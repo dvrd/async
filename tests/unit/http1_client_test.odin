@@ -230,3 +230,45 @@ h1_response_switches_needs_upgrade_and_connection :: proc(t: ^testing.T) {
 	testing.expect(t, !h1_response_switches({{"Upgrade", " "}, {"Connection", "upgrade"}}))
 	testing.expect(t, !h1_response_switches({{"Upgrade", "websocket"}, {"Connection", "upgraded"}}))
 }
+
+// A caller that holds the response head of an HTTP/1.1 exchange over TLS and
+// does not read the body does not ask for readable: the Stream would return at
+// once while decrypted bytes wait unread, and the task would spin. With nothing
+// to wait for the Stream pumps its bridge; this one is abandoned, so the wait
+// fails the exchange with the Stream's error, which proves no read was armed.
+// Before, the wait returned nil on every call.
+@(test)
+h1_exchange_wait_does_not_arm_a_read_while_the_caller_holds_the_head :: proc(t: ^testing.T) {
+	yields, _, _ := run_on_task(t, proc(p: ^Wait_Probe) {
+		bridge := new(Stream_Bridge)
+		defer free(bridge)
+		bridge.abandoned = true
+		tls := new(Stream_TLS)
+		defer free(tls)
+		tls.staging = make([]u8, 16)
+		defer delete(tls.staging)
+		tls.staged_end = 16
+		stream := new(Stream)
+		defer free(stream)
+		stream._self = stream
+		stream._runtime = &p.r
+		stream._task = &p.task
+		stream._phase = .Open
+		stream._bridge = bridge
+		stream._tls = tls
+		x := new(H1_Exchange)
+		defer free(x)
+		x._self = x
+		x._runtime = &p.r
+		x._task = &p.task
+		x._stream = stream
+		x._request_finished = true
+		x._have_head = true
+		for _ in 0 ..< 8 {
+			if h1_exchange_wait(x) == nil {
+				p.yields += 1
+			}
+		}
+	})
+	testing.expectf(t, yields <= 1, "returned nil %d times", yields)
+}

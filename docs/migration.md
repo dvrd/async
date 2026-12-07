@@ -30,6 +30,10 @@ Nothing in the library calls `server_ticket_keys_rotate`, so a `Server_Ticket_Ke
 
 `client_exchange_begin` compared nothing between the URL's scheme and the client's transport, so an `https://` request on a `Client` without `Client_Config.dial.tls` went out in clear text. It now fails with `.Invalid_Config` and `client_exchange_failure` names `.Insecure_URL`; an `http://` request on a `Client` with TLS fails the same way with `.Invalid_URL`. The URL's host and port are still sent as written and need not equal the dial target. **Hosts check:** surf keys each `Client` by the URL's `secure` and sets `dial.tls` exactly when `o.secure` (`src/origin.odin:178`), so nothing changes; Saba builds no `Client` of its own (it goes through surf).
 
+### A caller that holds an HTTP/1.1-over-TLS response head no longer spins
+
+A `Client_Exchange` over HTTP/1.1 and TLS that had its response head and was not read yet asked to run again on every resume while decrypted bytes waited unread, so the task used a CPU core. It now waits for readable only until the head arrived, and after that only once a read found nothing; a deadline still fires. **Hosts check:** nothing to change.
+
 ### A response with Content-Length and Transfer-Encoding closes its connection
 
 An HTTP/1.1 response carrying both fields was read as chunked, as before, and its connection went back to the pool; RFC 9112 section 6.3 says such a message may be a smuggling or splitting attempt. The body is still read as chunked, but the connection now closes after it (`v1.Response_Head.length_overridden`, honoured by `response_reuse_allowed`), so the next request goes on a new one. **Hosts check:** nothing to change.

@@ -891,7 +891,8 @@ h1_exchange_wire :: proc(x: ^H1_Exchange, buffer: []u8) -> (int, Error) {
 // now; return .Yield. Any other error is the Stream's, and fails the exchange.
 // During an upload that waits for the caller's next write it sends what is
 // left of the request head (.None once it went out), and then waits for an
-// early final response, which h1_exchange_head then returns.
+// early final response, which h1_exchange_head then returns. Once the head
+// arrived it waits for readable only after a read found nothing.
 h1_exchange_wait :: proc(x: ^H1_Exchange) -> Error {
 	if !h1_exchange_valid(x) {
 		return .Not_Initialized
@@ -925,7 +926,7 @@ h1_exchange_wait :: proc(x: ^H1_Exchange) -> Error {
 		write = sending && x._out_at < x._out_used
 		// An upload waiting for the caller's body: an early final response
 		// is all there is to wait for.
-		read = !sending || (!write && h1_exchange_body_pending(x))
+		read = (!sending && !x._have_head) || (!write && h1_exchange_body_pending(x))
 	}
 
 	if write && !x._have_head {
