@@ -13,6 +13,7 @@ import "core:log"
 import "core:net"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -602,9 +603,17 @@ h1_server_rate_spares_a_reader_while_the_server_is_held :: proc(t: ^testing.T) {
 	if h1_site_start(t, site, r) {
 		hog := H2O_Hog{hold = 5 * time.Second}
 		hog.task = {data = &hog, resume = h2o_hog_resume}
-		holder := thread.create_and_start_with_poly_data2(r, &hog, proc(r: ^async.Runtime, hog: ^H2O_Hog) {
-			// The response is flowing, and the sockets full, by now.
-			time.sleep(2 * time.Second)
+		holder := thread.create_and_start_with_poly_data3(r, &hog, site, proc(r: ^async.Runtime, hog: ^H2O_Hog, site: ^H1_Site) {
+			// The response is flowing by now: the server has written a
+			// megabyte of it, and its output is held to the reader's pace by
+			// the sockets. 30 s is the hang guard.
+			began := time.tick_now()
+			for time.tick_since(began) < 30 * time.Second {
+				if sync.atomic_load(&site.accepted) > 0 && async.h1_server_stats(&site.conns[0].conn).bytes_sent >= 1024 * 1024 {
+					break
+				}
+				time.sleep(time.Millisecond)
+			}
 			assert(async.spawn(r, &hog.task) == nil)
 		})
 		body, cut, after := h1r_slow_read(site.port, "/stream", 64 * 1024, 125 * time.Millisecond)

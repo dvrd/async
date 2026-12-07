@@ -9,6 +9,7 @@ package async_e2e
 
 import "core:log"
 import "core:net"
+import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -34,7 +35,7 @@ H2O_WINDOW_WIDE :: "\x00\x00\x04\x08\x00\x00\x00\x00\x00\x7f\xff\x00\x00"
 // after the connection advertised its window, it sometimes stalled the
 // connection's TCP for seconds on a loaded host (the server's socket full,
 // this one's empty).
-h2o_slow_read :: proc(port: int, path: string, piece: int, interval: time.Duration, whole := H2O_FOUR, receive_buffer := 0) -> (data: int, cut: bool, after: time.Duration) {
+h2o_slow_read :: proc(port: int, path: string, piece: int, interval: time.Duration, whole := H2O_FOUR, receive_buffer := 0, progress: ^int = nil) -> (data: int, cut: bool, after: time.Duration) {
 	p := h2i_dial(port)
 	defer h2i_close(p)
 
@@ -49,6 +50,9 @@ h2o_slow_read :: proc(port: int, path: string, piece: int, interval: time.Durati
 		owed := (int(time.tick_since(began) / interval) + 1) * piece
 		for p.data < owed {
 			n := h2i_pump(p)
+			if progress != nil {
+				sync.atomic_store(progress, p.data)
+			}
 			if p.data >= whole {
 				return p.data, false, time.tick_since(began)
 			}
@@ -221,12 +225,18 @@ h2_server_output_rate_spares_a_reader_while_the_server_is_held :: proc(t: ^testi
 
 	hog := H2O_Hog{hold = 5 * time.Second}
 	hog.task = {data = &hog, resume = h2o_hog_resume}
-	holder := thread.create_and_start_with_poly_data2(&r, &hog, proc(r: ^async.Runtime, hog: ^H2O_Hog) {
-		// The response is flowing, and the sockets full, by now.
-		time.sleep(2 * time.Second)
+	read: int
+	holder := thread.create_and_start_with_poly_data3(&r, &hog, &read, proc(r: ^async.Runtime, hog: ^H2O_Hog, read: ^int) {
+		// The response is flowing by now: the reader has taken a megabyte of
+		// it (two seconds at its rate), and the server's output is held to
+		// the reader's pace by the sockets. 30 s is the hang guard.
+		began := time.tick_now()
+		for sync.atomic_load(read) < 1024 * 1024 && time.tick_since(began) < 30 * time.Second {
+			time.sleep(time.Millisecond)
+		}
 		assert(async.spawn(r, &hog.task) == nil)
 	})
-	data, cut, after := h2o_slow_read(app.port, "/four", 64 * 1024, 125 * time.Millisecond)
+	data, cut, after := h2o_slow_read(app.port, "/four", 64 * 1024, 125 * time.Millisecond, progress = &read)
 	thread.join(holder)
 	thread.destroy(holder)
 	log.infof("a reader at twice the rate, the server held 5 s: %d octets, cut %v, after %v", data, cut, after)
