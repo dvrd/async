@@ -46,7 +46,7 @@ early_profile_filters_connection_values_and_rejects_reduced_limits :: proc(t: ^t
 	testing.expect(t, valid)
 	testing.expect_value(t, string(old[:n]), string(current[:m]))
 
-	for index in ([]int{2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14}) {
+	for index in ([]int{3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14}) {
 		changed := old
 		value := early_get64(changed[index * 8:])
 		assert(value > 0)
@@ -55,6 +55,49 @@ early_profile_filters_connection_values_and_rejects_reduced_limits :: proc(t: ^t
 		early_put64(changed[index * 8:], value + 1)
 		testing.expect(t, early_profile_compatible(old[:], changed[:]))
 	}
+
+	// The idle timeout, the datagram size and the migration flag constrain
+	// nothing the client sent in 0-RTT (RFC 9000 section 7.4.1).
+	for index in ([]int{1, 2}) {
+		changed := old
+		value := early_get64(changed[index * 8:])
+		early_put64(changed[index * 8:], value + 1)
+		testing.expectf(t, early_profile_compatible(old[:], changed[:]), "word %d raised", index)
+
+		if value > 0 {
+			early_put64(changed[index * 8:], value - 1)
+			testing.expectf(t, early_profile_compatible(old[:], changed[:]), "word %d lowered", index)
+		}
+	}
+
+	for flag in ([]u64{1, 0}) {
+		changed := old
+		early_put64(changed[10 * 8:], flag)
+		testing.expectf(t, early_profile_compatible(old[:], changed[:]), "migration flag %d", flag)
+	}
+}
+
+@(test)
+early_profile_reduction_names_its_layer :: proc(t: ^testing.T) {
+	parameters: [256]u8
+	n := live_transport_parameters(parameters[:], []u8{1, 2}, []u8{3, 4})
+	settings := Peer_Settings {
+		qpack_max_table       = 4096,
+		qpack_blocked_streams = 4,
+	}
+	old: [EARLY_PROFILE_SIZE]u8
+	_, ok := early_profile_context(parameters[:n], settings, old[:])
+	testing.expect(t, ok)
+
+	limits := old
+	early_put64(limits[3 * 8:], early_get64(limits[3 * 8:]) - 1)
+	testing.expect(t, !early_profile_transport_compatible(old[:], limits[:]))
+	testing.expect(t, early_profile_settings_compatible(old[:], limits[:]))
+
+	table := old
+	early_put64(table[11 * 8:], early_get64(table[11 * 8:]) - 1)
+	testing.expect(t, early_profile_transport_compatible(old[:], table[:]))
+	testing.expect(t, !early_profile_settings_compatible(old[:], table[:]))
 }
 
 @(test)

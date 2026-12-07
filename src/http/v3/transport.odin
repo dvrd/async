@@ -1963,8 +1963,15 @@ early_get64 :: proc(src: []u8) -> (value: u64) {
 	return
 }
 
-// Excludes per-connection IDs/tokens/ACK-delay; active_connection_id_limit is a
-// remembered limit required by RFC9000 section7.4.1, not a connection ID value.
+// The profile a 0-RTT session remembers: 16 big-endian u64 words. 0 version
+// (1); 1 max_idle_timeout; 2 max_udp_payload_size; 3 initial_max_data; 4
+// initial_max_stream_data_bidi_local; 5 initial_max_stream_data_bidi_remote;
+// 6 initial_max_stream_data_uni; 7 initial_max_streams_bidi; 8
+// initial_max_streams_uni; 9 active_connection_id_limit; 10
+// disable_active_migration (0/1); 11 SETTINGS_QPACK_MAX_TABLE_CAPACITY; 12
+// SETTINGS_QPACK_BLOCKED_STREAMS; 13 SETTINGS_MAX_FIELD_SECTION_SIZE
+// (default 2^62-1); 14 SETTINGS_ENABLE_CONNECT_PROTOCOL (0/1). Connection IDs,
+// tokens and the ACK delay are left out: they belong to one connection.
 early_profile_context :: proc(parameters: []u8, settings: Peer_Settings, dst: []u8) -> (int, bool) {
 	if len(dst) < EARLY_PROFILE_SIZE {
 		return 0, false
@@ -2045,21 +2052,42 @@ early_profile_context :: proc(parameters: []u8, settings: Peer_Settings, dst: []
 	return EARLY_PROFILE_SIZE, true
 }
 
-early_profile_compatible :: proc(previous, current: []u8) -> bool {
-	if len(previous) != EARLY_PROFILE_SIZE { return false }
-	if len(current) != EARLY_PROFILE_SIZE { return false }
-	if early_get64(previous) != 1 { return false }
-	if early_get64(current) != 1 { return false }
+early_profile_valid :: proc(profile: []u8) -> bool {
+	return len(profile) == EARLY_PROFILE_SIZE && early_get64(profile) == 1
+}
 
-	for i in ([]int{ 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14 }) {
+early_profile_words_kept :: proc(previous, current: []u8, first, last: int) -> bool {
+	if !early_profile_valid(previous) || !early_profile_valid(current) {
+		return false
+	}
+
+	for i in first ..= last {
 		if early_get64(current[i * 8:]) < early_get64(previous[i * 8:]) {
 			return false
 		}
 	}
 
+	return true
+}
+
+// RFC 9000 section 7.4.1: a server that accepts 0-RTT does not lower the
+// remembered flow-control, stream and connection-ID limits (words 3-9).
+early_profile_transport_compatible :: proc(previous, current: []u8) -> bool {
+	return early_profile_words_kept(previous, current, 3, 9)
+}
+
+// RFC 9114 section 7.2.4.2 and RFC 9204 section 3.2.3: nor the SETTINGS the
+// client relied on (words 11-14).
+early_profile_settings_compatible :: proc(previous, current: []u8) -> bool {
+	return early_profile_words_kept(previous, current, 11, 14)
+}
+
+early_profile_compatible :: proc(previous, current: []u8) -> bool {
 	return(
-		early_get64(previous[8:]) == early_get64(current[8:]) &&
-		early_get64(previous[80:]) == early_get64(current[80:]) \
+		early_profile_valid(previous) &&
+		early_profile_valid(current) &&
+		early_profile_transport_compatible(previous, current) &&
+		early_profile_settings_compatible(previous, current) \
 	)
 }
 
@@ -2419,11 +2447,19 @@ early_client_peer_settings :: proc(c: ^Client, settings: Peer_Settings) -> bool 
 
 		if !ok { return client_fail(c, .Protocol, "incompatible early settings") }
 
-		if !early_profile_compatible(
-			c.offered_session.quic_profile[:c.offered_session.quic_profile_len],
-			profile[:n],
-		) {
-			return client_fail(c, .Protocol, "incompatible early settings")
+		previous := c.offered_session.quic_profile[:c.offered_session.quic_profile_len]
+
+		if !early_profile_transport_compatible(previous, profile[:n]) {
+			if c.have_socket && !c.dead {
+				_ = udp_flush(c.socket, &c.pending_output)
+				client_close_transport(c, 0x0a, "0-RTT limits reduced")
+			}
+
+			return client_fail(c, .Protocol, "0-RTT limits reduced")
+		}
+
+		if !early_profile_settings_compatible(previous, profile[:n]) {
+			return client_fail_code(c, .Protocol, "incompatible early settings", .H3_Settings_Error)
 		}
 	}
 

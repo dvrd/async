@@ -3547,6 +3547,18 @@ client_close_application :: proc(c: ^Client, code: Error_Code) {
 	}
 }
 
+// Closes an established lane with a transport error (quic.fail) and sends the
+// packet that says so.
+client_close_transport :: proc(c: ^Client, code: u64, reason: string) {
+	quic.fail(&c.transport, reason, code)
+	packet: [1200]u8
+	n, to, _ := application_pump(&c.transport, c.migration_ready, c.peer, transport_now(), packet[:])
+
+	if n > 0 {
+		_ = udp_submit(c.socket, &c.pending_output, packet[:n], to, quic.output_ecn(&c.transport), &c.transport)
+	}
+}
+
 // A lane that closed its connection keeps its closing state (RFC 9000 section
 // 10.2) until quic.drain_complete, about three probe timeouts: the pool reads
 // its socket on each service turn (client_closing_service) and sends what the
