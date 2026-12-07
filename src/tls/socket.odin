@@ -741,8 +741,7 @@ socket_server_hello_error :: proc(failure: Error) -> Error {
 	case .Server_Hello_Unaligned:
 		return Protocol_Error.Decode_Error
 	case .Server_Hello_Unreadable:
-		// No decode error names it, and so no error of upstream's does.
-		return nil
+		return Protocol_Error.Decode_Error
 	case .Invalid_Key_Share:
 		return Protocol_Error.General_Error
 	case .Invalid_Retry:

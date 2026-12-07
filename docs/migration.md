@@ -10,6 +10,10 @@ The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed
 
 A `WS_Session_Config` without `events.on_message` selects pull mode: the session holds each message until `ws_session_message_next` takes it and reads nothing more meanwhile. Under the unified server nobody can take it, because the handler is not called while the session runs, so the session took one message and then stalled for good, holding its connection (HTTP/1.1) or its stream and connection slot (HTTP/2, HTTP/3). `ws_accept` now returns `.Invalid_Config` for such a config on every protocol, before it touches the request. The standalone `ws_accept_h1`, `ws_accept_h2` and `ws_accept_h3` still allow pull mode for a host that steps the session itself. **Hosts check:** nothing to change for Saba (it does not use `Server`) or surf (it does not call `ws_accept`); a host that passed no `on_message` sets one.
 
+### TLS handshake conformance fixes
+
+The TLS 1.3 client refuses a resumed (PSK) flight that carries a CertificateRequest or a Certificate (RFC 8446 sections 4.3.2 and 4.4.2), keeps the resumption its ClientHello offered instead of asking a resuming server for a certificate when the clock moved, and accepts a resumed handshake whose ALPN differs from the ticket's unless early data was accepted (section 4.2.10). The TCP TLS server answers a failed PSK binder with decrypt_error instead of internal_error. The TLS 1.2 fallback refuses a ServerHello that echoes the client's compatibility session id, and ignores a warning user_canceled. The Socket reports an unreadable ServerHello as `Decode_Error` instead of nil. **Hosts check:** nothing to change.
+
 ### TLS 1.3 refuses RSA keys under 2048 bits
 
 A TLS 1.3 server (TCP or QUIC) whose leaf certificate has an RSA key under 2048 bits, and a client certificate with one, now fail the handshake with `Invalid_Public_Key`, as TLS 1.2 already did (RFC 9325 section 4.5). **Hosts check:** nothing for Saba and surf unless they talk to a peer with such a key; that peer needs a new key.

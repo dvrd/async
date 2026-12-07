@@ -51,6 +51,7 @@ socket_errors_map_to_upstreams :: proc(t: ^testing.T) {
 		{Record_Error.Too_Many_Change_Cipher_Specs, Protocol_Error.Unexpected_Message},
 		{Record_Error.Invalid_Change_Cipher_Spec, Protocol_Error.Unexpected_Message},
 		{Hello_Error.Invalid_Compatibility_Record, Protocol_Error.Unexpected_Message},
+		{Hello_Error.Server_Hello_Unreadable, Protocol_Error.Decode_Error},
 		{Record_Error.Flight_Change_Cipher_Spec_Length, Protocol_Error.Decode_Error},
 		{Handshake_Error.Unexpected_Handshake_Message, Protocol_Error.Unexpected_Message},
 		{Handshake_Error.Malformed_Message, Protocol_Error.Decode_Error},
