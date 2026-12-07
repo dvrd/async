@@ -982,7 +982,7 @@ test_main :: proc() {
 		quit(2)
 	}
 
-	if !root_names_valid(root) || !api_snapshot_valid(root) || !api_stable_names_valid(root) {
+	if !zero_none_valid(root) || !root_names_valid(root) || !api_snapshot_valid(root) || !api_stable_names_valid(root) {
 		quit(2)
 	}
 

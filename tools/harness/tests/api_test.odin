@@ -533,3 +533,87 @@ api_line_references_skip_declared_names :: proc(t: ^testing.T) {
 		testing.expect_value(t, strings.join(references[:], " "), c.references)
 	}
 }
+
+ZERO_FIXTURE_CAPSULE :: `package cap
+
+Mode :: enum {
+	None,
+	Closed,
+}
+
+Cause :: enum {
+	Closed,
+	Open,
+}
+
+Code :: enum u32 {
+	No_Error = 0,
+	Broken,
+}
+
+Error :: union #shared_nil {
+	Mode,
+}
+`
+
+ZERO_FIXTURE_ROOT :: `package fixture
+
+import "core:net"
+import cap "cap"
+
+Local :: enum {
+	None = 0,
+	Late,
+}
+
+Error :: union #shared_nil {
+	Local,
+	net.Network_Error,
+	cap.Mode,
+}
+`
+
+ZERO_FIXTURE_BAD_ROOT :: `package fixture
+
+import "core:net"
+import cap "cap"
+
+Local :: enum {
+	Late,
+	None,
+}
+
+Error :: union #shared_nil {
+	Local,
+	net.Network_Error,
+	cap.Cause,
+	cap.Code,
+}
+`
+
+@(test)
+zero_none_report_accepts_enums_that_start_with_none :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	root := api_fixture_root(t, {{"src/fixture.odin", ZERO_FIXTURE_ROOT}, {"src/cap/cap.odin", ZERO_FIXTURE_CAPSULE}})
+	defer os.remove_all(root)
+
+	testing.expect_value(t, len(tool.zero_none_report(root)), 0)
+}
+
+@(test)
+zero_none_report_names_an_enum_that_starts_with_another_member :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	root := api_fixture_root(t, {{"src/fixture.odin", ZERO_FIXTURE_BAD_ROOT}, {"src/cap/cap.odin", ZERO_FIXTURE_CAPSULE}})
+	defer os.remove_all(root)
+
+	report := tool.zero_none_report(root)
+
+	testing.expect_value(t, len(report), 3)
+	testing.expect_value(
+		t,
+		strings.join(report, "\n"),
+		"src/cap/cap.odin: Cause is a variant of a union #shared_nil and starts with Closed, so a value of it compares equal to nil: start it with None\n" +
+		"src/cap/cap.odin: Code is a variant of a union #shared_nil and starts with No_Error, so a value of it compares equal to nil: start it with None\n" +
+		"src/fixture.odin: Local is a variant of a union #shared_nil and starts with Late, so a value of it compares equal to nil: start it with None",
+	)
+}

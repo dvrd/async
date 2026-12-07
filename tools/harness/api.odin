@@ -34,6 +34,14 @@ import "core:strings"
 //   its fields, members, variants and procedures internal. Every other line is
 //   internal. The snapshot writes the stable lines first.
 //
+// A third check guards the error pattern, not the API:
+//
+// - zero_none_valid: an enum declared in src that is a variant of a union
+//   #shared_nil starts with None, because in such a union the zero value of a
+//   variant compares equal to nil, so a first member that is a failure would
+//   read as success. ZERO_EXCEPTIONS lists the enums that may start with
+//   another member, each with its reason.
+//
 // Only top-level declarations at column 0 count: a declaration inside a
 // top-level when block is not listed.
 
@@ -1867,4 +1875,217 @@ api_update_main :: proc() {
 	require(made == nil || made == .Exist, "api directory")
 	require(os.write_entire_file(path, transmute([]u8)api_snapshot(root)) == nil, "api snapshot write")
 	fmt.printfln("Wrote %s", path)
+}
+
+// A variant of a union #shared_nil that may start with another member than
+// None, with the reason.
+Zero_Exception :: struct {
+	path, name, reason: string,
+}
+
+ZERO_EXCEPTIONS :: [?]Zero_Exception {
+	{"src/http/v2/types.odin", "Error_Code", "RFC 9113 error codes: No_Error is zero on the wire, and means no error"},
+}
+
+Zero_File :: struct {
+	path, code: string,
+}
+
+// zero_files lists the sources of src (tests excluded) under relative,
+// grouped by their directory relative to src ("" for the root package).
+zero_files :: proc(root, relative: string, groups: ^map[string][dynamic]Zero_File) {
+	directory := join(join(root, "src"), relative)
+	files, error := os.read_directory_by_path(directory, -1, context.allocator)
+
+	if error != nil {
+		return
+	}
+
+	for file in files {
+		if file.type == .Directory {
+			zero_files(root, join(relative, file.name), groups)
+			continue
+		}
+
+		if !strings.has_suffix(file.name, ".odin") || strings.has_suffix(file.name, "_test.odin") {
+			continue
+		}
+
+		data, read_error := os.read_entire_file(file.fullpath, context.allocator)
+
+		if read_error != nil {
+			continue
+		}
+
+		path := strings.concatenate({"src/", relative, "/" if relative != "" else "", file.name})
+		code := strings.concatenate({"\n", api_clean(string(data), false)})
+		group := groups[relative]
+		append(&group, Zero_File{path, code})
+		groups[relative] = group
+	}
+}
+
+// zero_imports maps the names a file gives its imports to the directories of
+// src they select; an import of anything else is left out.
+zero_imports :: proc(code, relative: string) -> (imports: map[string]string) {
+	remaining := code
+
+	for line in strings.split_lines_iterator(&remaining) {
+		path, found := import_path(line)
+
+		if !found {
+			continue
+		}
+
+		rest := strings.trim_space(strings.trim_prefix(strings.trim_left(line, " \t"), "import"))
+		local := path[strings.last_index_byte(path, '/') + 1:]
+
+		if !strings.has_prefix(rest, "\"") {
+			local = rest[:strings.index_any(rest, " \t")]
+		}
+
+		prefix :: "shared:" + LIBRARY + "/"
+
+		if strings.has_prefix(path, prefix) {
+			imports[local] = path[len(prefix):]
+		} else if !strings.contains_rune(path, ':') {
+			imports[local] = join(relative, path) if relative != "" else path
+		}
+	}
+
+	return
+}
+
+// zero_first_member returns the first member of the enum name that the
+// sources declare at column 0.
+zero_first_member :: proc(files: []Zero_File, name: string) -> (path, first: string, ok: bool) {
+	needle := strings.concatenate({"\n", name, " :: enum"})
+
+	for file in files {
+		at := strings.index(file.code, needle)
+
+		if at < 0 {
+			continue
+		}
+
+		open := strings.index_byte(file.code[at:], '{')
+
+		if open < 0 {
+			continue
+		}
+
+		close := api_close(file.code, at + open)
+
+		if close < 0 {
+			continue
+		}
+
+		items := api_items(file.code[at + open + 1:close])
+
+		if len(items) == 0 {
+			continue
+		}
+
+		end, _ := api_name_end(items[0], 0, 0)
+
+		return file.path, items[0][:end], true
+	}
+
+	return
+}
+
+// zero_none_report names each enum that is a variant of a union #shared_nil
+// declared in src and whose first member is not None: a value of its zero
+// member compares equal to nil, so it would read as no error.
+zero_none_report :: proc(root: string) -> []string {
+	groups: map[string][dynamic]Zero_File
+	zero_files(root, "", &groups)
+	report: [dynamic]string
+	seen: map[string]bool
+	exceptions := ZERO_EXCEPTIONS
+
+	for relative, files in groups {
+		for file in files {
+			imports := zero_imports(file.code, relative)
+			from := 0
+
+			for {
+				at := strings.index(file.code[from:], "union #shared_nil")
+
+				if at < 0 {
+					break
+				}
+
+				from += at + len("union #shared_nil")
+				open := strings.index_byte(file.code[from:], '{')
+
+				if open < 0 {
+					break
+				}
+
+				close := api_close(file.code, from + open)
+
+				if close < 0 {
+					break
+				}
+
+				for variant in api_items(file.code[from + open + 1:close]) {
+					directory, name := relative, variant
+
+					if qualifier, member, qualified := api_qualified(variant); qualified {
+						target, imported := imports[qualifier]
+
+						if !imported {
+							continue
+						}
+
+						directory, name = target, member
+					} else if !api_identifier(variant) {
+						continue
+					}
+
+					path, first, declared := zero_first_member(groups[directory][:], name)
+					key := strings.concatenate({path, " ", name})
+
+					if !declared || first == "None" || seen[key] {
+						continue
+					}
+
+					seen[key] = true
+					excused := false
+
+					for exception in exceptions {
+						excused ||= exception.path == path && exception.name == name
+					}
+
+					if !excused {
+						append(
+							&report,
+							fmt.aprintf(
+								"%s: %s is a variant of a union #shared_nil and starts with %s, so a value of it compares equal to nil: start it with None",
+								path,
+								name,
+								first,
+							),
+						)
+					}
+				}
+			}
+		}
+	}
+
+	slice.sort(report[:])
+
+	return report[:]
+}
+
+// zero_none_valid prints the enums zero_none_report names.
+zero_none_valid :: proc(root: string) -> bool {
+	report := zero_none_report(root)
+
+	for line in report {
+		fmt.eprintln(line)
+	}
+
+	return len(report) == 0
 }
