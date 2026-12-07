@@ -278,3 +278,115 @@ nonblocking_pool_reuse_only_sends_nothing_for_a_dead_lane :: proc(t: ^testing.T)
 	testing.expectf(t, got == nil && n >= 1200, "the dialed address got an Initial: %v %d", got, n)
 	pool_exchange_end(&x)
 }
+
+// An exchange begun without a holder holds its lane until pool_exchange_end:
+// a lane that dies under it is not recycled for another origin, so the
+// exchange's client is never freed while it still points to it.
+@(test)
+nonblocking_pool_never_frees_a_lane_under_an_unended_exchange :: proc(t: ^testing.T) {
+	f := new(E2E)
+	defer free(f)
+	if !e2e_start(t, f) {
+		return
+	}
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	assert(pool_init(pool, {max_lanes = 1, nonblocking = true}, context.allocator) == .None)
+	defer pool_close(pool)
+	roots := f.roots.roots[:f.roots.count]
+	request := Client_Request {
+		method    = "GET",
+		target    = "/fix/10",
+		authority = "synthetic.invalid",
+	}
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+	a: Pool_Exchange
+	begun := pool_exchange_begin(pool, &a, e2e_endpoint(f), "synthetic.invalid", request, roots, deadline, false, nil)
+	if !testing.expectf(t, begun == .None, "begin: %v", begun) {
+		return
+	}
+	finished, error := nb_run(&a)
+	if !testing.expectf(t, finished && error == .None, "exchange: %v %v", finished, error) {
+		pool_exchange_end(&a)
+		return
+	}
+	lane := a.client
+	_ = client_fail(lane, .Network, "test")
+
+	other := request
+	other.authority = "other.invalid"
+	b: Pool_Exchange
+	begun = pool_exchange_begin(pool, &b, e2e_endpoint(f), "other.invalid", other, roots, deadline, false, nil)
+	kept := a.slot.client == lane
+	testing.expect(t, kept, "the lane under an unended exchange is kept")
+	testing.expect_value(t, begun, Client_Error.Capacity)
+	if begun == .None {
+		pool_exchange_end(&b)
+	}
+	if !kept {
+		a = {}
+		return
+	}
+
+	pool_exchange_end(&a)
+	begun = pool_exchange_begin(pool, &b, e2e_endpoint(f), "other.invalid", other, roots, deadline, false, nil)
+	testing.expectf(t, begun == .None, "the released dead lane is recycled: %v", begun)
+	if begun == .None {
+		pool_exchange_end(&b)
+	}
+}
+
+nb_never_cancel :: proc(data: rawptr) -> bool {
+	return false
+}
+
+// pool_maintain drives no lane an exchange still runs on: the exchange keeps
+// its own deadline and cancel callback.
+@(test)
+nonblocking_pool_maintain_keeps_an_exchange_deadline_and_cancel :: proc(t: ^testing.T) {
+	f := new(E2E)
+	defer free(f)
+	if !e2e_start(t, f) {
+		return
+	}
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	assert(pool_init(pool, {nonblocking = true}, context.allocator) == .None)
+	defer pool_close(pool)
+	roots := f.roots.roots[:f.roots.count]
+	request := Client_Request {
+		method    = "GET",
+		target    = "/wait/5000",
+		authority = "synthetic.invalid",
+		cancel    = nb_never_cancel,
+	}
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+	a: Pool_Exchange
+	begun := pool_exchange_begin(pool, &a, e2e_endpoint(f), "synthetic.invalid", request, roots, deadline, false, nil)
+	if !testing.expectf(t, begun == .None, "begin: %v", begun) {
+		return
+	}
+	defer pool_exchange_end(&a)
+
+	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+	for a.phase != EXCHANGE_REQUEST && time.diff(time.now(), until) > 0 {
+		done, idle, error := pool_exchange_step(&a)
+		if !testing.expectf(t, !done, "the exchange ended early: %v", error) {
+			return
+		}
+		if idle {
+			time.sleep(time.Millisecond)
+		}
+	}
+	if !testing.expect(t, a.client.authed && a.client.request_queued, "the request is queued") {
+		return
+	}
+
+	want := a.client.deadline
+	client_begin_shutdown(a.client)
+	testing.expect_value(t, pool_maintain(pool, time.time_add(time.now(), time.Minute)), Client_Error.None)
+	testing.expect(t, a.client.deadline == want, "the exchange keeps its deadline")
+	testing.expect(t, a.client.request.cancel != nil, "the exchange keeps its cancel callback")
+}

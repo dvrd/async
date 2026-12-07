@@ -39,7 +39,10 @@ EXCHANGE_DONE :: 3
 
 // One request on a non-blocking pool, from pool_exchange_begin to
 // pool_exchange_end. The request (and what it points to: fields, upload
-// source, body sink) is borrowed until pool_exchange_end.
+// source, body sink) is borrowed until pool_exchange_end. The lane is held
+// for the exchange until pool_exchange_end, by the holder given to
+// pool_exchange_begin or else by the exchange itself (its address), so an
+// exchange must not move in memory between begin and end.
 Pool_Exchange :: struct {
 	slot:    ^Pool_Slot,
 	client:  ^Client,
@@ -207,8 +210,11 @@ client_connect_record_failure :: proc(t: ^Client_Connect, failure: Client_Error)
 // Begins request on a non-blocking pool: admits it to a lane (reusing one,
 // or opening a connection to address), sends what can be sent now and
 // returns. With reuse_only, a request no live lane takes is .Capacity with
-// nothing sent and no connection opened (address is then never used). With
-// holder, the lane is held for this exchange until pool_exchange_end.
+// nothing sent and no connection opened (address is then never used). The
+// lane is held for this exchange until pool_exchange_end: by holder when
+// given (a holder's other exchanges may then take the lane once this one
+// ends), otherwise by the exchange itself. A held lane is never freed or
+// recycled, so an exchange that is never ended keeps its lane.
 // On an error x holds nothing.
 pool_exchange_begin :: proc(
 	pool: ^Pool,
@@ -245,9 +251,10 @@ pool_exchange_begin :: proc(
 		return .Deadline
 	}
 
+	owner := holder if holder != nil else rawptr(x)
 	x.request = request
-	x.holder = holder
-	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, false, reuse_only, holder)
+	x.holder = owner
+	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, false, reuse_only, owner)
 
 	if admit_error != .None {
 		x^ = {}

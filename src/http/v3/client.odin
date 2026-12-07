@@ -114,9 +114,9 @@ Pool_Slot :: struct {
 	origin_len:            int,
 	client:                ^Client,
 	// Who holds the lane, and how many times (pool_admit with a holder):
-	// a held lane is used, drained, evicted and maintained only by its
-	// holder, and pool_lookup skips it. Released by pool_exchange_end and
-	// when a tunnel leaves the lane.
+	// a held lane is used, drained and maintained only by its holder, and
+	// never freed while held; pool_lookup skips it. Released by
+	// pool_exchange_end and when a tunnel leaves the lane.
 	holder:                rawptr,
 	holds:                 int,
 }
@@ -457,7 +457,12 @@ pool_pick :: proc(
 
 		// A lane of this origin that is gone gives its slot to its successor,
 		// so that one origin does not come to hold every slot with dead lanes.
+		// A held lane is not: an exchange may still point to its client.
 		if client_retire_ready(c) {
+			if slot.holds > 0 {
+				continue
+			}
+
 			if client_closing(c) {
 				if closing < 0 {
 					closing = i
@@ -831,6 +836,7 @@ pool_admit :: proc(
 	slot = &pool.slots[index]
 
 	if !picked && slot.client != nil {
+		assert(slot.holds == 0, "a held lane is never recycled")
 		client_close(slot.client)
 		free(slot.client, pool_allocator(pool))
 		slot.client = nil
@@ -848,6 +854,9 @@ pool_admit :: proc(
 		if slot.client == nil {
 			return nil, false, .Network
 		}
+
+		slot.holder = nil
+		slot.holds = 0
 	}
 
 	slot.origin_len = copy(slot.origin[:], name)
