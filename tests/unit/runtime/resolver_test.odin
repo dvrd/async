@@ -118,8 +118,9 @@ dns_wire_question_flags_bounds_and_unrelated_records :: proc(t: ^testing.T) {
 		case 5:
 			s.rx[s.q._lanes[0]._tx_count + 1] = 0xff
 		case 6:
+			// 65 records claimed, one present: the structural walk runs out of
+			// message, as the count alone is no longer a limit.
 			dns_put16(s.rx[:], 6, 65)
-			expected = .Limit
 		}
 
 		testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), expected)
@@ -343,6 +344,25 @@ dns_wire_more_addresses_than_results_keeps_the_first :: proc(t: ^testing.T) {
 	n = answer(&s, 20)
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
 	testing.expect_value(t, s.q._count, len(s.results))
+
+	// More than 64 records is no limit: the first addresses are kept.
+	for count in ([]int{65, 200}) {
+		dns_test_init(&s)
+		n = answer(&s, count)
+		testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
+		testing.expect_value(t, s.q._count, len(s.results))
+		testing.expect_value(t, s.results[0], net.Endpoint{net.IP4_Address{127, 0, 0, 1}, 443})
+	}
+
+	// Additional records beyond 64 are checked for structure and never used.
+	dns_test_init(&s)
+	n = answer(&s, 1)
+	for _ in 0 ..< 70 {
+		n = dns_test_address(s.rx[:], n)
+	}
+	dns_put16(s.rx[:], 10, 70)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
+	testing.expect_value(t, s.q._count, 1)
 }
 
 @(test)

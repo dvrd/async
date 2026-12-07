@@ -1468,6 +1468,10 @@ DNS_RR :: struct {
 	owner_host:             bool,
 }
 
+// Answer records the chain and address scans read; the rest are checked for
+// structure only.
+DNS_ANSWERS_SCANNED :: 64
+
 dns_rr :: proc(p: []u8, at: int) -> (DNS_RR, bool) {
 	r: DNS_RR
 	n, ok, host := dns_read_name(p, at, &r.owner)
@@ -1557,10 +1561,6 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 	answers, authority := dns_u16(p, 6), dns_u16(p, 8)
 	total := answers + authority + dns_u16(p, 10)
 
-	if total > 64 {
-		return .Limit
-	}
-
 	start := 16 + n
 	cur := start
 	soa := false
@@ -1591,15 +1591,18 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 		return .Retry
 	}
 
-	// Re-scan the bounded answer section for each link: answer ordering is not
-	// trusted and no record table allocation is needed.
+	// Re-scan the first answers for each link: answer ordering is not trusted
+	// and no record table allocation is needed. The rest were checked for
+	// structure above and are never read.
+	scanned := min(answers, DNS_ANSWERS_SCANNED)
+
 	for _ in 0 ..< 9 {
 		current := &q._work.aliases[l._aliases - 1]
 		alias: DNS_Name
 		have_alias, have_address, have_requested_address := false, false, false
 		cur = start
 
-		for _ in 0 ..< answers {
+		for _ in 0 ..< scanned {
 			rr, _ := dns_rr(p, cur)
 			cur = rr.end
 			if rr.class != 1 || !rr.owner_host || !dns_equal(&rr.owner, current) {
@@ -1683,7 +1686,7 @@ dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 
 		cur = start
 
-		for _ in 0 ..< answers {
+		for _ in 0 ..< scanned {
 			rr, _ := dns_rr(p, cur)
 			cur = rr.end
 			if rr.class != 1 || rr.kind != l._type || !rr.owner_host || !dns_equal(&rr.owner, current) {
