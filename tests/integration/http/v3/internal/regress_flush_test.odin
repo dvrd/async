@@ -26,28 +26,44 @@ probe_deadline_cancellation_reaches_the_server :: proc(t: ^testing.T) {
 	e2e_exchange(f, pool, {method = "GET", target = "/fix/10"}, result = result)
 	testing.expect_value(t, result.error, Client_Error.None)
 
+	// The client gives up once the handler holds the request: the cancel when
+	// the handler was called, the deadline after 10 s, which a server's
+	// thread does not need to take a request up. Given up before the handler
+	// was called, the request would end at the server without one, and
+	// there would be no release to wait for.
+	Holding :: struct {
+		f:     ^E2E,
+		calls: int,
+	}
+
 	for case_ in ([]string{"deadline", "cancel"}) {
 		sync.lock(&f.lock)
 		base := f.releases
+		holding := Holding{f, f.calls}
 		sync.unlock(&f.lock)
-		request := Client_Request{method = "GET", target = "/wait/30000"}
-		started := time.tick_now()
+		request := Client_Request{method = "GET", target = "/wait/120000"}
 
 		if case_ == "cancel" {
 			request.cancel = proc(data: rawptr) -> bool {
-				return time.tick_since((^time.Tick)(data)^) > 300 * time.Millisecond
+				h := (^Holding)(data)
+
+				return sync.atomic_load(&h.f.calls) > h.calls
 			}
-			request.cancel_data = &started
+			request.cancel_data = &holding
 			e2e_exchange(f, pool, request, result = result)
 		} else {
-			e2e_exchange(f, pool, request, budget = 300 * time.Millisecond, result = result)
+			e2e_exchange(f, pool, request, budget = 10 * time.Second, result = result)
 		}
 
 		fmt.printfln("PROBE %s: error=%v dead=%v", case_, result.error, pool.slots[0].client.dead)
+		sync.lock(&f.lock)
+		called := f.calls - holding.calls
+		sync.unlock(&f.lock)
+		testing.expectf(t, called == 1, "%s: the handler held the request when the client gave up: %d calls", case_, called)
 		// The client flushed its reset when it gave up: the server releases
 		// the handler without the lane being pumped again. How soon depends
 		// on the server's thread; without the flush it would happen only
-		// when the handler's own 30 s wait ends, which E2E_PROMPT (15 s)
+		// when the handler's own 120 s wait ends, which E2E_PROMPT (15 s)
 		// tells apart.
 		after := 0
 		gave_up := time.now()
