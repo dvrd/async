@@ -1254,6 +1254,19 @@ server_exchange_error :: proc(error: Error) -> Error {
 // whose body the handler goes on submitting: h1_respond, h2_respond or
 // h3_respond. x stays the handler's: keep it alive until request_closed, then
 // destroy it (exchange_destroy) before returning .Done.
+//
+// A head the exchange accepted but the request's protocol cannot carry is
+// .Capacity, and nothing was sent: the handler may still answer otherwise.
+// HTTP/1.1 carries http.MAX_HEADER_SIZE octets of head, its status line and
+// framing fields (Connection, Date, Content-Length or Transfer-Encoding)
+// counted. HTTP/2 carries Server_Config.http2's limits.header_fields fields
+// and a section of limits.header_list_bytes (each name and value and 32
+// octets a field), its :status, content-length and date counted. HTTP/3
+// carries H3_RESPONSE_FIELDS fields besides :status, and a QPACK block of
+// http3.RESPONSE_BLOCK_BYTES octets (h3_response_block_bound). A limit the
+// peer advertised (SETTINGS_MAX_HEADER_LIST_SIZE,
+// SETTINGS_MAX_FIELD_SECTION_SIZE) is met only when the head is sent, after
+// response_send returned.
 response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 	if w == nil {
 		return .Not_Initialized

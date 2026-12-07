@@ -960,6 +960,14 @@ Changed after v0.10.0:
   `.Not_Initialized` for a nil `w` (row 2), as `response_min_rate` and
   `request_body_read` do; a nil `x` with a valid `w` is still
   `.Invalid_Config`.
+- **A head the protocol cannot carry:** `response_send` (`h1_respond`,
+  `h2_respond`, `h3_respond`) returns `.Capacity` (row 7) for a head the
+  exchange accepted that the request's protocol cannot send, before anything
+  is sent: HTTP/1.1's encoder past `http.MAX_HEADER_SIZE` with the status line
+  and framing fields (`Header_Oversized`, which was `.Invalid_Config`),
+  HTTP/2's `header_fields` and `header_list_bytes`, HTTP/3's
+  `H3_RESPONSE_FIELDS` and `http3.RESPONSE_BLOCK_BYTES`. Any other head the
+  HTTP/1.1 encoder refuses stays `.Invalid_Config`.
 - **Budget refusal of a plain `make`:** a `make` through a budget
   allocator that the scope refused now names the reason. The budget allocator
   records it in `budget.Stats.last_rejection` and, for the refusing thread
