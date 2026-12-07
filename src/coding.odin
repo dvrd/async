@@ -452,7 +452,7 @@ BODY_DECODER_GZIP_MEMBERS :: compress_api.GZIP_DECODER_MEMBERS_MAX
 // decoder allocates only what a stream declares in its first byte, (1 <<
 // WBITS) - 16 bytes: 4 MiB for the brotli encoder's default of 22 bits, 16
 // MiB for 24.
-BODY_DECODER_BROTLI_WINDOW :: 1 << 24 - 16
+BODY_DECODER_DEFAULT_BROTLI_WINDOW :: 1 << 24 - 16
 // The most the prefix-code tables of one brotli meta-block may take when
 // Body_Decoder_Config leaves max_table_bytes zero: the tables of 256 trees of
 // each kind, the most a meta-block can declare (RFC 7932 sections 7.3 and
@@ -460,7 +460,7 @@ BODY_DECODER_BROTLI_WINDOW :: 1 << 24 - 16
 // that many on a few megabytes of mixed input. The decoder allocates the
 // tables a stream declares, at most this, once and keeps them until
 // body_decoder_destroy.
-BODY_DECODER_BROTLI_TABLE_BYTES :: compress_api.BROTLI_DEFAULT_MAX_TABLE_BYTES
+BODY_DECODER_DEFAULT_BROTLI_TABLE_BYTES :: compress_api.BROTLI_DEFAULT_MAX_TABLE_BYTES
 
 Body_Decoder_Config :: struct {
 	// .Identity copies the body through the same limits.
@@ -481,12 +481,12 @@ Body_Decoder_Config :: struct {
 	// compress.BROTLI_DECODER_WINDOW_MAX. The decoder allocates the window the
 	// stream declares at its first step with input, and fails with
 	// .Invalid_Config, allocating nothing, when that is larger. Zero is
-	// BODY_DECODER_BROTLI_WINDOW.
+	// BODY_DECODER_DEFAULT_BROTLI_WINDOW.
 	brotli_window:     int,
 	// The most the prefix-code tables of one brotli meta-block may take, in
 	// bytes. A meta-block that declares more trees fails the step with
 	// .Memory_Limit before anything is allocated for them. Gzip and identity
-	// ignore it. Negative is refused. Zero is BODY_DECODER_BROTLI_TABLE_BYTES.
+	// ignore it. Negative is refused. Zero is BODY_DECODER_DEFAULT_BROTLI_TABLE_BYTES.
 	max_table_bytes:   int,
 	// Holds the decoder's state and window until body_decoder_destroy. Zero is
 	// the process heap, as for Body_Encoder_Config.
@@ -537,13 +537,13 @@ body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Erro
 	window := config.brotli_window
 
 	if window == 0 {
-		window = BODY_DECODER_BROTLI_WINDOW
+		window = BODY_DECODER_DEFAULT_BROTLI_WINDOW
 	}
 
 	table := config.max_table_bytes
 
 	if table == 0 {
-		table = BODY_DECODER_BROTLI_TABLE_BYTES
+		table = BODY_DECODER_DEFAULT_BROTLI_TABLE_BYTES
 	}
 
 	if config.coding == .Brotli && (window < compress_api.BROTLI_DECODER_WINDOW_MIN || window > compress_api.BROTLI_DECODER_WINDOW_MAX) {

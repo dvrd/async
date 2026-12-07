@@ -1110,9 +1110,9 @@ internal	ALPN_MAX	const	untyped integer
 internal	Any_Thread_Gate	struct	struct
 internal	Any_Thread_Gate.callers	field	int
 internal	Any_Thread_Gate.closed	field	bool
-internal	BODY_DECODER_BROTLI_TABLE_BYTES	alias	compress_api.BROTLI_DEFAULT_MAX_TABLE_BYTES
-internal	BODY_DECODER_BROTLI_TABLE_BYTES	target	type_of(BROTLI_TREES_MAX)
-internal	BODY_DECODER_BROTLI_WINDOW	const	untyped integer
+internal	BODY_DECODER_DEFAULT_BROTLI_TABLE_BYTES	alias	compress_api.BROTLI_DEFAULT_MAX_TABLE_BYTES
+internal	BODY_DECODER_DEFAULT_BROTLI_TABLE_BYTES	target	type_of(BROTLI_TREES_MAX)
+internal	BODY_DECODER_DEFAULT_BROTLI_WINDOW	const	untyped integer
 internal	BODY_DECODER_DEFAULT_LIMIT	const	untyped integer
 internal	BODY_DECODER_GZIP_MEMBERS	alias	compress_api.GZIP_DECODER_MEMBERS_MAX
 internal	BODY_DECODER_GZIP_MEMBERS	target	untyped integer
@@ -1321,12 +1321,12 @@ internal	Connection_Transport.close_error	field	net.Network_Error
 internal	Connection_Transport.cause	field	rt.Error
 internal	DEFAULT_TEMP_BYTES	alias	rt.DEFAULT_TEMP_BYTES
 internal	DEFAULT_TEMP_BYTES	target	untyped integer
+internal	DIAL_DEFAULT_DNS_ATTEMPT_TIMEOUT	alias	time.Second
+internal	DIAL_DEFAULT_DNS_ROUNDS	const	untyped integer
 internal	DIAL_DNS_ALIASES	const	untyped integer
-internal	DIAL_DNS_ATTEMPT_TIMEOUT	alias	time.Second
 internal	DIAL_DNS_IDS	const	untyped integer
 internal	DIAL_DNS_MESSAGES	const	untyped integer
 internal	DIAL_DNS_RESULTS	const	untyped integer
-internal	DIAL_DNS_ROUNDS	const	untyped integer
 internal	DIAL_DNS_RX	const	untyped integer
 internal	DIAL_DNS_TX	const	untyped integer
 internal	DIAL_HOST_MAX	const	untyped integer

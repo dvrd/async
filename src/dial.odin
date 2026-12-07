@@ -55,7 +55,7 @@ Dial_Config :: struct {
 	nameservers:           []net.Endpoint,
 	dns_ids:               []u16,
 	// Rounds over the nameservers, and the wait for one answer. Zero is
-	// DIAL_DNS_ROUNDS and DIAL_DNS_ATTEMPT_TIMEOUT.
+	// DIAL_DEFAULT_DNS_ROUNDS and DIAL_DEFAULT_DNS_ATTEMPT_TIMEOUT.
 	dns_rounds:            int,
 	dns_attempt_timeout:   time.Duration,
 	// With both families: how long the lookup waits for the second family
@@ -100,8 +100,8 @@ dial_platform_roots: [1]^x509.Certificate
 DIAL_DNS_IDS :: 64
 
 // Resolver defaults when Dial_Config leaves them zero (surf's values).
-DIAL_DNS_ROUNDS :: 2
-DIAL_DNS_ATTEMPT_TIMEOUT :: time.Second
+DIAL_DEFAULT_DNS_ROUNDS :: 2
+DIAL_DEFAULT_DNS_ATTEMPT_TIMEOUT :: time.Second
 DIAL_DNS_MESSAGES :: 64
 
 // The resolver workspace a Resolve allocates.
@@ -553,8 +553,8 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 		nameservers      = config.nameservers,
 		ids              = ids,
 		max_queries      = len(ids),
-		rounds           = config.dns_rounds if config.dns_rounds != 0 else DIAL_DNS_ROUNDS,
-		attempt_timeout  = config.dns_attempt_timeout if config.dns_attempt_timeout != 0 else DIAL_DNS_ATTEMPT_TIMEOUT,
+		rounds           = config.dns_rounds if config.dns_rounds != 0 else DIAL_DEFAULT_DNS_ROUNDS,
+		attempt_timeout  = config.dns_attempt_timeout if config.dns_attempt_timeout != 0 else DIAL_DEFAULT_DNS_ATTEMPT_TIMEOUT,
 		max_messages     = DIAL_DNS_MESSAGES,
 		resolution_delay = config.dns_resolution_delay,
 	}

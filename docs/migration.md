@@ -14,6 +14,10 @@ The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed
 
 A callback's user value is named after the callback (`get_certificate_user`, `get_client_certificate_user`), docs/configs.md R2. **Hosts check:** rename the field: surf `src/websocket.odin:786`, `src/origin.odin:175`, `tests/unit/origin_test.odin:173`; Saba `tests/e2e/http2_websocket/client/client.odin:335`, `tests/e2e/http3/websocket_client/client.odin:71`.
 
+### Four defaults are named `*_DEFAULT_*`
+
+`DIAL_DNS_ROUNDS`, `DIAL_DNS_ATTEMPT_TIMEOUT`, `BODY_DECODER_BROTLI_WINDOW` and `BODY_DECODER_BROTLI_TABLE_BYTES` are `DIAL_DEFAULT_DNS_ROUNDS`, `DIAL_DEFAULT_DNS_ATTEMPT_TIMEOUT`, `BODY_DECODER_DEFAULT_BROTLI_WINDOW` and `BODY_DECODER_DEFAULT_BROTLI_TABLE_BYTES`, as docs/configs.md R6 names every default a field documents. Values unchanged. **Hosts check:** nothing to change (Saba and surf use none of them).
+
 ### `Protocol` members are `HTTP1`, `HTTP2` and `HTTP3`
 
 `Protocol.H2` is `.HTTP2` and `Protocol.H3` is `.HTTP3`, so the members read as the `Server_Config.http1`, `http2` and `http3` fields they select; `.HTTP1` is unchanged. The old names are gone (no alias). `Client_Exchange_State` and `Client_Connection_State` keep their own `.H2` and `.H3` members. **Hosts check:** Saba uses no member. surf uses `.H2` and `.H3` as `Protocol` members at `src/origin.odin:157` (`protocols = {.HTTP1, .H2}`) and `:190` (`config.protocols += {.H3}`), and in its tests (`tests/unit/origin_test.odin`, `tests/integration/alpn/alpn_test.odin`, `tests/integration/protocols/http3_test.odin`, `tests/integration/loopback/tls_test.odin`, `tests/support/loopback/tls.odin`, `tests/support/site/site.odin`; `tests/support/http2/peer.odin` may use its own enum): rename each use of the async member before bumping the pin.

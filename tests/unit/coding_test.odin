@@ -305,7 +305,7 @@ body_decoder_init_checks_its_config :: proc(t: ^testing.T) {
 	for coding in ([]Coding{.Identity, .Gzip, .Brotli}) {
 		testing.expect(t, body_decoder_init(&d, {coding = coding, brotli_window = compress_api.BROTLI_DECODER_WINDOW_MIN}) == nil)
 		testing.expect_value(t, d._max_decoded, u64(BODY_DECODER_DEFAULT_LIMIT))
-		testing.expect_value(t, d._max_table, BODY_DECODER_BROTLI_TABLE_BYTES)
+		testing.expect_value(t, d._max_table, BODY_DECODER_DEFAULT_BROTLI_TABLE_BYTES)
 		body_decoder_destroy(&d)
 		testing.expect(t, !d._initialized && d._gzip == nil && d._brotli == nil && d._window == nil)
 		body_decoder_destroy(&d)
@@ -439,7 +439,7 @@ body_decoder_gzip_takes_several_members :: proc(t: ^testing.T) {
 body_decoder_brotli_takes_the_most_trees :: proc(t: ^testing.T) {
 	allocator := runtime.heap_allocator()
 	trees := #load("../tests/testdata/compress/trees256.br")
-	testing.expect_value(t, BODY_DECODER_BROTLI_TABLE_BYTES, 2_856_960)
+	testing.expect_value(t, BODY_DECODER_DEFAULT_BROTLI_TABLE_BYTES, 2_856_960)
 
 	d: Body_Decoder
 	testing.expect(t, body_decoder_init(&d, {coding = .Brotli}) == nil)
@@ -468,7 +468,7 @@ body_decoder_brotli_takes_the_largest_window :: proc(t: ^testing.T) {
 	text := #load("../tests/testdata/compress/brotli/text.bin")
 	wide := #load("../tests/testdata/compress/brotli/text.q5.w24.br")
 	narrow := #load("../tests/testdata/compress/brotli/text.q5.w16.br")
-	testing.expect_value(t, BODY_DECODER_BROTLI_WINDOW, compress_api.BROTLI_DECODER_WINDOW_MAX)
+	testing.expect_value(t, BODY_DECODER_DEFAULT_BROTLI_WINDOW, compress_api.BROTLI_DECODER_WINDOW_MAX)
 
 	d: Body_Decoder
 	testing.expect(t, body_decoder_init(&d, {coding = .Brotli}) == nil)
