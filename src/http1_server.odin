@@ -701,6 +701,31 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 	return {}
 }
 
+// Gives up the response committed with h1_respond, from the handler, before
+// it returns .Done: the connection stops using x and its body at once and
+// closes after the call; the peer sees the response cut short. .Wrong_Phase
+// when no response is committed or it is already complete.
+h1_respond_abandon :: proc(c: ^H1_Server) -> Error {
+	if !h1_server_valid(c) {
+		return .Not_Initialized
+	}
+
+	if error := task_check(c._task); error != nil {
+		return error
+	}
+
+	if c._phase != .Request || !c._responded || c._response_done || c._exchange == nil {
+		return .Handle_Closed if c._phase == .Closed else .Wrong_Phase
+	}
+
+	c._exchange = nil
+	// The view borrows the exchange's chunk.
+	c._view, c._view_at = nil, 0
+	c._out_at, c._out_used = 0, 0
+
+	return {}
+}
+
 // Sets the minimum average rate this request's body must keep, in octets a
 // second (H1_Server_Config.min_transfer_rate): a negative rate turns the rule
 // off for this request, zero restores the connection's. For a body that
@@ -1364,6 +1389,12 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			return h1_request_end(c)
 		}
 
+		if c._exchange == nil {
+			// The handler gave its response up (h1_respond_abandon).
+			h1_server_record(c, .Host_Cancelled, .Unexpected_EOF)
+			return h1_server_close(c), false
+		}
+
 		if c._out_at == c._out_used && c._view_at == len(c._view) && c._exchange.state == .Producing {
 			// Nothing will finish the response: its framing cannot end. The
 			// handler returned .Done before finishing its exchange.
@@ -1505,7 +1536,7 @@ h1_final_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 // submitted (with chunk framing), then the terminal chunk, and completes the
 // exchange. .Pending: the Stream took no more.
 h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
-	if !c._responded || c._response_done {
+	if !c._responded || c._response_done || c._exchange == nil {
 		return
 	}
 

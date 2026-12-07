@@ -2522,6 +2522,11 @@ server_h1_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> 
 	result := server_call(s, rec)
 
 	if result == .Done {
+		if !request_closed(rec) && rec._exchange != nil && !rec._owned {
+			// The handler abandoned its answer and may have freed x with it.
+			_ = h1_respond_abandon(c)
+		}
+
 		server_h1_end(conn)
 	}
 

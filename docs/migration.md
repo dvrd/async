@@ -18,6 +18,8 @@ The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed
 
 After the TCP listener fails on a server without HTTP/3, the server drains, and `server_stopping` now says so: a connection still in its TLS handshake or its protocol choice finishes as on a `server_shutdown` instead of starting to serve, and an HTTP/1.1 websocket is closed with 1001, so the server ends once those connections close.
 
+An HTTP/1.1 handler that returns `.Done` after `response_send` but before its response completed abandons the request, as the `Handler` contract says: the connection no longer reads the exchange the handler may have freed, cuts the response short and closes, and `request_failure` is `.Host_Cancelled`. HTTP/2 and HTTP/3 already reset the stream. A standalone `H1_Server` host does the same with the new `h1_respond_abandon(c)`, called from the handler before it returns `.Done`.
+
 **Hosts check:** nothing to change for Saba (it does not use `Server`) or surf (its test site uses `Server` with plain handlers and no websocket `on_close`, `ws_accept` or `h2_server_cancel`: `grep -rn "on_close\|ws_accept\|h2_server_cancel" tests/support/site` finds nothing).
 
 ### Only `SERVER_HANDSHAKES_OFF` and `SERVER_ENCODERS_OFF` turn the server's caps off

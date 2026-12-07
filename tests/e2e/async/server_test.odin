@@ -2455,3 +2455,84 @@ server_request_path_of_an_absolute_form_target :: proc(t: ^testing.T) {
 	us_stop(t, app)
 	end_runtime(t, &r)
 }
+
+// Answers with its own exchange (a hundred body bytes promised, five
+// submitted), then destroys the exchange, frees its state and returns .Done
+// in the same call: the handler abandons the request it answered.
+ua_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	app := cast(^US_App)user
+	if async.request_closed(r) {
+		return .Done
+	}
+	protocol := async.request_protocol(r)
+	intrinsics.atomic_add(&app.requests[protocol], 1)
+	q := new(US_Req, runtime.heap_allocator())
+	q.app = app
+	defer free(q, runtime.heap_allocator())
+	defer async.exchange_destroy(&q.x)
+	if async.response_exchange_init(w, &q.x) != nil {
+		intrinsics.atomic_add(&app.send_failed[protocol], 1)
+		return .Done
+	}
+	if async.exchange_respond(&q.x, {status = 200, content_length = 100}) != nil {
+		intrinsics.atomic_add(&app.send_failed[protocol], 1)
+		return .Done
+	}
+	chunk, copied := async.owned_copy_bounded(transmute([]u8)string("part\n"), 5)
+	assert(copied == nil)
+	assert(async.exchange_submit(&q.x, &chunk) == .Accepted)
+	if async.response_send(w, &q.x) != nil {
+		intrinsics.atomic_add(&app.send_failed[protocol], 1)
+	}
+
+	return .Done
+}
+
+// A handler that answers, then destroys its exchange and returns .Done in the
+// same call: the request is abandoned (Handler's contract), the client never
+// gets the hundred bytes it was promised, and the server finishes. Over
+// HTTP/1.1 the connection used to keep pumping the exchange the handler had
+// freed (heap-use-after-free under the address sanitizer).
+@(test)
+server_handler_abandons_after_answering :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	site.app.handler = ua_handler
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
+	}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/x", timeout = 5 * time.Second},
+		{client = 1, method = .GET, path = "/x", timeout = 5 * time.Second},
+		{client = 2, method = .GET, path = "/x", timeout = 5 * time.Second},
+	}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	protocols := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
+	for &j in jobs {
+		p := protocols[j.client]
+		testing.expectf(t, j.error != nil, "%v: the abandoned response is not a success (status %d, %d bytes)", p, j.status, len(j.received))
+	}
+	uc_free(&run)
+	uc_site_stop(t, site)
+	app := &site.app
+	for p in protocols {
+		testing.expectf(t, us_count(&app.requests, p) == 1, "%v: one request", p)
+		testing.expectf(t, us_count(&app.send_failed, p) == 0, "%v: response_send took the answer", p)
+	}
+}

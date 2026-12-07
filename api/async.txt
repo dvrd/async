@@ -3224,6 +3224,7 @@ internal	h1_request_target	proc	proc(raw: string, allocator := context.allocator
 internal	h1_request_upgrade	proc	proc(version: string, headers: []http.Header) -> string
 internal	h1_request_wants_close	proc	proc(request: ^H1_Request) -> bool
 internal	h1_respond	proc	proc(c: ^H1_Server, x: ^Exchange_Body) -> Error
+internal	h1_respond_abandon	proc	proc(c: ^H1_Server) -> Error
 internal	h1_respond_upgrade	proc	proc(c: ^H1_Server, headers: []http.Header) -> Error
 internal	h1_response_deadline	proc	proc(c: ^H1_Server, deadline: Deadline) -> Error
 internal	h1_response_expired	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)

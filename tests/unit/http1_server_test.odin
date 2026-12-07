@@ -332,3 +332,33 @@ h1_respond_upgrade_needs_an_open_upgrade_request :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// A handler that gives up its committed response takes its exchange back
+// whole: the connection keeps no pointer into it or its body. Without a
+// response in flight there is nothing to give up.
+@(test)
+h1_respond_abandon_drops_the_exchange :: proc(t: ^testing.T) {
+	c := new(H1_Server)
+	defer free(c)
+	c._self = c
+	c._out = make([]u8, http.MAX_HEADER_SIZE)
+	defer delete(c._out)
+	c._phase = .Request
+	c._request = {method = "GET", version = "HTTP/1.1"}
+	c._body_done = true
+	c._keep_alive = true
+	testing.expect_value(t, h1_respond_abandon(c), Error(.Wrong_Phase))
+
+	x: Exchange_Body
+	testing.expect_value(t, exchange_init(&x, .GET), nil)
+	defer exchange_destroy(&x)
+	testing.expect_value(t, exchange_respond(&x, {status = 200, content_length = 100}), nil)
+	testing.expect_value(t, h1_respond(c, &x), nil)
+	body := []u8{'h', 'e', 'l', 'l', 'o'}
+	c._view, c._view_at = body, 2
+	testing.expect_value(t, h1_respond_abandon(c), nil)
+	testing.expect(t, c._exchange == nil, "the connection let go of the exchange")
+	testing.expect(t, c._view == nil && c._view_at == 0, "the connection let go of the body bytes")
+	testing.expect(t, c._out_at == 0 && c._out_used == 0, "nothing of the response is left to write")
+	testing.expect_value(t, h1_respond_abandon(c), Error(.Wrong_Phase))
+}
