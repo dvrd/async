@@ -1392,7 +1392,7 @@ h2_client_config_resolve :: proc(config: H2_Client_Config) -> (H2_Client_Config,
 		limits.streams = int(streams)
 	}
 
-	if limits.streams < 1 || http2.limits_validate(limits) != nil {
+	if limits.streams < 1 || http2.limits_validate(limits) != nil || !h2_limits_send_pool_valid(limits) {
 		return result, limits, false
 	}
 

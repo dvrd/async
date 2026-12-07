@@ -48,6 +48,8 @@ h2_server_config_defaults :: proc(t: ^testing.T) {
 h2_server_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 	broken := H2_SERVER_DEFAULT_LIMITS
 	broken.frame_payload_bytes = 0
+	small_pool := H2_SERVER_DEFAULT_LIMITS
+	small_pool.retained_body_bytes = small_pool.frame_payload_bytes - 1
 	for config in ([]H2_Server_Config {
 			{ingress_bytes = 8},
 			{ingress_bytes = -1},
@@ -61,6 +63,7 @@ h2_server_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 			{max_request_body_bytes = -1},
 			{max_request_body_bytes = http.MAX_BODY_SIZE + 1},
 			{limits = broken},
+			{limits = small_pool},
 		}) {
 		_, _, valid := h2_server_config_resolve(config)
 		testing.expectf(t, !valid, "%v is invalid", config)
@@ -2176,4 +2179,19 @@ request_cookies_join_joins_in_field_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, joined, "a=1; b=2; c=3")
 	testing.expect_value(t, len(joined), size)
 	testing.expect_value(t, at, 2 + size)
+}
+
+// Every body chunk a facade submits is frame_payload_bytes long, and a send pool
+// that cannot hold one refuses each as "retry later" until the deadline.
+@(test)
+h2_limits_send_pool_holds_one_chunk :: proc(t: ^testing.T) {
+	limits := H2_SERVER_DEFAULT_LIMITS
+	testing.expect(t, h2_limits_send_pool_valid(limits))
+	limits.retained_body_bytes = limits.frame_payload_bytes
+	testing.expect(t, h2_limits_send_pool_valid(limits))
+
+	for bytes in ([3]int{0, 1, limits.frame_payload_bytes - 1}) {
+		limits.retained_body_bytes = bytes
+		testing.expectf(t, !h2_limits_send_pool_valid(limits), "%d bytes hold no chunk", bytes)
+	}
 }

@@ -54,6 +54,8 @@ h2_client_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 	broken.frame_payload_bytes = 0
 	none := H2_CLIENT_DEFAULT_LIMITS
 	none.streams = 0
+	small_pool := H2_CLIENT_DEFAULT_LIMITS
+	small_pool.retained_body_bytes = small_pool.frame_payload_bytes - 1
 	for config in ([]H2_Client_Config {
 			{ingress_bytes = 8},
 			{ingress_bytes = -1},
@@ -66,6 +68,7 @@ h2_client_config_rejects_invalid_settings :: proc(t: ^testing.T) {
 			{max_decoded_bytes = http.MAX_BODY_SIZE + 1},
 			{limits = broken},
 			{limits = none},
+			{limits = small_pool},
 		}) {
 		_, _, valid := h2_client_config_resolve(config)
 		testing.expectf(t, !valid, "%v is invalid", config)

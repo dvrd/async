@@ -3349,6 +3349,7 @@ internal	h2_input_bytes	proc	proc(d: ^H2_Driver, input: ^H2_Input) -> int
 internal	h2_input_discard	proc	proc(d: ^H2_Driver, input: ^H2_Input)
 internal	h2_input_push	proc	proc(input: ^H2_Input, value: http2.Data_Event)
 internal	h2_input_read	proc	proc(d: ^H2_Driver, input: ^H2_Input, buffer: []u8) -> int
+internal	h2_limits_send_pool_valid	proc	proc(limits: H2_Limits) -> bool
 internal	h2_one_content_encoding	proc	proc(headers: []http.Header) -> bool
 internal	h2_output_room	proc	proc(output: http2.Stream_Output) -> bool
 internal	h2_output_writable	proc	proc(output: http2.Stream_Output) -> bool

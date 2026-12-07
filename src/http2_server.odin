@@ -1647,6 +1647,14 @@ h2_driver_free :: proc(d: ^H2_Driver) {
 	d.scope = {}
 }
 
+// Every body chunk the server and client facades submit is frame_payload_bytes
+// long, and a send pool that cannot hold one refuses each as "retry when the
+// queue drains": a body would wait out its deadline. The engine's own limits
+// stay free of this, since callers of its API choose their chunk sizes.
+h2_limits_send_pool_valid :: proc(limits: H2_Limits) -> bool {
+	return limits.retained_body_bytes >= limits.frame_payload_bytes
+}
+
 // The stream limit a connection's budget allows: the child's with nonzero
 // limits, else the scope's own. managed is false for an unmanaged scope; ok
 // is false when the scope cannot be read.
@@ -2933,7 +2941,7 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 		limits.retained_body_bytes = max(64 * mem.Kilobyte, 2 * limits.streams * limits.frame_payload_bytes)
 	}
 
-	if http2.limits_validate(limits) != nil {
+	if http2.limits_validate(limits) != nil || !h2_limits_send_pool_valid(limits) {
 		return result, limits, false
 	}
 
