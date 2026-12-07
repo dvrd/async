@@ -642,6 +642,7 @@ stable	TLS_Error	variant	x509.Error
 stable	TLS_Error	variant	pem.Error
 stable	TLS_General_Error	alias	tls_api.General_Error
 stable	TLS_General_Error	target	enum
+stable	TLS_General_Error.None	member	-
 stable	TLS_General_Error.Nonblocking_Socket	member	-
 stable	TLS_General_Error.Invalid_SNI_Hostname	member	-
 stable	TLS_General_Error.Failed_Key_Share_Generation	member	-

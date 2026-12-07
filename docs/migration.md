@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### `TLS_General_Error` starts with `None`, and `.Nonblocking_Socket` is an error
+
+`TLS_General_Error` (`tls.General_Error`) is a variant of a `#shared_nil` union, and its first member was `Nonblocking_Socket`, so that value compared equal to nil: `client_handshake` returned nil when `net.set_blocking` failed on the socket it was given, and a caller took the failed setup for success. `None` is now the first member, as in every other error enum of a shared-nil union, so the failure returns `.Nonblocking_Socket` and `err != nil`. The numeric values of the other members move up by one; nothing in the library depends on them. **Hosts check:** a `switch` over `TLS_General_Error` without `#partial` adds a `case .None:`. surf `src/types.odin` has three (`tls_general_failure`, and the two cause switches near lines 752 and 786), each lists every member; Saba names neither `TLS_General_Error` nor `Nonblocking_Socket`.
+
 ### Only `SERVER_HANDSHAKES_OFF` and `SERVER_ENCODERS_OFF` turn the server's caps off
 
 `Server_Config.max_handshakes` and `max_encoders` took any negative value as "off". Now `SERVER_HANDSHAKES_OFF` and `SERVER_ENCODERS_OFF` (both -1) turn them off and any other negative value makes `server_begin` return `.Invalid_Config`, as docs/configs.md R6 asks (`WS_PING_OFF`, `CLIENT_BODY_IDLE_OFF`). **Hosts check:** nothing to change: Saba and surf do not set either field (a host that passed -1 keeps its behaviour).

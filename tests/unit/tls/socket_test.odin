@@ -266,3 +266,12 @@ socket_asks_a_slow_peer_to_rekey_once_for_each_key :: proc(t: ^testing.T) {
 	unused: Record_Protection
 	testing.expect(t, !socket_peer_rekey_due(&state, &unused))
 }
+
+@(test)
+client_handshake_reports_a_socket_that_cannot_be_made_blocking :: proc(t: ^testing.T) {
+	socket: Socket
+	err := client_handshake(&socket, net.TCP_Socket(-1), "localhost", nil)
+
+	testing.expect(t, err != nil, "an invalid handle must not read as success")
+	testing.expect_value(t, err, Error(General_Error.Nonblocking_Socket))
+}
