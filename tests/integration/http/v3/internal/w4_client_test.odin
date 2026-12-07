@@ -684,6 +684,69 @@ w4_client_early_exchange_ended_before_the_handshake_is_cancelled :: proc(t: ^tes
 	testing.expect_value(t, b.client.body_len, 7)
 }
 
+// The blocking pool_connect_open stores and resumes sessions through the
+// request's session_cache, as the other entry points do.
+@(test)
+w4_client_blocking_tunnel_resumes_with_the_session_cache :: proc(t: ^testing.T) {
+	keys: tls.Server_Ticket_Keys
+	assert(tls.server_ticket_keys_init(&keys) == nil)
+	defer tls.server_ticket_keys_close(&keys)
+	tickets := tls.Server_Ticket_Config {
+		keys         = &keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+	}
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f, {tickets = &tickets, enable_connect_protocol = true}) {
+		return
+	}
+
+	defer e2e_stop(f)
+	cache: tls.Session_Cache
+	defer tls.session_cache_clear(&cache)
+	roots := f.roots.roots[:f.roots.count]
+	connect := Client_Request {
+		method        = "CONNECT",
+		protocol      = "websocket",
+		target        = "/tunnel/echo",
+		authority     = "synthetic.invalid",
+		session_cache = &cache,
+	}
+
+	for round in 0 ..< 2 {
+		pool := new(Pool)
+		defer free(pool)
+		testing.expect_value(t, pool_init(pool, {}), Client_Error.None)
+		defer pool_close(pool)
+		tunnel := new(Client_Connect)
+		defer free(tunnel)
+		opened := pool_connect_open(pool, e2e_endpoint(f), "synthetic.invalid", connect, roots, time.time_add(time.now(), E2E_EXCHANGE_WAIT), tunnel)
+		if !testing.expectf(t, opened == .None, "round %d open: %v", round, opened) {
+			return
+		}
+		defer client_connect_abort(tunnel)
+
+		if round == 1 {
+			testing.expect(t, tunnel.owner.transport.hs.resumed, "the second lane resumed")
+			return
+		}
+
+		// The ticket follows the handshake.
+		until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+
+		for tls.session_cache_lookup(&cache, "synthetic.invalid", time.now()) == nil && time.diff(time.now(), until) > 0 {
+			e2e_pump(pool)
+			time.sleep(2 * time.Millisecond)
+		}
+
+		if !testing.expect(t, tls.session_cache_lookup(&cache, "synthetic.invalid", time.now()) != nil, "a ticket reached the session cache") {
+			return
+		}
+	}
+}
+
 w4_cancel_now :: proc(data: rawptr) -> bool {
 	return true
 }

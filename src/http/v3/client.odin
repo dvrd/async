@@ -3876,7 +3876,12 @@ pool_connect_open :: proc(
 			certificates                = request.certificates,
 			get_client_certificate      = request.get_client_certificate,
 			get_client_certificate_user = request.get_client_certificate_user,
+			session_cache               = request.session_cache,
 			receive_buffer_bytes        = pool.config.receive_buffer_bytes,
+		}
+
+		if open_request.session_cache == nil {
+			open_request.session_cache = &pool.sessions
 		}
 
 		if !client_start(c, address, name, roots, deadline, &open_request, pool.config.idle) {
