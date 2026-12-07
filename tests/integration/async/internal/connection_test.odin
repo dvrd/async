@@ -476,10 +476,12 @@ use_outside_the_owning_task_fails_that_connection_without_touching_it :: proc(t:
 // peer closed its side.
 @(test)
 a_lingering_close_reads_out_the_peer_until_its_end :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
+	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(Linger_Fixture)
 	defer free(f)
-	linger_fixture_start(f, 5 * time.Second, 0)
+	// The linger's bound is an hour: only the peer's end can complete the
+	// close before the hang guard.
+	linger_fixture_start(f, time.Hour, 0)
 	block: [16 * 1024]u8
 	for _ in 0 ..< 4 {
 		sent, error := net.send_tcp(f.peer, block[:])
@@ -500,12 +502,12 @@ a_lingering_close_reads_out_the_peer_until_its_end :: proc(t: ^testing.T) {
 	ended := time.tick_now()
 	net.shutdown(f.peer, .Send)
 
-	testing.expect(t, sync.sema_wait_with_timeout(&f.probe.finished, 5 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&f.probe.finished, 30 * time.Second))
 	testing.expect(t, f.probe.closed)
 	testing.expect(t, f.probe.lingered, "the close read the peer out")
 	testing.expect_value(t, f.probe.close_error, nil)
 	testing.expect(t, f.probe.quiescent)
-	testing.expectf(t, time.tick_diff(ended, f.probe.closed_at) < 2 * time.Second, "the close followed the peer's end: %v", time.tick_diff(ended, f.probe.closed_at))
+	testing.expectf(t, time.tick_diff(ended, f.probe.closed_at) < 30 * time.Second, "the close followed the peer's end: %v", time.tick_diff(ended, f.probe.closed_at))
 	linger_fixture_end(t, f)
 }
 
@@ -694,9 +696,12 @@ late_read_run :: proc(t: ^testing.T, input_first, queued: bool) -> net.Async_Res
 	if queued {
 		sent, send_error := net.send_tcp(peer, transmute([]u8)string("fin"))
 		assert(send_error == nil && sent == 3)
-		// On loopback the octets are in the client's socket once the send
-		// returned; the wait only makes sure on every system.
-		time.sleep(20 * time.Millisecond)
+		// The read must find the octets in the client's socket.
+		began := time.tick_now()
+		for client_test_tcp_queued(client) < 3 && time.tick_since(began) < 30 * time.Second {
+			time.sleep(time.Millisecond)
+		}
+		testing.expect_value(t, client_test_tcp_queued(client), 3)
 	}
 
 	s := new(Late_Read_Probe)
