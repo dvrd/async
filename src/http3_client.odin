@@ -634,7 +634,7 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 	if done {
 		if e == .None && c != nil {
 			h3_exchange_on_trailers(x, c)
-			x._in_end = true
+			x._in_end = x._error == nil
 		}
 
 		// Read under the lock: once the lane is given back another exchange
@@ -1210,8 +1210,10 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 		sync.lock(&p._mutex)
 		ready, idle, e := http3.client_connect_poll(t._connect, deadline_to_time(t._runtime, t._target.deadline))
 
-		if ready && t._headers == nil && t._status == 0 {
-			h3_tunnel_head(t)
+		if ready && t._headers == nil && t._status == 0 && !h3_tunnel_head(t) {
+			sync.unlock(&p._mutex)
+			h3_tunnel_close(t, mem.Allocator_Error.Out_Of_Memory, .None)
+			return .Done
 		}
 
 		if e != .None {
@@ -2061,9 +2063,12 @@ h3_exchange_on_trailers :: proc(x: ^H3_Exchange, c: ^http3.Client) {
 
 	trailers, storage, ok := h3_lane_fields(c, http3.client_trailer_field, x._allocator)
 
-	if ok {
-		x._trailers, x._trailer_storage = trailers, storage
+	if !ok {
+		h3_exchange_fail(x, mem.Allocator_Error.Out_Of_Memory, .None)
+		return
 	}
+
+	x._trailers, x._trailer_storage = trailers, storage
 }
 
 // A copy of a lane's response fields or trailers in one block.
@@ -2322,10 +2327,10 @@ h3_client_tunnel_readiness :: proc(t: ^H3_Client_Tunnel) -> H3_Readiness {
 	return { readable, writable, remote_fin, cancelled, false }
 }
 
-// The server's answer, copied out of the tunnel.
-h3_tunnel_head :: proc(t: ^H3_Client_Tunnel) {
+// The server's answer, copied out of the tunnel. False, with nothing recorded,
+// when the copy cannot be allocated.
+h3_tunnel_head :: proc(t: ^H3_Client_Tunnel) -> bool {
 	status, fields := http3.client_connect_headers(t._connect)
-	t._status = status
 	bytes := 0
 
 	for f in fields {
@@ -2338,7 +2343,7 @@ h3_tunnel_head :: proc(t: ^H3_Client_Tunnel) {
 	if headers_error != nil || storage_error != nil {
 		delete(headers, t._allocator)
 		delete(storage, t._allocator)
-		return
+		return false
 	}
 
 	at := 0
@@ -2351,7 +2356,10 @@ h3_tunnel_head :: proc(t: ^H3_Client_Tunnel) {
 		headers[i] = { string(storage[name_at:value_at]), string(storage[value_at:at]) }
 	}
 
+	t._status = status
 	t._headers, t._header_storage = headers, storage
+
+	return true
 }
 
 // The open tunnel's stream, on its task.

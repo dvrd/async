@@ -3544,7 +3544,7 @@ internal	h3_tunnel_finish	group	proc
 internal	h3_tunnel_finish	procedure	h3_server_tunnel_finish
 internal	h3_tunnel_finish	procedure	h3_client_tunnel_finish
 internal	h3_tunnel_free	proc	proc(t: ^H3_Client_Tunnel)
-internal	h3_tunnel_head	proc	proc(t: ^H3_Client_Tunnel)
+internal	h3_tunnel_head	proc	proc(t: ^H3_Client_Tunnel) -> bool
 internal	h3_tunnel_listener_draining	proc	proc(t: ^H3_Server_Tunnel) -> bool
 internal	h3_tunnel_not_processed	proc	proc(t: ^H3_Client_Tunnel) -> bool
 internal	h3_tunnel_open	proc	proc(p: ^H3_Pool, t: ^H3_Client_Tunnel, task: ^Task, authority, path, protocol: string, headers: []http.Header, dial: Dial_Config) -> Error

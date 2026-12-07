@@ -30,6 +30,10 @@ Nothing in the library calls `server_ticket_keys_rotate`, so a `Server_Ticket_Ke
 
 `client_exchange_begin` compared nothing between the URL's scheme and the client's transport, so an `https://` request on a `Client` without `Client_Config.dial.tls` went out in clear text. It now fails with `.Invalid_Config` and `client_exchange_failure` names `.Insecure_URL`; an `http://` request on a `Client` with TLS fails the same way with `.Invalid_URL`. The URL's host and port are still sent as written and need not equal the dial target. **Hosts check:** surf keys each `Client` by the URL's `secure` and sets `dial.tls` exactly when `o.secure` (`src/origin.odin:178`), so nothing changes; Saba builds no `Client` of its own (it goes through surf).
 
+### HTTP/3 trailers and tunnel heads that cannot be copied fail the request
+
+An HTTP/3 response whose trailers could not be copied (the allocation failed) succeeded without them, and an HTTP/3 tunnel whose response head could not be copied reported a status with no headers. The exchange now fails with `mem.Allocator_Error.Out_Of_Memory` and the tunnel closes with it. `h3_tunnel_head` returns a `bool` (false when the copy failed, nothing recorded); it is an internal-tier name. **Hosts check:** nothing to change (Saba and surf do not call `h3_tunnel_head`; a request that failed on memory pressure now says so instead of losing trailers).
+
 ### A failed `h2_tunnel_open` leaves the exchange not begun
 
 An `h2_tunnel_open` that failed after its stream opened (the tunnel state could not be allocated) returned `Out_Of_Memory` but left the caller's `H2_Exchange` begun and registered on the client, a dangling pointer once the caller freed it. It now releases the exchange as `h2_exchange_destroy` does and keeps the reason, so `h2_exchange_failure(x)` still reports it and the exchange may begin again, as after any other failed begin. **Hosts check:** nothing to change (`ws_connect_h2` returns the error after destroying its session, and Saba and surf do not call `h2_tunnel_open`).

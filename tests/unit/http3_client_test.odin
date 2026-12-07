@@ -1,6 +1,7 @@
 package async
 
 import "core:log"
+import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -677,4 +678,64 @@ h3_exchange_lane_lost_needs_a_reused_unacknowledged_lane :: proc(t: ^testing.T) 
 	c.requests = 2
 	c.lost = false
 	testing.expect(t, !h3_exchange_lane_lost(&x, c), "a lane that was not lost")
+}
+
+refuse_allocate :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	return nil, .Out_Of_Memory
+}
+
+// A response whose trailers cannot be copied fails with the allocation error;
+// before, the exchange succeeded without them.
+@(test)
+h3_exchange_on_trailers_fails_the_exchange_when_the_copy_fails :: proc(t: ^testing.T) {
+	c := new(http3.Client)
+	defer free(c)
+	testing.expect(t, http3.client_save_trailer(c, {name = "x-trailer", value = "1"}))
+	x := new(H3_Exchange)
+	defer free(x)
+	x._allocator = {
+		procedure = refuse_allocate,
+	}
+	h3_exchange_on_trailers(x, c)
+	testing.expect_value(t, x._error, mem.Allocator_Error.Out_Of_Memory)
+	testing.expect_value(t, x._state, H3_Client_State.Done)
+	testing.expect(t, x._trailers == nil)
+}
+
+// A tunnel whose response head cannot be copied records nothing: before, it
+// kept a status with no headers and went on.
+@(test)
+h3_tunnel_head_records_nothing_when_the_copy_fails :: proc(t: ^testing.T) {
+	connect := new(http3.Client_Connect)
+	defer free(connect)
+	connect.ready = true
+	connect.status = 200
+	connect.headers[0] = {name = "x-answer", value = "1"}
+	connect.header_count = 1
+	tunnel := new(H3_Client_Tunnel)
+	defer free(tunnel)
+	tunnel._connect = connect
+	tunnel._allocator = {
+		procedure = refuse_allocate,
+	}
+	testing.expect(t, !h3_tunnel_head(tunnel))
+	testing.expect_value(t, tunnel._status, 0)
+	testing.expect(t, tunnel._headers == nil)
+
+	tunnel._allocator = context.allocator
+	testing.expect(t, h3_tunnel_head(tunnel))
+	testing.expect_value(t, tunnel._status, 200)
+	testing.expect_value(t, len(tunnel._headers), 1)
+	delete(tunnel._headers, context.allocator)
+	delete(tunnel._header_storage, context.allocator)
 }
