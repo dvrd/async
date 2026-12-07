@@ -974,7 +974,7 @@ stable	client_exchange_trailers	proc	proc(x: ^Client_Exchange) -> []HTTP_Header
 stable	client_exchange_write	proc	proc(x: ^Client_Exchange, data: []u8) -> (int, Error)
 stable	client_resume	proc	proc(c: ^Client) -> Resume_Result
 stable	client_shutdown	proc	proc(c: ^Client, deadline: Deadline) -> Error
-stable	coding_encode_smaller	proc	proc(coding: Coding, input: []u8, allocator: mem.Allocator, best := false, limit: ^Coding_Limit = nil) -> []u8
+stable	coding_encode_smaller	proc	proc(coding: Coding, input: []u8, allocator: mem.Allocator, best := false, limit: ^Coding_Limit = nil) -> (encoded: []u8, error: Error)
 stable	coding_token	alias	http_api.content_coding_token
 stable	coding_token	target	proc(coding: Content_Coding) -> string
 stable	deadline_after	alias	rt.deadline_after

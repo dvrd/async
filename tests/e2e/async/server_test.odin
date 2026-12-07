@@ -576,7 +576,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		q.answered = true
 	case .Gzip:
 		allocator := async.request_allocator(r)
-		encoded := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), allocator, limit = async.request_coding_limit(r))
+		encoded, _ := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), allocator, limit = async.request_coding_limit(r))
 		defer delete(encoded, allocator)
 		body := encoded
 		head := async.HTTP_Response_Head {

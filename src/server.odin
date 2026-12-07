@@ -93,7 +93,7 @@ Server_Config :: struct {
 	max_handshakes:      int,
 	// Response encoders the handlers run at once, counted through the
 	// limit request_coding_limit gives them: a handler passes it to
-	// coding_encode_smaller (nil past the limit) or Body_Encoder_Config.limit
+	// coding_encode_smaller (.Capacity past the limit) or Body_Encoder_Config.limit
 	// (.Capacity past it) and sends the body unencoded when refused. Zero is
 	// CODING_DEFAULT_MAX_ENCODERS. Negative turns the cap off.
 	max_encoders:        int,

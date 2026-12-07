@@ -356,7 +356,7 @@ h1_site_handler :: proc(conn: ^async.H1_Server, request: ^async.H1_Request, user
 		return .Done
 	}
 	if path == "/gzip" {
-		encoded := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), runtime.heap_allocator())
+		encoded, _ := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H1_GZIP_TEXT), runtime.heap_allocator())
 		defer delete(encoded, runtime.heap_allocator())
 		assert(len(encoded) > 0)
 		h1_site_respond(conn, c, request, {string(encoded)}, i64(len(encoded)), {{"Content-Encoding", "gzip"}})

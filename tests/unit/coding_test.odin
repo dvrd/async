@@ -33,21 +33,68 @@ coding_encode_smaller_returns_only_a_smaller_body :: proc(t: ^testing.T) {
 	}
 	for coding in ([]Coding{.Gzip, .Brotli}) {
 		for best in ([]bool{false, true}) {
-			encoded := coding_encode_smaller(coding, text[:], allocator, best)
+			encoded, error := coding_encode_smaller(coding, text[:], allocator, best)
+			testing.expect_value(t, error, nil)
 			testing.expectf(t, encoded != nil && len(encoded) < len(text), "%v best=%v: %d bytes", coding, best, len(encoded))
 			delete(encoded, allocator)
 		}
 	}
 
 	// A few bytes never shrink.
-	testing.expect(t, coding_encode_smaller(.Gzip, text[:4], allocator) == nil)
-	testing.expect(t, coding_encode_smaller(.Brotli, {0x9a}, allocator) == nil)
-	testing.expect(t, coding_encode_smaller(.Identity, text[:], allocator) == nil)
-	testing.expect(t, coding_encode_smaller(.Gzip, nil, allocator) == nil)
-	testing.expect(t, coding_encode_smaller(.Gzip, text[:], {}) == nil)
+	for unencoded in ([]Coding{.Gzip, .Brotli}) {
+		bytes: []u8 = {0x9a}
+		encoded, error := coding_encode_smaller(unencoded, bytes, allocator)
+		testing.expect(t, encoded == nil, "a byte never shrinks")
+		testing.expect_value(t, error, nil)
+	}
+
+	encoded, error := coding_encode_smaller(.Gzip, text[:4], allocator)
+	testing.expect(t, encoded == nil)
+	testing.expect_value(t, error, nil)
+	encoded, error = coding_encode_smaller(.Identity, text[:], allocator)
+	testing.expect(t, encoded == nil)
+	testing.expect_value(t, error, nil)
+	encoded, error = coding_encode_smaller(.Gzip, nil, allocator)
+	testing.expect(t, encoded == nil)
+	testing.expect_value(t, error, nil)
 	large := make([]u8, CODING_ONE_SHOT_MAX_INPUT + 1, allocator)
 	defer delete(large, allocator)
-	testing.expect(t, coding_encode_smaller(.Gzip, large, allocator) == nil)
+	encoded, error = coding_encode_smaller(.Gzip, large, allocator)
+	testing.expect(t, encoded == nil)
+	testing.expect_value(t, error, nil)
+}
+
+@(test)
+coding_encode_smaller_refuses_a_zero_allocator :: proc(t: ^testing.T) {
+	text: [64]u8
+	encoded, error := coding_encode_smaller(.Gzip, text[:], {})
+	testing.expect(t, encoded == nil)
+	testing.expect_value(t, error, Error(General_Error.Invalid_Config))
+}
+
+@(test)
+coding_encode_smaller_reports_the_allocator_that_refused_its_scratch :: proc(t: ^testing.T) {
+	allocator := mem.Allocator{coding_test_refusing_allocator, nil}
+	text: [4096]u8
+	for coding in ([]Coding{.Gzip, .Brotli}) {
+		encoded, error := coding_encode_smaller(coding, text[:], allocator)
+		testing.expect(t, encoded == nil)
+		testing.expect_value(t, error, Error(mem.Allocator_Error.Out_Of_Memory))
+	}
+}
+
+coding_test_refusing_allocator :: proc(
+	_: rawptr,
+	_: mem.Allocator_Mode,
+	_, _: int,
+	_: rawptr,
+	_: int,
+	_ := #caller_location,
+) -> (
+	[]byte,
+	mem.Allocator_Error,
+) {
+	return nil, .Out_Of_Memory
 }
 
 // The codec's scratch comes from the caller's allocator too, so a gauged or
@@ -65,7 +112,8 @@ coding_encode_smaller_takes_its_scratch_from_the_allocator :: proc(t: ^testing.T
 		mem.tracking_allocator_init(&tracking, runtime.heap_allocator())
 		defer mem.tracking_allocator_destroy(&tracking)
 		allocator := mem.tracking_allocator(&tracking)
-		encoded := coding_encode_smaller(coding, text[:], allocator)
+		encoded, error := coding_encode_smaller(coding, text[:], allocator)
+		testing.expect_value(t, error, nil)
 		testing.expectf(t, encoded != nil, "%v encoded", coding)
 		testing.expectf(t, tracking.peak_memory_allocated >= 64 * 1024, "%v: the scratch was charged (peak %d)", coding, tracking.peak_memory_allocated)
 		testing.expectf(t, tracking.current_memory_allocated == i64(len(encoded)), "%v: only the result is held (%d)", coding, tracking.current_memory_allocated)
@@ -115,12 +163,15 @@ coding_limit_refuses_encoders_past_its_maximum :: proc(t: ^testing.T) {
 	testing.expect_value(t, coding_limit_active(&limit), 2)
 	testing.expect_value(t, body_encoder_init(&third, {coding = .Gzip, limit = &limit}), Error(.Capacity))
 	testing.expect(t, third == {})
-	testing.expect(t, coding_encode_smaller(.Gzip, text[:], allocator, limit = &limit) == nil, "a one-shot encode past the limit encodes nothing")
+	refused, refusal := coding_encode_smaller(.Gzip, text[:], allocator, limit = &limit)
+	testing.expect(t, refused == nil, "a one-shot encode past the limit encodes nothing")
+	testing.expect_value(t, refusal, Error(.Capacity))
 	testing.expect_value(t, coding_limit_active(&limit), 2)
 
 	body_encoder_destroy(&first)
 	testing.expect_value(t, coding_limit_active(&limit), 1)
-	encoded := coding_encode_smaller(.Gzip, text[:], allocator, limit = &limit)
+	encoded, encoding := coding_encode_smaller(.Gzip, text[:], allocator, limit = &limit)
+	testing.expect_value(t, encoding, nil)
 	testing.expect(t, encoded != nil, "a one-shot encode under the limit encodes")
 	delete(encoded, allocator)
 	testing.expect_value(t, coding_limit_active(&limit), 1)
@@ -145,7 +196,9 @@ coding_limit_refuses_encoders_past_its_maximum :: proc(t: ^testing.T) {
 		max_encoders = -1,
 	}
 	testing.expect_value(t, body_encoder_init(&first, {coding = .Gzip, limit = &negative}), Error(General_Error.Invalid_Config))
-	testing.expect(t, coding_encode_smaller(.Gzip, text[:], allocator, limit = &negative) == nil)
+	invalid, invalid_error := coding_encode_smaller(.Gzip, text[:], allocator, limit = &negative)
+	testing.expect(t, invalid == nil)
+	testing.expect_value(t, invalid_error, Error(General_Error.Invalid_Config))
 	testing.expect_value(t, coding_limit_active(&negative), 0)
 }
 
@@ -324,8 +377,8 @@ body_decoder_gzip_takes_several_members :: proc(t: ^testing.T) {
 	allocator := runtime.heap_allocator()
 	FIRST :: "the first member of a gzip body, "
 	SECOND :: "and the second member of the same body."
-	a := coding_encode_smaller(.Gzip, transmute([]u8)string(FIRST + FIRST + FIRST), allocator)
-	b := coding_encode_smaller(.Gzip, transmute([]u8)string(SECOND + SECOND + SECOND), allocator)
+	a, _ := coding_encode_smaller(.Gzip, transmute([]u8)string(FIRST + FIRST + FIRST), allocator)
+	b, _ := coding_encode_smaller(.Gzip, transmute([]u8)string(SECOND + SECOND + SECOND), allocator)
 	defer delete(a, allocator)
 	defer delete(b, allocator)
 	testing.expect(t, a != nil && b != nil)

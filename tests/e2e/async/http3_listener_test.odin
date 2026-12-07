@@ -403,7 +403,7 @@ h3e_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawpt
 					app.offered = true
 				}
 			}
-			encoded := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H3E_GZIP_TEXT), runtime.heap_allocator())
+			encoded, _ := async.coding_encode_smaller(.Gzip, transmute([]u8)string(H3E_GZIP_TEXT), runtime.heap_allocator())
 			if encoded == nil {
 				return .Done
 			}

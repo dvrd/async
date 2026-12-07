@@ -110,7 +110,8 @@ encode_smaller_decodes_through_body_decoder :: proc(t: ^testing.T) {
 	defer delete(input, runtime.heap_allocator())
 	for coding in ([]async.Coding{.Gzip, .Brotli}) {
 		for best in ([]bool{false, true}) {
-			encoded := async.coding_encode_smaller(coding, input, runtime.heap_allocator(), best)
+			encoded, encode_error := async.coding_encode_smaller(coding, input, runtime.heap_allocator(), best)
+			testing.expect_value(t, encode_error, nil)
 			defer delete(encoded, runtime.heap_allocator())
 			testing.expect(t, encoded != nil)
 			decoded, error := coding_decode(t, coding, encoded)

@@ -1021,9 +1021,11 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 		fmt.sbprintf(&plain, "line %d of a body worth compressing\n", i)
 	}
 	text := strings.to_string(plain)
-	gzip := coding_encode_smaller(.Gzip, transmute([]u8)text, allocator)
+	gzip, gzip_error := coding_encode_smaller(.Gzip, transmute([]u8)text, allocator)
+	testing.expect_value(t, gzip_error, nil)
 	defer delete(gzip, allocator)
-	brotli := coding_encode_smaller(.Brotli, transmute([]u8)text, allocator)
+	brotli, brotli_error := coding_encode_smaller(.Brotli, transmute([]u8)text, allocator)
+	testing.expect_value(t, brotli_error, nil)
 	defer delete(brotli, allocator)
 	if !testing.expect(t, len(gzip) > 0 && len(brotli) > 0) {
 		return

@@ -8,6 +8,7 @@ package async
 import "base:runtime"
 import "core:compress/deflate"
 import "core:mem"
+import "core:net"
 import "core:sync"
 import compress_api "compress"
 import http_api "http"
@@ -33,51 +34,80 @@ coding_negotiate :: proc(accept_encoding: string, offered := bit_set[Coding]{.Gz
 }
 
 // Encodes input whole with coding and returns the result in allocator, only if
-// it is smaller than input; nil otherwise, and for Identity, an empty input,
-// an input over CODING_ONE_SHOT_MAX_INPUT or any failure. best selects the
-// strongest level (for assets encoded once) over a quick one (per request).
-// The codec's scratch comes from allocator as well and is freed before the
-// call returns: up to about 3.2 MiB for Brotli and 530 KiB for gzip, so a
-// gauged or budgeted allocator, such as request_allocator, counts the whole
-// encoding. An arena keeps the scratch until it is reset. With limit the
-// call holds a place in it while it encodes, and returns nil when it is full.
-coding_encode_smaller :: proc(coding: Coding, input: []u8, allocator: mem.Allocator, best := false, limit: ^Coding_Limit = nil) -> []u8 {
-	if allocator.procedure == nil || len(input) == 0 || len(input) > CODING_ONE_SHOT_MAX_INPUT || coding == .Identity {
-		return nil
+// it is smaller than input. Three outcomes: (encoded, nil) when it is smaller;
+// (nil, nil) when there is nothing to send encoded, for Identity, an empty
+// input, an input over CODING_ONE_SHOT_MAX_INPUT or a result that is not
+// smaller, so the body goes out as it is; (nil, error) when it could not try:
+// General_Error.Invalid_Config for a zero allocator, .Capacity when limit is
+// full, the allocator's error when it refused the codec's scratch or the
+// result, net.Connection_Error.Invalid_Operation for a codec fault. best
+// selects the strongest level (for assets encoded once) over a quick one (per
+// request). The codec's scratch comes from allocator as well and is freed
+// before the call returns: up to about 3.2 MiB for Brotli and 530 KiB for
+// gzip, so a gauged or budgeted allocator, such as request_allocator, counts
+// the whole encoding. An arena keeps the scratch until it is reset. With limit
+// the call holds a place in it while it encodes.
+coding_encode_smaller :: proc(coding: Coding, input: []u8, allocator: mem.Allocator, best := false, limit: ^Coding_Limit = nil) -> (encoded: []u8, error: Error) {
+	if allocator.procedure == nil {
+		return nil, General_Error.Invalid_Config
 	}
 
-	if coding_limit_acquire(limit) != nil {
-		return nil
+	if len(input) == 0 || len(input) > CODING_ONE_SHOT_MAX_INPUT || coding == .Identity {
+		return nil, nil
+	}
+
+	if acquired := coding_limit_acquire(limit); acquired != nil {
+		return nil, acquired
 	}
 
 	defer coding_limit_release(limit)
 	scratch := allocator
 	packed: [dynamic]u8
-	failed: bool
+	defer delete(packed)
+	// A codec's allocator refusal is the allocator's own error (a budgeted
+	// scratch allocator refusing is the common case); any other codec error is
+	// a fault.
 	switch coding {
 	case .Brotli:
 		level := CODING_BROTLI_BEST if best else CODING_BROTLI_QUICK
-		failed = compress_api.brotli_compress(&packed, input, level, scratch) != nil
+
+		if failure := compress_api.brotli_compress(&packed, input, level, scratch); failure != nil {
+			if allocation, refused := failure.(runtime.Allocator_Error); refused {
+				return nil, allocation
+			}
+
+			return nil, net.Connection_Error.Invalid_Operation
+		}
 	case .Gzip:
 		level := CODING_GZIP_BEST if best else CODING_GZIP_QUICK
-		failed = deflate.compress_gzip(&packed, input, level, allocator = scratch) != nil
+
+		if failure := deflate.compress_gzip(&packed, input, level, allocator = scratch); failure != nil {
+			if allocation, refused := failure.(runtime.Allocator_Error); refused {
+				return nil, allocation
+			}
+
+			return nil, net.Connection_Error.Invalid_Operation
+		}
 	case .Identity:
-		return nil
+		return nil, nil
 	}
 
-	defer delete(packed)
-	if failed || len(packed) == 0 || len(packed) >= len(input) {
-		return nil
+	if len(packed) == 0 || len(packed) >= len(input) {
+		return nil, nil
 	}
 
-	result, error := make([]u8, len(packed), allocator)
+	result, allocation := make([]u8, len(packed), allocator)
 
-	if error != nil || raw_data(result) == nil {
-		return nil
+	if allocation != nil {
+		return nil, allocation
+	}
+
+	if raw_data(result) == nil {
+		return nil, mem.Allocator_Error.Out_Of_Memory
 	}
 
 	copy(result, packed[:])
-	return result
+	return result, nil
 }
 
 // The encoders a Coding_Limit admits at once when max_encoders is zero.

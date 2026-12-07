@@ -1185,7 +1185,7 @@ h2c_server_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request,
 	if !q.responded {
 		source := h2c_gzip_source()
 		defer delete(source, runtime.heap_allocator())
-		encoded := async.coding_encode_smaller(.Gzip, source, q.allocator)
+		encoded, _ := async.coding_encode_smaller(.Gzip, source, q.allocator)
 		method := http.Method.HEAD if request.method == "HEAD" else .GET
 		if encoded == nil || async.exchange_init(&q.x, method, {}, q.allocator) != nil {
 			return .Done
