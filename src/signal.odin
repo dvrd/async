@@ -25,26 +25,30 @@ Signal_State :: struct {
 // may be unregistered: signal_wake returns false until registration. The signal does not
 // extend either lifetime; signal_detach before freeing either, including failed group
 // publication. Detach synchronizes with any active signal_wake.
-signal_create :: proc(runtime: ^async_runtime.Runtime, task: ^async_runtime.Task) -> (Signal, bool) {
+signal_create :: proc(runtime: ^async_runtime.Runtime, task: ^async_runtime.Task) -> (Signal, Error) {
 	if runtime == nil || task == nil {
-		return {}, false
+		return {}, General_Error.Invalid_Config
 	}
 
 	allocator := rt.heap_allocator()
 	state, error := new(Signal_State, allocator)
 
-	if error != nil || state == nil {
-		return {}, false
+	if error != nil {
+		return {}, error
+	}
+
+	if state == nil {
+		return {}, mem.Allocator_Error.Out_Of_Memory
 	}
 
 	state.references, state.runtime, state.task, state.allocator = 1, runtime, task, allocator
 
-	return { state }, true
+	return { state }, nil
 }
 
-signal_retain :: proc(source: Signal) -> (Signal, bool) {
+signal_retain :: proc(source: Signal) -> (Signal, Error) {
 	if source._state == nil {
-		return {}, false
+		return {}, .Not_Initialized
 	}
 
 	state := source._state
@@ -53,7 +57,7 @@ signal_retain :: proc(source: Signal) -> (Signal, bool) {
 	state.references += 1
 	sync.unlock(&state.mu)
 
-	return source, true
+	return source, nil
 }
 
 // Bounded notification only: no user callback executes under this mutex. The

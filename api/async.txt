@@ -1060,10 +1060,10 @@ stable	server_resume	proc	proc(s: ^Server) -> Resume_Result
 stable	server_shutdown	proc	proc(s: ^Server, deadline: Deadline)
 stable	shutdown	alias	rt.shutdown
 stable	shutdown	target	proc(r: ^Runtime)
-stable	signal_create	proc	proc(runtime: ^async_runtime.Runtime, task: ^async_runtime.Task) -> (Signal, bool)
+stable	signal_create	proc	proc(runtime: ^async_runtime.Runtime, task: ^async_runtime.Task) -> (Signal, Error)
 stable	signal_detach	proc	proc(source: Signal)
 stable	signal_release	proc	proc(owner: ^Signal)
-stable	signal_retain	proc	proc(source: Signal) -> (Signal, bool)
+stable	signal_retain	proc	proc(source: Signal) -> (Signal, Error)
 stable	signal_wake	proc	proc(source: Signal) -> bool
 stable	spawn	alias	rt.spawn
 stable	spawn	target	proc(r: ^Runtime, task: ^Task) -> Error

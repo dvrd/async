@@ -741,9 +741,9 @@ server_release_waits_for_a_shutdown_in_progress :: proc(t: ^testing.T) {
 	s := &p.s
 	s._self, s._allocator = s, context.allocator
 	s._connections = make([dynamic]^Server_Connection, context.allocator)
-	created: bool
-	s._signal, created = signal_create(&p.r, &p.task)
-	testing.expect(t, created)
+	signal_error: Error
+	s._signal, signal_error = signal_create(&p.r, &p.task)
+	testing.expect_value(t, signal_error, nil)
 
 	// The shutdown's caller, between its flag and its wake.
 	testing.expect(t, any_thread_enter(&s._gate), "a live server lets a shutdown in")

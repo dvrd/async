@@ -58,12 +58,11 @@ deferred_begin :: proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error {
 		return allocation
 	}
 
-	s, created := signal_create(r, task)
+	s, signal_error := signal_create(r, task)
 
-	if !created {
-		// Its arguments were checked above: what is left is its allocation.
+	if signal_error != nil {
 		free(state, runtime.heap_allocator())
-		return runtime.Allocator_Error.Out_Of_Memory
+		return signal_error
 	}
 
 	state.references = 1
@@ -83,10 +82,10 @@ deferred_producer :: proc(d: ^Deferred) -> (Deferred_Producer, Error) {
 		return {}, .Not_Initialized
 	}
 
-	retained, ok := signal_retain(d._signal)
+	retained, retain_error := signal_retain(d._signal)
 
-	if !ok {
-		return {}, .Not_Initialized
+	if retain_error != nil {
+		return {}, retain_error
 	}
 
 	intrinsics.atomic_add(&d._state.references, 1)

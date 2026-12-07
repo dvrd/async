@@ -69,13 +69,13 @@ prepared_signal_group_survives_all_three_real_target_retirement_paths :: proc(t:
 				on_done = prepared_group_done,
 			}
 
-			prepared, ok := signal_create(runtime, &owner.task)
-			assert(ok)
+			prepared, signal_error := signal_create(runtime, &owner.task)
+			assert(signal_error == nil)
 			owner.notice = prepared
 			testing.expect(t, !signal_wake(prepared))
 			producer: Prepared_Group_Producer
-			producer.notice, ok = signal_retain(prepared)
-			assert(ok)
+			producer.notice, signal_error = signal_retain(prepared)
+			assert(signal_error == nil)
 			worker := thread.create_and_start_with_poly_data(&producer, prepared_group_produce)
 			assert(worker != nil)
 			started := time.tick_now()
@@ -147,8 +147,8 @@ prepared_signals_remain_caller_owned_after_atomic_group_rejection :: proc(t: ^te
 	members := [2]^async_runtime.Task{&tasks[0], &tasks[1]}
 
 	for member, i in members {
-		value, ok := signal_create(&runtime, member)
-		assert(ok)
+		value, signal_error := signal_create(&runtime, member)
+		assert(signal_error == nil)
 		notices[i] = value
 		testing.expect(t, !signal_wake(value))
 	}
@@ -201,8 +201,8 @@ prepared_signal_wake_before_suspension_and_repeated_detach_stay_compatible :: pr
 		) {value := cast(^Signal_State)data; signal_detach(value.notice); intrinsics.atomic_store(&value.done, 1)},
 	}
 
-	value, ok := signal_create(&runtime, &state.task)
-	assert(ok)
+	value, signal_error := signal_create(&runtime, &state.task)
+	assert(signal_error == nil)
 	state.notice = value
 	testing.expect(t, !signal_wake(value))
 	members := [1]^async_runtime.Task{&state.task}
@@ -217,4 +217,36 @@ prepared_signal_wake_before_suspension_and_repeated_detach_stay_compatible :: pr
 	testing.expect(t, !signal_wake(value))
 	signal_release(&state.notice)
 	assert(async_runtime.destroy(&runtime) == nil)
+}
+
+@(test)
+signal_create_refuses_a_nil_runtime_or_task :: proc(t: ^testing.T) {
+	task: async_runtime.Task
+	_, error := signal_create(nil, &task)
+	testing.expect_value(t, error, Error(General_Error.Invalid_Config))
+
+	runtime: async_runtime.Runtime
+	_, error = signal_create(&runtime, nil)
+	testing.expect_value(t, error, Error(General_Error.Invalid_Config))
+}
+
+@(test)
+signal_retain_of_a_zero_signal_is_not_initialized :: proc(t: ^testing.T) {
+	retained, error := signal_retain(Signal{})
+	testing.expect_value(t, error, Error(.Not_Initialized))
+	testing.expect_value(t, retained._state, nil)
+}
+
+@(test)
+signal_create_and_retain_succeed_with_a_nil_error :: proc(t: ^testing.T) {
+	runtime: async_runtime.Runtime
+	task: async_runtime.Task
+	created, create_error := signal_create(&runtime, &task)
+	testing.expect_value(t, create_error, nil)
+	testing.expect(t, created._state != nil)
+	retained, retain_error := signal_retain(created)
+	testing.expect_value(t, retain_error, nil)
+	signal_detach(created)
+	signal_release(&retained)
+	signal_release(&created)
 }

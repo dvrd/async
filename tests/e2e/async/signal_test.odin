@@ -60,12 +60,12 @@ concurrent_producer_survives_real_owner_and_runtime_free :: proc(t: ^testing.T) 
 		}
 
 		assert(async.spawn(runtime, &owner.task) == nil)
-		s, ok := async.signal_create(runtime, &owner.task)
-		assert(ok)
+		s, signal_error := async.signal_create(runtime, &owner.task)
+		assert(signal_error == nil)
 		owner.signal = s
 		producer: Producer
-		producer.signal, ok = async.signal_retain(s)
-		assert(ok)
+		producer.signal, signal_error = async.signal_retain(s)
+		assert(signal_error == nil)
 		worker := thread.create_and_start_with_poly_data(&producer, produce)
 		assert(worker != nil)
 		start := time.tick_now()
@@ -125,8 +125,8 @@ wake_before_waiting_is_coalesced_without_losing_delivery :: proc(t: ^testing.T) 
 	}
 
 	assert(async.spawn(&runtime, &task) == nil)
-	s, ok := async.signal_create(&runtime, &task)
-	assert(ok)
+	s, signal_error := async.signal_create(&runtime, &task)
+	assert(signal_error == nil)
 	owner.signal = s
 	assert(async.start(&runtime) == nil)
 	assert(async.wait_idle(&runtime) == nil)

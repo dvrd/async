@@ -415,15 +415,14 @@ h3_server_begin :: proc(l: ^H3_Server, task: ^Task, config: H3_Server_Config, ha
 		return error_from_runtime(adopt_error)
 	}
 
-	created: bool
-	l._signal, created = signal_create(l._runtime, task)
-	if !created {
+	signal_error: Error
+	l._signal, signal_error = signal_create(l._runtime, task)
+	if signal_error != nil {
 		http3.listener_close(&l._live)
 		_ = close(adopted)
 		delete(l._records)
 		l^ = {}
-		// Its arguments are valid here: what is left is its allocation.
-		return mem.Allocator_Error.Out_Of_Memory
+		return signal_error
 	}
 
 	l._watch = adopted

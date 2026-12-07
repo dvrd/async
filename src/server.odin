@@ -414,14 +414,12 @@ server_begin :: proc(s: ^Server, task: ^Task, config: Server_Config, handler: Ha
 
 	s._alpn, s._alpn_count = server_alpn(settings.protocols)
 	s._connections = make([dynamic]^Server_Connection, settings.allocator)
-	created: bool
-	s._signal, created = signal_create(r, task)
-	if !created {
+	signal_error: Error
+	s._signal, signal_error = signal_create(r, task)
+	if signal_error != nil {
 		delete(s._connections)
 		s^ = {}
-		// signal_create's arguments are valid here: what is left is its
-		// allocation.
-		return mem.Allocator_Error.Out_Of_Memory
+		return signal_error
 	}
 
 	s._self = s
@@ -2026,9 +2024,9 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 		on_done   = server_connection_done,
 	}
 
-	retained, ok := signal_retain(s._signal)
+	retained, retain_error := signal_retain(s._signal)
 
-	if !ok {
+	if retain_error != nil {
 		net.close(socket)
 		server_handshake_release(conn)
 		free(conn, s._allocator)

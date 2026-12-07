@@ -1548,12 +1548,12 @@ h2_driver_init :: proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_D
 	}
 
 	d.engine_ready = true
-	ok: bool
-	d.signal, ok = signal_create(d.runtime, task)
-	if !ok {
+	signal_error: Error
+	d.signal, signal_error = signal_create(d.runtime, task)
+	if signal_error != nil {
 		_ = http2.connection_destroy(&d.engine)
 		h2_driver_free(d)
-		return mem.Allocator_Error.Out_Of_Memory
+		return signal_error
 	}
 
 	now := deadline_after(d.runtime, 0)
