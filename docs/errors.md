@@ -11,7 +11,8 @@
 
 The root package (`shared:async`, `src/*.odin`) returns one `Error` from
 every facade: transport, HTTP/1.1, HTTP/2, HTTP/3, websocket, the unified
-server and client, coding, exchanges and deferred work.
+server and client, coding, exchanges, deferred work, the offload pool and
+signals.
 
 ```odin
 // shared:async/runtime
@@ -132,6 +133,14 @@ most specific cause behind it (section 2), the third column.
 | 19 | Invalid peer data (a malformed frame or head, a framing conflict, a coding error, a truncated body, a bad handshake answer) | `net.Connection_Error.Protocol_Failed` | the HTTP-level reason (`HTTP_Error`), the decoder's (`Coding_Decode_Error`), the HTTP/2 engine's (`H2_Error_Code` of the violation, `HTTP2_Error`) or the upgrade's (`WS_Upgrade_Error`) |
 | 20 | Transport or system failure | core:net's cause as it reported it (`net.Dial_Error.Network_Unreachable`, `net.TCP_Recv_Error.Connection_Reset`, ...) / the `Platform_Error` | the same |
 | 21 | Internal contract fault (a bridge fault, a capsule refusing what the facade built) | the `net.Connection_Error` naming the fault (`Invalid_Connection`, `Invalid_Operation`, `Invalid_Count`) | the same |
+
+The offload pool's refusals follow the table: a full pool, the abandoned
+limit and an exhausted pool identity are `.Capacity` (row 7), a budget's
+refusal `.Capacity` (row 8), a stale handle `.Not_Initialized`, join or
+destroy out of order `.Wrong_Phase`, a submit after shutdown `.Handle_Closed`,
+a deadline already past `.Deadline_Exceeded`, and a blocking call from a
+worker or a pool callback `.Would_Deadlock`, as the runtime's `run` reports
+it. `offload_stats` tells the `.Capacity` causes apart.
 
 `.Pending` keeps its runtime meaning everywhere: not ready yet, return
 `.Waiting` and the named wake runs you again. A facade that cannot arm a wake
@@ -270,6 +279,14 @@ accessor of its own, named for the fact:
 | `Server_Request` | `request_failure(r)`: why `request_reset` is true | |
 | `Body_Encoder` | `body_encoder_failure(e)` | |
 
+The client handles keep their failure as a record, `Client_Failure_Detail`,
+`H2_Failure_Detail` and `H3_Failure_Detail`: the terminal `Error` beside each
+layer's reason. `client_exchange_detail`, `h2_exchange_detail`,
+`h3_exchange_detail` and `h3_tunnel_detail` return it (zero when there is
+none; `name` is the accessor's own name for the task check), and
+`*_failure_cause` picks the cause out of it. They are internal-tier helpers
+behind `*_failure`, `*_peer_code` and `*_not_processed`; a host reads those.
+
 ## 3. The capsules' errors at the root
 
 A capsule reports an error as Odin's own packages do: one union per package,
@@ -324,7 +341,7 @@ translates it (`http_cause`, `http2_cause`, `tls_cause`,
 
 A procedure the root declares returns `Error`. An alias of a capsule's
 procedure (`budget_*`, `owned_*`, `http_url_parse`, `cert_pool_*`,
-`certificate_*`, `offload_*`, ...) keeps its capsule's types, as section 1 of
+`certificate_*`, ...) keeps its capsule's types, as section 1 of
 docs/naming.md keeps their verbs; each such union has a root name.
 
 ### The TLS error is one union
@@ -815,6 +832,9 @@ Approved at step 1 of plan 036 (review of commit 83a5f1c).
 | D9 | `signal_api.create` and `http3.listener_listen` return bools | Map to the closest row now; the capsule changes are a finding for their owner, not made here. |
 
 The signature changes of section 6.9 are approved as listed.
+
+D4 was reversed by plan 098: `Offload_Error` is gone; the pool returns `Error`
+(section 1).
 
 ## 8. How plan 036 applied it
 
