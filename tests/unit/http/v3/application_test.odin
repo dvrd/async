@@ -419,7 +419,7 @@ build_flight :: proc(t: ^testing.T) -> ^Flight {
 	defer tls.quic_handshake_keys_clear(&hs)
 	testing.expect(t, he == nil)
 	ee_storage: [64]u8
-	groups := [?]u8{0x00, 0x0a, 0x00, 0x02, 0x00, 0x1d}
+	groups := [?]u8{0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d}
 	ee := flight_extensions(ee_storage[:], f.params[:], groups[:])
 	cert_storage: [1024]u8
 	cert := flight_certificate(cert_storage[:])

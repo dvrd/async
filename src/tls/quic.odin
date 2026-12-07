@@ -950,6 +950,11 @@ quic_scan_extensions :: proc(data, parameters: []u8, offer: bool, allow_early: b
 			}
 
 			have_alpn = true
+		case:
+			// A ClientHello's unknown extensions are ignored; the server's are not.
+			if !offer && !quic_encrypted_extension_allowed(kind, payload) {
+				return .Unsolicited_Extension
+			}
 		}
 	}
 
@@ -962,6 +967,21 @@ quic_scan_extensions :: proc(data, parameters: []u8, offer: bool, allow_early: b
 	}
 
 	return {}
+}
+
+// What a server may put in EncryptedExtensions besides the transport
+// parameters, ALPN and early_data, as encrypted_extensions_decode allows
+// it over TCP: an empty server_name acknowledgement and a well-formed
+// supported_groups (RFC 8446 section 4.2).
+quic_encrypted_extension_allowed :: proc(kind: u16, payload: []u8) -> bool {
+	switch kind {
+	case u16(Extension_Type.Server_Name):
+		return len(payload) == 0
+	case u16(Extension_Type.Supported_Groups):
+		return len(payload) >= 4 && len(payload) % 2 == 0 && int(hello_u16(payload, 0)) == len(payload) - 2
+	}
+
+	return false
 }
 
 quic_alpn_exact_h3 :: proc(payload: []u8, offer: bool) -> Error {

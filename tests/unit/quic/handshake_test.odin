@@ -569,7 +569,7 @@ quic_transcript_authentication_discards_keys :: proc(t: ^testing.T) {
 	testing.expect_value(t, big_err, tls.Error(tls.General_Error.Limit_Exceeded))
 
 	ee_storage: [64]u8
-	groups := [?]u8{0x00, 0x0a, 0x00, 0x02, 0x00, 0x1d}
+	groups := [?]u8{0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d}
 	ee := protect_extensions(ee_storage[:], 8, params[:], groups[:])
 	cert_storage: [1024]u8
 	cert := protect_certificate_message(cert_storage[:])

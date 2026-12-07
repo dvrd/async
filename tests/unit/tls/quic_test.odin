@@ -320,6 +320,45 @@ quic_encrypted_extensions_without_h3_is_no_application_protocol :: proc(t: ^test
 	testing.expect_value(t, failure, Error(Protocol_Error.No_Application_Protocol))
 }
 
+// A server's EncryptedExtensions carries only what the client may accept:
+// transport parameters, ALPN, early_data, an empty server_name and a
+// well-formed supported_groups (RFC 8446 section 4.2). Anything else is
+// refused, where a ClientHello's unknown extensions are ignored.
+@(test)
+quic_encrypted_extensions_refuse_unrequested_extensions :: proc(t: ^testing.T) {
+	params := []u8{0x0f, 0x00}
+	ee :: proc(dst: []u8, params: []u8, extra: []u8) -> []u8 {
+		at := 6
+		dst[at], dst[at + 1], dst[at + 2], dst[at + 3] = 0, 57, 0, u8(len(params))
+		at += 4
+		at += copy(dst[at:], params)
+		alpn := []u8{0, 3, 2, 'h', '3'}
+		dst[at], dst[at + 1], dst[at + 2], dst[at + 3] = 0, 16, 0, u8(len(alpn))
+		at += 4
+		at += copy(dst[at:], alpn)
+		at += copy(dst[at:], extra)
+		dst[0] = 8
+		dst[1], dst[2], dst[3] = 0, 0, u8(at - 4)
+		dst[4], dst[5] = 0, u8(at - 6)
+		return dst[:at]
+	}
+	buf: [96]u8
+	testing.expect_value(t, quic_encrypted_extensions_policy(ee(buf[:], params, nil), params), nil)
+	testing.expect_value(t, quic_encrypted_extensions_policy(ee(buf[:], params, {0, 0, 0, 0}), params), nil)
+	testing.expect_value(t, quic_encrypted_extensions_policy(ee(buf[:], params, {0, 10, 0, 4, 0, 2, 0, 0x1d}), params), nil)
+
+	failure := quic_encrypted_extensions_policy(ee(buf[:], params, {0, 43, 0, 2, 0x03, 0x04}), params)
+	testing.expect_value(t, failure, Error(Hello_Error.Unsolicited_Extension))
+	testing.expect_value(t, quic_crypto_error(quic_secret_error(failure)), u64(0x128))
+
+	failure = quic_encrypted_extensions_policy(ee(buf[:], params, {0xfa, 0xfa, 0, 0}), params)
+	testing.expect_value(t, failure, Error(Hello_Error.Unsolicited_Extension))
+	failure = quic_encrypted_extensions_policy(ee(buf[:], params, {0, 0, 0, 1, 0}), params)
+	testing.expect_value(t, failure, Error(Hello_Error.Unsolicited_Extension))
+	failure = quic_encrypted_extensions_policy(ee(buf[:], params, {0, 10, 0, 3, 0, 1, 0}), params)
+	testing.expect_value(t, failure, Error(Hello_Error.Unsolicited_Extension))
+}
+
 // The first ClientHello of the QUIC client, as the HTTP/3 client builds it
 // before quic_transport_parameters: X25519, P-256 and P-384 listed, one
 // X25519 share, no legacy session id (RFC 9001 section 8.4).
