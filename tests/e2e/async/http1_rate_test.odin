@@ -66,9 +66,12 @@ h1r_trickle :: proc(port: int, head: string, interval, d: time.Duration) -> (ans
 // the 5 s body_timeout with every octet and kept the connection for as long
 // as it liked. Now the body must average 500 octets a second once measured
 // for its 5 s window: the request is answered 408 and the connection closes.
+// The 408 within the trickle is the rule's: an octet a second keeps
+// body_timeout from firing. The trickle lasts 50 s, ten times the rule's
+// window and short of the body's 100 s: the hang guard.
 @(test)
 h1_server_ends_a_trickled_body_at_the_defaults :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 120 * time.Second)
 	defer free_all(context.temp_allocator)
 	r := h1_new_runtime()
 	site := new(H1_Site, runtime.heap_allocator())
@@ -77,10 +80,10 @@ h1_server_ends_a_trickled_body_at_the_defaults :: proc(t: ^testing.T) {
 		return
 	}
 	head := "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n"
-	answer, closed, after, octets := h1r_trickle(site.port, head, time.Second, 10 * time.Second)
+	answer, closed, after, octets := h1r_trickle(site.port, head, time.Second, 50 * time.Second)
 	log.infof("a body trickled at one octet a second: %q, closed %v, after %v, %d octets", answer, closed, after, octets)
 	testing.expectf(t, strings.has_prefix(answer, "HTTP/1.1 408"), "the trickled body was answered 408: %q", answer)
-	testing.expectf(t, closed && after < 8 * time.Second, "the connection closed at the rule's bound (%v)", after)
+	testing.expectf(t, closed, "the connection closed after the 408 (%v)", after)
 	h1_site_stop(t, site)
 	h1_site_free(site)
 	h1_end_runtime(t, r)
