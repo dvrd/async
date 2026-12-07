@@ -312,3 +312,23 @@ server_gauge_counts_a_streams_staging :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, sync.atomic_load(&gauge.bytes), i64(0))
 }
+
+// A read the TLS engine refuses because its transport closed is the Stream's
+// .Handle_Closed, as for a refused write, not core:net's raw Closed.
+@(test)
+stream_tls_submit_read_maps_a_refused_read_as_the_stream_does :: proc(t: ^testing.T) {
+	engine := new(tls_api.Async_Conn)
+	defer free(engine)
+	engine.initialized = true
+	engine.transport_closed = true
+	tls := new(Stream_TLS)
+	defer free(tls)
+	tls.client = engine
+	tls.staging = make([]u8, 16)
+	defer delete(tls.staging)
+	tls.read.callback = proc(operation: ^net.Async_Operation) {}
+	s: Stream
+	s._tls = tls
+	testing.expect_value(t, stream_tls_submit_read(&s), Error(.Handle_Closed))
+	testing.expect_value(t, tls.read_error, net.Network_Error(net.Connection_Error.Closed))
+}

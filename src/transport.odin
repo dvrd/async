@@ -1477,7 +1477,8 @@ stream_tls_submit_read :: proc(s: ^Stream) -> Error {
 
 	if error := net.async_read(stream_engine(s), &t.read, t.staging); error != nil {
 		t.read_error = error
-		return error_from_net(error)
+		stream_note_tls(s)
+		return stream_net_error(s, error)
 	}
 
 	t.read_started = true
