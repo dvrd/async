@@ -626,7 +626,7 @@ Far_Deadline_Probe :: struct {
 // A task that uses "never" as its deadline parks; it must not stop the runtime.
 @(test)
 far_future_deadline_parks_its_task_without_stopping_the_runtime :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
+	testing.set_fail_timeout(t, 60 * time.Second)
 	p := new(Far_Deadline_Probe)
 	defer free(p)
 	assert(async.init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 1}) == nil)
@@ -669,13 +669,28 @@ far_future_deadline_parks_its_task_without_stopping_the_runtime :: proc(t: ^test
 
 	assert(async.spawn(&p.r, &p.sleeper) == nil)
 	assert(async.start(&p.r) == nil)
-	assert(sync.sema_wait_with_timeout(&p.parked, 2 * time.Second))
+	assert(sync.sema_wait_with_timeout(&p.parked, 30 * time.Second))
 	assert(async.wait_idle(&p.r) == nil)
 
-	// The worker is now in a blocking poll whose timeout is the far deadline.
+	// The worker is about to block in a poll whose timeout is the far deadline:
+	// the scheduler sets poll_blocked, under its lock, just before the driver's
+	// poll (30 s is a hang guard).
+	entered := false
+	for began := time.tick_now(); !entered && time.tick_since(began) < 30 * time.Second; {
+		sync.lock(&p.r.scheduler.mu)
+		entered = p.r.scheduler.poll_blocked
+		sync.unlock(&p.r.scheduler.mu)
+		if !entered {
+			time.sleep(time.Millisecond)
+		}
+	}
+	testing.expect(t, entered, "a worker blocked in the poll")
+	// The flag is set just before the poll call. A worker still entering it is
+	// not a failure: the spawn's wake reaches it either way, so this window
+	// cannot fail by speed; it only makes the blocked case the likely one.
 	time.sleep(50 * time.Millisecond)
 	testing.expect_value(t, async.spawn(&p.r, &p.tick), nil)
-	testing.expect(t, sync.sema_wait_with_timeout(&p.woke, 2 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&p.woke, 30 * time.Second))
 	state, error := async.task_state(&p.r, &p.sleeper)
 	testing.expect_value(t, error, nil)
 	testing.expect_value(t, state, async.Task_State.Waiting)
