@@ -3324,7 +3324,7 @@ internal	h2_exchange_client	proc	proc(x: ^H2_Exchange) -> (^H2_Client, Error)
 internal	h2_exchange_close	proc	proc(x: ^H2_Exchange)
 internal	h2_exchange_decode	proc	proc(x: ^H2_Exchange, d: ^H2_Driver, buffer: []u8) -> (int, Error)
 internal	h2_exchange_destroy	proc	proc(x: ^H2_Exchange)
-internal	h2_exchange_detail	proc	proc(x: ^H2_Exchange, name: string) -> (H2_Failure_Detail, bool)
+internal	h2_exchange_detail	proc	proc(x: ^H2_Exchange, name: string) -> H2_Failure_Detail
 internal	h2_exchange_end	proc	proc(c: ^H2_Client, x: ^H2_Exchange, trailers: []http.Header) -> Error
 internal	h2_exchange_fail	proc	proc(x: ^H2_Exchange, error: Error, failure: H2_Failure_Detail, reset: bool)
 internal	h2_exchange_failure	proc	proc(x: ^H2_Exchange) -> Error

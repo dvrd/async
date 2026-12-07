@@ -1294,7 +1294,7 @@ client_exchange_detail :: proc(x: ^Client_Exchange, name: string) -> Client_Fail
 		}
 	case .H2:
 		failure.protocol = .H2
-		failure.h2, _ = h2_exchange_detail(&x._h2, name)
+		failure.h2 = h2_exchange_detail(&x._h2, name)
 		failure.http, failure.decode, failure.budget = failure.h2.http, failure.h2.decode, failure.h2.budget
 		if failure.error == nil {
 			failure.error = failure.h2.error

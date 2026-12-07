@@ -532,3 +532,15 @@ h2_client_sent_code_is_the_code_of_its_own_goaway :: proc(t: ^testing.T) {
 	invalid: H2_Client
 	testing.expect_value(t, h2_client_sent_code(&invalid), u32(0))
 }
+
+@(test)
+h2_exchange_detail_of_nothing_is_the_zero_record :: proc(t: ^testing.T) {
+	detail := h2_exchange_detail(nil, "t")
+	testing.expect_value(t, detail.error, nil)
+	testing.expect_value(t, detail.peer_code, u32(0))
+	testing.expect(t, !detail.not_processed)
+	testing.expect_value(t, h2_failure_cause(detail), nil)
+	testing.expect_value(t, h2_exchange_failure(nil), nil)
+	testing.expect_value(t, h2_exchange_peer_code(nil), u32(0))
+	testing.expect(t, !h2_exchange_not_processed(nil))
+}

@@ -1129,51 +1129,41 @@ h2_exchange_sent :: proc(x: ^H2_Exchange) -> (on_wire: bool, response_started: b
 // RST_STREAM). nil while it has not failed; valid until h2_exchange_destroy.
 // After a begin that refused a ws or wss URL, that refusal.
 h2_exchange_failure :: proc(x: ^H2_Exchange) -> Error {
-	failure, ok := h2_exchange_detail(x, "h2_exchange_failure")
-
-	if !ok {
-		return nil
-	}
-
-	return h2_failure_cause(failure)
+	return h2_failure_cause(h2_exchange_detail(x, "h2_exchange_failure"))
 }
 
 // The HTTP/2 error code of the server's RST_STREAM or GOAWAY that ended the
 // exchange (an H2_Error_Code), zero when neither did.
 h2_exchange_peer_code :: proc(x: ^H2_Exchange) -> u32 {
-	failure, _ := h2_exchange_detail(x, "h2_exchange_peer_code")
-
-	return failure.peer_code
+	return h2_exchange_detail(x, "h2_exchange_peer_code").peer_code
 }
 
 // True when the server did not process the request (a GOAWAY below its id, or
 // REFUSED_STREAM): it may be retried on another connection.
 h2_exchange_not_processed :: proc(x: ^H2_Exchange) -> bool {
-	failure, _ := h2_exchange_detail(x, "h2_exchange_not_processed")
-
-	return failure.not_processed
+	return h2_exchange_detail(x, "h2_exchange_not_processed").not_processed
 }
 
-h2_exchange_detail :: proc(x: ^H2_Exchange, name: string) -> (H2_Failure_Detail, bool) {
+h2_exchange_detail :: proc(x: ^H2_Exchange, name: string) -> H2_Failure_Detail {
 	if x == nil {
-		return {}, false
+		return {}
 	}
 
 	if x._self != x {
 		// A begin that refused the request keeps why; a zero x has nothing.
 		failure := x._failure
 		failure.error = x._error
-		return failure, true
+		return failure
 	}
 
 	if c := x._client; c != nil && c._self == c && !owner_or_idle(c._driver.task, name) {
-		return {}, false
+		return {}
 	}
 
 	failure := x._failure
 	failure.error = x._error
 
-	return failure, true
+	return failure
 }
 
 // Opens an extended CONNECT stream (RFC 8441) for protocol, such as
