@@ -1421,6 +1421,10 @@ response_trailers :: proc(w: ^Server_Response, trailers: []HTTP_Header) -> Error
 // policy and initialises out as a server session with config: ws_accept_h1,
 // ws_accept_h2 or ws_accept_h3.
 //
+// config.events.on_message is required: the handler is not called while the
+// session runs, so nothing would take a held message (pull mode). A nil one
+// is .Invalid_Config.
+//
 // The handler then keeps returning .Waiting; the session runs on the task that
 // owns the request (over HTTP/1.1 the connection binds it to the Stream once
 // the 101 is out). Once request_closed (the session ended, or the request was
@@ -1440,7 +1444,7 @@ ws_accept :: proc(
 	out: ^WS_Session,
 	config: WS_Session_Config,
 ) -> Error {
-	if r == nil || w == nil || out == nil || r != &w._request {
+	if r == nil || w == nil || out == nil || r != &w._request || config.events.on_message == nil {
 		return General_Error.Invalid_Config
 	}
 

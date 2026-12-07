@@ -108,6 +108,8 @@ US_App :: struct {
 	ws_refused:  int,
 	// What response_trailers returned for /trailers, per protocol.
 	trailer_error: [async.Protocol]async.Error,
+	// What ws_accept returned for a config without on_message, per protocol.
+	ws_config_error: [async.Protocol]async.Error,
 	// What request_failure returned on a handler's closing call, per
 	// protocol, and how many closing calls recorded one (the count is
 	// stored last, so it is the flag to wait on).
@@ -2252,6 +2254,65 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 		testing.expectf(t, us_count(&app.cancelled, p) == 1, "%v: exchange_cancel ended it", p)
 		testing.expectf(t, us_count(&app.resets, p) == 1, "%v: the server saw one reset", p)
 		testing.expectf(t, app.failure[p] == .Host_Cancelled, "%v: request_failure after the handler's cancel: %v", p, app.failure[p])
+	}
+}
+
+// Calls ws_accept with a config that has no on_message, records what it
+// returned and answers a plain 200.
+uw_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	app := cast(^US_App)user
+	if async.request_closed(r) {
+		return .Done
+	}
+	session: async.WS_Session
+	protocol := async.request_protocol(r)
+	app.ws_config_error[protocol] = async.ws_accept(r, w, {}, &session, {})
+	async.response_text(w, 200, "ok")
+	return .Done
+}
+
+// ws_accept refuses a session config without on_message on every protocol:
+// the unified server never calls the handler while a session runs, so a
+// pull-mode session would take one message and stall for good.
+@(test)
+server_ws_accept_without_on_message_is_invalid_config :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	site.app.handler = uw_handler
+	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.H2}},
+		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+	}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/x", timeout = 5 * time.Second},
+		{client = 1, method = .GET, path = "/x", timeout = 5 * time.Second},
+		{client = 2, method = .GET, path = "/x", timeout = 5 * time.Second},
+	}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	protocols := [?]async.Protocol{.HTTP1, .H2, .H3}
+	for &j in jobs {
+		p := protocols[j.client]
+		testing.expectf(t, j.error == nil && j.status == 200, "%v: the plain answer arrives: %v, status %d", p, j.error, j.status)
+	}
+	uc_free(&run)
+	uc_site_stop(t, site)
+	for p in protocols {
+		testing.expect_value(t, site.app.ws_config_error[p], async.Error(async.General_Error.Invalid_Config))
 	}
 }
 

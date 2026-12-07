@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### `ws_accept` requires `on_message`
+
+A `WS_Session_Config` without `events.on_message` selects pull mode: the session holds each message until `ws_session_message_next` takes it and reads nothing more meanwhile. Under the unified server nobody can take it, because the handler is not called while the session runs, so the session took one message and then stalled for good, holding its connection (HTTP/1.1) or its stream and connection slot (HTTP/2, HTTP/3). `ws_accept` now returns `.Invalid_Config` for such a config on every protocol, before it touches the request. The standalone `ws_accept_h1`, `ws_accept_h2` and `ws_accept_h3` still allow pull mode for a host that steps the session itself. **Hosts check:** nothing to change for Saba (it does not use `Server`) or surf (it does not call `ws_accept`); a host that passed no `on_message` sets one.
+
 ### A full handshake cap gives up a silent TCP handshake
 
 At a full `Server_Config.max_handshakes` a new TCP connection was closed at accept and a new HTTP/3 Initial refused, while a connection that sent nothing held its slot until `handshake_timeout` (10 s by default). About 13 silent connections a second from one host kept every TLS and HTTP/3 client out. Now a newcomer at the full cap takes the slot of the oldest TCP handshake that has held it for `SERVER_HANDSHAKE_EVICT_QUIET` (1 s) without a complete TLS record from its client, and that connection is closed. A client whose ClientHello arrived is never chosen, nor an HTTP/3 handshake. The cap, its default (`SERVER_DEFAULT_HANDSHAKES`, 128), `max_connections_per_address` (off by default) and the `memory_limit` refusal, which still comes first, are unchanged. **Hosts check:** nothing to change; a host behind no proxy still sets `max_connections_per_address` to bound one address.

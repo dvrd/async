@@ -465,7 +465,31 @@ server_websocket_settings_and_arguments :: proc(t: ^testing.T) {
 	record = {
 		_via = Server_H2{nil, &h2},
 	}
-	testing.expect_value(t, ws_accept(&record, cast(^Server_Response)&record, {}, &session, {}), .Handle_Closed)
+	config := WS_Session_Config {
+		events = {on_message = ws_unit_on_message},
+	}
+	testing.expect_value(t, ws_accept(&record, cast(^Server_Response)&record, {}, &session, config), .Handle_Closed)
+}
+
+ws_unit_on_message :: proc(session: ^WS_Session, message: ^WS_Message, user: rawptr) {}
+
+// A session without on_message would take one message and stall under the
+// unified server, so ws_accept refuses it before it looks at the request.
+@(test)
+ws_accept_refuses_a_config_without_on_message :: proc(t: ^testing.T) {
+	session: WS_Session
+	h2 := H2_Request {
+		closed = true,
+	}
+	record := Server_Request {
+		_via = Server_H2{nil, &h2},
+	}
+	response := cast(^Server_Response)&record
+	testing.expect_value(t, ws_accept(&record, response, {}, &session, {}), General_Error.Invalid_Config)
+	config := WS_Session_Config {
+		events = {on_message = ws_unit_on_message},
+	}
+	testing.expect_value(t, ws_accept(&record, response, {}, &session, config), .Handle_Closed)
 }
 
 // request_failure says why request_reset is true (docs/errors.md, D3): zero
