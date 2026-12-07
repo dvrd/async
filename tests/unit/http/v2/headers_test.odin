@@ -316,7 +316,7 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 			{max_fields = 0, max_list_bytes = 0},
 		}) {
 		_, error := headers_validate(simple[:], .Response, option)
-		testing.expect_value(t, error, HTTP2_Error.Limit_Exceeded)
+		testing.expect_value(t, error, HTTP2_Error.Header_Section_Oversized)
 	}
 
 	_, e = headers_validate(simple[:], .Response, {max_fields = 1, max_list_bytes = 42})
@@ -340,7 +340,7 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 	summary, e = headers_validate(field[:], .Trailers, {max_fields = 1, max_list_bytes = 1048576})
 	testing.expect_value(t, e, nil); testing.expect_value(t, summary.list_bytes, 1048576)
 	_, e = headers_validate(field[:], .Trailers, {max_fields = 1, max_list_bytes = 1048575})
-	testing.expect_value(t, e, HTTP2_Error.Limit_Exceeded)
+	testing.expect_value(t, e, HTTP2_Error.Header_Section_Oversized)
 }
 
 // Assertions run outside both-panic context so diagnostics can use formatting.
@@ -405,7 +405,7 @@ h2_headers_octets_and_panic :: proc(t: ^testing.T) {
 	summary, e := headers_validate(descriptors, .Trailers, {max_fields = 4096, max_list_bytes = 1048576})
 	testing.expect_value(t, e, nil); testing.expect_value(t, summary.list_bytes, 4096 * 33)
 	_, e = headers_validate(descriptors, .Trailers, {max_fields = 4095, max_list_bytes = 1048576})
-	testing.expect_value(t, e, HTTP2_Error.Limit_Exceeded)
+	testing.expect_value(t, e, HTTP2_Error.Header_Section_Oversized)
 }
 
 @(test)
@@ -563,7 +563,7 @@ h2_message_bounds_atomic :: proc(t: ^testing.T) {
 	testing.expect_value(t, e, Error_Code.Protocol_Error)
 	testing.expect_value(t, state, initial)
 	_, e = message_headers(&state, fields[:], false, {max_fields = 0, max_list_bytes = 0})
-	testing.expect_value(t, e, HTTP2_Error.Limit_Exceeded)
+	testing.expect_value(t, e, HTTP2_Error.Header_Section_Oversized)
 	testing.expect_value(t, state, initial)
 	_, e = message_headers(&state, fields[:], false)
 	testing.expect_value(t, e, nil)
@@ -715,10 +715,10 @@ h2_message_review_regressions :: proc(t: ^testing.T) {
 	response := [2]hpack.Field{{":status", "200", false}, {"x", "oversize", false}}
 	before := state
 	_, e := message_headers(&state, response[:], false, {max_fields = 1, max_list_bytes = 65536})
-	testing.expect_value(t, e, HTTP2_Error.Limit_Exceeded)
+	testing.expect_value(t, e, HTTP2_Error.Header_Section_Oversized)
 	testing.expect_value(t, state, before)
 	_, e = message_headers(&state, response[:], false, {max_fields = 2, max_list_bytes = 42})
-	testing.expect_value(t, e, HTTP2_Error.Limit_Exceeded)
+	testing.expect_value(t, e, HTTP2_Error.Header_Section_Oversized)
 	testing.expect_value(t, state, before)
 	_, e = message_headers(&state, response[:], false, {max_fields = -1, max_list_bytes = 65536})
 	testing.expect_value(t, e, HTTP2_Error.Invalid_Config)

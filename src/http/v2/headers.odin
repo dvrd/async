@@ -373,7 +373,7 @@ headers_preflight :: proc(fields: []hpack.Field, kind: Header_Kind, options: Hea
 	}
 
 	if len(fields) > options.max_fields {
-		return 0, HTTP2_Error.Limit_Exceeded
+		return 0, HTTP2_Error.Header_Section_Oversized
 	}
 
 	total := 0
@@ -382,7 +382,7 @@ headers_preflight :: proc(fields: []hpack.Field, kind: Header_Kind, options: Hea
 		remaining := options.max_list_bytes - total
 
 		if remaining < 32 || len(field.name) > remaining - 32 || len(field.value) > remaining - 32 - len(field.name) {
-			return 0, HTTP2_Error.Limit_Exceeded
+			return 0, HTTP2_Error.Header_Section_Oversized
 		}
 
 		total += len(field.name) + len(field.value) + 32

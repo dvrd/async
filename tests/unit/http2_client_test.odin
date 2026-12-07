@@ -544,3 +544,66 @@ h2_exchange_detail_of_nothing_is_the_zero_record :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_exchange_peer_code(nil), u32(0))
 	testing.expect(t, !h2_exchange_not_processed(nil))
 }
+
+// A request head past the server's SETTINGS_MAX_HEADER_LIST_SIZE (1024 octets
+// here, the head about 2050) can never be sent on this connection:
+// h2_client_open fails it with .Capacity at once, also while another exchange
+// is open, where a refusal for room waits (.Pending) for that exchange to end.
+// The same head within the limit opens a stream.
+@(test)
+h2_client_open_fails_a_head_over_the_servers_list_size :: proc(t: ^testing.T) {
+	heap := runtime.heap_allocator()
+	c := new(H2_Client, heap)
+	defer free(c, heap)
+	c._self = c
+	c._ready = true
+	d := &c._driver
+	d.limits = H2_CLIENT_DEFAULT_LIMITS
+	config := http2.Config {
+		role                    = .Client,
+		limits                  = d.limits,
+		initial_stream_capacity = 2,
+	}
+	options := http2.Engine_Options {
+		max_stream_capacity = 2,
+		header_sections     = 4,
+		enable_push         = false,
+		promise_policy      = .Decline,
+	}
+	assert(http2.connection_init(&d.engine, config, options, heap) == nil)
+	defer assert(http2.connection_destroy(&d.engine) == nil)
+	wire := make([dynamic]u8, heap)
+	defer delete(wire)
+	h2_pool_frame(&wire, 4, 0, 0, []u8{0, 6, 0, 0, 0x04, 0})
+	fed := http2.connection_feed(&d.engine, wire[:], 1 << 20)
+	assert(fed.error == nil && fed.consumed == len(wire))
+	for {
+		view, ok := http2.connection_poll(&d.engine)
+		if !ok {
+			break
+		}
+		assert(http2.connection_event_release(&d.engine, view.token) == nil)
+	}
+
+	occupant: H2_Exchange
+	exchanges := []^H2_Exchange{&occupant, nil}
+	c._exchanges = exchanges
+	value: [2000]u8
+	for &b in value {
+		b = 'v'
+	}
+	fields := [5]hpack.Field {
+		{":method", "GET", false},
+		{":scheme", "https", false},
+		{":authority", "a", false},
+		{":path", "/", false},
+		{"x-big", string(value[:]), false},
+	}
+	x: H2_Exchange
+	testing.expect_value(t, h2_client_open(c, &x, fields[:], true, "GET", {}), Error(.Capacity))
+	testing.expect(t, !c._open_blocked, "the open waits for room")
+	testing.expect(t, exchanges[1] == nil, "the exchange was registered")
+	fields[4].value = "v"
+	testing.expect_value(t, h2_client_open(c, &x, fields[:], true, "GET", {}), nil)
+	testing.expect(t, exchanges[1] == &x, "the exchange was not registered")
+}

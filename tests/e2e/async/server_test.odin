@@ -2419,6 +2419,86 @@ server_response_send_refuses_an_oversized_head_at_once :: proc(t: ^testing.T) {
 	}
 }
 
+// Answers with a head of about 2100 octets of field section, within the
+// server's own limits, records what response_send returned in head_error
+// (index 0), and request_failure on the closing call.
+ul_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	app := cast(^US_App)user
+	q := cast(^US_Req)r.user
+	protocol := async.request_protocol(r)
+	if async.request_closed(r) {
+		if q != nil {
+			async.exchange_destroy(&q.x)
+			free(q, runtime.heap_allocator())
+			r.user = nil
+		}
+		us_record_failure(app, r, protocol)
+		return .Done
+	}
+	if q != nil {
+		return .Waiting
+	}
+	q = new(US_Req, runtime.heap_allocator())
+	q.app = app
+	r.user = q
+	value := uh_filled(2000, runtime.heap_allocator())
+	defer delete(value, runtime.heap_allocator())
+	headers := []async.HTTP_Header{{"x-big", value}}
+	assert(async.response_exchange_init(w, &q.x) == nil)
+	assert(async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = 0}) == nil)
+	app.head_error[protocol][0] = async.response_send(w, &q.x)
+	app.head_seen[protocol][0] = true
+	if app.head_error[protocol][0] == nil {
+		assert(async.exchange_finish(&q.x) == nil)
+	}
+	return .Waiting
+}
+
+// A client that advertises SETTINGS_MAX_HEADER_LIST_SIZE of 1024 octets and a
+// response head of about 2100, within the server's own limits: response_send
+// takes it, the server finds on its first try to send it that the peer's
+// limit refuses it, and resets the stream at once. The client's exchange
+// fails well within a second, not at its 10 s deadline, and the handler's
+// request ends with .Capacity.
+@(test)
+server_resets_a_head_over_the_peers_list_size_at_once :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	site.app.handler = ul_handler
+	if !uc_site_start(t, site, &r, {.HTTP2}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	limits := async.H2_CLIENT_DEFAULT_LIMITS
+	limits.header_list_bytes = 1024
+	configs := [?]async.Client_Config{{dial = uc_dial(port, &site.roots), protocols = {.HTTP2}, http2 = {limits = limits}}}
+	jobs := [?]UC_Job{{method = .GET, path = "/big-head", timeout = 10 * time.Second}}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	uc_free(&run)
+	failed := us_wait_failure(t, &site.app, .HTTP2)
+	uc_site_stop(t, site)
+	app := &site.app
+	j := &jobs[0]
+	took := time.tick_diff(j.began, j.ended)
+	log.infof("response_send %v; client %v, status %d, after %v; request_failure %v", app.head_error[.HTTP2][0], j.error, j.status, took, app.failure[.HTTP2])
+	testing.expect(t, app.head_seen[.HTTP2][0], "the handler ran")
+	testing.expect_value(t, app.head_error[.HTTP2][0], nil)
+	testing.expectf(t, j.error != nil && j.status == 0, "the client got status %d, %v", j.status, j.error)
+	testing.expectf(t, took < time.Second, "the exchange took %v to fail", took)
+	if failed {
+		testing.expectf(t, app.failure[.HTTP2] == .Capacity, "the request ended with %v, not .Capacity", app.failure[.HTTP2])
+	}
+}
+
 // Calls ws_accept with a config that has no on_message, records what it
 // returned and answers a plain 200.
 uw_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {

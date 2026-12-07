@@ -336,6 +336,7 @@ stable	HTTP2_Error.Destination_Undersized	member	-
 stable	HTTP2_Error.Overlapping_Buffers	member	-
 stable	HTTP2_Error.Limit_Exceeded	member	-
 stable	HTTP2_Error.Closed	member	-
+stable	HTTP2_Error.Header_Section_Oversized	member	-
 stable	HTTP_Error	alias	http_api.HTTP_Error
 stable	HTTP_Error	target	enum
 stable	HTTP_Error.None	member	-
@@ -3384,6 +3385,7 @@ internal	h2_server_has_streams	proc	proc(owner: rawptr) -> bool
 internal	h2_server_next_deadline	proc	proc(s: ^H2_Server) -> Deadline
 internal	h2_server_open	proc	proc(s: ^H2_Server, event: http2.Headers_Event) -> bool
 internal	h2_server_output	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -> bool
+internal	h2_server_output_failed	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, sent: http2.Error)
 internal	h2_server_output_moved	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_outputs	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_oversized	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)

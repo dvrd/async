@@ -962,7 +962,7 @@ h2_response_head_check :: proc(d: ^H2_Driver, head: http.Response_Head, method: 
 
 	_, measured := http2.headers_preflight(fields, .Response, limits)
 
-	if measured == http2.HTTP2_Error.Limit_Exceeded {
+	if measured == http2.HTTP2_Error.Header_Section_Oversized {
 		return .Capacity
 	}
 
@@ -1675,7 +1675,7 @@ h2_driver_fatal :: proc(error: http2.Error) -> bool {
 	switch cause in error {
 	case http2.HTTP2_Error:
 		switch cause {
-		case .None, .Limit_Exceeded, .Closed:
+		case .None, .Limit_Exceeded, .Closed, .Header_Section_Oversized:
 			return false
 		case .Invalid_Config, .Invalid_State, .Invalid_Input, .Destination_Undersized, .Overlapping_Buffers:
 			return true
@@ -1697,7 +1697,7 @@ h2_engine_error :: proc(error: http2.Error) -> Error {
 			return {}
 		case .Closed:
 			return .Handle_Closed
-		case .Limit_Exceeded:
+		case .Limit_Exceeded, .Header_Section_Oversized:
 			return .Capacity
 		case .Invalid_Config, .Invalid_Input:
 			return General_Error.Invalid_Config
@@ -3964,6 +3964,22 @@ h2_server_output_moved :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	st.output_sent = output.data_sent
 }
 
+// The engine refused a response's HEADERS for good: the stream is reset with
+// INTERNAL_ERROR (RFC 9113 section 5.4.2 ends a stream that cannot go on with
+// RST_STREAM; section 7 names INTERNAL_ERROR for an endpoint's own failure)
+// and the request closes. A field section past a bound that does not change
+// for the stream (the peer's SETTINGS_MAX_HEADER_LIST_SIZE among them,
+// Header_Section_Oversized) ends the request with .Capacity, as
+// h2_response_head_check refuses one past the server's own limits.
+h2_server_output_failed :: proc(s: ^H2_Server, st: ^H2_Server_Stream, sent: http2.Error) {
+	if sent == http2.HTTP2_Error.Header_Section_Oversized {
+		st.reason = .Capacity
+	}
+
+	_ = http2.connection_reset(&s._driver.engine, st.handle, .Internal_Error)
+	h2_server_close(s, st, true)
+}
+
 // One step of one stream's response. True on progress. refused is set when
 // DATA was not queued because the send pool is full: the caller stops
 // scheduling and resumes at this stream. A HEADERS refusal is not that. The
@@ -4073,8 +4089,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		}
 
 		if sent != nil {
-			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
-			h2_server_close(s, st, true)
+			h2_server_output_failed(s, st, sent)
 			return true
 		}
 
@@ -4188,8 +4203,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		}
 
 		if sent != nil {
-			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
-			h2_server_close(s, st, true)
+			h2_server_output_failed(s, st, sent)
 			return true
 		}
 

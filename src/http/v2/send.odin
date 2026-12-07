@@ -529,8 +529,10 @@ send_encoding_error :: proc(error: hpack.Error) -> Error {
 		return allocation
 	}
 
+	// The encoder's bounds and the block's room (header_block_bytes) are
+	// fixed for the connection.
 	if error == .Limit_Exceeded || error == .Destination_Undersized {
-		return HTTP2_Error.Limit_Exceeded
+		return HTTP2_Error.Header_Section_Oversized
 	}
 
 	return .Invalid_Input

@@ -97,7 +97,13 @@ Error_Scope :: enum u8 {
 }
 
 // What this engine refuses or reports by itself: a bad argument, a call in the
-// wrong state, a bound of its own.
+// wrong state, a bound of its own. Limit_Exceeded is a bound reached for now
+// (a full queue, every stream slot taken): the same call can succeed once
+// output drains or a stream closes. Header_Section_Oversized is a field
+// section larger than a bound that does not change for its stream (more
+// fields than header_fields, a size past header_list_bytes or the peer's
+// SETTINGS_MAX_HEADER_LIST_SIZE, an HPACK block past header_block_bytes):
+// sending it again cannot succeed.
 HTTP2_Error :: enum {
 	None,
 	Invalid_Config,
@@ -107,6 +113,7 @@ HTTP2_Error :: enum {
 	Overlapping_Buffers,
 	Limit_Exceeded,
 	Closed,
+	Header_Section_Oversized,
 }
 
 // Every failure of this package. The variant says where it came from:

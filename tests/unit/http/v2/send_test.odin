@@ -1289,6 +1289,56 @@ h2_send_rejection :: proc(t: ^testing.T) {
 	assert(connection_destroy(&c) == nil)
 }
 
+// A field section past a bound that does not change for its stream is
+// Header_Section_Oversized, whether the output queue has room or not: the
+// peer's SETTINGS_MAX_HEADER_LIST_SIZE (200 octets here; test_send_fields
+// counts 228), on a request head and on trailers, and an HPACK block past
+// header_block_bytes. A section that fits, refused only because the queue is
+// full, stays Limit_Exceeded.
+@(test)
+h2_send_oversized_section_is_not_a_full_queue :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, test_receive_config(.Client), {}, rt.heap_allocator()) == nil)
+	test_send_start(t, &c, .Client, []u8{0, 6, 0, 0, 0, 200})
+	fields := test_send_fields()
+	_, oversized := connection_open(&c, fields[:], true)
+	testing.expect_value(t, oversized, Error(HTTP2_Error.Header_Section_Oversized))
+
+	// Without content-length the head counts 181 octets.
+	stream, opened := connection_open(&c, fields[:4], false)
+	assert(opened == nil)
+	_, full := connection_open(&c, fields[:4], false)
+	testing.expect_value(t, full, Error(HTTP2_Error.Limit_Exceeded))
+	value: [200]u8
+	for &b in value {
+		b = 'v'
+	}
+	large := [1]hpack.Field{{"x-trailer", string(value[:]), false}}
+	small := [1]hpack.Field{{"x-trailer", "v", false}}
+	testing.expect_value(t, connection_send_trailers(&c, stream, large[:]), Error(HTTP2_Error.Header_Section_Oversized))
+	testing.expect_value(t, connection_send_trailers(&c, stream, small[:]), Error(HTTP2_Error.Limit_Exceeded))
+	tape: Test_Send_Tape
+	test_send_output(t, &c, &tape)
+	testing.expect_value(t, connection_send_trailers(&c, stream, large[:]), Error(HTTP2_Error.Header_Section_Oversized))
+	testing.expect_value(t, connection_send_trailers(&c, stream, small[:]), nil)
+	assert(connection_destroy(&c) == nil)
+
+	// The block of 100 octets of literal value does not fit 64 octets of
+	// header_block_bytes, though the list (about 280 octets) is within 512.
+	config := test_receive_config(.Client)
+	limits, _ := config.limits.?
+	limits.header_block_bytes = 64
+	config.limits = limits
+	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+	test_send_start(t, &c, .Client)
+	padded := [5]hpack.Field{fields[0], fields[1], fields[2], fields[3], {"x-value", string(value[:100]), false}}
+	_, encoded := connection_open(&c, padded[:], true, {use_huffman = false, indexing = .Without})
+	testing.expect_value(t, encoded, Error(HTTP2_Error.Header_Section_Oversized))
+	stats, _ := stream_map_stats(&c._state._streams)
+	testing.expect_value(t, stats.last_local_id, u32(0))
+	assert(connection_destroy(&c) == nil)
+}
+
 @(test)
 h2_send_aggregate_body :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator

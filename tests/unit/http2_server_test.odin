@@ -1789,8 +1789,9 @@ H2_One :: struct {
 }
 
 // block: the request's header block, sent with END_HEADERS, and END_STREAM
-// when ended.
-h2_one_init :: proc(o: ^H2_One, block: []u8, ended: bool) {
+// when ended. settings: more of the peer's SETTINGS entries, sent in a second
+// SETTINGS frame.
+h2_one_init :: proc(o: ^H2_One, block: []u8, ended: bool, settings: []u8 = nil) {
 	heap := runtime.heap_allocator()
 	assert(init(&o.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	s := new(H2_Server, heap)
@@ -1828,6 +1829,9 @@ h2_one_init :: proc(o: ^H2_One, block: []u8, ended: bool) {
 	o.peer.out.allocator, o.peer.inbox.allocator = heap, heap
 	append(&o.wire, http2.CLIENT_PREFACE)
 	h2_pool_frame(&o.wire, 4, 0, 0, []u8{0, 4, 0x7f, 0xff, 0xff, 0xff})
+	if len(settings) > 0 {
+		h2_pool_frame(&o.wire, 4, 0, 0, settings)
+	}
 	h2_pool_frame(&o.wire, 8, 0, 0, []u8{0x7f, 0xff, 0, 0})
 	h2_pool_frame(&o.wire, 1, 4 | (1 if ended else 0), 1, block)
 	handle: http2.Stream_Handle
@@ -1891,6 +1895,50 @@ h2_one_advance :: proc(o: ^H2_One, d: time.Duration) {
 // The request line GET / of authority a: :method GET, :scheme https, :path /,
 // :authority a.
 H2_ONE_GET :: [6]u8{0x82, 0x87, 0x84, 0x41, 0x01, 'a'}
+
+// A response head within the server's own limits but over the peer's
+// SETTINGS_MAX_HEADER_LIST_SIZE (1024 octets here, the head about 2100) can
+// never be sent on this stream: the pass that finds it resets the stream with
+// INTERNAL_ERROR and the request ends with .Capacity, instead of the head
+// being retried on every pass until the stream's deadline.
+@(test)
+h2_server_resets_a_head_over_the_peers_list_size :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], true, []u8{0, 6, 0, 0, 0x04, 0})
+	defer h2_one_destroy(&o)
+	heap := runtime.heap_allocator()
+	value := make([]u8, 2000, heap)
+	defer delete(value, heap)
+	for &c in value {
+		c = 'v'
+	}
+	headers := []http.Header{{"x-big", string(value)}}
+	assert(exchange_respond(o.x, {status = 200, headers = headers, content_length = 0}) == nil)
+	head := http.Response_Head{status = 200, headers = headers, content_length = 0}
+	testing.expect_value(t, h2_response_head_check(&o.s._driver, head, "GET"), nil)
+
+	passes := 0
+	for passes < 8 && !o.st.request.closed {
+		h2_server_outputs(o.s)
+		h2_pool_drain(&o.s._driver.engine, &o.peer, 1 << 30)
+		passes += 1
+	}
+	testing.expectf(t, o.st.request.closed && o.st.request.reset, "the stream is open after %d passes", passes)
+	testing.expect(t, !o.st.head_sent, "no head was sent")
+	testing.expect_value(t, h2_server_closed(o.st), Error(.Capacity))
+
+	frames := h2_wire_frames(o.peer.out[:], heap)
+	defer delete(frames, heap)
+	resets := 0
+	for frame in frames {
+		testing.expectf(t, frame.kind != 1 || frame.stream != 1, "a HEADERS frame went out on stream 1: %v", frames)
+		if frame.kind == 3 && frame.stream == 1 {
+			resets += 1
+		}
+	}
+	testing.expect_value(t, resets, 1)
+}
 
 // A deadline the handler fixed (h2_response_deadline) is not moved by
 // anything the stream does, so the check once more 1 ms on that an expired

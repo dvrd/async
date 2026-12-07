@@ -873,7 +873,9 @@ Left as they were (each reports the closest row, not the exact cause):
   session is tearing down (`ws_teardown_step`, `ws_drain`), and
   `ws_stream_arm` still ignores a sleep it cannot arm.
 - The HTTP/2 server's output still resets a stream with INTERNAL_ERROR for
-  an engine refusal without recording which (`h2_server_output`).
+  an engine refusal without recording which (`h2_server_output`), except a
+  field section past a fixed bound (`Header_Section_Oversized`), which ends
+  the request with `.Capacity`.
 
 D9 findings for the capsules' owners (not changed here): `signal_api.create`
 answers a bool (its only failure past its arguments is its allocation, so
@@ -968,6 +970,23 @@ Changed after v0.10.0:
   HTTP/2's `header_fields` and `header_list_bytes`, HTTP/3's
   `H3_RESPONSE_FIELDS` and `http3.RESPONSE_BLOCK_BYTES`. Any other head the
   HTTP/1.1 encoder refuses stays `.Invalid_Config`.
+- **An HTTP/2 head the peer's limit refuses:** the engine reports a field
+  section past a bound that does not change for its stream (more fields than
+  `header_fields`, a size past `header_list_bytes` or the peer's
+  SETTINGS_MAX_HEADER_LIST_SIZE, an HPACK block past `header_block_bytes`) as
+  `HTTP2_Error.Header_Section_Oversized`, no longer as `Limit_Exceeded`, which
+  now means only "no room now" (a full output queue, every stream slot taken).
+  `h2_engine_error` maps it to `.Capacity` (row 7). A response head or trailers
+  the server finds over the peer's limit when it sends them (after
+  `response_send` took them within its own limits) resets the stream with
+  INTERNAL_ERROR at once and the request ends with `.Capacity`
+  (`request_failure`, `h2_request_read`); the server used to retry the head on
+  every pass until the stream's deadline. The 100 (Continue) head and
+  `h2_tunnel_accept` return `.Capacity` to the caller instead of `.Pending`.
+  The client's request head over the server's limit fails `h2_exchange_begin`
+  and `h2_tunnel_open` with `.Capacity` at once, also while other exchanges
+  are open (it was `.Pending` until they ended), and its request trailers
+  `h2_exchange_finish` with `.Capacity` (it was `.Pending` for good).
 - **Budget refusal of a plain `make`:** a `make` through a budget
   allocator that the scope refused now names the reason. The budget allocator
   records it in `budget.Stats.last_rejection` and, for the refusing thread
