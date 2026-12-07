@@ -523,10 +523,11 @@ Roots_Load :: struct {
 	failure: TLS_Error,
 }
 
-@(private = "file")
+// h3_target_init calls the loader on the calling thread and each test runs on
+// one thread, so the tests share no state.
+@(thread_local)
 roots_load: Roots_Load
 
-@(private = "file")
 roots_load_scripted :: proc(pool: ^Cert_Pool) -> (bool, TLS_Error) {
 	roots_load.calls += 1
 	return roots_load.added, roots_load.failure
