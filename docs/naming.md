@@ -158,6 +158,10 @@ order of the rest: `H1_Request` is `method, scheme, authority, path`;
 `headers`, `content_length`; `version`, `expects_continue`, `upgrade`;
 `allocator`; `user`; `closed`, `reset`.
 
+### Error type names
+
+An enum that classifies one package's causes is named after the package, acronyms in capitals, as Odin's `PNG_Error`: `HTTP_Error`, `HTTP2_Error`, `Owned_Error`; an area of a package with several takes `<Prefix>_<Area>_Error` (`TLS_Handshake_Error`, `Budget_Scope_Error`). A package's union of causes takes the root name `<Prefix>_Error` when that name is free (`TLS_Error`, `Budget_Error`, `WS_Error`, `Runtime_Error`), and otherwise a name for what returns it (`HTTP_Parse_Error`, `Owned_Chunk_Error`, `H2_Error`). The root `Error` holds enums only (docs/errors.md, section 3).
+
 ## 2. Renames
 
 Every public root name the rules changed; none of the old names exists any
