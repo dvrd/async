@@ -171,7 +171,7 @@ stable	Dial_Config.dns_resolution_delay	field	time.Duration
 stable	Dial_Config.family	field	Maybe(DNS_Family)
 stable	Dial_Config.connect_attempt_delay	field	time.Duration
 stable	Dial_Config.address_policy	field	Address_Policy
-stable	Dial_Config.policy_user	field	rawptr
+stable	Dial_Config.address_policy_user	field	rawptr
 stable	Dial_Config.tls	field	Maybe(Dial_TLS)
 stable	Dial_Config.stream	field	Stream_Config
 stable	Dial_TLS	struct	struct

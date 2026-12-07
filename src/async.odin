@@ -157,7 +157,7 @@ TLS_Server_Handshake_Error :: tls_api.Server_Handshake_Error
 TLS_IO_Error :: tls_api.IO_Error
 // Decides whether a dial may connect to host's resolved addresses (dial.odin
 // and the TLS capsule's dial_until). Returning false refuses every address;
-// user is Dial_Config.policy_user. It runs on the dialing task and must not
+// user is Dial_Config.address_policy_user. It runs on the dialing task and must not
 // block.
 Address_Policy :: tls_api.Address_Policy
 Peer_Identity :: tls_api.Peer_Identity

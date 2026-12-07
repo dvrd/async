@@ -81,7 +81,7 @@ h3c_dial :: proc(c: ^H3C_Client) -> async.Dial_Config {
 		port = c.port,
 		deadline = async.deadline_after(c.r, deadline),
 		address_policy = h3c_policy,
-		policy_user = c,
+		address_policy_user = c,
 		tls = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = c.roots},
 	}
 }

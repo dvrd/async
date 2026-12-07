@@ -81,9 +81,10 @@ Dial_Config :: struct {
 	// DNS_CONNECT_RACE sockets (reactor slots) while it races; the TLS
 	// handshake runs over the winner alone.
 	connect_attempt_delay: time.Duration,
-	// Refuses resolved addresses before any connect. Nil allows all.
+	// Refuses resolved addresses before any connect, called with
+	// address_policy_user. Nil allows all.
 	address_policy:        Address_Policy,
-	policy_user:           rawptr,
+	address_policy_user:   rawptr,
 	// Nil dials plain TCP.
 	tls:                   Maybe(Dial_TLS),
 	stream:                Stream_Config,
@@ -526,7 +527,7 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 		_task      = task,
 		_allocator = allocator,
 		_policy    = config.address_policy,
-		_user      = config.policy_user,
+		_user      = config.address_policy_user,
 		_resume    = .Yield,
 	}
 
