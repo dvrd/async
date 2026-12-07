@@ -164,6 +164,39 @@ h2_response_fields_trailers_and_overflow :: proc(t: ^testing.T) {
 	testing.expect(t, !too_long)
 }
 
+// h2_respond's check: a head is .Capacity when the field buffers are one
+// field or one octet too small for it, or its section passes the connection's
+// header_fields or header_list_bytes by one; it fits at each bound. The head
+// is :status, x-a, content-length and date: 4 fields, 36 octets of names
+// (3 + 3 + 1 + 29), a section of 190 octets (42 + 36 + 47 + 65).
+@(test)
+h2_response_head_check_refuses_a_head_past_the_bounds :: proc(t: ^testing.T) {
+	d := new(H2_Driver)
+	defer free(d)
+	fields: [4]hpack.Field
+	names: [36]u8
+	head := http.Response_Head{status = 200, headers = {{"x-a", "1"}}, content_length = 0}
+	roomy := H2_Limits{header_fields = 128, header_list_bytes = 16384}
+
+	d.fields, d.names, d.limits = fields[:], names[:], roomy
+	testing.expect_value(t, h2_response_head_check(d, head, "GET"), nil)
+	d.fields = fields[:3]
+	testing.expect_value(t, h2_response_head_check(d, head, "GET"), Error(.Capacity))
+	d.fields, d.names = fields[:], names[:35]
+	testing.expect_value(t, h2_response_head_check(d, head, "GET"), Error(.Capacity))
+
+	d.names = names[:]
+	d.limits.header_fields = 4
+	testing.expect_value(t, h2_response_head_check(d, head, "GET"), nil)
+	d.limits.header_fields = 3
+	testing.expect_value(t, h2_response_head_check(d, head, "GET"), Error(.Capacity))
+	d.limits = roomy
+	d.limits.header_list_bytes = 190
+	testing.expect_value(t, h2_response_head_check(d, head, "GET"), nil)
+	d.limits.header_list_bytes = 189
+	testing.expect_value(t, h2_response_head_check(d, head, "GET"), Error(.Capacity))
+}
+
 // A final response carries date, an IMF-fixdate of now (RFC 9110 section
 // 6.6.1), unless the handler gave one; a 1xx and trailers never do.
 @(test)

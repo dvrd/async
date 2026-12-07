@@ -3358,6 +3358,7 @@ internal	h2_respond	proc	proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body
 internal	h2_respond_trailers	proc	proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.Header) -> Error
 internal	h2_response_deadline	proc	proc(s: ^H2_Server, id: H2_Stream_Id, deadline: Deadline) -> Error
 internal	h2_response_fields	proc	proc(fields: []hpack.Field, names: []u8, status: int, headers: []http.Header, content_length: i64, with_length: bool, method := "", date := false) -> ([]hpack.Field, bool)
+internal	h2_response_head_check	proc	proc(d: ^H2_Driver, head: http.Response_Head, method: string) -> Error
 internal	h2_response_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: int) -> Error
 internal	h2_scope_streams	proc	proc(scope: Budget_Scope, limits: Budget_Limits) -> (streams: u64, managed: bool, ok: bool)
 internal	h2_server_any_request	proc	proc(s: ^H2_Server) -> bool

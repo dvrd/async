@@ -899,6 +899,10 @@ h2_request_defer :: proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer,
 // A response that ends before the request body did resets the stream with
 // NO_ERROR after it drains (RFC 9113 section 8.1). A cancelled or failed x
 // resets the stream. A second answer, or an x not producing, is .Wrong_Phase.
+// A head with more fields than the connection's limits.header_fields, or a
+// field section larger than its limits.header_list_bytes (each name and value
+// and 32 octets a field, RFC 9113 section 6.5.2), counting the :status,
+// content-length and date the server adds, is .Capacity and nothing is sent.
 h2_respond :: proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error {
 	st, error := h2_server_stream(s, id)
 
@@ -926,9 +930,45 @@ h2_respond :: proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error 
 		return .Wrong_Phase
 	}
 
+	if head, have := exchange_head(x); have {
+		if checked := h2_response_head_check(&s._driver, head, st.request.method); checked != nil {
+			return checked
+		}
+	}
+
 	st.exchange = x
 	st.offset, st.sent = 0, 0
 	st.deadline = h2_server_stream_deadline(s, st)
+
+	return {}
+}
+
+// Builds head's field section in d's buffers as h2_server_output will, and
+// measures it as the engine will before it sends it: .Capacity when the
+// buffers cannot hold it, or it has more fields than d.limits.header_fields
+// or a size past d.limits.header_list_bytes. Nothing is kept: the output
+// path builds the section again.
+h2_response_head_check :: proc(d: ^H2_Driver, head: http.Response_Head, method: string) -> Error {
+	fields, fits := h2_response_fields(d.fields, d.names, head.status, head.headers, head.content_length, true, method, true)
+
+	if !fits {
+		return .Capacity
+	}
+
+	limits := http2.Header_Options {
+		max_fields     = d.limits.header_fields,
+		max_list_bytes = d.limits.header_list_bytes,
+	}
+
+	_, measured := http2.headers_preflight(fields, .Response, limits)
+
+	if measured == http2.HTTP2_Error.Limit_Exceeded {
+		return .Capacity
+	}
+
+	if measured != nil {
+		return h2_engine_error(measured)
+	}
 
 	return {}
 }
