@@ -1312,6 +1312,7 @@ internal	Connection_Operation.error	field	net.Network_Error
 internal	Connection_Transport	struct	struct
 internal	Connection_Transport.close_error	field	net.Network_Error
 internal	Connection_Transport.cause	field	rt.Error
+internal	Connection_Transport.linger_ended	field	Linger_End
 internal	DEFAULT_TEMP_BYTES	alias	rt.DEFAULT_TEMP_BYTES
 internal	DEFAULT_TEMP_BYTES	target	untyped integer
 internal	DIAL_DEFAULT_DNS_ATTEMPT_TIMEOUT	alias	time.Second
@@ -2438,6 +2439,11 @@ internal	Idle_Clock	struct	struct
 internal	Idle_Clock.account	field	http.Rate_Account
 internal	Idle_Clock.limit	field	time.Duration
 internal	Idle_Clock.armed	field	bool
+internal	Linger_End	enum	enum u8
+internal	Linger_End.None	member	-
+internal	Linger_End.Peer_Closed	member	-
+internal	Linger_End.Read_Failed	member	-
+internal	Linger_End.Deadline	member	-
 internal	Load_Gauge	struct	struct
 internal	Load_Gauge.bytes	field	i64
 internal	Load_Header	struct	struct
@@ -2677,6 +2683,7 @@ internal	Stream_Linger	struct	struct
 internal	Stream_Linger.active	field	bool
 internal	Stream_Linger.done	field	bool
 internal	Stream_Linger.until	field	Deadline
+internal	Stream_Linger.ended	field	Linger_End
 internal	Stream_Phase	enum	enum u8
 internal	Stream_Phase.Empty	member	-
 internal	Stream_Phase.Resolving	member	-
@@ -3599,6 +3606,7 @@ internal	internal_fault	proc	proc(cause := net.Connection_Error.Invalid_Operatio
 internal	is_current_task	alias	rt.is_current_task
 internal	is_current_task	target	proc(task: ^Task) -> bool
 internal	is_network_error	proc	proc(e: Error) -> bool
+internal	linger_end_of_read	proc	proc(error: Runtime_Error) -> Linger_End
 internal	listen	alias	rt.listen
 internal	listen	target	proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint, backlog: int = 128) -> (Socket, Error)
 internal	load_alloc	proc	proc(source: ^Load_Source, size, alignment: int, zeroed: bool) -> ([]u8, mem.Allocator_Error)
@@ -3760,7 +3768,7 @@ internal	stream_config	proc	proc(r: ^Runtime, config: Stream_Config) -> (Stream_
 internal	stream_connection	proc	proc(s: ^Stream) -> (net.Async_Connection, Error)
 internal	stream_dial_release	proc	proc(s: ^Stream)
 internal	stream_dial_tls	proc	proc(s: ^Stream) -> Error
-internal	stream_discard_input	proc	proc(s: ^Stream) -> Resume_Result
+internal	stream_discard_input	proc	proc(s: ^Stream) -> (Resume_Result, Runtime_Error)
 internal	stream_dns_status	proc	proc(s: ^Stream) -> DNS_Status
 internal	stream_engine	proc	proc(s: ^Stream) -> net.Async_Connection
 internal	stream_fail	proc	proc(s: ^Stream, error: Error, failure: TLS_Error = nil) -> Error
@@ -3768,6 +3776,7 @@ internal	stream_handshake_error	proc	proc(s: ^Stream) -> Error
 internal	stream_idle	proc	proc(s: ^Stream) -> bool
 internal	stream_io_check	proc	proc(s: ^Stream, deadline: Deadline) -> Error
 internal	stream_linger	proc	proc(s: ^Stream, l: ^Stream_Linger, deadline: Deadline) -> Resume_Result
+internal	stream_linger_end	proc	proc(s: ^Stream) -> Linger_End
 internal	stream_net_error	proc	proc(s: ^Stream, e: net.Network_Error) -> Error
 internal	stream_note_tls	proc	proc(s: ^Stream)
 internal	stream_peer_identity	proc	proc(s: ^Stream) -> Peer_Identity

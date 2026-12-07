@@ -347,3 +347,54 @@ an_owning_task_initializes_budgets_and_records_the_first_fault :: proc(t: ^testi
 	testing.expect_value(t, connection_fault(&s.loop), Connection_Fault.Invalid_Callback)
 	testing.expect_value(t, connection_fault(&s.full), Connection_Fault.Queue_Overflow)
 }
+
+// connection_linger_step records why the linger ended: its bound once that
+// passed, a failed read before it, and nothing when there is no linger or the
+// transport was aborted. The socket names no descriptor, so every read fails.
+@(test)
+connection_linger_step_records_why_it_ended :: proc(t: ^testing.T) {
+	r: rt.Runtime
+	testing.expect(t, rt.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, rt.destroy(&r) == nil)
+	e := Connection_Executor {
+		_runtime = &r,
+	}
+	close: net.Async_Operation
+
+	past := Connection_Transport {
+		_executor = &e,
+		_socket   = {_runtime = &r},
+		_close    = {op = &close},
+		_linger   = deadline_from_tick(&r, time.tick_add(time.tick_now(), -time.Second)),
+	}
+	testing.expect_value(t, connection_linger_step(&past), Connection_Linger_Step.Done)
+	testing.expect_value(t, past.linger_ended, Linger_End.Deadline)
+
+	failed := Connection_Transport {
+		_executor  = &e,
+		_socket    = {_runtime = &r},
+		_close     = {op = &close},
+		_linger    = rt.deadline_after(&r, time.Hour),
+		_lingering = true,
+	}
+	testing.expect_value(t, connection_linger_step(&failed), Connection_Linger_Step.Done)
+	testing.expect_value(t, failed.linger_ended, Linger_End.Read_Failed)
+	testing.expect(t, failed._linger == {})
+
+	aborted := Connection_Transport {
+		_executor = &e,
+		_socket   = {_runtime = &r},
+		_close    = {op = &close},
+		_linger   = rt.deadline_after(&r, time.Hour),
+		_aborted  = true,
+	}
+	testing.expect_value(t, connection_linger_step(&aborted), Connection_Linger_Step.Done)
+	testing.expect_value(t, aborted.linger_ended, Linger_End.None)
+
+	none := Connection_Transport {
+		_executor = &e,
+		_close    = {op = &close},
+	}
+	testing.expect_value(t, connection_linger_step(&none), Connection_Linger_Step.Done)
+	testing.expect_value(t, none.linger_ended, Linger_End.None)
+}

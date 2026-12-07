@@ -76,6 +76,9 @@ Connection_Transport :: struct {
 	// which never lingers.
 	_linger:               rt.Deadline,
 	_lingering, _aborted:  bool,
+	// Why the linger ended (Linger_End); None while it goes on, and when the
+	// transport did not linger.
+	linger_ended:          Linger_End,
 	// The last recv of a read operation found the socket empty and armed its
 	// read readiness, and no readiness has been consumed since without a recv
 	// (see connection_progress).
@@ -962,6 +965,7 @@ connection_linger_step :: proc(s: ^Connection_Transport) -> Connection_Linger_St
 
 	if rt.deadline_after(e._runtime, 0).at >= until.at {
 		s._linger = {}
+		s.linger_ended = .Deadline
 		return .Done
 	}
 
@@ -984,8 +988,8 @@ connection_linger_step :: proc(s: ^Connection_Transport) -> Connection_Linger_St
 		case .Pending:
 			return .Waiting
 		case:
-			// The peer's end, or a read that failed.
 			s._linger = {}
+			s.linger_ended = linger_end_of_read(error)
 			return .Done
 		}
 	}

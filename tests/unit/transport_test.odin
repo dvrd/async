@@ -332,3 +332,60 @@ stream_tls_submit_read_maps_a_refused_read_as_the_stream_does :: proc(t: ^testin
 	testing.expect_value(t, stream_tls_submit_read(&s), Error(.Handle_Closed))
 	testing.expect_value(t, tls.read_error, net.Network_Error(net.Connection_Error.Closed))
 }
+
+// A read that ends a linger says why: the peer's end, or a failure.
+@(test)
+linger_end_of_read_tells_the_peers_end_from_a_failure :: proc(t: ^testing.T) {
+	testing.expect_value(t, linger_end_of_read(.EOF), Linger_End.Peer_Closed)
+	testing.expect_value(t, linger_end_of_read(.Handle_Closed), Linger_End.Read_Failed)
+	testing.expect_value(t, linger_end_of_read(net.TCP_Recv_Error.Connection_Closed), Linger_End.Read_Failed)
+}
+
+// stream_linger records why it ended: a failed read before its bound, its
+// bound once that passed whatever the read found, and nothing for a Stream
+// that never lingered. stream_linger_end reads the record. The Stream's
+// socket names no descriptor, so every read fails.
+@(test)
+stream_linger_records_why_it_ended :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	testing.expect_value(t, stream_linger_end(nil), Linger_End.None)
+
+	lingering := Stream {
+		kind    = .TCP,
+		_socket = {_runtime = &r},
+		_phase  = .Closing,
+		_linger = {active = true, until = deadline_after(&r, time.Hour)},
+	}
+	testing.expect_value(t, stream_linger(&lingering, &lingering._linger, {}), Resume_Result.Done)
+	testing.expect_value(t, lingering._linger.ended, Linger_End.Read_Failed)
+	testing.expect(t, lingering._linger.done && !lingering._linger.active)
+	testing.expect_value(t, stream_linger_end(&lingering), Linger_End.Read_Failed)
+
+	past := Stream {
+		kind    = .TCP,
+		_socket = {_runtime = &r},
+		_phase  = .Closing,
+		_linger = {active = true, until = deadline_from_tick(&r, time.tick_add(time.tick_now(), -time.Second))},
+	}
+	testing.expect_value(t, stream_linger(&past, &past._linger, {}), Resume_Result.Done)
+	testing.expect_value(t, stream_linger_end(&past), Linger_End.Deadline)
+
+	failed := Stream {
+		kind    = .TCP,
+		_socket = {_runtime = &r},
+		_phase  = .Failed,
+	}
+	testing.expect_value(t, stream_linger(&failed, &failed._linger, {}), Resume_Result.Done)
+	testing.expect(t, failed._linger.done)
+	testing.expect_value(t, stream_linger_end(&failed), Linger_End.None)
+
+	// A bridged Stream's linger is its bridge's.
+	b: Stream_Bridge
+	b.transport.linger_ended = .Peer_Closed
+	bridged := Stream {
+		_bridge = &b,
+	}
+	testing.expect_value(t, stream_linger_end(&bridged), Linger_End.Peer_Closed)
+}

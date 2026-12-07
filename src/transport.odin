@@ -1548,10 +1548,10 @@ stream_close_write :: proc(s: ^Stream) -> Error {
 }
 
 // Reads and drops what the peer of a TCP Stream sent after
-// stream_close_write. .Done once the peer's end or a failed read came;
-// .Waiting when nothing is there (the read wait is armed); .Yield when more
-// may be there and the task should run again.
-stream_discard_input :: proc(s: ^Stream) -> Resume_Result {
+// stream_close_write. .Done once the peer's end or a failed read came, with
+// that read's Error; .Waiting when nothing is there (the read wait is armed);
+// .Yield when more may be there and the task should run again.
+stream_discard_input :: proc(s: ^Stream) -> (Resume_Result, Runtime_Error) {
 	scratch: [4096]u8
 	for _ in 0 ..< 16 {
 		// The socket itself: the closing Stream no longer reads.
@@ -1560,13 +1560,13 @@ stream_discard_input :: proc(s: ^Stream) -> Resume_Result {
 		switch error {
 		case nil:
 		case .Pending:
-			return .Waiting
+			return .Waiting, nil
 		case:
-			return .Done
+			return .Done, error
 		}
 	}
 
-	return .Yield
+	return .Yield, nil
 }
 
 // How long stream_close reads out what the peer still sends before it closes
@@ -1575,11 +1575,46 @@ stream_discard_input :: proc(s: ^Stream) -> Resume_Result {
 // sees the end, as most do, ends the wait at once.
 STREAM_CLOSE_LINGER :: time.Second
 
+// Why a lingering close ended (stream_linger, connection_linger_step). None
+// while it goes on, and for a close that never lingered: an abort, no linger
+// asked, or a write side that would not shut. Deadline once the linger's bound
+// had passed by the step that ended it, whatever that step's reads found: the
+// linger lasted its whole bound.
+Linger_End :: enum u8 {
+	None,
+	// A read met the peer's end.
+	Peer_Closed,
+	// A read failed: a reset, among others.
+	Read_Failed,
+	Deadline,
+}
+
+// Why a read that ended a linger ended it.
+linger_end_of_read :: proc(error: Runtime_Error) -> Linger_End {
+	return .Peer_Closed if error == .EOF else .Read_Failed
+}
+
 // The lingering close of one TCP Stream (stream_linger): active while it reads
-// out the peer's input until until, done once that ended.
+// out the peer's input until until, done once that ended, and why it ended.
 Stream_Linger :: struct {
 	active, done: bool,
 	until:        Deadline,
+	ended:        Linger_End,
+}
+
+// Why the Stream's lingering close ended: its own linger over TCP, its
+// bridge's (connection_linger) when a bridge holds it. Read it after
+// stream_close returned, before stream_destroy.
+stream_linger_end :: proc(s: ^Stream) -> Linger_End {
+	if s == nil {
+		return .None
+	}
+
+	if b := s._bridge; b != nil {
+		return b.transport.linger_ended
+	}
+
+	return s._linger.ended
 }
 
 // Before a TCP Stream that no bridge holds closes, its write side is shut, so
@@ -1610,9 +1645,15 @@ stream_linger :: proc(s: ^Stream, l: ^Stream_Linger, deadline: Deadline) -> Resu
 		l.until = h2_earlier(deadline, deadline_after(r, STREAM_CLOSE_LINGER))
 	}
 
-	result := stream_discard_input(s)
+	result, error := stream_discard_input(s)
 
-	if result == .Done || deadline_expired(r, l.until) {
+	if deadline_expired(r, l.until) {
+		l.ended = .Deadline
+	} else if result == .Done {
+		l.ended = linger_end_of_read(error)
+	}
+
+	if l.ended != .None {
 		l.active, l.done = false, true
 		return .Done
 	}
