@@ -1815,3 +1815,63 @@ client_certificates_key_survives_address_reuse :: proc(t: ^testing.T) {
 	testing.expect_value(t, second_key_error, Client_Error.None)
 	testing.expect(t, first_key != second_key, "another leaf at the same address has another key")
 }
+
+// A reuse_only pick touches no other lane: it drains none, closes no stale
+// lane and hands out no slot, not even a dead lane's.
+@(test)
+h3_pool_reuse_only_touches_no_lane :: proc(t: ^testing.T) {
+	pool: Pool
+	origins := [?]string{"a.invalid", "b.invalid", "c.invalid", "d.invalid"}
+	clients: [4]^Client
+
+	for origin, i in origins {
+		index, reuse := pool_pick(&pool, origin, 443)
+		testing.expect(t, !reuse)
+		slot := &pool.slots[index]
+		slot.used = true
+		slot.port = 443
+		slot.origin_len = copy(slot.origin[:], origin)
+		clients[i] = new(Client)
+		clients[i].authed = true
+		slot.client = clients[i]
+	}
+
+	for _ in 0 ..< 3 {
+		index, _ := pool_pick(&pool, "e.invalid", 443, reuse_only = true)
+		testing.expect_value(t, index, -1)
+	}
+
+	for c in clients {
+		testing.expect(t, !c.shutdown.local_draining, "no lane is drained")
+	}
+
+	pool_close(&pool)
+
+	// A stale lane of the origin is neither closed nor given up, and a dead
+	// one is not handed out for recycling.
+	origin := "e.invalid"
+	stale := new(Client)
+	stale.authed = true
+	stale.idle = {
+		initialized   = true,
+		local_ms      = 1000,
+		last_activity = transport_now() - 2000,
+	}
+	dead := new(Client)
+	dead.dead = true
+
+	for c, i in ([]^Client{stale, dead}) {
+		slot := &pool.slots[i]
+		slot.used = true
+		slot.port = 443
+		slot.origin_len = copy(slot.origin[:], origin)
+		slot.client = c
+	}
+
+	testing.expect(t, client_idle_stale(stale, transport_now()), "the lane is stale")
+	index, reuse := pool_pick(&pool, origin, 443, reuse_only = true)
+	testing.expect(t, index == -1 && !reuse, "nothing is picked")
+	testing.expect(t, !stale.dead, "the stale lane is not closed")
+	testing.expect(t, !stale.shutdown.local_draining, "the stale lane is not drained")
+	pool_close(&pool)
+}

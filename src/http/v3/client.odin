@@ -375,6 +375,9 @@ Client :: struct {
 }
 
 // Pool lanes are finite; pinned CONNECT/WebSocket owners are never evicted.
+// With reuse_only only a live lane that takes the request is picked, and no
+// other lane is touched: none is closed, drained, recycled or evicted, and
+// no free slot is handed out (-1 otherwise).
 pool_pick :: proc(
 	pool: ^Pool,
 	origin: string,
@@ -385,6 +388,7 @@ pool_pick :: proc(
 	roots_identity: [32]u8 = {},
 	tunnel: bool = false,
 	holder: rawptr = nil,
+	reuse_only := false,
 ) -> (
 	index: int,
 	reuse: bool,
@@ -446,6 +450,11 @@ pool_pick :: proc(
 			return i, true
 		}
 
+		// Reuse only leaves a lane that cannot take the request as it is.
+		if reuse_only {
+			continue
+		}
+
 		// A lane quiet for the negotiated idle timeout may be gone at its peer
 		// (client_idle_stale). One no tunnel or holder needs is closed now, its
 		// CONNECTION_CLOSE releasing the connection if the peer still holds it,
@@ -480,6 +489,10 @@ pool_pick :: proc(
 		if c != nil && !c.dead {
 			client_begin_shutdown(c)
 		}
+	}
+
+	if reuse_only {
+		return -1, false
 	}
 
 	for i in 0 ..< limit {
@@ -785,8 +798,9 @@ pool_admit :: proc(
 	}
 
 	context.allocator = pool_allocator(pool)
-	// Reuse only touches no other lane: nothing is sent for this request
-	// unless a live lane takes it.
+	// Reuse only touches no other lane (neither here nor in pool_pick):
+	// nothing is sent for this request unless a live lane takes it, and no
+	// lane is maintained, closed, drained or recycled.
 	if !reuse_only {
 		_ = pool_maintain(pool, deadline)
 	}
@@ -801,6 +815,7 @@ pool_admit :: proc(
 		roots_identity,
 		tunnel,
 		holder,
+		reuse_only,
 	)
 
 	if reuse_only && (index < 0 || !picked) {
