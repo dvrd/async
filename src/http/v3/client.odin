@@ -3977,8 +3977,9 @@ pool_connect_check :: proc(
 
 // Opens the tunnel's stream on an adopted lane whose SETTINGS arrived and
 // queues its HEADERS. A tunnel registered while it was opening keeps its
-// entry; otherwise it takes a free one. On failure the tunnel is left as it
-// was given (the caller aborts it).
+// entry; otherwise it takes a free one. On failure the tunnel may already be
+// registered on the lane with its stream id taken: the caller aborts it
+// (client_connect_abort), which resets that stream and detaches the tunnel.
 client_connect_start :: proc(c: ^Client, tunnel: ^Client_Connect, fields: []Field) -> Client_Error {
 	if !c.connect_allowed {
 		return .Invalid_Request

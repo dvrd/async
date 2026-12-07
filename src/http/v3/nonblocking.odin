@@ -566,12 +566,6 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 	}
 
 	if !t.ready {
-		if !alive {
-			failure := client_connect_record_failure(t, client_record_failure(c, .Network))
-			client_connect_abort(t)
-			return false, true, failure
-		}
-
 		failure := Client_Error.None
 
 		if t.error != .None && t.stream.cancelled {
