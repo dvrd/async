@@ -1484,3 +1484,17 @@ tls12_server_key_exchange_takes_p384_and_sha384 :: proc(t: ^testing.T) {
 		delete(parameters)
 	}
 }
+
+// A key exchange is verified against the certificates of the server's chain:
+// none, or none parsed, leaves nothing to verify it with.
+@(test)
+tls12_verify_server_key_exchange_reports_invalid_certificates :: proc(t: ^testing.T) {
+	groups, schemes := tls12_auth_test_offers()
+	f := tls12_auth_test_fixture(0)
+	defer tls12_auth_test_destroy(&f)
+	_, nil_certs := tls12_verify_server_key_exchange(nil, f.ske, f.client, f.server, f.cipher, groups[:], schemes[:])
+	testing.expect_value(t, nil_certs, Error(Authentication_Error.Invalid_Certificates))
+	empty: Server_Certificates
+	_, no_certs := tls12_verify_server_key_exchange(&empty, f.ske, f.client, f.server, f.cipher, groups[:], schemes[:])
+	testing.expect_value(t, no_certs, Error(Authentication_Error.Invalid_Certificates))
+}

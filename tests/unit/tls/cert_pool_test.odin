@@ -344,3 +344,24 @@ cert_pool_parse_adds_bundle_after_bundle :: proc(t: ^testing.T) {
 		testing.expect(t, pool.roots[i] == &pool.certificates[i])
 	}
 }
+
+@(test)
+cert_pool_add_der_reports_invalid_certificate_for_an_empty_or_oversized_der :: proc(t: ^testing.T) {
+	pool: Cert_Pool
+	defer cert_pool_destroy(&pool)
+	oversized := make([]u8, (1 << 16) + 1)
+	defer delete(oversized)
+	testing.expect_value(t, cert_pool_add_der(&pool, nil), Error(Cert_Pool_Error.Invalid_Certificate))
+	testing.expect_value(t, cert_pool_add_der(&pool, oversized), Error(Cert_Pool_Error.Invalid_Certificate))
+	testing.expect_value(t, pool.count, 0)
+}
+
+// The pool holds MAX_ROOT_CERTIFICATES: the next one is refused before its
+// bytes are looked at.
+@(test)
+cert_pool_add_der_reports_certificate_limit :: proc(t: ^testing.T) {
+	pool: Cert_Pool
+	pool.count = MAX_ROOT_CERTIFICATES
+	testing.expect_value(t, cert_pool_add_der(&pool, []u8{1, 2, 3}), Error(Cert_Pool_Error.Certificate_Limit))
+	testing.expect_value(t, pool.count, MAX_ROOT_CERTIFICATES)
+}

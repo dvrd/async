@@ -470,3 +470,21 @@ client_hello_layout_decode_survives_mutated_and_random_hellos :: proc(t: ^testin
 	}
 	log.infof("client_hello_layout_decode: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
 }
+
+// The extensions length of a ServerHello is the rest of the message, and the
+// supported_versions extension is two octets.
+@(test)
+server_hello_decode_reports_extension_length_mismatch :: proc(t: ^testing.T) {
+	storage: [128]u8
+	wire := sh_test_server_hello(storage[:])
+	extensions_length_at :: 42
+	retry_put_u16(wire, extensions_length_at, retry_u16(wire, extensions_length_at) + 1)
+	_, err := engine_server_hello_decode(wire, false)
+	testing.expect_value(t, err, Error(Hello_Error.Extension_Length_Mismatch))
+
+	wire = sh_test_server_hello(storage[:])
+	supported_versions_size_at :: 46
+	retry_put_u16(wire, supported_versions_size_at, 3)
+	_, err = engine_server_hello_decode(wire, false)
+	testing.expect_value(t, err, Error(Hello_Error.Extension_Length_Mismatch))
+}

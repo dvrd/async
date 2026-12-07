@@ -1423,3 +1423,56 @@ async_client_alerts_the_server_before_failing :: proc(t: ^testing.T) {
 		free(stream)
 	}
 }
+
+@(test)
+engine_config_validate_reports_missing_server_name :: proc(t: ^testing.T) {
+	roots := make([]^x509.Certificate, 0)
+	config := Config{root_cas = roots, no_system_roots = true}
+	testing.expect_value(t, engine_config_validate(config), Client_Error.Missing_Server_Name)
+}
+
+@(test)
+engine_config_validate_reports_invalid_timeout :: proc(t: ^testing.T) {
+	config := Config{server_name = "localhost", no_system_roots = true, handshake_timeout = -time.Second}
+	testing.expect_value(t, engine_config_validate(config), Client_Error.Invalid_Timeout)
+}
+
+@(test)
+engine_config_validate_reports_invalid_trust_root :: proc(t: ^testing.T) {
+	roots := []^x509.Certificate{nil}
+	config := Config{server_name = "localhost", root_cas = roots}
+	testing.expect_value(t, engine_config_validate(config), Client_Error.Invalid_Trust_Root)
+}
+
+@(test)
+engine_config_validate_reports_invalid_offer :: proc(t: ^testing.T) {
+	suites := [1]Cipher_Suite{.TLS_AES_128_GCM_SHA256}
+	config := Config{server_name = "localhost", no_system_roots = true, offer = .Upstream, _cipher_suites = suites[:1]}
+	testing.expect_value(t, engine_config_validate(config), Client_Error.None)
+	// A suite the engine does not offer is not a profile.
+	unknown := [1]Cipher_Suite{Cipher_Suite(0xffff)}
+	config._cipher_suites = unknown[:1]
+	testing.expect_value(t, engine_config_validate(config), Client_Error.Invalid_Offer)
+	// A restriction without the upstream offer has nothing to restrict.
+	config.offer = .Compatible
+	config._cipher_suites = suites[:1]
+	testing.expect_value(t, engine_config_validate(config), Client_Error.Invalid_Offer)
+}
+
+@(test)
+engine_client_reports_nil_connection_and_invalid_transport :: proc(t: ^testing.T) {
+	config := Config{server_name = "localhost", no_system_roots = true}
+	testing.expect_value(t, engine_client(nil, {}, config), Client_Error.Nil_Connection)
+	conn := new(Conn)
+	defer free(conn)
+	testing.expect_value(t, engine_client(conn, {}, config), Client_Error.Invalid_Transport)
+}
+
+@(test)
+engine_async_client_reports_nil_connection_and_invalid_transport :: proc(t: ^testing.T) {
+	config := Config{server_name = "localhost", no_system_roots = true}
+	testing.expect_value(t, engine_async_client(nil, {}, {}, config), Client_Error.Nil_Connection)
+	conn := new(Async_Conn)
+	defer free(conn)
+	testing.expect_value(t, engine_async_client(conn, {}, {}, config), Client_Error.Invalid_Transport)
+}

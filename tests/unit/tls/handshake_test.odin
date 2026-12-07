@@ -1916,3 +1916,90 @@ hello_retry_request_decode_survives_mutated_and_random_messages :: proc(t: ^test
 	}
 	log.infof("hello_retry_request_decode: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
 }
+
+// A ServerHello is not a HelloRetryRequest: its random is not the fixed one.
+@(test)
+hello_retry_request_decode_reports_a_server_hello_as_invalid_retry :: proc(t: ^testing.T) {
+	storage: [128]u8
+	_, err := hello_retry_request_decode(sh_test_server_hello(storage[:]))
+	testing.expect_value(t, err, Error(Hello_Error.Invalid_Hello_Retry_Request))
+}
+
+// The extensions length of a retry is the rest of the message, and its
+// supported_versions extension is two octets.
+@(test)
+hello_retry_request_decode_reports_extension_length_mismatch :: proc(t: ^testing.T) {
+	storage: [128]u8
+	cookie := [?]u8{1, 2, 3}
+	retry := schedule_suite_retry(storage[:], .TLS_AES_128_GCM_SHA256, cookie[:], nil)
+	extensions_length_at :: 42
+	retry_put_u16(retry, extensions_length_at, retry_u16(retry, extensions_length_at) + 1)
+	_, err := hello_retry_request_decode(retry)
+	testing.expect_value(t, err, Error(Hello_Error.Extension_Length_Mismatch))
+
+	retry = schedule_suite_retry(storage[:], .TLS_AES_128_GCM_SHA256, cookie[:], nil)
+	supported_versions_size_at :: 46
+	retry_put_u16(retry, supported_versions_size_at, 3)
+	_, err = hello_retry_request_decode(retry)
+	testing.expect_value(t, err, Error(Hello_Error.Extension_Length_Mismatch))
+}
+
+// A retry whose stored ClientHello or transcript is missing or too large
+// cannot be sent.
+@(test)
+client_hello_retry_send_reports_invalid_retry :: proc(t: ^testing.T) {
+	conn := new(Conn)
+	defer free(conn)
+	conn.phase = .Hello_Retry_Received
+	_, err := client_hello_retry_send(conn)
+	testing.expect_value(t, err, Error(Hello_Error.Invalid_Retry))
+	testing.expect_value(t, conn.phase, Conn_Phase.Failed)
+
+	oversized := new(Conn)
+	defer free(oversized)
+	oversized.phase = .Hello_Retry_Received
+	oversized.retry_client_hello_size = MAX_RETRY_CLIENT_HELLO_SIZE + 1
+	_, err = client_hello_retry_send(oversized)
+	testing.expect_value(t, err, Error(Hello_Error.Invalid_Retry))
+
+	no_transcript := new(Conn)
+	defer free(no_transcript)
+	no_transcript.phase = .Hello_Retry_Received
+	no_transcript.retry_client_hello_size = 47
+	_, err = client_hello_retry_send(no_transcript)
+	testing.expect_value(t, err, Error(Hello_Error.Invalid_Retry))
+}
+
+// A flight record that does not fit what is left of the caller's flight
+// storage ends the handshake.
+@(test)
+handshake_server_flight_read_reports_server_flight_oversized :: proc(t: ^testing.T) {
+	peer: Record_Protection
+	record_protection_init(&peer, [16]u8{}, [12]u8{})
+	sealed: [RECORD_HEADER_SIZE + 64]u8
+	n, e := engine_record_seal(&peer, sealed[:], .Handshake, []u8{8, 0, 0, 2, 0, 0})
+	assert(e == nil)
+	state := Bytes_Test_Transport {
+		input = sealed[:n],
+	}
+	conn := new(Conn)
+	defer free(conn)
+	conn.phase = .Handshake_Keys_Ready
+	record_protection_init(&conn.handshake_receive, [16]u8{}, [12]u8{})
+	bytes_test_conn(conn, &state)
+	small: [5]u8
+	flight, err := handshake_server_flight_read(conn, small[:])
+	testing.expect_value(t, err, Error(Handshake_Error.Server_Flight_Oversized))
+	testing.expect_value(t, len(flight), 0)
+	testing.expect_value(t, conn.phase, Conn_Phase.Failed)
+}
+
+// The Certificate message's request context is empty in a server's flight
+// (RFC 8446 section 4.4.2): a handshake answers no request.
+@(test)
+authentication_certificates_parse_into_reports_invalid_certificate_context :: proc(t: ^testing.T) {
+	certs: Server_Certificates
+	message := []u8{u8(Handshake_Type.Certificate), 0, 0, 4, 1, 0, 0, 0}
+	err := authentication_certificates_parse_into(&certs, message, context.allocator)
+	testing.expect_value(t, err, Error(Authentication_Error.Invalid_Certificate_Context))
+}

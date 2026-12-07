@@ -847,3 +847,24 @@ pss_certificate_parameters_are_immutable_bounded_metadata :: proc(t: ^testing.T)
 		credential_test_audit_clean(t, &a)
 	}
 }
+
+@(test)
+credential_create_reports_invalid_limits :: proc(t: ^testing.T) {
+	for limit in ([]Credential_Limits{{max_certificates = -1}, {max_certificates = 17}, {max_storage_bytes = (4 << 20) + 1}}) {
+		owner, error := credential_create(credential_test_fixture_cert, credential_test_fixture_key, limit, context.allocator)
+		testing.expect_value(t, error, Error(Certificate_Error.Invalid_Limits))
+		testing.expect(t, owner == nil)
+	}
+}
+
+// A key that is the right kind of PEM block and the wrong DER.
+@(test)
+credential_create_reports_malformed_key :: proc(t: ^testing.T) {
+	labels := [?]string{"PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"}
+	for label in labels {
+		key := fmt.tprintf("-----BEGIN %s-----\naGVsbG8=\n-----END %s-----\n", label, label)
+		owner, error := credential_create(credential_test_fixture_cert, transmute([]u8)key, {}, context.allocator)
+		testing.expect_value(t, error, Error(Certificate_Error.Malformed_Key))
+		testing.expect(t, owner == nil)
+	}
+}

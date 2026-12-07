@@ -4137,3 +4137,9 @@ server_curve_preferences_choose_the_group :: proc(t: ^testing.T) {
 	_, status = server_client_hello_negotiate(hello, .Compatible, false, x448)
 	testing.expect_value(t, status, Server_Hello_Codec_Status.Unsupported)
 }
+
+@(test)
+ticket_and_anti_replay_errors_name_an_unavailable_clock :: proc(t: ^testing.T) {
+	testing.expect_value(t, ticket_error(.Clock), Error(General_Error.Clock_Unavailable))
+	testing.expect_value(t, anti_replay_error(.Clock), Error(General_Error.Clock_Unavailable))
+}

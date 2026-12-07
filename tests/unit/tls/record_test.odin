@@ -788,3 +788,39 @@ record_header_decode_survives_mutated_and_random_headers :: proc(t: ^testing.T) 
 	}
 	log.infof("record_header_decode: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
 }
+
+@(test)
+record_header_validate_plaintext_reports_the_length_of_each_type :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		kind:   TLS_Content_Type,
+		length: u16,
+		error:  Error,
+	} {
+		{.Handshake, 0, Record_Error.Empty_Handshake},
+		{.Alert, 1, Record_Error.Invalid_Alert_Length},
+		{.Alert, 3, Record_Error.Invalid_Alert_Length},
+		{.Change_Cipher_Spec, 0, Record_Error.Invalid_Change_Cipher_Spec_Length},
+		{.Change_Cipher_Spec, 2, Record_Error.Invalid_Change_Cipher_Spec_Length},
+		{.Handshake, 1, nil},
+		{.Alert, 2, nil},
+		{.Change_Cipher_Spec, 1, nil},
+	}
+	for c in cases {
+		header := Record_Header{c.kind, LEGACY_TLS_1_2, c.length}
+		testing.expect_value(t, record_header_validate_plaintext(header), c.error)
+	}
+}
+
+// A protected record whose wire length is not its header's length plus five.
+@(test)
+record_open_reports_a_wire_shorter_or_longer_than_the_header :: proc(t: ^testing.T) {
+	wire: [RECORD_HEADER_SIZE + 64]u8
+	header := record_header_encode({content_type = .Application_Data, legacy_version = LEGACY_TLS_1_2, length = 32})
+	copy(wire[:], header[:])
+	for size in ([]int{RECORD_HEADER_SIZE + 31, RECORD_HEADER_SIZE + 33}) {
+		receiver: Record_Protection
+		record_protection_init(&receiver, [16]u8{1 = 9}, [12]u8{5 = 4})
+		_, err := record_open_inner_size(&receiver, wire[:size])
+		testing.expect_value(t, err, Error(Record_Error.Record_Length_Mismatch))
+	}
+}

@@ -571,3 +571,14 @@ slice_equal :: proc(a, b: []Named_Group) -> bool {
 	}
 	return true
 }
+
+// A retry transcript that is not message_hash and the retry is no transcript.
+@(test)
+quic_server_hello_decode_reports_invalid_retry :: proc(t: ^testing.T) {
+	storage: [256]u8
+	hello := quic_retry_test_server_hello(storage[:], .X25519, 32)
+	for transcript in ([][]u8{{1, 2, 3}, {u8(Handshake_Type.Message_Hash), 0, 0, 0xff}}) {
+		_, err := quic_server_hello_decode(hello, false, transcript)
+		testing.expect_value(t, err, Error(Hello_Error.Invalid_Retry))
+	}
+}
