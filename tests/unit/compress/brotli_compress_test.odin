@@ -17,13 +17,14 @@ BROTLI_LEVELS := [?]Brotli_Level{.Fastest, .Fast, .Default, .Best, .Optimal}
 @(test)
 brotli_encode_round_trips_every_level :: proc(t: ^testing.T) {
 	sizes := [?]int{0, 1, 2, 3, 4, 5, 17, 258, 4096, 65535, 65536, 65537, 200000}
+	levels := [?]Brotli_Level{.Fastest, .Fast, .Default, .Best, Brotli_Level(10), .Optimal}
 
 	for kind in 0 ..< 5 {
 		for size in sizes {
 			data := deflate_sample(kind, size)
 			defer delete(data)
 
-			for level in BROTLI_LEVELS {
+			for level in levels {
 				packed, encode_error := brotli_encode(data, level)
 				defer delete(packed)
 
@@ -306,6 +307,116 @@ brotli_corpus_levels_stay_monotonic :: proc(t: ^testing.T) {
 		testing.expect_value(t, encode_error, nil)
 		testing.expectf(t, len(packed) <= previous + previous / 50, "level %v grew to %d from %d", level, len(packed), previous)
 		previous = len(packed)
+	}
+}
+
+// Tests that take minutes: -define:BROTLI_LONG_TESTS=true runs them.
+BROTLI_LONG_TESTS :: #config(BROTLI_LONG_TESTS, false)
+BROTLI_OPTIMAL_LEVELS := [?]Brotli_Level{Brotli_Level(10), .Optimal}
+
+// Input that makes the optimal levels store many matches. Two parts, again
+// and again: 64 KiB of random 'a' and 'b', where a position meets matches of
+// many lengths, then records R[:k] ++ [separator] for k from 330 down to 250
+// and R[:330] last. R's octets are 0x80 and up and every separator below, so
+// the positions of the last record meet older records with ever longer
+// prefixes on the way down their tree.
+brotli_adversarial_sample :: proc(size: int, allocator := context.allocator) -> []u8 {
+	data := make([]u8, size, allocator)
+	state := u64(0x9e3779b97f4a7c15)
+	record: [330]u8
+	index := 0
+
+	for index < size {
+		for _ in 0 ..< 1 << 16 {
+			if index == size {
+				break
+			}
+
+			data[index] = 'a' + u8(random(&state) & 1)
+			index += 1
+		}
+
+		for &value in record {
+			value = 0x80 | u8(random(&state) & 0x7f)
+		}
+
+		for length := 330; length >= 249 && index < size; length -= 1 {
+			// The last record is the whole of R.
+			whole := record[:330 if length == 249 else length]
+			index += copy(data[index:], whole)
+
+			if index < size {
+				data[index] = u8(random(&state) & 0x7f)
+				index += 1
+			}
+		}
+	}
+
+	return data
+}
+
+brotli_expect_round_trip :: proc(t: ^testing.T, data: []u8, level: Brotli_Level, name: string) {
+	packed, encode_error := brotli_encode(data, level)
+	defer delete(packed)
+
+	testing.expectf(t, encode_error == nil, "%s level %d: encode error %v", name, int(level), encode_error)
+
+	plain, decode_error := brotli_decode(packed)
+	defer delete(plain)
+
+	testing.expectf(t, decode_error == nil, "%s level %d: decode error %v", name, int(level), decode_error)
+	testing.expectf(t, bytes.equal(plain, data), "%s level %d did not round trip", name, int(level))
+}
+
+@(test)
+brotli_optimal_levels_round_trip_several_sub_blocks :: proc(t: ^testing.T) {
+	// One meta-block parsed in two sub-blocks whose commands are joined.
+	data := BROTLI_CORPUS[len(BROTLI_CORPUS) - 1].data[:OPTIMAL_BLOCK + OPTIMAL_BLOCK / 2]
+
+	for level in BROTLI_OPTIMAL_LEVELS {
+		brotli_expect_round_trip(t, data, level, "one and a half sub-blocks")
+	}
+}
+
+@(test)
+brotli_optimal_levels_round_trip_adversarial_input :: proc(t: ^testing.T) {
+	size := 1 << 20 if BROTLI_LONG_TESTS else 1 << 18
+	data := brotli_adversarial_sample(size)
+	defer delete(data)
+
+	for level in BROTLI_OPTIMAL_LEVELS {
+		brotli_expect_round_trip(t, data, level, "adversarial")
+	}
+}
+
+@(test)
+brotli_optimal_levels_past_the_window :: proc(t: ^testing.T) {
+	when !BROTLI_LONG_TESTS {
+		return
+	}
+
+	// The window clamps at 24 bits: the tail repeats the head from further
+	// back than any distance may reach.
+	head :: 1 << 16
+	size := 1 << 24 + head
+	data := make([]u8, size)
+	defer delete(data)
+
+	state := u64(0x2545f4914f6cdd1d)
+	text := BROTLI_CORPUS[len(BROTLI_CORPUS) - 1].data
+
+	for &value in data[:head] {
+		value = u8(random(&state))
+	}
+
+	for index in head ..< size - head {
+		data[index] = text[index % len(text)]
+	}
+
+	copy(data[size - head:], data[:head])
+
+	for level in ([?]Brotli_Level{.Best, Brotli_Level(10), .Optimal}) {
+		brotli_expect_round_trip(t, data, level, "past the window")
 	}
 }
 
