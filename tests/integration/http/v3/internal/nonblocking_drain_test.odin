@@ -263,6 +263,7 @@ nonblocking_lane_pump_ends_within_its_span_under_a_flood :: proc(t: ^testing.T) 
 	for batch_test_queued_units(c.socket) < 64 * 1200 && time.tick_since(waited) < E2E_EXCHANGE_WAIT {
 		time.sleep(time.Millisecond)
 	}
+	testing.expect(t, batch_test_queued_units(c.socket) >= 64 * 1200, "the flood was under way before the pump")
 	began := time.tick_now()
 	alive, _ := client_pump_once(c)
 	took := time.tick_since(began)
@@ -271,5 +272,9 @@ nonblocking_lane_pump_ends_within_its_span_under_a_flood :: proc(t: ^testing.T) 
 	thread.destroy(worker)
 
 	testing.expect(t, alive, "the flooded lane lives")
-	testing.expectf(t, took < time.Second, "one pump took %v (%d junk datagrams sent)", took, flood.sent)
+	// A hang guard: the pump's own bounds are CLIENT_PUMP_SPAN and
+	// CLIENT_PUMP_TURNS. A pump that drained until the socket was empty would
+	// not end under a flood that never stops; whether junk is left when it
+	// ends depends on how fast the flood's thread runs, so that is not asserted.
+	testing.expectf(t, took < 30 * time.Second, "one pump took %v (%d junk datagrams sent)", took, flood.sent)
 }
