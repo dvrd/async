@@ -1,5 +1,6 @@
 package http
 
+import "core:log"
 import "core:testing"
 
 // RFC 3986 scheme: a letter, then letters, digits, "+", "-" or ".".
@@ -112,4 +113,80 @@ field_authority_equal_normalises :: proc(t: ^testing.T) {
 		testing.expect(t, a_ok && b_ok)
 		testing.expectf(t, field_authority_equal(a, b, pair.scheme) == pair.equal, "%q vs %q", pair.a, pair.b)
 	}
+}
+
+// Whether inner is a substring of outer's memory (an empty inner always is).
+authority_part_inside :: proc(inner, outer: string) -> bool {
+	if len(inner) == 0 do return true
+	start := uintptr(raw_data(inner))
+	base := uintptr(raw_data(outer))
+	return start >= base && start + uintptr(len(inner)) <= base + uintptr(len(outer))
+}
+
+// Fixed seed, bounded rounds: valid authorities (reg-names, IPv4 and IPv6
+// literals, userinfo, ports), then flipped, inserted, overwritten and
+// truncated copies, each parsed under all eight flag combinations. The
+// parser must return false, or host, port and userinfo as substrings of the
+// input, a port of digits from 1 to 65535, a bracketed host for an IP
+// literal, and the parts the flags allow; every seed must parse under at
+// least one combination.
+@(test)
+field_authority_parse_survives_mutated_and_random_authorities :: proc(t: ^testing.T) {
+	state := u64(0x7f4a7c159e3779b9)
+	seeds := [?]string {
+		"Example.org:8443",
+		"[2001:db8::1]:443",
+		"u:p@host",
+		"[v1.example]",
+		"example.org:080",
+		"_srv.my_host~1.example:65535",
+		"127.0.0.1:80",
+		"user@[::1]:9",
+		"a%41b.example",
+		"[::ffff:192.0.2.1]",
+	}
+	storage: [96]u8
+	accepted := 0
+
+	for seed in seeds {
+		parsed := 0
+		for flags in 0 ..< 8 {
+			_, ok := field_authority_parse(seed, flags & 1 != 0, flags & 2 != 0, flags & 4 != 0)
+			if ok do parsed += 1
+		}
+		testing.expectf(t, parsed > 0, "seed %q parses under no flags", seed)
+	}
+
+	for round in 0 ..< FUZZ_ROUNDS {
+		value := fuzz_mutate(&state, seeds[round % len(seeds)], storage[:])
+
+		for flags in 0 ..< 8 {
+			require_port, allow_userinfo, allow_empty_host := flags & 1 != 0, flags & 2 != 0, flags & 4 != 0
+			authority, ok := field_authority_parse(value, require_port, allow_userinfo, allow_empty_host)
+			if !ok do continue
+			accepted += 1
+			testing.expect(t, authority_part_inside(authority.host, value))
+			testing.expect(t, authority_part_inside(authority.port, value))
+			testing.expect(t, authority_part_inside(authority.userinfo, value))
+			testing.expect(t, allow_userinfo || len(authority.userinfo) == 0)
+			testing.expect(t, !require_port || len(authority.port) > 0)
+			testing.expect(t, allow_empty_host || len(authority.host) > 0)
+			testing.expect_value(t, authority.explicit_port, len(authority.port) > 0)
+
+			if authority.ip6 {
+				testing.expect(t, len(authority.host) >= 2 && authority.host[0] == '[' && authority.host[len(authority.host) - 1] == ']')
+			}
+
+			port := 0
+			for i in 0 ..< len(authority.port) {
+				digit := authority.port[i]
+				testing.expect(t, digit >= '0' && digit <= '9')
+				port = min(port * 10 + int(digit - '0'), 65536)
+			}
+
+			testing.expect(t, !authority.explicit_port || (port >= 1 && port <= 65535))
+		}
+	}
+
+	log.infof("field_authority_parse: %d of %d parses accepted", accepted, 8 * FUZZ_ROUNDS)
 }
