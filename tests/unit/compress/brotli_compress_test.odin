@@ -3,6 +3,7 @@ package async_compress
 import "base:runtime"
 import "core:bytes"
 import core_compress "core:compress"
+import "core:mem"
 import "core:testing"
 
 brotli_encode :: proc(data: []u8, level: Brotli_Level) -> (packed: []u8, err: Error) {
@@ -418,6 +419,38 @@ brotli_optimal_levels_past_the_window :: proc(t: ^testing.T) {
 	for level in ([?]Brotli_Level{.Best, Brotli_Level(10), .Optimal}) {
 		brotli_expect_round_trip(t, data, level, "past the window")
 	}
+}
+
+@(test)
+brotli_split_signals_are_bounded_per_window :: proc(t: ^testing.T) {
+	text := BROTLI_CORPUS[len(BROTLI_CORPUS) - 1].data[:1 << 20]
+	literals := make([]u16, len(text))
+	defer delete(literals)
+
+	for value, index in text {
+		literals[index] = u16(value)
+	}
+
+	split: Split
+	defer delete(split.types)
+	defer delete(split.lengths)
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	e: Brotli_Encoder
+	brotli_encoder_begin(&e, text, Brotli_Level(10))
+	e.allocator = mem.tracking_allocator(&track)
+
+	testing.expect_value(t, split_stream(&e, literals, LITERAL_ALPHABET, .Literal, &split), nil)
+	testing.expect(t, split.count > 1)
+
+	// One octet of ids per symbol, a window of signals for 100 histograms
+	// (13 octets a symbol) and under half a mebibyte of histograms and
+	// clustering.
+	bound := len(literals) + SPLIT_SIGNAL_WINDOW * 13 + 1 << 19
+	testing.expectf(t, track.peak_memory_allocated <= i64(bound), "peak %d over %d", track.peak_memory_allocated, bound)
 }
 
 // The step decoder against streams from `core:compress/deflate`, with every

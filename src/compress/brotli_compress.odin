@@ -3103,6 +3103,8 @@ SPLIT_PARAMETERS := [Category]Split_Parameters {
 
 SPLIT_LENGTH_MIN :: 128
 SPLIT_HISTOGRAMS_FAST :: 8
+// Symbols whose signals find_blocks holds at once, one bit per histogram each.
+SPLIT_SIGNAL_WINDOW :: 1 << 16
 
 // Splits `data` into blocks of similar statistics: a few sampled histograms
 // are refined by assigning every symbol to the histogram that codes it most
@@ -3140,7 +3142,7 @@ split_stream :: proc(
 	defer delete(cost, e.allocator)
 
 	signal_stride := (count + 7) >> 3
-	signals := make([]u8, size * signal_stride, e.allocator) or_return
+	signals := make([]u8, min(size, SPLIT_SIGNAL_WINDOW) * signal_stride, e.allocator) or_return
 	defer delete(signals, e.allocator)
 
 	ids := make([]u8, size, e.allocator) or_return
@@ -3282,58 +3284,69 @@ find_blocks :: proc(
 		cost[index] = 0
 	}
 
-	for symbol, position in data {
-		costs := insert_cost[int(symbol) * count:][:count]
-		// Separate simple loops so that each one vectorizes.
-		for index in 0 ..< count {
-			cost[index] += costs[index]
-		}
+	assert(len(signals) >= min(len(data), SPLIT_SIGNAL_WINDOW) * signal_stride)
 
-		cheapest := cost[0]
+	// The signals of a window trace its path back from the cheapest
+	// histogram at its end, before the next window is seen: the path is
+	// fixed there instead of at the end of the data, which costs a little
+	// ratio and holds the signals of one window instead of every symbol's.
+	// The costs carry over from one window to the next.
+	for from := 0; from < len(data); from += SPLIT_SIGNAL_WINDOW {
+		to := min(from + SPLIT_SIGNAL_WINDOW, len(data))
 
-		for index in 1 ..< count {
-			cheapest = min(cheapest, cost[index])
-		}
-
-		choice := 0
-
-		for cost[choice] != cheapest {
-			choice += 1
-		}
-
-		ids[position] = u8(choice)
-		price := switch_cost
-
-		// Switching is cheaper while the histograms are still filling up.
-		if position < 2000 {
-			price *= 0.77 + 0.07 * f32(position) / 2000
-		}
-
-		row := signals[position * signal_stride:]
-
-		// A byte of signals at a time, gathered before it is stored: the
-		// costs are not held up by what the row holds.
-		for base := 0; base < count; base += 8 {
-			capped_set := u8(0)
-
-			for index in base ..< min(base + 8, count) {
-				value := cost[index] - cheapest
-				capped := value >= price
-				cost[index] = price if capped else value
-				capped_set |= u8(capped) << uint(index - base)
+		for position in from ..< to {
+			costs := insert_cost[int(data[position]) * count:][:count]
+			// Separate simple loops so that each one vectorizes.
+			for index in 0 ..< count {
+				cost[index] += costs[index]
 			}
 
-			row[base >> 3] = capped_set
+			cheapest := cost[0]
+
+			for index in 1 ..< count {
+				cheapest = min(cheapest, cost[index])
+			}
+
+			choice := 0
+
+			for cost[choice] != cheapest {
+				choice += 1
+			}
+
+			ids[position] = u8(choice)
+			price := switch_cost
+
+			// Switching is cheaper while the histograms are still filling up.
+			if position < 2000 {
+				price *= 0.77 + 0.07 * f32(position) / 2000
+			}
+
+			row := signals[(position - from) * signal_stride:]
+
+			// A byte of signals at a time, gathered before it is stored: the
+			// costs are not held up by what the row holds.
+			for base := 0; base < count; base += 8 {
+				capped_set := u8(0)
+
+				for index in base ..< min(base + 8, count) {
+					value := cost[index] - cheapest
+					capped := value >= price
+					cost[index] = price if capped else value
+					capped_set |= u8(capped) << uint(index - base)
+				}
+
+				row[base >> 3] = capped_set
+			}
 		}
-	}
 
-	current := int(ids[len(data) - 1])
+		current := int(ids[to - 1])
 
-	for position := len(data) - 2; position >= 0; position -= 1 {
-		if signals[position * signal_stride + current >> 3] & (1 << uint(current & 7)) != 0 {
-			current = int(ids[position])
+		for position := to - 2; position >= from; position -= 1 {
+			if signals[(position - from) * signal_stride + current >> 3] & (1 << uint(current & 7)) != 0 {
+				current = int(ids[position])
+			}
+
+			ids[position] = u8(current)
 		}
-
-		ids[position] = u8(current)
 	}
 }
