@@ -12,67 +12,42 @@ permissions:
 
 jobs:
   publish:
-    if: >-
-      startsWith(github.event.head_commit.message, 'Merge pull request #') &&
-      contains(github.event.head_commit.message, format(' from {0}/develop', github.repository_owner))
     concurrency:
       group: async-main-releases
       cancel-in-progress: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Read the pinned Odin fork commit
+        run: echo "ODIN_COMMIT=$(cat ODIN_COMMIT)" >> "$GITHUB_ENV"
+
+      - name: Check out the Odin fork
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ vars.ODIN_FORK_REPOSITORY }}
+          ref: ${{ env.ODIN_COMMIT }}
+          path: odin
+          token: ${{ secrets.ODIN_FORK_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Install the compiler's dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm llvm-dev lld
+
+      - name: Build the Odin compiler
+        run: cd odin && ./build_odin.sh release
+
+      - name: Build the release tool
+        run: odin/odin build tools/release -out:"$RUNNER_TEMP/release"
+
       - name: Publish the version that the merged commits produce
         env:
           GH_TOKEN: ${{ github.token }}
-          MERGE_SHA: ${{ github.sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-          breaking='^[[:alpha:]][[:alnum:]-]*(\([^()]+\))?!:'
-          feature='^feat(\([^()]+\))?:'
-          footer='^BREAKING[ -]CHANGE:'
-
-          git merge-base --is-ancestor "$MERGE_SHA" HEAD
-          # A merge that a published release already contains has nothing left
-          # to publish. A rerun of a failed run after a later merge released it
-          # would otherwise publish an older version and mark it Latest.
-          containing=$(git tag --contains "$MERGE_SHA" | grep -E "$stable" || true)
-          if [[ -n "$containing" ]]; then
-            exit 0
-          fi
-          previous=$(git tag --merged "$MERGE_SHA" --sort=-version:refname | grep -E "$stable" | sed -n '1p' || true)
-          range=${previous:+$previous..}$MERGE_SHA
-          # A rerun of an already published pull request has no work to do.
-          if [[ -z "$(git rev-list -n 1 "$range")" ]]; then
-            exit 0
-          fi
-
-          # Every commit since the last release counts, so a run that failed
-          # is finished by the next merge. The largest change wins.
-          IFS=. read -r major minor patch <<< "${previous:-v0.0.0}"
-          major=${major#v}
-          # The logs go into variables first: grep -q closes a pipe early, and
-          # with pipefail the SIGPIPE of git log would count as "no match".
-          subjects=$(git log --format=%s "$range")
-          bodies=$(git log --format=%b "$range")
-          if grep -qE "$breaking" <<< "$subjects" || grep -qE "$footer" <<< "$bodies"; then
-            # Before v1.0.0 a breaking change raises the minor number.
-            if [[ $major -eq 0 ]]; then
-              minor=$((minor + 1)); patch=0
-            else
-              major=$((major + 1)); minor=0; patch=0
-            fi
-          elif grep -qE "$feature" <<< "$subjects"; then
-            minor=$((minor + 1)); patch=0
-          else
-            patch=$((patch + 1))
-          fi
-          tag="v$major.$minor.$patch"
-          gh release create "$tag" --target "$MERGE_SHA" --title "async $tag" \
-            --generate-notes ${previous:+--notes-start-tag "$previous"} --latest
+        run: '"$RUNNER_TEMP/release" publish "$GITHUB_SHA"'
