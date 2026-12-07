@@ -1488,3 +1488,32 @@ ws_session_invalid_utf8_fails_mid_frame :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(m.messages), 0)
 	testing.expect_value(t, s._close.message, websocket.Message_Error.Invalid_UTF8)
 }
+
+// The Error each way a session can end maps to, from its WS_Close alone: the
+// recorded Error first, else the reason's, else .Handle_Closed.
+@(test)
+ws_end_error_maps_each_reason :: proc(t: ^testing.T) {
+	Row :: struct {
+		close: WS_Close,
+		want:  Error,
+	}
+	rows := []Row {
+		{{reason = .Peer_Close, clean = true}, .EOF},
+		{{reason = .Refused}, .Policy_Refused},
+		{{reason = .Protocol_Error}, protocol_failed()},
+		{{reason = .Invalid_Data}, protocol_failed()},
+		{{reason = .Too_Big}, .Capacity},
+		{{reason = .Timeout}, .Deadline_Exceeded},
+		{{reason = .Cancelled}, .Host_Cancelled},
+		{{reason = .Transport, error = .Peer_Reset}, .Peer_Reset},
+		{{reason = .Peer_Close, error = .Deadline_Exceeded}, .Deadline_Exceeded},
+		{{reason = .Local_Close, clean = true}, .Handle_Closed},
+		{{}, .Handle_Closed},
+	}
+	for row in rows {
+		testing.expectf(t, ws_end_error(row.close) == row.want, "%v: %v, want %v", row.close.reason, ws_end_error(row.close), row.want)
+	}
+	session: WS_Session
+	session._close = {reason = .Too_Big}
+	testing.expect_value(t, ws_session_end_error(&session), Error(.Capacity))
+}

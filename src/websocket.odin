@@ -275,6 +275,9 @@ WS_Session :: struct {
 	_finished:         bool,
 	_close:            WS_Close,
 	_closed:           bool,
+	// Where ws_finish also writes the end, before on_close: the unified
+	// server's record, which outlives a session that on_close destroys.
+	_end_copy:         ^WS_Close,
 	// What the last pumps waited on.
 	_want_read:        bool,
 	_want_write:       bool,
@@ -735,11 +738,16 @@ ws_session_message_next :: proc(s: ^WS_Session, out: ^WS_Message) -> Error {
 // that has not ended has no reason, so it answers .Handle_Closed: check
 // ws_session_closed first.
 ws_session_end_error :: proc(s: ^WS_Session) -> Error {
-	if s._close.error != nil {
-		return s._close.error
+	return ws_end_error(s._close)
+}
+
+// ws_session_end_error over a WS_Close: for an end kept past the session.
+ws_end_error :: proc(close: WS_Close) -> Error {
+	if close.error != nil {
+		return close.error
 	}
 
-	#partial switch s._close.reason {
+	#partial switch close.reason {
 	case .Peer_Close:
 		return .EOF
 	case .Refused:
@@ -1775,6 +1783,10 @@ ws_finish :: proc(s: ^WS_Session) {
 	close.code = s._sent_code if s._close_sent else WS_CLOSE_ABNORMAL
 	close.peer_code = s._peer_code if s._close_received else WS_CLOSE_ABNORMAL
 	ws_outputs_clear(s)
+	if s._end_copy != nil {
+		s._end_copy^ = s._close
+	}
+
 	if on_close := s._config.events.on_close; on_close != nil {
 		reported := s._close
 		on_close(s, &reported, s._config.events.user)

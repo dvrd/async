@@ -3832,6 +3832,7 @@ internal	ws_dial_begin_failed	proc	proc(d: ^WS_Dial, error: Error, upgrade: webs
 internal	ws_dial_fail	proc	proc(d: ^WS_Dial, error: Error) -> Error
 internal	ws_drain	proc	proc(s: ^WS_Session) -> bool
 internal	ws_encode	proc	proc(s: ^WS_Session, fin: bool, opcode: websocket.Opcode, payload: []u8, what: WS_Wire)
+internal	ws_end_error	proc	proc(close: WS_Close) -> Error
 internal	ws_fail	proc	proc(s: ^WS_Session, reason: WS_Close_Reason, error: Error)
 internal	ws_fill	proc	proc(s: ^WS_Session) -> bool
 internal	ws_finish	proc	proc(s: ^WS_Session)

@@ -22,6 +22,8 @@ An HTTP/1.1 handler that returns `.Done` after `response_send` but before its re
 
 When a connection is cancelled (a shutdown deadline, `server_cancel`), an HTTP/2 handler's closing call is final, as on HTTP/1.1 and HTTP/3: what it returns is ignored and the request is freed with the connection. `h2_server_cancel` used to return `.Yield` until every handler returned `.Done`, so a handler that returned `.Waiting` on that call kept the worker spinning and the server never finished. A standalone `H2_Server` host whose handler returned `.Waiting` on its closing call during cancel now has the request freed after that call.
 
+A websocket session whose `on_close` destroys it (`ws_session_destroy` allows that) now ends cleanly over HTTP/1.1 too: the handler's closing call sees `request_reset` false after a clean close. The server used to read the end from the destroyed session and reported a reset with `.Handle_Closed`. HTTP/2 and HTTP/3 were not affected. The new internal `ws_end_error(close)` is `ws_session_end_error` over a `WS_Close`.
+
 **Hosts check:** nothing to change for Saba (it does not use `Server`) or surf (its test site uses `Server` with plain handlers and no websocket `on_close`, `ws_accept` or `h2_server_cancel`: `grep -rn "on_close\|ws_accept\|h2_server_cancel" tests/support/site` finds nothing).
 
 ### Only `SERVER_HANDSHAKES_OFF` and `SERVER_ENCODERS_OFF` turn the server's caps off

@@ -187,6 +187,9 @@ Server_Request :: struct {
 	// HTTP/1.1: the session ws_accept answered with a 101; the
 	// connection binds it once the 101 is out.
 	_ws:       ^WS_Session,
+	// HTTP/1.1: how that session ended, written by the session before its
+	// on_close, which may destroy it.
+	_ws_end:   WS_Close,
 	// The answer the server owns: a refused websocket request's, or
 	// response_bytes'. Destroyed when the request ends.
 	_answer:   Exchange_Body,
@@ -1474,6 +1477,7 @@ ws_accept :: proc(
 		refusal, error = ws_accept_h1(via.connection, via.request, policy, out, config)
 		if error == nil && refusal.status == 0 {
 			r._ws = out
+			out._end_copy = &r._ws_end
 		}
 	case Server_H2:
 		refusal, error = ws_accept_h2(via.server, via.request, policy, out, config)
@@ -2569,6 +2573,11 @@ server_h1_abandon :: proc(conn: ^Server_Connection) {
 	s := conn.server
 	rec := &conn.request
 	rec._closed, rec._reset = true, true
+	if ws_session_valid(rec._ws) {
+		// A session that was never bound outlives the record it would write to.
+		rec._ws._end_copy = nil
+	}
+
 	if rec._reason == nil {
 		// The connection ended under the request: its Error, else a cancel.
 		ended := conn.h1._error
@@ -2584,10 +2593,13 @@ server_h1_abandon :: proc(conn: ^Server_Connection) {
 server_ws_end :: proc(conn: ^Server_Connection) {
 	s := conn.server
 	rec := &conn.request
-	closing, _ := ws_session_closed(rec._ws)
-	rec._closed, rec._reset = true, !closing.clean
-	if !closing.clean {
-		rec._reason = ws_session_end_error(rec._ws)
+	rec._closed, rec._reset = true, !rec._ws_end.clean
+	if !rec._ws_end.clean {
+		rec._reason = ws_end_error(rec._ws_end)
+	}
+
+	if ws_session_valid(rec._ws) {
+		rec._ws._end_copy = nil
 	}
 
 	_ = s._handler(rec, cast(^Server_Response)rec, s._user)

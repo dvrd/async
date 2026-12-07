@@ -49,6 +49,8 @@ US_Route :: enum {
 	Trailers,
 	Ws,
 	Ws_Strict,
+	// As /ws, with an on_close that destroys the session.
+	Ws_Destroy,
 	// ub_handler's routes (response_bytes).
 	Bytes,
 	Big,
@@ -172,6 +174,8 @@ us_route :: proc(path: string) -> US_Route {
 		return .Ws
 	case "/ws-strict":
 		return .Ws_Strict
+	case "/ws-destroy":
+		return .Ws_Destroy
 	case "/hold":
 		return .Hold
 	case "/late-body":
@@ -506,17 +510,22 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		}
 		text := fmt.bprintf(q.out[:], "slow %s", us_protocol_name(protocol))
 		us_answer(w, q, 200, transmute([]u8)text)
-	case .Ws, .Ws_Strict:
+	case .Ws, .Ws_Strict, .Ws_Destroy:
 		// /ws accepts any origin; /ws-strict has no origin policy, so a
 		// request that carries an Origin is refused with 403.
 		policy: async.WS_Accept_Policy
-		if q.route == .Ws {
+		if q.route != .Ws_Strict {
 			policy.origin = proc(origin: string, user: rawptr) -> bool {return true}
 		}
 		config := async.WS_Session_Config {
 			events = {on_message = proc(s: ^async.WS_Session, message: ^async.WS_Message, user: rawptr) {
 					_ = async.ws_session_message_send(s, message.kind, message.payload)
 				}},
+		}
+		if q.route == .Ws_Destroy {
+			config.events.on_close = proc(s: ^async.WS_Session, close: ^async.WS_Close, user: rawptr) {
+				async.ws_session_destroy(s)
+			}
 		}
 		error := async.ws_accept(r, w, policy, &q.session, config)
 		switch error {
@@ -646,7 +655,7 @@ ub_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 		error = async.response_bytes(w, 200, app.big)
 	case .Huge:
 		error = async.response_bytes(w, 200, app.huge)
-	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Late_Body, .Trailers, .Ws, .Ws_Strict, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies, .Coding_Hold:
+	case .Missing, .Hello, .Echo, .Slow, .Hold, .Part, .Late_Body, .Trailers, .Ws, .Ws_Strict, .Ws_Destroy, .Stream, .Late_Head, .Poll, .Cookie, .Padded, .Gzip, .Set_Cookies, .Coding_Hold:
 		error = async.response_text(w, 404, "missing")
 	}
 	if error != nil {
@@ -2655,4 +2664,77 @@ server_cancel_ends_a_handler_that_keeps_waiting :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expectf(t, records == 0, "no request record left allocated (%d)", records)
+}
+
+// A session whose on_close destroys it (ws_session_destroy allows that) over
+// each protocol: every client echoes and closes cleanly, and the handler's
+// closing call sees the request closed, not reset. Over HTTP/1.1 the server
+// used to read the end from the destroyed session, which answers "not
+// ended", and reported the clean close as a reset with .Handle_Closed.
+@(test)
+server_websocket_destroyed_in_on_close_ends_cleanly :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls       = us_tls(app),
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
+		websocket = true,
+	}
+	if !us_start_shared(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	roots := new(async.Cert_Pool, runtime.heap_allocator())
+	defer free(roots, runtime.heap_allocator())
+	if added, roots_error := async.cert_pool_parse(roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	pool := new(async.H3_Pool, runtime.heap_allocator())
+	defer free(pool, runtime.heap_allocator())
+	assert(async.h3_pool_init(pool, {}) == nil)
+
+	clients := new([3]USW_Client, runtime.heap_allocator())
+	defer free(clients, runtime.heap_allocator())
+	for &c, i in clients {
+		c.protocol = async.Protocol(i)
+		c.port, c.roots, c.pool, c.path = app.port, roots, pool, "/ws-destroy"
+	}
+	for &c in clients {
+		usw_start(&c, &r)
+	}
+	for &c in clients {
+		usw_wait(t, &c)
+	}
+	for &c in clients {
+		testing.expectf(t, c.error == nil, "%v: %v", c.protocol, c.error)
+		testing.expectf(
+			t,
+			c.echo_n > 0 && string(c.echo[:c.echo_n]) == string(c.sent[:c.sent_n]),
+			"%v echoed %q",
+			c.protocol,
+			string(c.echo[:c.echo_n]),
+		)
+		testing.expectf(t, c.closed && c.close.clean, "%v closed cleanly: %v", c.protocol, c.close)
+	}
+
+	us_stop(t, app)
+	for p in async.Protocol {
+		testing.expectf(t, us_count(&app.requests, p) == 1, "%v: one request (%d)", p, us_count(&app.requests, p))
+	}
+	// HTTP/1.1 reports the end of its session itself: clean, so not reset.
+	// HTTP/2 and HTTP/3 take it from the tunnel, which the client may reset
+	// once it dropped its exchange after the clean close (see
+	// server_accepts_websockets_over_each_protocol).
+	testing.expect_value(t, us_count(&app.ws_resets, .HTTP1), 0)
+	testing.expect_value(t, us_count(&app.resets, .HTTP1), 0)
+	testing.expect_value(t, us_count(&app.closed, .HTTP1), 1)
+	testing.expectf(t, app.failure[.HTTP1] == nil, "HTTP1: request_failure of a clean close: %v", app.failure[.HTTP1])
+	log.infof("websocket requests reset per protocol: %v", app.ws_resets)
+	async.h3_pool_destroy(pool)
+	async.cert_pool_destroy(roots)
+	us_end(t, app)
 }
