@@ -1136,7 +1136,8 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 }
 
 // h2_server_stats is safe from another thread up to h2_server_destroy, which
-// waits for a read in progress before it zeroes the counters.
+// waits for a read in progress before it zeroes the counters. bytes_sent is
+// what the driver counted (h2_driver_write).
 @(test)
 h2_server_stats_from_another_thread :: proc(t: ^testing.T) {
 	Probe :: struct {
@@ -1147,7 +1148,8 @@ h2_server_stats_from_another_thread :: proc(t: ^testing.T) {
 	defer free(p)
 	p.s._self = &p.s
 	p.s._stats = {resumes = 7, streams_total = 2}
-	testing.expect_value(t, h2_server_stats(&p.s).resumes, u64(7))
+	p.s._driver.bytes_sent = 4096
+	testing.expect_value(t, h2_server_stats(&p.s), H2_Server_Stats{resumes = 7, streams_total = 2, bytes_sent = 4096})
 
 	testing.expect(t, any_thread_enter(&p.s._gate))
 	destroyer := thread.create_and_start_with_poly_data(p, proc(p: ^Probe) {

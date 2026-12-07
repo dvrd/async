@@ -341,6 +341,8 @@ H2_Server_Stats :: struct {
 	streams_open:  u64,
 	// Requests the server accepted.
 	streams_total: u64,
+	// Octets the connection's Stream took: frames, before TLS adds its records.
+	bytes_sent:    u64,
 }
 
 // An RFC 8441 tunnel: the DATA frames of one extended CONNECT stream as a
@@ -640,6 +642,7 @@ h2_server_stats :: proc(s: ^H2_Server) -> H2_Server_Stats {
 		passes = intrinsics.atomic_load_explicit(&s._stats.passes, .Relaxed),
 		streams_open = intrinsics.atomic_load_explicit(&s._stats.streams_open, .Relaxed),
 		streams_total = intrinsics.atomic_load_explicit(&s._stats.streams_total, .Relaxed),
+		bytes_sent = intrinsics.atomic_load_explicit(&s._driver.bytes_sent, .Relaxed),
 	}
 }
 
@@ -1475,6 +1478,9 @@ H2_Driver :: struct {
 	// ends the connection, but may still send (a PING, a SETTINGS ack) and
 	// read until its end, so the close lingers (h2_driver_abortive).
 	peer_goaway:                                bool,
+	// Octets the Stream took (h2_driver_write); h2_server_stats reads them
+	// from any thread.
+	bytes_sent:                                 u64,
 }
 
 // A stream's received body: the engine holds the octets in the stream's
@@ -2154,6 +2160,7 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 		}
 
 		http.rate_pay(&d.output, i64(n))
+		intrinsics.atomic_add_explicit(&d.bytes_sent, u64(n), .Relaxed)
 		progress = true
 	}
 

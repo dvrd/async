@@ -1570,6 +1570,7 @@ internal	H2_Driver.scope_owned	field	bool
 internal	H2_Driver.fed	field	bool
 internal	H2_Driver.write_failed	field	bool
 internal	H2_Driver.peer_goaway	field	bool
+internal	H2_Driver.bytes_sent	field	u64
 internal	H2_Driver_Config	struct	struct
 internal	H2_Driver_Config.role	field	http2.Role
 internal	H2_Driver_Config.limits	field	H2_Limits
@@ -1780,6 +1781,7 @@ internal	H2_Server_Stats.resumes	field	u64
 internal	H2_Server_Stats.passes	field	u64
 internal	H2_Server_Stats.streams_open	field	u64
 internal	H2_Server_Stats.streams_total	field	u64
+internal	H2_Server_Stats.bytes_sent	field	u64
 internal	H2_Server_Stream	struct	struct
 internal	H2_Server_Stream.request	field	H2_Request
 internal	H2_Server_Stream.handle	field	http2.Stream_Handle
