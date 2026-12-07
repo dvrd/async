@@ -24,6 +24,8 @@ When a connection is cancelled (a shutdown deadline, `server_cancel`), an HTTP/2
 
 A websocket session whose `on_close` destroys it (`ws_session_destroy` allows that) now ends cleanly over HTTP/1.1 too: the handler's closing call sees `request_reset` false after a clean close. The server used to read the end from the destroyed session and reported a reset with `.Handle_Closed`. HTTP/2 and HTTP/3 were not affected. The new internal `ws_end_error(close)` is `ws_session_end_error` over a `WS_Close`.
 
+A websocket refusal that `ws_accept` could not send (it returns that error, not `.Policy_Refused`) is no longer the server's answer: the handler's `.Done` abandons the request at once, as for any unanswered request, instead of holding it until a deadline or the peer ended it.
+
 **Hosts check:** nothing to change for Saba (it does not use `Server`) or surf (its test site uses `Server` with plain handlers and no websocket `on_close`, `ws_accept` or `h2_server_cancel`: `grep -rn "on_close\|ws_accept\|h2_server_cancel" tests/support/site` finds nothing).
 
 ### Only `SERVER_HANDSHAKES_OFF` and `SERVER_ENCODERS_OFF` turn the server's caps off

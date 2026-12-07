@@ -1509,7 +1509,6 @@ server_ws_refuse :: proc(w: ^Server_Response, answer: WS_Refusal) -> Error {
 		return initialised
 	}
 
-	r._owned = true
 	head := HTTP_Response_Head {
 		status         = refusal.status,
 		headers        = refusal.headers[:refusal.header_count],
@@ -1517,11 +1516,19 @@ server_ws_refuse :: proc(w: ^Server_Response, answer: WS_Refusal) -> Error {
 	}
 
 	if exchange_respond(x, head) != nil || exchange_finish(x) != nil {
+		exchange_destroy(x)
 		// The refusal head is the server's own: a fault, not the caller's.
 		return internal_fault()
 	}
 
-	return response_send(w, x)
+	if error := response_send(w, x); error != nil {
+		exchange_destroy(x)
+		return error
+	}
+
+	r._owned = true
+
+	return {}
 }
 
 // ---------------------------------------------------------------------------

@@ -789,3 +789,20 @@ server_drain_marks_the_server_stopping :: proc(t: ^testing.T) {
 	testing.expect(t, server_stopping(s), "a drained server is stopping")
 	testing.expect(t, !sync.atomic_load(&s._shutdown), "the drain is not a shutdown")
 }
+
+// A websocket refusal the protocol did not take is not the server's answer:
+// the request is not held as answered (the handler's .Done abandons it at
+// once) and the refusal's exchange is destroyed.
+@(test)
+server_ws_refuse_owns_only_what_it_sent :: proc(t: ^testing.T) {
+	h2 := H2_Request {
+		allocator = context.allocator,
+	}
+	record := Server_Request {
+		_via = Server_H2{nil, &h2},
+	}
+	sent := server_ws_refuse(cast(^Server_Response)&record, {status = 400})
+	testing.expect(t, sent != nil, "h2_respond on no server refuses the answer")
+	testing.expect_value(t, sent, Error(.Not_Initialized))
+	testing.expect(t, !record._owned, "a refusal that was not sent is not owned")
+}
