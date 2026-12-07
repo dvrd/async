@@ -479,6 +479,14 @@ Live :: struct {
 	// connection ended (.Connection), or its idle timer did (.Deadline).
 	release_reason:                                            Release_Reason,
 	phase_hold:                                                bool,
+	// What server_service knew after it last serviced the connection whole:
+	// bytes_in when it last sent, whether nothing in flight could make it
+	// send (live_quiet), and when its earliest timer is due (live_next_due,
+	// transport_now). A quiet connection that took no datagram since is
+	// skipped until then.
+	sent_bytes_in:                                             int,
+	quiet:                                                     bool,
+	next_due_ms:                                               i64,
 	// The glitch budget (unproductive_frames): tokens left, when it was last
 	// refilled (transport_now), and whether it was filled.
 	unproductive_left:                                         int,
@@ -3258,24 +3266,26 @@ listener_release_reservation :: proc(s: ^Server, reserved: bool) {
 // handshake is served on every step, and any whose timer is due.
 server_service :: proc(s: ^quic.Listener, complete: bool) {
 	context.allocator = s.allocator
+	now := transport_now()
 
 	for &c in s.peers {
 		p := live_of(c)
 
-		if p == nil {
+		if p == nil || live_service_skips(p, now) {
 			continue
 		}
 
 		ready := complete || !p.adopted
 
 		if !p.dead && !ready {
-			now := transport_now()
-			timer := quic.connection_timer(&p.transport, now)
-			ready = timer.armed && timer.at <= now
+			at := transport_now()
+			timer := quic.connection_timer(&p.transport, at)
+			ready = timer.armed && timer.at <= at
 		}
 
 		if !p.dead && ready {
 			live_send(p)
+			p.sent_bytes_in = p.bytes_in
 		}
 
 		if live_closing(p) {
@@ -3288,8 +3298,87 @@ server_service :: proc(s: ^quic.Listener, complete: bool) {
 			live_close(p)
 			free(p)
 			c = nil
+			continue
+		}
+
+		p.quiet = live_quiet(p)
+
+		if p.quiet {
+			p.next_due_ms = live_next_due(p, transport_now())
 		}
 	}
+}
+
+// Whether server_service may pass the connection by: it is established and
+// quiet, took no datagram since it last sent, no timer of it is due, and
+// nothing that does not come with a datagram or a timer asks it to send (a
+// datagram the socket held back, control or QPACK stream octets, a GOAWAY
+// either way). The requests it admitted (shutdown.have_admitted) do not.
+live_service_skips :: proc(p: ^Live, now: i64) -> bool {
+	return(
+		p.quiet &&
+		p.adopted &&
+		!p.dead &&
+		p.bytes_in == p.sent_bytes_in &&
+		now < p.next_due_ms &&
+		p.pending_output.n == 0 &&
+		p.control.sent >= p.control.n &&
+		p.encoder.sent >= p.encoder.n &&
+		p.decoder.sent >= p.decoder.n &&
+		!p.shutdown.local_draining &&
+		!p.shutdown.pending &&
+		!p.shutdown.sent &&
+		!p.shutdown.received &&
+		!p.shutdown.close_started &&
+		!p.draining &&
+		!p.timeout_closing &&
+		!p.request_idle_closing &&
+		!p.duration_closing \
+	)
+}
+
+// An established connection with nothing in flight: no request open, no
+// request or response octets in the transport. Only a datagram or a timer
+// makes it send.
+live_quiet :: proc(p: ^Live) -> bool {
+	return p.adopted && !p.early_started && !p.dead && !live_requests_in_flight(p)
+}
+
+// When the connection's earliest timer is due (transport_now; max(i64) when
+// none): the transport's (loss, pacing, idle and drain), the handshake
+// deadline, the no-request limit, the duration limit and the request phase
+// deadlines.
+live_next_due :: proc(p: ^Live, now: i64) -> i64 {
+	due := max(i64)
+
+	if timer := quic.connection_timer(&p.transport, now); timer.armed {
+		due = min(due, timer.at)
+	}
+
+	if !p.complete && p.idle.initialized {
+		due = min(due, p.handshake_deadline)
+	}
+
+	if limit := request_idle_ms(p.config); limit > 0 && p.request_quiet_at != 0 {
+		due = min(due, p.request_quiet_at + (2 * limit if p.request_idle_closing else limit))
+	}
+
+	if !p.duration_closing && p.config.max_connection_duration > 0 && p.admitted_at != (time.Time{}) {
+		left := p.config.max_connection_duration - time.since(p.admitted_at)
+		due = min(due, now + max(i64(left / time.Millisecond), 0))
+	}
+
+	if p.config.request_phases.enabled {
+		for &slot in p.in_streams {
+			if !slot.used || slot.released || slot.phase == .None || slot.phase == .Tunnel || slot.phase == .Terminal {
+				continue
+			}
+
+			due = min(due, slot.phase_until)
+		}
+	}
+
+	return due
 }
 
 // Admission/producer ownership and retained transport ownership are separate.

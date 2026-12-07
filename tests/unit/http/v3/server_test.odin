@@ -683,3 +683,169 @@ h3_deadline_closed_connection_answers_datagrams_with_its_close :: proc(t: ^testi
 	testing.expect(t, !s.transport.closing_due, "the close owed for the datagram was not written again")
 	testing.expect(t, !s.dead && s.timeout_closing, s.reason)
 }
+
+no_certificate :: proc(hello: ^tls.Client_Hello_Info, user: rawptr) -> ^tls.Certificate {
+	return nil
+}
+
+// A server and the peer table its listener walks.
+Test_Server :: struct {
+	server: Server,
+	peers:  [8]^quic.Server_Conn,
+}
+
+test_server_open :: proc() -> ^Test_Server {
+	ts := new(Test_Server)
+	ts.server.config = listener_config_default()
+	ts.server.config.get_certificate = no_certificate
+	ts.server.peers = ts.peers[:]
+
+	return ts
+}
+
+test_server_close :: proc(ts: ^Test_Server) {
+	for c in ts.peers {
+		if p := live_of(c); p != nil {
+			live_close(p)
+			free(p)
+		}
+	}
+
+	free(ts)
+}
+
+// An established connection whose earliest timer is each of its timers in
+// turn: live_next_due is that one.
+@(test)
+h3_live_next_due_is_the_earliest_timer :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	s := new(Live)
+	defer free(s)
+	p := open_live_pair(t, s)
+	defer close_live_pair(p)
+	s.adopted = true
+	s.complete = true
+	s.config = listener_config_default()
+	s.config.request_idle_timeout = -1
+	now := transport_now()
+	transport := max(i64)
+
+	if timer := quic.connection_timer(&s.transport, now); timer.armed {
+		transport = timer.at
+	}
+
+	testing.expect(t, transport > now + 100, "the transport's own timer is far")
+	testing.expect_value(t, live_next_due(s, now), transport)
+
+	s.complete = false
+	s.idle.initialized = true
+	s.handshake_deadline = now + 7
+	testing.expect_value(t, live_next_due(s, now), now + 7)
+	s.complete = true
+	s.idle.initialized = false
+
+	s.config.request_idle_timeout = 5 * time.Millisecond
+	s.request_quiet_at = now
+	testing.expect_value(t, live_next_due(s, now), now + 5)
+	s.request_idle_closing = true
+	testing.expect_value(t, live_next_due(s, now), now + 10)
+	s.request_idle_closing = false
+	s.config.request_idle_timeout = -1
+
+	s.config.max_connection_duration = 40 * time.Millisecond
+	s.admitted_at = time.now()
+	due := live_next_due(s, now)
+	testing.expectf(t, due > now && due <= now + 40, "the duration limit: %d after now", due - now)
+	s.duration_closing = true
+	testing.expect_value(t, live_next_due(s, now), transport)
+	s.duration_closing = false
+	s.config.max_connection_duration = 0
+
+	s.config.request_phases = {
+		enabled        = true,
+		header         = time.Second,
+		body           = time.Second,
+		large_body     = time.Second,
+		response       = time.Second,
+		connect_accept = time.Second,
+		connect_close  = time.Second,
+	}
+	slot := live_in_stream(s, 0)
+	slot.phase = .Header
+	slot.phase_until = now + 3
+	testing.expect_value(t, live_next_due(s, now), now + 3)
+	slot.phase = .Tunnel
+	testing.expect_value(t, live_next_due(s, now), transport)
+	slot.phase = .Body
+	live_release(s, slot, .Completed)
+	testing.expect_value(t, live_next_due(s, now), transport)
+}
+
+H3_SERVICE_FAR :: max(i64) - 1
+
+// server_service passes by an established connection with nothing in flight,
+// no datagram since it last sent and no timer due; a datagram, a due timer,
+// control octets waiting, a shutdown or an open request has it serviced.
+@(test)
+h3_server_service_passes_by_a_quiet_connection :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	ts := test_server_open()
+	defer test_server_close(ts)
+	s := &ts.server
+	p := new(Live)
+	defer free(p)
+	pair := open_live_pair(t, p)
+	defer close_live_pair(pair)
+	p.adopted = true
+	p.complete = true
+	p.have_peer = true
+	p.config = s.config
+	ts.peers[0] = &p.conn
+	defer ts.peers[0] = nil
+
+	server_service(&s.ln, false)
+	testing.expect(t, p.quiet, "nothing in flight")
+	testing.expect(t, p.next_due_ms > transport_now(), "nothing due")
+
+	serviced :: proc(t: ^testing.T, s: ^Server, p: ^Live, want: bool, label: string) {
+		p.next_due_ms = H3_SERVICE_FAR
+		server_service(&s.ln, false)
+		testing.expectf(t, (p.next_due_ms != H3_SERVICE_FAR) == want, "%s: serviced %v", label, p.next_due_ms != H3_SERVICE_FAR)
+	}
+
+	serviced(t, s, p, false, "quiet")
+	p.bytes_in += 100
+	serviced(t, s, p, true, "a datagram")
+	serviced(t, s, p, true, "a datagram not yet answered")
+	p.sent_bytes_in = p.bytes_in
+	serviced(t, s, p, false, "answered")
+
+	p.next_due_ms = transport_now()
+	server_service(&s.ln, false)
+	testing.expect(t, p.next_due_ms > transport_now(), "a due timer was serviced")
+
+	p.control.n = 1
+	serviced(t, s, p, true, "control octets")
+	p.control.n = 0
+	p.shutdown.local_draining = true
+	serviced(t, s, p, true, "a shutdown")
+	p.shutdown.local_draining = false
+	p.shutdown.received = true
+	serviced(t, s, p, true, "a GOAWAY from the peer")
+	p.shutdown = {}
+	serviced(t, s, p, false, "quiet again")
+	// Every connection that served a request records it for its GOAWAY.
+	p.shutdown.have_admitted = true
+	p.shutdown.highest_admitted = 8
+	serviced(t, s, p, false, "quiet after admitting requests")
+	p.shutdown = {}
+
+	// A request opens with a datagram: the service that takes it finds the
+	// connection busy, and passes it by on no later step.
+	_ = live_in_stream(p, 0)
+	p.bytes_in += 100
+	server_service(&s.ln, false)
+	testing.expect(t, !p.quiet, "a request is in flight")
+	p.sent_bytes_in = p.bytes_in
+	testing.expect(t, !live_service_skips(p, transport_now()), "an open request is serviced")
+}
