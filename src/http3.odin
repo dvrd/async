@@ -178,8 +178,9 @@ H3_Server_Config :: struct {
 	// H3_MAX_RECEIVE_BUFFER_BYTES, is .Invalid_Config. Best effort: the
 	// system caps it (net.core.rmem_max on Linux) and a refusal is no error.
 	receive_buffer_bytes:        int,
-	// The largest request body, at most HTTP_MAX_BODY_SIZE; a request over it
-	// fails its stream. Zero is H3_DEFAULT_REQUEST_BODY_BYTES.
+	// The largest request body, at most HTTP_MAX_BODY_SIZE; a request that
+	// declares or sends more is answered 413 without its handler. Zero is
+	// H3_DEFAULT_REQUEST_BODY_BYTES.
 	max_request_body_bytes:      i64,
 	// Bounds of one request's field section: fields, and octets of names and
 	// values together. A request over either is answered 431. Zero is

@@ -676,14 +676,8 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			amount := int(min(slot.frame_remaining, u64(slot.contig - slot.parsed)))
 
 			if slot.frame_kind == FRAME_DATA {
-				limit := s.config.max_request_body
-
-				if limit <= 0 {
-					limit = 64 * 1024
-				}
-
-				if amount > limit - len(slot.request_body) {
-					return live_message_error(s, slot)
+				if amount > live_request_body_limit(s) - len(slot.request_body) {
+					return live_refuse_request(s, slot, 413)
 				}
 
 				if _, ae := append(&slot.request_body, ..slot.buf[slot.parsed:slot.parsed + amount]); ae != nil {
@@ -915,6 +909,18 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				return live_refuse_request(s, slot, 501)
 			}
 
+			for field in slot.request.headers {
+				if field.name != "content-length" {
+					continue
+				}
+
+				value, valid := content_length_value(field.value)
+
+				if valid && value > i64(live_request_body_limit(s)) {
+					return live_refuse_request(s, slot, 413)
+				}
+			}
+
 			// The handler sees the request once its body is whole, so a client
 			// that waits for 100 (Continue) before it sends the body is told to
 			// send it now (RFC 9110 section 10.1.1).
@@ -1016,6 +1022,11 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	}
 
 	return true
+}
+
+// The largest request body this connection takes (Live_Config.max_request_body; zero is 64 KiB).
+live_request_body_limit :: proc(s: ^Live) -> int {
+	return s.config.max_request_body if s.config.max_request_body > 0 else 64 * 1024
 }
 
 // Answers a request with a final status without reading the rest of it or

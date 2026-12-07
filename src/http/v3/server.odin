@@ -157,6 +157,8 @@ Live_Config :: struct {
 	on_request:              Request_Handler,
 	on_request_user:         rawptr,
 	on_request_release:      Request_Release,
+	// The largest request body; a request that declares or sends more is
+	// answered 413 without its handler. Zero is 64 KiB.
 	max_request_body:        int,
 	// How long a request may take, from its first octet until its handler
 	// answered. A request past it, whether the peer never finished it or its

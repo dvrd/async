@@ -18,6 +18,10 @@ The TLS 1.3 client refuses a resumed (PSK) flight that carries a CertificateRequ
 
 A TLS 1.3 server (TCP or QUIC) whose leaf certificate has an RSA key under 2048 bits, and a client certificate with one, now fail the handshake with `Invalid_Public_Key`, as TLS 1.2 already did (RFC 9325 section 4.5). **Hosts check:** nothing for Saba and surf unless they talk to a peer with such a key; that peer needs a new key.
 
+### An HTTP/3 request body over `max_request_body` is answered 413
+
+A request whose body went over `Live_Config.max_request_body` (`H3_Server_Config.max_request_body_bytes` at the root) had its stream reset with H3_MESSAGE_ERROR, and a declared `content-length` over the limit was not looked at before the body arrived, while HTTP/1.1 and HTTP/2 answer 413. The HTTP/3 server now answers 413 without calling the handler, as soon as the head declares a length over the limit or the DATA received crosses it; the client sees a response and the connection stays usable. **Hosts check:** Saba's HTTP/3 server sets `max_request_body` and now answers 413 to an oversized body instead of resetting the stream; the handler is still not called; nothing to change.
+
 ### A backward wall-clock step no longer refuses Retry tokens and stateless resets
 
 `QUIC_Retry_Tokens` (`retry_token_issue`, `retry_token_open`, `retry_token_refuse`, `retry_tokens_rotate`) and `QUIC_Reset_Secrets` (`reset_secrets_rotate`, `reset_cid_random`, `reset_cid_acquire`, `reset_packet`) returned `.Clock` for any `now` below the last one they saw. After an NTP step back the server dropped every Initial (Retry on) or failed every new HTTP/3 connection (stateless reset on) until the wall clock caught up. A `now` below one already seen now counts as that one, as `reset_cid_release` already did, and a stepped-back clock no longer refills a per-address reset bucket. A Retry token from the future of the store's clock still reads `.Clock`. **Hosts check:** nothing to change; a host that treated `.Clock` as a signal to rebuild the store no longer receives it for a backward step.

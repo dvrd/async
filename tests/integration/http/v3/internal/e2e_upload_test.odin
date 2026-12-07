@@ -53,6 +53,20 @@ e2e_upload_read :: proc(data: rawptr, dst: []u8) -> (int, bool) {
 	return count, true
 }
 
+e2e_upload_next :: proc(data: rawptr, dst: []u8) -> (int, Upload_Status) {
+	u := cast(^E2E_Upload)data
+
+	if u.at >= u.total {
+		return 0, .End
+	}
+
+	count := min(len(dst), u.total - u.at)
+	e2e_fill(dst[:count], u.at, 9)
+	u.at += count
+
+	return count, .Data
+}
+
 e2e_upload_check :: proc(t: ^testing.T, result: ^Client_Result, what: string, size: int, want_sum: u64) -> bool {
 	ok := testing.expectf(t, result.error == .None && result.status == 200, "%s %d: %v %q status %d", what, size, result.error, e2e_reason(result), result.status)
 
@@ -157,8 +171,10 @@ e2e_uploads_at_size_boundaries_by_body_and_by_source :: proc(t: ^testing.T) {
 	e2e_expect_idle(t, f, pool, "after uploads")
 	testing.expect_value(t, f.calls, count)
 
-	// One octet over the limit: the request fails, on its own stream.
-	for mode in 0 ..< 2 {
+	// One octet over the limit: the request is answered 413 without its
+	// handler, by a declared length (modes 0 and 1) and by the DATA it sends
+	// (mode 2), and the connection stays usable.
+	for mode in 0 ..< 3 {
 		source := E2E_Upload {
 			total    = LIMIT + 1,
 			fail_at  = -1,
@@ -177,11 +193,17 @@ e2e_uploads_at_size_boundaries_by_body_and_by_source :: proc(t: ^testing.T) {
 		if mode == 0 {
 			request.body = data[:LIMIT + 1]
 		} else {
+			if mode == 2 {
+				upload.read = nil
+				upload.next = e2e_upload_next
+				upload.content_length = -1
+			}
+
 			request.upload = &upload
 		}
 
 		e2e_exchange(f, pool, request, result = result)
-		testing.expectf(t, result.error != .None || result.status == 413, "over the limit (mode %d): error %v status %d", mode, result.error, result.status)
+		testing.expectf(t, result.error == .None && result.status == 413, "over the limit (mode %d): error %v status %d", mode, result.error, result.status)
 		testing.expectf(t, result.error != .Deadline, "over the limit (mode %d): waited for the deadline, %q", mode, e2e_reason(result))
 		fmt.printf("over-limit mode %d: error %v %q status %d handshakes %d\n", mode, result.error, e2e_reason(result), result.status, result.handshakes)
 		e2e_exchange(f, pool, {method = "POST", target = "/sum", body = data[:100]}, result = result)
@@ -190,7 +212,7 @@ e2e_uploads_at_size_boundaries_by_body_and_by_source :: proc(t: ^testing.T) {
 	}
 
 	e2e_expect_idle(t, f, pool, "after over-limit uploads")
-	testing.expect_value(t, f.calls, count + 2)
+	testing.expect_value(t, f.calls, count + 3)
 	testing.expect_value(t, f.listener.admitted, u64(1))
 }
 
@@ -754,7 +776,7 @@ e2e_blocking_lane_waits_once_the_peer_closed_under_an_upload :: proc(t: ^testing
 	server := E2E_Close_Under_Upload{}
 	f.hook, f.hook_data = e2e_close_under_upload_hook, &server
 
-	if !e2e_start(t, f) {
+	if !e2e_start(t, f, {max_request_body = 1 << 20}) {
 		return
 	}
 
