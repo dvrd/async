@@ -271,7 +271,7 @@ accessor of its own, named for the fact:
 | `H2_Tunnel` | `h2_tunnel_failure(t)`: `.Peer_Reset` or `.Handle_Closed` | `h2_tunnel_peer_code(t) -> u32` |
 | `H3_Exchange` | `h3_exchange_failure(x)` | `h3_exchange_peer_code(x) -> u64`, `h3_exchange_not_processed(x) -> bool` |
 | `H3_Client_Tunnel` | `h3_tunnel_failure(t)` | `h3_tunnel_peer_code(t) -> u64`, `h3_tunnel_not_processed(t) -> bool` |
-| `H3_Listener` | `h3_listener_failure(l)` | |
+| `H3_Server` | `h3_server_failure(l)` | |
 | `WS_Dial` | `ws_dial_failure(d)` | `ws_dial_status(d) -> int`: the answer's HTTP status |
 | `WS_Session` | `ws_session_closed(s) -> (WS_Close, bool)`; `WS_Close.error` follows section 1 | `WS_Close`'s reason, codes, status, frame, message, upgrade and budget |
 | `Client_Exchange` | `client_exchange_failure(x)` | `client_exchange_failure_protocol(x) -> Protocol`, `client_exchange_fallback_failure(x) -> Error` (HTTP/3's failure when the request fell back to TCP), `client_exchange_peer_code(x) -> u64`, `client_exchange_not_processed(x) -> bool` |
@@ -427,18 +427,18 @@ session) takes any caller.
   such proc's doc comment says so. Today such a call is a
   silent no-op that leaks (`h2_exchange_destroy`, `client_exchange_destroy`,
   `h3_tunnel_destroy`, which leaves `h3_pool_destroy` at `.Task_Busy` forever)
-  or a data race (`h2_client_destroy`, `h3_listener_destroy`,
+  or a data race (`h2_client_destroy`, `h3_server_destroy`,
   `h3_exchange_destroy`, every H1 and websocket proc).
 - **Any-thread by design**, unchanged and documented as such: the server
   side's `*_shutdown` (`server_shutdown`, `h1_server_shutdown`,
-  `h2_server_shutdown`, `h3_listener_shutdown`), `h3_listener_wake`,
+  `h2_server_shutdown`, `h3_server_shutdown`), `h3_server_wake`,
   `h1_server_stats` and `h2_server_stats` (atomic counters, behind the same
-  gate as the shutdowns), `h3_listener_port`, `server_port`,
+  gate as the shutdowns), `h3_server_port`, `server_port`,
   `deferred_producer_complete`,
   `deferred_producer_release`, the `request_*` field getters (method, path,
   headers, `request_peer_identity`, ...), and the pure procs (`error_from_*`,
   `deadline_*`, `coding_*`, `address_public_only`). The shutdowns,
-  `h3_listener_wake` and the two stats calls pass a gate (`Any_Thread_Gate`, server.odin) that the
+  `h3_server_wake` and the two stats calls pass a gate (`Any_Thread_Gate`, server.odin) that the
   handle's destroy closes: a call racing the destroy, or made after it, does
   nothing. `client_shutdown` and `h2_client_shutdown` are not any-thread: they
   return `.Wrong_Task` off the owner's task. `ws_session_stats` is an
@@ -922,7 +922,7 @@ Fixed later (plan 047):
   no exchange is open; after the server's GOAWAY its failure is
   `.Peer_Closed`. (Plan 062 later gave the HTTP/2 server the same single
   GOAWAY with no PING barrier, as Go's server does: both roles now shut down
-  that way; an unreleased change gave h2_server_shutdown the PING barrier
+  that way; v0.12.0 gave h2_server_shutdown the PING barrier
   back, the idle, aged and peer-GOAWAY paths keeping the single GOAWAY.)
 
 Changed after v0.10.0:

@@ -102,7 +102,7 @@ handle :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr
 
 `ws_dial_begin`, `ws_connect_h2` and `ws_connect_h3` are the client side.
 
-`task examples` compiles the three programs and checks that every `odin` block above is a verbatim excerpt of one of them.
+`task examples` compiles the four programs under `examples/` (client, echo, server, websocket) and checks that every `odin` block above is a verbatim excerpt of one of them.
 
 ## Where things are
 

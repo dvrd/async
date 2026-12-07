@@ -29,7 +29,7 @@ this file's prefix rule for procedures (`certificate_*` takes `^Certificate`,
 A proc's prefix names the handle it takes first: `h2_client_*` takes
 `^H2_Client`, `h2_exchange_*` takes `^H2_Exchange`, `request_*` takes
 `^Server_Request`. A config type is named after its handle
-(`H3_Listener` → `H3_Listener_Config`).
+(`H3_Server` → `H3_Server_Config`).
 
 The other first parameters, each by a rule of this file:
 
@@ -177,6 +177,8 @@ it had left; their "Uses" are the files before that rename
 read only: their uses are listed for their owners. Saba uses none of these
 names (its `tls.server_ticket_keys_close` and `client.client_close` are a
 capsule's and its own upstream client's).
+
+Since v0.13.0 the HTTP/3 server's names in the tables below and in sections 3 and 4 (`H3_Listener`, `H3_Listener_Config`, `h3_listener_*`) are `H3_Server`, `H3_Server_Config` and `h3_server_*` (docs/migration.md, "The HTTP/3 server is `H3_Server`").
 
 ### Transport
 
