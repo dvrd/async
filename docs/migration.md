@@ -18,6 +18,10 @@ The two procedures return the TLS `Peer_Identity` (the client certificate), not 
 
 The half-close of a TCP Stream takes the name docs/roadmap.md D2-23 decided, as Go's `CloseWrite`. It still half-closes TCP only; a TLS Stream returns `.Wrong_Phase` until D2-23's close_notify lands. **Hosts check:** nothing to change (Saba and surf do not call it).
 
+### The TLS client asks its server to rekey
+
+A TLS 1.3 client connection (`Stream` and `Client` over TLS, `tls.Async_Conn`, the blocking `tls.Conn`) only rekeyed its own direction. Against a server that never rekeys on its own it failed with `Key_Usage_Limit` once the server's key passed the abort bound (about 23.7 million records). It now sends a KeyUpdate with update_requested once the server's key reaches the rekey bound, once per key, as the TLS server and the Socket already did. **Hosts check:** nothing to change.
+
 ### The offload pool, signals and coding_encode_smaller return Error
 
 `Offload_Error` is gone: `offload_init`, `offload_init_scoped`, `offload_submit`, `offload_submit_scoped`, `offload_submit_deferred`, `offload_poll`, `offload_cancel`, `offload_release`, `offload_join` and `offload_destroy` return the root `Error`, mapped as docs/errors.md section 1 says: `Full`, `Abandoned_Limit`, `Identity_Exhausted`, `Resource_Limit` and `Resources_Closed` are `.Capacity`; `Expired` is `.Deadline_Exceeded` (`is_timeout` is true); `Invalid_Handle` and `Not_Initialized` are `.Not_Initialized`; `Busy` is `.Wrong_Phase`; `Stopped` is `.Handle_Closed`; `Wrong_Context` is `.Would_Deadlock`; `Allocation_Failed` is the allocator's `mem.Allocator_Error`; `Thread_Failed` is `General_Error.Thread_Creation_Failed`; `Invalid_Config` and `Invalid_Resources` are `General_Error.Invalid_Config`; `None` is `nil`. `signal_create` and `signal_retain` return `(Signal, Error)` in place of `(Signal, bool)`: `General_Error.Invalid_Config` for a nil argument, the allocator's error, `.Not_Initialized` for a zero signal. `coding_encode_smaller` returns `(encoded, error)`: nil bytes with a nil error means "send it unencoded", nil bytes with an error says why (`.Capacity` for a full `Coding_Limit`).

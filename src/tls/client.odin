@@ -1025,6 +1025,10 @@ Application_State :: struct {
 	// still owes an answer: sent before the next application record, within
 	// one second (the bound at the send site in async_drive_application).
 	key_update_pending:                           bool,
+	// The receive key generation the peer was last asked to replace
+	// (peer_rekey_asked set): one KeyUpdate with update_requested per key.
+	peer_rekey_asked:                             bool,
+	peer_rekey_gen:                               u64,
 	failure:                                      Error,
 	resumption_secret:                            [MAX_TRANSCRIPT_HASH_SIZE]u8,
 	resumption_secret_size:                       int,
@@ -1117,6 +1121,14 @@ engine_read :: proc(conn: ^Conn, dst: []u8) -> (received: int, error: Error) {
 	received, error = application_read_records(conn, dst)
 	if error != nil && error != .Close_Notify {
 		return 0, application_fail(conn, error)
+	}
+
+	if error == nil && application_peer_rekey_due(&conn.application) {
+		if update_error := application_send_key_update(conn, .Update_Requested); update_error != nil {
+			return received, application_fail(conn, update_error)
+		}
+
+		application_peer_rekey_asked(&conn.application)
 	}
 
 	return received, error
@@ -1538,6 +1550,24 @@ application_send_key_exhausted :: proc(state: ^Application_State) -> bool {
 	return state.send.seq >= record_protection_limit(&state.send) - 1
 }
 
+// Whether to ask the peer for a new key: its current one has protected as
+// many records as a key should, it can still be replaced, and the peer was
+// not asked about it yet. A key cleared by close_notify is not initialized.
+application_peer_rekey_due :: proc(state: ^Application_State) -> bool {
+	receive := &state.receive
+
+	if !receive.initialized do return false
+	if receive.seq < record_protection_limit(receive) do return false
+	if !record_protection_can_rekey(receive) do return false
+
+	return !state.peer_rekey_asked || state.peer_rekey_gen != receive.gen
+}
+
+application_peer_rekey_asked :: proc(state: ^Application_State) {
+	state.peer_rekey_asked = true
+	state.peer_rekey_gen = state.receive.gen
+}
+
 // Validate every nested vector. Tickets are stored only by session_remember.
 // early_data is checked for shape here and never becomes a key.
 application_ticket_valid :: proc(body: []u8) -> bool {
@@ -1693,9 +1723,14 @@ async_application_drive :: proc(conn: ^Async_Conn) {
 		return
 	}
 
-	if state.key_update_pending ||
+	peer_rekey := application_peer_rekey_due(state)
+
+	if state.key_update_pending || peer_rekey ||
 	   conn.write_op != nil && application_send_key_exhausted(state) {
-		size, err := engine_record_seal(&state.send, conn.tx_wire[:], .Handshake, []u8{ 24, 0, 0, 1, 0 })
+		// One KeyUpdate replaces our key and, at the peer's bound, asks for theirs.
+		request := Key_Update_Request.Update_Requested if peer_rekey else Key_Update_Request.Update_Not_Requested
+		message := [?]u8{ u8(Handshake_Type.Key_Update), 0, 0, 1, u8(request) }
+		size, err := engine_record_seal(&state.send, conn.tx_wire[:], .Handshake, message[:])
 
 		if err != nil {
 			async_terminal(
@@ -1707,14 +1742,16 @@ async_application_drive :: proc(conn: ^Async_Conn) {
 		}
 
 		state.key_update_pending = false
-		// The answer to a peer's KeyUpdate goes out under the deadline of
-		// the write in progress, or within one second when nothing is being
-		// written. RFC 8446 section 4.6.3 only orders it before the next
-		// application record; the second is the backstop, kept on purpose,
-		// against a peer that asked for the update and then stops taking
-		// records: a send that misses it fails the connection, as a torn
-		// control record does (async_send_process), the receive direction
-		// included. A connection whose peer reads stays well inside it.
+		if peer_rekey do application_peer_rekey_asked(state)
+		// The answer to a peer's KeyUpdate, or the request for its own, goes
+		// out under the deadline of the write in progress, or within one
+		// second when nothing is being written. RFC 8446 section 4.6.3 only
+		// orders it before the next application record; the second is the
+		// backstop, kept on purpose, against a peer that asked for the update
+		// and then stops taking records: a send that misses it fails the
+		// connection, as a torn control record does (async_send_process), the
+		// receive direction included. A connection whose peer reads stays
+		// well inside it.
 		deadline := time.time_add(time.now(), time.Second)
 
 		if conn.write_op != nil && conn.write_deadline != (time.Time{}) do deadline = conn.write_deadline
@@ -1862,6 +1899,7 @@ async_idle_state :: proc(conn: ^Async_Conn) -> Async_Idle_State {
 	if state.post_used != 0 { return .Buffered }
 	if state.post_expected != 0 { return .Buffered }
 	if state.key_update_pending { return .Buffered }
+	if application_peer_rekey_due(state) { return .Buffered }
 	if application_send_key_exhausted(state) { return .Buffered }
 	if conn.rx_used != 0 { return .Buffered }
 	if conn.rx_expected != 0 { return .Buffered }

@@ -167,7 +167,7 @@ async_idle_pending_callbacks_and_protocol_work_are_busy :: proc(t: ^testing.T) {
 async_idle_partial_plaintext_records_control_and_key_update_are_buffered :: proc(t: ^testing.T) {
 	c := idle_test_ready()
 	storage: [8]u8
-	for field in 0 ..< 16 {
+	for field in 0 ..< 17 {
 		c = idle_test_ready()
 		switch field {
 		case 0:
@@ -202,6 +202,8 @@ async_idle_partial_plaintext_records_control_and_key_update_are_buffered :: proc
 			c.protocol.handshake_receive.initialized = true
 		case 15:
 			c.protocol.application.send.seq = AEAD_REKEY_SEQ[.AES_GCM_128] - 1
+		case 16:
+			c.protocol.application.receive.seq = AEAD_REKEY_SEQ[.AES_GCM_128]
 		}
 		idle_test_expect(t, &c, .Buffered)
 	}
@@ -1224,6 +1226,103 @@ blocking_read_counts_key_updates_as_non_advancing_records :: proc(t: ^testing.T)
 		received, _, err = key_update_spam_read(upstream, limit)
 		testing.expectf(t, err == Error(io.Error.No_Progress) && received == 0, "upstream=%v: %v %v", upstream, received, err)
 	}
+}
+
+// Most TLS servers never rekey on their own: the client asks once the
+// server's key reaches the rekey bound, once per key (RFC 8446 section
+// 4.6.3 lets either side request an update).
+@(test)
+async_client_asks_the_peer_to_rekey_at_the_bound :: proc(t: ^testing.T) {
+	stream := new(TCP_Test_Stream)
+	defer free(stream)
+	defer tcp_test_destroy(stream)
+	c := write_split_conn(stream)
+	defer free(c)
+	defer application_clear(&c.protocol.application)
+	// The KeyUpdate's send completion derives the next send key from these.
+	internal_test_secrets(&c.protocol.application.secrets, true)
+	peer_send, peer_receive := write_split_peer()
+	limit := record_protection_limit(&c.protocol.application.receive)
+	c.protocol.application.receive.seq = limit - 2
+	peer_send.seq = limit - 2
+
+	tcp_test_record(stream, &peer_send, .Application_Data, transmute([]u8)string("one"))
+	at := len(stream.output)
+	write_split_read(t, c, stream, "one", nil)
+	testing.expect_value(t, len(stream.output), at)
+
+	tcp_test_record(stream, &peer_send, .Application_Data, transmute([]u8)string("two"))
+	write_split_read(t, c, stream, "two", nil)
+	testing.expect(t, len(stream.output) > at, "no KeyUpdate sent")
+	plain: [128]u8
+	kind, body, e := engine_record_open(&peer_receive, plain[:], stream.output[at:])
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, kind, TLS_Content_Type.Handshake)
+	testing.expect_value(t, string(body), "\x18\x00\x00\x01\x01")
+
+	at = len(stream.output)
+	tcp_test_record_past_limit(stream, &peer_send, .Application_Data, transmute([]u8)string("three"))
+	write_split_read(t, c, stream, "three", nil)
+	testing.expect_value(t, len(stream.output), at)
+	write_split_close(t, c, stream)
+}
+
+// The blocking client asks as the Async_Conn does, after the read that
+// brings the server's key to the rekey bound.
+@(test)
+blocking_client_asks_the_peer_to_rekey_at_the_bound :: proc(t: ^testing.T) {
+	secrets, peer_secrets: Connection_Secrets
+	defer clear_connection_secrets(&secrets)
+	defer clear_connection_secrets(&peer_secrets)
+	internal_test_secrets(&secrets, true)
+	internal_test_secrets(&peer_secrets, true)
+	peer, receiver: Record_Protection
+	record_protection_init(&peer, &peer_secrets.server_aead)
+	record_protection_init(&receiver, &peer_secrets.client_aead)
+	limit := record_protection_limit(&peer)
+	peer.seq = limit - 2
+
+	input: [dynamic]u8
+	defer delete(input)
+	wire: [RECORD_HEADER_SIZE + 64]u8
+	for message in ([?]string{"one", "two"}) {
+		n, e := engine_record_seal(&peer, wire[:], .Application_Data, transmute([]u8)message)
+		assert(e == nil)
+		append(&input, ..wire[:n])
+	}
+
+	state := Alert_Test_Transport{input = input[:]}
+	defer delete(state.written)
+	conn := new(Conn)
+	defer free(conn)
+	defer application_clear(&conn.application)
+	application_init(&conn.application, &secrets)
+	conn.application.receive.seq = limit - 2
+	conn.phase = .Established
+	conn.handshake_complete = true
+	conn.transport = {
+		data               = &state,
+		read               = alert_test_read,
+		write              = alert_test_write,
+		close              = early_alert_close,
+		set_read_deadline  = early_alert_deadline,
+		set_write_deadline = early_alert_deadline,
+	}
+
+	buffer: [16]u8
+	received, err := engine_read(conn, buffer[:])
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, string(buffer[:received]), "one")
+	testing.expect_value(t, len(state.written), 0)
+
+	received, err = engine_read(conn, buffer[:])
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, string(buffer[:received]), "two")
+	plain: [128]u8
+	kind, body, e := engine_record_open(&receiver, plain[:], state.written[:])
+	testing.expect_value(t, e, nil)
+	testing.expect_value(t, kind, TLS_Content_Type.Handshake)
+	testing.expect_value(t, string(body), "\x18\x00\x00\x01\x01")
 }
 
 // RFC 8446 section 6.1: the server's close_notify closes only its direction.
