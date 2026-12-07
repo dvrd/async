@@ -474,6 +474,10 @@ update_keys :: proc(c: ^Connection) -> Connection_Error {
 		return .Not_Ready
 	}
 
+	if !connection_confirmed(c) {
+		return .Not_Ready
+	}
+
 	if handshake_advance_one_rtt(&c.hs) != .None {
 		return .Handshake
 	}
@@ -789,7 +793,7 @@ connection_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
 		return {}
 	}
 
-	got := recovery_loss_detection_timer(&c.model, now, application_pto_confirmed(c))
+	got := recovery_loss_detection_timer(&c.model, now, connection_confirmed(c))
 
 	if at, armed := recovery_pacing_timer(&c.model); armed && (!got.armed || at < got.at) {
 		got = { armed = true, at = at, kind = .Pacing, space = .Application }
@@ -836,7 +840,7 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 		return 0, .Closed
 	}
 
-	due := recovery_loss_detection_timer(&c.model, now, application_pto_confirmed(c))
+	due := recovery_loss_detection_timer(&c.model, now, connection_confirmed(c))
 	// The pacer's timer only lets the next packet go: no loss, no probe.
 	if at, armed := recovery_pacing_timer(&c.model); armed && now >= at && (!due.armed || now < due.at) {
 		c.model.pacer_blocked = false
@@ -844,7 +848,7 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 	}
 
 	lost: [CONNECTION_PACKETS]u64
-	_, _, err := recovery_on_timeout(&c.model, now, lost[:], application_pto_confirmed(c))
+	_, _, err := recovery_on_timeout(&c.model, now, lost[:], connection_confirmed(c))
 
 	if err == .Invalid_Input || err == .Invalid_State {
 		return 0, .Not_Ready
@@ -3357,7 +3361,9 @@ idle_tick :: proc(c: ^Connection, now: i64) -> bool {
 	return true
 }
 
-application_pto_confirmed :: proc(c: ^Connection) -> bool {
+// RFC 9001 section 4.1.2: a server's handshake is confirmed once complete, a
+// client's once HANDSHAKE_DONE arrived. 0-RTT is never confirmed.
+connection_confirmed :: proc(c: ^Connection) -> bool {
 	return c != nil && !early(c) && (c.role == .Server || c.seen_done)
 }
 

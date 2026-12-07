@@ -18,6 +18,10 @@ The TLS 1.3 client refuses a resumed (PSK) flight that carries a CertificateRequ
 
 A TLS 1.3 server (TCP or QUIC) whose leaf certificate has an RSA key under 2048 bits, and a client certificate with one, now fail the handshake with `Invalid_Public_Key`, as TLS 1.2 already did (RFC 9325 section 4.5). **Hosts check:** nothing for Saba and surf unless they talk to a peer with such a key; that peer needs a new key.
 
+### A key update waits for handshake confirmation
+
+`quic.update_keys` started a key update on a connection adopted with `quic.adopt_established` before its HANDSHAKE_DONE arrived, which RFC 9001 section 6.1 forbids. It now returns `.Not_Ready` until the handshake is confirmed (a server's when complete, a client's when HANDSHAKE_DONE arrived); the automatic update at the AEAD confidentiality limit waits the same way. **Hosts check:** nothing to change; Saba and surf do not call `quic.update_keys`.
+
 ### An HTTP/3 request body over `max_request_body` is answered 413
 
 A request whose body went over `Live_Config.max_request_body` (`H3_Server_Config.max_request_body_bytes` at the root) had its stream reset with H3_MESSAGE_ERROR, and a declared `content-length` over the limit was not looked at before the body arrived, while HTTP/1.1 and HTTP/2 answer 413. The HTTP/3 server now answers 413 without calling the handler, as soon as the head declares a length over the limit or the DATA received crosses it; the client sees a response and the connection stays usable. **Hosts check:** Saba's HTTP/3 server sets `max_request_body` and now answers 413 to an oversized body instead of resetting the stream; the handler is still not called; nothing to change.

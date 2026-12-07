@@ -1220,6 +1220,46 @@ conn_adoption_rejects_oversized_window_without_moving_owner :: proc(t: ^testing.
 }
 
 @(test)
+adopted_client_key_update_waits_for_handshake_done :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	half_handshake(t, p)
+	_, ce := post(p, p.client, {})
+	testing.expect_value(t, ce, .None)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), .None)
+	candidate := new(quic.Connection)
+	defer free(candidate)
+	cfg := quic.Adopt_Config {
+		role         = .Client,
+		local_cid    = p.client.local_cid[:p.client.local_cid_len],
+		peer_cid     = p.client.peer_cid[:p.client.peer_cid_len],
+		limits       = wide_limits(),
+		next_send_pn = p.client.model.spaces[2].next_send,
+	}
+	cfg.limits.recv_max_stream_data = 256
+	testing.expect_value(t, quic.adopt_established(candidate, &p.client.hs, cfg), .None)
+	defer quic.connection_destroy(candidate)
+	testing.expect(t, candidate.phase == .Established && !candidate.seen_done)
+	testing.expect_value(t, quic.update_keys(candidate), .Not_Ready)
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	for _ in 0 ..< 8 {
+		if candidate.seen_done {
+			break
+		}
+		n, se := quic.pump(p.server, i64(p.link.now), packet[:])
+		testing.expect(t, se == .None || se == .Congestion)
+		if n == 0 {
+			break
+		}
+		re := quic.ingest(candidate, i64(p.link.now), p.server.model.path, packet[:n])
+		testing.expect(t, re == .None || re == .Discarded)
+	}
+	testing.expect(t, candidate.seen_done)
+	testing.expect_value(t, quic.update_keys(candidate), .None)
+}
+
+@(test)
 conn_tiny_independent_ack_needs_no_shadow_padding :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), false)
 	defer close_pair(p)

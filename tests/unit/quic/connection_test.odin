@@ -426,6 +426,7 @@ aead_fixture :: proc(t: ^testing.T, c: ^Connection, aead: Aead) {
 	c.hs.role = .Client
 	c.hs.handshake_complete = true
 	c.hs.have_one_rtt = true
+	c.seen_done = true
 	secret: [32]u8
 	for &b, i in secret {
 		b = u8(i)
