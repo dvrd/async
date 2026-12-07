@@ -11,6 +11,7 @@ import "core:mem"
 import "core:net"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
 import "core:thread"
@@ -548,16 +549,23 @@ socket_sends_and_receives_on_two_threads :: proc(t: ^testing.T) {
 }
 
 Socket_Test_Receiver :: struct {
-	socket: ^Socket,
-	error:  Error,
-	done:   bool,
+	socket:  ^Socket,
+	error:   Error,
+	done:    bool,
+	// Set just before the blocking recv.
+	entered: bool,
 }
 
 socket_test_recv_blocked :: proc(receiver: ^Socket_Test_Receiver) {
 	storage: [8]u8
+	sync.atomic_store(&receiver.entered, true)
 	_, receiver.error = recv(receiver.socket, storage[:])
-	receiver.done = true
+	sync.atomic_store(&receiver.done, true)
 }
+
+// A receiver still entering its recv when the window ends is not a failure:
+// close wakes it either way, so the window cannot fail by speed.
+RECV_SETTLE :: 50 * time.Millisecond
 
 @(test)
 socket_close_wakes_a_blocked_recv :: proc(t: ^testing.T) {
@@ -579,9 +587,14 @@ socket_close_wakes_a_blocked_recv :: proc(t: ^testing.T) {
 	receiver := Socket_Test_Receiver{socket = &socket}
 	worker := thread.create_and_start_with_poly_data(&receiver, socket_test_recv_blocked, runtime.default_context())
 
-	// The server never writes: the receiver is inside the TCP stack by now.
-	time.sleep(50 * time.Millisecond)
-	testing.expect(t, !receiver.done)
+	// The server never writes: the receiver is about to block in the TCP stack
+	// (30 s is a hang guard).
+	for began := time.tick_now(); !sync.atomic_load(&receiver.entered) && time.tick_since(began) < 30 * time.Second; {
+		time.sleep(time.Millisecond)
+	}
+	testing.expect(t, sync.atomic_load(&receiver.entered), "the receiver called recv")
+	time.sleep(RECV_SETTLE)
+	testing.expect(t, !sync.atomic_load(&receiver.done))
 	close(&socket)
 
 	thread.join(worker)
