@@ -9,6 +9,7 @@ package async_e2e
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
+import "core:log"
 import "core:net"
 import "core:os"
 import "core:strings"
@@ -777,7 +778,8 @@ h3_server_serves_curl :: proc(t: ^testing.T) {
 }
 
 // A listener nobody talks to sleeps: a handful of resumes in two seconds, not
-// one per millisecond.
+// one per millisecond. The seconds that passed are measured: a host that
+// stalled the sleep allows the listener its ticks for them.
 @(test)
 h3_server_idle_sleeps :: proc(t: ^testing.T) {
 	r: async.Runtime
@@ -785,10 +787,13 @@ h3_server_idle_sleeps :: proc(t: ^testing.T) {
 	if !h3e_start(t, &app, &r, {}) {
 		return
 	}
+	began := time.tick_now()
 	before := intrinsics.atomic_load(&app.resumes)
 	time.sleep(2 * time.Second)
 	resumes := intrinsics.atomic_load(&app.resumes) - before
-	testing.expectf(t, resumes < 10, "%d resumes in 2 s of silence", resumes)
+	seconds := max(1, int(time.duration_seconds(time.tick_since(began)) + 0.5))
+	log.infof("%d resumes in %d s of silence", resumes, seconds)
+	testing.expectf(t, resumes <= 3 + 3 * seconds, "%d resumes in %d s of silence", resumes, seconds)
 	h3e_stop(t, &app)
 }
 
