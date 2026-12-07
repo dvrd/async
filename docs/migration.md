@@ -28,6 +28,10 @@ A websocket refusal that `ws_accept` could not send (it returns that error, not 
 
 **Hosts check:** nothing to change for Saba (it does not use `Server`) or surf (its test site uses `Server` with plain handlers and no websocket `on_close`, `ws_accept` or `h2_server_cancel`: `grep -rn "on_close\|ws_accept\|h2_server_cancel" tests/support/site` finds nothing).
 
+### A deadline wakes the reactor only when a poller sleeps past it
+
+Arming a wait or a sleep with a deadline interrupted the reactor's kernel wait every time, so the next poll returned at once with nothing to do. A blocking poll now publishes the time it will wake by (`Reactor.poll_until`), and a new deadline interrupts it only when it is earlier; with one worker no poller sleeps while a task runs, so none is issued. `Reactor.interrupts` counts the interrupts issued. **Hosts check:** nothing to change.
+
 ### Only `SERVER_HANDSHAKES_OFF` and `SERVER_ENCODERS_OFF` turn the server's caps off
 
 `Server_Config.max_handshakes` and `max_encoders` took any negative value as "off". Now `SERVER_HANDSHAKES_OFF` and `SERVER_ENCODERS_OFF` (both -1) turn them off and any other negative value makes `server_begin` return `.Invalid_Config`, as docs/configs.md R6 asks (`WS_PING_OFF`, `CLIENT_BODY_IDLE_OFF`). **Hosts check:** nothing to change: Saba and surf do not set either field (a host that passed -1 keeps its behaviour).

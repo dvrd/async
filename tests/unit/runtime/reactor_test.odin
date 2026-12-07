@@ -40,8 +40,9 @@ deadline_index_survives_growth_and_all_unlink_positions :: proc(t: ^testing.T) {
 		testing.expect_value(t, size_of(Waiter), 64)
 		// 328 before the scheduler gained its dedicated poller thread handle
 		// and its count of parked workers; 344 before last_error became a
-		// union; 352 before the workers' temp arenas.
-		testing.expect_value(t, size_of(Runtime), 376)
+		// union; 352 before the workers' temp arenas; 376 before the
+		// reactor counted interrupts and published the poller's wake time.
+		testing.expect_value(t, size_of(Runtime), 392)
 	}
 }
 
@@ -338,4 +339,18 @@ every_admitted_task_sleeps_at_once :: proc(t: ^testing.T) {
 	shutdown(&p.r)
 	testing.expect_value(t, join(&p.r), nil)
 	testing.expect_value(t, destroy(&p.r), nil)
+}
+
+@(test)
+deadline_interrupts_only_a_poller_sleeping_past_it :: proc(t: ^testing.T) {
+	r: Reactor
+	testing.expect(t, !reactor_deadline_needs_interrupt_locked(&r, 1))
+	testing.expect(t, !reactor_deadline_needs_interrupt_locked(&r, max(i64)))
+	r.poll_until = max(i64)
+	testing.expect(t, reactor_deadline_needs_interrupt_locked(&r, 1))
+	testing.expect(t, reactor_deadline_needs_interrupt_locked(&r, max(i64) - 1))
+	r.poll_until = 1000
+	testing.expect(t, reactor_deadline_needs_interrupt_locked(&r, 999))
+	testing.expect(t, !reactor_deadline_needs_interrupt_locked(&r, 1000))
+	testing.expect(t, !reactor_deadline_needs_interrupt_locked(&r, 1001))
 }

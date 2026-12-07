@@ -224,8 +224,9 @@ wait_socket :: proc(socket: Socket, direction: Direction, deadline: Deadline) ->
 		err = reactor_wait_locked(&r.reactor, slot, direction, deadline.at)
 	}
 
+	interrupt := err == .Pending && deadline.at > 0 && reactor_deadline_needs_interrupt_locked(&r.reactor, deadline.at)
 	sync.unlock(&r.reactor.mu)
-	if err == .Pending && deadline.at > 0 {
+	if interrupt {
 		reactor_interrupt(&r.reactor)
 	}
 
@@ -1154,8 +1155,9 @@ wait_directions :: proc(socket: Socket, kind: Socket_Kind, read, write: bool, de
 		}
 	}
 
+	interrupt := error == .Pending && deadline.at > 0 && reactor_deadline_needs_interrupt_locked(&r.reactor, deadline.at)
 	sync.unlock(&r.reactor.mu)
-	if error == .Pending && deadline.at > 0 {
+	if interrupt {
 		reactor_interrupt(&r.reactor)
 	}
 

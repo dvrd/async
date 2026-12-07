@@ -48,6 +48,12 @@ Reactor :: struct {
 	timer_count:      int,
 	wake_error:       i32,
 	deadline_head:    u32,
+	// Kernel interrupts issued, for tests and measurement.
+	interrupts:       u64,
+	// Under mu: while a blocking poll sleeps in the kernel, the reactor_now
+	// time it asked to wake by (max(i64) without a deadline); 0 otherwise. A
+	// new deadline interrupts the poller only when it is earlier.
+	poll_until:       i64,
 }
 
 Ready_Event :: struct {
@@ -376,14 +382,25 @@ reactor_sleep :: proc(r: ^Reactor, task: ^Task, deadline_ns: i64, preserve_earli
 	task.timer_heap_index = u32(r.timer_count)
 	_ = sift_timer_heap_up_locked(r, r.timer_count - 1)
 	task.timer_active = true
+	interrupt := reactor_deadline_needs_interrupt_locked(r, deadline_ns)
 	sync.unlock(&r.mu)
-	reactor_interrupt(r)
+
+	if interrupt {
+		reactor_interrupt(r)
+	}
 
 	return .Pending
 }
 
+// Under mu: true when a poller sleeps in the kernel past deadline_ns, so the
+// wait just armed needs it to wake and recompute its timeout.
+reactor_deadline_needs_interrupt_locked :: proc(r: ^Reactor, deadline_ns: i64) -> bool {
+	return r.poll_until != 0 && deadline_ns < r.poll_until
+}
+
 reactor_interrupt :: proc(data: rawptr) {
 	r := cast(^Reactor)data
+	intrinsics.atomic_add(&r.interrupts, 1)
 
 	if err := reactor_kernel_interrupt(r); err != nil {
 		code := i32(err.(Platform_Error) or_else .NONE)
@@ -436,6 +453,9 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 			}
 		}
 
+		// Published in the section that computed the timeout: a deadline
+		// armed after this unlock sees it and interrupts the wait.
+		r.poll_until = max(i64) if timeout < 0 else now + min(i64(timeout), max(i64) - now)
 		sync.unlock(&r.mu)
 	}
 
@@ -444,6 +464,9 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 	_scheduler_driver_awake(&r.runtime.scheduler)
 
 	if err != nil {
+		sync.lock(&r.mu)
+		r.poll_until = 0
+		sync.unlock(&r.mu)
 		sync.lock(&r.runtime.scheduler.mu)
 		r.runtime.last_error = err
 		sync.unlock(&r.runtime.scheduler.mu)
@@ -453,6 +476,7 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 
 	sync.lock(&r.mu)
 	defer sync.unlock(&r.mu)
+	r.poll_until = 0
 	ready_tasks: [128]^Task
 	count := 0
 
