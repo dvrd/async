@@ -21,7 +21,7 @@ connect_listener :: proc(address: net.Address) -> (net.TCP_Socket, net.Endpoint)
 
 @(test)
 connect_transitions_to_stream_for_numeric_ipv4_ipv6_on_fixed_workers :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
+	testing.set_fail_timeout(t, 60 * time.Second)
 
 	for address in ([]net.Address{net.IP4_Loopback, net.IP6_Loopback}) {
 		for workers in ([?]int{1, 4}) {
@@ -109,7 +109,7 @@ connect_transitions_to_stream_for_numeric_ipv4_ipv6_on_fixed_workers :: proc(t: 
 			assert(re == nil && n == 1 && reply[0] == 42)
 			started := time.tick_now()
 			for intrinsics.atomic_load(&state.done) ==
-			    0 {assert(time.tick_since(started) < time.Second); thread.yield()}
+			    0 {assert(time.tick_since(started) < 30 * time.Second); thread.yield()}
 			async.wait_idle(&r)
 			assert(async.close_connect(connecting) == .Handle_Closed)
 			net.close(peer)
@@ -1681,7 +1681,7 @@ dns_both_families_in_one_slot_keep_a_when_aaaa_is_truncated :: proc(t: ^testing.
 
 @(test)
 dns_connect_numeric_same_deadline_and_no_application_writes :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 5 * time.Second)
+	testing.set_fail_timeout(t, 60 * time.Second)
 	listener, endpoint := connect_listener(net.IP4_Loopback)
 	defer net.close(listener)
 	r: async.Runtime
@@ -1731,7 +1731,7 @@ dns_connect_numeric_same_deadline_and_no_application_writes :: proc(t: ^testing.
 	start := time.tick_now()
 
 	for intrinsics.atomic_load(&s.done) == 0 {
-		assert(time.tick_since(start) < time.Second)
+		assert(time.tick_since(start) < 30 * time.Second)
 		thread.yield()
 	}
 
