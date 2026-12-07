@@ -2031,11 +2031,19 @@ dns_cname_followup_consumes_fresh_id_and_copies_nameservers :: proc(t: ^testing.
 	testing.expect_value(t, s.count, 1)
 }
 
-// The limited broadcast address cannot be sent to from a socket without
-// SO_BROADCAST: the kernel refuses the datagram at once (EACCES on Linux and
-// macOS). 0.0.0.1 did on macOS only; recent Linux kernels route 0.0.0.0/8 and
-// the datagram leaves, so each attempt waited out its timeout.
-DNS_UNREACHABLE :: net.Endpoint{net.IP4_Address{255, 255, 255, 255}, 53}
+// A broadcast address cannot be sent to from a socket without SO_BROADCAST:
+// the kernel refuses the datagram at once with EACCES. On Linux that holds for
+// 127.255.255.255, the broadcast route the kernel adds to the local table for
+// lo's 127.0.0.1/8. Linux resolves 255.255.255.255 through the default route
+// and reuses the entry that route caches per CPU: once anything in the network
+// namespace has connected or sent through the gateway (another suite's dial to
+// 192.0.2.1), the datagram leaves and each attempt waits out its timeout. macOS refuses 255.255.255.255 every time and treats
+// 127.255.255.255 as a loopback address.
+when ODIN_OS == .Linux {
+	DNS_UNREACHABLE :: net.Endpoint{net.IP4_Address{127, 255, 255, 255}, 53}
+} else {
+	DNS_UNREACHABLE :: net.Endpoint{net.IP4_Address{255, 255, 255, 255}, 53}
+}
 
 @(test)
 dns_unreachable_nameserver_fails_over_to_the_next_one :: proc(t: ^testing.T) {
