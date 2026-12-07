@@ -20,14 +20,17 @@ Offload_Outcome :: enum {
 }
 
 Offload_Config :: struct {
-	workers, capacity: int,
-	// Zero selects the process heap, never a transient callback allocator.
-	allocator:         mem.Allocator,
-	// Zero is unlimited. Otherwise offload_submit returns .Capacity while more
-	// than this many jobs are abandoned (see Offload_Stats.abandoned). At most workers
-	// jobs can be abandoned, so a limit of workers or more could never apply
-	// and is rejected.
-	max_abandoned:     int,
+	// Worker threads, 1 to OFFLOAD_MAX_WORKERS. Required.
+	workers:       int,
+	// Jobs queued or running at once, workers to OFFLOAD_MAX_CAPACITY. Required.
+	capacity:      int,
+	// Holds the pool's slots and threads. Zero is the process heap, never a
+	// transient callback allocator.
+	allocator:     mem.Allocator,
+	// Abandoned jobs (Offload_Stats.abandoned) past which offload_submit returns
+	// .Capacity; below workers, since at most workers jobs can be abandoned.
+	// Negative is refused. Zero is no limit beyond workers.
+	max_abandoned: int,
 }
 
 // Success transfers this data to the pool and clears the source. run may block;

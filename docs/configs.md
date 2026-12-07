@@ -49,7 +49,7 @@ output is bounded by input the caller itself supplies.
 | Concept | Name | Type | Zero is | Bound |
 | --- | --- | --- | --- | --- |
 | Request body a server accepts | `max_request_body_bytes` | `i64` | `HTTP_DEFAULT_MAX_BODY_SIZE` (8 MiB); the one exception is HTTP/3, `H3_DEFAULT_REQUEST_BODY_BYTES` (64 KiB), because the HTTP/3 capsule buffers each request body whole (D2) | at most `HTTP_MAX_BODY_SIZE` (64 MiB), negative refused |
-| Response body a client accepts, as received (encoded) | `max_response_body_bytes` | `i64` | `HTTP_DEFAULT_MAX_BODY_SIZE` | at most `HTTP_MAX_BODY_SIZE`, negative refused |
+| Response body a client accepts, as received (encoded), or an `Exchange_Body` produces | `max_response_body_bytes` | `i64` | `HTTP_DEFAULT_MAX_BODY_SIZE` | at most `HTTP_MAX_BODY_SIZE`, negative refused |
 | Response body once decoded | `max_decoded_bytes` | `i64` | the config's `max_response_body_bytes` | at most `HTTP_MAX_BODY_SIZE`, negative refused |
 | A head (H1) | `max_head_bytes` | `int` | as today | unchanged |
 | A response head and its trailers (H3 client, `H3_Pool_Config`) | `max_head_bytes` | `int` | `H3_MAX_RESPONSE_HEAD_BYTES` (64 KiB), advertised in SETTINGS_MAX_FIELD_SECTION_SIZE | at most `H3_MAX_RESPONSE_HEAD_BYTES`, negative refused |
@@ -57,6 +57,11 @@ output is bounded by input the caller itself supplies.
 | Budget | `scope` + `*_limits` | `Budget_Scope`, `Budget_Limits` | R5 | - |
 | A relative bound in time | `<phase>_timeout` | `time.Duration` | a named default (R6) | negative refused; at most the facade's `*_MAX_TIMEOUT` where it has one |
 | An absolute bound in time | `deadline` | `Deadline` | none (the runtime-wide `Deadline` convention; unchanged) | - |
+
+`Stream_Config.lifetime` keeps its name (owner decision, 2026-12-06):
+`Dial_Config` embeds a `Stream_Config` beside its own `deadline`, and
+`dial.stream.deadline` would name a bound on the Stream's whole life like the
+dial's own bound.
 
 `i64` because a body length is `i64` everywhere else in the root
 (`content_length` of every request and response struct). `Body_Decoder_Config`
@@ -674,3 +679,7 @@ from sections 1-9 or adds to them:
 - **API snapshot.** The diff from b20905e is 27 new constants plus
   `h3_pool_init` losing its allocator parameter. Field renames do not show
   there: they are listed in docs/migration.md, "Config rules (plan 037)".
+
+## 11. Stable configs before v1 (plan 100)
+
+The configs v1 promises (`Server_Config`, `Client_Config`, `Dial_Config`, `Stream_Config`, `Accept_TLS_Config`, `WS_Session_Config`, `Offload_Config`, `Body_Encoder_Config`, `Body_Decoder_Config`, `Exchange_Config`) were checked against R2, R3 and R6. Changed: `SERVER_HANDSHAKES_OFF` and `SERVER_ENCODERS_OFF` (other negatives `.Invalid_Config`), `Dial_Config.address_policy_user`, the four `*_DEFAULT_*` renames, `Offload_Config`'s field docs, and `Exchange_Config` (`max_response_body_bytes`, a "Zero is X." comment per field, `EXCHANGE_DEFAULT_CHUNK_CAPACITY` and `EXCHANGE_DEFAULT_MAX_RETAINED_BYTES`; `max_header_bytes` and `max_headers` bound the response's header fields, not a head, so no R2 row renames them). Kept: `Stream_Config.lifetime` (R2 above). Open: the per-protocol configs nested in `Server_Config` (`H1_`, `H2_` and `H3_Server_Config`, whose rate and timeout fields still take a bare negative as off) are opaque in the v1 snapshot, so their field shapes are deferred.
