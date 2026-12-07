@@ -49,6 +49,8 @@ DNS_Config :: struct {
 	max_queries:      int,
 	rounds:           int,
 	attempt_timeout:  time.Duration,
+	// Answers to the query's questions it reads at most, over UDP and TCP;
+	// datagrams from another address or for another question are not counted.
 	max_messages:     int,
 	// For Both_A_First and Both_AAAA_First: once one family has answered with
 	// addresses, how long the query waits for the other before it completes
@@ -890,7 +892,9 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 	}
 
 	// The message cap is the query's, but a family it stops ends alone, so the
-	// addresses another family already has still stand.
+	// addresses another family already has still stand. It counts answers to
+	// this query's questions: a stray datagram costs only its receive, and the
+	// attempt deadline and the step's pass limit bound them.
 	if q._messages >= q._max_messages {
 		dns_lane_end(q, i, { status = .Limit })
 		return true
@@ -927,7 +931,6 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 		return true
 	}
 
-	q._messages += 1
 	if peer != q._servers[l._server] {
 		return true
 	}
@@ -939,12 +942,17 @@ dns_lane_step :: proc(q: ^DNS_Query, i: int) -> bool {
 	// An answer too large for the buffer, or one the server truncated (TC):
 	// ask again over TCP.
 	if error == .Datagram_Truncated {
+		q._messages += 1
 		dns_lane_tcp_open(q, i)
 		return true
 	}
 
 	before := q._count
 	status := dns_decode(q, buffer[:n], i)
+
+	if status != .Ignore {
+		q._messages += 1
+	}
 
 	if status == .Truncated {
 		dns_lane_tcp_open(q, i)

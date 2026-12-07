@@ -1744,7 +1744,8 @@ dns_connect_numeric_same_deadline_and_no_application_writes :: proc(t: ^testing.
 	testing.expect(t, cause == nil)
 }
 
-// The message cap fails a query without partial results. The query cap ends
+// The message cap counts answers to the query's questions (here a truncated
+// one) and fails a query without partial results. The query cap ends
 // only the family it leaves without an ID: with one query for both families,
 // A is asked and answers, and AAAA ends with Limit.
 @(test)
@@ -1756,7 +1757,22 @@ dns_explicit_query_and_message_caps :: proc(t: ^testing.T) {
 			async.destroy(&r)
 		}
 		peer, ep := udp_peer()
+		tcp: net.TCP_Socket
+		tcp_open := false
+		// The message cap is read once the truncated answer's question is on
+		// TCP: the listener holds the connection, and no answer comes.
+		for mode == 1 {
+			tcp, tcp_open = dns_tcp_peer(ep)
+			if tcp_open {
+				break
+			}
+			net.close(peer)
+			peer, ep = udp_peer()
+		}
 		defer net.close(peer)
+		defer if tcp_open {
+			net.close(tcp)
+		}
 		assert(net.set_option(peer, .Receive_Timeout, 5 * time.Second) == nil)
 		s: DNS_State
 		dns_setup(&s, &r)
@@ -1776,7 +1792,7 @@ dns_explicit_query_and_message_caps :: proc(t: ^testing.T) {
 		)
 		async.wake(&r, &s.task)
 		async.start(&r)
-		if !dns_answer_or_cleanup(t, &r, peer, 0 if mode == 0 else 2) {
+		if !dns_answer_or_cleanup(t, &r, peer, 0 if mode == 0 else 1) {
 			return
 		}
 		dns_wait(&s)

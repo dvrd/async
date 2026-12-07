@@ -1679,3 +1679,52 @@ dns_onion_is_name_error_without_a_query :: proc(t: ^testing.T) {
 		testing.expect_value(t, close_dns(&s.q).status, DNS_Status.Cancelled)
 	}
 }
+
+// Datagrams from another address, and replies for another question, are not
+// answers to the query: they do not count against its message cap.
+@(test)
+dns_stray_datagrams_do_not_end_the_family :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		testing.set_fail_timeout(t, 30 * time.Second)
+		s := new(DNS_Run)
+		defer free(s)
+		if !dns_run_begin(s, .A_Only, 2 * time.Second, 0, nil) {
+			testing.fail_now(t, "no fake nameserver")
+		}
+		other, opened := dns_fake_open()
+		if !opened {
+			testing.fail_now(t, "no second socket")
+		}
+		defer net.close(other.socket)
+
+		q: DNS_Fake_Question
+		ok := dns_fake_receive(&s.fake, &q)
+		if ok {
+			question := q.packet
+			for _ in 0 ..< 20 {
+				_, error := net.send_udp(other.socket, question[:q.size], q.from)
+				ok = ok && error == nil
+			}
+
+			wrong := dns_fake_message(&q, 0, true)
+			stray: [512]u8
+			copy(stray[:], wrong)
+			stray[0] ~= 0xff
+			for _ in 0 ..< 20 {
+				_, error := net.send_udp(s.fake.socket, stray[:len(wrong)], q.from)
+				ok = ok && error == nil
+			}
+			ok = ok && dns_fake_answer(&s.fake, &q, 0, true)
+		}
+		if ok {
+			dns_run_wait(s)
+			testing.expect_value(t, s.status, DNS_Status.Success)
+			results := dns_run_results(s)
+			testing.expect_value(t, len(results), 1)
+			if len(results) == 1 {
+				testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V4, 443})
+			}
+		}
+		dns_run_end(t, s, ok)
+	}
+}
