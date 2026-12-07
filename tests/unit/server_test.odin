@@ -774,3 +774,18 @@ server_release_waits_for_a_shutdown_in_progress :: proc(t: ^testing.T) {
 	server_shutdown(s, {})
 	testing.expect(t, !sync.atomic_load(&s._shutdown), "a shutdown after the release did nothing")
 }
+
+// A server that lost its listener drains without a shutdown: every
+// connection that asks whether the server is stopping hears yes, as after
+// server_shutdown, while the shutdown flag stays the caller's.
+@(test)
+server_drain_marks_the_server_stopping :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	s._connections = make([dynamic]^Server_Connection)
+	defer delete(s._connections)
+	testing.expect(t, !server_stopping(s), "a serving server is not stopping")
+	server_drain(s)
+	testing.expect(t, server_stopping(s), "a drained server is stopping")
+	testing.expect(t, !sync.atomic_load(&s._shutdown), "the drain is not a shutdown")
+}

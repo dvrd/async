@@ -266,7 +266,9 @@ Server :: struct {
 	_stop_at:     i64,
 	_stop_epoch:  u64,
 	_shutdown:    bool,
-	// The accept task saw the shutdown: no listener, connections told.
+	// The accept task saw the shutdown, or lost its listener with no HTTP/3:
+	// no listener, connections told. Atomic: connections read it
+	// (server_stopping).
 	_draining:    bool,
 	_stop:        Deadline,
 	_stragglers:  bool,
@@ -512,11 +514,11 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 
 	result := Resume_Result.Waiting
 
-	if sync.atomic_load(&s._shutdown) && !s._draining {
+	if sync.atomic_load(&s._shutdown) && !sync.atomic_load(&s._draining) {
 		server_drain(s)
 	}
 
-	if !s._draining && s._listening {
+	if !sync.atomic_load(&s._draining) && s._listening {
 		result = server_combine(result, server_accept(s))
 	}
 
@@ -533,12 +535,12 @@ server_resume :: proc(s: ^Server) -> Resume_Result {
 		}
 	}
 
-	if !s._draining && !s._listening && !s._h3_on {
+	if !sync.atomic_load(&s._draining) && !s._listening && !s._h3_on {
 		// The listener failed and there is no HTTP/3: nothing more arrives.
 		server_drain(s)
 	}
 
-	if !s._draining {
+	if !sync.atomic_load(&s._draining) {
 		return result
 	}
 
@@ -2090,7 +2092,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 // The accept task saw the shutdown (or lost its listener): it stops
 // accepting and tells every connection and the HTTP/3 listener to finish.
 server_drain :: proc(s: ^Server) {
-	s._draining = true
+	sync.atomic_store(&s._draining, true)
 	if sync.atomic_load(&s._shutdown) {
 		s._stop = { at = sync.atomic_load(&s._stop_at), epoch = sync.atomic_load(&s._stop_epoch) }
 	}
@@ -2121,8 +2123,10 @@ server_combine :: proc(a, b: Resume_Result) -> Resume_Result {
 	return .Waiting
 }
 
+// Whether a connection should finish instead of serving more: after
+// server_shutdown, and after the accept task lost its listener and drained.
 server_stopping :: proc(s: ^Server) -> bool {
-	return sync.atomic_load(&s._shutdown)
+	return sync.atomic_load(&s._shutdown) || sync.atomic_load(&s._draining)
 }
 
 // Frees what server_begin made; the connections are gone by now.

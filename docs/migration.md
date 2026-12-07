@@ -14,6 +14,12 @@ The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed
 
 `client_exchange_begin(c, x, request, content_length = -1, config = {})`: the last parameter was `deadline: Deadline`; it is now `config: Client_Exchange_Config`, whose `deadline` field means exactly what the parameter meant (zero: `head_timeout` bounds the head; `CLIENT_NO_DEADLINE` bounds nothing). The struct is where later per-request settings go (Expect: 100-continue, 1xx visibility, priority: docs/roadmap.md D2-25, D2-24, D2-82) without changing the signature again. `h2_exchange_begin` and `h3_exchange_begin` are unchanged. **Hosts check**: surf passes its deadline positionally in src/request.odin:220-226: change `slot.deadline,` to `{deadline = slot.deadline},`. Calls with three or four arguments compile unchanged. Saba does not call `client_exchange_begin`: nothing to change.
 
+### Unified server teardown fixes
+
+After the TCP listener fails on a server without HTTP/3, the server drains, and `server_stopping` now says so: a connection still in its TLS handshake or its protocol choice finishes as on a `server_shutdown` instead of starting to serve, and an HTTP/1.1 websocket is closed with 1001, so the server ends once those connections close.
+
+**Hosts check:** nothing to change for Saba (it does not use `Server`) or surf (its test site uses `Server` with plain handlers and no websocket `on_close`, `ws_accept` or `h2_server_cancel`: `grep -rn "on_close\|ws_accept\|h2_server_cancel" tests/support/site` finds nothing).
+
 ### Only `SERVER_HANDSHAKES_OFF` and `SERVER_ENCODERS_OFF` turn the server's caps off
 
 `Server_Config.max_handshakes` and `max_encoders` took any negative value as "off". Now `SERVER_HANDSHAKES_OFF` and `SERVER_ENCODERS_OFF` (both -1) turn them off and any other negative value makes `server_begin` return `.Invalid_Config`, as docs/configs.md R6 asks (`WS_PING_OFF`, `CLIENT_BODY_IDLE_OFF`). **Hosts check:** nothing to change: Saba and surf do not set either field (a host that passed -1 keeps its behaviour).
