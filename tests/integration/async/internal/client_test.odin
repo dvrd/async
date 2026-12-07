@@ -6,9 +6,11 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
+import "core:sys/posix"
 import "core:time"
 import http3 "http/v3"
 import owned "owned"
+import rt "runtime"
 
 // A server task and a client task on one runtime: two requests one after the
 // other take the same HTTP/1.1 connection.
@@ -121,6 +123,46 @@ Client_Test_Runner :: struct {
 	headers:   []HTTP_Header,
 }
 
+// The descriptor behind a stream's runtime socket.
+client_test_descriptor :: proc(socket: rt.Socket) -> net.TCP_Socket {
+	r := socket._runtime
+	sync.lock(&r.reactor.mu)
+	defer sync.unlock(&r.reactor.mu)
+	slot, _, error := rt.lookup_socket_locked(socket)
+	assert(error == nil)
+
+	return slot.socket
+}
+
+// Waits until the rest of the HTTP/1.1 response body of x, which has a length,
+// is held by the exchange or queued in its connection's socket.
+client_test_wait_for_body :: proc(x: ^Client_Exchange) {
+	socket := client_test_descriptor(x._conn.stream._socket)
+	began := time.tick_now()
+	for time.tick_since(began) < 30 * time.Second {
+		buffered := u64(x._h1._in_used - x._h1._in_at)
+		if buffered + u64(client_test_tcp_queued(socket)) >= x._h1._remaining {
+			return
+		}
+		time.sleep(time.Millisecond)
+	}
+}
+
+// Waits until the peer's end (a FIN) is in the socket's queue: a peek finds
+// nothing yet, or the octets of an answer, until then.
+client_test_wait_for_end :: proc(socket: net.TCP_Socket) -> bool {
+	began := time.tick_now()
+	for time.tick_since(began) < 30 * time.Second {
+		octet: u8
+		if posix.recv(posix.FD(socket), &octet, 1, {.PEEK}) == 0 {
+			return true
+		}
+		time.sleep(time.Millisecond)
+	}
+
+	return false
+}
+
 client_test_resume :: proc(data: rawptr) -> Resume_Result {
 	run := cast(^Client_Test_Runner)data
 	c := &run.client
@@ -182,9 +224,10 @@ client_test_resume :: proc(data: rawptr) -> Resume_Result {
 			continue
 		}
 		if run.skip_body {
-			// The drain takes only what already arrived: give the body,
-			// which the server may write after the head, time to come.
-			time.sleep(50 * time.Millisecond)
+			// The drain takes only what already arrived: wait until the body,
+			// which the server may write after the head, is in the exchange's
+			// buffer or in the client's socket (30 s is a hang guard).
+			client_test_wait_for_body(&run.x)
 		} else {
 			buffer: [8]u8
 			n, read := client_exchange_read(&run.x, buffer[:])
@@ -636,13 +679,22 @@ client_drops_an_idle_http1_connection_the_server_closed_or_wrote_to :: proc(t: ^
 		testing.expectf(t, strings.has_prefix(client_stale_serve(t, first), "GET / "), "stray %v: first request", stray)
 		testing.expectf(t, sync.sema_wait_with_timeout(&run.idle, 10 * time.Second), "stray %v: first answer read", stray)
 
+		// The client is idle: its pooled connection's socket.
+		stale := client_test_descriptor(run.client._conns[0].stream._socket)
 		if stray {
-			_, _ = net.send_tcp(first, transmute([]u8)string("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nxx"))
+			answer := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nxx"
+			_, _ = net.send_tcp(first, transmute([]u8)answer)
+			// The bytes reach the client's socket.
+			began := time.tick_now()
+			for client_test_tcp_queued(stale) < len(answer) && time.tick_since(began) < 30 * time.Second {
+				time.sleep(time.Millisecond)
+			}
+			testing.expectf(t, client_test_tcp_queued(stale) >= len(answer), "stray %v: the answer reached the client's socket", stray)
 		} else {
 			net.close(first)
+			// The FIN reaches the client's socket.
+			testing.expectf(t, client_test_wait_for_end(stale), "stray %v: the end reached the client's socket", stray)
 		}
-		// Let the FIN or the bytes reach the client's socket.
-		time.sleep(50 * time.Millisecond)
 		sync.atomic_store(&run.go, true)
 		assert(wake(&r, &run.task))
 
