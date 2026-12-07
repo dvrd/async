@@ -851,6 +851,57 @@ resumption_is_decided_when_the_client_hello_offers :: proc(t: ^testing.T) {
 	testing.expect(t, conn.peer_not_after == found.peer_not_after)
 }
 
+// RFC 8446 section 4.2.10: only 0-RTT needs the ALPN of the ticket. A
+// 1-RTT resumption may select another protocol the client offered.
+@(test)
+resumption_alpn_may_change_without_early_data :: proc(t: ^testing.T) {
+	policy := Early_Data_Policy {
+		allow = resumption_test_allow_get,
+	}
+	master: [32]u8
+	for i in 0 ..< 32 {
+		master[i] = 0x61
+	}
+	defer crypto.zero_explicit(&master, size_of(master))
+	nst_buf: [128]u8
+	nst := resumption_test_nst(nst_buf[:], 3600, []u8{4, 5, 6, 7}, 4096)
+	session: Session
+	defer session_clear(&session)
+	testing.expect(t, session_remember(&session, master, nst, "example.com", time.now()))
+	session.verified = true
+	session.peer_not_after = resumption_test_not_after()
+	session.alpn_len = copy(session.alpn[:], "h2")
+	protocols := []string{"h2", "http/1.1"}
+	buf: [256]u8
+
+	plain := resumption_test_pending("example.com", nil, &session)
+	defer free(plain)
+	defer handshake_keys_clear(plain)
+	plain.config.next_protos = protocols
+	testing.expect_value(t, engine_client_hello_prepare(plain), nil)
+	testing.expect(t, plain.psk_offered && !plain.early_offered)
+	http1 := []u8{8, 0, 0, 17, 0, 15, 0, 16, 0, 11, 0, 9, 8, 'h', 't', 't', 'p', '/', '1', '.', '1'}
+	flight := resumption_test_arm_flight(plain, buf[:], session.psk[:], false, encrypted_extensions = http1)
+	testing.expect(t, flight != nil)
+	testing.expect_value(t, engine_handshake_server_flight_verify(plain, flight), nil)
+	testing.expect_value(t, string(plain.alpn_selected[:plain.alpn_selected_size]), "http/1.1")
+
+	early := resumption_test_pending("example.com", nil, &session)
+	defer free(early)
+	defer handshake_keys_clear(early)
+	early.config.next_protos = protocols
+	early.config.early_data = &policy
+	testing.expect_value(t, engine_client_hello_prepare(early), nil)
+	testing.expect(t, early.psk_offered && early.early_offered)
+	http1_early := []u8 {
+		8, 0, 0, 21, 0, 19, 0, 16, 0, 11, 0, 9, 8, 'h', 't', 't', 'p', '/', '1', '.', '1', 0, 42, 0, 0,
+	}
+	flight = resumption_test_arm_flight(early, buf[:], session.psk[:], false, encrypted_extensions = http1_early)
+	testing.expect(t, flight != nil)
+	early_err := engine_handshake_server_flight_verify(early, flight)
+	testing.expect_value(t, early_err, Error(Handshake_Error.Malformed_Message))
+}
+
 @(test)
 resumption_rejected_early_data_does_not_apply_twice :: proc(t: ^testing.T) {
 	policy := Early_Data_Policy {

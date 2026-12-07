@@ -288,7 +288,8 @@ engine_handshake_server_flight_verify :: proc(conn: ^Conn, flight: []u8) -> Erro
 		return handshake_fail(conn, .Unsolicited_Extension)
 	}
 
-	if conn.psk_selected && string(selected) != string(bound_session.alpn[:bound_session.alpn_len]) {
+	// RFC 8446 section 4.2.10: 0-RTT needs the ALPN of the ticket; a 1-RTT resumption may select another.
+	if early_accepted && string(selected) != string(bound_session.alpn[:bound_session.alpn_len]) {
 		return handshake_fail(conn, .Malformed_Message)
 	}
 
