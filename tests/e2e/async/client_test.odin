@@ -1044,23 +1044,29 @@ client_destroy_keeps_heads_until_the_exchange_is_destroyed :: proc(t: ^testing.T
 }
 
 // The server sends GOAWAY with its answer to /goaway while /hold stays open on
-// the same connection, which therefore drains for two seconds. The client
+// the same connection, which therefore drains for 30 seconds. The client
 // dials a new connection for the requests after the GOAWAY instead of leaving
-// them queued until the draining one is gone.
+// them queued until the draining one is gone (30 s).
 @(test)
 client_dials_past_a_goaway :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 120 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	h2e_runtime(&r)
 	app: H2E_App
-	h2e_app_start(&app, &r, {})
+	// response_timeout: /hold would otherwise be reset after 5 s, before the drain.
+	h2e_app_start(&app, &r, {response_timeout = time.Minute})
+	// The drain is long enough that waiting for it is unmistakable: a request
+	// queued behind the draining connection would take 30 s, one that dials
+	// takes milliseconds; the bound below is a hang guard that excludes the
+	// first, and two connections are asserted as the cause.
+	app.goaway_drain = 30 * time.Second
 	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = app.port}, protocols = {.HTTP2}}}
 	jobs := [?]UC_Job {
-		{client = 0, method = .GET, path = "/hold", timeout = 5 * time.Second},
-		{client = 0, method = .GET, path = "/goaway", timeout = 5 * time.Second},
-		{client = 0, method = .GET, path = "/hello", timeout = 5 * time.Second, after = 2},
-		{client = 0, method = .GET, path = "/hello", timeout = 5 * time.Second, after = 2},
+		{client = 0, method = .GET, path = "/hold", timeout = time.Minute},
+		{client = 0, method = .GET, path = "/goaway", timeout = time.Minute},
+		{client = 0, method = .GET, path = "/hello", timeout = time.Minute, after = 2},
+		{client = 0, method = .GET, path = "/hello", timeout = time.Minute, after = 2},
 	}
 	run := UC_Runner {
 		port      = app.port,
@@ -1071,12 +1077,12 @@ client_dials_past_a_goaway :: proc(t: ^testing.T) {
 		gap       = 200 * time.Millisecond,
 	}
 	uc_run(t, &run, &r)
-	// /hold ends when the drain deadline resets it.
+	// /hold ends when the 30 s drain deadline resets it.
 	for &j, i in jobs[1:] {
 		took := time.tick_diff(j.began, j.ended)
 		testing.expectf(t, j.error == nil && j.status == 200, "request %d: %v %d (%v)", i, j.error, j.status, j.failure)
 		testing.expectf(t, string(j.received[:]) == "hello\n", "request %d: %q", i, string(j.received[:]))
-		testing.expectf(t, took < time.Second, "request %d took %v", i, took)
+		testing.expectf(t, took < 15 * time.Second, "request %d took %v", i, took)
 	}
 	uc_free(&run)
 	sync.lock(&app.mu)

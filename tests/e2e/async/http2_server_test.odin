@@ -166,6 +166,8 @@ H2E_App :: struct {
 	// until it answered. slow_pause: how long it waits, zero 200 ms.
 	slow_resumes: int,
 	slow_pause:   time.Duration,
+	// /goaway: how long the connection drains after its GOAWAY, zero 2 s.
+	goaway_drain: time.Duration,
 	// Requests the handler saw, and the first error other than .Pending a
 	// body read returned.
 	handled:    int,
@@ -749,7 +751,8 @@ h2e_handler :: proc(server: ^async.H2_Server, request: ^async.H2_Request, user: 
 			if !h2e_respond(server, request, q, 200, 6) {
 				return .Done
 			}
-			async.h2_server_shutdown(server, async.deadline_after(app.r, 2 * time.Second))
+			drain := app.goaway_drain if app.goaway_drain > 0 else 2 * time.Second
+			async.h2_server_shutdown(server, async.deadline_after(app.r, drain))
 		}
 		_ = h2e_submit(q, 6, transmute([]u8)string("hello\n"))
 	case .Echo, .Drain, .Nolimit:
