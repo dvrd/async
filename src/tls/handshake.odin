@@ -918,10 +918,6 @@ engine_client_hello_prepare :: proc(conn: ^Conn) -> Error {
 		return .Invalid_State
 	}
 
-	when !crypto.HAS_RAND_BYTES {
-		return client_hello_fail(conn, .Entropy_Unavailable)
-	}
-
 	hello := Client_Hello {
 		server_name = conn.config.server_name,
 		alpn_protocols = conn.config.next_protos,
@@ -938,7 +934,7 @@ engine_client_hello_prepare :: proc(conn: ^Conn) -> Error {
 
 	clear_ephemeral_keys(&conn.ephemeral)
 	if !init_ephemeral_keys(&conn.ephemeral, config_groups(&conn.config)) {
-		return client_hello_fail(conn, .Entropy_Unavailable)
+		return client_hello_fail(conn, .Failed_Key_Share_Generation)
 	}
 
 	// One flight offers TLS 1.3 and the two TLS 1.2 AES-GCM suites. The

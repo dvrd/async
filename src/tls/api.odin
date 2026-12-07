@@ -8,6 +8,7 @@ See:
 package tls
 
 import "base:runtime"
+import "core:crypto"
 import "core:crypto/x509"
 import "core:encoding/pem"
 import "core:io"
@@ -17,6 +18,11 @@ import "core:os"
 import "core:sync"
 import "core:time"
 import async_runtime "shared:async/runtime"
+
+#assert(
+	crypto.HAS_RAND_BYTES,
+	"tls: signatures, key shares, session tickets and hello randoms need a random source",
+)
 
 // Error is the common error returned from all TLS calls.
 //
@@ -353,7 +359,6 @@ General_Error :: enum {
 	// A configured bound on memory, size or count was reached.
 	Limit_Exceeded,
 	// The system could not supply random bytes.
-	Entropy_Unavailable,
 	// The clock could not be read, or ran backwards.
 	Clock_Unavailable,
 	// Early data was refused: replayed, expired or not allowed here.

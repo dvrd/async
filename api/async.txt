@@ -648,7 +648,6 @@ stable	TLS_General_Error.Name_Resolution_Failed	member	-
 stable	TLS_General_Error.Cancelled	member	-
 stable	TLS_General_Error.Deadline_Unsupported	member	-
 stable	TLS_General_Error.Limit_Exceeded	member	-
-stable	TLS_General_Error.Entropy_Unavailable	member	-
 stable	TLS_General_Error.Clock_Unavailable	member	-
 stable	TLS_General_Error.Early_Data_Rejected	member	-
 stable	TLS_General_Error.Address_Refused	member	-

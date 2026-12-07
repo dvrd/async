@@ -1003,7 +1003,7 @@ error_from_tls :: proc(e: TLS_Error) -> Error {
 			return net.Resolve_Error.Unable_To_Resolve
 		case .Cancelled:
 			return .Host_Cancelled
-		case .Entropy_Unavailable, .Clock_Unavailable, .Failed_Key_Share_Generation:
+		case .Clock_Unavailable, .Failed_Key_Share_Generation:
 			// The system failed the engine, with no error number: the cause
 			// itself.
 			return cause

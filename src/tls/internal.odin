@@ -723,9 +723,8 @@ init_ephemeral_keys :: proc(keys: ^Ephemeral_Keys, supported_groups: []Named_Gro
 				return false
 			}
 
-			if !ecdh.private_key_generate(&keys.secp256r1_priv, .SECP256R1) {
-				return false
-			}
+			generated := ecdh.private_key_generate(&keys.secp256r1_priv, .SECP256R1)
+			ensure(generated, "tls: a key share cannot fail to generate")
 
 			did_generate = true
 		case .Secp384r1:
@@ -733,9 +732,8 @@ init_ephemeral_keys :: proc(keys: ^Ephemeral_Keys, supported_groups: []Named_Gro
 				return false
 			}
 
-			if !ecdh.private_key_generate(&keys.secp384r1_priv, .SECP384R1) {
-				return false
-			}
+			generated := ecdh.private_key_generate(&keys.secp384r1_priv, .SECP384R1)
+			ensure(generated, "tls: a key share cannot fail to generate")
 
 			did_generate = true
 		case .X25519:
@@ -743,9 +741,8 @@ init_ephemeral_keys :: proc(keys: ^Ephemeral_Keys, supported_groups: []Named_Gro
 				return false
 			}
 
-			if !ecdh.private_key_generate(&keys.x25519_priv, .X25519) {
-				return false
-			}
+			generated := ecdh.private_key_generate(&keys.x25519_priv, .X25519)
+			ensure(generated, "tls: a key share cannot fail to generate")
 
 			did_generate = true
 		case .X448:
@@ -753,9 +750,8 @@ init_ephemeral_keys :: proc(keys: ^Ephemeral_Keys, supported_groups: []Named_Gro
 				return false
 			}
 
-			if !ecdh.private_key_generate(&keys.x448_priv, .X448) {
-				return false
-			}
+			generated := ecdh.private_key_generate(&keys.x448_priv, .X448)
+			ensure(generated, "tls: a key share cannot fail to generate")
 
 			did_generate = true
 		case .X25519MLKEM768:
@@ -763,13 +759,11 @@ init_ephemeral_keys :: proc(keys: ^Ephemeral_Keys, supported_groups: []Named_Gro
 				return false
 			}
 
-			if !ecdh.private_key_generate(&keys.pqt_x25519_priv, .X25519) {
-				return false
-			}
+			generated := ecdh.private_key_generate(&keys.pqt_x25519_priv, .X25519)
+			ensure(generated, "tls: a key share cannot fail to generate")
 
-			if !mlkem.decapsulation_key_generate(&keys.pqt_x25519mlkem768_decaps, .ML_KEM_768) {
-				return false
-			}
+			generated = mlkem.decapsulation_key_generate(&keys.pqt_x25519mlkem768_decaps, .ML_KEM_768)
+			ensure(generated, "tls: a key share cannot fail to generate")
 
 			did_generate = true
 		case:

@@ -624,7 +624,7 @@ socket_handshake_alert :: proc(failure: Error, peer_alerted := false) -> (alert:
 	switch failure {
 	case .Invalid_State, .Seal_Failed, .Unprotected_Alert:
 		return
-	case .Entropy_Unavailable, .Invalid_Server_Name, .Invalid_ALPN, .Destination_Undersized, .Invalid_Retry:
+	case .Failed_Key_Share_Generation, .Invalid_Server_Name, .Invalid_ALPN, .Destination_Undersized, .Invalid_Retry:
 		// The ClientHello was not sent.
 		return
 	case .Certificate_Verify_Length_Mismatch:
@@ -671,7 +671,7 @@ socket_handshake_error :: proc(failure: Error) -> Error {
 		return Protocol_Error.Decrypt_Error
 
 	// A ClientHello that was not sent.
-	case .Entropy_Unavailable:
+	case .Failed_Key_Share_Generation:
 		return General_Error.Failed_Key_Share_Generation
 	case .Invalid_Server_Name, .Invalid_SNI_Hostname:
 		return General_Error.Invalid_SNI_Hostname
@@ -721,7 +721,7 @@ socket_client_hello_error :: proc(failure: Error) -> Error {
 	}
 
 	switch failure {
-	case .Entropy_Unavailable:
+	case .Failed_Key_Share_Generation:
 		return General_Error.Failed_Key_Share_Generation
 	case .Invalid_Server_Name:
 		return General_Error.Invalid_SNI_Hostname

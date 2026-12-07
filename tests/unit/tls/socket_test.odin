@@ -16,7 +16,7 @@ socket_errors_map_to_upstreams :: proc(t: ^testing.T) {
 		expected: Error,
 	}
 	handshakes := [?]Case {
-		{General_Error.Entropy_Unavailable, General_Error.Failed_Key_Share_Generation},
+		{General_Error.Failed_Key_Share_Generation, General_Error.Failed_Key_Share_Generation},
 		// A ClientHello or a Finished that could not be written.
 		{refused, net.TCP_Send_Error.Connection_Closed},
 		// The peer's alert keeps its meaning before the ServerHello.

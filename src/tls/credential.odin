@@ -17,8 +17,6 @@ import "core:mem"
 import "core:slice"
 import "core:time"
 
-#assert(crypto.HAS_RAND_BYTES, "tls: RSA-PSS and randomized ECDSA signing need a random source")
-
 // Opaque owned handle. Never construct, dereference, or copy its storage.
 // Borrowed aliases acquire no ownership; destroy requires exclusive access.
 Credential :: struct {}
@@ -368,10 +366,6 @@ credential_sign_digest_pss_sha256 :: proc(
 		return 0, .Invalid_Handle
 	}
 
-	if !crypto.HAS_RAND_BYTES {
-		return 0, .Entropy_Unavailable
-	}
-
 	owner := cast(^Credential_Owner)credential
 
 	if owner.scheme != .RSA_PSS_RSAE_SHA256 { return 0, .Unsupported_Key }
@@ -715,10 +709,6 @@ credential_sign_sha256 :: proc(credential: ^Credential, scheme: Credential_Signa
 
 	if scheme == .None || scheme != owner.scheme {
 		return 0, .Unsupported_Signing_Scheme
-	}
-
-	if !crypto.HAS_RAND_BYTES {
-		return 0, .Entropy_Unavailable
 	}
 
 	if scheme == .RSA_PSS_RSAE_SHA256 {

@@ -191,7 +191,7 @@ bridge, which made core:net values out of the runtime's own events
 | `General_Error.Address_Refused` | `.Policy_Refused` |
 | `General_Error.Name_Resolution_Failed` | `net.Resolve_Error.Unable_To_Resolve` |
 | `General_Error.Cancelled` | `.Host_Cancelled` |
-| `General_Error.Entropy_Unavailable`, `.Clock_Unavailable`, `.Failed_Key_Share_Generation` | the `TLS_General_Error` itself (no errno exists) |
+| `General_Error.Clock_Unavailable`, `.Failed_Key_Share_Generation` | the `TLS_General_Error` itself (no errno exists) |
 | `General_Error.Early_Data_Rejected`, every `Protocol_Error` alert except `Close_Notify` | `net.Connection_Error.Protocol_Failed` |
 | `Protocol_Error.Close_Notify`, `io.Error.EOF` | `.EOF` |
 | `io.Error.Unexpected_EOF`, other `io.Error` | `net.Connection_Error.Protocol_Failed` |
@@ -354,7 +354,7 @@ whose enum starts with `None`; no procedure returns a struct of the shape
 
 - Each enum is one area, and a cause has one name in the package:
   `General_Error` (what has no area: `Invalid_State`,
-  `Destination_Undersized`, `Entropy_Unavailable`, ...), `Protocol_Error`
+  `Destination_Undersized`, `Clock_Unavailable`, ...), `Protocol_Error`
   (alerts), `Client_Error` (the Config), `Hello_Error` (ClientHello,
   ServerHello, HelloRetryRequest), `Record_Error` (reading, opening and
   sealing records), `Handshake_Error` (messages, key schedule, Finished,

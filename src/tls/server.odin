@@ -206,8 +206,8 @@ server_handshake_error :: proc(failure: Error) -> Error {
 		return alert_to_error(.Fatal, alert)
 	}
 
-	// Invalid_State, Invalid_Config, Limit_Exceeded, Cancelled and
-	// Entropy_Unavailable are the facade's already, and so is what the
+	// Invalid_State, Invalid_Config, Limit_Exceeded and Cancelled are the
+	// facade's already, and so is what the
 	// Certificate refused.
 	#partial switch _ in failure {
 	case General_Error, Certificate_Error, runtime.Allocator_Error:
@@ -247,8 +247,6 @@ ticket_error :: proc(failure: Server_Ticket_Error) -> Error {
 		return General_Error.Invalid_Config
 	case .Closed:
 		return io.Error.Closed
-	case .Entropy:
-		return General_Error.Entropy_Unavailable
 	case .Clock:
 		return General_Error.Clock_Unavailable
 	}
@@ -2152,16 +2150,11 @@ server_flight_next :: proc(owner: ^Server_Handshake) -> Error {
 	case .None, .Retry_Wait:
 		return nil
 	case .Hello:
-		if !crypto.HAS_RAND_BYTES {
-			return .Entropy_Unavailable
-		}
-
 		private: ecdh.Private_Key
 		defer ecdh.private_key_clear(&private)
 
-		if !ecdh.private_key_generate(&private, server_flight_curve(owner._selection.group)) {
-			return .Entropy_Unavailable
-		}
+		generated := ecdh.private_key_generate(&private, server_flight_curve(owner._selection.group))
+		ensure(generated, "tls: a key share cannot fail to generate")
 
 		random: [32]u8
 		crypto.rand_bytes(random[:])
@@ -3245,7 +3238,6 @@ Server_Ticket_Error :: enum {
 	None,
 	Invalid,
 	Closed,
-	Entropy,
 	Clock,
 }
 
@@ -3280,10 +3272,6 @@ engine_server_ticket_keys_init :: proc(
 		return .Invalid
 	}
 
-	if !crypto.HAS_RAND_BYTES {
-		return .Entropy
-	}
-
 	sync.mutex_lock(&keys._mutex)
 	defer sync.mutex_unlock(&keys._mutex)
 	if keys._initialized {
@@ -3306,10 +3294,6 @@ engine_server_ticket_keys_init :: proc(
 engine_server_ticket_keys_rotate :: proc(keys: ^Server_Ticket_Keys, now: time.Time) -> Server_Ticket_Error {
 	if keys == nil {
 		return .Invalid
-	}
-
-	if !crypto.HAS_RAND_BYTES {
-		return .Entropy
 	}
 
 	sync.mutex_lock(&keys._mutex)
@@ -3465,10 +3449,6 @@ server_ticket_crypt :: proc(
 	defer crypto.zero_explicit(&cipher, size_of(cipher))
 	aes.init_gcm(&cipher, key.secret[:])
 	if seal {
-		if !crypto.HAS_RAND_BYTES {
-			return false
-		}
-
 		ticket_put64(wire, key.id)
 		crypto.rand_bytes(wire[8:20])
 		ticket_put64(plain[:], u64(claims.issued))

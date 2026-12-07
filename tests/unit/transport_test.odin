@@ -138,7 +138,7 @@ tls_errors_map_to_runtime_errors :: proc(t: ^testing.T) {
 		{tls_api.General_Error.Address_Refused, .Policy_Refused},
 		{tls_api.General_Error.Name_Resolution_Failed, net.Resolve_Error.Unable_To_Resolve},
 		// The system failed the engine without an error number: the cause.
-		{tls_api.General_Error.Entropy_Unavailable, TLS_General_Error.Entropy_Unavailable},
+		{tls_api.General_Error.Clock_Unavailable, TLS_General_Error.Clock_Unavailable},
 	}
 	for row in rows {
 		e := error_from_tls(row.failure)
