@@ -53,24 +53,40 @@ h2b_data :: proc(id: u32, payload: []u8, end := false) -> string {
 // its receive window by itself (macOS grows a socket's receive buffer), and
 // the server then writes into it, 210 resumes and 3.4 MB in a second, which
 // is progress, not a spin. A server that spins never has a steady second
-// that is quiet; 30 s is the hang guard. The resumes and passes of the second
-// measured, and how many seconds it took.
-h2b_quiet_second :: proc(server: ^async.H2_Server, client: net.TCP_Socket) -> (resumes, passes: u64, seconds: int) {
+// that is quiet; 30 s is the hang guard. The "second" is as long as it was
+// measured (span, h2b_seconds): a host that stalls the sleep
+// allows the server its ticks for that time, so the bounds scale with it. The
+// resumes and passes of the second measured, its span, and how many seconds
+// it took.
+h2b_quiet_second :: proc(server: ^async.H2_Server, client: net.TCP_Socket) -> (resumes, passes, span: u64, seconds: int) {
 	began := time.tick_now()
 	quiet := false
 	for {
+		window := time.tick_now()
 		before := async.h2_server_stats(server)
 		queued := e2e_tcp_queued(client)
 		time.sleep(time.Second)
 		after := async.h2_server_stats(server)
 		moved := e2e_tcp_queued(client) != queued
+		span = h2b_seconds(window)
 		resumes, passes = after.resumes - before.resumes, after.passes - before.passes
 		seconds += 1
 		if quiet && !moved || time.tick_since(began) >= 30 * time.Second {
 			return
 		}
-		quiet = !moved && resumes < 20 && passes < 40
+		quiet = !moved && h2b_quiet(resumes, passes, span)
 	}
+}
+
+// Fewer than 20 resumes and 40 passes a second, over span seconds.
+h2b_quiet :: proc(resumes, passes, span: u64) -> bool {
+	return resumes < 20 * span && passes < 40 * span
+}
+
+// The whole seconds since began, measured, rounded to the nearest and at
+// least one.
+h2b_seconds :: proc(began: time.Tick) -> u64 {
+	return max(1, u64(time.duration_seconds(time.tick_since(began)) + 0.5))
 }
 
 // Reads until the client has taken more of the response: the server can
@@ -125,11 +141,11 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 	server := h2e_first_server(&app, 2 * time.Second)
 	testing.expect(t, server != nil, "the connection serves")
 	if server != nil {
-		resumes, passes, seconds := h2b_quiet_second(server, p.socket)
+		resumes, passes, span, seconds := h2b_quiet_second(server, p.socket)
 		after := async.h2_server_stats(server)
-		log.infof("a server whose peer stopped reading: %d resumes, %d passes in the quiet second, %d seconds in (%d octets read)", resumes, passes, seconds, p.data)
+		log.infof("a server whose peer stopped reading: %d resumes, %d passes in the quiet second (%d s measured), %d seconds in (%d octets read)", resumes, passes, span, seconds, p.data)
 		testing.expect_value(t, after.streams_open, 1)
-		testing.expectf(t, resumes < 20 && passes < 40, "%d resumes, %d passes in 1 s while the output was blocked", resumes, passes)
+		testing.expectf(t, h2b_quiet(resumes, passes, span), "%d resumes, %d passes in %d s while the output was blocked", resumes, passes, span)
 	}
 	// One more frame read: the server writes again and its stall starts over.
 	h2b_read_more(p, began)
@@ -142,9 +158,9 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 		assert(h2i_send(p, h2b_data(3, piece)))
 	}
 	if server != nil {
-		resumes, passes, seconds := h2b_quiet_second(server, p.socket)
-		log.infof("the same with credit owed for an upload: %d resumes, %d passes in the quiet second, %d seconds in", resumes, passes, seconds)
-		testing.expectf(t, resumes < 20 && passes < 40, "%d resumes, %d passes in 1 s with credit owed", resumes, passes)
+		resumes, passes, span, seconds := h2b_quiet_second(server, p.socket)
+		log.infof("the same with credit owed for an upload: %d resumes, %d passes in the quiet second (%d s measured), %d seconds in", resumes, passes, span, seconds)
+		testing.expectf(t, h2b_quiet(resumes, passes, span), "%d resumes, %d passes in %d s with credit owed", resumes, passes, span)
 	}
 	assert(h2i_send(p, h2b_data(3, nil, true)))
 	h2b_read_more(p, began)
@@ -154,9 +170,9 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 	// took for progress: it passed and resumed thousands of times a second.
 	if server != nil {
 		async.h2_server_shutdown(server, async.deadline_after(app.r, 30 * time.Second))
-		resumes, passes, seconds := h2b_quiet_second(server, p.socket)
-		log.infof("the same, shut down: %d resumes, %d passes in the quiet second, %d seconds in", resumes, passes, seconds)
-		testing.expectf(t, resumes < 20 && passes < 40, "%d resumes, %d passes in 1 s shut down", resumes, passes)
+		resumes, passes, span, seconds := h2b_quiet_second(server, p.socket)
+		log.infof("the same, shut down: %d resumes, %d passes in the quiet second (%d s measured), %d seconds in", resumes, passes, span, seconds)
+		testing.expectf(t, h2b_quiet(resumes, passes, span), "%d resumes, %d passes in %d s shut down", resumes, passes, span)
 	}
 	start := async.h2_server_stats(server) if server != nil else {}
 
@@ -178,7 +194,11 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 
 // The same over TLS, with curl reading 256 KiB a second (--limit-rate): the
 // server's output waits behind the socket most of the time, so its resumes
-// follow the client's reads, not a spin.
+// follow the client's reads, not a spin. Measured once the response is
+// flowing (the server sent 512 KiB; 30 s is the hang guard) and bounded by
+// the progress of the interval measured: a few resumes for each TLS record's
+// worth of octets sent, plus the ticks. A spinning server resumes thousands
+// of times with no progress.
 @(test)
 h2_server_blocked_tls_output_waits :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -213,14 +233,22 @@ h2_server_blocked_tls_output_waits :: proc(t: ^testing.T) {
 	})
 	server := h2e_first_server(&app, 10 * time.Second)
 	testing.expect(t, server != nil, "the connection serves")
-	time.sleep(time.Second)
 	if server != nil {
+		began := time.tick_now()
+		for async.h2_server_stats(server).bytes_sent < 512 << 10 && time.tick_since(began) < 30 * time.Second {
+			time.sleep(10 * time.Millisecond)
+		}
 		before := async.h2_server_stats(server)
+		testing.expectf(t, before.bytes_sent >= 512 << 10, "the response is flowing: %d octets sent", before.bytes_sent)
+		window := time.tick_now()
 		time.sleep(2 * time.Second)
 		after := async.h2_server_stats(server)
+		seconds := h2b_seconds(window)
 		resumes, passes := after.resumes - before.resumes, after.passes - before.passes
-		log.infof("a TLS server whose peer reads 256 KiB a second: %d resumes, %d passes in 2 s", resumes, passes)
-		testing.expectf(t, resumes < 400 && passes < 800, "%d resumes, %d passes in 2 s", resumes, passes)
+		records := (after.bytes_sent - before.bytes_sent) / 16384
+		allowed := 50 + 8 * records + 4 * seconds
+		log.infof("a TLS server whose peer reads 256 KiB a second: %d resumes, %d passes, %d records sent in %d s (%d resumes allowed)", resumes, passes, records, seconds, allowed)
+		testing.expectf(t, resumes <= allowed && passes <= 2 * allowed, "%d resumes, %d passes for %d records in %d s", resumes, passes, records, seconds)
 	}
 	thread.join(worker)
 	thread.destroy(worker)
@@ -517,13 +545,18 @@ h2_server_waits_while_its_send_pool_is_full :: proc(t: ^testing.T) {
 	}
 	acked = acked && p.frames[6] > 0
 	if testing.expect(t, server != nil, "the connection serves") {
+		// The seconds that passed, measured: a host that stalled the sleep
+		// allows the server its ticks for them. A spinning server resumes
+		// thousands of times a second.
+		window := time.tick_now()
 		before := async.h2_server_stats(server)
 		time.sleep(2 * time.Second)
 		after := async.h2_server_stats(server)
+		seconds := h2b_seconds(window)
 		resumes := after.resumes - before.resumes
-		log.infof("a full send pool and nothing moving: %d requests sent, input read %v, %d streams open, %d resumes in 2 s", sent, acked, after.streams_open, resumes)
+		log.infof("a full send pool and nothing moving: %d requests sent, input read %v, %d streams open, %d resumes in %d s", sent, acked, after.streams_open, resumes, seconds)
 		testing.expect(t, acked, "the server read the input")
-		testing.expectf(t, resumes < 400, "%d resumes in 2 s", resumes)
+		testing.expectf(t, resumes < 200 * seconds, "%d resumes in %d s", resumes, seconds)
 	}
 	h2i_close(p)
 	h2e_app_stop(t, &app)
