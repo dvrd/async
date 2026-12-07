@@ -2560,16 +2560,31 @@ uk_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 // .Waiting, its closing call included: that call is the last on every
 // protocol, and the server finishes. Over HTTP/2 the connection's on_cancel
 // used to yield until the handler returned .Done, which it never does, and
-// the server never finished.
+// the server never finished. The request records the server allocated are
+// freed with their requests: over HTTP/2 and HTTP/3 they used to be freed
+// only when the handler returned .Done.
 @(test)
 server_cancel_ends_a_handler_that_keeps_waiting :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
 	defer free_all(context.temp_allocator)
+	tracking: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracking, runtime.heap_allocator(), runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&tracking)
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
 	site.app.handler = uk_handler
-	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
+	us_runtime(&r)
+	if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	assert(async.h3_pool_init(&site.pool, {}) == nil)
+	config := async.Server_Config {
+		tls       = us_tls(&site.app),
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
+		allocator = mem.tracking_allocator(&tracking),
+	}
+	if !us_start_shared(t, &site.app, &r, config) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -2632,4 +2647,12 @@ server_cancel_ends_a_handler_that_keeps_waiting :: proc(t: ^testing.T) {
 	for p in protocols {
 		testing.expectf(t, us_count(&app.closing, p) == 1, "%v: one closing call, got %d", p, us_count(&app.closing, p))
 	}
+	records := 0
+	for _, entry in tracking.allocation_map {
+		log.infof("left allocated: %d bytes at %v", entry.size, entry.location)
+		if entry.size == size_of(async.Server_Request) {
+			records += 1
+		}
+	}
+	testing.expectf(t, records == 0, "no request record left allocated (%d)", records)
 }

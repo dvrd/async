@@ -2437,6 +2437,7 @@ server_connection_done :: proc(data: rawptr) {
 	conn := cast(^Server_Connection)data
 	s := conn.server
 	sync.atomic_store(&conn.idle, false)
+	server_h2_release_records(conn)
 	h2_server_destroy(&conn.h2)
 	h1_server_destroy(&conn.h1)
 	if conn.deferred_begun {
@@ -2639,7 +2640,29 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 	return result
 }
 
-// HTTP/3, on the accept task: as HTTP/2.
+// The records of HTTP/2 requests whose handler never returned .Done (a cancel
+// makes its closing call final): freed before h2_server_destroy, which
+// releases the request scopes their answers come from.
+server_h2_release_records :: proc(conn: ^Server_Connection) {
+	if conn.h2._self != &conn.h2 {
+		return
+	}
+
+	for st in conn.h2._requests {
+		if st == nil || st.request.user == nil {
+			continue
+		}
+
+		rec := cast(^Server_Request)st.request.user
+		server_answer_release(rec)
+		free(rec, conn.server._allocator)
+		st.request.user = nil
+	}
+}
+
+// HTTP/3, on the accept task: as HTTP/2. h3_server_stop's closing call is the
+// last (it sets _stopped first and frees the records whatever the handler
+// returns), so the record goes with it.
 server_h3_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result {
 	s := cast(^Server)user
 	rec := cast(^Server_Request)request.user
@@ -2662,7 +2685,7 @@ server_h3_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> 
 
 	result := server_call(s, rec)
 
-	if result == .Done {
+	if result == .Done || (request.closed && l._stopped) {
 		request.user = nil
 		server_answer_release(rec)
 		free(rec, s._allocator)

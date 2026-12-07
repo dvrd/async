@@ -3723,6 +3723,7 @@ internal	server_h1_closed	proc	proc(r: ^Server_Request) -> Error
 internal	server_h1_end	proc	proc(conn: ^Server_Connection)
 internal	server_h1_handler	proc	proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result
 internal	server_h2_handler	proc	proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result
+internal	server_h2_release_records	proc	proc(conn: ^Server_Connection)
 internal	server_h3_handler	proc	proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
 internal	server_h3_handshake_admit	proc	proc(user: rawptr) -> bool
 internal	server_h3_handshake_release	proc	proc(user: rawptr)
