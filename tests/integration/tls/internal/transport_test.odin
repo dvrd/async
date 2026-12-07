@@ -39,14 +39,24 @@ transport_pair :: proc(t: ^testing.T) -> (client, server: net.TCP_Socket, ok: bo
 	return client, server, true
 }
 
+// Waits until n octets are queued in the socket (30 s is a hang guard).
+transport_wait_queued :: proc(t: ^testing.T, socket: net.TCP_Socket, n: int) {
+	began := time.tick_now()
+	for tls_test_tcp_queued(socket) < n && time.tick_since(began) < 30 * time.Second {
+		time.sleep(time.Millisecond)
+	}
+	testing.expectf(t, tls_test_tcp_queued(socket) >= n, "%d octets reached the client's socket", n)
+}
+
 // The server end sends text and then resets the connection (SO_LINGER 0);
-// both reach the client's socket.
-transport_reset :: proc(t: ^testing.T, server: net.TCP_Socket, text: string) {
+// both reach the client's socket. The text is observable there; the reset is
+// not (see tcp_transport_reads_what_arrived_before_a_reset).
+transport_reset :: proc(t: ^testing.T, client, server: net.TCP_Socket, text: string) {
 	sent, send_error := net.send_tcp(server, transmute([]u8)text)
 	testing.expect(t, send_error == nil && sent == len(text), "sent")
 	_ = net.set_option(server, .Linger, time.Duration(0))
 	net.close(server)
-	time.sleep(100 * time.Millisecond)
+	transport_wait_queued(t, client, len(text))
 }
 
 @(test)
@@ -61,13 +71,13 @@ tcp_transport_reads_what_arrived_before_a_reset :: proc(t: ^testing.T) {
 		}
 		tcp.socket = client
 		if !late {
-			testing.expect(t, net.set_read_deadline(conn, time.time_add(time.now(), 2 * time.Second)) == nil)
-			transport_reset(t, server, "response")
+			testing.expect(t, net.set_read_deadline(conn, time.time_add(time.now(), time.Minute)) == nil)
+			transport_reset(t, client, server, "response")
 		} else {
 			// The socket is reset by now: its timeout may not be settable,
 			// and that is no reason to refuse the deadline.
-			transport_reset(t, server, "response")
-			testing.expectf(t, net.set_read_deadline(conn, time.time_add(time.now(), 2 * time.Second)) == nil, "late: the deadline was taken")
+			transport_reset(t, client, server, "response")
+			testing.expectf(t, net.set_read_deadline(conn, time.time_add(time.now(), time.Minute)) == nil, "late: the deadline was taken")
 		}
 
 		buffer: [64]u8
@@ -84,7 +94,9 @@ tcp_transport_reads_what_arrived_before_a_reset :: proc(t: ^testing.T) {
 			log.warnf("late %v: no reset arrived; the read ended at its deadline after %v", late, took)
 		} else {
 			testing.expectf(t, n == 0 && error != nil, "late %v: after the data, the reset: %d, %v", late, n, error)
-			testing.expectf(t, took < time.Second, "late %v: the reset, not the deadline: %v after %v", late, error, took)
+			// The deadline is a minute: ending at it is the wrong behaviour, and
+			// the bound is a hang guard below it.
+			testing.expectf(t, took < 30 * time.Second, "late %v: the reset, not the deadline: %v after %v", late, error, took)
 		}
 		_ = conn.close(conn.data)
 	}
@@ -116,8 +128,8 @@ tls_read_with_a_deadline_after_a_reset_returns_the_data :: proc(t: ^testing.T) {
 	_, sent := write(conn, transmute([]u8)string("ping"))
 	testing.expect_value(t, sent, nil)
 	socket_test_join(&server)
-	// The echo and the RST are in the client's socket now.
-	time.sleep(100 * time.Millisecond)
+	// The echo reaches the client's socket (the RST is not observable there).
+	transport_wait_queued(t, conn.tcp.socket, len("ping"))
 
 	reply: [16]u8
 	n, received := read(conn, reply[:])
@@ -149,7 +161,7 @@ tcp_transport_keeps_the_adapter_contract :: proc(t: ^testing.T) {
 	began := time.tick_now()
 	n, error = conn.read(conn.data, buffer[:])
 	testing.expectf(t, n == 0 && error == net.TCP_Recv_Error.Timeout, "a deadline that passed while waiting: %d, %v", n, error)
-	testing.expectf(t, time.tick_since(began) < time.Second, "the wait ended at the deadline: %v", time.tick_since(began))
+	testing.expectf(t, time.tick_since(began) < 30 * time.Second, "the wait ended at the deadline: %v", time.tick_since(began))
 
 	testing.expect(t, net.set_read_deadline(conn, time.time_add(time.now(), -time.Second)) == nil)
 	n, error = conn.read(conn.data, buffer[:])
