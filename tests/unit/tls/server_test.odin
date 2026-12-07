@@ -2994,6 +2994,7 @@ server_tickets_binder_context_and_fallback :: proc(t: ^testing.T) {
 		e = engine_server_handshake_start_flight(&owner, identity, now)
 		if mode == 1 {
 			testing.expect_value(t, e, .Binder_Failed)
+			testing.expect_value(t, server_async_alert(e), u8(Alert_Description.Decrypt_Error))
 		} else {
 			testing.expect_value(t, e, nil)
 			testing.expect_value(t, owner._resumed, mode == 0)

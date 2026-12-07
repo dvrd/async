@@ -1682,6 +1682,7 @@ server_async_alert_names_each_failure :: proc(t: ^testing.T) {
 	}{
 		{Server_Handshake_Error.No_Common_Protocol, 120},
 		{Server_Handshake_Error.Finished_Failed, 51},
+		{Server_Handshake_Error.Binder_Failed, 51},
 		{Server_Handshake_Error.Unsupported_Offer, 40},
 		{Server_Handshake_Error.Wrong_Level, 10},
 		{Handshake_Error.Malformed_Message, 50},

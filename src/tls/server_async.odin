@@ -872,7 +872,7 @@ server_async_alert :: proc(detail: Error) -> u8 {
 		return 120
 	case .Client_Authentication_Failed:
 		return 42
-	case .Finished_Failed:
+	case .Binder_Failed, .Finished_Failed:
 		return 51
 	case .Malformed_Message:
 		return 50
