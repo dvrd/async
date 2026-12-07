@@ -64,18 +64,10 @@ HTTP_Error :: enum {
 	No_Progress,
 	Destination_Undersized,
 	Overlapping_Buffers,
-	Dial_Failed,
-	TLS_Failed,
 	IO_Failed,
 	Deadline_Failed,
-	Redirect_Limit,
-	Invalid_Redirect,
-	Unsafe_Redirect,
 	Too_Many_Informational,
-	Unsupported_Content_Encoding,
 	Content_Decoding_Failed,
-	// Resolved addresses were refused before a socket was opened.
-	Address_Rejected,
 }
 
 // Parse an If-None-Match field without allocation. Entity tags use weak
