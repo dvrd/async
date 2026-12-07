@@ -1,5 +1,6 @@
 package quic
 
+import "core:log"
 import "core:testing"
 
 // An ACK frame carries the delay it is given, and the parser hands it back
@@ -819,4 +820,79 @@ send_acknowledged_reports_the_acknowledged_prefix_and_fin :: proc(t: ^testing.T)
 
 	acknowledged, known = send_acknowledged(&c, 8)
 	testing.expect(t, !acknowledged && !known, "another stream is unknown")
+}
+
+// Fixed seed, bounded rounds: packet payloads of one to six frames chosen
+// from every frame type parse_frames reads (ACK from encode_ack, the rest
+// written as literal bytes), then flipped, overwritten, truncated and noise
+// copies. The parser must return false, or counts within their arrays, the
+// payload it was given and data slices inside it; the unmutated seed must
+// parse.
+@(test)
+parse_frames_survives_mutated_and_random_payloads :: proc(t: ^testing.T) {
+	state := u64(0x2545f4914f6cdd1d)
+	accepted := 0
+	frames := [?][]u8 {
+		{0x00},
+		{0x01},
+		{0x04, 4, 0, 10},
+		{0x05, 4, 0},
+		{0x06, 0, 3, 1, 2, 3},
+		{0x07, 3, 1, 2, 3},
+		{0x08, 4, 7, 7},
+		{0x0f, 4, 2, 2, 9, 9},
+		{0x0a, 8, 1, 2},
+		{0x10, 20},
+		{0x11, 4, 20},
+		{0x12, 5},
+		{0x13, 5},
+		{0x14, 50},
+		{0x15, 4, 50},
+		{0x16, 5},
+		{0x17, 5},
+		{0x18, 1, 0, 4, 1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		{0x19, 1},
+		{0x1a, 1, 2, 3, 4, 5, 6, 7, 8},
+		{0x1b, 1, 2, 3, 4, 5, 6, 7, 8},
+		{0x1c, 0, 0, 0},
+		{0x1d, 0, 0},
+		{0x1e},
+	}
+	for _ in 0 ..< FUZZ_ROUNDS {
+		storage: [256]u8
+		at := 0
+		for _ in 0 ..< 1 + fuzz_next(&state) % 6 {
+			choice := fuzz_next(&state) % (len(frames) + 1)
+			if choice == len(frames) {
+				written, ok := encode_ack(storage[at:], 0, 100 + fuzz_next(&state) % 100, 90, ack_delay_field(i64(fuzz_next(&state) % 20)))
+				testing.expect(t, ok)
+				at += written
+			} else {
+				at += copy(storage[at:], frames[choice])
+			}
+		}
+		input, mutated := fuzz_mutate_bytes(&state, storage[:at])
+		parsed, ok := parse_frames(input)
+		if !mutated && at > 0 do testing.expect(t, ok)
+		if !ok do continue
+		accepted += 1
+		testing.expect(t, raw_data(parsed.payload) == raw_data(input) && len(parsed.payload) == len(input))
+		testing.expect(t, parsed.new_id_n <= len(parsed.new_ids))
+		testing.expect(t, parsed.retire_id_n <= len(parsed.retire_ids))
+		testing.expect(t, parsed.path_n <= len(parsed.paths))
+		testing.expect(t, parsed.stream_n <= len(parsed.streams))
+		testing.expect(t, parsed.credit_n <= len(parsed.credits))
+		testing.expect(t, parsed.crypto_n <= len(parsed.cryptos))
+		testing.expect(t, parsed.reset_n <= len(parsed.resets))
+		testing.expect(t, parsed.stop_n <= len(parsed.stops))
+		testing.expect(t, parsed.data_blocked_n <= len(parsed.data_blocked))
+		testing.expect(t, parsed.ack_n <= len(parsed.ack_ranges))
+		for i in 0 ..< parsed.new_id_n do testing.expect(t, fuzz_inside(parsed.new_ids[i].id, input))
+		for i in 0 ..< parsed.stream_n do testing.expect(t, fuzz_inside(parsed.streams[i].data, input))
+		for i in 0 ..< parsed.crypto_n do testing.expect(t, fuzz_inside(parsed.cryptos[i].data, input))
+		testing.expect(t, fuzz_inside(parsed.crypto_data, input))
+		testing.expect(t, fuzz_inside(parsed.stream_data, input))
+		for rest in parsed.rest do testing.expect(t, rest >= 0 && rest <= len(input))
+	}
+	log.infof("parse_frames: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
 }

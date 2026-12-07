@@ -5,6 +5,7 @@ import "core:crypto"
 import "core:crypto/aes"
 import "core:crypto/chacha20"
 import "core:fmt"
+import "core:log"
 import "core:mem"
 import "core:testing"
 import "core:time"
@@ -1333,4 +1334,154 @@ one_rtt_next_keys_are_precomputed_and_retained :: proc(t: ^testing.T) {
 	testing.expect_value(t, e, .Key_Update_Disabled)
 	testing.expect(t, out == [4]u8{})
 	testing.expect(t, read.phase == 1 && read.update_pending && read.has_next && read.next_secret == following)
+}
+
+FUZZ_ROUNDS :: 100_000
+
+fuzz_next :: proc(state: ^u64) -> u64 {
+	state^ ~= state^ << 13
+	state^ ~= state^ >> 7
+	state^ ~= state^ << 17
+	return state^
+}
+
+// Whether inner lies inside outer's memory (an empty inner always does).
+fuzz_inside :: proc(inner, outer: []u8) -> bool {
+	if len(inner) == 0 do return true
+	start := uintptr(raw_data(inner))
+	base := uintptr(raw_data(outer))
+	return start >= base && start + uintptr(len(inner)) <= base + uintptr(len(outer))
+}
+
+// Applies one of the five mutations of the pattern to input in place: it
+// stays as it is, one bit flips, one byte is overwritten, it is truncated, or
+// it becomes noise of a random length. The result reports whether it was
+// changed.
+fuzz_mutate_bytes :: proc(state: ^u64, input: []u8) -> (out: []u8, mutated: bool) {
+	out = input
+	if len(input) == 0 do return
+	switch fuzz_next(state) % 5 {
+	case 0:
+		return input, false
+	case 1:
+		input[fuzz_next(state) % u64(len(input))] ~= u8(1) << (fuzz_next(state) % 8)
+	case 2:
+		input[fuzz_next(state) % u64(len(input))] = u8(fuzz_next(state))
+	case 3:
+		out = input[:fuzz_next(state) % u64(len(input) + 1)]
+	case:
+		for i in 0 ..< len(input) {
+			input[i] = u8(fuzz_next(state))
+		}
+		out = input[:fuzz_next(state) % u64(len(input) + 1)]
+	}
+	return out, true
+}
+
+// Fixed seed, bounded rounds: Initial, 0-RTT, Handshake, short, Version
+// Negotiation and Retry packets (connection id lengths 0 to 20, tokens and
+// payloads of varying size), then flipped, overwritten, truncated and noise
+// copies, decoded with a short destination id length of 0, 8 and 20. The
+// decoder must return an error and consume nothing, or consume 1 to len(src)
+// bytes with every slice of the view inside src; the unmutated seed must
+// decode and consume what it was built with.
+@(test)
+packet_decode_v1_survives_mutated_and_random_packets :: proc(t: ^testing.T) {
+	state := u64(0xc2b2ae3d27d4eb4f)
+	accepted := 0
+	short_lengths := [3]int{0, 8, 20}
+	for _ in 0 ..< FUZZ_ROUNDS {
+		storage: [192]u8
+		cid: [20]u8
+		token: [24]u8
+		for &value in cid do value = u8(fuzz_next(&state))
+		for &value in token do value = u8(fuzz_next(&state))
+		dcid := cid[:fuzz_next(&state) % 21]
+		scid := cid[:fuzz_next(&state) % 21]
+		short_length := short_lengths[fuzz_next(&state) % 3]
+		long_kinds := [3]Packet_Kind{.Initial, .Zero_RTT, .Handshake}
+		pn_length := 1 + int(fuzz_next(&state) % 4)
+		payload := 1 + int(fuzz_next(&state) % 60)
+		kind := fuzz_next(&state) % 6
+		size: int
+		switch kind {
+		case 0, 1, 2:
+			header := Long_Header {
+				kind                 = long_kinds[kind],
+				destination_id       = dcid,
+				source_id            = scid,
+				packet_number_length = pn_length,
+				packet_number        = u32(fuzz_next(&state)) & (u32(1) << u32(8 * pn_length) - 1),
+				ciphertext_length    = u64(payload),
+			}
+			if kind == 0 do header.token = token[:fuzz_next(&state) % 25]
+			written, _, err := long_header_encode_v1(storage[:], header)
+			testing.expect_value(t, err, Error.None)
+			size = written + payload
+		case 3:
+			written, _, err := short_header_encode_v1(
+				storage[:],
+				{destination_id = cid[:short_length], packet_number_length = pn_length, packet_number = 1},
+			)
+			testing.expect_value(t, err, Error.None)
+			size = written + payload
+		case 4:
+			// Version Negotiation: version 0 and a list of versions.
+			storage[0] = 0x80 | u8(fuzz_next(&state) & 0x7f)
+			storage[5] = u8(len(dcid))
+			at := 6 + copy(storage[6:], dcid)
+			storage[at] = u8(len(scid))
+			at += 1 + copy(storage[at + 1:], scid)
+			versions := 4 * (1 + int(fuzz_next(&state) % 4))
+			for i in 0 ..< versions do storage[at + i] = u8(fuzz_next(&state))
+			size = at + versions
+		case:
+			// Retry: version 1, cids, token and the 16-byte tag.
+			storage[0] = 0xf0 | u8(fuzz_next(&state) & 0x0f)
+			storage[4] = 1
+			storage[5] = u8(len(dcid))
+			at := 6 + copy(storage[6:], dcid)
+			storage[at] = u8(len(scid))
+			at += 1 + copy(storage[at + 1:], scid)
+			at += copy(storage[at:], token[:fuzz_next(&state) % 25])
+			for i in 0 ..< 16 do storage[at + i] = u8(fuzz_next(&state))
+			size = at + 16
+		}
+		if kind <= 3 {
+			for i in size - payload ..< size do storage[i] = u8(fuzz_next(&state))
+		}
+		built := size
+		wire := storage[:size]
+		input, mutated := fuzz_mutate_bytes(&state, wire)
+		if !mutated && kind == 3 {
+			// The seed's own short destination id length is the one that parses it.
+			_, consumed, err := packet_decode_v1(input, len(cid[:short_length]))
+			testing.expect_value(t, err, Error.None)
+			testing.expect_value(t, consumed, built)
+		}
+		if !mutated && kind <= 2 {
+			_, consumed, err := packet_decode_v1(input)
+			testing.expect_value(t, err, Error.None)
+			testing.expect_value(t, consumed, built)
+		}
+		for length in short_lengths {
+			packet, consumed, err := packet_decode_v1(input, length)
+			if err != .None {
+				testing.expect_value(t, consumed, 0)
+				continue
+			}
+			accepted += 1
+			testing.expect(t, consumed > 0 && consumed <= len(input))
+			testing.expect(t, fuzz_inside(packet.bytes, input))
+			testing.expect(t, fuzz_inside(packet.token, input))
+			testing.expect(t, fuzz_inside(packet.retry_tag, input))
+			testing.expect(t, fuzz_inside(packet.versions, input))
+			testing.expect(t, fuzz_inside(packet.protected_body, input))
+			testing.expect(t, fuzz_inside(packet.invariant.destination_id, input))
+			testing.expect(t, fuzz_inside(packet.invariant.source_id, input))
+			testing.expect(t, packet.packet_number_offset >= 0 && packet.packet_number_offset <= consumed)
+			testing.expect(t, len(packet.bytes) <= consumed)
+		}
+	}
+	log.infof("packet_decode_v1: %d of %d decodes accepted", accepted, 3 * FUZZ_ROUNDS)
 }

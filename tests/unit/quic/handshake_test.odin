@@ -7,6 +7,7 @@ import "core:crypto/sha2"
 import "core:crypto/x509"
 import "core:encoding/pem"
 import "core:fmt"
+import "core:log"
 import "core:mem"
 import "core:testing"
 import "core:time"
@@ -946,4 +947,47 @@ crypto_handshake_larger_explicit_coverage_and_size_accounting :: proc(t: ^testin
 		size_of(Handshake),
 		crypto_reassembly_coverage_size(74753),
 	)
+}
+
+// Fixed seed, bounded rounds: transport parameters for a client and a server
+// (the required connection ids plus a random subset of valid numeric
+// parameters, an unknown one and a retry binding), then flipped, overwritten,
+// truncated and noise copies. The validator must return an error value
+// without panicking or reading outside the input; the unmutated seed must
+// validate.
+@(test)
+transport_parameters_validate_survives_mutated_and_random_parameters :: proc(t: ^testing.T) {
+	state := u64(0xff51afd7ed558ccd)
+	accepted := 0
+	for _ in 0 ..< FUZZ_ROUNDS {
+		ctx := tp_context(Role(fuzz_next(&state) % 2))
+		if ctx.sender == .Server && fuzz_next(&state) % 3 == 0 {
+			ctx.retry_used = true
+			ctx.retry_source_id = tp_source[:3]
+		}
+		storage: [256]u8
+		at := tp_base(storage[:], ctx)
+		if ctx.retry_used do tp_put(storage[:], &at, 0x10, ctx.retry_source_id)
+		numeric := [?]struct {
+			id:    u64,
+			limit: u64,
+			base:  u64,
+		}{{1, 100_000, 0}, {3, 60_000, 1200}, {4, 1 << 20, 0}, {5, 1 << 20, 0}, {6, 1 << 20, 0}, {7, 1 << 20, 0}, {8, 1000, 0}, {9, 1000, 0}, {0x0a, 20, 0}, {0x0b, 16_000, 0}, {0x0e, 60, 2}}
+		for parameter in numeric {
+			if fuzz_next(&state) % 2 == 0 do continue
+			value: [8]u8
+			n, _ := varint_encode(value[:], parameter.base + fuzz_next(&state) % (parameter.limit + 1))
+			tp_put(storage[:], &at, parameter.id, value[:n])
+		}
+		if fuzz_next(&state) % 2 == 0 do tp_put(storage[:], &at, 0x0c, nil)
+		if fuzz_next(&state) % 2 == 0 do tp_put(storage[:], &at, 0x2ab2, []u8{1, 2, 3})
+		input, mutated := fuzz_mutate_bytes(&state, storage[:at])
+		result := transport_parameters_validate(input, ctx)
+		if !mutated do testing.expect_value(t, result, Transport_Parameter_Error.None)
+		if result == .None do accepted += 1
+		other := ctx
+		other.sender = .Client if ctx.sender == .Server else .Server
+		_ = transport_parameters_validate(input, other)
+	}
+	log.infof("transport_parameters_validate: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
 }
