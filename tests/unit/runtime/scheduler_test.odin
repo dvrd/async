@@ -746,3 +746,32 @@ worker_temp_allocator_is_a_fixed_arena_emptied_per_callback :: proc(t: ^testing.
 	testing.expect_value(t, p.over, mem.Allocator_Error.Out_Of_Memory)
 	testing.expect_value(t, p.second, p.first)
 }
+
+@(test)
+scheduler_run_current_reports_not_started :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 2, io_capacity = 0}) == nil)
+	defer destroy(&r)
+	testing.expect_value(t, _scheduler_run_current(&r.scheduler), General_Error.Not_Started)
+}
+
+@(test)
+scheduler_join_reports_not_started_before_start_and_not_stopping_after :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 5 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 2, io_capacity = 0}) == nil)
+	defer destroy(&r)
+	testing.expect_value(t, _scheduler_join(&r.scheduler), General_Error.Not_Started)
+	assert(start(&r) == nil)
+	testing.expect_value(t, _scheduler_join(&r.scheduler), General_Error.Not_Stopping)
+}
+
+@(test)
+scheduler_set_driver_reports_invalid_driver_without_a_poll_or_an_interrupt :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 2, io_capacity = 0}) == nil)
+	defer destroy(&r)
+	testing.expect_value(t, _scheduler_set_driver(&r.scheduler, {}), General_Error.Invalid_Driver)
+	testing.expect_value(t, _scheduler_set_driver(&r.scheduler, {poll = poll_budget_driver_poll}), General_Error.Invalid_Driver)
+	testing.expect_value(t, _scheduler_set_driver(&r.scheduler, {interrupt = poll_budget_driver_interrupt}), General_Error.Invalid_Driver)
+}

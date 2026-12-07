@@ -722,3 +722,27 @@ headers_contain :: proc(value: string, headers: []http.Header) -> bool {
 
 	return false
 }
+
+@(test)
+upgrade_request_validate_reports_malformed_header_for_a_bad_token_list :: proc(t: ^testing.T) {
+	for field in ([]http.Header{{"Upgrade", "web socket"}, {"Connection", "Up grade"}}) {
+		_, error := upgrade_request_validate("GET", "HTTP/1.1", {field}, nil)
+		testing.expect_value(t, error, Upgrade_Error.Malformed_Header)
+	}
+}
+
+@(test)
+upgrade_response_validate_reports_malformed_header_for_a_bad_field_line :: proc(t: ^testing.T) {
+	key := [16]u8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	STATUS :: "HTTP/1.1 101 Switching Protocols\r\n"
+	responses := [?]string {
+		STATUS + "no colon here\r\n\r\n",
+		STATUS + "Upgrade: web socket\r\n\r\n",
+		STATUS + "Connection: Up grade\r\n\r\n",
+	}
+	for response in responses {
+		_, consumed, error := upgrade_response_validate(transmute([]u8)response, key)
+		testing.expect_value(t, error, Upgrade_Error.Malformed_Header)
+		testing.expect_value(t, consumed, 0)
+	}
+}

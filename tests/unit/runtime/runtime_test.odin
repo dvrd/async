@@ -735,3 +735,11 @@ task_caller_names_owner_none_and_other :: proc(t: ^testing.T) {
 	testing.expect_value(t, task_caller(&owner), Task_Caller.Other)
 	testing.expect_value(t, task_caller(nil), Task_Caller.Other)
 }
+
+@(test)
+wait_idle_reports_not_started_before_start :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 2, io_capacity = 0}) == nil)
+	defer destroy(&r)
+	testing.expect_value(t, wait_idle(&r), General_Error.Not_Started)
+}
