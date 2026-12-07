@@ -507,7 +507,7 @@ h3_exchange_begin :: proc(
 			target.name,
 			x._request,
 			target.roots,
-			target.deadline,
+			deadline_to_time(x._runtime, target.deadline),
 			true,
 			x,
 		)
@@ -586,7 +586,7 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 			target.name,
 			x._request,
 			target.roots,
-			target.deadline,
+			deadline_to_time(x._runtime, target.deadline),
 			false,
 			x,
 		)
@@ -1105,7 +1105,7 @@ h3_tunnel_open :: proc(
 			target.name,
 			t._request,
 			target.roots,
-			target.deadline,
+			deadline_to_time(t._runtime, target.deadline),
 			t._connect,
 			true,
 			t,
@@ -1187,7 +1187,7 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 			target.name,
 			t._request,
 			target.roots,
-			target.deadline,
+			deadline_to_time(t._runtime, target.deadline),
 			t._connect,
 			false,
 			t,
@@ -1208,7 +1208,7 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 	for pass in 0 ..< H3_PASSES {
 		p := t._pool
 		sync.lock(&p._mutex)
-		ready, idle, e := http3.client_connect_poll(t._connect, t._target.deadline)
+		ready, idle, e := http3.client_connect_poll(t._connect, deadline_to_time(t._runtime, t._target.deadline))
 
 		if ready && t._headers == nil && t._status == 0 {
 			h3_tunnel_head(t)
@@ -1639,7 +1639,7 @@ H3_Client_State :: enum {
 H3_Target :: struct {
 	name:     string,
 	port:     int,
-	deadline: time.Time,
+	deadline: Deadline,
 	roots:    []^x509.Certificate,
 	tls:      Dial_TLS,
 	storage:  []u8,
@@ -1672,7 +1672,7 @@ h3_target_init :: proc(target: ^H3_Target, p: ^H3_Pool, r: ^Runtime, dial: Dial_
 
 	target.tls = settings
 	target.port = dial.port
-	target.deadline = deadline_to_time(r, dial.deadline)
+	target.deadline = dial.deadline
 	if settings.root_cas != nil {
 		target.roots = settings.root_cas.roots[:settings.root_cas.count]
 	} else {

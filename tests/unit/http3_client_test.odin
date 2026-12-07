@@ -529,6 +529,28 @@ roots_load_scripted :: proc(pool: ^Cert_Pool) -> (bool, TLS_Error) {
 	return roots_load.added, roots_load.failure
 }
 
+// The target keeps the dial's runtime deadline: each capsule call converts it
+// to wall time then, so a wall-clock step in between moves nothing.
+@(test)
+h3_target_keeps_the_runtime_deadline :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	pool := new(H3_Pool)
+	defer free(pool)
+	pool._load_system_roots = roots_load_scripted
+	roots_load = {added = true}
+	dial := Dial_Config {
+		host     = "example.test",
+		port     = 443,
+		deadline = deadline_after(&r, time.Second),
+	}
+	target: H3_Target
+	error, tls := h3_target_init(&target, pool, &r, dial)
+	testing.expect(t, error == nil && tls == nil)
+	testing.expect(t, target.deadline == dial.deadline)
+}
+
 // A dial without root_cas loads the system roots once for the pool. A store
 // that cannot be read fails that dial before anything is sent, with
 // .Invalid_Config and the store's error as the cause (as the TCP dial fails

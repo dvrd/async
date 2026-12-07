@@ -2389,7 +2389,7 @@ internal	H3_Stream_Status.Failed	member	-
 internal	H3_Target	struct	struct
 internal	H3_Target.name	field	string
 internal	H3_Target.port	field	int
-internal	H3_Target.deadline	field	time.Time
+internal	H3_Target.deadline	field	Deadline
 internal	H3_Target.roots	field	[]^x509.Certificate
 internal	H3_Target.tls	field	Dial_TLS
 internal	H3_Target.storage	field	[]u8
