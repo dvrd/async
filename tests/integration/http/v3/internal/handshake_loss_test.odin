@@ -19,6 +19,8 @@ Loss_Relay :: struct {
 	drop_kind:      quic.Packet_Kind,
 	dropped:        int,
 	seen_initial, seen_handshake: int,
+	client_handshake_sent: bool,
+	client_initial_after_handshake: int,
 }
 
 loss_relay_packet :: proc(r: ^Loss_Relay, packet: []u8, from: net.Endpoint) {
@@ -44,6 +46,18 @@ loss_relay_packet :: proc(r: ^Loss_Relay, packet: []u8, from: net.Endpoint) {
 
 		_, _ = net.send_udp(r.socket, packet, r.client)
 	} else {
+		// The client does not coalesce: the first packet of its datagram is
+		// the only one.
+		sent, _, sent_error := quic.packet_decode_v1(packet, LIVE_SCID_LEN)
+
+		if sent_error == .None && sent.kind == .Handshake {
+			r.client_handshake_sent = true
+		}
+
+		if sent_error == .None && sent.kind == .Initial && r.client_handshake_sent {
+			r.client_initial_after_handshake += 1
+		}
+
 		r.client = from
 		r.have = true
 		_, _ = net.send_udp(r.socket, packet, r.server)
@@ -132,6 +146,7 @@ h3_handshake_recovers_a_lost_server_initial :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.error, Client_Error.None)
 	testing.expect_value(t, r.status, 200)
 	testing.expect_value(t, relay.dropped, 1)
+	testing.expect_value(t, relay.client_initial_after_handshake, 0)
 }
 
 @(test)
@@ -140,6 +155,7 @@ h3_handshake_recovers_a_lost_server_initial_after_retry :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.error, Client_Error.None)
 	testing.expect_value(t, r.status, 200)
 	testing.expect_value(t, relay.dropped, 1)
+	testing.expect_value(t, relay.client_initial_after_handshake, 0)
 }
 
 @(test)
@@ -148,6 +164,7 @@ h3_handshake_recovers_a_lost_server_handshake_after_retry :: proc(t: ^testing.T)
 	testing.expect_value(t, r.error, Client_Error.None)
 	testing.expect_value(t, r.status, 200)
 	testing.expect_value(t, relay.dropped, 1)
+	testing.expect_value(t, relay.client_initial_after_handshake, 0)
 }
 
 @(test)
@@ -156,4 +173,5 @@ h3_handshake_recovers_a_lost_server_handshake :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.error, Client_Error.None)
 	testing.expect_value(t, r.status, 200)
 	testing.expect_value(t, relay.dropped, 1)
+	testing.expect_value(t, relay.client_initial_after_handshake, 0)
 }

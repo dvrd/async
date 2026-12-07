@@ -2150,6 +2150,23 @@ client_send_initial :: proc(c: ^Client) -> bool {
 	return client_initial_progress(c)
 }
 
+// RFC 9001 section 4.9.1: a client discards its Initial keys when it first
+// sends a Handshake packet.
+client_discard_initial :: proc(c: ^Client) -> bool {
+	if c.initial_dropped {
+		return true
+	}
+
+	if quic.handshake_note_handshake_packet(&c.hs, true) != .None {
+		return client_fail(c, .Protocol, "drop initial")
+	}
+
+	c.initial_dropped = true
+	client_retire_level(c, 0)
+
+	return true
+}
+
 client_send_finished :: proc(c: ^Client) -> bool {
 	msg, e := quic.handshake_client_finished(&c.hs)
 
@@ -2160,20 +2177,22 @@ client_send_finished :: proc(c: ^Client) -> bool {
 	frames: [1400]u8
 
 	if !c.finished_started {
-		fn := handshake_ecn_write_ack(&c.handshake_ecn, 0, frames[:], &c.ack_win[0])
+		if !c.initial_dropped {
+			fn := handshake_ecn_write_ack(&c.handshake_ecn, 0, frames[:], &c.ack_win[0])
 
-		if fn > 0 {
-			flight := client_new_flight(c, 0, frames[:fn], true)
+			if fn > 0 {
+				flight := client_new_flight(c, 0, frames[:fn], true)
 
-			if flight == nil {
-				return true
+				if flight == nil {
+					return true
+				}
+
+				if !client_transmit(c, flight) {
+					return false
+				}
+
+				c.ack_dirty[0] = false
 			}
-
-			if !client_transmit(c, flight) {
-				return false
-			}
-
-			c.ack_dirty[0] = false
 		}
 
 		c.finished_started = true
@@ -2212,12 +2231,9 @@ client_send_finished :: proc(c: ^Client) -> bool {
 		return true
 	}
 
-	if quic.handshake_note_handshake_packet(&c.hs, true) != .None {
-		return client_fail(c, .Protocol, "drop initial")
+	if !client_discard_initial(c) {
+		return false
 	}
-
-	c.initial_dropped = true
-	client_retire_level(c, 0)
 
 	if quic.handshake_note_finished_sent(&c.hs) != .None {
 		return client_fail(c, .Protocol, "finished sent")
@@ -2469,7 +2485,7 @@ client_ingest :: proc(c: ^Client, datagram: []u8) -> bool {
 			// sent (RFC 9001 section 4.9.1). They are derivable by anyone
 			// who saw the first datagram, and must not let a forged close or
 			// error end a handshake that has moved on.
-			if c.finished_started || c.handshake_probe_at != 0 {
+			if c.initial_dropped {
 				continue
 			}
 

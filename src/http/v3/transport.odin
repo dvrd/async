@@ -580,6 +580,10 @@ client_transmit_owned :: proc(c: ^Client, flight: ^Client_Flight) -> bool {
 	handshake_ecn_sent(&c.handshake_ecn, flight.level, flight.pn, mark)
 	c.next_pn[flight.level] += 1
 
+	if flight.level == 1 && !client_discard_initial(c) {
+		return false
+	}
+
 	return true
 }
 

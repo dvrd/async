@@ -42,6 +42,10 @@ The pool's lanes are now kept for the exchanges that use them, matched by what t
 
 **Hosts check:** Saba and surf do not call the pool; through the root `Client`, a `reuse_only` miss no longer drains other HTTP/3 lanes and client certificates replaced in memory open a new lane. Nothing to change.
 
+### The HTTP/3 client discards its Initial keys when it sends its first Handshake packet
+
+RFC 9001 section 4.9.1 requires a client to discard its Initial keys when it first sends a Handshake packet. The HTTP/3 client of `shared:async/http/v3` (and so the root `Client` over HTTP/3) sent a Handshake packet early, as a probe while the server's flight was incomplete, but kept its Initial keys and went on sending Initial packets (an Initial ACK, retransmitted ClientHello flights) until its Finished flight was out. Initial keys are derivable by anyone who saw the first datagram. The client now discards them, and stops sending and reading Initial packets, as soon as its first Handshake packet goes out. **Hosts check**: nothing to change.
+
 ### `ws_accept` requires `on_message`
 
 A `WS_Session_Config` without `events.on_message` selects pull mode: the session holds each message until `ws_session_message_next` takes it and reads nothing more meanwhile. Under the unified server nobody can take it, because the handler is not called while the session runs, so the session took one message and then stalled for good, holding its connection (HTTP/1.1) or its stream and connection slot (HTTP/2, HTTP/3). `ws_accept` now returns `.Invalid_Config` for such a config on every protocol, before it touches the request. The standalone `ws_accept_h1`, `ws_accept_h2` and `ws_accept_h3` still allow pull mode for a host that steps the session itself. **Hosts check:** nothing to change for Saba (it does not use `Server`) or surf (it does not call `ws_accept`); a host that passed no `on_message` sets one.
