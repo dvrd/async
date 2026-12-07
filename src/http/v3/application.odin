@@ -410,7 +410,7 @@ live_recycle_streams :: proc(s: ^Live) {
 		}
 
 		live_slot_free(s, &slot)
-		slot = {}
+		live_slot_clear(s, &slot)
 	}
 }
 
@@ -418,10 +418,8 @@ live_recycle_streams :: proc(s: ^Live) {
 // request it reset and asked to stop (refused or given up), or a
 // unidirectional stream of an unknown type it asked to stop.
 live_stream_abandoned :: proc(s: ^Live, id: u64) -> bool {
-	for &slot in s.in_streams {
-		if slot.used && slot.id == id {
-			return false
-		}
+	if live_slot_find(s, id) != nil {
+		return false
 	}
 
 	for &buffer in s.transport.bufs {
@@ -3195,11 +3193,17 @@ request_phase_observe :: proc(s: ^Live, now: i64) -> bool {
 			continue
 		}
 
-		if live_stream_abandoned(s, buffer.id) {
-			continue
-		}
+		slot := live_slot_find(s, buffer.id)
 
-		slot := live_in_stream(s, buffer.id)
+		if slot == nil {
+			// A request this endpoint reset and asked to stop holds no slot
+			// (live_stream_abandoned).
+			if buffer.reset && buffer.want_stop {
+				continue
+			}
+
+			slot = live_in_stream(s, buffer.id)
+		}
 
 		// The receive path turns such a request away.
 		if slot == nil {

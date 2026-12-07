@@ -44,6 +44,9 @@ RECEIVE_CONNECTION_WINDOW :: 4 * 1024 * 1024
 // Bytes one stream may hold unacknowledged when sending.
 SEND_STREAM_WINDOW :: 256 * 1024
 LIVE_STREAM_BUF :: 8192
+// The stream-to-slot table (Live.slot_index): open addressing, at most half
+// full.
+LIVE_SLOT_INDEX :: 2 * LIVE_STREAMS
 LIVE_OUT :: 1024
 
 Live_Level :: enum {
@@ -66,6 +69,13 @@ Out_Stream :: struct {
 	fin:      bool,
 	fin_sent: bool,
 	max_off:  u64,
+}
+
+// A stream in use and its slot in Live.in_streams, counted from one; zero is
+// an empty entry.
+Live_Slot_Entry :: struct {
+	id:   u64,
+	slot: u16,
 }
 
 In_Stream :: struct {
@@ -575,6 +585,10 @@ Live :: struct {
 	decoder:                                                   Out_Stream,
 	response:                                                  Out_Stream,
 	in_streams:                                                [LIVE_STREAMS]In_Stream,
+	// Where each stream in use has its slot (live_slot_find). Only
+	// live_in_stream claims a slot and live_slot_clear gives it back, so it
+	// stays exact.
+	slot_index:                                                [LIVE_SLOT_INDEX]Live_Slot_Entry,
 	reason:                                                    string,
 	reason_buf:                                                [180]u8,
 	// The connection is ending (the second GOAWAY went out, or a local
@@ -2331,23 +2345,115 @@ live_close_reason :: proc(state: ^Live, src: []u8, app: bool) {
 	state.dead = true
 }
 
+// The slot of stream id, claiming a free one when it has none (nil when none
+// is free).
 live_in_stream :: proc(state: ^Live, id: u64) -> ^In_Stream {
+	if slot := live_slot_find(state, id); slot != nil {
+		return slot
+	}
+
+	for &slot, index in state.in_streams {
+		if !slot.used {
+			slot = {}
+			slot.used = true
+			slot.id = id
+			live_slot_index(state, id, index)
+			return &slot
+		}
+	}
+
+	return nil
+}
+
+// The slot of stream id by a scan, claiming none: what live_slot_find must
+// find (tests).
+live_in_stream_scan :: proc(state: ^Live, id: u64) -> ^In_Stream {
 	for &slot in state.in_streams {
 		if slot.used && slot.id == id {
 			return &slot
 		}
 	}
 
-	for &slot in state.in_streams {
-		if !slot.used {
-			slot = {}
-			slot.used = true
-			slot.id = id
-			return &slot
+	return nil
+}
+
+// Gives a slot back: it leaves the index.
+live_slot_clear :: proc(state: ^Live, slot: ^In_Stream) {
+	if slot.used {
+		live_slot_unindex(state, slot.id)
+	}
+
+	slot^ = {}
+}
+
+// Consecutive ids of one kind take consecutive entries.
+live_slot_hash :: proc(id: u64) -> int {
+	return int(((id >> 2) + (id & 3) * (LIVE_SLOT_INDEX / 4)) % LIVE_SLOT_INDEX)
+}
+
+live_slot_find :: proc(state: ^Live, id: u64) -> ^In_Stream {
+	at := live_slot_hash(id)
+
+	for _ in 0 ..< LIVE_SLOT_INDEX {
+		entry := state.slot_index[at]
+
+		if entry.slot == 0 {
+			return nil
 		}
+
+		if entry.id == id {
+			return &state.in_streams[entry.slot - 1]
+		}
+
+		at = (at + 1) % LIVE_SLOT_INDEX
 	}
 
 	return nil
+}
+
+live_slot_index :: proc(state: ^Live, id: u64, index: int) {
+	at := live_slot_hash(id)
+
+	for state.slot_index[at].slot != 0 {
+		at = (at + 1) % LIVE_SLOT_INDEX
+	}
+
+	state.slot_index[at] = { id = id, slot = u16(index + 1) }
+}
+
+// Removes id and moves back the entries after it that its place would leave
+// unreachable (backward-shift deletion), so a lookup still stops at the
+// first empty entry.
+live_slot_unindex :: proc(state: ^Live, id: u64) {
+	at := live_slot_hash(id)
+
+	for state.slot_index[at].slot != 0 && state.slot_index[at].id != id {
+		at = (at + 1) % LIVE_SLOT_INDEX
+	}
+
+	if state.slot_index[at].slot == 0 {
+		return
+	}
+
+	next := at
+
+	for {
+		next = (next + 1) % LIVE_SLOT_INDEX
+
+		if state.slot_index[next].slot == 0 {
+			break
+		}
+
+		home := live_slot_hash(state.slot_index[next].id)
+		stays := (at < home && home <= next) if at <= next else (at < home || home <= next)
+
+		if !stays {
+			state.slot_index[at] = state.slot_index[next]
+			at = next
+		}
+	}
+
+	state.slot_index[at] = {}
 }
 
 live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {

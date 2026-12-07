@@ -714,6 +714,77 @@ test_server_close :: proc(ts: ^Test_Server) {
 	free(ts)
 }
 
+// The stream-to-slot index follows every claim, release and return of a
+// slot: after each step of a fixed-seed random sequence over request and
+// unidirectional ids, live_slot_find agrees with a scan of the slots
+// (live_in_stream_scan) for every id. The sequence fills the table, thins
+// it, and then gives every slot back.
+@(test)
+h3_live_slot_index_agrees_with_the_scan :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	ids: [4 * 100]u64
+
+	for &id, i in ids {
+		id = u64(i / 4 * 4 + i % 4)
+	}
+
+	state := u64(0x9e3779b97f4a7c15)
+	roll :: proc(state: ^u64, n: int) -> int {
+		state^ = state^ * 6364136223846793005 + 1442695040888963407
+		return int((state^ >> 33) % u64(n))
+	}
+
+	full := false
+
+	for step in 0 ..< 6000 {
+		id := ids[roll(&state, len(ids))]
+		// Open more often early, give back more often late: the table fills,
+		// then drains.
+		opens := 3 if step < 3000 else 1
+
+		kind := roll(&state, 5)
+
+		if kind < opens {
+			if live_in_stream(s, id) == nil {
+				full = true
+			}
+		} else if kind == 3 {
+			if slot := live_in_stream_scan(s, id); slot != nil {
+				live_release(s, slot, .Completed)
+			}
+		} else if slot := live_in_stream_scan(s, id); slot != nil {
+			live_slot_free(s, slot)
+			live_slot_clear(s, slot)
+		}
+
+		testing.expect(t, live_slot_find(s, id) == live_in_stream_scan(s, id), "the index and the scan disagree")
+
+		if step % 16 == 0 {
+			for other in ids {
+				testing.expectf(t, live_slot_find(s, other) == live_in_stream_scan(s, other), "step %d: id %d", step, other)
+			}
+		}
+	}
+
+	testing.expect(t, full, "the table filled")
+
+	for id in ids {
+		if slot := live_in_stream_scan(s, id); slot != nil {
+			live_slot_free(s, slot)
+			live_slot_clear(s, slot)
+		}
+
+		for other in ids {
+			testing.expectf(t, live_slot_find(s, other) == live_in_stream_scan(s, other), "draining: id %d", other)
+		}
+	}
+
+	for entry in s.slot_index {
+		testing.expect(t, entry.slot == 0, "the emptied table indexes nothing")
+	}
+}
+
 // An established connection whose earliest timer is each of its timers in
 // turn: live_next_due is that one.
 @(test)

@@ -734,7 +734,7 @@ qpack_only_known_critical_stream_resets_are_connection_errors :: proc(t: ^testin
 			recv_reset = true,
 		}
 
-		server.in_streams[0] = {
+		live_in_stream(server, 2)^ = {
 			used   = true,
 			id     = 2,
 			opened = i != 0,
@@ -971,7 +971,7 @@ qpack_cancel_feedback_backpressure_releases_application_and_preserves_other_requ
 		recv_reset = true,
 	}
 
-	cancelled := &server.in_streams[0]
+	cancelled := live_in_stream(server, 0)
 	cancelled^ = {
 		used = true,
 		id = 0,
@@ -993,7 +993,7 @@ qpack_cancel_feedback_backpressure_releases_application_and_preserves_other_requ
 	live_receive_application(server)
 	testing.expect_value(t, probe.released, 1)
 	testing.expect_value(t, probe.dropped, 1)
-	unrelated := &server.in_streams[1]
+	unrelated := live_in_stream(server, 4)
 	unrelated^ = {
 		used = true,
 		id = 4,
@@ -3171,9 +3171,7 @@ h3_unparsable_full_stream_buffer_closes_with_excessive_load :: proc(t: ^testing.
 	defer free(s)
 	p := open_live_pair(t, s)
 	defer close_live_pair(p)
-	slot := &s.in_streams[0]
-	slot.used = true
-	slot.id = 0
+	slot := live_in_stream(s, 0)
 	assert(live_slot_buffer(s, slot))
 	defer live_slot_free(s, slot)
 	slot.contig = len(slot.buf)
