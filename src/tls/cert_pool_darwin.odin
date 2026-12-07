@@ -12,11 +12,13 @@ import Sec "core:sys/darwin/Security"
 // never reaches this path.
 //
 // The trust settings follow Go's crypto/x509 on darwin as it read them
-// itself (root_cgo_darwin.go, Go 1.12 to 1.17): the built-in anchors are the
-// system domain; a certificate of the admin or user domain whose settings
-// for SSL say TrustRoot (a self-signed certificate) or TrustAsRoot (any other)
-// is added, and one they Deny is removed, from the anchors too, whatever
-// another domain says. See darwin_trust_settings_result for how one
+// itself (root_cgo_darwin.go, Go 1.12 to 1.17), as macOS evaluates them:
+// the built-in anchors are the system domain; a certificate of the admin or
+// user domain whose settings for SSL say TrustRoot (a self-signed
+// certificate) or TrustAsRoot (any other) is added, and one they Deny is
+// removed, from the anchors too. A certificate with user-domain settings
+// takes those alone, so a user TrustRoot overrides an admin Deny
+// (darwin_ssl_trust_result). See darwin_trust_settings_result for how one
 // certificate's settings combine.
 cert_pool_load_darwin :: proc(pool: ^Cert_Pool) -> Error {
 	if pool == nil || pool.count != 0 || pool.allocator.procedure != nil {
