@@ -636,7 +636,9 @@ h1_request_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 // the handler did not read to its end is drained after the response when it
 // fits max_drain_bytes, and closes the connection otherwise. A second
 // response, or a response whose head was not committed (exchange_respond), is
-// .Wrong_Phase; a head the encoder refuses .Invalid_Config.
+// .Wrong_Phase; a head longer than http.MAX_HEADER_SIZE octets with its
+// status line and framing fields .Capacity; any other head the encoder
+// refuses .Invalid_Config.
 h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 	if !h1_server_valid(c) {
 		return .Not_Initialized
@@ -684,8 +686,14 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 		n, failure = v1.response_stream_head_encode(c._out[len(interim):], head, profile, method, date = date)
 	}
 
+	// The handler's head: its answer, not the connection's end. A valid head
+	// past the wire bound (its status line and framing fields count) is a
+	// bound reached.
+	if failure == .Header_Oversized {
+		return .Capacity
+	}
+
 	if failure != nil {
-		// The handler's head: its answer, not the connection's end.
 		return General_Error.Invalid_Config
 	}
 

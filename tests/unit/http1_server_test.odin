@@ -362,3 +362,29 @@ h1_respond_abandon_drops_the_exchange :: proc(t: ^testing.T) {
 	testing.expect(t, c._out_at == 0 && c._out_used == 0, "nothing of the response is left to write")
 	testing.expect_value(t, h1_respond_abandon(c), Error(.Wrong_Phase))
 }
+
+// A head the exchange accepts whose field lines, with the status line and the
+// framing fields the connection adds, pass http.MAX_HEADER_SIZE is a bound
+// reached: .Capacity, and nothing is committed.
+@(test)
+h1_respond_refuses_a_head_past_the_wire_bound :: proc(t: ^testing.T) {
+	c := new(H1_Server)
+	defer free(c)
+	c._self = c
+	c._out = make([]u8, http.MAX_HEADER_SIZE + len(v1.RESPONSE_CONTINUE))
+	defer delete(c._out)
+	c._phase = .Request
+	c._request = {method = "GET", version = "HTTP/1.1"}
+	c._body_done = true
+	c._keep_alive = true
+	value := strings.repeat("v", http.MAX_HEADER_SIZE - len("x-big") - 4)
+	defer delete(value)
+
+	x: Exchange_Body
+	testing.expect_value(t, exchange_init(&x, .GET), nil)
+	defer exchange_destroy(&x)
+	testing.expect_value(t, exchange_respond(&x, {status = 200, headers = {{"x-big", value}}, content_length = 0}), nil)
+	testing.expect_value(t, h1_respond(c, &x), Error(.Capacity))
+	testing.expect(t, !c._responded && c._exchange == nil, "nothing was committed")
+	testing.expect(t, c._out_used == 0, "nothing is left to write")
+}

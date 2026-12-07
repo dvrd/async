@@ -139,6 +139,10 @@ US_App :: struct {
 	coding_held:    async.Body_Encoder,
 	// uk_handler, per protocol: the closing calls it saw.
 	closing:        [async.Protocol]int,
+	// uh_handler, per protocol and head (UH_PATHS): what response_send
+	// returned, and whether it ran.
+	head_error:     [async.Protocol][len(UH_PATHS)]async.Error,
+	head_seen:      [async.Protocol][len(UH_PATHS)]bool,
 }
 
 // One request's handler state, in request.user.
@@ -2265,6 +2269,142 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 		testing.expectf(t, us_count(&app.cancelled, p) == 1, "%v: exchange_cancel ended it", p)
 		testing.expectf(t, us_count(&app.resets, p) == 1, "%v: the server saw one reset", p)
 		testing.expectf(t, app.failure[p] == .Host_Cancelled, "%v: request_failure after the handler's cancel: %v", p, app.failure[p])
+	}
+}
+
+// The heads uh_handler builds, each within the exchange's limits
+// (http.MAX_HEADERS fields, http.MAX_HEADER_SIZE octets of field lines): 100
+// short fields; one field whose line is 15000 octets; 60 fields of 150-octet
+// values; one field whose line fills the 16384 octets.
+UH_PATHS :: [?]string{"/fields-100", "/bytes-15k", "/fields-60-large", "/bytes-16k"}
+
+uh_filled :: proc(n: int, allocator: runtime.Allocator) -> string {
+	text := make([]u8, n, allocator)
+	for &c in text {
+		c = 'v'
+	}
+	return string(text)
+}
+
+uh_head :: proc(path: string, allocator: runtime.Allocator) -> []async.HTTP_Header {
+	headers := make([dynamic]async.HTTP_Header, allocator)
+	switch path {
+	case "/fields-100":
+		for i in 0 ..< 100 {
+			append(&headers, async.HTTP_Header{fmt.aprintf("x-f-%02d", i, allocator = allocator), "v"})
+		}
+	case "/bytes-15k":
+		append(&headers, async.HTTP_Header{"x-big", uh_filled(15000 - len("x-big") - 4, allocator)})
+	case "/fields-60-large":
+		for i in 0 ..< 60 {
+			append(&headers, async.HTTP_Header{fmt.aprintf("x-l-%02d", i, allocator = allocator), uh_filled(150, allocator)})
+		}
+	case "/bytes-16k":
+		append(&headers, async.HTTP_Header{"x-big", uh_filled(16384 - len("x-big") - 4, allocator)})
+	}
+	return headers[:]
+}
+
+// Answers each UH_PATHS head with an exchange and records what response_send
+// returned; a refused head is answered 500 "refused" with response_text.
+uh_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	app := cast(^US_App)user
+	q := cast(^US_Req)r.user
+	protocol := async.request_protocol(r)
+	if async.request_closed(r) {
+		if q != nil {
+			async.exchange_destroy(&q.x)
+			free(q, runtime.heap_allocator())
+			r.user = nil
+		}
+		return .Done
+	}
+	if q != nil {
+		return .Waiting
+	}
+	index := -1
+	for path, i in UH_PATHS {
+		if async.request_path(r) == path {
+			index = i
+		}
+	}
+	if index < 0 {
+		async.response_text(w, 404, "no such head")
+		return .Waiting
+	}
+	q = new(US_Req, runtime.heap_allocator())
+	q.app = app
+	r.user = q
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, runtime.heap_allocator(), runtime.heap_allocator())
+	defer mem.dynamic_arena_destroy(&arena)
+	headers := uh_head(async.request_path(r),mem.dynamic_arena_allocator(&arena))
+	assert(async.response_exchange_init(w, &q.x) == nil)
+	assert(async.exchange_respond(&q.x, {status = 200, headers = headers, content_length = 0}) == nil)
+	error := async.response_send(w, &q.x)
+	app.head_error[protocol][index] = error
+	app.head_seen[protocol][index] = true
+	if error != nil {
+		async.exchange_destroy(&q.x)
+		async.response_text(w, 500, "refused")
+		return .Waiting
+	}
+	assert(async.exchange_finish(&q.x) == nil)
+	return .Waiting
+}
+
+// response_send checks a head the exchange accepted against what its protocol
+// can carry, at the call: each head either goes out (nil, status 200) or is
+// refused with .Capacity before anything was sent (the handler answers 500
+// instead); never a reset after a nil response_send, never .Invalid_Config for
+// a valid head.
+@(test)
+server_response_send_refuses_an_oversized_head_at_once :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	site.app.handler = uh_handler
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
+	}
+	jobs: [len(configs) * len(UH_PATHS)]UC_Job
+	for client in 0 ..< len(configs) {
+		for path, i in UH_PATHS {
+			jobs[client * len(UH_PATHS) + i] = {client = client, method = .GET, path = path, timeout = 10 * time.Second}
+		}
+	}
+	run := UC_Runner {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	uc_run(t, &run, &r)
+	uc_free(&run)
+	uc_site_stop(t, site)
+	app := &site.app
+	protocols := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
+	for &j, n in jobs {
+		p := protocols[j.client]
+		i := n % len(UH_PATHS)
+		sent := app.head_error[p][i]
+		log.infof("%v %s: response_send %v, client status %d, %v", p, j.path, sent, j.status, j.error)
+		testing.expectf(t, app.head_seen[p][i], "%v %s: the handler ran", p, j.path)
+		if sent == nil {
+			testing.expectf(t, j.error == nil && j.status == 200, "%v %s: sent, but the client got status %d, %v", p, j.path, j.status, j.error)
+		} else {
+			testing.expectf(t, sent == .Capacity, "%v %s: refused with %v, not .Capacity", p, j.path, sent)
+			testing.expectf(t, j.error == nil && j.status == 500, "%v %s: refused, but the client got status %d, %v", p, j.path, j.status, j.error)
+		}
 	}
 }
 
