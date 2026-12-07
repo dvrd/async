@@ -3681,7 +3681,7 @@ pool_drain :: proc(pool: ^Pool) {
 
 client_begin_shutdown :: proc(c: ^Client) {
 	if c != nil && !c.dead && !c.shutdown.local_draining {
-		c.drain_started = time.now()
+		c.drain_started = time.tick_now()
 		_, _ = goaway_queue(&c.shutdown, .Client, 0)
 	}
 }
@@ -3744,7 +3744,7 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 
 	context.allocator = pool_allocator(pool)
 
-	if time.diff(time.now(), deadline) <= 0 {
+	if tick_passed(deadline_tick(deadline)) {
 		return .Deadline
 	}
 
@@ -3798,7 +3798,7 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 
 		ready := c.response_ready
 		c.response_ready = false
-		c.deadline = time.time_add(time.now(), time.Second)
+		c.deadline = time.tick_add(time.tick_now(), time.Second)
 		c.request.cancel = nil
 		c.request.cancel_data = nil
 		ok := client_pump(c)

@@ -811,7 +811,7 @@ e2e_pump :: proc(pool: ^Pool) {
 
 		ready := c.response_ready
 		c.response_ready = false
-		c.deadline = time.time_add(time.now(), time.Second)
+		c.deadline = time.tick_add(time.tick_now(), time.Second)
 		c.request.cancel = nil
 		c.request.cancel_data = nil
 		_ = client_pump(c)

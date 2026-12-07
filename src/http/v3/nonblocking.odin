@@ -114,6 +114,25 @@ client_socket :: proc(c: ^Client) -> (socket: net.UDP_Socket, ok: bool) {
 // is armed at all, and whether it holds a datagram the socket refused (wait
 // for write as well). At most CLIENT_HANDSHAKE_WAIT before adoption and
 // CLIENT_MAX_WAIT after.
+// A caller's wall-clock deadline as a monotonic tick, taken once where it
+// enters the pool: a later wall-clock step does not move it. Zero stays zero,
+// which compares as long past, as a zero time.Time did.
+deadline_tick :: proc(deadline: time.Time) -> time.Tick {
+	if deadline == {} {
+		return {}
+	}
+
+	left := i128(time.diff(time.now(), deadline))
+	at := clamp(i128(time.tick_now()._nsec) + left, 1, i128(max(i64)))
+
+	return time.Tick{ _nsec = i64(at) }
+}
+
+// Whether a deadline tick has passed (a zero tick has).
+tick_passed :: proc(deadline: time.Tick) -> bool {
+	return time.tick_diff(time.tick_now(), deadline) <= 0
+}
+
 client_next_wait :: proc(c: ^Client) -> (wait: time.Duration, armed, write: bool) {
 	if c == nil || c.dead || !c.have_socket {
 		return 0, false, false
@@ -135,8 +154,8 @@ client_next_wait :: proc(c: ^Client) -> (wait: time.Duration, armed, write: bool
 		}
 	}
 
-	if c.request_queued && !c.response_ready && c.deadline != (time.Time{}) {
-		left := i64(time.diff(time.now(), c.deadline) / time.Millisecond)
+	if c.request_queued && !c.response_ready && c.deadline != (time.Tick{}) {
+		left := i64(time.tick_diff(time.tick_now(), c.deadline) / time.Millisecond)
 		earliest = min(earliest, now + max(left, 0))
 	}
 
@@ -247,7 +266,9 @@ pool_exchange_begin :: proc(
 		return .Protocol
 	}
 
-	if time.diff(time.now(), deadline) <= 0 {
+	until := deadline_tick(deadline)
+
+	if tick_passed(until) {
 		return .Deadline
 	}
 
@@ -284,9 +305,9 @@ pool_exchange_begin :: proc(
 		return .None
 	}
 
-	c.deadline = deadline
+	c.deadline = until
 	c.roots = roots
-	if !client_request_open(c, request, deadline) {
+	if !client_request_open_tick(c, request, until) {
 		error := client_record_failure(c, .Protocol)
 		pool_exchange_end(x)
 		return error
@@ -305,7 +326,7 @@ pool_exchange_deadline :: proc(x: ^Pool_Exchange, deadline: time.Time) {
 		return
 	}
 
-	x.client.deadline = deadline
+	x.client.deadline = deadline_tick(deadline)
 }
 
 // Moves the exchange on without waiting: done once the response is complete
@@ -334,7 +355,7 @@ pool_exchange_step :: proc(x: ^Pool_Exchange) -> (done, idle: bool, error: Clien
 			return false, quiet, .None
 		}
 
-		if !client_request_open(c, x.request, c.deadline) {
+		if !client_request_open_tick(c, x.request, c.deadline) {
 			x.phase = EXCHANGE_DONE
 			return true, true, client_record_failure(c, .Protocol)
 		}
@@ -463,7 +484,7 @@ pool_connect_begin :: proc(
 
 	} else if !c.request_queued {
 		// An exchange in flight on the lane keeps its own deadline.
-		c.deadline = deadline
+		c.deadline = deadline_tick(deadline)
 	}
 
 	entry := -1
@@ -502,7 +523,7 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 
 	c := t.owner
 
-	if time.diff(time.now(), deadline) <= 0 && (t.opening || !t.ready) {
+	if tick_passed(deadline_tick(deadline)) && (t.opening || !t.ready) {
 		failure := client_connect_record_failure(t, .Deadline)
 		client_connect_abort(t)
 		return false, true, failure
@@ -510,7 +531,7 @@ client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, 
 
 	if t.opening {
 		if c.authed && !c.request_queued {
-			c.deadline = time.time_add(time.now(), time.Second)
+			c.deadline = time.tick_add(time.tick_now(), time.Second)
 		}
 
 		alive, quiet := client_pump_once(c)
@@ -621,7 +642,7 @@ client_connect_lane_timer :: proc(c: ^Client) {
 		return
 	}
 
-	c.deadline = time.time_add(time.now(), time.Second)
+	c.deadline = time.tick_add(time.tick_now(), time.Second)
 	c.request.cancel = nil
 	c.request.cancel_data = nil
 }

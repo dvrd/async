@@ -422,7 +422,7 @@ e2e_tunnel_lane_outlives_a_stalled_pass :: proc(t: ^testing.T) {
 	}
 	// The pass that set the placeholder was held past it.
 	client_connect_lane_timer(c)
-	c.deadline = time.time_add(time.now(), -time.Millisecond)
+	c.deadline = time.tick_add(time.tick_now(), -time.Millisecond)
 	alive := client_pump(c)
 	testing.expectf(t, alive && !c.dead, "the lane closed: %s", string(c.reason_buf[:c.reason_len]))
 	after := e2e_tunnel_run(tunnel, 200, 200, false, false, sent_base = 200, received_base = 200)

@@ -568,6 +568,10 @@ Only the first ACK frame of a packet was applied; later ones were validated and 
 
 A peer that put HANDSHAKE_DONE, NEW_TOKEN or an application CONNECTION_CLOSE (0x1d) in an Initial or Handshake packet was obeyed: a client discarded its Handshake keys on a HANDSHAKE_DONE the server could not legitimately have sent before reading the client's Finished, and then idled out, or reported an application close the peer never made. Those frames belong to 1-RTT packets alone (RFC 9000 section 12.4, Table 3), so `quic.ingest` now fails the connection with PROTOCOL_VIOLATION (section 12.5), as it already did for stream and flow-control frames below 1-RTT. A transport close (0x1c) is still taken at every level. **Hosts check:** nothing; only a non-conforming peer sees the difference.
 
+### HTTP/3 client deadlines are monotonic
+
+A `time.Time` deadline given to `pool_exchange_begin`, `pool_connect_begin`, `pool_exchange_deadline`, `client_connect_poll`, `client_connect_step`, `client_connect_finish`, `pool_maintain`, `pool_exchange_request` or `pool_connect_open` is read against the wall clock once, when the call starts; from then on the pool counts the remaining time on the monotonic clock. A wall-clock step (NTP, a VM resume, a manual set) used to expire every HTTP/3 exchange, tunnel open and lane drain in flight at once, or extend them by the step. `Client.deadline` and `Client.drain_started` are `time.Tick`. **Hosts check**: nothing to change; a wall-clock step no longer fails HTTP/3 requests in flight.
+
 ## v0.12.0
 
 `v0.12.0` carries every section below, down to the `v0.11.0` heading, so a consumer moving its pin from `v0.11.0` to `v0.12.0` needs all of them. The sections run newest first.

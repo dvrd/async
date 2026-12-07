@@ -1937,7 +1937,7 @@ internal	H3_Client.initial_probe_at	field	i64
 internal	H3_Client.datagrams_in	field	u64
 internal	H3_Client.exchange_datagrams	field	u64
 internal	H3_Client.upload_ready_waits	field	u64
-internal	H3_Client.drain_started	field	time.Time
+internal	H3_Client.drain_started	field	time.Tick
 internal	H3_Client.handshake_probes	field	int
 internal	H3_Client.qpack	field	Qpack_Transport
 internal	H3_Client.ends	field	Endpoint_Streams
@@ -1973,7 +1973,7 @@ internal	H3_Client.peer	field	net.Endpoint
 internal	H3_Client.name	field	string
 internal	H3_Client.name_buf	field	[256]u8
 internal	H3_Client.roots	field	[]^x509.Certificate
-internal	H3_Client.deadline	field	time.Time
+internal	H3_Client.deadline	field	time.Tick
 internal	H3_Client.odcid	field	[20]u8
 internal	H3_Client.odcid_len	field	int
 internal	H3_Client.scid	field	[20]u8

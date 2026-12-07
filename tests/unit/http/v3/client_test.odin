@@ -163,6 +163,57 @@ h3_pool_drains_one_lane_for_a_new_origin :: proc(t: ^testing.T) {
 	pool_close(&pool)
 }
 
+// A lane draining past POOL_DRAIN_PATIENCE (counted on the monotonic clock)
+// no longer holds the next victim back.
+@(test)
+pool_drain_patience_is_monotonic :: proc(t: ^testing.T) {
+	pool: Pool
+	origins := [?]string{"a.invalid", "b.invalid", "c.invalid", "d.invalid"}
+	clients: [4]^Client
+
+	for origin, i in origins {
+		index, _ := pool_pick(&pool, origin, 443)
+		slot := &pool.slots[index]
+		slot.used = true
+		slot.port = 443
+		slot.origin_len = copy(slot.origin[:], origin)
+		clients[i] = new(Client)
+		clients[i].authed = true
+		slot.client = clients[i]
+	}
+
+	index, _ := pool_pick(&pool, "e.invalid", 443)
+	testing.expect_value(t, index, -1)
+
+	draining := 0
+	first: ^Client
+
+	for c in clients {
+		if c.shutdown.local_draining {
+			draining += 1
+			first = c
+		}
+	}
+
+	testing.expect_value(t, draining, 1)
+
+	if first != nil {
+		first.drain_started = time.tick_add(time.tick_now(), -2 * POOL_DRAIN_PATIENCE)
+	}
+
+	_, _ = pool_pick(&pool, "e.invalid", 443)
+	draining = 0
+
+	for c in clients {
+		if c.shutdown.local_draining {
+			draining += 1
+		}
+	}
+
+	testing.expect_value(t, draining, 2)
+	pool_close(&pool)
+}
+
 // The slot of a retired exchange that failed before its stream ended is
 // reused; a discarded stream of the server keeps its slot until it ends.
 @(test)

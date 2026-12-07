@@ -104,11 +104,11 @@ client_next_wait_bounds_the_sleep :: proc(t: ^testing.T) {
 	testing.expect(t, wait == CLIENT_MAX_WAIT && armed && write)
 
 	c.request_queued = true
-	c.deadline = time.time_add(time.now(), -time.Second)
+	c.deadline = time.tick_add(time.tick_now(), -time.Second)
 	wait, armed, write = client_next_wait(c)
 	testing.expect(t, wait == 0 && armed && write)
 
-	c.deadline = time.time_add(time.now(), 200 * time.Millisecond)
+	c.deadline = time.tick_add(time.tick_now(), 200 * time.Millisecond)
 	wait, armed, write = client_next_wait(c)
 	testing.expectf(t, wait > 0 && wait <= 200 * time.Millisecond && armed && write, "wait %v", wait)
 
@@ -463,7 +463,7 @@ nonblocking_test_never :: proc(data: rawptr) -> bool {
 @(test)
 client_connect_poll_leaves_an_exchange_s_deadline_and_cancel :: proc(t: ^testing.T) {
 	later := time.time_add(time.now(), time.Minute)
-	exchange_deadline := time.time_add(time.now(), 30 * time.Second)
+	exchange_deadline := time.tick_add(time.tick_now(), 30 * time.Second)
 
 	for queued in ([]bool{true, false}) {
 		c := new(Client)
@@ -483,7 +483,7 @@ client_connect_poll_leaves_an_exchange_s_deadline_and_cancel :: proc(t: ^testing
 			testing.expect(t, c.deadline == exchange_deadline, "the tunnel moved the exchange's deadline")
 			testing.expect(t, c.request.cancel != nil, "the tunnel dropped the exchange's cancel")
 		} else {
-			testing.expect(t, c.deadline != exchange_deadline && time.diff(time.now(), c.deadline) <= time.Second, "the lane's timer was not moved ahead")
+			testing.expect(t, c.deadline != exchange_deadline && time.tick_diff(time.tick_now(), c.deadline) <= time.Second, "the lane's timer was not moved ahead")
 			testing.expect(t, c.request.cancel == nil, "a finished request's cancel was kept")
 		}
 	}
@@ -544,4 +544,37 @@ client_connect_poll_lets_a_clean_close_s_data_be_read :: proc(t: ^testing.T) {
 	tunnel.stream.cancelled = true
 	_, _, error = client_connect_poll(&tunnel, later)
 	testing.expect_value(t, error, Client_Error.Peer_Closed)
+}
+
+// A caller's wall-clock deadline becomes a tick once: zero stays zero, the
+// offset from now is kept, a far deadline does not wrap and a past one has
+// passed.
+@(test)
+deadline_tick_maps_zero_to_zero_and_keeps_the_offset :: proc(t: ^testing.T) {
+	testing.expect(t, deadline_tick({}) == time.Tick{})
+
+	span := 10 * time.Second
+	before := time.tick_now()
+	got := deadline_tick(time.time_add(time.now(), span))
+	after := time.tick_now()
+	testing.expect(t, time.tick_diff(before, got) >= span - time.Second)
+	testing.expect(t, time.tick_diff(after, got) <= span + time.Second)
+
+	far := deadline_tick(time.Time{_nsec = max(i64)})
+	testing.expect(t, time.tick_diff(time.tick_now(), far) > 0)
+
+	past := deadline_tick(time.time_add(time.now(), -time.Minute))
+	testing.expect(t, time.tick_diff(time.tick_now(), past) <= 0)
+	testing.expect(t, tick_passed(past))
+}
+
+// The client's due check reads its monotonic deadline.
+@(test)
+client_due_reads_the_monotonic_deadline :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.deadline = time.tick_add(time.tick_now(), time.Hour)
+	testing.expect(t, !client_due(c))
+	c.deadline = {}
+	testing.expect(t, client_due(c))
 }

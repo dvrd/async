@@ -240,7 +240,7 @@ Client :: struct {
 	// was offered (client_upload_ready): a wait the lane must not make.
 	upload_ready_waits:                                                           u64,
 	// When this connection began to drain (client_begin_shutdown).
-	drain_started:                                                                time.Time,
+	drain_started:                                                                time.Tick,
 	handshake_probes:                                                             int,
 	qpack:                                                                        Qpack_Transport,
 	ends:                                                                         Endpoint_Streams,
@@ -275,7 +275,7 @@ Client :: struct {
 	name:                                                                         string,
 	name_buf:                                                                     [256]u8,
 	roots:                                                                        []^x509.Certificate,
-	deadline:                                                                     time.Time,
+	deadline:                                                                     time.Tick,
 	odcid:                                                                        [20]u8,
 	odcid_len:                                                                    int,
 	scid:                                                                         [20]u8,
@@ -531,7 +531,7 @@ pool_pick :: proc(
 	// dead peer cannot hold a new origin out until its idle timeout.
 	victim := -1
 	waiting := false
-	waiting_since: time.Time
+	waiting_since: time.Tick
 
 	for offset in 0 ..< limit {
 		index = (pool.evict + offset) % limit
@@ -546,7 +546,7 @@ pool_pick :: proc(
 		if c.shutdown.local_draining {
 			waiting = true
 
-			if time.diff(waiting_since, c.drain_started) > 0 {
+			if time.tick_diff(waiting_since, c.drain_started) > 0 {
 				waiting_since = c.drain_started
 			}
 
@@ -560,7 +560,7 @@ pool_pick :: proc(
 		}
 	}
 
-	if waiting && time.since(waiting_since) < POOL_DRAIN_PATIENCE {
+	if waiting && time.tick_since(waiting_since) < POOL_DRAIN_PATIENCE {
 		return -1, false
 	}
 
@@ -797,6 +797,7 @@ pool_admit :: proc(
 		return nil, false, .Invalid_Request
 	}
 
+	until := deadline_tick(deadline)
 	context.allocator = pool_allocator(pool)
 	// Reuse only touches no other lane (neither here nor in pool_pick):
 	// nothing is sent for this request unless a live lane takes it, and no
@@ -826,7 +827,7 @@ pool_admit :: proc(
 	for !reuse_only &&
 	    !pool.config.nonblocking &&
 	    index < 0 &&
-	    pool_has_retiring_lane(pool) && !pool.draining && time.diff(time.now(), deadline) > 0 {
+	    pool_has_retiring_lane(pool) && !pool.draining && !tick_passed(until) {
 		if maintain_error := pool_maintain(pool, deadline); maintain_error != .None {
 			return nil, false, maintain_error
 		}
@@ -1026,7 +1027,7 @@ pool_exchange_retry_allowed :: proc(
 
 	assert(c.dead)
 
-	return time.diff(time.now(), deadline) > 0
+	return !tick_passed(deadline_tick(deadline))
 }
 
 // The methods RFC 9110 section 9.2.2 calls idempotent: sending one twice has
@@ -1103,7 +1104,7 @@ client_exchange :: proc(
 		}
 
 	} else {
-		c.deadline = deadline
+		c.deadline = deadline_tick(deadline)
 		c.roots = roots
 	}
 
@@ -1372,7 +1373,7 @@ client_receive_buffer :: proc(request: Client_Request) -> int {
 }
 
 client_due :: proc(c: ^Client) -> bool {
-	return time.diff(time.now(), c.deadline) <= 0
+	return tick_passed(c.deadline)
 }
 
 client_start :: proc(
@@ -1437,7 +1438,7 @@ client_start_open :: proc(
 	c.name = string(c.name_buf[:copy(c.name_buf[:], name)])
 	c.roots = roots
 	c.roots_identity = tls.quic_roots_identity(roots)
-	c.deadline = deadline
+	c.deadline = deadline_tick(deadline)
 	if client_due(c) {
 		return client_fail(c, .Deadline, "deadline")
 	}
@@ -1537,6 +1538,11 @@ client_request :: proc(c: ^Client, request: Client_Request, deadline: time.Time)
 // sent as early data, already is) and client_pump carries it. False when it
 // could not be queued; c.err says why.
 client_request_open :: proc(c: ^Client, request: Client_Request, deadline: time.Time) -> bool {
+	return client_request_open_tick(c, request, deadline_tick(deadline))
+}
+
+// client_request_open for a deadline already taken as a tick.
+client_request_open_tick :: proc(c: ^Client, request: Client_Request, deadline: time.Tick) -> bool {
 	if c.early_request_queued {
 		c.early_request_queued = false
 		c.deadline = deadline
@@ -3496,7 +3502,9 @@ client_connect_step :: proc(t: ^Client_Connect, deadline: time.Time) -> Client_E
 		return .Cancelled
 	}
 
-	if time.diff(time.now(), deadline) <= 0 {
+	until := deadline_tick(deadline)
+
+	if tick_passed(until) {
 		connect_reset(&t.stream)
 		return .Deadline
 	}
@@ -3516,7 +3524,7 @@ client_connect_step :: proc(t: ^Client_Connect, deadline: time.Time) -> Client_E
 		return c.err
 	}
 
-	if time.diff(time.now(), deadline) <= 0 {
+	if tick_passed(until) {
 		connect_reset(&t.stream)
 		return .Deadline
 	}
@@ -3905,7 +3913,7 @@ pool_connect_open :: proc(
 		}
 	}
 
-	c.deadline = deadline
+	c.deadline = deadline_tick(deadline)
 	for !c.adopted || !client_connect_settings(c) {
 		if !client_pump(c) {
 			return c.err
@@ -3972,7 +3980,7 @@ pool_connect_check :: proc(
 	if len(fields) < 5 + len(request.headers) { return 0, .Invalid_Request }
 
 	// A deadline the caller let pass costs nothing: no connection is touched.
-	if time.diff(time.now(), deadline) <= 0 {
+	if tick_passed(deadline_tick(deadline)) {
 		return 0, .Deadline
 	}
 

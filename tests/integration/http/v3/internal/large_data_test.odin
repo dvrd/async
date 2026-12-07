@@ -350,7 +350,7 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 		authority = "synthetic.invalid",
 	}
 
-	c.deadline = time.time_add(time.now(), LARGE_DATA_WAIT)
+	c.deadline = time.tick_add(time.tick_now(), LARGE_DATA_WAIT)
 	fields := []Field {
 		{":method", "POST", false},
 		{":scheme", "https", false},
@@ -399,7 +399,7 @@ h3_native_wire_accepts_large_single_request_data_frame_incrementally :: proc(t: 
 
 		// The guard counts from the last turn that moved the upload on.
 		if at + body + int(fin) != before {
-			c.deadline = time.time_add(time.now(), LARGE_DATA_WAIT)
+			c.deadline = time.tick_add(time.tick_now(), LARGE_DATA_WAIT)
 		}
 
 		if !client_pump(c) {
