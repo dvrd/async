@@ -1231,8 +1231,12 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		if parsed.ack_n > 0 {
 			_, ae := recovery_acknowledge_ranges(&c.model, now, space, parsed.ack_ranges[:parsed.ack_n], peer_delay, false, 0, nil)
 
+			if ae == .Discarded {
+				return .Discarded
+			}
+
 			if ae != .None && !(ae == .Closed && c.model.closed) {
-				c.reason = "ACK range accounting"
+				fail(c, "ACK range accounting", 0x1)
 				return map_recovery(ae)
 			}
 		}
@@ -1277,7 +1281,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 
 	if c.follow_peer_update && !c.hs.one_rtt_write.update_pending {
 		if handshake_advance_one_rtt(&c.hs) != .None {
-			c.reason = "key update"
+			fail(c, "key update", 0x1)
 			return .Protocol
 		}
 

@@ -846,6 +846,26 @@ peer_started_key_update_updates_both_directions :: proc(t: ^testing.T) {
 }
 
 @(test)
+follow_key_update_failure_closes_with_internal_error :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	settle(t, p)
+	testing.expect_value(t, quic.update_keys(p.client), .None)
+	testing.expect_value(t, quic.queue_ping(p.client), .None)
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	n, pe := quic.pump(p.client, i64(p.link.now), packet[:])
+	testing.expect(t, n > 0 && pe == .None)
+	// The server cannot derive the keys it must follow the update with.
+	p.server.hs.one_rtt_write.has_secret = false
+	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet[:n]), .Protocol)
+	testing.expect_value(t, p.server.phase, .Failed)
+	testing.expect_value(t, p.server.fail_code, u64(0x1))
+	n, pe = quic.pump(p.server, i64(p.link.now), packet[:])
+	testing.expect(t, n > 0)
+}
+
+@(test)
 peer_update_while_ours_is_pending_still_converges :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
 	p := open_pair(t, wide_limits(), false)
