@@ -677,13 +677,14 @@ tls12_framing_maximum_flight_and_capacity_rejection :: proc(t: ^testing.T) {
 }
 
 @(private)
-tls12_test_server_hello :: proc(dst: []u8, extensions: []u8) -> []u8 {
+tls12_test_server_hello :: proc(dst: []u8, extensions: []u8, session_id: []u8 = nil) -> []u8 {
 	at := 4
 	hello_put_u16(dst, &at, 0x0303)
 	for i in 0 ..< 32 {dst[at + i] = u8(i)}
 	at += 32
-	dst[at] = 0
+	dst[at] = u8(len(session_id))
 	at += 1
+	at += copy(dst[at:], session_id)
 	hello_put_u16(dst, &at, 0xc02f)
 	dst[at] = 0
 	at += 1
@@ -692,6 +693,42 @@ tls12_test_server_hello :: proc(dst: []u8, extensions: []u8) -> []u8 {
 	at += len(extensions)
 	dst[0], dst[1], dst[2], dst[3] = 2, 0, u8((at - 4) >> 8), u8(at - 4)
 	return dst[:at]
+}
+
+// The client never resumes a 1.2 session, so a ServerHello that echoes the
+// random session id it sent for TLS 1.3 compatibility is refused, as Go's
+// client refuses it.
+@(test)
+tls12_server_hello_refuses_an_echoed_session_id :: proc(t: ^testing.T) {
+	storage: [512]u8
+	exts := [?]u8{0, 23, 0, 0, 0xff, 1, 0, 1, 0}
+	sent: [32]u8
+	other: [32]u8
+	for i in 0 ..< 32 {
+		sent[i] = 0x42
+		other[i] = 0x43
+	}
+	offer := TLS12_Client_Hello {
+		server_name = "fixture.test",
+		session_id  = sent[:],
+	}
+
+	echoed := tls12_test_server_hello(storage[:], exts[:], sent[:])
+	_, echo := tls12_server_hello_decode(echoed, offer)
+	testing.expect_value(t, echo, TLS12_Hello_Error.Invalid_Session_ID)
+
+	fresh := tls12_test_server_hello(storage[:], exts[:], other[:])
+	_, fresh_status := tls12_server_hello_decode(fresh, offer)
+	testing.expect_value(t, fresh_status, TLS12_Hello_Error.None)
+
+	empty := tls12_test_server_hello(storage[:], exts[:])
+	_, empty_status := tls12_server_hello_decode(empty, offer)
+	testing.expect_value(t, empty_status, TLS12_Hello_Error.None)
+
+	// Nothing was sent, so nothing can be echoed.
+	unsent := tls12_test_server_hello(storage[:], exts[:], sent[:])
+	_, unsent_status := tls12_server_hello_decode(unsent, {server_name = "fixture.test"})
+	testing.expect_value(t, unsent_status, TLS12_Hello_Error.None)
 }
 
 @(test)

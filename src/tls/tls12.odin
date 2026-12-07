@@ -78,6 +78,7 @@ tls12_server_hello_accept :: proc(conn: ^Conn, message: []u8) -> Error {
 		server_name    = conn.config.server_name,
 		random         = conn.tls12.client_random,
 		alpn_protocols = conn.config.next_protos,
+		session_id     = conn.legacy_session_id[:conn.legacy_session_id_size],
 	}
 
 	hello, decode_error := tls12_server_hello_decode(conn.tls12.server_hello[:len(message)], offer, true)
@@ -694,6 +695,7 @@ TLS12_Client_Hello :: struct {
 	server_name:    string,
 	random:         [32]u8,
 	alpn_protocols: []string,
+	session_id:     []u8,
 }
 
 TLS12_Server_Hello :: struct {
@@ -782,6 +784,13 @@ tls12_server_hello_decode :: proc(
 	}
 
 	hello.session_id = wire[at:at + session_size]
+	// The client never resumes a 1.2 session: an echo of the random id it
+	// sent for TLS 1.3 compatibility is a server that is not talking to it
+	// (Go's client refuses it with illegal_parameter).
+	if session_size > 0 && string(hello.session_id) == string(offer.session_id) {
+		return {}, .Invalid_Session_ID
+	}
+
 	at += session_size
 	hello.cipher_suite = hello_u16(wire, at)
 	at += 2
