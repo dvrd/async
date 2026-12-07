@@ -708,7 +708,11 @@ client_destroy :: proc(c: ^Client) {
 // The request then runs on HTTP/3 (see the file comment), on an HTTP/2
 // stream, on an idle HTTP/1.1 connection, or waits for a connection: until
 // then every call on x is .Pending. .Handle_Closed after client_shutdown;
-// .Invalid_Config for a request no protocol can send; .Unsupported_Operation for an
+// .Invalid_Config for a request no protocol can send; the URL's scheme must be
+// https exactly when Client_Config.dial.tls is set (client_exchange_failure
+// names .Insecure_URL for https over plain TCP, .Invalid_URL for http over
+// TLS), while its host and port are sent as written and need not equal the
+// dial target; .Unsupported_Operation for an
 // http URL on an HTTP/3-only client; .Capacity when it would wait while
 // Client_Config.max_queued requests already do, or when every lane of
 // h3_pool is held and the request may not go to TCP instead (a GET or HEAD
@@ -767,6 +771,12 @@ client_exchange_begin :: proc(
 
 	if parsed == nil && http_api.url_is_websocket(url) {
 		// A WebSocket URL parses, but it is not an HTTP request.
+		parsed = .Invalid_URL
+	}
+
+	if parsed == nil && url.secure && !c._secure {
+		parsed = .Insecure_URL
+	} else if parsed == nil && !url.secure && c._secure {
 		parsed = .Invalid_URL
 	}
 

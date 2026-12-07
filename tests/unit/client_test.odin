@@ -691,6 +691,86 @@ client_refuses_websocket_urls :: proc(t: ^testing.T) {
 	testing.expect_value(t, destroy(&r), nil)
 }
 
+Client_Scheme_Run :: struct {
+	r:       ^Runtime,
+	task:    Task,
+	client:  Client,
+	begun:   bool,
+	request: HTTP_Request,
+	x:       Client_Exchange,
+	errors:  [2]Error,
+	https:   Error,
+	http:    Error,
+	done:    sync.Sema,
+}
+
+// The URL's scheme must match the client's transport: https over a client
+// without TLS would go out in clear text, http over a client with TLS is not
+// an https origin. The URL's host and port are not compared with the dial
+// target. The TLS client is a plain one marked secure: the check reads only
+// that mark and nothing is dialed.
+@(test)
+client_refuses_a_url_whose_scheme_does_not_match_its_transport :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 4, io_capacity = 8}) == nil)
+	assert(start(&r) == nil)
+
+	run := new(Client_Scheme_Run)
+	defer free(run)
+	run.r = &r
+	run.task = {
+		data = run,
+		resume = proc(data: rawptr) -> Resume_Result {
+			run := cast(^Client_Scheme_Run)data
+			c := &run.client
+			if !run.begun {
+				run.begun = true
+				assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = 80}, protocols = {.HTTP1}}) == nil)
+				run.request = {
+					method = .GET,
+					url    = "https://example.com/",
+				}
+				run.errors[0] = client_exchange_begin(c, &run.x, &run.request)
+				run.https = client_exchange_failure(&run.x)
+				client_exchange_destroy(&run.x)
+				c._secure = true
+				run.request.url = "http://example.com/"
+				run.errors[1] = client_exchange_begin(c, &run.x, &run.request)
+				run.http = client_exchange_failure(&run.x)
+				client_exchange_destroy(&run.x)
+				_ = client_shutdown(c, {})
+			}
+
+			return client_resume(c)
+		},
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			return client_cancel(&(cast(^Client_Scheme_Run)data).client)
+		},
+		on_done = proc(data: rawptr) {
+			run := cast(^Client_Scheme_Run)data
+			client_destroy(&run.client)
+			sync.post(&run.done)
+		},
+	}
+	assert(spawn(&r, &run.task) == nil)
+	finished := sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
+	testing.expect(t, finished, "the client finished")
+	if !finished {
+		_ = cancel(&r, &run.task)
+		_ = sync.sema_wait_with_timeout(&run.done, 5 * time.Second)
+	}
+	testing.expect_value(t, run.errors[0], General_Error.Invalid_Config)
+	testing.expect_value(t, run.https, HTTP_Error.Insecure_URL)
+	testing.expect_value(t, run.errors[1], General_Error.Invalid_Config)
+	testing.expect_value(t, run.http, HTTP_Error.Invalid_URL)
+
+	testing.expect_value(t, wait_idle(&r), nil)
+	shutdown(&r)
+	testing.expect_value(t, join(&r), nil)
+	testing.expect_value(t, destroy(&r), nil)
+}
+
 // A dial that failed with a TLS cause while another connection could still
 // serve the queue leaves that cause for the queued requests that fail after
 // it (Failure.tls says why the dial did). A later dial that succeeded makes
