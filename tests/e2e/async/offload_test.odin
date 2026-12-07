@@ -205,9 +205,13 @@ queued_cancel_and_expiry_skip_functions_and_keep_signal_delivery_exact :: proc(t
 	testing.expect(t, sync.sema_wait_with_timeout(&entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	second_work := new_work(allocator, &counts[1])
 	notice := async.Offload_Notification{&counts[1], wake_count, drop_notice}
-	second, e2 := async.offload_submit(&p, &second_work, &notice, time.tick_add(time.tick_now(), 30 * time.Millisecond))
+	expires := time.tick_add(time.tick_now(), 30 * time.Millisecond)
+	second, e2 := async.offload_submit(&p, &second_work, &notice, expires)
 	assert(e2 == nil)
-	time.sleep(40 * time.Millisecond)
+	// The clock passing the deadline, which the pool judges.
+	for time.tick_diff(expires, time.tick_now()) <= 0 {
+		time.sleep(time.Millisecond)
+	}
 	view, e3 := async.offload_poll(second)
 	assert(e3 == nil)
 	testing.expect_value(t, view.outcome, .Expired)

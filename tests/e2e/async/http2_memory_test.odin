@@ -84,6 +84,32 @@ h2m_settle_to :: proc(p: ^H2I_Raw, m: ^H2M_Tracker, limit: int) -> int {
 	return h2m_settle(p, m)
 }
 
+// h2m_settle for a client that is not pumped (curl): sleeps where it pumps.
+h2m_settle_unpumped :: proc(m: ^H2M_Tracker) -> int {
+	last, since := -1, time.tick_now()
+	began := time.tick_now()
+	for time.tick_since(began) < 5 * time.Second {
+		time.sleep(time.Millisecond)
+		now := h2m_current(m)
+		if now != last {
+			last, since = now, time.tick_now()
+		} else if time.tick_since(since) > 200 * time.Millisecond {
+			break
+		}
+	}
+	return last
+}
+
+// h2m_settle_to for a client that is not pumped: waits until the tracked
+// bytes are at most limit (30 s is the hang guard), then settles.
+h2m_settle_to_unpumped :: proc(m: ^H2M_Tracker, limit: int) -> int {
+	began := time.tick_now()
+	for h2m_current(m) > limit && time.tick_since(began) < 30 * time.Second {
+		time.sleep(time.Millisecond)
+	}
+	return h2m_settle_unpumped(m)
+}
+
 @(test)
 h2_server_connection_memory :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -178,7 +204,7 @@ h2_server_tls_connection_memory :: proc(t: ^testing.T) {
 	job := new(H2E_Curl_Job)
 	defer free(job)
 	job.command = []string {
-		curl, "-sS", "-k", "--http2", "--max-time", "3", "-o", "/dev/null",
+		curl, "-sS", "-k", "--http2", "--max-time", "60", "-o", "/dev/null",
 		fmt.aprintf("https://127.0.0.1:%d/hold", app.port, allocator = allocator),
 	}
 	defer delete(job.command[len(job.command) - 1], allocator)
@@ -189,15 +215,18 @@ h2_server_tls_connection_memory :: proc(t: ^testing.T) {
 	for !app.hold_open && time.tick_since(began) < 10 * time.Second {
 		time.sleep(time.Millisecond)
 	}
-	time.sleep(500 * time.Millisecond)
-	held := h2m_current(m)
+	// The bytes come under the bound once the handshake's buffers are
+	// released, however late the host runs the server; a server that keeps
+	// more than the bound fails once the 30 s hang guard passes.
+	held := h2m_settle_to_unpumped(m, 240 * 1024)
 	log.infof("a TLS HTTP/2 connection with one request open: %d bytes", held)
 	testing.expect(t, app.hold_open, "the request reached its handler")
 	testing.expectf(t, held < 240 * 1024, "%d bytes", held)
+
+	// The server's shutdown ends curl's request, which is held until then.
+	h2e_app_stop(t, &app)
 	thread.join(worker)
 	thread.destroy(worker)
-
-	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
 	testing.expect(t, async.certificate_destroy(store) == nil, "store destroyed")
 	testing.expect_value(t, h2m_current(m), 0)
