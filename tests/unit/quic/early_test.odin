@@ -98,6 +98,7 @@ early_authenticated_frame_admission_and_reserved_bits :: proc(t: ^testing.T) {
 		[]u8{6, 0, 0},
 		[]u8{7, 1, 9},
 		[]u8{0x1e},
+		[]u8{0x19, 0},
 		[]u8{0x1b, 1, 2, 3, 4, 5, 6, 7, 8},
 		nil,
 	}
@@ -132,10 +133,10 @@ early_padding_is_nonempty_and_not_ack_eliciting :: proc(t: ^testing.T) {
 }
 
 @(test)
-early_owned_cid_retirement_and_challenge_defer_until_confirmation :: proc(t: ^testing.T) {
+early_owned_cid_and_challenge_defer_until_confirmation :: proc(t: ^testing.T) {
 	c := early_protocol_fixture()
 	defer {connection_destroy(c); free(c)}
-	// NEW_CONNECTION_ID sequence1, RETIRE_CONNECTION_ID initial sequence0, challenge.
+	// NEW_CONNECTION_ID sequence1, challenge.
 	frames := [?]u8 {
 		0x18,
 		1,
@@ -165,8 +166,6 @@ early_owned_cid_retirement_and_challenge_defer_until_confirmation :: proc(t: ^te
 		14,
 		15,
 		16,
-		0x19,
-		0,
 		0x1a,
 		21,
 		22,
@@ -184,7 +183,7 @@ early_owned_cid_retirement_and_challenge_defer_until_confirmation :: proc(t: ^te
 	packet: [CONNECTION_MAX_DATAGRAM]u8
 	n := early_protocol_packet(c, packet[:], frames[:], 0, false, false, original[:])
 	testing.expect_value(t, ingest_early_ecn(c, 1, peer, packet[:n], .Not_ECT, false), .None)
-	testing.expect_value(t, c.early_state.control_n, 3)
+	testing.expect_value(t, c.early_state.control_n, 2)
 	testing.expect(t, !c.migration.enabled)
 	second := [?]u8{0x1a, 31, 32, 33, 34, 35, 36, 37, 38}
 	n = early_protocol_packet(c, packet[:], second[:], 1)
@@ -208,11 +207,11 @@ early_owned_cid_retirement_and_challenge_defer_until_confirmation :: proc(t: ^te
 		confirm_early(c, &owner, {role = .Server, local_cid = local[:8], peer_cid = remote[:8]}, true, 2),
 		.None,
 	)
-	testing.expect_value(t, c.early_state.control_n, 4)
+	testing.expect_value(t, c.early_state.control_n, 3)
 	testing.expect_value(t, migration_enable(c, peer, 4), .None)
 	testing.expect_value(t, c.early_state.control_n, 0)
 	found := false
-	retired := true
+	initial_kept := false
 	for entry in c.migration.peer {
 		if entry.used && entry.sequence == 1 {
 			found = true
@@ -223,10 +222,10 @@ early_owned_cid_retirement_and_challenge_defer_until_confirmation :: proc(t: ^te
 	}
 	for entry in c.migration.local {
 		if entry.used && entry.sequence == 0 {
-			retired = false
+			initial_kept = true
 		}
 	}
-	testing.expect(t, found && retired)
+	testing.expect(t, found && initial_kept)
 	path := c.migration.paths[0]
 	testing.expect(t, path.response_pending && path.validated && path.endpoint == peer)
 	testing.expect_value(t, path.response_n, 2)
@@ -278,7 +277,15 @@ early_deferred_controls_keep_destination_and_endpoint_constraints :: proc(t: ^te
 		}
 		packet: [CONNECTION_MAX_DATAGRAM]u8
 		n := early_protocol_packet(c, packet[:], frame, 0)
-		testing.expect_value(t, ingest_early_ecn(c, 1, {net.IP4_Loopback, 4000}, packet[:n], .Not_ECT, false), .None)
+		e := ingest_early_ecn(c, 1, {net.IP4_Loopback, 4000}, packet[:n], .Not_ECT, false)
+		if !challenge {
+			// RETIRE_CONNECTION_ID cannot appear in 0-RTT (RFC 9000 section 17.2.3).
+			testing.expect_value(t, e, .Protocol)
+			connection_destroy(c)
+			free(c)
+			continue
+		}
+		testing.expect_value(t, e, .None)
 		owner := Handshake {
 			role                = .Server,
 			have_one_rtt        = true,
@@ -293,14 +300,10 @@ early_deferred_controls_keep_destination_and_endpoint_constraints :: proc(t: ^te
 			confirm_early(c, &owner, {role = .Server, local_cid = local[:8], peer_cid = remote[:8]}, true, 2),
 			.None,
 		)
-		endpoint := net.Endpoint{net.IP4_Loopback, 4000}
-		if challenge {
-			endpoint.port = 5000
-		}
-		e := migration_enable(c, endpoint, 4)
-		// Retiring the containing packet's destination remains invalid. A replayed
-		// challenge cannot cause a response on a newly admitted different endpoint.
-		testing.expect_value(t, e, .Protocol)
+		endpoint := net.Endpoint{net.IP4_Loopback, 5000}
+		// A replayed challenge cannot cause a response on a newly admitted
+		// different endpoint.
+		testing.expect_value(t, migration_enable(c, endpoint, 4), .Protocol)
 		testing.expect(t, !c.migration.paths[0].response_pending)
 		testing.expect_value(t, c.migration.paths[0].endpoint, endpoint)
 		testing.expect_value(t, c.migration.active, 0)

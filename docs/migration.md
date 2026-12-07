@@ -18,6 +18,10 @@ The TLS 1.3 client refuses a resumed (PSK) flight that carries a CertificateRequ
 
 A TLS 1.3 server (TCP or QUIC) whose leaf certificate has an RSA key under 2048 bits, and a client certificate with one, now fail the handshake with `Invalid_Public_Key`, as TLS 1.2 already did (RFC 9325 section 4.5). **Hosts check:** nothing for Saba and surf unless they talk to a peer with such a key; that peer needs a new key.
 
+### RETIRE_CONNECTION_ID in a 0-RTT packet closes the connection
+
+A server accepted RETIRE_CONNECTION_ID in 0-RTT packets and deferred it until the handshake was confirmed. RFC 9000 section 17.2.3 says that frame cannot appear in 0-RTT and allows a server to treat it as a connection error, as ACK, CRYPTO, HANDSHAKE_DONE, NEW_TOKEN and PATH_RESPONSE already were: the connection now closes with PROTOCOL_VIOLATION. **Hosts check:** nothing to change; no conforming client sends the frame in 0-RTT.
+
 ### A key update waits for handshake confirmation
 
 `quic.update_keys` started a key update on a connection adopted with `quic.adopt_established` before its HANDSHAKE_DONE arrived, which RFC 9001 section 6.1 forbids. It now returns `.Not_Ready` until the handshake is confirmed (a server's when complete, a client's when HANDSHAKE_DONE arrived); the automatic update at the AEAD confidentiality limit waits the same way. **Hosts check:** nothing to change; Saba and surf do not call `quic.update_keys`.

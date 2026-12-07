@@ -395,6 +395,14 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 		}
 	}
 
+	retire_walk := Parsed_Walk {
+		chunk = parsed,
+	}
+
+	if _, retiring := walk_retire_ids(&retire_walk); retiring {
+		ok = false
+	}
+
 	if n == 0 || !ok || parsed.new_token || parsed.ack || parsed.crypto || parsed.handshake_done {
 		fail(c, "0RTT frame")
 		return .Protocol
@@ -522,7 +530,6 @@ EARLY_CONTROL_CAP :: 64
 Early_Control :: struct {
 	kind:            enum {
 		New_ID,
-		Retire_ID,
 		Challenge,
 	},
 	sequence, prior: u64,
@@ -535,7 +542,7 @@ Early_Control :: struct {
 }
 
 early_defer_control :: proc(c: ^Connection, p: Parsed, destination: []u8) -> Connection_Error {
-	if p.new_id_n > 0 && c.peer_cid_len == 0 || p.retire_id_n > 0 && c.local_cid_len == 0 {
+	if p.new_id_n > 0 && c.peer_cid_len == 0 {
 		return .Protocol
 	}
 
@@ -543,10 +550,6 @@ early_defer_control :: proc(c: ^Connection, p: Parsed, destination: []u8) -> Con
 	pending := state.controls
 	n := state.control_n
 	new_ids_walk := Parsed_Walk {
-		chunk = p,
-	}
-
-	retire_ids_walk := Parsed_Walk {
 		chunk = p,
 	}
 
@@ -568,9 +571,6 @@ early_defer_control :: proc(c: ^Connection, p: Parsed, destination: []u8) -> Con
 			item.id_n = len(f.id)
 			item.token = f.token
 			copy(item.id[:], f.id)
-		} else if sequence, more_retire := walk_retire_ids(&retire_ids_walk); more_retire {
-			item.kind = .Retire_ID
-			item.sequence = sequence
 		} else if path, more_path := walk_paths(&paths_walk); more_path {
 			item.kind = .Challenge
 			copy(item.token[:], path.token[:])
@@ -670,19 +670,15 @@ early_flush_control :: proc(c: ^Connection) -> Connection_Error {
 				continue
 			}
 
-			parsed: Parsed
-			if item.kind == .New_ID {
-				parsed.new_id_n = 1
-				parsed.new_ids[0] = {
-					sequence        = item.sequence,
-					retire_prior_to = item.prior,
-					id              = item.id[:item.id_n],
-					token           = item.token,
-				}
+			parsed := Parsed {
+				new_id_n = 1,
+			}
 
-			} else {
-				parsed.retire_id_n = 1
-				parsed.retire_ids[0] = item.sequence
+			parsed.new_ids[0] = {
+				sequence        = item.sequence,
+				retire_prior_to = item.prior,
+				id              = item.id[:item.id_n],
+				token           = item.token,
 			}
 
 			if e := apply_ids(c, parsed, item.destination[:item.destination_n]); e != .None {
