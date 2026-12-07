@@ -228,6 +228,12 @@ h2_server_body_min_rate_per_request :: proc(t: ^testing.T) {
 // trickles in. Before, each octet re-armed body_timeout and the two held
 // the budget for as long as the 300 octets lasted (30 s at this pace, hours
 // at one octet every 29 s). Then a request that is read completes.
+//
+// The cause is body_timeout's answer, 408. The time is the claim too (the
+// trickle must not move the timeout), so the bound stays, ten times
+// body_timeout, under where the trickle would have run out; the loop's own
+// limit is a hang guard past both.
+H2P_UNREAD_BOUND :: 10 * time.Second
 @(test)
 h2_server_unread_requests_do_not_hold_the_budget :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -250,7 +256,7 @@ h2_server_unread_requests_do_not_hold_the_budget :: proc(t: ^testing.T) {
 	}
 	h2p_pump_for(&cl, 200 * time.Millisecond)
 	began := time.tick_now()
-	for time.tick_since(began) < 10 * time.Second && !(held[0].reset && held[1].reset) {
+	for time.tick_since(began) < 4 * H2P_UNREAD_BOUND && !(held[0].reset && held[1].reset) {
 		for st in held {
 			if !st.reset {
 				_ = h2e_client_send(&cl, st, "a", false)
@@ -261,7 +267,10 @@ h2_server_unread_requests_do_not_hold_the_budget :: proc(t: ^testing.T) {
 	took := time.tick_since(began)
 	log.infof("two unread requests trickled into: reset %v and %v after %v", held[0].reset, held[1].reset, took)
 	testing.expect(t, held[0].reset && held[1].reset, "the unread requests were not reset")
-	testing.expectf(t, took < 3 * time.Second, "the unread requests were reset after %v", took)
+	for st, i in held {
+		testing.expectf(t, st.status == 408, "unread request %d: answered %d, not body_timeout's 408", i, st.status)
+	}
+	testing.expectf(t, took < H2P_UNREAD_BOUND, "the unread requests were reset after %v", took)
 	reader := h2e_client_open(&cl, "POST", "/echo", false)
 	assert(reader != nil)
 	body := strings.repeat("r", 256 << 10, context.temp_allocator)

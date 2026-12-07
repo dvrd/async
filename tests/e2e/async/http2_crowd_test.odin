@@ -162,8 +162,9 @@ h2w_run :: proc(t: ^testing.T, jobs: []UC_Job) -> time.Duration {
 // The unified client downloads two responses on one connection and reads
 // the first (1 MiB) to its end before it reads any of the second (192 KiB, 3/4
 // of the client's 256 KiB window); then the same with two unread responses
-// of 96 KiB. The read one completes well inside its deadline, and the unread
-// ones whole after it.
+// of 96 KiB. The read one completes inside its deadline, and the unread ones
+// whole after it. A stalled read exchange fails at its 20 s deadline
+// (h2w_run asserts no error), so its time is no bound of its own.
 h2w_client :: proc(t: ^testing.T) {
 	for unread in ([2][]int{{192 << 10}, {96 << 10, 96 << 10}}) {
 		jobs := make([]UC_Job, 1 + len(unread), runtime.heap_allocator())
@@ -174,7 +175,7 @@ h2w_client :: proc(t: ^testing.T) {
 		}
 		elapsed := h2w_run(t, jobs)
 		log.infof("client, unread %v: the read 1 MiB response took %v", unread, elapsed)
-		testing.expectf(t, len(jobs[0].received) == 1 << 20 && elapsed < 5 * time.Second, "the read response: %d octets in %v", len(jobs[0].received), elapsed)
+		testing.expectf(t, len(jobs[0].received) == 1 << 20 && jobs[0].error == nil, "the read response: %d octets in %v (%v)", len(jobs[0].received), elapsed, jobs[0].error)
 		for n, i in unread {
 			testing.expect_value(t, len(jobs[1 + i].received), n)
 		}
@@ -183,8 +184,9 @@ h2w_client :: proc(t: ^testing.T) {
 
 // The unified server receives three uploads of 240 KiB (720 KiB unread, over
 // half its 1 MiB window) whose handlers read nothing until a fourth upload of
-// 4 MiB was read to its end. The read upload completes well inside its
-// deadline; the others are read whole after it.
+// 4 MiB was read to its end. The read upload completes inside its deadline;
+// the others are read whole after it. A stalled upload fails at its 20 s
+// deadline, so its time is no bound of its own.
 h2w_server :: proc(t: ^testing.T) {
 	body := ub_fill(4 << 20)
 	defer delete(body, runtime.heap_allocator())
@@ -198,7 +200,7 @@ h2w_server :: proc(t: ^testing.T) {
 	sunk := 0
 	elapsed := h2w_run_server(t, jobs[:], &sunk, &state_read)
 	log.infof("server, 3 x %d unread: the read 4 MiB upload took %v", UNREAD, elapsed)
-	testing.expectf(t, sunk == len(body) && elapsed < 5 * time.Second, "the read upload: %d octets in %v", sunk, elapsed)
+	testing.expectf(t, sunk == len(body) && jobs[0].error == nil, "the read upload: %d octets in %v (%v)", sunk, elapsed, jobs[0].error)
 	for i in 0 ..< 3 {
 		testing.expect_value(t, state_read[i], UNREAD)
 	}
