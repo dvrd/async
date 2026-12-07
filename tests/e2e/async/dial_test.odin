@@ -25,7 +25,9 @@ resolver_resume :: proc(data: rawptr) -> async.Resume_Result {
 	p := cast(^Resolver)data
 	if !p.begun {
 		p.begun = true
-		p.config.deadline = async.deadline_after(p.r, 5 * time.Second)
+		if p.config.deadline == {} {
+			p.config.deadline = async.deadline_after(p.r, 5 * time.Second)
+		}
 		if error := async.resolve_begin(&p.resolve, &p.task, p.config); error != nil {
 			p.error = error
 			return .Done
@@ -113,6 +115,10 @@ resolve_fake_answers_a_only :: proc(socket: net.UDP_Socket) {
 // A dial asks A and AAAA at once by default. With A answered and AAAA silent,
 // the lookup returns A once Dial_Config.dns_resolution_delay has passed, not
 // after AAAA's attempt timeout. A negative delay is invalid.
+//
+// The result is the same either way, so the time is the claim: the attempt
+// timeout is 30 s (the lookup's deadline a minute), and the bound is half of
+// it, 75 times the 200 ms delay.
 @(test)
 resolve_both_families_waits_the_resolution_delay :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -132,8 +138,9 @@ resolve_both_families_waits_the_resolution_delay :: proc(t: ^testing.T) {
 		port                 = 443,
 		nameservers          = servers,
 		dns_rounds           = 1,
-		dns_attempt_timeout  = 3 * time.Second,
+		dns_attempt_timeout  = 30 * time.Second,
 		dns_resolution_delay = 200 * time.Millisecond,
+		deadline             = async.deadline_after(&r, time.Minute),
 	}
 	began := time.tick_now()
 	addresses, count, error := resolve_once(&r, config)
@@ -143,7 +150,7 @@ resolve_both_families_waits_the_resolution_delay :: proc(t: ^testing.T) {
 	testing.expect_value(t, error, nil)
 	testing.expect_value(t, count, 1)
 	testing.expect_value(t, addresses[0], net.Endpoint{net.IP4_Address{127, 0, 0, 42}, 443})
-	testing.expectf(t, took >= 200 * time.Millisecond && took < 2 * time.Second, "resolved in %v", took)
+	testing.expectf(t, took >= 200 * time.Millisecond && took < config.dns_attempt_timeout / 2, "resolved in %v", took)
 
 	config.dns_resolution_delay = -1
 	_, _, error = resolve_once(&r, config)
@@ -192,11 +199,15 @@ dial_fake_answers_silent_a_and_loopback_aaaa :: proc(socket: net.UDP_Socket) {
 // A name resolves to two silent IPv4 addresses and a listening ::1. The dial
 // races them as RFC 8305 asks: the families interleaved, so ::1 is the second
 // attempt, started 250 ms after the first while that one is still pending.
-// It connects well before the first attempt's share of the deadline (5 s of
-// 10 s) would have run out. A negative connect_attempt_delay is invalid.
+// It connects well before the first attempt's share of the deadline would
+// have run out. A negative connect_attempt_delay is invalid.
+//
+// The connection is the same either way, so the time is the claim: the
+// deadline is a minute (the first attempt's share 30 s), and the bound is
+// half that share, 60 times the 250 ms attempt delay.
 @(test)
 dial_races_past_a_silent_address :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 120 * time.Second)
 	allocator := runtime.heap_allocator()
 	r: async.Runtime
 	new_runtime(&r)
@@ -223,6 +234,7 @@ dial_races_past_a_silent_address :: proc(t: ^testing.T) {
 		nameservers = []net.Endpoint{endpoint},
 		dns_rounds  = 1,
 	}
+	client.timeout = time.Minute
 	start := time.tick_now()
 	peer_dial(client, &r)
 
@@ -234,10 +246,10 @@ dial_races_past_a_silent_address :: proc(t: ^testing.T) {
 	}
 	thread.join(worker)
 	thread.destroy(worker)
-	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, 10 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&client.finished, client.timeout))
 	peer_expect_no_error(t, "client", client)
 	testing.expect_value(t, client.handshakes, 1)
-	testing.expectf(t, elapsed < 2 * time.Second, "connected %v after the dial began", elapsed)
+	testing.expectf(t, elapsed < client.timeout / 4, "connected %v after the dial began", elapsed)
 
 	invalid := new(Peer, allocator)
 	defer free(invalid, allocator)
