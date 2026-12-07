@@ -453,7 +453,7 @@ w4_callbacks_normal_and_handler_statuses :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.error, Client_Error.None)
 	_ = e2e_settle(f, &pool)
 	pool_close(&pool)
-	time.sleep(200 * time.Millisecond)
+	testing.expect(t, e2e_wait_read(f), "the server read what the client sent last")
 	w4_finish(t, &w, f, "statuses")
 }
 
@@ -516,7 +516,7 @@ w4_callbacks_tunnels :: proc(t: ^testing.T) {
 	client_connect_abort(tunnel)
 	client_connect_detach(tunnel)
 	pool_close(&pool)
-	time.sleep(300 * time.Millisecond)
+	testing.expect(t, e2e_wait_read(f), "the server read what the client sent last")
 	w4_finish(t, &w, f, "tunnels")
 }
 
@@ -547,7 +547,7 @@ w4_callbacks_listener_close_and_drain :: proc(t: ^testing.T) {
 		fmt.printfln("W4 mode %d: next request -> %v reason %q", mode, result.error, e2e_reason(result))
 		client_connect_abort(tunnel)
 		pool_close(&pool)
-		time.sleep(200 * time.Millisecond)
+		testing.expect(t, e2e_wait_read(f), "the server read what the client sent last")
 		w4_finish(t, &w, f, "close" if mode == 1 else "drain")
 		free(tunnel)
 		free(result)
@@ -625,7 +625,7 @@ w4_callbacks_phases_and_refusals :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.error, Client_Error.None)
 	_ = e2e_settle(f, &pool)
 	pool_close(&pool)
-	time.sleep(200 * time.Millisecond)
+	testing.expect(t, e2e_wait_read(f), "the server read what the client sent last")
 	w4_finish(t, &w, f, "phases")
 }
 
@@ -702,7 +702,7 @@ w4_callbacks_slot_recycling_under_live_handlers :: proc(t: ^testing.T) {
 
 	_ = e2e_settle(f, &pool)
 	pool_close(&pool)
-	time.sleep(200 * time.Millisecond)
+	testing.expect(t, e2e_wait_read(f), "the server read what the client sent last")
 	entries := len(w.entries)
 	w4_finish_quiet(t, &w, f, "recycling")
 	testing.expect(t, entries >= 100)

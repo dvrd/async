@@ -252,10 +252,24 @@ nonblocking_pool_reuse_only_sends_nothing_for_a_dead_lane :: proc(t: ^testing.T)
 	begun := pool_exchange_begin(pool, &x, nothing, "sink.invalid", request, nil, deadline, true, nil)
 	testing.expect_value(t, begun, Client_Error.Capacity)
 	testing.expect(t, slot.client.dead && !slot.client.have_socket, "the lane was not restarted")
-	time.sleep(200 * time.Millisecond)
+	// A marker sent now reaches the sink behind anything the call sent: the
+	// first datagram the sink reads is the marker.
+	marker, marker_error := net.make_unbound_udp_socket(.IP4)
+	assert(marker_error == nil)
+	defer net.close(marker)
+	_, sent := net.send_udp(marker, transmute([]u8)string("marker"), {net.IP4_Loopback, port})
+	assert(sent == nil)
 	buffer: [2048]u8
-	_, _, received := net.recv_udp(sink, buffer[:])
-	testing.expectf(t, received == .Would_Block, "nothing reached %v: %v", nothing, received)
+	first := 0
+	received := net.UDP_Recv_Error.Would_Block
+	waited := time.tick_now()
+	for received == .Would_Block && time.tick_since(waited) < READ_WAIT {
+		first, _, received = net.recv_udp(sink, buffer[:])
+		if received == .Would_Block {
+			time.sleep(time.Millisecond)
+		}
+	}
+	testing.expectf(t, received == nil && string(buffer[:first]) == "marker", "nothing reached %v before the marker: %v %q", nothing, received, string(buffer[:first]))
 
 	// Without reuse_only the same call dials that address: the sink sees the
 	// Initial, or (macOS) the system refuses to send to 0.0.0.0 at all.
@@ -268,12 +282,12 @@ nonblocking_pool_reuse_only_sends_nothing_for_a_dead_lane :: proc(t: ^testing.T)
 	testing.expect_value(t, begun, Client_Error.None)
 	got := net.UDP_Recv_Error.Would_Block
 	n := 0
-	for _ in 0 ..< 200 {
+	dialed := time.tick_now()
+	for got == .Would_Block && time.tick_since(dialed) < READ_WAIT {
 		n, _, got = net.recv_udp(sink, buffer[:])
-		if got != .Would_Block {
-			break
+		if got == .Would_Block {
+			time.sleep(time.Millisecond)
 		}
-		time.sleep(5 * time.Millisecond)
 	}
 	testing.expectf(t, got == nil && n >= 1200, "the dialed address got an Initial: %v %d", got, n)
 	pool_exchange_end(&x)

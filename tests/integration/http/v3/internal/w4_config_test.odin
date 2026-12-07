@@ -496,6 +496,8 @@ W4_Server :: struct {
 	calls:    int,
 	releases: int,
 	worker:   ^thread.Thread,
+	// The worker's steps, for h3_test_wait_read.
+	steps:    int,
 }
 w4_static_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	s := cast(^W4_Server)user
@@ -547,6 +549,7 @@ w4_server_worker :: proc(s: ^W4_Server) {
 		sync.lock(&s.lock)
 		listener_step(&s.listener)
 		sync.unlock(&s.lock)
+		sync.atomic_add(&s.steps, 1)
 		thread.yield()
 	}
 }
@@ -650,7 +653,8 @@ w4_server_allocator_discipline :: proc(t: ^testing.T) {
 			pool_close(pool)
 		}
 
-		time.sleep(30 * time.Millisecond)
+		// The server read what the client sent last.
+		testing.expect(t, h3_test_wait_read(&s.steps, s.listener.socket), "the server read what the client sent")
 		f.port = saved
 		sync.atomic_store(&s.stop, true)
 		thread.join(s.worker)

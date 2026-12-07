@@ -71,7 +71,7 @@ probe_deadline_cancellation_reaches_the_server :: proc(t: ^testing.T) {
 			e2e_pump(pool)
 		}
 
-		time.sleep(200 * time.Millisecond)
+		testing.expectf(t, e2e_wait_read(f), "%s: the server read what the pumps sent", case_)
 		sync.lock(&f.lock)
 		after = f.releases - base
 		sync.unlock(&f.lock)

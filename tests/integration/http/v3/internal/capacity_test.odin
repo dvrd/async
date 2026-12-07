@@ -382,7 +382,15 @@ h3_server_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing.T
 	}
 
 	testing.expect(t, client_retire_ready(first.slots[0].client))
-	time.sleep(50 * time.Millisecond)
+	// The server has read what first sent last; it handles other's request
+	// after that, on the same thread.
+	waited := time.tick_now()
+
+	for batch_test_queued_units(server.listener.socket) > 0 && time.tick_since(waited) < READ_WAIT {
+		time.sleep(time.Millisecond)
+	}
+
+	testing.expect_value(t, batch_test_queued_units(server.listener.socket), 0)
 	recovered := pool_exchange_request(
 		&other,
 		endpoint,

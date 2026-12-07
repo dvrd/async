@@ -51,6 +51,8 @@ Conformance_Relay :: struct {
 	coalesced:      bool,
 	prefixed:       bool,
 	prefixed_size:  int,
+	// The worker's steps, for h3_test_wait_read.
+	steps:          int,
 }
 
 conformance_server :: proc(r: ^Conformance_Relay, data: []u8) {
@@ -205,6 +207,7 @@ conformance_run :: proc(t: ^testing.T, r: ^Conformance_Relay) -> (result: Client
 		for !sync.atomic_load(&r.stop) {
 			listener_step(&r.listener)
 			conformance_step(r)
+			sync.atomic_add(&r.steps, 1)
 			thread.yield()
 		}
 	})
@@ -226,7 +229,8 @@ conformance_run :: proc(t: ^testing.T, r: ^Conformance_Relay) -> (result: Client
 	)
 	elapsed = time.tick_since(start)
 	pool_close(pool)
-	time.sleep(50 * time.Millisecond)
+	// The relay and the server read what the client sent last.
+	testing.expect(t, h3_test_wait_read(&r.steps, r.socket, r.listener.socket), "the relay and the server read what the client sent")
 	sync.atomic_store(&r.stop, true)
 	thread.join(worker)
 	thread.destroy(worker)

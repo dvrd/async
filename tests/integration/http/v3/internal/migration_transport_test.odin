@@ -142,11 +142,14 @@ Migration_Server :: struct {
 	listener:        Server,
 	stop, validated: bool,
 	rebound_port:    int,
+	// The worker's steps, for h3_test_wait_read.
+	steps:           int,
 }
 Migration_Relay :: struct {
 	front, old_path, new_path: net.UDP_Socket,
 	server, client:            net.Endpoint,
 	stop, moved:               bool,
+	steps:                     int,
 }
 migration_relay_socket :: proc() -> net.UDP_Socket {
 	socket, e := net.make_unbound_udp_socket(.IP4)
@@ -235,7 +238,7 @@ h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
 						s.validated = true
 					}
 				}
-			}; thread.yield()
+			}; sync.atomic_add(&s.steps, 1); thread.yield()
 		}
 	}); defer thread.destroy(worker)
 	joined := false
@@ -248,6 +251,7 @@ h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
 	relay_worker := thread.create_and_start_with_poly_data(&relay, proc(r: ^Migration_Relay) {
 		for !sync.atomic_load(&r.stop) {
 			migration_relay_step(r)
+			sync.atomic_add(&r.steps, 1)
 			thread.yield()
 		}
 	}); defer thread.destroy(relay_worker)
@@ -293,11 +297,13 @@ h3_independent_curl_survives_real_udp_nat_rebinding :: proc(t: ^testing.T) {
 	}
 
 	status, we := os.process_wait(process)
-	// Continue briefly to drain path-validation response packets after the body.
-	time.sleep(100 * time.Millisecond)
+	// The relay passes on, and the server reads, the path-validation
+	// responses curl sent after the body.
+	testing.expect(t, h3_test_wait_read(&relay.steps, relay.front, relay.old_path, relay.new_path), "the relay read what curl sent")
 	sync.atomic_store(&relay.stop, true)
 	thread.join(relay_worker)
 	relay_joined = true
+	testing.expect(t, h3_test_wait_read(&server.steps, server.listener.socket), "the server read what the relay passed on")
 	sync.atomic_store(&server.stop, true)
 	thread.join(worker)
 	joined = true

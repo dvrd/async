@@ -31,6 +31,8 @@ Connect_Server :: struct {
 	rewritten: int,
 	connects:  int,
 	requests:  int,
+	// The worker's steps, for h3_test_wait_read.
+	steps:     int,
 }
 
 connect_server_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
@@ -101,6 +103,7 @@ connect_server_run :: proc(s: ^Connect_Server) {
 			connect_server_rewrite(s, p)
 		}
 
+		sync.atomic_add(&s.steps, 1)
 		thread.yield()
 	}
 }
@@ -171,8 +174,9 @@ h3_client_connect_needs_the_server_setting :: proc(t: ^testing.T) {
 			testing.expectf(t, result.error == .None && result.status == 200, "%v: GET error=%v", fault, result.error)
 		}
 
-		// Let the server read what the client sent last.
-		time.sleep(50 * time.Millisecond)
+		// The server read what the client sent last: a CONNECT among it
+		// would have reached the handler.
+		testing.expectf(t, h3_test_wait_read(&s.steps, s.listener.socket), "%v: the server read what the client sent", fault)
 		testing.expectf(t, s.connects == 0, "%v: %d CONNECT requests reached the server", fault, s.connects)
 		pool_close(pool)
 		free(tunnel)

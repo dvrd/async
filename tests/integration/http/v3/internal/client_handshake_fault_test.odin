@@ -167,6 +167,8 @@ Fault_Peer :: struct {
 	// Forward the server's datagrams untouched and only read what the client
 	// sends: the client fails on its own (an untrusted certificate).
 	passthrough:    bool,
+	// The worker's steps, for h3_test_wait_read.
+	steps:          int,
 }
 
 fault_peer_live :: proc(p: ^Fault_Peer) -> ^Live {
@@ -540,6 +542,7 @@ handshake_fault_run :: proc(
 		for !sync.atomic_load(&p.stop) {
 			listener_step(&p.listener)
 			fault_peer_step(p)
+			sync.atomic_add(&p.steps, 1)
 			thread.yield()
 		}
 	})
@@ -572,8 +575,8 @@ handshake_fault_run :: proc(
 			time.sleep(time.Millisecond)
 		}
 	} else {
-		// Let the server read what the client sent last.
-		time.sleep(50 * time.Millisecond)
+		// The relay and the server read what the client sent last.
+		testing.expect(t, h3_test_wait_read(&p.steps, p.socket, p.listener.socket), "the relay and the server read what the client sent")
 	}
 
 	sync.atomic_store(&p.stop, true)

@@ -17,6 +17,8 @@ Reset_Server :: struct {
 	// then records the token of that ID (in use) and of one still unused.
 	peer_token, unused_token:          [16]u8,
 	calls, releases, live:             int,
+	// The worker's steps, for h3_test_wait_read.
+	steps:                             int,
 }
 reset_test_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	s := cast(^Reset_Server)user
@@ -64,6 +66,7 @@ reset_test_worker :: proc(s: ^Reset_Server) {
 			}
 		}
 
+		sync.atomic_add(&s.steps, 1)
 		thread.yield()
 	}
 }
@@ -284,7 +287,7 @@ h3_server_detects_unknown_prefix_reset_of_id_in_use_and_releases_request_once ::
 	copy(packet[5:], server.unused_token[:])
 	n, se := net.send_udp(socket, packet[:], {net.IP4_Loopback, port})
 	assert(se == nil && n == 21)
-	time.sleep(40 * time.Millisecond)
+	testing.expect(t, h3_test_wait_read(&server.steps, server.listener.socket), "the server read the reset")
 	testing.expect_value(t, sync.atomic_load(&server.live), 1)
 	copy(packet[5:], server.peer_token[:])
 	n, se = net.send_udp(socket, packet[:], {net.IP4_Loopback, port})
