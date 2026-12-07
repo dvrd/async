@@ -1604,11 +1604,18 @@ h2_server_shutdown_sends_two_goaways :: proc(t: ^testing.T) {
 		end_runtime(t, &r)
 		return
 	}
+	queued := e2e_tcp_queued(cl.socket)
 	async.h2_server_shutdown(server, async.deadline_after(&r, 10 * time.Second))
-	// The first GOAWAY and its PING leave while the client reads nothing;
-	// then the client opens a stream and writes its HEADERS before it reads
-	// them, as a request in flight would.
-	time.sleep(300 * time.Millisecond)
+	// The first GOAWAY and its PING leave while the client reads nothing: the
+	// client's socket holds both frames (9 octets of header and 8 of payload
+	// each) before it opens a stream and writes its HEADERS before it reads
+	// them, as a request in flight would. 30 s is the hang guard.
+	GOAWAY_AND_PING :: 2 * (9 + 8)
+	waited := time.tick_now()
+	for e2e_tcp_queued(cl.socket) < queued + GOAWAY_AND_PING && time.tick_since(waited) < 30 * time.Second {
+		time.sleep(time.Millisecond)
+	}
+	testing.expect(t, e2e_tcp_queued(cl.socket) >= queued + GOAWAY_AND_PING, "the first GOAWAY and its PING reached the client's socket")
 	late := h2e_client_open(&cl, "GET", "/hello", true)
 	testing.expect(t, late != nil, "opened a stream after the server's GOAWAY")
 	_ = http2.connection_flush(&cl.c, 0)
@@ -1703,23 +1710,26 @@ h2e_raw_u32 :: proc(b: []u8) -> u32 {
 // A peer's GOAWAY, as Go's server takes it: the peer sends GOAWAY once its
 // request was answered, stays connected and answers no PING. The server sends
 // one GOAWAY (NO_ERROR, last stream ID 1: the request it processed), no PING
-// after it, and with no stream open closes the connection within a second, not at its
-// 5 s close timeout.
+// after it, and with no stream open closes the connection at once, not at its
+// idle or close timeout (a minute here, so waiting for one fails the 30 s hang guard).
 @(test)
 h2_server_answers_a_peer_goaway_with_one_goaway :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 120 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	h2e_runtime(&r)
 	app: H2E_App
-	h2e_app_start(&app, &r, {})
+	// Idle and close timeouts of a minute: a server that waited for one of them
+	// instead of closing at the peer's GOAWAY would end the read below at the
+	// socket's 45 s timeout, past the 30 s hang guard.
+	h2e_app_start(&app, &r, {idle_timeout = time.Minute, response_timeout = time.Minute})
 
 	p := new(H2E_Raw, runtime.heap_allocator())
 	defer free(p, runtime.heap_allocator())
 	socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
 	assert(dialed == nil)
 	p.socket = socket
-	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
+	_ = net.set_option(socket, .Receive_Timeout, 45 * time.Second)
 	// Preface, empty SETTINGS, and GET /hello on stream 1 (END_STREAM |
 	// END_HEADERS): :method GET (static 2), :scheme http (6), :path and
 	// :authority as literals without indexing.
@@ -1782,7 +1792,7 @@ h2_server_answers_a_peer_goaway_with_one_goaway :: proc(t: ^testing.T) {
 	testing.expect_value(t, last, u32(1))
 	testing.expect_value(t, code, u32(0))
 	testing.expect_value(t, pings, 0)
-	testing.expectf(t, closed < time.Second, "the server closed %v after the peer's GOAWAY", closed)
+	testing.expectf(t, closed < 30 * time.Second, "the server closed %v after the peer's GOAWAY", closed)
 
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
@@ -1818,8 +1828,14 @@ h2e_raw_unread_case :: proc(t: ^testing.T, first: []u8) -> (goaway_code: u32, re
 	}
 	sent, send_error = net.send_tcp(socket, input[:])
 	testing.expectf(t, send_error == .None && sent == len(input), "the input sent: %d, %v", sent, send_error)
-	// The server ends the connection before the client reads.
-	time.sleep(200 * time.Millisecond)
+	// The server ends the connection before the client reads: its task
+	// retired (30 s is the hang guard). What the client's socket holds then,
+	// a GOAWAY or nothing, is the case's to check.
+	retired := sync.sema_wait_with_timeout(&app.retired, 30 * time.Second)
+	testing.expect(t, retired, "the server ended the connection")
+	if retired {
+		sync.post(&app.retired)
+	}
 
 	goaway_code = max(u32)
 	for {
@@ -1892,10 +1908,40 @@ h2_server_idle_connection_sleeps :: proc(t: ^testing.T) {
 
 	server := h2e_first_server(&app, 2 * time.Second)
 	testing.expect(t, server != nil, "the connection serves")
-	time.sleep(2 * time.Second)
+
+	// The handshake's resumes are not the silence's: the interval starts once
+	// the server's SETTINGS and its ACK of ours have arrived.
+	p := new(H2E_Raw, runtime.heap_allocator())
+	defer free(p, runtime.heap_allocator())
+	p.socket = socket
+	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
+	settings_ack := "\x00\x00\x00\x04\x01\x00\x00\x00\x00"
+	settings, acked := false, false
+	for !(settings && acked) {
+		frame, ok := h2e_raw_frame(p)
+		if !ok {
+			break
+		}
+		if frame.kind == 4 && frame.flags & 1 != 0 {
+			acked = true
+		} else if frame.kind == 4 {
+			settings = true
+			_, _ = net.send_tcp(socket, transmute([]u8)settings_ack)
+		}
+	}
+	testing.expect(t, settings && acked, "the SETTINGS exchange completed")
 	if server != nil {
-		stats := async.h2_server_stats(server)
-		testing.expectf(t, stats.resumes < 10, "%d resumes in 2 s of silence", stats.resumes)
+		before := async.h2_server_stats(server)
+		began := time.tick_now()
+		time.sleep(2 * time.Second)
+		after := async.h2_server_stats(server)
+		// The seconds that passed, measured: a host that stalled the sleep
+		// allows the server its ticks (about one a second) for them. A
+		// spinning server resumes thousands of times.
+		seconds := int(time.duration_seconds(time.tick_since(began))) + 1
+		resumes := int(after.resumes - before.resumes)
+		log.infof("%d resumes in %d s of silence", resumes, seconds)
+		testing.expectf(t, resumes <= 2 + 2 * seconds, "%d resumes in %d s of silence", resumes, seconds)
 	}
 
 	net.close(socket)
