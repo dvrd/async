@@ -3571,6 +3571,12 @@ client_closing :: proc(c: ^Client) -> bool {
 // never holds up a live one. A lane whose closing period ended gives back its
 // socket and transport (client_close).
 client_closing_service :: proc(c: ^Client) {
+	// A lane that failed its handshake has no closing period to serve.
+	if c != nil && c.dead && !c.adopted && c.have_socket {
+		client_close(c)
+		return
+	}
+
 	if c == nil || !c.adopted || !c.have_socket || !c.dead && !c.shutdown.close_started {
 		return
 	}

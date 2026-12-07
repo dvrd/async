@@ -279,6 +279,42 @@ nonblocking_pool_reuse_only_sends_nothing_for_a_dead_lane :: proc(t: ^testing.T)
 	pool_exchange_end(&x)
 }
 
+// A lane that failed before its handshake completed gives its socket back at
+// the next pool turn, not only when its slot is recycled.
+@(test)
+nonblocking_pool_closes_the_socket_of_a_lane_dead_before_adoption :: proc(t: ^testing.T) {
+	sink, made := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	if !testing.expect(t, made == nil, "sink socket") {
+		return
+	}
+	defer net.close(sink)
+	bound, _ := net.bound_endpoint(sink)
+
+	pool := new(Pool)
+	defer free(pool)
+	assert(pool_init(pool, {nonblocking = true}, context.allocator) == .None)
+	defer pool_close(pool)
+	request := Client_Request {
+		method    = "GET",
+		target    = "/",
+		authority = "sink.invalid",
+	}
+	deadline := time.time_add(time.now(), 5 * time.Second)
+	x: Pool_Exchange
+	begun := pool_exchange_begin(pool, &x, bound, "sink.invalid", request, nil, deadline, false, nil)
+	if !testing.expectf(t, begun == .None, "begin: %v", begun) {
+		return
+	}
+	lane := x.client
+	_, _, _ = pool_exchange_step(&x)
+	testing.expect(t, lane.have_socket && !lane.adopted, "the lane waits for its handshake")
+	_ = client_fail(lane, .Network, "test")
+	pool_exchange_end(&x)
+
+	testing.expect_value(t, pool_maintain(pool, deadline), Client_Error.None)
+	testing.expect(t, !lane.have_socket, "the dead lane's socket is closed")
+}
+
 // An exchange begun without a holder holds its lane until pool_exchange_end:
 // a lane that dies under it is not recycled for another origin, so the
 // exchange's client is never freed while it still points to it.
