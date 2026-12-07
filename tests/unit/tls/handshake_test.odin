@@ -436,6 +436,46 @@ certificate_verify_rejects_schemes_never_offered :: proc(t: ^testing.T) {
 	}
 }
 
+// RFC 9325 section 4.5: RSA authentication needs a modulus of at least
+// 2048 bits, on TLS 1.3 as on 1.2 (tls12.odin). The leaf's key is refused
+// before any signature is checked.
+@(test)
+certificate_verify_refuses_rsa_under_2048_bits :: proc(t: ^testing.T) {
+	certs := new(Server_Certificates)
+	defer free(certs)
+	certs.count = 1
+	certs.chain[0].public_key_algorithm = .RSA
+	exponent := [?]u8{1, 0, 1}
+	certs.chain[0].rsa_e = exponent[:]
+	digest: [32]u8
+	// 0x0804 rsa_pss_rsae_sha256, with a signature as long as the modulus.
+	for bits in ([?]int{1024, 2047, 2048}) {
+		modulus: [256]u8
+		size := (bits + 7) / 8
+		for i in 0 ..< size {
+			modulus[i] = 0x5a
+		}
+		// The top bit is set for 1024 and 2048 bits; 2047 bits leave it clear.
+		modulus[0] = 0xc1 if bits % 8 == 0 else 0x7f
+		// Odd, as public_key_set_bytes requires.
+		modulus[size - 1] = 0x01
+		certs.chain[0].rsa_n = modulus[:size]
+		message: [8 + 256]u8
+		message[0] = u8(Handshake_Type.Certificate_Verify)
+		body := 4 + size
+		message[1], message[2], message[3] = 0, u8(body >> 8), u8(body)
+		message[4], message[5] = 0x08, 0x04
+		message[6], message[7] = u8(size >> 8), u8(size)
+		message[8] = 1
+		result := verify_certificate_signature(certs, message[:8 + size], digest[:], true, SIGNATURE_SCHEMES)
+		if bits < 2048 {
+			testing.expectf(t, result == .Invalid_Public_Key, "%d bits: %v", bits, result)
+		} else {
+			testing.expectf(t, result == .Invalid_Signature, "%d bits: %v", bits, result)
+		}
+	}
+}
+
 Deadline_Test_Transport :: struct {
 	first: time.Time,
 	delay: time.Duration,

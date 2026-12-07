@@ -1,6 +1,7 @@
 package tls
 
 import "base:runtime"
+import "core:bytes"
 import "core:crypto"
 import "core:crypto/ecdsa"
 import "core:crypto/ed25519"
@@ -2774,6 +2775,10 @@ authentication_signature_check :: proc(
 		defer ecdsa.public_key_clear(&pub)
 		valid = ecdsa.verify_asn1(&pub, algorithm, signed, signature)
 	case .RSA:
+		if !authentication_rsa_modulus_allowed(leaf.rsa_n) {
+			return false, .Invalid_Public_Key
+		}
+
 		pub: rsa.Public_Key
 		if !rsa.public_key_set_bytes(&pub, leaf.rsa_n, leaf.rsa_e) {
 			return false, .Invalid_Public_Key
@@ -2791,6 +2796,17 @@ authentication_signature_check :: proc(
 	}
 
 	return valid, {}
+}
+
+// RFC 9325 section 4.5: RSA authentication takes a modulus of 2048 bits
+// or more, and no more than the fork's rsa package verifies.
+authentication_rsa_modulus_allowed :: proc(n: []u8) -> bool {
+	modulus := bytes.trim_left(n, []u8{ 0 })
+
+	if len(modulus) < 256 do return false
+	if len(modulus) > rsa.MODULUS_MAX_SIZE / 8 do return false
+
+	return len(modulus) > 256 || modulus[0] >= 0x80
 }
 
 signature_scheme_is_pkcs1 :: proc(scheme: Signature_Scheme) -> bool {

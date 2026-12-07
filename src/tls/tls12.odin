@@ -1451,10 +1451,7 @@ tls12_verify_server_key_exchange :: proc(
 			return {}, .Cipher_Key_Mismatch
 		}
 
-		// RFC9325 section4.5 requires at least2048 RSA bits for authentication.
-		modulus := bytes.trim_left(leaf.rsa_n, []u8{ 0 })
-
-		if len(modulus) < 256 || len(modulus) > TLS12_MAX_SIGNATURE_SIZE || (len(modulus) == 256 && modulus[0] < 0x80) {
+		if !authentication_rsa_modulus_allowed(leaf.rsa_n) {
 			return {}, .Invalid_Public_Key
 		}
 
