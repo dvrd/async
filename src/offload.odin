@@ -11,27 +11,6 @@ import "core:time"
 OFFLOAD_MAX_WORKERS :: 64
 OFFLOAD_MAX_CAPACITY :: 65_536
 
-Offload_Error :: enum {
-	None,
-	Invalid_Config,
-	Not_Initialized,
-	Already_Initialized,
-	Full,
-	Stopped,
-	Invalid_Handle,
-	Busy,
-	Wrong_Context,
-	Allocation_Failed,
-	Thread_Failed,
-	Identity_Exhausted,
-	Expired,
-	Resource_Limit,
-	Resources_Closed,
-	Invalid_Resources,
-	// Offload_Config.max_abandoned is exceeded: released jobs still occupy workers.
-	Abandoned_Limit,
-}
-
 Offload_Outcome :: enum {
 	Pending,
 	Succeeded,
@@ -44,7 +23,7 @@ Offload_Config :: struct {
 	workers, capacity: int,
 	// Zero selects the process heap, never a transient callback allocator.
 	allocator:         mem.Allocator,
-	// Zero is unlimited. Otherwise offload_submit returns Abandoned_Limit while more
+	// Zero is unlimited. Otherwise offload_submit returns .Capacity while more
 	// than this many jobs are abandoned (see Offload_Stats.abandoned). At most workers
 	// jobs can be abandoned, so a limit of workers or more could never apply
 	// and is rejected.
@@ -164,31 +143,31 @@ offload_blocking_forbidden :: proc() -> bool {
 
 // Configure fixed workers and retained-job slots before accepting requests.
 // Creation and joining never run on a network/pool worker or pool callback.
-offload_init_scoped :: proc(p: ^Offload_Pool, config: Offload_Config, resources: budget.Scope) -> Offload_Error {
+offload_init_scoped :: proc(p: ^Offload_Pool, config: Offload_Config, resources: budget.Scope) -> Error {
 	if offload_blocking_forbidden() {
-		return .Wrong_Context
+		return .Would_Deadlock
 	}
 
 	if p == nil {
-		return .Invalid_Config
+		return General_Error.Invalid_Config
 	}
 
 	if p._self != nil {
-		return .Already_Initialized
+		return General_Error.Already_Initialized
 	}
 
-	if config.workers < 1 { return .Invalid_Config }
-	if config.workers > OFFLOAD_MAX_WORKERS { return .Invalid_Config }
-	if config.capacity < config.workers { return .Invalid_Config }
-	if config.capacity > OFFLOAD_MAX_CAPACITY { return .Invalid_Config }
-	if config.max_abandoned < 0 { return .Invalid_Config }
-	if config.max_abandoned >= config.workers { return .Invalid_Config }
+	if config.workers < 1 { return General_Error.Invalid_Config }
+	if config.workers > OFFLOAD_MAX_WORKERS { return General_Error.Invalid_Config }
+	if config.capacity < config.workers { return General_Error.Invalid_Config }
+	if config.capacity > OFFLOAD_MAX_CAPACITY { return General_Error.Invalid_Config }
+	if config.max_abandoned < 0 { return General_Error.Invalid_Config }
+	if config.max_abandoned >= config.workers { return General_Error.Invalid_Config }
 
 	sync.lock(&_epoch_mu)
 
 	if _next_epoch == max(u64) {
 		sync.unlock(&_epoch_mu)
-		return .Identity_Exhausted
+		return .Capacity
 	}
 
 	epoch := _next_epoch
@@ -206,7 +185,7 @@ offload_init_scoped :: proc(p: ^Offload_Pool, config: Offload_Config, resources:
 		owner, error := budget.retain_scope(resources)
 
 		if error != .None {
-			return .Invalid_Resources
+			return General_Error.Invalid_Config
 		}
 
 		retained = owner
@@ -216,7 +195,7 @@ offload_init_scoped :: proc(p: ^Offload_Pool, config: Offload_Config, resources:
 	p._self, p._epoch, p._allocator = p, epoch, allocator
 	p._max_abandoned = config.max_abandoned
 
-	if error := offload_allocate_storage(p, config); error != .None {
+	if error := offload_allocate_storage(p, config); error != nil {
 		offload_free_storage(p)
 		budget.release_scope(&p._resources)
 		p^ = {}
@@ -241,36 +220,36 @@ offload_init_scoped :: proc(p: ^Offload_Pool, config: Offload_Config, resources:
 			offload_free_storage(p)
 			budget.release_scope(&p._resources)
 			p^ = {}
-			return .Thread_Failed
+			return General_Error.Thread_Creation_Failed
 		}
 	}
 
-	return .None
+	return nil
 }
 
-offload_allocate_storage :: proc(p: ^Offload_Pool, config: Offload_Config) -> Offload_Error {
+offload_allocate_storage :: proc(p: ^Offload_Pool, config: Offload_Config) -> Error {
 	error: mem.Allocator_Error
 	p._threads, error = make([]^thread.Thread, config.workers, p._allocator)
 	if error != nil {
-		return .Allocation_Failed
+		return error
 	}
 
 	p._slots, error = make([]Offload_Slot, config.capacity, p._allocator)
 	if error != nil {
-		return .Allocation_Failed
+		return error
 	}
 
 	p._ready, error = make([]int, config.capacity, p._allocator)
 	if error != nil {
-		return .Allocation_Failed
+		return error
 	}
 
 	p._free, error = make([]int, config.capacity, p._allocator)
 	if error != nil {
-		return .Allocation_Failed
+		return error
 	}
 
-	return .None
+	return nil
 }
 
 offload_free_storage :: proc(p: ^Offload_Pool) {
@@ -283,7 +262,7 @@ offload_free_storage :: proc(p: ^Offload_Pool) {
 // Deadline is an absolute core:time monotonic Tick, not an async epoch-relative
 // Deadline. Rejection preserves both source owners. Retained completed results
 // consume slots too, so callers cannot create unbounded unclaimed output.
-// Abandoned_Limit is temporary: it clears as abandoned jobs return.
+// A refusal for max_abandoned is temporary: it clears as abandoned jobs return.
 offload_submit_scoped :: proc(
 	p: ^Offload_Pool,
 	work: ^Offload_Work,
@@ -293,14 +272,14 @@ offload_submit_scoped :: proc(
 	unmanaged_bytes: u64 = 0,
 ) -> (
 	Offload_Handle,
-	Offload_Error,
+	Error,
 ) {
 	if p == nil || p._self != p {
 		return {}, .Not_Initialized
 	}
 
 	if work == nil || work.run == nil || (work.data != nil && work.drop == nil) {
-		return {}, .Invalid_Config
+		return {}, General_Error.Invalid_Config
 	}
 
 	notice := Offload_Notification{}
@@ -309,10 +288,10 @@ offload_submit_scoped :: proc(
 		notice = notification^
 	}
 
-	if (notice.data != nil && notice.drop == nil) { return {}, .Invalid_Config }
+	if (notice.data != nil && notice.drop == nil) { return {}, General_Error.Invalid_Config }
 
 	if (notice.wake == nil && (notice.data != nil || notice.drop != nil)) {
-		return {}, .Invalid_Config
+		return {}, General_Error.Invalid_Config
 	}
 
 	// A lease taken and then refused is released after the unlock, as a
@@ -322,30 +301,30 @@ offload_submit_scoped :: proc(
 	sync.lock(&p._mu)
 	defer sync.unlock(&p._mu)
 	if p._stopping {
-		return {}, .Stopped
+		return {}, .Handle_Closed
 	}
 
 	if offload_expired(deadline) {
-		return {}, .Expired
+		return {}, .Deadline_Exceeded
 	}
 
 	if p._max_abandoned > 0 && p._abandoned > p._max_abandoned {
-		return {}, .Abandoned_Limit
+		return {}, .Capacity
 	}
 
 	if p._free_count == 0 {
-		return {}, .Full
+		return {}, .Capacity
 	}
 
 	lease, admission := offload_admit_resources(p, resources, unmanaged_bytes)
 
-	if admission != .None {
+	if admission != nil {
 		return {}, admission
 	}
 
 	binding, bound := offload_bind_resources(p, lease)
 
-	if bound != .None {
+	if bound != nil {
 		// The job never enters the queue: the caller keeps its work and
 		// learns why, instead of a Failed outcome for a function that never
 		// ran.
@@ -373,7 +352,7 @@ offload_submit_scoped :: proc(
 	p._live += 1
 	p._accepted += 1
 	sync.cond_signal(&p._changed)
-	return { p, p._epoch, slot.generation, index }, .None
+	return { p, p._epoch, slot.generation, index }, nil
 }
 
 // Soft cancellation cannot interrupt host IO/crypto. A released running job keeps
@@ -426,9 +405,9 @@ offload_shutdown :: proc(p: ^Offload_Pool) {
 
 // May block for non-interruptible work; must follow offload_shutdown. Handles/results
 // remain owned after offload_join and must be released before offload_destroy succeeds.
-offload_join :: proc(p: ^Offload_Pool) -> Offload_Error {
+offload_join :: proc(p: ^Offload_Pool) -> Error {
 	if offload_blocking_forbidden() {
-		return .Wrong_Context
+		return .Would_Deadlock
 	}
 
 	if p == nil || p._self != p {
@@ -439,11 +418,11 @@ offload_join :: proc(p: ^Offload_Pool) -> Offload_Error {
 	stopping, joined := p._stopping, p._joined
 	sync.unlock(&p._mu)
 	if !stopping {
-		return .Busy
+		return .Wrong_Phase
 	}
 
 	if joined {
-		return .None
+		return nil
 	}
 
 	for &handle in p._threads {
@@ -458,14 +437,14 @@ offload_join :: proc(p: ^Offload_Pool) -> Offload_Error {
 	p._joined = true
 	sync.unlock(&p._mu)
 
-	return .None
+	return nil
 }
 
 // Init/offload_join/offload_destroy have one externally serialized owner. Destruction refuses
 // outstanding leases/callbacks rather than invalidating borrowed result storage.
-offload_destroy :: proc(p: ^Offload_Pool) -> Offload_Error {
+offload_destroy :: proc(p: ^Offload_Pool) -> Error {
 	if offload_blocking_forbidden() {
-		return .Wrong_Context
+		return .Would_Deadlock
 	}
 
 	if p == nil || p._self != p {
@@ -476,7 +455,7 @@ offload_destroy :: proc(p: ^Offload_Pool) -> Offload_Error {
 
 	if !p._joined || p._live != 0 || p._callbacks != 0 || p._walking_shutdowns != 0 {
 		sync.unlock(&p._mu)
-		return .Busy
+		return .Wrong_Phase
 	}
 
 	sync.unlock(&p._mu)
@@ -484,7 +463,7 @@ offload_destroy :: proc(p: ^Offload_Pool) -> Offload_Error {
 	budget.release_scope(&p._resources)
 	p^ = {}
 
-	return .None
+	return nil
 }
 
 offload_stats :: proc(p: ^Offload_Pool) -> Offload_Stats {
@@ -619,11 +598,11 @@ offload_run_work :: proc(p: ^Offload_Pool, work: Offload_Work, binding: budget.B
 // Polling may observe expiry before a non-interruptible function returns. Data is
 // still never exposed then. A caller with a deadline must arm its own timer/wake;
 // the pool does not create a separate timer thread for blocked workers.
-offload_poll :: proc(handle: Offload_Handle) -> (Offload_View, Offload_Error) {
+offload_poll :: proc(handle: Offload_Handle) -> (Offload_View, Error) {
 	p := handle._pool
 
 	if p == nil || p._self != p {
-		return {}, .Invalid_Handle
+		return {}, .Not_Initialized
 	}
 
 	sync.lock(&p._mu)
@@ -631,7 +610,7 @@ offload_poll :: proc(handle: Offload_Handle) -> (Offload_View, Offload_Error) {
 
 	if !valid {
 		sync.unlock(&p._mu)
-		return {}, .Invalid_Handle
+		return {}, .Not_Initialized
 	}
 
 	if slot.outcome == .Pending && offload_expired(slot.deadline) {
@@ -652,14 +631,14 @@ offload_poll :: proc(handle: Offload_Handle) -> (Offload_View, Offload_Error) {
 		offload_deliver_notice(p, handle._index, handle._generation, notice)
 	}
 
-	return view, .None
+	return view, nil
 }
 
-offload_cancel :: proc(handle: Offload_Handle) -> Offload_Error {
+offload_cancel :: proc(handle: Offload_Handle) -> Error {
 	p := handle._pool
 
 	if p == nil || p._self != p {
-		return .Invalid_Handle
+		return .Not_Initialized
 	}
 
 	sync.lock(&p._mu)
@@ -667,7 +646,7 @@ offload_cancel :: proc(handle: Offload_Handle) -> Offload_Error {
 
 	if !valid {
 		sync.unlock(&p._mu)
-		return .Invalid_Handle
+		return .Not_Initialized
 	}
 
 	if slot.outcome == .Pending {
@@ -680,16 +659,16 @@ offload_cancel :: proc(handle: Offload_Handle) -> Offload_Error {
 		offload_deliver_notice(p, handle._index, handle._generation, notice)
 	}
 
-	return .None
+	return nil
 }
 
 // Clears this handle even if a copied alias was already released. Successful
 // offload_release abandons result ownership; the running worker's reference remains.
 // An already-retained notification may still run on its independent signal.
 // Detach the signal's target before freeing a task/request, never pass raw owners.
-offload_release :: proc(handle: ^Offload_Handle) -> Offload_Error {
+offload_release :: proc(handle: ^Offload_Handle) -> Error {
 	if handle == nil {
-		return .Invalid_Handle
+		return .Not_Initialized
 	}
 
 	old := handle^
@@ -697,7 +676,7 @@ offload_release :: proc(handle: ^Offload_Handle) -> Offload_Error {
 	p := old._pool
 
 	if p == nil || p._self != p {
-		return .Invalid_Handle
+		return .Not_Initialized
 	}
 
 	sync.lock(&p._mu)
@@ -705,7 +684,7 @@ offload_release :: proc(handle: ^Offload_Handle) -> Offload_Error {
 
 	if !valid {
 		sync.unlock(&p._mu)
-		return .Invalid_Handle
+		return .Not_Initialized
 	}
 
 	slot.leased = false
@@ -722,7 +701,7 @@ offload_release :: proc(handle: ^Offload_Handle) -> Offload_Error {
 	sync.unlock(&p._mu)
 	offload_dispose(p, disposal)
 
-	return .None
+	return nil
 }
 
 // This context borrows its slot only during run. Cancellation remains cooperative;
@@ -851,7 +830,7 @@ offload_scope_managed :: proc(scope: budget.Scope) -> bool {
 	return budget.same_scope(scope, scope)
 }
 
-offload_admit_resources :: proc(p: ^Offload_Pool, requested: budget.Scope, bytes: u64) -> (budget.Lease, Offload_Error) {
+offload_admit_resources :: proc(p: ^Offload_Pool, requested: budget.Scope, bytes: u64) -> (budget.Lease, Error) {
 	scope := requested
 
 	if !offload_scope_managed(scope) {
@@ -860,64 +839,64 @@ offload_admit_resources :: proc(p: ^Offload_Pool, requested: budget.Scope, bytes
 
 	if !offload_scope_managed(scope) {
 		if bytes != 0 {
-			return {}, .Invalid_Resources
+			return {}, General_Error.Invalid_Config
 		}
 
-		return {}, .None
+		return {}, nil
 	}
 
 	if offload_scope_managed(p._resources) && !budget.covers(scope, p._resources) {
-		return {}, .Invalid_Resources
+		return {}, General_Error.Invalid_Config
 	}
 
 	lease, error := budget.reserve(scope, { bytes = bytes, jobs = 1 }, .Queued)
 
 	if error == .Closed {
-		return {}, .Resources_Closed
+		return {}, .Capacity
 	}
 
 	if error == .Limit_Exceeded || error == .Overflow {
-		return {}, .Resource_Limit
+		return {}, .Capacity
 	}
 
 	if error != .None {
-		return {}, .Invalid_Resources
+		return {}, General_Error.Invalid_Config
 	}
 
-	return lease, .None
+	return lease, nil
 }
 
 // The job's charged allocator for a managed lease, created at submission so
 // that a job whose Binding cannot be created never enters the queue: the
-// submit is refused with the cause (Resources_Closed for a scope that closed
-// since the lease, Allocation_Failed for its metadata) instead of the job
+// submit is refused with the cause (.Capacity for a scope that closed
+// since the lease, the allocator's error for its metadata) instead of the job
 // ending Failed as if its function had run. The binding's metadata comes
 // from the pool's allocator, which the workers' arenas already share; the
 // backing stays the process heap. Called with the pool lock held: creating
 // it retains the scope and allocates one block from the pool's allocator,
 // no scope allocator callback. Zero for an unmanaged lease.
-offload_bind_resources :: proc(p: ^Offload_Pool, lease: budget.Lease) -> (budget.Binding, Offload_Error) {
+offload_bind_resources :: proc(p: ^Offload_Pool, lease: budget.Lease) -> (budget.Binding, Error) {
 	scope := budget.scope_of(lease)
 
 	if !offload_scope_managed(scope) {
-		return {}, .None
+		return {}, nil
 	}
 
 	binding, error := budget.create(scope, { metadata_allocator = p._allocator })
 
 	switch cause in error {
 	case nil:
-		return binding, .None
+		return binding, nil
 	case budget.Scope_Error:
 		if cause == .Closed {
-			return {}, .Resources_Closed
+			return {}, .Capacity
 		}
 	case budget.Allocator_Error:
 	case mem.Allocator_Error:
-		return {}, .Allocation_Failed
+		return {}, cause
 	}
 
-	return {}, .Invalid_Resources
+	return {}, General_Error.Invalid_Config
 }
 
 offload_resource_phase :: proc(slot: ^Offload_Slot, phase: budget.Job_Phase) {
@@ -946,10 +925,10 @@ offload_resources :: proc(ctx: Offload_Work_Context) -> Budget_Scope {
 
 // Preserve the original callable procedure types for hosts storing these entry
 // points in callback tables. Managed callers opt into the explicitly scoped API.
-offload_init :: proc(p: ^Offload_Pool, config: Offload_Config) -> Offload_Error {
+offload_init :: proc(p: ^Offload_Pool, config: Offload_Config) -> Error {
 	return offload_init_scoped(p, config, {})
 }
 
-offload_submit :: proc(p: ^Offload_Pool, work: ^Offload_Work, notification: ^Offload_Notification = nil, deadline: time.Tick = {}) -> (Offload_Handle, Offload_Error) {
+offload_submit :: proc(p: ^Offload_Pool, work: ^Offload_Work, notification: ^Offload_Notification = nil, deadline: time.Tick = {}) -> (Offload_Handle, Error) {
 	return offload_submit_scoped(p, work, notification, deadline)
 }

@@ -456,24 +456,6 @@ stable	Offload_Config.workers	field	int
 stable	Offload_Config.capacity	field	int
 stable	Offload_Config.allocator	field	mem.Allocator
 stable	Offload_Config.max_abandoned	field	int
-stable	Offload_Error	enum	enum
-stable	Offload_Error.None	member	-
-stable	Offload_Error.Invalid_Config	member	-
-stable	Offload_Error.Not_Initialized	member	-
-stable	Offload_Error.Already_Initialized	member	-
-stable	Offload_Error.Full	member	-
-stable	Offload_Error.Stopped	member	-
-stable	Offload_Error.Invalid_Handle	member	-
-stable	Offload_Error.Busy	member	-
-stable	Offload_Error.Wrong_Context	member	-
-stable	Offload_Error.Allocation_Failed	member	-
-stable	Offload_Error.Thread_Failed	member	-
-stable	Offload_Error.Identity_Exhausted	member	-
-stable	Offload_Error.Expired	member	-
-stable	Offload_Error.Resource_Limit	member	-
-stable	Offload_Error.Resources_Closed	member	-
-stable	Offload_Error.Invalid_Resources	member	-
-stable	Offload_Error.Abandoned_Limit	member	-
 stable	Offload_Handle	struct	struct
 stable	Offload_Notification	struct	struct
 stable	Offload_Notification.data	field	rawptr
@@ -1024,20 +1006,20 @@ stable	init	target	proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error
 stable	is_timeout	proc	proc(e: Error) -> bool
 stable	join	alias	rt.join
 stable	join	target	proc(r: ^Runtime) -> Error
-stable	offload_cancel	proc	proc(handle: Offload_Handle) -> Offload_Error
+stable	offload_cancel	proc	proc(handle: Offload_Handle) -> Error
 stable	offload_cancelled	proc	proc(ctx: Offload_Work_Context) -> bool
-stable	offload_destroy	proc	proc(p: ^Offload_Pool) -> Offload_Error
-stable	offload_init	proc	proc(p: ^Offload_Pool, config: Offload_Config) -> Offload_Error
-stable	offload_init_scoped	proc	proc(p: ^Offload_Pool, config: Offload_Config, resources: budget.Scope) -> Offload_Error
-stable	offload_join	proc	proc(p: ^Offload_Pool) -> Offload_Error
-stable	offload_poll	proc	proc(handle: Offload_Handle) -> (Offload_View, Offload_Error)
-stable	offload_release	proc	proc(handle: ^Offload_Handle) -> Offload_Error
+stable	offload_destroy	proc	proc(p: ^Offload_Pool) -> Error
+stable	offload_init	proc	proc(p: ^Offload_Pool, config: Offload_Config) -> Error
+stable	offload_init_scoped	proc	proc(p: ^Offload_Pool, config: Offload_Config, resources: budget.Scope) -> Error
+stable	offload_join	proc	proc(p: ^Offload_Pool) -> Error
+stable	offload_poll	proc	proc(handle: Offload_Handle) -> (Offload_View, Error)
+stable	offload_release	proc	proc(handle: ^Offload_Handle) -> Error
 stable	offload_resources	proc	proc(ctx: Offload_Work_Context) -> Budget_Scope
 stable	offload_shutdown	proc	proc(p: ^Offload_Pool)
 stable	offload_stats	proc	proc(p: ^Offload_Pool) -> Offload_Stats
-stable	offload_submit	proc	proc(p: ^Offload_Pool, work: ^Offload_Work, notification: ^Offload_Notification = nil, deadline: time.Tick = {}) -> (Offload_Handle, Offload_Error)
-stable	offload_submit_deferred	proc	proc(p: ^Offload_Pool, d: ^Deferred, work: ^Offload_Work, scope: Budget_Scope = {}, deadline: Deadline = {}, unmanaged_bytes: u64 = 0) -> (Offload_Handle, Offload_Error)
-stable	offload_submit_scoped	proc	proc(p: ^Offload_Pool, work: ^Offload_Work, notification: ^Offload_Notification = nil, deadline: time.Tick = {}, resources: budget.Scope = {}, unmanaged_bytes: u64 = 0) -> (Offload_Handle, Offload_Error)
+stable	offload_submit	proc	proc(p: ^Offload_Pool, work: ^Offload_Work, notification: ^Offload_Notification = nil, deadline: time.Tick = {}) -> (Offload_Handle, Error)
+stable	offload_submit_deferred	proc	proc(p: ^Offload_Pool, d: ^Deferred, work: ^Offload_Work, scope: Budget_Scope = {}, deadline: Deadline = {}, unmanaged_bytes: u64 = 0) -> (Offload_Handle, Error)
+stable	offload_submit_scoped	proc	proc(p: ^Offload_Pool, work: ^Offload_Work, notification: ^Offload_Notification = nil, deadline: time.Tick = {}, resources: budget.Scope = {}, unmanaged_bytes: u64 = 0) -> (Offload_Handle, Error)
 stable	request_allocator	proc	proc(r: ^Server_Request) -> mem.Allocator
 stable	request_authority	proc	proc(r: ^Server_Request) -> string
 stable	request_body_min_rate	proc	proc(r: ^Server_Request, rate: int) -> Error
@@ -3624,9 +3606,9 @@ internal	load_gauge_add	proc	proc(gauge: ^Load_Gauge, n: i64)
 internal	load_header	proc	proc(user: rawptr) -> ^Load_Header
 internal	load_resize	proc	proc(source: ^Load_Source, old_memory: rawptr, old_size, size, alignment: int, zeroed: bool) -> ([]u8, mem.Allocator_Error)
 internal	load_span	proc	proc(size, alignment: int) -> (total, user_align: int, ok: bool)
-internal	offload_admit_resources	proc	proc(p: ^Offload_Pool, requested: budget.Scope, bytes: u64) -> (budget.Lease, Offload_Error)
-internal	offload_allocate_storage	proc	proc(p: ^Offload_Pool, config: Offload_Config) -> Offload_Error
-internal	offload_bind_resources	proc	proc(p: ^Offload_Pool, lease: budget.Lease) -> (budget.Binding, Offload_Error)
+internal	offload_admit_resources	proc	proc(p: ^Offload_Pool, requested: budget.Scope, bytes: u64) -> (budget.Lease, Error)
+internal	offload_allocate_storage	proc	proc(p: ^Offload_Pool, config: Offload_Config) -> Error
+internal	offload_bind_resources	proc	proc(p: ^Offload_Pool, lease: budget.Lease) -> (budget.Binding, Error)
 internal	offload_blocking_forbidden	proc	proc() -> bool
 internal	offload_deliver_notice	proc	proc(p: ^Offload_Pool, index: int, generation: u64, notice: Offload_Notification)
 internal	offload_dispose	proc	proc(p: ^Offload_Pool, disposal: Offload_Disposal)

@@ -75,7 +75,7 @@ storage_matches_the_configured_workers_and_capacity :: proc(t: ^testing.T) {
 		_allocator = context.allocator,
 	}
 
-	testing.expect_value(t, offload_allocate_storage(&p, {workers = 2, capacity = 3}), Offload_Error.None)
+	testing.expect_value(t, offload_allocate_storage(&p, {workers = 2, capacity = 3}), nil)
 	testing.expect_value(t, len(p._threads), 2)
 	testing.expect_value(t, len(p._slots), 3)
 	testing.expect_value(t, len(p._ready), 3)
@@ -109,7 +109,7 @@ submit_refuses_a_job_whose_binding_cannot_be_created :: proc(t: ^testing.T) {
 		_epoch     = 1,
 	}
 	p._self = &p
-	assert(offload_allocate_storage(&p, {workers = 1, capacity = 2}) == .None)
+	assert(offload_allocate_storage(&p, {workers = 1, capacity = 2}) == nil)
 	defer offload_free_storage(&p)
 	for i in 0 ..< len(p._slots) {
 		p._free[i] = len(p._slots) - 1 - i
@@ -128,7 +128,7 @@ submit_refuses_a_job_whose_binding_cannot_be_created :: proc(t: ^testing.T) {
 	p._allocator = mem.nil_allocator()
 	handle, error := offload_submit_scoped(&p, &work, nil, {}, scope)
 	p._allocator = context.allocator
-	testing.expect_value(t, error, Offload_Error.Allocation_Failed)
+	testing.expect_value(t, error, Error(mem.Allocator_Error.Out_Of_Memory))
 	testing.expect_value(t, handle, Offload_Handle{})
 	testing.expect(t, work.run != nil && work.data == &counters, "the work stays the caller's")
 	testing.expect(t, counters.ran == 0 && counters.dropped == 0)
@@ -139,7 +139,7 @@ submit_refuses_a_job_whose_binding_cannot_be_created :: proc(t: ^testing.T) {
 	testing.expect(t, usage.used.jobs == 0 && usage.used.queued == 0, "the lease was given back")
 
 	handle, error = offload_submit_scoped(&p, &work, nil, {}, scope)
-	testing.expect_value(t, error, Offload_Error.None)
+	testing.expect_value(t, error, nil)
 	testing.expect(t, work.run == nil, "the work is the pool's")
 	slot := &p._slots[handle._index]
 	testing.expect(t, budget.allocator(slot.binding).procedure != nil, "the binding waits in the slot")
@@ -147,7 +147,7 @@ submit_refuses_a_job_whose_binding_cannot_be_created :: proc(t: ^testing.T) {
 	testing.expect_value(t, usage.used.jobs, u64(1))
 
 	// Give the handle back and take the job as a worker would.
-	testing.expect_value(t, offload_release(&handle), Offload_Error.None)
+	testing.expect_value(t, offload_release(&handle), nil)
 	sync.lock(&p._mu)
 	index := p._ready[p._head]
 	p._head = (p._head + 1) % len(p._ready)
@@ -164,4 +164,105 @@ submit_refuses_a_job_whose_binding_cannot_be_created :: proc(t: ^testing.T) {
 	usage, _ = budget.snapshot(scope)
 	testing.expect_value(t, usage.used, budget.Usage{})
 	testing.expect_value(t, p._free_count, 2)
+}
+
+offload_idle_run :: proc(_: rawptr, _: Offload_Work_Context) -> bool {
+	return true
+}
+
+offload_blocked_run :: proc(data: rawptr, _: Offload_Work_Context) -> bool {
+	gate := cast(^sync.Sema)data
+	sync.wait(gate)
+	return true
+}
+
+@(test)
+offload_submit_after_deadline_is_a_timeout :: proc(t: ^testing.T) {
+	p: Offload_Pool
+	testing.expect_value(t, offload_init(&p, {workers = 1, capacity = 1}), nil)
+	work := Offload_Work {
+		run = offload_idle_run,
+	}
+
+	_, error := offload_submit(&p, &work, nil, time.tick_now())
+	testing.expect_value(t, error, Error(.Deadline_Exceeded))
+	testing.expect(t, is_timeout(error))
+	offload_shutdown(&p)
+	testing.expect_value(t, offload_join(&p), nil)
+	testing.expect_value(t, offload_destroy(&p), nil)
+}
+
+@(test)
+offload_submit_when_full_is_capacity :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	p: Offload_Pool
+	testing.expect_value(t, offload_init(&p, {workers = 1, capacity = 1}), nil)
+	gate: sync.Sema
+	holding := Offload_Work {
+		data = &gate,
+		run  = offload_blocked_run,
+		drop = proc(_: rawptr) {},
+	}
+
+	handle, error := offload_submit(&p, &holding)
+	testing.expect_value(t, error, nil)
+
+	second := Offload_Work {
+		run = offload_idle_run,
+	}
+
+	_, error = offload_submit(&p, &second)
+	testing.expect_value(t, error, Error(.Capacity))
+	testing.expect(t, second.run != nil, "the refused work stays the caller's")
+	sync.post(&gate)
+	testing.expect_value(t, offload_release(&handle), nil)
+	offload_shutdown(&p)
+	testing.expect_value(t, offload_join(&p), nil)
+	testing.expect_value(t, offload_destroy(&p), nil)
+}
+
+@(test)
+offload_calls_on_a_stale_handle_are_not_initialized :: proc(t: ^testing.T) {
+	zero: Offload_Handle
+	_, polled := offload_poll({})
+	testing.expect_value(t, polled, Error(.Not_Initialized))
+	testing.expect_value(t, offload_cancel({}), Error(.Not_Initialized))
+	testing.expect_value(t, offload_release(&zero), Error(.Not_Initialized))
+}
+
+@(test)
+offload_join_and_destroy_out_of_order_are_wrong_phase :: proc(t: ^testing.T) {
+	p: Offload_Pool
+	testing.expect_value(t, offload_init(&p, {workers = 1, capacity = 1}), nil)
+	testing.expect_value(t, offload_join(&p), Error(.Wrong_Phase))
+	offload_shutdown(&p)
+	testing.expect_value(t, offload_destroy(&p), Error(.Wrong_Phase))
+	testing.expect_value(t, offload_join(&p), nil)
+	testing.expect_value(t, offload_destroy(&p), nil)
+}
+
+@(test)
+offload_submit_after_shutdown_is_handle_closed :: proc(t: ^testing.T) {
+	p: Offload_Pool
+	testing.expect_value(t, offload_init(&p, {workers = 1, capacity = 1}), nil)
+	offload_shutdown(&p)
+	work := Offload_Work {
+		run = offload_idle_run,
+	}
+
+	_, error := offload_submit(&p, &work)
+	testing.expect_value(t, error, Error(.Handle_Closed))
+	testing.expect_value(t, offload_join(&p), nil)
+	testing.expect_value(t, offload_destroy(&p), nil)
+}
+
+@(test)
+offload_init_refuses_a_live_pool_and_a_nil_pool :: proc(t: ^testing.T) {
+	p: Offload_Pool
+	testing.expect_value(t, offload_init(&p, {workers = 1, capacity = 1}), nil)
+	testing.expect_value(t, offload_init(&p, {workers = 1, capacity = 1}), Error(General_Error.Already_Initialized))
+	testing.expect_value(t, offload_init(nil, {workers = 1, capacity = 1}), Error(General_Error.Invalid_Config))
+	offload_shutdown(&p)
+	testing.expect_value(t, offload_join(&p), nil)
+	testing.expect_value(t, offload_destroy(&p), nil)
 }

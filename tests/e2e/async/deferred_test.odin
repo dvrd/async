@@ -35,7 +35,7 @@ Deferred_Owner :: struct {
 	started:         bool,
 	observed, after: int,
 	result:          int,
-	outcome:         async.Offload_Error,
+	outcome:         async.Error,
 	finished:        sync.Sema,
 }
 
@@ -53,7 +53,7 @@ deferred_owner_resume :: proc(data: rawptr) -> async.Resume_Result {
 		work := async.Offload_Work{job, deferred_job_run, deferred_job_drop}
 		deadline := async.deadline_after(o.task.runtime, 5 * time.Second)
 		o.handle, o.outcome = async.offload_submit_deferred(o.pool, &o.deferred, &work, {}, deadline)
-		if o.outcome != .None {
+		if o.outcome != nil {
 			deferred_job_drop(job)
 			return .Done
 		}
@@ -61,9 +61,9 @@ deferred_owner_resume :: proc(data: rawptr) -> async.Resume_Result {
 	if async.deferred_poll(&o.deferred) {
 		o.observed += 1
 		view, error := async.offload_poll(o.handle)
-		assert(error == .None && view.outcome == .Succeeded)
+		assert(error == nil && view.outcome == .Succeeded)
 		o.result = (cast(^Deferred_Job)view.data).result
-		assert(async.offload_release(&o.handle) == .None)
+		assert(async.offload_release(&o.handle) == nil)
 		// A second completion after the first changes nothing.
 		assert(!async.deferred_producer_complete(&o.spare))
 	}
@@ -91,7 +91,7 @@ offload_job_completes_a_deferred_once :: proc(t: ^testing.T) {
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 	pool: async.Offload_Pool
-	assert(async.offload_init(&pool, {workers = 1, capacity = 2}) == .None)
+	assert(async.offload_init(&pool, {workers = 1, capacity = 2}) == nil)
 	owner := Deferred_Owner {
 		pool = &pool,
 	}
@@ -105,7 +105,7 @@ offload_job_completes_a_deferred_once :: proc(t: ^testing.T) {
 	testing.expect(t, sync.sema_wait_with_timeout(&owner.finished, 5 * time.Second))
 	testing.expect(t, async.destroy(&r) == nil)
 
-	testing.expect_value(t, owner.outcome, async.Offload_Error.None)
+	testing.expect_value(t, owner.outcome, nil)
 	testing.expect_value(t, owner.observed, 1)
 	testing.expect_value(t, owner.after, 3)
 	testing.expect_value(t, owner.result, 42)
@@ -113,8 +113,8 @@ offload_job_completes_a_deferred_once :: proc(t: ^testing.T) {
 	testing.expect(t, !async.deferred_producer_complete(&owner.spare))
 	async.deferred_producer_release(&owner.spare)
 	async.offload_shutdown(&pool)
-	testing.expect(t, async.offload_join(&pool) == .None)
-	testing.expect(t, async.offload_destroy(&pool) == .None)
+	testing.expect(t, async.offload_join(&pool) == nil)
+	testing.expect(t, async.offload_destroy(&pool) == nil)
 }
 
 // A task that waits for a Deferred completed by racing producer threads.

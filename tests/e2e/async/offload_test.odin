@@ -76,29 +76,29 @@ shutdown_notifies_while_work_is_still_blocked_and_released_owner_is_safe :: proc
 	work := async.Offload_Work{data, blocked_run, drop_payload}
 	notice := async.Offload_Notification{&counts, wake_count, drop_notice}
 	p: async.Offload_Pool
-	assert(async.offload_init(&p, {workers = 1, capacity = 2, allocator = allocator}) == .None)
+	assert(async.offload_init(&p, {workers = 1, capacity = 2, allocator = allocator}) == nil)
 	handle, error := async.offload_submit(&p, &work, &notice)
-	assert(error == .None)
+	assert(error == nil)
 	testing.expect_value(t, work.data, nil)
 	testing.expect_value(t, notice.data, nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	async.offload_shutdown(&p)
 	testing.expect_value(t, intrinsics.atomic_load(&counts.wakes), 1)
 	view, result := async.offload_poll(handle)
-	assert(result == .None)
+	assert(result == nil)
 	testing.expect_value(t, view.outcome, .Cancelled)
 	testing.expect_value(t, view.data, nil)
-	assert(async.offload_release(&handle) == .None)
+	assert(async.offload_release(&handle) == nil)
 	testing.expect_value(t, intrinsics.atomic_load(&counts.drops), 0)
 	testing.expect_value(t, async.offload_stats(&p).retained, 1)
 	sync.post(&proceed)
-	assert(async.offload_join(&p) == .None)
+	assert(async.offload_join(&p) == nil)
 	testing.expect_value(t, counts.cancelled, 1)
 	testing.expect_value(t, counts.drops, 1)
 	testing.expect_value(t, counts.wakes, 1)
 	testing.expect_value(t, counts.notice_drops, 1)
 	testing.expect_value(t, async.offload_stats(&p).retained, 0)
-	assert(async.offload_destroy(&p) == .None)
+	assert(async.offload_destroy(&p) == nil)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
 	testing.expectf(t, intrinsics.atomic_load(&counts.stuck) == 0, "a blocked work waited out the hang guard: %d", intrinsics.atomic_load(&counts.stuck))
@@ -111,7 +111,7 @@ wait_result :: proc(handle: async.Offload_Handle) -> async.Offload_View {
 
 	for {
 		view, error := async.offload_poll(handle)
-		assert(error == .None)
+		assert(error == nil)
 		if view.outcome != .Pending || time.tick_since(start) >= OFFLOAD_HANG_GUARD {
 			return view
 		}
@@ -144,43 +144,43 @@ retained_results_bound_admission_and_stale_handles_cannot_alias_reuse :: proc(t:
 	allocator := mem.tracking_allocator(&track)
 	counts: Counts
 	p: async.Offload_Pool
-	assert(async.offload_init(&p, {workers = 1, capacity = 1, allocator = allocator}) == .None)
+	assert(async.offload_init(&p, {workers = 1, capacity = 1, allocator = allocator}) == nil)
 	work := new_work(allocator, &counts)
 	handle, error := async.offload_submit(&p, &work)
-	assert(error == .None)
+	assert(error == nil)
 	view := wait_result(handle)
 	testing.expect_value(t, view.outcome, .Succeeded)
 	testing.expect_value(t, (cast(^Payload)view.data).result, 42)
 	testing.expect_value(t, async.offload_stats(&p).held, 1)
 	next := new_work(allocator, &counts)
 	_, error = async.offload_submit(&p, &next)
-	testing.expect_value(t, error, .Full)
+	testing.expect_value(t, error, async.Error(.Capacity))
 	testing.expect(t, next.data != nil)
 	alias := handle
-	assert(async.offload_release(&handle) == .None)
+	assert(async.offload_release(&handle) == nil)
 	second, second_error := async.offload_submit(&p, &next)
-	assert(second_error == .None)
+	assert(second_error == nil)
 	_, stale := async.offload_poll(alias)
-	testing.expect_value(t, stale, .Invalid_Handle)
-	testing.expect_value(t, async.offload_release(&alias), .Invalid_Handle)
+	testing.expect_value(t, stale, async.Error(.Not_Initialized))
+	testing.expect_value(t, async.offload_release(&alias), async.Error(.Not_Initialized))
 	testing.expect_value(t, wait_result(second).outcome, .Succeeded)
 	old_epoch := second
 	async.offload_shutdown(&p)
-	assert(async.offload_join(&p) == .None)
-	testing.expect_value(t, async.offload_destroy(&p), .Busy)
-	assert(async.offload_release(&second) == .None)
-	assert(async.offload_destroy(&p) == .None)
-	assert(async.offload_init(&p, {workers = 1, capacity = 1, allocator = allocator}) == .None)
+	assert(async.offload_join(&p) == nil)
+	testing.expect_value(t, async.offload_destroy(&p), async.Error(.Wrong_Phase))
+	assert(async.offload_release(&second) == nil)
+	assert(async.offload_destroy(&p) == nil)
+	assert(async.offload_init(&p, {workers = 1, capacity = 1, allocator = allocator}) == nil)
 	third_work := new_work(allocator, &counts)
 	third, e := async.offload_submit(&p, &third_work)
-	assert(e == .None)
+	assert(e == nil)
 	_, stale = async.offload_poll(old_epoch)
-	testing.expect_value(t, stale, .Invalid_Handle)
+	testing.expect_value(t, stale, async.Error(.Not_Initialized))
 	testing.expect_value(t, wait_result(third).outcome, .Succeeded)
-	assert(async.offload_release(&third) == .None)
+	assert(async.offload_release(&third) == nil)
 	async.offload_shutdown(&p)
-	assert(async.offload_join(&p) == .None)
-	assert(async.offload_destroy(&p) == .None)
+	assert(async.offload_join(&p) == nil)
+	assert(async.offload_destroy(&p) == nil)
 	testing.expect_value(t, counts.runs, 3)
 	testing.expect_value(t, counts.drops, 3)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
@@ -195,40 +195,40 @@ queued_cancel_and_expiry_skip_functions_and_keep_signal_delivery_exact :: proc(t
 	counts: [3]Counts
 	p: async.Offload_Pool
 	entered, proceed: sync.Sema
-	assert(async.offload_init(&p, {workers = 1, capacity = 3, allocator = allocator}) == .None)
+	assert(async.offload_init(&p, {workers = 1, capacity = 3, allocator = allocator}) == nil)
 	first_work := new_work(allocator, &counts[0])
 	first_work.run = blocked_run
 	data := cast(^Payload)first_work.data
 	data.entered, data.proceed = &entered, &proceed
 	first, e := async.offload_submit(&p, &first_work)
-	assert(e == .None)
+	assert(e == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	second_work := new_work(allocator, &counts[1])
 	notice := async.Offload_Notification{&counts[1], wake_count, drop_notice}
 	second, e2 := async.offload_submit(&p, &second_work, &notice, time.tick_add(time.tick_now(), 30 * time.Millisecond))
-	assert(e2 == .None)
+	assert(e2 == nil)
 	time.sleep(40 * time.Millisecond)
 	view, e3 := async.offload_poll(second)
-	assert(e3 == .None)
+	assert(e3 == nil)
 	testing.expect_value(t, view.outcome, .Expired)
 	testing.expect_value(t, view.data, nil)
-	assert(async.offload_cancel(second) == .None)
-	assert(async.offload_release(&second) == .None)
+	assert(async.offload_cancel(second) == nil)
+	assert(async.offload_release(&second) == nil)
 	third_work := new_work(allocator, &counts[2])
 	notice = {&counts[2], wake_count, drop_notice}
 	third, e4 := async.offload_submit(&p, &third_work, &notice)
-	assert(e4 == .None)
-	assert(async.offload_cancel(third) == .None)
+	assert(e4 == nil)
+	assert(async.offload_cancel(third) == nil)
 	testing.expect_value(t, wait_result(third).outcome, .Cancelled)
-	assert(async.offload_release(&third) == .None)
+	assert(async.offload_release(&third) == nil)
 	testing.expect_value(t, counts[1].wakes, 1)
 	testing.expect_value(t, counts[2].wakes, 1)
 	sync.post(&proceed)
 	testing.expect_value(t, wait_result(first).outcome, .Succeeded)
-	assert(async.offload_release(&first) == .None)
+	assert(async.offload_release(&first) == nil)
 	async.offload_shutdown(&p)
-	assert(async.offload_join(&p) == .None)
-	assert(async.offload_destroy(&p) == .None)
+	assert(async.offload_join(&p) == nil)
+	assert(async.offload_destroy(&p) == nil)
 
 	for &count in counts[1:] {
 		testing.expect_value(t, count.runs, 0)
@@ -249,7 +249,7 @@ Release_Notice :: struct {
 }
 release_from_notice :: proc(p: rawptr) {
 	notice := cast(^Release_Notice)p
-	assert(async.offload_release(&notice.handle) == .None)
+	assert(async.offload_release(&notice.handle) == nil)
 	notice.marker = 42 // Real heap storage must survive until this callback returns.
 	intrinsics.atomic_add(&notice.counts.wakes, 1)
 }
@@ -269,7 +269,7 @@ notification_can_release_last_owner_without_freeing_its_active_callback :: proc(
 	counts: Counts
 	p: async.Offload_Pool
 	entered, proceed: sync.Sema
-	assert(async.offload_init(&p, {workers = 1, capacity = 1, allocator = allocator}) == .None)
+	assert(async.offload_init(&p, {workers = 1, capacity = 1, allocator = allocator}) == nil)
 	work := new_work(allocator, &counts)
 	work.run = blocked_run
 	data := cast(^Payload)work.data
@@ -278,7 +278,7 @@ notification_can_release_last_owner_without_freeing_its_active_callback :: proc(
 	signal.allocator, signal.counts = allocator, &counts
 	notice := async.Offload_Notification{signal, release_from_notice, free_release_notice}
 	handle, e := async.offload_submit(&p, &work, &notice)
-	assert(e == .None)
+	assert(e == nil)
 	signal.handle = handle
 	handle = {} // Transfer this one logical lease to the signal.
 	testing.expect(t, sync.sema_wait_with_timeout(&entered, OFFLOAD_HANG_GUARD), "entered was posted")
@@ -293,8 +293,8 @@ notification_can_release_last_owner_without_freeing_its_active_callback :: proc(
 	}
 
 	async.offload_shutdown(&p)
-	assert(async.offload_join(&p) == .None)
-	assert(async.offload_destroy(&p) == .None)
+	assert(async.offload_join(&p) == nil)
+	assert(async.offload_destroy(&p) == nil)
 	testing.expect_value(t, counts.runs, 1)
 	testing.expect_value(t, counts.drops, 1)
 	testing.expect_value(t, counts.wakes, 1)
@@ -312,9 +312,9 @@ forbidden_here :: proc(p: ^async.Offload_Pool) -> bool {
 	local: async.Offload_Pool
 
 	return(
-		async.offload_init(&local, {workers = 1, capacity = 1}) == .Wrong_Context &&
-		async.offload_join(p) == .Wrong_Context &&
-		async.offload_destroy(p) == .Wrong_Context \
+		async.offload_init(&local, {workers = 1, capacity = 1}) == .Would_Deadlock &&
+		async.offload_join(p) == .Would_Deadlock &&
+		async.offload_destroy(p) == .Would_Deadlock \
 	)
 }
 probe_resume :: proc(p: rawptr) -> async.Resume_Result {
@@ -332,7 +332,7 @@ probe_done :: proc(p: rawptr) {
 blocking_pool_lifecycle_is_rejected_in_runtime_callbacks_including_on_done :: proc(t: ^testing.T) {
 	testing.expect(t, !async.worker_thread_active())
 	p: async.Offload_Pool
-	assert(async.offload_init(&p, {workers = 1, capacity = 1}) == .None)
+	assert(async.offload_init(&p, {workers = 1, capacity = 1}) == nil)
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 	s := Worker_Probe {
@@ -353,17 +353,17 @@ blocking_pool_lifecycle_is_rejected_in_runtime_callbacks_including_on_done :: pr
 	work := async.Offload_Work {
 		run = proc(_: rawptr, _: async.Offload_Work_Context) -> bool {
 			local: async.Offload_Pool
-			return async.offload_init(&local, {workers = 1, capacity = 1}) == .Wrong_Context
+			return async.offload_init(&local, {workers = 1, capacity = 1}) == .Would_Deadlock
 		},
 	}
 
 	handle, error := async.offload_submit(&p, &work)
-	assert(error == .None)
+	assert(error == nil)
 	testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
-	assert(async.offload_release(&handle) == .None)
+	assert(async.offload_release(&handle) == nil)
 	async.offload_shutdown(&p)
-	assert(async.offload_join(&p) == .None)
-	assert(async.offload_destroy(&p) == .None)
+	assert(async.offload_join(&p) == nil)
+	assert(async.offload_destroy(&p) == nil)
 }
 
 // Returns once the pool reports the wanted abandoned count and free capacity.
@@ -406,16 +406,16 @@ released_running_job_is_counted_abandoned_until_its_slot_returns :: proc(t: ^tes
 	data.entered, data.proceed = &entered, &proceed
 	work := async.Offload_Work{data, blocked_run, drop_payload}
 	p: async.Offload_Pool
-	assert(async.offload_init(&p, {workers = 1, capacity = 1}) == .None)
+	assert(async.offload_init(&p, {workers = 1, capacity = 1}) == nil)
 	handle, error := async.offload_submit(&p, &work)
-	assert(error == .None)
+	assert(error == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	testing.expect_value(t, async.offload_stats(&p).abandoned, 0)
 
 	// A cancelled job that still has an owner is not abandoned.
-	assert(async.offload_cancel(handle) == .None)
+	assert(async.offload_cancel(handle) == nil)
 	testing.expect_value(t, async.offload_stats(&p).abandoned, 0)
-	assert(async.offload_release(&handle) == .None)
+	assert(async.offload_release(&handle) == nil)
 	stats := async.offload_stats(&p)
 	testing.expect_value(t, stats.abandoned, 1)
 	testing.expect_value(t, stats.running, 1)
@@ -428,7 +428,7 @@ released_running_job_is_counted_abandoned_until_its_slot_returns :: proc(t: ^tes
 	}
 
 	_, error = async.offload_submit(&p, &blocked)
-	testing.expect_value(t, error, async.Offload_Error.Full)
+	testing.expect_value(t, error, async.Error(.Capacity))
 
 	sync.post(&proceed)
 	testing.expect(t, wait_abandoned(&p, 0, 0))
@@ -440,13 +440,13 @@ released_running_job_is_counted_abandoned_until_its_slot_returns :: proc(t: ^tes
 
 	// The returned slot accepts work again.
 	handle, error = async.offload_submit(&p, &blocked)
-	testing.expect_value(t, error, async.Offload_Error.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
-	assert(async.offload_release(&handle) == .None)
+	assert(async.offload_release(&handle) == nil)
 	testing.expect_value(t, async.offload_stats(&p).abandoned, 0)
 	async.offload_shutdown(&p)
-	assert(async.offload_join(&p) == .None)
-	assert(async.offload_destroy(&p) == .None)
+	assert(async.offload_join(&p) == nil)
+	assert(async.offload_destroy(&p) == nil)
 	testing.expectf(t, intrinsics.atomic_load(&counts.stuck) == 0, "a blocked work waited out the hang guard: %d", intrinsics.atomic_load(&counts.stuck))
 }
 
@@ -454,12 +454,12 @@ released_running_job_is_counted_abandoned_until_its_slot_returns :: proc(t: ^tes
 submit_is_rejected_while_abandoned_jobs_exceed_the_configured_limit :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, OFFLOAD_FAIL_TIMEOUT)
 	p: async.Offload_Pool
-	testing.expect_value(t, async.offload_init(&p, {workers = 1, capacity = 1, max_abandoned = -1}), async.Offload_Error.Invalid_Config)
+	testing.expect_value(t, async.offload_init(&p, {workers = 1, capacity = 1, max_abandoned = -1}), async.Error(async.General_Error.Invalid_Config))
 
 	// No more than workers jobs can be abandoned: such a limit never applies.
-	testing.expect_value(t, async.offload_init(&p, {workers = 2, capacity = 4, max_abandoned = 2}), async.Offload_Error.Invalid_Config)
-	testing.expect_value(t, async.offload_init(&p, {workers = 1, capacity = 1, max_abandoned = 1}), async.Offload_Error.Invalid_Config)
-	assert(async.offload_init(&p, {workers = 2, capacity = 4, max_abandoned = 1}) == .None)
+	testing.expect_value(t, async.offload_init(&p, {workers = 2, capacity = 4, max_abandoned = 2}), async.Error(async.General_Error.Invalid_Config))
+	testing.expect_value(t, async.offload_init(&p, {workers = 1, capacity = 1, max_abandoned = 1}), async.Error(async.General_Error.Invalid_Config))
+	assert(async.offload_init(&p, {workers = 2, capacity = 4, max_abandoned = 1}) == nil)
 	counts: Counts
 	entered, proceed: sync.Sema
 	quick := async.Offload_Work {
@@ -472,9 +472,9 @@ submit_is_rejected_while_abandoned_jobs_exceed_the_configured_limit :: proc(t: ^
 		data.entered, data.proceed = &entered, &proceed
 		work := async.Offload_Work{data, blocked_run, drop_payload}
 		handle, error := async.offload_submit(&p, &work)
-		assert(error == .None)
+		assert(error == nil)
 		testing.expect(t, sync.sema_wait_with_timeout(&entered, OFFLOAD_HANG_GUARD), "entered was posted")
-		assert(async.offload_release(&handle) == .None)
+		assert(async.offload_release(&handle) == nil)
 		testing.expect_value(t, async.offload_stats(&p).abandoned, expected)
 
 		// One abandoned job is within the limit; the second exceeds it.
@@ -482,13 +482,13 @@ submit_is_rejected_while_abandoned_jobs_exceed_the_configured_limit :: proc(t: ^
 		handle, error = async.offload_submit(&p, &work)
 
 		if expected == 1 {
-			testing.expect_value(t, error, async.Offload_Error.None)
+			testing.expect_value(t, error, nil)
 
 			// Released while it ran, this job would itself count as abandoned.
 			testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
-			assert(async.offload_release(&handle) == .None)
+			assert(async.offload_release(&handle) == nil)
 		} else {
-			testing.expect_value(t, error, async.Offload_Error.Abandoned_Limit)
+			testing.expect_value(t, error, async.Error(.Capacity))
 			testing.expect(t, work.run != nil)
 		}
 	}
@@ -498,16 +498,16 @@ submit_is_rejected_while_abandoned_jobs_exceed_the_configured_limit :: proc(t: ^
 	testing.expect(t, wait_abandoned(&p, 1, 1))
 	work := quick
 	handle, error := async.offload_submit(&p, &work)
-	testing.expect_value(t, error, async.Offload_Error.None)
+	testing.expect_value(t, error, nil)
 	testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
-	assert(async.offload_release(&handle) == .None)
+	assert(async.offload_release(&handle) == nil)
 	sync.post(&proceed)
 	testing.expect(t, wait_abandoned(&p, 0, 0))
 	testing.expect(t, wait_drops(&counts, 2), "both abandoned jobs were dropped")
 	testing.expect_value(t, intrinsics.atomic_load(&counts.drops), 2)
 	async.offload_shutdown(&p)
-	assert(async.offload_join(&p) == .None)
-	assert(async.offload_destroy(&p) == .None)
+	assert(async.offload_join(&p) == nil)
+	assert(async.offload_destroy(&p) == nil)
 	testing.expectf(t, intrinsics.atomic_load(&counts.stuck) == 0, "a blocked work waited out the hang guard: %d", intrinsics.atomic_load(&counts.stuck))
 }
 
@@ -549,15 +549,15 @@ allocation_and_partial_worker_startup_roll_back_and_allow_retry :: proc(t: ^test
 		allocator := mem.Allocator{fail_allocation, &state}
 		p: async.Offload_Pool
 		error := async.offload_init(&p, {workers = 2, capacity = 3, allocator = allocator})
-		expected: async.Offload_Error = .Allocation_Failed if fail_at <= 4 else .Thread_Failed
+		expected: async.Error = mem.Allocator_Error.Out_Of_Memory if fail_at <= 4 else async.General_Error.Thread_Creation_Failed
 		testing.expect_value(t, error, expected)
 		testing.expect_value(t, track.current_memory_allocated, i64(0))
 		testing.expect_value(t, len(track.bad_free_array), 0)
 		state.fail_at = 0
-		assert(async.offload_init(&p, {workers = 2, capacity = 3, allocator = allocator}) == .None)
+		assert(async.offload_init(&p, {workers = 2, capacity = 3, allocator = allocator}) == nil)
 		async.offload_shutdown(&p)
-		assert(async.offload_join(&p) == .None)
-		assert(async.offload_destroy(&p) == .None)
+		assert(async.offload_join(&p) == nil)
+		assert(async.offload_destroy(&p) == nil)
 		testing.expect_value(t, track.current_memory_allocated, i64(0))
 		mem.tracking_allocator_destroy(&track)
 	}
@@ -579,39 +579,39 @@ rejections_preserve_both_owners_and_failed_results_are_never_exposed :: proc(t: 
 	}
 
 	for config in configs {
-		testing.expect_value(t, async.offload_init(&p, config), .Invalid_Config)
+		testing.expect_value(t, async.offload_init(&p, config), async.Error(async.General_Error.Invalid_Config))
 	}
 
 	work := new_work(allocator, &counts)
 	notice := async.Offload_Notification{&counts, wake_count, drop_notice}
 	_, error := async.offload_submit(&p, &work, &notice)
-	testing.expect_value(t, error, .Not_Initialized)
-	assert(async.offload_init(&p, {workers = 1, capacity = 1, allocator = allocator}) == .None)
-	testing.expect_value(t, async.offload_init(&p, {workers = 1, capacity = 1}), .Already_Initialized)
-	testing.expect_value(t, async.offload_join(&p), .Busy)
+	testing.expect_value(t, error, async.Error(.Not_Initialized))
+	assert(async.offload_init(&p, {workers = 1, capacity = 1, allocator = allocator}) == nil)
+	testing.expect_value(t, async.offload_init(&p, {workers = 1, capacity = 1}), async.Error(async.General_Error.Already_Initialized))
+	testing.expect_value(t, async.offload_join(&p), async.Error(.Wrong_Phase))
 	_, error = async.offload_submit(&p, &work, &notice, time.tick_add(time.tick_now(), -time.Second))
-	testing.expect_value(t, error, .Expired)
+	testing.expect_value(t, error, async.Error(.Deadline_Exceeded))
 	testing.expect(t, work.data != nil && notice.data == &counts)
 	work.run = proc(_: rawptr, _: async.Offload_Work_Context) -> bool {
 		return false
 	}
 
 	handle, accepted := async.offload_submit(&p, &work, &notice)
-	assert(accepted == .None)
+	assert(accepted == nil)
 	view := wait_result(handle)
 	testing.expect_value(t, view.outcome, .Failed)
 	testing.expect_value(t, view.data, nil)
-	assert(async.offload_release(&handle) == .None)
+	assert(async.offload_release(&handle) == nil)
 	async.offload_shutdown(&p)
 	work = new_work(allocator, &counts)
 	notice = {&counts, wake_count, drop_notice}
 	_, error = async.offload_submit(&p, &work, &notice)
-	testing.expect_value(t, error, .Stopped)
+	testing.expect_value(t, error, async.Error(.Handle_Closed))
 	testing.expect(t, work.data != nil && notice.data == &counts)
 	work.drop(work.data)
 	notice.drop(notice.data)
-	assert(async.offload_join(&p) == .None)
-	assert(async.offload_destroy(&p) == .None)
+	assert(async.offload_join(&p) == nil)
+	assert(async.offload_destroy(&p) == nil)
 	testing.expect_value(t, counts.drops, 2)
 	testing.expect_value(t, counts.notice_drops, 2)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
@@ -627,8 +627,8 @@ saturated_lane_does_not_consume_another_lanes_workers_or_slots :: proc(t: ^testi
 	busy, cheap: async.Offload_Pool
 	counts: [5]Counts
 	entered, proceed: sync.Sema
-	assert(async.offload_init(&busy, {workers = 2, capacity = 4, allocator = allocator}) == .None)
-	assert(async.offload_init(&cheap, {workers = 1, capacity = 1, allocator = allocator}) == .None)
+	assert(async.offload_init(&busy, {workers = 2, capacity = 4, allocator = allocator}) == nil)
+	assert(async.offload_init(&cheap, {workers = 1, capacity = 1, allocator = allocator}) == nil)
 	handles: [4]async.Offload_Handle
 
 	for i in 0 ..< 4 {
@@ -637,7 +637,7 @@ saturated_lane_does_not_consume_another_lanes_workers_or_slots :: proc(t: ^testi
 		data := cast(^Payload)work.data
 		data.entered, data.proceed = &entered, &proceed
 		handle, error := async.offload_submit(&busy, &work)
-		assert(error == .None)
+		assert(error == nil)
 		handles[i] = handle
 	}
 
@@ -650,14 +650,14 @@ saturated_lane_does_not_consume_another_lanes_workers_or_slots :: proc(t: ^testi
 	work := new_work(allocator, &counts[4])
 	notice := async.Offload_Notification{&counts[4], wake_count, drop_notice}
 	_, full := async.offload_submit(&busy, &work, &notice)
-	testing.expect_value(t, full, .Full)
+	testing.expect_value(t, full, async.Error(.Capacity))
 	testing.expect(t, work.data != nil && notice.data != nil)
 
 	for _ in 0 ..< 128 {
 		handle, error := async.offload_submit(&cheap, &work)
-		assert(error == .None)
+		assert(error == nil)
 		testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
-		assert(async.offload_release(&handle) == .None)
+		assert(async.offload_release(&handle) == nil)
 		work = new_work(allocator, &counts[4])
 	}
 
@@ -666,16 +666,16 @@ saturated_lane_does_not_consume_another_lanes_workers_or_slots :: proc(t: ^testi
 	testing.expect_value(t, intrinsics.atomic_load(&counts[4].runs), 128)
 	async.offload_shutdown(&busy)
 	for &handle in handles {
-		assert(async.offload_release(&handle) == .None)
+		assert(async.offload_release(&handle) == nil)
 	}
 	for _ in 0 ..< 2 {
 		sync.post(&proceed)
 	}
-	assert(async.offload_join(&busy) == .None)
-	assert(async.offload_destroy(&busy) == .None)
+	assert(async.offload_join(&busy) == nil)
+	assert(async.offload_destroy(&busy) == nil)
 	async.offload_shutdown(&cheap)
-	assert(async.offload_join(&cheap) == .None)
-	assert(async.offload_destroy(&cheap) == .None)
+	assert(async.offload_join(&cheap) == nil)
+	assert(async.offload_destroy(&cheap) == nil)
 	for &count in counts[:4] {
 		testing.expect_value(t, count.drops, 1)
 	}
@@ -693,28 +693,28 @@ last_generation_retires_slot_instead_of_reusing_a_stale_identity :: proc(t: ^tes
 	allocator := mem.tracking_allocator(&track)
 	counts: Counts
 	lane: async.Offload_Pool
-	assert(async.offload_init(&lane, {workers = 1, capacity = 1, allocator = allocator}) == .None)
+	assert(async.offload_init(&lane, {workers = 1, capacity = 1, allocator = allocator}) == nil)
 	// Boundary injection into an idle slot avoids 2^64 submissions. This is
 	// test-only inspection of pool storage, never a supported host operation.
 	lane._slots[0].generation = max(u64) - 1
 	work := new_work(allocator, &counts)
 	handle, error := async.offload_submit(&lane, &work)
-	assert(error == .None)
+	assert(error == nil)
 	testing.expect_value(t, handle._generation, max(u64))
 	testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
 	alias := handle
-	assert(async.offload_release(&handle) == .None)
+	assert(async.offload_release(&handle) == nil)
 	testing.expect_value(t, async.offload_stats(&lane).retired, 1)
 	work = new_work(allocator, &counts)
 	_, error = async.offload_submit(&lane, &work)
-	testing.expect_value(t, error, .Full)
+	testing.expect_value(t, error, async.Error(.Capacity))
 	testing.expect(t, work.data != nil)
 	_, error = async.offload_poll(alias)
-	testing.expect_value(t, error, .Invalid_Handle)
+	testing.expect_value(t, error, async.Error(.Not_Initialized))
 	work.drop(work.data)
 	async.offload_shutdown(&lane)
-	assert(async.offload_join(&lane) == .None)
-	assert(async.offload_destroy(&lane) == .None)
+	assert(async.offload_join(&lane) == nil)
+	assert(async.offload_destroy(&lane) == nil)
 	testing.expect_value(t, counts.runs, 1)
 	testing.expect_value(t, counts.drops, 2)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
@@ -747,7 +747,7 @@ resource_fixture_init :: proc(f: ^Resource_Fixture, jobs: u64 = 1) {
 	assert(error == .None)
 
 	for &lane in f.lanes {
-		assert(async.offload_init_scoped(&lane, {workers = 1, capacity = 2, allocator = f.allocator}, scope) == .None)
+		assert(async.offload_init_scoped(&lane, {workers = 1, capacity = 2, allocator = f.allocator}, scope) == nil)
 	}
 
 	f.metadata.target = &f.lanes[0]
@@ -775,8 +775,8 @@ resource_fixture_finish :: proc(t: ^testing.T, f: ^Resource_Fixture) {
 
 	for &lane in f.lanes {
 		async.offload_shutdown(&lane)
-		assert(async.offload_join(&lane) == .None)
-		assert(async.offload_destroy(&lane) == .None)
+		assert(async.offload_join(&lane) == nil)
+		assert(async.offload_destroy(&lane) == nil)
 	}
 
 	release_original_scopes(f)
@@ -798,36 +798,36 @@ shared_job_budget_survives_owner_cancel_and_bounds_other_lanes :: proc(t: ^testi
 	data.entered, data.proceed = &f.entered, &f.proceed
 	bytes := u64(size_of(Payload))
 	handle, error := async.offload_submit_scoped(&f.lanes[0], &work, nil, {}, f.first, bytes)
-	assert(error == .None)
+	assert(error == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&f.entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	testing.expect_value(t, resource_usage(f.observer), budget.Usage{bytes = bytes, jobs = 1, running = 1})
 	next := new_work(f.allocator, &f.counts[1])
 	notice := async.Offload_Notification{&f.counts[1], wake_count, drop_notice}
 	_, error = async.offload_submit_scoped(&f.lanes[1], &next, &notice, {}, f.second, bytes)
-	testing.expect_value(t, error, .Resource_Limit)
+	testing.expect_value(t, error, async.Error(.Capacity))
 	testing.expect(t, next.data != nil && notice.data != nil)
 	testing.expect_value(t, async.offload_stats(&f.lanes[1]).retained, 0)
-	assert(async.offload_release(&handle) == .None)
+	assert(async.offload_release(&handle) == nil)
 	release_original_scopes(&f)
 	testing.expect_value(t, resource_usage(f.observer), budget.Usage{bytes = bytes, jobs = 1, running = 1})
 	testing.expect_value(t, f.counts[0].drops, 0)
 	sync.post(&f.proceed)
 	async.offload_shutdown(&f.lanes[0])
-	assert(async.offload_join(&f.lanes[0]) == .None)
+	assert(async.offload_join(&f.lanes[0]) == nil)
 	testing.expect_value(t, resource_usage(f.observer), budget.Usage{})
 	callbacks := sync.atomic_load(&f.metadata.free_calls)
 	testing.expect(t, callbacks > 0)
 	handle, error = async.offload_submit_scoped(&f.lanes[1], &next, &notice, {}, {}, bytes)
-	assert(error == .None)
+	assert(error == nil)
 	testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
 	testing.expect_value(t, resource_usage(f.observer), budget.Usage{bytes = bytes, jobs = 1, held = 1})
-	assert(async.offload_release(&handle) == .None)
+	assert(async.offload_release(&handle) == nil)
 	resource_fixture_finish(t, &f)
 }
 
 @(test)
 resource_rejection_preserves_source_and_cannot_escape_pool_hierarchy :: proc(t: ^testing.T) {
-	legacy_init: proc(_: ^async.Offload_Pool, _: async.Offload_Config) -> async.Offload_Error = async.offload_init
+	legacy_init: proc(_: ^async.Offload_Pool, _: async.Offload_Config) -> async.Error = async.offload_init
 	legacy_submit: proc(
 			_: ^async.Offload_Pool,
 			_: ^async.Offload_Work,
@@ -835,7 +835,7 @@ resource_rejection_preserves_source_and_cannot_escape_pool_hierarchy :: proc(t: 
 			_: time.Tick,
 		) -> (
 			async.Offload_Handle,
-			async.Offload_Error,
+			async.Error,
 		) =
 		async.offload_submit
 	testing.expect(t, legacy_init != nil && legacy_submit != nil)
@@ -846,16 +846,16 @@ resource_rejection_preserves_source_and_cannot_escape_pool_hierarchy :: proc(t: 
 	work := new_work(f.allocator, &f.counts[0])
 	notice := async.Offload_Notification{&f.counts[0], wake_count, drop_notice}
 	_, rejected := async.offload_submit_scoped(&f.lanes[0], &work, &notice, {}, other_root)
-	testing.expect_value(t, rejected, .Invalid_Resources)
+	testing.expect_value(t, rejected, async.Error(async.General_Error.Invalid_Config))
 	testing.expect(t, work.data != nil && notice.data != nil)
 	testing.expect_value(t, resource_usage(f.observer), budget.Usage{})
 	testing.expect_value(t, resource_usage(other_root), budget.Usage{})
 	assert(budget.close(f.first) == .None)
 	_, rejected = async.offload_submit_scoped(&f.lanes[0], &work, &notice, {}, f.first)
-	testing.expect_value(t, rejected, .Resources_Closed)
+	testing.expect_value(t, rejected, async.Error(.Capacity))
 	testing.expect(t, work.data != nil && notice.data != nil)
 	_, rejected = async.offload_submit_scoped(&f.lanes[0], &work, &notice, {}, f.second, 64 * 1024 + 1)
-	testing.expect_value(t, rejected, .Resource_Limit)
+	testing.expect_value(t, rejected, async.Error(.Capacity))
 	testing.expect(t, work.data != nil && notice.data != nil)
 	work.drop(work.data)
 	notice.drop(notice.data)
@@ -905,11 +905,11 @@ queued_and_running_charges_persist_through_closed_scope_shutdown :: proc(t: ^tes
 	data := cast(^Payload)work.data
 	data.entered, data.proceed = &f.entered, &f.proceed
 	first, error := async.offload_submit_scoped(&f.lanes[0], &work, nil, {}, f.first, bytes)
-	assert(error == .None)
+	assert(error == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&f.entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	next := new_work(f.allocator, &f.counts[1])
 	second, queued := async.offload_submit_scoped(&f.lanes[0], &next, nil, {}, f.second, bytes)
-	assert(queued == .None)
+	assert(queued == nil)
 	testing.expect_value(
 		t,
 		resource_usage(f.observer),
@@ -917,8 +917,8 @@ queued_and_running_charges_persist_through_closed_scope_shutdown :: proc(t: ^tes
 	)
 	assert(budget.close(f.observer) == .None)
 	async.offload_shutdown(&f.lanes[0])
-	assert(async.offload_release(&first) == .None)
-	assert(async.offload_release(&second) == .None)
+	assert(async.offload_release(&first) == nil)
+	assert(async.offload_release(&second) == nil)
 	release_original_scopes(&f)
 	testing.expect_value(
 		t,
@@ -926,7 +926,7 @@ queued_and_running_charges_persist_through_closed_scope_shutdown :: proc(t: ^tes
 		budget.Usage{bytes = 2 * bytes, jobs = 2, queued = 1, running = 1},
 	)
 	sync.post(&f.proceed)
-	assert(async.offload_join(&f.lanes[0]) == .None)
+	assert(async.offload_join(&f.lanes[0]) == nil)
 	testing.expect_value(t, resource_usage(f.observer), budget.Usage{})
 	testing.expect_value(t, f.counts[1].runs, 0)
 	testing.expect_value(t, f.counts[0].drops, 1)
@@ -949,7 +949,7 @@ resource_owner_is_not_leaked_on_partial_pool_initialization :: proc(t: ^testing.
 		state := Fail_Allocator{backing, 0, fail_at}
 		p: async.Offload_Pool
 		error := async.offload_init_scoped(&p, {workers = 2, capacity = 3, allocator = {fail_allocation, &state}}, scope)
-		expected: async.Offload_Error = .Allocation_Failed if fail_at <= 4 else .Thread_Failed
+		expected: async.Error = mem.Allocator_Error.Out_Of_Memory if fail_at <= 4 else async.General_Error.Thread_Creation_Failed
 		testing.expect_value(t, error, expected)
 		testing.expect_value(t, track.current_memory_allocated, initial)
 	}
@@ -979,17 +979,17 @@ job_temporary_arena_is_charged_until_actual_call_return :: proc(t: ^testing.T) {
 	data.entered, data.proceed = &f.entered, &f.proceed
 	bytes := u64(size_of(Payload))
 	handle, error := async.offload_submit_scoped(&f.lanes[0], &work, nil, {}, f.first, bytes)
-	assert(error == .None)
+	assert(error == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&f.entered, OFFLOAD_HANG_GUARD), "entered was posted")
 	usage := resource_usage(f.observer)
 	testing.expect(t, usage.bytes > bytes)
 	testing.expect_value(t, usage.running, u64(1))
-	assert(async.offload_release(&handle) == .None)
+	assert(async.offload_release(&handle) == nil)
 	testing.expect_value(t, resource_usage(f.observer), usage)
 	assert(budget.close(f.first) == .None)
 	sync.post(&f.proceed)
 	async.offload_shutdown(&f.lanes[0])
-	assert(async.offload_join(&f.lanes[0]) == .None)
+	assert(async.offload_join(&f.lanes[0]) == nil)
 	testing.expect_value(t, resource_usage(f.observer), budget.Usage{})
 	resource_fixture_finish(t, &f)
 }
@@ -1024,7 +1024,7 @@ implicit_scoped_result_allocator_survives_call_and_scope_owner_retirement :: pro
 	work := async.Offload_Work{result, scoped_result_run, scoped_result_drop}
 	bytes := u64(size_of(Scoped_Result))
 	handle, error := async.offload_submit_scoped(&f.lanes[0], &work, nil, {}, f.first, bytes)
-	assert(error == .None)
+	assert(error == nil)
 	testing.expect_value(t, wait_result(handle).outcome, .Succeeded)
 	release_original_scopes(&f)
 	info, valid := budget.allocation_info(result.allocator, raw_data(result.bytes))
@@ -1035,7 +1035,7 @@ implicit_scoped_result_allocator_survives_call_and_scope_owner_retirement :: pro
 		resource_usage(f.observer),
 		budget.Usage{bytes = bytes + info.backing_bytes, jobs = 1, held = 1},
 	)
-	assert(async.offload_release(&handle) == .None)
+	assert(async.offload_release(&handle) == nil)
 	resource_fixture_finish(t, &f)
 }
 
@@ -1066,12 +1066,12 @@ stress_producer :: proc(state: ^Stress) {
 		for {
 			handle, error := async.offload_submit(state.lane, &work, &notice)
 
-			if error == .Full {
+			if error == .Capacity {
 				thread.yield()
 				continue
 			}
 
-			if error == .Stopped {
+			if error == .Handle_Closed {
 				assert(work.data != nil && notice.data != nil)
 				work.drop(work.data)
 				notice.drop(notice.data)
@@ -1079,13 +1079,13 @@ stress_producer :: proc(state: ^Stress) {
 				break
 			}
 
-			assert(error == .None && work.data == nil && notice.data == nil)
+			assert(error == nil && work.data == nil && notice.data == nil)
 			intrinsics.atomic_add(&state.accepted, 1)
 			if index % 2 == 0 {
-				assert(async.offload_cancel(handle) == .None)
+				assert(async.offload_cancel(handle) == nil)
 			}
 			view, polled := async.offload_poll(handle)
-			assert(polled == .None)
+			assert(polled == nil)
 
 			if view.outcome == .Succeeded {
 				assert(view.data != nil && (cast(^Payload)view.data).result == 42)
@@ -1093,7 +1093,7 @@ stress_producer :: proc(state: ^Stress) {
 				assert(view.data == nil)
 			}
 
-			assert(async.offload_release(&handle) == .None)
+			assert(async.offload_release(&handle) == nil)
 			break
 		}
 	}
@@ -1107,7 +1107,7 @@ concurrent_admission_cancellation_and_shutdown_dispose_every_source_once :: proc
 	defer mem.tracking_allocator_destroy(&track)
 	allocator := mem.tracking_allocator(&track)
 	lane: async.Offload_Pool
-	assert(async.offload_init(&lane, {workers = 3, capacity = 16, allocator = allocator}) == .None)
+	assert(async.offload_init(&lane, {workers = 3, capacity = 16, allocator = allocator}) == nil)
 	state := Stress {
 		lane      = &lane,
 		allocator = allocator,
@@ -1134,7 +1134,7 @@ concurrent_admission_cancellation_and_shutdown_dispose_every_source_once :: proc
 		thread.destroy(producer)
 	}
 
-	assert(async.offload_join(&lane) == .None)
+	assert(async.offload_join(&lane) == nil)
 	stats := async.offload_stats(&lane)
 	testing.expect_value(t, state.accepted + state.rejected, len(producers) * STRESS_SUBMITS)
 	testing.expect(t, state.accepted >= 64 && state.rejected > 0)
@@ -1145,7 +1145,7 @@ concurrent_admission_cancellation_and_shutdown_dispose_every_source_once :: proc
 	testing.expect_value(t, state.counts.notice_drops, len(producers) * STRESS_SUBMITS)
 	testing.expect_value(t, stats.notifications, u64(state.counts.wakes))
 	testing.expect(t, state.counts.runs <= state.accepted)
-	assert(async.offload_destroy(&lane) == .None)
+	assert(async.offload_destroy(&lane) == nil)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
@@ -1187,10 +1187,10 @@ destroy_refuses_while_shutdown_walks :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, OFFLOAD_FAIL_TIMEOUT)
 	state: Walk_Race
 	p: async.Offload_Pool
-	assert(async.offload_init(&p, {workers = 1, capacity = async.OFFLOAD_MAX_CAPACITY}) == .None)
+	assert(async.offload_init(&p, {workers = 1, capacity = async.OFFLOAD_MAX_CAPACITY}) == nil)
 	blocker_work := async.Offload_Work{&state, walk_race_blocker_run, walk_race_noop}
 	blocker, error := async.offload_submit(&p, &blocker_work)
-	assert(error == .None)
+	assert(error == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&state.started, OFFLOAD_HANG_GUARD), "started was posted")
 
 	// Queued behind the blocker, the target sits early in the walk; its
@@ -1198,24 +1198,24 @@ destroy_refuses_while_shutdown_walks :: proc(t: ^testing.T) {
 	target_work := async.Offload_Work{&state, walk_race_blocker_run, walk_race_noop}
 	notice := async.Offload_Notification{&state, walk_race_wake, walk_race_drop}
 	target, target_error := async.offload_submit(&p, &target_work, &notice)
-	assert(target_error == .None)
+	assert(target_error == nil)
 	walker := thread.create_and_start_with_poly_data(&p, walk_race_shutdown)
 	assert(walker != nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&state.entered, OFFLOAD_HANG_GUARD), "entered was posted")
-	assert(async.offload_release(&target) == .None)
+	assert(async.offload_release(&target) == nil)
 	sync.post(&state.release_blocker)
-	assert(async.offload_release(&blocker) == .None)
-	testing.expect_value(t, async.offload_join(&p), async.Offload_Error.None)
+	assert(async.offload_release(&blocker) == nil)
+	testing.expect_value(t, async.offload_join(&p), nil)
 	sync.post(&state.proceed)
 	testing.expect(t, sync.sema_wait_with_timeout(&state.dropped, OFFLOAD_HANG_GUARD), "dropped was posted")
 
 	result := async.offload_destroy(&p)
-	for result == .Busy {
+	for result == .Wrong_Phase {
 		thread.yield()
 		result = async.offload_destroy(&p)
 	}
 
-	testing.expect_value(t, result, async.Offload_Error.None)
+	testing.expect_value(t, result, nil)
 	thread.join(walker)
 	thread.destroy(walker)
 	testing.expectf(t, intrinsics.atomic_load(&state.stuck) == 0, "a blocked work waited out the hang guard: %d", intrinsics.atomic_load(&state.stuck))

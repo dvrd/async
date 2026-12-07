@@ -167,23 +167,28 @@ offload_submit_deferred :: proc(
 	unmanaged_bytes: u64 = 0,
 ) -> (
 	Offload_Handle,
-	Offload_Error,
+	Error,
 ) {
 	if d == nil || d._state == nil {
-		return {}, .Invalid_Config
+		return {}, General_Error.Invalid_Config
 	}
 
 	producer, produced := deferred_producer(d)
 
 	if produced != nil {
-		return {}, .Invalid_Config
+		return {}, General_Error.Invalid_Config
 	}
 
 	box, allocation := new(Deferred_Producer, runtime.heap_allocator())
 
 	if allocation != nil || box == nil {
 		deferred_producer_release(&producer)
-		return {}, .Allocation_Failed
+
+		if allocation == nil {
+			return {}, runtime.Allocator_Error.Out_Of_Memory
+		}
+
+		return {}, allocation
 	}
 
 	box^ = producer
@@ -201,13 +206,13 @@ offload_submit_deferred :: proc(
 		scope,
 		unmanaged_bytes,
 	)
-	if error != .None {
+	if error != nil {
 		// A rejected submission leaves the notification with the caller.
 		deferred_notification_drop(box)
 		return {}, error
 	}
 
-	return handle, .None
+	return handle, nil
 }
 
 deferred_notification_wake :: proc(data: rawptr) {

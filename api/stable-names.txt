@@ -58,7 +58,6 @@ HTTP_Status
 HTTP_URL
 Handler
 Offload_Config
-Offload_Error
 Offload_Handle
 Offload_Notification
 Offload_Outcome

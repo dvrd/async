@@ -158,7 +158,7 @@ root_aliases_the_budget_owned_signal_and_offload_names :: proc(t: ^testing.T) {
 	work: Offload_Work = Offload_Work{}
 	notice: Offload_Notification = Offload_Notification{}
 	context_view: Offload_Work_Context = Offload_Work_Context{}
-	offload_failure: Offload_Error = Offload_Error.None
+	offload_failure: Error = nil
 	_, _, _, _, _ = handle, work, notice, context_view, offload_failure
 	testing.expect(t, pool == nil)
 	_ = offload_cancel == offload_cancel
