@@ -2,6 +2,7 @@ package websocket
 
 import "core:encoding/base64"
 import "core:fmt"
+import "core:log"
 import "core:strings"
 import "core:testing"
 import "shared:async/http"
@@ -526,4 +527,198 @@ upgrade_response_headers_validate_takes_any_2xx_for_extended_connect :: proc(t: 
 		_, error := upgrade_response_headers_validate(status, nil, key, nil, false)
 		testing.expectf(t, error == .Invalid_Status, "HTTP/1.1 %d: %v", status, error)
 	}
+}
+
+// Applies one of the five mutations of the pattern to input in place: it
+// stays as it is, one bit flips, one byte is overwritten, it is truncated, or
+// it becomes noise of a random length. The result reports whether it was
+// changed.
+fuzz_mutate_bytes :: proc(state: ^u64, input: []u8) -> (out: []u8, mutated: bool) {
+	out = input
+	if len(input) == 0 do return
+	switch fuzz_next(state) % 5 {
+	case 0:
+		return input, false
+	case 1:
+		input[fuzz_next(state) % u64(len(input))] ~= u8(1) << (fuzz_next(state) % 8)
+	case 2:
+		input[fuzz_next(state) % u64(len(input))] = u8(fuzz_next(state))
+	case 3:
+		out = input[:fuzz_next(state) % u64(len(input) + 1)]
+	case:
+		for i in 0 ..< len(input) {
+			input[i] = u8(fuzz_next(state))
+		}
+		out = input[:fuzz_next(state) % u64(len(input) + 1)]
+	}
+	return out, true
+}
+
+// Copies value into storage and applies up to three flips, insertions,
+// truncations and overwrites, some with the punctuation of header values.
+fuzz_mutate_text :: proc(state: ^u64, value: string, storage: []u8) -> string {
+	length := min(len(value), len(storage))
+	copy(storage[:length], value[:length])
+
+	for _ in 0 ..< int(fuzz_next(state) % 4) {
+		punctuation := [16]u8{'"', '=', ';', ',', ':', '[', ']', '\\', '\t', ' ', '.', '*', 'q', '0', '1', 0}
+		switch fuzz_next(state) % 5 {
+		case 0:
+			if length > 0 {
+				storage[fuzz_next(state) % u64(length)] ~= u8(1) << (fuzz_next(state) % 8)
+			}
+		case 1:
+			if length < len(storage) {
+				at := int(fuzz_next(state) % u64(length + 1))
+				copy(storage[at + 1:length + 1], storage[at:length])
+				storage[at] = punctuation[fuzz_next(state) % 16]
+				length += 1
+			}
+		case 2:
+			if length > 0 {
+				length -= 1 + int(fuzz_next(state) % u64(min(length, 6)))
+			}
+		case 3:
+			if length > 0 {
+				storage[fuzz_next(state) % u64(length)] = punctuation[fuzz_next(state) % 16]
+			}
+		case:
+			if length > 0 {
+				storage[fuzz_next(state) % u64(length)] = u8(fuzz_next(state))
+			}
+		}
+	}
+
+	return string(storage[:length])
+}
+
+// Whether inner lies inside outer's memory (an empty inner always does).
+fuzz_text_inside :: proc(inner, outer: string) -> bool {
+	if len(inner) == 0 do return true
+	start := uintptr(raw_data(inner))
+	base := uintptr(raw_data(outer))
+	return start >= base && start + uintptr(len(inner)) <= base + uintptr(len(outer))
+}
+
+// Fixed seed, bounded rounds: valid 101 responses (with and without a
+// subprotocol, with frame bytes after the head), then flipped, overwritten,
+// truncated and noise copies. The validator must return an error and consume
+// nothing, or consume 1 to len(src) bytes ending a head, with the
+// subprotocol inside the input; the unmutated seed must validate and consume
+// its head.
+@(test)
+upgrade_response_validate_survives_mutated_and_random_responses :: proc(t: ^testing.T) {
+	state := u64(0xbf58476d1ce4e5b9)
+	key := [16]u8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	accept := upgrade_accept(key)
+	offered := []string{"chat", "superchat"}
+	accepted := 0
+
+	for _ in 0 ..< FUZZ_ROUNDS {
+		storage: [512]u8
+		protocol := fuzz_next(&state) % 3
+		connection := "Upgrade" if fuzz_next(&state) % 2 == 0 else "keep-alive, Upgrade"
+		head := fmt.bprintf(
+			storage[:],
+			"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: %s\r\nSec-WebSocket-Accept: %s\r\n",
+			connection,
+			string(accept[:]),
+		)
+		length := len(head)
+		if protocol == 1 do length += len(fmt.bprintf(storage[length:], "Sec-WebSocket-Protocol: chat\r\n"))
+		if protocol == 2 do length += len(fmt.bprintf(storage[length:], "Sec-WebSocket-Protocol: superchat\r\n"))
+		length += copy(storage[length:], "\r\n")
+		head_size := length
+		if fuzz_next(&state) % 2 == 0 {
+			storage[length], storage[length + 1] = 0x81, 0x00
+			length += 2
+		}
+
+		input, mutated := fuzz_mutate_bytes(&state, storage[:length])
+		response, consumed, err := upgrade_response_validate(input, key, offered)
+		if !mutated {
+			testing.expect_value(t, err, Upgrade_Error.None)
+			testing.expect_value(t, consumed, head_size)
+		}
+
+		if err != .None {
+			testing.expect_value(t, consumed, 0)
+			continue
+		}
+
+		accepted += 1
+		testing.expect(t, consumed > 0 && consumed <= len(input))
+		testing.expect(t, string(input[consumed - 4:consumed]) == "\r\n\r\n")
+		testing.expect(t, fuzz_text_inside(response.subprotocol, string(input)))
+	}
+
+	log.infof("upgrade_response_validate: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
+}
+
+// Fixed seed, bounded rounds: the request headers of RFC 6455 section 1.3
+// (and an HTTP/1.1 variant with the draft Sec-WebSocket-Origin), each field
+// name and value flipped, inserted into, truncated or overwritten, the
+// method and version too. The validator must return an error, or a request
+// whose key, origin and subprotocols lie inside the header values, whose
+// subprotocol count fits the offered slice and whose version is 13, 8 or 7;
+// the unmutated seed must validate.
+@(test)
+upgrade_request_validate_survives_mutated_and_random_requests :: proc(t: ^testing.T) {
+	state := u64(0x94d049bb133111eb)
+	accepted := 0
+	versions := [3]string{"13", "8", "7"}
+
+	for round in 0 ..< FUZZ_ROUNDS {
+		seed := upgrade_sample_headers()
+		seed[6].value = versions[round % 3]
+		if round % 3 != 0 do seed[4].name = "Sec-WebSocket-Origin"
+		headers := seed
+		text: [len(seed) * 2 + 2][96]u8
+		mutate_all := fuzz_next(&state) % 4 != 0
+		for header, i in seed {
+			if mutate_all && fuzz_next(&state) % 3 == 0 {
+				headers[i].name = fuzz_mutate_text(&state, header.name, text[2 * i][:])
+				headers[i].value = fuzz_mutate_text(&state, header.value, text[2 * i + 1][:])
+			}
+		}
+
+		count := len(headers)
+		if mutate_all && fuzz_next(&state) % 8 == 0 do count = int(fuzz_next(&state) % u64(len(headers) + 1))
+		method, version := "GET", "HTTP/1.1"
+		if mutate_all && fuzz_next(&state) % 16 == 0 {
+			method = fuzz_mutate_text(&state, method, text[len(seed) * 2][:])
+			version = fuzz_mutate_text(&state, version, text[len(seed) * 2 + 1][:])
+		}
+
+		unchanged := count == len(headers) && method == "GET" && version == "HTTP/1.1"
+		for header, i in seed {
+			unchanged &&= header == headers[i]
+		}
+
+		offered: [4]string
+		request, err := upgrade_request_validate(method, version, headers[:count], offered[:])
+		if unchanged do testing.expect_value(t, err, Upgrade_Error.None)
+		if err == .None {
+			accepted += 1
+			testing.expect(t, request.version == 13 || request.version == 8 || request.version == 7)
+			testing.expect(t, len(request.subprotocols) <= len(offered))
+			testing.expect(t, headers_contain(request.key, headers[:count]))
+			testing.expect(t, headers_contain(request.origin, headers[:count]))
+			for protocol in request.subprotocols {
+				testing.expect(t, headers_contain(protocol, headers[:count]))
+			}
+		}
+	}
+
+	testing.expectf(t, accepted > FUZZ_ROUNDS / 20, "too few mutated requests stayed valid: %d", accepted)
+	log.infof("upgrade_request_validate: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
+}
+
+// Whether value lies inside the value of one of the headers.
+headers_contain :: proc(value: string, headers: []http.Header) -> bool {
+	for header in headers {
+		if fuzz_text_inside(value, header.value) do return true
+	}
+
+	return false
 }
