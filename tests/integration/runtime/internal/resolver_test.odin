@@ -28,9 +28,16 @@ dns_socket_generations_close_exactly_once_without_heap :: proc(t: ^testing.T) {
 		}
 
 		assert(register(&r, &task) == nil)
+		// A nameserver that never answers: a socket of the test's own, on a port
+		// it was given, not a fixed one another program may hold.
+		silent, silent_ok := dns_fake_open()
+		if !silent_ok {
+			testing.fail_now(t, "no silent nameserver")
+		}
+		defer net.close(silent.socket)
 		s: DNS_Test_State
 		config := DNS_Config {
-			nameservers     = []net.Endpoint{{net.IP4_Loopback, 53001}},
+			nameservers     = []net.Endpoint{silent.endpoint},
 			ids             = s.ids[:],
 			max_queries     = 4,
 			rounds          = 1,
@@ -87,9 +94,18 @@ dns_open_failure_that_is_not_the_servers_ends_the_query :: proc(t: ^testing.T) {
 		}
 
 		assert(register(&r, &task) == nil)
+		// Nameservers that never answer: sockets of the test's own, on ports it
+		// was given, not fixed ones another program may hold.
+		silent, silent_ok := dns_fake_open()
+		other, other_ok := dns_fake_open()
+		if !silent_ok || !other_ok {
+			testing.fail_now(t, "no silent nameservers")
+		}
+		defer net.close(silent.socket)
+		defer net.close(other.socket)
 		s: DNS_Test_State
 		config := DNS_Config {
-			nameservers     = []net.Endpoint{{net.IP4_Loopback, 53001}, {net.IP4_Loopback, 53002}},
+			nameservers     = []net.Endpoint{silent.endpoint, other.endpoint},
 			ids             = s.ids[:],
 			max_queries     = 4,
 			rounds          = 1,
@@ -128,9 +144,16 @@ dns_no_slot_after_one_family_resolved_ends_that_family_alone :: proc(t: ^testing
 		}
 
 		assert(register(&r, &task) == nil)
+		// A nameserver that never answers: a socket of the test's own, on a port
+		// it was given, not a fixed one another program may hold.
+		silent, silent_ok := dns_fake_open()
+		if !silent_ok {
+			testing.fail_now(t, "no silent nameserver")
+		}
+		defer net.close(silent.socket)
 		s: DNS_Test_State
 		config := DNS_Config {
-			nameservers     = []net.Endpoint{{net.IP4_Loopback, 53001}},
+			nameservers     = []net.Endpoint{silent.endpoint},
 			ids             = s.ids[:],
 			max_queries     = 4,
 			rounds          = 1,
@@ -401,7 +424,7 @@ dns_run_begin :: proc(
 		resolution_delay = delay,
 	}
 	work := DNS_Workspace{s.tx[:], s.rx[:], s.aliases[:], s.results[:]}
-	e := begin_dns(&s.runtime, &s.task, &s.q, "test.invalid", 443, family, config, work, deadline_after(&s.runtime, 5 * time.Second))
+	e := begin_dns(&s.runtime, &s.task, &s.q, "test.invalid", 443, family, config, work, deadline_after(&s.runtime, time.Hour))
 	assert(e.status == .Success)
 	wake(&s.runtime, &s.task)
 	start(&s.runtime)
@@ -429,7 +452,7 @@ dns_run_questions :: proc(s: ^DNS_Run, a, aaaa: ^DNS_Fake_Question) -> bool {
 
 dns_run_wait :: proc(s: ^DNS_Run) {
 	start := time.tick_now()
-	for intrinsics.atomic_load(&s.done) == 0 && time.tick_since(start) < 4 * time.Second {
+	for intrinsics.atomic_load(&s.done) == 0 && time.tick_since(start) < 60 * time.Second {
 		thread.yield()
 	}
 	wait_idle(&s.runtime)
@@ -461,12 +484,12 @@ dns_run_results :: proc(s: ^DNS_Run) -> []net.Endpoint {
 @(test)
 dns_both_families_keep_a_when_aaaa_is_silent :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
-		testing.set_fail_timeout(t, 20 * time.Second)
+		testing.set_fail_timeout(t, 120 * time.Second)
 
 		for delay in ([]time.Duration{0, 300 * time.Millisecond}) {
 			s := new(DNS_Run)
 			defer free(s)
-			if !dns_run_begin(s, .Both_A_First, 2 * time.Second, delay) {
+			if !dns_run_begin(s, .Both_A_First, time.Minute, delay) {
 				testing.fail_now(t, "no fake nameserver")
 			}
 			a, aaaa: DNS_Fake_Question
@@ -482,8 +505,9 @@ dns_both_families_keep_a_when_aaaa_is_silent :: proc(t: ^testing.T) {
 				if len(results) == 1 {
 					testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V4, 443})
 				}
-				// The AAAA attempt timeout is 2 s.
-				testing.expectf(t, elapsed < time.Second, "finished %v after A", elapsed)
+				// The AAAA attempt timeout is a minute: waiting for it is the wrong
+				// behaviour, and the bound is a hang guard far below it.
+				testing.expectf(t, elapsed < 30 * time.Second, "finished %v after A", elapsed)
 				if delay > 0 {
 					testing.expectf(t, elapsed >= delay - 10 * time.Millisecond, "finished %v after A, before the delay", elapsed)
 				}
@@ -498,10 +522,10 @@ dns_both_families_keep_a_when_aaaa_is_silent :: proc(t: ^testing.T) {
 @(test)
 dns_both_families_keep_aaaa_when_a_is_silent :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
-		testing.set_fail_timeout(t, 20 * time.Second)
+		testing.set_fail_timeout(t, 120 * time.Second)
 		s := new(DNS_Run)
 		defer free(s)
-		if !dns_run_begin(s, .Both_A_First, 2 * time.Second) {
+		if !dns_run_begin(s, .Both_A_First, time.Minute) {
 			testing.fail_now(t, "no fake nameserver")
 		}
 		a, aaaa: DNS_Fake_Question
@@ -517,7 +541,8 @@ dns_both_families_keep_aaaa_when_a_is_silent :: proc(t: ^testing.T) {
 				testing.expect_value(t, results[0], net.Endpoint{DNS_Fake_V6, 443})
 			}
 			elapsed := time.tick_diff(answered, s.finished)
-			testing.expectf(t, elapsed < time.Second, "finished %v after AAAA", elapsed)
+			// A's attempt timeout is a minute: the bound is a hang guard below it.
+			testing.expectf(t, elapsed < 30 * time.Second, "finished %v after AAAA", elapsed)
 		}
 		dns_run_end(t, s, ok)
 	}
@@ -558,12 +583,12 @@ dns_both_families_survive_one_familys_servfail :: proc(t: ^testing.T) {
 @(test)
 dns_both_families_end_on_nxdomain :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
-		testing.set_fail_timeout(t, 20 * time.Second)
+		testing.set_fail_timeout(t, 120 * time.Second)
 
 		for a_answers in ([]bool{false, true}) {
 			s := new(DNS_Run)
 			defer free(s)
-			if !dns_run_begin(s, .Both_A_First, 2 * time.Second, time.Second) {
+			if !dns_run_begin(s, .Both_A_First, time.Minute, 10 * time.Second) {
 				testing.fail_now(t, "no fake nameserver")
 			}
 			a, aaaa: DNS_Fake_Question
@@ -578,7 +603,9 @@ dns_both_families_end_on_nxdomain :: proc(t: ^testing.T) {
 				testing.expect_value(t, s.status, DNS_Status.Name_Error)
 				testing.expect_value(t, len(dns_run_results(s)), 0)
 				elapsed := time.tick_diff(start, s.finished)
-				testing.expectf(t, elapsed < 900 * time.Millisecond, "finished %v after NXDOMAIN", elapsed)
+				// Waiting for the 10 s Resolution Delay or the attempt timeout is the
+				// wrong behaviour; the bound is half the delay.
+				testing.expectf(t, elapsed < 5 * time.Second, "finished %v after NXDOMAIN", elapsed)
 			}
 			dns_run_end(t, s, ok)
 		}
@@ -590,10 +617,10 @@ dns_both_families_end_on_nxdomain :: proc(t: ^testing.T) {
 @(test)
 dns_both_families_time_out_together :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
-		testing.set_fail_timeout(t, 20 * time.Second)
+		testing.set_fail_timeout(t, 120 * time.Second)
 		s := new(DNS_Run)
 		defer free(s)
-		if !dns_run_begin(s, .Both_AAAA_First, 300 * time.Millisecond) {
+		if !dns_run_begin(s, .Both_AAAA_First, 5 * time.Second) {
 			testing.fail_now(t, "no fake nameserver")
 		}
 		a, aaaa: DNS_Fake_Question
@@ -604,7 +631,9 @@ dns_both_families_time_out_together :: proc(t: ^testing.T) {
 			testing.expect_value(t, s.status, DNS_Status.Timeout)
 			testing.expect_value(t, len(dns_run_results(s)), 0)
 			elapsed := time.tick_diff(asked, s.finished)
-			testing.expectf(t, elapsed < 800 * time.Millisecond, "timed out %v after both questions", elapsed)
+			// Two sequential attempts would take 10 s. The attempts began just
+			// before the questions arrived, hence the margin under 5 s.
+			testing.expectf(t, elapsed >= 4500 * time.Millisecond && elapsed < 9 * time.Second, "timed out %v after both questions", elapsed)
 		}
 		dns_run_end(t, s, ok)
 	}
@@ -1026,13 +1055,13 @@ dns_connect_races_the_next_address_after_the_attempt_delay :: proc(t: ^testing.T
 }
 
 // An attempt that fails starts the next at once, even while an earlier one
-// is still pending: with a 1 s Connection Attempt Delay, a silent address, a
-// refused one and a listening one connect about 1 s after the dial began,
-// not 2 s.
+// is still pending: with a 5 s Connection Attempt Delay, a silent address, a
+// refused one and a listening one connect about 5 s after the dial began,
+// not 10 s.
 @(test)
 dns_connect_failed_attempt_starts_the_next_at_once :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
-		testing.set_fail_timeout(t, 20 * time.Second)
+		testing.set_fail_timeout(t, 120 * time.Second)
 		refusing, refusing_error := net.listen_tcp({net.IP4_Loopback, 0})
 		assert(refusing_error == nil)
 		refused, _ := net.bound_endpoint(refusing)
@@ -1047,14 +1076,14 @@ dns_connect_failed_attempt_starts_the_next_at_once :: proc(t: ^testing.T) {
 		assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 8}) == nil)
 		defer destroy(&r)
 		addresses := []net.Endpoint{{net.IP4_Address{192, 0, 2, 1}, 443}, refused, live}
-		started := dns_race_start(s, &r, .A_Only, addresses, 10 * time.Second, time.Second)
+		started := dns_race_start(s, &r, .A_Only, addresses, time.Hour, 5 * time.Second)
 		start(&r)
-		testing.expect(t, dns_race_wait(s, &r, 8 * time.Second))
+		testing.expect(t, dns_race_wait(s, &r, 60 * time.Second))
 		testing.expect_value(t, s.error.status, DNS_Status.Success)
 		testing.expect_value(t, s.dial._index, 3)
 		testing.expect_value(t, s.in_use, 1)
 		elapsed := time.tick_diff(started, s.finished)
-		testing.expectf(t, elapsed >= 900 * time.Millisecond && elapsed < 1800 * time.Millisecond, "connected %v after the dial began", elapsed)
+		testing.expectf(t, elapsed >= 4500 * time.Millisecond && elapsed < 9 * time.Second, "connected %v after the dial began", elapsed)
 		accepted, _, accept_error := net.accept_tcp(listener)
 		if accept_error == nil {
 			net.close(accepted)
@@ -1069,7 +1098,7 @@ dns_connect_failed_attempt_starts_the_next_at_once :: proc(t: ^testing.T) {
 @(test)
 dns_connect_fails_when_every_address_fails :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
-		testing.set_fail_timeout(t, 20 * time.Second)
+		testing.set_fail_timeout(t, 120 * time.Second)
 		// Ports of listeners closed again: a connect is refused.
 		addresses: [3]net.Endpoint
 		for &a in addresses {
@@ -1084,16 +1113,17 @@ dns_connect_fails_when_every_address_fails :: proc(t: ^testing.T) {
 			r: Runtime
 			assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 8}) == nil)
 			defer destroy(&r)
-			started := dns_race_start(s, &r, .A_Only, addresses[:], 10 * time.Second)
+			started := dns_race_start(s, &r, .A_Only, addresses[:], time.Hour, 10 * time.Second)
 			start(&r)
-			testing.expect(t, dns_race_wait(s, &r, 8 * time.Second))
+			testing.expect(t, dns_race_wait(s, &r, 60 * time.Second))
 			testing.expect_value(t, s.error.status, DNS_Status.Network)
 			testing.expect_value(t, s.error.cause, Error(net.Dial_Error.Refused))
 			testing.expect_value(t, s.dial._index, 3)
 			testing.expect_value(t, s.in_use, 0)
-			// Three delays would be 750 ms.
+			// Waiting a 10 s delay for each of the three would take 30 s, one for the
+			// last two 20 s.
 			elapsed := time.tick_diff(started, s.finished)
-			testing.expectf(t, elapsed < 500 * time.Millisecond, "failed %v after the dial began", elapsed)
+			testing.expectf(t, elapsed < 5 * time.Second, "failed %v after the dial began", elapsed)
 		}
 		{
 			s := new(DNS_Connect_Run)
@@ -1104,12 +1134,12 @@ dns_connect_fails_when_every_address_fails :: proc(t: ^testing.T) {
 			silent := []net.Endpoint{{net.IP4_Address{192, 0, 2, 1}, 443}, {net.IP4_Address{192, 0, 2, 2}, 443}}
 			started := dns_race_start(s, &r, .A_Only, silent, 800 * time.Millisecond)
 			start(&r)
-			testing.expect(t, dns_race_wait(s, &r, 8 * time.Second))
+			testing.expect(t, dns_race_wait(s, &r, 60 * time.Second))
 			testing.expect_value(t, s.error.status, DNS_Status.Timeout)
 			testing.expect_value(t, s.dial._index, 2)
 			testing.expect_value(t, s.in_use, 0)
 			elapsed := time.tick_diff(started, s.finished)
-			testing.expectf(t, elapsed >= 700 * time.Millisecond && elapsed < 4 * time.Second, "failed %v after the dial began", elapsed)
+			testing.expectf(t, elapsed >= 700 * time.Millisecond && elapsed < 30 * time.Second, "failed %v after the dial began", elapsed)
 		}
 	}
 }
@@ -1121,7 +1151,7 @@ dns_connect_fails_when_every_address_fails :: proc(t: ^testing.T) {
 @(test)
 dns_connect_synchronous_failure_moves_to_the_next_address :: proc(t: ^testing.T) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
-		testing.set_fail_timeout(t, 20 * time.Second)
+		testing.set_fail_timeout(t, 120 * time.Second)
 		Case :: struct {
 			bad:      net.Address,
 			loopback: net.Address,
@@ -1144,14 +1174,14 @@ dns_connect_synchronous_failure_moves_to_the_next_address :: proc(t: ^testing.T)
 			assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 8}) == nil)
 			defer destroy(&r)
 			addresses := []net.Endpoint{{c.bad, live.port}, live}
-			started := dns_race_start(s, &r, .A_Only, addresses, 10 * time.Second, 2 * time.Second)
+			started := dns_race_start(s, &r, .A_Only, addresses, time.Hour, 10 * time.Second)
 			start(&r)
-			testing.expect(t, dns_race_wait(s, &r, 8 * time.Second))
+			testing.expect(t, dns_race_wait(s, &r, 60 * time.Second))
 			testing.expectf(t, s.error.status == .Success, "%v: %v %v", c.bad, s.error.status, s.error.cause)
 			testing.expect_value(t, s.dial._index, 2)
 			testing.expect_value(t, s.in_use, 1)
 			elapsed := time.tick_diff(started, s.finished)
-			testing.expectf(t, elapsed < time.Second, "%v: connected %v after the dial began", c.bad, elapsed)
+			testing.expectf(t, elapsed < 5 * time.Second, "%v: connected %v after the dial began", c.bad, elapsed)
 			if s.error.status == .Success {
 				accepted, _, accept_error := net.accept_tcp(listener)
 				if accept_error == nil {
