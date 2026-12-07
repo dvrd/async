@@ -222,7 +222,7 @@ fetch_resume :: proc(data: rawptr) -> async.Resume_Result {
 			return .Done
 		}
 		deadline := async.deadline_after(f.runtime, FETCH_DEADLINE)
-		f.error = async.client_exchange_begin(&f.client, &f.exchange, &f.request, -1, deadline)
+		f.error = async.client_exchange_begin(&f.client, &f.exchange, &f.request, -1, {deadline = deadline})
 		f.exchanging = f.error == nil
 		f.ended = !f.exchanging
 	}

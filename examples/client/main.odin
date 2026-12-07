@@ -33,7 +33,7 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 				url    = "http://127.0.0.1:8080/hello",
 			}
 			deadline := async.deadline_after(f.runtime, 10 * time.Second)
-			f.error = async.client_exchange_begin(&f.client, &f.exchange, &f.request, -1, deadline)
+			f.error = async.client_exchange_begin(&f.client, &f.exchange, &f.request, -1, {deadline = deadline})
 		}
 		if f.error != nil {
 			return .Done

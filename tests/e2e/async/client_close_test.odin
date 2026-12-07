@@ -669,7 +669,7 @@ cc_warm :: proc(run: ^CC_Runner, j: ^CC_Job) -> bool {
 			method = .GET,
 			url    = fmt.bprintf(j.warm_url[:], "%s:%d/warm", run.base, run.port),
 		}
-		if error := async.client_exchange_begin(&run.client, &j.warm_x, &j.warm_request, -1, async.deadline_after(run.r, 15 * time.Second)); error != nil {
+		if error := async.client_exchange_begin(&run.client, &j.warm_x, &j.warm_request, -1, {deadline = async.deadline_after(run.r, 15 * time.Second)}); error != nil {
 			cc_warm_fail(j, error)
 			return false
 		}
@@ -735,7 +735,7 @@ cc_step :: proc(run: ^CC_Runner, j: ^CC_Job) {
 		}
 		length := i64(j.upload) if j.upload > 0 && !j.chunked else -1
 		timeout := j.timeout if j.timeout > 0 else 15 * time.Second
-		if error := async.client_exchange_begin(&run.client, &j.x, &j.request, length, async.deadline_after(run.r, timeout)); error != nil {
+		if error := async.client_exchange_begin(&run.client, &j.x, &j.request, length, {deadline = async.deadline_after(run.r, timeout)}); error != nil {
 			j.error, j.ended, j.done = error, time.tick_now(), true
 			return
 		}
@@ -1152,7 +1152,7 @@ cs_resume :: proc(data: rawptr) -> async.Resume_Result {
 			return .Done
 		}
 		run.request = {method = .GET, url = run.url}
-		if error := async.client_exchange_begin(c, &run.x, &run.request, -1, async.deadline_after(run.r, 10 * time.Second)); error != nil {
+		if error := async.client_exchange_begin(c, &run.x, &run.request, -1, {deadline = async.deadline_after(run.r, 10 * time.Second)}); error != nil {
 			run.error = error
 			run.ended = true
 		}

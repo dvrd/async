@@ -101,6 +101,8 @@ stable	Client_Config.http2	field	H2_Client_Config
 stable	Client_Config.h3_pool	field	^H3_Pool
 stable	Client_Config.allocator	field	mem.Allocator
 stable	Client_Exchange	struct	struct
+stable	Client_Exchange_Config	struct	struct
+stable	Client_Exchange_Config.deadline	field	Deadline
 stable	Client_Hello_Info	alias	tls_api.Client_Hello_Info
 stable	Client_Hello_Info	target	struct
 stable	Client_Hello_Info.server_name	field	string
@@ -963,7 +965,7 @@ stable	certificate_stats	target	proc(cert: ^Certificate) -> (Certificate_Stats, 
 stable	client_begin	proc	proc(c: ^Client, task: ^Task, config: Client_Config) -> Error
 stable	client_cancel	proc	proc(c: ^Client) -> Resume_Result
 stable	client_destroy	proc	proc(c: ^Client)
-stable	client_exchange_begin	proc	proc(c: ^Client, x: ^Client_Exchange, request: ^HTTP_Request, content_length: i64 = -1, deadline: Deadline = {}) -> Error
+stable	client_exchange_begin	proc	proc(c: ^Client, x: ^Client_Exchange, request: ^HTTP_Request, content_length: i64 = -1, config: Client_Exchange_Config = {}) -> Error
 stable	client_exchange_destroy	proc	proc(x: ^Client_Exchange)
 stable	client_exchange_failure	proc	proc(x: ^Client_Exchange) -> Error
 stable	client_exchange_finish	proc	proc(x: ^Client_Exchange, trailers: []HTTP_Header = nil) -> Error

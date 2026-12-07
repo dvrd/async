@@ -179,7 +179,7 @@ run_step :: proc(run: ^Run) {
 	if !run.begun {
 		run.begun = true
 		deadline := async.deadline_after(run.r, 4 * time.Second)
-		if error := async.client_exchange_begin(&run.client, &run.x, &run.request, -1, deadline); error != nil {
+		if error := async.client_exchange_begin(&run.client, &run.x, &run.request, -1, {deadline = deadline}); error != nil {
 			run_end(run, error)
 			return
 		}

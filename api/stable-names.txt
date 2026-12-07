@@ -16,6 +16,7 @@ Client_Auth_Config
 Client_Auth_Type
 Client_Config
 Client_Exchange
+Client_Exchange_Config
 Client_Hello_Info
 Client_Response
 Coding

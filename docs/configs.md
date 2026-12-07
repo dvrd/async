@@ -28,6 +28,7 @@ structs and one private one:
 | `WS_Dial_Config` | src/websocket.odin:2289 | `ws_dial_begin` |
 | `Server_Config` | src/server.odin:47 | `server_begin` |
 | `Client_Config` | src/client.odin:51 | `client_begin` |
+| `Client_Exchange_Config` | src/client.odin:694 | `client_exchange_begin` |
 
 Capsule config types reached through these (`H2_Limits` = `http2_api.Limits`,
 `Budget_Limits`, `H3_Idle_Config`, `H3_Qpack_Config`, `H3_Request_Phases`,
@@ -213,6 +214,7 @@ Zero meanings at b20905e, checked in code:
 | `Dial_Config` | `deadline` | Required | none |
 | `Dial_Config` | `dns_attempt_timeout` | `DIAL_DEFAULT_DNS_ATTEMPT_TIMEOUT` | wording only |
 | `H1_Exchange_Config` | `deadline` | none | none |
+| `Client_Exchange_Config` | `deadline` | none (head_timeout bounds the head) | new (plan 101) |
 | `H1_Server_Config` | `head_timeout`, `body_timeout`, `write_timeout` | `H1_DEFAULT_TIMEOUT` (http1_server.odin:713-723) | none |
 | `H1_Server_Config` | `idle_timeout` | `head_timeout` | none |
 | `H1_Server_Config` | `min_transfer_rate` (plan 082) | `H1_DEFAULT_MIN_TRANSFER_RATE`, 500 octets a second once measured for the stall window; a negative rate is off (was: zero off, negative invalid) | a balance: the time the connection yielded to wait on the client, less what the octets moved cover at the rate, must stay within the stall window, with at most one stall window of credit; the I/O is tried before the bound is checked; a handler turns it off or sets its own rate with `request_body_min_rate`, `response_min_rate` (`h1_request_body_min_rate`, `h1_response_min_rate`) |

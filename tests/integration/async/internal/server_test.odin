@@ -855,7 +855,7 @@ server_lockout_client_resume :: proc(data: rawptr) -> Resume_Result {
 		}
 		run.request = {method = .GET, url = fmt.bprintf(run.url[:], "https://synthetic.invalid:%d/hello", run.port)}
 		// Each attempt is bounded, so a refused one fails and the test tries again.
-		if error := client_exchange_begin(c, &run.x, &run.request, -1, deadline_after(run.r, 3 * time.Second)); error != nil {
+		if error := client_exchange_begin(c, &run.x, &run.request, -1, {deadline = deadline_after(run.r, 3 * time.Second)}); error != nil {
 			run.error, run.stage = error, 3
 			_ = client_shutdown(c, {})
 		}

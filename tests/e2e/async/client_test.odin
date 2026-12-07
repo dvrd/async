@@ -254,7 +254,7 @@ uc_step :: proc(run: ^UC_Runner, j: ^UC_Job) {
 		if j.unbounded {
 			deadline = async.CLIENT_NO_DEADLINE
 		}
-		if error := async.client_exchange_begin(c, &j.x, &j.request, length, deadline); error != nil {
+		if error := async.client_exchange_begin(c, &j.x, &j.request, length, {deadline = deadline}); error != nil {
 			j.error = error
 			j.done = true
 			return
@@ -794,7 +794,7 @@ uc_probe_resume :: proc(data: rawptr) -> async.Resume_Result {
 				url    = fmt.bprintf(run.urls[i][:], "https://synthetic.invalid:%d%s", run.port, run.path),
 			}
 			deadline := async.deadline_after(run.r, 15 * time.Second)
-			if error := async.client_exchange_begin(&run.clients[i], &run.xs[i], &run.requests[i], -1, deadline); error != nil {
+			if error := async.client_exchange_begin(&run.clients[i], &run.xs[i], &run.requests[i], -1, {deadline = deadline}); error != nil {
 				run.begin_error = error
 				return .Done
 			}
@@ -1811,11 +1811,11 @@ uc_queued_resume :: proc(data: rawptr) -> async.Resume_Result {
 			return .Done
 		}
 		deadline := async.deadline_after(q.r, 10 * time.Second)
-		if q.error = async.client_exchange_begin(&q.client, &q.first, &q.requests[0], -1, deadline); q.error != nil {
+		if q.error = async.client_exchange_begin(&q.client, &q.first, &q.requests[0], -1, {deadline = deadline}); q.error != nil {
 			q.ended = true
 		}
 		if q.error == nil {
-			q.error = async.client_exchange_begin(&q.client, &q.second, &q.requests[1], -1, deadline)
+			q.error = async.client_exchange_begin(&q.client, &q.second, &q.requests[1], -1, {deadline = deadline})
 			q.second_up = q.error == nil
 			q.ended = !q.second_up
 		}

@@ -40,6 +40,8 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 **Decision (2026-12):** "server response_inform(w, status, headers) for 102-199 except 100/101 on h1/h2/h3 (suppressed for HTTP/1.0, refused after final head) AND client visibility of 1xx heads (callback or bounded list)".
 
+**Note:** The unified client's per-request setting goes in `Client_Exchange_Config`; `h2_exchange_begin` and `h3_exchange_begin` gain a config of their own when this is built (they are internal tier).
+
 **Elsewhere:**
 - Go: `WriteHeader(1xx)` on every version; client `Got1xxResponse`.
 - Cowboy/Gun: `cowboy_req:inform`; `gun_inform`.
@@ -120,6 +122,8 @@ Items that change the unified server (`Server`) on every protocol are listed her
 **Today:** the `priority` field and PRIORITY_UPDATE are ignored, and DATA is sent round-robin on HTTP/2 and HTTP/3 (`src/http/v2/send.odin`, `src/http/v3/application.odin`).
 
 **Decision (2026-12):** "full RFC 9218: urgency buckets 0-7, round-robin among incremental, parse priority field + PRIORITY_UPDATE, h2 and h3 (and QUIC scheduling), send SETTINGS_NO_RFC7540_PRIORITIES=1".
+
+**Note:** The unified client's per-request setting goes in `Client_Exchange_Config`; `h2_exchange_begin` and `h3_exchange_begin` gain a config of their own when this is built (they are internal tier).
 
 **Elsewhere:**
 - Go: x/net's RFC 9218 scheduler is the h2 server default.
@@ -515,6 +519,8 @@ Items that change the unified server (`Server`) on every protocol are listed her
 **Today:** `Expect` is a reserved request field (`src/http/v1/codec.odin`); an upload goes out at once, and the client stops it when an early final response arrives.
 
 **Decision (2026-12):** "opt-in expect_continue_timeout on exchange config h1/h2/h3: send Expect, body on 100 / on timeout / never on final answer".
+
+**Note:** The unified client's per-request setting goes in `Client_Exchange_Config`; `h2_exchange_begin` and `h3_exchange_begin` gain a config of their own when this is built (they are internal tier).
 
 **Elsewhere:**
 - Go: `ExpectContinueTimeout` (1 s).

@@ -987,3 +987,81 @@ idle_clock_charges_a_late_check_one_tick :: proc(t: ^testing.T) {
 	deadline = idle_clock_deadline(&c, &r)
 	testing.expect(t, deadline.at - deadline_after(&r, 0).at <= i64(http.RATE_TICK), "a check at most a tick on")
 }
+
+Client_Exchange_Config_Run :: struct {
+	r:        ^Runtime,
+	task:     Task,
+	client:   Client,
+	begun:    bool,
+	requests: [3]HTTP_Request,
+	xs:       [3]Client_Exchange,
+	errors:   [3]Error,
+	head_bound: [2]bool,
+	deadline: Deadline,
+	done:     sync.Sema,
+}
+
+@(test)
+client_exchange_config_deadline_is_checked :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 4, io_capacity = 8}) == nil)
+	assert(start(&r) == nil)
+
+	run := new(Client_Exchange_Config_Run)
+	defer free(run)
+	run.r = &r
+	run.task = {
+		data = run,
+		resume = proc(data: rawptr) -> Resume_Result {
+			run := cast(^Client_Exchange_Config_Run)data
+			c := &run.client
+			if !run.begun {
+				run.begun = true
+				assert(client_begin(c, &run.task, {dial = {host = "127.0.0.1", port = 80}, protocols = {.HTTP1}}) == nil)
+				for &request in run.requests {
+					request = {
+						method = .GET,
+						url    = "http://127.0.0.1/",
+					}
+				}
+				run.errors[0] = client_exchange_begin(c, &run.xs[0], &run.requests[0], -1, {deadline = {at = 5, epoch = 1}})
+				run.errors[1] = client_exchange_begin(c, &run.xs[1], &run.requests[1], -1, {deadline = CLIENT_NO_DEADLINE})
+				run.errors[2] = client_exchange_begin(c, &run.xs[2], &run.requests[2])
+				run.head_bound = {run.xs[1]._head_bound, run.xs[2]._head_bound}
+				run.deadline = run.xs[1]._deadline
+				client_exchange_destroy(&run.xs[1])
+				client_exchange_destroy(&run.xs[2])
+				_ = client_shutdown(c, {})
+			}
+
+			return client_resume(c)
+		},
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			return client_cancel(&(cast(^Client_Exchange_Config_Run)data).client)
+		},
+		on_done = proc(data: rawptr) {
+			run := cast(^Client_Exchange_Config_Run)data
+			client_destroy(&run.client)
+			sync.post(&run.done)
+		},
+	}
+	assert(spawn(&r, &run.task) == nil)
+	finished := sync.sema_wait_with_timeout(&run.done, 10 * time.Second)
+	testing.expect(t, finished, "the client finished")
+	if !finished {
+		_ = cancel(&r, &run.task)
+		_ = sync.sema_wait_with_timeout(&run.done, 5 * time.Second)
+	}
+	testing.expect_value(t, run.errors[0], General_Error.Invalid_Config)
+	testing.expect_value(t, run.errors[1], nil)
+	testing.expect_value(t, run.deadline, Deadline{})
+	testing.expect(t, !run.head_bound[0], "CLIENT_NO_DEADLINE leaves the head unbound")
+	testing.expect_value(t, run.errors[2], nil)
+	testing.expect(t, run.head_bound[1], "no config bounds the head by head_timeout")
+
+	testing.expect_value(t, wait_idle(&r), nil)
+	shutdown(&r)
+	testing.expect_value(t, join(&r), nil)
+	testing.expect_value(t, destroy(&r), nil)
+}

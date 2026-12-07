@@ -689,21 +689,30 @@ client_destroy :: proc(c: ^Client) {
 	c^ = {}
 }
 
+// Settings of one exchange on a Client. The zero value is a valid exchange:
+// every field selects the default named.
+Client_Exchange_Config :: struct {
+	// Bounds the whole exchange. Zero bounds it over HTTP/1.1 and HTTP/2 by
+	// Client_Config.head_timeout (CLIENT_DEFAULT_TIMEOUT unless set) from
+	// client_exchange_begin, or from the fallback after HTTP/3 failed, until
+	// the final response head arrived, then not at all, so a long download
+	// needs no deadline of its own; CLIENT_NO_DEADLINE bounds nothing, the
+	// head's wait included. HTTP/3 bounds its attempt by CLIENT_H3_TIMEOUT
+	// without a deadline (zero or CLIENT_NO_DEADLINE), until the head arrived,
+	// then not at all. Whatever the deadline, Client_Config.body_idle_timeout
+	// bounds the body's silence. An exchange past its bound fails with
+	// .Deadline_Exceeded; a deadline of another runtime is .Invalid_Config.
+	deadline: Deadline,
+}
+
 // Begins request on c. x is the caller's zeroed exchange. content_length is
 // the body's length, -1 when unknown (HTTP/1.1 then sends it chunked; a GET
 // or HEAD sends none); the body is
 // pushed with client_exchange_write and ended with client_exchange_finish
 // (also for a request without one). request.body and request.trailers must be
-// empty; request is borrowed until client_exchange_destroy. deadline bounds
-// the whole exchange. Zero bounds it over HTTP/1.1 and HTTP/2 by
-// Client_Config.head_timeout (CLIENT_DEFAULT_TIMEOUT unless set) from this
-// call, or from the fallback after HTTP/3 failed, until the final response
-// head arrived, then not at all, so a long download needs no deadline of its own;
-// CLIENT_NO_DEADLINE bounds nothing, the head's wait included. HTTP/3 bounds
-// its attempt by CLIENT_H3_TIMEOUT without a deadline (zero or
-// CLIENT_NO_DEADLINE), until the head arrived, then not at all. Whatever the
-// deadline, Client_Config.body_idle_timeout bounds the body's silence. An
-// exchange past its bound fails with .Deadline_Exceeded.
+// empty; request is borrowed until client_exchange_destroy. config holds the
+// exchange's settings (Client_Exchange_Config); its deadline bounds the whole
+// exchange.
 //
 // The request then runs on HTTP/3 (see the file comment), on an HTTP/2
 // stream, on an idle HTTP/1.1 connection, or waits for a connection: until
@@ -733,7 +742,7 @@ client_exchange_begin :: proc(
 	x: ^Client_Exchange,
 	request: ^HTTP_Request,
 	content_length: i64 = -1,
-	deadline: Deadline = {},
+	config: Client_Exchange_Config = {},
 ) -> Error {
 	if x == nil || request == nil {
 		return General_Error.Invalid_Config
@@ -751,6 +760,7 @@ client_exchange_begin :: proc(
 		return General_Error.Already_Initialized
 	}
 
+	deadline := config.deadline
 	unbounded := deadline == CLIENT_NO_DEADLINE
 
 	if content_length < -1 { return General_Error.Invalid_Config }

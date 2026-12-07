@@ -235,7 +235,7 @@ job_step :: proc(run: ^Runner, j: ^Job) {
 			url    = fmt.bprintf(j.url[:], "https://%s:%d%s", SERVER_NAME, run.port, j.path),
 		}
 		length := i64(len(j.body)) if j.method == .POST else -1
-		error := async.client_exchange_begin(c, &j.x, &j.request, length, async.deadline_after(run.r, 15 * time.Second))
+		error := async.client_exchange_begin(c, &j.x, &j.request, length, {deadline = async.deadline_after(run.r, 15 * time.Second)})
 		if error != nil {
 			j.error, j.done = error, true
 			return

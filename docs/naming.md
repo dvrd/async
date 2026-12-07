@@ -137,8 +137,8 @@ I/O procs to do so; before it they asked the caller to drive first.
 8. Optional parameters (`deadline: Deadline = {}`, `content_length: i64 = -1`).
 
 A per-exchange deadline lives in the per-call config when the begin takes one
-(`H1_Exchange_Config.deadline`, H3's `Dial_Config.deadline`, which also bounds
-DNS and the handshake); otherwise it is the last parameter. `content_length`
+(`H1_Exchange_Config.deadline`, `Client_Exchange_Config.deadline`, H3's
+`Dial_Config.deadline`, which also bounds DNS and the handshake); otherwise it is the last parameter. `content_length`
 comes right after the request in every exchange begin; it defaults to -1
 only where -1 (unknown length) is supported (HTTP/2, the unified client).
 
