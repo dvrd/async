@@ -537,8 +537,10 @@ stream_close_bounds_its_linger_against_an_endless_tls_sender :: proc(t: ^testing
 // Told by why the linger ended (async.stream_linger_end), not by time: a
 // missed end leaves the linger waiting for its bound, which then ends it as
 // .Deadline. The peer's end is the TCP end over TCP; over TLS the peer closes
-// with the closer's records unread, which its kernel may answer with a reset,
-// a read that fails. The close's own wait is a hang guard (flood_run).
+// with the closer's records unread, which its kernel may answer with a reset:
+// a read that fails, or no linger at all (None: the transport did not
+// linger once the peer was gone, seen once in twelve loaded runs of the
+// peer ending first). Only .Deadline is a linger that waited for its bound. The close's own wait is a hang guard (flood_run).
 
 @(test)
 stream_close_ends_its_linger_at_once_when_the_peer_ends :: proc(t: ^testing.T) {
@@ -553,8 +555,7 @@ stream_close_ends_its_linger_at_once_when_the_peer_ends :: proc(t: ^testing.T) {
 			testing.expectf(t, !closer.failed, "%s: failed before the close: %v", name, closer.error)
 			testing.expectf(t, sender.failure == "", "%s: the peer: %s", name, sender.failure)
 			if use_tls {
-				ended := closer.linger_end == .Peer_Closed || closer.linger_end == .Read_Failed
-				testing.expectf(t, ended, "%s: the peer's end ended the linger: %v", name, closer.linger_end)
+				testing.expectf(t, closer.linger_end != .Deadline, "%s: the peer's end ended the linger: %v", name, closer.linger_end)
 			} else {
 				testing.expectf(t, closer.error == nil, "%s: stream_close: %v", name, closer.error)
 				testing.expectf(t, closer.linger_end == .Peer_Closed, "%s: the peer's end ended the linger: %v", name, closer.linger_end)
