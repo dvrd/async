@@ -4,6 +4,8 @@ import "shared:async/tls"
 import "shared:async/quic"
 import "base:runtime"
 import "core:fmt"
+import "core:log"
+import "core:net"
 import "core:sync"
 import "core:sys/posix"
 import "core:testing"
@@ -289,6 +291,22 @@ e2e_lane_is_replaced_after_a_server_restart :: proc(t: ^testing.T) {
 	free(f)
 	f = new(E2E)
 	defer free(f)
+
+	// The restart reuses the released port, which is the point: a stale lane
+	// to the same endpoint. Another process may take it between the stop and
+	// the start: that is the host's doing, so the test skips, and fails
+	// under CI like a missing interop tool.
+	taken, probe_error := net.make_bound_udp_socket(net.IP4_Loopback, port)
+	if probe_error != nil {
+		if interop_strict() {
+			testing.expectf(t, false, "the released port %d was taken: %v", port, probe_error)
+		} else {
+			log.warnf("Skipping: the released port was taken: %d, %v", port, probe_error)
+		}
+
+		return
+	}
+	net.close(taken)
 
 	if !e2e_start(t, f, {endpoint = {port = port}}) {
 		return
