@@ -512,7 +512,7 @@ h2e_runtime :: proc(r: ^async.Runtime) {
 // Starts the response: an exchange with one content-type field.
 h2e_respond :: proc(server: ^async.H2_Server, request: ^async.H2_Request, q: ^H2E_Req, status: int, length: i64) -> bool {
 	method := http.Method.HEAD if request.method == "HEAD" else http.Method.GET
-	if async.exchange_init(&q.x, method, {max_body_bytes = max(length, 0)}, q.allocator) != nil {
+	if async.exchange_init(&q.x, method, {max_response_body_bytes = max(length, 0)}, q.allocator) != nil {
 		return false
 	}
 	headers := []http.Header{{"Content-Type", "application/octet-stream"}}

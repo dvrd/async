@@ -108,7 +108,7 @@ streaming_backpressure_retains_chunks_until_driver_final_use :: proc(t: ^testing
 	item: Exchange_Body
 	testing.expect_value(
 		t,
-		exchange_init(&item, .GET, {chunk_capacity = 1, max_retained_bytes = 3, max_body_bytes = 6}),
+		exchange_init(&item, .GET, {chunk_capacity = 1, max_retained_bytes = 3, max_response_body_bytes = 6}),
 		nil,
 	)
 	defer exchange_destroy(&item)
@@ -183,7 +183,7 @@ head_and_status_body_rules_are_version_independent :: proc(t: ^testing.T) {
 			length: i64,
 		}{{.HEAD, 200, 1000}, {.GET, 304, 1000}, {.GET, 204, 0}}) {
 		item: Exchange_Body
-		testing.expect_value(t, exchange_init(&item, sample.method, {max_body_bytes = 4}), nil)
+		testing.expect_value(t, exchange_init(&item, sample.method, {max_response_body_bytes = 4}), nil)
 		defer exchange_destroy(&item)
 		testing.expect_value(
 			t,
@@ -239,7 +239,7 @@ length_mismatch_and_failure_release_without_implying_delivery :: proc(t: ^testin
 rejected_length_and_total_limits_preserve_producer_owner :: proc(t: ^testing.T) {
 	for declared in ([]i64{2, -1}) {
 		item: Exchange_Body
-		testing.expect_value(t, exchange_init(&item, .GET, {max_body_bytes = 3}), nil)
+		testing.expect_value(t, exchange_init(&item, .GET, {max_response_body_bytes = 3}), nil)
 		defer exchange_destroy(&item)
 		testing.expect_value(t, exchange_respond(&item, {status = 200, content_length = declared}), nil)
 		slot: Slot

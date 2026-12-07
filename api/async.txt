@@ -230,7 +230,7 @@ stable	Exchange_Body.failure	field	Error
 stable	Exchange_Config	struct	struct
 stable	Exchange_Config.chunk_capacity	field	int
 stable	Exchange_Config.max_retained_bytes	field	int
-stable	Exchange_Config.max_body_bytes	field	i64
+stable	Exchange_Config.max_response_body_bytes	field	i64
 stable	Exchange_Config.max_header_bytes	field	int
 stable	Exchange_Config.max_headers	field	int
 stable	Exchange_Config.scope	field	budget.Scope
@@ -1390,6 +1390,8 @@ internal	Datagram_Socket	target	struct
 internal	Deferred_State	struct	struct
 internal	Deferred_State.completed	field	bool
 internal	Deferred_State.references	field	int
+internal	EXCHANGE_DEFAULT_CHUNK_CAPACITY	const	untyped integer
+internal	EXCHANGE_DEFAULT_MAX_RETAINED_BYTES	const	untyped integer
 internal	Exchange_Backing	alias	budget.Chunk_Backing
 internal	Exchange_Backing	target	struct
 internal	Exchange_Backing.allocator	field	mem.Allocator

@@ -250,7 +250,7 @@ h3e_stop :: proc(t: ^testing.T, app: ^H3E_App) {
 h3e_respond :: proc(l: ^async.H3_Server, request: ^async.H3_Request, q: ^H3E_Req, status: int, length: i64) -> bool {
 	method := http.Method.HEAD if request.method == "HEAD" else http.Method.GET
 	// Up to the largest body, so a client's own limit is what a test meets.
-	if async.exchange_init(&q.x, method, {max_body_bytes = http.MAX_BODY_SIZE}, runtime.heap_allocator()) != nil {
+	if async.exchange_init(&q.x, method, {max_response_body_bytes = http.MAX_BODY_SIZE}, runtime.heap_allocator()) != nil {
 		return false
 	}
 	headers := []http.Header{{"Content-Type", "application/octet-stream"}, {"X-Served-By", "h3"}}

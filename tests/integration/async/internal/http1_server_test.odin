@@ -221,7 +221,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	if f.stream_total > 0 {
 		if !f.streaming {
 			f.streaming = true
-			assert(exchange_init(&f.x, .GET, {max_body_bytes = i64(f.stream_total)}) == nil)
+			assert(exchange_init(&f.x, .GET, {max_response_body_bytes = i64(f.stream_total)}) == nil)
 			assert(exchange_respond(&f.x, {status = 200, content_length = i64(f.stream_total)}) == nil)
 			assert(h1_respond(c, &f.x) == nil)
 		}

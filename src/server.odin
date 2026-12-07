@@ -1321,7 +1321,7 @@ response_bytes :: proc(w: ^Server_Response, status: int, body: []u8, headers: []
 		// One chunk holds the whole body.
 		config.chunk_capacity = 1
 		config.max_retained_bytes = len(body)
-		config.max_body_bytes = i64(len(body))
+		config.max_response_body_bytes = i64(len(body))
 	}
 
 	x := &r._answer

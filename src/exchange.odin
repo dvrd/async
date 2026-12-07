@@ -26,15 +26,33 @@ Exchange_Submit_Result :: enum {
 	Budget_Rejected,
 }
 
+// Slots of an Exchange_Body when Exchange_Config.chunk_capacity is zero.
+EXCHANGE_DEFAULT_CHUNK_CAPACITY :: 4
+
+// Retained backing bytes of an Exchange_Body when
+// Exchange_Config.max_retained_bytes is zero.
+EXCHANGE_DEFAULT_MAX_RETAINED_BYTES :: 64 * 1024
+
+// The limits of one Exchange_Body. They are independent of each other.
 Exchange_Config :: struct {
-	// Zero selects four slots, 64 KiB retained backing, 8 MiB total body,
-	// 16 KiB header bytes and 128 headers. These are independent limits.
-	chunk_capacity:                int,
-	max_retained_bytes:            int,
-	max_body_bytes:                i64,
-	max_header_bytes, max_headers: int,
-	// Optional retained hierarchy; zero preserves unmanaged compatibility.
-	scope:                         budget.Scope,
+	// Body chunks held at once, at least one. Zero is
+	// EXCHANGE_DEFAULT_CHUNK_CAPACITY.
+	chunk_capacity:         int,
+	// Body bytes held at once. Negative is refused. Zero is
+	// EXCHANGE_DEFAULT_MAX_RETAINED_BYTES.
+	max_retained_bytes:     int,
+	// Body bytes the response may produce in all, declared or sent. Negative
+	// is refused. Zero is HTTP_DEFAULT_MAX_BODY_SIZE.
+	max_response_body_bytes: i64,
+	// Bytes of the response's header names and values, at most
+	// HTTP_MAX_HEADER_SIZE. Negative is refused. Zero is HTTP_MAX_HEADER_SIZE.
+	max_header_bytes:       int,
+	// Header fields of the response, at most HTTP_MAX_HEADERS. Negative is
+	// refused. Zero is HTTP_MAX_HEADERS.
+	max_headers:            int,
+	// The retained hierarchy that charges the exchange. Zero is unmanaged:
+	// nothing is charged.
+	scope:                  budget.Scope,
 }
 
 // A response body a handler produces. Named Exchange_Body because Exchange
@@ -76,15 +94,15 @@ exchange_init :: proc(exchange: ^Exchange_Body, method: http.Method, config: Exc
 	limits := config
 
 	if limits.chunk_capacity == 0 {
-		limits.chunk_capacity = 4
+		limits.chunk_capacity = EXCHANGE_DEFAULT_CHUNK_CAPACITY
 	}
 
 	if limits.max_retained_bytes == 0 {
-		limits.max_retained_bytes = 64 * 1024
+		limits.max_retained_bytes = EXCHANGE_DEFAULT_MAX_RETAINED_BYTES
 	}
 
-	if limits.max_body_bytes == 0 {
-		limits.max_body_bytes = http.DEFAULT_MAX_BODY_SIZE
+	if limits.max_response_body_bytes == 0 {
+		limits.max_response_body_bytes = http.DEFAULT_MAX_BODY_SIZE
 	}
 
 	if limits.max_header_bytes == 0 {
@@ -97,7 +115,7 @@ exchange_init :: proc(exchange: ^Exchange_Body, method: http.Method, config: Exc
 
 	if limits.chunk_capacity < 1 { return General_Error.Invalid_Config }
 	if limits.max_retained_bytes < 0 { return General_Error.Invalid_Config }
-	if limits.max_body_bytes < 0 { return General_Error.Invalid_Config }
+	if limits.max_response_body_bytes < 0 { return General_Error.Invalid_Config }
 	if limits.max_header_bytes < 0 { return General_Error.Invalid_Config }
 	if limits.max_header_bytes > http.MAX_HEADER_SIZE { return General_Error.Invalid_Config }
 	if limits.max_headers < 0 { return General_Error.Invalid_Config }
@@ -178,7 +196,7 @@ exchange_respond :: proc(exchange: ^Exchange_Body, head: http.Response_Head) -> 
 
 	body_allowed := http.response_body_allowed(head.status, http.method_text(exchange.request_method))
 
-	if body_allowed && head.content_length > exchange._config.max_body_bytes {
+	if body_allowed && head.content_length > exchange._config.max_response_body_bytes {
 		return HTTP_Error.Body_Oversized
 	}
 
@@ -253,7 +271,7 @@ exchange_submit_backing :: proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk, b
 
 	bytes := i64(len(chunk.data))
 
-	if bytes > exchange._config.max_body_bytes - exchange.produced_bytes {
+	if bytes > exchange._config.max_response_body_bytes - exchange.produced_bytes {
 		return .Limit_Exceeded
 	}
 
