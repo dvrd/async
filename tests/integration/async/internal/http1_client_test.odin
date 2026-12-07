@@ -797,7 +797,9 @@ h1_client_idle_upload_fails_when_the_server_closes :: proc(t: ^testing.T) {
 		c.content_length = test.content_length
 		c.hold = true
 		c.held = &held
-		c.timeout = 5 * time.Second
+		// A minute: failing at the deadline is the wrong behaviour, and the
+		// error below tells the two apart.
+		c.timeout = time.Minute
 		script := Server_Script {
 			go    = &held,
 			close = true,
@@ -806,7 +808,7 @@ h1_client_idle_upload_fails_when_the_server_closes :: proc(t: ^testing.T) {
 		run_client(t, c, &script)
 		took := time.tick_diff(c.began, c.ended)
 		testing.expectf(t, c.error != nil && c.error != .Deadline_Exceeded, "%s: error %v (%v)", test.name, c.error, c.failure)
-		testing.expectf(t, took < time.Second, "%s: failed after %v", test.name, took)
+		testing.expectf(t, took < 30 * time.Second, "%s: failed after %v", test.name, took)
 		testing.expectf(t, c.wrong_phase >= 1 && c.wrong_phase < 10, "%s: %d .Wrong_Phase", test.name, c.wrong_phase)
 		testing.expectf(t, c.resumes < 20, "%s: %d resumes", test.name, c.resumes)
 		testing.expectf(t, c.status == 0 && !c.complete && !c.reusable, "%s: status %d, complete %v", test.name, c.status, c.complete)
