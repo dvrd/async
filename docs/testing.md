@@ -81,7 +81,7 @@ On macOS Apple's clang cannot link it: put Homebrew's LLVM first, `PATH="$(brew 
 
 ## Fuzz tests
 
-The network parsers have seeded mutation tests (named `*_survive*_mutated_*`, in the unit file of the parser's source file): HTTP/1.1 heads and the chunk decoder, HPACK blocks, QPACK sections and instructions, Alt-Svc, Accept-Encoding, WebSocket frame headers, HTTP/2 frames and HTTP/3 frames and SETTINGS. Each starts from valid encodings, flips, inserts and truncates bytes, and asserts an error or a value within bounds. The seed is fixed and a test runs in well under two seconds; a crash is reproducible from the seed in the file.
+The network parsers have seeded mutation tests (named `*_survive*_mutated_*`, in the unit file of the parser's source file): HTTP/1.1 heads and the chunk decoder, HPACK blocks, QPACK sections and instructions, Alt-Svc, Accept-Encoding, WebSocket frame headers, HTTP/2 frames and HTTP/3 frames and SETTINGS, TLS record headers, ServerHello, ClientHello layout, EncryptedExtensions and HelloRetryRequest, QUIC packet headers, transport parameters and frames, DNS answers, the request authority, and the WebSocket upgrade request and response. Each starts from valid encodings, flips, inserts and truncates bytes, and asserts an error or a value within bounds. The seed is fixed and a test runs in well under two seconds; a crash is reproducible from the seed in the file.
 
 A directory under `tests/` that holds `*_test.odin` files but belongs to no suite fails `task test:odin` instead of silently never running; add its package to `SUITE_OWNERS` in tools/harness/suites.odin. Files directly in `tests/integration/async/` are such a directory: the root package's public API suite is `tests/e2e/async/`.
 
