@@ -261,6 +261,12 @@ tasks:
     cmds:
       - '{{.TOOLS}} deadline-growth-load --odin {{.COMPILER}} {{.CLI_ARGS}}'
 
+  load:h3-server-cost:
+    desc: Run the HTTP/3 server cost benchmark (--baseline PATH --report PATH)
+    deps: [tools:build]
+    cmds:
+      - '{{.TOOLS}} h3-server-cost --odin {{.COMPILER}} {{.CLI_ARGS}}'
+
   profile:deadline:
     desc: Profile the deadline fixture
     deps: [tools:build]

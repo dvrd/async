@@ -280,7 +280,7 @@ main :: proc() {
 
 	if flag("--help") || flag("-h") || os.args[1] == "help" {
 		fmt.println(
-			"Native async tools: test, api-update, style, style-check, connect-compatibility, generator, vendor-project, connect-lifecycle, profile-run, profile-report, deadline-growth-load, interop-tls-flight, interop-tls-tcp, interop-tls-offer, interop-tls-signing, interop-tls-hello, interop-tls-mtls, interop-tls-resumption, interop-tls-alpn, interop-tls-verify, interop-quic-ecn, interop-quic-cross-path, interop-quic-zero-rtt, interop-h2spec, interop-h2specd, interop-autobahn, interop-autobahn-client, tls-gate, outbound-gate, request-budget-gate, load107, validate.",
+			"Native async tools: test, api-update, style, style-check, connect-compatibility, generator, vendor-project, connect-lifecycle, profile-run, profile-report, deadline-growth-load, h3-server-cost, interop-tls-flight, interop-tls-tcp, interop-tls-offer, interop-tls-signing, interop-tls-hello, interop-tls-mtls, interop-tls-resumption, interop-tls-alpn, interop-tls-verify, interop-quic-ecn, interop-quic-cross-path, interop-quic-zero-rtt, interop-h2spec, interop-h2specd, interop-autobahn, interop-autobahn-client, tls-gate, outbound-gate, request-budget-gate, load107, validate.",
 		)
 		fmt.println(
 			"Test: [--package async|consumer|PACKAGE] [--unit] [--integration] [--e2e] [--shared DIR] [--root DIR] [-- Odin flags]. Connect compatibility: --old-core-root PATH.",
@@ -289,7 +289,7 @@ main :: proc() {
 			"Common: --odin PATH --report PATH [--sanitize address|thread]. TLS: --reference-server PATH --reference-client PATH [--counts 1,16,256]. Outbound: --reference-server PATH. References are independently supplied executables implementing the established owned TLS peer CLI.",
 		)
 		fmt.println(
-			"Load107: --reference-go PATH --reference-tokio PATH [--shared-root PATH] [--core-root PATH] [--smoke --smoke-all] [--repetitions 3 --duration-ms 2000 --warmup-ms 250]. Reference hosts implement --protocol, --payload, --workers, --capacity and ready/state/growth/stopped JSON controls. Deadline: --baseline PATH [--candidate PATH --loads 1 16 128 1024 4096 --repetitions 3].",
+			"Load107: --reference-go PATH --reference-tokio PATH [--shared-root PATH] [--core-root PATH] [--smoke --smoke-all] [--repetitions 3 --duration-ms 2000 --warmup-ms 250]. Reference hosts implement --protocol, --payload, --workers, --capacity and ready/state/growth/stopped JSON controls. Deadline: --baseline PATH [--candidate PATH --loads 1 16 128 1024 4096 --repetitions 3]. H3 server cost: --baseline PATH --report PATH [--candidate PATH --repetitions 3 --connections 1 64 256 --held 0 5 --phases off on --rates 200 2000 --seconds 10 --idle-seconds 5 --micro-streams 0,16,128 --micro-peers 1,64,256 --micro-records 16,256,1280 --micro-ms 1000].",
 		)
 		return
 	}
@@ -345,6 +345,8 @@ main :: proc() {
 		validate_main()
 	case "deadline-growth-load":
 		deadline_main()
+	case "h3-server-cost":
+		h3_cost_main()
 	case:
 		require(false, "unknown native tool command")
 	}
