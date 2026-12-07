@@ -57,8 +57,12 @@ Flood_Closer :: struct {
 	peer_closed: ^sync.Sema,
 	closing:     ^sync.Sema,
 	posted:      bool,
-	// When stream_close returned.
+	// When stream_close returned, and why its linger ended
+	// (async.stream_linger_end).
 	closed_at:   time.Tick,
+	linger_end:  async.Linger_End,
+	// The bound the close gave its linger, noted while it lingered.
+	linger_until: async.Deadline,
 	// stream_close's deadline, from the first close; zero is none.
 	close_after: time.Duration,
 	deadline:    async.Deadline,
@@ -257,6 +261,18 @@ flood_peer_end_arrived :: proc(c: ^Flood_Closer) -> bool {
 	return posix.poll(raw_data(fds[:]), 1, 5000) == 1
 }
 
+// Notes the bound of the close's linger while it is set: the TCP Stream's own,
+// or its bridge's, which is zeroed once that linger ended.
+flood_note_linger_until :: proc(c: ^Flood_Closer) {
+	until := c.stream._linger.until
+	if b := c.stream._bridge; b != nil {
+		until = b.transport._linger
+	}
+	if until != {} {
+		c.linger_until = until
+	}
+}
+
 flood_closer_fail :: proc(c: ^Flood_Closer, error: async.Error) -> async.Resume_Result {
 	c.error, c.failed = error, true
 	async.stream_abort(&c.stream)
@@ -334,6 +350,7 @@ flood_closer_resume :: proc(data: rawptr) -> async.Resume_Result {
 			}
 			error := async.stream_close(&c.stream, c.deadline)
 			if error == .Pending {
+				flood_note_linger_until(c)
 				if c.peer_end == .After && !c.posted {
 					// The close began (TCP: the write side is shut and the
 					// linger's read armed): the peer ends now.
@@ -344,6 +361,7 @@ flood_closer_resume :: proc(data: rawptr) -> async.Resume_Result {
 			}
 			c.error = error
 			c.closed_at = time.tick_now()
+			c.linger_end = async.stream_linger_end(&c.stream)
 			c.elapsed = time.tick_since(c.started)
 			c.step = .Quiesce
 		case .Quiesce:
@@ -480,15 +498,18 @@ flood_free :: proc(closer: ^Flood_Closer, sender: ^Flood_Sender) {
 }
 
 // A close past the linger: the peer never stops, so the close reads for its
-// whole second, then closes; the peer's next sends fail.
+// whole second, then closes; the peer's next sends fail. The linger says it
+// ended at its bound; a close that did not end there would go on until the
+// peer stops (FLOOD_LIMIT), the hang guard.
 flood_expect_close :: proc(t: ^testing.T, name: string, use_tls: bool) {
 	closer, sender := flood_run(t, use_tls, .Close, 0)
 	defer flood_free(closer, sender)
-	log.infof("%s: stream_close took %v (%v); the peer sent %d bytes, then %s", name, closer.elapsed, closer.error, sender.sent, sender.failure)
+	log.infof("%s: stream_close took %v (%v, linger %v); the peer sent %d bytes, then %s", name, closer.elapsed, closer.error, closer.linger_end, sender.sent, sender.failure)
 	testing.expectf(t, !closer.failed, "%s: failed before the close: %v", name, closer.error)
 	testing.expectf(t, closer.error == nil, "%s: stream_close: %v", name, closer.error)
+	testing.expectf(t, closer.linger_end == .Deadline, "%s: the close ended at its bound: %v", name, closer.linger_end)
 	testing.expectf(t, closer.elapsed >= 800 * time.Millisecond, "%s: the close lingered: %v", name, closer.elapsed)
-	testing.expectf(t, closer.elapsed < 3 * time.Second, "%s: the close ended at its bound: %v", name, closer.elapsed)
+	testing.expectf(t, closer.elapsed < FLOOD_LIMIT, "%s: the close ended before the peer stopped: %v", name, closer.elapsed)
 	testing.expectf(t, sender.failure != "", "%s: the peer's sends failed once the Stream closed", name)
 }
 
@@ -513,13 +534,11 @@ stream_close_bounds_its_linger_against_an_endless_tls_sender :: proc(t: ^testing
 // wait, so an end already there, or one that arrives between the read and the
 // wait, is never missed.
 //
-// "At once" is FLOOD_LINGER_AT_ONCE: 100 ms. Under the address sanitizer, with
-// the suite's other tests running beside it, the TLS close after the peer's
-// end took 450 to 480 ms in two of three loaded runs (microseconds in the
-// rest), so the bound there is 700 ms, 70% of the linger's second: still
-// short of where a missed end would leave the linger, since the peer ends
-// within a millisecond of the close's start.
-FLOOD_LINGER_AT_ONCE :: 700 * time.Millisecond when .Address in ODIN_SANITIZER_FLAGS else 100 * time.Millisecond
+// Told by why the linger ended (async.stream_linger_end), not by time: a
+// missed end leaves the linger waiting for its bound, which then ends it as
+// .Deadline. The peer's end is the TCP end over TCP; over TLS the peer closes
+// with the closer's records unread, which its kernel may answer with a reset,
+// a read that fails. The close's own wait is a hang guard (flood_run).
 
 @(test)
 stream_close_ends_its_linger_at_once_when_the_peer_ends :: proc(t: ^testing.T) {
@@ -530,31 +549,40 @@ stream_close_ends_its_linger_at_once_when_the_peer_ends :: proc(t: ^testing.T) {
 			closer, sender := flood_run(t, use_tls, .Close, 0, peer_end)
 			// After: from the peer's end, which the close waited for.
 			took := closer.elapsed if peer_end == .Before else time.tick_diff(sender.ended, closer.closed_at)
-			log.infof("%s: stream_close ended %v after the peer's end (%v), the close took %v", name, took, closer.error, closer.elapsed)
+			log.infof("%s: stream_close ended %v after the peer's end (%v, linger %v), the close took %v", name, took, closer.error, closer.linger_end, closer.elapsed)
 			testing.expectf(t, !closer.failed, "%s: failed before the close: %v", name, closer.error)
 			testing.expectf(t, sender.failure == "", "%s: the peer: %s", name, sender.failure)
-			if !use_tls {
+			if use_tls {
+				ended := closer.linger_end == .Peer_Closed || closer.linger_end == .Read_Failed
+				testing.expectf(t, ended, "%s: the peer's end ended the linger: %v", name, closer.linger_end)
+			} else {
 				testing.expectf(t, closer.error == nil, "%s: stream_close: %v", name, closer.error)
+				testing.expectf(t, closer.linger_end == .Peer_Closed, "%s: the peer's end ended the linger: %v", name, closer.linger_end)
 			}
-			testing.expectf(t, took < FLOOD_LINGER_AT_ONCE, "%s: the linger ended %v after the peer's end", name, took)
 			flood_free(closer, sender)
 		}
 	}
 }
 
-// A deadline earlier than the linger's second ends it there.
+// A deadline earlier than the linger's second ends it there: the linger's
+// bound is the deadline, and the linger ended at its bound (over TLS, or the
+// close was aborted at its deadline). Told by those records, not by time; the
+// close's wait is a hang guard.
 @(test)
 stream_close_lingers_no_longer_than_its_deadline :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
 	for use_tls in ([]bool{false, true}) {
 		name := "TLS" if use_tls else "TCP"
 		closer, sender := flood_run(t, use_tls, .Close, 200 * time.Millisecond)
-		log.infof("%s: stream_close with a 200 ms deadline took %v (%v); the peer sent %d bytes, then %s", name, closer.elapsed, closer.error, sender.sent, sender.failure)
+		log.infof("%s: stream_close with a 200 ms deadline took %v (%v, linger %v); the peer sent %d bytes, then %s", name, closer.elapsed, closer.error, closer.linger_end, sender.sent, sender.failure)
 		testing.expectf(t, !closer.failed, "%s: failed before the close: %v", name, closer.error)
 		// Past its deadline a TLS close is aborted, and says so.
-		testing.expectf(t, closer.error == nil || (use_tls && closer.error == .Deadline_Exceeded), "%s: stream_close: %v", name, closer.error)
+		aborted := use_tls && closer.error == .Deadline_Exceeded
+		testing.expectf(t, closer.error == nil || aborted, "%s: stream_close: %v", name, closer.error)
+		testing.expectf(t, closer.linger_until == closer.deadline, "%s: the linger's bound %v is the deadline %v", name, closer.linger_until, closer.deadline)
+		testing.expectf(t, closer.linger_end == .Deadline || aborted, "%s: the close ended at its deadline: %v", name, closer.linger_end)
 		testing.expectf(t, closer.elapsed >= 150 * time.Millisecond, "%s: the close lingered: %v", name, closer.elapsed)
-		testing.expectf(t, closer.elapsed < 750 * time.Millisecond, "%s: the close ended at its deadline: %v", name, closer.elapsed)
+		testing.expectf(t, closer.elapsed < FLOOD_LIMIT, "%s: the close ended before the peer stopped: %v", name, closer.elapsed)
 		flood_free(closer, sender)
 	}
 }
