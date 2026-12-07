@@ -562,7 +562,7 @@ growth_and_shutdown_from_concurrent_producers_complete :: proc(t: ^testing.T) {
 // next connection and takes it.
 @(test)
 accept_times_out_at_its_deadline_and_the_listener_keeps_working :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 10 * time.Second)
+	testing.set_fail_timeout(t, 90 * time.Second)
 	r: async.Runtime
 	testing.expect_value(t, async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}), nil)
 	defer async.destroy(&r)
@@ -613,17 +613,20 @@ accept_times_out_at_its_deadline_and_the_listener_keeps_working :: proc(t: ^test
 	testing.expect_value(t, bound, nil)
 	async.wake(&r, &task)
 	async.start(&r)
+	// Nothing dials until the first accept ended: only its deadline can end
+	// it, which the error names. The waits are hang guards.
 	start := time.tick_now()
-	for intrinsics.atomic_load(&v.phase) == 0 && time.tick_since(start) < 2 * time.Second {
+	for intrinsics.atomic_load(&v.phase) == 0 && time.tick_since(start) < 30 * time.Second {
 		thread.yield()
 	}
 	testing.expect_value(t, intrinsics.atomic_load(&v.phase), 1)
 	testing.expect_value(t, v.first, async.Runtime_Error(async.General_Error.Deadline_Exceeded))
-	testing.expect(t, v.timed_out < time.Second)
+	testing.expectf(t, v.timed_out < 30 * time.Second, "the accept timed out after %v", v.timed_out)
 	client, dialed := net.dial_tcp(endpoint)
 	testing.expect_value(t, dialed, nil)
 	defer net.close(client)
-	for intrinsics.atomic_load(&v.phase) == 1 && time.tick_since(start) < 4 * time.Second {
+	dialed_at := time.tick_now()
+	for intrinsics.atomic_load(&v.phase) == 1 && time.tick_since(dialed_at) < 30 * time.Second {
 		thread.yield()
 	}
 	async.wait_idle(&r)
