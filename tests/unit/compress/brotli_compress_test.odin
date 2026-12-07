@@ -453,6 +453,42 @@ brotli_split_signals_are_bounded_per_window :: proc(t: ^testing.T) {
 	testing.expectf(t, track.peak_memory_allocated <= i64(bound), "peak %d over %d", track.peak_memory_allocated, bound)
 }
 
+// The measured peaks of encoding 1 MiB, as coding_encode_smaller does, at
+// level 11 (its best) and level 4 (its quick level), with 5 % of room. Level
+// 11's is the worse of the adversarial input and corpus text (118.9 and 118.3
+// MiB): the optimal parser's tables, 64 octets per input octet (a Node of 32;
+// a cost, a literal sum and the forest's two children of 8 each; a match
+// start and a literal cost of 4 each) and 0.5 MiB of tree roots; its match
+// cache, reserved for OPTIMAL_MATCHES_PER_BYTE matches of 12 octets per octet
+// (48 MiB); and about 6 MiB of commands, symbol streams, split signals,
+// output and prefix-code scratch.
+BROTLI_BEST_PEAK_MEASURED :: 124_625_779
+BROTLI_QUICK_PEAK_MEASURED :: 6_710_989
+
+@(test)
+brotli_best_stays_within_its_memory_bound :: proc(t: ^testing.T) {
+	adversarial := brotli_adversarial_sample(1 << 20)
+	defer delete(adversarial)
+
+	inputs := [?][]u8{adversarial, BROTLI_CORPUS[len(BROTLI_CORPUS) - 1].data[:1 << 20]}
+	levels := [?]Brotli_Level{.Optimal, Brotli_Level(4)}
+	bounds := [?]i64{BROTLI_BEST_PEAK_MEASURED * 105 / 100, BROTLI_QUICK_PEAK_MEASURED * 105 / 100}
+
+	for input, index in inputs {
+		for level, which in levels {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			defer mem.tracking_allocator_destroy(&track)
+
+			packed: [dynamic]u8
+			testing.expect_value(t, brotli_compress(&packed, input, level, mem.tracking_allocator(&track)), nil)
+			delete(packed)
+
+			testing.expectf(t, track.peak_memory_allocated <= bounds[which], "input %d level %d: peak %d over %d", index, int(level), track.peak_memory_allocated, bounds[which])
+		}
+	}
+}
+
 // Refuses the allocation numbered fail_at, counted from one, and passes every
 // other request to backing.
 Brotli_Failing_Allocator :: struct {
