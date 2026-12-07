@@ -73,6 +73,8 @@ Protocol
 Resume_Result
 opaque Runtime
 Runtime_Error
+SERVER_ENCODERS_OFF
+SERVER_HANDSHAKES_OFF
 Server
 Server_Config
 Server_Request

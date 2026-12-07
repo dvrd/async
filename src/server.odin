@@ -48,6 +48,12 @@ SERVER_DEFAULT_BACKLOG :: 128
 // Concurrent TLS handshakes when Server_Config.max_handshakes is zero.
 SERVER_DEFAULT_HANDSHAKES :: 128
 
+// Server_Config.max_handshakes that turns the handshake cap off.
+SERVER_HANDSHAKES_OFF :: -1
+
+// Server_Config.max_encoders that turns the handlers' encoder cap off.
+SERVER_ENCODERS_OFF :: -1
+
 // How long a TCP handshake must have held its slot, without a complete TLS
 // record from the client, before a newcomer at a full cap takes the slot.
 SERVER_HANDSHAKE_EVICT_QUIET :: time.Second
@@ -86,16 +92,18 @@ Server_Config :: struct {
 	// it is accepted, and a new HTTP/3 Initial is refused, unless a TCP
 	// handshake has held its slot for SERVER_HANDSHAKE_EVICT_QUIET without a
 	// complete TLS record from its client: that connection is closed and the
-	// newcomer takes its slot. Zero is
-	// SERVER_DEFAULT_HANDSHAKES. Negative turns the cap off. Cleartext is not
-	// counted: it has no handshake. An established connection does not hold a
-	// slot. HTTP/3's own table still bounds it.
+	// newcomer takes its slot. Zero is SERVER_DEFAULT_HANDSHAKES.
+	// SERVER_HANDSHAKES_OFF turns the cap off; any other negative value is
+	// .Invalid_Config. Cleartext is not counted: it has no handshake. An
+	// established connection does not hold a slot. HTTP/3's own table still
+	// bounds it.
 	max_handshakes:      int,
 	// Response encoders the handlers run at once, counted through the
 	// limit request_coding_limit gives them: a handler passes it to
 	// coding_encode_smaller (.Capacity past the limit) or Body_Encoder_Config.limit
 	// (.Capacity past it) and sends the body unencoded when refused. Zero is
-	// CODING_DEFAULT_MAX_ENCODERS. Negative turns the cap off.
+	// CODING_DEFAULT_MAX_ENCODERS. SERVER_ENCODERS_OFF turns the cap off; any
+	// other negative value is .Invalid_Config.
 	max_encoders:        int,
 	// Bytes the server may hold. The count is the uncharged gauge (TLS, Stream
 	// staging, an unmanaged HTTP/2 connection, HTTP/3) plus the root scope's
@@ -968,7 +976,7 @@ request_allocator :: proc(r: ^Server_Request) -> mem.Allocator {
 // (Server_Config.max_encoders), for coding_encode_smaller and
 // Body_Encoder_Config.limit. Nil when the server turned the cap off.
 request_coding_limit :: proc(r: ^Server_Request) -> ^Coding_Limit {
-	if r == nil || r._server == nil || r._server._config.max_encoders < 0 {
+	if r == nil || r._server == nil || r._server._config.max_encoders == SERVER_ENCODERS_OFF {
 		return nil
 	}
 
@@ -1559,6 +1567,14 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 		return result, false
 	}
 
+	if result.max_handshakes < 0 && result.max_handshakes != SERVER_HANDSHAKES_OFF {
+		return result, false
+	}
+
+	if result.max_encoders < 0 && result.max_encoders != SERVER_ENCODERS_OFF {
+		return result, false
+	}
+
 	if result.http1.max_connection_duration == 0 {
 		result.http1.max_connection_duration = result.max_connection_duration
 	}
@@ -1848,7 +1864,7 @@ server_h3_handshake_admit :: proc(user: rawptr) -> bool {
 
 	cap := s._config.max_handshakes
 
-	if cap < 0 {
+	if cap == SERVER_HANDSHAKES_OFF {
 		return true
 	}
 
@@ -1874,7 +1890,7 @@ server_h3_handshake_admit :: proc(user: rawptr) -> bool {
 server_h3_handshake_release :: proc(user: rawptr) {
 	s := cast(^Server)user
 
-	if s == nil || s._config.max_handshakes < 0 {
+	if s == nil || s._config.max_handshakes == SERVER_HANDSHAKES_OFF {
 		return
 	}
 
@@ -1980,7 +1996,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 	// the last slot. Released if the connection is never started.
 	handshake := false
 
-	if !full && secure && cap >= 0 {
+	if !full && secure && cap != SERVER_HANDSHAKES_OFF {
 		if s._handshakes >= cap {
 			if victim := server_handshake_victim(s, time.tick_now()); victim != nil {
 				server_handshake_evict(s, victim)

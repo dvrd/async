@@ -526,6 +526,8 @@ stable	Runtime_Error	variant	net.Shutdown_Error
 stable	Runtime_Error	variant	net.Connection_Error
 stable	Runtime_Error	variant	runtime.Allocator_Error
 stable	Runtime_Error	variant	Platform_Error
+stable	SERVER_ENCODERS_OFF	const	untyped integer
+stable	SERVER_HANDSHAKES_OFF	const	untyped integer
 stable	Server	struct	struct
 stable	Server_Config	struct	struct
 stable	Server_Config.endpoint	field	net.Endpoint
