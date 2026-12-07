@@ -71,7 +71,6 @@ Connection_Error :: enum {
 	Not_Ready,
 	Truncated,
 	Pending,
-	Partial,
 	Discarded,
 	Stateless_Reset,
 	Unsupported,

@@ -59,7 +59,6 @@ General_Error :: enum {
 	Unsupported_Operation,
 	Would_Deadlock,
 	Datagram_Truncated,
-	Partial_Datagram,
 	// The call is never valid in the handle's current state (write after
 	// finish, respond twice, I/O before a handshake ended).
 	Wrong_Phase,

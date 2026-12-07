@@ -170,8 +170,6 @@ send_hold :: proc(
 		return n, .None
 	case .Pending:
 		return 0, .Pending
-	case .Partial_Datagram:
-		return n, .Partial
 	case .Host_Cancelled:
 		return 0, .Cancelled
 	case .Deadline_Exceeded:

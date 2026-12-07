@@ -889,9 +889,7 @@ send_udp :: proc(socket: Datagram_Socket, peer: net.Endpoint, src: []u8, deadlin
 			return n, network_error(cause)
 		}
 
-		if n != len(src) {
-			return n, .Partial_Datagram
-		}
+		ensure(n == len(src), "socket: a datagram send is whole or fails")
 
 		return n, {}
 	}
@@ -997,9 +995,7 @@ send_udp_ecn :: proc(
 			return n, network_error(cause)
 		}
 
-		if n != len(src) {
-			return n, .Partial_Datagram
-		}
+		ensure(n == len(src), "socket: a datagram send is whole or fails")
 
 		return n, {}
 	}
