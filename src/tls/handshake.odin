@@ -277,51 +277,54 @@ engine_handshake_server_flight_verify :: proc(conn: ^Conn, flight: []u8) -> Erro
 	}
 
 	transcript_update(&transcript, encrypted_extensions)
-	if at < len(flight) && flight[at] == u8(Handshake_Type.Certificate_Request) {
-		request, e := handshake_next_message(flight, &at, .Certificate_Request)
 
-		if e != nil {
-			return handshake_fail(conn, e)
-		}
-
-		if conn.upstream_client {
-			// Upstream answers any well-formed request with no certificate.
-			if e = socket_certificate_request_check(request); e != nil {
-				return handshake_fail(conn, e)
-			}
-
-			conn.client_auth_requested = true
-			conn.client_auth_context_size = copy(conn.client_auth_context[:], request[5:][:request[4]])
-		} else if e = client_auth_request_decode(conn, request); e != nil {
-			return handshake_fail(conn, e)
-		}
-
-		transcript_update(&transcript, request)
-	}
-
-	// Abbreviate only when the PSK is still bound to this hostname and the peer
-	// omitted certificates. A certificate still takes the existing checks.
-	// Finished-only is not accepted for a full handshake.
+	// The ClientHello decided whether this handshake may resume: offered_session
+	// is set exactly when it offered a PSK. A server that authenticates with
+	// the PSK sends neither CertificateRequest nor Certificate (RFC 8446
+	// sections 4.3.2 and 4.4.2).
 	bound_session := conn.offered_session
 
-	if bound_session == nil {
-		bound_session = conn.config.session
+	if conn.psk_selected && bound_session == nil {
+		return handshake_fail(conn, .Unsolicited_Extension)
 	}
 
-	abbreviate := conn.psk_selected && session_offerable(bound_session, conn.config.server_name, time.now())
-
-	if abbreviate && string(selected) != string(bound_session.alpn[:bound_session.alpn_len]) {
+	if conn.psk_selected && string(selected) != string(bound_session.alpn[:bound_session.alpn_len]) {
 		return handshake_fail(conn, .Malformed_Message)
 	}
 
-	if !(abbreviate && at < len(flight) && flight[at] == u8(Handshake_Type.Finished)) {
+	if conn.psk_selected {
+		if at >= len(flight) || flight[at] != u8(Handshake_Type.Finished) {
+			return handshake_fail(conn, .Unexpected_Handshake_Message)
+		}
+
+		// The resumed session vouches for the certificate it verified.
+		conn.peer_not_after = bound_session.peer_not_after
+	} else {
+		if at < len(flight) && flight[at] == u8(Handshake_Type.Certificate_Request) {
+			request, e := handshake_next_message(flight, &at, .Certificate_Request)
+
+			if e != nil {
+				return handshake_fail(conn, e)
+			}
+
+			if conn.upstream_client {
+				// Upstream answers any well-formed request with no certificate.
+				if e = socket_certificate_request_check(request); e != nil {
+					return handshake_fail(conn, e)
+				}
+
+				conn.client_auth_requested = true
+				conn.client_auth_context_size = copy(conn.client_auth_context[:], request[5:][:request[4]])
+			} else if e = client_auth_request_decode(conn, request); e != nil {
+				return handshake_fail(conn, e)
+			}
+
+			transcript_update(&transcript, request)
+		}
+
 		if cert_error := handshake_flight_certificates_verify(conn, flight, &at, &transcript); cert_error != nil {
 			return cert_error
 		}
-
-	} else {
-		// The resumed session vouches for the certificate it verified.
-		conn.peer_not_after = bound_session.peer_not_after
 	}
 
 	if finished_error := handshake_flight_finished_verify(conn, flight, &at, &transcript); finished_error != nil {

@@ -240,6 +240,7 @@ resumption_flight_keeps_certificate_checks :: proc(t: ^testing.T) {
 	conn.config.session = &session
 	prepare := engine_client_hello_prepare(conn)
 	testing.expect_value(t, prepare, nil)
+	testing.expect(t, conn.psk_offered && conn.offered_session == &conn.offered)
 	sh_storage: [128]u8
 	sh := resumption_test_server_hello(sh_storage[:], true)
 	copy(conn.server_hello[:], sh)
@@ -275,6 +276,8 @@ resumption_flight_keeps_certificate_checks :: proc(t: ^testing.T) {
 	conn.phase = .Handshake_Pending
 	resumption_test_install(conn, shared, session.psk[:])
 	conn.psk_selected = true
+	// The failed verify above cleared the offer; this ClientHello made it.
+	conn.offered_session = &conn.offered
 	early_ee := []u8{8, 0, 0, 6, 0, 4, 0x00, 0x2a, 0x00, 0x00}
 	early := engine_handshake_server_flight_verify(conn, early_ee)
 	testing.expect_value(t, early, Error(Handshake_Error.Early_Data_Disabled))
@@ -282,16 +285,19 @@ resumption_flight_keeps_certificate_checks :: proc(t: ^testing.T) {
 	conn.phase = .Handshake_Pending
 	resumption_test_install(conn, shared, session.psk[:])
 	conn.psk_selected = true
+	// The failed verify above cleared the offer; this ClientHello made it.
+	conn.offered_session = &conn.offered
 	cert_flight: [11]u8
 	copy(cert_flight[:], ee)
 	cert_flight[6] = 11
 	certs := engine_handshake_server_flight_verify(conn, cert_flight[:])
-	testing.expect(t, certs != nil)
-	testing.expect(t, certs != .Early_Data_Disabled)
+	testing.expect_value(t, certs, Error(Handshake_Error.Unexpected_Handshake_Message))
 
 	conn.phase = .Handshake_Pending
 	resumption_test_install(conn, shared, session.psk[:])
 	conn.psk_selected = true
+	// The failed verify above cleared the offer; this ClientHello made it.
+	conn.offered_session = &conn.offered
 	resumed := engine_handshake_server_flight_verify(conn, flight[:])
 	testing.expect_value(t, resumed, nil)
 	keys, kerr := session_early_keys(&session)
@@ -549,7 +555,15 @@ resumption_test_install :: proc(conn: ^Conn, shared: [32]u8, psk: []u8) {
 }
 
 @(private)
-resumption_test_arm_flight :: proc(conn: ^Conn, dst: []u8, psk: []u8, accept_early: bool) -> []u8 {
+resumption_test_arm_flight :: proc(
+	conn: ^Conn,
+	dst: []u8,
+	psk: []u8,
+	accept_early: bool,
+	encrypted_extensions: []u8 = nil,
+	certificate_request: []u8 = nil,
+	certificate: []u8 = nil,
+) -> []u8 {
 	sh_storage: [128]u8
 	sh := resumption_test_server_hello(sh_storage[:], true)
 	if sh == nil || len(sh) > len(conn.server_hello) {
@@ -577,22 +591,30 @@ resumption_test_arm_flight :: proc(conn: ^Conn, dst: []u8, psk: []u8, accept_ear
 	if accept_early {
 		ee = []u8{8, 0, 0, 6, 0, 4, 0x00, 0x2a, 0x00, 0x00}
 	}
+	if encrypted_extensions != nil {
+		ee = encrypted_extensions
+	}
 	transcript: Handshake_Transcript
 	transcript_init(&transcript)
 	transcript_update(&transcript, conn.retry_transcript[:conn.retry_transcript_size])
 	transcript_update(&transcript, hello)
 	transcript_update(&transcript, conn.server_hello[:conn.server_hello_size])
 	transcript_update(&transcript, ee)
+	transcript_update(&transcript, certificate_request)
+	transcript_update(&transcript, certificate)
 	hash := transcript_snapshot(&transcript)
 	finished: [FINISHED_MESSAGE_SIZE]u8
 	defer crypto.zero_explicit(&finished, size_of(finished))
 	n, ferr := finished_encode(finished[:], secrets.server_traffic_secret, hash)
-	if ferr != nil || n != FINISHED_MESSAGE_SIZE || len(dst) < len(ee) + n {
+	size := len(ee) + len(certificate_request) + len(certificate) + n
+	if ferr != nil || n != FINISHED_MESSAGE_SIZE || len(dst) < size {
 		return nil
 	}
-	copy(dst, ee)
-	copy(dst[len(ee):], finished[:])
-	return dst[:len(ee) + n]
+	at := copy(dst, ee)
+	at += copy(dst[at:], certificate_request)
+	at += copy(dst[at:], certificate)
+	copy(dst[at:], finished[:])
+	return dst[:size]
 }
 
 @(private)
@@ -698,8 +720,10 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 	testing.expect(t, !exp.psk_offered)
 	exp_flight := resumption_test_arm_flight(exp, flight_buf[:], expired.psk[:], false)
 	testing.expect(t, exp_flight != nil)
+	// The ClientHello offered no PSK, so a server that selects one is
+	// unsolicited (engine_server_hello_decode refuses it on the wire).
 	exp_err := engine_handshake_server_flight_verify(exp, exp_flight)
-	testing.expect_value(t, exp_err, Error(Handshake_Error.Unexpected_Handshake_Message))
+	testing.expect_value(t, exp_err, Error(Hello_Error.Unsolicited_Extension))
 
 	later := time.time_add(time.now(), 2 * 3600 * time.Second)
 	testing.expect(t, session_cache_lookup(&cache, "example.com", later) == nil)
@@ -736,6 +760,95 @@ resumption_cache_resumes_isolates_and_expires :: proc(t: ^testing.T) {
 	testing.expect_value(t, engine_client_hello_prepare(survivor), nil)
 	testing.expect(t, survivor.psk_offered && survivor.offered_session == &survivor.offered)
 	testing.expect(t, survivor.offered.ticket == kept.ticket)
+}
+
+// Remembers one ticket for example.com in cache, as a connection that
+// verified a leaf expiring long after the test would, and returns it.
+resumption_test_cache_remember :: proc(cache: ^Session_Cache) -> ^Session {
+	master: [32]u8
+	for i in 0 ..< 32 {
+		master[i] = 0x31
+	}
+	defer crypto.zero_explicit(&master, size_of(master))
+	nst_buf: [128]u8
+	nst := resumption_test_nst(nst_buf[:], 3600, []u8{9, 8, 7, 6}, 0x1000)
+	stored := new(Conn)
+	defer free(stored)
+	stored.config.server_name = "example.com"
+	stored.config.client_session_cache = cache
+	stored.config.remember_tickets = true
+	stored.peer_not_after = resumption_test_not_after()
+	stored.application.have_resumption = true
+	copy(stored.application.resumption_secret[:], master[:])
+	stored.application.resumption_secret_size = len(master)
+	if application_post_message(stored, nst, true) != nil {
+		return nil
+	}
+	return session_cache_lookup(cache, "example.com", time.now())
+}
+
+// RFC 8446 sections 4.3.2 and 4.4.2: a server that authenticates with the
+// PSK sends neither CertificateRequest nor Certificate.
+@(test)
+resumption_flight_refuses_certificate_messages :: proc(t: ^testing.T) {
+	cache: Session_Cache
+	defer session_cache_clear(&cache)
+	found := resumption_test_cache_remember(&cache)
+	testing.expect(t, found != nil)
+	if found == nil {
+		return
+	}
+
+	requested := resumption_test_pending("example.com", &cache, nil)
+	defer free(requested)
+	defer handshake_keys_clear(requested)
+	testing.expect_value(t, engine_client_hello_prepare(requested), nil)
+	testing.expect(t, requested.psk_offered)
+	buf: [256]u8
+	cr := SERVER_CERTIFICATE_REQUEST
+	flight := resumption_test_arm_flight(requested, buf[:], found.psk[:], false, certificate_request = cr[:])
+	testing.expect(t, flight != nil)
+	request_err := engine_handshake_server_flight_verify(requested, flight)
+	testing.expect_value(t, request_err, Error(Handshake_Error.Unexpected_Handshake_Message))
+
+	certified := resumption_test_pending("example.com", &cache, nil)
+	defer free(certified)
+	defer handshake_keys_clear(certified)
+	testing.expect_value(t, engine_client_hello_prepare(certified), nil)
+	testing.expect(t, certified.psk_offered)
+	// Certificate with an empty context and an empty list.
+	certificate := []u8{11, 0, 0, 4, 0, 0, 0, 0}
+	flight = resumption_test_arm_flight(certified, buf[:], found.psk[:], false, certificate = certificate)
+	testing.expect(t, flight != nil)
+	certificate_err := engine_handshake_server_flight_verify(certified, flight)
+	testing.expect_value(t, certificate_err, Error(Handshake_Error.Unexpected_Handshake_Message))
+}
+
+// The ClientHello decides whether the handshake may resume. A clock that
+// steps back after it went out (the session now looks received in the
+// future) does not make a resuming server owe a certificate.
+@(test)
+resumption_is_decided_when_the_client_hello_offers :: proc(t: ^testing.T) {
+	cache: Session_Cache
+	defer session_cache_clear(&cache)
+	found := resumption_test_cache_remember(&cache)
+	testing.expect(t, found != nil)
+	if found == nil {
+		return
+	}
+
+	conn := resumption_test_pending("example.com", &cache, nil)
+	defer free(conn)
+	defer handshake_keys_clear(conn)
+	testing.expect_value(t, engine_client_hello_prepare(conn), nil)
+	testing.expect(t, conn.psk_offered)
+	buf: [256]u8
+	flight := resumption_test_arm_flight(conn, buf[:], found.psk[:], false)
+	testing.expect(t, flight != nil)
+	conn.offered.received = time.time_add(time.now(), time.Hour)
+	testing.expect(t, !session_offerable(&conn.offered, "example.com", time.now()))
+	testing.expect_value(t, engine_handshake_server_flight_verify(conn, flight), nil)
+	testing.expect(t, conn.peer_not_after == found.peer_not_after)
 }
 
 @(test)
