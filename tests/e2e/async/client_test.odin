@@ -71,6 +71,9 @@ UC_Job :: struct {
 	// client_exchange_failure, and client_exchange_fallback_failure.
 	failure:  async.Error,
 	fallback: async.Error,
+	// client_exchange_peer_code and client_exchange_not_processed at the end.
+	peer_code:     u64,
+	not_processed: bool,
 	// client_exchange_sent right after the begin and at the end (before the
 	// destroy), and whether the samples taken while the head was awaited and
 	// once it arrived ever showed the request on the wire, and the response
@@ -346,6 +349,8 @@ uc_end :: proc(j: ^UC_Job, error: async.Error) {
 	j.protocol, j.bound = async.client_exchange_protocol(&j.x)
 	j.failure = async.client_exchange_failure(&j.x)
 	j.fallback = async.client_exchange_fallback_failure(&j.x)
+	j.peer_code = async.client_exchange_peer_code(&j.x)
+	j.not_processed = async.client_exchange_not_processed(&j.x)
 	j.sent_end[0], j.sent_end[1] = async.client_exchange_sent(&j.x)
 	trailers := async.client_exchange_trailers(&j.x)
 	j.trailer_count = len(trailers)

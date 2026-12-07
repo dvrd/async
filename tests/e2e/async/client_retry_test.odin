@@ -179,6 +179,8 @@ UR_H2_Peer :: struct {
 	// The status the server sends on the first request before it refuses it;
 	// zero refuses it without an answer.
 	answer_first: int,
+	// Every request is refused, not only the first.
+	refuse_all: bool,
 }
 
 ur_h2_serve :: proc(p: ^UR_H2_Peer) {
@@ -223,7 +225,7 @@ ur_h2_serve :: proc(p: ^UR_H2_Peer) {
 				}
 			case 1:
 				count := sync.atomic_add(&p.requests, 1) + 1
-				if count == 1 {
+				if count == 1 || p.refuse_all {
 					// Refused once the request ends: here, or on the DATA
 					// frame that ends it.
 					first = stream
@@ -254,12 +256,13 @@ ur_h2_refuse :: proc(p: ^UR_H2_Peer, conn: net.TCP_Socket, stream: u32) {
 	sync.atomic_add(&p.refused, 1)
 }
 
-ur_h2_run :: proc(t: ^testing.T, method: async.HTTP_Method, body: []u8, answer_first := 0, headers: []async.HTTP_Header = nil, unbounded := false) -> (job: UC_Job, requests: int) {
+ur_h2_run :: proc(t: ^testing.T, method: async.HTTP_Method, body: []u8, answer_first := 0, headers: []async.HTTP_Header = nil, unbounded := false, refuse_all := false) -> (job: UC_Job, requests: int) {
 	r: async.Runtime
 	us_runtime(&r)
 	peer := new(UR_H2_Peer)
 	defer free(peer)
 	peer.answer_first = answer_first
+	peer.refuse_all = refuse_all
 	listener, port := loopback_listener()
 	peer.listener = listener
 	peer.worker = thread.create_and_start_with_poly_data(peer, ur_h2_serve)
@@ -470,4 +473,40 @@ client_retries_a_request_left_past_a_goaway :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, sync.atomic_load(&peer.connections), 2)
 	testing.expect_value(t, sync.atomic_load(&peer.requests), 3)
+}
+
+// client_exchange_peer_code and client_exchange_not_processed over HTTP/2: a
+// server that refuses the request again after the client's one retry leaves
+// the second REFUSED_STREAM (code 7) as the failure, and the request was not
+// processed.
+@(test)
+client_reports_a_refused_http2_request_as_not_processed :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	job, requests := ur_h2_run(t, .GET, nil, refuse_all = true)
+	testing.expect_value(t, job.error, async.Error(.Peer_Reset))
+	testing.expect_value(t, job.peer_code, u64(7))
+	testing.expect(t, job.not_processed, "a request refused twice was not processed")
+	testing.expect_value(t, requests, 2)
+}
+
+// A refusal after the response head says its code, and no longer promises
+// that the request was not processed.
+@(test)
+client_reports_the_peer_code_of_a_reset_after_the_head :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	job, _ := ur_h2_run(t, .POST, nil, 200)
+	testing.expect_value(t, job.error, async.Error(.Peer_Reset))
+	testing.expect_value(t, job.peer_code, u64(7))
+	testing.expect(t, !job.not_processed, "an answered request was processed")
+}
+
+// An exchange the server answered has no peer code and was processed.
+@(test)
+client_reports_no_peer_code_for_an_answered_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	job, _ := ur_h2_run(t, .GET, nil)
+	testing.expect_value(t, job.error, nil)
+	testing.expect_value(t, job.status, 200)
+	testing.expect_value(t, job.peer_code, u64(0))
+	testing.expect(t, !job.not_processed, "an answered request was processed")
 }
