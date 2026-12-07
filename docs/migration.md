@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### `request_peer` and `stream_peer` are `request_peer_identity` and `stream_peer_identity`
+
+The two procedures return the TLS `Peer_Identity` (the client certificate), not the peer's address, which docs/roadmap.md D2-41 adds as `request_peer_address`. The long names say which, as `H3_Request.peer_identity` already did. Signatures and behaviour are unchanged; the old names are gone (no alias). **Hosts check:** nothing to change (Saba and surf call neither).
+
 ### The offload pool, signals and coding_encode_smaller return Error
 
 `Offload_Error` is gone: `offload_init`, `offload_init_scoped`, `offload_submit`, `offload_submit_scoped`, `offload_submit_deferred`, `offload_poll`, `offload_cancel`, `offload_release`, `offload_join` and `offload_destroy` return the root `Error`, mapped as docs/errors.md section 1 says: `Full`, `Abandoned_Limit`, `Identity_Exhausted`, `Resource_Limit` and `Resources_Closed` are `.Capacity`; `Expired` is `.Deadline_Exceeded` (`is_timeout` is true); `Invalid_Handle` and `Not_Initialized` are `.Not_Initialized`; `Busy` is `.Wrong_Phase`; `Stopped` is `.Handle_Closed`; `Wrong_Context` is `.Would_Deadlock`; `Allocation_Failed` is the allocator's `mem.Allocator_Error`; `Thread_Failed` is `General_Error.Thread_Creation_Failed`; `Invalid_Config` and `Invalid_Resources` are `General_Error.Invalid_Config`; `None` is `nil`. `signal_create` and `signal_retain` return `(Signal, Error)` in place of `(Signal, bool)`: `General_Error.Invalid_Config` for a nil argument, the allocator's error, `.Not_Initialized` for a zero signal. `coding_encode_smaller` returns `(encoded, error)`: nil bytes with a nil error means "send it unencoded", nil bytes with an error says why (`.Capacity` for a full `Coding_Limit`).

@@ -59,7 +59,7 @@ App :: struct {
 	begin_error:       async.Error,
 	port, quic_port:   int,
 	ready, done:       sync.Sema,
-	// What request_peer must say, and what the handler saw.
+	// What request_peer_identity must say, and what the handler saw.
 	identity:          bool,
 	expected:          [32]u8,
 	requests, matched: int,
@@ -67,7 +67,7 @@ App :: struct {
 
 handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^App)user
-	peer := async.request_peer(r)
+	peer := async.request_peer_identity(r)
 	sync.atomic_add(&app.requests, 1)
 	if peer.authenticated == app.identity && (!app.identity || peer.certificate_sha256 == app.expected) {
 		sync.atomic_add(&app.matched, 1)
@@ -141,7 +141,7 @@ serve :: proc(mode, dir, identity: string, auth: ^async.Client_Auth_Config, expe
 	stop_runtime(&r)
 	requests, matched := sync.atomic_load(&app.requests), sync.atomic_load(&app.matched)
 	fmt.assertf(requests == (1 if expect else 0), "the handler ran %d times", requests)
-	fmt.assertf(matched == requests, "request_peer matched in %d of %d requests", matched, requests)
+	fmt.assertf(matched == requests, "request_peer_identity matched in %d of %d requests", matched, requests)
 	assert(async.certificate_destroy(server_store) == nil)
 	free(app)
 }

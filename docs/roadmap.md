@@ -63,7 +63,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-41 The peer address on a request
 
-**Today:** `request_peer` (`src/server.odin`) returns the TLS `Peer_Identity` only; the remote address is read for `max_connections_per_address` but not kept for the handler.
+**Today:** `request_peer_identity` (`src/server.odin`) returns the TLS `Peer_Identity` only; the remote address is read for `max_connections_per_address` but not kept for the handler.
 
 **Decision (2026-12):** "request_peer_address(r) -> net.Endpoint on h1/h2/h3".
 

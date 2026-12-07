@@ -752,12 +752,12 @@ stream_connection :: proc(s: ^Stream) -> (net.Async_Connection, Error) {
 
 // The authenticated client certificate a TLS server Stream received, or the
 // zero value: for TCP, for a TLS client, and before the handshake completed.
-stream_peer :: proc(s: ^Stream) -> Peer_Identity {
+stream_peer_identity :: proc(s: ^Stream) -> Peer_Identity {
 	if !stream_valid(s) || s._tls == nil || s._tls.server == nil || s._phase != .Open {
 		return {}
 	}
 
-	if !owner_or_idle(s._task, "stream_peer") {
+	if !owner_or_idle(s._task, "stream_peer_identity") {
 		return {}
 	}
 

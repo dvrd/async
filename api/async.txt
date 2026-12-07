@@ -1035,7 +1035,7 @@ stable	request_header	proc	proc(r: ^Server_Request, name: string) -> (string, bo
 stable	request_headers_next	proc	proc(r: ^Server_Request, iter: ^int) -> (HTTP_Header, bool)
 stable	request_method	proc	proc(r: ^Server_Request) -> string
 stable	request_path	proc	proc(r: ^Server_Request) -> string
-stable	request_peer	proc	proc(r: ^Server_Request) -> Peer_Identity
+stable	request_peer_identity	proc	proc(r: ^Server_Request) -> Peer_Identity
 stable	request_protocol	proc	proc(r: ^Server_Request) -> Protocol
 stable	request_reset	proc	proc(r: ^Server_Request) -> bool
 stable	request_scheme	proc	proc(r: ^Server_Request) -> string
@@ -3765,7 +3765,7 @@ internal	stream_io_check	proc	proc(s: ^Stream, deadline: Deadline) -> Error
 internal	stream_linger	proc	proc(s: ^Stream, l: ^Stream_Linger, deadline: Deadline) -> Resume_Result
 internal	stream_net_error	proc	proc(s: ^Stream, e: net.Network_Error) -> Error
 internal	stream_note_tls	proc	proc(s: ^Stream)
-internal	stream_peer	proc	proc(s: ^Stream) -> Peer_Identity
+internal	stream_peer_identity	proc	proc(s: ^Stream) -> Peer_Identity
 internal	stream_phase_error	proc	proc(s: ^Stream) -> Error
 internal	stream_progress	proc	proc(s: ^Stream) -> [5]bool
 internal	stream_pump	proc	proc(s: ^Stream) -> (Resume_Result, Error)

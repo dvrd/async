@@ -129,7 +129,7 @@ US_App :: struct {
 	// exchanges exchange_cancel ended after it.
 	send_failed:   [async.Protocol]int,
 	cancelled:     [async.Protocol]int,
-	// up_handler, per protocol: request_peer of /certified and of /anonymous.
+	// up_handler, per protocol: request_peer_identity of /certified and of /anonymous.
 	peers:         [async.Protocol][2]async.Peer_Identity,
 	// What response_deadline returned for /poll.
 	deadline_error: async.Error,
@@ -2324,12 +2324,12 @@ UP_SERVER_KEY :: #load("../../testdata/mtls/server-key.pem")
 UP_CLIENT_CERT :: #load("../../testdata/mtls/client.pem")
 UP_CLIENT_KEY :: #load("../../testdata/mtls/client-key.pem")
 
-// Records request_peer: /certified in slot 0, anything else in slot 1.
+// Records request_peer_identity: /certified in slot 0, anything else in slot 1.
 up_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	protocol := async.request_protocol(r)
 	slot := 0 if async.request_path(r) == "/certified" else 1
-	app.peers[protocol][slot] = async.request_peer(r)
+	app.peers[protocol][slot] = async.request_peer_identity(r)
 	intrinsics.atomic_add(&app.requests[protocol], 1)
 	_ = async.response_text(w, 200, "ok")
 
@@ -2338,7 +2338,7 @@ up_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 
 // A server that asks for client certificates in tls.client_auth, which the
 // HTTP/3 listener takes too: a client that presents one is named by
-// request_peer on each protocol (authenticated, with the SHA-256 of its
+// request_peer_identity on each protocol (authenticated, with the SHA-256 of its
 // certificate), and a client that presents none is served with the zero
 // identity.
 @(test)
@@ -2409,9 +2409,9 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	us_stop(t, app)
 	for p in async.Protocol {
 		testing.expectf(t, app.peers[p][0].authenticated, "%v: the client certificate authenticated", p)
-		testing.expectf(t, app.peers[p][0].certificate_sha256 == expected, "%v: request_peer names the client certificate", p)
+		testing.expectf(t, app.peers[p][0].certificate_sha256 == expected, "%v: request_peer_identity names the client certificate", p)
 	}
-	testing.expect(t, app.peers[.HTTP1][1] == {}, "without a certificate request_peer is the zero identity")
+	testing.expect(t, app.peers[.HTTP1][1] == {}, "without a certificate request_peer_identity is the zero identity")
 	async.h3_pool_destroy(pool)
 	async.cert_pool_destroy(roots)
 	testing.expect(t, async.certificate_destroy(client_store) == nil, "client store destroyed")

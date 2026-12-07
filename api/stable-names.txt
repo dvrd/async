@@ -195,7 +195,7 @@ request_header
 request_headers_next
 request_method
 request_path
-request_peer
+request_peer_identity
 request_protocol
 request_reset
 request_scheme

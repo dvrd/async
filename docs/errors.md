@@ -436,7 +436,7 @@ session) takes any caller.
   gate as the shutdowns), `h3_listener_port`, `server_port`,
   `deferred_producer_complete`,
   `deferred_producer_release`, the `request_*` field getters (method, path,
-  headers, `request_peer`, ...), and the pure procs (`error_from_*`,
+  headers, `request_peer_identity`, ...), and the pure procs (`error_from_*`,
   `deadline_*`, `coding_*`, `address_public_only`). The shutdowns,
   `h3_listener_wake` and the two stats calls pass a gate (`Any_Thread_Gate`, server.odin) that the
   handle's destroy closes: a call racing the destroy, or made after it, does
@@ -949,7 +949,7 @@ Changed after v0.10.0:
   95% of `memory_limit` idle connections are shut down as
   `h1_server_shutdown`/`h2_server_shutdown` do. A negative `memory_limit` is
   `.Invalid_Config` from `server_begin` (row 1).
-- **`request_peer`** (the client certificate of the request's connection)
+- **`request_peer_identity`** (the client certificate of the request's connection)
   returns a value, never an `Error`: the zero `Peer_Identity` over cleartext,
   without `client_auth`, or when the client sent no certificate.
 - **Websocket tunnel entry points:** `ws_accept_h2`, `ws_accept_h3` and

@@ -198,7 +198,7 @@ HANDSHAKE_DEADLINE_PASSES :: 1024
 // Advances the handshake. Call it on each resume until it stops returning
 // .Pending; it drives the Stream itself (stream_drive). On .Pending call
 // accept_tls_wait and return what it asks for. .None means established:
-// s.protocol holds the negotiated ALPN protocol and stream_peer the client
+// s.protocol holds the negotiated ALPN protocol and stream_peer_identity the client
 // identity; later calls return .None again. A TLS failure is .Network_Error
 // (or .Invalid_Config for a refused configuration); stream_failure(s) has
 // the alert.

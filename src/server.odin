@@ -189,7 +189,7 @@ Server_Request :: struct {
 	// called again, and the server holds the request until it closes.
 	_finished: bool,
 	// HTTP/1.1 and HTTP/2: the connection's client certificate, read when
-	// the record was made (request_peer).
+	// the record was made (request_peer_identity).
 	_peer:     Peer_Identity,
 }
 
@@ -857,7 +857,7 @@ request_content_length :: proc(r: ^Server_Request) -> i64 {
 // of the leaf certificate. The zero value over cleartext, without client_auth,
 // and when the client sent no certificate. A request that arrived as HTTP/3
 // early data sees the identity the resumed session carried.
-request_peer :: proc(r: ^Server_Request) -> Peer_Identity {
+request_peer_identity :: proc(r: ^Server_Request) -> Peer_Identity {
 	if r == nil {
 		return {}
 	}
@@ -2484,7 +2484,7 @@ server_h1_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> 
 			_via    = Server_H1{ c, request },
 			_server = s,
 			_owner  = conn,
-			_peer   = stream_peer(&conn.stream),
+			_peer   = stream_peer_identity(&conn.stream),
 		}
 	}
 
@@ -2596,7 +2596,7 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 		made^ = {
 			_via    = Server_H2{ h2, request },
 			_server = s,
-			_peer   = stream_peer(&conn.stream),
+			_peer   = stream_peer_identity(&conn.stream),
 		}
 
 		rec = made

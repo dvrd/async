@@ -173,7 +173,7 @@ transport_declares_the_stream_interface :: proc(t: ^testing.T) {
 	quiescent: proc(_: ^Stream) -> bool = stream_quiescent
 	destroy: proc(_: ^Stream) = stream_destroy
 	connection: proc(_: ^Stream) -> (net.Async_Connection, Error) = stream_connection
-	peer: proc(_: ^Stream) -> Peer_Identity = stream_peer
+	peer: proc(_: ^Stream) -> Peer_Identity = stream_peer_identity
 	failure: proc(_: ^Stream) -> Error = stream_failure
 	dns_status: proc(_: ^Stream) -> DNS_Status = stream_dns_status
 	idle: proc(_: ^Stream) -> bool = stream_idle
