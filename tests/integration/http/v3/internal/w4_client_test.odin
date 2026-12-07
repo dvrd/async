@@ -514,6 +514,76 @@ w4_client_early_flags_per_exchange :: proc(t: ^testing.T) {
 	pool_close(pool)
 }
 
+// An unsafe method waits for the handshake even when early data is asked for
+// and the session allows it; a safe one goes out in 0-RTT.
+@(test)
+w4_client_early_data_carries_safe_methods_only :: proc(t: ^testing.T) {
+	keys: tls.Server_Ticket_Keys
+	assert(tls.server_ticket_keys_init(&keys) == nil)
+	defer tls.server_ticket_keys_close(&keys)
+	replay: tls.Anti_Replay
+	assert(tls.anti_replay_init(&replay) == nil)
+	defer tls.anti_replay_close(&replay)
+	early := tls.Server_Early_Data_Config {
+		replay  = &replay,
+		max_age = 10 * time.Second,
+	}
+	tickets := tls.Server_Ticket_Config {
+		keys         = &keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+		early_data   = &early,
+	}
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f, {tickets = &tickets, early_request_policy = e2e_early_policy, max_request_body = 1 << 20}) {
+		return
+	}
+
+	defer e2e_stop(f)
+	cache: tls.Session_Cache
+	defer tls.session_cache_clear(&cache)
+	result := new(Client_Result)
+	defer free(result)
+	data: [2000]u8
+	requests := [?]Client_Request {
+		{method = "GET", target = "/fix/300", session_cache = &cache},
+		{method = "POST", target = "/echo", body = data[:], session_cache = &cache, early_data = true},
+		{method = "GET", target = "/fix/300", session_cache = &cache, early_data = true},
+	}
+
+	for request, index in requests {
+		pool := new(Pool)
+		e2e_exchange(f, pool, request, E2E_EXCHANGE_WAIT, result)
+		testing.expectf(t, result.error == .None && result.status == 200, "request %d (%s): %v %q", index, request.method, result.error, e2e_reason(result))
+
+		switch index {
+		case 1:
+			testing.expect(t, result.resumed, "the POST resumed")
+			testing.expectf(t, !result.early_sent && !result.early_accepted, "the POST waited for the handshake: early_sent %v early_accepted %v", result.early_sent, result.early_accepted)
+		case 2:
+			testing.expectf(t, result.early_sent && result.early_accepted, "the GET went in 0-RTT: early_sent %v early_accepted %v", result.early_sent, result.early_accepted)
+		}
+
+		// The next connection resumes with a ticket this one received.
+		until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+
+		for tls.session_cache_lookup(&cache, "synthetic.invalid", time.now()) == nil && time.diff(time.now(), until) > 0 {
+			e2e_pump(pool)
+			time.sleep(2 * time.Millisecond)
+		}
+
+		for _ in 0 ..< 20 {
+			e2e_pump(pool)
+			time.sleep(2 * time.Millisecond)
+		}
+
+		pool_close(pool)
+		free(pool)
+	}
+}
+
 w4_cancel_now :: proc(data: rawptr) -> bool {
 	return true
 }

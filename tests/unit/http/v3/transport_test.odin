@@ -652,3 +652,15 @@ client_skips_a_ticket_it_cannot_keep :: proc(t: ^testing.T) {
 	testing.expect(t, tls.session_cache_get(&cache, "example.test", time.now(), &cached))
 	testing.expect_value(t, cached.lifetime_sec, u32(3600))
 }
+
+// Only a safe method goes out in 0-RTT (RFC 8470 section 4.1).
+@(test)
+client_early_permission_allows_safe_methods_only :: proc(t: ^testing.T) {
+	for method in ([]string{"GET", "HEAD", "OPTIONS", "TRACE"}) {
+		testing.expectf(t, client_early_permission(method), "%s is safe", method)
+	}
+
+	for method in ([]string{"POST", "PUT", "DELETE", "PATCH", "CONNECT", "FOO", "get", ""}) {
+		testing.expectf(t, !client_early_permission(method), "%q is not sent early", method)
+	}
+}

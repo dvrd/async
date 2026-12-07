@@ -2107,7 +2107,7 @@ client_early_choose :: proc(c: ^Client) -> bool {
 	c.have_session = true
 	c.early_offered =
 		c.request.early_data &&
-		c.request.method != "CONNECT" &&
+		client_early_permission(c.request.method) &&
 		tls.quic_session_early_scope_matches(session, scope, time.now())
 
 	return true
@@ -2199,8 +2199,11 @@ client_early_config :: proc(c: ^Client) -> quic.Adopt_Config {
 	}
 }
 
+// Whether a request may go out in 0-RTT: only a safe method (RFC 9110
+// section 9.2.1), as RFC 8470 section 4.1 requires of a client that knows
+// nothing more of the server.
 client_early_permission :: proc(method: string) -> bool {
-	return true
+	return method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE"
 }
 
 client_early_start :: proc(c: ^Client, request: Client_Request) -> bool {

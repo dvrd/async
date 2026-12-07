@@ -118,6 +118,9 @@ Upload_Source :: struct {
 
 Client_Request :: struct {
 	body_sink:                 ^Body_Sink,
+	// Send the request in 0-RTT when the session allows it; only a safe
+	// method (GET, HEAD, OPTIONS, TRACE) is, as RFC 8470 section 4.1
+	// requires. Another waits for the handshake.
 	early_data:                bool,
 	session_cache:             ^tls.Session_Cache,
 	trailers:                  []Field,
