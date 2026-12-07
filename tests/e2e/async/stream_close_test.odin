@@ -196,6 +196,12 @@ flood_end :: proc(s: ^Flood_Sender, conn: ^tls.Conn) {
 	if s.close_when != nil && !sync.sema_wait_with_timeout(s.close_when, 10 * time.Second) {
 		s.failure = "the closer never began its close"
 	}
+	// The end goes on the wire before the descriptor closes: a child process
+	// that inherited it (forked inside e2e_dial_tcp's window) would otherwise
+	// keep the connection open, and the closer's linger would wait out its
+	// second. Only the send side: once the closer shut its own (peer ends
+	// .After), Darwin refuses .Both (ENOTCONN) and sends nothing.
+	_ = net.shutdown(s.socket, .Send)
 	if conn != nil {
 		_ = tls.abort(conn)
 	} else {
