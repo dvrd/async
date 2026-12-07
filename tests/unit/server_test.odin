@@ -731,6 +731,10 @@ server_handshake_release_counts_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._handshakes, 1)
 }
 
+// A window in which a destroy that ignored the gate would finish; a correct
+// one never does, so this cannot fail by speed.
+GATE_OBSERVATION :: 50 * time.Millisecond
+
 // A server_shutdown from another thread that is still inside its call when
 // the server's task finishes and destroys the server: the release waits for
 // it before it frees the wake signal, and a shutdown after the release does
@@ -762,9 +766,11 @@ server_release_waits_for_a_shutdown_in_progress :: proc(t: ^testing.T) {
 	for start := time.tick_now(); !sync.atomic_load(&s._gate.closed) && time.tick_since(start) < 2 * time.Second; {
 	}
 	testing.expect(t, sync.atomic_load(&s._gate.closed), "release did not reach the gate")
-	// The release is in the gate: one that did not wait would finish now.
-	time.sleep(50 * time.Millisecond)
+	// The release is in the gate: one that did not wait would finish now. While
+	// the shutdown holds the gate the record is intact.
+	time.sleep(GATE_OBSERVATION)
 	testing.expect(t, !sync.atomic_load(&p.released), "the release waited for the shutdown in progress")
+	testing.expect(t, s._self != nil && s._signal != {}, "the server is intact while the gate is held")
 	any_thread_leave(&s._gate)
 	thread.join(releaser)
 	thread.destroy(releaser)

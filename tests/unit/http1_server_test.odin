@@ -198,9 +198,11 @@ h1_server_stats_from_another_thread :: proc(t: ^testing.T) {
 	for start := time.tick_now(); !sync.atomic_load(&p.c._gate.closed) && time.tick_since(start) < 2 * time.Second; {
 	}
 	testing.expect(t, sync.atomic_load(&p.c._gate.closed), "destroy did not reach the gate")
-	// The destroy is in the gate: one that did not wait would finish now.
-	time.sleep(50 * time.Millisecond)
+	// The destroy is in the gate: one that did not wait would finish now. While
+	// the reader holds the gate the record is intact.
+	time.sleep(GATE_OBSERVATION)
 	testing.expect(t, !sync.atomic_load(&p.destroyed), "the destroy waited for the read in progress")
+	testing.expect_value(t, p.c._stats.requests, u64(3))
 	any_thread_leave(&p.c._gate)
 	thread.join(destroyer)
 	thread.destroy(destroyer)
