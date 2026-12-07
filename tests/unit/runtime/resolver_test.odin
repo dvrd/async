@@ -1,5 +1,6 @@
 package async_runtime
 
+import "core:log"
 import "core:net"
 import "core:testing"
 import "core:time"
@@ -1084,4 +1085,79 @@ dns_connect_attempt_delay_defaults_and_floor :: proc(t: ^testing.T) {
 	d = {}
 	testing.expect_value(t, begin_dns_connect(&d, &s.q, -time.Millisecond).status, DNS_Status.Invalid_Config)
 	testing.expect_value(t, DNS_CONNECT_ATTEMPT_DELAY, 250 * time.Millisecond)
+}
+
+FUZZ_ROUNDS :: 100_000
+
+fuzz_next :: proc(state: ^u64) -> u64 {
+	state^ ~= state^ << 13
+	state^ ~= state^ >> 7
+	state^ ~= state^ << 17
+	return state^
+}
+
+// Applies one of the five mutations of the pattern to input in place: it
+// stays as it is, one bit flips, one byte is overwritten, it is truncated, or
+// it becomes noise of a random length. The result reports whether it was
+// changed.
+fuzz_mutate_bytes :: proc(state: ^u64, input: []u8) -> (out: []u8, mutated: bool) {
+	out = input
+	if len(input) == 0 do return
+	switch fuzz_next(state) % 5 {
+	case 0:
+		return input, false
+	case 1:
+		input[fuzz_next(state) % u64(len(input))] ~= u8(1) << (fuzz_next(state) % 8)
+	case 2:
+		input[fuzz_next(state) % u64(len(input))] = u8(fuzz_next(state))
+	case 3:
+		out = input[:fuzz_next(state) % u64(len(input) + 1)]
+	case:
+		for i in 0 ..< len(input) {
+			input[i] = u8(fuzz_next(state))
+		}
+		out = input[:fuzz_next(state) % u64(len(input) + 1)]
+	}
+	return out, true
+}
+
+// Fixed seed, bounded rounds: answers from dns_test_response with an optional
+// alias record and one to nine address records, then flipped, overwritten,
+// truncated and noise copies, each decoded against a freshly initialised
+// query. The decoder must return a status, keep the result count within the
+// result array and the alias count within the alias array, and leave the
+// alias chain as it was when it rejects the answer; the unmutated seed must
+// succeed.
+@(test)
+dns_decode_survives_mutated_and_random_answers :: proc(t: ^testing.T) {
+	state := u64(0x94d049bb133111eb)
+	accepted := 0
+	for _ in 0 ..< FUZZ_ROUNDS {
+		s: DNS_Test_State
+		dns_test_init(&s)
+		addresses := 1 + int(fuzz_next(&state) % 9)
+		alias := fuzz_next(&state) % 2 == 0
+		n := dns_test_response(&s, addresses + (1 if alias else 0))
+		owner := 12
+		if alias {
+			at, target := dns_test_alias(s.rx[:], n, "alias")
+			n, owner = at, target
+		}
+		for _ in 0 ..< addresses {
+			n = dns_test_address(s.rx[:], n, owner)
+		}
+		input, mutated := fuzz_mutate_bytes(&state, s.rx[:n])
+		status := dns_decode(&s.q, input, 0)
+		if !mutated do testing.expect_value(t, status, DNS_Status.Success)
+		testing.expect(t, s.q._count >= 0 && s.q._count <= len(s.results))
+		testing.expect(t, s.q._alias_count >= 1 && s.q._alias_count <= len(s.aliases))
+		testing.expect(t, s.q._lanes[0]._aliases >= 1 && s.q._lanes[0]._aliases <= s.q._alias_count)
+		if status == .Success {
+			accepted += 1
+		} else if status != .Follow_Alias {
+			testing.expect_value(t, s.q._lanes[0]._aliases, 1)
+			testing.expect_value(t, s.q._alias_count, 1)
+		}
+	}
+	log.infof("dns_decode: %d of %d rounds succeeded", accepted, FUZZ_ROUNDS)
 }
