@@ -628,3 +628,38 @@ record_header_looks_like_http_names_request_lines :: proc(t: ^testing.T) {
 		testing.expectf(t, !record_header_looks_like_http(header), "%q", line)
 	}
 }
+
+activation_test_schedule :: proc(_: rawptr, _: proc(rawptr), _: rawptr) {}
+
+activation_test_done :: proc(op: ^Async_Handshake_Operation) {
+	(cast(^int)op.user_data)^ += 1
+}
+
+// The client's Finished went out, but the application keys could not be
+// installed: the handshake op must not complete as a success.
+@(test)
+async_finished_without_application_keys_fails_the_handshake :: proc(t: ^testing.T) {
+	c := idle_test_ready()
+	c.executor.schedule = activation_test_schedule
+	c.protocol.phase = .Handshake_Keys_Ready
+	c.protocol.handshake_complete = false
+	c.protocol.have_server_finished_transcript = false
+	calls := 0
+	op := Async_Handshake_Operation {
+		callback  = activation_test_done,
+		user_data = &calls,
+		pending   = true,
+	}
+	c.handshake_op = &op
+	c.tx_kind = .Finished
+	c.tx_size = 10
+	c.tx.result = {
+		count = 10,
+	}
+	async_send_process(&c)
+	testing.expect(t, c.failure != nil, "no failure recorded")
+	testing.expect_value(t, c.protocol.phase, Conn_Phase.Failed)
+	testing.expect(t, calls == 0 || op.err != nil, "the handshake completed as a success")
+	record_protection_clear(&c.protocol.application.send)
+	record_protection_clear(&c.protocol.application.receive)
+}

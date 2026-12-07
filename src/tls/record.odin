@@ -732,7 +732,11 @@ async_send_process :: proc(conn: ^Async_Conn) {
 	case .Hello, .Retry:
 		conn.protocol.phase = .Awaiting_Server_Hello
 	case .Finished:
-		handshake_application_activate(&conn.protocol, false)
+		if activation_error := handshake_application_activate(&conn.protocol, false); activation_error != nil {
+			async_terminal(conn, transport.Connection_Error.Protocol_Failed, activation_error)
+			return
+		}
+
 		async_handshake_complete(conn, {})
 	case .Data:
 		if conn.write_op != nil {
