@@ -6,7 +6,9 @@ import "core:crypto/sha2"
 import "core:encoding/hex"
 import "core:fmt"
 import "core:mem"
+import "core:net"
 import "core:testing"
+import "core:time"
 
 // The engine's schedule path (upstream's generic schedule driven the way the
 // client engine drives it) for the suites beyond TLS_AES_128_GCM_SHA256.
@@ -635,12 +637,23 @@ activation_test_done :: proc(op: ^Async_Handshake_Operation) {
 	(cast(^int)op.user_data)^ += 1
 }
 
+activation_test_submit :: proc(
+	_: rawptr,
+	_: ^net.Async_Operation,
+	_: net.Async_Operation_Kind,
+	_: []u8,
+	_: time.Tick,
+) -> net.Network_Error {
+	return net.Connection_Error.Closed
+}
+
 // The client's Finished went out, but the application keys could not be
 // installed: the handshake op must not complete as a success.
 @(test)
 async_finished_without_application_keys_fails_the_handshake :: proc(t: ^testing.T) {
 	c := idle_test_ready()
 	c.executor.schedule = activation_test_schedule
+	c.transport.submit = activation_test_submit
 	c.protocol.phase = .Handshake_Keys_Ready
 	c.protocol.handshake_complete = false
 	c.protocol.have_server_finished_transcript = false
@@ -659,7 +672,16 @@ async_finished_without_application_keys_fails_the_handshake :: proc(t: ^testing.
 	async_send_process(&c)
 	testing.expect(t, c.failure != nil, "no failure recorded")
 	testing.expect_value(t, c.protocol.phase, Conn_Phase.Failed)
-	testing.expect(t, calls == 0 || op.err != nil, "the handshake completed as a success")
+	for _ in 0 ..< 8 {
+		if calls != 0 do break
+		async_pump(&c)
+	}
+
+	testing.expect_value(t, calls, 1)
+	testing.expect_value(t, op.err, net.Network_Error(net.Connection_Error.Protocol_Failed))
+	testing.expect_value(t, op.result, Error(General_Error.Invalid_State))
+	async_pump(&c)
+	testing.expect_value(t, calls, 1)
 	record_protection_clear(&c.protocol.application.send)
 	record_protection_clear(&c.protocol.application.receive)
 }
