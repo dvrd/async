@@ -246,8 +246,8 @@ h3_wait_probe_resume :: proc(data: rawptr) -> Resume_Result {
 		if sleep_until(p.r, deadline_after(p.r, 50 * time.Millisecond)) != .Pending {
 			return .Done
 		}
-		// ...then an exchange whose lane is not watched yet waits 500 ms.
-		p.armed, _ = h3_wait(p.r, {}, false, 500 * time.Millisecond, true, false, {})
+		// ...then an exchange whose lane is not watched yet waits 60 s.
+		p.armed, _ = h3_wait(p.r, {}, false, 60 * time.Second, true, false, {})
 		return p.armed
 	}
 	p.resumed = time.tick_now()
@@ -256,7 +256,9 @@ h3_wait_probe_resume :: proc(data: rawptr) -> Resume_Result {
 }
 
 // h3_wait before a lane's socket is watched keeps an earlier timer the task
-// armed: the task still resumes at ~50 ms, not at the lane's 500 ms.
+// armed: the task still resumes at its 50 ms, not at the lane's 60 s. The
+// waits are hang guards: a task that resumed by the 60 s wait would not finish
+// within them.
 @(test)
 h3_wait_keeps_an_earlier_timer :: proc(t: ^testing.T) {
 	r: Runtime
@@ -271,13 +273,13 @@ h3_wait_keeps_an_earlier_timer :: proc(t: ^testing.T) {
 		on_done = proc(data: rawptr) {sync.post(&(cast(^H3_Wait_Probe)data).done)},
 	}
 	testing.expect(t, spawn(&r, &p.task) == nil)
-	finished := sync.sema_wait_with_timeout(&p.done, 5 * time.Second)
+	finished := sync.sema_wait_with_timeout(&p.done, 30 * time.Second)
 	testing.expect(t, finished, "the task finished")
 	testing.expect_value(t, p.armed, Resume_Result.Waiting)
 	if finished {
 		took := time.tick_diff(p.start, p.resumed)
-		log.infof("a task with a 50 ms timer, then h3_wait for 500 ms, resumed after %v", took)
-		testing.expectf(t, took >= 50 * time.Millisecond && took < 500 * time.Millisecond, "resumed after %v, before the 500 ms h3_wait ends", took)
+		log.infof("a task with a 50 ms timer, then h3_wait for 60 s, resumed after %v", took)
+		testing.expectf(t, took >= 50 * time.Millisecond && took < 30 * time.Second, "resumed after %v: by the 50 ms timer, not the 60 s h3_wait", took)
 	}
 	testing.expect(t, wait_idle(&r) == nil)
 	shutdown(&r)
