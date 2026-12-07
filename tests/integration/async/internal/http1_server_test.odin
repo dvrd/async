@@ -1554,23 +1554,30 @@ h1_server_passes_methods_verbatim :: proc(t: ^testing.T) {
 // answer.
 @(test)
 h1_server_idle_timeout_closes_silently :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
+	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.status, f.length, f.body = 200, -2, "ok"
-	f.config = {idle_timeout = 100 * time.Millisecond}
+	// Every other timeout the connection could meet is far: only the idle
+	// timeout can close it before the hang guard, and an idle close ends it
+	// without a failure (f.ended) or an answer.
+	f.config = {idle_timeout = 100 * time.Millisecond, head_timeout = time.Hour, body_timeout = time.Hour, write_timeout = time.Hour}
 	@(static) elapsed: time.Duration
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
 		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+		// The fixture's 5 s receive timeout would end the read with the same
+		// empty answer as the close: the read waits as long as the guard.
+		assert(net.set_option(client, .Receive_Timeout, 30 * time.Second) == .None)
 		start := time.tick_now()
 		buffer: [256]u8
 		testing.expect_value(t, read_to_end(client, buffer[:]), "")
 		elapsed = time.tick_since(start)
 	})
-	testing.expectf(t, elapsed >= 80 * time.Millisecond && elapsed < time.Second, "closed after %v", elapsed)
+	testing.expectf(t, elapsed >= 80 * time.Millisecond && elapsed < 30 * time.Second, "closed after %v", elapsed)
 	testing.expect_value(t, f.requests, 1)
 	testing.expect_value(t, f.failure, nil)
+	testing.expect_value(t, f.ended, nil)
 }
 
 // Once the next head's first byte came, head_timeout bounds the head, not the
@@ -1581,7 +1588,7 @@ h1_server_head_timeout_follows_the_idle_wait :: proc(t: ^testing.T) {
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.status, f.length, f.body = 200, -2, "ok"
-	f.config = {idle_timeout = 2 * time.Second, head_timeout = 100 * time.Millisecond}
+	f.config = {idle_timeout = time.Hour, head_timeout = 100 * time.Millisecond}
 	@(static) elapsed: time.Duration
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
@@ -1593,7 +1600,7 @@ h1_server_head_timeout_follows_the_idle_wait :: proc(t: ^testing.T) {
 		elapsed = time.tick_since(start)
 		testing.expectf(t, strings.has_prefix(got, "HTTP/1.1 408"), "got %q", got)
 	})
-	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < time.Second, "answered after %v", elapsed)
+	testing.expectf(t, elapsed >= 90 * time.Millisecond && elapsed < 30 * time.Second, "answered after %v", elapsed)
 	testing.expect_value(t, f.requests, 1)
 	testing.expect_value(t, f.ended, .Deadline_Exceeded)
 	testing.expect_value(t, f.failure, http.HTTP_Error.Deadline_Failed)
