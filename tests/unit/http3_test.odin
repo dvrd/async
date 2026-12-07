@@ -698,6 +698,34 @@ h3_record_open_joins_cookie_fields :: proc(t: ^testing.T) {
 	testing.expect_value(t, rec.request.content_length, 0)
 }
 
+// A record that cannot be listed is not opened: nothing would ever find or
+// free it, and its handler would count against its connection for good.
+@(test)
+h3_record_open_survives_a_refused_append :: proc(t: ^testing.T) {
+	l: H3_Server
+	l._self = &l
+	l._config.allocator = context.allocator
+	state := Fail_Allocator {
+		backing = context.allocator,
+		fail_at = 1,
+	}
+	l._records = make([dynamic]^H3_Record, mem.Allocator{fail_allocate, &state})
+	defer delete(l._records)
+	defer delete(l._handlers)
+	r := http3.Server_Request {
+		connection = 7,
+		method     = "GET",
+		target     = "/",
+		scheme     = "https",
+		headers    = {{"accept", "*/*", false}},
+		trailers   = {{"x-sum", "1", false}},
+	}
+	rec := h3_record_open(&l, &r)
+	testing.expect(t, rec == nil, "a record the list refused is not opened")
+	testing.expect_value(t, len(l._records), 0)
+	testing.expect_value(t, h3_connection_handlers(&l, 7), 0)
+}
+
 // What a closed request reads for each reason the capsule released it with
 // (h3_release_error), and for the ends that are no reset.
 @(test)

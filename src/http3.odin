@@ -1584,7 +1584,14 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 		rec.request.trailers = trailers
 	}
 
-	append(&l._records, rec)
+	if _, listed := append(&l._records, rec); listed != nil {
+		h3_handler_finished(l, rec)
+		delete(storage, allocator)
+		delete(headers, allocator)
+		delete(trailers, allocator)
+		free(rec, allocator)
+		return nil
+	}
 
 	return rec
 }
