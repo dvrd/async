@@ -444,15 +444,18 @@ e2e_accept_tcp :: proc(listener: net.TCP_Socket) -> (net.TCP_Socket, net.Endpoin
 	return socket, source, error
 }
 
-// Closes a raw test socket on the wire, then its descriptor. Marking a socket
-// close-on-exec just after core:net made it leaves a window: a child process
-// another test starts in it (an odin build, curl) still inherits the socket,
-// and a plain close then leaves the connection open in the child until it
-// exits. The websocket server waiting for a client's close waited out the
-// 10 s its test gave it while an odin build held the client. shutdown ends
-// the connection whoever holds a descriptor of it.
+// Ends a raw test socket's sending on the wire, then closes its descriptor.
+// Marking a socket close-on-exec just after core:net made it leaves a window:
+// a child process another test starts in it (an odin build, curl) still
+// inherits the socket, and a plain close then leaves the connection open in
+// the child until it exits. The websocket server waiting for a client's close
+// waited out the 10 s its test gave it while an odin build held the client.
+// Shutting the send side sends the FIN whoever holds a descriptor of it. Not
+// .Both: once the peer has ended its own side, Darwin refuses .Both (ENOTCONN)
+// and sends nothing. Input the socket never read still resets the connection
+// at the close, after the FIN, when no child holds it.
 e2e_close_tcp :: proc(socket: net.TCP_Socket) {
-	_ = net.shutdown(socket, .Both)
+	_ = net.shutdown(socket, .Send)
 	net.close(socket)
 }
 
