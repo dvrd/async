@@ -1505,6 +1505,20 @@ dns_rr :: proc(p: []u8, at: int) -> (DNS_RR, bool) {
 // different one is Malformed for this family.
 dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 	l := &q._lanes[i]
+	aliases, alias_count := l._aliases, q._alias_count
+	status := dns_decode_answer(q, p, i)
+
+	// A chain advanced by an answer that is then rejected would make the next
+	// server, and the other family, follow the rejected answer's alias.
+	if status != .Success && status != .Follow_Alias {
+		l._aliases, q._alias_count = aliases, alias_count
+	}
+
+	return status
+}
+
+dns_decode_answer :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
+	l := &q._lanes[i]
 
 	if len(p) < 2 || dns_u16(p, 0) != int(l._id) {
 		return .Ignore

@@ -875,6 +875,63 @@ dns_families_share_one_alias_chain :: proc(t: ^testing.T) {
 	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Ignore)
 }
 
+// An answer rejected after it advanced the chain leaves the chain where it
+// was, so the next server and the other family are not sent after its alias.
+@(test)
+dns_rejected_answer_leaves_the_alias_chain :: proc(t: ^testing.T) {
+	// The question name is a CNAME to alias; alias is a CNAME to other and has
+	// an address too, which is malformed. The records start at `at`.
+	rejected :: proc(s: ^DNS_Test_State, at: int, kind: int) -> int {
+		dns_put16(s.rx[:], 6, 3)
+		next, target := dns_test_alias(s.rx[:], at, "alias")
+		second := next
+		next, _ = dns_test_alias(s.rx[:], next, "other")
+		s.rx[second] = 0xc0 | u8(target >> 8)
+		s.rx[second + 1] = u8(target)
+
+		return dns_test_typed_address(s.rx[:], next, kind, 4 if kind == 1 else 16, target)
+	}
+
+	s: DNS_Test_State
+	dns_test_init(&s)
+	n := dns_test_response(&s, 3)
+	n = rejected(&s, n, 1)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Malformed)
+	testing.expect_value(t, s.q._lanes[0]._aliases, 1)
+	testing.expect_value(t, s.q._alias_count, 1)
+
+	// The first family already recorded the link to alias: it stays.
+	dns_test_init(&s)
+	n = dns_test_response(&s, 2)
+	at, target := dns_test_alias(s.rx[:], n, "alias")
+	n = dns_test_address(s.rx[:], at, target)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Success)
+	testing.expect_value(t, s.q._alias_count, 2)
+
+	s.q._lane_count = 2
+	s.q._lanes[1] = {
+		_type             = 28,
+		_id               = s.ids[1],
+		_aliases          = 1,
+		_question_aliases = 1,
+	}
+	dns_encode(&s.q, 1)
+	copy(s.rx[:], s.tx[:s.q._lanes[1]._tx_count])
+	dns_put16(s.rx[:], 2, 0x8180)
+	n = rejected(&s, s.q._lanes[1]._tx_count, 28)
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 1), DNS_Status.Malformed)
+	testing.expect_value(t, s.q._lanes[1]._aliases, 1)
+	testing.expect_value(t, s.q._alias_count, 2)
+
+	// An answer that only follows the alias keeps the advanced chain.
+	dns_test_init(&s)
+	n = dns_test_response(&s, 1)
+	n, _ = dns_test_alias(s.rx[:], n, "alias")
+	testing.expect_value(t, dns_decode(&s.q, s.rx[:n], 0), DNS_Status.Follow_Alias)
+	testing.expect_value(t, s.q._lanes[0]._aliases, 2)
+	testing.expect_value(t, s.q._alias_count, 2)
+}
+
 // The preferred family's addresses come first whichever family answered first,
 // and a failed query shows none.
 @(test)
