@@ -55,7 +55,6 @@ stable	Certificate_Error.Invalid_Handle	member	-
 stable	Certificate_Error.Invalid_Index	member	-
 stable	Certificate_Error.Output_Too_Small	member	-
 stable	Certificate_Error.Output_Aliases_Owner	member	-
-stable	Certificate_Error.Signing_Failed	member	-
 stable	Certificate_Error.Unsupported_Signing_Scheme	member	-
 stable	Certificate_Error.Invalid_Lease	member	-
 stable	Certificate_Error.Certificate_Closed	member	-
@@ -281,7 +280,6 @@ stable	General_Error.Bad_Socket	member	-
 stable	General_Error.Unsupported_Operation	member	-
 stable	General_Error.Would_Deadlock	member	-
 stable	General_Error.Datagram_Truncated	member	-
-stable	General_Error.Partial_Datagram	member	-
 stable	General_Error.Wrong_Phase	member	-
 stable	General_Error.Peer_Reset	member	-
 stable	General_Error.Policy_Refused	member	-
@@ -361,17 +359,10 @@ stable	HTTP_Error.Unexpected_EOF	member	-
 stable	HTTP_Error.No_Progress	member	-
 stable	HTTP_Error.Destination_Undersized	member	-
 stable	HTTP_Error.Overlapping_Buffers	member	-
-stable	HTTP_Error.Dial_Failed	member	-
-stable	HTTP_Error.TLS_Failed	member	-
 stable	HTTP_Error.IO_Failed	member	-
 stable	HTTP_Error.Deadline_Failed	member	-
-stable	HTTP_Error.Redirect_Limit	member	-
-stable	HTTP_Error.Invalid_Redirect	member	-
-stable	HTTP_Error.Unsafe_Redirect	member	-
 stable	HTTP_Error.Too_Many_Informational	member	-
-stable	HTTP_Error.Unsupported_Content_Encoding	member	-
 stable	HTTP_Error.Content_Decoding_Failed	member	-
-stable	HTTP_Error.Address_Rejected	member	-
 stable	HTTP_Header	alias	http_api.Header
 stable	HTTP_Header	target	struct
 stable	HTTP_Header.name	field	string
@@ -648,7 +639,6 @@ stable	TLS_General_Error.None	member	-
 stable	TLS_General_Error.Nonblocking_Socket	member	-
 stable	TLS_General_Error.Invalid_SNI_Hostname	member	-
 stable	TLS_General_Error.Failed_Key_Share_Generation	member	-
-stable	TLS_General_Error.Unsupported_Client_Certificate_Requested	member	-
 stable	TLS_General_Error.Invalid_State	member	-
 stable	TLS_General_Error.Destination_Undersized	member	-
 stable	TLS_General_Error.Invalid_Input	member	-

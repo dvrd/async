@@ -185,7 +185,7 @@ bridge, which made core:net values out of the runtime's own events
 | --- | --- |
 | `General_Error.Invalid_Config`, `.Invalid_Input`, `.Invalid_Trust_Roots`, `.Invalid_SNI_Hostname`; a `Certificate_Error` not in the next row | `General_Error.Invalid_Config` |
 | `Certificate_Error.Certificate_Closed` / `.Busy` / `.Too_Many_Generations`, `.Identity_Exhausted` | `.Handle_Closed` / `.Wrong_Phase` / `.Capacity` |
-| `General_Error.Deadline_Unsupported`, `.Nonblocking_Socket`, `.Unsupported_Client_Certificate_Requested` | `.Unsupported_Operation` |
+| `General_Error.Deadline_Unsupported`, `.Nonblocking_Socket` | `.Unsupported_Operation` |
 | `General_Error.Invalid_State` | `.Wrong_Phase` |
 | `General_Error.Limit_Exceeded` | `.Capacity` |
 | `General_Error.Address_Refused` | `.Policy_Refused` |
