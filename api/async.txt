@@ -2222,7 +2222,8 @@ internal	H3_RECEIVE_BUFFER_OFF	target	untyped integer
 internal	H3_REQUEST_FIELDS	const	untyped integer
 internal	H3_REQUEST_NAMES	const	untyped integer
 internal	H3_RESPONSE_BUFFER	const	untyped integer
-internal	H3_RESPONSE_FIELDS	const	untyped integer
+internal	H3_RESPONSE_FIELDS	alias	http3.RESPONSE_FIELDS
+internal	H3_RESPONSE_FIELDS	target	untyped integer
 internal	H3_Readiness	struct	struct
 internal	H3_Readiness.readable	field	int
 internal	H3_Readiness.writable	field	int
@@ -3495,6 +3496,7 @@ internal	h3_request_read	proc	proc(l: ^H3_Server, id: H3_Stream_Id, buffer: []u8
 internal	h3_request_streams	proc	proc(config: H3_Server_Config) -> int
 internal	h3_request_trailers	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> []http.Header
 internal	h3_respond	proc	proc(l: ^H3_Server, id: H3_Stream_Id, x: ^Exchange_Body) -> Error
+internal	h3_response_block_bound	proc	proc(fields: []http3.Field) -> int
 internal	h3_response_fields	proc	proc(fields: []http3.Field, names: []u8, headers: []http.Header, content_length: i64, status: int, method: string, with_length: bool) -> (int, bool)
 internal	h3_response_min_rate	proc	proc(l: ^H3_Server, id: H3_Stream_Id, rate: int) -> Error
 internal	h3_run_changed	proc	proc(l: ^H3_Server) -> bool

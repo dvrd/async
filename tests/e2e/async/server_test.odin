@@ -2275,8 +2275,11 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 // The heads uh_handler builds, each within the exchange's limits
 // (http.MAX_HEADERS fields, http.MAX_HEADER_SIZE octets of field lines): 100
 // short fields; one field whose line is 15000 octets; 60 fields of 150-octet
-// values; one field whose line fills the 16384 octets.
-UH_PATHS :: [?]string{"/fields-100", "/bytes-15k", "/fields-60-large", "/bytes-16k"}
+// values; one field whose line fills the 16384 octets; one field at the
+// HTTP/3 block's bound, which every protocol sends (the section prefix 8,
+// :status 16, content-length 21, date 39 and x-big 5 + 6905 + 6 make the
+// 7000 octets h3_response_block_bound allows).
+UH_PATHS :: [?]string{"/fields-100", "/bytes-15k", "/fields-60-large", "/bytes-16k", "/block-edge"}
 
 uh_filled :: proc(n: int, allocator: runtime.Allocator) -> string {
 	text := make([]u8, n, allocator)
@@ -2301,6 +2304,8 @@ uh_head :: proc(path: string, allocator: runtime.Allocator) -> []async.HTTP_Head
 		}
 	case "/bytes-16k":
 		append(&headers, async.HTTP_Header{"x-big", uh_filled(16384 - len("x-big") - 4, allocator)})
+	case "/block-edge":
+		append(&headers, async.HTTP_Header{"x-big", uh_filled(6905, allocator)})
 	}
 	return headers[:]
 }
@@ -2380,7 +2385,10 @@ server_response_send_refuses_an_oversized_head_at_once :: proc(t: ^testing.T) {
 	jobs: [len(configs) * len(UH_PATHS)]UC_Job
 	for client in 0 ..< len(configs) {
 		for path, i in UH_PATHS {
-			jobs[client * len(UH_PATHS) + i] = {client = client, method = .GET, path = path, timeout = 10 * time.Second}
+			// One at a time per client: an HTTP/3 pool's lanes are fewer
+			// than the heads.
+			n := client * len(UH_PATHS) + i
+			jobs[n] = {client = client, method = .GET, path = path, timeout = 10 * time.Second, after = n if i > 0 else 0}
 		}
 	}
 	run := UC_Runner {
@@ -2399,6 +2407,9 @@ server_response_send_refuses_an_oversized_head_at_once :: proc(t: ^testing.T) {
 		sent := app.head_error[p][i]
 		log.infof("%v %s: response_send %v, client status %d, %v", p, j.path, sent, j.status, j.error)
 		testing.expectf(t, app.head_seen[p][i], "%v %s: the handler ran", p, j.path)
+		if j.path == "/block-edge" {
+			testing.expectf(t, sent == nil, "%v %s: a head at the bound is refused: %v", p, j.path, sent)
+		}
 		if sent == nil {
 			testing.expectf(t, j.error == nil && j.status == 200, "%v %s: sent, but the client got status %d, %v", p, j.path, j.status, j.error)
 		} else {

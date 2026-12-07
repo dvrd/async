@@ -1090,6 +1090,13 @@ live_release :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) {
 	slot.response_wire = nil
 }
 
+// The fields a response head carries besides :status: a section of at most
+// 64 fields, date among them unless the head fills it.
+RESPONSE_FIELDS :: 63
+// The octets of a response head's encoded field section (the QPACK block);
+// a head whose section does not fit resets its stream.
+RESPONSE_BLOCK_BYTES :: 7000
+
 live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	if !request_phase_tick_slot_at(s, slot, transport_now()) {
 		return false
@@ -1193,11 +1200,11 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	// A response the handler built wrongly is that request's failure. Nothing
 	// has been written for the stream yet, so it is reset and its peers on the
 	// connection continue.
-	if slot.response.status < 200 || slot.response.status > 599 || len(slot.response.headers) > 63 {
+	if slot.response.status < 200 || slot.response.status > 599 || len(slot.response.headers) > RESPONSE_FIELDS {
 		return live_stream_error(s, slot, .H3_Internal_Error, .Handler)
 	}
 
-	fields: [64]Field
+	fields: [RESPONSE_FIELDS + 1]Field
 	status: [3]u8
 	fields[0] = { ":status", fmt.bprintf(status[:], "%d", slot.response.status), false }
 	copy(fields[1:], slot.response.headers)
@@ -1219,7 +1226,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		count += 1
 	}
 
-	block: [7000]u8
+	block: [RESPONSE_BLOCK_BYTES]u8
 
 	if e, _ := section_check(fields[:count], .Response); e != nil {
 		return live_stream_error(s, slot, .H3_Internal_Error, .Handler)

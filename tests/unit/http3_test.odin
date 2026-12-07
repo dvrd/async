@@ -2,6 +2,7 @@ package async
 
 import "core:mem"
 import "core:net"
+import "core:strings"
 import "core:testing"
 import "core:time"
 import http "http"
@@ -178,8 +179,9 @@ h3_response_fields_trim_padded_values :: proc(t: ^testing.T) {
 	}
 }
 
-// The record's fields hold at most http.MAX_HEADER_SIZE octets of names and
-// values: a longer head is .Capacity and leaves the record as it was.
+// The record copies the fields it keeps, and holds at most
+// http.MAX_HEADER_SIZE octets of names and values: a longer head is .Capacity
+// and leaves the record as it was.
 @(test)
 h3_record_fields_bound_their_copy :: proc(t: ^testing.T) {
 	l: H3_Server
@@ -190,19 +192,43 @@ h3_record_fields_bound_their_copy :: proc(t: ^testing.T) {
 		delete(rec.fields)
 		delete(rec.names)
 	}
-	long := make([]u8, http.MAX_HEADER_SIZE - 1)
-	defer delete(long)
-	for &c in long {
-		c = 'a'
-	}
-	fits := []http.Header{{"x", string(long)}}
+	short := strings.repeat("a", 6000)
+	defer delete(short)
+	fits := []http.Header{{"x", short}}
 	testing.expect_value(t, h3_record_fields(&rec, fits, -1, 200, "", false), nil)
-	testing.expect(t, len(rec.fields) == 1 && rec.fields[0].value == string(long))
-	testing.expect(t, raw_data(rec.fields[0].value) != raw_data(long), "the value is copied")
+	testing.expect(t, len(rec.fields) == 1 && rec.fields[0].value == short)
+	testing.expect(t, raw_data(rec.fields[0].value) != raw_data(short), "the value is copied")
 	kept := rec.fields
-	over := []http.Header{{"xy", string(long)}}
+	long := strings.repeat("a", http.MAX_HEADER_SIZE - 1)
+	defer delete(long)
+	over := []http.Header{{"xy", long}}
 	testing.expect_value(t, h3_record_fields(&rec, over, -1, 200, "", false), .Capacity)
 	testing.expect(t, raw_data(rec.fields) == raw_data(kept) && len(rec.fields) == 1, "the record is unchanged")
+}
+
+// A section whose QPACK block could pass http3.RESPONSE_BLOCK_BYTES is
+// .Capacity and leaves the record as it was. One field "x" with a value of v
+// octets bounds the block at v + 70: the section prefix 8, :status 16, date
+// 39, the field 1 + v + 6.
+@(test)
+h3_record_fields_refuses_a_section_past_the_block :: proc(t: ^testing.T) {
+	l: H3_Server
+	l._config.allocator = context.allocator
+	rec: H3_Record
+	rec.listener = &l
+	defer {
+		delete(rec.fields)
+		delete(rec.names)
+	}
+	under := strings.repeat("v", http3.RESPONSE_BLOCK_BYTES - 70)
+	defer delete(under)
+	testing.expect_value(t, h3_response_block_bound({{"x", under, false}}), http3.RESPONSE_BLOCK_BYTES)
+	testing.expect_value(t, h3_record_fields(&rec, {{"x", under}}, -1, 200, "", false), nil)
+	kept := rec.fields
+	over := strings.repeat("v", http3.RESPONSE_BLOCK_BYTES - 69)
+	defer delete(over)
+	testing.expect_value(t, h3_record_fields(&rec, {{"x", over}}, -1, 200, "", false), .Capacity)
+	testing.expect(t, raw_data(rec.fields) == raw_data(kept) && rec.fields[0].value == under, "the record is unchanged")
 }
 
 // The calls refuse a listener that never began, and begin refuses bad

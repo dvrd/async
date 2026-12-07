@@ -825,7 +825,8 @@ h3_request_defer :: proc(l: ^H3_Server, id: H3_Stream_Id) -> (Deferred_Producer,
 // completes x. .Wrong_Phase: the request was answered, or x is not producing
 // or has no head. .Invalid_Config: its status is outside 200-599, or a header
 // name or value is not valid HTTP; .Capacity: more fields than a response
-// holds (nothing was sent).
+// holds (H3_RESPONSE_FIELDS), or a section whose QPACK block could pass
+// http3.RESPONSE_BLOCK_BYTES (nothing was sent).
 //
 // x stays the caller's: keep it alive until request.closed, then destroy it.
 // The head's fields are copied at the call. A cancelled or failed x resets the
@@ -881,8 +882,9 @@ h3_respond :: proc(l: ^H3_Server, id: H3_Stream_Id, x: ^Exchange_Body) -> Error 
 // with headers (filtered and checked like a response head) and fills out. A
 // request that is not an extended CONNECT, or one already answered, is
 // .Wrong_Phase; a status outside 200-299 .Invalid_Config (answer those with
-// h3_respond); more fields than a response holds, or names and values longer
-// than HTTP_MAX_HEADER_SIZE, .Capacity. headers is copied: the caller may
+// h3_respond); more fields than a response holds, names and values longer
+// than HTTP_MAX_HEADER_SIZE, or a section whose QPACK block could pass
+// http3.RESPONSE_BLOCK_BYTES, .Capacity. headers is copied: the caller may
 // free it when the call returns.
 h3_tunnel_accept :: proc(l: ^H3_Server, id: H3_Stream_Id, status: int, headers: []http.Header, out: ^H3_Server_Tunnel) -> Error {
 	rec, error := h3_record_get(l, id)
@@ -1160,7 +1162,7 @@ H3_PASSES :: 8
 H3_HANDLER_YIELDS :: 4
 H3_DUE_YIELDS :: 4
 // Response fields one answer carries; the capsule takes 63 besides :status.
-H3_RESPONSE_FIELDS :: 63
+H3_RESPONSE_FIELDS :: http3.RESPONSE_FIELDS
 
 // The facade's record of one request, in Server_Request.user_data while the
 // capsule holds the request.
@@ -1640,8 +1642,10 @@ h3_record_free :: proc(l: ^H3_Server, rec: ^H3_Record) {
 // values are copied into the record, so the fields borrow nothing from the
 // caller or the exchange: a handler may cancel or free what it passed as soon
 // as the call returns. An invalid name or value is .Invalid_Config; more
-// fields than a response holds, or names and values longer than
-// http.MAX_HEADER_SIZE, .Capacity. On an error the record is unchanged.
+// fields than a response holds, names and values longer than
+// http.MAX_HEADER_SIZE, or a section whose block could pass
+// http3.RESPONSE_BLOCK_BYTES (h3_response_block_bound), .Capacity. On an
+// error the record is unchanged.
 h3_record_fields :: proc(
 	rec: ^H3_Record,
 	headers: []http.Header,
@@ -1688,12 +1692,38 @@ h3_record_fields :: proc(
 		return General_Error.Invalid_Config
 	}
 
+	if h3_response_block_bound(fields[:count]) > http3.RESPONSE_BLOCK_BYTES {
+		delete(fields, allocator)
+		delete(names, allocator)
+		return .Capacity
+	}
+
 	delete(rec.fields, allocator)
 	delete(rec.names, allocator)
 	rec.fields = fields[:count]
 	rec.names = names
 
 	return {}
+}
+
+// The most octets the capsule's QPACK block for a response with fields can
+// take, with the :status and date it adds. The encoder never uses Huffman
+// here (Encoder.use_huffman stays false), so a string is its length and a
+// prefixed integer of at most 16384 (a name or value) is 3 octets. A table
+// reference takes at most 4 octets (MAX_TABLE_CAPACITY / 32 entries, a 3-bit
+// prefix), no more than a literal name of 1 octet, and a reference to a
+// whole field no more than that. A field is then at most len(name) + len(value) + 6, and the
+// section prefix (required insert count and base, each at most 4 octets)
+// 8 more (rep_size, prefix_size in src/http/v3/qpack.odin).
+h3_response_block_bound :: proc(fields: []http3.Field) -> int {
+	H3_FIELD_OVERHEAD :: 6
+	bound := 8 + len(":status") + 3 + H3_FIELD_OVERHEAD + len("date") + http.DATE_LENGTH + H3_FIELD_OVERHEAD
+
+	for field in fields {
+		bound += len(field.name) + len(field.value) + H3_FIELD_OVERHEAD
+	}
+
+	return bound
 }
 
 // The field section of a response into fields, each lowercased name and its
