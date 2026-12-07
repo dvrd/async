@@ -333,7 +333,6 @@ General_Error :: enum {
 	Nonblocking_Socket,
 	Invalid_SNI_Hostname,
 	Failed_Key_Share_Generation,
-	Unsupported_Client_Certificate_Requested,
 
 	// The connection is not in a state that allows the call.
 	Invalid_State,

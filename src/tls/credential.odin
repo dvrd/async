@@ -17,6 +17,8 @@ import "core:mem"
 import "core:slice"
 import "core:time"
 
+#assert(crypto.HAS_RAND_BYTES, "tls: RSA-PSS and randomized ECDSA signing need a random source")
+
 // Opaque owned handle. Never construct, dereference, or copy its storage.
 // Borrowed aliases acquire no ownership; destroy requires exclusive access.
 Credential :: struct {}
@@ -394,7 +396,7 @@ credential_sign_digest_pss_sha256 :: proc(
 	defer crypto.zero_explicit(&digest_copy, size_of(digest_copy))
 	scratch: [512]u8
 	defer crypto.zero_explicit(&scratch, size_of(scratch))
-	if !rsa.sign_pss(
+	signed := rsa.sign_pss(
 		&owner.key,
 		.SHA256,
 		32,
@@ -402,9 +404,8 @@ credential_sign_digest_pss_sha256 :: proc(
 		scratch[:n],
 		is_prehashed = true,
 		mgf1_algo = .SHA256,
-	) {
-		return 0, .Signing_Failed
-	}
+	)
+	ensure(signed, "tls: RSA-PSS signing of a loaded key and a 32-byte digest cannot fail")
 
 	copy(out[:n], scratch[:n])
 	return n, nil
@@ -746,9 +747,8 @@ credential_sign_sha256 :: proc(credential: ^Credential, scheme: Credential_Signa
 	encoded: [72]u8
 	defer crypto.zero_explicit(&raw, size_of(raw))
 	defer crypto.zero_explicit(&encoded, size_of(encoded))
-	if !ecdsa.sign_raw(&owner.ec, .SHA256, message, raw[:], deterministic = false) {
-		return 0, .Signing_Failed
-	}
+	signed := ecdsa.sign_raw(&owner.ec, .SHA256, message, raw[:], deterministic = false)
+	ensure(signed, "tls: ECDSA signing of a loaded key cannot fail")
 
 	encoded[0] = 0x30
 	n := 2

@@ -70,7 +70,6 @@ Certificate_Error :: enum {
 	// Signing a handshake.
 	Output_Too_Small,
 	Output_Aliases_Owner,
-	Signing_Failed,
 	Unsupported_Signing_Scheme,
 
 	// The generations of a Certificate.

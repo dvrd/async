@@ -988,7 +988,7 @@ error_from_tls :: proc(e: TLS_Error) -> Error {
 			return {}
 		case .Invalid_Config, .Invalid_Input, .Invalid_Trust_Roots, .Invalid_SNI_Hostname:
 			return General_Error.Invalid_Config
-		case .Deadline_Unsupported, .Nonblocking_Socket, .Unsupported_Client_Certificate_Requested:
+		case .Deadline_Unsupported, .Nonblocking_Socket:
 			return .Unsupported_Operation
 		case .Invalid_State:
 			return .Wrong_Phase
