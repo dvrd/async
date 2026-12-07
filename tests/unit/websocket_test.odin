@@ -798,7 +798,7 @@ ws_session_pull_hold_is_not_idle :: proc(t: ^testing.T) {
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	ws_memory_session(t, &s, &r, &m, .Server, {events = {user = &m}, idle_timeout = 30 * time.Millisecond, ping_interval = -1})
+	ws_memory_session(t, &s, &r, &m, .Server, {events = {user = &m}, idle_timeout = 60 * time.Second, ping_interval = -1})
 	defer ws_session_destroy(&s)
 
 	ws_memory_send(&m, true, .Text, transmute([]u8)string("one"))
@@ -807,7 +807,9 @@ ws_session_pull_hold_is_not_idle :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.armed, Deadline{})
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect(t, s._held)
-	time.sleep(50 * time.Millisecond)
+	// The timeout is far away and the test passes the deadline by hand, so no
+	// assertion depends on how fast the machine runs.
+	s._idle = Deadline{at = 1, epoch = r.epoch}
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect_value(t, len(m.outbound), 0)
 	testing.expect_value(t, s._phase, WS_Phase.Open)
@@ -819,7 +821,7 @@ ws_session_pull_hold_is_not_idle :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect_value(t, m.armed, s._idle)
 	// Without a message held, silence is idle again.
-	time.sleep(40 * time.Millisecond)
+	s._idle = Deadline{at = 1, epoch = r.epoch}
 	_ = ws_session_resume(&s)
 	ws_expect_close_code(t, &m, 1001)
 }
@@ -940,18 +942,18 @@ ws_session_idle_timeout_via_wake :: proc(t: ^testing.T) {
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 30 * time.Millisecond, ping_interval = -1, close_timeout = 30 * time.Millisecond})
+	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 60 * time.Second, ping_interval = -1, close_timeout = 60 * time.Second})
 	defer ws_session_destroy(&s)
 
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect_value(t, m.armed, s._idle)
 	testing.expect(t, m.armed != {})
-	time.sleep(40 * time.Millisecond)
+	s._idle = Deadline{at = 1, epoch = r.epoch}
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	ws_expect_close_code(t, &m, 1001)
 	testing.expect_value(t, m.armed, s._close_deadline)
 	// The peer never answers: the close timeout aborts the transport.
-	time.sleep(40 * time.Millisecond)
+	s._close_deadline = Deadline{at = 1, epoch = r.epoch}
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect(t, m.aborted)
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Timeout)
@@ -973,7 +975,7 @@ ws_close_timeout_runs_from_the_close_frame :: proc(t: ^testing.T) {
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	ws_memory_session(t, &s, &r, &m, .Server, {ping_interval = -1, close_timeout = 30 * time.Millisecond})
+	ws_memory_session(t, &s, &r, &m, .Server, {ping_interval = -1, close_timeout = 10 * time.Second, write_timeout = time.Hour})
 	defer ws_session_destroy(&s)
 
 	// A message queued and a close asked for while the tunnel takes nothing.
@@ -981,7 +983,9 @@ ws_close_timeout_runs_from_the_close_frame :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_message_send(&s, .Text, transmute([]u8)string("queued")), nil)
 	testing.expect_value(t, ws_session_close(&s, 1000, "bye"), nil)
 	testing.expect_value(t, s._phase, WS_Phase.Closing)
-	time.sleep(40 * time.Millisecond)
+	// Twice the close timeout passes while the queue drains: a timer started at
+	// ws_session_close would have fired.
+	r.reactor.started._nsec -= i64(20 * time.Second)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect(t, !m.aborted, "the queue is still draining: no close timeout runs yet")
 	testing.expect_value(t, s._phase, WS_Phase.Closing)
@@ -996,7 +1000,7 @@ ws_close_timeout_runs_from_the_close_frame :: proc(t: ^testing.T) {
 	testing.expect(t, s._close_sent)
 	testing.expect(t, !deadline_expired(&r, s._close_deadline), "the close timeout runs from the Close frame")
 	testing.expect_value(t, m.armed, s._close_deadline)
-	time.sleep(40 * time.Millisecond)
+	r.reactor.started._nsec -= i64(20 * time.Second)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect(t, m.aborted)
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Timeout)
@@ -1042,43 +1046,27 @@ ws_close_timeout_spares_a_close_that_waited_for_the_step :: proc(t: ^testing.T) 
 }
 
 // Every received byte starts the idle timeout again, a byte that does not
-// yet complete a frame included: input at two thirds of the timeout keeps the
-// session open past the first deadline, and silence after it closes with 1001.
-// The test's thread can be descheduled past the second deadline too on a
-// loaded host, after which closing is right; "open past the first deadline"
-// is therefore asserted only for a step that ended before the second deadline
-// on the runtime's clock, and an attempt whose step ended later is run again.
+// yet complete a frame included: input at half the timeout keeps the session
+// open past the first deadline, and silence after it closes with 1001. The
+// test moves the runtime's clock, so no assertion depends on how fast the
+// machine runs.
 @(test)
 ws_session_idle_timeout_restarts_on_input :: proc(t: ^testing.T) {
-	judged := false
-	for attempt := 0; attempt < WS_IDLE_ATTEMPTS && !judged; attempt += 1 {
-		judged = ws_idle_restart_attempt(t)
-	}
-	testing.expectf(t, judged, "none of %d attempts stepped between the two deadlines", WS_IDLE_ATTEMPTS)
-}
-
-@(private = "file")
-WS_IDLE_ATTEMPTS :: 5
-
-// One attempt of ws_session_idle_timeout_restarts_on_input. False when the
-// step between the two deadlines ended after the second one.
-@(private = "file")
-ws_idle_restart_attempt :: proc(t: ^testing.T) -> bool {
 	r: Runtime
 	ws_test_runtime(t, &r)
 	defer destroy(&r)
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 150 * time.Millisecond, ping_interval = -1})
+	// The frame timeout, which the octet below starts, is far away too.
+	ws_memory_session(t, &s, &r, &m, .Server, {idle_timeout = 60 * time.Second, frame_timeout = time.Hour, ping_interval = -1})
 	defer ws_session_destroy(&s)
 
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	first := m.armed
 	testing.expect(t, first != {} && first == s._idle)
-	time.sleep(100 * time.Millisecond)
-	// One octet of a Ping frame's header. It is read before the deadline is
-	// judged, so the step keeps the session open even when it ran late.
+	r.reactor.started._nsec -= i64(30 * time.Second)
+	// One octet of a Ping frame's header.
 	at := len(m.inbound)
 	ws_memory_send(&m, true, .Ping, transmute([]u8)string("x"))
 	resize(&m.inbound, at + 1)
@@ -1088,24 +1076,18 @@ ws_idle_restart_attempt :: proc(t: ^testing.T) -> bool {
 	testing.expect_value(t, m.armed, second)
 
 	// Past the first deadline, within the second.
-	for !deadline_expired(&r, first) {
-		time.sleep(time.Millisecond)
-	}
+	r.reactor.started._nsec -= i64(40 * time.Second)
+	testing.expect(t, deadline_expired(&r, first), "the first deadline passed")
+	testing.expect(t, !deadline_expired(&r, second), "the second deadline did not")
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
-	if deadline_expired(&r, second) {
-		return false
-	}
 	testing.expect_value(t, len(m.outbound), 0)
 	testing.expect_value(t, s._phase, WS_Phase.Open)
 
 	// Silence past the second deadline closes with 1001.
-	for !deadline_expired(&r, second) {
-		time.sleep(time.Millisecond)
-	}
+	r.reactor.started._nsec -= i64(60 * time.Second)
+	testing.expect(t, deadline_expired(&r, second), "the second deadline passed")
 	_ = ws_session_resume(&s)
 	ws_expect_close_code(t, &m, 1001)
-
-	return true
 }
 
 // Input already queued is read before the idle deadline is judged: a session
@@ -1152,12 +1134,12 @@ ws_session_pings_a_quiet_peer :: proc(t: ^testing.T) {
 	m: WS_Memory
 	defer ws_memory_free(&m)
 	s: WS_Session
-	ws_memory_session(t, &s, &r, &m, .Server, {ping_interval = 20 * time.Millisecond})
+	ws_memory_session(t, &s, &r, &m, .Server, {ping_interval = 30 * time.Second})
 	defer ws_session_destroy(&s)
 
 	_ = ws_session_resume(&s)
 	testing.expect_value(t, m.armed, s._ping_at)
-	time.sleep(30 * time.Millisecond)
+	s._ping_at = Deadline{at = 1, epoch = r.epoch}
 	_ = ws_session_resume(&s)
 	header, _, ok := ws_memory_next(&m)
 	testing.expect(t, ok && header.opcode == .Ping, "a Ping went out")
