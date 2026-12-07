@@ -3,8 +3,7 @@ package async
 import "base:intrinsics"
 import "core:testing"
 
-@(private = "file")
-noop_resume :: proc(_: rawptr) -> Resume_Result {
+deferred_integration_noop_resume :: proc(_: rawptr) -> Resume_Result {
 	return .Done
 }
 
@@ -14,7 +13,7 @@ offload_submit_deferred_rejection_keeps_both_owners :: proc(t: ^testing.T) {
 	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
 	defer testing.expect(t, destroy(&r) == nil)
 	task := Task {
-		resume = noop_resume,
+		resume = deferred_integration_noop_resume,
 	}
 	run :: proc(_: rawptr, _: Offload_Work_Context) -> bool {return true}
 	work := Offload_Work {
