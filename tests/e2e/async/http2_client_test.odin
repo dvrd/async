@@ -3051,9 +3051,11 @@ h2_client_shutdown_lets_an_open_exchange_finish :: proc(t: ^testing.T) {
 // h2_tunnel_open is .Unsupported_Operation and no CONNECT goes out. A
 // connection that ends before the server's SETTINGS arrived, while
 // h2_tunnel_open is .Pending on them, does not leave the caller waiting: the
-// client fails at once with the peer's end and its task retires. A client
-// left waiting sleeps until its dial's deadline, a minute here, past
-// h2c_run's 30 s hang guard.
+// client fails at once with the peer's end and its task retires. The end
+// reaches the client as an EOF, as a reset on its read, or as a broken pipe
+// on its preface write, whichever the kernel reports first. A client left
+// waiting sleeps until its dial's deadline, a minute here, past h2c_run's
+// 30 s hang guard.
 @(test)
 h2_client_tunnel_open_without_the_server_setting :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -3093,7 +3095,8 @@ h2_client_tunnel_open_without_the_server_setting :: proc(t: ^testing.T) {
 		end_runtime(t, &r)
 		log.infof("the client retired after %v: %v", elapsed, client.final.failure)
 		testing.expectf(t, !s.local.opened, "the tunnel opened")
-		testing.expectf(t, client.final.failure == .EOF, "the client retired with %v, not the peer's end", client.final.failure)
+		peer_ended := client.final.failure == .EOF || client.final.failure == net.TCP_Recv_Error.Connection_Closed || client.final.failure == net.TCP_Send_Error.Connection_Closed
+		testing.expectf(t, peer_ended, "the client retired with %v, not the peer's end", client.final.failure)
 		delete(s.local.echoed)
 		free(client, runtime.heap_allocator())
 	}
