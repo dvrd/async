@@ -584,6 +584,106 @@ w4_client_early_data_carries_safe_methods_only :: proc(t: ^testing.T) {
 	}
 }
 
+// An exchange sent in 0-RTT and ended before the handshake completed cancels
+// its request: the next exchange on the lane gets its own response.
+@(test)
+w4_client_early_exchange_ended_before_the_handshake_is_cancelled :: proc(t: ^testing.T) {
+	keys: tls.Server_Ticket_Keys
+	assert(tls.server_ticket_keys_init(&keys) == nil)
+	defer tls.server_ticket_keys_close(&keys)
+	replay: tls.Anti_Replay
+	assert(tls.anti_replay_init(&replay) == nil)
+	defer tls.anti_replay_close(&replay)
+	early := tls.Server_Early_Data_Config {
+		replay  = &replay,
+		max_age = 10 * time.Second,
+	}
+	tickets := tls.Server_Ticket_Config {
+		keys         = &keys,
+		lifetime     = time.Hour,
+		policy_epoch = 1,
+		early_data   = &early,
+	}
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f, {tickets = &tickets, early_request_policy = e2e_early_policy, max_request_body = 1 << 20}) {
+		return
+	}
+
+	defer e2e_stop(f)
+	cache: tls.Session_Cache
+	defer tls.session_cache_clear(&cache)
+	result := new(Client_Result)
+	defer free(result)
+	first := new(Pool)
+	defer free(first)
+	e2e_exchange(f, first, {method = "GET", target = "/fix/300", session_cache = &cache}, E2E_EXCHANGE_WAIT, result)
+	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+
+	for tls.session_cache_lookup(&cache, "synthetic.invalid", time.now()) == nil && time.diff(time.now(), until) > 0 {
+		e2e_pump(first)
+		time.sleep(2 * time.Millisecond)
+	}
+
+	pool_close(first)
+	if !testing.expect(t, tls.session_cache_lookup(&cache, "synthetic.invalid", time.now()) != nil, "a ticket reached the cache") {
+		return
+	}
+
+	pool := new(Pool)
+	defer free(pool)
+	assert(pool_init(pool, {nonblocking = true}, context.allocator) == .None)
+	defer pool_close(pool)
+	roots := f.roots.roots[:f.roots.count]
+	deadline := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+	a: Pool_Exchange
+	request := Client_Request {
+		method        = "GET",
+		target        = "/fix/300",
+		authority     = "synthetic.invalid",
+		session_cache = &cache,
+		early_data    = true,
+	}
+	begun := pool_exchange_begin(pool, &a, e2e_endpoint(f), "synthetic.invalid", request, roots, deadline, false, nil)
+	if !testing.expectf(t, begun == .None, "begin: %v", begun) {
+		return
+	}
+	lane := a.client
+	if !testing.expectf(t, lane.early_started && !lane.adopted, "the request went in 0-RTT before the handshake: early_started %v adopted %v", lane.early_started, lane.adopted) {
+		pool_exchange_end(&a)
+		return
+	}
+	pool_exchange_end(&a)
+
+	until = time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+	for !lane.adopted && time.diff(time.now(), until) > 0 {
+		alive, idle := client_pump_once(lane)
+		if !alive {
+			break
+		}
+		if idle {
+			time.sleep(time.Millisecond)
+		}
+	}
+	if !testing.expectf(t, lane.adopted && !lane.dead, "the lane completed its handshake: %q", string(lane.reason_buf[:lane.reason_len])) {
+		return
+	}
+
+	b: Pool_Exchange
+	request.target = "/fix/7"
+	request.early_data = false
+	begun = pool_exchange_begin(pool, &b, e2e_endpoint(f), "synthetic.invalid", request, roots, deadline, false, nil)
+	if !testing.expectf(t, begun == .None, "second begin: %v", begun) {
+		return
+	}
+	defer pool_exchange_end(&b)
+	testing.expect(t, b.client == lane, "the second exchange reuses the lane")
+	finished, error := nb_run(&b)
+	testing.expectf(t, finished && error == .None, "second exchange: %v %v %q", finished, error, string(lane.reason_buf[:lane.reason_len]))
+	testing.expect_value(t, b.client.body_len, 7)
+}
+
 w4_cancel_now :: proc(data: rawptr) -> bool {
 	return true
 }

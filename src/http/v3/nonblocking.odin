@@ -368,7 +368,7 @@ pool_exchange_end :: proc(x: ^Pool_Exchange) {
 	c := x.client
 
 	if c != nil && !c.dead {
-		if c.request_queued && !c.response_ready && c.adopted {
+		if c.request_queued && !c.response_ready && (c.adopted || c.early_started) {
 			if stream := client_stream(c, c.want_id); stream != nil {
 				client_exchange_error(c, stream, .Cancelled, "cancelled", .H3_Request_Cancelled)
 				client_drive(c)

@@ -1115,11 +1115,12 @@ client_exchange :: proc(
 // its tunnels, before the request is fully sent. The rest of the request is the
 // caller's memory, so the stream's send side ends here instead of on a later pump.
 client_request_abandon :: proc(c: ^Client) {
-	if c.request_queued && !c.request_fin && c.adopted && !c.dead {
+	if c.request_queued && !c.request_fin && (c.adopted || c.early_started) && !c.dead {
 		_ = quic.reset_stream_with_error(&c.transport, c.want_id, u64(Error_Code.H3_Request_Cancelled))
 	}
 
 	c.request_queued = false
+	c.early_request_queued = false
 }
 
 client_result :: proc(c: ^Client) -> (result: Client_Result) {
