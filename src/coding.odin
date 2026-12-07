@@ -43,10 +43,12 @@ coding_negotiate :: proc(accept_encoding: string, offered := bit_set[Coding]{.Gz
 // result, net.Connection_Error.Invalid_Operation for a codec fault. best
 // selects the strongest level (for assets encoded once) over a quick one (per
 // request). The codec's scratch comes from allocator as well and is freed
-// before the call returns: up to about 3.2 MiB for Brotli and 530 KiB for
-// gzip, so a gauged or budgeted allocator, such as request_allocator, counts
-// the whole encoding. An arena keeps the scratch until it is reset. With limit
-// the call holds a place in it while it encodes.
+// before the call returns, so a gauged or budgeted allocator, such as
+// request_allocator, counts the whole encoding. Measured peaks for 1 MiB of
+// input, the scratch and the output together: Brotli quick 6.4 MiB, Brotli
+// best 119 MiB (31 MiB for 256 KiB of input, 8.6 MiB for 64 KiB), gzip 1.4
+// MiB at either level. An arena keeps the scratch until it is reset. With
+// limit the call holds a place in it while it encodes.
 coding_encode_smaller :: proc(coding: Coding, input: []u8, allocator: mem.Allocator, best := false, limit: ^Coding_Limit = nil) -> (encoded: []u8, error: Error) {
 	if allocator.procedure == nil {
 		return nil, General_Error.Invalid_Config
@@ -114,9 +116,12 @@ coding_encode_smaller :: proc(coding: Coding, input: []u8, allocator: mem.Alloca
 CODING_DEFAULT_MAX_ENCODERS :: 16
 
 // Caps how many encoders run at once: each Body_Encoder from init to destroy
-// and each coding_encode_smaller call while it encodes, which hold up to a few
-// MiB of codec state each. Share one among every task and worker that encodes,
-// such as one per server, and do not move it while an encoder holds it.
+// and each coding_encode_smaller call while it encodes. A Body_Encoder holds a
+// few MiB of codec state, a quick coding_encode_smaller up to 6.4 MiB and a
+// best Brotli one up to 119 MiB, so
+// CODING_DEFAULT_MAX_ENCODERS best encodes at once can hold 16 x 119 MiB,
+// about 1.9 GiB. Share one among every task and worker that encodes, such as
+// one per server, and do not move it while an encoder holds it.
 Coding_Limit :: struct {
 	// Negative is refused. Zero is CODING_DEFAULT_MAX_ENCODERS.
 	max_encoders: int,

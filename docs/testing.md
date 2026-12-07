@@ -2,6 +2,8 @@
 
 Run `task check` for every suite. `task test:odin -- --package tls` runs one package's suites. `--unit`, `--integration` and `--e2e` select suites by kind, and can be combined: `--unit` runs only the unit suites, `--integration` only the integration suites (in-package and external), `--e2e` only the root package's public API suites.
 
+`task test:odin -- --package compress --unit -- -define:BROTLI_LONG_TESTS=true` adds the Brotli tests that take too long for every run (about 30 s together on an idle machine): the optimal levels on 1 MiB of adversarial input and on 16 MiB + 64 KiB whose tail repeats its head from past the window.
+
 `tests/` is laid out by kind:
 
 | Location | Kind | Contents |
