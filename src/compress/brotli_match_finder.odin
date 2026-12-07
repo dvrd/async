@@ -1290,6 +1290,17 @@ IMPLICIT_COPY_CODES :: 16
 COPY_CODE_TABLE :: 2120
 // Longest text a transformed dictionary word can cover.
 DICTIONARY_COVER_MAX :: 37
+// The matches cached for a block are bounded. A position keeps its
+// OPTIMAL_MATCHES_PER_POSITION longest; once the block's cache holds more than
+// OPTIMAL_MATCHES_PER_BYTE per position so far, plus one position's worth, a
+// position keeps only its longest. Text and binaries never reach either (their
+// outputs are unchanged); the cache of a block of n bytes then holds at most
+// OPTIMAL_MATCHES_PER_BYTE * n + OPTIMAL_MATCHES_PER_POSITION matches, and
+// OPTIMAL_MATCHES_FOUND more while one position's are trimmed.
+OPTIMAL_MATCHES_PER_POSITION :: 32
+OPTIMAL_MATCHES_PER_BYTE :: 4
+// The most matches one position finds: near ones, the tree's, dictionary words.
+OPTIMAL_MATCHES_FOUND :: 2 + TREE_DEPTH + DICTIONARY_COVER_MAX + 1
 
 Optimal :: struct {
 	nodes:        []Node,
@@ -1751,6 +1762,7 @@ near_matches :: proc(o: ^Optimal, src: []u8, position, limit: int) -> (best: int
 collect_matches :: proc(e: ^Brotli_Encoder, o: ^Optimal, start, end: int) -> runtime.Allocator_Error #no_bounds_check {
 	src := e.src
 	clear(&o.matches)
+	reserve(&o.matches, OPTIMAL_MATCHES_PER_BYTE * (end - start) + OPTIMAL_MATCHES_PER_POSITION + OPTIMAL_MATCHES_FOUND) or_return
 
 	for position := start; position < end; position += 1 {
 		o.match_start[position - start] = u32(len(o.matches))
@@ -1777,6 +1789,20 @@ collect_matches :: proc(e: ^Brotli_Encoder, o: ^Optimal, start, end: int) -> run
 			for lengths := found.lengths >> shortest << shortest; lengths != 0; lengths &= lengths - 1 {
 				append(&o.matches, found.words[intrinsics.count_trailing_zeros(lengths)]) or_return
 			}
+
+			kept := len(o.matches) - first
+
+			if kept > OPTIMAL_MATCHES_PER_POSITION {
+				copy(o.matches[first:], o.matches[len(o.matches) - OPTIMAL_MATCHES_PER_POSITION:])
+				kept = OPTIMAL_MATCHES_PER_POSITION
+			}
+
+			if kept > 1 && first + kept > OPTIMAL_MATCHES_PER_BYTE * (position - start + 1) + OPTIMAL_MATCHES_PER_POSITION {
+				o.matches[first] = o.matches[first + kept - 1]
+				kept = 1
+			}
+
+			resize(&o.matches, first + kept) or_return
 
 			continue
 		}

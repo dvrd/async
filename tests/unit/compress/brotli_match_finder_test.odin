@@ -325,3 +325,44 @@ optimal_parse_takes_a_long_recent_copy_whole :: proc(t: ^testing.T) {
 	control_time := min(timed(t, control), timed(t, control))
 	testing.expectf(t, long_time < 2 * control_time, "long copy %v, control %v", long_time, control_time)
 }
+
+// Collects the matches of `data`, one sub-block, and checks the bounds of the
+// cache; returns the most matches a position kept.
+collect_matches_expect_caps :: proc(t: ^testing.T, data: []u8, name: string) -> (widest: int) {
+	assert(len(data) <= OPTIMAL_BLOCK)
+	e: Brotli_Encoder
+	brotli_encoder_begin(&e, data, .Optimal)
+	e.allocator = context.allocator
+
+	o, make_error := optimal_make(&e, len(data), context.allocator)
+	defer optimal_destroy(o, context.allocator)
+
+	testing.expect_value(t, make_error, nil)
+	testing.expect_value(t, collect_matches(&e, o, 0, len(data)), nil)
+
+	budget := OPTIMAL_MATCHES_PER_BYTE * len(data) + OPTIMAL_MATCHES_PER_POSITION
+	testing.expectf(t, len(o.matches) <= budget, "%s: %d matches for %d bytes", name, len(o.matches), len(data))
+
+	for position in 0 ..< len(data) {
+		list := o.matches[o.match_start[position]:o.match_start[position + 1]]
+		widest = max(widest, len(list))
+
+		testing.expectf(t, len(list) <= OPTIMAL_MATCHES_PER_POSITION, "%s: %d matches at %d", name, len(list), position)
+
+		for index in 1 ..< len(list) {
+			testing.expectf(t, list[index].length > list[index - 1].length, "%s: matches at %d out of order", name, position)
+		}
+	}
+
+	return
+}
+
+@(test)
+collect_matches_stays_within_its_caps :: proc(t: ^testing.T) {
+	adversarial := brotli_adversarial_sample(1 << 18)
+	defer delete(adversarial)
+
+	// The adversarial input reaches the cap of a position.
+	testing.expect_value(t, collect_matches_expect_caps(t, adversarial, "adversarial"), OPTIMAL_MATCHES_PER_POSITION)
+	collect_matches_expect_caps(t, BROTLI_CORPUS[len(BROTLI_CORPUS) - 1].data[:OPTIMAL_BLOCK], "corpus")
+}
