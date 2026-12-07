@@ -174,10 +174,11 @@ transport_declares_the_stream_interface :: proc(t: ^testing.T) {
 	destroy: proc(_: ^Stream) = stream_destroy
 	connection: proc(_: ^Stream) -> (net.Async_Connection, Error) = stream_connection
 	peer: proc(_: ^Stream) -> Peer_Identity = stream_peer_identity
+	close_write: proc(_: ^Stream) -> Error = stream_close_write
 	failure: proc(_: ^Stream) -> Error = stream_failure
 	dns_status: proc(_: ^Stream) -> DNS_Status = stream_dns_status
 	idle: proc(_: ^Stream) -> bool = stream_idle
-	testing.expect(t, idle != nil && write_parts != nil && dns_status != nil)
+	testing.expect(t, idle != nil && write_parts != nil && dns_status != nil && close_write != nil)
 	testing.expect(t, drive != nil && read != nil && write != nil && wait != nil && close != nil)
 	testing.expect(t, abort != nil && quiescent != nil && destroy != nil && connection != nil)
 	testing.expect(t, peer != nil && failure != nil)

@@ -589,7 +589,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-23 Public half-close
 
-**Today:** `stream_shutdown_write` (`src/transport.odin`) exists but is private and used by the close linger only.
+**Today:** `stream_close_write` (`src/transport.odin`) is public and half-closes a TCP Stream (SHUT_WR); a TLS Stream returns `.Wrong_Phase`. The close linger uses it.
 
 **Decision (2026-12):** "public stream_close_write: TCP SHUT_WR; TLS close_notify then SHUT_WR; later writes .Wrong_Phase; reads continue".
 

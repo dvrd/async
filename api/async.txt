@@ -3751,6 +3751,7 @@ internal	stream_client_handshake_done	proc	proc(op: ^tls_api.Async_Handshake_Ope
 internal	stream_close_bare	proc	proc(s: ^Stream) -> Error
 internal	stream_close_done	proc	proc(op: ^net.Async_Operation)
 internal	stream_close_tcp	proc	proc(s: ^Stream, deadline: Deadline) -> Error
+internal	stream_close_write	proc	proc(s: ^Stream) -> Error
 internal	stream_config	proc	proc(r: ^Runtime, config: Stream_Config) -> (Stream_Config, bool)
 internal	stream_connection	proc	proc(s: ^Stream) -> (net.Async_Connection, Error)
 internal	stream_dial_release	proc	proc(s: ^Stream)
@@ -3772,7 +3773,6 @@ internal	stream_pump	proc	proc(s: ^Stream) -> (Resume_Result, Error)
 internal	stream_read_done	proc	proc(op: ^net.Async_Operation)
 internal	stream_server_handshake_done	proc	proc(op: ^tls_api.Server_Async_Handshake_Operation)
 internal	stream_set_protocol	proc	proc(s: ^Stream, protocol: string)
-internal	stream_shutdown_write	proc	proc(s: ^Stream) -> Error
 internal	stream_sleep	proc	proc(s: ^Stream, wake: Deadline) -> Error
 internal	stream_submit_close	proc	proc(s: ^Stream)
 internal	stream_teardown	proc	proc(s: ^Stream) -> Resume_Result

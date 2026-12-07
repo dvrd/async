@@ -1513,8 +1513,8 @@ stream_submit_close :: proc(s: ^Stream) {
 // reads what was sent and then its end, while this side can still read. Before
 // a close it lets the caller read out what the peer still sends: a socket
 // closed with input unread is answered with a reset, and a reset can cost the
-// peer what it had not read yet.
-stream_shutdown_write :: proc(s: ^Stream) -> Error {
+// peer what it had not read yet. A TLS Stream returns .Wrong_Phase.
+stream_close_write :: proc(s: ^Stream) -> Error {
 	if !stream_valid(s) {
 		return .Not_Initialized
 	}
@@ -1545,7 +1545,7 @@ stream_shutdown_write :: proc(s: ^Stream) -> Error {
 }
 
 // Reads and drops what the peer of a TCP Stream sent after
-// stream_shutdown_write. .Done once the peer's end or a failed read came;
+// stream_close_write. .Done once the peer's end or a failed read came;
 // .Waiting when nothing is there (the read wait is armed); .Yield when more
 // may be there and the task should run again.
 stream_discard_input :: proc(s: ^Stream) -> Resume_Result {
@@ -1597,7 +1597,7 @@ stream_linger :: proc(s: ^Stream, l: ^Stream_Linger, deadline: Deadline) -> Resu
 	r := s._socket._runtime
 
 	if !l.active {
-		if s._phase != .Open || stream_shutdown_write(s) != nil {
+		if s._phase != .Open || stream_close_write(s) != nil {
 			l.done = true
 			return .Done
 		}
