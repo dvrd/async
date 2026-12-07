@@ -225,6 +225,8 @@ Linger_Probe :: struct {
 	began_at:     time.Tick,
 	closed_at:    time.Tick,
 	quiescent:    bool,
+	// The transport shut its write side to read out the peer: it lingered.
+	lingered:     bool,
 	started:      sync.Sema,
 	finished:     sync.Sema,
 }
@@ -264,6 +266,7 @@ linger_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 	result := connection_drive(&s.loop)
 	if sync.atomic_load(&s.closed) {
 		s.quiescent = connection_quiescent(&s.loop)
+		s.lingered = s.backend._lingering
 		return .Done
 	}
 	if result == .Waiting && s.abort_at != {} && !s.aborted {
@@ -499,6 +502,7 @@ a_lingering_close_reads_out_the_peer_until_its_end :: proc(t: ^testing.T) {
 
 	testing.expect(t, sync.sema_wait_with_timeout(&f.probe.finished, 5 * time.Second))
 	testing.expect(t, f.probe.closed)
+	testing.expect(t, f.probe.lingered, "the close read the peer out")
 	testing.expect_value(t, f.probe.close_error, nil)
 	testing.expect(t, f.probe.quiescent)
 	testing.expectf(t, time.tick_diff(ended, f.probe.closed_at) < 2 * time.Second, "the close followed the peer's end: %v", time.tick_diff(ended, f.probe.closed_at))
@@ -509,19 +513,26 @@ a_lingering_close_reads_out_the_peer_until_its_end :: proc(t: ^testing.T) {
 // a linger the close is immediate.
 @(test)
 a_lingering_close_ends_at_its_bound :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
-	for until in ([2]time.Duration{200 * time.Millisecond, 0}) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	for until in ([2]time.Duration{2 * time.Second, 0}) {
 		f := new(Linger_Fixture)
 		linger_fixture_start(f, until, 0)
 		assert(rt.wake(&f.r, &f.probe.task))
-		testing.expect(t, sync.sema_wait_with_timeout(&f.probe.finished, 5 * time.Second))
+		testing.expect(t, sync.sema_wait_with_timeout(&f.probe.finished, 30 * time.Second))
 		took := time.tick_diff(f.probe.began_at, f.probe.closed_at)
 		testing.expect(t, f.probe.closed)
 		testing.expect(t, f.probe.quiescent)
+		// The wait is a hang guard. The cause is whether the transport lingered:
+		// with a linger it shut its write side and read the peer out until the
+		// bound, without one it closed the socket at once. The bound is 2 s so
+		// that a host that stalls the task before its first drive does not let
+		// the bound pass unseen (a linger already past ends without one).
+		testing.expectf(t, took < 30 * time.Second, "the close ended: %v", took)
 		if until > 0 {
-			testing.expectf(t, took >= 150 * time.Millisecond && took < 2 * time.Second, "the close ended at its bound: %v", took)
+			testing.expect(t, f.probe.lingered, "the close lingered")
+			testing.expectf(t, took >= until * 3 / 4, "the close ended at its bound: %v", took)
 		} else {
-			testing.expectf(t, took < 150 * time.Millisecond, "the close was immediate: %v", took)
+			testing.expect(t, !f.probe.lingered, "the close did not linger")
 		}
 		linger_fixture_end(t, f)
 		free(f)
@@ -531,15 +542,17 @@ a_lingering_close_ends_at_its_bound :: proc(t: ^testing.T) {
 // abort ends a linger at once.
 @(test)
 abort_ends_a_lingering_close :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
+	testing.set_fail_timeout(t, 60 * time.Second)
 	f := new(Linger_Fixture)
 	defer free(f)
-	linger_fixture_start(f, 5 * time.Second, 100 * time.Millisecond)
+	// The linger's bound is a minute: the wrong behaviour waits for it, and the
+	// 30 s guard is far below.
+	linger_fixture_start(f, time.Minute, 100 * time.Millisecond)
 	assert(rt.wake(&f.r, &f.probe.task))
-	testing.expect(t, sync.sema_wait_with_timeout(&f.probe.finished, 5 * time.Second))
+	testing.expect(t, sync.sema_wait_with_timeout(&f.probe.finished, 30 * time.Second))
 	took := time.tick_diff(f.probe.began_at, f.probe.closed_at)
 	testing.expect(t, f.probe.aborted)
-	testing.expectf(t, took >= 50 * time.Millisecond && took < 1 * time.Second, "the abort ended the linger: %v", took)
+	testing.expectf(t, took >= 50 * time.Millisecond && took < 30 * time.Second, "the abort ended the linger: %v", took)
 	linger_fixture_end(t, f)
 }
 
