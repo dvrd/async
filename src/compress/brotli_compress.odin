@@ -1958,32 +1958,38 @@ gather :: proc(e: ^Brotli_Encoder, block: ^Meta_Block, start, end: int, split: b
 	split_cost := gather_literals(e, block, start) or_return
 
 	if block.splits[.Literal].count > 1 {
-		// Set the split result aside and model the literals unsplit.
-		kept := block.splits[.Literal]
-		kept_histogram := block.literal_histogram
-		kept_map := block.literal_map
-		kept_trees := block.literal_trees
-		flat: Split
-		flat.types = make([dynamic]u8, e.allocator) or_return
-		flat.lengths = make([dynamic]u32, e.allocator) or_return
-		block.literal_histogram = make([dynamic]u32, e.allocator) or_return
-		block.literal_map = make([dynamic]u8, e.allocator) or_return
-		split_whole(&flat, len(block.streams[.Literal])) or_return
-		block.splits[.Literal] = flat
+		// Model the literals unsplit as well and keep the cheaper. `other`
+		// holds the model the block does not, and is freed here on error too.
+		other: Split
+		other_histogram: [dynamic]u32
+		other_map: [dynamic]u8
+
+		defer {
+			delete(other.types)
+			delete(other.lengths)
+			delete(other_histogram)
+			delete(other_map)
+		}
+
+		other.types = make([dynamic]u8, e.allocator) or_return
+		other.lengths = make([dynamic]u32, e.allocator) or_return
+		other_histogram = make([dynamic]u32, e.allocator) or_return
+		other_map = make([dynamic]u8, e.allocator) or_return
+		split_whole(&other, len(block.streams[.Literal])) or_return
+
+		split_trees := block.literal_trees
+		other, block.splits[.Literal] = block.splits[.Literal], other
+		other_histogram, block.literal_histogram = block.literal_histogram, other_histogram
+		other_map, block.literal_map = block.literal_map, other_map
 
 		flat_cost := gather_literals(e, block, start) or_return
 
-		if split_cost + f64(len(kept.types)) * SWITCH_BITS < flat_cost {
-			kept, block.splits[.Literal] = block.splits[.Literal], kept
-			kept_histogram, block.literal_histogram = block.literal_histogram, kept_histogram
-			kept_map, block.literal_map = block.literal_map, kept_map
-			block.literal_trees = kept_trees
+		if split_cost + f64(len(other.types)) * SWITCH_BITS < flat_cost {
+			other, block.splits[.Literal] = block.splits[.Literal], other
+			other_histogram, block.literal_histogram = block.literal_histogram, other_histogram
+			other_map, block.literal_map = block.literal_map, other_map
+			block.literal_trees = split_trees
 		}
-
-		delete(kept.types)
-		delete(kept.lengths)
-		delete(kept_histogram)
-		delete(kept_map)
 	}
 
 	return nil

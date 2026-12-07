@@ -1336,6 +1336,11 @@ Optimal :: struct {
 optimal_make :: proc(e: ^Brotli_Encoder, block_max: int, allocator: runtime.Allocator) -> (o: ^Optimal, err: runtime.Allocator_Error) {
 	o = new(Optimal, allocator) or_return
 
+	defer if err != nil {
+		optimal_destroy(o, allocator)
+		o = nil
+	}
+
 	window := 1 << BROTLI_WINDOW_BITS_MIN
 
 	for window < min(len(e.src), e.window_max + 1) {

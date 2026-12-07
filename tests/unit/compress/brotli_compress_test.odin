@@ -453,6 +453,108 @@ brotli_split_signals_are_bounded_per_window :: proc(t: ^testing.T) {
 	testing.expectf(t, track.peak_memory_allocated <= i64(bound), "peak %d over %d", track.peak_memory_allocated, bound)
 }
 
+// Refuses the allocation numbered fail_at, counted from one, and passes every
+// other request to backing.
+Brotli_Failing_Allocator :: struct {
+	backing:        mem.Allocator,
+	count, fail_at: int,
+}
+
+brotli_failing_allocate :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	state := (^Brotli_Failing_Allocator)(data)
+
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		state.count += 1
+
+		if state.count == state.fail_at {
+			return nil, .Out_Of_Memory
+		}
+	}
+
+	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// Whether the literals of `data` split into several block types at `level`,
+// so that gather weighs that split against none.
+brotli_literals_split :: proc(t: ^testing.T, data: []u8, level: Brotli_Level) -> bool {
+	e: Brotli_Encoder
+	brotli_encoder_begin(&e, data, level)
+	e.allocator = context.allocator
+	e.huffman = new(Huffman_Scratch)
+	defer free(e.huffman)
+	defer delete(e.commands)
+
+	block, block_error := block_make(context.allocator)
+	defer block_destroy(block, context.allocator)
+
+	optimal, optimal_error := optimal_make(&e, len(data), context.allocator)
+	defer optimal_destroy(optimal, context.allocator)
+
+	testing.expect_value(t, block_error, nil)
+	testing.expect_value(t, optimal_error, nil)
+	testing.expect_value(t, parse_optimal(&e, optimal, block, 0, len(data)), nil)
+	testing.expect_value(t, gather_splits(&e, block, 0, len(data)), nil)
+
+	return block.splits[.Literal].count > 1
+}
+
+@(test)
+brotli_compress_frees_everything_when_an_allocation_fails :: proc(t: ^testing.T) {
+	// Text then noise: the optimal levels split the literals in two.
+	noise := deflate_sample(0, 4096)
+	defer delete(noise)
+
+	input := make([]u8, 8192)
+	defer delete(input)
+
+	copy(input, BROTLI_CORPUS[2].data[:4096])
+	copy(input[4096:], noise)
+
+	for level in BROTLI_OPTIMAL_LEVELS {
+		testing.expectf(t, brotli_literals_split(t, input, level), "level %d: the literals did not split", int(level))
+	}
+
+	// Levels 0, 4 and 6 build no optimal parser: the controls.
+	for level in ([?]Brotli_Level{.Fastest, Brotli_Level(4), .Default, Brotli_Level(10), .Optimal}) {
+		for fail_at := 1; ; fail_at += 1 {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			track.bad_free_callback = mem.tracking_allocator_bad_free_callback_add_to_array
+
+			failing := Brotli_Failing_Allocator{backing = mem.tracking_allocator(&track), fail_at = fail_at}
+			packed: [dynamic]u8
+			err := brotli_compress(&packed, input, level, mem.Allocator{brotli_failing_allocate, &failing})
+			delete(packed)
+
+			leaked := len(track.allocation_map)
+			bad_frees := len(track.bad_free_array)
+			mem.tracking_allocator_destroy(&track)
+
+			testing.expectf(t, leaked == 0, "level %d, allocation %d refused: %d allocations leaked", int(level), fail_at, leaked)
+			testing.expectf(t, bad_frees == 0, "level %d, allocation %d refused: %d bad frees", int(level), fail_at, bad_frees)
+
+			if failing.count < fail_at {
+				testing.expect_value(t, err, nil)
+
+				break
+			}
+
+			testing.expectf(t, err == Error(runtime.Allocator_Error.Out_Of_Memory), "level %d, allocation %d refused: %v", int(level), fail_at, err)
+		}
+	}
+}
+
 // The step decoder against streams from `core:compress/deflate`, with every
 // buffer boundary moved around. Input, output and work budget change on each
 // step, so the fast loop is entered and left at arbitrary points of a stream.
