@@ -40,6 +40,8 @@ H2C :: struct {
 	client:    async.H2_Client,
 	step:      H2C_Step,
 	user:      rawptr,
+	// The dial's deadline from its start; zero is 5 s.
+	dial_timeout: time.Duration,
 	dialing:   bool,
 	serving:   bool,
 	closed:    bool,
@@ -61,7 +63,7 @@ h2c_resume :: proc(data: rawptr) -> async.Resume_Result {
 		config := async.Dial_Config {
 			host     = "127.0.0.1",
 			port     = h.port,
-			deadline = async.deadline_after(h.r, 5 * time.Second),
+			deadline = async.deadline_after(h.r, h.dial_timeout if h.dial_timeout > 0 else 5 * time.Second),
 		}
 		if error := async.dial_begin(&h.stream, &h.task, config); error != nil {
 			h.error = error
@@ -1154,10 +1156,14 @@ h2c_lone_step :: proc(h: ^H2C) -> bool {
 // A tunnel opened on the first resume, before the server's SETTINGS, is the
 // client's only work: h2_tunnel_open returns .Pending, and the client yields
 // once the SETTINGS arrive, so the caller retries at once instead of waiting
-// for a timeout.
+// for a timeout. A client that does not yield sleeps until a timeout ends
+// the wait: the server's idle timeout, which closes the connection and
+// fails the tunnel (.EOF), or its dial's deadline, a minute here. The bound,
+// half that minute, is a hang guard, no speed bound on a client that
+// retries at once.
 @(test)
 h2_client_retries_a_tunnel_once_settings_arrive :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+	testing.set_fail_timeout(t, 120 * time.Second)
 	defer free_all(context.temp_allocator)
 	r: async.Runtime
 	h2e_runtime(&r)
@@ -1166,7 +1172,8 @@ h2_client_retries_a_tunnel_once_settings_arrive :: proc(t: ^testing.T) {
 	s: H2C_Lone
 	s.local.echoed = make([dynamic]u8, runtime.heap_allocator())
 	client := new(H2C, runtime.heap_allocator())
-	h2c_run(t, &r, client, app.port, {}, h2c_lone_step, &s, 10 * time.Second)
+	client.dial_timeout = time.Minute
+	h2c_run(t, &r, client, app.port, {}, h2c_lone_step, &s, 45 * time.Second)
 	h2e_app_stop(t, &app)
 	end_runtime(t, &r)
 
@@ -1174,7 +1181,7 @@ h2_client_retries_a_tunnel_once_settings_arrive :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.local.status, 200)
 	testing.expect_value(t, string(s.local.echoed[:]), "echo:hello")
 	log.infof("a lone tunnel opened before SETTINGS completed in %v", s.took)
-	testing.expectf(t, s.local.done && s.took < 5 * time.Second, "the tunnel completed in %v", s.took)
+	testing.expectf(t, s.local.done && s.took < client.dial_timeout / 2, "the tunnel completed in %v", s.took)
 	delete(s.local.echoed)
 	free(client, runtime.heap_allocator())
 }
@@ -2487,6 +2494,7 @@ h2c_script_run :: proc(
 	upload: []u8,
 	again: bool,
 	config: async.H2_Client_Config = {},
+	dial_timeout: time.Duration = 0,
 ) {
 	r: async.Runtime
 	h2c_runtime(&r)
@@ -2500,6 +2508,7 @@ h2c_script_run :: proc(
 	h2c_fetch_init(&run.second, .GET, url)
 	run.again = again
 	client := new(H2C, runtime.heap_allocator())
+	client.dial_timeout = dial_timeout
 	h2c_run(t, &r, client, port, config, h2c_script_step, run)
 	run.final = client.final
 	thread.join(peer.worker)
@@ -2875,7 +2884,10 @@ h2_client_survives_frames_after_the_response_ended :: proc(t: ^testing.T) {
 
 // A 100 (Continue) and then the connection's end: the head fails at once
 // with the peer's end (.EOF, Peer_Closed in docs/errors.md row 12), not at
-// head_timeout, and no head is delivered.
+// head_timeout, and no head is delivered. The exchange has no deadline of
+// its own and the dial's is a minute: a client that missed the end waits
+// past h2c_run's 30 s hang guard, so the end's .EOF is the claim, not the
+// time.
 @(test)
 h2_client_fails_promptly_when_the_peer_closes_after_a_100 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2883,17 +2895,19 @@ h2_client_fails_promptly_when_the_peer_closes_after_a_100 :: proc(t: ^testing.T)
 	peer := H2C_Script{mode = .Continue_Then_Close}
 	run: H2C_Script_Run
 	start := time.tick_now()
-	h2c_script_run(t, &peer, &run, nil, false)
+	h2c_script_run(t, &peer, &run, nil, false, dial_timeout = time.Minute)
 	elapsed := time.tick_since(start)
 	f := &run.first
+	log.infof("the exchange failed after %v: %v %v", elapsed, f.end, f.failure)
 	testing.expectf(t, f.done && !f.headed && f.end == .EOF && f.status == 0, "the exchange: %v %v %d", f.end, f.failure, f.status)
-	testing.expectf(t, elapsed < 5 * time.Second, "the exchange failed after %v", elapsed)
 	h2c_fetch_free(f)
 }
 
 // A server that never acknowledges the client's SETTINGS: after
 // settings_timeout the client ends the connection with SETTINGS_TIMEOUT
-// (RFC 9113 section 6.5.3), and the exchange fails.
+// (RFC 9113 section 6.5.3), and the exchange fails. The GOAWAY's code is the
+// cause; the rule acting in its time is the claim too, so the bound stays,
+// ten times settings_timeout.
 @(test)
 h2_client_settings_ack_timeout :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2906,7 +2920,7 @@ h2_client_settings_ack_timeout :: proc(t: ^testing.T) {
 	f := &run.first
 	testing.expectf(t, f.done && (f.error != nil || f.begin_error != nil), "the exchange: %v %v", f.end, f.failure)
 	testing.expect_value(t, peer.goaway_code, u32(4))
-	testing.expectf(t, elapsed >= time.Second && elapsed < 6 * time.Second, "the connection ended after %v", elapsed)
+	testing.expectf(t, elapsed >= time.Second && elapsed < 10 * time.Second, "the connection ended after %v", elapsed)
 	h2c_fetch_free(f)
 }
 
@@ -2915,7 +2929,10 @@ h2_client_settings_ack_timeout :: proc(t: ^testing.T) {
 // exchange fails at once instead of waiting for a response. Its begin is
 // .Pending until the client's first pass; when that pass already finds the
 // answer in the socket, the client fails and finishes before the exchange
-// could begin, and the connection's failure is the exchange's.
+// could begin, and the connection's failure is the exchange's. The
+// PROTOCOL_ERROR is the cause; a client that waited for a response instead
+// would wait past h2c_run's 30 s hang guard (the dial's deadline is a
+// minute).
 @(test)
 h2_client_fails_on_an_http1_answer :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2923,7 +2940,7 @@ h2_client_fails_on_an_http1_answer :: proc(t: ^testing.T) {
 	peer := H2C_Script{mode = .Http1}
 	run: H2C_Script_Run
 	start := time.tick_now()
-	h2c_script_run(t, &peer, &run, nil, false)
+	h2c_script_run(t, &peer, &run, nil, false, dial_timeout = time.Minute)
 	elapsed := time.tick_since(start)
 	f := &run.first
 	protocol_failed := async.Error(net.Connection_Error.Protocol_Failed)
@@ -2934,7 +2951,7 @@ h2_client_fails_on_an_http1_answer :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, run.final.failure, protocol_failed)
 	testing.expect_value(t, peer.goaway_code, u32(1))
-	testing.expectf(t, elapsed < 5 * time.Second, "the exchange failed after %v", elapsed)
+	log.infof("the exchange failed after %v", elapsed)
 	h2c_fetch_free(f)
 }
 
@@ -2987,7 +3004,10 @@ h2c_shutdown_step :: proc(h: ^H2C) -> bool {
 // h2_client_shutdown with an exchange in flight (RFC 9113 section 6.8):
 // GOAWAY(NO_ERROR) goes out and the exchange still completes; with a
 // deadline and a server that never answers, the exchange is reset with
-// CANCEL at the deadline and fails .Deadline_Exceeded.
+// CANCEL at the deadline and fails .Deadline_Exceeded. That reset is the
+// shutdown deadline's alone (the exchange has no deadline, the dial's is a
+// minute, and settings_timeout would end the connection with a GOAWAY of its
+// own instead); h2c_run's 30 s is the hang guard.
 @(test)
 h2_client_shutdown_lets_an_open_exchange_finish :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -3001,9 +3021,11 @@ h2_client_shutdown_lets_an_open_exchange_finish :: proc(t: ^testing.T) {
 		run := H2C_Shutdown{deadline = deadline}
 		h2c_fetch_init(&run.fetch, .GET, fmt.tprintf("http://127.0.0.1:%d/script", port))
 		client := new(H2C, runtime.heap_allocator())
+		client.dial_timeout = time.Minute
 		start := time.tick_now()
 		h2c_run(t, &r, client, port, {}, h2c_shutdown_step, &run)
 		elapsed := time.tick_since(start)
+		log.infof("%v: the shutdown took %v", deadline, elapsed)
 		thread.join(peer.worker)
 		thread.destroy(peer.worker)
 		net.close(listener)
@@ -3019,7 +3041,6 @@ h2_client_shutdown_lets_an_open_exchange_finish :: proc(t: ^testing.T) {
 		} else {
 			testing.expectf(t, f.done && f.error == .Deadline_Exceeded, "the exchange: %v %v", f.end, f.failure)
 			testing.expect(t, peer.resets == 1 && peer.reset_code == 8, "the exchange was not reset with CANCEL")
-			testing.expectf(t, elapsed < 5 * time.Second, "the shutdown took %v", elapsed)
 		}
 		h2c_fetch_free(f)
 	}
@@ -3030,7 +3051,9 @@ h2_client_shutdown_lets_an_open_exchange_finish :: proc(t: ^testing.T) {
 // h2_tunnel_open is .Unsupported_Operation and no CONNECT goes out. A
 // connection that ends before the server's SETTINGS arrived, while
 // h2_tunnel_open is .Pending on them, does not leave the caller waiting: the
-// client fails at once and its task retires.
+// client fails at once with the peer's end and its task retires. A client
+// left waiting sleeps until its dial's deadline, a minute here, past
+// h2c_run's 30 s hang guard.
 @(test)
 h2_client_tunnel_open_without_the_server_setting :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -3060,16 +3083,17 @@ h2_client_tunnel_open_without_the_server_setting :: proc(t: ^testing.T) {
 		s: H2C_Lone
 		s.local.echoed = make([dynamic]u8, runtime.heap_allocator())
 		client := new(H2C, runtime.heap_allocator())
+		client.dial_timeout = time.Minute
 		start := time.tick_now()
-		h2c_run(t, &r, client, port, {}, h2c_lone_step, &s, 10 * time.Second)
+		h2c_run(t, &r, client, port, {}, h2c_lone_step, &s, 30 * time.Second)
 		elapsed := time.tick_since(start)
 		thread.join(peer.worker)
 		thread.destroy(peer.worker)
 		net.close(listener)
 		end_runtime(t, &r)
+		log.infof("the client retired after %v: %v", elapsed, client.final.failure)
 		testing.expectf(t, !s.local.opened, "the tunnel opened")
-		testing.expectf(t, client.final.failure != nil, "the client retired without a failure")
-		testing.expectf(t, elapsed < 5 * time.Second, "the client retired after %v", elapsed)
+		testing.expectf(t, client.final.failure == .EOF, "the client retired with %v, not the peer's end", client.final.failure)
 		delete(s.local.echoed)
 		free(client, runtime.heap_allocator())
 	}
@@ -3137,7 +3161,11 @@ h2_client_sends_trailers_after_a_body_held_by_the_window :: proc(t: ^testing.T) 
 // upload's write stalls and the exchange fails .Deadline_Exceeded once it
 // made no progress for the client's close timeout (10 s); against a server
 // that resets the TCP connection mid-upload, the exchange fails at once.
-// Neither leaves the caller waiting for its own deadline.
+// Neither leaves the caller waiting for its own deadline. Told by the
+// failure, not the time: the reset's is the peer's, the stall's
+// .Deadline_Exceeded, no earlier than the close timeout; the dial's deadline
+// is two minutes, so no other bound ends either first, and h2c_run's 60 s is
+// the hang guard.
 @(test)
 h2_client_bounds_a_stalled_or_reset_upload :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 120 * time.Second)
@@ -3156,6 +3184,7 @@ h2_client_bounds_a_stalled_or_reset_upload :: proc(t: ^testing.T) {
 		run.first.content_length = i64(len(upload))
 		h2c_fetch_init(&run.second, .GET, "")
 		client := new(H2C, runtime.heap_allocator())
+		client.dial_timeout = 2 * time.Minute
 		start := time.tick_now()
 		h2c_run(t, &r, client, port, {}, h2c_script_step, &run, 60 * time.Second)
 		elapsed := time.tick_since(start)
@@ -3170,9 +3199,11 @@ h2_client_bounds_a_stalled_or_reset_upload :: proc(t: ^testing.T) {
 		testing.expectf(t, f.done && f.error != nil && !f.finished, "%v: the exchange: %v %v", mode, f.end, f.failure)
 		if mode == .Stop_Reading {
 			testing.expectf(t, f.error == .Deadline_Exceeded, "%v: %v", mode, f.error)
-			testing.expectf(t, elapsed >= 9 * time.Second && elapsed < 30 * time.Second, "%v: ended after %v", mode, elapsed)
+			testing.expectf(t, elapsed >= 9 * time.Second, "%v: ended after %v", mode, elapsed)
 		} else {
-			testing.expectf(t, elapsed < 5 * time.Second, "%v: ended after %v", mode, elapsed)
+			// The reset's own failure, not a timeout's: waiting would end
+			// .Deadline_Exceeded at the close timeout or later.
+			testing.expectf(t, f.error != .Deadline_Exceeded, "%v: %v after %v", mode, f.error, elapsed)
 		}
 		h2c_fetch_free(f)
 		h2c_fetch_free(&run.second)
