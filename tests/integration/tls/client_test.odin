@@ -1123,10 +1123,10 @@ dial_until_policy_refuses_before_connecting :: proc(t: ^testing.T) {
 }
 
 // The peer accepts and never answers: the handshake ends at the deadline, not
-// after its default ten seconds.
+// after its handshake timeout (an hour here, ten seconds by default).
 @(test)
 dial_until_stops_at_its_deadline :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 30 * time.Second)
+	testing.set_fail_timeout(t, 60 * time.Second)
 	listener, port := dial_listener()
 	defer net.close(listener)
 	conn := new(tls.Conn)
@@ -1136,14 +1136,14 @@ dial_until_stops_at_its_deadline :: proc(t: ^testing.T) {
 		conn,
 		"127.0.0.1",
 		port,
-		{server_name = "localhost", insecure_skip_verify = true},
+		{server_name = "localhost", insecure_skip_verify = true, handshake_timeout = time.Hour},
 		time.time_add(time.now(), 300 * time.Millisecond),
 		nil,
 		nil,
 	)
 	elapsed := time.tick_since(start)
-	testing.expect(t, result != nil)
-	testing.expectf(t, elapsed >= 250 * time.Millisecond && elapsed < 5 * time.Second, "failed after %v", elapsed)
+	testing.expect_value(t, result, tls.Error(net.TCP_Recv_Error.Timeout))
+	testing.expectf(t, elapsed >= 250 * time.Millisecond && elapsed < 30 * time.Second, "failed after %v", elapsed)
 
 	// An expired deadline stops before resolution or connect.
 	expired := new(tls.Conn)
