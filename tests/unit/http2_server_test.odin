@@ -441,7 +441,7 @@ h2_server_shutdown_without_a_deadline_waits_for_the_requests :: proc(t: ^testing
 	testing.expect(t, h2_server_check_shutdown(s), "the shutdown is seen")
 	testing.expect(t, s._draining, "the server drains")
 	testing.expect_value(t, s._drain, Deadline{})
-	time.sleep(time.Millisecond)
+	r.reactor.started._nsec -= i64(time.Second)
 	testing.expect(t, !h2_server_check_shutdown(s), "nothing is reset after response_timeout")
 	testing.expect_value(t, h2_server_next_deadline(s), Deadline{})
 }
@@ -569,14 +569,14 @@ h2_tunnel_wake_at_steps_the_attached_tunnel :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_driver_next_deadline(&d), later)
 
 	// A deadline that passes while armed steps the tunnel.
-	h2_tunnel_wake_set(&a, deadline_after(&r, 5 * time.Millisecond))
-	time.sleep(10 * time.Millisecond)
+	h2_tunnel_wake_set(&a, deadline_after(&r, time.Minute))
+	r.reactor.started._nsec -= i64(2 * time.Minute)
 	testing.expect(t, h2_driver_tunnels(&d))
 	testing.expect_value(t, seen_a.steps, 1)
 	testing.expect_value(t, a.wake_at, Deadline{})
 
 	// A detached step's deadline is ignored, and zero clears.
-	h2_tunnel_wake_set(&a, sooner)
+	h2_tunnel_wake_set(&a, deadline_after(&r, time.Minute))
 	a.step = nil
 	testing.expect_value(t, h2_driver_next_deadline(&d), Deadline{})
 	b.step = step
@@ -2124,7 +2124,8 @@ h2_server_body_rate_waits_for_the_continue :: proc(t: ^testing.T) {
 // (body_min_rate) nor the connection's output account (response_min_rate) is
 // charged for it, while the wait before them is. The handler here takes 1.5 s
 // of the runtime's clock on each call, with both gates open (the runtime's
-// real clock still runs beneath the test's moves).
+// real clock still runs beneath the test's moves, so the bound on the charge
+// is the waits plus the real time the loop took, never a fixed span).
 @(test)
 h2_server_rate_accounts_skip_handler_time :: proc(t: ^testing.T) {
 	o: H2_One
@@ -2144,6 +2145,7 @@ h2_server_rate_accounts_skip_handler_time :: proc(t: ^testing.T) {
 
 	testing.expect(t, h2_server_body_rate(o.s, o.st), "the body's account began")
 	h2_driver_output_tick(d)
+	started := time.tick_now()
 	for _ in 0 ..< 4 {
 		// 200 ms waited on the client, then a handler call.
 		h2_one_advance(&o, 200 * time.Millisecond)
@@ -2152,11 +2154,12 @@ h2_server_rate_accounts_skip_handler_time :: proc(t: ^testing.T) {
 		testing.expect(t, h2_server_body_rate(o.s, o.st), "the body's account failed")
 		h2_driver_output_tick(d)
 	}
-	// The waits, 800 ms, and whatever the host's real clock added between the
-	// steps; charged with the handlers, each call would have cost a tick (4 s
-	// in all).
+	// The waits, 800 ms, and at most the real time the loop took; charged with
+	// the handlers, each call would have cost a tick (one second, 4 s in all)
+	// whatever the host's speed.
+	real := time.tick_since(started)
 	for charged in ([]time.Duration{o.st.rate.charged, d.output.charged}) {
-		testing.expectf(t, charged >= 800 * time.Millisecond && charged < 1800 * time.Millisecond, "charged %v for 800 ms of waits", charged)
+		testing.expectf(t, charged >= 800 * time.Millisecond && charged <= 800 * time.Millisecond + real, "charged %v for 800 ms of waits and %v of real time", charged, real)
 	}
 }
 
