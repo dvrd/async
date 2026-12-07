@@ -2458,8 +2458,8 @@ ul_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 // response head of about 2100, within the server's own limits: response_send
 // takes it, the server finds on its first try to send it that the peer's
 // limit refuses it, and resets the stream at once. The client's exchange
-// fails well within a second, not at its 10 s deadline, and the handler's
-// request ends with .Capacity.
+// fails with the reset, not at its 10 s deadline, and the handler's request
+// ends with .Capacity.
 @(test)
 server_resets_a_head_over_the_peers_list_size_at_once :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -2493,7 +2493,9 @@ server_resets_a_head_over_the_peers_list_size_at_once :: proc(t: ^testing.T) {
 	testing.expect(t, app.head_seen[.HTTP2][0], "the handler ran")
 	testing.expect_value(t, app.head_error[.HTTP2][0], nil)
 	testing.expectf(t, j.error != nil && j.status == 0, "the client got status %d, %v", j.status, j.error)
-	testing.expectf(t, took < time.Second, "the exchange took %v to fail", took)
+	// The reset's failure, not the deadline's: a head retried until the
+	// stream's deadline fails .Deadline_Exceeded at 10 s.
+	testing.expectf(t, j.error == .Peer_Reset, "the exchange failed with %v after %v", j.error, took)
 	if failed {
 		testing.expectf(t, app.failure[.HTTP2] == .Capacity, "the request ended with %v, not .Capacity", app.failure[.HTTP2])
 	}

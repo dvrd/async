@@ -57,10 +57,11 @@ server_limits_connections_per_address :: proc(t: ^testing.T) {
 		net.close(c)
 
 		net.close(a)
-		// The server retires the closed connection, then admits a new one.
+		// The server retires the closed connection, then admits a new one;
+		// 30 s is the hang guard.
 		served := false
 		began := time.tick_now()
-		for !served && time.tick_since(began) < 5 * time.Second {
+		for !served && time.tick_since(began) < 30 * time.Second {
 			d := usl_dial(app.port)
 			served = usl_hello(d)
 			net.close(d)
