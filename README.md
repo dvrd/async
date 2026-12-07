@@ -4,7 +4,7 @@ async is a task scheduler, reactor, sockets, TLS, QUIC and offload pool for Odin
 
 ## Requirements
 
-The library builds only against the Odin fork at `~/dev/oss/Odin`; `odin` on `PATH` must be that compiler, or set `ODIN` to it. `ODIN_COMMIT` records the fork commit that CI tests with. The library takes `core:net`, `core:crypto/x509` and `core:encoding/pem` from the fork, so a stock Odin does not compile it. Running the suites needs more tools (curl with HTTP/3, nghttp2, nghttp3, ngtcp2 and more, from Homebrew or apt; [docs/testing.md](docs/testing.md) lists them); using the library needs only the compiler.
+The library builds only against the Odin fork `github.com/dvrd/Odin` (branch `experimental`), checked out at `~/dev/oss/Odin`; `odin` on `PATH` must be that compiler, or set `ODIN` to it. `ODIN_COMMIT` records the fork commit that CI tests with. The library takes `core:net`, `core:crypto/x509` and `core:encoding/pem` from the fork, so a stock Odin does not compile it. Running the suites needs more tools (curl with HTTP/3, nghttp2, nghttp3, ngtcp2 and more, from Homebrew or apt; [docs/testing.md](docs/testing.md) lists them); using the library needs only the compiler.
 
 ## Depending on it
 
@@ -18,7 +18,7 @@ odin build . -collection:shared=DIR     # DIR/async is this repository's src
 import async "shared:async"
 ```
 
-Before v1.0.0 any release may break; [docs/migration.md](docs/migration.md) lists what changed in each release and what a host must check before it bumps its pin.
+Before v1.0.0 any release may break; [docs/migration.md](docs/migration.md) lists what changed in each release and what a host must check before it bumps its pin. From v1.0.0 the stable tier keeps its API in every minor and patch release; [docs/releases.md](docs/releases.md#compatibility) says what is promised and how each kind of change is released.
 
 ## A server
 
