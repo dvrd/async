@@ -129,7 +129,8 @@ Retry_Tokens :: struct {
 	_refusals:           Reset_Rate,
 }
 
-// now and max_age are Unix seconds. Callers must provide nondecreasing time.
+// now and max_age are Unix seconds. A now below one already seen counts as
+// that one: a wall-clock step back does not refuse tokens.
 // One previous key is retained for max_age after rotation. Rotating again evicts
 // the older key; callers needing uninterrupted validity must space rotations.
 retry_tokens_init :: proc(store: ^Retry_Tokens, secret: []u8, key_id: u64, max_age, now: i64) -> Retry_Token_Error {
@@ -168,27 +169,26 @@ retry_tokens_rotate :: proc(store: ^Retry_Tokens, secret: []u8, key_id: u64, now
 	defer sync.mutex_unlock(&store._mutex)
 	if !store._initialized { return .Invalid }
 	if now < 0 { return .Invalid }
-	if now > max(i64) - store._max_age { return .Invalid }
+
+	clamped := max(now, store._last_now)
+
+	if clamped > max(i64) - store._max_age { return .Invalid }
 	if key_id == store._current.id { return .Invalid }
 	if store._previous.present && key_id == store._previous.id { return .Invalid }
-
-	if now < store._last_now {
-		return .Clock
-	}
 
 	replacement: [RETRY_TOKEN_KEY_BYTES]u8
 	copy(replacement[:], secret)
 	defer crypto.zero_explicit(&replacement, size_of(replacement))
 	crypto.zero_explicit(&store._previous, size_of(store._previous))
 	store._previous = store._current
-	store._previous.expires = now + store._max_age
+	store._previous.expires = clamped + store._max_age
 	store._current = {
 		present = true,
 		id      = key_id,
 	}
 
 	copy(store._current.secret[:], replacement[:])
-	store._last_now = now
+	store._last_now = clamped
 	return .None
 }
 
@@ -264,6 +264,7 @@ retry_token_issue :: proc(
 
 	key: Retry_Key
 	defer crypto.zero_explicit(&key, size_of(key))
+	clamped: i64
 	{
 		sync.mutex_lock(&store._mutex)
 		defer sync.mutex_unlock(&store._mutex)
@@ -271,18 +272,15 @@ retry_token_issue :: proc(
 			return 0, .Invalid
 		}
 
-		if now < store._last_now || now < 0 {
-			return 0, .Clock
-		}
-
-		store._last_now = now
+		clamped = max(now, store._last_now)
+		store._last_now = clamped
 		key = store._current
 	}
 
 	token: [RETRY_TOKEN_CAP]u8
 	token[0] = 1
 	endian.put_u64(token[1:9], .Big, key.id)
-	endian.put_u64(token[9:17], .Big, u64(now))
+	endian.put_u64(token[9:17], .Big, u64(clamped))
 	token[17] = u8(len(original_destination_id))
 	copy(token[18:], original_destination_id)
 	at := 18 + len(original_destination_id)
@@ -329,6 +327,7 @@ retry_token_open :: proc(
 	key: Retry_Key
 	defer crypto.zero_explicit(&key, size_of(key))
 	age: i64
+	clamped: i64
 	{
 		sync.mutex_lock(&store._mutex)
 		defer sync.mutex_unlock(&store._mutex)
@@ -336,15 +335,12 @@ retry_token_open :: proc(
 			return {}, .Invalid
 		}
 
-		if now < store._last_now || now < 0 {
-			return {}, .Clock
-		}
-
-		store._last_now = now
+		clamped = max(now, store._last_now)
+		store._last_now = clamped
 		age = store._max_age
 		if key_id == store._current.id {
 			key = store._current
-		} else if store._previous.present && key_id == store._previous.id && now < store._previous.expires {
+		} else if store._previous.present && key_id == store._previous.id && clamped < store._previous.expires {
 			key = store._previous
 		} else {
 			return {}, .Authentication
@@ -361,11 +357,11 @@ retry_token_open :: proc(
 		return {}, .Authentication
 	}
 
-	if issued > u64(now) {
+	if issued > u64(clamped) {
 		return {}, .Clock
 	}
 
-	if u64(now) - issued >= u64(age) {
+	if u64(clamped) - issued >= u64(age) {
 		return {}, .Expired
 	}
 
@@ -433,12 +429,14 @@ retry_token_refuse :: proc(
 			return 0, .Invalid
 		}
 
-		if now < store._last_now || now < 0 || now > max(i64) / 1000 {
+		clamped := max(now, store._last_now)
+
+		if clamped > max(i64) / 1000 {
 			return 0, .Clock
 		}
 
-		store._last_now = now
-		if !reset_rate_take(&store._refusals, RETRY_REFUSAL_PER_SECOND, RETRY_REFUSAL_BURST, now * 1000) {
+		store._last_now = clamped
+		if !reset_rate_take(&store._refusals, RETRY_REFUSAL_PER_SECOND, RETRY_REFUSAL_BURST, clamped * 1000) {
 			return 0, .Limited
 		}
 	}
@@ -604,17 +602,20 @@ reset_secrets_init :: proc(
 	return .None
 }
 
-reset_clock :: proc(s: ^Reset_Secrets, now: i64) -> Reset_Error {
+// A now below one already seen counts as that one. Returns the time to use.
+reset_clock :: proc(s: ^Reset_Secrets, now: i64) -> (i64, Reset_Error) {
 	if !s._initialized {
-		return .Invalid
+		return 0, .Invalid
 	}
 
-	if now < s._last_now || now > max(i64) - s._config.retention_ms {
-		return .Clock
+	clamped := max(now, s._last_now)
+
+	if clamped > max(i64) - s._config.retention_ms {
+		return 0, .Clock
 	}
 
-	s._last_now = now
-	return .None
+	s._last_now = clamped
+	return clamped, .None
 }
 
 reset_secrets_rotate :: proc(s: ^Reset_Secrets, secret: []u8, key_id: u16, now_unix_ms: i64) -> Reset_Error {
@@ -624,7 +625,9 @@ reset_secrets_rotate :: proc(s: ^Reset_Secrets, secret: []u8, key_id: u16, now_u
 
 	sync.mutex_lock(&s._mutex)
 	defer sync.mutex_unlock(&s._mutex)
-	if e := reset_clock(s, now_unix_ms); e != .None {
+	now, e := reset_clock(s, now_unix_ms)
+
+	if e != .None {
 		return e
 	}
 
@@ -636,7 +639,7 @@ reset_secrets_rotate :: proc(s: ^Reset_Secrets, secret: []u8, key_id: u16, now_u
 		return .Invalid
 	}
 
-	if s._previous.present && (s._previous.refs > 0 || now_unix_ms < s._previous.retain_until) {
+	if s._previous.present && (s._previous.refs > 0 || now < s._previous.retain_until) {
 		return .Busy
 	}
 
@@ -645,7 +648,7 @@ reset_secrets_rotate :: proc(s: ^Reset_Secrets, secret: []u8, key_id: u16, now_u
 	defer crypto.zero_explicit(&replacement, size_of(replacement))
 	crypto.zero_explicit(&s._previous, size_of(s._previous))
 	s._previous = s._current
-	s._previous.retain_until = max(s._previous.retain_until, now_unix_ms + s._config.retention_ms)
+	s._previous.retain_until = max(s._previous.retain_until, now + s._config.retention_ms)
 	s._current = Reset_Key {
 		present    = true,
 		id         = key_id,
@@ -729,14 +732,16 @@ reset_cid_random :: proc(s: ^Reset_Secrets, dst: []u8, now_unix_ms: i64) -> Rese
 
 	sync.mutex_lock(&s._mutex)
 	defer sync.mutex_unlock(&s._mutex)
-	if e := reset_clock(s, now_unix_ms); e != .None {
+	now, e := reset_clock(s, now_unix_ms)
+
+	if e != .None {
 		return e
 	}
 
 	crypto.rand_bytes(dst)
 	dst[0] = u8(s._current.id >> 8)
 	dst[1] = u8(s._current.id)
-	s._current.retain_until = max(s._current.retain_until, now_unix_ms + s._config.retention_ms)
+	s._current.retain_until = max(s._current.retain_until, now + s._config.retention_ms)
 	return .None
 }
 
@@ -747,11 +752,13 @@ reset_cid_acquire :: proc(s: ^Reset_Secrets, cid: []u8, now_unix_ms: i64) -> (Re
 
 	sync.mutex_lock(&s._mutex)
 	defer sync.mutex_unlock(&s._mutex)
-	if e := reset_clock(s, now_unix_ms); e != .None {
+	now, e := reset_clock(s, now_unix_ms)
+
+	if e != .None {
 		return {}, e
 	}
 
-	key := reset_key(s, cid, now_unix_ms)
+	key := reset_key(s, cid, now)
 
 	if key == nil {
 		return {}, .Unknown_Key
@@ -869,17 +876,19 @@ reset_packet :: proc(
 	cid := trigger[1:1 + RESET_CID_LEN]
 	sync.mutex_lock(&s._mutex)
 	defer sync.mutex_unlock(&s._mutex)
-	if e := reset_clock(s, now_unix_ms); e != .None {
+	now, e := reset_clock(s, now_unix_ms)
+
+	if e != .None {
 		return 0, e
 	}
 
-	key := reset_key(s, cid, now_unix_ms)
+	key := reset_key(s, cid, now)
 
 	if key == nil {
 		return 0, .Unknown_Key
 	}
 
-	if !reset_rate_take(&s._global, s._config.per_second, s._config.burst, now_unix_ms) {
+	if !reset_rate_take(&s._global, s._config.per_second, s._config.burst, now) {
 		return 0, .Limited
 	}
 
@@ -905,11 +914,11 @@ reset_packet :: proc(
 			used   = true,
 			peer   = peer,
 			tokens = u64(s._config.peer_burst) * 1000,
-			at     = now_unix_ms,
+			at     = now,
 		}
 	}
 
-	if !reset_rate_take(&s._peers[index], s._config.peer_per_second, s._config.peer_burst, now_unix_ms) {
+	if !reset_rate_take(&s._peers[index], s._config.peer_per_second, s._config.peer_burst, now) {
 		return 0, .Limited
 	}
 
