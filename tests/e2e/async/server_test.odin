@@ -209,9 +209,9 @@ us_protocol_name :: proc(p: async.Protocol) -> string {
 	switch p {
 	case .HTTP1:
 		return "HTTP1"
-	case .H2:
+	case .HTTP2:
 		return "H2"
-	case .H3:
+	case .HTTP3:
 		return "H3"
 	}
 	return "?"
@@ -301,14 +301,14 @@ us_start :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: async.S
 }
 
 // us_start at a port free for both TCP and UDP (us_shared_port), with QUIC at
-// the same port when .H3 is offered. Tests run in parallel, so another may
+// the same port when .HTTP3 is offered. Tests run in parallel, so another may
 // take the port between the probe and the bind: a bind failure tries another.
 us_start_shared :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: async.Server_Config) -> bool {
 	for _ in 0 ..< 8 {
 		port := us_shared_port()
 		settings := config
 		settings.endpoint = {net.IP4_Loopback, port}
-		if .H3 in settings.protocols {
+		if .HTTP3 in settings.protocols {
 			settings.quic_port = port
 		}
 		app.r = r
@@ -716,7 +716,7 @@ server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2, .H3}}) {
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2, .HTTP3}}) {
 		us_stop(t, app)
 		us_end(t, app)
 		return
@@ -724,16 +724,16 @@ server_serves_each_protocol_with_one_handler :: proc(t: ^testing.T) {
 	testing.expect(t, app.quic_port > 0, "an HTTP/3 port")
 	flags := [async.Protocol]string {
 		.HTTP1 = "--http1.1",
-		.H2    = "--http2",
-		.H3    = "--http3-only",
+		.HTTP2    = "--http2",
+		.HTTP3    = "--http3-only",
 	}
 	versions := [async.Protocol]string {
 		.HTTP1 = "1.1",
-		.H2    = "2",
-		.H3    = "3",
+		.HTTP2    = "2",
+		.HTTP3    = "3",
 	}
 	for p in async.Protocol {
-		port := app.quic_port if p == .H3 else app.port
+		port := app.quic_port if p == .HTTP3 else app.port
 		base := fmt.tprintf("https://127.0.0.1:%d", port)
 		hello := [?]string {
 			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
@@ -785,15 +785,15 @@ server_joins_split_cookie_fields :: proc(t: ^testing.T) {
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2, .H3}}) {
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2, .HTTP3}}) {
 		us_stop(t, app)
 		us_end(t, app)
 		return
 	}
-	for p in ([]async.Protocol{.H2, .H3}) {
-		port := app.quic_port if p == .H3 else app.port
+	for p in ([]async.Protocol{.HTTP2, .HTTP3}) {
+		port := app.quic_port if p == .HTTP3 else app.port
 		command := [?]string {
-			curl, "--http3-only" if p == .H3 else "--http2", "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
+			curl, "--http3-only" if p == .HTTP3 else "--http2", "-k", "-sS", "--max-time", "90", "--connect-timeout", "60",
 			"-H", "cookie: a=1", "-H", "x-between: 1", "-H", "cookie: b=2",
 			fmt.tprintf("https://127.0.0.1:%d/cookie", port),
 		}
@@ -822,18 +822,18 @@ server_trims_padded_response_values_over_each_protocol :: proc(t: ^testing.T) {
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2, .H3}}) {
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2, .HTTP3}}) {
 		us_stop(t, app)
 		us_end(t, app)
 		return
 	}
 	flags := [async.Protocol]string {
 		.HTTP1 = "--http1.1",
-		.H2    = "--http2",
-		.H3    = "--http3-only",
+		.HTTP2    = "--http2",
+		.HTTP3    = "--http3-only",
 	}
 	for p in async.Protocol {
-		port := app.quic_port if p == .H3 else app.port
+		port := app.quic_port if p == .HTTP3 else app.port
 		command := [?]string {
 			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "-D", "-",
 			"-H", "x-padded: v", fmt.tprintf("https://127.0.0.1:%d/padded", port),
@@ -881,18 +881,18 @@ server_answers_expect_continue_over_each_protocol :: proc(t: ^testing.T) {
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2, .H3}}) {
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2, .HTTP3}}) {
 		us_stop(t, app)
 		us_end(t, app)
 		return
 	}
 	flags := [async.Protocol]string {
 		.HTTP1 = "--http1.1",
-		.H2    = "--http2",
-		.H3    = "--http3-only",
+		.HTTP2    = "--http2",
+		.HTTP3    = "--http3-only",
 	}
 	for p in async.Protocol {
-		port := app.quic_port if p == .H3 else app.port
+		port := app.quic_port if p == .HTTP3 else app.port
 		echoed_path := strings.concatenate({work, "/echoed"}, context.temp_allocator)
 		post := [?]string {
 			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "--expect100-timeout", "1000",
@@ -936,18 +936,18 @@ server_no_continue_sends_no_100_over_each_protocol :: proc(t: ^testing.T) {
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2, .H3}, no_continue = true}) {
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2, .HTTP3}, no_continue = true}) {
 		us_stop(t, app)
 		us_end(t, app)
 		return
 	}
 	flags := [async.Protocol]string {
 		.HTTP1 = "--http1.1",
-		.H2    = "--http2",
-		.H3    = "--http3-only",
+		.HTTP2    = "--http2",
+		.HTTP3    = "--http3-only",
 	}
 	for p in async.Protocol {
-		port := app.quic_port if p == .H3 else app.port
+		port := app.quic_port if p == .HTTP3 else app.port
 		echoed_path := strings.concatenate({work, "/echoed"}, context.temp_allocator)
 		post := [?]string {
 			curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "--expect100-timeout", "2",
@@ -1009,7 +1009,7 @@ server_cleartext_http1_and_prior_knowledge_http2 :: proc(t: ^testing.T) {
 	us_runtime(&r2)
 	h2 := new(US_App, runtime.heap_allocator())
 	defer free(h2, runtime.heap_allocator())
-	if us_start(t, h2, &r2, {protocols = {.H2}}) {
+	if us_start(t, h2, &r2, {protocols = {.HTTP2}}) {
 		command := [?]string {
 			curl, "--http2-prior-knowledge", "-sS", "--max-time", "15", "-w", " %{http_version}",
 			fmt.tprintf("http://127.0.0.1:%d/hello", h2.port),
@@ -1019,7 +1019,7 @@ server_cleartext_http1_and_prior_knowledge_http2 :: proc(t: ^testing.T) {
 		testing.expectf(t, output == "H2 GET /hello 2", "prior knowledge: %q", output)
 	}
 	us_stop(t, h2)
-	testing.expect_value(t, us_count(&h2.closed, .H2), 1)
+	testing.expect_value(t, us_count(&h2.closed, .HTTP2), 1)
 	end_runtime(t, &r2)
 }
 
@@ -1037,7 +1037,7 @@ server_h2_ends_a_response_on_its_last_data_frame :: proc(t: ^testing.T) {
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if us_start(t, app, &r, {protocols = {.H2}}) {
+	if us_start(t, app, &r, {protocols = {.HTTP2}}) {
 		p := h2i_dial(app.port)
 		HELLO :: "\x00\x00\x15\x01\x05\x00\x00\x00\x01" + "\x82\x86\x04\x06/hello\x01\x09localhost"
 		testing.expect(t, h2i_send(p, H2I_PREFACE + H2I_SETTINGS + HELLO), "the request was sent")
@@ -1053,9 +1053,9 @@ server_h2_ends_a_response_on_its_last_data_frame :: proc(t: ^testing.T) {
 		testing.expectf(t, frames == 1, "one DATA frame carried the body and the end (%d DATA frames)", frames)
 	}
 	us_stop(t, app)
-	testing.expect_value(t, us_count(&app.requests, .H2), 1)
-	testing.expect_value(t, us_count(&app.closed, .H2), 1)
-	testing.expect_value(t, us_count(&app.resets, .H2), 0)
+	testing.expect_value(t, us_count(&app.requests, .HTTP2), 1)
+	testing.expect_value(t, us_count(&app.closed, .HTTP2), 1)
+	testing.expect_value(t, us_count(&app.resets, .HTTP2), 0)
 	end_runtime(t, &r)
 }
 
@@ -1068,7 +1068,7 @@ server_response_deadline_outwaits_the_h2_response_timeout :: proc(t: ^testing.T)
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if us_start(t, app, &r, {protocols = {.H2}, http2 = {response_timeout = 300 * time.Millisecond}}) {
+	if us_start(t, app, &r, {protocols = {.HTTP2}, http2 = {response_timeout = 300 * time.Millisecond}}) {
 		cl: H2E_Client
 		h2e_client_init(&cl, app.port)
 		st := h2e_client_open(&cl, "GET", "/poll", true)
@@ -1083,7 +1083,7 @@ server_response_deadline_outwaits_the_h2_response_timeout :: proc(t: ^testing.T)
 	}
 	us_stop(t, app)
 	testing.expect_value(t, app.deadline_error, nil)
-	testing.expect_value(t, us_count(&app.resets, .H2), 0)
+	testing.expect_value(t, us_count(&app.resets, .HTTP2), 0)
 	end_runtime(t, &r)
 }
 
@@ -1130,7 +1130,7 @@ server_shutdown_failure_is_host_cancelled_on_every_protocol :: proc(t: ^testing.
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -1139,8 +1139,8 @@ server_shutdown_failure_is_host_cancelled_on_every_protocol :: proc(t: ^testing.
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}},
-		{dial = dial, protocols = {.H2}},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/hold", timeout = -1},
@@ -1155,7 +1155,7 @@ server_shutdown_failure_is_host_cancelled_on_every_protocol :: proc(t: ^testing.
 	stopping := thread.create_and_start_with_poly_data(app, proc(app: ^US_App) {
 		start := time.tick_now()
 		for time.tick_since(start) < 30 * time.Second {
-			if intrinsics.atomic_load(&app.requests[.HTTP1]) > 0 && intrinsics.atomic_load(&app.requests[.H2]) > 0 && intrinsics.atomic_load(&app.requests[.H3]) > 0 {
+			if intrinsics.atomic_load(&app.requests[.HTTP1]) > 0 && intrinsics.atomic_load(&app.requests[.HTTP2]) > 0 && intrinsics.atomic_load(&app.requests[.HTTP3]) > 0 {
 				break
 			}
 			time.sleep(time.Millisecond)
@@ -1167,7 +1167,7 @@ server_shutdown_failure_is_host_cancelled_on_every_protocol :: proc(t: ^testing.
 	thread.destroy(stopping)
 	uc_free(&run)
 	uc_site_stop(t, site)
-	for p in ([]async.Protocol{.HTTP1, .H2, .H3}) {
+	for p in ([]async.Protocol{.HTTP1, .HTTP2, .HTTP3}) {
 		if us_wait_failure(t, app, p) {
 			testing.expectf(t, app.failure[p] == .Host_Cancelled, "%v: request_failure after the shutdown deadline: %v", p, app.failure[p])
 		}
@@ -1181,7 +1181,7 @@ server_shutdown_failure_is_host_cancelled_on_every_protocol :: proc(t: ^testing.
 server_request_timeout_reads_deadline_exceeded :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
 	defer free_all(context.temp_allocator)
-	for protocol in ([]async.Protocol{.H2, .H3}) {
+	for protocol in ([]async.Protocol{.HTTP2, .HTTP3}) {
 		r: async.Runtime
 		site := new(UC_Site, runtime.heap_allocator())
 		defer free(site, runtime.heap_allocator())
@@ -1192,7 +1192,7 @@ server_request_timeout_reads_deadline_exceeded :: proc(t: ^testing.T) {
 		assert(async.h3_pool_init(&site.pool, {}) == nil)
 		config := async.Server_Config {
 			tls       = us_tls(&site.app),
-			protocols = {.HTTP1, .H2, .H3},
+			protocols = {.HTTP1, .HTTP2, .HTTP3},
 			http2    = {response_timeout = 300 * time.Millisecond},
 			http3     = {request_timeout = 300 * time.Millisecond},
 		}
@@ -1286,7 +1286,7 @@ server_answers_plaintext_http_on_its_tls_port_with_a_400 :: proc(t: ^testing.T) 
 	us_runtime(&r)
 	app := new(US_App, runtime.heap_allocator())
 	defer free(app, runtime.heap_allocator())
-	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .H2}}) {
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2}}) {
 		us_stop(t, app)
 		us_end(t, app)
 		return
@@ -1370,7 +1370,7 @@ usw_dial :: proc(c: ^USW_Client) -> async.Dial_Config {
 		host     = "127.0.0.1",
 		port     = c.port,
 		deadline = async.deadline_after(c.r, 15 * time.Second),
-		tls      = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = c.roots, next_protos = c.alpn[:] if c.protocol == .H2 else nil},
+		tls      = async.Dial_TLS{server_name = "synthetic.invalid", root_cas = c.roots, next_protos = c.alpn[:] if c.protocol == .HTTP2 else nil},
 	}
 }
 
@@ -1437,7 +1437,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 			c.ended = true
 		}
 		return result
-	case .H2:
+	case .HTTP2:
 		if !c.started {
 			c.started = true
 			if error := async.dial_begin(&c.stream, &c.task, usw_dial(c)); error != nil {
@@ -1485,7 +1485,7 @@ usw_resume :: proc(data: rawptr) -> async.Resume_Result {
 			_ = async.h2_client_shutdown(&c.h2, {})
 		}
 		return async.h2_client_resume(&c.h2)
-	case .H3:
+	case .HTTP3:
 		if !c.started {
 			c.started = true
 			error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, usw_options(c), usw_dial(c), &c.session, {events = usw_events(c)})
@@ -1520,7 +1520,7 @@ usw_start :: proc(c: ^USW_Client, r: ^async.Runtime) {
 					return result
 				}
 				async.ws_session_destroy(&c.session)
-				if c.protocol == .H2 {
+				if c.protocol == .HTTP2 {
 					async.h2_exchange_destroy(&c.x)
 				}
 				c.ended = true
@@ -1528,7 +1528,7 @@ usw_start :: proc(c: ^USW_Client, r: ^async.Runtime) {
 			if c.h2_on {
 				return async.h2_client_cancel(&c.h2)
 			}
-			if c.protocol != .H3 && c.started {
+			if c.protocol != .HTTP3 && c.started {
 				async.ws_dial_destroy(&c.dial)
 				async.stream_abort(&c.stream)
 				_ = async.stream_drive(&c.stream)
@@ -1543,7 +1543,7 @@ usw_start :: proc(c: ^USW_Client, r: ^async.Runtime) {
 			if c.h2_on {
 				async.h2_client_destroy(&c.h2)
 			}
-			if c.protocol != .H3 && c.started {
+			if c.protocol != .HTTP3 && c.started {
 				async.stream_destroy(&c.stream)
 			}
 			sync.post(&c.finished)
@@ -1575,7 +1575,7 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 	defer free(app, runtime.heap_allocator())
 	config := async.Server_Config {
 		tls       = us_tls(app),
-		protocols = {.HTTP1, .H2, .H3},
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
 		websocket = true,
 	}
 	if !us_start_shared(t, app, &r, config) {
@@ -1649,7 +1649,7 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 	defer free(app, runtime.heap_allocator())
 	config := async.Server_Config {
 		tls       = us_tls(app),
-		protocols = {.HTTP1, .H2, .H3},
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
 		websocket = true,
 	}
 	if !us_start_shared(t, app, &r, config) {
@@ -1763,7 +1763,7 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 	defer delete(app.big, runtime.heap_allocator())
 	config := async.Server_Config {
 		tls       = us_tls(app),
-		protocols = {.HTTP1, .H2, .H3},
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
 		allocator = mem.tracking_allocator(&tracking),
 	}
 	if !us_start(t, app, &r, config) {
@@ -1773,11 +1773,11 @@ server_response_bytes_answers_in_one_call :: proc(t: ^testing.T) {
 	}
 	flags := [async.Protocol]string {
 		.HTTP1 = "--http1.1",
-		.H2    = "--http2",
-		.H3    = "--http3-only",
+		.HTTP2    = "--http2",
+		.HTTP3    = "--http3-only",
 	}
 	for p in async.Protocol {
-		port := app.quic_port if p == .H3 else app.port
+		port := app.quic_port if p == .HTTP3 else app.port
 		base := fmt.tprintf("https://127.0.0.1:%d", port)
 		get := [?]string{curl, flags[p], "-k", "-sS", "--max-time", "90", "--connect-timeout", "60", "-i", fmt.tprintf("%s/bytes", base)}
 		code, output, ok := h3e_execute(get[:])
@@ -2214,7 +2214,7 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
 	site.app.handler = uz_handler
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -2222,8 +2222,8 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}},
-		{dial = dial, protocols = {.H2}},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/x", timeout = 5 * time.Second},
@@ -2236,7 +2236,7 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 		jobs    = jobs[:],
 	}
 	uc_run(t, &run, &r)
-	protocols := [?]async.Protocol{.HTTP1, .H2, .H3}
+	protocols := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
 	for &j in jobs {
 		p := protocols[j.client]
 		testing.expectf(t, j.error != nil, "%v: the cancelled response is not a success (status %d)", p, j.status)
@@ -2282,7 +2282,7 @@ server_ws_accept_without_on_message_is_invalid_config :: proc(t: ^testing.T) {
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
 	site.app.handler = uw_handler
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -2290,8 +2290,8 @@ server_ws_accept_without_on_message_is_invalid_config :: proc(t: ^testing.T) {
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}},
-		{dial = dial, protocols = {.H2}},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/x", timeout = 5 * time.Second},
@@ -2304,7 +2304,7 @@ server_ws_accept_without_on_message_is_invalid_config :: proc(t: ^testing.T) {
 		jobs    = jobs[:],
 	}
 	uc_run(t, &run, &r)
-	protocols := [?]async.Protocol{.HTTP1, .H2, .H3}
+	protocols := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
 	for &j in jobs {
 		p := protocols[j.client]
 		testing.expectf(t, j.error == nil && j.status == 200, "%v: the plain answer arrives: %v, status %d", p, j.error, j.status)
@@ -2372,7 +2372,7 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	assert(async.h3_pool_init(pool, {}) == nil)
 	config := async.Server_Config {
 		tls       = async.Accept_TLS_Config{certificates = {app.store}, client_auth = &auth},
-		protocols = {.HTTP1, .H2, .H3},
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
 	}
 	if us_start_shared(t, app, &r, config) {
 		port := app.port
@@ -2385,8 +2385,8 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 		anonymous.tls = async.Dial_TLS{server_name = "localhost", root_cas = roots}
 		configs := [?]async.Client_Config {
 			{dial = certified, protocols = {.HTTP1}},
-			{dial = certified, protocols = {.H2}},
-			{dial = certified, protocols = {.H3}, h3_pool = pool},
+			{dial = certified, protocols = {.HTTP2}},
+			{dial = certified, protocols = {.HTTP3}, h3_pool = pool},
 			{dial = anonymous, protocols = {.HTTP1}},
 		}
 		jobs := [?]UC_Job {

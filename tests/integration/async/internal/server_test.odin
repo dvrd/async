@@ -510,7 +510,7 @@ server_h3_takes_the_tls_client_auth_and_tickets :: proc(t: ^testing.T) {
 		p.config = Server_Config {
 			endpoint  = {net.IP4_Loopback, 0},
 			tls       = Accept_TLS_Config{certificates = {store}, client_auth = &auth, tickets = &tickets},
-			protocols = {.H3},
+			protocols = {.HTTP3},
 		}
 		if !inherit {
 			p.config.http3.client_auth, p.config.http3.tickets = &own_auth, &own
@@ -608,7 +608,7 @@ server_sheds_idle_connections_while_they_retire :: proc(t: ^testing.T) {
 				}
 				config := Server_Config {
 					endpoint  = {net.IP4_Loopback, 0},
-					protocols = {.H2},
+					protocols = {.HTTP2},
 				}
 				run.begin = server_begin(&run.s, &run.task, config, handler, nil)
 				if run.begin != nil {
@@ -998,7 +998,7 @@ server_silent_handshakes_do_not_lock_out_clients :: proc(t: ^testing.T) {
 	testing.expect(t, start(&r) == nil)
 	run := server_lockout_start(t, &r, {
 		tls            = Accept_TLS_Config{certificates = {store}, handshake_timeout = 60 * time.Second},
-		protocols      = {.HTTP1, .H2, .H3},
+		protocols      = {.HTTP1, .HTTP2, .HTTP3},
 		max_handshakes = 0,
 	})
 	defer {
@@ -1039,9 +1039,9 @@ server_silent_handshakes_do_not_lock_out_clients :: proc(t: ^testing.T) {
 		port = run.port,
 		tls  = Dial_TLS{server_name = "synthetic.invalid", root_cas = &roots},
 	}
-	h2, h2_answered := server_lockout_get(&r, run.port, {dial = dial, protocols = {.H2}}, 20 * time.Second)
+	h2, h2_answered := server_lockout_get(&r, run.port, {dial = dial, protocols = {.HTTP2}}, 20 * time.Second)
 	if testing.expect(t, h2_answered, "an HTTP/2 client was served while silent sockets held every slot") {
-		testing.expect_value(t, h2, Protocol.H2)
+		testing.expect_value(t, h2, Protocol.HTTP2)
 	}
 
 	// The HTTP/2 client's handshake gave its slot back: fill the cap again,
@@ -1057,9 +1057,9 @@ server_silent_handshakes_do_not_lock_out_clients :: proc(t: ^testing.T) {
 	if !testing.expectf(t, server_lockout_await(&run.s, SERVER_DEFAULT_HANDSHAKES, 15 * time.Second), "the silent sockets hold %d slots again", server_lockout_handshakes(&run.s)) {
 		return
 	}
-	h3, h3_answered := server_lockout_get(&r, run.port, {dial = dial, protocols = {.H3}, h3_pool = &pool}, 20 * time.Second)
+	h3, h3_answered := server_lockout_get(&r, run.port, {dial = dial, protocols = {.HTTP3}, h3_pool = &pool}, 20 * time.Second)
 	if testing.expect(t, h3_answered, "an HTTP/3 client was served while silent sockets held every slot") {
-		testing.expect_value(t, h3, Protocol.H3)
+		testing.expect_value(t, h3, Protocol.HTTP3)
 	}
 
 	// The server closes an evicted socket from the victim's task, so look

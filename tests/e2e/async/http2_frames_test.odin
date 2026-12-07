@@ -421,7 +421,7 @@ h2f_transfer :: proc(
 	}
 	assert(async.h3_pool_init(&site.pool, {}) == nil)
 	config := async.Server_Config {
-		protocols = {.H2},
+		protocols = {.HTTP2},
 		http2     = {
 			max_request_body_bytes = http.MAX_BODY_SIZE,
 			idle_timeout = H2F_PATIENCE,
@@ -432,7 +432,7 @@ h2f_transfer :: proc(
 	}
 	if tls {
 		config.tls = us_tls(&site.app)
-		config.protocols = {.HTTP1, .H2}
+		config.protocols = {.HTTP1, .HTTP2}
 	}
 	if !us_start(t, &site.app, &r, config) {
 		uc_site_stop(t, site)
@@ -452,7 +452,7 @@ h2f_transfer :: proc(
 	configs := [?]async.Client_Config {
 		{
 			dial = dial,
-			protocols = {.H2},
+			protocols = {.HTTP2},
 			http2 = {max_response_body_bytes = http.MAX_BODY_SIZE, settings_timeout = H2F_PATIENCE},
 		},
 	}
@@ -593,11 +593,11 @@ h2f_small :: proc(t: ^testing.T, tls: bool) -> time.Duration {
 	}
 	assert(async.h3_pool_init(&site.pool, {}) == nil)
 	config := async.Server_Config {
-		protocols = {.H2},
+		protocols = {.HTTP2},
 	}
 	if tls {
 		config.tls = us_tls(&site.app)
-		config.protocols = {.HTTP1, .H2}
+		config.protocols = {.HTTP1, .HTTP2}
 	}
 	if !us_start(t, &site.app, &r, config) {
 		uc_site_stop(t, site)
@@ -605,7 +605,7 @@ h2f_small :: proc(t: ^testing.T, tls: bool) -> time.Duration {
 	}
 	port := site.app.port
 	dial := uc_dial(port, &site.roots) if tls else async.Dial_Config{host = "127.0.0.1", port = port}
-	configs := [?]async.Client_Config{{dial = dial, protocols = {.H2}}}
+	configs := [?]async.Client_Config{{dial = dial, protocols = {.HTTP2}}}
 	jobs := make([]UC_Job, H2F_SMALL_COUNT, runtime.heap_allocator())
 	defer delete(jobs, runtime.heap_allocator())
 	for &j, i in jobs {

@@ -21,7 +21,7 @@ package async
 //   connection, else waits for a new connection (ALPN "h2" makes it HTTP/2,
 //   anything else HTTP/1.1), at most max_connections of them. Until the first
 //   connection says which protocol the origin speaks only one is dialed.
-// - HTTP/3 (.H3 in protocols, an https URL): the request goes to h3_pool
+// - HTTP/3 (.HTTP3 in protocols, an https URL): the request goes to h3_pool
 //   first, with half the remaining deadline. When HTTP/3 fails before any of
 //   the request reached the wire, the request is a GET or HEAD without a body
 //   or trailers, it was not cancelled and its deadline has not passed, it is
@@ -117,9 +117,9 @@ Client_Config :: struct {
 	// exchanges. Zero is CLIENT_DEFAULT_BODY_IDLE_TIMEOUT; CLIENT_BODY_IDLE_OFF
 	// turns it off; any other negative value is .Invalid_Config.
 	body_idle_timeout: time.Duration,
-	// What the client speaks. Empty is { .HTTP1, .H2 }. Cleartext HTTP/2 is
-	// spoken with prior knowledge only when protocols holds exactly { .H2 }
-	// besides .H3. .H3 needs h3_pool.
+	// What the client speaks. Empty is { .HTTP1, .HTTP2 }. Cleartext HTTP/2 is
+	// spoken with prior knowledge only when protocols holds exactly { .HTTP2 }
+	// besides .HTTP3. .HTTP3 needs h3_pool.
 	protocols:       bit_set[Protocol],
 	// HTTP/1.1 connections kept at once. Zero is CLIENT_DEFAULT_CONNECTIONS.
 	max_connections: int,
@@ -144,7 +144,7 @@ Client_Config :: struct {
 	http1:           H1_Exchange_Config,
 	// The HTTP/2 connection's settings. A zero allocator is allocator.
 	http2:           H2_Client_Config,
-	// The pool HTTP/3 exchanges run on. Required with .H3; borrowed, and may
+	// The pool HTTP/3 exchanges run on. Required with .HTTP3; borrowed, and may
 	// be shared with other clients and tasks.
 	h3_pool:         ^H3_Pool,
 	// Allocates the client's connections. Zero is context.allocator at
@@ -239,7 +239,7 @@ client_failure_cause :: proc(f: Client_Failure_Detail) -> Error {
 		return http_cause(f.http)
 	}
 
-	if f.protocol == .H2 && f.h2.engine != nil {
+	if f.protocol == .HTTP2 && f.h2.engine != nil {
 		return http2_cause(f.h2.engine)
 	}
 
@@ -247,7 +247,7 @@ client_failure_cause :: proc(f: Client_Failure_Detail) -> Error {
 		return tls_cause(f.tls)
 	}
 
-	if f.protocol == .H3 {
+	if f.protocol == .HTTP3 {
 		f3 := f.h3
 		f3.error = f.error
 		return h3_failure_cause(f3)
@@ -799,7 +799,7 @@ client_exchange_begin :: proc(
 
 	c._changed = true
 
-	if .H3 in c._config.protocols && url.secure {
+	if .HTTP3 in c._config.protocols && url.secure {
 		error := client_h3_begin(c, x)
 
 		if error == nil {
@@ -808,7 +808,7 @@ client_exchange_begin :: proc(
 
 		if !client_fallback_allowed(c, x, false) {
 			failure := Client_Failure_Detail {
-				protocol = .H3,
+				protocol = .HTTP3,
 				h3       = h3_exchange_detail(&x._h3, "client_exchange_begin"),
 			}
 
@@ -979,7 +979,7 @@ client_exchange_head :: proc(x: ^Client_Exchange) -> (Client_Response, Error) {
 			return {}, error
 		}
 
-		return { .H2, head.status, head.headers, head.content_length, head.coding }, {}
+		return { .HTTP2, head.status, head.headers, head.content_length, head.coding }, {}
 	case .H3:
 		head, error := h3_exchange_head(&x._h3)
 
@@ -987,7 +987,7 @@ client_exchange_head :: proc(x: ^Client_Exchange) -> (Client_Response, Error) {
 			return {}, error
 		}
 
-		return { .H3, head.status, head.headers, head.content_length, head.coding }, {}
+		return { .HTTP3, head.status, head.headers, head.content_length, head.coding }, {}
 	}
 
 	return {}, internal_fault()
@@ -1170,9 +1170,9 @@ client_exchange_protocol :: proc(x: ^Client_Exchange) -> (Protocol, bool) {
 	case .HTTP1:
 		return .HTTP1, true
 	case .H2:
-		return .H2, true
+		return .HTTP2, true
 	case .H3:
-		return .H3, true
+		return .HTTP3, true
 	}
 
 	return .HTTP1, false
@@ -1227,7 +1227,7 @@ client_exchange_failure_protocol :: proc(x: ^Client_Exchange) -> Protocol {
 client_exchange_fallback_failure :: proc(x: ^Client_Exchange) -> Error {
 	failure := client_exchange_detail(x, "client_exchange_fallback_failure")
 
-	if failure.protocol == .H3 {
+	if failure.protocol == .HTTP3 {
 		return nil
 	}
 
@@ -1240,9 +1240,9 @@ client_exchange_fallback_failure :: proc(x: ^Client_Exchange) -> Error {
 client_exchange_peer_code :: proc(x: ^Client_Exchange) -> u64 {
 	failure := client_exchange_detail(x, "client_exchange_peer_code")
 	#partial switch failure.protocol {
-	case .H2:
+	case .HTTP2:
 		return u64(failure.h2.peer_code)
-	case .H3:
+	case .HTTP3:
 		return failure.h3.peer_code
 	}
 
@@ -1257,9 +1257,9 @@ client_exchange_peer_code :: proc(x: ^Client_Exchange) -> u64 {
 client_exchange_not_processed :: proc(x: ^Client_Exchange) -> bool {
 	failure := client_exchange_detail(x, "client_exchange_not_processed")
 	#partial switch failure.protocol {
-	case .H2:
+	case .HTTP2:
 		return failure.h2.not_processed
-	case .H3:
+	case .HTTP3:
 		return failure.h3.not_processed
 	}
 
@@ -1293,14 +1293,14 @@ client_exchange_detail :: proc(x: ^Client_Exchange, name: string) -> Client_Fail
 			failure.error = h1._error
 		}
 	case .H2:
-		failure.protocol = .H2
+		failure.protocol = .HTTP2
 		failure.h2 = h2_exchange_detail(&x._h2, name)
 		failure.http, failure.decode, failure.budget = failure.h2.http, failure.h2.decode, failure.h2.budget
 		if failure.error == nil {
 			failure.error = failure.h2.error
 		}
 	case .H3:
-		failure.protocol = .H3
+		failure.protocol = .HTTP3
 		if x._client != nil && is_current_task(x._client._task) {
 			failure.h3 = h3_exchange_detail(&x._h3, name)
 		}
@@ -1339,7 +1339,7 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 	result := config
 
 	if result.protocols == {} {
-		result.protocols = { .HTTP1, .H2 }
+		result.protocols = { .HTTP1, .HTTP2 }
 	}
 
 	if result.dial_timeout == 0 {
@@ -1388,7 +1388,7 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 		result.max_queued > 0 &&
 		result.max_connection_duration >= 0 &&
 		result.dial.connect_attempt_delay >= 0 &&
-		(.H3 not_in result.protocols || result.h3_pool != nil)
+		(.HTTP3 not_in result.protocols || result.h3_pool != nil)
 
 	return result, valid
 }
@@ -1463,12 +1463,12 @@ client_exchange_check :: proc(x: ^Client_Exchange) -> Error {
 
 // Whether requests may go over TCP at all.
 client_tcp :: proc(c: ^Client) -> bool {
-	return c._config.protocols & { .HTTP1, .H2 } != {}
+	return c._config.protocols & { .HTTP1, .HTTP2 } != {}
 }
 
 // Cleartext HTTP/2 with prior knowledge.
 client_prior_knowledge :: proc(c: ^Client) -> bool {
-	return !c._secure && c._config.protocols & { .HTTP1, .H2 } == { .H2 }
+	return !c._secure && c._config.protocols & { .HTTP1, .HTTP2 } == { .HTTP2 }
 }
 
 // Applies the one rule for a request's connection-specific fields at begin,
@@ -1928,7 +1928,7 @@ client_assign :: proc(c: ^Client, x: ^Client_Exchange) -> (bound: bool, error: E
 			continue
 		}
 
-		x._failure.protocol, x._failure.http = .H2, x._h2._failure.http
+		x._failure.protocol, x._failure.http = .HTTP2, x._h2._failure.http
 		return false, begun
 	}
 

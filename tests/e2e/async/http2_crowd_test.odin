@@ -136,11 +136,11 @@ h2w_run :: proc(t: ^testing.T, jobs: []UC_Job) -> time.Duration {
 		panic("the trust roots did not load")
 	}
 	assert(async.h3_pool_init(&site.pool, {}) == nil)
-	if !us_start(t, &site.app, &r, {protocols = {.H2}}) {
+	if !us_start(t, &site.app, &r, {protocols = {.HTTP2}}) {
 		uc_site_stop(t, site)
 		return 0
 	}
-	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = site.app.port}, protocols = {.H2}}}
+	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = site.app.port}, protocols = {.HTTP2}}}
 	run := UC_Runner {
 		port      = site.app.port,
 		configs   = configs[:],
@@ -218,11 +218,11 @@ h2w_run_server :: proc(t: ^testing.T, jobs: []UC_Job, sunk: ^int, read: ^[4]int)
 		panic("the trust roots did not load")
 	}
 	assert(async.h3_pool_init(&site.pool, {}) == nil)
-	if !us_start(t, &site.app, &r, {protocols = {.H2}}) {
+	if !us_start(t, &site.app, &r, {protocols = {.HTTP2}}) {
 		uc_site_stop(t, site)
 		return 0
 	}
-	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = site.app.port}, protocols = {.H2}}}
+	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = site.app.port}, protocols = {.HTTP2}}}
 	run := UC_Runner {
 		port      = site.app.port,
 		configs   = configs[:],

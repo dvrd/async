@@ -822,7 +822,7 @@ h3_retry_resume :: proc(data: rawptr) -> Resume_Result {
 			port = run.port,
 			tls  = Dial_TLS{server_name = "synthetic.invalid", root_cas = &run.roots},
 		}
-		assert(client_begin(c, &run.task, {dial = dial, protocols = {.H3}, h3_pool = &run.pool}) == nil)
+		assert(client_begin(c, &run.task, {dial = dial, protocols = {.HTTP3}, h3_pool = &run.pool}) == nil)
 		run.request = {method = .GET, url = fmt.bprintf(run.url[:], "https://synthetic.invalid:%d/", run.port)}
 		if error := client_exchange_begin(c, &run.x, &run.request); error != nil {
 			run.error, run.stage = error, 3
@@ -839,7 +839,7 @@ h3_retry_resume :: proc(data: rawptr) -> Resume_Result {
 		case 1:
 			head: Client_Response
 			if head, error = client_exchange_head(&run.x); error == nil {
-				run.status, run.h3 = head.status, head.protocol == .H3
+				run.status, run.h3 = head.status, head.protocol == .HTTP3
 				run.stage = 2
 			}
 		case 2:

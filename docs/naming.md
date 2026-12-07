@@ -162,6 +162,10 @@ order of the rest: `H1_Request` is `method, scheme, authority, path`;
 
 An enum that classifies one package's causes is named after the package, acronyms in capitals, as Odin's `PNG_Error`: `HTTP_Error`, `HTTP2_Error`, `Owned_Error`; an area of a package with several takes `<Prefix>_<Area>_Error` (`TLS_Handshake_Error`, `Budget_Scope_Error`). A package's union of causes takes the root name `<Prefix>_Error` when that name is free (`TLS_Error`, `Budget_Error`, `WS_Error`, `Runtime_Error`), and otherwise a name for what returns it (`HTTP_Parse_Error`, `Owned_Chunk_Error`, `H2_Error`). The root `Error` holds enums only (docs/errors.md, section 3).
 
+### `Protocol` and the per-protocol fields
+
+`Protocol` members repeat the field names of `Server_Config`: `.HTTP1`, `.HTTP2` and `.HTTP3` select `Server_Config.http1`, `http2` and `http3` (`H1_Server_Config`, `H2_Server_Config`, `H3_Server_Config`). Acronyms stay in capitals.
+
 ## 2. Renames
 
 Every public root name the rules changed; none of the old names exists any

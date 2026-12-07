@@ -56,9 +56,9 @@ protocol_name :: proc(p: async.Protocol) -> string {
 	switch p {
 	case .HTTP1:
 		return "HTTP/1.1"
-	case .H2:
+	case .HTTP2:
 		return "HTTP/2"
-	case .H3:
+	case .HTTP3:
 		return "HTTP/3"
 	}
 	return "?"
@@ -362,7 +362,7 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 	site.config = {
 		endpoint  = {net.IP4_Loopback, port},
 		tls       = async.Accept_TLS_Config{certificates = certificates[:]},
-		protocols = {.HTTP1, .H2, .H3},
+		protocols = {.HTTP1, .HTTP2, .HTTP3},
 		quic_port = port,
 		websocket = true,
 	}
@@ -390,10 +390,10 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 		}
 		configs := [3]async.Client_Config {
 			{dial = dial, protocols = {.HTTP1}},
-			{dial = dial, protocols = {.H2}},
-			{dial = dial, protocols = {.H3}, h3_pool = pool},
+			{dial = dial, protocols = {.HTTP2}},
+			{dial = dial, protocols = {.HTTP3}, h3_pool = pool},
 		}
-		expected := [3]async.Protocol{.HTTP1, .H2, .H3}
+		expected := [3]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
 		body := make([]u8, BODY_BYTES, allocator)
 		defer delete(body, allocator)
 		for &c, i in body {
@@ -558,7 +558,7 @@ wsc_dial :: proc(c: ^WS_Client) -> async.Dial_Config {
 		host     = "127.0.0.1",
 		port     = c.port,
 		deadline = async.deadline_after(c.r, 15 * time.Second),
-		tls      = async.Dial_TLS{server_name = SERVER_NAME, root_cas = c.roots, next_protos = c.alpn[:] if c.protocol == .H2 else nil},
+		tls      = async.Dial_TLS{server_name = SERVER_NAME, root_cas = c.roots, next_protos = c.alpn[:] if c.protocol == .HTTP2 else nil},
 	}
 }
 
@@ -625,7 +625,7 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 			c.ended = true
 		}
 		return result
-	case .H2:
+	case .HTTP2:
 		if !c.started {
 			c.started = true
 			if error := async.dial_begin(&c.stream, &c.task, wsc_dial(c)); error != nil {
@@ -673,7 +673,7 @@ wsc_resume :: proc(data: rawptr) -> async.Resume_Result {
 			_ = async.h2_client_shutdown(&c.h2, {})
 		}
 		return async.h2_client_resume(&c.h2)
-	case .H3:
+	case .HTTP3:
 		if !c.started {
 			c.started = true
 			error := async.ws_connect_h3(c.pool, &c.tunnel, &c.task, wsc_options(c), wsc_dial(c), &c.session, {events = wsc_events(c), close_timeout = WS_CLOSE_GUARD})
@@ -708,7 +708,7 @@ ws_client_start :: proc(c: ^WS_Client, r: ^async.Runtime) {
 					return result
 				}
 				async.ws_session_destroy(&c.session)
-				if c.protocol == .H2 {
+				if c.protocol == .HTTP2 {
 					async.h2_exchange_destroy(&c.x)
 				}
 				c.ended = true
@@ -716,7 +716,7 @@ ws_client_start :: proc(c: ^WS_Client, r: ^async.Runtime) {
 			if c.h2_on {
 				return async.h2_client_cancel(&c.h2)
 			}
-			if c.protocol != .H3 && c.started {
+			if c.protocol != .HTTP3 && c.started {
 				async.ws_dial_destroy(&c.dial)
 				async.stream_abort(&c.stream)
 				_ = async.stream_drive(&c.stream)
@@ -731,7 +731,7 @@ ws_client_start :: proc(c: ^WS_Client, r: ^async.Runtime) {
 			if c.h2_on {
 				async.h2_client_destroy(&c.h2)
 			}
-			if c.protocol != .H3 && c.started {
+			if c.protocol != .HTTP3 && c.started {
 				async.stream_destroy(&c.stream)
 			}
 			sync.post(&c.finished)

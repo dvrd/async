@@ -106,11 +106,11 @@ serve :: proc(mode, dir, identity: string, auth: ^async.Client_Auth_Config, expe
 	app.config = {
 		endpoint  = {net.IP4_Loopback, 0},
 		tls       = async.Accept_TLS_Config{certificates = {server_store}, client_auth = auth},
-		protocols = {.HTTP1, .H2},
+		protocols = {.HTTP1, .HTTP2},
 	}
 	if mode == "server-h3" {
 		// The HTTP/3 listener takes tls.certificates and tls.client_auth.
-		app.config.protocols = {.HTTP1, .H2, .H3}
+		app.config.protocols = {.HTTP1, .HTTP2, .HTTP3}
 	}
 	app.task = {
 		data      = app,
@@ -262,7 +262,7 @@ request :: proc(mode, endpoint: string, roots: ^async.Cert_Pool, owner: ^async.C
 	if mode == "client-h3" {
 		// HTTP/3 alone: no fallback to TCP hides an HTTP/3 refusal.
 		assert(async.h3_pool_init(&pool, {}) == nil)
-		run.config.protocols = {.H3}
+		run.config.protocols = {.HTTP3}
 		run.config.h3_pool = &pool
 	}
 	run.request = {
@@ -301,7 +301,7 @@ request :: proc(mode, endpoint: string, roots: ^async.Cert_Pool, owner: ^async.C
 		fmt.assertf(run.error != nil, "succeeded: %d %q", run.status, string(run.body[:]))
 	}
 	if mode == "client-h3" {
-		fmt.assertf(run.protocol == .H3, "ran over %v", run.protocol)
+		fmt.assertf(run.protocol == .HTTP3, "ran over %v", run.protocol)
 	}
 	delete(run.body)
 	free(run)

@@ -169,8 +169,8 @@ resume :: proc(data: rawptr) -> async.Resume_Result {
 			endpoint = site.endpoint,
 		}
 		handler: async.Handler = handle_ws
-		if site.mode == .H2 {
-			config.protocols = {.H2}
+		if site.mode == .HTTP2 {
+			config.protocols = {.HTTP2}
 			config.http2.limits = async.H2_SERVER_DEFAULT_LIMITS
 			// h2spec checks that a window of one octet still moves one
 			// octet of DATA; the default would hold the body back until
@@ -216,7 +216,7 @@ fetch_resume :: proc(data: rawptr) -> async.Resume_Result {
 		f.begun = true
 		config := async.Client_Config {
 			dial      = {host = f.host, port = f.port},
-			protocols = {.H2},
+			protocols = {.HTTP2},
 		}
 		if f.error = async.client_begin(&f.client, &f.task, config); f.error != nil {
 			return .Done
@@ -348,7 +348,7 @@ main :: proc() {
 	site := new(Site)
 	defer free(site)
 	site.runtime = &runtime
-	site.mode = .H2 if os.args[1] == "h2" else .WS
+	site.mode = .HTTP2 if os.args[1] == "h2" else .WS
 	site.endpoint = {address, 0}
 	site.task = {
 		data = site,

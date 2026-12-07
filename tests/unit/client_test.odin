@@ -79,7 +79,7 @@ client_config_fills_defaults :: proc(t: ^testing.T) {
 	ids := []u16{1, 2, 3}
 	resolved, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 80, dns_ids = ids}})
 	testing.expect(t, valid, "valid")
-	testing.expect_value(t, resolved.protocols, bit_set[Protocol]{.HTTP1, .H2})
+	testing.expect_value(t, resolved.protocols, bit_set[Protocol]{.HTTP1, .HTTP2})
 	testing.expect_value(t, resolved.max_connections, CLIENT_DEFAULT_CONNECTIONS)
 	testing.expect_value(t, resolved.max_queued, CLIENT_DEFAULT_MAX_QUEUED)
 	testing.expect_value(t, resolved.dial_timeout, CLIENT_DEFAULT_DIAL_TIMEOUT)
@@ -110,7 +110,7 @@ client_config_fills_defaults :: proc(t: ^testing.T) {
 		testing.expectf(t, !refused, "%v is refused", config)
 	}
 
-	_, valid = client_config_resolve({dial = {host = "127.0.0.1", port = 443}, protocols = {.H3}})
+	_, valid = client_config_resolve({dial = {host = "127.0.0.1", port = 443}, protocols = {.HTTP3}})
 	testing.expect(t, !valid, "HTTP/3 needs a pool")
 	_, valid = client_config_resolve({dial = {port = 443}})
 	testing.expect(t, !valid, "a host is required")
@@ -219,7 +219,7 @@ client_retry_follows_gos_rule :: proc(t: ^testing.T) {
 @(test)
 client_fallback_follows_surfs_rule :: proc(t: ^testing.T) {
 	c := Client {
-		_config = {protocols = {.HTTP1, .H3}},
+		_config = {protocols = {.HTTP1, .HTTP3}},
 	}
 	get := HTTP_Request {
 		method = .GET,
@@ -258,20 +258,20 @@ client_fallback_follows_surfs_rule :: proc(t: ^testing.T) {
 	testing.expect(t, !client_fallback_allowed(&c, &x, false), "not past the deadline")
 
 	only := Client {
-		_config = {protocols = {.H3}},
+		_config = {protocols = {.HTTP3}},
 	}
 	x = fresh(&get)
 	testing.expect(t, !client_fallback_allowed(&only, &x, false), "not without TCP")
 	testing.expect(t, client_tcp(&c) && !client_tcp(&only), "TCP follows the protocols")
 
 	plain := Client {
-		_config = {protocols = {.H2}},
+		_config = {protocols = {.HTTP2}},
 	}
 	testing.expect(t, client_prior_knowledge(&plain), "cleartext HTTP/2 alone is prior knowledge")
-	plain._config.protocols = {.HTTP1, .H2}
+	plain._config.protocols = {.HTTP1, .HTTP2}
 	testing.expect(t, !client_prior_knowledge(&plain), "not when HTTP/1.1 is offered too")
 	plain._secure = true
-	plain._config.protocols = {.H2}
+	plain._config.protocols = {.HTTP2}
 	testing.expect(t, !client_prior_knowledge(&plain), "TLS uses ALPN")
 }
 
@@ -338,7 +338,7 @@ client_falls_back_after_a_slow_h3_failure_without_a_deadline :: proc(t: ^testing
 	r: Runtime
 	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer destroy(&r)
-	settings, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 443}, protocols = {.HTTP1, .H3}, h3_pool = cast(^H3_Pool)uintptr(1)})
+	settings, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 443}, protocols = {.HTTP1, .HTTP3}, h3_pool = cast(^H3_Pool)uintptr(1)})
 	testing.expect(t, valid)
 	c := Client {
 		_runtime = &r,
@@ -404,7 +404,7 @@ client_cancel_yields_while_any_teardown_can_progress :: proc(t: ^testing.T) {
 @(test)
 client_dials_within_its_limits :: proc(t: ^testing.T) {
 	c := Client {
-		_config = {protocols = {.HTTP1, .H2}, max_connections = 2},
+		_config = {protocols = {.HTTP1, .HTTP2}, max_connections = 2},
 	}
 	get := HTTP_Request {
 		method = .GET,
@@ -476,7 +476,7 @@ client_backs_off_after_a_failed_dial :: proc(t: ^testing.T) {
 	defer destroy(&r)
 	c := Client {
 		_runtime = &r,
-		_config  = {protocols = {.HTTP1, .H2}, max_connections = 4},
+		_config  = {protocols = {.HTTP1, .HTTP2}, max_connections = 4},
 		_known   = true,
 	}
 	get := HTTP_Request {
@@ -533,7 +533,7 @@ client_fails_fast_when_its_only_dial_fails :: proc(t: ^testing.T) {
 	defer destroy(&r)
 	c := Client {
 		_runtime = &r,
-		_config  = {protocols = {.HTTP1, .H2}, max_connections = 4},
+		_config  = {protocols = {.HTTP1, .HTTP2}, max_connections = 4},
 	}
 	get := HTTP_Request {
 		method = .GET,
@@ -704,7 +704,7 @@ client_forgets_a_dial_tls_failure_once_a_dial_succeeds :: proc(t: ^testing.T) {
 	defer destroy(&r)
 	c := Client {
 		_runtime = &r,
-		_config  = {protocols = {.HTTP1, .H2}, max_connections = 4},
+		_config  = {protocols = {.HTTP1, .HTTP2}, max_connections = 4},
 		_known   = true,
 	}
 	get := HTTP_Request {
@@ -758,7 +758,7 @@ client_h3_retry_to_tcp_refreshes_a_head_bound_deadline :: proc(t: ^testing.T) {
 	defer destroy(&r)
 	// A pool that was never begun: the second h3 begin fails at once.
 	pool: H3_Pool
-	settings, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 443}, protocols = {.HTTP1, .H3}, h3_pool = &pool})
+	settings, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 443}, protocols = {.HTTP1, .HTTP3}, h3_pool = &pool})
 	testing.expect(t, valid)
 	c := Client {
 		_runtime = &r,

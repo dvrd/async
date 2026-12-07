@@ -397,7 +397,7 @@ uc_site_stop :: proc(t: ^testing.T, site: ^UC_Site) {
 }
 
 // Default protocols over TLS take HTTP/2 by ALPN; {.HTTP1} takes HTTP/1.1;
-// .H3 goes to the pool first. A GET and a pushed POST body each way.
+// .HTTP3 goes to the pool first. A GET and a pushed POST body each way.
 @(test)
 client_picks_the_protocol :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 90 * time.Second)
@@ -405,7 +405,7 @@ client_picks_the_protocol :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -414,10 +414,10 @@ client_picks_the_protocol :: proc(t: ^testing.T) {
 	configs := [?]async.Client_Config {
 		{dial = dial},
 		{dial = dial, protocols = {.HTTP1}},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
-		{dial = dial, protocols = {.HTTP1, .H2, .H3}, h3_pool = &site.pool},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
+		{dial = dial, protocols = {.HTTP1, .HTTP2, .HTTP3}, h3_pool = &site.pool},
 	}
-	expected := [?]async.Protocol{.H2, .HTTP1, .H3, .H3}
+	expected := [?]async.Protocol{.HTTP2, .HTTP1, .HTTP3, .HTTP3}
 	body := uc_payload(US_ECHO_BYTES)
 	jobs: [len(configs) * 2]UC_Job
 	for i in 0 ..< len(configs) {
@@ -457,7 +457,7 @@ client_reports_no_length_for_a_decoded_body :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -465,9 +465,9 @@ client_reports_no_length_for_a_decoded_body :: proc(t: ^testing.T) {
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}, http1 = {decode = {.Gzip}}},
-		{dial = dial, protocols = {.H2}, http2 = {decode = {.Gzip}}},
+		{dial = dial, protocols = {.HTTP2}, http2 = {decode = {.Gzip}}},
 	}
-	expected := [?]async.Protocol{.HTTP1, .H2}
+	expected := [?]async.Protocol{.HTTP1, .HTTP2}
 	jobs: [len(configs)]UC_Job
 	for i in 0 ..< len(configs) {
 		jobs[i] = {client = i, method = .GET, path = "/gzip"}
@@ -503,7 +503,7 @@ client_trims_padded_request_values_on_each_protocol :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -511,10 +511,10 @@ client_trims_padded_request_values_on_each_protocol :: proc(t: ^testing.T) {
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}},
-		{dial = dial, protocols = {.H2}},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
-	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
+	expected := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
 	padded := []async.HTTP_Header{{"X-Padded", "\t v w \t"}}
 	jobs: [len(configs)]UC_Job
 	for i in 0 ..< len(configs) {
@@ -548,7 +548,7 @@ client_drops_connection_fields_on_each_protocol :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -556,10 +556,10 @@ client_drops_connection_fields_on_each_protocol :: proc(t: ^testing.T) {
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}},
-		{dial = dial, protocols = {.H2}},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
-	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
+	expected := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
 	fields := [][]async.HTTP_Header {
 		{{"X-Padded", "v w"}, {"Connection", "close"}},
 		{{"X-Padded", "v w"}, {"connection", "keep-alive"}, {"Transfer-Encoding", "chunked"}},
@@ -593,12 +593,12 @@ client_falls_back_from_http3_to_tcp :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2}) {
 		uc_site_stop(t, site)
 		return
 	}
 	port := site.app.port
-	configs := [?]async.Client_Config{{dial = uc_dial(port, &site.roots), protocols = {.HTTP1, .H2, .H3}, h3_pool = &site.pool}}
+	configs := [?]async.Client_Config{{dial = uc_dial(port, &site.roots), protocols = {.HTTP1, .HTTP2, .HTTP3}, h3_pool = &site.pool}}
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/hello", timeout = 6 * time.Second},
 		{client = 0, method = .POST, path = "/echo", body = uc_payload(64), timeout = 6 * time.Second},
@@ -611,13 +611,13 @@ client_falls_back_from_http3_to_tcp :: proc(t: ^testing.T) {
 	uc_run(t, &run, &r)
 	get := &jobs[0]
 	testing.expectf(t, get.error == nil && get.status == 200, "the GET fell back: %v %d", get.error, get.status)
-	testing.expectf(t, get.bound && get.protocol == .H2, "over TCP, by ALPN HTTP/2: %v", get.protocol)
+	testing.expectf(t, get.bound && get.protocol == .HTTP2, "over TCP, by ALPN HTTP/2: %v", get.protocol)
 	testing.expectf(t, string(get.received[:]) == "H2 GET /hello", "answered: %q", string(get.received[:]))
 	testing.expectf(t, get.fallback != nil, "HTTP/3's failure is kept: %v", get.fallback)
 	post := &jobs[1]
 	testing.expectf(t, post.error != nil, "the POST did not fall back: %v", post.error)
-	testing.expectf(t, post.protocol == .H3, "it failed on HTTP/3: %v", post.protocol)
-	testing.expect_value(t, us_count(&site.app.requests, .H2), 1)
+	testing.expectf(t, post.protocol == .HTTP3, "it failed on HTTP/3: %v", post.protocol)
+	testing.expect_value(t, us_count(&site.app.requests, .HTTP2), 1)
 	uc_free(&run)
 	uc_site_stop(t, site)
 }
@@ -633,7 +633,7 @@ client_keeps_several_waits_on_one_task :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -641,10 +641,10 @@ client_keeps_several_waits_on_one_task :: proc(t: ^testing.T) {
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}, max_connections = 2},
-		{dial = dial, protocols = {.H2}},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
-	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
+	expected := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/slow?1"},
 		{client = 0, method = .GET, path = "/slow?2"},
@@ -675,8 +675,8 @@ client_keeps_several_waits_on_one_task :: proc(t: ^testing.T) {
 	testing.expectf(t, run.yields[2] < 300, "the HTTP/3 client yielded %d times", run.yields[2])
 	log.infof("resumed %d times in %v; yields per client %v", run.resumes, elapsed, run.yields)
 	testing.expect_value(t, us_count(&site.app.requests, .HTTP1), 2)
-	testing.expect_value(t, us_count(&site.app.requests, .H2), 2)
-	testing.expect_value(t, us_count(&site.app.requests, .H3), 1)
+	testing.expect_value(t, us_count(&site.app.requests, .HTTP2), 2)
+	testing.expect_value(t, us_count(&site.app.requests, .HTTP3), 1)
 	uc_free(&run)
 	uc_site_stop(t, site)
 }
@@ -899,7 +899,7 @@ client_cancel_fails_later_calls_on_each_protocol :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -907,8 +907,8 @@ client_cancel_fails_later_calls_on_each_protocol :: proc(t: ^testing.T) {
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}},
-		{dial = dial, protocols = {.H2}},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
 	run := new(UC_Probe, runtime.heap_allocator())
 	defer free(run, runtime.heap_allocator())
@@ -945,7 +945,7 @@ client_cancel_mid_response_frees_everything :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -956,8 +956,8 @@ client_cancel_mid_response_frees_everything :: proc(t: ^testing.T) {
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}, http1 = {allocator = allocator}, allocator = allocator},
-		{dial = dial, protocols = {.H2}, allocator = allocator},
-		{dial = dial, protocols = {.H3}, h3_pool = pool, allocator = allocator},
+		{dial = dial, protocols = {.HTTP2}, allocator = allocator},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = pool, allocator = allocator},
 	}
 	run := new(UC_Probe, runtime.heap_allocator())
 	defer free(run, runtime.heap_allocator())
@@ -1003,7 +1003,7 @@ client_destroy_keeps_heads_until_the_exchange_is_destroyed :: proc(t: ^testing.T
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -1014,8 +1014,8 @@ client_destroy_keeps_heads_until_the_exchange_is_destroyed :: proc(t: ^testing.T
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}, http1 = {allocator = allocator}, allocator = allocator},
-		{dial = dial, protocols = {.H2}, allocator = allocator},
-		{dial = dial, protocols = {.H3}, h3_pool = pool, allocator = allocator},
+		{dial = dial, protocols = {.HTTP2}, allocator = allocator},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = pool, allocator = allocator},
 	}
 	run := new(UC_Probe, runtime.heap_allocator())
 	defer free(run, runtime.heap_allocator())
@@ -1050,7 +1050,7 @@ client_dials_past_a_goaway :: proc(t: ^testing.T) {
 	h2e_runtime(&r)
 	app: H2E_App
 	h2e_app_start(&app, &r, {})
-	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = app.port}, protocols = {.H2}}}
+	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = app.port}, protocols = {.HTTP2}}}
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/hold", timeout = 5 * time.Second},
 		{client = 0, method = .GET, path = "/goaway", timeout = 5 * time.Second},
@@ -1098,7 +1098,7 @@ client_waits_on_a_full_http2_connection :: proc(t: ^testing.T) {
 	limits := async.H2_SERVER_DEFAULT_LIMITS
 	limits.streams = 1
 	h2e_app_start(&app, &r, {limits = limits})
-	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = app.port}, protocols = {.H2}, max_connections = 4}}
+	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = app.port}, protocols = {.HTTP2}, max_connections = 4}}
 	jobs: [6]UC_Job
 	for &j, i in jobs {
 		j = {client = 0, method = .GET, path = "/hello", timeout = 10 * time.Second, after = 1 if i > 0 else 0}
@@ -1136,7 +1136,7 @@ client_waits_at_an_http2_concurrency_limit_of_zero :: proc(t: ^testing.T) {
 	listener, port := loopback_listener()
 	peer := H2C_Script{listener = listener, mode = .Limit_One, change_to = 0, raise_to = 1, raise_after = 5}
 	peer.worker = thread.create_and_start_with_poly_data(&peer, h2c_script_serve)
-	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = port}, protocols = {.H2}, max_connections = 4}}
+	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = port}, protocols = {.HTTP2}, max_connections = 4}}
 	jobs: [4]UC_Job
 	for &j, i in jobs {
 		j = {client = 0, method = .GET, path = "/zero", timeout = 10 * time.Second, after = 1 if i > 0 else 0}
@@ -1241,7 +1241,7 @@ client_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -1256,8 +1256,8 @@ client_untrusted_certificate_keeps_the_tls_cause :: proc(t: ^testing.T) {
 	dial := uc_dial(port, other)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}},
-		{dial = dial, protocols = {.H2}},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/hello", timeout = 5 * time.Second},
@@ -1306,7 +1306,7 @@ client_deadline_fires_while_the_server_stalls_the_head :: proc(t: ^testing.T) {
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
 	#assert(UC_STALL_DEADLINE < UC_STALL_LIMIT)
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}, http2 = {response_timeout = UC_STALL_LIMIT}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}, http2 = {response_timeout = UC_STALL_LIMIT}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -1314,10 +1314,10 @@ client_deadline_fires_while_the_server_stalls_the_head :: proc(t: ^testing.T) {
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}},
-		{dial = dial, protocols = {.H2}},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
-	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
+	expected := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/hello"},
 		{client = 1, method = .GET, path = "/hello"},
@@ -1364,7 +1364,7 @@ client_sent_stays_false_when_the_dial_fails :: proc(t: ^testing.T) {
 	net.close(listener)
 	configs := [?]async.Client_Config {
 		{dial = {host = "127.0.0.1", port = port}, protocols = {.HTTP1}},
-		{dial = {host = "127.0.0.1", port = port}, protocols = {.H2}},
+		{dial = {host = "127.0.0.1", port = port}, protocols = {.HTTP2}},
 	}
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/hello", timeout = 5 * time.Second},
@@ -1397,7 +1397,7 @@ client_trailers_follow_the_response_over_http2 :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -1405,10 +1405,10 @@ client_trailers_follow_the_response_over_http2 :: proc(t: ^testing.T) {
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}},
-		{dial = dial, protocols = {.H2}},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
-	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
+	expected := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/trailers"},
 		{client = 1, method = .GET, path = "/trailers"},
@@ -1425,7 +1425,7 @@ client_trailers_follow_the_response_over_http2 :: proc(t: ^testing.T) {
 		testing.expectf(t, j.error == nil && j.status == 200, "%v: %v %d", want, j.error, j.status)
 		testing.expectf(t, j.protocol == want, "%v: ran on %v", want, j.protocol)
 		testing.expectf(t, string(j.received[:]) == "trailed", "%v: body %q", want, string(j.received[:]))
-		if want == .H2 {
+		if want == .HTTP2 {
 			testing.expect_value(t, j.trailer_count, 1)
 			testing.expectf(t, string(j.trailer_text[:j.trailer_len]) == "x-checksum: abc", "%v: trailer %q", want, string(j.trailer_text[:j.trailer_len]))
 		} else {
@@ -1434,9 +1434,9 @@ client_trailers_follow_the_response_over_http2 :: proc(t: ^testing.T) {
 	}
 	uc_free(&run)
 	uc_site_stop(t, site)
-	testing.expect_value(t, site.app.trailer_error[.H2], nil)
+	testing.expect_value(t, site.app.trailer_error[.HTTP2], nil)
 	testing.expect_value(t, site.app.trailer_error[.HTTP1], .Unsupported_Operation)
-	testing.expect_value(t, site.app.trailer_error[.H3], .Unsupported_Operation)
+	testing.expect_value(t, site.app.trailer_error[.HTTP3], .Unsupported_Operation)
 }
 
 // An HTTP/3 server that is not the facade: the capsule's listener on a worker
@@ -1516,7 +1516,7 @@ client_trailers_follow_the_response_over_http3 :: proc(t: ^testing.T) {
 	pool := new(async.H3_Pool, runtime.heap_allocator())
 	defer free(pool, runtime.heap_allocator())
 	assert(async.h3_pool_init(pool, {}) == nil)
-	configs := [?]async.Client_Config{{dial = uc_dial(peer.port, roots), protocols = {.H3}, h3_pool = pool}}
+	configs := [?]async.Client_Config{{dial = uc_dial(peer.port, roots), protocols = {.HTTP3}, h3_pool = pool}}
 	jobs := [?]UC_Job{{client = 0, method = .GET, path = "/trailers", timeout = 10 * time.Second}}
 	run := UC_Runner {
 		port    = peer.port,
@@ -1526,7 +1526,7 @@ client_trailers_follow_the_response_over_http3 :: proc(t: ^testing.T) {
 	uc_run(t, &run, &r)
 	j := &jobs[0]
 	testing.expectf(t, j.error == nil && j.status == 200, "%v %d (%v)", j.error, j.status, j.failure)
-	testing.expectf(t, j.bound && j.protocol == .H3, "ran on %v", j.protocol)
+	testing.expectf(t, j.bound && j.protocol == .HTTP3, "ran on %v", j.protocol)
 	testing.expectf(t, string(j.received[:]) == "trailed", "body %q", string(j.received[:]))
 	testing.expect_value(t, j.trailer_count, 1)
 	testing.expectf(t, string(j.trailer_text[:j.trailer_len]) == "x-checksum: abc", "trailer %q", string(j.trailer_text[:j.trailer_len]))
@@ -1574,7 +1574,7 @@ client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
 	// The server caps each accepted socket's send buffer, so a reader at this
 	// pace wakes inside the default write stall. The window stays wider: the
 	// paced download shares the runtime with the other exchanges.
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2}, {write_timeout = 30 * time.Second}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2}, {write_timeout = 30 * time.Second}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -1585,7 +1585,7 @@ client_default_deadline_ends_at_the_head :: proc(t: ^testing.T) {
 	narrow.stream_receive_window_max_bytes = 262144
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}, head_timeout = UC_HEAD_TIMEOUT},
-		{dial = dial, protocols = {.H2}, http2 = {limits = narrow}, head_timeout = UC_HEAD_TIMEOUT},
+		{dial = dial, protocols = {.HTTP2}, http2 = {limits = narrow}, head_timeout = UC_HEAD_TIMEOUT},
 		{dial = dial, protocols = {.HTTP1}, head_timeout = UC_HEAD_TIMEOUT},
 		{dial = dial, protocols = {.HTTP1}, head_timeout = UC_HEAD_TIMEOUT},
 	}
@@ -1716,7 +1716,7 @@ client_shares_one_http2_connection_among_its_first_requests :: proc(t: ^testing.
 	uc_run(t, &run, &r)
 	for &j, i in jobs {
 		testing.expectf(t, j.error == nil && j.status == 200, "request %d: %v %d (%v)", i, j.error, j.status, j.failure)
-		testing.expectf(t, j.bound && j.protocol == .H2, "request %d ran on %v", i, j.protocol)
+		testing.expectf(t, j.bound && j.protocol == .HTTP2, "request %d ran on %v", i, j.protocol)
 	}
 	uc_free(&run)
 	sync.lock(&app.mu)
@@ -1740,17 +1740,17 @@ client_keeps_set_cookie_fields_apart_on_each_protocol :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
 	dial := uc_dial(site.app.port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}},
-		{dial = dial, protocols = {.H2}},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
-	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
+	expected := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
 	jobs: [len(configs)]UC_Job
 	for i in 0 ..< len(configs) {
 		jobs[i] = {client = i, method = .GET, path = "/set-cookies"}
@@ -1805,7 +1805,7 @@ uc_queued_resume :: proc(data: rawptr) -> async.Resume_Result {
 		q.begun = true
 		config := async.Client_Config {
 			dial      = {host = "127.0.0.1", port = q.port},
-			protocols = {.H2},
+			protocols = {.HTTP2},
 		}
 		if q.error = async.client_begin(&q.client, &q.task, config); q.error != nil {
 			return .Done
@@ -2030,7 +2030,7 @@ client_h3_refuses_a_request_when_every_lane_is_held :: proc(t: ^testing.T) {
 	defer free(p)
 	p.config = {
 		dial      = uc_dial(endpoint.port, &roots),
-		protocols = {.H3},
+		protocols = {.HTTP3},
 		h3_pool   = pool,
 	}
 	p.url = fmt.tprintf("https://127.0.0.1:%d/", endpoint.port)

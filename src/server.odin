@@ -38,8 +38,8 @@ import tls_api "tls"
 // The protocols the server and the client speak.
 Protocol :: enum {
 	HTTP1,
-	H2,
-	H3,
+	HTTP2,
+	HTTP3,
 }
 
 // The listen(2) backlog when Server_Config.backlog is zero.
@@ -64,9 +64,9 @@ Server_Config :: struct {
 	// when HTTP/1.1 is not offered, so both must be left zero
 	// (.Invalid_Config otherwise); every other field is used as given.
 	tls:               Maybe(Accept_TLS_Config),
-	// What the server speaks. Empty is { .HTTP1, .H2 }. Cleartext HTTP/2 (prior
-	// knowledge) is served only when protocols is exactly { .H2 }; otherwise a
-	// cleartext connection is HTTP/1.1. .H3 needs tls.
+	// What the server speaks. Empty is { .HTTP1, .HTTP2 }. Cleartext HTTP/2 (prior
+	// knowledge) is served only when protocols is exactly { .HTTP2 }; otherwise a
+	// cleartext connection is HTTP/1.1. .HTTP3 needs tls.
 	protocols:         bit_set[Protocol],
 	// The HTTP/3 listener's UDP port; zero picks one (server_quic_port).
 	quic_port:         int,
@@ -377,7 +377,7 @@ Server_Accept_Action :: enum {
 
 // Starts the server on task, the running task (the HTTP/3 listener binds on
 // it): listens on config.endpoint when HTTP/1.1 or HTTP/2 is offered and
-// begins the HTTP/3 listener when .H3 is. handler runs for every request with
+// begins the HTTP/3 listener when .HTTP3 is. handler runs for every request with
 // user. task's on_cancel must return server_cancel(s) and its on_done call
 // server_destroy(s). On error nothing was kept.
 server_begin :: proc(s: ^Server, task: ^Task, config: Server_Config, handler: Handler, user: rawptr) -> Error {
@@ -408,7 +408,7 @@ server_begin :: proc(s: ^Server, task: ^Task, config: Server_Config, handler: Ha
 		_user      = user,
 		_allocator = settings.allocator,
 		_max       = settings.max_connections,
-		_tcp       = settings.protocols & { .HTTP1, .H2 } != {},
+		_tcp       = settings.protocols & { .HTTP1, .HTTP2 } != {},
 		_coding    = { max_encoders = max(settings.max_encoders, 0) },
 	}
 
@@ -445,7 +445,7 @@ server_begin :: proc(s: ^Server, task: ^Task, config: Server_Config, handler: Ha
 		}
 	}
 
-	if .H3 in settings.protocols {
+	if .HTTP3 in settings.protocols {
 		h3 := settings.http3
 		h3.endpoint = { settings.endpoint.address, settings.quic_port }
 		if h3.certificates == nil && h3.get_certificate == nil {
@@ -724,9 +724,9 @@ request_protocol :: proc(r: ^Server_Request) -> Protocol {
 	case Server_H1:
 		return .HTTP1
 	case Server_H2:
-		return .H2
+		return .HTTP2
 	case Server_H3:
-		return .H3
+		return .HTTP3
 	}
 
 	return .HTTP1
@@ -1522,7 +1522,7 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	result := config
 
 	if result.protocols == {} {
-		result.protocols = { .HTTP1, .H2 }
+		result.protocols = { .HTTP1, .HTTP2 }
 	}
 
 	if result.backlog == 0 {
@@ -1547,7 +1547,7 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 
 	_, secure := result.tls.?
 
-	if .H3 in result.protocols && !secure {
+	if .HTTP3 in result.protocols && !secure {
 		return result, false
 	}
 
@@ -1618,7 +1618,7 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 
 // The ALPN list a TLS connection offers, in server preference order.
 server_alpn :: proc(protocols: bit_set[Protocol]) -> (alpn: [2]string, count: int) {
-	if .H2 in protocols {
+	if .HTTP2 in protocols {
 		alpn[count] = ALPN_H2
 		count += 1
 	}
@@ -1632,20 +1632,20 @@ server_alpn :: proc(protocols: bit_set[Protocol]) -> (alpn: [2]string, count: in
 }
 
 // Which facade serves a connection: ALPN over TLS; over cleartext HTTP/2 only
-// with prior knowledge (protocols exactly { .H2 }).
+// with prior knowledge (protocols exactly { .HTTP2 }).
 server_choose :: proc(protocols: bit_set[Protocol], secure: bool, negotiated: string) -> Protocol {
 	if !secure {
-		return .H2 if protocols & { .HTTP1, .H2 } == { .H2 } else .HTTP1
+		return .HTTP2 if protocols & { .HTTP1, .HTTP2 } == { .HTTP2 } else .HTTP1
 	}
 
 	switch negotiated {
 	case ALPN_H2:
-		return .H2
+		return .HTTP2
 	case ALPN_HTTP1:
 		return .HTTP1
 	}
 
-	return .HTTP1 if .HTTP1 in protocols else .H2
+	return .HTTP1 if .HTTP1 in protocols else .HTTP2
 }
 
 // The listener's error policy (Saba accept_error_action). Linux reports an
@@ -1796,9 +1796,9 @@ server_connection_shed :: proc(conn: ^Server_Connection) {
 	switch conn.protocol {
 	case .HTTP1:
 		h1_server_shutdown(&conn.h1, {})
-	case .H2:
+	case .HTTP2:
 		h2_server_shutdown(&conn.h2, {})
-	case .H3:
+	case .HTTP3:
 	}
 }
 
@@ -2144,9 +2144,9 @@ server_connection_shutdown :: proc(conn: ^Server_Connection) {
 	switch conn.protocol {
 	case .HTTP1:
 		h1_server_shutdown(&conn.h1, {})
-	case .H2:
+	case .HTTP2:
 		h2_server_shutdown(&conn.h2, conn.server._stop)
-	case .H3:
+	case .HTTP3:
 	}
 }
 
@@ -2236,7 +2236,7 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 
 			_, secure := s._config.tls.?
 
-			if server_choose(s._config.protocols, secure, conn.stream.protocol) == .H2 {
+			if server_choose(s._config.protocols, secure, conn.stream.protocol) == .HTTP2 {
 				if !server_connection_h2(conn) {
 					conn.phase = .Close
 					continue
@@ -2251,7 +2251,7 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 				conn.phase = .Serve_H1
 			}
 
-			conn.protocol = .H2 if conn.phase == .Serve_H2 else .HTTP1
+			conn.protocol = .HTTP2 if conn.phase == .Serve_H2 else .HTTP1
 			sync.atomic_store(&conn.serving, true)
 			// A shutdown that came while the connection began is seen here.
 			if server_stopping(s) {

@@ -29,11 +29,11 @@ request_coding_limit_is_the_servers_unless_off :: proc(t: ^testing.T) {
 server_config_fills_defaults_and_refuses_http3_without_tls :: proc(t: ^testing.T) {
 	resolved, valid := server_config_resolve(nil, {})
 	testing.expect(t, valid, "the zero configuration is valid")
-	testing.expect_value(t, resolved.protocols, bit_set[Protocol]{.HTTP1, .H2})
+	testing.expect_value(t, resolved.protocols, bit_set[Protocol]{.HTTP1, .HTTP2})
 	testing.expect_value(t, resolved.backlog, 128)
 	testing.expect(t, resolved.allocator.procedure != nil, "an allocator")
 
-	_, valid = server_config_resolve(nil, {protocols = {.H3}})
+	_, valid = server_config_resolve(nil, {protocols = {.HTTP3}})
 	testing.expect(t, !valid, "HTTP/3 needs TLS")
 	_, valid = server_config_resolve(nil, {tls = Accept_TLS_Config{}})
 	testing.expect(t, !valid, "TLS needs a credential store")
@@ -110,21 +110,21 @@ server_config_refuses_fields_it_owns :: proc(t: ^testing.T) {
 // ALPN in server preference order, and the facade each connection gets.
 @(test)
 server_dispatches_by_alpn_and_prior_knowledge :: proc(t: ^testing.T) {
-	alpn, count := server_alpn({.HTTP1, .H2, .H3})
+	alpn, count := server_alpn({.HTTP1, .HTTP2, .HTTP3})
 	testing.expect(t, count == 2 && alpn[0] == ALPN_H2 && alpn[1] == ALPN_HTTP1, "h2 first, then http/1.1")
 	alpn, count = server_alpn({.HTTP1})
 	testing.expect(t, count == 1 && alpn[0] == ALPN_HTTP1, "http/1.1 only")
 
 	// Cleartext: HTTP/2 only with prior knowledge, when nothing else is offered.
-	testing.expect_value(t, server_choose({.HTTP1, .H2}, false, ""), Protocol.HTTP1)
-	testing.expect_value(t, server_choose({.H2}, false, ""), Protocol.H2)
-	testing.expect_value(t, server_choose({.H2, .H3}, false, ""), Protocol.H2)
+	testing.expect_value(t, server_choose({.HTTP1, .HTTP2}, false, ""), Protocol.HTTP1)
+	testing.expect_value(t, server_choose({.HTTP2}, false, ""), Protocol.HTTP2)
+	testing.expect_value(t, server_choose({.HTTP2, .HTTP3}, false, ""), Protocol.HTTP2)
 	// TLS: what ALPN chose; a client that offered nothing gets HTTP/1.1 when
 	// it is offered.
-	testing.expect_value(t, server_choose({.HTTP1, .H2}, true, ALPN_H2), Protocol.H2)
-	testing.expect_value(t, server_choose({.HTTP1, .H2}, true, ALPN_HTTP1), Protocol.HTTP1)
-	testing.expect_value(t, server_choose({.HTTP1, .H2}, true, ""), Protocol.HTTP1)
-	testing.expect_value(t, server_choose({.H2}, true, ""), Protocol.H2)
+	testing.expect_value(t, server_choose({.HTTP1, .HTTP2}, true, ALPN_H2), Protocol.HTTP2)
+	testing.expect_value(t, server_choose({.HTTP1, .HTTP2}, true, ALPN_HTTP1), Protocol.HTTP1)
+	testing.expect_value(t, server_choose({.HTTP1, .HTTP2}, true, ""), Protocol.HTTP1)
+	testing.expect_value(t, server_choose({.HTTP2}, true, ""), Protocol.HTTP2)
 }
 
 // Saba's accept policy: a listener error is fatal, a lost connection is
@@ -196,7 +196,7 @@ server_request_accessors_read_each_protocol :: proc(t: ^testing.T) {
 	record = {
 		_via = Server_H2{nil, &h2},
 	}
-	testing.expect_value(t, request_protocol(r), Protocol.H2)
+	testing.expect_value(t, request_protocol(r), Protocol.HTTP2)
 	testing.expect_value(t, request_upgrade(r), "websocket")
 	testing.expect_value(t, request_content_length(r), i64(12))
 	testing.expect_value(t, len(request_trailers(r)), 1)
@@ -210,7 +210,7 @@ server_request_accessors_read_each_protocol :: proc(t: ^testing.T) {
 	record = {
 		_via = Server_H3{nil, &h3},
 	}
-	testing.expect_value(t, request_protocol(r), Protocol.H3)
+	testing.expect_value(t, request_protocol(r), Protocol.HTTP3)
 	testing.expect_value(t, request_method(r), "HEAD")
 	testing.expect_value(t, request_path(r), "/h3")
 }

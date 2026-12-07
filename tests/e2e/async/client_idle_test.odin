@@ -29,7 +29,7 @@ client_body_idle_timeout_ends_a_stalled_body :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -37,10 +37,10 @@ client_body_idle_timeout_ends_a_stalled_body :: proc(t: ^testing.T) {
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}, body_idle_timeout = UI_BODY_IDLE},
-		{dial = dial, protocols = {.H2}, body_idle_timeout = UI_BODY_IDLE},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool, body_idle_timeout = UI_BODY_IDLE},
+		{dial = dial, protocols = {.HTTP2}, body_idle_timeout = UI_BODY_IDLE},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool, body_idle_timeout = UI_BODY_IDLE},
 	}
-	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
+	expected := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/part", timeout = -1},
 		{client = 1, method = .GET, path = "/part", timeout = -1},
@@ -82,7 +82,7 @@ client_body_idle_timeout_spares_a_caller_that_does_not_read :: proc(t: ^testing.
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}, {write_timeout = 30 * time.Second}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}, {write_timeout = 30 * time.Second}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -91,11 +91,11 @@ client_body_idle_timeout_spares_a_caller_that_does_not_read :: proc(t: ^testing.
 	idle := UI_SPARED_IDLE
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}, body_idle_timeout = idle},
-		{dial = dial, protocols = {.H2}, body_idle_timeout = idle},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool, body_idle_timeout = idle},
+		{dial = dial, protocols = {.HTTP2}, body_idle_timeout = idle},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool, body_idle_timeout = idle},
 		{dial = dial, protocols = {.HTTP1}},
 	}
-	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
+	expected := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
 	jobs := [?]UC_Job {
 		{client = 3, method = .GET, path = "/hello", delay = 2 * idle + time.Second},
 		{client = 0, method = .GET, path = "/stream", timeout = -1, read_after = 1},
@@ -179,7 +179,7 @@ client_body_idle_timeout_spares_a_held_client :: proc(t: ^testing.T) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H2, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -190,10 +190,10 @@ client_body_idle_timeout_spares_a_held_client :: proc(t: ^testing.T) {
 	dial := uc_dial(port, &site.roots)
 	configs := [?]async.Client_Config {
 		{dial = dial, protocols = {.HTTP1}, body_idle_timeout = 4 * time.Second},
-		{dial = dial, protocols = {.H2}, body_idle_timeout = 4 * time.Second},
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool, body_idle_timeout = 4 * time.Second},
+		{dial = dial, protocols = {.HTTP2}, body_idle_timeout = 4 * time.Second},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool, body_idle_timeout = 4 * time.Second},
 	}
-	expected := [?]async.Protocol{.HTTP1, .H2, .H3}
+	expected := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/late-body", timeout = -1},
 		{client = 1, method = .GET, path = "/late-body", timeout = -1},
@@ -399,7 +399,7 @@ client_body_idle_timeout_ends_a_stalled_body_under_a_datagram_flood :: proc(t: ^
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H3}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP3}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -412,7 +412,7 @@ client_body_idle_timeout_ends_a_stalled_body_under_a_datagram_flood :: proc(t: ^
 		return
 	}
 	configs := [?]async.Client_Config {
-		{dial = uc_dial(relay.port, &site.roots), protocols = {.H3}, h3_pool = &site.pool, body_idle_timeout = UI_BODY_IDLE},
+		{dial = uc_dial(relay.port, &site.roots), protocols = {.HTTP3}, h3_pool = &site.pool, body_idle_timeout = UI_BODY_IDLE},
 	}
 	run := UC_Runner {
 		port    = relay.port,
@@ -427,7 +427,7 @@ client_body_idle_timeout_ends_a_stalled_body_under_a_datagram_flood :: proc(t: ^
 	log.infof("under a flood of %d datagrams: %v after %v, %d octets", relay.junk, j.error, time.tick_diff(j.began, j.ended), len(j.received))
 	testing.expectf(t, j.status == 200 && string(j.received[:]) == "part\n", "the head and the first octets arrived: %d %q", j.status, string(j.received[:]))
 	testing.expectf(t, j.error == .Deadline_Exceeded, "the stalled body: %v", j.error)
-	testing.expectf(t, j.bound && j.protocol == .H3, "ran on %v", j.protocol)
+	testing.expectf(t, j.bound && j.protocol == .HTTP3, "ran on %v", j.protocol)
 	// The flood may not have begun when the bound fired on a loaded host;
 	// what matters is that the bound did not wait for the flood to end.
 	testing.expectf(t, !expired, "the bound fired only after the flood stopped (flooding %v)", flooding)
@@ -453,7 +453,7 @@ client_h3_download_without_a_deadline_outlives_the_head_bound :: proc(t: ^testin
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
-	if !uc_site_start(t, site, &r, {.HTTP1, .H3}, {write_timeout = 120 * time.Second}) {
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP3}, {write_timeout = 120 * time.Second}) {
 		uc_site_stop(t, site)
 		return
 	}
@@ -463,7 +463,7 @@ client_h3_download_without_a_deadline_outlives_the_head_bound :: proc(t: ^testin
 	// about, and at 5 s a host at load 160 held the server long enough to
 	// reach it mid-body.
 	configs := [?]async.Client_Config {
-		{dial = dial, protocols = {.H3}, h3_pool = &site.pool, body_idle_timeout = 60 * time.Second},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool, body_idle_timeout = 60 * time.Second},
 	}
 	jobs := [?]UC_Job{{client = 0, method = .GET, path = "/stream", timeout = -1, pace = UI_LONG_PACE}}
 	run := UC_Runner {
@@ -476,7 +476,7 @@ client_h3_download_without_a_deadline_outlives_the_head_bound :: proc(t: ^testin
 	took := time.tick_diff(j.began, j.ended)
 	log.infof("H3 download at %d octets a second: %v after %v, %d octets", UI_LONG_PACE, j.error, took, len(j.received))
 	testing.expectf(t, j.error == nil && len(j.received) == H1R_STREAM_BYTES, "the download completed: %v, %d octets after %v", j.error, len(j.received), took)
-	testing.expectf(t, j.protocol == .H3, "ran on %v", j.protocol)
+	testing.expectf(t, j.protocol == .HTTP3, "ran on %v", j.protocol)
 	testing.expectf(t, took > 30 * time.Second, "the download outlived CLIENT_H3_TIMEOUT: %v", took)
 	uc_free(&run)
 	uc_site_stop(t, site)

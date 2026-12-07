@@ -86,14 +86,14 @@ h2h_run :: proc(t: ^testing.T, tls: bool) {
 	site.app.handler = h2h_handler
 	started := false
 	if tls {
-		started = uc_site_start(t, site, &r, {.H2}, http2 = {response_timeout = H2H_RESPONSE_TIMEOUT})
+		started = uc_site_start(t, site, &r, {.HTTP2}, http2 = {response_timeout = H2H_RESPONSE_TIMEOUT})
 	} else {
 		us_runtime(&r)
 		if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
 			panic("the trust roots did not load")
 		}
 		assert(async.h3_pool_init(&site.pool, {}) == nil)
-		started = us_start(t, &site.app, &r, {protocols = {.H2}, http2 = {response_timeout = H2H_RESPONSE_TIMEOUT}})
+		started = us_start(t, &site.app, &r, {protocols = {.HTTP2}, http2 = {response_timeout = H2H_RESPONSE_TIMEOUT}})
 	}
 	if !started {
 		uc_site_stop(t, site)
@@ -101,7 +101,7 @@ h2h_run :: proc(t: ^testing.T, tls: bool) {
 	}
 	limits := async.H2_CLIENT_DEFAULT_LIMITS
 	limits.streams = H2H_STREAMS
-	configs := [?]async.Client_Config{{protocols = {.H2}, http2 = {limits = limits}}}
+	configs := [?]async.Client_Config{{protocols = {.HTTP2}, http2 = {limits = limits}}}
 	if tls {
 		configs[0].dial = uc_dial(site.app.port, &site.roots)
 	} else {

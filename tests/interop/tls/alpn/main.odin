@@ -278,7 +278,7 @@ main :: proc() {
 	r: async.Runtime
 	assert(async.init(&r, {workers = 1, task_capacity = 8, io_capacity = 32}) == nil)
 	assert(async.start(&r) == nil)
-	offers := [?]bit_set[async.Protocol]{{.HTTP1}, {.HTTP1, .H2}}
+	offers := [?]bit_set[async.Protocol]{{.HTTP1}, {.HTTP1, .HTTP2}}
 	for endpoint in ([?]string{http1, none}) {
 		for protocols in offers {
 			client_case(&r, endpoint, pool, protocols)

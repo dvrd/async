@@ -733,7 +733,7 @@ kinds as `HTTP2_Error` members of the same name.
 | Site | Proc | Old | New |
 | --- | --- | --- | --- |
 | server 254-255 | `server_begin` | `.Invalid_Config` (nil `s` too) | nil `s` → `.Not_Initialized` |
-| server 898-899 | `server_config_resolve` | `.H3` without TLS → `.Invalid_Config` | unchanged |
+| server 898-899 | `server_config_resolve` | `.HTTP3` without TLS → `.Invalid_Config` | unchanged |
 | server 282-286 | `server_begin` | `signal_api.create` → `.Out_Of_Memory` | as 6.2 deferred.odin:65 |
 | server 631, 645, 711, 736, 778, 837 | request/response checks | `.Invalid_Config` (nil `r`, zero `_via`) | nil `r`/`w` → `.Not_Initialized`; zero `_via` → `.Not_Initialized` |
 | server 635-636, 716-717, 764-765, 822-823 | H1 record closed | `.Closed` (done or reset) | done → `.Closed`; reset → `request_failure(r)`'s kind (D3) |

@@ -102,7 +102,7 @@ h2s_hog_resume :: proc(data: rawptr) -> Resume_Result {
 	stalled := false
 	sync.lock(&run.s._mutex)
 	for conn in run.s._connections {
-		if conn.protocol == .H2 && conn.serving {
+		if conn.protocol == .HTTP2 && conn.serving {
 			d := &conn.h2._driver
 			stalled = stalled || (d.write_deadline != {} && d.stall.charged >= 2 * time.Second)
 		}
@@ -148,7 +148,7 @@ h2_server_write_stall_spares_a_client_that_drained_while_the_server_was_held :: 
 				}
 				config := Server_Config {
 					endpoint  = {net.IP4_Loopback, 0},
-					protocols = {.H2},
+					protocols = {.HTTP2},
 					http2     = {response_timeout = H2S_CLOSE, response_min_rate = -1},
 				}
 				run.begin = server_begin(&run.s, &run.task, config, handler, run)
@@ -271,7 +271,7 @@ h2_server_reads_a_settings_ack_before_its_settings_deadline :: proc(t: ^testing.
 				}
 				config := Server_Config {
 					endpoint  = {net.IP4_Loopback, 0},
-					protocols = {.H2},
+					protocols = {.HTTP2},
 					http2     = {settings_timeout = H2S_SETTINGS_TIMEOUT},
 				}
 				run.begin = server_begin(&run.s, &run.task, config, handler, run)

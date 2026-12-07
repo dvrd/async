@@ -263,7 +263,7 @@ ur_h2_run :: proc(t: ^testing.T, method: async.HTTP_Method, body: []u8, answer_f
 	listener, port := loopback_listener()
 	peer.listener = listener
 	peer.worker = thread.create_and_start_with_poly_data(peer, ur_h2_serve)
-	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = port}, protocols = {.H2}}}
+	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = port}, protocols = {.HTTP2}}}
 	jobs := [?]UC_Job{{client = 0, method = method, path = "/refused", body = body, headers = headers, unbounded = unbounded, timeout = 5 * time.Second}}
 	run := UC_Runner {
 		port      = port,
@@ -443,7 +443,7 @@ client_retries_a_request_left_past_a_goaway :: proc(t: ^testing.T) {
 			net.close(conn)
 		}
 	})
-	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = port}, protocols = {.H2}}}
+	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = port}, protocols = {.HTTP2}}}
 	jobs := [?]UC_Job {
 		{client = 0, method = .POST, path = "/a", timeout = 5 * time.Second},
 		{client = 0, method = .POST, path = "/b", timeout = 5 * time.Second},

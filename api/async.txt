@@ -498,8 +498,8 @@ stable	Platform_Error	alias	rt.Platform_Error
 stable	Platform_Error	target	alias _Platform_Error
 stable	Protocol	enum	enum
 stable	Protocol.HTTP1	member	-
-stable	Protocol.H2	member	-
-stable	Protocol.H3	member	-
+stable	Protocol.HTTP2	member	-
+stable	Protocol.HTTP3	member	-
 stable	Resume_Result	alias	rt.Resume_Result
 stable	Resume_Result	target	enum
 stable	Resume_Result.Waiting	member	-

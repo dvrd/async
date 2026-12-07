@@ -161,14 +161,14 @@ h2u_run :: proc(t: ^testing.T, tls: bool, jobs: []UC_Job, state: ^H2U_State) {
 	site.app.handler = h2u_handler
 	started := false
 	if tls {
-		started = uc_site_start(t, site, &r, {.H2})
+		started = uc_site_start(t, site, &r, {.HTTP2})
 	} else {
 		us_runtime(&r)
 		if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
 			panic("the trust roots did not load")
 		}
 		assert(async.h3_pool_init(&site.pool, {}) == nil)
-		started = us_start(t, &site.app, &r, {protocols = {.H2}})
+		started = us_start(t, &site.app, &r, {protocols = {.HTTP2}})
 	}
 	if !started {
 		uc_site_stop(t, site)
@@ -176,7 +176,7 @@ h2u_run :: proc(t: ^testing.T, tls: bool, jobs: []UC_Job, state: ^H2U_State) {
 	}
 	limits := async.H2_CLIENT_DEFAULT_LIMITS
 	limits.streams = 24
-	configs := [?]async.Client_Config{{protocols = {.H2}, http2 = {limits = limits}}}
+	configs := [?]async.Client_Config{{protocols = {.HTTP2}, http2 = {limits = limits}}}
 	configs[0].dial = uc_dial(site.app.port, &site.roots) if tls else async.Dial_Config{host = "127.0.0.1", port = site.app.port}
 	run := UC_Runner {
 		port      = site.app.port,

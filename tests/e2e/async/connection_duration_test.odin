@@ -137,7 +137,7 @@ server_h2_max_connection_duration :: proc(t: ^testing.T) {
 	app: H2E_App
 	app.slow_pause = CD_H2_DURATION + CD_H2_DURATION / 2
 	h2e_app_start(&app, &r, {max_connection_duration = CD_H2_DURATION})
-	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = app.port}, protocols = {.H2}}}
+	configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = app.port}, protocols = {.HTTP2}}}
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/slow", timeout = 30 * time.Second},
 		{client = 0, method = .GET, path = "/hello", timeout = 30 * time.Second, after = 1},
@@ -186,7 +186,7 @@ server_h3_max_connection_duration :: proc(t: ^testing.T) {
 	pool := new(async.H3_Pool)
 	defer free(pool)
 	assert(async.h3_pool_init(pool, {}) == nil)
-	configs := [?]async.Client_Config{{dial = uc_dial(app.port, roots), protocols = {.H3}, h3_pool = pool}}
+	configs := [?]async.Client_Config{{dial = uc_dial(app.port, roots), protocols = {.HTTP3}, h3_pool = pool}}
 	jobs := [?]UC_Job {
 		{client = 0, method = .GET, path = "/slow", timeout = 30 * time.Second},
 		{client = 0, method = .GET, path = "/hello", timeout = 30 * time.Second, after = 1},
@@ -245,7 +245,7 @@ client_max_connection_duration :: proc(t: ^testing.T) {
 		h2e_runtime(&r)
 		app: H2E_App
 		h2e_app_start(&app, &r, {})
-		configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = app.port}, protocols = {.H2}, max_connection_duration = 200 * time.Millisecond}}
+		configs := [?]async.Client_Config{{dial = {host = "127.0.0.1", port = app.port}, protocols = {.HTTP2}, max_connection_duration = 200 * time.Millisecond}}
 		jobs := [?]UC_Job {
 			{client = 0, method = .GET, path = "/hello", timeout = 5 * time.Second},
 			{client = 0, method = .GET, path = "/hello", timeout = 5 * time.Second, delay = 500 * time.Millisecond},

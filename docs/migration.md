@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.12.0`. The sections down to the `v0.12.0` heading landed after it, so a consumer moving its pin from `v0.12.0` to the next release needs those.
 
+### `Protocol` members are `HTTP1`, `HTTP2` and `HTTP3`
+
+`Protocol.H2` is `.HTTP2` and `Protocol.H3` is `.HTTP3`, so the members read as the `Server_Config.http1`, `http2` and `http3` fields they select; `.HTTP1` is unchanged. The old names are gone (no alias). `Client_Exchange_State` and `Client_Connection_State` keep their own `.H2` and `.H3` members. **Hosts check:** Saba uses no member. surf uses `.H2` and `.H3` as `Protocol` members at `src/origin.odin:157` (`protocols = {.HTTP1, .H2}`) and `:190` (`config.protocols += {.H3}`), and in its tests (`tests/unit/origin_test.odin`, `tests/integration/alpn/alpn_test.odin`, `tests/integration/protocols/http3_test.odin`, `tests/integration/loopback/tls_test.odin`, `tests/support/loopback/tls.odin`, `tests/support/site/site.odin`; `tests/support/http2/peer.odin` may use its own enum): rename each use of the async member before bumping the pin.
+
 ### `request_peer` and `stream_peer` are `request_peer_identity` and `stream_peer_identity`
 
 The two procedures return the TLS `Peer_Identity` (the client certificate), not the peer's address, which docs/roadmap.md D2-41 adds as `request_peer_address`. The long names say which, as `H3_Request.peer_identity` already did. Signatures and behaviour are unchanged; the old names are gone (no alias). **Hosts check:** nothing to change (Saba and surf call neither).
