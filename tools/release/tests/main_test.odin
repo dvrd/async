@@ -233,11 +233,16 @@ scratch_git :: proc(dir: string, arguments: ..string) -> string {
 // scratch_release builds main with v0.1.0 holding two stable lines, a develop
 // commit with the given subject that drops B, and the merge of develop into
 // main. It returns the merge commit.
-scratch_release :: proc(t: ^testing.T, dir, subject: string) -> string {
+scratch_release :: proc(t: ^testing.T, dir, subject: string, fork := true) -> string {
 	folder, _ := os.join_path({dir, "api"}, context.temp_allocator)
 	snapshot, _ := os.join_path({folder, "async.txt"}, context.temp_allocator)
 	scratch_git(dir, "init", "-b", "main")
 	testing.expect(t, os.make_directory(folder) == nil)
+
+	if fork {
+		testing.expect(t, os.write_entire_file(os.join_path({dir, "ODIN_COMMIT"}, context.temp_allocator) or_else "", "0123456789abcdef\n") == nil)
+	}
+
 	testing.expect(t, os.write_entire_file(snapshot, "# header\n# header\nstable\tA\tproc\tproc()\nstable\tB\tproc\tproc()\n") == nil)
 	scratch_git(dir, "add", "-A")
 	scratch_git(dir, "commit", "-m", "feat: first")
@@ -307,4 +312,32 @@ publish_plan_in_a_scratch_repository :: proc(t: ^testing.T) {
 		testing.expect_value(t, plan.action, release.Publish_Action.Refuse)
 		testing.expect(t, strings.contains(plan.message, "not a merge commit"))
 	}
+}
+
+@(test)
+publish_notes_name_the_odin_fork_commit :: proc(t: ^testing.T) {
+	dir, _ := os.make_directory_temp("", "release-*", context.temp_allocator)
+	defer os.remove_all(dir)
+	sha := scratch_release(t, dir, "fix!: drop B")
+	plan := release.publish_plan(dir, sha, without_release)
+	testing.expect_value(t, plan.action, release.Publish_Action.Publish)
+	testing.expect_value(t, plan.notes, "Built and tested with the Odin fork github.com/dvrd/Odin at 0123456789abcdef.")
+
+	line, found := release.fork_notes(dir, sha)
+	testing.expect(t, found)
+	testing.expect_value(t, line, plan.notes)
+}
+
+@(test)
+publish_refuses_a_commit_without_odin_commit :: proc(t: ^testing.T) {
+	dir, _ := os.make_directory_temp("", "release-*", context.temp_allocator)
+	defer os.remove_all(dir)
+	sha := scratch_release(t, dir, "fix!: drop B", fork = false)
+
+	_, found := release.fork_notes(dir, sha)
+	testing.expect(t, !found)
+
+	plan := release.publish_plan(dir, sha, without_release)
+	testing.expect_value(t, plan.action, release.Publish_Action.Refuse)
+	testing.expect(t, strings.contains(plan.message, "ODIN_COMMIT"))
 }

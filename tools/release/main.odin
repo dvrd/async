@@ -636,7 +636,20 @@ Publish_Action :: enum {
 Publish_Plan :: struct {
 	action:                 Publish_Action,
 	tag, previous, message: string,
+	notes:                  string,
 	latest:                 bool,
+}
+
+// fork_notes is the first line of a Release's notes: the Odin fork and the
+// commit of it that the released commit records in ODIN_COMMIT.
+fork_notes :: proc(dir, sha: string) -> (line: string, found: bool) {
+	content, ok := git_try(dir, "show", fmt.tprintf("%s:ODIN_COMMIT", sha))
+
+	if !ok || content == "" {
+		return "", false
+	}
+
+	return fmt.aprintf("Built and tested with the Odin fork github.com/dvrd/Odin at %s.", content, allocator = context.temp_allocator), true
 }
 
 refuse :: proc(format: string, args: ..any) -> Publish_Plan {
@@ -669,6 +682,8 @@ publish_plan :: proc(dir, sha: string, has_release: proc(tag: string) -> bool) -
 	case .Release_Merge:
 	}
 
+	notes, has_fork := fork_notes(dir, sha)
+
 	if pointed := stable_tags(dir, "--points-at", sha); len(pointed) > 0 {
 		tag := pointed[0]
 
@@ -676,10 +691,14 @@ publish_plan :: proc(dir, sha: string, has_release: proc(tag: string) -> bool) -
 			return nothing("%s already points at %s and has its Release: nothing to do", tag, sha)
 		}
 
+		if !has_fork {
+			return refuse("%s has no ODIN_COMMIT file: the release notes name the Odin fork commit, so nothing is published", sha)
+		}
+
 		_, previous, _ := latest(dir, sha, tag)
 		highest := stable_tags(dir)[0]
 
-		return {action = .Create_Release, tag = tag, previous = previous, latest = tag == highest}
+		return {action = .Create_Release, tag = tag, previous = previous, notes = notes, latest = tag == highest}
 	}
 
 	if containing := stable_tags(dir, "--contains", sha); len(containing) > 0 {
@@ -700,7 +719,11 @@ publish_plan :: proc(dir, sha: string, has_release: proc(tag: string) -> bool) -
 		return refuse("%s", result.gate)
 	}
 
-	return {action = .Publish, tag = version_tag(result.next, context.temp_allocator), previous = result.previous_tag, latest = true}
+	if !has_fork {
+		return refuse("%s has no ODIN_COMMIT file: the release notes name the Odin fork commit, so nothing is published", sha)
+	}
+
+	return {action = .Publish, tag = version_tag(result.next, context.temp_allocator), previous = result.previous_tag, notes = notes, latest = true}
 }
 
 release_has_release :: proc(tag: string) -> bool {
@@ -727,7 +750,7 @@ publish_execute :: proc(plan: Publish_Plan, sha: string, dry_run: bool) {
 		append(&command, "gh", "release", "create", plan.tag, "--verify-tag")
 	}
 
-	append(&command, "--title", fmt.aprintf("async %s", plan.tag, allocator = context.temp_allocator), "--generate-notes")
+	append(&command, "--title", fmt.aprintf("async %s", plan.tag, allocator = context.temp_allocator), "--generate-notes", "--notes", plan.notes)
 
 	if plan.previous != "" {
 		append(&command, "--notes-start-tag", plan.previous)
