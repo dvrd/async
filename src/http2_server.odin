@@ -524,8 +524,10 @@ h2_server_resume :: proc(s: ^H2_Server) -> Resume_Result {
 }
 
 // The task's on_cancel: aborts the Stream and the engine, closes every request
-// (reset), runs the handlers that still hold one and drives the Stream until it
-// is quiescent. Return its result from on_cancel.
+// (reset), runs each handler that still holds one once more with
+// request.closed (what it returns is ignored: h2_server_destroy frees the
+// requests still held) and drives the Stream until it is quiescent. Return its
+// result from on_cancel.
 h2_server_cancel :: proc(s: ^H2_Server) -> Resume_Result {
 	if !h2_server_valid(s) {
 		return .Done
@@ -552,19 +554,7 @@ h2_server_cancel :: proc(s: ^H2_Server) -> Resume_Result {
 	_ = h2_server_run_handlers(s)
 	h2_server_publish_stats(s)
 
-	teardown := stream_teardown(d.stream)
-
-	if teardown == .Done && !h2_server_any_request(s) {
-		return .Done
-	}
-
-	if teardown == .Done {
-		// A handler still holds a request after its last call: run the
-		// handlers again until each returned .Done.
-		return .Yield
-	}
-
-	return teardown
+	return stream_teardown(d.stream)
 }
 
 // Releases everything the server holds: requests (without calling the

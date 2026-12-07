@@ -135,6 +135,8 @@ US_App :: struct {
 	deadline_error: async.Error,
 	// /coding-hold: the encoder held in the server's coding limit.
 	coding_held:    async.Body_Encoder,
+	// uk_handler, per protocol: the closing calls it saw.
+	closing:        [async.Protocol]int,
 }
 
 // One request's handler state, in request.user.
@@ -2534,5 +2536,100 @@ server_handler_abandons_after_answering :: proc(t: ^testing.T) {
 	for p in protocols {
 		testing.expectf(t, us_count(&app.requests, p) == 1, "%v: one request", p)
 		testing.expectf(t, us_count(&app.send_failed, p) == 0, "%v: response_send took the answer", p)
+	}
+}
+
+// Never answers and returns .Waiting on every call, its closing call
+// included, which it counts.
+uk_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	app := cast(^US_App)user
+	protocol := async.request_protocol(r)
+	if async.request_closed(r) {
+		intrinsics.atomic_add(&app.closing[protocol], 1)
+		return .Waiting
+	}
+	if r.user == nil {
+		r.user = app
+		intrinsics.atomic_add(&app.requests[protocol], 1)
+	}
+
+	return .Waiting
+}
+
+// A shutdown whose deadline cancels connections whose handler keeps returning
+// .Waiting, its closing call included: that call is the last on every
+// protocol, and the server finishes. Over HTTP/2 the connection's on_cancel
+// used to yield until the handler returned .Done, which it never does, and
+// the server never finished.
+@(test)
+server_cancel_ends_a_handler_that_keeps_waiting :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 90 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	site := new(UC_Site, runtime.heap_allocator())
+	defer free(site, runtime.heap_allocator())
+	site.app.handler = uk_handler
+	if !uc_site_start(t, site, &r, {.HTTP1, .HTTP2, .HTTP3}) {
+		uc_site_stop(t, site)
+		return
+	}
+	port := site.app.port
+	dial := uc_dial(port, &site.roots)
+	configs := [?]async.Client_Config {
+		{dial = dial, protocols = {.HTTP1}},
+		{dial = dial, protocols = {.HTTP2}},
+		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
+	}
+	jobs := [?]UC_Job {
+		{client = 0, method = .GET, path = "/x", timeout = 30 * time.Second},
+		{client = 1, method = .GET, path = "/x", timeout = 30 * time.Second},
+		{client = 2, method = .GET, path = "/x", timeout = 30 * time.Second},
+	}
+	run := new(UC_Runner, runtime.heap_allocator())
+	defer free(run, runtime.heap_allocator())
+	run^ = {
+		port    = port,
+		configs = configs[:],
+		jobs    = jobs[:],
+	}
+	Client_Thread :: struct {
+		t:   ^testing.T,
+		run: ^UC_Runner,
+		r:   ^async.Runtime,
+	}
+	ct := Client_Thread{t, run, &r}
+	clients := thread.create_and_start_with_poly_data(&ct, proc(ct: ^Client_Thread) {
+		uc_run(ct.t, ct.run, ct.r)
+	}, context)
+	app := &site.app
+	protocols := [?]async.Protocol{.HTTP1, .HTTP2, .HTTP3}
+	// A hang guard: every request reached the handler.
+	start := time.tick_now()
+	for time.tick_since(start) < 30 * time.Second {
+		arrived := 0
+		for p in protocols {
+			arrived += us_count(&app.requests, p)
+		}
+		if arrived == len(protocols) {
+			break
+		}
+		time.sleep(time.Millisecond)
+	}
+	for p in protocols {
+		testing.expectf(t, us_count(&app.requests, p) == 1, "%v: the request reached the handler", p)
+	}
+	us_stop(t, app, 200 * time.Millisecond)
+	thread.join(clients)
+	thread.destroy(clients)
+	for &j in jobs {
+		p := protocols[j.client]
+		testing.expectf(t, j.error != nil, "%v: the cancelled request is not a success (status %d)", p, j.status)
+	}
+	uc_free(run)
+	async.h3_pool_destroy(&site.pool)
+	us_end(t, app)
+	async.cert_pool_destroy(&site.roots)
+	for p in protocols {
+		testing.expectf(t, us_count(&app.closing, p) == 1, "%v: one closing call, got %d", p, us_count(&app.closing, p))
 	}
 }
