@@ -101,11 +101,11 @@ The commits since the last tag choose the version. The largest change wins:
 | `feat: …` or `feat(scope): …` | minor | `v0.4.0` | `v1.3.0` |
 | Anything else (`fix:`, `test:`, `docs:`, `build:`, `ci:`, `chore:`) | patch | `v0.3.2` | `v1.2.1` |
 
-While the major number is 0 a breaking change bumps the minor number, so no release is v1.0.0 by accident. v1.0.0 is cut by changing this rule (`.github/workflows/release.yml` and `tools/release`) when the owner declares the API stable.
+While the major number is 0 a breaking change bumps the minor number, so no release is v1.0.0 by accident. v1.0.0 is cut when the owner declares the API stable, by a commit whose message ends with the footer `Release-As: 1.0.0` (its last paragraph); the next release is then v1.0.0 whatever the other commits are. The footer is refused after v1.0.0 and with any other version.
 
 Steps:
 
-1. Run `task version` on `develop`. It prints the current version, the number of pending commits and the version a release would publish. If that is not the version you intend, fix the commit subjects before going on.
+1. Run `task version` on `develop`. It prints the current version, the number of pending commits and the version a release would publish. It fails when the `stable` lines of `api/async.txt` changed since the last tag and no commit is marked breaking. If that is not the version you intend, fix the commit subjects before going on.
 2. Run `task test` on the exact commit you are about to release.
 3. Open the pull request. Its description says what changes, what hosts such as Saba must check before they bump their pin, and the test result.
 
@@ -135,6 +135,6 @@ Steps:
    git push origin develop
    ```
 
-If the workflow fails, rerun **Release async** in GitHub Actions. A later merge also publishes every commit that a failed run left unpublished.
+If publication fails, rerun **Release async** in GitHub Actions: a tag that exists without its Release gets one. A later merge also releases every commit that an earlier failed run left unpublished. A push to `main` that is not a merge commit from `develop` fails the run and publishes nothing.
 
 Merging into `main` publishes a version that consumers pin through KRS. Do it only when a release was asked for.
