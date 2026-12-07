@@ -1476,3 +1476,15 @@ engine_async_client_reports_nil_connection_and_invalid_transport :: proc(t: ^tes
 	defer free(conn)
 	testing.expect_value(t, engine_async_client(conn, {}, {}, config), Client_Error.Invalid_Transport)
 }
+
+// A send key used for as many records as its rekey bound allows seals no
+// more: the write fails with Seal_Failed rather than reuse the key.
+@(test)
+application_record_write_reports_seal_failed_at_the_key_usage_bound :: proc(t: ^testing.T) {
+	conn := new(Conn)
+	defer free(conn)
+	record_protection_init(&conn.application.send, [16]u8{1 = 9}, [12]u8{5 = 4})
+	conn.application.send.seq = record_protection_limit(&conn.application.send)
+	_, at_bound := application_record_write(conn, .Application_Data, []u8{1})
+	testing.expect_value(t, at_bound, Error(Record_Error.Seal_Failed))
+}

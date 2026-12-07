@@ -2047,3 +2047,31 @@ server_async_handshake_write_timeout_is_a_handshake_timeout :: proc(t: ^testing.
 	testing.expect_value(t, r.detail, Error(.Handshake_Timeout))
 	tcp_test_close(t, &s, &stream, &a)
 }
+
+// An application_data record before the handshake derived any read key
+// cannot be opened: the connection fails with No_Read_Keys.
+@(test)
+server_async_reports_no_read_keys_for_an_application_record_before_the_keys :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	tcp_test_init(t, &s, &stream, &a, store)
+	tcp_test_plain(&stream, .Application_Data, []u8{1})
+	r: TCP_Test_Result
+	op := Server_Async_Handshake_Operation {
+		callback  = tcp_test_handshake,
+		user_data = &r,
+	}
+	engine_server_async_handshake(&s, &op, time.Time{})
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, net.Network_Error(net.Connection_Error.Protocol_Failed))
+	testing.expect_value(t, engine_server_async_failure(&s), Error(Record_Error.No_Read_Keys))
+	tcp_test_clean(t, &s, &a)
+	tcp_test_close(t, &s, &stream, &a)
+}
