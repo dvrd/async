@@ -465,6 +465,11 @@ WSE_Client :: struct {
 	},
 	begun:    bool,
 	error:    async.Error,
+	// ws_dial_failure and ws_dial_status once ws_dial_finish returned.
+	failure:  async.Error,
+	status:   int,
+	// The Origin the request names; empty is http://127.0.0.1.
+	origin:   string,
 	seen:     WSE_Seen,
 	finished: sync.Sema,
 }
@@ -485,7 +490,7 @@ wse_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 					options = {
 						authority    = fmt.tprintf("127.0.0.1:%d", c.port),
 						path         = c.path,
-						origin       = "http://127.0.0.1",
+						origin       = c.origin if len(c.origin) > 0 else "http://127.0.0.1",
 						subprotocols = {"chat", "superchat"},
 						headers      = {{"X-Test", "1"}},
 					},
@@ -508,6 +513,8 @@ wse_client_resume :: proc(data: rawptr) -> async.Resume_Result {
 				}
 				error = wait
 			}
+			c.failure = async.ws_dial_failure(&c.dial)
+			c.status = async.ws_dial_status(&c.dial)
 			async.ws_dial_destroy(&c.dial)
 			if error != nil {
 				c.error = error
@@ -607,6 +614,41 @@ ws_h1_facade_client_against_facade_server :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(server.binaries), 2)
 	}
 	wse_seen_free(&c.seen)
+	wse_site_free(site)
+	wse_end_runtime(t, r)
+}
+
+// An upgrade the server answers with something other than 101 (here, 403 for
+// an Origin its policy rejects) fails ws_dial_finish with .Policy_Refused and
+// leaves the status in ws_dial_status. ws_dial_failure names the handshake
+// field that was wrong, as its first rule says (the status, here), not the
+// Error that ws_dial_finish returned. A dial that succeeded has no failure.
+@(test)
+ws_dial_failure_names_the_refusal :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	r := wse_runtime()
+	site := new(WSE_Site, allocator)
+	defer free(site, allocator)
+	if !wse_site_start(t, site, r, {max_frame_bytes = WSE_FRAME}) {
+		return
+	}
+	refused := new(WSE_Client, allocator)
+	defer free(refused, allocator)
+	refused.origin = "http://evil.example"
+	wse_client_run(t, refused, r, site.port, "/echo")
+	accepted := new(WSE_Client, allocator)
+	defer free(accepted, allocator)
+	wse_client_run(t, accepted, r, site.port, "/echo")
+	wse_site_stop(t, site)
+
+	testing.expect_value(t, refused.error, async.Error(.Policy_Refused))
+	testing.expect_value(t, refused.failure, async.Error(websocket.Upgrade_Error.Invalid_Status))
+	testing.expect_value(t, refused.status, 403)
+	testing.expect_value(t, accepted.error, nil)
+	testing.expect_value(t, accepted.failure, nil)
+	wse_seen_free(&refused.seen)
+	wse_seen_free(&accepted.seen)
 	wse_site_free(site)
 	wse_end_runtime(t, r)
 }
