@@ -604,10 +604,15 @@ run :: proc(command: []string, folder, label: string, timeout := 120 * time.Seco
 
 	require(len(out) < 8 << 20, "command output limit")
 	state, error := os.process_wait(c.process, time.Second)
-	require(
-		error == nil && state.exit_code == 0,
-		fmt.tprintf("command failed: %s (exit=%d, wait=%v)", label, state.exit_code, error),
-	)
+
+	if error != nil || state.exit_code != 0 {
+		// The job folder holding the command's stderr goes when the tool
+		// stops: the message and the report carry it instead.
+		child_record(c, int(state.exit_code))
+		stderr_path := join(folder, fmt.tprintf("%s.stderr", label))
+		require(false, command_failure(label, int(state.exit_code), error, stderr_path))
+	}
+
 	os.close(c.output)
 	os.close(c.errors)
 	os.close(c.transcript)
@@ -615,6 +620,25 @@ run :: proc(command: []string, folder, label: string, timeout := 120 * time.Seco
 	child_record(c, int(state.exit_code))
 
 	return strings.clone(string(out[:]))
+}
+
+// The most of a failed command's stderr that command_failure repeats: its end,
+// where a compiler or a test runner says what went wrong.
+COMMAND_FAILURE_STDERR :: 4096
+
+// command_failure says which command failed, how it ended, and the end of what
+// it wrote to stderr_path.
+command_failure :: proc(label: string, exit_code: int, error: os.Error, stderr_path: string) -> string {
+	message := fmt.tprintf("command failed: %s (exit=%d, wait=%v)", label, exit_code, error)
+	data, read := os.read_entire_file(stderr_path, context.temp_allocator)
+
+	if read != nil || len(strings.trim_space(string(data))) == 0 {
+		return message
+	}
+
+	tail := string(data[max(len(data) - COMMAND_FAILURE_STDERR, 0):])
+
+	return fmt.tprintf("%s\n%s", message, strings.trim_right_space(tail))
 }
 
 source_extension :: proc(path: string) -> bool {

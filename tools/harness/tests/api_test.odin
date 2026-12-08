@@ -163,7 +163,8 @@ api_fixture_root :: proc(t: ^testing.T, files: []Fixture_File) -> string {
 
 	for file in files {
 		path := strings.concatenate({root, "/", file.path}, context.temp_allocator)
-		testing.expect(t, os.make_directory_all(path[:strings.last_index_byte(path, '/')]) == nil)
+		made := os.make_directory_all(path[:strings.last_index_byte(path, '/')])
+		testing.expect(t, made == nil || made == .Exist)
 		testing.expect(t, os.write_entire_file(path, transmute([]u8)file.text) == nil)
 	}
 
@@ -624,12 +625,10 @@ api_snapshot_resolves_a_platform_name_by_file_name :: proc(t: ^testing.T) {
 	files := [?]Fixture_File {
 		{"src/fixture.odin", "package fixture\n\nimport cap \"cap\"\n\nmark :: cap.mark\n"},
 		{"src/cap/z_posix.odin", "package cap\n\nmark :: proc(socket: int) {}\n"},
+		{"src/cap/a_stub.odin", "package cap\n\nmark :: proc(_: int) {}\n"},
 	}
 	root := api_fixture_root(t, files[:])
 	defer os.remove_all(root)
-
-	stub := strings.concatenate({root, "/src/cap/a_stub.odin"})
-	testing.expect(t, os.write_entire_file(stub, "package cap\n\nmark :: proc(_: int) {}\n") == nil)
 
 	testing.expect(t, strings.contains(tool.api_snapshot(root), "internal\tmark\ttarget\tproc(_: int)\n"))
 }

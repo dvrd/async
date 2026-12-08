@@ -321,6 +321,8 @@ h3_cost_summary :: proc(report: ^j.Object, plan: ^H3_Cost_Plan) {
 h3_cost_main :: proc() {
 	baseline, candidate, path := option("--baseline"), option("--candidate", SOURCE), option("--report")
 	require(baseline != "" && path != "", "--baseline and --report required")
+	require_library_source("--baseline", baseline)
+	require_library_source("--candidate", candidate)
 	repetitions := int(number("--repetitions", 3))
 	require(repetitions >= 3 && repetitions <= 100, "at least 3 bounded repetitions required")
 
