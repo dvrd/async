@@ -60,7 +60,12 @@ Tcp_Recv_Step :: enum {
 // The receive timeout (SO_RCVTIMEO) expires as EAGAIN, .Would_Block, which
 // is the deadline's and is handled here; .Timeout is ETIMEDOUT, the kernel
 // giving the connection up, and is returned as received.
-tcp_transport_recv_step :: proc(recv_error: net.TCP_Recv_Error, count: int, deadline, now: time.Time) -> Tcp_Recv_Step {
+tcp_transport_recv_step :: proc(
+	recv_error: net.TCP_Recv_Error,
+	count: int,
+	deadline,
+	now: time.Time,
+) -> Tcp_Recv_Step {
 	if recv_error == .Interrupted && count == 0 {
 		return .Retry
 	}
@@ -102,7 +107,8 @@ tcp_transport_read :: proc(data: rawptr, dst: []u8) -> (n: int, err: net.Network
 			// Never a sub-millisecond positive timeout the OS could take for
 			// none at all (an unbounded wait).
 			remaining = max(remaining, time.Millisecond)
-			if option_error := net.set_option(tcp.socket, .Receive_Timeout, remaining); option_error != nil {
+			if option_error := net.set_option(tcp.socket, .Receive_Timeout, remaining);
+			   option_error != nil {
 				ready, wait_error := tcp_transport_wait(tcp.socket, remaining)
 
 				if wait_error != nil {
@@ -149,7 +155,10 @@ tcp_transport_read :: proc(data: rawptr, dst: []u8) -> (n: int, err: net.Network
 // Whether the socket became readable (or failed, or hung up: recv then says
 // which) within timeout, or with no bound when it is zero; an error when it
 // cannot be waited for at all.
-tcp_transport_wait :: proc(socket: net.TCP_Socket, timeout: time.Duration) -> (ready: bool, err: net.Network_Error) {
+tcp_transport_wait :: proc(
+	socket: net.TCP_Socket,
+	timeout: time.Duration,
+) -> (ready: bool, err: net.Network_Error) {
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
 		bound := i32(-1)
 
@@ -200,7 +209,11 @@ tcp_transport_set_write_deadline :: proc(data: rawptr, deadline: time.Time) -> n
 // The timeout deadline calls for, on the socket now: none for the zero
 // deadline, what remains (at least 1 ms) otherwise. A socket that refuses it
 // (EINVAL once reset, on Darwin) keeps the deadline all the same.
-tcp_transport_apply :: proc(tcp: ^net.TCP_Connection, option: net.Socket_Option, deadline: time.Time) {
+tcp_transport_apply :: proc(
+	tcp: ^net.TCP_Connection,
+	option: net.Socket_Option,
+	deadline: time.Time,
+) {
 	when net.TCP_DEADLINES_SUPPORTED {
 		timeout: time.Duration
 		if deadline != (time.Time{}) {
@@ -211,7 +224,10 @@ tcp_transport_apply :: proc(tcp: ^net.TCP_Connection, option: net.Socket_Option,
 	}
 }
 
-tcp_transport_deadline_check :: proc(tcp: ^net.TCP_Connection, deadline: time.Time) -> net.Network_Error {
+tcp_transport_deadline_check :: proc(
+	tcp: ^net.TCP_Connection,
+	deadline: time.Time,
+) -> net.Network_Error {
 	if tcp == nil {
 		return net.Connection_Error.Invalid_Connection
 	}

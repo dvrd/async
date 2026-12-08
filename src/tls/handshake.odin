@@ -152,7 +152,10 @@ handshake_deadline_start_until :: proc(conn: ^Conn, deadline: time.Time) -> (boo
 			// Only the legacy path establishes a relative deadline here.
 			selected = time.time_add(now, timeout)
 		} else if time.diff(now, deadline) <= 0 {
-			return false, handshake_fail(conn, transport.Network_Error(transport.TCP_Recv_Error.Timeout))
+			return false, handshake_fail(
+				conn,
+				transport.Network_Error(transport.TCP_Recv_Error.Timeout),
+			)
 		}
 
 		if err := transport.set_deadline(conn.transport, selected);
@@ -163,7 +166,10 @@ handshake_deadline_start_until :: proc(conn: ^Conn, deadline: time.Time) -> (boo
 
 		if deadline != (time.Time{}) && time.diff(time.now(), selected) <= 0 {
 			transport.set_deadline(conn.transport, {})
-			return false, handshake_fail(conn, transport.Network_Error(transport.TCP_Recv_Error.Timeout))
+			return false, handshake_fail(
+				conn,
+				transport.Network_Error(transport.TCP_Recv_Error.Timeout),
+			)
 		}
 
 		deadlines_set = true
@@ -254,12 +260,20 @@ engine_handshake_server_flight_verify :: proc(conn: ^Conn, flight: []u8) -> Erro
 	}
 
 	if conn.upstream_client {
-		if check_error := socket_encrypted_extensions_check(encrypted_extensions, conn.config.server_name, conn.config.next_protos); check_error != nil {
+		if check_error := socket_encrypted_extensions_check(
+			encrypted_extensions,
+			conn.config.server_name,
+			conn.config.next_protos,
+		);
+		   check_error != nil {
 			return handshake_fail(conn, check_error)
 		}
 	}
 
-	allow_early := conn.early_offered && conn.config.early_data != nil && conn.config.early_data.allow != nil
+	allow_early :=
+		conn.early_offered &&
+		conn.config.early_data != nil &&
+		conn.config.early_data.allow != nil
 	selected, early_accepted, extension_error := encrypted_extensions_decode(
 		encrypted_extensions,
 		conn.config.server_name,
@@ -288,7 +302,8 @@ engine_handshake_server_flight_verify :: proc(conn: ^Conn, flight: []u8) -> Erro
 		return handshake_fail(conn, .Unsolicited_Extension)
 	}
 
-	// RFC 8446 section 4.2.10: 0-RTT needs the ALPN of the ticket; a 1-RTT resumption may select another.
+	// RFC 8446 section 4.2.10: 0-RTT needs the ALPN of the ticket; a 1-RTT resumption may select
+	// another.
 	if early_accepted && string(selected) != string(bound_session.alpn[:bound_session.alpn_len]) {
 		return handshake_fail(conn, .Malformed_Message)
 	}
@@ -315,7 +330,10 @@ engine_handshake_server_flight_verify :: proc(conn: ^Conn, flight: []u8) -> Erro
 				}
 
 				conn.client_auth_requested = true
-				conn.client_auth_context_size = copy(conn.client_auth_context[:], request[5:][:request[4]])
+				conn.client_auth_context_size = copy(
+					conn.client_auth_context[:],
+					request[5:][:request[4]],
+				)
 			} else if e = client_auth_request_decode(conn, request); e != nil {
 				return handshake_fail(conn, e)
 			}
@@ -323,12 +341,14 @@ engine_handshake_server_flight_verify :: proc(conn: ^Conn, flight: []u8) -> Erro
 			transcript_update(&transcript, request)
 		}
 
-		if cert_error := handshake_flight_certificates_verify(conn, flight, &at, &transcript); cert_error != nil {
+		if cert_error := handshake_flight_certificates_verify(conn, flight, &at, &transcript);
+		   cert_error != nil {
 			return cert_error
 		}
 	}
 
-	if finished_error := handshake_flight_finished_verify(conn, flight, &at, &transcript); finished_error != nil {
+	if finished_error := handshake_flight_finished_verify(conn, flight, &at, &transcript);
+	   finished_error != nil {
 		return finished_error
 	}
 
@@ -386,7 +406,13 @@ handshake_flight_certificates_verify :: proc(
 			if usage := leaf_signature_usage(&certs); usage != nil {
 				err = usage
 			} else {
-				err = verify_server_chain(&certs, conn.config.server_name, conn.config.root_cas, time.now(), conn.allocator)
+				err = verify_server_chain(
+					&certs,
+					conn.config.server_name,
+					conn.config.root_cas,
+					time.now(),
+					conn.allocator,
+				)
 			}
 
 		} else {
@@ -493,7 +519,12 @@ handshake_client_finished_encode :: proc(
 	digest_size := hash.DIGEST_SIZES[conn.secrets.hash]
 	client_finished := storage[:4 + digest_size]
 	finished_header_encode(client_finished, digest_size)
-	derive_connection_finished(&conn.secrets, &conn.server_finished_transcript, client_finished[4:], true)
+	derive_connection_finished(
+		&conn.secrets,
+		&conn.server_finished_transcript,
+		client_finished[4:],
+		true,
+	)
 
 	through_finished := conn.server_finished_transcript
 	transcript_update(&through_finished, client_finished)
@@ -537,9 +568,9 @@ handshake_end_of_early_data_encode :: proc(conn: ^Conn, wire: []u8) -> (int, Err
 	// a retry, so the early secret binds that ClientHello.
 	psk := handshake_selected_psk(conn, conn.psk_selected)
 
-	if len(psk) != 32 || conn.retry_client_hello_size != 0 || !conn.have_server_finished_transcript {
-		return 0, handshake_fail(conn, .Invalid_State)
-	}
+	if len(psk) != 32 { return 0, handshake_fail(conn, .Invalid_State) }
+	if conn.retry_client_hello_size != 0 { return 0, handshake_fail(conn, .Invalid_State) }
+	if !conn.have_server_finished_transcript { return 0, handshake_fail(conn, .Invalid_State) }
 
 	bound: Session
 	bound.usable = true
@@ -596,7 +627,8 @@ handshake_client_finished_send :: proc(conn: ^Conn) -> Error {
 	}
 
 	if early_end_size > 0 {
-		if _, write_error := transport.write_all(conn.transport, early_end[:early_end_size]); write_error != nil {
+		if _, write_error := transport.write_all(conn.transport, early_end[:early_end_size]);
+		   write_error != nil {
 			return handshake_fail(conn, write_error)
 		}
 	}
@@ -604,7 +636,12 @@ handshake_client_finished_send :: proc(conn: ^Conn) -> Error {
 	for conn.client_auth_offset < len(conn.client_auth_flight) {
 		at := conn.client_auth_offset
 		end := min(len(conn.client_auth_flight), at + MAX_PLAINTEXT_SIZE)
-		n, e := engine_record_seal(&conn.handshake_send, wire[:], .Handshake, conn.client_auth_flight[at:end])
+		n, e := engine_record_seal(
+			&conn.handshake_send,
+			wire[:],
+			.Handshake,
+			conn.client_auth_flight[at:end],
+		)
 
 		if e != nil {
 			return handshake_fail(conn, .Seal_Failed)
@@ -710,7 +747,12 @@ handshake_alert_stage :: proc(conn: ^Conn, err: Error) {
 	content := [2]u8{ u8(alert_to_level(description)), u8(description) }
 
 	if conn.handshake_send.initialized && !plaintext {
-		size, seal_error := engine_record_seal(&conn.handshake_send, conn.alert_wire[:], .Alert, content[:])
+		size, seal_error := engine_record_seal(
+			&conn.handshake_send,
+			conn.alert_wire[:],
+			.Alert,
+			content[:],
+		)
 
 		if seal_error == nil {
 			conn.alert_size = size
@@ -720,7 +762,12 @@ handshake_alert_stage :: proc(conn: ^Conn, err: Error) {
 	}
 
 	if conn.tls12.send.initialized {
-		size, seal_error := tls12_record_seal(&conn.tls12.send, conn.alert_wire[:], .Alert, content[:])
+		size, seal_error := tls12_record_seal(
+			&conn.tls12.send,
+			conn.alert_wire[:],
+			.Alert,
+			content[:],
+		)
 
 		if seal_error == nil {
 			conn.alert_size = size
@@ -729,7 +776,9 @@ handshake_alert_stage :: proc(conn: ^Conn, err: Error) {
 		return
 	}
 
-	header := record_header_encode({ content_type = .Alert, legacy_version = LEGACY_TLS_1_2, length = len(content) })
+	header := record_header_encode(
+		{ content_type = .Alert, legacy_version = LEGACY_TLS_1_2, length = len(content) },
+	)
 	copy(conn.alert_wire[:], header[:])
 	copy(conn.alert_wire[RECORD_HEADER_SIZE:], content[:])
 	conn.alert_size = RECORD_HEADER_SIZE + len(content)
@@ -748,7 +797,14 @@ handshake_alert_flush :: proc(conn: ^Conn) {
 // ChangeCipherSpec of middlebox compatibility mode (RFC 8446 appendix D.4),
 // which a ClientHello with a legacy session id turns on: sent once,
 // immediately before the client's encrypted flight.
-CHANGE_CIPHER_SPEC_RECORD :: [RECORD_HEADER_SIZE + 1]u8{ u8(TLS_Content_Type.Change_Cipher_Spec), 3, 3, 0, 1, 1 }
+CHANGE_CIPHER_SPEC_RECORD :: [RECORD_HEADER_SIZE + 1]u8{
+	u8(TLS_Content_Type.Change_Cipher_Spec),
+	3,
+	3,
+	0,
+	1,
+	1,
+}
 
 // Writes the compatibility ChangeCipherSpec to dst when the offer of conn
 // owes one; returns the bytes written.
@@ -958,7 +1014,13 @@ engine_client_hello_prepare :: proc(conn: ^Conn) -> Error {
 		// Opt-in is the policy. Resumption alone does not install 0-RTT keys.
 		early := conn.config.early_data != nil && conn.config.early_data.allow != nil &&
 			chosen.saw_early_data && chosen.early_data_max > 0
-		bound, offered := resumption_client_hello_offer(conn.client_hello[:], size, chosen, time.now(), early)
+		bound, offered := resumption_client_hello_offer(
+			conn.client_hello[:],
+			size,
+			chosen,
+			time.now(),
+			early,
+		)
 
 		if !offered {
 			return client_hello_fail(conn, .Destination_Undersized)
@@ -975,9 +1037,20 @@ engine_client_hello_prepare :: proc(conn: ^Conn) -> Error {
  } else if conn.config.remember_tickets {
   // Advertise psk_dhe_ke on the initial full handshake too; independent
   // servers otherwise correctly decline to issue any resumption tickets.
-  layout,valid:=client_hello_layout_decode(conn.client_hello[:size]);if !valid||size+6>len(conn.client_hello) { return client_hello_fail(conn,.Destination_Undersized) }
-  at:=size;resumption_put_u16(conn.client_hello[:],&at,EXTENSION_PSK_MODES);resumption_put_u16(conn.client_hello[:],&at,2);conn.client_hello[at],conn.client_hello[at+1]=1,PSK_DHE_KE;size=at+2
-  retry_put_u24(conn.client_hello[:],1,size-4);retry_put_u16(conn.client_hello[:],layout.extensions_length_offset,u16(layout.extensions_size+6))
+  layout,valid:=
+	client_hello_layout_decode(conn.client_hello[:size]);if !valid||
+	size+6>len(conn.client_hello) { return client_hello_fail(conn,.Destination_Undersized) }
+  at:= size;resumption_put_u16(
+	conn.client_hello[:],
+	&at,
+	EXTENSION_PSK_MODES,
+);resumption_put_u16(conn.client_hello[:], &at,
+	2);conn.client_hello[at],conn.client_hello[at+1]=1,PSK_DHE_KE;size=at+2
+  retry_put_u24(
+	conn.client_hello[:],
+	1,
+	size-4,
+);retry_put_u16(conn.client_hello[:],layout.extensions_length_offset,u16(layout.extensions_size+6))
  }
 
  conn.client_hello_size = size
@@ -1000,7 +1073,12 @@ client_hello_offer_encode :: proc(conn: ^Conn, hello: ^Client_Hello) -> (int, Er
 	}
 
 	client_key_share_bytes(&conn.ephemeral, .X25519, hello.x25519_public_key[:])
-	return compatible_client_hello_encode(conn.client_hello[:], hello^, !conn.tls13_only, handshake_session_id(conn))
+	return compatible_client_hello_encode(
+		conn.client_hello[:],
+		hello^,
+		!conn.tls13_only,
+		handshake_session_id(conn),
+	)
 }
 
 // The legacy session id the ClientHello of conn carried.
@@ -1095,7 +1173,9 @@ server_hello_read :: proc(conn: ^Conn) -> Error {
 	}
 
 	// Only the Compatible offer carries the TLS 1.2 suites.
-	if conn.config.offer == .Compatible && !conn.tls13_only && tls12_server_hello_selected(message[:received]) {
+	if conn.config.offer == .Compatible &&
+	   !conn.tls13_only &&
+	   tls12_server_hello_selected(message[:received]) {
 		return tls12_server_hello_accept(conn, message[:received])
 	}
 
@@ -1267,15 +1347,26 @@ server_hello_message_read :: proc(conn: ^Conn, message: []u8) -> (int, Error) {
 				return 0, .Too_Many_Change_Cipher_Specs
 			}
 
-			if ccs_error := server_hello_ccs_validate(body, &conn.ignored_ccs); ccs_error != nil do return 0, ccs_error
+			if ccs_error := server_hello_ccs_validate(body, &conn.ignored_ccs);
+			   ccs_error != nil {
+				return 0, ccs_error
+			}
+
 			continue
 		case .Handshake:
-			complete, consumed, append_error := server_hello_consume(message, body, &received, server_hello_cap(conn))
+			complete, consumed, append_error := server_hello_consume(
+				message,
+				body,
+				&received,
+				server_hello_cap(conn),
+			)
 
 			if append_error != nil do return 0, append_error
 			if !complete do continue
 			if consumed < len(body) {
-				if hello_is_retry(message[:received]) || !tls12_server_hello_selected(message[:received]) {
+				if hello_is_retry(message[:received]) { return 0, .Server_Hello_Unaligned }
+
+				if !tls12_server_hello_selected(message[:received]) {
 					return 0, .Server_Hello_Unaligned
 				}
 
@@ -1356,7 +1447,10 @@ server_hello_accept :: proc(conn: ^Conn, message: []u8) -> Error {
 	// itself, not merely one of the same hash (TLS_AES_128_GCM_SHA256 and
 	// TLS_CHACHA20_POLY1305_SHA256 share SHA-256).
 	if conn.retry_transcript_size != 0 &&
-	   parameters.cipher_suite != client_hello_retry_suite(conn.retry_transcript[conn.retry_message_hash_size:conn.retry_transcript_size]) {
+	parameters.cipher_suite !=
+		client_hello_retry_suite(
+			conn.retry_transcript[conn.retry_message_hash_size:conn.retry_transcript_size],
+		) {
 		return server_hello_fail(conn, .Unoffered_Cipher)
 	}
 
@@ -1504,7 +1598,16 @@ client_handshake_secrets_install :: proc(conn: ^Conn) {
 		client_random = conn.client_hello[CLIENT_HELLO_RANDOM_OFFSET:][:RANDOM_SIZE]
 	}
 
-	init_connection_secrets(&conn.secrets, &conn.keys, &transcript, CIPHER_SUITE_AEAD[suite], true, conn.allocator, client_random, logger)
+	init_connection_secrets(
+		&conn.secrets,
+		&conn.keys,
+		&transcript,
+		CIPHER_SUITE_AEAD[suite],
+		true,
+		conn.allocator,
+		client_random,
+		logger,
+	)
 
 	record_protection_init(&conn.handshake_send, &conn.secrets.client_aead)
 	record_protection_init(&conn.handshake_receive, &conn.secrets.server_aead)
@@ -1608,7 +1711,11 @@ hello_retry_request_decode :: proc(
 	return hello_retry_extensions_decode(wire, at + 5, retry_groups)
 }
 
-hello_retry_extensions_decode :: proc(wire: []u8, extensions_at: int = 44, retry_groups: []Named_Group = nil) -> (cookie: []u8, err: Error) {
+hello_retry_extensions_decode :: proc(
+	wire: []u8,
+	extensions_at: int = 44,
+	retry_groups: []Named_Group = nil,
+) -> (cookie: []u8, err: Error) {
 	version_seen, cookie_seen, group_seen: bool
 	at := extensions_at
 
@@ -1730,7 +1837,9 @@ client_hello_retry_groups :: proc(hello: []u8, dst: []Named_Group) -> []Named_Gr
 			continue
 		}
 
-		for share := shares_at + 6; share + 4 <= shares_end; share += 4 + int(hello_u16(hello, share + 2)) {
+		for share := shares_at + 6;
+		    share + 4 <= shares_end;
+		    share += 4 + int(hello_u16(hello, share + 2)) {
 			if Named_Group(hello_u16(hello, share)) == group {
 				continue outer
 			}
@@ -1900,7 +2009,11 @@ client_hello_retry_prepare :: proc(conn: ^Conn, retry: []u8, cookie: []u8) -> Er
 	if insert > 0 {
 		at := len(base)
 		retry_put_u24(conn.retry_client_hello[:], 1, new_size - 4)
-		retry_put_u16(conn.retry_client_hello[:], layout.extensions_length_offset, u16(extensions_size))
+		retry_put_u16(
+			conn.retry_client_hello[:],
+			layout.extensions_length_offset,
+			u16(extensions_size),
+		)
 		retry_put_u16(conn.retry_client_hello[:], at, RETRY_COOKIE_EXTENSION)
 		retry_put_u16(conn.retry_client_hello[:], at + 2, u16(2 + len(cookie)))
 		retry_put_u16(conn.retry_client_hello[:], at + 4, u16(len(cookie)))
@@ -1950,7 +2063,11 @@ client_hello_key_share_replace :: proc(
 		w += copy(dst[w:], share)
 		w += copy(dst[w:], hello[at + 4 + size:])
 		retry_put_u24(dst, 1, w - 4)
-		retry_put_u16(dst, layout.extensions_length_offset, u16(layout.extensions_size - size + 2 + entry))
+		retry_put_u16(
+			dst,
+			layout.extensions_length_offset,
+			u16(layout.extensions_size - size + 2 + entry),
+		)
 		return w, true
 	}
 
@@ -2124,7 +2241,11 @@ handshake_record_wire_read :: proc(
 		return {}, received, decode_err
 	}
 
-	if validation_error := handshake_record_header_validate(conn, decoded); validation_error != nil do return {}, received, validation_error
+	if validation_error := handshake_record_header_validate(conn, decoded);
+	   validation_error != nil {
+		return {}, received, validation_error
+	}
+
 	body_count, body_err := transport.read_exact(
 		conn.transport,
 		wire[RECORD_HEADER_SIZE:][:cast(int)decoded.length],
@@ -2309,7 +2430,8 @@ async_handshake_drive :: proc(conn: ^Async_Conn) {
 
 	if p.phase == .Server_Finished_Received {
 		if !conn.finishing {
-			if err := engine_handshake_server_flight_verify(p, conn.flight[:conn.flight_used]); err != nil {
+			if err := engine_handshake_server_flight_verify(p, conn.flight[:conn.flight_used]);
+			   err != nil {
 				async_handshake_fail(conn, err)
 				return
 			}
@@ -2321,7 +2443,10 @@ async_handshake_drive :: proc(conn: ^Async_Conn) {
 
 			if p.early_accepted {
 				prefix := handshake_ccs_encode(p, conn.tx_wire[:])
-				size, early_end_error := handshake_end_of_early_data_encode(p, conn.tx_wire[prefix:])
+				size, early_end_error := handshake_end_of_early_data_encode(
+					p,
+					conn.tx_wire[prefix:],
+				)
 
 				if early_end_error != nil {
 					async_handshake_fail(conn, early_end_error)
@@ -2350,7 +2475,12 @@ async_handshake_drive :: proc(conn: ^Async_Conn) {
 			at := p.client_auth_offset
 			end := min(len(p.client_auth_flight), at + MAX_PLAINTEXT_SIZE)
 			prefix := handshake_ccs_encode(p, conn.tx_wire[:])
-			n, e := engine_record_seal(&p.handshake_send, conn.tx_wire[prefix:], .Handshake, p.client_auth_flight[at:end])
+			n, e := engine_record_seal(
+				&p.handshake_send,
+				conn.tx_wire[prefix:],
+				.Handshake,
+				p.client_auth_flight[at:end],
+			)
 
 			if e != nil {
 				async_handshake_fail(conn, .Seal_Failed)
@@ -2792,7 +2922,14 @@ authentication_signature_check :: proc(
 			valid = rsa.verify_pkcs1(&pub, algorithm, signed, signature)
 		} else {
 			// TLS requires MGF1 with the same hash and a digest-sized salt.
-			valid = rsa.verify_pss(&pub, algorithm, hash.DIGEST_SIZES[algorithm], signed, signature, mgf1_algo = algorithm)
+			valid = rsa.verify_pss(
+				&pub,
+				algorithm,
+				hash.DIGEST_SIZES[algorithm],
+				signed,
+				signature,
+				mgf1_algo = algorithm,
+			)
 		}
 	case:
 		return false, .Unsupported_Signature_Scheme
@@ -2947,7 +3084,8 @@ client_auth_config_valid :: proc(config: ^Client_Auth_Config) -> bool {
 		return true
 	}
 
-	if config.client_auth != .Verify_Client_Cert_If_Given && config.client_auth != .Require_And_Verify_Client_Cert {
+	if config.client_auth != .Verify_Client_Cert_If_Given &&
+	   config.client_auth != .Require_And_Verify_Client_Cert {
 		return false
 	}
 
@@ -2969,9 +3107,10 @@ Client_Certificate_Request :: struct {
 
 client_certificate_request_schemes :: proc(message: []u8) -> (Client_Certificate_Request, Error) {
 	request: Client_Certificate_Request
-	if len(message) < 11 || message[0] != 13 || handshake_body_size(message) + 4 != len(message) || message[4] != 0 {
-		return {}, .Malformed_Message
-	}
+	if len(message) < 11 { return {}, .Malformed_Message }
+	if message[0] != 13 { return {}, .Malformed_Message }
+	if handshake_body_size(message) + 4 != len(message) { return {}, .Malformed_Message }
+	if message[4] != 0 { return {}, .Malformed_Message }
 
 	if int(authentication_u16(message, 5)) != len(message) - 7 {
 		return {}, .Malformed_Message
@@ -3007,7 +3146,10 @@ client_certificate_request_schemes :: proc(message: []u8) -> (Client_Certificate
 				return {}, .Malformed_Message
 			}
 
-			request.count = certificate_request_schemes_keep(&request.schemes, message[at + 2:at + n])
+			request.count = certificate_request_schemes_keep(
+				&request.schemes,
+				message[at + 2:at + n],
+			)
 			have = true
 		}
 
@@ -3140,7 +3282,12 @@ client_certificates_flight :: proc(
 	[]u8,
 	Error,
 ) {
-	cert, lease, credential, e := client_certificate_pin(certificates, get_client_certificate, user, schemes)
+	cert, lease, credential, e := client_certificate_pin(
+		certificates,
+		get_client_certificate,
+		user,
+		schemes,
+	)
 
 	if e != nil {
 		return nil, .Authentication_Failed
@@ -3241,7 +3388,11 @@ client_authentication_flight :: proc(
 	if count > 0 {
 		digest_storage: [MAX_TRANSCRIPT_HASH_SIZE]u8
 		signed_storage: [MAX_CERTIFICATE_VERIFY_INPUT_SIZE]u8
-		signed := certificate_verify_content(signed_storage[:], transcript_hash(transcript, digest_storage[:]), false)
+		signed := certificate_verify_content(
+			signed_storage[:],
+			transcript_hash(transcript, digest_storage[:]),
+			false,
+		)
 		selected := credential_signature_scheme(credential)
 		n, e := credential_sign_sha256(credential, selected, signed, flight[at + 8:])
 
@@ -3251,7 +3402,9 @@ client_authentication_flight :: proc(
 
 		flight[at] = 15
 		server_flight_put24(flight[at + 1:at + 4], 4 + n)
-		flight[at + 4], flight[at + 5], flight[at + 6], flight[at + 7] = u8(scheme >> 8), u8(scheme), u8(n >> 8), u8(n)
+		flight[at + 4], flight[at + 5], flight[at + 6], flight[at + 7] = u8(
+			scheme >> 8,
+		), u8(scheme), u8(n >> 8), u8(n)
 		transcript_update(transcript, flight[at:at + 8 + n])
 		at += 8 + n
 	}

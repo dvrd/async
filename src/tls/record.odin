@@ -90,7 +90,17 @@ record_header_decode :: proc(data: [5]u8) -> (header: Record_Header, error: Erro
 // is below 0x40.
 record_header_looks_like_http :: proc(data: [5]u8) -> bool {
 	bytes := data
-	methods := [?]string{ "GET ", "PUT ", "HEAD ", "POST ", "PATCH", "TRACE", "DELET", "OPTIO", "CONNE" }
+	methods := [?]string{
+		"GET ",
+		"PUT ",
+		"HEAD ",
+		"POST ",
+		"PATCH",
+		"TRACE",
+		"DELET",
+		"OPTIO",
+		"CONNE",
+	}
 
 	for method in methods {
 		if string(bytes[:len(method)]) == method {
@@ -241,7 +251,11 @@ record_protection_init :: proc {
 
 // Derives the key and IV of one traffic secret of suite with upstream's
 // update_connection_aead and installs them at sequence zero.
-record_protection_init_secret :: proc(state: ^Record_Protection, suite: Cipher_Suite, traffic_secret: []u8) {
+record_protection_init_secret :: proc(
+	state: ^Record_Protection,
+	suite: Cipher_Suite,
+	traffic_secret: []u8,
+) {
 	if state == nil {
 		return
 	}
@@ -646,7 +660,11 @@ async_receive_record :: proc(conn: ^Async_Conn, deadline: time.Time) -> (Record_
 		copy(header_bytes[:], conn.rx_wire[:RECORD_HEADER_SIZE])
 		header, _ := record_header_decode(header_bytes)
 		// Full-record bytes win transient timeout/cancellation errors.
-		if conn.rx_error == transport.Connection_Error.Cancelled || conn.rx_error == transport.TCP_Recv_Error.Timeout do conn.rx_error = nil
+		if conn.rx_error == transport.Connection_Error.Cancelled ||
+		   conn.rx_error == transport.TCP_Recv_Error.Timeout {
+			conn.rx_error = nil
+		}
+
 		return header, true
 	}
 
@@ -654,7 +672,10 @@ async_receive_record :: proc(conn: ^Async_Conn, deadline: time.Time) -> (Record_
 		error := conn.rx_error
 
 		if conn.protocol.phase == .Established &&
-		   (error == transport.Connection_Error.Cancelled || error == transport.TCP_Recv_Error.Timeout) {
+		   (
+			error == transport.Connection_Error.Cancelled ||
+				error == transport.TCP_Recv_Error.Timeout
+		) {
 			conn.rx_error = nil
 			async_emit(conn, .Read, error)
 		} else {
@@ -686,7 +707,12 @@ async_send_start :: proc(
 	deadline: time.Time,
 ) {
 	conn.tx_kind, conn.tx_size = kind, size
-	error := transport.async_write(conn.transport, &conn.tx, conn.tx_wire[:size], deadline_tick(deadline))
+	error := transport.async_write(
+		conn.transport,
+		&conn.tx,
+		conn.tx_wire[:size],
+		deadline_tick(deadline),
+	)
 
 	if error != nil {
 		conn.tx.result = {
@@ -709,7 +735,12 @@ async_send_process :: proc(conn: ^Async_Conn) {
 	conn.tx_kind = .None
 	error := conn.tx.result.err
 
-	if conn.tx.result.count == conn.tx_size && (error == transport.Connection_Error.Cancelled || error == transport.TCP_Send_Error.Timeout) do error = nil
+	if conn.tx.result.count == conn.tx_size &&
+	   (error == transport.Connection_Error.Cancelled ||
+	       error == transport.TCP_Send_Error.Timeout) {
+		error = nil
+	}
+
 	if conn.tx.result.count != conn.tx_size || error != nil {
 		if error == nil do error = transport.TCP_Send_Error.Unknown
 		if kind == .Notify do conn.close_error = error
@@ -732,7 +763,8 @@ async_send_process :: proc(conn: ^Async_Conn) {
 	case .Hello, .Retry:
 		conn.protocol.phase = .Awaiting_Server_Hello
 	case .Finished:
-		if activation_error := handshake_application_activate(&conn.protocol, false); activation_error != nil {
+		if activation_error := handshake_application_activate(&conn.protocol, false);
+		   activation_error != nil {
 			async_terminal(conn, transport.Connection_Error.Protocol_Failed, activation_error)
 			return
 		}
@@ -808,7 +840,13 @@ engine_hkdf_expand_label :: proc(
 
 // Every internal call uses secrets sized by their hash and known TLS labels,
 // so label validation cannot fail unless this code is changed.
-schedule_expand :: proc(algorithm: hash.Algorithm, secret: []u8, label: string, context_bytes, dst: []u8) {
+schedule_expand :: proc(
+	algorithm: hash.Algorithm,
+	secret: []u8,
+	label: string,
+	context_bytes,
+	dst: []u8,
+) {
 	err := engine_hkdf_expand_label(secret, label, context_bytes, dst, algorithm)
 	assert(err == nil, "invalid internal TLS HKDF parameters")
 }
@@ -831,7 +869,12 @@ schedule_init :: proc(keys: ^Handshake_Keys, algorithm: hash.Algorithm, psk: []u
 }
 
 // Derive-Secret(stage secret, label, transcript) for a transcript digest.
-schedule_derive_secret :: proc(keys: ^Handshake_Keys, label: string, transcript_digest: []u8, dst: []u8) {
+schedule_derive_secret :: proc(
+	keys: ^Handshake_Keys,
+	label: string,
+	transcript_digest: []u8,
+	dst: []u8,
+) {
 	schedule_expand(keys.hash, schedule_secret(keys), label, transcript_digest, dst)
 }
 
@@ -849,7 +892,12 @@ schedule_finished_mac :: proc(algorithm: hash.Algorithm, base_key, transcript_di
 // Loads one traffic secret of suite into the role's slot of scratch secrets,
 // so upstream's per-direction derivations can run on a secret that was
 // exported, stored or received as an event.
-schedule_load_secret :: proc(secrets: ^Connection_Secrets, suite: Cipher_Suite, traffic_secret: []u8, is_client: bool) {
+schedule_load_secret :: proc(
+	secrets: ^Connection_Secrets,
+	suite: Cipher_Suite,
+	traffic_secret: []u8,
+	is_client: bool,
+) {
 	secrets.hash = CIPHER_SUITE_HASH[suite]
 	secrets.aead = CIPHER_SUITE_AEAD[suite]
 	secrets.is_client = is_client
@@ -971,7 +1019,10 @@ Application_Secrets :: struct {
 
 // RFC 8446 section 4.4.4. transcript_hash excludes the Finished being
 // generated/verified, but includes all preceding handshake message headers.
-finished_verify_data :: proc(traffic_secret: [32]u8, transcript_hash: [32]u8) -> (verify_data: [32]u8) {
+finished_verify_data :: proc(
+	traffic_secret: [32]u8,
+	transcript_hash: [32]u8,
+) -> (verify_data: [32]u8) {
 	secret := traffic_secret
 	defer crypto.zero_explicit(&secret, size_of(secret))
 
@@ -1102,7 +1153,10 @@ Handshake_Transcript :: hash.Context
 // The largest transcript hash and traffic secret of a TLS 1.3 suite (SHA-384).
 MAX_TRANSCRIPT_HASH_SIZE :: 48
 MAX_MESSAGE_HASH_SIZE :: 4 + MAX_TRANSCRIPT_HASH_SIZE
-MAX_CERTIFICATE_VERIFY_INPUT_SIZE :: 64 + len(SERVER_CERTIFICATE_VERIFY_CONTEXT) + 1 + MAX_TRANSCRIPT_HASH_SIZE
+MAX_CERTIFICATE_VERIFY_INPUT_SIZE :: 64 +
+	len(SERVER_CERTIFICATE_VERIFY_CONTEXT) +
+	1 +
+	MAX_TRANSCRIPT_HASH_SIZE
 
 transcript_init :: proc(t: ^Handshake_Transcript, algorithm: hash.Algorithm = .SHA256) {
 	hash.init(t, algorithm)
@@ -1190,7 +1244,10 @@ certificate_verify_content :: proc(dst: []u8, transcript_hash: []u8, server: boo
 }
 
 // SHA-256 transcript form of certificate_verify_content.
-certificate_verify_input :: proc(digest: [32]u8, server: bool) -> (signed: [64 + len(SERVER_CERTIFICATE_VERIFY_CONTEXT) + 1 + 32]u8) {
+certificate_verify_input :: proc(
+	digest: [32]u8,
+	server: bool,
+) -> (signed: [64 + len(SERVER_CERTIFICATE_VERIFY_CONTEXT) + 1 + 32]u8) {
 	local := digest
 	certificate_verify_content(signed[:], local[:], server)
 	return

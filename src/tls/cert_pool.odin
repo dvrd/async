@@ -177,7 +177,10 @@ engine_cert_pool_parse :: proc(
 
 // The file's bundle, added with the pool's allocator, or context.allocator
 // for a pool that holds none yet.
-engine_cert_pool_load_file :: proc(pool: ^Cert_Pool, path: string) -> (added: bool, failure: Error) {
+engine_cert_pool_load_file :: proc(
+	pool: ^Cert_Pool,
+	path: string,
+) -> (added: bool, failure: Error) {
 	if pool == nil {
 		return false, .Invalid_State
 	}
@@ -561,7 +564,11 @@ Trust roots behind the package's `Error`.
 // malformed bundle (pem.Error, x509.Error), a bound (Limit_Exceeded) or the
 // pool's state, and a bundle that fails adds none of its certificates.
 @(require_results)
-cert_pool_parse :: proc(pool: ^Cert_Pool, data: []u8, allocator := context.allocator) -> (added: bool, failure: Error) {
+cert_pool_parse :: proc(
+	pool: ^Cert_Pool,
+	data: []u8,
+	allocator := context.allocator,
+) -> (added: bool, failure: Error) {
 	added, failure = engine_cert_pool_parse(pool, data, allocator)
 	return added, root_error(failure)
 }

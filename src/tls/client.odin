@@ -555,28 +555,28 @@ Async_Conn :: struct {
 	// receive side still works; nothing is sent again (see async_write_terminal).
 	write_failure:                                                     trans.Network_Error,
 	// The first failure of either kind.
-	io_error:                                                          Error,
-	close_error:                                                       trans.Network_Error,
-	handshake_op:                                                      ^Async_Handshake_Operation,
-	handshake_deadline:                                                time.Time,
-	flight:                                                            []u8,
-	flight_used:                                                       int,
-	hello:                                                             [MAX_SERVER_HELLO_MESSAGE_SIZE]u8,
-	hello_used, ignored_ccs:                                           int,
-	finishing:                                                         bool,
-	read_op, write_op, close_op:                                       ^trans.Async_Operation,
-	read_buffer, write_buffer:                                         []u8,
-	read_deadline, write_deadline:                                     time.Time,
-	read_cancel, write_cancel:                                         bool,
-	rx, tx, shutdown:                                                  trans.Async_Operation,
-	rx_wire:                                                           [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8,
-	rx_plain:                                                          [MAX_CIPHERTEXT_SIZE]u8,
-	rx_used, rx_expected:                                              int,
-	rx_error:                                                          trans.Network_Error,
-	tx_wire:                                                           [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8,
-	tx_size, tx_plain_count:                                           int,
-	tx_kind:                                                           Async_Send_Kind,
-	tx_done:                                                           bool,
+	io_error:                      Error,
+	close_error:                   trans.Network_Error,
+	handshake_op:                  ^Async_Handshake_Operation,
+	handshake_deadline:            time.Time,
+	flight:                        []u8,
+	flight_used:                   int,
+	hello:                         [MAX_SERVER_HELLO_MESSAGE_SIZE]u8,
+	hello_used, ignored_ccs:       int,
+	finishing:                     bool,
+	read_op, write_op, close_op:   ^trans.Async_Operation,
+	read_buffer, write_buffer:     []u8,
+	read_deadline, write_deadline: time.Time,
+	read_cancel, write_cancel:     bool,
+	rx, tx, shutdown:              trans.Async_Operation,
+	rx_wire:                       [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8,
+	rx_plain:                      [MAX_CIPHERTEXT_SIZE]u8,
+	rx_used, rx_expected:          int,
+	rx_error:                      trans.Network_Error,
+	tx_wire:                       [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8,
+	tx_size, tx_plain_count:       int,
+	tx_kind:                       Async_Send_Kind,
+	tx_done:                       bool,
 	// Records in a row that delivered no plaintext: empty application_data,
 	// warning alerts and post-handshake messages. A data record resets it;
 	// past MAX_NON_APPLICATION_RECORDS the read fails with No_Progress, as
@@ -614,7 +614,10 @@ engine_async_client :: proc(
 ) -> Client_Error {
 	if conn == nil do return .Nil_Connection
 	if conn.initialized do return .Already_Initialized
-	if underlying.submit == nil || underlying.cancel == nil || executor.schedule == nil do return .Invalid_Transport
+	if underlying.submit == nil { return .Invalid_Transport }
+	if underlying.cancel == nil { return .Invalid_Transport }
+	if executor.schedule == nil { return .Invalid_Transport }
+
 	settings, roots, trust_error := client_trust(config, allocator)
 
 	if trust_error != .None do return trust_error
@@ -666,14 +669,22 @@ engine_async_handshake :: proc(
 	if op == nil || op.callback == nil do return trans.Connection_Error.Invalid_Operation
 	if conn.closing || conn.transport_closed do return trans.Connection_Error.Closed
 	if op.pending || conn.handshake_op != nil do return trans.Connection_Error.Operation_Pending
-	if conn.protocol.phase != .Handshake_Pending && conn.protocol.phase != .Established do return trans.Connection_Error.Protocol_Failed
+	if conn.protocol.phase != .Handshake_Pending &&
+	   conn.protocol.phase != .Established {
+		return trans.Connection_Error.Protocol_Failed
+	}
+
 	op.pending, op.err, op.result = true, {}, {}
 	conn.handshake_op = op
 	timeout := conn.protocol.config.handshake_timeout
 
 	if timeout == 0 do timeout = 10 * time.Second
 	conn.handshake_deadline = time.time_add(time.now(), timeout)
-	if deadline != (time.Time{}) && time.diff(deadline, conn.handshake_deadline) > 0 do conn.handshake_deadline = deadline
+	if deadline != (time.Time{}) &&
+	   time.diff(deadline, conn.handshake_deadline) > 0 {
+		conn.handshake_deadline = deadline
+	}
+
 	async_queue(conn)
 	return {}
 }
@@ -709,7 +720,9 @@ async_submit :: proc(
 	// A failure is reported to later reads and writes even once the transport
 	// has closed: a read that took the last buffered plaintext learns why here.
 	if kind != .Close && !conn.closing && conn.failure != nil do return conn.failure
-	if conn.closing || conn.transport_closed && kind != .Close do return trans.Connection_Error.Closed
+	if conn.closing { return trans.Connection_Error.Closed }
+	if conn.transport_closed && kind != .Close { return trans.Connection_Error.Closed }
+
 	if kind != .Close {
 		// Reads go on after a write failure; writes never do.
 		if kind == .Write && conn.write_failure != nil do return conn.write_failure
@@ -807,9 +820,15 @@ async_terminal :: proc(conn: ^Async_Conn, error: trans.Network_Error, details: E
 
 		conn.protocol.phase = .Failed
 		alpn_clear(&conn.protocol)
-		crypto.zero_explicit(&conn.protocol.resumption_master, size_of(conn.protocol.resumption_master))
+		crypto.zero_explicit(
+			&conn.protocol.resumption_master,
+			size_of(conn.protocol.resumption_master),
+		)
 		conn.protocol.have_resumption_master = false
-		crypto.zero_explicit(&conn.protocol.server_finished_transcript, size_of(conn.protocol.server_finished_transcript))
+		crypto.zero_explicit(
+			&conn.protocol.server_finished_transcript,
+			size_of(conn.protocol.server_finished_transcript),
+		)
 		conn.protocol.have_server_finished_transcript = false
 	}
 
@@ -833,10 +852,18 @@ async_protocol_fail :: proc(conn: ^Async_Conn, details: Error) {
 
 	if p.phase != .Established {
 		async_handshake_alert_send(conn, details)
-	} else if conn.failure == nil && conn.write_failure == nil && !conn.tx.pending && !conn.tx_done {
+	} else if conn.failure == nil &&
+	          conn.write_failure == nil &&
+	          !conn.tx.pending &&
+	          !conn.tx_done {
 		description := error_to_alert(socket_recv_error(p, details))
 		content := [2]u8{ u8(alert_to_level(description)), u8(description) }
-		size, seal_error := engine_record_seal(&p.application.send, conn.tx_wire[:], .Alert, content[:])
+		size, seal_error := engine_record_seal(
+			&p.application.send,
+			conn.tx_wire[:],
+			.Alert,
+			content[:],
+		)
 
 		if seal_error == nil {
 			async_send_start(conn, .Alert, size, time.time_add(time.now(), time.Second))
@@ -902,7 +929,10 @@ async_shutdown_drive :: proc(conn: ^Async_Conn) {
 	// next read gets the failure from async_submit.
 	inbound := &conn.protocol.application
 
-	if !conn.closing && conn.read_op != nil && len(conn.read_buffer) > 0 && inbound.inbound_at < inbound.inbound_size {
+	if !conn.closing &&
+	   conn.read_op != nil &&
+	   len(conn.read_buffer) > 0 &&
+	   inbound.inbound_at < inbound.inbound_size {
 		n := copy(conn.read_buffer, inbound.inbound[inbound.inbound_at:inbound.inbound_size])
 		inbound.inbound_at += n
 		conn.read_op.result.count = n
@@ -911,7 +941,11 @@ async_shutdown_drive :: proc(conn: ^Async_Conn) {
 
 	async_emit(conn, .Read, error)
 	async_emit(conn, .Write, error)
-	if conn.closing && conn.notify_allowed && !conn.notify_sent && conn.failure == nil && conn.write_failure == nil {
+	if conn.closing &&
+	   conn.notify_allowed &&
+	   !conn.notify_sent &&
+	   conn.failure == nil &&
+	   conn.write_failure == nil {
 		size, seal_error := engine_record_seal(
 			&conn.protocol.application.send,
 			conn.tx_wire[:],
@@ -1086,7 +1120,12 @@ application_init_secrets :: proc(
 	defer crypto.zero_explicit(&local, size_of(local))
 
 	application_clear(state)
-	schedule_load_secret(&state.secrets, .TLS_AES_128_GCM_SHA256, local.client_traffic_secret[:], true)
+	schedule_load_secret(
+		&state.secrets,
+		.TLS_AES_128_GCM_SHA256,
+		local.client_traffic_secret[:],
+		true,
+	)
 	copy(state.secrets.server_secret[:], local.server_traffic_secret[:])
 	record_protection_init(&state.send, local.client_key, local.client_iv)
 	record_protection_init(&state.receive, local.server_key, local.server_iv)
@@ -1124,7 +1163,8 @@ engine_read :: proc(conn: ^Conn, dst: []u8) -> (received: int, error: Error) {
 	}
 
 	if error == nil && application_peer_rekey_due(&conn.application) {
-		if update_error := application_send_key_update(conn, .Update_Requested); update_error != nil {
+		if update_error := application_send_key_update(conn, .Update_Requested);
+		   update_error != nil {
 			return received, application_fail(conn, update_error)
 		}
 
@@ -1260,7 +1300,8 @@ application_write_records :: proc(conn: ^Conn, src: []u8) -> (written: int, erro
 
 		count := min(MAX_PLAINTEXT_SIZE, len(src) - written)
 
-		if _, err := application_record_write(conn, .Application_Data, src[written:][:count]); err != nil {
+		if _, err := application_record_write(conn, .Application_Data, src[written:][:count]);
+		   err != nil {
 			return written, err
 		}
 
@@ -1342,7 +1383,12 @@ application_record_write :: proc(
 	error: Error,
 ) {
 	wire: [RECORD_HEADER_SIZE + MAX_INNER_PLAINTEXT_SIZE + GCM_TAG_SIZE]u8
-	size, protection_err := engine_record_seal(&conn.application.send, wire[:], content_type, content)
+	size, protection_err := engine_record_seal(
+		&conn.application.send,
+		wire[:],
+		content_type,
+		content,
+	)
 
 	if protection_err != nil {
 		return 0, .Seal_Failed
@@ -1431,7 +1477,10 @@ application_post_handshake :: proc(conn: ^Conn, content: []u8) -> Error {
 			at += count
 			if state.post_used < 4 do return {}
 
-			if header_error := application_post_header_validate(state); header_error != nil do return header_error
+			if header_error := application_post_header_validate(state);
+			   header_error != nil {
+				return header_error
+			}
 
 			// Upstream's client offers no resumption and takes a ticket for
 			// a protocol error.
@@ -1454,7 +1503,10 @@ application_post_handshake :: proc(conn: ^Conn, content: []u8) -> Error {
 
 		message := state.post_handshake[:state.post_expected]
 
-		if message_error := application_post_message(conn, message, at == len(content)); message_error != nil do return message_error
+		if message_error := application_post_message(conn, message, at == len(content));
+		   message_error != nil {
+			return message_error
+		}
 
 		crypto.zero_explicit(raw_data(message), len(message))
 		state.post_used, state.post_expected = 0, 0
@@ -1525,7 +1577,10 @@ application_post_header_validate :: proc(state: ^Application_State) -> Error {
 	return {}
 }
 
-application_send_key_update :: proc(conn: ^Conn, update_requested := Key_Update_Request.Update_Not_Requested) -> Error {
+application_send_key_update :: proc(
+	conn: ^Conn,
+	update_requested := Key_Update_Request.Update_Not_Requested,
+) -> Error {
 	response := [?]u8{ cast(u8)Handshake_Type.Key_Update, 0, 0, 1, u8(update_requested) }
 
 	if _, err := application_record_write(conn, .Handshake, response[:]); err != nil {
@@ -1650,7 +1705,11 @@ async_application_drive :: proc(conn: ^Async_Conn) {
 		   (conn.rx_expected == 0 || conn.rx_used < conn.rx_expected) {
 			// A transport timeout may win its cancellation race. Both errors
 			// belong to this read; preserve only the partial record for retry.
-			if conn.rx_error == trans.Connection_Error.Cancelled || conn.rx_error == trans.TCP_Recv_Error.Timeout do conn.rx_error = nil
+			if conn.rx_error == trans.Connection_Error.Cancelled ||
+			   conn.rx_error == trans.TCP_Recv_Error.Timeout {
+				conn.rx_error = nil
+			}
+
 			async_emit(conn, .Read, trans.Connection_Error.Cancelled)
 		} else {
 			header, ready := async_receive_record(conn, conn.read_deadline)
@@ -1728,7 +1787,9 @@ async_application_drive :: proc(conn: ^Async_Conn) {
 	if state.key_update_pending || peer_rekey ||
 	   conn.write_op != nil && application_send_key_exhausted(state) {
 		// One KeyUpdate replaces our key and, at the peer's bound, asks for theirs.
-		request := Key_Update_Request.Update_Requested if peer_rekey else Key_Update_Request.Update_Not_Requested
+		request :=
+			Key_Update_Request.Update_Requested if peer_rekey else
+			Key_Update_Request.Update_Not_Requested
 		message := [?]u8{ u8(Handshake_Type.Key_Update), 0, 0, 1, u8(request) }
 		size, err := engine_record_seal(&state.send, conn.tx_wire[:], .Handshake, message[:])
 
@@ -1754,7 +1815,11 @@ async_application_drive :: proc(conn: ^Async_Conn) {
 		// well inside it.
 		deadline := time.time_add(time.now(), time.Second)
 
-		if conn.write_op != nil && conn.write_deadline != (time.Time{}) do deadline = conn.write_deadline
+		if conn.write_op != nil &&
+		   conn.write_deadline != (time.Time{}) {
+			deadline = conn.write_deadline
+		}
+
 		async_send_start(conn, .Key_Update, size, deadline)
 		return
 	}
@@ -1878,9 +1943,10 @@ async_idle_state :: proc(conn: ^Async_Conn) -> Async_Idle_State {
 		return .Invalid
 	}
 
-	if !p.handshake_complete || !state.initialized || !state.send.initialized || !state.receive.initialized {
-		return .Invalid
-	}
+	if !p.handshake_complete { return .Invalid }
+	if !state.initialized { return .Invalid }
+	if !state.send.initialized { return .Invalid }
+	if !state.receive.initialized { return .Invalid }
 
 	// These directions cannot process another old-key record. Do not invoke
 	// protection_state_validate: its key-usage failure path mutates the owner.

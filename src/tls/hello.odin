@@ -10,8 +10,8 @@ import "core:strings"
 // ClientHello wire format
 
 // Handshake_Type, Extension_Type, Cipher_Suite, Named_Group and
-// Signature_Scheme are the declarations in internal.odin. The values below are the ones this client needs that
-// those enumerations do not name.
+// Signature_Scheme are the declarations in internal.odin. The values below are the ones this client
+// needs that those enumerations do not name.
 
 // extended_master_secret, RFC 7627. Offered only for the TLS 1.2 fallback.
 EXTENSION_EXTENDED_MASTER_SECRET :: Extension_Type(23)
@@ -26,13 +26,42 @@ MAX_SERVER_NAME_SIZE :: 253
 // The Upstream offer replaces the fixed 139-byte TLS 1.3 part by
 // MAX_UPSTREAM_OFFER_SIZE: three suites, every upstream signature scheme and
 // a key share for each of the five groups.
-MAX_CLIENT_HELLO_SIZE :: MAX_UPSTREAM_OFFER_SIZE + MAX_SERVER_NAME_SIZE + 6 + MAX_ALPN_OFFER_BYTES + 32 + MAX_RESUMPTION_EXTENSION + 4
+MAX_CLIENT_HELLO_SIZE :: MAX_UPSTREAM_OFFER_SIZE +
+	MAX_SERVER_NAME_SIZE +
+	6 +
+	MAX_ALPN_OFFER_BYTES +
+	32 +
+	MAX_RESUMPTION_EXTENSION +
+	4
 
 // Header, version, random, session id, suites, compression, extension
 // length, supported_versions, server_name framing, signature_algorithms,
 // supported_groups, key_share, renegotiation_info and ec_point_formats for
 // the Upstream offer.
-MAX_UPSTREAM_OFFER_SIZE :: 4 + 2 + 32 + 1 + LEGACY_SESSION_ID_SIZE + 2 + 2 * 3 + 2 + 2 + 7 + 9 + 6 + 2 * 16 + 6 + 2 * 5 + 6 + 5 * 4 + 1216 + 56 + 97 + 32 + 65 + 5 + 6
+MAX_UPSTREAM_OFFER_SIZE :: 4 +
+	2 +
+	32 +
+	1 +
+	LEGACY_SESSION_ID_SIZE +
+	2 +
+	2 * 3 +
+	2 +
+	2 +
+	7 +
+	9 +
+	6 +
+	2 * 16 +
+	6 +
+	2 * 5 +
+	6 +
+	5 * 4 +
+	1216 +
+	56 +
+	97 +
+	32 +
+	65 +
+	5 +
+	6
 
 Client_Hello :: struct {
 	server_name:       string,
@@ -76,7 +105,11 @@ server_name_valid :: proc(server_name: string) -> bool {
 			continue
 		}
 
-		if !((c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') || c == '-' || c == '_') {
+		if !(
+			(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') ||
+				c == '-' ||
+				c == '_'
+		) {
 			return false
 		}
 
@@ -118,7 +151,16 @@ engine_client_hello_encode :: proc(
 	if len(name) > 0 do sni_size = 9 + len(name)
 
 	// supported_versions, groups, signatures, certificate signatures, key_share.
-	extensions_size := sni_size + 7 + 6 + 2 * len(COMPATIBLE_GROUPS_LISTED) + 6 + 2 * len(COMPATIBLE_SIGNATURE_SCHEMES) + 6 + 2 * len(COMPATIBLE_HELLO_SIGNATURE_SCHEMES) + 42
+	extensions_size :=
+		sni_size +
+		7 +
+		6 +
+		2 * len(COMPATIBLE_GROUPS_LISTED) +
+		6 +
+		2 * len(COMPATIBLE_SIGNATURE_SCHEMES) +
+		6 +
+		2 * len(COMPATIBLE_HELLO_SIGNATURE_SCHEMES) +
+		42
 
 	if alpn_size > 0 { extensions_size += 6 + alpn_size }
 	body_size := 43 + extensions_size
@@ -435,7 +477,16 @@ upstream_client_hello_encode :: proc(
 		shares_size += 4 + named_group_share_size(group, false)
 	}
 
-	extensions_size := 7 + 6 + 2 * len(SIGNATURE_SCHEMES) + 6 + 2 * len(groups) + 6 + shares_size + 5 + 6
+	extensions_size :=
+		7 +
+		6 +
+		2 * len(SIGNATURE_SCHEMES) +
+		6 +
+		2 * len(groups) +
+		6 +
+		shares_size +
+		5 +
+		6
 
 	if len(name) > 0 {
 		extensions_size += 9 + len(name)
@@ -561,7 +612,10 @@ MAX_SERVER_HELLO_SIZE :: 96
 MAX_COMPATIBLE_SERVER_HELLO_SIZE :: MAX_SERVER_HELLO_SIZE + LEGACY_SESSION_ID_SIZE + 97 - 32
 // The same message with the echoed session id and the largest key_share of
 // the Upstream offer.
-MAX_UPSTREAM_SERVER_HELLO_SIZE :: MAX_SERVER_HELLO_SIZE + LEGACY_SESSION_ID_SIZE - 32 + MAX_KEY_SHARE_SIZE
+MAX_UPSTREAM_SERVER_HELLO_SIZE :: MAX_SERVER_HELLO_SIZE +
+	LEGACY_SESSION_ID_SIZE -
+	32 +
+	MAX_KEY_SHARE_SIZE
 
 Server_Hello :: struct {
 	random:            [32]u8,
@@ -579,7 +633,10 @@ Server_Hello :: struct {
 
 // RFC 8446 sections 4.1.3, 4.1.4, 4.2.1, and 4.2.8. Validates against the
 // fixed offer in client_hello_encode. This does not authenticate the peer.
-engine_server_hello_decode :: proc(wire: []u8, allow_psk: bool = false) -> (hello: Server_Hello, err: Error) {
+engine_server_hello_decode :: proc(
+	wire: []u8,
+	allow_psk: bool = false,
+) -> (hello: Server_Hello, err: Error) {
 	return server_hello_decode_offered(wire, COMPATIBLE_CIPHER_SUITES, COMPATIBLE_GROUPS, allow_psk)
 }
 
@@ -781,9 +838,9 @@ client_hello_layout_decode :: proc(wire: []u8) -> (layout: Client_Hello_Layout, 
 	if len(wire) - at < 2 do return
 	layout.cipher_size = int(hello_u16(wire, at))
 	at += 2
-	if layout.cipher_size == 0 || layout.cipher_size % 2 != 0 || layout.cipher_size > len(wire) - at {
-		return
-	}
+	if layout.cipher_size == 0 { return }
+	if layout.cipher_size % 2 != 0 { return }
+	if layout.cipher_size > len(wire) - at { return }
 
 	layout.cipher_offset = at
 	at += layout.cipher_size
@@ -815,7 +872,11 @@ client_hello_layout_decode :: proc(wire: []u8) -> (layout: Client_Hello_Layout, 
 	return layout, true
 }
 
-client_hello_layout_has_cipher :: proc(wire: []u8, layout: Client_Hello_Layout, suite: u16) -> bool {
+client_hello_layout_has_cipher :: proc(
+	wire: []u8,
+	layout: Client_Hello_Layout,
+	suite: u16,
+) -> bool {
 	for at := layout.cipher_offset; at < layout.cipher_offset + layout.cipher_size; at += 2 {
 		if hello_u16(wire, at) == suite do return true
 	}
@@ -826,7 +887,12 @@ client_hello_layout_has_cipher :: proc(wire: []u8, layout: Client_Hello_Layout, 
 // Cookie may borrow HRR or CH1. Inputs may overlap each other, but neither may
 // overlap either output range: output assembly would otherwise clobber a future
 // read. Reject exact and partial overlap before any state or output mutation.
-client_hello_retry_inputs_disjoint :: proc(conn: ^Conn, retry, cookie: []u8, new_size: int) -> bool {
+client_hello_retry_inputs_disjoint :: proc(
+	conn: ^Conn,
+	retry,
+	cookie: []u8,
+	new_size: int,
+) -> bool {
 	hello := conn.retry_client_hello[:new_size]
 	transcript := conn.retry_transcript[:MAX_MESSAGE_HASH_SIZE + len(retry)]
 
@@ -1055,15 +1121,13 @@ config_offer_valid :: proc(config: Config) -> bool {
 	}
 
 	for suite, i in config._cipher_suites {
-		if !cipher_suite_offered(CIPHER_SUITES, suite) || cipher_suite_offered(config._cipher_suites[:i], suite) {
-			return false
-		}
+		if !cipher_suite_offered(CIPHER_SUITES, suite) { return false }
+		if cipher_suite_offered(config._cipher_suites[:i], suite) { return false }
 	}
 
 	for group, i in config._groups {
-		if !named_group_offered(SUPPORTED_GROUPS, group) || named_group_offered(config._groups[:i], group) {
-			return false
-		}
+		if !named_group_offered(SUPPORTED_GROUPS, group) { return false }
+		if named_group_offered(config._groups[:i], group) { return false }
 	}
 
 	return true
@@ -1075,7 +1139,10 @@ MAX_ALPN_PROTOCOLS :: 16
 MAX_ALPN_PROTOCOL_SIZE :: 255
 MAX_ALPN_OFFER_BYTES :: 1024
 
-alpn_protocols_size :: proc(protocols: []string, max_protocols: int = MAX_ALPN_PROTOCOLS) -> (int, bool) {
+alpn_protocols_size :: proc(
+	protocols: []string,
+	max_protocols: int = MAX_ALPN_PROTOCOLS,
+) -> (int, bool) {
 	if len(protocols) > max_protocols {
 		return 0, false
 	}
@@ -1142,7 +1209,10 @@ ALPN_Transport :: enum {
 
 // No socket and no handshake. TCP allows a missing list (HTTP/1 fallback, with
 // no implicit h2/h3) or only http/1.1 and h2. QUIC allows exactly one "h3".
-engine_alpn_transport_offers :: proc(transport: ALPN_Transport, protocols: []string) -> Client_Error {
+engine_alpn_transport_offers :: proc(
+	transport: ALPN_Transport,
+	protocols: []string,
+) -> Client_Error {
 	if _, valid := alpn_protocols_size(protocols); !valid {
 		return .Invalid_ALPN
 	}

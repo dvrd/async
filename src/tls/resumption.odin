@@ -199,7 +199,11 @@ session_cache_put :: proc(cache: ^Session_Cache, session: ^Session) -> bool {
 			break
 		}
 
-		if !session_offerable(&cache.slots[i], string(cache.slots[i].name[:cache.slots[i].name_len]), time.now()) {
+		if !session_offerable(
+			&cache.slots[i],
+			string(cache.slots[i].name[:cache.slots[i].name_len]),
+			time.now(),
+		) {
 			session_clear(&cache.slots[i])
 			cache.live[i] = false
 			cache.order[i] = 0
@@ -247,7 +251,11 @@ session_cache_put :: proc(cache: ^Session_Cache, session: ^Session) -> bool {
 // erased. Another name's ticket is left in place. The slot stays the cache's:
 // a later put for the name, an eviction or an expiry sweep overwrites it, so
 // a cache shared between connections is read with session_cache_get.
-session_cache_lookup :: proc(cache: ^Session_Cache, server_name: string, now: time.Time) -> ^Session {
+session_cache_lookup :: proc(
+	cache: ^Session_Cache,
+	server_name: string,
+	now: time.Time,
+) -> ^Session {
 	if cache == nil {
 		return nil
 	}
@@ -259,7 +267,12 @@ session_cache_lookup :: proc(cache: ^Session_Cache, server_name: string, now: ti
 // Copies the session for server_name into out, under the cache's lock, and
 // reports whether there was one; out is cleared otherwise. The copy is the
 // caller's: nothing the cache does later changes it.
-session_cache_get :: proc(cache: ^Session_Cache, server_name: string, now: time.Time, out: ^Session) -> bool {
+session_cache_get :: proc(
+	cache: ^Session_Cache,
+	server_name: string,
+	now: time.Time,
+	out: ^Session,
+) -> bool {
 	if out == nil {
 		return false
 	}
@@ -292,7 +305,9 @@ session_cache_slot :: proc(cache: ^Session_Cache, server_name: string, now: time
 		}
 
 		slot := &cache.slots[i]
-		same := slot.name_len == len(server_name) && string(slot.name[:slot.name_len]) == server_name
+		same :=
+			slot.name_len == len(server_name) &&
+			string(slot.name[:slot.name_len]) == server_name
 
 		if !same {
 			continue
@@ -325,9 +340,8 @@ session_offerable :: proc(session: ^Session, server_name: string, now: time.Time
 		return false
 	}
 
-	if session.name_len != len(server_name) || string(session.name[:session.name_len]) != server_name {
-		return false
-	}
+	if session.name_len != len(server_name) { return false }
+	if string(session.name[:session.name_len]) != server_name { return false }
 
 	age := time.diff(session.received, now)
 
@@ -432,7 +446,11 @@ session_remember :: proc(
 			}
 
 			saw_early = true
-			early_max = u32(body[at]) << 24 | u32(body[at + 1]) << 16 | u32(body[at + 2]) << 8 | u32(body[at + 3])
+			early_max =
+				u32(body[at]) << 24 |
+				u32(body[at + 1]) << 16 |
+				u32(body[at + 2]) << 8 |
+				u32(body[at + 3])
 		}
 
 		at += size
@@ -635,9 +653,9 @@ resumption_retry_prepare :: proc(
 	new_size := len(base) + insert
 	tail_n := len(base) - psk_at
 	tail: [8 + 2 + SESSION_TICKET_MAX + 4 + RESUMPTION_BINDERS_TAIL]u8
-	if tail_n > len(tail) || tail_n < RESUMPTION_BINDERS_TAIL || new_size > len(conn.retry_client_hello) {
-		return .Invalid_Retry_Client_Hello
-	}
+	if tail_n > len(tail) { return .Invalid_Retry_Client_Hello }
+	if tail_n < RESUMPTION_BINDERS_TAIL { return .Invalid_Retry_Client_Hello }
+	if new_size > len(conn.retry_client_hello) { return .Invalid_Retry_Client_Hello }
 
 	copy(conn.retry_client_hello[:len(base)], base)
 	copy(tail[:tail_n], conn.retry_client_hello[psk_at:][:tail_n])
@@ -851,7 +869,8 @@ session_resume_candidate :: proc(conn: ^Conn, now: time.Time) -> ^Session {
 	}
 
 	conn.session_roots_identity = resumption_roots_identity(conn)
-	conn.session_identity, conn.session_identity_present, conn.session_identity_valid = resumption_client_identity(
+	conn.session_identity, conn.session_identity_present,
+		conn.session_identity_valid = resumption_client_identity(
 		conn,
 	)
 	if session_offerable(conn.config.session, conn.config.server_name, now) &&
@@ -865,7 +884,12 @@ session_resume_candidate :: proc(conn: ^Conn, now: time.Time) -> ^Session {
 
 	// A copy: another connection may replace or evict the cache's slot while
 	// this handshake still needs the PSK.
-	if !session_cache_get(conn.config.client_session_cache, conn.config.server_name, now, &conn.offered) {
+	if !session_cache_get(
+		conn.config.client_session_cache,
+		conn.config.server_name,
+		now,
+		&conn.offered,
+	) {
 		return nil
 	}
 
@@ -897,7 +921,13 @@ resumption_remember_ticket :: proc(conn: ^Conn, message: []u8) {
 		// A refused ticket (lifetime 0, RFC 8446 section 4.6.1; a bad name;
 		// a malformed body) leaves the caller's session as it was: its trust
 		// and ALPN labels belong to the connection that stored it.
-		if session_remember(conn.config.session, resumption_secret, message, conn.config.server_name, now) {
+		if session_remember(
+			conn.config.session,
+			resumption_secret,
+			message,
+			conn.config.server_name,
+			now,
+		) {
 			resumption_scope_bind(conn, conn.config.session)
 			if conn.config.session.usable && conn.config.client_session_cache != nil {
 				_ = session_cache_put(conn.config.client_session_cache, conn.config.session)
@@ -1004,7 +1034,10 @@ resumption_client_identity :: proc(conn: ^Conn) -> (fingerprint: [32]u8, present
 
 // Whether a client presents exactly one certificate, so a session is scoped by
 // the leaf it sent.
-client_certificates_single :: proc(certificates: []^Certificate, get_client_certificate: Get_Client_Certificate) -> bool {
+client_certificates_single :: proc(
+	certificates: []^Certificate,
+	get_client_certificate: Get_Client_Certificate,
+) -> bool {
 	return len(certificates) == 1 && get_client_certificate == nil
 }
 
@@ -1066,9 +1099,9 @@ resumption_scope_matches :: proc(conn: ^Conn, session: ^Session) -> bool {
 		return false
 	}
 
-	if !valid || session.has_client_identity != present || present && session.client_identity != identity {
-		return false
-	}
+	if !valid { return false }
+	if session.has_client_identity != present { return false }
+	if present && session.client_identity != identity { return false }
 
 	if session.alpn_len == 0 {
 		return len(conn.config.next_protos) == 0
@@ -1088,7 +1121,8 @@ resumption_scope_bind :: proc(conn: ^Conn, session: ^Session) {
 		return
 	}
 
-	identity, present, valid := conn.session_identity, conn.session_identity_present, conn.session_identity_valid
+	identity, present, valid := conn.session_identity, conn.session_identity_present,
+		conn.session_identity_valid
 
 	if !valid && len(conn.config.certificates) == 0 && conn.config.get_client_certificate == nil {
 		valid = true
@@ -1195,7 +1229,10 @@ anti_replay_close :: proc(owner: ^Anti_Replay) {
 	sync.mutex_lock(&owner._mutex)
 	defer sync.mutex_unlock(&owner._mutex)
 	if raw_data(owner._entries) != nil {
-		crypto.zero_explicit(raw_data(owner._entries), len(owner._entries) * size_of(Anti_Replay_Entry))
+		crypto.zero_explicit(
+			raw_data(owner._entries),
+			len(owner._entries) * size_of(Anti_Replay_Entry),
+		)
 		delete(owner._entries, owner._allocator)
 	}
 
@@ -1203,7 +1240,12 @@ anti_replay_close :: proc(owner: ^Anti_Replay) {
 	owner._closed = true
 }
 
-anti_replay_reserve :: proc(owner: ^Anti_Replay, identity: [32]u8, expires: i64, now: i64) -> Anti_Replay_Error {
+anti_replay_reserve :: proc(
+	owner: ^Anti_Replay,
+	identity: [32]u8,
+	expires: i64,
+	now: i64,
+) -> Anti_Replay_Error {
 	if owner == nil || now < 0 || expires <= now {
 		return .Expired
 	}

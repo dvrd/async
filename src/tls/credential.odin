@@ -193,7 +193,8 @@ credential_create :: proc(
 		}
 
 		cert_error: Error
-		if cert_block.label != "CERTIFICATE" || !credential_block_opens_input(remaining, cert_block.label) {
+		if cert_block.label != "CERTIFICATE" ||
+		   !credential_block_opens_input(remaining, cert_block.label) {
 			cert_error = .Malformed_PEM
 		} else if len(cert_block.data) == 0 || len(cert_block.data) > l.max_der_bytes - der_sum {
 			cert_error = .Input_Limit
@@ -235,7 +236,9 @@ credential_create :: proc(
 		if len(leaf.rsa_e) > 4 { return nil, .Key_Mismatch }
 
 		for b in leaf.rsa_e { exponent = (exponent << 8) | u32(b) }
-		if !bytes.equal(leaf.rsa_n, modulus[:n]) || exponent != rsa.private_key_e(&owner.key) { return nil, .Key_Mismatch }
+		if !bytes.equal(leaf.rsa_n, modulus[:n]) || exponent != rsa.private_key_e(&owner.key) {
+			return nil, .Key_Mismatch
+		}
 
 	} else {
 		public: [65]u8
@@ -263,7 +266,11 @@ credential_destroy :: proc(handle: ^^Credential) {
 	}
 
 	allocator := owner.backing
-	credential_wipe_grant(allocator, (cast([^]u8)owner)[:size_of(Credential_Owner)], align_of(Credential_Owner))
+	credential_wipe_grant(
+		allocator,
+		(cast([^]u8)owner)[:size_of(Credential_Owner)],
+		align_of(Credential_Owner),
+	)
 }
 
 credential_certificate_count :: proc(credential: ^Credential) -> int {
@@ -318,7 +325,11 @@ credential_check_client_leaf :: proc(credential: ^Credential, now: time.Time) ->
  return credential_check_leaf_usage(credential,now,.Client_Auth)
 }
 
-credential_check_leaf_usage :: proc(credential: ^Credential, now: time.Time, usage:x509.EKU_Bit) -> Error {
+credential_check_leaf_usage :: proc(
+	credential: ^Credential,
+	now: time.Time,
+	usage:x509.EKU_Bit,
+) -> Error {
 	if credential == nil {
 		return .Invalid_Handle
 	}
@@ -422,7 +433,9 @@ credential_block_opens_input :: proc(input: []u8, label: string) -> bool {
 		return false
 	}
 
-	return line[:len(prefix)] == prefix && line[len(prefix):][:len(label)] == label && line[len(prefix) + len(label):] == suffix
+	return line[:len(prefix)] == prefix &&
+		line[len(prefix):][:len(label)] == label &&
+		line[len(prefix) + len(label):] == suffix
 }
 
 credential_trim_whitespace :: proc(data: []u8) -> []u8 {
@@ -467,7 +480,10 @@ Credential_Certificate_Algorithms :: struct {
 	subject_key: x509.Public_Key_Algorithm,
 }
 
-credential_certificate_algorithms :: proc(credential: ^Credential, index: int) -> (Credential_Certificate_Algorithms, Error) {
+credential_certificate_algorithms :: proc(
+	credential: ^Credential,
+	index: int,
+) -> (Credential_Certificate_Algorithms, Error) {
 	if credential == nil {return {}, .Invalid_Handle}
 	owner := cast(^Credential_Owner)credential
 
@@ -659,7 +675,10 @@ Credential_Certificate_PSS_Parameters :: struct {
 	salt_length:        int,
 }
 
-credential_certificate_pss_parameters :: proc(credential: ^Credential, index: int) -> (Credential_Certificate_PSS_Parameters, Error) {
+credential_certificate_pss_parameters :: proc(
+	credential: ^Credential,
+	index: int,
+) -> (Credential_Certificate_PSS_Parameters, Error) {
 	if credential == nil {
 		return {}, .Invalid_Handle
 	}
@@ -700,7 +719,12 @@ credential_signature_scheme :: proc(credential: ^Credential) -> Credential_Signa
 // out. Immutable concurrent signing uses distinct per-call stack/output storage.
 // Hedged native ECDSA requires OS entropy; no deterministic fallback is exposed.
 @(require_results)
-credential_sign_sha256 :: proc(credential: ^Credential, scheme: Credential_Signature_Scheme, message, out: []u8) -> (int, Error) {
+credential_sign_sha256 :: proc(
+	credential: ^Credential,
+	scheme: Credential_Signature_Scheme,
+	message,
+	out: []u8,
+) -> (int, Error) {
 	if credential == nil {
 		return 0, .Invalid_Handle
 	}
@@ -882,7 +906,15 @@ credential_budget_proc :: proc(
 			return nil, .Out_Of_Memory
 		}
 
-		allocated, error := owner.backing.procedure(owner.backing.data, .Alloc, size, alignment, nil, 0, loc)
+		allocated, error := owner.backing.procedure(
+			owner.backing.data,
+			.Alloc,
+			size,
+			alignment,
+			nil,
+			0,
+			loc,
+		)
 
 		if error != nil || len(allocated) != size || raw_data(allocated) == nil {
 			credential_wipe_grant(owner.backing, allocated, alignment)

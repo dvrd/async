@@ -106,7 +106,13 @@ socket_engine_handshake :: proc(
 	// The configuration is taken as given: upstream validates no more than
 	// the length of the host name.
 	conn := new(Conn, allocator) or_return
-	conn.transport = { data = socket, read = socket_transport_read, write = socket_transport_write, close = socket_transport_close }
+	conn.transport = {
+		data = socket,
+		read = socket_transport_read,
+		write = socket_transport_write,
+		close = socket_transport_close,
+	}
+
 	conn.config = {
 		server_name          = host_name,
 		root_cas             = trust_roots,
@@ -267,9 +273,9 @@ socket_engine_recv :: proc(socket: ^Socket, buf: []byte) -> (n: int, err: Error)
 // asked about this one before. Called with the receive lock held.
 @(require_results)
 socket_peer_rekey_due :: proc(state: ^Socket_State, receive: ^Record_Protection) -> bool {
-	if !receive.initialized || receive.seq < record_protection_limit(receive) || !record_protection_can_rekey(receive) {
-		return false
-	}
+	if !receive.initialized { return false }
+	if receive.seq < record_protection_limit(receive) { return false }
+	if !record_protection_can_rekey(receive) { return false }
 
 	if state.peer_key_update_asked && state.peer_key_update_gen == receive.gen {
 		return false
@@ -434,7 +440,11 @@ socket_transport_error :: proc(failure: net.Network_Error) -> Error {
 // acknowledgement (empty, once, and only when a name was sent) and one ALPN
 // selection among the offers; anything else is an illegal parameter.
 @(require_results)
-socket_encrypted_extensions_check :: proc(message: []u8, host_name: string, offers: []string) -> Error {
+socket_encrypted_extensions_check :: proc(
+	message: []u8,
+	host_name: string,
+	offers: []string,
+) -> Error {
 	body := message[4:]
 
 	if len(body) < 2 || int(hello_u16(body, 0)) != len(body) - 2 {
@@ -612,7 +622,10 @@ socket_alpn_offered :: proc(offers: []string, protocol: string) -> bool {
 // with the message is reported as a decode error but alerted as a decrypt
 // error.
 @(require_results)
-socket_handshake_alert :: proc(failure: Error, peer_alerted := false) -> (alert: Alert_Description, plaintext: bool, send: bool) {
+socket_handshake_alert :: proc(
+	failure: Error,
+	peer_alerted := false,
+) -> (alert: Alert_Description, plaintext: bool, send: bool) {
 	if failure == nil || peer_alerted {
 		return
 	}
@@ -624,7 +637,8 @@ socket_handshake_alert :: proc(failure: Error, peer_alerted := false) -> (alert:
 	switch failure {
 	case .Invalid_State, .Seal_Failed, .Unprotected_Alert:
 		return
-	case .Failed_Key_Share_Generation, .Invalid_Server_Name, .Invalid_ALPN, .Destination_Undersized, .Invalid_Retry:
+	case .Failed_Key_Share_Generation, .Invalid_Server_Name, .Invalid_ALPN, .Destination_Undersized,
+		.Invalid_Retry:
 		// The ClientHello was not sent.
 		return
 	case .Certificate_Verify_Length_Mismatch:
@@ -663,7 +677,8 @@ socket_handshake_error :: proc(failure: Error) -> Error {
 		return Protocol_Error.Decode_Error
 	case .Key_Derivation_Failed, .Unexpected_Extension, .Unoffered_ALPN, .Early_Data_Disabled:
 		return Protocol_Error.Illegal_Parameter
-	case .Invalid_Shared_Secret, .Invalid_Client_Hello, .Invalid_Server_Hello, .Invalid_Secret_Length,
+	case .Invalid_Shared_Secret, .Invalid_Client_Hello, .Invalid_Server_Hello,
+		.Invalid_Secret_Length,
 	     .Invalid_Label_Length, .Context_Oversized, .Output_Oversized:
 		// The key schedule.
 		return Protocol_Error.Illegal_Parameter
@@ -685,7 +700,8 @@ socket_handshake_error :: proc(failure: Error) -> Error {
 		return Protocol_Error.Record_Overflow
 	case .Empty_Handshake, .Flight_Change_Cipher_Spec_Length:
 		return Protocol_Error.Decode_Error
-	case .Unknown_Content_Type, .Unexpected_Content_Type, .Invalid_Alert_Length, .Invalid_Change_Cipher_Spec_Length,
+	case .Unknown_Content_Type, .Unexpected_Content_Type, .Invalid_Alert_Length,
+		.Invalid_Change_Cipher_Spec_Length,
 	     .Invalid_Header, .Unprotected_Alert, .Too_Many_Change_Cipher_Specs, .Interleaved_Record,
 	     .Record_Boundary_Violation, .Invalid_Change_Cipher_Spec:
 		// RFC 8446 section 5: a change_cipher_spec other than the one byte
@@ -695,8 +711,9 @@ socket_handshake_error :: proc(failure: Error) -> Error {
 
 	// A record of the flight that did not open.
 	case .Key_Usage_Limit, .Overlapping_Buffers, .Header_Incomplete, .Unexpected_Outer_Content_Type,
-	     .Invalid_Record_Version, .Record_Length_Mismatch, .Ciphertext_Too_Short, .Ciphertext_Oversized,
-	     .Inner_Plaintext_Oversized, .Tag_Mismatch, .Missing_Content_Type, .Unexpected_Inner_Content_Type,
+	.Invalid_Record_Version, .Record_Length_Mismatch, .Ciphertext_Too_Short, .Ciphertext_Oversized,
+	.Inner_Plaintext_Oversized, .Tag_Mismatch, .Missing_Content_Type,
+		.Unexpected_Inner_Content_Type,
 	     .Empty_Inner_Handshake, .Invalid_Inner_Alert_Length:
 		return socket_protection_error(failure, .Unexpected_Message)
 	case .Seal_Failed:
@@ -759,8 +776,9 @@ socket_server_hello_decode_error :: proc(failure: Error) -> Error {
 		return nil
 	case .Truncated, .Length_Mismatch, .Extension_Length_Mismatch, .Invalid_Key_Share_Length:
 		return Protocol_Error.Decode_Error
-	case .Not_A_Server_Hello, .Hello_Retry_Unsupported, .Invalid_Hello_Retry_Request, .Missing_Retry_Cookie,
-	     .Invalid_Retry_Cookie, .Retry_Cookie_Oversized, .Invalid_Retry_Group, .Repeated_Hello_Retry,
+	case .Not_A_Server_Hello, .Hello_Retry_Unsupported, .Invalid_Hello_Retry_Request,
+		.Missing_Retry_Cookie,
+	.Invalid_Retry_Cookie, .Retry_Cookie_Oversized, .Invalid_Retry_Group, .Repeated_Hello_Retry,
 	     .Invalid_Retry_Client_Hello:
 		return Protocol_Error.Unexpected_Message
 	case .Invalid_Legacy_Version:
@@ -816,13 +834,15 @@ socket_authentication_error :: proc(failure: Error) -> Error {
 		return Protocol_Error.Unknown_Ca
 	case .Empty_Certificate_List, .Invalid_Certificate_Context, .Unsupported_Certificate_Extension:
 		return Protocol_Error.Illegal_Parameter
-	case .Truncated, .Length_Mismatch, .Certificate_Verify_Length_Mismatch, .Message_Oversized, .Too_Many_Certificates:
+	case .Truncated, .Length_Mismatch, .Certificate_Verify_Length_Mismatch, .Message_Oversized,
+		.Too_Many_Certificates:
 		return Protocol_Error.Decode_Error
 	case .Unexpected_Handshake_Type:
 		return Protocol_Error.Unexpected_Message
 	case .Invalid_SNI_Hostname:
 		return General_Error.Invalid_SNI_Hostname
-	case .Unsupported_Signature_Scheme, .Signature_Key_Mismatch, .Invalid_Public_Key, .Invalid_Signature:
+	case .Unsupported_Signature_Scheme, .Signature_Key_Mismatch, .Invalid_Public_Key,
+		.Invalid_Signature:
 		return Protocol_Error.Decrypt_Error
 	}
 
@@ -866,8 +886,9 @@ socket_recv_error :: proc(conn: ^Conn, failure: Error) -> Error {
 
 		return Protocol_Error.Decode_Error
 	case .Key_Usage_Limit, .Overlapping_Buffers, .Header_Incomplete, .Unexpected_Outer_Content_Type,
-	     .Invalid_Record_Version, .Record_Length_Mismatch, .Ciphertext_Too_Short, .Ciphertext_Oversized,
-	     .Inner_Plaintext_Oversized, .Tag_Mismatch, .Missing_Content_Type, .Unexpected_Inner_Content_Type,
+	.Invalid_Record_Version, .Record_Length_Mismatch, .Ciphertext_Too_Short, .Ciphertext_Oversized,
+	.Inner_Plaintext_Oversized, .Tag_Mismatch, .Missing_Content_Type,
+		.Unexpected_Inner_Content_Type,
 	     .Empty_Inner_Handshake, .Invalid_Inner_Alert_Length:
 		// The record that just failed to open names its own alert.
 		return socket_protection_error(failure, .Decode_Error)
@@ -895,11 +916,13 @@ socket_io_error :: proc(failure: Error) -> Error {
 		return Protocol_Error.Record_Overflow
 	case .Unknown_Content_Type, .Unexpected_Content_Type, .Invalid_Alert_Length:
 		return Protocol_Error.Unexpected_Message
-	case .Interleaved_Record, .Record_Boundary_Violation, .Invalid_Post_Handshake, .Post_Handshake_Oversized:
+	case .Interleaved_Record, .Record_Boundary_Violation, .Invalid_Post_Handshake,
+		.Post_Handshake_Oversized:
 		return Protocol_Error.Decode_Error
 	case .Key_Usage_Limit, .Overlapping_Buffers, .Header_Incomplete, .Unexpected_Outer_Content_Type,
-	     .Invalid_Record_Version, .Record_Length_Mismatch, .Ciphertext_Too_Short, .Ciphertext_Oversized,
-	     .Inner_Plaintext_Oversized, .Tag_Mismatch, .Missing_Content_Type, .Unexpected_Inner_Content_Type,
+	.Invalid_Record_Version, .Record_Length_Mismatch, .Ciphertext_Too_Short, .Ciphertext_Oversized,
+	.Inner_Plaintext_Oversized, .Tag_Mismatch, .Missing_Content_Type,
+		.Unexpected_Inner_Content_Type,
 	     .Empty_Inner_Handshake, .Invalid_Inner_Alert_Length:
 		// A record that did not open, once the connection has failed on it.
 		return Protocol_Error.Bad_Record_Mac

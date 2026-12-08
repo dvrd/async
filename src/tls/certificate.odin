@@ -135,15 +135,16 @@ Certificate_Lease_Record :: struct {
 }
 
 Certificate_Owner :: struct {
-	mutex:                                                                                          sync.Mutex,
-	allocator:                                                                                      mem.Allocator,
-	config:                                                                                         Certificate_Config,
-	epoch, next_generation, next_lease:                                                             u64,
-	generations:                                                                                    []Certificate_Generation,
-	leases:                                                                                         []Certificate_Lease_Record,
-	current, free_lease:                                                                            int,
-	closed:                                                                                         bool,
-	generation_count, retired_count, destroying_count, lease_count, retained_bytes, metadata_bytes: int,
+	mutex:                              sync.Mutex,
+	allocator:                          mem.Allocator,
+	config:                             Certificate_Config,
+	epoch, next_generation, next_lease: u64,
+	generations:                        []Certificate_Generation,
+	leases:                             []Certificate_Lease_Record,
+	current, free_lease:                int,
+	closed:                             bool,
+	generation_count, retired_count, destroying_count, lease_count, retained_bytes,
+		metadata_bytes: int,
 }
 
 _next_certificate_epoch: u64
@@ -194,11 +195,15 @@ certificate_config_normalize :: proc(config: Certificate_Config) -> (Certificate
 		return out, false
 	}
 
-	if out.max_generations > (max(int) - size_of(Certificate_Owner)) / size_of(Certificate_Generation) {
+	if out.max_generations >
+	   (max(int) - size_of(Certificate_Owner)) / size_of(Certificate_Generation) {
 		return out, false
 	}
 
-	remaining := max(int) - size_of(Certificate_Owner) - out.max_generations * size_of(Certificate_Generation)
+	remaining :=
+		max(int) -
+		size_of(Certificate_Owner) -
+		out.max_generations * size_of(Certificate_Generation)
 
 	return out, out.max_leases <= remaining / size_of(Certificate_Lease_Record)
 }
@@ -212,7 +217,11 @@ certificate_wipe_free :: proc(allocator: mem.Allocator, data: []u8, alignment: i
 	_, _ = allocator.procedure(allocator.data, .Free, 0, alignment, raw_data(data), len(data))
 }
 
-certificate_allocate :: proc(allocator: mem.Allocator, size, alignment: int) -> ([]u8, mem.Allocator_Error) {
+certificate_allocate :: proc(
+	allocator: mem.Allocator,
+	size,
+	alignment: int,
+) -> ([]u8, mem.Allocator_Error) {
 	data, error := allocator.procedure(allocator.data, .Alloc, size, alignment, nil, 0)
 
 	if error != nil || len(data) != size || raw_data(data) == nil {
@@ -226,14 +235,21 @@ certificate_allocate :: proc(allocator: mem.Allocator, size, alignment: int) -> 
 
 // Allocates all certificate metadata up front. This does not load files, parse a key,
 // choose a clock/policy or take ownership of any credential.
-certificate_create :: proc(config: Certificate_Config, allocator: mem.Allocator) -> (^Certificate, Error) {
+certificate_create :: proc(
+	config: Certificate_Config,
+	allocator: mem.Allocator,
+) -> (^Certificate, Error) {
 	normalized, valid := certificate_config_normalize(config)
 
 	if !valid || allocator.procedure == nil {
 		return nil, .Invalid_Config
 	}
 
-	storage, allocation := certificate_allocate(allocator, size_of(Certificate_Owner), align_of(Certificate_Owner))
+	storage, allocation := certificate_allocate(
+		allocator,
+		size_of(Certificate_Owner),
+		align_of(Certificate_Owner),
+	)
 
 	if allocation != nil {
 		return nil, allocation
@@ -245,8 +261,16 @@ certificate_create :: proc(config: Certificate_Config, allocator: mem.Allocator)
 	owner.current = -1
 	success := false
 	defer if !success {
-		certificate_wipe_free(allocator, mem.slice_data_cast([]u8, owner.generations), align_of(Certificate_Generation))
-		certificate_wipe_free(allocator, mem.slice_data_cast([]u8, owner.leases), align_of(Certificate_Lease_Record))
+		certificate_wipe_free(
+			allocator,
+			mem.slice_data_cast([]u8, owner.generations),
+			align_of(Certificate_Generation),
+		)
+		certificate_wipe_free(
+			allocator,
+			mem.slice_data_cast([]u8, owner.leases),
+			align_of(Certificate_Lease_Record),
+		)
 		certificate_wipe_free(allocator, storage, align_of(Certificate_Owner))
 	}
 
@@ -260,14 +284,21 @@ certificate_create :: proc(config: Certificate_Config, allocator: mem.Allocator)
 	}
 
 	owner.generations = mem.slice_data_cast([]Certificate_Generation, generation_storage)
-	lease_storage, le := certificate_allocate(allocator, normalized.max_leases * size_of(Certificate_Lease_Record), align_of(Certificate_Lease_Record))
+	lease_storage, le := certificate_allocate(
+		allocator,
+		normalized.max_leases * size_of(Certificate_Lease_Record),
+		align_of(Certificate_Lease_Record),
+	)
 
 	if le != nil {
 		return nil, le
 	}
 
 	owner.leases = mem.slice_data_cast([]Certificate_Lease_Record, lease_storage)
-	for &record, index in owner.leases { record.index = index + 1 if index + 1 < len(owner.leases) else -1 }
+	for &record, index in owner.leases {
+		record.index = index + 1 if index + 1 < len(owner.leases) else -1
+	}
+
 	epoch, available := certificate_next_identity(&_next_certificate_epoch)
 
 	if !available {
@@ -449,10 +480,14 @@ certificate_acquire :: proc(cert: ^Certificate) -> (Certificate_Lease, Error) {
 	return { _epoch = owner.epoch, _id = identity, _generation = generation.id, _slot = slot }, {}
 }
 
-certificate_lookup_lease :: proc(owner: ^Certificate_Owner, lease: Certificate_Lease) -> (int, Error) {
-	if lease._epoch != owner.epoch || lease._id == 0 || lease._slot < 0 || lease._slot >= len(owner.leases) {
-		return -1, .Invalid_Lease
-	}
+certificate_lookup_lease :: proc(
+	owner: ^Certificate_Owner,
+	lease: Certificate_Lease,
+) -> (int, Error) {
+	if lease._epoch != owner.epoch { return -1, .Invalid_Lease }
+	if lease._id == 0 { return -1, .Invalid_Lease }
+	if lease._slot < 0 { return -1, .Invalid_Lease }
+	if lease._slot >= len(owner.leases) { return -1, .Invalid_Lease }
 
 	record := owner.leases[lease._slot]
 
@@ -462,9 +497,8 @@ certificate_lookup_lease :: proc(owner: ^Certificate_Owner, lease: Certificate_L
 
 	generation := &owner.generations[record.index]
 
-	if generation.id != lease._generation || (generation.state != .Current && generation.state != .Retired) {
-		return -1, .Invalid_Lease
-	}
+	if generation.id != lease._generation { return -1, .Invalid_Lease }
+	if (generation.state != .Current && generation.state != .Retired) { return -1, .Invalid_Lease }
 
 	return record.index, {}
 }
@@ -591,9 +625,21 @@ certificate_destroy :: proc(cert: ^Certificate) -> Error {
 	allocator := owner.allocator
 	generations := owner.generations
 	leases := owner.leases
-	certificate_wipe_free(allocator, mem.slice_data_cast([]u8, generations), align_of(Certificate_Generation))
-	certificate_wipe_free(allocator, mem.slice_data_cast([]u8, leases), align_of(Certificate_Lease_Record))
-	certificate_wipe_free(allocator, (cast([^]u8)owner)[:size_of(Certificate_Owner)], align_of(Certificate_Owner))
+	certificate_wipe_free(
+		allocator,
+		mem.slice_data_cast([]u8, generations),
+		align_of(Certificate_Generation),
+	)
+	certificate_wipe_free(
+		allocator,
+		mem.slice_data_cast([]u8, leases),
+		align_of(Certificate_Lease_Record),
+	)
+	certificate_wipe_free(
+		allocator,
+		(cast([^]u8)owner)[:size_of(Certificate_Owner)],
+		align_of(Certificate_Owner),
+	)
 	return {}
 }
 
@@ -622,7 +668,11 @@ certificate_borrow :: proc(cert: ^Certificate, lease: Certificate_Lease) -> (^Cr
 // the key against the leaf; trust and validity are checked when a handshake
 // uses it. Free it with certificate_destroy.
 @(require_results)
-certificate_from_pem :: proc(chain_pem, key_pem: []u8, allocator := context.allocator) -> (^Certificate, Error) {
+certificate_from_pem :: proc(
+	chain_pem,
+	key_pem: []u8,
+	allocator := context.allocator,
+) -> (^Certificate, Error) {
 	return certificate_from_pem_config(chain_pem, key_pem, CERTIFICATE_DEFAULT_CONFIG, allocator)
 }
 
@@ -715,7 +765,11 @@ certificate_count :: proc(cert: ^Certificate) -> (int, Error) {
 // certificate_der copies the DER of the current chain's certificate at index
 // (0 is the leaf) into allocator: a later certificate_replace does not change it.
 @(require_results)
-certificate_der :: proc(cert: ^Certificate, index: int, allocator := context.allocator) -> ([]u8, Error) {
+certificate_der :: proc(
+	cert: ^Certificate,
+	index: int,
+	allocator := context.allocator,
+) -> ([]u8, Error) {
 	lease, error := certificate_acquire(cert)
 
 	if error != nil {
@@ -776,7 +830,10 @@ certificate_lease_generation :: proc(cert: ^Certificate, lease: Certificate_Leas
 // Creates an independent owner of the same generation, never silently the
 // current replacement. Copies of a Certificate_Lease are aliases; this consumes one
 // of the certificate's bounded lease slots. Failure leaves the borrowed source unchanged.
-certificate_lease_retain :: proc(cert: ^Certificate, source: Certificate_Lease) -> (Certificate_Lease, Error) {
+certificate_lease_retain :: proc(
+	cert: ^Certificate,
+	source: Certificate_Lease,
+) -> (Certificate_Lease, Error) {
 	if cert == nil {
 		return {}, .Invalid_Handle
 	}

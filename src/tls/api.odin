@@ -688,13 +688,24 @@ config_validate :: proc(config: Config) -> Error {
 // client prepares `conn` to speak TLS over `underlying`. No bytes are
 // exchanged until `handshake`.
 @(require_results)
-client :: proc(conn: ^Conn, underlying: net.Connection, config: Config, allocator := context.allocator) -> Error {
+client :: proc(
+	conn: ^Conn,
+	underlying: net.Connection,
+	config: Config,
+	allocator := context.allocator,
+) -> Error {
 	return client_error(engine_client(conn, underlying, config, allocator))
 }
 
 // dial connects to `host`:`port` over TCP and completes the handshake.
 @(require_results)
-dial :: proc(conn: ^Conn, host: string, port: int, config: Config, allocator := context.allocator) -> Error {
+dial :: proc(
+	conn: ^Conn,
+	host: string,
+	port: int,
+	config: Config,
+	allocator := context.allocator,
+) -> Error {
 	failure := engine_dial(conn, host, port, config, allocator)
 	// A handshake that failed left its error in conn; before it, the errors
 	// are the state of conn, its Config and the TCP connection.
@@ -752,7 +763,12 @@ dial_until :: proc(
 		return General_Error.Invalid_Config
 	}
 
-	endpoints, resolve_error := net.resolve_endpoints_until(host, port, deadline, allocator = allocator)
+	endpoints, resolve_error := net.resolve_endpoints_until(
+		host,
+		port,
+		deadline,
+		allocator = allocator,
+	)
 
 	if resolve_error != nil {
 		return dial_network_error(resolve_error)
@@ -1018,7 +1034,11 @@ async_client :: proc(
 
 // async_handshake starts the handshake; `op` completes on the executor.
 @(require_results)
-async_handshake :: proc(conn: ^Async_Conn, op: ^Async_Handshake_Operation, deadline := time.Time{}) -> Error {
+async_handshake :: proc(
+	conn: ^Async_Conn,
+	op: ^Async_Handshake_Operation,
+	deadline := time.Time{},
+) -> Error {
 	return transport_error(engine_async_handshake(conn, op, deadline))
 }
 
@@ -1050,7 +1070,9 @@ server_async_server :: proc(
 	source: Server_Async_Config,
 	allocator: mem.Allocator,
 ) -> Error {
-	return server_async_init_error(engine_server_async_server(s, transport, executor, source, allocator))
+	return server_async_init_error(
+		engine_server_async_server(s, transport, executor, source, allocator),
+	)
 }
 
 // server_async_handshake starts the handshake; `op` completes on the executor.
@@ -1069,7 +1091,8 @@ server_async_cancel_handshake :: proc(s: ^Server_Async_Conn) -> Error {
 	return transport_error(engine_server_async_cancel_handshake(s))
 }
 
-// server_async_key_update rekeys the sending direction, and asks the peer to rekey when `request_peer` is set.
+// server_async_key_update rekeys the sending direction, and asks the peer to rekey when
+// `request_peer` is set.
 @(require_results)
 server_async_key_update :: proc(s: ^Server_Async_Conn, request_peer := false) -> Error {
 	return transport_error(engine_server_async_key_update(s, request_peer))

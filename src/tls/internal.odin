@@ -428,7 +428,8 @@ peer_alert_error :: proc(level, description: u8) -> Protocol_Error {
 		return .Internal_Error
 	}
 
-	if known, is_protocol := ALERT_TO_ERROR[Alert_Description(description)].(Protocol_Error); is_protocol {
+	if known, is_protocol := ALERT_TO_ERROR[Alert_Description(description)].(Protocol_Error);
+	   is_protocol {
 		return known
 	}
 
@@ -762,7 +763,10 @@ init_ephemeral_keys :: proc(keys: ^Ephemeral_Keys, supported_groups: []Named_Gro
 			generated := ecdh.private_key_generate(&keys.pqt_x25519_priv, .X25519)
 			ensure(generated, "tls: a key share cannot fail to generate")
 
-			generated = mlkem.decapsulation_key_generate(&keys.pqt_x25519mlkem768_decaps, .ML_KEM_768)
+			generated = mlkem.decapsulation_key_generate(
+				&keys.pqt_x25519mlkem768_decaps,
+				.ML_KEM_768,
+			)
 			ensure(generated, "tls: a key share cannot fail to generate")
 
 			did_generate = true
@@ -841,7 +845,11 @@ update_handshake_keys_ephemeral :: proc(
 		shared_secret = shared_secret_buf[:]
 
 		kem_secret := shared_secret[:mlkem.SHARED_SECRET_SIZE]
-		mlkem.decaps(&private_keys.pqt_x25519mlkem768_decaps, public_key_bytes[:kem_sz], kem_secret) or_return
+		mlkem.decaps(
+			&private_keys.pqt_x25519mlkem768_decaps,
+			public_key_bytes[:kem_sz],
+			kem_secret,
+		) or_return
 
 		ecdh_secret := shared_secret[mlkem.SHARED_SECRET_SIZE:]
 		ecdh.public_key_set_bytes(&public_key, .X25519, public_key_bytes[kem_sz:]) or_return
@@ -1136,7 +1144,12 @@ update_connection_aead :: proc(
 	aead_state.gen += 1
 }
 
-derive_connection_finished :: proc(secrets: ^Connection_Secrets, transcript_hash: ^hash.Context, dst: []byte, is_client: bool) {
+derive_connection_finished :: proc(
+	secrets: ^Connection_Secrets,
+	transcript_hash: ^hash.Context,
+	dst: []byte,
+	is_client: bool,
+) {
 	tmp: [hash.MAX_DIGEST_SIZE]byte
 	defer crypto.zero_explicit(&tmp, size_of(tmp))
 
@@ -1158,7 +1171,12 @@ derive_connection_finished :: proc(secrets: ^Connection_Secrets, transcript_hash
 }
 
 @(require_results)
-verify_connection_finished :: proc(secrets: ^Connection_Secrets, transcript_hash: ^hash.Context, verify_data: []byte, is_client: bool) -> bool {
+verify_connection_finished :: proc(
+	secrets: ^Connection_Secrets,
+	transcript_hash: ^hash.Context,
+	verify_data: []byte,
+	is_client: bool,
+) -> bool {
 	tmp: [hash.MAX_DIGEST_SIZE]byte
 
 	hash_len := hash.DIGEST_SIZES[secrets.hash]
