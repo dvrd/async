@@ -113,11 +113,6 @@ listen :: proc(
 		return {}, network_error(err)
 	}
 
-	if error := set_close_on_exec(socket); error != nil {
-		net.close(socket)
-		return {}, error
-	}
-
 	return adopt_socket(r, owner, socket, .Listener)
 }
 
@@ -274,11 +269,6 @@ accept :: proc(listener: Socket, deadline: Deadline = {}) -> (net.TCP_Socket, Er
 
 		if cause != .None {
 			return {}, network_error(cause)
-		}
-
-		if error := set_close_on_exec(client); error != nil {
-			net.close(client)
-			return {}, error
 		}
 
 		return client, {}
@@ -584,11 +574,6 @@ begin_connect :: proc(
 		return {}, error
 	}
 
-	if cloexec := set_close_on_exec(socket); cloexec != nil {
-		net.close(socket)
-		return {}, cloexec
-	}
-
 	handle, adopt_error := adopt_socket(
 		r,
 		owner,
@@ -811,11 +796,6 @@ bind_udp :: proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint) -> (Datagram
 
 		if cause != nil {
 			return {}, network_error(cause)
-		}
-
-		if error := set_close_on_exec(net.TCP_Socket(socket)); error != nil {
-			net.close(socket)
-			return {}, error
 		}
 
 		if error := net.bind(socket, endpoint); error != .None {

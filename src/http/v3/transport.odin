@@ -5,7 +5,6 @@ import "core:crypto"
 import "core:net"
 import "shared:async/tls"
 import "core:time"
-import async_runtime "shared:async/runtime"
 
 Handshake_ACK :: struct {
 	largest, minimum, count: u64,
@@ -1130,20 +1129,13 @@ Pending_Datagram :: struct {
 	eliciting: bool,
 }
 
-// udp_socket_open creates an unbound UDP socket of family that is
-// close-on-exec, so a child process started with exec does not inherit it.
-// core:net creates sockets without the flag on Darwin; the flag is set after
-// the call, so a fork+exec on another thread in between still inherits the
-// descriptor. False when either step fails; the socket is then closed.
+// udp_socket_open creates an unbound UDP socket of family. core:net creates
+// it close-on-exec, so a child process started with exec does not inherit it.
+// False when it fails.
 udp_socket_open :: proc(family: net.Address_Family) -> (net.UDP_Socket, bool) {
 	socket, error := net.make_unbound_udp_socket(family)
 
 	if error != nil {
-		return {}, false
-	}
-
-	if async_runtime.set_close_on_exec(net.TCP_Socket(socket)) != nil {
-		net.close(socket)
 		return {}, false
 	}
 

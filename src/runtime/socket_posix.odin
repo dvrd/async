@@ -5,12 +5,10 @@ import "core:net"
 import "core:sys/posix"
 
 // set_close_on_exec marks a descriptor close-on-exec (FD_CLOEXEC), so a child
-// process started with exec does not inherit it. listen, accept, begin_connect
-// and bind_udp set it on every descriptor they create or accept; adopt and
-// adopt_udp leave a caller's descriptor as it is. core:net creates sockets
-// without the flag on Darwin and accepts without it everywhere, so the flag is
-// set after the call: a fork+exec on another thread in between still inherits
-// the descriptor.
+// process started with exec does not inherit it. core:net creates and accepts
+// every socket close-on-exec already, so listen, accept, begin_connect and
+// bind_udp need no call; this is for a descriptor the caller created another
+// way, which adopt and adopt_udp leave as it is.
 set_close_on_exec :: proc(socket: net.TCP_Socket) -> Error {
 	fd := posix.FD(socket)
 	flags := posix.fcntl(fd, .GETFD)

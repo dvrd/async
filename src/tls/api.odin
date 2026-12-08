@@ -17,7 +17,6 @@ import "core:net"
 import "core:os"
 import "core:sync"
 import "core:time"
-import async_runtime "shared:async/runtime"
 
 #assert(
 	crypto.HAS_RAND_BYTES,
@@ -784,10 +783,6 @@ dial_until :: proc(
 		return dial_network_error(dial_error)
 	}
 
-	if !dial_close_on_exec(socket) {
-		return net.Dial_Error.Unknown
-	}
-
 	// client overwrites Conn, so the socket goes in after wrapping the stable
 	// embedded adapter, as engine_dial does.
 	underlying := tcp_transport(&conn.tcp)
@@ -807,19 +802,6 @@ dial_until :: proc(
 	}
 
 	return nil
-}
-
-// Marks a socket a dial opened close-on-exec, as the runtime marks its own:
-// core:net leaves the flag clear on Darwin, and a child process started with
-// exec would inherit the connection. A failure closes the socket.
-@(require_results)
-dial_close_on_exec :: proc(socket: net.TCP_Socket) -> bool {
-	if async_runtime.set_close_on_exec(socket) != nil {
-		net.close(socket)
-		return false
-	}
-
-	return true
 }
 
 // A resolution or connect failure of dial_until. Every timeout is the dial's.

@@ -14,7 +14,6 @@ import "core:crypto"
 import "core:mem"
 import "core:net"
 import "core:time"
-import async "shared:async/runtime"
 
 // Source connection ids this listener matches are 16 bytes, the length
 // HTTP/3 gives every live connection. Short headers are decoded with it.
@@ -550,11 +549,6 @@ listener_socket_open :: proc(family: net.Address_Family) -> (net.UDP_Socket, boo
 	socket, error := net.make_unbound_udp_socket(family)
 
 	if error != nil {
-		return {}, false
-	}
-
-	if async.set_close_on_exec(net.TCP_Socket(socket)) != nil {
-		net.close(socket)
 		return {}, false
 	}
 

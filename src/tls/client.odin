@@ -395,10 +395,6 @@ engine_dial :: proc(
 		return General_Error.Name_Resolution_Failed
 	}
 
-	if !dial_close_on_exec(socket) {
-		return trans.Dial_Error.Unknown
-	}
-
 	// client overwrites Conn, so install the socket after wrapping its stable
 	// embedded adapter address. No transport I/O happens inside client.
 	underlying := tcp_transport(&conn.tcp)
