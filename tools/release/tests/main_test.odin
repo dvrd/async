@@ -105,6 +105,11 @@ version_decide_cuts_v1_only_on_release_as :: proc(t: ^testing.T) {
 			{{1, 2, 3}, {"docs: x\n\nRelease-As: 1.0.0"}, {}, true},
 			{{0, 13, 2}, {"docs: x\n\nRelease-As: 2.0.0"}, {}, true},
 			{{0, 13, 2}, {"fix: x\n\nRelease-As: 1.0.0 is what we will do later\n\nbody"}, {0, 13, 3}, false},
+			{{0, 13, 2}, {"refactor: x\n\nBREAKING CHANGE: y\n\nSigned-off-by: a"}, {}, true},
+			{{0, 13, 2}, {"fix: x\n\nBREAKING CHANGE: quoted\n\nThe rest."}, {}, true},
+			{{0, 13, 2}, {"fix: x\nBREAKING CHANGE: y"}, {}, true},
+			{{0, 13, 2}, {"fix: x\n\nbody\n\nSigned-off-by: a\nBREAKING CHANGE: y"}, {0, 14, 0}, false},
+			{{0, 13, 2}, {"fix: x\n\nmentions BREAKING CHANGE: inline"}, {0, 13, 3}, false},
 		}) {
 		commits := make([]release.Commit, len(item.messages), context.temp_allocator)
 

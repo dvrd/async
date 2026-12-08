@@ -15,7 +15,8 @@ import "core:strings"
 // number and anything else the patch number; while the major number is 0 a
 // breaking change raises the minor number instead. A Release-As: 1.0.0 footer
 // in the last paragraph of a commit cuts v1.0.0 from v0.x and is refused
-// anywhere else. A release that removes or changes a stable line of
+// anywhere else. A BREAKING CHANGE: line outside the last paragraph fails the
+// release instead of counting for nothing. A release that removes or changes a stable line of
 // api/async.txt, or reorders them, fails unless a commit is marked breaking.
 // Only a merge commit whose second parent is on origin/develop publishes.
 
@@ -312,11 +313,44 @@ commit_index :: proc(commits: []Commit, sha: string) -> int {
 	return -1
 }
 
+// breaking_misplaced reports a "BREAKING CHANGE:" line that commit_bump
+// does not count because it is not in the message's footer block: in the
+// subject paragraph, or in a paragraph that another one follows (a trailer
+// block after the footer, say). Such a line most likely meant a break.
+breaking_misplaced :: proc(message: string) -> bool {
+	footer, has_footer := last_paragraph(message)
+	lines := strings.split_lines(strings.trim_space(message), context.temp_allocator)
+	counted := len(lines)
+
+	if has_footer {
+		counted -= len(strings.split_lines(footer, context.temp_allocator))
+	}
+
+	for line in lines[1:counted] {
+		if strings.has_prefix(line, "BREAKING CHANGE:") || strings.has_prefix(line, "BREAKING-CHANGE:") {
+			return true
+		}
+	}
+
+	return false
+}
+
 // version_decide returns the version that commits produce on top of previous.
-// problem is not empty when a Release-As: footer is refused.
+// problem is not empty when a Release-As: footer is refused, or when a
+// commit has a BREAKING CHANGE: line outside its footer block.
 version_decide :: proc(previous: Version, commits: []Commit) -> (next: Version, bump: Bump, problem: string) {
 	bump = commits_bump_of(commits)
 	cut := false
+
+	for commit in commits {
+		if breaking_misplaced(commit.message) {
+			return {}, bump, fmt.aprintf(
+				"commit %s has a BREAKING CHANGE: line outside its last paragraph, where it counts for nothing: move it into the footer block (no blank line after it) or reword it",
+				commit.sha[:min(len(commit.sha), 12)],
+				allocator = context.temp_allocator,
+			)
+		}
+	}
 
 	for commit in commits {
 		value, found := release_as(commit.message)

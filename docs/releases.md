@@ -12,7 +12,7 @@ The commits of the pull request determine the bump. The largest change wins:
 | `feat!: change the connect API`, `fix(connection)!: change close results` or a `BREAKING CHANGE:` footer | `v0.4.0` | `v2.0.0` |
 | Any other subject, including `fix:`, `docs:` and `test:` | `v0.3.2` | `v1.2.1` |
 
-A commit that `git revert` undid in the same release counts for neither. A footer (`BREAKING CHANGE:`, `Release-As:`) counts only in a message's last paragraph.
+A commit that `git revert` undid in the same release counts for neither. A footer (`BREAKING CHANGE:`, `Release-As:`) counts only in a message's last paragraph. A `BREAKING CHANGE:` line anywhere else (in the subject paragraph, or followed by another paragraph such as a trailer block) fails `task version` and the release, so a break is never released as a patch: move it into the last paragraph or reword it.
 
 While the major number is 0, a breaking change bumps the minor number. v1.0.0 is cut when the owner declares the API stable, by a commit whose message ends with the footer `Release-As: 1.0.0` (its last paragraph); the next release is then v1.0.0 whatever the other commits are. The footer is refused after v1.0.0 and with any other version.
 
