@@ -78,7 +78,6 @@ listener_config_default_is_valid_once_credentials_and_endpoint_are_set :: proc(t
 	testing.expect(t, !have, "no socket after listener_close")
 }
 
-@(private = "file")
 Facade_Seen :: struct {
 	f:      ^E2E,
 	mu:     sync.Mutex,
@@ -86,7 +85,6 @@ Facade_Seen :: struct {
 	length: int,
 }
 
-@(private = "file")
 facade_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	seen := cast(^Facade_Seen)user
 	sync.lock(&seen.mu)
@@ -95,7 +93,6 @@ facade_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respo
 	return e2e_handler(seen.f, r, response)
 }
 
-@(private = "file")
 facade_release :: proc(user: rawptr, r: ^Server_Request) {
 	seen := cast(^Facade_Seen)user
 	e2e_release(seen.f, r)

@@ -48,7 +48,6 @@ Interop_Tool :: enum {
 	Nghttp3,
 }
 
-@(private = "file")
 Found_Tool :: struct {
 	once:     sync.Once,
 	// The curl path, or the clang arguments that compile and link against
@@ -58,7 +57,6 @@ Found_Tool :: struct {
 	declined: bool,
 }
 
-@(private = "file")
 Tool_Spec :: struct {
 	variables: []string,
 	feature:   string, // curl: the feature or protocol `curl -V` must list
@@ -67,7 +65,6 @@ Tool_Spec :: struct {
 	library:   string, // a library: its file name without extension
 }
 
-@(private = "file")
 SPECS := [Interop_Tool]Tool_Spec {
 	.Curl = {variables = {"ASYNC_CURL", "HTTP2_TEST_CURL"}, feature = "HTTP2", formula = "curl"},
 	.Curl_WebSocket = {variables = {"ASYNC_WS_CURL"}, feature = "ws", formula = "curl"},
@@ -90,9 +87,7 @@ SPECS := [Interop_Tool]Tool_Spec {
 	},
 }
 
-@(private = "file")
 found: [Interop_Tool]Found_Tool
-@(private = "file")
 skipped: int
 
 // interop_strict is true when a missing tool must fail its test.
@@ -134,7 +129,6 @@ interop_library :: proc(t: ^testing.T, tool: Interop_Tool, loc := #caller_locati
 	return interop_find(t, tool, loc)
 }
 
-@(private = "file")
 interop_find :: proc(t: ^testing.T, tool: Interop_Tool, loc: runtime.Source_Code_Location) -> ([]string, bool) {
 	entry := &found[tool]
 	sync.once_do_with_data(&entry.once, proc(data: rawptr) {
@@ -151,7 +145,6 @@ interop_find :: proc(t: ^testing.T, tool: Interop_Tool, loc: runtime.Source_Code
 	return entry.value[:], true
 }
 
-@(private = "file")
 tool_find :: proc(entry: ^Found_Tool, spec: Tool_Spec) {
 	for name in spec.variables {
 		value := os.get_env(name, context.temp_allocator)
@@ -230,7 +223,6 @@ tool_find :: proc(entry: ^Found_Tool, spec: Tool_Spec) {
 	)
 }
 
-@(private = "file")
 curl_has :: proc(curl, feature: string) -> bool {
 	state, stdout, _, err := os.process_exec({command = {curl, "-V"}}, context.temp_allocator)
 
@@ -259,7 +251,6 @@ curl_has :: proc(curl, feature: string) -> bool {
 
 // library_use records the flags for headers in include and the library in
 // libdir: the static archive when there is one, the shared library otherwise.
-@(private = "file")
 library_use :: proc(entry: ^Found_Tool, spec: Tool_Spec, include, libdir: string) -> bool {
 	if !os.exists(fmt.tprintf("%s/%s", include, spec.header)) {
 		return false
@@ -289,7 +280,6 @@ library_use :: proc(entry: ^Found_Tool, spec: Tool_Spec, include, libdir: string
 }
 
 // brew_prefix asks Homebrew, when it is installed, where a formula lives.
-@(private = "file")
 brew_prefix :: proc(formula: string) -> (prefix: string, ok: bool) {
 	brew := path_lookup("brew") or_return
 	prefix = run_line({brew, "--prefix", formula}) or_return
@@ -298,7 +288,6 @@ brew_prefix :: proc(formula: string) -> (prefix: string, ok: bool) {
 }
 
 // run_line runs a command and returns the first line it prints.
-@(private = "file")
 run_line :: proc(command: []string) -> (line: string, ok: bool) {
 	state, stdout, _, err := os.process_exec({command = command}, context.temp_allocator)
 
@@ -316,7 +305,6 @@ run_line :: proc(command: []string) -> (line: string, ok: bool) {
 }
 
 // path_lookup finds an executable on PATH.
-@(private = "file")
 path_lookup :: proc(name: string) -> (path: string, ok: bool) {
 	search := os.get_env("PATH", context.temp_allocator)
 

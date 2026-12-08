@@ -216,7 +216,6 @@ pool_has_retiring_lane_needs_a_free_draining_lane :: proc(t: ^testing.T) {
 	testing.expect(t, !pool_has_retiring_lane(p))
 }
 
-@(private = "file")
 vn_test_datagram :: proc(buffer: []u8, version: u32, size: int) -> []u8 {
 	// A long header: form bit, then the version, the destination and the
 	// source connection IDs (RFC 8999 section 5.1), padded to size.
@@ -254,7 +253,6 @@ version_negotiation_reply_refuses_what_needs_no_answer :: proc(t: ^testing.T) {
 	testing.expect(t, !version_negotiation_reply(unused, peer, vn_test_datagram(buffer[:], 0x1a2a3a4a, 1200)))
 }
 
-@(private = "file")
 vn_test_view :: proc(packet: []u8, destination, source: []u8, versions: []u32) -> quic.Packet_View {
 	n, e := quic.version_negotiation_encode(packet, destination, source, versions, 0)
 	assert(e == .None)

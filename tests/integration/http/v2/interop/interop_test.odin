@@ -24,7 +24,6 @@ UPLOAD_BYTES :: 8 << 20
 STREAM_BYTES :: 8 << 20
 LARGE_FIELD :: 50000
 
-@(private)
 setting :: proc(name, fallback: string) -> string {
 	if value, found := os.lookup_env(name, context.temp_allocator); found && value != "" {
 		return value
@@ -33,7 +32,6 @@ setting :: proc(name, fallback: string) -> string {
 	return fallback
 }
 
-@(private)
 execute :: proc(command: []string) -> (exit: int, output: string, ok: bool) {
 	state, stdout, stderr, err := os.process_exec({command = command}, context.temp_allocator)
 
@@ -46,7 +44,6 @@ execute :: proc(command: []string) -> (exit: int, output: string, ok: bool) {
 
 // Builds the endpoint program beside this suite in one role. The runner's
 // compiler wrapper supplies the staged shared collection.
-@(private)
 build_native :: proc(t: ^testing.T, role, binary: string) -> bool {
 	source := strings.concatenate({#directory, "/../endpoint"}, context.temp_allocator)
 	define := "-define:HTTP2_CLIENT=true" if role == "client" else "-define:HTTP2_CLIENT=false"
@@ -57,7 +54,6 @@ build_native :: proc(t: ^testing.T, role, binary: string) -> bool {
 }
 
 // Starts a peer whose stdout, one JSON event per line, goes to log_path.
-@(private)
 spawn :: proc(t: ^testing.T, command: []string, log_path: string) -> (process: os.Process, ok: bool) {
 	events, created := os.create(log_path)
 
@@ -72,7 +68,6 @@ spawn :: proc(t: ^testing.T, command: []string, log_path: string) -> (process: o
 	return process, testing.expectf(t, started == nil, "starting %s: %v", command[0], started)
 }
 
-@(private)
 contents :: proc(path: string) -> string {
 	data, err := os.read_entire_file_from_path(path, context.temp_allocator)
 
@@ -84,7 +79,6 @@ contents :: proc(path: string) -> string {
 }
 
 // The port a peer announced in its ready event.
-@(private)
 ready_port :: proc(t: ^testing.T, log_path: string) -> (port: string, ok: bool) {
 	marker :: "\"address\":\"127.0.0.1:"
 
@@ -107,7 +101,6 @@ ready_port :: proc(t: ^testing.T, log_path: string) -> (port: string, ok: bool) 
 	return "", false
 }
 
-@(private)
 finish :: proc(t: ^testing.T, process: os.Process, name: string) -> bool {
 	state, err := os.process_wait(process, 30 * time.Second)
 
@@ -121,7 +114,6 @@ finish :: proc(t: ^testing.T, process: os.Process, name: string) -> bool {
 	return testing.expectf(t, state.exit_code == 0, "%s exited with %d", name, state.exit_code)
 }
 
-@(private)
 patterned :: proc(data: string) -> bool {
 	for octet, index in transmute([]u8)data {
 		if octet != u8('a' + index % 23) {
@@ -298,7 +290,6 @@ native_client_completes_its_matrix_against_an_nghttp2_server :: proc(t: ^testing
 	)
 }
 
-@(private)
 goaways :: proc(output: string) -> int {
 	marker :: "\"goaways\":"
 	at := strings.index(output, marker)

@@ -687,7 +687,6 @@ h2_settings_pending :: proc(t: ^testing.T) {
 	testing.expect_value(t, settings_pending_init(&pending, .Client, 0, allocator), HTTP2_Error.Invalid_Config)
 }
 
-@(private)
 Settings_Grant_State :: struct {
 	backing:          mem.Allocator,
 	mode:             int,
@@ -697,7 +696,6 @@ Settings_Grant_State :: struct {
 	reenter:          bool,
 }
 
-@(private)
 settings_grant_allocate :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -1472,13 +1470,11 @@ h2_stream_peer_ids_and_reservations :: proc(t: ^testing.T) {
 	stream_map_destroy(&registry)
 }
 
-@(private)
 Stream_Fail :: struct {
 	backing:       mem.Allocator,
 	call, fail_at: int,
 }
 
-@(private)
 stream_fail_allocate :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -1614,7 +1610,6 @@ h2_stream_index_and_generation :: proc(t: ^testing.T) {
 	testing.expect(t, !stale)
 }
 
-@(private)
 Stream_Reentry :: struct {
 	backing:       mem.Allocator,
 	registry:      ^Stream_Map,
@@ -1622,7 +1617,6 @@ Stream_Reentry :: struct {
 	armed:         bool,
 }
 
-@(private)
 stream_reentry_allocate :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -1686,7 +1680,6 @@ h2_stream_reentrant_physical_disposal :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 Stream_Grant_Mode :: enum {
 	Error_With_Grant,
 	Nil_Success,
@@ -1694,7 +1687,6 @@ Stream_Grant_Mode :: enum {
 	Long_Success,
 }
 
-@(private)
 Stream_Grant_Failure :: struct {
 	backing:       mem.Allocator,
 	call, fail_at: int,
@@ -1702,7 +1694,6 @@ Stream_Grant_Failure :: struct {
 	mode:          Stream_Grant_Mode,
 }
 
-@(private)
 stream_grant_failure_allocate :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,

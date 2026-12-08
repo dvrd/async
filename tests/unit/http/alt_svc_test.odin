@@ -81,7 +81,6 @@ alt_svc_parse_refuses_malformed_values :: proc(t: ^testing.T) {
 // punctuation. The parsers must return an error or a value within bounds.
 FUZZ_ROUNDS :: 300_000
 
-@(private)
 fuzz_next :: proc(state: ^u64) -> u64 {
 	state^ ~= state^ << 13
 	state^ ~= state^ >> 7
@@ -89,7 +88,6 @@ fuzz_next :: proc(state: ^u64) -> u64 {
 	return state^
 }
 
-@(private)
 fuzz_mutate :: proc(state: ^u64, value: string, storage: []u8) -> string {
 	length := min(len(value), len(storage))
 	copy(storage[:length], value[:length])

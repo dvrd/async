@@ -11,7 +11,6 @@ import "core:time"
 
 // Sends count authenticated Initials, each for a connection of its own, from
 // one socket. Nothing ever answers the server's handshake flights.
-@(private = "file")
 admission_strangers :: proc(t: ^testing.T, sender: net.UDP_Socket, port, count: int, tag: u8) {
 	for index in 0 ..< count {
 		name: [8]u8
@@ -25,11 +24,9 @@ admission_strangers :: proc(t: ^testing.T, sender: net.UDP_Socket, port, count: 
 // How long a test steps the listener for datagrams it sent: on a loaded
 // machine they may not have reached the listener's socket yet when the test
 // starts stepping, so a fixed number of steps can see none of them.
-@(private = "file")
 ADMISSION_WAIT :: 5 * time.Second
 
 // Reads what the listener sent to sender and counts the Retry packets among it.
-@(private = "file")
 admission_retries :: proc(server: ^Server, sender: net.UDP_Socket) -> int {
 	count := 0
 
@@ -49,7 +46,6 @@ admission_retries :: proc(server: ^Server, sender: net.UDP_Socket) -> int {
 	}
 }
 
-@(private = "file")
 admission_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> Client_Result {
 	return pool_exchange_request(
 		pool,

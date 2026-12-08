@@ -12,7 +12,6 @@ Round_Probe :: struct {
 	calls, remaining: int,
 }
 
-@(private)
 round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, fault: net.UDP_Recv_Error = nil, fault_after := 0) {
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
@@ -173,7 +172,6 @@ h3_server_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^te
 // Connects socket to sender's address, so the system drops datagrams from
 // anywhere else. Only for a socket that sends nothing: a connected socket
 // refuses a datagram addressed elsewhere.
-@(private)
 batch_test_only_from :: proc(socket, sender: net.UDP_Socket) {
 	from, error := net.bound_endpoint(sender)
 	assert(error == .None)

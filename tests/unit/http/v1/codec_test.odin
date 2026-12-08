@@ -624,7 +624,6 @@ h1_bounded_frame_gate :: proc(t: ^testing.T) {
 	h1_gate_chunk_frames(t)
 }
 
-@(private)
 h1_gate_response_frames :: proc(t: ^testing.T) {
 	partial := transmute([]u8)string("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n")
 	_, consumed, err := response_header_decode(partial)
@@ -710,7 +709,6 @@ h1_gate_response_frames :: proc(t: ^testing.T) {
 	testing.expect_value(t, scratch, before)
 }
 
-@(private)
 h1_gate_request_frames :: proc(t: ^testing.T) {
 	storage: [8]http.Header
 	truncated := "GET / HTTP/1.1\r\nHost: example.test\r\n"
@@ -775,7 +773,6 @@ h1_gate_request_frames :: proc(t: ^testing.T) {
 	testing.expect_value(t, small, before)
 }
 
-@(private)
 h1_gate_chunk_frames :: proc(t: ^testing.T) {
 	state: Chunk_Decoder
 	testing.expect_value(t, chunk_decoder_init(&state, http.MAX_BODY_SIZE + 1), .Invalid_Config)
@@ -1010,7 +1007,6 @@ content_encoding_reserved_headers_and_aliases :: proc(t: ^testing.T) {
 // given. The request corpus doubles as the valid seeds.
 FUZZ_ROUNDS :: 300_000
 
-@(private)
 fuzz_mutate :: proc(state: ^u64, wire: string, storage: []u8) -> []u8 {
 	length := min(len(wire), len(storage))
 	copy(storage[:length], wire[:length])
@@ -1331,12 +1327,10 @@ Gate_Outcome :: enum {
 	Unsupported,
 }
 
-@(private)
 H1_Release_OOM :: struct {
 	calls: int,
 }
 
-@(private)
 h1_release_oom :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -1357,7 +1351,6 @@ h1_release_oom :: proc(
 	return nil, nil
 }
 
-@(private)
 h1_release_header_closed :: proc(src: []u8) -> bool {
 	head, consumed, err := response_header_decode(src)
 
@@ -1368,7 +1361,6 @@ h1_release_header_closed :: proc(src: []u8) -> bool {
 	return consumed > 0 && consumed <= len(src) && head.status >= 100 && head.status <= 599
 }
 
-@(private)
 h1_release_tally :: proc(rows: []Gate_Outcome) -> (pass, skipped, unsupported: int) {
 	for row in rows {
 		switch row {

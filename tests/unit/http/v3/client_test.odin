@@ -448,7 +448,6 @@ connect_stream_status_matches_connect_write :: proc(t: ^testing.T) {
 	testing.expect(t, status == 200 && len(headers) == 1 && headers[0].name == "sec-websocket-protocol", "the regular fields")
 }
 
-@(private)
 grammar_test_keys :: proc(h: ^quic.Handshake) {
 	key := [16]u8 {
 		0 = 42,
@@ -464,7 +463,6 @@ grammar_test_keys :: proc(h: ^quic.Handshake) {
 	h.handshake_write = h.handshake_read
 	h.have_handshake = true
 }
-@(private)
 grammar_test_client :: proc() -> ^Client {
 	c := new(Client)
 	c.scid_len = copy(c.scid[:], "clientid")
@@ -489,7 +487,6 @@ grammar_test_client :: proc() -> ^Client {
 
 	return c
 }
-@(private)
 grammar_test_live :: proc() -> ^Live {
 	s := new(Live)
 	copy(s.scid[:], "serverid")
@@ -516,7 +513,6 @@ grammar_test_live :: proc() -> ^Live {
 
 	return s
 }
-@(private)
 grammar_test_packet :: proc(h: ^quic.Handshake, dst, source, plain, packet: []u8, pn: u64 = 0) -> int {
 	hn, _, he := quic.long_header_encode_v1(
 		packet,
@@ -874,7 +870,6 @@ h3_transport_parameter_admission_is_atomic :: proc(t: ^testing.T) {
 	testing.expect(t, s.peer_max_data == 0 && !s.limits_set && s.peer_raw_n == 0)
 }
 
-@(private)
 negotiation_test_client :: proc() -> ^Client {
 	c := new(Client)
 	c.scid_len = copy(c.scid[:], "clientid")

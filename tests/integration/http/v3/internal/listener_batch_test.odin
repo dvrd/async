@@ -9,7 +9,6 @@ import "core:testing"
 import "core:sys/posix"
 import "core:time"
 
-@(private)
 batch_test_socket :: proc() -> net.UDP_Socket {
 	socket, error := net.make_bound_udp_socket(net.IP4_Loopback, 0)
 	assert(error == nil)
@@ -19,7 +18,6 @@ batch_test_socket :: proc() -> net.UDP_Socket {
 	return socket
 }
 
-@(private)
 batch_test_queue :: proc(socket: net.UDP_Socket, port: int, count: int) {
 	for _ in 0 ..< count {
 		sent, error := net.send_udp(socket, []u8{0}, {net.IP4_Loopback, port})
@@ -27,7 +25,6 @@ batch_test_queue :: proc(socket: net.UDP_Socket, port: int, count: int) {
 	}
 }
 
-@(private)
 batch_test_ready :: proc(socket: net.UDP_Socket) {
 	descriptor := posix.pollfd {
 		fd     = posix.FD(socket),
@@ -43,7 +40,6 @@ batch_test_ready :: proc(socket: net.UDP_Socket) {
 // socket empty ends, so a datagram still in flight splits the turn. One copy
 // sent and read first gives what a datagram adds to the buffer
 // (batch_test_queued_units).
-@(private)
 batch_test_queue_settled :: proc(sender, socket: net.UDP_Socket, port: int, datagram: []u8, count: int) {
 	sent, error := net.send_udp(sender, datagram, {net.IP4_Loopback, port})
 	assert(error == nil && sent == len(datagram))
@@ -65,7 +61,6 @@ batch_test_queue_settled :: proc(sender, socket: net.UDP_Socket, port: int, data
 	}
 }
 
-@(private)
 batch_test_remaining :: proc(socket: net.UDP_Socket) -> int {
 	assert(net.set_option(socket, .Receive_Timeout, 10 * time.Millisecond) == nil)
 	assert(net.set_blocking(socket, true) == nil)
@@ -175,7 +170,6 @@ Batch_Release_Probe :: struct {
 	queued, calls: int,
 }
 
-@(private)
 batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 	identity := retry_test_store(t)
 	defer tls.certificate_destroy(identity)
@@ -288,7 +282,6 @@ Batch_Failed_Setup_Probe :: struct {
 	attempts, failures, releases, release_at_attempt: int,
 }
 
-@(private)
 batch_test_fail_setup :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -378,7 +371,6 @@ h3_server_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^test
 	}
 }
 
-@(private)
 batch_test_fail_live :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,

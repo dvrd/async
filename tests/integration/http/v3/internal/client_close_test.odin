@@ -374,13 +374,11 @@ h3_client_close_wire_preserves_FIN_completion_and_ignores_forgery :: proc(t: ^te
 	}
 }
 
-@(private = "file")
 Closing_Server :: struct {
 	listener: Server,
 	stop:     bool,
 }
 
-@(private = "file")
 closing_worker :: proc(s: ^Closing_Server) {
 	for !sync.atomic_load(&s.stop) {
 		listener_step(&s.listener)
@@ -388,7 +386,6 @@ closing_worker :: proc(s: ^Closing_Server) {
 	}
 }
 
-@(private = "file")
 closing_ok :: proc(_: rawptr, _: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	response^ = {
 		status = 200,
@@ -398,7 +395,6 @@ closing_ok :: proc(_: rawptr, _: ^Server_Request, response: ^Server_Response) ->
 }
 
 // One request on pool while a worker steps the listener.
-@(private = "file")
 closing_request :: proc(s: ^Closing_Server, pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> Client_Result {
 	sync.atomic_store(&s.stop, false)
 	worker := thread.create_and_start_with_poly_data(s, closing_worker)
@@ -416,7 +412,6 @@ closing_request :: proc(s: ^Closing_Server, pool: ^Pool, port: int, roots: ^tls.
 	return r
 }
 
-@(private = "file")
 closing_peer_present :: proc(s: ^Closing_Server, peer: ^Live) -> bool {
 	for p in s.listener.peers {
 		if p == peer {
@@ -601,13 +596,11 @@ h3_client_closing_lane_reads_large_datagrams_and_skips_oversized_ones :: proc(t:
 	testing.expect(t, client_closing(c), "the closing lane left its state early")
 }
 
-@(private = "file")
 Closing_Live_Run :: struct {
 	live: ^Live,
 	stop: bool,
 }
 
-@(private = "file")
 closing_live_worker :: proc(r: ^Closing_Live_Run) {
 	for !sync.atomic_load(&r.stop) && !r.live.dead {
 		_ = live_step(r.live)

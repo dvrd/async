@@ -14,7 +14,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-@(private = "file")
 Abuse_Server :: struct {
 	listener: Server,
 	stop:     bool,
@@ -30,12 +29,10 @@ Abuse_Server :: struct {
 ABUSE_SLOW_HANDLER :: 300 * time.Millisecond
 ABUSE_SLOW_CALLS :: 10
 
-@(private = "file")
 abuse_big_body: [2 * 1024 * 1024]u8
 
 // /big answers 2 MiB, /hold never answers, /slow-handler answers "ok" after
 // ABUSE_SLOW_CALLS calls of ABUSE_SLOW_HANDLER each, anything else "ok".
-@(private = "file")
 abuse_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	s := cast(^Abuse_Server)user
 	if r.user_data == nil {
@@ -76,13 +73,11 @@ abuse_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respon
 	return .Ready
 }
 
-@(private = "file")
 abuse_release :: proc(user: rawptr, r: ^Server_Request) {
 	s := cast(^Abuse_Server)user
 	sync.atomic_add(&s.releases, 1)
 }
 
-@(private = "file")
 abuse_worker :: proc(s: ^Abuse_Server) {
 	for !sync.atomic_load(&s.stop) {
 		listener_step(&s.listener)
@@ -90,7 +85,6 @@ abuse_worker :: proc(s: ^Abuse_Server) {
 	}
 }
 
-@(private = "file")
 abuse_roots :: proc() -> ^tls.Cert_Pool {
 	roots := new(tls.Cert_Pool)
 	if added, roots_error := tls.cert_pool_parse(roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
@@ -99,13 +93,11 @@ abuse_roots :: proc() -> ^tls.Cert_Pool {
 	return roots
 }
 
-@(private = "file")
 abuse_roots_free :: proc(roots: ^tls.Cert_Pool) {
 	tls.cert_pool_destroy(roots)
 	free(roots)
 }
 
-@(private = "file")
 abuse_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool, target: string = "/", budget := 8 * time.Second) -> Client_Result {
 	return pool_exchange_request(
 		pool,
@@ -117,7 +109,6 @@ abuse_request :: proc(pool: ^Pool, port: int, roots: ^tls.Cert_Pool, target: str
 	)
 }
 
-@(private = "file")
 abuse_client :: proc(pool: ^Pool) -> ^Client {
 	for &slot in pool.slots {
 		if slot.used && slot.client != nil {
@@ -129,7 +120,6 @@ abuse_client :: proc(pool: ^Pool) -> ^Client {
 
 // Opens a connection on pool with one request while a worker steps the
 // listener, then takes the client's socket back for abuse_drive.
-@(private = "file")
 abuse_connect :: proc(t: ^testing.T, server: ^Abuse_Server, pool: ^Pool, port: int, roots: ^tls.Cert_Pool) -> ^Client {
 	sync.atomic_store(&server.stop, false)
 	worker := thread.create_and_start_with_poly_data(server, abuse_worker)
@@ -146,7 +136,6 @@ abuse_connect :: proc(t: ^testing.T, server: ^Abuse_Server, pool: ^Pool, port: i
 
 // Drives an established client's transport by hand: takes what arrived,
 // optionally queues a PING, sends what the transport has. Never reads streams.
-@(private = "file")
 abuse_drive :: proc(c: ^Client, ping: bool) {
 	now := transport_now()
 	buf: [4096]u8
@@ -178,7 +167,6 @@ abuse_drive :: proc(c: ^Client, ping: bool) {
 }
 
 // Writes GET target on stream id (static QPACK only) with FIN.
-@(private = "file")
 abuse_get :: proc(c: ^Client, id: u64, target: string) -> bool {
 	block: [64]u8
 	at := copy(block[:], []u8{0x00, 0x00, 0xd1, 0xd7, 0x51, u8(len(target))})
@@ -192,7 +180,6 @@ abuse_get :: proc(c: ^Client, id: u64, target: string) -> bool {
 	return e == .None && n == 2 + at
 }
 
-@(private = "file")
 abuse_held :: proc(s: ^Server) -> int {
 	held := 0
 	for p in s.peers {
@@ -204,7 +191,6 @@ abuse_held :: proc(s: ^Server) -> int {
 }
 
 // Spoofable PING-only Initials, each for a connection of its own.
-@(private = "file")
 abuse_strangers :: proc(t: ^testing.T, sender: net.UDP_Socket, port, count: int, tag: u8) {
 	for index in 0 ..< count {
 		name: [8]u8
@@ -215,7 +201,6 @@ abuse_strangers :: proc(t: ^testing.T, sender: net.UDP_Socket, port, count: int,
 	}
 }
 
-@(private = "file")
 abuse_retries :: proc(server: ^Server, sender: net.UDP_Socket) -> int {
 	count := 0
 	for {
@@ -231,10 +216,8 @@ abuse_retries :: proc(server: ^Server, sender: net.UDP_Socket) -> int {
 	}
 }
 
-@(private = "file")
 ABUSE_WAIT :: 5 * time.Second
 
-@(private = "file")
 Abuse_Delayed :: struct {
 	at:   time.Time,
 	to:   net.Endpoint,
@@ -447,7 +430,6 @@ h3_server_challenges_under_pressure_without_retry :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener.evicted, u64(0))
 }
 
-@(private = "file")
 Abuse_Newcomer :: struct {
 	port:   int,
 	roots:  ^tls.Cert_Pool,
@@ -457,7 +439,6 @@ Abuse_Newcomer :: struct {
 	done:   bool,
 }
 
-@(private = "file")
 abuse_newcomer :: proc(n: ^Abuse_Newcomer) {
 	pool := new(Pool)
 	started := time.now()
@@ -470,7 +451,6 @@ abuse_newcomer :: proc(n: ^Abuse_Newcomer) {
 
 // Steps the listener on this thread and drives every held client by hand,
 // with a PING from each every 500 ms, for d or until done is set.
-@(private = "file")
 abuse_ping_for :: proc(server: ^Abuse_Server, clients: []^Client, d: time.Duration, done: ^bool = nil) {
 	start := time.now()
 	last := time.Time{}
@@ -696,7 +676,6 @@ h3_connection_with_periodic_requests_stays_open :: proc(t: ^testing.T) {
 }
 
 // The request's slot on its connection: held (not released) or gone.
-@(private = "file")
 abuse_slot_held :: proc(s: ^Server, id: u64) -> (held, alive: bool) {
 	for c in s.peers {
 		p := live_of(c)
@@ -717,7 +696,6 @@ abuse_slot_held :: proc(s: ^Server, id: u64) -> (held, alive: bool) {
 // Sends GET target on stream 4 of an established connection whose client
 // never reads it, PINGs every 500 ms for d, and reports whether the request
 // still holds its slot.
-@(private = "file")
 abuse_unread :: proc(t: ^testing.T, config: Live_Config, target: string, d: time.Duration) -> (held, alive: bool, calls, releases: int) {
 	server := new(Abuse_Server)
 	defer free(server)
@@ -785,14 +763,12 @@ h3_streaming_response_with_the_opt_out_survives :: proc(t: ^testing.T) {
 }
 
 // Accepts response octets at rate octets a second.
-@(private = "file")
 Abuse_Slow_Sink :: struct {
 	start:    time.Time,
 	rate:     int,
 	accepted: int,
 }
 
-@(private = "file")
 abuse_slow_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_Status) {
 	s := cast(^Abuse_Slow_Sink)data
 	if final {
@@ -887,13 +863,11 @@ h3_slow_but_steady_download_completes :: proc(t: ^testing.T) {
 
 // Steps the listener as abuse_worker does, but once at holds for hold: the
 // listener's thread does not run, as when the host does not schedule it.
-@(private = "file")
 Abuse_Held :: struct {
 	server:   ^Abuse_Server,
 	at, hold: time.Duration,
 }
 
-@(private = "file")
 abuse_held_worker :: proc(h: ^Abuse_Held) {
 	began := time.tick_now()
 	held := false
@@ -909,13 +883,11 @@ abuse_held_worker :: proc(h: ^Abuse_Held) {
 
 // Accepts response octets at rate octets a second until until has passed
 // since the first octet, and every octet offered after it.
-@(private = "file")
 Abuse_Paced_Sink :: struct {
 	slow:  Abuse_Slow_Sink,
 	until: time.Duration,
 }
 
-@(private = "file")
 abuse_paced_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_Status) {
 	s := cast(^Abuse_Paced_Sink)data
 	if !final && s.slow.start != {} && time.since(s.slow.start) >= s.until {
@@ -1197,7 +1169,6 @@ h3_foreign_token_under_pressure_gets_a_fresh_retry :: proc(t: ^testing.T) {
 }
 
 // Sends what the client's transport has.
-@(private = "file")
 abuse_flush :: proc(c: ^Client) {
 	out: [1500]u8
 	for _ in 0 ..< 8 {
@@ -1294,12 +1265,10 @@ h3_eviction_spares_a_response_in_transit :: proc(t: ^testing.T) {
 }
 
 // Accepts response octets until limit, then none.
-@(private = "file")
 Abuse_Stall_Sink :: struct {
 	limit, accepted: int,
 }
 
-@(private = "file")
 abuse_stall_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_Status) {
 	s := cast(^Abuse_Stall_Sink)data
 	if final {
@@ -1480,7 +1449,6 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 // past any fixed hold (2.5 s was not always enough at load 430-614).
 // E2E_EXCHANGE_WAIT is the hang guard.
 
-@(private = "file")
 Tail_Hold :: struct {
 	pool:    ^Pool,
 	got:     int,
@@ -1488,7 +1456,6 @@ Tail_Hold :: struct {
 	started: bool,
 }
 
-@(private = "file")
 tail_hold_write :: proc(data: rawptr, chunk: []u8, _: bool) -> (int, Body_Status) {
 	s := cast(^Tail_Hold)data
 	if !s.started {
@@ -1503,7 +1470,6 @@ tail_hold_write :: proc(data: rawptr, chunk: []u8, _: bool) -> (int, Body_Status
 }
 
 // Whether the pool's lane has the server's close.
-@(private = "file")
 tail_hold_closed :: proc(pool: ^Pool) -> bool {
 	client := abuse_client(pool)
 
@@ -1596,7 +1562,6 @@ h3_client_reads_a_buffered_tail_after_a_clean_close :: proc(t: ^testing.T) {
 	}
 }
 
-@(private = "file")
 Close_Server :: struct {
 	using abuse: Abuse_Server,
 	code:        Error_Code,
@@ -1605,7 +1570,6 @@ Close_Server :: struct {
 
 // Steps the listener, and once the held request reached the handler closes
 // every connection with code, as the listener does at its request-idle limit.
-@(private = "file")
 close_worker :: proc(s: ^Close_Server) {
 	for !sync.atomic_load(&s.stop) {
 		listener_step(&s.listener)
@@ -1672,7 +1636,6 @@ h3_client_reports_a_clean_close_before_the_response :: proc(t: ^testing.T) {
 
 // Writes the head of POST /upload with Content-Length 5 on stream id and
 // leaves the stream open: the body is still to come.
-@(private = "file")
 abuse_post_head :: proc(c: ^Client, id: u64) -> bool {
 	block := [?]u8 {
 		0x00, 0x00, // Required Insert Count 0, Base 0
@@ -2079,7 +2042,6 @@ h3_closed_connection_resends_its_close_until_drained :: proc(t: ^testing.T) {
 
 // The response account of the request on stream id, and whether its
 // response has waited on the peer yet.
-@(private = "file")
 abuse_response_rate :: proc(s: ^Server, id: u64) -> (charged: time.Duration, started: bool) {
 	for c in s.peers {
 		p := live_of(c)

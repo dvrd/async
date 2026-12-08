@@ -228,7 +228,6 @@ handshake_ecn_adopt_carries_the_handshake_spaces :: proc(t: ^testing.T) {
 	testing.expect(t, f.disabled, "a connection that starts the space over fails it")
 }
 
-@(private)
 grammar_test_var :: proc(dst: []u8, at: ^int, value: u64) {
 	n, e := quic.varint_encode(dst[at^:], value)
 	assert(e == .None)

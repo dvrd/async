@@ -929,7 +929,6 @@ Qpack_Cancel_Probe :: struct {
 	released, dropped, handled: int,
 	reason:                     Release_Reason,
 }
-@(private)
 qpack_cancel_probe_release :: proc(data: rawptr, r: ^Server_Request) {
 	probe := cast(^Qpack_Cancel_Probe)data
 
@@ -938,12 +937,10 @@ qpack_cancel_probe_release :: proc(data: rawptr, r: ^Server_Request) {
 		probe.reason = r.release_reason
 	}
 }
-@(private)
 qpack_cancel_probe_drop :: proc(data: rawptr) {
 	probe := cast(^Qpack_Cancel_Probe)data
 	probe.dropped += 1
 }
-@(private)
 qpack_cancel_probe_handler :: proc(data: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	probe := cast(^Qpack_Cancel_Probe)data
 	probe.handled += 1
@@ -1173,7 +1170,6 @@ h3_phase_ready_blocked_response_releases_without_connection_close :: proc(t: ^te
 	testing.expect(t, slot.released && !s.dead && !s.timeout_closing)
 }
 
-@(private)
 phase_test_policy :: proc() -> Request_Phase_Policy {
 	return {
 		enabled = true,
@@ -1807,7 +1803,6 @@ h3_phase_explicit_response_budget_is_finite_total_and_invalid_releases_once :: p
 	live_release(s, legacy, .Connection)
 }
 
-@(private)
 producer_failure_case :: proc(t: ^testing.T, phases: bool) {
 	s := new(Live)
 	defer free(s)
@@ -1861,7 +1856,6 @@ h3_response_producer_failure_is_stream_local_with_both_phase_policies :: proc(t:
 	producer_failure_case(t, true)
 }
 
-@(private)
 handler_failure_case :: proc(t: ^testing.T, phases: bool) {
 	s := new(Live)
 	defer free(s)
@@ -1928,7 +1922,6 @@ h3_handler_failed_is_stream_local_with_both_phase_policies :: proc(t: ^testing.T
 	handler_failure_case(t, true)
 }
 
-@(private = "file")
 Late_Upload_Probe :: struct {
 	calls, released: int,
 }
@@ -1973,14 +1966,10 @@ h3_phase_handler_budget_starts_when_the_request_is_complete :: proc(t: ^testing.
 	live_release(s, slot, .Connection)
 }
 
-@(private = "file")
 fault_many: [64]Field
-@(private = "file")
 fault_large: [7001]u8
-@(private = "file")
 fault_one: [3][1]Field
 
-@(private = "file")
 fault_handler :: proc(data: rawptr, r: ^Server_Request, out: ^Server_Response) -> Response_Status {
 	out^ = {
 		status = 200,
@@ -2193,7 +2182,6 @@ h3_late_reset_of_retired_response_does_not_fail_next_exchange :: proc(t: ^testin
 	testing.expect(t, !client.response_ready && !client.dead)
 }
 
-@(private = "file")
 tunnel_state_slot :: proc(s: ^Live) -> ^In_Stream {
 	slot := live_in_stream(s, 0)
 	slot.opened = true
@@ -2688,7 +2676,6 @@ Request_Bench :: struct {
 	peer_dec: Decoder,
 }
 
-@(private)
 bench_open :: proc() -> ^Request_Bench {
 	b := new(Request_Bench)
 	b.s = new(Live)
@@ -2698,7 +2685,6 @@ bench_open :: proc() -> ^Request_Bench {
 	return b
 }
 
-@(private)
 bench_close :: proc(b: ^Request_Bench, slot: ^In_Stream) {
 	if slot != nil {
 		live_release(b.s, slot, .Connection)
@@ -2723,7 +2709,6 @@ Wire_Frame :: struct {
 
 // The frames as a client would send them, the field sections encoded
 // without the sender's own checks.
-@(private)
 bench_wire :: proc(b: ^Request_Bench, frames: []Wire_Frame) -> [dynamic]u8 {
 	wire: [dynamic]u8
 	varint :: proc(wire: ^[dynamic]u8, value: u64) {
@@ -2761,7 +2746,6 @@ bench_wire :: proc(b: ^Request_Bench, frames: []Wire_Frame) -> [dynamic]u8 {
 
 // Feeds wire to a new request slot chunk octets at a time, as the receive
 // loop does, the last octet with the stream's end.
-@(private)
 bench_feed :: proc(b: ^Request_Bench, id: u64, wire: []u8, chunk: int) -> ^In_Stream {
 	s := b.s
 	slot := live_in_stream(s, id)

@@ -7,7 +7,6 @@ import "core:strings"
 import "core:testing"
 import "shared:async/http/hpack"
 
-@(private)
 qpack_open :: proc(
 	enc: ^Encoder,
 	dec: ^Decoder,
@@ -26,7 +25,6 @@ qpack_open :: proc(
 	return decoder_init(dec, de, ds, db, capacity, nil, DEFAULT_LIMITS)
 }
 
-@(private)
 qpack_feed :: proc(table: ^Table, src, scratch: []u8, limits: Limits) -> Error {
 	rest := src
 
@@ -44,7 +42,6 @@ qpack_feed :: proc(table: ^Table, src, scratch: []u8, limits: Limits) -> Error {
 	return {}
 }
 
-@(private)
 tables_match :: proc(t: ^testing.T, a, b: ^Table) {
 	testing.expect_value(t, a.capacity, b.capacity)
 	testing.expect_value(t, a.size, b.size)
@@ -1117,7 +1114,6 @@ h3_string_entry_points_validate_limits :: proc(t: ^testing.T) {
 	testing.expect(t, ok == nil && value == "a" && consumed == 2)
 }
 
-@(private)
 codec_hex :: proc(text: string, dst: []u8) -> []u8 {
 	decoded, ok := hex.decode_into_buffer(transmute([]u8)text, dst)
 	assert(ok)
@@ -1125,7 +1121,6 @@ codec_hex :: proc(text: string, dst: []u8) -> []u8 {
 	return decoded
 }
 
-@(private)
 codec_guard :: proc() -> mem.Allocator {
 	return mem.panic_allocator()
 }
@@ -1263,7 +1258,6 @@ qpack_invalid_references_name_their_error :: proc(t: ^testing.T) {
 }
 
 // What an instruction or section may change in a dynamic table.
-@(private = "file")
 table_state :: proc(table: ^Table) -> [6]u64 {
 	return {table.insert_count, u64(table.live), u64(table.size), u64(table.capacity), u64(table.oldest), u64(table.used)}
 }
@@ -1282,7 +1276,6 @@ QIFS_DIR :: "../../../tests/testdata/qpack/qifs/"
 
 // The header lists of a QIF file: name TAB value lines, a blank line between
 // lists, # comments. The strings point into text.
-@(private = "file")
 qifs_lists :: proc(text: string) -> [dynamic][dynamic]Field {
 	lists: [dynamic][dynamic]Field
 	current: [dynamic]Field
@@ -1314,7 +1307,6 @@ qifs_lists :: proc(text: string) -> [dynamic][dynamic]Field {
 	return lists
 }
 
-@(private = "file")
 qifs_big_endian :: proc(src: []u8) -> u64 {
 	value: u64
 
@@ -1330,7 +1322,6 @@ qifs_big_endian :: proc(src: []u8) -> u64 {
 // encoder stream and stream n the field section of the nth header list. A
 // section that refers to entries not yet inserted waits, as a blocked stream
 // does, until encoder-stream input inserts them.
-@(private = "file")
 qifs_decode :: proc(t: ^testing.T, run: Qifs_Run, lists: [][dynamic]Field) {
 	entries := make([]Entry, run.capacity / 32 + 1)
 	defer delete(entries)

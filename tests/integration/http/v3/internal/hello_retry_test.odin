@@ -14,20 +14,17 @@ import "core:thread"
 import "core:time"
 import "shared:async/tls"
 
-@(private = "file")
 Retry_Run :: struct {
 	live: ^Live,
 	stop: bool,
 }
 
-@(private = "file")
 retry_worker :: proc(r: ^Retry_Run) {
 	for !sync.atomic_load(&r.stop) && !r.live.dead {
 		_ = live_step(r.live)
 	}
 }
 
-@(private = "file")
 retry_ok :: proc(_: rawptr, _: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	response^ = {
 		status = 200,

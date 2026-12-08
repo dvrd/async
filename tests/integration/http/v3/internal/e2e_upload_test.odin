@@ -470,7 +470,6 @@ e2e_response_reset_keeps_the_peer_code :: proc(t: ^testing.T) {
 // The server resets only its response (RESET_STREAM with H3_INTERNAL_ERROR,
 // no STOP_SENDING) while the request body is still being sent, as the hook
 // below does to every request stream it has received octets on.
-@(private = "file")
 response_reset_hook :: proc(f: ^E2E) {
 	for peer in f.listener.peers {
 		if peer == nil || !peer.adopted {

@@ -5,7 +5,6 @@ import "shared:async/quic"
 import "core:testing"
 import "core:time"
 
-@(private)
 grammar_test_keys :: proc(h: ^quic.Handshake) {
 	key := [16]u8 {
 		0 = 42,
@@ -21,7 +20,6 @@ grammar_test_keys :: proc(h: ^quic.Handshake) {
 	h.handshake_write = h.handshake_read
 	h.have_handshake = true
 }
-@(private)
 grammar_test_client :: proc() -> ^Client {
 	c := new(Client)
 	c.scid_len = copy(c.scid[:], "clientid")
@@ -46,7 +44,6 @@ grammar_test_client :: proc() -> ^Client {
 
 	return c
 }
-@(private)
 grammar_test_live :: proc() -> ^Live {
 	s := new(Live)
 	copy(s.scid[:], "serverid")
@@ -73,7 +70,6 @@ grammar_test_live :: proc() -> ^Live {
 
 	return s
 }
-@(private)
 grammar_test_packet :: proc(h: ^quic.Handshake, dst, source, plain, packet: []u8, pn: u64 = 0) -> int {
 	hn, _, he := quic.long_header_encode_v1(
 		packet,
@@ -94,7 +90,6 @@ grammar_test_packet :: proc(h: ^quic.Handshake, dst, source, plain, packet: []u8
 
 	return hn + n
 }
-@(private)
 grammar_test_var :: proc(dst: []u8, at: ^int, value: u64) {
 	n, e := quic.varint_encode(dst[at^:], value)
 	assert(e == .None)

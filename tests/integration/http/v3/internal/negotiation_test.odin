@@ -80,7 +80,6 @@ h3_server_version_negotiation_is_stateless_and_version_independent :: proc(t: ^t
 	}
 }
 
-@(private)
 parameter_test_close :: proc(t: ^testing.T, packet: []u8, keys: ^quic.Initial_Keys) {
 	assert(quic.initial_header_protection_remove(packet, keys) == .None)
 	view, _, de := quic.packet_decode_v1(packet)
@@ -175,7 +174,6 @@ h3_parameter_errors_emit_protected_transport_close_before_teardown :: proc(t: ^t
 
 // The frames of the first packet of datagram, at level, opened with h's keys
 // (the server's Initial keys for an Initial packet); the length of that packet.
-@(private)
 crypto_close_open :: proc(t: ^testing.T, h: ^quic.Handshake, keys: ^quic.Initial_Keys, datagram: []u8, plain: []u8) -> (frames: []u8, used: int) {
 	view, consumed, de := quic.packet_decode_v1(datagram)
 	if !testing.expect_value(t, de, quic.Error.None) {
@@ -289,7 +287,6 @@ h3_tls_failure_closes_with_crypto_error_at_each_level_the_peer_reads :: proc(t: 
 
 // A client Initial packet from h with plain as its frames (PADDING after
 // them), filling a 1200-byte datagram in dst.
-@(private)
 raw_client_initial :: proc(h: ^quic.Handshake, odcid: string, plain: []u8, pn: u64, dst: []u8) {
 	// The header: type, version, both connection IDs, an empty token, a
 	// 2-byte Length and a 4-byte packet number.
@@ -379,7 +376,6 @@ h3_client_hello_without_transport_parameters_is_refused :: proc(t: ^testing.T) {
 }
 
 // Bytes the listener sends to socket while it steps for wait.
-@(private)
 // Steps the listener and counts the bytes it sends to socket: until more
 // than at_least arrived (or deadline passes, a hang guard), then for after
 // more, the window in which anything past a limit would show. How soon the

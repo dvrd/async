@@ -209,7 +209,6 @@ h2_api_contract :: proc(t: ^testing.T) {
 	testing.expect_value(t, hpack.limits_validate(hp), .Invalid_Config)
 }
 
-@(private = "file")
 defer_window_updates :: proc(capture: ^Test_Receive_Capture) -> int {
 	count, at := 0, 0
 
@@ -228,7 +227,6 @@ defer_window_updates :: proc(capture: ^Test_Receive_Capture) -> int {
 }
 
 // Feeds until the engine has nothing more to do without the event being taken.
-@(private = "file")
 defer_settle :: proc(c: ^Connection, capture: ^Test_Receive_Capture, wire: []u8) {
 	at := 0
 

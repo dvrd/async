@@ -67,9 +67,7 @@ hex_text :: proc(dst: []u8, src: []u8) -> string {
 
 // The peer is one binary at one path: tests run concurrently, so one of them
 // builds it while the others wait, and none execs it while it is written.
-@(private = "file")
 peer_once: sync.Once
-@(private = "file")
 peer_built: bool
 
 peer_build :: proc(t: ^testing.T) -> bool {
@@ -82,7 +80,6 @@ peer_build :: proc(t: ^testing.T) -> bool {
 	return peer_built
 }
 
-@(private = "file")
 peer_build_once :: proc() {
 	flags, _ := interop_library(nil, .Nghttp3)
 	command: [dynamic]string
@@ -518,7 +515,6 @@ h3_nghttp3_peer :: proc(t: ^testing.T) {
 	expect_same_fields(t, back_fields[:back_count], custom_request[:])
 }
 
-@(private)
 qpack_feed :: proc(table: ^Table, src, scratch: []u8, limits: Limits) -> Error {
 	rest := src
 
@@ -536,7 +532,6 @@ qpack_feed :: proc(table: ^Table, src, scratch: []u8, limits: Limits) -> Error {
 	return {}
 }
 
-@(private)
 codec_hex :: proc(text: string, dst: []u8) -> []u8 {
 	decoded, ok := hex.decode_into_buffer(transmute([]u8)text, dst)
 	assert(ok)

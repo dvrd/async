@@ -878,7 +878,6 @@ h2_extended_connect_server_advertises_and_accepts_protocol :: proc(t: ^testing.T
 	connect_test_server(t, false)
 }
 
-@(private)
 connect_test_server :: proc(t: ^testing.T, initial: bool) {
 	c: Connection
 	assert(
@@ -978,7 +977,6 @@ connect_test_server :: proc(t: ^testing.T, initial: bool) {
 // allow and must never be left waiting for credit the engine holds.
 
 // A server engine and a peer that keeps its send windows from what it reads.
-@(private = "file")
 Fb :: struct {
 	c:            Connection,
 	inbox:        [dynamic]u8,
@@ -1020,7 +1018,6 @@ Fb :: struct {
 	reads:        int,
 }
 
-@(private = "file")
 fb_frame :: proc(f: ^Fb, kind: u8, flags: u8, stream: u32, payload: []u8) {
 	n := len(payload)
 	header := [9]u8{u8(n >> 16), u8(n >> 8), u8(n), kind, flags, u8(stream >> 24), u8(stream >> 16), u8(stream >> 8), u8(stream)}
@@ -1028,14 +1025,12 @@ fb_frame :: proc(f: ^Fb, kind: u8, flags: u8, stream: u32, payload: []u8) {
 	append(&f.inbox, ..payload)
 }
 
-@(private = "file")
 fb_get32 :: proc(b: []u8) -> u32 {
 	return u32(b[0]) << 24 | u32(b[1]) << 16 | u32(b[2]) << 8 | u32(b[3])
 }
 
 // Reads what the server wrote: WINDOW_UPDATEs widen the peer's windows, a
 // SETTINGS changes its stream windows and is acknowledged.
-@(private = "file")
 fb_take :: proc(f: ^Fb) -> bool {
 	progress := false
 	for {
@@ -1107,7 +1102,6 @@ fb_take :: proc(f: ^Fb) -> bool {
 }
 
 // Serves the engine's credit and writes without new input.
-@(private = "file")
 fb_serve :: proc(f: ^Fb) {
 	for _ in 0 ..< 16 {
 		idle := connection_feed(&f.c, nil, 1 << 20)
@@ -1119,7 +1113,6 @@ fb_serve :: proc(f: ^Fb) {
 }
 
 // One turn of a transport loop; true on progress.
-@(private = "file")
 fb_round :: proc(f: ^Fb) -> bool {
 	progress := fb_take(f)
 	if f.at < len(f.inbox) {
@@ -1190,7 +1183,6 @@ fb_round :: proc(f: ^Fb) -> bool {
 	return fb_take(f) || progress
 }
 
-@(private = "file")
 fb_settle :: proc(f: ^Fb) {
 	for _ in 0 ..< 1000 {
 		if !fb_round(f) {
@@ -1204,7 +1196,6 @@ fb_settle :: proc(f: ^Fb) {
 // the opening exchange. Its stream windows are as large, or stream_window
 // octets when that is not negative (zero: the engine's default, a quarter of
 // the connection's).
-@(private = "file")
 fb_start :: proc(f: ^Fb, window: int, stream_window := -1, scope: budget.Scope = {}) {
 	heap := rt.heap_allocator()
 	f.inbox.allocator, f.out.allocator = heap, heap
@@ -1227,7 +1218,6 @@ fb_start :: proc(f: ^Fb, window: int, stream_window := -1, scope: budget.Scope =
 }
 
 // Opens stream id with a POST (no content-length).
-@(private = "file")
 fb_open :: proc(f: ^Fb, id: u32) {
 	block := [6]u8{0x83, 0x87, 0x84, 0x41, 0x01, 'a'}
 	fb_frame(f, 1, FLAG_END_HEADERS, id, block[:])
@@ -1236,7 +1226,6 @@ fb_open :: proc(f: ^Fb, id: u32) {
 
 // Sends up to n octets of DATA on id as the windows allow, in frames of at
 // most frame octets; returns how many went.
-@(private = "file")
 fb_send :: proc(f: ^Fb, id: u32, n: i64, frame: i64 = 16384, end := false) -> i64 {
 	sent := i64(0)
 	payload: [16384]u8
@@ -1257,7 +1246,6 @@ fb_send :: proc(f: ^Fb, id: u32, n: i64, frame: i64 = 16384, end := false) -> i6
 
 // Sends n octets on id, driving the engine whenever the windows are spent;
 // false when the peer was left waiting with nothing to wake it.
-@(private = "file")
 fb_transfer :: proc(f: ^Fb, id: u32, n: i64, frame: i64 = 16384, end := false) -> bool {
 	left := n
 	for _ in 0 ..< 1 << 20 {
@@ -1276,7 +1264,6 @@ fb_transfer :: proc(f: ^Fb, id: u32, n: i64, frame: i64 = 16384, end := false) -
 }
 
 // The credit the engine has handled on a window: returned, or held.
-@(private = "file")
 fb_credited :: proc(f: ^Fb, id: u32) -> i64 {
 	if id == 0 {
 		return f.credit[0] + f.c._state._inbound._receive_held
@@ -1291,7 +1278,6 @@ fb_credited :: proc(f: ^Fb, id: u32) -> i64 {
 	return f.credit[id] + held
 }
 
-@(private = "file")
 fb_finish :: proc(f: ^Fb) {
 	_ = connection_abort(&f.c)
 	for _ in 0 ..< 200 {
@@ -1559,7 +1545,6 @@ h2_flow_credit_with_tiny_reads_into_a_crowded_window :: proc(t: ^testing.T) {
 
 // Sends up to n octets on id while the windows allow, letting the engine
 // serve its credit between rounds; returns how many went.
-@(private = "file")
 fb_fill :: proc(f: ^Fb, id: u32, n: i64) -> i64 {
 	sent := i64(0)
 	for sent < n {
@@ -1574,7 +1559,6 @@ fb_fill :: proc(f: ^Fb, id: u32, n: i64) -> i64 {
 }
 
 // The handle of stream id.
-@(private = "file")
 fb_handle :: proc(f: ^Fb, id: u32) -> Stream_Handle {
 	handle, found := stream_map_find(&f.c._state._streams, id)
 	assert(found)
@@ -1584,7 +1568,6 @@ fb_handle :: proc(f: ^Fb, id: u32) -> Stream_Handle {
 // Drops what the application left unread of stream id
 // (connection_read_drop), as a facade does for a stream that was reset or
 // cancelled: its connection credit goes back.
-@(private = "file")
 fb_drop :: proc(f: ^Fb, id: u32) {
 	if handle, found := stream_map_find(&f.c._state._streams, id); found {
 		_ = connection_read_drop(&f.c, handle)
@@ -1593,7 +1576,6 @@ fb_drop :: proc(f: ^Fb, id: u32) {
 }
 
 // Reads what the application left unread of stream id.
-@(private = "file")
 fb_read_held :: proc(f: ^Fb, id: u32) {
 	handle := fb_handle(f, id)
 	for f.held[id] > 0 {
@@ -1605,7 +1587,6 @@ fb_read_held :: proc(f: ^Fb, id: u32) {
 
 // The received DATA the streams hold unread now, in octets, and what their
 // buffers allocated for it.
-@(private = "file")
 fb_held_bytes :: proc(f: ^Fb) -> (unread, allocated: int) {
 	for id in 1 ..< u32(len(f.held)) {
 		if handle, found := stream_map_find(&f.c._state._streams, id); found {
@@ -1626,7 +1607,6 @@ FB_STREAM :: 65536
 // What the streams hold unread never passes the connection budget, and what
 // their buffers allocate passes the unread octets by at most
 // receive_buffer_slack.
-@(private = "file")
 fb_expect_bounded :: proc(t: ^testing.T, f: ^Fb, streams: int, loc := #caller_location) {
 	unread, allocated := fb_held_bytes(f)
 	testing.expectf(t, unread <= FB_BUDGET, "unread %d over the budget", unread, loc = loc)
@@ -2281,14 +2261,12 @@ test_send_count_release :: proc(storage: []u8, user_data: rawptr) {
 // request head becomes an oversized Headers_Event with no fields, so the
 // server can answer 431; trailers and responses fail their own stream.
 
-@(private = "file")
 oversized_frame :: proc(dst: ^[dynamic]u8, kind, flags: u8, id: u32, payload: []u8) {
 	n := len(payload)
 	append(dst, u8(n >> 16), u8(n >> 8), u8(n), kind, flags, u8(id >> 24), u8(id >> 16), u8(id >> 8), u8(id))
 	append(dst, ..payload)
 }
 
-@(private = "file")
 oversized_literal :: proc(dst: ^[dynamic]u8, first: u8, name, value: string) {
 	append(dst, first, u8(len(name)))
 	append(dst, name)
@@ -2306,7 +2284,6 @@ oversized_literal :: proc(dst: ^[dynamic]u8, first: u8, name, value: string) {
 	append(dst, value)
 }
 
-@(private = "file")
 oversized_rst :: proc(capture: ^Test_Receive_Capture, role: Role) -> (count: int, id: u32, code: u32, goaways: int) {
 	at := 0
 	if role == .Client {
@@ -2327,7 +2304,6 @@ oversized_rst :: proc(capture: ^Test_Receive_Capture, role: Role) -> (count: int
 	return
 }
 
-@(private = "file")
 oversized_config :: proc(role: Role) -> Config {
 	config := connection_fixture_config(role)
 	limits, _ := config.limits.?
@@ -2766,7 +2742,6 @@ h2_oversized_sections_spend_the_unproductive_budget :: proc(t: ^testing.T) {
 // A host bounds the first by its frame-read deadline; a DATA payload is the
 // body's and does not count.
 
-@(private = "file")
 rp_frame :: proc(kind: u8, flags: u8, stream: u32, payload: []u8) -> [dynamic]u8 {
 	n := len(payload)
 	frame := make([dynamic]u8, rt.heap_allocator())
@@ -2776,7 +2751,6 @@ rp_frame :: proc(kind: u8, flags: u8, stream: u32, payload: []u8) -> [dynamic]u8
 }
 
 // Feeds bytes whole, then releases every event and drops the output.
-@(private = "file")
 rp_feed :: proc(c: ^Connection, bytes: []u8) {
 	result := connection_feed(c, bytes, 1 << 20)
 	assert(result.error == nil)
@@ -2802,7 +2776,6 @@ rp_feed :: proc(c: ^Connection, bytes: []u8) {
 	}
 }
 
-@(private = "file")
 rp_expect :: proc(t: ^testing.T, c: ^Connection, receiving: bool, frames: u64, loc := #caller_location) {
 	progress, ok := connection_receive_progress(c)
 	testing.expect(t, ok, "the progress was read", loc = loc)
@@ -2907,10 +2880,8 @@ receive_progress_tracks_partial_frames_and_header_blocks :: proc(t: ^testing.T) 
 // again and that the allocator is back at zero. Each run logs its seed
 // first, and every failure names it.
 
-@(private = "file")
 NS :: 512
 
-@(private = "file")
 Rz :: struct {
 	c:            Connection,
 	inbox:        [dynamic]u8,
@@ -2943,7 +2914,6 @@ Rz :: struct {
 	seed:         u64,
 }
 
-@(private = "file")
 rz_rand :: proc(f: ^Rz, n: int) -> int {
 	f.rng ~= f.rng << 13
 	f.rng ~= f.rng >> 7
@@ -2954,7 +2924,6 @@ rz_rand :: proc(f: ^Rz, n: int) -> int {
 	return int(f.rng % u64(n))
 }
 
-@(private = "file")
 rz_frame :: proc(f: ^Rz, kind: u8, flags: u8, stream: u32, payload: []u8) {
 	n := len(payload)
 	header := [9]u8{u8(n >> 16), u8(n >> 8), u8(n), kind, flags, u8(stream >> 24), u8(stream >> 16), u8(stream >> 8), u8(stream)}
@@ -2962,12 +2931,10 @@ rz_frame :: proc(f: ^Rz, kind: u8, flags: u8, stream: u32, payload: []u8) {
 	append(&f.inbox, ..payload)
 }
 
-@(private = "file")
 rz_get32 :: proc(b: []u8) -> u32 {
 	return u32(b[0]) << 24 | u32(b[1]) << 16 | u32(b[2]) << 8 | u32(b[3])
 }
 
-@(private = "file")
 rz_take :: proc(f: ^Rz) -> bool {
 	progress := false
 	for {
@@ -3040,7 +3007,6 @@ rz_take :: proc(f: ^Rz) -> bool {
 	return progress
 }
 
-@(private = "file")
 rz_round :: proc(f: ^Rz) -> bool {
 	progress := rz_take(f)
 	if f.at < len(f.inbox) {
@@ -3105,7 +3071,6 @@ rz_round :: proc(f: ^Rz) -> bool {
 	return rz_take(f) || progress
 }
 
-@(private = "file")
 rz_settle :: proc(f: ^Rz) {
 	for _ in 0 ..< 2000 {
 		if !rz_round(f) {
@@ -3118,7 +3083,6 @@ rz_settle :: proc(f: ^Rz) {
 // Exact connection accounting: every octet of the budget is in the window the
 // peer may use, held credit, discard credit, a pending credit transaction, a
 // frame being processed, or a stream's unread buffer.
-@(private = "file")
 rz_check :: proc(f: ^Rz) {
 	s := f.c._state
 	r := &s._inbound
@@ -3194,7 +3158,6 @@ rz_check :: proc(f: ^Rz) {
 	}
 }
 
-@(private = "file")
 rz_open :: proc(f: ^Rz) {
 	id := f.next_id
 	if int(id) >= NS {
@@ -3208,7 +3171,6 @@ rz_open :: proc(f: ^Rz) {
 	f.stream_avail[id] = f.peer_iw
 }
 
-@(private = "file")
 rz_data :: proc(f: ^Rz, id: u32) {
 	avail := min(f.conn_avail, f.stream_avail[id], 16384)
 	if avail < 0 {
@@ -3254,7 +3216,6 @@ rz_data :: proc(f: ^Rz, id: u32) {
 	}
 }
 
-@(private = "file")
 rz_app :: proc(f: ^Rz) {
 	s := f.c._state
 	id := u32(1 + 2 * rz_rand(f, NS / 2))
@@ -3294,7 +3255,6 @@ rz_app :: proc(f: ^Rz) {
 	_ = s
 }
 
-@(private = "file")
 rz_run :: proc(t: ^testing.T, seed: u64, limits: Limits, steps: int) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
@@ -4201,7 +4161,6 @@ h2_receive_default_window_is_advertised :: proc(t: ^testing.T) {
 	assert(connection_destroy(&connection) == nil)
 }
 
-@(private)
 Test_Send_Reentry :: struct {
 	c:              ^Connection,
 	allocator:      mem.Allocator,
@@ -4211,7 +4170,6 @@ Test_Send_Reentry :: struct {
 	inside_bytes:   int,
 }
 
-@(private)
 test_send_release_connection :: proc(storage: []u8, user_data: rawptr) {
 	probe := cast(^Test_Send_Reentry)user_data
 	probe.calls += 1
@@ -4225,7 +4183,6 @@ test_send_release_connection :: proc(storage: []u8, user_data: rawptr) {
 	delete(storage, probe.allocator)
 }
 
-@(private)
 test_ping_ack :: proc(t: ^testing.T, c: ^Connection, payload: [8]u8) -> int {
 	copy_payload := payload
 	wire: Test_Receive_Wire
@@ -4413,7 +4370,6 @@ h2_local_ping_event_pressure :: proc(t: ^testing.T) {
 }
 
 // Error code of the last GOAWAY in captured output, or -1.
-@(private)
 test_goaway_code :: proc(capture: ^Test_Receive_Capture) -> (code: int, last_stream: u32) {
 	code = -1
 	at := 0
@@ -4455,7 +4411,6 @@ test_rst_code :: proc(capture: ^Test_Receive_Capture, id: u32) -> (code: int) {
 	return
 }
 
-@(private)
 test_unproductive_server :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive_Capture, budget: int) {
 	config := test_receive_config(.Server)
 	limits, _ := config.limits.?
@@ -4834,11 +4789,9 @@ h2_unsolicited_acks_and_closed_stream_credit_spend_the_budget :: proc(t: ^testin
 	}
 }
 
-@(private = "file")
 PRIORITY_UPDATE_PAYLOAD :: []u8{0, 0, 0, 1, 'u', '=', '1'}
 
 // One request per turn, answered and reaped, so streams never accumulate.
-@(private = "file")
 test_priority_session :: proc(t: ^testing.T, c: ^Connection, requests: int, signals_per_request: int) -> (ended: bool) {
 	block: [64]u8
 	n := test_receive_request(block[:], '0')
@@ -5222,7 +5175,6 @@ h2_completed_streams_refund_the_budget :: proc(t: ^testing.T) {
 // Stream errors on streams this endpoint does not track: an idle stream cannot
 // be reset (RFC 9113 section 6.4), and a closed one is not reset twice.
 
-@(private = "file")
 untracked_count :: proc(capture: ^Test_Receive_Capture, kind: u8) -> (count: int, code: u32) {
 	at := 0
 	for at + 9 <= capture.output_n {
@@ -5240,7 +5192,6 @@ untracked_count :: proc(capture: ^Test_Receive_Capture, kind: u8) -> (count: int
 	return
 }
 
-@(private = "file")
 untracked_server :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive_Capture) {
 	limits := DEFAULT_LIMITS
 	limits.streams = 1
@@ -5544,7 +5495,6 @@ h2_empty_data_spends_the_budget :: proc(t: ^testing.T) {
 // SETTINGS and the ACK of its own, with stream 1 open: its request sent
 // whole when end_request, its response head (:status 200) received unless
 // head is false.
-@(private)
 test_unproductive_client :: proc(
 	t: ^testing.T,
 	c: ^Connection,

@@ -16,7 +16,6 @@ import "shared:async/tls"
 LIVE_STALL_HANDSHAKE :: 5 * time.Second
 LIVE_STALL_PAST :: 300 * time.Millisecond
 
-@(private = "file")
 live_stall_ok :: proc(_: rawptr, _: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	response^ = {
 		status = 200,
@@ -29,7 +28,6 @@ live_stall_ok :: proc(_: rawptr, _: ^Server_Request, response: ^Server_Response)
 // completed its handshake (its Finished went out, the server has not taken
 // it); without, until the server answered the client's first flight and the
 // client has not read the answer.
-@(private = "file")
 live_stall_run :: proc(t: ^testing.T, finish: bool) -> (server_complete, server_closed: bool) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)
@@ -160,7 +158,6 @@ LIVE_IDLE_GAP :: 2 * time.Second
 // the server's task is held LIVE_STALL_PAST past its idle deadline, and then
 // steps. Returns whether the second request was answered, and whether the
 // server closed the connection.
-@(private = "file")
 live_idle_stall_run :: proc(t: ^testing.T, ask: bool) -> (answered, server_closed: bool) {
 	store := retry_test_store(t)
 	defer tls.certificate_destroy(store)

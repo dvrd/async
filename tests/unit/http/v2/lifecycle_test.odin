@@ -76,7 +76,6 @@ h2_detached_stream_owners :: proc(t: ^testing.T) {
 	budget.release_scope(&root)
 }
 
-@(private)
 crossing_config :: proc(role: Role) -> Config {
 	limits := DEFAULT_LIMITS
 	limits.streams, limits.reserved_streams = 8, 2
@@ -88,7 +87,6 @@ crossing_config :: proc(role: Role) -> Config {
 	return {role = role, limits = limits, initial_stream_capacity = 8}
 }
 
-@(private)
 crossing_feed :: proc(c: ^Connection, capture: ^Test_Receive_Capture, wire: []u8, rounds: int = 200) -> (int, Feed_Result) {
 	at := 0
 	last: Feed_Result
@@ -1788,7 +1786,6 @@ test_receive_events :: proc(c: ^Connection, capture: ^Test_Receive_Capture) -> b
 // Minimal reproductions of "checkpoint ACK written before a recorded reset's
 // RST_STREAM". Each fails on a tree without lifecycle_resets_before_ack.
 
-@(private = "file")
 Reset_Order_Pair :: struct {
 	c:      [2]Connection,
 	wire:   [2][dynamic]u8, // everything side k has written
@@ -1796,7 +1793,6 @@ Reset_Order_Pair :: struct {
 	stream: [2]Stream_Handle,
 }
 
-@(private = "file")
 reset_order_take :: proc(p: ^Reset_Order_Pair, k: int, frames: int = 1 << 30) -> int {
 	moved := 0
 	for moved < frames {
@@ -1811,7 +1807,6 @@ reset_order_take :: proc(p: ^Reset_Order_Pair, k: int, frames: int = 1 << 30) ->
 	return moved
 }
 
-@(private = "file")
 reset_order_events :: proc(p: ^Reset_Order_Pair, k: int) {
 	for {
 		view, ok := connection_poll(&p.c[k])
@@ -1827,7 +1822,6 @@ reset_order_events :: proc(p: ^Reset_Order_Pair, k: int) {
 	}
 }
 
-@(private = "file")
 reset_order_feed :: proc(p: ^Reset_Order_Pair, k: int) -> Feed_Result {
 	source := p.wire[1 - k][p.fed[k]:]
 	result := connection_feed(&p.c[k], source, 10000)
@@ -1836,7 +1830,6 @@ reset_order_feed :: proc(p: ^Reset_Order_Pair, k: int) -> Feed_Result {
 	return result
 }
 
-@(private = "file")
 reset_order_settle :: proc(p: ^Reset_Order_Pair) {
 	for _ in 0 ..< 200 {
 		for k in 0 ..< 2 {
@@ -1852,7 +1845,6 @@ reset_order_settle :: proc(p: ^Reset_Order_Pair) {
 
 // Index of the first frame of the given type (and stream, and ACK flag) that
 // side k wrote at or after byte `from`; -1 when there is none.
-@(private = "file")
 reset_order_find :: proc(p: ^Reset_Order_Pair, k: int, from: int, kind: u8, stream: u32, ack: bool) -> int {
 	at := from
 	index := 0
@@ -1869,7 +1861,6 @@ reset_order_find :: proc(p: ^Reset_Order_Pair, k: int, from: int, kind: u8, stre
 	return -1
 }
 
-@(private = "file")
 reset_order_start :: proc(p: ^Reset_Order_Pair, control_frames: int) {
 	for k in 0 ..< 2 {
 		limits := DEFAULT_LIMITS
@@ -1886,7 +1877,6 @@ reset_order_start :: proc(p: ^Reset_Order_Pair, control_frames: int) {
 	assert(p.stream[1] != (Stream_Handle{}))
 }
 
-@(private = "file")
 reset_order_finish :: proc(p: ^Reset_Order_Pair) {
 	for k in 0 ..< 2 {
 		_ = connection_abort(&p.c[k])
@@ -1980,7 +1970,6 @@ h2_reset_before_acknowledgement_progresses_with_a_full_queue :: proc(t: ^testing
 	reset_order_finish(p)
 }
 
-@(private)
 test_local_ack :: proc(t: ^testing.T, c: ^Connection) {
 	wire: Test_Receive_Wire
 	test_receive_frame(&wire, 4, 1, 0, nil)
@@ -2020,7 +2009,6 @@ h2_connection_fail_sends_goaway_with_the_code :: proc(t: ^testing.T) {
 
 // Turns of the lifecycle, the flush and the output, with no acknowledgement
 // from the peer; the frames written go to capture.
-@(private = "file")
 test_lifecycle_unacknowledged :: proc(t: ^testing.T, c: ^Connection, capture: ^Test_Receive_Capture) {
 	for _ in 0 ..< 256 {
 		result := connection_lifecycle(c, 1)
@@ -2037,7 +2025,6 @@ test_lifecycle_unacknowledged :: proc(t: ^testing.T, c: ^Connection, capture: ^T
 }
 
 // Frames of one type in capture's output; stream any when 0.
-@(private = "file")
 test_lifecycle_frames :: proc(capture: ^Test_Receive_Capture, kind: u8, stream: u32 = 0) -> int {
 	count, at := 0, 0
 

@@ -474,7 +474,6 @@ e2e_resumption_and_early_data_across_two_connections :: proc(t: ^testing.T) {
 }
 
 // What the thread of pool_exchange_request_fits_a_small_thread_stack runs.
-@(private = "file")
 Small_Stack_Run :: struct {
 	ctx:    runtime.Context,
 	f:      ^E2E,
@@ -487,7 +486,6 @@ Small_Stack_Run :: struct {
 // caller's copy of the result and pool_exchange_request's own (about 210 KiB
 // each, the result is returned by value) and some 300 KiB for the QUIC and
 // TLS frames below client_exchange.
-@(private = "file")
 SMALL_STACK_BYTES :: 1024 * 1024
 
 // pool_exchange_request runs on a thread with a 1 MiB stack, a new lane and

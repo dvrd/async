@@ -60,14 +60,11 @@ e2e_phase_watch :: proc(f: ^E2E) {
 // A budget no request of this file comes near unless nothing progresses: the
 // phases a request is not meant to outlive get it, so how fast a loaded host
 // runs the client, the handler or the listener is never what is tested.
-@(private = "file")
 E2E_PHASE_GUARD :: 30 * time.Second
 // How long an exchange or tunnel step may take before the test calls it hung.
 // Nothing here is meant to come near it; it is no bound on latency.
-@(private = "file")
 E2E_HANG :: 20 * time.Second
 // The short budgets, each given to the one request meant to outlive it.
-@(private = "file")
 E2E_PHASE_SHORT :: Request_Phase_Policy {
 	enabled              = true,
 	header               = 300 * time.Millisecond,
@@ -78,12 +75,10 @@ E2E_PHASE_SHORT :: Request_Phase_Policy {
 	connect_close        = time.Second,
 	large_body_threshold = 20000,
 }
-@(private = "file")
 E2E_HANDLER_SHORT :: 400 * time.Millisecond
 
 // The budgets of the listener's connections from their next request on.
 // Each phase reads its budget from the connection's config when it begins.
-@(private = "file")
 e2e_phase_budgets :: proc(f: ^E2E, phases: Request_Phase_Policy, request_timeout: time.Duration) {
 	sync.lock(&f.lock)
 	defer sync.unlock(&f.lock)
@@ -96,7 +91,6 @@ e2e_phase_budgets :: proc(f: ^E2E, phases: Request_Phase_Policy, request_timeout
 	}
 }
 
-@(private = "file")
 e2e_phase_guard :: proc() -> Request_Phase_Policy {
 	return {
 		enabled              = true,
@@ -322,7 +316,6 @@ e2e_request_phase_expiry_resets_only_its_stream :: proc(t: ^testing.T) {
 // An upload source that fills the lane's socket on its first read: datagrams
 // the lane must take in, and drop, before it reaches whatever the server sends
 // after them. Its later reads are counted once the server left the body phase.
-@(private = "file")
 E2E_Backlog_Upload :: struct {
 	upload:              E2E_Upload,
 	f:                   ^E2E,
@@ -332,7 +325,6 @@ E2E_Backlog_Upload :: struct {
 	sent:                bool,
 	reads_after_reset:   int,
 }
-@(private = "file")
 e2e_backlog_upload_read :: proc(data: rawptr, dst: []u8) -> (int, bool) {
 	b := cast(^E2E_Backlog_Upload)data
 
@@ -474,7 +466,6 @@ e2e_phase_reset_reaches_a_lane_behind_queued_datagrams :: proc(t: ^testing.T) {
 // request is in its body phase, until the client has sent all of it
 // (delivered, set on the client's thread) and the phase's deadline has
 // passed: the request's datagrams wait in the listener's socket meanwhile.
-@(private = "file")
 E2E_Phase_Stall :: struct {
 	armed, stalled: bool,
 	// atomic: the listener is stalling, and the client sent all of its request.
@@ -488,7 +479,6 @@ E2E_Phase_Stall :: struct {
 // The upload: its first chunk goes out with the request's head, and the rest
 // only once the listener took them in and stalls in the body phase, so the
 // rest waits in the listener's socket whatever the host's scheduling.
-@(private = "file")
 e2e_phase_stall_read :: proc(data: rawptr, dst: []u8) -> (int, bool) {
 	w := cast(^E2E_Phase_Stall)data
 
@@ -506,7 +496,6 @@ e2e_phase_stall_read :: proc(data: rawptr, dst: []u8) -> (int, bool) {
 // The client's cancel hook, run on its thread every turn: the request's FIN
 // went into a packet and no datagram waits to be sent, so on loopback every
 // octet of the request is in the listener's socket.
-@(private = "file")
 e2e_phase_stall_delivered :: proc(data: rawptr) -> bool {
 	w := cast(^E2E_Phase_Stall)data
 	c := w.lane
@@ -519,7 +508,6 @@ e2e_phase_stall_delivered :: proc(data: rawptr) -> bool {
 
 	return false
 }
-@(private = "file")
 e2e_phase_stall :: proc(f: ^E2E) {
 	w := cast(^E2E_Phase_Stall)f.hook_data
 

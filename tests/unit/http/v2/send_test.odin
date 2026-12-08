@@ -36,7 +36,6 @@ import "core:bytes"
 //
 //   task test -- --package v2 --internal-only -- -define:ODIN_TEST_NAMES=http2.zz_starve_reset_single_slot
 
-@(private = "file")
 Sv :: struct {
 	c:       Connection,
 	inbox:   [dynamic]u8, // what the peer has sent
@@ -55,7 +54,6 @@ Sv :: struct {
 	ack:     int, // PING acknowledgements written
 }
 
-@(private = "file")
 sv_frame :: proc(s: ^Sv, kind: u8, flags: u8, stream: u32, payload: []u8) {
 	n := len(payload)
 	header := [9]u8{u8(n >> 16), u8(n >> 8), u8(n), kind, flags, u8(stream >> 24), u8(stream >> 16), u8(stream >> 8), u8(stream)}
@@ -63,7 +61,6 @@ sv_frame :: proc(s: ^Sv, kind: u8, flags: u8, stream: u32, payload: []u8) {
 	append(&s.inbox, ..payload)
 }
 
-@(private = "file")
 sv_take :: proc(s: ^Sv) {
 	for {
 		view, ok := connection_output_front(&s.c)
@@ -102,7 +99,6 @@ sv_take :: proc(s: ^Sv) {
 	}
 }
 
-@(private = "file")
 sv_events :: proc(s: ^Sv) {
 	for {
 		view, ok := connection_poll(&s.c)
@@ -127,7 +123,6 @@ sv_events :: proc(s: ^Sv) {
 }
 
 // One turn of a transport loop.
-@(private = "file")
 sv_round :: proc(s: ^Sv) {
 	sv_take(s)
 	for s.at < len(s.inbox) {
@@ -148,7 +143,6 @@ sv_round :: proc(s: ^Sv) {
 	sv_take(s)
 }
 
-@(private = "file")
 sv_start :: proc(s: ^Sv, control_frames: int) {
 	heap := rt.heap_allocator()
 	s.inbox.allocator = heap
@@ -178,7 +172,6 @@ sv_start :: proc(s: ^Sv, control_frames: int) {
 	assert(s.at == len(s.inbox))
 }
 
-@(private = "file")
 sv_finish :: proc(s: ^Sv) {
 	_ = connection_abort(&s.c)
 	for _ in 0 ..< 200 {
@@ -197,7 +190,6 @@ sv_finish :: proc(s: ^Sv) {
 	delete(s.order)
 }
 
-@(private = "file")
 sv_data :: proc(s: ^Sv, stream: u32) {
 	octets: [SV_DATA]u8
 	sv_frame(s, 0, 0, stream, octets[:])
@@ -208,7 +200,6 @@ SV_DATA :: 1024
 
 // The credit of a window the server has handled: returned in WINDOW_UPDATEs
 // or held until it reaches the threshold.
-@(private = "file")
 sv_credited :: proc(s: ^Sv, stream: u32) -> int {
 	if stream == 0 {
 		return s.credit[0] + int(s.c._state._inbound._receive_held)
@@ -226,7 +217,6 @@ SV_TRACE :: #config(SV_TRACE, false)
 // Rounds within which a waiting frame must be written.
 SV_BOUND :: 8
 
-@(private = "file")
 Sv_Case :: struct {
 	slots:     int,
 	warm:      int, // rounds of DATA before the application acts
@@ -236,7 +226,6 @@ Sv_Case :: struct {
 	peer_ping: bool, // a peer PING arrives two rounds after the reset
 }
 
-@(private = "file")
 sv_starve :: proc(t: ^testing.T, k: Sv_Case) {
 	s := new(Sv, rt.heap_allocator())
 	defer free(s, rt.heap_allocator())
@@ -418,7 +407,6 @@ zz_starve_cold_reset_single_slot :: proc(t: ^testing.T) {
 	sv_starve(t, {slots = 1, resets = 1})
 }
 
-@(private)
 connect_test_fields :: proc() -> [6]hpack.Field {
 	return {
 		{":method", "CONNECT", false},
@@ -1094,7 +1082,6 @@ h2_data_frames_hold_only_their_own_stream_chunk :: proc(t: ^testing.T) {
 // A client stream whose peer starts it with a zero window (SETTINGS_INITIAL_
 // WINDOW_SIZE 0) and min as Limits.data_frame_min_bytes, its body of body
 // octets queued with END_STREAM.
-@(private)
 test_send_dribble_start :: proc(t: ^testing.T, c: ^Connection, body: int, min: int = 0) -> Stream_Handle {
 	config := test_receive_config(.Client)
 	limits, _ := config.limits.?
@@ -1115,7 +1102,6 @@ test_send_dribble_start :: proc(t: ^testing.T, c: ^Connection, body: int, min: i
 
 // The peer grants the stream increment octets of credit count times, a frame
 // each; what the connection writes after each lands on tape.
-@(private)
 test_send_grant :: proc(t: ^testing.T, c: ^Connection, tape: ^Test_Send_Tape, id: u32, increment: u32, count: int = 1) {
 	for _ in 0 ..< count {
 		wire: Test_Receive_Wire
@@ -1210,7 +1196,6 @@ test_receive_config :: proc(role: Role) -> Config {
 	return config
 }
 
-@(private)
 test_send_fields :: proc(method: string = "CUSTOM", length: string = "0") -> [5]hpack.Field {
 	return {
 		{":method", method, false},
@@ -1221,7 +1206,6 @@ test_send_fields :: proc(method: string = "CUSTOM", length: string = "0") -> [5]
 	}
 }
 
-@(private)
 test_send_start :: proc(t: ^testing.T, c: ^Connection, role: Role, settings: []u8 = nil) {
 	capture: Test_Receive_Capture
 	wire: Test_Receive_Wire
@@ -1626,7 +1610,6 @@ send_empty_final_counts_as_pending_output :: proc(t: ^testing.T) {
 	assert(connection_destroy(&c) == nil)
 }
 
-@(private)
 test_control_start :: proc(t: ^testing.T, c: ^Connection, role: Role, config: Config) {
 	assert(connection_init(c, config, {}, rt.heap_allocator()) == nil)
 	test_send_start(t, c, role)

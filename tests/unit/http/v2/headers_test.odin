@@ -344,7 +344,6 @@ h2_headers_lengths_bounds :: proc(t: ^testing.T) {
 }
 
 // Assertions run outside both-panic context so diagnostics can use formatting.
-@(private)
 h2_headers_panic_probe :: proc() -> bool {
 	context.allocator = mem.panic_allocator(); context.temp_allocator = mem.panic_allocator()
 	fields := [4]hpack.Field {

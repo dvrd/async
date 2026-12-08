@@ -394,7 +394,6 @@ chunk_trailer_bounds_follow_the_configuration :: proc(t: ^testing.T) {
 
 // One-octet chunks a body may be cut into: the base allowance and what the
 // octets they carry earn.
-@(private = "file")
 CHUNK_TINY_LIMIT :: CHUNK_COUNT_LIMIT + CHUNK_COUNT_LIMIT / CHUNK_FAIR_SIZE
 
 // A body within its size limit is not refused for the number of ordinary
@@ -420,7 +419,6 @@ chunk_count_scales_with_the_body :: proc(t: ^testing.T) {
 	testing.expect(t, e == nil && done)
 }
 
-@(private)
 fuzz_next :: proc(state: ^u64) -> u64 {
 	state^ ~= state^ << 13
 	state^ ~= state^ >> 7

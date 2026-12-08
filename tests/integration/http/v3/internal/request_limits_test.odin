@@ -12,7 +12,6 @@ Limits_Probe :: struct {
 	calls, fields, cookie: int,
 }
 
-@(private = "file")
 limits_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Response) -> Response_Status {
 	probe := cast(^Limits_Probe)user
 	probe.calls += 1
@@ -33,7 +32,6 @@ limits_handler :: proc(user: rawptr, r: ^Server_Request, response: ^Server_Respo
 	return .Ready
 }
 
-@(private = "file")
 Limits_Fixture :: struct {
 	server: ^Retry_Server,
 	worker: ^thread.Thread,
@@ -43,7 +41,6 @@ Limits_Fixture :: struct {
 	port:   int,
 }
 
-@(private = "file")
 limits_start :: proc(t: ^testing.T, f: ^Limits_Fixture, probe: ^Limits_Probe, fields, octets: int) {
 	f.store = retry_test_store(t)
 	f.server = new(Retry_Server)
@@ -70,7 +67,6 @@ limits_start :: proc(t: ^testing.T, f: ^Limits_Fixture, probe: ^Limits_Probe, fi
 	f.pool = new(Pool)
 }
 
-@(private = "file")
 limits_stop :: proc(f: ^Limits_Fixture) {
 	pool_close(f.pool)
 	free(f.pool)
@@ -83,7 +79,6 @@ limits_stop :: proc(f: ^Limits_Fixture) {
 	tls.certificate_destroy(f.store)
 }
 
-@(private = "file")
 limits_exchange :: proc(f: ^Limits_Fixture, headers: []Field) -> Client_Result {
 	return pool_exchange_request(
 		f.pool,
@@ -95,7 +90,6 @@ limits_exchange :: proc(f: ^Limits_Fixture, headers: []Field) -> Client_Result {
 	)
 }
 
-@(private = "file")
 limits_connections :: proc(f: ^Limits_Fixture) -> int {
 	count := 0
 

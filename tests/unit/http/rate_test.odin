@@ -5,7 +5,6 @@ import "core:time"
 
 RT_T0 :: i64(1_000_000_000_000)
 
-@(private = "file")
 at :: proc(d: time.Duration) -> i64 {
 	return RT_T0 + i64(d)
 }

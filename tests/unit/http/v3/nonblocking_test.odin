@@ -19,7 +19,6 @@ client_pump_once_reports_a_missing_or_dead_lane :: proc(t: ^testing.T) {
 	testing.expect(t, !alive && idle)
 }
 
-@(private = "file")
 nonblocking_test_next :: proc(data: rawptr, destination: []u8) -> (int, Upload_Status) {
 	return 0, .Pending
 }
@@ -170,12 +169,10 @@ client_response_and_trailer_fields_by_index :: proc(t: ^testing.T) {
 	}
 }
 
-@(private = "file")
 nonblocking_test_cancelled :: proc(data: rawptr) -> bool {
 	return true
 }
 
-@(private = "file")
 exchange_is_zero :: proc(x: ^Pool_Exchange) -> bool {
 	for b in mem.ptr_to_bytes(x) {
 		if b != 0 {
@@ -451,7 +448,6 @@ client_connect_poll_fails_a_ready_tunnel_on_a_dead_lane :: proc(t: ^testing.T) {
 	}
 }
 
-@(private = "file")
 nonblocking_test_never :: proc(data: rawptr) -> bool {
 	return false
 }

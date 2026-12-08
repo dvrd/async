@@ -241,7 +241,6 @@ Sink_Probe :: struct {
 	finals, pauses: int,
 	failed:         bool,
 }
-@(private)
 sink_probe_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, Body_Status) {
 	p := cast(^Sink_Probe)data
 
@@ -519,7 +518,6 @@ frame_decoders_survive_mutated_and_random_input :: proc(t: ^testing.T) {
 	)
 }
 
-@(private)
 fuzz_next :: proc(state: ^u64) -> u64 {
 	state^ ~= state^ << 13
 	state^ ~= state^ >> 7
@@ -527,7 +525,6 @@ fuzz_next :: proc(state: ^u64) -> u64 {
 	return state^
 }
 
-@(private)
 fuzz_mutate :: proc(state: ^u64, wire: []u8, storage: []u8) -> []u8 {
 	length := min(len(wire), len(storage))
 	copy(storage[:length], wire[:length])
@@ -594,7 +591,6 @@ h3_stream_reset_accepts_terminal_state_and_preserves_core_failure :: proc(t: ^te
 	testing.expect(t, !live_stream_reset(s, slot, .H3_Internal_Error) && s.dead)
 }
 
-@(private = "file")
 scope_test_response :: proc(count: int, line: u8) -> (dead: bool, err: Client_Error, ready: bool) {
 	c := new(Client)
 	defer free(c)
@@ -680,7 +676,6 @@ h3_settings_decode_single_pass_contract :: proc(t: ^testing.T) {
 	testing.expect(t, dst == before)
 }
 
-@(private)
 trailer_test_frame :: proc(c: ^Client, dst: []u8, fields: []Field, kind: Section_Kind) -> int {
 	block: [2048]u8
 	n, error, _ := headers_encode(&c.enc, 0, block[:], fields, kind)
@@ -1063,7 +1058,6 @@ h3_max_push_id_cannot_decrease :: proc(t: ^testing.T) {
 	testing.expect(t, max_push_id_receive_test(&ends, 9) == nil)
 }
 
-@(private)
 max_push_id_receive_test :: proc(ends: ^Endpoint_Streams, value: u64) -> Error {
 	payload: [8]u8
 	n, _ := varint_encode(payload[:], value)
@@ -1379,7 +1373,6 @@ Response_Frame :: struct {
 
 // Writes the frames to the client's response stream and ends it, the field
 // sections encoded without the sender's own checks.
-@(private)
 response_wire :: proc(c: ^Client, stream: ^Client_Stream, frames: []Response_Frame) {
 	for frame in frames {
 		payload: []u8
@@ -1410,7 +1403,6 @@ response_wire :: proc(c: ^Client, stream: ^Client_Stream, frames: []Response_Fra
 	stream.fin = true
 }
 
-@(private)
 client_saved_header :: proc(c: ^Client, name: string) -> bool {
 	for i in 0 ..< c.header_count {
 		h := c.header_offsets[i]
@@ -1637,7 +1629,6 @@ h3_client_response_ignores_unknown_frames_anywhere :: proc(t: ^testing.T) {
 // Feeds a response head of `octets` octets of field values, encoded as
 // literals, through a client stream buffer as the receive loop does: a
 // HEADERS frame larger than the buffer is gathered whole before it is decoded.
-@(private = "file")
 large_head_response :: proc(t: ^testing.T, octets: int, bound := CLIENT_HEAD_BYTES) -> (c: ^Client, s: ^Client_Stream) {
 	c = new(Client)
 	c.head_bytes = bound

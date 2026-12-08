@@ -10,7 +10,7 @@ import rt "base:runtime"
 // temporary go -overlay test; no installed source is changed or copied here.
 // Source/command/version manifests: http293/evidence/hpack-primitives/.
 // Published RFC7541 vectors are also independently checked by exact bytes.
-@(rodata, private)
+@(rodata)
 HPACK_TEST_INTEGERS := [?]struct {
 	prefix: u8,
 	value:  u64,
@@ -154,7 +154,7 @@ HPACK_TEST_INTEGERS := [?]struct {
 	{8, 18446744073709551615, "ff80feffffffffffffff01"},
 }
 
-@(rodata, private)
+@(rodata)
 HPACK_TEST_HUFFMAN := [?]struct {
 	plain, wire: string,
 } {
@@ -1087,7 +1087,6 @@ huffman_decode_round_trips_every_octet :: proc(t: ^testing.T) {
 	testing.expect(t, string(decoded[:]) == string(plain[:]))
 }
 
-@(private)
 block_test_fields :: proc(t: ^testing.T, actual, expected: []Field) {
 	testing.expect_value(t, len(actual), len(expected))
 
@@ -1098,7 +1097,6 @@ block_test_fields :: proc(t: ^testing.T, actual, expected: []Field) {
 	}
 }
 
-@(private)
 block_test_decode :: proc(d: ^Decoder, s: ^Field_Section, wire: []u8, budget: u32 = 64) -> Block_Result {
 	if error := decoder_begin(d, s); error != nil {
 		return {status = .Failed, error = error}
@@ -1131,7 +1129,6 @@ hpack_block_limits :: proc(t: ^testing.T) {
 	block_test_reentrant_disposal(t)
 }
 
-@(private)
 block_test_updates :: proc(t: ^testing.T) {
 	d: Decoder
 	e: Encoder
@@ -1173,7 +1170,6 @@ block_test_updates :: proc(t: ^testing.T) {
 	decoder_destroy(&other)
 }
 
-@(private)
 block_test_malformed :: proc(t: ^testing.T) {
 	for vector in ([]struct {
 			wire: []u8,
@@ -1265,7 +1261,6 @@ block_test_malformed :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 block_test_transaction :: proc(t: ^testing.T) {
 	e: Encoder
 	testing.expect_value(t, encoder_init(&e, DEFAULT_LIMITS, 4096, rt.heap_allocator()), nil)
@@ -1326,7 +1321,6 @@ block_test_transaction :: proc(t: ^testing.T) {
 	testing.expect(t, bytes.equal(output[:n], []u8{0x10, 2, 0, 0xff, 2, 1, 0x80}))
 }
 
-@(private)
 block_test_ownership :: proc(t: ^testing.T) {
 	d: Decoder
 	a, b: Field_Section
@@ -1359,7 +1353,6 @@ block_test_ownership :: proc(t: ^testing.T) {
 	testing.expect_value(t, section_reset(&a), nil)
 }
 
-@(private)
 block_test_allocations :: proc(t: ^testing.T) {
 	// Every allocation point of all three independent owner constructors.
 	for constructor in 0 ..< 3 {
@@ -1402,13 +1395,11 @@ block_test_allocations :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 Block_Test_Fail :: struct {
 	backing:              mem.Allocator,
 	allocations, fail_at: int,
 }
 
-@(private)
 block_test_fail_allocator :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -1431,14 +1422,12 @@ block_test_fail_allocator :: proc(
 	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
 
-@(private)
 Block_Test_Grant :: struct {
 	backing:              mem.Allocator,
 	calls, fail_at, mode: int,
 	grant, raw_grant:     []u8,
 }
 
-@(private)
 block_test_grant_allocator :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -1507,7 +1496,6 @@ block_test_grant_allocator :: proc(
 	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
 
-@(private)
 block_test_grants :: proc(t: ^testing.T) {
 	// Four malformed grants at every allocation point, plus misalignment at
 	// every typed metadata allocation; exact raw Free size is checked by fixture.
@@ -1562,7 +1550,6 @@ block_test_grants :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 block_test_reuse_and_maximum :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
@@ -1670,7 +1657,6 @@ block_test_reuse_and_maximum :: proc(t: ^testing.T) {
 	mem.tracking_allocator_destroy(&track)
 }
 
-@(private)
 Block_Test_Reentry :: struct {
 	backing:   mem.Allocator,
 	owner:     rawptr,
@@ -1678,7 +1664,6 @@ Block_Test_Reentry :: struct {
 	reentered: bool,
 }
 
-@(private)
 block_test_reentry_allocator :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -1707,7 +1692,6 @@ block_test_reentry_allocator :: proc(
 	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, location)
 }
 
-@(private)
 block_test_reentrant_disposal :: proc(t: ^testing.T) {
 	for kind in 0 ..< 3 {
 		track: mem.Tracking_Allocator
@@ -1904,7 +1888,6 @@ hpack_discard_mode_with_a_table_larger_than_the_section :: proc(t: ^testing.T) {
 // consume more than it was given.
 FUZZ_ROUNDS :: 100_000
 
-@(private)
 fuzz_next :: proc(state: ^u64) -> u64 {
 	state^ ~= state^ << 13
 	state^ ~= state^ >> 7
@@ -1912,7 +1895,6 @@ fuzz_next :: proc(state: ^u64) -> u64 {
 	return state^
 }
 
-@(private)
 fuzz_mutate :: proc(state: ^u64, wire: []u8, storage: []u8) -> []u8 {
 	count := min(len(wire), len(storage))
 	copy(storage[:count], wire[:count])

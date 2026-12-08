@@ -18,7 +18,6 @@ H1_Curl_Job :: struct {
 	sent_ok:   bool,
 }
 
-@(private)
 h1_curl_serve :: proc(worker: ^thread.Thread) {
 	job := cast(^H1_Curl_Job)worker.data
 	_ = net.set_option(job.listener, .Receive_Timeout, 6 * time.Second)

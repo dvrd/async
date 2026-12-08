@@ -8,12 +8,10 @@ import "core:os"
 
 // Ready plus a positive consume is acceptance. An oversize length is a frame
 // error even when the payload is absent; a short buffer is Need_Input, not a frame.
-@(private)
 h2_gate_accepted :: proc(result: Decode_Result) -> bool {
 	return result.error == nil && result.status == .Ready && result.consumed > 0
 }
 
-@(private)
 h2_gate_put :: proc(dst: []u8, length: u32, kind: u8, flags: u8, id: u32) {
 	dst[0], dst[1], dst[2] = u8(length >> 16), u8(length >> 8), u8(length)
 	dst[3], dst[4] = kind, flags
@@ -26,7 +24,6 @@ h2_bounded_frame_gate :: proc(t: ^testing.T) {
 	h2_gate_bounded_round_trip(t)
 }
 
-@(private)
 h2_gate_rejects_oversize_and_truncated :: proc(t: ^testing.T) {
 	header: [9]u8
 	h2_gate_put(header[:], INITIAL_MAX_FRAME_SIZE + 1, u8(Frame_Type.Data), 0, 1)
@@ -87,7 +84,6 @@ h2_gate_rejects_oversize_and_truncated :: proc(t: ^testing.T) {
 	testing.expect_value(t, out, out_before)
 }
 
-@(private)
 h2_gate_bounded_round_trip :: proc(t: ^testing.T) {
 	payload := [?]u8{'a', 'b', 'c'}
 	dst: [32]u8
@@ -129,7 +125,6 @@ h2_gate_bounded_round_trip :: proc(t: ^testing.T) {
 // given.
 FUZZ_ROUNDS :: 300_000
 
-@(private)
 fuzz_next :: proc(state: ^u64) -> u64 {
 	state^ ~= state^ << 13
 	state^ ~= state^ >> 7
@@ -137,7 +132,6 @@ fuzz_next :: proc(state: ^u64) -> u64 {
 	return state^
 }
 
-@(private)
 fuzz_inside :: proc(inner, outer: []u8) -> bool {
 	if len(inner) == 0 {
 		return true
@@ -281,7 +275,6 @@ h2_payload_conformance :: proc(t: ^testing.T) {
 	payload_test_maximum(t)
 }
 
-@(private)
 payload_test_encode :: proc(kind: Frame_Type, dst, source: []u8) -> (int, Error) {
 	#partial switch kind {
 	case .Data:
@@ -326,7 +319,6 @@ payload_test_encode :: proc(kind: Frame_Type, dst, source: []u8) -> (int, Error)
 	return 0, .Invalid_Input
 }
 
-@(private)
 payload_test_encoders :: proc(t: ^testing.T) {
 	original := context
 	defer context = original
@@ -382,7 +374,6 @@ payload_test_encoders :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 payload_test_views :: proc(t: ^testing.T) {
 	original := context
 	defer context = original
@@ -469,7 +460,6 @@ payload_test_views :: proc(t: ^testing.T) {
 	payload_test_settings(t)
 }
 
-@(private)
 payload_test_settings :: proc(t: ^testing.T) {
 	entries := [4]Setting {
 		{.Header_Table_Size, 0},
@@ -507,7 +497,6 @@ payload_test_settings :: proc(t: ^testing.T) {
 	testing.expect(t, se == nil && settings.ack && settings_count(settings) == 0)
 }
 
-@(private)
 payload_test_errors :: proc(t: ^testing.T) {
 	original := context
 	defer context = original
@@ -617,7 +606,6 @@ payload_test_errors :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 payload_test_aliases :: proc(t: ^testing.T) {
 	original := context
 	defer context = original
@@ -658,7 +646,6 @@ payload_test_aliases :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 payload_test_maximum :: proc(t: ^testing.T) {
 	source := make([]u8, int(MAX_FRAME_SIZE) + 1)
 	defer delete(source)
@@ -688,7 +675,6 @@ payload_test_maximum :: proc(t: ^testing.T) {
 // Numeric fixtures follow RFC9113 section6 frame layouts. SETTINGS is the
 // unchanged public Surf/system libcurl8.7.1+nghttp2 frame captured by the owned
 // TLS peer in native133/evidence/protocol-parity/receipt.json, not this encoder.
-@(private)
 FRAME_TEST_WIRES := [?]string {
 	"000003000100000001616263",
 	"00000101040000000188",
@@ -706,7 +692,6 @@ FRAME_TEST_WIRES := [?]string {
 	"00000100080000000100",
 }
 
-@(private)
 frame_test_bytes :: proc(text: string, buffer: []u8) -> []u8 {
 	decoded, valid := hex.decode_into_buffer(transmute([]u8)text, buffer)
 	assert(valid)
@@ -721,7 +706,6 @@ h2_frame_conformance :: proc(t: ^testing.T) {
 	frame_test_maximum(t)
 }
 
-@(private)
 frame_test_vectors :: proc(t: ^testing.T) {
 	original := context
 	defer context = original
@@ -773,7 +757,6 @@ frame_test_vectors :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 frame_test_errors :: proc(t: ^testing.T) {
 	original := context
 	defer context = original
@@ -846,7 +829,6 @@ frame_test_errors :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 frame_test_maximum :: proc(t: ^testing.T) {
 	wire := make([]u8, FRAME_HEADER_SIZE + int(MAX_FRAME_SIZE) + 1)
 	defer delete(wire)
@@ -876,14 +858,12 @@ Gate_Outcome :: enum {
 	Unsupported,
 }
 
-@(private)
 H2_Release_OOM :: struct {
 	backing: mem.Allocator,
 	calls:   int,
 	fail_at: int,
 }
 
-@(private)
 h2_release_oom :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -906,7 +886,6 @@ h2_release_oom :: proc(
 	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
-@(private)
 h2_release_frame_closed :: proc(src: []u8) -> bool {
 	_, result := frame_decode(src, INITIAL_MAX_FRAME_SIZE)
 
@@ -917,7 +896,6 @@ h2_release_frame_closed :: proc(src: []u8) -> bool {
 	return result.consumed > 0 && result.consumed <= len(src)
 }
 
-@(private)
 h2_release_tally :: proc(rows: []Gate_Outcome) -> (pass, skipped, unsupported: int) {
 	for row in rows {
 		switch row {
