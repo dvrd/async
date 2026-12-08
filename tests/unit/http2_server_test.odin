@@ -2144,12 +2144,14 @@ h2_server_rate_accounts_skip_handler_time :: proc(t: ^testing.T) {
 		return .Waiting
 	}
 	d := &o.s._driver
+	// Before either account begins: each charges the real time from its own
+	// start, so the bound must count from before both.
+	started := time.tick_now()
 	http.rate_begin(&d.output, 1000, time.Hour)
 	d.output_blocked, d.output_charged = true, true
 
 	testing.expect(t, h2_server_body_rate(o.s, o.st), "the body's account began")
 	h2_driver_output_tick(d)
-	started := time.tick_now()
 	for _ in 0 ..< 4 {
 		// 200 ms waited on the client, then a handler call.
 		h2_one_advance(&o, 200 * time.Millisecond)
