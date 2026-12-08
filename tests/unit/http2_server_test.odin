@@ -1513,9 +1513,9 @@ h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
 			break
 		}
 	}
-	testing.expectf(t, st.final_sent, "the response did not end: head_sent %v offset %d state %v frames %v", st.head_sent, st.offset, x.state, h2_wire_frames(peer.out[:], heap))
 	frames := h2_wire_frames(peer.out[:], heap)
 	defer delete(frames, heap)
+	testing.expectf(t, st.final_sent, "the response did not end: head_sent %v offset %d state %v frames %v", st.head_sent, st.offset, x.state, frames)
 	heads, data_with_octets, empty_ends := 0, 0, 0
 	for frame in frames {
 		if frame.stream != 1 {
