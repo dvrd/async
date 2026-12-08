@@ -23,7 +23,6 @@ LISTENER_CID_SLOTS :: 1024
 
 Listener_CID_Slot :: struct {
 	occupied:   bool,
-	tombstone:  bool,
 	length:     u8,
 	id:         [20]u8,
 	peer_index: u16,
@@ -167,7 +166,6 @@ listener_cid_insert :: proc(s: ^Listener, cid: []u8, peer_index: int) -> u16 {
 	}
 
 	start := listener_cid_hash(cid)
-	tombstone := -1
 
 	for offset in 0 ..< LISTENER_CID_SLOTS {
 		at := (start + offset) & (LISTENER_CID_SLOTS - 1)
@@ -185,19 +183,6 @@ listener_cid_insert :: proc(s: ^Listener, cid: []u8, peer_index: int) -> u16 {
 			continue
 		}
 
-		if slot.tombstone {
-			if tombstone < 0 {
-				tombstone = at
-			}
-
-			continue
-		}
-
-		if tombstone >= 0 {
-			at = tombstone
-			slot = &s.cid_index[at]
-		}
-
 		slot^ = Listener_CID_Slot {
 			occupied   = true,
 			length     = u8(len(cid)),
@@ -208,21 +193,52 @@ listener_cid_insert :: proc(s: ^Listener, cid: []u8, peer_index: int) -> u16 {
 		return u16(at + 1)
 	}
 
-	if tombstone >= 0 {
-		slot := &s.cid_index[tombstone]
-		slot^ = Listener_CID_Slot {
-			occupied   = true,
-			length     = u8(len(cid)),
-			peer_index = u16(peer_index),
-		}
-
-		copy(slot.id[:], cid)
-		return u16(tombstone + 1)
-	}
-
 	return 0
 }
 
+// Empties the index's slot at and shifts back the entries after it that
+// probed past it, so every lookup still ends at the first empty slot and the
+// index needs no tombstones (linear probing's backward-shift deletion). A
+// moved entry's peer is told its new slot.
+listener_cid_remove :: proc(s: ^Listener, at: int) {
+	hole := at
+	s.cid_index[hole] = {}
+
+	for offset in 1 ..< LISTENER_CID_SLOTS {
+		next := (at + offset) & (LISTENER_CID_SLOTS - 1)
+		slot := s.cid_index[next]
+
+		if !slot.occupied {
+			return
+		}
+
+		home := listener_cid_hash(slot.id[:slot.length])
+
+		// The entry stays when its home lies cyclically after the hole and
+		// at or before its slot: a lookup from home still reaches it.
+		if (next - home) & (LISTENER_CID_SLOTS - 1) < (next - hole) & (LISTENER_CID_SLOTS - 1) {
+			continue
+		}
+
+		s.cid_index[hole] = slot
+		s.cid_index[next] = {}
+
+		if int(slot.peer_index) < len(s.peers) {
+			if p := s.peers[slot.peer_index]; p != nil {
+				for &encoded in p.cid_slot {
+					if encoded == u16(next + 1) {
+						encoded = u16(hole + 1)
+					}
+				}
+			}
+		}
+
+		hole = next
+	}
+}
+
+// Removes the index entries of the connection at peer_index. Called before
+// the connection leaves s.peers, however it leaves.
 listener_cid_forget :: proc(s: ^Listener, peer_index: int) {
 	if peer_index < 0 || peer_index >= len(s.peers) {
 		return
@@ -234,28 +250,21 @@ listener_cid_forget :: proc(s: ^Listener, peer_index: int) {
 		return
 	}
 
-	for encoded in p.cid_slot {
+	for i in 0 ..< len(p.cid_slot) {
+		encoded := p.cid_slot[i]
+
 		if encoded == 0 {
 			continue
 		}
 
 		at := int(encoded - 1)
-
-		if at < 0 || at >= LISTENER_CID_SLOTS {
-			continue
-		}
-
+		assert(at < LISTENER_CID_SLOTS)
 		slot := &s.cid_index[at]
-
-		if slot.occupied && slot.peer_index == u16(peer_index) {
-			slot.occupied = false
-			slot.tombstone = true
-			slot.length = 0
-			slot.id = {}
-		}
+		assert(slot.occupied && slot.peer_index == u16(peer_index))
+		p.cid_slot[i] = 0
+		listener_cid_remove(s, at)
 	}
 
-	p.cid_slot = {}
 	p.cid_scid = {}
 	p.cid_scid_len = 0
 	p.cid_odcid = {}
@@ -294,11 +303,7 @@ listener_cid_lookup :: proc(s: ^Listener, cid: []u8) -> int {
 		slot := &s.cid_index[at]
 
 		if !slot.occupied {
-			if !slot.tombstone {
-				return -1
-			}
-
-			continue
+			return -1
 		}
 
 		if slot.length != u8(len(cid)) || string(slot.id[:slot.length]) != string(cid) {

@@ -3517,7 +3517,7 @@ server_service :: proc(s: ^quic.Listener, complete: bool) {
 	context.allocator = s.allocator
 	now := transport_now()
 
-	for &c in s.peers {
+	for &c, i in s.peers {
 		p := live_of(c)
 
 		if p == nil || live_service_skips(p, now) {
@@ -3546,6 +3546,7 @@ server_service :: proc(s: ^quic.Listener, complete: bool) {
 		if !live_timing_tick(p) ||
 		   p.dead ||
 		   p.adopted && quic.drain_complete(&p.transport, transport_now()) {
+			quic.listener_cid_forget(s, i)
 			live_close(p)
 			free(p)
 			c = nil
