@@ -1433,16 +1433,24 @@ h3_release_error :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> Error {
 		return mem.Allocator_Error.Out_Of_Memory
 	case .Malformed:
 		return protocol_failed()
-	case .Connection:
-		if !l._stopped {
-			return internal_fault(.Invalid_Connection)
-		}
-
-		if l._error != nil {
-			return l._error
-		}
-
+	case .Peer_Closed:
+		// The peer closed the connection cleanly (docs/errors.md row 12), as
+		// the client reports a clean close before the response.
+		return .EOF
+	case .Rejected:
+		// Refused by this side before processing, while the connection
+		// drains.
 		return .Host_Cancelled
+	case .Connection:
+		if l._stopped {
+			return l._error if l._error != nil else .Host_Cancelled
+		}
+
+		// The connection failed under the request: a transport failure
+		// (docs/errors.md row 20), as the client reports its lane's. The
+		// capsule reports no core:net cause; this is the one core:net names
+		// for a "connection" refused or closed due to an error.
+		return net.UDP_Recv_Error.Connection_Refused
 	}
 
 	return nil

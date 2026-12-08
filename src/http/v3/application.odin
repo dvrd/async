@@ -54,8 +54,15 @@ Release_Reason :: enum u8 {
 	Local,
 	// The peer sent invalid or incomplete data.
 	Malformed,
-	// The connection or the stream's transport ended under the request.
+	// The connection or the stream's transport failed under the request:
+	// the peer closed it with an error, a stateless reset, a transport error.
 	Connection,
+	// The peer closed the connection cleanly (CONNECTION_CLOSE with
+	// H3_NO_ERROR, or NO_ERROR) while the request was open.
+	Peer_Closed,
+	// This side refused the request before processing it
+	// (H3_REQUEST_REJECTED while the connection drains).
+	Rejected,
 }
 
 Response_Status :: enum {
@@ -1091,6 +1098,10 @@ live_release :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) {
 
 	slot.released = true
 	slot.request.release_reason = reason
+
+	if reason == .Connection && live_peer_closed_cleanly(s) {
+		slot.request.release_reason = .Peer_Closed
+	}
 
 	if s.config.request_phases.enabled {
 		slot.phase = .Terminal
@@ -3723,9 +3734,25 @@ server_reject_request :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	_ = quic.reset_stream_with_error(&s.transport, slot.id, u64(Error_Code.H3_Request_Rejected))
 	slot.discard = true
 	slot.parsed = slot.contig
-	live_release(s, slot, .Connection)
+	live_release(s, slot, .Rejected)
 
 	return true
+}
+
+// The peer closed the connection with no error: H3_NO_ERROR, or the
+// transport's NO_ERROR (RFC 9114 section 8.1, RFC 9000 section 20.1).
+live_peer_closed_cleanly :: proc(s: ^Live) -> bool {
+	code, application, closed := quic.peer_close(&s.transport)
+
+	if !closed {
+		return false
+	}
+
+	if application {
+		return code == u64(Error_Code.H3_No_Error)
+	}
+
+	return code == 0
 }
 
 client_goaway_frame :: proc(c: ^Client, src: []u8) -> bool {

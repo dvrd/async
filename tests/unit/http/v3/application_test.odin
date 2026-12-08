@@ -3168,3 +3168,52 @@ h3_unparsable_full_stream_buffer_closes_with_excessive_load :: proc(t: ^testing.
 	testing.expect(t, s.dead && strings.has_prefix(s.reason, "frame limit"), s.reason)
 	testing.expect_value(t, s.transport.close_error, u64(Error_Code.H3_Excessive_Load))
 }
+
+// A request the connection ended under is released for why it ended: a clean
+// CONNECTION_CLOSE from the peer (H3_NO_ERROR, or the transport's NO_ERROR) is
+// .Peer_Closed; a close with an error, or no close from the peer, stays
+// .Connection; a reason other than .Connection is kept.
+@(test)
+live_release_names_a_clean_peer_close :: proc(t: ^testing.T) {
+	Row :: struct {
+		reason:      Release_Reason,
+		closed:      bool,
+		application: bool,
+		code:        u64,
+		want:        Release_Reason,
+	}
+	rows := [?]Row {
+		{reason = .Connection, closed = true, application = true, code = u64(Error_Code.H3_No_Error), want = .Peer_Closed},
+		{reason = .Connection, closed = true, code = 0, want = .Peer_Closed},
+		{reason = .Connection, closed = true, application = true, code = u64(Error_Code.H3_Internal_Error), want = .Connection},
+		{reason = .Connection, closed = true, code = 0x0a, want = .Connection},
+		{reason = .Connection, want = .Connection},
+		{reason = .Deadline, closed = true, application = true, code = u64(Error_Code.H3_No_Error), want = .Deadline},
+		{reason = .Rejected, want = .Rejected},
+	}
+	for row, i in rows {
+		server := new(Live)
+		defer free(server)
+		assert(qpack_transport_init(&server.qpack, &server.enc, &server.dec, {}) == nil)
+		defer qpack_transport_destroy(&server.qpack)
+		probe: Qpack_Cancel_Probe
+		server.on_request_release = qpack_cancel_probe_release
+		server.on_request_user = &probe
+		server.transport.initialized = true
+		server.transport.peer_closed = row.closed
+		server.transport.peer_close_application = row.application
+		server.transport.peer_close_error = row.code
+		slot := live_in_stream(server, 0)
+		slot^ = {
+			used       = true,
+			id         = 0,
+			opened     = true,
+			dispatched = true,
+			request    = {id = 0},
+		}
+
+		live_release(server, slot, row.reason)
+		testing.expectf(t, probe.released == 1, "row %d: released once", i)
+		testing.expectf(t, probe.reason == row.want, "row %d: %v, want %v", i, probe.reason, row.want)
+	}
+}
