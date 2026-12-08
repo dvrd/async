@@ -9,6 +9,8 @@ import "core:strings"
 // and applied by `task style`. Each rule is a pass over a file's lines:
 //
 // - private: no @(private) or #+private; every name stays public (AGENTS.md).
+//   This is the only rule that also covers tests/ and tools/; the others apply
+//   to src/ alone.
 // - guard: an if whose condition is wrapped at a top-level || and whose body
 //   is one return, break or continue becomes one guard per clause, in the
 //   same order, so a nil check still returns before the next field is read.
@@ -45,6 +47,8 @@ STYLE_RULE_BEFORE_CASE :: "a blank line before a case"
 style_main :: proc(fix: bool) {
 	paths: [dynamic]string
 	style_collect("src", &paths)
+	style_collect("tests", &paths)
+	style_collect("tools", &paths)
 	slice.sort(paths[:])
 	findings := 0
 	changed := 0
@@ -58,16 +62,19 @@ style_main :: proc(fix: bool) {
 
 		text := string(data)
 		root := style_root_file(path)
+		full := strings.has_prefix(path, "src/")
 
 		if fix {
-			fixed := style_fix_text(text, root)
+			fixed := style_fix_text(text, root) if full else style_fix_private(text)
 
 			if fixed != text {
 				require(os.write_entire_file(path, transmute([]u8)fixed) == nil, "style write")
 				changed += 1
 			}
 		} else {
-			for finding in style_check_text(text, root) {
+			found := style_check_text(text, root) if full else style_check_private(text)
+
+			for finding in found {
 				fmt.eprintfln("%s:%d: %s", path, finding.line, finding.rule)
 				findings += 1
 			}
@@ -126,6 +133,21 @@ style_check_text :: proc(text: string, root: bool) -> [dynamic]Style_Finding {
 	slice.sort_by(findings[:], proc(a, b: Style_Finding) -> bool { return a.line < b.line })
 
 	return findings
+}
+
+// The findings of the private rule alone, the only rule of tests/ and tools/.
+style_check_private :: proc(text: string) -> [dynamic]Style_Finding {
+	findings: [dynamic]Style_Finding
+	style_private(style_lines(text), &findings)
+
+	return findings
+}
+
+// text with every private attribute removed and nothing else touched.
+style_fix_private :: proc(text: string) -> string {
+	findings: [dynamic]Style_Finding
+
+	return strings.join(style_private(style_lines(text), &findings), "\n")
 }
 
 // text rewritten into the style; the rules apply in turn.
@@ -469,7 +491,7 @@ style_private :: proc(lines: []string, findings: ^[dynamic]Style_Finding) -> []s
 
 		open := strings.index(code, "@(")
 
-		if open < 0 {
+		if open < 0 || strings.trim_space(code[:open]) != "" {
 			append(&out, line)
 			continue
 		}

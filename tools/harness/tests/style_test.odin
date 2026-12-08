@@ -206,3 +206,24 @@ style_braces_space_fields_not_strings :: proc(t: ^testing.T) {
 	fixed := tool.style_fix_text(source, false)
 	testing.expectf(t, fixed == want, "spaced:\n%s", fixed)
 }
+
+// A file of tests/ or tools/ answers to the private rule alone: a file-private
+// helper is reported and removed, and the formatting rules never apply to it.
+@(test)
+style_private_covers_tests_and_tools :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+
+	source := "package p\n\n@(private = \"file\")\nhelper :: proc() {\n\n\tg()\n}\n"
+	findings := tool.style_check_private(source)
+	testing.expectf(t, len(findings) == 1, "findings: %v", findings)
+	testing.expect(t, style_has_rule(findings[:], tool.STYLE_RULE_PRIVATE), "a file-private helper is not reported")
+
+	fixed := tool.style_fix_private(source)
+	want := "package p\n\nhelper :: proc() {\n\n\tg()\n}\n"
+	testing.expectf(t, fixed == want, "only the attribute goes:\n%s", fixed)
+	testing.expect(t, len(tool.style_check_private(fixed)) == 0, "the fixed text is still reported")
+	testing.expect(t, len(tool.style_check_private("package p\n\nf :: proc() {\n\n\tg()\n}\n")) == 0, "a formatting rule applied")
+	testing.expect(t, len(tool.style_check_private("package p\n\nTEXT :: \"@(private)\"\n")) == 0, "a string literal is reported")
+	testing.expect(t, len(tool.style_check_private("package p\n\n@(rodata, private)\nTABLE := [1]int{1}\n")) == 1, "a list with private is not reported")
+}

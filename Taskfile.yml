@@ -54,13 +54,13 @@ tasks:
       - '{{.COMPILER}} doc src -collection:shared={{.BUILD}}/collection > {{.BUILD}}/api/async.txt'
 
   style:
-    desc: Rewrite src/ into the style of TIGER_STYLE.md (what style:check enforces)
+    desc: Rewrite src/ into the style of TIGER_STYLE.md and drop private attributes from tests/ and tools/ (what style:check enforces)
     deps: [tools:build]
     cmds:
       - '{{.TOOLS}} style'
 
   style:check:
-    desc: Check that src/ follows the style; task style fixes what it reports
+    desc: Check that src/ follows the style and that src/, tests/ and tools/ declare nothing private; task style fixes what it reports
     deps: [tools:build]
     cmds:
       - '{{.TOOLS}} style-check'
