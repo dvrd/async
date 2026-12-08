@@ -24,14 +24,23 @@ Example:
 		unpacked: [dynamic]u8
 		defer delete(unpacked)
 
-		decompress_err := compress.brotli_decompress(&unpacked, packed[:], expected_output_size = len(INPUT))
+		decompress_err := compress.brotli_decompress(
+			&unpacked,
+			packed[:],
+			expected_output_size = len(INPUT),
+		)
 
 		if decompress_err != nil {
 			fmt.printf("\nDecompress error: %v\n", decompress_err)
 			return
 		}
 
-		fmt.printf("Input: %v bytes, packed: %v bytes, unpacked: %v bytes\n", len(INPUT), len(packed), len(unpacked))
+		fmt.printf(
+			"Input: %v bytes, packed: %v bytes, unpacked: %v bytes\n",
+			len(INPUT),
+			len(packed),
+			len(unpacked),
+		)
 		assert(bytes.equal(unpacked[:], transmute([]u8)INPUT))
 	}
 */
@@ -87,7 +96,8 @@ E_Brotli  :: Brotli_Error
 
 @(rodata)
 INSERT_BASE := [24]u32 {
-	0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594,
+	0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210,
+		22594,
 }
 
 @(rodata)
@@ -103,12 +113,40 @@ COPY_EXTRA := [24]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7
 
 @(rodata)
 BLOCK_COUNT_BASE := [26]u32 {
-	1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433,
+	1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265,
+		2289, 4337, 8433,
 	16625,
 }
 
 @(rodata)
-BLOCK_COUNT_EXTRA := [26]u8{ 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24 }
+BLOCK_COUNT_EXTRA := [26]u8{
+	2,
+	2,
+	2,
+	2,
+	3,
+	3,
+	3,
+	3,
+	4,
+	4,
+	4,
+	4,
+	5,
+	5,
+	5,
+	5,
+	6,
+	6,
+	7,
+	8,
+	9,
+	10,
+	11,
+	12,
+	13,
+	24,
+}
 
 // Insert and copy code bases for each of the 11 cells of the command alphabet.
 @(rodata)
@@ -145,7 +183,9 @@ BROTLI_TREES_MAX :: 256
 // for it all; the storage is allocated once per decoder and kept across
 // meta-blocks. A caller that must spend less lowers the bound and refuses
 // such streams.
-BROTLI_DEFAULT_MAX_TABLE_BYTES :: BROTLI_TREES_MAX * (BROTLI_LITERAL_TABLE_SIZE + 2 * LARGE_TABLE_SIZE) * size_of(Brotli_Entry)
+BROTLI_DEFAULT_MAX_TABLE_BYTES :: BROTLI_TREES_MAX *
+	(BROTLI_LITERAL_TABLE_SIZE + 2 * LARGE_TABLE_SIZE) *
+	size_of(Brotli_Entry)
 
 // Prefix code table entry. In the root table an entry with `bits` above
 // ROOT_BITS points at a second-level table that starts at `value` and is
@@ -177,7 +217,12 @@ command_entry :: proc(symbol: int) -> Command_Entry {
 	insert := int(COMMAND_INSERT_CELL[cell]) + symbol >> 3 & 7
 	copy   := int(COMMAND_COPY_CELL[cell]) + symbol & 7
 
-	return { u16(INSERT_BASE[insert]), u16(COPY_BASE[copy]), INSERT_EXTRA[insert], COPY_EXTRA[copy] }
+	return {
+		u16(INSERT_BASE[insert]),
+		u16(COPY_BASE[copy]),
+		INSERT_EXTRA[insert],
+		COPY_EXTRA[copy],
+	}
 }
 
 // --------------------------------------------------------------- prefix codes

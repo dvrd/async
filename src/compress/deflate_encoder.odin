@@ -68,7 +68,13 @@ Deflate_Encoder :: struct {
 
 // `format` is .Raw, .Zlib or .Gzip. A `max_output` above zero is a ceiling on the
 // whole encoded stream; passing it fails the encoder, see `overflow`.
-deflate_encoder_init :: proc(e: ^Deflate_Encoder, format: deflate.Format, level := deflate.Deflate_Level.Default, max_output := 0, allocator := context.allocator) -> (err: deflate.Error) {
+deflate_encoder_init :: proc(
+	e: ^Deflate_Encoder,
+	format: deflate.Format,
+	level := deflate.Deflate_Level.Default,
+	max_output := 0,
+	allocator := context.allocator,
+) -> (err: deflate.Error) {
 	e^ = {}
 	if format == .Raw64 {
 		return deflate.General_Error.Incompatible_Options
@@ -91,7 +97,12 @@ deflate_encoder_init :: proc(e: ^Deflate_Encoder, format: deflate.Format, level 
 }
 
 // Starts another stream in the memory of an initialized encoder.
-deflate_encoder_reset :: proc(e: ^Deflate_Encoder, format: deflate.Format, level := deflate.Deflate_Level.Default, max_output := 0) -> (err: deflate.Error) {
+deflate_encoder_reset :: proc(
+	e: ^Deflate_Encoder,
+	format: deflate.Format,
+	level := deflate.Deflate_Level.Default,
+	max_output := 0,
+) -> (err: deflate.Error) {
 	e.head, e.tail = 0, 0
 	e.produced = 0
 	e.max_output = i64(max_output)
@@ -105,7 +116,14 @@ deflate_encoder_reset :: proc(e: ^Deflate_Encoder, format: deflate.Format, level
 	// The writer allocates its state from this arena, so a reset allocates nothing.
 	mem.arena_init(&e.arena, e.state)
 	sink := io.Stream{ procedure = deflate_encoder_sink, data = e }
-	e.err = deflate.writer_init(&e.writer, sink, format, level, { buffer = e.window }, mem.arena_allocator(&e.arena))
+	e.err = deflate.writer_init(
+		&e.writer,
+		sink,
+		format,
+		level,
+		{ buffer = e.window },
+		mem.arena_allocator(&e.arena),
+	)
 	return e.err
 }
 
@@ -121,7 +139,10 @@ deflate_encoder_write :: proc(e: ^Deflate_Encoder, input: []u8) -> (consumed: in
 		return 0
 	}
 
-	consumed, e.err = deflate.writer_write(&e.writer, input[:min(len(input), DEFLATE_ENCODER_WRITE_MAX)])
+	consumed, e.err = deflate.writer_write(
+		&e.writer,
+		input[:min(len(input), DEFLATE_ENCODER_WRITE_MAX)],
+	)
 	return
 }
 
@@ -188,7 +209,13 @@ deflate_encoder_overflow :: proc(e: ^Deflate_Encoder) -> bool {
 	return e.overflow
 }
 
-deflate_encoder_sink :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []byte, offset: i64, whence: io.Seek_From) -> (n: i64, err: io.Error) {
+deflate_encoder_sink :: proc(
+	stream_data: rawptr,
+	mode: io.Stream_Mode,
+	p: []byte,
+	offset: i64,
+	whence: io.Seek_From,
+) -> (n: i64, err: io.Error) {
 	e := (^Deflate_Encoder)(stream_data)
 	#partial switch mode {
 	case .Write:

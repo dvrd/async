@@ -63,25 +63,183 @@ Inflate_Entry_Kind :: enum u32 {
 	Code_Length,
 }
 
-inflate_entry :: #force_inline proc "contextless" (kind: Inflate_Entry_Kind, value: u32, extra: u32 = 0) -> Inflate_Entry {
+inflate_entry :: #force_inline proc "contextless" (
+	kind: Inflate_Entry_Kind,
+	value: u32,
+	extra: u32 = 0,
+) -> Inflate_Entry {
 	return value << 16 | u32(kind) << 12 | extra << 8
 }
 
 inflate_entry_bits :: #force_inline proc "contextless" (e: Inflate_Entry) -> u8 { return u8(e) }
-inflate_entry_extra :: #force_inline proc "contextless" (e: Inflate_Entry) -> u8 { return u8(e >> 8) & 0xf }
-inflate_entry_kind :: #force_inline proc "contextless" (e: Inflate_Entry) -> Inflate_Entry_Kind { return Inflate_Entry_Kind(e >> 12 & 0xf) }
-inflate_entry_value :: #force_inline proc "contextless" (e: Inflate_Entry) -> int { return int(e >> 16) }
+inflate_entry_extra :: #force_inline proc "contextless" (e: Inflate_Entry) -> u8 {
+	return u8(e >> 8) & 0xf,
+}
+
+inflate_entry_kind :: #force_inline proc "contextless" (e: Inflate_Entry) -> Inflate_Entry_Kind {
+	return Inflate_Entry_Kind(e >> 12 & 0xf),
+}
+
+inflate_entry_value :: #force_inline proc "contextless" (e: Inflate_Entry) -> int {
+	return int(e >> 16),
+}
 
 @(rodata)
-LENGTH_BASE := [29]u16{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 }
+LENGTH_BASE := [29]u16{
+	3,
+	4,
+	5,
+	6,
+	7,
+	8,
+	9,
+	10,
+	11,
+	13,
+	15,
+	17,
+	19,
+	23,
+	27,
+	31,
+	35,
+	43,
+	51,
+	59,
+	67,
+	83,
+	99,
+	115,
+	131,
+	163,
+	195,
+	227,
+	258,
+}
+
 @(rodata)
-LENGTH_EXTRA := [29]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 }
+LENGTH_EXTRA := [29]u8{
+	0,
+	0,
+	0,
+	0,
+	0,
+	0,
+	0,
+	0,
+	1,
+	1,
+	1,
+	1,
+	2,
+	2,
+	2,
+	2,
+	3,
+	3,
+	3,
+	3,
+	4,
+	4,
+	4,
+	4,
+	5,
+	5,
+	5,
+	5,
+	0,
+}
+
 @(rodata)
-DISTANCE_BASE := [30]u16{ 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 }
+DISTANCE_BASE := [30]u16{
+	1,
+	2,
+	3,
+	4,
+	5,
+	7,
+	9,
+	13,
+	17,
+	25,
+	33,
+	49,
+	65,
+	97,
+	129,
+	193,
+	257,
+	385,
+	513,
+	769,
+	1025,
+	1537,
+	2049,
+	3073,
+	4097,
+	6145,
+	8193,
+	12289,
+	16385,
+	24577,
+}
+
 @(rodata)
-DISTANCE_EXTRA := [30]u8{ 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 }
+DISTANCE_EXTRA := [30]u8{
+	0,
+	0,
+	0,
+	0,
+	1,
+	1,
+	2,
+	2,
+	3,
+	3,
+	4,
+	4,
+	5,
+	5,
+	6,
+	6,
+	7,
+	7,
+	8,
+	8,
+	9,
+	9,
+	10,
+	10,
+	11,
+	11,
+	12,
+	12,
+	13,
+	13,
+}
+
 @(rodata)
-PRECODE_ORDER := [PRECODE_SYMBOLS]u8{ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 }
+PRECODE_ORDER := [PRECODE_SYMBOLS]u8{
+	16,
+	17,
+	18,
+	0,
+	8,
+	7,
+	9,
+	6,
+	10,
+	5,
+	11,
+	4,
+	12,
+	3,
+	13,
+	2,
+	14,
+	1,
+	15,
+}
 
 Inflate_Decoder_Phase :: enum u8 {
 	Uninitialized,
@@ -151,7 +309,11 @@ Inflate_Decoder :: struct {
 
 // Initialization also resets a terminal decoder. Zero byte ceilings are valid
 // (notably for an empty member after an aggregate decoded budget is exhausted).
-inflate_decoder_init :: proc(d: ^Inflate_Decoder, max_encoded_bytes, max_decoded_bytes: u64) -> Decode_Error {
+inflate_decoder_init :: proc(
+	d: ^Inflate_Decoder,
+	max_encoded_bytes,
+	max_decoded_bytes: u64,
+) -> Decode_Error {
 	if d == nil {
 		return .Invalid_State
 	}
@@ -193,7 +355,13 @@ inflate_decoder_init :: proc(d: ^Inflate_Decoder, max_encoded_bytes, max_decoded
 // One work unit is a bounded parser action, a decoded symbol, an output byte or
 // a table construction phase; `work_limit` must be 1 through `DECODE_MAX_WORK`.
 // A larger budget lets the fast loop run longer between returns.
-inflate_decoder_step :: proc(d: ^Inflate_Decoder, input, output: []u8, final_input: bool, work_limit := 4096) -> (r: Decode_Result) {
+inflate_decoder_step :: proc(
+	d: ^Inflate_Decoder,
+	input,
+	output: []u8,
+	final_input: bool,
+	work_limit := 4096,
+) -> (r: Decode_Result) {
 	r.status = .Progress
 
 	if d == nil || d.phase == .Uninitialized {
@@ -233,7 +401,14 @@ inflate_decoder_step :: proc(d: ^Inflate_Decoder, input, output: []u8, final_inp
 	return
 }
 
-inflate_run :: proc(d: ^Inflate_Decoder, input, output: []u8, final_input: bool, work_limit: int, r: ^Decode_Result) {
+inflate_run :: proc(
+	d: ^Inflate_Decoder,
+	input,
+	output: []u8,
+	final_input: bool,
+	work_limit: int,
+	r: ^Decode_Result,
+) {
 	for r.work < work_limit {
 		if d.phase == .Symbol {
 			inflate_fast(d, input, output, work_limit, r)
@@ -319,8 +494,19 @@ inflate_run :: proc(d: ^Inflate_Decoder, input, output: []u8, final_input: bool,
 				break
 			}
 
-			n := min(d.remaining, len(input) - r.consumed, len(output) - r.produced, work_limit - r.work + 1)
-			n = int(min(u64(n), d.max_encoded_bytes - d.encoded_bytes, d.max_decoded_bytes - d.decoded_bytes))
+			n := min(
+				d.remaining,
+				len(input) - r.consumed,
+				len(output) - r.produced,
+				work_limit - r.work + 1,
+			)
+			n = int(
+				min(
+					u64(n),
+					d.max_encoded_bytes - d.encoded_bytes,
+					d.max_decoded_bytes - d.decoded_bytes,
+				),
+			)
 			copy(output[r.produced:][:n], input[r.consumed:][:n])
 			r.consumed += n; r.produced += n; r.work += n - 1
 			d.encoded_bytes += u64(n); d.decoded_bytes += u64(n)
@@ -435,7 +621,12 @@ inflate_run :: proc(d: ^Inflate_Decoder, input, output: []u8, final_input: bool,
 			// A block that cannot end is not a block.
 			if d.lengths[256] == 0 ||
 			   !inflate_build(d.literals[:], d.lengths[:d.literal_count], LITERAL_ROOT, .Literal) ||
-			   !inflate_build(d.distances[:], d.lengths[d.literal_count:][:d.distance_count], DISTANCE_ROOT, .Distance) {
+			   !inflate_build(
+				d.distances[:],
+				d.lengths[d.literal_count:][:d.distance_count],
+				DISTANCE_ROOT,
+				.Distance,
+			) {
 				r.err = .Malformed
 				break
 			}
@@ -644,7 +835,12 @@ inflate_pull :: #force_inline proc(d: ^Inflate_Decoder, input: []u8, r: ^Decode_
 
 // Takes `count` bits, pulling a byte only while there are too few. Fewer than
 // eight bits are left behind, so nothing past this value has been read.
-inflate_bits :: proc(d: ^Inflate_Decoder, input: []u8, r: ^Decode_Result, count: u8) -> (value: u32, ok: bool) {
+inflate_bits :: proc(
+	d: ^Inflate_Decoder,
+	input: []u8,
+	r: ^Decode_Result,
+	count: u8,
+) -> (value: u32, ok: bool) {
 	for d.bit_count < count {
 		if !inflate_pull(d, input, r) {
 			return 0, false
@@ -661,13 +857,20 @@ inflate_bits :: proc(d: ^Inflate_Decoder, input: []u8, r: ^Decode_Result, count:
 // entry found is the code they begin, and it is the code once it needs no more
 // bits than are in hand. Only then is another byte left unread, so a code is
 // never read past its last bit. Not ok with no error set means more input.
-inflate_code :: proc(d: ^Inflate_Decoder, table: []Inflate_Entry, $ROOT: uint, input: []u8, r: ^Decode_Result) -> (e: Inflate_Entry, ok: bool) #no_bounds_check {
+inflate_code :: proc(
+	d: ^Inflate_Decoder,
+	table: []Inflate_Entry,
+	$ROOT: uint,
+	input: []u8,
+	r: ^Decode_Result,
+) -> (e: Inflate_Entry, ok: bool) #no_bounds_check {
 	for {
 		e = table[d.bit_buffer & (1 << ROOT - 1)]
 		need := inflate_entry_bits(e)
 
 		if inflate_entry_kind(e) == .Sub {
-			e = table[inflate_entry_value(e) + int(d.bit_buffer >> ROOT & (u64(1) << inflate_entry_extra(e) - 1))]
+			e = table[inflate_entry_value(e) +
+				int(d.bit_buffer >> ROOT & (u64(1) << inflate_entry_extra(e) - 1))]
 			need = u8(ROOT) + inflate_entry_bits(e)
 		}
 
@@ -686,14 +889,24 @@ inflate_code :: proc(d: ^Inflate_Decoder, table: []Inflate_Entry, $ROOT: uint, i
 // Decodes symbols for as long as a whole match fits the input in hand, the output
 // room and the work budget, and leaves the rest to the careful path. It reads up
 // to eight bytes ahead and returns every whole byte it did not use.
-inflate_fast :: proc(d: ^Inflate_Decoder, input, output: []u8, work_limit: int, r: ^Decode_Result) #no_bounds_check {
+inflate_fast :: proc(
+	d: ^Inflate_Decoder,
+	input,
+	output: []u8,
+	work_limit: int,
+	r: ^Decode_Result,
+) #no_bounds_check {
 	// Neither ceiling can be crossed: the loop only sees what is left of them.
-	in_end := int(min(u64(len(input) - r.consumed), d.max_encoded_bytes - d.encoded_bytes)) + r.consumed
-	out_end := int(min(u64(len(output) - r.produced), d.max_decoded_bytes - d.decoded_bytes)) + r.produced
+	in_end :=
+		int(min(u64(len(input) - r.consumed), d.max_encoded_bytes - d.encoded_bytes)) +
+		r.consumed
+	out_end :=
+		int(min(u64(len(output) - r.produced), d.max_decoded_bytes - d.decoded_bytes)) +
+		r.produced
 	// A refill loads eight bytes; a match writes up to MATCH_MAX bytes in blocks of eight.
-	if in_end - r.consumed < 8 || out_end - r.produced < MATCH_MAX + 8 || work_limit - r.work < MATCH_MAX + 1 {
-		return
-	}
+	if in_end - r.consumed < 8 { return }
+	if out_end - r.produced < MATCH_MAX + 8 { return }
+	if work_limit - r.work < MATCH_MAX + 1 { return }
 
 	ip, op, work := r.consumed, r.produced, r.work
 	bits := d.bit_buffer
@@ -704,7 +917,9 @@ inflate_fast :: proc(d: ^Inflate_Decoder, input, output: []u8, work_limit: int, 
 	distances := &d.distances
 	available := d.history_size
 
-	loop: for in_end - ip >= 8 && out_end - op >= MATCH_MAX + 8 && work_limit - work >= MATCH_MAX + 1 {
+	loop: for in_end - ip >= 8 &&
+		out_end - op >= MATCH_MAX + 8 &&
+		work_limit - work >= MATCH_MAX + 1 {
 		// Top up to at least 56 bits. The eighth byte may be loaded without being
 		// counted; the next refill loads it again in the same place.
 		bits |= u64(intrinsics.unaligned_load((^u64le)(&source[ip]))) << count
@@ -715,7 +930,8 @@ inflate_fast :: proc(d: ^Inflate_Decoder, input, output: []u8, work_limit: int, 
 
 		if inflate_entry_kind(e) == .Sub {
 			bits >>= LITERAL_ROOT; count -= LITERAL_ROOT
-			e = literals[inflate_entry_value(e) + int(bits & (u64(1) << inflate_entry_extra(e) - 1))]
+			e = literals[inflate_entry_value(e) +
+				int(bits & (u64(1) << inflate_entry_extra(e) - 1))]
 		}
 
 		bits >>= inflate_entry_bits(e); count -= u64(inflate_entry_bits(e))
@@ -754,7 +970,8 @@ inflate_fast :: proc(d: ^Inflate_Decoder, input, output: []u8, work_limit: int, 
 		e = distances[bits & (1 << DISTANCE_ROOT - 1)]
 		if inflate_entry_kind(e) == .Sub {
 			bits >>= DISTANCE_ROOT; count -= DISTANCE_ROOT
-			e = distances[inflate_entry_value(e) + int(bits & (u64(1) << inflate_entry_extra(e) - 1))]
+			e = distances[inflate_entry_value(e) +
+				int(bits & (u64(1) << inflate_entry_extra(e) - 1))]
 		}
 
 		bits >>= inflate_entry_bits(e); count -= u64(inflate_entry_bits(e))
@@ -776,7 +993,10 @@ inflate_fast :: proc(d: ^Inflate_Decoder, input, output: []u8, work_limit: int, 
 			from := op - distance
 
 			for i := 0; i < length; i += 8 {
-				intrinsics.unaligned_store((^u64)(&target[op + i]), intrinsics.unaligned_load((^u64)(&target[from + i])))
+				intrinsics.unaligned_store(
+					(^u64)(&target[op + i]),
+					intrinsics.unaligned_load((^u64)(&target[from + i])),
+				)
 			}
 
 		} else {
@@ -801,7 +1021,12 @@ inflate_fast :: proc(d: ^Inflate_Decoder, input, output: []u8, work_limit: int, 
 // Builds a two-level decoding table for a canonical Huffman code. The code must
 // be complete; a literal or distance code may instead be a single code of one
 // bit, and a distance code may be empty for a block of literals only.
-inflate_build :: proc(table: []Inflate_Entry, lengths: []u8, $ROOT: uint, alphabet: Alphabet) -> bool #no_bounds_check {
+inflate_build :: proc(
+	table: []Inflate_Entry,
+	lengths: []u8,
+	$ROOT: uint,
+	alphabet: Alphabet,
+) -> bool #no_bounds_check {
 	counts: [INFLATE_CODE_LENGTH_MAX + 1]int
 	for length in lengths {
 		counts[length] += 1
@@ -904,13 +1129,21 @@ inflate_build :: proc(table: []Inflate_Entry, lengths: []u8, $ROOT: uint, alphab
 			case symbol == 256:
 				e = inflate_entry(.End, 0)
 			case symbol < 257 + len(LENGTH_BASE):
-				e = inflate_entry(.Length, u32(LENGTH_BASE[symbol - 257]), u32(LENGTH_EXTRA[symbol - 257]))
+				e = inflate_entry(
+					.Length,
+					u32(LENGTH_BASE[symbol - 257]),
+					u32(LENGTH_EXTRA[symbol - 257]),
+				)
 			case:
 				e = inflate_entry(.Invalid, 0)
 			}
 		case .Distance:
 			if symbol < len(DISTANCE_BASE) {
-				e = inflate_entry(.Distance, u32(DISTANCE_BASE[symbol]), u32(DISTANCE_EXTRA[symbol]))
+				e = inflate_entry(
+					.Distance,
+					u32(DISTANCE_BASE[symbol]),
+					u32(DISTANCE_EXTRA[symbol]),
+				)
 			} else {
 				e = inflate_entry(.Invalid, 0)
 			}
@@ -925,7 +1158,9 @@ inflate_build :: proc(table: []Inflate_Entry, lengths: []u8, $ROOT: uint, alphab
 		} else {
 			prefix := reversed[symbol] & u16(1 << ROOT - 1)
 			e |= Inflate_Entry(length) - Inflate_Entry(ROOT)
-			for i := int(reversed[symbol] >> ROOT); i < 1 << depth[prefix]; i += 1 << (uint(length) - ROOT) {
+			for i := int(reversed[symbol] >> ROOT);
+			    i < 1 << depth[prefix];
+			    i += 1 << (uint(length) - ROOT) {
 				table[int(start[prefix]) + i] = e
 			}
 		}

@@ -200,8 +200,8 @@ Brotli_Decoder :: struct {
 
 // Fails with Invalid_Config when `window` is shorter than BROTLI_DECODER_WINDOW_MIN.
 // A stream whose window, (1 << WBITS) - 16 bytes of history, is longer than
-// len(window) ends with Invalid_Config in brotli_decoder_step. Reinitializing keeps the table storage
-// (and its allocator) of an initialized decoder.
+// len(window) ends with Invalid_Config in brotli_decoder_step. Reinitializing keeps the table
+// storage (and its allocator) of an initialized decoder.
 //
 // A meta-block whose prefix codes need more than `max_table_bytes` of tables
 // ends with Memory_Limit; a table allocation that fails ends with
@@ -233,7 +233,8 @@ brotli_decoder_init :: proc(
 	d^ = Brotli_Decoder {
 		window            = window,
 		tables            = tables,
-		max_table_bytes   = max_table_bytes if max_table_bytes > 0 else BROTLI_DEFAULT_MAX_TABLE_BYTES,
+		max_table_bytes   =
+			max_table_bytes if max_table_bytes > 0 else BROTLI_DEFAULT_MAX_TABLE_BYTES,
 		max_encoded_bytes = max_encoded_bytes,
 		max_decoded_bytes = max_decoded_bytes,
 		phase             = .Window_1,
@@ -286,7 +287,12 @@ take_bits :: proc(d: ^Brotli_Decoder, input: []u8, r: ^Decode_Result, width: u8)
 
 // A code is decoded from the bits already held; one more byte is pulled only
 // when the entry found with zero-extended bits is longer than what is held.
-take_symbol :: proc(d: ^Brotli_Decoder, input: []u8, r: ^Decode_Result, table: []Brotli_Entry) -> (u32, bool) {
+take_symbol :: proc(
+	d: ^Brotli_Decoder,
+	input: []u8,
+	r: ^Decode_Result,
+	table: []Brotli_Entry,
+) -> (u32, bool) {
 	for {
 		entry := table[d.bits & (1 << ROOT_BITS - 1)]
 		used := entry.bits
@@ -355,7 +361,14 @@ output_room :: proc(d: ^Brotli_Decoder, output: []u8, r: ^Decode_Result) -> int 
 	return int(min(u64(room), d.max_decoded_bytes - d.decoded_bytes))
 }
 
-start_code :: proc(d: ^Brotli_Decoder, target: Code_Target, alphabet: int, after: Brotli_Decoder_Phase, offset := 0, size := 0) {
+start_code :: proc(
+	d: ^Brotli_Decoder,
+	target: Code_Target,
+	alphabet: int,
+	after: Brotli_Decoder_Phase,
+	offset := 0,
+	size := 0,
+) {
 	d.code_target = target
 	d.code_alphabet = alphabet
 	d.code_after = after
@@ -510,7 +523,11 @@ begin_dictionary :: proc(d: ^Brotli_Decoder, reach: int) -> bool {
 	}
 
 	start := dictionary_offset(d.copy_length) + index * d.copy_length
-	d.word_length = transform_word(d.word[:], DICTIONARY[start:][:d.copy_length], TRANSFORMS[transform])
+	d.word_length = transform_word(
+		d.word[:],
+		DICTIONARY[start:][:d.copy_length],
+		TRANSFORMS[transform],
+	)
 	d.word_at = 0
 
 	return d.word_length <= d.mb_remaining
@@ -1453,7 +1470,12 @@ brotli_decoder_step :: proc(
 			mode := int(d.context_modes[state.current]) * 512
 			literal_context := int(CONTEXT_LOOKUP[mode + p1] | CONTEXT_LOOKUP[mode + 256 + p2])
 			tree := int(d.literal_map[state.current * 64 + literal_context])
-			v, ok := take_symbol(d, input, &r, d.tables[tree * BROTLI_LITERAL_TABLE_SIZE:][:BROTLI_LITERAL_TABLE_SIZE])
+			v, ok := take_symbol(
+				d,
+				input,
+				&r,
+				d.tables[tree * BROTLI_LITERAL_TABLE_SIZE:][:BROTLI_LITERAL_TABLE_SIZE],
+			)
 
 			if !ok {
 				need_input = true

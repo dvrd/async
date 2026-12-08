@@ -76,7 +76,12 @@ brotli_stream_reset :: proc(e: ^Brotli_Stream_Encoder, max_output := 0) {
 
 // A fixed-capacity dynamic array over `backing`; it must never grow.
 brotli_stream_buffer :: proc(backing: []$T, length: int) -> [dynamic]T {
-	return transmute([dynamic]T)runtime.Raw_Dynamic_Array{ raw_data(backing), length, len(backing), runtime.panic_allocator() }
+	return transmute([dynamic]T)runtime.Raw_Dynamic_Array{
+		raw_data(backing),
+		length,
+		len(backing),
+		runtime.panic_allocator(),
+	}
 }
 
 // Drops the history that fell out of the window to make room for a block.
@@ -97,7 +102,12 @@ brotli_stream_slide :: proc(e: ^Brotli_Stream_Encoder) {
 }
 
 // Greedy parse of the pending block into x.commands.
-brotli_stream_parse :: proc(e: ^Brotli_Stream_Encoder, x: ^Brotli_Encoder, start, end: int) #no_bounds_check {
+brotli_stream_parse :: proc(
+	e: ^Brotli_Stream_Encoder,
+	x: ^Brotli_Encoder,
+	start,
+	end: int,
+) #no_bounds_check {
 	src := x.src
 	literal_start := start
 
@@ -126,7 +136,9 @@ brotli_stream_parse :: proc(e: ^Brotli_Stream_Encoder, x: ^Brotli_Encoder, start
 		// Cannot fail: the command buffer holds the worst case.
 		_ = push_command(x, position, position - literal_start, length, distance, 0)
 
-		for covered := position + 1; covered < position + length && covered + 4 <= end; covered += 1 {
+		for covered := position + 1;
+		    covered < position + length && covered + 4 <= end;
+		    covered += 1 {
 			e.head[hash4(src, covered) >> (32 - BROTLI_STREAM_HASH_BITS)] = u32(covered)
 		}
 
@@ -282,7 +294,11 @@ brotli_stream_overflow :: proc(e: ^Brotli_Stream_Encoder) -> bool {
 }
 
 // Encodes all of `src` as a complete stream into `dst`.
-brotli_stream_encode_into :: proc(e: ^Brotli_Stream_Encoder, src, dst: []u8) -> (written: int, ok: bool) {
+brotli_stream_encode_into :: proc(
+	e: ^Brotli_Stream_Encoder,
+	src,
+	dst: []u8,
+) -> (written: int, ok: bool) {
 	offset := 0
 
 	for !e.finished {
