@@ -106,15 +106,15 @@ jobs:
 
       - name: Interop TLS over TCP
         if: ${{ !cancelled() }}
-        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-tcp -- --report "$RUNNER_TEMP/interop/tls-tcp.json" 2>&1 | tee "$RUNNER_TEMP/interop/tls-tcp.log"
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-tcp -- --report "$RUNNER_TEMP/interop/tls-tcp.json" --openssl "$(brew --prefix openssl@3)/bin/openssl" 2>&1 | tee "$RUNNER_TEMP/interop/tls-tcp.log"
 
       - name: Interop TLS offer
         if: ${{ !cancelled() }}
-        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-offer -- --report "$RUNNER_TEMP/interop/tls-offer.json" 2>&1 | tee "$RUNNER_TEMP/interop/tls-offer.log"
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-offer -- --report "$RUNNER_TEMP/interop/tls-offer.json" --openssl "$(brew --prefix openssl@3)/bin/openssl" 2>&1 | tee "$RUNNER_TEMP/interop/tls-offer.log"
 
       - name: Interop TLS signing
         if: ${{ !cancelled() }}
-        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-signing -- --report "$RUNNER_TEMP/interop/tls-signing.json" 2>&1 | tee "$RUNNER_TEMP/interop/tls-signing.log"
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-signing -- --report "$RUNNER_TEMP/interop/tls-signing.json" --openssl "$(brew --prefix openssl@3)/bin/openssl" 2>&1 | tee "$RUNNER_TEMP/interop/tls-signing.log"
 
       - name: Interop TLS hello
         if: ${{ !cancelled() }}
@@ -126,7 +126,7 @@ jobs:
 
       - name: Interop TLS resumption
         if: ${{ !cancelled() }}
-        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-resumption -- --report "$RUNNER_TEMP/interop/tls-resumption.json" 2>&1 | tee "$RUNNER_TEMP/interop/tls-resumption.log"
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-resumption -- --report "$RUNNER_TEMP/interop/tls-resumption.json" --openssl "$(brew --prefix openssl@3)/bin/openssl" 2>&1 | tee "$RUNNER_TEMP/interop/tls-resumption.log"
 
       - name: Interop TLS ALPN
         if: ${{ !cancelled() }}
@@ -134,7 +134,7 @@ jobs:
 
       - name: Interop TLS verify
         if: ${{ !cancelled() }}
-        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-verify -- --report "$RUNNER_TEMP/interop/tls-verify.json" 2>&1 | tee "$RUNNER_TEMP/interop/tls-verify.log"
+        run: ODIN="$GITHUB_WORKSPACE/odin/odin" task interop:tls-verify -- --report "$RUNNER_TEMP/interop/tls-verify.json" --openssl "$(brew --prefix openssl@3)/bin/openssl" 2>&1 | tee "$RUNNER_TEMP/interop/tls-verify.log"
 
       - name: Interop QUIC ECN
         if: ${{ !cancelled() }}
