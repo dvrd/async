@@ -162,9 +162,9 @@ accept_encoding_parse :: proc(choice: ^Accept_Encoding, value: string) -> bool {
 				cursor += 1
 			}
 
-			if cursor + 1 >= len(value) || (value[cursor] != 'q' && value[cursor] != 'Q') || value[cursor + 1] != '=' {
-				return false
-			}
+			if cursor + 1 >= len(value) { return false }
+			if (value[cursor] != 'q' && value[cursor] != 'Q') { return false }
+			if value[cursor + 1] != '=' { return false }
 
 			parsed, consumed, ok := accept_encoding_qvalue(value[cursor + 2:])
 
@@ -195,7 +195,9 @@ accept_encoding_qvalue :: proc(value: string) -> (q, consumed: int, ok: bool) {
 		q = 1000
 		if index < len(value) && value[index] == '.' {
 			index += 1
-			for digits := 0; digits < 3 && index < len(value) && is_digit(value[index]); digits += 1 {
+			for digits := 0;
+			    digits < 3 && index < len(value) && is_digit(value[index]);
+			    digits += 1 {
 				if value[index] != '0' do return
 				index += 1
 			}
@@ -205,7 +207,9 @@ accept_encoding_qvalue :: proc(value: string) -> (q, consumed: int, ok: bool) {
 			index += 1
 			weight := 100
 
-			for digits := 0; digits < 3 && index < len(value) && is_digit(value[index]); digits += 1 {
+			for digits := 0;
+			    digits < 3 && index < len(value) && is_digit(value[index]);
+			    digits += 1 {
 				q += int(value[index] - '0') * weight
 				weight /= 10
 				index += 1

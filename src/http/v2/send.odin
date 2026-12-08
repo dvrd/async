@@ -203,7 +203,13 @@ send_headers :: proc(
 
 	info, _ := stream_map_get(&s._streams, handle)
 
-	if _, error, scope := stream_transition(info.state, .Send_Headers, end_stream, info.close_reason, info.grace);
+	if _, error, scope := stream_transition(
+		info.state,
+		.Send_Headers,
+		end_stream,
+		info.close_reason,
+		info.grace,
+	);
 	   error != nil {
 		return send_local_error(error, scope)
 	}
@@ -278,7 +284,13 @@ connection_send_data :: proc(
 
 	info, _ := stream_map_get(&s._streams, handle)
 
-	if _, error, scope := stream_transition(info.state, .Send_Data, end_stream, info.close_reason, info.grace);
+	if _, error, scope := stream_transition(
+		info.state,
+		.Send_Data,
+		end_stream,
+		info.close_reason,
+		info.grace,
+	);
 	   error != nil {
 		return send_local_error(error, scope)
 	}
@@ -312,7 +324,13 @@ connection_send_data :: proc(
 		return {}
 	}
 
-	if error := send_pool_submit(s._send._pool, &runtime._send_queue, source, runtime._lifetime, backing);
+	if error := send_pool_submit(
+		s._send._pool,
+		&runtime._send_queue,
+		source,
+		runtime._lifetime,
+		backing,
+	);
 	   error != nil {
 		c._busy = false
 		return error
@@ -342,7 +360,8 @@ send_header_limits :: proc(s: ^Connection_State, outbound: bool = true) -> Heade
 
 	// SETTINGS_MAX_HEADER_LIST_SIZE: a peer may end the connection over a
 	// larger field section, so it is refused here instead.
-	if peer, present := s._peer.max_header_list_size.?; outbound && present && u64(peer) < u64(list_bytes) {
+	if peer, present := s._peer.max_header_list_size.?;
+	   outbound && present && u64(peer) < u64(list_bytes) {
 		list_bytes = int(peer)
 	}
 
@@ -373,7 +392,8 @@ send_open_id :: proc(s: ^Connection_State) -> (u32, Error) {
 	directional, valid := stream_map_directional_stats(registry)
 	assert(valid)
 
-	if maximum, present := s._peer.max_concurrent_streams.?; present && u64(directional.local_active) >= u64(maximum) {
+	if maximum, present := s._peer.max_concurrent_streams.?;
+	   present && u64(directional.local_active) >= u64(maximum) {
 		return 0, HTTP2_Error.Limit_Exceeded
 	}
 
@@ -578,9 +598,9 @@ Control_Submission_State :: struct {
 // A later lifecycle command owns one balanced counter hold. No C pointer,
 // allocation or protocol transaction is manufactured by this primitive.
 control_mandatory_acquire :: proc(s: ^Connection_State) -> Error {
-	if s == nil || s._output._submission.owner_id == 0 || s._output._submission.owner_id != s._streams._owner_id {
-		return .Invalid_State
-	}
+	if s == nil { return .Invalid_State }
+	if s._output._submission.owner_id == 0 { return .Invalid_State }
+	if s._output._submission.owner_id != s._streams._owner_id { return .Invalid_State }
 
 	state := &s._output._submission
 
@@ -599,9 +619,15 @@ control_mandatory_acquire :: proc(s: ^Connection_State) -> Error {
 }
 
 control_mandatory_release :: proc(s: ^Connection_State) {
-	assert(s != nil && s._output._submission.owner_id > 0 && s._output._submission.owner_id == s._streams._owner_id)
+	assert(
+		s != nil &&
+			s._output._submission.owner_id > 0 &&
+			s._output._submission.owner_id == s._streams._owner_id,
+	)
 	state := &s._output._submission
-	assert(state._mandatory_holds > 0 && state._mandatory_holds <= s._options.max_stream_capacity + 1)
+	assert(
+		state._mandatory_holds > 0 && state._mandatory_holds <= s._options.max_stream_capacity + 1,
+	)
 	state._mandatory_holds -= 1
 	s._send.wake = true
 }
@@ -610,7 +636,11 @@ submission_init :: proc(s: ^Connection_State) -> Error {
 	state := &s._output._submission
 	assert(state.owner_id == 0)
 	state.owner_id = s._streams._owner_id
-	marks, allocation := stream_metadata_allocate(Control_Mark, len(s._local_settings._records), s._allocator)
+	marks, allocation := stream_metadata_allocate(
+		Control_Mark,
+		len(s._local_settings._records),
+		s._allocator,
+	)
 
 	if allocation != nil {
 		return allocation
@@ -692,9 +722,9 @@ connection_barrier_observed :: proc(c: ^Connection, barrier: Control_Barrier) ->
 
 	state := &c._state._output._submission
 
-	if barrier.owner_id != state.owner_id || barrier.generation == 0 || barrier.generation > state.last_issued {
-		return false, .Invalid_Input
-	}
+	if barrier.owner_id != state.owner_id { return false, .Invalid_Input }
+	if barrier.generation == 0 { return false, .Invalid_Input }
+	if barrier.generation > state.last_issued { return false, .Invalid_Input }
 
 	return state.observed.generation >= barrier.generation, {}
 }
@@ -761,9 +791,9 @@ connection_submit_settings :: proc(c: ^Connection, entries: []Setting) -> (Contr
 }
 
 control_settings_guard :: proc(s: ^Connection_State, entries: []Setting, priority: bool) -> Error {
-	if s == nil || s._output._submission.owner_id == 0 || s._output._submission.owner_id != s._streams._owner_id {
-		return .Invalid_State
-	}
+	if s == nil { return .Invalid_State }
+	if s._output._submission.owner_id == 0 { return .Invalid_State }
+	if s._output._submission.owner_id != s._streams._owner_id { return .Invalid_State }
 
 	output := &s._output
 	pending := &s._local_settings
@@ -832,13 +862,19 @@ control_submit_settings_state :: proc(
 
 	if bytes.alias(source, output._storage) { return {}, .Overlapping_Buffers }
 
-	if bytes.alias(source, mem.byte_slice(raw_data(output._entries), len(output._entries) * size_of(Output_Entry))) {
+	if bytes.alias(
+		source,
+		mem.byte_slice(raw_data(output._entries), len(output._entries) * size_of(Output_Entry)),
+	) {
 		return {}, .Overlapping_Buffers
 	}
 
 	if bytes.alias(
 		source,
-		mem.byte_slice(raw_data(pending._records), len(pending._records) * size_of(Settings_Preview)),
+		mem.byte_slice(
+			raw_data(pending._records),
+			len(pending._records) * size_of(Settings_Preview),
+		),
 	) {
 		return {}, .Overlapping_Buffers
 	}
@@ -950,7 +986,13 @@ output_group_preflight :: proc(
 // Encoded bytes initially occupy storage[:encoded_len]. Move fragments from
 // last to first, copying individual octets backward so overlap never destroys
 // unread input. All size/stream/peer bounds were checked before HPACK commit.
-output_headers_frame :: proc(storage: []u8, encoded_len: int, stream_id, peer_max: u32, end_stream: bool) -> int {
+output_headers_frame :: proc(
+	storage: []u8,
+	encoded_len: int,
+	stream_id,
+	peer_max: u32,
+	end_stream: bool,
+) -> int {
 	assert(encoded_len >= 0 && peer_max >= INITIAL_MAX_FRAME_SIZE && peer_max <= MAX_FRAME_SIZE)
 	assert(stream_id > 0 && stream_id <= MAX_STREAM_ID)
 	frames := max(1, (encoded_len + int(peer_max) - 1) / int(peer_max))
@@ -977,7 +1019,13 @@ output_headers_frame :: proc(storage: []u8, encoded_len: int, stream_id, peer_ma
 			flags |= FLAG_END_HEADERS
 		}
 
-		output_header_write(storage[destination - FRAME_HEADER_SIZE:destination], u32(payload), kind, flags, stream_id)
+		output_header_write(
+			storage[destination - FRAME_HEADER_SIZE:destination],
+			u32(payload),
+			kind,
+			flags,
+			stream_id,
+		)
 	}
 
 	return total
@@ -1108,9 +1156,9 @@ output_turn :: proc(s: ^Connection_State) -> bool {
 		return true
 	}
 
-	if !s._send.blocked || s._output._submission._mandatory_holds > 0 || lifecycle_disposal_pending(s) {
-		return false
-	}
+	if !s._send.blocked { return false }
+	if s._output._submission._mandatory_holds > 0 { return false }
+	if lifecycle_disposal_pending(s) { return false }
 
 	group := s._output._group
 	_, dispose, has_dispose := output_flush(s, u32(s._config.limits.work_per_feed))
@@ -1180,7 +1228,12 @@ output_next_stream :: proc(s: ^Connection_State) -> (Stream_Handle, ^Stream_Runt
 	return handle, s._runtime[index]
 }
 
-output_sweep_result :: proc(s: ^Connection_State, partial: Flush_Result, terminal, held: bool) -> Flush_Result {
+output_sweep_result :: proc(
+	s: ^Connection_State,
+	partial: Flush_Result,
+	terminal,
+	held: bool,
+) -> Flush_Result {
 	result := partial
 
 	if terminal {
@@ -1221,7 +1274,11 @@ output_sweep_dispose :: proc(
 // min(data_frame_min_effective, the stream's queued body from remaining on).
 // The frame then waits for more credit (CVE-2019-9511, data dribble); a
 // window that holds the whole queued body never waits.
-output_window_short :: proc(s: ^Connection_State, runtime: ^Stream_Runtime, remaining: int) -> bool {
+output_window_short :: proc(
+	s: ^Connection_State,
+	runtime: ^Stream_Runtime,
+	remaining: int,
+) -> bool {
 	window := min(s._inbound._send_window, runtime._send_window)
 
 	if window >= i64(data_frame_min_effective(s._config.limits)) {
@@ -1321,10 +1378,19 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 			continue
 		}
 
-		assert(runtime._handle == handle && runtime._send.offset >= 0 && runtime._send.offset <= len(data))
+		assert(
+			runtime._handle == handle &&
+				runtime._send.offset >= 0 &&
+				runtime._send.offset <= len(data),
+		)
 		remaining := len(data) - runtime._send.offset
 
-		if remaining > 0 && (s._inbound._send_window <= 0 || runtime._send_window <= 0 || output_window_short(s, runtime, remaining)) {
+		if remaining > 0 &&
+		   (
+		       s._inbound._send_window <= 0 ||
+		           runtime._send_window <= 0 ||
+		           output_window_short(s, runtime, remaining)
+		   ) {
 			send.sweep_pending = true
 			send.cursor_id = handle.stream_id
 			send.sweep_left -= 1
@@ -1356,7 +1422,9 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 			payload = min(payload, int(s._inbound._send_window), int(runtime._send_window))
 		}
 
-		end_stream := runtime._send.final_queued && (marker || runtime._send_queue._count == 1 && payload == remaining)
+		end_stream :=
+			runtime._send.final_queued &&
+			(marker || runtime._send_queue._count == 1 && payload == remaining)
 
 		if remaining == 0 && !end_stream {
 			dispose := output_sweep_dispose(s, runtime, handle, &result)
@@ -1365,7 +1433,13 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		}
 
 		// A send action fails with this side's own error, never the peer's.
-		transition, error, _ := stream_transition(info.state, .Send_Data, end_stream, info.close_reason, info.grace)
+		transition, error, _ := stream_transition(
+			info.state,
+			.Send_Data,
+			end_stream,
+			info.close_reason,
+			info.grace,
+		)
 
 		if error != nil {
 			result.error = error
@@ -1408,7 +1482,9 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		output._count += 1
 		runtime._send.offset += payload
 		runtime._send.framed += i64(payload)
-		send.data_frames += u64(max(1, (payload + int(INITIAL_MAX_FRAME_SIZE) - 1) / int(INITIAL_MAX_FRAME_SIZE)))
+		send.data_frames += u64(
+			max(1, (payload + int(INITIAL_MAX_FRAME_SIZE) - 1) / int(INITIAL_MAX_FRAME_SIZE)),
+		)
 
 		if end_stream {
 			runtime._send.final_queued = false
@@ -1496,7 +1572,9 @@ connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stre
 		result.lookahead =
 			pool.retained_chunks + wanted <= pool.chunk_limit &&
 			pool.retained_bytes <= pool.byte_limit - wanted * chunk
-		result.room = pool.retained_chunks < pool.chunk_limit && pool.retained_bytes <= pool.byte_limit - chunk
+		result.room =
+			pool.retained_chunks < pool.chunk_limit &&
+			pool.retained_bytes <= pool.byte_limit - chunk
 	}
 
 	for i in 0 ..< s._output._count {

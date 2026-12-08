@@ -222,7 +222,8 @@ client_stream_budget :: proc(c: ^Client) -> bool {
 	}
 
 	// Leave room for bounded peer/control bookkeeping before native metadata fills.
-	return quic.remaining_stream_records(&c.transport) > 2 && quic.stream_admission(&c.transport, c.next_bidi) == .None
+	return quic.remaining_stream_records(&c.transport) > 2 &&
+		quic.stream_admission(&c.transport, c.next_bidi) == .None
 }
 
 pool_allocator :: proc(p: ^Pool) -> mem.Allocator {
@@ -248,7 +249,11 @@ pool_has_retiring_lane :: proc(p: ^Pool) -> bool {
 }
 
 // Pool and allocator must outlive all admitted lanes and their pinned tunnels.
-pool_init :: proc(p: ^Pool, config: Pool_Config = {}, allocator := context.allocator) -> Client_Error {
+pool_init :: proc(
+	p: ^Pool,
+	config: Pool_Config = {},
+	allocator := context.allocator,
+) -> Client_Error {
 	if p == nil { return .Invalid_Request }
 	if p.have_allocator { return .Invalid_Request }
 	if config.max_lanes < 0 { return .Invalid_Request }
@@ -273,7 +278,11 @@ pool_init :: proc(p: ^Pool, config: Pool_Config = {}, allocator := context.alloc
 
 // Unknown versions use only invariant fields. No TLS/peer state is allocated,
 // and a response is smaller than the admitted 1200-byte request datagram.
-version_negotiation_reply :: proc(socket: net.UDP_Socket, peer: net.Endpoint, datagram: []u8) -> bool {
+version_negotiation_reply :: proc(
+	socket: net.UDP_Socket,
+	peer: net.Endpoint,
+	datagram: []u8,
+) -> bool {
 	return quic.version_negotiation_reply(socket, peer, datagram)
 }
 

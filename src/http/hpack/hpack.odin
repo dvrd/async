@@ -26,10 +26,17 @@ Encoder :: struct {
 // initial_table_bytes explicitly names the established context (normally 4096),
 // not a default selected by local limits. Zero is only an established zero-size
 // context. No owner is published on any allocation/configuration failure.
-encoder_init :: proc(e: ^Encoder, limits: Limits, initial_table_bytes: u32, allocator: mem.Allocator) -> Error {
-	if e == nil || e._self != nil || e._table._self != nil || e._shadow._self != nil || e._stage != nil {
-		return .Invalid_Input
-	}
+encoder_init :: proc(
+	e: ^Encoder,
+	limits: Limits,
+	initial_table_bytes: u32,
+	allocator: mem.Allocator,
+) -> Error {
+	if e == nil { return .Invalid_Input }
+	if e._self != nil { return .Invalid_Input }
+	if e._table._self != nil { return .Invalid_Input }
+	if e._shadow._self != nil { return .Invalid_Input }
+	if e._stage != nil { return .Invalid_Input }
 
 	if error := limits_validate(limits); error != nil {
 		return error
@@ -121,9 +128,9 @@ encoder_encode :: proc(
 	int,
 	Error,
 ) {
-	if !encoder_owns(e) || len(fields) > 0 && raw_data(fields) == nil || len(dst) > 0 && raw_data(dst) == nil {
-		return 0, .Invalid_Input
-	}
+	if !encoder_owns(e) { return 0, .Invalid_Input }
+	if len(fields) > 0 && raw_data(fields) == nil { return 0, .Invalid_Input }
+	if len(dst) > 0 && raw_data(dst) == nil { return 0, .Invalid_Input }
 
 	if indexing != .Incremental && indexing != .Without {
 		return 0, .Invalid_Config
@@ -140,13 +147,11 @@ encoder_encode :: proc(
 	cost := u64(0)
 
 	for field in fields {
-		if len(field.name) > 0 && raw_data(field.name) == nil || len(field.value) > 0 && raw_data(field.value) == nil {
-			return 0, .Invalid_Input
-		}
+		if len(field.name) > 0 && raw_data(field.name) == nil { return 0, .Invalid_Input }
+		if len(field.value) > 0 && raw_data(field.value) == nil { return 0, .Invalid_Input }
 
-		if u64(len(field.name)) > u64(e._limits.string_bytes) || u64(len(field.value)) > u64(e._limits.string_bytes) {
-			return 0, .Limit_Exceeded
-		}
+		if u64(len(field.name)) > u64(e._limits.string_bytes) { return 0, .Limit_Exceeded }
+		if u64(len(field.value)) > u64(e._limits.string_bytes) { return 0, .Limit_Exceeded }
 
 		cost += u64(len(field.name)) + u64(len(field.value)) + 32
 
@@ -154,9 +159,8 @@ encoder_encode :: proc(
 			return 0, .Limit_Exceeded
 		}
 
-		if bytes.alias(dst, transmute([]u8)field.name) || bytes.alias(dst, transmute([]u8)field.value) {
-			return 0, .Overlapping_Buffers
-		}
+		if bytes.alias(dst, transmute([]u8)field.name) { return 0, .Overlapping_Buffers }
+		if bytes.alias(dst, transmute([]u8)field.value) { return 0, .Overlapping_Buffers }
 	}
 
 	if e._shadow_stale {
@@ -249,7 +253,10 @@ encoder_destroy :: proc(e: ^Encoder) {
 	stage, allocator := e._stage, e._allocator
 	a, b := e._table._storage, e._shadow._storage
 	am := mem.byte_slice(raw_data(e._table._entries), len(e._table._entries) * size_of(Table_Entry))
-	bm := mem.byte_slice(raw_data(e._shadow._entries), len(e._shadow._entries) * size_of(Table_Entry))
+	bm := mem.byte_slice(
+		raw_data(e._shadow._entries),
+		len(e._shadow._entries) * size_of(Table_Entry),
+	)
 	e^ = {}
 	block_free(allocator, bm)
 	block_free(allocator, b)
@@ -275,9 +282,15 @@ block_table_copy :: proc(dst, src: ^Table, recent: int) {
 			size += len(src._storage)
 		}
 
-		first := copy(dst._storage[start:], src._storage[start:start + min(size, len(src._storage) - start)])
+		first := copy(
+			dst._storage[start:],
+			src._storage[start:start + min(size, len(src._storage) - start)],
+		)
 		copy(dst._storage, src._storage[:size - first])
-		first = copy(dst._entries[slot:], src._entries[slot:slot + min(count, len(src._entries) - slot)])
+		first = copy(
+			dst._entries[slot:],
+			src._entries[slot:slot + min(count, len(src._entries) - slot)],
+		)
 		copy(dst._entries, src._entries[:count - first])
 	}
 
@@ -375,7 +388,11 @@ section_init :: proc(s: ^Field_Section, limits: Limits, allocator: mem.Allocator
 		return allocation
 	}
 
-	metadata, metadata_error := block_allocate(allocator, int(limits.fields) * size_of(Field), align_of(Field))
+	metadata, metadata_error := block_allocate(
+		allocator,
+		int(limits.fields) * size_of(Field),
+		align_of(Field),
+	)
 
 	if metadata_error != nil {
 		block_free(allocator, storage)
@@ -423,7 +440,10 @@ section_destroy :: proc(s: ^Field_Section) {
 	}
 
 	storage, metadata, allocator :=
-		s._storage, mem.byte_slice(raw_data(s._fields), len(s._fields) * size_of(Field)), s._allocator
+		s._storage, mem.byte_slice(
+			raw_data(s._fields),
+			len(s._fields) * size_of(Field),
+		), s._allocator
 	s^ = {}
 	// No owner access after the first callback: it may physically free s.
 	block_free(allocator, metadata)
@@ -475,7 +495,12 @@ Decoder :: struct {
 // Passing0 is correct only for an already established zero-size context. A
 // reserve smaller than the actual initial context is rejected, never silently
 // treated as a negotiated shrink. SETTINGS/ACK synchronization belongs to host.
-decoder_init :: proc(d: ^Decoder, limits: Limits, initial_table_bytes: u32, allocator: mem.Allocator) -> Error {
+decoder_init :: proc(
+	d: ^Decoder,
+	limits: Limits,
+	initial_table_bytes: u32,
+	allocator: mem.Allocator,
+) -> Error {
 	if d == nil || d._self != nil || d._table._self != nil || d._wire != nil {
 		return .Invalid_Input
 	}
@@ -547,17 +572,20 @@ decoder_set_allowed :: proc(d: ^Decoder, size: u32) -> Error {
 }
 
 decoder_begin :: proc(d: ^Decoder, s: ^Field_Section) -> Error {
-	if !decoder_owns(d) || d._active || !section_owns(s) || s._busy || s._ready || s._count != 0 || s._used != 0 {
-		return .Invalid_Input
-	}
+	if !decoder_owns(d) { return .Invalid_Input }
+	if d._active { return .Invalid_Input }
+	if !section_owns(s) { return .Invalid_Input }
+	if s._busy { return .Invalid_Input }
+	if s._ready { return .Invalid_Input }
+	if s._count != 0 { return .Invalid_Input }
+	if s._used != 0 { return .Invalid_Input }
 
 	if d._poisoned {
 		return .Poisoned
 	}
 
-	if s._limits.fields < d._limits.fields || s._limits.decoded_field_bytes < d._limits.decoded_field_bytes {
-		return .Invalid_Config
-	}
+	if s._limits.fields < d._limits.fields { return .Invalid_Config }
+	if s._limits.decoded_field_bytes < d._limits.decoded_field_bytes { return .Invalid_Config }
 
 	d._section = s
 	s._busy = true
@@ -723,8 +751,17 @@ decoder_token :: proc(d: ^Decoder) -> Error {
 
 // One string literal at src: decoded into dst, or measured when it cannot be
 // held (fits = false). Errors are wire errors only.
-decoder_string :: proc(dst, src: []u8, limits: Limits) -> (value: string, consumed: int, fits: bool, error: Error) {
-	wire_size, prefix_size, measured := integer_decode(src, 7, u64(limits.encoded_block_bytes), limits.integer_octets)
+decoder_string :: proc(
+	dst,
+	src: []u8,
+	limits: Limits,
+) -> (value: string, consumed: int, fits: bool, error: Error) {
+	wire_size, prefix_size, measured := integer_decode(
+		src,
+		7,
+		u64(limits.encoded_block_bytes),
+		limits.integer_octets,
+	)
 
 	if measured != nil {
 		return "", 0, false, measured
@@ -1028,7 +1065,11 @@ section_clear :: proc(s: ^Field_Section) {
 }
 
 decoder_owns :: proc(d: ^Decoder) -> bool { return d != nil && d._self == d }
-block_allocate :: proc(allocator: mem.Allocator, size, alignment: int) -> ([]u8, mem.Allocator_Error) {
+block_allocate :: proc(
+	allocator: mem.Allocator,
+	size,
+	alignment: int,
+) -> ([]u8, mem.Allocator_Error) {
 	if size == 0 {
 		return nil, nil
 	}
@@ -1038,7 +1079,15 @@ block_allocate :: proc(allocator: mem.Allocator, size, alignment: int) -> ([]u8,
 
 block_free :: proc(allocator: mem.Allocator, storage: []u8, location := #caller_location) {
 	if raw_data(storage) != nil {
-		_, _ = allocator.procedure(allocator.data, .Free, 0, 0, raw_data(storage), len(storage), location)
+		_, _ = allocator.procedure(
+			allocator.data,
+			.Free,
+			0,
+			0,
+			raw_data(storage),
+			len(storage),
+			location,
+		)
 	}
 }
 
@@ -1068,7 +1117,12 @@ integer_encoded_size :: proc(value: u64, prefix_bits: u8) -> (int, Error) {
 
 // Leading contains only bits above the prefix. All local validation precedes
 // writes; the existing contents of dst are irrelevant and are never inspected.
-integer_encode :: proc(dst: []u8, value: u64, prefix_bits: u8, leading: u8) -> (written: int, error: Error) {
+integer_encode :: proc(
+	dst: []u8,
+	value: u64,
+	prefix_bits: u8,
+	leading: u8,
+) -> (written: int, error: Error) {
 	size, validation := integer_encoded_size(value, prefix_bits)
 
 	if validation != nil {
@@ -1173,7 +1227,12 @@ integer_decode :: proc(
 
 // RFC7541 section5.2. Output includes length prefix and optional Huffman flag;
 // all lengths, alias checks and limits precede writes. No allocator is invoked.
-string_encode :: proc(dst: []u8, value: string, use_huffman: bool, limits: Limits = DEFAULT_LIMITS) -> (int, Error) {
+string_encode :: proc(
+	dst: []u8,
+	value: string,
+	use_huffman: bool,
+	limits: Limits = DEFAULT_LIMITS,
+) -> (int, Error) {
 	if error := limits_validate(limits); error != nil {
 		return 0, error
 	}
@@ -1182,7 +1241,12 @@ string_encode :: proc(dst: []u8, value: string, use_huffman: bool, limits: Limit
 }
 
 // limits already passed limits_validate (public entry or owner init).
-string_encode_valid :: proc(dst: []u8, value: string, use_huffman: bool, limits: Limits) -> (int, Error) {
+string_encode_valid :: proc(
+	dst: []u8,
+	value: string,
+	use_huffman: bool,
+	limits: Limits,
+) -> (int, Error) {
 	src := transmute([]u8)value
 
 	if u64(len(src)) > u64(limits.string_bytes) {
@@ -1223,7 +1287,8 @@ string_encode_valid :: proc(dst: []u8, value: string, use_huffman: bool, limits:
 		return 0, .Overlapping_Buffers
 	}
 
-	_, prefix_error := integer_encode(dst[:prefix_size], u64(payload_size), 7, 0x80 if use_huffman else 0)
+	_, prefix_error :=
+		integer_encode(dst[:prefix_size], u64(payload_size), 7, 0x80 if use_huffman else 0)
 	assert(prefix_error == nil)
 
 	if use_huffman {
@@ -1255,8 +1320,17 @@ string_decode :: proc(
 }
 
 // limits already passed limits_validate (public entry or owner init).
-string_decode_valid :: proc(dst, src: []u8, limits: Limits) -> (value: string, consumed: int, error: Error) {
-	wire_size, prefix_size, decoded := integer_decode(src, 7, u64(limits.encoded_block_bytes), limits.integer_octets)
+string_decode_valid :: proc(
+	dst,
+	src: []u8,
+	limits: Limits,
+) -> (value: string, consumed: int, error: Error) {
+	wire_size, prefix_size, decoded := integer_decode(
+		src,
+		7,
+		u64(limits.encoded_block_bytes),
+		limits.integer_octets,
+	)
 
 	if decoded != nil {
 		return "", 0, decoded

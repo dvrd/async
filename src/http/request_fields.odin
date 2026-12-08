@@ -139,9 +139,8 @@ request_fields :: proc(
 			return 0, .Invalid_Header
 		}
 
-		if ascii_equal_fold(header.name, "host") || ascii_equal_fold(header.name, "content-length") {
-			continue
-		}
+		if ascii_equal_fold(header.name, "host") { continue }
+		if ascii_equal_fold(header.name, "content-length") { continue }
 
 		if response_header_forbidden_h2_h3(header.name) &&
 		   !(ascii_equal_fold(header.name, "te") && ascii_equal_fold(value, "trailers")) {

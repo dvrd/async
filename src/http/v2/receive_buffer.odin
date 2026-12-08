@@ -49,13 +49,19 @@ RECEIVE_CHUNK_MAX :: 4096
 receive_buffer_slack :: proc(unread, streams: int) -> int {
 	header := size_of(Receive_Chunk)
 
-	return (RECEIVE_CHUNK_MAX - 1) * streams + (RECEIVE_CHUNK_MIN - 1) * streams + header * (unread / RECEIVE_CHUNK_MIN + 2 * streams)
+	return (RECEIVE_CHUNK_MAX - 1) * streams +
+		(RECEIVE_CHUNK_MIN - 1) * streams +
+		header * (unread / RECEIVE_CHUNK_MIN + 2 * streams)
 }
 
 // Makes room for octets more: the tail chunk's free room, the spare chunks
 // and, when that is short, new spare chunks for the rest. receive_buffer_append
 // then cannot fail for up to octets.
-receive_buffer_reserve :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, octets: int) -> Error {
+receive_buffer_reserve :: proc(
+	s: ^Connection_State,
+	buffer: ^Receive_Buffer,
+	octets: int,
+) -> Error {
 	room := 0
 
 	if buffer._tail != nil {
@@ -70,7 +76,10 @@ receive_buffer_reserve :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, oc
 
 	for room < octets {
 		need := octets - room
-		size := min(RECEIVE_CHUNK_MAX, (need + RECEIVE_CHUNK_MIN - 1) / RECEIVE_CHUNK_MIN * RECEIVE_CHUNK_MIN)
+		size := min(
+			RECEIVE_CHUNK_MAX,
+			(need + RECEIVE_CHUNK_MIN - 1) / RECEIVE_CHUNK_MIN * RECEIVE_CHUNK_MIN,
+		)
 		total := size_of(Receive_Chunk) + size
 		storage, error := connection_bytes(s, total, align_of(Receive_Chunk))
 
@@ -191,7 +200,11 @@ receive_chunk_free :: proc(s: ^Connection_State, buffer: ^Receive_Buffer, chunk:
 	receive_chunk_release(buffer, chunk, s._allocator)
 }
 
-receive_chunk_release :: proc(buffer: ^Receive_Buffer, chunk: ^Receive_Chunk, allocator: mem.Allocator) {
+receive_chunk_release :: proc(
+	buffer: ^Receive_Buffer,
+	chunk: ^Receive_Chunk,
+	allocator: mem.Allocator,
+) {
 	total := size_of(Receive_Chunk) + len(chunk.data)
 	buffer._allocated -= total
 	_ = mem.free_with_size(chunk, total, allocator)

@@ -305,9 +305,11 @@ DEFAULT_LIMITS :: Limits {
 // Explicit zero byte/stream/table/body/ping limits remain zero. Positive work,
 // event/control/settings capacity is required for bounded protocol progress.
 limits_validate :: proc(limits: Limits) -> Error {
-	if limits.frame_payload_bytes < int(INITIAL_MAX_FRAME_SIZE) || limits.frame_payload_bytes > int(MAX_FRAME_SIZE) {
+	if limits.frame_payload_bytes < int(INITIAL_MAX_FRAME_SIZE) {
 		return HTTP2_Error.Invalid_Config
 	}
+
+	if limits.frame_payload_bytes > int(MAX_FRAME_SIZE) { return HTTP2_Error.Invalid_Config }
 
 	for count in ([7]int {
 			limits.streams,
@@ -335,19 +337,27 @@ limits_validate :: proc(limits: Limits) -> Error {
 		return HTTP2_Error.Invalid_Config
 	}
 
-	if limits.stream_receive_window_bytes < 0 || limits.stream_receive_window_bytes > int(MAX_WINDOW_SIZE) {
+	if limits.stream_receive_window_bytes < 0 { return HTTP2_Error.Invalid_Config }
+
+	if limits.stream_receive_window_bytes > int(MAX_WINDOW_SIZE) {
 		return HTTP2_Error.Invalid_Config
 	}
 
-	if limits.stream_receive_window_max_bytes < 0 || limits.stream_receive_window_max_bytes > int(MAX_WINDOW_SIZE) {
+	if limits.stream_receive_window_max_bytes < 0 { return HTTP2_Error.Invalid_Config }
+
+	if limits.stream_receive_window_max_bytes > int(MAX_WINDOW_SIZE) {
 		return HTTP2_Error.Invalid_Config
 	}
 
-	if limits.data_frame_min_bytes < 0 || limits.data_frame_min_bytes > int(INITIAL_MAX_FRAME_SIZE) {
+	if limits.data_frame_min_bytes < 0 { return HTTP2_Error.Invalid_Config }
+
+	if limits.data_frame_min_bytes > int(INITIAL_MAX_FRAME_SIZE) {
 		return HTTP2_Error.Invalid_Config
 	}
 
-	for count in ([3]int{ limits.pending_settings, limits.continuation_frames, limits.work_per_feed }) {
+	for count in (
+		[3]int{ limits.pending_settings, limits.continuation_frames, limits.work_per_feed }
+	) {
 		if count < 1 || count > MAX_LOCAL_ITEMS {
 			return HTTP2_Error.Invalid_Config
 		}
@@ -714,7 +724,11 @@ events_enqueue_index :: proc(state: ^Event_State) -> (int, Error) {
 
 // Scalar events own no raw byte views. Header/data payloads must use the move
 // functions below, so public Event_View never contains a copied move owner.
-events_enqueue :: proc(state: ^Event_State, payload: Event_Payload, lifetime: ^Stream_Lifetime = nil) -> Error {
+events_enqueue :: proc(
+	state: ^Event_State,
+	payload: Event_Payload,
+	lifetime: ^Stream_Lifetime = nil,
+) -> Error {
 	index, error := events_enqueue_index(state)
 
 	if error != nil {
@@ -722,7 +736,8 @@ events_enqueue :: proc(state: ^Event_State, payload: Event_Payload, lifetime: ^S
 	}
 
 	switch value in payload {
-	case Ready_Event, Stream_End_Event, Reset_Event, Peer_Settings_Event, Ping_Ack_Event, Goaway_Event, Terminal_Event:
+	case Ready_Event, Stream_End_Event, Reset_Event, Peer_Settings_Event, Ping_Ack_Event,
+		Goaway_Event, Terminal_Event:
 	case Not_Processed_Event:
 		if !events_not_processed_valid(state, value) {
 			return .Invalid_Input
@@ -819,7 +834,11 @@ events_enqueue_headers :: proc(
 // A DATA notification. It folds into the event at the tail of the queue when
 // that is an unborrowed Data_Event of the same stream that did not end it, so
 // a peer's many small frames take one slot.
-events_enqueue_data :: proc(state: ^Event_State, payload: Data_Event, lifetime: ^Stream_Lifetime = nil) -> Error {
+events_enqueue_data :: proc(
+	state: ^Event_State,
+	payload: Data_Event,
+	lifetime: ^Stream_Lifetime = nil,
+) -> Error {
 	if !events_valid(state) {
 		return .Invalid_State
 	}
@@ -877,7 +896,9 @@ events_data_room :: proc(state: ^Event_State, stream: Stream_Handle, octets: u32
 		borrowed := state._borrowed && tail == state._head
 
 		if queued, is_data := state._slots[tail].payload.(Data_Event); is_data && !borrowed {
-			if queued.stream == stream && !queued.end_stream && u64(queued.octets) + u64(octets) <= u64(max(u32)) {
+			if queued.stream == stream &&
+			   !queued.end_stream &&
+			   u64(queued.octets) + u64(octets) <= u64(max(u32)) {
 				return true
 			}
 		}
@@ -925,7 +946,11 @@ events_pop :: proc(state: ^Event_State) -> Queued_Event {
 	return result
 }
 
-events_headers_take :: proc(state: ^Event_State, token: Event_Token, destination: ^Headers_Owner) -> Error {
+events_headers_take :: proc(
+	state: ^Event_State,
+	token: Event_Token,
+	destination: ^Headers_Owner,
+) -> Error {
 	if !events_front_matches(state, token) {
 		return .Invalid_State
 	}
@@ -1033,7 +1058,11 @@ connection_event_defer :: proc(c: ^Connection, token: Event_Token) -> Error {
 	return events_defer(&c._state._events, token)
 }
 
-connection_headers_take :: proc(c: ^Connection, token: Event_Token, destination: ^Headers_Owner) -> Error {
+connection_headers_take :: proc(
+	c: ^Connection,
+	token: Event_Token,
+	destination: ^Headers_Owner,
+) -> Error {
 	if !connection_valid(c) || c._busy {
 		return .Invalid_State
 	}
@@ -1068,7 +1097,10 @@ events_owner_alias :: proc(state: ^Event_State, pointer: rawptr, size: int) -> b
 
 	return(
 		bytes.alias(source, mem.byte_slice(state, size_of(Event_State))) ||
-		bytes.alias(source, mem.byte_slice(raw_data(state._slots), len(state._slots) * size_of(Queued_Event))) \
+		bytes.alias(
+			source,
+			mem.byte_slice(raw_data(state._slots), len(state._slots) * size_of(Queued_Event)),
+		) \
 	)
 }
 
@@ -1077,7 +1109,16 @@ events_summary_borrows :: proc(summary: Header_Summary, fields: []hpack.Field) -
 		return false
 	}
 
-	for value in ([5]string{ summary.method, summary.scheme, summary.authority, summary.path, summary.protocol }) {
+	for value in (
+		[5]string{
+			summary.method,
+			summary.scheme,
+			summary.authority,
+			summary.path,
+			summary.protocol,
+		}
+
+	) {
 		if len(value) == 0 {
 			continue
 		}

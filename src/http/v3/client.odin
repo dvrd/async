@@ -178,31 +178,31 @@ Client :: struct {
 	idle:                                                                         quic.Idle_State,
 	peer_idle_ms, peer_ack_delay_ms:                                              u64,
 	// The peer's ack_delay_exponent (0x0a), which scales its ACK Delay.
-	peer_ack_delay_exponent:                                                      u64,
-	last_timing:                                                                  quic.Timing_Stats,
-	initial_at:                                                                   int,
-	received_bytes:                                                               u64,
-	shutdown:                                                                     Goaway_State,
-	session_cache:                                                                ^tls.Session_Cache,
-	roots_identity:                                                               [32]u8,
-	offered_session:                                                              tls.Session,
+	peer_ack_delay_exponent: u64,
+	last_timing:             quic.Timing_Stats,
+	initial_at:              int,
+	received_bytes:          u64,
+	shutdown:                Goaway_State,
+	session_cache:           ^tls.Session_Cache,
+	roots_identity:          [32]u8,
+	offered_session:         tls.Session,
 	have_session, early_offered, early_started, early_request_queued, early_sent: bool,
-	early_parameters:                                                             [tls.SERVER_QUIC_PARAMETERS_CAP]u8,
-	early_parameters_n:                                                           int,
-	held_application:                                                             [8192]u8,
-	held_application_n:                                                           int,
-	early_settings:                                                               Peer_Settings,
-	early_settings_ready:                                                         bool,
-	early_local_profile:                                                          [32]u8,
-	peer_bidi_local:                                                              u64,
-	trailer_count, trailer_bytes:                                                 int,
-	trailer_offsets:                                                              [CLIENT_HEAD_FIELDS]Header_Offset,
-	trailer_storage:                                                              [CLIENT_HEAD_BYTES]u8,
-	request_trailers_sent:                                                        bool,
-	tunnels:                                                                      [CLIENT_TUNNELS]^Client_Connect,
-	connect_allowed:                                                              bool,
-	handshake_ecn:                                                                Handshake_ECN,
-	ecn_capable:                                                                  bool,
+	early_parameters:             [tls.SERVER_QUIC_PARAMETERS_CAP]u8,
+	early_parameters_n:           int,
+	held_application:             [8192]u8,
+	held_application_n:           int,
+	early_settings:               Peer_Settings,
+	early_settings_ready:         bool,
+	early_local_profile:          [32]u8,
+	peer_bidi_local:              u64,
+	trailer_count, trailer_bytes: int,
+	trailer_offsets:              [CLIENT_HEAD_FIELDS]Header_Offset,
+	trailer_storage:              [CLIENT_HEAD_BYTES]u8,
+	request_trailers_sent:        bool,
+	tunnels:                      [CLIENT_TUNNELS]^Client_Connect,
+	connect_allowed:              bool,
+	handshake_ecn:                Handshake_ECN,
+	ecn_capable:                  bool,
 	// The receive buffer the client's socket asked for (client_receive_buffer
 	// at start), asked again by a migration's new socket; zero asked nothing.
 	receive_buffer:                                                               int,
@@ -220,12 +220,12 @@ Client :: struct {
 	peer_preferred_retired:                                                       bool,
 	// The request's client certificates, kept for the lane's life: its
 	// handshake chooses among them and its sessions are scoped by them.
-	client_certificates:                                                          [MAX_CLIENT_CERTIFICATES]^tls.Certificate,
-	client_certificate_count:                                                     int,
-	get_client_certificate:                                                       tls.Get_Client_Certificate,
-	get_client_certificate_user:                                                  rawptr,
-	finished_at:                                                                  int,
-	finished_started:                                                             bool,
+	client_certificates:         [MAX_CLIENT_CERTIFICATES]^tls.Certificate,
+	client_certificate_count:    int,
+	get_client_certificate:      tls.Get_Client_Certificate,
+	get_client_certificate_user: rawptr,
+	finished_at:                 int,
+	finished_started:            bool,
 	// When the last Handshake-level probe was sent, and how many went
 	// unanswered (client_retransmit_due).
 	handshake_probe_at:                                                           i64,
@@ -240,86 +240,86 @@ Client :: struct {
 	// was offered (client_upload_ready): a wait the lane must not make.
 	upload_ready_waits:                                                           u64,
 	// When this connection began to drain (client_begin_shutdown).
-	drain_started:                                                                time.Tick,
-	handshake_probes:                                                             int,
-	qpack:                                                                        Qpack_Transport,
-	ends:                                                                         Endpoint_Streams,
-	retry:                                                                        Client_Retry,
-	transport:                                                                    quic.Connection,
-	adopted:                                                                      bool,
-	request:                                                                      Client_Request,
-	header_count, header_bytes:                                                   int,
-	header_offsets:                                                               [CLIENT_HEAD_FIELDS]Header_Offset,
-	header_storage:                                                               [CLIENT_HEAD_BYTES]u8,
+	drain_started:              time.Tick,
+	handshake_probes:           int,
+	qpack:                      Qpack_Transport,
+	ends:                       Endpoint_Streams,
+	retry:                      Client_Retry,
+	transport:                  quic.Connection,
+	adopted:                    bool,
+	request:                    Client_Request,
+	header_count, header_bytes: int,
+	header_offsets:             [CLIENT_HEAD_FIELDS]Header_Offset,
+	header_storage:             [CLIENT_HEAD_BYTES]u8,
 	// The octets a response head or trailer section may hold on this
 	// connection, as its SETTINGS_MAX_FIELD_SECTION_SIZE says (client_head_bytes).
 	head_bytes:                                                                   int,
 	// A HEADERS frame larger than its stream's buffer, gathered whole before
 	// it is decoded (client_parse_response), and the fields of a section.
-	head_frame:                                                                   [CLIENT_HEAD_FRAME]u8,
-	head_frame_stream:                                                            u64,
-	head_frame_len, head_frame_n:                                                 int,
-	head_fields:                                                                  [CLIENT_HEAD_FIELDS]Field,
-	head_decoded:                                                                 [CLIENT_HEAD_BYTES]u8,
-	request_wire:                                                                 [8192]u8,
-	request_n, request_at, request_body_at:                                       int,
-	upload_read:                                                                  i64,
-	request_headers_ready, request_fin:                                           bool,
-	control:                                                                      Out_Stream,
-	encoder_out:                                                                  Out_Stream,
-	decoder_out:                                                                  Out_Stream,
-	hs:                                                                           quic.Handshake,
-	socket:                                                                       net.UDP_Socket,
-	have_socket:                                                                  bool,
-	peer:                                                                         net.Endpoint,
-	name:                                                                         string,
-	name_buf:                                                                     [256]u8,
-	roots:                                                                        []^x509.Certificate,
-	deadline:                                                                     time.Tick,
-	odcid:                                                                        [20]u8,
-	odcid_len:                                                                    int,
-	scid:                                                                         [20]u8,
-	scid_len:                                                                     int,
-	dcid:                                                                         [20]u8,
-	dcid_len:                                                                     int,
-	have_dcid:                                                                    bool,
+	head_frame:                             [CLIENT_HEAD_FRAME]u8,
+	head_frame_stream:                      u64,
+	head_frame_len, head_frame_n:           int,
+	head_fields:                            [CLIENT_HEAD_FIELDS]Field,
+	head_decoded:                           [CLIENT_HEAD_BYTES]u8,
+	request_wire:                           [8192]u8,
+	request_n, request_at, request_body_at: int,
+	upload_read:                            i64,
+	request_headers_ready, request_fin:     bool,
+	control:                                Out_Stream,
+	encoder_out:                            Out_Stream,
+	decoder_out:                            Out_Stream,
+	hs:                                     quic.Handshake,
+	socket:                                 net.UDP_Socket,
+	have_socket:                            bool,
+	peer:                                   net.Endpoint,
+	name:                                   string,
+	name_buf:                               [256]u8,
+	roots:                                  []^x509.Certificate,
+	deadline:                               time.Tick,
+	odcid:                                  [20]u8,
+	odcid_len:                              int,
+	scid:                                   [20]u8,
+	scid_len:                               int,
+	dcid:                                   [20]u8,
+	dcid_len:                               int,
+	have_dcid:                              bool,
 	// The Initial CRYPTO stream: the ClientHello, and after a
 	// HelloRetryRequest the second one, which starts at hello_at.
-	hello:                                                                        [CLIENT_HELLO_CAP]u8,
-	hello_len, hello_at:                                                          int,
-	server_hello:                                                                 [512]u8,
-	server_hello_len:                                                             int,
+	hello:               [CLIENT_HELLO_CAP]u8,
+	hello_len, hello_at: int,
+	server_hello:        [512]u8,
+	server_hello_len:    int,
 	// Where the ServerHello starts in the server's Initial CRYPTO stream: after
 	// the HelloRetryRequest, if one came.
 	server_hello_at:                                                              int,
 	// A HelloRetryRequest was answered: the transcript before the second
 	// ClientHello, and the key of the group it asked for (Invalid when it
 	// asked for none and the X25519 key stays).
-	hello_retried:                                                                bool,
-	retry_transcript:                                                             [tls.MAX_RETRY_TRANSCRIPT_SIZE]u8,
-	retry_transcript_len:                                                         int,
-	retry_key:                                                                    ecdh.Private_Key,
+	hello_retried:        bool,
+	retry_transcript:     [tls.MAX_RETRY_TRANSCRIPT_SIZE]u8,
+	retry_transcript_len: int,
+	retry_key:            ecdh.Private_Key,
 	// The length of the server's Handshake flight, once authenticated: the
 	// end of the Handshake CRYPTO stream.
-	server_flight_len:                                                            int,
-	params:                                                                       [256]u8,
-	params_len:                                                                   int,
-	private_key:                                                                  [32]u8,
-	crypto_buf:                                                                   [3][CLIENT_CRYPTO]u8,
-	flights:                                                                      [CLIENT_FLIGHTS]Client_Flight,
-	streams:                                                                      [CLIENT_STREAMS]Client_Stream,
-	ack_win:                                                                      [3]Ack_Window,
-	ack_dirty:                                                                    [3]bool,
-	next_pn:                                                                      [3]u64,
-	initial_sent:                                                                 bool,
-	initial_dropped:                                                              bool,
-	accepted:                                                                     bool,
-	authed:                                                                       bool,
-	finished_sent:                                                                bool,
-	request_queued:                                                               bool,
-	request_on_wire:                                                              bool,
-	response_ready:                                                               bool,
-	have_status:                                                                  bool,
+	server_flight_len: int,
+	params:            [256]u8,
+	params_len:        int,
+	private_key:       [32]u8,
+	crypto_buf:        [3][CLIENT_CRYPTO]u8,
+	flights:           [CLIENT_FLIGHTS]Client_Flight,
+	streams:           [CLIENT_STREAMS]Client_Stream,
+	ack_win:           [3]Ack_Window,
+	ack_dirty:         [3]bool,
+	next_pn:           [3]u64,
+	initial_sent:      bool,
+	initial_dropped:   bool,
+	accepted:          bool,
+	authed:            bool,
+	finished_sent:     bool,
+	request_queued:    bool,
+	request_on_wire:   bool,
+	response_ready:    bool,
+	have_status:       bool,
 	// Interim heads of the current exchange's response so far.
 	informational:                                                                int,
 	dead:                                                                         bool,
@@ -518,7 +518,9 @@ pool_pick :: proc(
 				continue
 			}
 
-			if !client_has_tunnels(c) && client_retire_ready(c) && (pass == 1 || !client_closing(c)) {
+			if !client_has_tunnels(c) &&
+			   client_retire_ready(c) &&
+			   (pass == 1 || !client_closing(c)) {
 				pool.evict = index + 1
 				return index, false
 			}
@@ -945,7 +947,18 @@ pool_exchange_request :: proc(
 
 	lane_request := request
 	lane_request.receive_buffer_bytes = pool.config.receive_buffer_bytes
-	client_exchange(&result, slot.client, reuse, address, name, lane_request, cache, roots, deadline, pool.config.idle)
+	client_exchange(
+		&result,
+		slot.client,
+		reuse,
+		address,
+		name,
+		lane_request,
+		cache,
+		roots,
+		deadline,
+		pool.config.idle,
+	)
 
 	if !pool_exchange_retry_allowed(slot.client, reuse, request, deadline, &result) {
 		return result
@@ -960,7 +973,18 @@ pool_exchange_request :: proc(
 		return result
 	}
 
-	client_exchange(&result, slot.client, reuse, address, name, lane_request, cache, roots, deadline, pool.config.idle)
+	client_exchange(
+		&result,
+		slot.client,
+		reuse,
+		address,
+		name,
+		lane_request,
+		cache,
+		roots,
+		deadline,
+		pool.config.idle,
+	)
 	result.retried = true
 
 	return result
@@ -1117,7 +1141,11 @@ client_exchange :: proc(
 // caller's memory, so the stream's send side ends here instead of on a later pump.
 client_request_abandon :: proc(c: ^Client) {
 	if c.request_queued && !c.request_fin && (c.adopted || c.early_started) && !c.dead {
-		_ = quic.reset_stream_with_error(&c.transport, c.want_id, u64(Error_Code.H3_Request_Cancelled))
+		_ = quic.reset_stream_with_error(
+			&c.transport,
+			c.want_id,
+			u64(Error_Code.H3_Request_Cancelled),
+		)
 	}
 
 	c.request_queued = false
@@ -1345,7 +1373,8 @@ client_peer_closed :: proc(c: ^Client) -> bool {
 	if !c.response_ready {
 		// CRYPTO_ERROR (0x0100 plus a TLS alert, RFC 9001 section 4.8): the
 		// server refused the handshake, as a close read before adoption says.
-		if code, application, _ := quic.peer_close(&c.transport); !application && code >= 0x100 && code <= 0x1ff {
+		if code, application, _ := quic.peer_close(&c.transport);
+		   !application && code >= 0x100 && code <= 0x1ff {
 			note: [32]u8
 			return client_fail(c, .Protocol, fmt.bprintf(note[:], "peer close %d", code))
 		}
@@ -1710,7 +1739,9 @@ client_pump :: proc(c: ^Client) -> bool {
 		return client_deadline_close(c)
 	}
 
-	if c.request.cancel != nil && !(tunnels && c.response_ready) && c.request.cancel(c.request.cancel_data) {
+	if c.request.cancel != nil &&
+	   !(tunnels && c.response_ready) &&
+	   c.request.cancel(c.request.cancel_data) {
 		if c.adopted && c.request_queued && !c.response_ready {
 			stream := client_stream(c, c.want_id)
 
@@ -1843,7 +1874,9 @@ client_pump :: proc(c: ^Client) -> bool {
 		c.incoming_metadata = metadata
 		// Within a batch the drive waits for the batch: one ACK then covers
 		// every packet of it, where a drive per datagram sends one each.
-		batch := c.adopted && (c.nonblocking || unblocked || net.set_blocking(c.socket, false) == nil)
+		batch :=
+			c.adopted &&
+			(c.nonblocking || unblocked || net.set_blocking(c.socket, false) == nil)
 		unblocked = batch && !c.nonblocking
 		c.ingest_batch = batch
 		ingested := client_ingest(c, buf[:n])
@@ -2031,7 +2064,14 @@ client_write_hello :: proc(c: ^Client) -> bool {
 	}
 
 	scope := client_session_scope(c)
-	size, e := tls.quic_client_hello_offer(c.hello[:], c.hello_len, offered, scope, time.now(), c.early_offered)
+	size, e := tls.quic_client_hello_offer(
+		c.hello[:],
+		c.hello_len,
+		offered,
+		scope,
+		time.now(),
+		c.early_offered,
+	)
 
 	if e != nil {
 		return client_fail(c, .Protocol, "session offer")
@@ -2213,7 +2253,11 @@ client_send_finished :: proc(c: ^Client) -> bool {
 
 		fn := handshake_ecn_write_ack(&c.handshake_ecn, 1, frames[:], &c.ack_win[1])
 		amount := min(900, len(msg) - c.finished_at)
-		wrote := live_write_crypto(frames[fn:], u64(c.finished_at), msg[c.finished_at:c.finished_at + amount])
+		wrote := live_write_crypto(
+			frames[fn:],
+			u64(c.finished_at),
+			msg[c.finished_at:c.finished_at + amount],
+		)
 
 		if wrote <= 0 {
 			return client_fail(c, .Protocol, "authentication flight")
@@ -2392,7 +2436,14 @@ client_seal :: proc(c: ^Client, dst: []u8, flight: ^Client_Flight) -> int {
 		return -1
 	}
 
-	sealed, serr := quic.handshake_payload_seal(&c.hs, dst[hn:], dst[:hn], plain[:plain_len], level, pn)
+	sealed, serr := quic.handshake_payload_seal(
+		&c.hs,
+		dst[hn:],
+		dst[:hn],
+		plain[:plain_len],
+		level,
+		pn,
+	)
 
 	if serr != .None || sealed != plain_len + 16 {
 		return -1
@@ -2630,7 +2681,12 @@ client_open :: proc(c: ^Client, packet: []u8, level, dcid_len: int) -> bool {
 		qlevel = .One_RTT
 	}
 
-	if quic.handshake_header_protection_remove(&c.hs, local[:len(packet)], qlevel, dcid_len) != .None {
+	if quic.handshake_header_protection_remove(
+		&c.hs,
+		local[:len(packet)],
+		qlevel,
+		dcid_len,
+	) != .None {
 		return true
 	}
 
@@ -2818,7 +2874,9 @@ client_frames :: proc(c: ^Client, level: int, plain: []u8, admitted: bool = fals
 			// datagram can forge an Initial, so such an Initial packet is
 			// dropped, as other invalid Initial packets are; a Handshake one
 			// is a PROTOCOL_VIOLATION.
-			if level == 0 && c.accepted && offset + length > u64(c.server_hello_at + c.server_hello_len) {
+			if level == 0 &&
+			   c.accepted &&
+			   offset + length > u64(c.server_hello_at + c.server_hello_len) {
 				return true
 			}
 
@@ -2827,7 +2885,12 @@ client_frames :: proc(c: ^Client, level: int, plain: []u8, admitted: bool = fals
 			}
 
 			if length > 0 {
-				result := quic.handshake_ingest_crypto(&c.hs, client_level(level), offset, plain[at:at + int(length)])
+				result := quic.handshake_ingest_crypto(
+					&c.hs,
+					client_level(level),
+					offset,
+					plain[at:at + int(length)],
+				)
 
 				if result != .None && result != .Discarded {
 					return client_handshake_error(c, { error_code = 1, frame_type = 6 })
@@ -2926,7 +2989,8 @@ client_stream :: proc(c: ^Client, id: u64) -> ^Client_Stream {
 		if slot.id == c.want_id { continue }
 		if client_connect_find(c, slot.id) != nil { continue }
 
-		if slot.id & 2 == 0 && (slot.fin || slot.discard) || slot.id & 2 != 0 && slot.fin && slot.discard {
+		if slot.id & 2 == 0 && (slot.fin || slot.discard) ||
+		   slot.id & 2 != 0 && slot.fin && slot.discard {
 			slot = {}
 		}
 	}
@@ -3594,7 +3658,12 @@ extended_client_pump :: proc(c: ^Client) -> bool {
 // Header writes are already framed, so do not wrap them in DATA.
 conn_write_connect :: proc(s: ^Connect_Stream, src: []u8) -> (int, Connect_IO_Status) {
 	// A peer window with less than this chunk left is a wait, not a failure.
-	n, e := bounded_stream_write(s.transport, s.id, src[:min(len(src), quic.CONNECTION_STREAM_BYTES)], false)
+	n, e := bounded_stream_write(
+		s.transport,
+		s.id,
+		src[:min(len(src), quic.CONNECTION_STREAM_BYTES)],
+		false,
+	)
 
 	if stream_write_wait(e) {
 		return n, .Pending
@@ -3671,7 +3740,12 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 		}
 
 		if header_error != nil {
-			return true, client_fail_code(c, .Protocol, "tunnel frame", error_code_or(header_error, .Connection, .H3_Frame_Error))
+			return true, client_fail_code(
+				c,
+				.Protocol,
+				"tunnel frame",
+				error_code_or(header_error, .Connection, .H3_Frame_Error),
+			)
 		}
 
 		// This client never sends MAX_PUSH_ID, so every push ID is above the
@@ -3706,7 +3780,12 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 		// whatever scope the decoder stamps on its limits.
 		if e != nil {
 			if e_scope == .Connection && e != .Limit_Exceeded && e != .Destination_Undersized {
-				return true, client_fail_code(c, .Protocol, "tunnel frame", error_code_or(e, e_scope, .H3_Frame_Error))
+				return true, client_fail_code(
+					c,
+					.Protocol,
+					"tunnel frame",
+					error_code_or(e, e_scope, .H3_Frame_Error),
+				)
 			}
 
 			t.stream.failed = true
@@ -3721,7 +3800,12 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 
 		if e, e_scope = stream_frame(&trial, .Server, frame.type); e != nil {
 			if e_scope == .Connection {
-				return true, client_fail_code(c, .Protocol, "tunnel sequence", error_code_or(e, e_scope, .H3_Frame_Unexpected))
+				return true, client_fail_code(
+					c,
+					.Protocol,
+					"tunnel sequence",
+					error_code_or(e, e_scope, .H3_Frame_Unexpected),
+				)
 			}
 
 			t.stream.failed = true
@@ -3774,7 +3858,9 @@ extended_client_receive :: proc(c: ^Client, s: ^Client_Stream) -> (bool, bool) {
 			}
 
 			if he != nil {
-				if he_scope == .Connection && he != .Limit_Exceeded && he != .Destination_Undersized {
+				if he_scope == .Connection &&
+				   he != .Limit_Exceeded &&
+				   he != .Destination_Undersized {
 					return true, client_fail_code(
 						c,
 						.Protocol,
@@ -4313,7 +4399,9 @@ connect_reset_code :: proc(s: ^Connect_Stream, code: u64) {
 // now, counting the compaction connect_write does and the frame header each
 // call spends. remote_fin: the peer ended its side (input may still be
 // readable). cancelled: the stream was reset, either way.
-connect_stream_status :: proc(s: ^Connect_Stream) -> (readable, writable: int, remote_fin, cancelled: bool) {
+connect_stream_status :: proc(
+	s: ^Connect_Stream,
+) -> (readable, writable: int, remote_fin, cancelled: bool) {
 	if s == nil {
 		return 0, 0, false, true
 	}
@@ -4430,7 +4518,13 @@ extended_server_step :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			_ = connect_finish(endpoint)
 
 			if s.config.request_phases.enabled {
-				request_phase_begin(s, slot, .Connect_Closing, s.config.request_phases.connect_close, transport_now())
+				request_phase_begin(
+					s,
+					slot,
+					.Connect_Closing,
+					s.config.request_phases.connect_close,
+					transport_now(),
+				)
 			} else {
 				duration := s.config.request_timeout
 
@@ -4457,7 +4551,9 @@ extended_server_step :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 
 	// Both directions have ended, and the handler is done: it may still be
 	// reading what the peer sent before its end, one resume at a time.
-	if endpoint.fin_sent && endpoint.remote_fin && (endpoint.app_done || slot.response.duplex.resume == nil) {
+	if endpoint.fin_sent &&
+	   endpoint.remote_fin &&
+	   (endpoint.app_done || slot.response.duplex.resume == nil) {
 		slot.request.completed = true
 		slot.sent = true
 		live_release(s, slot, .Completed)

@@ -80,7 +80,13 @@ client_pump_once :: proc(c: ^Client) -> (alive, idle: bool) {
 			continue
 		}
 
-		if c.request_queued && (upload != c.upload_read || at != c.request_at || n != c.request_n || fin != c.request_fin) {
+		if c.request_queued &&
+		   (
+		       upload != c.upload_read ||
+		           at != c.request_at ||
+		           n != c.request_n ||
+		           fin != c.request_fin
+		   ) {
 			continue
 		}
 
@@ -98,7 +104,11 @@ client_pump_once :: proc(c: ^Client) -> (alive, idle: bool) {
 client_upload_drained :: proc(c: ^Client, taken: i64) -> bool {
 	upload := c.request.upload
 
-	return c.request_queued && upload != nil && upload.next != nil && !c.upload_ended && c.upload_read != taken
+	return c.request_queued &&
+		upload != nil &&
+		upload.next != nil &&
+		!c.upload_ended &&
+		c.upload_read != taken
 }
 
 // The lane's socket, to wait on; borrowed (the lane closes it).
@@ -275,7 +285,17 @@ pool_exchange_begin :: proc(
 	owner := holder if holder != nil else rawptr(x)
 	x.request = request
 	x.holder = owner
-	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, false, reuse_only, owner)
+	slot, reuse, admit_error := pool_admit(
+		pool,
+		address,
+		name,
+		request,
+		roots,
+		deadline,
+		false,
+		reuse_only,
+		owner,
+	)
 
 	if admit_error != .None {
 		x^ = {}
@@ -436,11 +456,22 @@ pool_connect_begin :: proc(
 	}
 
 	fields: [64]Field
-	if _, checked := pool_connect_check(address, name, request, deadline, fields[:]); checked != .None {
+	if _, checked := pool_connect_check(address, name, request, deadline, fields[:]);
+	   checked != .None {
 		return checked
 	}
 
-	slot, reuse, admit_error := pool_admit(pool, address, name, request, roots, deadline, true, reuse_only, holder)
+	slot, reuse, admit_error := pool_admit(
+		pool,
+		address,
+		name,
+		request,
+		roots,
+		deadline,
+		true,
+		reuse_only,
+		holder,
+	)
 
 	if admit_error != .None {
 		return admit_error
@@ -475,7 +506,16 @@ pool_connect_begin :: proc(
 			open_request.session_cache = &pool.sessions
 		}
 
-		if !client_start_open(c, address, name, roots, deadline, &open_request, pool.config.idle, true) {
+		if !client_start_open(
+			c,
+			address,
+			name,
+			roots,
+			deadline,
+			&open_request,
+			pool.config.idle,
+			true,
+		) {
 			error := client_record_failure(c, .Network)
 			client_connect_release(tunnel)
 			tunnel^ = {}
@@ -512,7 +552,10 @@ pool_connect_begin :: proc(
 // tunnel was refused or failed and has left its lane. Once ready and open it
 // pumps the lane, so the tunnel's data moves (connect_read, connect_write).
 // idle as in pool_exchange_step.
-client_connect_poll :: proc(t: ^Client_Connect, deadline: time.Time) -> (ready, idle: bool, error: Client_Error) {
+client_connect_poll :: proc(
+	t: ^Client_Connect,
+	deadline: time.Time,
+) -> (ready, idle: bool, error: Client_Error) {
 	if t == nil {
 		return false, true, .Invalid_Request
 	}

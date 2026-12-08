@@ -58,7 +58,11 @@ table_init :: proc(table: ^Table, capacity_bytes: u32, allocator: mem.Allocator)
 	}
 
 	if slots := int(capacity_bytes / 32); slots > 0 {
-		allocated, error := table_allocate_exact(allocator, slots * size_of(Table_Entry), align_of(Table_Entry))
+		allocated, error := table_allocate_exact(
+			allocator,
+			slots * size_of(Table_Entry),
+			align_of(Table_Entry),
+		)
 
 		if error != nil {
 			delete(storage, allocator)
@@ -190,7 +194,8 @@ table_find :: proc(table: ^Table, field: Field) -> (full, name: u64) {
 	for position in 0 ..< table._count {
 		entry := entries[slot]
 
-		if int(entry.name_size) == len(field.name) && table_equal(table, int(entry.offset), field.name) {
+		if int(entry.name_size) == len(field.name) &&
+		   table_equal(table, int(entry.offset), field.name) {
 			index := STATIC_TABLE_SIZE + 1 + u64(position)
 
 			if name == 0 {
@@ -224,9 +229,8 @@ table_insert :: proc(table: ^Table, field: Field) -> Error {
 
 	name_size, value_size := len(field.name), len(field.value)
 
-	if name_size > 0 && raw_data(field.name) == nil || value_size > 0 && raw_data(field.value) == nil {
-		return .Invalid_Input
-	}
+	if name_size > 0 && raw_data(field.name) == nil { return .Invalid_Input }
+	if value_size > 0 && raw_data(field.value) == nil { return .Invalid_Input }
 
 	if table_overlaps(table, field.name) || table_overlaps(table, field.value) {
 		return .Overlapping_Buffers
@@ -320,7 +324,15 @@ table_allocate_exact :: proc(
 	   len(grant) != size ||
 	   uintptr(raw_data(grant)) % uintptr(alignment) != 0 {
 		if raw_data(grant) != nil {
-			_, _ = allocator.procedure(allocator.data, .Free, 0, 0, raw_data(grant), len(grant), location)
+			_, _ = allocator.procedure(
+				allocator.data,
+				.Free,
+				0,
+				0,
+				raw_data(grant),
+				len(grant),
+				location,
+			)
 		}
 
 		if error == nil {
@@ -391,13 +403,16 @@ table_equal :: proc(table: ^Table, offset: int, value: string) -> bool {
 		return string(storage[start:start + len(value)]) == value
 	}
 
-	return string(storage[start:]) == value[:first] && string(storage[:len(value) - first]) == value[first:]
+	return string(storage[start:]) == value[:first] &&
+		string(storage[:len(value) - first]) == value[first:]
 }
 
 table_overlaps :: proc(table: ^Table, value: string) -> bool {
 	start, base := uintptr(raw_data(value)), uintptr(raw_data(table._storage))
 
-	return len(value) > 0 && start < base + uintptr(len(table._storage)) && base < start + uintptr(len(value))
+	return len(value) > 0 &&
+		start < base + uintptr(len(table._storage)) &&
+		base < start + uintptr(len(value))
 }
 
 table_evict_last :: proc(table: ^Table) {

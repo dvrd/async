@@ -378,7 +378,8 @@ request_field_limit :: proc(config: Live_Config) -> int {
 }
 
 request_field_bytes :: proc(config: Live_Config) -> int {
-	return config.max_request_field_bytes if config.max_request_field_bytes > 0 else REQUEST_FIELD_BYTES
+	return config.max_request_field_bytes if config.max_request_field_bytes > 0 else
+		REQUEST_FIELD_BYTES
 }
 
 // The advertised SETTINGS_MAX_FIELD_SECTION_SIZE. RFC 9114 section 4.2.2
@@ -649,12 +650,19 @@ live_close_notify :: proc(state: ^Live, code: Error_Code) {
 		return
 	}
 
-	if quic.close_with_application_error(&state.transport, u64(code)) != .None && state.transport.phase != .Failed {
+	if quic.close_with_application_error(&state.transport, u64(code)) != .None &&
+	   state.transport.phase != .Failed {
 		return
 	}
 
 	packet: [1200]u8
-	n, to, _ := application_pump(&state.transport, state.migration_ready, state.peer, transport_now(), packet[:])
+	n, to, _ := application_pump(
+		&state.transport,
+		state.migration_ready,
+		state.peer,
+		transport_now(),
+		packet[:],
+	)
 
 	if n > 0 {
 		_ = udp_submit(
@@ -713,7 +721,13 @@ live_closing_send :: proc(state: ^Live) {
 	}
 
 	packet: [1200]u8
-	n, to, _ := application_pump(&state.transport, state.migration_ready, state.peer, transport_now(), packet[:])
+	n, to, _ := application_pump(
+		&state.transport,
+		state.migration_ready,
+		state.peer,
+		transport_now(),
+		packet[:],
+	)
 
 	if n > 0 {
 		_ = udp_submit(
@@ -798,7 +812,10 @@ live_listen :: proc(state: ^Live) -> (port: int, ok: bool) {
 		return 0, false
 	}
 
-	if policy := net.udp_disable_fragmentation(socket, net.family_from_endpoint(state.config.endpoint));
+	if policy := net.udp_disable_fragmentation(
+		socket,
+		net.family_from_endpoint(state.config.endpoint),
+	);
 	   policy.status != .Configured {
 		net.close(socket)
 		die(state, "udp fragmentation")
@@ -951,7 +968,10 @@ when ODIN_TEST {
 }
 
 // One receive. A test may inject a failure (receive_fault).
-udp_receive_once :: proc(socket: net.UDP_Socket, buf: []u8) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
+udp_receive_once :: proc(
+	socket: net.UDP_Socket,
+	buf: []u8,
+) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
 	when ODIN_TEST {
 		if receive_fault != nil {
 			if receive_fault_after == 0 {
@@ -983,7 +1003,10 @@ receive_transient :: proc(e: net.UDP_Recv_Error) -> bool {
 // an empty socket, it ended a listener's turn short of its datagrams and
 // dropped the hold on the connections' timers (live_hold) while their peers'
 // datagrams still waited, so a deadline could be judged before them.
-udp_receive :: proc(socket: net.UDP_Socket, buf: []u8) -> (n: int, from: net.Endpoint, metadata: net.UDP_Metadata, e: net.UDP_Recv_Error) {
+udp_receive :: proc(
+	socket: net.UDP_Socket,
+	buf: []u8,
+) -> (n: int, from: net.Endpoint, metadata: net.UDP_Metadata, e: net.UDP_Recv_Error) {
 	for _ in 0 ..= RECEIVE_RETRIES {
 		n, from, metadata, e = udp_receive_once(socket, buf)
 		if !receive_transient(e) {
@@ -1166,7 +1189,9 @@ live_ingest :: proc(state: ^Live, datagram: []u8) {
 			continue
 		}
 
-		if state.adopted && view.kind != .One_RTT && !(view.kind == .Zero_RTT && state.early_confirmed) {
+		if state.adopted &&
+		   view.kind != .One_RTT &&
+		   !(view.kind == .Zero_RTT && state.early_confirmed) {
 			continue
 		}
 
@@ -1254,7 +1279,8 @@ live_open_initial :: proc(state: ^Live, packet: []u8, datagram_size: int = 0) {
 		return
 	}
 
-	if state.installed && string(view.invariant.source_id) != string(state.client_scid[:state.client_scid_len]) {
+	if state.installed &&
+	   string(view.invariant.source_id) != string(state.client_scid[:state.client_scid_len]) {
 		return
 	}
 
@@ -1404,7 +1430,12 @@ live_open_protected :: proc(state: ^Live, packet: []u8, level: Live_Level, dcid_
 		kind = .One_RTT
 	}
 
-	if quic.handshake_header_protection_remove(&state.hs, local[:len(packet)], qlevel, dcid_len) != .None {
+	if quic.handshake_header_protection_remove(
+		&state.hs,
+		local[:len(packet)],
+		qlevel,
+		dcid_len,
+	) != .None {
 		return false
 	}
 
@@ -1486,7 +1517,12 @@ live_open_protected :: proc(state: ^Live, packet: []u8, level: Live_Level, dcid_
 		return false
 	}
 
-	check := handshake_frames_validate(plain[:n], int(level), state.next_pn[int(level)], &state.crypto_in[int(level)])
+	check := handshake_frames_validate(
+		plain[:n],
+		int(level),
+		state.next_pn[int(level)],
+		&state.crypto_in[int(level)],
+	)
 
 	if check.error_code != 0 {
 		live_handshake_error(state, check)
@@ -1538,9 +1574,19 @@ live_note_ack :: proc(state: ^Live, level: Live_Level, pn: u64, eliciting: bool 
 	}
 }
 
-live_take_crypto :: proc(state: ^Live, level: Live_Level, plain: []u8, admitted: bool = false) -> bool {
+live_take_crypto :: proc(
+	state: ^Live,
+	level: Live_Level,
+	plain: []u8,
+	admitted: bool = false,
+) -> bool {
 	if !admitted {
-		check := handshake_frames_validate(plain, int(level), state.next_pn[int(level)], &state.crypto_in[int(level)])
+		check := handshake_frames_validate(
+			plain,
+			int(level),
+			state.next_pn[int(level)],
+			&state.crypto_in[int(level)],
+		)
 
 		if check.error_code != 0 {
 			if level != .Initial {
@@ -1647,7 +1693,11 @@ live_feed :: proc(state: ^Live, level: Live_Level) -> bool {
 			}
 		}
 
-		consumed, status, err := tls.server_handshake_feed(&state.owner, live_tls_level(level), slice)
+		consumed, status, err := tls.server_handshake_feed(
+			&state.owner,
+			live_tls_level(level),
+			slice,
+		)
 
 		if err != nil {
 			live_crypto_error(state, "tls feed", tls.quic_crypto_error(err))
@@ -1730,7 +1780,11 @@ live_drain :: proc(state: ^Live) -> bool {
 			se := tls.server_handshake_select_parameters(
 				&state.owner,
 				event.id,
-				{mode = .QUIC, next_protos = []string{ "h3" }, quic_transport_parameters = params[:n]},
+				{
+					mode = .QUIC,
+					next_protos = []string{ "h3" },
+					quic_transport_parameters = params[:n],
+				},
 			)
 			if se != nil {
 				live_crypto_error(state, "parameters", tls.quic_crypto_error(se))
@@ -1826,7 +1880,14 @@ live_install_secret :: proc(state: ^Live, event: tls.Server_Handshake_Event) -> 
 		dest = &state.hs.one_rtt_write if send else &state.hs.one_rtt_read
 	}
 
-	if quic.packet_keys_set_aes(dest, keys.key[:], keys.iv[:], keys.hp[:], keys.secret[:], one_rtt) != .None {
+	if quic.packet_keys_set_aes(
+		dest,
+		keys.key[:],
+		keys.iv[:],
+		keys.hp[:],
+		keys.secret[:],
+		one_rtt,
+	) != .None {
 		die(state, "install keys")
 		return false
 	}
@@ -1892,7 +1953,10 @@ live_send :: proc(state: ^Live) {
 	now := transport_now()
 	fresh := state.send_at[0] < state.send_n[0] || state.send_at[1] < state.send_n[1]
 
-	if state.validated && !fresh && state.flight_at != 0 && now - state.flight_at >= state.flight_pto {
+	if state.validated &&
+	   !fresh &&
+	   state.flight_at != 0 &&
+	   now - state.flight_at >= state.flight_pto {
 		if !state.handshake_seen {
 			state.send_at[0] = 0
 		}
@@ -1930,7 +1994,9 @@ live_send :: proc(state: ^Live) {
 		}
 	}
 
-	for state.have_handshake && budget > 64 && (state.send_at[1] < state.send_n[1] || state.ack_dirty[1]) {
+	for state.have_handshake &&
+	    budget > 64 &&
+	    (state.send_at[1] < state.send_n[1] || state.ack_dirty[1]) {
 		datagram: [1200]u8
 		n := live_seal_handshake(state, datagram[:], min(budget, 1200))
 
@@ -2082,7 +2148,13 @@ live_seal_handshake :: proc(state: ^Live, dst: []u8, budget: int) -> int {
 	return n
 }
 
-live_seal_long :: proc(state: ^Live, dst: []u8, kind: quic.Packet_Kind, frames: []u8, target: int) -> int {
+live_seal_long :: proc(
+	state: ^Live,
+	dst: []u8,
+	kind: quic.Packet_Kind,
+	frames: []u8,
+	target: int,
+) -> int {
 	level := quic.Encryption_Level.Initial
 	pn := state.next_pn[0]
 
@@ -2154,7 +2226,14 @@ live_seal_long :: proc(state: ^Live, dst: []u8, kind: quic.Packet_Kind, frames: 
 		return -1
 	}
 
-	sealed, serr := quic.handshake_payload_seal(&state.hs, packet[hn:], packet[:hn], plain[:plain_len], level, pn)
+	sealed, serr := quic.handshake_payload_seal(
+		&state.hs,
+		packet[hn:],
+		packet[:hn],
+		plain[:plain_len],
+		level,
+		pn,
+	)
 
 	if serr != .None || sealed != plain_len + 16 {
 		return -1
@@ -2312,7 +2391,9 @@ live_peer_closed :: proc(state: ^Live, code: u64, application: bool) {
 	}
 
 	state.reason = fmt.bprintf(state.reason_buf[:], "peer close %d", code)
-	state.graceful = (!application && code == 0) || (application && code == u64(Error_Code.H3_No_Error))
+	state.graceful =
+		(!application && code == 0) ||
+		(application && code == u64(Error_Code.H3_No_Error))
 	state.dead = true
 }
 
@@ -2495,7 +2576,11 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 			// stops sending and the slot goes back at the next recycle
 			// instead of waiting for the peer's FIN.
 			if class == .Grease {
-				_ = quic.stop_sending_with_error(&state.transport, slot.id, u64(Error_Code.H3_Stream_Creation_Error))
+				_ = quic.stop_sending_with_error(
+					&state.transport,
+					slot.id,
+					u64(Error_Code.H3_Stream_Creation_Error),
+				)
 				slot.discard = true
 			}
 		}
@@ -2514,7 +2599,12 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 			rest := slot.buf[slot.parsed:slot.contig]
 
 			if slot.class == .Encoder {
-				n, error, scope := qpack_feed_encoder(&state.qpack, &state.dec, &state.decoder, rest)
+				n, error, scope := qpack_feed_encoder(
+					&state.qpack,
+					&state.dec,
+					&state.decoder,
+					rest,
+				)
 
 				if error != nil {
 					die_h3(state, "encoder stream", error, scope)
@@ -2553,7 +2643,12 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 
 			// Unknown frames are skipped as they arrive, whatever their size;
 			// frame_remaining holds what is left of the one being skipped.
-			frame, consumed, whole, error, scope := control_next(rest, &slot.msg, .Client, &slot.frame_remaining)
+			frame, consumed, whole, error, scope := control_next(
+				rest,
+				&slot.msg,
+				.Client,
+				&slot.frame_remaining,
+			)
 
 			if error == .Need_Input {
 				return true
@@ -2597,7 +2692,13 @@ live_h3_stream :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 					return false
 				}
 
-				if e, e_scope := qpack_peer_settings(&state.qpack, &state.enc, &state.encoder, peer); e != nil {
+				if e, e_scope := qpack_peer_settings(
+					&state.qpack,
+					&state.enc,
+					&state.encoder,
+					peer,
+				);
+				   e != nil {
 					die_h3(state, "qpack settings", e, e_scope)
 					return false
 				}
@@ -2634,7 +2735,12 @@ live_parse_params :: proc(state: ^Live, src: []u8) {
 		switch id {
 		case 0x01:
 			state.peer_idle_ms = integer
-			_ = quic.idle_configure(&state.idle, idle_config_ms(state.config.idle), integer, transport_now())
+			_ = quic.idle_configure(
+				&state.idle,
+				idle_config_ms(state.config.idle),
+				integer,
+				transport_now(),
+			)
 		case 0x0b:
 			state.peer_ack_delay_ms = integer
 		case 0x0a:
@@ -2855,7 +2961,13 @@ listener_evict_candidate :: proc(s: ^Server, newcomer_validated: bool = true) ->
 // with CONNECTION_CLOSE at the Initial level, so it need not wait for its
 // deadline. The state this takes is built and freed here; unproven senders
 // are refused in silence, so this work cannot be had for a spoofed datagram.
-listener_refuse :: proc(s: ^Server, packet: []u8, from: net.Endpoint, metadata: net.UDP_Metadata, admission: quic.Retry_Admission) {
+listener_refuse :: proc(
+	s: ^Server,
+	packet: []u8,
+	from: net.Endpoint,
+	metadata: net.UDP_Metadata,
+	admission: quic.Retry_Admission,
+) {
 	p, allocation := new(Live)
 
 	if allocation != nil {
@@ -2928,21 +3040,33 @@ live_goaway_now :: proc(p: ^Live) {
 	// behind the first GOAWAY (live_goaway_tick).
 	p.shutdown.final_at = 0
 
-	if !live_goaway_tick(p, transport_now()) || !goaway_write_pending(&p.shutdown, .Server, &p.control) {
-		return
-	}
+	if !live_goaway_tick(p, transport_now()) { return }
+	if !goaway_write_pending(&p.shutdown, .Server, &p.control) { return }
 
 	live_write_out(p, &p.control)
 	packet: [1200]u8
 
 	for _ in 0 ..< 4 {
-		n, to, e := application_pump(&p.transport, p.migration_ready, p.peer, transport_now(), packet[:])
+		n, to, e := application_pump(
+			&p.transport,
+			p.migration_ready,
+			p.peer,
+			transport_now(),
+			packet[:],
+		)
 
 		if e != .None || n == 0 {
 			break
 		}
 
-		if !udp_submit(p.socket, &p.pending_output, packet[:n], to, quic.output_ecn(&p.transport), &p.transport) {
+		if !udp_submit(
+			p.socket,
+			&p.pending_output,
+			packet[:n],
+			to,
+			quic.output_ecn(&p.transport),
+			&p.transport,
+		) {
 			break
 		}
 	}
@@ -2992,7 +3116,12 @@ server_release :: proc(user: rawptr, reserved: bool) {
 // Allocates the Live and prepares its handshake. Nil means it could not: an
 // allocation failure has released the reservation, and a failed prepare has
 // closed the Live, which releases a reservation it was holding.
-server_accept :: proc(user: rawptr, admission: quic.Retry_Admission, relaxed, reserved: bool) -> ^quic.Server_Conn {
+server_accept :: proc(
+	user: rawptr,
+	admission: quic.Retry_Admission,
+	relaxed,
+	reserved: bool,
+) -> ^quic.Server_Conn {
 	s := cast(^Server)user
 	p, allocation := new(Live)
 
@@ -3036,7 +3165,13 @@ server_ingest :: proc(conn: ^quic.Server_Conn, datagram: []u8) {
 	live_ingest(live_of(conn), datagram)
 }
 
-server_refuse :: proc(user: rawptr, packet: []u8, from: net.Endpoint, metadata: net.UDP_Metadata, admission: quic.Retry_Admission) {
+server_refuse :: proc(
+	user: rawptr,
+	packet: []u8,
+	from: net.Endpoint,
+	metadata: net.UDP_Metadata,
+	admission: quic.Retry_Admission,
+) {
 	listener_refuse(cast(^Server)user, packet, from, metadata, admission)
 }
 
@@ -3286,8 +3421,16 @@ listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bo
 			note(&earliest, p.shutdown.final_at)
 		}
 
-		if p.adopted && !p.duration_closing && p.config.max_connection_duration > 0 && p.admitted_at != (time.Time{}) {
-			note_time(&earliest, now, wall, time.time_add(p.admitted_at, p.config.max_connection_duration))
+		if p.adopted &&
+		   !p.duration_closing &&
+		   p.config.max_connection_duration > 0 &&
+		   p.admitted_at != (time.Time{}) {
+			note_time(
+				&earliest,
+				now,
+				wall,
+				time.time_add(p.admitted_at, p.config.max_connection_duration),
+			)
 		}
 
 		for &slot in p.in_streams {
@@ -3400,7 +3543,9 @@ server_service :: proc(s: ^quic.Listener, complete: bool) {
 			continue
 		}
 
-		if !live_timing_tick(p) || p.dead || p.adopted && quic.drain_complete(&p.transport, transport_now()) {
+		if !live_timing_tick(p) ||
+		   p.dead ||
+		   p.adopted && quic.drain_complete(&p.transport, transport_now()) {
 			live_close(p)
 			free(p)
 			c = nil
@@ -3469,16 +3614,20 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 		due = min(due, p.request_quiet_at + (2 * limit if p.request_idle_closing else limit))
 	}
 
-	if !p.duration_closing && p.config.max_connection_duration > 0 && p.admitted_at != (time.Time{}) {
+	if !p.duration_closing &&
+	   p.config.max_connection_duration > 0 &&
+	   p.admitted_at != (time.Time{}) {
 		left := p.config.max_connection_duration - time.since(p.admitted_at)
 		due = min(due, now + max(i64(left / time.Millisecond), 0))
 	}
 
 	if p.config.request_phases.enabled {
 		for &slot in p.in_streams {
-			if !slot.used || slot.released || slot.phase == .None || slot.phase == .Tunnel || slot.phase == .Terminal {
-				continue
-			}
+			if !slot.used { continue }
+			if slot.released { continue }
+			if slot.phase == .None { continue }
+			if slot.phase == .Tunnel { continue }
+			if slot.phase == .Terminal { continue }
 
 			due = min(due, slot.phase_until)
 		}
@@ -3509,13 +3658,15 @@ listener_pending :: proc(s: ^Server) -> bool {
 			return true
 		}
 
-		if p.shutdown.close_started && p.transport.phase != .Draining && p.transport.phase != .Closed {
+		if p.shutdown.close_started &&
+		   p.transport.phase != .Draining &&
+		   p.transport.phase != .Closed {
 			return true
 		}
 
-		if p.control.sent < p.control.n || p.encoder.sent < p.encoder.n || p.decoder.sent < p.decoder.n {
-			return true
-		}
+		if p.control.sent < p.control.n { return true }
+		if p.encoder.sent < p.encoder.n { return true }
+		if p.decoder.sent < p.decoder.n { return true }
 
 		for &slot in p.in_streams {
 			if slot.cancel_pending {
@@ -3523,7 +3674,10 @@ listener_pending :: proc(s: ^Server) -> bool {
 			}
 
 			if !slot.released &&
-			   (slot.opened && slot.msg.class == .Request || p.config.request_phases.enabled && slot.phase != .None) {
+			   (
+				slot.opened && slot.msg.class == .Request ||
+					p.config.request_phases.enabled && slot.phase != .None
+			) {
 				return true
 			}
 		}
@@ -3622,12 +3776,21 @@ endpoint_init :: proc(
 
 	enc: Encoder
 	dec: Decoder
-	if error := encoder_init(&enc, enc_entries, enc_storage, refs, max_capacity, peer_blocked, limits);
+	if error := encoder_init(
+		&enc,
+		enc_entries,
+		enc_storage,
+		refs,
+		max_capacity,
+		peer_blocked,
+		limits,
+	);
 	   error != nil {
 		return error
 	}
 
-	if error := decoder_init(&dec, dec_entries, dec_storage, blocked, max_capacity, nil, limits); error != nil {
+	if error := decoder_init(&dec, dec_entries, dec_storage, blocked, max_capacity, nil, limits);
+	   error != nil {
 		return error
 	}
 
@@ -3792,7 +3955,12 @@ encode_message :: proc(
 	return total, {}, .None
 }
 
-write_stream :: proc(ep: ^Endpoint, id: u64, data: []u8, fin: bool) -> (int, quic.Connection_Error) {
+write_stream :: proc(
+	ep: ^Endpoint,
+	id: u64,
+	data: []u8,
+	fin: bool,
+) -> (int, quic.Connection_Error) {
 	if ep == nil || ep.quic == nil {
 		return 0, .Invalid
 	}
@@ -3826,7 +3994,13 @@ write_message :: proc(
 
 // Frame bytes only. Does not admit the frame. The receiver still runs
 // stream_frame, so a DATA frame before HEADERS stays a connection error.
-write_frame :: proc(ep: ^Endpoint, id: u64, type: u64, payload: []u8, fin: bool) -> (int, Error, quic.Connection_Error) {
+write_frame :: proc(
+	ep: ^Endpoint,
+	id: u64,
+	type: u64,
+	payload: []u8,
+	fin: bool,
+) -> (int, Error, quic.Connection_Error) {
 	if ep == nil {
 		return 0, .Invalid_Config, .None
 	}

@@ -23,9 +23,9 @@ response_reuse_allowed :: proc(head: ^Response_Head, method: string) -> (bool, h
 		return false, .Invalid_Header
 	}
 
-	if head.version != "HTTP/1.1" && head.version != "HTTP/1.0" || head.status < 100 || head.status > 999 {
-		return false, .Invalid_Status
-	}
+	if head.version != "HTTP/1.1" && head.version != "HTTP/1.0" { return false, .Invalid_Status }
+	if head.status < 100 { return false, .Invalid_Status }
+	if head.status > 999 { return false, .Invalid_Status }
 
 	if len(method) > http.MAX_HEADER_SIZE || !http.header_name_valid(method) {
 		return false, .Invalid_Method
@@ -131,11 +131,13 @@ Response_Profile :: enum {
 }
 
 // Bounded server head encoding. Custom fields precede generated framing fields,
-// each value written without the SP and HTAB at either end (http.header_value_trim). Keep_Alive requires known length; 101 Upgrade needs a nonempty Upgrade field and may omit length; no profile permits caller-managed framing.
-// Validation and alias checks finish before any destination write. Body-forbidden statuses omit Content-Length; HEAD keeps representation length. response_head_encode keeps its close-profile ordering.
-// date, when not empty, is written as the Date field right after the status
-// line of a non-1xx response that has no Date field of its own: a server
-// passes http.date_format of the current time (RFC 9110 section 6.6.1).
+// each value written without the SP and HTAB at either end (http.header_value_trim). Keep_Alive
+// requires known length; 101 Upgrade needs a nonempty Upgrade field and may omit length; no profile
+// permits caller-managed framing. Validation and alias checks finish before any destination write.
+// Body-forbidden statuses omit Content-Length; HEAD keeps representation length.
+// response_head_encode keeps its close-profile ordering. date, when not empty, is written as the
+// Date field right after the status line of a non-1xx response that has no Date field of its own: a
+// server passes http.date_format of the current time (RFC 9110 section 6.6.1).
 response_head_encode_profile :: proc(
 	dst: []u8,
 	head: http.Response_Head,
@@ -236,7 +238,17 @@ response_field_fault :: proc(
 		return .None
 	}
 
-	for reserved in ([?]string{ "Transfer-Encoding", "Connection", "Keep-Alive", "Proxy-Connection", "Trailer", "TE" }) {
+	for reserved in (
+		[?]string{
+			"Transfer-Encoding",
+			"Connection",
+			"Keep-Alive",
+			"Proxy-Connection",
+			"Trailer",
+			"TE",
+		}
+
+	) {
 		if http.ascii_equal_fold(field.name, reserved) {
 			return .Reserved
 		}
@@ -269,7 +281,8 @@ response_fields_fault :: proc(
 	stated := false
 
 	for field, index in fields {
-		if fault := response_field_fault(field, profile, content_length, representation, status); fault != .None {
+		if fault := response_field_fault(field, profile, content_length, representation, status);
+		   fault != .None {
 			return index, fault
 		}
 
@@ -306,7 +319,9 @@ response_profile_encode :: proc(
 		return 0, .Invalid_Method
 	}
 
-	if validation := http.response_head_validate({ status = head.status, content_length = head.content_length });
+	if validation := http.response_head_validate(
+		{ status = head.status, content_length = head.content_length },
+	);
 	   validation != nil {
 		return 0, validation
 	}
@@ -361,7 +376,9 @@ response_profile_encode :: proc(
 	}
 
 	// A 304 or a HEAD answer may state the representation's length itself.
-	representation := head.status == 304 || (method == .HEAD && http.response_body_allowed(head.status))
+	representation :=
+		head.status == 304 ||
+		(method == .HEAD && http.response_body_allowed(head.status))
 	stated := false
 
 	if representation {
@@ -378,7 +395,9 @@ response_profile_encode :: proc(
 
 	emit_length := head.content_length >= 0 && http.response_body_allowed(head.status) && !stated
 	emit_chunked :=
-		streaming && head.content_length < 0 && http.response_body_allowed(head.status, http.method_text(method))
+		streaming &&
+			head.content_length < 0 &&
+			http.response_body_allowed(head.status, http.method_text(method))
 	length := ""
 
 	if emit_length {
@@ -397,7 +416,14 @@ response_profile_encode :: proc(
 		}
 	}
 
-	required := len("HTTP/1.1 ") + len(status) + len(extra_space) + 2 + len("Connection: ") + len(connection) + 4
+	required :=
+		len("HTTP/1.1 ") +
+		len(status) +
+		len(extra_space) +
+		2 +
+		len("Connection: ") +
+		len(connection) +
+		4
 
 	if emit_date {
 		required += len("Date: ") + len(date) + 2
@@ -419,7 +445,13 @@ response_profile_encode :: proc(
 	upgrade_present := false
 
 	for field in head.headers {
-		#partial switch response_field_fault(field, profile, head.content_length, representation, head.status) {
+		#partial switch response_field_fault(
+			field,
+			profile,
+			head.content_length,
+			representation,
+			head.status,
+		) {
 		case .None:
 		case .Invalid_Name, .Invalid_Value, .Upgrade_Empty:
 			return 0, .Invalid_Header

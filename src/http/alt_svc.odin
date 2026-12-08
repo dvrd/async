@@ -182,7 +182,8 @@ alt_svc_alternative :: proc(value: string, at, end: int) -> (entry: Alt_Svc, nex
 				return
 			}
 
-			if parameter_escaped && (alt_svc_name_is(name, "ma") || alt_svc_name_is(name, "persist")) {
+			if parameter_escaped &&
+			   (alt_svc_name_is(name, "ma") || alt_svc_name_is(name, "persist")) {
 				return
 			}
 

@@ -87,7 +87,10 @@ frame_decode :: proc(src: []u8, max_frame_size: u32) -> (Frame_View, Decode_Resu
 	return view, { consumed = size }
 }
 
-frame_protocol_error :: proc(code: Error_Code, scope: Error_Scope = .Connection) -> (Error, Error_Scope) {
+frame_protocol_error :: proc(
+	code: Error_Code,
+	scope: Error_Scope = .Connection,
+) -> (Error, Error_Scope) {
 	return code, scope
 }
 
@@ -178,7 +181,9 @@ frame_put_u16 :: proc(dst: []u8, at: int, value: u16) {
 }
 
 frame_put_u32 :: proc(dst: []u8, at: int, value: u32) {
-	dst[at], dst[at + 1], dst[at + 2], dst[at + 3] = u8(value >> 24), u8(value >> 16), u8(value >> 8), u8(value)
+	dst[at], dst[at + 1], dst[at + 2], dst[at + 3] = u8(
+		value >> 24,
+	), u8(value >> 16), u8(value >> 8), u8(value)
 }
 
 // All slices borrow the complete input frame; no owner or allocation is created.
@@ -338,10 +343,15 @@ settings_at :: proc(settings: Settings_Payload, index: int) -> (Setting, bool) {
 
 	at := index * 6
 
-	return { id = Setting_ID(frame_u16(settings.wire, at)), value = frame_u32(settings.wire, at + 2) }, true
+	return {
+		id = Setting_ID(frame_u16(settings.wire, at)),
+		value = frame_u32(settings.wire, at + 2),
+	}, true
 }
 
-push_promise_payload_decode :: proc(frame: Frame_View) -> (Push_Promise_Payload, Error, Error_Scope) {
+push_promise_payload_decode :: proc(
+	frame: Frame_View,
+) -> (Push_Promise_Payload, Error, Error_Scope) {
 	if error, scope := frame_payload_input(frame, .Push_Promise); error != nil {
 		return {}, error, scope
 	}
@@ -403,7 +413,9 @@ goaway_payload_decode :: proc(frame: Frame_View) -> (Goaway_Payload, Error, Erro
 	}, {}, .Local
 }
 
-window_update_payload_decode :: proc(frame: Frame_View) -> (Window_Update_Payload, Error, Error_Scope) {
+window_update_payload_decode :: proc(
+	frame: Frame_View,
+) -> (Window_Update_Payload, Error, Error_Scope) {
 	if error, scope := frame_payload_input(frame, .Window_Update); error != nil {
 		return {}, error, scope
 	}
@@ -422,12 +434,17 @@ window_update_payload_decode :: proc(frame: Frame_View) -> (Window_Update_Payloa
 	return { increment = increment }, {}, .Local
 }
 
-continuation_payload_decode :: proc(frame: Frame_View) -> (Continuation_Payload, Error, Error_Scope) {
+continuation_payload_decode :: proc(
+	frame: Frame_View,
+) -> (Continuation_Payload, Error, Error_Scope) {
 	if error, scope := frame_payload_input(frame, .Continuation); error != nil {
 		return {}, error, scope
 	}
 
-	return { fragment = frame.payload, end_headers = frame.header.flags & FLAG_END_HEADERS != 0 }, {}, .Local
+	return {
+		fragment = frame.payload,
+		end_headers = frame.header.flags & FLAG_END_HEADERS != 0,
+	}, {}, .Local
 }
 
 // flow_bytes is a decoder observation: encode recomputes cost from actual bytes.
@@ -505,7 +522,11 @@ priority_frame_encode :: proc(dst: []u8, stream_id: u32, value: Priority_Payload
 	return frame_encode_parts(dst, { kind = .Priority, stream_id = stream_id }, prefix[:], nil, 0)
 }
 
-rst_stream_frame_encode :: proc(dst: []u8, stream_id: u32, value: Rst_Stream_Payload) -> (int, Error) {
+rst_stream_frame_encode :: proc(
+	dst: []u8,
+	stream_id: u32,
+	value: Rst_Stream_Payload,
+) -> (int, Error) {
 	prefix: [4]u8
 	frame_put_u32(prefix[:], 0, u32(value.code))
 
@@ -541,7 +562,10 @@ settings_frame_encode :: proc(dst: []u8, entries: []Setting, ack: bool = false) 
 	}
 
 	header: [FRAME_HEADER_SIZE]u8
-	_, error := frame_header_encode(header[:], { length = u32(len(entries) * 6), kind = .Settings, flags = flags })
+	_, error := frame_header_encode(
+		header[:],
+		{ length = u32(len(entries) * 6), kind = .Settings, flags = flags },
+	)
 
 	if error != nil {
 		return 0, error
@@ -559,7 +583,11 @@ settings_frame_encode :: proc(dst: []u8, entries: []Setting, ack: bool = false) 
 	return needed, {}
 }
 
-push_promise_frame_encode :: proc(dst: []u8, stream_id: u32, value: Push_Promise_Payload) -> (int, Error) {
+push_promise_frame_encode :: proc(
+	dst: []u8,
+	stream_id: u32,
+	value: Push_Promise_Payload,
+) -> (int, Error) {
 	if value.promised_stream_id == 0 || value.promised_stream_id > MAX_STREAM_ID {
 		return 0, .Invalid_Input
 	}
@@ -612,7 +640,11 @@ goaway_frame_encode :: proc(dst: []u8, value: Goaway_Payload) -> (int, Error) {
 	return frame_encode_parts(dst, { kind = .Goaway }, prefix[:], value.debug, 0)
 }
 
-window_update_frame_encode :: proc(dst: []u8, stream_id: u32, value: Window_Update_Payload) -> (int, Error) {
+window_update_frame_encode :: proc(
+	dst: []u8,
+	stream_id: u32,
+	value: Window_Update_Payload,
+) -> (int, Error) {
 	if value.increment == 0 || value.increment > MAX_STREAM_ID {
 		return 0, .Invalid_Input
 	}
@@ -620,10 +652,20 @@ window_update_frame_encode :: proc(dst: []u8, stream_id: u32, value: Window_Upda
 	prefix: [4]u8
 	frame_put_u32(prefix[:], 0, value.increment)
 
-	return frame_encode_parts(dst, { kind = .Window_Update, stream_id = stream_id }, prefix[:], nil, 0)
+	return frame_encode_parts(
+		dst,
+		{ kind = .Window_Update, stream_id = stream_id },
+		prefix[:],
+		nil,
+		0,
+	)
 }
 
-continuation_frame_encode :: proc(dst: []u8, stream_id: u32, value: Continuation_Payload) -> (int, Error) {
+continuation_frame_encode :: proc(
+	dst: []u8,
+	stream_id: u32,
+	value: Continuation_Payload,
+) -> (int, Error) {
 	flags: u8
 	if value.end_headers {
 		flags = FLAG_END_HEADERS
@@ -703,7 +745,13 @@ frame_priority_write :: proc(dst: []u8, value: Priority_Payload) {
 
 // Prefix bytes are already staged locally. Full encoded output may not alias a
 // borrowed source, even partially. Every failure preserves all caller bytes.
-frame_encode_parts :: proc(dst: []u8, base: Frame_Header, prefix, body: []u8, padding: u8) -> (int, Error) {
+frame_encode_parts :: proc(
+	dst: []u8,
+	base: Frame_Header,
+	prefix,
+	body: []u8,
+	padding: u8,
+) -> (int, Error) {
 	if len(prefix) > int(MAX_FRAME_SIZE) { return 0, HTTP2_Error.Limit_Exceeded }
 	if len(body) > int(MAX_FRAME_SIZE) - len(prefix) { return 0, HTTP2_Error.Limit_Exceeded }
 
@@ -784,9 +832,15 @@ Continuation_Result :: struct {
 }
 
 // Called once for each completed frame header, before unknown-type skipping.
-continuation_frame_gate :: proc(block: ^Continuation_State, header: Frame_Header) -> (Error, Error_Scope) {
+continuation_frame_gate :: proc(
+	block: ^Continuation_State,
+	header: Frame_Header,
+) -> (Error, Error_Scope) {
 	if block._active {
-		if block._ready || header.kind != .Continuation || header.stream_id != block._input.wire_stream_id {
+		if block._ready { return flow_peer_error(.Protocol_Error, 0) }
+		if header.kind != .Continuation { return flow_peer_error(.Protocol_Error, 0) }
+
+		if header.stream_id != block._input.wire_stream_id {
 			return flow_peer_error(.Protocol_Error, 0)
 		}
 
@@ -1134,7 +1188,13 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		}
 
 		if block._input.kind == .Push_Promise {
-			step := promise_receive_publish(s, &block._input, block._summary, block._response, &block._owner)
+			step := promise_receive_publish(
+				s,
+				&block._input,
+				block._summary,
+				block._response,
+				&block._owner,
+			)
 			result.work_used += step.work_used
 			result.status = step.status
 			result.reason = step.reason
@@ -1183,7 +1243,10 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			result.work_used += 1
 			error := events_enqueue(
 				&s._events,
-				Stream_End_Event{ stream = block._input.stream, wire_stream_id = block._input.wire_stream_id },
+				Stream_End_Event{
+					stream = block._input.stream,
+					wire_stream_id = block._input.wire_stream_id,
+				},
 				block._input.primary_lifetime,
 			)
 
@@ -1219,9 +1282,9 @@ continuation_publish :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
 	block := &s._inbound._block
 
-	if s._config.role != .Server || block._input.kind != .Headers || block._input.disposition != .Process {
-		return {}
-	}
+	if s._config.role != .Server { return {} }
+	if block._input.kind != .Headers { return {} }
+	if block._input.disposition != .Process { return {} }
 
 	runtime := block._input.runtime
 
@@ -1253,7 +1316,12 @@ continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
 	}
 
 	if trailers {
-		_, transition, _ := stream_map_step(&s._streams, block._input.stream, .Receive_Headers, true)
+		_, transition, _ := stream_map_step(
+			&s._streams,
+			block._input.stream,
+			.Receive_Headers,
+			true,
+		)
 		assert(transition == nil)
 		message.phase = .Ended
 		runtime._receive_message = message
@@ -1281,7 +1349,12 @@ continuation_oversized_request :: proc(s: ^Connection_State) -> Receive_Step {
 		outgoing = initialized
 	}
 
-	_, transition, _ := stream_map_step(&s._streams, block._input.stream, .Receive_Headers, block._input.end_stream)
+	_, transition, _ := stream_map_step(
+		&s._streams,
+		block._input.stream,
+		.Receive_Headers,
+		block._input.end_stream,
+	)
 	assert(transition == nil)
 	message.phase = .Ended if block._input.end_stream else .Content
 	runtime._receive_message = message
@@ -1311,7 +1384,8 @@ continuation_finish :: proc(s: ^Connection_State) {
 	}
 
 	if input.related_stream != input.stream {
-		if info, valid := stream_map_get(&s._streams, input.related_stream); valid && info.state == .Closed {
+		if info, valid := stream_map_get(&s._streams, input.related_stream);
+		   valid && info.state == .Closed {
 			lifecycle_stream_close_pending(s, input.related_stream)
 		}
 	}

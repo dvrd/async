@@ -151,7 +151,17 @@ response_header_forbidden_h2_h3 :: proc(name: string) -> bool {
 		return true
 	}
 
-	for forbidden in ([?]string{ "connection", "proxy-connection", "keep-alive", "upgrade", "transfer-encoding", "te" }) {
+	for forbidden in (
+		[?]string{
+			"connection",
+			"proxy-connection",
+			"keep-alive",
+			"upgrade",
+			"transfer-encoding",
+			"te",
+		}
+
+	) {
 		if ascii_equal_fold(name, forbidden) {
 			return true
 		}
@@ -416,9 +426,10 @@ response_head_validate :: proc(
 		return .Invalid_Content_Length
 	}
 
-	if max_bytes < 0 || max_bytes > MAX_HEADER_SIZE || max_headers < 0 || max_headers > MAX_HEADERS {
-		return .Invalid_Config
-	}
+	if max_bytes < 0 { return .Invalid_Config }
+	if max_bytes > MAX_HEADER_SIZE { return .Invalid_Config }
+	if max_headers < 0 { return .Invalid_Config }
+	if max_headers > MAX_HEADERS { return .Invalid_Config }
 
 	if len(head.headers) > max_headers {
 		return .Header_Limit
@@ -734,7 +745,8 @@ url_authority_parse :: proc(url: ^URL) -> Error {
 		// The address parser reads an embedded IPv4 tail the way inet_aton
 		// does (three parts, a trailing dot). RFC 3986 allows only four
 		// dec-octets there, so the tail is checked first.
-		if strings.contains_rune(url.host, '.') && !ipv4_tail_valid(url.host[strings.last_index_byte(url.host, ':') + 1:]) {
+		if strings.contains_rune(url.host, '.') &&
+		   !ipv4_tail_valid(url.host[strings.last_index_byte(url.host, ':') + 1:]) {
 			return .Invalid_URL
 		}
 
@@ -810,9 +822,8 @@ url_hostname_valid :: proc(host: string) -> bool {
 		// Labels take letters, digits, '-' (not first or last), and '_' and
 		// '~', which RFC 3986 reg-name allows and real names use ("_dmarc",
 		// service labels): Go and Envoy accept them in Host too.
-		if !(is_alphanumeric(c) || c == '-' || c == '_' || c == '~') || (i == label_start && c == '-') {
-			return false
-		}
+		if !(is_alphanumeric(c) || c == '-' || c == '_' || c == '~') { return false }
+		if (i == label_start && c == '-') { return false }
 	}
 
 	if label_start == len(host) || len(host) - label_start > 63 || host[len(host) - 1] == '-' {
@@ -840,9 +851,9 @@ url_target_valid :: proc(target: string) -> bool {
 		}
 
 		if c == '%' {
-			if i + 2 >= len(target) || hex_digit(target[i + 1]) < 0 || hex_digit(target[i + 2]) < 0 {
-				return false
-			}
+			if i + 2 >= len(target) { return false }
+			if hex_digit(target[i + 1]) < 0 { return false }
+			if hex_digit(target[i + 2]) < 0 { return false }
 
 			i += 2
 		}
@@ -918,7 +929,21 @@ date_format :: proc(dst: []u8, t: time.Time) -> string {
 	}
 
 	DAYS :: [7]string{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" }
-	MONTHS :: [12]string{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
+	MONTHS :: [12]string{
+		"Jan",
+		"Feb",
+		"Mar",
+		"Apr",
+		"May",
+		"Jun",
+		"Jul",
+		"Aug",
+		"Sep",
+		"Oct",
+		"Nov",
+		"Dec",
+	}
+
 	year, month, day := time.date(t)
 	hour, minute, second := time.clock(t)
 	days, months := DAYS, MONTHS

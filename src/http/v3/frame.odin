@@ -14,7 +14,10 @@ Frame :: struct {
 	payload: []u8,
 }
 
-frame_decode :: proc(src: []u8, max_payload: u64) -> (frame: Frame, consumed: int, error: Error, scope: Error_Scope) {
+frame_decode :: proc(
+	src: []u8,
+	max_payload: u64,
+) -> (frame: Frame, consumed: int, error: Error, scope: Error_Scope) {
 	if max_payload == 0 || max_payload > MAX_FRAME_PAYLOAD {
 		return {}, 0, .Invalid_Config, .None
 	}
@@ -264,7 +267,9 @@ setting_known :: proc(id: u64) -> bool {
 	return false
 }
 
-settings_scan :: proc(payload: []u8) -> (count: int, settings: [MAX_SETTINGS]Setting, error: Error, scope: Error_Scope) {
+settings_scan :: proc(
+	payload: []u8,
+) -> (count: int, settings: [MAX_SETTINGS]Setting, error: Error, scope: Error_Scope) {
 	rest := payload
 
 	for len(rest) > 0 {
@@ -345,7 +350,11 @@ setting_bounds :: proc(id, value: u64) -> (Error, Error_Scope) {
 
 // Reserved and duplicate identifiers are connection errors; seen holds the
 // identifiers admitted so far (the first index entries).
-setting_check :: proc(seen: ^[MAX_SETTINGS]u64, index: int, setting: Setting) -> (Error, Error_Scope) {
+setting_check :: proc(
+	seen: ^[MAX_SETTINGS]u64,
+	index: int,
+	setting: Setting,
+) -> (Error, Error_Scope) {
 	if setting_reserved(setting.id) {
 		return connection_error(.H3_Settings_Error)
 	}
@@ -468,7 +477,8 @@ settings_apply :: proc(settings: []Setting) -> (Peer_Settings, Error, Error_Scop
 
 token_byte :: proc(value: u8) -> bool {
 	switch value {
-	case '0' ..= '9', 'a' ..= 'z', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+	case '0' ..= '9', 'a' ..= 'z', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`',
+		'|', '~':
 		return true
 	}
 
@@ -559,7 +569,11 @@ request_target_check :: proc(
 	return !mandatory || authority_present || host_present
 }
 
-section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allowed: bool = false) -> (Error, Error_Scope) {
+section_check :: proc(
+	fields: []Field,
+	kind: Section_Kind,
+	extended_connect_allowed: bool = false,
+) -> (Error, Error_Scope) {
 	method, scheme, path, authority, status, protocol := 0, 0, 0, 0, 0, 0
 	method_value, path_value, scheme_value, authority_value, host_value: string
 	host, content_length := 0, 0
@@ -575,7 +589,13 @@ section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allo
 		// 5.5).
 		value := field.value
 
-		if len(value) > 0 && (value[0] == ' ' || value[0] == '\t' || value[len(value) - 1] == ' ' || value[len(value) - 1] == '\t') {
+		if len(value) > 0 &&
+		   (
+		       value[0] == ' ' ||
+		           value[0] == '\t' ||
+		           value[len(value) - 1] == ' ' ||
+		           value[len(value) - 1] == '\t'
+		   ) {
 			return stream_error(.H3_Message_Error)
 		}
 
@@ -599,7 +619,9 @@ section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allo
 				}
 
 				for value_byte in transmute([]u8)field.value {
-					if value_byte > 127 || !(token_byte(value_byte) || (value_byte >= 'A' && value_byte <= 'Z')) {
+					if value_byte > 127 { return stream_error(.H3_Message_Error) }
+
+					if !(token_byte(value_byte) || (value_byte >= 'A' && value_byte <= 'Z')) {
 						return stream_error(.H3_Message_Error)
 					}
 				}
@@ -706,17 +728,31 @@ section_check :: proc(fields: []Field, kind: Section_Kind, extended_connect_allo
 			}
 		}
 
-		if !request_target_check(scheme_value, path_value, authority_value, authority == 1, host_value, host == 1, method_value == "CONNECT" && protocol == 0) {
+		if !request_target_check(
+			scheme_value,
+			path_value,
+			authority_value,
+			authority == 1,
+			host_value,
+			host == 1,
+			method_value == "CONNECT" && protocol == 0,
+		) {
 			return stream_error(.H3_Message_Error)
 		}
 	case .Response:
-		if protocol != 0 || status != 1 || method != 0 || scheme != 0 || path != 0 || authority != 0 {
-			return stream_error(.H3_Message_Error)
-		}
+		if protocol != 0 { return stream_error(.H3_Message_Error) }
+		if status != 1 { return stream_error(.H3_Message_Error) }
+		if method != 0 { return stream_error(.H3_Message_Error) }
+		if scheme != 0 { return stream_error(.H3_Message_Error) }
+		if path != 0 { return stream_error(.H3_Message_Error) }
+		if authority != 0 { return stream_error(.H3_Message_Error) }
 	case .Trailer:
-		if protocol != 0 || method != 0 || scheme != 0 || path != 0 || authority != 0 || status != 0 {
-			return stream_error(.H3_Message_Error)
-		}
+		if protocol != 0 { return stream_error(.H3_Message_Error) }
+		if method != 0 { return stream_error(.H3_Message_Error) }
+		if scheme != 0 { return stream_error(.H3_Message_Error) }
+		if path != 0 { return stream_error(.H3_Message_Error) }
+		if authority != 0 { return stream_error(.H3_Message_Error) }
+		if status != 0 { return stream_error(.H3_Message_Error) }
 	}
 
 	return {}, .None
@@ -756,12 +792,20 @@ headers_decode :: proc(
 	error: Error,
 	scope: Error_Scope,
 ) {
-	count, stored, consumed, acknowledge, error, scope = block_decode(dec, stream_id, src, fields, storage, complete)
+	count, stored, consumed, acknowledge, error, scope = block_decode(
+		dec,
+		stream_id,
+		src,
+		fields,
+		storage,
+		complete,
+	)
 	if error != nil {
 		return 0, 0, 0, false, error, scope
 	}
 
-	if checked, checked_scope := section_check(fields[:count], kind, extended_connect_allowed); checked != nil {
+	if checked, checked_scope := section_check(fields[:count], kind, extended_connect_allowed);
+	   checked != nil {
 		return count, stored, consumed, acknowledge, checked, checked_scope
 	}
 
@@ -772,7 +816,11 @@ headers_decode :: proc(
 // interpretation of a body already delivered to the application.
 // A received section is bounded as the head it follows (max_fields and
 // max_bytes); a sent one by the defaults.
-trailers_check :: proc(fields: []Field, max_fields := TRAILER_FIELDS, max_bytes := TRAILER_FIELD_BYTES) -> (Error, Error_Scope) {
+trailers_check :: proc(
+	fields: []Field,
+	max_fields := TRAILER_FIELDS,
+	max_bytes := TRAILER_FIELD_BYTES,
+) -> (Error, Error_Scope) {
 	if len(fields) > max_fields {
 		return stream_error(.H3_Message_Error)
 	}
@@ -912,7 +960,14 @@ client_exchange_error :: proc(
 		// section 3.5).
 		stopped := quic.receive_reset(&c.transport, stream.id)
 
-		if !stopped && (finished || stream.n > 0 || stream.parsed > 0 || stream.frame_active || stream.message.headers > 0) {
+		if !stopped &&
+		   (
+		       finished ||
+		           stream.n > 0 ||
+		           stream.parsed > 0 ||
+		           stream.frame_active ||
+		           stream.message.headers > 0
+		   ) {
 			_ = quic.stop_sending_with_error(&c.transport, stream.id, u64(code))
 		}
 	}
@@ -920,9 +975,17 @@ client_exchange_error :: proc(
 	_ = client_cancel_sections(c)
 }
 
-live_message_error :: proc(s: ^Live, slot: ^In_Stream) -> bool { return live_stream_error(s, slot, .H3_Message_Error, .Malformed) }
+live_message_error :: proc(
+	s: ^Live,
+	slot: ^In_Stream,
+) -> bool { return live_stream_error(s, slot, .H3_Message_Error, .Malformed) }
 
-live_stream_error :: proc(s: ^Live, slot: ^In_Stream, code: Error_Code, reason: Release_Reason) -> bool {
+live_stream_error :: proc(
+	s: ^Live,
+	slot: ^In_Stream,
+	code: Error_Code,
+	reason: Release_Reason,
+) -> bool {
 	if !live_stream_reset(s, slot, code) {
 		return false
 	}
@@ -1012,7 +1075,9 @@ live_stream_reset :: proc(s: ^Live, slot: ^In_Stream, code: Error_Code) -> bool 
 
 // A HEADERS frame gathered in head_frame is whole and not yet decoded.
 client_head_frame_whole :: proc(c: ^Client, stream: ^Client_Stream) -> bool {
-	return c.head_frame_len > 0 && c.head_frame_stream == stream.id && c.head_frame_n == c.head_frame_len
+	return c.head_frame_len > 0 &&
+		c.head_frame_stream == stream.id &&
+		c.head_frame_n == c.head_frame_len
 }
 
 // The interim heads a request's response may carry before the final one.
@@ -1092,7 +1157,12 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 			}
 
 			if he != nil {
-				client_fail_code(c, .Protocol, "frame header", error_code_or(he, .Connection, .H3_Frame_Error))
+				client_fail_code(
+					c,
+					.Protocol,
+					"frame header",
+					error_code_or(he, .Connection, .H3_Frame_Error),
+				)
 				return
 			}
 
@@ -1120,7 +1190,12 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 						return
 					}
 
-					client_fail_code(c, .Protocol, "response sequence", error_code_or(e, e_scope, .H3_Frame_Unexpected))
+					client_fail_code(
+						c,
+						.Protocol,
+						"response sequence",
+						error_code_or(e, e_scope, .H3_Frame_Unexpected),
+					)
 					return
 				}
 
@@ -1169,14 +1244,22 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 			}
 
 			decoded: Error
-			frame, consumed, decoded, _ = frame_decode(stream.buf[stream.parsed:stream.n], 16 * 1024)
+			frame, consumed, decoded, _ = frame_decode(
+				stream.buf[stream.parsed:stream.n],
+				16 * 1024,
+			)
 
 			if decoded == .Need_Input {
 				break
 			}
 
 			if decoded != nil {
-				client_fail_code(c, .Protocol, "http frame", error_code_or(decoded, .Connection, .H3_Frame_Error))
+				client_fail_code(
+					c,
+					.Protocol,
+					"http frame",
+					error_code_or(decoded, .Connection, .H3_Frame_Error),
+				)
 				return
 			}
 		}
@@ -1189,7 +1272,12 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 				return
 			}
 
-			client_fail_code(c, .Protocol, "response sequence", error_code_or(sequence, sequence_scope, .H3_Frame_Unexpected))
+			client_fail_code(
+				c,
+				.Protocol,
+				"response sequence",
+				error_code_or(sequence, sequence_scope, .H3_Frame_Unexpected),
+			)
 			return
 		}
 
@@ -1224,7 +1312,8 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 			}
 
 			if ack {
-				if feedback := qpack_ack_section(&c.qpack, &c.decoder_out, stream.id); feedback != nil {
+				if feedback := qpack_ack_section(&c.qpack, &c.decoder_out, stream.id);
+				   feedback != nil {
 					client_fail(c, .Protocol, "section ack")
 					return
 				}
@@ -1233,7 +1322,8 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 			if header_error != nil {
 				if header_error_scope == .Stream {
 					client_message_error(c, stream, "response fields")
-				} else if header_error == .Destination_Undersized || header_error == .Limit_Exceeded {
+				} else if header_error == .Destination_Undersized ||
+				          header_error == .Limit_Exceeded {
 					// More fields or octets than this client holds for one
 					// response. The section is well formed and decoding it
 					// changed no shared state: only this exchange fails.
@@ -1243,7 +1333,11 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 						c,
 						.Protocol,
 						"response compression",
-						error_code_or(header_error, header_error_scope, .Qpack_Decompression_Failed),
+						error_code_or(
+							header_error,
+							header_error_scope,
+							.Qpack_Decompression_Failed,
+						),
 					)
 				}
 
@@ -1253,7 +1347,12 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 			stream.qpack_waiting = false
 
 			if kind == .Trailer {
-				if checked, _ := trailers_check(fields[:count], CLIENT_HEAD_FIELDS, client_head_limit(c)); checked != nil {
+				if checked, _ := trailers_check(
+					fields[:count],
+					CLIENT_HEAD_FIELDS,
+					client_head_limit(c),
+				);
+				   checked != nil {
 					client_message_error(c, stream, "response trailers")
 					return
 				}
@@ -1287,7 +1386,13 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 					c.informational += 1
 
 					if c.informational > client_informational_limit(c.request) {
-						client_exchange_error(c, stream, .Capacity, "informational limit", .H3_Excessive_Load)
+						client_exchange_error(
+							c,
+							stream,
+							.Capacity,
+							"informational limit",
+							.H3_Excessive_Load,
+						)
 						return
 					}
 				}
@@ -1325,7 +1430,9 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 
 	// A stream that ends cleanly inside a frame carries a truncated frame: a
 	// connection error of type H3_FRAME_ERROR (RFC 9114 section 7.1).
-	if stream.frame_active || stream.parsed != stream.n || c.head_frame_len > 0 && c.head_frame_stream == stream.id {
+	if stream.frame_active ||
+	   stream.parsed != stream.n ||
+	   c.head_frame_len > 0 && c.head_frame_stream == stream.id {
 		client_fail_code(c, .Protocol, "truncated frame", .H3_Frame_Error)
 		return
 	}
@@ -1344,7 +1451,9 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 			continue
 		}
 
-		parsed, valid := content_length_value(string(c.header_storage[h.value:h.value + h.length_value]))
+		parsed, valid := content_length_value(
+			string(c.header_storage[h.value:h.value + h.length_value]),
+		)
 
 		// One field line with one value: a list or a repeated line, even an
 		// identical one, is malformed, as on HTTP/1 and HTTP/2.
@@ -1356,7 +1465,9 @@ client_parse_response :: proc(c: ^Client, stream: ^Client_Stream) {
 		length = parsed
 	}
 
-	if length >= 0 && http.response_body_allowed(c.status, c.request.method) && u64(length) != c.received_bytes {
+	if length >= 0 &&
+	   http.response_body_allowed(c.status, c.request.method) &&
+	   u64(length) != c.received_bytes {
 		client_message_error(c, stream, "response length mismatch")
 		return
 	}
@@ -1617,7 +1728,12 @@ control_next :: proc(
 	return frame, consumed, true, {}, .None
 }
 
-message_frame :: proc(stream: ^Stream, sender: Role, frame_type: u64, allow_push: bool) -> (Error, Error_Scope) {
+message_frame :: proc(
+	stream: ^Stream,
+	sender: Role,
+	frame_type: u64,
+	allow_push: bool,
+) -> (Error, Error_Scope) {
 	switch frame_type {
 	case FRAME_SETTINGS, FRAME_GOAWAY, FRAME_CANCEL_PUSH, FRAME_MAX_PUSH_ID:
 		return connection_error(.H3_Frame_Unexpected)

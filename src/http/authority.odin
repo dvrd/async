@@ -132,7 +132,8 @@ field_authority_parse :: proc(
 		authority.host = rest[:close + 1]
 		authority.ip6 = true
 
-		if _, valid := net.parse_ip6_address(authority.host[1:close]); !valid && !field_ip_future(rest[1:close]) {
+		if _, valid := net.parse_ip6_address(authority.host[1:close]);
+		   !valid && !field_ip_future(rest[1:close]) {
 			return {}, false
 		}
 
@@ -170,9 +171,8 @@ field_authority_parse :: proc(
 			authority.explicit_port = true
 		}
 
-		if len(authority.host) == 0 && !allow_empty_host || !field_uri_piece_valid(authority.host, false) {
-			return {}, false
-		}
+		if len(authority.host) == 0 && !allow_empty_host { return {}, false }
+		if !field_uri_piece_valid(authority.host, false) { return {}, false }
 	}
 
 	if require_port && len(authority.port) == 0 {

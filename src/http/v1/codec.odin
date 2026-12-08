@@ -84,7 +84,8 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 		}
 	}
 
-	if fields_error := response_fields_decode(&head, src[:consumed], line_end + 2); fields_error != nil {
+	if fields_error := response_fields_decode(&head, src[:consumed], line_end + 2);
+	   fields_error != nil {
 		return {}, 0, fields_error
 	}
 
@@ -100,9 +101,13 @@ response_header_decode :: proc(src: []u8) -> (head: Response_Head, consumed: int
 // is taken as an empty reason phrase, as most clients do.
 // The status is 100-999.
 response_status_decode :: proc(line: string) -> (int, http.Error) {
-	if len(line) < 12 || (line[:8] != HTTP_VERSION_1_0 && !version_minor_above_0(line[:8])) || line[8] != ' ' {
+	if len(line) < 12 { return 0, .Invalid_Status }
+
+	if (line[:8] != HTTP_VERSION_1_0 && !version_minor_above_0(line[:8])) {
 		return 0, .Invalid_Status
 	}
+
+	if line[8] != ' ' { return 0, .Invalid_Status }
 
 	if len(line) > 12 && line[12] != ' ' {
 		return 0, .Invalid_Status
@@ -116,7 +121,10 @@ response_status_decode :: proc(line: string) -> (int, http.Error) {
 		}
 	}
 
-	status := cast(int)(line[9] - '0') * 100 + cast(int)(line[10] - '0') * 10 + cast(int)(line[11] - '0')
+	status :=
+		cast(int)(line[9] - '0') * 100 +
+		cast(int)(line[10] - '0') * 10 +
+		cast(int)(line[11] - '0')
 
 	// RFC 9110 section 15: a code outside 100..599 is invalid, and a client
 	// SHOULD process it as a 5xx. A three-digit 600-999 is therefore a final
@@ -252,9 +260,8 @@ request_validate_profile :: proc(request: http.Request, upgrade: bool) -> http.E
 	upgrades := 0
 
 	for h, i in request.headers {
-		if !http.header_name_valid(h.name) || !http.header_value_valid(http.header_value_trim(h.value)) {
-			return .Invalid_Header
-		}
+		if !http.header_name_valid(h.name) { return .Invalid_Header }
+		if !http.header_value_valid(http.header_value_trim(h.value)) { return .Invalid_Header }
 
 		if upgrade && http.ascii_equal_fold(h.name, "Upgrade") {
 			if http.trim_ows(h.value) == "" {
@@ -264,7 +271,8 @@ request_validate_profile :: proc(request: http.Request, upgrade: bool) -> http.E
 			upgrades += 1
 		} else if reserved_header(h.name) {
 			return .Reserved_Header
-		} else if http.ascii_equal_fold(h.name, "TE") && !http.ascii_equal_fold(http.trim_ows(h.value), "trailers") {
+		} else if http.ascii_equal_fold(h.name, "TE") &&
+		          !http.ascii_equal_fold(http.trim_ows(h.value), "trailers") {
 			// The one connection-specific field a request may carry, with
 			// the one value HTTP/2 and HTTP/3 allow (RFC 9113 section 8.2.2,
 			// RFC 9114 section 4.2), in any case (RFC 9112 section 7).
@@ -286,7 +294,10 @@ request_validate_profile :: proc(request: http.Request, upgrade: bool) -> http.E
 }
 
 request_aliases :: proc(dst: []u8, request: http.Request) -> bool {
-	headers := mem.byte_slice(raw_data(request.headers), len(request.headers) * size_of(http.Header))
+	headers := mem.byte_slice(
+		raw_data(request.headers),
+		len(request.headers) * size_of(http.Header),
+	)
 
 	if bytes.alias(dst, headers) {
 		return true
@@ -301,9 +312,8 @@ request_aliases :: proc(dst: []u8, request: http.Request) -> bool {
 	}
 
 	for header in request.headers {
-		if bytes.alias(dst, transmute([]u8)header.name) || bytes.alias(dst, transmute([]u8)header.value) {
-			return true
-		}
+		if bytes.alias(dst, transmute([]u8)header.name) { return true }
+		if bytes.alias(dst, transmute([]u8)header.value) { return true }
 	}
 
 	return false
@@ -363,7 +373,11 @@ request_header_size_connection :: proc(
 
 // content_length >= 0 declares a streamed body with an empty request.body.
 // The driver must send exactly that many bytes; -1 preserves buffered behavior.
-request_encode :: proc(dst: []u8, request: http.Request, content_length: i64 = -1) -> (written: int, err: http.Error) {
+request_encode :: proc(
+	dst: []u8,
+	request: http.Request,
+	content_length: i64 = -1,
+) -> (written: int, err: http.Error) {
 	return request_encode_content(dst, request, .Close, .Identity, content_length)
 }
 
@@ -505,7 +519,8 @@ request_encode_framed :: proc(
 		return 0, e
 	}
 
-	if validation_error := request_validate_profile(request, profile == .Upgrade); validation_error != nil {
+	if validation_error := request_validate_profile(request, profile == .Upgrade);
+	   validation_error != nil {
 		return 0, validation_error
 	}
 
@@ -873,7 +888,10 @@ request_line_decode :: proc(line: string, request: ^Request_Head) -> (status: ht
 // octet bound (request_head_oversized_status): 414, or 501 without a SP.
 // Existing callers keep rejecting transfer-coded bodies until they opt into
 // the framed parser and drive the bounded chunk decoder.
-request_head_decode :: proc(raw: string, header_storage: []http.Header) -> (Request_Head, http.HTTP_Status) {
+request_head_decode :: proc(
+	raw: string,
+	header_storage: []http.Header,
+) -> (Request_Head, http.HTTP_Status) {
 	return request_head_decode_framed(raw, header_storage, false)
 }
 
@@ -890,7 +908,9 @@ request_head_decode_framed :: proc(
 	skipped := request_leading_empty(raw)
 	header_end := strings.index(raw[skipped:], HTTP_HEADERS_END)
 
-	if bare_lf_index(raw if header_end < 0 else raw[:skipped + header_end + len(HTTP_HEADERS_END)]) >= 0 {
+	if bare_lf_index(
+		raw if header_end < 0 else raw[:skipped + header_end + len(HTTP_HEADERS_END)],
+	) >= 0 {
 		return
 	}
 
@@ -1170,7 +1190,8 @@ response_head_encode :: proc(
 		return 0, .Invalid_Method
 	}
 
-	if validation := http.response_head_validate(head, upgrade = head.status == 426); validation != nil {
+	if validation := http.response_head_validate(head, upgrade = head.status == 426);
+	   validation != nil {
 		return 0, validation
 	}
 
