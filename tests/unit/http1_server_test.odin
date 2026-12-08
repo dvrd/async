@@ -74,9 +74,10 @@ h1_server_request_helpers :: proc(t: ^testing.T) {
 			{"OPTIONS * HTTP/1.1\r\n\r\n", "*"},
 			{"GET //h/p HTTP/1.1\r\n\r\n", "//h/p"},
 		}) {
-		path, error := h1_request_target(sample.raw, context.temp_allocator)
+		path, allocated, error := h1_request_target(sample.raw, context.temp_allocator)
 		testing.expect_value(t, error, nil)
 		testing.expect_value(t, path, sample.path)
+		testing.expectf(t, allocated == (sample.path == "/?q=1"), "%q: allocated %v", sample.raw, allocated)
 	}
 	free_all(context.temp_allocator)
 

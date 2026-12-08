@@ -236,6 +236,8 @@ H1_Server :: struct {
 	_out_used:      int,
 	_request:       H1_Request,
 	_headers:       []http.Header,
+	// _request.path came from the request's allocator (h1_request_target).
+	_path_allocated: bool,
 	// Request body.
 	_framing:       H1_Body_Framing,
 	_remaining:     u64,
@@ -1304,7 +1306,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 		return
 	}
 
-	path, path_error := h1_request_target(raw, allocator)
+	path, path_allocated, path_error := h1_request_target(raw, allocator)
 
 	if path_error != nil {
 		failure, refusal := allocation_failure_budget(allocator, path_error, rejected)
@@ -1329,6 +1331,8 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 		upgrade          = h1_request_upgrade(head.version, head.headers),
 		allocator        = allocator,
 	}
+
+	c._path_allocated = path_allocated
 
 	c._at = length
 	c._body_done = false
@@ -1814,9 +1818,14 @@ h1_request_release :: proc(c: ^H1_Server) {
 		)
 	}
 
+	if c._path_allocated {
+		delete(c._request.path, c._request.allocator)
+	}
+
 	budget.scope_tree_close_operation(&c._tree)
 	c._request = {}
 	c._headers = nil
+	c._path_allocated = false
 	c._framing = .None
 	c._remaining = 0
 	c._chunk = {}
@@ -2172,11 +2181,11 @@ h1_transfer_wait :: proc(c: ^H1_Server, t: ^H1_Transfer, rate: i64) -> Deadline 
 // handler that guards a path prefix sees "/admin" on every protocol, not
 // "http://host/admin" over HTTP/1.1 only. An absolute-form with no path gets
 // "/" (RFC 9110 section 4.2.3), allocated from allocator only when a query
-// follows the authority directly.
+// follows the authority directly; allocated says so, and the caller frees it.
 h1_request_target :: proc(
 	raw: string,
 	allocator := context.allocator,
-) -> (string, mem.Allocator_Error) {
+) -> (path: string, allocated: bool, err: mem.Allocator_Error) {
 	line := raw[v1.request_leading_empty(raw):]
 
 	if end := strings.index(line, v1.CRLF); end >= 0 {
@@ -2187,19 +2196,19 @@ h1_request_target :: proc(
 	last := strings.last_index_byte(line, ' ')
 
 	if first < 0 || last <= first {
-		return "", nil
+		return "", false, nil
 	}
 
 	target := line[first + 1:last]
 
 	if target == "*" || strings.has_prefix(target, "/") {
-		return target, nil
+		return target, false, nil
 	}
 
 	scheme := strings.index(target, "://")
 
 	if scheme < 0 {
-		return target, nil
+		return target, false, nil
 	}
 
 	rest := target[scheme + 3:]
@@ -2207,12 +2216,14 @@ h1_request_target :: proc(
 
 	switch {
 	case end < 0:
-		return "/", nil
+		return "/", false, nil
 	case rest[end] == '/':
-		return rest[end:], nil
+		return rest[end:], false, nil
 	}
 
-	return strings.concatenate({ "/", rest[end:] }, allocator)
+	path, err = strings.concatenate({ "/", rest[end:] }, allocator)
+
+	return path, err == nil, err
 }
 
 // The Upgrade field's value when a Connection field lists "upgrade". An

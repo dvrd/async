@@ -3221,7 +3221,7 @@ internal	h1_request_profile	proc	proc(request: ^http.Request, close: bool) -> v1
 internal	h1_request_read	proc	proc(c: ^H1_Server, buffer: []u8) -> (int, Error)
 internal	h1_request_release	proc	proc(c: ^H1_Server)
 internal	h1_request_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
-internal	h1_request_target	proc	proc(raw: string, allocator := context.allocator) -> (string, mem.Allocator_Error)
+internal	h1_request_target	proc	proc(raw: string, allocator := context.allocator) -> (path: string, allocated: bool, err: mem.Allocator_Error)
 internal	h1_request_upgrade	proc	proc(version: string, headers: []http.Header) -> string
 internal	h1_request_wants_close	proc	proc(request: ^H1_Request) -> bool
 internal	h1_respond	proc	proc(c: ^H1_Server, x: ^Exchange_Body) -> Error

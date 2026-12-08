@@ -1,6 +1,7 @@
 package async
 
 import "base:runtime"
+import "core:mem"
 import "core:net"
 import "core:strings"
 import "core:sync"
@@ -593,13 +594,20 @@ h1_server_slow_handler_does_not_time_out_a_buffered_pipelined_request :: proc(t:
 
 // An absolute-form target (RFC 9112 section 3.2.2) reaches the handler as
 // HTTP/2's and HTTP/3's :path would: path and query in origin-form, the
-// authority apart. A handler that guards "/admin" sees "/admin" here too.
+// authority apart. A handler that guards "/admin" sees "/admin" here too. The
+// "/?x=1" the server builds for a query with no path is freed with its request.
 @(test)
 h1_server_absolute_form_gives_the_origin_form_path :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
+	tracking: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracking, runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&tracking)
+	guarded: mem.Mutex_Allocator
+	mem.mutex_allocator_init(&guarded, mem.tracking_allocator(&tracking))
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.status, f.length, f.body = 200, -2, "ok"
+	f.config.allocator = mem.mutex_allocator(&guarded)
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		send_all(
 			client,
@@ -620,6 +628,7 @@ h1_server_absolute_form_gives_the_origin_form_path :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.paths[2], "/")
 	testing.expect_value(t, f.authorities[2], "host")
 	testing.expect_value(t, f.failure, nil)
+	testing.expect_value(t, len(tracking.allocation_map), 0)
 }
 
 // Unknown length on HTTP/1.1 is chunked; HEAD and 204 and 304 carry no body.
