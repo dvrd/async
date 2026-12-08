@@ -340,7 +340,13 @@ H3_Server_Tunnel_Step :: #type proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resum
 // Bind_Error.Unknown (a net.Network_Error) when the endpoint cannot be bound
 // (the capsule does not say why), .Unsupported_Operation where the
 // listener's socket cannot be watched (Windows).
-h3_server_begin :: proc(l: ^H3_Server, task: ^Task, config: H3_Server_Config, handler: H3_Handler, user: rawptr) -> Error {
+h3_server_begin :: proc(
+	l: ^H3_Server,
+	task: ^Task,
+	config: H3_Server_Config,
+	handler: H3_Handler,
+	user: rawptr,
+) -> Error {
 	if l == nil || task == nil || task.runtime == nil || handler == nil {
 		return General_Error.Invalid_Config
 	}
@@ -511,7 +517,8 @@ h3_server_resume :: proc(l: ^H3_Server) -> Resume_Result {
 	if l._draining {
 		// Every request finished and every connection closed, or the
 		// deadline passed: the listener closes.
-		if len(l._records) == 0 && !http3.listener_pending(&l._live) || stop != {} && deadline_expired(l._runtime, stop) {
+		if len(l._records) == 0 && !http3.listener_pending(&l._live) ||
+		   stop != {} && deadline_expired(l._runtime, stop) {
 			h3_server_destroy(l)
 			return .Done
 		}
@@ -865,7 +872,15 @@ h3_respond :: proc(l: ^H3_Server, id: H3_Stream_Id, x: ^Exchange_Body) -> Error 
 		return General_Error.Invalid_Config
 	}
 
-	if built := h3_record_fields(rec, head.headers, head.content_length, head.status, rec.request.method, true); built != nil {
+	if built := h3_record_fields(
+		rec,
+		head.headers,
+		head.content_length,
+		head.status,
+		rec.request.method,
+		true,
+	);
+	   built != nil {
 		return built
 	}
 
@@ -886,7 +901,13 @@ h3_respond :: proc(l: ^H3_Server, id: H3_Stream_Id, x: ^Exchange_Body) -> Error 
 // than HTTP_MAX_HEADER_SIZE, or a section whose QPACK block could pass
 // http3.RESPONSE_BLOCK_BYTES, .Capacity. headers is copied: the caller may
 // free it when the call returns.
-h3_tunnel_accept :: proc(l: ^H3_Server, id: H3_Stream_Id, status: int, headers: []http.Header, out: ^H3_Server_Tunnel) -> Error {
+h3_tunnel_accept :: proc(
+	l: ^H3_Server,
+	id: H3_Stream_Id,
+	status: int,
+	headers: []http.Header,
+	out: ^H3_Server_Tunnel,
+) -> Error {
 	rec, error := h3_record_get(l, id)
 
 	if error != nil {
@@ -1275,8 +1296,10 @@ h3_listen_config_resolve :: proc(config: H3_Server_Config) -> (http3.Live_Config
 		live.idle = config.idle
 	}
 
-	live.handshake_timeout = config.handshake_timeout if config.handshake_timeout != 0 else H3_DEFAULT_TIMEOUT
-	live.request_timeout = config.request_timeout if config.request_timeout != 0 else H3_DEFAULT_TIMEOUT
+	live.handshake_timeout =
+		config.handshake_timeout if config.handshake_timeout != 0 else H3_DEFAULT_TIMEOUT
+	live.request_timeout =
+		config.request_timeout if config.request_timeout != 0 else H3_DEFAULT_TIMEOUT
 	live.request_phases = config.request_phases
 	live.request_idle_timeout = config.request_idle_timeout
 	live.max_connection_duration = config.max_connection_duration
@@ -1284,15 +1307,23 @@ h3_listen_config_resolve :: proc(config: H3_Server_Config) -> (http3.Live_Config
 	live.response_rate_grace = config.response_rate_grace
 	live.unproductive_frames = config.unproductive_frames
 	live.unproductive_refill = config.unproductive_refill
-	live.max_connections = config.max_connections if config.max_connections != 0 else H3_DEFAULT_CONNECTIONS
+	live.max_connections =
+		config.max_connections if config.max_connections != 0 else H3_DEFAULT_CONNECTIONS
 	live.max_connections_per_address = config.max_connections_per_address
 	live.retry_above = config.retry_above
 	live.receive_buffer_bytes = config.receive_buffer_bytes
-	body := config.max_request_body_bytes if config.max_request_body_bytes != 0 else H3_DEFAULT_REQUEST_BODY_BYTES
+	body :=
+		config.max_request_body_bytes if config.max_request_body_bytes != 0 else
+		H3_DEFAULT_REQUEST_BODY_BYTES
 	live.max_request_body = int(min(max(body, 0), http.MAX_BODY_SIZE))
-	live.max_request_fields = config.max_request_fields if config.max_request_fields != 0 else H3_DEFAULT_REQUEST_FIELDS
-	live.max_request_field_bytes = config.max_request_field_bytes if config.max_request_field_bytes != 0 else H3_DEFAULT_REQUEST_FIELD_BYTES
-	live.max_request_streams = config.max_request_streams if config.max_request_streams != 0 else H3_DEFAULT_REQUEST_STREAMS
+	live.max_request_fields =
+		config.max_request_fields if config.max_request_fields != 0 else H3_DEFAULT_REQUEST_FIELDS
+	live.max_request_field_bytes =
+		config.max_request_field_bytes if config.max_request_field_bytes != 0 else
+		H3_DEFAULT_REQUEST_FIELD_BYTES
+	live.max_request_streams =
+		config.max_request_streams if config.max_request_streams != 0 else
+		H3_DEFAULT_REQUEST_STREAMS
 	live.tickets = config.tickets
 	live.client_auth = config.client_auth
 	live.reset = config.reset
@@ -1323,7 +1354,8 @@ h3_listen_config_resolve :: proc(config: H3_Server_Config) -> (http3.Live_Config
 // The handlers one connection may have started and not finished: its
 // request stream limit.
 h3_request_streams :: proc(config: H3_Server_Config) -> int {
-	return config.max_request_streams if config.max_request_streams > 0 else H3_DEFAULT_REQUEST_STREAMS
+	return config.max_request_streams if config.max_request_streams > 0 else
+		H3_DEFAULT_REQUEST_STREAMS
 }
 
 h3_server_valid :: proc(l: ^H3_Server) -> bool {
@@ -1561,7 +1593,11 @@ h3_record_open :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
 		if field.name == "cookie" {
 			if !cookie && cookies > 0 {
 				cookie = true
-				headers[index] = { clone(storage, &at, field.name), request_cookies_join(storage, &at, r.headers) }
+				headers[index] = {
+					clone(storage, &at, field.name),
+					request_cookies_join(storage, &at, r.headers),
+				}
+
 				index += 1
 			}
 
@@ -1678,7 +1714,15 @@ h3_record_fields :: proc(
 		return cause
 	}
 
-	count, ok := h3_response_fields(fields, names, headers, content_length, status, method, with_length)
+	count, ok := h3_response_fields(
+		fields,
+		names,
+		headers,
+		content_length,
+		status,
+		method,
+		with_length,
+	)
 
 	if !ok {
 		delete(fields, allocator)
@@ -1717,7 +1761,14 @@ h3_record_fields :: proc(
 // 8 more (rep_size, prefix_size in src/http/v3/qpack.odin).
 h3_response_block_bound :: proc(fields: []http3.Field) -> int {
 	H3_FIELD_OVERHEAD :: 6
-	bound := 8 + len(":status") + 3 + H3_FIELD_OVERHEAD + len("date") + http.DATE_LENGTH + H3_FIELD_OVERHEAD
+	bound :=
+		8 +
+		len(":status") +
+		3 +
+		H3_FIELD_OVERHEAD +
+		len("date") +
+		http.DATE_LENGTH +
+		H3_FIELD_OVERHEAD
 
 	for field in fields {
 		bound += len(field.name) + len(field.value) + H3_FIELD_OVERHEAD
@@ -1727,8 +1778,8 @@ h3_response_block_bound :: proc(fields: []http3.Field) -> int {
 }
 
 // The field section of a response into fields, each lowercased name and its
-// value (without the SP and HTAB at either end) copied into names (which holds every header name and value and 20
-// octets more), so no field points into headers. False for an invalid name or
+// value (without the SP and HTAB at either end) copied into names (which holds every header name
+// and value and 20 octets more), so no field points into headers. False for an invalid name or
 // value, or more fields than fields holds.
 h3_response_fields :: proc(
 	fields: []http3.Field,
@@ -1767,9 +1818,9 @@ h3_response_fields :: proc(
 		// HTAB at either end are not part of it (RFC 9110 section 5.5).
 		value := http.header_value_trim(header.value)
 
-		if !http.header_name_valid(lower) || !http.header_value_valid(value) || count == len(fields) {
-			return 0, false
-		}
+		if !http.header_name_valid(lower) { return 0, false }
+		if !http.header_value_valid(value) { return 0, false }
+		if count == len(fields) { return 0, false }
 
 		value_at := used
 		used += copy(names[used:], value)
@@ -1921,12 +1972,17 @@ h3_handler_finished :: proc(l: ^H3_Server, rec: ^H3_Record) {
 // record: a client that resets its requests cannot start handlers past its
 // stream limit while theirs still run (Rapid Reset). The capsule offers it
 // again at every step until a place frees, or its deadline passes.
-h3_on_request :: proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.Server_Response) -> http3.Response_Status {
+h3_on_request :: proc(
+	user: rawptr,
+	r: ^http3.Server_Request,
+	response: ^http3.Server_Response,
+) -> http3.Response_Status {
 	l := cast(^H3_Server)user
 	rec := cast(^H3_Record)r.user_data
 
 	if rec == nil {
-		if r.connection != 0 && h3_connection_handlers(l, r.connection) >= h3_request_streams(l._config) {
+		if r.connection != 0 &&
+		   h3_connection_handlers(l, r.connection) >= h3_request_streams(l._config) {
 			return .Pending
 		}
 
@@ -2154,7 +2210,13 @@ h3_duplex_resume :: proc(data: rawptr, endpoint: ^http3.Connect_Stream) -> http3
 h3_record_readiness :: proc(rec: ^H3_Record, endpoint: ^http3.Connect_Stream) -> H3_Readiness {
 	readable, writable, remote_fin, cancelled := http3.connect_stream_status(endpoint)
 
-	return { readable = readable, writable = writable, remote_fin = remote_fin, cancelled = cancelled, closed = rec.request.closed }
+	return {
+		readable = readable,
+		writable = writable,
+		remote_fin = remote_fin,
+		cancelled = cancelled,
+		closed = rec.request.closed,
+	}
 }
 
 h3_duplex_drop :: proc(data: rawptr) {

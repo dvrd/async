@@ -255,7 +255,8 @@ dial_finish :: proc(s: ^Stream) -> Error {
 		}
 
 		// Connect to the very set the policy accepted, racing its addresses.
-		if begin := begin_dns_connect(&d.connect, &d.resolve._query, d.delay); begin.status != .Success {
+		if begin := begin_dns_connect(&d.connect, &d.resolve._query, d.delay);
+		   begin.status != .Success {
 			s._dns_error = begin
 			stream_dial_release(s)
 			return stream_fail(s, error_from_dns(begin))
@@ -451,7 +452,11 @@ stream_dial_tls :: proc(s: ^Stream) -> Error {
 	// for the time its own task waited to be scheduled.
 	b.executor._input_first = true
 
-	if failure := tls_api.async_handshake(t.client, &t.client_handshake, deadline_to_time(s._runtime, s._deadline));
+	if failure := tls_api.async_handshake(
+		t.client,
+		&t.client_handshake,
+		deadline_to_time(s._runtime, s._deadline),
+	);
 	   failure != nil {
 		return failed(s, stream_tls_error(s, failure), failure)
 	}
@@ -512,9 +517,10 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 		return General_Error.Invalid_Config
 	}
 
-	if len(config.host) == 0 || len(config.host) > DIAL_HOST_MAX || config.port <= 0 || config.port > 65535 {
-		return General_Error.Invalid_Config
-	}
+	if len(config.host) == 0 { return General_Error.Invalid_Config }
+	if len(config.host) > DIAL_HOST_MAX { return General_Error.Invalid_Config }
+	if config.port <= 0 { return General_Error.Invalid_Config }
+	if config.port > 65535 { return General_Error.Invalid_Config }
 
 	allocator := config.stream.allocator
 
@@ -554,12 +560,24 @@ resolve_begin :: proc(r: ^Resolve, task: ^Task, config: Dial_Config) -> Error {
 		ids              = ids,
 		max_queries      = len(ids),
 		rounds           = config.dns_rounds if config.dns_rounds != 0 else DIAL_DEFAULT_DNS_ROUNDS,
-		attempt_timeout  = config.dns_attempt_timeout if config.dns_attempt_timeout != 0 else DIAL_DEFAULT_DNS_ATTEMPT_TIMEOUT,
+		attempt_timeout  =
+			config.dns_attempt_timeout if config.dns_attempt_timeout != 0 else
+			DIAL_DEFAULT_DNS_ATTEMPT_TIMEOUT,
 		max_messages     = DIAL_DNS_MESSAGES,
 		resolution_delay = config.dns_resolution_delay,
 	}
 
-	if error := begin_dns(runtime, task, &r._query, r._host, config.port, family, dns, r._workspace, config.deadline);
+	if error := begin_dns(
+		runtime,
+		task,
+		&r._query,
+		r._host,
+		config.port,
+		family,
+		dns,
+		r._workspace,
+		config.deadline,
+	);
 	   error.status != .Success {
 		resolve_free(r)
 		return error_from_dns(error)

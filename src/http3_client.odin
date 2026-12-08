@@ -700,7 +700,15 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 	wait, armed, write := http3.client_next_wait(c)
 	sync.unlock(&p._mutex)
 
-	result, error := h3_wait(x._runtime, x._watch, x._watched, wait, armed, write, idle_clock_deadline(&x._idle, x._runtime))
+	result, error := h3_wait(
+		x._runtime,
+		x._watch,
+		x._watched,
+		wait,
+		armed,
+		write,
+		idle_clock_deadline(&x._idle, x._runtime),
+	)
 
 	if error != nil {
 		h3_exchange_release(x)
@@ -748,8 +756,8 @@ h3_exchange_write :: proc(x: ^H3_Exchange, data: []u8) -> (int, Error) {
 }
 
 // Ends the request body, with trailers (names lowercased, values without the
-// SP and HTAB at either end, checked as HTTP fields; nil for none). Names and values are copied into the exchange, which
-// sends them later: the caller may free what it passed as soon as the call
+// SP and HTAB at either end, checked as HTTP fields; nil for none). Names and values are copied
+// into the exchange, which sends them later: the caller may free what it passed as soon as the call
 // returns. .Wrong_Phase when the body is shorter than the declared content
 // length; .Invalid_Config when a trailer is invalid.
 h3_exchange_finish :: proc(x: ^H3_Exchange, trailers: []http.Header = nil) -> Error {
@@ -914,8 +922,8 @@ h3_exchange_trailers :: proc(x: ^H3_Exchange) -> []http.Header {
 }
 
 // Whether any request bytes may have reached the server, and whether a
-// response head, 1xx included, arrived (as h2_exchange_sent). Nothing on the wire means the request can be sent
-// again elsewhere.
+// response head, 1xx included, arrived (as h2_exchange_sent). Nothing on the wire means the request
+// can be sent again elsewhere.
 h3_exchange_sent :: proc(x: ^H3_Exchange) -> (on_wire: bool, response_started: bool) {
 	if x != nil && x._self == x && !owner_or_idle(x._task, "h3_exchange_sent") {
 		return false, false
@@ -965,7 +973,11 @@ h3_exchange_detail :: proc(x: ^H3_Exchange, name: string) -> H3_Failure_Detail {
 
 // A begin that failed after x was set up: x is freed (zero) but keeps the
 // failure, which h3_exchange_failure returns.
-h3_exchange_begin_failed :: proc(x: ^H3_Exchange, error: Error, failure: H3_Failure_Detail) -> Error {
+h3_exchange_begin_failed :: proc(
+	x: ^H3_Exchange,
+	error: Error,
+	failure: H3_Failure_Detail,
+) -> Error {
 	x._error = error
 	x._failure = failure
 
@@ -1208,7 +1220,10 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 	for pass in 0 ..< H3_PASSES {
 		p := t._pool
 		sync.lock(&p._mutex)
-		ready, idle, e := http3.client_connect_poll(t._connect, deadline_to_time(t._runtime, t._target.deadline))
+		ready, idle, e := http3.client_connect_poll(
+			t._connect,
+			deadline_to_time(t._runtime, t._target.deadline),
+		)
 
 		if ready && t._headers == nil && t._status == 0 && !h3_tunnel_head(t) {
 			sync.unlock(&p._mutex)
@@ -1231,7 +1246,9 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 		if ready {
 			stream := http3.client_connect_stream(t._connect)
 			readiness = h3_client_tunnel_readiness(t)
-			ended = readiness.cancelled || stream.fin_sent && readiness.remote_fin && readiness.readable == 0
+			ended =
+				readiness.cancelled ||
+				stream.fin_sent && readiness.remote_fin && readiness.readable == 0
 			if code, reset := stream.reset_code.?; reset && !t._reset_sent {
 				// The capsule kept the peer's reset code on the stream.
 				t._failure.peer_code = code
@@ -1658,10 +1675,17 @@ H3_Target :: struct {
 // that fails, or finds no certificate, fails that dial with .Invalid_Config
 // and the store's error as cause (docs/errors.md row 16), as the TCP dial
 // fails through the TLS capsule, and the next dial tries the store again.
-h3_target_init :: proc(target: ^H3_Target, p: ^H3_Pool, r: ^Runtime, dial: Dial_Config) -> (Error, TLS_Error) {
-	if dial.deadline == {} || !deadline_valid(r, dial.deadline) || dial.port <= 0 || dial.port > 65535 || dial.host == "" {
-		return General_Error.Invalid_Config, nil
-	}
+h3_target_init :: proc(
+	target: ^H3_Target,
+	p: ^H3_Pool,
+	r: ^Runtime,
+	dial: Dial_Config,
+) -> (Error, TLS_Error) {
+	if dial.deadline == {} { return General_Error.Invalid_Config, nil }
+	if !deadline_valid(r, dial.deadline) { return General_Error.Invalid_Config, nil }
+	if dial.port <= 0 { return General_Error.Invalid_Config, nil }
+	if dial.port > 65535 { return General_Error.Invalid_Config, nil }
+	if dial.host == "" { return General_Error.Invalid_Config, nil }
 
 	settings := dial.tls.? or_else Dial_TLS{}
 	name := settings.server_name if settings.server_name != "" else dial.host
@@ -1720,7 +1744,13 @@ h3_target_fields :: proc(
 ) -> http.Error {
 	headers: [H3_REQUEST_FIELDS]http.Header
 	scratch: [H3_REQUEST_NAMES]u8
-	count, error := http.request_fields(request, scratch[:], headers[:H3_REQUEST_FIELDS - 1], content_length, protocol)
+	count, error := http.request_fields(
+		request,
+		scratch[:],
+		headers[:H3_REQUEST_FIELDS - 1],
+		content_length,
+		protocol,
+	)
 
 	if error != nil {
 		return error
@@ -1790,7 +1820,10 @@ h3_target_fields :: proc(
 			fields[regular] = {
 				name          = name,
 				value         = value,
-				never_indexed = name == "authorization" || name == "proxy-authorization" || name == "cookie",
+				never_indexed =
+					name == "authorization" ||
+					name == "proxy-authorization" ||
+					name == "cookie",
 			}
 
 			regular += 1
@@ -1823,7 +1856,11 @@ h3_target_free :: proc(target: ^H3_Target, allocator: mem.Allocator) {
 }
 
 // The exchange's fields; the length the capsule announces (-1: none).
-h3_exchange_fields :: proc(x: ^H3_Exchange, request: http.Request, content_length: i64) -> (i64, http.Error) {
+h3_exchange_fields :: proc(
+	x: ^H3_Exchange,
+	request: http.Request,
+	content_length: i64,
+) -> (i64, http.Error) {
 	// A caller's accept-encoding is sent as given and turns decoding off for
 	// the exchange; a Range request offers identity alone (h2_request_accept).
 	caller_accept, ranged := http.request_coding_fields(request.headers)
@@ -1921,7 +1958,12 @@ h3_exchange_check :: proc(x: ^H3_Exchange) -> Error {
 }
 
 // Records the exchange's first failure.
-h3_exchange_fail :: proc(x: ^H3_Exchange, error: Error, client: http3.Client_Error, peer_code: u64 = 0) {
+h3_exchange_fail :: proc(
+	x: ^H3_Exchange,
+	error: Error,
+	client: http3.Client_Error,
+	peer_code: u64 = 0,
+) {
 	if x._error == nil {
 		x._error = error
 		x._failure.client = client
@@ -2022,9 +2064,11 @@ h3_exchange_on_head :: proc(x: ^H3_Exchange, c: ^http3.Client, status: int) {
 	decode := x._pool._config.decode
 	// A 206 carries a range of the coded representation, which cannot be
 	// decoded on its own (RFC 9110 section 15.3.7): it passes through.
-	if decode == {} || x._decode_off || status == 206 || !http.response_body_allowed(status, method) || !h2_one_content_encoding(headers) {
-		return
-	}
+	if decode == {} { return }
+	if x._decode_off { return }
+	if status == 206 { return }
+	if !http.response_body_allowed(status, method) { return }
+	if !h2_one_content_encoding(headers) { return }
 
 	for header in headers {
 		if header.name != "content-encoding" {
@@ -2237,7 +2281,12 @@ h3_sink_write :: proc(data: rawptr, chunk: []u8, final: bool) -> (int, http3.Bod
 }
 
 // Dups the lane's socket for task to wait on.
-h3_watch_open :: proc(watch: ^Datagram_Socket, watched: ^bool, task: ^Task, c: ^http3.Client) -> Error {
+h3_watch_open :: proc(
+	watch: ^Datagram_Socket,
+	watched: ^bool,
+	task: ^Task,
+	c: ^http3.Client,
+) -> Error {
 	socket, ok := http3.client_socket(c)
 
 	if !ok {

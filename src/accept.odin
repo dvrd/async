@@ -85,7 +85,13 @@ accept_tcp :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Stream_Confi
 // owns socket and has on_cancel set. deadline bounds the handshake (zero: only
 // handshake_timeout). On success the Stream owns socket; on failure the socket
 // is still the caller's.
-accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept_TLS_Config, deadline: Deadline = {}) -> Error {
+accept_tls_begin :: proc(
+	s: ^Stream,
+	task: ^Task,
+	socket: Socket,
+	config: Accept_TLS_Config,
+	deadline: Deadline = {},
+) -> Error {
 	if error := stream_begin_check(s, task); error != nil {
 		return error
 	}
@@ -93,9 +99,14 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	r := task.runtime
 	settings, valid := stream_config(r, config.stream)
 
-	if !valid || len(config.certificates) == 0 && config.get_certificate == nil || task.on_cancel == nil || !deadline_valid(r, deadline) {
+	if !valid { return General_Error.Invalid_Config }
+
+	if len(config.certificates) == 0 && config.get_certificate == nil {
 		return General_Error.Invalid_Config
 	}
+
+	if task.on_cancel == nil { return General_Error.Invalid_Config }
+	if !deadline_valid(r, deadline) { return General_Error.Invalid_Config }
 
 	if config.handshake_timeout < 0 { return General_Error.Invalid_Config }
 	if config.close_timeout < 0 { return General_Error.Invalid_Config }
@@ -138,10 +149,16 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 		certificates = config.certificates,
 		get_certificate = config.get_certificate,
 		get_certificate_user = config.get_certificate_user,
-		handshake_timeout = accept_default(config.handshake_timeout, ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT),
+		handshake_timeout = accept_default(
+			config.handshake_timeout,
+			ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT,
+		),
 		close_timeout = accept_default(config.close_timeout, ACCEPT_DEFAULT_CLOSE_TIMEOUT),
 		max_owned_bytes = accept_default(config.max_owned_bytes, ACCEPT_DEFAULT_MAX_OWNED_BYTES),
-		max_handshake_records = accept_default(config.max_handshake_records, ACCEPT_DEFAULT_HANDSHAKE_RECORDS),
+		max_handshake_records = accept_default(
+			config.max_handshake_records,
+			ACCEPT_DEFAULT_HANDSHAKE_RECORDS,
+		),
 		parameters = { next_protos = config.next_protos, require_alpn = config.require_alpn },
 		handshake = { client_auth = config.client_auth, tickets = config.tickets },
 	}
@@ -179,7 +196,11 @@ accept_tls_begin :: proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept
 	}
 
 	b.executor._input_first = true
-	if failure := tls_api.server_async_handshake(t.server, &t.server_handshake, connection_wall_budget(&b.executor));
+	if failure := tls_api.server_async_handshake(
+		t.server,
+		&t.server_handshake,
+		connection_wall_budget(&b.executor),
+	);
 	   failure != nil {
 		return stream_unwind(s, stream_tls_error(s, failure), failure)
 	}

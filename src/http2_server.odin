@@ -7,8 +7,8 @@ package async
 // needs, so an idle connection costs nothing until a byte, a deadline or a
 // wake arrives.
 //
-// Saba's driver polled every 1 ms because its per-request pseudo-tasks could not be woken. Here every wake
-// targets the connection's own task.
+// Saba's driver polled every 1 ms because its per-request pseudo-tasks could not be woken. Here
+// every wake targets the connection's own task.
 //
 // Lifetime, for one connection:
 //
@@ -952,7 +952,16 @@ h2_respond :: proc(s: ^H2_Server, id: H2_Stream_Id, x: ^Exchange_Body) -> Error 
 // or a size past d.limits.header_list_bytes. Nothing is kept: the output
 // path builds the section again.
 h2_response_head_check :: proc(d: ^H2_Driver, head: http.Response_Head, method: string) -> Error {
-	fields, fits := h2_response_fields(d.fields, d.names, head.status, head.headers, head.content_length, true, method, true)
+	fields, fits := h2_response_fields(
+		d.fields,
+		d.names,
+		head.status,
+		head.headers,
+		head.content_length,
+		true,
+		method,
+		true,
+	)
 
 	if !fits {
 		return .Capacity
@@ -1010,7 +1019,11 @@ h2_respond_trailers :: proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.He
 	copied, storage, ok := h2_headers_clone(trailers, st.request.allocator)
 
 	if !ok {
-		refused, refusal := allocation_failure_budget(st.request.allocator, .Out_Of_Memory, rejected)
+		refused, refusal := allocation_failure_budget(
+			st.request.allocator,
+			.Out_Of_Memory,
+			rejected,
+		)
 
 		if refusal != .None {
 			s._driver.budget_failure = refusal
@@ -1031,7 +1044,13 @@ h2_respond_trailers :: proc(s: ^H2_Server, id: H2_Stream_Id, trailers: []http.He
 // an extended CONNECT, or one already answered, is .Wrong_Phase; a status
 // outside 200-299 .Invalid_Config (answer those with h2_respond). .Pending:
 // the engine cannot take the head right now; the handler runs again shortly.
-h2_tunnel_accept :: proc(s: ^H2_Server, id: H2_Stream_Id, status: int, headers: []http.Header, out: ^H2_Tunnel) -> Error {
+h2_tunnel_accept :: proc(
+	s: ^H2_Server,
+	id: H2_Stream_Id,
+	status: int,
+	headers: []http.Header,
+	out: ^H2_Tunnel,
+) -> Error {
 	st, error := h2_server_stream(s, id)
 
 	if error != nil {
@@ -1115,7 +1134,9 @@ h2_tunnel_read :: proc(t: ^H2_Tunnel, buffer: []u8) -> (int, Error) {
 		return n, {}
 	}
 
-	if state.reset_sent || (state.closed && h2_input_bytes(state.driver, &state.input) == 0 && !state.input.end) {
+	if state.reset_sent { return 0, .Handle_Closed }
+
+	if (state.closed && h2_input_bytes(state.driver, &state.input) == 0 && !state.input.end) {
 		return 0, .Handle_Closed
 	}
 
@@ -1523,7 +1544,13 @@ H2_Tunnel_State :: struct {
 	wake_at:                                    Deadline,
 }
 
-h2_driver_init :: proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_Driver_Config, hooks: H2_Driver_Hooks) -> Error {
+h2_driver_init :: proc(
+	d: ^H2_Driver,
+	task: ^Task,
+	stream: ^Stream,
+	config: H2_Driver_Config,
+	hooks: H2_Driver_Hooks,
+) -> Error {
 	allocator := config.allocator
 	d^ = {
 		role             = config.role,
@@ -1664,7 +1691,10 @@ h2_limits_send_pool_valid :: proc(limits: H2_Limits) -> bool {
 // The stream limit a connection's budget allows: the child's with nonzero
 // limits, else the scope's own. managed is false for an unmanaged scope; ok
 // is false when the scope cannot be read.
-h2_scope_streams :: proc(scope: Budget_Scope, limits: Budget_Limits) -> (streams: u64, managed: bool, ok: bool) {
+h2_scope_streams :: proc(
+	scope: Budget_Scope,
+	limits: Budget_Limits,
+) -> (streams: u64, managed: bool, ok: bool) {
 	if !budget.managed(scope) {
 		return 0, false, true
 	}
@@ -1691,7 +1721,8 @@ h2_driver_fatal :: proc(error: http2.Error) -> bool {
 		switch cause {
 		case .None, .Limit_Exceeded, .Closed, .Header_Section_Oversized:
 			return false
-		case .Invalid_Config, .Invalid_State, .Invalid_Input, .Destination_Undersized, .Overlapping_Buffers:
+		case .Invalid_Config, .Invalid_State, .Invalid_Input, .Destination_Undersized,
+			.Overlapping_Buffers:
 			return true
 		}
 	case http2.Error_Code:
@@ -2061,7 +2092,10 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 
 	if h2_driver_fatal(flushed.error) || h2_driver_fatal(life.error) {
 		d.failed = true
-		h2_driver_record(d, h2_terminal_error(flushed.error if flushed.error != nil else life.error))
+		h2_driver_record(
+			d,
+			h2_terminal_error(flushed.error if flushed.error != nil else life.error),
+		)
 	}
 
 	if flushed.status == .Yield || life.status == .Yield {
@@ -2090,7 +2124,9 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 // the rest of a frame alone. A stream holds at most two chunks, and only while
 // the pool keeps room for every active stream's first.
 h2_output_room :: proc(output: http2.Stream_Output) -> bool {
-	return output.chunks == 0 && !output.end && (output.frames == 0 || output.frames == 1 && output.lookahead)
+	return output.chunks == 0 &&
+		!output.end &&
+		(output.frames == 0 || output.frames == 1 && output.lookahead)
 }
 
 // h2_output_room, and the send pool has room for the chunk now: what a
@@ -2313,7 +2349,9 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 		}
 	}
 
-	if d.close_deadline == {} && !streams && (d.shutdown || d.failed || deadline_expired(d.runtime, d.idle_deadline)) {
+	if d.close_deadline == {} &&
+	   !streams &&
+	   (d.shutdown || d.failed || deadline_expired(d.runtime, d.idle_deadline)) {
 		d.close_deadline = deadline_after(d.runtime, d.close_timeout)
 		progress = true
 	}
@@ -2640,7 +2678,11 @@ h2_input_discard :: proc(d: ^H2_Driver, input: ^H2_Input) {
 // ---------------------------------------------------------------------------
 // Tunnels (RFC 8441), lifted from Saba's h2_upgrade_* (core/http2.odin:856-1463).
 
-h2_tunnel_create :: proc(d: ^H2_Driver, handle: http2.Stream_Handle, owner: rawptr) -> (^H2_Tunnel_State, bool) {
+h2_tunnel_create :: proc(
+	d: ^H2_Driver,
+	handle: http2.Stream_Handle,
+	owner: rawptr,
+) -> (^H2_Tunnel_State, bool) {
 	slot := -1
 
 	for state, i in d.tunnels {
@@ -2740,7 +2782,11 @@ h2_tunnel_server_draining :: proc(t: ^H2_Tunnel) -> bool {
 }
 
 // A tunnel's events (Saba 325-333, 361-392).
-h2_tunnel_event :: proc(d: ^H2_Driver, state: ^H2_Tunnel_State, view: http2.Event_View) -> H2_Event_Outcome {
+h2_tunnel_event :: proc(
+	d: ^H2_Driver,
+	state: ^H2_Tunnel_State,
+	view: http2.Event_View,
+) -> H2_Event_Outcome {
 	#partial switch value in view.payload {
 	case http2.Data_Event:
 		if state.closed {
@@ -2762,9 +2808,11 @@ h2_tunnel_event :: proc(d: ^H2_Driver, state: ^H2_Tunnel_State, view: http2.Even
 }
 
 h2_tunnel_room :: proc(state: ^H2_Tunnel_State) -> int {
-	if state.closed || state.fin_sent || state.reset_sent || state.remote_reset || state.head_pending {
-		return 0
-	}
+	if state.closed { return 0 }
+	if state.fin_sent { return 0 }
+	if state.reset_sent { return 0 }
+	if state.remote_reset { return 0 }
+	if state.head_pending { return 0 }
 
 	output, ok := http2.connection_stream_output(&state.driver.engine, state.handle)
 
@@ -2945,7 +2993,10 @@ h2_server_config_resolve :: proc(config: H2_Server_Config) -> (H2_Server_Config,
 		}
 
 		limits.body_chunks = max(8, 2 * limits.streams)
-		limits.retained_body_bytes = max(64 * mem.Kilobyte, 2 * limits.streams * limits.frame_payload_bytes)
+		limits.retained_body_bytes = max(
+			64 * mem.Kilobyte,
+			2 * limits.streams * limits.frame_payload_bytes,
+		)
 	}
 
 	if http2.limits_validate(limits) != nil || !h2_limits_send_pool_valid(limits) {
@@ -3029,7 +3080,8 @@ h2_server_rated :: proc(owner: rawptr) -> bool {
 			continue
 		}
 
-		if output, ok := http2.connection_stream_output(&d.engine, st.handle); ok && output.frames > 0 {
+		if output, ok := http2.connection_stream_output(&d.engine, st.handle);
+		   ok && output.frames > 0 {
 			return true
 		}
 	}
@@ -3048,7 +3100,8 @@ h2_server_busy :: proc(owner: rawptr) -> bool {
 			continue
 		}
 
-		if pending, ok := http2.connection_stream_output_pending(&d.engine, st.handle); ok && pending {
+		if pending, ok := http2.connection_stream_output_pending(&d.engine, st.handle);
+		   ok && pending {
 			return true
 		}
 
@@ -3091,7 +3144,8 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 				h2_driver_remember(d, value.stream)
 			}
 		case .Trailers:
-			if st := h2_server_find(s, value.stream); st != nil && !st.request.closed && value.oversized {
+			if st := h2_server_find(s, value.stream);
+			   st != nil && !st.request.closed && value.oversized {
 				h2_server_trailers_oversized(s, st)
 			} else if st != nil && !st.request.closed && st.request.trailers == nil {
 				rejected := budget_rejections(st.request.allocator)
@@ -3099,7 +3153,11 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 				if !h2_server_trailers(st, value.summary.fields) {
 					_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
 					refusal: budget.Scope_Error
-					st.reason, refusal = allocation_failure_budget(st.request.allocator, .Out_Of_Memory, rejected)
+					st.reason, refusal = allocation_failure_budget(
+						st.request.allocator,
+						.Out_Of_Memory,
+						rejected,
+					)
 					if refusal != .None {
 						d.budget_failure = refusal
 					}
@@ -3232,7 +3290,10 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 
 	st.input.end = event.end_stream
 	st.expects_continue =
-		!s._config.no_continue && !event.end_stream && st.request.protocol == "" && h2_expects_continue(st.request.headers)
+		!s._config.no_continue &&
+			!event.end_stream &&
+			st.request.protocol == "" &&
+			h2_expects_continue(st.request.headers)
 	st.dirty = true
 	st.deadline = h2_server_stream_deadline(s, st)
 	if event.oversized {
@@ -3249,7 +3310,8 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 		// servers answer it; the handler never sees it.
 		st.unhandled, st.answer = true, 501
 		h2_server_oversized(s, st)
-	} else if st.request.content_length > s._config.max_request_body_bytes && st.request.protocol == "" {
+	} else if st.request.content_length > s._config.max_request_body_bytes &&
+	          st.request.protocol == "" {
 		// Answered 413 by h2_server_output; the handler never sees it.
 		st.unhandled = true
 		h2_server_oversized(s, st)
@@ -3430,7 +3492,13 @@ h2_server_copy_request :: proc(st: ^H2_Server_Stream, summary: http2.Header_Summ
 		bytes += len("cookie") + joined
 	}
 
-	pseudo := [5]string{ summary.method, summary.scheme, summary.authority, summary.path, summary.protocol }
+	pseudo := [5]string{
+		summary.method,
+		summary.scheme,
+		summary.authority,
+		summary.path,
+		summary.protocol,
+	}
 
 	for value in pseudo {
 		bytes += len(value)
@@ -3546,7 +3614,10 @@ h2_server_trailers :: proc(st: ^H2_Server_Stream, fields: []hpack.Field) -> bool
 }
 
 // A copy of headers in one block from allocator.
-h2_headers_clone :: proc(headers: []http.Header, allocator: mem.Allocator) -> ([]http.Header, []u8, bool) {
+h2_headers_clone :: proc(
+	headers: []http.Header,
+	allocator: mem.Allocator,
+) -> ([]http.Header, []u8, bool) {
 	if len(headers) == 0 {
 		return nil, nil, true
 	}
@@ -3884,7 +3955,10 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 		fixed := st.deadline_set && st.deadline == st.deadline_fixed
 		rechecked := false
 
-		if st.deadline != {} && st.deadline != st.deadline_checked && !fixed && deadline_expired(d.runtime, st.deadline) {
+		if st.deadline != {} &&
+		   st.deadline != st.deadline_checked &&
+		   !fixed &&
+		   deadline_expired(d.runtime, st.deadline) {
 			// Input before timers, as nginx orders them: a deadline that
 			// passed while the task was not running, when the client's
 			// credit or body may already have come, is judged once more on
@@ -3922,7 +3996,8 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 			progress = true
 		}
 
-		if !rechecked && st.deadline != {} && deadline_expired(d.runtime, st.deadline) || !h2_server_body_rate(s, st) {
+		if !rechecked && st.deadline != {} && deadline_expired(d.runtime, st.deadline) ||
+		   !h2_server_body_rate(s, st) {
 			_ = http2.connection_reset(&d.engine, st.handle, .Cancel)
 			st.reason = .Deadline_Exceeded
 			h2_server_close(s, st, true)
@@ -4037,7 +4112,16 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		// the handler's answer; the branch above then resets with NO_ERROR
 		// while the client still sends.
 		status := st.answer if st.answer != 0 else 413
-		fields, built := h2_response_fields(d.fields, d.names, status, nil, 0, true, st.request.method, true)
+		fields, built := h2_response_fields(
+			d.fields,
+			d.names,
+			status,
+			nil,
+			0,
+			true,
+			st.request.method,
+			true,
+		)
 		sent: http2.Error = .Invalid_State
 		if built {
 			sent = http2.connection_send_headers(&d.engine, st.handle, fields, true)
@@ -4088,7 +4172,16 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 			return false
 		}
 
-		fields, built := h2_response_fields(d.fields, d.names, head.status, head.headers, head.content_length, true, method, true)
+		fields, built := h2_response_fields(
+			d.fields,
+			d.names,
+			head.status,
+			head.headers,
+			head.content_length,
+			true,
+			method,
+			true,
+		)
 
 		if !built {
 			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
@@ -4155,7 +4248,10 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		// with it, and does not close the connection while a separate empty
 		// DATA FIN still waits to be written, which would end the request
 		// reset though its response arrived.
-		last := x.state == .Finishing && len(st.response_trailers) == 0 && st.sent + i64(amount) == x.produced_bytes
+		last :=
+			x.state == .Finishing &&
+			len(st.response_trailers) == 0 &&
+			st.sent + i64(amount) == x.produced_bytes
 		sent := http2.connection_send_data(&d.engine, st.handle, &chunk, last)
 
 		if sent != nil {
@@ -4499,7 +4595,9 @@ h2_server_close_step :: proc(s: ^H2_Server) -> (result: Resume_Result, finished:
 		}
 	}
 
-	if d.stream_closed && (d.stream_settled || stream_quiescent(d.stream)) && !h2_server_any_request(s) {
+	if d.stream_closed &&
+	   (d.stream_settled || stream_quiescent(d.stream)) &&
+	   !h2_server_any_request(s) {
 		h2_server_publish_stats(s)
 		return .Done, true
 	}
@@ -4596,7 +4694,10 @@ h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	connection_room := max(1, min(frame, rate, receive.connection_size / 4))
 	// A client that asked for 100 (Continue) waits for it, which the
 	// handler's first read sends: until then the body is not wanted.
-	room := !st.expects_continue && receive.window >= stream_room && receive.connection_window >= connection_room
+	room :=
+		!st.expects_continue &&
+		receive.window >= stream_room &&
+		receive.connection_window >= connection_room
 	now := deadline_after(d.runtime, 0).at
 	http.rate_tick(&st.rate, now, room)
 	http.rate_pay(&st.rate, st.received - st.rate_received)

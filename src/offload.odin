@@ -146,7 +146,11 @@ offload_blocking_forbidden :: proc() -> bool {
 
 // Configure fixed workers and retained-job slots before accepting requests.
 // Creation and joining never run on a network/pool worker or pool callback.
-offload_init_scoped :: proc(p: ^Offload_Pool, config: Offload_Config, resources: budget.Scope) -> Error {
+offload_init_scoped :: proc(
+	p: ^Offload_Pool,
+	config: Offload_Config,
+	resources: budget.Scope,
+) -> Error {
 	if offload_blocking_forbidden() {
 		return .Would_Deadlock
 	}
@@ -555,7 +559,8 @@ offload_finish_work :: proc(p: ^Offload_Pool, index: int, generation: u64, succe
 	offload_resource_phase(slot, .Held)
 
 	if slot.outcome == .Pending {
-		slot.outcome = .Expired if offload_expired(slot.deadline) else (.Succeeded if success else .Failed)
+		slot.outcome =
+			.Expired if offload_expired(slot.deadline) else (.Succeeded if success else .Failed)
 	}
 
 	notice, needed := offload_prepare_notice_locked(p, slot)
@@ -571,7 +576,12 @@ offload_finish_work :: proc(p: ^Offload_Pool, index: int, generation: u64, succe
 // must belong to the work owner, never to this per-call temporary arena.
 // binding is the job's charged allocator (offload_bind_resources), released
 // here once run returns; zero for an unmanaged job.
-offload_run_work :: proc(p: ^Offload_Pool, work: Offload_Work, binding: budget.Binding, ctx: Offload_Work_Context) -> bool {
+offload_run_work :: proc(
+	p: ^Offload_Pool,
+	work: Offload_Work,
+	binding: budget.Binding,
+	ctx: Offload_Work_Context,
+) -> bool {
 	backing := p._allocator
 	binding := binding
 
@@ -724,16 +734,20 @@ offload_cancelled :: proc(ctx: Offload_Work_Context) -> bool {
 offload_lookup_locked :: proc(handle: Offload_Handle) -> (^Offload_Slot, bool) {
 	p := handle._pool
 
-	if p._epoch != handle._epoch || handle._generation == 0 || handle._index < 0 || handle._index >= len(p._slots) {
-		return nil, false
-	}
+	if p._epoch != handle._epoch { return nil, false }
+	if handle._generation == 0 { return nil, false }
+	if handle._index < 0 { return nil, false }
+	if handle._index >= len(p._slots) { return nil, false }
 
 	slot := &p._slots[handle._index]
 
 	return slot, slot.live && slot.leased && slot.generation == handle._generation
 }
 
-offload_prepare_notice_locked :: proc(p: ^Offload_Pool, slot: ^Offload_Slot) -> (Offload_Notification, bool) {
+offload_prepare_notice_locked :: proc(
+	p: ^Offload_Pool,
+	slot: ^Offload_Slot,
+) -> (Offload_Notification, bool) {
 	if slot.outcome == .Pending || slot.notified {
 		return {}, false
 	}
@@ -749,7 +763,12 @@ offload_prepare_notice_locked :: proc(p: ^Offload_Pool, slot: ^Offload_Slot) -> 
 	return slot.notification, true
 }
 
-offload_deliver_notice :: proc(p: ^Offload_Pool, index: int, generation: u64, notice: Offload_Notification) {
+offload_deliver_notice :: proc(
+	p: ^Offload_Pool,
+	index: int,
+	generation: u64,
+	notice: Offload_Notification,
+) {
 	previous := _callback_pool
 	_callback_pool = p
 	notice.wake(notice.data) // May offload_release its handle; slot/data remain retained here.
@@ -833,7 +852,11 @@ offload_scope_managed :: proc(scope: budget.Scope) -> bool {
 	return budget.same_scope(scope, scope)
 }
 
-offload_admit_resources :: proc(p: ^Offload_Pool, requested: budget.Scope, bytes: u64) -> (budget.Lease, Error) {
+offload_admit_resources :: proc(
+	p: ^Offload_Pool,
+	requested: budget.Scope,
+	bytes: u64,
+) -> (budget.Lease, Error) {
 	scope := requested
 
 	if !offload_scope_managed(scope) {
@@ -932,6 +955,11 @@ offload_init :: proc(p: ^Offload_Pool, config: Offload_Config) -> Error {
 	return offload_init_scoped(p, config, {})
 }
 
-offload_submit :: proc(p: ^Offload_Pool, work: ^Offload_Work, notification: ^Offload_Notification = nil, deadline: time.Tick = {}) -> (Offload_Handle, Error) {
+offload_submit :: proc(
+	p: ^Offload_Pool,
+	work: ^Offload_Work,
+	notification: ^Offload_Notification = nil,
+	deadline: time.Tick = {},
+) -> (Offload_Handle, Error) {
 	return offload_submit_scoped(p, work, notification, deadline)
 }

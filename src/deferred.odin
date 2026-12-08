@@ -101,7 +101,8 @@ deferred_producer_complete :: proc(p: ^Deferred_Producer) -> bool {
 		return false
 	}
 
-	if _, first := intrinsics.atomic_compare_exchange_strong(&p._state.completed, false, true); !first {
+	if _, first := intrinsics.atomic_compare_exchange_strong(&p._state.completed, false, true);
+	   !first {
 		return false
 	}
 

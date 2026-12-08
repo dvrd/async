@@ -21,7 +21,8 @@ package async
 //
 // The session follows Saba's (its config, resume, wait, read, write, send and
 // close steps and an Upgrade_IO that already ran one session over three
-// transports); the frame parsing follows surf's, without its executor. Routing, policy and application callbacks stay the caller's.
+// transports); the frame parsing follows surf's, without its executor. Routing, policy and
+// application callbacks stay the caller's.
 
 import "core:crypto"
 import "core:mem"
@@ -647,7 +648,8 @@ ws_session_message_send :: proc(s: ^WS_Session, kind: WS_Message_Kind, payload: 
 	}
 
 	copy(copied, payload)
-	if _, appended := append(&s._outputs, WS_Output{ kind = kind, payload = copied }); appended != nil {
+	if _, appended := append(&s._outputs, WS_Output{ kind = kind, payload = copied });
+	   appended != nil {
 		delete(copied, s._allocator)
 		return ws_allocation_failure(s, appended, rejected)
 	}
@@ -1002,7 +1004,11 @@ ws_session_bind_ops :: proc(
 		return allocation
 	}
 
-	wire, refused := make([]u8, s._config.max_frame_bytes + websocket.MAX_FRAME_HEADER_SIZE, allocator)
+	wire, refused := make(
+		[]u8,
+		s._config.max_frame_bytes + websocket.MAX_FRAME_HEADER_SIZE,
+		allocator,
+	)
 
 	if refused != nil {
 		delete(input, allocator)
@@ -1046,7 +1052,9 @@ ws_advance :: proc(s: ^WS_Session) -> bool {
 			progress = true
 		}
 
-		if s._phase == .Closing && s._close_sent && (s._close_received || s._read_stop || s._read_end) {
+		if s._phase == .Closing &&
+		   s._close_sent &&
+		   (s._close_received || s._read_stop || s._read_end) {
 			ws_teardown_begin(s, false)
 			progress = true
 		}
@@ -1075,7 +1083,10 @@ ws_check_deadlines :: proc(s: ^WS_Session) -> bool {
 		return true
 	}
 
-	if s._phase == .Closing && s._close_sent && !s._close_received && deadline_expired(r, s._close_deadline) {
+	if s._phase == .Closing &&
+	   s._close_sent &&
+	   !s._close_received &&
+	   deadline_expired(r, s._close_deadline) {
 		// The peer's Close did not come after ours.
 		ws_fail(s, .Timeout, .Deadline_Exceeded)
 		return true
@@ -1174,7 +1185,10 @@ ws_read_pump :: proc(s: ^WS_Session) -> bool {
 				s._frame_deadline = deadline_after(s._runtime, s._config.frame_timeout)
 			}
 
-			header, consumed, failure := websocket.frame_header_decode(available, s._role == .Server)
+			header, consumed, failure := websocket.frame_header_decode(
+				available,
+				s._role == .Server,
+			)
 
 			if failure == .Header_Incomplete {
 				if !ws_fill(s) {
@@ -1326,7 +1340,12 @@ ws_frame_begin :: proc(s: ^WS_Session, header: websocket.Frame_Header) -> bool {
 		}
 
 		rejected := budget_rejections(s._allocator)
-		dst, failure := websocket.message_prepare(&s._message, header, s._config.max_message_bytes, s._allocator)
+		dst, failure := websocket.message_prepare(
+			&s._message,
+			header,
+			s._config.max_message_bytes,
+			s._allocator,
+		)
 
 		if failure != nil {
 			s._close.message = failure
@@ -1450,7 +1469,9 @@ ws_peer_close :: proc(s: ^WS_Session, payload: []u8) {
 ws_protocol_close :: proc(s: ^WS_Session, code: u16, reason: WS_Close_Reason) {
 	wire := websocket.close_code_for_version(code, s._version)
 
-	if s._close.reason == .None || s._close.reason == .Peer_Close || s._close.reason == .Local_Close {
+	if s._close.reason == .None ||
+	   s._close.reason == .Peer_Close ||
+	   s._close.reason == .Local_Close {
 		s._close.reason = reason
 	}
 
@@ -1493,7 +1514,9 @@ ws_fail :: proc(s: ^WS_Session, reason: WS_Close_Reason, error: Error) {
 		return
 	}
 
-	if s._close.reason == .None || s._close.reason == .Peer_Close || s._close.reason == .Local_Close {
+	if s._close.reason == .None ||
+	   s._close.reason == .Peer_Close ||
+	   s._close.reason == .Local_Close {
 		s._close.reason = reason
 	}
 
@@ -1612,14 +1635,26 @@ ws_next_frame :: proc(s: ^WS_Session) -> bool {
 	}
 
 	final := output.offset + count == len(output.payload)
-	ws_encode(s, final, opcode, output.payload[output.offset:][:count], .Final if final else .Fragment)
+	ws_encode(
+		s,
+		final,
+		opcode,
+		output.payload[output.offset:][:count],
+		.Final if final else .Fragment,
+	)
 	output.offset += count
 
 	return true
 }
 
 // Frames payload into _wire, masked with a fresh key for a client.
-ws_encode :: proc(s: ^WS_Session, fin: bool, opcode: websocket.Opcode, payload: []u8, what: WS_Wire) {
+ws_encode :: proc(
+	s: ^WS_Session,
+	fin: bool,
+	opcode: websocket.Opcode,
+	payload: []u8,
+	what: WS_Wire,
+) {
 	mask: [4]u8
 	masked := s._role == .Client
 
@@ -1987,7 +2022,8 @@ ws_session_bind_h2 :: proc(s: ^WS_Session, t: H2_Tunnel) -> Error {
 	s._tunnel, s._h2 = t, t
 	if client {
 		s._h2_exchange = cast(^H2_Exchange)state.owner
-		if bound := ws_session_bind_ops(s, WS_H2_CLIENT_OPS, nil, d.runtime, .H2_Client, nil); bound != nil {
+		if bound := ws_session_bind_ops(s, WS_H2_CLIENT_OPS, nil, d.runtime, .H2_Client, nil);
+		   bound != nil {
 			return bound
 		}
 
@@ -1995,7 +2031,8 @@ ws_session_bind_h2 :: proc(s: ^WS_Session, t: H2_Tunnel) -> Error {
 		return {}
 	}
 
-	if bound := ws_session_bind_ops(s, WS_H2_SERVER_OPS, nil, d.runtime, .H2_Server, nil); bound != nil {
+	if bound := ws_session_bind_ops(s, WS_H2_SERVER_OPS, nil, d.runtime, .H2_Server, nil);
+	   bound != nil {
 		return bound
 	}
 
@@ -2018,9 +2055,9 @@ ws_h2_step :: proc(t: ^H2_Tunnel, user: rawptr) -> Resume_Result {
 }
 
 ws_h2_client :: proc(s: ^WS_Session) -> ^H2_Client {
-	if s._transport != .H2_Client || s._h2_exchange == nil || s._h2_exchange._self != s._h2_exchange {
-		return nil
-	}
+	if s._transport != .H2_Client { return nil }
+	if s._h2_exchange == nil { return nil }
+	if s._h2_exchange._self != s._h2_exchange { return nil }
 
 	return s._h2_exchange._client
 }
@@ -2077,7 +2114,13 @@ ws_open_step :: proc(s: ^WS_Session) -> bool {
 		return true
 	}
 
-	upgrade, failure := websocket.upgrade_response_headers_validate(status, headers, s._key, s._offered, true)
+	upgrade, failure := websocket.upgrade_response_headers_validate(
+		status,
+		headers,
+		s._key,
+		s._offered,
+		true,
+	)
 
 	if failure != .None {
 		s._close.reason = .Refused
@@ -2186,7 +2229,15 @@ ws_session_bind_h3_server :: proc(s: ^WS_Session, t: H3_Server_Tunnel) -> Error 
 	}
 
 	s._tunnel, s._h3s = t, t
-	if bound := ws_session_bind_ops(s, WS_H3_SERVER_OPS, nil, rec.listener._runtime, .H3_Server, nil); bound != nil {
+	if bound := ws_session_bind_ops(
+		s,
+		WS_H3_SERVER_OPS,
+		nil,
+		rec.listener._runtime,
+		.H3_Server,
+		nil,
+	);
+	   bound != nil {
 		return bound
 	}
 
@@ -2209,7 +2260,8 @@ ws_session_bind_h3_client :: proc(s: ^WS_Session, t: ^H3_Client_Tunnel) -> Error
 	}
 
 	s._tunnel, s._h3c = t, t
-	if bound := ws_session_bind_ops(s, WS_H3_CLIENT_OPS, nil, t._runtime, .H3_Client, nil); bound != nil {
+	if bound := ws_session_bind_ops(s, WS_H3_CLIENT_OPS, nil, t._runtime, .H3_Client, nil);
+	   bound != nil {
 		return bound
 	}
 
@@ -2365,7 +2417,12 @@ ws_accept_h1 :: proc(
 	}
 
 	offered: [websocket.MAX_SUBPROTOCOLS]string
-	upgrade, failure := websocket.upgrade_request_validate(request.method, request.version, request.headers, offered[:])
+	upgrade, failure := websocket.upgrade_request_validate(
+		request.method,
+		request.version,
+		request.headers,
+		offered[:],
+	)
 
 	if failure == .None && request.content_length != 0 {
 		failure = .Unexpected_Field
@@ -2568,7 +2625,10 @@ ws_refusal :: proc(failure: websocket.Upgrade_Error, extended: bool) -> WS_Refus
 
 // Origin and subprotocol policy: the selected
 // subprotocol, or a refusal.
-ws_policy_apply :: proc(policy: WS_Accept_Policy, upgrade: websocket.Upgrade_Request) -> (string, WS_Refusal) {
+ws_policy_apply :: proc(
+	policy: WS_Accept_Policy,
+	upgrade: websocket.Upgrade_Request,
+) -> (string, WS_Refusal) {
 	if upgrade.has_origin && (policy.origin == nil || !policy.origin(upgrade.origin, policy.user)) {
 		return "", { status = 403, upgrade = .Invalid_Origin }
 	}
@@ -2754,7 +2814,14 @@ ws_dial_begin :: proc(d: ^WS_Dial, task: ^Task, stream: ^Stream, config: WS_Dial
 		offered[i] = string(storage[start:at])
 	}
 
-	count, failure := websocket.upgrade_request_headers(candidate._key, origin, offered, false, storage[at:], headers)
+	count, failure := websocket.upgrade_request_headers(
+		candidate._key,
+		origin,
+		offered,
+		false,
+		storage[at:],
+		headers,
+	)
 
 	if failure == .None {
 		copy(headers[count:], options.headers)
@@ -2844,7 +2911,15 @@ ws_dial_finish :: proc(d: ^WS_Dial, out: ^WS_Session) -> Error {
 			headers = d._headers,
 		}
 
-		if error := h1_exchange_begin(&d._exchange, d._task, d._stream, &request, 0, d._exchange_config); error != nil {
+		if error := h1_exchange_begin(
+			&d._exchange,
+			d._task,
+			d._stream,
+			&request,
+			0,
+			d._exchange_config,
+		);
+		   error != nil {
 			d._failure, d._decode = d._exchange._failure, d._exchange._decode_failure
 			return ws_dial_fail(d, error)
 		}
@@ -3021,7 +3096,13 @@ ws_close_error :: proc(s: ^WS_Session, error: Error) {
 // ends the session with WS_Close.reason .Refused and its status
 // (ws_session_end_error: .Policy_Refused); the tunnel is reset, its body
 // unread. Destroy x after ws_session_destroy.
-ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options, s: ^WS_Session, config: WS_Session_Config) -> Error {
+ws_connect_h2 :: proc(
+	c: ^H2_Client,
+	x: ^H2_Exchange,
+	options: WS_Client_Options,
+	s: ^WS_Session,
+	config: WS_Session_Config,
+) -> Error {
 	if c == nil || x == nil || s == nil {
 		return General_Error.Invalid_Config
 	}
@@ -3068,7 +3149,14 @@ ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options
 		return cause
 	}
 
-	count, failure := websocket.upgrade_request_headers({}, options.origin, options.subprotocols, true, storage, headers)
+	count, failure := websocket.upgrade_request_headers(
+		{},
+		options.origin,
+		options.subprotocols,
+		true,
+		storage,
+		headers,
+	)
 
 	if failure != .None {
 		ws_session_destroy(s)
@@ -3077,7 +3165,15 @@ ws_connect_h2 :: proc(c: ^H2_Client, x: ^H2_Exchange, options: WS_Client_Options
 
 	copy(headers[count:], options.headers)
 	tunnel: H2_Tunnel
-	opened := h2_tunnel_open(c, x, options.authority, options.path, "websocket", headers[:count + len(options.headers)], &tunnel)
+	opened := h2_tunnel_open(
+		c,
+		x,
+		options.authority,
+		options.path,
+		"websocket",
+		headers[:count + len(options.headers)],
+		&tunnel,
+	)
 
 	if opened == .Pending {
 		// Before the server's SETTINGS: the client yields once they arrived,
@@ -3150,7 +3246,14 @@ ws_connect_h3 :: proc(
 		return cause
 	}
 
-	count, failure := websocket.upgrade_request_headers({}, options.origin, options.subprotocols, true, storage, headers)
+	count, failure := websocket.upgrade_request_headers(
+		{},
+		options.origin,
+		options.subprotocols,
+		true,
+		storage,
+		headers,
+	)
 
 	if failure != .None {
 		ws_session_destroy(s)
@@ -3160,7 +3263,17 @@ ws_connect_h3 :: proc(
 	copy(headers[count:], options.headers)
 	path := options.path if options.path != "" else "/"
 
-	if error := h3_tunnel_open(p, t, task, options.authority, path, "websocket", headers[:count + len(options.headers)], dial); error != nil {
+	if error := h3_tunnel_open(
+		p,
+		t,
+		task,
+		options.authority,
+		path,
+		"websocket",
+		headers[:count + len(options.headers)],
+		dial,
+	);
+	   error != nil {
 		ws_session_destroy(s)
 		return error
 	}

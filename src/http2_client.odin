@@ -9,8 +9,8 @@ package async
 //
 // Limits, request mapping, body send, event dispatch, header copy, error
 // mapping and stream reaping follow surf's blocking HTTP/2 client, but not its
-// drive loop: nothing here blocks; every call returns .Pending instead, and the connection task is woken by the
-// Stream, a deadline or the connection's signal.
+// drive loop: nothing here blocks; every call returns .Pending instead, and the connection task is
+// woken by the Stream, a deadline or the connection's signal.
 //
 // Lifetime, for one connection:
 //
@@ -304,7 +304,12 @@ H2_Exchange_Readiness :: struct {
 // cleartext with prior knowledge. Exchanges may begin at once; they do not
 // wait for the server's SETTINGS. On error nothing was kept and the Stream is
 // still the caller's.
-h2_client_begin :: proc(c: ^H2_Client, task: ^Task, stream: ^Stream, config: H2_Client_Config) -> Error {
+h2_client_begin :: proc(
+	c: ^H2_Client,
+	task: ^Task,
+	stream: ^Stream,
+	config: H2_Client_Config,
+) -> Error {
 	if c == nil || task == nil || task.runtime == nil || stream == nil {
 		return General_Error.Invalid_Config
 	}
@@ -734,7 +739,15 @@ h2_exchange_begin :: proc(
 	// the exchange; a Range request offers no coding.
 	caller_accept, ranged := http.request_coding_fields(request.headers)
 	accept := h2_request_accept(ranged, c._accept)
-	count, mapped := h2_client_fields(d.fields, d.names, c._headers, request^, content_length, "", accept)
+	count, mapped := h2_client_fields(
+		d.fields,
+		d.names,
+		c._headers,
+		request^,
+		content_length,
+		"",
+		accept,
+	)
 
 	if mapped != nil {
 		x._error = h2_fields_error(mapped)
@@ -743,7 +756,14 @@ h2_exchange_begin :: proc(
 	}
 
 	end_stream := content_length == 0 || !http.request_body_allowed(request.method)
-	opened := h2_client_open(c, x, d.fields[:count], end_stream, http.method_text(request.method), deadline)
+	opened := h2_client_open(
+		c,
+		x,
+		d.fields[:count],
+		end_stream,
+		http.method_text(request.method),
+		deadline,
+	)
 
 	if opened == nil {
 		x._body_left = content_length if content_length > 0 && !end_stream else -1
@@ -1060,7 +1080,13 @@ h2_exchange_destroy :: proc(x: ^H2_Exchange) {
 
 		d := &c._driver
 
-		if state := x._tunnel; !x._closed && state != nil && state.fin_sent && state.input.end && !state.remote_reset && !state.reset_sent {
+		if state := x._tunnel;
+		   !x._closed &&
+		       state != nil &&
+		       state.fin_sent &&
+		       state.input.end &&
+		       !state.remote_reset &&
+		       !state.reset_sent {
 			// A tunnel that ended both ways: the END_STREAM it queued still
 			// goes out and closes the stream. A reset now would cancel a
 			// stream the server saw end cleanly.
@@ -1116,7 +1142,8 @@ h2_exchange_sent :: proc(x: ^H2_Exchange) -> (on_wire: bool, response_started: b
 		return false, false
 	}
 
-	if c := x._client; c != nil && c._self == c && !owner_or_idle(c._driver.task, "h2_exchange_sent") {
+	if c := x._client;
+	   c != nil && c._self == c && !owner_or_idle(c._driver.task, "h2_exchange_sent") {
 		return false, false
 	}
 
@@ -1392,9 +1419,9 @@ h2_client_config_resolve :: proc(config: H2_Client_Config) -> (H2_Client_Config,
 		limits.streams = int(streams)
 	}
 
-	if limits.streams < 1 || http2.limits_validate(limits) != nil || !h2_limits_send_pool_valid(limits) {
-		return result, limits, false
-	}
+	if limits.streams < 1 { return result, limits, false }
+	if http2.limits_validate(limits) != nil { return result, limits, false }
+	if !h2_limits_send_pool_valid(limits) { return result, limits, false }
 
 	result.limits = limits
 
@@ -1447,7 +1474,13 @@ h2_client_fields :: proc(
 		return 0, .Header_Limit
 	}
 
-	count, error := http.request_fields(request, names, headers[:limit - 1], content_length, protocol)
+	count, error := http.request_fields(
+		request,
+		names,
+		headers[:limit - 1],
+		content_length,
+		protocol,
+	)
 
 	if error != nil {
 		return 0, error
@@ -1474,7 +1507,11 @@ h2_client_fields :: proc(
 		fields[i] = {
 			name          = name,
 			value         = header.value,
-			never_indexed = name == "authorization" || name == "proxy-authorization" || name == "cookie" || name == "set-cookie",
+			never_indexed =
+				name == "authorization" ||
+				name == "proxy-authorization" ||
+				name == "cookie" ||
+				name == "set-cookie",
 		}
 	}
 
@@ -1485,7 +1522,14 @@ h2_client_fields :: proc(
 h2_client_open_allowed :: proc(c: ^H2_Client) -> bool {
 	d := &c._driver
 
-	return !c._closing && !c._goaway && !d.closing && !d.failed && !d.peer_gone && !d.write_failed && !d.shutdown && d.engine_ready
+	return !c._closing &&
+		!c._goaway &&
+		!d.closing &&
+		!d.failed &&
+		!d.peer_gone &&
+		!d.write_failed &&
+		!d.shutdown &&
+		d.engine_ready
 }
 
 h2_client_open_count :: proc(c: ^H2_Client) -> int {
@@ -1732,7 +1776,12 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 				headers, storage, ok := h2_fields_clone(value.summary.fields, x._allocator)
 
 				if !ok {
-					h2_exchange_fail(x, mem.Allocator_Error.Out_Of_Memory, { http = .Out_Of_Memory }, true)
+					h2_exchange_fail(
+						x,
+						mem.Allocator_Error.Out_Of_Memory,
+						{ http = .Out_Of_Memory },
+						true,
+					)
 					break
 				}
 
@@ -1821,7 +1870,12 @@ h2_client_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 			if value.code == .Enhance_Your_Calm {
 				h2_exchange_fail(x, .Capacity, { http = .Header_Oversized }, false)
 			} else {
-				h2_exchange_fail(x, protocol_failed(), { http = .Invalid_Header, engine = value.code }, false)
+				h2_exchange_fail(
+					x,
+					protocol_failed(),
+					{ http = .Invalid_Header, engine = value.code },
+					false,
+				)
 			}
 
 			break
@@ -1920,7 +1974,8 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 		// as the HTTP/1.1 client does (response_apply_method clears the
 		// framing before its check) and the HTTP/3 client, which only
 		// records the value.
-		if length > u64(c._config.max_response_body_bytes) && http.response_body_allowed(status, x._method) {
+		if length > u64(c._config.max_response_body_bytes) &&
+		   http.response_body_allowed(status, x._method) {
 			h2_exchange_fail(x, .Capacity, { http = .Body_Oversized }, true)
 			return
 		}
@@ -1941,7 +1996,11 @@ h2_client_head :: proc(c: ^H2_Client, x: ^H2_Exchange, value: http2.Headers_Even
 
 	// A 206 carries a range of the coded representation, which cannot be
 	// decoded on its own (RFC 9110 section 15.3.7): it passes through.
-	if c._config.decode != {} && !x._decode_off && status != 206 && http.response_body_allowed(status, x._method) && h2_one_content_encoding(headers) {
+	if c._config.decode != {} &&
+	   !x._decode_off &&
+	   status != 206 &&
+	   http.response_body_allowed(status, x._method) &&
+	   h2_one_content_encoding(headers) {
 		for header in headers {
 			if header.name != "content-encoding" {
 				continue
@@ -1994,7 +2053,10 @@ h2_one_content_encoding :: proc(headers: []http.Header) -> bool {
 }
 
 // A copy of a field section's regular fields in one block from allocator.
-h2_fields_clone :: proc(fields: []hpack.Field, allocator: mem.Allocator) -> ([]http.Header, []u8, bool) {
+h2_fields_clone :: proc(
+	fields: []hpack.Field,
+	allocator: mem.Allocator,
+) -> ([]http.Header, []u8, bool) {
 	count, bytes := 0, 0
 
 	for field in fields {
@@ -2097,7 +2159,12 @@ h2_exchange_decode :: proc(x: ^H2_Exchange, d: ^H2_Driver, buffer: []u8) -> (int
 	input := &x._input
 	read := 0
 	decode_failed :: proc(x: ^H2_Exchange, failure: Coding_Decode_Error) -> (int, Error) {
-		h2_exchange_fail(x, decode_failure(failure), { http = .Content_Decoding_Failed, decode = failure }, !x._input.end)
+		h2_exchange_fail(
+			x,
+			decode_failure(failure),
+			{ http = .Content_Decoding_Failed, decode = failure },
+			!x._input.end,
+		)
 		return 0, x._error
 	}
 

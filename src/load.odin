@@ -67,7 +67,12 @@ load_span :: proc(size, alignment: int) -> (total, user_align: int, ok: bool) {
 	return size + overhead, user_align, true
 }
 
-load_alloc :: proc(source: ^Load_Source, size, alignment: int, zeroed: bool) -> ([]u8, mem.Allocator_Error) {
+load_alloc :: proc(
+	source: ^Load_Source,
+	size,
+	alignment: int,
+	zeroed: bool,
+) -> ([]u8, mem.Allocator_Error) {
 	if source == nil || source.backing.procedure == nil {
 		return nil, .Invalid_Argument
 	}
@@ -79,7 +84,9 @@ load_alloc :: proc(source: ^Load_Source, size, alignment: int, zeroed: bool) -> 
 	total, user_align, ok := load_span(size, alignment)
 
 	if !ok {
-		return nil, .Invalid_Argument if size < 0 || alignment < 1 || !mem.is_power_of_two(uintptr(alignment)) else .Out_Of_Memory
+		return nil, .Invalid_Argument if size < 0 ||
+			alignment < 1 ||
+			!mem.is_power_of_two(uintptr(alignment)) else .Out_Of_Memory
 	}
 
 	storage: []u8
@@ -87,7 +94,11 @@ load_alloc :: proc(source: ^Load_Source, size, alignment: int, zeroed: bool) -> 
 	if zeroed {
 		storage, allocation = mem.alloc_bytes(total, align_of(Load_Header), source.backing)
 	} else {
-		storage, allocation = mem.alloc_bytes_non_zeroed(total, align_of(Load_Header), source.backing)
+		storage, allocation = mem.alloc_bytes_non_zeroed(
+			total,
+			align_of(Load_Header),
+			source.backing,
+		)
 		if allocation == .Mode_Not_Implemented {
 			storage, allocation = mem.alloc_bytes(total, align_of(Load_Header), source.backing)
 		}
@@ -144,7 +155,14 @@ load_free :: proc(user: rawptr) -> mem.Allocator_Error {
 	return nil
 }
 
-load_resize :: proc(source: ^Load_Source, old_memory: rawptr, old_size, size, alignment: int, zeroed: bool) -> ([]u8, mem.Allocator_Error) {
+load_resize :: proc(
+	source: ^Load_Source,
+	old_memory: rawptr,
+	old_size,
+	size,
+	alignment: int,
+	zeroed: bool,
+) -> ([]u8, mem.Allocator_Error) {
 	if old_memory == nil {
 		if old_size != 0 {
 			return nil, .Invalid_Argument

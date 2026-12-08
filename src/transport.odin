@@ -525,14 +525,18 @@ stream_close :: proc(s: ^Stream, deadline: Deadline) -> Error {
 	if !b.close_submitted {
 		if deadline_expired(s._runtime, deadline) {
 			stream_abort(s)
-		} else if t := s._tls; t != nil && t.write_started && !t.write_done && t.write_error == nil {
+		} else if t := s._tls;
+		          t != nil && t.write_started && !t.write_done && t.write_error == nil {
 			// close_notify goes out only after the record in flight.
 			return .Pending
 		} else {
 			// The bridge shuts the write side once the engine's close (TLS:
 			// after close_notify) reaches the socket, and reads out the
 			// peer's input until the bound.
-			_ = connection_linger(&b.transport, h2_earlier(deadline, deadline_after(s._runtime, STREAM_CLOSE_LINGER)))
+			_ = connection_linger(
+				&b.transport,
+				h2_earlier(deadline, deadline_after(s._runtime, STREAM_CLOSE_LINGER)),
+			)
 			stream_submit_close(s)
 		}
 
@@ -626,9 +630,11 @@ stream_quiescent :: proc(s: ^Stream) -> bool {
 // A point-in-time answer, never a promise about the peer. Call it only from the
 // Stream's task, between resumes of the code that drives it.
 stream_idle :: proc(s: ^Stream) -> bool {
-	if !stream_valid(s) || s._phase != .Open || s._handed || s._error != nil || s._tls_error != nil {
-		return false
-	}
+	if !stream_valid(s) { return false }
+	if s._phase != .Open { return false }
+	if s._handed { return false }
+	if s._error != nil { return false }
+	if s._tls_error != nil { return false }
 
 	if !owner_or_idle(s._task, "stream_idle") {
 		return false
@@ -883,7 +889,10 @@ deadline_from_time :: proc(r: ^Runtime, t: time.Time) -> Deadline {
 	}
 
 	now := time.now()
-	at := i128(deadline_after(r, 0).at) + i128(time.time_to_unix_nano(t)) - i128(time.time_to_unix_nano(now))
+	at :=
+		i128(deadline_after(r, 0).at) +
+		i128(time.time_to_unix_nano(t)) -
+		i128(time.time_to_unix_nano(now))
 
 	return { at = i64(clamp(at, 1, i128(max(i64)))), epoch = r.epoch }
 }
@@ -1236,7 +1245,8 @@ stream_bind :: proc(s: ^Stream) -> Error {
 		return allocation
 	}
 
-	if error := connection_init_executor(&b.executor, s._runtime, s._task, s._config.lifetime); error != nil {
+	if error := connection_init_executor(&b.executor, s._runtime, s._task, s._config.lifetime);
+	   error != nil {
 		free(b, s._allocator)
 		return error_from_runtime(error)
 	}

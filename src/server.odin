@@ -224,7 +224,11 @@ Server_Response :: struct {
 // reset the stream and HTTP/1.1 closes the connection after the response.
 // A handler that was already reading the body sees its reads fail with
 // .Capacity.
-Handler :: #type proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result
+Handler :: #type proc(
+	request: ^Server_Request,
+	response: ^Server_Response,
+	user: rawptr,
+) -> Resume_Result
 
 // One server. Never copy or move it after server_begin.
 Server :: struct {
@@ -393,7 +397,13 @@ Server_Accept_Action :: enum {
 // begins the HTTP/3 listener when .HTTP3 is. handler runs for every request with
 // user. task's on_cancel must return server_cancel(s) and its on_done call
 // server_destroy(s). On error nothing was kept.
-server_begin :: proc(s: ^Server, task: ^Task, config: Server_Config, handler: Handler, user: rawptr) -> Error {
+server_begin :: proc(
+	s: ^Server,
+	task: ^Task,
+	config: Server_Config,
+	handler: Handler,
+	user: rawptr,
+) -> Error {
 	if s == nil || task == nil || task.runtime == nil || handler == nil {
 		return General_Error.Invalid_Config
 	}
@@ -1193,7 +1203,8 @@ request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 		}
 
 		if !conn.deferred_begun {
-			if begun := deferred_begin(&conn.deferred, conn.server._runtime, &conn.task); begun != nil {
+			if begun := deferred_begin(&conn.deferred, conn.server._runtime, &conn.task);
+			   begun != nil {
 				return {}, begun
 			}
 
@@ -1216,7 +1227,11 @@ request_defer :: proc(r: ^Server_Request) -> (Deferred_Producer, Error) {
 // exchange_finish produce it, and response_send hands it over. .Wrong_Phase
 // for an x already initialised, .Capacity when the request's budget refuses,
 // the allocator's mem.Allocator_Error when an allocation fails.
-response_exchange_init :: proc(w: ^Server_Response, x: ^Exchange_Body, config: Exchange_Config = {}) -> Error {
+response_exchange_init :: proc(
+	w: ^Server_Response,
+	x: ^Exchange_Body,
+	config: Exchange_Config = {},
+) -> Error {
 	if w == nil {
 		return .Not_Initialized
 	}
@@ -1315,7 +1330,12 @@ response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 // the reset's reason (request_failure) when it closed, .Capacity when the
 // budget refuses the copy, the allocator's mem.Allocator_Error, .Invalid_Config
 // for a head the exchange refuses (a body on a 204, an invalid field).
-response_bytes :: proc(w: ^Server_Response, status: int, body: []u8, headers: []HTTP_Header = nil) -> Error {
+response_bytes :: proc(
+	w: ^Server_Response,
+	status: int,
+	body: []u8,
+	headers: []HTTP_Header = nil,
+) -> Error {
 	if w == nil {
 		return .Not_Initialized
 	}
@@ -1364,13 +1384,24 @@ response_bytes :: proc(w: ^Server_Response, status: int, body: []u8, headers: []
 }
 
 // response_bytes with a string body.
-response_text :: proc(w: ^Server_Response, status: int, text: string, headers: []HTTP_Header = nil) -> Error {
+response_text :: proc(
+	w: ^Server_Response,
+	status: int,
+	text: string,
+	headers: []HTTP_Header = nil,
+) -> Error {
 	return response_bytes(w, status, transmute([]u8)text, headers)
 }
 
 // Commits the head of response_bytes' answer, submits its body copy and
 // finishes it.
-server_answer_fill :: proc(r: ^Server_Request, x: ^Exchange_Body, status: int, body: []u8, headers: []HTTP_Header) -> Error {
+server_answer_fill :: proc(
+	r: ^Server_Request,
+	x: ^Exchange_Body,
+	status: int,
+	body: []u8,
+	headers: []HTTP_Header,
+) -> Error {
 	head := HTTP_Response_Head {
 		status         = status,
 		headers        = headers,
@@ -1613,13 +1644,15 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 		result.http3.max_connection_duration = result.max_connection_duration
 	}
 
-	if result.backlog < 0 || result.backlog >= int(max(i32)) || result.max_connections < 0 || result.max_connections_per_address < 0 {
-		return result, false
-	}
+	if result.backlog < 0 { return result, false }
+	if result.backlog >= int(max(i32)) { return result, false }
+	if result.max_connections < 0 { return result, false }
+	if result.max_connections_per_address < 0 { return result, false }
 
-	if result.quic_port < 0 || result.quic_port > 65535 || result.endpoint.port < 0 || result.endpoint.port > 65535 {
-		return result, false
-	}
+	if result.quic_port < 0 { return result, false }
+	if result.quic_port > 65535 { return result, false }
+	if result.endpoint.port < 0 { return result, false }
+	if result.endpoint.port > 65535 { return result, false }
 
 	// What the server sets itself is refused rather than overwritten.
 	if budget.managed(config.http1.scope) { return result, false }
@@ -1634,9 +1667,9 @@ server_config_resolve :: proc(r: ^Runtime, config: Server_Config) -> (Server_Con
 	}
 
 	// The server fills these so HTTP/3 shares the handshake cap and the memory limit.
-	if config.http3.handshake_admit != nil || config.http3.handshake_release != nil || config.http3.handshake_user != nil {
-		return result, false
-	}
+	if config.http3.handshake_admit != nil { return result, false }
+	if config.http3.handshake_release != nil { return result, false }
+	if config.http3.handshake_user != nil { return result, false }
 
 	if result.websocket {
 		result.http2.enable_connect_protocol = true
@@ -1816,7 +1849,11 @@ server_connection_idle :: proc(conn: ^Server_Connection) -> bool {
 	case .Serve_H1:
 		h := &conn.h1
 
-		return h._self == h && h._phase == .Head && !conn.active && h._used == 0 && !sync.atomic_load(&h._shutdown)
+		return h._self == h &&
+			h._phase == .Head &&
+			!conn.active &&
+			h._used == 0 &&
+			!sync.atomic_load(&h._shutdown)
 	case .Serve_H2:
 		h := &conn.h2
 
@@ -2223,7 +2260,8 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 				}
 
 				options.stream.allocator = load_allocator(&conn._load)
-				if error := accept_tls_begin(&conn.stream, &conn.task, conn.socket, options); error != nil {
+				if error := accept_tls_begin(&conn.stream, &conn.task, conn.socket, options);
+				   error != nil {
 					_ = close(conn.socket)
 					conn.phase = .Finished
 					return .Done
@@ -2233,7 +2271,13 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 				continue
 			}
 
-			if error := accept_tcp(&conn.stream, &conn.task, conn.socket, { allocator = load_allocator(&conn._load) }); error != nil {
+			if error := accept_tcp(
+				&conn.stream,
+				&conn.task,
+				conn.socket,
+				{ allocator = load_allocator(&conn._load) },
+			);
+			   error != nil {
 				_ = close(conn.socket)
 				conn.phase = .Finished
 				return .Done
@@ -2249,7 +2293,10 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 
 			error := accept_tls_finish(&conn.stream)
 
-			if tls := conn.stream._tls; tls != nil && tls.server != nil && tls_api.server_async_stats(tls.server).read_records > 0 {
+			if tls := conn.stream._tls;
+			   tls != nil &&
+			       tls.server != nil &&
+			       tls_api.server_async_stats(tls.server).read_records > 0 {
 				sync.atomic_store(&conn.hello, true)
 			}
 
@@ -2287,7 +2334,14 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 				}
 
 			} else {
-				if h1_server_begin(&conn.h1, &conn.task, &conn.stream, s._config.http1, server_h1_handler, conn) != nil {
+				if h1_server_begin(
+					&conn.h1,
+					&conn.task,
+					&conn.stream,
+					s._config.http1,
+					server_h1_handler,
+					conn,
+				) != nil {
 					conn.phase = .Close
 					continue
 				}
@@ -2302,7 +2356,13 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 				if conn.phase == .Serve_H1 {
 					h1_server_shutdown(&conn.h1, {})
 				} else {
-					h2_server_shutdown(&conn.h2, { at = sync.atomic_load(&s._stop_at), epoch = sync.atomic_load(&s._stop_epoch) })
+					h2_server_shutdown(
+						&conn.h2,
+						{
+							at = sync.atomic_load(&s._stop_at),
+							epoch = sync.atomic_load(&s._stop_epoch),
+						},
+					)
 				}
 			}
 		case .Serve_H1:

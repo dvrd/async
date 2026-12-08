@@ -100,8 +100,8 @@ Client_Config :: struct {
 	dial_timeout:    time.Duration,
 	// Bounds an exchange begun without a deadline, over HTTP/1.1 and HTTP/2,
 	// from client_exchange_begin (or from its fallback after HTTP/3 failed)
-	// until its final response head arrived (see CLIENT_DEFAULT_TIMEOUT). Zero is CLIENT_DEFAULT_TIMEOUT; an HTTP/3
-	// attempt keeps its own 30 s.
+	// until its final response head arrived (see CLIENT_DEFAULT_TIMEOUT). Zero is
+	// CLIENT_DEFAULT_TIMEOUT; an HTTP/3 attempt keeps its own 30 s.
 	head_timeout:    time.Duration,
 	// Bounds the silence of a response body over HTTP/1.1, HTTP/2 and HTTP/3,
 	// whatever the exchange's deadline: once the head arrived, a read that
@@ -910,8 +910,8 @@ client_exchange_write :: proc(x: ^Client_Exchange, data: []u8) -> (int, Error) {
 
 // Ends the request body, with trailers. HTTP/1.1 and HTTP/2 send trailers
 // only after a body of unknown length (content_length -1); after one of a
-// known length they return .Unsupported_Operation for them. .Pending: client_resume moves the body on; retry on
-// a later resume.
+// known length they return .Unsupported_Operation for them. .Pending: client_resume moves the body
+// on; retry on a later resume.
 client_exchange_finish :: proc(x: ^Client_Exchange, trailers: []HTTP_Header = nil) -> Error {
 	if error := client_exchange_check(x); error != nil {
 		return error
@@ -1308,14 +1308,16 @@ client_exchange_detail :: proc(x: ^Client_Exchange, name: string) -> Client_Fail
 	case .HTTP1:
 		failure.protocol = .HTTP1
 		h1 := &x._h1
-		failure.http, failure.decode, failure.budget = h1._failure, h1._decode_failure, h1._budget_failure
+		failure.http, failure.decode, failure.budget = h1._failure, h1._decode_failure,
+			h1._budget_failure
 		if failure.error == nil {
 			failure.error = h1._error
 		}
 	case .H2:
 		failure.protocol = .HTTP2
 		failure.h2 = h2_exchange_detail(&x._h2, name)
-		failure.http, failure.decode, failure.budget = failure.h2.http, failure.h2.decode, failure.h2.budget
+		failure.http, failure.decode, failure.budget = failure.h2.http, failure.h2.decode,
+			failure.h2.budget
 		if failure.error == nil {
 			failure.error = failure.h2.error
 		}
@@ -1506,7 +1508,11 @@ client_prior_knowledge :: proc(c: ^Client) -> bool {
 // Expect and Trailer go through on every protocol. Go's transport does the
 // same (checkConnHeaders). Without a field to take out the request is used
 // as given.
-client_request_map :: proc(c: ^Client, x: ^Client_Exchange, request: ^HTTP_Request) -> (error: Error, reason: http.Error) {
+client_request_map :: proc(
+	c: ^Client,
+	x: ^Client_Exchange,
+	request: ^HTTP_Request,
+) -> (error: Error, reason: http.Error) {
 	dropped := 0
 
 	for header in request.headers {
@@ -1553,7 +1559,10 @@ client_request_map :: proc(c: ^Client, x: ^Client_Exchange, request: ^HTTP_Reque
 // whether it refuses the request.
 client_connection_field :: proc(header: HTTP_Header) -> (drop, close, refused: bool) {
 	switch {
-	case http_api.ascii_equal_fold(header.name, "Host"), http_api.ascii_equal_fold(header.name, "Content-Length"):
+	case http_api.ascii_equal_fold(
+		header.name,
+		"Host",
+	), http_api.ascii_equal_fold(header.name, "Content-Length"):
 		return true, false, false
 	case http_api.ascii_equal_fold(header.name, "Transfer-Encoding"):
 		chunked := http_api.ascii_equal_fold(http_api.trim_ows(header.value), "chunked")
@@ -1626,7 +1635,11 @@ client_exchange_fail :: proc(x: ^Client_Exchange, error: Error) {
 
 // A client_exchange_begin that failed: x is zero but keeps its failure,
 // which client_exchange_failure returns.
-client_begin_failed :: proc(x: ^Client_Exchange, error: Error, failure: Client_Failure_Detail) -> Error {
+client_begin_failed :: proc(
+	x: ^Client_Exchange,
+	error: Error,
+	failure: Client_Failure_Detail,
+) -> Error {
 	if x._self == x {
 		client_request_unmap(x)
 	}
@@ -2531,5 +2544,8 @@ idle_clock_deadline :: proc(c: ^Idle_Clock, r: ^Runtime) -> Deadline {
 		return {}
 	}
 
-	return deadline_after(r, max(min(c.limit - c.account.charged, http.RATE_TICK), time.Millisecond))
+	return deadline_after(
+		r,
+		max(min(c.limit - c.account.charged, http.RATE_TICK), time.Millisecond),
+	)
 }

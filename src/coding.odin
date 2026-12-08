@@ -29,8 +29,14 @@ CODING_GZIP_BEST :: deflate.Deflate_Level.Best
 // q-value wins and Brotli wins a tie; Identity when the field is absent,
 // malformed or accepts none of offered. A server that negotiates also adds
 // "Vary: Accept-Encoding", unless the value was malformed.
-coding_negotiate :: proc(accept_encoding: string, offered := bit_set[Coding]{.Gzip, .Brotli}) -> Coding {
-	return http_api.accept_encoding_negotiate(http_api.accept_encoding_from_value(accept_encoding), offered)
+coding_negotiate :: proc(
+	accept_encoding: string,
+	offered := bit_set[Coding]{ .Gzip, .Brotli },
+) -> Coding {
+	return http_api.accept_encoding_negotiate(
+		http_api.accept_encoding_from_value(accept_encoding),
+		offered,
+	)
 }
 
 // Encodes input whole with coding and returns the result in allocator, only if
@@ -49,7 +55,13 @@ coding_negotiate :: proc(accept_encoding: string, offered := bit_set[Coding]{.Gz
 // best 119 MiB (31 MiB for 256 KiB of input, 8.6 MiB for 64 KiB), gzip 1.4
 // MiB at either level. An arena keeps the scratch until it is reset. With
 // limit the call holds a place in it while it encodes.
-coding_encode_smaller :: proc(coding: Coding, input: []u8, allocator: mem.Allocator, best := false, limit: ^Coding_Limit = nil) -> (encoded: []u8, error: Error) {
+coding_encode_smaller :: proc(
+	coding: Coding,
+	input: []u8,
+	allocator: mem.Allocator,
+	best := false,
+	limit: ^Coding_Limit = nil,
+) -> (encoded: []u8, error: Error) {
 	if allocator.procedure == nil {
 		return nil, General_Error.Invalid_Config
 	}
@@ -83,7 +95,8 @@ coding_encode_smaller :: proc(coding: Coding, input: []u8, allocator: mem.Alloca
 	case .Gzip:
 		level := CODING_GZIP_BEST if best else CODING_GZIP_QUICK
 
-		if failure := deflate.compress_gzip(&packed, input, level, allocator = scratch); failure != nil {
+		if failure := deflate.compress_gzip(&packed, input, level, allocator = scratch);
+		   failure != nil {
 			if allocation, refused := failure.(runtime.Allocator_Error); refused {
 				return nil, allocation
 			}
@@ -227,9 +240,10 @@ body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Erro
 		return General_Error.Already_Initialized
 	}
 
-	if config.max_output < 0 || config.gzip_level < 0 || config.gzip_level > 10 || config.coding == .Identity {
-		return General_Error.Invalid_Config
-	}
+	if config.max_output < 0 { return General_Error.Invalid_Config }
+	if config.gzip_level < 0 { return General_Error.Invalid_Config }
+	if config.gzip_level > 10 { return General_Error.Invalid_Config }
+	if config.coding == .Identity { return General_Error.Invalid_Config }
 
 	e^ = {}
 	if error := coding_limit_acquire(config.limit); error != nil {
@@ -251,7 +265,11 @@ body_encoder_init :: proc(e: ^Body_Encoder, config: Body_Encoder_Config) -> Erro
 	return {}
 }
 
-body_encoder_state :: proc(e: ^Body_Encoder, config: Body_Encoder_Config, allocator: mem.Allocator) -> Error {
+body_encoder_state :: proc(
+	e: ^Body_Encoder,
+	config: Body_Encoder_Config,
+	allocator: mem.Allocator,
+) -> Error {
 	switch config.coding {
 	case .Gzip:
 		encoder, allocation := new(compress_api.Deflate_Encoder, allocator)
@@ -266,7 +284,14 @@ body_encoder_state :: proc(e: ^Body_Encoder, config: Body_Encoder_Config, alloca
 			level = deflate.Deflate_Level(config.gzip_level)
 		}
 
-		if failure := compress_api.deflate_encoder_init(encoder, .Gzip, level, config.max_output, allocator); failure != nil {
+		if failure := compress_api.deflate_encoder_init(
+			encoder,
+			.Gzip,
+			level,
+			config.max_output,
+			allocator,
+		);
+		   failure != nil {
 			compress_api.deflate_encoder_destroy(encoder)
 			free(encoder, allocator)
 			return coding_deflate_error(failure)
@@ -551,7 +576,11 @@ body_decoder_init :: proc(d: ^Body_Decoder, config: Body_Decoder_Config) -> Erro
 		table = BODY_DECODER_DEFAULT_BROTLI_TABLE_BYTES
 	}
 
-	if config.coding == .Brotli && (window < compress_api.BROTLI_DECODER_WINDOW_MIN || window > compress_api.BROTLI_DECODER_WINDOW_MAX) {
+	if config.coding == .Brotli &&
+	   (
+	       window < compress_api.BROTLI_DECODER_WINDOW_MIN ||
+	           window > compress_api.BROTLI_DECODER_WINDOW_MAX
+	   ) {
 		return General_Error.Invalid_Config
 	}
 
@@ -623,7 +652,13 @@ body_decoder_step :: proc(
 
 	switch {
 	case d._gzip != nil:
-		return compress_api.inflate_gzip_decoder_step(d._gzip, input, output, final_input, work_limit)
+		return compress_api.inflate_gzip_decoder_step(
+			d._gzip,
+			input,
+			output,
+			final_input,
+			work_limit,
+		)
 	case d._brotli != nil:
 		if d._window == nil {
 			if d._error != .None {
@@ -706,7 +741,15 @@ body_decoder_brotli_begin :: proc(d: ^Body_Decoder, input: []u8) -> Coding_Decod
 		return .Allocation_Failed
 	}
 
-	if failure := compress_api.brotli_decoder_init(d._brotli, history, d._max_encoded, d._max_decoded, d._allocator, d._max_table); failure != .None {
+	if failure := compress_api.brotli_decoder_init(
+		d._brotli,
+		history,
+		d._max_encoded,
+		d._max_decoded,
+		d._allocator,
+		d._max_table,
+	);
+	   failure != .None {
 		delete(history, d._allocator)
 		return failure
 	}

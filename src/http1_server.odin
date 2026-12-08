@@ -389,17 +389,28 @@ h1_server_begin :: proc(
 		_backing = resolved.allocator,
 	}
 
-	if failure := h1_server_open_connection(&candidate._tree, resolved.scope, resolved.connection_limits);
+	if failure := h1_server_open_connection(
+		&candidate._tree,
+		resolved.scope,
+		resolved.connection_limits,
+	);
 	   failure != .None {
 		c^ = { _error = budget_failure(failure), _budget_failure = failure }
 		return c._error
 	}
 
-	allocator, allocation := budget.scope_tree_connection_allocator(&candidate._tree, candidate._backing)
+	allocator, allocation := budget.scope_tree_connection_allocator(
+		&candidate._tree,
+		candidate._backing,
+	)
 
 	if allocation != nil {
 		budget.scope_tree_close(&candidate._tree)
-		c^ = { _error = budget_allocator_failure(allocation), _budget_failure = allocation.(budget.Scope_Error) or_else .None }
+		c^ = {
+			_error = budget_allocator_failure(allocation),
+			_budget_failure = allocation.(budget.Scope_Error) or_else .None,
+		}
+
 		return c._error
 	}
 
@@ -413,7 +424,11 @@ h1_server_begin :: proc(
 
 	if error == nil {
 		// Room for the rest of a 100 Continue ahead of the largest head.
-		candidate._out, error = make([]u8, http.MAX_HEADER_SIZE + len(v1.RESPONSE_CONTINUE), allocator)
+		candidate._out, error = make(
+			[]u8,
+			http.MAX_HEADER_SIZE + len(v1.RESPONSE_CONTINUE),
+			allocator,
+		)
 	}
 
 	if error != nil {
@@ -668,7 +683,10 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 	// HTTP/1.0 has no chunked framing: a body of unknown length ends with
 	// the close. One that kept the connection (Connection: keep-alive) keeps
 	// it only when the response's end is known: a length, or no body.
-	unframed := legacy && head.content_length < 0 && http.response_body_allowed(head.status, request.method)
+	unframed :=
+		legacy &&
+		head.content_length < 0 &&
+		http.response_body_allowed(head.status, request.method)
 	close := !h1_server_reusable(c) || unframed || !c._body_done && !h1_drain_allowed(c)
 	method := http.Method.HEAD if is_head else .GET
 	profile := v1.Response_Profile.Close if close else .Keep_Alive
@@ -681,9 +699,21 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 
 	if unframed {
 		// No chunked framing for HTTP/1.0: the close ends the body.
-		n, failure = v1.response_head_encode_profile(c._out[len(interim):], head, .Close, method, date = date)
+		n, failure = v1.response_head_encode_profile(
+			c._out[len(interim):],
+			head,
+			.Close,
+			method,
+			date = date,
+		)
 	} else {
-		n, failure = v1.response_stream_head_encode(c._out[len(interim):], head, profile, method, date = date)
+		n, failure = v1.response_stream_head_encode(
+			c._out[len(interim):],
+			head,
+			profile,
+			method,
+			date = date,
+		)
 	}
 
 	// The handler's head: its answer, not the connection's end. A valid head
@@ -838,7 +868,11 @@ h1_respond_upgrade :: proc(c: ^H1_Server, headers: []http.Header) -> Error {
 	}
 
 	interim := h1_continue_rest(c)
-	n, failure := v1.response_head_encode_profile(c._out[len(interim):], { status = 101, headers = headers, content_length = -1 }, .Upgrade)
+	n, failure := v1.response_head_encode_profile(
+		c._out[len(interim):],
+		{ status = 101, headers = headers, content_length = -1 },
+		.Upgrade,
+	)
 
 	if failure != nil {
 		return General_Error.Invalid_Config
@@ -1086,7 +1120,15 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 		(result.max_drain_bytes == H1_DRAIN_OFF ||
 				result.max_drain_bytes > 0 && result.max_drain_bytes <= http.MAX_BODY_SIZE)
 
-	for timeout in ([4]time.Duration{ result.idle_timeout, result.head_timeout, result.body_timeout, result.write_timeout }) {
+	for timeout in (
+		[4]time.Duration{
+			result.idle_timeout,
+			result.head_timeout,
+			result.body_timeout,
+			result.write_timeout,
+		}
+
+	) {
 		valid = valid && timeout > 0 && timeout <= H1_MAX_TIMEOUT
 	}
 
@@ -1205,7 +1247,12 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 			c._budget_failure = allocation.(budget.Scope_Error) or_else .None
 		}
 
-		h1_answer(c, .Service_Unavailable, budget_allocator_failure(allocation), allocation.(mem.Allocator_Error) or_else .Out_Of_Memory)
+		h1_answer(
+			c,
+			.Service_Unavailable,
+			budget_allocator_failure(allocation),
+			allocation.(mem.Allocator_Error) or_else .Out_Of_Memory,
+		)
 		return
 	}
 
@@ -1290,7 +1337,12 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	case head.chunked:
 		c._framing = .Chunked
 		c._request.content_length = -1
-		if v1.chunk_decoder_init(&c._chunk, u64(limit), c._config.max_head_bytes, c._config.max_headers) != nil {
+		if v1.chunk_decoder_init(
+			&c._chunk,
+			u64(limit),
+			c._config.max_head_bytes,
+			c._config.max_headers,
+		) != nil {
 			h1_answer(c, .Internal_Server_Error, internal_fault(), .Invalid_Config)
 			return
 		}
@@ -1403,7 +1455,9 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			return h1_server_close(c), false
 		}
 
-		if c._out_at == c._out_used && c._view_at == len(c._view) && c._exchange.state == .Producing {
+		if c._out_at == c._out_used &&
+		   c._view_at == len(c._view) &&
+		   c._exchange.state == .Producing {
 			// Nothing will finish the response: its framing cannot end. The
 			// handler returned .Done before finishing its exchange.
 			h1_server_record(c, .Wrong_Phase, .Unexpected_EOF)
@@ -1754,7 +1808,10 @@ h1_request_release :: proc(c: ^H1_Server) {
 	}
 
 	if c._headers != nil {
-		delete(c._headers, c._request.allocator if c._request.allocator.procedure != nil else c._backing)
+		delete(
+			c._headers,
+			c._request.allocator if c._request.allocator.procedure != nil else c._backing,
+		)
 	}
 
 	budget.scope_tree_close_operation(&c._tree)
@@ -1801,7 +1858,12 @@ h1_answer :: proc(c: ^H1_Server, status: http.HTTP_Status, error: Error, failure
 	interim := h1_continue_rest(c)
 	date_buffer: [http.DATE_LENGTH]u8
 	date := http.date_format(date_buffer[:], time.now())
-	n, error := v1.response_head_encode_profile(c._out[len(interim):], { status = int(status), content_length = 0 }, .Close, date = date)
+	n, error := v1.response_head_encode_profile(
+		c._out[len(interim):],
+		{ status = int(status), content_length = 0 },
+		.Close,
+		date = date,
+	)
 
 	if error != nil {
 		n = 0
@@ -1904,7 +1966,12 @@ h1_body_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 
 // Records a request body failure: sticky for the request, and the status of
 // the answer if the handler gives none. The connection closes after it.
-h1_body_fail :: proc(c: ^H1_Server, error: Error, status: http.HTTP_Status, failure: http.Error) -> Error {
+h1_body_fail :: proc(
+	c: ^H1_Server,
+	error: Error,
+	status: http.HTTP_Status,
+	failure: http.Error,
+) -> Error {
 	c._body_error = error
 	c._body_status = status
 	c._close_after = true
@@ -2106,7 +2173,10 @@ h1_transfer_wait :: proc(c: ^H1_Server, t: ^H1_Transfer, rate: i64) -> Deadline 
 // "http://host/admin" over HTTP/1.1 only. An absolute-form with no path gets
 // "/" (RFC 9110 section 4.2.3), allocated from allocator only when a query
 // follows the authority directly.
-h1_request_target :: proc(raw: string, allocator := context.allocator) -> (string, mem.Allocator_Error) {
+h1_request_target :: proc(
+	raw: string,
+	allocator := context.allocator,
+) -> (string, mem.Allocator_Error) {
 	line := raw[v1.request_leading_empty(raw):]
 
 	if end := strings.index(line, v1.CRLF); end >= 0 {
@@ -2211,7 +2281,11 @@ h1_request_wants_close :: proc(request: ^H1_Request) -> bool {
 
 // The connection's scope: a child of server with limits, or, for zero limits,
 // server itself (docs/configs.md section 2).
-h1_server_open_connection :: proc(tree: ^budget.Scope_Tree, server: Budget_Scope, limits: Budget_Limits) -> Budget_Scope_Error {
+h1_server_open_connection :: proc(
+	tree: ^budget.Scope_Tree,
+	server: Budget_Scope,
+	limits: Budget_Limits,
+) -> Budget_Scope_Error {
 	if limits == {} {
 		return budget.scope_tree_share_connection(tree, server)
 	}

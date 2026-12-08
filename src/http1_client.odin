@@ -1511,7 +1511,12 @@ h1_exchange_final :: proc(x: ^H1_Exchange, raw: []u8) -> Error {
 		}
 
 		if h.framing == .Chunked {
-			if v1.chunk_decoder_init(&x._chunk, u64(x._config.max_response_body_bytes), x._config.max_head_bytes, http.MAX_HEADERS) != nil {
+			if v1.chunk_decoder_init(
+				&x._chunk,
+				u64(x._config.max_response_body_bytes),
+				x._config.max_head_bytes,
+				http.MAX_HEADERS,
+			) != nil {
 				return h1_exchange_fail(x, internal_fault(), .Invalid_Config)
 			}
 		}

@@ -154,7 +154,11 @@ connection_init_executor :: proc(
 	return {}
 }
 
-connection_init_transport :: proc(s: ^Connection_Transport, e: ^Connection_Executor, socket: rt.Socket) -> rt.Error {
+connection_init_transport :: proc(
+	s: ^Connection_Transport,
+	e: ^Connection_Executor,
+	socket: rt.Socket,
+) -> rt.Error {
 	if s == nil || !connection_owns_executor(e) {
 		return General_Error.Invalid_Config
 	}
@@ -214,7 +218,12 @@ connection_raise :: proc(e: ^Connection_Executor, kind: Connection_Fault) {
 		return
 	}
 
-	if _, first := intrinsics.atomic_compare_exchange_strong(&e._fault, Connection_Fault.None, kind); first {
+	if _, first := intrinsics.atomic_compare_exchange_strong(
+		&e._fault,
+		Connection_Fault.None,
+		kind,
+	);
+	   first {
 		rt.wake(e._runtime, e._task)
 	}
 }
@@ -249,7 +258,11 @@ connection_schedule :: proc(p: rawptr, callback: proc(_: rawptr), data: rawptr) 
 
 // A rejection leaves the queue unchanged and, unless the connection had already
 // failed, records the fault that fails it.
-connection_try_schedule :: proc(s: ^Connection_Executor, callback: proc(_: rawptr), data: rawptr) -> rt.Error {
+connection_try_schedule :: proc(
+	s: ^Connection_Executor,
+	callback: proc(_: rawptr),
+	data: rawptr,
+) -> rt.Error {
 	if !connection_owns_executor(s) {
 		connection_raise(s, .Wrong_Owner)
 		return .Wrong_Task
@@ -329,7 +342,11 @@ Connection_Clock_Sample :: struct {
 
 // Both clocks are monotonic and advance together, so a tick deadline passes
 // through as the same distance from the sample: no wall clock is involved.
-connection_monotonic_deadline :: proc(s: ^Connection_Executor, deadline: time.Tick, sample: Connection_Clock_Sample) -> i64 {
+connection_monotonic_deadline :: proc(
+	s: ^Connection_Executor,
+	deadline: time.Tick,
+	sample: Connection_Clock_Sample,
+) -> i64 {
 	at := i64(0)
 
 	if deadline != {} {
@@ -488,7 +505,9 @@ connection_progress :: proc(s: ^Connection_Transport, channel: ^Connection_Opera
 		return
 	}
 
-	expired := channel.deadline > 0 && rt.deadline_after(s._executor._runtime, 0).at >= channel.deadline
+	expired :=
+		channel.deadline > 0 &&
+		rt.deadline_after(s._executor._runtime, 0).at >= channel.deadline
 
 	if expired && !s._executor._input_first {
 		connection_finish_pending(channel, connection_timed_out(write))
@@ -575,7 +594,11 @@ connection_progress :: proc(s: ^Connection_Transport, channel: ^Connection_Opera
 
 // connection_translate, keeping the runtime Error in s.cause when core:net cannot carry
 // it (the first one wins).
-connection_translate_kept :: proc(s: ^Connection_Transport, error: rt.Error, write: bool) -> net.Network_Error {
+connection_translate_kept :: proc(
+	s: ^Connection_Transport,
+	error: rt.Error,
+	write: bool,
+) -> net.Network_Error {
 	result := connection_translate(error, write)
 	#partial switch cause in result {
 	case net.TCP_Send_Error:

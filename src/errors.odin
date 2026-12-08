@@ -371,7 +371,11 @@ budget_rejections :: proc(allocator: mem.Allocator) -> u64 {
 // A budget allocator reports both as .Out_Of_Memory, so the count is what
 // tells them apart. A failure struct
 // with a budget field takes allocation_failure_budget's second result.
-allocation_failure :: proc(allocator: mem.Allocator, cause: mem.Allocator_Error, before: u64) -> Error {
+allocation_failure :: proc(
+	allocator: mem.Allocator,
+	cause: mem.Allocator_Error,
+	before: u64,
+) -> Error {
 	error, _ := allocation_failure_budget(allocator, cause, before)
 
 	return error
@@ -455,7 +459,11 @@ wrong_task :: proc(name: string, loc := #caller_location) {
 	}
 
 	buffer: [160]u8
-	message := fmt.bprintf(buffer[:], "async: %s called from a task that does not own its handle", name)
+	message := fmt.bprintf(
+		buffer[:],
+		"async: %s called from a task that does not own its handle",
+		name,
+	)
 	ensure(false, message, loc)
 }
 

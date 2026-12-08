@@ -25,7 +25,10 @@ Signal_State :: struct {
 // may be unregistered: signal_wake returns false until registration. The signal does not
 // extend either lifetime; signal_detach before freeing either, including failed group
 // publication. Detach synchronizes with any active signal_wake.
-signal_create :: proc(runtime: ^async_runtime.Runtime, task: ^async_runtime.Task) -> (Signal, Error) {
+signal_create :: proc(
+	runtime: ^async_runtime.Runtime,
+	task: ^async_runtime.Task,
+) -> (Signal, Error) {
 	if runtime == nil || task == nil {
 		return {}, General_Error.Invalid_Config
 	}
