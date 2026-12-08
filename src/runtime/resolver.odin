@@ -152,13 +152,19 @@ dns_overlap :: proc(a, b: DNS_Region) -> bool {
 		return false
 	}
 
-	return (a.start <= b.start && b.start - a.start < a.size) || (b.start < a.start && a.start - b.start < b.size)
+	return (a.start <= b.start && b.start - a.start < a.size) ||
+		(b.start < a.start && a.start - b.start < b.size)
 }
 
 dns_workspace_valid :: proc(q: ^DNS_Query, c: DNS_Config, w: DNS_Workspace) -> bool {
-	if len(w.tx) < 271 || len(w.tx) > 4096 || len(w.rx) < 512 || len(w.rx) > 4096 || len(w.aliases) < 1 || len(w.aliases) > 9 || len(w.results) < 1 || len(w.results) > 64 {
-		return false
-	}
+	if len(w.tx) < 271 { return false }
+	if len(w.tx) > 4096 { return false }
+	if len(w.rx) < 512 { return false }
+	if len(w.rx) > 4096 { return false }
+	if len(w.aliases) < 1 { return false }
+	if len(w.aliases) > 9 { return false }
+	if len(w.results) < 1 { return false }
+	if len(w.results) > 64 { return false }
 
 	regions := [4]DNS_Region {
 		dns_region(raw_data(w.tx), len(w.tx)),
@@ -247,7 +253,10 @@ begin_dns :: proc(
 		return { status = .Invalid_Config }
 	}
 
-	if family != .A_Only && family != .AAAA_Only && family != .Both_A_First && family != .Both_AAAA_First {
+	if family != .A_Only &&
+	   family != .AAAA_Only &&
+	   family != .Both_A_First &&
+	   family != .Both_AAAA_First {
 		return { status = .Invalid_Config }
 	}
 
@@ -265,9 +274,17 @@ begin_dns :: proc(
 	onion := !ip4 && !ip6 && dns_onion(&name)
 
 	if !ip4 && !ip6 && !localhost && !onion {
-		if len(config.nameservers) < 1 || len(config.nameservers) > 8 || config.rounds < 1 || config.rounds > 4 || config.max_queries < 1 || config.max_queries > 576 || len(config.ids) < config.max_queries || config.max_messages < 1 || config.max_messages > 1024 || config.attempt_timeout <= 0 || config.resolution_delay < 0 {
-			return { status = .Invalid_Config }
-		}
+		if len(config.nameservers) < 1 { return { status = .Invalid_Config } }
+		if len(config.nameservers) > 8 { return { status = .Invalid_Config } }
+		if config.rounds < 1 { return { status = .Invalid_Config } }
+		if config.rounds > 4 { return { status = .Invalid_Config } }
+		if config.max_queries < 1 { return { status = .Invalid_Config } }
+		if config.max_queries > 576 { return { status = .Invalid_Config } }
+		if len(config.ids) < config.max_queries { return { status = .Invalid_Config } }
+		if config.max_messages < 1 { return { status = .Invalid_Config } }
+		if config.max_messages > 1024 { return { status = .Invalid_Config } }
+		if config.attempt_timeout <= 0 { return { status = .Invalid_Config } }
+		if config.resolution_delay < 0 { return { status = .Invalid_Config } }
 
 		for ep in config.nameservers {
 			if ep.address == nil || ep.port <= 0 || ep.port > 65535 {
@@ -321,7 +338,8 @@ begin_dns :: proc(
 		_max_queries  = config.max_queries,
 		_max_messages = config.max_messages,
 		_timeout      = config.attempt_timeout,
-		_delay        = config.resolution_delay if config.resolution_delay != 0 else DNS_RESOLUTION_DELAY,
+		_delay        =
+			config.resolution_delay if config.resolution_delay != 0 else DNS_RESOLUTION_DELAY,
 	}
 
 	if ip4 || ip6 {
@@ -1057,7 +1075,11 @@ dns_lane_tcp_step :: proc(q: ^DNS_Query, i: int, wait: Deadline) -> bool {
 		length: [2]u8
 		dns_put16(length[:], 0, l._tx_count)
 		for l._tcp_at < 2 + l._tx_count {
-			parts := [2][]u8{ length[min(l._tcp_at, 2):], q._work.tx[max(l._tcp_at - 2, 0):l._tx_count] }
+			parts := [2][]u8{
+				length[min(l._tcp_at, 2):],
+				q._work.tx[max(l._tcp_at - 2, 0):l._tx_count],
+			}
+
 			n, error := write_parts(l._tcp._socket, parts[:], wait)
 
 			if error == .Pending {
@@ -1219,7 +1241,9 @@ dns_close_locked :: proc(q: ^DNS_Query) -> DNS_Error {
 
 		if error == nil {
 			// Over TCP the socket is connecting, or the stream it became.
-			kind := slot.kind == .Connecting || slot.kind == .Stream if tcp else slot.kind == .Datagram
+			kind :=
+				slot.kind == .Connecting ||
+				slot.kind == .Stream if tcp else slot.kind == .Datagram
 
 			if !kind || slot.task != q._owner {
 				return { status = .Network, cause = .Bad_Socket }
@@ -1281,7 +1305,11 @@ dns_lower :: proc(c: u8) -> u8 {
 // RFC 8552), as Go's isDomainName allows. RFC 2181 section 11 lets a label hold
 // any byte; only a name the query asks for or follows must be a host name.
 dns_label_byte :: proc(c: u8) -> bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+	return (c >= 'a' && c <= 'z') ||
+		(c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') ||
+		c == '-' ||
+		c == '_'
 }
 
 dns_equal :: proc(a, b: ^DNS_Name) -> bool {
@@ -1508,9 +1536,9 @@ dns_rr :: proc(p: []u8, at: int) -> (DNS_RR, bool) {
 // none of it is used, and the family asks the next server.
 // Authority/additional records, and answers off the alias chain, get the
 // structural check only (any label bytes, RFC 2181 section 11) and never supply
-// addresses: one odd record does not fail the lookup. The families share one alias chain, as a CNAME applies to every
-// type: a link the other family already recorded must be the same name, and a
-// different one is Malformed for this family.
+// addresses: one odd record does not fail the lookup. The families share one alias chain, as a
+// CNAME applies to every type: a link the other family already recorded must be the same name, and
+// a different one is Malformed for this family.
 dns_decode :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 	l := &q._lanes[i]
 	aliases, alias_count := l._aliases, q._alias_count
@@ -1561,9 +1589,9 @@ dns_decode_answer :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 		return .Retry if failed else .Malformed
 	}
 
-	if !dns_equal(&question, &q._work.aliases[l._aliases - 1]) || dns_u16(p, 12 + n) != l._type || dns_u16(p, 14 + n) != 1 {
-		return .Ignore
-	}
+	if !dns_equal(&question, &q._work.aliases[l._aliases - 1]) { return .Ignore }
+	if dns_u16(p, 12 + n) != l._type { return .Ignore }
+	if dns_u16(p, 14 + n) != 1 { return .Ignore }
 
 	// TC asks for the answer again over TCP. Over TCP itself RFC 7766 gives it
 	// no meaning and no transport is left: the answer that arrived is decoded,
@@ -1711,9 +1739,10 @@ dns_decode_answer :: proc(q: ^DNS_Query, p: []u8, i: int) -> DNS_Status {
 		for _ in 0 ..< scanned {
 			rr, _ := dns_rr(p, cur)
 			cur = rr.end
-			if rr.class != 1 || rr.kind != l._type || !rr.owner_host || !dns_equal(&rr.owner, current) {
-				continue
-			}
+			if rr.class != 1 { continue }
+			if rr.kind != l._type { continue }
+			if !rr.owner_host { continue }
+			if !dns_equal(&rr.owner, current) { continue }
 
 			if q._count >= room {
 				break
@@ -1870,7 +1899,11 @@ dns_connect_order :: proc(addresses: []net.Endpoint, prefer_ip6: bool, k: int) -
 // attempt_delay is the Connection Attempt Delay: zero is
 // DNS_CONNECT_ATTEMPT_DELAY, a value below DNS_CONNECT_MIN_ATTEMPT_DELAY is
 // raised to it, and a negative one is invalid.
-begin_dns_connect :: proc(d: ^DNS_Connect, q: ^DNS_Query, attempt_delay: time.Duration = 0) -> DNS_Error {
+begin_dns_connect :: proc(
+	d: ^DNS_Connect,
+	q: ^DNS_Query,
+	attempt_delay: time.Duration = 0,
+) -> DNS_Error {
 	if d == nil || q == nil || q._self != q || attempt_delay < 0 {
 		return { status = .Invalid_Config }
 	}
@@ -1993,7 +2026,9 @@ finish_dns_connect :: proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error
 		// delay, or at once when none is pending.
 		blocked := false
 
-		if d._index < len(results) && active < DNS_CONNECT_RACE && (active == 0 || now >= d._next.at) {
+		if d._index < len(results) &&
+		   active < DNS_CONNECT_RACE &&
+		   (active == 0 || now >= d._next.at) {
 			address := results[dns_connect_order(results, prefer_ip6, d._index)]
 			attempt := dns_connect_deadline(now, q._deadline, len(results) - d._index)
 			connecting, error := begin_connect(r, q._owner, address, attempt)

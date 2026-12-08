@@ -22,8 +22,8 @@ Driver :: struct {
 }
 
 // All queue/task state uses one mutex. Callbacks execute without that mutex.
-// Lifecycle calls (_scheduler_init/_scheduler_start/_scheduler_join/_scheduler_destroy) belong to one controlling thread.
-// The scheduler must stay at a stable address and must not be copied.
+// Lifecycle calls (_scheduler_init/_scheduler_start/_scheduler_join/_scheduler_destroy) belong to
+// one controlling thread. The scheduler must stay at a stable address and must not be copied.
 Scheduler :: struct {
 	runtime:                                             ^Runtime,
 	allocator:                                           mem.Allocator,
@@ -58,7 +58,13 @@ Scheduler :: struct {
 
 // Initial storage (or explicit reserve) bounds queue usage:
 // each task can have at most one entry, so _scheduler_wake never allocates or overflows.
-_scheduler_init :: proc(s: ^Scheduler, workers: int, task_capacity: int, allocator: mem.Allocator, temp_bytes: int) -> Error {
+_scheduler_init :: proc(
+	s: ^Scheduler,
+	workers: int,
+	task_capacity: int,
+	allocator: mem.Allocator,
+	temp_bytes: int,
+) -> Error {
 	if s.initialized {
 		return .Already_Initialized
 	}
@@ -304,7 +310,11 @@ _scheduler_start :: proc(s: ^Scheduler, use_current_thread := false) -> Schedule
 // Configure before _scheduler_start. A driver is optional for CPU-only users.
 // dedicated moves every poll to one extra thread that only publishes ready tasks,
 // so readiness, timers and deadlines advance while all workers are in callbacks.
-_scheduler_set_driver :: proc(s: ^Scheduler, driver: Driver, dedicated := false) -> Scheduler_Error {
+_scheduler_set_driver :: proc(
+	s: ^Scheduler,
+	driver: Driver,
+	dedicated := false,
+) -> Scheduler_Error {
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
 	if !s.initialized {

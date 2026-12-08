@@ -23,7 +23,15 @@ when ODIN_OS == .Darwin {
 	foreign import system "system:System"
 	foreign system {
 		@(link_name = "kevent64")
-		kernel_kevent64 :: proc(fd: i32, changes: [^]KEvent64, nc: c.int, events: [^]KEvent64, ne: c.int, flags: c.uint, timeout: ^posix.timespec) -> c.int ---
+		kernel_kevent64 :: proc(
+			fd: i32,
+			changes: [^]KEvent64,
+			nc: c.int,
+			events: [^]KEvent64,
+			ne: c.int,
+			flags: c.uint,
+			timeout: ^posix.timespec,
+		) -> c.int ---
 	}
 }
 
@@ -51,7 +59,10 @@ reactor_kevent :: proc(
 				}
 			}
 
-			flags := c.uint(1) if timeout != nil && timeout.tv_sec == 0 && timeout.tv_nsec == 0 else c.uint(0)
+			flags :=
+				c.uint(1) if timeout != nil &&
+				timeout.tv_sec == 0 &&
+				timeout.tv_nsec == 0 else c.uint(0)
 			n := kernel_kevent64(
 				r.kernel,
 				raw_data(cb[:]),
@@ -129,8 +140,18 @@ reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 
 reactor_kernel_attach :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -> Error {
 	changes := [2]kq.KEvent {
-		{ident = uintptr(socket), filter = .Read, flags = { .Add, .Clear }, udata = rawptr(uintptr(token))},
-		{ident = uintptr(socket), filter = .Write, flags = { .Add, .Clear }, udata = rawptr(uintptr(token))},
+		{
+			ident = uintptr(socket),
+			filter = .Read,
+			flags = { .Add, .Clear },
+			udata = rawptr(uintptr(token)),
+		},
+		{
+			ident = uintptr(socket),
+			filter = .Write,
+			flags = { .Add, .Clear },
+			udata = rawptr(uintptr(token)),
+		},
 	}
 
 	zero: posix.timespec
@@ -153,7 +174,11 @@ reactor_kernel_interrupt :: proc(r: ^Reactor) -> Error {
 
 REACTOR_KERNEL_WAIT_LIMIT :: 24 * time.Hour
 
-reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Duration) -> (int, Error) {
+reactor_kernel_wait :: proc(
+	r: ^Reactor,
+	output: []Ready_Event,
+	timeout: time.Duration,
+) -> (int, Error) {
 	events: [128]kq.KEvent
 	ts: posix.timespec
 	ptr: ^posix.timespec

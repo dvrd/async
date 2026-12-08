@@ -61,7 +61,13 @@ Ready_Event :: struct {
 	directions: Directions,
 }
 
-reactor_init :: proc(r: ^Reactor, owner: ^Runtime, capacity: int, task_capacity: int, allocator: mem.Allocator) -> Error {
+reactor_init :: proc(
+	r: ^Reactor,
+	owner: ^Runtime,
+	capacity: int,
+	task_capacity: int,
+	allocator: mem.Allocator,
+) -> Error {
 	r.runtime = owner
 	r.allocator = allocator
 	r.kernel = -1
@@ -212,7 +218,8 @@ sift_timer_heap_down_locked :: proc(r: ^Reactor, index: int) {
 		soonest := left
 		right := left + 1
 
-		if right < r.timer_count && r.timer_heap[right].timer_deadline < r.timer_heap[left].timer_deadline {
+		if right < r.timer_count &&
+		   r.timer_heap[right].timer_deadline < r.timer_heap[left].timer_deadline {
 			soonest = right
 		}
 
@@ -345,7 +352,12 @@ take_expiry_locked :: proc(slot: ^Waiter, directions: Directions, deadline_ns: i
 }
 
 // Called with r.mu held. Sticky readiness covers the failure-to-suspend race.
-reactor_wait_locked :: proc(r: ^Reactor, slot: ^Waiter, direction: Direction, deadline_ns: i64) -> Error {
+reactor_wait_locked :: proc(
+	r: ^Reactor,
+	slot: ^Waiter,
+	direction: Direction,
+	deadline_ns: i64,
+) -> Error {
 	if take_expiry_locked(slot, { direction }, deadline_ns) {
 		return .Deadline_Exceeded
 	}
@@ -366,7 +378,12 @@ reactor_wait_locked :: proc(r: ^Reactor, slot: ^Waiter, direction: Direction, de
 	return .Pending
 }
 
-reactor_sleep :: proc(r: ^Reactor, task: ^Task, deadline_ns: i64, preserve_earlier := false) -> Error {
+reactor_sleep :: proc(
+	r: ^Reactor,
+	task: ^Task,
+	deadline_ns: i64,
+	preserve_earlier := false,
+) -> Error {
 	sync.lock(&r.mu)
 
 	if preserve_earlier && task.timer_active && task.timer_deadline <= deadline_ns {
@@ -376,7 +393,10 @@ reactor_sleep :: proc(r: ^Reactor, task: ^Task, deadline_ns: i64, preserve_earli
 
 	remove_timer_locked(r, task)
 	task.timer_deadline = deadline_ns
-	assert(r.timer_count < len(r.timer_heap), "more sleeping tasks than the runtime's task capacity")
+	assert(
+		r.timer_count < len(r.timer_heap),
+		"more sleeping tasks than the runtime's task capacity",
+	)
 	r.timer_heap[r.timer_count] = task
 	r.timer_count += 1
 	task.timer_heap_index = u32(r.timer_count)
@@ -434,7 +454,9 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 			}
 
 		} else {
-			for token := r.deadline_head; token != 0; token = r.slots[int(token) - 1].deadline_next {
+			for token := r.deadline_head;
+			    token != 0;
+			    token = r.slots[int(token) - 1].deadline_next {
 				slot := &r.slots[int(token) - 1]
 				left := time.Duration(max(slot.deadline_ns - now, 0))
 

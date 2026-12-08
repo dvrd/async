@@ -92,7 +92,12 @@ adopt_socket :: proc(
 	return { _runtime = r, _epoch = r.epoch, _token = token }, {}
 }
 
-listen :: proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint, backlog: int = 128) -> (Socket, Error) {
+listen :: proc(
+	r: ^Runtime,
+	owner: ^Task,
+	endpoint: net.Endpoint,
+	backlog: int = 128,
+) -> (Socket, Error) {
 	if r == nil || !r.scheduler.initialized {
 		return {}, .Not_Initialized
 	}
@@ -142,7 +147,11 @@ lookup_socket_locked :: proc(socket: Socket) -> (^Waiter, int, Error) {
 // teardown_wait admits a cancelled task too: a wait with a deadline, which
 // lets its on_cancel wait for a close to finish instead of spinning. Caller
 // holds the reactor lock.
-owned_socket_locked :: proc(socket: Socket, kind: Socket_Kind, teardown_wait := false) -> (^Waiter, Error) {
+owned_socket_locked :: proc(
+	socket: Socket,
+	kind: Socket_Kind,
+	teardown_wait := false,
+) -> (^Waiter, Error) {
 	slot, _, err := lookup_socket_locked(socket)
 
 	if err != nil {
@@ -224,7 +233,10 @@ wait_socket :: proc(socket: Socket, direction: Direction, deadline: Deadline) ->
 		err = reactor_wait_locked(&r.reactor, slot, direction, deadline.at)
 	}
 
-	interrupt := err == .Pending && deadline.at > 0 && reactor_deadline_needs_interrupt_locked(&r.reactor, deadline.at)
+	interrupt :=
+		err == .Pending &&
+		deadline.at > 0 &&
+		reactor_deadline_needs_interrupt_locked(&r.reactor, deadline.at)
 	sync.unlock(&r.reactor.mu)
 	if interrupt {
 		reactor_interrupt(&r.reactor)
@@ -506,9 +518,9 @@ socket_admission_locked :: proc(r: ^Runtime, owner: ^Task) -> Error {
 		return .Host_Cancelled
 	}
 
-	if owner.state == .Done || owner.state == .Queued || (owner.state == .Running && owner != _current_task) {
-		return .Task_Busy
-	}
+	if owner.state == .Done { return .Task_Busy }
+	if owner.state == .Queued { return .Task_Busy }
+	if (owner.state == .Running && owner != _current_task) { return .Task_Busy }
 
 	if r.reactor.free_count == 0 {
 		return .Capacity
@@ -577,7 +589,13 @@ begin_connect :: proc(
 		return {}, cloexec
 	}
 
-	handle, adopt_error := adopt_socket(r, owner, socket, .Connecting, connect_deadline_ns = deadline.at)
+	handle, adopt_error := adopt_socket(
+		r,
+		owner,
+		socket,
+		.Connecting,
+		connect_deadline_ns = deadline.at,
+	)
 
 	if adopt_error != nil {
 		return {}, adopt_error
@@ -814,7 +832,11 @@ bind_udp :: proc(r: ^Runtime, owner: ^Task, endpoint: net.Endpoint) -> (Datagram
 // that message, returns its copied prefix/source and Datagram_Truncated; the
 // remainder is discarded, never returned as a second datagram. Pending consumes
 // nothing and borrows dst only during this call; retry after the task resumes.
-receive_udp :: proc(socket: Datagram_Socket, dst: []u8, deadline: Deadline = {}) -> (int, net.Endpoint, Error) {
+receive_udp :: proc(
+	socket: Datagram_Socket,
+	dst: []u8,
+	deadline: Deadline = {},
+) -> (int, net.Endpoint, Error) {
 	if len(dst) == 0 {
 		return 0, {}, .Invalid_Config
 	}
@@ -857,10 +879,16 @@ receive_udp :: proc(socket: Datagram_Socket, dst: []u8, deadline: Deadline = {})
 // Sends one complete datagram, including an empty payload. Pending means no
 // datagram was sent; retry the whole payload, never a stream-style remainder.
 // src is borrowed only for this call. Larger/jumbo payloads are rejected before I/O.
-send_udp :: proc(socket: Datagram_Socket, peer: net.Endpoint, src: []u8, deadline: Deadline = {}) -> (int, Error) {
-	if len(src) > MAX_DATAGRAM_PAYLOAD || peer.address == nil || peer.port <= 0 || peer.port > 65535 {
-		return 0, .Invalid_Config
-	}
+send_udp :: proc(
+	socket: Datagram_Socket,
+	peer: net.Endpoint,
+	src: []u8,
+	deadline: Deadline = {},
+) -> (int, Error) {
+	if len(src) > MAX_DATAGRAM_PAYLOAD { return 0, .Invalid_Config }
+	if peer.address == nil { return 0, .Invalid_Config }
+	if peer.port <= 0 { return 0, .Invalid_Config }
+	if peer.port > 65535 { return 0, .Invalid_Config }
 
 	for {
 		fd, error := operation_socket(socket._socket, deadline, .Datagram, .Write)
@@ -964,9 +992,11 @@ send_udp_ecn :: proc(
 	int,
 	Error,
 ) {
-	if u8(ecn) > 3 || len(src) > MAX_DATAGRAM_PAYLOAD || peer.address == nil || peer.port <= 0 || peer.port > 65535 {
-		return 0, .Invalid_Config
-	}
+	if u8(ecn) > 3 { return 0, .Invalid_Config }
+	if len(src) > MAX_DATAGRAM_PAYLOAD { return 0, .Invalid_Config }
+	if peer.address == nil { return 0, .Invalid_Config }
+	if peer.port <= 0 { return 0, .Invalid_Config }
+	if peer.port > 65535 { return 0, .Invalid_Config }
 
 	for {
 		fd, error := operation_socket(socket._socket, deadline, .Datagram, .Write)
@@ -1107,12 +1137,23 @@ wait_stream :: proc(socket: Socket, read, write: bool, deadline: Deadline = {}) 
 // write interest with one earliest deadline. None is a readiness hint, so
 // retry the I/O; Pending means the task returns Waiting. A caller that keeps a
 // datagram pending after Would_Block waits for both directions at once.
-wait_datagram :: proc(socket: Datagram_Socket, read, write: bool, deadline: Deadline = {}) -> Error {
+wait_datagram :: proc(
+	socket: Datagram_Socket,
+	read,
+	write: bool,
+	deadline: Deadline = {},
+) -> Error {
 	return wait_directions(socket._socket, .Datagram, read, write, deadline)
 }
 
 // The body of wait_stream and wait_datagram, for a slot of kind.
-wait_directions :: proc(socket: Socket, kind: Socket_Kind, read, write: bool, deadline: Deadline) -> Error {
+wait_directions :: proc(
+	socket: Socket,
+	kind: Socket_Kind,
+	read,
+	write: bool,
+	deadline: Deadline,
+) -> Error {
 	if !read && !write {
 		return .Invalid_Config
 	}
@@ -1151,7 +1192,10 @@ wait_directions :: proc(socket: Socket, kind: Socket_Kind, read, write: bool, de
 		}
 	}
 
-	interrupt := error == .Pending && deadline.at > 0 && reactor_deadline_needs_interrupt_locked(&r.reactor, deadline.at)
+	interrupt :=
+		error == .Pending &&
+		deadline.at > 0 &&
+		reactor_deadline_needs_interrupt_locked(&r.reactor, deadline.at)
 	sync.unlock(&r.reactor.mu)
 	if interrupt {
 		reactor_interrupt(&r.reactor)
@@ -1160,7 +1204,12 @@ wait_directions :: proc(socket: Socket, kind: Socket_Kind, read, write: bool, de
 	return error
 }
 
-stream_wait_locked :: proc(r: ^Reactor, slot: ^Waiter, directions: Directions, deadline_ns: i64) -> Error {
+stream_wait_locked :: proc(
+	r: ^Reactor,
+	slot: ^Waiter,
+	directions: Directions,
+	deadline_ns: i64,
+) -> Error {
 	assert(directions != {})
 	if take_expiry_locked(slot, directions, deadline_ns) {
 		return .Deadline_Exceeded
@@ -1232,7 +1281,9 @@ probe_stream :: proc(socket: Socket) -> (Stream_Probe, Error) {
 connect_supported :: proc() -> bool {
 	using net
 
-	when #defined(TCP_NONBLOCKING_CONNECT_SUPPORTED) && #defined(begin_tcp_connect) && #defined(poll_tcp_connect) {
+	when #defined(TCP_NONBLOCKING_CONNECT_SUPPORTED) &&
+	     #defined(begin_tcp_connect) &&
+	     #defined(poll_tcp_connect) {
 		return TCP_NONBLOCKING_CONNECT_SUPPORTED
 	} else {
 		return false
@@ -1242,7 +1293,9 @@ connect_supported :: proc() -> bool {
 connect_native_begin :: proc(endpoint: net.Endpoint) -> (net.TCP_Socket, bool, Error) {
 	using net
 
-	when #defined(TCP_NONBLOCKING_CONNECT_SUPPORTED) && #defined(begin_tcp_connect) && #defined(poll_tcp_connect) {
+	when #defined(TCP_NONBLOCKING_CONNECT_SUPPORTED) &&
+	     #defined(begin_tcp_connect) &&
+	     #defined(poll_tcp_connect) {
 		when TCP_NONBLOCKING_CONNECT_SUPPORTED {
 			socket, connected, cause := begin_tcp_connect(endpoint)
 
@@ -1260,7 +1313,9 @@ connect_native_begin :: proc(endpoint: net.Endpoint) -> (net.TCP_Socket, bool, E
 connect_native_poll :: proc(socket: net.TCP_Socket) -> (bool, Error) {
 	using net
 
-	when #defined(TCP_NONBLOCKING_CONNECT_SUPPORTED) && #defined(begin_tcp_connect) && #defined(poll_tcp_connect) {
+	when #defined(TCP_NONBLOCKING_CONNECT_SUPPORTED) &&
+	     #defined(begin_tcp_connect) &&
+	     #defined(poll_tcp_connect) {
 		when TCP_NONBLOCKING_CONNECT_SUPPORTED {
 			connected, cause := poll_tcp_connect(socket)
 
@@ -1279,9 +1334,14 @@ connect_native_poll :: proc(socket: net.TCP_Socket) -> (bool, Error) {
 // ordinary runtime TCP usable while lacking the net callback/Executor contract.
 callback_transport_supported :: proc() -> bool {
 	using net
-	when #defined(
-		Async_Connection,
-	) && #defined(Async_Executor) && #defined(Async_Operation) && #defined(Async_Result) && #defined(async_read) && #defined(async_write) && #defined(async_cancel) && #defined(async_close) {
+	when #defined(Async_Connection) &&
+	     #defined(Async_Executor) &&
+	     #defined(Async_Operation) &&
+	     #defined(Async_Result) &&
+	     #defined(async_read) &&
+	     #defined(async_write) &&
+	     #defined(async_cancel) &&
+	     #defined(async_close) {
 		return true
 	} else {
 		return false

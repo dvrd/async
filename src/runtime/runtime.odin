@@ -156,7 +156,8 @@ network_error :: proc(e: net.Network_Error) -> Error {
 // core:os's is_platform_error tells a Platform_Error.
 is_network_error :: proc(e: Error) -> bool {
 	#partial switch _ in e {
-	case net.Create_Socket_Error, net.Dial_Error, net.Listen_Error, net.Accept_Error, net.Bind_Error,
+	case net.Create_Socket_Error, net.Dial_Error, net.Listen_Error, net.Accept_Error,
+		net.Bind_Error,
 	     net.TCP_Send_Error, net.UDP_Send_Error, net.TCP_Recv_Error, net.UDP_Recv_Error,
 	     net.Socket_Info_Error, net.Socket_Option_Error, net.Set_Blocking_Error, net.Shutdown_Error,
 	     net.Connection_Error:
@@ -275,7 +276,14 @@ init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 		allocator = runtime.heap_allocator()
 	}
 
-	if err := _scheduler_init(&r.scheduler, config.workers, config.task_capacity, allocator, temp_bytes); err != nil {
+	if err := _scheduler_init(
+		&r.scheduler,
+		config.workers,
+		config.task_capacity,
+		allocator,
+		temp_bytes,
+	);
+	   err != nil {
 		r^ = {}
 		return err
 	}
@@ -284,7 +292,8 @@ init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 	r.allocator = allocator
 	r.scheduler.runtime = r
 
-	if err := reactor_init(&r.reactor, r, config.io_capacity, config.task_capacity, allocator); err != nil {
+	if err := reactor_init(&r.reactor, r, config.io_capacity, config.task_capacity, allocator);
+	   err != nil {
 		_scheduler_destroy(&r.scheduler)
 		r^ = {}
 		return err
@@ -884,7 +893,11 @@ Capacity_Storage :: struct {
 	free_slots: []int,
 }
 
-capacity_storage_allocate :: proc(r: ^Runtime, requested: Capacity, staged: ^Capacity_Storage) -> mem.Allocator_Error {
+capacity_storage_allocate :: proc(
+	r: ^Runtime,
+	requested: Capacity,
+	staged: ^Capacity_Storage,
+) -> mem.Allocator_Error {
 	err: mem.Allocator_Error
 
 	if requested.tasks > len(r.scheduler.ready) {
@@ -917,7 +930,11 @@ capacity_storage_allocate :: proc(r: ^Runtime, requested: Capacity, staged: ^Cap
 	return nil
 }
 
-capacity_storage_commit :: proc(r: ^Runtime, staged: ^Capacity_Storage, metrics: ^Reserve_Metrics = nil) {
+capacity_storage_commit :: proc(
+	r: ^Runtime,
+	staged: ^Capacity_Storage,
+	metrics: ^Reserve_Metrics = nil,
+) {
 	s := &r.scheduler
 	rx := &r.reactor
 
@@ -988,7 +1005,10 @@ Reserve_Metrics :: struct {
 
 // Preserves reserve's errors, ownership and atomic commit. Only this explicit
 // path reads profiling clocks; ordinary reserve keeps its original signature.
-reserve_measured :: proc(r: ^Runtime, requested: Capacity) -> (error: Error, metrics: Reserve_Metrics) {
+reserve_measured :: proc(
+	r: ^Runtime,
+	requested: Capacity,
+) -> (error: Error, metrics: Reserve_Metrics) {
 	start := time.tick_now()
 
 	if r == nil {

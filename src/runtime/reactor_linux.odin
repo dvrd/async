@@ -91,7 +91,11 @@ reactor_kernel_interrupt :: proc(r: ^Reactor) -> Error {
 	}
 }
 
-reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Duration) -> (int, Error) {
+reactor_kernel_wait :: proc(
+	r: ^Reactor,
+	output: []Ready_Event,
+	timeout: time.Duration,
+) -> (int, Error) {
 	events: [128]linux.EPoll_Event
 	ms :=
 		i32(-1) if \
@@ -132,7 +136,10 @@ reactor_kernel_wait :: proc(r: ^Reactor, output: []Ready_Event, timeout: time.Du
 		}
 
 		directions: Directions
-		if .IN in event.events || .RDHUP in event.events || .HUP in event.events || .ERR in event.events {
+		if .IN in event.events ||
+		   .RDHUP in event.events ||
+		   .HUP in event.events ||
+		   .ERR in event.events {
 			directions += { .Read }
 		}
 
