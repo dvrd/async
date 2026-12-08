@@ -210,7 +210,12 @@ frame_encode :: proc(
 
 // The header size of the frame frame_encode would write for these arguments,
 // masked, and its error otherwise; version as frame_encode's.
-frame_encoded_header_size :: proc(fin: bool, opcode: Opcode, payload: []u8, version := VERSION_RFC) -> (int, Frame_Error) {
+frame_encoded_header_size :: proc(
+	fin: bool,
+	opcode: Opcode,
+	payload: []u8,
+	version := VERSION_RFC,
+) -> (int, Frame_Error) {
 	if !frame_opcode_valid(opcode) {
 		return 0, .Invalid_Opcode
 	}

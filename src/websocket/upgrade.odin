@@ -358,7 +358,11 @@ upgrade_request_headers :: proc(
 		needed += len(protocol) + (2 if i > 0 else 0)
 	}
 
-	fields := 1 + (0 if extended else 2) + (1 if origin != "" else 0) + (1 if len(subprotocols) > 0 else 0)
+	fields :=
+		1 +
+		(0 if extended else 2) +
+		(1 if origin != "" else 0) +
+		(1 if len(subprotocols) > 0 else 0)
 
 	if len(storage) < needed || len(out) < fields {
 		return 0, .Destination_Undersized
@@ -396,7 +400,11 @@ upgrade_request_headers :: proc(
 			at += copy(storage[at:], protocol)
 		}
 
-		out[count] = { "sec-websocket-protocol" if extended else "Sec-WebSocket-Protocol", string(storage[start:at]) }
+		out[count] = {
+			"sec-websocket-protocol" if extended else "Sec-WebSocket-Protocol",
+			string(storage[start:at]),
+		}
+
 		count += 1
 	}
 
@@ -487,7 +495,11 @@ Upgrade_Request_Fields :: struct {
 // Origin, Sec-WebSocket-Origin, Sec-WebSocket-Version and
 // Sec-WebSocket-Protocol, which both request forms share. Other fields are
 // ignored.
-upgrade_request_common_field :: proc(fields: ^Upgrade_Request_Fields, name, value: string) -> Upgrade_Error {
+upgrade_request_common_field :: proc(
+	fields: ^Upgrade_Request_Fields,
+	name,
+	value: string,
+) -> Upgrade_Error {
 	switch {
 	case http.ascii_equal_fold(name, "sec-websocket-version"):
 		if fields.version_seen {
