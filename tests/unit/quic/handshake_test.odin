@@ -13,7 +13,6 @@ import "core:testing"
 import "core:time"
 import "shared:async/tls"
 
-@(private)
 tp_put :: proc(dst: []u8, at: ^int, id: u64, value: []u8) {
 	n, e := varint_encode(dst[at^:], id)
 	assert(e == .None)
@@ -24,18 +23,14 @@ tp_put :: proc(dst: []u8, at: ^int, id: u64, value: []u8) {
 	at^ += copy(dst[at^:], value)
 }
 
-@(private)
 tp_source := [?]u8{1, 2, 3, 4, 5, 6, 7, 8}
 
-@(private)
 tp_original := [?]u8{9, 9, 9, 9, 9, 9, 9, 9}
 
-@(private)
 tp_context :: proc(sender: Role) -> Transport_Parameter_Context {
 	return {sender = sender, initial_source_id = tp_source[:], original_destination_id = tp_original[:]}
 }
 
-@(private)
 tp_base :: proc(dst: []u8, ctx: Transport_Parameter_Context) -> int {
 	at := 0
 	if ctx.sender == .Server {
@@ -211,7 +206,6 @@ early_allow_get :: proc(method: string) -> bool {
 	return method == "GET"
 }
 
-@(private)
 early_test_nst :: proc(dst: []u8, ticket: []u8) -> []u8 {
 	body := 4 + 4 + 1 + 1 + 2 + len(ticket) + 2 + 8
 	if len(dst) < 4 + body || len(ticket) != 4 {
@@ -778,7 +772,6 @@ handshake_discard_directions_and_alpn :: proc(t: ^testing.T) {
 	testing.expect_value(t, failed, .Invalid_Keys)
 }
 
-@(private)
 crypto_owner_unchanged :: proc(a, b: ^Crypto_Reassembly) -> bool {
 	return raw_data(a.buf) == raw_data(b.buf) &&
 		len(a.buf) == len(b.buf) &&

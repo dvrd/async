@@ -1351,7 +1351,6 @@ conn_application_close_uses_available_1rtt_keys_before_handshake_done :: proc(t:
 	testing.expect_value(t, p.client.phase, .Draining)
 }
 
-@(private)
 reserved_application_packet :: proc(p: ^Pair, bad_tag: bool) -> []u8 {
 	packet := make([]u8, 64)
 	pn := p.client.model.spaces[2].next_send
@@ -1687,7 +1686,6 @@ conn_post_handshake_crypto_loss_ack_and_no_duplicate_delivery :: proc(t: ^testin
 	testing.expect_value(t, len(quic.peek_post_handshake(p.client)), 0)
 }
 
-@(private)
 migration_response_packet :: proc(p: ^Pair, dst: []u8, token: [8]u8, pn: u64, bad_tag: bool = false) -> int {
 	plain: [9]u8
 	plain[0] = 0x1b
@@ -1775,7 +1773,6 @@ conn_encrypted_cross_path_response_validates_origin_and_preserves_cid_binding ::
 	testing.expect_value(t, p.client.migration.active, candidate)
 }
 
-@(private)
 migration_peer_packet :: proc(p: ^Pair, dst, plain: []u8, pn: u64, bad_tag: bool = false) -> int {
 	hn, _, he := quic.short_header_encode_v1(
 		dst,
@@ -2137,7 +2134,6 @@ conn_local_migration_waits_for_client_handshake_confirmation :: proc(t: ^testing
 	testing.expect_value(t, p.client.migration, before)
 }
 
-@(private)
 migration_pair :: proc(t: ^testing.T) -> ^Pair {
 	p := open_pair(t, wide_limits(), false)
 	settle(t, p)
@@ -2147,7 +2143,6 @@ migration_pair :: proc(t: ^testing.T) -> ^Pair {
 	return p
 }
 
-@(private)
 migration_exchange :: proc(
 	t: ^testing.T,
 	p: ^Pair,

@@ -420,7 +420,6 @@ post_handshake_bytes_of_a_lost_packet_are_sent_again :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.post_handshake.send_off, 3)
 }
 
-@(private)
 aead_fixture :: proc(t: ^testing.T, c: ^Connection, aead: Aead) {
 	cid_fixture(c)
 	c.hs.role = .Client
@@ -660,7 +659,6 @@ post_handshake_owned_ack_retirement_and_replay_window :: proc(t: ^testing.T) {
 
 // Bytes already in the receive window, as receive_stream left them. The
 // recovery model has no stream slot: a close drops those, and release then fails.
-@(private)
 stage_closed_recv :: proc(c: ^Connection, payload: []u8) -> ^Buf {
 	pool_inline(c)
 	c.initialized = true

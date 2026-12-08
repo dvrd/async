@@ -5,7 +5,6 @@ import "core:net"
 import "core:testing"
 import "shared:async/tls"
 
-@(private)
 early_protocol_fixture :: proc() -> ^Connection {
 	c := new(Connection)
 	h := Handshake {
@@ -48,7 +47,6 @@ early_protocol_fixture :: proc() -> ^Connection {
 	return c
 }
 
-@(private)
 early_protocol_packet :: proc(
 	c: ^Connection,
 	dst, plain: []u8,
@@ -334,7 +332,6 @@ early_zero_length_cids_cannot_gain_or_retire_connection_ids :: proc(t: ^testing.
 	}
 }
 
-@(private)
 early_protocol_expect_response :: proc(t: ^testing.T, c: ^Connection, peer: net.Endpoint, want: [8]u8, now: i64) {
 	packet: [CONNECTION_MAX_DATAGRAM]u8
 	n: int
@@ -406,7 +403,6 @@ early_zero_cid_challenges_respond_after_confirmation_without_migration :: proc(t
 	testing.expect(t, !c.migration.enabled)
 }
 
-@(private)
 early_protocol_application_packet :: proc(c: ^Connection, dst, plain: []u8, pn: u64) -> int {
 	hn, _, he := short_header_encode_v1(
 		dst,

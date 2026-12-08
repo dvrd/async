@@ -238,7 +238,6 @@ retry_tokens_reject_authenticated_future_timestamp :: proc(t: ^testing.T) {
 	testing.expect_value(t, opened, .Clock)
 }
 
-@(private)
 reset_test_key :: proc() -> [32]u8 {return [32]u8{0 = 1, 31 = 7}}
 
 @(test)

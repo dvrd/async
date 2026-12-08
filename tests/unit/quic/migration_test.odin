@@ -109,7 +109,6 @@ two_path_challenges_on_one_path_are_both_queued :: proc(t: ^testing.T) {
 	testing.expect_value(t, path.responses[1], second)
 }
 
-@(private)
 cid_fixture :: proc(c: ^Connection) {
 	c.initialized = true
 	c.phase = .Established
@@ -432,7 +431,6 @@ path_candidate_budget_expiry_and_active_path_survive_exhaustion :: proc(t: ^test
 	testing.expect_value(t, active_endpoint(&c).port, 1234)
 }
 
-@(private)
 reset_token_cid_fixture :: proc(c: ^Connection) {
 	c.initialized = true
 	c.phase = .Established
@@ -462,7 +460,6 @@ reset_token_cid_fixture :: proc(c: ^Connection) {
 	assert(apply_ids(c, p, c.local_cid[:8]) == .None)
 }
 
-@(private)
 reset_token_firsts :: proc(c: ^Connection) -> (firsts: [CID_SLOTS]u8, n: int) {
 	tokens: [CID_SLOTS][16]u8
 	n = peer_reset_tokens(c, tokens[:])
@@ -472,7 +469,6 @@ reset_token_firsts :: proc(c: ^Connection) -> (firsts: [CID_SLOTS]u8, n: int) {
 	return
 }
 
-@(private)
 reset_token_listed :: proc(firsts: [CID_SLOTS]u8, n: int, first: u8) -> bool {
 	for i in 0 ..< n {
 		if firsts[i] == first {

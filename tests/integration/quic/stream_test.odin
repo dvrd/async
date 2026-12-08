@@ -7,7 +7,6 @@ import http3 "shared:async/http/v3"
 import "shared:async/quic"
 import sim "../../support/quic_sim"
 
-@(private)
 four_stream_limits :: proc() -> quic.Recovery_Limits {
 	limits := wide_limits()
 	limits.max_streams = 4
@@ -16,7 +15,6 @@ four_stream_limits :: proc() -> quic.Recovery_Limits {
 }
 
 // One round of traffic. When nothing moves, the earliest timer fires.
-@(private)
 pair_round :: proc(t: ^testing.T, p: ^Pair) {
 	cn, ce := post(p, p.client, {})
 	sn, se := post(p, p.server, {})
@@ -40,7 +38,6 @@ pair_round :: proc(t: ^testing.T, p: ^Pair) {
 }
 
 // A request and response on a client bidirectional stream, read to the end.
-@(private)
 exchange :: proc(t: ^testing.T, p: ^Pair, id: u64) -> bool {
 	got: [8]u8
 	n, e := quic.write(p.client, id, []u8{'q'}, true)
@@ -177,7 +174,6 @@ conn_raised_stream_limits_carry_many_streams_of_both_kinds :: proc(t: ^testing.T
 	testing.expect_value(t, p.server.fail_code, u64(0x4))
 }
 
-@(private)
 many_stream_limits :: proc() -> quic.Recovery_Limits {
 	limits := wide_limits()
 	limits.max_streams = 1000
@@ -185,7 +181,6 @@ many_stream_limits :: proc() -> quic.Recovery_Limits {
 	return limits
 }
 
-@(private)
 has_record :: proc(c: ^quic.Connection, id: u64) -> bool {
 	for b in c.bufs {
 		if b.used && b.id == id {
@@ -196,7 +191,6 @@ has_record :: proc(c: ^quic.Connection, id: u64) -> bool {
 }
 
 // A real protected packet from the client that the client's model never sent.
-@(private)
 inject_from_client :: proc(t: ^testing.T, p: ^Pair, content: []u8) -> quic.Connection_Error {
 	packet := raw_application_packet(t, p, content)
 	defer delete(packet)
@@ -496,10 +490,8 @@ conn_released_reset_stream_returns_its_unread_connection_credit :: proc(t: ^test
 	testing.expect_value(t, p.client.model.max_data, limit + 200)
 }
 
-@(private)
 sim_tick :: proc(at: i64) -> sim.Tick {return sim.Tick(at)}
 
-@(private)
 sim_send :: proc(p: ^Pair, src, dst: sim.Address, packet: []u8) -> sim.Error {
 	return sim.send(&p.link, src, dst, packet, {})
 }
@@ -536,17 +528,14 @@ conn_stream_waiting_for_credit_stays_open_and_keeps_later_streams_in_order :: pr
 BULK_WINDOW :: 64 * 1024
 BULK_BYTES :: 200_000
 
-@(private)
 bulk_windows :: proc() -> quic.Stream_Windows {
 	return {send = BULK_WINDOW, recv = BULK_WINDOW, allocator = context.allocator}
 }
 
-@(private)
 bulk_byte :: proc(seed, i: int) -> u8 {
 	return u8((i * 131 + i >> 9 + seed) % 251)
 }
 
-@(private)
 bulk_random :: proc(state: ^u64) -> u64 {
 	state^ ~= state^ << 13
 	state^ ~= state^ >> 7
@@ -555,7 +544,6 @@ bulk_random :: proc(state: ^u64) -> u64 {
 }
 
 // One direction of a bulk transfer on stream 0.
-@(private)
 Bulk_Side :: struct {
 	c:             ^quic.Connection,
 	seed:          int,
@@ -564,7 +552,6 @@ Bulk_Side :: struct {
 	largest_write: int,
 }
 
-@(private)
 bulk_step :: proc(t: ^testing.T, side, other: ^Bulk_Side) {
 	chunk: [4096]u8
 	for side.written < BULK_BYTES {
@@ -663,7 +650,6 @@ conn_adopted_wide_windows_carry_bulk_both_ways_through_loss_and_reordering :: pr
 	bulk_transfer(t, p)
 }
 
-@(private)
 bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
 	send, recv := quic.stream_windows(p.client)
 	testing.expect(t, send == BULK_WINDOW && recv == BULK_WINDOW)
@@ -772,7 +758,6 @@ bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
 	}
 }
 
-@(private)
 adopt_from :: proc(p: ^Pair, windows: quic.Stream_Windows, recv_max_stream_data: u64) -> quic.Adopt_Config {
 	limits := wide_limits()
 	limits.recv_max_stream_data = recv_max_stream_data
@@ -1034,7 +1019,6 @@ conn_stream_credit_leaves_application_limited_alone :: proc(t: ^testing.T) {
 
 // Exchanges packets and fires due timers until neither side has anything to
 // send, so lost frames are sent again.
-@(private)
 run_out :: proc(t: ^testing.T, p: ^Pair) {
 	for _ in 0 ..< 200 {
 		cn, _ := post(p, p.client, {})
@@ -1098,7 +1082,6 @@ conn_stop_sending_frees_the_stream_only_when_the_reset_arrives :: proc(t: ^testi
 	testing.expect_value(t, p.client.model.max_data, limit + 200)
 }
 
-@(private)
 send_limit_of :: proc(c: ^quic.Connection, id: u64) -> u64 {
 	for b in c.bufs {
 		if b.used && b.id == id {
