@@ -1159,6 +1159,32 @@ client_post_handshake_takes_a_ticket_split_across_records :: proc(t: ^testing.T)
 	}
 }
 
+// The Socket offers no resumption: it drops a NewSessionTicket, whole or
+// across records, where upstream's client fails (OpenSSL sends two after
+// every handshake). A KeyUpdate still has to fit its record.
+@(test)
+socket_client_drops_a_ticket :: proc(t: ^testing.T) {
+	ticket := post_test_ticket()
+	whole := new(Conn)
+	defer free(whole)
+	whole.upstream_client = true
+	testing.expect_value(t, application_post_handshake(whole, ticket[:]), nil)
+	testing.expect_value(t, whole.application.post_used, 0)
+
+	split := new(Conn)
+	defer free(split)
+	split.upstream_client = true
+	testing.expect_value(t, application_post_handshake(split, ticket[:8]), nil)
+	testing.expect_value(t, application_post_handshake(split, ticket[8:]), nil)
+	testing.expect_value(t, split.application.post_used, 0)
+
+	update := new(Conn)
+	defer free(update)
+	update.upstream_client = true
+	cut := [?]u8{24, 0, 0, 1}
+	testing.expect_value(t, application_post_handshake(update, cut[:]), Error(.Record_Boundary_Violation))
+}
+
 // A change_cipher_spec record after the TLS 1.3 handshake ends an async
 // read (RFC 8446 section 5).
 @(test)

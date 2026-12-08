@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### `tls.Socket` drops a NewSessionTicket instead of failing
+
+The blocking `tls.Socket` client refused every post-handshake message but KeyUpdate, as upstream's client does, so against a server that sends session tickets after its handshake (OpenSSL sends two) the first `recv` sent `internal_error` and returned `Unknown`. It now drops each ticket, whole or across records; it still offers no resumption, and a KeyUpdate must still end its record. **Hosts check:** nothing to change; a host that worked around the failure by retrying on a new connection can stop.
+
 ### Sockets are close-on-exec from the moment core:net creates them
 
 The fork pinned in `ODIN_COMMIT` (`db7615526`) creates and accepts every socket close-on-exec, and on Darwin does it under a lock that `os.process_start` takes across its fork. `listen`, `accept`, `begin_connect`, `bind_udp`, the HTTP/3 UDP sockets and the TLS capsule's blocking dials no longer set the flag after the call, so the window in which a fork+exec on another thread inherited such a descriptor is gone. `set_close_on_exec` stays for a descriptor a host creates another way. **Hosts check:** nothing to change; a host that spawns processes through something other than `os.process_start` on Darwin still sees the window for sockets created while it forks.

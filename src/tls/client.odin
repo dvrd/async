@@ -1477,12 +1477,6 @@ application_post_handshake :: proc(conn: ^Conn, content: []u8) -> Error {
 			   header_error != nil {
 				return header_error
 			}
-
-			// Upstream's client offers no resumption and takes a ticket for
-			// a protocol error.
-			if conn.upstream_client && state.post_handshake[0] != u8(Handshake_Type.Key_Update) {
-				return .Invalid_Post_Handshake
-			}
 		}
 
 		count := min(state.post_expected - state.post_used, len(content) - at)
@@ -1490,7 +1484,9 @@ application_post_handshake :: proc(conn: ^Conn, content: []u8) -> Error {
 		state.post_used += count
 		at += count
 		if state.post_used < state.post_expected {
-			if conn.upstream_client {
+			// Upstream's client takes one whole KeyUpdate per record. A ticket
+			// may span records: it offers no resumption and drops the ticket.
+			if conn.upstream_client && state.post_handshake[0] == u8(Handshake_Type.Key_Update) {
 				return .Record_Boundary_Violation
 			}
 

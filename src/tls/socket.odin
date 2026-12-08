@@ -19,9 +19,11 @@ import "core:time"
 // sends for each failure and the Error it returns. Conn.upstream_client makes
 // the engine refuse what upstream refuses (a HelloRetryRequest, a
 // ChangeCipherSpec before the ServerHello or a second one after it, any
-// EncryptedExtensions extension but server_name and ALPN, a
-// NewSessionTicket) and accept what it accepts (any host name of at most
-// SNI_MAX_HOSTNAME_SIZE bytes, any number of ALPN protocols).
+// EncryptedExtensions extension but server_name and ALPN) and accept what it
+// accepts (any host name of at most SNI_MAX_HOSTNAME_SIZE bytes, any number of
+// ALPN protocols). A NewSessionTicket is the exception: upstream refuses it,
+// which breaks the socket against every server that sends one after its
+// handshake (OpenSSL sends two), so the Socket drops it instead.
 
 // client_handshake performs a TLS handshake given an established
 // TCP connection (`net_socket`).  `trust_roots` is expected to be
