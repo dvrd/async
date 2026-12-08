@@ -920,3 +920,39 @@ h3_server_service_passes_by_a_quiet_connection :: proc(t: ^testing.T) {
 	p.sent_bytes_in = p.bytes_in
 	testing.expect(t, !live_service_skips(p, transport_now()), "an open request is serviced")
 }
+
+// listener_next_wait takes a connection server_service passes by at the due
+// time it recorded, without walking its slots; any other connection's timers
+// are read again.
+@(test)
+h3_listener_next_wait_reads_a_quiet_connection_from_its_due_time :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	ts := test_server_open()
+	defer test_server_close(ts)
+	s := &ts.server
+	s.have_socket = true
+	p := new(Live)
+	defer free(p)
+	pair := open_live_pair(t, p)
+	defer close_live_pair(pair)
+	p.adopted = true
+	p.complete = true
+	p.have_peer = true
+	p.config = s.config
+	ts.peers[0] = &p.conn
+	defer ts.peers[0] = nil
+
+	server_service(&s.ln, false)
+	testing.expect(t, live_service_skips(p, transport_now()), "a quiet connection is passed by")
+
+	// A due time the connection's own timers do not hold: only the record
+	// gives it.
+	p.next_due_ms = transport_now() + 5
+	wait, armed, write := listener_next_wait(s)
+	testing.expectf(t, armed && !write && wait <= 5 * time.Millisecond, "the recorded due time: %v %v %v", wait, armed, write)
+
+	// A datagram since it last sent: its timers are read, not the record.
+	p.bytes_in += 100
+	wait, armed, _ = listener_next_wait(s)
+	testing.expectf(t, armed && wait > 5 * time.Millisecond, "its own timers: %v %v", wait, armed)
+}

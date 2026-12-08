@@ -3364,6 +3364,15 @@ listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bo
 			write = true
 		}
 
+		// A connection server_service passes by changed nothing since it last
+		// serviced it whole, so the due time it recorded then still stands. A
+		// listener holding many quiet connections pays one check for each
+		// instead of a walk of its stream slots.
+		if live_service_skips(p, now) {
+			note(&earliest, p.next_due_ms)
+			continue
+		}
+
 		// A connection in its closing state wakes the listener when that ends.
 		if live_closing(p) {
 			if timer := quic.connection_timer(&p.transport, now); timer.armed {
