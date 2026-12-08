@@ -139,6 +139,7 @@ socket_test_serve :: proc(server: ^Socket_Test_Server) {
 		if server.script == .Echo_Then_Reset {
 			// The deferred close sends the RST.
 			_ = net.set_option(fd, .Linger, time.Duration(0))
+			engine_server_async_abandon(engine)
 			return
 		}
 	}
