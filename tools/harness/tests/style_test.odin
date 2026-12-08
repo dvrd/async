@@ -227,3 +227,21 @@ style_private_covers_tests_and_tools :: proc(t: ^testing.T) {
 	testing.expect(t, len(tool.style_check_private("package p\n\nTEXT :: \"@(private)\"\n")) == 0, "a string literal is reported")
 	testing.expect(t, len(tool.style_check_private("package p\n\n@(rodata, private)\nTABLE := [1]int{1}\n")) == 1, "a list with private is not reported")
 }
+
+// A line of 100 columns passes, 101 fails, and a tab counts to the next
+// multiple of 4.
+@(test)
+style_columns_limit :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	defer free_all(context.temp_allocator)
+
+	fits := strings.concatenate({"package p\n\n// ", strings.repeat("x", 97), "\n"})
+	wide := strings.concatenate({"package p\n\n// ", strings.repeat("x", 98), "\n"})
+	tab_fits := strings.concatenate({"package p\n\n\t// ", strings.repeat("x", 93), "\n"})
+	tab_wide := strings.concatenate({"package p\n\n\t// ", strings.repeat("x", 94), "\n"})
+
+	testing.expect(t, !style_has_rule(tool.style_check_text(fits, false)[:], tool.STYLE_RULE_COLUMNS), "100 columns flagged")
+	testing.expect(t, style_has_rule(tool.style_check_text(wide, false)[:], tool.STYLE_RULE_COLUMNS), "101 columns not flagged")
+	testing.expect(t, !style_has_rule(tool.style_check_text(tab_fits, false)[:], tool.STYLE_RULE_COLUMNS), "tab then 96 flagged")
+	testing.expect(t, style_has_rule(tool.style_check_text(tab_wide, false)[:], tool.STYLE_RULE_COLUMNS), "tab then 97 not flagged")
+}

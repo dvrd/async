@@ -17,6 +17,7 @@ import "core:strings"
 //   A guard is written on one line when that fits STYLE_WIDTH columns.
 // - braces: an innermost single-line brace pair is spaced, { x }, and the
 //   fields of such a literal are written name = value.
+// - columns: no line is wider than STYLE_COLUMNS; reported, never rewritten.
 // - blank lines: one after a bare }, one between a one-line := declaration
 //   and the if, for, switch or return that follows, and one after a
 //   single-line guard; none doubled, none after { and none before a closing
@@ -26,6 +27,7 @@ import "core:strings"
 // package's top-level declarations keep their braces as written: the API
 // snapshot (api/async.txt) records them verbatim.
 STYLE_WIDTH :: 100
+STYLE_COLUMNS :: STYLE_WIDTH
 STYLE_TAB :: 4
 
 Style_Finding :: struct {
@@ -43,6 +45,7 @@ STYLE_RULE_DOUBLED :: "a doubled blank line"
 STYLE_RULE_AFTER_OPEN :: "a blank line after an opening brace"
 STYLE_RULE_BEFORE_CLOSE :: "a blank line before a closing brace"
 STYLE_RULE_BEFORE_CASE :: "a blank line before a case"
+STYLE_RULE_COLUMNS :: "a line is wider than 100 columns"
 
 style_main :: proc(fix: bool) {
 	paths: [dynamic]string
@@ -130,6 +133,7 @@ style_check_text :: proc(text: string, root: bool) -> [dynamic]Style_Finding {
 	style_guards(lines, &findings)
 	style_braces(lines, root, &findings)
 	style_blank_lines(lines, &findings)
+	style_columns(lines, &findings)
 	slice.sort_by(findings[:], proc(a, b: Style_Finding) -> bool { return a.line < b.line })
 
 	return findings
@@ -164,6 +168,16 @@ style_fix_text :: proc(text: string, root: bool) -> string {
 
 style_lines :: proc(text: string) -> []string {
 	return strings.split(text, "\n")
+}
+
+// Every line fits STYLE_COLUMNS columns, tabs counted to the next multiple of
+// STYLE_TAB. The fixer does not wrap: a wrap is written by hand.
+style_columns :: proc(lines: []string, findings: ^[dynamic]Style_Finding) {
+	for line, i in lines {
+		if style_width(line) > STYLE_COLUMNS {
+			append(findings, Style_Finding{line = i + 1, rule = STYLE_RULE_COLUMNS})
+		}
+	}
 }
 
 // ---------------------------------------------------------------- lexing
