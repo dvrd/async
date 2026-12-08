@@ -597,7 +597,11 @@ ceil_log2 :: proc(v: u64) -> int {
 }
 
 // RFC 9000 Appendix A.2. Truncation keeps the least significant nbytes.
-pn_wire_length :: proc(full_pn: u64, has_largest_acked: bool, largest_acked: u64) -> (nbytes: int, truncated: u64, err: Recovery_Error) {
+pn_wire_length :: proc(
+	full_pn: u64,
+	has_largest_acked: bool,
+	largest_acked: u64,
+) -> (nbytes: int, truncated: u64, err: Recovery_Error) {
 	if full_pn >= u64(1) << 62 {
 		return 0, 0, .Invalid_Input
 	}
@@ -657,7 +661,9 @@ pn_decode :: proc(has_largest: bool, largest, truncated: u64, pn_nbits: int) -> 
 
 	if expected >= pn_hwin && candidate <= expected - pn_hwin && candidate < limit {
 		candidate += pn_win
-	} else if expected <= max(u64) - pn_hwin && candidate > expected + pn_hwin && candidate >= pn_win {
+	} else if expected <= max(u64) - pn_hwin &&
+	          candidate > expected + pn_hwin &&
+	          candidate >= pn_win {
 		candidate -= pn_win
 	}
 
@@ -693,5 +699,8 @@ recovery_reject_early_packets :: proc(model: ^Recovery) -> Recovery_Error {
 recovery_early_key_discard_at :: proc(model: ^Recovery, now: i64) -> i64 {
 	duration := pto_duration(model, .Application)
 
-	return recovery_saturating_add(now, recovery_saturating_add(duration, recovery_saturating_add(duration, duration)))
+	return recovery_saturating_add(
+		now,
+		recovery_saturating_add(duration, recovery_saturating_add(duration, duration)),
+	)
 }

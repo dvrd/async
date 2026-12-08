@@ -80,22 +80,43 @@ Server_Conn :: struct {
 // connection; it then owns the reservation may_admit took. evict frees the
 // allocation user points at. The listener nils the slot after evict.
 Listener_Hooks :: struct {
-	user:                 rawptr,
-	may_admit:            proc(user: rawptr, reserved: ^bool) -> bool,
-	release_reservation:  proc(user: rawptr, reserved: bool),
-	accept:               proc(user: rawptr, admission: Retry_Admission, relaxed, reserved: bool) -> ^Server_Conn,
-	evict:                proc(user: rawptr, conn: ^Server_Conn),
-	bound:                proc(conn: ^Server_Conn),
-	ingest:               proc(conn: ^Server_Conn, datagram: []u8),
-	refuse:               proc(user: rawptr, packet: []u8, from: net.Endpoint, metadata: net.UDP_Metadata, admission: Retry_Admission),
-	close_refused:        proc(conn: ^Server_Conn),
-	service:              proc(s: ^Listener, complete: bool),
-	in_flight:            proc(conn: ^Server_Conn) -> bool,
-	authenticated:        proc(datagram: []u8) -> (Packet_View, bool),
-	admit_retry:          proc(tokens: ^Retry_Tokens, socket: net.UDP_Socket, view: Packet_View, peer: net.Endpoint, datagram_size: int, reset: ^Reset_Secrets) -> (Retry_Admission, bool),
-	reset_terminal:       proc(conn: ^Server_Conn),
-	receive:              proc(socket: net.UDP_Socket, buf: []u8) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error),
-	received:             proc(user: rawptr, consumed: bool),
+	user:                rawptr,
+	may_admit:           proc(user: rawptr, reserved: ^bool) -> bool,
+	release_reservation: proc(user: rawptr, reserved: bool),
+	accept:              proc(
+		user: rawptr,
+		admission: Retry_Admission,
+		relaxed,
+		reserved: bool,
+	) -> ^Server_Conn,
+	evict:               proc(user: rawptr, conn: ^Server_Conn),
+	bound:               proc(conn: ^Server_Conn),
+	ingest:              proc(conn: ^Server_Conn, datagram: []u8),
+	refuse: proc(
+		user: rawptr,
+		packet: []u8,
+		from: net.Endpoint,
+		metadata: net.UDP_Metadata,
+		admission: Retry_Admission,
+	),
+	close_refused:       proc(conn: ^Server_Conn),
+	service:             proc(s: ^Listener, complete: bool),
+	in_flight:           proc(conn: ^Server_Conn) -> bool,
+	authenticated:       proc(datagram: []u8) -> (Packet_View, bool),
+	admit_retry: proc(
+		tokens: ^Retry_Tokens,
+		socket: net.UDP_Socket,
+		view: Packet_View,
+		peer: net.Endpoint,
+		datagram_size: int,
+		reset: ^Reset_Secrets,
+	) -> (Retry_Admission, bool),
+	reset_terminal:      proc(conn: ^Server_Conn),
+	receive: proc(
+		socket: net.UDP_Socket,
+		buf: []u8,
+	) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error),
+	received:            proc(user: rawptr, consumed: bool),
 }
 
 // The bound UDP socket, the connection table, and Retry. endpoint and the
@@ -315,7 +336,9 @@ listener_cid_changed :: proc(p: ^Server_Conn) -> bool {
 	return p.cid_scid_len != u8(len(p.scid)) ||
 	       string(p.cid_scid[:p.cid_scid_len]) != string(p.scid[:]) ||
 	       p.cid_odcid_len != u8(p.odcid_len) ||
-	       (p.odcid_len > 0 && string(p.cid_odcid[:p.cid_odcid_len]) != string(p.odcid[:p.odcid_len]))
+	       (
+		p.odcid_len > 0 && string(p.cid_odcid[:p.cid_odcid_len]) != string(p.odcid[:p.odcid_len])
+	)
 }
 
 // True when p owns cid for a packet of kind. A datagram whose id some
@@ -514,7 +537,13 @@ listener_auto_retry :: proc(s: ^Listener) -> bool {
 	crypto.rand_bytes(secret[:])
 	defer crypto.zero_explicit(&secret, size_of(secret))
 
-	return retry_tokens_init(&s.auto_retry, secret[:], 1, max_age, time.to_unix_seconds(time.now())) == .None
+	return retry_tokens_init(
+		&s.auto_retry,
+		secret[:],
+		1,
+		max_age,
+		time.to_unix_seconds(time.now()),
+	) == .None
 }
 
 listener_socket_open :: proc(family: net.Address_Family) -> (net.UDP_Socket, bool) {
@@ -644,7 +673,10 @@ listener_step :: proc(s: ^Listener) -> bool {
 // left datagrams queued.
 listener_step_drained :: proc(s: ^Listener) -> (alive, drained: bool) {
 	for index in 0 ..< LISTENER_RECEIVE_STEPS {
-		step_alive, consumed, attempted := listener_step_once(s, index == LISTENER_RECEIVE_STEPS - 1)
+		step_alive, consumed, attempted := listener_step_once(
+			s,
+			index == LISTENER_RECEIVE_STEPS - 1,
+		)
 
 		if !step_alive {
 			return false, false
@@ -662,7 +694,10 @@ listener_step_drained :: proc(s: ^Listener) -> (alive, drained: bool) {
 	return true, false
 }
 
-listener_receive :: proc(s: ^Listener, buf: []u8) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
+listener_receive :: proc(
+	s: ^Listener,
+	buf: []u8,
+) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
 	if receive := s.hooks.receive; receive != nil {
 		return receive(s.socket, buf)
 	}
@@ -777,7 +812,14 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					allowed = true
 				} else if authenticated {
 					if s.hooks.admit_retry != nil {
-						admission, allowed = s.hooks.admit_retry(tokens, s.socket, candidate, from, n, s.reset)
+						admission, allowed = s.hooks.admit_retry(
+							tokens,
+							s.socket,
+							candidate,
+							from,
+							n,
+							s.reset,
+						)
 					}
 
 					// A token this listener cannot open leaves the address
@@ -803,7 +845,14 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 						} else if s.hooks.admit_retry != nil {
 							bare := candidate
 							bare.token = nil
-							admission, allowed = s.hooks.admit_retry(tokens, s.socket, bare, from, n, s.reset)
+							admission, allowed = s.hooks.admit_retry(
+								tokens,
+								s.socket,
+								bare,
+								from,
+								n,
+								s.reset,
+							)
 						}
 					}
 
@@ -876,7 +925,9 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 
 					reserved := false
 
-					if index >= 0 && s.hooks.may_admit != nil && !s.hooks.may_admit(s.hooks.user, &reserved) {
+					if index >= 0 &&
+					   s.hooks.may_admit != nil &&
+					   !s.hooks.may_admit(s.hooks.user, &reserved) {
 						if admission.validated && s.hooks.refuse != nil {
 							s.hooks.refuse(s.hooks.user, packet[:n], from, metadata, admission)
 						}
@@ -999,14 +1050,19 @@ listener_reset_unknown :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint) {
 
 			cid := inv.destination_id
 
-			if p.adopted && accepts_destination_id(&p.transport, cid) || string(cid) == string(p.scid[:]) {
-				return
-			}
+			if p.adopted && accepts_destination_id(&p.transport, cid) { return }
+			if string(cid) == string(p.scid[:]) { return }
 		}
 	}
 
 	response: [43]u8
-	n, err := reset_packet(s.reset, response[:], packet, peer, time.to_unix_nanoseconds(time.now()) / i64(time.Millisecond))
+	n, err := reset_packet(
+		s.reset,
+		response[:],
+		packet,
+		peer,
+		time.to_unix_nanoseconds(time.now()) / i64(time.Millisecond),
+	)
 
 	if err == .None && n > 0 {
 		_, _ = net.send_udp(s.socket, response[:n], peer)
@@ -1015,12 +1071,18 @@ listener_reset_unknown :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint) {
 
 // Unknown versions use only invariant fields. No peer state is allocated,
 // and a response is smaller than the admitted 1200-byte request datagram.
-version_negotiation_reply :: proc(socket: net.UDP_Socket, peer: net.Endpoint, datagram: []u8) -> bool {
+version_negotiation_reply :: proc(
+	socket: net.UDP_Socket,
+	peer: net.Endpoint,
+	datagram: []u8,
+) -> bool {
 	inv, e := invariant_decode(datagram)
 
-	if e != .None || !inv.long_header || inv.version == 0 || inv.version == 1 || len(datagram) < 1200 {
-		return false
-	}
+	if e != .None { return false }
+	if !inv.long_header { return false }
+	if inv.version == 0 { return false }
+	if inv.version == 1 { return false }
+	if len(datagram) < 1200 { return false }
 
 	packet: [7 + 255 + 255 + 4]u8
 	n, error := version_negotiation_encode(packet[:], inv.source_id, inv.destination_id, []u32{ 1 })

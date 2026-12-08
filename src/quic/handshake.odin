@@ -179,7 +179,14 @@ handshake_install_zero_rtt :: proc(
 		return .Zero_RTT_Disabled
 	}
 
-	if packet_keys_set_aes(&h.zero_rtt_write, keys.key[:], keys.iv[:], keys.hp[:], keys.secret[:], false) != .None {
+	if packet_keys_set_aes(
+		&h.zero_rtt_write,
+		keys.key[:],
+		keys.iv[:],
+		keys.hp[:],
+		keys.secret[:],
+		false,
+	) != .None {
 		packet_keys_clear(&h.zero_rtt_write)
 		return .Invalid_State
 	}
@@ -189,7 +196,10 @@ handshake_install_zero_rtt :: proc(
 	return .None
 }
 
-handshake_install_initial :: proc(h: ^Handshake, original_destination_id: []u8) -> (Protection_Error, Session_Error) {
+handshake_install_initial :: proc(
+	h: ^Handshake,
+	original_destination_id: []u8,
+) -> (Protection_Error, Session_Error) {
 	if h == nil || h.failed {
 		return .Invalid_Keys, .Discarded
 	}
@@ -226,7 +236,15 @@ handshake_accept_client_hello :: proc(
 		return tls.General_Error.Invalid_Config
 	}
 
-	keys, e := tls.quic_handshake_secrets(shared, client_hello, server_hello, local_parameters, session, early_allowed, retry)
+	keys, e := tls.quic_handshake_secrets(
+		shared,
+		client_hello,
+		server_hello,
+		local_parameters,
+		session,
+		early_allowed,
+		retry,
+	)
 	defer tls.quic_handshake_keys_clear(&keys)
 	if e != nil {
 		handshake_fail(h)
@@ -354,9 +372,10 @@ handshake_authenticate_server :: proc(
 }
 
 handshake_client_finished :: proc(h: ^Handshake) -> ([]u8, Session_Error) {
-	if h == nil || h.failed || !h.peer_authenticated || h.client_finished_len < tls.FINISHED_MESSAGE_SIZE {
-		return nil, .Unauthenticated
-	}
+	if h == nil { return nil, .Unauthenticated }
+	if h.failed { return nil, .Unauthenticated }
+	if !h.peer_authenticated { return nil, .Unauthenticated }
+	if h.client_finished_len < tls.FINISHED_MESSAGE_SIZE { return nil, .Unauthenticated }
 
 	if h.client_finished_len > tls.FINISHED_MESSAGE_SIZE {
 		if len(h.client_auth_flight) != h.client_finished_len {
@@ -375,9 +394,9 @@ handshake_note_finished_sent :: proc(h: ^Handshake) -> Session_Error {
 		return .Discarded
 	}
 
-	if h.role != .Client || !h.peer_authenticated || h.client_finished_len < tls.FINISHED_MESSAGE_SIZE {
-		return .Unauthenticated
-	}
+	if h.role != .Client { return .Unauthenticated }
+	if !h.peer_authenticated { return .Unauthenticated }
+	if h.client_finished_len < tls.FINISHED_MESSAGE_SIZE { return .Unauthenticated }
 
 	h.handshake_complete = true
 	return .None
@@ -508,7 +527,12 @@ handshake_confirm :: proc(h: ^Handshake) -> Session_Error {
 	return handshake_discard_handshake_keys(h)
 }
 
-handshake_ingest_crypto :: proc(h: ^Handshake, level: Encryption_Level, offset: u64, data: []u8) -> Crypto_Error {
+handshake_ingest_crypto :: proc(
+	h: ^Handshake,
+	level: Encryption_Level,
+	offset: u64,
+	data: []u8,
+) -> Crypto_Error {
 	if h == nil || h.failed {
 		return .Discarded
 	}
@@ -528,7 +552,11 @@ handshake_ingest_crypto :: proc(h: ^Handshake, level: Encryption_Level, offset: 
 
 // Records a packet number only after AEAD success. Reconstruction uses that
 // space's largest; before any success the expected number is 0.
-handshake_note_authenticated_pn :: proc(h: ^Handshake, level: Encryption_Level, full: u64) -> Protection_Error {
+handshake_note_authenticated_pn :: proc(
+	h: ^Handshake,
+	level: Encryption_Level,
+	full: u64,
+) -> Protection_Error {
 	if h == nil || h.failed {
 		return .Invalid_Keys
 	}
@@ -590,7 +618,14 @@ handshake_payload_seal :: proc(
 	}
 
 	if level == .Initial {
-		return initial_payload_seal(dst, header, plaintext, keys.initial, full_packet_number, implementation)
+		return initial_payload_seal(
+			dst,
+			header,
+			plaintext,
+			keys.initial,
+			full_packet_number,
+			implementation,
+		)
 	}
 
 	return payload_seal(dst, header, plaintext, keys.packet, full_packet_number, implementation)
@@ -613,10 +648,24 @@ handshake_payload_open :: proc(
 	}
 
 	if level == .Initial {
-		return initial_payload_open(dst, header, ciphertext_and_tag, keys.initial, full_packet_number, implementation)
+		return initial_payload_open(
+			dst,
+			header,
+			ciphertext_and_tag,
+			keys.initial,
+			full_packet_number,
+			implementation,
+		)
 	}
 
-	return payload_open(dst, header, ciphertext_and_tag, keys.packet, full_packet_number, implementation)
+	return payload_open(
+		dst,
+		header,
+		ciphertext_and_tag,
+		keys.packet,
+		full_packet_number,
+		implementation,
+	)
 }
 
 handshake_header_protection_apply :: proc(
@@ -730,7 +779,13 @@ handshake_header_protection :: proc(
 	}
 
 	if remove {
-		return header_protection_remove(packet, keys.packet, kind, destination_id_len, implementation)
+		return header_protection_remove(
+			packet,
+			keys.packet,
+			kind,
+			destination_id_len,
+			implementation,
+		)
 	}
 
 	return header_protection_apply(packet, keys.packet, kind, destination_id_len, implementation)
@@ -798,10 +853,14 @@ crypto_reassembly_coverage :: proc(r: ^Crypto_Reassembly) -> []u8 {
 
 // A larger window requires explicit caller-owned coverage; no clamp or hidden
 // heap allocation occurs. All size/alias validation precedes any owner mutation.
-crypto_reassembly_init :: proc(r: ^Crypto_Reassembly, storage: []u8, coverage: []u8 = nil) -> Crypto_Error {
-	if r == nil || len(storage) > 0 && raw_data(storage) == nil || len(coverage) > 0 && raw_data(coverage) == nil {
-		return .Invalid_Input
-	}
+crypto_reassembly_init :: proc(
+	r: ^Crypto_Reassembly,
+	storage: []u8,
+	coverage: []u8 = nil,
+) -> Crypto_Error {
+	if r == nil { return .Invalid_Input }
+	if len(storage) > 0 && raw_data(storage) == nil { return .Invalid_Input }
+	if len(coverage) > 0 && raw_data(coverage) == nil { return .Invalid_Input }
 
 	need := crypto_reassembly_coverage_size(len(storage))
 	external: []u8
@@ -817,9 +876,9 @@ crypto_reassembly_init :: proc(r: ^Crypto_Reassembly, storage: []u8, coverage: [
 
 	state := crypto_reassembly_state_bytes(r)
 
-	if bytes.alias(storage, state) || bytes.alias(external, state) || bytes.alias(storage, external) {
-		return .Invalid_Input
-	}
+	if bytes.alias(storage, state) { return .Invalid_Input }
+	if bytes.alias(external, state) { return .Invalid_Input }
+	if bytes.alias(storage, external) { return .Invalid_Input }
 
 	r^ = {}
 	r.buf = storage
@@ -862,7 +921,12 @@ crypto_reassembly_bytes :: proc(r: ^Crypto_Reassembly) -> ([]u8, Crypto_Error) {
 
 // Independent preview storage must not overlap either source plane or owner.
 // Default-sized previews own coverage inline; larger previews supply coverage.
-crypto_reassembly_clone :: proc(dst, source: ^Crypto_Reassembly, storage: []u8, coverage: []u8 = nil) -> Crypto_Error {
+crypto_reassembly_clone :: proc(
+	dst,
+	source: ^Crypto_Reassembly,
+	storage: []u8,
+	coverage: []u8 = nil,
+) -> Crypto_Error {
 	if dst == nil || source == nil {
 		return .Invalid_Input
 	}
@@ -1016,9 +1080,11 @@ crypto_frame_decode :: proc(src: []u8) -> (offset: u64, data: []u8, consumed: in
 
 // Server read keys come only from the TLS engine's admitted early-secret event.
 handshake_install_zero_rtt_read :: proc(h: ^Handshake, traffic_secret: []u8) -> Session_Error {
-	if h == nil || h.failed || h.role != .Server || len(traffic_secret) != 32 || h.zero_rtt_read.initialized {
-		return .Invalid_State
-	}
+	if h == nil { return .Invalid_State }
+	if h.failed { return .Invalid_State }
+	if h.role != .Server { return .Invalid_State }
+	if len(traffic_secret) != 32 { return .Invalid_State }
+	if h.zero_rtt_read.initialized { return .Invalid_State }
 
 	secret: [32]u8
 	copy(secret[:], traffic_secret)
@@ -1029,7 +1095,14 @@ handshake_install_zero_rtt_read :: proc(h: ^Handshake, traffic_secret: []u8) -> 
 		return .Invalid_State
 	}
 
-	if packet_keys_set_aes(&h.zero_rtt_read, keys.key[:], keys.iv[:], keys.hp[:], keys.secret[:], false) != .None {
+	if packet_keys_set_aes(
+		&h.zero_rtt_read,
+		keys.key[:],
+		keys.iv[:],
+		keys.hp[:],
+		keys.secret[:],
+		false,
+	) != .None {
 		return .Invalid_State
 	}
 
@@ -1046,7 +1119,10 @@ handshake_discard_zero_rtt :: proc(h: ^Handshake) {
 	}
 }
 
-handshake_zero_rtt_header_protection_apply :: proc(h: ^Handshake, packet: []u8) -> Protection_Error {
+handshake_zero_rtt_header_protection_apply :: proc(
+	h: ^Handshake,
+	packet: []u8,
+) -> Protection_Error {
 	if h == nil || h.failed || h.role != .Client || !h.have_zero_rtt {
 		return .Invalid_Keys
 	}
@@ -1054,7 +1130,10 @@ handshake_zero_rtt_header_protection_apply :: proc(h: ^Handshake, packet: []u8) 
 	return header_protection_apply(packet, &h.zero_rtt_write, .Zero_RTT)
 }
 
-handshake_zero_rtt_header_protection_remove :: proc(h: ^Handshake, packet: []u8) -> Protection_Error {
+handshake_zero_rtt_header_protection_remove :: proc(
+	h: ^Handshake,
+	packet: []u8,
+) -> Protection_Error {
 	if h == nil || h.failed || h.role != .Server || !h.have_zero_rtt {
 		return .Invalid_Keys
 	}
@@ -1062,7 +1141,13 @@ handshake_zero_rtt_header_protection_remove :: proc(h: ^Handshake, packet: []u8)
 	return header_protection_remove(packet, &h.zero_rtt_read, .Zero_RTT)
 }
 
-handshake_zero_rtt_payload_seal :: proc(h: ^Handshake, dst, header, plain: []u8, pn: u64) -> (int, Protection_Error) {
+handshake_zero_rtt_payload_seal :: proc(
+	h: ^Handshake,
+	dst,
+	header,
+	plain: []u8,
+	pn: u64,
+) -> (int, Protection_Error) {
 	if h == nil || h.failed || h.role != .Client || !h.have_zero_rtt {
 		return 0, .Invalid_Keys
 	}
@@ -1070,7 +1155,13 @@ handshake_zero_rtt_payload_seal :: proc(h: ^Handshake, dst, header, plain: []u8,
 	return payload_seal(dst, header, plain, &h.zero_rtt_write, pn)
 }
 
-handshake_zero_rtt_payload_open :: proc(h: ^Handshake, dst, header, cipher: []u8, pn: u64) -> (int, Protection_Error) {
+handshake_zero_rtt_payload_open :: proc(
+	h: ^Handshake,
+	dst,
+	header,
+	cipher: []u8,
+	pn: u64,
+) -> (int, Protection_Error) {
 	if h == nil || h.failed || h.role != .Server || !h.have_zero_rtt {
 		return 0, .Invalid_Keys
 	}
@@ -1116,7 +1207,10 @@ Transport_Parameter_Context :: struct {
 	retry_used:                                                  bool,
 }
 
-transport_parameters_validate :: proc(src: []u8, ctx: Transport_Parameter_Context) -> Transport_Parameter_Error {
+transport_parameters_validate :: proc(
+	src: []u8,
+	ctx: Transport_Parameter_Context,
+) -> Transport_Parameter_Error {
 	if ctx.sender != .Client && ctx.sender != .Server { return .Invalid_Context }
 	if len(ctx.initial_source_id) > 20 { return .Invalid_Context }
 	if len(ctx.original_destination_id) > 20 { return .Invalid_Context }

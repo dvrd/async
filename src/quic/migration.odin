@@ -338,7 +338,10 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 
 		if f.sequence == 1 &&
 		   declined.used &&
-		   (string(f.id) != string(declined.id[:declined.n]) || !bytes.equal(f.token[:], declined.token[:])) {
+		   (
+			string(f.id) != string(declined.id[:declined.n]) ||
+				!bytes.equal(f.token[:], declined.token[:])
+		) {
 			return .Protocol
 		}
 
@@ -357,15 +360,17 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 			same := entry.sequence == f.sequence
 
 			if same {
-				if !cid_equal(entry.id[:entry.n], f.id) || !bytes.equal(entry.token[:], f.token[:]) {
-					return .Protocol
-				}
+				if !cid_equal(entry.id[:entry.n], f.id) { return .Protocol }
+				if !bytes.equal(entry.token[:], f.token[:]) { return .Protocol }
 
 				found = true
 			}
 
 			if !same &&
-			   (cid_equal(entry.id[:entry.n], f.id) || entry.has_token && bytes.equal(entry.token[:], f.token[:])) {
+			   (
+				cid_equal(entry.id[:entry.n], f.id) ||
+					entry.has_token && bytes.equal(entry.token[:], f.token[:])
+			) {
 				return .Protocol
 			}
 		}
@@ -598,9 +603,11 @@ candidate_slot :: proc(c: ^Connection) -> int {
 	oldest := -1
 
 	for path, i in m.paths {
-		if i == m.active || !path.validated || path.challenge_pending || path.response_pending || path.owns_peer_id {
-			continue
-		}
+		if i == m.active { continue }
+		if !path.validated { continue }
+		if path.challenge_pending { continue }
+		if path.response_pending { continue }
+		if path.owns_peer_id { continue }
 
 		if oldest < 0 || path.latest_nonprobing < m.paths[oldest].latest_nonprobing {
 			oldest = i
@@ -612,7 +619,12 @@ candidate_slot :: proc(c: ^Connection) -> int {
 
 // Called by the real UDP owner. A free candidate slot is reserved provisionally;
 // authentication must succeed before any bytes or validation state are changed.
-ingest_from :: proc(c: ^Connection, now: i64, from: net.Endpoint, datagram: []u8) -> Connection_Error {
+ingest_from :: proc(
+	c: ^Connection,
+	now: i64,
+	from: net.Endpoint,
+	datagram: []u8,
+) -> Connection_Error {
 	if idle_tick(c, now) {
 		return .Closed
 	}
@@ -935,7 +947,10 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 			continue
 		}
 
-		if i != m.active && path.challenge_pending && path.expires_at > 0 && now >= path.expires_at {
+		if i != m.active &&
+		   path.challenge_pending &&
+		   path.expires_at > 0 &&
+		   now >= path.expires_at {
 			if path.owns_peer_id && path.has_peer_id && path.peer_sequence != m.peer_sequence {
 				if e := retire_peer_id(c, path.peer_sequence); e != .None {
 					return 0, path.endpoint, e
@@ -950,7 +965,10 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 		challenge := path.challenge_pending && now >= path.challenge_at
 
 		if challenge && path.attempts >= 3 {
-			if i != m.active && path.owns_peer_id && path.has_peer_id && path.peer_sequence != m.peer_sequence {
+			if i != m.active &&
+			   path.owns_peer_id &&
+			   path.has_peer_id &&
+			   path.peer_sequence != m.peer_sequence {
 				if e := retire_peer_id(c, path.peer_sequence); e != .None {
 					return 0, path.endpoint, e
 				}
@@ -1290,9 +1308,8 @@ decline_preferred_address :: proc(c: ^Connection, id, token: []u8) -> Connection
 	declined := &m.declined_preferred
 
 	if declined.used {
-		if string(id) != string(declined.id[:declined.n]) || string(token) != string(declined.token[:]) {
-			return .Protocol
-		}
+		if string(id) != string(declined.id[:declined.n]) { return .Protocol }
+		if string(token) != string(declined.token[:]) { return .Protocol }
 
 		return queue_retirement(c, 1)
 	}

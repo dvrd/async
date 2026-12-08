@@ -99,9 +99,9 @@ confirm_early :: proc(
 	if owner.role != c.role { return .Invalid }
 	if now < 0 { return .Invalid }
 
-	if len(cfg.local_cid) > CID_CAP || len(cfg.peer_cid) > CID_CAP || cfg.next_send_pn >= u64(1) << 62 {
-		return .Invalid
-	}
+	if len(cfg.local_cid) > CID_CAP { return .Invalid }
+	if len(cfg.peer_cid) > CID_CAP { return .Invalid }
+	if cfg.next_send_pn >= u64(1) << 62 { return .Invalid }
 
 	if !accepted && c.role == .Server {
 		return .Invalid
@@ -239,7 +239,11 @@ early_seal_and_emit :: proc(
 	}
 
 	space := c.model.spaces[2]
-	pn_len, truncated, pe := pn_wire_length(space.next_send, space.has_largest_acked, space.largest_acked)
+	pn_len, truncated, pe := pn_wire_length(
+		space.next_send,
+		space.has_largest_acked,
+		space.largest_acked,
+	)
 
 	if pe != .None {
 		return 0, map_recovery(pe)
@@ -272,7 +276,13 @@ early_seal_and_emit :: proc(
 		return 0, .Protocol
 	}
 
-	n, e := handshake_zero_rtt_payload_seal(&c.hs, packet[hn:], packet[:hn], plain[:plain_n], space.next_send)
+	n, e := handshake_zero_rtt_payload_seal(
+		&c.hs,
+		packet[hn:],
+		packet[:hn],
+		plain[:plain_n],
+		space.next_send,
+	)
 
 	if e != .None || n != plain_n + 16 {
 		return 0, .Handshake
@@ -308,9 +318,9 @@ early_seal_and_emit :: proc(
 }
 
 early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connection_Error {
-	if c.role != .Server || !c.hs.have_zero_rtt || c.early_state.confirmed && !c.early_state.accepted {
-		return .Discarded
-	}
+	if c.role != .Server { return .Discarded }
+	if !c.hs.have_zero_rtt { return .Discarded }
+	if c.early_state.confirmed && !c.early_state.accepted { return .Discarded }
 
 	early_tick(c, now)
 	if c.phase == .Failed {
@@ -323,7 +333,10 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 
 	view, size, e := packet_decode_v1(datagram, c.local_cid_len)
 
-	if e != .None || view.kind != .Zero_RTT || size != len(datagram) || size > CONNECTION_MAX_DATAGRAM {
+	if e != .None ||
+	   view.kind != .Zero_RTT ||
+	   size != len(datagram) ||
+	   size > CONNECTION_MAX_DATAGRAM {
 		c.reason = "early packet shape"
 		return .Discarded
 	}
@@ -372,7 +385,13 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 	}
 
 	plain: [CONNECTION_MAX_DATAGRAM]u8
-	n, oe := handshake_zero_rtt_payload_open(&c.hs, plain[:], packet[:header], packet[header:size], full)
+	n, oe := handshake_zero_rtt_payload_open(
+		&c.hs,
+		plain[:],
+		packet[:header],
+		packet[header:size],
+		full,
+	)
 
 	if oe == .Invalid_Header {
 		fail(c, "early reserved bits")
@@ -447,7 +466,15 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 		parsed.max_streams_bidi ||
 		parsed.max_streams_uni
 	shadow: [CONNECTION_MAX_DATAGRAM]u8
-	if !shadow_packet(c, shadow[:size], .Application, fields.packet_number_length, u64(fields.packet_number), req, 0) {
+	if !shadow_packet(
+		c,
+		shadow[:size],
+		.Application,
+		fields.packet_number_length,
+		u64(fields.packet_number),
+		req,
+		0,
+	) {
 		return .Protocol
 	}
 
@@ -520,7 +547,8 @@ accepts_zero_rtt_destination :: proc(c: ^Connection, id: []u8) -> bool {
 	if !c.early_state.active { return false }
 	if c.early_state.confirmed && !c.early_state.accepted { return false }
 
-	return accepts_destination_id(c, id) || string(id) == string(c.early_state.original[:c.early_state.original_n])
+	return accepts_destination_id(c, id) ||
+		string(id) == string(c.early_state.original[:c.early_state.original_n])
 }
 
 // Authentication can precede authenticated transport-parameter admission.
@@ -622,9 +650,8 @@ early_flush_control :: proc(c: ^Connection) -> Connection_Error {
 				continue
 			}
 
-			if state.endpoint.address == nil || item.origin.address != nil && item.origin != state.endpoint {
-				return .Protocol
-			}
+			if state.endpoint.address == nil { return .Protocol }
+			if item.origin.address != nil && item.origin != state.endpoint { return .Protocol }
 
 			token: [8]u8
 			copy(token[:], item.token[:8])

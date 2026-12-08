@@ -54,7 +54,12 @@ get_u64 :: proc(src: []u8) -> (u64, bool) {
 }
 
 ack_eliciting_emit :: proc(req: Recovery_Emit) -> bool {
-	return req.ping || req.stream || req.reset || req.stop_sending || req.max_data || req.handshake_confirmed
+	return req.ping ||
+		req.stream ||
+		req.reset ||
+		req.stop_sending ||
+		req.max_data ||
+		req.handshake_confirmed
 }
 
 free_packet :: proc(m: ^Recovery, space: int) -> int {
@@ -103,7 +108,12 @@ long_header_size :: proc(m: ^Recovery, space: Space, pn_len, body: int) -> (int,
 	return 7 + m.peer_cid_len + m.local_cid_len + token + lw + pn_len, .None
 }
 
-recovery_emit :: proc(m: ^Recovery, now: i64, dst: []u8, req: Recovery_Emit) -> (int, Recovery_Error) {
+recovery_emit :: proc(
+	m: ^Recovery,
+	now: i64,
+	dst: []u8,
+	req: Recovery_Emit,
+) -> (int, Recovery_Error) {
 	if m == nil || !m.initialized {
 		return 0, .Invalid_State
 	}
@@ -122,7 +132,16 @@ recovery_emit :: proc(m: ^Recovery, now: i64, dst: []u8, req: Recovery_Emit) -> 
 		return 0, .Discarded
 	}
 
-	if req.connection_close && (req.stream || req.ping || req.reset || req.attach_ack || req.max_data || req.handshake_confirmed || req.stop_sending) {
+	if req.connection_close &&
+	   (
+	       req.stream ||
+	           req.ping ||
+	           req.reset ||
+	           req.attach_ack ||
+	           req.max_data ||
+	           req.handshake_confirmed ||
+	           req.stop_sending
+	   ) {
 		return 0, .Invalid_Input
 	}
 
@@ -138,7 +157,10 @@ recovery_emit :: proc(m: ^Recovery, now: i64, dst: []u8, req: Recovery_Emit) -> 
 		return 0, .Invalid_Input
 	}
 
-	if req.space == .Application && !m.handshake_confirmed && !req.zero_rtt && !req.connection_close {
+	if req.space == .Application &&
+	   !m.handshake_confirmed &&
+	   !req.zero_rtt &&
+	   !req.connection_close {
 		return 0, .Invalid_Input
 	}
 
@@ -175,7 +197,14 @@ recovery_emit :: proc(m: ^Recovery, now: i64, dst: []u8, req: Recovery_Emit) -> 
 			return 0, .Invalid_Input
 		}
 
-		slot, fresh, err := plan_send_stream(m, req.stream_id, req.stream_len, req.fin, req.reset, req.reset_final)
+		slot, fresh, err := plan_send_stream(
+			m,
+			req.stream_id,
+			req.stream_len,
+			req.fin,
+			req.reset,
+			req.reset_final,
+		)
 
 		if err == .Flow_Control {
 			m.flow_limited = true
@@ -418,7 +447,14 @@ recovery_emit :: proc(m: ^Recovery, now: i64, dst: []u8, req: Recovery_Emit) -> 
 	}
 
 	if req.stream || req.reset {
-		stream_slot = commit_send_stream(m, req.stream_id, req.stream_len if !req.reset else 0, req.fin, req.reset, req.reset_final)
+		stream_slot = commit_send_stream(
+			m,
+			req.stream_id,
+			req.stream_len if !req.reset else 0,
+			req.fin,
+			req.reset,
+			req.reset_final,
+		)
 		m.flow_limited = false
 	}
 
@@ -612,7 +648,8 @@ recovery_receive :: proc(m: ^Recovery, now: i64, path: u32, datagram: []u8) -> R
 		return .Discarded
 	}
 
-	if packet.invariant.long_header && !cid_equal(m.peer_cid[:m.peer_cid_len], packet.invariant.source_id) {
+	if packet.invariant.long_header &&
+	   !cid_equal(m.peer_cid[:m.peer_cid_len], packet.invariant.source_id) {
 		return .Discarded
 	}
 
@@ -676,7 +713,12 @@ recovery_receive :: proc(m: ^Recovery, now: i64, path: u32, datagram: []u8) -> R
 		return .Protocol
 	}
 
-	full, ok := pn_decode(m.spaces[int(space)].has_largest_recv, m.spaces[int(space)].largest_recv, u64(fields.packet_number), fields.packet_number_length * 8)
+	full, ok := pn_decode(
+		m.spaces[int(space)].has_largest_recv,
+		m.spaces[int(space)].largest_recv,
+		u64(fields.packet_number),
+		fields.packet_number_length * 8,
+	)
 
 	if !ok {
 		return .Protocol
@@ -787,7 +829,15 @@ recovery_receive :: proc(m: ^Recovery, now: i64, path: u32, datagram: []u8) -> R
 		}
 	}
 
-	if flags & (RECOVERY_FLAG_PING | RECOVERY_FLAG_STREAM | RECOVERY_FLAG_RESET | RECOVERY_FLAG_MAX_DATA | RECOVERY_FLAG_STOP | RECOVERY_FLAG_CONFIRM) != 0 {
+	if flags &
+	   (
+	       RECOVERY_FLAG_PING |
+	           RECOVERY_FLAG_STREAM |
+	           RECOVERY_FLAG_RESET |
+	           RECOVERY_FLAG_MAX_DATA |
+	           RECOVERY_FLAG_STOP |
+	           RECOVERY_FLAG_CONFIRM
+	   ) != 0 {
 		m.ack_pending[int(space)] = true
 	}
 
@@ -825,7 +875,18 @@ recovery_receive :: proc(m: ^Recovery, now: i64, path: u32, datagram: []u8) -> R
 	}
 
 	if has_ack {
-		if _, err := recovery_acknowledge(m, now, space, ack_smallest, ack_largest, ack_delay, has_ecn, ecn, nil); err != .None {
+		if _, err := recovery_acknowledge(
+			m,
+			now,
+			space,
+			ack_smallest,
+			ack_largest,
+			ack_delay,
+			has_ecn,
+			ecn,
+			nil,
+		);
+		   err != .None {
 			return err
 		}
 	}
@@ -862,7 +923,14 @@ recovery_receive :: proc(m: ^Recovery, now: i64, path: u32, datagram: []u8) -> R
 // calls admit unique bytes independently of packet transmissions, so a retry
 // never consumes flow credit or retention twice. All calls are serialized with
 // the owning connection; allocation injection is checked before mutation.
-recovery_stream_send_admit :: proc(m: ^Recovery, id: u64, n: int, fin: bool, limit, count_limit: u64) -> Recovery_Error {
+recovery_stream_send_admit :: proc(
+	m: ^Recovery,
+	id: u64,
+	n: int,
+	fin: bool,
+	limit,
+	count_limit: u64,
+) -> Recovery_Error {
 	if m == nil || !m.initialized || m.closed || n < 0 || id >= u64(1) << 62 {
 		return .Invalid_Input
 	}
@@ -882,9 +950,10 @@ recovery_stream_send_admit :: proc(m: ^Recovery, id: u64, n: int, fin: bool, lim
 	if slot >= 0 {
 		s := &m.streams[slot]
 		high = s.next_offset
-		if s.send == .Data_Sent || s.send == .Data_Recvd || s.send == .Reset_Sent || s.send == .Reset_Recvd {
-			return .Protocol
-		}
+		if s.send == .Data_Sent { return .Protocol }
+		if s.send == .Data_Recvd { return .Protocol }
+		if s.send == .Reset_Sent { return .Protocol }
+		if s.send == .Reset_Recvd { return .Protocol }
 	}
 
 	if u64(n) > max(u64) - high { return .Flow_Control }
@@ -928,7 +997,13 @@ recovery_stream_send_admit :: proc(m: ^Recovery, id: u64, n: int, fin: bool, lim
 	return .None
 }
 
-recovery_stream_send_ack :: proc(m: ^Recovery, id: u64, n: int, fin, reset: bool) -> Recovery_Error {
+recovery_stream_send_ack :: proc(
+	m: ^Recovery,
+	id: u64,
+	n: int,
+	fin,
+	reset: bool,
+) -> Recovery_Error {
 	if m == nil || !m.initialized || n < 0 {
 		return .Invalid_Input
 	}
@@ -989,7 +1064,15 @@ recovery_stream_send_reset :: proc(m: ^Recovery, id, final_size: u64) -> Recover
 // unique is the count of newly retained bytes in the connection's bounded
 // receive bitmap. contiguous is its absolute contiguous frontier, not the
 // highest offset. Flow credit counts highest offsets, including gaps.
-recovery_stream_receive_admit :: proc(m: ^Recovery, id, offset: u64, n, unique: int, contiguous: u64, fin: bool) -> Recovery_Error {
+recovery_stream_receive_admit :: proc(
+	m: ^Recovery,
+	id,
+	offset: u64,
+	n,
+	unique: int,
+	contiguous: u64,
+	fin: bool,
+) -> Recovery_Error {
 	if m == nil { return .Invalid_Input }
 	if !m.initialized { return .Invalid_Input }
 	if m.closed { return .Invalid_Input }
@@ -1106,9 +1189,9 @@ recovery_stream_receive_reset :: proc(m: ^Recovery, id, final_size: u64) -> Reco
 
 	s := &m.streams[slot]
 
-	if final_size < s.recv_highest || s.recv_fin && final_size != s.recv_final || final_size > s.recv_max {
-		return .Protocol
-	}
+	if final_size < s.recv_highest { return .Protocol }
+	if s.recv_fin && final_size != s.recv_final { return .Protocol }
+	if final_size > s.recv_max { return .Protocol }
 
 	extra := final_size - s.recv_highest
 
@@ -1137,9 +1220,8 @@ recovery_stream_receive_release :: proc(m: ^Recovery, id: u64, n: int) -> Recove
 		return .Invalid_Input
 	}
 
-	if u64(n) > (u64(1) << 62) - 1 - m.recv_max_data || u64(n) > (u64(1) << 62) - 1 - m.streams[slot].recv_max {
-		return .Invalid_Input
-	}
+	if u64(n) > (u64(1) << 62) - 1 - m.recv_max_data { return .Invalid_Input }
+	if u64(n) > (u64(1) << 62) - 1 - m.streams[slot].recv_max { return .Invalid_Input }
 
 	stream_limit := m.streams[slot].recv_max + u64(n)
 

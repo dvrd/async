@@ -133,7 +133,13 @@ Retry_Tokens :: struct {
 // that one: a wall-clock step back does not refuse tokens.
 // One previous key is retained for max_age after rotation. Rotating again evicts
 // the older key; callers needing uninterrupted validity must space rotations.
-retry_tokens_init :: proc(store: ^Retry_Tokens, secret: []u8, key_id: u64, max_age, now: i64) -> Retry_Token_Error {
+retry_tokens_init :: proc(
+	store: ^Retry_Tokens,
+	secret: []u8,
+	key_id: u64,
+	max_age,
+	now: i64,
+) -> Retry_Token_Error {
 	if store == nil { return .Invalid }
 	if len(secret) != RETRY_TOKEN_KEY_BYTES { return .Invalid }
 	if max_age <= 0 { return .Invalid }
@@ -160,7 +166,12 @@ retry_tokens_init :: proc(store: ^Retry_Tokens, secret: []u8, key_id: u64, max_a
 	return .None
 }
 
-retry_tokens_rotate :: proc(store: ^Retry_Tokens, secret: []u8, key_id: u64, now: i64) -> Retry_Token_Error {
+retry_tokens_rotate :: proc(
+	store: ^Retry_Tokens,
+	secret: []u8,
+	key_id: u64,
+	now: i64,
+) -> Retry_Token_Error {
 	if store == nil || len(secret) != RETRY_TOKEN_KEY_BYTES {
 		return .Invalid
 	}
@@ -318,9 +329,10 @@ retry_token_open :: proc(
 
 	retry_n := int(token[at])
 	at += 1
-	if retry_n == 0 || retry_n > 20 || at + retry_n + 32 != len(token) || len(retry_source_id) != retry_n {
-		return {}, .Invalid
-	}
+	if retry_n == 0 { return {}, .Invalid }
+	if retry_n > 20 { return {}, .Invalid }
+	if at + retry_n + 32 != len(token) { return {}, .Invalid }
+	if len(retry_source_id) != retry_n { return {}, .Invalid }
 
 	key_id, _ := endian.get_u64(token[1:9], .Big)
 	issued, _ := endian.get_u64(token[9:17], .Big)
@@ -340,7 +352,9 @@ retry_token_open :: proc(
 		age = store._max_age
 		if key_id == store._current.id {
 			key = store._current
-		} else if store._previous.present && key_id == store._previous.id && clamped < store._previous.expires {
+		} else if store._previous.present &&
+		          key_id == store._previous.id &&
+		          clamped < store._previous.expires {
 			key = store._previous
 		} else {
 			return {}, .Authentication
@@ -436,7 +450,12 @@ retry_token_refuse :: proc(
 		}
 
 		store._last_now = clamped
-		if !reset_rate_take(&store._refusals, RETRY_REFUSAL_PER_SECOND, RETRY_REFUSAL_BURST, clamped * 1000) {
+		if !reset_rate_take(
+			&store._refusals,
+			RETRY_REFUSAL_PER_SECOND,
+			RETRY_REFUSAL_BURST,
+			clamped * 1000,
+		) {
 			return 0, .Limited
 		}
 	}
@@ -618,7 +637,12 @@ reset_clock :: proc(s: ^Reset_Secrets, now: i64) -> (i64, Reset_Error) {
 	return clamped, .None
 }
 
-reset_secrets_rotate :: proc(s: ^Reset_Secrets, secret: []u8, key_id: u16, now_unix_ms: i64) -> Reset_Error {
+reset_secrets_rotate :: proc(
+	s: ^Reset_Secrets,
+	secret: []u8,
+	key_id: u16,
+	now_unix_ms: i64,
+) -> Reset_Error {
 	if s == nil || len(secret) != 32 {
 		return .Invalid
 	}
@@ -703,7 +727,9 @@ reset_key :: proc(s: ^Reset_Secrets, cid: []u8, now: i64) -> ^Reset_Key {
 		return &s._current
 	}
 
-	if s._previous.present && s._previous.id == id && (s._previous.refs > 0 || now <= s._previous.retain_until) {
+	if s._previous.present &&
+	   s._previous.id == id &&
+	   (s._previous.refs > 0 || now <= s._previous.retain_until) {
 		return &s._previous
 	}
 
@@ -745,7 +771,11 @@ reset_cid_random :: proc(s: ^Reset_Secrets, dst: []u8, now_unix_ms: i64) -> Rese
 	return .None
 }
 
-reset_cid_acquire :: proc(s: ^Reset_Secrets, cid: []u8, now_unix_ms: i64) -> (Reset_CID_Lease, Reset_Error) {
+reset_cid_acquire :: proc(
+	s: ^Reset_Secrets,
+	cid: []u8,
+	now_unix_ms: i64,
+) -> (Reset_CID_Lease, Reset_Error) {
 	if s == nil {
 		return {}, .Invalid
 	}
@@ -792,7 +822,11 @@ reset_cid_acquire :: proc(s: ^Reset_Secrets, cid: []u8, now_unix_ms: i64) -> (Re
 	return {}, .Capacity
 }
 
-reset_cid_issue :: proc(s: ^Reset_Secrets, dst: []u8, now_unix_ms: i64) -> (Reset_CID_Lease, Reset_Error) {
+reset_cid_issue :: proc(
+	s: ^Reset_Secrets,
+	dst: []u8,
+	now_unix_ms: i64,
+) -> (Reset_CID_Lease, Reset_Error) {
 	if e := reset_cid_random(s, dst, now_unix_ms); e != .None {
 		return {}, e
 	}
@@ -800,7 +834,11 @@ reset_cid_issue :: proc(s: ^Reset_Secrets, dst: []u8, now_unix_ms: i64) -> (Rese
 	return reset_cid_acquire(s, dst, now_unix_ms)
 }
 
-reset_cid_release :: proc(s: ^Reset_Secrets, lease: ^Reset_CID_Lease, now_unix_ms: i64) -> Reset_Error {
+reset_cid_release :: proc(
+	s: ^Reset_Secrets,
+	lease: ^Reset_CID_Lease,
+	now_unix_ms: i64,
+) -> Reset_Error {
 	if s == nil || lease == nil || !lease.held || lease.owner != s {
 		return .Invalid
 	}

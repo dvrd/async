@@ -131,7 +131,11 @@ pto_duration :: proc(m: ^Recovery, space: Space) -> i64 {
 	return duration
 }
 
-recovery_loss_detection_timer :: proc(m: ^Recovery, now: i64, allow_application_pto: bool = true) -> Recovery_Timer {
+recovery_loss_detection_timer :: proc(
+	m: ^Recovery,
+	now: i64,
+	allow_application_pto: bool = true,
+) -> Recovery_Timer {
 	if m == nil || !m.initialized || m.closed {
 		return {}
 	}
@@ -180,7 +184,12 @@ recovery_loss_detection_timer :: proc(m: ^Recovery, now: i64, allow_application_
 			from = m.timer_anchor
 		}
 
-		return { armed = true, at = recovery_saturating_add(from, pto_duration(m, sp)), space = sp, kind = kind }
+		return {
+			armed = true,
+			at = recovery_saturating_add(from, pto_duration(m, sp)),
+			space = sp,
+			kind = kind,
+		}
 	}
 
 	best: i64
@@ -313,7 +322,12 @@ update_rtt :: proc(m: ^Recovery, now, ack_delay: i64, sent_at: i64) {
 	m.smoothed_rtt = (7 * m.smoothed_rtt + adjusted) / 8
 }
 
-detect_lost :: proc(m: ^Recovery, now: i64, space: int, lost_out: []u64) -> (n: int, err: Recovery_Error) {
+detect_lost :: proc(
+	m: ^Recovery,
+	now: i64,
+	space: int,
+	lost_out: []u64,
+) -> (n: int, err: Recovery_Error) {
 	if lost_out != nil && len(lost_out) < len(m.packets[space]) {
 		return 0, .Destination_Undersized
 	}
@@ -335,7 +349,8 @@ detect_lost :: proc(m: ^Recovery, now: i64, space: int, lost_out: []u64) -> (n: 
 		}
 
 		by_pn :=
-			p.number <= max(u64) - u64(K_PACKET_THRESHOLD) && sp.largest_acked >= p.number + u64(K_PACKET_THRESHOLD)
+			p.number <= max(u64) - u64(K_PACKET_THRESHOLD) &&
+				sp.largest_acked >= p.number + u64(K_PACKET_THRESHOLD)
 		by_time := p.sent_at <= lost_before
 
 		if by_pn || by_time {
@@ -379,7 +394,16 @@ recovery_acknowledge :: proc(
 ) {
 	ranges := [1][2]u64{{ smallest, largest }}
 
-	return recovery_acknowledge_ranges(m, now, space, ranges[:], ack_delay, has_ecn, ecn_ce, lost_out)
+	return recovery_acknowledge_ranges(
+		m,
+		now,
+		space,
+		ranges[:],
+		ack_delay,
+		has_ecn,
+		ecn_ce,
+		lost_out,
+	)
 }
 
 // Applies one ACK frame. ranges are its acknowledged intervals {smallest,
@@ -831,9 +855,10 @@ note_persistent :: proc(m: ^Recovery, lost: []Recovery_Packet) {
 	count := 0
 
 	for p in lost {
-		if p.path_epoch != m.path_epoch || p.path != m.path || !p.ack_eliciting || p.sent_at <= m.first_rtt_sample {
-			continue
-		}
+		if p.path_epoch != m.path_epoch { continue }
+		if p.path != m.path { continue }
+		if !p.ack_eliciting { continue }
+		if p.sent_at <= m.first_rtt_sample { continue }
 
 		if count == len(order) {
 			break
@@ -1153,7 +1178,14 @@ plan_send_stream :: proc(
 	return slot, fresh, .None
 }
 
-commit_send_stream :: proc(m: ^Recovery, id: u64, n: int, fin, reset: bool, reset_final: u64) -> int {
+commit_send_stream :: proc(
+	m: ^Recovery,
+	id: u64,
+	n: int,
+	fin,
+	reset: bool,
+	reset_final: u64,
+) -> int {
 	slot := find_stream(m, id)
 
 	if slot < 0 {

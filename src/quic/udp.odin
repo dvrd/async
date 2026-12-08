@@ -127,7 +127,11 @@ flush_udp :: proc(
 
 	if err != .None || n <= 0 {
 		soft :=
-			err == .None || err == .Congestion || err == .Anti_Amplification || err == .Discarded || err == .Not_Ready
+			err == .None ||
+				err == .Congestion ||
+				err == .Anti_Amplification ||
+				err == .Discarded ||
+				err == .Not_Ready
 		return 0, !soft, err
 	}
 
@@ -161,7 +165,13 @@ send_hold :: proc(
 		target = c.udp_hold_peer
 	}
 
-	n, err := async.send_udp_ecn(socket, target, c.udp_hold[:c.udp_hold_len], c.udp_hold_ecn, deadline)
+	n, err := async.send_udp_ecn(
+		socket,
+		target,
+		c.udp_hold[:c.udp_hold_len],
+		c.udp_hold_ecn,
+		deadline,
+	)
 
 	switch err {
 	case nil:
@@ -198,7 +208,9 @@ path_of :: proc(peer: net.Endpoint) -> u32 {
 // The facade borrows caller-owned UDP sockets; it cannot assume that their
 // creation enabled QUIC's no-fragment requirement. Discover the socket family
 // (not the peer family) so mapped IPv4 retains an IPv6 dual-stack socket.
-configure_udp :: proc(socket: async.Datagram_Socket) -> (net.UDP_Fragmentation_Result, Connection_Error) {
+configure_udp :: proc(
+	socket: async.Datagram_Socket,
+) -> (net.UDP_Fragmentation_Result, Connection_Error) {
 	endpoint, error := async.udp_bound_endpoint(socket)
 
 	if error != nil {
@@ -263,7 +275,13 @@ ecn_enable :: proc(c: ^Connection, enabled: bool, now: i64 = 0) {
 // reports the owner's packets too: without them the counts exceed what this
 // side recorded as sent, and validation fails. Call after ecn_enable, which
 // starts the accounting over.
-ecn_continue_space :: proc(c: ^Connection, space: int, sent: ECN_Space, received: ECN_Counts, receive_valid: bool) {
+ecn_continue_space :: proc(
+	c: ^Connection,
+	space: int,
+	sent: ECN_Space,
+	received: ECN_Counts,
+	receive_valid: bool,
+) {
 	if c == nil || space < 0 || space >= 2 {
 		return
 	}
@@ -324,7 +342,9 @@ ecn_ack :: proc(c: ^Connection, now: i64, space: int, p: Parsed) {
 			ecn_receive(&newly, net.ECN_Codepoint(packet.ecn_mark), true)
 		}
 
-		if packet.number == p.ack_largest && packet.path_epoch == epoch && packet.path == c.model.path {
+		if packet.number == p.ack_largest &&
+		   packet.path_epoch == epoch &&
+		   packet.path == c.model.path {
 			largest_sent = packet.sent_at
 		}
 	}

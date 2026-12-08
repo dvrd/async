@@ -70,7 +70,11 @@ idle_deadline :: proc(s: ^Idle_State, base_pto: i64) -> (i64, bool) {
 	return idle_saturating_add(s.last_activity, delay), true
 }
 
-idle_expired :: proc(s: ^Idle_State, base_pto, now: i64) -> bool { at, armed := idle_deadline(s, base_pto); return armed && now >= at }
+idle_expired :: proc(
+	s: ^Idle_State,
+	base_pto,
+	now: i64,
+) -> bool { at, armed := idle_deadline(s, base_pto); return armed && now >= at }
 
 idle_received :: proc(s: ^Idle_State, now: i64) {
 	if s == nil || !s.initialized || now < s.last_activity {
@@ -82,9 +86,11 @@ idle_received :: proc(s: ^Idle_State, now: i64) {
 }
 
 idle_sent :: proc(s: ^Idle_State, now: i64, ack_eliciting: bool) {
-	if s == nil || !s.initialized || !ack_eliciting || s.sent_after_receive || now < s.last_activity {
-		return
-	}
+	if s == nil { return }
+	if !s.initialized { return }
+	if !ack_eliciting { return }
+	if s.sent_after_receive { return }
+	if now < s.last_activity { return }
 
 	s.last_activity = now
 	s.sent_after_receive = true

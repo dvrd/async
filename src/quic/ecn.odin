@@ -118,9 +118,9 @@ ecn_validate :: proc(
 	d1 := counts.ect1 - sp.peer.ect1
 	dc := counts.ce - sp.peer.ce
 
-	if d0 + dc < newly_acked.ect0 || d1 + dc < newly_acked.ect1 || d0 + d1 + dc < newly_acked.ect0 + newly_acked.ect1 {
-		return ecn_fail(s)
-	}
+	if d0 + dc < newly_acked.ect0 { return ecn_fail(s) }
+	if d1 + dc < newly_acked.ect1 { return ecn_fail(s) }
+	if d0 + d1 + dc < newly_acked.ect0 + newly_acked.ect1 { return ecn_fail(s) }
 
 	sp.peer = counts
 	if newly_acked.ect0 > 0 || newly_acked.ect1 > 0 {
