@@ -41,10 +41,8 @@ raw_stored_fixed_dynamic_and_precise_trailer_boundary :: proc(t: ^testing.T) {
 // buffer boundary moved around. Input, output and work budget change on each
 // step, so the fast loop is entered and left at arbitrary points of a stream.
 
-@(private = "file")
 GUARD :: 64
 
-@(private = "file")
 random :: proc(state: ^u64) -> u64 {
 	state^ ~= state^ << 13
 	state^ ~= state^ >> 7
@@ -53,7 +51,6 @@ random :: proc(state: ^u64) -> u64 {
 }
 
 // Sizes with a long tail: mostly small, sometimes far larger than a match.
-@(private = "file")
 random_size :: proc(state: ^u64, limit: int) -> int {
 	switch random(state) % 8 {
 	case 0:
@@ -132,7 +129,6 @@ make_corpus :: proc(kind: Corpus, size: int, seed: u64) -> []u8 {
 // One decode with random step sizes. `tail` bytes follow the stream and must be
 // left unread. Returns the error, or .None once the output equals `plain` and the
 // stream ended exactly where it should.
-@(private = "file")
 drive_raw :: proc(
 	t: ^testing.T,
 	wire, plain: []u8,
@@ -389,13 +385,11 @@ zero_output_resumes_literal_and_history_copy_without_loss :: proc(t: ^testing.T)
 	testing.expect(t, r.err == .None && r.status == .Done && d.decoded_bytes == 0)
 }
 
-@(private = "file")
 Test_Bits :: struct {
 	bytes: [dynamic]u8,
 	count: uint,
 }
 
-@(private = "file")
 test_bits_put :: proc(w: ^Test_Bits, value: u32, n: uint) {
 	for i in 0 ..< n {
 		if w.count % 8 == 0 {
@@ -407,7 +401,6 @@ test_bits_put :: proc(w: ^Test_Bits, value: u32, n: uint) {
 }
 
 // A Huffman code goes out from its most significant bit.
-@(private = "file")
 test_bits_code :: proc(w: ^Test_Bits, code: u32, n: uint) {
 	for i := int(n) - 1; i >= 0; i -= 1 {
 		test_bits_put(w, (code >> uint(i)) & 1, 1)
@@ -418,7 +411,6 @@ test_bits_code :: proc(w: ^Test_Bits, code: u32, n: uint) {
 // and a distance code with the single one-bit code 0 (distance 1), which
 // leaves the code 1 a hole. `hole` follows the length with that hole and ends
 // the input; otherwise the distance and the end code follow.
-@(private = "file")
 single_distance_code_stream :: proc(hole: bool) -> [dynamic]u8 {
 	w: Test_Bits
 	test_bits_put(&w, 1, 1) // BFINAL

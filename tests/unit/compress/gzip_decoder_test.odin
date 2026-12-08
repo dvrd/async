@@ -220,14 +220,6 @@ gzip_argument_atomicity_sticky_failure_and_terminal_state :: proc(t: ^testing.T)
 	testing.expect_value(t, r.err, .Trailing_Data)
 }
 
-@(private = "file")
-random :: proc(state: ^u64) -> u64 {
-	state^ ~= state^ << 13
-	state^ ~= state^ >> 7
-	state^ ~= state^ << 17
-	return state^
-}
-
 @(test)
 step_gzip_matches_deflate_for_large_bodies :: proc(t: ^testing.T) {
 	state := u64(0x7f4a7c159e3779b9)

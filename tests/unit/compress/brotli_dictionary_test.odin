@@ -4,7 +4,6 @@ import "core:testing"
 
 // Word id of the first word of each length, and the byte where the words of
 // that length start, from DICTIONARY_SIZE_BITS alone (RFC 7932 section 8).
-@(private = "file")
 index_layout :: proc() -> (first: [DICTIONARY_WORD_MAX + 2]int, offset: [DICTIONARY_WORD_MAX + 2]int) {
 	for size in DICTIONARY_WORD_MIN ..= DICTIONARY_WORD_MAX {
 		count := 1 << DICTIONARY_SIZE_BITS[size]

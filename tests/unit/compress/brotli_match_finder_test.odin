@@ -26,7 +26,6 @@ match_score_prefers_longer_and_nearer_copies :: proc(t: ^testing.T) {
 
 // Decodes a static dictionary reference the way a decoder would: the word
 // index and transform behind `distance` past `reach`.
-@(private = "file")
 dictionary_reference :: proc(m: Match, reach: int) -> (word: []u8, omit: int, ok: bool) {
 	size := m.length + m.omit
 
@@ -154,7 +153,6 @@ dictionary_match_needs_four_bytes_within_the_limit :: proc(t: ^testing.T) {
 	testing.expect(t, absent > 0)
 }
 
-@(private = "file")
 match_test_refuse :: proc(
 	data: rawptr,
 	mode: runtime.Allocator_Mode,
@@ -259,7 +257,6 @@ match_text_helpers :: proc(t: ^testing.T) {
 	testing.expect_value(t, zero_bytes(0x0100_0000_0000_0080), 0b0111_1110)
 }
 
-@(private = "file")
 long_copy_bytes :: proc(state: ^u64, out: []u8) {
 	for &b in out {
 		state^ ~= state^ << 13
@@ -273,7 +270,6 @@ long_copy_bytes :: proc(state: ^u64, out: []u8) {
 // flipped every 300 (so no cached match is longer than OPTIMAL_LONG), and s
 // again at a recent distance: a copy of n bytes that only the recent-distance
 // path finds whole. With `decoys` false the copies are fresh random bytes.
-@(private = "file")
 long_copy_input :: proc(n: int, decoys: bool) -> []u8 {
 	state := u64(0x9e3779b97f4a7c15)
 	data := make([]u8, 4096 + 6 * n + 400)

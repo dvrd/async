@@ -590,18 +590,3 @@ brotli_compress_frees_everything_when_an_allocation_fails :: proc(t: ^testing.T)
 		}
 	}
 }
-
-// The step decoder against streams from `core:compress/deflate`, with every
-// buffer boundary moved around. Input, output and work budget change on each
-// step, so the fast loop is entered and left at arbitrary points of a stream.
-
-@(private = "file")
-GUARD :: 64
-
-@(private = "file")
-random :: proc(state: ^u64) -> u64 {
-	state^ ~= state^ << 13
-	state^ ~= state^ >> 7
-	state^ ~= state^ << 17
-	return state^
-}
