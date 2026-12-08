@@ -39,7 +39,6 @@ suite_cpu_budget_scales_under_a_sanitizer :: proc(t: ^testing.T) {
 // stderr. The forked child inherits the descriptors the tests running beside
 // this one have open, and a child that outlives them for seconds would keep
 // their sockets and pipes from closing.
-@(private = "file")
 isolated :: proc(script: string) -> []string {
 	command := make([]string, 3, context.temp_allocator)
 	command[0] = "bash"

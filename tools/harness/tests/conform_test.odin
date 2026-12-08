@@ -88,7 +88,6 @@ watched_drain_stops_a_stall_and_a_hang :: proc(t: ^testing.T) {
 // test's cleanup never stops another's.
 children_lock: sync.Mutex
 
-@(private = "file")
 watched_work :: proc(t: ^testing.T) -> string {
 	work, err := os.make_directory_temp("", "harness-watched-*", context.temp_allocator)
 	testing.expect(t, err == nil)
