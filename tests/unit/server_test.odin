@@ -670,37 +670,60 @@ server_h3_handshakes_share_the_cap_and_the_memory_limit :: proc(t: ^testing.T) {
 	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed for the Initial")
 }
 
-// A newcomer at a full cap may take the slot of the oldest TCP handshake that
-// holds one, has not delivered a complete TLS record and was admitted at
-// least SERVER_HANDSHAKE_EVICT_QUIET ago. One with a record, one without a
-// slot and one younger than the window are never chosen.
+// A newcomer at a full cap may take the slot of the TCP handshake that has
+// waited longest on its client: one that holds a slot, has not delivered a
+// complete TLS record, first waited for one at least
+// SERVER_HANDSHAKE_EVICT_QUIET ago and is still parked. One with a record,
+// one without a slot, one younger than the window, one that never waited (not
+// run yet) and one woken and queued are never chosen: their delay is the
+// server's.
 @(test)
-server_handshake_victim_takes_the_oldest_silent_handshake :: proc(t: ^testing.T) {
+server_handshake_victim_takes_the_longest_waiting_silent_handshake :: proc(t: ^testing.T) {
+	r := new(Runtime)
+	defer free(r)
+	testing.expect(t, init(r, {workers = 1, task_capacity = 16, io_capacity = 0}) == nil)
+	defer destroy(r)
 	s := new(Server)
 	defer free(s)
+	s._runtime = r
 	s._connections = make([dynamic]^Server_Connection)
 	defer delete(s._connections)
 	now := time.Tick{_nsec = i64(100 * time.Second)}
 	at :: proc(now: time.Tick, ago: time.Duration) -> time.Tick {
 		return time.Tick{_nsec = now._nsec - i64(ago)}
 	}
-	conns := new([6]Server_Connection)
+	conns := new([8]Server_Connection)
 	defer free(conns)
-	silent, oldest, greeted, established, young, edge := &conns[0], &conns[1], &conns[2], &conns[3], &conns[4], &conns[5]
-	silent^ = {handshake = true, admitted = at(now, 2 * time.Second)}
-	oldest^ = {handshake = true, admitted = at(now, 5 * time.Second)}
-	greeted^ = {handshake = true, hello = true, admitted = at(now, 9 * time.Second)}
-	established^ = {admitted = at(now, 9 * time.Second)}
-	young^ = {handshake = true, admitted = at(now, SERVER_HANDSHAKE_EVICT_QUIET - time.Millisecond)}
-	edge^ = {handshake = true, admitted = at(now, SERVER_HANDSHAKE_EVICT_QUIET)}
+	silent, oldest, greeted, established := &conns[0], &conns[1], &conns[2], &conns[3]
+	young, edge, unrun, queued := &conns[4], &conns[5], &conns[6], &conns[7]
+	silent^ = {handshake = true, waited = true, waited_since = at(now, 2 * time.Second)}
+	oldest^ = {handshake = true, waited = true, waited_since = at(now, 5 * time.Second)}
+	greeted^ = {handshake = true, hello = true, waited = true, waited_since = at(now, 9 * time.Second)}
+	established^ = {waited = true, waited_since = at(now, 9 * time.Second)}
+	young^ = {
+		handshake    = true,
+		waited       = true,
+		waited_since = at(now, SERVER_HANDSHAKE_EVICT_QUIET - time.Millisecond),
+	}
+	edge^ = {handshake = true, waited = true, waited_since = at(now, SERVER_HANDSHAKE_EVICT_QUIET)}
+	unrun^ = {handshake = true}
+	queued^ = {handshake = true, waited = true, waited_since = at(now, 20 * time.Second)}
+	for &conn in conns {
+		conn.task.resume = proc(data: rawptr) -> Resume_Result {return .Done}
+		testing.expect(t, register(r, &conn.task) == nil)
+	}
+	defer for &conn in conns {
+		_ = unregister(r, &conn.task)
+	}
+	testing.expect(t, wake(r, &queued.task), "queued behind busy workers")
 
 	testing.expect(t, server_handshake_victim(s, now) == nil, "no connection: no victim")
-	append(&s._connections, greeted, established, young)
+	append(&s._connections, greeted, established, young, unrun, queued)
 	testing.expect(t, server_handshake_victim(s, now) == nil, "nothing eligible: no victim")
 	append(&s._connections, silent)
 	testing.expect(t, server_handshake_victim(s, now) == silent, "the one silent handshake past the window")
 	append(&s._connections, oldest, edge)
-	testing.expect(t, server_handshake_victim(s, now) == oldest, "the oldest silent handshake")
+	testing.expect(t, server_handshake_victim(s, now) == oldest, "the longest waiting silent handshake")
 	oldest.handshake = false
 	silent.handshake = false
 	testing.expect(t, server_handshake_victim(s, now) == edge, "a handshake exactly at the window")

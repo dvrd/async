@@ -54,8 +54,9 @@ SERVER_HANDSHAKES_OFF :: -1
 // Server_Config.max_encoders that turns the handlers' encoder cap off.
 SERVER_ENCODERS_OFF :: -1
 
-// How long a TCP handshake must have held its slot, without a complete TLS
-// record from the client, before a newcomer at a full cap takes the slot.
+// How long a TCP handshake must have waited on its client, without a
+// complete TLS record from it, before a newcomer at a full cap takes the
+// slot.
 SERVER_HANDSHAKE_EVICT_QUIET :: time.Second
 
 // Settings of a Server. Zero values select the defaults named.
@@ -90,9 +91,11 @@ Server_Config :: struct {
 	max_connections_per_address: int,
 	// TLS handshakes in progress. One more TCP connection is closed as soon as
 	// it is accepted, and a new HTTP/3 Initial is refused, unless a TCP
-	// handshake has held its slot for SERVER_HANDSHAKE_EVICT_QUIET without a
-	// complete TLS record from its client: that connection is closed and the
-	// newcomer takes its slot. Zero is SERVER_DEFAULT_HANDSHAKES.
+	// handshake has waited on its client for SERVER_HANDSHAKE_EVICT_QUIET,
+	// counted from the first time it found no complete TLS record to read,
+	// and is still waiting: that connection is closed and the newcomer takes
+	// its slot. Time a connection spends queued behind busy workers is never
+	// counted against its client. Zero is SERVER_DEFAULT_HANDSHAKES.
 	// SERVER_HANDSHAKES_OFF turns the cap off; any other negative value is
 	// .Invalid_Config. Cleartext is not counted: it has no handshake. An
 	// established connection does not hold a slot. HTTP/3's own table still
@@ -333,8 +336,10 @@ Server_Connection :: struct {
 	// This connection holds one of the server's handshake slots. Under the
 	// server's _mutex once the connection is in its list.
 	handshake: bool,
-	// When server_admit took the connection in (server_handshake_victim).
-	admitted:  time.Tick,
+	// The handshake first waited on its client with no complete TLS record
+	// read, and when (server_handshake_victim). Under the server's _mutex.
+	waited:       bool,
+	waited_since: time.Tick,
 	// The TLS server consumed a complete record from the client. Atomic;
 	// published by the connection's task.
 	hello:     bool,
@@ -1979,28 +1984,48 @@ server_handshake_release :: proc(conn: ^Server_Connection) {
 	sync.unlock(&s._mutex)
 }
 
-// The TCP handshake a newcomer at a full cap may take the slot of: the
-// oldest that holds a slot, has not delivered a complete TLS record and was
-// admitted at least SERVER_HANDSHAKE_EVICT_QUIET before now. Nil when none.
-// The caller holds s._mutex.
+// The TCP handshake a newcomer at a full cap may take the slot of: the one
+// that has waited longest on its client, among those that hold a slot, have
+// not delivered a complete TLS record, first waited for one at least
+// SERVER_HANDSHAKE_EVICT_QUIET before now and are still parked waiting. A
+// connection not yet run, or woken and queued behind busy workers, is the
+// server's delay, not its client's, and is never chosen. Nil when none. The
+// caller holds s._mutex.
 server_handshake_victim :: proc(s: ^Server, now: time.Tick) -> ^Server_Connection {
 	victim: ^Server_Connection
 
 	for conn in s._connections {
-		if !conn.handshake || sync.atomic_load(&conn.hello) {
+		if !conn.handshake || !conn.waited || sync.atomic_load(&conn.hello) {
 			continue
 		}
 
-		if time.tick_diff(conn.admitted, now) < SERVER_HANDSHAKE_EVICT_QUIET {
+		if time.tick_diff(conn.waited_since, now) < SERVER_HANDSHAKE_EVICT_QUIET {
 			continue
 		}
 
-		if victim == nil || time.tick_diff(conn.admitted, victim.admitted) > 0 {
+		if state, error := task_state(s._runtime, &conn.task); error != nil || state != .Waiting {
+			continue
+		}
+
+		if victim == nil || time.tick_diff(conn.waited_since, victim.waited_since) > 0 {
 			victim = conn
 		}
 	}
 
 	return victim
+}
+
+// Starts conn's quiet clock (server_handshake_victim) the first time its
+// handshake waits on the client without a complete TLS record.
+server_handshake_waits :: proc(conn: ^Server_Connection) {
+	s := conn.server
+	sync.lock(&s._mutex)
+	if !conn.waited {
+		conn.waited = true
+		conn.waited_since = time.tick_now()
+	}
+
+	sync.unlock(&s._mutex)
 }
 
 // Cancels victim's connection and hands its handshake slot to the caller's
@@ -2135,7 +2160,6 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 
 	conn.socket = adopted
 	sync.lock(&s._mutex)
-	conn.admitted = time.tick_now()
 	_, appended := append(&s._connections, conn)
 	sync.unlock(&s._mutex)
 	if appended != nil {
@@ -2301,6 +2325,10 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 			}
 
 			if error == .Pending {
+				if !sync.atomic_load(&conn.hello) {
+					server_handshake_waits(conn)
+				}
+
 				result, failed := server_stream_wait(s._runtime, &conn.stream)
 
 				if failed == nil {

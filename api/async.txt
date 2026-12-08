@@ -2593,7 +2593,8 @@ internal	Server_Connection.h2	field	H2_Server
 internal	Server_Connection.protocol	field	Protocol
 internal	Server_Connection.peer	field	net.Address
 internal	Server_Connection.handshake	field	bool
-internal	Server_Connection.admitted	field	time.Tick
+internal	Server_Connection.waited	field	bool
+internal	Server_Connection.waited_since	field	time.Tick
 internal	Server_Connection.hello	field	bool
 internal	Server_Connection.serving	field	bool
 internal	Server_Connection.aborted	field	bool
@@ -3735,6 +3736,7 @@ internal	server_h3_handshake_release	proc	proc(user: rawptr)
 internal	server_handshake_evict	proc	proc(s: ^Server, victim: ^Server_Connection)
 internal	server_handshake_release	proc	proc(conn: ^Server_Connection)
 internal	server_handshake_victim	proc	proc(s: ^Server, now: time.Tick) -> ^Server_Connection
+internal	server_handshake_waits	proc	proc(conn: ^Server_Connection)
 internal	server_limit_send_buffer	proc	proc(socket: net.TCP_Socket)
 internal	server_load_admit	proc	proc(s: ^Server) -> bool
 internal	server_load_reached	proc	proc(used, limit: i64, percent: int) -> bool
