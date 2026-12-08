@@ -12,7 +12,6 @@ websocket_bounded_frame_gate :: proc(t: ^testing.T) {
 	websocket_gate_upgrade(t)
 }
 
-@(private)
 websocket_gate_frame_limits :: proc(t: ^testing.T) {
 	dst: [256]u8
 	payload := [?]u8{'h', 'i'}
@@ -109,7 +108,6 @@ websocket_gate_frame_limits :: proc(t: ^testing.T) {
 	testing.expect(t, error == .None && consumed == 4 && header.payload_length == u64(len(medium)))
 }
 
-@(private)
 websocket_gate_messages :: proc(t: ^testing.T) {
 	state: Message_State
 	defer message_release(&state)
@@ -172,7 +170,6 @@ websocket_gate_messages :: proc(t: ^testing.T) {
 	testing.expect_value(t, message_validate(.Ping, []u8{1}, 2), .Invalid_Message_Type)
 }
 
-@(private)
 websocket_gate_upgrade :: proc(t: ^testing.T) {
 	key := [16]u8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
 	accept := upgrade_accept(key)
@@ -378,7 +375,6 @@ extended_frame_lengths :: proc(t: ^testing.T) {
 // and never consume more than it was given.
 FUZZ_ROUNDS :: 200_000
 
-@(private)
 fuzz_next :: proc(state: ^u64) -> u64 {
 	state^ ~= state^ << 13
 	state^ ~= state^ >> 7

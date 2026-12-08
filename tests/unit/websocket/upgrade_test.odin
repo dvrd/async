@@ -154,7 +154,6 @@ hex_digit_is_ascii_only :: proc(t: ^testing.T) {
 }
 
 // The request of RFC 6455 section 1.3, with a subprotocol offer.
-@(private)
 upgrade_sample_headers :: proc() -> [7]http.Header {
 	return {
 		{"Host", "server.example.com"},

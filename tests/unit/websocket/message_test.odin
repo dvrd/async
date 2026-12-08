@@ -4,14 +4,12 @@ import rt "base:runtime"
 import "core:mem"
 import "core:testing"
 
-@(private)
 Websocket_Release_OOM :: struct {
 	backing: mem.Allocator,
 	calls:   int,
 	fail_at: int,
 }
 
-@(private)
 websocket_release_oom :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -34,7 +32,6 @@ websocket_release_oom :: proc(
 	return state.backing.procedure(state.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
-@(private)
 websocket_release_header_closed :: proc(src: []u8, masked: bool) -> bool {
 	_, consumed, error := frame_header_decode(src, masked)
 
