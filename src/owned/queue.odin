@@ -15,7 +15,12 @@ Queue :: struct {
 
 Submit_Result :: enum { Accepted, Backpressure, Closed, Invalid }
 
-queue_init :: proc(queue: ^Queue, capacity, byte_limit: int, allocator := context.allocator) -> Error {
+queue_init :: proc(
+	queue: ^Queue,
+	capacity,
+	byte_limit: int,
+	allocator := context.allocator,
+) -> Error {
 	if queue == nil { return .Invalid_Input }
 	if len(queue.slots) != 0 { return .Invalid_Input }
 	if capacity < 1 { return .Invalid_Input }
