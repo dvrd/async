@@ -14,7 +14,6 @@ import "owned"
 // A server connection on one task over a loopback pair; the test thread is the
 // client and speaks raw bytes. The handler answers every request with status,
 // length and body (or echoes the request body when echo is set).
-@(private = "file")
 Fixture :: struct {
 	task:        Task,
 	r:           ^Runtime,
@@ -118,7 +117,6 @@ Fixture :: struct {
 	finished:    sync.Sema,
 }
 
-@(private = "file")
 fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result {
 	f := cast(^Fixture)user
 	if request.closed {
@@ -307,7 +305,6 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	return .Done
 }
 
-@(private = "file")
 fixture_resume :: proc(data: rawptr) -> Resume_Result {
 	f := cast(^Fixture)data
 
@@ -349,7 +346,6 @@ fixture_resume :: proc(data: rawptr) -> Resume_Result {
 	return .Done
 }
 
-@(private = "file")
 fixture_start :: proc(f: ^Fixture, r: ^Runtime) -> net.TCP_Socket {
 	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
 	assert(listen_error == nil)
@@ -394,7 +390,6 @@ fixture_start :: proc(f: ^Fixture, r: ^Runtime) -> net.TCP_Socket {
 	return client
 }
 
-@(private = "file")
 with_server :: proc(t: ^testing.T, f: ^Fixture, exchange_bytes: proc(t: ^testing.T, client: net.TCP_Socket)) {
 	r := new(Runtime, runtime.heap_allocator())
 	defer free(r, runtime.heap_allocator())
@@ -411,7 +406,6 @@ with_server :: proc(t: ^testing.T, f: ^Fixture, exchange_bytes: proc(t: ^testing
 	testing.expect_value(t, destroy(r), nil)
 }
 
-@(private = "file")
 send_all :: proc(client: net.TCP_Socket, text: string) {
 	sent, error := net.send_tcp(client, transmute([]u8)text)
 	assert(error == nil && sent == len(text))
@@ -424,7 +418,6 @@ send_all :: proc(client: net.TCP_Socket, text: string) {
 DATE_LINE :: len("Date: ") + http.DATE_LENGTH + len("\r\n")
 
 // The number of final (non-1xx) status lines in expected.
-@(private = "file")
 final_heads :: proc(expected: string) -> int {
 	count := 0
 	for at := 0; at + 10 <= len(expected); at += 1 {
@@ -438,7 +431,6 @@ final_heads :: proc(expected: string) -> int {
 
 // Removes from buffer[:n] each Date line that follows a final status line,
 // in place, and returns the new length.
-@(private = "file")
 strip_dates :: proc(buffer: []u8, n: int) -> int {
 	n := n
 	for at := 0; at + 9 <= n; at += 1 {
@@ -463,7 +455,6 @@ strip_dates :: proc(buffer: []u8, n: int) -> int {
 
 // Reads exactly len(expected) bytes, plus each final response's Date line,
 // and compares them without the Date lines.
-@(private = "file")
 expect_bytes :: proc(t: ^testing.T, client: net.TCP_Socket, expected: string, location := #caller_location) {
 	buffer := make([]u8, len(expected) + DATE_LINE * final_heads(expected), runtime.heap_allocator())
 	defer delete(buffer, runtime.heap_allocator())
@@ -481,7 +472,6 @@ expect_bytes :: proc(t: ^testing.T, client: net.TCP_Socket, expected: string, lo
 
 // Reads until the peer closes and returns what arrived, without the Date
 // lines.
-@(private = "file")
 read_to_end :: proc(client: net.TCP_Socket, buffer: []u8) -> string {
 	got := 0
 	for got < len(buffer) {
@@ -498,7 +488,6 @@ read_to_end :: proc(client: net.TCP_Socket, buffer: []u8) -> string {
 // Waits for the connection task to finish on its own, and returns how long it
 // took from start. The client socket stays open meanwhile, so the end is the
 // server's doing and not a close by the peer.
-@(private = "file")
 wait_for_server_end :: proc(f: ^Fixture, start: time.Tick, limit: time.Duration) -> time.Duration {
 	for sync.atomic_load(&f.step) != .Finished && time.tick_since(start) < limit {
 		time.sleep(time.Millisecond)

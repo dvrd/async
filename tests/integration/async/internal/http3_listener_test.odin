@@ -5,7 +5,6 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 
-@(private = "file")
 H3_Watch_Probe :: struct {
 	r:           Runtime,
 	task:        Task,
@@ -22,7 +21,6 @@ H3_Watch_Probe :: struct {
 	done:        sync.Sema,
 }
 
-@(private = "file")
 H3_Cancel_Probe :: struct {
 	r:           Runtime,
 	task:        Task,

@@ -90,22 +90,18 @@ allocation_failure_names_the_budget_refusal :: proc(t: ^testing.T) {
 }
 
 // What wrong_task_probe saw while a test observed it.
-@(private)
 Wrong_Task_Seen :: struct {
 	calls: int,
 	name:  string,
 }
 
-@(private)
 wrong_task_seen: Wrong_Task_Seen
 
 // Tests that observe wrong_task take this for their whole run: the probe is
 // one global.
-@(private)
 wrong_task_lock: sync.Mutex
 
 // Replaces wrong_task's panic with a record until wrong_task_observe_end.
-@(private)
 wrong_task_observe_begin :: proc() {
 	sync.lock(&wrong_task_lock)
 	wrong_task_seen = {}
@@ -115,7 +111,6 @@ wrong_task_observe_begin :: proc() {
 	}
 }
 
-@(private)
 wrong_task_observe_end :: proc() -> Wrong_Task_Seen {
 	seen := wrong_task_seen
 	wrong_task_probe = nil
@@ -124,8 +119,7 @@ wrong_task_observe_end :: proc() -> Wrong_Task_Seen {
 	return seen
 }
 
-@(private = "file")
-Owner_Probe :: struct {
+Errors_Owner_Probe :: struct {
 	r:           Runtime,
 	owner:       Task,
 	other:       Task,
@@ -138,27 +132,27 @@ Owner_Probe :: struct {
 // other task through wrong_task.
 @(test)
 owner_or_idle_refuses_only_another_task :: proc(t: ^testing.T) {
-	p := new(Owner_Probe)
+	p := new(Errors_Owner_Probe)
 	defer free(p)
 	testing.expect(t, init(&p.r, {workers = 1, task_capacity = 2, io_capacity = 0}) == nil)
 	testing.expect(t, start(&p.r) == nil)
 	p.owner = {
 		data = p,
 		resume = proc(data: rawptr) -> Resume_Result {
-			p := cast(^Owner_Probe)data
+			p := cast(^Errors_Owner_Probe)data
 			p.from_owner = owner_or_idle(&p.owner, "owner_probe")
 			return .Done
 		},
-		on_done = proc(data: rawptr) {sync.post(&(cast(^Owner_Probe)data).done)},
+		on_done = proc(data: rawptr) {sync.post(&(cast(^Errors_Owner_Probe)data).done)},
 	}
 	p.other = {
 		data = p,
 		resume = proc(data: rawptr) -> Resume_Result {
-			p := cast(^Owner_Probe)data
+			p := cast(^Errors_Owner_Probe)data
 			p.from_other = owner_or_idle(&p.owner, "owner_probe")
 			return .Done
 		},
-		on_done = proc(data: rawptr) {sync.post(&(cast(^Owner_Probe)data).done)},
+		on_done = proc(data: rawptr) {sync.post(&(cast(^Errors_Owner_Probe)data).done)},
 	}
 
 	wrong_task_observe_begin()

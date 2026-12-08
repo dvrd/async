@@ -13,8 +13,7 @@ import v1 "http/v1"
 
 // One exchange on a task over a loopback pair; the test thread is the server
 // and speaks raw bytes.
-@(private = "file")
-Client :: struct {
+H1_Client :: struct {
 	task:           Task,
 	r:              ^Runtime,
 	socket:         Socket,
@@ -92,8 +91,7 @@ Client :: struct {
 	finished:       sync.Sema,
 }
 
-@(private = "file")
-client_record :: proc(c: ^Client, error: Error) {
+client_record :: proc(c: ^H1_Client, error: Error) {
 	if c.error == nil {
 		c.error = error
 	}
@@ -103,9 +101,8 @@ client_record :: proc(c: ^Client, error: Error) {
 	c.step = .Done
 }
 
-@(private = "file")
-client_resume :: proc(data: rawptr) -> Resume_Result {
-	c := cast(^Client)data
+h1_client_resume :: proc(data: rawptr) -> Resume_Result {
+	c := cast(^H1_Client)data
 	c.resumes += 1
 	if c.step != .Begin {
 		if error := stream_drive(&c.stream); error != nil {
@@ -281,7 +278,6 @@ client_resume :: proc(data: rawptr) -> Resume_Result {
 	}
 }
 
-@(private = "file")
 Server_Script :: struct {
 	// The response, written once the request head (and request_body bytes of
 	// body) arrived. close: the server closes after it; otherwise it waits for
@@ -309,7 +305,6 @@ Server_Script :: struct {
 
 // True once request[start:] holds a whole chunked body, de-chunked into
 // script.body.
-@(private = "file")
 script_chunked_done :: proc(script: ^Server_Script, start: int) -> bool {
 	decoder: v1.Chunk_Decoder
 	_ = v1.chunk_decoder_init(&decoder, u64(len(script.body)))
@@ -321,8 +316,7 @@ script_chunked_done :: proc(script: ^Server_Script, start: int) -> bool {
 }
 
 // Runs c against a raw server on the test thread that follows script.
-@(private = "file")
-run_client :: proc(t: ^testing.T, c: ^Client, script: ^Server_Script) {
+run_client :: proc(t: ^testing.T, c: ^H1_Client, script: ^Server_Script) {
 	r := new(Runtime, runtime.heap_allocator())
 	defer free(r, runtime.heap_allocator())
 	assert(init(r, {workers = 2, task_capacity = 4, io_capacity = 8}) == nil)
@@ -341,15 +335,15 @@ run_client :: proc(t: ^testing.T, c: ^Client, script: ^Server_Script) {
 	c.r = r
 	c.task = {
 		data      = c,
-		resume    = client_resume,
+		resume    = h1_client_resume,
 		on_cancel = proc(data: rawptr) -> Resume_Result {
-			c := cast(^Client)data
+			c := cast(^H1_Client)data
 			stream_abort(&c.stream)
 			stream_destroy(&c.stream)
 			h1_exchange_destroy(&c.x)
 			return .Done
 		},
-		on_done   = proc(data: rawptr) {sync.post(&(cast(^Client)data).finished)},
+		on_done   = proc(data: rawptr) {sync.post(&(cast(^H1_Client)data).finished)},
 	}
 	assert(register(r, &c.task) == nil)
 	adopted: Runtime_Error
@@ -407,7 +401,6 @@ run_client :: proc(t: ^testing.T, c: ^Client, script: ^Server_Script) {
 	testing.expect_value(t, destroy(r), nil)
 }
 
-@(private = "file")
 Framing_Case :: struct {
 	name:      string,
 	method:    http.Method,
@@ -498,7 +491,7 @@ h1_client_framing :: proc(t: ^testing.T) {
 		{name = "chunked trailers", response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-T, X-U\r\n\r\n3\r\nabc\r\n0\r\nX-T: 1\r\nX-U: two\r\n\r\n", status = 200, length = -1, body = "abc", reusable = true},
 	}
 	for test in cases {
-		c := new(Client, runtime.heap_allocator())
+		c := new(H1_Client, runtime.heap_allocator())
 		defer free(c, runtime.heap_allocator())
 		c.request = {
 			method  = test.method,
@@ -527,7 +520,7 @@ h1_client_framing :: proc(t: ^testing.T) {
 @(test)
 h1_client_writes_head_and_body :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
-	c := new(Client, runtime.heap_allocator())
+	c := new(H1_Client, runtime.heap_allocator())
 	defer free(c, runtime.heap_allocator())
 	c.request = {
 		method  = .PUT,
@@ -559,7 +552,7 @@ h1_client_writes_head_and_body :: proc(t: ^testing.T) {
 @(test)
 h1_client_chunked_upload :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
-	c := new(Client, runtime.heap_allocator())
+	c := new(H1_Client, runtime.heap_allocator())
 	defer free(c, runtime.heap_allocator())
 	c.request = {
 		method  = .POST,
@@ -591,7 +584,7 @@ h1_client_chunked_upload :: proc(t: ^testing.T) {
 @(test)
 h1_client_chunked_upload_with_trailers :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
-	c := new(Client, runtime.heap_allocator())
+	c := new(H1_Client, runtime.heap_allocator())
 	defer free(c, runtime.heap_allocator())
 	c.request = {
 		method = .POST,
@@ -633,7 +626,7 @@ h1_client_refuses_trailers :: proc(t: ^testing.T) {
 		{"fixed length", 1, {{"X-Checksum", "abc"}}, .Unsupported_Operation},
 	}
 	for test in cases {
-		c := new(Client, runtime.heap_allocator())
+		c := new(H1_Client, runtime.heap_allocator())
 		defer free(c, runtime.heap_allocator())
 		c.request = {
 			method = .POST,
@@ -654,7 +647,7 @@ h1_client_refuses_trailers :: proc(t: ^testing.T) {
 @(test)
 h1_client_chunked_upload_empty :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
-	c := new(Client, runtime.heap_allocator())
+	c := new(H1_Client, runtime.heap_allocator())
 	defer free(c, runtime.heap_allocator())
 	c.request = {
 		method = .PUT,
@@ -680,7 +673,7 @@ h1_client_chunked_upload_empty :: proc(t: ^testing.T) {
 h1_client_early_response_stops_chunked_upload :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	allocator := runtime.heap_allocator()
-	c := new(Client, allocator)
+	c := new(H1_Client, allocator)
 	defer free(c, allocator)
 	body := make([]u8, 1024 * 1024, allocator)
 	defer delete(body, allocator)
@@ -731,7 +724,7 @@ h1_client_early_response_before_the_body :: proc(t: ^testing.T) {
 	}
 	allocator := runtime.heap_allocator()
 	for test in cases {
-		c := new(Client, allocator)
+		c := new(H1_Client, allocator)
 		defer free(c, allocator)
 		body := make([]u8, test.pushed, allocator)
 		defer delete(body, allocator)
@@ -784,7 +777,7 @@ h1_client_idle_upload_fails_when_the_server_closes :: proc(t: ^testing.T) {
 	}
 	allocator := runtime.heap_allocator()
 	for test in cases {
-		c := new(Client, allocator)
+		c := new(H1_Client, allocator)
 		defer free(c, allocator)
 		body := make([]u8, test.pushed, allocator)
 		defer delete(body, allocator)
@@ -824,7 +817,7 @@ h1_client_idle_upload_fails_when_the_server_closes :: proc(t: ^testing.T) {
 @(test)
 h1_client_chunked_upload_refused_by_server :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
-	c := new(Client, runtime.heap_allocator())
+	c := new(H1_Client, runtime.heap_allocator())
 	defer free(c, runtime.heap_allocator())
 	c.request = {
 		method = .POST,
@@ -848,7 +841,7 @@ h1_client_chunked_upload_refused_by_server :: proc(t: ^testing.T) {
 @(test)
 h1_client_cancel_abandons_the_exchange :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
-	c := new(Client, runtime.heap_allocator())
+	c := new(H1_Client, runtime.heap_allocator())
 	defer free(c, runtime.heap_allocator())
 	c.request = {url = "http://example.test/"}
 	c.cancel_at_head = true
@@ -869,7 +862,7 @@ h1_client_cancel_abandons_the_exchange :: proc(t: ^testing.T) {
 h1_client_early_response_stops_upload :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	allocator := runtime.heap_allocator()
-	c := new(Client, allocator)
+	c := new(H1_Client, allocator)
 	defer free(c, allocator)
 	body := make([]u8, 32 * 1024 * 1024, allocator)
 	defer delete(body, allocator)
@@ -899,7 +892,7 @@ h1_client_early_response_stops_upload :: proc(t: ^testing.T) {
 h1_client_early_response_seen_before_next_write :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	allocator := runtime.heap_allocator()
-	c := new(Client, allocator)
+	c := new(H1_Client, allocator)
 	defer free(c, allocator)
 	body := make([]u8, 1024 * 1024, allocator)
 	defer delete(body, allocator)
@@ -939,7 +932,7 @@ h1_client_budget_refusal_is_capacity :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({bytes = 64})
 	testing.expect_value(t, created, budget.Scope_Error.None)
 	defer budget.release_scope(&scope)
-	c := new(Client, runtime.heap_allocator())
+	c := new(H1_Client, runtime.heap_allocator())
 	defer free(c, runtime.heap_allocator())
 	c.request = {
 		method = .GET,
@@ -982,7 +975,7 @@ h1_client_refuses_requests :: proc(t: ^testing.T) {
 		{"wss URL", {url = "WSS://example.test/chat"}, 0, "", General_Error.Invalid_Config, .Invalid_URL},
 	}
 	for test in cases {
-		c := new(Client, runtime.heap_allocator())
+		c := new(H1_Client, runtime.heap_allocator())
 		defer free(c, runtime.heap_allocator())
 		c.request = test.request
 		c.content_length = test.content_length
@@ -1167,7 +1160,7 @@ h1_client_decodes_bodies :: proc(t: ^testing.T) {
 	}
 	for test in cases {
 		defer delete(test.response, allocator)
-		c := new(Client, allocator)
+		c := new(H1_Client, allocator)
 		defer free(c, allocator)
 		c.request = {
 			method  = .GET,
@@ -1220,7 +1213,7 @@ h1_client_response_field_count_bound :: proc(t: ^testing.T) {
 			strings.write_string(&builder, "X: y\r\n")
 		}
 		strings.write_string(&builder, "\r\nok")
-		c := new(Client, runtime.heap_allocator())
+		c := new(H1_Client, runtime.heap_allocator())
 		defer free(c, runtime.heap_allocator())
 		c.request = {method = .GET, url = "http://example.test/"}
 		script := Server_Script {

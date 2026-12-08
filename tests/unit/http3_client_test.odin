@@ -227,7 +227,6 @@ h3_exchange_rejected_after_a_head_is_processed :: proc(t: ^testing.T) {
 	testing.expect(t, !y._failure.not_processed, "a lost request not on the wire, after a head, was marked not processed")
 }
 
-@(private = "file")
 H3_Wait_Probe :: struct {
 	r:       ^Runtime,
 	task:    Task,
@@ -237,7 +236,6 @@ H3_Wait_Probe :: struct {
 	done:    sync.Sema,
 }
 
-@(private = "file")
 h3_wait_probe_resume :: proc(data: rawptr) -> Resume_Result {
 	p := cast(^H3_Wait_Probe)data
 	if p.start == {} {
@@ -287,7 +285,6 @@ h3_wait_keeps_an_earlier_timer :: proc(t: ^testing.T) {
 	testing.expect(t, destroy(&r) == nil)
 }
 
-@(private = "file")
 H3_Begin_Probe :: struct {
 	r:        ^Runtime,
 	task:     Task,
@@ -442,7 +439,6 @@ h3_exchange_finish_trims_padded_trailer_values :: proc(t: ^testing.T) {
 	})
 }
 
-@(private = "file")
 H3_Open_Probe :: struct {
 	r:       ^Runtime,
 	task:    Task,

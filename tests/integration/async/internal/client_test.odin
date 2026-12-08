@@ -804,7 +804,6 @@ client_uploads_a_body_of_unknown_length_over_http1 :: proc(t: ^testing.T) {
 // first connection sends GOAWAY 0 as soon as it sees a request and never
 // answers it, so that request is not processed (RFC 9114 section 5.2). Later
 // connections answer "ok".
-@(private = "file")
 H3_Reject_Server :: struct {
 	listener: http3.Server,
 	stop:     bool,
@@ -812,7 +811,6 @@ H3_Reject_Server :: struct {
 	first:    ^http3.Live,
 }
 
-@(private = "file")
 h3_reject_handler :: proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.Server_Response) -> http3.Response_Status {
 	s := cast(^H3_Reject_Server)user
 	if r.user_data == nil {
@@ -843,7 +841,6 @@ h3_reject_handler :: proc(user: rawptr, r: ^http3.Server_Request, response: ^htt
 	return .Ready
 }
 
-@(private = "file")
 H3_Retry_Run :: struct {
 	task:    Task,
 	client:  Client,
@@ -863,7 +860,6 @@ H3_Retry_Run :: struct {
 	done:    sync.Sema,
 }
 
-@(private = "file")
 h3_retry_resume :: proc(data: rawptr) -> Resume_Result {
 	run := cast(^H3_Retry_Run)data
 	c := &run.client

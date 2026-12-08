@@ -205,7 +205,7 @@ an_uninitialized_executor_refuses_every_call_without_a_fault :: proc(t: ^testing
 
 // What an owning task observes through an executor with no transport, run on
 // a runtime without I/O; the test checks it after the task finished.
-Owner_Probe :: struct {
+Connection_Owner_Probe :: struct {
 	r:                                              rt.Runtime,
 	task, other:                                    rt.Task,
 	loop, full, spare:                              Connection_Executor,
@@ -230,7 +230,7 @@ Owner_Probe :: struct {
 }
 
 owner_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
-	s := cast(^Owner_Probe)p
+	s := cast(^Connection_Owner_Probe)p
 	r := &s.r
 
 	if s.passed != nil || s.valid != nil || s.schedules != 0 {
@@ -292,14 +292,14 @@ owner_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 @(test)
 an_owning_task_initializes_budgets_and_records_the_first_fault :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 10 * time.Second)
-	s := new(Owner_Probe)
+	s := new(Connection_Owner_Probe)
 	defer free(s)
 	assert(rt.init(&s.r, {workers = 1, task_capacity = 2, io_capacity = 0}) == nil)
 	s.task = {
 		data = s,
 		resume = owner_probe_resume,
 		on_cancel = proc(_: rawptr) -> rt.Resume_Result {return .Done},
-		on_done = proc(p: rawptr) {sync.post(&(cast(^Owner_Probe)p).done)},
+		on_done = proc(p: rawptr) {sync.post(&(cast(^Connection_Owner_Probe)p).done)},
 	}
 	s.other = {
 		resume = proc(_: rawptr) -> rt.Resume_Result {return .Waiting},

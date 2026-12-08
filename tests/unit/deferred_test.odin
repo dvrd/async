@@ -3,7 +3,6 @@ package async
 import "base:intrinsics"
 import "core:testing"
 
-@(private = "file")
 noop_resume :: proc(_: rawptr) -> Resume_Result {
 	return .Done
 }

@@ -6,22 +6,18 @@ import "core:time"
 import http "http"
 
 // What wrong_task_probe saw while a test observed it.
-@(private)
 Wrong_Task_Seen :: struct {
 	calls: int,
 	name:  string,
 }
 
-@(private)
 wrong_task_seen: Wrong_Task_Seen
 
 // Tests that observe wrong_task take this for their whole run: the probe is
 // one global.
-@(private)
 wrong_task_lock: sync.Mutex
 
 // Replaces wrong_task's panic with a record until wrong_task_observe_end.
-@(private)
 wrong_task_observe_begin :: proc() {
 	sync.lock(&wrong_task_lock)
 	wrong_task_seen = {}
@@ -31,7 +27,6 @@ wrong_task_observe_begin :: proc() {
 	}
 }
 
-@(private)
 wrong_task_observe_end :: proc() -> Wrong_Task_Seen {
 	seen := wrong_task_seen
 	wrong_task_probe = nil
@@ -40,7 +35,6 @@ wrong_task_observe_end :: proc() -> Wrong_Task_Seen {
 	return seen
 }
 
-@(private = "file")
 H3_Close_Probe :: struct {
 	r:            ^Runtime,
 	task:         Task,
@@ -55,7 +49,6 @@ H3_Close_Probe :: struct {
 	done:         sync.Sema,
 }
 
-@(private = "file")
 H3_Foreign_Destroy_Probe :: struct {
 	r:      ^Runtime,
 	owner:  Task,

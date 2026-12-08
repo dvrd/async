@@ -411,7 +411,6 @@ h3_server_stop_closes_and_frees_every_record :: proc(t: ^testing.T) {
 	testing.expect_value(t, track.current_memory_allocated, 0)
 }
 
-@(private = "file")
 H3_Early_Probe :: struct {
 	calls, accepted: int,
 	method, path:    rawptr,
@@ -466,7 +465,6 @@ h3_early_policy_allocates_nothing :: proc(t: ^testing.T) {
 	testing.expect_value(t, track.current_memory_allocated, 0)
 }
 
-@(private = "file")
 H3_End_Mode :: enum {
 	Cancel,
 	Fail,
@@ -474,7 +472,6 @@ H3_End_Mode :: enum {
 
 // A handler that answers with an exchange on its answer_at run and cancels or
 // fails that exchange on its end_at run, as h3_respond's contract allows.
-@(private = "file")
 H3_End_Probe :: struct {
 	x:         Exchange_Body,
 	mode:      H3_End_Mode,
@@ -487,10 +484,8 @@ H3_End_Probe :: struct {
 	lo, hi:    uintptr,
 }
 
-@(private = "file")
 H3_END_NOTE :: "a value the exchange copies into its head storage"
 
-@(private = "file")
 h3_end_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result {
 	c := cast(^H3_End_Probe)user
 	if request.closed {
@@ -520,7 +515,6 @@ h3_end_handler :: proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Res
 
 // A listener on p's task with no capsule: h3_on_request and h3_run_changed
 // driven by hand.
-@(private = "file")
 h3_bare_listener :: proc(l: ^H3_Server, p: ^Wait_Probe, user: rawptr, handler: H3_Handler) {
 	l._self = l
 	l._task = &p.task
@@ -530,7 +524,6 @@ h3_bare_listener :: proc(l: ^H3_Server, p: ^Wait_Probe, user: rawptr, handler: H
 	l._records = make([dynamic]^H3_Record)
 }
 
-@(private = "file")
 h3_bare_listener_free :: proc(l: ^H3_Server) {
 	for len(l._records) > 0 {
 		h3_record_free(l, l._records[0])
@@ -543,7 +536,6 @@ h3_bare_listener_free :: proc(l: ^H3_Server) {
 // takes the answer (in the same run, or a later one): the capsule is told the
 // request failed (it resets the stream, no HEADERS frame), and the record's
 // fields never point into the exchange's freed head storage.
-@(private = "file")
 h3_answer_then_end :: proc(p: ^Wait_Probe, mode: H3_End_Mode, later: bool) {
 	t := p.t
 	c := new(H3_End_Probe)
@@ -622,14 +614,12 @@ h3_fail_on_a_later_run_resets_without_a_head :: proc(t: ^testing.T) {
 	run_on_task(t, proc(p: ^Wait_Probe) {h3_answer_then_end(p, .Fail, true)})
 }
 
-@(private = "file")
 H3_Tunnel_Probe :: struct {
 	tunnel: H3_Server_Tunnel,
 	accept: Error,
 	lo, hi: uintptr,
 }
 
-@(private = "file")
 H3_TUNNEL_NOTE :: "a value the caller frees after the call"
 
 // h3_tunnel_accept copies its headers: a value the caller frees right after
