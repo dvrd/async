@@ -337,11 +337,20 @@ api_internal_field :: proc(line: string) -> bool {
 	return strings.has_prefix(rest, ":") || strings.has_prefix(rest, ",")
 }
 
+// api_read_directory lists directory in name order. A name that several
+// platform files define resolves to the same file on every file system.
+api_read_directory :: proc(directory: string) -> ([]os.File_Info, os.Error) {
+	files, error := os.read_directory_by_path(directory, -1, context.allocator)
+	slice.sort_by(files, proc(a, b: os.File_Info) -> bool { return a.name < b.name })
+
+	return files, error
+}
+
 // root_api_parse reads the top-level declarations of the root package.
 root_api_parse :: proc(root: string) -> Root_API {
 	api: Root_API
 	source := join(root, "src")
-	files, error := os.read_directory_by_path(source, -1, context.allocator)
+	files, error := api_read_directory(source)
 
 	if error != nil {
 		stop(2, "Cannot read %s", source)
@@ -723,7 +732,7 @@ root_alias_signatures_named :: proc(root: string, api: ^Root_API) -> bool {
 // non-test file of a capsule, and the capsule paths its imports select.
 api_capsule_source :: proc(root, capsule: string) -> (sources: [dynamic]string, imports: map[string]string) {
 	directory := join(join(root, "src"), capsule)
-	files, error := os.read_directory_by_path(directory, -1, context.allocator)
+	files, error := api_read_directory(directory)
 
 	if error != nil {
 		return
@@ -1895,7 +1904,7 @@ Zero_File :: struct {
 // grouped by their directory relative to src ("" for the root package).
 zero_files :: proc(root, relative: string, groups: ^map[string][dynamic]Zero_File) {
 	directory := join(join(root, "src"), relative)
-	files, error := os.read_directory_by_path(directory, -1, context.allocator)
+	files, error := api_read_directory(directory)
 
 	if error != nil {
 		return
