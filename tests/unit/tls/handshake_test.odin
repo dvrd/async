@@ -631,7 +631,6 @@ handshake_alert_before_server_hello_keeps_its_meaning :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 layout_test_retry :: proc(dst: []byte, cookie: []byte) -> []byte {
 	at := 4
 	hello_put_u16(dst, &at, 0x0303)
@@ -655,7 +654,6 @@ layout_test_retry :: proc(dst: []byte, cookie: []byte) -> []byte {
 	return dst[:at]
 }
 
-@(private)
 layout_test_prepare :: proc(t: ^testing.T, extended: bool) {
 	conn := new(Conn)
 	defer free(conn)
@@ -740,7 +738,6 @@ client_hello_retry_rejects_malformed_layout_without_writing :: proc(t: ^testing.
 	testing.expect_value(t, client_hello_retry_prepare(nil, nil, nil), .Invalid_Retry_Client_Hello)
 }
 
-@(private)
 layout_test_append_extension :: proc(conn: ^Conn, extension: []byte) {
 	at := conn.client_hello_size
 	copy(conn.client_hello[at:], extension)
@@ -977,7 +974,6 @@ recording_deadline :: proc(data: rawptr, deadline: time.Time) -> net.Network_Err
 
 // The early traffic key of psk over client_hello, derived here from RFC 8446
 // section 7.1 and not through the client's code.
-@(private)
 end_of_early_data_test_protection :: proc(state: ^Record_Protection, psk: [32]u8, client_hello: []u8) {
 	salt, ikm := [32]u8{}, psk
 	early: [32]u8

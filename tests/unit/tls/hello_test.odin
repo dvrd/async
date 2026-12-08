@@ -8,7 +8,6 @@ import "core:net"
 import "core:testing"
 import "core:time"
 
-@(private)
 layout_test_hello :: proc(conn: ^Conn, extended: bool) -> int {
 	hello := Client_Hello {
 		server_name    = "fixture.example",
@@ -31,14 +30,12 @@ layout_test_hello :: proc(conn: ^Conn, extended: bool) -> int {
 	return size
 }
 
-@(private)
 layout_test_outputs_seed :: proc(conn: ^Conn) {
 	for &value in conn.retry_client_hello {value = 0xa5}
 	for &value in conn.retry_transcript {value = 0xb6}
 	conn.retry_client_hello_size = 7
 }
 
-@(private)
 layout_test_reject_preserves :: proc(t: ^testing.T, conn: ^Conn, retry, cookie: []byte, expected: Error) {
 	first := conn.client_hello
 	hello_output, transcript_output := conn.retry_client_hello, conn.retry_transcript

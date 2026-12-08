@@ -11,12 +11,10 @@ import "core:thread"
 import "core:time"
 
 // A leaf expiry long after any clock these tests run under.
-@(private)
 resumption_test_not_after :: proc() -> time.Time {
 	return time.from_nanoseconds(4102444800 * 1000000000)
 }
 
-@(private)
 resumption_test_session :: proc(name: string) -> Session {
 	session := Session {
 		usable = true,
@@ -36,7 +34,6 @@ resumption_test_session :: proc(name: string) -> Session {
 	return session
 }
 
-@(private)
 resumption_test_binder :: proc(psk: [32]u8, parts: [][]u8) -> [32]u8 {
 	secret := psk
 	defer crypto.zero_explicit(&secret, size_of(secret))
@@ -56,7 +53,6 @@ resumption_test_binder :: proc(psk: [32]u8, parts: [][]u8) -> [32]u8 {
 	return finished_verify_data(key, transcript_snapshot(&t))
 }
 
-@(private)
 resumption_test_server_hello :: proc(dst: []u8, psk: bool) -> []u8 {
 	ext := 6 + 40
 	if psk {
@@ -487,19 +483,16 @@ resumption_ticket_remember_refuses_early_data :: proc(t: ^testing.T) {
 	crypto.zero_explicit(&kept, size_of(kept))
 }
 
-@(private)
 resumption_test_allow_get :: proc(method: string) -> bool {
 	return method == "GET" || method == "HEAD"
 }
 
-@(private)
 resumption_test_count :: proc(user: rawptr) {
 	if user != nil {
 		(^int)(user)^ += 1
 	}
 }
 
-@(private)
 resumption_test_nst :: proc(dst: []u8, lifetime: u32, ticket: []u8, early_max: u32) -> []u8 {
 	if len(ticket) < 1 || len(ticket) > 64 {
 		return nil
@@ -543,7 +536,6 @@ resumption_test_nst :: proc(dst: []u8, lifetime: u32, ticket: []u8, early_max: u
 	return dst[:at]
 }
 
-@(private)
 resumption_test_install :: proc(conn: ^Conn, shared: [32]u8, psk: []u8) {
 	local := shared
 	defer crypto.zero_explicit(&local, size_of(local))
@@ -554,7 +546,6 @@ resumption_test_install :: proc(conn: ^Conn, shared: [32]u8, psk: []u8) {
 	client_handshake_secrets_install(conn)
 }
 
-@(private)
 resumption_test_arm_flight :: proc(
 	conn: ^Conn,
 	dst: []u8,
@@ -617,7 +608,6 @@ resumption_test_arm_flight :: proc(
 	return dst[:size]
 }
 
-@(private)
 resumption_test_pending :: proc(name: string, cache: ^Session_Cache, session: ^Session) -> ^Conn {
 	conn := new(Conn)
 	conn.phase = .Handshake_Pending
@@ -1069,13 +1059,10 @@ anti_replay_atomic_reservation_expiry_and_capacity :: proc(t: ^testing.T) {
 	testing.expect_value(t, anti_replay_reserve(&owner, other, 300, 200), .Closed)
 }
 
-@(private)
 early_test_compatible :: proc(previous, current: []u8) -> bool {return string(previous) == string(current)}
 
-@(private)
 early_test_allow :: proc(method: string) -> bool {return method == "GET"}
 
-@(private)
 early_test_hello :: proc(dst: []u8, session: ^Session, scope: Quic_Session_Scope, early: bool) -> []u8 {
 	private: [32]u8
 	private[0] = 3
@@ -1098,7 +1085,6 @@ early_test_hello :: proc(dst: []u8, session: ^Session, scope: Quic_Session_Scope
 	return dst[:size]
 }
 
-@(private)
 early_test_admit :: proc(
 	owner: ^Server_Handshake,
 	config: Server_Handshake_Config,
@@ -1124,7 +1110,6 @@ early_test_admit :: proc(
 	return engine_server_handshake_start_flight(owner, identity, now)
 }
 
-@(private)
 early_test_ticket :: proc(
 	identity: ^Certificate,
 	config: Server_Handshake_Config,

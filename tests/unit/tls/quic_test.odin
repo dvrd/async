@@ -362,7 +362,6 @@ quic_encrypted_extensions_refuse_unrequested_extensions :: proc(t: ^testing.T) {
 // The first ClientHello of the QUIC client, as the HTTP/3 client builds it
 // before quic_transport_parameters: X25519, P-256 and P-384 listed, one
 // X25519 share, no legacy session id (RFC 9001 section 8.4).
-@(private = "file")
 quic_retry_test_first :: proc(dst: []u8) -> []u8 {
 	hello := Client_Hello {
 		server_name    = "example.com",
@@ -376,7 +375,6 @@ quic_retry_test_first :: proc(dst: []u8) -> []u8 {
 }
 
 // A HelloRetryRequest for group with a three-byte cookie.
-@(private = "file")
 quic_retry_test_request :: proc(dst: []u8, group: Named_Group) -> []u8 {
 	g := u16(group)
 	return compat_test_server_hello(
@@ -533,7 +531,6 @@ quic_client_hello_retry_rebinds_the_resumption_offer :: proc(t: ^testing.T) {
 	testing.expect(t, missing != nil)
 }
 
-@(private = "file")
 quic_retry_test_server_hello :: proc(dst: []u8, group: Named_Group, share_size: int) -> []u8 {
 	extensions: [128]u8
 	at := 0
@@ -551,25 +548,11 @@ quic_retry_test_server_hello :: proc(dst: []u8, group: Named_Group, share_size: 
 	return compat_test_server_hello(dst, random[:], nil, extensions[:at])
 }
 
-@(private = "file")
 sha2_hash :: proc(data: []u8, dst: []u8) {
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
 	sha2.update(&ctx, data)
 	sha2.final(&ctx, dst)
-}
-
-@(private = "file")
-slice_equal :: proc(a, b: []Named_Group) -> bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for value, i in a {
-		if value != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // A retry transcript that is not message_hash and the retry is no transcript.

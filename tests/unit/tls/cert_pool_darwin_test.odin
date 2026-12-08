@@ -7,7 +7,6 @@ import CF "core:sys/darwin/CoreFoundation"
 import Sec "core:sys/darwin/Security"
 import "core:testing"
 
-@(private)
 darwin_test_fail_allocation :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -135,7 +134,6 @@ darwin_trust_decision_follows_the_kind_of_certificate :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
 darwin_test_certificate :: proc(pem_data: []u8) -> (Sec.SecCertificateRef, []u8) {
 	pool := new(Cert_Pool)
 	defer free(pool)

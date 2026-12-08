@@ -676,7 +676,6 @@ tls12_framing_maximum_flight_and_capacity_rejection :: proc(t: ^testing.T) {
 	testing.expect_value(t, bad, .Invalid_State)
 }
 
-@(private)
 tls12_test_server_hello :: proc(dst: []u8, extensions: []u8, session_id: []u8 = nil) -> []u8 {
 	at := 4
 	hello_put_u16(dst, &at, 0x0303)

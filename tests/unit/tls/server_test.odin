@@ -2872,7 +2872,6 @@ server_ticket_refused_once_the_client_chain_expired :: proc(t: ^testing.T) {
 
 // Drives a real full handshake through ticket issuance; no synthetic success or
 // caller-installed PSK can manufacture the ticket used in the next handshake.
-@(private)
 ticket_test_issue :: proc(t: ^testing.T, identity: ^Certificate, config: Server_Handshake_Config) -> Session {
 	owner: Server_Handshake
 	assert(engine_server_handshake_init(&owner, config, context.allocator) == nil)
@@ -4064,8 +4063,7 @@ server_certificate_request_lists_every_verifiable_scheme :: proc(t: ^testing.T) 
 	}
 }
 
-@(private)
-slice_equal :: proc(a, b: []Signature_Scheme) -> bool {
+slice_equal :: proc(a, b: []$T) -> bool {
 	if len(a) != len(b) {return false}
 	for value, i in a {if b[i] != value {return false}}
 	return true
