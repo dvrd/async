@@ -323,7 +323,11 @@ admit_chunk :: proc(
 
 		if failure != nil {
 			release_scope(&old)
-			if refusal, refused := failure.(Scope_Error); refused do return {}, {}, .Budget_Rejected, refusal
+			if refusal, refused := failure.(Scope_Error);
+			   refused {
+				return {}, {}, .Budget_Rejected, refusal
+			}
+
 			return {}, {}, .Invalid, .None
 		}
 
@@ -386,10 +390,15 @@ pin_allocator :: proc(allocator: mem.Allocator) -> (Binding, Error) {
 //   allocator's mem.Allocator_Error (.Out_Of_Memory when it gave none).
 // Zero size returns nil and no error. Negative size, a non-power-of-two
 // alignment or an allocator without a procedure returns .Invalid_Argument.
-allocate_pinned :: proc(allocator: mem.Allocator, size: int, alignment: int = mem.DEFAULT_ALIGNMENT) -> ([]u8, Error) {
-	if size < 0 || alignment < 1 || !mem.is_power_of_two(uintptr(alignment)) || allocator.procedure == nil {
-		return nil, Allocator_Error.Invalid_Argument
-	}
+allocate_pinned :: proc(
+	allocator: mem.Allocator,
+	size: int,
+	alignment: int = mem.DEFAULT_ALIGNMENT,
+) -> ([]u8, Error) {
+	if size < 0 { return nil, Allocator_Error.Invalid_Argument }
+	if alignment < 1 { return nil, Allocator_Error.Invalid_Argument }
+	if !mem.is_power_of_two(uintptr(alignment)) { return nil, Allocator_Error.Invalid_Argument }
+	if allocator.procedure == nil { return nil, Allocator_Error.Invalid_Argument }
 
 	if size == 0 do return nil, {}
 	if is_managed_allocator(allocator) {
@@ -544,12 +553,22 @@ allocation_cost :: proc(size, alignment: int) -> (u64, Error) {
 	return u64(size + overhead), {}
 }
 
-allocate :: proc(source: Binding, size: int, alignment: int = mem.DEFAULT_ALIGNMENT) -> ([]u8, Error) {
+allocate :: proc(
+	source: Binding,
+	size: int,
+	alignment: int = mem.DEFAULT_ALIGNMENT,
+) -> ([]u8, Error) {
 	if source._state == nil do return nil, Allocator_Error.Invalid_Handle
 	return allocate_in_scope(source._state, source._state.default_scope, size, alignment, true)
 }
 
-allocate_in_scope :: proc(state: ^State, scope: Scope, size, alignment: int, zeroed: bool) -> ([]u8, Error) {
+allocate_in_scope :: proc(
+	state: ^State,
+	scope: Scope,
+	size,
+	alignment: int,
+	zeroed: bool,
+) -> ([]u8, Error) {
 	cost, validation := allocation_cost(size, alignment)
 
 	if validation != nil || cost == 0 do return nil, validation
@@ -562,7 +581,11 @@ allocate_in_scope :: proc(state: ^State, scope: Scope, size, alignment: int, zer
 		return nil, admission
 	}
 
-	storage, ae := mem.alloc_bytes_non_zeroed(int(cost), max(alignment, align_of(Header)), state.backing)
+	storage, ae := mem.alloc_bytes_non_zeroed(
+		int(cost),
+		max(alignment, align_of(Header)),
+		state.backing,
+	)
 
 	if ae != nil ||
 	   len(storage) != int(cost) ||
@@ -579,7 +602,10 @@ allocate_in_scope :: proc(state: ^State, scope: Scope, size, alignment: int, zer
 	}
 
 	header := cast(^Header)raw_data(storage)
-	data := mem.align_forward(rawptr(uintptr(raw_data(storage)) + size_of(Header)), uintptr(alignment))
+	data := mem.align_forward(
+		rawptr(uintptr(raw_data(storage)) + size_of(Header)),
+		uintptr(alignment),
+	)
 	header^ = {
 		binding   = state,
 		storage   = storage,
@@ -677,7 +703,12 @@ reregister_header :: proc(state: ^State, header: ^Header) {
 
 // Resizing uses allocate/copy/free, charging the complete temporary overlap.
 // Failed admission/allocation preserves the original bytes, owner and scope.
-resize :: proc(source: Binding, previous: []u8, size: int, alignment: int = mem.DEFAULT_ALIGNMENT) -> ([]u8, Error) {
+resize :: proc(
+	source: Binding,
+	previous: []u8,
+	size: int,
+	alignment: int = mem.DEFAULT_ALIGNMENT,
+) -> ([]u8, Error) {
 	if source._state == nil do return nil, Allocator_Error.Invalid_Handle
 	if raw_data(previous) == nil {
 		if len(previous) != 0 do return nil, Allocator_Error.Invalid_Argument
@@ -691,7 +722,13 @@ resize :: proc(source: Binding, previous: []u8, size: int, alignment: int = mem.
 	return resize_header(source._state, header, size, alignment, true)
 }
 
-resize_header :: proc(state: ^State, header: ^Header, size, alignment: int, zeroed: bool) -> ([]u8, Error) {
+resize_header :: proc(
+	state: ^State,
+	header: ^Header,
+	size,
+	alignment: int,
+	zeroed: bool,
+) -> ([]u8, Error) {
 	_, validation := allocation_cost(size, alignment)
 
 	if validation != nil do return nil, validation

@@ -144,7 +144,10 @@ scope_tree_adopt_operation :: proc(
 // connection_binding over backing (zero = process heap) the first time and
 // returns its allocator afterwards, whatever backing a later call passes. An
 // unmanaged tree returns backing.
-scope_tree_connection_allocator :: proc(t: ^Scope_Tree, backing: mem.Allocator = {}) -> (mem.Allocator, Error) {
+scope_tree_connection_allocator :: proc(
+	t: ^Scope_Tree,
+	backing: mem.Allocator = {},
+) -> (mem.Allocator, Error) {
 	if t == nil do return {}, Allocator_Error.Invalid_Handle
 	source := tree_backing(backing)
 

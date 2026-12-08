@@ -275,7 +275,8 @@ replace :: proc(owner: ^Lease, cost: Cost) -> Scope_Error {
 	sync.lock(&node.root.mu)
 	defer sync.unlock(&node.root.mu)
 	error: Scope_Error
-	if (cost.bytes > old.bytes || cost.streams > old.streams || cost.jobs > old.jobs) && path_closed(node) {
+	if (cost.bytes > old.bytes || cost.streams > old.streams || cost.jobs > old.jobs) &&
+	   path_closed(node) {
 		error = .Closed
 	}
 
