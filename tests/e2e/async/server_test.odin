@@ -407,6 +407,16 @@ us_wait_failure :: proc(t: ^testing.T, app: ^US_App, protocol: async.Protocol) -
 	return testing.expectf(t, intrinsics.atomic_load(&app.failure_seen[protocol]) > 0, "%v: the handler saw its request close", protocol)
 }
 
+// us_release frees the request state us_handler keeps in r.user. It runs when
+// the request closes and before an early .Done, after which the handler is not
+// called again.
+us_release :: proc(r: ^async.Server_Request, q: ^US_Req) {
+	async.exchange_destroy(&q.x)
+	delete(q.body)
+	free(q, runtime.heap_allocator())
+	r.user = nil
+}
+
 us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
 	app := cast(^US_App)user
 	q := cast(^US_Req)r.user
@@ -433,10 +443,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 				}
 				async.ws_session_destroy(&q.session)
 			}
-			async.exchange_destroy(&q.x)
-			delete(q.body)
-			free(q, runtime.heap_allocator())
-			r.user = nil
+			us_release(r, q)
 		}
 		return .Done
 	}
@@ -473,6 +480,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 				return .Waiting
 			case .EOF:
 			case:
+				us_release(r, q)
 				return .Done
 			}
 			break
@@ -541,6 +549,7 @@ us_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: ra
 			intrinsics.atomic_add(&app.ws_refused, 1)
 			q.answered = true
 		case:
+			us_release(r, q)
 			return .Done
 		}
 	case .Hold:
