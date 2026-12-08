@@ -146,7 +146,7 @@ server_owner_admission_and_address_identity :: proc(t: ^testing.T) {
 @(test)
 server_owner_fragmentation_borrows_and_suffix :: proc(t: ^testing.T) {
 	// Existing fixture decoder avoids any production dependency on test helpers.
-	wire := transmute([]u8)#load("../../tests/testdata/tls/server_go_client_hello.wire")
+	wire := #load("../../tests/testdata/tls/server_go_client_hello.wire", []u8)
 	for split in 0 ..= len(wire) {
 		a := Owner_Test_Audit {
 			backing = context.allocator,
@@ -201,7 +201,7 @@ server_owner_fragmentation_borrows_and_suffix :: proc(t: ^testing.T) {
 
 @(test)
 server_owner_single_byte_and_limits :: proc(t: ^testing.T) {
-	wire := transmute([]u8)#load("../../tests/testdata/tls/server_openssl_client_hello.wire")
+	wire := #load("../../tests/testdata/tls/server_openssl_client_hello.wire", []u8)
 	a := Owner_Test_Audit {
 		backing = context.allocator,
 	}
@@ -244,7 +244,7 @@ server_owner_single_byte_and_limits :: proc(t: ^testing.T) {
 
 @(test)
 server_owner_events_order_and_exact_hash :: proc(t: ^testing.T) {
-	wire := transmute([]u8)#load("../../tests/testdata/tls/server_go_client_hello.wire")
+	wire := #load("../../tests/testdata/tls/server_go_client_hello.wire", []u8)
 	a := Owner_Test_Audit {
 		backing = context.allocator,
 	}
@@ -309,7 +309,7 @@ server_owner_events_order_and_exact_hash :: proc(t: ^testing.T) {
 
 @(test)
 server_owner_pending_event_cancellation :: proc(t: ^testing.T) {
-	wire := transmute([]u8)#load("../../tests/testdata/tls/server_go_client_hello.wire")
+	wire := #load("../../tests/testdata/tls/server_go_client_hello.wire", []u8)
 	for kind in ([]Server_Handshake_Event_Kind{.Peer_Parameters, .Handshake_Bytes, .Traffic_Secret, .Fatal}) {
 		for destroy in ([]bool{false, true}) {
 			a := Owner_Test_Audit {
@@ -362,7 +362,7 @@ server_owner_pending_event_cancellation :: proc(t: ^testing.T) {
 
 @(test)
 server_owner_allocator_failures_and_abnormal_grants :: proc(t: ^testing.T) {
-	wire := transmute([]u8)#load("../../tests/testdata/tls/server_go_client_hello.wire")
+	wire := #load("../../tests/testdata/tls/server_go_client_hello.wire", []u8)
 	for fail_at in 1 ..= 2 {
 		a := Owner_Test_Audit {
 			backing = context.allocator,
@@ -416,7 +416,7 @@ server_owner_allocator_failures_and_abnormal_grants :: proc(t: ^testing.T) {
 
 @(test)
 server_owner_wrong_level_partial_cancel_and_borrowed_der :: proc(t: ^testing.T) {
-	wire := transmute([]u8)#load("../../tests/testdata/tls/server_go_client_hello.wire")
+	wire := #load("../../tests/testdata/tls/server_go_client_hello.wire", []u8)
 	for split in 0 ..< len(wire) {
 		a := Owner_Test_Audit {
 			backing = context.allocator,
@@ -508,7 +508,7 @@ server_owner_hard_caps_and_identity_exhaustion :: proc(t: ^testing.T) {
 
 @(test)
 server_owner_output_grant_failures_and_rejected_events :: proc(t: ^testing.T) {
-	wire := transmute([]u8)#load("../../tests/testdata/tls/server_go_client_hello.wire")
+	wire := #load("../../tests/testdata/tls/server_go_client_hello.wire", []u8)
 	for delta in ([]int{-1, 0, 17}) {
 		for with_error in ([]bool{false, true}) {
 			if delta == 0 && !with_error {
