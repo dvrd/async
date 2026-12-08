@@ -119,7 +119,8 @@ Client_Config :: struct {
 	body_idle_timeout: time.Duration,
 	// What the client speaks. Empty is { .HTTP1, .HTTP2 }. Cleartext HTTP/2 is
 	// spoken with prior knowledge only when protocols holds exactly { .HTTP2 }
-	// besides .HTTP3. .HTTP3 needs h3_pool.
+	// besides .HTTP3. .HTTP3 needs h3_pool and dial.tls: HTTP/3 carries only
+	// https URLs, and a client without dial.tls takes only http URLs.
 	protocols:       bit_set[Protocol],
 	// HTTP/1.1 connections kept at once. Zero is CLIENT_DEFAULT_CONNECTIONS.
 	max_connections: int,
@@ -721,8 +722,7 @@ Client_Exchange_Config :: struct {
 // https exactly when Client_Config.dial.tls is set (client_exchange_failure
 // names .Insecure_URL for https over plain TCP, .Invalid_URL for http over
 // TLS), while its host and port are sent as written and need not equal the
-// dial target; .Unsupported_Operation for an
-// http URL on an HTTP/3-only client; .Capacity when it would wait while
+// dial target; .Capacity when it would wait while
 // Client_Config.max_queued requests already do, or when every lane of
 // h3_pool is held and the request may not go to TCP instead (a GET or HEAD
 // without a body falls back, as after any HTTP/3 failure at begin).
@@ -841,11 +841,9 @@ client_exchange_begin :: proc(
 		x._fell_back = true
 	}
 
-	if !client_tcp(c) {
-		failure := x._failure
-		client_unregister(c, x)
-		return client_begin_failed(x, .Unsupported_Operation, failure)
-	}
+	// An HTTP/3-only client has dial.tls, so its URLs are https and went to
+	// HTTP/3 above, which falls back only to TCP that the client speaks.
+	assert(client_tcp(c))
 
 	bound, error := client_assign(c, x)
 
@@ -1410,7 +1408,8 @@ client_config_resolve :: proc(config: Client_Config) -> (Client_Config, bool) {
 		result.max_queued > 0 &&
 		result.max_connection_duration >= 0 &&
 		result.dial.connect_attempt_delay >= 0 &&
-		(.HTTP3 not_in result.protocols || result.h3_pool != nil)
+		(.HTTP3 not_in result.protocols || result.h3_pool != nil) &&
+		(.HTTP3 not_in result.protocols || config.dial.tls != nil)
 
 	return result, valid
 }

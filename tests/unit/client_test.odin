@@ -112,6 +112,13 @@ client_config_fills_defaults :: proc(t: ^testing.T) {
 
 	_, valid = client_config_resolve({dial = {host = "127.0.0.1", port = 443}, protocols = {.HTTP3}})
 	testing.expect(t, !valid, "HTTP/3 needs a pool")
+	pool: H3_Pool
+	_, valid = client_config_resolve({dial = {host = "127.0.0.1", port = 443}, protocols = {.HTTP3}, h3_pool = &pool})
+	testing.expect(t, !valid, "HTTP/3 needs dial.tls: without it every https URL is refused")
+	_, valid = client_config_resolve(
+		{dial = {host = "127.0.0.1", port = 443, tls = Dial_TLS{}}, protocols = {.HTTP3}, h3_pool = &pool},
+	)
+	testing.expect(t, valid, "HTTP/3 with a pool and dial.tls")
 	_, valid = client_config_resolve({dial = {port = 443}})
 	testing.expect(t, !valid, "a host is required")
 	_, valid = client_config_resolve({dial = {host = "127.0.0.1"}})
@@ -338,7 +345,7 @@ client_falls_back_after_a_slow_h3_failure_without_a_deadline :: proc(t: ^testing
 	r: Runtime
 	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer destroy(&r)
-	settings, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 443}, protocols = {.HTTP1, .HTTP3}, h3_pool = cast(^H3_Pool)uintptr(1)})
+	settings, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 443, tls = Dial_TLS{}}, protocols = {.HTTP1, .HTTP3}, h3_pool = cast(^H3_Pool)uintptr(1)})
 	testing.expect(t, valid)
 	c := Client {
 		_runtime = &r,
@@ -838,7 +845,7 @@ client_h3_retry_to_tcp_refreshes_a_head_bound_deadline :: proc(t: ^testing.T) {
 	defer destroy(&r)
 	// A pool that was never begun: the second h3 begin fails at once.
 	pool: H3_Pool
-	settings, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 443}, protocols = {.HTTP1, .HTTP3}, h3_pool = &pool})
+	settings, valid := client_config_resolve({dial = {host = "127.0.0.1", port = 443, tls = Dial_TLS{}}, protocols = {.HTTP1, .HTTP3}, h3_pool = &pool})
 	testing.expect(t, valid)
 	c := Client {
 		_runtime = &r,
