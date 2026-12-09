@@ -2,7 +2,9 @@ package async_runtime
 
 import "base:intrinsics"
 import "core:net"
+import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
 Group_Node :: struct {
@@ -80,4 +82,85 @@ group_prestart_retirement_closes_attached_socket_and_timer_without_callback :: p
 	net.close(client)
 	assert(destroy(&runtime) == nil)
 	testing.expect(t, node.runs == 0 && node.done == 0)
+}
+
+Stop_Node :: struct {
+	task:       Task,
+	runtime:    ^Runtime,
+	cancels:    int,
+	done:       int,
+	cancelling: sync.Sema,
+}
+
+// Stop queues each waiting task and marks every worker stopping in one step:
+// a worker that ran a task's on_cancel between the two, and saw it arm a wait
+// while not yet stopping, would leave with the task still waiting and never
+// run its on_done. The test holds worker 1's lock so that a stop which takes
+// the workers one at a time pauses between the two steps; worker 2 owns the
+// task.
+@(test)
+stop_queues_and_marks_every_worker_at_once :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 2, task_capacity = 2, io_capacity = 2}) == nil)
+	n := Stop_Node{runtime = &r}
+	n.task = {
+		data = &n,
+		resume = proc(data: rawptr) -> Resume_Result {return .Waiting},
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			n := cast(^Stop_Node)data
+			n.cancels += 1
+			sync.post(&n.cancelling)
+			if n.cancels > 1 {
+				return .Done
+			}
+
+			assert(sleep_until(n.runtime, deadline_after(n.runtime, 20 * time.Millisecond)) == .Pending)
+			return .Waiting
+		},
+		on_done = proc(data: rawptr) {
+			intrinsics.atomic_add(&(cast(^Stop_Node)data).done, 1)
+		},
+	}
+
+	// Placement takes worker 1 first; the task goes to worker 2.
+	other := Task {
+		resume = proc(_: rawptr) -> Resume_Result {return .Waiting},
+	}
+	assert(register(&r, &other) == nil)
+	assert(register(&r, &n.task) == nil)
+	assert(unregister(&r, &other) == nil)
+	testing.expect_value(t, n.task.affinity_worker, u32(2))
+	assert(wake(&r, &n.task) && start(&r) == nil)
+	assert(wait_idle(&r) == nil)
+
+	sync.lock(&r.scheduler.workers[0].mu)
+	stopper := thread.create_and_start_with_poly_data(&r, proc(r: ^Runtime) {
+		shutdown(r)
+	})
+	// A stop that pauses at worker 1 has already queued the task on worker 2,
+	// whose on_cancel then runs, arms its sleep and returns. One that takes
+	// every worker first lets nothing run until worker 1 is free.
+	if sync.sema_wait_with_timeout(&n.cancelling, 200 * time.Millisecond) {
+		w := &r.scheduler.workers[1]
+		for {
+			sync.lock(&w.mu)
+			state := n.task.state
+			sync.unlock(&w.mu)
+			if state != .Running && state != .Queued {
+				break
+			}
+
+			thread.yield()
+		}
+	}
+
+	sync.unlock(&r.scheduler.workers[0].mu)
+	thread.join(stopper)
+	thread.destroy(stopper)
+	testing.expect_value(t, join(&r), nil)
+	testing.expect_value(t, intrinsics.atomic_load(&n.done), 1)
+	if intrinsics.atomic_load(&n.done) == 1 {
+		testing.expect_value(t, destroy(&r), nil)
+	}
 }

@@ -717,25 +717,24 @@ _scheduler_request_stop :: proc(s: ^Scheduler) {
 
 	s.stopping = true
 
-	// Every waiting task is queued before any worker learns of the stop: a
-	// worker that saw the stop with an empty queue would leave without them.
+	// Every waiting task is queued and every worker marked stopping in one
+	// step, under all the worker locks: a worker that ran a queued task's
+	// on_cancel before it was marked would keep the wait it armed, and then
+	// leave with the task still waiting.
+	lock_workers(s)
+	defer unlock_workers(s)
+
 	for task := s.tasks; task != nil; task = task.next {
 		intrinsics.atomic_store_explicit(&task.cancel_requested, true, .Release)
-		w := task_worker(s, task)
-		sync.lock(&w.mu)
 		if task.state == .Waiting {
-			enqueue_locked(w, task)
+			enqueue_locked(task_worker(s, task), task)
 		}
-
-		sync.unlock(&w.mu)
 	}
 
 	for &w in s.workers {
-		sync.lock(&w.mu)
 		w.stopping = true
 		interrupt_poll_locked(&w)
 		sync.cond_broadcast(&w.ready_changed)
-		sync.unlock(&w.mu)
 	}
 }
 
