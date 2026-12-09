@@ -3,6 +3,7 @@ package http3
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "shared:async/quic"
 
 @(test)
 h3_frame_rfc9114 :: proc(t: ^testing.T) {
@@ -577,7 +578,7 @@ h3_stream_reset_accepts_terminal_state_and_preserves_core_failure :: proc(t: ^te
 	s.transport.initialized = true
 	s.transport.phase = .Established
 	slot := live_in_stream(s, 0)
-	s.transport.bufs[0] = {
+	quic.new_record(&s.transport, 0)^ = {
 		used  = true,
 		id    = 0,
 		reset = true,

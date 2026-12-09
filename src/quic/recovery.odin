@@ -1002,13 +1002,18 @@ sub_recv_retained :: proc(m: ^Recovery, s: ^Recovery_Stream, n: int) {
 }
 
 find_stream :: proc(m: ^Recovery, id: u64) -> int {
-	for s, i in m.streams {
-		if s.active && s.id == id {
-			return i
-		}
-	}
+	slot := id_index_find(&m.stream_index, id)
+	assert(slot < 0 || m.streams[slot].active && m.streams[slot].id == id)
 
-	return -1
+	return slot
+}
+
+// Releases an active stream's slot: zero again, and out of the index.
+release_stream :: proc(m: ^Recovery, s: ^Recovery_Stream) {
+	assert(s.active)
+	id_index_remove(&m.stream_index, s.id)
+	s^ = {}
+	m.live_streams -= 1
 }
 
 free_stream_slots :: proc(m: ^Recovery) -> int {
@@ -1023,11 +1028,13 @@ free_stream_slots :: proc(m: ^Recovery) -> int {
 	return n
 }
 
-alloc_stream :: proc(m: ^Recovery) -> int {
+alloc_stream :: proc(m: ^Recovery, id: u64) -> int {
 	for &s, i in m.streams {
 		if !s.active {
 			s = {}
 			s.active = true
+			s.id = id
+			id_index_insert(&m.stream_index, id, i)
 			m.live_streams += 1
 			note_peaks(m)
 			return i
@@ -1060,8 +1067,7 @@ maybe_free_stream :: proc(m: ^Recovery, index: int) {
 	recv_done := s.recv == .Empty || s.recv == .Data_Recvd || s.recv == .Reset_Recvd
 
 	if send_done && recv_done && s.retained == 0 {
-		s^ = {}
-		m.live_streams -= 1
+		release_stream(m, s)
 	}
 }
 
@@ -1080,6 +1086,7 @@ release_all :: proc(m: ^Recovery) {
 		s = {}
 	}
 
+	id_index_clear(&m.stream_index)
 	m.live_packets = 0
 	m.live_streams = 0
 	m.retained = 0
@@ -1189,9 +1196,8 @@ commit_send_stream :: proc(
 	slot := find_stream(m, id)
 
 	if slot < 0 {
-		slot = alloc_stream(m)
+		slot = alloc_stream(m, id)
 		s := &m.streams[slot]
-		s.id = id
 		s.max_send = m.max_stream_data_send
 		s.recv_max = m.max_stream_data_recv
 		s.send = .Send
@@ -1346,9 +1352,8 @@ open_recv_stream :: proc(m: ^Recovery, id: u64) -> int {
 		return slot
 	}
 
-	slot = alloc_stream(m)
+	slot = alloc_stream(m, id)
 	s := &m.streams[slot]
-	s.id = id
 	s.max_send = m.max_stream_data_send
 	s.recv_max = m.max_stream_data_recv
 	s.recv = .Recv

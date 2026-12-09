@@ -450,12 +450,11 @@ retained_accounting_tracks_peaks_and_never_goes_negative :: proc(t: ^testing.T) 
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
 	m := &h.m
-	i := alloc_stream(m)
+	i := alloc_stream(m, 4)
 	testing.expect_value(t, i, 0)
 	testing.expect_value(t, m.live_streams, 1)
 	testing.expect_value(t, free_stream_slots(m), len(h.st) - 1)
 	s := &h.st[i]
-	s.id = 4
 	testing.expect_value(t, find_stream(m, 4), 0)
 	testing.expect_value(t, find_stream(m, 8), -1)
 	add_send_retained(m, s, 100)
@@ -468,10 +467,10 @@ retained_accounting_tracks_peaks_and_never_goes_negative :: proc(t: ^testing.T) 
 	sub_recv_retained(m, s, 10)
 	testing.expect_value(t, s.recv_retained, 40)
 	testing.expect_value(t, m.peak_retained, 150)
-	for _ in 1 ..< len(h.st) {
-		alloc_stream(m)
+	for k in 1 ..< len(h.st) {
+		alloc_stream(m, u64(4 + 4 * k))
 	}
-	testing.expect_value(t, alloc_stream(m), -1) // every slot is taken
+	testing.expect_value(t, alloc_stream(m, 1 << 40), -1) // every slot is taken
 }
 
 @(test)

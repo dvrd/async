@@ -123,8 +123,7 @@ h3_closed_peer_unidirectional_streams_return_their_slots :: proc(t: ^testing.T) 
 	}
 
 	// Stream 6 is still among the transport's records; request 4 was released.
-	s.transport.bufs[0].used = true
-	s.transport.bufs[0].id = 6
+	_ = quic.new_record(&s.transport, 6)
 	s.in_streams[3].released = true
 	live_recycle_streams(s)
 	testing.expect(t, !s.in_streams[0].used, "closed unidirectional stream kept its slot")
@@ -728,7 +727,7 @@ qpack_only_known_critical_stream_resets_are_connection_errors :: proc(t: ^testin
 		server := new(Live)
 		assert(qpack_transport_init(&server.qpack, &server.enc, &server.dec, {}) == nil)
 		server.transport.initialized = true
-		server.transport.bufs[0] = {
+		quic.new_record(&server.transport, 2)^ = {
 			used       = true,
 			id         = 2,
 			recv_reset = true,
@@ -755,7 +754,7 @@ qpack_only_known_critical_stream_resets_are_connection_errors :: proc(t: ^testin
 		client := new(Client)
 		assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
 		client.transport.initialized = true
-		client.transport.bufs[0] = {
+		quic.new_record(&client.transport, 3)^ = {
 			used       = true,
 			id         = 3,
 			recv_reset = true,
@@ -800,7 +799,7 @@ h3_peer_stop_sending_on_a_local_critical_stream_is_a_connection_error :: proc(t:
 		server.control.id = 3
 		server.encoder.id = 7
 		server.decoder.id = 11
-		server.transport.bufs[0] = {
+		quic.new_record(&server.transport, sample.server_id)^ = {
 			used                = true,
 			id                  = sample.server_id,
 			stop                = true,
@@ -832,7 +831,7 @@ h3_peer_stop_sending_on_a_local_critical_stream_is_a_connection_error :: proc(t:
 		client.control.id = 2
 		client.encoder_out.id = 6
 		client.decoder_out.id = 10
-		client.transport.bufs[0] = {
+		quic.new_record(&client.transport, sample.client_id)^ = {
 			used                = true,
 			id                  = sample.client_id,
 			stop                = true,
@@ -859,7 +858,7 @@ h3_client_refuses_server_bidirectional_and_push_streams :: proc(t: ^testing.T) {
 	c := new(Client)
 	assert(qpack_transport_init(&c.qpack, &c.enc, &c.dec, {}) == nil)
 	c.transport.initialized = true
-	c.transport.bufs[0] = {
+	quic.new_record(&c.transport, 1)^ = {
 		used     = true,
 		id       = 1,
 		recv_fin = true,
@@ -962,7 +961,7 @@ qpack_cancel_feedback_backpressure_releases_application_and_preserves_other_requ
 	server.on_request_user = &probe
 	server.on_request_release = qpack_cancel_probe_release
 	server.transport.initialized = true
-	server.transport.bufs[0] = {
+	quic.new_record(&server.transport, 0)^ = {
 		used       = true,
 		id         = 0,
 		recv_reset = true,
@@ -1198,7 +1197,7 @@ h3_phase_policy_requires_explicit_bounded_values_and_legacy_is_unset :: proc(t: 
 	testing.expect(t, !request_phases_valid(policy))
 	s := new(Live)
 	defer free(s)
-	s.transport.bufs[0].used = true
+	_ = quic.new_record(&s.transport, 0)
 	s.in_streams[0].used = true
 	assert(request_phase_tick_at(s, max(i64)))
 	testing.expect(t, !s.in_streams[0].released && s.in_streams[0].phase == .None)
@@ -1213,7 +1212,7 @@ h3_phase_deadline_waits_while_the_socket_holds_input :: proc(t: ^testing.T) {
 	s.config.request_phases = phase_test_policy()
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 	defer qpack_transport_destroy(&s.qpack)
-	s.transport.bufs[0] = {
+	quic.new_record(&s.transport, 0)^ = {
 		used = true,
 		id   = 0,
 	}
@@ -1236,7 +1235,7 @@ h3_phase_sparse_header_observation_is_not_readability_and_does_not_refresh :: pr
 	s.config.request_phases = phase_test_policy()
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 	defer qpack_transport_destroy(&s.qpack)
-	s.transport.bufs[0] = {
+	quic.new_record(&s.transport, 0)^ = {
 		used = true,
 		id   = 0,
 	}
@@ -1365,7 +1364,7 @@ h3_phase_parser_waits_for_complete_headers_then_arms_body_until_fin :: proc(t: ^
 	defer qpack_transport_destroy(&s.qpack)
 	s.config.request_phases.header = time.Second
 	observed := transport_now() - 50
-	s.transport.bufs[0] = {
+	quic.new_record(&s.transport, 0)^ = {
 		used = true,
 		id   = 0,
 	}
@@ -1427,7 +1426,7 @@ h3_phase_qpack_feedback_backpressure_cannot_retain_application_ownership :: proc
 	s.config.request_phases = phase_test_policy()
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 	defer qpack_transport_destroy(&s.qpack)
-	s.transport.bufs[0] = {
+	quic.new_record(&s.transport, 0)^ = {
 		used = true,
 		id   = 0,
 	}
@@ -2169,7 +2168,7 @@ h3_late_reset_of_retired_response_does_not_fail_next_exchange :: proc(t: ^testin
 	assert(qpack_transport_init(&client.qpack, &client.enc, &client.dec, {}) == nil)
 	defer qpack_transport_destroy(&client.qpack)
 	client.transport.initialized = true
-	client.transport.bufs[0] = {
+	quic.new_record(&client.transport, 0)^ = {
 		used       = true,
 		id         = 0,
 		recv_reset = true,
@@ -2853,7 +2852,7 @@ h3_request_stream_ending_without_headers_is_incomplete :: proc(t: ^testing.T) {
 		b := bench_open()
 		b.s.adopted = true
 		b.s.transport.initialized = true
-		b.s.transport.bufs[0] = {
+		quic.new_record(&b.s.transport, 0)^ = {
 			used = true,
 			id   = 0,
 		}
@@ -2926,7 +2925,7 @@ h3_request_after_shutdown_began_is_rejected :: proc(t: ^testing.T) {
 	b := bench_open()
 	b.s.draining = true
 	b.s.transport.initialized = true
-	b.s.transport.bufs[0] = {
+	quic.new_record(&b.s.transport, 0)^ = {
 		used = true,
 		id   = 0,
 	}
@@ -3015,7 +3014,7 @@ h3_response_rate_resets_a_stalled_tail_whose_fin_left :: proc(t: ^testing.T) {
 	s.adopted = true
 	s.transport.initialized = true
 	s.transport.phase = .Established
-	s.transport.bufs[0] = {
+	quic.new_record(&s.transport, 0)^ = {
 		used     = true,
 		id       = 0,
 		fin      = true,
@@ -3047,7 +3046,7 @@ h3_response_rate_releases_an_unfinished_response_as_a_deadline :: proc(t: ^testi
 	s.adopted = true
 	s.transport.initialized = true
 	s.transport.phase = .Established
-	s.transport.bufs[0] = {
+	quic.new_record(&s.transport, 0)^ = {
 		used = true,
 		id   = 0,
 	}

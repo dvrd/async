@@ -973,8 +973,7 @@ recovery_stream_send_admit :: proc(
 			return .Capacity
 		}
 
-		slot = alloc_stream(m)
-		m.streams[slot].id = id
+		slot = alloc_stream(m, id)
 		m.streams[slot].recv_max = m.max_stream_data_recv
 	}
 
@@ -1137,8 +1136,7 @@ recovery_stream_receive_admit :: proc(
 			return .Capacity
 		}
 
-		slot = alloc_stream(m)
-		m.streams[slot].id = id
+		slot = alloc_stream(m, id)
 		m.streams[slot].recv_max = limit
 	}
 
@@ -1261,7 +1259,6 @@ recovery_stream_release :: proc(m: ^Recovery, id: u64) -> (credit: u64, err: Rec
 	m.recv_max_data += credit
 	sub_send_retained(m, s, s.send_retained)
 	sub_recv_retained(m, s, s.recv_retained)
-	s^ = {}
-	m.live_streams -= 1
+	release_stream(m, s)
 	return credit, .None
 }

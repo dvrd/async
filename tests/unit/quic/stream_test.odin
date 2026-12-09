@@ -805,7 +805,7 @@ send_acknowledged_reports_the_acknowledged_prefix_and_fin :: proc(t: ^testing.T)
 	acknowledged, known := send_acknowledged(&c, 4)
 	testing.expect(t, !acknowledged && !known, "a stream without a record is unknown")
 
-	c.bufs[0] = {
+	new_record(&c, 4)^ = {
 		used = true,
 		id   = 4,
 		n    = 30,
@@ -899,4 +899,58 @@ parse_frames_survives_mutated_and_random_payloads :: proc(t: ^testing.T) {
 		for rest in parsed.rest do testing.expect(t, rest >= 0 && rest <= len(input))
 	}
 	log.infof("parse_frames: %d of %d rounds accepted", accepted, FUZZ_ROUNDS)
+}
+
+// The set holds the packet numbers added, nearby and far apart, and no other.
+@(test)
+packet_set_holds_what_was_added :: proc(t: ^testing.T) {
+	set: Packet_Set
+	numbers := [?]u64{0, 1, 2, 63, 64, 1000, 1 << 40, (1 << 62) - 1}
+
+	for pn in numbers {
+		packet_set_add(&set, pn)
+	}
+
+	packet_set_add(&set, 2)
+
+	for pn in numbers {
+		testing.expectf(t, packet_set_has(&set, pn), "%d is held", pn)
+	}
+
+	testing.expect(t, !packet_set_has(&set, 3), "3 is not")
+	testing.expect(t, !packet_set_has(&set, 65), "65 is not")
+}
+
+// readable_ids lists, in ascending order, the records with bytes, an end or
+// a reset to read, as next_readable gives them one at a time.
+@(test)
+readable_ids_lists_what_next_readable_gives :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	ids := [?]u64{40, 4, 9, 0, 13, 22}
+
+	for id in ids {
+		_ = new_record(c, id)
+	}
+
+	find_buf(c, 40).recv_n = 3
+	find_buf(c, 4).recv_fin = true
+	find_buf(c, 13).recv_reset = true
+	find_buf(c, 0).recv_n = 1
+
+	dst: [CONNECTION_STREAMS]u64
+	listed := readable_ids(c, dst[:])
+	testing.expect(t, len(listed) == 4, "four readable")
+
+	after: Maybe(u64)
+	for id in listed {
+		next, ok := next_readable(c, after)
+		testing.expect(t, ok && next == id, "in next_readable's order")
+		testing.expect(t, stream_readable(c, id), "readable")
+		after = id
+	}
+
+	testing.expect(t, !stream_readable(c, 9) && !stream_readable(c, 7), "9 and 7 are not")
+	release_record(c, find_buf(c, 4))
+	testing.expect(t, find_buf(c, 4) == nil && find_buf(c, 40) != nil, "4 released")
 }

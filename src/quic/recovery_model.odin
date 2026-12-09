@@ -157,6 +157,8 @@ Recovery :: struct {
 	peer_ack_delay_exponent:  u64,
 	packets:                  [3][]Recovery_Packet,
 	streams:                  []Recovery_Stream,
+	// Each active stream's slot in streams by id (find_stream).
+	stream_index:             Id_Index,
 	spaces:                   [3]Recovery_Space_State,
 	latest_rtt:               i64,
 	smoothed_rtt:             i64,
@@ -358,6 +360,7 @@ recovery_init :: proc(
 	m.packets[1] = handshake_packets
 	m.packets[2] = application_packets
 	m.streams = streams
+	id_index_clear(&m.stream_index)
 	return .None
 }
 

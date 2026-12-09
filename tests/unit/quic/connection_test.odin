@@ -101,7 +101,7 @@ max_stream_data_opens_a_peer_stream_as_stream_would :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, records, 2)
 	// Released, the stream is closed: a late frame for it opens nothing.
-	buf^ = {}
+	release_record(c, buf)
 	testing.expect(t, stream_closed(c, 5))
 	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
 	testing.expect(t, find_buf(c, 5) == nil)
@@ -663,9 +663,7 @@ post_handshake_owned_ack_retirement_and_replay_window :: proc(t: ^testing.T) {
 stage_closed_recv :: proc(c: ^Connection, payload: []u8) -> ^Buf {
 	pool_small(c, context.allocator)
 	c.initialized = true
-	buf := &c.bufs[0]
-	buf.used = true
-	buf.id = 4
+	buf := new_record(c, 4)
 	buf.recv_base = 0
 	assert(win_reserve(c, buf, .Recv, 0, u64(len(payload))))
 	win_write(c, buf, .Recv, 0, payload)

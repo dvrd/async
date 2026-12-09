@@ -2,6 +2,7 @@ package quic
 
 import "core:crypto"
 import "core:mem"
+import "core:slice"
 
 // Adopt only after the wire TLS driver has authenticated its peer and completed
 // Finished. Success transfers key ownership; failure leaves owner unchanged.
@@ -155,12 +156,46 @@ adopt_established :: proc(
 	return .None
 }
 
+// Whether the stream's record holds something for the application: bytes,
+// its end or its reset.
+buf_readable :: proc(b: Buf) -> bool {
+	return b.used && (b.recv_n > 0 || b.recv_fin || b.recv_reset)
+}
+
+// Whether the stream id names has something to read now.
+stream_readable :: proc(c: ^Connection, id: u64) -> bool {
+	b := find_buf(c, id)
+
+	return b != nil && buf_readable(b^)
+}
+
+// The ids next_readable would give one after another, in ascending order,
+// from one pass over the records: dst's first n. A caller that reads them in
+// turn checks stream_readable first, as reading one stream may end another's
+// record.
+readable_ids :: proc(c: ^Connection, dst: []u64) -> []u64 {
+	assert(len(dst) >= len(c.bufs))
+	n := 0
+
+	for b in c.bufs {
+		if buf_readable(b) {
+			dst[n] = b.id
+			n += 1
+		}
+	}
+
+	ids := dst[:n]
+	slice.sort(ids)
+
+	return ids
+}
+
 next_readable :: proc(c: ^Connection, after: Maybe(u64)) -> (u64, bool) {
 	best := max(u64)
 	found := false
 
 	for b in c.bufs {
-		if b.used && (b.recv_n > 0 || b.recv_fin || b.recv_reset) {
+		if buf_readable(b) {
 			if a, ok := after.?; ok && b.id <= a {
 				continue
 			}
@@ -452,6 +487,7 @@ mark_retry :: proc(c: ^Connection, t: Tx_Packet) {
 	if b := find_buf(c, t.id); b != nil {
 		if t.stop {
 			b.stop_retry = true
+			c.stop_pending = true
 			return
 		}
 
@@ -478,24 +514,58 @@ mark_retry :: proc(c: ^Connection, t: Tx_Packet) {
 	}
 }
 
+// Marks for retry each sent packet the recovery model no longer holds: it
+// was declared lost. The model's packet numbers go into a set first, so the
+// pass is linear rather than tx by packets.
 sync_tx :: proc(c: ^Connection) {
-	for &t in c.tx {
-		if t.active {
-			found := false
+	held: Packet_Set
 
-			for p in c.app_pkts {
-				if p.active && p.number == t.pn {
-					found = true
-					break
-				}
-			}
-
-			if !found {
-				mark_retry(c, t)
-				t.active = false
-			}
+	for p in c.app_pkts {
+		if p.active {
+			packet_set_add(&held, p.number)
 		}
 	}
+
+	for &t in c.tx {
+		if t.active && !packet_set_has(&held, t.pn) {
+			mark_retry(c, t)
+			t.active = false
+		}
+	}
+}
+
+PACKET_SET_SLOTS :: 2 * CONNECTION_PACKETS
+
+#assert(PACKET_SET_SLOTS & (PACKET_SET_SLOTS - 1) == 0)
+
+// Packet numbers, at most CONNECTION_PACKETS: an open-addressed set that
+// stores each number plus one, so zero is an empty entry.
+Packet_Set :: struct {
+	numbers: [PACKET_SET_SLOTS]u64,
+}
+
+packet_set_home :: proc(pn: u64) -> int {
+	return int((pn * 0x9e3779b97f4a7c15) >> 57) & (PACKET_SET_SLOTS - 1)
+}
+
+packet_set_add :: proc(set: ^Packet_Set, pn: u64) {
+	i := packet_set_home(pn)
+
+	for set.numbers[i] != 0 && set.numbers[i] != pn + 1 {
+		i = (i + 1) & (PACKET_SET_SLOTS - 1)
+	}
+
+	set.numbers[i] = pn + 1
+}
+
+packet_set_has :: proc(set: ^Packet_Set, pn: u64) -> bool {
+	for i := packet_set_home(pn); set.numbers[i] != 0; i = (i + 1) & (PACKET_SET_SLOTS - 1) {
+		if set.numbers[i] == pn + 1 {
+			return true
+		}
+	}
+
+	return false
 }
 
 retry_oldest :: proc(c: ^Connection) {
@@ -536,13 +606,14 @@ acknowledge_tx :: proc(c: ^Connection, p: Parsed) {
 		}
 
 		if acked {
-			if b := find_buf(c, t.id); b != nil && t.stop {
+			b := find_buf(c, t.id)
+
+			if b != nil && t.stop {
 				b.stop_acked = true
 				b.stop_retry = false
 			}
 
-			if b := find_buf(c, t.id);
-			   b != nil && !t.credit && !t.stop && !t.max_data && t.max_streams == {} {
+			if b != nil && !t.credit && !t.stop && !t.max_data && t.max_streams == {} {
 				n := win_ack(c, b, retained_range(b, t.offset, t.n))
 
 				if t.fin {

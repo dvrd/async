@@ -1781,7 +1781,7 @@ client_request_acknowledged_note_latches_the_acknowledgement :: proc(t: ^testing
 	client_request_acknowledged_note(c)
 	testing.expect(t, !c.request_acknowledged, "no stream record")
 
-	c.transport.bufs[0] = {
+	quic.new_record(&c.transport, 4)^ = {
 		used = true,
 		id   = 4,
 		n    = 30,
@@ -1793,7 +1793,7 @@ client_request_acknowledged_note_latches_the_acknowledgement :: proc(t: ^testing
 	client_request_acknowledged_note(c)
 	testing.expect(t, c.request_acknowledged, "a prefix acknowledged")
 
-	c.transport.bufs[0] = {}
+	quic.release_record(&c.transport, &c.transport.bufs[0])
 	client_request_acknowledged_note(c)
 	testing.expect(t, c.request_acknowledged, "kept once the stream is forgotten")
 

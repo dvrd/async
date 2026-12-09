@@ -190,6 +190,11 @@ Connection :: struct {
 	crypto_mem:                                  [3][CONNECTION_CRYPTO_BYTES]u8,
 	streams:                                     Stream_Pool,
 	bufs:                                        [CONNECTION_STREAMS]Buf,
+	// Each used record's slot in bufs by stream id (find_buf).
+	buf_index:                                   Id_Index,
+	// A record may have a STOP_SENDING to send or send again: set where one
+	// is wanted or lost, cleared by a send_stop_progress pass that found none.
+	stop_pending:                                bool,
 	// The slot send_owned_stream scans first: the one after the last served.
 	send_next:                                   int,
 	// Marks the connection ids it issues (cid_mark); Adopt_Config.cid_shard.
@@ -775,6 +780,7 @@ cancel :: proc(c: ^Connection) {
 		buf = {}
 	}
 
+	id_index_clear(&c.buf_index)
 	pool_reset(c)
 }
 
@@ -1531,13 +1537,25 @@ buf_index :: proc(c: ^Connection, buf: ^Buf) -> int {
 }
 
 find_buf :: proc(c: ^Connection, id: u64) -> ^Buf {
-	for &buf in c.bufs {
-		if buf.used && buf.id == id {
-			return &buf
-		}
+	slot := id_index_find(&c.buf_index, id)
+
+	if slot < 0 {
+		return nil
 	}
 
-	return nil
+	buf := &c.bufs[slot]
+	assert(buf.used && buf.id == id)
+
+	return buf
+}
+
+// Releases a record: zero again, and out of the index.
+release_record :: proc(c: ^Connection, buf: ^Buf) {
+	if buf.used {
+		id_index_remove(&c.buf_index, buf.id)
+	}
+
+	buf^ = {}
 }
 
 free_records :: proc(c: ^Connection) -> int {
@@ -1553,11 +1571,12 @@ free_records :: proc(c: ^Connection) -> int {
 }
 
 new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
-	for &buf in c.bufs {
+	for &buf, i in c.bufs {
 		if !buf.used {
 			buf = {}
 			buf.used = true
 			buf.id = id
+			id_index_insert(&c.buf_index, id, i)
 			return &buf
 		}
 	}
@@ -1603,7 +1622,7 @@ open_local :: proc(c: ^Connection, id: u64) -> (^Buf, Connection_Error) {
 // Undoes open_local for a stream that then could not be used.
 unopen :: proc(c: ^Connection, buf: ^Buf) {
 	c.opened[buf.id & 3] -= 1
-	buf^ = {}
+	release_record(c, buf)
 }
 
 // The record a frame from the peer refers to. A stream the peer opens also
@@ -1751,7 +1770,7 @@ reap :: proc(c: ^Connection) {
 
 		win_clear(c, &b, .Send)
 		win_clear(c, &b, .Recv)
-		b = {}
+		release_record(c, &b)
 	}
 }
 
@@ -3292,6 +3311,7 @@ stop_sending_with_error :: proc(c: ^Connection, id, code: u64) -> Connection_Err
 	// The receive side may already have ended; then nothing else holds the record.
 	b.want_stop = true
 	b.stop_error = code
+	c.stop_pending = true
 	reap(c)
 	return .None
 }
@@ -3317,7 +3337,7 @@ receive_stop_error :: proc(c: ^Connection, id: u64) -> (u64, bool) {
 }
 
 send_stop_progress :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
-	if !journal_room(c) {
+	if !c.stop_pending || !journal_room(c) {
 		return 0, .None, false
 	}
 
@@ -3361,6 +3381,8 @@ send_stop_progress :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 		b.stop_retry = false
 		return n, .None, true
 	}
+
+	c.stop_pending = false
 
 	return 0, .None, false
 }

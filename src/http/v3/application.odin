@@ -498,16 +498,12 @@ live_receive_application :: proc(s: ^Live) {
 	}
 
 	live_recycle_streams(s)
-	after: Maybe(u64)
+	readable: [quic.CONNECTION_STREAMS]u64
 
-	for {
-		id, ok := quic.next_readable(&s.transport, after)
-
-		if !ok {
-			break
+	for id in quic.readable_ids(&s.transport, readable[:]) {
+		if !quic.stream_readable(&s.transport, id) {
+			continue
 		}
-
-		after = id
 
 		// A request already turned away, or reset and given up, stays so, as
 		// does a unidirectional stream of an unknown type: what still arrives
@@ -2357,16 +2353,12 @@ client_application_receive :: proc(c: ^Client) -> bool {
 		return client_fail_code(c, .Protocol, "critical stream stopped", .H3_Closed_Critical_Stream)
 	}
 
-	after: Maybe(u64)
+	readable: [quic.CONNECTION_STREAMS]u64
 
-	for {
-		id, ok := quic.next_readable(&c.transport, after)
-
-		if !ok {
-			break
+	for id in quic.readable_ids(&c.transport, readable[:]) {
+		if !quic.stream_readable(&c.transport, id) {
+			continue
 		}
-
-		after = id
 
 		if id & 3 == 1 {
 			return client_fail_code(
