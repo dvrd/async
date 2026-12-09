@@ -875,3 +875,33 @@ server_connection_holds_http2_only_when_chosen :: proc(t: ^testing.T) {
 	conn.protocol, conn.serving = .HTTP2, true
 	server_connection_shed(conn)
 }
+
+server_inline_handler :: proc(
+	r: ^Server_Request,
+	w: ^Server_Response,
+	user: rawptr,
+) -> Resume_Result {
+	(cast(^int)user)^ += 1
+	r._answered, r._inline = true, true
+
+	return .Done
+}
+
+// An answer written from the HTTP/1.1 connection's buffer leaves nothing for
+// the server to hold: the handler's .Done ends the request at once, before
+// the answer is written, and the handler is called once.
+@(test)
+server_ends_a_request_answered_inline :: proc(t: ^testing.T) {
+	calls := 0
+	s := Server {
+		_handler = server_inline_handler,
+		_user    = &calls,
+	}
+	record := Server_Request {
+		_via = Server_H1{},
+	}
+	testing.expect_value(t, server_call(&s, &record), Resume_Result.Done)
+	testing.expect(t, !record._finished, "held after an inline answer")
+	testing.expect(t, !request_closed(&record), "closed before the answer was written")
+	testing.expect_value(t, calls, 1)
+}

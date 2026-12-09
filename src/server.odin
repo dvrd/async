@@ -228,7 +228,9 @@ Server_Request :: struct {
 	_answer:   Exchange_Body,
 	_owned:    bool,
 	// HTTP/1.1: response_bytes wrote the answer into the connection's
-	// response buffer (h1_respond_bytes); it ends when that is written.
+	// response buffer (h1_respond_bytes); it ends when that is written. The
+	// connection keeps it, so a handler that returns .Done after it ends the
+	// request at once: nothing is left to hold it for.
 	_inline:   bool,
 	// response_send handed an answer over.
 	_answered: bool,
@@ -2728,7 +2730,7 @@ server_call :: proc(s: ^Server, rec: ^Server_Request) -> Resume_Result {
 
 	result := s._handler(rec, cast(^Server_Response)rec, s._user)
 
-	if result == .Done && (rec._owned || rec._inline) && !request_closed(rec) {
+	if result == .Done && rec._owned && !request_closed(rec) {
 		rec._finished = true
 		return .Waiting
 	}
