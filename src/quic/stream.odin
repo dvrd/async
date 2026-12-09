@@ -1,5 +1,6 @@
 package quic
 
+import "base:intrinsics"
 import "core:crypto"
 import "core:mem"
 import "core:slice"
@@ -1770,13 +1771,15 @@ win_set :: proc(
 		if block != nil {
 			bits := win_bitmap(c, block, which)
 
-			for i in 0 ..< count {
-				bit := at + i
-				mask := u8(1) << uint(bit & 7)
+			span := bit_bytes(at, count)
 
-				if (bits[bit >> 3] & mask != 0) != value {
-					bits[bit >> 3] ~= mask
-					changed += 1
+			for k, mask in bit_bytes_next(&span) {
+				if value {
+					changed += int(intrinsics.count_ones(~bits[k] & mask))
+					bits[k] |= mask
+				} else {
+					changed += int(intrinsics.count_ones(bits[k] & mask))
+					bits[k] &~= mask
 				}
 			}
 		}
@@ -1785,6 +1788,33 @@ win_set :: proc(
 	}
 
 	return changed
+}
+
+// The bytes of a bitmap that bits [at, at + count) touch, each with the mask
+// of those bits in it, for a loop that works a byte at a time:
+// span := bit_bytes(at, count); for k, mask in bit_bytes_next(&span).
+Bit_Bytes :: struct {
+	at, end: int,
+}
+
+bit_bytes :: proc(at, count: int) -> Bit_Bytes {
+	assert(at >= 0 && count >= 0)
+
+	return { at = at, end = at + count }
+}
+
+bit_bytes_next :: proc(it: ^Bit_Bytes) -> (k: int, mask: u8, ok: bool) {
+	if it.at >= it.end {
+		return
+	}
+
+	low := it.at & 7
+	high := min(8, low + it.end - it.at)
+	k = it.at >> 3
+	mask = u8((u16(1) << uint(high)) - 1) &~ u8((u16(1) << uint(low)) - 1)
+	it.at += high - low
+
+	return k, mask, true
 }
 
 // Marks the unacknowledged bytes of [off, off+n) for retransmission.
@@ -1798,12 +1828,13 @@ win_retry :: proc(c: ^Connection, b: ^Buf, off: u64, n: int) {
 			acked := win_bitmap(c, block, .Acked)
 			retry := win_bitmap(c, block, .Retry)
 
-			for i in 0 ..< count {
-				bit := at + i
-				mask := u8(1) << uint(bit & 7)
+			span := bit_bytes(at, count)
 
-				if acked[bit >> 3] & mask == 0 {
-					retry[bit >> 3] |= mask
+			for k, mask in bit_bytes_next(&span) {
+				unacked := ~acked[k] & mask
+
+				if unacked != 0 {
+					retry[k] |= unacked
 					b.retry_pending = true
 				}
 			}
@@ -1824,15 +1855,13 @@ win_ack :: proc(c: ^Connection, b: ^Buf, off: u64, n: int) -> int {
 			acked := win_bitmap(c, block, .Acked)
 			retry := win_bitmap(c, block, .Retry)
 
-			for i in 0 ..< count {
-				bit := at + i
-				mask := u8(1) << uint(bit & 7)
+			span := bit_bytes(at, count)
 
-				if acked[bit >> 3] & mask == 0 {
-					acked[bit >> 3] |= mask
-					retry[bit >> 3] &~= mask
-					fresh += 1
-				}
+			for k, mask in bit_bytes_next(&span) {
+				newly := ~acked[k] & mask
+				acked[k] |= newly
+				retry[k] &~= newly
+				fresh += int(intrinsics.count_ones(newly))
 			}
 		}
 

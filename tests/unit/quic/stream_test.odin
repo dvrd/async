@@ -1,6 +1,7 @@
 package quic
 
 import "core:log"
+import "core:math/rand"
 import "core:testing"
 
 // An ACK frame carries the delay it is given, and the parser hands it back
@@ -953,4 +954,107 @@ readable_ids_lists_what_next_readable_gives :: proc(t: ^testing.T) {
 	testing.expect(t, !stream_readable(c, 9) && !stream_readable(c, 7), "9 and 7 are not")
 	release_record(c, find_buf(c, 4))
 	testing.expect(t, find_buf(c, 4) == nil && find_buf(c, 40) != nil, "4 released")
+}
+
+// bit_bytes walks a bit range a byte at a time with the mask of the range's
+// bits in each byte.
+@(test)
+bit_bytes_masks_each_touched_byte :: proc(t: ^testing.T) {
+	Want :: struct {
+		k:    int,
+		mask: u8,
+	}
+
+	cases := [?]struct {
+		at, count: int,
+		want:      []Want,
+	} {
+		{0, 0, {}},
+		{0, 8, {{0, 0xff}}},
+		{3, 2, {{0, 0x18}}},
+		{5, 12, {{0, 0xe0}, {1, 0xff}, {2, 0x01}}},
+		{16, 9, {{2, 0xff}, {3, 0x01}}},
+	}
+
+	for c in cases {
+		span := bit_bytes(c.at, c.count)
+		got := 0
+
+		for k, mask in bit_bytes_next(&span) {
+			ok := got < len(c.want) && c.want[got] == {k, mask}
+			testing.expectf(t, ok, "[%d, +%d) step %d: %d %x", c.at, c.count, got, k, mask)
+			got += 1
+		}
+
+		testing.expect_value(t, got, len(c.want))
+	}
+}
+
+// Random marks of received bytes, and acknowledgments and retries of sent
+// ones, over windows that span blocks agree, bit for bit and in the counts
+// they return, with a model of one bool per byte.
+@(test)
+window_bitmaps_agree_with_a_byte_model :: proc(t: ^testing.T) {
+	SPAN :: CONNECTION_STREAM_BYTES
+	BASE :: 999
+
+	c := new(Connection)
+	defer free(c)
+	pool_small(c, context.allocator)
+	defer pool_release(c)
+	b := new_record(c, 0)
+	b.send_base = BASE
+	b.recv_base = BASE
+	b.n = SPAN
+	testing.expect(t, win_reserve(c, b, .Send, BASE, BASE + SPAN))
+	testing.expect(t, win_reserve(c, b, .Recv, BASE, BASE + SPAN))
+	present, acked, retry: [SPAN]bool
+	state := rand.create(9114)
+	context.random_generator = rand.default_random_generator(&state)
+
+	for _ in 0 ..< 4000 {
+		at := rand.int_max(SPAN)
+		n := rand.int_max(SPAN - at + 1)
+		off := u64(BASE + at)
+
+		switch rand.int_max(4) {
+		case 0, 1:
+			value := rand.int_max(2) == 0
+			want := 0
+
+			for i in at ..< at + n {
+				if present[i] != value {
+					present[i] = value
+					want += 1
+				}
+			}
+
+			testing.expect_value(t, win_set(c, b, .Recv, PRESENT, off, n, value), want)
+		case 2:
+			want := 0
+
+			for i in at ..< at + n {
+				if !acked[i] {
+					acked[i] = true
+					retry[i] = false
+					want += 1
+				}
+			}
+
+			testing.expect_value(t, win_ack(c, b, off, n), want)
+		case 3:
+			for i in at ..< at + n {
+				retry[i] = retry[i] || !acked[i]
+			}
+
+			win_retry(c, b, off, n)
+		}
+	}
+
+	for i in 0 ..< SPAN {
+		off := u64(BASE + i)
+		testing.expect_value(t, win_bit(c, b, .Recv, PRESENT, off), present[i])
+		testing.expect_value(t, win_bit(c, b, .Send, .Acked, off), acked[i])
+		testing.expect_value(t, win_bit(c, b, .Send, .Retry, off), retry[i])
+	}
 }
