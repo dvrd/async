@@ -8,6 +8,16 @@ import "core:strings"
 import "http"
 import v1 "http/v1"
 
+// max_requests counts the requests one connection serves; zero, the
+// default, puts no limit on them.
+@(test)
+h1_server_more_requests_follows_max_requests :: proc(t: ^testing.T) {
+	testing.expect(t, h1_server_more_requests(0, 1_000_000), "no limit")
+	testing.expect(t, h1_server_more_requests(2, 1), "one left")
+	testing.expect(t, !h1_server_more_requests(2, 2), "none left")
+	testing.expect(t, !h1_server_more_requests(1, 1), "1 disables keep-alive")
+}
+
 @(test)
 h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	resolved, valid := h1_server_config({})
@@ -15,7 +25,7 @@ h1_server_config_defaults_and_bounds :: proc(t: ^testing.T) {
 	testing.expect_value(t, resolved.max_head_bytes, H1_DEFAULT_HEAD_BYTES)
 	testing.expect_value(t, resolved.max_headers, http.MAX_HEADERS)
 	testing.expect_value(t, resolved.max_request_body_bytes, i64(http.DEFAULT_MAX_BODY_SIZE))
-	testing.expect_value(t, resolved.max_requests, H1_DEFAULT_MAX_REQUESTS)
+	testing.expect_value(t, resolved.max_requests, 0)
 	testing.expect_value(t, resolved.head_timeout, H1_DEFAULT_TIMEOUT)
 	testing.expect_value(t, resolved.idle_timeout, H1_DEFAULT_TIMEOUT)
 	testing.expect_value(t, resolved.body_timeout, H1_DEFAULT_TIMEOUT)

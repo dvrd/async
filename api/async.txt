@@ -1402,7 +1402,6 @@ internal	H1_DECODE_STALLS	const	untyped integer
 internal	H1_DEFAULT_HEAD_BYTES	const	type_of(mem.Kilobyte)
 internal	H1_DEFAULT_INFORMATIONAL	const	untyped integer
 internal	H1_DEFAULT_MAX_DRAIN_BYTES	const	type_of(mem.Kilobyte)
-internal	H1_DEFAULT_MAX_REQUESTS	const	untyped integer
 internal	H1_DEFAULT_MIN_TRANSFER_RATE	const	untyped integer
 internal	H1_DEFAULT_TIMEOUT	const	type_of(time.Second)
 internal	H1_DRAIN_OFF	const	untyped integer
@@ -3245,6 +3244,7 @@ internal	h1_server_detach	proc	proc(c: ^H1_Server) -> (H1_Upgrade, bool)
 internal	h1_server_fail	proc	proc(c: ^H1_Server, error: Error) -> Resume_Result
 internal	h1_server_failure	proc	proc(c: ^H1_Server) -> Error
 internal	h1_server_free	proc	proc(c: ^H1_Server)
+internal	h1_server_more_requests	proc	proc(max_requests, served: int) -> bool
 internal	h1_server_open_connection	proc	proc(tree: ^budget.Scope_Tree, server: Budget_Scope, limits: Budget_Limits) -> Budget_Scope_Error
 internal	h1_server_open_request	proc	proc(tree: ^budget.Scope_Tree, limits: Budget_Limits, backing: mem.Allocator) -> (mem.Allocator, Budget_Error)
 internal	h1_server_record	proc	proc(c: ^H1_Server, error: Error, failure: http.Error)

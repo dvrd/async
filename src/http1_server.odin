@@ -41,8 +41,6 @@ import v1 "http/v1"
 // serves by default the others serve too (docs/configs.md). The connection
 // holds two buffers of this size.
 H1_DEFAULT_HEAD_BYTES :: 16 * mem.Kilobyte
-// Requests served on one connection by default.
-H1_DEFAULT_MAX_REQUESTS :: 100
 // The default head, body and write timeouts.
 H1_DEFAULT_TIMEOUT :: 5 * time.Second
 // The minimum-rate rule's default (H1_Server_Config.min_transfer_rate): 500
@@ -110,7 +108,8 @@ H1_Server_Config :: struct {
 	// is H1_DEFAULT_MAX_DRAIN_BYTES; H1_DRAIN_OFF never drains; any other
 	// negative value, or one over HTTP_MAX_BODY_SIZE, is .Invalid_Config.
 	max_drain_bytes:                    i64,
-	// Requests on one connection. Zero is H1_DEFAULT_MAX_REQUESTS; 1 disables
+	// Requests on one connection. Zero is no limit, as Go's net/http;
+	// max_connection_duration still rotates a long-lived client. 1 disables
 	// keep-alive.
 	max_requests:                       int,
 	// Between requests, until the first byte of the next head. Zero inherits
@@ -1061,6 +1060,12 @@ h1_server_valid :: proc(c: ^H1_Server) -> bool {
 	return c != nil && c._self == c
 }
 
+// Whether a connection that has served served requests may take another
+// under max_requests (zero is no limit).
+h1_server_more_requests :: proc(max_requests, served: int) -> bool {
+	return max_requests == 0 || served < max_requests
+}
+
 // Fills the defaults of a configuration and checks its bounds.
 h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 	result := config
@@ -1079,10 +1084,6 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 
 	if result.allocator.procedure == nil {
 		result.allocator = context.allocator
-	}
-
-	if result.max_requests == 0 {
-		result.max_requests = H1_DEFAULT_MAX_REQUESTS
 	}
 
 	if result.head_timeout == 0 {
@@ -1117,7 +1118,7 @@ h1_server_config :: proc(config: H1_Server_Config) -> (H1_Server_Config, bool) {
 		result.max_header_value_bytes >= 0 &&
 		result.max_request_body_bytes > 0 &&
 		result.max_request_body_bytes <= http.MAX_BODY_SIZE &&
-		result.max_requests > 0 &&
+		result.max_requests >= 0 &&
 		result.max_connection_duration >= 0 &&
 		(result.max_drain_bytes == H1_DRAIN_OFF ||
 				result.max_drain_bytes > 0 && result.max_drain_bytes <= http.MAX_BODY_SIZE)
@@ -1360,7 +1361,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 
 	c._keep_alive =
 		!h1_request_wants_close(&c._request) &&
-		c._requests + 1 < c._config.max_requests &&
+		h1_server_more_requests(c._config.max_requests, c._requests + 1) &&
 		!sync.atomic_load(&c._shutdown) &&
 		!h1_server_aged(c)
 	// The body limit has passed, so a peer waiting on 100-continue is told to
@@ -1776,7 +1777,7 @@ h1_request_end :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		c._close_after ||
 		!c._keep_alive ||
 		!c._body_done ||
-		c._requests >= c._config.max_requests ||
+		!h1_server_more_requests(c._config.max_requests, c._requests) ||
 		sync.atomic_load(&c._shutdown) ||
 		h1_server_aged(c)
 	h1_request_release(c)

@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### The HTTP/1.1 server puts no limit on requests per connection by default
+
+`H1_Server_Config.max_requests` (and the unified server's `http1.max_requests`) defaulted to 100, so a busy keep-alive client reconnected every 100 requests: a TCP handshake, an accept and a TIME_WAIT each time, about 5 % of throughput in a plaintext benchmark. Zero now means no limit, as in Go's `net/http`; `max_connection_duration` still rotates long-lived clients across servers, and a positive value still caps the count. `H1_DEFAULT_MAX_REQUESTS` is gone. **Hosts check:** a host that relied on the cap of 100 to rebalance clients sets `max_requests = 100` or `max_connection_duration`.
+
 ### `tls.Socket` drops a NewSessionTicket instead of failing
 
 The blocking `tls.Socket` client refused every post-handshake message but KeyUpdate, as upstream's client does, so against a server that sends session tickets after its handshake (OpenSSL sends two) the first `recv` sent `internal_error` and returned `Unknown`. It now drops each ticket, whole or across records; it still offers no resumption, and a KeyUpdate must still end its record. **Hosts check:** nothing to change; a host that worked around the failure by retrying on a new connection can stop.
