@@ -1232,6 +1232,29 @@ udp_submit :: proc(
 	mark: net.ECN_Codepoint,
 	transport: ^quic.Connection = nil,
 ) -> bool {
+	return udp_submit_as(
+		socket,
+		pending,
+		packet,
+		peer,
+		mark,
+		transport,
+		quic.output_ack_eliciting(transport),
+		quic.output_mtu_probe(transport),
+	)
+}
+
+// udp_submit for a datagram that is not the last one transport sealed (a
+// batch's): its own ack-eliciting and probe flags come with it.
+udp_submit_as :: proc(
+	socket: net.UDP_Socket,
+	pending: ^Pending_Datagram,
+	packet: []u8,
+	peer: net.Endpoint,
+	mark: net.ECN_Codepoint,
+	transport: ^quic.Connection,
+	eliciting, mtu_probe: bool,
+) -> bool {
 	if pending.n != 0 || len(packet) > len(pending.bytes) {
 		return false
 	}
@@ -1240,8 +1263,8 @@ udp_submit :: proc(
 	pending.peer = peer
 	pending.ecn = mark
 	pending.transport = transport
-	pending.eliciting = quic.output_ack_eliciting(transport)
-	pending.mtu_probe = quic.output_mtu_probe(transport)
+	pending.eliciting = eliciting
+	pending.mtu_probe = mtu_probe
 	return udp_flush(socket, pending)
 }
 

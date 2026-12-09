@@ -101,3 +101,35 @@ batch_send_probe_drops_the_probe_behind_pending_output :: proc(t: ^testing.T) {
 	testing.expect_value(t, transport.pmtu.probe, 0)
 	testing.expect_value(t, transport.pmtu.lost, 0)
 }
+
+// A batch sent a datagram at a time sends each with its own flags, not those
+// of the last datagram the connection sealed: an ack-eliciting datagram
+// before an ACK-only one restarts the idle timer, and an ordinary datagram
+// after a probe is no probe, so a socket that refuses it fails.
+@(test)
+udp_batch_sends_each_datagram_with_its_own_flags :: proc(t: ^testing.T) {
+	receiver := batch_test_socket()
+	defer net.close(receiver)
+	sender := batch_test_socket()
+	defer net.close(sender)
+	bound, error := net.bound_endpoint(receiver)
+	assert(error == nil)
+	transport := new(quic.Connection)
+	defer free(transport)
+	transport.idle.initialized = true
+	transport.output_eliciting = false
+	b := new(Datagram_Batch)
+	defer free(b)
+	batch_add(b, 100, bound, .Not_ECT, true)
+	batch_add(b, 50, bound, .Not_ECT, false)
+	pending: Pending_Datagram
+
+	testing.expect(t, batch_send_each(sender, b, &pending, transport))
+	testing.expect(t, transport.idle.sent_after_receive, "the ack-eliciting datagram was not counted")
+
+	transport.output_mtu_probe = true
+	ordinary := new(Datagram_Batch)
+	defer free(ordinary)
+	batch_add(ordinary, quic.K_MIN_INITIAL_DATAGRAM, bound, .Not_ECT, true)
+	testing.expect(t, !batch_send_each(net.UDP_Socket(1 << 30), ordinary, &pending, transport), "a refused datagram passed for a probe")
+}

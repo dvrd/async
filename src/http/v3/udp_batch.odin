@@ -24,6 +24,8 @@ Datagram_Batch :: struct {
 	// used before the batch knows whether it joins.
 	bytes:     [UDP_BATCH_BYTES + quic.CONNECTION_MAX_DATAGRAM]u8,
 	sizes:     [UDP_BATCH_SEGMENTS]int,
+	// Whether each datagram is ack-eliciting; a path MTU probe never joins.
+	elicits:   [UDP_BATCH_SEGMENTS]bool,
 	count:     int,
 	used:      int,
 	peer:      net.Endpoint,
@@ -78,6 +80,7 @@ batch_add :: proc(
 ) {
 	assert(batch_joins(b, n, peer, ecn))
 	b.sizes[b.count] = n
+	b.elicits[b.count] = eliciting
 	b.count += 1
 	b.used += n
 	b.peer = peer
@@ -145,13 +148,15 @@ batch_send :: proc(
 				quic.output_sent(transport, transport_now(), b.eliciting)
 				return true
 			case .Would_Block:
-				return udp_submit(
+				return udp_submit_as(
 					socket,
 					pending,
 					b.bytes[:b.sizes[0]],
 					b.peer,
 					b.ecn,
 					transport,
+					b.elicits[0],
+					false,
 				)
 			case .Refused:
 				sync.atomic_store(&udp_segmentation_refused, true)
@@ -191,7 +196,11 @@ batch_send_each :: proc(
 	for i in 0 ..< b.count {
 		size := b.sizes[i]
 
-		if !udp_submit(socket, pending, b.bytes[at:at + size], b.peer, b.ecn, transport) {
+		datagram := b.bytes[at:at + size]
+
+		eliciting := b.elicits[i]
+
+		if !udp_submit_as(socket, pending, datagram, b.peer, b.ecn, transport, eliciting, false) {
 			return false
 		}
 
