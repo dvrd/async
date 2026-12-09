@@ -84,6 +84,10 @@ Error :: union #shared_nil {
 // A runtime error as the root's Error: the same value, in the union that
 // holds the runtime's variants and the facades' causes.
 error_from_runtime :: proc(e: Runtime_Error) -> Error {
+	if e == nil {
+		return nil
+	}
+
 	switch cause in e {
 	case General_Error:
 		return cause
