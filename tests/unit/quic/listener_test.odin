@@ -331,11 +331,12 @@ fed_datagram: []u8
 
 feed_receive :: proc(
 	socket: net.UDP_Socket,
-	buf: []u8,
-) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
-	n := copy(buf, fed_datagram)
+	batch: []Received_Datagram,
+) -> (int, net.UDP_Recv_Error) {
+	n := copy(batch[0].bytes, fed_datagram)
 	fed_datagram = nil
-	return n, {net.IP4_Loopback, 4433}, {}, nil
+	receive_batch_put(&batch[0], n, {net.IP4_Loopback, 4433}, {}, nil)
+	return 1, nil
 }
 
 @(thread_local)
@@ -390,15 +391,16 @@ listener_receive_takes_inbox_and_socket_in_turn :: proc(t: ^testing.T) {
 	s.inbox = inbox
 	s.hooks.receive = proc(
 		socket: net.UDP_Socket,
-		buf: []u8,
-	) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
+		batch: []Received_Datagram,
+	) -> (int, net.UDP_Recv_Error) {
 		if socket_left == 0 {
-			return 0, {}, {}, .Would_Block
+			return 0, .Would_Block
 		}
 
 		socket_left -= 1
-		buf[0] = 's'
-		return 1, {}, {}, nil
+		batch[0].bytes[0] = 's'
+		receive_batch_put(&batch[0], 1, {}, {}, nil)
+		return 1, nil
 	}
 
 	for _ in 0 ..< LISTENER_INBOX {

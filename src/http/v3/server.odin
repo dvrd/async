@@ -1089,6 +1089,46 @@ udp_receive :: proc(
 	return
 }
 
+// udp_receive for a listener's batch (quic.Listener_Hooks.receive): up to
+// len(batch) datagrams, tried again after a transient failure as udp_receive
+// is.
+udp_receive_many :: proc(
+	socket: net.UDP_Socket,
+	batch: []quic.Received_Datagram,
+) -> (count: int, e: net.UDP_Recv_Error) {
+	for _ in 0 ..= RECEIVE_RETRIES {
+		count, e = udp_receive_many_once(socket, batch)
+		if !receive_transient(e) {
+			return
+		}
+	}
+
+	return
+}
+
+// One batch receive. A test may inject a failure (receive_fault); until it
+// does, each receive takes one datagram, so that the count before it is in
+// datagrams.
+udp_receive_many_once :: proc(
+	socket: net.UDP_Socket,
+	batch: []quic.Received_Datagram,
+) -> (int, net.UDP_Recv_Error) {
+	when ODIN_TEST {
+		if receive_fault != nil {
+			if receive_fault_after == 0 {
+				fault := receive_fault
+				receive_fault = nil
+				return 0, fault
+			}
+
+			receive_fault_after -= 1
+			return quic.socket_receive_many(socket, batch[:1])
+		}
+	}
+
+	return quic.socket_receive_many(socket, batch)
+}
+
 // A receive that found nothing to read before the socket's receive timeout.
 // The fork reports an expired SO_RCVTIMEO as EAGAIN, which is .Would_Block,
 // and only ETIMEDOUT as .Timeout; a signal is .Interrupted. Each is a quiet
@@ -3168,7 +3208,7 @@ server_install :: proc(s: ^Server) {
 		authenticated = initial_datagram_authenticated,
 		admit_retry = retry_admit,
 		reset_terminal = server_reset_terminal,
-		receive = udp_receive,
+		receive = udp_receive_many,
 		received = server_received,
 	}
 }

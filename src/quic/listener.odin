@@ -144,10 +144,12 @@ Listener_Hooks :: struct {
 		shard: Maybe(u8),
 	) -> (Retry_Admission, bool),
 	reset_terminal:      proc(conn: ^Server_Conn),
+	// Fills up to len(batch) datagrams from socket and returns how many, at
+	// least one unless it fails (socket_receive_many when nil).
 	receive: proc(
 		socket: net.UDP_Socket,
-		buf: []u8,
-	) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error),
+		batch: []Received_Datagram,
+	) -> (int, net.UDP_Recv_Error),
 	received:            proc(user: rawptr, consumed: bool),
 	// Hands a datagram whose connection id another listener of the port
 	// issued (Listener.shards) to that listener, from this one's thread.
@@ -208,6 +210,9 @@ Listener :: struct {
 	shard, shards:         int,
 	inbox:                 ^Listener_Inbox,
 	inbox_next:            bool,
+	// Datagrams read from the socket and not yet handed out
+	// (listener_socket_receive).
+	received:              ^Receive_Batch,
 	// With more than one listener, each peer slot's address mark
 	// (listener_address_mark), zero while the slot holds no counted peer,
 	// written by this listener and read by the others (hooks.address_count).
@@ -881,6 +886,15 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 
 	s.socket = fd
 	s.have_socket = true
+	received, receive_failed := new(Receive_Batch, s.allocator)
+
+	if receive_failed != nil {
+		listener_close(s)
+		return 0, false
+	}
+
+	receive_batch_init(received)
+	s.received = received
 
 	if s.shards > 1 {
 		assert(s.shard < s.shards)
@@ -956,6 +970,11 @@ listener_close :: proc(s: ^Listener) {
 		s.inbox = nil
 	}
 
+	if s.received != nil {
+		free(s.received, s.allocator)
+		s.received = nil
+	}
+
 	if s.address_marks != nil {
 		delete(s.address_marks, s.allocator)
 		s.address_marks = nil
@@ -1029,15 +1048,50 @@ listener_receive :: proc(
 	return n, from, metadata, e
 }
 
+// The next datagram from the socket. A listener that listens reads a batch
+// at a time (Listener.received) and hands the batch out before it reads
+// again; one without a batch reads into buf alone.
 listener_socket_receive :: proc(
 	s: ^Listener,
 	buf: []u8,
 ) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
-	if receive := s.hooks.receive; receive != nil {
-		return receive(s.socket, buf)
+	b := s.received
+
+	if b == nil {
+		one := [1]Received_Datagram{{ bytes = buf }}
+		count, e := listener_receive_many(s, one[:])
+
+		if count == 0 {
+			return 0, {}, {}, e
+		}
+
+		return one[0].n, one[0].from, one[0].metadata, one[0].error
 	}
 
-	return net.recv_udp_metadata(s.socket, buf)
+	if b.next == b.count {
+		b.count, b.next = 0, 0
+		count, e := listener_receive_many(s, b.slots[:])
+
+		if count == 0 {
+			return 0, {}, {}, e
+		}
+
+		assert(count <= len(b.slots))
+		b.count = count
+	}
+
+	return receive_batch_take(b, buf)
+}
+
+listener_receive_many :: proc(
+	s: ^Listener,
+	batch: []Received_Datagram,
+) -> (int, net.UDP_Recv_Error) {
+	if receive := s.hooks.receive; receive != nil {
+		return receive(s.socket, batch)
+	}
+
+	return socket_receive_many(s.socket, batch)
 }
 
 // The clocks of the turn this thread runs (listener_step_once), read once

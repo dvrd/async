@@ -30,28 +30,29 @@ shard_pair: ^Shard_Pair
 
 shard_receive :: proc(
 	socket: net.UDP_Socket,
-	buf: []u8,
-) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
+	batch: []quic.Received_Datagram,
+) -> (int, net.UDP_Recv_Error) {
 	pair := shard_pair
 	steer := sync.atomic_load(&pair.steer)
 
 	if socket != pair.servers[steer].socket {
-		return 0, {}, {}, .Would_Block
+		return 0, .Would_Block
 	}
 
 	for &server in pair.servers {
-		n, from, metadata, e := net.recv_udp_metadata(server.socket, buf)
+		n, from, metadata, e := net.recv_udp_metadata(server.socket, batch[0].bytes)
 
 		if e == nil || n > 0 {
 			if pair.alternate {
 				sync.atomic_store(&pair.steer, 1 - steer)
 			}
 
-			return n, from, metadata, e
+			quic.receive_batch_put(&batch[0], n, from, metadata, e)
+			return 1, nil
 		}
 	}
 
-	return 0, {}, {}, .Would_Block
+	return 0, .Would_Block
 }
 
 shard_forward :: proc(

@@ -5,11 +5,18 @@ import "shared:async/tls"
 import "core:net"
 import "core:sys/posix"
 import "core:testing"
+import "shared:async/quic"
 import "core:time"
 
 Round_Probe :: struct {
 	socket:           net.UDP_Socket,
+	// The listener's datagrams read from the socket and not yet handled.
+	held:             ^quic.Receive_Batch,
 	calls, remaining: int,
+}
+
+round_test_unhandled :: proc(probe: ^Round_Probe) -> int {
+	return batch_test_unhandled(probe.socket, probe.held)
 }
 
 round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, fault: net.UDP_Recv_Error = nil, fault_after := 0) {
@@ -35,6 +42,7 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, faul
 	assert(endpoint_error == .None)
 	probe := Round_Probe {
 		socket = listener.socket,
+		held   = listener.received,
 	}
 
 	peer := new(Live)
@@ -62,7 +70,7 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, faul
 	peer.on_request = proc(data: rawptr, _: ^Server_Request, _: ^Server_Response) -> Response_Status {
 		probe := cast(^Round_Probe)data
 		probe.calls += 1
-		probe.remaining = batch_test_remaining(probe.socket)
+		probe.remaining = round_test_unhandled(probe)
 		return .Pending
 	}
 
@@ -142,6 +150,7 @@ h3_server_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^te
 	defer net.close(sender)
 	probe := Round_Probe {
 		socket = listener.socket,
+		held   = listener.received,
 	}
 
 	peer := new(Live)
@@ -159,7 +168,7 @@ h3_server_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^te
 	peer.on_request_release = proc(data: rawptr, _: ^Server_Request) {
 		probe := cast(^Round_Probe)data
 		probe.calls += 1
-		probe.remaining = batch_test_remaining(probe.socket)
+		probe.remaining = round_test_unhandled(probe)
 	}
 
 	batch_test_queue_settled(sender, listener.socket, port, []u8{0}, 40)

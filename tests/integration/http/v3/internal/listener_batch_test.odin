@@ -61,6 +61,12 @@ batch_test_queue_settled :: proc(sender, socket: net.UDP_Socket, port: int, data
 	}
 }
 
+// The datagrams a listener has yet to handle: those on its socket and those
+// it read ahead (quic.Receive_Batch).
+batch_test_unhandled :: proc(socket: net.UDP_Socket, held: ^quic.Receive_Batch) -> int {
+	return batch_test_remaining(socket) + held.count - held.next
+}
+
 batch_test_remaining :: proc(socket: net.UDP_Socket) -> int {
 	assert(net.set_option(socket, .Receive_Timeout, 10 * time.Millisecond) == nil)
 	assert(net.set_blocking(socket, true) == nil)
@@ -167,6 +173,7 @@ h3_server_receive_batch_answers_queued_version_negotiation :: proc(t: ^testing.T
 
 Batch_Release_Probe :: struct {
 	socket:        net.UDP_Socket,
+	held:          ^quic.Receive_Batch,
 	queued, calls: int,
 }
 
@@ -189,6 +196,7 @@ batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 	defer net.close(sender)
 	probe := Batch_Release_Probe {
 		socket = listener.socket,
+		held   = listener.received,
 	}
 
 	peer := new(Live)
@@ -199,7 +207,7 @@ batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 	peer.on_request_release = proc(data: rawptr, _: ^Server_Request) {
 		probe := cast(^Batch_Release_Probe)data
 		probe.calls += 1
-		probe.queued = batch_test_remaining(probe.socket)
+		probe.queued = batch_test_unhandled(probe.socket, probe.held)
 	}
 
 	peer.in_streams[0].used = true
@@ -362,7 +370,7 @@ h3_server_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^test
 	assert(listener_step(listener))
 	testing.expect_value(t, probe.attempts, 1)
 	testing.expect_value(t, probe.failures, 1)
-	testing.expect_value(t, batch_test_remaining(listener.socket), 1)
+	testing.expect_value(t, batch_test_unhandled(listener.socket, listener.received), 1)
 	testing.expect_value(t, probe.releases, 1)
 	testing.expect_value(t, probe.release_at_attempt, 1)
 
