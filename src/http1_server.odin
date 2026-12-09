@@ -1432,7 +1432,13 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	// Header entries follow the lines that arrived, not the maximum table.
 	count := min(strings.count(raw, "\n"), c._config.max_headers)
 	rejected := budget_rejections(allocator)
-	headers, error := make([]http.Header, count, allocator)
+	// Not zeroed: the decoder writes each entry it hands out.
+	storage, error := mem.alloc_bytes_non_zeroed(
+		count * size_of(http.Header),
+		align_of(http.Header),
+		allocator,
+	)
+	headers := (cast([^]http.Header)raw_data(storage))[:count] if error == nil else nil
 
 	if error != nil {
 		failure, refusal := allocation_failure_budget(allocator, error, rejected)
