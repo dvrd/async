@@ -1688,11 +1688,14 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 // read: the response is written and the connection closes after it, as Go's
 // server does (its background read cancels the request's context, and the
 // handler's response still goes out). Bytes of a pipelined request end the
-// watch and stay buffered.
+// watch and stay buffered. A response written whole ends the watch: the
+// client has its answer, and the handler that still holds the request (an
+// answer the server owns waits for its end) returns at its next call.
 h1_peer_watched :: proc(c: ^H1_Server) -> bool {
 	return(
 		c._phase == .Request &&
 		!c._handler_done &&
+		!c._response_done &&
 		c._body_done &&
 		!c._want_read &&
 		!c._watch_off &&

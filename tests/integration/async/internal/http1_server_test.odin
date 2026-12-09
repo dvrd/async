@@ -74,6 +74,9 @@ Fixture :: struct {
 	// when it does not fit; per request, whether it fitted.
 	bytes:       bool,
 	fitted:      [4]bool,
+	// With bytes: hold the request (.Waiting) after its answer fitted, until
+	// hold_release is set and the task woken.
+	hold_after:  bool,
 	// Respond at once with a chunked head, then echo each body read as a
 	// chunk until the body ends (full duplex).
 	duplex:      bool,
@@ -140,6 +143,10 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 		f.closed_calls += 1
 		f.in_request = false
 		return .Done
+	}
+	if f.hold_after && sync.atomic_load(&f.holding) {
+		sync.atomic_add(&f.hold_calls, 1)
+		return .Done if sync.atomic_load(&f.hold_release) else .Waiting
 	}
 	if !f.in_request {
 		f.in_request = true
@@ -311,6 +318,10 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 		assert(error == nil)
 		if f.requests <= len(f.fitted) {
 			f.fitted[f.requests - 1] = fitted
+		}
+		if fitted && f.hold_after {
+			sync.atomic_store(&f.holding, true)
+			return .Waiting
 		}
 		if fitted {
 			return .Done
@@ -1519,6 +1530,41 @@ h1_server_notices_a_client_that_leaves_a_held_request :: proc(t: ^testing.T) {
 			testing.expect_value(t, f.closed_calls, 0)
 		}
 	}
+}
+
+// A response written whole ends the peer watch: a handler that still holds
+// its request is not ended by the client resetting once it has its answer.
+// The request ends when the handler returns, normally, and the reset ends
+// the connection at its next read.
+@(test)
+h1_server_answered_request_is_not_watched :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "ok"
+	f.bytes, f.hold_after = true, true
+	f.config = h1_server_test_far_timeouts({})
+	r := new(Runtime, runtime.heap_allocator())
+	defer free(r, runtime.heap_allocator())
+	assert(init(r, {workers = 2, task_capacity = 4, io_capacity = 8}) == nil)
+	assert(start(r) == nil)
+	client := fixture_start(f, r)
+	send_all(client, "GET /poll HTTP/1.1\r\nHost: a\r\n\r\n")
+	expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+	_ = net.set_option(client, .Linger, time.Duration(0))
+	net.close(client)
+	testing.expect(t, !sync.sema_wait_with_timeout(&f.finished, 200 * time.Millisecond), "the reset ended an answered request")
+	sync.atomic_store(&f.hold_release, true)
+	testing.expect(t, wake(r, &f.task))
+	testing.expect(t, sync.sema_wait_with_timeout(&f.finished, 30 * time.Second), "the connection ended after the request")
+	testing.expect_value(t, wait_idle(r), nil)
+	shutdown(r)
+	testing.expect_value(t, join(r), nil)
+	testing.expect_value(t, destroy(r), nil)
+	testing.expect(t, !f.closed_seen, "the request ended with its handler, not a closed call")
+	testing.expect_value(t, f.closed_calls, 0)
+	testing.expect_value(t, f.requests, 1)
+	testing.expect(t, f.fitted[0])
 }
 
 // A client that ends its side after a complete request (shutdown of its

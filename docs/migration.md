@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### An HTTP/1.1 request whose response was written is no longer watched for the client leaving
+
+While a handler holds a request (returns `.Waiting`), the HTTP/1.1 server reads the socket to notice a client that resets, and ends the request at once with `request.closed` (the long-poll case). It also did so after the response had been written whole, which cost every keep-alive request one more read through the reactor: `response_bytes` holds its request until the answer is out, so the handler was called back only after that read. The watch now ends with the response: a client that leaves after it has its answer ends the connection at the next read, after the handler returns, and the request ends normally. **Hosts check:** nothing to change; a handler that keeps a request after its response was written and relied on a reset to end it early sees it at its own end instead.
+
 ### `response_bytes` over HTTP/1.1 writes a small answer from the connection's response buffer
 
 `response_bytes` (and `response_text`) built an exchange for every answer: a slot table and a copy of the body from `request_allocator`, both charged to the request's budget, released when the response was written. Over HTTP/1.1 an answer whose head and body fit the connection's response buffer as it is (`H1_OUT_START_BYTES`, 1 KiB, between requests) is now written there by the new `h1_respond_bytes`, with no exchange and no allocation; a larger one takes the exchange as before. The bytes on the wire, the errors, the request's end (`request_closed` once the answer was written) and the handler's calls are unchanged. **Hosts check:** a request budget (`request_limits`) no longer sees small `response_bytes` bodies; nothing else to change.
