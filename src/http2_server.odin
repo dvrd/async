@@ -1931,8 +1931,15 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 	}
 
 	if fed.error != nil && h2_driver_fatal(fed.error) {
+		// The engine's error is kept as its Terminal_Event keeps it: the
+		// connection may end before the event is pumped.
 		d.failed = true
 		d.ingress_len = 0
+
+		if d.engine_error == nil {
+			d.engine_error = fed.error
+		}
+
 		h2_driver_record(d, h2_terminal_error(fed.error))
 	}
 

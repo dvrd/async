@@ -504,6 +504,43 @@ h2_driver_feeds_read_input_before_finishing :: proc(t: ^testing.T) {
 	testing.expect(t, h2_driver_finished(&d), "a failed engine")
 }
 
+// The feed that fails the engine keeps the engine's error, so the connection
+// reports it (h2_failure_cause) without the Terminal_Event being pumped: a
+// PING on stream 1 is the peer's PROTOCOL_ERROR, never a bare Protocol_Failed.
+@(test)
+h2_driver_feed_keeps_the_engine_error_it_failed_with :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	d := new(H2_Driver)
+	defer free(d)
+	d.runtime, d.limits = &r, H2_SERVER_DEFAULT_LIMITS
+	engine := http2.Config{role = .Server, limits = d.limits, initial_stream_capacity = 8}
+	testing.expect_value(t, http2.connection_init(&d.engine, engine, {}, context.allocator), nil)
+	defer _ = http2.connection_destroy(&d.engine)
+	d.engine_ready = true
+	d.refill_at = deadline_after(&r, 0)
+
+	input := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" +
+		"\x00\x00\x00\x04\x00\x00\x00\x00\x00" +
+		"\x00\x00\x08\x06\x00\x00\x00\x00\x01" + "\x00\x00\x00\x00\x00\x00\x00\x00"
+	ingress: [128]u8
+	d.ingress, d.ingress_len = ingress[:], copy(ingress[:], input)
+
+	for _ in 0 ..< 4 {
+		if d.failed {
+			break
+		}
+
+		h2_driver_feed(d)
+	}
+
+	testing.expect(t, d.failed, "the PING on a stream failed the engine")
+	testing.expect_value(t, d.engine_error, http2.Error(http2.Error_Code.Protocol_Error))
+	failure := H2_Failure_Detail{error = d.error, engine = d.engine_error}
+	testing.expect_value(t, h2_failure_cause(failure), Error(H2_Error_Code.Protocol_Error))
+}
+
 // A refused tunnel head closes the tunnel and hands its stream's events back
 // to the role.
 @(test)

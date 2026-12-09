@@ -444,15 +444,15 @@ h2_server_ends_an_outbound_flood_its_peer_never_reads :: proc(t: ^testing.T) {
 		)
 		testing.expectf(t, retired, "requests %v, budget %v: the connection never ended", requests, budget)
 		// What ended it: the write stall for PINGs, the budget for requests
-		// it limits; with the budget off, the idle close (its GOAWAY
-		// written, no failure), or the write stall if the socket's buffers
-		// filled first, never the budget.
+		// it limits (the engine's Enhance_Your_Calm); with the budget off,
+		// the idle close (its GOAWAY written, no failure), or the write stall
+		// if the socket's buffers filled first, never the budget.
 		failure := app.failures[0]
 		switch {
 		case !requests:
 			testing.expectf(t, failure == .Deadline_Exceeded, "requests %v, budget %v: the connection ended with %v", requests, budget, failure)
 		case budget:
-			testing.expectf(t, failure == .Protocol_Failed, "requests %v, budget %v: the connection ended with %v", requests, budget, failure)
+			testing.expectf(t, failure == async.H2_Error_Code.Enhance_Your_Calm, "requests %v, budget %v: the connection ended with %v", requests, budget, failure)
 		case:
 			testing.expectf(t, failure == nil || failure == .Deadline_Exceeded, "requests %v, budget %v: the connection ended with %v", requests, budget, failure)
 		}
