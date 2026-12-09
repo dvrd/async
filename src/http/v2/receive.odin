@@ -201,9 +201,7 @@ connection_feed :: proc(c: ^Connection, src: []u8, work: u32 = 0) -> Feed_Result
 		s._send.wake = true
 	}
 
-	disposal := lifecycle_disposal_take(s)
-	c._busy = false
-	lifecycle_disposal_destroy(&disposal)
+	lifecycle_disposal_finish(c)
 
 	return result
 }
@@ -2405,7 +2403,7 @@ connection_output_advance :: proc(c: ^Connection, token: Output_Token, n: int) -
 	output._token = {}
 	output._lent = 0
 	// A borrow lends parts of at most OUTPUT_GATHER_PARTS entries.
-	done: [OUTPUT_GATHER_PARTS]Output_Disposal
+	done: [OUTPUT_GATHER_PARTS]Output_Disposal = ---
 	completed := 0
 
 	for left := n; left > 0; {

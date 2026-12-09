@@ -52,7 +52,7 @@ socket_send_once :: proc(socket: net.TCP_Socket, src: []byte) -> (int, Error) {
 
 // One sendmsg of up to WRITE_PARTS_MAX non-empty parts, in order.
 socket_send_parts_once :: proc(socket: net.TCP_Socket, parts: [][]byte) -> (int, Error) {
-	vector: [WRITE_PARTS_MAX]posix.iovec
+	vector: [WRITE_PARTS_MAX]posix.iovec = ---
 	count := 0
 
 	for part in parts {

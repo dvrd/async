@@ -118,16 +118,18 @@ lifecycle_disposal_full :: proc(s: ^Connection_State) -> bool {
 	)
 }
 
-lifecycle_disposal_take :: proc(s: ^Connection_State) -> Lifecycle_Disposal {
-	d := s._lifecycle.disposal
-	s._lifecycle.disposal = {}
-
-	return d
+// Moves what the connection deferred into d, which may be uninitialized:
+// only the lifetimes in use are copied, and only those are read again.
+lifecycle_disposal_take :: proc(s: ^Connection_State, d: ^Lifecycle_Disposal) {
+	source := &s._lifecycle.disposal
+	d.headers, d.body, d.buffer = source.headers, source.body, source.buffer
+	d.retirement, d.lifetime_count = source.retirement, source.lifetime_count
+	copy(d.lifetimes[:d.lifetime_count], source.lifetimes[:source.lifetime_count])
+	source.headers, source.body, source.buffer = {}, {}, {}
+	source.retirement, source.lifetime_count = nil, 0
 }
 
-lifecycle_disposal_destroy :: proc(owner: ^Lifecycle_Disposal) {
-	d := owner^
-	owner^ = {}
+lifecycle_disposal_destroy :: proc(d: ^Lifecycle_Disposal) {
 	owned.destroy(&d.body)
 	owned_buffer_destroy(&d.buffer)
 	_ = headers_owner_destroy(&d.headers)
@@ -136,7 +138,25 @@ lifecycle_disposal_destroy :: proc(owner: ^Lifecycle_Disposal) {
 		stream_lifetime_release(&d.lifetimes[i])
 	}
 
+	d.lifetime_count = 0
 	stream_retirement_release(&d.retirement)
+}
+
+// Ends a call on c: what the call deferred leaves the connection while it is
+// still busy and is destroyed once it is not, since a release may call back
+// into the connection.
+lifecycle_disposal_finish :: proc(c: ^Connection) {
+	s := c._state
+
+	if !lifecycle_disposal_pending(s) {
+		c._busy = false
+		return
+	}
+
+	d: Lifecycle_Disposal = ---
+	lifecycle_disposal_take(s, &d)
+	c._busy = false
+	lifecycle_disposal_destroy(&d)
 }
 
 lifecycle_defer_lifetime :: proc(s: ^Connection_State, owner: ^^Stream_Lifetime) {
@@ -180,7 +200,8 @@ lifecycle_runtime_destroy :: proc(runtime: ^Stream_Runtime) {
 }
 
 lifecycle_state_destroy :: proc(s: ^Connection_State) {
-	d := lifecycle_disposal_take(s)
+	d: Lifecycle_Disposal = ---
+	lifecycle_disposal_take(s, &d)
 	lifecycle_disposal_destroy(&d)
 }
 
@@ -1239,9 +1260,7 @@ connection_fail :: proc(c: ^Connection, code: Error_Code) -> Error {
 	}
 
 	s._send.wake = true
-	disposal := lifecycle_disposal_take(s)
-	c._busy = false
-	lifecycle_disposal_destroy(&disposal)
+	lifecycle_disposal_finish(c)
 
 	return {}
 }
@@ -1314,9 +1333,7 @@ connection_abort :: proc(c: ^Connection, cause: Error = HTTP2_Error.Closed) -> E
 	s._inbound._terminal_event_pending = true
 	s._inbound._phase = .Terminal
 	s._send.wake = true
-	d := lifecycle_disposal_take(s)
-	c._busy = false
-	lifecycle_disposal_destroy(&d)
+	lifecycle_disposal_finish(c)
 
 	return {}
 }
@@ -1658,9 +1675,7 @@ connection_lifecycle :: proc(c: ^Connection, work: u32 = 0) -> Lifecycle_Result 
 	}
 
 	result := Lifecycle_Result{ step.work_used, step.status, step.reason, step.error }
-	d := lifecycle_disposal_take(s)
-	c._busy = false
-	lifecycle_disposal_destroy(&d)
+	lifecycle_disposal_finish(c)
 
 	return result
 }

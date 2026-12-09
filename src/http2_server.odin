@@ -2230,7 +2230,7 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 
 	for !d.peer_gone && !d.write_failed {
 		// As many parts as one TCP write takes.
-		parts: [WRITE_PARTS_MAX][]u8
+		parts: [WRITE_PARTS_MAX][]u8 = ---
 		token, count := http2.connection_output_gather(&d.engine, parts[:])
 
 		if count == 0 {

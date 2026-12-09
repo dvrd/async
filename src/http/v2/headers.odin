@@ -781,9 +781,7 @@ connection_promise_decide :: proc(
 		runtime._promise.decision = .Declined
 	}
 
-	disposal := lifecycle_disposal_take(s)
-	c._busy = false
-	lifecycle_disposal_destroy(&disposal)
+	lifecycle_disposal_finish(c)
 	if error != nil {
 		return {}, error
 	}

@@ -2283,3 +2283,29 @@ h2_connection_terminal_code_is_the_code_of_its_goaway :: proc(t: ^testing.T) {
 	_, ended := connection_terminal_code(&invalid)
 	testing.expect(t, !ended, "an invalid connection")
 }
+
+// A call on the connection ends with lifecycle_disposal_finish: with nothing
+// deferred it only ends the call; what was deferred (a body chunk here) is
+// released once the connection is no longer busy, and leaves none behind.
+@(test)
+h2_lifecycle_disposal_finish_releases_what_the_call_deferred :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()) == nil)
+	defer assert(connection_destroy(&c) == nil)
+	s := c._state
+
+	c._busy = true
+	lifecycle_disposal_finish(&c)
+	testing.expect(t, !c._busy, "the call ended")
+
+	chunk, error := owned.allocate(64, rt.heap_allocator())
+	assert(error == nil)
+	buffer := Owned_Buffer{chunk = chunk}
+	c._busy = true
+	lifecycle_defer_body(s, &buffer)
+	testing.expect(t, !owned.valid(&buffer.chunk), "the disposal took the chunk")
+	testing.expect(t, lifecycle_disposal_pending(s), "the chunk waits for the call's end")
+	lifecycle_disposal_finish(&c)
+	testing.expect(t, !c._busy, "the call ended")
+	testing.expect(t, !lifecycle_disposal_pending(s), "the chunk was released")
+}
