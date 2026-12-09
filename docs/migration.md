@@ -12,7 +12,7 @@ One task drove the HTTP/3 listener, so HTTP/3 used one core whatever the runtime
 
 - With more than one listener the handler runs on each listener's task, at once, with that listener's `H3_Server`; the h3_ calls take the one the handler was given.
 - `h3_server_cancel`, and `h3_server_resume` after a shutdown, return `.Waiting` until the other listeners ended; the last one wakes the task. Call `h3_server_destroy` only after one of them returned `.Done`. `server_cancel` waits for them too.
-- **Hosts check:** a host that drives `H3_Server` itself and sets `listeners` must make its handler safe to run on several workers and wait for `.Done` before `h3_server_destroy`. Nothing changes for a host that leaves it zero. A unified `Server` on Linux now serves HTTP/3 from every worker, and its handler already ran on several; nothing to change.
+- **Hosts check:** a host that drives `H3_Server` itself and sets `listeners` must make its handler safe to run on several workers and wait for `.Done` before `h3_server_destroy`: an `on_cancel` that calls `h3_server_cancel` must return its result (`.Waiting` keeps the task until the last listener wakes it) rather than destroy the listener after the first call. Destroying it early asserts, and without asserts frees memory the other listeners still use. Nothing changes for a host that leaves it zero. A unified `Server` on Linux now serves HTTP/3 from every worker, and its handler already ran on several; nothing to change.
 
 ### Each worker has its own reactor, and a task stays on the worker it was placed on
 

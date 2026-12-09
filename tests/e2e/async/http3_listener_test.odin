@@ -80,6 +80,8 @@ H3E_App :: struct {
 	port:        int,
 	stop:        bool,
 	resumes:     int,
+	// The stops h3_server_cancel answered .Waiting.
+	cancel_waits: int,
 	ready:       sync.Sema,
 	done:        sync.Sema,
 	// What the handlers saw, read once the listener retired.
@@ -230,6 +232,7 @@ h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
 	// last one wakes this task.
 	if intrinsics.atomic_load(&app.stop) {
 		if async.h3_server_cancel(&app.listener) == .Waiting {
+			app.cancel_waits += 1
 			return .Waiting
 		}
 
@@ -817,6 +820,8 @@ h3_server_serves_from_two_listeners_on_one_port :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, intrinsics.atomic_load(&app.requests), CONNECTIONS)
 	h3e_stop(t, &app)
+	// The first cancel finds the other listener still running.
+	testing.expect(t, app.cancel_waits >= 1, "h3_server_cancel waited for the other listener")
 }
 
 // A listener nobody talks to sleeps: a handful of resumes in two seconds, not

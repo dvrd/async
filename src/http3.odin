@@ -989,8 +989,10 @@ h3_server_open_requests :: proc(l: ^H3_Server) -> int {
 // connection is told and closed (the capsule's socket first), then the
 // duplicate the task waited on. Each handler that still holds a request runs
 // once more with request.closed; the records are freed whatever it returns.
-// Returns .Done; h3_server_destroy then frees the rest. A second call does
-// nothing.
+// Returns .Done once every listener of the port has ended
+// (H3_Server_Config.listeners), and .Waiting until then: the last one to end
+// wakes the task, and a later call returns .Done. Call h3_server_destroy only
+// after .Done; with one listener the first call returns it.
 h3_server_cancel :: proc(l: ^H3_Server) -> Resume_Result {
 	if l == nil || l._self != l {
 		return .Done
