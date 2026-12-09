@@ -2280,3 +2280,32 @@ h2_server_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(h2_server_slots(s)), 0)
 	testing.expect_value(t, s._rated, 0)
 }
+
+// Within a pass the driver's deadlines are set and judged on the clock read
+// when the pass began; outside one they read the clock.
+@(test)
+h2_driver_judges_a_pass_on_its_clock :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	d: H2_Driver
+	d.runtime = &r
+	before := deadline_after(&r, 0)
+	testing.expect(t, h2_driver_now(&d).at >= before.at, "no pass: the clock is read")
+
+	d.clock = before
+	testing.expect_value(t, h2_driver_now(&d), d.clock)
+	testing.expect_value(t, h2_driver_after(&d, time.Second).at, d.clock.at + i64(time.Second))
+	testing.expect_value(t, h2_driver_after(&d, -time.Second), d.clock)
+	// A deadline the system clock passes, which the pass's clock has not.
+	later := Deadline{at = before.at + 1, epoch = r.epoch}
+	for deadline_after(&r, 0).at <= later.at {
+	}
+	testing.expect(t, !h2_driver_expired(&d, later), "judged on the pass's clock")
+	testing.expect(t, h2_driver_expired(&d, d.clock), "the pass's own time")
+	testing.expect(t, !h2_driver_expired(&d, {}), "no deadline")
+	testing.expect(t, h2_driver_expired(&d, {at = 1, epoch = r.epoch + 1}), "another runtime's")
+
+	d.clock = {}
+	testing.expect(t, h2_driver_expired(&d, later), "no pass: the clock is read")
+}

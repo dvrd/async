@@ -504,7 +504,10 @@ h2_server_resume :: proc(s: ^H2_Server) -> Resume_Result {
 	// yields, so other tasks run in between.
 	progressed := false
 
+	defer d.clock = {}
+
 	for pass in 0 ..< H2_PASSES {
+		d.clock = deadline_after(d.runtime, 0)
 		progressed = h2_server_pass(s, pass == H2_PASSES - 1)
 		intrinsics.atomic_add_explicit(&s._stats.passes, 1, .Relaxed)
 		if d.closing {
@@ -1519,6 +1522,9 @@ H2_Driver :: struct {
 	// Octets the Stream took (h2_driver_write), and the writes that took
 	// them; h2_server_stats reads them from any thread.
 	bytes_sent, writes:                         u64,
+	// The clock of the server's pass under way (h2_driver_now), zero outside
+	// one.
+	clock:                                      Deadline,
 }
 
 // A stream's received body: the engine holds the octets in the stream's
@@ -1636,10 +1642,10 @@ h2_driver_init :: proc(
 		return signal_error
 	}
 
-	now := deadline_after(d.runtime, 0)
+	now := h2_driver_after(d, 0)
 	d.refill_at = now
 	d.idle_deadline = h2_driver_idle(d)
-	d.settings_deadline = deadline_after(d.runtime, d.settings_timeout)
+	d.settings_deadline = h2_driver_after(d, d.settings_timeout)
 
 	return {}
 }
@@ -1804,6 +1810,43 @@ h2_driver_lost :: proc(d: ^H2_Driver, error: Error) {
 	h2_driver_record(d, error)
 }
 
+// The connection's clock. In a pass of the server's resume loop it is the
+// read taken when the pass began, and again after its handlers ran, so the
+// deadlines a pass sets and judges share one read of the system clock: a
+// deadline is judged late by at most the pass's own time, as the runtime's
+// timers already wait for the callback to end. Elsewhere it reads the clock.
+h2_driver_now :: proc(d: ^H2_Driver) -> Deadline {
+	if d.clock != {} {
+		return d.clock
+	}
+
+	return deadline_after(d.runtime, 0)
+}
+
+// The deadline duration after h2_driver_now, as deadline_after makes it.
+h2_driver_after :: proc(d: ^H2_Driver, duration: time.Duration) -> Deadline {
+	now := h2_driver_now(d)
+
+	if duration <= 0 {
+		return now
+	}
+
+	return { at = now.at + min(i64(duration), max(i64) - now.at), epoch = now.epoch }
+}
+
+// Whether deadline passed by h2_driver_now, as deadline_expired judges it.
+h2_driver_expired :: proc(d: ^H2_Driver, deadline: Deadline) -> bool {
+	if deadline == {} {
+		return false
+	}
+
+	if d.runtime == nil || deadline.epoch != d.runtime.epoch {
+		return true
+	}
+
+	return h2_driver_now(d).at >= deadline.at
+}
+
 // Remembers a finished stream for connection_reap (Saba 237-253).
 h2_driver_remember :: proc(d: ^H2_Driver, handle: http2.Stream_Handle) {
 	if handle.stream_id == 0 {
@@ -1935,7 +1978,7 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 		return false
 	}
 
-	now := deadline_after(d.runtime, 0)
+	now := h2_driver_after(d, 0)
 
 	if elapsed := now.at - d.refill_at.at; elapsed >= i64(time.Second) {
 		seconds := elapsed / i64(time.Second)
@@ -2000,7 +2043,7 @@ h2_driver_frame_progress :: proc(d: ^H2_Driver) {
 	if !progress.receiving || d.settings_timeout <= 0 {
 		d.frame_deadline = {}
 	} else if d.frame_deadline == {} || progress.frames != d.frames_seen {
-		d.frame_deadline = deadline_after(d.runtime, d.settings_timeout)
+		d.frame_deadline = h2_driver_after(d, d.settings_timeout)
 	}
 
 	d.frames_seen = progress.frames
@@ -2250,8 +2293,8 @@ h2_driver_stall_begin :: proc(d: ^H2_Driver) {
 	}
 
 	http.rate_begin(&d.stall, 0, 0)
-	http.rate_tick(&d.stall, deadline_after(d.runtime, 0).at, true)
-	d.write_deadline = deadline_after(d.runtime, min(d.close_timeout, http.RATE_TICK))
+	http.rate_tick(&d.stall, h2_driver_after(d, 0).at, true)
+	d.write_deadline = h2_driver_after(d, min(d.close_timeout, http.RATE_TICK))
 }
 
 // A write went through, or nothing waits to be written: the write stall ends.
@@ -2265,11 +2308,11 @@ h2_driver_stall_end :: proc(d: ^H2_Driver) {
 // not running goes first and ends the stall, and only a write the Stream
 // still refuses can cut the connection. True on a state change.
 h2_driver_write_stall :: proc(d: ^H2_Driver) -> bool {
-	if d.write_deadline == {} || d.peer_gone || !deadline_expired(d.runtime, d.write_deadline) {
+	if d.write_deadline == {} || d.peer_gone || !h2_driver_expired(d, d.write_deadline) {
 		return false
 	}
 
-	http.rate_tick(&d.stall, deadline_after(d.runtime, 0).at, true)
+	http.rate_tick(&d.stall, h2_driver_after(d, 0).at, true)
 	stalled := d.stall.charged
 
 	if stalled >= d.close_timeout {
@@ -2278,7 +2321,7 @@ h2_driver_write_stall :: proc(d: ^H2_Driver) -> bool {
 		return true
 	}
 
-	d.write_deadline = deadline_after(d.runtime, min(d.close_timeout - stalled, http.RATE_TICK))
+	d.write_deadline = h2_driver_after(d, min(d.close_timeout - stalled, http.RATE_TICK))
 
 	return false
 }
@@ -2321,7 +2364,7 @@ h2_driver_output_rate :: proc(d: ^H2_Driver) -> bool {
 	}
 
 	if next := http.rate_next(d.output, now); next != 0 {
-		d.output_check = deadline_after(d.runtime, time.Duration(next - now))
+		d.output_check = h2_driver_after(d, time.Duration(next - now))
 	}
 
 	return false
@@ -2331,7 +2374,7 @@ h2_driver_output_rate :: proc(d: ^H2_Driver) -> bool {
 // the gate as it stands: the Stream refuses output that holds a frame of a
 // stream keeping the rule. Returns the clock.
 h2_driver_output_tick :: proc(d: ^H2_Driver) -> i64 {
-	now := deadline_after(d.runtime, 0).at
+	now := h2_driver_after(d, 0).at
 	http.rate_tick(&d.output, now, d.output_blocked && d.output_charged)
 	return now
 }
@@ -2350,7 +2393,7 @@ h2_driver_write_lost :: proc(d: ^H2_Driver, error: Error) {
 	d.write_failed, d.transport_failed = true, true
 	h2_driver_record(d, error)
 	if d.close_deadline == {} {
-		d.close_deadline = deadline_after(d.runtime, d.close_timeout)
+		d.close_deadline = h2_driver_after(d, d.close_timeout)
 	}
 }
 
@@ -2374,7 +2417,7 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 
 		if ok && stats.local_settings_pending == 0 {
 			d.settings_deadline = {}
-		} else if deadline_expired(d.runtime, d.settings_deadline) {
+		} else if h2_driver_expired(d, d.settings_deadline) {
 			d.settings_deadline = {}
 			h2_driver_record(d, .Deadline_Exceeded)
 			if http2.connection_fail(&d.engine, .Settings_Timeout) == nil {
@@ -2385,14 +2428,14 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 
 	if d.close_deadline == {} &&
 	   !streams &&
-	   (d.shutdown || d.failed || deadline_expired(d.runtime, d.idle_deadline)) {
-		d.close_deadline = deadline_after(d.runtime, d.close_timeout)
+	   (d.shutdown || d.failed || h2_driver_expired(d, d.idle_deadline)) {
+		d.close_deadline = h2_driver_after(d, d.close_timeout)
 		progress = true
 	}
 
 	if d.close_deadline != {} {
 		h2_driver_shutdown(d)
-		if !d.peer_gone && deadline_expired(d.runtime, d.close_deadline) {
+		if !d.peer_gone && h2_driver_expired(d, d.close_deadline) {
 			// The peer neither read the GOAWAY nor closed.
 			d.peer_gone = true
 			h2_driver_record(d, .Deadline_Exceeded)
@@ -2400,7 +2443,7 @@ h2_driver_deadlines :: proc(d: ^H2_Driver) -> bool {
 		}
 	}
 
-	if d.frame_deadline != {} && !d.peer_gone && deadline_expired(d.runtime, d.frame_deadline) {
+	if d.frame_deadline != {} && !d.peer_gone && h2_driver_expired(d, d.frame_deadline) {
 		// The peer began a frame or a header block and did not finish it in
 		// settings_timeout: a trickle, whatever streams are open.
 		d.frame_deadline = {}
@@ -2479,7 +2522,7 @@ h2_driver_tunnels :: proc(d: ^H2_Driver) -> bool {
 			continue
 		}
 
-		if state.wake_at != {} && deadline_expired(d.runtime, state.wake_at) {
+		if state.wake_at != {} && h2_driver_expired(d, state.wake_at) {
 			state.wake_at = {}
 			state.dirty = true
 		}
@@ -2637,7 +2680,7 @@ h2_driver_next_deadline :: proc(d: ^H2_Driver) -> Deadline {
 
 // Sets a tunnel's wake. A deadline already past marks it for the next pass.
 h2_tunnel_wake_set :: proc(state: ^H2_Tunnel_State, deadline: Deadline) {
-	if deadline != {} && deadline_expired(state.driver.runtime, deadline) {
+	if deadline != {} && h2_driver_expired(state.driver, deadline) {
 		state.wake_at = {}
 		state.dirty = true
 		return
@@ -2652,7 +2695,7 @@ h2_driver_idle :: proc(d: ^H2_Driver) -> Deadline {
 		return {}
 	}
 
-	return deadline_after(d.runtime, d.idle_timeout)
+	return h2_driver_after(d, d.idle_timeout)
 }
 
 // The earlier of two deadlines; zero is none.
@@ -3712,10 +3755,10 @@ h2_server_stream_deadline :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Deadl
 		return {}
 	}
 
-	r := s._driver.runtime
+	d := &s._driver
 
 	if !st.input.end && st.exchange == nil && !st.head_sent {
-		return deadline_after(r, s._config.body_timeout)
+		return h2_driver_after(d, s._config.body_timeout)
 	}
 
 	if st.deadline_set {
@@ -3723,10 +3766,10 @@ h2_server_stream_deadline :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Deadl
 	}
 
 	if st.head_sent || st.answered {
-		return deadline_after(r, s._config.response_idle_timeout)
+		return h2_driver_after(d, s._config.response_idle_timeout)
 	}
 
-	return deadline_after(r, s._config.response_timeout)
+	return h2_driver_after(d, s._config.response_timeout)
 }
 
 // Marks a request closed: the handler runs once more and returns .Done. The
@@ -3858,9 +3901,17 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 	}
 
 	// The handlers' time is the server's, never the client's: the rate
-	// accounts are ticked up to their start and skip what they take.
+	// accounts are ticked up to their start and skip what they take, on a
+	// clock read after them when one ran.
 	h2_server_rate_accounts(s, false)
-	defer h2_server_rate_accounts(s, true)
+	defer {
+		if progress && s._driver.clock != {} {
+			s._driver.clock = deadline_after(s._driver.runtime, 0)
+		}
+
+		h2_server_rate_accounts(s, true)
+	}
+
 	start := s._cursor
 	s._cursor = (s._cursor + 1) % count
 
@@ -4006,7 +4057,7 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 		if st.deadline != {} &&
 		   st.deadline != st.deadline_checked &&
 		   !fixed &&
-		   deadline_expired(d.runtime, st.deadline) {
+		   h2_driver_expired(d, st.deadline) {
 			// Input before timers, as nginx orders them: a deadline that
 			// passed while the task was not running, when the client's
 			// credit or body may already have come, is judged once more on
@@ -4027,7 +4078,7 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 
 		if !rechecked &&
 		   st.deadline != {} &&
-		   deadline_expired(d.runtime, st.deadline) &&
+		   h2_driver_expired(d, st.deadline) &&
 		   !st.input.end &&
 		   st.exchange == nil &&
 		   !st.head_sent &&
@@ -4044,7 +4095,7 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 			progress = true
 		}
 
-		if !rechecked && st.deadline != {} && deadline_expired(d.runtime, st.deadline) ||
+		if !rechecked && st.deadline != {} && h2_driver_expired(d, st.deadline) ||
 		   !h2_server_body_rate(s, st) {
 			_ = http2.connection_reset(&d.engine, st.handle, .Cancel)
 			st.reason = .Deadline_Exceeded
@@ -4603,7 +4654,7 @@ h2_server_check_shutdown :: proc(s: ^H2_Server) -> bool {
 		}
 	}
 
-	aged := s._aged_at != {} && deadline_expired(d.runtime, s._aged_at)
+	aged := s._aged_at != {} && h2_driver_expired(d, s._aged_at)
 
 	if !s._draining {
 		if !s._stop_seen && !aged {
@@ -4624,7 +4675,7 @@ h2_server_check_shutdown :: proc(s: ^H2_Server) -> bool {
 	}
 
 	h2_driver_shutdown(d, barrier = s._stop_seen)
-	if s._drain != {} && deadline_expired(d.runtime, s._drain) {
+	if s._drain != {} && h2_driver_expired(d, s._drain) {
 		s._drain = {}
 		h2_server_close_all(s, .Host_Cancelled)
 		return true
@@ -4647,7 +4698,7 @@ h2_server_close_step :: proc(s: ^H2_Server) -> (result: Resume_Result, finished:
 			deadline := d.close_deadline
 
 			if deadline == {} {
-				deadline = deadline_after(d.runtime, d.close_timeout)
+				deadline = h2_driver_after(d, d.close_timeout)
 				d.close_deadline = deadline
 			}
 
@@ -4691,7 +4742,7 @@ h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 // as HTTP/1.1's h1_transfer_resume keeps it out.
 h2_server_rate_accounts :: proc(s: ^H2_Server, skip: bool) {
 	d := &s._driver
-	now := deadline_after(d.runtime, 0).at
+	now := h2_driver_after(d, 0).at
 
 	if skip {
 		http.rate_skip(&d.output, now)
@@ -4765,7 +4816,7 @@ h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 		!st.expects_continue &&
 		receive.window >= stream_room &&
 		receive.connection_window >= connection_room
-	now := deadline_after(d.runtime, 0).at
+	now := h2_driver_after(d, 0).at
 	http.rate_tick(&st.rate, now, room)
 	http.rate_pay(&st.rate, st.received - st.rate_received)
 	st.rate_received = st.received
@@ -4774,7 +4825,7 @@ h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 	}
 
 	if next := http.rate_next(st.rate, now); next != 0 {
-		st.rate_check = deadline_after(d.runtime, time.Duration(next - now))
+		st.rate_check = h2_driver_after(d, time.Duration(next - now))
 	}
 
 	return true

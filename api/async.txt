@@ -1577,6 +1577,7 @@ internal	H2_Driver.write_failed	field	bool
 internal	H2_Driver.peer_goaway	field	bool
 internal	H2_Driver.bytes_sent	field	u64
 internal	H2_Driver.writes	field	u64
+internal	H2_Driver.clock	field	Deadline
 internal	H2_Driver_Config	struct	struct
 internal	H2_Driver_Config.role	field	http2.Role
 internal	H2_Driver_Config.limits	field	H2_Limits
@@ -3330,10 +3331,12 @@ internal	h2_client_shutdown	proc	proc(c: ^H2_Client, deadline: Deadline) -> Erro
 internal	h2_client_tunnel_changed	proc	proc(owner: rawptr, state: ^H2_Tunnel_State)
 internal	h2_client_valid	proc	proc(c: ^H2_Client) -> bool
 internal	h2_driver_abortive	proc	proc(d: ^H2_Driver) -> bool
+internal	h2_driver_after	proc	proc(d: ^H2_Driver, duration: time.Duration) -> Deadline
 internal	h2_driver_deadlines	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_destroy	proc	proc(d: ^H2_Driver)
 internal	h2_driver_engine	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_event_tunnel	proc	proc(d: ^H2_Driver, payload: http2.Event_Payload) -> ^H2_Tunnel_State
+internal	h2_driver_expired	proc	proc(d: ^H2_Driver, deadline: Deadline) -> bool
 internal	h2_driver_fatal	proc	proc(error: http2.Error) -> bool
 internal	h2_driver_feed	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_finished	proc	proc(d: ^H2_Driver) -> bool
@@ -3344,6 +3347,7 @@ internal	h2_driver_idle	proc	proc(d: ^H2_Driver) -> Deadline
 internal	h2_driver_init	proc	proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_Driver_Config, hooks: H2_Driver_Hooks) -> Error
 internal	h2_driver_lost	proc	proc(d: ^H2_Driver, error: Error)
 internal	h2_driver_next_deadline	proc	proc(d: ^H2_Driver) -> Deadline
+internal	h2_driver_now	proc	proc(d: ^H2_Driver) -> Deadline
 internal	h2_driver_output_full	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_output_pending	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_output_rate	proc	proc(d: ^H2_Driver) -> bool
