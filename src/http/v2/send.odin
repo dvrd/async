@@ -1572,16 +1572,15 @@ connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stre
 		data_sent = runtime._send.framed,
 	}
 
-	if pool, valid := send_pool_stats(s._send._pool); valid {
+	if pool := s._send._pool; pool != nil {
 		streams, _ := stream_map_stats(&s._streams)
 		chunk := s._config.limits.frame_payload_bytes
 		wanted := streams.active + 1
+		chunks, bytes := send_pool_held(pool)
+		chunk_limit := len(pool.records)
 		result.lookahead =
-			pool.retained_chunks + wanted <= pool.chunk_limit &&
-			pool.retained_bytes <= pool.byte_limit - wanted * chunk
-		result.room =
-			pool.retained_chunks < pool.chunk_limit &&
-			pool.retained_bytes <= pool.byte_limit - chunk
+			chunks + wanted <= chunk_limit && bytes <= pool.byte_limit - wanted * chunk
+		result.room = chunks < chunk_limit && bytes <= pool.byte_limit - chunk
 	}
 
 	result.frames = runtime._output_frames

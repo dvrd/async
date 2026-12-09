@@ -2976,6 +2976,16 @@ send_pool_stats :: proc(pool: ^Send_Pool) -> (Send_Stats, bool) {
 	return stats, true
 }
 
+// The chunks and bytes the pool holds, read without its mutex: each is
+// changed under the mutex but also atomically, so a reader on the owner's
+// thread sees each whole, though a chunk another thread gives back meanwhile
+// may show in one and not yet in the other. send_pool_submit judges the room
+// again under the mutex; this is for the producer's hint
+// (connection_stream_output).
+send_pool_held :: proc(pool: ^Send_Pool) -> (chunks, bytes: int) {
+	return sync.atomic_load(&pool.used), sync.atomic_load(&pool.bytes)
+}
+
 send_pool_submit :: proc(
 	pool: ^Send_Pool,
 	queue: ^Owned_Queue,
@@ -3005,8 +3015,8 @@ send_pool_submit :: proc(
 	index := pool.free_head
 	record := &pool.records[index]
 	pool.free_head = record.next
-	pool.used += 1
-	pool.bytes += len(source.storage)
+	sync.atomic_add(&pool.used, 1)
+	sync.atomic_add(&pool.bytes, len(source.storage))
 	pool.references += 1
 	record.state = .Reserved
 	record.bytes = len(source.storage)
@@ -3017,8 +3027,8 @@ send_pool_submit :: proc(
 	error = owned_queue_submit(queue, source, backing)
 	if error != nil {
 		sync.mutex_lock(&pool.mu)
-		pool.used -= 1
-		pool.bytes -= record.bytes
+		sync.atomic_sub(&pool.used, 1)
+		sync.atomic_sub(&pool.bytes, record.bytes)
 		record.bytes = 0
 		record.lifetime = nil
 		record.state = .Free
@@ -3069,8 +3079,8 @@ send_record_dispose :: proc(storage: []u8, data: rawptr) {
 	// alive and aggregate bytes reserved until this physical callback returns.
 	owned_buffer_destroy(&original)
 	sync.mutex_lock(&pool.mu)
-	pool.bytes -= count
-	pool.used -= 1
+	sync.atomic_sub(&pool.bytes, count)
+	sync.atomic_sub(&pool.used, 1)
 	index := int(
 		(uintptr(record) - uintptr(raw_data(pool.records))) / uintptr(size_of(Send_Record)),
 	)

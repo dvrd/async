@@ -2309,3 +2309,31 @@ h2_lifecycle_disposal_finish_releases_what_the_call_deferred :: proc(t: ^testing
 	testing.expect(t, !c._busy, "the call ended")
 	testing.expect(t, !lifecycle_disposal_pending(s), "the chunk was released")
 }
+
+// send_pool_held reads, without the pool's mutex, the chunks and bytes
+// send_pool_stats reads under it: a chunk submitted counts in both, and a
+// chunk written and given back leaves both.
+@(test)
+h2_send_pool_held_follows_the_pool :: proc(t: ^testing.T) {
+	c: Connection
+	stream := test_gather_start(t, &c, 40000, rt.heap_allocator())
+	pool := c._state._send._pool
+	chunks, bytes := send_pool_held(pool)
+	testing.expect(t, chunks == 0 && bytes == 0)
+	source, allocation := owned_send_fixture(40000)
+	assert(allocation)
+	assert(connection_send_data(&c, stream, &source, true) == nil)
+	stats, _ := send_pool_stats(pool)
+	chunks, bytes = send_pool_held(pool)
+	testing.expect_value(t, chunks, 1)
+	testing.expect_value(t, chunks, stats.retained_chunks)
+	testing.expect_value(t, bytes, stats.retained_bytes)
+	testing.expect(t, bytes >= 40000, "the chunk's bytes")
+	assert(connection_flush(&c, 1 << 20).error == nil)
+	tape := new(Test_Send_Tape, rt.heap_allocator())
+	defer free(tape, rt.heap_allocator())
+	test_gather_output(t, &c, tape, {0})
+	chunks, bytes = send_pool_held(pool)
+	testing.expect(t, chunks == 0 && bytes == 0)
+	assert(connection_destroy(&c) == nil)
+}
