@@ -956,13 +956,15 @@ readable_ids_lists_what_next_readable_gives :: proc(t: ^testing.T) {
 	testing.expect(t, find_buf(c, 4) == nil && find_buf(c, 40) != nil, "4 released")
 }
 
-// bit_bytes walks a bit range a byte at a time with the mask of the range's
-// bits in each byte.
+// bit_bytes walks a bit range in pieces: a whole word where the range
+// covers one from a byte boundary, else a byte, each with the mask of the
+// range's bits in it.
 @(test)
-bit_bytes_masks_each_touched_byte :: proc(t: ^testing.T) {
+bit_bytes_masks_each_touched_piece :: proc(t: ^testing.T) {
 	Want :: struct {
-		k:    int,
-		mask: u8,
+		k:     int,
+		mask:  u64,
+		width: int,
 	}
 
 	cases := [?]struct {
@@ -970,19 +972,21 @@ bit_bytes_masks_each_touched_byte :: proc(t: ^testing.T) {
 		want:      []Want,
 	} {
 		{0, 0, {}},
-		{0, 8, {{0, 0xff}}},
-		{3, 2, {{0, 0x18}}},
-		{5, 12, {{0, 0xe0}, {1, 0xff}, {2, 0x01}}},
-		{16, 9, {{2, 0xff}, {3, 0x01}}},
+		{0, 8, {{0, 0xff, 1}}},
+		{3, 2, {{0, 0x18, 1}}},
+		{5, 12, {{0, 0xe0, 1}, {1, 0xff, 1}, {2, 0x01, 1}}},
+		{16, 9, {{2, 0xff, 1}, {3, 0x01, 1}}},
+		{8, 64, {{1, max(u64), 8}}},
+		{4, 140, {{0, 0xf0, 1}, {1, max(u64), 8}, {9, max(u64), 8}, {17, 0xff, 1}}},
 	}
 
 	for c in cases {
 		span := bit_bytes(c.at, c.count)
 		got := 0
 
-		for k, mask in bit_bytes_next(&span) {
-			ok := got < len(c.want) && c.want[got] == {k, mask}
-			testing.expectf(t, ok, "[%d, +%d) step %d: %d %x", c.at, c.count, got, k, mask)
+		for k, mask, width in bit_bytes_next(&span) {
+			ok := got < len(c.want) && c.want[got] == {k, mask, width}
+			testing.expectf(t, ok, "[%d, +%d) step %d: %d %x %d", c.at, c.count, got, k, mask, width)
 			got += 1
 		}
 
@@ -1049,6 +1053,21 @@ window_bitmaps_agree_with_a_byte_model :: proc(t: ^testing.T) {
 
 			win_retry(c, b, off, n)
 		}
+	}
+
+	// win_run counts the leading bits equal to value.
+	for _ in 0 ..< 2000 {
+		at := rand.int_max(SPAN)
+		n := rand.int_max(SPAN - at + 1)
+		value := rand.int_max(2) == 0
+		want := 0
+
+		for want < n && present[at + want] == value {
+			want += 1
+		}
+
+		got := win_run(c, b, .Recv, PRESENT, u64(BASE + at), n, value)
+		testing.expectf(t, got == want, "run [%d, +%d) of %v: %d, not %d", at, n, value, got, want)
 	}
 
 	for i in 0 ..< SPAN {

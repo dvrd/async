@@ -1730,20 +1730,18 @@ win_run :: proc(
 		}
 
 		bits := win_bitmap(c, block, which)
-		whole: u8 = 0xff if value else 0
-		for i := 0; i < count; {
-			bit := at + i
+		span := bit_bytes(at, count)
 
-			if bit & 7 == 0 && count - i >= 8 && bits[bit >> 3] == whole {
-				i += 8
-				continue
+		for k, mask, width in bit_bytes_next(&span) {
+			v := bits_load(bits, k, width)
+			// The range's bits that are not value.
+			differ := (~v if value else v) & mask
+
+			if differ != 0 {
+				bit := k * 8 + int(intrinsics.count_trailing_zeros(differ))
+
+				return done + bit - at
 			}
-
-			if (bits[bit >> 3] & (1 << uint(bit & 7)) != 0) != value {
-				return done + i
-			}
-
-			i += 1
 		}
 
 		done += count
@@ -1783,13 +1781,15 @@ win_set :: proc(
 
 			span := bit_bytes(at, count)
 
-			for k, mask in bit_bytes_next(&span) {
+			for k, mask, width in bit_bytes_next(&span) {
+				v := bits_load(bits, k, width)
+
 				if value {
-					changed += int(intrinsics.count_ones(~bits[k] & mask))
-					bits[k] |= mask
+					changed += int(intrinsics.count_ones(~v & mask))
+					bits_store(bits, k, width, v | mask)
 				} else {
-					changed += int(intrinsics.count_ones(bits[k] & mask))
-					bits[k] &~= mask
+					changed += int(intrinsics.count_ones(v & mask))
+					bits_store(bits, k, width, v &~ mask)
 				}
 			}
 		}
@@ -1800,12 +1800,16 @@ win_set :: proc(
 	return changed
 }
 
-// The bytes of a bitmap that bits [at, at + count) touch, each with the mask
-// of those bits in it, for a loop that works a byte at a time:
-// span := bit_bytes(at, count); for k, mask in bit_bytes_next(&span).
+// The pieces of a bitmap that bits [at, at + count) touch, for a loop that
+// works a piece at a time: span := bit_bytes(at, count); for k, mask, width
+// in bit_bytes_next(&span). A piece is width bytes from byte k (eight bytes
+// where whole words of the range are, else one), with mask the range's bits
+// in it, read and written with bits_load and bits_store.
 Bit_Bytes :: struct {
 	at, end: int,
 }
+
+#assert(ODIN_ENDIAN == .Little)
 
 bit_bytes :: proc(at, count: int) -> Bit_Bytes {
 	assert(at >= 0 && count >= 0)
@@ -1813,18 +1817,41 @@ bit_bytes :: proc(at, count: int) -> Bit_Bytes {
 	return { at = at, end = at + count }
 }
 
-bit_bytes_next :: proc(it: ^Bit_Bytes) -> (k: int, mask: u8, ok: bool) {
+bit_bytes_next :: proc(it: ^Bit_Bytes) -> (k: int, mask: u64, width: int, ok: bool) {
 	if it.at >= it.end {
 		return
 	}
 
+	k = it.at >> 3
+
+	if it.at & 7 == 0 && it.end - it.at >= 64 {
+		it.at += 64
+		return k, max(u64), 8, true
+	}
+
 	low := it.at & 7
 	high := min(8, low + it.end - it.at)
-	k = it.at >> 3
-	mask = u8((u16(1) << uint(high)) - 1) &~ u8((u16(1) << uint(low)) - 1)
+	mask = ((u64(1) << uint(high)) - 1) &~ ((u64(1) << uint(low)) - 1)
 	it.at += high - low
 
-	return k, mask, true
+	return k, mask, 1, true
+}
+
+bits_load :: proc(bits: []u8, k, width: int) -> u64 {
+	if width == 8 {
+		return intrinsics.unaligned_load((^u64)(&bits[k:k + 8][0]))
+	}
+
+	return u64(bits[k])
+}
+
+bits_store :: proc(bits: []u8, k, width: int, v: u64) {
+	if width == 8 {
+		intrinsics.unaligned_store((^u64)(&bits[k:k + 8][0]), v)
+		return
+	}
+
+	bits[k] = u8(v)
 }
 
 // Marks the unacknowledged bytes of [off, off+n) for retransmission.
@@ -1840,11 +1867,11 @@ win_retry :: proc(c: ^Connection, b: ^Buf, off: u64, n: int) {
 
 			span := bit_bytes(at, count)
 
-			for k, mask in bit_bytes_next(&span) {
-				unacked := ~acked[k] & mask
+			for k, mask, width in bit_bytes_next(&span) {
+				unacked := ~bits_load(acked, k, width) & mask
 
 				if unacked != 0 {
-					retry[k] |= unacked
+					bits_store(retry, k, width, bits_load(retry, k, width) | unacked)
 					b.retry_pending = true
 				}
 			}
@@ -1867,11 +1894,15 @@ win_ack :: proc(c: ^Connection, b: ^Buf, off: u64, n: int) -> int {
 
 			span := bit_bytes(at, count)
 
-			for k, mask in bit_bytes_next(&span) {
-				newly := ~acked[k] & mask
-				acked[k] |= newly
-				retry[k] &~= newly
-				fresh += int(intrinsics.count_ones(newly))
+			for k, mask, width in bit_bytes_next(&span) {
+				old := bits_load(acked, k, width)
+				newly := ~old & mask
+
+				if newly != 0 {
+					bits_store(acked, k, width, old | newly)
+					bits_store(retry, k, width, bits_load(retry, k, width) &~ newly)
+					fresh += int(intrinsics.count_ones(newly))
+				}
 			}
 		}
 
