@@ -12,7 +12,8 @@ package main
 //                        One GET of URL through the root Client over
 //                        cleartext HTTP/2 with prior knowledge, for h2spec's
 //                        client mode (h2specd), which runs it once per case.
-//                        It reads the response, shuts the client down and
+//                        It reads the response, keeps the connection until
+//                        the exchange's deadline, shuts the client down and
 //                        exits 0 whatever the server did.
 //
 // For h2 and ws, ADDRESS is an IPv4 address; the port is picked. The program
@@ -196,6 +197,9 @@ Fetch :: struct {
 	request:  async.HTTP_Request,
 	host:     string,
 	port:     int,
+	// The exchange's deadline; once the response ended, the client keeps the
+	// connection until then.
+	deadline:   async.Deadline,
 	begun:      bool,
 	exchanging: bool,
 	headed:     bool,
@@ -206,7 +210,14 @@ Fetch :: struct {
 }
 
 // h2specd waits three seconds for the client to exit: the exchange and the
-// shutdown together stay well inside that.
+// shutdown together stay well inside that. A response that ended does not end
+// the connection: h2specd may send more after it and judge the answer
+// (client/6.10/1 sends a PING after a response that ended with its header
+// block and expects the ACK). A client that shut down at once raced those
+// frames: it closed with the PING unread whenever the PING missed the read
+// that ended the response, as h2specd's own close does once the case is
+// judged (GOAWAY, then the close a second later). So the client keeps the
+// connection until FETCH_DEADLINE and shuts down then.
 FETCH_DEADLINE :: 1500 * time.Millisecond
 FETCH_SHUTDOWN :: 500 * time.Millisecond
 
@@ -221,8 +232,8 @@ fetch_resume :: proc(data: rawptr) -> async.Resume_Result {
 		if f.error = async.client_begin(&f.client, &f.task, config); f.error != nil {
 			return .Done
 		}
-		deadline := async.deadline_after(f.runtime, FETCH_DEADLINE)
-		f.error = async.client_exchange_begin(&f.client, &f.exchange, &f.request, -1, {deadline = deadline})
+		f.deadline = async.deadline_after(f.runtime, FETCH_DEADLINE)
+		f.error = async.client_exchange_begin(&f.client, &f.exchange, &f.request, -1, {deadline = f.deadline})
 		f.exchanging = f.error == nil
 		f.ended = !f.exchanging
 	}
@@ -250,6 +261,12 @@ fetch_resume :: proc(data: rawptr) -> async.Resume_Result {
 			f.error = error
 		}
 		f.ended = true
+	}
+	if !f.shut && f.error == nil && !async.deadline_expired(f.runtime, f.deadline) {
+		if async.sleep_until_earlier(f.runtime, f.deadline) == nil {
+			return .Yield
+		}
+		return async.client_resume(&f.client)
 	}
 	if !f.shut {
 		f.shut = true
