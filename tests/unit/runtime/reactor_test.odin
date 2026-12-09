@@ -380,7 +380,7 @@ prepare_task_locks_only_for_an_armed_task :: proc(t: ^testing.T) {
 	testing.expect_value(t, slot.waiting, Directions{})
 	testing.expect(t, !reactor_task_armed(&r.reactor, &task))
 	set_wait_locked(&r.reactor, slot, {.Read}, 0)
-	testing.expect(t, reactor_publish_locked(&r.reactor, slot, {.Read}))
+	testing.expect(t, reactor_publish_locked(&r.reactor, slot, {directions = {.Read}}))
 	testing.expect_value(t, task.io_waiting, u32(0))
 	clear_wait_locked(&r.reactor, slot)
 	testing.expect_value(t, task.io_waiting, u32(0))

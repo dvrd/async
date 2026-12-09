@@ -273,9 +273,8 @@ socket_wait :: proc(
 	slot, _, err := lookup_socket_locked(socket)
 
 	if err == nil {
-		if found_empty && direction in slot.probing {
-			slot.ready -= { direction }
-			slot.drained += { direction }
+		if found_empty {
+			drain_locked(slot, direction)
 		}
 
 		err, interrupt = socket_wait_locked(&r.reactor, slot, direction, deadline.at, now)
@@ -291,6 +290,33 @@ socket_wait :: proc(
 	}
 
 	return err
+}
+
+// A stream read shorter than its buffer emptied the socket: the kernel copies
+// until the receive queue is empty. As after EAGAIN, the readiness recorded
+// before the read began is spent and the direction drained, so the next read
+// waits without the system call that would only find the socket empty. Not
+// once the peer ended its side: the queue is empty but the end is still to be
+// read, and its edge came already.
+read_emptied :: proc(socket: Socket) {
+	r := socket._runtime
+	sync.lock(&r.reactor.mu)
+	defer sync.unlock(&r.reactor.mu)
+	slot, _, err := lookup_socket_locked(socket)
+	assert(err == nil, "the reading task's socket stays open through its read")
+	if !slot.closed {
+		drain_locked(slot, .Read)
+	}
+}
+
+// Under mu, after an operation of direction found the socket empty: unless an
+// event of direction came since the operation began, the readiness recorded
+// before it is spent and the direction is drained.
+drain_locked :: proc(slot: ^Waiter, direction: Direction) {
+	if direction in slot.probing {
+		slot.ready -= { direction }
+		slot.drained += { direction }
+	}
 }
 
 // Under mu: arms slot's wait for direction until deadline_ns (reactor_wait_locked,
@@ -391,6 +417,10 @@ read :: proc(socket: Socket, dst: []byte, deadline: Deadline = {}) -> (int, Erro
 
 		if n == 0 {
 			return 0, .EOF
+		}
+
+		if n < len(dst) {
+			read_emptied(socket)
 		}
 
 		return n, {}

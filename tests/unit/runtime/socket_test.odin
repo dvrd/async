@@ -400,7 +400,7 @@ operation_wait_spends_readiness_recorded_before_the_operation :: proc(t: ^testin
 	testing.expect_value(t, f.slot.drained, Directions{.Read})
 	testing.expect_value(t, f.slot.waiting, Directions{.Read})
 	// An event while the operation ran: published, it clears probing.
-	testing.expect(t, reactor_publish_locked(&f.r.reactor, f.slot, {.Read}))
+	testing.expect(t, reactor_publish_locked(&f.r.reactor, f.slot, {directions = {.Read}}))
 	testing.expect_value(t, f.slot.waiting, Directions{})
 	testing.expect_value(t, f.slot.drained, Directions{})
 	testing.expect_value(t, f.slot.probing, Directions{})
@@ -414,6 +414,27 @@ operation_wait_spends_readiness_recorded_before_the_operation :: proc(t: ^testin
 	testing.expect_value(t, wait_socket(f.live, .Read, {}), .Pending)
 	testing.expect_value(t, f.slot.drained, Directions{})
 	// An event of the other direction leaves a waiting read alone.
-	testing.expect(t, !reactor_publish_locked(&f.r.reactor, f.slot, {.Write}))
+	testing.expect(t, !reactor_publish_locked(&f.r.reactor, f.slot, {directions = {.Write}}))
 	testing.expect_value(t, f.slot.waiting, Directions{.Read})
+}
+
+// A short read drains the direction like EAGAIN, unless an event reported
+// the read side ended: its end is still to be read, and its edge came.
+@(test)
+a_short_read_drains_until_the_peer_ended_its_side :: proc(t: ^testing.T) {
+	f: Slot_Fixture
+	slot_fixture_init(&f)
+	defer slot_fixture_destroy(&f)
+	f.slot.ready = {.Read}
+	f.slot.probing = {.Read}
+	read_emptied(f.live)
+	testing.expect_value(t, f.slot.drained, Directions{.Read})
+	testing.expect_value(t, f.slot.ready, Directions{})
+	testing.expect(t, !reactor_publish_locked(&f.r.reactor, f.slot, {directions = {.Read}, closed = true}))
+	testing.expect(t, f.slot.closed)
+	testing.expect_value(t, f.slot.drained, Directions{})
+	f.slot.probing = {.Read}
+	read_emptied(f.live)
+	testing.expect_value(t, f.slot.drained, Directions{})
+	testing.expect_value(t, f.slot.ready, Directions{.Read})
 }

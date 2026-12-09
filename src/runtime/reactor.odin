@@ -36,6 +36,9 @@ Waiter :: struct {
 	// socket (probing), and one found the socket empty (drained), so the next
 	// one waits without a system call (operation_socket, operation_wait).
 	probing, drained:                 Directions,
+	// An event reported the read side ended (Ready_Event.closed): a short read
+	// leaves the end to be read, so it does not drain the direction.
+	closed:                           bool,
 }
 
 Reactor :: struct {
@@ -64,6 +67,9 @@ Reactor :: struct {
 Ready_Event :: struct {
 	token:      u64,
 	directions: Directions,
+	// The peer ended its side or the socket failed (EPOLLRDHUP, EPOLLHUP,
+	// EPOLLERR; EV_EOF): a read returns at once from now on.
+	closed:     bool,
 }
 
 reactor_init :: proc(
@@ -560,7 +566,7 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 			continue
 		}
 
-		if reactor_publish_locked(r, slot, event.directions) {
+		if reactor_publish_locked(r, slot, event) {
 			ready_tasks[count] = slot.task
 			count += 1
 		}
@@ -604,12 +610,16 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 	expire_timers_locked(r, now)
 }
 
-// Under mu: records an event of directions on a live slot, and whether it
-// ends the slot's wait (its task is then to be woken).
-reactor_publish_locked :: proc(r: ^Reactor, slot: ^Waiter, directions: Directions) -> bool {
+// Under mu: records an event on a live slot, and whether it ends the slot's
+// wait (its task is then to be woken).
+reactor_publish_locked :: proc(r: ^Reactor, slot: ^Waiter, event: Ready_Event) -> bool {
+	directions := event.directions
 	slot.ready += directions
 	slot.probing -= directions
 	slot.drained -= directions
+	if event.closed {
+		slot.closed = true
+	}
 
 	if slot.waiting & directions == {} {
 		return false

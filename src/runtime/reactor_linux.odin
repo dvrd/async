@@ -178,6 +178,7 @@ reactor_kernel_wait :: proc(
 		output[count] = {
 			token      = event.data.u64,
 			directions = directions,
+			closed     = .RDHUP in event.events || .HUP in event.events || .ERR in event.events,
 		}; count += 1
 	}
 

@@ -1073,3 +1073,133 @@ a_read_after_an_empty_one_waits_without_a_system_call :: proc(t: ^testing.T) {
 	testing.expect_value(t, n.third, nil)
 	testing.expect_value(t, string(n.got[:n.count]), "hello")
 }
+
+short_read_resume :: proc(data: rawptr) -> Resume_Result {
+	n := cast(^Drained_Node)data
+	n.calls += 1
+
+	if n.calls == 1 {
+		n.count, n.first = read(n.socket, n.got[:])
+		slot, _, _ := lookup_socket_locked(n.socket)
+		n.drained = .Read in slot.drained
+		fd := slot.socket
+		slot.socket = net.TCP_Socket(-1)
+		buffer: [8]u8
+		_, n.second = read(n.socket, buffer[:])
+		slot.socket = fd
+		intrinsics.atomic_store(&n.swapped_out, true)
+		return .Waiting
+	}
+
+	n.count, n.third = read(n.socket, n.got[:])
+
+	return .Done
+}
+
+// A read shorter than its buffer emptied the socket: the next read waits
+// without a system call, and the peer's next bytes wake the task.
+@(test)
+a_short_read_drains_the_direction :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n := Drained_Node{}
+	n.task = {
+		data = &n,
+		resume = short_read_resume,
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Drained_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	_, cause := net.send_tcp(client, transmute([]u8)string("hi"))
+	assert(cause == nil)
+	// The bytes are in the peer's receive queue before the task first reads.
+	for {
+		state, _ := socket_probe_once(peer)
+		if state == .Data {
+			break
+		}
+		time.sleep(time.Millisecond)
+	}
+	assert(register(&r, &n.task) == nil)
+	socket, error := adopt(&r, &n.task, peer)
+	assert(error == nil)
+	n.socket = socket
+	assert(wake(&r, &n.task) && start(&r) == nil)
+
+	for !intrinsics.atomic_load(&n.swapped_out) {
+		time.sleep(time.Millisecond)
+	}
+
+	testing.expect_value(t, n.first, nil)
+	testing.expect_value(t, string(n.got[:n.count]), "hi")
+	_, cause = net.send_tcp(client, transmute([]u8)string("again"))
+	testing.expect_value(t, cause, nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "never woke")
+	testing.expect(t, n.drained, "a short read drains the direction")
+	testing.expect_value(t, n.second, General_Error.Pending)
+	testing.expect_value(t, n.third, nil)
+	testing.expect_value(t, string(n.got[:n.count]), "again")
+}
+
+Ended_Node :: struct {
+	task:         Task,
+	socket:       Socket,
+	first, second: Error,
+	count:        int,
+	got:          [8]u8,
+	completed:    sync.Sema,
+}
+
+// The peer's bytes and its end arrive before the task reads: the read that
+// gets the bytes is short, and the next one reports the end instead of
+// waiting for an edge that came already.
+@(test)
+a_short_read_before_the_peers_end_still_reads_the_end :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n := Ended_Node{}
+	n.task = {
+		data = &n,
+		resume = proc(data: rawptr) -> Resume_Result {
+			n := cast(^Ended_Node)data
+			if n.count == 0 {
+				n.count, n.first = read(n.socket, n.got[:])
+				if n.first == .Pending {
+					n.count = 0
+					return .Waiting
+				}
+			}
+
+			buffer: [8]u8
+			_, n.second = read(n.socket, buffer[:])
+			if n.second == .Pending {
+				return .Waiting
+			}
+
+			return .Done
+		},
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Ended_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	_, cause := net.send_tcp(client, transmute([]u8)string("hi"))
+	assert(cause == nil)
+	assert(posix.shutdown(posix.FD(client), .WR) == .OK)
+	assert(register(&r, &n.task) == nil)
+	socket, error := adopt(&r, &n.task, peer)
+	assert(error == nil)
+	n.socket = socket
+	assert(wake(&r, &n.task) && start(&r) == nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "the end was never read")
+	testing.expect_value(t, n.first, nil)
+	testing.expect_value(t, string(n.got[:n.count]), "hi")
+	testing.expect_value(t, n.second, General_Error.EOF)
+}

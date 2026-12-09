@@ -255,6 +255,7 @@ reactor_kernel_wait :: proc(
 		output[count] = {
 			token      = u64(uintptr(event.udata)),
 			directions = directions,
+			closed     = event.filter == .Read && .EOF in event.flags,
 		}
 
 		count += 1
