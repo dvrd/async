@@ -97,6 +97,8 @@ Recovery_Packet :: struct {
 	// 9002 section 7.6.2).
 	acked_after:    bool,
 	acked_after_at: i64,
+	// A path MTU probe (pmtu_send): its loss is no congestion signal.
+	mtu_probe:      bool,
 }
 
 Recovery_Stream :: struct {

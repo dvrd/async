@@ -198,6 +198,9 @@ Connection :: struct {
 	used_slots:                                  [CONNECTION_STREAMS]u8,
 	used_at:                                     [CONNECTION_STREAMS]u8,
 	used_count:                                  int,
+	pmtu:                                        Path_MTU,
+	// The datagram pump last returned is a path MTU probe.
+	output_mtu_probe:                            bool,
 	// A record may have a STOP_SENDING to send or send again: set where one
 	// is wanted or lost, cleared by a send_stop_progress pass that found none.
 	stop_pending:                                bool,
@@ -1257,6 +1260,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		if level == .One_RTT {
 			post_handshake_ack(c, parsed)
 			migration_ack(c, parsed)
+			pmtu_ack(c, &parsed)
 		}
 
 		acknowledge_tx(c, parsed)
@@ -1477,6 +1481,10 @@ pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 		}
 
 		if n, e, sent := send_stop_progress(c, now, dst); sent {
+			return n, e
+		}
+
+		if n, e, sent := pmtu_send(c, now, dst); sent {
 			return n, e
 		}
 
@@ -2946,7 +2954,7 @@ seal_and_emit :: proc(
 		min_plain = structured - 16
 	}
 
-	goal := natural
+	goal := max(natural, req.bytes)
 
 	if req.space == .Application && c.full_size && c.max_datagram > goal {
 		goal = c.max_datagram
@@ -3102,6 +3110,7 @@ seal_and_emit :: proc(
 		return 0, .Protocol
 	}
 
+	c.output_mtu_probe = false
 	c.ecn.output = ecn_mark(&c.ecn.sender)
 	ecn_sent(&c.ecn.sender, int(req.space), c.ecn.output)
 	c.output_eliciting = false

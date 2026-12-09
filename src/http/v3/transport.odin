@@ -1010,6 +1010,8 @@ initial_packet_authenticated :: proc(packet: []u8, datagram_size: int) -> bool {
 // Scan independently complete packets before peer allocation. A failed tag on
 // one Initial must not hide a later authenticated Initial in the same datagram.
 RECEIVE_DATAGRAM_CAP :: 4096
+// RFC 9000's max_udp_payload_size for a peer that does not advertise one.
+PEER_MAX_UDP_PAYLOAD :: 65527
 initial_datagram_authenticated :: proc(datagram: []u8) -> (quic.Packet_View, bool) {
 	if len(datagram) < 1200 || len(datagram) > RECEIVE_DATAGRAM_CAP {
 		return {}, false
@@ -1121,12 +1123,13 @@ client_decline_preferred_address :: proc(c: ^Client) -> bool {
 // A UDP write can wait after Core has emitted a retained packet. Keep its
 // endpoint and codepoint with the bytes so path changes cannot redirect it.
 Pending_Datagram :: struct {
-	bytes:     [1200]u8,
+	bytes:     [quic.CONNECTION_MAX_DATAGRAM]u8,
 	n:         int,
 	peer:      net.Endpoint,
 	ecn:       net.ECN_Codepoint,
 	transport: ^quic.Connection,
 	eliciting: bool,
+	mtu_probe: bool,
 }
 
 // udp_socket_open creates an unbound UDP socket of family. core:net creates
@@ -1187,6 +1190,13 @@ udp_flush :: proc(socket: net.UDP_Socket, pending: ^Pending_Datagram) -> bool {
 		return true
 	}
 
+	// A path MTU probe the socket refuses (larger than the interface allows)
+	// is lost, and found so by recovery: the connection goes on.
+	if send_error != nil && pending.mtu_probe {
+		pending.n = 0
+		return true
+	}
+
 	if send_error != nil || n != pending.n {
 		return false
 	}
@@ -1217,6 +1227,7 @@ udp_submit :: proc(
 	pending.ecn = mark
 	pending.transport = transport
 	pending.eliciting = quic.output_ack_eliciting(transport)
+	pending.mtu_probe = quic.output_mtu_probe(transport)
 	return udp_flush(socket, pending)
 }
 
@@ -1433,6 +1444,8 @@ client_timing_adopt :: proc(c: ^Client) -> bool {
 		c.idle.sent_after_receive = c.transport.idle.sent_after_receive
 	}
 
+	quic.pmtu_configure(&c.transport, c.peer_max_udp_payload)
+
 	return quic.configure_timing(
 		&c.transport,
 		c.idle,
@@ -1596,6 +1609,8 @@ live_timing_adopt :: proc(s: ^Live) -> bool {
 		s.idle.sent_after_receive = s.transport.idle.sent_after_receive
 	}
 
+	quic.pmtu_configure(&s.transport, s.peer_max_udp_payload)
+
 	return quic.configure_timing(
 		&s.transport,
 		s.idle,
@@ -1643,7 +1658,7 @@ live_deadline_send :: proc(s: ^Live) {
 			return
 		}
 
-		packet: [1200]u8
+		packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 		n, to, e := application_pump(
 			&s.transport,
 			s.migration_ready,
@@ -2456,7 +2471,7 @@ client_early_drive :: proc(c: ^Client) -> bool {
 		return client_fail(c, .Network, "early pending")
 	}
 
-	packet: [1200]u8
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 
 	if c.pending_output.n == 0 {
 		now := transport_now()

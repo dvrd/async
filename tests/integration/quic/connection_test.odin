@@ -3383,3 +3383,110 @@ conn_stateless_reset_with_a_zero_length_local_cid :: proc(t: ^testing.T) {
 	testing.expect_value(t, quic.connection_stats(p.client).retained, 0)
 	testing.expect(t, !quic.observe_unrouted_reset(p.client, packet[:]))
 }
+
+// Sends what c has, dropping a datagram the link is too small for as a path
+// that refuses it would. A probe is the only datagram that can be too large.
+pmtu_post :: proc(t: ^testing.T, p: ^Pair, c: ^quic.Connection) -> int {
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+	n, err := quic.pump(c, i64(p.link.now), buf[:])
+
+	if err != .None || n == 0 {
+		return 0
+	}
+
+	src, dst := endpoint(c, p)
+	sent := sim.send(&p.link, src, dst, buf[:n], {})
+	testing.expect(t, sent == .None || quic.output_mtu_probe(c), "only a probe is too large")
+	return n
+}
+
+// Runs both sides until nothing is sent, then fires the earliest timer, for
+// rounds rounds.
+pmtu_drive :: proc(t: ^testing.T, p: ^Pair, rounds: int) {
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+
+	for _ in 0 ..< rounds {
+		sent := pmtu_post(t, p, p.client) + pmtu_post(t, p, p.server)
+		testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+
+		if sent > 0 || p.link.stats.packets > 0 {
+			continue
+		}
+
+		first: ^quic.Connection
+		at: i64
+
+		for c in ([2]^quic.Connection{p.client, p.server}) {
+			timer := quic.connection_timer(c, i64(p.link.now))
+
+			if timer.armed && (first == nil || timer.at < at) {
+				first, at = c, timer.at
+			}
+		}
+
+		if first == nil {
+			return
+		}
+
+		p.link.now = max(p.link.now, sim.Tick(at))
+		n, e := quic.connection_on_timeout(first, i64(p.link.now), buf[:])
+
+		if e == .None && n > 0 {
+			src, dst := endpoint(first, p)
+			_ = sim.send(&p.link, src, dst, buf[:n], {})
+		}
+	}
+}
+
+// Opens a pair over a link that carries datagrams of up to mtu bytes, with
+// both sides searching toward 65527.
+pmtu_pair :: proc(t: ^testing.T, mtu: int) -> ^Pair {
+	p := open_pair(t, wide_limits(), false, bulk_windows())
+	settle(t, p)
+	sim.destroy(&p.link)
+	delete(p.payloads)
+	p.payloads = make([]u8, len(p.slots) * mtu)
+	testing.expect_value(t, sim.init(&p.link, p.slots, p.payloads, mtu, p.timers), sim.Error.None)
+	quic.pmtu_configure(p.client, 65527)
+	quic.pmtu_configure(p.server, 65527)
+	return p
+}
+
+// Over a link that carries the largest datagram, one acknowledged probe
+// raises both sides to it, and data then goes out in datagrams that large.
+@(test)
+conn_pmtu_raises_to_what_the_link_carries :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	p := pmtu_pair(t, quic.CONNECTION_MAX_DATAGRAM)
+	defer close_pair(p)
+	pmtu_drive(t, p, 64)
+	testing.expect_value(t, p.client.max_datagram, quic.CONNECTION_MAX_DATAGRAM)
+	testing.expect_value(t, p.server.max_datagram, quic.CONNECTION_MAX_DATAGRAM)
+
+	body: [3 * quic.CONNECTION_MAX_DATAGRAM]u8
+	n, we := quic.write(p.client, 0, body[:], true)
+	testing.expect(t, we == .None && n == len(body))
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+	size, _ := quic.pump(p.client, i64(p.link.now), buf[:])
+	// Frame headers can leave a few bytes of the datagram unused.
+	testing.expectf(t, size > quic.CONNECTION_MAX_DATAGRAM - 16, "a datagram of %d", size)
+}
+
+// Over a link of 1500 bytes the probes above it are lost without shrinking
+// the congestion window, and the search settles within PMTU_STEP below it.
+@(test)
+conn_pmtu_settles_below_a_narrower_link :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	p := pmtu_pair(t, 1500)
+	defer close_pair(p)
+	window := p.server.model.congestion_window
+	pmtu_drive(t, p, 4000)
+
+	for c in ([2]^quic.Connection{p.client, p.server}) {
+		testing.expectf(t, c.max_datagram <= 1500 && 1500 - c.max_datagram <= quic.PMTU_STEP, "settled at %d", c.max_datagram)
+		testing.expect(t, quic.pmtu_next(c) == 0, "the search ended")
+	}
+
+	testing.expect(t, p.server.model.congestion_window >= window, "a lost probe is no congestion")
+	testing.expect(t, quic.established(p.client) && quic.established(p.server))
+}

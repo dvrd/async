@@ -858,6 +858,7 @@ note_persistent :: proc(m: ^Recovery, lost: []Recovery_Packet) {
 		if p.path_epoch != m.path_epoch { continue }
 		if p.path != m.path { continue }
 		if !p.ack_eliciting { continue }
+		if p.mtu_probe { continue }
 		if p.sent_at <= m.first_rtt_sample { continue }
 
 		if count == len(order) {
@@ -904,6 +905,10 @@ on_packets_lost_cc :: proc(m: ^Recovery, now: i64, lost: []Recovery_Packet) {
 	last := i64(-1)
 
 	for p in lost {
+		if p.mtu_probe {
+			continue
+		}
+
 		if p.path_epoch == m.path_epoch && p.path == m.path && p.in_flight && p.sent_at > last {
 			last = p.sent_at
 		}

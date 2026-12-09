@@ -898,6 +898,7 @@ promote_path :: proc(c: ^Connection, index: int, now: i64) {
 	// A port-only NAT rebind can retain congestion/RTT estimates. A different
 	// network starts fresh; old in-flight packets remain retained for recovery.
 	if old.address != next.address {
+		pmtu_reset(c)
 		recovery_migrate_path(&c.model, now)
 	}
 

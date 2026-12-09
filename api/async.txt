@@ -1893,6 +1893,7 @@ internal	H3_Client.idle	field	quic.Idle_State
 internal	H3_Client.peer_idle_ms	field	u64
 internal	H3_Client.peer_ack_delay_ms	field	u64
 internal	H3_Client.peer_ack_delay_exponent	field	u64
+internal	H3_Client.peer_max_udp_payload	field	u64
 internal	H3_Client.last_timing	field	quic.Timing_Stats
 internal	H3_Client.initial_at	field	int
 internal	H3_Client.received_bytes	field	u64

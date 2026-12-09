@@ -180,6 +180,8 @@ Client :: struct {
 	peer_idle_ms, peer_ack_delay_ms:                                              u64,
 	// The peer's ack_delay_exponent (0x0a), which scales its ACK Delay.
 	peer_ack_delay_exponent: u64,
+	// The peer's max_udp_payload_size, which bounds path MTU discovery.
+	peer_max_udp_payload:    u64,
 	last_timing:             quic.Timing_Stats,
 	initial_at:              int,
 	received_bytes:          u64,
@@ -1451,6 +1453,7 @@ client_start_open :: proc(
 	c.peer_ack_delay_ms = 25
 	// RFC 9000's default, for a peer that does not advertise one.
 	c.peer_ack_delay_exponent = 3
+	c.peer_max_udp_payload = PEER_MAX_UDP_PAYLOAD
 	c.qpack.config = request.qpack
 	c.session_cache = request.session_cache
 	c.request = request^
@@ -3347,6 +3350,10 @@ client_check_peer_params :: proc(c: ^Client, src: []u8) -> bool {
 		case 0x01:
 			c.peer_idle_ms = integer
 			_ = quic.idle_configure(&c.idle, c.idle.local_ms, integer, transport_now())
+		case 0x03:
+			if whole {
+				c.peer_max_udp_payload = integer
+			}
 		case 0x0b:
 			c.peer_ack_delay_ms = integer
 		case 0x0a:

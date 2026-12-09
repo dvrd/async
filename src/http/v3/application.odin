@@ -1779,7 +1779,7 @@ live_send_application :: proc(s: ^Live) {
 		return
 	}
 
-	packet: [1200]u8
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 	now := transport_now()
 	timer := quic.connection_timer(&s.transport, now)
 
@@ -2929,7 +2929,7 @@ client_application_drive :: proc(c: ^Client) -> bool {
 		return true
 	}
 
-	packet: [1200]u8
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 	now := transport_now()
 	timer := quic.connection_timer(&c.transport, now)
 
@@ -3807,7 +3807,7 @@ client_close_application :: proc(c: ^Client, code: Error_Code) {
 		return
 	}
 
-	packet: [1200]u8
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 	n, to, _ := application_pump(
 		&c.transport,
 		c.migration_ready,
@@ -3832,7 +3832,7 @@ client_close_application :: proc(c: ^Client, code: Error_Code) {
 // packet that says so.
 client_close_transport :: proc(c: ^Client, code: u64, reason: string) {
 	quic.fail(&c.transport, reason, code)
-	packet: [1200]u8
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 	n, to, _ := application_pump(
 		&c.transport,
 		c.migration_ready,
@@ -3931,7 +3931,7 @@ client_closing_service :: proc(c: ^Client) {
 		return
 	}
 
-	packet: [1200]u8
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 	n, to, _ := application_pump(
 		&c.transport,
 		c.migration_ready,
@@ -4091,7 +4091,7 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 			if c.pending_output.n == 0 &&
 			   c.transport.phase != .Draining &&
 			   c.transport.phase != .Closed {
-				packet: [1200]u8
+				packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 				n, to, e := application_pump(
 					&c.transport,
 					c.migration_ready,
