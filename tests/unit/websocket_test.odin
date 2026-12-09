@@ -985,7 +985,7 @@ ws_close_timeout_runs_from_the_close_frame :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._phase, WS_Phase.Closing)
 	// Twice the close timeout passes while the queue drains: a timer started at
 	// ws_session_close would have fired.
-	r.reactor.started._nsec -= i64(20 * time.Second)
+	r.started._nsec -= i64(20 * time.Second)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	testing.expect(t, !m.aborted, "the queue is still draining: no close timeout runs yet")
 	testing.expect_value(t, s._phase, WS_Phase.Closing)
@@ -1000,7 +1000,7 @@ ws_close_timeout_runs_from_the_close_frame :: proc(t: ^testing.T) {
 	testing.expect(t, s._close_sent)
 	testing.expect(t, !deadline_expired(&r, s._close_deadline), "the close timeout runs from the Close frame")
 	testing.expect_value(t, m.armed, s._close_deadline)
-	r.reactor.started._nsec -= i64(20 * time.Second)
+	r.started._nsec -= i64(20 * time.Second)
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Done)
 	testing.expect(t, m.aborted)
 	testing.expect_value(t, m.close.reason, WS_Close_Reason.Timeout)
@@ -1065,7 +1065,7 @@ ws_session_idle_timeout_restarts_on_input :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
 	first := m.armed
 	testing.expect(t, first != {} && first == s._idle)
-	r.reactor.started._nsec -= i64(30 * time.Second)
+	r.started._nsec -= i64(30 * time.Second)
 	// One octet of a Ping frame's header.
 	at := len(m.inbound)
 	ws_memory_send(&m, true, .Ping, transmute([]u8)string("x"))
@@ -1076,7 +1076,7 @@ ws_session_idle_timeout_restarts_on_input :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.armed, second)
 
 	// Past the first deadline, within the second.
-	r.reactor.started._nsec -= i64(40 * time.Second)
+	r.started._nsec -= i64(40 * time.Second)
 	testing.expect(t, deadline_expired(&r, first), "the first deadline passed")
 	testing.expect(t, !deadline_expired(&r, second), "the second deadline did not")
 	testing.expect_value(t, ws_session_resume(&s), Resume_Result.Waiting)
@@ -1084,7 +1084,7 @@ ws_session_idle_timeout_restarts_on_input :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._phase, WS_Phase.Open)
 
 	// Silence past the second deadline closes with 1001.
-	r.reactor.started._nsec -= i64(60 * time.Second)
+	r.started._nsec -= i64(60 * time.Second)
 	testing.expect(t, deadline_expired(&r, second), "the second deadline passed")
 	_ = ws_session_resume(&s)
 	ws_expect_close_code(t, &m, 1001)

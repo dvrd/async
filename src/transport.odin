@@ -20,7 +20,6 @@ import "base:runtime"
 import "core:io"
 import "core:mem"
 import "core:net"
-import "core:sync"
 import "core:time"
 import rt "runtime"
 import tls_api "tls"
@@ -1536,25 +1535,7 @@ stream_close_write :: proc(s: ^Stream) -> Error {
 		return .Wrong_Phase
 	}
 
-	r := s._socket._runtime
-
-	if r == nil {
-		return .Handle_Closed
-	}
-
-	sync.lock(&r.reactor.mu)
-	defer sync.unlock(&r.reactor.mu)
-	slot, error := rt.owned_socket_locked(s._socket, .Stream)
-
-	if error != nil {
-		return error_from_runtime(error)
-	}
-
-	if cause := net.shutdown(slot.socket, .Send); cause != nil {
-		return error_from_net(cause)
-	}
-
-	return {}
+	return error_from_runtime(rt.shutdown_write(s._socket))
 }
 
 // Reads and drops what the peer of a TCP Stream sent after

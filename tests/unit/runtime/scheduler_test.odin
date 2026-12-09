@@ -58,7 +58,7 @@ poll_budget_done :: proc(data: rawptr) {
 
 poll_budget_driver_poll :: proc(data: rawptr, block: bool) {
 	p := cast(^Poll_Budget_Probe)data
-	_scheduler_driver_awake(&p.r.scheduler)
+	_scheduler_driver_awake(&p.r.scheduler.workers[0])
 	p.polls += 1
 
 	if !p.published {
@@ -124,9 +124,9 @@ poll_timer_hot_resume :: proc(data: rawptr) -> Resume_Result {
 		return .Yield
 	}
 
-	sync.lock(&p.r.reactor.mu)
+	sync.lock(&p.r.reactors[0].mu)
 	p.expired_before_second = !p.timer.timer_active
-	sync.unlock(&p.r.reactor.mu)
+	sync.unlock(&p.r.reactors[0].mu)
 
 	return .Done
 }
@@ -224,7 +224,7 @@ poll_lease_done :: proc(data: rawptr) {
 
 poll_lease_driver :: proc(data: rawptr, block: bool) {
 	p := cast(^Poll_Lease_Probe)data
-	_scheduler_driver_awake(&p.r.scheduler)
+	_scheduler_driver_awake(&p.r.scheduler.workers[0])
 	if intrinsics.atomic_add(&p.active, 1) != 0 {
 		intrinsics.atomic_add(&p.overlap, 1)
 	}
@@ -303,7 +303,7 @@ poll_count_done :: proc(data: rawptr) {
 
 poll_count_driver :: proc(data: rawptr, block: bool) {
 	p := cast(^Poll_Count_Probe)data
-	_scheduler_driver_awake(&p.r.scheduler)
+	_scheduler_driver_awake(&p.r.scheduler.workers[0])
 	if p.polls == 0 {
 		p.first_poll = p.calls
 	}
@@ -344,7 +344,7 @@ poll_count_case :: proc(t: ^testing.T, with_driver: bool) {
 		testing.expect(t, p.first_poll > 0 && p.first_poll <= 32)
 	} else {
 		testing.expect_value(t, p.polls, 0)
-		testing.expect_value(t, p.r.scheduler.driver.poll, nil)
+		testing.expect_value(t, p.r.scheduler.workers[0].driver.poll, nil)
 	}
 }
 
@@ -358,287 +358,166 @@ cpu_only_scheduler_keeps_driver_free_lifecycle :: proc(t: ^testing.T) {
 	poll_count_case(t, false)
 }
 
+// A task goes to the worker with the most free capacity, the first from the
+// rotating cursor among equals, and a worker whose tasks left fills first.
 @(test)
-affinity_queue_selects_earliest_eligible_without_reordering_skipped_tasks :: proc(t: ^testing.T) {
-	tasks := [5]Task {
-		{affinity_worker = 11},
-		{affinity_worker = 22},
-		{},
-		{affinity_worker = 22},
-		{affinity_worker = 11},
-	}
-
-	storage: [7]^Task
-	s := Scheduler {
-		ready = storage[:],
-		head  = 5,
-		count = 5,
-	}
+placement_fills_the_worker_with_the_most_room_and_rotates_among_equals :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 3, task_capacity = 7, io_capacity = 0}) == nil)
+	defer destroy(&r)
+	s := &r.scheduler
+	testing.expect_value(t, s.workers[0].capacity, 3)
+	testing.expect_value(t, s.workers[1].capacity, 2)
+	testing.expect_value(t, s.workers[2].capacity, 2)
+	tasks: [7]Task
+	order: [7]u32
 
 	for &task, i in tasks {
-		s.ready[(s.head + i) % len(s.ready)] = &task
-	}
-	testing.expect_value(t, take_ready_locked(&s, 33), &tasks[2])
-	testing.expect_value(t, take_ready_locked(&s, 22), &tasks[1])
-	testing.expect_value(t, take_ready_locked(&s, 22), &tasks[3])
-	testing.expect_value(t, take_ready_locked(&s, 22), nil)
-	testing.expect_value(t, s.count, 2)
-	testing.expect_value(t, take_ready_locked(&s, 11), &tasks[0])
-	testing.expect_value(t, take_ready_locked(&s, 11), &tasks[4])
-	testing.expect_value(t, s.count, 0)
-	for task in storage {
-		testing.expect_value(t, task, nil)
-	}
-}
-
-Poll_Handoff_Task :: struct {
-	owner:         ^Poll_Handoff_Probe,
-	task:          Task,
-	thread, calls: int,
-}
-
-Poll_Handoff_Probe :: struct {
-	r:                               Runtime,
-	tasks:                           [2]Poll_Handoff_Task,
-	entered, gate, blocked, release: sync.Sema,
-	poll_entered, poll_wake:         sync.Sema,
-	poller:                          int,
-}
-
-// First resume: pin to this worker and return to Waiting. Second resume: hold
-// this worker inside the callback until released.
-poll_handoff_resume :: proc(data: rawptr) -> Resume_Result {
-	s := cast(^Poll_Handoff_Task)data
-	p := s.owner
-	s.calls += 1
-
-	if s.calls == 1 {
-		id, error := pin_current_task()
-		assert(error == nil)
-		s.thread = id
-		sync.post(&p.entered)
-		assert(sync.sema_wait_with_timeout(&p.gate, 2 * time.Second))
-		return .Waiting
+		task = {
+			resume = proc(_: rawptr) -> Resume_Result { return .Done },
+		}
+		assert(register(&r, &task) == nil)
+		order[i] = task.affinity_worker
 	}
 
-	sync.post(&p.blocked)
-	assert(sync.sema_wait_with_timeout(&p.release, 5 * time.Second))
-
-	return .Done
+	testing.expect_value(t, order, [7]u32{1, 2, 3, 1, 2, 3, 1})
+	extra := Task {
+		resume = proc(_: rawptr) -> Resume_Result { return .Done },
+	}
+	testing.expect_value(t, register(&r, &extra), Error(General_Error.Capacity))
+	assert(unregister(&r, &tasks[3]) == nil)
+	testing.expect_value(t, tasks[3].affinity_worker, 0)
+	assert(register(&r, &extra) == nil)
+	testing.expect_value(t, extra.affinity_worker, 1)
 }
 
-// A blocking wait that, like a kernel wait, takes a while to return after its
-// interrupt: a parked worker woken for the same task runs before the poll ends.
-poll_handoff_driver :: proc(data: rawptr, block: bool) {
-	p := cast(^Poll_Handoff_Probe)data
+// Each worker's queue is its own FIFO ring.
+@(test)
+take_ready_is_first_in_first_out_around_the_ring :: proc(t: ^testing.T) {
+	tasks: [3]Task
+	storage: [3]^Task
+	w := Worker {
+		ready = storage[:],
+		head  = 2,
+	}
+
+	for &task in tasks {
+		w.ready[(w.head + w.count) % len(w.ready)] = &task
+		w.count += 1
+	}
+
+	for &task in tasks {
+		testing.expect_value(t, take_ready_locked(&w), &task)
+	}
+
+	testing.expect_value(t, take_ready_locked(&w), nil)
+	testing.expect_value(t, storage, [3]^Task{})
+}
+
+Own_Poll_Probe :: struct {
+	r:                     Runtime,
+	held, other:           Task,
+	held_in, release:      sync.Sema,
+	other_runs:            int,
+	other_ran:             sync.Sema,
+	// Per worker: a blocking poll entered, and its interrupt.
+	poll_entered, wakeups: [2]sync.Sema,
+	polls:                 [2]int,
+}
+
+Own_Poll_Driver :: struct {
+	probe: ^Own_Poll_Probe,
+	index: int,
+}
+
+own_poll_driver :: proc(data: rawptr, block: bool) {
+	d := cast(^Own_Poll_Driver)data
+	p := d.probe
+	intrinsics.atomic_add(&p.polls[d.index], 1)
 
 	if block {
-		intrinsics.atomic_store(&p.poller, sync.current_thread_id())
-		sync.post(&p.poll_entered)
-		sync.sema_wait(&p.poll_wake)
-		time.sleep(20 * time.Millisecond)
-		intrinsics.atomic_store(&p.poller, 0)
+		sync.post(&p.poll_entered[d.index])
+		sync.sema_wait(&p.wakeups[d.index])
 	}
 
-	_scheduler_driver_awake(&p.r.scheduler)
+	_scheduler_driver_awake(&p.r.scheduler.workers[d.index])
 }
 
-poll_handoff_interrupt :: proc(data: rawptr) {
-	sync.post(&(cast(^Poll_Handoff_Probe)data).poll_wake)
+own_poll_interrupt :: proc(data: rawptr) {
+	d := cast(^Own_Poll_Driver)data
+	sync.post(&d.probe.wakeups[d.index])
 }
 
+// Each worker polls its own driver: while one worker is held in a callback,
+// the other blocks in its own poll, and a wake from another thread interrupts
+// that poll and runs its task there.
 @(test)
-poller_entering_a_pinned_callback_hands_the_poll_to_a_parked_worker :: proc(t: ^testing.T) {
+each_worker_polls_its_own_driver_while_another_is_in_a_callback :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 20 * time.Second)
-	p := new(Poll_Handoff_Probe)
+	p := new(Own_Poll_Probe)
 	defer free(p)
 	assert(init(&p.r, {workers = 2, task_capacity = 2, io_capacity = 0}) == nil)
-	assert(
-		_scheduler_set_driver(
-			&p.r.scheduler,
-			{data = p, poll = poll_handoff_driver, interrupt = poll_handoff_interrupt},
-		) ==
-		.None,
-	)
+	drivers := [2]Own_Poll_Driver{{p, 0}, {p, 1}}
 
-	for &state in p.tasks {
-		state.owner = p
-		state.task = {
-			data   = &state,
-			resume = poll_handoff_resume,
+	for &d, i in drivers {
+		driver := Driver {
+			data      = &d,
+			poll      = own_poll_driver,
+			interrupt = own_poll_interrupt,
 		}
-
-		assert(spawn(&p.r, &state.task) == nil)
+		assert(_scheduler_set_driver(&p.r.scheduler, driver, false, i) == .None)
 	}
 
-	// Both tasks stay in their first callback until each has entered, so they
-	// are pinned to different workers.
-	assert(start(&p.r) == nil)
-	for _ in p.tasks {
-		assert(sync.sema_wait_with_timeout(&p.entered, 2 * time.Second))
-	}
-	for _ in p.tasks {
-		sync.post(&p.gate)
-	}
-
-	// One worker now blocks in the driver and the other parks.
-	assert(sync.sema_wait_with_timeout(&p.poll_entered, 2 * time.Second))
-	parked := false
-
-	for start := time.tick_now(); !parked && time.tick_since(start) < 2 * time.Second; {
-		sync.lock(&p.r.scheduler.mu)
-		parked = p.r.scheduler.idle == 1
-		sync.unlock(&p.r.scheduler.mu)
-		time.sleep(time.Millisecond)
-	}
-
-	assert(parked)
-	first := intrinsics.atomic_load(&p.poller)
-	testing.expect(t, first != 0 && p.tasks[0].thread != p.tasks[1].thread)
-
-	// Wake the task that only the polling worker may run. It leaves the driver
-	// and stays in the callback.
-	for &state in p.tasks {
-		if state.thread == first {
-			assert(wake(&p.r, &state.task))
-		}
-	}
-
-	assert(sync.sema_wait_with_timeout(&p.blocked, 2 * time.Second))
-
-	// The parked worker takes over the poll instead of sleeping through it.
-	testing.expect(t, sync.sema_wait_with_timeout(&p.poll_entered, 2 * time.Second), "no worker polls")
-	second := intrinsics.atomic_load(&p.poller)
-	testing.expect(t, second != 0 && second != first)
-
-	sync.post(&p.release)
-	shutdown(&p.r)
-	testing.expect_value(t, join(&p.r), nil)
-	testing.expect_value(t, destroy(&p.r), nil)
-}
-
-Budget_Handoff_Probe :: struct {
-	r:                               Runtime,
-	pinned, other:                   Task,
-	gate, in_budget, release_budget: sync.Sema,
-	second, release:                 sync.Sema,
-	hold, held, other_started:       bool,
-	runs:                            int,
-}
-
-// Blocking polls wait for an interrupt. The first non-blocking (budget) poll
-// after hold is set keeps the poll lease until the test releases it.
-budget_handoff_driver :: proc(data: rawptr, block: bool) {
-	p := cast(^Budget_Handoff_Probe)data
-
-	if block {
-		sync.sema_wait(&p.gate)
-	} else if intrinsics.atomic_load(&p.hold) {
-		if _, first := intrinsics.atomic_compare_exchange_strong(&p.held, false, true); first {
-			sync.post(&p.in_budget)
-			sync.sema_wait(&p.release_budget)
-		}
-	}
-
-	_scheduler_driver_awake(&p.r.scheduler)
-}
-
-budget_handoff_interrupt :: proc(data: rawptr) {
-	sync.post(&(cast(^Budget_Handoff_Probe)data).gate)
-}
-
-// First run: pin here, outlast the poll budget and yield, so this worker makes a
-// budget poll with the task queued behind it. Second run: hold the worker.
-budget_handoff_pinned :: proc(data: rawptr) -> Resume_Result {
-	p := cast(^Budget_Handoff_Probe)data
-	p.runs += 1
-
-	if p.runs == 1 {
-		_, error := pin_current_task()
-		assert(error == nil)
-
-		for !intrinsics.atomic_load(&p.other_started) {
-			time.sleep(100 * time.Microsecond)
-		}
-
-		time.sleep(3 * SCHEDULER_POLL_BUDGET)
-		intrinsics.atomic_store(&p.hold, true)
-		return .Yield
-	}
-
-	sync.post(&p.second)
-	assert(sync.sema_wait_with_timeout(&p.release, 5 * time.Second))
-
-	return .Done
-}
-
-// Keeps the second worker busy until the first is inside its budget poll.
-budget_handoff_other :: proc(data: rawptr) -> Resume_Result {
-	p := cast(^Budget_Handoff_Probe)data
-	intrinsics.atomic_store(&p.other_started, true)
-	assert(sync.sema_wait_with_timeout(&p.in_budget, 5 * time.Second))
-
-	return .Waiting
-}
-
-@(test)
-budget_poll_before_a_pinned_callback_hands_the_poll_to_a_parked_worker :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 20 * time.Second)
-	p := new(Budget_Handoff_Probe)
-	defer free(p)
-	assert(init(&p.r, {workers = 2, task_capacity = 2, io_capacity = 0}) == nil)
-	assert(
-		_scheduler_set_driver(
-			&p.r.scheduler,
-			{data = p, poll = budget_handoff_driver, interrupt = budget_handoff_interrupt},
-		) ==
-		.None,
-	)
-	p.pinned = {
-		data   = p,
-		resume = budget_handoff_pinned,
+	p.held = {
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^Own_Poll_Probe)data
+			sync.post(&p.held_in)
+			assert(sync.sema_wait_with_timeout(&p.release, 10 * time.Second))
+			return .Done
+		},
 	}
 
 	p.other = {
-		data   = p,
-		resume = budget_handoff_other,
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^Own_Poll_Probe)data
+			p.other_runs += 1
+			sync.post(&p.other_ran)
+			return .Waiting if p.other_runs == 1 else .Done
+		},
 	}
 
-	assert(spawn(&p.r, &p.pinned) == nil)
+	assert(spawn(&p.r, &p.held) == nil)
 	assert(spawn(&p.r, &p.other) == nil)
+	testing.expect_value(t, p.held.affinity_worker, 1)
+	testing.expect_value(t, p.other.affinity_worker, 2)
 	assert(start(&p.r) == nil)
-	s := &p.r.scheduler
-
-	// The other worker finds the poll taken and the queued task pinned
-	// elsewhere, so it parks behind the budget poll.
-	parked := false
-
-	for start := time.tick_now(); !parked && time.tick_since(start) < 5 * time.Second; {
-		sync.lock(&s.mu)
-		parked = s.idle == 1 && s.polling
-		sync.unlock(&s.mu)
-		time.sleep(100 * time.Microsecond)
-	}
-
-	assert(parked)
-	sync.post(&p.release_budget)
-	assert(sync.sema_wait_with_timeout(&p.second, 5 * time.Second))
-
-	// The pinned callback now holds its worker. The parked one must poll.
-	polling := false
-
-	for start := time.tick_now(); !polling && time.tick_since(start) < 2 * time.Second; {
-		sync.lock(&s.mu)
-		polling = s.polling && s.idle == 0
-		sync.unlock(&s.mu)
-		time.sleep(time.Millisecond)
-	}
-
-	testing.expect(t, polling, "no worker polls while the pinned callback runs")
+	assert(sync.sema_wait_with_timeout(&p.held_in, 5 * time.Second))
+	assert(sync.sema_wait_with_timeout(&p.other_ran, 5 * time.Second))
+	// Worker 2 has nothing to run and polls its own driver.
+	assert(sync.sema_wait_with_timeout(&p.poll_entered[1], 5 * time.Second))
+	testing.expect_value(t, intrinsics.atomic_load(&p.polls[0]), 0)
+	assert(wake(&p.r, &p.other))
+	testing.expect(t, sync.sema_wait_with_timeout(&p.other_ran, 5 * time.Second), "the wake did not interrupt worker 2's poll")
+	testing.expect_value(t, intrinsics.atomic_load(&p.polls[0]), 0)
 	sync.post(&p.release)
 	shutdown(&p.r)
 	testing.expect_value(t, join(&p.r), nil)
 	testing.expect_value(t, destroy(&p.r), nil)
+}
+
+// How many workers are parked with nothing to run.
+parked_workers :: proc(s: ^Scheduler) -> int {
+	count := 0
+
+	for &w in s.workers {
+		sync.lock(&w.mu)
+		count += 1 if w.parked else 0
+		sync.unlock(&w.mu)
+	}
+
+	return count
 }
 
 Teardown_Wait_Probe :: struct {
@@ -776,21 +655,6 @@ scheduler_set_driver_reports_invalid_driver_without_a_poll_or_an_interrupt :: pr
 	testing.expect_value(t, _scheduler_set_driver(&r.scheduler, {interrupt = poll_budget_driver_interrupt}), General_Error.Invalid_Driver)
 }
 
-// A signal costs a system call: one per parked worker is enough, and a worker
-// returning from its wait takes its count back.
-@(test)
-notify_signals_each_parked_worker_once :: proc(t: ^testing.T) {
-	s: Scheduler
-	notify_locked(&s)
-	testing.expect_value(t, s.waking, 0)
-	s.idle = 2
-	notify_locked(&s)
-	notify_locked(&s)
-	testing.expect_value(t, s.waking, 2)
-	notify_locked(&s)
-	testing.expect_value(t, s.waking, 2)
-}
-
 BATCH_WORKERS :: 4
 BATCH_ROUNDS :: 20
 
@@ -824,9 +688,7 @@ batch_resume :: proc(data: rawptr) -> Resume_Result {
 
 batch_parked :: proc(p: ^Batch_Probe, count: int) -> bool {
 	for start := time.tick_now(); time.tick_since(start) < 5 * time.Second; {
-		sync.lock(&p.r.scheduler.mu)
-		parked := p.r.scheduler.idle == count
-		sync.unlock(&p.r.scheduler.mu)
+		parked := parked_workers(&p.r.scheduler) == count
 
 		if parked {
 			return true
@@ -839,7 +701,7 @@ batch_parked :: proc(p: ^Batch_Probe, count: int) -> bool {
 }
 
 // Wakes published together while every worker is parked reach every worker:
-// the signals one per parked worker lose none of them.
+// each task's wake signals its own worker.
 @(test)
 a_batch_of_wakes_reaches_every_parked_worker :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -881,13 +743,17 @@ Woken_Probe :: struct {
 	r:                   Runtime,
 	waker, woken:        Task,
 	waker_runs, woken_runs: int,
+	// Yields the waker may take before the woken task has run WOKEN_RUNS times.
+	yield_cap:           int,
 	stopped:             sync.Sema,
 }
 
 WOKEN_RUNS :: 100
 
 // A task that keeps itself runnable and wakes another each time does not
-// starve that task: the woken one runs between its yields.
+// starve that task. On one worker the woken one runs between its yields
+// (the queue is FIFO); on two, each runs on its own worker, so the waker
+// yields until the other worker has run it, however the system schedules it.
 @(test)
 a_task_woken_by_a_running_task_is_not_starved :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -896,13 +762,14 @@ a_task_woken_by_a_running_task_is_not_starved :: proc(t: ^testing.T) {
 		p := new(Woken_Probe)
 		defer free(p)
 		assert(init(&p.r, {workers = workers, task_capacity = 2, io_capacity = 0}) == nil)
+		p.yield_cap = 100 * WOKEN_RUNS if workers == 1 else max(int)
 		p.waker = {
 			data = p,
 			resume = proc(data: rawptr) -> Resume_Result {
 				p := cast(^Woken_Probe)data
 				p.waker_runs += 1
 				if intrinsics.atomic_load(&p.woken_runs) >= WOKEN_RUNS ||
-				   p.waker_runs >= 100 * WOKEN_RUNS {
+				   p.waker_runs >= p.yield_cap {
 					sync.post(&p.stopped)
 					return .Done
 				}
@@ -980,9 +847,7 @@ shutdown_drains_waiting_tasks_while_every_worker_is_parked :: proc(t: ^testing.T
 	parked := false
 
 	for start := time.tick_now(); !parked && time.tick_since(start) < 5 * time.Second; {
-		sync.lock(&p.r.scheduler.mu)
-		parked = p.r.scheduler.idle == 4
-		sync.unlock(&p.r.scheduler.mu)
+		parked = parked_workers(&p.r.scheduler) == 4
 		time.sleep(100 * time.Microsecond)
 	}
 

@@ -68,11 +68,11 @@ group_prestart_retirement_closes_attached_socket_and_timer_without_callback :: p
 	assert(error == nil)
 	// Existing internal timer primitive creates the same valid task timer entry;
 	// public sleep_until itself requires an executing task and cannot run prestart.
-	assert(reactor_sleep(&runtime.reactor, &node.task, deadline_after(&runtime, time.Second).at) == .Pending)
+	assert(reactor_sleep(&runtime.reactors[0], &node.task, deadline_after(&runtime, time.Second).at) == .Pending)
 	assert(wake(&runtime, &node.task))
 	assert(retire_group_unstarted(&runtime, members[:]) == nil)
 	testing.expect(t, node.task.owner == nil && node.task.state == .Done && !node.task.timer_active)
-	testing.expect(t, runtime.reactor.timer_count == 0 && runtime.reactor.free_count == 1)
+	testing.expect(t, runtime.reactors[0].timer_count == 0 && runtime.reactors[0].free_count == 1)
 	testing.expect_value(t, close(socket), .Handle_Closed)
 	buffer: [1]u8
 	n, cause := net.recv_tcp(client, buffer[:])

@@ -107,14 +107,14 @@ probe_resume :: proc(data: rawptr) -> Resume_Result {
 		count, error := read(n.socket, scratch[:], deadline)
 		assert(count == 0 && error == .Pending)
 		assert(sleep_until(n.runtime, deadline) == .Pending)
-		sync.lock(&n.runtime.reactor.mu)
+		sync.lock(&n.runtime.reactors[0].mu)
 		slot, _, lookup := lookup_socket_locked(n.socket)
 		assert(lookup == nil)
 		before: [size_of(Waiter)]u8
 		copy(before[:], (cast(^[size_of(Waiter)]u8)slot)[:])
 		active, at, heap_index := n.task.timer_active, n.task.timer_deadline, n.task.timer_heap_index
-		heap_length := n.runtime.reactor.timer_count
-		sync.unlock(&n.runtime.reactor.mu)
+		heap_length := n.runtime.reactors[0].timer_count
+		sync.unlock(&n.runtime.reactors[0].mu)
 		sync.lock(&n.track.mutex)
 		allocations, frees := n.track.total_allocation_count, n.track.total_free_count
 		sync.unlock(&n.track.mutex)
@@ -126,15 +126,15 @@ probe_resume :: proc(data: rawptr) -> Resume_Result {
 		sync.lock(&n.track.mutex)
 		assert(allocations == n.track.total_allocation_count && frees == n.track.total_free_count)
 		sync.unlock(&n.track.mutex)
-		sync.lock(&n.runtime.reactor.mu)
+		sync.lock(&n.runtime.reactors[0].mu)
 		assert(bytes.equal(before[:], (cast(^[size_of(Waiter)]u8)slot)[:]))
 		assert(
 			n.task.timer_active == active &&
 			n.task.timer_deadline == at &&
 			n.task.timer_heap_index == heap_index &&
-			n.runtime.reactor.timer_count == heap_length,
+			n.runtime.reactors[0].timer_count == heap_length,
 		)
-		sync.unlock(&n.runtime.reactor.mu)
+		sync.unlock(&n.runtime.reactors[0].mu)
 	case 1, 2:
 		if n.offset < n.length {
 			observed, error := probe_stream(n.socket)
@@ -276,9 +276,9 @@ datagram_wait_resume :: proc(data: rawptr) -> Resume_Result {
 
 // socket_close_on_exec reports FD_CLOEXEC on the descriptor behind a handle.
 socket_close_on_exec :: proc(socket: Socket) -> bool {
-	sync.lock(&socket._runtime.reactor.mu)
+	sync.lock(&socket._runtime.reactors[0].mu)
 	slot, _, error := lookup_socket_locked(socket)
-	sync.unlock(&socket._runtime.reactor.mu)
+	sync.unlock(&socket._runtime.reactors[0].mu)
 	assert(error == nil)
 	flags := posix.fcntl(posix.FD(slot.socket), .GETFD)
 	assert(flags >= 0)
@@ -305,11 +305,11 @@ connect_earlier_finish_budget_survives_readiness_and_later_retry :: proc(t: ^tes
 	assert(error == nil)
 	// Model a parked finish that selected an earlier1ms budget, followed by the
 	// reactor's readiness wake before the task resumes after that budget elapsed.
-	slot := &r.reactor.slots[0]
+	slot := &r.reactors[0].slots[0]
 	earlier := deadline_after(&r, time.Millisecond)
-	set_wait_locked(&r.reactor, slot, {.Write}, earlier.at)
+	set_wait_locked(&r.reactors[0], slot, {.Write}, earlier.at)
 	time.sleep(2 * time.Millisecond)
-	reactor_prepare_task(&r.reactor, &task)
+	reactor_prepare_task(&r.reactors[0], &task)
 	previous := _current_task
 	previous_state := task.state
 	_current_task = &task
@@ -322,8 +322,8 @@ connect_earlier_finish_budget_survives_readiness_and_later_retry :: proc(t: ^tes
 	_, finish_error := finish_connect(connecting, deadline_after(&r, time.Second))
 	testing.expect_value(t, finish_error, .Deadline_Exceeded)
 	testing.expect_value(t, close_connect(connecting), .Handle_Closed)
-	testing.expect_value(t, r.reactor.deadline_waiters, 0)
-	testing.expect_value(t, r.reactor.slots[0].deadline_ns, i64(0))
+	testing.expect_value(t, r.reactors[0].deadline_waiters, 0)
+	testing.expect_value(t, r.reactors[0].slots[0].deadline_ns, i64(0))
 }
 
 @(test)
@@ -343,8 +343,8 @@ connect_zero_cutoff_retires_timed_waiter_once :: proc(t: ^testing.T) {
 	assert(register(&r, &task) == nil)
 	connecting, error := begin_connect(&r, &task, endpoint, deadline_after(&r, time.Second))
 	assert(error == nil)
-	slot := &r.reactor.slots[0]
-	set_wait_locked(&r.reactor, slot, {.Write}, slot.deadline_ns)
+	slot := &r.reactors[0].slots[0]
+	set_wait_locked(&r.reactors[0], slot, {.Write}, slot.deadline_ns)
 	previous := _current_task
 	previous_state := task.state
 	_current_task = &task
@@ -357,7 +357,7 @@ connect_zero_cutoff_retires_timed_waiter_once :: proc(t: ^testing.T) {
 	_, finish_error := finish_connect(connecting, Deadline{at = 0, epoch = r.epoch})
 	testing.expect_value(t, finish_error, .Deadline_Exceeded)
 	testing.expect_value(t, close_connect(connecting), .Handle_Closed)
-	testing.expect_value(t, r.reactor.deadline_waiters, 0)
+	testing.expect_value(t, r.reactors[0].deadline_waiters, 0)
 }
 
 @(test)
@@ -573,23 +573,23 @@ stream_probe_completion_timeout_joins_before_node_and_peer_retire :: proc(t: ^te
 	socket, error := adopt(&runtime, &n.task, peer)
 	assert(error == nil)
 	n.socket = socket
-	sync.lock(&runtime.reactor.mu)
+	sync.lock(&runtime.reactors[0].mu)
 	hinted, _, hint_error := lookup_socket_locked(n.socket)
 	assert(hint_error == nil)
 	hinted.ready += {.Read}
-	sync.unlock(&runtime.reactor.mu)
+	sync.unlock(&runtime.reactors[0].mu)
 	assert(wake(&runtime, &n.task) && start(&runtime) == nil)
 	assert(wait_idle(&runtime) == nil)
-	sync.lock(&runtime.reactor.mu)
+	sync.lock(&runtime.reactors[0].mu)
 	slot, _, lookup := lookup_socket_locked(n.socket)
 	assert(lookup == nil)
 	waiting := slot.waiting
-	sync.unlock(&runtime.reactor.mu)
+	sync.unlock(&runtime.reactors[0].mu)
 	testing.expect(t, .Read in waiting)
 	testing.expect(t, !probe_wait_done(&n, time.Millisecond))
 	testing.expect_value(t, n.done, 1)
 	testing.expect(t, runtime.scheduler.joined)
-	testing.expect_value(t, runtime.reactor.free_count, 1)
+	testing.expect_value(t, runtime.reactors[0].free_count, 1)
 	net.close(client)
 	assert(destroy(&runtime) == nil)
 }
@@ -732,9 +732,9 @@ listen_accept_connect_and_bind_udp_create_close_on_exec_descriptors :: proc(t: ^
 	peer, dial_error := net.dial_tcp(endpoint)
 	assert(dial_error == nil)
 	defer net.close(peer)
-	sync.lock(&r.reactor.mu)
+	sync.lock(&r.reactors[0].mu)
 	listener_slot, _, lookup_error := lookup_socket_locked(listener)
-	sync.unlock(&r.reactor.mu)
+	sync.unlock(&r.reactors[0].mu)
 	assert(lookup_error == nil)
 	ready := [1]posix.pollfd{{fd = posix.FD(listener_slot.socket), events = {.IN}}}
 	testing.expect_value(t, posix.poll(raw_data(ready[:]), 1, 5000), i32(1))
@@ -1202,4 +1202,85 @@ a_short_read_before_the_peers_end_still_reads_the_end :: proc(t: ^testing.T) {
 	testing.expect_value(t, n.first, nil)
 	testing.expect_value(t, string(n.got[:n.count]), "hi")
 	testing.expect_value(t, n.second, General_Error.EOF)
+}
+
+Catch_Up_Node :: struct {
+	task:                     Task,
+	runtime:                  ^Runtime,
+	socket:                   Socket,
+	calls:                    int,
+	first, second:            Error,
+	drained_before:           bool,
+	drained_after:            bool,
+	got:                      [8]u8,
+	count:                    int,
+	send, sent, completed:    sync.Sema,
+}
+
+catch_up_resume :: proc(data: rawptr) -> Resume_Result {
+	n := cast(^Catch_Up_Node)data
+	n.calls += 1
+	buffer: [8]u8
+
+	if n.calls == 1 {
+		_, n.first = read(n.socket, buffer[:])
+		return .Yield
+	}
+
+	// The peer's data arrives while this callback runs, after the budget
+	// since the worker's last poll: no other thread polls this reactor.
+	sync.post(&n.send)
+	sync.wait(&n.sent)
+	time.sleep(2 * SCHEDULER_POLL_BUDGET)
+	sync.lock(&task_reactor(n.runtime, &n.task).mu)
+	slot, _, _ := lookup_socket_locked(n.socket)
+	n.drained_before = .Read in slot.drained
+	sync.unlock(&task_reactor(n.runtime, &n.task).mu)
+	_ = runtime_now(n.runtime)
+	sync.lock(&task_reactor(n.runtime, &n.task).mu)
+	slot, _, _ = lookup_socket_locked(n.socket)
+	n.drained_after = .Read in slot.drained
+	sync.unlock(&task_reactor(n.runtime, &n.task).mu)
+	n.count, n.second = read(n.socket, n.got[:])
+
+	return .Done
+}
+
+// I/O before timers on a worker that polls its own reactor: a callback that
+// reads the clock while its worker is overdue for a poll publishes what
+// arrived first, so a read after the clock (a deadline's judgement) sees it
+// instead of a drained direction.
+@(test)
+a_clock_read_overdue_for_a_poll_publishes_the_input_first :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n := Catch_Up_Node{runtime = &r}
+	n.task = {
+		data = &n,
+		resume = catch_up_resume,
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Catch_Up_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	assert(register(&r, &n.task) == nil)
+	socket, error := adopt(&r, &n.task, peer)
+	assert(error == nil)
+	n.socket = socket
+	assert(wake(&r, &n.task) && start(&r) == nil)
+	sync.wait(&n.send)
+	_, cause := net.send_tcp(client, transmute([]u8)string("hello"))
+	testing.expect_value(t, cause, nil)
+	// The data is in the peer's receive queue before the callback goes on.
+	time.sleep(10 * time.Millisecond)
+	sync.post(&n.sent)
+	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "never finished")
+	testing.expect_value(t, n.first, General_Error.Pending)
+	testing.expect(t, n.drained_before, "the empty read drained the direction")
+	testing.expect(t, !n.drained_after, "the clock read polled the reactor")
+	testing.expect_value(t, n.second, nil)
+	testing.expect_value(t, string(n.got[:n.count]), "hello")
 }

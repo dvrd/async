@@ -52,13 +52,15 @@ Lost_Wake_Case :: struct {
 	done:        bool,
 }
 
-// Spins until the other worker sleeps in the kernel with no deadline: its
-// timeout was computed before the deadline this task arms next.
+// Spins until the worker's dedicated poller sleeps in the kernel with no
+// deadline: its timeout was computed before the deadline this task arms next.
+// Without a dedicated poller only the worker polls its reactor, between
+// callbacks, so it computes the timeout after the callback armed it.
 wait_for_blocked_poller :: proc(r: ^Runtime) {
 	for {
-		sync.lock(&r.reactor.mu)
-		blocked := r.reactor.poll_until == max(i64)
-		sync.unlock(&r.reactor.mu)
+		sync.lock(&r.reactors[0].mu)
+		blocked := r.reactors[0].poll_until == max(i64)
+		sync.unlock(&r.reactors[0].mu)
 
 		if blocked {
 			return
@@ -71,7 +73,7 @@ wait_for_blocked_poller :: proc(r: ^Runtime) {
 run_lost_wake_case :: proc(t: ^testing.T, c: ^Lost_Wake_Case) {
 	testing.set_fail_timeout(t, 30 * time.Second)
 	r := &c.runtime
-	assert(init(r, {workers = 2, task_capacity = 2, io_capacity = 2}) == nil)
+	assert(init(r, {workers = 1, task_capacity = 2, io_capacity = 2, dedicated_poller = true}) == nil)
 	c.task.data = c
 	assert(register(r, &c.task) == nil)
 
@@ -134,7 +136,7 @@ lost_wake_socket_resume :: proc(data: rawptr) -> Resume_Result {
 	return .Done
 }
 
-// The other worker computed an infinite timeout before the sleep existed.
+// The poller computed an infinite timeout before the sleep existed.
 // Only the interrupt the sleep issues ends that wait; without it the deadline
 // never fires and the test hangs to its fail timeout.
 @(test)
@@ -181,7 +183,7 @@ sleeping_with_one_worker_issues_no_interrupt :: proc(t: ^testing.T) {
 			s := cast(^Sleep_Rounds)data
 
 			if s.rounds == 0 && !s.armed {
-				s.interrupts = sync.atomic_load(&s.r.reactor.interrupts)
+				s.interrupts = sync.atomic_load(&s.r.reactors[0].interrupts)
 			}
 
 			for s.rounds < 100 {
@@ -201,7 +203,7 @@ sleeping_with_one_worker_issues_no_interrupt :: proc(t: ^testing.T) {
 				s.rounds += 1
 			}
 
-			s.interrupts = sync.atomic_load(&s.r.reactor.interrupts) - s.interrupts
+			s.interrupts = sync.atomic_load(&s.r.reactors[0].interrupts) - s.interrupts
 			sync.atomic_store(&s.done, true)
 			return .Done
 		},

@@ -1413,7 +1413,7 @@ dns_config_out_of_bounds_is_refused_before_any_socket :: proc(t: ^testing.T) {
 		c.change(&config, nine[:])
 		e := async.begin_dns(&r, &s.task, &s.query, "test.invalid", 443, .A_Only, config, dns_work(&s), deadline)
 		testing.expectf(t, e.status == .Invalid_Config, "%s: %v", c.name, e.status)
-		testing.expect_value(t, r.reactor.free_count, 2)
+		testing.expect_value(t, r.reactors[0].free_count, 2)
 	}
 
 	// The same configuration within its bounds opens the query.
@@ -1440,7 +1440,7 @@ dns_literal_of_the_other_family_is_no_data :: proc(t: ^testing.T) {
 		e := async.begin_dns(&r, &s.task, &s.query, c.host, 443, c.family, {}, dns_work(&s), deadline)
 		testing.expectf(t, e.status == .No_Data, "%s %v: %v", c.host, c.family, e.status)
 		testing.expect_value(t, len(async.dns_results(&s.query)), 0)
-		testing.expect_value(t, r.reactor.free_count, 1)
+		testing.expect_value(t, r.reactors[0].free_count, 1)
 	}
 	// Both families take either literal.
 	for host in ([]string{"127.0.0.1", "::1"}) {
@@ -1676,7 +1676,7 @@ dns_both_families_in_one_slot_keep_a_when_aaaa_is_truncated :: proc(t: ^testing.
 	testing.expect_value(t, s.status, .Success)
 	testing.expect_value(t, s.count, 1)
 	testing.expect_value(t, s.results[0], net.Endpoint{net.IP4_Address{127, 0, 0, 42}, 443})
-	testing.expect_value(t, r.reactor.free_count, 1)
+	testing.expect_value(t, r.reactors[0].free_count, 1)
 }
 
 @(test)

@@ -75,8 +75,8 @@ dns_socket_generations_close_exactly_once_without_heap :: proc(t: ^testing.T) {
 			// Another test may already hold the descriptor number: only the socket bound here must be gone.
 			reused, cause := net.bound_endpoint(fd)
 			testing.expect(t, cause != nil || reused != bound)
-			testing.expect_value(t, r.reactor.free_count, 1)
-			testing.expect_value(t, r.reactor.deadline_waiters, 0)
+			testing.expect_value(t, r.reactors[0].free_count, 1)
+			testing.expect_value(t, r.reactors[0].deadline_waiters, 0)
 		}
 	}
 }
@@ -114,14 +114,14 @@ dns_open_failure_that_is_not_the_servers_ends_the_query :: proc(t: ^testing.T) {
 		}
 		work := DNS_Workspace{s.tx[:], s.rx[:], s.aliases[:], s.results[:]}
 
-		r.reactor.enabled = false
+		r.reactors[0].enabled = false
 		e := begin_dns(&r, &task, &s.q, "test.invalid", 443, .A_Only, config, work, deadline_after(&r, time.Second))
-		r.reactor.enabled = true
+		r.reactors[0].enabled = true
 		testing.expect_value(t, e.status, DNS_Status.Network)
 		testing.expect_value(t, e.cause, Error(General_Error.Unsupported_Operation))
 		testing.expect(t, s.q._phase == .Done)
 		testing.expect_value(t, s.q._error.status, DNS_Status.Network)
-		testing.expect_value(t, r.reactor.free_count, 1)
+		testing.expect_value(t, r.reactors[0].free_count, 1)
 
 		again := begin_dns(&r, &task, &s.q, "test.invalid", 443, .A_Only, config, work, deadline_after(&r, time.Second))
 		testing.expect_value(t, again.status, DNS_Status.Success)
@@ -166,19 +166,19 @@ dns_no_slot_after_one_family_resolved_ends_that_family_alone :: proc(t: ^testing
 		// A holds the one slot; AAAA waits for it.
 		testing.expect(t, s.q._lanes[0]._phase == .Sending)
 		testing.expect(t, s.q._lanes[1]._phase == .Empty)
-		testing.expect_value(t, r.reactor.free_count, 0)
+		testing.expect_value(t, r.reactors[0].free_count, 0)
 		// A answers with one address, as dns_lane_answer records it, and its
 		// socket closes.
 		s.results[0] = {DNS_Fake_V4, 443}
 		s.q._count = 1
 		s.q._lanes[0]._first, s.q._lanes[0]._count = 0, 1
 		dns_lane_end(&s.q, 0, {})
-		testing.expect_value(t, r.reactor.free_count, 1)
+		testing.expect_value(t, r.reactors[0].free_count, 1)
 		// Another socket of the task takes the freed slot before AAAA does.
 		taken, bind_error := bind_udp(&r, &task, {net.IP4_Loopback, 0})
 		testing.expect_value(t, bind_error, nil)
 		defer _ = close(taken)
-		testing.expect_value(t, r.reactor.free_count, 0)
+		testing.expect_value(t, r.reactors[0].free_count, 0)
 		// AAAA's step opens its socket: no slot, and A is no longer live.
 		testing.expect(t, dns_lane_step(&s.q, 1))
 		testing.expect(t, s.q._lanes[1]._phase == .Done)
@@ -465,8 +465,8 @@ dns_run_end :: proc(t: ^testing.T, s: ^DNS_Run, ok: bool) {
 	} else {
 		testing.expect_value(t, intrinsics.atomic_load(&s.done), 1)
 		// Both families' sockets are closed, and no wait is left armed.
-		testing.expect_value(t, s.runtime.reactor.free_count, 2)
-		testing.expect_value(t, s.runtime.reactor.deadline_waiters, 0)
+		testing.expect_value(t, s.runtime.reactors[0].free_count, 2)
+		testing.expect_value(t, s.runtime.reactors[0].deadline_waiters, 0)
 	}
 	destroy(&s.runtime)
 	net.close(s.fake.socket)
@@ -739,7 +739,7 @@ dns_both_families_close_both_sockets_on_cancel :: proc(t: ^testing.T) {
 			if ok {
 				// Both questions sent: the task has parked on both sockets.
 				wait_idle(&s.runtime)
-				testing.expect_value(t, s.runtime.reactor.free_count, 0)
+				testing.expect_value(t, s.runtime.reactors[0].free_count, 0)
 				if by_task {
 					cancel(&s.runtime, &s.task)
 				} else {
@@ -994,10 +994,10 @@ dns_connect_gives_a_silent_address_only_its_share_of_the_deadline :: proc(t: ^te
 
 // The reactor slots in use.
 dns_race_slots :: proc(r: ^Runtime) -> int {
-	sync.lock(&r.reactor.mu)
-	defer sync.unlock(&r.reactor.mu)
+	sync.lock(&r.reactors[0].mu)
+	defer sync.unlock(&r.reactors[0].mu)
 
-	return len(r.reactor.slots) - r.reactor.free_count
+	return len(r.reactors[0].slots) - r.reactors[0].free_count
 }
 
 // Drives the dial, and ends it when the task is cancelled; records what the
@@ -1628,7 +1628,7 @@ dns_close_and_cancel_close_a_family_on_tcp :: proc(t: ^testing.T) {
 				defer net.close(client)
 				// The question is read: the task has parked on its TCP read.
 				wait_idle(&s.runtime)
-				testing.expect_value(t, s.runtime.reactor.free_count, 1)
+				testing.expect_value(t, s.runtime.reactors[0].free_count, 1)
 				testing.expect(t, dns_lane_tcp(&s.q._lanes[0]))
 				if by_task {
 					cancel(&s.runtime, &s.task)
@@ -1695,7 +1695,7 @@ dns_localhost_is_loopback_without_a_query :: proc(t: ^testing.T) {
 				work := DNS_Workspace{s.tx[:], s.rx[:], s.aliases[:], s.results[:c.capacity]}
 				e := begin_dns(&r, &task, &s.q, host, 443, c.family, config, work, deadline_after(&r, time.Second))
 				testing.expectf(t, e.status == .Success, "%q %v: %v", host, c.family, e.status)
-				testing.expect_value(t, r.reactor.free_count, 2)
+				testing.expect_value(t, r.reactors[0].free_count, 2)
 				results := dns_results(&s.q)
 				testing.expectf(t, len(results) == len(c.want), "%q %v: %v", host, c.family, results)
 				for want, i in c.want {
@@ -1746,7 +1746,7 @@ dns_onion_is_name_error_without_a_query :: proc(t: ^testing.T) {
 			for family in ([]DNS_Family{.A_Only, .AAAA_Only, .Both_A_First, .Both_AAAA_First}) {
 				e := begin_dns(&r, &task, &s.q, host, 443, family, config, work, deadline_after(&r, time.Second))
 				testing.expectf(t, e.status == .Name_Error, "%q %v: %v", host, family, e.status)
-				testing.expect_value(t, r.reactor.free_count, 2)
+				testing.expect_value(t, r.reactors[0].free_count, 2)
 				testing.expect(t, s.q._phase == .Done)
 				testing.expect_value(t, len(dns_results(&s.q)), 0)
 				testing.expect_value(t, close_dns(&s.q).status, DNS_Status.Name_Error)
@@ -1768,7 +1768,7 @@ dns_onion_is_name_error_without_a_query :: proc(t: ^testing.T) {
 		e = begin_dns(&r, &task, &s.q, "onion", 443, .A_Only, config, work, deadline_after(&r, time.Second))
 		testing.expect_value(t, e.status, DNS_Status.Success)
 		testing.expect(t, s.q._phase != .Done)
-		testing.expect_value(t, r.reactor.free_count, 1)
+		testing.expect_value(t, r.reactors[0].free_count, 1)
 		testing.expect_value(t, close_dns(&s.q).status, DNS_Status.Cancelled)
 	}
 }

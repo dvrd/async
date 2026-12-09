@@ -19,6 +19,17 @@ Adding a package: give it a layer in `LAYERS` (`tools/harness/suites.odin`) equa
 
 A vendored copy of the library needs all of `src/` under a `shared` collection named `async` (`<collection>/async`), because the root composes capsules that import each other as `shared:async/<capsule>`.
 
+## The runtime's workers
+
+Each worker of a `Runtime` (`src/runtime/scheduler.odin`, `reactor*.odin`) owns a ready queue and a reactor: its own kernel queue (epoll or kqueue), the slots of its tasks' sockets, their deadlines and its tasks' timers, each under a lock of its own. A worker polls only its own reactor, between callbacks, and from a callback that reads the runtime's clock when the worker is overdue for a poll (`worker_catch_up`), so input that came during a long callback is taken in before a deadline is judged (I/O before timers). Nothing is shared on the path of a request, so workers scale without contending for a lock.
+
+- **A task stays on one worker.** `register` places a task on the worker with the most free task capacity (the first from a rotating cursor among equals; `Task.affinity_worker`), and it runs there until it ends. Its sockets go into that worker's reactor when it adopts them, and its timer into that worker's heap. A wake from any thread queues the task on its worker and interrupts that worker's kernel wait (an eventfd on Linux, a user event on kqueue) if it is blocked there. `pin_current_task` only confirms this.
+- **Connections spread at registration.** The server's accept task registers each connection task, which lands on the emptiest worker, and adopts the accepted descriptor into that worker's reactor. One listener and one accept task serve every worker, on Linux and macOS alike. A `SO_REUSEPORT` listener per worker, with each worker's connections kept on it, measured the same on Linux, kept-alive and with a connection per request, and macOS does not balance such listeners, so it is not used.
+- **Capacities are totals.** `task_capacity` is split evenly among the workers and placement fills the emptiest, so registration fails only when every worker is full. `io_capacity` is the sockets held across the runtime: each reactor starts with an even share of the slots and grows its own (allocating, under its lock, as `reserve` does) while the total allows. `reserve` raises both totals and grows each worker to its share.
+- **A long callback delays its own worker only.** A callback that blocks or computes for a while holds its worker: that worker's other tasks, including any connection the accept task put there and the accept task itself if it shares the worker, wait for it, while other workers go on. Work that blocks belongs on the offload pool (`offload_submit`, `offload_submit_deferred`), which runs it on threads of its own and wakes the task when it is done.
+- **`dedicated_poller`** gives each worker a poller thread of its own, so its readiness and timers are published while the worker is in a callback; a ready task still waits for its worker.
+- **Lock order:** a worker's reactor, then the registry (`Scheduler.mu`: the task list, counts, placement, start and stop), then workers by number. Callbacks run with no lock held; no path holds two reactors or two workers except `reserve`, `runtime_snapshot`, `retire_group_unstarted` and `wait_idle`, which take them all in order.
+
 ## Facades
 
 A facade is root code that composes capsules into what a host would otherwise wire by hand. Capsules never import one another to build one.

@@ -6,6 +6,19 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### Each worker has its own reactor, and a task stays on the worker it was placed on
+
+Workers shared one ready queue and one reactor: any idle worker ran any ready task, and one worker at a time polled for every socket, so the reactor's and the queue's locks were taken by every worker for every request (6.7 % of CPU in `lock_slow` at four workers on Linux). Each worker now owns its queue and its reactor (epoll or kqueue, slots, deadlines, timers), and `register` places a task on the worker with the most free task capacity, where it runs, with its sockets and its timer, until it ends (docs/architecture.md, "The runtime's workers"). The server's accept task spreads connections this way: a connection stays on one worker for its life.
+
+- A callback that runs long now delays only its own worker's tasks, but it does delay them: an idle worker no longer picks up another worker's ready task. Blocking or heavy work belongs on the offload pool (`offload_submit`, `offload_submit_deferred`).
+- `Config.task_capacity` and `io_capacity` are still totals across the runtime. Each worker holds an even share of the task capacity (placement fills the emptiest, so registration fails only when all are full) and starts with an even share of the socket slots, growing its own while the total allows: `adopt`, `listen`, `bind_udp` and `begin_connect` may now allocate when one worker holds more than its share of the sockets.
+- `dedicated_poller` gives each worker a poller thread of its own instead of one for the runtime.
+- `pin_current_task` still returns the worker's thread id; every task is pinned already.
+- `wait_idle` waits until every worker is idle at one instant.
+- `Socket` names its worker (`_worker`) and is 8 bytes larger; `Runtime.reactor` became `Runtime.reactors` (one per worker) and the clock origin moved to `Runtime.started` (`runtime_now`).
+
+**Hosts check:** look for task callbacks and handlers that block (file I/O, a lock held for long, a blocking client call, heavy compression). On a multi-worker runtime other workers used to take up the slack; now such a callback stalls every connection on its worker, so move that work to the offload pool. Nothing in the API changed.
+
 ### An HTTP/1.1 request whose response was written is no longer watched for the client leaving
 
 While a handler holds a request (returns `.Waiting`), the HTTP/1.1 server reads the socket to notice a client that resets, and ends the request at once with `request.closed` (the long-poll case). It also did so after the response had been written whole, which cost every keep-alive request one more read through the reactor: `response_bytes` holds its request until the answer is out, so the handler was called back only after that read. The watch now ends with the response: a client that leaves after it has its answer ends the connection at the next read, after the handler returns, and the request ends normally. **Hosts check:** nothing to change; a handler that keeps a request after its response was written and relied on a reset to end it early sees it at its own end instead.

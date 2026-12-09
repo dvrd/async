@@ -303,7 +303,7 @@ server_accepts_a_bounded_batch_per_resume :: proc(t: ^testing.T) {
 	}
 	// Every dialed connection must be in the listen queue before the first
 	// server_accept: a dial can return before the listener has queued it.
-	native := p.r.reactor.slots[int(u32(listener._token)) - 1].socket
+	native := p.r.reactors[listener._worker].slots[int(u32(listener._token)) - 1].socket
 	queued := 0
 	for start := time.tick_now(); time.tick_since(start) < 10 * time.Second; {
 		queued = server_test_listen_queued(native)

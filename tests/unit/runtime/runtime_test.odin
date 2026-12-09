@@ -57,7 +57,8 @@ measured_reserve_reports_actual_copies_and_coherent_occupancy :: proc(t: ^testin
 		after.io_capacity == 8 &&
 		after.bookkeeping_storage_bytes > before.bookkeeping_storage_bytes,
 	)
-	testing.expect(t, r.scheduler.ready[0] == &tasks[0] && r.scheduler.ready[1] == &tasks[1])
+	// One task on each worker, still queued there after the move.
+	testing.expect(t, r.scheduler.workers[0].ready[0] == &tasks[0] && r.scheduler.workers[1].ready[0] == &tasks[1])
 	no_growth_error, no_growth := reserve_measured(&r, {tasks = 8, io = 8})
 	testing.expect(
 		t,
@@ -78,27 +79,27 @@ reserve_grows_the_timer_heap_so_every_task_can_sleep :: proc(t: ^testing.T) {
 	assert(init(&r, {workers = 1, task_capacity = 2, io_capacity = 1}) == nil)
 	defer destroy(&r)
 	tasks: [8]Task
-	base := reactor_now(&r.reactor) + i64(time.Hour)
+	base := reactor_now(&r.reactors[0]) + i64(time.Hour)
 	offsets := [?]i64{8, 1, 5, 2, 7, 3, 6, 4}
 
 	for &task, i in tasks[:2] {
 		task.io_head = -1
-		assert(reactor_sleep(&r.reactor, &task, base + offsets[i]) == .Pending)
+		assert(reactor_sleep(&r.reactors[0], &task, base + offsets[i]) == .Pending)
 	}
 	assert(reserve(&r, {tasks = 8, io = 1}) == nil)
-	testing.expect_value(t, len(r.reactor.timer_heap), 8)
+	testing.expect_value(t, len(r.reactors[0].timer_heap), 8)
 
 	for &task, i in tasks[2:] {
 		task.io_head = -1
-		assert(reactor_sleep(&r.reactor, &task, base + offsets[i + 2]) == .Pending)
+		assert(reactor_sleep(&r.reactors[0], &task, base + offsets[i + 2]) == .Pending)
 	}
-	testing.expect_value(t, r.reactor.timer_count, 8)
+	testing.expect_value(t, r.reactors[0].timer_count, 8)
 
 	for offset in i64(1) ..= 8 {
-		sync.lock(&r.reactor.mu)
-		soonest := r.reactor.timer_heap[0]
-		remove_timer_locked(&r.reactor, soonest)
-		sync.unlock(&r.reactor.mu)
+		sync.lock(&r.reactors[0].mu)
+		soonest := r.reactors[0].timer_heap[0]
+		remove_timer_locked(&r.reactors[0], soonest)
+		sync.unlock(&r.reactors[0].mu)
 		testing.expect_value(t, soonest.timer_deadline, base + offset)
 	}
 }
@@ -123,10 +124,10 @@ metrics_test_allocate :: proc(
 ) {
 	p := cast(^Metrics_Test_Allocator)data
 	if p.armed && (mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Free && old_memory != nil) {
-		reactor_free := sync.try_lock(&p.runtime.reactor.mu)
+		reactor_free := sync.try_lock(&p.runtime.reactors[0].mu)
 
 		if reactor_free {
-			sync.unlock(&p.runtime.reactor.mu)
+			sync.unlock(&p.runtime.reactors[0].mu)
 		}
 
 		scheduler_free := sync.try_lock(&p.runtime.scheduler.mu)
@@ -334,7 +335,7 @@ group_registration_rejections_are_atomic_and_allocate_nothing :: proc(t: ^testin
 
 		external_before := group_task_bytes(&external.task)
 		registered, head, count, first :=
-			runtime.scheduler.registered, runtime.scheduler.head, runtime.scheduler.count, runtime.scheduler.tasks
+			runtime.scheduler.registered, runtime.scheduler.workers[0].head, runtime.scheduler.workers[0].count, runtime.scheduler.tasks
 		old_allocations := guard.allocations
 		guard.forbid = true
 		failure := register_group(&runtime, members)
@@ -350,8 +351,8 @@ group_registration_rejections_are_atomic_and_allocate_nothing :: proc(t: ^testin
 		external_after := group_task_bytes(&external.task)
 		testing.expect(t, bytes.equal(external_before[:], external_after[:]))
 		testing.expect_value(t, runtime.scheduler.registered, registered)
-		testing.expect_value(t, runtime.scheduler.head, head)
-		testing.expect_value(t, runtime.scheduler.count, count)
+		testing.expect_value(t, runtime.scheduler.workers[0].head, head)
+		testing.expect_value(t, runtime.scheduler.workers[0].count, count)
 		testing.expect_value(t, runtime.scheduler.tasks, first)
 		assert(destroy(&runtime) == nil && destroy(&other) == nil)
 		testing.expect(t, track.current_memory_allocated == 0 && len(track.bad_free_array) == 0)
@@ -375,7 +376,7 @@ group_prestart_retirement_preserves_unrelated_fifo_and_has_no_callbacks :: proc(
 		)
 		// Local empty-ring index boundary injection; public wake/register and actual
 		// worker execution below validate compaction. This is not a claimed start.
-		runtime.scheduler.head = ring_head
+		runtime.scheduler.workers[0].head = ring_head
 		nodes: [5]Group_Node
 		order: Group_Order
 
@@ -401,7 +402,7 @@ group_prestart_retirement_preserves_unrelated_fifo_and_has_no_callbacks :: proc(
 		guard.forbid = false
 		testing.expect_value(t, guard.allocations, allocations)
 		testing.expect_value(t, runtime.scheduler.registered, 3)
-		testing.expect_value(t, runtime.scheduler.count, 3)
+		testing.expect_value(t, runtime.scheduler.workers[0].count, 3)
 
 		for index in ([2]int{1, 3}) {
 			testing.expect_value(t, nodes[index].task.state, .Done)
@@ -411,7 +412,7 @@ group_prestart_retirement_preserves_unrelated_fifo_and_has_no_callbacks :: proc(
 		expected := [3]int{0, 2, 4}
 
 		for index, i in expected {
-			testing.expect_value(t, runtime.scheduler.ready[(ring_head + i) % 7], all[index])
+			testing.expect_value(t, runtime.scheduler.workers[0].ready[(ring_head + i) % 7], all[index])
 		}
 
 		assert(start(&runtime) == nil && wait_idle(&runtime) == nil)
@@ -470,7 +471,7 @@ group_retirement_rejections_preserve_the_entire_owned_group :: proc(t: ^testing.
 		}
 
 		before := [2][size_of(Task)]u8{group_task_bytes(members[0]), group_task_bytes(members[1])}
-		count, registered := runtime.scheduler.count, runtime.scheduler.registered
+		count, registered := runtime.scheduler.workers[0].count, runtime.scheduler.registered
 		testing.expect_value(t, retire_group_unstarted(&runtime, list[:]), want)
 
 		if mode == 3 {
@@ -482,7 +483,7 @@ group_retirement_rejections_preserve_the_entire_owned_group :: proc(t: ^testing.
 			testing.expect(t, bytes.equal(before[i][:], after[:]))
 		}
 
-		testing.expect_value(t, runtime.scheduler.count, count)
+		testing.expect_value(t, runtime.scheduler.workers[0].count, count)
 		testing.expect_value(t, runtime.scheduler.registered, registered)
 	}
 

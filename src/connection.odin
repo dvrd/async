@@ -3,7 +3,6 @@ package async
 import rt "runtime"
 import "base:intrinsics"
 import "core:net"
-import "core:sync"
 import "core:time"
 
 // Why the bridge failed its connection: a broken contract between the bridge
@@ -1023,25 +1022,7 @@ connection_linger_step :: proc(s: ^Connection_Transport) -> Connection_Linger_St
 // Shuts the write side of the transport's socket: the peer reads what was sent,
 // then the end, while this side can still read.
 connection_shutdown_write :: proc(socket: rt.Socket) -> rt.Error {
-	r := socket._runtime
-
-	if r == nil {
-		return .Handle_Closed
-	}
-
-	sync.lock(&r.reactor.mu)
-	defer sync.unlock(&r.reactor.mu)
-	slot, error := rt.owned_socket_locked(socket, .Stream)
-
-	if error != nil {
-		return error
-	}
-
-	if cause := net.shutdown(slot.socket, .Send); cause != nil {
-		return cause
-	}
-
-	return {}
+	return rt.shutdown_write(socket)
 }
 
 // True once the bound transport has completed its close, or failed, and no

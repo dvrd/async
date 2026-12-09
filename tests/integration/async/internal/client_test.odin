@@ -125,9 +125,9 @@ Client_Test_Runner :: struct {
 
 // The descriptor behind a stream's runtime socket.
 client_test_descriptor :: proc(socket: rt.Socket) -> net.TCP_Socket {
-	r := socket._runtime
-	sync.lock(&r.reactor.mu)
-	defer sync.unlock(&r.reactor.mu)
+	rx := rt.socket_reactor(socket)
+	sync.lock(&rx.mu)
+	defer sync.unlock(&rx.mu)
 	slot, _, error := rt.lookup_socket_locked(socket)
 	assert(error == nil)
 

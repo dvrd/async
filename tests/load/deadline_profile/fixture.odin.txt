@@ -14,18 +14,18 @@ deadline_growth_profile :: proc(t: ^testing.T) {
 				assert(reserve(&r, {tasks = 1, io = cap}) == nil)
 				task: Task
 				for i in 0 ..< active {
-					slot := &r.reactor.slots[(cap - 1) * i / max(active - 1, 1)]
+					slot := &r.reactors[0].slots[(cap - 1) * i / max(active - 1, 1)]
 					slot.task = &task
 					assert(
-						reactor_wait_locked(&r.reactor, slot, .Read, reactor_now(&r.reactor) + i64(time.Hour), 0) ==
+						reactor_wait_locked(&r.reactors[0], slot, .Read, reactor_now(&r.reactors[0]) + i64(time.Hour), 0) ==
 						.Pending,
 					)
 				}
 				samples: [1000]i64
 				for &sample in samples {
-					reactor_interrupt(&r.reactor)
+					reactor_interrupt(&r.reactors[0])
 					start := time.tick_now()
-					reactor_poll(&r.reactor, true)
+					reactor_poll(&r.reactors[0], true)
 					sample = i64(time.tick_since(start))
 				}
 				sum: i64
@@ -44,11 +44,11 @@ deadline_growth_profile :: proc(t: ^testing.T) {
 					size_of(Runtime),
 				)
 				for i in 0 ..< active {
-					slot := &r.reactor.slots[(cap - 1) * i / max(active - 1, 1)]
-					clear_wait_locked(&r.reactor, slot)
+					slot := &r.reactors[0].slots[(cap - 1) * i / max(active - 1, 1)]
+					clear_wait_locked(&r.reactors[0], slot)
 					slot.task = nil
 				}
-				testing.expect_value(t, r.reactor.deadline_waiters, 0)
+				testing.expect_value(t, r.reactors[0].deadline_waiters, 0)
 				assert(destroy(&r) == nil)
 			}
 		}
@@ -58,21 +58,21 @@ deadline_growth_profile :: proc(t: ^testing.T) {
         r:Runtime
         assert(init(&r,{workers=1,task_capacity=1,io_capacity=1})==nil)
         task:Task
-        slot:=&r.reactor.slots[0];slot.task=&task
-        future:=reactor_now(&r.reactor)+i64(time.Hour)
+        slot:=&r.reactors[0].slots[0];slot.task=&task
+        future:=reactor_now(&r.reactors[0])+i64(time.Hour)
         samples:[1000]i64
         for &sample in samples {
             began:=time.tick_now()
             for _ in 0..<256 {
-                assert(reactor_wait_locked(&r.reactor,slot,.Read,future,0)==.Pending)
-                clear_wait_locked(&r.reactor,slot)
+                assert(reactor_wait_locked(&r.reactors[0],slot,.Read,future,0)==.Pending)
+                clear_wait_locked(&r.reactors[0],slot)
             }
             sample=i64(time.tick_since(began))/256
         }
         slice.sort(samples[:])
         fmt.printfln("CHURN rep=%d p50_ns=%d p95_ns=%d p99_ns=%d",repetition,samples[500],samples[950],samples[990])
         slot.task=nil
-        testing.expect_value(t,r.reactor.deadline_waiters,0)
+        testing.expect_value(t,r.reactors[0].deadline_waiters,0)
         assert(destroy(&r)==nil)
     }
 

@@ -64,8 +64,9 @@ Echo_Session :: struct {
 	allocator:                                        mem.Allocator,
 	buffer:                                           [4096]u8,
 	first_driven, finished:                           sync.Sema,
-	// Thread of the first resume, and whether that worker has been blocked since.
+	// Thread of the first resume; the blocked worker's thread once one is.
 	first_thread:                                     int,
+	blocked_thread:                                   int,
 	worker_blocked:                                   bool,
 	resumes, resumes_after_block, resumes_on_blocked: int,
 	handshake_thread, close_thread:                   int,
@@ -199,7 +200,7 @@ echo_resume :: proc(p: rawptr) -> async.Resume_Result {
 		echo_initialize(s)
 	} else if intrinsics.atomic_load(&s.worker_blocked) {
 		s.resumes_after_block += 1
-		if thread == s.first_thread {
+		if thread == s.blocked_thread {
 			s.resumes_on_blocked += 1
 		}
 	}
@@ -304,8 +305,11 @@ echo_client :: proc(t: ^testing.T, client: net.TCP_Socket, allocator: mem.Alloca
 	return echoed
 }
 
+// A task stays on its worker (docs/architecture.md, "The runtime's workers"):
+// a TLS connection completes on the worker that drove it first, while the
+// other worker is blocked in a callback.
 @(test)
-tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^testing.T) {
+tls_connection_completes_on_its_worker_while_the_other_is_blocked :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 6 * TLS_HANG_GUARD)
 	allocator := runtime.heap_allocator()
 	credentials := echo_store(allocator)
@@ -368,25 +372,26 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 	assert(async.wake(&r, &s.task))
 
 	// The connection has been driven once and waits for the client, which has
-	// sent nothing yet. Block the worker that drove it.
+	// sent nothing yet. Block the other worker.
 	testing.expect(t, sync.sema_wait_with_timeout(&s.first_driven, TLS_HANG_GUARD), "the connection was driven")
 	assert(async.wait_idle(&r) == nil)
 	first := s.first_thread
 	other := 0
 
 	for &b in blockers {
-		if b.thread == first {
-			assert(async.wake(&r, &b.task))
-		} else {
+		if b.thread != first {
 			other = b.thread
+			assert(async.wake(&r, &b.task))
 		}
 	}
 
 	testing.expect(t, other != 0 && other != first)
 	testing.expect(t, sync.sema_wait_with_timeout(&blocked, TLS_HANG_GUARD), "the worker is blocked")
+	s.blocked_thread = other
 	intrinsics.atomic_store(&s.worker_blocked, true)
 
-	// Handshake, echo and close all happen while that worker stays blocked.
+	// Handshake, echo and close all happen on the connection's worker while
+	// the other stays blocked.
 	echoed := echo_client(t, client, allocator)
 	testing.expect_value(t, echoed, MIGRATION_PAYLOAD)
 	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second))
@@ -397,8 +402,8 @@ tls_connection_started_on_a_blocked_worker_completes_on_the_other :: proc(t: ^te
 	testing.expect_value(t, s.closes, 1)
 	testing.expect(t, s.resumes_after_block > 0)
 	testing.expect_value(t, s.resumes_on_blocked, 0)
-	testing.expect_value(t, s.handshake_thread, other)
-	testing.expect_value(t, s.close_thread, other)
+	testing.expect_value(t, s.handshake_thread, first)
+	testing.expect_value(t, s.close_thread, first)
 
 	sync.post(&release)
 	assert(async.wait_idle(&r) == nil)

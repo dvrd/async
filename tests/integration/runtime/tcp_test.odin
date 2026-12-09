@@ -636,3 +636,93 @@ accept_times_out_at_its_deadline_and_the_listener_keeps_working :: proc(t: ^test
 		net.close(v.accepted)
 	}
 }
+
+Busy_Worker_Probe :: struct {
+	busy, echo:       async.Task,
+	socket:           async.Socket,
+	entered, release: sync.Sema,
+	echoes:           int,
+}
+
+// A callback that runs long holds only its own worker: a connection on
+// another worker is read and answered meanwhile, by that worker's own poll.
+@(test)
+a_busy_worker_does_not_stall_another_workers_connection :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: async.Runtime
+	assert(async.init(&r, {workers = 2, task_capacity = 2, io_capacity = 2}) == nil)
+	defer async.destroy(&r)
+	p := new(Busy_Worker_Probe)
+	defer free(p)
+	p.busy = {
+		data = p,
+		resume = proc(data: rawptr) -> async.Resume_Result {
+			p := cast(^Busy_Worker_Probe)data
+			sync.post(&p.entered)
+			assert(sync.sema_wait_with_timeout(&p.release, 15 * time.Second))
+			return .Done
+		},
+	}
+
+	p.echo = {
+		data = p,
+		resume = proc(data: rawptr) -> async.Resume_Result {
+			p := cast(^Busy_Worker_Probe)data
+			buffer: [16]u8
+
+			for {
+				n, error := async.read(p.socket, buffer[:])
+
+				if error == .Pending {
+					return .Waiting
+				}
+
+				if error != nil {
+					return .Done
+				}
+
+				// Counted before the write: the client may read the reply
+				// before this thread would count it after.
+				intrinsics.atomic_add(&p.echoes, 1)
+				written, write_error := async.write(p.socket, buffer[:n])
+				assert(write_error == nil && written == n)
+			}
+		},
+	}
+
+	client, peer := pair()
+	defer net.close(client)
+	// Far shorter than the hold: a stalled echo fails the read.
+	assert(net.set_option(client, .Receive_Timeout, 5 * time.Second) == nil)
+	assert(async.register(&r, &p.busy) == nil)
+	assert(async.register(&r, &p.echo) == nil)
+	testing.expect(t, p.busy.affinity_worker != p.echo.affinity_worker)
+	socket, error := async.adopt(&r, &p.echo, peer)
+	assert(error == nil)
+	p.socket = socket
+	assert(async.wake(&r, &p.busy) && async.wake(&r, &p.echo))
+	assert(async.start(&r) == nil)
+	assert(sync.sema_wait_with_timeout(&p.entered, 5 * time.Second))
+
+	for round in 0 ..< 3 {
+		message := [3]u8{'a', 'b', u8('0' + round)}
+		_, send_error := net.send_tcp(client, message[:])
+		assert(send_error == nil)
+		reply: [3]u8
+		got := 0
+
+		for got < len(reply) {
+			n, recv_error := net.recv_tcp(client, reply[got:])
+			assert(recv_error == nil && n > 0)
+			got += n
+		}
+
+		testing.expect_value(t, reply, message)
+	}
+
+	// Every echo happened while the other worker was still held.
+	testing.expect_value(t, intrinsics.atomic_load(&p.echoes), 3)
+	sync.post(&p.release)
+	async.shutdown(&r)
+	testing.expect_value(t, async.join(&r), nil)
+}

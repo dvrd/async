@@ -41,14 +41,19 @@ Waiter :: struct {
 	closed:                           bool,
 }
 
-Reactor :: struct {
+// One worker's I/O: its kernel queue, the slots of its tasks' sockets, their
+// deadlines and its tasks' timers, under its own lock. Only the worker's own
+// tasks arm waits here, and only the worker (or its dedicated poller) polls;
+// other threads take the lock to close a socket or to adopt one for a task of
+// this worker. Aligned so two reactors never share a cache line.
+Reactor :: struct #align(128) {
 	mu:               sync.Mutex,
 	runtime:          ^Runtime,
+	worker:           ^Worker,
 	slots:            []Waiter,
 	free_slots:       []int,
 	free_count:       int,
 	kernel, wake_fd:  i32,
-	started:          time.Tick,
 	allocator:        mem.Allocator,
 	enabled:          bool,
 	deadline_waiters: int,
@@ -72,19 +77,24 @@ Ready_Event :: struct {
 	closed:     bool,
 }
 
+// A reactor of worker w with capacity slots and a timer heap for
+// task_capacity tasks. Disabled (a CPU-only runtime) unless enabled; an
+// enabled reactor may start with no slot and grow (reactor_grow_locked).
 reactor_init :: proc(
 	r: ^Reactor,
 	owner: ^Runtime,
+	w: ^Worker,
 	capacity: int,
 	task_capacity: int,
+	enabled: bool,
 	allocator: mem.Allocator,
 ) -> Error {
 	r.runtime = owner
+	r.worker = w
 	r.allocator = allocator
 	r.kernel = -1
 	r.wake_fd = -1
-	r.started = clock_tick()
-	if capacity == 0 {
+	if !enabled {
 		return {}
 	}
 
@@ -133,7 +143,7 @@ reactor_init :: proc(
 }
 
 reactor_now :: proc(r: ^Reactor) -> i64 {
-	return i64(time.tick_diff(r.started, clock_tick()))
+	return runtime_now(r.runtime)
 }
 
 // Tokens are slot indices plus one, not pointers: reserve may relocate slots.
@@ -340,6 +350,42 @@ close_slot_locked :: proc(r: ^Reactor, index: int) {
 	slot.task = nil
 	r.free_slots[r.free_count] = index
 	r.free_count += 1
+	intrinsics.atomic_sub_explicit(&r.runtime.io_used, 1, .Relaxed)
+}
+
+// Under mu, with no free slot: grows the slots, which the runtime's io
+// capacity allows (io_used counts the new socket already), doubling up to that
+// capacity. Tokens are indices, so live sockets and waits survive the move.
+reactor_grow_locked :: proc(r: ^Reactor) -> Error {
+	assert(r.free_count == 0)
+	old_count := len(r.slots)
+	count := min(max(old_count * 2, 8), r.runtime.io_capacity)
+	assert(count > old_count, "the io capacity has room for the socket")
+	slots, slots_error := mem.make_slice([]Waiter, count, r.allocator)
+
+	if slots_error != nil {
+		return slots_error
+	}
+
+	free_slots, free_error := mem.make_slice([]int, count, r.allocator)
+
+	if free_error != nil {
+		delete(slots, r.allocator)
+		return free_error
+	}
+
+	copy(slots, r.slots)
+	// Pushed highest first, so the lowest new index is taken first.
+	for i in 0 ..< count - old_count {
+		free_slots[i] = count - 1 - i
+	}
+
+	delete(r.slots, r.allocator)
+	delete(r.free_slots, r.allocator)
+	r.slots, r.free_slots = slots, free_slots
+	r.free_count = count - old_count
+
+	return {}
 }
 
 reactor_release_task_locked :: proc(r: ^Reactor, task: ^Task) {
@@ -529,7 +575,7 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 
 	events: [128]Ready_Event
 	n, err := reactor_kernel_wait(r, events[:], timeout)
-	_scheduler_driver_awake(&r.runtime.scheduler)
+	_scheduler_driver_awake(r.worker)
 
 	if err != nil {
 		sync.lock(&r.mu)
@@ -573,13 +619,12 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 	}
 
 	// Batch publication locks the ready queue once per reactor batch.
-	s := &r.runtime.scheduler
-	sync.lock(&s.mu)
+	sync.lock(&r.worker.mu)
 	for task in ready_tasks[:count] {
-		wake_locked(s, task)
+		wake_locked(r.worker, task)
 	}
 
-	sync.unlock(&s.mu)
+	sync.unlock(&r.worker.mu)
 
 	if r.deadline_waiters > len(r.slots) / 4 {
 		for &slot in r.slots {

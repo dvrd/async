@@ -11,7 +11,8 @@ connect_keeps_waiter_layout_and_handle_storage_bounded :: proc(t: ^testing.T) {
 	when size_of(rawptr) == 8 {
 		// One cache line, with the cutoff of the recorded expiry.
 		testing.expect_value(t, size_of(Waiter), 64)
-		testing.expect_value(t, size_of(Connecting_Socket), 40)
+		// 40 before a Socket named the worker whose reactor holds it.
+		testing.expect_value(t, size_of(Connecting_Socket), 48)
 	}
 }
 
@@ -63,7 +64,8 @@ Slot_Fixture :: struct {
 slot_fixture_init :: proc(f: ^Slot_Fixture) {
 	assert(init(&f.r, {workers = 1, task_capacity = 1, io_capacity = 2}) == nil)
 	f.task.io_head = -1
-	f.slot = &f.r.reactor.slots[1]
+	f.task.affinity_worker = 1
+	f.slot = &f.r.reactors[0].slots[1]
 	f.original = f.slot^
 	f.slot.task = &f.task
 	f.slot.generation = 7
@@ -77,7 +79,7 @@ slot_fixture_init :: proc(f: ^Slot_Fixture) {
 }
 
 slot_fixture_destroy :: proc(f: ^Slot_Fixture) {
-	clear_wait_locked(&f.r.reactor, f.slot)
+	clear_wait_locked(&f.r.reactors[0], f.slot)
 	f.slot^ = f.original
 	assert(destroy(&f.r) == nil)
 }
@@ -216,7 +218,7 @@ operations_time_out_or_return_before_touching_the_descriptor :: proc(t: ^testing
 	// A cleared or later deadline wins over a recorded expiry, as in Go: the
 	// expiry is dropped and the descriptor is reached (-1 is EBADF).
 	f.slot.expired = {.Write}
-	f.slot.expired_at = reactor_now(&f.r.reactor)
+	f.slot.expired_at = reactor_now(&f.r.reactors[0])
 	parts := [2][]u8{{}, buffer[:]}
 	n, error = write_parts(f.live, parts[:])
 	testing.expect(t, n == 0 && error == Platform_Error.EBADF)
@@ -300,13 +302,13 @@ wait_stream_arms_reports_readiness_and_consumes_expiry :: proc(t: ^testing.T) {
 	testing.expect_value(t, wait_stream(f.live, true, false), .Pending)
 	testing.expect_value(t, f.slot.expired, Directions{})
 	testing.expect_value(t, f.slot.waiting, Directions{.Read})
-	testing.expect_value(t, f.r.reactor.deadline_waiters, 0)
+	testing.expect_value(t, f.r.reactors[0].deadline_waiters, 0)
 	f.slot.ready = {.Write}
 	testing.expect_value(t, wait_stream(f.live, true, true), nil)
 	testing.expect_value(t, f.slot.ready, Directions{})
 	testing.expect_value(t, wait_stream(f.live, true, false, deadline_after(&f.r, time.Hour)), .Pending)
 	testing.expect_value(t, f.slot.waiting, Directions{.Read})
-	testing.expect_value(t, f.r.reactor.deadline_waiters, 1)
+	testing.expect_value(t, f.r.reactors[0].deadline_waiters, 1)
 	testing.expect_value(t, wait_datagram({_socket = f.live}, true, false), .Bad_Socket)
 }
 
@@ -330,29 +332,34 @@ listen_and_admission_refuse_before_opening_a_descriptor :: proc(t: ^testing.T) {
 		testing.expect_value(t, error, .Invalid_Config)
 	}
 
-	testing.expect_value(t, socket_admission_locked(&r, nil), .Not_Registered)
-	testing.expect_value(t, socket_admission_locked(&r, &task), .Not_Registered)
+	testing.expect_value(t, socket_admission_locked(&r, &r.reactors[0], nil), .Not_Registered)
+	testing.expect_value(t, socket_admission_locked(&r, &r.reactors[0], &task), .Not_Registered)
 	owner := Task {
 		resume = proc(_: rawptr) -> Resume_Result {return .Waiting},
 	}
 
 	assert(register(&r, &owner) == nil)
 	defer unregister(&r, &owner)
-	testing.expect_value(t, socket_admission_locked(&r, &owner), nil)
+	testing.expect_value(t, socket_admission_locked(&r, &r.reactors[0], &owner), nil)
 
 	for state in ([]Task_State{.Queued, .Running, .Done}) {
 		owner.state = state
-		testing.expectf(t, socket_admission_locked(&r, &owner) == .Task_Busy, "%v", state)
+		testing.expectf(t, socket_admission_locked(&r, &r.reactors[0], &owner) == .Task_Busy, "%v", state)
 	}
 
 	owner.state = .Waiting
 	intrinsics.atomic_store(&owner.cancel_requested, true)
-	testing.expect_value(t, socket_admission_locked(&r, &owner), .Host_Cancelled)
+	testing.expect_value(t, socket_admission_locked(&r, &r.reactors[0], &owner), .Host_Cancelled)
 	intrinsics.atomic_store(&owner.cancel_requested, false)
-	free_count := r.reactor.free_count
-	r.reactor.free_count = 0
-	testing.expect_value(t, socket_admission_locked(&r, &owner), .Capacity)
-	r.reactor.free_count = free_count
+	// A free slot of the worker's own, or room in the runtime's io capacity
+	// to grow one.
+	free_count := r.reactors[0].free_count
+	r.reactors[0].free_count = 0
+	testing.expect_value(t, socket_admission_locked(&r, &r.reactors[0], &owner), nil)
+	r.io_used = r.io_capacity
+	testing.expect_value(t, socket_admission_locked(&r, &r.reactors[0], &owner), .Capacity)
+	r.io_used = 0
+	r.reactors[0].free_count = free_count
 }
 
 // A direction whose last operation found the socket empty, with no event of
@@ -371,7 +378,7 @@ a_drained_direction_waits_without_touching_the_descriptor :: proc(t: ^testing.T)
 	n, error := read(f.live, buffer[:], deadline_after(&f.r, time.Hour))
 	testing.expect(t, n == 0 && error == .Pending)
 	testing.expect_value(t, f.slot.waiting, Directions{.Read})
-	testing.expect_value(t, f.r.reactor.deadline_waiters, 1)
+	testing.expect_value(t, f.r.reactors[0].deadline_waiters, 1)
 	testing.expect_value(t, f.slot.probing, Directions{})
 	n, error = read(f.live, buffer[:0])
 	testing.expect(t, n == 0 && error == nil)
@@ -400,7 +407,7 @@ operation_wait_spends_readiness_recorded_before_the_operation :: proc(t: ^testin
 	testing.expect_value(t, f.slot.drained, Directions{.Read})
 	testing.expect_value(t, f.slot.waiting, Directions{.Read})
 	// An event while the operation ran: published, it clears probing.
-	testing.expect(t, reactor_publish_locked(&f.r.reactor, f.slot, {directions = {.Read}}))
+	testing.expect(t, reactor_publish_locked(&f.r.reactors[0], f.slot, {directions = {.Read}}))
 	testing.expect_value(t, f.slot.waiting, Directions{})
 	testing.expect_value(t, f.slot.drained, Directions{})
 	testing.expect_value(t, f.slot.probing, Directions{})
@@ -414,7 +421,7 @@ operation_wait_spends_readiness_recorded_before_the_operation :: proc(t: ^testin
 	testing.expect_value(t, wait_socket(f.live, .Read, {}), .Pending)
 	testing.expect_value(t, f.slot.drained, Directions{})
 	// An event of the other direction leaves a waiting read alone.
-	testing.expect(t, !reactor_publish_locked(&f.r.reactor, f.slot, {directions = {.Write}}))
+	testing.expect(t, !reactor_publish_locked(&f.r.reactors[0], f.slot, {directions = {.Write}}))
 	testing.expect_value(t, f.slot.waiting, Directions{.Read})
 }
 
@@ -430,7 +437,7 @@ a_short_read_drains_until_the_peer_ended_its_side :: proc(t: ^testing.T) {
 	read_emptied(f.live)
 	testing.expect_value(t, f.slot.drained, Directions{.Read})
 	testing.expect_value(t, f.slot.ready, Directions{})
-	testing.expect(t, !reactor_publish_locked(&f.r.reactor, f.slot, {directions = {.Read}, closed = true}))
+	testing.expect(t, !reactor_publish_locked(&f.r.reactors[0], f.slot, {directions = {.Read}, closed = true}))
 	testing.expect(t, f.slot.closed)
 	testing.expect_value(t, f.slot.drained, Directions{})
 	f.slot.probing = {.Read}

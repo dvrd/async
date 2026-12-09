@@ -12,56 +12,85 @@ Scheduler_Error :: General_Error
 
 SCHEDULER_POLL_BUDGET :: time.Millisecond
 
-// Optional readiness driver. Only one thread polls at a time: a worker between
-// callbacks, or the dedicated poller thread when one is configured. poll may call
-// _scheduler_driver_awake followed by _scheduler_wake; interrupt must not acquire scheduler locks.
+// Optional readiness driver of one worker. Only one thread polls it at a time:
+// its worker between callbacks, or the worker's dedicated poller thread when
+// one is configured. poll may call _scheduler_driver_awake followed by
+// _scheduler_wake; interrupt must not acquire scheduler locks.
 Driver :: struct {
 	data:      rawptr,
 	poll:      proc(data: rawptr, block: bool),
 	interrupt: proc(data: rawptr),
 }
 
-// All queue/task state uses one mutex. Callbacks execute without that mutex.
-// Lifecycle calls (_scheduler_init/_scheduler_start/_scheduler_join/_scheduler_destroy) belong to
+// One worker: its thread, its ready queue and the driver it polls. A task is
+// placed on a worker when it registers (Task.affinity_worker) and runs only
+// there for its registered life, so the queue, its lock and the worker's
+// reactor are shared with other threads only for wakes from them. Aligned so
+// two workers never share a cache line.
+Worker :: struct #align(128) {
+	scheduler:                               ^Scheduler,
+	// One-based: the value of Task.affinity_worker and _worker_number.
+	number:                                  u32,
+	mu:                                      sync.Mutex,
+	// The worker parked on it, with nothing to run and no poll of its own.
+	ready_changed:                           sync.Cond,
+	// Broadcast when the queue empties with no callback running (wait_idle).
+	state_changed:                           sync.Cond,
+	ready:                                   []^Task,
+	head, count:                             int,
+	// A callback, on_done included, is running.
+	active:                                  bool,
+	parked:                                  bool,
+	stopping:                                bool,
+	polling, poll_blocked, poll_interrupted: bool,
+	driver:                                  Driver,
+	handle:                                  ^thread.Thread,
+	// With Scheduler.dedicated, poller alone runs the driver and the worker never polls.
+	poller:                                  ^thread.Thread,
+	// Under Scheduler.mu: the tasks placed here, those of them in on_done, and
+	// how many may be (len(ready), and the worker's timer heap).
+	registered, retiring, capacity:          int,
+}
+
+// The registry and the lifecycle: every registered task, the task capacity,
+// placement, start and stop. Each worker's queue has its own lock
+// (Worker.mu). Lock order: a worker's reactor, then the registry (mu), then
+// workers by number. Callbacks execute without any of them. Lifecycle calls
+// (_scheduler_init/_scheduler_start/_scheduler_join/_scheduler_destroy) belong to
 // one controlling thread. The scheduler must stay at a stable address and must not be copied.
 Scheduler :: struct {
 	runtime:                                             ^Runtime,
 	allocator:                                           mem.Allocator,
 	allocation_error:                                    mem.Allocator_Error,
 	mu:                                                  sync.Mutex,
-	ready_changed:                                       sync.Cond,
-	state_changed:                                       sync.Cond,
-	ready:                                               []^Task,
-	head, count:                                         int,
-	active:                                              int,
-	// Workers parked on ready_changed with nothing to run and no poll to take.
-	idle:                                                int,
-	// Parked workers signalled that have not taken mu back yet. Each costs a
-	// system call, and another signal while one is on its way may wake
-	// nobody new: one per parked worker is enough.
-	waking:                                              int,
+	// The workers wait on it at start, until the whole pool exists.
+	start_changed:                                       sync.Cond,
+	workers:                                             []Worker,
 	tasks:                                               ^Task,
-	registered:                                          int,
-	retiring:                                            int,
-	threads:                                             []^thread.Thread,
-	// With dedicated set, poller alone runs the driver and workers never poll.
-	poller:                                              ^thread.Thread,
+	registered, retiring, capacity:                      int,
+	// Where placement looks first among equally loaded workers.
+	cursor:                                              int,
 	dedicated:                                           bool,
 	initialized:                                         bool,
 	started:                                             bool,
 	starting:                                            bool,
 	stopping:                                            bool,
 	joined:                                              bool,
-	driver:                                              Driver,
-	polling, poll_blocked, poll_interrupted:             bool,
 	foreground, foreground_running, foreground_finished: bool,
 	// The workers' temp arenas, temp_bytes each: worker n has the nth.
 	temp:                                                []u8,
 	temp_bytes:                                          int,
 }
 
-// Initial storage (or explicit reserve) bounds queue usage:
-// each task can have at most one entry, so _scheduler_wake never allocates or overflows.
+// The share of total that worker index (zero-based) of count holds: total
+// split evenly, the remainder to the first workers.
+worker_share :: proc(total, count, index: int) -> int {
+	return total / count + (1 if index < total % count else 0)
+}
+
+// Initial storage (or explicit reserve) bounds queue usage: each task has at
+// most one entry, in its own worker's queue, and a worker holds at most its
+// share of the task capacity, so _scheduler_wake never allocates or overflows.
 _scheduler_init :: proc(
 	s: ^Scheduler,
 	workers: int,
@@ -79,37 +108,86 @@ _scheduler_init :: proc(
 
 	s.allocator = allocator
 	var_err: mem.Allocator_Error
-	s.ready, var_err = mem.make_slice([]^Task, task_capacity, allocator)
+	s.workers, var_err = mem.make_slice([]Worker, workers, allocator)
 
 	if var_err != nil {
 		s.allocation_error = var_err
 		return var_err
 	}
 
-	s.threads, var_err = mem.make_slice([]^thread.Thread, workers, allocator)
+	for &w, i in s.workers {
+		w.scheduler = s
+		w.number = u32(i + 1)
+		w.capacity = worker_share(task_capacity, workers, i)
+		w.ready, var_err = mem.make_slice([]^Task, w.capacity, allocator)
 
-	if var_err != nil {
-		s.allocation_error = var_err
-		delete(s.ready, allocator)
-		s.ready = nil
-		return var_err
+		if var_err != nil {
+			s.allocation_error = var_err
+			scheduler_free_workers(s)
+			return var_err
+		}
 	}
 
 	s.temp, var_err = mem.make_slice([]u8, workers * temp_bytes, allocator)
 
 	if var_err != nil {
 		s.allocation_error = var_err
-		delete(s.threads, allocator)
-		delete(s.ready, allocator)
-		s.threads, s.ready = nil, nil
+		scheduler_free_workers(s)
 		return var_err
 	}
 
+	s.capacity = task_capacity
 	s.temp_bytes = temp_bytes
-
 	s.initialized = true
 
 	return nil
+}
+
+scheduler_free_workers :: proc(s: ^Scheduler) {
+	for &w in s.workers {
+		delete(w.ready, s.allocator)
+	}
+
+	delete(s.workers, s.allocator)
+	s.workers = nil
+}
+
+// The worker a registered task belongs to, or nil. Its number is fixed while
+// the task is registered, so a producer that may wake the task reads it
+// without a lock; the worker's lock then confirms the registration.
+task_worker :: proc(s: ^Scheduler, task: ^Task) -> ^Worker {
+	if task == nil {
+		return nil
+	}
+
+	number := int(task.affinity_worker)
+
+	if number == 0 || number > len(s.workers) {
+		return nil
+	}
+
+	return &s.workers[number - 1]
+}
+
+// The worker a new task goes to: the one with the most free capacity, the
+// first from the cursor among equals. Connections registered by one accept
+// task spread evenly this way, and a worker whose tasks finished fills first.
+place_locked :: proc(s: ^Scheduler) -> ^Worker {
+	best: ^Worker
+	best_free := 0
+
+	for offset in 0 ..< len(s.workers) {
+		w := &s.workers[(s.cursor + offset) % len(s.workers)]
+		free := w.capacity - w.registered - w.retiring
+
+		if free > best_free {
+			best, best_free = w, free
+		}
+	}
+
+	s.cursor = (s.cursor + 1) % len(s.workers)
+
+	return best
 }
 
 // Register only while external producers cannot access this task. Never
@@ -131,14 +209,16 @@ _scheduler_register_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Erro
 		return .Already_Registered
 	}
 
-	if s.registered + s.retiring == len(s.ready) {
+	if s.registered + s.retiring == s.capacity {
 		return .Capacity
 	}
 
+	w := place_locked(s)
+	assert(w != nil, "a worker has room while the scheduler does")
 	task.owner = s
 	task.runtime = s.runtime
 	task.state = .Waiting
-	task.affinity_worker = 0
+	task.affinity_worker = w.number
 	task.wake_pending = false
 	task.previous = nil
 	task.next = s.tasks
@@ -152,12 +232,14 @@ _scheduler_register_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Erro
 	task.timer_active = false
 	task.timer_heap_index = 0
 	s.registered += 1
+	w.registered += 1
 
 	return .None
 }
 
 // Stop external producers before unregister/free. Waiting is not itself proof
-// that no external I/O callback will _scheduler_wake the task again.
+// that no external I/O callback will _scheduler_wake the task again. Caller
+// holds the registry lock; a task that may still run also needs its worker's.
 _scheduler_unregister_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Error {
 	if !s.initialized {
 		return .Not_Initialized
@@ -171,6 +253,8 @@ _scheduler_unregister_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Er
 		return .Task_Busy
 	}
 
+	w := task_worker(s, task)
+	assert(w != nil, "a registered task has a worker")
 	if task.previous != nil {
 		task.previous.next = task.next
 	} else {
@@ -182,7 +266,9 @@ _scheduler_unregister_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Er
 	}
 
 	s.registered -= 1
+	w.registered -= 1
 	task.owner = nil
+	task.affinity_worker = 0
 	task.previous = nil
 	task.next = nil
 
@@ -193,20 +279,27 @@ _scheduler_unregister_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Er
 // Queued wakes coalesce. A running _scheduler_wake schedules another execution only after
 // the current callback returns; a terminal callback discards that notification.
 _scheduler_wake :: proc(s: ^Scheduler, task: ^Task) -> bool {
-	sync.lock(&s.mu)
-	defer sync.unlock(&s.mu)
+	w := task_worker(s, task)
 
-	return wake_locked(s, task)
+	if w == nil {
+		return false
+	}
+
+	sync.lock(&w.mu)
+	defer sync.unlock(&w.mu)
+
+	return wake_locked(w, task)
 }
 
-wake_locked :: proc(s: ^Scheduler, task: ^Task) -> bool {
-	if !s.initialized || s.stopping || task == nil || task.owner != s {
+// Under the task's worker lock.
+wake_locked :: proc(w: ^Worker, task: ^Task) -> bool {
+	if w.stopping || task == nil || task.owner != w.scheduler || task.affinity_worker != w.number {
 		return false
 	}
 
 	switch task.state {
 	case .Waiting:
-		enqueue_locked(s, task)
+		enqueue_locked(w, task)
 	case .Queued:
 	// One queue entry already represents this notification.
 	case .Running:
@@ -218,21 +311,19 @@ wake_locked :: proc(s: ^Scheduler, task: ^Task) -> bool {
 	return true
 }
 
-enqueue_locked :: proc(s: ^Scheduler, task: ^Task) {
-	assert(s.count < len(s.ready))
+enqueue_locked :: proc(w: ^Worker, task: ^Task) {
+	assert(w.count < len(w.ready))
 	task.state = .Queued
-	s.ready[(s.head + s.count) % len(s.ready)] = task
-	s.count += 1
-	if task.affinity_worker == 0 {
-		notify_locked(s)
-	} else {
-		sync.cond_broadcast(&s.ready_changed)
+	w.ready[(w.head + w.count) % len(w.ready)] = task
+	w.count += 1
+	if w.parked {
+		sync.cond_signal(&w.ready_changed)
 	}
 
 	// A polling worker must return to run the task. A dedicated poller never
 	// runs tasks, so it keeps waiting for readiness.
-	if !s.dedicated {
-		interrupt_poll_locked(s)
+	if !w.scheduler.dedicated {
+		interrupt_poll_locked(w)
 	}
 }
 
@@ -262,47 +353,53 @@ _scheduler_start :: proc(s: ^Scheduler, use_current_thread := false) -> Schedule
 
 	failed := false
 
-	for &handle, i in s.threads {
-		if use_current_thread && i == len(s.threads) - 1 {
+	for &w, i in s.workers {
+		if use_current_thread && i == len(s.workers) - 1 {
 			break
 		}
 
 		saved_allocator := context.allocator
 		context.allocator = s.allocator
-		handle = thread.create_and_start_with_poly_data2(s, u32(i + 1), worker_loop)
+		w.handle = thread.create_and_start_with_poly_data2(s, &w, worker_loop)
 		context.allocator = saved_allocator
 
-		if handle == nil {
+		if w.handle == nil {
 			failed = true
 			break
 		}
 	}
 
 	if !failed && s.dedicated {
-		saved_allocator := context.allocator
-		context.allocator = s.allocator
-		s.poller = thread.create_and_start_with_poly_data(s, poller_loop)
-		context.allocator = saved_allocator
-		failed = s.poller == nil
+		for &w in s.workers {
+			saved_allocator := context.allocator
+			context.allocator = s.allocator
+			w.poller = thread.create_and_start_with_poly_data(&w, poller_loop)
+			context.allocator = saved_allocator
+
+			if w.poller == nil {
+				failed = true
+				break
+			}
+		}
 	}
 
 	sync.lock(&s.mu)
 	s.started = !failed
 	s.starting = false
-	sync.cond_broadcast(&s.ready_changed)
+	sync.cond_broadcast(&s.start_changed)
 	sync.unlock(&s.mu)
 
 	if failed {
-		for &handle in s.threads {
-			if handle != nil {
-				thread.destroy(handle)
-				handle = nil
+		for &w in s.workers {
+			if w.handle != nil {
+				thread.destroy(w.handle)
+				w.handle = nil
 			}
-		}
 
-		if s.poller != nil {
-			thread.destroy(s.poller)
-			s.poller = nil
+			if w.poller != nil {
+				thread.destroy(w.poller)
+				w.poller = nil
+			}
 		}
 
 		return .Thread_Creation_Failed
@@ -311,13 +408,15 @@ _scheduler_start :: proc(s: ^Scheduler, use_current_thread := false) -> Schedule
 	return .None
 }
 
-// Configure before _scheduler_start. A driver is optional for CPU-only users.
-// dedicated moves every poll to one extra thread that only publishes ready tasks,
-// so readiness, timers and deadlines advance while all workers are in callbacks.
+// Configure before _scheduler_start, for each worker (zero-based) that polls.
+// A driver is optional for CPU-only users. dedicated moves every worker's poll
+// to a thread of its own that only publishes ready tasks, so readiness, timers
+// and deadlines advance while the worker is in a callback.
 _scheduler_set_driver :: proc(
 	s: ^Scheduler,
 	driver: Driver,
 	dedicated := false,
+	worker := 0,
 ) -> Scheduler_Error {
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
@@ -329,11 +428,11 @@ _scheduler_set_driver :: proc(
 		return .Already_Started
 	}
 
-	if driver.poll == nil || driver.interrupt == nil {
+	if driver.poll == nil || driver.interrupt == nil || worker < 0 || worker >= len(s.workers) {
 		return .Invalid_Driver
 	}
 
-	s.driver = driver
+	s.workers[worker].driver = driver
 	s.dedicated = dedicated
 
 	return .None
@@ -341,30 +440,21 @@ _scheduler_set_driver :: proc(
 
 // Called as soon as the kernel wait returns, before publishing ready tasks.
 // The polling lease remains held until poll returns, avoiding competing polls.
-_scheduler_driver_awake :: proc(s: ^Scheduler) {
-	sync.lock(&s.mu)
-	s.poll_blocked = false
-	sync.unlock(&s.mu)
+_scheduler_driver_awake :: proc(w: ^Worker) {
+	sync.lock(&w.mu)
+	w.poll_blocked = false
+	sync.unlock(&w.mu)
 }
 
-// Wakes one parked worker that no signal is on its way to. A worker woken
-// for work another took looks for work, or the poll, before it parks again.
-notify_locked :: proc(s: ^Scheduler) {
-	if s.idle > s.waking {
-		s.waking += 1
-		sync.cond_signal(&s.ready_changed)
+interrupt_poll_locked :: proc(w: ^Worker) {
+	if w.poll_blocked && !w.poll_interrupted {
+		w.poll_interrupted = true
+		w.driver.interrupt(w.driver.data)
 	}
 }
 
-interrupt_poll_locked :: proc(s: ^Scheduler) {
-	if s.poll_blocked && !s.poll_interrupted {
-		s.poll_interrupted = true
-		s.driver.interrupt(s.driver.data)
-	}
-}
-
-// Participate after _scheduler_start(use_current_thread=true). Exactly the configured
-// number of workers then exists, including this controlling thread.
+// Participate after _scheduler_start(use_current_thread=true): the caller is
+// the last worker. Exactly the configured number of workers then exists.
 _scheduler_run_current :: proc(s: ^Scheduler) -> Scheduler_Error {
 	sync.lock(&s.mu)
 
@@ -380,7 +470,7 @@ _scheduler_run_current :: proc(s: ^Scheduler) -> Scheduler_Error {
 
 	s.foreground_running = true
 	sync.unlock(&s.mu)
-	worker_loop(s, u32(len(s.threads)))
+	worker_loop(s, &s.workers[len(s.workers) - 1])
 	sync.lock(&s.mu)
 	s.foreground_running = false
 	s.foreground_finished = true
@@ -389,36 +479,47 @@ _scheduler_run_current :: proc(s: ^Scheduler) -> Scheduler_Error {
 	return .None
 }
 
-poll_locked :: proc(s: ^Scheduler, block: bool) {
-	s.polling = true
-	s.poll_blocked = block
-	s.poll_interrupted = false
-	sync.unlock(&s.mu)
-	s.driver.poll(s.driver.data, block)
-	sync.lock(&s.mu)
-	s.poll_blocked = false
-	s.polling = false
+poll_locked :: proc(w: ^Worker, block: bool) {
+	w.polling = true
+	w.poll_blocked = block
+	w.poll_interrupted = false
+	sync.unlock(&w.mu)
+	w.driver.poll(w.driver.data, block)
+	sync.lock(&w.mu)
+	w.poll_blocked = false
+	w.polling = false
 }
 
-// The dedicated poller blocks in the driver and never executes a task. Stop
-// interrupts its wait; wakes are rejected from then on, so it has nothing left
-// to publish and exits without draining.
-poller_loop :: proc(s: ^Scheduler) {
+// Waits at the start gate; false when the pool failed to start.
+scheduler_wait_start :: proc(s: ^Scheduler) -> bool {
 	sync.lock(&s.mu)
+	defer sync.unlock(&s.mu)
 	for s.starting {
-		sync.cond_wait(&s.ready_changed, &s.mu)
+		sync.cond_wait(&s.start_changed, &s.mu)
 	}
 
-	for s.started && !s.stopping {
-		poll_locked(s, true)
-	}
-
-	sync.unlock(&s.mu)
+	return s.started
 }
 
-worker_loop :: proc(s: ^Scheduler, worker: u32) {
+// A dedicated poller blocks in its worker's driver and never executes a task.
+// Stop interrupts its wait; wakes are rejected from then on, so it has nothing
+// left to publish and exits without draining.
+poller_loop :: proc(w: ^Worker) {
+	if !scheduler_wait_start(w.scheduler) {
+		return
+	}
+
+	sync.lock(&w.mu)
+	for !w.stopping {
+		poll_locked(w, true)
+	}
+
+	sync.unlock(&w.mu)
+}
+
+worker_loop :: proc(s: ^Scheduler, w: ^Worker) {
 	previous_worker := _worker_number
-	_worker_number = worker
+	_worker_number = w.number
 	defer {
 		_worker_number = previous_worker
 	}
@@ -429,28 +530,27 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		_worker_runtime = previous_runtime
 	}
 
-	sync.lock(&s.mu)
-	for s.starting {
-		sync.cond_wait(&s.ready_changed, &s.mu)
-	}
-
-	started := s.started
-	sync.unlock(&s.mu)
-	if !started {
+	if !scheduler_wait_start(s) {
 		return
 	}
 
-	assert(worker >= 1 && int(worker) <= len(s.threads))
 	temp: mem.Arena
-	mem.arena_init(&temp, s.temp[int(worker - 1) * s.temp_bytes:][:s.temp_bytes])
+	mem.arena_init(&temp, s.temp[int(w.number - 1) * s.temp_bytes:][:s.temp_bytes])
 	temp_allocator := mem.arena_allocator(&temp)
+	reactor := &s.runtime.reactors[w.number - 1]
 	dispatched := 0
 	poll_started: time.Tick
 	// Immutable after start. False for CPU-only runtimes and dedicated pollers.
-	polls := s.driver.poll != nil && !s.dedicated
+	polls := w.driver.poll != nil && !s.dedicated
 
 	if polls {
 		poll_started = clock_tick()
+		_worker_polled = poll_started
+		_worker_polling = w
+	}
+
+	defer {
+		_worker_polling = nil
 	}
 
 	for {
@@ -463,56 +563,42 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 			dispatched > 0 &&
 			(dispatched >= 32 ||
 				time.tick_diff(poll_started, clock_tick()) >= SCHEDULER_POLL_BUDGET)
-		sync.lock(&s.mu)
-		// Set by either poll below: this worker held the poll since it last ran
-		// a task, so workers that looked meanwhile found it taken and parked.
-		polled := false
+		sync.lock(&w.mu)
 
-		if poll_due && !s.polling {
-			poll_locked(s, false)
-			polled = true
+		if poll_due {
+			poll_locked(w, false)
 			dispatched = 0
 			poll_started = clock_tick()
+			_worker_polled = poll_started
 		}
 
-		task := take_ready_locked(s, worker)
+		task := take_ready_locked(w)
 
-		for task == nil && !s.stopping {
-			if polls && !s.polling {
-				poll_locked(s, true)
-				polled = true
+		for task == nil && !w.stopping {
+			if polls {
+				poll_locked(w, true)
 				dispatched = 0
 				poll_started = clock_tick()
+				_worker_polled = poll_started
 			} else {
-				s.idle += 1
-				sync.cond_wait(&s.ready_changed, &s.mu)
-				s.idle -= 1
-				// A broadcast or a spurious return wakes workers no signal
-				// counted: the count only errs low, costing a spare signal.
-				s.waking = max(s.waking - 1, 0)
+				w.parked = true
+				sync.cond_wait(&w.ready_changed, &w.mu)
+				w.parked = false
 			}
 
-			task = take_ready_locked(s, worker)
+			task = take_ready_locked(w)
 		}
 
-		if task == nil && s.stopping {
-			sync.unlock(&s.mu)
+		if task == nil {
+			sync.unlock(&w.mu)
 			return
 		}
 
-		// This worker was the poller and now enters a callback. A parked worker
-		// may have looked for work while the poll was still held, seen nothing
-		// it could take (the task is pinned here) and parked. Hand it the
-		// poll, or nobody waits for readiness until this returns.
-		if polled {
-			notify_locked(s)
-		}
-
-		assert(task.state == .Queued && task.owner == s)
+		assert(task.state == .Queued && task.owner == s && task.affinity_worker == w.number)
 		task.state = .Running
 		task.wake_pending = false
-		s.active += 1
-		sync.unlock(&s.mu)
+		w.active = true
+		sync.unlock(&w.mu)
 
 		result := Resume_Result.Done
 		_current_task = task
@@ -524,7 +610,7 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		}
 
 		if callback != nil {
-			reactor_prepare_task(&s.runtime.reactor, task)
+			reactor_prepare_task(reactor, task)
 			callback_context := context
 			context.allocator = runtime.heap_allocator()
 			context.temp_allocator = temp_allocator
@@ -535,23 +621,23 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 
 		// An on_cancel that armed a timer or an I/O wait (both carry a
 		// deadline for a cancelled task) waits for it instead of spinning.
-		// Checked before the scheduler lock: the reactor's is taken first.
+		// Checked before the worker lock: the reactor's is taken first.
 		armed := false
 
 		if tearing_down && callback != nil && result == .Waiting {
-			armed = reactor_task_armed(&s.runtime.reactor, task)
+			armed = reactor_task_armed(reactor, task)
 		}
 
 		_current_task = nil
 		dispatched += 1
 
-		sync.lock(&s.mu)
+		sync.lock(&w.mu)
 		assert(task.state == .Running)
 
 		if intrinsics.atomic_load_explicit(&task.cancel_requested, .Acquire) {
 			if task.on_cancel == nil {
 				result = .Done
-			} else if result != .Done && !(armed && !s.stopping) {
+			} else if result != .Done && !(armed && !w.stopping) {
 				// While stopping, workers leave once nothing is ready: a
 				// waiting task would never finish, so teardown keeps
 				// running.
@@ -565,25 +651,28 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		switch result {
 		case .Waiting:
 			if notified {
-				enqueue_locked(s, task)
+				enqueue_locked(w, task)
 			} else {
 				task.state = .Waiting
 			}
 		case .Yield:
-			enqueue_locked(s, task)
+			enqueue_locked(w, task)
 		case .Done:
 			// Keep Running until reactor references have been removed. Manual
 			// unregister must not free storage during this final cleanup.
-			sync.unlock(&s.mu)
-			reactor_release_task(&s.runtime.reactor, task)
-			sync.lock(&s.mu)
+			sync.unlock(&w.mu)
+			reactor_release_task(reactor, task)
+			sync.lock(&w.mu)
 			task.state = .Done
+			sync.unlock(&w.mu)
 
 			if task.on_done != nil {
 				done, data := task.on_done, task.data
+				sync.lock(&s.mu)
 				unlinked := _scheduler_unregister_locked(s, task)
 				assert(unlinked == .None)
 				s.retiring += 1
+				w.retiring += 1
 				sync.unlock(&s.mu)
 				cleanup_context := context
 				context.allocator = runtime.heap_allocator()
@@ -594,15 +683,19 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 				// Task storage may have been freed. Access only the scheduler now.
 				sync.lock(&s.mu)
 				s.retiring -= 1
+				w.retiring -= 1
+				sync.unlock(&s.mu)
 			}
+
+			sync.lock(&w.mu)
 		}
 
-		s.active -= 1
-		if s.active == 0 && s.count == 0 {
-			sync.cond_broadcast(&s.state_changed)
+		w.active = false
+		if w.count == 0 {
+			sync.cond_broadcast(&w.state_changed)
 		}
 
-		sync.unlock(&s.mu)
+		sync.unlock(&w.mu)
 	}
 }
 
@@ -618,15 +711,26 @@ _scheduler_request_stop :: proc(s: ^Scheduler) {
 
 	s.stopping = true
 
+	// Every waiting task is queued before any worker learns of the stop: a
+	// worker that saw the stop with an empty queue would leave without them.
 	for task := s.tasks; task != nil; task = task.next {
 		intrinsics.atomic_store_explicit(&task.cancel_requested, true, .Release)
+		w := task_worker(s, task)
+		sync.lock(&w.mu)
 		if task.state == .Waiting {
-			enqueue_locked(s, task)
+			enqueue_locked(w, task)
 		}
+
+		sync.unlock(&w.mu)
 	}
 
-	interrupt_poll_locked(s)
-	sync.cond_broadcast(&s.ready_changed)
+	for &w in s.workers {
+		sync.lock(&w.mu)
+		w.stopping = true
+		interrupt_poll_locked(&w)
+		sync.cond_broadcast(&w.ready_changed)
+		sync.unlock(&w.mu)
+	}
 }
 
 // Controlling thread only, after _scheduler_request_stop. Never _scheduler_join from a callback.
@@ -659,16 +763,16 @@ _scheduler_join :: proc(s: ^Scheduler) -> Scheduler_Error {
 		return .None
 	}
 
-	for handle in s.threads {
-		if handle != nil {
+	for &w in s.workers {
+		if w.handle != nil {
 			// Thread.id is populated asynchronously; _scheduler_join must not inspect it.
 			// This API is controller-only, as documented above.
-			thread.join(handle)
+			thread.join(w.handle)
 		}
-	}
 
-	if s.poller != nil {
-		thread.join(s.poller)
+		if w.poller != nil {
+			thread.join(w.poller)
+		}
 	}
 
 	sync.lock(&s.mu)
@@ -695,14 +799,14 @@ _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
 		}
 	}
 
-	for handle in s.threads {
-		if handle != nil {
-			thread.destroy(handle)
+	for &w in s.workers {
+		if w.handle != nil {
+			thread.destroy(w.handle)
 		}
-	}
 
-	if s.poller != nil {
-		thread.destroy(s.poller)
+		if w.poller != nil {
+			thread.destroy(w.poller)
+		}
 	}
 
 	task := s.tasks
@@ -716,13 +820,13 @@ _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
 
 		task.wake_pending = false
 		task.owner = nil
+		task.affinity_worker = 0
 		task.previous = nil
 		task.next = nil
 		task = next
 	}
 
-	delete(s.ready, s.allocator)
-	delete(s.threads, s.allocator)
+	scheduler_free_workers(s)
 	delete(s.temp, s.allocator)
 	// All users and workers are quiescent, so resetting synchronization is safe.
 	s^ = {}
@@ -730,44 +834,52 @@ _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
 	return .None
 }
 
-// The ordinary FIFO head costs one lookup. Affined work remains ordered among
-// eligible tasks; bounded prefix shifts preserve the order of skipped owners.
-take_ready_locked :: #force_inline proc(s: ^Scheduler, worker: u32) -> ^Task {
-	if s.count == 0 {
+// I/O before timers, for a worker that polls its own reactor: a callback that
+// reads the runtime's clock while its worker is overdue for a poll (none for
+// SCHEDULER_POLL_BUDGET) first polls without blocking, so what arrived while it
+// ran is published before it judges a deadline by that clock. Before per-worker
+// reactors another worker's poll did this meanwhile.
+worker_catch_up :: proc(r: ^Runtime, now: time.Tick) {
+	w := _worker_polling
+
+	if w == nil || _current_task == nil || _worker_runtime != r {
+		return
+	}
+
+	if time.tick_diff(_worker_polled, now) < SCHEDULER_POLL_BUDGET {
+		return
+	}
+
+	// First: the poll reads this clock again.
+	_worker_polled = now
+	sync.lock(&w.mu)
+	poll_locked(w, false)
+	sync.unlock(&w.mu)
+}
+
+// Under the worker lock: the head of its FIFO queue.
+take_ready_locked :: #force_inline proc(w: ^Worker) -> ^Task {
+	if w.count == 0 {
 		return nil
 	}
 
-	task := s.ready[s.head]
+	task := w.ready[w.head]
+	w.ready[w.head] = nil
+	w.head = (w.head + 1) % len(w.ready)
+	w.count -= 1
 
-	if task.affinity_worker == 0 || task.affinity_worker == worker {
-		s.ready[s.head] = nil
-		s.head = (s.head + 1) % len(s.ready)
-		s.count -= 1
-		return task
-	}
-
-	return take_affined_ready_locked(s, worker)
+	return task
 }
 
-// Only an ineligible pinned head takes the bounded scan/shift path. Ordinary
-// FIFO dispatch does not pay a second ring-index remainder or a prefix loop.
-take_affined_ready_locked :: proc(s: ^Scheduler, worker: u32) -> ^Task {
-	for i in 1 ..< s.count {
-		task := s.ready[(s.head + i) % len(s.ready)]
-
-		if task.affinity_worker != 0 && task.affinity_worker != worker {
-			continue
-		}
-
-		for j := i; j > 0; j -= 1 {
-			s.ready[(s.head + j) % len(s.ready)] = s.ready[(s.head + j - 1) % len(s.ready)]
-		}
-
-		s.ready[s.head] = nil
-		s.head = (s.head + 1) % len(s.ready)
-		s.count -= 1
-		return task
+// Locks every worker in order, for a view of all queues at one instant.
+lock_workers :: proc(s: ^Scheduler) {
+	for &w in s.workers {
+		sync.lock(&w.mu)
 	}
+}
 
-	return nil
+unlock_workers :: proc(s: ^Scheduler) {
+	#reverse for &w in s.workers {
+		sync.unlock(&w.mu)
+	}
 }

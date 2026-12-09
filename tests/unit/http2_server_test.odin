@@ -441,7 +441,7 @@ h2_server_shutdown_without_a_deadline_waits_for_the_requests :: proc(t: ^testing
 	testing.expect(t, h2_server_check_shutdown(s), "the shutdown is seen")
 	testing.expect(t, s._draining, "the server drains")
 	testing.expect_value(t, s._drain, Deadline{})
-	r.reactor.started._nsec -= i64(time.Second)
+	r.started._nsec -= i64(time.Second)
 	testing.expect(t, !h2_server_check_shutdown(s), "nothing is reset after response_timeout")
 	testing.expect_value(t, h2_server_next_deadline(s), Deadline{})
 }
@@ -570,7 +570,7 @@ h2_tunnel_wake_at_steps_the_attached_tunnel :: proc(t: ^testing.T) {
 
 	// A deadline that passes while armed steps the tunnel.
 	h2_tunnel_wake_set(&a, deadline_after(&r, time.Minute))
-	r.reactor.started._nsec -= i64(2 * time.Minute)
+	r.started._nsec -= i64(2 * time.Minute)
 	testing.expect(t, h2_driver_tunnels(&d))
 	testing.expect_value(t, seen_a.steps, 1)
 	testing.expect_value(t, a.wake_at, Deadline{})
@@ -1896,7 +1896,7 @@ h2_one_destroy :: proc(o: ^H2_One) {
 
 // Moves the runtime's clock d on.
 h2_one_advance :: proc(o: ^H2_One, d: time.Duration) {
-	o.r.reactor.started._nsec -= i64(d)
+	o.r.started._nsec -= i64(d)
 }
 
 // The request line GET / of authority a: :method GET, :scheme https, :path /,
@@ -2060,7 +2060,7 @@ h2_driver_write_stall_restarts_per_stall :: proc(t: ^testing.T) {
 	d.engine_ready = true
 	d.close_timeout = 3 * time.Second
 	advance :: proc(r: ^Runtime, d: time.Duration) {
-		r.reactor.started._nsec -= i64(d)
+		r.started._nsec -= i64(d)
 	}
 
 	// 30 h of stalls of 2 s each, ticked on time, none past the bound.

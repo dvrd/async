@@ -673,13 +673,14 @@ far_future_deadline_parks_its_task_without_stopping_the_runtime :: proc(t: ^test
 	assert(async.wait_idle(&p.r) == nil)
 
 	// The worker is about to block in a poll whose timeout is the far deadline:
-	// the scheduler sets poll_blocked, under its lock, just before the driver's
+	// the worker sets poll_blocked, under its lock, just before the driver's
 	// poll (30 s is a hang guard).
 	entered := false
 	for began := time.tick_now(); !entered && time.tick_since(began) < 30 * time.Second; {
-		sync.lock(&p.r.scheduler.mu)
-		entered = p.r.scheduler.poll_blocked
-		sync.unlock(&p.r.scheduler.mu)
+		w := &p.r.scheduler.workers[0]
+		sync.lock(&w.mu)
+		entered = w.poll_blocked
+		sync.unlock(&w.mu)
 		if !entered {
 			time.sleep(time.Millisecond)
 		}

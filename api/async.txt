@@ -2555,10 +2555,13 @@ internal	Reserve_Metrics.initialized_io_slots	field	int
 internal	Reserve_Metrics.initialized_free_indices	field	int
 internal	Resolve	struct	struct
 internal	Runtime.scheduler	field	Scheduler
-internal	Runtime.reactor	field	Reactor
+internal	Runtime.reactors	field	[]Reactor
 internal	Runtime.allocator	field	mem.Allocator
 internal	Runtime.last_error	field	Error
 internal	Runtime.epoch	field	u64
+internal	Runtime.started	field	time.Tick
+internal	Runtime.io_capacity	field	int
+internal	Runtime.io_used	field	int
 internal	Runtime_Snapshot	alias	rt.Runtime_Snapshot
 internal	Runtime_Snapshot	target	struct
 internal	Runtime_Snapshot.task_capacity	field	int

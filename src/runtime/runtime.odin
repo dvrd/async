@@ -6,7 +6,6 @@ import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:time"
-import "core:thread"
 
 // The runtime's own causes: events of this library, never a copy of one that
 // core:net reports (a socket's error stays core:net's value, below). Each
@@ -191,17 +190,26 @@ is_timeout :: proc(e: Error) -> bool {
 	return false
 }
 
+// Each worker runs its own tasks with its own reactor. A task is placed on a
+// worker when it registers (the one with the most free task capacity) and
+// stays there: its sockets, timers and callbacks never move, and a callback
+// that runs long delays only its own worker's tasks (docs/architecture.md).
 Config :: struct {
 	workers:       int,
+	// The tasks registered at once, across workers: each worker holds an even
+	// share, and placement fills the emptiest, so registration fails only when
+	// every worker is full.
 	task_capacity: int,
-	// Zero permits a CPU-only runtime on platforms without an I/O backend.
+	// The sockets held at once, across workers. Each worker starts with an
+	// even share of the slots and grows its own while the total allows. Zero
+	// permits a CPU-only runtime on platforms without an I/O backend.
 	io_capacity:   int,
 	allocator:     mem.Allocator,
-	// Run the reactor on one extra thread instead of on workers between
-	// callbacks. Accepts, timers and deadlines then become ready on time even
-	// while every worker is inside a callback; a ready task still waits for a
-	// worker. Each readiness costs one thread handoff. No effect when
-	// io_capacity is zero.
+	// Run each worker's reactor on an extra thread of its own instead of on
+	// the worker between callbacks. Accepts, timers and deadlines then become
+	// ready on time even while the worker is inside a callback; a ready task
+	// still waits for its worker. Each readiness costs one thread handoff. No
+	// effect when io_capacity is zero.
 	dedicated_poller: bool,
 	// Each worker's context.temp_allocator in a task callback (resume,
 	// on_cancel, on_done): a fixed arena of this many bytes, taken from
@@ -223,11 +231,18 @@ DEFAULT_CONFIG :: Config {
 // Runtime stays at a stable address until destroy completes. Its fields are
 // implementation state; interact through the procedures in this package.
 Runtime :: struct {
-	scheduler:  Scheduler,
-	reactor:    Reactor,
-	allocator:  mem.Allocator,
-	last_error: Error,
-	epoch:      u64,
+	scheduler:   Scheduler,
+	// One per worker, in worker order.
+	reactors:    []Reactor,
+	allocator:   mem.Allocator,
+	last_error:  Error,
+	epoch:       u64,
+	// The clock every Deadline of this runtime counts from.
+	started:     time.Tick,
+	// Sockets all reactors may hold together, changed under every reactor's
+	// lock; io_used of them are held (atomic).
+	io_capacity: int,
+	io_used:     int,
 }
 
 // Deadlines are relative to this runtime's monotonic clock. Zero means none:
@@ -248,6 +263,14 @@ _worker_runtime: ^Runtime
 
 @(thread_local)
 _worker_number: u32
+
+// The worker this thread runs, when it polls its own reactor, and when it last
+// did (worker_catch_up).
+@(thread_local)
+_worker_polling: ^Worker
+
+@(thread_local)
+_worker_polled: time.Tick
 
 init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 	if r.scheduler.initialized {
@@ -291,27 +314,81 @@ init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 	r.epoch = intrinsics.atomic_add(&_next_epoch, 1) + 1
 	r.allocator = allocator
 	r.scheduler.runtime = r
+	r.started = clock_tick()
+	r.io_capacity = config.io_capacity
+	var_err: mem.Allocator_Error
+	r.reactors, var_err = mem.make_slice([]Reactor, config.workers, allocator)
 
-	if err := reactor_init(&r.reactor, r, config.io_capacity, config.task_capacity, allocator);
-	   err != nil {
+	if var_err != nil {
 		_scheduler_destroy(&r.scheduler)
 		r^ = {}
-		return err
+		return var_err
+	}
+
+	for &rx, i in r.reactors {
+		w := &r.scheduler.workers[i]
+		err := reactor_init(
+			&rx,
+			r,
+			w,
+			worker_share(config.io_capacity, config.workers, i),
+			w.capacity,
+			config.io_capacity > 0,
+			allocator,
+		)
+
+		if err != nil {
+			for &initialized in r.reactors[:i + 1] {
+				reactor_destroy(&initialized)
+			}
+
+			delete(r.reactors, allocator)
+			_scheduler_destroy(&r.scheduler)
+			r^ = {}
+			return err
+		}
 	}
 
 	if config.io_capacity > 0 {
-		_scheduler_set_driver(
-			&r.scheduler,
-			{ data = &r.reactor, poll = reactor_poll, interrupt = reactor_interrupt },
-			config.dedicated_poller,
-		)
+		for &rx, i in r.reactors {
+			driver := Driver {
+				data      = &rx,
+				poll      = reactor_poll,
+				interrupt = reactor_interrupt,
+			}
+
+			_scheduler_set_driver(&r.scheduler, driver, config.dedicated_poller, i)
+		}
 	}
 
 	return {}
 }
 
+// The runtime's clock: nanoseconds since init, the time of its Deadlines.
+// Called without any of the runtime's locks: in a callback it may poll the
+// worker's reactor first (worker_catch_up).
+runtime_now :: proc(r: ^Runtime) -> i64 {
+	now := clock_tick()
+	worker_catch_up(r, now)
+
+	return i64(time.tick_diff(r.started, now))
+}
+
+// The reactor of a registered task's worker, or nil.
+task_reactor :: proc(r: ^Runtime, task: ^Task) -> ^Reactor {
+	w := task_worker(&r.scheduler, task)
+
+	if w == nil {
+		return nil
+	}
+
+	return &r.reactors[w.number - 1]
+}
+
 // Registration does not queue the task. Initialize its state and sockets,
 // then wake it. Task/data storage must remain stable while registered.
+// Registration places the task on a worker (Task.affinity_worker), where it
+// runs for its registered life.
 register :: proc(r: ^Runtime, task: ^Task) -> Error {
 	s := &r.scheduler
 	sync.lock(&s.mu)
@@ -357,7 +434,7 @@ register_group :: proc(r: ^Runtime, tasks: []^Task) -> Error {
 		return .Invalid_Task
 	}
 
-	if len(tasks) > len(s.ready) {
+	if len(tasks) > s.capacity {
 		return .Capacity
 	}
 
@@ -377,7 +454,7 @@ register_group :: proc(r: ^Runtime, tasks: []^Task) -> Error {
 		}
 	}
 
-	if len(tasks) > len(s.ready) - s.registered - s.retiring {
+	if len(tasks) > s.capacity - s.registered - s.retiring {
 		return .Capacity
 	}
 
@@ -390,6 +467,18 @@ register_group :: proc(r: ^Runtime, tasks: []^Task) -> Error {
 	return {}
 }
 
+lock_reactors :: proc(r: ^Runtime) {
+	for &rx in r.reactors {
+		sync.lock(&rx.mu)
+	}
+}
+
+unlock_reactors :: proc(r: ^Runtime) {
+	#reverse for &rx in r.reactors {
+		sync.unlock(&rx.mu)
+	}
+}
+
 // Return an entire group before workers have started, including shutdown-queued
 // tasks. This closes attached I/O and calls no on_done. The caller owns every
 // returned task and must detach producer signals before freeing it. Runtime
@@ -400,10 +489,12 @@ retire_group_unstarted :: proc(r: ^Runtime, tasks: []^Task) -> Error {
 	}
 
 	s := &r.scheduler
-	sync.lock(&r.reactor.mu)
-	defer sync.unlock(&r.reactor.mu)
+	lock_reactors(r)
+	defer unlock_reactors(r)
 	sync.lock(&s.mu)
 	defer sync.unlock(&s.mu)
+	lock_workers(s)
+	defer unlock_workers(s)
 	if !s.initialized {
 		return .Not_Initialized
 	}
@@ -416,7 +507,7 @@ retire_group_unstarted :: proc(r: ^Runtime, tasks: []^Task) -> Error {
 		return .Invalid_Task
 	}
 
-	if len(tasks) > len(s.ready) {
+	if len(tasks) > s.capacity {
 		return .Capacity
 	}
 
@@ -436,33 +527,35 @@ retire_group_unstarted :: proc(r: ^Runtime, tasks: []^Task) -> Error {
 		}
 	}
 
-	// Compact the circular ready queue in place, preserving unrelated FIFO order.
-	kept := 0
+	// Compact each circular ready queue in place, preserving unrelated FIFO order.
+	for &w in s.workers {
+		kept := 0
 
-	for i in 0 ..< s.count {
-		index := (s.head + i) % len(s.ready)
-		task := s.ready[index]
-		remove := false
+		for i in 0 ..< w.count {
+			index := (w.head + i) % len(w.ready)
+			task := w.ready[index]
+			remove := false
 
-		for member in tasks {
-			if member == task {
-				remove = true
-				break
+			for member in tasks {
+				if member == task {
+					remove = true
+					break
+				}
+			}
+
+			w.ready[index] = nil
+
+			if !remove {
+				w.ready[(w.head + kept) % len(w.ready)] = task
+				kept += 1
 			}
 		}
 
-		s.ready[index] = nil
-
-		if !remove {
-			s.ready[(s.head + kept) % len(s.ready)] = task
-			kept += 1
-		}
+		w.count = kept
 	}
 
-	s.count = kept
-
 	for task in tasks {
-		reactor_release_task_locked(&r.reactor, task)
+		reactor_release_task_locked(task_reactor(r, task), task)
 		task.state = .Done
 		task.wake_pending = false
 		error := _scheduler_unregister_locked(s, task)
@@ -472,23 +565,44 @@ retire_group_unstarted :: proc(r: ^Runtime, tasks: []^Task) -> Error {
 	return {}
 }
 
+// Locks the worker of a task registered with r. The task's worker number is
+// read before its lock; the lock then confirms the registration.
+lock_task_worker :: proc(r: ^Runtime, task: ^Task) -> (^Worker, Error) {
+	s := &r.scheduler
+
+	if !s.initialized {
+		return nil, .Not_Initialized
+	}
+
+	w := task_worker(s, task)
+
+	if w == nil {
+		return nil, .Not_Registered
+	}
+
+	sync.lock(&w.mu)
+
+	if task.owner != s || task.affinity_worker != w.number {
+		sync.unlock(&w.mu)
+		return nil, .Not_Registered
+	}
+
+	return w, nil
+}
+
 // Caller must keep task storage alive while external producers may wake or
 // cancel it. on_done is the last library use; stop other producers before free.
 cancel :: proc(r: ^Runtime, task: ^Task) -> Error {
-	s := &r.scheduler
-	sync.lock(&s.mu)
-	defer sync.unlock(&s.mu)
-	if !s.initialized {
-		return .Not_Initialized
+	w, error := lock_task_worker(r, task)
+
+	if error != nil {
+		return error
 	}
 
-	if task == nil || task.owner != s {
-		return .Not_Registered
-	}
-
+	defer sync.unlock(&w.mu)
 	intrinsics.atomic_store_explicit(&task.cancel_requested, true, .Release)
 	if task.state == .Waiting {
-		enqueue_locked(s, task)
+		enqueue_locked(w, task)
 	}
 
 	return {}
@@ -502,15 +616,25 @@ cancelled :: proc(task: ^Task) -> bool {
 // on_done: unregister explicitly returns ownership to the caller.
 unregister :: proc(r: ^Runtime, task: ^Task) -> Error {
 	s := &r.scheduler
-	sync.lock(&r.reactor.mu)
-	defer sync.unlock(&r.reactor.mu)
-	sync.lock(&s.mu)
-	defer sync.unlock(&s.mu)
+
 	if !s.initialized {
 		return .Not_Initialized
 	}
 
-	if task == nil || task.owner != s {
+	rx := task_reactor(r, task)
+
+	if rx == nil {
+		return .Not_Registered
+	}
+
+	sync.lock(&rx.mu)
+	defer sync.unlock(&rx.mu)
+	sync.lock(&s.mu)
+	defer sync.unlock(&s.mu)
+	w := rx.worker
+	sync.lock(&w.mu)
+	defer sync.unlock(&w.mu)
+	if task.owner != s || task.affinity_worker != w.number {
 		return .Not_Registered
 	}
 
@@ -518,7 +642,7 @@ unregister :: proc(r: ^Runtime, task: ^Task) -> Error {
 		return .Task_Busy
 	}
 
-	reactor_release_task_locked(&r.reactor, task)
+	reactor_release_task_locked(rx, task)
 
 	return _scheduler_unregister_locked(s, task)
 }
@@ -559,15 +683,18 @@ join :: proc(r: ^Runtime) -> Error {
 		return err
 	}
 
-	if code := intrinsics.atomic_load(&r.reactor.wake_error); code != 0 {
-		return Platform_Error(code)
+	for &rx in r.reactors {
+		if code := intrinsics.atomic_load(&rx.wake_error); code != 0 {
+			return Platform_Error(code)
+		}
 	}
 
 	return r.last_error
 }
 
-// Waits for the current queue and callbacks, not tasks waiting on external I/O.
-// External producers may submit more work after this returns.
+// Waits until every worker's queue is empty and no callback runs, all at one
+// instant, not for tasks waiting on external I/O. External producers may
+// submit more work after this returns.
 wait_idle :: proc(r: ^Runtime) -> Error {
 	if _worker_runtime == r {
 		return .Would_Deadlock
@@ -575,41 +702,64 @@ wait_idle :: proc(r: ^Runtime) -> Error {
 
 	s := &r.scheduler
 	sync.lock(&s.mu)
-	defer sync.unlock(&s.mu)
-	if !s.initialized {
+	initialized, started := s.initialized, s.started
+	sync.unlock(&s.mu)
+
+	if !initialized {
 		return .Not_Initialized
 	}
 
-	if !s.started {
+	if !started {
 		return .Not_Started
 	}
 
-	for s.count != 0 || s.active != 0 {
-		sync.cond_wait(&s.state_changed, &s.mu)
-	}
+	for {
+		lock_workers(s)
+		busy: ^Worker
 
-	return {}
+		for &w in s.workers {
+			if w.count != 0 || w.active {
+				busy = &w
+				break
+			}
+		}
+
+		if busy == nil {
+			unlock_workers(s)
+			return {}
+		}
+
+		// Wait on the first busy worker alone, then look at all of them again.
+		#reverse for &w in s.workers {
+			if &w != busy {
+				sync.unlock(&w.mu)
+			}
+		}
+
+		for busy.count != 0 || busy.active {
+			sync.cond_wait(&busy.state_changed, &busy.mu)
+		}
+
+		sync.unlock(&busy.mu)
+	}
 }
 
 // Observes state under the lock used by workers. The task storage must remain
 // alive; this is not a reference count or a license to free it.
 task_state :: proc(r: ^Runtime, task: ^Task) -> (Task_State, Error) {
-	s := &r.scheduler
-	sync.lock(&s.mu)
-	defer sync.unlock(&s.mu)
-	if !s.initialized {
-		return {}, .Not_Initialized
+	w, error := lock_task_worker(r, task)
+
+	if error != nil {
+		return {}, error
 	}
 
-	if task == nil || task.owner != s {
-		return {}, .Not_Registered
-	}
+	defer sync.unlock(&w.mu)
 
 	return task.state, {}
 }
 
 deadline_after :: proc(r: ^Runtime, duration: time.Duration) -> Deadline {
-	now := reactor_now(&r.reactor)
+	now := runtime_now(r)
 
 	if duration <= 0 {
 		return { at = now, epoch = r.epoch }
@@ -653,15 +803,18 @@ sleep_current_task :: proc(r: ^Runtime, deadline: Deadline, preserve_earlier: bo
 		return .Invalid_Config
 	}
 
-	if deadline.at <= reactor_now(&r.reactor) {
+	if deadline.at <= runtime_now(r) {
 		return {}
 	}
 
-	if !r.reactor.enabled {
+	rx := task_reactor(r, task)
+	assert(rx != nil, "a registered task has a reactor")
+
+	if !rx.enabled {
 		return .Unsupported_Operation
 	}
 
-	return reactor_sleep(&r.reactor, task, deadline.at, preserve_earlier)
+	return reactor_sleep(rx, task, deadline.at, preserve_earlier)
 }
 
 destroy :: proc(r: ^Runtime) -> Error {
@@ -686,14 +839,16 @@ destroy :: proc(r: ^Runtime) -> Error {
 	} else {
 		// No workers exist, so disposal is synchronous and needs no execution.
 		_scheduler_request_stop(s)
-		s.count = 0
-		for &entry in s.ready {
-			entry = nil
+		for &w in s.workers {
+			w.head, w.count = 0, 0
+			for &entry in w.ready {
+				entry = nil
+			}
 		}
 
 		for s.tasks != nil {
 			task := s.tasks
-			reactor_release_task(&r.reactor, task)
+			reactor_release_task(task_reactor(r, task), task)
 			task.state = .Done
 			done, data := task.on_done, task.data
 			sync.lock(&s.mu)
@@ -716,7 +871,11 @@ destroy :: proc(r: ^Runtime) -> Error {
 		}
 	}
 
-	reactor_destroy(&r.reactor)
+	for &rx in r.reactors {
+		reactor_destroy(&rx)
+	}
+
+	delete(r.reactors, r.allocator)
 	result := _scheduler_destroy(s)
 	r^ = {}
 
@@ -749,6 +908,9 @@ Task :: struct {
 	// Scheduler-owned while registered. Inspect through task_state().
 	state:                      Task_State,
 	wake_pending:               bool,
+	// The worker (one-based) the task was placed on at registration: it runs
+	// there, and its sockets and timer live in that worker's reactor. Zero
+	// while unregistered.
 	affinity_worker:            u32,
 	owner:                      ^Scheduler,
 	runtime:                    ^Runtime,
@@ -771,20 +933,20 @@ Capacity :: struct {
 	tasks, io: int,
 }
 
-// A synchronized storage snapshot. Runtime lifetime must be externally owned;
-// neither this call nor reserve may race init/destroy.
+// A synchronized storage snapshot: the task and io capacities across workers.
+// Runtime lifetime must be externally owned; neither this call nor reserve may
+// race init/destroy.
 capacity :: proc(r: ^Runtime) -> Capacity {
-	sync.lock(&r.reactor.mu)
-	defer sync.unlock(&r.reactor.mu)
 	sync.lock(&r.scheduler.mu)
 	defer sync.unlock(&r.scheduler.mu)
 
-	return { len(r.scheduler.ready), len(r.reactor.slots) }
+	return { r.scheduler.capacity, r.io_capacity }
 }
 
 // Grow bookkeeping while workers and producers run. Never shrinks or changes
 // worker count. Both capacities commit together; allocation failure leaves all
 // old storage intact. Existing socket tokens, waits and queue order survive.
+// Each worker grows to its share of the new capacities.
 // Allocators must support cross-thread allocation/free and must not reenter this
 // runtime. Wake/read/write never allocate as a consequence of this operation.
 reserve :: proc(r: ^Runtime, requested: Capacity) -> Error {
@@ -798,15 +960,15 @@ reserve_internal :: proc(r: ^Runtime, requested: Capacity, metrics: ^Reserve_Met
 	if requested.io > max(int) / size_of(Waiter) { return .Invalid_Config }
 	if u64(requested.io) > u64(max(u32)) - 1 { return .Invalid_Config }
 
-	// Follow the reactor -> scheduler order used by adoption/close/readiness.
+	// Follow the reactor -> registry -> worker order used by adoption/close/readiness.
 	reactor_wait, scheduler_wait, held: time.Tick
 
 	if metrics != nil {
 		reactor_wait = time.tick_now()
 	}
 
-	sync.lock(&r.reactor.mu)
-	defer sync.unlock(&r.reactor.mu)
+	lock_reactors(r)
+	defer unlock_reactors(r)
 
 	if metrics != nil {
 		metrics.reactor_wait_ns = i64(time.tick_diff(reactor_wait, time.tick_now()))
@@ -814,11 +976,12 @@ reserve_internal :: proc(r: ^Runtime, requested: Capacity, metrics: ^Reserve_Met
 	}
 
 	sync.lock(&r.scheduler.mu)
+	lock_workers(&r.scheduler)
 
 	if metrics != nil {
 		held = time.tick_now()
 		metrics.scheduler_wait_ns = i64(time.tick_diff(scheduler_wait, held))
-		metrics.before = { len(r.scheduler.ready), len(r.reactor.slots) }
+		metrics.before = { r.scheduler.capacity, r.io_capacity }
 		metrics.after = metrics.before
 	}
 
@@ -828,6 +991,7 @@ reserve_internal :: proc(r: ^Runtime, requested: Capacity, metrics: ^Reserve_Met
 			metrics.both_locked_ns = i64(time.tick_diff(held, time.tick_now()))
 		}
 
+		unlock_workers(&r.scheduler)
 		sync.unlock(&r.scheduler.mu)
 	}
 
@@ -839,7 +1003,7 @@ reserve_internal :: proc(r: ^Runtime, requested: Capacity, metrics: ^Reserve_Met
 		return .Stopping
 	}
 
-	if requested.io > len(r.reactor.slots) && !r.reactor.enabled {
+	if requested.io > r.io_capacity && !r.reactors[0].enabled {
 		return .Unsupported_Operation
 	}
 
@@ -878,22 +1042,24 @@ reserve_internal :: proc(r: ^Runtime, requested: Capacity, metrics: ^Reserve_Met
 		start = time.tick_now()
 	}
 
-	capacity_storage_commit(r, &staged, metrics)
+	capacity_storage_commit(r, requested, &staged, metrics)
 
 	if metrics != nil {
 		metrics.copy_commit_ns = i64(time.tick_diff(start, time.tick_now()))
-		metrics.after = { len(r.scheduler.ready), len(r.reactor.slots) }
+		metrics.after = { r.scheduler.capacity, r.io_capacity }
 		metrics.changed = metrics.before != metrics.after
 	}
 
 	return {}
 }
 
+// Per worker, in worker order: the storage reserve swaps in, nil where the
+// worker's share does not grow.
 Capacity_Storage :: struct {
-	ready:      []^Task,
-	timer_heap: []^Task,
-	slots:      []Waiter,
-	free_slots: []int,
+	ready:      [][]^Task,
+	timer_heap: [][]^Task,
+	slots:      [][]Waiter,
+	free_slots: [][]int,
 }
 
 capacity_storage_allocate :: proc(
@@ -902,31 +1068,66 @@ capacity_storage_allocate :: proc(
 	staged: ^Capacity_Storage,
 ) -> mem.Allocator_Error {
 	err: mem.Allocator_Error
+	workers := len(r.reactors)
 
-	if requested.tasks > len(r.scheduler.ready) {
-		staged.ready, err = make([]^Task, requested.tasks, r.allocator)
+	if requested.tasks > r.scheduler.capacity {
+		staged.ready, err = make([][]^Task, workers, r.allocator)
 		if err != nil {
 			return err
 		}
 
-		// Every registered task may sleep at once, so the timer heap holds as many.
-		if r.reactor.enabled {
-			staged.timer_heap, err = make([]^Task, requested.tasks, r.allocator)
-			if err != nil {
-				return err
+		staged.timer_heap, err = make([][]^Task, workers, r.allocator)
+		if err != nil {
+			return err
+		}
+
+		for i in 0 ..< workers {
+			share := worker_share(requested.tasks, workers, i)
+
+			if share > len(r.scheduler.workers[i].ready) {
+				staged.ready[i], err = make([]^Task, share, r.allocator)
+				if err != nil {
+					return err
+				}
+			}
+
+			// Every task of the worker may sleep at once, so its heap holds as many.
+			if r.reactors[i].enabled && share > len(r.reactors[i].timer_heap) {
+				staged.timer_heap[i], err = make([]^Task, share, r.allocator)
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
 
-	if requested.io > len(r.reactor.slots) {
-		staged.slots, err = make([]Waiter, requested.io, r.allocator)
+	if requested.io > r.io_capacity {
+		staged.slots, err = make([][]Waiter, workers, r.allocator)
 		if err != nil {
 			return err
 		}
 
-		staged.free_slots, err = make([]int, requested.io, r.allocator)
+		staged.free_slots, err = make([][]int, workers, r.allocator)
 		if err != nil {
 			return err
+		}
+
+		for i in 0 ..< workers {
+			share := worker_share(requested.io, workers, i)
+
+			if share <= len(r.reactors[i].slots) {
+				continue
+			}
+
+			staged.slots[i], err = make([]Waiter, share, r.allocator)
+			if err != nil {
+				return err
+			}
+
+			staged.free_slots[i], err = make([]int, share, r.allocator)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -935,55 +1136,97 @@ capacity_storage_allocate :: proc(
 
 capacity_storage_commit :: proc(
 	r: ^Runtime,
+	requested: Capacity,
 	staged: ^Capacity_Storage,
 	metrics: ^Reserve_Metrics = nil,
 ) {
 	s := &r.scheduler
-	rx := &r.reactor
 
-	if staged.ready != nil {
-		if metrics != nil {
-			metrics.copied_ready_bytes = u64(s.count) * u64(size_of(^Task))
+	for &ready, i in staged.ready {
+		w := &s.workers[i]
+		w.capacity = worker_share(requested.tasks, len(s.workers), i)
+
+		if ready == nil {
+			continue
 		}
 
-		for i in 0 ..< s.count {
-			staged.ready[i] = s.ready[(s.head + i) % len(s.ready)]
+		if metrics != nil {
+			metrics.copied_ready_bytes += u64(w.count) * u64(size_of(^Task))
+		}
+
+		for j in 0 ..< w.count {
+			ready[j] = w.ready[(w.head + j) % len(w.ready)]
 		}
 
 		// Swap old buffers into staged so the caller frees them after commit.
-		s.ready, staged.ready = staged.ready, s.ready
-		s.head = 0
+		w.ready, ready = ready, w.ready
+		w.head = 0
 	}
 
-	if staged.timer_heap != nil {
-		copy(staged.timer_heap, rx.timer_heap[:rx.timer_count])
-		rx.timer_heap, staged.timer_heap = staged.timer_heap, rx.timer_heap
+	if staged.ready != nil {
+		s.capacity = requested.tasks
 	}
 
-	if staged.slots != nil {
+	for &heap, i in staged.timer_heap {
+		if heap == nil {
+			continue
+		}
+
+		rx := &r.reactors[i]
+		copy(heap, rx.timer_heap[:rx.timer_count])
+		rx.timer_heap, heap = heap, rx.timer_heap
+	}
+
+	for &slots, i in staged.slots {
+		if slots == nil {
+			continue
+		}
+
+		rx := &r.reactors[i]
+		free_slots := &staged.free_slots[i]
 		old_count := len(rx.slots)
 
 		if metrics != nil {
-			metrics.copied_io_bytes = u64(old_count) * u64(size_of(Waiter))
-			metrics.copied_free_index_bytes = u64(rx.free_count) * u64(size_of(int))
-			metrics.initialized_io_slots = len(staged.slots) - old_count
-			metrics.initialized_free_indices = len(staged.slots) - old_count
+			metrics.copied_io_bytes += u64(old_count) * u64(size_of(Waiter))
+			metrics.copied_free_index_bytes += u64(rx.free_count) * u64(size_of(int))
+			metrics.initialized_io_slots += len(slots) - old_count
+			metrics.initialized_free_indices += len(slots) - old_count
 		}
 
-		copy(staged.slots, rx.slots)
-		copy(staged.free_slots, rx.free_slots[:rx.free_count])
+		copy(slots, rx.slots)
+		copy(free_slots^, rx.free_slots[:rx.free_count])
 
-		for i in old_count ..< len(staged.slots) {
-			staged.free_slots[rx.free_count] = i
+		for j in old_count ..< len(slots) {
+			free_slots[rx.free_count] = j
 			rx.free_count += 1
 		}
 
-		rx.slots, staged.slots = staged.slots, rx.slots
-		rx.free_slots, staged.free_slots = staged.free_slots, rx.free_slots
+		rx.slots, slots = slots, rx.slots
+		rx.free_slots, free_slots^ = free_slots^, rx.free_slots
+	}
+
+	if staged.slots != nil {
+		r.io_capacity = requested.io
 	}
 }
 
 capacity_storage_free :: proc(staged: ^Capacity_Storage, allocator: mem.Allocator) {
+	for ready in staged.ready {
+		delete(ready, allocator)
+	}
+
+	for heap in staged.timer_heap {
+		delete(heap, allocator)
+	}
+
+	for slots in staged.slots {
+		delete(slots, allocator)
+	}
+
+	for free_slots in staged.free_slots {
+		delete(free_slots, allocator)
+	}
+
 	delete(staged.ready, allocator)
 	delete(staged.timer_heap, allocator)
 	delete(staged.slots, allocator)
@@ -992,9 +1235,10 @@ capacity_storage_free :: proc(staged: ^Capacity_Storage, allocator: mem.Allocato
 
 // Explicit reserve observations, not a background profiler. Durations are
 // monotonic wall intervals, including observer clock overhead. both_locked_ns
-// spans acquisition of both locks through immediately before scheduler unlock;
+// spans acquisition of every lock through immediately before their unlock;
 // it includes allocation, copy/commit and old-storage free, as reserve does.
-// copy_commit_ns also includes swaps and new free-index initialization.
+// copy_commit_ns also includes swaps and new free-index initialization. Byte
+// and slot counts are summed over the workers.
 Reserve_Metrics :: struct {
 	before, after:                                                Capacity,
 	changed:                                                      bool,
@@ -1028,54 +1272,66 @@ Runtime_Snapshot :: struct {
 	task_capacity, io_capacity:                                       int,
 	registered_tasks, retiring_tasks, ready_tasks, running_callbacks: int,
 	io_reserved, workers_configured:                                  int,
-	// Actual currently owned backing for ready/timer/IO/free-index/worker-pointer
-	// arrays, excluding Runtime/Task payloads, OS allocations and allocator cache.
+	// Actual currently owned backing for the workers, the reactors and their
+	// ready/timer/IO/free-index arrays and temp arenas, excluding
+	// Runtime/Task payloads, OS allocations and allocator cache.
 	bookkeeping_storage_bytes:                                        u64,
 }
 
 // Runtime lifetime remains externally owned, as with capacity. Does not race
-// init/destroy. Snapshot is coherent under reactor -> scheduler locks and never
-// calls user callbacks. io_reserved includes listeners and open idle sockets;
-// it is not a count of armed readiness waits or active application connections.
+// init/destroy. Snapshot is coherent under every reactor, registry and worker
+// lock and never calls user callbacks. Counts are summed over the workers.
+// io_reserved includes listeners and open idle sockets; it is not a count of
+// armed readiness waits or active application connections.
 runtime_snapshot :: proc(r: ^Runtime) -> (Runtime_Snapshot, Error) {
 	if r == nil {
 		return {}, .Invalid_Config
 	}
 
-	sync.lock(&r.reactor.mu)
-	defer sync.unlock(&r.reactor.mu)
-	sync.lock(&r.scheduler.mu)
-	defer sync.unlock(&r.scheduler.mu)
 	s := &r.scheduler
-	rx := &r.reactor
 
 	if !s.initialized {
 		return {}, .Not_Initialized
 	}
 
-	return {
-		task_capacity = len(s.ready),
-		io_capacity = len(rx.slots),
-		registered_tasks = s.registered,
-		retiring_tasks = s.retiring,
-		ready_tasks = s.count,
-		running_callbacks = s.active,
-		io_reserved = len(rx.slots) - rx.free_count,
-		workers_configured = len(s.threads),
-		bookkeeping_storage_bytes = u64(len(s.ready)) * u64(size_of(^Task)) +
-		u64(len(rx.timer_heap)) * u64(size_of(^Task)) +
-		u64(len(rx.slots)) * u64(size_of(Waiter)) +
-		u64(len(rx.free_slots)) * u64(size_of(int)) +
-		u64(len(s.threads)) * u64(size_of(^thread.Thread)) +
+	lock_reactors(r)
+	defer unlock_reactors(r)
+	sync.lock(&s.mu)
+	defer sync.unlock(&s.mu)
+	lock_workers(s)
+	defer unlock_workers(s)
+	snapshot := Runtime_Snapshot {
+		task_capacity             = s.capacity,
+		io_capacity               = r.io_capacity,
+		registered_tasks          = s.registered,
+		retiring_tasks            = s.retiring,
+		workers_configured        = len(s.workers),
+		bookkeeping_storage_bytes = u64(len(s.workers)) * u64(size_of(Worker)) +
+		u64(len(r.reactors)) * u64(size_of(Reactor)) +
 		u64(len(s.temp)),
-	}, {}
+	}
+
+	for &w in s.workers {
+		snapshot.ready_tasks += w.count
+		snapshot.running_callbacks += 1 if w.active else 0
+		snapshot.bookkeeping_storage_bytes += u64(len(w.ready)) * u64(size_of(^Task))
+	}
+
+	for &rx in r.reactors {
+		snapshot.io_reserved += len(rx.slots) - rx.free_count
+		snapshot.bookkeeping_storage_bytes +=
+			u64(len(rx.timer_heap)) * u64(size_of(^Task)) +
+			u64(len(rx.slots)) * u64(size_of(Waiter)) +
+			u64(len(rx.free_slots)) * u64(size_of(int))
+	}
+
+	return snapshot, {}
 }
 
-// Bind the running Task to this worker for its remaining registered lifetime.
-// This preserves strict executor-thread ownership; ordinary tasks stay movable.
-// Initialize a thread-confined session only after this call succeeds.
-// A pinned task waits for its own worker even when others are idle, so pin only
-// state that is truly thread-affine. The connection bridge does not pin.
+// Every task is bound to its worker from registration; this confirms the
+// running task is on the calling worker's thread and returns that thread's
+// id, for state that is truly thread-affine. Initialize a thread-confined
+// session only after this call succeeds.
 pin_current_task :: proc() -> (int, Error) {
 	task := _current_task
 
@@ -1083,22 +1339,18 @@ pin_current_task :: proc() -> (int, Error) {
 		return 0, .Wrong_Task
 	}
 
-	s := &_worker_runtime.scheduler
-	sync.lock(&s.mu)
-	defer sync.unlock(&s.mu)
-	if task.owner != s || task.state != .Running {
+	w, error := lock_task_worker(_worker_runtime, task)
+
+	if error != nil {
 		return 0, .Wrong_Task
 	}
 
-	id := sync.current_thread_id()
-
-	if task.affinity_worker != 0 && task.affinity_worker != _worker_number {
+	defer sync.unlock(&w.mu)
+	if task.state != .Running || w.number != _worker_number {
 		return 0, .Wrong_Task
 	}
 
-	task.affinity_worker = _worker_number
-
-	return id, {}
+	return sync.current_thread_id(), {}
 }
 
 is_current_task :: proc(task: ^Task) -> bool {

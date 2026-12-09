@@ -293,17 +293,18 @@ begin_dns :: proc(
 		}
 	}
 
-	sync.lock(&r.reactor.mu)
-	sync.lock(&r.scheduler.mu)
+	w, locked := lock_task_worker(r, owner)
 	valid :=
-		owner != nil &&
-		owner.owner == &r.scheduler &&
+		locked == nil &&
 		owner.state != .Done &&
 		owner.state != .Queued &&
 		(owner.state != .Running || owner == _current_task)
-	stopped := r.scheduler.stopping || (owner != nil && cancelled(owner))
-	sync.unlock(&r.scheduler.mu)
-	sync.unlock(&r.reactor.mu)
+	stopped := locked == nil && (w.stopping || cancelled(owner))
+
+	if locked == nil {
+		sync.unlock(&w.mu)
+	}
+
 	if !valid {
 		return { status = .Invalid_Config }
 	}
@@ -312,7 +313,7 @@ begin_dns :: proc(
 		return { status = .Cancelled }
 	}
 
-	if reactor_now(&r.reactor) >= deadline.at {
+	if runtime_now(r) >= deadline.at {
 		return { status = .Timeout }
 	}
 
@@ -631,7 +632,7 @@ dns_settle :: proc(q: ^DNS_Query) -> bool {
 		return false
 	}
 
-	now := reactor_now(&q._runtime.reactor)
+	now := runtime_now(q._runtime)
 
 	if q._settle.at == 0 {
 		q._settle = {
@@ -678,7 +679,7 @@ dns_lane_open :: proc(q: ^DNS_Query, i: int) {
 dns_open_server :: proc(q: ^DNS_Query, i: int) -> (error: DNS_Error, skip: bool) {
 	l := &q._lanes[i]
 
-	if reactor_now(&q._runtime.reactor) >= q._deadline.at {
+	if runtime_now(q._runtime) >= q._deadline.at {
 		return dns_expire(q), false
 	}
 
@@ -688,11 +689,16 @@ dns_open_server :: proc(q: ^DNS_Query, i: int) -> (error: DNS_Error, skip: bool)
 	}
 
 	r := q._runtime
-	sync.lock(&r.reactor.mu)
-	sync.lock(&r.scheduler.mu)
-	admission := socket_admission_locked(r, q._owner)
-	sync.unlock(&r.scheduler.mu)
-	sync.unlock(&r.reactor.mu)
+	admission: Error = General_Error.Not_Registered
+
+	if rx := task_reactor(r, q._owner); rx != nil {
+		sync.lock(&rx.mu)
+		sync.lock(&rx.worker.mu)
+		admission = socket_admission_locked(r, rx, q._owner)
+		sync.unlock(&rx.worker.mu)
+		sync.unlock(&rx.mu)
+	}
+
 	// Each family holds a socket. Without a free slot for the second, it waits
 	// for the first family's to close, and the families are asked in turn. A
 	// family that finds no slot once the other has ended ends alone: the
@@ -737,7 +743,7 @@ dns_open_server :: proc(q: ^DNS_Query, i: int) -> (error: DNS_Error, skip: bool)
 	}
 
 	l._socket = socket
-	now := reactor_now(&q._runtime.reactor)
+	now := runtime_now(q._runtime)
 	l._attempt = {
 		epoch = q._epoch,
 		at    = min(q._deadline.at, now + min(i64(q._timeout), max(i64) - now)),
@@ -825,7 +831,7 @@ finish_dns :: proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error) {
 		return .Done, dns_terminal(q, { status = .Cancelled })
 	}
 
-	if reactor_now(&r.reactor) >= q._deadline.at {
+	if runtime_now(r) >= q._deadline.at {
 		return .Done, dns_expire(q)
 	}
 
@@ -1022,7 +1028,7 @@ dns_lane_answer :: proc(q: ^DNS_Query, i: int, status: DNS_Status, before: int, 
 dns_lane_tcp_open :: proc(q: ^DNS_Query, i: int) {
 	l := &q._lanes[i]
 	dns_lane_close(l)
-	now := reactor_now(&q._runtime.reactor)
+	now := runtime_now(q._runtime)
 
 	if now >= q._deadline.at {
 		dns_expire(q)
@@ -1187,7 +1193,7 @@ dns_retry_error :: proc(p: []u8) -> DNS_Error {
 // Family i's wait ran out. At the Resolution Delay that is the query's to
 // settle; at the attempt deadline the family moves to the next server.
 dns_lane_expired :: proc(q: ^DNS_Query, i: int) -> bool {
-	if q._settle.at != 0 && reactor_now(&q._runtime.reactor) >= q._settle.at {
+	if q._settle.at != 0 && runtime_now(q._runtime) >= q._settle.at {
 		return false
 	}
 
@@ -1209,10 +1215,21 @@ close_dns :: proc(q: ^DNS_Query) -> DNS_Error {
 		return { status = .Network, cause = .Wrong_Task }
 	}
 
-	sync.lock(&r.reactor.mu)
-	defer sync.unlock(&r.reactor.mu)
-	sync.lock(&r.scheduler.mu)
-	defer sync.unlock(&r.scheduler.mu)
+	rx := task_reactor(r, q._owner)
+
+	if rx == nil {
+		// The owner left the runtime: a query it ended holds no socket.
+		if q._phase == .Done {
+			return q._error
+		}
+
+		return { status = .Network, cause = .Not_Registered }
+	}
+
+	sync.lock(&rx.mu)
+	defer sync.unlock(&rx.mu)
+	sync.lock(&rx.worker.mu)
+	defer sync.unlock(&rx.worker.mu)
 	if q._owner.state == .Running && q._owner != _current_task {
 		return { status = .Network, cause = .Task_Busy }
 	}
@@ -1269,14 +1286,16 @@ dns_close_locked :: proc(q: ^DNS_Query) -> DNS_Error {
 		status = .Cancelled,
 	}
 
+	rx := task_reactor(q._runtime, q._owner)
+
 	for index, i in indices {
 		if exists[i] {
-			close_slot_locked(&q._runtime.reactor, index)
+			close_slot_locked(rx, index)
 		}
 	}
 
 	if waiting && q._owner != _current_task && q._owner.state != .Done {
-		wake_locked(&q._runtime.scheduler, q._owner)
+		wake_locked(rx.worker, q._owner)
 	}
 
 	return q._error
@@ -2016,7 +2035,7 @@ finish_dns_connect :: proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error
 			}
 		}
 
-		now := reactor_now(&r.reactor)
+		now := runtime_now(r)
 
 		if now >= q._deadline.at {
 			return dns_connect_end(d, { status = .Timeout })
@@ -2108,7 +2127,7 @@ dns_connect_failure :: proc(d: ^DNS_Connect, error: Error) -> (Socket, Resume_Re
 	}
 
 	q := d._query
-	now := reactor_now(&q._runtime.reactor)
+	now := runtime_now(q._runtime)
 
 	if is_network_error(error) || (is_timeout(error) && now < q._deadline.at) {
 		d._next = {
@@ -2153,10 +2172,21 @@ close_dns_connect :: proc(d: ^DNS_Connect) -> DNS_Error {
 	}
 
 	r := q._runtime
-	sync.lock(&r.reactor.mu)
-	defer sync.unlock(&r.reactor.mu)
-	sync.lock(&r.scheduler.mu)
-	defer sync.unlock(&r.scheduler.mu)
+	rx := task_reactor(r, q._owner)
+
+	if rx == nil {
+		// The owner left the runtime: a dial it ended holds no socket.
+		if d._done {
+			return d._error
+		}
+
+		return { status = .Network, cause = .Not_Registered }
+	}
+
+	sync.lock(&rx.mu)
+	defer sync.unlock(&rx.mu)
+	sync.lock(&rx.worker.mu)
+	defer sync.unlock(&rx.worker.mu)
 	if q._owner.state == .Running && q._owner != _current_task {
 		return { status = .Network, cause = .Task_Busy }
 	}
@@ -2202,13 +2232,13 @@ close_dns_connect :: proc(d: ^DNS_Connect) -> DNS_Error {
 	}
 
 	for index in slots[:count] {
-		close_slot_locked(&r.reactor, index)
+		close_slot_locked(rx, index)
 	}
 
 	e := dns_close_locked(q)
 
 	if waiting && q._owner != _current_task && q._owner.state != .Done {
-		wake_locked(&r.scheduler, q._owner)
+		wake_locked(rx.worker, q._owner)
 	}
 
 	if e.status != .Success && e.status != .Cancelled {
