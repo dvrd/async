@@ -3,6 +3,7 @@ package http3
 import "core:net"
 import "core:testing"
 import "core:time"
+import "shared:async/quic"
 
 // A batch reaches the peer as the datagrams it was built from, in order and
 // at their sizes, whether the kernel segments it (Linux) or each one is sent
@@ -53,4 +54,27 @@ udp_batch_arrives_as_its_datagrams :: proc(t: ^testing.T) {
 
 		testing.expect_value(t, got, len(sizes))
 	}
+}
+
+// A datagram above the floor that the socket refuses is larger than the path
+// now carries: it is lost, the connection falls back to the floor and goes
+// on. One at the floor that the socket refuses is a socket fault.
+@(test)
+udp_flush_takes_a_refused_large_datagram_as_too_large :: proc(t: ^testing.T) {
+	// A descriptor no process has open: the socket refuses every datagram,
+	// and no other test's socket can take its number.
+	socket := net.UDP_Socket(1 << 30)
+	transport := new(quic.Connection)
+	defer free(transport)
+	quic.pmtu_configure(transport, 65527)
+	quic.pmtu_set(transport, quic.CONNECTION_MAX_DATAGRAM)
+	peer := net.Endpoint{net.IP4_Loopback, 9}
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	pending: Pending_Datagram
+
+	testing.expect(t, udp_submit(socket, &pending, packet[:3000], peer, .Not_ECT, transport))
+	testing.expect_value(t, pending.n, 0)
+	testing.expect_value(t, transport.max_datagram, quic.K_MIN_INITIAL_DATAGRAM)
+	testing.expect_value(t, transport.pmtu.high, 3000)
+	testing.expect(t, !udp_submit(socket, &pending, packet[:quic.K_MIN_INITIAL_DATAGRAM], peer, .Not_ECT, transport))
 }

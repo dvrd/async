@@ -109,3 +109,42 @@ pmtu_settle_counts_a_probe_gone_unacknowledged :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.pmtu.probe, 0)
 	testing.expect_value(t, c.pmtu.lost, 1)
 }
+
+// A path that stops carrying the size reached falls back to the floor, and
+// the search starts again below that size: when the socket refuses a
+// datagram (pmtu_too_large), and when PMTU_BLACK_HOLE_LOSSES datagrams above
+// the floor are lost with none acknowledged (pmtu_black_hole).
+@(test)
+pmtu_falls_back_when_the_path_shrinks :: proc(t: ^testing.T) {
+	c := pmtu_test_connection()
+	defer free(c)
+	pmtu_configure(c, 65527)
+	pmtu_set(c, CONNECTION_MAX_DATAGRAM)
+	pmtu_test_probe(c, CONNECTION_MAX_DATAGRAM, 9)
+
+	pmtu_too_large(c, 3000)
+	testing.expect_value(t, c.max_datagram, K_MIN_INITIAL_DATAGRAM)
+	testing.expect_value(t, c.model.max_datagram_size, K_MIN_INITIAL_DATAGRAM)
+	testing.expect_value(t, c.pmtu.high, 3000)
+	testing.expect_value(t, c.pmtu.probe, 0)
+	testing.expect_value(t, pmtu_next(c), (K_MIN_INITIAL_DATAGRAM + 3000) / 2)
+
+	// The floor itself is never taken as too large.
+	pmtu_too_large(c, K_MIN_INITIAL_DATAGRAM)
+	testing.expect_value(t, c.pmtu.high, 3000)
+
+	pmtu_set(c, 2000)
+	c.model.oversize_lost = PMTU_BLACK_HOLE_LOSSES - 1
+	pmtu_black_hole(c)
+	testing.expect_value(t, c.max_datagram, 2000)
+	c.model.oversize_lost += 1
+	pmtu_black_hole(c)
+	testing.expect_value(t, c.max_datagram, K_MIN_INITIAL_DATAGRAM)
+	testing.expect_value(t, c.pmtu.high, 2000)
+	testing.expect_value(t, c.model.oversize_lost, 0)
+
+	pmtu_set(c, 2000)
+	c.model.pto_count = PMTU_BLACK_HOLE_LOSSES
+	pmtu_black_hole(c)
+	testing.expect_value(t, c.max_datagram, K_MIN_INITIAL_DATAGRAM)
+}

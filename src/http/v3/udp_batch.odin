@@ -10,7 +10,9 @@ import "shared:async/quic"
 // offload (UDP_SEGMENT), which splits the buffer into datagrams of the first
 // one's size, the last one possibly shorter. A datagram of another size,
 // peer or ECN mark starts a new batch. Elsewhere, or where the kernel
-// refuses segmentation, each datagram is sent by itself. A batch the socket
+// refuses segmentation, each datagram is sent by itself. Segments larger than
+// the path carries are lost, and the connection falls back to the floor
+// (quic.pmtu_too_large). A batch the socket
 // has no room for keeps its first datagram in the connection's pending
 // output; the rest are lost, as the kernel would drop them, and recovery
 // sends their frames again.
@@ -128,12 +130,37 @@ batch_send :: proc(
 				)
 			case .Refused:
 				sync.atomic_store(&udp_segmentation_refused, true)
+			case .Too_Large:
+				quic.pmtu_too_large(transport, b.sizes[0])
+				return true
+			case .Invalid:
+				// Sent a datagram at a time below, a segment the path refuses
+				// lowers max_datagram; if none is refused, the kernel refuses
+				// segmentation itself.
+				floor := transport.max_datagram
+				ok := batch_send_each(socket, b, pending, transport)
+
+				if ok && transport.max_datagram == floor {
+					sync.atomic_store(&udp_segmentation_refused, true)
+				}
+
+				return ok
 			case .Failed:
 				return false
 			}
 		}
 	}
 
+	return batch_send_each(socket, b, pending, transport)
+}
+
+// Sends the batch a datagram at a time.
+batch_send_each :: proc(
+	socket: net.UDP_Socket,
+	b: ^Datagram_Batch,
+	pending: ^Pending_Datagram,
+	transport: ^quic.Connection,
+) -> bool {
 	at := 0
 
 	for i in 0 ..< b.count {
@@ -159,7 +186,30 @@ Segmented_Result :: enum {
 	Would_Block,
 	// The kernel does not segment UDP: send a datagram at a time.
 	Refused,
+	// The segments are larger than the path carries (EMSGSIZE).
+	Too_Large,
+	// EINVAL: a kernel without segmentation, or segments larger than the
+	// path carries; sending a datagram at a time tells which.
+	Invalid,
 	Failed,
+}
+
+// What a failed segmented send means, from its errno and segment size:
+// EINVAL at the floor, which every path carries, can only be the kernel
+// refusing segmentation.
+segmented_failure :: proc(errno: posix.Errno, segment: int) -> Segmented_Result {
+	#partial switch errno {
+	case .EAGAIN:
+		return .Would_Block
+	case .EIO, .ENOPROTOOPT, .EOPNOTSUPP:
+		return .Refused
+	case .EINVAL:
+		return .Invalid if segment > quic.K_MIN_INITIAL_DATAGRAM else .Refused
+	case .EMSGSIZE:
+		return .Too_Large
+	}
+
+	return .Failed
 }
 
 when ODIN_OS == .Linux {
@@ -230,17 +280,7 @@ when ODIN_OS == .Linux {
 			return .Failed
 		}
 
-		#partial switch posix.errno() {
-		case .EAGAIN:
-			return .Would_Block
-		case .EIO, .EINVAL, .ENOPROTOOPT, .EOPNOTSUPP:
-			return .Refused
-		case .EMSGSIZE:
-			// Segments larger than the path allows: they are lost.
-			return .Sent
-		}
-
-		return .Failed
+		return segmented_failure(posix.errno(), b.sizes[0])
 	}
 
 	ip6_mapped :: proc(ip: net.IP6_Address) -> bool {

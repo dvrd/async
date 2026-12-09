@@ -9,8 +9,14 @@ package quic
 // proven and the smallest one refused, starting with the ceiling: the peer's
 // max_udp_payload_size, capped at CONNECTION_MAX_DATAGRAM. The loss of a
 // probe is not a congestion signal (RFC 8899 section 3), and a probe the
-// socket refuses (a size above the interface's MTU) is taken as lost.
+// socket refuses (a size above the interface's MTU) is taken as lost. A path
+// that stops carrying the size reached falls back to the floor
+// (pmtu_too_large, pmtu_black_hole).
 PMTU_MAX_PROBES :: 3
+// Datagrams above K_MIN_INITIAL_DATAGRAM lost with none of them acknowledged
+// that take the path for a black hole: it no longer carries max_datagram
+// (RFC 8899 section 4.3).
+PMTU_BLACK_HOLE_LOSSES :: 3
 // The search ends once the range is this narrow.
 PMTU_STEP :: 32
 
@@ -173,6 +179,41 @@ pmtu_lost :: proc(c: ^Connection) {
 	}
 
 	p.probe = 0
+}
+
+// The path no longer carries datagrams of size: the socket refused one
+// (the kernel learned a smaller MTU from an ICMP message), or they are lost
+// (pmtu_black_hole). max_datagram falls back to K_MIN_INITIAL_DATAGRAM, which
+// every QUIC path carries, and the search starts again below size. The data
+// of the datagrams lost is sent again at the smaller size by recovery.
+pmtu_too_large :: proc(c: ^Connection, size: int) {
+	p := &c.pmtu
+
+	if size <= K_MIN_INITIAL_DATAGRAM {
+		return
+	}
+
+	pmtu_set(c, K_MIN_INITIAL_DATAGRAM)
+	p.high = min(p.high, size)
+	p.probe = 0
+	p.lost = 0
+	c.model.oversize_lost = 0
+}
+
+// Falls back to K_MIN_INITIAL_DATAGRAM when datagrams of the current size
+// keep being lost and none is acknowledged, or when the probe timer expired
+// PMTU_BLACK_HOLE_LOSSES times in a row: where every datagram that large is
+// lost and nothing else is sent, nothing is acknowledged, so no loss is ever
+// declared, and only the probe timeouts tell.
+pmtu_black_hole :: proc(c: ^Connection) {
+	if c.max_datagram <= K_MIN_INITIAL_DATAGRAM {
+		return
+	}
+
+	if c.model.oversize_lost >= PMTU_BLACK_HOLE_LOSSES ||
+	   c.model.pto_count >= PMTU_BLACK_HOLE_LOSSES {
+		pmtu_too_large(c, c.max_datagram)
+	}
 }
 
 // The datagram pump last returned is a probe: a send the socket refuses

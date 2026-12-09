@@ -1197,6 +1197,20 @@ udp_flush :: proc(socket: net.UDP_Socket, pending: ^Pending_Datagram) -> bool {
 		return true
 	}
 
+	// A datagram above the floor that the socket refuses is larger than the
+	// path now carries (the kernel took a smaller MTU from an ICMP message,
+	// and the fork reports EMSGSIZE as .Invalid_Argument). It is lost, the
+	// connection falls back to the floor, and recovery sends its frames
+	// again in smaller datagrams. A refused datagram at the floor is a
+	// socket fault.
+	if send_error == .Invalid_Argument &&
+	   pending.transport != nil &&
+	   pending.n > quic.K_MIN_INITIAL_DATAGRAM {
+		quic.pmtu_too_large(pending.transport, pending.n)
+		pending.n = 0
+		return true
+	}
+
 	if send_error != nil || n != pending.n {
 		return false
 	}

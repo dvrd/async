@@ -36,3 +36,16 @@ batch_joins_follows_segmentation_rules :: proc(t: ^testing.T) {
 	testing.expect(t, !batch_joins(full, 1200, peer, .Not_ECT), "full")
 	testing.expect_value(t, len(batch_slot(full)), quic.CONNECTION_MAX_DATAGRAM)
 }
+
+// A failed segmented send: EMSGSIZE is segments too large for the path,
+// EINVAL above the floor may be either that or a kernel without
+// segmentation, and EINVAL at the floor can only be the kernel.
+@(test)
+segmented_failure_tells_the_path_from_the_kernel :: proc(t: ^testing.T) {
+	testing.expect_value(t, segmented_failure(.EAGAIN, 4096), Segmented_Result.Would_Block)
+	testing.expect_value(t, segmented_failure(.EMSGSIZE, 4096), Segmented_Result.Too_Large)
+	testing.expect_value(t, segmented_failure(.EINVAL, 4096), Segmented_Result.Invalid)
+	testing.expect_value(t, segmented_failure(.EINVAL, quic.K_MIN_INITIAL_DATAGRAM), Segmented_Result.Refused)
+	testing.expect_value(t, segmented_failure(.EIO, 4096), Segmented_Result.Refused)
+	testing.expect_value(t, segmented_failure(.EBADF, 4096), Segmented_Result.Failed)
+}

@@ -3386,7 +3386,7 @@ conn_stateless_reset_with_a_zero_length_local_cid :: proc(t: ^testing.T) {
 
 // Sends what c has, dropping a datagram the link is too small for as a path
 // that refuses it would. A probe is the only datagram that can be too large.
-pmtu_post :: proc(t: ^testing.T, p: ^Pair, c: ^quic.Connection) -> int {
+pmtu_post :: proc(t: ^testing.T, p: ^Pair, c: ^quic.Connection, silent := false) -> int {
 	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
 	n, err := quic.pump(c, i64(p.link.now), buf[:])
 
@@ -3396,17 +3396,19 @@ pmtu_post :: proc(t: ^testing.T, p: ^Pair, c: ^quic.Connection) -> int {
 
 	src, dst := endpoint(c, p)
 	sent := sim.send(&p.link, src, dst, buf[:n], {})
-	testing.expect(t, sent == .None || quic.output_mtu_probe(c), "only a probe is too large")
+	testing.expect(t, silent || sent == .None || quic.output_mtu_probe(c), "only a probe is too large")
 	return n
 }
 
 // Runs both sides until nothing is sent, then fires the earliest timer, for
 // rounds rounds.
-pmtu_drive :: proc(t: ^testing.T, p: ^Pair, rounds: int) {
+// With silent, a datagram larger than the link carries is lost without a
+// word, as over a path whose ICMP messages are filtered.
+pmtu_drive :: proc(t: ^testing.T, p: ^Pair, rounds: int, silent := false) {
 	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
 
 	for _ in 0 ..< rounds {
-		sent := pmtu_post(t, p, p.client) + pmtu_post(t, p, p.server)
+		sent := pmtu_post(t, p, p.client, silent) + pmtu_post(t, p, p.server, silent)
 		testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
 
 		if sent > 0 || p.link.stats.packets > 0 {
@@ -3488,5 +3490,40 @@ conn_pmtu_settles_below_a_narrower_link :: proc(t: ^testing.T) {
 	}
 
 	testing.expect(t, p.server.model.congestion_window >= window, "a lost probe is no congestion")
+	testing.expect(t, quic.established(p.client) && quic.established(p.server))
+}
+
+// A path that shrinks after the search raised max_datagram, its ICMP
+// messages filtered: the larger datagrams and their retransmissions are lost
+// without a word. The connection takes the path for a black hole, falls
+// back to the floor, sends the data again in datagrams the path carries,
+// and searches again below the size lost.
+@(test)
+conn_pmtu_falls_back_over_a_black_hole :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	p := pmtu_pair(t, quic.CONNECTION_MAX_DATAGRAM)
+	defer close_pair(p)
+	pmtu_drive(t, p, 64)
+	testing.expect_value(t, p.client.max_datagram, quic.CONNECTION_MAX_DATAGRAM)
+
+	sim.destroy(&p.link)
+	delete(p.payloads)
+	p.payloads = make([]u8, len(p.slots) * 1500)
+	testing.expect_value(t, sim.init(&p.link, p.slots, p.payloads, 1500, p.timers), sim.Error.None)
+	body: [3 * quic.CONNECTION_MAX_DATAGRAM]u8
+
+	for &octet, i in body {
+		octet = u8(i * 7)
+	}
+
+	n, we := quic.write(p.client, 0, body[:], true)
+	testing.expect(t, we == .None && n == len(body))
+	pmtu_drive(t, p, 4000, silent = true)
+
+	got: [len(body) + 1]u8
+	read, fin, re := quic.read(p.server, 0, got[:])
+	testing.expectf(t, re == .None && fin && read == len(body), "%d of %d delivered", read, len(body))
+	testing.expect(t, string(got[:read]) == string(body[:read]), "other bytes")
+	testing.expectf(t, p.client.max_datagram <= 1500, "still at %d", p.client.max_datagram)
 	testing.expect(t, quic.established(p.client) && quic.established(p.server))
 }

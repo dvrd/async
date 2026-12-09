@@ -1412,6 +1412,7 @@ pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 
 	early_tick(c, now)
 	previous_keys_tick(c, now)
+	pmtu_black_hole(c)
 	if c.phase == .Failed {
 		return 0, .Protocol
 	}

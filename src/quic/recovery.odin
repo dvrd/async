@@ -546,6 +546,12 @@ recovery_acknowledge_ranges :: proc(
 	}
 
 	for i in 0 ..< acked_n {
+		// The path carries datagrams of this size: losses counted before
+		// it, this ACK's among them, say nothing of the path MTU.
+		if acked[i].sent_bytes > K_MIN_INITIAL_DATAGRAM {
+			m.oversize_lost = 0
+		}
+
 		if acked[i].path_epoch == m.path_epoch && acked[i].path == m.path {
 			on_packet_acked_cc(m, acked[i].sent_at, acked[i].sent_bytes)
 		}
@@ -907,6 +913,10 @@ on_packets_lost_cc :: proc(m: ^Recovery, now: i64, lost: []Recovery_Packet) {
 	for p in lost {
 		if p.mtu_probe {
 			continue
+		}
+
+		if p.sent_bytes > K_MIN_INITIAL_DATAGRAM {
+			m.oversize_lost += 1
 		}
 
 		if p.path_epoch == m.path_epoch && p.path == m.path && p.in_flight && p.sent_at > last {

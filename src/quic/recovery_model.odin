@@ -172,6 +172,10 @@ Recovery :: struct {
 	handshake_armed:          bool,
 	peer_validated_us:        bool,
 	pto_count:                int,
+	// Packets larger than K_MIN_INITIAL_DATAGRAM, path MTU probes aside,
+	// declared lost since one of them was last acknowledged: the path MTU
+	// black-hole signal (pmtu_black_hole, RFC 8899 section 4.3).
+	oversize_lost:            int,
 	// The latest time an event procedure was handed, and the time of the last
 	// event at which RFC 9002 calls SetLossDetectionTimer (a packet sent in
 	// flight, an ACK that acknowledged packets, a timeout handled, keys
