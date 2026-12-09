@@ -1252,3 +1252,49 @@ h3_open_requests_count_follows_the_slots :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.open_requests, 0)
 	testing.expect(t, !live_requests_in_flight(s))
 }
+
+// A finished request's storage goes to the connection's next request rather
+// than back to the allocator, up to SLOT_SPARES of each kind; the rest is
+// freed, and the connection frees what it keeps.
+@(test)
+h3_finished_request_storage_serves_the_next_request :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	first := live_in_stream(s, 0)
+	assert(live_slot_buffer(s, first) && live_slot_fields(s, first, false))
+	assert(live_slot_response_wire(s, first))
+	buf, fields, wire := raw_data(first.buf), raw_data(first.request_fields), raw_data(first.response_wire)
+	live_release(s, first, .Completed)
+	testing.expect(t, first.response_wire == nil && s.spares.wires_n == 1)
+	live_slot_recycle(s, first)
+	live_slot_clear(s, first)
+	testing.expect(t, s.spares.bufs_n == 1 && s.spares.fields_n == 1 && s.spares.storages_n == 1)
+
+	next := live_in_stream(s, 4)
+	assert(live_slot_buffer(s, next) && live_slot_fields(s, next, false))
+	assert(live_slot_response_wire(s, next))
+	testing.expect(t, raw_data(next.buf) == buf && raw_data(next.request_fields) == fields)
+	testing.expect(t, raw_data(next.response_wire) == wire)
+	testing.expect(t, s.spares.bufs_n == 0 && s.spares.wires_n == 0)
+
+	// More finished at once than the connection keeps: the rest is freed.
+	slots: [SLOT_SPARES + 2]^In_Stream
+
+	for &slot, i in slots {
+		slot = live_in_stream(s, u64(8 + 4 * i))
+		assert(live_slot_buffer(s, slot))
+	}
+
+	for slot in slots {
+		live_release(s, slot, .Completed)
+		live_slot_recycle(s, slot)
+		live_slot_clear(s, slot)
+	}
+
+	testing.expect_value(t, s.spares.bufs_n, SLOT_SPARES)
+	live_release(s, next, .Completed)
+	live_slot_recycle(s, next)
+	live_slot_clear(s, next)
+	live_spares_free(s)
+	testing.expect(t, s.spares.bufs_n == 0 && s.spares.bufs[0] == nil)
+}

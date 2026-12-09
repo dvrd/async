@@ -414,8 +414,89 @@ live_allocator :: proc(state: ^Live) -> mem.Allocator {
 	return state.allocator
 }
 
+// The storage of up to SLOT_SPARES finished requests a connection keeps for
+// its next ones, so that a request on a busy connection allocates nothing:
+// the stream buffer, the request's field table and octets, and the response
+// head's wire. Each is written before it is read, so a reused one is not
+// cleared. The connection frees them when it closes (live_spares_free).
+SLOT_SPARES :: 4
+
+Live_Spares :: struct {
+	bufs, storages, wires: [SLOT_SPARES][]u8,
+	fields:                [SLOT_SPARES][]Field,
+	bufs_n, storages_n:    int,
+	wires_n, fields_n:     int,
+}
+
+spare_take :: proc(stack: ^[SLOT_SPARES]$T, n: ^int) -> (T, bool) {
+	if n^ == 0 {
+		return nil, false
+	}
+
+	n^ -= 1
+	taken := stack[n^]
+	stack[n^] = nil
+
+	return taken, true
+}
+
+// Keeps a buffer for reuse, or frees it when the stack is full.
+spare_keep :: proc(state: ^Live, stack: ^[SLOT_SPARES]$T, n: ^int, value: T) {
+	if value == nil {
+		return
+	}
+
+	if n^ < SLOT_SPARES {
+		stack[n^] = value
+		n^ += 1
+		return
+	}
+
+	delete(value, live_allocator(state))
+}
+
+live_spares_free :: proc(state: ^Live) {
+	allocator := live_allocator(state)
+	spares := &state.spares
+
+	for i in 0 ..< spares.bufs_n {
+		delete(spares.bufs[i], allocator)
+	}
+
+	for i in 0 ..< spares.storages_n {
+		delete(spares.storages[i], allocator)
+	}
+
+	for i in 0 ..< spares.wires_n {
+		delete(spares.wires[i], allocator)
+	}
+
+	for i in 0 ..< spares.fields_n {
+		delete(spares.fields[i], allocator)
+	}
+
+	spares^ = {}
+}
+
+// Gives a finished request's storage back for the next request
+// (Live_Spares); what is not kept is freed, as live_slot_free does.
+live_slot_recycle :: proc(state: ^Live, slot: ^In_Stream) {
+	spares := &state.spares
+	spare_keep(state, &spares.bufs, &spares.bufs_n, slot.buf)
+	spare_keep(state, &spares.storages, &spares.storages_n, slot.request_storage)
+	spare_keep(state, &spares.fields, &spares.fields_n, slot.request_fields)
+	spare_keep(state, &spares.wires, &spares.wires_n, slot.response_wire)
+	slot.buf, slot.request_storage, slot.request_fields, slot.response_wire = nil, nil, nil, nil
+	live_slot_free(state, slot)
+}
+
 live_slot_buffer :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 	if slot.buf != nil {
+		return true
+	}
+
+	if spare, ok := spare_take(&state.spares.bufs, &state.spares.bufs_n); ok {
+		slot.buf = spare
 		return true
 	}
 
@@ -433,6 +514,14 @@ live_slot_fields :: proc(state: ^Live, slot: ^In_Stream, trailers: bool) -> bool
 	if trailers {
 		// Trailers are bounded as the request head (RFC 9110 section 6.5).
 		fields, storage = &slot.request_trailers, &slot.trailer_storage
+	}
+
+	if !trailers && fields^ == nil {
+		fields^, _ = spare_take(&state.spares.fields, &state.spares.fields_n)
+	}
+
+	if !trailers && storage^ == nil {
+		storage^, _ = spare_take(&state.spares.storages, &state.spares.storages_n)
 	}
 
 	if fields^ == nil {
@@ -460,6 +549,11 @@ live_slot_fields :: proc(state: ^Live, slot: ^In_Stream, trailers: bool) -> bool
 
 live_slot_response_wire :: proc(state: ^Live, slot: ^In_Stream) -> bool {
 	if slot.response_wire != nil {
+		return true
+	}
+
+	if spare, ok := spare_take(&state.spares.wires, &state.spares.wires_n); ok {
+		slot.response_wire = spare
 		return true
 	}
 
@@ -620,6 +714,9 @@ Live :: struct {
 	// (live_slot_open), kept by live_in_stream, live_release and
 	// live_slot_clear.
 	open_requests:                                             int,
+	// Request storage that finished requests gave back, for the next ones
+	// (live_slot_recycle).
+	spares:                                                    Live_Spares,
 	reason:                                                    string,
 	reason_buf:                                                [180]u8,
 	// The connection is ending (the second GOAWAY went out, or a local
@@ -830,6 +927,8 @@ live_release_application :: proc(state: ^Live) {
 		live_release(state, &slot, state.release_reason)
 		live_slot_free(state, &slot)
 	}
+
+	live_spares_free(state)
 
 	qpack_transport_destroy(&state.qpack)
 }

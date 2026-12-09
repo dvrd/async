@@ -949,6 +949,7 @@ qpack_cancel_probe_handler :: proc(data: rawptr, r: ^Server_Request, response: ^
 qpack_cancel_feedback_backpressure_releases_application_and_preserves_other_requests :: proc(t: ^testing.T) {
 	server := new(Live)
 	defer free(server)
+	defer live_spares_free(server)
 	assert(qpack_transport_init(&server.qpack, &server.enc, &server.dec, {}) == nil)
 	defer qpack_transport_destroy(&server.qpack)
 	probe: Qpack_Cancel_Probe
@@ -1280,6 +1281,7 @@ h3_phase_body_size_selection_and_progress_do_not_renew_budget :: proc(t: ^testin
 h3_phase_expiry_releases_once_while_healthy_handler_continues :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
+	defer live_spares_free(s)
 	s.config.request_phases = phase_test_policy()
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 	defer qpack_transport_destroy(&s.qpack)
@@ -1439,6 +1441,7 @@ h3_phase_qpack_feedback_backpressure_cannot_retain_application_ownership :: proc
 h3_phase_disabled_resets_only_the_pending_request_at_its_deadline :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
+	defer live_spares_free(s)
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 	defer qpack_transport_destroy(&s.qpack)
 	late := live_in_stream(s, 0)
@@ -1460,6 +1463,7 @@ h3_phase_native_exact_credit_blocks_headers_body_and_connect_but_not_empty_fin :
 	defer close_pair(p)
 	s := new(Live)
 	defer free(s)
+	defer live_spares_free(s)
 	original := p.server
 	p.server = &s.transport
 	defer {
@@ -1596,6 +1600,7 @@ h3_phase_transport_blocked_qpack_feedback_retires_once_and_sibling_completes :: 
 	defer close_pair(p)
 	s := new(Live)
 	defer free(s)
+	defer live_spares_free(s)
 	original := p.server
 	p.server = &s.transport
 	defer {
@@ -1714,6 +1719,7 @@ h3_phase_transport_blocked_qpack_feedback_retires_once_and_sibling_completes :: 
 h3_phase_explicit_response_budget_is_finite_total_and_invalid_releases_once :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
+	defer live_spares_free(s)
 	s.config.request_phases = phase_test_policy()
 	s.config.request_phases.response = 10 * time.Second
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
@@ -1783,6 +1789,7 @@ h3_phase_explicit_response_budget_is_finite_total_and_invalid_releases_once :: p
 producer_failure_case :: proc(t: ^testing.T, phases: bool) {
 	s := new(Live)
 	defer free(s)
+	defer live_spares_free(s)
 
 	if phases {
 		s.config.request_phases = phase_test_policy()
@@ -1836,6 +1843,7 @@ h3_response_producer_failure_is_stream_local_with_both_phase_policies :: proc(t:
 handler_failure_case :: proc(t: ^testing.T, phases: bool) {
 	s := new(Live)
 	defer free(s)
+	defer live_spares_free(s)
 
 	if phases {
 		s.config.request_phases = phase_test_policy()
@@ -1975,6 +1983,7 @@ fault_handler :: proc(data: rawptr, r: ^Server_Request, out: ^Server_Response) -
 h3_invalid_response_fails_only_its_stream :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
+	defer live_spares_free(s)
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 	defer qpack_transport_destroy(&s.qpack)
 
@@ -2105,6 +2114,7 @@ h3_server_tunnel_truncated_in_a_frame_header_is_a_frame_error :: proc(t: ^testin
 h3_server_tunnel_resumes_after_input_backpressure :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
+	defer live_spares_free(s)
 	assert(qpack_transport_init(&s.qpack, &s.enc, &s.dec, {}) == nil)
 	defer qpack_transport_destroy(&s.qpack)
 	slot := live_in_stream(s, 0)
@@ -2183,6 +2193,7 @@ Tunnel_State_Half :: struct {
 h3_server_tunnel_stays_open_until_the_handler_is_done :: proc(t: ^testing.T) {
 	s := new(Live)
 	defer free(s)
+	defer live_spares_free(s)
 	slot := tunnel_state_slot(s)
 	state: Tunnel_State_Half
 	slot.ready = true

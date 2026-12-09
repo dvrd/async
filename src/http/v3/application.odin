@@ -428,7 +428,7 @@ live_recycle_streams :: proc(s: ^Live) {
 			continue
 		}
 
-		live_slot_free(s, &slot)
+		live_slot_recycle(s, &slot)
 		live_slot_clear(s, &slot)
 	}
 }
@@ -1129,7 +1129,7 @@ live_release :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) {
 	slot.request_body = nil
 	// Nothing more is written for a released stream. The request storage stays
 	// until the slot is reused: the application's views borrowed it.
-	delete(slot.response_wire, live_allocator(s))
+	spare_keep(s, &s.spares.wires, &s.spares.wires_n, slot.response_wire)
 	slot.response_wire = nil
 }
 
