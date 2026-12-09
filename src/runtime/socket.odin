@@ -78,14 +78,13 @@ adopt_socket :: proc(
 		task        = owner,
 		socket      = socket,
 		generation  = generation,
-		previous    = -1,
-		next        = owner.io_head,
+		next        = u32(owner.io_head + 1),
 		kind        = kind,
 		deadline_ns = connect_deadline_ns,
 	}
 
 	if owner.io_head >= 0 {
-		rx.slots[owner.io_head].previous = index
+		rx.slots[owner.io_head].previous = u32(index + 1)
 	}
 
 	owner.io_head = index
@@ -177,11 +176,17 @@ deadline_valid :: proc(r: ^Runtime, deadline: Deadline) -> bool {
 	return deadline.epoch == r.epoch
 }
 
+// Checks an operation of direction on socket and returns its descriptor. When
+// the last operation of that direction found the socket empty and no event of
+// it came since (Waiter.drained), a system call would find it empty again:
+// this arms the wait as operation_wait does and returns .Pending instead. An
+// empty operation (nothing to move) is checked but never touches the socket.
 operation_socket :: proc(
 	socket: Socket,
 	deadline: Deadline,
 	kind: Socket_Kind,
 	direction: Direction,
+	empty := false,
 ) -> (
 	net.TCP_Socket,
 	Error,
@@ -193,6 +198,11 @@ operation_socket :: proc(
 	}
 
 	now := reactor_now(&r.reactor) if deadline.epoch != 0 else 0
+	interrupt := false
+	defer if interrupt {
+		reactor_interrupt(&r.reactor)
+	}
+
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
 	slot, err := owned_socket_locked(socket, kind)
@@ -217,33 +227,97 @@ operation_socket :: proc(
 		return {}, .Deadline_Exceeded
 	}
 
+	if empty {
+		return slot.socket, {}
+	}
+
+	if direction in slot.drained {
+		err, interrupt = socket_wait_locked(&r.reactor, slot, direction, deadline.at, now)
+		assert(err != nil, "a drained direction has no readiness")
+		return {}, err
+	}
+
+	slot.probing += { direction }
+
 	return slot.socket, {}
 }
 
+// Arms a wait for direction until deadline (a hint: nil means retry the
+// operation now, .Pending that the task returns Waiting).
 wait_socket :: proc(socket: Socket, direction: Direction, deadline: Deadline) -> Error {
+	return socket_wait(socket, direction, deadline, false)
+}
+
+// wait_socket after an operation of direction found the socket empty (EAGAIN).
+// Readiness the reactor recorded before the operation began is spent: the
+// operation saw the socket empty after it, so it does not end the wait, and the
+// direction is drained until an event of it comes. An event that came while the
+// operation ran ends the wait at once (nil): retry the operation. This is the
+// edge-triggered race: readiness that arrives between the empty system call and
+// this wait was published under the reactor's lock, which this takes.
+operation_wait :: proc(socket: Socket, direction: Direction, deadline: Deadline) -> Error {
+	return socket_wait(socket, direction, deadline, true)
+}
+
+// The body of wait_socket and operation_wait.
+socket_wait :: proc(
+	socket: Socket,
+	direction: Direction,
+	deadline: Deadline,
+	found_empty: bool,
+) -> Error {
 	r := socket._runtime
 	now := reactor_now(&r.reactor) if deadline.at > 0 else 0
+	interrupt := false
 	sync.lock(&r.reactor.mu)
 	slot, _, err := lookup_socket_locked(socket)
 
 	if err == nil {
-		err = reactor_wait_locked(&r.reactor, slot, direction, deadline.at, now)
+		if found_empty && direction in slot.probing {
+			slot.ready -= { direction }
+			slot.drained += { direction }
+		}
+
+		err, interrupt = socket_wait_locked(&r.reactor, slot, direction, deadline.at, now)
+		if found_empty && err == nil {
+			// The retry is an operation that begins now.
+			slot.probing += { direction }
+		}
 	}
 
-	if err == .Pending {
-		err = arm_write_locked(&r.reactor, slot, { direction })
-	}
-
-	interrupt :=
-		err == .Pending &&
-		deadline.at > 0 &&
-		reactor_deadline_needs_interrupt_locked(&r.reactor, deadline.at)
 	sync.unlock(&r.reactor.mu)
 	if interrupt {
 		reactor_interrupt(&r.reactor)
 	}
 
 	return err
+}
+
+// Under mu: arms slot's wait for direction until deadline_ns (reactor_wait_locked,
+// and the kernel's write event where it needs one), and whether the poller
+// must wake to recompute its timeout for it (reactor_interrupt after the unlock).
+socket_wait_locked :: proc(
+	r: ^Reactor,
+	slot: ^Waiter,
+	direction: Direction,
+	deadline_ns: i64,
+	now: i64,
+) -> (
+	Error,
+	bool,
+) {
+	err := reactor_wait_locked(r, slot, direction, deadline_ns, now)
+
+	if err == .Pending {
+		err = arm_write_locked(r, slot, { direction })
+	}
+
+	interrupt :=
+		err == .Pending &&
+		deadline_ns > 0 &&
+		reactor_deadline_needs_interrupt_locked(r, deadline_ns)
+
+	return err, interrupt
 }
 
 // accept returns a caller-owned native descriptor, close-on-exec. Register a
@@ -264,7 +338,7 @@ accept :: proc(listener: Socket, deadline: Deadline = {}) -> (net.TCP_Socket, Er
 		}
 
 		if cause == .Would_Block {
-			pending := wait_socket(listener, .Read, deadline)
+			pending := operation_wait(listener, .Read, deadline)
 
 			if pending == nil {
 				continue
@@ -284,7 +358,7 @@ accept :: proc(listener: Socket, deadline: Deadline = {}) -> (net.TCP_Socket, Er
 // Buffers are borrowed only during this call, including when Pending is
 // returned. No read/write buffer pointer is retained by the runtime.
 read :: proc(socket: Socket, dst: []byte, deadline: Deadline = {}) -> (int, Error) {
-	fd, err := operation_socket(socket, deadline, .Stream, .Read)
+	fd, err := operation_socket(socket, deadline, .Stream, .Read, len(dst) == 0)
 
 	if err != nil {
 		return 0, err
@@ -302,7 +376,7 @@ read :: proc(socket: Socket, dst: []byte, deadline: Deadline = {}) -> (int, Erro
 		}
 
 		if cause == .Would_Block {
-			pending := wait_socket(socket, .Read, deadline)
+			pending := operation_wait(socket, .Read, deadline)
 
 			if pending == nil {
 				continue
@@ -324,7 +398,7 @@ read :: proc(socket: Socket, dst: []byte, deadline: Deadline = {}) -> (int, Erro
 }
 
 write :: proc(socket: Socket, src: []byte, deadline: Deadline = {}) -> (int, Error) {
-	fd, err := operation_socket(socket, deadline, .Stream, .Write)
+	fd, err := operation_socket(socket, deadline, .Stream, .Write, len(src) == 0)
 
 	if err != nil {
 		return 0, err
@@ -338,7 +412,7 @@ write :: proc(socket: Socket, src: []byte, deadline: Deadline = {}) -> (int, Err
 		n, send_error := socket_send_once(fd, src)
 
 		if send_error == .Pending {
-			pending := wait_socket(socket, .Write, deadline)
+			pending := operation_wait(socket, .Write, deadline)
 
 			if pending == nil {
 				continue
@@ -366,16 +440,16 @@ WRITE_PARTS_MAX :: 16
 // Otherwise as write: Pending has armed write readiness, nothing at all is 0
 // with no error, and the parts are borrowed only during the call.
 write_parts :: proc(socket: Socket, parts: [][]byte, deadline: Deadline = {}) -> (int, Error) {
-	fd, err := operation_socket(socket, deadline, .Stream, .Write)
-
-	if err != nil {
-		return 0, err
-	}
-
 	total := 0
 
 	for part in parts {
 		total += len(part)
+	}
+
+	fd, err := operation_socket(socket, deadline, .Stream, .Write, total == 0)
+
+	if err != nil {
+		return 0, err
 	}
 
 	if total == 0 {
@@ -386,7 +460,7 @@ write_parts :: proc(socket: Socket, parts: [][]byte, deadline: Deadline = {}) ->
 		n, send_error := socket_send_parts_once(fd, parts)
 
 		if send_error == .Pending {
-			pending := wait_socket(socket, .Write, deadline)
+			pending := operation_wait(socket, .Write, deadline)
 
 			if pending == nil {
 				continue
@@ -842,7 +916,7 @@ receive_udp :: proc(
 		}
 
 		if cause == .Would_Block {
-			pending := wait_socket(socket._socket, .Read, deadline)
+			pending := operation_wait(socket._socket, .Read, deadline)
 
 			if pending == nil {
 				continue
@@ -891,7 +965,7 @@ send_udp :: proc(
 		}
 
 		if cause == .Would_Block {
-			pending := wait_socket(socket._socket, .Write, deadline)
+			pending := operation_wait(socket._socket, .Write, deadline)
 
 			if pending == nil {
 				continue
@@ -948,7 +1022,7 @@ receive_udp_metadata :: proc(
 		}
 
 		if cause == .Would_Block {
-			pending := wait_socket(socket._socket, .Read, deadline)
+			pending := operation_wait(socket._socket, .Read, deadline)
 
 			if pending == nil {
 				continue
@@ -999,7 +1073,7 @@ send_udp_ecn :: proc(
 		}
 
 		if cause == .Would_Block {
-			pending := wait_socket(socket._socket, .Write, deadline)
+			pending := operation_wait(socket._socket, .Write, deadline)
 
 			if pending == nil {
 				continue

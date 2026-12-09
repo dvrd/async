@@ -1002,3 +1002,77 @@ write_wait_stream_arms_the_write_event :: proc(t: ^testing.T) {
 		testing.expect_value(t, n.second, nil)
 	}
 }
+
+Drained_Node :: struct {
+	task:                   Task,
+	socket:                 Socket,
+	calls:                  int,
+	first, second, third:   Error,
+	drained, swapped_out:   bool,
+	got:                    [8]u8,
+	count:                  int,
+	completed:              sync.Sema,
+}
+
+drained_resume :: proc(data: rawptr) -> Resume_Result {
+	n := cast(^Drained_Node)data
+	n.calls += 1
+	buffer: [8]u8
+
+	if n.calls == 1 {
+		_, n.first = read(n.socket, buffer[:])
+		slot, _, _ := lookup_socket_locked(n.socket)
+		n.drained = .Read in slot.drained
+		// The next read must not reach the descriptor: with -1 in its place a
+		// system call would fail with EBADF.
+		fd := slot.socket
+		slot.socket = net.TCP_Socket(-1)
+		_, n.second = read(n.socket, buffer[:])
+		slot.socket = fd
+		intrinsics.atomic_store(&n.swapped_out, true)
+		return .Waiting
+	}
+
+	n.count, n.third = read(n.socket, n.got[:])
+
+	return .Done
+}
+
+// A read that found the socket empty drains the direction: the next read
+// waits without a system call, and data from the peer wakes the task, whose
+// read then gets it.
+@(test)
+a_read_after_an_empty_one_waits_without_a_system_call :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n := Drained_Node{}
+	n.task = {
+		data = &n,
+		resume = drained_resume,
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Drained_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	assert(register(&r, &n.task) == nil)
+	socket, error := adopt(&r, &n.task, peer)
+	assert(error == nil)
+	n.socket = socket
+	assert(wake(&r, &n.task) && start(&r) == nil)
+
+	for !intrinsics.atomic_load(&n.swapped_out) {
+		time.sleep(time.Millisecond)
+	}
+
+	_, cause := net.send_tcp(client, transmute([]u8)string("hello"))
+	testing.expect_value(t, cause, nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "never woke")
+	testing.expect_value(t, n.first, General_Error.Pending)
+	testing.expect(t, n.drained, "an empty read drains the direction")
+	testing.expect_value(t, n.second, General_Error.Pending)
+	testing.expect_value(t, n.third, nil)
+	testing.expect_value(t, string(n.got[:n.count]), "hello")
+}

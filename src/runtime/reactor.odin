@@ -29,8 +29,13 @@ Waiter :: struct {
 	deadline_ns:                      i64,
 	// The cutoff of the wait whose expiry `expired` records.
 	expired_at:                       i64,
-	previous, next:                   int,
+	// The task's other slots, as tokens: index plus one, 0 for none.
+	previous, next:                   u32,
 	deadline_previous, deadline_next: u32,
+	// Per direction, since the last event of it: an operation began on the
+	// socket (probing), and one found the socket empty (drained), so the next
+	// one waits without a system call (operation_socket, operation_wait).
+	probing, drained:                 Directions,
 }
 
 Reactor :: struct {
@@ -257,8 +262,10 @@ remove_timer_locked :: proc(r: ^Reactor, task: ^Task) {
 
 // Invalidate prior suspension interests before each execution. Readiness and
 // expiration results remain sticky until the corresponding operation consumes
-// them; an expiry stands only against a deadline no later than the one that
-// fired (take_expiry_locked).
+// them: a wait that returns at once consumes readiness, and so does an
+// operation that finds the socket empty, for the readiness recorded before it
+// began (operation_wait). An expiry stands only against a deadline no later
+// than the one that fired (take_expiry_locked).
 reactor_prepare_task :: proc(r: ^Reactor, task: ^Task) {
 	if !r.enabled {
 		return
@@ -266,7 +273,7 @@ reactor_prepare_task :: proc(r: ^Reactor, task: ^Task) {
 
 	sync.lock(&r.mu)
 	defer sync.unlock(&r.mu)
-	for index := task.io_head; index >= 0; index = r.slots[index].next {
+	for index := task.io_head; index >= 0; index = int(r.slots[index].next) - 1 {
 		clear_wait_locked(r, &r.slots[index])
 	}
 
@@ -286,7 +293,7 @@ reactor_task_armed :: proc(r: ^Reactor, task: ^Task) -> bool {
 		return true
 	}
 
-	for index := task.io_head; index >= 0; index = r.slots[index].next {
+	for index := task.io_head; index >= 0; index = int(r.slots[index].next) - 1 {
 		if r.slots[index].waiting != {} {
 			return true
 		}
@@ -300,14 +307,14 @@ close_slot_locked :: proc(r: ^Reactor, index: int) {
 	owner := slot.task
 	clear_wait_locked(r, slot)
 	slot.deadline_ns = 0 // Retiring a Connecting slot also discards its cutoff.
-	if slot.previous >= 0 {
-		r.slots[slot.previous].next = slot.next
+	if slot.previous != 0 {
+		r.slots[slot.previous - 1].next = slot.next
 	} else {
-		owner.io_head = slot.next
+		owner.io_head = int(slot.next) - 1
 	}
 
-	if slot.next >= 0 {
-		r.slots[slot.next].previous = slot.previous
+	if slot.next != 0 {
+		r.slots[slot.next - 1].previous = slot.previous
 	}
 
 	reactor_kernel_detach(r, slot.socket)
@@ -543,10 +550,7 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 			continue
 		}
 
-		slot.ready += event.directions
-
-		if slot.waiting & event.directions != {} {
-			clear_wait_locked(r, slot)
+		if reactor_publish_locked(r, slot, event.directions) {
 			ready_tasks[count] = slot.task
 			count += 1
 		}
@@ -588,6 +592,22 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 	}
 
 	expire_timers_locked(r, now)
+}
+
+// Under mu: records an event of directions on a live slot, and whether it
+// ends the slot's wait (its task is then to be woken).
+reactor_publish_locked :: proc(r: ^Reactor, slot: ^Waiter, directions: Directions) -> bool {
+	slot.ready += directions
+	slot.probing -= directions
+	slot.drained -= directions
+
+	if slot.waiting & directions == {} {
+		return false
+	}
+
+	clear_wait_locked(r, slot)
+
+	return true
 }
 
 expire_timers_locked :: proc(r: ^Reactor, now: i64) {

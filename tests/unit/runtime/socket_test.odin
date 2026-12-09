@@ -354,3 +354,66 @@ listen_and_admission_refuse_before_opening_a_descriptor :: proc(t: ^testing.T) {
 	testing.expect_value(t, socket_admission_locked(&r, &owner), .Capacity)
 	r.reactor.free_count = free_count
 }
+
+// A direction whose last operation found the socket empty, with no event of
+// it since, waits without a system call: the slot's descriptor is -1, so one
+// would fail with EBADF. The other direction and an empty read still go on.
+@(test)
+a_drained_direction_waits_without_touching_the_descriptor :: proc(t: ^testing.T) {
+	f: Slot_Fixture
+	slot_fixture_init(&f)
+	defer slot_fixture_destroy(&f)
+	previous := _current_task
+	defer _current_task = previous
+	_current_task = &f.task
+	buffer: [4]u8
+	f.slot.drained = {.Read}
+	n, error := read(f.live, buffer[:], deadline_after(&f.r, time.Hour))
+	testing.expect(t, n == 0 && error == .Pending)
+	testing.expect_value(t, f.slot.waiting, Directions{.Read})
+	testing.expect_value(t, f.r.reactor.deadline_waiters, 1)
+	testing.expect_value(t, f.slot.probing, Directions{})
+	n, error = read(f.live, buffer[:0])
+	testing.expect(t, n == 0 && error == nil)
+	n, error = write(f.live, buffer[:])
+	testing.expect(t, n == 0 && error == Platform_Error.EBADF)
+	testing.expect_value(t, f.slot.probing, Directions{.Write})
+	testing.expect_value(t, f.slot.drained, Directions{.Read})
+}
+
+// operation_wait spends the readiness recorded before its operation began,
+// which saw the socket empty after it, and drains the direction; an event
+// that came while the operation ran ends the wait at once for a retry. The
+// public wait_socket keeps its hint: readiness ends it, nothing is drained.
+@(test)
+operation_wait_spends_readiness_recorded_before_the_operation :: proc(t: ^testing.T) {
+	f: Slot_Fixture
+	slot_fixture_init(&f)
+	defer slot_fixture_destroy(&f)
+	previous := _current_task
+	defer _current_task = previous
+	_current_task = &f.task
+	f.slot.ready = {.Read}
+	f.slot.probing = {.Read}
+	testing.expect_value(t, operation_wait(f.live, .Read, {}), .Pending)
+	testing.expect_value(t, f.slot.ready, Directions{})
+	testing.expect_value(t, f.slot.drained, Directions{.Read})
+	testing.expect_value(t, f.slot.waiting, Directions{.Read})
+	// An event while the operation ran: published, it clears probing.
+	testing.expect(t, reactor_publish_locked(&f.r.reactor, f.slot, {.Read}))
+	testing.expect_value(t, f.slot.waiting, Directions{})
+	testing.expect_value(t, f.slot.drained, Directions{})
+	testing.expect_value(t, f.slot.probing, Directions{})
+	testing.expect_value(t, operation_wait(f.live, .Read, {}), nil)
+	testing.expect_value(t, f.slot.ready, Directions{})
+	testing.expect_value(t, f.slot.probing, Directions{.Read})
+	testing.expect_value(t, f.slot.drained, Directions{})
+	f.slot.ready = {.Read}
+	testing.expect_value(t, wait_socket(f.live, .Read, {}), nil)
+	testing.expect_value(t, f.slot.drained, Directions{})
+	testing.expect_value(t, wait_socket(f.live, .Read, {}), .Pending)
+	testing.expect_value(t, f.slot.drained, Directions{})
+	// An event of the other direction leaves a waiting read alone.
+	testing.expect(t, !reactor_publish_locked(&f.r.reactor, f.slot, {.Write}))
+	testing.expect_value(t, f.slot.waiting, Directions{.Read})
+}
