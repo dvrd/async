@@ -3522,7 +3522,7 @@ internal	h3_exchange_sent	proc	proc(x: ^H3_Exchange) -> (on_wire: bool, response
 internal	h3_exchange_trailers	proc	proc(x: ^H3_Exchange) -> []http.Header
 internal	h3_exchange_write	proc	proc(x: ^H3_Exchange, data: []u8) -> (int, Error)
 internal	h3_failure_cause	proc	proc(f: H3_Failure_Detail) -> Error
-internal	h3_forward	proc	proc(user: rawptr, shard: int, packet: []u8, from: net.Endpoint, metadata: net.UDP_Metadata)
+internal	h3_forward	proc	proc(user: rawptr, shard: int, packet: []u8, from: net.Endpoint, metadata: net.UDP_Metadata) -> bool
 internal	h3_handler_finished	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_handler_started	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_lane_fields	proc	proc(c: ^http3.Client, field: proc(c: ^http3.Client, index: int) -> (http3.Field, bool), allocator: mem.Allocator) -> ([]http.Header, []u8, bool)

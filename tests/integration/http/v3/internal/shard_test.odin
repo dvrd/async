@@ -60,10 +60,11 @@ shard_forward :: proc(
 	packet: []u8,
 	from: net.Endpoint,
 	metadata: net.UDP_Metadata,
-) {
+) -> bool {
 	pair := shard_pair
 	sync.atomic_add(&pair.forwarded, 1)
 	_ = quic.listener_deliver(&pair.servers[shard].ln, packet, from, metadata)
+	return true
 }
 
 @(test)

@@ -151,13 +151,15 @@ Listener_Hooks :: struct {
 	received:            proc(user: rawptr, consumed: bool),
 	// Hands a datagram whose connection id another listener of the port
 	// issued (Listener.shards) to that listener, from this one's thread.
+	// False when that listener is not running (it never started, or it
+	// left): the datagram is then this listener's to answer.
 	forward: proc(
 		user: rawptr,
 		shard: int,
 		packet: []u8,
 		from: net.Endpoint,
 		metadata: net.UDP_Metadata,
-	),
+	) -> bool,
 }
 
 // The bound UDP socket, the connection table, and Retry. endpoint and the
@@ -281,11 +283,11 @@ listener_inbox_take :: proc(
 }
 
 // Hands a datagram no connection here owns to the listener whose index its
-// connection id carries. False when it names this listener or none: the
-// caller treats it as unknown. A client's first Initial carries an id of its
-// own choosing, which may name another listener by chance: that listener
-// admits it, and the client's next packets follow it there by the ids it
-// issues.
+// connection id carries. False when it names this listener, none, or one
+// that is not running: the caller treats it as unknown. A client's first
+// Initial carries an id of its own choosing, which may name another
+// listener by chance: that listener admits it, and the client's next
+// packets follow it there by the ids it issues.
 listener_forward :: proc(
 	s: ^Listener,
 	view: Packet_View,
@@ -309,9 +311,7 @@ listener_forward :: proc(
 		return false
 	}
 
-	s.hooks.forward(s.hooks.user, target, packet, from, metadata)
-
-	return true
+	return s.hooks.forward(s.hooks.user, target, packet, from, metadata)
 }
 
 listener_cid_hash :: proc(cid: []u8) -> int {

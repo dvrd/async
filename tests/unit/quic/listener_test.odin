@@ -233,9 +233,10 @@ listener_inbox_keeps_order_and_drops_when_full :: proc(t: ^testing.T) {
 }
 
 Forward_Probe :: struct {
-	calls: int,
-	shard: int,
-	n:     int,
+	calls:   int,
+	shard:   int,
+	n:       int,
+	missing: bool,
 }
 
 forward_probe :: proc(
@@ -244,11 +245,12 @@ forward_probe :: proc(
 	packet: []u8,
 	from: net.Endpoint,
 	metadata: net.UDP_Metadata,
-) {
+) -> bool {
 	probe := cast(^Forward_Probe)user
 	probe.calls += 1
 	probe.shard = shard
 	probe.n = len(packet)
+	return !probe.missing
 }
 
 // A datagram of any kind whose server-length connection id names another
@@ -287,9 +289,13 @@ listener_forwards_ids_marked_for_another_shard :: proc(t: ^testing.T) {
 	view.kind = .Initial
 	testing.expect(t, listener_forward(&s, view, packet[:], {}, {}))
 	view.kind = .One_RTT
+	// A listener that is not running leaves the datagram here to answer.
+	probe.missing = true
+	testing.expect(t, !listener_forward(&s, view, packet[:], {}, {}))
+	probe.missing = false
 	s.shards = 1
 	testing.expect(t, !listener_forward(&s, view, packet[:], {}, {}))
-	testing.expect_value(t, probe.calls, 3)
+	testing.expect_value(t, probe.calls, 4)
 }
 
 // Inside a turn both clocks hold the read turn_begin made; a nested turn

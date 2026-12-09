@@ -1176,3 +1176,22 @@ h3_listener_count_is_bounded_by_the_workers :: proc(t: ^testing.T) {
 		testing.expect_value(t, h3_default_listeners(&r), 1)
 	}
 }
+
+// h3_forward takes a datagram only for a listener that is running: for one
+// that never started or that left, or before the table exists, it says no,
+// and the listener that received the datagram answers it.
+@(test)
+h3_forward_refuses_a_listener_that_is_not_running :: proc(t: ^testing.T) {
+	first := new(H3_Server)
+	defer free(first)
+	packet := [4]u8{0x40, 1, 2, 3}
+
+	testing.expect(t, !h3_forward(first, 1, packet[:], {}, {}), "no table yet")
+
+	shards: [3]^H3_Server
+	first._first = first
+	first._shards = shards[:]
+	shards[0] = first
+	testing.expect(t, !h3_forward(first, 1, packet[:], {}, {}), "never started")
+	testing.expect(t, !h3_forward(first, 2, packet[:], {}, {}), "left")
+}

@@ -663,21 +663,28 @@ h3_forward :: proc(
 	packet: []u8,
 	from: net.Endpoint,
 	metadata: net.UDP_Metadata,
-) {
+) -> bool {
 	l := cast(^H3_Server)user
 	first := l._first
 
 	if first == nil {
-		return
+		return false
 	}
 
 	sync.lock(&first._mutex)
 	defer sync.unlock(&first._mutex)
 	target := first._shards[shard]
 
-	if target != nil && quic.listener_deliver(&target._live.ln, packet, from, metadata) {
+	if target == nil {
+		return false
+	}
+
+	// A full inbox drops the datagram, as a full socket buffer would.
+	if quic.listener_deliver(&target._live.ln, packet, from, metadata) {
 		_ = signal_wake(target._signal)
 	}
+
+	return true
 }
 
 // The UDP port the listener is bound to.
