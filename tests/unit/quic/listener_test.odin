@@ -379,3 +379,54 @@ listener_matches_a_reset_before_handing_it_on :: proc(t: ^testing.T) {
 	testing.expect_value(t, probe.calls, 0)
 	testing.expect(t, reset_ended == conn, "the reset ended the connection")
 }
+
+// A full inbox does not keep the socket from being read: they take turns,
+// and either one gives the turn to the other when it holds nothing.
+@(test)
+listener_receive_takes_inbox_and_socket_in_turn :: proc(t: ^testing.T) {
+	inbox := new(Listener_Inbox)
+	defer free(inbox)
+	s: Listener
+	s.inbox = inbox
+	s.hooks.receive = proc(
+		socket: net.UDP_Socket,
+		buf: []u8,
+	) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
+		if socket_left == 0 {
+			return 0, {}, {}, .Would_Block
+		}
+
+		socket_left -= 1
+		buf[0] = 's'
+		return 1, {}, {}, nil
+	}
+
+	for _ in 0 ..< LISTENER_INBOX {
+		assert(listener_deliver(&s, []u8{'i'}, {}, {}))
+	}
+
+	socket_left = 3
+	buf: [CONNECTION_MAX_DATAGRAM]u8
+	got: [8]u8
+
+	for &g in got {
+		n, _, _, e := listener_receive(&s, buf[:])
+		assert(e == nil && n == 1)
+		g = buf[0]
+	}
+
+	testing.expectf(t, string(got[:]) == "sisisiii", "order %s", string(got[:]))
+	refill := LISTENER_INBOX - 5
+	testing.expect_value(t, int(inbox.count), refill)
+
+	for _ in 0 ..< refill {
+		n, _, _, e := listener_receive(&s, buf[:])
+		testing.expect(t, e == nil && n == 1 && buf[0] == 'i')
+	}
+
+	_, _, _, e := listener_receive(&s, buf[:])
+	testing.expect(t, e != nil, "nothing left anywhere")
+}
+
+@(thread_local)
+socket_left: int

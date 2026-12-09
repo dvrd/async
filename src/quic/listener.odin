@@ -199,9 +199,11 @@ Listener :: struct {
 	// with the listener that admitted it until its client's address
 	// changes. A 1-RTT datagram that then reaches another listener names
 	// its own in its connection id (LISTENER_SHARD_BYTE): hooks.forward
-	// hands it over, and the owner takes it from inbox before its socket.
+	// hands it over, and the owner takes it from inbox, in turn with its
+	// socket (inbox_next) so that neither starves the other.
 	shard, shards:         int,
 	inbox:                 ^Listener_Inbox,
+	inbox_next:            bool,
 }
 
 // The index this listener marks its connection ids with; nil for a listener
@@ -914,10 +916,30 @@ listener_receive :: proc(
 	s: ^Listener,
 	buf: []u8,
 ) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
-	if n, from, metadata, taken := listener_inbox_take(s, buf); taken {
-		return n, from, metadata, nil
+	inbox_first := s.inbox_next
+	s.inbox_next = !s.inbox_next
+
+	if inbox_first {
+		if n, from, metadata, taken := listener_inbox_take(s, buf); taken {
+			return n, from, metadata, nil
+		}
 	}
 
+	n, from, metadata, e := listener_socket_receive(s, buf)
+
+	if e != nil && !inbox_first {
+		if held, sender, held_metadata, taken := listener_inbox_take(s, buf); taken {
+			return held, sender, held_metadata, nil
+		}
+	}
+
+	return n, from, metadata, e
+}
+
+listener_socket_receive :: proc(
+	s: ^Listener,
+	buf: []u8,
+) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
 	if receive := s.hooks.receive; receive != nil {
 		return receive(s.socket, buf)
 	}
