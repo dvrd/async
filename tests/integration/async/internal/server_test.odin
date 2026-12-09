@@ -278,7 +278,8 @@ server_accepts_a_bounded_batch_per_resume :: proc(t: ^testing.T) {
 		on_done = proc(data: rawptr) {sync.sema_post(&(cast(^Probe)data).done)},
 	}
 	assert(register(&p.r, &p.task) == nil)
-	listener, error := listen(&p.r, &p.task, {net.IP4_Loopback, 0})
+	// The backlog holds every dial: Linux queues one past it, then drops.
+	listener, error := listen(&p.r, &p.task, {net.IP4_Loopback, 0}, backlog = 2 * QUEUED)
 	if !testing.expect_value(t, error, nil) {
 		return
 	}

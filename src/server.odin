@@ -383,8 +383,11 @@ Server_Connection_Phase :: enum u8 {
 	Finished,
 }
 
-// Accepts taken in one resume before the task yields (Saba ACCEPT_BATCH_LIMIT).
-SERVER_ACCEPT_BATCH :: 32
+// Accepts taken in one resume before the task yields (Saba ACCEPT_BATCH_LIMIT
+// is 32). A yield queues the accept task behind every connection task its
+// batch woke, while the kernel resets connections past a full listen queue
+// (128 on macOS, kern.ipc.somaxconn): 64 takes half of one per resume.
+SERVER_ACCEPT_BATCH :: 64
 // The pause after an accept failed for want of a resource (Saba
 // ACCEPT_RETRY_INTERVAL).
 SERVER_ACCEPT_RETRY :: 100 * time.Millisecond

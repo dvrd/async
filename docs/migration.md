@@ -2657,7 +2657,7 @@ Behaviour to check before switching:
 | Today | Facade |
 | --- | --- |
 | Saba `src/core/connection.odin` 462-500: the accept task, `listen`, `bound_endpoint` | `server_begin(s, task, Server_Config{endpoint, backlog, tls, protocols, ...}, handler, user)` on the accept task; `server_port` |
-| Saba `accept_connections` (512-568) and `accept_error_action` (610-660) | `server_resume`: batches of 32 accepts, the same policy (retry at once, pause 100 ms, or fatal for the listener), a task per connection |
+| Saba `accept_connections` (512-568) and `accept_error_action` (610-660) | `server_resume`: batches of 64 accepts (`SERVER_ACCEPT_BATCH`), the same policy (retry at once, pause 100 ms, or fatal for the listener), a task per connection |
 | Saba 441-460: the HTTP/3 listener task beside the TCP one | `.H3` in `Server_Config.protocols`, `quic_port`, `http3` (an `H3_Listen_Config`); the listener runs on the accept task; `server_quic_port` |
 | Saba 1003-1024: the ALPN branch after the TLS handshake | the server sets `Accept_TLS_Config.alpn` from `protocols` and serves `h2` with the HTTP/2 facade, anything else with HTTP/1.1; cleartext HTTP/2 only when `protocols` is exactly `{.H2}` |
 | Saba's three request paths (`core/server.odin`, `core/http2.odin`, `core/http3.odin`) | one `Handler(request, response, user) -> Resume_Result`; `request_protocol`, `request_method`, `request_scheme`, `request_authority`, `request_path`, `request_upgrade`, `request_content_length`, `request_header`, `request_headers_next`, `request_trailers`, `request_body_read`, `request_allocator`, `request_closed`, `request_reset`, `request_defer`; `response_exchange_init`, `response_send`, `response_trailers` |
