@@ -64,9 +64,7 @@ grammar_test_live :: proc() -> ^Live {
 	)
 	grammar_test_keys(&s.hs)
 
-	for i in 0 ..< 3 {
-		assert(quic.crypto_reassembly_init(&s.crypto_in[i], s.recv[i][:]) == .None)
-	}
+	assert(live_crypto_claim(s))
 
 	return s
 }

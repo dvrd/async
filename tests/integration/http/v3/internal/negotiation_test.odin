@@ -227,6 +227,7 @@ h3_tls_failure_closes_with_crypto_error_at_each_level_the_peer_reads :: proc(t: 
 	for seen in ([2]bool{false, true}) {
 		s := grammar_test_live()
 		defer free(s)
+		defer live_crypto_release(s)
 		defer quic.handshake_fail(&s.hs)
 		pe, qe := quic.handshake_install_initial(&s.hs, transmute([]u8)odcid)
 		assert(pe == .None && qe == .None)

@@ -507,9 +507,7 @@ grammar_test_live :: proc() -> ^Live {
 	)
 	grammar_test_keys(&s.hs)
 
-	for i in 0 ..< 3 {
-		assert(quic.crypto_reassembly_init(&s.crypto_in[i], s.recv[i][:]) == .None)
-	}
+	assert(live_crypto_claim(s))
 
 	return s
 }
@@ -570,6 +568,7 @@ handshake_protected_packet_rejection_is_atomic_and_bad_tag_allows_next_packet ::
 	s := grammar_test_live()
 	defer {
 		quic.handshake_fail(&s.hs)
+		live_crypto_release(s)
 		free(s)
 	}
 
@@ -577,7 +576,7 @@ handshake_protected_packet_rejection_is_atomic_and_bad_tag_allows_next_packet ::
 	testing.expect(t, !live_open_protected(s, packet[:n], .Handshake, 0) && s.dead)
 	testing.expect(t, !s.hs.have_largest[1] && !s.ack_dirty[1])
 	testing.expect_value(t, s.recv_n[1], 0)
-	testing.expect_value(t, s.recv[1][0], u8(0))
+	testing.expect_value(t, s.crypto_in[1].received_bytes, 0)
 }
 
 @(test)
@@ -630,6 +629,7 @@ handshake_wide_ack_streaming_and_noneliciting_packets_do_not_schedule_ack :: pro
 	s := grammar_test_live()
 	defer {
 		quic.handshake_fail(&s.hs)
+		live_crypto_release(s)
 		free(s)
 	}
 
@@ -681,6 +681,7 @@ handshake_initial_rejects_before_cid_and_continues_coalesced_good_initial :: pro
 	s := new(Live)
 	defer {
 		quic.handshake_fail(&s.hs)
+		live_crypto_release(s)
 		free(s)
 	}
 

@@ -1,6 +1,7 @@
 package http3
 import "shared:async/tls"
 import "core:crypto/x509"
+import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -405,4 +406,108 @@ h3_server_overload_recovers_after_graceful_lane_retirement :: proc(t: ^testing.T
 	joined = true
 	testing.expect_value(t, probe.calls, 3)
 	testing.expect_value(t, len(server.listener.peers), 1)
+}
+
+// What one connection costs the server once its handshake is done and a
+// request was served, and that all of it comes back when the connection ends.
+// Every allocation of the listener goes through a tracking allocator: the Live
+// (about 340 KiB), its stream pool, TLS and QPACK state and the buffers of the
+// peer's streams. Stream memory used to be sized for the connection windows at
+// adoption (some 11 MiB a connection, zero-filled), and the handshake's CRYPTO
+// buffers stayed with the Live for its whole life.
+@(test)
+h3_fresh_connection_footprint_is_bounded_and_returned :: proc(t: ^testing.T) {
+	FOOTPRINT_MAX :: 640 * 1024
+
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	probe: Retry_Probe
+	server := new(Retry_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = retry_test_handler,
+		on_request_user      = &probe,
+	}
+
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	port := 0
+	ok := false
+	{
+		context.allocator = mem.tracking_allocator(&tracker)
+		port, ok = listener_listen(&server.listener)
+	}
+	assert(ok)
+	closed := false
+	defer if !closed {
+		listener_close(&server.listener)
+	}
+
+	baseline := tracker.current_memory_allocated
+	worker := thread.create_and_start_with_poly_data(
+		server,
+		proc(s: ^Retry_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener); thread.yield()}},
+	)
+	joined := false
+	defer if !joined {
+		sync.atomic_store(&server.stop, true)
+		thread.join(worker)
+	}
+	defer thread.destroy(worker)
+
+	roots: tls.Cert_Pool
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer tls.cert_pool_destroy(&roots)
+	pool := new(Pool)
+	defer free(pool)
+	pool_closed := false
+	defer if !pool_closed {
+		pool_close(pool)
+	}
+
+	result := pool_exchange_request(
+		pool,
+		{net.IP4_Loopback, port},
+		"synthetic.invalid",
+		{method = "GET", target = "/", authority = "synthetic.invalid"},
+		roots.roots[:roots.count],
+		time.time_add(time.now(), E2E_EXCHANGE_WAIT),
+	)
+	testing.expect_value(t, result.error, .None)
+	testing.expect_value(t, probe.calls, 1)
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	joined = true
+
+	testing.expect_value(t, listener_occupied(&server.listener), 1)
+	footprint := tracker.current_memory_allocated - baseline
+	testing.expectf(
+		t,
+		footprint <= FOOTPRINT_MAX,
+		"one connection holds %d bytes, past %d",
+		footprint,
+		FOOTPRINT_MAX,
+	)
+
+	// The client's close ends the connection; once its draining period is
+	// over the listener lets it go and holds what it held before it.
+	pool_close(pool)
+	pool_closed = true
+	started := time.tick_now()
+
+	for tracker.current_memory_allocated > baseline && time.tick_since(started) < 5 * time.Second {
+		listener_step(&server.listener)
+	}
+
+	testing.expect_value(t, listener_occupied(&server.listener), 0)
+	testing.expect_value(t, tracker.current_memory_allocated, baseline)
+	listener_close(&server.listener)
+	closed = true
+	testing.expect_value(t, tracker.current_memory_allocated, i64(0))
 }

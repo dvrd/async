@@ -303,7 +303,7 @@ stream_pool_blocks_follow_buffered_bytes :: proc(t: ^testing.T) {
 	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
 	defer pool_release(c)
 	p := &c.streams
-	testing.expect(t, p.heap && p.quota[.Recv] == 5 && p.slots[.Recv] == 5)
+	testing.expect(t, p.block == POOL_BLOCK && p.quota[.Recv] == 5 && p.slots[.Recv] == 5)
 
 	// Out-of-order bytes take only the blocks they touch, at any base offset.
 	a := &c.bufs[3]
@@ -352,9 +352,10 @@ stream_pool_blocks_follow_buffered_bytes :: proc(t: ^testing.T) {
 stream_pool_acknowledgment_and_retry_bits_stay_disjoint :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
-	pool_inline(c)
+	pool_small(c, context.allocator)
+	defer pool_release(c)
 	p := &c.streams
-	testing.expect(t, !p.heap && p.window[.Send] == CONNECTION_STREAM_BYTES && p.quota[.Send] == CONNECTION_STREAMS * INLINE_SLOTS)
+	testing.expect(t, p.block == SMALL_BLOCK && p.window[.Send] == CONNECTION_STREAM_BYTES && p.quota[.Send] == CONNECTION_STREAMS * SMALL_SLOTS)
 	b := &c.bufs[0]
 	b.used = true
 	b.send_base = 1000
@@ -399,7 +400,8 @@ receive_stream_fails_final_size_and_state_violations :: proc(t: ^testing.T) {
 		c := new(Connection)
 		defer free(c)
 		cid_fixture(c)
-		pool_inline(c)
+		pool_small(c, context.allocator)
+		defer pool_release(c)
 		c.recv_streams = {4, 4}
 		b, _, e := peer_record(c, 1)
 		testing.expect_value(t, e, Connection_Error.None)
@@ -413,7 +415,8 @@ receive_stream_fails_final_size_and_state_violations :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	cid_fixture(c)
-	pool_inline(c)
+	pool_small(c, context.allocator)
+	defer pool_release(c)
 	// The fixture is a client: 2 is its own unidirectional stream.
 	_, oe := open_local(c, 2)
 	testing.expect_value(t, oe, Connection_Error.None)
@@ -423,7 +426,8 @@ receive_stream_fails_final_size_and_state_violations :: proc(t: ^testing.T) {
 	d := new(Connection)
 	defer free(d)
 	cid_fixture(d)
-	pool_inline(d)
+	pool_small(d, context.allocator)
+	defer pool_release(d)
 	testing.expect_value(t, receive_stream(d, {stream_id = 4, stream_data = data[:]}), Connection_Error.Protocol)
 	testing.expect_value(t, d.fail_code, u64(0x5))
 }

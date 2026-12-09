@@ -189,8 +189,6 @@ Connection :: struct {
 	model_streams:                               [CONNECTION_STREAMS]Recovery_Stream,
 	crypto_mem:                                  [3][CONNECTION_CRYPTO_BYTES]u8,
 	streams:                                     Stream_Pool,
-	stream_mem:                                  [INLINE_BLOCKS * INLINE_STRIDE]u8,
-	stream_table:                                [INLINE_BLOCKS]u32,
 	bufs:                                        [CONNECTION_STREAMS]Buf,
 	// The slot send_owned_stream scans first: the one after the last served.
 	send_next:                                   int,

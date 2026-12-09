@@ -348,8 +348,10 @@ live_adopt :: proc(s: ^Live) -> bool {
 	live_stream_limits(s)
 
 	if s.send_n[2] > 0 {
-		if ticket_error := quic.queue_post_handshake(&s.transport, s.send[2][:s.send_n[2]]);
-		   ticket_error != .None {
+		if ticket_error := quic.queue_post_handshake(
+			&s.transport,
+			s.crypto.send[2][:s.send_n[2]],
+		); ticket_error != .None {
 			die(s, "ticket queue")
 			return false
 		}
@@ -358,6 +360,7 @@ live_adopt :: proc(s: ^Live) -> bool {
 	}
 
 	s.adopted = true
+	live_crypto_release(s)
 
 	if !live_timing_adopt(s) {
 		die(s, "timing adoption")
@@ -3326,10 +3329,14 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 		die(s, "early timing"); return false
 	}; s.early_started = false; s.early_confirmed = true
 	if s.send_n[2] > 0 {
-		if e := quic.queue_post_handshake(&s.transport, s.send[2][:s.send_n[2]]); e != .None {
+		tickets := s.crypto.send[2][:s.send_n[2]]
+
+		if e := quic.queue_post_handshake(&s.transport, tickets); e != .None {
 			die(s, "early ticket queue"); return false
 		}; s.send_at[2] = s.send_n[2]
 	}
+
+	live_crypto_release(s)
 
 	if e := quic.migration_enable(
 		&s.transport,

@@ -485,6 +485,15 @@ live_slot_free :: proc(state: ^Live, slot: ^In_Stream) {
 	slot.request_fields, slot.request_trailers = nil, nil
 }
 
+// The CRYPTO bytes of each level of the handshake, received (the backing of
+// Live.crypto_in) and to send. Only the handshake needs them: live_prepare
+// claims them and adoption gives them back, so an established connection does
+// not hold 390 KiB it never reads again.
+Live_Crypto :: struct {
+	recv: [3][LIVE_CAP]u8,
+	send: [3][LIVE_CAP]u8,
+}
+
 Live :: struct {
 	// The QUIC connection the listener demuxes. First field, so the table's
 	// ^quic.Server_Conn is this allocation. serial is the listener's number
@@ -568,11 +577,11 @@ Live :: struct {
 	// it; reason says why that connection ended. The integration suites read
 	// it to tell a peer's graceful end from a failure.
 	graceful:                                                  bool,
-	recv:                                                      [3][LIVE_CAP]u8,
+	// The handshake's CRYPTO bytes (live_crypto_claim), nil once adopted.
+	crypto:                                                    ^Live_Crypto,
 	recv_n:                                                    [3]int,
 	crypto_in:                                                 [3]quic.Crypto_Reassembly,
 	fed:                                                       [3]int,
-	send:                                                      [3][LIVE_CAP]u8,
 	send_n:                                                    [3]int,
 	send_at:                                                   [3]int,
 	// Handshake loss recovery for a validated peer. flight_at is when CRYPTO
@@ -806,12 +815,55 @@ live_release_application :: proc(state: ^Live) {
 		state.hs_ready = false
 	}
 
+	live_crypto_release(state)
+
 	for &slot in state.in_streams {
 		live_release(state, &slot, state.release_reason)
 		live_slot_free(state, &slot)
 	}
 
 	qpack_transport_destroy(&state.qpack)
+}
+
+// Allocates the handshake's CRYPTO buffers and sets each level's reassembly
+// on them. They are left unzeroed: a reassembly reads only the bytes it was
+// given, and live_queue_send writes before a send reads.
+live_crypto_claim :: proc(state: ^Live) -> bool {
+	assert(state.crypto == nil)
+
+	memory, failed := mem.alloc_bytes_non_zeroed(
+		size_of(Live_Crypto),
+		align_of(Live_Crypto),
+		live_allocator(state),
+	)
+
+	if failed != nil {
+		return false
+	}
+
+	state.crypto = cast(^Live_Crypto)raw_data(memory)
+
+	for level in 0 ..< 3 {
+		e := quic.crypto_reassembly_init(&state.crypto_in[level], state.crypto.recv[level][:])
+		assert(e == .None)
+	}
+
+	return true
+}
+
+// Wipes and frees the handshake's CRYPTO buffers. Safe to call again.
+live_crypto_release :: proc(state: ^Live) {
+	if state.crypto == nil {
+		return
+	}
+
+	for &reassembly in state.crypto_in {
+		reassembly = {}
+	}
+
+	crypto.zero_explicit(state.crypto, size_of(Live_Crypto))
+	free(state.crypto, live_allocator(state))
+	state.crypto = nil
 }
 
 // Binds the explicit caller endpoint. Zero port requests an ephemeral port.
@@ -905,11 +957,9 @@ live_prepare :: proc(state: ^Live) -> bool {
 
 	state.hs_ready = true
 
-	for level in 0 ..< 3 {
-		if quic.crypto_reassembly_init(&state.crypto_in[level], state.recv[level][:]) != .None {
-			die(state, "crypto buffer")
-			return false
-		}
+	if !live_crypto_claim(state) {
+		die(state, "crypto buffer")
+		return false
 	}
 
 	crypto.rand_bytes(state.scid[:])
@@ -1670,6 +1720,7 @@ live_take_crypto :: proc(
 }
 
 live_write_recv :: proc(state: ^Live, level: Live_Level, offset: int, data: []u8) -> bool {
+	assert(state.crypto != nil)
 	i := int(level)
 	// A later CRYPTO offset is a hole, not a failure. The contiguous prefix
 	// is the only byte range fed to TLS.
@@ -1696,7 +1747,7 @@ live_feed :: proc(state: ^Live, level: Live_Level) -> bool {
 	i := int(level)
 
 	for state.fed[i] < state.recv_n[i] {
-		slice := state.recv[i][state.fed[i]:state.recv_n[i]]
+		slice := state.crypto.recv[i][state.fed[i]:state.recv_n[i]]
 
 		if state.await_finished {
 			if level != .Handshake {
@@ -1921,6 +1972,7 @@ live_install_secret :: proc(state: ^Live, event: tls.Server_Handshake_Event) -> 
 }
 
 live_queue_send :: proc(state: ^Live, level: Live_Level, bytes: []u8) -> bool {
+	assert(state.crypto != nil)
 	i := int(level)
 
 	if state.send_n[i] > LIVE_CAP - len(bytes) {
@@ -1928,7 +1980,7 @@ live_queue_send :: proc(state: ^Live, level: Live_Level, bytes: []u8) -> bool {
 		return false
 	}
 
-	copy(state.send[i][state.send_n[i]:], bytes)
+	copy(state.crypto.send[i][state.send_n[i]:], bytes)
 	state.send_n[i] += len(bytes)
 
 	return true
@@ -2102,7 +2154,7 @@ live_seal_initial :: proc(state: ^Live, dst: []u8) -> int {
 		fn += live_write_crypto(
 			frames[fn:],
 			u64(state.send_at[0]),
-			state.send[0][state.send_at[0]:state.send_at[0] + chunk],
+			state.crypto.send[0][state.send_at[0]:state.send_at[0] + chunk],
 		)
 	}
 
@@ -2134,7 +2186,7 @@ live_seal_handshake :: proc(state: ^Live, dst: []u8, budget: int) -> int {
 		fn += live_write_crypto(
 			frames[fn:],
 			u64(state.send_at[1]),
-			state.send[1][state.send_at[1]:state.send_at[1] + chunk],
+			state.crypto.send[1][state.send_at[1]:state.send_at[1] + chunk],
 		)
 	}
 

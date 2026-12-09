@@ -645,7 +645,7 @@ conn_adopted_wide_windows_carry_bulk_both_ways_through_loss_and_reordering :: pr
 		old^ = adopted
 	}
 	settle(t, p)
-	testing.expect(t, p.client.streams.heap && p.server.streams.heap)
+	testing.expect(t, p.client.streams.block == quic.POOL_BLOCK && p.server.streams.block == quic.POOL_BLOCK)
 	testing.expect(t, p.client.streams.quota[.Send] < quic.CONNECTION_STREAMS * p.client.streams.slots[.Send])
 	bulk_transfer(t, p)
 }
@@ -772,7 +772,7 @@ adopt_from :: proc(p: ^Pair, windows: quic.Stream_Windows, recv_max_stream_data:
 }
 
 @(test)
-conn_adoption_sizes_windows_from_config_and_default_allocates_nothing :: proc(t: ^testing.T) {
+conn_adoption_sizes_windows_from_config_and_allocates_on_demand :: proc(t: ^testing.T) {
 	p := open_pair(t, wide_limits(), false)
 	defer close_pair(p)
 	settle(t, p)
@@ -811,7 +811,7 @@ conn_adoption_sizes_windows_from_config_and_default_allocates_nothing :: proc(t:
 		quic.adopt_established(candidate, &p.client.hs, adopt_from(p, wide, BULK_WINDOW)),
 		quic.Connection_Error.None,
 	)
-	testing.expect(t, !p.client.hs.have_one_rtt && candidate.streams.heap)
+	testing.expect(t, !p.client.hs.have_one_rtt && candidate.streams.block == quic.POOL_BLOCK)
 	send, recv := quic.stream_windows(candidate)
 	testing.expect(t, send == BULK_WINDOW && recv == BULK_WINDOW)
 	previous := context.allocator
@@ -837,20 +837,29 @@ conn_adoption_sizes_windows_from_config_and_default_allocates_nothing :: proc(t:
 	context.allocator = previous
 	quic.connection_destroy(candidate)
 
-	// The default takes nothing from any allocator and keeps the old bound.
+	// The default keeps the old bound and draws from the context allocator of
+	// the adoption: nothing at adoption, blocks as a stream takes bytes, and
+	// every one of them back at destroy.
 	q := open_pair(t, wide_limits(), false)
 	defer close_pair(q)
 	settle(t, q)
-	context.allocator = mem.panic_allocator()
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, previous)
+	defer mem.tracking_allocator_destroy(&tracker)
+	context.allocator = mem.tracking_allocator(&tracker)
 	testing.expect_value(t, quic.adopt_established(candidate, &q.client.hs, adopt_from(q, {}, 256)), quic.Connection_Error.None)
+	context.allocator = previous
+	testing.expect_value(t, tracker.total_allocation_count, i64(0))
 	send, recv = quic.stream_windows(candidate)
-	testing.expect(t, send == quic.CONNECTION_STREAM_BYTES && recv == quic.CONNECTION_STREAM_BYTES && !candidate.streams.heap)
+	testing.expect(t, send == quic.CONNECTION_STREAM_BYTES && recv == quic.CONNECTION_STREAM_BYTES && candidate.streams.block == quic.SMALL_BLOCK)
 	n, e = quic.write(candidate, 0, data[:quic.CONNECTION_STREAM_BYTES + 1], false)
 	testing.expect(t, n == 0 && e == .Capacity)
 	n, e = quic.write(candidate, 0, data[:quic.CONNECTION_STREAM_BYTES], false)
 	testing.expect(t, n == quic.CONNECTION_STREAM_BYTES && e == .None)
+	testing.expect(t, tracker.total_allocation_count > 0)
+	testing.expect(t, tracker.current_memory_allocated > 0)
 	quic.connection_destroy(candidate)
-	context.allocator = previous
+	testing.expect_value(t, tracker.current_memory_allocated, i64(0))
 }
 
 POOL_STREAMS :: 16

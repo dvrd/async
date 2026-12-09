@@ -340,7 +340,8 @@ stream_fits_recv_reports_bytes_past_the_granted_credit :: proc(t: ^testing.T) {
 	c := new(Connection)
 	defer free(c)
 	cid_fixture(c)
-	pool_inline(c)
+	pool_small(c, context.allocator)
+	defer pool_release(c)
 	c.recv_streams = {4, 4}
 	c.model.max_stream_data_recv = 100
 	data: [CONNECTION_STREAM_BYTES + 1]u8
@@ -660,7 +661,7 @@ post_handshake_owned_ack_retirement_and_replay_window :: proc(t: ^testing.T) {
 // Bytes already in the receive window, as receive_stream left them. The
 // recovery model has no stream slot: a close drops those, and release then fails.
 stage_closed_recv :: proc(c: ^Connection, payload: []u8) -> ^Buf {
-	pool_inline(c)
+	pool_small(c, context.allocator)
 	c.initialized = true
 	buf := &c.bufs[0]
 	buf.used = true
@@ -684,6 +685,7 @@ read_delivers_buffered_bytes_after_close :: proc(t: ^testing.T) {
 	open := new(Connection)
 	defer free(open)
 	staged := stage_closed_recv(open, payload[:])
+	defer pool_release(open)
 	open.phase = .Established
 	testing.expect(t, recv_pending(open, 4))
 	code, application, closed := peer_close(open)
@@ -701,6 +703,7 @@ read_delivers_buffered_bytes_after_close :: proc(t: ^testing.T) {
 	shut := new(Connection)
 	defer free(shut)
 	staged = stage_closed_recv(shut, payload[:])
+	defer pool_release(shut)
 	shut.phase = .Draining
 	shut.model.closed = true
 	shut.peer_closed = true

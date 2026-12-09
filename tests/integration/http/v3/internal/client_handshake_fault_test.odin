@@ -307,7 +307,7 @@ fault_from_server :: proc(p: ^Fault_Peer, data: []u8) {
 		n = 0
 
 		for offset := 1; offset < FAULT_SPARSE_PREFIX; offset += 2 {
-			n += live_write_crypto(plain[n:], u64(offset), s.send[1][offset:offset + 1])
+			n += live_write_crypto(plain[n:], u64(offset), s.crypto.send[1][offset:offset + 1])
 		}
 
 		bn = fault_seal(p, s, 1, plain[:n], bad[:])

@@ -15,7 +15,7 @@ Adopt_Config :: struct {
 	directional_limits:                                               bool,
 	peer_max_data, peer_bidi_local, peer_bidi_remote, peer_uni:       u64,
 	peer_bidi_streams, peer_uni_streams:                              u64,
-	// Zero keeps the embedded STREAM_BYTES windows and allocates nothing.
+	// Zero keeps the default STREAM_BYTES windows, from context.allocator.
 	// limits.recv_max_stream_data must fit in the receive window.
 	windows:                                                          Stream_Windows,
 	// Send MAX_STREAMS as the peer's streams close, so limits.recv_max_streams
@@ -1043,31 +1043,41 @@ receive_reset :: proc(c: ^Connection, id: u64) -> bool {
 // carries its data and two bitmaps: acknowledged and retry when it is sent,
 // present when it is received.
 //
-// The default pool is embedded in the Connection and gives every record a full
-// STREAM_BYTES window in both directions. A larger window puts the pool on the
-// heap: adoption or init allocates it once from Stream_Windows.allocator and
-// destroy frees it. Nothing allocates after that. A pool that is smaller than
-// its worst case refuses with Capacity on write and discards an unbufferable
-// packet unacknowledged on receive.
+// The pool allocates only as the streams need it, from Stream_Windows.allocator
+// (context.allocator at setup for the default windows): blocks a chunk of
+// POOL_CHUNK_BLOCKS at a time, and the rings of a group of POOL_RING_RECORDS
+// records when one of them first takes a block. A block given back is kept for
+// the next stream; the close (pool_reset) and connection_destroy
+// (pool_release) free them all. The default windows use SMALL_BLOCK blocks, a
+// larger window POOL_BLOCK. A pool that is smaller than its worst case, or
+// whose allocator fails, refuses with Capacity on write and discards an
+// unbufferable packet unacknowledged on receive.
 STREAM_WINDOW_MAX :: 1 << 24
 POOL_BLOCK :: 1024
 
-INLINE_BLOCK :: 128
+SMALL_BLOCK :: 128
 
-INLINE_SLOTS :: CONNECTION_STREAM_BYTES / INLINE_BLOCK + 1
+SMALL_SLOTS :: CONNECTION_STREAM_BYTES / SMALL_BLOCK + 1
 
-INLINE_BLOCKS :: CONNECTION_STREAMS * 2 * INLINE_SLOTS
+SMALL_STRIDE :: SMALL_BLOCK + SMALL_BLOCK / 4
 
-INLINE_STRIDE :: INLINE_BLOCK + INLINE_BLOCK / 4
+POOL_CHUNK_BLOCKS :: 16
+POOL_CHUNK_SHIFT :: 4
+POOL_RING_RECORDS :: 8
+POOL_RING_GROUPS :: CONNECTION_STREAMS / POOL_RING_RECORDS
+
+#assert(1 << POOL_CHUNK_SHIFT == POOL_CHUNK_BLOCKS)
+#assert(POOL_RING_GROUPS * POOL_RING_RECORDS == CONNECTION_STREAMS)
 
 Stream_Windows :: struct {
 	// Bytes one stream may buffer: unacknowledged when sent, unread when
 	// received. Zero is STREAM_BYTES. Above STREAM_BYTES needs the allocator.
 	send, recv:           int,
-	// Bytes all streams together may buffer in a heap pool. Zero sizes the
-	// pool so it cannot run out: every record's full send window, and for
-	// receive the connection receive window plus two blocks per record.
+	// Bytes all streams together may buffer. Zero bounds the pool so it cannot
+	// run out: every record's full send window, and for receive the connection
+	// receive window plus two blocks per record.
 	send_pool, recv_pool: int,
+	// Nil takes context.allocator at setup, for the default windows only.
 	allocator:            mem.Allocator,
 }
 
@@ -1092,11 +1102,18 @@ Stream_Pool :: struct {
 	slots:         [Direction]int,
 	quota:         [Direction]int,
 	held:          [Direction]int,
-	blocks:        []u8,
-	// One ring per record and direction. An entry is a block number plus one.
-	table:         []u32,
+	// Block n, counted from one, is block (n - 1) % POOL_CHUNK_BLOCKS of chunk
+	// (n - 1) / POOL_CHUNK_BLOCKS. Blocks 1 to fresh were handed out since the
+	// chunks were last freed; those given back are on the free list, linked
+	// through their first four bytes, and the rest are held.
+	chunks:        [][^]u8,
+	fresh:         u32,
 	free:          u32,
-	heap:          bool,
+	// One ring per record and direction, POOL_RING_RECORDS records to an
+	// allocation: record r of a group has its send ring at
+	// r * (slots[.Send] + slots[.Recv]) and its receive ring after it. An entry
+	// is a block number, zero for none.
+	rings:         [POOL_RING_GROUPS][]u32,
 	allocator:     mem.Allocator,
 }
 
@@ -1144,29 +1161,29 @@ stream_send_room :: proc(c: ^Connection, id: u64) -> int {
 	return max(0, min(room, spare))
 }
 
-pool_inline :: proc(c: ^Connection) {
-	p := &c.streams
-	p^ = {
-		block = INLINE_BLOCK,
-		stride = INLINE_STRIDE,
+// The default windows: CONNECTION_STREAM_BYTES each way for every record, in
+// SMALL_BLOCK blocks. Allocates nothing until a stream takes a block.
+pool_small :: proc(c: ^Connection, allocator: mem.Allocator) {
+	assert(allocator.procedure != nil)
+
+	c.streams = {
+		block = SMALL_BLOCK,
+		stride = SMALL_STRIDE,
 		shift = 7,
 		window = { .Send = CONNECTION_STREAM_BYTES, .Recv = CONNECTION_STREAM_BYTES },
-		slots = { .Send = INLINE_SLOTS, .Recv = INLINE_SLOTS },
+		slots = { .Send = SMALL_SLOTS, .Recv = SMALL_SLOTS },
 		quota = {
-			.Send = CONNECTION_STREAMS * INLINE_SLOTS,
-			.Recv = CONNECTION_STREAMS * INLINE_SLOTS,
+			.Send = CONNECTION_STREAMS * SMALL_SLOTS,
+			.Recv = CONNECTION_STREAMS * SMALL_SLOTS,
 		},
-		blocks = c.stream_mem[:],
-		table = c.stream_table[:],
+		allocator = allocator,
 	}
-
-	pool_chain(p)
 }
 
-#assert(1 << 7 == INLINE_BLOCK)
+#assert(1 << 7 == SMALL_BLOCK)
 #assert(1 << 10 == POOL_BLOCK)
 
-// Call on a zeroed, uninitialized connection. Failure leaves no pool behind.
+// Call on a zeroed, uninitialized connection. Allocates nothing.
 pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Connection_Error {
 	send := w.send if w.send != 0 else CONNECTION_STREAM_BYTES
 	recv := w.recv if w.recv != 0 else CONNECTION_STREAM_BYTES
@@ -1183,7 +1200,7 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 			return .Invalid
 		}
 
-		pool_inline(c)
+		pool_small(c, w.allocator if w.allocator.procedure != nil else context.allocator)
 		c.streams.window = {
 			.Send = send,
 			.Recv = recv,
@@ -1206,7 +1223,6 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 		stride = POOL_BLOCK + POOL_BLOCK / 4,
 		shift = 10,
 		window = { .Send = send, .Recv = recv },
-		heap = true,
 		allocator = w.allocator,
 	}
 
@@ -1236,63 +1252,47 @@ pool_setup :: proc(c: ^Connection, w: Stream_Windows, recv_max_data: u64) -> Con
 		p.quota[.Recv] = min(p.quota[.Recv], (w.recv_pool + POOL_BLOCK - 1) / POOL_BLOCK + 1)
 	}
 
-	blocks := p.quota[.Send] + p.quota[.Recv]
-	table, te := make([]u32, CONNECTION_STREAMS * (p.slots[.Send] + p.slots[.Recv]), w.allocator)
-
-	if te != nil {
-		p^ = {}
-		return .Allocation
-	}
-
-	memory, me := make([]u8, blocks * p.stride, w.allocator)
-
-	if me != nil {
-		delete(table, w.allocator)
-		p^ = {}
-		return .Allocation
-	}
-
-	p.table = table
-	p.blocks = memory
-	pool_chain(p)
 	return .None
 }
 
 pool_release :: proc(c: ^Connection) {
-	p := &c.streams
-
-	if p.heap {
-		crypto.zero_explicit(raw_data(p.blocks), len(p.blocks))
-		delete(p.blocks, p.allocator)
-		delete(p.table, p.allocator)
-	}
-
-	p^ = {}
+	pool_free(&c.streams)
+	c.streams = {}
 }
 
-// Drops every stream byte and returns all blocks. Records must be cleared too.
+// Drops every stream byte and frees the pool's memory; the pool keeps its
+// windows and grows again on demand. Records must be cleared too.
 pool_reset :: proc(c: ^Connection) {
-	p := &c.streams
-
-	if p.block == 0 {
-		return
-	}
-
-	crypto.zero_explicit(raw_data(p.blocks), len(p.blocks))
-	for &entry in p.table { entry = 0 }
-	p.held = {}
-	pool_chain(p)
+	pool_free(&c.streams)
 }
 
-pool_chain :: proc(p: ^Stream_Pool) {
-	count := len(p.blocks) / p.stride
+// Frees the chunks, wiping the blocks ever handed out, and the rings.
+pool_free :: proc(p: ^Stream_Pool) {
+	size := POOL_CHUNK_BLOCKS * p.stride
+	wiped := int(p.fresh) * p.stride
 
-	for i in 0 ..< count {
-		next := u32(i + 2) if i + 1 < count else 0
-		pool_link(p.blocks[i * p.stride:], next)
+	for chunk in p.chunks {
+		if chunk == nil {
+			assert(wiped <= 0)
+			break
+		}
+
+		crypto.zero_explicit(chunk, clamp(wiped, 0, size))
+		wiped -= size
+		mem.free_with_size(chunk, size, p.allocator)
 	}
 
-	p.free = 1 if count > 0 else 0
+	delete(p.chunks, p.allocator)
+
+	for &group in p.rings {
+		delete(group, p.allocator)
+		group = nil
+	}
+
+	p.chunks = nil
+	p.fresh = 0
+	p.free = 0
+	p.held = {}
 }
 
 pool_link :: proc(block: []u8, next: u32) {
@@ -1302,26 +1302,83 @@ pool_link :: proc(block: []u8, next: u32) {
 	block[3] = u8(next >> 24)
 }
 
-pool_block :: proc(p: ^Stream_Pool, entry: u32) -> []u8 {
-	at := int(entry - 1) * p.stride
+pool_next :: proc(block: []u8) -> u32 {
+	return u32(block[0]) | u32(block[1]) << 8 | u32(block[2]) << 16 | u32(block[3]) << 24
+}
 
-	return p.blocks[at:at + p.stride]
+pool_block :: proc(p: ^Stream_Pool, entry: u32) -> []u8 {
+	assert(entry != 0)
+	assert(entry <= p.fresh)
+
+	index := int(entry - 1)
+	at := (index & (POOL_CHUNK_BLOCKS - 1)) * p.stride
+
+	return p.chunks[index >> POOL_CHUNK_SHIFT][at:at + p.stride]
 }
 
 pool_take :: proc(p: ^Stream_Pool, d: Direction) -> u32 {
-	if p.free == 0 || p.held[d] >= p.quota[d] {
+	if p.held[d] >= p.quota[d] {
 		return 0
 	}
 
 	entry := p.free
-	block := pool_block(p, entry)
-	p.free = u32(block[0]) | u32(block[1]) << 8 | u32(block[2]) << 16 | u32(block[3]) << 24
-	pool_link(block, 0)
+
+	if entry == 0 {
+		entry = pool_grow(p)
+
+		if entry == 0 {
+			return 0
+		}
+
+	} else {
+		block := pool_block(p, entry)
+		p.free = pool_next(block)
+		pool_link(block, 0)
+	}
+
 	p.held[d] += 1
 	return entry
 }
 
+// The first block never handed out, allocating the chunk that starts with it
+// (and the chunk table, the first time). Zero when the allocator fails.
+pool_grow :: proc(p: ^Stream_Pool) -> u32 {
+	assert(p.free == 0)
+	// With the free list empty every block handed out is held.
+	assert(int(p.fresh) == p.held[.Send] + p.held[.Recv])
+
+	if p.chunks == nil {
+		blocks := p.quota[.Send] + p.quota[.Recv]
+		count := (blocks + POOL_CHUNK_BLOCKS - 1) / POOL_CHUNK_BLOCKS
+		chunks, failed := make([][^]u8, count, p.allocator)
+
+		if failed != nil {
+			return 0
+		}
+
+		p.chunks = chunks
+	}
+
+	chunk := int(p.fresh) >> POOL_CHUNK_SHIFT
+	assert(chunk < len(p.chunks))
+
+	if p.chunks[chunk] == nil {
+		memory, failed := mem.alloc_bytes(POOL_CHUNK_BLOCKS * p.stride, allocator = p.allocator)
+
+		if failed != nil {
+			return 0
+		}
+
+		p.chunks[chunk] = raw_data(memory)
+	}
+
+	p.fresh += 1
+	return p.fresh
+}
+
 pool_give :: proc(p: ^Stream_Pool, d: Direction, entry: u32) {
+	assert(p.held[d] > 0)
+
 	block := pool_block(p, entry)
 	crypto.zero_explicit(raw_data(block), len(block))
 	pool_link(block, p.free)
@@ -1333,22 +1390,46 @@ pool_room :: proc(c: ^Connection, d: Direction) -> int {
 	return c.streams.quota[d] - c.streams.held[d]
 }
 
+// The record's ring for d, nil while its group has none.
 win_ring :: proc(c: ^Connection, b: ^Buf, d: Direction) -> []u32 {
 	p := &c.streams
+	index := buf_index(c, b)
+	group := p.rings[index / POOL_RING_RECORDS]
 
-	if p.block == 0 {
+	if group == nil {
 		return nil
 	}
 
-	index := buf_index(c, b)
-	n := p.slots[d]
-	at := index * p.slots[.Send]
+	at := (index % POOL_RING_RECORDS) * (p.slots[.Send] + p.slots[.Recv])
 
 	if d == .Recv {
-		at = CONNECTION_STREAMS * p.slots[.Send] + index * n
+		at += p.slots[.Send]
 	}
 
-	return p.table[at:at + n]
+	return group[at:at + p.slots[d]]
+}
+
+// win_ring, allocating the rings of the record's group when it has none. Nil
+// when the allocator fails.
+win_ring_claim :: proc(c: ^Connection, b: ^Buf, d: Direction) -> []u32 {
+	p := &c.streams
+	group := &p.rings[buf_index(c, b) / POOL_RING_RECORDS]
+
+	if group^ == nil {
+		rings, failed := make(
+			[]u32,
+			POOL_RING_RECORDS * (p.slots[.Send] + p.slots[.Recv]),
+			p.allocator,
+		)
+
+		if failed != nil {
+			return nil
+		}
+
+		group^ = rings
+	}
+
+	return win_ring(c, b, d)
 }
 
 win_base :: proc(b: ^Buf, d: Direction) -> (u64, ^int) {
@@ -1438,7 +1519,7 @@ win_reserve :: proc(c: ^Connection, b: ^Buf, d: Direction, lo, hi: u64) -> bool 
 		return false
 	}
 
-	ring := win_ring(c, b, d)
+	ring := win_ring_claim(c, b, d)
 
 	for k := lo >> p.shift; k <= (hi - 1) >> p.shift; k += 1 {
 		slot := win_slot(c, b, d, ring, k)
