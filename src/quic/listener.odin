@@ -1034,17 +1034,24 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 				}
 			}
 
+			// A stateless reset carries a random id that may name another
+			// listener: it is matched against this listener's connections
+			// before it is handed on.
+			reset := index < 0 && !owned && listener_observe_reset(s, packet[:n])
 			// An id no connection here owns that another listener of the port
 			// issued goes to that listener, whatever the packet's kind: a
 			// Handshake packet, or an Initial after its Retry, that the
 			// kernel brought here (Listener.shards).
 			forwarded :=
-				index < 0 && !owned && listener_forward(s, view, packet[:n], from, metadata)
+				index < 0 &&
+				!owned &&
+				!reset &&
+				listener_forward(s, view, packet[:n], from, metadata)
 			// A draining listener still answers a new connection: it is told
 			// at once that it is refused, and holds nothing here.
 			refused := false
 
-			if index < 0 && !owned && !forwarded {
+			if index < 0 && !owned && !forwarded && !reset {
 				candidate: Packet_View
 				authenticated := false
 
@@ -1268,8 +1275,8 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 				}
 			}
 
-			if index < 0 && !owned && !forwarded {
-				listener_reset_unknown(s, packet[:n], from)
+			if index < 0 && !owned && !forwarded && !reset {
+				listener_reset_reply(s, packet[:n], from)
 			}
 
 			if index >= 0 {
@@ -1309,8 +1316,16 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 // No admitted connection owned this datagram. A stateless reset is detected
 // before one is generated.
 listener_reset_unknown :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint) {
+	if !listener_observe_reset(s, packet) {
+		listener_reset_reply(s, packet, peer)
+	}
+}
+
+// Whether a datagram no connection routes is a stateless reset for one of
+// this listener's connections, which it then ends.
+listener_observe_reset :: proc(s: ^Listener, packet: []u8) -> bool {
 	if len(packet) < 21 || packet[0] & 0xc0 != 0x40 {
-		return
+		return false
 	}
 
 	detected := false
@@ -1325,7 +1340,13 @@ listener_reset_unknown :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint) {
 		}
 	}
 
-	if detected || s.reset == nil || s.draining {
+	return detected
+}
+
+// Answers a short-header datagram no connection here knows with a
+// stateless reset.
+listener_reset_reply :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint) {
+	if len(packet) < 21 || packet[0] & 0xc0 != 0x40 || s.reset == nil || s.draining {
 		return
 	}
 

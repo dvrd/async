@@ -325,3 +325,57 @@ turn_clocks_hold_one_read_per_turn :: proc(t: ^testing.T) {
 	turn_refresh()
 	testing.expect(t, turn_tick == {} && turn_wall == {}, "a refresh starts no turn")
 }
+
+@(thread_local)
+fed_datagram: []u8
+
+feed_receive :: proc(
+	socket: net.UDP_Socket,
+	buf: []u8,
+) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
+	n := copy(buf, fed_datagram)
+	fed_datagram = nil
+	return n, {net.IP4_Loopback, 4433}, {}, nil
+}
+
+@(thread_local)
+reset_ended: ^Server_Conn
+
+// A stateless reset for a connection of this listener ends it here even when
+// its random connection id names another listener: it is not handed on.
+@(test)
+listener_matches_a_reset_before_handing_it_on :: proc(t: ^testing.T) {
+	token := [16]u8{0 = 77, 15 = 123}
+	conn := new(Server_Conn)
+	defer free(conn)
+	conn.adopted = true
+	c := &conn.transport
+	c.initialized = true
+	c.phase = .Established
+	c.hs.have_one_rtt = true
+	c.migration.peer[0] = {used = true, bound = true, has_token = true, token = token}
+
+	peers: [1]^Server_Conn
+	peers[0] = conn
+	probe: Forward_Probe
+	s: Listener
+	s.have_socket = true
+	s.peers = peers[:]
+	s.shard, s.shards = 0, 2
+	s.hooks.user = &probe
+	s.hooks.forward = forward_probe
+	s.hooks.receive = feed_receive
+	s.hooks.reset_terminal = proc(conn: ^Server_Conn) {
+		reset_ended = conn
+	}
+
+	packet: [40]u8
+	packet[0] = 0x40
+	packet[1 + LISTENER_SHARD_BYTE] = 1
+	copy(packet[len(packet) - 16:], token[:])
+	fed_datagram = packet[:]
+	reset_ended = nil
+	_, _, _ = listener_step_once(&s, false)
+	testing.expect_value(t, probe.calls, 0)
+	testing.expect(t, reset_ended == conn, "the reset ended the connection")
+}
