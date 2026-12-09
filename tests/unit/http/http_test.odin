@@ -495,3 +495,37 @@ header_name_and_value_judge_octets :: proc(t: ^testing.T) {
 	testing.expect(t, header_value_valid("caf\xc3\xa9 \xff\xfe"))
 	testing.expect(t, !header_value_valid("caf\xc3\xa9\x00"))
 }
+
+// url_authority_parse reads octets: its port is decimal digits naming 1
+// through 65535, leading zeros allowed, and a host with a non-ASCII octet,
+// valid UTF-8 or not, is refused.
+@(test)
+url_authority_parse_judges_octets :: proc(t: ^testing.T) {
+	for sample in ([]struct {
+			authority: string,
+			port:      int,
+			valid:     bool,
+		} {
+			{"a.example:8181", 8181, true},
+			{"a.example:00080", 80, true},
+			{"a.example:65535", 65535, true},
+			{"a.example:65536", 0, false},
+			{"a.example:0", 0, false},
+			{"a.example:000", 0, false},
+			{"a.example:99999999999999999999999", 0, false},
+			{"a.example:8a", 0, false},
+			{"a.example:+80", 0, false},
+			{"a.example", 80, true},
+			{"127.0.0.1:1", 1, true},
+			{"caf\xc3\xa9.example", 0, false},
+			{"caf\xff.example", 0, false},
+			{"[::1]:443", 443, true},
+		}) {
+		url := URL{authority = sample.authority, port = 80}
+		error := url_authority_parse(&url)
+		testing.expectf(t, (error == nil) == sample.valid, "%q: %v", sample.authority, error)
+		if sample.valid {
+			testing.expectf(t, url.port == sample.port, "%q: port %d", sample.authority, url.port)
+		}
+	}
+}

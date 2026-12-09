@@ -1159,7 +1159,7 @@ request_host_accept :: proc(name, value: string, present: ^bool) -> bool {
 
 	// A DNS root dot is valid in Host, including before an explicit port.
 	// Normalize only for validation; preserve the original borrowed header value.
-	normalized: [320]u8
+	normalized: [320]u8 = ---
 
 	if len(value) > 0 && value[0] != '[' {
 		end := strings.index_byte(value, ':')

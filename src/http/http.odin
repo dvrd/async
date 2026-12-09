@@ -3,7 +3,6 @@ package http
 import "core:strings"
 import "core:mem"
 import "core:net"
-import "core:strconv"
 import "core:time"
 
 MAX_HEADER_SIZE :: 16384
@@ -727,8 +726,9 @@ url_authority_parse :: proc(url: ^URL) -> Error {
 		return .Invalid_URL
 	}
 
-	for c in url.authority {
-		if is_authority_forbidden(c) {
+	// By octet: a non-ASCII one is forbidden, as any rune past ASCII is.
+	for i in 0 ..< len(url.authority) {
+		if is_authority_forbidden(rune(url.authority[i])) {
 			return .Invalid_URL
 		}
 	}
@@ -786,19 +786,25 @@ url_authority_parse :: proc(url: ^URL) -> Error {
 	}
 
 	if len(port_text) > 0 {
-		for c in port_text {
-			if !is_digit(c) {
+		port := 0
+
+		for i in 0 ..< len(port_text) {
+			if !is_digit(port_text[i]) {
+				return .Invalid_URL
+			}
+
+			port = port * 10 + int(port_text[i] - '0')
+
+			if port > 65535 {
 				return .Invalid_URL
 			}
 		}
 
-		port, valid := strconv.parse_uint(port_text, 10)
-
-		if !valid || port == 0 || port > 65535 {
+		if port == 0 {
 			return .Invalid_URL
 		}
 
-		url.port = cast(int)port
+		url.port = port
 	}
 
 	return {}
@@ -811,7 +817,11 @@ url_hostname_valid :: proc(host: string) -> bool {
 
 	label_start := 0
 
-	for c, i in host {
+	// By octet: a label takes ASCII only, so a non-ASCII octet fails as any
+	// rune past ASCII does.
+	for i in 0 ..< len(host) {
+		c := host[i]
+
 		if c == '.' {
 			if i == label_start || i - label_start > 63 || host[i - 1] == '-' {
 				return false
