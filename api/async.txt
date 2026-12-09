@@ -1536,6 +1536,7 @@ internal	H2_Driver.ingress_len	field	int
 internal	H2_Driver.fields	field	[]hpack.Field
 internal	H2_Driver.names	field	[]u8
 internal	H2_Driver.tunnels	field	[]^H2_Tunnel_State
+internal	H2_Driver.tunnels_high	field	int
 internal	H2_Driver.reap	field	[]http2.Stream_Handle
 internal	H2_Driver.reap_count	field	int
 internal	H2_Driver.idle_timeout	field	time.Duration
@@ -3360,6 +3361,7 @@ internal	h2_driver_remember	proc	proc(d: ^H2_Driver, handle: http2.Stream_Handle
 internal	h2_driver_shutdown	proc	proc(d: ^H2_Driver, barrier := false)
 internal	h2_driver_stall_begin	proc	proc(d: ^H2_Driver)
 internal	h2_driver_stall_end	proc	proc(d: ^H2_Driver)
+internal	h2_driver_tunnel_slots	proc	proc(d: ^H2_Driver) -> []^H2_Tunnel_State
 internal	h2_driver_tunnels	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_wait	proc	proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result
 internal	h2_driver_wait_closing	proc	proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result

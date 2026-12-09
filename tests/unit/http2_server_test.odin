@@ -325,6 +325,7 @@ h2_server_reports_a_reset_tunnel_as_peer_reset :: proc(t: ^testing.T) {
 	d := &s._driver
 	tunnels: [1]^H2_Tunnel_State
 	d.tunnels = tunnels[:]
+	d.tunnels_high = len(d.tunnels)
 	st := new(H2_Server_Stream)
 	defer free(st)
 	st.handle = {stream_id = 1}
@@ -587,6 +588,7 @@ h2_tunnel_wake_at_steps_the_attached_tunnel :: proc(t: ^testing.T) {
 	b := a
 	tunnels := []^H2_Tunnel_State{&a, &b}
 	d.tunnels = tunnels
+	d.tunnels_high = len(d.tunnels)
 	seen_a, seen_b: Seen
 	a.step, a.step_user = step, &seen_a
 	b.step, b.step_user = step, &seen_b
@@ -670,6 +672,7 @@ h2_server_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 		state.handle.stream_id = 1
 		tunnels := []^H2_Tunnel_State{state}
 		d.tunnels = tunnels
+		d.tunnels_high = len(d.tunnels)
 		st := new(H2_Server_Stream)
 		defer free(st)
 		st.tunnel = state
@@ -685,6 +688,7 @@ h2_server_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 		_, p.error = h2_tunnel_read(&tunnel, buffer[:])
 		p.flag = state.remote_reset
 		d.tunnels = nil
+		d.tunnels_high = len(d.tunnels)
 	})
 	testing.expect_value(t, error, .Handle_Closed)
 	testing.expect(t, !peer, "not marked as the peer's reset")
@@ -2308,4 +2312,35 @@ h2_driver_judges_a_pass_on_its_clock :: proc(t: ^testing.T) {
 
 	d.clock = {}
 	testing.expect(t, h2_driver_expired(&d, later), "no pass: the clock is read")
+}
+
+// The walks over a driver's tunnels stop at the last slot in use: a tunnel
+// takes the first free slot, and the slots in use fall back as they are
+// released.
+@(test)
+h2_tunnel_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
+	d: H2_Driver
+	d.allocator = context.allocator
+	tunnels: [4]^H2_Tunnel_State
+	d.tunnels = tunnels[:]
+	states: [3]^H2_Tunnel_State
+	for &state, i in states {
+		ok: bool
+		state, ok = h2_tunnel_create(&d, {stream_id = u32(2 * i + 1)}, nil)
+		assert(ok)
+	}
+	testing.expect_value(t, len(h2_driver_tunnel_slots(&d)), 3)
+
+	h2_tunnel_release(&d, states[2])
+	testing.expect_value(t, len(h2_driver_tunnel_slots(&d)), 2)
+	h2_tunnel_release(&d, states[0])
+	testing.expect_value(t, len(h2_driver_tunnel_slots(&d)), 2)
+	// The first free slot is taken again.
+	again, ok := h2_tunnel_create(&d, {stream_id = 7}, nil)
+	assert(ok)
+	testing.expect(t, d.tunnels[0] == again, "the first free slot")
+	h2_tunnel_release(&d, states[1])
+	testing.expect_value(t, len(h2_driver_tunnel_slots(&d)), 1)
+	h2_tunnel_release(&d, again)
+	testing.expect_value(t, len(h2_driver_tunnel_slots(&d)), 0)
 }

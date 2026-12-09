@@ -1452,6 +1452,9 @@ H2_Driver :: struct {
 	fields:                                     []hpack.Field,
 	names:                                      []u8,
 	tunnels:                                    []^H2_Tunnel_State,
+	// One past the last slot of tunnels in use (h2_driver_tunnel_slots): a
+	// tunnel takes the first free slot.
+	tunnels_high:                               int,
 	reap:                                       []http2.Stream_Handle,
 	reap_count:                                 int,
 	idle_timeout, settings_timeout:             time.Duration,
@@ -2517,7 +2520,7 @@ h2_driver_finished :: proc(d: ^H2_Driver) -> bool {
 h2_driver_tunnels :: proc(d: ^H2_Driver) -> bool {
 	progress := false
 
-	for state in d.tunnels {
+	for state in h2_driver_tunnel_slots(d) {
 		if state == nil {
 			continue
 		}
@@ -2669,7 +2672,7 @@ h2_driver_next_deadline :: proc(d: ^H2_Driver) -> Deadline {
 	}
 
 	// What the attached steps asked for (h2_tunnel_wake_at).
-	for state in d.tunnels {
+	for state in h2_driver_tunnel_slots(d) {
 		if state != nil && state.step != nil {
 			wake = h2_earlier(wake, state.wake_at)
 		}
@@ -2783,6 +2786,7 @@ h2_tunnel_create :: proc(
 	state.view = { d, state, handle }
 	state.dirty = true
 	d.tunnels[slot] = state
+	d.tunnels_high = max(d.tunnels_high, slot + 1)
 
 	return state, true
 }
@@ -2791,18 +2795,27 @@ h2_tunnel_create :: proc(
 // stream is released.
 h2_tunnel_release :: proc(d: ^H2_Driver, state: ^H2_Tunnel_State) {
 	h2_input_discard(d, &state.input)
-	for &slot in d.tunnels {
+	for &slot in h2_driver_tunnel_slots(d) {
 		if slot == state {
 			slot = nil
 		}
+	}
+
+	for d.tunnels_high > 0 && d.tunnels[d.tunnels_high - 1] == nil {
+		d.tunnels_high -= 1
 	}
 
 	h2_driver_remember(d, state.handle)
 	free(state, d.allocator)
 }
 
+// The slots of tunnels that may be in use.
+h2_driver_tunnel_slots :: proc(d: ^H2_Driver) -> []^H2_Tunnel_State {
+	return d.tunnels[:d.tunnels_high]
+}
+
 h2_tunnel_find :: proc(d: ^H2_Driver, handle: http2.Stream_Handle) -> ^H2_Tunnel_State {
-	for state in d.tunnels {
+	for state in h2_driver_tunnel_slots(d) {
 		if state != nil && state.handle == handle {
 			return state
 		}
@@ -2829,7 +2842,7 @@ h2_tunnel_get :: proc(t: ^H2_Tunnel) -> (^H2_Tunnel_State, Error) {
 
 	d := t._driver
 
-	for state in d.tunnels {
+	for state in h2_driver_tunnel_slots(d) {
 		if state == t._state && state.handle == t._handle {
 			if !is_current_task(d.task) {
 				return nil, .Wrong_Task
@@ -4665,7 +4678,7 @@ h2_server_check_shutdown :: proc(s: ^H2_Server) -> bool {
 		h2_driver_shutdown(d, barrier = s._stop_seen)
 		// Every tunnel steps in this pass: a websocket session sees the
 		// shutdown there and closes with 1001 (h2_tunnel_server_draining).
-		for state in d.tunnels {
+		for state in h2_driver_tunnel_slots(d) {
 			if state != nil {
 				state.dirty = true
 			}
