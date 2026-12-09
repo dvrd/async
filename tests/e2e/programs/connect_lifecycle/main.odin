@@ -158,7 +158,7 @@ main :: proc() {
 			failures += 1
 		}
 
-		assert(len(r.scheduler.threads) == 2, "connect changed fixed worker count")
+		assert(len(r.scheduler.workers) == 2, "connect changed fixed worker count")
 		async.destroy(&r)
 
 		if mode != "refusal" && mode != "backlog" {
