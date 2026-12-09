@@ -1481,13 +1481,27 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			return result
 		}
 
-		handle, found := lifecycle_next(s, s._lifecycle.cursor_id)
+		// An abort ends every stream; otherwise only a closed stream has a
+		// step to take, and the sweep walks those alone.
+		handle: Stream_Handle
+		found: bool
+
+		if s._lifecycle.aborted {
+			handle, found = lifecycle_next(s, s._lifecycle.cursor_id)
+		} else {
+			handle, found = stream_map_closed_after(&s._streams, s._lifecycle.cursor_id)
+		}
 
 		if !found {
 			s._lifecycle.cursor_id = 0
 
 			if s._streams._occupied == 0 {
 				s._lifecycle.sweep_quiescent = true
+			}
+
+			// The open streams the sweep did not walk are not quiescent.
+			if !s._lifecycle.aborted && s._streams._occupied > s._streams._closed_count {
+				s._lifecycle.sweep_quiescent = false
 			}
 
 			if s._lifecycle.aborted {

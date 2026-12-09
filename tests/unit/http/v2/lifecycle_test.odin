@@ -2337,3 +2337,41 @@ h2_send_pool_held_follows_the_pool :: proc(t: ^testing.T) {
 	testing.expect(t, chunks == 0 && bytes == 0)
 	assert(connection_destroy(&c) == nil)
 }
+
+// The lifecycle's sweep walks the closed streams only: with more open
+// streams than one call's work, none of them closed, it takes no work and
+// asks for no other turn; once one closes, it is the one stream walked.
+@(test)
+h2_lifecycle_sweep_walks_only_closed_streams :: proc(t: ^testing.T) {
+	OPEN :: 40
+	c: Connection
+	capture: Test_Receive_Capture
+	limits := DEFAULT_LIMITS
+	limits.streams = OPEN
+	config := Config{role = .Server, limits = limits, initial_stream_capacity = OPEN}
+	assert(connection_init(&c, config, {}, rt.heap_allocator()) == nil)
+	defer assert(connection_destroy(&c) == nil)
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, .Server)
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n], 64).error == nil)
+	for i in 0 ..< OPEN {
+		wire = {}
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS, u32(2 * i + 1), []u8{0x83, 0x87, 0x84, 0x01, 1, 'h'})
+		assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n], 64).error == nil)
+	}
+	stats, _ := stream_map_stats(&c._state._streams)
+	testing.expect_value(t, stats.active, OPEN)
+
+	life := connection_lifecycle(&c, 32)
+	testing.expect_value(t, life.error, nil)
+	testing.expect_value(t, life.work_used, u32(0))
+	testing.expect(t, life.status != .Yield, "no other turn asked for")
+
+	handle, found := stream_map_find(&c._state._streams, 21)
+	assert(found)
+	assert(connection_reset(&c, handle, .Cancel) == nil)
+	life = connection_lifecycle(&c, 32)
+	testing.expect_value(t, life.error, nil)
+	testing.expect(t, life.work_used >= 1 && life.work_used < 32, "the closed stream alone")
+}
