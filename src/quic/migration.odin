@@ -323,7 +323,7 @@ rotate_peer_id :: proc(c: ^Connection) -> Connection_Error {
 	return .None
 }
 
-apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection_Error {
+apply_ids :: proc(c: ^Connection, p: ^Parsed, destination_id: []u8) -> Connection_Error {
 	m := &c.migration
 
 	if !m.enabled {
@@ -334,9 +334,8 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 		return .Protocol
 	}
 
-	new_ids_walk := Parsed_Walk {
-		chunk = p,
-	}
+	new_ids_walk: Parsed_Walk = ---
+	walk_start(&new_ids_walk, p)
 
 	for frame in walk_new_ids(&new_ids_walk) {
 		f := frame
@@ -437,9 +436,8 @@ apply_ids :: proc(c: ^Connection, p: Parsed, destination_id: []u8) -> Connection
 	}
 
 	ensure_current_peer_id(c)
-	retire_ids_walk := Parsed_Walk {
-		chunk = p,
-	}
+	retire_ids_walk: Parsed_Walk = ---
+	walk_start(&retire_ids_walk, p)
 
 	for seq in walk_retire_ids(&retire_ids_walk) {
 		if seq >= m.local_next {
@@ -755,7 +753,7 @@ migration_receive :: proc(
 	path_id: u32,
 	level: Encryption_Level,
 	pn: u64,
-	p: Parsed,
+	p: ^Parsed,
 	destination_id: []u8,
 ) -> Connection_Error {
 	m := &c.migration
@@ -827,9 +825,8 @@ migration_receive :: proc(
 		}
 	}
 
-	paths_walk := Parsed_Walk {
-		chunk = p,
-	}
+	paths_walk: Parsed_Walk = ---
+	walk_start(&paths_walk, p)
 
 	for frame in walk_paths(&paths_walk) {
 		f := frame
@@ -1340,7 +1337,7 @@ decline_preferred_address :: proc(c: ^Connection, id, token: []u8) -> Connection
 	}
 
 	copy(p.new_ids[0].token[:], token)
-	if e := apply_ids(c, p, c.local_cid[:c.local_cid_len]); e != .None {
+	if e := apply_ids(c, &p, c.local_cid[:c.local_cid_len]); e != .None {
 		return e
 	}
 

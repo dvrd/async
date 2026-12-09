@@ -404,9 +404,8 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 	}
 
 	parsed, ok := parse_frames(plain[:n])
-	paths_walk := Parsed_Walk {
-		chunk = parsed,
-	}
+	paths_walk: Parsed_Walk = ---
+	walk_start(&paths_walk, &parsed)
 
 	for frame in walk_paths(&paths_walk) {
 		if frame.response {
@@ -414,9 +413,8 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 		}
 	}
 
-	retire_walk := Parsed_Walk {
-		chunk = parsed,
-	}
+	retire_walk: Parsed_Walk = ---
+	walk_start(&retire_walk, &parsed)
 
 	if _, retiring := walk_retire_ids(&retire_walk); retiring {
 		ok = false
@@ -429,9 +427,8 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 
 	duplicate := already_received(sp, full)
 	recv_blocks := 0
-	streams_walk := Parsed_Walk {
-		chunk = parsed,
-	}
+	streams_walk: Parsed_Walk = ---
+	walk_start(&streams_walk, &parsed)
 
 	for stream in walk_streams(&streams_walk) {
 		fits, beyond_credit := stream_fits_recv(
@@ -489,7 +486,7 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 	}
 
 	if !duplicate {
-		if re := early_defer_control(c, parsed, destination); re != .None {
+		if re := early_defer_control(c, &parsed, destination); re != .None {
 			fail(c, "early control capacity", 0x1)
 			return re
 		}
@@ -497,7 +494,7 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 		ecn_received(c, 2)
 		payload := parsed
 		payload.path_challenge = false
-		if re := apply_parsed(c, .One_RTT, payload); re != .None {
+		if re := apply_parsed(c, .One_RTT, &payload); re != .None {
 			return re
 		}
 
@@ -569,7 +566,7 @@ Early_Control :: struct {
 	origin:          net.Endpoint,
 }
 
-early_defer_control :: proc(c: ^Connection, p: Parsed, destination: []u8) -> Connection_Error {
+early_defer_control :: proc(c: ^Connection, p: ^Parsed, destination: []u8) -> Connection_Error {
 	if p.new_id_n > 0 && c.peer_cid_len == 0 {
 		return .Protocol
 	}
@@ -577,13 +574,11 @@ early_defer_control :: proc(c: ^Connection, p: Parsed, destination: []u8) -> Con
 	state := &c.early_state
 	pending := state.controls
 	n := state.control_n
-	new_ids_walk := Parsed_Walk {
-		chunk = p,
-	}
+	new_ids_walk: Parsed_Walk = ---
+	walk_start(&new_ids_walk, p)
 
-	paths_walk := Parsed_Walk {
-		chunk = p,
-	}
+	paths_walk: Parsed_Walk = ---
+	walk_start(&paths_walk, p)
 
 	for {
 		item := Early_Control {
@@ -708,7 +703,7 @@ early_flush_control :: proc(c: ^Connection) -> Connection_Error {
 				token           = item.token,
 			}
 
-			if e := apply_ids(c, parsed, item.destination[:item.destination_n]); e != .None {
+			if e := apply_ids(c, &parsed, item.destination[:item.destination_n]); e != .None {
 				return e
 			}
 		}

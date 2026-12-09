@@ -616,7 +616,7 @@ parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
 
 	n := 0
 	streams := Parsed_Walk {
-		chunk = p,
+		chunk = &p,
 	}
 	for f in walk_streams(&streams) {
 		testing.expect(t, f.id == 4 && f.offset == u64(n) && len(f.data) == 1 && f.data[0] == u8(n))
@@ -625,7 +625,7 @@ parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 100)
 	n = 0
 	credits := Parsed_Walk {
-		chunk = p,
+		chunk = &p,
 	}
 	for f in walk_credits(&credits) {
 		testing.expect_value(t, f.value, u64(1000 + n))
@@ -634,7 +634,7 @@ parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 40)
 	n = 0
 	cryptos := Parsed_Walk {
-		chunk = p,
+		chunk = &p,
 	}
 	for f in walk_cryptos(&cryptos) {
 		testing.expect(t, f.off == u64(n) && f.data[0] == u8(n))
@@ -643,7 +643,7 @@ parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 33)
 	n = 0
 	resets := Parsed_Walk {
-		chunk = p,
+		chunk = &p,
 	}
 	for f in walk_resets(&resets) {
 		testing.expect(t, f.id == u64(4 * n) && f.final == u64(n) && f.error == u64(n))
@@ -652,7 +652,7 @@ parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 33)
 	n = 0
 	stops := Parsed_Walk {
-		chunk = p,
+		chunk = &p,
 	}
 	for f in walk_stops(&stops) {
 		testing.expect(t, f.id == u64(4 * n) && f.error == u64(n))
@@ -661,7 +661,7 @@ parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 33)
 	n = 0
 	blocked := Parsed_Walk {
-		chunk = p,
+		chunk = &p,
 	}
 	for id in walk_data_blocked(&blocked) {
 		testing.expect_value(t, id, u64(4 * n))
@@ -670,7 +670,7 @@ parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 33)
 	n = 0
 	retires := Parsed_Walk {
-		chunk = p,
+		chunk = &p,
 	}
 	for sequence in walk_retire_ids(&retires) {
 		testing.expect_value(t, sequence, u64(n))
@@ -679,7 +679,7 @@ parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 17)
 	n = 0
 	paths := Parsed_Walk {
-		chunk = p,
+		chunk = &p,
 	}
 	for f in walk_paths(&paths) {
 		testing.expect(t, f.response == (n % 2 == 1) && f.token[7] == u8(n))
@@ -688,7 +688,7 @@ parse_accepts_more_frames_than_one_list_holds :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 17)
 	n = 0
 	ids := Parsed_Walk {
-		chunk = p,
+		chunk = &p,
 	}
 	for f in walk_new_ids(&ids) {
 		testing.expect(t, f.sequence == u64(n) && len(f.id) == 8 && f.id[0] == u8(n) && f.token[15] == u8(n))
@@ -1079,4 +1079,34 @@ record_counts_the_blocks_it_holds :: proc(t: ^testing.T) {
 	win_clear(c, b, .Recv)
 	testing.expect(t, b.held == {} && c.streams.held[.Send] == 0 && c.streams.held[.Recv] == 0)
 	release_record(c, b)
+}
+
+// A walk reads the parsed payload in place and goes on past a full list:
+// every frame of the kind comes out once, in order, and the parsed payload
+// it started from is left as it was.
+@(test)
+parsed_walk_reads_past_a_full_list_in_place :: proc(t: ^testing.T) {
+	FRAMES :: 40
+	payload: [2 * FRAMES]u8
+
+	for i in 0 ..< FRAMES {
+		payload[2 * i] = 0x19
+		payload[2 * i + 1] = u8(i)
+	}
+
+	parsed, ok := parse_frames(payload[:])
+	testing.expect(t, ok && parsed.retire_id_n == len(parsed.retire_ids))
+	listed := parsed.retire_id_n
+	walk: Parsed_Walk = ---
+	walk_start(&walk, &parsed)
+	seen := 0
+
+	for id in walk_retire_ids(&walk) {
+		testing.expect_value(t, id, u64(seen))
+		seen += 1
+	}
+
+	testing.expect_value(t, seen, FRAMES)
+	testing.expect_value(t, parsed.retire_id_n, listed)
+	testing.expect_value(t, parsed.retire_ids[0], u64(0))
 }

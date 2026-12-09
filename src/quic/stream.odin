@@ -1952,7 +1952,7 @@ Parsed_List :: enum u8 {
 Parsed :: struct {
 	// The payload the frames came from, and for each list the offset in it of
 	// the first frame of that kind the list had no room for (0 when the list
-	// holds every one). parsed_next reads the frames past a full list.
+	// holds every one). walk_next reads the frames past a full list.
 	payload:                                       []u8,
 	rest:                                          [Parsed_List]int,
 	new_token:                                     bool,
@@ -2284,7 +2284,7 @@ encode_ping :: proc(dst: []u8, at: int) -> (int, bool) {
 
 // parse_frames validates every frame of a packet payload. A packet may carry
 // any number of frames of one kind (RFC 9000 section 12.4): those past a full
-// list are left in the payload for parsed_next, so parsing stays free of
+// list are left in the payload for walk_next, so parsing stays free of
 // allocation.
 parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 	parsed.payload = src
@@ -2735,20 +2735,46 @@ parse_frames :: proc(src: []u8) -> (parsed: Parsed, ok: bool) {
 }
 
 // Parsed_Walk reads every frame of one kind of a parsed payload, those past
-// the full list included: `walk := Parsed_Walk{ chunk = parsed }` then
-// `for f in walk_streams(&walk)`.
+// the full list included: `walk: Parsed_Walk = ---`, `walk_start(&walk,
+// &parsed)`, then `for f in walk_streams(&walk)`. It reads parsed in place;
+// spare, left uninitialized, takes the frames past a full list.
 Parsed_Walk :: struct {
-	chunk: Parsed,
+	chunk: ^Parsed,
 	i:     int,
+	spare: Parsed,
+}
+
+walk_start :: proc(walk: ^Parsed_Walk, parsed: ^Parsed) {
+	walk.chunk = parsed
+	walk.i = 0
+}
+
+// Moves the walk to the frames of list past its chunk's full list.
+walk_next :: proc(walk: ^Parsed_Walk, list: Parsed_List) -> bool {
+	at := walk.chunk.rest[list]
+
+	if at <= 0 || at >= len(walk.chunk.payload) {
+		return false
+	}
+
+	// The suffix starts at a frame and the whole payload parsed, so it does too.
+	next, ok := parse_frames(walk.chunk.payload[at:])
+
+	if !ok {
+		return false
+	}
+
+	walk.spare = next
+	walk.chunk = &walk.spare
+	walk.i = 0
+	return true
 }
 
 walk_new_ids :: proc(walk: ^Parsed_Walk) -> (CID_Frame, bool) {
 	for walk.i >= walk.chunk.new_id_n {
-		if !parsed_next(&walk.chunk, .New_ID) {
+		if !walk_next(walk, .New_ID) {
 			return {}, false
 		}
-
-		walk.i = 0
 	}
 
 	walk.i += 1
@@ -2757,11 +2783,9 @@ walk_new_ids :: proc(walk: ^Parsed_Walk) -> (CID_Frame, bool) {
 
 walk_retire_ids :: proc(walk: ^Parsed_Walk) -> (u64, bool) {
 	for walk.i >= walk.chunk.retire_id_n {
-		if !parsed_next(&walk.chunk, .Retire_ID) {
+		if !walk_next(walk, .Retire_ID) {
 			return {}, false
 		}
-
-		walk.i = 0
 	}
 
 	walk.i += 1
@@ -2770,11 +2794,9 @@ walk_retire_ids :: proc(walk: ^Parsed_Walk) -> (u64, bool) {
 
 walk_paths :: proc(walk: ^Parsed_Walk) -> (Path_Frame, bool) {
 	for walk.i >= walk.chunk.path_n {
-		if !parsed_next(&walk.chunk, .Path) {
+		if !walk_next(walk, .Path) {
 			return {}, false
 		}
-
-		walk.i = 0
 	}
 
 	walk.i += 1
@@ -2783,11 +2805,9 @@ walk_paths :: proc(walk: ^Parsed_Walk) -> (Path_Frame, bool) {
 
 walk_streams :: proc(walk: ^Parsed_Walk) -> (Stream_Frame, bool) {
 	for walk.i >= walk.chunk.stream_n {
-		if !parsed_next(&walk.chunk, .Stream) {
+		if !walk_next(walk, .Stream) {
 			return {}, false
 		}
-
-		walk.i = 0
 	}
 
 	walk.i += 1
@@ -2796,11 +2816,9 @@ walk_streams :: proc(walk: ^Parsed_Walk) -> (Stream_Frame, bool) {
 
 walk_credits :: proc(walk: ^Parsed_Walk) -> (Credit_Frame, bool) {
 	for walk.i >= walk.chunk.credit_n {
-		if !parsed_next(&walk.chunk, .Credit) {
+		if !walk_next(walk, .Credit) {
 			return {}, false
 		}
-
-		walk.i = 0
 	}
 
 	walk.i += 1
@@ -2809,11 +2827,9 @@ walk_credits :: proc(walk: ^Parsed_Walk) -> (Credit_Frame, bool) {
 
 walk_cryptos :: proc(walk: ^Parsed_Walk) -> (Crypto_Frame, bool) {
 	for walk.i >= walk.chunk.crypto_n {
-		if !parsed_next(&walk.chunk, .Crypto) {
+		if !walk_next(walk, .Crypto) {
 			return {}, false
 		}
-
-		walk.i = 0
 	}
 
 	walk.i += 1
@@ -2822,11 +2838,9 @@ walk_cryptos :: proc(walk: ^Parsed_Walk) -> (Crypto_Frame, bool) {
 
 walk_resets :: proc(walk: ^Parsed_Walk) -> (Reset_Frame, bool) {
 	for walk.i >= walk.chunk.reset_n {
-		if !parsed_next(&walk.chunk, .Reset) {
+		if !walk_next(walk, .Reset) {
 			return {}, false
 		}
-
-		walk.i = 0
 	}
 
 	walk.i += 1
@@ -2835,11 +2849,9 @@ walk_resets :: proc(walk: ^Parsed_Walk) -> (Reset_Frame, bool) {
 
 walk_stops :: proc(walk: ^Parsed_Walk) -> (Stop_Frame, bool) {
 	for walk.i >= walk.chunk.stop_n {
-		if !parsed_next(&walk.chunk, .Stop) {
+		if !walk_next(walk, .Stop) {
 			return {}, false
 		}
-
-		walk.i = 0
 	}
 
 	walk.i += 1
@@ -2848,37 +2860,13 @@ walk_stops :: proc(walk: ^Parsed_Walk) -> (Stop_Frame, bool) {
 
 walk_data_blocked :: proc(walk: ^Parsed_Walk) -> (u64, bool) {
 	for walk.i >= walk.chunk.data_blocked_n {
-		if !parsed_next(&walk.chunk, .Data_Blocked) {
+		if !walk_next(walk, .Data_Blocked) {
 			return {}, false
 		}
-
-		walk.i = 0
 	}
 
 	walk.i += 1
 	return walk.chunk.data_blocked[walk.i - 1], true
-}
-
-// parsed_next replaces chunk with the frames of its payload from the first
-// one of kind list that chunk's list had no room for, so a caller reads every
-// frame of a kind by walking chunk's list and then calling parsed_next until
-// it returns false.
-parsed_next :: proc(chunk: ^Parsed, list: Parsed_List) -> bool {
-	at := chunk.rest[list]
-
-	if at <= 0 || at >= len(chunk.payload) {
-		return false
-	}
-
-	// The suffix starts at a frame and the whole payload parsed, so it does too.
-	next, ok := parse_frames(chunk.payload[at:])
-
-	if !ok {
-		return false
-	}
-
-	chunk^ = next
-	return true
 }
 
 encode_credit :: proc(dst: []u8, at: int, id, stream_limit, data_limit: u64) -> (int, bool) {

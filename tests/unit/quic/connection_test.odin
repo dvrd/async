@@ -21,8 +21,8 @@ stream_limit_violation_closes_with_stream_limit_error :: proc(t: ^testing.T) {
 			p.stream_n = 1
 			p.streams[0] = {id = 9, data = []u8{1}}
 		}
-		testing.expect(t, stream_limit_exceeded(&c, p))
-		testing.expect_value(t, apply_parsed(&c, .One_RTT, p), Connection_Error.Flow_Control)
+		testing.expect(t, stream_limit_exceeded(&c, &p))
+		testing.expect_value(t, apply_parsed(&c, .One_RTT, &p), Connection_Error.Flow_Control)
 		testing.expect_value(t, c.phase, Connection_Phase.Failed)
 		testing.expect_value(t, c.fail_code, u64(0x4))
 	}
@@ -32,7 +32,7 @@ stream_limit_violation_closes_with_stream_limit_error :: proc(t: ^testing.T) {
 	p: Parsed
 	p.stream_n = 1
 	p.streams[0] = {id = 5, data = []u8{1}}
-	testing.expect(t, !stream_limit_exceeded(&c, p), "the second stream is within the limit")
+	testing.expect(t, !stream_limit_exceeded(&c, &p), "the second stream is within the limit")
 	// STOP_SENDING and MAX_STREAM_DATA name this endpoint's sending side: on
 	// a unidirectional stream of the peer they are a state error, not a limit.
 	q: Parsed
@@ -40,9 +40,9 @@ stream_limit_violation_closes_with_stream_limit_error :: proc(t: ^testing.T) {
 	q.stops[0] = {id = 11}
 	q.credit_n = 1
 	q.credits[0] = {id = 11, value = 10}
-	testing.expect(t, !stream_limit_exceeded(&c, q), "a peer unidirectional stream past the limit in STOP_SENDING")
+	testing.expect(t, !stream_limit_exceeded(&c, &q), "a peer unidirectional stream past the limit in STOP_SENDING")
 	q.stops[0] = {id = 9}
-	testing.expect(t, stream_limit_exceeded(&c, q), "a peer bidirectional stream past the limit in STOP_SENDING")
+	testing.expect(t, stream_limit_exceeded(&c, &q), "a peer bidirectional stream past the limit in STOP_SENDING")
 }
 
 @(test)
@@ -57,7 +57,7 @@ max_stream_data_for_unopened_local_stream_is_an_error :: proc(t: ^testing.T) {
 		id    = 0,
 		value = 100,
 	}
-	testing.expect_value(t, apply_parsed(&c, .One_RTT, p), Connection_Error.Protocol)
+	testing.expect_value(t, apply_parsed(&c, .One_RTT, &p), Connection_Error.Protocol)
 	testing.expect_value(t, c.reason, "MAX_STREAM_DATA for unopened stream")
 	testing.expect_value(t, c.phase, Connection_Phase.Failed)
 	testing.expect_value(t, c.fail_code, u64(0x5))
@@ -77,10 +77,10 @@ max_stream_data_opens_a_peer_stream_as_stream_would :: proc(t: ^testing.T) {
 	p: Parsed
 	p.credit_n = 1
 	p.credits[0] = {id = 1, value = 100}
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.None)
 	testing.expect_value(t, c.opened[1], u64(1))
 	p.credits[0] = {id = 5, value = 200}
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.None)
 	testing.expect_value(t, c.opened[1], u64(2))
 	records := 0
 	for b in c.bufs {
@@ -103,11 +103,11 @@ max_stream_data_opens_a_peer_stream_as_stream_would :: proc(t: ^testing.T) {
 	// Released, the stream is closed: a late frame for it opens nothing.
 	release_record(c, buf)
 	testing.expect(t, stream_closed(c, 5))
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.None)
 	testing.expect(t, find_buf(c, 5) == nil)
 	// Credit past the limit is STREAM_LIMIT_ERROR, and opens nothing.
 	p.credits[0] = {id = 9, value = 100}
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.Flow_Control)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.Flow_Control)
 	testing.expect_value(t, c.fail_code, u64(0x4))
 	testing.expect(t, find_buf(c, 9) == nil)
 
@@ -117,7 +117,7 @@ max_stream_data_opens_a_peer_stream_as_stream_would :: proc(t: ^testing.T) {
 	cid_fixture(uni)
 	uni.recv_streams = {2, 2}
 	p.credits[0] = {id = 3, value = 100}
-	testing.expect_value(t, apply_parsed(uni, .One_RTT, p), Connection_Error.Protocol)
+	testing.expect_value(t, apply_parsed(uni, .One_RTT, &p), Connection_Error.Protocol)
 	testing.expect_value(t, uni.fail_code, u64(0x5))
 	testing.expect(t, find_buf(uni, 3) == nil)
 }
@@ -135,7 +135,7 @@ stop_sending_opens_a_peer_bidirectional_stream :: proc(t: ^testing.T) {
 	p: Parsed
 	p.stop_n = 1
 	p.stops[0] = {id = 1, error = 7}
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.None)
 	testing.expect(t, c.phase != .Failed)
 	buf := find_buf(c, 1)
 	testing.expect(t, buf != nil)
@@ -160,7 +160,7 @@ stop_sending_opens_a_peer_bidirectional_stream :: proc(t: ^testing.T) {
 		cid_fixture(d)
 		d.recv_streams = {2, 2}
 		p.stops[0] = {id = k.id}
-		testing.expect(t, apply_parsed(d, .One_RTT, p) != .None)
+		testing.expect(t, apply_parsed(d, .One_RTT, &p) != .None)
 		testing.expect_value(t, d.phase, Connection_Phase.Failed)
 		testing.expect_value(t, d.fail_code, k.code)
 	}
@@ -186,7 +186,7 @@ stop_sending_after_a_fully_acknowledged_fin_resets_nothing :: proc(t: ^testing.T
 	p: Parsed
 	p.stop_n = 1
 	p.stops[0] = {id = 0, error = 7}
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.None)
 	testing.expect(t, c.phase != .Failed)
 	buf = find_buf(c, 0)
 	if testing.expect(t, buf != nil, "the stream stays until its receiving part ends") {
@@ -202,7 +202,7 @@ stop_sending_after_a_fully_acknowledged_fin_resets_nothing :: proc(t: ^testing.T
 	testing.expect_value(t, se, Connection_Error.None)
 	sent.fin = true
 	sent.fin_sent = true
-	testing.expect_value(t, apply_parsed(d, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, apply_parsed(d, .One_RTT, &p), Connection_Error.None)
 	testing.expect(t, sent.stop && sent.reset)
 	testing.expect_value(t, sent.reset_error, u64(7))
 }
@@ -221,7 +221,7 @@ reset_stream_on_a_send_only_stream_is_a_state_error :: proc(t: ^testing.T) {
 	p: Parsed
 	p.reset_n = 1
 	p.resets[0] = {id = 2, final = 0}
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.Protocol)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.Protocol)
 	testing.expect_value(t, c.phase, Connection_Phase.Failed)
 	testing.expect_value(t, c.fail_code, u64(0x5))
 	buf := find_buf(c, 2)
@@ -238,7 +238,7 @@ handshake_done_from_a_client_fails_the_connection :: proc(t: ^testing.T) {
 	c.role = .Server
 	p: Parsed
 	p.handshake_done = true
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.Protocol)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.Protocol)
 	testing.expect_value(t, c.phase, Connection_Phase.Failed)
 	testing.expect_value(t, c.fail_code, u64(0xa))
 }
@@ -287,7 +287,7 @@ two_path_challenges_are_both_answered :: proc(t: ^testing.T) {
 	p.paths[0] = Path_Frame{token = first}
 	p.paths[1] = Path_Frame{token = second}
 	p.paths[2] = Path_Frame{response = true, token = third}
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.None)
 	testing.expect_value(t, c.path_response_n, 2)
 	testing.expect(t, c.path_response_pending)
 	testing.expect_value(t, c.path_response_queue[0], first)
@@ -324,10 +324,10 @@ new_token_from_a_client_fails_the_connection :: proc(t: ^testing.T) {
 	cid_fixture(c)
 	p: Parsed
 	p.new_token = true
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.None)
 	testing.expect(t, c.phase != .Failed)
 	c.role = .Server
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.Protocol)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.Protocol)
 	testing.expect_value(t, c.phase, Connection_Phase.Failed)
 	testing.expect_value(t, c.fail_code, u64(0xa))
 }
@@ -533,7 +533,7 @@ post_handshake_message_other_than_a_ticket_is_unexpected :: proc(t: ^testing.T) 
 	p: Parsed
 	p.crypto_n = 1
 	p.cryptos[0] = {0, key_update[:]}
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.Handshake)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.Handshake)
 	testing.expect_value(t, c.phase, Connection_Phase.Failed)
 	testing.expect_value(t, c.fail_code, u64(0x10a))
 }
@@ -800,7 +800,7 @@ stream_data_blocked_on_a_send_only_stream_is_a_state_error :: proc(t: ^testing.T
 		p: Parsed
 		p.data_blocked_n = 1
 		p.data_blocked[0] = k.id
-		testing.expect(t, apply_parsed(c, .One_RTT, p) != .None)
+		testing.expect(t, apply_parsed(c, .One_RTT, &p) != .None)
 		testing.expect_value(t, c.phase, Connection_Phase.Failed)
 		testing.expect_value(t, c.fail_code, k.code)
 	}
@@ -812,7 +812,7 @@ stream_data_blocked_on_a_send_only_stream_is_a_state_error :: proc(t: ^testing.T
 	p.data_blocked_n = 2
 	p.data_blocked[0] = 5 // the server's second bidirectional stream
 	p.data_blocked[1] = 3 // and its first unidirectional one
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.None)
 	testing.expect(t, c.phase != .Failed)
 	testing.expect_value(t, c.opened[1], u64(2))
 	testing.expect_value(t, c.opened[3], u64(1))
@@ -822,7 +822,7 @@ stream_data_blocked_on_a_send_only_stream_is_a_state_error :: proc(t: ^testing.T
 	testing.expect_value(t, oe, Connection_Error.None)
 	p.data_blocked_n = 1
 	p.data_blocked[0] = 0
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.None)
 	testing.expect(t, c.phase != .Failed)
 }
 
@@ -853,7 +853,7 @@ smaller_limits_are_ignored :: proc(t: ^testing.T) {
 	p.max_streams_bidi_value = 5
 	p.max_streams_uni = true
 	p.max_streams_uni_value = 5
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.None)
 	testing.expect(t, c.phase != .Failed)
 	testing.expect_value(t, c.model.max_data, u64(1000))
 	testing.expect_value(t, buf.send_limit, u64(1000))
@@ -864,7 +864,7 @@ smaller_limits_are_ignored :: proc(t: ^testing.T) {
 	p.credits[0].value = 2000
 	p.max_streams_bidi_value = 20
 	p.max_streams_uni_value = 20
-	testing.expect_value(t, apply_parsed(c, .One_RTT, p), Connection_Error.None)
+	testing.expect_value(t, apply_parsed(c, .One_RTT, &p), Connection_Error.None)
 	testing.expect_value(t, c.model.max_data, u64(2000))
 	testing.expect_value(t, buf.send_limit, u64(2000))
 	testing.expect_value(t, c.peer_bidi_streams, u64(20))
