@@ -569,19 +569,21 @@ packet_set_has :: proc(set: ^Packet_Set, pn: u64) -> bool {
 	return false
 }
 
+// Marks every frame of the oldest packet in the journal for retry: a packet
+// may carry several streams' frames.
 retry_oldest :: proc(c: ^Connection) {
 	best := max(u64)
-	slot := -1
 
-	for t, i in c.tx {
+	for t in c.tx {
 		if t.active && t.pn < best {
 			best = t.pn
-			slot = i
 		}
 	}
 
-	if slot >= 0 {
-		mark_retry(c, c.tx[slot])
+	for t in c.tx {
+		if t.active && t.pn == best {
+			mark_retry(c, t)
+		}
 	}
 }
 
@@ -759,36 +761,10 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			return amount, .None, true
 		}
 
-		off, n := 0, 0
-		fin, reset := false, false
+		off, n, fin, reset, due := stream_next_frame(c, b)
 
-		if b.reset {
-			if b.reset_acked || b.reset_sent && !b.reset_retry {
-				continue
-			}
-
-			reset = true
-		} else {
-			// A byte is never both acknowledged and marked for retry.
-			retry := b.n
-
-			if b.retry_pending {
-				retry = win_run(c, b, .Send, .Retry, b.send_base, b.n, false)
-				b.retry_pending = retry < b.n
-			}
-
-			if retry < b.n {
-				off = retry
-				n = win_run(c, b, .Send, .Retry, b.send_base + u64(off), b.n - off, true)
-			} else {
-				off = b.sent
-				n = b.n - b.sent
-			}
-
-			fin = b.fin && !b.fin_acked && (off + n == b.n) && (!b.fin_sent || b.fin_retry || n > 0)
-			if n == 0 && !fin {
-				continue
-			}
+		if !due {
+			continue
 		}
 
 		req := Recovery_Emit {
@@ -806,30 +782,96 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			return 0, .Capacity, true
 		}
 
+		frames: [PACKET_STREAM_FRAMES]Packet_Stream_Frame
+		count := 1
+		frames[0] = { slot = i, off = off, n = n, fin = fin, reset = reset }
+
 		if reset {
 			at, ok = encode_reset(frame[:], at, b.id, b.reset_final, b.reset_error)
 		} else {
-			// One frame per packet: a window larger than a datagram goes out in
-			// pieces, and FIN rides only with the last one.
+			// A window larger than a datagram goes out in pieces, and FIN
+			// rides only with the last one.
 			if room := stream_frame_room(c, len(dst), at, b.id, b.send_base + u64(off)); n > room {
 				if room <= 0 {
 					return 0, .Capacity, true
 				}
 
-				n = room
-				fin = false
+				frames[0].n = room
+				frames[0].fin = false
 			}
 
-			// The sender is application-limited once the stream has nothing
-			// buffered past this packet.
-			req.more_data = off + n < b.n
-			payload: [CONNECTION_MAX_DATAGRAM]u8 = ---
-			win_read(c, b, .Send, b.send_base + u64(off), payload[:n])
-			at, ok = encode_stream(frame[:], at, b.id, b.send_base + u64(off), payload[:n], fin)
+			at, ok = stream_frame_put(c, frame[:], at, &frames[0])
 		}
 
 		if !ok {
 			return 0, .Capacity, true
+		}
+
+		// The packet's room left over goes to the streams after this one, so
+		// that the ends of several responses share a packet rather than each
+		// taking a short one. Reset, blocked and credit frames go alone.
+		full := frames[0].n < n
+		next := i + 1
+
+		if !reset && !full {
+			free := journal_free(c)
+
+			for step in 1 ..< len(c.bufs) {
+				if count == len(frames) || count >= free {
+					full = true
+					break
+				}
+
+				j := (i + step) % len(c.bufs)
+				other := &c.bufs[j]
+
+				if !other.used || other.reset || other.blocked_dirty || other.credit_dirty {
+					continue
+				}
+
+				o_off, o_n, o_fin, _, o_due := stream_next_frame(c, other)
+
+				if !o_due {
+					continue
+				}
+
+				room := stream_frame_room(c, len(dst), at, other.id, other.send_base + u64(o_off))
+
+				// A piece too small to be worth a frame waits for a packet of
+				// its own.
+				if o_n > room && room < PACKET_STREAM_PIECE || room < 0 {
+					full = true
+					break
+				}
+
+				piece := Packet_Stream_Frame {
+					slot = j,
+					off  = o_off,
+					n    = min(o_n, room),
+					fin  = o_fin && o_n <= room,
+				}
+
+				if at, ok = stream_frame_put(c, frame[:], at, &piece); !ok {
+					return 0, .Capacity, true
+				}
+
+				frames[count] = piece
+				count += 1
+				next = j + 1
+
+				if piece.n < o_n {
+					full = true
+					break
+				}
+			}
+		}
+
+		// The sender is application-limited once no stream in the packet has
+		// anything buffered past it and no other waits for room.
+		req.more_data = full
+
+		for f in frames[:count] {
+			req.more_data = req.more_data || f.off + f.n < c.bufs[f.slot].n
 		}
 
 		pn := c.model.spaces[2].next_send
@@ -839,39 +881,104 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			return amount, e, true
 		}
 
-		if !record_tx(
-			c,
-			{
-				pn = pn,
-				id = b.id,
-				offset = b.send_base + u64(off),
-				n = n,
-				fin = fin,
-				reset = reset,
-			},
-		) {
-			fail(c, "retention journal full", 0x1)
-			return 0, .Failed, true
-		}
+		for f in frames[:count] {
+			sent := &c.bufs[f.slot]
 
-		win_set(c, b, .Send, .Retry, b.send_base + u64(off), n, false)
-		b.sent = max(b.sent, off + n)
-		if fin {
-			b.fin_sent = true
-			b.fin_retry = false
-		}
+			if !record_tx(
+				c,
+				{
+					pn = pn,
+					id = sent.id,
+					offset = sent.send_base + u64(f.off),
+					n = f.n,
+					fin = f.fin,
+					reset = f.reset,
+				},
+			) {
+				fail(c, "retention journal full", 0x1)
+				return 0, .Failed, true
+			}
 
-		if reset {
-			b.reset_sent = true
-			b.reset_retry = false
+			win_set(c, sent, .Send, .Retry, sent.send_base + u64(f.off), f.n, false)
+			sent.sent = max(sent.sent, f.off + f.n)
+
+			if f.fin {
+				sent.fin_sent = true
+				sent.fin_retry = false
+			}
+
+			if f.reset {
+				sent.reset_sent = true
+				sent.reset_retry = false
+			}
 		}
 
 		c.force_probe = false
-		c.send_next = i + 1
+		c.send_next = next % len(c.bufs)
 		return amount, .None, true
 	}
 
 	return 0, .None, false
+}
+
+// At most this many STREAM frames share a packet (send_owned_stream).
+PACKET_STREAM_FRAMES :: 16
+// The smallest piece of a stream's data that joins a packet another stream
+// started; a smaller one waits for its own packet.
+PACKET_STREAM_PIECE :: 64
+
+// One frame of a packet send_owned_stream builds: n bytes of the stream in
+// bufs[slot] from off past its send base, with FIN, or its RESET_STREAM.
+Packet_Stream_Frame :: struct {
+	slot, off, n: int,
+	fin, reset:   bool,
+}
+
+// What a stream sends next, if anything: the first range marked for retry,
+// else what it has not sent yet, with FIN when that range ends the stream; or
+// its RESET_STREAM when one is due.
+stream_next_frame :: proc(c: ^Connection, b: ^Buf) -> (off, n: int, fin, reset, due: bool) {
+	if b.reset {
+		if b.reset_acked || b.reset_sent && !b.reset_retry {
+			return
+		}
+
+		return 0, 0, false, true, true
+	}
+
+	// A byte is never both acknowledged and marked for retry.
+	retry := b.n
+
+	if b.retry_pending {
+		retry = win_run(c, b, .Send, .Retry, b.send_base, b.n, false)
+		b.retry_pending = retry < b.n
+	}
+
+	if retry < b.n {
+		off = retry
+		n = win_run(c, b, .Send, .Retry, b.send_base + u64(off), b.n - off, true)
+	} else {
+		off = b.sent
+		n = b.n - b.sent
+	}
+
+	fin = b.fin && !b.fin_acked && (off + n == b.n) && (!b.fin_sent || b.fin_retry || n > 0)
+
+	return off, n, fin, false, n > 0 || fin
+}
+
+// Encodes f's STREAM frame at at.
+stream_frame_put :: proc(
+	c: ^Connection,
+	frame: []u8,
+	at: int,
+	f: ^Packet_Stream_Frame,
+) -> (int, bool) {
+	b := &c.bufs[f.slot]
+	payload: [CONNECTION_MAX_DATAGRAM]u8 = ---
+	win_read(c, b, .Send, b.send_base + u64(f.off), payload[:f.n])
+
+	return encode_stream(frame, at, b.id, b.send_base + u64(f.off), payload[:f.n], f.fin)
 }
 
 send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
@@ -909,6 +1016,17 @@ send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 	}
 
 	return n, e
+}
+
+// The journal's free entries.
+journal_free :: proc(c: ^Connection) -> int {
+	free := 0
+
+	for t in c.tx {
+		free += int(!t.active)
+	}
+
+	return free
 }
 
 journal_room :: proc(c: ^Connection) -> bool {

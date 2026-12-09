@@ -3527,3 +3527,164 @@ conn_pmtu_falls_back_over_a_black_hole :: proc(t: ^testing.T) {
 	testing.expectf(t, p.client.max_datagram <= 1500, "still at %d", p.client.max_datagram)
 	testing.expect(t, quic.established(p.client) && quic.established(p.server))
 }
+
+// Frames of several streams in one packet: the client's packet that carries
+// the ends of four streams is lost and the next, of two more, arrives after
+// a third one. Every stream's bytes and FIN arrive once and in order, each
+// acknowledgement is credited to its own stream, and the journal empties.
+@(test)
+conn_multi_stream_packets_survive_loss_and_reordering :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	ids := [?]u64{0, 4, 8, 12, 16, 20, 24, 28}
+	sizes := [?]int{300, 41, 700, 5, 200, 999, 64, 1}
+	data: [len(ids)][1000]u8
+
+	for &d, s in data {
+		for &octet, k in d {
+			octet = u8(s * 31 + k)
+		}
+	}
+
+	shared_pn :: proc(c: ^quic.Connection) -> (pn: u64, frames: int) {
+		for tx in c.tx {
+			if tx.active && tx.pn >= pn {
+				if tx.pn > pn {
+					frames = 0
+				}
+
+				pn = tx.pn
+				frames += 1
+			}
+		}
+
+		return
+	}
+
+	write_all :: proc(p: ^Pair, ids: []u64, sizes: []int, data: [][1000]u8, first, last: int) {
+		for s in first ..< last {
+			n, e := quic.write(p.client, ids[s], data[s][:sizes[s]], true)
+			assert(n == sizes[s] && e == .None)
+		}
+	}
+
+	// Four streams in one lost packet.
+	write_all(p, ids[:], sizes[:], data[:], 0, 4)
+	sent, se := post(p, p.client, {drop = true})
+	assert(sent > 0 && se == .None)
+	_, frames := shared_pn(p.client)
+	testing.expect_value(t, frames, 4)
+
+	// Two more delayed behind the two after them.
+	write_all(p, ids[:], sizes[:], data[:], 4, 6)
+	_, se = post(p, p.client, {delay = 40})
+	assert(se == .None)
+	_, frames = shared_pn(p.client)
+	testing.expect_value(t, frames, 2)
+	write_all(p, ids[:], sizes[:], data[:], 6, 8)
+	_, se = post(p, p.client, {})
+	assert(se == .None)
+	assert(deliver(p, i64(p.link.now) + 100) == .None)
+
+	for _ in 0 ..< 16 {
+		settle(t, p)
+		timer := quic.connection_timer(p.client, i64(p.link.now))
+
+		if !timer.armed || timer.kind == .None {
+			break
+		}
+
+		p.link.now = max(p.link.now, sim.Tick(timer.at))
+		packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+		n, err := quic.connection_on_timeout(p.client, timer.at, packet[:])
+		assert(err == .None)
+
+		if n > 0 {
+			src, dst := endpoint(p.client, p)
+			assert(sim.send(&p.link, src, dst, packet[:n], {}) == .None)
+		}
+
+		assert(deliver(p, i64(p.link.now)) == .None)
+	}
+
+	settle(t, p)
+
+	for id, s in ids {
+		got: [1100]u8
+		n, fin, e := quic.read(p.server, id, got[:])
+		testing.expectf(t, e == .None && fin && n == sizes[s], "stream %d: %d of %d, fin %v", id, n, sizes[s], fin)
+		testing.expectf(t, string(got[:n]) == string(data[s][:sizes[s]]), "stream %d: other bytes", id)
+		b := quic.find_buf(p.client, id)
+		testing.expectf(t, b == nil || b.fin_acked && b.n == 0, "stream %d: not acknowledged", id)
+	}
+
+	for tx in p.client.tx {
+		testing.expect(t, !tx.active, "the journal still holds a frame")
+	}
+}
+
+// FIN frames without data from several streams share a packet: that packet
+// is lost, and each stream's FIN is sent again and acknowledged for that
+// stream alone, with no byte delivered twice.
+@(test)
+conn_multi_stream_fins_survive_loss :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	ids := [?]u64{0, 4, 8}
+	body := [?]u8{1, 2, 3, 4, 5, 6, 7, 8, 9}
+
+	for id in ids {
+		n, e := quic.write(p.client, id, body[:], false)
+		assert(n == len(body) && e == .None)
+	}
+
+	settle(t, p)
+
+	for id in ids {
+		n, e := quic.write(p.client, id, nil, true)
+		assert(n == 0 && e == .None)
+	}
+
+	_, se := post(p, p.client, {drop = true})
+	assert(se == .None)
+	frames := 0
+
+	for tx in p.client.tx {
+		frames += int(tx.active && tx.fin && tx.n == 0)
+	}
+
+	testing.expect_value(t, frames, len(ids))
+
+	for _ in 0 ..< 16 {
+		settle(t, p)
+		timer := quic.connection_timer(p.client, i64(p.link.now))
+
+		if !timer.armed || timer.kind == .None {
+			break
+		}
+
+		p.link.now = max(p.link.now, sim.Tick(timer.at))
+		packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+		n, err := quic.connection_on_timeout(p.client, timer.at, packet[:])
+		assert(err == .None)
+
+		if n > 0 {
+			src, dst := endpoint(p.client, p)
+			assert(sim.send(&p.link, src, dst, packet[:n], {}) == .None)
+		}
+
+		assert(deliver(p, i64(p.link.now)) == .None)
+	}
+
+	settle(t, p)
+
+	for id in ids {
+		got: [32]u8
+		n, fin, e := quic.read(p.server, id, got[:])
+		testing.expectf(t, e == .None && fin && n == len(body), "stream %d: %d bytes, fin %v", id, n, fin)
+		b := quic.find_buf(p.client, id)
+		testing.expectf(t, b == nil || b.fin_acked, "stream %d: FIN not acknowledged", id)
+	}
+}

@@ -561,6 +561,31 @@ lost_blocked_frames_are_due_only_while_the_limit_holds :: proc(t: ^testing.T) {
 	testing.expect(t, c.max_data_dirty && !c.data_blocked_dirty)
 }
 
+// A probe timeout sends again every frame of the oldest packet, which may
+// carry several streams' frames, and nothing of later packets.
+@(test)
+retry_oldest_marks_every_frame_of_the_oldest_packet :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	cid_fixture(c)
+	c.role = .Client
+	c.model.max_data = 1000
+	c.data_blocked = true
+	c.data_blocked_at = 1000
+	c.peer_bidi_streams = 2
+	c.streams_blocked[0] = true
+	c.streams_blocked_at[0] = streams_limit(c, 0)
+	testing.expect(t, record_tx(c, {pn = 9, done = true}))
+	testing.expect(t, record_tx(c, {pn = 5, data_blocked = true}))
+	testing.expect(t, record_tx(c, {pn = 5, streams_blocked = {true, false}}))
+	c.done_sent = true
+
+	retry_oldest(c)
+	testing.expect(t, c.data_blocked_dirty, "the first frame was not marked")
+	testing.expect(t, c.streams_blocked_dirty[0], "the second frame was not marked")
+	testing.expect(t, c.done_sent, "a later packet was marked")
+}
+
 // RFC 9000 section 12.4 puts no limit on how many frames of one kind a packet
 // carries. Frames past a full list stay in the payload, and the walk reads
 // every one of them in order.
