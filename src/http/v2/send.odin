@@ -115,6 +115,8 @@ connection_open :: proc(
 	if encoded == nil {
 		runtime := s._runtime[handle.slot]
 		runtime._handle = handle
+		// Its HEADERS, queued before the runtime took the handle.
+		runtime._output_frames = 1
 		runtime._lifetime = cleanup.base
 		cleanup.base = nil
 		runtime._lifecycle.retirement = cleanup.witness
@@ -1099,6 +1101,7 @@ output_group_publish :: proc(
 	output._group = reservation.group
 	output._count += 1
 	output._queued += 1
+	output_entry_note(s, &output._entries[reservation.index], 1)
 }
 
 // Internal callers already validated the envelope. Avoid a new failure branch
@@ -1483,6 +1486,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 
 		output._count += 1
 		output._queued += 1
+		runtime._output_frames += 1
 		runtime._send.offset += payload
 		runtime._send.framed += i64(payload)
 		send.data_frames += u64(
@@ -1580,15 +1584,28 @@ connection_stream_output :: proc(c: ^Connection, handle: Stream_Handle) -> (Stre
 			pool.retained_bytes <= pool.byte_limit - chunk
 	}
 
-	for i in 0 ..< s._output._count {
-		entry := &s._output._entries[(s._output._head + i) % len(s._output._entries)]
-
-		if entry.stream == handle || entry.related_stream == handle {
-			result.frames += 1
-		}
-	}
+	result.frames = runtime._output_frames
 
 	return result, true
+}
+
+// Counts an output entry's frame for the streams it belongs to: delta 1 when
+// it is queued, -1 when it leaves the queue. A stream keeps its runtime while
+// a frame of it is queued (connection_reap), so the counts never go negative.
+output_entry_note :: proc(s: ^Connection_State, entry: ^Output_Entry, delta: int) {
+	if runtime := receive_runtime(s, entry.stream); runtime != nil {
+		runtime._output_frames += delta
+		assert(runtime._output_frames >= 0)
+	}
+
+	if entry.related_stream == entry.stream {
+		return
+	}
+
+	if runtime := receive_runtime(s, entry.related_stream); runtime != nil {
+		runtime._output_frames += delta
+		assert(runtime._output_frames >= 0)
+	}
 }
 
 // Owner-serialized, read-only backpressure query. A producer can retain one
@@ -1616,13 +1633,5 @@ connection_stream_output_pending :: proc(c: ^Connection, handle: Stream_Handle) 
 		return true, true
 	}
 
-	for i in 0 ..< s._output._count {
-		entry := &s._output._entries[(s._output._head + i) % len(s._output._entries)]
-
-		if entry.stream == handle || entry.related_stream == handle {
-			return true, true
-		}
-	}
-
-	return false, true
+	return runtime._output_frames > 0, true
 }

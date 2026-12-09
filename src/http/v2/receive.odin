@@ -1187,6 +1187,7 @@ receive_headers_input :: proc(
 		)
 		runtime := s._runtime[handle.slot]
 		runtime._handle = handle
+		runtime._output_frames = 0
 		runtime._send_window = i64(s._peer.initial_window_size)
 		runtime._receive_window = i64(s._local_settings._acknowledged.initial_window_size)
 		runtime._receive_held = 0
@@ -2417,6 +2418,7 @@ connection_output_advance :: proc(c: ^Connection, token: Output_Token, n: int) -
 		}
 
 		left -= rest
+		output_entry_note(c._state, entry, -1)
 		done[completed] = { entry.backing, entry._lifetime, entry.related_lifetime }
 		completed += 1
 		entry^ = {}

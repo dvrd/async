@@ -250,6 +250,13 @@ H2_Server :: struct {
 	_handler:     H2_Handler,
 	_user:        rawptr,
 	_requests:    []^H2_Server_Stream,
+	// One past the last slot of _requests in use: the walks over the
+	// requests stop there (h2_server_slots). A request takes the first free
+	// slot, so the slots in use stay at the front.
+	_high:        int,
+	// Requests whose body rate account began (rate_begun), which
+	// h2_server_rate_accounts ticks.
+	_rated:       int,
 	_cursor:      int,
 	// Where the next output pass starts. A stream whose DATA the send pool
 	// refused keeps it: the chunk a written frame gives back is offered there,
@@ -3072,7 +3079,7 @@ h2_server_find :: proc(s: ^H2_Server, handle: http2.Stream_Handle) -> ^H2_Server
 		return nil
 	}
 
-	for st in s._requests {
+	for st in h2_server_slots(s) {
 		if st != nil && st.handle == handle {
 			return st
 		}
@@ -3084,7 +3091,7 @@ h2_server_find :: proc(s: ^H2_Server, handle: http2.Stream_Handle) -> ^H2_Server
 h2_server_has_streams :: proc(owner: rawptr) -> bool {
 	s := cast(^H2_Server)owner
 
-	for st in s._requests {
+	for st in h2_server_slots(s) {
 		if st != nil && !st.request.closed {
 			return true
 		}
@@ -3102,7 +3109,7 @@ h2_server_rated :: proc(owner: rawptr) -> bool {
 	s := cast(^H2_Server)owner
 	d := &s._driver
 
-	for st in s._requests {
+	for st in h2_server_slots(s) {
 		if st == nil || st.request.closed || st.tunnel != nil || st.response_rate < 0 {
 			continue
 		}
@@ -3122,7 +3129,7 @@ h2_server_busy :: proc(owner: rawptr) -> bool {
 	s := cast(^H2_Server)owner
 	d := &s._driver
 
-	for st in s._requests {
+	for st in h2_server_slots(s) {
 		if st == nil || st.request.closed || st.tunnel != nil || st.response_rate < 0 {
 			continue
 		}
@@ -3143,7 +3150,7 @@ h2_server_busy :: proc(owner: rawptr) -> bool {
 }
 
 h2_server_any_request :: proc(s: ^H2_Server) -> bool {
-	for st in s._requests {
+	for st in h2_server_slots(s) {
 		if st != nil {
 			return true
 		}
@@ -3345,6 +3352,7 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 	}
 
 	s._requests[slot] = st
+	s._high = max(s._high, slot + 1)
 	intrinsics.atomic_add_explicit(&s._stats.streams_total, 1, .Relaxed)
 
 	return true
@@ -3760,7 +3768,7 @@ h2_server_tunnel_reason :: proc(st: ^H2_Server_Stream) {
 
 // Closes every open request with a reset: the connection ended.
 h2_server_close_all :: proc(s: ^H2_Server, fallback: Error = .Handle_Closed) {
-	for st in s._requests {
+	for st in h2_server_slots(s) {
 		if st != nil && !st.request.closed {
 			if t := st.tunnel; t != nil && t.closed && !t.remote_reset && !t.reset_sent {
 				// The tunnel ended both ways in this pass, before
@@ -3784,13 +3792,22 @@ h2_server_close_all :: proc(s: ^H2_Server, fallback: Error = .Handle_Closed) {
 	}
 }
 
+// The slots of _requests that may be in use.
+h2_server_slots :: proc(s: ^H2_Server) -> []^H2_Server_Stream {
+	return s._requests[:s._high]
+}
+
 // Frees a request's resources and its slot (Saba h2_request_release
 // 1497-1524). The handler is not called again.
 h2_server_release :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
-	for &slot in s._requests {
+	for &slot in h2_server_slots(s) {
 		if slot == st {
 			slot = nil
 		}
+	}
+
+	for s._high > 0 && s._requests[s._high - 1] == nil {
+		s._high -= 1
 	}
 
 	h2_driver_remember(&s._driver, st.handle)
@@ -3799,6 +3816,10 @@ h2_server_release :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 
 h2_server_free_stream :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	d := &s._driver
+
+	if st.rate_begun {
+		s._rated -= 1
+	}
 
 	if st.deferred_begun {
 		deferred_destroy(&st.deferred)
@@ -3830,7 +3851,7 @@ h2_server_free_stream :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 // Calls the handlers of requests that changed (round robin over the slots).
 h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 	progress := false
-	count := len(s._requests)
+	count := s._high
 
 	if count == 0 {
 		return false
@@ -3939,7 +3960,7 @@ h2_server_tunnel_closed_step :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 	d := &s._driver
 	progress := false
-	count := len(s._requests)
+	count := s._high
 
 	if count == 0 {
 		return false
@@ -4654,7 +4675,7 @@ h2_server_next_deadline :: proc(s: ^H2_Server) -> Deadline {
 		wake = h2_earlier(wake, s._aged_at)
 	}
 
-	for st in s._requests {
+	for st in h2_server_slots(s) {
 		if st != nil && !st.request.closed {
 			wake = h2_earlier(wake, st.deadline)
 			wake = h2_earlier(wake, st.rate_check)
@@ -4678,7 +4699,11 @@ h2_server_rate_accounts :: proc(s: ^H2_Server, skip: bool) {
 		http.rate_tick(&d.output, now, d.output.waiting)
 	}
 
-	for st in s._requests {
+	if s._rated == 0 {
+		return
+	}
+
+	for st in h2_server_slots(s) {
 		if st == nil || !st.rate_begun {
 			continue
 		}
@@ -4714,6 +4739,7 @@ h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 
 	if !st.rate_begun {
 		st.rate_begun = true
+		s._rated += 1
 		http.rate_begin(&st.rate, rate, config.body_rate_grace)
 	}
 
@@ -4756,7 +4782,7 @@ h2_server_body_rate :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool {
 
 h2_server_publish_stats :: proc(s: ^H2_Server) {
 	open: u64
-	for st in s._requests {
+	for st in h2_server_slots(s) {
 		if st != nil {
 			open += 1
 		}

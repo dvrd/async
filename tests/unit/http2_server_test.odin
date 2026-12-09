@@ -330,6 +330,7 @@ h2_server_reports_a_reset_tunnel_as_peer_reset :: proc(t: ^testing.T) {
 	st.handle = {stream_id = 1}
 	requests := [1]^H2_Server_Stream{st}
 	s._requests = requests[:]
+	s._high = len(s._requests)
 	state := new(H2_Tunnel_State)
 	defer free(state)
 	state.driver, state.handle, state.owner = d, st.handle, st
@@ -369,6 +370,7 @@ h2_server_reports_the_engines_own_reset_by_its_cause :: proc(t: ^testing.T) {
 		st.handle = {stream_id = 1}
 		requests := [1]^H2_Server_Stream{st}
 		s._requests = requests[:]
+		s._high = len(s._requests)
 		view := http2.Event_View {
 			payload = http2.Reset_Event{stream = st.handle, wire_stream_id = 1, code = sample.code, remote = sample.remote},
 		}
@@ -1134,6 +1136,7 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 		streams[i] = st
 	}
 	s._requests = streams
+	s._high = len(s._requests)
 
 	first: [STREAMS]int
 	for &f in first {
@@ -1230,6 +1233,7 @@ h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
 		st.request.allocator = budget.allocator(binding)
 		requests := [1]^H2_Server_Stream{st}
 		s._requests = requests[:]
+		s._high = len(s._requests)
 
 		trailers := []http.Header{{"x-checksum", "a value longer than the sixteen bytes the scope allows"}}
 		p.error = h2_respond_trailers(&s, {_handle = st.handle}, trailers)
@@ -1542,6 +1546,7 @@ h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
 	st.request.method = "HEAD"
 	streams := []^H2_Server_Stream{st}
 	s._requests = streams
+	s._high = len(s._requests)
 
 	for _ in 0 ..< 40 {
 		h2_server_outputs(s)
@@ -1682,6 +1687,7 @@ h2_host_cancelled_case :: proc(t: ^testing.T, failed: bool) {
 		st.input.end = true
 		st.request.method = "GET"
 		s._requests = []^H2_Server_Stream{st}
+		s._high = len(s._requests)
 		h2_server_outputs(s)
 		testing.expectf(t, st.request.closed && st.request.reset, "failed %v: the stream was reset", failed)
 		want: Error = .Host_Cancelled
@@ -1710,6 +1716,7 @@ h2_server_open_answers_a_plain_connect_501 :: proc(t: ^testing.T) {
 		s._config.max_request_body_bytes = 1 << 20
 		slots := [1]^H2_Server_Stream{}
 		s._requests = slots[:]
+		s._high = len(s._requests)
 		fields := []hpack.Field{{":method", "CONNECT", false}, {":authority", "example.com:443", false}}
 		event := http2.Headers_Event {
 			stream  = {stream_id = 1},
@@ -1752,6 +1759,7 @@ h2_server_answers_oversized_trailers_431_before_the_head :: proc(t: ^testing.T) 
 	s._config.max_request_body_bytes = 1 << 20
 	slots := [1]^H2_Server_Stream{}
 	s._requests = slots[:]
+	s._high = len(s._requests)
 	fields := []hpack.Field{{":method", "POST", false}, {":path", "/", false}}
 	event := http2.Headers_Event {
 		stream  = {stream_id = 1},
@@ -1791,6 +1799,7 @@ h2_server_open_drops_the_length_of_an_oversized_head :: proc(t: ^testing.T) {
 		s._config.max_request_body_bytes = 1 << 20
 		slots := [1]^H2_Server_Stream{}
 		s._requests = slots[:]
+		s._high = len(s._requests)
 		fields := []hpack.Field{{":method", "POST", false}, {":path", "/", false}}
 		event := http2.Headers_Event {
 			stream    = {stream_id = 1},
@@ -1912,6 +1921,7 @@ h2_one_init :: proc(o: ^H2_One, block: []u8, ended: bool, settings: []u8 = nil) 
 	o.st.input.end = ended
 	o.st.request.method = "GET"
 	s._requests = make([]^H2_Server_Stream, 1, heap)
+	s._high = len(s._requests)
 	s._requests[0] = o.st
 }
 
@@ -2240,4 +2250,33 @@ h2_limits_send_pool_holds_one_chunk :: proc(t: ^testing.T) {
 		limits.retained_body_bytes = bytes
 		testing.expectf(t, !h2_limits_send_pool_valid(limits), "%d bytes hold no chunk", bytes)
 	}
+}
+
+// The walks over a server's requests stop at the last slot in use, which
+// falls back over the free slots below it as requests are released, and the
+// rate accounts count the requests whose body rate began.
+@(test)
+h2_server_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
+	s := new(H2_Server)
+	defer free(s)
+	slots: [4]^H2_Server_Stream
+	s._requests = slots[:]
+	s._high = len(s._requests)
+	s._driver.allocator = context.allocator
+	for i in 0 ..< 3 {
+		s._requests[i] = new(H2_Server_Stream)
+	}
+	s._high = 3
+	s._requests[1].rate_begun = true
+	s._rated = 1
+	testing.expect_value(t, len(h2_server_slots(s)), 3)
+
+	h2_server_release(s, s._requests[2])
+	testing.expect_value(t, len(h2_server_slots(s)), 2)
+	h2_server_release(s, s._requests[0])
+	testing.expect_value(t, len(h2_server_slots(s)), 2)
+	testing.expect_value(t, s._rated, 1)
+	h2_server_release(s, s._requests[1])
+	testing.expect_value(t, len(h2_server_slots(s)), 0)
+	testing.expect_value(t, s._rated, 0)
 }

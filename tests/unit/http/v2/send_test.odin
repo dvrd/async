@@ -726,6 +726,72 @@ h2_stream_output_counts_chunks_and_frames :: proc(t: ^testing.T) {
 	assert(connection_destroy(&c) == nil)
 }
 
+// The frames of a stream in the output queue, counted by a walk of it.
+test_output_walk :: proc(c: ^Connection, handle: Stream_Handle) -> int {
+	output := &c._state._output
+	frames := 0
+
+	for i in 0 ..< output._count {
+		entry := &output._entries[(output._head + i) % len(output._entries)]
+
+		if entry.stream == handle || entry.related_stream == handle {
+			frames += 1
+		}
+	}
+
+	return frames
+}
+
+// connection_stream_output counts a stream's queued frames as they are
+// queued and leave, not by a walk of the queue: the count agrees with a walk
+// while a write takes part of a frame, then the rest, and when a reset drops
+// the stream's DATA and queues its RST_STREAM in their place.
+@(test)
+h2_stream_output_frames_follow_the_queue :: proc(t: ^testing.T) {
+	c: Connection
+	stream := test_gather_start(t, &c, 40000, rt.heap_allocator())
+	source, allocation := owned_send_fixture(40000)
+	assert(allocation)
+	assert(connection_send_data(&c, stream, &source, true) == nil)
+	assert(connection_flush(&c, 1 << 20).error == nil)
+	output, _ := connection_stream_output(&c, stream)
+	testing.expect_value(t, output.frames, 3)
+	testing.expect_value(t, output.frames, test_output_walk(&c, stream))
+
+	// Part of the first frame, then the rest of its header, then its
+	// payload: it stays queued, and counted, until its last octet went.
+	view, borrowed := connection_output_front(&c)
+	assert(borrowed && len(view.bytes) == FRAME_HEADER_SIZE)
+	assert(connection_output_advance(&c, view.token, 4) == nil)
+	output, _ = connection_stream_output(&c, stream)
+	testing.expect_value(t, output.frames, 3)
+	testing.expect_value(t, output.frames, test_output_walk(&c, stream))
+	for want in ([?]int{3, 2}) {
+		view, borrowed = connection_output_front(&c)
+		assert(borrowed)
+		assert(connection_output_advance(&c, view.token, len(view.bytes)) == nil)
+		output, _ = connection_stream_output(&c, stream)
+		testing.expect_value(t, output.frames, want)
+		testing.expect_value(t, output.frames, test_output_walk(&c, stream))
+	}
+
+	assert(connection_reset(&c, stream) == nil)
+	known: bool
+	output, known = connection_stream_output(&c, stream)
+	if known {
+		testing.expect_value(t, output.frames, test_output_walk(&c, stream))
+	}
+	pending, _ := connection_stream_output_pending(&c, stream)
+	testing.expect_value(t, pending, known && test_output_walk(&c, stream) > 0)
+
+	tape := new(Test_Send_Tape, rt.heap_allocator())
+	defer free(tape, rt.heap_allocator())
+	test_gather_output(t, &c, tape, {0})
+	output, known = connection_stream_output(&c, stream)
+	testing.expect(t, !known || output.frames == 0, "frames left once all was written")
+	assert(connection_destroy(&c) == nil)
+}
+
 owned_send_fixture :: proc(n: int) -> (owned.Chunk, bool) {
 	chunk, error := owned.allocate(n, rt.heap_allocator())
 

@@ -77,6 +77,9 @@ Stream_Runtime :: struct {
 	// Received DATA the application has not read.
 	_receive_buffer:                 Receive_Buffer,
 	_send_message, _receive_message: Message_State,
+	// This stream's frames in the output queue (output_entry_note), which
+	// connection_stream_output reports without a walk of the queue.
+	_output_frames:                  int,
 }
 
 Connection_Stats :: struct {

@@ -3447,6 +3447,7 @@ internal	h2_server_resources	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> 
 internal	h2_server_resume	proc	proc(s: ^H2_Server) -> Resume_Result
 internal	h2_server_run_handlers	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_shutdown	proc	proc(s: ^H2_Server, deadline: Deadline)
+internal	h2_server_slots	proc	proc(s: ^H2_Server) -> []^H2_Server_Stream
 internal	h2_server_stats	proc	proc(s: ^H2_Server) -> H2_Server_Stats
 internal	h2_server_stream	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> (^H2_Server_Stream, Error)
 internal	h2_server_stream_deadline	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Deadline

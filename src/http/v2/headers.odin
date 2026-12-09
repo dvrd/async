@@ -536,6 +536,7 @@ promise_receive_input :: proc(
 
 	runtime := s._runtime[child.slot]
 	runtime._handle = child
+	runtime._output_frames = 0
 	runtime._promise = {
 		parent = parent,
 	}
@@ -1057,6 +1058,8 @@ promise_send :: proc(
 	assert(admission == nil && child.stream_id == id)
 	target := s._runtime[child.slot]
 	target._handle = child
+	// The PUSH_PROMISE, published below, counts for it.
+	target._output_frames = 0
 	target._lifetime = cleanup.base
 	cleanup.base = nil
 	target._lifecycle.retirement = cleanup.witness

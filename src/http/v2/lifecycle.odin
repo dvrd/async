@@ -414,6 +414,7 @@ lifecycle_rst_enqueue :: proc(
 	at := (s._output._head + s._output._count - 1) % len(s._output._entries)
 	s._output._entries[at].stream = handle
 	s._output._entries[at]._lifetime = reference
+	output_entry_note(s, &s._output._entries[at], 1)
 	return {}
 }
 
@@ -1332,6 +1333,7 @@ lifecycle_abort_output :: proc(s: ^Connection_State) -> Receive_Step {
 	}
 
 	entry := output._entries[output._head]
+	output_entry_note(s, &entry, -1)
 	output._entries[output._head] = {}
 	output._head = (output._head + 1) % len(output._entries)
 	output._count -= 1
