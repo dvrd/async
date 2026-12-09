@@ -33,7 +33,18 @@ import "core:time"
 import "budget"
 import http_api "http"
 import owned_api "owned"
+import rt "runtime"
 import tls_api "tls"
+
+// The Date field cache of the worker thread that runs a server's connections.
+@(thread_local)
+server_date_cache: HTTP_Date_Cache
+
+// Writes the current Date field (http.DATE_LENGTH bytes) into dst and returns
+// it: a clock read through the vDSO, and a format once a second per thread.
+server_date :: proc(dst: []u8) -> string {
+	return http_api.date_cached(dst, &server_date_cache, rt.clock_wall())
+}
 
 // The protocols the server and the client speak.
 Protocol :: enum {
@@ -1946,7 +1957,7 @@ server_h3_handshake_admit :: proc(user: rawptr) -> bool {
 	sync.lock(&s._mutex)
 	defer sync.unlock(&s._mutex)
 	if s._handshakes >= cap {
-		victim := server_handshake_victim(s, time.tick_now())
+		victim := server_handshake_victim(s, rt.clock_tick())
 
 		if victim == nil {
 			return false
@@ -2029,7 +2040,7 @@ server_handshake_waits :: proc(conn: ^Server_Connection) {
 	sync.lock(&s._mutex)
 	if !conn.waited {
 		conn.waited = true
-		conn.waited_since = time.tick_now()
+		conn.waited_since = rt.clock_tick()
 	}
 
 	sync.unlock(&s._mutex)
@@ -2093,7 +2104,7 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 
 	if !full && secure && cap != SERVER_HANDSHAKES_OFF {
 		if s._handshakes >= cap {
-			if victim := server_handshake_victim(s, time.tick_now()); victim != nil {
+			if victim := server_handshake_victim(s, rt.clock_tick()); victim != nil {
 				server_handshake_evict(s, victim)
 				handshake = true
 			} else {

@@ -7,6 +7,7 @@ package async_runtime
 
 import "core:net"
 import "core:testing"
+import "core:time"
 
 @(test)
 unsupported_backend_rejects_every_kernel_operation_without_state :: proc(t: ^testing.T) {
@@ -39,4 +40,20 @@ unsupported_backend_rejects_every_kernel_operation_without_state :: proc(t: ^tes
 	testing.expect_value(t, probe_error, Error(General_Error.Unsupported_Operation))
 	// No reactor, no descriptor to mark: the call succeeds without effect.
 	testing.expect_value(t, set_close_on_exec(net.TCP_Socket(0)), nil)
+}
+
+// clock_tick reads time.tick_now's clock, and clock_wall time.now's: a
+// reading of one falls between two readings of the other.
+@(test)
+clocks_read_the_clocks_of_core_time :: proc(t: ^testing.T) {
+	before := time.tick_now()
+	tick := clock_tick()
+	after := time.tick_now()
+	testing.expect(t, time.tick_diff(before, tick) >= 0)
+	testing.expect(t, time.tick_diff(tick, after) >= 0)
+	earlier := time.now()
+	wall := clock_wall()
+	later := time.now()
+	testing.expect(t, time.diff(earlier, wall) >= 0)
+	testing.expect(t, time.diff(wall, later) >= 0)
 }

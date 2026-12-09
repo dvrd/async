@@ -5,6 +5,23 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import http_api "http"
+
+// server_date is the IMF-fixdate of the current second.
+@(test)
+server_date_is_the_current_second :: proc(t: ^testing.T) {
+	before := time.now()
+	buffer: [http_api.DATE_LENGTH]u8
+	got := server_date(buffer[:])
+	after := time.now()
+	early, late: [http_api.DATE_LENGTH]u8
+	testing.expect(
+		t,
+		got == http_api.date_format(early[:], before) ||
+		got == http_api.date_format(late[:], after),
+		got,
+	)
+}
 
 // A handler gets the server's coding limit, and none when the server turned
 // it off (a negative max_encoders) or the request has no server.

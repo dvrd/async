@@ -832,7 +832,7 @@ deadline_to_tick :: proc(r: ^Runtime, d: Deadline) -> time.Tick {
 		return {}
 	}
 
-	now := time.tick_now()
+	now := rt.clock_tick()
 
 	if r == nil || d.epoch != r.epoch {
 		return time.tick_add(now, -time.Nanosecond)
@@ -855,7 +855,7 @@ deadline_to_time :: proc(r: ^Runtime, d: Deadline) -> time.Time {
 		return {}
 	}
 
-	now := time.now()
+	now := rt.clock_wall()
 
 	if r == nil || d.epoch != r.epoch {
 		return time.time_add(now, -time.Nanosecond)
@@ -875,7 +875,7 @@ deadline_from_tick :: proc(r: ^Runtime, t: time.Tick) -> Deadline {
 		return {}
 	}
 
-	now := time.tick_now()
+	now := rt.clock_tick()
 	at := i128(deadline_after(r, 0).at) + i128(t._nsec) - i128(now._nsec)
 
 	return { at = i64(clamp(at, 1, i128(max(i64)))), epoch = r.epoch }
@@ -888,7 +888,7 @@ deadline_from_time :: proc(r: ^Runtime, t: time.Time) -> Deadline {
 		return {}
 	}
 
-	now := time.now()
+	now := rt.clock_wall()
 	at :=
 		i128(deadline_after(r, 0).at) +
 		i128(time.time_to_unix_nano(t)) -

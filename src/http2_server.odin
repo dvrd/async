@@ -4430,7 +4430,7 @@ h2_response_fields :: proc(
 			return nil, false
 		}
 
-		text := http.date_format(names[used:], time.now())
+		text := server_date(names[used:])
 		used += len(text)
 		fields[count] = { "date", text, false }
 		count += 1

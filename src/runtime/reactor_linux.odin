@@ -3,9 +3,30 @@ package async_runtime
 
 import "core:net"
 import linux "core:sys/linux"
+import "core:sys/posix"
 import "core:time"
 
 _Platform_Error :: linux.Errno
+
+// The clock of time.tick_now, which core:sys/posix does not name.
+CLOCK_MONOTONIC_RAW :: posix.Clock(4)
+
+// clock_tick reads the clock time.tick_now reads. time.tick_now and time.now
+// make a system call on Linux; the C library's clock_gettime reads the vDSO.
+clock_tick :: proc "contextless" () -> time.Tick {
+	t: posix.timespec
+	posix.clock_gettime(CLOCK_MONOTONIC_RAW, &t)
+
+	return { _nsec = i64(t.tv_sec) * 1e9 + i64(t.tv_nsec) }
+}
+
+// clock_wall is time.now through the vDSO, as clock_tick is time.tick_now.
+clock_wall :: proc "contextless" () -> time.Time {
+	t: posix.timespec
+	posix.clock_gettime(.REALTIME, &t)
+
+	return { _nsec = i64(t.tv_sec) * 1e9 + i64(t.tv_nsec) }
+}
 
 reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 	fd, err := linux.epoll_create1({ .FDCLOEXEC })

@@ -147,7 +147,7 @@ connection_init_executor :: proc(
 		_runtime = r,
 		_task    = task,
 		_anchor  = now,
-		_wall    = time.now(),
+		_wall    = rt.clock_wall(),
 		_budget  = budget,
 	}
 
@@ -314,7 +314,7 @@ connection_wall_budget :: proc(s: ^Connection_Executor) -> time.Time {
 // net.async_write take. Zero when there is no budget. Outside the owning task
 // this is a fault and the result is already expired.
 connection_tick_budget :: proc(s: ^Connection_Executor) -> time.Tick {
-	now := time.tick_now()
+	now := rt.clock_tick()
 
 	if !connection_owns_executor(s) {
 		connection_raise(s, .Wrong_Owner)
@@ -429,7 +429,7 @@ connection_submit :: proc(
 		at = rt.deadline_after(s._executor._runtime, 0).at,
 	}
 
-	sample.tick = time.tick_now()
+	sample.tick = rt.clock_tick()
 	channel^ = {
 		op       = op,
 		buffer   = buffer,

@@ -17,7 +17,7 @@ deadline_growth_profile :: proc(t: ^testing.T) {
 					slot := &r.reactor.slots[(cap - 1) * i / max(active - 1, 1)]
 					slot.task = &task
 					assert(
-						reactor_wait_locked(&r.reactor, slot, .Read, reactor_now(&r.reactor) + i64(time.Hour)) ==
+						reactor_wait_locked(&r.reactor, slot, .Read, reactor_now(&r.reactor) + i64(time.Hour), 0) ==
 						.Pending,
 					)
 				}
@@ -64,7 +64,7 @@ deadline_growth_profile :: proc(t: ^testing.T) {
         for &sample in samples {
             began:=time.tick_now()
             for _ in 0..<256 {
-                assert(reactor_wait_locked(&r.reactor,slot,.Read,future)==.Pending)
+                assert(reactor_wait_locked(&r.reactor,slot,.Read,future,0)==.Pending)
                 clear_wait_locked(&r.reactor,slot)
             }
             sample=i64(time.tick_since(began))/256

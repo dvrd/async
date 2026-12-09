@@ -971,3 +971,29 @@ date_format :: proc(dst: []u8, t: time.Time) -> string {
 
 	return string(dst[:DATE_LENGTH])
 }
+
+// One thread's Date field: the IMF-fixdate of the second it was formatted for.
+Date_Cache :: struct {
+	second: i64,
+	text:   [DATE_LENGTH]u8,
+}
+
+// Writes t as an IMF-fixdate into dst and returns it, as date_format does, but
+// formats it into cache only when t falls in another second than the cached
+// one: a server stamps every response, and the field changes once a second.
+date_cached :: proc(dst: []u8, cache: ^Date_Cache, t: time.Time) -> string {
+	if len(dst) < DATE_LENGTH {
+		return ""
+	}
+
+	second := time.to_unix_seconds(t)
+
+	if cache.text[0] == 0 || cache.second != second {
+		date_format(cache.text[:], t)
+		cache.second = second
+	}
+
+	copy(dst, cache.text[:])
+
+	return string(dst[:DATE_LENGTH])
+}

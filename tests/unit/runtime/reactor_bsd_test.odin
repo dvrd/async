@@ -32,3 +32,19 @@ kqueue_interrupt_ends_a_wait_without_reporting_an_event :: proc(t: ^testing.T) {
 	reactor_kernel_destroy(&r)
 	testing.expect_value(t, r.kernel, i32(-1))
 }
+
+// clock_tick reads time.tick_now's clock, and clock_wall time.now's: a
+// reading of one falls between two readings of the other.
+@(test)
+clocks_read_the_clocks_of_core_time :: proc(t: ^testing.T) {
+	before := time.tick_now()
+	tick := clock_tick()
+	after := time.tick_now()
+	testing.expect(t, time.tick_diff(before, tick) >= 0)
+	testing.expect(t, time.tick_diff(tick, after) >= 0)
+	earlier := time.now()
+	wall := clock_wall()
+	later := time.now()
+	testing.expect(t, time.diff(earlier, wall) >= 0)
+	testing.expect(t, time.diff(wall, later) >= 0)
+}

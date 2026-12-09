@@ -319,6 +319,32 @@ date_format_writes_imf_fixdate :: proc(t: ^testing.T) {
 	testing.expect_value(t, date_format(short[:], time.unix(0, 0)), "")
 }
 
+// date_cached formats once per second: a later time in the same second gets
+// the cached text, one in another second (earlier too) its own, and the
+// epoch's second is no empty cache.
+@(test)
+date_cached_formats_once_per_second :: proc(t: ^testing.T) {
+	cache: Date_Cache
+	buffer: [DATE_LENGTH]u8
+	testing.expect_value(
+		t,
+		date_cached(buffer[:], &cache, time.unix(0, 0)),
+		"Thu, 01 Jan 1970 00:00:00 GMT",
+	)
+	got := date_cached(buffer[:], &cache, time.unix(784111777, 0))
+	testing.expect_value(t, got, "Sun, 06 Nov 1994 08:49:37 GMT")
+	// A cache formatted for this second is what the next call copies.
+	cache.text[0] = 'X'
+	got = date_cached(buffer[:], &cache, time.unix(784111777, 999_999_999))
+	testing.expect_value(t, got, "Xun, 06 Nov 1994 08:49:37 GMT")
+	got = date_cached(buffer[:], &cache, time.unix(784111778, 0))
+	testing.expect_value(t, got, "Sun, 06 Nov 1994 08:49:38 GMT")
+	got = date_cached(buffer[:], &cache, time.unix(784111777, 0))
+	testing.expect_value(t, got, "Sun, 06 Nov 1994 08:49:37 GMT")
+	short: [DATE_LENGTH - 1]u8
+	testing.expect_value(t, date_cached(short[:], &cache, time.unix(0, 0)), "")
+}
+
 // No content in a 1xx, 204 or 205 response (RFC 9110 sections 8.6 and
 // 15.3.6): a positive declared length is refused; zero and unknown pass.
 @(test)

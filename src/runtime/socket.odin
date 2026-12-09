@@ -192,6 +192,7 @@ operation_socket :: proc(
 		return {}, .Handle_Closed
 	}
 
+	now := reactor_now(&r.reactor) if deadline.epoch != 0 else 0
 	sync.lock(&r.reactor.mu)
 	defer sync.unlock(&r.reactor.mu)
 	slot, err := owned_socket_locked(socket, kind)
@@ -205,7 +206,7 @@ operation_socket :: proc(
 		return {}, .Invalid_Config
 	}
 
-	if deadline.epoch != 0 && reactor_now(&r.reactor) >= deadline.at {
+	if deadline.epoch != 0 && now >= deadline.at {
 		// This reports the expiry the reactor recorded for the wait, so
 		// consume it: left set, the next operation would time out as well.
 		slot.expired -= { direction }
@@ -221,11 +222,12 @@ operation_socket :: proc(
 
 wait_socket :: proc(socket: Socket, direction: Direction, deadline: Deadline) -> Error {
 	r := socket._runtime
+	now := reactor_now(&r.reactor) if deadline.at > 0 else 0
 	sync.lock(&r.reactor.mu)
 	slot, _, err := lookup_socket_locked(socket)
 
 	if err == nil {
-		err = reactor_wait_locked(&r.reactor, slot, direction, deadline.at)
+		err = reactor_wait_locked(&r.reactor, slot, direction, deadline.at, now)
 	}
 
 	if err == .Pending {
@@ -646,11 +648,12 @@ finish_connect :: proc(connecting: Connecting_Socket, deadline: Deadline = {}) -
 		}
 
 		if connected {
+			now := reactor_now(&r.reactor)
 			sync.lock(&r.reactor.mu)
 			slot, lookup_error := owned_socket_locked(socket, .Connecting)
 
 			if lookup_error == nil {
-				if selected.epoch != 0 && reactor_now(&r.reactor) >= selected.at {
+				if selected.epoch != 0 && now >= selected.at {
 					lookup_error = .Deadline_Exceeded
 				} else {
 					slot.kind = .Stream
@@ -1152,6 +1155,7 @@ wait_directions :: proc(
 		return .Invalid_Config
 	}
 
+	now := reactor_now(&r.reactor) if deadline.epoch != 0 else 0
 	sync.lock(&r.reactor.mu)
 	// A cancelled task may wait with a deadline: its teardown waits, bounded,
 	// instead of yielding until the socket settles.
@@ -1167,7 +1171,7 @@ wait_directions :: proc(
 			directions += { .Write }
 		}
 
-		if deadline.epoch != 0 && deadline.at <= reactor_now(&r.reactor) {
+		if deadline.epoch != 0 && deadline.at <= now {
 			// As in operation_socket: this Timeout consumes the recorded expiry.
 			slot.expired -= directions
 			error = .Deadline_Exceeded

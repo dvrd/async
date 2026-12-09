@@ -2419,6 +2419,10 @@ internal	HTTP_Alt_Svc.max_age	field	u32
 internal	HTTP_Alt_Svc.persist	field	bool
 internal	HTTP_DEFAULT_MAX_BODY_SIZE	alias	http_api.DEFAULT_MAX_BODY_SIZE
 internal	HTTP_DEFAULT_MAX_BODY_SIZE	target	untyped integer
+internal	HTTP_Date_Cache	alias	http_api.Date_Cache
+internal	HTTP_Date_Cache	target	struct
+internal	HTTP_Date_Cache.second	field	i64
+internal	HTTP_Date_Cache.text	field	[DATE_LENGTH]u8
 internal	HTTP_MAX_BODY_SIZE	alias	http_api.MAX_BODY_SIZE
 internal	HTTP_MAX_BODY_SIZE	target	untyped integer
 internal	HTTP_MAX_HEADERS	alias	http_api.MAX_HEADERS
@@ -3738,6 +3742,8 @@ internal	server_connection_resume	proc	proc(data: rawptr) -> Resume_Result
 internal	server_connection_serve	proc	proc(conn: ^Server_Connection) -> Resume_Result
 internal	server_connection_shed	proc	proc(conn: ^Server_Connection)
 internal	server_connection_shutdown	proc	proc(conn: ^Server_Connection)
+internal	server_date	proc	proc(dst: []u8) -> string
+internal	server_date_cache	var	HTTP_Date_Cache
 internal	server_drain	proc	proc(s: ^Server)
 internal	server_exchange_error	proc	proc(error: Error) -> Error
 internal	server_h1_abandon	proc	proc(conn: ^Server_Connection)

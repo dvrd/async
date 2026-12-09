@@ -13,6 +13,16 @@ _Platform_Error :: enum i32 {
 	NONE,
 }
 
+// clock_tick is time.tick_now (the Linux backend reads it through the vDSO).
+clock_tick :: proc "contextless" () -> time.Tick {
+	return time.tick_now()
+}
+
+// clock_wall is time.now, as clock_tick is time.tick_now.
+clock_wall :: proc "contextless" () -> time.Time {
+	return time.now()
+}
+
 reactor_kernel_init :: proc(_: ^Reactor) -> Error {
 	return .Unsupported_Operation
 }

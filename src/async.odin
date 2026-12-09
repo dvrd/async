@@ -290,6 +290,7 @@ HTTP_URL :: http_api.URL
 HTTP_Error :: http_api.HTTP_Error
 HTTP_Parse_Error :: http_api.Error
 HTTP_Response_Head :: http_api.Response_Head
+HTTP_Date_Cache :: http_api.Date_Cache
 http_url_parse :: http_api.url_parse
 http_url_is_websocket :: http_api.url_is_websocket
 HTTP_MAX_HEADER_SIZE :: http_api.MAX_HEADER_SIZE

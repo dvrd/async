@@ -494,7 +494,7 @@ offload_stats :: proc(p: ^Offload_Pool) -> Offload_Stats {
 }
 
 offload_expired :: proc(deadline: time.Tick) -> bool {
-	return deadline != (time.Tick{}) && time.tick_diff(time.tick_now(), deadline) <= 0
+	return deadline != (time.Tick{}) && time.tick_diff(async_runtime.clock_tick(), deadline) <= 0
 }
 
 offload_worker_loop :: proc(p: ^Offload_Pool) {

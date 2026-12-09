@@ -735,7 +735,7 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 
 	interim := h1_continue_rest(c)
 	date_buffer: [http.DATE_LENGTH]u8
-	date := http.date_format(date_buffer[:], time.now())
+	date := server_date(date_buffer[:])
 
 	if unframed {
 		// No chunked framing for HTTP/1.0: the close ends the body.
@@ -1985,7 +1985,7 @@ h1_answer :: proc(c: ^H1_Server, status: http.HTTP_Status, error: Error, failure
 
 	interim := h1_continue_rest(c)
 	date_buffer: [http.DATE_LENGTH]u8
-	date := http.date_format(date_buffer[:], time.now())
+	date := server_date(date_buffer[:])
 	n, error := v1.response_head_encode_profile(
 		c._out[len(interim):],
 		{ status = int(status), content_length = 0 },

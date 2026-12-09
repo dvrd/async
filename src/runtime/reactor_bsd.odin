@@ -9,6 +9,17 @@ import "core:time"
 
 _Platform_Error :: posix.Errno
 
+// clock_tick is time.tick_now, which reads the clock without a system call
+// here (the Linux backend reads it through the vDSO).
+clock_tick :: proc "contextless" () -> time.Tick {
+	return time.tick_now()
+}
+
+// clock_wall is time.now, as clock_tick is time.tick_now.
+clock_wall :: proc "contextless" () -> time.Time {
+	return time.now()
+}
+
 when ODIN_OS == .Darwin {
 	KEvent64 :: struct {
 		ident:  u64,

@@ -72,7 +72,7 @@ reactor_init :: proc(
 	r.allocator = allocator
 	r.kernel = -1
 	r.wake_fd = -1
-	r.started = time.tick_now()
+	r.started = clock_tick()
 	if capacity == 0 {
 		return {}
 	}
@@ -122,7 +122,7 @@ reactor_init :: proc(
 }
 
 reactor_now :: proc(r: ^Reactor) -> i64 {
-	return i64(time.tick_since(r.started))
+	return i64(time.tick_diff(r.started, clock_tick()))
 }
 
 // Tokens are slot indices plus one, not pointers: reserve may relocate slots.
@@ -372,18 +372,20 @@ arm_write_locked :: proc(r: ^Reactor, slot: ^Waiter, directions: Directions) -> 
 	return .Pending
 }
 
-// Called with r.mu held. Sticky readiness covers the failure-to-suspend race.
+// Called with r.mu held, now read before it was taken (reactor_now, needed only
+// with a deadline). Sticky readiness covers the failure-to-suspend race.
 reactor_wait_locked :: proc(
 	r: ^Reactor,
 	slot: ^Waiter,
 	direction: Direction,
 	deadline_ns: i64,
+	now: i64,
 ) -> Error {
 	if take_expiry_locked(slot, { direction }, deadline_ns) {
 		return .Deadline_Exceeded
 	}
 
-	if deadline_ns > 0 && reactor_now(r) >= deadline_ns {
+	if deadline_ns > 0 && now >= deadline_ns {
 		return .Deadline_Exceeded
 	}
 
@@ -454,8 +456,8 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 	timeout := time.Duration(-1) if block else time.Duration(0)
 
 	if block {
-		sync.lock(&r.mu)
 		now := reactor_now(r)
+		sync.lock(&r.mu)
 		// At high density, contiguous scans avoid dependent link loads. In this
 		// branch capacity is less than four times active timers, so work still
 		// follows active load rather than the historical capacity peak.
@@ -517,6 +519,7 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 		return
 	}
 
+	now := reactor_now(r)
 	sync.lock(&r.mu)
 	defer sync.unlock(&r.mu)
 	r.poll_until = 0
@@ -557,7 +560,6 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 	}
 
 	sync.unlock(&s.mu)
-	now := reactor_now(r)
 
 	if r.deadline_waiters > len(r.slots) / 4 {
 		for &slot in r.slots {

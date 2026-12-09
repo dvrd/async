@@ -450,26 +450,29 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 	polls := s.driver.poll != nil && !s.dedicated
 
 	if polls {
-		poll_started = time.tick_now()
+		poll_started = clock_tick()
 	}
 
 	for {
-		sync.lock(&s.mu)
 		// Bound time between polls after callbacks return; this does not
 		// preempt a callback, which is what a dedicated poller is for.
-		// CPU-only runtimes never sample this clock.
+		// CPU-only runtimes never sample this clock, and nothing samples it
+		// under the lock.
+		poll_due :=
+			polls &&
+			dispatched > 0 &&
+			(dispatched >= 32 ||
+				time.tick_diff(poll_started, clock_tick()) >= SCHEDULER_POLL_BUDGET)
+		sync.lock(&s.mu)
 		// Set by either poll below: this worker held the poll since it last ran
 		// a task, so workers that looked meanwhile found it taken and parked.
 		polled := false
 
-		if polls &&
-		   !s.polling &&
-		   dispatched > 0 &&
-		   (dispatched >= 32 || time.tick_since(poll_started) >= SCHEDULER_POLL_BUDGET) {
+		if poll_due && !s.polling {
 			poll_locked(s, false)
 			polled = true
 			dispatched = 0
-			poll_started = time.tick_now()
+			poll_started = clock_tick()
 		}
 
 		task := take_ready_locked(s, worker)
@@ -479,7 +482,7 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 				poll_locked(s, true)
 				polled = true
 				dispatched = 0
-				poll_started = time.tick_now()
+				poll_started = clock_tick()
 			} else {
 				s.idle += 1
 				sync.cond_wait(&s.ready_changed, &s.mu)
