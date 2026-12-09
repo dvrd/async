@@ -102,6 +102,9 @@ Fixture :: struct {
 	out_sizes:     [4]int,
 	// Per request: it held a chunk decoder when its head was decoded.
 	decoders:      [4]bool,
+	// Per request: the head deadline when its head was decoded, zero for a
+	// head that never waited.
+	head_deadlines: [4]Deadline,
 	// When the connection finished.
 	begin_error: Error,
 	failure:     http.Error,
@@ -151,6 +154,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 			f.staging_sizes[f.requests] = len(c._staging)
 			f.out_sizes[f.requests] = len(c._out)
 			f.decoders[f.requests] = c._chunk != nil
+			f.head_deadlines[f.requests] = c._head
 		}
 		f.requests += 1
 	}
@@ -547,6 +551,10 @@ h1_server_frames_length_and_keeps_alive :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.paths[1], "/two?x")
 	testing.expect_value(t, f.stats.requests, u64(2))
 	testing.expect_value(t, f.failure, nil)
+	// Heads that arrived whole never waited: head_timeout was not started,
+	// and the clock not read for it.
+	testing.expect_value(t, f.head_deadlines[0], Deadline{})
+	testing.expect_value(t, f.head_deadlines[1], Deadline{})
 }
 
 // RFC 9110 section 2.5: an HTTP/1.2 request is served as HTTP/1.1, keep-alive

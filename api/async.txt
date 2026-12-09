@@ -3220,6 +3220,7 @@ internal	h1_exchange_wire	proc	proc(x: ^H1_Exchange, buffer: []u8) -> (int, Erro
 internal	h1_exchange_write	proc	proc(x: ^H1_Exchange, data: []u8) -> (int, Error)
 internal	h1_failure_cause	proc	proc(error: Error, failure: http.Error, decode: Coding_Decode_Error, refusal: budget.Scope_Error) -> Error
 internal	h1_final_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
+internal	h1_head_deadline	proc	proc(c: ^H1_Server, idle: bool) -> Deadline
 internal	h1_head_not_started	proc	proc(raw: string) -> bool
 internal	h1_head_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
 internal	h1_io_failure	proc	proc(error: Error) -> http.Error
@@ -3745,6 +3746,7 @@ internal	server_connection_shed	proc	proc(conn: ^Server_Connection)
 internal	server_connection_shutdown	proc	proc(conn: ^Server_Connection)
 internal	server_date	proc	proc(dst: []u8) -> string
 internal	server_date_cache	var	HTTP_Date_Cache
+internal	server_date_clock	proc	proc "contextless" () -> time.Time
 internal	server_drain	proc	proc(s: ^Server)
 internal	server_exchange_error	proc	proc(error: Error) -> Error
 internal	server_h1_abandon	proc	proc(conn: ^Server_Connection)

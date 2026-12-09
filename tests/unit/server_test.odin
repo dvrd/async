@@ -7,10 +7,13 @@ import "core:thread"
 import "core:time"
 import http_api "http"
 
-// server_date is the IMF-fixdate of the current second.
+// server_date is the IMF-fixdate of the current second, read from a clock
+// that may lag by a timer tick (server_date_clock): a second that began less
+// than SERVER_DATE_LAG ago may still read as the one before.
 @(test)
 server_date_is_the_current_second :: proc(t: ^testing.T) {
-	before := time.now()
+	SERVER_DATE_LAG :: 50 * time.Millisecond
+	before := time.time_add(time.now(), -SERVER_DATE_LAG)
 	buffer: [http_api.DATE_LENGTH]u8
 	got := server_date(buffer[:])
 	after := time.now()
@@ -21,6 +24,10 @@ server_date_is_the_current_second :: proc(t: ^testing.T) {
 		got == http_api.date_format(late[:], after),
 		got,
 	)
+
+	clock := server_date_clock()
+	testing.expect(t, time.diff(clock, time.now()) >= 0)
+	testing.expect(t, time.diff(clock, time.now()) < SERVER_DATE_LAG)
 }
 
 // A handler gets the server's coding limit, and none when the server turned

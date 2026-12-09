@@ -29,6 +29,7 @@ package async
 import "core:mem"
 import "core:net"
 import "core:sync"
+import "core:sys/posix"
 import "core:time"
 import "budget"
 import http_api "http"
@@ -41,9 +42,27 @@ import tls_api "tls"
 server_date_cache: HTTP_Date_Cache
 
 // Writes the current Date field (http.DATE_LENGTH bytes) into dst and returns
-// it: a clock read through the vDSO, and a format once a second per thread.
+// it: a server_date_clock read, and a format once a second per thread.
 server_date :: proc(dst: []u8) -> string {
-	return http_api.date_cached(dst, &server_date_cache, rt.clock_wall())
+	return http_api.date_cached(dst, &server_date_cache, server_date_clock())
+}
+
+// The wall clock of the Date field. On Linux CLOCK_REALTIME_COARSE through the
+// vDSO: the time of the last timer tick, behind by a few milliseconds at most,
+// read without the hardware counter, which a field of one-second resolution
+// does not need. CLOCK_REALTIME elsewhere.
+server_date_clock :: proc "contextless" () -> time.Time {
+	t: posix.timespec
+	posix.clock_gettime(SERVER_DATE_CLOCK, &t)
+
+	return { _nsec = i64(t.tv_sec) * 1e9 + i64(t.tv_nsec) }
+}
+
+when ODIN_OS == .Linux {
+	// CLOCK_REALTIME_COARSE.
+	SERVER_DATE_CLOCK :: posix.Clock(5)
+} else {
+	SERVER_DATE_CLOCK :: posix.Clock.REALTIME
 }
 
 // The protocols the server and the client speak.

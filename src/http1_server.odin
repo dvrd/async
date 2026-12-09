@@ -1248,26 +1248,25 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		return .Yield, true
 	}
 
-	deadline := c._idle if idle else c._head
-
-	if idle {
-		// An idle connection also closes when max_connection_duration ends.
-		deadline = h2_earlier(deadline, c._aged_at)
-	}
-
+	deadline := h1_head_deadline(c, idle)
 	n, error := stream_read(c._stream, c._input[c._used:], deadline)
 
 	switch error {
 	case nil:
-		if n > 0 && idle && !h1_head_not_started(string(c._input[:c._used + n])) {
-			c._head = deadline_after(c._runtime, c._config.head_timeout)
-		}
-
 		c._used += n
 		intrinsics.atomic_add_explicit(&c._stats.bytes_received, u64(n), .Relaxed)
 		return .Yield, true
 	case .Pending:
-		return h1_server_wait(c, true, false, deadline), false
+		// The idle and head timeouts start when the connection first waits
+		// for them, in the step that ended the request or read the head's
+		// first octets: a head that arrives whole never reads the clock.
+		if idle && c._idle == {} {
+			c._idle = deadline_after(c._runtime, c._config.idle_timeout)
+		} else if !idle && c._head == {} {
+			c._head = deadline_after(c._runtime, c._config.head_timeout)
+		}
+
+		return h1_server_wait(c, true, false, h1_head_deadline(c, idle)), false
 	case .Deadline_Exceeded:
 		if idle {
 			// An idle connection that times out has no request to answer.
@@ -1286,6 +1285,18 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	}
 
 	return h1_server_fail(c, error), false
+}
+
+// The deadline of a read for the next head: idle_timeout (or the end of
+// max_connection_duration, if sooner) while no octet of a request line came,
+// head_timeout after. Zero while the timeout has not started.
+h1_head_deadline :: proc(c: ^H1_Server, idle: bool) -> Deadline {
+	if idle {
+		// An idle connection also closes when max_connection_duration ends.
+		return h2_earlier(c._idle, c._aged_at)
+	}
+
+	return c._head
 }
 
 // Whether raw holds no octet of a request line yet: nothing, or only empty
@@ -1911,10 +1922,8 @@ h1_request_end :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	}
 
 	h1_buffers_shrink(c)
-	c._idle = deadline_after(c._runtime, c._config.idle_timeout)
-	if !h1_head_not_started(string(c._input[:c._used])) {
-		c._head = deadline_after(c._runtime, c._config.head_timeout)
-	}
+	// Taken when the connection first waits (h1_head_step).
+	c._idle, c._head = {}, {}
 
 	return .Yield, true
 }
