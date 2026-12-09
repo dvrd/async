@@ -8,6 +8,7 @@ import "core:time"
 import "core:strings"
 import "http"
 import v1 "http/v1"
+import "owned"
 
 // max_requests counts the requests one connection serves; zero, the
 // default, puts no limit on them.
@@ -521,4 +522,65 @@ h1_buffers_shrink_to_their_start_sizes :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(c._out), H1_OUT_START_BYTES)
 	delete(c._input)
 	delete(c._out)
+}
+
+// h1_response_take puts a chunk's size line behind what c._out still holds,
+// so both leave in one write, but takes nothing while the line does not fit:
+// what c._out holds goes out first. A finishing response with no chunk left
+// gets its last chunk; a chunk of a response that may carry no body is
+// released untaken.
+@(test)
+h1_response_take_frames_the_next_chunk_behind_the_head :: proc(t: ^testing.T) {
+	c := new(H1_Server)
+	defer free(c)
+	c._out = make([]u8, 32)
+	defer delete(c._out)
+	c._chunked, c._body_allowed = true, true
+
+	x: Exchange_Body
+	testing.expect_value(t, exchange_init(&x, .GET), nil)
+	defer exchange_destroy(&x)
+	testing.expect_value(t, exchange_respond(&x, {status = 200, content_length = -1}), nil)
+	chunk, copied := owned.copy_bounded(transmute([]u8)string("hello"), 5)
+	testing.expect_value(t, copied, nil)
+	testing.expect_value(t, exchange_submit(&x, &chunk), Exchange_Submit_Result.Accepted)
+
+	// 20 octets of head still to write leave 12, short of a size line.
+	c._out_at, c._out_used = 4, 20
+	taken, skipped := h1_response_take(c, &x)
+	testing.expect(t, !taken && !skipped, "nothing taken without room for the size line")
+	testing.expect(t, c._view == nil && c._out_used == 20)
+
+	c._out_used = 8
+	taken, skipped = h1_response_take(c, &x)
+	testing.expect(t, taken && !skipped)
+	testing.expect_value(t, string(c._out[8:c._out_used]), "5\r\n")
+	testing.expect_value(t, string(c._view), "hello")
+
+	// The chunk written: released, then the last chunk once it finishes.
+	c._view = nil
+	testing.expect(t, exchange_release_body(&x))
+	testing.expect_value(t, exchange_finish(&x), nil)
+	c._out_at, c._out_used = 0, 0
+	taken, skipped = h1_response_take(c, &x)
+	testing.expect(t, taken && !skipped && c._terminal)
+	testing.expect_value(t, string(c._out[:c._out_used]), "0\r\n\r\n")
+
+	// A HEAD answer carries no body, even from an exchange begun for GET:
+	// its chunk is released, not taken.
+	h := new(H1_Server)
+	defer free(h)
+	h._out = make([]u8, 32)
+	defer delete(h._out)
+	y: Exchange_Body
+	testing.expect_value(t, exchange_init(&y, .GET), nil)
+	defer exchange_destroy(&y)
+	testing.expect_value(t, exchange_respond(&y, {status = 200, content_length = 5}), nil)
+	body, body_copied := owned.copy_bounded(transmute([]u8)string("hello"), 5)
+	testing.expect_value(t, body_copied, nil)
+	testing.expect_value(t, exchange_submit(&y, &body), Exchange_Submit_Result.Accepted)
+	taken, skipped = h1_response_take(h, &y)
+	testing.expect(t, !taken && skipped && h._view == nil)
+	_, queued := exchange_body(&y)
+	testing.expect(t, !queued, "the chunk was released")
 }

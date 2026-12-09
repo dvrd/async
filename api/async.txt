@@ -1398,6 +1398,7 @@ internal	H1_Body_Framing	enum	enum u8
 internal	H1_Body_Framing.None	member	-
 internal	H1_Body_Framing.Length	member	-
 internal	H1_Body_Framing.Chunked	member	-
+internal	H1_CHUNK_LINE_BYTES	const	type_of(len)
 internal	H1_DECODE_STALLS	const	untyped integer
 internal	H1_DEFAULT_HEAD_BYTES	const	type_of(mem.Kilobyte)
 internal	H1_DEFAULT_INFORMATIONAL	const	untyped integer
@@ -1420,6 +1421,7 @@ internal	H1_Exchange_Config.body_idle_timeout	field	time.Duration
 internal	H1_Exchange_Config.allocator	field	mem.Allocator
 internal	H1_HEAD_START_BYTES	const	type_of(mem.Kilobyte)
 internal	H1_Handler	type	#type proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result
+internal	H1_LAST_CHUNK	const	untyped string
 internal	H1_MAX_TIMEOUT	const	type_of(time.Hour)
 internal	H1_OUT_BYTES	const	type_of(HTTP_MAX_HEADER_SIZE)
 internal	H1_OUT_FIXED_BYTES	const	untyped integer
@@ -3240,6 +3242,7 @@ internal	h1_response_expired	proc	proc(c: ^H1_Server) -> (result: Resume_Result,
 internal	h1_response_min_rate	proc	proc(c: ^H1_Server, rate: int) -> Error
 internal	h1_response_pump	proc	proc(c: ^H1_Server) -> (progress: bool, error: Error)
 internal	h1_response_switches	proc	proc(headers: []http.Header) -> bool
+internal	h1_response_take	proc	proc(c: ^H1_Server, x: ^Exchange_Body) -> (taken, skipped: bool)
 internal	h1_server_abort	proc	proc(c: ^H1_Server)
 internal	h1_server_aged	proc	proc(c: ^H1_Server) -> bool
 internal	h1_server_begin	proc	proc(c: ^H1_Server, task: ^Task, stream: ^Stream, config: H1_Server_Config, handler: H1_Handler, user: rawptr) -> Error

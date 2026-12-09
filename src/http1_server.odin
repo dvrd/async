@@ -59,6 +59,10 @@ H1_OUT_FIXED_BYTES :: 256
 // Every error answer, chunk line and terminal chunk fits the start buffer.
 #assert(H1_OUT_START_BYTES >= H1_OUT_FIXED_BYTES)
 #assert(H1_OUT_START_BYTES < H1_OUT_BYTES)
+// A chunk's size line: at most 16 hex digits and its CRLF.
+H1_CHUNK_LINE_BYTES :: 16 + len("\r\n")
+// The last chunk of a chunked response, with the empty trailer section.
+H1_LAST_CHUNK :: "0\r\n\r\n"
 // The default head, body and write timeouts.
 H1_DEFAULT_TIMEOUT :: 5 * time.Second
 // The minimum-rate rule's default (H1_Server_Config.min_transfer_rate): 500
@@ -1671,7 +1675,10 @@ h1_final_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 
 // Writes what the response has: its head, then each body chunk the handler
 // submitted (with chunk framing), then the terminal chunk, and completes the
-// exchange. .Pending: the Stream took no more.
+// exchange. A chunk is taken from the exchange as soon as none is in flight,
+// so the head or the previous chunk's framing still in c._out leaves in the
+// same write as the chunk: a short response is one system call. .Pending: the
+// Stream took no more.
 h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 	if !c._responded || c._response_done || c._exchange == nil {
 		return
@@ -1684,96 +1691,122 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 	h1_transfer_resume(c, &c._write)
 
 	for {
-		if c._out_at < c._out_used {
-			n, written := stream_write(c._stream, c._out[c._out_at:c._out_used], {})
+		if c._view == nil {
+			if c._out_at == c._out_used {
+				c._out_at, c._out_used = 0, 0
+			}
 
-			if n > 0 {
-				c._out_at += n
+			if taken, skipped := h1_response_take(c, x); taken || skipped {
 				progress = true
-				h1_written(c, n)
-			}
-
-			if written != nil {
-				return progress, h1_write_refused(c, written)
-			}
-
-			continue
-		}
-
-		if c._view_at < len(c._view) {
-			n, written := stream_write(c._stream, c._view[c._view_at:], {})
-
-			if n > 0 {
-				c._view_at += n
-				progress = true
-				h1_written(c, n)
-			}
-
-			if written != nil {
-				return progress, h1_write_refused(c, written)
-			}
-
-			if c._view_at == len(c._view) {
-				c._view, c._view_at = nil, 0
-				_ = exchange_release_body(x)
-				if c._chunked {
-					c._out_at, c._out_used = 0, copy(c._out, v1.CRLF)
-				}
-			}
-
-			continue
-		}
-
-		c._out_at, c._out_used = 0, 0
-
-		#partial switch x.state {
-		case .Producing, .Finishing:
-			if data, queued := exchange_body(x); queued {
-				progress = true
-				if !c._body_allowed || len(data) == 0 {
-					// HEAD, 204 and 304 carry no body bytes.
-					_ = exchange_release_body(x)
+				if skipped {
 					continue
 				}
-
-				if c._chunked {
-					size := strconv.write_uint(c._out, u64(len(data)), 16)
-					c._out_used = len(size) + copy(c._out[len(size):], v1.CRLF)
-				}
-
-				c._view, c._view_at = data, 0
-				continue
 			}
-
-			if x.state == .Producing {
-				return
-			}
-
-			if c._chunked && !c._terminal {
-				c._terminal = true
-				c._out_used = copy(c._out, "0\r\n\r\n")
-				continue
-			}
-
-			if failure := exchange_complete(x); failure != nil {
-				// The handler's exchange was not in a state to complete.
-				h1_server_record(c, .Wrong_Phase, nil)
-				return progress, .Wrong_Phase
-			}
-
-			c._response_done = true
-			return true, {}
-		case .Complete:
-			c._response_done = true
-			return true, {}
 		}
 
-		// Cancelled or failed mid-response by the handler: its framing cannot be
-		// finished.
-		reason, _ := x.failure.(HTTP_Error)
-		h1_server_record(c, .Host_Cancelled, reason if reason != .None else .Unexpected_EOF)
-		return progress, .Host_Cancelled
+		out := c._out[c._out_at:c._out_used]
+		view := c._view[c._view_at:]
+
+		if len(out) == 0 && len(view) == 0 {
+			#partial switch x.state {
+			case .Producing:
+				return
+			case .Finishing:
+				// h1_response_take wrote the terminal chunk into an empty
+				// c._out, which always has room for it.
+				assert(!c._chunked || c._terminal)
+				if failure := exchange_complete(x); failure != nil {
+					// The handler's exchange was not in a state to complete.
+					h1_server_record(c, .Wrong_Phase, nil)
+					return progress, .Wrong_Phase
+				}
+
+				c._response_done = true
+				return true, {}
+			case .Complete:
+				c._response_done = true
+				return true, {}
+			}
+
+			// Cancelled or failed mid-response by the handler: its framing
+			// cannot be finished.
+			reason, _ := x.failure.(HTTP_Error)
+			h1_server_record(c, .Host_Cancelled, reason if reason != .None else .Unexpected_EOF)
+			return progress, .Host_Cancelled
+		}
+
+		parts := [2][]u8{ out, view }
+		n, written := stream_write_parts(c._stream, parts[:], {})
+
+		if n > 0 {
+			from_out := min(n, len(out))
+			c._out_at += from_out
+			c._view_at += n - from_out
+			progress = true
+			h1_written(c, n)
+		}
+
+		if c._view != nil && c._view_at == len(c._view) {
+			// The chunk is out whole, and the framing ahead of it with it.
+			assert(c._out_at == c._out_used)
+			c._view, c._view_at = nil, 0
+			_ = exchange_release_body(x)
+			if c._chunked {
+				c._out_at, c._out_used = 0, copy(c._out, v1.CRLF)
+			}
+		}
+
+		if written != nil {
+			return progress, h1_write_refused(c, written)
+		}
 	}
+}
+
+// Takes the exchange's next body chunk when nothing of the body is in flight:
+// its chunk-size line goes into c._out behind what is still unwritten there,
+// and the chunk becomes c._view. A chunk a HEAD, 204 or 304 may not carry, or
+// an empty one, is released at once (skipped). A finishing chunked response
+// with no chunk left gets its terminal chunk. Nothing is taken while c._out
+// lacks room for the framing: what it holds goes out first.
+h1_response_take :: proc(c: ^H1_Server, x: ^Exchange_Body) -> (taken, skipped: bool) {
+	assert(c._view == nil)
+	assert(c._view_at == 0)
+
+	if x.state != .Producing && x.state != .Finishing {
+		return
+	}
+
+	room := len(c._out) - c._out_used
+	data, queued := exchange_body(x)
+
+	if !queued {
+		if x.state == .Finishing && c._chunked && !c._terminal && room >= len(H1_LAST_CHUNK) {
+			c._terminal = true
+			c._out_used += copy(c._out[c._out_used:], H1_LAST_CHUNK)
+			return true, false
+		}
+
+		return
+	}
+
+	if !c._body_allowed || len(data) == 0 {
+		// HEAD, 204 and 304 carry no body bytes.
+		_ = exchange_release_body(x)
+		return false, true
+	}
+
+	if c._chunked {
+		if room < H1_CHUNK_LINE_BYTES {
+			return
+		}
+
+		size := strconv.write_uint(c._out[c._out_used:], u64(len(data)), 16)
+		c._out_used += len(size)
+		c._out_used += copy(c._out[c._out_used:], v1.CRLF)
+	}
+
+	c._view = data
+	return true, false
 }
 
 // Whether a request body the handler has not read to its end may be drained
