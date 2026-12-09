@@ -842,7 +842,7 @@ _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
 
 // The clock as this thread last read it through runtime_now since
 // _worker_clock was cleared (in a callback, or in the reactor's poll), else
-// read now. Only the poll budget uses it: deadlines always read the clock.
+// read now. The poll budget and socket operations (operation_now) use it.
 worker_clock :: proc() -> time.Tick {
 	if _worker_clock == {} {
 		return clock_tick()

@@ -258,7 +258,7 @@ operation_socket :: proc(
 		return {}, .Handle_Closed
 	}
 
-	now := runtime_now(r) if deadline.epoch != 0 else 0
+	now := operation_now(r) if deadline.epoch != 0 else 0
 	interrupt := false
 	defer if interrupt {
 		reactor_interrupt(rx)
@@ -335,7 +335,7 @@ socket_wait :: proc(
 		return .Handle_Closed
 	}
 
-	now := runtime_now(r) if deadline.at > 0 else 0
+	now := operation_now(r) if deadline.at > 0 else 0
 	interrupt := false
 	sync.lock(&rx.mu)
 	settle_read_locked(rx)
@@ -1365,7 +1365,7 @@ wait_directions :: proc(
 		return .Invalid_Config
 	}
 
-	now := runtime_now(r) if deadline.epoch != 0 else 0
+	now := operation_now(r) if deadline.epoch != 0 else 0
 	sync.lock(&rx.mu)
 	settle_read_locked(rx)
 	// A cancelled task may wait with a deadline: its teardown waits, bounded,

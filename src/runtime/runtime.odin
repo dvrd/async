@@ -379,6 +379,19 @@ runtime_now :: proc(r: ^Runtime) -> i64 {
 	return i64(time.tick_diff(r.started, now))
 }
 
+// The clock for a socket operation's deadline: in a callback that read the
+// clock already, that read (worker_clock), so the operations of one request
+// share one clock read. A deadline is then judged late by at most the time
+// since that read, never early, as the reactor's timers wait for the callback
+// to end. Elsewhere it reads the clock.
+operation_now :: proc(r: ^Runtime) -> i64 {
+	if _current_task == nil || _worker_runtime != r || _worker_clock == {} {
+		return runtime_now(r)
+	}
+
+	return i64(time.tick_diff(r.started, _worker_clock))
+}
+
 // The reactor of a registered task's worker, or nil.
 task_reactor :: proc(r: ^Runtime, task: ^Task) -> ^Reactor {
 	w := task_worker(&r.scheduler, task)

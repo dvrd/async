@@ -744,3 +744,28 @@ wait_idle_reports_not_started_before_start :: proc(t: ^testing.T) {
 	defer destroy(&r)
 	testing.expect_value(t, wait_idle(&r), General_Error.Not_Started)
 }
+
+// In a callback a socket operation's deadline is judged by the callback's last
+// clock read; elsewhere, and before the callback read the clock, by a new one.
+@(test)
+operation_now_reuses_the_callbacks_clock_read :: proc(t: ^testing.T) {
+	previous_task, previous_runtime, previous_clock := _current_task, _worker_runtime, _worker_clock
+	defer {
+		_current_task, _worker_runtime, _worker_clock = previous_task, previous_runtime, previous_clock
+	}
+
+	r: Runtime
+	r.started = clock_tick()
+	task: Task
+	_current_task, _worker_runtime = &task, &r
+	_worker_clock = {}
+	first := operation_now(&r)
+	testing.expect(t, _worker_clock != {}, "the first read is a new one")
+	read := _worker_clock
+	time.sleep(time.Millisecond)
+	testing.expect_value(t, operation_now(&r), first)
+	testing.expect_value(t, _worker_clock, read)
+	// Outside a callback every call reads the clock.
+	_current_task = nil
+	testing.expect(t, operation_now(&r) > first)
+}
