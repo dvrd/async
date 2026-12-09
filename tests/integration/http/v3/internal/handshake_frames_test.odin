@@ -68,6 +68,14 @@ grammar_test_live :: proc() -> ^Live {
 
 	return s
 }
+// Frees a connection grammar_test_live made: what the library gives back of
+// a connection (live_release_application, its CRYPTO buffers among them),
+// then its handshake. The test owns and closes its socket.
+grammar_test_live_free :: proc(s: ^Live) {
+	live_release_application(s)
+	quic.handshake_fail(&s.hs)
+	free(s)
+}
 grammar_test_packet :: proc(h: ^quic.Handshake, dst, source, plain, packet: []u8, pn: u64 = 0) -> int {
 	hn, _, he := quic.long_header_encode_v1(
 		packet,
@@ -151,9 +159,8 @@ handshake_empty_four_pn_packet_sends_well_formed_protected_close :: proc(t: ^tes
 		testing.expect_value(t, string(plain[:got]), string(expected[:]))
 		net.close(outbound)
 		quic.handshake_fail(&c.hs)
-		quic.handshake_fail(&s.hs)
+		grammar_test_live_free(s)
 		free(c)
-		free(s)
 	}
 }
 
@@ -197,8 +204,7 @@ handshake_valid_peer_close_stops_before_trailing_bytes_and_never_responds :: pro
 		testing.expect(t, (re == .Timeout || re == .Would_Block) && n <= 0)
 		net.close(outbound)
 		quic.handshake_fail(&c.hs)
-		quic.handshake_fail(&s.hs)
+		grammar_test_live_free(s)
 		free(c)
-		free(s)
 	}
 }
