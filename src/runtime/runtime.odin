@@ -272,6 +272,10 @@ _worker_polling: ^Worker
 @(thread_local)
 _worker_polled: time.Tick
 
+// The last clock read of runtime_now on this thread (worker_clock).
+@(thread_local)
+_worker_clock: time.Tick
+
 init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 	if r.scheduler.initialized {
 		return .Already_Initialized
@@ -369,6 +373,7 @@ init :: proc(r: ^Runtime, config: Config = DEFAULT_CONFIG) -> Error {
 // worker's reactor first (worker_catch_up).
 runtime_now :: proc(r: ^Runtime) -> i64 {
 	now := clock_tick()
+	_worker_clock = now
 	worker_catch_up(r, now)
 
 	return i64(time.tick_diff(r.started, now))

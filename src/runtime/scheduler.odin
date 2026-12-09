@@ -558,18 +558,20 @@ worker_loop :: proc(s: ^Scheduler, w: ^Worker) {
 		// Bound time between polls after callbacks return; this does not
 		// preempt a callback, which is what a dedicated poller is for.
 		// CPU-only runtimes never sample this clock, and nothing samples it
-		// under the lock.
+		// under the lock. The callback's last clock read stands for its end
+		// when it made one (worker_clock).
 		poll_due :=
 			polls &&
 			dispatched > 0 &&
 			(dispatched >= 32 ||
-				time.tick_diff(poll_started, clock_tick()) >= SCHEDULER_POLL_BUDGET)
+				time.tick_diff(poll_started, worker_clock()) >= SCHEDULER_POLL_BUDGET)
 		sync.lock(&w.mu)
 
 		if poll_due {
+			_worker_clock = {}
 			poll_locked(w, false)
 			dispatched = 0
-			poll_started = clock_tick()
+			poll_started = worker_clock()
 			_worker_polled = poll_started
 		}
 
@@ -577,6 +579,8 @@ worker_loop :: proc(s: ^Scheduler, w: ^Worker) {
 
 		for task == nil && !w.stopping {
 			if polls {
+				// The reactor reads its clock before it blocks: this one is
+				// read after the wait.
 				poll_locked(w, true)
 				dispatched = 0
 				poll_started = clock_tick()
@@ -603,6 +607,7 @@ worker_loop :: proc(s: ^Scheduler, w: ^Worker) {
 
 		result := Resume_Result.Done
 		_current_task = task
+		_worker_clock = {}
 		callback := task.resume
 		tearing_down := cancelled(task)
 
@@ -833,6 +838,17 @@ _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
 	s^ = {}
 
 	return .None
+}
+
+// The clock as this thread last read it through runtime_now since
+// _worker_clock was cleared (in a callback, or in the reactor's poll), else
+// read now. Only the poll budget uses it: deadlines always read the clock.
+worker_clock :: proc() -> time.Tick {
+	if _worker_clock == {} {
+		return clock_tick()
+	}
+
+	return _worker_clock
 }
 
 // I/O before timers, for a worker that polls its own reactor: a callback that

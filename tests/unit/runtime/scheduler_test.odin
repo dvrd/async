@@ -858,3 +858,24 @@ shutdown_drains_waiting_tasks_while_every_worker_is_parked :: proc(t: ^testing.T
 	testing.expect_value(t, p.done, len(p.tasks))
 	testing.expect_value(t, destroy(&p.r), nil)
 }
+
+// The poll budget takes the callback's last clock read for its end, and reads
+// the clock only when the callback made none.
+@(test)
+worker_clock_reuses_the_last_clock_read_of_the_callback :: proc(t: ^testing.T) {
+	previous := _worker_clock
+	defer {
+		_worker_clock = previous
+	}
+
+	r: Runtime
+	r.started = clock_tick()
+	_worker_clock = {}
+	before := clock_tick()
+	testing.expect(t, time.tick_diff(before, worker_clock()) >= 0)
+	testing.expect_value(t, _worker_clock, time.Tick{})
+	_ = runtime_now(&r)
+	read := _worker_clock
+	testing.expect(t, read != {})
+	testing.expect_value(t, worker_clock(), read)
+}
