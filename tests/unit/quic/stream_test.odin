@@ -1058,3 +1058,25 @@ window_bitmaps_agree_with_a_byte_model :: proc(t: ^testing.T) {
 		testing.expect_value(t, win_bit(c, b, .Send, .Retry, off), retry[i])
 	}
 }
+
+// A record counts the blocks its rings hold through reserve, advance and
+// clear, and the pool's count agrees.
+@(test)
+record_counts_the_blocks_it_holds :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	pool_small(c, context.allocator)
+	defer pool_release(c)
+	b := new_record(c, 0)
+	testing.expect(t, win_reserve(c, b, .Send, 0, CONNECTION_STREAM_BYTES))
+	testing.expect(t, win_reserve(c, b, .Recv, 0, 1))
+	testing.expect_value(t, b.held[.Send], CONNECTION_STREAM_BYTES / SMALL_BLOCK)
+	testing.expect_value(t, b.held[.Recv], 1)
+	win_advance(c, b, .Send, SMALL_BLOCK)
+	testing.expect_value(t, b.held[.Send], CONNECTION_STREAM_BYTES / SMALL_BLOCK - 1)
+	testing.expect_value(t, c.streams.held[.Send], b.held[.Send])
+	win_clear(c, b, .Send)
+	win_clear(c, b, .Recv)
+	testing.expect(t, b.held == {} && c.streams.held[.Send] == 0 && c.streams.held[.Recv] == 0)
+	release_record(c, b)
+}

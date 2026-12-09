@@ -138,6 +138,8 @@ Buf :: struct {
 	send_base:                                                      u64,
 	// Ring positions of the blocks that hold send_base and recv_base.
 	send_head, recv_head:                                           int,
+	// Blocks the record's rings hold, so win_clear stops at the last one.
+	held:                                                           [Direction]int,
 	// Some retained byte may be marked for retransmission.
 	retry_pending:                                                  bool,
 	// Received bytes held at or above recv_base, in order or not.
@@ -1556,6 +1558,9 @@ find_buf :: proc(c: ^Connection, id: u64) -> ^Buf {
 
 // Releases a record: zero again, and out of the index.
 release_record :: proc(c: ^Connection, buf: ^Buf) {
+	// A released record gives its blocks back first (win_clear).
+	assert(buf.held == {})
+
 	if buf.used {
 		id_index_remove(&c.buf_index, buf.id)
 		slot := u8(buf_index(c, buf))

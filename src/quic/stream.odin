@@ -1609,6 +1609,8 @@ win_reserve :: proc(c: ^Connection, b: ^Buf, d: Direction, lo, hi: u64) -> bool 
 			if ring[slot] == 0 {
 				return false
 			}
+
+			b.held[d] += 1
 		}
 	}
 
@@ -1636,6 +1638,7 @@ win_advance :: proc(c: ^Connection, b: ^Buf, d: Direction, to: u64) {
 		if ring[head^] != 0 {
 			pool_give(p, d, ring[head^])
 			ring[head^] = 0
+			b.held[d] -= 1
 		}
 
 		head^ = (head^ + 1) % len(ring)
@@ -1646,11 +1649,18 @@ win_clear :: proc(c: ^Connection, b: ^Buf, d: Direction) {
 	ring := win_ring(c, b, d)
 
 	for &entry in ring {
+		if b.held[d] == 0 {
+			break
+		}
+
 		if entry != 0 {
 			pool_give(&c.streams, d, entry)
 			entry = 0
+			b.held[d] -= 1
 		}
 	}
+
+	assert(b.held[d] == 0)
 
 	_, head := win_base(b, d)
 	head^ = 0
