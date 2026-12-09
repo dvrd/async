@@ -3979,6 +3979,13 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 		}
 
 		for call in 0 ..< H2_HANDLER_YIELDS {
+			// A deadline the handler sets (a read's, a response's) counts
+			// from its call, never from the pass's start: the handlers
+			// before it may have taken any time.
+			if s._driver.clock != {} {
+				s._driver.clock = deadline_after(s._driver.runtime, 0)
+			}
+
 			result := s._handler(s, &st.request, s._user)
 
 			if result == .Done {

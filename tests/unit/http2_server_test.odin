@@ -2274,6 +2274,37 @@ h2_server_rate_accounts_skip_handler_time :: proc(t: ^testing.T) {
 	}
 }
 
+// A deadline a handler sets within a pass counts from the handler's call, not
+// from the pass's clock: here the pass began a second before the handler ran
+// (as after slow handlers before it), and the handler's one-second deadline
+// still lies a second past the time it was called.
+@(test)
+h2_server_handler_deadlines_count_from_the_call :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], false)
+	defer h2_one_destroy(&o)
+	H2_Clock_Probe :: struct {
+		o:        ^H2_One,
+		deadline: Deadline,
+	}
+	probe := H2_Clock_Probe{o = &o}
+	o.s._user = &probe
+	o.s._handler = proc(s: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result {
+		probe := cast(^H2_Clock_Probe)user
+		probe.deadline = h2_driver_after(&s._driver, time.Second)
+		return .Waiting
+	}
+	d := &o.s._driver
+	d.clock = deadline_after(&o.r, 0)
+	defer d.clock = {}
+	h2_one_advance(&o, time.Second)
+	called := deadline_after(&o.r, time.Second)
+	o.st.dirty = true
+	h2_server_run_handlers(o.s)
+	testing.expectf(t, probe.deadline.at >= called.at, "the deadline came %v early", time.Duration(called.at - probe.deadline.at))
+}
+
 // request_cookies_join writes the cookie values in field order, joined with
 // "; ", as many octets as request_cookies_size counted, and moves the cursor.
 @(test)
