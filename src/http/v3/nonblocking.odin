@@ -10,6 +10,7 @@ package http3
 // steps in a loop; a non-blocking pool refuses them.
 
 import "core:crypto/x509"
+import async "shared:async/runtime"
 import "core:net"
 import "core:time"
 import "shared:async/quic"
@@ -62,10 +63,10 @@ client_pump_once :: proc(c: ^Client) -> (alive, idle: bool) {
 	}
 
 	taken := c.upload_read
-	began := time.tick_now()
+	began := async.clock_tick()
 
 	for turn in 0 ..< CLIENT_PUMP_TURNS {
-		if turn > 0 && time.tick_since(began) >= CLIENT_PUMP_SPAN {
+		if turn > 0 && time.tick_diff(began, async.clock_tick()) >= CLIENT_PUMP_SPAN {
 			break
 		}
 
@@ -132,15 +133,15 @@ deadline_tick :: proc(deadline: time.Time) -> time.Tick {
 		return {}
 	}
 
-	left := i128(time.diff(time.now(), deadline))
-	at := clamp(i128(time.tick_now()._nsec) + left, 1, i128(max(i64)))
+	left := i128(time.diff(async.clock_wall(), deadline))
+	at := clamp(i128(async.clock_tick()._nsec) + left, 1, i128(max(i64)))
 
 	return time.Tick{ _nsec = i64(at) }
 }
 
 // Whether a deadline tick has passed (a zero tick has).
 tick_passed :: proc(deadline: time.Tick) -> bool {
-	return time.tick_diff(time.tick_now(), deadline) <= 0
+	return time.tick_diff(async.clock_tick(), deadline) <= 0
 }
 
 client_next_wait :: proc(c: ^Client) -> (wait: time.Duration, armed, write: bool) {
@@ -165,7 +166,7 @@ client_next_wait :: proc(c: ^Client) -> (wait: time.Duration, armed, write: bool
 	}
 
 	if c.request_queued && !c.response_ready && c.deadline != (time.Tick{}) {
-		left := i64(time.tick_diff(time.tick_now(), c.deadline) / time.Millisecond)
+		left := i64(time.tick_diff(async.clock_tick(), c.deadline) / time.Millisecond)
 		earliest = min(earliest, now + max(left, 0))
 	}
 
@@ -574,7 +575,7 @@ client_connect_poll :: proc(
 
 	if t.opening {
 		if c.authed && !c.request_queued {
-			c.deadline = time.tick_add(time.tick_now(), time.Second)
+			c.deadline = time.tick_add(async.clock_tick(), time.Second)
 		}
 
 		alive, quiet := client_pump_once(c)
@@ -685,7 +686,7 @@ client_connect_lane_timer :: proc(c: ^Client) {
 		return
 	}
 
-	c.deadline = time.tick_add(time.tick_now(), time.Second)
+	c.deadline = time.tick_add(async.clock_tick(), time.Second)
 	c.request.cancel = nil
 	c.request.cancel_data = nil
 }

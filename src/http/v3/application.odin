@@ -322,7 +322,7 @@ normal_incremental :: proc(kind: u64) -> bool {
 
 // Core QUIC recovery uses milliseconds; wall-clock adjustments must not affect PTO.
 transport_now :: proc() -> i64 {
-	return i64(time.tick_diff({}, time.tick_now())) / i64(time.Millisecond)
+	return i64(time.tick_diff({}, quic.turn_clock_tick())) / i64(time.Millisecond)
 }
 
 live_adopt :: proc(s: ^Live) -> bool {
@@ -691,7 +691,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 			duration = 30 * time.Second
 		}
 
-		slot.request.deadline = time.time_add(time.now(), duration)
+		slot.request.deadline = time.time_add(quic.turn_clock_wall(), duration)
 		request_phase_handler_start(s, slot, duration, transport_now())
 	}
 
@@ -1047,7 +1047,7 @@ live_request_frames :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 				duration = 30 * time.Second
 			}
 
-			slot.request.deadline = time.time_add(time.now(), duration)
+			slot.request.deadline = time.time_add(quic.turn_clock_wall(), duration)
 			request_phase_handler_start(s, slot, duration, transport_now())
 			slot.phase = .Handler
 			slot.phase_until = slot.handler_until
@@ -1121,6 +1121,7 @@ live_release :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) {
 	// request can be complete, and end, before its handler first runs.
 	if slot.dispatched && !slot.unhandled && s.on_request_release != nil {
 		s.on_request_release(s.on_request_user, &slot.request)
+		quic.turn_refresh()
 	}
 
 	delete(slot.request_body)
@@ -1153,7 +1154,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	   !slot.released &&
 	   !slot.cancel_pending &&
 	   !slot.discard &&
-	   time.diff(time.now(), slot.request.deadline) <= 0 {
+	   time.diff(quic.turn_clock_wall(), slot.request.deadline) <= 0 {
 		if !live_stream_reset(s, slot, .H3_Request_Cancelled) {
 			return false
 		}
@@ -1173,7 +1174,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	if slot.refused == 0 &&
 	   !s.config.request_phases.enabled &&
 	   !slot.extended &&
-	   time.diff(time.now(), slot.request.deadline) <= 0 {
+	   time.diff(quic.turn_clock_wall(), slot.request.deadline) <= 0 {
 		if !live_stream_reset(s, slot, .H3_Request_Cancelled) {
 			return false
 		}
@@ -1208,7 +1209,11 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	} else if s.on_request != nil {
 		slot.unhandled = false
 
-		switch s.on_request(s.on_request_user, &slot.request, &slot.response) {
+		verdict := s.on_request(s.on_request_user, &slot.request, &slot.response)
+		// The handler's run is the server's time: what follows reads past it.
+		quic.turn_refresh()
+
+		switch verdict {
 		case .Pending:
 			return true
 		case .Failed:
@@ -1272,7 +1277,7 @@ live_prepare_response :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 	}
 
 	if !dated {
-		fields[count] = { "date", http.date_format(date_buffer[:], time.now()), false }
+		fields[count] = { "date", http.date_format(date_buffer[:], quic.turn_clock_wall()), false }
 		count += 1
 	}
 
@@ -3993,7 +3998,7 @@ pool_drain :: proc(pool: ^Pool) {
 
 client_begin_shutdown :: proc(c: ^Client) {
 	if c != nil && !c.dead && !c.shutdown.local_draining {
-		c.drain_started = time.tick_now()
+		c.drain_started = quic.turn_clock_tick()
 		_, _ = goaway_queue(&c.shutdown, .Client, 0)
 	}
 }
@@ -4126,7 +4131,7 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 
 		ready := c.response_ready
 		c.response_ready = false
-		c.deadline = time.tick_add(time.tick_now(), time.Second)
+		c.deadline = time.tick_add(quic.turn_clock_tick(), time.Second)
 		c.request.cancel = nil
 		c.request.cancel_data = nil
 		ok := client_pump(c)

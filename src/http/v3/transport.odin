@@ -1524,7 +1524,12 @@ live_duration_tick :: proc(s: ^Live) {
 	if s.dead { return }
 	if s.config.max_connection_duration <= 0 { return }
 	if s.admitted_at == (time.Time{}) { return }
-	if time.since(s.admitted_at) < s.config.max_connection_duration { return }
+
+	lived := time.diff(s.admitted_at, quic.turn_clock_wall())
+
+	if lived < s.config.max_connection_duration {
+		return
+	}
 
 	s.duration_closing = true
 	_ = live_begin_shutdown(s)
@@ -1705,7 +1710,7 @@ client_deadline_close :: proc(c: ^Client) -> bool {
 }
 
 reset_wall_now :: proc() -> i64 {
-	return time.to_unix_nanoseconds(time.now()) / i64(time.Millisecond)
+	return time.to_unix_nanoseconds(quic.turn_clock_wall()) / i64(time.Millisecond)
 }
 
 reset_config_valid :: proc(reset: ^quic.Reset_Secrets, retry: ^quic.Retry_Tokens) -> bool {
@@ -1826,7 +1831,7 @@ retry_admit :: proc(
 	if len(view.invariant.destination_id) < 8 { return {}, false }
 	if len(view.invariant.destination_id) > 20 { return {}, false }
 
-	now := time.to_unix_seconds(time.now())
+	now := time.to_unix_seconds(quic.turn_clock_wall())
 
 	if len(view.token) > 0 {
 		claims, e := quic.retry_token_open(
@@ -2238,14 +2243,14 @@ client_early_choose :: proc(c: ^Client) -> bool {
 
 	// A copy taken under the cache's lock: another connection may replace or
 	// clear the slot while this one still offers the session.
-	if !tls.session_cache_get(c.session_cache, c.name, time.now(), &c.offered_session) {
+	if !tls.session_cache_get(c.session_cache, c.name, quic.turn_clock_wall(), &c.offered_session) {
 		return true
 	}
 
 	session := &c.offered_session
 	scope := client_session_scope(c)
 
-	if !tls.quic_session_scope_matches(session, scope, time.now()) {
+	if !tls.quic_session_scope_matches(session, scope, quic.turn_clock_wall()) {
 		tls.session_clear(session)
 		return true
 	}
@@ -2254,7 +2259,7 @@ client_early_choose :: proc(c: ^Client) -> bool {
 	c.early_offered =
 		c.request.early_data &&
 		client_early_permission(c.request.method) &&
-		tls.quic_session_early_scope_matches(session, scope, time.now())
+		tls.quic_session_early_scope_matches(session, scope, quic.turn_clock_wall())
 
 	return true
 }
@@ -2676,7 +2681,7 @@ client_early_capture :: proc(c: ^Client) -> bool {
 			bytes[:size],
 			&session,
 			scope,
-			time.now(),
+			quic.turn_clock_wall(),
 		)
 
 		// A ticket that cannot be kept (a lifetime of zero means "discard",

@@ -3463,7 +3463,9 @@ connection_confirmed :: proc(c: ^Connection) -> bool {
 	return c != nil && !early(c) && (c.role == .Server || c.seen_done)
 }
 
-reset_now :: proc() -> i64 { return time.to_unix_nanoseconds(time.now()) / i64(time.Millisecond) }
+reset_now :: proc() -> i64 {
+	return time.to_unix_nanoseconds(turn_clock_wall()) / i64(time.Millisecond)
+}
 
 migration_release_local :: proc(c: ^Connection, entry: ^CID_Entry) {
 	if c.migration.reset_secrets != nil && entry.reset_lease.held {

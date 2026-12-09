@@ -1867,7 +1867,7 @@ live_drain :: proc(state: ^Live) -> bool {
 				state.config.get_certificate,
 				state.config.get_certificate_user,
 			)
-			fe := tls.server_handshake_start_flight(&state.owner, cert, time.now())
+			fe := tls.server_handshake_start_flight(&state.owner, cert, quic.turn_clock_wall())
 
 			if fe != nil {
 				live_crypto_error(state, "flight", tls.quic_crypto_error(fe))
@@ -3404,7 +3404,7 @@ listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bo
 	}
 
 	now := transport_now()
-	wall := time.now()
+	wall := quic.turn_clock_wall()
 	earliest := i64(max(i64))
 	held := false
 
@@ -3744,7 +3744,7 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 	if !p.duration_closing &&
 	   p.config.max_connection_duration > 0 &&
 	   p.admitted_at != (time.Time{}) {
-		left := p.config.max_connection_duration - time.since(p.admitted_at)
+		left := p.config.max_connection_duration - time.diff(p.admitted_at, quic.turn_clock_wall())
 		due = min(due, now + max(i64(left / time.Millisecond), 0))
 	}
 
@@ -3775,7 +3775,7 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 live_held_due :: proc(p: ^Live, now: i64) -> i64 {
 	tick := i64(LISTENER_MAX_WAIT / time.Millisecond)
 	due := (now / tick + 1) * tick
-	wall := time.now()
+	wall := quic.turn_clock_wall()
 
 	at :: proc(now: i64, wall, deadline: time.Time) -> i64 {
 		return now + max(i64(time.diff(wall, deadline) / time.Millisecond), 0)

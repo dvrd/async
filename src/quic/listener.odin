@@ -11,6 +11,7 @@
 package quic
 
 import "core:crypto"
+import async "shared:async/runtime"
 import "core:mem"
 import "core:net"
 import "core:sync"
@@ -605,6 +606,7 @@ listener_pressed :: proc(s: ^Listener) -> bool {
 listener_evict_candidate :: proc(s: ^Listener, newcomer_validated: bool = true) -> int {
 	victim := -1
 	victim_validated := false
+	now := turn_clock_wall()
 
 	for p, i in s.peers {
 		if p == nil || p.complete || p.adopted {
@@ -616,11 +618,11 @@ listener_evict_candidate :: proc(s: ^Listener, newcomer_validated: bool = true) 
 		// A handshake whose address is proven and that is still moving is not
 		// given up: with Retry every newcomer is proven, and each would evict
 		// the one before it. Only one that has gone quiet is.
-		if validated && time.since(s.touched[i]) < LISTENER_EVICT_QUIET {
+		if validated && time.diff(s.touched[i], now) < LISTENER_EVICT_QUIET {
 			continue
 		}
 
-		if !newcomer_validated && time.since(p.admitted_at) < LISTENER_EVICT_QUIET {
+		if !newcomer_validated && time.diff(p.admitted_at, now) < LISTENER_EVICT_QUIET {
 			continue
 		}
 
@@ -706,7 +708,7 @@ listener_auto_retry :: proc(s: ^Listener) -> bool {
 		secret[:],
 		1,
 		max_age,
-		time.to_unix_seconds(time.now()),
+		time.to_unix_seconds(turn_clock_wall()),
 	) == .None
 }
 
@@ -920,6 +922,57 @@ listener_receive :: proc(
 	return net.recv_udp_metadata(s.socket, buf)
 }
 
+// The clocks of the turn this thread runs (listener_step_once), read once
+// after its receive: a turn's ingest, timers, handlers and sends are judged
+// by that read, as a runtime callback's socket deadlines are by one
+// (runtime.operation_now), instead of reading the clock some thirty times a
+// request. Zero outside a turn.
+@(thread_local)
+turn_tick: time.Tick
+@(thread_local)
+turn_wall: time.Time
+
+// The monotonic clock of the current turn, else read now.
+turn_clock_tick :: proc() -> time.Tick {
+	if turn_tick == {} {
+		return async.clock_tick()
+	}
+
+	return turn_tick
+}
+
+// The wall clock of the current turn, else read now.
+turn_clock_wall :: proc() -> time.Time {
+	if turn_wall == {} {
+		return async.clock_wall()
+	}
+
+	return turn_wall
+}
+
+// Starts a turn on this thread and returns the clocks of the one it was in,
+// for turn_end.
+turn_begin :: proc() -> (time.Tick, time.Time) {
+	tick, wall := turn_tick, turn_wall
+	turn_tick = async.clock_tick()
+	turn_wall = async.clock_wall()
+
+	return tick, wall
+}
+
+// Reads the current turn's clocks again, after a call that may have run for
+// long, such as an application's handler. Nothing outside a turn.
+turn_refresh :: proc() {
+	if turn_tick != {} {
+		turn_tick = async.clock_tick()
+		turn_wall = async.clock_wall()
+	}
+}
+
+turn_end :: proc(tick: time.Tick, wall: time.Time) {
+	turn_tick, turn_wall = tick, wall
+}
+
 listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, attempted: bool) {
 	if s == nil || !s.have_socket {
 		return false, false, false
@@ -928,7 +981,9 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 	context.allocator = s.allocator
 	packet: [4096]u8
 	n, from, metadata, e := listener_receive(s, packet[:])
-	now := time.now()
+	outer_tick, outer_wall := turn_begin()
+	defer turn_end(outer_tick, outer_wall)
+	now := turn_clock_wall()
 	consumed = e == nil || n > 0
 
 	if received := s.hooks.received; received != nil {
@@ -1292,7 +1347,7 @@ listener_reset_unknown :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint) {
 		response[:],
 		packet,
 		peer,
-		time.to_unix_nanoseconds(time.now()) / i64(time.Millisecond),
+		time.to_unix_nanoseconds(turn_clock_wall()) / i64(time.Millisecond),
 	)
 
 	if err == .None && n > 0 {

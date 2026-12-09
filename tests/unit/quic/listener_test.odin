@@ -2,6 +2,7 @@ package quic
 
 import "core:net"
 import "core:testing"
+import "core:time"
 
 @(test)
 server_conn_owns_its_source_id :: proc(t: ^testing.T) {
@@ -289,4 +290,32 @@ listener_forwards_ids_marked_for_another_shard :: proc(t: ^testing.T) {
 	s.shards = 1
 	testing.expect(t, !listener_forward(&s, view, packet[:], {}, {}))
 	testing.expect_value(t, probe.calls, 3)
+}
+
+// Inside a turn both clocks hold the read turn_begin made; a nested turn
+// gives the outer one back at its end, and outside any turn each call reads
+// the clock.
+@(test)
+turn_clocks_hold_one_read_per_turn :: proc(t: ^testing.T) {
+	testing.expect(t, turn_tick == {} && turn_wall == {}, "no turn")
+	testing.expect(t, turn_clock_tick() != {} && turn_clock_wall() != {}, "a fresh read")
+
+	outer_tick, outer_wall := turn_begin()
+	tick, wall := turn_clock_tick(), turn_clock_wall()
+	time.sleep(2 * time.Millisecond)
+	testing.expect(t, turn_clock_tick() == tick && turn_clock_wall() == wall, "one read")
+
+	inner_tick, inner_wall := turn_begin()
+	testing.expect(t, inner_tick == tick && inner_wall == wall, "the outer turn")
+	testing.expect(t, time.tick_diff(tick, turn_clock_tick()) > 0, "the inner turn read anew")
+	turn_end(inner_tick, inner_wall)
+	testing.expect(t, turn_clock_tick() == tick && turn_clock_wall() == wall, "the outer turn again")
+
+	turn_refresh()
+	testing.expect(t, time.tick_diff(tick, turn_clock_tick()) > 0, "a refresh reads anew")
+
+	turn_end(outer_tick, outer_wall)
+	testing.expect(t, turn_tick == {} && turn_wall == {}, "no turn after")
+	turn_refresh()
+	testing.expect(t, turn_tick == {} && turn_wall == {}, "a refresh starts no turn")
 }

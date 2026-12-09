@@ -1,6 +1,7 @@
 package http3
 
 import "core:crypto"
+import async "shared:async/runtime"
 import "core:crypto/ecdh"
 import "shared:async/tls"
 import "core:crypto/sha2"
@@ -562,7 +563,7 @@ pool_pick :: proc(
 		}
 	}
 
-	if waiting && time.tick_since(waiting_since) < POOL_DRAIN_PATIENCE {
+	if waiting && time.tick_diff(waiting_since, async.clock_tick()) < POOL_DRAIN_PATIENCE {
 		return -1, false
 	}
 
@@ -2069,7 +2070,7 @@ client_write_hello :: proc(c: ^Client) -> bool {
 		c.hello_len,
 		offered,
 		scope,
-		time.now(),
+		async.clock_wall(),
 		c.early_offered,
 	)
 
@@ -2106,7 +2107,7 @@ client_answer_retry :: proc(c: ^Client, retry: []u8, curve: ecdh.Curve) -> bool 
 		retry,
 		share,
 		client_offered_session(c),
-		time.now(),
+		async.clock_wall(),
 	)
 
 	if err != nil {
@@ -3170,7 +3171,7 @@ client_progress :: proc(c: ^Client) {
 		bytes,
 		c.name,
 		c.roots,
-		time.now(),
+		async.clock_wall(),
 		peer,
 		c.client_certificates[:c.client_certificate_count],
 		context.allocator,
@@ -4532,7 +4533,7 @@ extended_server_step :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 					duration = 30 * time.Second
 				}
 
-				endpoint.closing_deadline = time.time_add(time.now(), duration)
+				endpoint.closing_deadline = time.time_add(async.clock_wall(), duration)
 			}
 		case .Failed:
 			// The handler is done with the tunnel: release does not resume it.
@@ -4559,7 +4560,7 @@ extended_server_step :: proc(s: ^Live, slot: ^In_Stream) -> bool {
 		live_release(s, slot, .Completed)
 	} else if endpoint.app_done &&
 	   endpoint.closing_deadline != (time.Time{}) &&
-	   time.diff(time.now(), endpoint.closing_deadline) <= 0 {
+	   time.diff(async.clock_wall(), endpoint.closing_deadline) <= 0 {
 		connect_reset(endpoint)
 		live_release(s, slot, .Deadline)
 	}
