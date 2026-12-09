@@ -69,6 +69,20 @@ epoll_reports_attached_socket_directions_with_its_token :: proc(t: ^testing.T) {
 	testing.expect_value(t, sent, 1)
 	testing.expect_value(t, send_error, nil)
 	testing.expect(t, .Read in epoll_collect(t, &r, token, {.Read}))
+
+	// Write interest stays registered and edge-triggered: the ACKs of what the
+	// client sends report nothing, and arming a write wait needs no call.
+	for _ in 0 ..< 3 {
+		sent, send_error = net.send_tcp(client, {2})
+		testing.expect_value(t, sent, 1)
+		testing.expect_value(t, send_error, nil)
+		events: [128]Ready_Event
+		count, error := reactor_kernel_wait(&r, events[:], 100 * time.Millisecond)
+		testing.expect_value(t, error, nil)
+		testing.expect_value(t, count, 0)
+	}
+
+	testing.expect_value(t, reactor_kernel_arm_write(&r, client, token), nil)
 	testing.expect(t, reactor_kernel_attach(&r, net.TCP_Socket(-1), token) != nil)
 }
 

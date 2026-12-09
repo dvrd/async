@@ -867,3 +867,136 @@ write_parts_sends_the_concatenation_of_its_parts :: proc(t: ^testing.T) {
 	testing.expect(t, pending, "a full socket is .Pending")
 	assert(close(socket) == nil)
 }
+
+Write_Wait_Node :: struct {
+	task:              Task,
+	socket:            Socket,
+	chunk:             []u8,
+	sent, pendings:    int,
+	failure:           Error,
+	completed:         sync.Sema,
+}
+
+WRITE_WAIT_TOTAL :: 4 << 20
+
+write_wait_resume :: proc(data: rawptr) -> Resume_Result {
+	n := cast(^Write_Wait_Node)data
+
+	for n.sent < WRITE_WAIT_TOTAL {
+		count, error := write(n.socket, n.chunk[:min(len(n.chunk), WRITE_WAIT_TOTAL - n.sent)])
+
+		if error == .Pending {
+			n.pendings += 1
+			return .Waiting
+		}
+
+		if error != nil {
+			n.failure = error
+			return .Done
+		}
+
+		n.sent += count
+	}
+
+	return .Done
+}
+
+// A write the full socket refused arms write readiness: the task wakes once
+// the peer reads, as many times as the buffer fills.
+@(test)
+write_pending_wakes_its_task_when_the_peer_reads :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 2, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n := Write_Wait_Node {
+		chunk = make([]u8, 64 << 10),
+	}
+	defer delete(n.chunk)
+	n.task = {
+		data = &n,
+		resume = write_wait_resume,
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Write_Wait_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	_ = net.set_option(peer, .Send_Buffer_Size, 16 << 10)
+	_ = net.set_option(client, .Receive_Buffer_Size, 16 << 10)
+	assert(register(&r, &n.task) == nil)
+	socket, error := adopt(&r, &n.task, peer)
+	assert(error == nil)
+	n.socket = socket
+	assert(wake(&r, &n.task) && start(&r) == nil)
+	got := 0
+	buffer: [16 << 10]u8
+
+	for got < WRITE_WAIT_TOTAL {
+		count, cause := net.recv_tcp(client, buffer[:])
+		if !testing.expect_value(t, cause, nil) || !testing.expect(t, count > 0) {
+			break
+		}
+		got += count
+	}
+
+	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "the writer never finished")
+	testing.expect_value(t, got, WRITE_WAIT_TOTAL)
+	testing.expect_value(t, n.sent, WRITE_WAIT_TOTAL)
+	testing.expect_value(t, n.failure, nil)
+	testing.expect(t, n.pendings > 0, "the socket never filled")
+}
+
+Write_Arm_Node :: struct {
+	task:      Task,
+	socket:    Socket,
+	calls:     int,
+	first:     Error,
+	second:    Error,
+	completed: sync.Sema,
+}
+
+// wait_stream for a write on a socket with room arms the write event, which
+// the kernel reports at once: the task wakes and its next wait finds the
+// readiness.
+@(test)
+write_wait_stream_arms_the_write_event :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n := Write_Arm_Node{}
+	n.task = {
+		data = &n,
+		resume = proc(data: rawptr) -> Resume_Result {
+			n := cast(^Write_Arm_Node)data
+			n.calls += 1
+			if n.calls == 1 {
+				n.first = wait_stream(n.socket, false, true)
+				return .Waiting if n.first == .Pending else .Done
+			}
+			n.second = wait_stream(n.socket, false, true)
+			return .Done
+		},
+		on_done = proc(data: rawptr) {
+			sync.post(&(cast(^Write_Arm_Node)data).completed)
+		},
+	}
+	client, peer := probe_pair()
+	defer net.close(client)
+	assert(register(&r, &n.task) == nil)
+	socket, error := adopt(&r, &n.task, peer)
+	assert(error == nil)
+	n.socket = socket
+	assert(wake(&r, &n.task) && start(&r) == nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&n.completed, 10 * time.Second), "the write event never came")
+	// epoll keeps write interest from the attach: its event may have been
+	// taken before the first wait, which then finds the readiness at once.
+	if n.first == nil {
+		testing.expect_value(t, n.calls, 1)
+	} else {
+		testing.expect_value(t, n.first, Error(General_Error.Pending))
+		testing.expect_value(t, n.calls, 2)
+		testing.expect_value(t, n.second, nil)
+	}
+}

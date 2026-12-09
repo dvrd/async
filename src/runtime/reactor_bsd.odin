@@ -138,18 +138,34 @@ reactor_kernel_init :: proc(r: ^Reactor) -> Error {
 	return result
 }
 
+// Only read interest stays registered. A write filter with EV_CLEAR would
+// report every ACK that frees send space, an event per response for nothing:
+// reactor_kernel_arm_write asks for one write event when a wait needs it.
 reactor_kernel_attach :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -> Error {
-	changes := [2]kq.KEvent {
+	changes := [1]kq.KEvent {
 		{
 			ident = uintptr(socket),
 			filter = .Read,
 			flags = { .Add, .Clear },
 			udata = rawptr(uintptr(token)),
 		},
+	}
+
+	zero: posix.timespec
+	_, err := reactor_kevent(r, changes[:], nil, &zero)
+
+	return err
+}
+
+// One write event, reported at once when the socket is writable already
+// (kqueue checks the filter as it adds it) and then dropped by the kernel.
+// Adding it again before it fired replaces it.
+reactor_kernel_arm_write :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -> Error {
+	changes := [1]kq.KEvent {
 		{
 			ident = uintptr(socket),
 			filter = .Write,
-			flags = { .Add, .Clear },
+			flags = { .Add, .One_Shot },
 			udata = rawptr(uintptr(token)),
 		},
 	}

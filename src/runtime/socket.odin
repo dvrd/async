@@ -228,6 +228,10 @@ wait_socket :: proc(socket: Socket, direction: Direction, deadline: Deadline) ->
 		err = reactor_wait_locked(&r.reactor, slot, direction, deadline.at)
 	}
 
+	if err == .Pending {
+		err = arm_write_locked(&r.reactor, slot, { direction })
+	}
+
 	interrupt :=
 		err == .Pending &&
 		deadline.at > 0 &&
@@ -1169,6 +1173,10 @@ wait_directions :: proc(
 			error = .Deadline_Exceeded
 		} else {
 			error = stream_wait_locked(&r.reactor, slot, directions, deadline.at)
+		}
+
+		if error == .Pending {
+			error = arm_write_locked(&r.reactor, slot, directions)
 		}
 	}
 

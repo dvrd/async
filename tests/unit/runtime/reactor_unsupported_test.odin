@@ -17,6 +17,7 @@ unsupported_backend_rejects_every_kernel_operation_without_state :: proc(t: ^tes
 
 	testing.expect_value(t, reactor_kernel_init(&r), Error(General_Error.Unsupported_Operation))
 	testing.expect_value(t, reactor_kernel_attach(&r, net.TCP_Socket(0), 1), Error(General_Error.Unsupported_Operation))
+	testing.expect_value(t, reactor_kernel_arm_write(&r, net.TCP_Socket(0), 1), Error(General_Error.Unsupported_Operation))
 	reactor_kernel_detach(&r, net.TCP_Socket(0))
 	testing.expect_value(t, reactor_kernel_interrupt(&r), Error(General_Error.Unsupported_Operation))
 	events: [1]Ready_Event

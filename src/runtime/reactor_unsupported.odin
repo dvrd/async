@@ -21,6 +21,10 @@ reactor_kernel_attach :: proc(_: ^Reactor, _: net.TCP_Socket, _: u64) -> Error {
 	return .Unsupported_Operation
 }
 
+reactor_kernel_arm_write :: proc(_: ^Reactor, _: net.TCP_Socket, _: u64) -> Error {
+	return .Unsupported_Operation
+}
+
 reactor_kernel_detach :: proc(_: ^Reactor, _: net.TCP_Socket) {}
 reactor_kernel_interrupt :: proc(_: ^Reactor) -> Error {
 	return .Unsupported_Operation

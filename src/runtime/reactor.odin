@@ -351,6 +351,27 @@ take_expiry_locked :: proc(slot: ^Waiter, directions: Directions, deadline_ns: i
 	return deadline_ns != 0 && deadline_ns <= slot.expired_at
 }
 
+// The kernel token of a live slot: its generation and its index plus one.
+slot_token :: proc(r: ^Reactor, slot: ^Waiter) -> u64 {
+	return u64(slot.generation) << 32 | u64(deadline_token(r, slot))
+}
+
+// Under mu, after a wait for directions returned .Pending: a write wait asks
+// the kernel for its event. The event is published under mu too, so it finds
+// the wait. A kernel that refuses leaves no wait armed.
+arm_write_locked :: proc(r: ^Reactor, slot: ^Waiter, directions: Directions) -> Error {
+	if .Write not_in directions {
+		return .Pending
+	}
+
+	if error := reactor_kernel_arm_write(r, slot.socket, slot_token(r, slot)); error != nil {
+		clear_wait_locked(r, slot)
+		return error
+	}
+
+	return .Pending
+}
+
 // Called with r.mu held. Sticky readiness covers the failure-to-suspend race.
 reactor_wait_locked :: proc(
 	r: ^Reactor,

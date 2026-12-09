@@ -32,6 +32,23 @@ kqueue_collect :: proc(t: ^testing.T, r: ^Reactor, token: u64, wanted: Direction
 	return seen
 }
 
+// kqueue_drain takes what one wait reports within 100 ms.
+kqueue_drain :: proc(t: ^testing.T, r: ^Reactor, token: u64) -> Directions {
+	seen: Directions
+	events: [128]Ready_Event
+	count, error := reactor_kernel_wait(r, events[:], 100 * time.Millisecond)
+	testing.expect_value(t, error, nil)
+
+	for event in events[:count] {
+		testing.expect_value(t, event.token, token)
+		seen += event.directions
+	}
+
+	return seen
+}
+
+// Attached, a socket reports reads only: the ACKs that free its send space
+// are no events. reactor_kernel_arm_write asks for one write event.
 @(test)
 kqueue_reports_attached_socket_directions_with_its_token :: proc(t: ^testing.T) {
 	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
@@ -65,12 +82,30 @@ kqueue_reports_attached_socket_directions_with_its_token :: proc(t: ^testing.T) 
 	defer reactor_kernel_destroy(&r)
 	token := u64(0x1_0000_0007)
 	testing.expect_value(t, reactor_kernel_attach(&r, client, token), nil)
-	testing.expect(t, .Write in kqueue_collect(t, &r, token, {.Write}))
 	sent, send_error := net.send_tcp(peer, {1})
 	testing.expect_value(t, sent, 1)
 	testing.expect_value(t, send_error, nil)
-	testing.expect(t, .Read in kqueue_collect(t, &r, token, {.Read}))
+	seen := kqueue_collect(t, &r, token, {.Read})
+	testing.expect_value(t, seen, Directions{.Read})
+
+	// Each byte the client sends is acknowledged; none of it is an event.
+	for _ in 0 ..< 3 {
+		sent, send_error = net.send_tcp(client, {2})
+		testing.expect_value(t, sent, 1)
+		testing.expect_value(t, send_error, nil)
+		testing.expect_value(t, kqueue_drain(t, &r, token), Directions{})
+	}
+
+	testing.expect_value(t, reactor_kernel_arm_write(&r, client, token), nil)
+	testing.expect_value(t, kqueue_collect(t, &r, token, {.Write}), Directions{.Write})
+
+	// One event: the next acknowledgement reports nothing.
+	sent, send_error = net.send_tcp(client, {3})
+	testing.expect_value(t, sent, 1)
+	testing.expect_value(t, send_error, nil)
+	testing.expect_value(t, kqueue_drain(t, &r, token), Directions{})
 	testing.expect(t, reactor_kernel_attach(&r, net.TCP_Socket(-1), token) != nil)
+	testing.expect(t, reactor_kernel_arm_write(&r, net.TCP_Socket(-1), token) != nil)
 }
 
 // kqueue drops a descriptor's filters when it closes, a dup included, so a

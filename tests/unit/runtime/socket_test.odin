@@ -293,12 +293,13 @@ wait_stream_arms_reports_readiness_and_consumes_expiry :: proc(t: ^testing.T) {
 	f.slot.expired = {.Read, .Write}
 	testing.expect_value(t, wait_stream(f.live, true, false, {epoch = f.r.epoch, at = 1}), .Deadline_Exceeded)
 	testing.expect_value(t, f.slot.expired, Directions{.Write})
-	// Without a deadline the recorded expiry is dropped and the wait arms.
-	testing.expect_value(t, wait_stream(f.live, false, true), .Pending)
+	// Without a deadline the recorded expiry is dropped and the wait arms. A
+	// write wait asks the kernel for its event as well, which this slot
+	// without a descriptor cannot have: write_wait_* in the integration suite.
+	f.slot.expired = {.Read}
+	testing.expect_value(t, wait_stream(f.live, true, false), .Pending)
 	testing.expect_value(t, f.slot.expired, Directions{})
-	testing.expect_value(t, f.slot.waiting, Directions{.Write})
-	testing.expect_value(t, wait_stream(f.live, true, true), .Pending)
-	testing.expect_value(t, f.slot.waiting, Directions{.Read, .Write})
+	testing.expect_value(t, f.slot.waiting, Directions{.Read})
 	testing.expect_value(t, f.r.reactor.deadline_waiters, 0)
 	f.slot.ready = {.Write}
 	testing.expect_value(t, wait_stream(f.live, true, true), nil)

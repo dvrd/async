@@ -55,6 +55,13 @@ reactor_kernel_attach :: proc(r: ^Reactor, socket: net.TCP_Socket, token: u64) -
 	}
 }
 
+// Write interest stays registered, edge-triggered: Linux reports a socket
+// writable again only after a send found its buffer full (SOCK_NOSPACE), not
+// on every ACK as kqueue does, so a wait needs nothing more.
+reactor_kernel_arm_write :: proc(_: ^Reactor, _: net.TCP_Socket, _: u64) -> Error {
+	return {}
+}
+
 // reactor_kernel_detach removes a descriptor before it is closed. epoll keeps
 // an interest until every descriptor of its open file description is closed,
 // so closing a dup of a socket that is still open elsewhere (the HTTP/3 client
