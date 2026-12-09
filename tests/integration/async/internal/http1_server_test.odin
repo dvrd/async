@@ -95,6 +95,11 @@ Fixture :: struct {
 	path_text:   [4][64]u8,
 	authorities: [4]string,
 	authority_text: [4][64]u8,
+	// Per request, when its head was decoded: the lengths of the head,
+	// staging and response head buffers.
+	input_sizes:   [4]int,
+	staging_sizes: [4]int,
+	out_sizes:     [4]int,
 	// When the connection finished.
 	begin_error: Error,
 	failure:     http.Error,
@@ -140,6 +145,9 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 			f.authorities[f.requests] = string(f.authority_text[f.requests][:a])
 			f.schemes[f.requests] = "https" if request.scheme == "https" else "http" if request.scheme == "http" else "?"
 			f.lengths[f.requests] = request.content_length
+			f.input_sizes[f.requests] = len(c._input)
+			f.staging_sizes[f.requests] = len(c._staging)
+			f.out_sizes[f.requests] = len(c._out)
 		}
 		f.requests += 1
 	}
@@ -1082,6 +1090,109 @@ h1_server_head_and_trailer_bounds_follow_the_configuration :: proc(t: ^testing.T
 			testing.expect_value(t, f.ended, .Capacity)
 		}
 	}
+}
+
+// The head buffer starts at H1_HEAD_START_BYTES, doubles for a head that
+// does not fit and returns to its start size once the request ended; a long
+// response head grows the response buffer for its request alone. The bound
+// stays max_head_bytes: past it a 431.
+@(test)
+h1_server_head_buffers_grow_for_a_request_and_shrink_after_it :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	allocator := runtime.heap_allocator()
+	f := new(Fixture, allocator)
+	defer free(f, allocator)
+	big := strings.repeat("v", 3000, allocator)
+	defer delete(big, allocator)
+	f.status, f.length, f.body = 200, -2, "ok"
+	f.headers = {{"X-Big", big}}
+	@(static) inside, past: string
+	inside = strings.concatenate({"GET /a HTTP/1.1\r\nHost: a\r\nCookie: ", strings.repeat("c", 12 * 1024, context.temp_allocator), "\r\n\r\n"}, allocator)
+	defer delete(inside, allocator)
+	past = strings.concatenate({"GET /c HTTP/1.1\r\nHost: a\r\nCookie: ", strings.repeat("c", 16 * 1024, context.temp_allocator), "\r\n\r\n"}, allocator)
+	defer delete(past, allocator)
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		OK :: "HTTP/1.1 200 OK\r\nX-Big: "
+		buffer: [4096]u8
+		for request in ([]string{inside, "GET /b HTTP/1.1\r\nHost: a\r\n\r\n"}) {
+			send_all(client, request)
+			got := 0
+			for !strings.has_suffix(string(buffer[:got]), "\r\n\r\nok") {
+				n, error := net.recv_tcp(client, buffer[got:])
+				if error != nil || n <= 0 {
+					break
+				}
+				got += n
+			}
+			got = strip_dates(buffer[:], got)
+			testing.expectf(t, strings.has_prefix(string(buffer[:got]), OK), "got %q", string(buffer[:min(got, 64)]))
+		}
+		send_all(client, past)
+		testing.expect_value(
+			t,
+			read_to_end(client, buffer[:]),
+			"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+		)
+	})
+	testing.expect_value(t, f.requests, 2)
+	testing.expect_value(t, f.input_sizes[0], H1_DEFAULT_HEAD_BYTES)
+	testing.expect_value(t, f.out_sizes[0], H1_OUT_START_BYTES)
+	// The 12 KiB head and the 3 KiB response head were for the first request.
+	testing.expect_value(t, f.input_sizes[1], H1_HEAD_START_BYTES)
+	testing.expect_value(t, f.out_sizes[1], H1_OUT_START_BYTES)
+	testing.expect_value(t, f.ended, .Capacity)
+	testing.expect_value(t, f.failure, http.HTTP_Error.Header_Oversized)
+}
+
+// A chunked body's staging buffer is taken at its first read from the Stream
+// and released with its request; the request read past the body with it is
+// carried into the head buffer, which returns to its start size.
+@(test)
+h1_server_staging_lives_with_its_chunked_request :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.echo = 200, -2, true
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+		send_all(client, "POST /b HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
+		time.sleep(20 * time.Millisecond)
+		send_all(client, "3\r\nxyz\r\n0\r\n\r\nGET /c HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nxyz")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+	})
+	testing.expect_value(t, f.requests, 3)
+	testing.expect_value(t, f.paths[2], "/c")
+	for i in 0 ..< 3 {
+		testing.expectf(t, f.staging_sizes[i] == 0, "request %d began with a staging buffer of %d", i, f.staging_sizes[i])
+		testing.expectf(t, f.input_sizes[i] == H1_HEAD_START_BYTES, "request %d began with a head buffer of %d", i, f.input_sizes[i])
+	}
+}
+
+// A budget that admits the connection but not the room a longer head needs:
+// the head is answered 503 and the connection names the refusal, as a
+// request scope's refusal is (docs/errors.md, row 8).
+@(test)
+h1_server_head_growth_refused_by_the_budget_answers_503 :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	scope, created := budget.create_root({bytes = 1 << 20, streams = 64, jobs = 64})
+	assert(created == .None)
+	defer budget.release_scope(&scope)
+	f := new(Fixture, runtime.heap_allocator())
+	defer free(f, runtime.heap_allocator())
+	f.status, f.length, f.body = 200, -2, "hello"
+	f.config = {scope = scope, connection_limits = {bytes = H1_HEAD_START_BYTES + H1_OUT_START_BYTES + 512, streams = 4, jobs = 4}}
+	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+		long := strings.concatenate({"GET /b HTTP/1.1\r\nHost: a\r\nCookie: ", strings.repeat("c", 3000, context.temp_allocator), "\r\n\r\n"}, context.temp_allocator)
+		send_all(client, long)
+		expect_bytes(t, client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	})
+	testing.expect_value(t, f.requests, 1)
+	testing.expect_value(t, f.ended, .Capacity)
+	testing.expect_value(t, f.ended_budget, Budget_Scope_Error.Limit_Exceeded)
 }
 
 // A client that ends its side inside a request body, declared or chunked: the

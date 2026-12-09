@@ -38,9 +38,27 @@ import v1 "http/v1"
 
 // The longest request head accepted by default: 16 KiB, the HTTP/2 and
 // HTTP/3 servers' default field-section bound, so a head that one protocol
-// serves by default the others serve too (docs/configs.md). The connection
-// holds two buffers of this size.
+// serves by default the others serve too (docs/configs.md).
 H1_DEFAULT_HEAD_BYTES :: 16 * mem.Kilobyte
+// The head buffer a connection starts with, and returns to between requests:
+// a head that does not fit doubles it, up to max_head_bytes, so an idle
+// connection holds a few KiB whatever the limit.
+H1_HEAD_START_BYTES :: 2 * mem.Kilobyte
+// The response head buffer a connection starts with, and returns to between
+// requests; a longer head grows it to H1_OUT_BYTES for its request.
+H1_OUT_START_BYTES :: 1 * mem.Kilobyte
+// The longest response head, with the rest of a 100 Continue ahead of it.
+H1_OUT_BYTES :: HTTP_MAX_HEADER_SIZE + len("HTTP/1.1 100 Continue\r\n\r\n")
+// Room in the response head buffer for what the connection writes besides
+// the handler's fields: the status line, Date, Connection and the framing
+// field, with the rest of a 100 Continue ahead of them.
+H1_OUT_FIXED_BYTES :: 256
+
+#assert(H1_OUT_BYTES == http.MAX_HEADER_SIZE + len(v1.RESPONSE_CONTINUE))
+#assert(H1_HEAD_START_BYTES <= H1_DEFAULT_HEAD_BYTES)
+// Every error answer, chunk line and terminal chunk fits the start buffer.
+#assert(H1_OUT_START_BYTES >= H1_OUT_FIXED_BYTES)
+#assert(H1_OUT_START_BYTES < H1_OUT_BYTES)
 // The default head, body and write timeouts.
 H1_DEFAULT_TIMEOUT :: 5 * time.Second
 // The minimum-rate rule's default (H1_Server_Config.min_transfer_rate): 500
@@ -223,13 +241,18 @@ H1_Server :: struct {
 	_backing:       mem.Allocator,
 	_phase:         H1_Server_Phase,
 	// Request heads: [_at, _used) is unread; the request's strings borrow it.
+	// H1_HEAD_START_BYTES between requests, doubled up to max_head_bytes for
+	// a head that does not fit.
 	_input:         []u8,
 	_at, _used:     int,
-	// Chunked body bytes read past the head, possibly with the next request.
+	// Chunked body bytes read past the head, possibly with the next request:
+	// max_head_bytes, allocated at a chunked body's first read from the
+	// Stream and released with its request.
 	_staging:       []u8,
 	_staged_at:     int,
 	_staged_used:   int,
-	// The response head, chunk framing, and the error answers.
+	// The response head, chunk framing, and the error answers:
+	// H1_OUT_START_BYTES between requests, H1_OUT_BYTES for a longer head.
 	_out:           []u8,
 	_out_at:        int,
 	_out_used:      int,
@@ -418,17 +441,14 @@ h1_server_begin :: proc(
 	candidate._allocator = allocator
 	error: mem.Allocator_Error
 	rejected := budget_rejections(allocator)
-	candidate._input, error = make([]u8, resolved.max_head_bytes, allocator)
+	candidate._input, error = mem.alloc_bytes_non_zeroed(
+		min(H1_HEAD_START_BYTES, resolved.max_head_bytes),
+		allocator = allocator,
+	)
 	if error == nil {
-		candidate._staging, error = make([]u8, resolved.max_head_bytes, allocator)
-	}
-
-	if error == nil {
-		// Room for the rest of a 100 Continue ahead of the largest head.
-		candidate._out, error = make(
-			[]u8,
-			http.MAX_HEADER_SIZE + len(v1.RESPONSE_CONTINUE),
-			allocator,
+		candidate._out, error = mem.alloc_bytes_non_zeroed(
+			H1_OUT_START_BYTES,
+			allocator = allocator,
 		)
 	}
 
@@ -586,6 +606,12 @@ h1_request_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 				source = c._input[c._at:c._used]
 			} else {
 				if c._staged_at == c._staged_used {
+					if c._staging == nil {
+						if error := h1_staging_open(c); error != nil {
+							return 0, error
+						}
+					}
+
 					count, error := h1_body_read(c, c._staging)
 
 					if error != nil {
@@ -654,7 +680,9 @@ h1_request_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 // response, or a response whose head was not committed (exchange_respond), is
 // .Wrong_Phase; a head longer than http.MAX_HEADER_SIZE octets with its
 // status line and framing fields .Capacity; any other head the encoder
-// refuses .Invalid_Config.
+// refuses .Invalid_Config. A head past H1_OUT_START_BYTES takes room for the
+// longest head from the connection's allocator: .Capacity when its budget
+// refuses, the allocator's mem.Allocator_Error when it fails.
 h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 	if !h1_server_valid(c) {
 		return .Not_Initialized
@@ -691,6 +719,11 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 	close := !h1_server_reusable(c) || unframed || !c._body_done && !h1_drain_allowed(c)
 	method := http.Method.HEAD if is_head else .GET
 	profile := v1.Response_Profile.Close if close else .Keep_Alive
+
+	if refused := h1_out_room(c, head.headers); refused != nil {
+		return refused
+	}
+
 	n: int
 	failure: http.Error
 
@@ -716,6 +749,8 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 			date = date,
 		)
 	}
+
+	assert(failure != .Destination_Undersized)
 
 	// The handler's head: its answer, not the connection's end. A valid head
 	// past the wire bound (its status line and framing fields count) is a
@@ -868,6 +903,10 @@ h1_respond_upgrade :: proc(c: ^H1_Server, headers: []http.Header) -> Error {
 		return .Wrong_Phase
 	}
 
+	if refused := h1_out_room(c, headers); refused != nil {
+		return refused
+	}
+
 	interim := h1_continue_rest(c)
 	n, failure := v1.response_head_encode_profile(
 		c._out[len(interim):],
@@ -875,6 +914,7 @@ h1_respond_upgrade :: proc(c: ^H1_Server, headers: []http.Header) -> Error {
 		.Upgrade,
 	)
 
+	assert(failure != .Destination_Undersized)
 	if failure != nil {
 		return General_Error.Invalid_Config
 	}
@@ -1167,6 +1207,19 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 
 	if idle && (sync.atomic_load(&c._shutdown) || h1_server_aged(c)) {
 		return h1_server_close(c), false
+	}
+
+	if c._used == len(c._input) && len(c._input) < c._config.max_head_bytes {
+		size := min(2 * len(c._input), c._config.max_head_bytes)
+
+		if cause, failure, refusal := h1_buffer_resize(c, &c._input, size, c._used); cause != nil {
+			if c._budget_failure == .None {
+				c._budget_failure = refusal
+			}
+
+			h1_answer(c, .Service_Unavailable, failure, cause)
+			return .Yield, true
+		}
 	}
 
 	if c._used == len(c._input) {
@@ -1789,14 +1842,25 @@ h1_request_end :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	}
 
 	if c._at < c._used {
+		// A chunked body reads the head buffer to its end before the Stream.
+		assert(c._staged_at == c._staged_used)
 		c._used = copy(c._input, c._input[c._at:c._used])
 	} else if c._staged_at < c._staged_used {
-		c._used = copy(c._input, c._staging[c._staged_at:c._staged_used])
+		// The bytes past a chunked body: the staging buffer, as large as the
+		// head limit, becomes the head buffer.
+		c._input, c._staging = c._staging, c._input
+		c._used = copy(c._input, c._input[c._staged_at:c._staged_used])
 	} else {
 		c._used = 0
 	}
 
 	c._at, c._staged_at, c._staged_used = 0, 0, 0
+	if c._staging != nil {
+		delete(c._staging, c._allocator)
+		c._staging = nil
+	}
+
+	h1_buffers_shrink(c)
 	c._idle = deadline_after(c._runtime, c._config.idle_timeout)
 	if !h1_head_not_started(string(c._input[:c._used])) {
 		c._head = deadline_after(c._runtime, c._config.head_timeout)
@@ -2090,6 +2154,105 @@ h1_server_free :: proc(c: ^H1_Server) {
 
 	c._input, c._staging, c._out, c._prefetched = nil, nil, nil, nil
 	budget.scope_tree_close(&c._tree)
+}
+
+// Replaces buffer with size octets from the connection's allocator that begin
+// with its first keep octets. A failure leaves buffer as it was and gives the
+// allocator's error, the connection's Error for it, and the budget's refusal
+// behind a .Capacity.
+h1_buffer_resize :: proc(
+	c: ^H1_Server,
+	buffer: ^[]u8,
+	size, keep: int,
+) -> (
+	cause: mem.Allocator_Error,
+	failure: Error,
+	refusal: budget.Scope_Error,
+) {
+	assert(size > 0)
+	assert(keep >= 0)
+	assert(keep <= size)
+	assert(keep <= len(buffer^))
+
+	rejected := budget_rejections(c._allocator)
+	next: []u8
+	next, cause = mem.alloc_bytes_non_zeroed(size, allocator = c._allocator)
+
+	if cause != nil {
+		failure, refusal = allocation_failure_budget(c._allocator, cause, rejected)
+		return
+	}
+
+	copy(next, buffer[:keep])
+	delete(buffer^, c._allocator)
+	buffer^ = next
+
+	return
+}
+
+// Allocates the staging buffer for a chunked body's reads from the Stream. A
+// refusal fails the body: answered 503 unless the handler answers first.
+h1_staging_open :: proc(c: ^H1_Server) -> Error {
+	assert(c._staging == nil)
+	assert(c._framing == .Chunked)
+
+	cause, failure, refusal := h1_buffer_resize(c, &c._staging, c._config.max_head_bytes, 0)
+
+	if cause == nil {
+		return nil
+	}
+
+	if c._budget_failure == .None {
+		c._budget_failure = refusal
+	}
+
+	return h1_body_fail(c, failure, .Service_Unavailable, cause)
+}
+
+// Between requests: returns a head buffer that grew to its start size when
+// what it holds of the next request fits, and the response head buffer to
+// its own. A shrink the allocator refuses keeps the larger buffer, which
+// serves as well.
+h1_buffers_shrink :: proc(c: ^H1_Server) {
+	assert(c._at == 0)
+	assert(c._staging == nil)
+
+	start := min(H1_HEAD_START_BYTES, c._config.max_head_bytes)
+
+	if len(c._input) > start && c._used <= start {
+		_, _, _ = h1_buffer_resize(c, &c._input, start, c._used)
+	}
+
+	if len(c._out) > H1_OUT_START_BYTES {
+		assert(c._out_at == c._out_used)
+		_, _, _ = h1_buffer_resize(c, &c._out, H1_OUT_START_BYTES, 0)
+	}
+}
+
+// Makes room in c._out for a response head with fields: a head that may not
+// fit the buffer kept between requests grows it to H1_OUT_BYTES for its
+// request. The bound counts each field whole and H1_OUT_FIXED_BYTES for the
+// rest, so it never falls short of what the encoders write.
+h1_out_room :: proc(c: ^H1_Server, fields: []http.Header) -> Error {
+	assert(c._out_at == c._out_used)
+
+	if len(c._out) >= H1_OUT_BYTES {
+		return nil
+	}
+
+	bound := H1_OUT_FIXED_BYTES
+
+	for field in fields {
+		bound += len(field.name) + len(field.value) + len(": \r\n")
+	}
+
+	if bound <= len(c._out) {
+		return nil
+	}
+
+	_, failure, _ := h1_buffer_resize(c, &c._out, H1_OUT_BYTES, 0)
+
+	return failure
 }
 
 // Starts a transfer: nothing measured until the connection waits on the peer.

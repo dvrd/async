@@ -1418,8 +1418,12 @@ internal	H1_Exchange_Config.max_drain_bytes	field	i64
 internal	H1_Exchange_Config.deadline	field	Deadline
 internal	H1_Exchange_Config.body_idle_timeout	field	time.Duration
 internal	H1_Exchange_Config.allocator	field	mem.Allocator
+internal	H1_HEAD_START_BYTES	const	type_of(mem.Kilobyte)
 internal	H1_Handler	type	#type proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result
 internal	H1_MAX_TIMEOUT	const	type_of(time.Hour)
+internal	H1_OUT_BYTES	const	type_of(HTTP_MAX_HEADER_SIZE)
+internal	H1_OUT_FIXED_BYTES	const	untyped integer
+internal	H1_OUT_START_BYTES	const	type_of(mem.Kilobyte)
 internal	H1_Request	struct	struct
 internal	H1_Request.method	field	string
 internal	H1_Request.scheme	field	string
@@ -3168,6 +3172,8 @@ internal	finish_dns_connect	target	proc(d: ^DNS_Connect) -> (Socket, Resume_Resu
 internal	h1_answer	proc	proc(c: ^H1_Server, status: http.HTTP_Status, error: Error, failure: http.Error)
 internal	h1_body_fail	proc	proc(c: ^H1_Server, error: Error, status: http.HTTP_Status, failure: http.Error) -> Error
 internal	h1_body_read	proc	proc(c: ^H1_Server, buffer: []u8) -> (int, Error)
+internal	h1_buffer_resize	proc	proc(c: ^H1_Server, buffer: ^[]u8, size, keep: int) -> (cause: mem.Allocator_Error, failure: Error, refusal: budget.Scope_Error)
+internal	h1_buffers_shrink	proc	proc(c: ^H1_Server)
 internal	h1_client_config	proc	proc(r: ^Runtime, config: H1_Exchange_Config) -> (H1_Exchange_Config, bool)
 internal	h1_continue_rest	proc	proc(c: ^H1_Server) -> string
 internal	h1_continue_settle	proc	proc(c: ^H1_Server, rest: string) -> int
@@ -3210,6 +3216,7 @@ internal	h1_final_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more:
 internal	h1_head_not_started	proc	proc(raw: string) -> bool
 internal	h1_head_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
 internal	h1_io_failure	proc	proc(error: Error) -> http.Error
+internal	h1_out_room	proc	proc(c: ^H1_Server, fields: []http.Header) -> Error
 internal	h1_peer_left	proc	proc(c: ^H1_Server) -> (bool, Error)
 internal	h1_peer_watched	proc	proc(c: ^H1_Server) -> bool
 internal	h1_read_pending	proc	proc(c: ^H1_Server) -> Error
@@ -3256,6 +3263,7 @@ internal	h1_server_stop	proc	proc(c: ^H1_Server) -> Deadline
 internal	h1_server_task	proc	proc(c: ^H1_Server) -> ^Task
 internal	h1_server_valid	proc	proc(c: ^H1_Server) -> bool
 internal	h1_server_wait	proc	proc(c: ^H1_Server, read, write: bool, deadline: Deadline) -> Resume_Result
+internal	h1_staging_open	proc	proc(c: ^H1_Server) -> Error
 internal	h1_transfer_begin	proc	proc(t: ^H1_Transfer, stall: time.Duration)
 internal	h1_transfer_expired	proc	proc(t: ^H1_Transfer, rate: i64) -> bool
 internal	h1_transfer_left	proc	proc(t: ^H1_Transfer, rate: i64) -> time.Duration
