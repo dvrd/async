@@ -699,6 +699,16 @@ receive_feed :: proc(s: ^Connection_State, src: []u8, work: u32) -> Feed_Result 
 					continue
 				}
 
+				// A PRIORITY of another length than 5 for a closed stream is
+				// no frame in flight but a broken peer, and no RST_STREAM can
+				// answer it there: it is a connection error (section 5.4 lets
+				// any stream error be one). Whether the stream had closed, or
+				// was reaped, when it arrived is only the peer's timing.
+				if receive_priority_size_on_closed(s) {
+					receive_terminal(s, receive_connection_error(.Frame_Size_Error))
+					continue
+				}
+
 				r._phase = .Payload
 
 				if header.length == 0 {
@@ -1646,6 +1656,21 @@ receive_unknown_stream :: proc(s: ^Connection_State, id: u32) -> Receive_Step {
 	}
 
 	return { work_used = 1, error = .Protocol_Error, scope = .Connection }
+}
+
+// Whether the frame header read is a PRIORITY of another length than 5 for a
+// closed stream, still tracked or reaped.
+receive_priority_size_on_closed :: proc(s: ^Connection_State) -> bool {
+	r := &s._inbound
+	own, violation := r._frame_error.(Error_Code)
+
+	if r._header.kind != .Priority || !violation || own != .Frame_Size_Error {
+		return false
+	}
+
+	state, valid := stream_map_state(&s._streams, r._header.stream_id)
+
+	return valid && state == .Closed
 }
 
 // A stream error on a frame. A tracked stream's reset is the lifecycle's

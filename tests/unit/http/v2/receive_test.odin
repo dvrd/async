@@ -4892,6 +4892,7 @@ h2_malformed_priority_spends_one_token :: proc(t: ^testing.T) {
 
 // A faulty frame for a stream that finished and was not reaped yet is the
 // peer's error on a stream with nothing left to reset; the connection lives.
+// A short PRIORITY is the exception (see the test after this one).
 @(test)
 h2_stream_error_on_a_finished_stream_keeps_the_connection :: proc(t: ^testing.T) {
 	c: Connection
@@ -4911,7 +4912,6 @@ h2_stream_error_on_a_finished_stream_keeps_the_connection :: proc(t: ^testing.T)
 	test_lifecycle_pump(t, &c, &capture)
 	late: Test_Receive_Wire
 	test_receive_frame(&late, 8, 0, 1, []u8{0, 0, 0, 0})
-	test_receive_frame(&late, 2, 0, 1, []u8{0, 0, 0, 0})
 	// A RST_STREAM for a stream both sides ended may still arrive (RFC 9113
 	// section 5.1, closed): ignored.
 	test_receive_frame(&late, 3, 0, 1, []u8{0, 0, 0, 8})
@@ -4921,6 +4921,36 @@ h2_stream_error_on_a_finished_stream_keeps_the_connection :: proc(t: ^testing.T)
 	testing.expect_value(t, code, -1)
 	testing.expect_value(t, capture.resets, 0)
 	testing.expect(t, connection_reap(&c, handle) == nil)
+	assert(connection_destroy(&c) == nil)
+}
+
+// A PRIORITY of another length than 5 for a stream that finished and was not
+// reaped yet ends the connection with FRAME_SIZE_ERROR, as it does once the
+// stream is reaped: the outcome does not hang on when the reap happens.
+@(test)
+h2_malformed_priority_on_a_finished_stream_ends_the_connection :: proc(t: ^testing.T) {
+	c: Connection
+	capture: Test_Receive_Capture
+	test_unproductive_server(t, &c, &capture, 8)
+	block: [64]u8
+	n := test_receive_request(block[:], '0')
+	wire: Test_Receive_Wire
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block[:n])
+	assert(test_receive_drive(t, &c, &capture, wire.bytes[:wire.n]).error == nil)
+	handle, found := stream_map_find(&c._state._streams, 1)
+	assert(found)
+	response := [1]hpack.Field{{":status", "204", false}}
+	assert(connection_send_headers(&c, handle, response[:], true) == nil)
+	capture = {}
+	test_lifecycle_pump(t, &c, &capture)
+	late: Test_Receive_Wire
+	test_receive_frame(&late, 2, 0, 1, []u8{0, 0, 0, 0})
+	result := test_receive_drive(t, &c, &capture, late.bytes[:late.n])
+	code, _ := test_goaway_code(&capture)
+	testing.expect_value(t, result.error, Error_Code.Frame_Size_Error)
+	testing.expect_value(t, code, int(Error_Code.Frame_Size_Error))
+	testing.expect_value(t, capture.resets, 0)
 	assert(connection_destroy(&c) == nil)
 }
 
@@ -5222,6 +5252,36 @@ h2_malformed_priority_on_an_idle_stream_is_a_connection_error :: proc(t: ^testin
 	_ = connection_destroy(&c)
 }
 
+// A PRIORITY of another length than 5 for a stream no longer tracked (here
+// refused) is a broken peer, not a frame in flight: no RST_STREAM can answer
+// it, so it ends the connection with FRAME_SIZE_ERROR. Whether the stream was
+// still tracked when it arrived is only the peer's timing.
+@(test)
+h2_malformed_priority_on_an_untracked_stream_ends_the_connection :: proc(t: ^testing.T) {
+	c: Connection
+	capture: Test_Receive_Capture
+	untracked_server(t, &c, &capture)
+	wire: Test_Receive_Wire
+	// Stream 1 takes the only slot; stream 3 is refused and never tracked.
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS, 1, []u8{0x83, 0x87, 0x84, 0x01, 1, 'h'})
+	test_receive_frame(&wire, 1, FLAG_END_HEADERS, 3, []u8{0x83, 0x87, 0x84, 0x01, 1, 'h'})
+	result := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n], 64)
+	testing.expect_value(t, result.error, nil)
+	_, found := stream_map_find(&c._state._streams, 3)
+	testing.expect(t, !found)
+
+	wire = {}
+	test_receive_frame(&wire, 2, 0, 3, []u8{0, 0, 0, 0})
+	result = test_receive_drive(t, &c, &capture, wire.bytes[:wire.n], 64)
+	testing.expect_value(t, result.error, Error_Code.Frame_Size_Error)
+	resets, _ := untracked_count(&capture, 3)
+	goaways, code := untracked_count(&capture, 7)
+	testing.expect_value(t, resets, 1)
+	testing.expect_value(t, goaways, 1)
+	testing.expect_value(t, Error_Code(code), Error_Code.Frame_Size_Error)
+	_ = connection_destroy(&c)
+}
+
 @(test)
 h2_malformed_priority_on_an_open_stream_resets_it :: proc(t: ^testing.T) {
 	c: Connection
@@ -5257,12 +5317,11 @@ h2_faulty_frames_on_a_refused_stream_are_not_reset_again :: proc(t: ^testing.T) 
 	_, found := stream_map_find(&c._state._streams, 3)
 	testing.expect(t, !found)
 
-	// WINDOW_UPDATE with a zero increment, a short PRIORITY: both are stream
-	// errors, and both name a stream that was already reset. DATA and
-	// trailers the peer sent before it read the refusal are dropped.
+	// A WINDOW_UPDATE with a zero increment is a stream error that names a
+	// stream already reset. DATA and trailers the peer sent before it read
+	// the refusal are dropped.
 	wire = {}
 	test_receive_frame(&wire, 8, 0, 3, []u8{0, 0, 0, 0})
-	test_receive_frame(&wire, 2, 0, 3, []u8{0, 0, 0, 0})
 	test_receive_frame(&wire, 0, 0, 3, []u8{'x'})
 	test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, 3, []u8{0x40, 1, 'a', 1, 'b'})
 	test_receive_frame(&wire, 6, 0, 0, []u8{1, 2, 3, 4, 5, 6, 7, 8})
