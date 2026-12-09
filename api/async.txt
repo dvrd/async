@@ -2594,7 +2594,7 @@ internal	Server_Connection.socket	field	Socket
 internal	Server_Connection.stream	field	Stream
 internal	Server_Connection.phase	field	Server_Connection_Phase
 internal	Server_Connection.h1	field	H1_Server
-internal	Server_Connection.h2	field	H2_Server
+internal	Server_Connection.h2	field	^H2_Server
 internal	Server_Connection.protocol	field	Protocol
 internal	Server_Connection.peer	field	net.Address
 internal	Server_Connection.handshake	field	bool

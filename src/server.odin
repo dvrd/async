@@ -328,7 +328,11 @@ Server_Connection :: struct {
 	stream:   Stream,
 	phase:    Server_Connection_Phase,
 	h1:       H1_Server,
-	h2:       H2_Server,
+	// HTTP/2's facade, allocated once the connection chose HTTP/2, so an
+	// HTTP/1.1 connection does not carry it; freed after the connection
+	// left the server's list, since another thread may shut it down until
+	// then.
+	h2:       ^H2_Server,
 	// The facade serving the connection, then serving: set once it began.
 	protocol: Protocol,
 	// The peer's address (max_connections_per_address), when it was read.
@@ -1860,7 +1864,7 @@ server_connection_idle :: proc(conn: ^Server_Connection) -> bool {
 			h._used == 0 &&
 			!sync.atomic_load(&h._shutdown)
 	case .Serve_H2:
-		h := &conn.h2
+		h := conn.h2
 
 		return h._self == h && !sync.atomic_load(&h._shutdown) && !h2_server_any_request(h)
 	case .Begin, .Handshake, .Choose, .Serve_WS, .Close, .Abort, .Quiesce, .Finished:
@@ -1881,7 +1885,7 @@ server_connection_shed :: proc(conn: ^Server_Connection) {
 	case .HTTP1:
 		h1_server_shutdown(&conn.h1, {})
 	case .HTTP2:
-		h2_server_shutdown(&conn.h2, {})
+		h2_server_shutdown(conn.h2, {})
 	case .HTTP3:
 	}
 }
@@ -2250,7 +2254,7 @@ server_connection_shutdown :: proc(conn: ^Server_Connection) {
 	case .HTTP1:
 		h1_server_shutdown(&conn.h1, {})
 	case .HTTP2:
-		h2_server_shutdown(&conn.h2, conn.server._stop)
+		h2_server_shutdown(conn.h2, conn.server._stop)
 	case .HTTP3:
 	}
 }
@@ -2385,7 +2389,7 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 					h1_server_shutdown(&conn.h1, {})
 				} else {
 					h2_server_shutdown(
-						&conn.h2,
+						conn.h2,
 						{
 							at = sync.atomic_load(&s._stop_at),
 							epoch = sync.atomic_load(&s._stop_epoch),
@@ -2433,7 +2437,7 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 			conn.phase = .Quiesce
 		case .Serve_H2:
 			// .Done comes once the Stream is closed and quiescent.
-			return h2_server_resume(&conn.h2)
+			return h2_server_resume(conn.h2)
 		case .Close:
 			if conn.closing == {} {
 				conn.closing = deadline_after(s._runtime, SERVER_CLOSE_TIMEOUT)
@@ -2497,7 +2501,14 @@ server_connection_h2 :: proc(conn: ^Server_Connection) -> bool {
 		config.allocator = load_allocator(&conn._load)
 	}
 
-	if h2_server_begin(&conn.h2, &conn.task, &conn.stream, config, server_h2_handler, conn) != nil {
+	h2, allocation := new(H2_Server, s._allocator)
+
+	if allocation != nil {
+		return false
+	}
+
+	conn.h2 = h2
+	if h2_server_begin(h2, &conn.task, &conn.stream, config, server_h2_handler, conn) != nil {
 		return false
 	}
 
@@ -2518,7 +2529,7 @@ server_connection_cancel :: proc(data: rawptr) -> Resume_Result {
 	case .Finished:
 		return .Done
 	case .Serve_H2:
-		return h2_server_cancel(&conn.h2)
+		return h2_server_cancel(conn.h2)
 	case .Serve_H1:
 		// The facade calls the handler once more (request_closed) and aborts
 		// the Stream.
@@ -2550,7 +2561,10 @@ server_connection_done :: proc(data: rawptr) {
 	s := conn.server
 	sync.atomic_store(&conn.idle, false)
 	server_h2_release_records(conn)
-	h2_server_destroy(&conn.h2)
+	if conn.h2 != nil {
+		h2_server_destroy(conn.h2)
+	}
+
 	h1_server_destroy(&conn.h1)
 	if conn.deferred_begun {
 		deferred_destroy(&conn.deferred)
@@ -2572,6 +2586,10 @@ server_connection_done :: proc(data: rawptr) {
 
 	sync.unlock(&s._mutex)
 	// The server may be gone from here on: only locals.
+	if conn.h2 != nil {
+		free(conn.h2, allocator)
+	}
+
 	free(conn, allocator)
 	_ = signal_wake(signal)
 	signal_release(&signal)
@@ -2764,7 +2782,7 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 // makes its closing call final): freed before h2_server_destroy, which
 // releases the request scopes their answers come from.
 server_h2_release_records :: proc(conn: ^Server_Connection) {
-	if conn.h2._self != &conn.h2 {
+	if conn.h2 == nil || conn.h2._self != conn.h2 {
 		return
 	}
 

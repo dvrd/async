@@ -835,3 +835,19 @@ server_ws_refuse_owns_only_what_it_sent :: proc(t: ^testing.T) {
 	testing.expect_value(t, sent, Error(.Not_Initialized))
 	testing.expect(t, !record._owned, "a refusal that was not sent is not owned")
 }
+
+// An HTTP/1.1 connection does not carry the HTTP/2 facade: the record holds a
+// pointer the connection fills only when it chooses HTTP/2, and one without
+// it has no HTTP/2 records to release.
+@(test)
+server_connection_holds_http2_only_when_chosen :: proc(t: ^testing.T) {
+	conn := new(Server_Connection)
+	defer free(conn)
+	testing.expect_value(t, size_of(conn.h2), size_of(rawptr))
+	conn.phase = .Serve_H1
+	server_h2_release_records(conn)
+	testing.expect(t, conn.h2 == nil)
+	server_connection_shutdown(conn)
+	conn.protocol, conn.serving = .HTTP2, true
+	server_connection_shed(conn)
+}
