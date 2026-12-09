@@ -42,7 +42,7 @@ h3_idle_unauthenticated_initial_does_not_refresh_and_release_is_once :: proc(t: 
 	live_ingest(s, bad[:])
 	testing.expect(t, s.idle.last_activity == before && !s.dead)
 	// Explicitly owned producer state is released exactly once by quiet expiry.
-	s.in_streams[0].used = true
+	_ = live_in_stream(s, 0)
 	s.in_streams[0].dispatched = true
 	s.idle.last_activity = transport_now() - 40000
 	testing.expect(t, !live_timing_tick(s) && s.dead && !s.have_socket && releases == 1)

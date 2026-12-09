@@ -1095,6 +1095,11 @@ live_release :: proc(s: ^Live, slot: ^In_Stream, reason: Release_Reason) {
 		return
 	}
 
+	if live_slot_open(slot) {
+		s.open_requests -= 1
+		assert(s.open_requests >= 0)
+	}
+
 	slot.released = true
 	slot.request.release_reason = reason
 

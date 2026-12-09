@@ -63,7 +63,7 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, faul
 	peer.pending_output.n = 1
 	peer.pending_output.bytes[0] = 0x47
 	peer.pending_output.peer = endpoint
-	peer.in_streams[0].used = true
+	_ = live_in_stream(peer, 0)
 	peer.in_streams[0].dispatched = true
 	peer.in_streams[0].request.deadline = time.time_add(time.now(), 5 * time.Second)
 	peer.on_request_user = &probe
@@ -162,7 +162,7 @@ h3_server_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^te
 	peer.transport.initialized = true
 	peer.transport.phase = .Draining
 	peer.transport.draining_until = transport_now() - 1
-	peer.in_streams[0].used = true
+	_ = live_in_stream(peer, 0)
 	peer.in_streams[0].dispatched = true
 	peer.on_request_user = &probe
 	peer.on_request_release = proc(data: rawptr, _: ^Server_Request) {
@@ -241,7 +241,7 @@ h3_server_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) 
 	peer.transport.phase = .Draining
 	peer.transport.draining_until = transport_now() + 10000
 	peer.shutdown.close_started = true
-	peer.in_streams[0].used = true
+	_ = live_in_stream(peer, 0)
 	peer.in_streams[0].dispatched = true
 	peer.in_streams[0].request.deadline = time.time_add(time.now(), 5 * time.Second)
 	peer.on_request_user = &probe

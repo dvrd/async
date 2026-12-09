@@ -616,6 +616,10 @@ Live :: struct {
 	// live_in_stream claims a slot and live_slot_clear gives it back, so it
 	// stays exact.
 	slot_index:                                                [LIVE_SLOT_INDEX]Live_Slot_Entry,
+	// Slots holding a request the application has not released
+	// (live_slot_open), kept by live_in_stream, live_release and
+	// live_slot_clear.
+	open_requests:                                             int,
 	reason:                                                    string,
 	reason_buf:                                                [180]u8,
 	// The connection is ending (the second GOAWAY went out, or a local
@@ -2553,6 +2557,11 @@ live_in_stream :: proc(state: ^Live, id: u64) -> ^In_Stream {
 			slot.used = true
 			slot.id = id
 			live_slot_index(state, id, index)
+
+			if live_slot_open(&slot) {
+				state.open_requests += 1
+			}
+
 			return &slot
 		}
 	}
@@ -2574,11 +2583,22 @@ live_in_stream_scan :: proc(state: ^Live, id: u64) -> ^In_Stream {
 
 // Gives a slot back: it leaves the index.
 live_slot_clear :: proc(state: ^Live, slot: ^In_Stream) {
+	if live_slot_open(slot) {
+		state.open_requests -= 1
+		assert(state.open_requests >= 0)
+	}
+
 	if slot.used {
 		live_slot_unindex(state, slot.id)
 	}
 
 	slot^ = {}
+}
+
+// Whether slot holds a request of the peer that the application has not
+// released (Live.open_requests).
+live_slot_open :: proc(slot: ^In_Stream) -> bool {
+	return slot.used && slot.id & 3 == 0 && !slot.released
 }
 
 // Consecutive ids of one kind take consecutive entries.
@@ -3044,10 +3064,8 @@ listener_pressed :: proc(s: ^Server) -> bool {
 // response is not done when its FIN is handed to the transport, which may
 // hold a whole stream window of it.
 live_requests_in_flight :: proc(s: ^Live) -> bool {
-	for &slot in s.in_streams {
-		if slot.used && slot.id & 3 == 0 && !slot.released {
-			return true
-		}
+	if s.open_requests > 0 {
+		return true
 	}
 
 	if !s.adopted && !s.early_started {

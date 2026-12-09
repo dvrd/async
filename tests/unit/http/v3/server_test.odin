@@ -717,8 +717,9 @@ test_server_close :: proc(ts: ^Test_Server) {
 // The stream-to-slot index follows every claim, release and return of a
 // slot: after each step of a fixed-seed random sequence over request and
 // unidirectional ids, live_slot_find agrees with a scan of the slots
-// (live_in_stream_scan) for every id. The sequence fills the table, thins
-// it, and then gives every slot back.
+// (live_in_stream_scan) for every id, and the count of open requests agrees
+// with a count of the slots. The sequence fills the table, thins it, and
+// then gives every slot back.
 @(test)
 h3_live_slot_index_agrees_with_the_scan :: proc(t: ^testing.T) {
 	s := new(Live)
@@ -759,6 +760,13 @@ h3_live_slot_index_agrees_with_the_scan :: proc(t: ^testing.T) {
 		}
 
 		testing.expect(t, live_slot_find(s, id) == live_in_stream_scan(s, id), "the index and the scan disagree")
+		open := 0
+
+		for &slot in s.in_streams {
+			open += int(live_slot_open(&slot))
+		}
+
+		testing.expectf(t, s.open_requests == open, "step %d: %d open, counted %d", step, open, s.open_requests)
 
 		if step % 16 == 0 {
 			for other in ids {
@@ -1219,4 +1227,28 @@ h3_server_service_within_a_burst_takes_only_what_is_due :: proc(t: ^testing.T) {
 	server_service(&s.ln, true)
 	testing.expect(t, established.next_due_ms != H3_SERVICE_FAR, "the complete pass services it")
 	testing.expect_value(t, established.sent_bytes_in, established.bytes_in)
+}
+
+// The count of open requests follows the slots: a request of the peer counts
+// from its claim to its release or its slot's return, a unidirectional
+// stream never does.
+@(test)
+h3_open_requests_count_follows_the_slots :: proc(t: ^testing.T) {
+	s := new(Live)
+	defer free(s)
+	a := live_in_stream(s, 0)
+	b := live_in_stream(s, 4)
+	control := live_in_stream(s, 2)
+	testing.expect(t, live_in_stream(s, 4) == b, "a claimed slot is found, not claimed again")
+	testing.expect_value(t, s.open_requests, 2)
+	testing.expect(t, live_requests_in_flight(s))
+	live_release(s, a, .Completed)
+	live_release(s, a, .Completed)
+	testing.expect_value(t, s.open_requests, 1)
+	live_slot_clear(s, a)
+	live_slot_clear(s, control)
+	testing.expect_value(t, s.open_requests, 1)
+	live_slot_clear(s, b)
+	testing.expect_value(t, s.open_requests, 0)
+	testing.expect(t, !live_requests_in_flight(s))
 }
