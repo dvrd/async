@@ -730,7 +730,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			}
 
 			attach_ack(c, &req, .Application, now)
-			frame: [CONNECTION_MAX_DATAGRAM]u8
+			frame: [CONNECTION_MAX_DATAGRAM]u8 = ---
 			at, ok := encode_ack_if(c, frame[:], 0, req)
 
 			if ok {
@@ -799,7 +799,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		}
 
 		attach_ack(c, &req, .Application, now)
-		frame: [CONNECTION_MAX_DATAGRAM]u8
+		frame: [CONNECTION_MAX_DATAGRAM]u8 = ---
 		at, ok := encode_ack_if(c, frame[:], 0, req)
 
 		if !ok {
@@ -823,7 +823,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			// The sender is application-limited once the stream has nothing
 			// buffered past this packet.
 			req.more_data = off + n < b.n
-			payload: [CONNECTION_MAX_DATAGRAM]u8
+			payload: [CONNECTION_MAX_DATAGRAM]u8 = ---
 			win_read(c, b, .Send, b.send_base + u64(off), payload[:n])
 			at, ok = encode_stream(frame[:], at, b.id, b.send_base + u64(off), payload[:n], fin)
 		}

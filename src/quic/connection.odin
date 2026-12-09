@@ -1025,7 +1025,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	}
 
 	previous_keys_tick(c, now)
-	packet: [CONNECTION_MAX_DATAGRAM]u8
+	packet: [CONNECTION_MAX_DATAGRAM]u8 = ---
 	copy(packet[:], datagram)
 	if handshake_header_protection_remove(
 		&c.hs,
@@ -1075,7 +1075,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		return discard_reset(c, datagram)
 	}
 
-	plain: [CONNECTION_MAX_DATAGRAM]u8
+	plain: [CONNECTION_MAX_DATAGRAM]u8 = ---
 	pn, oerr := handshake_payload_open(
 		&c.hs,
 		plain[:],
@@ -3014,8 +3014,8 @@ seal_and_emit :: proc(
 		return 0, .Protocol
 	}
 
-	plain: [CONNECTION_MAX_DATAGRAM]u8
-	packet: [CONNECTION_MAX_DATAGRAM]u8
+	plain: [CONNECTION_MAX_DATAGRAM]u8 = ---
+	packet: [CONNECTION_MAX_DATAGRAM]u8 = ---
 	copy(plain[:len(content)], content)
 	for i in len(content) ..< plain_len {
 		plain[i] = 0
@@ -3087,7 +3087,7 @@ seal_and_emit :: proc(
 
 	sent := req
 	sent.bytes = total
-	discard: [CONNECTION_MAX_DATAGRAM]u8
+	discard: [CONNECTION_MAX_DATAGRAM]u8 = ---
 	n, err := recovery_emit(&c.model, now, discard[:], sent)
 
 	if err != .None {

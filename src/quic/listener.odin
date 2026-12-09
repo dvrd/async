@@ -1097,7 +1097,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 	}
 
 	context.allocator = s.allocator
-	packet: [4096]u8
+	packet: [4096]u8 = ---
 	n, from, metadata, e := listener_receive(s, packet[:])
 	outer_tick, outer_wall := turn_begin()
 	defer turn_end(outer_tick, outer_wall)
