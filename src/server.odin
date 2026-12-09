@@ -545,6 +545,10 @@ server_begin :: proc(
 		h3.handshake_admit = server_h3_handshake_admit
 		h3.handshake_release = server_h3_handshake_release
 		h3.handshake_user = s
+		if h3.listeners == 0 {
+			h3.listeners = h3_default_listeners(s._runtime)
+		}
+
 		if error := h3_server_begin(&s._h3, task, h3, server_h3_handler, s); error != nil {
 			server_release(s)
 			return error

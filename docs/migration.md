@@ -8,11 +8,11 @@ The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed
 
 ### HTTP/3 serves a port from one listener per worker (`H3_Server_Config.listeners`)
 
-One task drove the HTTP/3 listener, so HTTP/3 used one core whatever the runtime's workers. `H3_Server_Config.listeners` binds that many UDP sockets to the port with SO_REUSEPORT, each driven by a task pinned to a worker of its own (`register_on`, new in `shared:async/runtime`, with `worker_count`). The kernel spreads clients among the sockets by address. Every connection id a listener issues carries its index (byte 2, after the reset key id), so a packet that reaches another socket, after the client's address changed or a Retry, is handed to the listener that owns its connection. Zero is one listener, as before. `max_connections` is per listener.
+One task drove the HTTP/3 listener, so HTTP/3 used one core whatever the runtime's workers. `H3_Server_Config.listeners` binds that many UDP sockets to the port with SO_REUSEPORT, each driven by a task pinned to a worker of its own (`register_on`, new in `shared:async/runtime`, with `worker_count`). The kernel spreads clients among the sockets by address. Every connection id a listener issues carries its index (byte 2, after the reset key id), so a packet that reaches another socket, after the client's address changed or a Retry, is handed to the listener that owns its connection. Zero is one listener, as before; `Server_Config.http3` with zero takes `h3_default_listeners`: one per worker on Linux, one elsewhere (Darwin gives a port's datagrams all to the socket bound last). `max_connections` is per listener.
 
 - With more than one listener the handler runs on each listener's task, at once, with that listener's `H3_Server`; the h3_ calls take the one the handler was given.
-- `h3_server_cancel`, and `h3_server_resume` after a shutdown, return `.Waiting` until the other listeners ended; the last one wakes the task. Call `h3_server_destroy` only after one of them returned `.Done`.
-- **Hosts check:** a host that drives `H3_Server` itself and sets `listeners` must make its handler safe to run on several workers and wait for `.Done` before `h3_server_destroy`. Nothing changes for a host that leaves it zero.
+- `h3_server_cancel`, and `h3_server_resume` after a shutdown, return `.Waiting` until the other listeners ended; the last one wakes the task. Call `h3_server_destroy` only after one of them returned `.Done`. `server_cancel` waits for them too.
+- **Hosts check:** a host that drives `H3_Server` itself and sets `listeners` must make its handler safe to run on several workers and wait for `.Done` before `h3_server_destroy`. Nothing changes for a host that leaves it zero. A unified `Server` on Linux now serves HTTP/3 from every worker, and its handler already ran on several; nothing to change.
 
 ### Each worker has its own reactor, and a task stays on the worker it was placed on
 
