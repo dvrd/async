@@ -190,8 +190,12 @@ Connection :: struct {
 	crypto_mem:                                  [3][CONNECTION_CRYPTO_BYTES]u8,
 	streams:                                     Stream_Pool,
 	bufs:                                        [CONNECTION_STREAMS]Buf,
-	// Each used record's slot in bufs by stream id (find_buf).
+	// Each used record's slot in bufs by stream id (find_buf), and the used
+	// slots themselves (used_records), with each one's place among them.
 	buf_index:                                   Id_Index,
+	used_slots:                                  [CONNECTION_STREAMS]u8,
+	used_at:                                     [CONNECTION_STREAMS]u8,
+	used_count:                                  int,
 	// A record may have a STOP_SENDING to send or send again: set where one
 	// is wanted or lost, cleared by a send_stop_progress pass that found none.
 	stop_pending:                                bool,
@@ -781,6 +785,7 @@ cancel :: proc(c: ^Connection) {
 	}
 
 	id_index_clear(&c.buf_index)
+	c.used_count = 0
 	pool_reset(c)
 }
 
@@ -1553,21 +1558,25 @@ find_buf :: proc(c: ^Connection, id: u64) -> ^Buf {
 release_record :: proc(c: ^Connection, buf: ^Buf) {
 	if buf.used {
 		id_index_remove(&c.buf_index, buf.id)
+		slot := u8(buf_index(c, buf))
+		at := c.used_at[slot]
+		last := c.used_slots[c.used_count - 1]
+		c.used_slots[at] = last
+		c.used_at[last] = at
+		c.used_count -= 1
 	}
 
 	buf^ = {}
 }
 
+// The slots in bufs of the used records, in no particular order. Valid until
+// a record is claimed or released.
+used_records :: proc(c: ^Connection) -> []u8 {
+	return c.used_slots[:c.used_count]
+}
+
 free_records :: proc(c: ^Connection) -> int {
-	n := 0
-
-	for b in c.bufs {
-		if !b.used {
-			n += 1
-		}
-	}
-
-	return n
+	return len(c.bufs) - c.used_count
 }
 
 new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
@@ -1577,6 +1586,9 @@ new_record :: proc(c: ^Connection, id: u64) -> ^Buf {
 			buf.used = true
 			buf.id = id
 			id_index_insert(&c.buf_index, id, i)
+			c.used_at[i] = u8(c.used_count)
+			c.used_slots[c.used_count] = u8(i)
+			c.used_count += 1
 			return &buf
 		}
 	}
@@ -1727,17 +1739,15 @@ stream_limit_exceeded :: proc(c: ^Connection, parsed: Parsed) -> bool {
 // bytes and the FIN or RESET_STREAM acknowledged, and the received end handed
 // to the application or abandoned by it with STOP_SENDING.
 reap :: proc(c: ^Connection) {
-	for &b in c.bufs {
-		if !b.used {
-			continue
-		}
-
+	// Backward: releasing a record moves the last used slot into its place.
+	for k := c.used_count - 1; k >= 0; k -= 1 {
+		b := &c.bufs[c.used_slots[k]]
 		local := b.id % 2 == u64(c.role)
 		uni := b.id & 2 != 0
 
 		if !uni || local {
 			if b.fin && b.fin_acked {
-				compact_send(c, &b)
+				compact_send(c, b)
 			}
 
 			if !(b.reset && b.reset_acked || b.fin && b.fin_acked && b.n == 0) {
@@ -1768,9 +1778,9 @@ reap :: proc(c: ^Connection) {
 			c.model.max_streams_recv = max(c.recv_streams[0], c.recv_streams[1])
 		}
 
-		win_clear(c, &b, .Send)
-		win_clear(c, &b, .Recv)
-		release_record(c, &b)
+		win_clear(c, b, .Send)
+		win_clear(c, b, .Recv)
+		release_record(c, b)
 	}
 }
 

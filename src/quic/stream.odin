@@ -177,8 +177,8 @@ readable_ids :: proc(c: ^Connection, dst: []u64) -> []u64 {
 	assert(len(dst) >= len(c.bufs))
 	n := 0
 
-	for b in c.bufs {
-		if buf_readable(b) {
+	for slot in used_records(c) {
+		if b := c.bufs[slot]; buf_readable(b) {
 			dst[n] = b.id
 			n += 1
 		}

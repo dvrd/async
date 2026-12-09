@@ -3007,8 +3007,10 @@ live_requests_in_flight :: proc(s: ^Live) -> bool {
 		return false
 	}
 
-	for &b in s.transport.bufs {
-		if !b.used || b.id & 3 != 0 {
+	for slot in quic.used_records(&s.transport) {
+		b := &s.transport.bufs[slot]
+
+		if b.id & 3 != 0 {
 			continue
 		}
 

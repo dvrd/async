@@ -891,3 +891,31 @@ drain_lasts_three_ptos_with_the_ack_delay :: proc(t: ^testing.T) {
 	timer := connection_timer(c, 1000)
 	testing.expect(t, timer.armed && timer.at == 1000 + 3 * 165)
 }
+
+// used_records names every claimed record once, whatever order records are
+// claimed and released in, and free_records counts the rest.
+@(test)
+used_records_follow_claims_and_releases :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+
+	for id in 0 ..< u64(10) {
+		_ = new_record(c, 4 * id)
+	}
+
+	release_record(c, find_buf(c, 0))
+	release_record(c, find_buf(c, 20))
+	release_record(c, find_buf(c, 36))
+	_ = new_record(c, 400)
+	testing.expect_value(t, free_records(c), CONNECTION_STREAMS - 8)
+
+	seen: [CONNECTION_STREAMS]bool
+	for slot in used_records(c) {
+		b := c.bufs[slot]
+		testing.expect(t, b.used && !seen[slot], "a used record, once")
+		testing.expect(t, b.id != 0 && b.id != 20 && b.id != 36, "not a released one")
+		seen[slot] = true
+	}
+
+	testing.expect_value(t, len(used_records(c)), 8)
+}
