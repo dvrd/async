@@ -1446,6 +1446,11 @@ Stream_Map :: struct {
 	_slots:                        []Stream_Slot,
 	_index, _free:                 []u32,
 	_free_count:                   int,
+	// The slots of the closed streams, sorted by id as _index is: the
+	// lifecycle's sweep walks these (stream_map_closed_after), not the open
+	// streams, which give it nothing to do.
+	_closed:                       []u32,
+	_closed_count:                 int,
 	_allocator:                    mem.Allocator,
 	_config:                       Stream_Map_Config,
 	_active, _reserved, _occupied: int,
@@ -1534,6 +1539,15 @@ stream_map_init :: proc(
 		return fe
 	}
 
+	closed, ce := stream_metadata_allocate(u32, config.initial_capacity, allocator)
+
+	if ce != nil {
+		delete(free, allocator)
+		delete(index, allocator)
+		delete(slots, allocator)
+		return ce
+	}
+
 	for i in 0 ..< len(free) {
 		free[i] = u32(len(free) - 1 - i)
 	}
@@ -1542,6 +1556,7 @@ stream_map_init :: proc(
 
 	if stream_owner_serial == max(u64) {
 		sync.mutex_unlock(&stream_owner_mutex)
+		delete(closed, allocator)
 		delete(free, allocator)
 		delete(index, allocator)
 		delete(slots, allocator)
@@ -1558,6 +1573,7 @@ stream_map_init :: proc(
 		_index      = index,
 		_free       = free,
 		_free_count = len(free),
+		_closed     = closed,
 		_allocator  = allocator,
 		_config     = config,
 	}
@@ -1572,7 +1588,9 @@ stream_map_destroy :: proc(registry: ^Stream_Map) {
 
 	slots, index, free, allocator := registry._slots, registry._index, registry._free,
 		registry._allocator
+	closed := registry._closed
 	registry^ = {}
+	delete(closed, allocator)
 	delete(free, allocator)
 	delete(index, allocator)
 	delete(slots, allocator)
@@ -1613,9 +1631,19 @@ stream_map_reserve :: proc(registry: ^Stream_Map, capacity: int) -> Error {
 		return fe
 	}
 
+	closed, ce := stream_metadata_allocate(u32, capacity, allocator)
+
+	if ce != nil {
+		delete(free, allocator)
+		delete(index, allocator)
+		delete(next, allocator)
+		return ce
+	}
+
 	copy(next, registry._slots)
 	copy(index, registry._index[:registry._occupied])
 	copy(free, registry._free[:registry._free_count])
+	copy(closed, registry._closed[:registry._closed_count])
 	old_capacity := len(registry._slots)
 
 	for i in old_capacity ..< capacity {
@@ -1623,8 +1651,11 @@ stream_map_reserve :: proc(registry: ^Stream_Map, capacity: int) -> Error {
 	}
 
 	old_slots, old_index, old_free := registry._slots, registry._index, registry._free
+	old_closed := registry._closed
 	registry._slots, registry._index, registry._free = next, index, free
+	registry._closed = closed
 	registry._free_count += capacity - old_capacity
+	delete(old_closed, allocator)
 	delete(old_free, allocator)
 	delete(old_index, allocator)
 	delete(old_slots, allocator)
@@ -1966,6 +1997,12 @@ stream_map_step :: proc(
 		if slot.info.close_reason == .End_Stream {
 			registry._completed += 1
 		}
+
+		position, _ := stream_map_closed_position(registry, slot.info.id)
+		count := registry._closed_count
+		copy(registry._closed[position + 1:count + 1], registry._closed[position:count])
+		registry._closed[position] = handle.slot
+		registry._closed_count += 1
 	}
 
 	return next.disposition, {}, .Local
@@ -2002,6 +2039,11 @@ stream_map_reap :: proc(registry: ^Stream_Map, handle: Stream_Handle) -> Error {
 	)
 	registry._occupied -= 1
 	registry._index[registry._occupied] = 0
+	closed, listed := stream_map_closed_position(registry, slot.info.id)
+	assert(listed)
+	count := registry._closed_count
+	copy(registry._closed[closed:count - 1], registry._closed[closed + 1:count])
+	registry._closed_count -= 1
 	slot.occupied = false
 	slot.info = {}
 
@@ -2133,6 +2175,44 @@ stream_map_slot_usable :: proc(registry: ^Stream_Map) -> bool {
 // Sorted occupied-slot index: lookups depend on live/retained records rather
 // than reserved capacity. Insert/remove shifts only occupied entries; free-slot
 // admission is a stack. No per-stream allocation or ever-growing tombstone map.
+// Where id is, or would go, in the closed streams' list (_closed).
+stream_map_closed_position :: proc(registry: ^Stream_Map, id: u32) -> (int, bool) {
+	low, high := 0, registry._closed_count
+
+	for low < high {
+		middle := low + (high - low) / 2
+
+		if registry._slots[registry._closed[middle]].info.id < id {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+
+	found := low < registry._closed_count && registry._slots[registry._closed[low]].info.id == id
+
+	return low, found
+}
+
+// The closed stream with the lowest id above cursor, as lifecycle_next finds
+// any stream.
+stream_map_closed_after :: proc(registry: ^Stream_Map, cursor: u32) -> (Stream_Handle, bool) {
+	if cursor == max(u32) {
+		return {}, false
+	}
+
+	position, _ := stream_map_closed_position(registry, cursor + 1)
+
+	if position == registry._closed_count {
+		return {}, false
+	}
+
+	index := registry._closed[position]
+	slot := registry._slots[index]
+
+	return { registry._owner_id, index, slot.generation, slot.info.id }, true
+}
+
 stream_map_index :: proc(registry: ^Stream_Map, id: u32) -> (int, bool) {
 	low, high := 0, registry._occupied
 

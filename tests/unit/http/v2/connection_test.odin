@@ -1938,3 +1938,45 @@ h2_peer_settings_closed_send_window :: proc(t: ^testing.T) {
 	)
 	assert(connection_destroy(&c) == nil)
 }
+
+// The map lists its closed streams in id order, whatever order they closed
+// in, through a reserve that moves its storage, and drops a stream from the
+// list when it is reaped; stream_map_closed_after walks that list.
+@(test)
+h2_stream_map_lists_its_closed_streams :: proc(t: ^testing.T) {
+	registry: Stream_Map
+	testing.expect_value(t, stream_map_init(&registry, {.Server, 4, 8, 0}, rt.heap_allocator()), nil)
+	defer stream_map_destroy(&registry)
+	handles: [4]Stream_Handle
+	for &h, i in handles {
+		opened, error, _ := stream_map_remote(&registry, u32(2 * i + 1))
+		assert(error == nil)
+		h = opened
+	}
+	_, none := stream_map_closed_after(&registry, 0)
+	testing.expect(t, !none, "no stream closed")
+
+	for i in ([]int{2, 0, 3}) {
+		_, error, _ := stream_map_step(&registry, handles[i], .Receive_Reset)
+		assert(error == nil)
+	}
+	testing.expect_value(t, stream_map_reserve(&registry, 16), nil)
+	testing.expect_value(t, registry._closed_count, 3)
+	ids: [dynamic]u32
+	defer delete(ids)
+	cursor: u32
+	for {
+		h, found := stream_map_closed_after(&registry, cursor)
+		if !found {
+			break
+		}
+		append(&ids, h.stream_id)
+		cursor = h.stream_id
+	}
+	testing.expectf(t, len(ids) == 3 && ids[0] == 1 && ids[1] == 5 && ids[2] == 7, "%v", ids[:])
+
+	testing.expect_value(t, stream_map_reap(&registry, handles[0]), nil)
+	first, found := stream_map_closed_after(&registry, 0)
+	testing.expect(t, found && first == handles[2], "5 is the first closed stream left")
+	testing.expect_value(t, registry._closed_count, 2)
+}
