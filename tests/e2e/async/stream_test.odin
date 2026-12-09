@@ -699,6 +699,9 @@ Parked_Writer :: struct {
 	},
 	written:  int,
 	error:    async.Error,
+	// What a read wait returned once the message was written: the write's
+	// own completion, which nothing waits for, is no reason to resume.
+	read_wait: async.Error,
 	// Posted once stream_write took the whole message, before the task
 	// parks; the task leaves its park once released is set and it is woken.
 	parked:   sync.Sema,
@@ -770,6 +773,7 @@ parked_writer_resume :: proc(data: rawptr) -> async.Resume_Result {
 				}
 				return parked_writer_fail(w, error)
 			}
+			w.read_wait = async.stream_wait(&w.stream, true, false, {})
 			w.step = .Parked
 			sync.post(&w.parked)
 		case .Parked:
@@ -874,6 +878,7 @@ stream_write_sends_a_tls_record_before_it_returns :: proc(t: ^testing.T) {
 	testing.expectf(t, handshake == nil, "client handshake: %v", handshake)
 	parked := sync.sema_wait_with_timeout(&w.parked, 10 * time.Second)
 	testing.expectf(t, parked, "the server wrote its message (%d bytes, %v)", w.written, w.error)
+	testing.expect_value(t, w.read_wait, async.Error(.Pending))
 	if handshake == nil && parked {
 		// The server task is parked: only what stream_write already sent can
 		// arrive. The read deadline only bounds the failure.

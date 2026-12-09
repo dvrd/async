@@ -479,7 +479,25 @@ stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error 
 		return error
 	}
 
-	if result == .Yield || stream_progress(s) != before || s._yield {
+	after := stream_progress(s)
+
+	if open && t != nil && (read || write) {
+		// A read or write completed that the caller does not wait on: the
+		// call that collects it (stream_read, stream_write) needs no resume
+		// of its own. Each TLS write would otherwise cost one more resume.
+		// A caller that waits on neither waits for what the Stream needs
+		// itself (a close behind the write in flight), and any completion
+		// moves that.
+		if !read {
+			after[0] = before[0]
+		}
+
+		if !write {
+			after[1] = before[1]
+		}
+	}
+
+	if result == .Yield || after != before || s._yield {
 		s._yield = false
 		return {}
 	}
