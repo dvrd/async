@@ -712,9 +712,9 @@ socket_admission_locked :: proc(r: ^Runtime, rx: ^Reactor, owner: ^Task) -> Erro
 	if owner.state == .Queued { return .Task_Busy }
 	if (owner.state == .Running && owner != _current_task) { return .Task_Busy }
 
-	held := intrinsics.atomic_load_explicit(&r.io_used, .Relaxed)
-
-	if rx.free_count == 0 && held >= r.io_capacity {
+	// As io_take judges it: a free slot of this worker's does not help once
+	// the runtime's sockets fill its io capacity.
+	if intrinsics.atomic_load_explicit(&r.io_used, .Relaxed) >= r.io_capacity {
 		return .Capacity
 	}
 

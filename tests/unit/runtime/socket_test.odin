@@ -351,15 +351,19 @@ listen_and_admission_refuse_before_opening_a_descriptor :: proc(t: ^testing.T) {
 	intrinsics.atomic_store(&owner.cancel_requested, true)
 	testing.expect_value(t, socket_admission_locked(&r, &r.reactors[0], &owner), .Host_Cancelled)
 	intrinsics.atomic_store(&owner.cancel_requested, false)
-	// A free slot of the worker's own, or room in the runtime's io capacity
-	// to grow one.
+	// Room in the runtime's io capacity, whether the worker has a free slot
+	// or grows one: adopt takes its socket from that total (io_take).
 	free_count := r.reactors[0].free_count
 	r.reactors[0].free_count = 0
 	testing.expect_value(t, socket_admission_locked(&r, &r.reactors[0], &owner), nil)
 	r.io_used = r.io_capacity
 	testing.expect_value(t, socket_admission_locked(&r, &r.reactors[0], &owner), .Capacity)
-	r.io_used = 0
+	// A free slot of the worker's own does not help once other workers hold
+	// the whole total.
 	r.reactors[0].free_count = free_count
+	testing.expect(t, free_count > 0)
+	testing.expect_value(t, socket_admission_locked(&r, &r.reactors[0], &owner), .Capacity)
+	r.io_used = 0
 }
 
 // A direction whose last operation found the socket empty, with no event of
