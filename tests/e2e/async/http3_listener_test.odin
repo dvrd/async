@@ -82,6 +82,9 @@ H3E_App :: struct {
 	resumes:     int,
 	// The stops h3_server_cancel answered .Waiting.
 	cancel_waits: int,
+	// Whether every other listener of the port had ended when
+	// h3_server_cancel answered .Done.
+	others_ended: bool,
 	ready:       sync.Sema,
 	done:        sync.Sema,
 	// What the handlers saw, read once the listener retired.
@@ -236,6 +239,7 @@ h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
 			return .Waiting
 		}
 
+		app.others_ended = async.h3_shards_ended(&app.listener)
 		async.h3_server_destroy(&app.listener)
 		return .Done
 	}
@@ -820,8 +824,11 @@ h3_server_serves_from_two_listeners_on_one_port :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, intrinsics.atomic_load(&app.requests), CONNECTIONS)
 	h3e_stop(t, &app)
-	// The first cancel finds the other listener still running.
-	testing.expect(t, app.cancel_waits >= 1, "h3_server_cancel waited for the other listener")
+	// The other listener, cancelled by the first's cancel, may end before that
+	// cancel looks or after (a .Waiting answer); either way the first is done
+	// only once it ended.
+	log.infof("h3_server_cancel answered .Waiting %d times", app.cancel_waits)
+	testing.expect(t, app.others_ended, "h3_server_cancel was done before the other listener ended")
 }
 
 // A listener nobody talks to sleeps: a handful of resumes in two seconds, not
