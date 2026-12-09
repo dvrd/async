@@ -1570,6 +1570,8 @@ internal	H2_Driver.budget_failure	field	budget.Scope_Error
 internal	H2_Driver.goaway_code	field	u32
 internal	H2_Driver.stream_settled	field	bool
 internal	H2_Driver.yield	field	bool
+internal	H2_Driver.fed_yield	field	bool
+internal	H2_Driver.held_resumes	field	int
 internal	H2_Driver.deferred	field	bool
 internal	H2_Driver.scope	field	budget.Scope
 internal	H2_Driver.scope_owned	field	bool
@@ -1661,6 +1663,7 @@ internal	H2_Goaway_Event.last_stream_id	field	u32
 internal	H2_Goaway_Event.code	field	Error_Code
 internal	H2_Goaway_Event.debug	field	[]u8
 internal	H2_HANDLER_YIELDS	const	untyped integer
+internal	H2_HELD_RESUMES	const	untyped integer
 internal	H2_Handler	type	#type proc(server: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result
 internal	H2_Header_Summary	alias	http2_api.Header_Summary
 internal	H2_Header_Summary	target	struct
@@ -3353,6 +3356,7 @@ internal	h2_driver_lost	proc	proc(d: ^H2_Driver, error: Error)
 internal	h2_driver_next_deadline	proc	proc(d: ^H2_Driver) -> Deadline
 internal	h2_driver_now	proc	proc(d: ^H2_Driver) -> Deadline
 internal	h2_driver_output_full	proc	proc(d: ^H2_Driver) -> bool
+internal	h2_driver_output_held	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_output_pending	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_output_rate	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_output_tick	proc	proc(d: ^H2_Driver) -> i64

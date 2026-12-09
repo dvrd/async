@@ -494,7 +494,7 @@ h2_server_resume :: proc(s: ^H2_Server) -> Resume_Result {
 
 	d := &s._driver
 	intrinsics.atomic_add_explicit(&s._stats.resumes, 1, .Relaxed)
-	d.yield = false
+	d.yield, d.fed_yield = false, false
 
 	if error := stream_drive(d.stream); error != nil && !d.closing {
 		h2_driver_lost(d, error)
@@ -1386,6 +1386,9 @@ H2_PASSES :: 8
 // DATA frame and its end.
 H2_OUTPUT_STEPS :: 3
 H2_HANDLER_YIELDS :: 4
+// The resumes in a row whose output waits for the input left after the feed's
+// yield (h2_driver_output_held).
+H2_HELD_RESUMES :: 16
 H2_REFILL_TOKENS :: 50
 H2_LIFECYCLE_WORK :: 32
 H2_REAP_ROUNDS :: 8
@@ -1505,6 +1508,12 @@ H2_Driver :: struct {
 	stream_settled:                             bool,
 	// An engine call or handler asked to run again in this resume.
 	yield:                                      bool,
+	// The feed yielded in this resume: the engine took part of the input
+	// read and wants the rest after a pass.
+	fed_yield:                                  bool,
+	// The resumes in a row that ended on the feed's yield without a write
+	// (h2_driver_output_held).
+	held_resumes:                               int,
 	// The pump stopped at an event a stream could not take yet.
 	deferred:                                   bool,
 	// The scope the engine and the requests charge: the configured scope, or
@@ -1909,11 +1918,22 @@ h2_driver_output_pending :: proc(d: ^H2_Driver) -> bool {
 	return ok && (status.count > 0 || status.borrowed)
 }
 
+// Whether a pass that ends the resume on a yield leaves its output for the
+// next resume. Only while the feed's yield left input to take, which the next
+// resume takes at once: the responses to a burst of requests then share a
+// write. Never for more than H2_HELD_RESUMES resumes in a row, so a peer that
+// keeps sending does not hold the connection's output back, and never for any
+// other yield (a handler's, a full queue's): that one may repeat with no input
+// at all.
+h2_driver_output_held :: proc(d: ^H2_Driver) -> bool {
+	return d.fed_yield && d.ingress_len > 0 && d.held_resumes < H2_HELD_RESUMES
+}
+
 // Whether the queued output fills a write (connection_output_gather's parts).
 h2_driver_output_full :: proc(d: ^H2_Driver) -> bool {
 	status, _ := http2.connection_output_status(&d.engine)
 
-	return status.count >= http2.OUTPUT_GATHER_PARTS / 2
+	return status.count >= min(status.limit, http2.OUTPUT_GATHER_PARTS / 2)
 }
 
 // Begins the GOAWAY sequence; retried while SETTINGS are in flight (Saba
@@ -2014,7 +2034,7 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 	}
 
 	if fed.status == .Yield {
-		d.yield = true
+		d.yield, d.fed_yield = true, true
 	}
 
 	if fed.status == .Backpressure && fed.reason == .Metadata && h2_driver_grow(d) {
@@ -4620,13 +4640,23 @@ h2_server_pass :: proc(s: ^H2_Server, last: bool) -> bool {
 		}
 
 		// What the passes queue goes out together: once a pass finds nothing
-		// else to do, once a whole write's worth waits, or in the last pass
-		// of the resume, so the responses to every request the input carried
-		// share one write.
-		if !progress || last || h2_driver_output_full(d) {
+		// else to do, once a whole write's worth waits, or in the pass that
+		// ends the resume (the last, or one that yields), so the responses to
+		// every request the input carried share one write. A handler that
+		// keeps yielding ends every resume on a yield: its connection's
+		// other output must not wait for it. Only the rest of a burst of
+		// input may hold it, for a few resumes (h2_driver_output_held).
+		ends := last || d.yield
+
+		if !progress || ends && !h2_driver_output_held(d) || h2_driver_output_full(d) {
+			d.held_resumes = 0
+
 			if h2_driver_write(d) {
 				progress = true
 			}
+
+		} else if ends {
+			d.held_resumes += 1
 		}
 
 		// After the write, not with the other deadlines: output the client

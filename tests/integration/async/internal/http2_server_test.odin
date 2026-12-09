@@ -54,6 +54,9 @@ H2S_Client :: struct {
 	ended:    bool,
 	settings: bool,
 	gone:     bool,
+	// The stream whose DATA last ended it, and whether a PING was answered.
+	ended_on: u32,
+	pong:     bool,
 }
 
 // Reads once and walks the whole frames read.
@@ -84,10 +87,15 @@ h2s_read :: proc(c: ^H2S_Client) {
 			c.data += length
 			if b[4] & 1 != 0 {
 				c.ended = true
+				c.ended_on = u32(b[5]) << 24 | u32(b[6]) << 16 | u32(b[7]) << 8 | u32(b[8])
 			}
 		case 4:
 			if b[4] & 1 == 0 {
 				c.settings = true
+			}
+		case 6:
+			if b[4] & 1 != 0 {
+				c.pong = true
 			}
 		case 7:
 			c.gone = true
@@ -354,4 +362,118 @@ h2_server_reads_a_settings_ack_before_its_settings_deadline :: proc(t: ^testing.
 	}
 	testing.expectf(t, c.ended && !c.gone, "the connection was cut: answered %v, gone %v", c.ended, c.gone)
 	testing.expect_value(t, c.data, 2)
+}
+
+// A handler that keeps yielding ends every resume of its connection on a
+// yield. What the other streams and the connection queued meanwhile still
+// goes out in the pass that ends the resume: another stream's response and
+// a PING's answer are not held until the yielding handler finishes, with the
+// default output queue and with one too short to ever fill a write.
+
+H2S_Yield_Run :: struct {
+	r:      Runtime,
+	s:      Server,
+	task:   Task,
+	begin:  Error,
+	port:   int,
+	ready:  sync.Sema,
+	begun:  bool,
+	limits: H2_Limits,
+	// The handler of /y yields until stop.
+	stop:   bool,
+}
+
+// HEADERS on stream 1 for /y (:path /y as a literal) and on stream 3 for /,
+// both with END_HEADERS and END_STREAM, then a PING.
+H2S_YIELD_REQUESTS ::
+	"\x00\x00\x09\x01\x05\x00\x00\x00\x01\x82\x86\x44\x02/y\x41\x01a" +
+	"\x00\x00\x06\x01\x05\x00\x00\x00\x03\x82\x86\x84\x41\x01a" +
+	"\x00\x00\x08\x06\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08"
+
+h2s_yield_case :: proc(t: ^testing.T, limits: H2_Limits) {
+	run := new(H2S_Yield_Run)
+	defer free(run)
+	run.limits = limits
+	testing.expect(t, init(&run.r, {workers = 1, task_capacity = 16, io_capacity = 32}) == nil)
+	testing.expect(t, start(&run.r) == nil)
+	run.task = {
+		data = run,
+		resume = proc(data: rawptr) -> Resume_Result {
+			run := cast(^H2S_Yield_Run)data
+			if !run.begun {
+				run.begun = true
+				handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
+					run := cast(^H2S_Yield_Run)user
+					if request_path(request) == "/y" && !intrinsics.atomic_load(&run.stop) {
+						return .Yield
+					}
+					_ = response_bytes(response, 200, transmute([]u8)string("ok"))
+					return .Done
+				}
+				config := Server_Config {
+					endpoint  = {net.IP4_Loopback, 0},
+					protocols = {.HTTP2},
+					http2     = {limits = run.limits},
+				}
+				run.begin = server_begin(&run.s, &run.task, config, handler, run)
+				if run.begin != nil {
+					sync.post(&run.ready)
+					return .Done
+				}
+				run.port = server_port(&run.s)
+				sync.post(&run.ready)
+			}
+			return server_resume(&run.s)
+		},
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			run := cast(^H2S_Yield_Run)data
+			intrinsics.atomic_store(&run.stop, true)
+			return server_cancel(&run.s)
+		},
+		on_done = proc(data: rawptr) {
+			server_destroy(&(cast(^H2S_Yield_Run)data).s)
+		},
+	}
+	testing.expect(t, spawn(&run.r, &run.task) == nil)
+	defer {
+		intrinsics.atomic_store(&run.stop, true)
+		shutdown(&run.r)
+		testing.expect(t, join(&run.r) == nil)
+		testing.expect(t, destroy(&run.r) == nil)
+	}
+	if !testing.expect(t, sync.sema_wait_with_timeout(&run.ready, 10 * time.Second), "the server began") ||
+	   !testing.expectf(t, run.begin == nil, "server_begin: %v", run.begin) {
+		return
+	}
+
+	c: H2S_Client
+	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, run.port})
+	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
+		return
+	}
+	c.socket = socket
+	defer net.close(c.socket)
+	defer delete(c.buffer)
+	_ = net.set_option(c.socket, .Receive_Timeout, 100 * time.Millisecond)
+	preface := H2S_PREFACE_SETTINGS + H2S_SETTINGS_ACK + H2S_YIELD_REQUESTS
+	_, sent := net.send_tcp(c.socket, transmute([]u8)preface)
+	testing.expect(t, sent == nil, "sent the requests")
+	// A hang guard: before the fix nothing came while /y yielded.
+	began := time.tick_now()
+	for (c.ended_on != 3 || !c.pong) && !c.gone && time.tick_since(began) < 10 * time.Second {
+		h2s_read(&c)
+	}
+	testing.expectf(t, !c.gone, "the connection was cut")
+	testing.expect_value(t, c.ended_on, u32(3))
+	testing.expect(t, c.pong, "the PING was answered")
+	testing.expect(t, !intrinsics.atomic_load(&run.stop), "/y still yields")
+}
+
+@(test)
+h2_server_writes_while_a_handler_keeps_yielding :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	h2s_yield_case(t, {})
+	short := H2_SERVER_DEFAULT_LIMITS
+	short.control_frames = 8
+	h2s_yield_case(t, short)
 }

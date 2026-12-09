@@ -2208,6 +2208,8 @@ Output_Status :: struct {
 	count:    int,
 	queued:   u64,
 	borrowed: bool,
+	// The most frames the queue holds (Limits.control_frames).
+	limit:    int,
 }
 
 connection_output_status :: proc(c: ^Connection) -> (Output_Status, bool) {
@@ -2217,7 +2219,7 @@ connection_output_status :: proc(c: ^Connection) -> (Output_Status, bool) {
 
 	output := &c._state._output
 
-	return { output._count, output._queued, output._borrowed }, true
+	return { output._count, output._queued, output._borrowed, output._limit }, true
 }
 
 // bytes moved from the slot source to the slot target when it lies in source;

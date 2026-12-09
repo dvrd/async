@@ -544,6 +544,60 @@ h2_driver_feed_keeps_the_engine_error_it_failed_with :: proc(t: ^testing.T) {
 	testing.expect_value(t, h2_failure_cause(failure), Error(H2_Error_Code.Protocol_Error))
 }
 
+// A resume that ends on a yield holds its output only for the feed's yield
+// with input left, which the next resume takes at once, and for at most
+// H2_HELD_RESUMES resumes in a row; any other yield writes.
+@(test)
+h2_driver_output_held_only_for_input_left :: proc(t: ^testing.T) {
+	d: H2_Driver
+	d.yield = true
+	testing.expect(t, !h2_driver_output_held(&d), "a handler's yield")
+	d.fed_yield = true
+	testing.expect(t, !h2_driver_output_held(&d), "the feed's yield with all its input taken")
+	d.ingress_len = 1
+	testing.expect(t, h2_driver_output_held(&d), "the feed's yield with input left")
+	d.held_resumes = H2_HELD_RESUMES - 1
+	testing.expect(t, h2_driver_output_held(&d), "the last resume held")
+	d.held_resumes = H2_HELD_RESUMES
+	testing.expect(t, !h2_driver_output_held(&d), "held as long as it may be")
+}
+
+// A write's worth of output is the queue's own limit when control_frames
+// holds fewer frames than half a write's parts: a short queue is full, and
+// written, when it can take no more.
+@(test)
+h2_driver_output_full_at_a_short_queue_limit :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer testing.expect(t, destroy(&r) == nil)
+	d := new(H2_Driver)
+	defer free(d)
+	d.runtime, d.limits = &r, H2_SERVER_DEFAULT_LIMITS
+	d.limits.control_frames = 4
+	engine := http2.Config{role = .Server, limits = d.limits, initial_stream_capacity = 8}
+	testing.expect_value(t, http2.connection_init(&d.engine, engine, {}, context.allocator), nil)
+	defer _ = http2.connection_destroy(&d.engine)
+	d.engine_ready = true
+	d.refill_at = deadline_after(&r, 0)
+	testing.expect(t, !h2_driver_output_full(d), "an empty queue")
+
+	PING :: "\x00\x00\x08\x06\x00\x00\x00\x00\x00" + "\x00\x00\x00\x00\x00\x00\x00\x00"
+	input := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + "\x00\x00\x00\x04\x00\x00\x00\x00\x00" +
+		PING + PING + PING + PING
+	ingress: [256]u8
+	d.ingress, d.ingress_len = ingress[:], copy(ingress[:], input)
+
+	for _ in 0 ..< 16 {
+		h2_driver_feed(d)
+	}
+
+	status, _ := http2.connection_output_status(&d.engine)
+	testing.expect_value(t, status.limit, 4)
+	testing.expect_value(t, status.count, 4)
+	testing.expect(t, h2_driver_output_full(d), "a queue at its limit")
+	testing.expect(t, !d.failed, "the connection lives")
+}
+
 // A refused tunnel head closes the tunnel and hands its stream's events back
 // to the role.
 @(test)
