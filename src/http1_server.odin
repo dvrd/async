@@ -296,6 +296,9 @@ H1_Server :: struct {
 	_responded:     bool,
 	_response_done: bool,
 	_exchange:      ^Exchange_Body,
+	// The response is the head and body in _out (h1_respond_bytes): it has
+	// no exchange and is done once _out is written.
+	_inline:        bool,
 	_body_allowed:  bool,
 	_chunked:       bool,
 	_terminal:      bool,
@@ -712,8 +715,107 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 		return .Wrong_Phase
 	}
 
+	if refused := h1_out_room(c, head.headers); refused != nil {
+		return refused
+	}
+
+	n, close, error := h1_head_encode(c, head)
+
+	assert(error != HTTP_Error.Destination_Undersized)
+	if error != nil {
+		return error
+	}
+
+	h1_head_commit(c, head, n, close)
+	c._exchange = x
+
+	return {}
+}
+
+// Answers the request with status, headers and body written into the
+// connection's response buffer, when they fit in it as it is: no exchange,
+// nothing allocated, and the response done once the buffer is written. A
+// HEAD request, and a status without a body, get the head with
+// Content-Length len(body) and no body. fitted is false when they do not fit
+// (H1_OUT_START_BYTES between requests, the head counted as h1_respond
+// writes it), and nothing was done: answer with h1_respond. A status below
+// 200, or a head h1_respond's exchange would refuse (exchange_respond), is
+// .Invalid_Config; otherwise as h1_respond.
+h1_respond_bytes :: proc(
+	c: ^H1_Server,
+	status: int,
+	headers: []http.Header,
+	body: []u8,
+) -> (
+	fitted: bool,
+	error: Error,
+) {
+	if !h1_server_valid(c) {
+		return false, .Not_Initialized
+	}
+
+	if error = task_check(c._task); error != nil {
+		return false, error
+	}
+
+	if c._phase != .Request || c._responded {
+		return false, .Handle_Closed if c._phase == .Closed else .Wrong_Phase
+	}
+
+	head := http.Response_Head {
+		status         = status,
+		headers        = headers,
+		content_length = i64(len(body)),
+	}
+
+	// The rules exchange_respond holds a head to.
+	if status < 200 || http.response_head_validate(head, upgrade = status == 426) != nil {
+		return false, General_Error.Invalid_Config
+	}
+
+	send := len(body) if http.response_body_allowed(status, c._request.method) else 0
+
+	if h1_out_bound(headers) + send > len(c._out) {
+		return false, nil
+	}
+
+	n, close, failure := h1_head_encode(c, head)
+
+	if failure == HTTP_Error.Destination_Undersized {
+		return false, nil
+	}
+
+	if failure != nil {
+		return false, failure
+	}
+
+	at := len(h1_continue_rest(c)) + n
+
+	if at + send > len(c._out) {
+		return false, nil
+	}
+
+	copy(c._out[at:], body[:send])
+	h1_head_commit(c, head, n + send, close)
+	c._inline = true
+
+	return true, nil
+}
+
+// Encodes the response head for head into c._out, behind the rest of a 100
+// Continue (h1_continue_rest), and returns its length and whether the
+// connection closes after the response. .Capacity for a head past the wire
+// bound, .Invalid_Config for one the encoder refuses, .Destination_Undersized
+// when c._out has no room for it.
+h1_head_encode :: proc(
+	c: ^H1_Server,
+	head: http.Response_Head,
+) -> (
+	n: int,
+	close: bool,
+	error: Error,
+) {
 	request := &c._request
-	is_head := request.method == "HEAD"
 	legacy := request.version == v1.HTTP_VERSION_1_0
 	// HTTP/1.0 has no chunked framing: a body of unknown length ends with
 	// the close. One that kept the connection (Connection: keep-alive) keeps
@@ -722,15 +824,9 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 		legacy &&
 		head.content_length < 0 &&
 		http.response_body_allowed(head.status, request.method)
-	close := !h1_server_reusable(c) || unframed || !c._body_done && !h1_drain_allowed(c)
-	method := http.Method.HEAD if is_head else .GET
+	close = !h1_server_reusable(c) || unframed || !c._body_done && !h1_drain_allowed(c)
+	method := http.Method.HEAD if request.method == "HEAD" else .GET
 	profile := v1.Response_Profile.Close if close else .Keep_Alive
-
-	if refused := h1_out_room(c, head.headers); refused != nil {
-		return refused
-	}
-
-	n: int
 	failure: http.Error
 
 	interim := h1_continue_rest(c)
@@ -756,29 +852,33 @@ h1_respond :: proc(c: ^H1_Server, x: ^Exchange_Body) -> Error {
 		)
 	}
 
-	assert(failure != .Destination_Undersized)
-
 	// The handler's head: its answer, not the connection's end. A valid head
 	// past the wire bound (its status line and framing fields count) is a
 	// bound reached.
-	if failure == .Header_Oversized {
-		return .Capacity
+	switch failure {
+	case nil:
+		return n, close, nil
+	case .Header_Oversized:
+		return 0, close, .Capacity
+	case .Destination_Undersized:
+		return 0, close, HTTP_Error.Destination_Undersized
 	}
 
-	if failure != nil {
-		return General_Error.Invalid_Config
-	}
+	return 0, close, General_Error.Invalid_Config
+}
 
-	n += h1_continue_settle(c, interim)
+// Commits a response whose head h1_head_encode wrote: its n octets (and
+// whatever follows them in c._out) go out after the rest of a 100 Continue.
+h1_head_commit :: proc(c: ^H1_Server, head: http.Response_Head, n: int, close: bool) {
+	request := &c._request
+	legacy := request.version == v1.HTTP_VERSION_1_0
+	length := n + h1_continue_settle(c, h1_continue_rest(c))
 	c._body_allowed = http.response_body_allowed(head.status, request.method)
 	c._chunked = c._body_allowed && head.content_length < 0 && !legacy
 	c._close_after = close
-	c._out_at, c._out_used = 0, n
-	c._exchange = x
+	c._out_at, c._out_used = 0, length
 	c._responded = true
 	h1_transfer_begin(&c._write, c._config.write_timeout)
-
-	return {}
 }
 
 // Gives up the response committed with h1_respond, from the handler, before
@@ -1539,13 +1639,14 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			return h1_request_end(c)
 		}
 
-		if c._exchange == nil {
+		if c._exchange == nil && !c._inline {
 			// The handler gave its response up (h1_respond_abandon).
 			h1_server_record(c, .Host_Cancelled, .Unexpected_EOF)
 			return h1_server_close(c), false
 		}
 
-		if c._out_at == c._out_used &&
+		if c._exchange != nil &&
+		   c._out_at == c._out_used &&
 		   c._view_at == len(c._view) &&
 		   c._exchange.state == .Producing {
 			// Nothing will finish the response: its framing cannot end. The
@@ -1691,7 +1792,7 @@ h1_final_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 // same write as the chunk: a short response is one system call. .Pending: the
 // Stream took no more.
 h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
-	if !c._responded || c._response_done || c._exchange == nil {
+	if !c._responded || c._response_done || (c._exchange == nil && !c._inline) {
 		return
 	}
 
@@ -1702,7 +1803,7 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 	h1_transfer_resume(c, &c._write)
 
 	for {
-		if c._view == nil {
+		if c._view == nil && x != nil {
 			if c._out_at == c._out_used {
 				c._out_at, c._out_used = 0, 0
 			}
@@ -1719,6 +1820,11 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 		view := c._view[c._view_at:]
 
 		if len(out) == 0 && len(view) == 0 {
+			if c._inline {
+				c._response_done = true
+				return true, {}
+			}
+
 			#partial switch x.state {
 			case .Producing:
 				return
@@ -1746,8 +1852,15 @@ h1_response_pump :: proc(c: ^H1_Server) -> (progress: bool, error: Error) {
 			return progress, .Host_Cancelled
 		}
 
-		parts := [2][]u8{ out, view }
-		n, written := stream_write_parts(c._stream, parts[:], {})
+		n: int
+		written: Error
+		if len(view) == 0 {
+			// One buffer: a plain send, without sendmsg's I/O vector.
+			n, written = stream_write(c._stream, out, {})
+		} else {
+			parts := [2][]u8{ out, view }
+			n, written = stream_write_parts(c._stream, parts[:], {})
+		}
 
 		if n > 0 {
 			from_out := min(n, len(out))
@@ -1973,6 +2086,7 @@ h1_request_release :: proc(c: ^H1_Server) {
 	c._responded = false
 	c._response_done = false
 	c._exchange = nil
+	c._inline = false
 	c._body_allowed = false
 	c._chunked = false
 	c._terminal = false
@@ -2303,19 +2417,25 @@ h1_out_room :: proc(c: ^H1_Server, fields: []http.Header) -> Error {
 		return nil
 	}
 
-	bound := H1_OUT_FIXED_BYTES
-
-	for field in fields {
-		bound += len(field.name) + len(field.value) + len(": \r\n")
-	}
-
-	if bound <= len(c._out) {
+	if h1_out_bound(fields) <= len(c._out) {
 		return nil
 	}
 
 	_, failure, _ := h1_buffer_resize(c, &c._out, H1_OUT_BYTES, 0)
 
 	return failure
+}
+
+// The most a response head with fields takes in c._out, with the rest of a
+// 100 Continue ahead of it.
+h1_out_bound :: proc(fields: []http.Header) -> int {
+	bound := H1_OUT_FIXED_BYTES
+
+	for field in fields {
+		bound += len(field.name) + len(field.value) + len(": \r\n")
+	}
+
+	return bound
 }
 
 // Starts a transfer: nothing measured until the connection waits on the peer.

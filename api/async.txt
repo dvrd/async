@@ -3220,10 +3220,13 @@ internal	h1_exchange_wire	proc	proc(x: ^H1_Exchange, buffer: []u8) -> (int, Erro
 internal	h1_exchange_write	proc	proc(x: ^H1_Exchange, data: []u8) -> (int, Error)
 internal	h1_failure_cause	proc	proc(error: Error, failure: http.Error, decode: Coding_Decode_Error, refusal: budget.Scope_Error) -> Error
 internal	h1_final_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
+internal	h1_head_commit	proc	proc(c: ^H1_Server, head: http.Response_Head, n: int, close: bool)
 internal	h1_head_deadline	proc	proc(c: ^H1_Server, idle: bool) -> Deadline
+internal	h1_head_encode	proc	proc(c: ^H1_Server, head: http.Response_Head) -> (n: int, close: bool, error: Error)
 internal	h1_head_not_started	proc	proc(raw: string) -> bool
 internal	h1_head_step	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)
 internal	h1_io_failure	proc	proc(error: Error) -> http.Error
+internal	h1_out_bound	proc	proc(fields: []http.Header) -> int
 internal	h1_out_room	proc	proc(c: ^H1_Server, fields: []http.Header) -> Error
 internal	h1_peer_left	proc	proc(c: ^H1_Server) -> (bool, Error)
 internal	h1_peer_watched	proc	proc(c: ^H1_Server) -> bool
@@ -3242,6 +3245,7 @@ internal	h1_request_upgrade	proc	proc(version: string, headers: []http.Header) -
 internal	h1_request_wants_close	proc	proc(request: ^H1_Request) -> bool
 internal	h1_respond	proc	proc(c: ^H1_Server, x: ^Exchange_Body) -> Error
 internal	h1_respond_abandon	proc	proc(c: ^H1_Server) -> Error
+internal	h1_respond_bytes	proc	proc(c: ^H1_Server, status: int, headers: []http.Header, body: []u8) -> (fitted: bool, error: Error)
 internal	h1_respond_upgrade	proc	proc(c: ^H1_Server, headers: []http.Header) -> Error
 internal	h1_response_deadline	proc	proc(c: ^H1_Server, deadline: Deadline) -> Error
 internal	h1_response_expired	proc	proc(c: ^H1_Server) -> (result: Resume_Result, more: bool)

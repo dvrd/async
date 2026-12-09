@@ -70,6 +70,10 @@ Fixture :: struct {
 	cut_error:   Error,
 	// Submit body even where the status or method forbids one.
 	force_body:  bool,
+	// Answer a known length with h1_respond_bytes, and with an exchange only
+	// when it does not fit; per request, whether it fitted.
+	bytes:       bool,
+	fitted:      [4]bool,
 	// Respond at once with a chunked head, then echo each body read as a
 	// chunk until the body ends (full duplex).
 	duplex:      bool,
@@ -302,6 +306,16 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	method := http.Method.HEAD if request.method == "HEAD" else .GET
 	body := string(f.received[:f.received_n]) if f.echo else f.body
 	length := i64(len(body)) if f.length == -2 else f.length
+	if f.bytes && length == i64(len(body)) {
+		fitted, error := h1_respond_bytes(c, f.status, f.headers, transmute([]u8)body)
+		assert(error == nil)
+		if f.requests <= len(f.fitted) {
+			f.fitted[f.requests - 1] = fitted
+		}
+		if fitted {
+			return .Done
+		}
+	}
 	assert(exchange_init(&f.x, method) == nil)
 	assert(exchange_respond(&f.x, {status = f.status, headers = f.headers, content_length = length}) == nil)
 	if len(body) > 0 && http.response_body_allowed(f.status, request.method) {
@@ -648,6 +662,58 @@ h1_server_absolute_form_gives_the_origin_form_path :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.authorities[2], "host")
 	testing.expect_value(t, f.failure, nil)
 	testing.expect_value(t, len(tracking.allocation_map), 0)
+}
+
+// h1_respond_bytes writes what h1_respond writes for the same head and body,
+// from the response buffer alone: the body after the head, Content-Length
+// for HEAD and no body, none on a 204, the handler's fields. A pipelined
+// request after each is framed from the next octet. A body that does not fit
+// the buffer is answered through an exchange.
+@(test)
+h1_server_respond_bytes_writes_what_respond_writes :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	for bytes in ([]bool{false, true}) {
+		f := new(Fixture, runtime.heap_allocator())
+		defer free(f, runtime.heap_allocator())
+		f.status, f.length, f.body, f.bytes = 200, -2, "hello", bytes
+		f.headers = {{"X-A", "b"}}
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\nHEAD / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+			response := "HTTP/1.1 200 OK\r\nX-A: b\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n"
+			expect_bytes(t, client, strings.concatenate({response, "hello"}, context.temp_allocator))
+			expect_bytes(t, client, response)
+			expect_bytes(t, client, "HTTP/1.1 200 OK\r\nX-A: b\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+		})
+		free_all(context.temp_allocator)
+		testing.expect_value(t, f.requests, 3)
+		testing.expect_value(t, f.fitted, [4]bool{bytes, bytes, bytes, false})
+		testing.expect(t, !f.closed_seen, "a finished request gets no closed call")
+		testing.expect_value(t, f.failure, nil)
+
+		g := new(Fixture, runtime.heap_allocator())
+		defer free(g, runtime.heap_allocator())
+		g.status, g.length, g.bytes = 204, -2, bytes
+		with_server(t, g, proc(t: ^testing.T, client: net.TCP_Socket) {
+			send_all(client, "DELETE /x HTTP/1.1\r\nHost: a\r\n\r\n")
+			expect_bytes(t, client, "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+		})
+		testing.expect_value(t, g.fitted[0], bytes)
+	}
+
+	// Past the response buffer: an exchange carries it.
+	k := new(Fixture, runtime.heap_allocator())
+	defer free(k, runtime.heap_allocator())
+	k.status, k.length, k.bytes = 200, -2, true
+	k.body = strings.repeat("a", H1_OUT_START_BYTES, runtime.heap_allocator())
+	defer delete(k.body, runtime.heap_allocator())
+	with_server(t, k, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+		head := "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: keep-alive\r\n\r\n"
+		expect_bytes(t, client, strings.concatenate({head, strings.repeat("a", H1_OUT_START_BYTES, context.temp_allocator)}, context.temp_allocator))
+	})
+	free_all(context.temp_allocator)
+	testing.expect_value(t, k.requests, 1)
+	testing.expect(t, !k.fitted[0], "a body past the response buffer fitted")
 }
 
 // Unknown length on HTTP/1.1 is chunked; HEAD and 204 and 304 carry no body.

@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### `response_bytes` over HTTP/1.1 writes a small answer from the connection's response buffer
+
+`response_bytes` (and `response_text`) built an exchange for every answer: a slot table and a copy of the body from `request_allocator`, both charged to the request's budget, released when the response was written. Over HTTP/1.1 an answer whose head and body fit the connection's response buffer as it is (`H1_OUT_START_BYTES`, 1 KiB, between requests) is now written there by the new `h1_respond_bytes`, with no exchange and no allocation; a larger one takes the exchange as before. The bytes on the wire, the errors, the request's end (`request_closed` once the answer was written) and the handler's calls are unchanged. **Hosts check:** a request budget (`request_limits`) no longer sees small `response_bytes` bodies; nothing else to change.
+
 ### The HTTP/1.1 server reads the clock less: coarse Date, head and idle timeouts from the first wait
 
 Each keep-alive request read the clock three times in the HTTP/1.1 server besides the runtime's own reads: the Date field, the idle deadline at the end of the request and the head deadline at the next head's first octet. The Date field (`server_date`, every protocol) now reads `server_date_clock`, which is `CLOCK_REALTIME_COARSE` on Linux: the time of the last timer tick, a few milliseconds behind at most, read through the vDSO without the hardware counter; elsewhere `CLOCK_REALTIME`. `idle_timeout` and `head_timeout` now start when the connection first waits for them, in the step that ended the request or read the head's first octets, instead of at that moment itself: a head that arrives whole never takes a head deadline. A timed-out head is still answered 408 and an idle connection still closes in silence. **Hosts check:** nothing to change; a Date field may read the previous second for a few milliseconds after the second turns.

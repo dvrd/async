@@ -227,6 +227,9 @@ Server_Request :: struct {
 	// response_bytes'. Destroyed when the request ends.
 	_answer:   Exchange_Body,
 	_owned:    bool,
+	// HTTP/1.1: response_bytes wrote the answer into the connection's
+	// response buffer (h1_respond_bytes); it ends when that is written.
+	_inline:   bool,
 	// response_send handed an answer over.
 	_answered: bool,
 	// The handler returned .Done after an answer the server owns: it is not
@@ -1362,8 +1365,10 @@ response_send :: proc(w: ^Server_Response, x: ^Exchange_Body) -> Error {
 }
 
 // Answers the request with status, headers and body in one call. The body is
-// copied from request_allocator (charged to the request's budget), so the
-// caller's slice may go away. The server owns the exchange and frees it when
+// copied, so the caller's slice may go away: on HTTP/1.1 into the
+// connection's response buffer when the head and body fit in it
+// (h1_respond_bytes), otherwise into storage from request_allocator (charged
+// to the request's budget). The server owns the exchange and frees it when
 // the request closes: the handler may return .Done right after, and is not
 // called again. A HEAD request, and a status without a body (304), get the
 // head with content-length len(body) and no body. On error nothing was
@@ -1394,6 +1399,19 @@ response_bytes :: proc(
 
 	if request_closed(r) {
 		return request_failure(r) if request_reset(r) else .Handle_Closed
+	}
+
+	if via, h1 := r._via.(Server_H1); h1 {
+		fitted, error := h1_respond_bytes(via.connection, status, headers, body)
+
+		if error != nil {
+			return error
+		}
+
+		if fitted {
+			r._answered, r._inline = true, true
+			return {}
+		}
 	}
 
 	config: Exchange_Config
@@ -2672,6 +2690,10 @@ server_h1_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> 
 		}
 	}
 
+	if !rec._closed && rec._inline && c._response_done {
+		rec._closed = true
+	}
+
 	if !rec._closed && rec._exchange != nil {
 		#partial switch rec._exchange.state {
 		case .Complete:
@@ -2706,7 +2728,7 @@ server_call :: proc(s: ^Server, rec: ^Server_Request) -> Resume_Result {
 
 	result := s._handler(rec, cast(^Server_Response)rec, s._user)
 
-	if result == .Done && rec._owned && !request_closed(rec) {
+	if result == .Done && (rec._owned || rec._inline) && !request_closed(rec) {
 		rec._finished = true
 		return .Waiting
 	}
