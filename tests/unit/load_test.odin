@@ -55,3 +55,51 @@ load_allocator_is_accepted_by_http2_resources :: proc(t: ^testing.T) {
 	http2.resources_destroy(&owner)
 	testing.expect_value(t, sync.atomic_load(&gauge.bytes), i64(0))
 }
+
+// A zeroed allocation is zero even where an earlier block of the backing,
+// freed dirty, is handed out again: the backing's .Alloc zeroes it. So is
+// the part a zeroed resize adds.
+@(test)
+load_allocator_zeroes_a_reused_block :: proc(t: ^testing.T) {
+	gauge: Load_Gauge
+	source := Load_Source {
+		gauge   = &gauge,
+		backing = context.allocator,
+	}
+	allocator := load_allocator(&source)
+
+	for _ in 0 ..< 8 {
+		dirty, error := mem.alloc_bytes_non_zeroed(300, 16, allocator)
+		assert(error == nil)
+		mem.set(raw_data(dirty), 0xab, len(dirty))
+		mem.free_bytes(dirty, allocator)
+		clean, again := mem.alloc_bytes(300, 16, allocator)
+		assert(again == nil)
+
+		for v in clean {
+			if v != 0 {
+				testing.expect(t, false, "a zeroed block holds a stale byte")
+				break
+			}
+		}
+
+		mem.free_bytes(clean, allocator)
+	}
+
+	// A zeroed resize that grows keeps the old bytes and zeroes the new ones.
+	dirty, error := mem.alloc_bytes_non_zeroed(64, 16, allocator)
+	assert(error == nil)
+	mem.set(raw_data(dirty), 0xab, len(dirty))
+	grown, again := mem.resize_bytes(dirty, 600, 16, allocator)
+	assert(again == nil)
+
+	for v, i in grown {
+		if v != (0xab if i < 64 else 0) {
+			testing.expectf(t, false, "a grown block holds %x at %d", v, i)
+			break
+		}
+	}
+
+	mem.free_bytes(grown, allocator)
+	testing.expect_value(t, gauge.bytes, i64(0))
+}

@@ -124,12 +124,8 @@ load_alloc :: proc(
 		backing   = source.backing,
 	}
 
+	// A zeroed request came zeroed from the backing (.Alloc).
 	result := ([^]u8)(user)[:size]
-
-	if zeroed {
-		mem.zero_slice(result)
-	}
-
 	load_gauge_add(source.gauge, i64(size))
 
 	return result, nil
