@@ -450,6 +450,11 @@ a_short_read_drains_until_the_peer_ended_its_side :: proc(t: ^testing.T) {
 	read_emptied(f.live)
 	testing.expect_value(t, f.task.read_emptied, u32(2))
 	testing.expect_value(t, f.slot.drained, Directions{})
+	// A call on another worker's socket leaves the note for the task's own.
+	other_worker := Worker{number = f.task.affinity_worker + 1}
+	elsewhere := Reactor{worker = &other_worker}
+	settle_read_locked(&elsewhere)
+	testing.expect_value(t, f.task.read_emptied, u32(2))
 	settle_read_locked(rx)
 	testing.expect_value(t, f.task.read_emptied, u32(0))
 	testing.expect_value(t, f.slot.drained, Directions{.Read})

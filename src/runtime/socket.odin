@@ -380,14 +380,15 @@ read_emptied :: proc(socket: Socket) {
 settle_read_locked :: proc(r: ^Reactor) {
 	task := _current_task
 
-	if task == nil || task.read_emptied == 0 {
+	// A call on another worker's socket leaves the note for the task's own.
+	if task == nil || task.read_emptied == 0 || task.affinity_worker != r.worker.number {
 		return
 	}
 
 	index := int(task.read_emptied) - 1
 	task.read_emptied = 0
 
-	if task.affinity_worker != r.worker.number || index >= len(r.slots) {
+	if index >= len(r.slots) {
 		return
 	}
 
