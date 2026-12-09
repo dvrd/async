@@ -263,7 +263,9 @@ H1_Server :: struct {
 	// Request body.
 	_framing:       H1_Body_Framing,
 	_remaining:     u64,
-	_chunk:         v1.Chunk_Decoder,
+	// A chunked body's decoder, with its 1 KiB chunk-line buffer: taken from
+	// the connection's allocator for a chunked request and freed with it.
+	_chunk:         ^v1.Chunk_Decoder,
 	_body_done:     bool,
 	_body_error:    Error,
 	_body_status:   http.HTTP_Status,
@@ -628,7 +630,7 @@ h1_request_read :: proc(c: ^H1_Server, buffer: []u8) -> (int, Error) {
 				return 0, h1_read_pending(c)
 			}
 
-			consumed, written, done, failure := v1.chunk_decoder_feed(&c._chunk, source, buffer)
+			consumed, written, done, failure := v1.chunk_decoder_feed(c._chunk, source, buffer)
 
 			if from_input {
 				c._at += consumed
@@ -1395,8 +1397,23 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	case head.chunked:
 		c._framing = .Chunked
 		c._request.content_length = -1
+		before := budget_rejections(c._allocator)
+		chunk, refused := new(v1.Chunk_Decoder, c._allocator)
+
+		if refused != nil {
+			failure, refusal := allocation_failure_budget(c._allocator, refused, before)
+
+			if c._budget_failure == .None {
+				c._budget_failure = refusal
+			}
+
+			h1_answer(c, .Service_Unavailable, failure, refused)
+			return
+		}
+
+		c._chunk = chunk
 		if v1.chunk_decoder_init(
-			&c._chunk,
+			c._chunk,
 			u64(limit),
 			c._config.max_head_bytes,
 			c._config.max_headers,
@@ -1893,7 +1910,11 @@ h1_request_release :: proc(c: ^H1_Server) {
 	c._path_allocated = false
 	c._framing = .None
 	c._remaining = 0
-	c._chunk = {}
+	if c._chunk != nil {
+		free(c._chunk, c._allocator)
+		c._chunk = nil
+	}
+
 	c._body_done = false
 	c._body_error = {}
 	c._body_status = .None

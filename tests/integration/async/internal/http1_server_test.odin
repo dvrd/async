@@ -100,6 +100,8 @@ Fixture :: struct {
 	input_sizes:   [4]int,
 	staging_sizes: [4]int,
 	out_sizes:     [4]int,
+	// Per request: it held a chunk decoder when its head was decoded.
+	decoders:      [4]bool,
 	// When the connection finished.
 	begin_error: Error,
 	failure:     http.Error,
@@ -148,6 +150,7 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 			f.input_sizes[f.requests] = len(c._input)
 			f.staging_sizes[f.requests] = len(c._staging)
 			f.out_sizes[f.requests] = len(c._out)
+			f.decoders[f.requests] = c._chunk != nil
 		}
 		f.requests += 1
 	}
@@ -1144,9 +1147,10 @@ h1_server_head_buffers_grow_for_a_request_and_shrink_after_it :: proc(t: ^testin
 	testing.expect_value(t, f.failure, http.HTTP_Error.Header_Oversized)
 }
 
-// A chunked body's staging buffer is taken at its first read from the Stream
-// and released with its request; the request read past the body with it is
-// carried into the head buffer, which returns to its start size.
+// A chunked body's decoder is taken with its request and its staging buffer
+// at its first read from the Stream; both are released with the request. The
+// request read past the body with it is carried into the head buffer, which
+// returns to its start size.
 @(test)
 h1_server_staging_lives_with_its_chunked_request :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1167,12 +1171,14 @@ h1_server_staging_lives_with_its_chunked_request :: proc(t: ^testing.T) {
 	for i in 0 ..< 3 {
 		testing.expectf(t, f.staging_sizes[i] == 0, "request %d began with a staging buffer of %d", i, f.staging_sizes[i])
 		testing.expectf(t, f.input_sizes[i] == H1_HEAD_START_BYTES, "request %d began with a head buffer of %d", i, f.input_sizes[i])
+		testing.expectf(t, f.decoders[i] == (i == 1), "request %d held a chunk decoder: %v", i, f.decoders[i])
 	}
 }
 
-// A budget that admits the connection but not the room a longer head needs:
-// the head is answered 503 and the connection names the refusal, as a
-// request scope's refusal is (docs/errors.md, row 8).
+// A budget that admits the connection but not the room a longer head, or a
+// chunked body's decoder, needs: the request is answered 503 and the
+// connection names the refusal, as a request scope's refusal is
+// (docs/errors.md, row 8).
 @(test)
 h1_server_head_growth_refused_by_the_budget_answers_503 :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -1193,6 +1199,19 @@ h1_server_head_growth_refused_by_the_budget_answers_503 :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.requests, 1)
 	testing.expect_value(t, f.ended, .Capacity)
 	testing.expect_value(t, f.ended_budget, Budget_Scope_Error.Limit_Exceeded)
+
+	// The same budget has no room for a chunked request's decoder: 503.
+	g := new(Fixture, runtime.heap_allocator())
+	defer free(g, runtime.heap_allocator())
+	g.status, g.length, g.echo = 200, -2, true
+	g.config = f.config
+	with_server(t, g, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "POST /a HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nxyz\r\n0\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	})
+	testing.expect_value(t, g.requests, 0)
+	testing.expect_value(t, g.ended, .Capacity)
+	testing.expect_value(t, g.ended_budget, Budget_Scope_Error.Limit_Exceeded)
 }
 
 // A client that ends its side inside a request body, declared or chunked: the
