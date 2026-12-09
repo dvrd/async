@@ -551,7 +551,7 @@ write :: proc(socket: Socket, src: []byte, deadline: Deadline = {}) -> (int, Err
 
 // The most parts write_parts hands the system in one call; it writes the
 // parts past them on a later call.
-WRITE_PARTS_MAX :: 16
+WRITE_PARTS_MAX :: 128
 
 // Writes parts as one byte stream, in order, in one system call (sendmsg with
 // an I/O vector, so nothing is copied) and returns how many bytes the socket

@@ -642,3 +642,64 @@ h2_unified_small_responses_in_sequence :: proc(t: ^testing.T) {
 		log.infof("%s: %d sequential 1 KiB responses in %v", "TLS" if tls else "TCP", H2F_SMALL_COUNT, elapsed)
 	}
 }
+
+// --- the server facade's writes ---
+
+H2F_BURST :: 64
+
+// A client that sends 64 requests at once gets their responses in a few
+// writes: the server queues every response the input asked for before it
+// writes, and its output queue grows to hold them. It wrote each pass's few
+// frames on their own before, one write for about every three responses.
+@(test)
+h2_server_writes_a_burst_of_responses_together :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	h2e_runtime(&r)
+	app: H2E_App
+	h2e_app_start(&app, &r, {})
+
+	p := new(H2E_Raw, runtime.heap_allocator())
+	defer free(p, runtime.heap_allocator())
+	socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	assert(dialed == nil)
+	p.socket = socket
+	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
+	burst := make([dynamic]u8, context.temp_allocator)
+	append(&burst, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+	append(&burst, "\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+	block := "\x82\x86\x04\x06/hello\x01\x09localhost"
+	for i in 0 ..< H2F_BURST {
+		id := u32(2 * i + 1)
+		append(&burst, 0, 0, u8(len(block)), 1, 5, u8(id >> 24), u8(id >> 16), u8(id >> 8), u8(id))
+		append(&burst, block)
+	}
+	sent, send_error := net.send_tcp(socket, burst[:])
+	testing.expect(t, send_error == .None && sent == len(burst), "the requests sent at once")
+
+	settings_ack := "\x00\x00\x00\x04\x01\x00\x00\x00\x00"
+	ended := 0
+	for ended < H2F_BURST {
+		frame, ok := h2e_raw_frame(p)
+		if !ok {
+			break
+		}
+		switch {
+		case frame.kind == 4 && frame.flags & 1 == 0:
+			_, _ = net.send_tcp(socket, transmute([]u8)settings_ack)
+		case (frame.kind == 0 || frame.kind == 1) && frame.flags & 1 != 0:
+			ended += 1
+		}
+		free_all(context.temp_allocator)
+	}
+	goaway := "\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
+	_, _ = net.send_tcp(socket, transmute([]u8)goaway)
+	e2e_close_tcp(socket)
+	h2e_app_stop(t, &app)
+	end_runtime(t, &r)
+	stats := app.final[0]
+	log.infof("%d responses: %d writes of %d octets in %d passes", ended, stats.writes, stats.bytes_sent, stats.passes)
+	testing.expect_value(t, ended, H2F_BURST)
+	testing.expectf(t, stats.writes <= 8, "%d responses in %d writes", H2F_BURST, stats.writes)
+}

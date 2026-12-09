@@ -94,10 +94,10 @@ peer_write :: proc(p: ^Peer, data: []u8) -> (int, async.Error) {
 }
 
 // The sizes peer_write_parts cuts bytes into, in turn.
-PEER_PART_SIZES :: [?]int{0, 1, 7, 0, 50, 3, 13, 0, 2, 31}
+PEER_PART_SIZES :: [?]int{0, 1, 7, 0, 5, 3, 1, 0, 2, 4}
 
 // Writes data through stream_write_parts, cut into PEER_PART_SIZES pieces
-// (up to 24 of them, the last one taking the rest).
+// (up to twice WRITE_PARTS_MAX of them, the last one taking the rest).
 peer_write_parts :: proc(p: ^Peer, data: []u8) -> (int, async.Error) {
 	if p.part_writes == 0 && p.part_deadline == nil {
 		// A deadline of another runtime is refused before anything is taken.
@@ -105,7 +105,7 @@ peer_write_parts :: proc(p: ^Peer, data: []u8) -> (int, async.Error) {
 		_, p.part_deadline = async.stream_write_parts(&p.stream, [][]u8{data}, expired)
 	}
 	sizes := PEER_PART_SIZES
-	parts: [24][]u8
+	parts: [2 * async.WRITE_PARTS_MAX][]u8
 	at := 0
 	for i in 0 ..< len(parts) - 1 {
 		n := min(sizes[i % len(sizes)], len(data) - at)
@@ -671,7 +671,8 @@ stream_write_parts_echoes_over_tcp :: proc(t: ^testing.T) {
 	testing.expect_value(t, client.received, ECHO_BYTES)
 	testing.expect(t, client.back == payload)
 	testing.expect_value(t, server.echoed, ECHO_BYTES)
-	// 1024 bytes in parts of at most 50, 24 to a call: more than one call.
+	// 1024 bytes in parts of at most 7, more non-empty ones to a call than
+	// WRITE_PARTS_MAX: more than one call.
 	testing.expect(t, client.part_writes > 1 && server.part_writes > 0)
 	testing.expect_value(t, client.part_deadline, async.General_Error.Invalid_Config)
 	testing.expect(t, client.quiescent_at_done && server.quiescent_at_done)

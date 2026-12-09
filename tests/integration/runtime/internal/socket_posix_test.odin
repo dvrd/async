@@ -122,10 +122,12 @@ send_parts_sends_up_to_the_vector_limit_in_one_call :: proc(t: ^testing.T) {
 	count, error := socket_send_parts_once(client, parts[:])
 	testing.expect_value(t, count, 9)
 	testing.expect_value(t, error, nil)
-	letters := "abcdefghijklmnopqrst"
-	many: [20][]u8
+	// One octet a part, four more parts than one call takes.
+	letters: [WRITE_PARTS_MAX + 4]u8
+	many: [WRITE_PARTS_MAX + 4][]u8
 	for &part, i in many {
-		part = transmute([]u8)(letters[i:i + 1])
+		letters[i] = 'a' + u8(i % 26)
+		part = letters[i:i + 1]
 	}
 	count, error = socket_send_parts_once(client, many[:])
 	testing.expect_value(t, count, WRITE_PARTS_MAX)

@@ -818,10 +818,12 @@ write_parts_sends_the_concatenation_of_its_parts :: proc(t: ^testing.T) {
 	n, error := write_parts(socket, first[:])
 	testing.expect_value(t, n, 5)
 	testing.expect_value(t, error, nil)
-	letters := "0123456789ABCDEFGHIJ"
-	many: [20][]u8
+	// One octet a part, four more parts than one call takes.
+	letters: [WRITE_PARTS_MAX + 4]u8
+	many: [WRITE_PARTS_MAX + 4][]u8
 	for &part, i in many {
-		part = transmute([]u8)(letters[i:i + 1])
+		letters[i] = 'a' + u8(i % 26)
+		part = letters[i:i + 1]
 	}
 	n, error = write_parts(socket, many[:])
 	testing.expect_value(t, n, WRITE_PARTS_MAX)
@@ -834,7 +836,7 @@ write_parts_sends_the_concatenation_of_its_parts :: proc(t: ^testing.T) {
 	n, error = write_parts(socket, first[:], Deadline{at = 1, epoch = r.epoch})
 	testing.expect(t, n == 0 && error == .Deadline_Exceeded, "an expired deadline")
 
-	got: [21]u8
+	got: [5 + WRITE_PARTS_MAX]u8
 	have := 0
 	for have < len(got) {
 		count, received := net.recv_tcp(client, got[have:])
@@ -843,7 +845,8 @@ write_parts_sends_the_concatenation_of_its_parts :: proc(t: ^testing.T) {
 		}
 		have += count
 	}
-	testing.expect_value(t, string(got[:have]), "abcde0123456789ABCDEF")
+	testing.expect_value(t, string(got[:5]), "abcde")
+	testing.expect_value(t, string(got[5:have]), string(letters[:WRITE_PARTS_MAX]))
 
 	// The peer stops reading: the kernel's buffers fill.
 	chunk := make([]u8, 64 << 10)

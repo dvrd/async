@@ -43,9 +43,13 @@ import owned "owned"
 //   A request head past header_list_bytes or header_fields is answered 431
 //   without calling the handler (RFC 9113 section 10.5.1); trailers past them
 //   reset their stream with ENHANCE_YOUR_CALM.
-// - events 16, control_frames 8, pending_settings 4, pending_pings 4,
-//   continuation_frames 8 (128, 32, 16, 16, 32): one connection's working set;
-//   a peer that floods control frames meets backpressure sooner.
+// - events 16, pending_settings 4, pending_pings 4, continuation_frames 8
+//   (128, 16, 16, 32): one connection's working set; a peer that floods
+//   control frames meets backpressure sooner.
+// - control_frames 64 (32): the frames queued for the wire. The queue starts
+//   with 8 and grows while full, so a connection that answers many streams
+//   at once writes their responses together (64 frames fill the 128 parts of
+//   a write, http2.OUTPUT_GATHER_PARTS), and an idle one holds 8.
 // - work_per_feed 32768 (128): one feed takes a whole 16 KiB read and its
 //   frames, so the task does not yield back for every few frames.
 // - unproductive_frames 200 (256): Saba's burst, refilled at 50 tokens a second.
@@ -64,7 +68,7 @@ H2_SERVER_DEFAULT_LIMITS :: H2_Limits {
 	retained_body_bytes  = 1048576,
 	body_chunks          = 64,
 	events               = 16,
-	control_frames       = 8,
+	control_frames       = 64,
 	pending_settings     = 4,
 	pending_pings        = 4,
 	continuation_frames  = 8,
@@ -343,6 +347,8 @@ H2_Server_Stats :: struct {
 	streams_total: u64,
 	// Octets the connection's Stream took: frames, before TLS adds its records.
 	bytes_sent:    u64,
+	// Writes the Stream took them in: system calls over TCP, records over TLS.
+	writes:        u64,
 }
 
 // An RFC 8441 tunnel: the DATA frames of one extended CONNECT stream as a
@@ -491,8 +497,8 @@ h2_server_resume :: proc(s: ^H2_Server) -> Resume_Result {
 	// yields, so other tasks run in between.
 	progressed := false
 
-	for _ in 0 ..< H2_PASSES {
-		progressed = h2_server_pass(s)
+	for pass in 0 ..< H2_PASSES {
+		progressed = h2_server_pass(s, pass == H2_PASSES - 1)
 		intrinsics.atomic_add_explicit(&s._stats.passes, 1, .Relaxed)
 		if d.closing {
 			if result, finished := h2_server_close_step(s); finished {
@@ -643,6 +649,7 @@ h2_server_stats :: proc(s: ^H2_Server) -> H2_Server_Stats {
 		streams_open = intrinsics.atomic_load_explicit(&s._stats.streams_open, .Relaxed),
 		streams_total = intrinsics.atomic_load_explicit(&s._stats.streams_total, .Relaxed),
 		bytes_sent = intrinsics.atomic_load_explicit(&s._driver.bytes_sent, .Relaxed),
+		writes = intrinsics.atomic_load_explicit(&s._driver.writes, .Relaxed),
 	}
 }
 
@@ -1365,6 +1372,9 @@ h2_tunnel_wake_at :: proc(t: ^H2_Tunnel, deadline: Deadline) {
 // waits. A role plugs in through H2_Driver_Hooks.
 
 H2_PASSES :: 8
+// The steps of one response h2_server_outputs takes in a row: its head, a
+// DATA frame and its end.
+H2_OUTPUT_STEPS :: 3
 H2_HANDLER_YIELDS :: 4
 H2_REFILL_TOKENS :: 50
 H2_LIFECYCLE_WORK :: 32
@@ -1499,9 +1509,9 @@ H2_Driver :: struct {
 	// ends the connection, but may still send (a PING, a SETTINGS ack) and
 	// read until its end, so the close lingers (h2_driver_abortive).
 	peer_goaway:                                bool,
-	// Octets the Stream took (h2_driver_write); h2_server_stats reads them
-	// from any thread.
-	bytes_sent:                                 u64,
+	// Octets the Stream took (h2_driver_write), and the writes that took
+	// them; h2_server_stats reads them from any thread.
+	bytes_sent, writes:                         u64,
 }
 
 // A stream's received body: the engine holds the octets in the stream's
@@ -1841,9 +1851,16 @@ h2_driver_reap :: proc(d: ^H2_Driver) -> bool {
 }
 
 h2_driver_output_pending :: proc(d: ^H2_Driver) -> bool {
-	stats, ok := http2.connection_stats(&d.engine)
+	status, ok := http2.connection_output_status(&d.engine)
 
-	return ok && (stats.output_count > 0 || stats.output_borrowed)
+	return ok && (status.count > 0 || status.borrowed)
+}
+
+// Whether the queued output fills a write (connection_output_gather's parts).
+h2_driver_output_full :: proc(d: ^H2_Driver) -> bool {
+	status, _ := http2.connection_output_status(&d.engine)
+
+	return status.count >= http2.OUTPUT_GATHER_PARTS / 2
 }
 
 // Begins the GOAWAY sequence; retried while SETTINGS are in flight (Saba
@@ -2091,7 +2108,8 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 		return false
 	}
 
-	before, _ := http2.connection_stats(&d.engine)
+	before, _ := http2.connection_output_status(&d.engine)
+	settings_before, _ := http2.connection_settings_pending(&d.engine)
 	phase_before, _ := http2.connection_shutdown_status(&d.engine)
 	work := u32(d.limits.work_per_feed)
 	flushed := http2.connection_flush(&d.engine, work)
@@ -2109,12 +2127,13 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 		d.yield = true
 	}
 
-	after, _ := http2.connection_stats(&d.engine)
+	after, _ := http2.connection_output_status(&d.engine)
+	settings_after, _ := http2.connection_settings_pending(&d.engine)
 	phase_after, _ := http2.connection_shutdown_status(&d.engine)
 	progress :=
-		after.output_count != before.output_count ||
-		after.output_bytes != before.output_bytes ||
-		after.local_settings_pending != before.local_settings_pending ||
+		after.count != before.count ||
+		after.queued != before.queued ||
+		settings_after != settings_before ||
 		phase_after.phase != phase_before.phase
 	if (flushed.work_used > 0 || life.work_used > 0) && h2_driver_reap(d) {
 		progress = true
@@ -2204,6 +2223,7 @@ h2_driver_write :: proc(d: ^H2_Driver) -> bool {
 
 		http.rate_pay(&d.output, i64(n))
 		intrinsics.atomic_add_explicit(&d.bytes_sent, u64(n), .Relaxed)
+		intrinsics.atomic_add_explicit(&d.writes, 1, .Relaxed)
 		progress = true
 	}
 
@@ -4016,14 +4036,21 @@ h2_server_outputs :: proc(s: ^H2_Server) -> bool {
 			continue
 		}
 
-		refused := false
+		// A response's steps (its head, a DATA frame, its end) follow one
+		// another in the pass while the stream has room, so a small response
+		// goes out whole in one write.
+		for _ in 0 ..< H2_OUTPUT_STEPS {
+			refused := false
+			stepped := h2_server_output(s, st, &refused)
+			progress ||= stepped
 
-		if h2_server_output(s, st, &refused) {
-			progress = true
-		}
+			if refused {
+				blocked = index
+			}
 
-		if refused {
-			blocked = index
+			if !stepped || refused || st.request.closed {
+				break
+			}
 		}
 	}
 
@@ -4446,8 +4473,9 @@ h2_response_fields :: proc(
 	return fields[:count], true
 }
 
-// One pass of the resume loop, run after the connection has been driven.
-h2_server_pass :: proc(s: ^H2_Server) -> bool {
+// One pass of the resume loop, run after the connection has been driven;
+// last when no other pass follows in this resume.
+h2_server_pass :: proc(s: ^H2_Server, last: bool) -> bool {
 	d := &s._driver
 	progress := false
 
@@ -4506,8 +4534,14 @@ h2_server_pass :: proc(s: ^H2_Server) -> bool {
 			progress = true
 		}
 
-		if h2_driver_write(d) {
-			progress = true
+		// What the passes queue goes out together: once a pass finds nothing
+		// else to do, once a whole write's worth waits, or in the last pass
+		// of the resume, so the responses to every request the input carried
+		// share one write.
+		if !progress || last || h2_driver_output_full(d) {
+			if h2_driver_write(d) {
+				progress = true
+			}
 		}
 
 		// After the write, not with the other deadlines: output the client

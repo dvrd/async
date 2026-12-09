@@ -807,7 +807,7 @@ control_settings_guard :: proc(s: ^Connection_State, entries: []Setting, priorit
 	}
 
 	if output_control_pending(s, !priority) { return HTTP2_Error.Limit_Exceeded }
-	if output._count == len(output._entries) { return HTTP2_Error.Limit_Exceeded }
+	if !output_make_room(output) { return HTTP2_Error.Limit_Exceeded }
 	if pending._count == len(pending._records) { return HTTP2_Error.Limit_Exceeded }
 
 	if output._group == max(u64) {
@@ -930,6 +930,7 @@ control_submit_settings_state :: proc(
 	}
 
 	output._count += 1
+	output._queued += 1
 	output._submission.settings_marks[at] = { generation, output._group }
 	control_issue_commit(s, generation, output._group)
 	s._send.wake = true
@@ -970,7 +971,7 @@ output_group_preflight :: proc(
 
 	output := &s._output
 
-	if output_control_pending(s) || output._count == len(output._entries) {
+	if output_control_pending(s) || !output_make_room(output) {
 		return {}, HTTP2_Error.Limit_Exceeded
 	}
 
@@ -1097,6 +1098,7 @@ output_group_publish :: proc(
 
 	output._group = reservation.group
 	output._count += 1
+	output._queued += 1
 }
 
 // Internal callers already validated the envelope. Avoid a new failure branch
@@ -1400,7 +1402,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 
 		output := &s._output
 
-		if output._count == len(output._entries) {
+		if !output_make_room(output) {
 			send.blocked = true
 			result.status = .Backpressure
 			result.reason = .Output
@@ -1480,6 +1482,7 @@ output_flush :: proc(s: ^Connection_State, work: u32) -> (Flush_Result, Owned_Bu
 		}
 
 		output._count += 1
+		output._queued += 1
 		runtime._send.offset += payload
 		runtime._send.framed += i64(payload)
 		send.data_frames += u64(

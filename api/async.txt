@@ -1576,6 +1576,7 @@ internal	H2_Driver.fed	field	bool
 internal	H2_Driver.write_failed	field	bool
 internal	H2_Driver.peer_goaway	field	bool
 internal	H2_Driver.bytes_sent	field	u64
+internal	H2_Driver.writes	field	u64
 internal	H2_Driver_Config	struct	struct
 internal	H2_Driver_Config.role	field	http2.Role
 internal	H2_Driver_Config.limits	field	H2_Limits
@@ -1713,6 +1714,7 @@ internal	H2_Not_Processed_Event.wire_stream_id	field	u32
 internal	H2_Not_Processed_Event.reason	field	Not_Processed_Reason
 internal	H2_Not_Processed_Event.code	field	Error_Code
 internal	H2_Not_Processed_Event.last_stream_id	field	u32
+internal	H2_OUTPUT_STEPS	const	untyped integer
 internal	H2_PASSES	const	untyped integer
 internal	H2_Peer_Settings_Event	alias	http2_api.Peer_Settings_Event
 internal	H2_Peer_Settings_Event	target	struct
@@ -1787,6 +1789,7 @@ internal	H2_Server_Stats.passes	field	u64
 internal	H2_Server_Stats.streams_open	field	u64
 internal	H2_Server_Stats.streams_total	field	u64
 internal	H2_Server_Stats.bytes_sent	field	u64
+internal	H2_Server_Stats.writes	field	u64
 internal	H2_Server_Stream	struct	struct
 internal	H2_Server_Stream.request	field	H2_Request
 internal	H2_Server_Stream.handle	field	http2.Stream_Handle
@@ -3341,6 +3344,7 @@ internal	h2_driver_idle	proc	proc(d: ^H2_Driver) -> Deadline
 internal	h2_driver_init	proc	proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_Driver_Config, hooks: H2_Driver_Hooks) -> Error
 internal	h2_driver_lost	proc	proc(d: ^H2_Driver, error: Error)
 internal	h2_driver_next_deadline	proc	proc(d: ^H2_Driver) -> Deadline
+internal	h2_driver_output_full	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_output_pending	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_output_rate	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_output_tick	proc	proc(d: ^H2_Driver) -> i64
@@ -3433,7 +3437,7 @@ internal	h2_server_output_failed	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream,
 internal	h2_server_output_moved	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_outputs	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_oversized	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
-internal	h2_server_pass	proc	proc(s: ^H2_Server) -> bool
+internal	h2_server_pass	proc	proc(s: ^H2_Server, last: bool) -> bool
 internal	h2_server_peer_code	proc	proc(s: ^H2_Server) -> u32
 internal	h2_server_publish_stats	proc	proc(s: ^H2_Server)
 internal	h2_server_rate_accounts	proc	proc(s: ^H2_Server, skip: bool)

@@ -578,7 +578,7 @@ lifecycle_resets_before_ack :: proc(s: ^Connection_State) -> bool {
 		if reset.wire_queued { continue }
 
 		if error := lifecycle_reset_wire(s, runtime._handle, runtime, true); error != nil {
-			if s._output._count == len(s._output._entries) || s._output._reserved != 0 {
+			if s._output._reserved != 0 || !output_make_room(&s._output) {
 				return false
 			}
 

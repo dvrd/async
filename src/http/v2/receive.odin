@@ -1967,6 +1967,13 @@ Output_State :: struct {
 	_allocator:                       mem.Allocator,
 	_head, _count, _slot_bytes:       int,
 	_reserved:                        int,
+	// The most frames the queue may hold (limits.control_frames): it starts
+	// with OUTPUT_INITIAL_FRAMES of them and doubles while full
+	// (output_make_room).
+	_limit:                           int,
+	// Frames queued, ever: with _count, what tells a caller that the queue
+	// moved (connection_output_status).
+	_queued:                          u64,
 	_generation, _group:              u64,
 	_borrowed, _generation_exhausted: bool,
 	_token:                           Output_Token,
@@ -1988,13 +1995,14 @@ control_init :: proc(
 	if slot_bytes < 69 { return HTTP2_Error.Invalid_Config }
 	if capacity > max(int) / slot_bytes { return HTTP2_Error.Invalid_Config }
 
-	entries, allocation := stream_metadata_allocate(Output_Entry, capacity, allocator)
+	initial := min(capacity, OUTPUT_INITIAL_FRAMES)
+	entries, allocation := stream_metadata_allocate(Output_Entry, initial, allocator)
 
 	if allocation != nil {
 		return allocation
 	}
 
-	storage, storage_error := stream_metadata_allocate(u8, capacity * slot_bytes, allocator)
+	storage, storage_error := stream_metadata_allocate(u8, initial * slot_bytes, allocator)
 
 	if storage_error != nil {
 		delete(entries, allocator)
@@ -2005,8 +2013,70 @@ control_init :: proc(
 		_entries    = entries,
 		_storage    = storage,
 		_slot_bytes = slot_bytes,
+		_limit      = capacity,
 		_allocator  = allocator,
 	}
+
+	return {}
+}
+
+// The frames an output queue holds before it grows: one response's few
+// frames, a connection's control answers. A connection that answers many
+// streams at once grows it to its limit, so their frames go out together.
+OUTPUT_INITIAL_FRAMES :: 8
+
+// Whether the output queue has a free slot, doubling it (up to its limit)
+// when it is full. It grows only between writes and reservations: a borrow
+// lends slices of its storage, and a reservation holds a slot index.
+output_make_room :: proc(output: ^Output_State) -> bool {
+	if output._count < len(output._entries) {
+		return true
+	}
+
+	if output._borrowed || output._reserved != 0 || len(output._entries) >= output._limit {
+		return false
+	}
+
+	return output_grow(output, min(output._limit, 2 * len(output._entries))) == nil
+}
+
+// Moves the queue into capacity slots, in order from slot 0: each frame
+// keeps its bytes, and a frame written in its slot's storage moves with it.
+output_grow :: proc(output: ^Output_State, capacity: int) -> Error {
+	assert(capacity > len(output._entries) && !output._borrowed && output._reserved == 0)
+	entries, allocation := stream_metadata_allocate(Output_Entry, capacity, output._allocator)
+
+	if allocation != nil {
+		return allocation
+	}
+
+	storage, storage_error := stream_metadata_allocate(
+		u8,
+		capacity * output._slot_bytes,
+		output._allocator,
+	)
+
+	if storage_error != nil {
+		delete(entries, output._allocator)
+		return storage_error
+	}
+
+	old_storage := output._storage
+
+	for i in 0 ..< output._count {
+		from := (output._head + i) % len(output._entries)
+		entry := output._entries[from]
+		source := old_storage[from * output._slot_bytes:(from + 1) * output._slot_bytes]
+		slot := storage[i * output._slot_bytes:(i + 1) * output._slot_bytes]
+		copy(slot, source)
+		entry.wire = output_slot_move(entry.wire, source, slot)
+		entry.payload = output_slot_move(entry.payload, source, slot)
+		entries[i] = entry
+	}
+
+	delete(output._entries, output._allocator)
+	delete(old_storage, output._allocator)
+	output._entries, output._storage, output._head = entries, storage, 0
 
 	return {}
 }
@@ -2062,6 +2132,7 @@ control_initial :: proc(s: ^Connection_State) -> Error {
 	}
 
 	output._count = 1
+	output._queued += 1
 	output._submission.settings_marks[0] = { 1, 1 }
 	control_issue_commit(s, 1, 1)
 
@@ -2105,9 +2176,56 @@ connection_output_front :: proc(c: ^Connection) -> (Output_View, bool) {
 	return { output._token, view }, true
 }
 
+// What the output queue holds: the frames queued and not yet written, the
+// frames queued ever (with count, whether the queue moved), and whether a
+// borrow is out. Constant time, unlike connection_stats, which sums the
+// queued bytes.
+Output_Status :: struct {
+	count:    int,
+	queued:   u64,
+	borrowed: bool,
+}
+
+connection_output_status :: proc(c: ^Connection) -> (Output_Status, bool) {
+	if !connection_valid(c) || c._busy {
+		return {}, false
+	}
+
+	output := &c._state._output
+
+	return { output._count, output._queued, output._borrowed }, true
+}
+
+// bytes moved from the slot source to the slot target when it lies in source;
+// otherwise (a DATA frame's payload, an owned header block) bytes as it is.
+output_slot_move :: proc(bytes, source, target: []u8) -> []u8 {
+	at := uintptr(raw_data(bytes))
+	start := uintptr(raw_data(source))
+
+	if len(bytes) == 0 || at < start || at >= start + uintptr(len(source)) {
+		return bytes
+	}
+
+	offset := int(at - start)
+
+	return target[offset:offset + len(bytes)]
+}
+
+// The local SETTINGS frames the peer has not acknowledged yet, in constant
+// time.
+connection_settings_pending :: proc(c: ^Connection) -> (int, bool) {
+	if !connection_valid(c) || c._busy {
+		return 0, false
+	}
+
+	pending, ok := settings_pending_stats(&c._state._local_settings)
+
+	return pending.count, ok
+}
+
 // The most parts connection_output_gather lends at once; parts beyond it stay
 // unfilled.
-OUTPUT_GATHER_PARTS :: 32
+OUTPUT_GATHER_PARTS :: 128
 
 // Lends the queued output as parts, in wire order across frames, so a caller
 // can write several frames, and a DATA frame's header and payload, in one call
@@ -2338,7 +2456,7 @@ control_enqueue_state :: proc(s: ^Connection_State, header: Frame_Header, payloa
 	}
 
 	if output._reserved > 0 { return HTTP2_Error.Limit_Exceeded }
-	if output._count == len(output._entries) { return HTTP2_Error.Limit_Exceeded }
+	if !output_make_room(output) { return HTTP2_Error.Limit_Exceeded }
 	if len(payload) > output._slot_bytes - FRAME_HEADER_SIZE { return HTTP2_Error.Limit_Exceeded }
 	if output._group == max(u64) { return HTTP2_Error.Limit_Exceeded }
 
@@ -2368,6 +2486,7 @@ control_enqueue_state :: proc(s: ^Connection_State, header: Frame_Header, payloa
 	}
 
 	output._count += 1
+	output._queued += 1
 
 	return {}
 }
@@ -2434,7 +2553,7 @@ control_settings_begin :: proc(
 
 	output := &s._output
 
-	if output._reserved != 0 || output._count == len(output._entries) {
+	if output._reserved != 0 || !output_make_room(output) {
 		return HTTP2_Error.Limit_Exceeded, .Local
 	}
 
@@ -3251,7 +3370,7 @@ control_submit_ping_state :: proc(
 		return {}, HTTP2_Error.Limit_Exceeded
 	}
 
-	if s._output._count == len(s._output._entries) || s._output._group == max(u64) {
+	if !output_make_room(&s._output) || s._output._group == max(u64) {
 		return {}, HTTP2_Error.Limit_Exceeded
 	}
 
