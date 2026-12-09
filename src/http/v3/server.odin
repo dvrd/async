@@ -3610,9 +3610,8 @@ server_service :: proc(s: ^quic.Listener, complete: bool) {
 		ready := complete || !p.adopted
 
 		if !p.dead && !ready {
-			at := transport_now()
-			timer := quic.connection_timer(&p.transport, at)
-			ready = timer.armed && timer.at <= at
+			timer := quic.connection_timer(&p.transport, now)
+			ready = timer.armed && timer.at <= now
 		}
 
 		serviced := !p.dead && ready
@@ -3632,13 +3631,21 @@ server_service :: proc(s: ^quic.Listener, complete: bool) {
 			continue
 		}
 
-		if !live_timing_tick(p) ||
+		// Within a burst (more datagrams wait) an established connection with
+		// nothing due has its request timers and its quiet state looked at in
+		// the complete pass at the burst's end: both walk its slots, which
+		// would otherwise happen for every datagram of the burst.
+		if ready && !live_timing_tick(p) ||
 		   p.dead ||
 		   p.adopted && quic.drain_complete(&p.transport, transport_now()) {
 			quic.listener_cid_forget(s, i)
 			live_close(p)
 			free(p)
 			c = nil
+			continue
+		}
+
+		if !ready {
 			continue
 		}
 

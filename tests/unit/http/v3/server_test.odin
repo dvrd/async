@@ -874,25 +874,23 @@ h3_server_service_passes_by_a_quiet_connection :: proc(t: ^testing.T) {
 	ts.peers[0] = &p.conn
 	defer ts.peers[0] = nil
 
-	server_service(&s.ln, false)
+	server_service(&s.ln, true)
 	testing.expect(t, p.quiet, "nothing in flight")
 	testing.expect(t, p.next_due_ms > transport_now(), "nothing due")
 
 	serviced :: proc(t: ^testing.T, s: ^Server, p: ^Live, want: bool, label: string) {
 		p.next_due_ms = H3_SERVICE_FAR
-		server_service(&s.ln, false)
+		server_service(&s.ln, true)
 		testing.expectf(t, (p.next_due_ms != H3_SERVICE_FAR) == want, "%s: serviced %v", label, p.next_due_ms != H3_SERVICE_FAR)
 	}
 
 	serviced(t, s, p, false, "quiet")
 	p.bytes_in += 100
 	serviced(t, s, p, true, "a datagram")
-	serviced(t, s, p, true, "a datagram not yet answered")
-	p.sent_bytes_in = p.bytes_in
-	serviced(t, s, p, false, "answered")
+	serviced(t, s, p, false, "answered by the pass that serviced it")
 
 	p.next_due_ms = transport_now()
-	server_service(&s.ln, false)
+	server_service(&s.ln, true)
 	testing.expect(t, p.next_due_ms > transport_now(), "a due timer was serviced")
 
 	p.control.n = 1
@@ -915,7 +913,7 @@ h3_server_service_passes_by_a_quiet_connection :: proc(t: ^testing.T) {
 	// connection busy, and passes it by on no later step.
 	_ = live_in_stream(p, 0)
 	p.bytes_in += 100
-	server_service(&s.ln, false)
+	server_service(&s.ln, true)
 	testing.expect(t, !p.quiet, "a request is in flight")
 	p.sent_bytes_in = p.bytes_in
 	testing.expect(t, !live_service_skips(p, transport_now()), "an open request is serviced")
@@ -942,7 +940,7 @@ h3_listener_next_wait_reads_a_quiet_connection_from_its_due_time :: proc(t: ^tes
 	ts.peers[0] = &p.conn
 	defer ts.peers[0] = nil
 
-	server_service(&s.ln, false)
+	server_service(&s.ln, true)
 	testing.expect(t, live_service_skips(p, transport_now()), "a quiet connection is passed by")
 
 	// A due time the connection's own timers do not hold: only the record
@@ -1191,4 +1189,34 @@ h3_listener_next_wait_reads_a_held_connection_from_its_due_time :: proc(t: ^test
 
 	listener_mark(s, p.serial)
 	testing.expect(t, !live_service_skips(p, transport_now()), "marked")
+}
+
+// Within a burst (a pass that is not complete) an established connection
+// with nothing due is left to the complete pass, even when it took a
+// datagram; one whose timer is due is serviced at once.
+@(test)
+h3_server_service_within_a_burst_takes_only_what_is_due :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	ts := test_server_open()
+	defer test_server_close(ts)
+	s := &ts.server
+	established := new(Live)
+	defer free(established)
+	pair := open_live_pair(t, established)
+	defer close_live_pair(pair)
+	established.adopted = true
+	established.complete = true
+	established.have_peer = true
+	established.config = s.config
+	ts.peers[0] = &established.conn
+	defer ts.peers[0] = nil
+
+	established.next_due_ms = H3_SERVICE_FAR
+	established.bytes_in += 100
+	server_service(&s.ln, false)
+	testing.expect(t, established.next_due_ms == H3_SERVICE_FAR, "left to the complete pass")
+	testing.expect(t, established.sent_bytes_in != established.bytes_in, "its datagram not answered yet")
+	server_service(&s.ln, true)
+	testing.expect(t, established.next_due_ms != H3_SERVICE_FAR, "the complete pass services it")
+	testing.expect_value(t, established.sent_bytes_in, established.bytes_in)
 }

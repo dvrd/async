@@ -128,6 +128,9 @@ Listener_Hooks :: struct {
 		admission: Retry_Admission,
 	),
 	close_refused:       proc(conn: ^Server_Conn),
+	// Services the connections after a turn. complete is false while more
+	// datagrams wait on the socket: the pass may then leave established
+	// connections with nothing due to the complete pass that ends the burst.
 	service:             proc(s: ^Listener, complete: bool),
 	in_flight:           proc(conn: ^Server_Conn) -> bool,
 	authenticated:       proc(datagram: []u8) -> (Packet_View, bool),
