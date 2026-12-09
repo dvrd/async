@@ -1144,6 +1144,33 @@ server_shutdown_resets_what_is_open_at_its_deadline :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 }
 
+// A cancelled server waits for every HTTP/3 listener of its port before it
+// reports .Done: the ones on other workers end on their own tasks and wake
+// the accept task, and server_destroy finds them gone.
+@(test)
+server_cancel_waits_for_every_http3_listener :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	config := async.Server_Config {
+		tls       = us_tls(app),
+		protocols = {.HTTP1, .HTTP3},
+		http3     = {listeners = 2},
+	}
+	if !us_start(t, app, &r, config) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	testing.expect(t, app.quic_port > 0, "an HTTP/3 port")
+	testing.expect(t, async.cancel(&r, &app.task) == nil, "the server was cancelled")
+	retired := sync.sema_wait_with_timeout(&app.done, 30 * time.Second)
+	testing.expect(t, retired, "the cancelled server retired")
+	us_end(t, app)
+}
+
 // request_failure of a request the shutdown reset at its deadline is
 // .Host_Cancelled on every protocol: /hold is open on each, and the server
 // stops 200 ms after the shutdown began.

@@ -731,12 +731,13 @@ server_cancel :: proc(s: ^Server) -> Resume_Result {
 			_ = close(s._listener)
 			s._listening = false
 		}
+	}
 
-		if s._h3_on {
-			_ = h3_server_cancel(&s._h3)
-			h3_server_destroy(&s._h3)
-			s._h3_on = false
-		}
+	// The HTTP/3 listener waits for its listeners on other workers; the last
+	// to end wakes this task.
+	if s._h3_on && h3_server_cancel(&s._h3) == .Done {
+		h3_server_destroy(&s._h3)
+		s._h3_on = false
 	}
 
 	sync.lock(&s._mutex)
@@ -748,7 +749,7 @@ server_cancel :: proc(s: ^Server) -> Resume_Result {
 	sync.unlock(&s._mutex)
 
 	// A retiring connection wakes this task through the server's signal.
-	return .Done if open == 0 else .Waiting
+	return .Done if open == 0 && !s._h3_on else .Waiting
 }
 
 // Releases what the server holds. Call it from the accept task's on_done,
