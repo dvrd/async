@@ -2463,13 +2463,16 @@ internal	Idle_Clock	struct	struct
 internal	Idle_Clock.account	field	http.Rate_Account
 internal	Idle_Clock.limit	field	time.Duration
 internal	Idle_Clock.armed	field	bool
+internal	LOAD_GAUGE_SHARDS	const	untyped integer
 internal	Linger_End	enum	enum u8
 internal	Linger_End.None	member	-
 internal	Linger_End.Peer_Closed	member	-
 internal	Linger_End.Read_Failed	member	-
 internal	Linger_End.Deadline	member	-
 internal	Load_Gauge	struct	struct
-internal	Load_Gauge.bytes	field	i64
+internal	Load_Gauge.shards	field	[LOAD_GAUGE_SHARDS]Load_Gauge_Shard
+internal	Load_Gauge_Shard	struct	struct #align (64)
+internal	Load_Gauge_Shard.bytes	field	i64
 internal	Load_Header	struct	struct
 internal	Load_Header.base	field	rawptr
 internal	Load_Header.size	field	int
@@ -3676,6 +3679,7 @@ internal	load_allocator	proc	proc(source: ^Load_Source) -> mem.Allocator
 internal	load_allocator_proc	proc	proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error)
 internal	load_free	proc	proc(user: rawptr) -> mem.Allocator_Error
 internal	load_gauge_add	proc	proc(gauge: ^Load_Gauge, n: i64)
+internal	load_gauge_bytes	proc	proc(gauge: ^Load_Gauge) -> i64
 internal	load_header	proc	proc(user: rawptr) -> ^Load_Header
 internal	load_resize	proc	proc(source: ^Load_Source, old_memory: rawptr, old_size, size, alignment: int, zeroed: bool) -> ([]u8, mem.Allocator_Error)
 internal	load_span	proc	proc(size, alignment: int) -> (total, user_align: int, ok: bool)

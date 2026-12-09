@@ -4,6 +4,7 @@ import "core:mem"
 import "core:sync"
 import "core:testing"
 import http2 "http/v2"
+import rt "runtime"
 
 // The gauge counts the requested size, and free returns the backing block,
 // header included. A resize moves the count by the difference.
@@ -27,14 +28,14 @@ load_gauge_follows_alloc_free_and_resize :: proc(t: ^testing.T) {
 	// gauge still counts 100, not the padding.
 	aligned, err := mem.alloc(100, 64, allocator)
 	testing.expect(t, err == nil && uintptr(aligned) % 64 == 0, "an aligned allocation")
-	testing.expect_value(t, sync.atomic_load(&gauge.bytes), i64(164))
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(164))
 
 	grown, resize_err := mem.resize(aligned, 100, 40, 64, allocator)
 	testing.expect(t, resize_err == nil, "resize")
-	testing.expect_value(t, sync.atomic_load(&gauge.bytes), i64(104))
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(104))
 	mem.free(grown, allocator)
 	delete(block, allocator)
-	testing.expect_value(t, sync.atomic_load(&gauge.bytes), i64(0))
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 
 	nothing, nothing_err := mem.alloc(0, 8, allocator)
@@ -53,7 +54,30 @@ load_allocator_is_accepted_by_http2_resources :: proc(t: ^testing.T) {
 	owner: http2.Resources
 	testing.expect_value(t, http2.resources_init(&owner, {}, load_allocator(&source)), nil)
 	http2.resources_destroy(&owner)
-	testing.expect_value(t, sync.atomic_load(&gauge.bytes), i64(0))
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
+}
+
+// Each worker counts on a shard of its own, and the gauge is their sum: a
+// block freed on another worker than its allocation's leaves one shard high
+// and the other low, the sum exact.
+@(test)
+load_gauge_counts_each_worker_on_its_shard :: proc(t: ^testing.T) {
+	gauge: Load_Gauge
+	saved := rt._worker_number
+	defer rt._worker_number = saved
+
+	rt._worker_number = 3
+	load_gauge_add(&gauge, 100)
+	rt._worker_number = 5
+	load_gauge_add(&gauge, -60)
+	testing.expect_value(t, gauge.shards[3].bytes, i64(100))
+	testing.expect_value(t, gauge.shards[5].bytes, i64(-60))
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(40))
+	// Past the shards, the workers share them.
+	rt._worker_number = LOAD_GAUGE_SHARDS + 3
+	load_gauge_add(&gauge, -40)
+	testing.expect_value(t, gauge.shards[3].bytes, i64(60))
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
 }
 
 // A zeroed allocation is zero even where an earlier block of the backing,
@@ -101,5 +125,5 @@ load_allocator_zeroes_a_reused_block :: proc(t: ^testing.T) {
 	}
 
 	mem.free_bytes(grown, allocator)
-	testing.expect_value(t, gauge.bytes, i64(0))
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
 }

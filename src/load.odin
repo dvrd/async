@@ -14,10 +14,24 @@ package async
 
 import "core:mem"
 import "core:sync"
+import rt "runtime"
 
-// Bytes held. Adds and subtracts are atomic. Do not move it while a source
-// or a header still points at it.
+// Shards of a Load_Gauge: one per worker up to this many, each on a cache
+// line of its own.
+LOAD_GAUGE_SHARDS :: 16
+
+// Bytes held, the sum of the shards (load_gauge_bytes). A thread adds and
+// subtracts atomically on the shard of the worker it runs: every allocation
+// of every connection counts here, and on one counter the workers spent much
+// of their time handing its cache line around. A block freed on another
+// worker than its allocation's leaves one shard high and the other low, and
+// the sum exact. Do not move it while a source or a header still points at
+// it.
 Load_Gauge :: struct {
+	shards: [LOAD_GAUGE_SHARDS]Load_Gauge_Shard,
+}
+
+Load_Gauge_Shard :: struct #align (64) {
 	bytes: i64,
 }
 
@@ -42,8 +56,20 @@ load_allocator :: proc(source: ^Load_Source) -> mem.Allocator {
 
 load_gauge_add :: proc(gauge: ^Load_Gauge, n: i64) {
 	if gauge != nil && n != 0 {
-		sync.atomic_add(&gauge.bytes, n)
+		shard := &gauge.shards[rt.current_worker() % LOAD_GAUGE_SHARDS]
+		sync.atomic_add(&shard.bytes, n)
 	}
+}
+
+// The bytes the gauge holds.
+load_gauge_bytes :: proc(gauge: ^Load_Gauge) -> i64 {
+	n: i64
+
+	for &shard in gauge.shards {
+		n += sync.atomic_load(&shard.bytes)
+	}
+
+	return n
 }
 
 load_header :: proc(user: rawptr) -> ^Load_Header {

@@ -1392,6 +1392,11 @@ pin_current_task :: proc() -> (int, Error) {
 	return sync.current_thread_id(), {}
 }
 
+// The one-based number of the worker this thread runs, 0 on any other thread.
+current_worker :: proc() -> u32 {
+	return _worker_number
+}
+
 is_current_task :: proc(task: ^Task) -> bool {
 	return task != nil && _current_task == task
 }

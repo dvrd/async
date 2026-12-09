@@ -800,3 +800,13 @@ register_on_places_a_task_on_the_worker_named :: proc(t: ^testing.T) {
 		assert(unregister(&r, &task) == nil)
 	}
 }
+
+// current_worker is the worker this thread runs, 0 on a thread that runs none.
+@(test)
+current_worker_is_zero_off_a_worker :: proc(t: ^testing.T) {
+	testing.expect_value(t, current_worker(), u32(0))
+	saved := _worker_number
+	defer _worker_number = saved
+	_worker_number = 2
+	testing.expect_value(t, current_worker(), u32(2))
+}

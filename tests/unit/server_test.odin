@@ -688,7 +688,7 @@ server_h3_handshakes_share_the_cap_and_the_memory_limit :: proc(t: ^testing.T) {
 	s._config.max_handshakes = 4
 	s._handshakes = 0
 	s._config.memory_limit = 10_000
-	sync.atomic_store(&s._gauge.bytes, i64(9800))
+	sync.atomic_store(&s._gauge.shards[0].bytes, i64(9800))
 	testing.expect(t, !server_h3_handshake_admit(s), "an Initial past 98%")
 	testing.expect_value(t, s._handshakes, 0)
 	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed for the Initial")

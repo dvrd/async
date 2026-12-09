@@ -444,7 +444,7 @@ server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 
 	// Off: a huge gauge neither sheds nor refuses. The probe then refuses the
 	// allocation, which is how the socket gets closed with no runtime.
-	sync.atomic_store(&s._gauge.bytes, i64(1 << 30))
+	sync.atomic_store(&s._gauge.shards[0].bytes, i64(1 << 30))
 	s._config.memory_limit = 0
 	off, off_client, ok := server_accepted(t)
 	if !ok {
@@ -458,7 +458,7 @@ server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 	// 95% of 10000 is 9500. Shed, and still try to serve the new socket.
 	probe.allocs = 0
 	s._config.memory_limit = 10_000
-	sync.atomic_store(&s._gauge.bytes, i64(9500))
+	sync.atomic_store(&s._gauge.shards[0].bytes, i64(9500))
 	shed, shed_client, ok2 := server_accepted(t)
 	if !ok2 {
 		return
@@ -474,7 +474,7 @@ server_memory_limit_sheds_idle_and_stops_accepts :: proc(t: ^testing.T) {
 	probe.allocs = 0
 	s._handshakes = 0
 	s._config.tls = Accept_TLS_Config{}
-	sync.atomic_store(&s._gauge.bytes, i64(9800))
+	sync.atomic_store(&s._gauge.shards[0].bytes, i64(9800))
 	stopped, stopped_client, ok3 := server_accepted(t)
 	if !ok3 {
 		return

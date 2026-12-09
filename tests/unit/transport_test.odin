@@ -306,11 +306,11 @@ server_gauge_counts_a_streams_staging :: proc(t: ^testing.T) {
 	error := stream_tls_new(&stream)
 	testing.expect_value(t, error, nil)
 	want := i64(size_of(Stream_TLS) + 2 * staging)
-	testing.expect_value(t, sync.atomic_load(&gauge.bytes), want)
+	testing.expect_value(t, load_gauge_bytes(&gauge), want)
 	if stream._tls != nil {
 		stream_tls_free(stream._tls, allocator)
 	}
-	testing.expect_value(t, sync.atomic_load(&gauge.bytes), i64(0))
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
 }
 
 // A read the TLS engine refuses because its transport closed is the Stream's

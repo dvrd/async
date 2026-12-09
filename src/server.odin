@@ -1886,7 +1886,7 @@ SERVER_LOAD_SHED :: 95
 SERVER_LOAD_STOP :: 98
 
 server_accounted_bytes :: proc(s: ^Server) -> i64 {
-	n := sync.atomic_load(&s._gauge.bytes)
+	n := load_gauge_bytes(&s._gauge)
 
 	if budget.managed(s._config.scope) {
 		view, error := budget.snapshot(s._config.scope)
