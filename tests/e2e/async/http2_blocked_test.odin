@@ -56,9 +56,16 @@ h2b_data :: proc(id: u32, payload: []u8, end := false) -> string {
 // that is quiet; 30 s is the hang guard. The "second" is as long as it was
 // measured (span, h2b_seconds): a host that stalls the sleep
 // allows the server its ticks for that time, so the bounds scale with it. The
-// resumes and passes of the second measured, its span, and how many seconds
-// it took.
-h2b_quiet_second :: proc(server: ^async.H2_Server, client: net.TCP_Socket) -> (resumes, passes, span: u64, seconds: int) {
+// resumes and passes of the second measured, its span, how many seconds it
+// took, and whether the connection still served.
+h2b_quiet_second :: proc(
+	server: ^async.H2_Server,
+	client: net.TCP_Socket,
+) -> (
+	resumes, passes, span: u64,
+	seconds: int,
+	serving: bool,
+) {
 	began := time.tick_now()
 	quiet := false
 	for {
@@ -69,10 +76,17 @@ h2b_quiet_second :: proc(server: ^async.H2_Server, client: net.TCP_Socket) -> (r
 		after := async.h2_server_stats(server)
 		moved := e2e_tcp_queued(client) != queued
 		span = h2b_seconds(window)
-		resumes, passes = after.resumes - before.resumes, after.passes - before.passes
 		seconds += 1
+		// A connection that retired has its counters zeroed by
+		// h2_server_destroy (a difference across it would wrap); a live one
+		// has resumed at least once.
+		serving = after.resumes > 0 && after.resumes >= before.resumes && after.passes >= before.passes
+		if !serving {
+			return 0, 0, span, seconds, false
+		}
+		resumes, passes = after.resumes - before.resumes, after.passes - before.passes
 		if quiet && !moved || time.tick_since(began) >= 30 * time.Second {
-			return
+			return resumes, passes, span, seconds, serving
 		}
 		quiet = !moved && h2b_quiet(resumes, passes, span)
 	}
@@ -89,11 +103,19 @@ h2b_seconds :: proc(began: time.Tick) -> u64 {
 	return max(1, u64(time.duration_seconds(time.tick_since(began)) + 0.5))
 }
 
-// Reads until the client has taken more of the response: the server can
-// write again, and the write stall it was in ends.
-h2b_read_more :: proc(p: ^H2I_Raw, began: time.Tick) {
-	seen := p.data
-	for p.data == seen && !p.eof && time.tick_since(began) < 60 * time.Second {
+// Reads until the server wrote again: the write stall it was in ends, and the
+// next refused write begins one of its own. Reading a frame is not enough:
+// the server's socket is reported writable only once a good part of its send
+// buffer drained (a third of it on Linux), and until then the server writes
+// nothing and the stall runs on. Three phases on one stall took 9 s under the
+// address sanitizer, past the 8 s bound, which ended the connection in the
+// third.
+h2b_read_more :: proc(p: ^H2I_Raw, server: ^async.H2_Server, began: time.Tick) {
+	if server == nil {
+		return
+	}
+	sent := async.h2_server_stats(server).bytes_sent
+	for async.h2_server_stats(server).bytes_sent == sent && !p.eof && time.tick_since(began) < 60 * time.Second {
 		h2i_pump(p)
 	}
 }
@@ -110,10 +132,9 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 	// bound (response_timeout, 5 s by default) is 8 s, under the 10 s
 	// h2e_app_stop waits for the close it also bounds: each phase waits for
 	// a quiet second, and on a loaded host a stall bound passed while the
-	// test waited ended the connection (streams_open 0). The client reads a
-	// frame before each phase after the first, so each starts a stall of its
-	// own: two phases on one stall took 7 s under the address sanitizer, and
-	// the bound cut the connection in the middle of the second.
+	// test waited ended the connection (streams_open 0). Before each phase
+	// after the first the client reads until the server wrote again
+	// (h2b_read_more), so each starts a stall of its own.
 	app.send_buffer = async.SERVER_SEND_BUFFER
 	h2e_app_start(&app, &r, {idle_timeout = time.Minute, response_rate_grace = time.Minute, response_timeout = 8 * time.Second})
 
@@ -123,8 +144,12 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 	// and resume. The server's send buffer is the unified server's: Linux
 	// grows a socket's own up to 4 MiB (tcp_wmem), which took the whole
 	// response, and the handler was done before the client stopped reading.
-	// 4 MiB is then far past what both sockets hold.
-	p := h2i_dial(app.port)
+	// 4 MiB is then far past what both sockets hold. The client's window is
+	// held to 64 KiB from its SYN (h2b_dial): a window the kernel tuned grew
+	// with what h2b_read_more read, by megabytes on Linux and macOS, and the
+	// server wrote the rest of the response into it, so the later phases
+	// measured a connection with nothing left to write.
+	p := h2b_dial(app.port, 64 * 1024)
 	assert(h2i_send(p, H2I_PREFACE + H2O_SETTINGS_WIDE + H2O_WINDOW_WIDE))
 	// The server's SETTINGS, answered, so no SETTINGS deadline runs.
 	began := time.tick_now()
@@ -141,14 +166,15 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 	server := h2e_first_server(&app, 2 * time.Second)
 	testing.expect(t, server != nil, "the connection serves")
 	if server != nil {
-		resumes, passes, span, seconds := h2b_quiet_second(server, p.socket)
+		resumes, passes, span, seconds, serving := h2b_quiet_second(server, p.socket)
 		after := async.h2_server_stats(server)
 		log.infof("a server whose peer stopped reading: %d resumes, %d passes in the quiet second (%d s measured), %d seconds in (%d octets read)", resumes, passes, span, seconds, p.data)
+		testing.expect(t, serving, "the connection serves while its output is blocked")
 		testing.expect_value(t, after.streams_open, 1)
 		testing.expectf(t, h2b_quiet(resumes, passes, span), "%d resumes, %d passes in %d s while the output was blocked", resumes, passes, span)
 	}
-	// One more frame read: the server writes again and its stall starts over.
-	h2b_read_more(p, began)
+	// The server writes again and its stall starts over.
+	h2b_read_more(p, server, began)
 	// An upload on a second stream while the output stays blocked: the
 	// handler reads it, so the server owes WINDOW_UPDATEs it cannot queue.
 	// Nothing can change until the client reads either.
@@ -158,20 +184,22 @@ h2_server_blocked_output_waits :: proc(t: ^testing.T) {
 		assert(h2i_send(p, h2b_data(3, piece)))
 	}
 	if server != nil {
-		resumes, passes, span, seconds := h2b_quiet_second(server, p.socket)
+		resumes, passes, span, seconds, serving := h2b_quiet_second(server, p.socket)
 		log.infof("the same with credit owed for an upload: %d resumes, %d passes in the quiet second (%d s measured), %d seconds in", resumes, passes, span, seconds)
+		testing.expect(t, serving, "the connection serves with credit owed")
 		testing.expectf(t, h2b_quiet(resumes, passes, span), "%d resumes, %d passes in %d s with credit owed", resumes, passes, span)
 	}
 	assert(h2i_send(p, h2b_data(3, nil, true)))
-	h2b_read_more(p, began)
+	h2b_read_more(p, server, began)
 	// Shut down while still blocked: the GOAWAY waits behind the output too,
 	// and nothing changes until the client reads. The engine reported a
 	// little work on every feed with nothing to read, which the connection
 	// took for progress: it passed and resumed thousands of times a second.
 	if server != nil {
 		async.h2_server_shutdown(server, async.deadline_after(app.r, 30 * time.Second))
-		resumes, passes, span, seconds := h2b_quiet_second(server, p.socket)
+		resumes, passes, span, seconds, serving := h2b_quiet_second(server, p.socket)
 		log.infof("the same, shut down: %d resumes, %d passes in the quiet second (%d s measured), %d seconds in", resumes, passes, span, seconds)
+		testing.expect(t, serving, "the connection serves once shut down")
 		testing.expectf(t, h2b_quiet(resumes, passes, span), "%d resumes, %d passes in %d s shut down", resumes, passes, span)
 	}
 	start := async.h2_server_stats(server) if server != nil else {}
