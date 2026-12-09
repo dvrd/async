@@ -668,18 +668,25 @@ worker_loop :: proc(s: ^Scheduler, w: ^Worker) {
 			// unregister must not free storage during this final cleanup.
 			sync.unlock(&w.mu)
 			reactor_release_task(reactor, task)
+			// Done, unlinked and counted retiring in one section: a task
+			// seen Done is no longer registered, so a host's unregister
+			// cannot succeed on it while this worker still uses it.
+			done, data := task.on_done, task.data
+			sync.lock(&s.mu)
 			sync.lock(&w.mu)
 			task.state = .Done
-			sync.unlock(&w.mu)
 
-			if task.on_done != nil {
-				done, data := task.on_done, task.data
-				sync.lock(&s.mu)
+			if done != nil {
 				unlinked := _scheduler_unregister_locked(s, task)
 				assert(unlinked == .None)
 				s.retiring += 1
 				w.retiring += 1
-				sync.unlock(&s.mu)
+			}
+
+			sync.unlock(&w.mu)
+			sync.unlock(&s.mu)
+
+			if done != nil {
 				cleanup_context := context
 				context.allocator = runtime.heap_allocator()
 				context.temp_allocator = temp_allocator

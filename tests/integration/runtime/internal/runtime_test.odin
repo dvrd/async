@@ -164,3 +164,60 @@ stop_queues_and_marks_every_worker_at_once :: proc(t: ^testing.T) {
 		testing.expect_value(t, destroy(&r), nil)
 	}
 }
+
+Done_Node :: struct {
+	task:                 Task,
+	running, go, returned: sync.Sema,
+	done:                 int,
+}
+
+// A task is seen Done only once it is unregistered: in between, a host's
+// unregister would succeed on it and might free it under the worker. The
+// test holds the registry lock, which unregistering takes, after the task's
+// callback returned .Done; the task must stay Running until it is released.
+@(test)
+a_finished_task_is_seen_done_only_once_unregistered :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	n: Done_Node
+	n.task = {
+		data = &n,
+		resume = proc(data: rawptr) -> Resume_Result {
+			n := cast(^Done_Node)data
+			sync.post(&n.running)
+			assert(sync.sema_wait_with_timeout(&n.go, 5 * time.Second))
+			sync.post(&n.returned)
+			return .Done
+		},
+		on_done = proc(data: rawptr) {
+			intrinsics.atomic_add(&(cast(^Done_Node)data).done, 1)
+		},
+	}
+
+	assert(register(&r, &n.task) == nil)
+	assert(wake(&r, &n.task) && start(&r) == nil)
+	// The worker is past its start gate, which takes the registry lock.
+	assert(sync.sema_wait_with_timeout(&n.running, 5 * time.Second))
+	w := &r.scheduler.workers[0]
+	sync.lock(&r.scheduler.mu)
+	sync.post(&n.go)
+	assert(sync.sema_wait_with_timeout(&n.returned, 5 * time.Second))
+	seen_done := false
+	start := time.tick_now()
+
+	for !seen_done && time.tick_since(start) < 200 * time.Millisecond {
+		sync.lock(&w.mu)
+		seen_done = n.task.state == .Done
+		sync.unlock(&w.mu)
+		thread.yield()
+	}
+
+	sync.unlock(&r.scheduler.mu)
+	testing.expect(t, !seen_done, "the task was Done while still registered")
+	assert(wait_idle(&r) == nil)
+	testing.expect_value(t, intrinsics.atomic_load(&n.done), 1)
+	shutdown(&r)
+	testing.expect_value(t, join(&r), nil)
+}
