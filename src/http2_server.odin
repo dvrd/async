@@ -257,6 +257,10 @@ H2_Server :: struct {
 	// Requests whose body rate account began (rate_begun), which
 	// h2_server_rate_accounts ticks.
 	_rated:       int,
+	// Freed request records kept for the next requests (h2_server_stream_new):
+	// a connection that serves one request after another allocates none.
+	_spare:       [H2_SPARE_STREAMS]^H2_Server_Stream,
+	_spares:      int,
 	_cursor:      int,
 	// Where the next output pass starts. A stream whose DATA the send pool
 	// refused keeps it: the chunk a written frame gives back is offered there,
@@ -597,6 +601,11 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 		}
 	}
 
+	for st in s._spare[:s._spares] {
+		free(st, d.allocator)
+	}
+
+	s._spares = 0
 	allocator := s._config.allocator
 	h2_driver_destroy(d)
 	delete(s._requests, allocator)
@@ -1386,6 +1395,8 @@ H2_PASSES :: 8
 // DATA frame and its end.
 H2_OUTPUT_STEPS :: 3
 H2_HANDLER_YIELDS :: 4
+// The freed request records a connection keeps for its next requests.
+H2_SPARE_STREAMS :: 8
 // The resumes in a row whose output waits for the input left after the feed's
 // yield (h2_driver_output_held).
 H2_HELD_RESUMES :: 16
@@ -3377,9 +3388,9 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 		return false
 	}
 
-	st, allocation := new(H2_Server_Stream, d.allocator)
+	st := h2_server_stream_new(s)
 
-	if allocation != nil {
+	if st == nil {
 		return false
 	}
 
@@ -3921,7 +3932,33 @@ h2_server_free_stream :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 		budget.release_scope(&st.request.scope)
 	}
 
+	if s._spares < len(s._spare) {
+		s._spare[s._spares] = st
+		s._spares += 1
+		return
+	}
+
 	free(st, d.allocator)
+}
+
+// A zero request record: a spare one when the connection kept any, else a new
+// one. nil when the allocator refused it.
+h2_server_stream_new :: proc(s: ^H2_Server) -> ^H2_Server_Stream {
+	if s._spares > 0 {
+		s._spares -= 1
+		st := s._spare[s._spares]
+		s._spare[s._spares] = nil
+		st^ = {}
+		return st
+	}
+
+	st, allocation := new(H2_Server_Stream, s._driver.allocator)
+
+	if allocation != nil {
+		return nil
+	}
+
+	return st
 }
 
 // Calls the handlers of requests that changed (round robin over the slots).

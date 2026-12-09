@@ -905,3 +905,31 @@ server_ends_a_request_answered_inline :: proc(t: ^testing.T) {
 	testing.expect(t, !request_closed(&record), "closed before the answer was written")
 	testing.expect_value(t, calls, 1)
 }
+
+// An HTTP/2 request record the handler is done with is kept for the
+// connection's next request, up to H2_SPARE_STREAMS of them, and the kept ones
+// are freed with the connection's records.
+@(test)
+server_h2_keeps_freed_request_records :: proc(t: ^testing.T) {
+	s := Server {
+		_allocator = context.allocator,
+	}
+	conn := Server_Connection {
+		server = &s,
+	}
+	records: [H2_SPARE_STREAMS + 1]^Server_Request
+	for &rec in records {
+		rec = server_h2_record_new(&conn)
+		assert(rec != nil)
+	}
+	for rec in records {
+		server_h2_record_free(&conn, rec)
+	}
+	testing.expect_value(t, conn.h2_spares, H2_SPARE_STREAMS)
+	again := server_h2_record_new(&conn)
+	testing.expect(t, again == records[H2_SPARE_STREAMS - 1], "the record kept last")
+	testing.expect_value(t, conn.h2_spares, H2_SPARE_STREAMS - 1)
+	server_h2_record_free(&conn, again)
+	server_h2_release_records(&conn)
+	testing.expect_value(t, conn.h2_spares, 0)
+}

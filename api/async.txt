@@ -1768,6 +1768,7 @@ internal	H2_Role	target	enum u8
 internal	H2_Role.Client	member	-
 internal	H2_Role.Server	member	-
 internal	H2_SERVER_DEFAULT_LIMITS	const	H2_Limits
+internal	H2_SPARE_STREAMS	const	untyped integer
 internal	H2_Server	struct	struct
 internal	H2_Server_Config.limits	field	H2_Limits
 internal	H2_Server_Config.scope	field	Budget_Scope
@@ -2636,6 +2637,8 @@ internal	Server_Connection.active	field	bool
 internal	Server_Connection.deferred	field	Deferred
 internal	Server_Connection.deferred_begun	field	bool
 internal	Server_Connection.going_away	field	bool
+internal	Server_Connection.h2_spare	field	[H2_SPARE_STREAMS]^Server_Request
+internal	Server_Connection.h2_spares	field	int
 internal	Server_Connection.idle	field	bool
 internal	Server_Connection_Phase	enum	enum u8
 internal	Server_Connection_Phase.Begin	member	-
@@ -3465,6 +3468,7 @@ internal	h2_server_slots	proc	proc(s: ^H2_Server) -> []^H2_Server_Stream
 internal	h2_server_stats	proc	proc(s: ^H2_Server) -> H2_Server_Stats
 internal	h2_server_stream	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> (^H2_Server_Stream, Error)
 internal	h2_server_stream_deadline	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Deadline
+internal	h2_server_stream_new	proc	proc(s: ^H2_Server) -> ^H2_Server_Stream
 internal	h2_server_trailers	proc	proc(st: ^H2_Server_Stream, fields: []hpack.Field) -> bool
 internal	h2_server_trailers_oversized	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_tunnel_changed	proc	proc(owner: rawptr, state: ^H2_Tunnel_State)
@@ -3800,6 +3804,8 @@ internal	server_h1_closed	proc	proc(r: ^Server_Request) -> Error
 internal	server_h1_end	proc	proc(conn: ^Server_Connection)
 internal	server_h1_handler	proc	proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result
 internal	server_h2_handler	proc	proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result
+internal	server_h2_record_free	proc	proc(conn: ^Server_Connection, rec: ^Server_Request)
+internal	server_h2_record_new	proc	proc(conn: ^Server_Connection) -> ^Server_Request
 internal	server_h2_release_records	proc	proc(conn: ^Server_Connection)
 internal	server_h3_handler	proc	proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
 internal	server_h3_handshake_admit	proc	proc(user: rawptr) -> bool

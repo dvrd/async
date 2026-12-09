@@ -2399,6 +2399,35 @@ h2_driver_judges_a_pass_on_its_clock :: proc(t: ^testing.T) {
 	testing.expect(t, h2_driver_expired(&d, later), "no pass: the clock is read")
 }
 
+// A freed request record is kept for the next request, zeroed when it is
+// taken again, up to H2_SPARE_STREAMS of them; the ones past that are freed.
+@(test)
+h2_server_keeps_freed_request_records :: proc(t: ^testing.T) {
+	s := new(H2_Server)
+	defer free(s)
+	s._driver.allocator = context.allocator
+	records: [H2_SPARE_STREAMS + 1]^H2_Server_Stream
+	for &st in records {
+		st = h2_server_stream_new(s)
+		assert(st != nil)
+	}
+	last := records[H2_SPARE_STREAMS - 1]
+	last.dirty, last.offset = true, 7
+	for st in records {
+		h2_server_free_stream(s, st)
+	}
+	testing.expect_value(t, s._spares, H2_SPARE_STREAMS)
+
+	again := h2_server_stream_new(s)
+	testing.expect_value(t, s._spares, H2_SPARE_STREAMS - 1)
+	testing.expect(t, again == last, "the record kept last")
+	testing.expect(t, !again.dirty && again.offset == 0, "a zero record")
+	h2_server_free_stream(s, again)
+	for st in s._spare[:s._spares] {
+		free(st)
+	}
+}
+
 // The walks over a driver's tunnels stop at the last slot in use: a tunnel
 // takes the first free slot, and the slots in use fall back as they are
 // released.

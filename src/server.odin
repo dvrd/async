@@ -396,6 +396,10 @@ Server_Connection :: struct {
 	deferred_begun: bool,
 	// Serve_WS: the shutdown's Close 1001 was queued.
 	going_away: bool,
+	// HTTP/2: freed request records kept for the next requests
+	// (server_h2_record_new).
+	h2_spare:   [H2_SPARE_STREAMS]^Server_Request,
+	h2_spares:  int,
 	// Published by the connection's task when a resume returns: the
 	// connection is idle (server_connection_idle) until its next resume.
 	// server_shed_idle reads only this, from the accept task or the HTTP/3
@@ -2812,9 +2816,9 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 	rec := cast(^Server_Request)request.user
 
 	if rec == nil {
-		made, allocation := new(Server_Request, s._allocator)
+		made := server_h2_record_new(conn)
 
-		if allocation != nil {
+		if made == nil {
 			// Abandoned: the stream is reset.
 			return .Done
 		}
@@ -2834,16 +2838,52 @@ server_h2_handler :: proc(h2: ^H2_Server, request: ^H2_Request, user: rawptr) ->
 	if result == .Done {
 		request.user = nil
 		server_answer_release(rec)
-		free(rec, s._allocator)
+		server_h2_record_free(conn, rec)
 	}
 
 	return result
+}
+
+// A request record for HTTP/2: a spare one when the connection kept any, else
+// a new one; nil when the allocator refused it. Its fields are the caller's to
+// set.
+server_h2_record_new :: proc(conn: ^Server_Connection) -> ^Server_Request {
+	if conn.h2_spares > 0 {
+		conn.h2_spares -= 1
+		rec := conn.h2_spare[conn.h2_spares]
+		conn.h2_spare[conn.h2_spares] = nil
+		return rec
+	}
+
+	rec, allocation := new(Server_Request, conn.server._allocator)
+
+	if allocation != nil {
+		return nil
+	}
+
+	return rec
+}
+
+// Keeps a released request record for the next request, or frees it.
+server_h2_record_free :: proc(conn: ^Server_Connection, rec: ^Server_Request) {
+	if conn.h2_spares < len(conn.h2_spare) {
+		conn.h2_spare[conn.h2_spares] = rec
+		conn.h2_spares += 1
+		return
+	}
+
+	free(rec, conn.server._allocator)
 }
 
 // The records of HTTP/2 requests whose handler never returned .Done (a cancel
 // makes its closing call final): freed before h2_server_destroy, which
 // releases the request scopes their answers come from.
 server_h2_release_records :: proc(conn: ^Server_Connection) {
+	for rec in conn.h2_spare[:conn.h2_spares] {
+		free(rec, conn.server._allocator)
+	}
+
+	conn.h2_spares = 0
 	if conn.h2 == nil || conn.h2._self != conn.h2 {
 		return
 	}
