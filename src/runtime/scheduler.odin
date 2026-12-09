@@ -36,6 +36,10 @@ Scheduler :: struct {
 	active:                                              int,
 	// Workers parked on ready_changed with nothing to run and no poll to take.
 	idle:                                                int,
+	// Parked workers signalled that have not taken mu back yet. Each costs a
+	// system call, and another signal while one is on its way may wake
+	// nobody new: one per parked worker is enough.
+	waking:                                              int,
 	tasks:                                               ^Task,
 	registered:                                          int,
 	retiring:                                            int,
@@ -220,7 +224,7 @@ enqueue_locked :: proc(s: ^Scheduler, task: ^Task) {
 	s.ready[(s.head + s.count) % len(s.ready)] = task
 	s.count += 1
 	if task.affinity_worker == 0 {
-		sync.cond_signal(&s.ready_changed)
+		notify_locked(s)
 	} else {
 		sync.cond_broadcast(&s.ready_changed)
 	}
@@ -341,6 +345,15 @@ _scheduler_driver_awake :: proc(s: ^Scheduler) {
 	sync.lock(&s.mu)
 	s.poll_blocked = false
 	sync.unlock(&s.mu)
+}
+
+// Wakes one parked worker that no signal is on its way to. A worker woken
+// for work another took looks for work, or the poll, before it parks again.
+notify_locked :: proc(s: ^Scheduler) {
+	if s.idle > s.waking {
+		s.waking += 1
+		sync.cond_signal(&s.ready_changed)
+	}
 }
 
 interrupt_poll_locked :: proc(s: ^Scheduler) {
@@ -471,6 +484,9 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 				s.idle += 1
 				sync.cond_wait(&s.ready_changed, &s.mu)
 				s.idle -= 1
+				// A broadcast or a spurious return wakes workers no signal
+				// counted: the count only errs low, costing a spare signal.
+				s.waking = max(s.waking - 1, 0)
 			}
 
 			task = take_ready_locked(s, worker)
@@ -485,8 +501,8 @@ worker_loop :: proc(s: ^Scheduler, worker: u32) {
 		// may have looked for work while the poll was still held, seen nothing
 		// it could take (the task is pinned here) and parked. Hand it the
 		// poll, or nobody waits for readiness until this returns.
-		if polled && s.idle > 0 {
-			sync.cond_signal(&s.ready_changed)
+		if polled {
+			notify_locked(s)
 		}
 
 		assert(task.state == .Queued && task.owner == s)

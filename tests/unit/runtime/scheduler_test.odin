@@ -775,3 +775,221 @@ scheduler_set_driver_reports_invalid_driver_without_a_poll_or_an_interrupt :: pr
 	testing.expect_value(t, _scheduler_set_driver(&r.scheduler, {poll = poll_budget_driver_poll}), General_Error.Invalid_Driver)
 	testing.expect_value(t, _scheduler_set_driver(&r.scheduler, {interrupt = poll_budget_driver_interrupt}), General_Error.Invalid_Driver)
 }
+
+// A signal costs a system call: one per parked worker is enough, and a worker
+// returning from its wait takes its count back.
+@(test)
+notify_signals_each_parked_worker_once :: proc(t: ^testing.T) {
+	s: Scheduler
+	notify_locked(&s)
+	testing.expect_value(t, s.waking, 0)
+	s.idle = 2
+	notify_locked(&s)
+	notify_locked(&s)
+	testing.expect_value(t, s.waking, 2)
+	notify_locked(&s)
+	testing.expect_value(t, s.waking, 2)
+}
+
+BATCH_WORKERS :: 4
+BATCH_ROUNDS :: 20
+
+Batch_Probe :: struct {
+	r:        Runtime,
+	tasks:    [BATCH_WORKERS]Task,
+	arrived:  int,
+	missed:   int,
+	finished: sync.Sema,
+}
+
+// Each task of a round stays in its callback until every task of the round
+// is in one: only one worker each, all at once, lets the round end.
+batch_resume :: proc(data: rawptr) -> Resume_Result {
+	p := cast(^Batch_Probe)data
+	round := intrinsics.atomic_add(&p.arrived, 1) / BATCH_WORKERS
+	started := time.tick_now()
+
+	for intrinsics.atomic_load(&p.arrived) < (round + 1) * BATCH_WORKERS {
+		if time.tick_since(started) > 5 * time.Second {
+			intrinsics.atomic_add(&p.missed, 1)
+			break
+		}
+
+		time.sleep(10 * time.Microsecond)
+	}
+
+	sync.post(&p.finished)
+	return .Waiting
+}
+
+batch_parked :: proc(p: ^Batch_Probe, count: int) -> bool {
+	for start := time.tick_now(); time.tick_since(start) < 5 * time.Second; {
+		sync.lock(&p.r.scheduler.mu)
+		parked := p.r.scheduler.idle == count
+		sync.unlock(&p.r.scheduler.mu)
+
+		if parked {
+			return true
+		}
+
+		time.sleep(100 * time.Microsecond)
+	}
+
+	return false
+}
+
+// Wakes published together while every worker is parked reach every worker:
+// the signals one per parked worker lose none of them.
+@(test)
+a_batch_of_wakes_reaches_every_parked_worker :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	p := new(Batch_Probe)
+	defer free(p)
+	assert(init(&p.r, {workers = BATCH_WORKERS, task_capacity = BATCH_WORKERS, io_capacity = 0}) == nil)
+
+	for &task in p.tasks {
+		task = {
+			data   = p,
+			resume = batch_resume,
+		}
+		assert(register(&p.r, &task) == nil)
+	}
+
+	assert(start(&p.r) == nil)
+
+	for _ in 0 ..< BATCH_ROUNDS {
+		if !testing.expect(t, batch_parked(p, BATCH_WORKERS), "the workers never parked") {
+			break
+		}
+
+		for &task in p.tasks {
+			assert(wake(&p.r, &task))
+		}
+
+		for _ in p.tasks {
+			assert(sync.sema_wait_with_timeout(&p.finished, 10 * time.Second))
+		}
+	}
+
+	testing.expect_value(t, intrinsics.atomic_load(&p.missed), 0)
+	shutdown(&p.r)
+	testing.expect_value(t, join(&p.r), nil)
+	testing.expect_value(t, destroy(&p.r), nil)
+}
+
+Woken_Probe :: struct {
+	r:                   Runtime,
+	waker, woken:        Task,
+	waker_runs, woken_runs: int,
+	stopped:             sync.Sema,
+}
+
+WOKEN_RUNS :: 100
+
+// A task that keeps itself runnable and wakes another each time does not
+// starve that task: the woken one runs between its yields.
+@(test)
+a_task_woken_by_a_running_task_is_not_starved :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+
+	for workers in 1 ..= 2 {
+		p := new(Woken_Probe)
+		defer free(p)
+		assert(init(&p.r, {workers = workers, task_capacity = 2, io_capacity = 0}) == nil)
+		p.waker = {
+			data = p,
+			resume = proc(data: rawptr) -> Resume_Result {
+				p := cast(^Woken_Probe)data
+				p.waker_runs += 1
+				if intrinsics.atomic_load(&p.woken_runs) >= WOKEN_RUNS ||
+				   p.waker_runs >= 100 * WOKEN_RUNS {
+					sync.post(&p.stopped)
+					return .Done
+				}
+				assert(wake(&p.r, &p.woken))
+				return .Yield
+			},
+		}
+		p.woken = {
+			data = p,
+			resume = proc(data: rawptr) -> Resume_Result {
+				p := cast(^Woken_Probe)data
+				intrinsics.atomic_add(&p.woken_runs, 1)
+				return .Waiting
+			},
+		}
+		assert(register(&p.r, &p.woken) == nil)
+		assert(spawn(&p.r, &p.waker) == nil)
+		assert(start(&p.r) == nil)
+		testing.expect(t, sync.sema_wait_with_timeout(&p.stopped, 10 * time.Second))
+		testing.expectf(
+			t,
+			intrinsics.atomic_load(&p.woken_runs) >= WOKEN_RUNS,
+			"%d workers: the woken task ran %d times in %d yields",
+			workers,
+			p.woken_runs,
+			p.waker_runs,
+		)
+		shutdown(&p.r)
+		testing.expect_value(t, join(&p.r), nil)
+		testing.expect_value(t, destroy(&p.r), nil)
+	}
+}
+
+Drain_Probe :: struct {
+	r:       Runtime,
+	tasks:   [8]Task,
+	parked:  sync.Sema,
+	cancels: int,
+	done:    int,
+}
+
+// Shutdown with every worker parked and every task waiting: each task runs
+// its on_cancel and on_done, and join returns.
+@(test)
+shutdown_drains_waiting_tasks_while_every_worker_is_parked :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	p := new(Drain_Probe)
+	defer free(p)
+	assert(init(&p.r, {workers = 4, task_capacity = len(p.tasks), io_capacity = 0}) == nil)
+
+	for &task in p.tasks {
+		task = {
+			data = p,
+			resume = proc(data: rawptr) -> Resume_Result {
+				sync.post(&(cast(^Drain_Probe)data).parked)
+				return .Waiting
+			},
+			on_cancel = proc(data: rawptr) -> Resume_Result {
+				intrinsics.atomic_add(&(cast(^Drain_Probe)data).cancels, 1)
+				return .Done
+			},
+			on_done = proc(data: rawptr) {
+				intrinsics.atomic_add(&(cast(^Drain_Probe)data).done, 1)
+			},
+		}
+		assert(spawn(&p.r, &task) == nil)
+	}
+
+	assert(start(&p.r) == nil)
+
+	for _ in p.tasks {
+		assert(sync.sema_wait_with_timeout(&p.parked, 5 * time.Second))
+	}
+
+	parked := false
+
+	for start := time.tick_now(); !parked && time.tick_since(start) < 5 * time.Second; {
+		sync.lock(&p.r.scheduler.mu)
+		parked = p.r.scheduler.idle == 4
+		sync.unlock(&p.r.scheduler.mu)
+		time.sleep(100 * time.Microsecond)
+	}
+
+	testing.expect(t, parked, "the workers never parked")
+	shutdown(&p.r)
+	testing.expect_value(t, join(&p.r), nil)
+	testing.expect_value(t, p.cancels, len(p.tasks))
+	testing.expect_value(t, p.done, len(p.tasks))
+	testing.expect_value(t, destroy(&p.r), nil)
+}
