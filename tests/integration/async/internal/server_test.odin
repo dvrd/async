@@ -300,6 +300,20 @@ server_accepts_a_bounded_batch_per_resume :: proc(t: ^testing.T) {
 		c = socket
 		dialed += 1
 	}
+	// Every dialed connection must be in the listen queue before the first
+	// server_accept: a dial can return before the listener has queued it.
+	native := p.r.reactor.slots[int(u32(listener._token)) - 1].socket
+	queued := 0
+	for start := time.tick_now(); time.tick_since(start) < 10 * time.Second; {
+		queued = server_test_listen_queued(native)
+		if queued >= QUEUED {
+			break
+		}
+		time.sleep(time.Millisecond)
+	}
+	if !testing.expect_value(t, queued, QUEUED) {
+		return
+	}
 	assert(wake(&p.r, &p.task) && start(&p.r) == nil)
 	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 10 * time.Second), "the accept task ended")
 	assert(wait_idle(&p.r) == nil)
