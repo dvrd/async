@@ -307,9 +307,7 @@ connect_earlier_finish_budget_survives_readiness_and_later_retry :: proc(t: ^tes
 	// reactor's readiness wake before the task resumes after that budget elapsed.
 	slot := &r.reactor.slots[0]
 	earlier := deadline_after(&r, time.Millisecond)
-	slot.deadline_ns = earlier.at
-	slot.waiting = {.Write}
-	set_wait_deadline_locked(&r.reactor, slot, slot.deadline_ns)
+	set_wait_locked(&r.reactor, slot, {.Write}, earlier.at)
 	time.sleep(2 * time.Millisecond)
 	reactor_prepare_task(&r.reactor, &task)
 	previous := _current_task
@@ -346,8 +344,7 @@ connect_zero_cutoff_retires_timed_waiter_once :: proc(t: ^testing.T) {
 	connecting, error := begin_connect(&r, &task, endpoint, deadline_after(&r, time.Second))
 	assert(error == nil)
 	slot := &r.reactor.slots[0]
-	slot.waiting = {.Write}
-	set_wait_deadline_locked(&r.reactor, slot, slot.deadline_ns)
+	set_wait_locked(&r.reactor, slot, {.Write}, slot.deadline_ns)
 	previous := _current_task
 	previous_state := task.state
 	_current_task = &task

@@ -17,9 +17,9 @@ connect_keeps_waiter_layout_and_handle_storage_bounded :: proc(t: ^testing.T) {
 
 @(test)
 stream_union_retains_directions_and_accounts_earliest_wake_once :: proc(t: ^testing.T) {
-	slot: Waiter
+	task: Task
 	// The deadline index requires real slot-relative addresses.
-	storage := [1]Waiter{slot}
+	storage := [1]Waiter{{task = &task}}
 	r := Reactor {
 		slots = storage[:],
 	}

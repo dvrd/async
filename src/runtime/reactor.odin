@@ -177,8 +177,21 @@ set_wait_deadline_locked :: proc(r: ^Reactor, slot: ^Waiter, deadline: i64) {
 	r.deadline_waiters += 1
 }
 
+// Arms slot's wait for directions until deadline_ns, replacing the one it had.
+set_wait_locked :: proc(r: ^Reactor, slot: ^Waiter, directions: Directions, deadline_ns: i64) {
+	assert(directions != {})
+	clear_wait_locked(r, slot)
+	slot.waiting = directions
+	intrinsics.atomic_add_explicit(&slot.task.io_waiting, 1, .Relaxed)
+	set_wait_deadline_locked(r, slot, deadline_ns)
+}
+
 clear_wait_locked :: proc(r: ^Reactor, slot: ^Waiter) {
 	remove_deadline_locked(r, slot)
+	if slot.waiting != {} {
+		intrinsics.atomic_sub_explicit(&slot.task.io_waiting, 1, .Relaxed)
+	}
+
 	slot.waiting = {}
 	// A connecting slot's lifetime cutoff survives readiness, but is not an
 	// active timer until it has an armed interest again.
@@ -253,7 +266,7 @@ remove_timer_locked :: proc(r: ^Reactor, task: ^Task) {
 	r.timer_heap[last] = nil
 	r.timer_count = last
 	task.timer_heap_index = 0
-	task.timer_active = false
+	intrinsics.atomic_store_explicit(&task.timer_active, false, .Relaxed)
 	if index < r.timer_count {
 		index = sift_timer_heap_up_locked(r, index)
 		sift_timer_heap_down_locked(r, index)
@@ -268,6 +281,14 @@ remove_timer_locked :: proc(r: ^Reactor, task: ^Task) {
 // than the one that fired (take_expiry_locked).
 reactor_prepare_task :: proc(r: ^Reactor, task: ^Task) {
 	if !r.enabled {
+		return
+	}
+
+	// Only the task arms its waits and its timer, in its callbacks, which
+	// happen before this; the poller only ends them. Nothing armed now stays
+	// so: no lock to take.
+	if intrinsics.atomic_load_explicit(&task.io_waiting, .Relaxed) == 0 &&
+	   !intrinsics.atomic_load_explicit(&task.timer_active, .Relaxed) {
 		return
 	}
 
@@ -289,17 +310,8 @@ reactor_task_armed :: proc(r: ^Reactor, task: ^Task) -> bool {
 
 	sync.lock(&r.mu)
 	defer sync.unlock(&r.mu)
-	if task.timer_active {
-		return true
-	}
 
-	for index := task.io_head; index >= 0; index = int(r.slots[index].next) - 1 {
-		if r.slots[index].waiting != {} {
-			return true
-		}
-	}
-
-	return false
+	return task.timer_active || task.io_waiting > 0
 }
 
 close_slot_locked :: proc(r: ^Reactor, index: int) {
@@ -401,9 +413,7 @@ reactor_wait_locked :: proc(
 		return {}
 	}
 
-	clear_wait_locked(r, slot)
-	slot.waiting = { direction }
-	set_wait_deadline_locked(r, slot, deadline_ns)
+	set_wait_locked(r, slot, { direction }, deadline_ns)
 
 	return .Pending
 }
@@ -431,7 +441,7 @@ reactor_sleep :: proc(
 	r.timer_count += 1
 	task.timer_heap_index = u32(r.timer_count)
 	_ = sift_timer_heap_up_locked(r, r.timer_count - 1)
-	task.timer_active = true
+	intrinsics.atomic_store_explicit(&task.timer_active, true, .Relaxed)
 	interrupt := reactor_deadline_needs_interrupt_locked(r, deadline_ns)
 	sync.unlock(&r.mu)
 

@@ -754,6 +754,9 @@ Task :: struct {
 	runtime:                    ^Runtime,
 	cancel_requested:           bool,
 	io_head:                    int,
+	// Under the reactor's lock, read without it by reactor_prepare_task: how
+	// many of the task's slots wait (Waiter.waiting), and whether its timer is.
+	io_waiting:                 u32,
 	timer_active:               bool,
 	timer_deadline:             i64,
 	timer_heap_index:            u32,

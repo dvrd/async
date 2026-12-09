@@ -2812,6 +2812,7 @@ internal	Task.owner	field	^Scheduler
 internal	Task.runtime	field	^Runtime
 internal	Task.cancel_requested	field	bool
 internal	Task.io_head	field	int
+internal	Task.io_waiting	field	u32
 internal	Task.timer_active	field	bool
 internal	Task.timer_deadline	field	i64
 internal	Task.timer_heap_index	field	u32

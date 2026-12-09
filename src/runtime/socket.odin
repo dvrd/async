@@ -242,8 +242,8 @@ operation_socket :: proc(
 	return slot.socket, {}
 }
 
-// Arms a wait for direction until deadline (a hint: nil means retry the
-// operation now, .Pending that the task returns Waiting).
+// Arms a wait of the socket's own task for direction until deadline (a hint:
+// nil means retry the operation now, .Pending that the task returns Waiting).
 wait_socket :: proc(socket: Socket, direction: Direction, deadline: Deadline) -> Error {
 	return socket_wait(socket, direction, deadline, false)
 }
@@ -1288,9 +1288,7 @@ stream_wait_locked :: proc(
 		return {}
 	}
 
-	clear_wait_locked(r, slot)
-	slot.waiting = directions
-	set_wait_deadline_locked(r, slot, deadline_ns)
+	set_wait_locked(r, slot, directions, deadline_ns)
 
 	return .Pending
 }

@@ -19,8 +19,7 @@ deadline_index_survives_growth_and_all_unlink_positions :: proc(t: ^testing.T) {
 
 	for &slot in r.reactor.slots {
 		slot.task = &task
-		slot.waiting = {.Read}
-		set_wait_deadline_locked(&r.reactor, &slot, reactor_now(&r.reactor) + i64(time.Hour))
+		set_wait_locked(&r.reactor, &slot, {.Read}, reactor_now(&r.reactor) + i64(time.Hour))
 	}
 
 	testing.expect_value(t, r.reactor.deadline_head, u32(4))
@@ -59,15 +58,13 @@ deadline_index_tracks_armed_interests_not_connecting_cutoffs :: proc(t: ^testing
 	future := reactor_now(&r.reactor) + i64(time.Hour)
 	set_wait_deadline_locked(&r.reactor, slot, future)
 	testing.expect_value(t, r.reactor.deadline_waiters, 0)
-	slot.waiting = {.Write}
-	set_wait_deadline_locked(&r.reactor, slot, future)
+	set_wait_locked(&r.reactor, slot, {.Write}, future)
 	set_wait_deadline_locked(&r.reactor, slot, future - 1)
 	testing.expect_value(t, r.reactor.deadline_waiters, 1)
 	clear_wait_locked(&r.reactor, slot)
 	testing.expect_value(t, slot.deadline_ns, future - 1)
 	testing.expect_value(t, r.reactor.deadline_waiters, 0)
-	slot.waiting = {.Write}
-	set_wait_deadline_locked(&r.reactor, slot, future - 1)
+	set_wait_locked(&r.reactor, slot, {.Write}, future - 1)
 	set_wait_deadline_locked(&r.reactor, slot, 0)
 	testing.expect_value(t, r.reactor.deadline_head, u32(0))
 	testing.expect_value(t, r.reactor.deadline_waiters, 0)
@@ -87,8 +84,7 @@ deadline_index_poll_expires_multiple_entries_without_skipping_neighbors :: proc(
 
 		for &slot, i in r.reactor.slots[:4] {
 			slot.task = &tasks[i]
-			slot.waiting = {.Read}
-			set_wait_deadline_locked(&r.reactor, &slot, 1 if i != 2 else reactor_now(&r.reactor) + i64(time.Hour))
+			set_wait_locked(&r.reactor, &slot, {.Read}, 1 if i != 2 else reactor_now(&r.reactor) + i64(time.Hour))
 		}
 
 		reactor_poll(&r.reactor, false)
@@ -354,4 +350,38 @@ deadline_interrupts_only_a_poller_sleeping_past_it :: proc(t: ^testing.T) {
 	testing.expect(t, reactor_deadline_needs_interrupt_locked(&r, 999))
 	testing.expect(t, !reactor_deadline_needs_interrupt_locked(&r, 1000))
 	testing.expect(t, !reactor_deadline_needs_interrupt_locked(&r, 1001))
+}
+
+// A task counts its armed waits: reactor_prepare_task takes the reactor's
+// lock only for a task with a wait or a timer to clear (it returns here while
+// the test holds the lock), and the count follows every arm, clear and
+// published event.
+@(test)
+prepare_task_locks_only_for_an_armed_task :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	task := Task {
+		io_head = 0,
+	}
+	slot := &r.reactor.slots[0]
+	slot.task = &task
+	defer slot.task = nil
+	sync.lock(&r.reactor.mu)
+	reactor_prepare_task(&r.reactor, &task)
+	sync.unlock(&r.reactor.mu)
+	set_wait_locked(&r.reactor, slot, {.Read}, reactor_now(&r.reactor) + i64(time.Hour))
+	set_wait_locked(&r.reactor, slot, {.Read, .Write}, 0)
+	testing.expect_value(t, task.io_waiting, u32(1))
+	testing.expect(t, reactor_task_armed(&r.reactor, &task))
+	reactor_prepare_task(&r.reactor, &task)
+	testing.expect_value(t, task.io_waiting, u32(0))
+	testing.expect_value(t, slot.waiting, Directions{})
+	testing.expect(t, !reactor_task_armed(&r.reactor, &task))
+	set_wait_locked(&r.reactor, slot, {.Read}, 0)
+	testing.expect(t, reactor_publish_locked(&r.reactor, slot, {.Read}))
+	testing.expect_value(t, task.io_waiting, u32(0))
+	clear_wait_locked(&r.reactor, slot)
+	testing.expect_value(t, task.io_waiting, u32(0))
 }
