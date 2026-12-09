@@ -80,6 +80,18 @@ load_gauge_counts_each_worker_on_its_shard :: proc(t: ^testing.T) {
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
 }
 
+// A read that meets a block freed on another worker before its allocation's
+// shard was read sums below zero for that moment: the gauge reads zero.
+@(test)
+load_gauge_never_reads_below_zero :: proc(t: ^testing.T) {
+	gauge: Load_Gauge
+	gauge.shards[0].bytes = -64
+	gauge.shards[1].bytes = 16
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
+	gauge.shards[2].bytes = 100
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(52))
+}
+
 // A zeroed allocation is zero even where an earlier block of the backing,
 // freed dirty, is handed out again: the backing's .Alloc zeroes it. So is
 // the part a zeroed resize adds.

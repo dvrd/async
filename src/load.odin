@@ -61,7 +61,12 @@ load_gauge_add :: proc(gauge: ^Load_Gauge, n: i64) {
 	}
 }
 
-// The bytes the gauge holds.
+// The bytes the gauge holds, approximately. The shards are read one at a
+// time, so a block freed on another worker while they are read may be
+// counted on one shard and not yet taken off the other, or the reverse: the
+// sum may be off by the blocks moving meanwhile, and is never below zero.
+// Admission (server_load_reached) judges it again on every connection it
+// takes, so a sum off for one read only moves one decision by those blocks.
 load_gauge_bytes :: proc(gauge: ^Load_Gauge) -> i64 {
 	n: i64
 
@@ -69,7 +74,7 @@ load_gauge_bytes :: proc(gauge: ^Load_Gauge) -> i64 {
 		n += sync.atomic_load(&shard.bytes)
 	}
 
-	return n
+	return max(n, 0)
 }
 
 load_header :: proc(user: rawptr) -> ^Load_Header {
