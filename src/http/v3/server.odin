@@ -3642,6 +3642,7 @@ server_service :: proc(s: ^quic.Listener, complete: bool) {
 			live_close(p)
 			free(p)
 			c = nil
+			quic.listener_peer_gone(s, i)
 			continue
 		}
 

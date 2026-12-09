@@ -160,6 +160,10 @@ Listener_Hooks :: struct {
 		from: net.Endpoint,
 		metadata: net.UDP_Metadata,
 	) -> bool,
+	// The connections the port's other listeners hold at the address whose
+	// mark (listener_address_mark) this is, for max_per_address to count
+	// across the port (Listener.shards).
+	address_count: proc(user: rawptr, mark: u32) -> int,
 }
 
 // The bound UDP socket, the connection table, and Retry. endpoint and the
@@ -204,6 +208,10 @@ Listener :: struct {
 	shard, shards:         int,
 	inbox:                 ^Listener_Inbox,
 	inbox_next:            bool,
+	// With more than one listener, each peer slot's address mark
+	// (listener_address_mark), zero while the slot holds no counted peer,
+	// written by this listener and read by the others (hooks.address_count).
+	address_marks:         []u32,
 }
 
 // The index this listener marks its connection ids with; nil for a listener
@@ -563,6 +571,77 @@ listener_address_count :: proc(s: ^Listener, from: net.Endpoint) -> int {
 	return count
 }
 
+// The connections at from's address on every listener of the port.
+listener_port_address_count :: proc(s: ^Listener, from: net.Endpoint) -> int {
+	count := listener_address_count(s, from)
+
+	if s.hooks.address_count != nil && s.address_marks != nil {
+		count += s.hooks.address_count(s.hooks.user, listener_address_mark(from.address))
+	}
+
+	return count
+}
+
+// A nonzero 32-bit hash of an address. Two addresses rarely share one; when
+// they do, each counts the other's connections against its limit.
+listener_address_mark :: proc(address: net.Address) -> u32 {
+	hash := u32(2166136261)
+	address := address
+	bytes: []u8
+
+	switch &a in address {
+	case net.IP4_Address:
+		bytes = a[:]
+	case net.IP6_Address:
+		bytes = mem.slice_to_bytes(a[:])
+	}
+
+	for b in bytes {
+		hash = (hash ~ u32(b)) * 16777619
+	}
+
+	return max(hash, 1)
+}
+
+// Publishes the address mark of a peer slot after its peer came, changed
+// address, died or left.
+listener_address_publish :: proc(s: ^Listener, index: int) {
+	if s.address_marks == nil {
+		return
+	}
+
+	p := s.peers[index]
+	mark: u32 = 0
+
+	if p != nil && !p.dead && p.have_peer {
+		mark = listener_address_mark(p.peer.address)
+	}
+
+	if s.address_marks[index] != mark {
+		sync.atomic_store(&s.address_marks[index], mark)
+	}
+}
+
+// The peers of this listener whose address has mark, from any thread.
+listener_address_marked :: proc(s: ^Listener, mark: u32) -> int {
+	count := 0
+
+	for i in 0 ..< len(s.address_marks) {
+		if sync.atomic_load(&s.address_marks[i]) == mark {
+			count += 1
+		}
+	}
+
+	return count
+}
+
+// A peer slot emptied outside the listener (its connection ended): its
+// address no longer counts.
+listener_peer_gone :: proc(s: ^Listener, index: int) {
+	assert(s.peers[index] == nil)
+	listener_address_publish(s, index)
+}
+
 // The slot of the least recently touched peer at an address whose handshake
 // has not completed and whose address was never validated, or -1.
 listener_address_victim :: proc(s: ^Listener, from: net.Endpoint) -> int {
@@ -684,6 +763,7 @@ listener_evict :: proc(s: ^Listener, victim: int) {
 	}
 
 	s.peers[victim] = nil
+	listener_address_publish(s, victim)
 }
 
 // The Retry token key of a listener without retry: random, the listener's
@@ -819,6 +899,14 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 		}
 
 		s.inbox = inbox
+		marks, mark_error := make([]u32, len(s.peers), s.allocator)
+
+		if mark_error != nil {
+			listener_close(s)
+			return 0, false
+		}
+
+		s.address_marks = marks
 	}
 
 	s.ecn_capable = net.udp_enable_ecn(fd, family)
@@ -866,6 +954,11 @@ listener_close :: proc(s: ^Listener) {
 	if s.inbox != nil {
 		free(s.inbox, s.allocator)
 		s.inbox = nil
+	}
+
+	if s.address_marks != nil {
+		delete(s.address_marks, s.allocator)
+		s.address_marks = nil
 	}
 
 	if s.have_socket {
@@ -1090,7 +1183,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 				at_limit :=
 					authenticated &&
 					s.max_per_address > 0 &&
-					listener_address_count(s, from) >= s.max_per_address
+					listener_port_address_count(s, from) >= s.max_per_address
 
 				// Below the pressure threshold a first Initial is admitted without
 				// the Retry round trip. One that already carries a token is always
@@ -1311,6 +1404,8 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 				if s.hooks.ingest != nil {
 					s.hooks.ingest(p, packet[:n])
 				}
+
+				listener_address_publish(s, index)
 
 				if listener_cid_changed(p) {
 					listener_cid_note(s, index)

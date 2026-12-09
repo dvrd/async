@@ -3476,6 +3476,7 @@ internal	h2_tunnel_wake_at	proc	proc(t: ^H2_Tunnel, deadline: Deadline)
 internal	h2_tunnel_wake_set	proc	proc(state: ^H2_Tunnel_State, deadline: Deadline)
 internal	h2_tunnel_writable	proc	proc(t: ^H2_Tunnel) -> int
 internal	h2_tunnel_write	proc	proc(t: ^H2_Tunnel, data: []u8) -> (int, Error)
+internal	h3_address_count	proc	proc(user: rawptr, mark: u32) -> int
 internal	h3_client_error	proc	proc(e: http3.Client_Error) -> Error
 internal	h3_client_tunnel_attach	proc	proc(t: ^H3_Client_Tunnel, step: H3_Client_Tunnel_Step, user: rawptr)
 internal	h3_client_tunnel_error	proc	proc(t: ^H3_Client_Tunnel, status: http3.Connect_IO_Status) -> Error

@@ -182,7 +182,8 @@ H3_Server_Config :: struct {
 	// (max_connections still bounds them all). Off by default: a listener
 	// behind a proxy or NAT sees many clients at one address. A host that
 	// sees its clients' real addresses sets it to keep one address from
-	// filling the table.
+	// filling the table. It counts the address's connections on every
+	// listener of the port (listeners).
 	max_connections_per_address: int,
 	// With retry set: the count above which new connections must answer a
 	// Retry; zero is always. Without retry the listener keeps a random Retry
@@ -503,6 +504,7 @@ h3_server_open :: proc(
 
 	if count > 1 {
 		l._live.hooks.forward = h3_forward
+		l._live.hooks.address_count = h3_address_count
 	}
 
 	socket, _ := http3.listener_socket(&l._live)
@@ -685,6 +687,30 @@ h3_forward :: proc(
 	}
 
 	return true
+}
+
+// The connections the port's other running listeners hold at the address
+// with mark (quic.listener_address_mark), so max_connections_per_address
+// counts across the port. From the asking listener's thread.
+h3_address_count :: proc(user: rawptr, mark: u32) -> int {
+	l := cast(^H3_Server)user
+	first := l._first
+
+	if first == nil {
+		return 0
+	}
+
+	sync.lock(&first._mutex)
+	defer sync.unlock(&first._mutex)
+	count := 0
+
+	for other in first._shards {
+		if other != nil && other != l {
+			count += quic.listener_address_marked(&other._live.ln, mark)
+		}
+	}
+
+	return count
 }
 
 // The UDP port the listener is bound to.

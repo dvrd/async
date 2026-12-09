@@ -430,3 +430,48 @@ listener_receive_takes_inbox_and_socket_in_turn :: proc(t: ^testing.T) {
 
 @(thread_local)
 socket_left: int
+
+// A listener publishes the address of each counted peer, so the port's other
+// listeners count it against max_per_address: a peer that came counts, one
+// that died or left does not, and the port's count adds what the others
+// report through hooks.address_count.
+@(test)
+listener_counts_an_address_across_the_port :: proc(t: ^testing.T) {
+	here := net.Endpoint{net.IP4_Address{10, 0, 0, 1}, 1000}
+	there := net.Endpoint{net.IP4_Address{10, 0, 0, 2}, 1000}
+	v6 := net.Endpoint{net.IP6_Address{1, 0, 0, 0, 0, 0, 0, 1}, 1000}
+	mark := listener_address_mark(here.address)
+	testing.expect(t, mark != 0)
+	testing.expect(t, mark != listener_address_mark(there.address))
+	testing.expect(t, mark != listener_address_mark(v6.address))
+
+	conns: [3]Server_Conn
+	peers: [3]^Server_Conn
+	marks: [3]u32
+	s: Listener
+	s.peers = peers[:]
+	s.address_marks = marks[:]
+
+	for &c, i in conns {
+		c.have_peer = true
+		c.peer = here if i < 2 else there
+		peers[i] = &c
+		listener_address_publish(&s, i)
+	}
+
+	testing.expect_value(t, listener_address_marked(&s, mark), 2)
+	conns[0].dead = true
+	listener_address_publish(&s, 0)
+	testing.expect_value(t, listener_address_marked(&s, mark), 1)
+	peers[1] = nil
+	listener_peer_gone(&s, 1)
+	testing.expect_value(t, listener_address_marked(&s, mark), 0)
+	testing.expect_value(t, listener_address_marked(&s, listener_address_mark(there.address)), 1)
+
+	conns[0] = {have_peer = true, peer = here}
+	listener_address_publish(&s, 0)
+	s.hooks.address_count = proc(user: rawptr, mark: u32) -> int {
+		return 5
+	}
+	testing.expect_value(t, listener_port_address_count(&s, here), 1 + 5)
+}

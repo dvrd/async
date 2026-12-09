@@ -1195,3 +1195,29 @@ h3_forward_refuses_a_listener_that_is_not_running :: proc(t: ^testing.T) {
 	testing.expect(t, !h3_forward(first, 1, packet[:], {}, {}), "never started")
 	testing.expect(t, !h3_forward(first, 2, packet[:], {}, {}), "left")
 }
+
+// h3_address_count sums the address's peers over the port's other running
+// listeners, not the asking one's own.
+@(test)
+h3_address_count_sums_the_other_listeners :: proc(t: ^testing.T) {
+	listeners: [3]H3_Server
+	marks: [3][2]u32
+	shards: [4]^H3_Server
+	mark := u32(77)
+
+	for &l, i in listeners {
+		l._first = &listeners[0]
+		l._live.ln.address_marks = marks[i][:]
+		shards[i] = &l
+	}
+
+	listeners[0]._shards = shards[:]
+	marks[0] = {mark, mark}
+	marks[1] = {mark, 3}
+	marks[2] = {mark, mark}
+
+	testing.expect_value(t, h3_address_count(&listeners[0], mark), 3)
+	testing.expect_value(t, h3_address_count(&listeners[1], mark), 4)
+	shards[2] = nil
+	testing.expect_value(t, h3_address_count(&listeners[0], mark), 1)
+}
