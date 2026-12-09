@@ -922,8 +922,10 @@ write_pending_wakes_its_task_when_the_peer_reads :: proc(t: ^testing.T) {
 	}
 	client, peer := probe_pair()
 	defer net.close(client)
+	// A small send buffer fills often. The receive buffer keeps its size:
+	// Linux shrinking it on an open connection stalls every window for its
+	// 200 ms timer, 26 s for the whole transfer.
 	_ = net.set_option(peer, .Send_Buffer_Size, 16 << 10)
-	_ = net.set_option(client, .Receive_Buffer_Size, 16 << 10)
 	assert(register(&r, &n.task) == nil)
 	socket, error := adopt(&r, &n.task, peer)
 	assert(error == nil)
