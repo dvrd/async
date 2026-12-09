@@ -266,6 +266,7 @@ operation_socket :: proc(
 
 	sync.lock(&rx.mu)
 	defer sync.unlock(&rx.mu)
+	settle_read_locked(rx)
 	slot, err := owned_socket_locked(socket, kind)
 
 	if err != nil {
@@ -337,6 +338,7 @@ socket_wait :: proc(
 	now := runtime_now(r) if deadline.at > 0 else 0
 	interrupt := false
 	sync.lock(&rx.mu)
+	settle_read_locked(rx)
 	slot, _, err := lookup_socket_locked(socket)
 
 	if err == nil {
@@ -362,16 +364,36 @@ socket_wait :: proc(
 // A stream read shorter than its buffer emptied the socket: the kernel copies
 // until the receive queue is empty. As after EAGAIN, the readiness recorded
 // before the read began is spent and the direction drained, so the next read
-// waits without the system call that would only find the socket empty. Not
-// once the peer ended its side: the queue is empty but the end is still to be
-// read, and its edge came already.
+// waits without the system call that would only find the socket empty.
+// Recorded on the reading task without the reactor's lock (Task.read_emptied);
+// the task's next locked socket call applies it (settle_read_locked), so a
+// short read takes the lock once, in operation_socket.
 read_emptied :: proc(socket: Socket) {
-	rx := socket_reactor(socket)
-	sync.lock(&rx.mu)
-	defer sync.unlock(&rx.mu)
-	slot, _, err := lookup_socket_locked(socket)
-	assert(err == nil, "the reading task's socket stays open through its read")
-	if !slot.closed {
+	_current_task.read_emptied = u32(socket._token)
+}
+
+// Under the reactor's lock, in a socket call of the running task: applies its
+// last short read (read_emptied). Unless an event of the read side came since
+// that read began, the direction is drained. Not once the peer ended its side:
+// the queue is empty but the end is still to be read, and its edge came
+// already. A slot the task closed meanwhile has no note (close_slot_locked).
+settle_read_locked :: proc(r: ^Reactor) {
+	task := _current_task
+
+	if task == nil || task.read_emptied == 0 {
+		return
+	}
+
+	index := int(task.read_emptied) - 1
+	task.read_emptied = 0
+
+	if task.affinity_worker != r.worker.number || index >= len(r.slots) {
+		return
+	}
+
+	slot := &r.slots[index]
+
+	if slot.task == task && !slot.closed {
 		drain_locked(slot, .Read)
 	}
 }
@@ -1345,6 +1367,7 @@ wait_directions :: proc(
 
 	now := runtime_now(r) if deadline.epoch != 0 else 0
 	sync.lock(&rx.mu)
+	settle_read_locked(rx)
 	// A cancelled task may wait with a deadline: its teardown waits, bounded,
 	// instead of yielding until the socket settles.
 	slot, error := owned_socket_locked(socket, kind, teardown_wait = deadline.at != 0)

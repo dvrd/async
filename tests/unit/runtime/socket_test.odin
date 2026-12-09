@@ -432,16 +432,46 @@ a_short_read_drains_until_the_peer_ended_its_side :: proc(t: ^testing.T) {
 	f: Slot_Fixture
 	slot_fixture_init(&f)
 	defer slot_fixture_destroy(&f)
+	rx := &f.r.reactors[0]
+	previous := _current_task
+	_current_task = &f.task
+	defer {
+		_current_task = previous
+	}
+
+	// The short read notes the slot on its task; the task's next locked
+	// socket call drains it.
 	f.slot.ready = {.Read}
 	f.slot.probing = {.Read}
 	read_emptied(f.live)
+	testing.expect_value(t, f.task.read_emptied, u32(2))
+	testing.expect_value(t, f.slot.drained, Directions{})
+	settle_read_locked(rx)
+	testing.expect_value(t, f.task.read_emptied, u32(0))
 	testing.expect_value(t, f.slot.drained, Directions{.Read})
 	testing.expect_value(t, f.slot.ready, Directions{})
-	testing.expect(t, !reactor_publish_locked(&f.r.reactors[0], f.slot, {directions = {.Read}, closed = true}))
-	testing.expect(t, f.slot.closed)
-	testing.expect_value(t, f.slot.drained, Directions{})
+	// An event of the read side between the read and the call keeps it ready.
 	f.slot.probing = {.Read}
 	read_emptied(f.live)
+	testing.expect(t, !reactor_publish_locked(rx, f.slot, {directions = {.Read}}))
+	settle_read_locked(rx)
 	testing.expect_value(t, f.slot.drained, Directions{})
 	testing.expect_value(t, f.slot.ready, Directions{.Read})
+	// Once the peer ended its side the end is still to be read.
+	testing.expect(t, !reactor_publish_locked(rx, f.slot, {directions = {.Read}, closed = true}))
+	testing.expect(t, f.slot.closed)
+	f.slot.probing = {.Read}
+	read_emptied(f.live)
+	settle_read_locked(rx)
+	testing.expect_value(t, f.slot.drained, Directions{})
+	testing.expect_value(t, f.slot.ready, Directions{.Read})
+	// A note of a slot that no longer belongs to the task is dropped.
+	f.slot.closed = false
+	other: Task
+	f.slot.task = &other
+	read_emptied(f.live)
+	settle_read_locked(rx)
+	f.slot.task = &f.task
+	testing.expect_value(t, f.task.read_emptied, u32(0))
+	testing.expect_value(t, f.slot.drained, Directions{})
 }

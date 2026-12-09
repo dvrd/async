@@ -345,6 +345,10 @@ close_slot_locked :: proc(r: ^Reactor, index: int) {
 		r.slots[slot.next - 1].previous = slot.previous
 	}
 
+	if owner.read_emptied == u32(index + 1) {
+		owner.read_emptied = 0
+	}
+
 	reactor_kernel_detach(r, slot.socket)
 	net.close(slot.socket)
 	slot.task = nil

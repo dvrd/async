@@ -2819,6 +2819,7 @@ internal	Task.io_waiting	field	u32
 internal	Task.timer_active	field	bool
 internal	Task.timer_deadline	field	i64
 internal	Task.timer_heap_index	field	u32
+internal	Task.read_emptied	field	u32
 internal	Task.previous	field	^Task
 internal	Task.next	field	^Task
 internal	Task.on_cancel	field	proc(data: rawptr) -> Resume_Result

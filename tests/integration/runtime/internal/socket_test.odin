@@ -1080,8 +1080,9 @@ short_read_resume :: proc(data: rawptr) -> Resume_Result {
 
 	if n.calls == 1 {
 		n.count, n.first = read(n.socket, n.got[:])
+		// Noted on the task; the next read applies it under the lock.
+		n.drained = n.task.read_emptied == u32(n.socket._token)
 		slot, _, _ := lookup_socket_locked(n.socket)
-		n.drained = .Read in slot.drained
 		fd := slot.socket
 		slot.socket = net.TCP_Socket(-1)
 		buffer: [8]u8

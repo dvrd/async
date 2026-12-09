@@ -922,6 +922,10 @@ Task :: struct {
 	timer_active:               bool,
 	timer_deadline:             i64,
 	timer_heap_index:            u32,
+	// Owned by the running task, no lock: the slot (index plus one) of its
+	// last stream read shorter than its buffer, not yet applied
+	// (read_emptied, settle_read_locked).
+	read_emptied:               u32,
 	previous:                   ^Task,
 	next:                       ^Task,
 	// Optional bounded cancellation drain, immutable while registered.

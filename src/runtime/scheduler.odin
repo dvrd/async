@@ -231,6 +231,7 @@ _scheduler_register_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Erro
 	task.io_head = -1
 	task.timer_active = false
 	task.timer_heap_index = 0
+	task.read_emptied = 0
 	s.registered += 1
 	w.registered += 1
 
