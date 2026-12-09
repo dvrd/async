@@ -621,6 +621,9 @@ Live :: struct {
 	// with H3_REQUEST_REJECTED (live_request_frames). In-flight requests
 	// still finish, and datagrams are still taken.
 	draining:                                                  bool,
+	// The index of the listener that admitted it, which marks the connection
+	// ids it issues (quic.Listener.shards).
+	cid_shard:                                                 Maybe(u8),
 	// Empty keeps CURL_BODY. on_path wins when set.
 	reply:                                                     string,
 	on_path:                                                   Path_Handler,
@@ -963,6 +966,7 @@ live_prepare :: proc(state: ^Live) -> bool {
 	}
 
 	crypto.rand_bytes(state.scid[:])
+	quic.cid_mark(state.scid[:], state.cid_shard)
 	state.peer_active_cid = 2
 	state.control.id = 3
 	state.encoder.id = 7
@@ -3199,6 +3203,7 @@ server_accept :: proc(
 
 	p.conn.user = p
 	p.handshake_held = reserved
+	p.cid_shard = quic.listener_cid_shard(&s.ln)
 	p.config = s.config
 	p.release_reason = .Connection
 	p.config.endpoint.port = 0

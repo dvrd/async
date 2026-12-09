@@ -1156,3 +1156,23 @@ h3_wake_marks_every_connection :: proc(t: ^testing.T) {
 	h3_take_wake(&l)
 	testing.expect(t, m.live.marked && !l._wake, "a wake")
 }
+
+// listeners zero is one; more than the runtime has workers, or negative, is
+// refused (zero); the root Server's default is one per worker only on Linux.
+@(test)
+h3_listener_count_is_bounded_by_the_workers :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 3, task_capacity = 4, io_capacity = 0}) == nil)
+	defer destroy(&r)
+
+	testing.expect_value(t, h3_listener_count({}, &r), 1)
+	testing.expect_value(t, h3_listener_count({listeners = 3}, &r), 3)
+	testing.expect_value(t, h3_listener_count({listeners = 4}, &r), 0)
+	testing.expect_value(t, h3_listener_count({listeners = -1}, &r), 0)
+
+	when ODIN_OS == .Linux {
+		testing.expect_value(t, h3_default_listeners(&r), 3)
+	} else {
+		testing.expect_value(t, h3_default_listeners(&r), 1)
+	}
+}

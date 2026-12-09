@@ -192,7 +192,13 @@ place_locked :: proc(s: ^Scheduler) -> ^Worker {
 
 // Register only while external producers cannot access this task. Never
 // register the same task concurrently with another scheduler or copy it.
-_scheduler_register_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Error {
+// worker zero places the task (place_locked); a worker number puts it there,
+// and fails with Capacity when that worker is full.
+_scheduler_register_locked :: proc(
+	s: ^Scheduler,
+	task: ^Task,
+	worker: int = 0,
+) -> Scheduler_Error {
 	if !s.initialized {
 		return .Not_Initialized
 	}
@@ -213,8 +219,23 @@ _scheduler_register_locked :: proc(s: ^Scheduler, task: ^Task) -> Scheduler_Erro
 		return .Capacity
 	}
 
-	w := place_locked(s)
-	assert(w != nil, "a worker has room while the scheduler does")
+	w: ^Worker
+
+	if worker == 0 {
+		w = place_locked(s)
+		assert(w != nil, "a worker has room while the scheduler does")
+	} else {
+		if worker < 0 || worker > len(s.workers) {
+			return .Invalid_Task
+		}
+
+		w = &s.workers[worker - 1]
+
+		if w.registered + w.retiring >= w.capacity {
+			return .Capacity
+		}
+	}
+
 	task.owner = s
 	task.runtime = s.runtime
 	task.state = .Waiting

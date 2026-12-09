@@ -1,5 +1,6 @@
 package quic
 
+import "core:net"
 import "core:testing"
 
 @(test)
@@ -167,4 +168,125 @@ listener_cid_index_forget_shifts_a_chain_back :: proc(t: ^testing.T) {
 	for slot in s.cid_index {
 		testing.expect(t, !slot.occupied, "every entry was forgotten")
 	}
+}
+
+// A listener of its own marks nothing; one of several marks its index at
+// LISTENER_SHARD_BYTE and leaves the reset key id before it alone.
+@(test)
+listener_marks_connection_ids_with_its_shard :: proc(t: ^testing.T) {
+	s: Listener
+	testing.expect(t, listener_cid_shard(&s) == nil)
+	s.shards = 1
+	testing.expect(t, listener_cid_shard(&s) == nil)
+	s.shard, s.shards = 3, 4
+	shard, marked := listener_cid_shard(&s).?
+	testing.expect(t, marked && shard == 3)
+
+	cid: [SERVER_CID_LEN]u8
+	for &b, i in cid {
+		b = u8(0xa0 + i)
+	}
+
+	before := cid
+	cid_mark(cid[:], nil)
+	testing.expect(t, cid == before)
+	cid_mark(cid[:], listener_cid_shard(&s))
+	expected := before
+	expected[LISTENER_SHARD_BYTE] = 3
+	testing.expect(t, cid == expected)
+}
+
+// The inbox hands datagrams back in the order they came, with their
+// addresses, and drops what arrives while it is full.
+@(test)
+listener_inbox_keeps_order_and_drops_when_full :: proc(t: ^testing.T) {
+	inbox := new(Listener_Inbox)
+	defer free(inbox)
+	s: Listener
+	s.inbox = inbox
+	buf: [CONNECTION_MAX_DATAGRAM]u8
+
+	_, _, _, taken := listener_inbox_take(&s, buf[:])
+	testing.expect(t, !taken)
+
+	for i in 0 ..< LISTENER_INBOX {
+		packet := [3]u8{u8(i), 1, 2}
+		from := net.Endpoint{net.IP4_Loopback, 1000 + i}
+		testing.expect(t, listener_deliver(&s, packet[:], from, {}))
+	}
+
+	testing.expect(t, !listener_deliver(&s, []u8{9}, {}, {}))
+	too_big: [CONNECTION_MAX_DATAGRAM + 1]u8
+	_, _, _, taken = listener_inbox_take(&s, buf[:])
+	testing.expect(t, taken)
+	testing.expect(t, !listener_deliver(&s, too_big[:], {}, {}))
+
+	for i in 1 ..< LISTENER_INBOX {
+		n, from, _, ok := listener_inbox_take(&s, buf[:])
+		testing.expect(t, ok && n == 3 && buf[0] == u8(i))
+		testing.expect_value(t, from.port, 1000 + i)
+	}
+
+	_, _, _, taken = listener_inbox_take(&s, buf[:])
+	testing.expect(t, !taken)
+}
+
+Forward_Probe :: struct {
+	calls: int,
+	shard: int,
+	n:     int,
+}
+
+forward_probe :: proc(
+	user: rawptr,
+	shard: int,
+	packet: []u8,
+	from: net.Endpoint,
+	metadata: net.UDP_Metadata,
+) {
+	probe := cast(^Forward_Probe)user
+	probe.calls += 1
+	probe.shard = shard
+	probe.n = len(packet)
+}
+
+// A datagram of any kind whose server-length connection id names another
+// listener of the port is handed over; one that names this listener, none in
+// range, or that is shorter, stays here.
+@(test)
+listener_forwards_ids_marked_for_another_shard :: proc(t: ^testing.T) {
+	probe: Forward_Probe
+	s: Listener
+	s.shard, s.shards = 1, 3
+	s.hooks.user = &probe
+	s.hooks.forward = forward_probe
+
+	cid: [SERVER_CID_LEN]u8
+	cid[LISTENER_SHARD_BYTE] = 2
+	view := Packet_View {
+		kind = .One_RTT,
+	}
+	view.invariant.destination_id = cid[:]
+	packet := [5]u8{}
+
+	testing.expect(t, listener_forward(&s, view, packet[:], {}, {}))
+	testing.expect(t, probe.calls == 1 && probe.shard == 2 && probe.n == 5)
+
+	cid[LISTENER_SHARD_BYTE] = 1
+	testing.expect(t, !listener_forward(&s, view, packet[:], {}, {}))
+	cid[LISTENER_SHARD_BYTE] = 3
+	testing.expect(t, !listener_forward(&s, view, packet[:], {}, {}))
+	cid[LISTENER_SHARD_BYTE] = 0
+	view.invariant.destination_id = cid[:8]
+	testing.expect(t, !listener_forward(&s, view, packet[:], {}, {}))
+	view.invariant.destination_id = cid[:]
+	cid[LISTENER_SHARD_BYTE] = 2
+	view.kind = .Handshake
+	testing.expect(t, listener_forward(&s, view, packet[:], {}, {}))
+	view.kind = .Initial
+	testing.expect(t, listener_forward(&s, view, packet[:], {}, {}))
+	view.kind = .One_RTT
+	s.shards = 1
+	testing.expect(t, !listener_forward(&s, view, packet[:], {}, {}))
+	testing.expect_value(t, probe.calls, 3)
 }

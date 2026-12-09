@@ -1733,7 +1733,12 @@ live_reset_bind :: proc(s: ^Live) -> bool {
 	if s.retry.validated {
 		s.reset_lease, e = quic.reset_cid_acquire(s.config.reset, s.scid[:], reset_wall_now())
 	} else {
-		s.reset_lease, e = quic.reset_cid_issue(s.config.reset, s.scid[:], reset_wall_now())
+		s.reset_lease, e = quic.reset_cid_issue(
+			s.config.reset,
+			s.scid[:],
+			reset_wall_now(),
+			s.cid_shard,
+		)
 	}
 
 	if e != .None {
@@ -1807,6 +1812,7 @@ retry_admit :: proc(
 	peer: net.Endpoint,
 	datagram_size: int,
 	reset: ^quic.Reset_Secrets = nil,
+	shard: Maybe(u8) = nil,
 ) -> (
 	quic.Retry_Admission,
 	bool,
@@ -1862,6 +1868,8 @@ retry_admit :: proc(
 	if !retry_reset_source(reset, source[:]) {
 		return {}, false
 	}
+
+	quic.cid_mark(source[:], shard)
 
 	token: [quic.RETRY_TOKEN_CAP]u8
 	n, e := quic.retry_token_issue(
@@ -1921,6 +1929,7 @@ live_retry_initial :: proc(state: ^Live, view: quic.Packet_View, datagram_size: 
 			state.peer,
 			datagram_size,
 			state.config.reset,
+			state.cid_shard,
 		)
 
 		if !ok {

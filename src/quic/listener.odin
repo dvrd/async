@@ -13,6 +13,8 @@ package quic
 import "core:crypto"
 import "core:mem"
 import "core:net"
+import "core:sync"
+import "core:sys/posix"
 import "core:time"
 
 // Source connection ids this listener matches are 16 bytes, the length
@@ -20,6 +22,33 @@ import "core:time"
 SERVER_CID_LEN :: 16
 LISTENER_CONNECTIONS :: 32
 LISTENER_CID_SLOTS :: 1024
+
+// Listeners that share a port, one per worker (Listener.shards), mark every
+// connection id they issue with the issuer's index at this byte, after the
+// two bytes of a reset secret's key id (reset_cid_random).
+LISTENER_SHARD_BYTE :: 2
+// Datagrams handed over from the other listeners of a port that a listener
+// holds for its next turns (listener_deliver); more are dropped, as a full
+// socket drops them.
+LISTENER_INBOX :: 16
+
+#assert(LISTENER_SHARD_BYTE < SERVER_CID_LEN)
+
+Listener_Datagram :: struct {
+	bytes:    [CONNECTION_MAX_DATAGRAM]u8,
+	n:        int,
+	from:     net.Endpoint,
+	metadata: net.UDP_Metadata,
+}
+
+// The datagrams other listeners handed over: a ring, written from their
+// threads under mutex. count is read without it first.
+Listener_Inbox :: struct {
+	mutex: sync.Mutex,
+	slots: [LISTENER_INBOX]Listener_Datagram,
+	head:  int,
+	count: int,
+}
 
 Listener_CID_Slot :: struct {
 	occupied:   bool,
@@ -108,6 +137,7 @@ Listener_Hooks :: struct {
 		peer: net.Endpoint,
 		datagram_size: int,
 		reset: ^Reset_Secrets,
+		shard: Maybe(u8),
 	) -> (Retry_Admission, bool),
 	reset_terminal:      proc(conn: ^Server_Conn),
 	receive: proc(
@@ -115,6 +145,15 @@ Listener_Hooks :: struct {
 		buf: []u8,
 	) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error),
 	received:            proc(user: rawptr, consumed: bool),
+	// Hands a datagram whose connection id another listener of the port
+	// issued (Listener.shards) to that listener, from this one's thread.
+	forward: proc(
+		user: rawptr,
+		shard: int,
+		packet: []u8,
+		from: net.Endpoint,
+		metadata: net.UDP_Metadata,
+	),
 }
 
 // The bound UDP socket, the connection table, and Retry. endpoint and the
@@ -148,6 +187,127 @@ Listener :: struct {
 	auto_retry_ready:      bool,
 	cid_index:             [LISTENER_CID_SLOTS]Listener_CID_Slot,
 	hooks:                 Listener_Hooks,
+	// One of shards listeners bound to the same port with SO_REUSEPORT, shard
+	// its index; zero or one shards is a listener of its own. The kernel
+	// picks a listener by the datagram's addresses, so a connection stays
+	// with the listener that admitted it until its client's address
+	// changes. A 1-RTT datagram that then reaches another listener names
+	// its own in its connection id (LISTENER_SHARD_BYTE): hooks.forward
+	// hands it over, and the owner takes it from inbox before its socket.
+	shard, shards:         int,
+	inbox:                 ^Listener_Inbox,
+}
+
+// The index this listener marks its connection ids with; nil for a listener
+// of its own.
+listener_cid_shard :: proc(s: ^Listener) -> Maybe(u8) {
+	if s.shards < 2 {
+		return nil
+	}
+
+	return u8(s.shard)
+}
+
+// Marks a connection id this endpoint issues with its listener's index.
+cid_mark :: proc(cid: []u8, shard: Maybe(u8)) {
+	if index, marked := shard.?; marked {
+		assert(len(cid) > LISTENER_SHARD_BYTE)
+		cid[LISTENER_SHARD_BYTE] = index
+	}
+}
+
+// Queues a datagram for the listener's next turn, from any thread. False
+// when the inbox is full or the datagram does not fit: it is dropped.
+listener_deliver :: proc(
+	s: ^Listener,
+	packet: []u8,
+	from: net.Endpoint,
+	metadata: net.UDP_Metadata,
+) -> bool {
+	assert(s.inbox != nil)
+
+	if len(packet) > CONNECTION_MAX_DATAGRAM {
+		return false
+	}
+
+	inbox := s.inbox
+	sync.mutex_lock(&inbox.mutex)
+	defer sync.mutex_unlock(&inbox.mutex)
+
+	if inbox.count == LISTENER_INBOX {
+		return false
+	}
+
+	slot := &inbox.slots[(inbox.head + inbox.count) % LISTENER_INBOX]
+	slot.n = copy(slot.bytes[:], packet)
+	slot.from = from
+	slot.metadata = metadata
+	sync.atomic_store(&inbox.count, inbox.count + 1)
+
+	return true
+}
+
+// The oldest handed-over datagram, copied into buf; false when none waits.
+listener_inbox_take :: proc(
+	s: ^Listener,
+	buf: []u8,
+) -> (n: int, from: net.Endpoint, metadata: net.UDP_Metadata, taken: bool) {
+	inbox := s.inbox
+
+	if inbox == nil || sync.atomic_load(&inbox.count) == 0 {
+		return
+	}
+
+	sync.mutex_lock(&inbox.mutex)
+	defer sync.mutex_unlock(&inbox.mutex)
+
+	if inbox.count == 0 {
+		return
+	}
+
+	slot := &inbox.slots[inbox.head]
+	assert(slot.n <= len(buf))
+	n = copy(buf, slot.bytes[:slot.n])
+	from = slot.from
+	metadata = slot.metadata
+	inbox.head = (inbox.head + 1) % LISTENER_INBOX
+	sync.atomic_store(&inbox.count, inbox.count - 1)
+
+	return n, from, metadata, true
+}
+
+// Hands a datagram no connection here owns to the listener whose index its
+// connection id carries. False when it names this listener or none: the
+// caller treats it as unknown. A client's first Initial carries an id of its
+// own choosing, which may name another listener by chance: that listener
+// admits it, and the client's next packets follow it there by the ids it
+// issues.
+listener_forward :: proc(
+	s: ^Listener,
+	view: Packet_View,
+	packet: []u8,
+	from: net.Endpoint,
+	metadata: net.UDP_Metadata,
+) -> bool {
+	if s.shards < 2 || s.hooks.forward == nil {
+		return false
+	}
+
+	cid := view.invariant.destination_id
+
+	if len(cid) != SERVER_CID_LEN {
+		return false
+	}
+
+	target := int(cid[LISTENER_SHARD_BYTE])
+
+	if target == s.shard || target >= s.shards {
+		return false
+	}
+
+	s.hooks.forward(s.hooks.user, target, packet, from, metadata)
+
+	return true
 }
 
 listener_cid_hash :: proc(cid: []u8) -> int {
@@ -560,6 +720,33 @@ listener_socket_open :: proc(family: net.Address_Family) -> (net.UDP_Socket, boo
 	return socket, true
 }
 
+// Sets SO_REUSEPORT, which core:net does not offer for UDP on Linux or
+// Darwin, so several sockets can bind the port. Linux spreads the datagrams
+// among them by address; Darwin delivers them all to the socket bound last.
+listener_reuse_port :: proc(socket: net.UDP_Socket) -> bool {
+	when ODIN_OS == .Linux {
+		SO_REUSEPORT :: 15
+	} else when ODIN_OS == .Darwin || ODIN_OS == .FreeBSD || ODIN_OS == .NetBSD ||
+	   ODIN_OS == .OpenBSD {
+		SO_REUSEPORT :: 0x0200
+	} else {
+		return false
+	}
+
+	when ODIN_OS != .Windows {
+		on: i32 = 1
+		result := posix.setsockopt(
+			posix.FD(socket),
+			posix.SOL_SOCKET,
+			posix.Sock_Option(SO_REUSEPORT),
+			&on,
+			size_of(on),
+		)
+
+		return result == .OK
+	}
+}
+
 // Binds s.endpoint and builds the connection table. The caller sets the
 // endpoint, the limits, retry, reset, receive_wanted and the hooks first.
 // A second call on a listening listener fails.
@@ -607,6 +794,26 @@ listener_listen :: proc(s: ^Listener) -> (int, bool) {
 
 	s.socket = fd
 	s.have_socket = true
+
+	if s.shards > 1 {
+		assert(s.shard < s.shards)
+		assert(s.shards <= 256)
+
+		if !listener_reuse_port(fd) {
+			listener_close(s)
+			return 0, false
+		}
+
+		inbox, failed := new(Listener_Inbox, s.allocator)
+
+		if failed != nil {
+			listener_close(s)
+			return 0, false
+		}
+
+		s.inbox = inbox
+	}
+
 	s.ecn_capable = net.udp_enable_ecn(fd, family)
 	s.auto_retry_ready = listener_auto_retry(s)
 
@@ -648,6 +855,11 @@ listener_close :: proc(s: ^Listener) {
 	}
 
 	s.draining = false
+
+	if s.inbox != nil {
+		free(s.inbox, s.allocator)
+		s.inbox = nil
+	}
 
 	if s.have_socket {
 		net.close(s.socket)
@@ -697,6 +909,10 @@ listener_receive :: proc(
 	s: ^Listener,
 	buf: []u8,
 ) -> (int, net.Endpoint, net.UDP_Metadata, net.UDP_Recv_Error) {
+	if n, from, metadata, taken := listener_inbox_take(s, buf); taken {
+		return n, from, metadata, nil
+	}
+
 	if receive := s.hooks.receive; receive != nil {
 		return receive(s.socket, buf)
 	}
@@ -760,11 +976,17 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 				}
 			}
 
+			// An id no connection here owns that another listener of the port
+			// issued goes to that listener, whatever the packet's kind: a
+			// Handshake packet, or an Initial after its Retry, that the
+			// kernel brought here (Listener.shards).
+			forwarded :=
+				index < 0 && !owned && listener_forward(s, view, packet[:n], from, metadata)
 			// A draining listener still answers a new connection: it is told
 			// at once that it is refused, and holds nothing here.
 			refused := false
 
-			if index < 0 && !owned {
+			if index < 0 && !owned && !forwarded {
 				candidate: Packet_View
 				authenticated := false
 
@@ -818,6 +1040,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 							from,
 							n,
 							s.reset,
+							listener_cid_shard(s),
 						)
 					}
 
@@ -851,6 +1074,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 								from,
 								n,
 								s.reset,
+								listener_cid_shard(s),
 							)
 						}
 					}
@@ -859,7 +1083,15 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 					// A stateless Retry may challenge an unverified Initial;
 					// failure to authenticate still never allocates a peer.
 					if s.hooks.admit_retry != nil {
-						_, _ = s.hooks.admit_retry(tokens, s.socket, view, from, n, s.reset)
+						_, _ = s.hooks.admit_retry(
+							tokens,
+							s.socket,
+							view,
+							from,
+							n,
+							s.reset,
+							listener_cid_shard(s),
+						)
 					}
 				}
 
@@ -978,7 +1210,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 				}
 			}
 
-			if index < 0 && !owned {
+			if index < 0 && !owned && !forwarded {
 				listener_reset_unknown(s, packet[:n], from)
 			}
 

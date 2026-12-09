@@ -23,6 +23,12 @@ package async
 //   task. Work done elsewhere hands its result back by waking that task
 //   (h3_request_defer, or h3_server_wake).
 //
+// A listener of several sockets (H3_Server_Config.listeners) starts a task
+// for each socket after the first, on another worker; each runs the handler
+// for its connections with its own H3_Server, which the handler's h3_ calls
+// take. Shutting down or cancelling the listener does the same to all of
+// them, and its resume or on_cancel reports .Done once they all ended.
+//
 // The listener's socket stays the capsule's (it closes it). The task watches
 // a duplicate of the descriptor, adopted into the runtime, with wait_datagram.
 
@@ -30,10 +36,13 @@ import "base:intrinsics"
 import "core:mem"
 import "core:net"
 import "core:strconv"
+import "core:sync"
 import "core:sys/posix"
 import "core:time"
 import http "http"
 import http3 "http/v3"
+import "quic"
+import rt "runtime"
 
 // A request of one H3_Server. QUIC stream ids repeat across connections, so
 // it names the listener's record of the request, checked by generation: a
@@ -84,6 +93,11 @@ H3_MAX_REQUEST_STREAMS :: http3.MAX_REQUEST_STREAMS
 // request stream limit (max_request_streams). A request past it waits, its
 // handler not started, until one returns .Done.
 H3_CONNECTION_HANDLERS :: H3_DEFAULT_REQUEST_STREAMS
+
+// The most listeners one H3_Server binds to its port
+// (H3_Server_Config.listeners): a connection id names its listener in one
+// byte.
+H3_MAX_LISTENERS :: 256
 
 // Settings for one listener. Zero values select the defaults named. Pointer
 // fields are borrowed and must outlive the listener. The listener takes no
@@ -153,8 +167,17 @@ H3_Server_Config :: struct {
 	// connection a stream slot. Zero is H3_DEFAULT_REQUEST_STREAMS (100);
 	// above H3_MAX_REQUEST_STREAMS or negative is .Invalid_Config.
 	max_request_streams:         int,
-	// Connections held at once, at most 256. Zero is H3_DEFAULT_CONNECTIONS.
+	// Connections each listener holds at once (see listeners), at most 256.
+	// Zero is H3_DEFAULT_CONNECTIONS.
 	max_connections:             int,
+	// UDP sockets bound to the port, each served by a listener on a worker
+	// of its own, so HTTP/3 uses as many cores: the kernel spreads clients
+	// among the sockets by address, and a connection whose client moves to
+	// another address is handed back to its listener by connection id. The
+	// handler then runs on each listener's task, at once. Zero is one;
+	// Server_Config.http3 with zero is h3_default_listeners. At most
+	// H3_MAX_LISTENERS and the runtime's workers.
+	listeners:                   int,
 	// Connections per peer address. Zero is no per-address limit
 	// (max_connections still bounds them all). Off by default: a listener
 	// behind a proxy or NAT sees many clients at one address. A host that
@@ -258,9 +281,30 @@ H3_Server :: struct {
 	_error:      Error,
 	// h3_server_cancel closed it; h3_server_destroy frees the rest.
 	_stopped:    bool,
+	// The listeners of the port (H3_Server_Config.listeners). _first is the
+	// one h3_server_begin started, on every listener of the port. On the
+	// first: _shards[i] is listener i (its own entry at 0) until it stops,
+	// and _running counts the others whose task has not ended, both under
+	// _mutex.
+	_first:      ^H3_Server,
+	_shards:     []^H3_Server,
+	_running:    int,
+	_mutex:      sync.Mutex,
 	// Last, so the release zeroes the record before it and leaves the gate
 	// closed for a call still on its way in (any_thread_zero).
 	_gate:       Any_Thread_Gate,
+}
+
+// The hooks of the capsule's listener get the address of _live.
+#assert(offset_of(H3_Server, _live) == 0)
+
+// A listener of the port other than the first (H3_Server_Config.listeners):
+// a task of its own on its worker, which frees the shard when it ends
+// (h3_shard_done).
+H3_Shard :: struct {
+	server:    H3_Server,
+	task:      Task,
+	allocator: mem.Allocator,
 }
 
 // One request as the handler sees it. Strings and headers belong to the
@@ -369,11 +413,63 @@ h3_server_begin :: proc(
 	}
 
 	live, valid := h3_listen_config_resolve(settings)
+	count := h3_listener_count(settings, task.runtime)
 
-	if !valid {
+	if !valid || count < 1 {
 		return General_Error.Invalid_Config
 	}
 
+	if error := h3_server_open(l, task, settings, live, handler, user, 0, count); error != nil {
+		return error
+	}
+
+	if count > 1 {
+		h3_shards_start(l, task, settings, live, count)
+	}
+
+	return {}
+}
+
+// The listeners settings asks for; zero when it asks for more than the
+// runtime has workers.
+h3_listener_count :: proc(settings: H3_Server_Config, runtime: ^Runtime) -> int {
+	if settings.listeners == 0 {
+		return 1
+	}
+
+	most := min(rt.worker_count(runtime), H3_MAX_LISTENERS)
+
+	if settings.listeners < 0 || settings.listeners > most {
+		return 0
+	}
+
+	return settings.listeners
+}
+
+// One listener per worker of runtime on Linux, which spreads a port's
+// datagrams among its sockets by address; one elsewhere, where the socket
+// bound last receives them all.
+h3_default_listeners :: proc(runtime: ^Runtime) -> int {
+	when ODIN_OS == .Linux {
+		return min(rt.worker_count(runtime), H3_MAX_LISTENERS)
+	} else {
+		return 1
+	}
+}
+
+// Binds listener shard of count (the first picks the port, the others bind
+// the same one) and arms it for task, which may be another worker's. The
+// listener is zero again on failure.
+h3_server_open :: proc(
+	l: ^H3_Server,
+	task: ^Task,
+	settings: H3_Server_Config,
+	live_config: http3.Live_Config,
+	handler: H3_Handler,
+	user: rawptr,
+	shard, count: int,
+) -> Error {
+	live := live_config
 	l^ = {}
 	l._self = l
 	l._runtime = task.runtime
@@ -391,6 +487,8 @@ h3_server_begin :: proc(
 	}
 
 	l._live.config = live
+	l._live.shard = shard
+	l._live.shards = count
 
 	context.allocator = settings.allocator
 	port, listening := http3.listener_listen(&l._live)
@@ -401,6 +499,10 @@ h3_server_begin :: proc(
 		l^ = {}
 		// listener_listen answers a bool; its usual failure is the bind.
 		return net.Bind_Error.Unknown
+	}
+
+	if count > 1 {
+		l._live.hooks.forward = h3_forward
 	}
 
 	socket, _ := http3.listener_socket(&l._live)
@@ -438,6 +540,146 @@ h3_server_begin :: proc(
 	return {}
 }
 
+// Starts listeners 1 to count - 1 of first's port, each on the next worker
+// after the one before. One that cannot start is left out: the kernel then
+// spreads the port's datagrams among the others.
+h3_shards_start :: proc(
+	first: ^H3_Server,
+	task: ^Task,
+	settings: H3_Server_Config,
+	live: http3.Live_Config,
+	count: int,
+) {
+	assert(count > 1)
+
+	shards, failed := make([]^H3_Server, count, settings.allocator)
+
+	if failed != nil {
+		return
+	}
+
+	first._shards = shards
+	first._shards[0] = first
+	first._first = first
+	workers := rt.worker_count(first._runtime)
+	config := settings
+	config.endpoint.port = first._port
+	bound := live
+	bound.endpoint.port = first._port
+
+	for index in 1 ..< count {
+		shard, allocation := new(H3_Shard, settings.allocator)
+
+		if allocation != nil {
+			continue
+		}
+
+		shard.allocator = settings.allocator
+		shard.task = {
+			data      = shard,
+			resume    = h3_shard_resume,
+			on_cancel = h3_shard_cancel,
+			on_done   = h3_shard_done,
+		}
+
+		worker := (int(task.affinity_worker) - 1 + index) % workers + 1
+
+		if rt.register_on(first._runtime, &shard.task, worker) != nil {
+			free(shard, settings.allocator)
+			continue
+		}
+
+		server := &shard.server
+		error := h3_server_open(
+			server,
+			&shard.task,
+			config,
+			bound,
+			first._handler,
+			first._user,
+			index,
+			count,
+		)
+
+		if error != nil {
+			_ = rt.unregister(first._runtime, &shard.task)
+			free(shard, settings.allocator)
+			continue
+		}
+
+		server._first = first
+		sync.lock(&first._mutex)
+		first._shards[index] = server
+		first._running += 1
+		sync.unlock(&first._mutex)
+		wake(first._runtime, &shard.task)
+	}
+}
+
+h3_shard_resume :: proc(data: rawptr) -> Resume_Result {
+	shard := cast(^H3_Shard)data
+
+	return h3_server_resume(&shard.server)
+}
+
+h3_shard_cancel :: proc(data: rawptr) -> Resume_Result {
+	shard := cast(^H3_Shard)data
+
+	return h3_server_cancel(&shard.server)
+}
+
+// Frees the shard, then tells the first listener, which waits for every
+// shard to end before it does (h3_shards_ended).
+h3_shard_done :: proc(data: rawptr) {
+	shard := cast(^H3_Shard)data
+	first := shard.server._first
+	allocator := shard.allocator
+	h3_server_destroy(&shard.server)
+	free(shard, allocator)
+	sync.lock(&first._mutex)
+	first._running -= 1
+	_ = signal_wake(first._signal)
+	sync.unlock(&first._mutex)
+}
+
+// Whether every other listener of the port ended; true for a listener of its
+// own.
+h3_shards_ended :: proc(l: ^H3_Server) -> bool {
+	if l._shards == nil {
+		return true
+	}
+
+	sync.lock(&l._mutex)
+	defer sync.unlock(&l._mutex)
+
+	return l._running == 0
+}
+
+// The listener's forward hook: a datagram for a connection of another
+// listener of the port goes to that listener's inbox, and wakes its task.
+h3_forward :: proc(
+	user: rawptr,
+	shard: int,
+	packet: []u8,
+	from: net.Endpoint,
+	metadata: net.UDP_Metadata,
+) {
+	l := cast(^H3_Server)user
+	first := l._first
+
+	if first == nil {
+		return
+	}
+
+	sync.lock(&first._mutex)
+	defer sync.unlock(&first._mutex)
+	target := first._shards[shard]
+
+	if target != nil && quic.listener_deliver(&target._live.ln, packet, from, metadata) {
+		_ = signal_wake(target._signal)
+	}
+}
+
 // The UDP port the listener is bound to.
 h3_server_port :: proc(l: ^H3_Server) -> int {
 	if !h3_server_valid(l) {
@@ -453,12 +695,16 @@ h3_server_port :: proc(l: ^H3_Server) -> int {
 // connection holds a datagram the socket refused) with the listener's next
 // timer. Return its result from the task's resume.
 h3_server_resume :: proc(l: ^H3_Server) -> Resume_Result {
-	if !h3_server_valid(l) || l._stopped {
+	if !h3_server_valid(l) {
 		return .Done
 	}
 
 	if !owner_resume(l._task, "h3_server_resume") {
 		return .Done
+	}
+
+	if l._stopped {
+		return h3_server_finish(l)
 	}
 
 	context.allocator = l._config.allocator
@@ -496,8 +742,7 @@ h3_server_resume :: proc(l: ^H3_Server) -> Resume_Result {
 				l._error = net.Connection_Error.Invalid_Connection
 			}
 
-			h3_server_stop(l)
-			return .Done
+			return h3_server_finish(l)
 		}
 
 		ran := h3_run_changed(l)
@@ -516,13 +761,13 @@ h3_server_resume :: proc(l: ^H3_Server) -> Resume_Result {
 	}
 
 	if l._draining {
-		// Every request finished and every connection closed, or the
-		// deadline passed: the listener closes.
-		if len(l._records) == 0 && !http3.listener_pending(&l._live) ||
-		   stop != {} && deadline_expired(l._runtime, stop) {
-			h3_server_destroy(l)
-			return .Done
-		}
+		// Every request finished and every connection closed, here and on
+		// the port's other listeners, or the deadline passed: the listener
+		// closes.
+		finished := len(l._records) == 0 && !http3.listener_pending(&l._live)
+
+		if finished && h3_shards_ended(l) { return h3_server_finish(l) }
+		if stop != {} && deadline_expired(l._runtime, stop) { return h3_server_finish(l) }
 	}
 
 	wait, armed, write := http3.listener_next_wait(&l._live)
@@ -581,9 +826,42 @@ h3_server_resume :: proc(l: ^H3_Server) -> Resume_Result {
 	// h3_server_cancel does, and h3_server_failure says why until
 	// h3_server_destroy.
 	l._error = error_from_runtime(error)
+
+	return h3_server_finish(l)
+}
+
+// Closes the listener (h3_server_stop), which cancels the port's other
+// listeners, and reports .Done once they all ended; until then .Waiting: the
+// last to end wakes this task.
+h3_server_finish :: proc(l: ^H3_Server) -> Resume_Result {
 	h3_server_stop(l)
 
-	return .Done
+	return .Done if h3_shards_ended(l) else .Waiting
+}
+
+// Takes the listener out of its port's table before its socket and inbox go,
+// so no other listener hands it a datagram after. The first listener also
+// cancels the others still running.
+h3_shards_leave :: proc(l: ^H3_Server) {
+	first := l._first
+
+	if first == nil {
+		return
+	}
+
+	sync.lock(&first._mutex)
+	defer sync.unlock(&first._mutex)
+	first._shards[l._live.shard] = nil
+
+	if l != first {
+		return
+	}
+
+	for shard in first._shards {
+		if shard != nil {
+			_ = cancel(first._runtime, shard._task)
+		}
+	}
 }
 
 // Clears a wake from h3_server_wake. Work done on another thread may have
@@ -652,6 +930,17 @@ h3_server_shutdown :: proc(l: ^H3_Server, deadline: Deadline) {
 	}
 
 	h3_server_wake(l)
+
+	if l._first == l {
+		sync.lock(&l._mutex)
+		defer sync.unlock(&l._mutex)
+
+		for shard in l._shards[1:] {
+			if shard != nil {
+				h3_server_shutdown(shard, deadline)
+			}
+		}
+	}
 }
 
 // Sets the minimum average rate this request's response must keep, in octets
@@ -704,9 +993,7 @@ h3_server_cancel :: proc(l: ^H3_Server) -> Resume_Result {
 		return .Done
 	}
 
-	h3_server_stop(l)
-
-	return .Done
+	return h3_server_finish(l)
 }
 
 // Frees the listener on its task, closing it first as h3_server_cancel does
@@ -722,9 +1009,12 @@ h3_server_destroy :: proc(l: ^H3_Server) {
 
 	any_thread_close(&l._gate)
 	h3_server_stop(l)
+	// The owner destroys the first listener once it reported .Done.
+	assert(h3_shards_ended(l))
 	context.allocator = l._config.allocator
 	delete(l._records)
 	delete(l._handlers)
+	delete(l._shards)
 	if l._signal != {} {
 		signal_detach(l._signal)
 		signal_release(&l._signal)
@@ -741,6 +1031,7 @@ h3_server_stop :: proc(l: ^H3_Server) {
 
 	l._stopped = true
 	context.allocator = l._config.allocator
+	h3_shards_leave(l)
 	http3.listener_close(&l._live)
 	_ = close(l._watch)
 	// h3_record_free removes the record from l._records, so take the first

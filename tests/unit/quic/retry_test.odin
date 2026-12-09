@@ -430,3 +430,26 @@ retry_token_refuse_closes_with_invalid_token_within_a_budget :: proc(t: ^testing
 	_, e = retry_token_refuse(nil, packet[:], destination[:], source[:], 101)
 	testing.expect_value(t, e, Retry_Token_Error.Invalid)
 }
+
+// A connection id marked with its listener's shard keeps its reset key id and
+// answers a stateless reset with the token issued for it.
+@(test)
+reset_cid_issue_marks_the_shard_and_keeps_its_token :: proc(t: ^testing.T) {
+	s: Reset_Secrets
+	k := reset_test_key()
+	assert(reset_secrets_init(&s, k[:], 17, {retention_ms = 1000}, 0) == .None)
+	defer reset_secrets_destroy(&s)
+	cid: [16]u8
+	lease, e := reset_cid_issue(&s, cid[:], 0, u8(5))
+	assert(e == .None)
+	defer reset_cid_release(&s, &lease, 0)
+	testing.expect_value(t, cid[LISTENER_SHARD_BYTE], u8(5))
+
+	trigger: [100]u8
+	trigger[0] = 0x40
+	copy(trigger[1:17], cid[:])
+	out: [64]u8
+	n, re := reset_packet(&s, out[:], trigger[:], {net.IP4_Loopback, 1234}, 1)
+	testing.expect_value(t, re, .None)
+	testing.expect(t, bytes.equal(out[n - 16:n], lease.token[:]))
+}

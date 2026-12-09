@@ -822,14 +822,18 @@ reset_cid_acquire :: proc(
 	return {}, .Capacity
 }
 
+// A fresh connection id in dst, marked with shard (cid_mark), and its lease.
 reset_cid_issue :: proc(
 	s: ^Reset_Secrets,
 	dst: []u8,
 	now_unix_ms: i64,
+	shard: Maybe(u8) = nil,
 ) -> (Reset_CID_Lease, Reset_Error) {
 	if e := reset_cid_random(s, dst, now_unix_ms); e != .None {
 		return {}, e
 	}
+
+	cid_mark(dst, shard)
 
 	return reset_cid_acquire(s, dst, now_unix_ms)
 }

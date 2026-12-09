@@ -24,6 +24,9 @@ Adopt_Config :: struct {
 	// sent. Turn it on only if the caller copes with any number of peer
 	// streams over time.
 	raise_stream_limits:                                              bool,
+	// The index of the listener that admitted the connection, which marks
+	// the connection ids it issues (Listener.shards); nil for none.
+	cid_shard:                                                        Maybe(u8),
 }
 
 adopt_established :: proc(
@@ -98,6 +101,7 @@ adopt_established :: proc(
 	c.model.address_validated = true
 	c.model.has_path = true
 	c.raise_stream_limits = cfg.raise_stream_limits
+	c.cid_shard = cfg.cid_shard
 	c.recv_streams = cfg.limits.recv_max_streams
 	c.directional_limits = cfg.directional_limits
 	c.peer_bidi_local = cfg.peer_bidi_local

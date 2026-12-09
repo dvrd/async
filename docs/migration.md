@@ -6,6 +6,14 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### HTTP/3 serves a port from one listener per worker (`H3_Server_Config.listeners`)
+
+One task drove the HTTP/3 listener, so HTTP/3 used one core whatever the runtime's workers. `H3_Server_Config.listeners` binds that many UDP sockets to the port with SO_REUSEPORT, each driven by a task pinned to a worker of its own (`register_on`, new in `shared:async/runtime`, with `worker_count`). The kernel spreads clients among the sockets by address. Every connection id a listener issues carries its index (byte 2, after the reset key id), so a packet that reaches another socket, after the client's address changed or a Retry, is handed to the listener that owns its connection. Zero is one listener, as before. `max_connections` is per listener.
+
+- With more than one listener the handler runs on each listener's task, at once, with that listener's `H3_Server`; the h3_ calls take the one the handler was given.
+- `h3_server_cancel`, and `h3_server_resume` after a shutdown, return `.Waiting` until the other listeners ended; the last one wakes the task. Call `h3_server_destroy` only after one of them returned `.Done`.
+- **Hosts check:** a host that drives `H3_Server` itself and sets `listeners` must make its handler safe to run on several workers and wait for `.Done` before `h3_server_destroy`. Nothing changes for a host that leaves it zero.
+
 ### Each worker has its own reactor, and a task stays on the worker it was placed on
 
 Workers shared one ready queue and one reactor: any idle worker ran any ready task, and one worker at a time polled for every socket, so the reactor's and the queue's locks were taken by every worker for every request (6.7 % of CPU in `lock_slow` at four workers on Linux). Each worker now owns its queue and its reactor (epoll or kqueue, slots, deadlines, timers), and `register` places a task on the worker with the most free task capacity, where it runs, with its sockets and its timer, until it ends (docs/architecture.md, "The runtime's workers"). The server's accept task spreads connections this way: a connection stays on one worker for its life.

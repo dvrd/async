@@ -769,3 +769,34 @@ operation_now_reuses_the_callbacks_clock_read :: proc(t: ^testing.T) {
 	_current_task = nil
 	testing.expect(t, operation_now(&r) > first)
 }
+
+// register_on puts a task on the worker it names, whatever the emptiest is,
+// refuses a number no worker has and a worker that holds its share of the
+// task capacity.
+@(test)
+register_on_places_a_task_on_the_worker_named :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 2, task_capacity = 4, io_capacity = 0}) == nil)
+	defer destroy(&r)
+	testing.expect_value(t, worker_count(&r), 2)
+	tasks: [4]Task
+
+	for &task in tasks {
+		task.resume = proc(_: rawptr) -> Resume_Result {return .Done}
+	}
+
+	testing.expect_value(t, register_on(&r, &tasks[0], 2), Error(nil))
+	testing.expect_value(t, register_on(&r, &tasks[1], 2), Error(nil))
+	testing.expect_value(t, tasks[0].affinity_worker, u32(2))
+	testing.expect_value(t, tasks[1].affinity_worker, u32(2))
+	testing.expect_value(t, register_on(&r, &tasks[2], 2), Error(General_Error.Capacity))
+	testing.expect_value(t, register_on(&r, &tasks[2], 3), Error(General_Error.Invalid_Task))
+	testing.expect_value(t, register_on(&r, &tasks[2], -1), Error(General_Error.Invalid_Task))
+	testing.expect(t, tasks[2].owner == nil)
+	testing.expect_value(t, register(&r, &tasks[2]), Error(nil))
+	testing.expect_value(t, tasks[2].affinity_worker, u32(1))
+
+	for &task in tasks[:3] {
+		assert(unregister(&r, &task) == nil)
+	}
+}

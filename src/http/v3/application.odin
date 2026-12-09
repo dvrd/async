@@ -2079,6 +2079,7 @@ live_adopt_config :: proc(s: ^Live) -> quic.Adopt_Config {
 		// Slots are reused as streams close (live_recycle_streams), so the
 		// connection serves any number of requests over its life.
 		raise_stream_limits = true,
+		cid_shard = s.cid_shard,
 	}
 }
 

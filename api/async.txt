@@ -2217,6 +2217,7 @@ internal	H3_Live_Config.handshake_admit	field	proc(user: rawptr) -> bool
 internal	H3_Live_Config.handshake_release	field	proc(user: rawptr)
 internal	H3_Live_Config.handshake_user	field	rawptr
 internal	H3_Live_Config.marks_changes	field	bool
+internal	H3_MAX_LISTENERS	const	untyped integer
 internal	H3_MAX_RECEIVE_BUFFER_BYTES	alias	http3.LISTENER_RECEIVE_BUFFER_MAX
 internal	H3_MAX_RECEIVE_BUFFER_BYTES	target	untyped integer
 internal	H3_MAX_REQUEST_STREAMS	alias	http3.MAX_REQUEST_STREAMS
@@ -2331,6 +2332,7 @@ internal	H3_Server_Config.unproductive_frames	field	int
 internal	H3_Server_Config.unproductive_refill	field	int
 internal	H3_Server_Config.max_request_streams	field	int
 internal	H3_Server_Config.max_connections	field	int
+internal	H3_Server_Config.listeners	field	int
 internal	H3_Server_Config.max_connections_per_address	field	int
 internal	H3_Server_Config.retry_above	field	int
 internal	H3_Server_Config.receive_buffer_bytes	field	int
@@ -2383,6 +2385,10 @@ internal	H3_Server_Response.body	field	[]u8
 internal	H3_Server_Response.stream	field	Response_Stream
 internal	H3_Server_Tunnel	struct	struct
 internal	H3_Server_Tunnel_Step	type	#type proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resume_Result
+internal	H3_Shard	struct	struct
+internal	H3_Shard.server	field	H3_Server
+internal	H3_Shard.task	field	Task
+internal	H3_Shard.allocator	field	mem.Allocator
 internal	H3_Stream_Id	struct	struct
 internal	H3_Stream_Status	alias	http3_api.Stream_Status
 internal	H3_Stream_Status	target	enum
@@ -3485,6 +3491,7 @@ internal	h3_client_tunnel_write	proc	proc(t: ^H3_Client_Tunnel, data: []u8) -> (
 internal	h3_connection_handlers	proc	proc(l: ^H3_Server, connection: u64) -> int
 internal	h3_connection_handlers_scan	proc	proc(l: ^H3_Server, connection: u64) -> int
 internal	h3_deadline_left	proc	proc(r: ^Runtime, d: Deadline) -> time.Duration
+internal	h3_default_listeners	proc	proc(runtime: ^Runtime) -> int
 internal	h3_duplex_drop	proc	proc(data: rawptr)
 internal	h3_duplex_resume	proc	proc(data: rawptr, endpoint: ^http3.Connect_Stream) -> http3.Duplex_Status
 internal	h3_duplicate	proc	proc(socket: net.UDP_Socket) -> (net.UDP_Socket, Error)
@@ -3515,10 +3522,12 @@ internal	h3_exchange_sent	proc	proc(x: ^H3_Exchange) -> (on_wire: bool, response
 internal	h3_exchange_trailers	proc	proc(x: ^H3_Exchange) -> []http.Header
 internal	h3_exchange_write	proc	proc(x: ^H3_Exchange, data: []u8) -> (int, Error)
 internal	h3_failure_cause	proc	proc(f: H3_Failure_Detail) -> Error
+internal	h3_forward	proc	proc(user: rawptr, shard: int, packet: []u8, from: net.Endpoint, metadata: net.UDP_Metadata)
 internal	h3_handler_finished	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_handler_started	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_lane_fields	proc	proc(c: ^http3.Client, field: proc(c: ^http3.Client, index: int) -> (http3.Field, bool), allocator: mem.Allocator) -> ([]http.Header, []u8, bool)
 internal	h3_listen_config_resolve	proc	proc(config: H3_Server_Config) -> (http3.Live_Config, bool)
+internal	h3_listener_count	proc	proc(settings: H3_Server_Config, runtime: ^Runtime) -> int
 internal	h3_on_early	proc	proc(data: rawptr, r: ^http3.Server_Request) -> bool
 internal	h3_on_release	proc	proc(user: rawptr, r: ^http3.Server_Request)
 internal	h3_on_request	proc	proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.Server_Response) -> http3.Response_Status
@@ -3546,6 +3555,8 @@ internal	h3_server_begin	proc	proc(l: ^H3_Server, task: ^Task, config: H3_Server
 internal	h3_server_cancel	proc	proc(l: ^H3_Server) -> Resume_Result
 internal	h3_server_destroy	proc	proc(l: ^H3_Server)
 internal	h3_server_failure	proc	proc(l: ^H3_Server) -> Error
+internal	h3_server_finish	proc	proc(l: ^H3_Server) -> Resume_Result
+internal	h3_server_open	proc	proc(l: ^H3_Server, task: ^Task, settings: H3_Server_Config, live_config: http3.Live_Config, handler: H3_Handler, user: rawptr, shard, count: int) -> Error
 internal	h3_server_open_requests	proc	proc(l: ^H3_Server) -> int
 internal	h3_server_port	proc	proc(l: ^H3_Server) -> int
 internal	h3_server_resume	proc	proc(l: ^H3_Server) -> Resume_Result
@@ -3562,6 +3573,12 @@ internal	h3_server_tunnel_writable	proc	proc(t: ^H3_Server_Tunnel) -> int
 internal	h3_server_tunnel_write	proc	proc(t: ^H3_Server_Tunnel, data: []u8) -> (int, Error)
 internal	h3_server_valid	proc	proc(l: ^H3_Server) -> bool
 internal	h3_server_wake	proc	proc(l: ^H3_Server)
+internal	h3_shard_cancel	proc	proc(data: rawptr) -> Resume_Result
+internal	h3_shard_done	proc	proc(data: rawptr)
+internal	h3_shard_resume	proc	proc(data: rawptr) -> Resume_Result
+internal	h3_shards_ended	proc	proc(l: ^H3_Server) -> bool
+internal	h3_shards_leave	proc	proc(l: ^H3_Server)
+internal	h3_shards_start	proc	proc(first: ^H3_Server, task: ^Task, settings: H3_Server_Config, live: http3.Live_Config, count: int)
 internal	h3_sink_write	proc	proc(data: rawptr, chunk: []u8, final: bool) -> (int, http3.Body_Status)
 internal	h3_stream_drop	proc	proc(data: rawptr)
 internal	h3_stream_next	proc	proc(data: rawptr, dst: []u8) -> (int, http3.Stream_Status)

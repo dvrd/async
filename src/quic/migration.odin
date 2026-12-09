@@ -223,7 +223,12 @@ replenish_ids :: proc(c: ^Connection) -> Connection_Error {
 		}
 
 		if m.reset_secrets != nil {
-			lease, e := reset_cid_issue(m.reset_secrets, entry.id[:entry.n], reset_now())
+			lease, e := reset_cid_issue(
+				m.reset_secrets,
+				entry.id[:entry.n],
+				reset_now(),
+				c.cid_shard,
+			)
 
 			if e != .None {
 				entry = {}
@@ -234,6 +239,7 @@ replenish_ids :: proc(c: ^Connection) -> Connection_Error {
 			entry.token = lease.token
 		} else {
 			crypto.rand_bytes(entry.id[:entry.n])
+			cid_mark(entry.id[:entry.n], c.cid_shard)
 			crypto.rand_bytes(entry.token[:])
 		}
 

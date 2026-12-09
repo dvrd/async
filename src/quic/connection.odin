@@ -192,6 +192,8 @@ Connection :: struct {
 	bufs:                                        [CONNECTION_STREAMS]Buf,
 	// The slot send_owned_stream scans first: the one after the last served.
 	send_next:                                   int,
+	// Marks the connection ids it issues (cid_mark); Adopt_Config.cid_shard.
+	cid_shard:                                   Maybe(u8),
 	local_cid, peer_cid:                         [CID_CAP]u8,
 	local_cid_len:                               int,
 	peer_cid_len:                                int,

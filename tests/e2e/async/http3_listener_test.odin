@@ -226,7 +226,13 @@ h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
 			return .Done
 		}
 	}
+	// A listener of several sockets ends once its other tasks did: their
+	// last one wakes this task.
 	if intrinsics.atomic_load(&app.stop) {
+		if async.h3_server_cancel(&app.listener) == .Waiting {
+			return .Waiting
+		}
+
 		async.h3_server_destroy(&app.listener)
 		return .Done
 	}
@@ -775,6 +781,42 @@ h3_server_serves_curl :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(app.scheme[:app.scheme_len]), "https")
 	testing.expect_value(t, app.deferred, 1)
 	testing.expect_value(t, app.off_task, 0)
+}
+
+// A listener of two sockets (H3_Server_Config.listeners) on one port serves
+// requests on new connections, whichever socket the kernel gives them to, and
+// its other task ends with it.
+@(test)
+h3_server_serves_from_two_listeners_on_one_port :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 150 * time.Second)
+	r: async.Runtime
+	app: H3E_App
+	if !h3e_start(t, &app, &r, {listeners = 2}) {
+		return
+	}
+	roots: async.Cert_Pool
+	if added, roots_error := async.cert_pool_parse(&roots, H3E_CERT); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer async.cert_pool_destroy(&roots)
+
+	CONNECTIONS :: 6
+	for _ in 0 ..< CONNECTIONS {
+		pool := new(http3.Pool)
+		result := http3.pool_exchange_request(
+			pool,
+			{net.IP4_Loopback, app.port},
+			"synthetic.invalid",
+			{method = "GET", target = "/hello", authority = "synthetic.invalid"},
+			roots.roots[:roots.count],
+			time.time_add(time.now(), 60 * time.Second),
+		)
+		testing.expectf(t, result.error == .None && result.status == 200, "GET /hello: %v %d", result.error, result.status)
+		http3.pool_close(pool)
+		free(pool)
+	}
+	testing.expect_value(t, intrinsics.atomic_load(&app.requests), CONNECTIONS)
+	h3e_stop(t, &app)
 }
 
 // A listener nobody talks to sleeps: a handful of resumes in two seconds, not

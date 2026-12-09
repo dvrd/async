@@ -415,6 +415,23 @@ register :: proc(r: ^Runtime, task: ^Task) -> Error {
 	return _scheduler_register_locked(s, task)
 }
 
+// register on the worker numbered worker (one to worker_count, the value
+// of Task.affinity_worker) instead of the emptiest: for a task that serves
+// that worker, such as one of several listeners sharing a port. Capacity
+// when that worker holds its share of task_capacity.
+register_on :: proc(r: ^Runtime, task: ^Task, worker: int) -> Error {
+	s := &r.scheduler
+	sync.lock(&s.mu)
+	defer sync.unlock(&s.mu)
+
+	return _scheduler_register_locked(s, task, worker)
+}
+
+// The runtime's workers, fixed at init.
+worker_count :: proc(r: ^Runtime) -> int {
+	return len(r.scheduler.workers)
+}
+
 spawn :: proc(r: ^Runtime, task: ^Task) -> Error {
 	if err := register(r, task); err != nil {
 		return err
