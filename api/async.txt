@@ -2211,6 +2211,7 @@ internal	H3_Live_Config.unproductive_refill	field	int
 internal	H3_Live_Config.handshake_admit	field	proc(user: rawptr) -> bool
 internal	H3_Live_Config.handshake_release	field	proc(user: rawptr)
 internal	H3_Live_Config.handshake_user	field	rawptr
+internal	H3_Live_Config.marks_changes	field	bool
 internal	H3_MAX_RECEIVE_BUFFER_BYTES	alias	http3.LISTENER_RECEIVE_BUFFER_MAX
 internal	H3_MAX_RECEIVE_BUFFER_BYTES	target	untyped integer
 internal	H3_MAX_REQUEST_STREAMS	alias	http3.MAX_REQUEST_STREAMS
@@ -2262,6 +2263,7 @@ internal	H3_Record.reset_sent	field	bool
 internal	H3_Record.reason	field	Error
 internal	H3_Record.readiness	field	H3_Readiness
 internal	H3_Record.dirty	field	bool
+internal	H3_Record.drained	field	bool
 internal	H3_Record.handler_done	field	bool
 internal	H3_Record.abandoned	field	bool
 internal	H3_Record.deferred	field	Deferred
@@ -3476,6 +3478,7 @@ internal	h3_exchange_free	proc	proc(x: ^H3_Exchange)
 internal	h3_exchange_head	proc	proc(x: ^H3_Exchange) -> (H3_Response, Error)
 internal	h3_exchange_idle_arm	proc	proc(x: ^H3_Exchange)
 internal	h3_exchange_lane_lost	proc	proc(x: ^H3_Exchange, c: ^http3.Client) -> bool
+internal	h3_exchange_moved	proc	proc(rec: ^H3_Record) -> bool
 internal	h3_exchange_not_processed	proc	proc(x: ^H3_Exchange) -> bool
 internal	h3_exchange_on_head	proc	proc(x: ^H3_Exchange, c: ^http3.Client, status: int)
 internal	h3_exchange_on_trailers	proc	proc(x: ^H3_Exchange, c: ^http3.Client)
@@ -3500,6 +3503,7 @@ internal	h3_record_closed_error	proc	proc(rec: ^H3_Record) -> Error
 internal	h3_record_fields	proc	proc(rec: ^H3_Record, headers: []http.Header, content_length: i64, status: int, method: string, with_length: bool) -> Error
 internal	h3_record_free	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_record_get	proc	proc(l: ^H3_Server, id: H3_Stream_Id) -> (^H3_Record, Error)
+internal	h3_record_mark	proc	proc(rec: ^H3_Record)
 internal	h3_record_open	proc	proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record
 internal	h3_record_readiness	proc	proc(rec: ^H3_Record, endpoint: ^http3.Connect_Stream) -> H3_Readiness
 internal	h3_record_run	proc	proc(l: ^H3_Server, rec: ^H3_Record)
@@ -3536,6 +3540,7 @@ internal	h3_server_wake	proc	proc(l: ^H3_Server)
 internal	h3_sink_write	proc	proc(data: rawptr, chunk: []u8, final: bool) -> (int, http3.Body_Status)
 internal	h3_stream_drop	proc	proc(data: rawptr)
 internal	h3_stream_next	proc	proc(data: rawptr, dst: []u8) -> (int, http3.Stream_Status)
+internal	h3_take_wake	proc	proc(l: ^H3_Server)
 internal	h3_target_fields	proc	proc(target: ^H3_Target, request: http.Request, content_length: i64, protocol: string, accept: string) -> http.Error
 internal	h3_target_free	proc	proc(target: ^H3_Target, allocator: mem.Allocator)
 internal	h3_target_init	proc	proc(target: ^H3_Target, p: ^H3_Pool, r: ^Runtime, dial: Dial_Config) -> (Error, TLS_Error)

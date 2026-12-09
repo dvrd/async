@@ -7,6 +7,8 @@ import "core:testing"
 import "core:time"
 import http "http"
 import http3 "http/v3"
+import "owned"
+import "quic"
 
 // Zero fields take the capsule's defaults; set fields pass through; what the
 // capsule would refuse is refused before binding.
@@ -835,4 +837,322 @@ h3_record_open_skips_empty_cookie_crumbs :: proc(t: ^testing.T) {
 		}
 		h3_record_free(&l, rec)
 	}
+}
+
+// A bare listener whose capsule holds one connection, numbered
+// H3_MARK_CONNECTION, so the marks the facade makes can be read.
+H3_Mark_Probe :: struct {
+	live:  ^http3.Live,
+	peers: [1]^quic.Server_Conn,
+}
+
+H3_MARK_CONNECTION :: 7
+
+h3_mark_probe_open :: proc(l: ^H3_Server, m: ^H3_Mark_Probe) {
+	m.live = new(http3.Live)
+	m.live.serial = H3_MARK_CONNECTION
+	m.peers[0] = &m.live.conn
+	l._live.peers = m.peers[:]
+}
+
+h3_mark_probe_close :: proc(l: ^H3_Server, m: ^H3_Mark_Probe) {
+	l._live.peers = nil
+	free(m.live)
+}
+
+// Whether the facade marked the probe's connection since the last call, and
+// asked for another step: then clears both.
+h3_marked :: proc(l: ^H3_Server, m: ^H3_Mark_Probe) -> bool {
+	marked := m.live.marked && l._again
+	m.live.marked = false
+	l._again = false
+
+	return marked
+}
+
+// A request of the probe's connection, its record opened by h3_on_request.
+h3_mark_request :: proc(l: ^H3_Server, r: ^http3.Server_Request) -> ^H3_Record {
+	r.method = "GET"
+	r.target = "/held"
+	r.authority = "synthetic.invalid"
+	r.scheme = "https"
+	r.connection = H3_MARK_CONNECTION
+	response: http3.Server_Response
+	_ = h3_on_request(l, r, &response)
+
+	return cast(^H3_Record)r.user_data
+}
+
+// An answer marks the request's connection, as does a change of its rate:
+// h3_respond, h3_tunnel_accept and h3_response_min_rate. Polling a handler
+// that has not answered marks nothing, so a held request costs its
+// connection no service of its own.
+@(test)
+h3_answers_mark_their_connection :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		m: H3_Mark_Probe
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, nil, proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
+			return .Done if request.closed else .Waiting
+		})
+		defer h3_bare_listener_free(l)
+		h3_mark_probe_open(l, &m)
+		defer h3_mark_probe_close(l, &m)
+
+		r: http3.Server_Request
+		rec := h3_mark_request(l, &r)
+		if !testing.expect(t, rec != nil, "the request has a record") {
+			return
+		}
+		testing.expect(t, !h3_marked(l, &m), "a handler polled in the capsule's look marks nothing")
+
+		testing.expect_value(t, h3_response_min_rate(l, rec.request.id, -1), nil)
+		testing.expect(t, h3_marked(l, &m), "a response rate")
+
+		x: Exchange_Body
+		defer exchange_destroy(&x)
+		testing.expect(t, exchange_init(&x, .GET) == nil, "init")
+		testing.expect(t, exchange_respond(&x, {status = 200, content_length = 0}) == nil, "head")
+		testing.expect_value(t, h3_respond(l, rec.request.id, &x), nil)
+		testing.expect(t, h3_marked(l, &m), "an answer")
+
+		connect := new(http3.Connect_Stream)
+		defer free(connect)
+		tunnel := http3.Server_Request {
+			method    = "CONNECT",
+			target    = "/chat",
+			authority = "synthetic.invalid",
+			scheme    = "https",
+			protocol  = "websocket",
+			connect   = connect,
+			connection = H3_MARK_CONNECTION,
+		}
+		response: http3.Server_Response
+		testing.expect_value(t, h3_on_request(l, &tunnel, &response), http3.Response_Status.Pending)
+		accepted := cast(^H3_Record)tunnel.user_data
+		_ = h3_marked(l, &m)
+		view: H3_Server_Tunnel
+		testing.expect_value(t, h3_tunnel_accept(l, accepted.request.id, 200, nil, &view), nil)
+		testing.expect(t, h3_marked(l, &m), "a tunnel accepted")
+	})
+}
+
+// A handler run outside the capsule's look (a Deferred completion, a yield,
+// its request's close) marks the connection, whatever it did; so does a
+// handler that finished, whose place a request of the connection may be
+// waiting for, and the record freed after it.
+@(test)
+h3_handler_runs_mark_their_connection :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		m: H3_Mark_Probe
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, nil, proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
+			return .Done if request.closed || request.path == "/done" else .Waiting
+		})
+		defer h3_bare_listener_free(l)
+		h3_mark_probe_open(l, &m)
+		defer h3_mark_probe_close(l, &m)
+
+		r: http3.Server_Request
+		rec := h3_mark_request(l, &r)
+		if !testing.expect(t, rec != nil, "the request has a record") {
+			return
+		}
+		_ = h3_marked(l, &m)
+		testing.expect(t, !h3_run_changed(l), "nothing changed")
+		testing.expect(t, !h3_marked(l, &m), "nothing changed, nothing marked")
+
+		rec.dirty = true
+		testing.expect(t, h3_run_changed(l), "a changed request's handler runs")
+		testing.expect(t, h3_marked(l, &m), "a handler run")
+
+		// The capsule releases the request: the handler's closed run returns
+		// .Done and the record goes.
+		h3_on_release(l, &r)
+		_ = h3_marked(l, &m)
+		testing.expect(t, h3_run_changed(l), "the closed run")
+		testing.expect_value(t, len(l._records), 0)
+		testing.expect(t, h3_marked(l, &m), "a handler finished")
+
+		// A handler that finishes in the capsule's own look at its request.
+		done: http3.Server_Request
+		done.target = "/done"
+		done.connection = H3_MARK_CONNECTION
+		response: http3.Server_Response
+		testing.expect_value(t, h3_on_request(l, &done, &response), http3.Response_Status.Failed)
+		testing.expect(t, h3_marked(l, &m), "a handler finished in the capsule's look")
+
+		rec = cast(^H3_Record)done.user_data
+		h3_on_release(l, &done)
+		_ = h3_marked(l, &m)
+		h3_record_free(l, rec)
+		testing.expect(t, h3_marked(l, &m), "a record freed")
+	})
+}
+
+H3_Step_Probe :: struct {
+	steps: int,
+}
+
+// Every tunnel call that changes what the capsule sends or parses marks the
+// tunnel's connection: a read that made room, a write, finish, reset,
+// attach, a wake-up already due, a wake-up the listener found due, and a
+// step that yields to run again.
+@(test)
+h3_tunnel_calls_mark_their_connection :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		m: H3_Mark_Probe
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, nil, proc(l: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
+			if request.closed {
+				return .Done
+			}
+			view: H3_Server_Tunnel
+			_ = h3_tunnel_accept(l, request.id, 200, nil, &view)
+			return .Waiting
+		})
+		defer h3_bare_listener_free(l)
+		h3_mark_probe_open(l, &m)
+		defer h3_mark_probe_close(l, &m)
+
+		transport := new(quic.Connection)
+		defer free(transport)
+		connect := new(http3.Connect_Stream)
+		defer free(connect)
+		connect.transport = transport
+		r := http3.Server_Request {
+			method     = "CONNECT",
+			target     = "/chat",
+			authority  = "synthetic.invalid",
+			scheme     = "https",
+			protocol   = "websocket",
+			connect    = connect,
+			connection = H3_MARK_CONNECTION,
+		}
+		response: http3.Server_Response
+		testing.expect_value(t, h3_on_request(l, &r, &response), http3.Response_Status.Ready)
+		rec := cast(^H3_Record)r.user_data
+		tunnel := &rec.view
+		_ = h3_marked(l, &m)
+
+		buffer: [8]u8
+		n, error := h3_tunnel_read(tunnel, buffer[:])
+		testing.expect_value(t, error, Error(.Pending))
+		testing.expect(t, n == 0 && !h3_marked(l, &m), "a read of nothing")
+		connect.input_n = copy(connect.input[:], "abc")
+		n, error = h3_tunnel_read(tunnel, buffer[:])
+		testing.expectf(t, n == 3 && error == nil, "read %d: %v", n, error)
+		testing.expect(t, h3_marked(l, &m), "a read that made room")
+
+		n, error = h3_tunnel_write(tunnel, transmute([]u8)string("abc"))
+		testing.expectf(t, n == 3 && error == nil, "wrote %d: %v", n, error)
+		testing.expect(t, h3_marked(l, &m), "a write")
+
+		step :: proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resume_Result {
+			(cast(^H3_Step_Probe)user).steps += 1
+			return .Yield
+		}
+		steps: H3_Step_Probe
+		h3_tunnel_attach(tunnel, step, &steps)
+		testing.expect(t, h3_marked(l, &m), "attach")
+
+		rec.step_again = false
+		rec.readiness = h3_record_readiness(rec, connect)
+		testing.expect_value(t, h3_duplex_resume(rec, connect), http3.Duplex_Status.Pending)
+		testing.expect(t, steps.steps == 0 && !h3_marked(l, &m), "no change, no step")
+		rec.step_again = true
+		testing.expect_value(t, h3_duplex_resume(rec, connect), http3.Duplex_Status.Pending)
+		testing.expect_value(t, steps.steps, H3_HANDLER_YIELDS)
+		testing.expect(t, h3_marked(l, &m), "a step that yields")
+
+		// No runtime: any deadline set reads as passed.
+		due := Deadline{at = 1, epoch = 1}
+		h3_tunnel_wake_at(tunnel, due)
+		testing.expect(t, h3_marked(l, &m), "a wake-up already due")
+		testing.expect(t, h3_tunnels_due(l), "the listener finds it due")
+		testing.expect(t, h3_marked(l, &m), "a wake-up the listener found due")
+
+		testing.expect_value(t, h3_tunnel_finish(tunnel), nil)
+		testing.expect(t, h3_marked(l, &m), "finish")
+
+		connect.transport = nil
+		h3_tunnel_reset(tunnel, 0x10c)
+		testing.expect(t, h3_marked(l, &m), "reset")
+	})
+}
+
+// A response body the capsule found empty marks its connection once it
+// moves, whoever moved it: the capsule then pulls again. A chunk the capsule
+// pulled marks it too, so the rest follows on the next step.
+@(test)
+h3_response_bodies_mark_their_connection :: proc(t: ^testing.T) {
+	run_on_task(t, proc(p: ^Wait_Probe) {
+		t := p.t
+		m: H3_Mark_Probe
+		l := new(H3_Server)
+		defer free(l)
+		h3_bare_listener(l, p, nil, proc(_: ^H3_Server, request: ^H3_Request, _: rawptr) -> Resume_Result {
+			return .Done if request.closed else .Waiting
+		})
+		defer h3_bare_listener_free(l)
+		h3_mark_probe_open(l, &m)
+		defer h3_mark_probe_close(l, &m)
+
+		r: http3.Server_Request
+		rec := h3_mark_request(l, &r)
+		if !testing.expect(t, rec != nil, "the request has a record") {
+			return
+		}
+		x: Exchange_Body
+		defer exchange_destroy(&x)
+		testing.expect(t, exchange_init(&x, .GET) == nil, "init")
+		testing.expect(t, exchange_respond(&x, {status = 200, content_length = 3}) == nil, "head")
+		testing.expect_value(t, h3_respond(l, rec.request.id, &x), nil)
+		response: http3.Server_Response
+		testing.expect_value(t, h3_on_request(l, &r, &response), http3.Response_Status.Ready)
+		_ = h3_marked(l, &m)
+
+		buffer: [16]u8
+		n, status := h3_stream_next(rec, buffer[:])
+		testing.expectf(t, n == 0 && status == .Pending, "pulled %d: %v", n, status)
+		testing.expect(t, !h3_marked(l, &m), "nothing to pull")
+		testing.expect(t, !h3_run_changed(l), "no handler runs")
+		testing.expect(t, !h3_marked(l, &m), "the body has not moved")
+
+		// Fed outside its handler's run, as another request's handler may.
+		chunk, allocated := owned.allocate(3, context.allocator)
+		testing.expect(t, allocated == nil, "a chunk")
+		copy(chunk.data, "abc")
+		testing.expect_value(t, exchange_submit(&x, &chunk), Exchange_Submit_Result.Accepted)
+		_ = h3_run_changed(l)
+		testing.expect(t, h3_marked(l, &m), "the body moved")
+		_ = h3_run_changed(l)
+		testing.expect(t, !h3_marked(l, &m), "marked once")
+
+		n, status = h3_stream_next(rec, buffer[:])
+		testing.expectf(t, n == 3 && status == .Chunk, "pulled %d: %v", n, status)
+		testing.expect(t, h3_marked(l, &m), "a chunk pulled")
+	})
+}
+
+// A wake from another thread marks every connection: the facade cannot tell
+// which request the work changed.
+@(test)
+h3_wake_marks_every_connection :: proc(t: ^testing.T) {
+	m: H3_Mark_Probe
+	l: H3_Server
+	h3_mark_probe_open(&l, &m)
+	defer h3_mark_probe_close(&l, &m)
+
+	h3_take_wake(&l)
+	testing.expect(t, !m.live.marked, "no wake")
+	l._wake = true
+	h3_take_wake(&l)
+	testing.expect(t, m.live.marked && !l._wake, "a wake")
 }

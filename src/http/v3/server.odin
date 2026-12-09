@@ -265,6 +265,16 @@ Live_Config :: struct {
 	handshake_admit:         proc(user: rawptr) -> bool,
 	handshake_release:       proc(user: rawptr),
 	handshake_user:          rawptr,
+	// Server only. Whether the application marks each connection whose
+	// requests it changes between steps (listener_mark, listener_mark_all):
+	// an answer, tunnel octets read or written, a handler that finished, a
+	// response body that grew after its stream answered .Pending. With it,
+	// server_service passes by a connection that holds open requests while
+	// nothing can make it act: no datagram since it was last serviced, no
+	// timer of it due and no mark. Without it such a connection is serviced
+	// on every step, for an application that waits to be polled there (a
+	// Request_Handler or Response_Stream that answers .Pending).
+	marks_changes:           bool,
 }
 
 // The minimum-progress rule for responses (Live_Config.response_min_rate,
@@ -493,10 +503,15 @@ Live :: struct {
 	// What server_service knew after it last serviced the connection whole:
 	// bytes_in when it last sent, whether nothing in flight could make it
 	// send (live_quiet), and when its earliest timer is due (live_next_due,
-	// transport_now). A quiet connection that took no datagram since is
-	// skipped until then.
+	// and live_held_due while it holds requests; transport_now). A quiet
+	// connection that took no datagram since is skipped until then, and so
+	// is one that holds requests when the application marks its changes
+	// (Live_Config.marks_changes). marked: the application changed one of
+	// its requests (listener_mark), or its last service left work that
+	// only another pass takes up; it is not skipped until serviced again.
 	sent_bytes_in:                                             int,
 	quiet:                                                     bool,
+	marked:                                                    bool,
 	next_due_ms:                                               i64,
 	// The glitch budget (unproductive_frames): tokens left, when it was last
 	// refilled (transport_now), and whether it was filled.
@@ -3541,7 +3556,13 @@ server_service :: proc(s: ^quic.Listener, complete: bool) {
 			ready = timer.armed && timer.at <= at
 		}
 
-		if !p.dead && ready {
+		serviced := !p.dead && ready
+
+		// A mark made while the connection is serviced (a handler that
+		// answers another of its requests, a tunnel written from a step)
+		// stays for the next pass: this one may have passed that request.
+		if serviced {
+			p.marked = false
 			live_send(p)
 			p.sent_bytes_in = p.bytes_in
 		}
@@ -3566,18 +3587,26 @@ server_service :: proc(s: ^quic.Listener, complete: bool) {
 
 		if p.quiet {
 			p.next_due_ms = live_next_due(p, transport_now())
+		} else if serviced && p.config.marks_changes {
+			at := transport_now()
+			p.next_due_ms = min(live_next_due(p, at), live_held_due(p, at))
+			p.marked = p.marked || live_service_unfinished(p)
 		}
 	}
 }
 
-// Whether server_service may pass the connection by: it is established and
-// quiet, took no datagram since it last sent, no timer of it is due, and
-// nothing that does not come with a datagram or a timer asks it to send (a
-// datagram the socket held back, control or QPACK stream octets, a GOAWAY
-// either way). The requests it admitted (shutdown.have_admitted) do not.
+// Whether server_service may pass the connection by: it is established, took
+// no datagram since it last sent, no timer of it is due, and nothing that
+// does not come with a datagram or a timer asks it to send (a datagram the
+// socket held back, control or QPACK stream octets, a GOAWAY either way). It
+// is quiet, or it holds requests and the application marks every change it
+// makes to them (Live_Config.marks_changes) and none is marked; such
+// a connection waits for its handshake to complete. The requests it admitted
+// (shutdown.have_admitted) do not count.
 live_service_skips :: proc(p: ^Live, now: i64) -> bool {
 	return(
-		p.quiet &&
+		(p.quiet || p.config.marks_changes && p.complete && !p.early_started) &&
+		!p.marked &&
 		p.adopted &&
 		!p.dead &&
 		p.bytes_in == p.sent_bytes_in &&
@@ -3596,6 +3625,37 @@ live_service_skips :: proc(p: ^Live, now: i64) -> bool {
 		!p.request_idle_closing &&
 		!p.duration_closing \
 	)
+}
+
+// Asks the next service pass to service the connection numbered connection
+// (Server_Request.connection) whole: the application changed one of its
+// requests in a way only that pass sees (Live_Config.marks_changes). A number
+// no connection has, such as one already closed, marks nothing.
+listener_mark :: proc(s: ^Server, connection: u64) {
+	if s == nil || connection == 0 {
+		return
+	}
+
+	for c in s.peers {
+		if p := live_of(c); p != nil && p.serial == connection {
+			p.marked = true
+			return
+		}
+	}
+}
+
+// listener_mark for every connection: the application cannot tell which of
+// its requests changed, as after a wake from another thread.
+listener_mark_all :: proc(s: ^Server) {
+	if s == nil {
+		return
+	}
+
+	for c in s.peers {
+		if p := live_of(c); p != nil {
+			p.marked = true
+		}
+	}
 }
 
 // An established connection with nothing in flight: no request open, no
@@ -3644,6 +3704,63 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 	}
 
 	return due
+}
+
+// When a connection that holds requests is due besides live_next_due's
+// timers: its response accounts' tick (LISTENER_MAX_WAIT, which is
+// http.RATE_TICK), the request deadline of a request without phases that the
+// peer has not finished or its handler has not answered
+// (live_prepare_response), and the closing deadline of a tunnel whose handler
+// is done (extended_server_step). A wall-clock deadline is taken a
+// millisecond early rather than late. The tick falls on the next whole
+// LISTENER_MAX_WAIT of transport_now, so every held connection is due at
+// the same wake of the listener, not each at its own.
+live_held_due :: proc(p: ^Live, now: i64) -> i64 {
+	tick := i64(LISTENER_MAX_WAIT / time.Millisecond)
+	due := (now / tick + 1) * tick
+	wall := time.now()
+
+	at :: proc(now: i64, wall, deadline: time.Time) -> i64 {
+		return now + max(i64(time.diff(wall, deadline) / time.Millisecond), 0)
+	}
+
+	for &slot in p.in_streams {
+		if !slot.used { continue }
+		if slot.released { continue }
+		if slot.cancel_pending { continue }
+
+		if !p.config.request_phases.enabled && slot.id & 3 == 0 && slot.opened {
+			unfinished := !slot.dispatched && !slot.discard
+			unanswered := slot.dispatched && !slot.ready && slot.refused == 0 && !slot.extended
+
+			if unfinished || unanswered {
+				due = min(due, at(now, wall, slot.request.deadline))
+			}
+		}
+
+		if endpoint := slot.connect;
+		   endpoint != nil && endpoint.app_done && endpoint.closing_deadline != (time.Time{}) {
+			due = min(due, at(now, wall, endpoint.closing_deadline))
+		}
+	}
+
+	return due
+}
+
+// Work a service of the connection left that only another pass takes up,
+// with no datagram, timer or mark to bring it: a QPACK cancellation waiting
+// for room on the decoder stream, a request waiting for the encoder stream,
+// a unidirectional stream with octets not yet parsed.
+live_service_unfinished :: proc(p: ^Live) -> bool {
+	for &slot in p.in_streams {
+		if !slot.used { continue }
+		if slot.cancel_pending { return true }
+		if slot.released { continue }
+		if slot.qpack_waiting { return true }
+		if slot.opened && slot.id & 2 != 0 && slot.parsed < slot.contig { return true }
+	}
+
+	return false
 }
 
 // Admission/producer ownership and retained transport ownership are separate.

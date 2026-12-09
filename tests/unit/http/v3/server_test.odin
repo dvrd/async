@@ -956,3 +956,239 @@ h3_listener_next_wait_reads_a_quiet_connection_from_its_due_time :: proc(t: ^tes
 	wait, armed, _ = listener_next_wait(s)
 	testing.expectf(t, armed && wait > 5 * time.Millisecond, "its own timers: %v %v", wait, armed)
 }
+
+// An established connection holding one request the peer has not finished,
+// under an application that marks its changes (Live_Config.marks_changes),
+// on the test server's first peer.
+held_live_open :: proc(t: ^testing.T, s: ^Server, ts: ^Test_Server) -> (^Live, ^Pair) {
+	p := new(Live)
+	pair := open_live_pair(t, p)
+	p.adopted = true
+	p.complete = true
+	p.have_peer = true
+	p.serial = 7
+	p.config = s.config
+	p.config.marks_changes = true
+	slot := live_in_stream(p, 0)
+	slot.opened = true
+	slot.request.deadline = time.time_add(time.now(), time.Hour)
+	ts.peers[0] = &p.conn
+
+	return p, pair
+}
+
+// Whether one server_service pass at the end of a turn serviced p: only a
+// serviced connection records a new due time.
+held_serviced :: proc(s: ^Server, p: ^Live) -> bool {
+	p.next_due_ms = H3_SERVICE_FAR
+	server_service(&s.ln, true)
+
+	return p.next_due_ms != H3_SERVICE_FAR
+}
+
+// A connection holding a request is passed by while nothing about it
+// changed, when the application marks its changes; a datagram, a due timer
+// or a mark (its own, or every connection's) has it serviced on the next
+// pass, and only that one. Without marks_changes, or before its handshake
+// completed, it is serviced on every pass.
+@(test)
+h3_server_service_passes_by_a_held_connection :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	ts := test_server_open()
+	defer test_server_close(ts)
+	s := &ts.server
+	p, pair := held_live_open(t, s, ts)
+	defer free(p)
+	defer close_live_pair(pair)
+	defer ts.peers[0] = nil
+
+	p.bytes_in += 100
+	testing.expect(t, held_serviced(s, p), "a datagram")
+	testing.expect(t, !p.quiet, "a request is in flight")
+	testing.expect(t, !p.marked, "the service left nothing to the next pass")
+	testing.expect(t, !held_serviced(s, p), "held, nothing changed")
+
+	// The due time server_service recorded.
+	server_service(&s.ln, true)
+	p.next_due_ms = transport_now()
+	testing.expect(t, !live_service_skips(p, transport_now()), "a due timer")
+	server_service(&s.ln, true)
+	testing.expect(t, p.next_due_ms > transport_now(), "the due timer was serviced")
+	testing.expect(t, live_service_skips(p, transport_now()), "and then passed by")
+
+	listener_mark(s, p.serial)
+	testing.expect(t, held_serviced(s, p), "its mark")
+	testing.expect(t, !held_serviced(s, p), "the mark is taken by one service")
+	listener_mark(s, p.serial + 1)
+	testing.expect(t, !held_serviced(s, p), "another connection's mark")
+	listener_mark_all(s)
+	testing.expect(t, held_serviced(s, p), "every connection's mark")
+	testing.expect(t, !held_serviced(s, p), "taken")
+
+	// A mark made while the connection is not serviced (a turn's earlier
+	// step, its socket not yet empty) waits for the step that services it.
+	listener_mark(s, p.serial)
+	p.next_due_ms = H3_SERVICE_FAR
+	server_service(&s.ln, false)
+	testing.expect(t, p.marked, "kept while not serviced")
+
+	p.config.marks_changes = false
+	testing.expect(t, !live_service_skips(p, transport_now()), "an application that waits to be polled")
+	server_service(&s.ln, true)
+	testing.expect(t, !live_service_skips(p, transport_now()), "on every pass")
+	p.config.marks_changes = true
+	testing.expect(t, !held_serviced(s, p), "marks again")
+
+	p.complete = false
+	testing.expect(t, held_serviced(s, p), "a handshake not complete")
+	p.complete = true
+	p.early_started = true
+	testing.expect(t, held_serviced(s, p), "early data not confirmed")
+	p.early_started = false
+	testing.expect(t, !held_serviced(s, p), "complete")
+}
+
+// The due time of a connection holding requests: the response tick (the
+// next whole LISTENER_MAX_WAIT) at the latest, the request deadline of a request the
+// peer has not finished or whose handler has not answered (phases off), and
+// a done tunnel's closing deadline. An answered request, a tunnel's handler
+// and a request under phases have no request deadline here.
+@(test)
+h3_live_held_due_counts_every_held_timer :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	p := new(Live)
+	defer free(p)
+	defer {
+		for &slot in p.in_streams {
+			live_slot_free(p, &slot)
+		}
+	}
+	p.config = listener_config_default()
+	now := i64(1_000_250)
+	tick := i64(1_001_000)
+	testing.expect_value(t, live_held_due(p, now), tick)
+
+	slot := live_in_stream(p, 0)
+	slot.opened = true
+	slot.request.deadline = time.time_add(time.now(), 300 * time.Millisecond)
+	testing.expectf(t, live_held_due(p, now) <= now + 300, "a request not finished: %d", live_held_due(p, now) - now)
+	slot.discard = true
+	testing.expect_value(t, live_held_due(p, now), tick)
+	slot.discard = false
+
+	slot.dispatched = true
+	testing.expect(t, live_held_due(p, now) <= now + 300, "a request not answered")
+	slot.ready = true
+	testing.expect_value(t, live_held_due(p, now), tick)
+	slot.ready = false
+	slot.extended = true
+	testing.expect_value(t, live_held_due(p, now), tick)
+	slot.extended = false
+	slot.cancel_pending = true
+	testing.expect_value(t, live_held_due(p, now), tick)
+	slot.cancel_pending = false
+
+	slot.request.deadline = time.time_add(time.now(), -time.Second)
+	testing.expect_value(t, live_held_due(p, now), now)
+	p.config.request_phases.enabled = true
+	testing.expect_value(t, live_held_due(p, now), tick)
+	p.config.request_phases.enabled = false
+	live_release(p, slot, .Completed)
+	testing.expect_value(t, live_held_due(p, now), tick)
+
+	tunnel := live_in_stream(p, 4)
+	tunnel.opened = true
+	tunnel.extended = true
+	tunnel.dispatched = true
+	tunnel.ready = true
+	tunnel.connect = new(Connect_Stream)
+	tunnel.connect.closing_deadline = time.time_add(time.now(), 300 * time.Millisecond)
+	testing.expect_value(t, live_held_due(p, now), tick)
+	tunnel.connect.app_done = true
+	testing.expect(t, live_held_due(p, now) <= now + 300, "a done tunnel closing")
+}
+
+// A service that leaves work only another pass takes up marks the
+// connection: a QPACK cancellation waiting for room, a request waiting for
+// the encoder stream, a unidirectional stream with octets not parsed.
+@(test)
+h3_live_service_unfinished_names_the_work_left :: proc(t: ^testing.T) {
+	p := new(Live)
+	defer free(p)
+	testing.expect(t, !live_service_unfinished(p))
+
+	slot := live_in_stream(p, 0)
+	slot.opened = true
+	testing.expect(t, !live_service_unfinished(p), "a request in flight")
+	slot.qpack_waiting = true
+	testing.expect(t, live_service_unfinished(p), "a request waiting for the encoder stream")
+	slot.qpack_waiting = false
+	slot.released = true
+	slot.cancel_pending = true
+	testing.expect(t, live_service_unfinished(p), "a cancellation waiting for room")
+	slot.cancel_pending = false
+	testing.expect(t, !live_service_unfinished(p), "released")
+
+	uni := live_in_stream(p, 2)
+	uni.opened = true
+	uni.contig = 4
+	testing.expect(t, live_service_unfinished(p), "octets not parsed")
+	uni.parsed = 4
+	testing.expect(t, !live_service_unfinished(p), "parsed")
+}
+
+// A service whose connection is left with unfinished work (here a request
+// waiting for the encoder stream) does not pass it by on the next pass.
+@(test)
+h3_server_service_keeps_unfinished_work_serviced :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	ts := test_server_open()
+	defer test_server_close(ts)
+	s := &ts.server
+	p, pair := held_live_open(t, s, ts)
+	defer free(p)
+	defer close_live_pair(pair)
+	defer ts.peers[0] = nil
+
+	uni := live_in_stream(p, 2)
+	uni.opened = true
+	uni.contig = 4
+	uni.parsed = 4
+	p.bytes_in += 100
+	testing.expect(t, held_serviced(s, p), "a datagram")
+	testing.expect(t, !held_serviced(s, p), "nothing left")
+
+	uni.parsed = 0
+	listener_mark(s, p.serial)
+	testing.expect(t, held_serviced(s, p), "marked")
+	testing.expect(t, p.marked, "octets the pass left are a mark")
+	testing.expect(t, held_serviced(s, p), "serviced again")
+}
+
+// listener_next_wait takes a held connection that server_service passes by
+// at the due time it recorded; a marked one has its timers read.
+@(test)
+h3_listener_next_wait_reads_a_held_connection_from_its_due_time :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	ts := test_server_open()
+	defer test_server_close(ts)
+	s := &ts.server
+	s.have_socket = true
+	p, pair := held_live_open(t, s, ts)
+	defer free(p)
+	defer close_live_pair(pair)
+	defer ts.peers[0] = nil
+
+	p.bytes_in += 100
+	server_service(&s.ln, true)
+	testing.expect(t, live_service_skips(p, transport_now()), "a held connection is passed by")
+	wait, armed, _ := listener_next_wait(s)
+	testing.expectf(t, armed && wait <= LISTENER_MAX_WAIT, "the response tick at the latest: %v %v", wait, armed)
+
+	p.next_due_ms = transport_now() + 5
+	wait, armed, _ = listener_next_wait(s)
+	testing.expectf(t, armed && wait <= 5 * time.Millisecond, "the recorded due time: %v %v", wait, armed)
+
+	listener_mark(s, p.serial)
+	testing.expect(t, !live_service_skips(p, transport_now()), "marked")
+}
