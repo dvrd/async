@@ -1806,17 +1806,21 @@ live_send_application :: proc(s: ^Live) {
 		}
 	}
 
+	batch := &udp_batch
+	assert(batch.count == 0)
+
 	for _ in 0 ..< 64 {
 		if s.pending_output.n > 0 {
 			break
 		}
 
+		slot := batch_slot(batch)
 		n, destination, e := application_pump(
 			&s.transport,
 			s.migration_ready,
 			s.peer,
 			now,
-			packet[:],
+			slot,
 		)
 
 		if transport_output_wait(e) || e == .Closed && s.shutdown.close_started {
@@ -1824,6 +1828,7 @@ live_send_application :: proc(s: ^Live) {
 		}
 
 		if e != .None {
+			batch.count, batch.used = 0, 0
 			die(s, "application pump")
 			return
 		}
@@ -1832,17 +1837,40 @@ live_send_application :: proc(s: ^Live) {
 			break
 		}
 
-		if !udp_submit(
-			s.socket,
-			&s.pending_output,
-			packet[:n],
-			destination,
-			quic.output_ecn(&s.transport),
-			&s.transport,
-		) {
-			die(s, "application send")
-			return
+		ecn := quic.output_ecn(&s.transport)
+		eliciting := quic.output_ack_eliciting(&s.transport)
+
+		// A path MTU probe goes alone: the socket may refuse it.
+		if quic.output_mtu_probe(&s.transport) {
+			probe: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
+			copy(probe[:n], slot[:n])
+
+			if !batch_flush(s.socket, batch, &s.pending_output, &s.transport) ||
+			   !udp_submit(s.socket, &s.pending_output, probe[:n], destination, ecn, &s.transport) {
+				die(s, "application send")
+				return
+			}
+
+			continue
 		}
+
+		if !batch_joins(batch, n, destination, ecn) {
+			if !batch_flush(s.socket, batch, &s.pending_output, &s.transport, n) {
+				die(s, "application send")
+				return
+			}
+
+			// The socket had no room: this datagram is lost with the rest.
+			if s.pending_output.n > 0 {
+				break
+			}
+		}
+
+		batch_add(batch, n, destination, ecn, eliciting)
+	}
+
+	if !batch_flush(s.socket, batch, &s.pending_output, &s.transport) {
+		die(s, "application send")
 	}
 }
 
