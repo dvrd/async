@@ -4752,14 +4752,17 @@ h2_unsolicited_acks_and_closed_stream_credit_spend_the_budget :: proc(t: ^testin
 		handle, found := stream_map_find(&c._state._streams, 1)
 		assert(found && connection_reset(&c, handle, .Cancel) == nil)
 		pumped: Test_Receive_Capture
-		test_lifecycle_pump(t, &c, &pumped)
+		// Kind 1 leaves the reset's checkpoint unacknowledged, so the stream
+		// keeps its grace: once the peer has acknowledged it, the peer has
+		// seen the RST_STREAM and a frame on the stream is a stream error.
+		test_lifecycle_pump(t, &c, &pumped, acknowledge = kind != 1)
 		late: Test_Receive_Wire
 		for _ in 0 ..< 3 {
 			switch kind {
 			case 0:
 				test_receive_frame(&late, 6, FLAG_ACK, 0, []u8{9, 9, 9, 9, 9, 9, 9, 9})
 			case 1:
-				// Stream 1 was reset and is still tracked.
+				// Stream 1 was reset and is still tracked, in its grace.
 				test_receive_frame(&late, 8, 0, 1, []u8{0, 0, 0, 1})
 			case 2:
 				// Stream 1, reaped below, is no longer tracked.

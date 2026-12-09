@@ -152,6 +152,56 @@ h2_resets_recorded_together_share_one_barrier :: proc(t: ^testing.T) {
 	_ = connection_destroy(&c)
 }
 
+// Streams that both sides ended are all released by one lifecycle call with
+// the work for them: their lifetimes go to one disposal, so each can be
+// reaped at once. The lifecycle once stopped at the first stream it
+// released, one stream a call, and on a busy connection the closed streams
+// held the metadata slots until the engine refused streams within the
+// advertised limit.
+@(test)
+h2_lifecycle_releases_every_ended_stream_in_one_call :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()) == nil)
+	test_send_start(t, &c, .Client)
+	test_local_ack(t, &c)
+	fields := test_send_fields()
+	tape: Test_Send_Tape
+	handles: [6]Stream_Handle
+	wire: Test_Receive_Wire
+	for i in 0 ..< len(handles) {
+		h, e := connection_open(&c, fields[:], true)
+		assert(e == nil)
+		handles[i] = h
+		test_send_output(t, &c, &tape)
+		// :status 200, END_STREAM | END_HEADERS.
+		test_receive_frame(&wire, 1, 5, h.stream_id, []u8{0x88})
+	}
+	capture: Test_Receive_Capture
+	fed := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+	assert(fed.error == nil)
+	testing.expect_value(t, capture.header_ends, len(handles))
+	// The first calls return the streams' receive credit; the call that
+	// releases a lifetime releases them all.
+	released := 0
+	for _ in 0 ..< 8 {
+		result := connection_lifecycle(&c, 64)
+		assert(result.error == nil)
+		for h in handles {
+			released += int(receive_runtime(c._state, h)._lifetime == nil)
+		}
+		if released > 0 {
+			break
+		}
+	}
+	testing.expect_value(t, released, len(handles))
+	reaped := 0
+	for h in handles {
+		reaped += int(connection_reap(&c, h) == nil)
+	}
+	testing.expect_value(t, reaped, len(handles))
+	_ = connection_destroy(&c)
+}
+
 // Resets recorded one after another each need a checkpoint of their own, and
 // a peer that never reads acknowledges neither a PING nor a SETTINGS: once
 // every barrier slot is taken, no later reset can queue its checkpoint. Its

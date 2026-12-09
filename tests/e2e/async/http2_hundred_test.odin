@@ -17,6 +17,7 @@ package async_e2e
 import "base:runtime"
 import "core:fmt"
 import "core:log"
+import "core:net"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
@@ -194,4 +195,122 @@ h2_server_serves_a_hundred_curl_transfers :: proc(t: ^testing.T) {
 	end_runtime(t, &r)
 	testing.expectf(t, app.conn_count == 1, "the transfers shared one connection: %d", app.conn_count)
 	log.infof("connections %d, first: %v", app.conn_count, app.final[0])
+}
+
+// h2load -c1 -m100 against the unified server over cleartext HTTP/2: a client
+// that keeps 100 streams open on one connection, the server's advertised
+// SETTINGS_MAX_CONCURRENT_STREAMS, and opens the next as soon as one ends.
+// The server answered about 3% of them with REFUSED_STREAM once a few
+// thousand had run: a stream the server had ended kept its metadata slot
+// until the lifecycle released its lifetime, the lifecycle released one
+// stream per call, and once the closed streams filled the slots past the
+// advertised limit the engine refused a stream within it.
+H2H_SEQUENCE_STREAMS :: 20_000
+
+h2h_sequence_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: rawptr) -> async.Resume_Result {
+	if !async.request_closed(r) {
+		_ = async.response_text(w, 200, "Hello, World!")
+	}
+	return .Done
+}
+
+// One request (END_STREAM | END_HEADERS): GET /hello on stream id.
+h2h_sequence_request :: proc(out: ^[dynamic]u8, id: u32) {
+	block := "\x82\x86\x04\x06/hello\x01\x09localhost"
+	append(out, 0, 0, u8(len(block)), 1, 5, u8(id >> 24), u8(id >> 16), u8(id >> 8), u8(id))
+	append(out, block)
+}
+
+@(test)
+h2_hundred_streams_in_sequence_are_never_refused :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	app.handler = h2h_sequence_handler
+	if !us_start(t, app, &r, {protocols = {.HTTP2}}) {
+		end_runtime(t, &r)
+		return
+	}
+	socket, dialed := e2e_dial_tcp(net.Endpoint{net.IP4_Loopback, app.port})
+	assert(dialed == nil)
+	_ = net.set_option(socket, .Receive_Timeout, 10 * time.Second)
+	out := make([dynamic]u8, runtime.heap_allocator())
+	defer delete(out)
+	// Preface; SETTINGS_INITIAL_WINDOW_SIZE 2^30-1; a connection WINDOW_UPDATE
+	// to the same size.
+	append(&out, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+	append(&out, "\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x3f\xff\xff\xff")
+	append(&out, "\x00\x00\x04\x08\x00\x00\x00\x00\x00\x3f\xfe\x00\x00")
+	next := u32(1)
+	opened, ended, refused, other_resets, goaway := 0, 0, 0, 0, false
+	for opened < H2H_STREAMS {
+		h2h_sequence_request(&out, next)
+		next += 2
+		opened += 1
+	}
+	input := make([]u8, 1 << 16, runtime.heap_allocator())
+	defer delete(input, runtime.heap_allocator())
+	have := 0
+	loop: for ended + refused + other_resets < H2H_SEQUENCE_STREAMS {
+		if len(out) > 0 {
+			sent, send_error := net.send_tcp(socket, out[:])
+			if !testing.expectf(t, send_error == nil && sent == len(out), "send: %v", send_error) {
+				break
+			}
+			clear(&out)
+		}
+		n, error := net.recv_tcp(socket, input[have:])
+		if !testing.expectf(t, error == nil && n > 0, "recv: %d %v", n, error) {
+			break
+		}
+		have += n
+		at := 0
+		for have - at >= 9 {
+			length := int(input[at]) << 16 | int(input[at + 1]) << 8 | int(input[at + 2])
+			if have - at < 9 + length {
+				break
+			}
+			kind, flags := input[at + 3], input[at + 4]
+			payload := input[at + 9:at + 9 + length]
+			closed := false
+			switch kind {
+			case 0, 1:
+				closed = flags & 1 != 0
+				ended += int(closed)
+			case 3:
+				code := u32(payload[0]) << 24 | u32(payload[1]) << 16 | u32(payload[2]) << 8 | u32(payload[3])
+				closed = true
+				if code == 7 {
+					refused += 1
+				} else {
+					other_resets += 1
+				}
+			case 4:
+				if flags & 1 == 0 {
+					append(&out, "\x00\x00\x00\x04\x01\x00\x00\x00\x00")
+				}
+			case 7:
+				goaway = true
+				break loop
+			}
+			if closed && opened < H2H_SEQUENCE_STREAMS {
+				h2h_sequence_request(&out, next)
+				next += 2
+				opened += 1
+			}
+			at += 9 + length
+		}
+		copy(input, input[at:have])
+		have -= at
+	}
+	e2e_close_tcp(socket)
+	us_stop(t, app)
+	testing.expect(t, !goaway, "no GOAWAY")
+	testing.expect_value(t, refused, 0)
+	testing.expect_value(t, other_resets, 0)
+	testing.expect_value(t, ended, H2H_SEQUENCE_STREAMS)
+	end_runtime(t, &r)
 }

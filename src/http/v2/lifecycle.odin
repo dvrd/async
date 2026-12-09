@@ -59,11 +59,13 @@ Stream_Lifecycle :: struct {
 	close_wire_watermark:                                         u64,
 }
 
+LIFECYCLE_DISPOSAL_LIFETIMES :: 64
+
 Lifecycle_Disposal :: struct {
 	headers:        Headers_Owner,
 	body:           owned.Chunk,
 	buffer:         Owned_Buffer,
-	lifetimes:      [4]^Stream_Lifetime,
+	lifetimes:      [LIFECYCLE_DISPOSAL_LIFETIMES]^Stream_Lifetime,
 	lifetime_count: int,
 	retirement:     ^Stream_Retirement,
 }
@@ -95,6 +97,20 @@ lifecycle_disposal_pending :: proc(s: ^Connection_State) -> bool {
 
 	return(
 		d.lifetime_count > 0 ||
+		d.headers._pool != nil ||
+		owned.valid(&d.body) ||
+		owned.valid(&d.buffer.chunk) ||
+		d.retirement != nil \
+	)
+}
+
+// Whether the disposal cannot take another stream's release: a sweep step
+// may defer two lifetimes and one of each single owner.
+lifecycle_disposal_full :: proc(s: ^Connection_State) -> bool {
+	d := &s._lifecycle.disposal
+
+	return(
+		d.lifetime_count > len(d.lifetimes) - 2 ||
 		d.headers._pool != nil ||
 		owned.valid(&d.body) ||
 		owned.valid(&d.buffer.chunk) ||
@@ -1560,7 +1576,7 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 
 			lifecycle_stream_close_pending(s, handle)
 
-			if lifecycle_disposal_pending(s) {
+			if lifecycle_disposal_full(s) {
 				result.work_used += 1
 				result.status = .Yield
 				return result
@@ -1599,7 +1615,7 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 			return result
 		}
 
-		if lifecycle_disposal_pending(s) {
+		if lifecycle_disposal_full(s) {
 			result.status = .Yield
 			return result
 		}
