@@ -1017,15 +1017,7 @@ release_stream :: proc(m: ^Recovery, s: ^Recovery_Stream) {
 }
 
 free_stream_slots :: proc(m: ^Recovery) -> int {
-	n := 0
-
-	for s in m.streams {
-		if !s.active {
-			n += 1
-		}
-	}
-
-	return n
+	return len(m.streams) - m.live_streams
 }
 
 alloc_stream :: proc(m: ^Recovery, id: u64) -> int {

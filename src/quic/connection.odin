@@ -3207,21 +3207,7 @@ remaining_stream_records :: proc(c: ^Connection) -> int {
 		return 0
 	}
 
-	buffers, model := 0, 0
-
-	for b in c.bufs {
-		if !b.used {
-			buffers += 1
-		}
-	}
-
-	for s in c.model.streams {
-		if !s.active {
-			model += 1
-		}
-	}
-
-	return min(buffers, model)
+	return min(free_records(c), free_stream_slots(&c.model))
 }
 
 // Admission is read-only. A closed ID reports Protocol; an ID that would skip
