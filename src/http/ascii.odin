@@ -28,16 +28,30 @@ is_blank :: proc(c: u8) -> bool {
 
 // RFC 9110 section 5.6.2 tchar.
 is_token_char :: proc(c: rune) -> bool {
-	if is_alphanumeric(c) {
-		return true
-	}
+	return c >= 0 && c < 0x80 && token_octets[c]
+}
 
-	switch c {
-	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
-		return true
-	}
-
-	return false
+// The octets of RFC 9110 section 5.6.2 tchar, indexed by octet.
+@(rodata)
+token_octets := [256]bool {
+	'0' ..= '9' = true,
+	'a' ..= 'z' = true,
+	'A' ..= 'Z' = true,
+	'!'         = true,
+	'#'         = true,
+	'$'         = true,
+	'%'         = true,
+	'&'         = true,
+	'\''        = true,
+	'*'         = true,
+	'+'         = true,
+	'-'         = true,
+	'.'         = true,
+	'^'         = true,
+	'_'         = true,
+	'`'         = true,
+	'|'         = true,
+	'~'         = true,
 }
 
 // Bytes this profile never accepts in an authority: userinfo, fragment,

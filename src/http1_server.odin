@@ -1319,7 +1319,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	}
 
 	// Header entries follow the lines that arrived, not the maximum table.
-	count := min(strings.count(raw, v1.CRLF), c._config.max_headers)
+	count := min(strings.count(raw, "\n"), c._config.max_headers)
 	rejected := budget_rejections(allocator)
 	headers, error := make([]http.Header, count, allocator)
 
@@ -2406,7 +2406,8 @@ h1_request_target :: proc(
 ) -> (path: string, allocated: bool, err: mem.Allocator_Error) {
 	line := raw[v1.request_leading_empty(raw):]
 
-	if end := strings.index(line, v1.CRLF); end >= 0 {
+	// No request line holds a CR: the decoder refused one that does.
+	if end := strings.index_byte(line, '\r'); end >= 0 {
 		line = line[:end]
 	}
 

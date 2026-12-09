@@ -628,7 +628,7 @@ header_line_decode :: proc(line: string) -> (http.Header, http.Error) {
 		return {}, .Invalid_Header
 	}
 
-	value := strings.trim(line[colon + 1:], " \t")
+	value := http.trim_ows(line[colon + 1:])
 
 	if !http.header_value_valid(value) {
 		return {}, .Invalid_Header
@@ -756,15 +756,41 @@ bare_lf_index :: proc(s: string) -> int {
 // request_head_decode rejects it with a 400 instead of waiting for a blank
 // line that may never come.
 request_head_length :: proc(raw: string) -> int {
-	skipped := request_leading_empty(raw)
-	end := strings.index(raw[skipped:], HTTP_HEADERS_END)
-	length := -1 if end < 0 else skipped + end + len(HTTP_HEADERS_END)
-
-	if bare := bare_lf_index(raw if length < 0 else raw[:length]); bare >= 0 {
-		return bare + 1
-	}
+	length, _ := request_head_scan(raw)
 
 	return length
+}
+
+// request_head_length, and whether the head ended at a bare LF. One pass over
+// the line ends (index_byte), which every request head takes.
+request_head_scan :: proc(raw: string) -> (length: int, bare: bool) {
+	line := 0
+	leading := true
+
+	for line < len(raw) {
+		found := strings.index_byte(raw[line:], '\n')
+
+		if found < 0 {
+			return -1, false
+		}
+
+		end := line + found
+
+		if end == 0 || raw[end - 1] != '\r' {
+			return end + 1, true
+		}
+
+		empty := end - 1 == line
+		line = end + 1
+
+		if empty && !leading {
+			return line, false
+		}
+
+		leading = leading && empty
+	}
+
+	return -1, false
 }
 
 // Whether version is HTTP/1.x with x >= 1, which a recipient processes as
@@ -906,15 +932,13 @@ request_head_decode_framed :: proc(
 	status = .Bad_Request
 	// The size limits count the empty lines too, so they cannot pad a head.
 	skipped := request_leading_empty(raw)
-	header_end := strings.index(raw[skipped:], HTTP_HEADERS_END)
+	length, bare := request_head_scan(raw)
 
-	if bare_lf_index(
-		raw if header_end < 0 else raw[:skipped + header_end + len(HTTP_HEADERS_END)],
-	) >= 0 {
+	if bare {
 		return
 	}
 
-	if header_end < 0 {
+	if length < 0 {
 		if len(raw) >= http.MAX_RECEIVED_HEADER_SIZE {
 			status = request_head_oversized_status(raw[skipped:])
 		}
@@ -922,13 +946,14 @@ request_head_decode_framed :: proc(
 		return
 	}
 
-	if skipped + header_end + len(HTTP_HEADERS_END) > http.MAX_RECEIVED_HEADER_SIZE {
+	if length > http.MAX_RECEIVED_HEADER_SIZE {
 		status = request_head_oversized_status(raw[skipped:])
 		return
 	}
 
-	head := raw[skipped:]
-	line_end := strings.index(head, CRLF)
+	// Every line of the head ends in CRLF: the scan found no bare LF.
+	head := raw[skipped:length]
+	line_end := strings.index_byte(head, '\n') - len("\r")
 	line := head[:line_end]
 
 	if status = request_line_decode(line, &request); status != .None {
@@ -937,7 +962,7 @@ request_head_decode_framed :: proc(
 
 	status = request_fields_decode_framed(
 		&request,
-		head[line_end + len(CRLF):header_end + len(CRLF)],
+		head[line_end + len(CRLF):len(head) - len(CRLF)],
 		header_storage,
 		allow_chunked,
 	)
@@ -978,7 +1003,12 @@ request_fields_decode_framed :: proc(
 	remaining := raw
 	count := 0
 
-	for header_line in strings.split_iterator(&remaining, CRLF) {
+	for len(remaining) > 0 {
+		// raw is whole lines, each ending in CRLF (request_head_scan).
+		end := strings.index_byte(remaining, '\n')
+		header_line := remaining[:end - len("\r")]
+		remaining = remaining[end + 1:]
+
 		if header_line == "" {
 			break
 		}

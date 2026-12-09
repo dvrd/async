@@ -474,3 +474,24 @@ request_target_valid_is_permissive_ascii :: proc(t: ^testing.T) {
 		testing.expectf(t, !request_target_valid(target), "%q is not a valid target", target)
 	}
 }
+
+// A field name is tchar octets only, and a field value refuses controls but
+// HTAB and DEL: both judge octets, so a non-ASCII octet, valid UTF-8 or not,
+// is never a name's and always passes as a value's obs-text.
+@(test)
+header_name_and_value_judge_octets :: proc(t: ^testing.T) {
+	for c in 0 ..< 256 {
+		octet := []u8{ u8(c) }
+		name := string(octet)
+		testing.expectf(t, header_name_valid(name) == is_token_char(rune(c)), "name %d", c)
+		value_valid := c >= 32 && c != 127 || c == '\t'
+		testing.expectf(t, header_value_valid(name) == value_valid, "value %d", c)
+	}
+
+	testing.expect(t, !header_name_valid(""))
+	testing.expect(t, header_value_valid(""))
+	testing.expect(t, !header_name_valid("Content-Typé"))
+	testing.expect(t, !header_name_valid("X-\xff"))
+	testing.expect(t, header_value_valid("caf\xc3\xa9 \xff\xfe"))
+	testing.expect(t, !header_value_valid("caf\xc3\xa9\x00"))
+}

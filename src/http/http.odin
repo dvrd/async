@@ -131,8 +131,8 @@ header_name_valid :: proc(s: string) -> bool {
 		return false
 	}
 
-	for c in s {
-		if !is_token_char(c) {
+	for i in 0 ..< len(s) {
+		if !token_octets[s[i]] {
 			return false
 		}
 	}
@@ -225,7 +225,9 @@ trailer_field_forbidden :: proc(name: string) -> bool {
 }
 
 header_value_valid :: proc(s: string) -> bool {
-	for c in s {
+	for i in 0 ..< len(s) {
+		c := s[i]
+
 		if c < 32 && c != 9 || c == 127 {
 			return false
 		}

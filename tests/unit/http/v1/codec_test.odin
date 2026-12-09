@@ -124,6 +124,45 @@ heads_reject_a_bare_lf_at_once :: proc(t: ^testing.T) {
 	}
 }
 
+// request_head_scan finds the end of a head in one pass over its line ends:
+// on every string of CR, LF and one other octet up to eight long, it ends
+// where the blank line after the empty lines that lead ends, or at the first
+// bare LF, as a search for CRLFCRLF past the leading empty lines and
+// bare_lf_index over what it found do.
+@(test)
+request_head_scan_matches_the_searches :: proc(t: ^testing.T) {
+	alphabet := "\r\na"
+	wire: [8]u8
+
+	for size in 0 ..= len(wire) {
+		combinations := 1
+		for _ in 0 ..< size {
+			combinations *= len(alphabet)
+		}
+
+		for n in 0 ..< combinations {
+			rest := n
+			for i in 0 ..< size {
+				wire[i] = alphabet[rest % len(alphabet)]
+				rest /= len(alphabet)
+			}
+
+			raw := string(wire[:size])
+			skipped := request_leading_empty(raw)
+			end := strings.index(raw[skipped:], HTTP_HEADERS_END)
+			want := -1 if end < 0 else skipped + end + len(HTTP_HEADERS_END)
+			bare := bare_lf_index(raw if want < 0 else raw[:want])
+			if bare >= 0 {
+				want = bare + 1
+			}
+
+			length, ended_bare := request_head_scan(raw)
+			testing.expectf(t, length == want, "%q: %d, want %d", raw, length, want)
+			testing.expectf(t, ended_bare == (bare >= 0), "%q: bare %v", raw, ended_bare)
+		}
+	}
+}
+
 @(test)
 request_head_reports_version_expectation_and_length :: proc(t: ^testing.T) {
 	storage: [http.MAX_HEADERS]http.Header
