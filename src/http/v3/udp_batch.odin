@@ -103,6 +103,31 @@ batch_flush :: proc(
 	return ok
 }
 
+// Sends the batch, then the path MTU probe after it. When the socket left
+// part of the batch pending (its buffer is full) the probe is not sent: it
+// is dropped and not taken for lost (quic.pmtu_unsent). False when the
+// socket failed.
+batch_send_probe :: proc(
+	socket: net.UDP_Socket,
+	b: ^Datagram_Batch,
+	pending: ^Pending_Datagram,
+	transport: ^quic.Connection,
+	probe: []u8,
+	peer: net.Endpoint,
+	ecn: net.ECN_Codepoint,
+) -> bool {
+	if !batch_flush(socket, b, pending, transport) {
+		return false
+	}
+
+	if pending.n > 0 {
+		quic.pmtu_unsent(transport)
+		return true
+	}
+
+	return udp_submit(socket, pending, probe, peer, ecn, transport)
+}
+
 batch_send :: proc(
 	socket: net.UDP_Socket,
 	b: ^Datagram_Batch,

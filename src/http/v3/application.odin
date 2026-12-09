@@ -1850,10 +1850,21 @@ live_send_application :: proc(s: ^Live) {
 			probe: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
 			copy(probe[:n], slot[:n])
 
-			if !batch_flush(s.socket, batch, &s.pending_output, &s.transport) ||
-			   !udp_submit(s.socket, &s.pending_output, probe[:n], destination, ecn, &s.transport) {
+			if !batch_send_probe(
+				s.socket,
+				batch,
+				&s.pending_output,
+				&s.transport,
+				probe[:n],
+				destination,
+				ecn,
+			) {
 				die(s, "application send")
 				return
+			}
+
+			if s.pending_output.n > 0 {
+				break
 			}
 
 			continue

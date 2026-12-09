@@ -78,3 +78,26 @@ udp_flush_takes_a_refused_large_datagram_as_too_large :: proc(t: ^testing.T) {
 	testing.expect_value(t, transport.pmtu.high, 3000)
 	testing.expect(t, !udp_submit(socket, &pending, packet[:quic.K_MIN_INITIAL_DATAGRAM], peer, .Not_ECT, transport))
 }
+
+// A path MTU probe after a batch the socket had no room for: the batch's
+// first datagram waits in the pending output, and the probe is dropped
+// without being counted as lost, rather than taken for a socket failure.
+@(test)
+batch_send_probe_drops_the_probe_behind_pending_output :: proc(t: ^testing.T) {
+	socket := net.UDP_Socket(1 << 30)
+	transport := new(quic.Connection)
+	defer free(transport)
+	quic.pmtu_configure(transport, 65527)
+	transport.pmtu.probe = 2000
+	b := new(Datagram_Batch)
+	defer free(b)
+	pending := Pending_Datagram {
+		n = 1200,
+	}
+	probe: [2000]u8
+
+	testing.expect(t, batch_send_probe(socket, b, &pending, transport, probe[:], {net.IP4_Loopback, 9}, .Not_ECT))
+	testing.expect_value(t, pending.n, 1200)
+	testing.expect_value(t, transport.pmtu.probe, 0)
+	testing.expect_value(t, transport.pmtu.lost, 0)
+}

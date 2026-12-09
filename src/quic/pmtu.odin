@@ -216,6 +216,12 @@ pmtu_black_hole :: proc(c: ^Connection) {
 	}
 }
 
+// The probe pump last returned was not sent (the socket had no room): the
+// search tries again, and its loss is not counted against the size.
+pmtu_unsent :: proc(c: ^Connection) {
+	c.pmtu.probe = 0
+}
+
 // The datagram pump last returned is a probe: a send the socket refuses
 // loses it, and the connection goes on.
 output_mtu_probe :: proc(c: ^Connection) -> bool {
