@@ -2453,3 +2453,38 @@ server_async_reads_the_records_that_came_together_at_once :: proc(t: ^testing.T)
 	testing.expect_value(t, string(small[:r.count]), "\x09")
 	tcp_test_close(t, &s, &stream, &a)
 }
+
+// Records opened before a failure were authenticated: a read that holds their
+// plaintext completes with it, and the next read reports the failure (here
+// the peer's fatal alert, read with them in one transport read).
+@(test)
+server_async_data_before_a_fatal_alert_reaches_the_reader :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [64]u8
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{1, 2, 3})
+	tcp_test_record(&stream, &peer, .Alert, []u8{2, 40})
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, nil)
+	testing.expect_value(t, string(buffer[:r.count]), "\x01\x02\x03")
+
+	submitted := net.async_read(server_async_connection(&s), &op, buffer[:])
+	if submitted == nil {
+		tcp_test_run(&stream)
+		testing.expect_value(t, r.calls, 2)
+		testing.expect(t, r.error != nil, "the next read reports the alert")
+	}
+	testing.expect_value(t, s._detail, Error(peer_alert_error(2, 40)))
+	tcp_test_close(t, &s, &stream, &a)
+}

@@ -635,6 +635,14 @@ server_async_queue :: proc(s: ^Server_Async_Conn) {
 }
 
 server_async_fail :: proc(s: ^Server_Async_Conn, e: net.Network_Error, detail: Error) {
+	if s._failure == nil && s._read_op != nil && s._read_op.result.count > 0 {
+		// A read that holds the plaintext of records opened before the
+		// failure (server_async_application_drive) completes with it: they
+		// were authenticated. The next read reports the failure, as rustls
+		// and Go's crypto/tls do.
+		server_async_emit(s, .Read, {})
+	}
+
 	if s._failure == nil {
 		s._failure = e
 		if s._write_failure == nil {
