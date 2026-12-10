@@ -3552,6 +3552,7 @@ internal	h3_connection_handlers	proc	proc(l: ^H3_Server, connection: u64) -> int
 internal	h3_connection_handlers_scan	proc	proc(l: ^H3_Server, connection: u64) -> int
 internal	h3_deadline_left	proc	proc(r: ^Runtime, d: Deadline) -> time.Duration
 internal	h3_default_listeners	proc	proc(runtime: ^Runtime) -> int
+internal	h3_due_again	proc	proc(l: ^H3_Server, due: i64) -> bool
 internal	h3_duplex_drop	proc	proc(data: rawptr)
 internal	h3_duplex_resume	proc	proc(data: rawptr, endpoint: ^http3.Connect_Stream) -> http3.Duplex_Status
 internal	h3_duplicate	proc	proc(socket: net.UDP_Socket) -> (net.UDP_Socket, Error)

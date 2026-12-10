@@ -1221,3 +1221,25 @@ h3_address_count_sums_the_other_listeners :: proc(t: ^testing.T) {
 	shards[2] = nil
 	testing.expect_value(t, h3_address_count(&listeners[0], mark), 1)
 }
+
+// A listener whose earliest timer is due on every resume, each time a later
+// one (many paced connections, each serviced in turn), steps again every time;
+// one timer left due, its time unmoved, gets H3_DUE_YIELDS steps before the
+// listener sleeps.
+@(test)
+h3_due_again_sleeps_only_on_a_timer_left_due :: proc(t: ^testing.T) {
+	l: H3_Server
+
+	for step in 0 ..< 100 {
+		if !testing.expectf(t, h3_due_again(&l, i64(1000 + step * 30)), "resume %d", step) {
+			return
+		}
+	}
+
+	for step in 0 ..< H3_DUE_YIELDS {
+		testing.expectf(t, h3_due_again(&l, 5000), "a timer left due, resume %d", step)
+	}
+
+	testing.expect(t, !h3_due_again(&l, 5000), "the same timer still due: sleep")
+	testing.expect(t, h3_due_again(&l, 5100), "a later timer: step again")
+}

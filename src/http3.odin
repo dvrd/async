@@ -270,8 +270,10 @@ H3_Server :: struct {
 	_wake:       bool,
 	// Something changed that the capsule sees only on its next step.
 	_again:      bool,
-	// Consecutive resumes that found a timer already due.
+	// Consecutive resumes that found a timer already due at _due_at, the
+	// capsule's earliest timer (transport_now_us) then.
 	_due:        int,
+	_due_at:     i64,
 	// h3_server_shutdown, from any thread: the flag, then its deadline.
 	_shutdown:   bool,
 	_stop_at:    i64,
@@ -803,7 +805,13 @@ h3_server_resume :: proc(l: ^H3_Server) -> Resume_Result {
 		if stop != {} && deadline_expired(l._runtime, stop) { return h3_server_finish(l) }
 	}
 
-	wait, armed, write := http3.listener_next_wait(&l._live)
+	due, armed, write := http3.listener_next_due(&l._live)
+	wait: time.Duration
+
+	if armed {
+		wait = time.Duration(max(due - http3.transport_now_us(), 0)) * time.Microsecond
+	}
+
 	// Tunnel wake-ups and the shutdown deadline count as timers too.
 	for rec in l._records {
 		if rec.wake_at != {} {
@@ -824,10 +832,7 @@ h3_server_resume :: proc(l: ^H3_Server) -> Resume_Result {
 	}
 
 	if armed && wait <= 0 {
-		// A timer already due: step again at once, unless the capsule left it
-		// due across several resumes; then sleep a millisecond, not spin.
-		if l._due < H3_DUE_YIELDS {
-			l._due += 1
+		if h3_due_again(l, due) {
 			return .Yield
 		}
 
@@ -1593,6 +1598,26 @@ h3_tunnel_listener_draining :: proc(t: ^H3_Server_Tunnel) -> bool {
 
 // Tunnels whose h3_tunnel_wake_at deadline passed: the step runs at the
 // next listener step (the handler, without a step). True when any was due.
+// Whether a resume that found a timer already due steps again at once. A
+// listener serving many paced connections finds one due on every resume, each
+// a later one than the last: it is making progress and steps again. Only a
+// timer the capsule left due across H3_DUE_YIELDS resumes, its earliest time
+// unmoved, makes it sleep a millisecond rather than spin. due is the
+// capsule's earliest timer (listener_next_due).
+h3_due_again :: proc(l: ^H3_Server, due: i64) -> bool {
+	if due != l._due_at {
+		l._due_at = due
+		l._due = 0
+	}
+
+	if l._due < H3_DUE_YIELDS {
+		l._due += 1
+		return true
+	}
+
+	return false
+}
+
 h3_tunnels_due :: proc(l: ^H3_Server) -> bool {
 	due := false
 

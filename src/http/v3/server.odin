@@ -3566,6 +3566,19 @@ listener_socket :: proc(s: ^Server) -> (socket: net.UDP_Socket, ok: bool) {
 // closing deadlines and the no-request limit); while any connection is held the wait is capped at
 // LISTENER_MAX_WAIT. A dead connection is due now: the next step frees it.
 listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bool) {
+	at: i64
+	at, armed, write = listener_next_due(s)
+
+	if !armed {
+		return 0, false, write
+	}
+
+	return time.Duration(max(at - transport_now_us(), 0)) * time.Microsecond, true, write
+}
+
+// When listener_next_wait's earliest timer is due, on transport_now_us's
+// clock: a time already past when a timer is overdue.
+listener_next_due :: proc(s: ^Server) -> (due: i64, armed, write: bool) {
 	if s == nil || !s.have_socket {
 		return 0, false, false
 	}
@@ -3708,7 +3721,7 @@ listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bo
 		return 0, false, write
 	}
 
-	return time.Duration(max(earliest - now, 0)) * time.Microsecond, true, write
+	return earliest, true, write
 }
 
 // True when a new connection may be allocated. Nil admit allows it and
