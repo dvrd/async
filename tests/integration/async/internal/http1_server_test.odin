@@ -1,6 +1,7 @@
 package async
 
 import "base:runtime"
+import "core:fmt"
 import "core:mem"
 import "core:net"
 import "core:strings"
@@ -131,6 +132,11 @@ Fixture :: struct {
 	deferred:    bool,
 	defer_error: Error,
 	user_kept:   bool,
+	// Per request: 64 bytes the handler took from request.allocator, filled
+	// with the request's number, and kept past the request.
+	keep_alloc:  bool,
+	kept:        [4][]u8,
+	kept_allocator: [4]mem.Allocator,
 	cancel_done: bool,
 	finished:    sync.Sema,
 }
@@ -150,6 +156,12 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 	}
 	if !f.in_request {
 		f.in_request = true
+		if f.keep_alloc && f.requests < len(f.kept) {
+			bytes, error := make([]u8, 64, request.allocator)
+			assert(error == nil)
+			for &b in bytes do b = u8(f.requests + 1)
+			f.kept[f.requests], f.kept_allocator[f.requests] = bytes, request.allocator
+		}
 		f.body_read, f.received_n, f.read_error = false, 0, {}
 		exchange_destroy(&f.x)
 		if f.requests < len(f.methods) {
@@ -2983,8 +2995,10 @@ counting_proc :: proc(
 	return heap.procedure(heap.data, mode, size, alignment, old_memory, old_size, location)
 }
 
-// A kept-alive connection serves its requests from the arena it reset after
-// the first: no allocator call per request, managed or not.
+// A kept-alive connection takes its requests' heads from the worker's
+// blocks: no call to the connection's allocator per request, managed or
+// not. (A managed request's Binding state comes from the metadata heap,
+// which this does not count.)
 @(test)
 h1_server_requests_allocate_nothing_in_the_steady_state :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -3021,4 +3035,73 @@ h1_server_requests_allocate_nothing_in_the_steady_state :: proc(t: ^testing.T) {
 			budget.release_scope(&scope)
 		}
 	}
+}
+
+// Memory a handler takes from request.allocator stays valid until the
+// handler frees it, from any thread, after its request ended and while
+// later requests of the connection run: it is the request's Binding, or the
+// backing when unmanaged, never storage the connection reuses.
+@(test)
+h1_request_allocator_memory_outlives_the_request_until_freed :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	for managed in ([2]bool{false, true}) {
+		scope: budget.Scope
+		if managed {
+			root, created := budget.create_root({bytes = 1 << 20, streams = 64, jobs = 64})
+			assert(created == .None)
+			scope = root
+		}
+
+		f := new(Fixture, runtime.heap_allocator())
+		f.status, f.length, f.body, f.keep_alloc = 200, -2, "hello", true
+		f.config = {scope = scope}
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			answer := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+			for _ in 0 ..< 4 {
+				send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\nAccept: */*\r\n\r\n")
+				expect_bytes(t, client, answer)
+			}
+		})
+		testing.expect_value(t, f.requests, 4)
+		for bytes, i in f.kept {
+			testing.expect(t, !budget.is_arena_allocator(f.kept_allocator[i]))
+			for b in bytes do testing.expect_value(t, b, u8(i + 1))
+			// Freed on this thread, after the connection ended.
+			testing.expect_value(t, mem.free_bytes(bytes, f.kept_allocator[i]), nil)
+		}
+
+		free(f, runtime.heap_allocator())
+		if managed {
+			view, _ := budget.snapshot(scope)
+			testing.expect_value(t, view.used.bytes, u64(0))
+			budget.release_scope(&scope)
+		}
+	}
+}
+
+// A connection idle between requests holds no arena block, even after a
+// request whose 128 field lines needed a large one.
+@(test)
+h1_server_idle_connection_holds_no_request_block :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	@(static) fixture: ^Fixture
+	fixture = new(Fixture, runtime.heap_allocator())
+	defer free(fixture, runtime.heap_allocator())
+	fixture.status, fixture.length, fixture.body = 200, -2, "hello"
+	with_server(t, fixture, proc(t: ^testing.T, client: net.TCP_Socket) {
+		head := strings.builder_make(context.temp_allocator)
+		strings.write_string(&head, "GET /a HTTP/1.1\r\nHost: a\r\n")
+		for i in 0 ..< 127 do strings.write_string(&head, fmt.tprintf("X-%d: v\r\n", i))
+		strings.write_string(&head, "\r\n")
+		send_all(client, strings.to_string(head))
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+		arena := &fixture.conn._arena
+		for _ in 0 ..< 200 {
+			if sync.atomic_load(&arena.stats.blocks) == 0 do break
+			time.sleep(10 * time.Millisecond)
+		}
+		testing.expect_value(t, sync.atomic_load(&arena.stats.blocks), 0)
+		testing.expect_value(t, sync.atomic_load(&arena.stats.held_bytes), u64(0))
+	})
+	testing.expect_value(t, fixture.requests, 1)
 }
