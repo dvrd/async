@@ -15,6 +15,14 @@ usage :: proc(scope: Scope) -> Snapshot {
 	return snapshot
 }
 
+// What the bindings charge beyond their allocations: a scope's used bytes are
+// its allocations' costs plus this.
+spare :: proc(bindings: ..Binding) -> u64 {
+	total: u64
+	for binding in bindings do total += stats(binding).spare_bytes
+	return total
+}
+
 @(test)
 budget_denial_and_backing_failure_have_distinct_typed_errors_and_rollback :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
@@ -38,6 +46,12 @@ budget_denial_and_backing_failure_have_distinct_typed_errors_and_rollback :: pro
 	second, e2 := allocate(binding, 32, 64)
 	assert(e2 == nil)
 	assert(deallocate(binding, raw_data(second)) == nil)
+	// The freed cost stays charged as the binding's spare until it goes.
+	testing.expect_value(t, usage(root).used.bytes, cost)
+	testing.expect_value(t, spare(binding), cost)
+	refusals := stats(binding).rejected
+	binding_release(&binding)
+	testing.expect_value(t, usage(root).used.bytes, u64(0))
 	missing, me := create(root, {metadata_allocator = mem.nil_allocator()})
 	_, me_from_allocator := me.(mem.Allocator_Error)
 	testing.expect(t, me_from_allocator)
@@ -46,12 +60,12 @@ budget_denial_and_backing_failure_have_distinct_typed_errors_and_rollback :: pro
 	assert(fe == nil)
 	_, failure := allocate(failed, 32, 64)
 	testing.expect_value(t, failure, mem.Allocator_Error.Out_Of_Memory)
-	testing.expect_value(t, usage(root).used.bytes, u64(0))
-	testing.expect_value(t, stats(binding).rejected, u64(1))
+	testing.expect_value(t, usage(root).used.bytes, spare(failed))
+	testing.expect_value(t, refusals, u64(1))
 	testing.expect_value(t, stats(failed).allocation_failures, u64(1))
 	testing.expect_value(t, stats(failed).last_rejection, Scope_Error.None)
-	binding_release(&binding)
 	binding_release(&failed)
+	testing.expect_value(t, usage(root).used.bytes, u64(0))
 	release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 	testing.expect_value(t, len(track.bad_free_array), 0)
@@ -105,9 +119,10 @@ zero_alignment_overflow_and_wrong_provenance_never_change_owners :: proc(t: ^tes
 	testing.expect(t, .Free_All not_in features)
 	_, unsupported := alloc.procedure(alloc.data, .Free_All, 0, 0, nil, 0)
 	testing.expect_value(t, unsupported, .Mode_Not_Implemented)
-	testing.expect_value(t, usage(root).used.bytes, info.backing_bytes)
+	testing.expect_value(t, usage(root).used.bytes, info.backing_bytes + spare(binding))
 	assert(deallocate(binding, raw_data(bytes)) == nil)
-	testing.expect_value(t, usage(root).used.bytes, u64(0))
+	testing.expect_value(t, usage(root).used.bytes, spare(binding))
+	testing.expect(t, spare(binding) <= DEFAULT_CHARGE_BLOCK)
 }
 
 @(test)
@@ -144,7 +159,10 @@ owned_dynamic_body_outlives_binding_scope_owners_and_frees_real_heap :: proc(t: 
 	testing.expect(t, info.backing_bytes > u64(len(chunk.data)))
 	delete(body)
 	testing.expect_value(t, string(chunk.data[:4]), "body")
-	testing.expect_value(t, usage(info.scope).used.bytes, info.backing_bytes)
+	// Charged with the Binding's spare, at most one block more.
+	used := usage(info.scope).used.bytes
+	testing.expect(t, used >= info.backing_bytes)
+	testing.expect(t, used <= info.backing_bytes + DEFAULT_CHARGE_BLOCK)
 	testing.expect(t, track.current_memory_allocated > 0)
 	owned.destroy(&chunk)
 	owned.destroy(&chunk)
@@ -263,7 +281,7 @@ dynamic_arena_block_cycle_failure_preserves_previous_owner_and_managed_recovery 
 	testing.expect_value(t, usage(root).used.bytes, before)
 	for byte in previous do testing.expect_value(t, byte, u8(39))
 	mem.dynamic_arena_destroy(&arena)
-	testing.expect_value(t, usage(root).used.bytes, u64(0))
+	testing.expect_value(t, usage(root).used.bytes, spare(blocks, denied))
 	managed := allocator(blocks)
 	mem.dynamic_arena_init(
 		&arena,
@@ -278,7 +296,7 @@ dynamic_arena_block_cycle_failure_preserves_previous_owner_and_managed_recovery 
 	}
 	testing.expect(t, usage(root).used.bytes > u64(64 + 4096))
 	mem.dynamic_arena_destroy(&arena)
-	testing.expect_value(t, usage(root).used.bytes, u64(0))
+	testing.expect_value(t, usage(root).used.bytes, spare(blocks, denied))
 	binding_release(&blocks)
 	binding_release(&denied)
 	release_scope(&payload)
@@ -312,7 +330,7 @@ dynamic_arena_out_of_band_table_denial_releases_already_allocated_payload :: pro
 	testing.expect_value(t, error, .Out_Of_Memory)
 	testing.expect_value(t, len(bytes), 0)
 	testing.expect_value(t, usage(root).peak.bytes, cost)
-	testing.expect_value(t, usage(root).used.bytes, u64(0))
+	testing.expect_value(t, usage(root).used.bytes, spare(binding))
 	testing.expect_value(t, track.current_memory_allocated, baseline)
 	mem.dynamic_arena_destroy(&arena)
 	binding_release(&binding)
@@ -408,7 +426,7 @@ rejected_backing_grants_release_full_reported_extent :: proc(t: ^testing.T) {
 			testing.expect_value(t, state.frees, 1)
 		}
 		view, _ := snapshot(root)
-		testing.expect_value(t, view.used.bytes, u64(0))
+		testing.expect_value(t, view.used.bytes, spare(binding))
 		testing.expect_value(t, stats(binding).allocations, u64(0))
 		if raw_data(state.storage) != nil {
 			delete(state.storage, alloc)
@@ -909,4 +927,222 @@ thread_rejections_count_the_calling_threads_refusals :: proc(t: ^testing.T) {
 	_, failure := allocate(failed, 8, 8)
 	testing.expect_value(t, failure, mem.Allocator_Error.Out_Of_Memory)
 	testing.expect_value(t, thread_rejections(), after)
+}
+
+@(test)
+a_binding_charges_its_scope_in_blocks_and_refuses_at_the_exact_limit :: proc(t: ^testing.T) {
+	cost, valid := allocation_cost(100, mem.DEFAULT_ALIGNMENT)
+	assert(valid == nil)
+	// Room for exactly ten allocations, which is not a whole number of blocks.
+	limit := 10 * cost
+	root, re := create_root({bytes = limit})
+	assert(re == .None)
+	defer release_scope(&root)
+	binding, be := create(root)
+	assert(be == nil)
+	held: [dynamic][]u8
+	defer delete(held)
+	for {
+		bytes, error := allocate(binding, 100)
+		if error != nil {
+			testing.expect_value(t, error, Scope_Error.Limit_Exceeded)
+			break
+		}
+		append(&held, bytes)
+		// The scope sees whole blocks while they fit, then the exact cost.
+		used := usage(root).used.bytes
+		testing.expect_value(t, used, u64(len(held)) * cost + spare(binding))
+		testing.expect(t, spare(binding) < DEFAULT_CHARGE_BLOCK)
+	}
+	// The same allocation that a charge per allocation would refuse.
+	testing.expect_value(t, len(held), 10)
+	testing.expect_value(t, usage(root).used.bytes, limit)
+	testing.expect_value(t, usage(root).rejected, u64(1))
+	for bytes in held do assert(deallocate(binding, raw_data(bytes)) == nil)
+	// Spare is refunded past one block, the rest when the binding goes.
+	testing.expect_value(t, usage(root).used.bytes, spare(binding))
+	testing.expect_value(t, spare(binding), min(limit, DEFAULT_CHARGE_BLOCK))
+	binding_release(&binding)
+	testing.expect_value(t, usage(root).used.bytes, u64(0))
+}
+
+@(test)
+small_allocations_take_one_charge_per_block :: proc(t: ^testing.T) {
+	root, re := create_root({bytes = 1 << 20})
+	assert(re == .None)
+	defer release_scope(&root)
+	binding, be := create(root)
+	assert(be == nil)
+	cost, _ := allocation_cost(32, mem.DEFAULT_ALIGNMENT)
+	fit := int(DEFAULT_CHARGE_BLOCK / cost)
+	held := make([][]u8, fit + 1)
+	defer delete(held)
+	for i in 0 ..< fit {
+		bytes, error := allocate(binding, 32)
+		assert(error == nil)
+		held[i] = bytes
+		testing.expect_value(t, usage(root).used.bytes, u64(DEFAULT_CHARGE_BLOCK))
+	}
+	// One more takes the next block.
+	bytes, error := allocate(binding, 32)
+	assert(error == nil)
+	held[fit] = bytes
+	testing.expect_value(t, usage(root).used.bytes, u64(2 * DEFAULT_CHARGE_BLOCK))
+	for b in held do assert(deallocate(binding, raw_data(b)) == nil)
+	binding_release(&binding)
+	testing.expect_value(t, usage(root).used.bytes, u64(0))
+}
+
+@(test)
+other_bindings_spare_refuses_at_most_one_block_early :: proc(t: ^testing.T) {
+	limit := u64(4 * DEFAULT_CHARGE_BLOCK)
+	root, re := create_root({bytes = limit})
+	assert(re == .None)
+	defer release_scope(&root)
+	idle, ie := create(root)
+	assert(ie == nil)
+	busy, be := create(root)
+	assert(be == nil)
+	// idle took a block for one small allocation and keeps it as spare.
+	small, se := allocate(idle, 16)
+	assert(se == nil)
+	assert(deallocate(idle, raw_data(small)) == nil)
+	testing.expect_value(t, spare(idle), u64(DEFAULT_CHARGE_BLOCK))
+	total: u64
+	held: [dynamic][]u8
+	defer delete(held)
+	for {
+		bytes, error := allocate(busy, 200)
+		if error != nil do break
+		append(&held, bytes)
+		cost, _ := allocation_cost(200, mem.DEFAULT_ALIGNMENT)
+		total += cost
+	}
+	cost, _ := allocation_cost(200, mem.DEFAULT_ALIGNMENT)
+	// Refused once the next cost would pass the limit less idle's block.
+	testing.expect(t, total + cost > limit - DEFAULT_CHARGE_BLOCK)
+	testing.expect(t, total <= limit - DEFAULT_CHARGE_BLOCK)
+	for bytes in held do assert(deallocate(busy, raw_data(bytes)) == nil)
+	binding_release(&idle)
+	binding_release(&busy)
+	testing.expect_value(t, usage(root).used.bytes, u64(0))
+}
+
+@(test)
+a_closed_scope_refuses_allocations_that_spare_would_cover :: proc(t: ^testing.T) {
+	root, re := create_root({bytes = 1 << 20})
+	assert(re == .None)
+	defer release_scope(&root)
+	binding, be := create(root)
+	assert(be == nil)
+	defer binding_release(&binding)
+	first, fe := allocate(binding, 16)
+	assert(fe == nil)
+	testing.expect(t, spare(binding) > 64)
+	assert(close(root) == .None)
+	_, refused := allocate(binding, 16)
+	testing.expect_value(t, refused, Scope_Error.Closed)
+	testing.expect_value(t, stats(binding).last_rejection, Scope_Error.Closed)
+	// A free still gives back.
+	assert(deallocate(binding, raw_data(first)) == nil)
+}
+
+@(test)
+rebinding_a_credited_allocation_moves_exactly_its_cost :: proc(t: ^testing.T) {
+	root, re := create_root({bytes = 1 << 20})
+	assert(re == .None)
+	defer release_scope(&root)
+	a, ae := create_child(root, {bytes = 1 << 20})
+	assert(ae == .None)
+	defer release_scope(&a)
+	b, be := create_child(root, {bytes = 1 << 20})
+	assert(be == .None)
+	defer release_scope(&b)
+	binding, ce := create(a)
+	assert(ce == nil)
+	alloc := allocator(binding)
+	bytes, error := allocate(binding, 100)
+	assert(error == nil)
+	cost, _ := allocation_cost(100, mem.DEFAULT_ALIGNMENT)
+	charged := usage(a).used.bytes
+	assert(rebind_allocation(alloc, raw_data(bytes), b) == nil)
+	testing.expect_value(t, usage(a).used.bytes, charged - cost)
+	testing.expect_value(t, usage(b).used.bytes, cost)
+	testing.expect_value(t, usage(root).used.bytes, charged)
+	info, known := allocation_info(alloc, raw_data(bytes))
+	assert(known)
+	testing.expect(t, same_scope(info.scope, b))
+	// A destination that refuses leaves the charge where it was.
+	full, fe := create_child(root, {})
+	assert(fe == .None)
+	defer release_scope(&full)
+	other, oe := allocate(binding, 100)
+	assert(oe == nil)
+	before := usage(a).used.bytes
+	testing.expect_value(
+		t,
+		rebind_allocation(alloc, raw_data(other), full),
+		Error(Scope_Error.Limit_Exceeded),
+	)
+	testing.expect_value(t, usage(a).used.bytes, before)
+	assert(deallocate(binding, raw_data(other)) == nil)
+	assert(deallocate(binding, raw_data(bytes)) == nil)
+	testing.expect_value(t, usage(b).used.bytes, u64(0))
+	binding_release(&binding)
+	testing.expect_value(t, usage(a).used.bytes, u64(0))
+}
+
+// The refusal boundary of a block-charged Binding is the byte at which a
+// charge per allocation would refuse. Fills scopes with one-byte allocations,
+// then finds the largest allocation that still fits, for limits on and off
+// block boundaries; the counts are what exact per-allocation charging gives.
+@(test)
+a_binding_filled_byte_by_byte_refuses_at_the_per_allocation_offset :: proc(t: ^testing.T) {
+	one, _ := allocation_cost(1, 1)
+	overhead := one - 1
+	limits := [?]u64{
+		one,
+		one + 1,
+		DEFAULT_CHARGE_BLOCK - 1,
+		DEFAULT_CHARGE_BLOCK,
+		DEFAULT_CHARGE_BLOCK + 1,
+		3 * DEFAULT_CHARGE_BLOCK + 17,
+		10_000,
+	}
+	for limit in limits {
+		root, re := create_root({bytes = limit})
+		assert(re == .None)
+		binding, be := create(root)
+		assert(be == nil)
+		held: [dynamic][]u8
+		for {
+			bytes, error := allocate(binding, 1, 1)
+			if error != nil {
+				testing.expect_value(t, error, Scope_Error.Limit_Exceeded)
+				break
+			}
+			append(&held, bytes)
+		}
+		testing.expectf(t, u64(len(held)) == limit / one, "limit %v: %v of %v", limit, len(held), limit / one)
+		// Free one, leaving exactly one + remainder free in the exact model;
+		// the largest allocation that fits is that minus the overhead.
+		assert(deallocate(binding, raw_data(pop(&held))) == nil)
+		room := limit - u64(len(held)) * one
+		largest := 0
+		for size := 1; ; size += 1 {
+			bytes, error := allocate(binding, size, 1)
+			if error != nil {
+				testing.expect_value(t, error, Scope_Error.Limit_Exceeded)
+				break
+			}
+			largest = size
+			assert(deallocate(binding, raw_data(bytes)) == nil)
+		}
+		testing.expectf(t, u64(largest) == room - overhead, "limit %v: largest %v, room %v", limit, largest, room - overhead)
+		for bytes in held do assert(deallocate(binding, raw_data(bytes)) == nil)
+		delete(held)
+		binding_release(&binding)
+		testing.expect_value(t, usage(root).used.bytes, u64(0))
+		release_scope(&root)
+	}
 }

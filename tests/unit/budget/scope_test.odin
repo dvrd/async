@@ -334,3 +334,55 @@ managed_reports_whether_a_scope_refers_to_a_node :: proc(t: ^testing.T) {
 	release_scope(&root)
 	testing.expect(t, !managed(root))
 }
+
+@(test)
+extend_charges_the_preferred_bytes_or_the_minimum :: proc(t: ^testing.T) {
+	root, re := create_root({bytes = 1000})
+	assert(re == .None)
+	defer release_scope(&root)
+	lease: Lease
+	added, error := extend(&lease, root, 100, 600)
+	testing.expect_value(t, error, Scope_Error.None)
+	testing.expect_value(t, added, u64(600))
+	// 600 more does not fit: the minimum does, and is no rejection.
+	added, error = extend(&lease, root, 300, 600)
+	testing.expect_value(t, added, u64(300))
+	testing.expect_value(t, cost_of(lease).bytes, u64(900))
+	snapshot_value, _ := snapshot(root)
+	testing.expect_value(t, snapshot_value.rejected, u64(0))
+	// Neither fits: refused, counted, unchanged.
+	added, error = extend(&lease, root, 200, 400)
+	testing.expect_value(t, error, Scope_Error.Limit_Exceeded)
+	testing.expect_value(t, cost_of(lease).bytes, u64(900))
+	snapshot_value, _ = snapshot(root)
+	testing.expect_value(t, snapshot_value.rejected, u64(1))
+	testing.expect_value(t, snapshot_value.used.bytes, u64(900))
+	_, error = extend(&lease, root, 10, 1)
+	testing.expect_value(t, error, Scope_Error.Invalid_Config)
+	release(&lease)
+	snapshot_value, _ = snapshot(root)
+	testing.expect_value(t, snapshot_value.used.bytes, u64(0))
+}
+
+@(test)
+split_and_join_move_charge_between_leases_without_admission :: proc(t: ^testing.T) {
+	root, re := create_root({bytes = 1000})
+	assert(re == .None)
+	defer release_scope(&root)
+	whole, error := reserve(root, {bytes = 1000})
+	assert(error == .None)
+	part, split_error := split(&whole, {bytes = 400})
+	testing.expect_value(t, split_error, Scope_Error.None)
+	testing.expect_value(t, cost_of(whole).bytes, u64(600))
+	testing.expect_value(t, cost_of(part).bytes, u64(400))
+	_, too_much := split(&whole, {bytes = 601})
+	testing.expect_value(t, too_much, Scope_Error.Invalid_Config)
+	view, _ := snapshot(root)
+	testing.expect_value(t, view.used.bytes, u64(1000))
+	testing.expect_value(t, join(&whole, &part), Scope_Error.None)
+	testing.expect_value(t, part, Lease{})
+	testing.expect_value(t, cost_of(whole).bytes, u64(1000))
+	release(&whole)
+	view, _ = snapshot(root)
+	testing.expect_value(t, view.used.bytes, u64(0))
+}

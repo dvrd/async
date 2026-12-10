@@ -1147,6 +1147,7 @@ internal	Budget_Binding_Config	alias	budget.Config
 internal	Budget_Binding_Config	target	struct
 internal	Budget_Binding_Config.backing	field	mem.Allocator
 internal	Budget_Binding_Config.metadata_allocator	field	mem.Allocator
+internal	Budget_Binding_Config.charge_block	field	u64
 internal	Budget_Cost	alias	budget.Cost
 internal	Budget_Cost	target	struct
 internal	Budget_Cost.bytes	field	u64
@@ -1183,6 +1184,7 @@ internal	Budget_Stats.peak_backing_bytes	field	u64
 internal	Budget_Stats.rejected	field	u64
 internal	Budget_Stats.allocation_failures	field	u64
 internal	Budget_Stats.metadata_bytes	field	u64
+internal	Budget_Stats.spare_bytes	field	u64
 internal	Budget_Stats.last_rejection	field	Scope_Error
 internal	CLIENT_BODY_IDLE_OFF	const	time.Duration
 internal	CLIENT_CLOSE_TIMEOUT	const	type_of(time.Second)

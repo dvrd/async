@@ -1,6 +1,5 @@
 package budget
 
-import "base:intrinsics"
 import rt "base:runtime"
 import "core:mem"
 import "core:sync"
@@ -29,10 +28,19 @@ Error :: union #shared_nil {
 	mem.Allocator_Error,
 }
 
+// The granularity at which a Binding charges its default scope when its
+// Config sets none.
+DEFAULT_CHARGE_BLOCK :: 4096
+
 Config :: struct {
 	// Zero selects the process heap. backing must provide thread-safe alloc/free
 	// and individually release valid storage. Metadata survives every allocation.
 	backing, metadata_allocator: mem.Allocator,
+	// The Binding charges its default scope in blocks of this many bytes and
+	// serves allocations from what it charged, so the scope's lock is taken
+	// once per block, not twice per allocation. Zero selects
+	// DEFAULT_CHARGE_BLOCK. See State.
+	charge_block:                u64,
 }
 
 // Copies are aliases. Retain a separate owner before publishing a Binding to
@@ -44,6 +52,9 @@ Binding :: struct {
 Stats :: struct {
 	allocations, backing_bytes, peak_backing_bytes: u64,
 	rejected, allocation_failures, metadata_bytes:  u64,
+	// Charged to the default scope beyond what the allocations hold: at most
+	// one charge block.
+	spare_bytes:                                    u64,
 	// Why the scope refused the latest rejected allocation (Limit_Exceeded,
 	// Closed, ...); .None until one is refused. mem.Allocator reports every
 	// refusal as Out_Of_Memory, so this is the reason a plain make lost.
@@ -76,6 +87,20 @@ Allocation_Info :: struct {
 	backing_bytes:   u64,
 }
 
+// A Binding's state. An allocation in the default scope is charged through
+// credit, one lease on that scope that covers every such allocation plus
+// spare bytes charged ahead. An allocation takes its cost from spare; when
+// spare is short, credit grows by whole charge blocks in one section under the
+// scope's root lock, or by just the shortfall when a block no longer fits, so
+// a limit refuses at the same byte it would if each allocation were charged
+// alone. A free gives its cost back to spare, and spare beyond one block is
+// refunded. The scope therefore sees the bytes the Binding's allocations
+// hold, rounded up by at most one charge block. An allocation in any other
+// scope (resize after a rebind) carries a lease of its own, as does one moved
+// by rebind_allocation.
+//
+// Under mu: references, credit, spare, the registry (first, registered) and
+// stats.
 State :: struct {
 	references:                  i64,
 	mu:                          sync.Mutex,
@@ -84,14 +109,23 @@ State :: struct {
 	first:                       ^Header,
 	registered:                  int,
 	stats:                       Stats,
+	credit:                      Lease,
+	spare, block:                u64,
 }
 
+// Sits immediately before the pointer the caller sees, so free and resize
+// find it in one step. The registry list serves only the lookups that take
+// an arbitrary pointer (allocation_info, query_info), which never read memory
+// before a pointer they have not found in it.
 Header :: struct {
 	previous, next:  ^Header,
+	// nil once the allocation is being freed.
 	binding:         ^State,
 	storage:         []u8,
 	data:            rawptr,
 	size, alignment: int,
+	cost:            u64,
+	// Zero when the allocation is charged through the Binding's credit.
 	lease:           Lease,
 }
 
@@ -117,6 +151,8 @@ create :: proc(scope: Scope, config: Config = {}) -> (Binding, Error) {
 
 	state.references, state.backing, state.metadata_allocator = 1, backing, metadata
 	state.default_scope = retained
+	state.block = config.charge_block
+	if state.block == 0 do state.block = DEFAULT_CHARGE_BLOCK
 	state.stats.metadata_bytes = u64(size_of(State))
 	return { state }, {}
 }
@@ -152,41 +188,89 @@ stats :: proc(source: Binding) -> Stats {
 	if source._state == nil do return {}
 	state := source._state
 	sync.lock(&state.mu); defer sync.unlock(&state.mu)
-	return state.stats
+	result := state.stats
+	result.spare_bytes = state.spare
+	return result
 }
 
 retain_state :: proc(state: ^State) -> bool {
 	sync.lock(&state.mu); defer sync.unlock(&state.mu)
-	previous := intrinsics.atomic_load(&state.references)
-	assert(previous > 0)
-	if previous == max(i64) do return false
-	_, changed := intrinsics.atomic_compare_exchange_strong(
-		&state.references,
-		previous,
-		previous + 1,
-	)
-	assert(changed) // All reference mutations use this mutex; no retry loop.
+	return retain_locked(state)
+}
+
+retain_locked :: proc(state: ^State) -> bool {
+	assert(state.references > 0)
+	if state.references == max(i64) do return false
+	state.references += 1
 	return true
 }
 
 release_state :: proc(state: ^State) {
 	sync.lock(&state.mu)
-	previous := intrinsics.atomic_load(&state.references)
-	assert(previous > 0)
-	_, changed := intrinsics.atomic_compare_exchange_strong(
-		&state.references,
-		previous,
-		previous - 1,
-	)
-	assert(changed)
+	assert(state.references > 0)
+	state.references -= 1
+	last := state.references == 0
 	sync.unlock(&state.mu)
-	if previous != 1 do return
+	if !last do return
 	assert(state.registered == 0 && state.stats.allocations == 0)
 	assert(state.stats.backing_bytes == 0)
+	assert(cost_of(state.credit).bytes == state.spare)
+	release(&state.credit)
 	scope, metadata := state.default_scope, state.metadata_allocator
 	state.default_scope = {}
 	release_scope(&scope)
 	free(state, metadata)
+}
+
+// Takes cost from spare, charging more blocks when spare is short. Under mu.
+// A closed scope refuses even when spare would cover cost, as it refuses a
+// charge.
+take_credit :: proc(state: ^State, cost: u64) -> Scope_Error {
+	if state.spare >= cost && !path_closed(state.default_scope._node) {
+		state.spare -= cost
+		return .None
+	}
+
+	need := cost - min(cost, state.spare)
+	want := need
+
+	if need <= max(u64) - (state.block - 1) {
+		want = (need + state.block - 1) / state.block * state.block
+	}
+
+	added, error := extend(&state.credit, state.default_scope, max(need, 1), max(want, 1))
+
+	if error != .None do return error
+	state.spare = state.spare + added - cost
+	return .None
+}
+
+// Gives cost back to spare and refunds what passes one block. Under mu.
+give_credit :: proc(state: ^State, cost: u64) {
+	state.spare += cost
+	if state.spare <= state.block do return
+	held := cost_of(state.credit)
+	refund := state.spare - state.block
+	refunded := replace(&state.credit, { bytes = held.bytes - refund })
+
+	// A smaller charge is always admitted, closed scope or not.
+	assert(refunded == .None)
+	state.spare = state.block
+}
+
+// The header in front of pointer when pointer is a live allocation of
+// state's; nil otherwise. pointer must come from a Binding's allocator.
+header_of :: proc(state: ^State, pointer: rawptr) -> ^Header {
+	if pointer == nil do return nil
+	header := cast(^Header)(uintptr(pointer) - size_of(Header))
+
+	if header.binding != state || header.data != pointer do return nil
+	return header
+}
+
+header_scope :: proc(state: ^State, header: ^Header) -> Scope {
+	if header.lease._node == nil do return state.default_scope
+	return scope_of(header.lease)
 }
 
 // Registry lookup never probes memory before an arbitrary/interior input pointer.
@@ -211,10 +295,10 @@ allocation_info :: proc(source: mem.Allocator, whole_base: rawptr) -> (Allocatio
 
 	if header == nil do return {}, false
 	return {
-			scope_of(header.lease),
+			header_scope(cast(^State)source.data, header),
 			header.size,
 			header.alignment,
-			cost_of(header.lease).bytes,
+			header.cost,
 		},
 		true
 }
@@ -241,12 +325,33 @@ rebind_allocation :: proc(
 	destination: Scope,
 ) -> Error {
 	if !is_managed_allocator(source) do return Allocator_Error.Invalid_Handle
-	header := find_header(cast(^State)source.data, whole_base)
+	state := cast(^State)source.data
+	header := find_header(state, whole_base)
 
 	if header == nil do return Allocator_Error.Invalid_Pointer
-	error := rebind(&header.lease, destination)
+	if header.lease._node != nil {
+		error := rebind(&header.lease, destination)
 
-	if error != .None do return error
+		if error != .None do return error
+		return {}
+	}
+
+	// Charged through credit: move its cost into a lease of its own first.
+	sync.lock(&state.mu)
+	defer sync.unlock(&state.mu)
+	own, split_error := split(&state.credit, { bytes = header.cost })
+
+	if split_error != .None do return split_error
+	error := rebind(&own, destination)
+
+	if error != .None {
+		joined := join(&state.credit, &own)
+
+		assert(joined == .None)
+		return error
+	}
+
+	header.lease = own
 	return {}
 }
 
@@ -469,7 +574,7 @@ allocator_proc :: proc(
 		)
 		return bytes, allocator_error(error)
 	case .Free:
-		header := find_header(state, old_memory)
+		header := header_of(state, old_memory)
 
 		if header == nil do return nil, .Invalid_Pointer
 		return nil, allocator_error(free_header(state, header))
@@ -486,7 +591,7 @@ allocator_proc :: proc(
 			return bytes, allocator_error(error)
 		}
 
-		header := find_header(state, old_memory)
+		header := header_of(state, old_memory)
 
 		if header == nil do return nil, .Invalid_Pointer
 		if old_size != header.size do return nil, .Invalid_Argument
@@ -572,9 +677,18 @@ allocate_in_scope :: proc(
 	cost, validation := allocation_cost(size, alignment)
 
 	if validation != nil || cost == 0 do return nil, validation
-	if !retain_state(state) do return nil, Allocator_Error.Overflow
-	lease, admission := reserve(scope, { bytes = cost })
+	credited := same_scope(scope, state.default_scope)
+	lease: Lease
+	admission: Scope_Error
+	sync.lock(&state.mu)
+	if !retain_locked(state) {
+		sync.unlock(&state.mu)
+		return nil, Allocator_Error.Overflow
+	}
 
+	if credited do admission = take_credit(state, cost)
+	sync.unlock(&state.mu)
+	if !credited do lease, admission = reserve(scope, { bytes = cost })
 	if admission != .None {
 		record_failure(state, false, admission)
 		release_state(state)
@@ -595,23 +709,24 @@ allocate_in_scope :: proc(
 		// allocator. Release every reported grant before dropping its charge.
 		if raw_data(storage) != nil do delete(storage, state.backing)
 		if ae == nil do ae = .Out_Of_Memory
-		release(&lease)
+		refund(state, &lease, cost)
 		record_failure(state, true, .None)
 		release_state(state)
 		return nil, ae
 	}
 
-	header := cast(^Header)raw_data(storage)
 	data := mem.align_forward(
 		rawptr(uintptr(raw_data(storage)) + size_of(Header)),
 		uintptr(alignment),
 	)
+	header := cast(^Header)(uintptr(data) - size_of(Header))
 	header^ = {
 		binding   = state,
 		storage   = storage,
 		data      = data,
 		size      = size,
 		alignment = alignment,
+		cost      = cost,
 		lease     = lease,
 	}
 
@@ -620,6 +735,18 @@ allocate_in_scope :: proc(
 
 	if zeroed do mem.zero_slice(result)
 	return result, {}
+}
+
+// Returns cost to credit, or releases lease when the allocation had one.
+refund :: proc(state: ^State, lease: ^Lease, cost: u64) {
+	if lease._node != nil {
+		release(lease)
+		return
+	}
+
+	sync.lock(&state.mu)
+	give_credit(state, cost)
+	sync.unlock(&state.mu)
 }
 
 register_header :: proc(state: ^State, header: ^Header, cost: u64) {
@@ -655,7 +782,7 @@ deallocate :: proc(source: Binding, whole_base: rawptr) -> Error {
 	if whole_base == nil do return {}
 	if source._state == nil do return Allocator_Error.Invalid_Handle
 	state := source._state
-	header := find_header(state, whole_base)
+	header := header_of(state, whole_base)
 
 	if header == nil do return Allocator_Error.Invalid_Pointer
 	return free_header(state, header)
@@ -663,7 +790,7 @@ deallocate :: proc(source: Binding, whole_base: rawptr) -> Error {
 
 free_header :: proc(state: ^State, header: ^Header) -> Error {
 	storage, lease := header.storage, header.lease
-	cost := cost_of(lease).bytes
+	cost := header.cost
 	unregister_header(state, header)
 	error := delete(storage, state.backing)
 
@@ -676,8 +803,9 @@ free_header :: proc(state: ^State, header: ^Header) -> Error {
 	sync.lock(&state.mu)
 	state.stats.allocations -= 1
 	state.stats.backing_bytes -= cost
+	if lease._node == nil do give_credit(state, cost)
 	sync.unlock(&state.mu)
-	release(&lease)
+	if lease._node != nil do release(&lease)
 	release_state(state)
 	return {}
 }
@@ -688,13 +816,14 @@ unregister_header :: proc(state: ^State, header: ^Header) {
 	if header.previous != nil do header.previous.next = header.next
 	else do state.first = header.next
 	if header.next != nil do header.next.previous = header.previous
-	header.previous, header.next = nil, nil
+	header.previous, header.next, header.binding = nil, nil, nil
 	state.registered -= 1
 }
 
 reregister_header :: proc(state: ^State, header: ^Header) {
 	sync.lock(&state.mu)
 	defer sync.unlock(&state.mu)
+	header.binding = state
 	header.next = state.first
 	if state.first != nil do state.first.previous = header
 	state.first = header
@@ -715,7 +844,7 @@ resize :: proc(
 		return allocate(source, size, alignment)
 	}
 
-	header := find_header(source._state, raw_data(previous))
+	header := header_of(source._state, raw_data(previous))
 
 	if header == nil do return nil, Allocator_Error.Invalid_Pointer
 	if len(previous) != header.size do return nil, Allocator_Error.Invalid_Argument
@@ -733,7 +862,7 @@ resize_header :: proc(
 
 	if validation != nil do return nil, validation
 	if size == 0 do return nil, free_header(state, header)
-	result, error := allocate_in_scope(state, scope_of(header.lease), size, alignment, zeroed)
+	result, error := allocate_in_scope(state, header_scope(state, header), size, alignment, zeroed)
 
 	if error != nil do return nil, error
 	copy(result, (cast([^]u8)header.data)[:header.size])
@@ -742,7 +871,7 @@ resize_header :: proc(
 	if freed != nil {
 		// A backing allocator that cannot release valid storage is unsuitable
 		// for transactional resize. Failure to discard this temporary is fatal.
-		temporary := find_header(state, raw_data(result))
+		temporary := header_of(state, raw_data(result))
 		assert(free_header(state, temporary) == nil)
 		return nil, freed
 	}
