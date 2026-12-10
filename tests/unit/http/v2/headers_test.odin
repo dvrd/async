@@ -1250,3 +1250,37 @@ h2_headers_name_and_value_octets :: proc(t: ^testing.T) {
 		testing.expectf(t, (error == nil) == (name_ok && value_ok), "octet %d: %v", c, error)
 	}
 }
+
+// A PUSH_PROMISE's header block is allocated at the most its fields can
+// encode into, as a HEADERS block is, not at header_block_bytes.
+@(test)
+h2_promise_block_takes_what_its_fields_need :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	a := mem.tracking_allocator(&track)
+	config := test_receive_config(.Server)
+	limits, _ := config.limits.?
+	limits.header_block_bytes, limits.header_list_bytes = 16384, 16384
+	config.limits = limits
+	c := new(Connection, a)
+	defer free(c, a)
+	assert(connection_init(c, config, {header_sections = 2}, a) == nil)
+	test_send_start(t, c, .Server)
+	test_local_ack(t, c)
+	request := []u8{0x82, 0x87, 0x84, 0x41, 12, 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 't', 'e', 's', 't'}
+	incoming: Test_Receive_Wire
+	test_receive_frame(&incoming, 1, 5, 1, request)
+	capture: Test_Receive_Capture
+	received := test_receive_drive(t, c, &capture, incoming.bytes[:incoming.n])
+	assert(received.error == nil && capture.headers == 1)
+	parent, present := stream_map_find(&c._state._streams, 1)
+	assert(present)
+	fields := test_send_fields("HEAD", "0")
+	before := track.current_memory_allocated
+	_, promised := connection_promise(c, parent, fields[:], {true, true, true}, {use_huffman = true, indexing = .Without})
+	testing.expect_value(t, promised, nil)
+	held := track.current_memory_allocated - before
+	testing.expectf(t, held < 2048, "%d octets held for one promise", held)
+	assert(connection_destroy(c) == nil)
+}

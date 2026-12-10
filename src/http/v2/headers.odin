@@ -1011,7 +1011,9 @@ promise_send :: proc(
 		id = s._streams._last_local + 2
 	}
 
-	maximum := s._config.limits.header_block_bytes
+	// As send_header_group sizes a HEADERS block: what the fields can encode
+	// into, never past header_block_bytes.
+	maximum := min(s._config.limits.header_block_bytes, send_header_block_bound(fields, options))
 	frame_max := int(s._peer.max_frame_size)
 	first := min(maximum, frame_max - 4)
 	frames := 1 + (maximum - first + frame_max - 1) / frame_max
