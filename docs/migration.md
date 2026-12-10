@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### A draining HTTP/3 listener no longer waits out the closing period of a closed connection
+
+After a graceful shutdown, an HTTP/3 connection closes without waiting for the client to acknowledge the last GOAWAY, but the listener counted those unacknowledged bytes as pending until the connection's closing period (three PTOs) ended, so `server_resume` and `h3_server_resume` returned `.Done` that much later; a peer with a long RTT stretched it past ten seconds. The listener now stops counting a connection once it closed. **Hosts check:** none; a server shut down with a zero deadline retires sooner.
+
 ### An HTTP/3 request that cannot fall back to TCP gets its whole deadline
 
 The `Client` gave HTTP/3 half of what remained of a request's deadline in every case, keeping the other half for the fallback to TCP. A request that can never fall back (a client whose `protocols` hold no TCP protocol, a method other than GET or HEAD, a body) failed with `.Deadline_Exceeded` at half the deadline its caller passed, the other half unused, though `client_exchange_begin` says the deadline bounds the whole exchange. Such a request now gets the whole deadline over HTTP/3; a GET or HEAD without a body on a client that also speaks HTTP/1.1 or HTTP/2 still gets half, and the rest is the fallback's. **Hosts check:** none; an HTTP/3-only request that used to fail at half its deadline now runs to it.

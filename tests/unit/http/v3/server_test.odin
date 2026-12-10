@@ -1470,3 +1470,35 @@ h3_passed_wall_clock_deadline_keeps_its_due_time :: proc(t: ^testing.T) {
 	testing.expect_value(t, due, now - 300_000)
 	live_release(p, slot, .Completed)
 }
+
+// A connection that closed after its graceful shutdown holds the listener no
+// longer, whatever its stream buffers still hold: the close does not wait
+// for the second GOAWAY to be acknowledged (server_shutdown_progress), and
+// once closed nothing is acknowledged. The listener used to stay pending
+// until the closing period of three PTOs ended, which a starved peer's RTT
+// samples stretched past ten seconds.
+@(test)
+listener_pending_ends_when_the_connection_closed :: proc(t: ^testing.T) {
+	state := new(Live)
+	defer free(state)
+	state.adopted = true
+	state.shutdown.local_draining = true
+	state.shutdown.sent = true
+	state.transport.initialized = true
+	state.transport.phase = .Established
+	quic.new_record(&state.transport, 3)^ = {
+		used = true,
+		id   = 3,
+		n    = 9,
+	}
+	state.conn.user = state
+	listener: Server
+	listener.peers = []^quic.Server_Conn{&state.conn}
+	testing.expect(t, listener_pending(&listener), "data not yet acknowledged on an open connection")
+
+	state.shutdown.close_started = true
+	state.transport.phase = .Draining
+	testing.expect(t, !listener_pending(&listener), "a closed connection's unacknowledged data")
+	state.transport.phase = .Closed
+	testing.expect(t, !listener_pending(&listener), "a connection past its closing period")
+}
