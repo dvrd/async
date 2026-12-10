@@ -503,6 +503,9 @@ server_async_initialization_size_and_deferred_close :: proc(t: ^testing.T) {
 			{max_owned_bytes = 1023},
 			{max_handshake_records = 65537},
 			{parameters = {next_protos = []string{"x", "x"}}},
+			// Records half set: a buffer would go back to the wrong place.
+			{records = {take = records_test_take}},
+			{records = {give = records_test_give}},
 		}) {
 		c := config
 		c.certificates = {store}

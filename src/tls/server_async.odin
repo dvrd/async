@@ -249,6 +249,7 @@ engine_server_async_server :: proc(
 	if config.max_owned_bytes > SERVER_ASYNC_MAX_OWNED_BYTES { return .Invalid_Config }
 	if config.max_handshake_records < 1 { return .Invalid_Config }
 	if config.max_handshake_records > 65536 { return .Invalid_Config }
+	if (config.records.take == nil) != (config.records.give == nil) { return .Invalid_Config }
 
 	if config.parameters.require_alpn && len(config.parameters.next_protos) == 0 {
 		return .Invalid_Config
