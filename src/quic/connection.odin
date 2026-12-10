@@ -198,6 +198,11 @@ Connection :: struct {
 	used_slots:                                  [CONNECTION_STREAMS]u8,
 	used_at:                                     [CONNECTION_STREAMS]u8,
 	used_count:                                  int,
+	// The records whose state changed in a way that may let reap release them
+	// (reap_mark), each listed once: reap looks at these, not at every record.
+	reap_slots:                                  [CONNECTION_STREAMS]u8,
+	reap_listed:                                 [CONNECTION_STREAMS]bool,
+	reap_count:                                  int,
 	pmtu:                                        Path_MTU,
 	// The datagram pump last returned is a path MTU probe.
 	output_mtu_probe:                            bool,
@@ -618,6 +623,7 @@ read :: proc(c: ^Connection, id: u64, dst: []u8) -> (int, bool, Connection_Error
 
 	if buf.recv_reset {
 		buf.reset_read = true
+		reap_mark(c, buf)
 		reap(c)
 		return 0, false, .Protocol
 	}
@@ -664,6 +670,7 @@ read :: proc(c: ^Connection, id: u64, dst: []u8) -> (int, bool, Connection_Error
 
 	if fin {
 		buf.fin_read = true
+		reap_mark(c, buf)
 		reap(c)
 	}
 
@@ -1757,30 +1764,26 @@ stream_limit_exceeded :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
 // bytes and the FIN or RESET_STREAM acknowledged, and the received end handed
 // to the application or abandoned by it with STOP_SENDING.
 reap :: proc(c: ^Connection) {
-	// Backward: releasing a record moves the last used slot into its place.
-	for k := c.used_count - 1; k >= 0; k -= 1 {
-		b := &c.bufs[c.used_slots[k]]
+	// A record compacted here is listed again behind the others and looked at
+	// once more.
+	for i := 0; i < c.reap_count; i += 1 {
+		slot := c.reap_slots[i]
+		c.reap_listed[slot] = false
+		b := &c.bufs[slot]
+
+		if !b.used {
+			continue
+		}
+
+		if b.fin && b.fin_acked && (!(b.id & 2 != 0) || b.id % 2 == u64(c.role)) {
+			compact_send(c, b)
+		}
+
+		if !reap_ready(c, b) {
+			continue
+		}
+
 		local := b.id % 2 == u64(c.role)
-		uni := b.id & 2 != 0
-
-		if !uni || local {
-			if b.fin && b.fin_acked {
-				compact_send(c, b)
-			}
-
-			if !(b.reset && b.reset_acked || b.fin && b.fin_acked && b.n == 0) {
-				continue
-			}
-		}
-
-		if !uni || !local {
-			complete := b.recv_fin && b.recv_base + u64(b.recv_n) == b.recv_final
-
-			if !(b.recv_reset && (b.reset_read || b.want_stop) ||
-				   b.recv_fin && (b.fin_read || b.want_stop && complete)) {
-				continue
-			}
-		}
 
 		// Bytes the application never read still return their connection credit.
 		if credit, _ := recovery_stream_release(&c.model, b.id); credit > 0 {
@@ -1800,6 +1803,52 @@ reap :: proc(c: ^Connection) {
 		win_clear(c, b, .Recv)
 		release_record(c, b)
 	}
+
+	c.reap_count = 0
+
+	when ODIN_TEST {
+		for slot in used_records(c) {
+			assert(!reap_ready(c, &c.bufs[slot]), "a record ready to release was not marked")
+		}
+	}
+}
+
+// Lists the record for reap: its state changed in a way that may let it be
+// released (a FIN or reset acknowledged, read or received, a STOP_SENDING
+// asked, its sent bytes compacted away).
+reap_mark :: proc(c: ^Connection, b: ^Buf) {
+	slot := buf_index(c, b)
+
+	if !c.reap_listed[slot] {
+		c.reap_listed[slot] = true
+		c.reap_slots[c.reap_count] = u8(slot)
+		c.reap_count += 1
+	}
+}
+
+// Whether the record's stream is done on every side it has: its sending part
+// acknowledged to the end or reset, its receiving part read to the end or
+// reset, or stopped once complete.
+reap_ready :: proc(c: ^Connection, b: ^Buf) -> bool {
+	local := b.id % 2 == u64(c.role)
+	uni := b.id & 2 != 0
+
+	if !uni || local {
+		if !(b.reset && b.reset_acked || b.fin && b.fin_acked && b.n == 0) {
+			return false
+		}
+	}
+
+	if !uni || !local {
+		complete := b.recv_fin && b.recv_base + u64(b.recv_n) == b.recv_final
+
+		if !(b.recv_reset && (b.reset_read || b.want_stop) ||
+			   b.recv_fin && (b.fin_read || b.want_stop && complete)) {
+			return false
+		}
+	}
+
+	return true
 }
 
 map_recovery :: proc(err: Recovery_Error) -> Connection_Error {
@@ -2408,6 +2457,7 @@ apply_parsed :: proc(c: ^Connection, level: Encryption_Level, parsed: ^Parsed) -
 			}
 
 			buf.recv_reset = true
+			reap_mark(c, buf)
 			buf.recv_reset_error = f.error
 			buf.recv_final = f.final
 			buf.recv_n = 0
@@ -3322,6 +3372,7 @@ stop_sending_with_error :: proc(c: ^Connection, id, code: u64) -> Connection_Err
 	b.want_stop = true
 	b.stop_error = code
 	c.stop_pending = true
+	reap_mark(c, b)
 	reap(c)
 	return .None
 }

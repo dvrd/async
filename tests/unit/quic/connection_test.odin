@@ -920,3 +920,41 @@ used_records_follow_claims_and_releases :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, len(used_records(c)), 8)
 }
+
+// reap looks only at the records marked since it last ran: a record done on
+// both sides is released once marked, and one not yet done is passed over and
+// may be marked again when it is. (A test build asserts that no record left
+// unmarked was ready.)
+@(test)
+reap_releases_the_marked_records_that_are_done :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+
+	for id in 0 ..< u64(100) {
+		_ = new_record(c, 4 * id)
+	}
+
+	done := find_buf(c, 8)
+	done.fin = true
+	done.fin_acked = true
+	done.recv_fin = true
+	done.fin_read = true
+	open := find_buf(c, 12)
+	open.fin = true
+	reap_mark(c, done)
+	reap_mark(c, open)
+	reap_mark(c, open)
+	testing.expect_value(t, c.reap_count, 2)
+	reap(c)
+	testing.expect(t, find_buf(c, 8) == nil, "the done record is released")
+	testing.expect(t, find_buf(c, 12) != nil, "the open one stays")
+	testing.expect_value(t, len(used_records(c)), 99)
+	testing.expect_value(t, c.reap_count, 0)
+
+	open.fin_acked = true
+	open.recv_fin = true
+	open.fin_read = true
+	reap_mark(c, open)
+	reap(c)
+	testing.expect(t, find_buf(c, 12) == nil, "marked again once done, released")
+}

@@ -302,6 +302,7 @@ compact_send :: proc(c: ^Connection, b: ^Buf) {
 	b.n -= n
 	b.sent = max(0, b.sent - n)
 	b.send_base += u64(n)
+	reap_mark(c, b)
 }
 
 receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
@@ -428,6 +429,8 @@ receive_stream :: proc(c: ^Connection, p: Parsed) -> Connection_Error {
 		b.recv_fin = true
 		b.recv_final = end
 	}
+
+	reap_mark(c, b)
 
 	return .None
 }
@@ -640,6 +643,7 @@ acknowledge_tx :: proc(c: ^Connection, p: Parsed) {
 
 				_ = recovery_stream_send_ack(&c.model, b.id, n, t.fin, t.reset)
 				compact_send(c, b)
+				reap_mark(c, b)
 			}
 
 			journal_drop(c, &t)
