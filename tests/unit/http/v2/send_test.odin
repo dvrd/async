@@ -2322,3 +2322,45 @@ h2_send_data_round_robin_across_streams :: proc(t: ^testing.T) {
 	want := []u32{1, 3, 5, 7, 3, 5, 7, 5, 7, 7}
 	testing.expectf(t, count == len(want) && slice.equal(order[:len(want)], want), "DATA order: %v", order[:min(count, len(order))])
 }
+
+// A header block is allocated at the most its fields can encode into, not at
+// header_block_bytes: a few dozen octets of headers do not take 16 KiB. A
+// block that would pass header_block_bytes is still refused.
+@(test)
+h2_send_header_block_takes_what_its_fields_need :: proc(t: ^testing.T) {
+	for huffman in ([]bool{false, true}) {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+		defer mem.tracking_allocator_destroy(&track)
+		a := mem.tracking_allocator(&track)
+		config := connection_fixture_config(.Client)
+		limits, _ := config.limits.?
+		limits.header_block_bytes, limits.header_list_bytes, limits.header_fields = 16384, 65536, 8
+		config.limits = limits
+		c := new(Connection, a)
+		defer free(c, a)
+		assert(connection_init(c, config, {}, a) == nil)
+		test_send_start(t, c, .Client)
+		fields := test_send_fields()
+		before := track.current_memory_allocated
+		_, opened := connection_open(c, fields[:], true, {use_huffman = huffman, indexing = .Incremental})
+		testing.expect_value(t, opened, nil)
+		held := track.current_memory_allocated - before
+		testing.expectf(t, held < 1024, "huffman %v: %d octets held for one header block", huffman, held)
+		tape: Test_Send_Tape
+		test_send_output(t, c, &tape)
+
+		long := make([]u8, 30000)
+		defer delete(long)
+		for &b in long {
+			b = 'a'
+		}
+		base := test_send_fields()
+		oversized: [6]hpack.Field
+		copy(oversized[:], base[:])
+		oversized[5] = {"x-long", string(long), false}
+		_, refused := connection_open(c, oversized[:], true, {use_huffman = huffman, indexing = .Without})
+		testing.expect_value(t, refused, Error(HTTP2_Error.Header_Section_Oversized))
+		assert(connection_destroy(c) == nil)
+	}
+}

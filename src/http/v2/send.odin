@@ -416,6 +416,33 @@ send_open_id :: proc(s: ^Connection_State) -> (u32, Error) {
 	return id, {}
 }
 
+// The most octets HPACK can encode fields into: each field a literal (the
+// longest representation) whose name and value carry the longest prefix and,
+// with Huffman, the longest code (30 bits an octet), after the two table size
+// updates an encoder may owe. The header block is allocated at this size, not
+// at header_block_bytes: a response's headers take tens of octets where the
+// limit is 16 KiB, all of it allocated and zeroed for each response.
+send_header_block_bound :: proc(fields: []hpack.Field, options: Send_Header_Options) -> int {
+	// An HPACK integer of 64 bits: its prefix octet and ten more.
+	INTEGER :: 11
+	bound := 2 * INTEGER
+
+	for field in fields {
+		bound += INTEGER
+		for text in ([2]string{ field.name, field.value }) {
+			n := len(text)
+
+			if options.use_huffman {
+				n = (len(text) * 30 + 7) / 8
+			}
+
+			bound += INTEGER + n
+		}
+	}
+
+	return bound
+}
+
 // All fallible effects precede encoder commit. After it returns success only
 // prevalidated map/message publication and infallible framing/moves remain.
 send_header_group :: proc(
@@ -435,7 +462,7 @@ send_header_group :: proc(
 		return {}, HTTP2_Error.Invalid_Config
 	}
 
-	maximum := s._config.limits.header_block_bytes
+	maximum := min(s._config.limits.header_block_bytes, send_header_block_bound(fields, options))
 	frames := max(1, (maximum + int(s._peer.max_frame_size) - 1) / int(s._peer.max_frame_size))
 
 	if frames > max(int) / FRAME_HEADER_SIZE || maximum > max(int) - frames * FRAME_HEADER_SIZE {
