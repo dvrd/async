@@ -30,6 +30,10 @@ UC_MAX_CLIENTS :: 4
 // CPU time over each half second of wall time), so that exchange may take
 // 22 s. A GET or HEAD a client may also send over TCP has half of its
 // deadline for HTTP/3 (client_h3_attempt_deadline): twice that, rounded up.
+// It bounds the server's TLS handshakes in these tests too (us_tls): the four
+// handshakes of server_request_peer_names_the_client_certificate, client
+// certificates included, take 0.8 s alone on one client task, and the
+// server's default ten seconds ended one with .Deadline_Exceeded there.
 UC_GUARD :: 45 * time.Second
 
 UC_Job :: struct {

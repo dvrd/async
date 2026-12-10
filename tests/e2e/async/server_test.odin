@@ -273,6 +273,9 @@ us_runtime :: proc(r: ^async.Runtime) {
 }
 
 // TLS with the HTTP/3 test certificate (synthetic.invalid), for TCP and QUIC.
+// The handshake's bound is a hang guard (UC_GUARD): the default ten seconds
+// do not hold for a client that finishes several handshakes on one starved
+// task.
 us_tls :: proc(app: ^US_App) -> async.Accept_TLS_Config {
 	if app.store == nil {
 		store, error := async.certificate_from_pem(H3E_CERT, H3E_KEY, runtime.heap_allocator())
@@ -280,7 +283,7 @@ us_tls :: proc(app: ^US_App) -> async.Accept_TLS_Config {
 		app.store = store
 	}
 
-	return {get_certificate = e2e_certificate, get_certificate_user = app.store}
+	return {get_certificate = e2e_certificate, get_certificate_user = app.store, handshake_timeout = UC_GUARD}
 }
 
 us_start :: proc(t: ^testing.T, app: ^US_App, r: ^async.Runtime, config: async.Server_Config) -> bool {
@@ -2651,7 +2654,7 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 	defer free(pool, heap)
 	assert(async.h3_pool_init(pool, {}) == nil)
 	config := async.Server_Config {
-		tls       = async.Accept_TLS_Config{certificates = {app.store}, client_auth = &auth},
+		tls       = async.Accept_TLS_Config{certificates = {app.store}, client_auth = &auth, handshake_timeout = UC_GUARD},
 		protocols = {.HTTP1, .HTTP2, .HTTP3},
 	}
 	if us_start_shared(t, app, &r, config) {
