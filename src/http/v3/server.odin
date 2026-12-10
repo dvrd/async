@@ -606,7 +606,7 @@ Live :: struct {
 	// What server_service knew after it last serviced the connection whole:
 	// bytes_in when it last sent, whether nothing in flight could make it
 	// send (live_quiet), and when its earliest timer is due (live_next_due,
-	// and live_held_due while it holds requests; transport_now). A quiet
+	// and live_held_due while it holds requests; transport_now_us). A quiet
 	// connection that took no datagram since is skipped until then, and so
 	// is one that holds requests when the application marks its changes
 	// (Live_Config.marks_changes). marked: the application changed one of
@@ -615,7 +615,7 @@ Live :: struct {
 	sent_bytes_in:                                             int,
 	quiet:                                                     bool,
 	marked:                                                    bool,
-	next_due_ms:                                               i64,
+	next_due_us:                                               i64,
 	// The glitch budget (unproductive_frames): tokens left, when it was last
 	// refilled (transport_now), and whether it was filled.
 	unproductive_left:                                         int,
@@ -3570,7 +3570,7 @@ listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bo
 		return 0, false, false
 	}
 
-	now := transport_now()
+	now := transport_now_us()
 	wall := quic.turn_clock_wall()
 	earliest := i64(max(i64))
 	held := false
@@ -3586,7 +3586,7 @@ listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bo
 			return
 		}
 
-		left := i64(time.diff(wall, at) / time.Millisecond)
+		left := i64(time.diff(wall, at) / time.Microsecond)
 		note(earliest, now + max(left, 0))
 	}
 
@@ -3608,13 +3608,13 @@ listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bo
 		// listener holding many quiet connections pays one check for each
 		// instead of a walk of its stream slots.
 		if live_service_skips(p, now) {
-			note(&earliest, p.next_due_ms)
+			note(&earliest, p.next_due_us)
 			continue
 		}
 
 		// A connection in its closing state wakes the listener when that ends.
 		if live_closing(p) {
-			if at, timer_armed := transport_timer_ms(&p.transport); timer_armed {
+			if at, timer_armed := transport_timer_us(&p.transport); timer_armed {
 				note(&earliest, at)
 			}
 
@@ -3629,9 +3629,9 @@ listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bo
 		established := p.adopted || p.early_started
 
 		if p.timeout_closing && !p.adopted {
-			note(&earliest, p.timeout_until)
+			note(&earliest, transport_us(p.timeout_until))
 			if p.timeout_sent {
-				note(&earliest, p.timeout_last_sent + 1000)
+				note(&earliest, transport_us(p.timeout_last_sent + 1000))
 			}
 		}
 
@@ -3639,32 +3639,33 @@ listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bo
 		// the socket takes it (live_send_application), so it waits on write
 		// readiness instead of a timer that is already due.
 		if established && p.pending_output.n == 0 {
-			if at, timer_armed := transport_timer_ms(&p.transport); timer_armed {
+			if at, timer_armed := transport_timer_us(&p.transport); timer_armed {
 				note(&earliest, at)
 			}
 
 		} else if !established && p.idle.initialized {
 			if at, idle_armed := quic.idle_deadline(&p.idle, 1000); idle_armed {
-				note(&earliest, at)
+				note(&earliest, transport_us(at))
 			}
 		}
 
 		// Past it, the connection is closing (timeout_until above).
 		if !p.complete && p.idle.initialized && !p.timeout_closing {
-			note(&earliest, p.handshake_deadline)
+			note(&earliest, transport_us(p.handshake_deadline))
 		}
 
 		if !p.adopted && p.validated && p.flight_at != 0 {
-			note(&earliest, p.flight_at + p.flight_pto)
+			note(&earliest, transport_us(p.flight_at + p.flight_pto))
 		}
 
 		if limit := request_idle_ms(p.config); p.adopted && limit > 0 && p.request_quiet_at != 0 {
-			note(&earliest, p.request_quiet_at + (2 * limit if p.request_idle_closing else limit))
+			quiet_until := p.request_quiet_at + (2 * limit if p.request_idle_closing else limit)
+			note(&earliest, transport_us(quiet_until))
 		}
 
 		// The second GOAWAY of a graceful shutdown (live_goaway_tick).
 		if p.shutdown.local_draining && !p.draining {
-			note(&earliest, p.shutdown.final_at)
+			note(&earliest, transport_us(p.shutdown.final_at))
 		}
 
 		if p.adopted &&
@@ -3686,7 +3687,7 @@ listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bo
 
 			if p.config.request_phases.enabled {
 				if slot.phase != .None && slot.phase != .Tunnel && slot.phase != .Terminal {
-					note(&earliest, slot.phase_until)
+					note(&earliest, transport_us(slot.phase_until))
 				}
 
 			} else if slot.opened && !slot.extended {
@@ -3700,14 +3701,14 @@ listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bo
 	}
 
 	if held {
-		note(&earliest, now + i64(LISTENER_MAX_WAIT / time.Millisecond))
+		note(&earliest, now + i64(LISTENER_MAX_WAIT / time.Microsecond))
 	}
 
 	if earliest == max(i64) {
 		return 0, false, write
 	}
 
-	return time.Duration(max(earliest - now, 0)) * time.Millisecond, true, write
+	return time.Duration(max(earliest - now, 0)) * time.Microsecond, true, write
 }
 
 // True when a new connection may be allocated. Nil admit allows it and
@@ -3761,7 +3762,7 @@ listener_release_reservation :: proc(s: ^Server, reserved: bool) {
 // handshake is served on every step, and any whose timer is due.
 server_service :: proc(s: ^quic.Listener, complete: bool) {
 	context.allocator = s.allocator
-	now := transport_now()
+	now := transport_now_us()
 
 	for &c, i in s.peers {
 		p := live_of(c)
@@ -3773,9 +3774,8 @@ server_service :: proc(s: ^quic.Listener, complete: bool) {
 		ready := complete || !p.adopted
 
 		if !p.dead && !ready {
-			now_us := transport_now_us()
-			timer := quic.connection_timer(&p.transport, now_us)
-			ready = timer.armed && timer.at <= now_us
+			at, armed := transport_timer_us(&p.transport)
+			ready = armed && at <= now
 		}
 
 		serviced := !p.dead && ready
@@ -3817,10 +3817,10 @@ server_service :: proc(s: ^quic.Listener, complete: bool) {
 		p.quiet = live_quiet(p)
 
 		if p.quiet {
-			p.next_due_ms = live_next_due(p, transport_now())
+			p.next_due_us = live_next_due(p, transport_now_us())
 		} else if serviced && p.config.marks_changes {
-			at := transport_now()
-			p.next_due_ms = min(live_next_due(p, at), live_held_due(p, at))
+			at := transport_now_us()
+			p.next_due_us = min(live_next_due(p, at), live_held_due(p, at))
 			p.marked = p.marked || live_service_unfinished(p)
 		}
 	}
@@ -3841,7 +3841,7 @@ live_service_skips :: proc(p: ^Live, now: i64) -> bool {
 		p.adopted &&
 		!p.dead &&
 		p.bytes_in == p.sent_bytes_in &&
-		now < p.next_due_ms &&
+		now < p.next_due_us &&
 		p.pending_output.n == 0 &&
 		p.control.sent >= p.control.n &&
 		p.encoder.sent >= p.encoder.n &&
@@ -3896,30 +3896,31 @@ live_quiet :: proc(p: ^Live) -> bool {
 	return p.adopted && !p.early_started && !p.dead && !live_requests_in_flight(p)
 }
 
-// When the connection's earliest timer is due (transport_now; max(i64) when
+// When the connection's earliest timer is due (transport_now_us; max(i64) when
 // none): the transport's (loss, pacing, idle and drain), the handshake
 // deadline, the no-request limit, the duration limit and the request phase
 // deadlines.
 live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 	due := max(i64)
 
-	if at, timer_armed := transport_timer_ms(&p.transport); timer_armed {
+	if at, timer_armed := transport_timer_us(&p.transport); timer_armed {
 		due = min(due, at)
 	}
 
 	if !p.complete && p.idle.initialized {
-		due = min(due, p.handshake_deadline)
+		due = min(due, transport_us(p.handshake_deadline))
 	}
 
 	if limit := request_idle_ms(p.config); limit > 0 && p.request_quiet_at != 0 {
-		due = min(due, p.request_quiet_at + (2 * limit if p.request_idle_closing else limit))
+		quiet_until := p.request_quiet_at + (2 * limit if p.request_idle_closing else limit)
+		due = min(due, transport_us(quiet_until))
 	}
 
 	if !p.duration_closing &&
 	   p.config.max_connection_duration > 0 &&
 	   p.admitted_at != (time.Time{}) {
 		left := p.config.max_connection_duration - time.diff(p.admitted_at, quic.turn_clock_wall())
-		due = min(due, now + max(i64(left / time.Millisecond), 0))
+		due = min(due, now + max(i64(left / time.Microsecond), 0))
 	}
 
 	if p.config.request_phases.enabled {
@@ -3930,7 +3931,7 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 			if slot.phase == .Tunnel { continue }
 			if slot.phase == .Terminal { continue }
 
-			due = min(due, slot.phase_until)
+			due = min(due, transport_us(slot.phase_until))
 		}
 	}
 
@@ -3943,16 +3944,16 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 // peer has not finished or its handler has not answered
 // (live_prepare_response), and the closing deadline of a tunnel whose handler
 // is done (extended_server_step). A wall-clock deadline is taken a
-// millisecond early rather than late. The tick falls on the next whole
-// LISTENER_MAX_WAIT of transport_now, so every held connection is due at
+// microsecond early rather than late. The tick falls on the next whole
+// LISTENER_MAX_WAIT of transport_now_us, so every held connection is due at
 // the same wake of the listener, not each at its own.
 live_held_due :: proc(p: ^Live, now: i64) -> i64 {
-	tick := i64(LISTENER_MAX_WAIT / time.Millisecond)
+	tick := i64(LISTENER_MAX_WAIT / time.Microsecond)
 	due := (now / tick + 1) * tick
 	wall := quic.turn_clock_wall()
 
 	at :: proc(now: i64, wall, deadline: time.Time) -> i64 {
-		return now + max(i64(time.diff(wall, deadline) / time.Millisecond), 0)
+		return now + max(i64(time.diff(wall, deadline) / time.Microsecond), 0)
 	}
 
 	for &slot in p.in_streams {

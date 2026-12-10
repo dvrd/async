@@ -154,22 +154,22 @@ client_next_wait :: proc(c: ^Client) -> (wait: time.Duration, armed, write: bool
 		return CLIENT_HANDSHAKE_WAIT, true, write
 	}
 
-	now := transport_now()
-	earliest := now + i64(CLIENT_MAX_WAIT / time.Millisecond)
+	now := transport_now_us()
+	earliest := now + i64(CLIENT_MAX_WAIT / time.Microsecond)
 
 	// A held datagram blocks the transport's timers until the socket takes it.
 	if !write {
-		if at, timer_armed := transport_timer_ms(&c.transport); timer_armed && at < earliest {
+		if at, timer_armed := transport_timer_us(&c.transport); timer_armed && at < earliest {
 			earliest = at
 		}
 	}
 
 	if c.request_queued && !c.response_ready && c.deadline != (time.Tick{}) {
-		left := i64(time.tick_diff(async.clock_tick(), c.deadline) / time.Millisecond)
+		left := i64(time.tick_diff(async.clock_tick(), c.deadline) / time.Microsecond)
 		earliest = min(earliest, now + max(left, 0))
 	}
 
-	return time.Duration(max(earliest - now, 0)) * time.Millisecond, true, write
+	return time.Duration(max(earliest - now, 0)) * time.Microsecond, true, write
 }
 
 // The final response status of the lane's request, once its head arrived.

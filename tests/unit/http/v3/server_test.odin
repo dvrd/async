@@ -806,35 +806,37 @@ h3_live_next_due_is_the_earliest_timer :: proc(t: ^testing.T) {
 	s.complete = true
 	s.config = listener_config_default()
 	s.config.request_idle_timeout = -1
-	now := transport_now()
+	now := transport_now_us()
+	ms := transport_now()
+	U :: quic.MICROS
 	transport := max(i64)
 
-	if at, armed := transport_timer_ms(&s.transport); armed {
+	if at, armed := transport_timer_us(&s.transport); armed {
 		transport = at
 	}
 
-	testing.expect(t, transport > now + 100, "the transport's own timer is far")
+	testing.expect(t, transport > now + 100 * U, "the transport's own timer is far")
 	testing.expect_value(t, live_next_due(s, now), transport)
 
 	s.complete = false
 	s.idle.initialized = true
-	s.handshake_deadline = now + 7
-	testing.expect_value(t, live_next_due(s, now), now + 7)
+	s.handshake_deadline = ms + 7
+	testing.expect_value(t, live_next_due(s, now), (ms + 7) * U)
 	s.complete = true
 	s.idle.initialized = false
 
 	s.config.request_idle_timeout = 5 * time.Millisecond
-	s.request_quiet_at = now
-	testing.expect_value(t, live_next_due(s, now), now + 5)
+	s.request_quiet_at = ms
+	testing.expect_value(t, live_next_due(s, now), (ms + 5) * U)
 	s.request_idle_closing = true
-	testing.expect_value(t, live_next_due(s, now), now + 10)
+	testing.expect_value(t, live_next_due(s, now), (ms + 10) * U)
 	s.request_idle_closing = false
 	s.config.request_idle_timeout = -1
 
 	s.config.max_connection_duration = 40 * time.Millisecond
 	s.admitted_at = time.now()
 	due := live_next_due(s, now)
-	testing.expectf(t, due > now && due <= now + 40, "the duration limit: %d after now", due - now)
+	testing.expectf(t, due > now && due <= now + 40 * U, "the duration limit: %d after now", due - now)
 	s.duration_closing = true
 	testing.expect_value(t, live_next_due(s, now), transport)
 	s.duration_closing = false
@@ -851,8 +853,8 @@ h3_live_next_due_is_the_earliest_timer :: proc(t: ^testing.T) {
 	}
 	slot := live_in_stream(s, 0)
 	slot.phase = .Header
-	slot.phase_until = now + 3
-	testing.expect_value(t, live_next_due(s, now), now + 3)
+	slot.phase_until = ms + 3
+	testing.expect_value(t, live_next_due(s, now), (ms + 3) * U)
 	slot.phase = .Tunnel
 	testing.expect_value(t, live_next_due(s, now), transport)
 	slot.phase = .Body
@@ -884,12 +886,12 @@ h3_server_service_passes_by_a_quiet_connection :: proc(t: ^testing.T) {
 
 	server_service(&s.ln, true)
 	testing.expect(t, p.quiet, "nothing in flight")
-	testing.expect(t, p.next_due_ms > transport_now(), "nothing due")
+	testing.expect(t, p.next_due_us > transport_now_us(), "nothing due")
 
 	serviced :: proc(t: ^testing.T, s: ^Server, p: ^Live, want: bool, label: string) {
-		p.next_due_ms = H3_SERVICE_FAR
+		p.next_due_us = H3_SERVICE_FAR
 		server_service(&s.ln, true)
-		testing.expectf(t, (p.next_due_ms != H3_SERVICE_FAR) == want, "%s: serviced %v", label, p.next_due_ms != H3_SERVICE_FAR)
+		testing.expectf(t, (p.next_due_us != H3_SERVICE_FAR) == want, "%s: serviced %v", label, p.next_due_us != H3_SERVICE_FAR)
 	}
 
 	serviced(t, s, p, false, "quiet")
@@ -897,9 +899,9 @@ h3_server_service_passes_by_a_quiet_connection :: proc(t: ^testing.T) {
 	serviced(t, s, p, true, "a datagram")
 	serviced(t, s, p, false, "answered by the pass that serviced it")
 
-	p.next_due_ms = transport_now()
+	p.next_due_us = transport_now_us()
 	server_service(&s.ln, true)
-	testing.expect(t, p.next_due_ms > transport_now(), "a due timer was serviced")
+	testing.expect(t, p.next_due_us > transport_now_us(), "a due timer was serviced")
 
 	p.control.n = 1
 	serviced(t, s, p, true, "control octets")
@@ -924,7 +926,7 @@ h3_server_service_passes_by_a_quiet_connection :: proc(t: ^testing.T) {
 	server_service(&s.ln, true)
 	testing.expect(t, !p.quiet, "a request is in flight")
 	p.sent_bytes_in = p.bytes_in
-	testing.expect(t, !live_service_skips(p, transport_now()), "an open request is serviced")
+	testing.expect(t, !live_service_skips(p, transport_now_us()), "an open request is serviced")
 }
 
 // listener_next_wait takes a connection server_service passes by at the due
@@ -949,11 +951,11 @@ h3_listener_next_wait_reads_a_quiet_connection_from_its_due_time :: proc(t: ^tes
 	defer ts.peers[0] = nil
 
 	server_service(&s.ln, true)
-	testing.expect(t, live_service_skips(p, transport_now()), "a quiet connection is passed by")
+	testing.expect(t, live_service_skips(p, transport_now_us()), "a quiet connection is passed by")
 
 	// A due time the connection's own timers do not hold: only the record
 	// gives it.
-	p.next_due_ms = transport_now() + 5
+	p.next_due_us = transport_now_us() + 5 * quic.MICROS
 	wait, armed, write := listener_next_wait(s)
 	testing.expectf(t, armed && !write && wait <= 5 * time.Millisecond, "the recorded due time: %v %v %v", wait, armed, write)
 
@@ -986,10 +988,10 @@ held_live_open :: proc(t: ^testing.T, s: ^Server, ts: ^Test_Server) -> (^Live, ^
 // Whether one server_service pass at the end of a turn serviced p: only a
 // serviced connection records a new due time.
 held_serviced :: proc(s: ^Server, p: ^Live) -> bool {
-	p.next_due_ms = H3_SERVICE_FAR
+	p.next_due_us = H3_SERVICE_FAR
 	server_service(&s.ln, true)
 
-	return p.next_due_ms != H3_SERVICE_FAR
+	return p.next_due_us != H3_SERVICE_FAR
 }
 
 // A connection holding a request is passed by while nothing about it
@@ -1016,11 +1018,11 @@ h3_server_service_passes_by_a_held_connection :: proc(t: ^testing.T) {
 
 	// The due time server_service recorded.
 	server_service(&s.ln, true)
-	p.next_due_ms = transport_now()
-	testing.expect(t, !live_service_skips(p, transport_now()), "a due timer")
+	p.next_due_us = transport_now_us()
+	testing.expect(t, !live_service_skips(p, transport_now_us()), "a due timer")
 	server_service(&s.ln, true)
-	testing.expect(t, p.next_due_ms > transport_now(), "the due timer was serviced")
-	testing.expect(t, live_service_skips(p, transport_now()), "and then passed by")
+	testing.expect(t, p.next_due_us > transport_now_us(), "the due timer was serviced")
+	testing.expect(t, live_service_skips(p, transport_now_us()), "and then passed by")
 
 	listener_mark(s, p.serial)
 	testing.expect(t, held_serviced(s, p), "its mark")
@@ -1034,14 +1036,14 @@ h3_server_service_passes_by_a_held_connection :: proc(t: ^testing.T) {
 	// A mark made while the connection is not serviced (a turn's earlier
 	// step, its socket not yet empty) waits for the step that services it.
 	listener_mark(s, p.serial)
-	p.next_due_ms = H3_SERVICE_FAR
+	p.next_due_us = H3_SERVICE_FAR
 	server_service(&s.ln, false)
 	testing.expect(t, p.marked, "kept while not serviced")
 
 	p.config.marks_changes = false
-	testing.expect(t, !live_service_skips(p, transport_now()), "an application that waits to be polled")
+	testing.expect(t, !live_service_skips(p, transport_now_us()), "an application that waits to be polled")
 	server_service(&s.ln, true)
-	testing.expect(t, !live_service_skips(p, transport_now()), "on every pass")
+	testing.expect(t, !live_service_skips(p, transport_now_us()), "on every pass")
 	p.config.marks_changes = true
 	testing.expect(t, !held_serviced(s, p), "marks again")
 
@@ -1070,20 +1072,20 @@ h3_live_held_due_counts_every_held_timer :: proc(t: ^testing.T) {
 		}
 	}
 	p.config = listener_config_default()
-	now := i64(1_000_250)
-	tick := i64(1_001_000)
+	now := i64(1_000_000_250)
+	tick := i64(1_001_000_000)
 	testing.expect_value(t, live_held_due(p, now), tick)
 
 	slot := live_in_stream(p, 0)
 	slot.opened = true
 	slot.request.deadline = time.time_add(time.now(), 300 * time.Millisecond)
-	testing.expectf(t, live_held_due(p, now) <= now + 300, "a request not finished: %d", live_held_due(p, now) - now)
+	testing.expectf(t, live_held_due(p, now) <= now + 300_000, "a request not finished: %d", live_held_due(p, now) - now)
 	slot.discard = true
 	testing.expect_value(t, live_held_due(p, now), tick)
 	slot.discard = false
 
 	slot.dispatched = true
-	testing.expect(t, live_held_due(p, now) <= now + 300, "a request not answered")
+	testing.expect(t, live_held_due(p, now) <= now + 300_000, "a request not answered")
 	slot.ready = true
 	testing.expect_value(t, live_held_due(p, now), tick)
 	slot.ready = false
@@ -1111,7 +1113,7 @@ h3_live_held_due_counts_every_held_timer :: proc(t: ^testing.T) {
 	tunnel.connect.closing_deadline = time.time_add(time.now(), 300 * time.Millisecond)
 	testing.expect_value(t, live_held_due(p, now), tick)
 	tunnel.connect.app_done = true
-	testing.expect(t, live_held_due(p, now) <= now + 300, "a done tunnel closing")
+	testing.expect(t, live_held_due(p, now) <= now + 300_000, "a done tunnel closing")
 }
 
 // A service that leaves work only another pass takes up marks the
@@ -1187,16 +1189,16 @@ h3_listener_next_wait_reads_a_held_connection_from_its_due_time :: proc(t: ^test
 
 	p.bytes_in += 100
 	server_service(&s.ln, true)
-	testing.expect(t, live_service_skips(p, transport_now()), "a held connection is passed by")
+	testing.expect(t, live_service_skips(p, transport_now_us()), "a held connection is passed by")
 	wait, armed, _ := listener_next_wait(s)
 	testing.expectf(t, armed && wait <= LISTENER_MAX_WAIT, "the response tick at the latest: %v %v", wait, armed)
 
-	p.next_due_ms = transport_now() + 5
+	p.next_due_us = transport_now_us() + 5 * quic.MICROS
 	wait, armed, _ = listener_next_wait(s)
 	testing.expectf(t, armed && wait <= 5 * time.Millisecond, "the recorded due time: %v %v", wait, armed)
 
 	listener_mark(s, p.serial)
-	testing.expect(t, !live_service_skips(p, transport_now()), "marked")
+	testing.expect(t, !live_service_skips(p, transport_now_us()), "marked")
 }
 
 // Within a burst (a pass that is not complete) an established connection
@@ -1219,13 +1221,13 @@ h3_server_service_within_a_burst_takes_only_what_is_due :: proc(t: ^testing.T) {
 	ts.peers[0] = &established.conn
 	defer ts.peers[0] = nil
 
-	established.next_due_ms = H3_SERVICE_FAR
+	established.next_due_us = H3_SERVICE_FAR
 	established.bytes_in += 100
 	server_service(&s.ln, false)
-	testing.expect(t, established.next_due_ms == H3_SERVICE_FAR, "left to the complete pass")
+	testing.expect(t, established.next_due_us == H3_SERVICE_FAR, "left to the complete pass")
 	testing.expect(t, established.sent_bytes_in != established.bytes_in, "its datagram not answered yet")
 	server_service(&s.ln, true)
-	testing.expect(t, established.next_due_ms != H3_SERVICE_FAR, "the complete pass services it")
+	testing.expect(t, established.next_due_us != H3_SERVICE_FAR, "the complete pass services it")
 	testing.expect_value(t, established.sent_bytes_in, established.bytes_in)
 }
 
@@ -1297,4 +1299,78 @@ h3_finished_request_storage_serves_the_next_request :: proc(t: ^testing.T) {
 	live_slot_clear(s, next)
 	live_spares_free(s)
 	testing.expect(t, s.spares.bufs_n == 0 && s.spares.bufs[0] == nil)
+}
+
+// Paces m for 1 ms of the turn clock at a 100 us RTT and a window of one
+// datagram, waking only when wait_of says, as a listener or lane with no ACK to
+// wake it would, and returns the datagrams it sent. The pacer releases one
+// every 80 us (4/5 of the RTT for the window), 12 in the millisecond; woken
+// only at whole milliseconds it would send 1.
+pace_one_millisecond :: proc(
+	t: ^testing.T,
+	m: ^quic.Recovery,
+	wait_of: proc(user: rawptr) -> (time.Duration, bool),
+	user: rawptr,
+) -> int {
+	outer_tick, outer_wall := quic.turn_begin()
+	defer quic.turn_end(outer_tick, outer_wall)
+	start := quic.turn_clock_tick()
+	m.smoothed_rtt = 100
+	m.congestion_window = m.max_datagram_size
+	m.pacer_tokens = 0
+	m.pacer_at = transport_now_us()
+	m.pacer_blocked = true
+	sent := 0
+	elapsed: time.Duration
+
+	for elapsed < time.Millisecond {
+		quic.turn_end(time.tick_add(start, elapsed), outer_wall)
+		quic.pacer_refill(m, transport_now_us())
+
+		for m.pacer_tokens >= m.max_datagram_size {
+			m.pacer_tokens -= m.max_datagram_size
+			sent += 1
+		}
+
+		m.pacer_blocked = true
+		wait, armed := wait_of(user)
+
+		if !testing.expectf(t, armed && wait > 0 && wait < time.Millisecond, "woken after %v", wait) {
+			return sent
+		}
+
+		elapsed += wait
+	}
+
+	return sent
+}
+
+// A connection held only by its pacer, at a 100 us RTT and with no ACK coming
+// to wake the listener, is woken when the pacer releases its next datagram
+// within the millisecond, so it sends at its pacing rate.
+@(test)
+h3_listener_wakes_a_paced_connection_within_the_millisecond :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	ts := test_server_open()
+	defer test_server_close(ts)
+	s := &ts.server
+	s.have_socket = true
+	p := new(Live)
+	defer free(p)
+	pair := open_live_pair(t, p)
+	defer close_live_pair(pair)
+	p.adopted = true
+	p.complete = true
+	p.have_peer = true
+	p.config = s.config
+	ts.peers[0] = &p.conn
+	defer ts.peers[0] = nil
+
+	wait_of :: proc(user: rawptr) -> (time.Duration, bool) {
+		wait, armed, _ := listener_next_wait((^Server)(user))
+		return wait, armed
+	}
+
+	sent := pace_one_millisecond(t, &p.transport.model, wait_of, s)
+	testing.expectf(t, sent >= 12, "sent %d datagrams in 1 ms, want 12", sent)
 }

@@ -343,11 +343,23 @@ transport_ms :: proc(at_us: i64) -> i64 {
 	return (max(at_us, 0) + quic.MICROS - 1) / quic.MICROS
 }
 
-// The connection's earliest timer on transport_now's clock.
-transport_timer_ms :: proc(c: ^quic.Connection) -> (at: i64, armed: bool) {
+// A time of transport_now's clock on a connection's (transport_now_us);
+// max(i64) stays max(i64), the time that never comes.
+transport_us :: proc(at_ms: i64) -> i64 {
+	if at_ms > max(i64) / quic.MICROS {
+		return max(i64)
+	}
+
+	return at_ms * quic.MICROS
+}
+
+// The connection's earliest timer, on transport_now_us's clock: a pacer that
+// releases its next datagram within the millisecond is woken then, not at the
+// next whole millisecond.
+transport_timer_us :: proc(c: ^quic.Connection) -> (at: i64, armed: bool) {
 	timer := quic.connection_timer(c, transport_now_us())
 
-	return transport_ms(timer.at), timer.armed
+	return timer.at, timer.armed
 }
 
 live_adopt :: proc(s: ^Live) -> bool {

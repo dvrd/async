@@ -574,3 +574,26 @@ client_due_reads_the_monotonic_deadline :: proc(t: ^testing.T) {
 	c.deadline = {}
 	testing.expect(t, client_due(c))
 }
+
+// A lane held only by its pacer, at a 100 us RTT and with no ACK coming to wake
+// it, sleeps until the pacer releases its next datagram within the
+// millisecond, so it sends at its pacing rate (pace_one_millisecond).
+@(test)
+client_next_wait_wakes_a_paced_lane_within_the_millisecond :: proc(t: ^testing.T) {
+	c := new(Client)
+	defer free(c)
+	c.have_socket = true
+	c.adopted = true
+	c.transport.initialized = true
+	c.transport.phase = .Established
+	c.transport.model.initialized = true
+	c.transport.model.max_datagram_size = 1200
+
+	wait_of :: proc(user: rawptr) -> (time.Duration, bool) {
+		wait, armed, _ := client_next_wait((^Client)(user))
+		return wait, armed
+	}
+
+	sent := pace_one_millisecond(t, &c.transport.model, wait_of, c)
+	testing.expectf(t, sent >= 12, "sent %d datagrams in 1 ms, want 12", sent)
+}
