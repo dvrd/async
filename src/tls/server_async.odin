@@ -150,12 +150,11 @@ Server_Async_Conn :: struct {
 	_rx_header:                                  [5]u8,
 	_rx_header_used, _rx_used, _rx_expected:     int,
 	_rx_into_header:                             bool,
-	// An established connection reads what the socket holds into _rx_ahead
-	// (server_async_receive_record), and the records take their octets from
-	// [_rx_ahead_at, _rx_ahead_end) without a read each.
-	_rx_ahead:                                   []u8,
-	_rx_ahead_at, _rx_ahead_end:                 int,
-	_rx_into_ahead:                              bool,
+	// The octets the pending read asked for. An established connection
+	// reads a record's body into the rest of _rx_wire, past the record: the
+	// records that came with it (_rx_used past _rx_expected) stay there,
+	// moved to its start, once it is consumed (server_async_record_consumed).
+	_rx_asked:                                   int,
 	// A handshake read completed past the handshake deadline with fewer
 	// octets than it asked for: the socket held no more, so the handshake
 	// would now wait on the client (server_async_receive_record).
@@ -884,8 +883,6 @@ server_async_cleanup :: proc(s: ^Server_Async_Conn) {
 	server_async_free(s, &s._key_grant, align_of(Server_Async_Keys))
 	// What a failed record left in any of them is unknown: each is zeroed.
 	server_async_record_give(s, &s._rx_wire, SERVER_ASYNC_BATCH_BYTES)
-	server_async_record_give(s, &s._rx_ahead, 0)
-	s._rx_ahead_at, s._rx_ahead_end = 0, 0
 	server_async_record_give(s, &s._rx_plain, SERVER_ASYNC_BATCH_BYTES)
 	s._plain_dirty = 0
 	server_async_record_give(s, &s._tx_wire, SERVER_ASYNC_BATCH_BYTES)
@@ -1366,20 +1363,13 @@ server_async_skip_early :: proc(s: ^Server_Async_Conn, header: Record_Header) ->
 
 server_async_receive_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Server_Async_Conn)op.user_data
-	remaining := 5 - s._rx_header_used if s._rx_into_header else s._rx_expected - s._rx_used
-
-	if s._rx_into_ahead {
-		remaining = len(s._rx_ahead)
-	}
-
+	remaining := s._rx_asked
 	n := op.result.count
 
 	if n < 0 || n > remaining {
 		s._rx_error = net.Connection_Error.Invalid_Count
 	} else {
-		if s._rx_into_ahead {
-			s._rx_ahead_at, s._rx_ahead_end = 0, n
-		} else if s._rx_into_header {
+		if s._rx_into_header {
 			s._rx_header_used += n
 		} else {
 			s._rx_used += n
@@ -1438,7 +1428,11 @@ server_async_receive_record :: proc(
 		return {}, false
 	}
 
-	server_async_receive_ahead(s)
+	if s._rx_header_used < 5 && s._rx_used > s._rx_header_used {
+		// The next record's header, among the octets the last read took.
+		n := copy(s._rx_header[s._rx_header_used:], s._rx_wire[s._rx_header_used:s._rx_used])
+		s._rx_header_used += n
+	}
 
 	if s._rx_header_used == 5 && s._rx_expected == 0 {
 		h, e := record_header_decode(s._rx_header)
@@ -1491,12 +1485,11 @@ server_async_receive_record :: proc(
 		}
 
 		copy(s._rx_wire, s._rx_header[:])
-		s._rx_used = 5
+		s._rx_used = max(s._rx_used, 5)
 		s._rx_expected = 5 + int(h.length)
-		server_async_receive_ahead(s)
 	}
 
-	if s._rx_expected != 0 && s._rx_used == s._rx_expected {
+	if s._rx_expected != 0 && s._rx_used >= s._rx_expected {
 		h, _ := record_header_decode(s._rx_header)
 		// Complete authenticated records win transient cancellation/deadline
 		// races. Other trailing transport errors stay visible at the next read.
@@ -1543,19 +1536,16 @@ server_async_receive_record :: proc(
 
 	if !s._rx_into_header {
 		dst = s._rx_wire[s._rx_used:s._rx_expected]
+		// An established connection reads what the socket holds, up to
+		// the record buffer, as rustls' deframer does: the records that came
+		// with this one need no read each. The header came first, alone, so
+		// a connection that waits for a record holds no buffer.
+		if s._phase == .Established {
+			dst = s._rx_wire[s._rx_used:]
+		}
 	}
 
-	// An established connection reads what the socket holds, as rustls'
-	// deframer does, so the records that came together need no read each.
-	// Without room for the buffer it reads the record's octets alone.
-	assert(s._rx_ahead_at == s._rx_ahead_end)
-	s._rx_into_ahead =
-		s._phase == .Established &&
-		server_async_record_try(s, &s._rx_ahead, SERVER_ASYNC_RECORD_BYTES)
-	if s._rx_into_ahead {
-		dst = s._rx_ahead
-	}
-
+	s._rx_asked = len(dst)
 	e := net.async_read(s._transport, &s._rx, dst, deadline_tick(deadline))
 
 	if e != nil {
@@ -1566,42 +1556,16 @@ server_async_receive_record :: proc(
 	return {}, false
 }
 
-// Moves the octets read ahead into the header or the record that waits for
-// them, and gives the buffer back once it is empty: it holds ciphertext only.
-server_async_receive_ahead :: proc(s: ^Server_Async_Conn) {
-	if s._rx_ahead_at == s._rx_ahead_end {
-		return
-	}
-
-	ahead := s._rx_ahead[s._rx_ahead_at:s._rx_ahead_end]
-	n := 0
-
-	if s._rx_header_used < 5 {
-		n = copy(s._rx_header[s._rx_header_used:], ahead)
-		s._rx_header_used += n
-	} else if s._rx_expected != 0 {
-		n = copy(s._rx_wire[s._rx_used:s._rx_expected], ahead)
-		s._rx_used += n
-	}
-
-	s._rx_ahead_at += n
-	if s._rx_ahead_at == s._rx_ahead_end {
-		s._rx_ahead_at, s._rx_ahead_end = 0, 0
-		server_async_record_give(s, &s._rx_ahead, 0)
-	}
-}
-
-// Whether the octets read ahead hold a whole record, the next one to be
-// received: it is opened without a read.
+// Whether the octets the last read took past a record hold the next whole
+// record: it is opened without a read.
 server_async_ahead_complete :: proc(s: ^Server_Async_Conn) -> bool {
-	if s._rx_header_used != 0 || s._rx_ahead_end - s._rx_ahead_at < 5 {
+	if s._rx_expected != 0 || s._rx_used < 5 {
 		return false
 	}
 
-	ahead := s._rx_ahead[s._rx_ahead_at:s._rx_ahead_end]
-	length := int(ahead[3]) << 8 | int(ahead[4])
+	length := int(s._rx_wire[3]) << 8 | int(s._rx_wire[4])
 
-	return len(ahead) >= 5 + length
+	return s._rx_used >= 5 + length
 }
 
 // release: the buffers go back to the thread's spares (an established
@@ -1613,15 +1577,30 @@ server_async_record_consumed :: proc(s: ^Server_Async_Conn, keep_plain := false,
 		s._stats.read_records += 1
 	}
 
-	if release {
-		// Ciphertext only: its plaintext was opened into _rx_plain.
-		server_async_record_give(s, &s._rx_wire, 0)
-	} else if len(s._rx_wire) > 0 {
-		crypto.zero_explicit(raw_data(s._rx_wire), len(s._rx_wire))
+	// What the read took past the record: the next records' octets. A whole
+	// header's worth moves to the buffer's start and keeps it; less moves to
+	// the header, and the buffer goes as for none.
+	next := max(0, s._rx_used - s._rx_expected)
+	crypto.zero_explicit(&s._rx_header, size_of(s._rx_header))
+	s._rx_header_used, s._rx_expected = 0, 0
+
+	if next >= 5 {
+		end := s._rx_used
+		copy(s._rx_wire, s._rx_wire[end - next:end])
+		crypto.zero_explicit(raw_data(s._rx_wire[next:]), end - next)
+		s._rx_used = next
+	} else {
+		s._rx_header_used = copy(s._rx_header[:], s._rx_wire[s._rx_used - next:s._rx_used])
+		s._rx_used = 0
+
+		if release {
+			// Ciphertext only: its plaintext was opened into _rx_plain.
+			server_async_record_give(s, &s._rx_wire, 0)
+		} else if len(s._rx_wire) > 0 {
+			crypto.zero_explicit(raw_data(s._rx_wire), len(s._rx_wire))
+		}
 	}
 
-	crypto.zero_explicit(&s._rx_header, size_of(s._rx_header))
-	s._rx_header_used, s._rx_used, s._rx_expected = 0, 0, 0
 	if !keep_plain {
 		server_async_plain_consumed(s, release)
 	}

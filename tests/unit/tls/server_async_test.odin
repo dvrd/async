@@ -2411,8 +2411,8 @@ server_async_batch_stops_at_the_rekey_bound :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// The records that came together are read at once: one transport read takes
-// what the socket holds, and one read of the connection returns the
+// The records that came together are read at once: after the first header,
+// one transport read takes what the socket holds, and one read of the connection returns the
 // plaintext of every whole record among it that fits, as rustls' reader
 // decrypts every whole record it holds. A record cut short waits for its
 // rest.
@@ -2439,7 +2439,8 @@ server_async_reads_the_records_that_came_together_at_once :: proc(t: ^testing.T)
 	testing.expect_value(t, r.calls, 1)
 	testing.expect_value(t, r.error, nil)
 	testing.expect_value(t, string(buffer[:r.count]), "\x01\x02\x03\x04\x05\x06")
-	testing.expect_value(t, stream.reads - before, 1)
+	// The first record's header alone, then the rest of what came.
+	testing.expect_value(t, stream.reads - before, 2)
 
 	// A short read stops at what fits; the rest comes with the next one.
 	small: [2]u8
@@ -2486,5 +2487,77 @@ server_async_data_before_a_fatal_alert_reaches_the_reader :: proc(t: ^testing.T)
 		testing.expect(t, r.error != nil, "the next read reports the alert")
 	}
 	testing.expect_value(t, s._detail, Error(peer_alert_error(2, 40)))
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// A connection that waits for a record holds no record buffer: the header is
+// read alone, and the read ahead starts only once it came. A read that times
+// out leaves none held either.
+@(test)
+server_async_idle_read_holds_no_record_buffer :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	tcp_test_establish(t, &s, &stream, &a, store)
+	live := s._stats.live_bytes
+
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [16]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 0)
+	testing.expect_value(t, s._stats.live_bytes, live)
+
+	stream.read_error = net.TCP_Recv_Error.Timeout
+	tcp_test_wake(&stream)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, net.Network_Error(net.TCP_Recv_Error.Timeout))
+	testing.expect_value(t, s._stats.live_bytes, live)
+	stream.read_error = {}
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// Reading ahead takes no buffer beyond the ones a record always took (its
+// ciphertext and its plaintext): a max_owned_bytes that fits exactly those
+// still serves two records that came in one read.
+@(test)
+server_async_read_ahead_fits_the_records_own_buffers :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	// Room for a record's ciphertext and plaintext buffers (the one it does
+	// not hold yet), and no more.
+	room := SERVER_ASYNC_RECORD_BYTES
+	if len(s._rx_plain) == 0 {
+		room += SERVER_ASYNC_RECORD_BYTES
+	}
+	if len(s._rx_wire) != 0 {
+		room -= SERVER_ASYNC_RECORD_BYTES
+	}
+	s._config.max_owned_bytes = s._stats.live_bytes + room
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [16]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_run(&stream)
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{1, 2})
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{3})
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, nil)
+	testing.expect_value(t, string(buffer[:r.count]), "\x01\x02\x03")
 	tcp_test_close(t, &s, &stream, &a)
 }
