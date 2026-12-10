@@ -38,7 +38,7 @@ main :: proc() {
 	c := pool.slots[0].client
 	assert(c != nil && c.transport.seen_done && c.transport.migration.declined_preferred.used)
 	for entry in c.transport.migration.peer {assert(!entry.used || entry.sequence != 1)}
-	clock := i64(time.tick_diff({}, time.tick_now())) / i64(time.Millisecond)
+	clock := http3.transport_now_us()
 	assert(quic.migrate(&c.transport, clock, candidate) == .None)
 	second := http3.pool_exchange_request(
 		&pool,

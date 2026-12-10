@@ -586,7 +586,7 @@ client_transmit_owned :: proc(c: ^Client, flight: ^Client_Flight) -> bool {
 	quic.idle_sent(&c.idle, flight.sent_at_ms, eliciting)
 
 	if c.early_started {
-		quic.idle_sent(&c.transport.idle, flight.sent_at_ms, eliciting)
+		quic.idle_sent(&c.transport.idle, transport_now_us(), eliciting)
 	}
 
 	handshake_ecn_sent(&c.handshake_ecn, flight.level, flight.pn, mark)
@@ -1216,7 +1216,7 @@ udp_flush :: proc(socket: net.UDP_Socket, pending: ^Pending_Datagram) -> bool {
 	}
 
 	if pending.transport != nil {
-		quic.output_sent(pending.transport, transport_now(), pending.eliciting)
+		quic.output_sent(pending.transport, transport_now_us(), pending.eliciting)
 	}
 
 	pending.n = 0
@@ -1352,7 +1352,7 @@ client_migrate :: proc(c: ^Client) -> Client_Error {
 
 	capable := net.udp_enable_ecn(socket, family)
 
-	if e := quic.migrate(&c.transport, transport_now(), c.peer); e != .None {
+	if e := quic.migrate(&c.transport, transport_now_us(), c.peer); e != .None {
 		return .Invalid_Request
 	}
 
@@ -1362,7 +1362,7 @@ client_migrate :: proc(c: ^Client) -> Client_Error {
 	success = true
 
 	if !capable {
-		quic.ecn_enable(&c.transport, false, transport_now())
+		quic.ecn_enable(&c.transport, false, transport_now_us())
 	}
 
 	return .None
@@ -1442,7 +1442,7 @@ client_timing_tick :: proc(c: ^Client) -> bool {
 	}
 
 	if c.adopted || c.early_started {
-		c.last_timing = quic.timing_stats(&c.transport, now)
+		c.last_timing = quic.timing_stats(&c.transport, transport_now_us())
 	} else {
 		c.last_timing = {
 			negotiated_timeout_ms = quic.idle_negotiated(&c.idle),
@@ -1469,7 +1469,7 @@ idle_expired :: proc(
 	now: i64,
 ) -> bool {
 	if established {
-		return quic.idle_tick(transport, now)
+		return quic.idle_tick(transport, now * quic.MICROS)
 	}
 
 	return quic.idle_expired(idle, 1000, now)
@@ -1477,7 +1477,7 @@ idle_expired :: proc(
 
 client_timing_adopt :: proc(c: ^Client) -> bool {
 	if c.transport.idle.initialized {
-		c.idle.last_activity = c.transport.idle.last_activity
+		c.idle.last_activity = quic.idle_rescaled(c.transport.idle, 1).last_activity
 		c.idle.sent_after_receive = c.transport.idle.sent_after_receive
 	}
 
@@ -1518,7 +1518,7 @@ live_timing_tick :: proc(s: ^Live) -> bool {
 
 	if s.timeout_closing {
 		if s.adopted {
-			if quic.drain_complete(&s.transport, now) {
+			if quic.drain_complete(&s.transport, transport_now_us()) {
 				die(s, "deadline")
 				live_close(s)
 				return false
@@ -1642,7 +1642,7 @@ live_request_idle_tick :: proc(s: ^Live, now: i64) -> bool {
 
 live_timing_adopt :: proc(s: ^Live) -> bool {
 	if s.transport.idle.initialized {
-		s.idle.last_activity = s.transport.idle.last_activity
+		s.idle.last_activity = quic.idle_rescaled(s.transport.idle, 1).last_activity
 		s.idle.sent_after_receive = s.transport.idle.sent_after_receive
 	}
 
@@ -1700,7 +1700,7 @@ live_deadline_send :: proc(s: ^Live) {
 			&s.transport,
 			s.migration_ready,
 			s.peer,
-			transport_now(),
+			transport_now_us(),
 			packet[:],
 		)
 
@@ -2511,7 +2511,7 @@ client_early_drive :: proc(c: ^Client) -> bool {
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 
 	if c.pending_output.n == 0 {
-		now := transport_now()
+		now := transport_now_us()
 		timer := quic.connection_timer(&c.transport, now)
 
 		if timer.armed && timer.at <= now {
@@ -2544,7 +2544,7 @@ client_early_drive :: proc(c: ^Client) -> bool {
 			break
 		}
 
-		n, e := quic.pump(&c.transport, transport_now(), packet[:])
+		n, e := quic.pump(&c.transport, transport_now_us(), packet[:])
 
 		if transport_output_wait(e) {
 			break
@@ -2579,7 +2579,7 @@ client_early_confirm :: proc(c: ^Client) -> bool {
 		&c.hs,
 		client_early_config(c),
 		c.hs.early_accepted,
-		transport_now(),
+		transport_now_us(),
 	);
 	   e != .None {
 		return client_fail(c, .Protocol, "early confirmation")
@@ -2613,7 +2613,7 @@ client_early_confirm :: proc(c: ^Client) -> bool {
 		return false
 	}
 
-	quic.ecn_enable(&c.transport, c.request.ecn && c.ecn_capable, transport_now())
+	quic.ecn_enable(&c.transport, c.request.ecn && c.ecn_capable, transport_now_us())
 	handshake_ecn_adopt(&c.handshake_ecn, &c.transport)
 
 	return true

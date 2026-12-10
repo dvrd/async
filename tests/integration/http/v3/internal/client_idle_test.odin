@@ -92,7 +92,7 @@ idle_server_run :: proc(s: ^Idle_Server) {
 		if s.keep_open {
 			for p in s.listener.peers {
 				if p != nil && p.adopted {
-					p.transport.idle.last_activity = transport_now()
+					p.transport.idle.last_activity = transport_now_us()
 				}
 			}
 		}
@@ -271,7 +271,7 @@ h3_client_stays_alive_on_server_pings_past_the_idle_timeout :: proc(t: ^testing.
 		if !c.adopted || sync.atomic_load(&w.server.release) {
 			return
 		}
-		timing := quic.timing_stats(&c.transport, transport_now())
+		timing := quic.timing_stats(&c.transport, transport_now_us())
 		w.longest = max(w.longest, time.Duration(timing.effective_timeout_ms) * time.Millisecond)
 		waited := time.tick_since(w.started)
 		if waited > w.longest + CLIENT_IDLE && sync.atomic_load(&w.server.pings) >= 5 {
@@ -295,8 +295,8 @@ h3_client_stays_alive_on_server_pings_past_the_idle_timeout :: proc(t: ^testing.
 	// request picks it: quiet for the negotiated 400 ms less one PTO
 	// (client_idle_stale), which a loaded host's PTO can make at once.
 	lane := pool.slots[0].client
-	quiet_ms := transport_now() - lane.transport.idle.last_activity
-	pto_ms := quic.recovery_base_pto(&lane.transport.model)
+	quiet_ms := (transport_now_us() - lane.transport.idle.last_activity) / quic.MICROS
+	pto_ms := quic.recovery_base_pto(&lane.transport.model) / quic.MICROS
 	next, _ := idle_nb_exchange(pool, port, &roots, "/probe")
 	defer free(next)
 	testing.expectf(t, next.error == .None && next.status == 200, "next: error=%v", next.error)
@@ -338,7 +338,7 @@ idle_stall_waiting :: proc(c: ^Client, data: rawptr) {
 	if !w.server.freeze && sync.atomic_load(&w.server.pings) < 1 {
 		return
 	}
-	timing := quic.timing_stats(&c.transport, transport_now())
+	timing := quic.timing_stats(&c.transport, transport_now_us())
 	w.period = time.Duration(timing.effective_timeout_ms) * time.Millisecond
 	w.held = true
 	if w.server.freeze {

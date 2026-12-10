@@ -9,14 +9,14 @@ import "core:testing"
 @(test)
 ack_frame_carries_the_ack_delay :: proc(t: ^testing.T) {
 	frame: [32]u8
-	n, ok := encode_ack(frame[:], 0, 900, 880, ack_delay_field(12))
+	n, ok := encode_ack(frame[:], 0, 900, 880, ack_delay_field(12 * MICROS))
 	testing.expect(t, ok)
 	parsed, pok := parse_frames(frame[:n])
 	testing.expect(t, pok && parsed.ack)
 	testing.expect_value(t, parsed.ack_largest, u64(900))
 	testing.expect_value(t, parsed.ack_smallest, u64(880))
 	testing.expect_value(t, parsed.ack_delay, u64(1500))
-	testing.expect_value(t, ack_delay_ms(parsed.ack_delay, K_ACK_DELAY_EXPONENT), i64(12))
+	testing.expect_value(t, ack_delay_micros(parsed.ack_delay, K_ACK_DELAY_EXPONENT), 12 * MICROS)
 
 	n, ok = encode_ack(frame[:], 0, 7, 7)
 	testing.expect(t, ok)
@@ -59,9 +59,9 @@ ack_frame_carries_further_ranges :: proc(t: ^testing.T) {
 @(test)
 every_ack_frame_of_a_packet_is_kept :: proc(t: ^testing.T) {
 	payload: [128]u8
-	n, ok := encode_ack(payload[:], 0, 120, 118, ack_delay_field(3))
+	n, ok := encode_ack(payload[:], 0, 120, 118, ack_delay_field(3 * MICROS))
 	testing.expect(t, ok)
-	n, ok = encode_ack(payload[:], n, 110, 100, ack_delay_field(9))
+	n, ok = encode_ack(payload[:], n, 110, 100, ack_delay_field(9 * MICROS))
 	testing.expect(t, ok)
 	parsed, pok := parse_frames(payload[:n])
 	testing.expect(t, pok && parsed.ack)
@@ -70,19 +70,19 @@ every_ack_frame_of_a_packet_is_kept :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.ack_ranges[1], [2]u64{100, 110})
 	testing.expect_value(t, parsed.ack_largest, u64(120))
 	testing.expect_value(t, parsed.ack_smallest, u64(118))
-	testing.expect_value(t, ack_delay_ms(parsed.ack_delay, K_ACK_DELAY_EXPONENT), i64(3))
+	testing.expect_value(t, ack_delay_micros(parsed.ack_delay, K_ACK_DELAY_EXPONENT), 3 * MICROS)
 
 	// The frame order does not matter, and runs that overlap or touch merge.
-	n, ok = encode_ack(payload[:], 0, 110, 100, ack_delay_field(9))
+	n, ok = encode_ack(payload[:], 0, 110, 100, ack_delay_field(9 * MICROS))
 	testing.expect(t, ok)
-	n, ok = encode_ack(payload[:], n, 120, 111, ack_delay_field(3))
+	n, ok = encode_ack(payload[:], n, 120, 111, ack_delay_field(3 * MICROS))
 	testing.expect(t, ok)
 	parsed, pok = parse_frames(payload[:n])
 	testing.expect(t, pok && parsed.ack)
 	testing.expect_value(t, parsed.ack_n, 1)
 	testing.expect_value(t, parsed.ack_ranges[0], [2]u64{100, 120})
 	testing.expect_value(t, parsed.ack_largest, u64(120))
-	testing.expect_value(t, ack_delay_ms(parsed.ack_delay, K_ACK_DELAY_EXPONENT), i64(3))
+	testing.expect_value(t, ack_delay_micros(parsed.ack_delay, K_ACK_DELAY_EXPONENT), 3 * MICROS)
 
 	// A run between kept ones, one bridging two of them, and one below them.
 	ranges := [?][2]u64{{90, 80}, {60, 50}}
@@ -924,7 +924,7 @@ parse_frames_survives_mutated_and_random_payloads :: proc(t: ^testing.T) {
 		for _ in 0 ..< 1 + fuzz_next(&state) % 6 {
 			choice := fuzz_next(&state) % (len(frames) + 1)
 			if choice == len(frames) {
-				written, ok := encode_ack(storage[at:], 0, 100 + fuzz_next(&state) % 100, 90, ack_delay_field(i64(fuzz_next(&state) % 20)))
+				written, ok := encode_ack(storage[at:], 0, 100 + fuzz_next(&state) % 100, 90, ack_delay_field(i64(fuzz_next(&state) % 20) * MICROS))
 				testing.expect(t, ok)
 				at += written
 			} else {

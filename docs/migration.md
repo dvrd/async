@@ -6,6 +6,15 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### A QUIC connection keeps its time in microseconds (`shared:async/quic`)
+
+The recovery model counted whole milliseconds, so on a LAN the smoothed RTT read 0 ms: RTT samples, the loss and PTO timers and the ACK delay were coarse, and the pacer, which refills at 5/4 of the window per smoothed RTT, released one initial window per millisecond whatever the path carried (about 0.9 16 KiB responses a millisecond per connection). Every time a `quic.Connection` is handed or returns is now in microseconds: the `now` of `ingest`, `pump`, `pump_to`, `connection_timer`, `connection_on_timeout`, `output_sent`, `drain_complete` and the rest, `Timer.at`, `Recovery` times (`smoothed_rtt`, `rttvar`, `min_rtt`, `max_ack_delay`, `granularity`, `sent_at`) and `recovery_base_pto`. The pacer keeps its burst at one initial window (RFC 9002 section 7.7). `quic.MICROS` is the number of microseconds in a millisecond.
+
+- Renamed: `K_GRANULARITY_MS` is `K_GRANULARITY`, `K_INITIAL_RTT_MS` is `K_INITIAL_RTT`, `K_MAX_ACK_DELAY_MS` is `K_MAX_ACK_DELAY` (all in microseconds), and `ack_delay_ms` is `ack_delay_micros`; `ack_delay_field` takes microseconds. `initial_handshake_pto` is 999 ms exactly (it was 997, the millisecond rounding of a half RTT).
+- `configure_timing` still takes the negotiated values in milliseconds and an `Idle_State` on the caller's millisecond clock; it rescales the state to the connection's microseconds (`idle_rescaled`, `Idle_State.units_per_ms`). `Timing_Stats` stays in milliseconds.
+- `http3` hands its connections `transport_now_us` (new beside `transport_now`, which stays in milliseconds for the package's own deadlines), and `transport_ms` and `transport_timer_ms` bring a connection's times back to milliseconds, rounded up.
+- **Hosts check:** nothing for a host that uses the root or `shared:async/http3`. A host that drives `quic.Connection` itself must pass microseconds and read `Timer.at` as microseconds.
+
 ### An HTTP/2 connection the peer's violation ended reports the engine's code, whatever the timing
 
 `h2_server_failure` (and the failure a unified `Server` reports for an HTTP/2 connection) gives the engine's error first, an `H2_Error_Code` for the client's violation, but only the engine's terminal event recorded it. When the read that carried the violation failed the connection and the connection ended before that event was handled, the failure fell back to `net.Connection_Error.Protocol_Failed`. The read now keeps the engine's error itself, so the same violation always reports its code: a client that floods frames past `unproductive_frames` reads `H2_Error_Code.Enhance_Your_Calm`, a malformed frame `.Protocol_Error` or `.Frame_Size_Error`. **Hosts check:** a host that matched `Protocol_Failed` for a client's HTTP/2 violation also matches the `H2_Error_Code` values (docs/errors.md row 19 lists both as invalid peer data).

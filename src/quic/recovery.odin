@@ -761,7 +761,7 @@ recovery_pacing_timer :: proc(m: ^Recovery) -> (at: i64, armed: bool) {
 // The idle floor uses the current RTT-based PTO, independently of loss backoff.
 recovery_base_pto :: proc(m: ^Recovery, space: Space = .Application) -> i64 {
 	if m == nil || !m.initialized {
-		return 1000
+		return 1000 * MICROS
 	}
 
 	varied := max(m.granularity, 4 * min(m.rttvar, max(i64) / 4))

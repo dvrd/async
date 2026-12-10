@@ -907,7 +907,7 @@ ack_sample_delay :: proc(c: ^Connection, space: Space, parsed: Parsed) -> i64 {
 		return 0
 	}
 
-	return ack_delay_ms(parsed.ack_delay, c.model.peer_ack_delay_exponent)
+	return ack_delay_micros(parsed.ack_delay, c.model.peer_ack_delay_exponent)
 }
 
 // Whether an Initial or Handshake packet may carry the frames parsed from it
@@ -1415,7 +1415,7 @@ pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 	}
 
 	if c.ecn.sender.state == .Testing &&
-	   now - c.ecn.started >= 9 * max(c.model.smoothed_rtt, i64(333)) {
+	   now - c.ecn.started >= 9 * max(c.model.smoothed_rtt, K_INITIAL_RTT) {
 		ecn_timeout(&c.ecn.sender)
 	}
 
@@ -2896,28 +2896,29 @@ encode_ack_if :: proc(c: ^Connection, dst: []u8, at: int, req: Recovery_Emit) ->
 	)
 }
 
-// ack_delay_field is the ACK Delay field for a delay of ms milliseconds: in
-// microseconds, scaled down by our ack_delay_exponent, which we never advertise
-// and so is the default (RFC 9000 sections 18.2 and 19.3).
-ack_delay_field :: proc(ms: i64) -> u64 {
-	if ms <= 0 {
+// ack_delay_field is the ACK Delay field for a delay of micros microseconds,
+// scaled down by our ack_delay_exponent, which we never advertise and so is
+// the default (RFC 9000 sections 18.2 and 19.3).
+ack_delay_field :: proc(micros: i64) -> u64 {
+	if micros <= 0 {
 		return 0
 	}
 
-	// 2^40 ms is decades: past it the value only has to stay a varint.
-	return u64(min(ms, i64(1) << 40)) * 1000 >> K_ACK_DELAY_EXPONENT
+	// 2^50 microseconds is decades: past it the value only has to stay a
+	// varint.
+	return u64(min(micros, i64(1) << 50)) >> K_ACK_DELAY_EXPONENT
 }
 
-// ack_delay_ms is a peer's ACK Delay field in milliseconds, scaled up by the
-// exponent it advertised.
-ack_delay_ms :: proc(field, exponent: u64) -> i64 {
+// ack_delay_micros is a peer's ACK Delay field in microseconds, scaled up by
+// the exponent it advertised.
+ack_delay_micros :: proc(field, exponent: u64) -> i64 {
 	if exponent > 20 {
 		return 0
 	}
 
 	// Past 2^40 units the delay is longer than any max_ack_delay; the
 	// receiver caps it once the handshake is confirmed.
-	return i64((min(field, u64(1) << 40) << exponent) / 1000)
+	return i64(min(field, u64(1) << 40) << exponent)
 }
 
 seal_and_emit :: proc(
@@ -3396,6 +3397,7 @@ send_stop_progress :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 	return 0, .None, false
 }
 
+// In milliseconds, rounded down.
 Timing_Stats :: struct {
 	negotiated_timeout_ms:                           u64,
 	effective_timeout_ms, remaining_ms, base_pto_ms: i64,
@@ -3403,6 +3405,8 @@ Timing_Stats :: struct {
 }
 
 // Transfer the wire driver's clock without restarting activity at TLS adoption.
+// state counts milliseconds, as the wire driver does; the connection takes it
+// in microseconds.
 configure_timing :: proc(
 	c: ^Connection,
 	state: Idle_State,
@@ -3414,8 +3418,8 @@ configure_timing :: proc(
 	if peer_max_ack_delay_ms >= 1 << 14 { return .Invalid }
 	if peer_ack_delay_exponent > 20 { return .Invalid }
 
-	c.idle = state
-	c.model.max_ack_delay = i64(peer_max_ack_delay_ms)
+	c.idle = idle_rescaled(state, MICROS)
+	c.model.max_ack_delay = i64(peer_max_ack_delay_ms) * MICROS
 	c.model.peer_ack_delay_exponent = peer_ack_delay_exponent
 	return .None
 }
@@ -3433,13 +3437,13 @@ timing_stats :: proc(c: ^Connection, now: i64) -> Timing_Stats {
 
 	result := Timing_Stats {
 		negotiated_timeout_ms = idle_negotiated(&c.idle),
-		effective_timeout_ms  = idle_period(&c.idle, pto),
-		base_pto_ms           = pto,
+		effective_timeout_ms  = idle_period(&c.idle, pto) / MICROS,
+		base_pto_ms           = pto / MICROS,
 		expired               = c.idle_expired,
 	}
 
 	if at, armed := idle_deadline(&c.idle, pto); armed {
-		result.remaining_ms = max(0, at - now)
+		result.remaining_ms = max(0, at - now) / MICROS
 	}
 
 	return result

@@ -3191,3 +3191,20 @@ live_release_names_a_clean_peer_close :: proc(t: ^testing.T) {
 		testing.expectf(t, probe.reason == row.want, "row %d: %v, want %v", i, probe.reason, row.want)
 	}
 }
+
+// A connection is handed the monotonic clock in microseconds, and its times
+// come back on transport_now's milliseconds rounded up, so a wait for one
+// never ends early.
+@(test)
+transport_clock_hands_connections_microseconds :: proc(t: ^testing.T) {
+	before := transport_now()
+	us := transport_now_us()
+	after := transport_now()
+	testing.expectf(t, us / quic.MICROS >= before && us / quic.MICROS <= after, "%d us between %d and %d ms", us, before, after)
+	testing.expect_value(t, transport_ms(0), i64(0))
+	testing.expect_value(t, transport_ms(1), i64(1))
+	testing.expect_value(t, transport_ms(1000), i64(1))
+	testing.expect_value(t, transport_ms(1001), i64(2))
+	testing.expect_value(t, transport_ms(-5), i64(0))
+	testing.expect_value(t, transport_ms(max(i64)), max(i64) / quic.MICROS)
+}

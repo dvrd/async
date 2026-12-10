@@ -742,7 +742,7 @@ migrate :: proc(c: ^Connection, now: i64, peer: net.Endpoint) -> Connection_Erro
 	path.challenge_pending = true
 	path.challenge_at = now
 	path.attempts = 0
-	path.expires_at = now + max(i64(1000), c.model.smoothed_rtt * 9)
+	path.expires_at = now + max(1000 * MICROS, c.model.smoothed_rtt * 9)
 	path.activate = true
 	return .None
 }
@@ -810,7 +810,7 @@ migration_receive :: proc(
 		path.challenge_pending = true
 		path.challenge_at = now
 		path.attempts = 0
-		path.expires_at = now + max(i64(1000), c.model.smoothed_rtt * 9)
+		path.expires_at = now + max(1000 * MICROS, c.model.smoothed_rtt * 9)
 	}
 
 	if nonprobing && (!m.have_nonprobing || pn > m.latest_nonprobing) {
@@ -859,7 +859,7 @@ migration_receive :: proc(
 				origin.challenge_at = now
 				origin.attempts = 0
 				origin.small_challenge = false
-				origin.expires_at = now + max(i64(1000), c.model.smoothed_rtt * 9)
+				origin.expires_at = now + max(1000 * MICROS, c.model.smoothed_rtt * 9)
 			} else if origin.activate {
 				promote_path(c, origin_index, now)
 			}
@@ -1111,7 +1111,7 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 			} else {
 				path.small_challenge = n < 1200
 				path.attempts += 1
-				path.challenge_at = now + max(i64(100), c.model.smoothed_rtt * 3)
+				path.challenge_at = now + max(100 * MICROS, c.model.smoothed_rtt * 3)
 			}
 		}
 

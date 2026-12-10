@@ -790,7 +790,7 @@ live_close_notify :: proc(state: ^Live, code: Error_Code) {
 		&state.transport,
 		state.migration_ready,
 		state.peer,
-		transport_now(),
+		transport_now_us(),
 		packet[:],
 	)
 
@@ -829,7 +829,7 @@ live_closing :: proc(state: ^Live) -> bool {
 		state.dead &&
 		state.adopted &&
 		(state.transport.phase == .Draining || state.transport.phase == .Failed) &&
-		!quic.drain_complete(&state.transport, transport_now()) \
+		!quic.drain_complete(&state.transport, transport_now_us()) \
 	)
 }
 
@@ -839,7 +839,7 @@ live_closing_ingest :: proc(state: ^Live, datagram: []u8) {
 		return
 	}
 
-	_ = quic.ingest(&state.transport, transport_now(), state.transport.model.path, datagram)
+	_ = quic.ingest(&state.transport, transport_now_us(), state.transport.model.path, datagram)
 	live_closing_send(state)
 }
 
@@ -855,7 +855,7 @@ live_closing_send :: proc(state: ^Live) {
 		&state.transport,
 		state.migration_ready,
 		state.peer,
-		transport_now(),
+		transport_now_us(),
 		packet[:],
 	)
 
@@ -1356,7 +1356,8 @@ live_ingest :: proc(state: ^Live, datagram: []u8) {
 		// ended. A lost close then costs the peer one round trip, not its
 		// idle timeout.
 		if state.adopted {
-			_ = quic.ingest(&state.transport, transport_now(), state.transport.model.path, datagram)
+			path := state.transport.model.path
+			_ = quic.ingest(&state.transport, transport_now_us(), path, datagram)
 		}
 
 		live_deadline_send(state)
@@ -1446,7 +1447,7 @@ live_ingest :: proc(state: ^Live, datagram: []u8) {
 
 			if e := quic.ingest_from_ecn(
 				&state.transport,
-				transport_now(),
+				transport_now_us(),
 				from,
 				packet,
 				state.incoming_metadata.ecn,
@@ -1611,7 +1612,7 @@ live_open_initial :: proc(state: ^Live, packet: []u8, datagram_size: int = 0) {
 	quic.idle_received(&state.idle, transport_now())
 
 	if state.early_started {
-		quic.idle_received(&state.transport.idle, transport_now())
+		quic.idle_received(&state.transport.idle, transport_now_us())
 	}
 
 	handshake_ecn_receive(&state.handshake_ecn, 0, full, state.incoming_metadata)
@@ -1753,7 +1754,7 @@ live_open_protected :: proc(state: ^Live, packet: []u8, level: Live_Level, dcid_
 	quic.idle_received(&state.idle, transport_now())
 
 	if state.early_started {
-		quic.idle_received(&state.transport.idle, transport_now())
+		quic.idle_received(&state.transport.idle, transport_now_us())
 	}
 
 	handshake_ecn_receive(&state.handshake_ecn, int(level), full, state.incoming_metadata)
@@ -2280,7 +2281,7 @@ live_send_datagram :: proc(state: ^Live, payload: []u8, budget: ^int) -> bool {
 	quic.idle_sent(&state.idle, transport_now(), state.handshake_output_eliciting)
 
 	if state.early_started {
-		quic.idle_sent(&state.transport.idle, transport_now(), state.handshake_output_eliciting)
+		quic.idle_sent(&state.transport.idle, transport_now_us(), state.handshake_output_eliciting)
 	}
 
 	state.bytes_out += wrote
@@ -3288,7 +3289,7 @@ live_goaway_now :: proc(p: ^Live) {
 			&p.transport,
 			p.migration_ready,
 			p.peer,
-			transport_now(),
+			transport_now_us(),
 			packet[:],
 		)
 
@@ -3613,8 +3614,8 @@ listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bo
 
 		// A connection in its closing state wakes the listener when that ends.
 		if live_closing(p) {
-			if timer := quic.connection_timer(&p.transport, now); timer.armed {
-				note(&earliest, timer.at)
+			if at, timer_armed := transport_timer_ms(&p.transport); timer_armed {
+				note(&earliest, at)
 			}
 
 			continue
@@ -3638,10 +3639,8 @@ listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bo
 		// the socket takes it (live_send_application), so it waits on write
 		// readiness instead of a timer that is already due.
 		if established && p.pending_output.n == 0 {
-			timer := quic.connection_timer(&p.transport, now)
-
-			if timer.armed {
-				note(&earliest, timer.at)
+			if at, timer_armed := transport_timer_ms(&p.transport); timer_armed {
+				note(&earliest, at)
 			}
 
 		} else if !established && p.idle.initialized {
@@ -3774,8 +3773,9 @@ server_service :: proc(s: ^quic.Listener, complete: bool) {
 		ready := complete || !p.adopted
 
 		if !p.dead && !ready {
-			timer := quic.connection_timer(&p.transport, now)
-			ready = timer.armed && timer.at <= now
+			now_us := transport_now_us()
+			timer := quic.connection_timer(&p.transport, now_us)
+			ready = timer.armed && timer.at <= now_us
 		}
 
 		serviced := !p.dead && ready
@@ -3801,7 +3801,7 @@ server_service :: proc(s: ^quic.Listener, complete: bool) {
 		// would otherwise happen for every datagram of the burst.
 		if ready && !live_timing_tick(p) ||
 		   p.dead ||
-		   p.adopted && quic.drain_complete(&p.transport, transport_now()) {
+		   p.adopted && quic.drain_complete(&p.transport, transport_now_us()) {
 			quic.listener_cid_forget(s, i)
 			live_close(p)
 			free(p)
@@ -3903,8 +3903,8 @@ live_quiet :: proc(p: ^Live) -> bool {
 live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 	due := max(i64)
 
-	if timer := quic.connection_timer(&p.transport, now); timer.armed {
-		due = min(due, timer.at)
+	if at, timer_armed := transport_timer_ms(&p.transport); timer_armed {
+		due = min(due, at)
 	}
 
 	if !p.complete && p.idle.initialized {

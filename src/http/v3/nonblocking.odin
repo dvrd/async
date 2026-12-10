@@ -13,7 +13,6 @@ import "core:crypto/x509"
 import async "shared:async/runtime"
 import "core:net"
 import "core:time"
-import "shared:async/quic"
 
 // Pump turns client_pump_once takes before it reports more to do.
 CLIENT_PUMP_TURNS :: 32
@@ -160,8 +159,8 @@ client_next_wait :: proc(c: ^Client) -> (wait: time.Duration, armed, write: bool
 
 	// A held datagram blocks the transport's timers until the socket takes it.
 	if !write {
-		if timer := quic.connection_timer(&c.transport, now); timer.armed && timer.at < earliest {
-			earliest = timer.at
+		if at, timer_armed := transport_timer_ms(&c.transport); timer_armed && at < earliest {
+			earliest = at
 		}
 	}
 

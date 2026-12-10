@@ -725,14 +725,15 @@ read_delivers_buffered_bytes_after_close :: proc(t: ^testing.T) {
 ack_delay_field_scales_by_the_exponent :: proc(t: ^testing.T) {
 	testing.expect_value(t, ack_delay_field(0), u64(0))
 	testing.expect_value(t, ack_delay_field(-5), u64(0))
-	testing.expect_value(t, ack_delay_field(1), u64(125))
-	testing.expect_value(t, ack_delay_field(25), u64(3125))
-	testing.expect_value(t, ack_delay_ms(125, 3), i64(1))
-	testing.expect_value(t, ack_delay_ms(124, 3), i64(0))
-	testing.expect_value(t, ack_delay_ms(1000, 0), i64(1))
-	testing.expect_value(t, ack_delay_ms(1, 20), i64(1048))
-	testing.expect_value(t, ack_delay_ms(1, 21), i64(0))
-	big := ack_delay_ms(max(u64), 20)
+	testing.expect_value(t, ack_delay_field(7), u64(0))
+	testing.expect_value(t, ack_delay_field(1 * MICROS), u64(125))
+	testing.expect_value(t, ack_delay_field(25 * MICROS), u64(3125))
+	testing.expect_value(t, ack_delay_micros(125, 3), i64(1000))
+	testing.expect_value(t, ack_delay_micros(124, 3), i64(992))
+	testing.expect_value(t, ack_delay_micros(1000, 0), i64(1000))
+	testing.expect_value(t, ack_delay_micros(1, 20), i64(1048576))
+	testing.expect_value(t, ack_delay_micros(1, 21), i64(0))
+	big := ack_delay_micros(max(u64), 20)
 	testing.expect(t, big > 0, "a huge field stays positive")
 	testing.expect(t, ack_delay_field(max(i64)) < u64(1) << 62, "a huge delay stays a varint")
 }
@@ -747,11 +748,11 @@ ack_sample_delay_ignores_only_the_initial_space :: proc(t: ^testing.T) {
 	c.model.peer_ack_delay_exponent = 3
 	p := Parsed {
 		ack       = true,
-		ack_delay = ack_delay_field(12),
+		ack_delay = ack_delay_field(12 * MICROS),
 	}
 	testing.expect_value(t, ack_sample_delay(c, .Initial, p), i64(0))
-	testing.expect_value(t, ack_sample_delay(c, .Handshake, p), i64(12))
-	testing.expect_value(t, ack_sample_delay(c, .Application, p), i64(12))
+	testing.expect_value(t, ack_sample_delay(c, .Handshake, p), 12 * MICROS)
+	testing.expect_value(t, ack_sample_delay(c, .Application, p), 12 * MICROS)
 	testing.expect_value(t, ack_sample_delay(c, .Application, {}), i64(0))
 }
 

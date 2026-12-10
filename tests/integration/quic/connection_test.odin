@@ -347,9 +347,19 @@ endpoint :: proc(c: ^quic.Connection, p: ^Pair) -> (sim.Address, sim.Address) {
 	return {peer = 2, path = 2}, {peer = 1, path = 1}
 }
 
+// The link counts milliseconds; a connection's clock counts microseconds.
+us :: proc(tick: sim.Tick) -> i64 {
+	return i64(tick) * quic.MICROS
+}
+
+// A connection's time on the link's clock, rounded up.
+tick_of :: proc(at: i64) -> sim.Tick {
+	return sim.Tick((at + quic.MICROS - 1) / quic.MICROS)
+}
+
 post :: proc(p: ^Pair, c: ^quic.Connection, plan: sim.Plan) -> (int, quic.Connection_Error) {
 	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
-	n, err := quic.pump(c, i64(p.link.now), buf[:])
+	n, err := quic.pump(c, us(p.link.now), buf[:])
 	if err != .None || n == 0 {
 		return n, err
 	}
@@ -374,7 +384,7 @@ deliver :: proc(p: ^Pair, until: i64) -> quic.Connection_Error {
 			continue
 		}
 		target := p.server if ev.destination.peer == 2 else p.client
-		e := quic.ingest(target, i64(ev.at), ev.source.path, buf[:ev.size])
+		e := quic.ingest(target, us(ev.at), ev.source.path, buf[:ev.size])
 		if e != .None && e != .Discarded {
 			return e
 		}
@@ -418,7 +428,7 @@ pace :: proc(p: ^Pair) -> bool {
 	first: ^quic.Connection
 	at: i64
 	for c in ([2]^quic.Connection{p.client, p.server}) {
-		timer := quic.connection_timer(c, i64(p.link.now))
+		timer := quic.connection_timer(c, us(p.link.now))
 		if timer.armed && timer.kind == .Pacing && (first == nil || timer.at < at) {
 			first = c
 			at = timer.at
@@ -427,9 +437,9 @@ pace :: proc(p: ^Pair) -> bool {
 	if first == nil {
 		return false
 	}
-	p.link.now = max(p.link.now, sim.Tick(at))
+	p.link.now = max(p.link.now, tick_of(at))
 	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
-	n, e := quic.connection_on_timeout(first, i64(p.link.now), buf[:])
+	n, e := quic.connection_on_timeout(first, us(p.link.now), buf[:])
 	if e == .None && n > 0 {
 		src, dst := endpoint(first, p)
 		_ = sim.send(&p.link, src, dst, buf[:n], {})
@@ -520,7 +530,7 @@ conn_loss_duplicate_reorder_stall_and_timers :: proc(t: ^testing.T) {
 	// Drop the first ClientHello. The PTO resends it and the handshake completes.
 	_, ce := post(p, p.client, {drop = true})
 	testing.expect_value(t, ce, .None)
-	timer := quic.connection_timer(p.client, i64(p.link.now))
+	timer := quic.connection_timer(p.client, us(p.link.now))
 	testing.expect(t, timer.armed)
 	early_buf: [1200]u8
 	_, early := quic.connection_on_timeout(p.client, timer.at - 1, early_buf[:])
@@ -530,7 +540,7 @@ conn_loss_duplicate_reorder_stall_and_timers :: proc(t: ^testing.T) {
 	testing.expect(t, te == .None && n > 0)
 	src, dst := endpoint(p.client, p)
 	testing.expect_value(t, sim.send(&p.link, src, dst, buf[:n], {}), .None)
-	p.link.now = sim.Tick(timer.at)
+	p.link.now = tick_of(timer.at)
 	for _ in 0 ..< 48 {
 		if quic.established(p.client) && quic.established(p.server) {
 			break
@@ -557,7 +567,7 @@ conn_loss_duplicate_reorder_stall_and_timers :: proc(t: ^testing.T) {
 	_, se := post(p, p.server, {})
 	testing.expect_value(t, se, .None)
 	testing.expect_value(t, deliver(p, i64(p.link.now)), .None)
-	loss := quic.connection_timer(p.client, i64(p.link.now))
+	loss := quic.connection_timer(p.client, us(p.link.now))
 	testing.expect(t, loss.armed && loss.kind == .Loss)
 	_, early = quic.connection_on_timeout(p.client, loss.at - 1, buf[:])
 	testing.expect_value(t, early, .Not_Ready)
@@ -595,9 +605,9 @@ conn_loss_duplicate_reorder_stall_and_timers :: proc(t: ^testing.T) {
 	testing.expect_value(t, quic.queue_ping(p.server), .None)
 	_, se = post(p, p.server, {drop = true})
 	testing.expect_value(t, se, .None)
-	pto := quic.connection_timer(p.server, i64(p.link.now))
+	pto := quic.connection_timer(p.server, us(p.link.now))
 	testing.expect(t, pto.armed)
-	model_timer := quic.recovery_loss_detection_timer(&p.server.model, i64(p.link.now))
+	model_timer := quic.recovery_loss_detection_timer(&p.server.model, us(p.link.now))
 	testing.expect(t, model_timer.armed && model_timer.at == pto.at && model_timer.kind == pto.kind)
 	_, te = quic.connection_on_timeout(p.server, pto.at, buf[:])
 	testing.expect(t, te == .None && quic.connection_stats(p.server).pto_count >= 1)
@@ -641,7 +651,7 @@ conn_flow_reset_close_congestion_and_bounds :: proc(t: ^testing.T) {
 	testing.expect(t, se == .None && sn == 0)
 	st := quic.connection_stats(p.server)
 	testing.expect(t, st.closed && st.retained == 0)
-	drain := quic.connection_timer(p.server, i64(p.link.now))
+	drain := quic.connection_timer(p.server, us(p.link.now))
 	testing.expect(t, drain.armed)
 	drain_buf: [8]u8
 	_, se = quic.connection_on_timeout(p.server, drain.at - 1, drain_buf[:])
@@ -739,10 +749,10 @@ conn_cancel_version_path_and_key_update :: proc(t: ^testing.T) {
 	defer close_pair(p)
 	settle(t, p)
 	saved: [1200]u8
-	sn, se := quic.pump(p.client, i64(p.link.now), saved[:])
+	sn, se := quic.pump(p.client, us(p.link.now), saved[:])
 	if se != .None || sn == 0 {
 		testing.expect_value(t, quic.queue_ping(p.client), .None)
-		sn, se = quic.pump(p.client, i64(p.link.now), saved[:])
+		sn, se = quic.pump(p.client, us(p.link.now), saved[:])
 	}
 	testing.expect(t, se == .None && sn > 0)
 	phase := p.server.phase
@@ -756,7 +766,7 @@ conn_cancel_version_path_and_key_update :: proc(t: ^testing.T) {
 	)
 	testing.expect_value(t, ve, .None)
 	same := p.server.model.path
-	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), same, vn[:vn_n]), .Discarded)
+	testing.expect_value(t, quic.ingest(p.server, us(p.link.now), same, vn[:vn_n]), .Discarded)
 	testing.expect(t, p.server.phase == phase)
 	// Long header, version 2, current path. A short header has no version field.
 	dcid := p.server.local_cid[:p.server.local_cid_len]
@@ -770,12 +780,12 @@ conn_cancel_version_path_and_key_update :: proc(t: ^testing.T) {
 	v2[at] = u8(len(scid))
 	copy(v2[at + 1:], scid)
 	v2n := at + 1 + len(scid)
-	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), same, v2[:v2n]), .Discarded)
+	testing.expect_value(t, quic.ingest(p.server, us(p.link.now), same, v2[:v2n]), .Discarded)
 	testing.expect(t, p.server.phase == phase && p.server.model.address_validated)
 
 	validated := p.server.model.address_validated
 	testing.expect(t, validated)
-	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), 99, saved[:sn]), .None)
+	testing.expect_value(t, quic.ingest(p.server, us(p.link.now), 99, saved[:sn]), .None)
 	testing.expect(t, !p.server.model.address_validated)
 
 	testing.expect_value(t, quic.update_keys(p.client), .None)
@@ -791,7 +801,7 @@ conn_cancel_version_path_and_key_update :: proc(t: ^testing.T) {
 	testing.expect(t, !p.client.hs.one_rtt_write.update_pending)
 
 	quic.cancel(p.client)
-	_, ce = quic.pump(p.client, i64(p.link.now), saved[:])
+	_, ce = quic.pump(p.client, us(p.link.now), saved[:])
 	testing.expect_value(t, ce, .Cancelled)
 	_, _, re := quic.read(p.client, 0, saved[:1])
 	testing.expect_value(t, re, .Cancelled)
@@ -854,14 +864,14 @@ follow_key_update_failure_closes_with_internal_error :: proc(t: ^testing.T) {
 	testing.expect_value(t, quic.update_keys(p.client), .None)
 	testing.expect_value(t, quic.queue_ping(p.client), .None)
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
-	n, pe := quic.pump(p.client, i64(p.link.now), packet[:])
+	n, pe := quic.pump(p.client, us(p.link.now), packet[:])
 	testing.expect(t, n > 0 && pe == .None)
 	// The server cannot derive the keys it must follow the update with.
 	p.server.hs.one_rtt_write.has_secret = false
-	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet[:n]), .Protocol)
+	testing.expect_value(t, quic.ingest(p.server, us(p.link.now), p.server.model.path, packet[:n]), .Protocol)
 	testing.expect_value(t, p.server.phase, .Failed)
 	testing.expect_value(t, p.server.fail_code, u64(0x1))
-	n, pe = quic.pump(p.server, i64(p.link.now), packet[:])
+	n, pe = quic.pump(p.server, us(p.link.now), packet[:])
 	testing.expect(t, n > 0)
 }
 
@@ -900,7 +910,7 @@ conn_pto_probe_goes_out_with_every_packet_slot_in_flight :: proc(t: ^testing.T) 
 	data := make([]u8, 1 << 20)
 	defer delete(data)
 	written := 0
-	now := i64(p.link.now)
+	now := us(p.link.now)
 	// The paths the link gives each side's datagrams (endpoint).
 	client, server := u32(1), u32(2)
 	buf, reply: [quic.CONNECTION_MAX_DATAGRAM]u8
@@ -956,11 +966,11 @@ conn_pto_probe_goes_out_with_every_packet_slot_in_flight :: proc(t: ^testing.T) 
 	// The server acknowledges the probe, and with it the packets before it.
 	acked := false
 	for {
-		sn, se := quic.pump(p.server, now + 30, reply[:])
+		sn, se := quic.pump(p.server, now + 30 * quic.MICROS, reply[:])
 		if se != .None || sn == 0 {
 			break
 		}
-		_ = quic.ingest(p.client, now + 30, server, reply[:sn])
+		_ = quic.ingest(p.client, now + 30 * quic.MICROS, server, reply[:sn])
 		acked = true
 	}
 	testing.expect(t, acked, "the server answers the probe")
@@ -978,11 +988,11 @@ review_stream_loss_must_retransmit_data :: proc(t: ^testing.T) {
 	sent, se := post(p, p.client, {drop = true})
 	assert(sent > 0 && se == .None)
 	for _ in 0 ..< 8 {
-		timer := quic.connection_timer(p.client, i64(p.link.now))
+		timer := quic.connection_timer(p.client, us(p.link.now))
 		if !timer.armed {
 			break
 		}
-		p.link.now = sim.Tick(timer.at)
+		p.link.now = tick_of(timer.at)
 		packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 		timeout_n, err := quic.connection_on_timeout(p.client, timer.at, packet[:])
 		assert(err == .None)
@@ -1110,9 +1120,9 @@ conn_reorder_duplicate_fin_and_reset_recovery :: proc(t: ^testing.T) {
 	assert(n == 0 && e == .None)
 	_, e = post(p, p.client, {drop = true})
 	assert(e == .None)
-	due := quic.connection_timer(p.client, i64(p.link.now))
+	due := quic.connection_timer(p.client, us(p.link.now))
 	assert(due.armed)
-	p.link.now = sim.Tick(due.at)
+	p.link.now = tick_of(due.at)
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 	n, e = quic.connection_on_timeout(p.client, due.at, packet[:])
 	assert(e == .None)
@@ -1131,9 +1141,9 @@ conn_reorder_duplicate_fin_and_reset_recovery :: proc(t: ^testing.T) {
 	assert(quic.reset_stream(p.client, 8) == .None)
 	_, e = post(p, p.client, {drop = true})
 	assert(e == .None)
-	due = quic.connection_timer(p.client, i64(p.link.now))
+	due = quic.connection_timer(p.client, us(p.link.now))
 	assert(due.armed)
-	p.link.now = sim.Tick(due.at)
+	p.link.now = tick_of(due.at)
 	n, e = quic.connection_on_timeout(p.client, due.at, packet[:])
 	assert(e == .None)
 	if n > 0 {
@@ -1191,7 +1201,7 @@ conn_mixed_frames_reassemble_overlaps_and_preserve_credit :: proc(t: ^testing.T)
 	assert(ok)
 	packet := raw_application_packet(t, p, frame[:at])
 	defer delete(packet)
-	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet), .None)
+	testing.expect_value(t, quic.ingest(p.server, us(p.link.now), p.server.model.path, packet), .None)
 	got: [8]u8
 	rn, fin, e := quic.read(p.server, 0, got[:])
 	testing.expect(t, rn == 3 && fin && e == .None)
@@ -1226,9 +1236,9 @@ conn_adoption_rejects_oversized_window_without_moving_owner :: proc(t: ^testing.
 	testing.expect(t, n == 1 && e == .None)
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 	for _ in 0 ..< 3 {
-		n, e = quic.pump(candidate, i64(p.link.now), packet[:])
+		n, e = quic.pump(candidate, us(p.link.now), packet[:])
 		testing.expect(t, n > 0 && e == .None)
-		re := quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet[:n])
+		re := quic.ingest(p.server, us(p.link.now), p.server.model.path, packet[:n])
 		testing.expect(t, re == .None || re == .Discarded)
 		if re == .None {
 			break
@@ -1267,12 +1277,12 @@ adopted_client_key_update_waits_for_handshake_done :: proc(t: ^testing.T) {
 		if candidate.seen_done {
 			break
 		}
-		n, se := quic.pump(p.server, i64(p.link.now), packet[:])
+		n, se := quic.pump(p.server, us(p.link.now), packet[:])
 		testing.expect(t, se == .None || se == .Congestion)
 		if n == 0 {
 			break
 		}
-		re := quic.ingest(candidate, i64(p.link.now), p.server.model.path, packet[:n])
+		re := quic.ingest(candidate, us(p.link.now), p.server.model.path, packet[:n])
 		testing.expect(t, re == .None || re == .Discarded)
 	}
 	testing.expect(t, candidate.seen_done)
@@ -1290,7 +1300,7 @@ conn_tiny_independent_ack_needs_no_shadow_padding :: proc(t: ^testing.T) {
 	assert(ok)
 	packet := raw_application_packet(t, p, frame[:n])
 	defer delete(packet)
-	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet), .None)
+	testing.expect_value(t, quic.ingest(p.server, us(p.link.now), p.server.model.path, packet), .None)
 	testing.expect(t, p.server.phase != .Failed)
 }
 
@@ -1344,7 +1354,7 @@ conn_application_close_uses_available_1rtt_keys_before_handshake_done :: proc(t:
 	p.client.model.handshake_confirmed = false
 	testing.expect_value(t, quic.close_with_application_error(p.client, 0x100), .None)
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
-	n, e := quic.pump(p.client, i64(p.link.now), packet[:])
+	n, e := quic.pump(p.client, us(p.link.now), packet[:])
 	testing.expect_value(t, e, .None)
 	testing.expect(t, n > 0 && packet[0] & 0x80 == 0)
 	testing.expect(t, !p.client.model.handshake_confirmed)
@@ -1389,12 +1399,12 @@ conn_reserved_bits_only_fail_after_authentication :: proc(t: ^testing.T) {
 	defer close_pair(p)
 	bad := reserved_application_packet(p, true)
 	defer delete(bad)
-	e := quic.ingest_from(p.server, i64(p.link.now), {net.IP4_Loopback, 4000}, bad)
+	e := quic.ingest_from(p.server, us(p.link.now), {net.IP4_Loopback, 4000}, bad)
 	testing.expect(t, e == .None || e == .Discarded)
 	testing.expect(t, quic.established(p.server))
 	valid := reserved_application_packet(p, false)
 	defer delete(valid)
-	testing.expect_value(t, quic.ingest_from(p.server, i64(p.link.now), {net.IP4_Loopback, 4000}, valid), .Protocol)
+	testing.expect_value(t, quic.ingest_from(p.server, us(p.link.now), {net.IP4_Loopback, 4000}, valid), .Protocol)
 	testing.expect_value(t, p.server.phase, .Failed)
 }
 
@@ -1406,7 +1416,7 @@ conn_short_malformed_active_cid_packets_preserve_connection :: proc(t: ^testing.
 		packet: [32]u8
 		packet[0] = 0x40
 		copy(packet[1:], p.server.local_cid[:p.server.local_cid_len])
-		e := quic.ingest_from(p.server, i64(p.link.now), {net.IP4_Loopback, 4000}, packet[:size])
+		e := quic.ingest_from(p.server, us(p.link.now), {net.IP4_Loopback, 4000}, packet[:size])
 		testing.expect(t, e == .None || e == .Discarded)
 	}
 	_, we := quic.write(p.client, 0, []u8{1}, true)
@@ -1420,17 +1430,18 @@ conn_short_malformed_active_cid_packets_preserve_connection :: proc(t: ^testing.
 
 @(test)
 conn_idle_negotiated_timer_uses_peer_ack_delay_without_backoff :: proc(t: ^testing.T) {
+	U :: quic.MICROS
 	p := open_pair(t, wide_limits(), false)
 	defer close_pair(p)
 	settle(t, p)
 	c := p.server
-	c.model.smoothed_rtt = 20
-	c.model.rttvar = 5
+	c.model.smoothed_rtt = 20 * U
+	c.model.rttvar = 5 * U
 	clock: quic.Idle_State
 	assert(quic.idle_configure(&clock, 30000, 50, 1000))
 	assert(quic.configure_timing(c, clock, 200) == .None)
-	testing.expect(t, quic.recovery_base_pto(&c.model, .Initial) == 40 && quic.recovery_base_pto(&c.model, .Handshake) == 40)
-	stats := quic.timing_stats(c, 1000)
+	testing.expect(t, quic.recovery_base_pto(&c.model, .Initial) == 40 * U && quic.recovery_base_pto(&c.model, .Handshake) == 40 * U)
+	stats := quic.timing_stats(c, 1000 * U)
 	testing.expect(
 		t,
 		stats.negotiated_timeout_ms == 50 &&
@@ -1439,43 +1450,45 @@ conn_idle_negotiated_timer_uses_peer_ack_delay_without_backoff :: proc(t: ^testi
 		stats.remaining_ms == 720,
 	)
 	c.model.pto_count = 20
-	testing.expect(t, quic.timing_stats(c, 1000).base_pto_ms == 240)
-	timer := quic.connection_timer(c, 1000)
-	testing.expect(t, timer.armed && timer.idle && timer.at == 1720)
-	testing.expect(t, quic.configure_timing(c, clock, 16384) == .Invalid && c.model.max_ack_delay == 200)
-	testing.expect(t, !quic.idle_tick(c, 1719) && quic.idle_tick(c, 1720))
+	testing.expect(t, quic.timing_stats(c, 1000 * U).base_pto_ms == 240)
+	timer := quic.connection_timer(c, 1000 * U)
+	testing.expect(t, timer.armed && timer.idle && timer.at == 1720 * U)
+	testing.expect(t, quic.configure_timing(c, clock, 16384) == .Invalid && c.model.max_ack_delay == 200 * U)
+	testing.expect(t, !quic.idle_tick(c, 1719 * U) && quic.idle_tick(c, 1720 * U))
 	testing.expect(t, c.phase == .Closed && c.idle_expired && !c.hs.have_one_rtt && !c.model.initialized)
 	packet: [1200]u8
-	n, error := quic.pump(c, 1720, packet[:])
+	n, error := quic.pump(c, 1720 * U, packet[:])
 	testing.expect(t, n == 0 && error == .Closed)
-	testing.expect(t, quic.timing_stats(c, 1720).expired)
+	testing.expect(t, quic.timing_stats(c, 1720 * U).expired)
 }
 
 @(test)
 conn_idle_authenticated_receive_ignores_tampered_packet :: proc(t: ^testing.T) {
+	U :: quic.MICROS
 	p := open_pair(t, wide_limits(), false)
 	defer close_pair(p)
 	settle(t, p)
 	c := p.server
-	c.model.smoothed_rtt = 20
-	c.model.rttvar = 5
+	c.model.smoothed_rtt = 20 * U
+	c.model.rttvar = 5 * U
 	clock: quic.Idle_State
 	assert(quic.idle_configure(&clock, 1000, 0, 1000))
 	assert(quic.configure_timing(c, clock, 25) == .None)
 	_, e := quic.write(p.client, 0, []u8{1, 2, 3}, true)
 	assert(e == .None)
 	packet: [1200]u8
-	n, pe := quic.pump(p.client, 1500, packet[:])
+	n, pe := quic.pump(p.client, 1500 * U, packet[:])
 	assert(pe == .None && n > 0)
 	bad := packet
 	bad[n - 1] ~= 1
-	testing.expect(t, quic.ingest(c, 1500, 1, bad[:n]) == .Discarded && c.idle.last_activity == 1000)
-	testing.expect(t, quic.ingest(c, 1600, 1, packet[:n]) == .None && c.idle.last_activity == 1600)
-	testing.expect(t, !quic.idle_tick(c, 2599) && quic.idle_tick(c, 2600))
+	testing.expect(t, quic.ingest(c, 1500 * U, 1, bad[:n]) == .Discarded && c.idle.last_activity == 1000 * U)
+	testing.expect(t, quic.ingest(c, 1600 * U, 1, packet[:n]) == .None && c.idle.last_activity == 1600 * U)
+	testing.expect(t, !quic.idle_tick(c, 2599 * U) && quic.idle_tick(c, 2600 * U))
 }
 
 @(test)
 conn_idle_output_preparation_is_not_successful_transmission :: proc(t: ^testing.T) {
+	U :: quic.MICROS
 	p := open_pair(t, wide_limits(), false)
 	defer close_pair(p)
 	settle(t, p)
@@ -1486,24 +1499,24 @@ conn_idle_output_preparation_is_not_successful_transmission :: proc(t: ^testing.
 	_, e := quic.write(c, 0, []u8{1}, false)
 	assert(e == .None)
 	packet: [1200]u8
-	n, pe := quic.pump(c, 1100, packet[:])
+	n, pe := quic.pump(c, 1100 * U, packet[:])
 	assert(pe == .None && n > 0)
-	testing.expect(t, c.idle.last_activity == 1000 && quic.output_ack_eliciting(c))
+	testing.expect(t, c.idle.last_activity == 1000 * U && quic.output_ack_eliciting(c))
 	c.seen_done = false
-	testing.expect(t, quic.connection_timer(c, 1100).idle)
+	testing.expect(t, quic.connection_timer(c, 1100 * U).idle)
 	c.seen_done = true
-	testing.expect(t, !quic.connection_timer(c, 1100).idle)
-	quic.output_sent(c, 1200, true)
-	quic.output_sent(c, 1300, true)
-	quic.output_sent(c, 1400, false)
-	testing.expect(t, c.idle.last_activity == 1200)
-	quic.idle_received(&c.idle, 1500)
-	quic.output_sent(c, 1600, false)
-	testing.expect(t, c.idle.last_activity == 1500)
-	quic.output_sent(c, 1700, true)
-	testing.expect(t, c.idle.last_activity == 1700)
-	quic.output_sent(c, 6000, true)
-	testing.expect(t, c.idle_expired && c.phase == .Closed && c.idle.last_activity == 1700)
+	testing.expect(t, !quic.connection_timer(c, 1100 * U).idle)
+	quic.output_sent(c, 1200 * U, true)
+	quic.output_sent(c, 1300 * U, true)
+	quic.output_sent(c, 1400 * U, false)
+	testing.expect(t, c.idle.last_activity == 1200 * U)
+	quic.idle_received(&c.idle, 1500 * U)
+	quic.output_sent(c, 1600 * U, false)
+	testing.expect(t, c.idle.last_activity == 1500 * U)
+	quic.output_sent(c, 1700 * U, true)
+	testing.expect(t, c.idle.last_activity == 1700 * U)
+	quic.output_sent(c, 6000 * U, true)
+	testing.expect(t, c.idle_expired && c.phase == .Closed && c.idle.last_activity == 1700 * U)
 }
 
 Idle_UDP_Node :: struct {
@@ -1516,19 +1529,20 @@ Idle_UDP_Node :: struct {
 
 @(test)
 conn_idle_expired_pending_datagram_is_not_emitted_or_revived :: proc(t: ^testing.T) {
+	U :: quic.MICROS
 	p := open_pair(t, wide_limits(), false)
 	defer close_pair(p)
 	settle(t, p)
 	c := p.client
-	c.model.smoothed_rtt = 20
-	c.model.rttvar = 0
+	c.model.smoothed_rtt = 20 * U
+	c.model.rttvar = 0 * U
 	clock: quic.Idle_State
 	assert(quic.idle_configure(&clock, 100, 0, 1000))
 	assert(quic.configure_timing(c, clock, 0) == .None)
 	_, we := quic.write(c, 0, []u8{1, 2, 3}, true)
 	assert(we == .None)
 	packet: [1200]u8
-	n, pe := quic.pump(c, 1050, packet[:])
+	n, pe := quic.pump(c, 1050 * U, packet[:])
 	assert(pe == .None && n > 0)
 	receiver, re := net.make_bound_udp_socket(net.IP4_Loopback, 0)
 	assert(re == nil)
@@ -1550,7 +1564,7 @@ conn_idle_expired_pending_datagram_is_not_emitted_or_revived :: proc(t: ^testing
 		data = &node,
 		resume = proc(data: rawptr) -> async.Resume_Result {
 			node := cast(^Idle_UDP_Node)data
-			node.sent, _, node.cause = quic.exchange_udp(node.connection, node.socket, node.peer, nil, nil, 1110)
+			node.sent, _, node.cause = quic.exchange_udp(node.connection, node.socket, node.peer, nil, nil, 1110 * quic.MICROS)
 			return .Done
 		},
 	}
@@ -1611,7 +1625,7 @@ conn_authentication_precedes_reset_suffix_matching :: proc(t: ^testing.T) {
 	p.server.migration.peer[0].has_token = true
 	testing.expect(t, !quic.observe_unrouted_reset(p.server, packet))
 	testing.expect(t, quic.established(p.server))
-	testing.expect_value(t, quic.ingest_from(p.server, i64(p.link.now), {net.IP4_Loopback, 4000}, packet), .None)
+	testing.expect_value(t, quic.ingest_from(p.server, us(p.link.now), {net.IP4_Loopback, 4000}, packet), .None)
 	packet[len(packet) - 1] ~= 1
 	copy(p.server.migration.peer[0].token[:], packet[len(packet) - 16:])
 	testing.expect(t, quic.observe_unrouted_reset(p.server, packet))
@@ -1627,10 +1641,10 @@ conn_stop_and_reset_application_codes_survive_loss :: proc(t: ^testing.T) {
 	migration_exchange(t, p, 4000, 20)
 	testing.expect_value(t, quic.stop_sending_with_error(p.server, 0, 0x10c), .None)
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
-	n, _, e := quic.pump_to(p.server, i64(p.link.now), packet[:])
+	n, _, e := quic.pump_to(p.server, us(p.link.now), packet[:])
 	assert(e == .None && n > 0)
 	// Lose the first STOP and retransmit it through ordinary recovery.
-	timer := quic.connection_timer(p.server, i64(p.link.now))
+	timer := quic.connection_timer(p.server, us(p.link.now))
 	assert(timer.armed)
 	n, e = quic.connection_on_timeout(p.server, timer.at, packet[:])
 	assert(e == .None && n > 0)
@@ -1661,11 +1675,11 @@ conn_post_handshake_crypto_loss_ack_and_no_duplicate_delivery :: proc(t: ^testin
 	ticket := []u8{4, 0, 0, 3, 1, 2, 3}
 	testing.expect_value(t, quic.queue_post_handshake(p.server, ticket), .None)
 	dropped: [quic.CONNECTION_MAX_DATAGRAM]u8
-	n, e := quic.pump(p.server, i64(p.link.now), dropped[:])
+	n, e := quic.pump(p.server, us(p.link.now), dropped[:])
 	testing.expect_value(t, e, .None)
 	testing.expect(t, n > 0)
 	testing.expect_value(t, len(quic.peek_post_handshake(p.client)), 0)
-	timer := quic.connection_timer(p.server, i64(p.link.now))
+	timer := quic.connection_timer(p.server, us(p.link.now))
 	testing.expect(t, timer.armed)
 	replay: [quic.CONNECTION_MAX_DATAGRAM]u8
 	rn, re := quic.connection_on_timeout(p.server, timer.at, replay[:])
@@ -1700,7 +1714,7 @@ conn_encrypted_cross_path_response_validates_origin_and_preserves_cid_binding ::
 	old_cid := p.client.peer_cid
 	old_n := p.client.peer_cid_len
 	endpoint := net.Endpoint{net.IP4_Loopback, 5001}
-	now := i64(p.link.now)
+	now := us(p.link.now)
 	testing.expect_value(t, quic.migrate(p.client, now, endpoint), .None)
 	candidate := -1
 	for path, i in p.client.migration.paths {
@@ -1796,7 +1810,7 @@ migration_peer_packet :: proc(p: ^Pair, dst, plain: []u8, pn: u64, bad_tag: bool
 conn_withdrawn_current_cid_waits_for_fresh_credit_without_cross_path_reuse :: proc(t: ^testing.T) {
 	p := migration_pair(t)
 	defer close_pair(p)
-	now := i64(p.link.now)
+	now := us(p.link.now)
 	for port in 5001 ..< 5004 {testing.expect_value(t, quic.migrate(p.client, now, {net.IP4_Loopback, port}), .None)}
 	// Every other issued peer CID is already reserved for a distinct destination.
 	highest := p.client.migration.peer[3]
@@ -1866,7 +1880,7 @@ conn_authenticated_retirement_of_never_advertised_cid_is_rejected :: proc(t: ^te
 	n := migration_peer_packet(p, packet[:], []u8{0x19, 1}, p.server.model.spaces[2].next_send + 8)
 	testing.expect_value(
 		t,
-		quic.ingest_from(p.client, i64(p.link.now), {net.IP4_Loopback, 4001}, packet[:n]),
+		quic.ingest_from(p.client, us(p.link.now), {net.IP4_Loopback, 4001}, packet[:n]),
 		.Protocol,
 	)
 	testing.expect_value(t, p.client.phase, .Failed)
@@ -1881,17 +1895,17 @@ failed_connection_sends_its_error_code :: proc(t: ^testing.T) {
 	// 0x40 starts a two-byte frame type that never arrives: FRAME_ENCODING_ERROR.
 	packet: [128]u8
 	n := migration_peer_packet(p, packet[:], []u8{0x40}, p.server.model.spaces[2].next_send + 8)
-	testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, packet[:n]), .Protocol)
+	testing.expect_value(t, quic.ingest(p.client, us(p.link.now), 2, packet[:n]), .Protocol)
 	testing.expect_value(t, p.client.phase, .Failed)
 	out: [1500]u8
-	m, e := quic.pump(p.client, i64(p.link.now), out[:])
+	m, e := quic.pump(p.client, us(p.link.now), out[:])
 	testing.expect_value(t, e, .None)
 	testing.expect(t, m > 0)
 	if m > 0 {
-		_ = quic.ingest(p.server, i64(p.link.now), 1, out[:m])
+		_ = quic.ingest(p.server, us(p.link.now), 1, out[:m])
 		testing.expect_value(t, p.server.phase, .Draining)
 	}
-	m, e = quic.pump(p.client, i64(p.link.now), out[:])
+	m, e = quic.pump(p.client, us(p.link.now), out[:])
 	testing.expect_value(t, m, 0)
 	testing.expect_value(t, e, .Failed)
 	testing.expect_value(t, p.client.phase, .Failed)
@@ -1960,7 +1974,7 @@ conn_handshake_ack_leaves_application_frames_unacknowledged :: proc(t: ^testing.
 	ack := []u8{0x02, 0, 0, 0, 0}
 	packet: [256]u8
 	n := server_handshake_packet(p, packet[:], ack)
-	testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, packet[:n]), .None)
+	testing.expect_value(t, quic.ingest(p.client, us(p.link.now), 2, packet[:n]), .None)
 	held := false
 
 	for tx in p.client.tx {
@@ -1990,7 +2004,7 @@ one_rtt_frames_in_a_handshake_packet_are_a_protocol_violation :: proc(t: ^testin
 		testing.expect(t, !p.client.hs.handshake_discarded)
 		packet: [256]u8
 		n := server_handshake_packet(p, packet[:], plain)
-		testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, packet[:n]), .Protocol)
+		testing.expect_value(t, quic.ingest(p.client, us(p.link.now), 2, packet[:n]), .Protocol)
 		testing.expect_value(t, p.client.phase, .Failed)
 		testing.expect_value(t, p.client.fail_code, u64(0xa))
 		testing.expect(t, !p.client.seen_done && !p.client.peer_closed)
@@ -2001,7 +2015,7 @@ one_rtt_frames_in_a_handshake_packet_are_a_protocol_violation :: proc(t: ^testin
 	half_handshake(t, p)
 	packet: [256]u8
 	n := server_handshake_packet(p, packet[:], []u8{0x1c, 0x0a, 0, 0})
-	testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, packet[:n]), .None)
+	testing.expect_value(t, quic.ingest(p.client, us(p.link.now), 2, packet[:n]), .None)
 	testing.expect(t, p.client.peer_closed && !p.client.peer_close_application)
 }
 
@@ -2018,7 +2032,7 @@ every_ack_frame_in_a_packet_acknowledges :: proc(t: ^testing.T) {
 	held: [2][quic.CONNECTION_MAX_DATAGRAM]u8
 	for &buf in held {
 		testing.expect_value(t, quic.queue_ping(p.client), .None)
-		n, e := quic.pump(p.client, i64(p.link.now), buf[:])
+		n, e := quic.pump(p.client, us(p.link.now), buf[:])
 		testing.expect(t, e == .None && n > 0)
 	}
 	testing.expect_value(t, p.client.model.spaces[2].next_send, first + 2)
@@ -2039,7 +2053,7 @@ every_ack_frame_in_a_packet_acknowledges :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	packet: [256]u8
 	n := migration_peer_packet(p, packet[:], plain[:at], p.server.model.spaces[2].next_send)
-	testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, packet[:n]), .None)
+	testing.expect_value(t, quic.ingest(p.client, us(p.link.now), 2, packet[:n]), .None)
 	testing.expect(t, !active(p.client, first + 1), "the first frame's packet is acknowledged")
 	testing.expect(t, !active(p.client, first), "the second frame's packet is acknowledged")
 }
@@ -2057,17 +2071,17 @@ peer_packets_reordered_across_a_key_update_are_read :: proc(t: ^testing.T) {
 	sizes: [3]int
 	for i in 0 ..< 2 {
 		testing.expect_value(t, quic.queue_ping(p.server), .None)
-		n, e := quic.pump(p.server, i64(p.link.now), held[i][:])
+		n, e := quic.pump(p.server, us(p.link.now), held[i][:])
 		testing.expect(t, e == .None && n > 0)
 		sizes[i] = n
 	}
 	phase := p.server.hs.one_rtt_write.phase
 	testing.expect_value(t, quic.update_keys(p.server), .None)
 	testing.expect_value(t, quic.queue_ping(p.server), .None)
-	n, e := quic.pump(p.server, i64(p.link.now), held[2][:])
+	n, e := quic.pump(p.server, us(p.link.now), held[2][:])
 	testing.expect(t, e == .None && n > 0)
 	sizes[2] = n
-	now := i64(p.link.now)
+	now := us(p.link.now)
 	testing.expect_value(t, quic.ingest(p.client, now, 2, held[2][:sizes[2]]), .None)
 	testing.expect(t, p.client.hs.one_rtt_read.phase != phase)
 	// The first old packet, reordered behind the update, is read.
@@ -2090,7 +2104,7 @@ handshake_ack_delay_adjusts_the_rtt_sample :: proc(t: ^testing.T) {
 	half_handshake(t, p)
 	// The client's Finished goes out now; the server's ACK for it arrives
 	// 100 ms later, reporting that the server held it 40 ms.
-	sent := i64(p.link.now)
+	sent := us(p.link.now)
 	pn := p.client.model.spaces[1].next_send
 	_, ce := post(p, p.client, {})
 	testing.expect_value(t, ce, .None)
@@ -2099,13 +2113,14 @@ handshake_ack_delay_adjusts_the_rtt_sample :: proc(t: ^testing.T) {
 	before := p.client.model.smoothed_rtt
 	min_rtt := p.client.model.min_rtt
 	plain: [32]u8
-	at, ok := quic.encode_ack(plain[:], 0, pn, pn, quic.ack_delay_field(40))
+	at, ok := quic.encode_ack(plain[:], 0, pn, pn, quic.ack_delay_field(40 * quic.MICROS))
 	testing.expect(t, ok)
 	packet: [256]u8
 	n := server_handshake_packet(p, packet[:], plain[:at])
-	testing.expect_value(t, quic.ingest(p.client, sent + 100, 2, packet[:n]), .None)
-	testing.expect_value(t, p.client.model.latest_rtt, i64(100))
-	adjusted: i64 = 60 if 100 >= min_rtt + 40 else 100
+	U :: quic.MICROS
+	testing.expect_value(t, quic.ingest(p.client, sent + 100 * U, 2, packet[:n]), .None)
+	testing.expect_value(t, p.client.model.latest_rtt, 100 * U)
+	adjusted: i64 = 60 * U if 100 * U >= min_rtt + 40 * U else 100 * U
 	testing.expect_value(t, p.client.model.smoothed_rtt, (7 * before + adjusted) / 8)
 }
 
@@ -2142,20 +2157,20 @@ failure_before_handshake_keys_closes_in_the_initial_space :: proc(t: ^testing.T)
 	testing.expect_value(t, se, .None)
 	testing.expect_value(t, hn + n, len(packet))
 	testing.expect_value(t, quic.handshake_header_protection_apply(&p.client.hs, packet[:], .Initial), .None)
-	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), 1, packet[:]), .Protocol)
+	testing.expect_value(t, quic.ingest(p.server, us(p.link.now), 1, packet[:]), .Protocol)
 	testing.expect_value(t, p.server.phase, .Failed)
 	testing.expect(t, !p.server.model.handshake_armed, "no Handshake keys yet")
 	out: [1500]u8
-	m, e := quic.pump(p.server, i64(p.link.now), out[:])
+	m, e := quic.pump(p.server, us(p.link.now), out[:])
 	testing.expect_value(t, e, .None)
 	testing.expect(t, m > 0, "a CONNECTION_CLOSE goes out")
 	if m > 0 {
 		testing.expect(t, out[0] & 0xf0 == 0xc0, "an Initial packet")
-		testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, out[:m]), .None)
+		testing.expect_value(t, quic.ingest(p.client, us(p.link.now), 2, out[:m]), .None)
 		testing.expect_value(t, p.client.phase, .Draining)
 		testing.expect(t, p.client.peer_closed && p.client.peer_close_error == 0xa)
 	}
-	m, e = quic.pump(p.server, i64(p.link.now), out[:])
+	m, e = quic.pump(p.server, us(p.link.now), out[:])
 	testing.expect(t, m == 0 && e == .Failed)
 }
 
@@ -2165,7 +2180,7 @@ conn_local_migration_waits_for_client_handshake_confirmation :: proc(t: ^testing
 	defer close_pair(p)
 	p.client.seen_done = false
 	before := p.client.migration
-	testing.expect_value(t, quic.migrate(p.client, i64(p.link.now), {net.IP4_Loopback, 5001}), .Not_Ready)
+	testing.expect_value(t, quic.migrate(p.client, us(p.link.now), {net.IP4_Loopback, 5001}), .Not_Ready)
 	testing.expect_value(t, p.client.migration, before)
 }
 
@@ -2187,7 +2202,7 @@ migration_exchange :: proc(
 ) {
 	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
 	for step in 0 ..< rounds {
-		now := i64(p.link.now) + i64(step)
+		now := us(p.link.now) + i64(step) * quic.MICROS
 		connections := [2]^quic.Connection{p.client, p.server}
 		for c in connections {
 			n, _, e := quic.pump_to(c, now, buf[:])
@@ -2236,11 +2251,11 @@ conn_nat_rebinding_requires_endpoint_bound_response :: proc(t: ^testing.T) {
 	p := migration_pair(t)
 	defer close_pair(p)
 	// An authenticated packet from a new port must not immediately change output.
-	testing.expect_value(t, quic.migrate(p.client, i64(p.link.now), {net.IP4_Loopback, 4001}), .None)
+	testing.expect_value(t, quic.migrate(p.client, us(p.link.now), {net.IP4_Loopback, 4001}), .None)
 	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
-	n, _, e := quic.pump_to(p.client, i64(p.link.now), buf[:])
+	n, _, e := quic.pump_to(p.client, us(p.link.now), buf[:])
 	testing.expect_value(t, e, .None)
-	testing.expect_value(t, quic.ingest_from(p.server, i64(p.link.now), {net.IP4_Loopback, 5000}, buf[:n]), .None)
+	testing.expect_value(t, quic.ingest_from(p.server, us(p.link.now), {net.IP4_Loopback, 5000}, buf[:n]), .None)
 	testing.expect_value(t, p.server.migration.active, 0)
 	migration_exchange(t, p, 5000, 40)
 	active := p.server.migration.active
@@ -2274,7 +2289,7 @@ conn_migration_unauthenticated_candidate_cannot_consume_slots_or_recovery :: pro
 conn_migration_probe_loss_and_repeated_rebinding_recover :: proc(t: ^testing.T) {
 	p := migration_pair(t)
 	defer close_pair(p)
-	now := i64(p.link.now)
+	now := us(p.link.now)
 	testing.expect_value(t, quic.migrate(p.client, now, {net.IP4_Loopback, 4001}), .None)
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 	dropped, _, e := quic.pump_to(p.client, now, packet[:])
@@ -2282,20 +2297,20 @@ conn_migration_probe_loss_and_repeated_rebinding_recover :: proc(t: ^testing.T) 
 	testing.expect(t, dropped >= 1200)
 	// The challenge is retransmitted independently of application stream output.
 	p.link.now += 1000
-	n, _, pe := quic.pump_to(p.client, i64(p.link.now), packet[:])
+	n, _, pe := quic.pump_to(p.client, us(p.link.now), packet[:])
 	testing.expect_value(t, pe, .None)
 	testing.expect(t, n >= 1200)
-	testing.expect_value(t, quic.ingest_from(p.server, i64(p.link.now), {net.IP4_Loopback, 5000}, packet[:n]), .None)
+	testing.expect_value(t, quic.ingest_from(p.server, us(p.link.now), {net.IP4_Loopback, 5000}, packet[:n]), .None)
 	// Lose the first PATH_RESPONSE too; the peer's own challenge still validates
 	// its path and the retained original challenge can be retried later.
-	n, _, pe = quic.pump_to(p.server, i64(p.link.now), packet[:])
+	n, _, pe = quic.pump_to(p.server, us(p.link.now), packet[:])
 	testing.expect_value(t, pe, .None)
 	testing.expect(t, n > 0)
 	migration_exchange(t, p, 5000, 60)
 	testing.expect_value(t, quic.active_endpoint(p.server).port, 5000)
 	for port in 5001 ..< 5010 {
 		p.link.now += 1000
-		testing.expect_value(t, quic.migrate(p.client, i64(p.link.now), {net.IP4_Loopback, 4001}), .None)
+		testing.expect_value(t, quic.migrate(p.client, us(p.link.now), {net.IP4_Loopback, 4001}), .None)
 		migration_exchange(t, p, port, 60)
 		testing.expect_value(t, quic.active_endpoint(p.server).port, port)
 	}
@@ -2311,14 +2326,14 @@ conn_network_migration_starts_new_recovery_epoch_old_ack_cannot_tune :: proc(t: 
 	assert(we == .None)
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 	pn := p.server.model.spaces[2].next_send
-	n, _, pe := quic.pump_to(p.server, i64(p.link.now), packet[:])
+	n, _, pe := quic.pump_to(p.server, us(p.link.now), packet[:])
 	assert(pe == .None && n > 0)
 	// Retain the old network's packet in flight while validating another address.
-	testing.expect_value(t, quic.migrate(p.client, i64(p.link.now), {net.IP4_Loopback, 4001}), .None)
+	testing.expect_value(t, quic.migrate(p.client, us(p.link.now), {net.IP4_Loopback, 4001}), .None)
 	migration_exchange(t, p, 5000, 40, net.IP4_Address{127, 0, 0, 2})
 	testing.expect_value(t, p.server.model.path_epoch, old_epoch + 1)
 	before := p.server.model
-	_, ae := quic.recovery_acknowledge(&p.server.model, i64(p.link.now) + 100, .Application, pn, pn, 0, false, 0, nil)
+	_, ae := quic.recovery_acknowledge(&p.server.model, us(p.link.now) + 100, .Application, pn, pn, 0, false, 0, nil)
 	testing.expect_value(t, ae, .None)
 	testing.expect_value(t, p.server.model.congestion_window, before.congestion_window)
 	testing.expect_value(t, p.server.model.smoothed_rtt, before.smoothed_rtt)
@@ -2330,10 +2345,10 @@ conn_candidate_probe_respects_its_own_amplification_budget :: proc(t: ^testing.T
 	defer close_pair(p)
 	assert(quic.queue_ping(p.client) == .None)
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
-	n, _, e := quic.pump_to(p.client, i64(p.link.now), packet[:])
+	n, _, e := quic.pump_to(p.client, us(p.link.now), packet[:])
 	assert(e == .None && n > 0 && n < 1200)
-	testing.expect_value(t, quic.ingest_from(p.server, i64(p.link.now), {net.IP4_Loopback, 5000}, packet[:n]), .None)
-	probe, endpoint, pe := quic.pump_to(p.server, i64(p.link.now), packet[:])
+	testing.expect_value(t, quic.ingest_from(p.server, us(p.link.now), {net.IP4_Loopback, 5000}, packet[:n]), .None)
+	probe, endpoint, pe := quic.pump_to(p.server, us(p.link.now), packet[:])
 	testing.expect_value(t, pe, .None)
 	testing.expect_value(t, endpoint.port, 5000)
 	testing.expect(t, probe > 0 && probe <= 3 * n, "candidate exceeded 3x authenticated input")
@@ -2478,7 +2493,7 @@ conn_early_stream_confirmation_rejection_and_shared_packet_numbers :: proc(t: ^t
 conn_authenticated_ecn_ce_feedback_reduces_congestion_once :: proc(t: ^testing.T) {
 	p := migration_pair(t)
 	defer close_pair(p)
-	now := i64(p.link.now)
+	now := us(p.link.now)
 	quic.ecn_enable(p.client, true, now)
 	quic.ecn_enable(p.server, true, now)
 	payload := []u8{1, 2, 3}
@@ -2522,7 +2537,7 @@ conn_authenticated_ecn_ce_feedback_reduces_congestion_once :: proc(t: ^testing.T
 conn_invalid_ecn_feedback_disables_marks_preserves_streams :: proc(t: ^testing.T) {
 	p := migration_pair(t)
 	defer close_pair(p)
-	now := i64(p.link.now)
+	now := us(p.link.now)
 	quic.ecn_enable(p.client, true, now)
 	quic.ecn_enable(p.server, true, now)
 	_, we := quic.write(p.client, 0, []u8{1}, true)
@@ -2571,7 +2586,7 @@ conn_ack_delay_is_taken_out_of_the_rtt :: proc(t: ^testing.T) {
 	settle(t, p)
 	testing.expect(t, quic.established(p.client) && quic.established(p.server))
 	before := quic.connection_stats(p.client)
-	now := i64(p.link.now)
+	now := us(p.link.now)
 	payload := [?]u8{'d', 'e', 'l', 'a', 'y'}
 	_, we := quic.write(p.client, 0, payload[:], true)
 	testing.expect_value(t, we, quic.Connection_Error.None)
@@ -2579,12 +2594,12 @@ conn_ack_delay_is_taken_out_of_the_rtt :: proc(t: ^testing.T) {
 	n, pe := quic.pump(p.client, now, buf[:])
 	testing.expect(t, pe == .None && n > 0)
 	testing.expect_value(t, quic.ingest(p.server, now, 1, buf[:n]), quic.Connection_Error.None)
-	testing.expect_value(t, quic.recovery_pending_ack_delay(&p.server.model, .Application, now + 20), i64(20))
-	n, pe = quic.pump(p.server, now + 20, buf[:])
+	testing.expect_value(t, quic.recovery_pending_ack_delay(&p.server.model, .Application, now + 20 * quic.MICROS), 20 * quic.MICROS)
+	n, pe = quic.pump(p.server, now + 20 * quic.MICROS, buf[:])
 	testing.expect(t, pe == .None && n > 0)
-	testing.expect_value(t, quic.ingest(p.client, now + 20, 2, buf[:n]), quic.Connection_Error.None)
+	testing.expect_value(t, quic.ingest(p.client, now + 20 * quic.MICROS, 2, buf[:n]), quic.Connection_Error.None)
 	after := quic.connection_stats(p.client)
-	testing.expect_value(t, after.latest_rtt, i64(20))
+	testing.expect_value(t, after.latest_rtt, 20 * quic.MICROS)
 	testing.expectf(
 		t,
 		after.smoothed_rtt <= before.smoothed_rtt,
@@ -2787,7 +2802,7 @@ conn_reset_after_unacknowledged_fin_replaces_the_data :: proc(t: ^testing.T) {
 	testing.expect(t, n == 3 && e == .None)
 	// The packet with the data and the FIN is lost.
 	lost: [quic.CONNECTION_MAX_DATAGRAM]u8
-	ln, pe := quic.pump(p.client, i64(p.link.now), lost[:])
+	ln, pe := quic.pump(p.client, us(p.link.now), lost[:])
 	testing.expect(t, ln > 0 && pe == .None)
 	for b in p.client.bufs {
 		if b.used && b.id == 0 {
@@ -2892,9 +2907,9 @@ closing_replies :: proc(t: ^testing.T, p: ^Pair, datagram: []u8, count: int, rep
 	out: [quic.CONNECTION_MAX_DATAGRAM]u8
 	last_n := 0
 	for i in 1 ..= count {
-		e := quic.ingest(p.client, i64(p.link.now), 2, datagram)
+		e := quic.ingest(p.client, us(p.link.now), 2, datagram)
 		testing.expect(t, e == .None || e == .Failed, "a closing endpoint takes packets in")
-		n, _ := quic.pump(p.client, i64(p.link.now), out[:])
+		n, _ := quic.pump(p.client, us(p.link.now), out[:])
 		if n > 0 {
 			append(replies, i)
 			last_n = copy(last, out[:n])
@@ -2921,7 +2936,7 @@ conn_lost_close_is_resent_on_peer_packets :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Draining)
 	testing.expect_value(t, quic.queue_ping(p.server), quic.Connection_Error.None)
 	ping: [quic.CONNECTION_MAX_DATAGRAM]u8
-	pn, pe := quic.pump(p.server, i64(p.link.now), ping[:])
+	pn, pe := quic.pump(p.server, us(p.link.now), ping[:])
 	testing.expect(t, pn > 0 && pe == .None)
 	replies: [dynamic]int
 	defer delete(replies)
@@ -2933,15 +2948,15 @@ conn_lost_close_is_resent_on_peer_packets :: proc(t: ^testing.T) {
 	}
 	// The repeat is the close the server never saw.
 	testing.expect(t, an > 0)
-	_ = quic.ingest(p.server, i64(p.link.now), 1, again[:an])
+	_ = quic.ingest(p.server, us(p.link.now), 1, again[:an])
 	testing.expect_value(t, p.server.phase, quic.Connection_Phase.Draining)
 	code, application, closed := quic.peer_close(p.server)
 	testing.expect(t, closed && application && code == 0x10c)
 	// The closing period is three PTOs, max_ack_delay included (RFC 9000
 	// section 10.2); past it the client answers nothing.
-	timer := quic.connection_timer(p.client, i64(p.link.now))
+	timer := quic.connection_timer(p.client, us(p.link.now))
 	testing.expect(t, timer.armed)
-	testing.expect(t, timer.at >= i64(p.link.now) + 3 * quic.recovery_base_pto(&p.client.model, .Application) - 1)
+	testing.expect(t, timer.at >= us(p.link.now) + 3 * quic.recovery_base_pto(&p.client.model, .Application) - 1)
 	out: [quic.CONNECTION_MAX_DATAGRAM]u8
 	_, te := quic.connection_on_timeout(p.client, timer.at, out[:])
 	testing.expect_value(t, te, quic.Connection_Error.None)
@@ -2963,11 +2978,11 @@ conn_failed_connection_resends_its_lost_close :: proc(t: ^testing.T) {
 	// 0x40 starts a two-byte frame type that never arrives: FRAME_ENCODING_ERROR.
 	bad: [128]u8
 	bn := migration_peer_packet(p, bad[:], []u8{0x40}, p.server.model.spaces[2].next_send + 8)
-	testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, bad[:bn]), quic.Connection_Error.Protocol)
+	testing.expect_value(t, quic.ingest(p.client, us(p.link.now), 2, bad[:bn]), quic.Connection_Error.Protocol)
 	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Failed)
 	sent, se := post(p, p.client, {drop = true})
 	testing.expect(t, sent > 0 && se == .None)
-	now := i64(p.link.now)
+	now := us(p.link.now)
 	testing.expect(t, !quic.drain_complete(p.client, now))
 	timer := quic.connection_timer(p.client, now)
 	testing.expect(t, timer.armed && timer.at >= now + 3 * quic.recovery_base_pto(&p.client.model, .Application) - 1)
@@ -3016,7 +3031,7 @@ conn_burst_is_limited_to_the_initial_window :: proc(t: ^testing.T) {
 	data: [32 * 1024]u8
 	n, e := quic.write(p.client, 0, data[:], false)
 	testing.expect(t, n == len(data) && e == .None)
-	now := i64(p.link.now)
+	now := us(p.link.now)
 	out: [quic.CONNECTION_MAX_DATAGRAM]u8
 	burst := 0
 	for _ in 0 ..< 64 {
@@ -3126,13 +3141,13 @@ collect_blocked :: proc(t: ^testing.T, p: ^Pair, datagram: []u8, into: ^Blocked_
 drain_blocked :: proc(t: ^testing.T, p: ^Pair, into: ^Blocked_Frames, drop := false) {
 	out: [quic.CONNECTION_MAX_DATAGRAM]u8
 	for _ in 0 ..< 32 {
-		n, e := quic.pump(p.client, i64(p.link.now), out[:])
+		n, e := quic.pump(p.client, us(p.link.now), out[:])
 		if n == 0 || e != .None {
 			return
 		}
 		collect_blocked(t, p, out[:n], into)
 		if !drop {
-			_ = quic.ingest(p.server, i64(p.link.now), 1, out[:n])
+			_ = quic.ingest(p.server, us(p.link.now), 1, out[:n])
 			server_answers(p)
 		}
 	}
@@ -3142,11 +3157,11 @@ drain_blocked :: proc(t: ^testing.T, p: ^Pair, into: ^Blocked_Frames, drop := fa
 server_answers :: proc(p: ^Pair) {
 	out: [quic.CONNECTION_MAX_DATAGRAM]u8
 	for _ in 0 ..< 32 {
-		n, e := quic.pump(p.server, i64(p.link.now), out[:])
+		n, e := quic.pump(p.server, us(p.link.now), out[:])
 		if n == 0 || e != .None {
 			return
 		}
-		_ = quic.ingest(p.client, i64(p.link.now), 2, out[:n])
+		_ = quic.ingest(p.client, us(p.link.now), 2, out[:n])
 	}
 }
 
@@ -3206,15 +3221,15 @@ conn_flow_blocked_sender_reports_blocked :: proc(t: ^testing.T) {
 	// Each PTO probes with whatever is due; the lost frames go again.
 	out: [quic.CONNECTION_MAX_DATAGRAM]u8
 	for round := 0; round < 8 && (len(seen.data) < 2 || len(seen.streams) < 2); round += 1 {
-		timer := quic.connection_timer(p.client, i64(p.link.now))
+		timer := quic.connection_timer(p.client, us(p.link.now))
 		if !timer.armed || timer.idle {
 			break
 		}
-		p.link.now = max(p.link.now, sim.Tick(timer.at))
-		tn, te := quic.connection_on_timeout(p.client, i64(p.link.now), out[:])
+		p.link.now = max(p.link.now, tick_of(timer.at))
+		tn, te := quic.connection_on_timeout(p.client, us(p.link.now), out[:])
 		if te == .None && tn > 0 {
 			collect_blocked(t, p, out[:tn], &seen)
-			_ = quic.ingest(p.server, i64(p.link.now), 1, out[:tn])
+			_ = quic.ingest(p.server, us(p.link.now), 1, out[:tn])
 			server_answers(p)
 		}
 		drain_blocked(t, p, &seen)
@@ -3256,7 +3271,7 @@ conn_packet_with_many_frames_of_one_kind_is_processed :: proc(t: ^testing.T) {
 	}
 	packet := raw_application_packet(t, p, frame[:at])
 	defer delete(packet)
-	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet), .None)
+	testing.expect_value(t, quic.ingest(p.server, us(p.link.now), p.server.model.path, packet), .None)
 	testing.expect(t, quic.established(p.server), p.server.reason)
 	got: [128]u8
 	rn, fin, e := quic.read(p.server, 0, got[:])
@@ -3284,7 +3299,7 @@ conn_empty_one_rtt_payload_is_a_protocol_violation :: proc(t: ^testing.T) {
 	settle(t, p)
 	packet := raw_application_packet(t, p, nil, 4)
 	defer delete(packet)
-	testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet), quic.Connection_Error.Protocol)
+	testing.expect_value(t, quic.ingest(p.server, us(p.link.now), p.server.model.path, packet), quic.Connection_Error.Protocol)
 	testing.expect_value(t, p.server.fail_code, u64(0xa))
 	testing.expect_value(t, p.server.reason, "packet without frames")
 }
@@ -3316,10 +3331,10 @@ conn_refused_server_certificate_is_closed_with_crypto_error :: proc(t: ^testing.
 	testing.expect_value(t, p.client.reason, "authenticate")
 	testing.expect_value(t, p.client.fail_code, u64(0x100 + 48))
 	out: [1500]u8
-	m, e := quic.pump(p.client, i64(p.link.now), out[:])
+	m, e := quic.pump(p.client, us(p.link.now), out[:])
 	testing.expect_value(t, e, quic.Connection_Error.None)
 	if testing.expect(t, m > 0) {
-		_ = quic.ingest(p.server, i64(p.link.now), 1, out[:m])
+		_ = quic.ingest(p.server, us(p.link.now), 1, out[:m])
 		code, application, closed := quic.peer_close(p.server)
 		testing.expect(t, closed && !application)
 		testing.expect_value(t, code, u64(0x100 + 48))
@@ -3346,9 +3361,9 @@ conn_lost_retirement_is_sent_again_until_acknowledged :: proc(t: ^testing.T) {
 	sends, dropped := 0, false
 	last_pn: u64 = max(u64)
 	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
-	now := i64(p.link.now)
+	now := us(p.link.now)
 	for _ in 0 ..< 400 {
-		now += 10
+		now += 10 * quic.MICROS
 		for c in ([2]^quic.Connection{p.client, p.server}) {
 			n, _, e := quic.pump_to(c, now, buf[:])
 			testing.expect(t, e == .None || e == .Congestion || e == .Anti_Amplification)
@@ -3423,7 +3438,7 @@ conn_stateless_reset_with_a_zero_length_local_cid :: proc(t: ^testing.T) {
 // that refuses it would. A probe is the only datagram that can be too large.
 pmtu_post :: proc(t: ^testing.T, p: ^Pair, c: ^quic.Connection, silent := false) -> int {
 	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
-	n, err := quic.pump(c, i64(p.link.now), buf[:])
+	n, err := quic.pump(c, us(p.link.now), buf[:])
 
 	if err != .None || n == 0 {
 		return 0
@@ -3454,7 +3469,7 @@ pmtu_drive :: proc(t: ^testing.T, p: ^Pair, rounds: int, silent := false) {
 		at: i64
 
 		for c in ([2]^quic.Connection{p.client, p.server}) {
-			timer := quic.connection_timer(c, i64(p.link.now))
+			timer := quic.connection_timer(c, us(p.link.now))
 
 			if timer.armed && (first == nil || timer.at < at) {
 				first, at = c, timer.at
@@ -3465,8 +3480,8 @@ pmtu_drive :: proc(t: ^testing.T, p: ^Pair, rounds: int, silent := false) {
 			return
 		}
 
-		p.link.now = max(p.link.now, sim.Tick(at))
-		n, e := quic.connection_on_timeout(first, i64(p.link.now), buf[:])
+		p.link.now = max(p.link.now, tick_of(at))
+		n, e := quic.connection_on_timeout(first, us(p.link.now), buf[:])
 
 		if e == .None && n > 0 {
 			src, dst := endpoint(first, p)
@@ -3504,7 +3519,7 @@ conn_pmtu_raises_to_what_the_link_carries :: proc(t: ^testing.T) {
 	n, we := quic.write(p.client, 0, body[:], true)
 	testing.expect(t, we == .None && n == len(body))
 	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
-	size, _ := quic.pump(p.client, i64(p.link.now), buf[:])
+	size, _ := quic.pump(p.client, us(p.link.now), buf[:])
 	// Frame headers can leave a few bytes of the datagram unused.
 	testing.expectf(t, size > quic.CONNECTION_MAX_DATAGRAM - 16, "a datagram of %d", size)
 }
@@ -3624,13 +3639,13 @@ conn_multi_stream_packets_survive_loss_and_reordering :: proc(t: ^testing.T) {
 
 	for _ in 0 ..< 16 {
 		settle(t, p)
-		timer := quic.connection_timer(p.client, i64(p.link.now))
+		timer := quic.connection_timer(p.client, us(p.link.now))
 
 		if !timer.armed || timer.kind == .None {
 			break
 		}
 
-		p.link.now = max(p.link.now, sim.Tick(timer.at))
+		p.link.now = max(p.link.now, tick_of(timer.at))
 		packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 		n, err := quic.connection_on_timeout(p.client, timer.at, packet[:])
 		assert(err == .None)
@@ -3694,13 +3709,13 @@ conn_multi_stream_fins_survive_loss :: proc(t: ^testing.T) {
 
 	for _ in 0 ..< 16 {
 		settle(t, p)
-		timer := quic.connection_timer(p.client, i64(p.link.now))
+		timer := quic.connection_timer(p.client, us(p.link.now))
 
 		if !timer.armed || timer.kind == .None {
 			break
 		}
 
-		p.link.now = max(p.link.now, sim.Tick(timer.at))
+		p.link.now = max(p.link.now, tick_of(timer.at))
 		packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 		n, err := quic.connection_on_timeout(p.client, timer.at, packet[:])
 		assert(err == .None)

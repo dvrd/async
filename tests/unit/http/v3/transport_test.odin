@@ -480,7 +480,7 @@ h3_peer_ack_delay_exponent_scales_its_ack_delay :: proc(t: ^testing.T) {
 	c.transport.initialized = true
 	testing.expect(t, client_timing_adopt(c))
 	testing.expect_value(t, c.transport.model.peer_ack_delay_exponent, 5)
-	testing.expect_value(t, quic.ack_delay_ms(1000, c.transport.model.peer_ack_delay_exponent), i64(32))
+	testing.expect_value(t, quic.ack_delay_micros(1000, c.transport.model.peer_ack_delay_exponent), i64(32000))
 
 	s := new(Live)
 	defer free(s)

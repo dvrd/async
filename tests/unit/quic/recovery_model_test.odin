@@ -21,9 +21,9 @@ init_sets_the_rfc_9002_defaults :: proc(t: ^testing.T) {
 	testing.expect(t, m.initialized)
 	testing.expect_value(t, m.congestion_window, 12000)
 	testing.expect_value(t, m.ssthresh, i64(-1))
-	testing.expect_value(t, m.smoothed_rtt, K_INITIAL_RTT_MS)
-	testing.expect_value(t, m.rttvar, K_INITIAL_RTT_MS / 2)
-	testing.expect_value(t, m.max_ack_delay, K_MAX_ACK_DELAY_MS)
+	testing.expect_value(t, m.smoothed_rtt, K_INITIAL_RTT)
+	testing.expect_value(t, m.rttvar, K_INITIAL_RTT / 2)
+	testing.expect_value(t, m.max_ack_delay, K_MAX_ACK_DELAY)
 	testing.expect_value(t, m.peer_ack_delay_exponent, K_ACK_DELAY_EXPONENT)
 	testing.expect_value(t, m.next_send_stream, u64(0))
 	testing.expect_value(t, m.next_recv_stream, u64(1))
@@ -88,7 +88,7 @@ stats_mirrors_the_model :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.pto_count, 2)
 	testing.expect_value(t, s.path_received, 5)
 	testing.expect_value(t, s.congestion_window, 12000)
-	testing.expect_value(t, s.smoothed_rtt, K_INITIAL_RTT_MS)
+	testing.expect_value(t, s.smoothed_rtt, K_INITIAL_RTT)
 }
 
 @(test)
@@ -121,7 +121,7 @@ windows_follow_rfc_9002_section_7_2 :: proc(t: ^testing.T) {
 
 @(test)
 published_constants_and_self_check :: proc(t: ^testing.T) {
-	testing.expect_value(t, initial_handshake_pto(), i64(997))
+	testing.expect_value(t, initial_handshake_pto(), 999 * MICROS)
 	period, duration, persistent := persistent_congestion_example()
 	testing.expect_value(t, period, 7)
 	testing.expect_value(t, duration, 6)
@@ -201,7 +201,7 @@ migrate_path_starts_a_new_congestion_epoch :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.bytes_in_flight, 0)
 	testing.expect_value(t, m.congestion_window, 12000)
 	testing.expect_value(t, m.ssthresh, i64(-1))
-	testing.expect_value(t, m.smoothed_rtt, K_INITIAL_RTT_MS)
+	testing.expect_value(t, m.smoothed_rtt, K_INITIAL_RTT)
 	testing.expect(t, !m.has_first_rtt && !m.in_recovery)
 	testing.expect_value(t, m.first_rtt_sample, i64(900))
 	testing.expect_value(t, m.pto_count, 0)
@@ -250,8 +250,8 @@ reject_early_packets_retires_only_application_packets :: proc(t: ^testing.T) {
 early_key_discard_at_is_three_ptos_and_saturates :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
-	// 333 + 4 * 166 + 25 = 1022 per PTO in the application space.
-	testing.expect_value(t, recovery_early_key_discard_at(&h.m, 1000), i64(1000 + 3 * 1022))
+	// 333 + 4 * 166.5 + 25 = 1024 ms per PTO in the application space.
+	testing.expect_value(t, recovery_early_key_discard_at(&h.m, 1000), 1000 + 3 * 1024 * MICROS)
 	testing.expect_value(t, recovery_early_key_discard_at(&h.m, max(i64) - 10), max(i64))
 }
 

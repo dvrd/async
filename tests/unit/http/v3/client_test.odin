@@ -1685,17 +1685,20 @@ client_idle_stale_leaves_a_pto_before_the_negotiated_timeout :: proc(t: ^testing
 	c := new(Client)
 	defer free(c)
 	c.adopted = true
+	// The connection counts microseconds; client_idle_stale is handed
+	// transport_now's milliseconds.
 	testing.expect(t, quic.idle_configure(&c.transport.idle, 400, 30_000, 1000))
+	c.transport.idle = quic.idle_rescaled(c.transport.idle, quic.MICROS)
 	c.transport.model.initialized = true
-	c.transport.model.granularity = 1
-	c.transport.model.smoothed_rtt = 100
-	c.transport.model.rttvar = 50
-	c.transport.model.max_ack_delay = 25
-	testing.expect_value(t, quic.recovery_base_pto(&c.transport.model), i64(325))
+	c.transport.model.granularity = quic.K_GRANULARITY
+	c.transport.model.smoothed_rtt = 100 * quic.MICROS
+	c.transport.model.rttvar = 50 * quic.MICROS
+	c.transport.model.max_ack_delay = 25 * quic.MICROS
+	testing.expect_value(t, quic.recovery_base_pto(&c.transport.model), 325 * quic.MICROS)
 	testing.expect(t, !client_idle_stale(c, 1000 + 74), "quiet for 74 ms")
 	testing.expect(t, client_idle_stale(c, 1000 + 75), "quiet for 75 ms")
 
-	c.transport.model.smoothed_rtt = 400
+	c.transport.model.smoothed_rtt = 400 * quic.MICROS
 	testing.expect(t, client_idle_stale(c, 1000), "a PTO past the timeout")
 
 	c.transport.idle.local_ms = 0

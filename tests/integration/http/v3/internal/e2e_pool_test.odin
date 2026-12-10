@@ -154,7 +154,7 @@ e2e_lane_is_replaced_after_the_server_idle_timeout :: proc(t: ^testing.T) {
 		window := time.Duration(0)
 
 		if lane != nil && !client_idle_stale(lane, transport_now()) {
-			pto_ms := quic.recovery_base_pto(&lane.transport.model)
+			pto_ms := quic.recovery_base_pto(&lane.transport.model) / quic.MICROS
 			window = time.Duration(400 - pto_ms) * time.Millisecond
 		}
 
@@ -248,12 +248,12 @@ e2e_lane_timing :: proc(pool: ^Pool) -> string {
 			continue
 		}
 
-		now := transport_now()
+		now := transport_now_us()
 		timing := quic.timing_stats(&c.transport, now)
 		model := &c.transport.model
 
 		return fmt.tprintf(
-			"lane: base PTO %d ms (smoothed_rtt %d, rttvar %d, max_ack_delay %d), idle period %d ms, negotiated %d ms, peer idle %d ms, quiet for %d ms",
+			"lane: base PTO %d ms (smoothed_rtt %d us, rttvar %d us, max_ack_delay %d us), idle period %d ms, negotiated %d ms, peer idle %d ms, quiet for %d ms",
 			timing.base_pto_ms,
 			model.smoothed_rtt,
 			model.rttvar,
@@ -261,7 +261,7 @@ e2e_lane_timing :: proc(pool: ^Pool) -> string {
 			timing.effective_timeout_ms,
 			timing.negotiated_timeout_ms,
 			c.peer_idle_ms,
-			now - c.transport.idle.last_activity,
+			(now - c.transport.idle.last_activity) / quic.MICROS,
 		)
 	}
 

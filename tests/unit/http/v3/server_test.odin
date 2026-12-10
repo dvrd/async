@@ -674,7 +674,7 @@ h3_deadline_closed_connection_answers_datagrams_with_its_close :: proc(t: ^testi
 	assert(s.timeout_closing && !s.dead)
 	// The transport seals the close on its next pump and keeps it.
 	packet: [1200]u8
-	n, pe := quic.pump(&s.transport, transport_now(), packet[:])
+	n, pe := quic.pump(&s.transport, transport_now_us(), packet[:])
 	assert(pe == .None && n > 0)
 	assert(s.transport.phase == .Draining && s.transport.closing_len > 0)
 	datagram := [?]u8{0x40, 1, 2, 3, 4, 5, 6, 7}
@@ -809,8 +809,8 @@ h3_live_next_due_is_the_earliest_timer :: proc(t: ^testing.T) {
 	now := transport_now()
 	transport := max(i64)
 
-	if timer := quic.connection_timer(&s.transport, now); timer.armed {
-		transport = timer.at
+	if at, armed := transport_timer_ms(&s.transport); armed {
+		transport = at
 	}
 
 	testing.expect(t, transport > now + 100, "the transport's own timer is far")

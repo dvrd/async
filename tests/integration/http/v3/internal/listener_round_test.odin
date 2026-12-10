@@ -58,7 +58,7 @@ round_test_nonselected :: proc(t: ^testing.T, queued: int, admission: bool, faul
 	peer.adopted = true
 	peer.transport.initialized = true
 	peer.transport.phase = .Draining
-	peer.transport.draining_until = transport_now() + 10000
+	peer.transport.draining_until = transport_now_us() + 10000 * quic.MICROS
 	peer.shutdown.close_started = true
 	peer.pending_output.n = 1
 	peer.pending_output.bytes[0] = 0x47
@@ -161,7 +161,7 @@ h3_server_nonselected_adopted_drain_expires_during_queued_ingress :: proc(t: ^te
 	peer.adopted = true
 	peer.transport.initialized = true
 	peer.transport.phase = .Draining
-	peer.transport.draining_until = transport_now() - 1
+	peer.transport.draining_until = transport_now_us() - 1
 	_ = live_in_stream(peer, 0)
 	peer.in_streams[0].dispatched = true
 	peer.on_request_user = &probe
@@ -239,7 +239,7 @@ h3_server_serves_an_established_peer_after_its_datagrams :: proc(t: ^testing.T) 
 	peer.adopted = true
 	peer.transport.initialized = true
 	peer.transport.phase = .Draining
-	peer.transport.draining_until = transport_now() + 10000
+	peer.transport.draining_until = transport_now_us() + 10000 * quic.MICROS
 	peer.shutdown.close_started = true
 	_ = live_in_stream(peer, 0)
 	peer.in_streams[0].dispatched = true

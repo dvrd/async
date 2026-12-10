@@ -25,12 +25,12 @@ pair_round :: proc(t: ^testing.T, p: ^Pair) {
 	}
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 	for c in ([2]^quic.Connection{p.client, p.server}) {
-		timer := quic.connection_timer(c, i64(p.link.now))
+		timer := quic.connection_timer(c, us(p.link.now))
 		if !timer.armed {
 			continue
 		}
-		p.link.now = max(p.link.now, sim.Tick(timer.at))
-		if n, e := quic.connection_on_timeout(c, i64(p.link.now), packet[:]); e == .None && n > 0 {
+		p.link.now = max(p.link.now, tick_of(timer.at))
+		if n, e := quic.connection_on_timeout(c, us(p.link.now), packet[:]); e == .None && n > 0 {
 			src, dst := endpoint(c, p)
 			_ = sim.send(&p.link, src, dst, packet[:n], {})
 		}
@@ -195,7 +195,7 @@ inject_from_client :: proc(t: ^testing.T, p: ^Pair, content: []u8) -> quic.Conne
 	packet := raw_application_packet(t, p, content)
 	defer delete(packet)
 	p.client.model.spaces[2].next_send += 1
-	return quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet)
+	return quic.ingest(p.server, us(p.link.now), p.server.model.path, packet)
 }
 
 // Stream scheduling is round-robin (RFC 9000 section 2.3 leaves it to the
@@ -214,9 +214,9 @@ conn_streams_share_packets_round_robin :: proc(t: ^testing.T) {
 	}
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
 	for _ in 0 ..< 3 {
-		n, e := quic.pump(p.client, i64(p.link.now), packet[:])
+		n, e := quic.pump(p.client, us(p.link.now), packet[:])
 		testing.expect(t, n > 0 && e == .None)
-		testing.expect_value(t, quic.ingest(p.server, i64(p.link.now), p.server.model.path, packet[:n]), quic.Connection_Error.None)
+		testing.expect_value(t, quic.ingest(p.server, us(p.link.now), p.server.model.path, packet[:n]), quic.Connection_Error.None)
 	}
 	testing.expect(t, quic.recv_pending(p.server, 0))
 	testing.expect(t, quic.recv_pending(p.server, 4))
@@ -474,10 +474,10 @@ conn_released_reset_stream_returns_its_unread_connection_credit :: proc(t: ^test
 				break
 			}
 			for c in ([2]^quic.Connection{p.client, p.server}) {
-				if timer := quic.connection_timer(c, i64(p.link.now)); timer.armed {
+				if timer := quic.connection_timer(c, us(p.link.now)); timer.armed {
 					p.link.now = max(p.link.now, sim_tick(timer.at))
 					packet: [quic.CONNECTION_MAX_DATAGRAM]u8
-					if tn, te := quic.connection_on_timeout(c, i64(p.link.now), packet[:]); te == .None && tn > 0 {
+					if tn, te := quic.connection_on_timeout(c, us(p.link.now), packet[:]); te == .None && tn > 0 {
 						src, dst := endpoint(c, p)
 						_ = sim_send(p, src, dst, packet[:tn])
 					}
@@ -490,7 +490,7 @@ conn_released_reset_stream_returns_its_unread_connection_credit :: proc(t: ^test
 	testing.expect_value(t, p.client.model.max_data, limit + 200)
 }
 
-sim_tick :: proc(at: i64) -> sim.Tick {return sim.Tick(at)}
+sim_tick :: proc(at: i64) -> sim.Tick {return tick_of(at)}
 
 sim_send :: proc(p: ^Pair, src, dst: sim.Address, packet: []u8) -> sim.Error {
 	return sim.send(&p.link, src, dst, packet, {})
@@ -672,7 +672,7 @@ bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
 		sent := 0
 		for c in ([2]^quic.Connection{p.client, p.server}) {
 			for _ in 0 ..< 12 {
-				n, e := quic.pump(c, i64(p.link.now), packet[:])
+				n, e := quic.pump(c, us(p.link.now), packet[:])
 				if !testing.expect(t, e == .None || e == .Congestion, c.reason) {
 					return
 				}
@@ -703,8 +703,8 @@ bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
 		if sent == 0 && p.link.stats.packets == 0 {
 			// Nothing moves until a timer does.
 			for c in ([2]^quic.Connection{p.client, p.server}) {
-				if timer := quic.connection_timer(c, i64(p.link.now)); timer.armed && timer.at > until {
-					until = timer.at
+				if timer := quic.connection_timer(c, us(p.link.now)); timer.armed && i64(tick_of(timer.at)) > until {
+					until = i64(tick_of(timer.at))
 				}
 			}
 		}
@@ -721,11 +721,11 @@ bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
 			return
 		}
 		for c in ([2]^quic.Connection{p.client, p.server}) {
-			timer := quic.connection_timer(c, i64(p.link.now))
-			if !timer.armed || timer.at > i64(p.link.now) {
+			timer := quic.connection_timer(c, us(p.link.now))
+			if !timer.armed || timer.at > us(p.link.now) {
 				continue
 			}
-			n, e := quic.connection_on_timeout(c, i64(p.link.now), packet[:])
+			n, e := quic.connection_on_timeout(c, us(p.link.now), packet[:])
 			if !testing.expect(t, e == .None || e == .Congestion, c.reason) {
 				return
 			}
@@ -744,7 +744,7 @@ bulk_transfer :: proc(t: ^testing.T, p: ^Pair) {
 	// Let the last acknowledgments land; every block then returns to the pool.
 	for _ in 0 ..< 64 {
 		for c in ([2]^quic.Connection{p.client, p.server}) {
-			if n, e := quic.pump(c, i64(p.link.now), packet[:]); e == .None && n > 0 {
+			if n, e := quic.pump(c, us(p.link.now), packet[:]); e == .None && n > 0 {
 				src, dst := endpoint(c, p)
 				_ = sim.send(&p.link, src, dst, packet[:n], {})
 			}
@@ -832,7 +832,7 @@ conn_adoption_sizes_windows_from_config_and_allocates_on_demand :: proc(t: ^test
 	testing.expect(t, n == quic.POOL_BLOCK && e == .None)
 	// The first packet carries a datagram's worth, not 256 bytes.
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
-	pn, pe := quic.pump(candidate, i64(p.link.now), packet[:])
+	pn, pe := quic.pump(candidate, us(p.link.now), packet[:])
 	testing.expect(t, pe == .None && pn > 1000 && pn <= 1200)
 	context.allocator = previous
 	quic.connection_destroy(candidate)
@@ -933,7 +933,7 @@ conn_http3_windows_hold_every_stream_full_at_unaligned_offsets :: proc(t: ^testi
 		moved := 0
 		for c in ([2]^quic.Connection{p.client, p.server}) {
 			for _ in 0 ..< 12 {
-				n, e := quic.pump(c, i64(p.link.now), packet[:])
+				n, e := quic.pump(c, us(p.link.now), packet[:])
 				if !testing.expectf(t, e == .None || e == .Congestion, "round %d pump on %s: %v, server %q, client %q", rounds, "client" if c == p.client else "server", e, p.server.reason, p.client.reason) {
 					return
 				}
@@ -951,8 +951,8 @@ conn_http3_windows_hold_every_stream_full_at_unaligned_offsets :: proc(t: ^testi
 				break
 			}
 			for c in ([2]^quic.Connection{p.client, p.server}) {
-				if timer := quic.connection_timer(c, i64(p.link.now)); timer.armed && timer.at > until {
-					until = timer.at
+				if timer := quic.connection_timer(c, us(p.link.now)); timer.armed && i64(tick_of(timer.at)) > until {
+					until = i64(tick_of(timer.at))
 				}
 			}
 		}
@@ -961,11 +961,11 @@ conn_http3_windows_hold_every_stream_full_at_unaligned_offsets :: proc(t: ^testi
 			return
 		}
 		for c in ([2]^quic.Connection{p.client, p.server}) {
-			timer := quic.connection_timer(c, i64(p.link.now))
-			if !timer.armed || timer.at > i64(p.link.now) {
+			timer := quic.connection_timer(c, us(p.link.now))
+			if !timer.armed || timer.at > us(p.link.now) {
 				continue
 			}
-			n, e := quic.connection_on_timeout(c, i64(p.link.now), packet[:])
+			n, e := quic.connection_on_timeout(c, us(p.link.now), packet[:])
 			if !testing.expectf(t, e == .None || e == .Congestion, "round %d timeout on %s: %v, server %q, client %q", rounds, "client" if c == p.client else "server", e, p.server.reason, p.client.reason) {
 				return
 			}
@@ -1020,7 +1020,7 @@ conn_stream_credit_leaves_application_limited_alone :: proc(t: ^testing.T) {
 	testing.expect(t, rn == 3 && re == .None)
 	p.client.model.app_limited = false
 	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
-	sent, pe := quic.pump(p.client, i64(p.link.now), buf[:])
+	sent, pe := quic.pump(p.client, us(p.link.now), buf[:])
 	testing.expect(t, sent > 0 && pe == .None)
 	testing.expect(t, p.client.model.live_packets > 0, "the credit went out")
 	testing.expect(t, !p.client.model.app_limited)
@@ -1038,10 +1038,10 @@ run_out :: proc(t: ^testing.T, p: ^Pair) {
 		}
 		fired := false
 		for c in ([2]^quic.Connection{p.client, p.server}) {
-			if timer := quic.connection_timer(c, i64(p.link.now)); timer.armed && !timer.idle {
+			if timer := quic.connection_timer(c, us(p.link.now)); timer.armed && !timer.idle {
 				p.link.now = max(p.link.now, sim_tick(timer.at))
 				packet: [quic.CONNECTION_MAX_DATAGRAM]u8
-				if tn, te := quic.connection_on_timeout(c, i64(p.link.now), packet[:]); te == .None && tn > 0 {
+				if tn, te := quic.connection_on_timeout(c, us(p.link.now), packet[:]); te == .None && tn > 0 {
 					src, dst := endpoint(c, p)
 					_ = sim_send(p, src, dst, packet[:tn])
 					fired = true

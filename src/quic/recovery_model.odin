@@ -1,7 +1,8 @@
 // Deterministic QUIC transport model: loss recovery, congestion control, flow
 // control and packet-number state. Every Connection runs on it, and the
-// simulated link (tests/support/quic_sim) drives it in tests. Ticks are explicit; the
-// default tick is one millisecond so RFC 9002 constants apply directly. Storage is the
+// simulated link (tests/support/quic_sim) drives it in tests. Ticks are explicit
+// and count microseconds (MICROS to the millisecond), so a round trip below a
+// millisecond is measured. Storage is the
 // caller's fixed packet and stream tables (at most 64 packets in each number
 // space and 32 streams). Datagram bytes are not retained.
 
@@ -13,10 +14,16 @@ import "core:mem"
 K_PACKET_THRESHOLD :: 3
 K_TIME_NUM :: 9
 K_TIME_DEN :: 8
-K_GRANULARITY_MS :: i64(1)
-K_INITIAL_RTT_MS :: i64(333)
+// A connection keeps time in microseconds: every now, timer and RTT of the
+// recovery model, the idle timer and the paths. A smoothed RTT under a
+// millisecond (a LAN, loopback) is then measured rather than read as 0, and
+// the pacer releases packets by the microsecond. Durations in the protocol's
+// own milliseconds (max_ack_delay, max_idle_timeout) are scaled by MICROS.
+MICROS :: i64(1000)
+K_GRANULARITY :: 1 * MICROS
+K_INITIAL_RTT :: 333 * MICROS
 K_PERSISTENT_CONGESTION_THRESHOLD :: 3
-K_MAX_ACK_DELAY_MS :: i64(25)
+K_MAX_ACK_DELAY :: 25 * MICROS
 // The ack_delay_exponent both sides use while neither advertises one (RFC 9000
 // section 18.2): the ACK Delay field counts units of 8 microseconds.
 K_ACK_DELAY_EXPONENT :: u64(3)
@@ -347,10 +354,10 @@ recovery_init :: proc(
 		local_cid_len     = len(local_cid),
 		peer_cid_len      = len(peer_cid),
 		max_datagram_size = max_datagram_size,
-		granularity       = K_GRANULARITY_MS,
-		max_ack_delay     = K_MAX_ACK_DELAY_MS,
-		smoothed_rtt      = K_INITIAL_RTT_MS,
-		rttvar            = K_INITIAL_RTT_MS / 2,
+		granularity       = K_GRANULARITY,
+		max_ack_delay     = K_MAX_ACK_DELAY,
+		smoothed_rtt      = K_INITIAL_RTT,
+		rttvar            = K_INITIAL_RTT / 2,
 		ssthresh          = -1,
 		congestion_window = cwnd,
 		pacer_tokens      = cwnd,
@@ -498,18 +505,17 @@ minimum_window :: proc(max_datagram_size: int) -> int {
 	return K_MINIMUM_WINDOW_PACKETS * max_datagram_size
 }
 
-// Pseudocode order: rttvar = kInitialRtt/2, then smoothed + max(4*rttvar, 1ms).
-// Real-valued 4*(333/2) is 666 and the RFC text calls 999 ms "1 second".
-// Integer milliseconds follow the assignment order and yield 997.
+// Pseudocode order: rttvar = kInitialRtt/2, then smoothed + max(4*rttvar, 1ms):
+// 999 ms, which the RFC text calls "1 second".
 initial_handshake_pto :: proc() -> i64 {
-	rttvar := K_INITIAL_RTT_MS / 2
+	rttvar := K_INITIAL_RTT / 2
 	varied := 4 * rttvar
 
-	if varied < K_GRANULARITY_MS {
-		varied = K_GRANULARITY_MS
+	if varied < K_GRANULARITY {
+		varied = K_GRANULARITY
 	}
 
-	return K_INITIAL_RTT_MS + varied
+	return K_INITIAL_RTT + varied
 }
 
 // RFC 9002 §7.6.3 published arithmetic, in the example's own time units.
@@ -544,13 +550,13 @@ recovery_self_check :: proc() -> bool {
 
 	period, duration, persistent := persistent_congestion_example()
 
-	if period != 7 || duration != 6 || !persistent || initial_handshake_pto() != 997 {
+	if period != 7 || duration != 6 || !persistent || initial_handshake_pto() != 999 * MICROS {
 		return false
 	}
 
 	return(
 		K_PACKET_THRESHOLD == 3 &&
-		K_MAX_ACK_DELAY_MS == 25 &&
+		K_MAX_ACK_DELAY == 25 * MICROS &&
 		K_ANTI_AMPLIFICATION == 3 &&
 		LINUX_PEER_UNSUPPORTED \
 	)
@@ -577,8 +583,8 @@ recovery_migrate_path :: proc(m: ^Recovery, now: i64) {
 	m.congestion_window = initial_window(m.max_datagram_size)
 	m.ssthresh = -1
 	m.latest_rtt = 0
-	m.smoothed_rtt = K_INITIAL_RTT_MS
-	m.rttvar = K_INITIAL_RTT_MS / 2
+	m.smoothed_rtt = K_INITIAL_RTT
+	m.rttvar = K_INITIAL_RTT / 2
 	m.min_rtt = 0
 	m.has_first_rtt = false
 	m.first_rtt_sample = now

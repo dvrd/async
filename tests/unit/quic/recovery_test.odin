@@ -54,13 +54,14 @@ pto_duration_backs_off_and_adds_ack_delay_in_application :: proc(t: ^testing.T) 
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
 	m := &h.m
-	testing.expect_value(t, pto_duration(m, .Initial), i64(333 + 664))
-	testing.expect_value(t, pto_duration(m, .Application), i64(333 + 664 + 25))
+	// 333 ms and four times its half, 166.5 ms.
+	testing.expect_value(t, pto_duration(m, .Initial), (333 + 666) * MICROS)
+	testing.expect_value(t, pto_duration(m, .Application), (333 + 666 + 25) * MICROS)
 	m.pto_count = 2
-	testing.expect_value(t, pto_duration(m, .Initial), i64(4 * 997))
-	testing.expect_value(t, pto_duration(m, .Application), i64(4 * 997 + 4 * 25))
+	testing.expect_value(t, pto_duration(m, .Initial), 4 * 999 * MICROS)
+	testing.expect_value(t, pto_duration(m, .Application), (4 * 999 + 4 * 25) * MICROS)
 	m.pto_count = 1000
-	testing.expect_value(t, pto_duration(m, .Initial), i64(997) << 30) // backoff stops at 2^30
+	testing.expect_value(t, pto_duration(m, .Initial), (999 * MICROS) << 30) // backoff stops at 2^30
 	m.smoothed_rtt = max(i64) / 2
 	m.rttvar = max(i64)
 	testing.expect_value(t, pto_duration(m, .Application), max(i64))
@@ -72,12 +73,12 @@ pto_duration_backs_off_and_adds_ack_delay_in_application :: proc(t: ^testing.T) 
 
 @(test)
 base_pto_ignores_backoff :: proc(t: ^testing.T) {
-	testing.expect_value(t, recovery_base_pto(nil), i64(1000))
+	testing.expect_value(t, recovery_base_pto(nil), 1000 * MICROS)
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
 	h.m.pto_count = 5
-	testing.expect_value(t, recovery_base_pto(&h.m), i64(1022))
-	testing.expect_value(t, recovery_base_pto(&h.m, .Handshake), i64(997))
+	testing.expect_value(t, recovery_base_pto(&h.m), 1024 * MICROS)
+	testing.expect_value(t, recovery_base_pto(&h.m, .Handshake), 999 * MICROS)
 }
 
 @(test)
@@ -87,14 +88,14 @@ loss_detection_timer_prefers_loss_then_anti_deadlock_then_probe :: proc(t: ^test
 	unit_boot(t, &h, .Client)
 	m := &h.m
 	timer := recovery_loss_detection_timer(m, 100)
-	testing.expect(t, timer.armed && timer.kind == .Anti_Deadlock_Initial && timer.at == 1097)
+	testing.expect(t, timer.armed && timer.kind == .Anti_Deadlock_Initial && timer.at == 100 + 999 * MICROS)
 	testing.expect_value(t, recovery_arm_handshake(m), Recovery_Error.None)
 	timer = recovery_loss_detection_timer(m, 100)
 	testing.expect(t, timer.kind == .Anti_Deadlock_Handshake && timer.space == .Handshake)
 	m.spaces[0].ack_eliciting_flight = 1
 	m.spaces[0].last_ack_eliciting_at = 50
 	timer = recovery_loss_detection_timer(m, 100)
-	testing.expect(t, timer.kind == .Probe && timer.space == .Initial && timer.at == 50 + 997)
+	testing.expect(t, timer.kind == .Probe && timer.space == .Initial && timer.at == 50 + 999 * MICROS)
 	m.spaces[1].has_loss_at = true
 	m.spaces[1].loss_at = 70
 	timer = recovery_loss_detection_timer(m, 100)
@@ -113,7 +114,7 @@ loss_detection_timer_holds_application_pto_until_confirmed :: proc(t: ^testing.T
 	testing.expect(t, !recovery_loss_detection_timer(m, 20).armed)
 	m.handshake_confirmed = true
 	timer := recovery_loss_detection_timer(m, 20)
-	testing.expect(t, timer.armed && timer.space == .Application && timer.at == 10 + 1022)
+	testing.expect(t, timer.armed && timer.space == .Application && timer.at == 10 + 1024 * MICROS)
 	testing.expect(t, !recovery_loss_detection_timer(m, 20, false).armed)
 }
 
@@ -127,13 +128,13 @@ on_timeout_counts_ptos_and_refuses_early_calls :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, Recovery_Error.Invalid_State) // nothing armed
 	m.spaces[0].ack_eliciting_flight = 1
 	m.spaces[0].last_ack_eliciting_at = 0
-	_, _, err = recovery_on_timeout(m, 996, nil)
+	_, _, err = recovery_on_timeout(m, 999 * MICROS - 1, nil)
 	testing.expect_value(t, err, Recovery_Error.Invalid_Input) // fired before the timer
 	testing.expect_value(t, m.pto_count, 0)
-	_, kind, e2 := recovery_on_timeout(m, 997, nil)
+	_, kind, e2 := recovery_on_timeout(m, 999 * MICROS, nil)
 	testing.expect(t, e2 == .None && kind == .Probe)
 	testing.expect_value(t, m.pto_count, 1)
-	_, _, err = recovery_on_timeout(m, 997, nil)
+	_, _, err = recovery_on_timeout(m, 999 * MICROS, nil)
 	testing.expect_value(t, err, Recovery_Error.Invalid_Input) // the backed-off probe is later
 }
 
@@ -157,7 +158,7 @@ pto_frees_a_slot_for_its_probe_only_when_the_space_is_full :: proc(t: ^testing.T
 		m.live_packets = n
 	}
 	fill(m, len(h.ap) - 1)
-	_, kind, err := recovery_on_timeout(m, 10_000, nil)
+	_, kind, err := recovery_on_timeout(m, 10_000 * MICROS, nil)
 	testing.expect(t, err == .None && kind == .Probe)
 	testing.expect_value(t, m.live_packets, len(h.ap) - 1)
 	testing.expect_value(t, m.bytes_in_flight, (len(h.ap) - 1) * 1200)
@@ -167,7 +168,7 @@ pto_frees_a_slot_for_its_probe_only_when_the_space_is_full :: proc(t: ^testing.T
 	f := &full.m
 	f.handshake_confirmed = true
 	fill(f, len(full.ap))
-	_, kind, err = recovery_on_timeout(f, 10_000, nil)
+	_, kind, err = recovery_on_timeout(f, 10_000 * MICROS, nil)
 	testing.expect(t, err == .None && kind == .Probe)
 	testing.expect_value(t, f.live_packets, len(full.ap) - 1)
 	testing.expect_value(t, f.bytes_in_flight, (len(full.ap) - 1) * 1200)
@@ -192,47 +193,47 @@ anti_deadlock_timer_runs_from_the_event_that_armed_it :: proc(t: ^testing.T) {
 	m.peak_packets = 1
 	m.bytes_in_flight = 1200
 	m.spaces[0].ack_eliciting_flight = 1
-	_, err := recovery_acknowledge(m, 100, .Initial, 0, 0, 0, false, 0, nil)
+	_, err := recovery_acknowledge(m, 100 * MICROS, .Initial, 0, 0, 0, false, 0, nil)
 	testing.expect_value(t, err, Recovery_Error.None)
 	// RTT 100, rttvar 50: one PTO is 100 + 4*50 = 300 from the ACK at 100.
-	testing.expect_value(t, pto_duration(m, .Initial), i64(300))
-	for now in ([]i64{100, 200, 399, 5000}) {
+	testing.expect_value(t, pto_duration(m, .Initial), 300 * MICROS)
+	for now in ([]i64{100 * MICROS, 200 * MICROS, 400 * MICROS - 1, 5000 * MICROS}) {
 		timer := recovery_loss_detection_timer(m, now)
 		testing.expect(t, timer.armed && timer.kind == .Anti_Deadlock_Initial && timer.space == .Initial)
-		testing.expect_value(t, timer.at, i64(400))
+		testing.expect_value(t, timer.at, 400 * MICROS)
 	}
-	_, _, early := recovery_on_timeout(m, 399, nil)
+	_, _, early := recovery_on_timeout(m, 400 * MICROS - 1, nil)
 	testing.expect_value(t, early, Recovery_Error.Invalid_Input)
 	testing.expect_value(t, m.pto_count, 0)
-	_, kind, fired := recovery_on_timeout(m, 400, nil)
+	_, kind, fired := recovery_on_timeout(m, 400 * MICROS, nil)
 	testing.expect(t, fired == .None && kind == .Anti_Deadlock_Initial)
 	testing.expect_value(t, m.pto_count, 1)
 	// The next one runs from the timeout, backed off: 400 + 2*300.
-	testing.expect_value(t, recovery_loss_detection_timer(m, 401).at, i64(1000))
-	testing.expect_value(t, recovery_loss_detection_timer(m, 999).at, i64(1000))
-	_, _, early = recovery_on_timeout(m, 999, nil)
+	testing.expect_value(t, recovery_loss_detection_timer(m, 401 * MICROS).at, 1000 * MICROS)
+	testing.expect_value(t, recovery_loss_detection_timer(m, 1000 * MICROS - 1).at, 1000 * MICROS)
+	_, _, early = recovery_on_timeout(m, 1000 * MICROS - 1, nil)
 	testing.expect_value(t, early, Recovery_Error.Invalid_Input)
-	_, kind, fired = recovery_on_timeout(m, 1003, nil)
+	_, kind, fired = recovery_on_timeout(m, 1003 * MICROS, nil)
 	testing.expect(t, fired == .None && kind == .Anti_Deadlock_Initial)
 	testing.expect_value(t, m.pto_count, 2)
-	testing.expect_value(t, recovery_loss_detection_timer(m, 1100).at, i64(1003 + 4 * 300))
+	testing.expect_value(t, recovery_loss_detection_timer(m, 1100 * MICROS).at, (1003 + 4 * 300) * MICROS)
 	// Handshake keys rearm it from the latest time the model was handed.
 	testing.expect_value(t, recovery_arm_handshake(m), Recovery_Error.None)
-	timer := recovery_loss_detection_timer(m, 2000)
+	timer := recovery_loss_detection_timer(m, 2000 * MICROS)
 	testing.expect(t, timer.kind == .Anti_Deadlock_Handshake && timer.space == .Handshake)
-	testing.expect_value(t, timer.at, i64(1003 + 4 * 300))
-	_, kind, fired = recovery_on_timeout(m, 1003 + 4 * 300, nil)
+	testing.expect_value(t, timer.at, (1003 + 4 * 300) * MICROS)
+	_, kind, fired = recovery_on_timeout(m, (1003 + 4 * 300) * MICROS, nil)
 	testing.expect(t, fired == .None && kind == .Anti_Deadlock_Handshake)
 	testing.expect_value(t, m.pto_count, 3)
 	// The probe and loss kinds still run from their packets.
 	m.spaces[1].ack_eliciting_flight = 1
-	m.spaces[1].last_ack_eliciting_at = 50
-	timer = recovery_loss_detection_timer(m, 9000)
-	testing.expect(t, timer.kind == .Probe && timer.at == 50 + 8 * 300)
+	m.spaces[1].last_ack_eliciting_at = 50 * MICROS
+	timer = recovery_loss_detection_timer(m, 9000 * MICROS)
+	testing.expect(t, timer.kind == .Probe && timer.at == (50 + 8 * 300) * MICROS)
 	m.spaces[1].has_loss_at = true
-	m.spaces[1].loss_at = 70
-	timer = recovery_loss_detection_timer(m, 9000)
-	testing.expect(t, timer.kind == .Loss && timer.at == 70)
+	m.spaces[1].loss_at = 70 * MICROS
+	timer = recovery_loss_detection_timer(m, 9000 * MICROS)
+	testing.expect(t, timer.kind == .Loss && timer.at == 70 * MICROS)
 }
 
 @(test)
@@ -241,13 +242,13 @@ anti_deadlock_timer_anchors_at_discard_and_without_an_event_at_the_query :: proc
 	unit_boot(t, &h, .Client)
 	m := &h.m
 	// No event yet: the timer runs from the query, as before.
-	testing.expect_value(t, recovery_loss_detection_timer(m, 100).at, i64(100 + 997))
+	testing.expect_value(t, recovery_loss_detection_timer(m, 100).at, 100 + 999 * MICROS)
 	observe_time(m, 250)
 	observe_time(m, 200) // the clock never runs backwards
 	testing.expect_value(t, m.clock, i64(250))
 	testing.expect_value(t, recovery_discard_space(m, .Initial), Recovery_Error.None)
 	testing.expect(t, m.has_timer_anchor && m.timer_anchor == 250)
-	testing.expect_value(t, recovery_loss_detection_timer(m, 900).at, i64(250 + 997))
+	testing.expect_value(t, recovery_loss_detection_timer(m, 900).at, 250 + 999 * MICROS)
 	// A space already discarded is no event.
 	observe_time(m, 600)
 	testing.expect_value(t, recovery_discard_space(m, .Initial), Recovery_Error.None)
@@ -267,9 +268,9 @@ loss_delay_is_nine_eighths_of_the_larger_rtt :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
 	m := &h.m
-	m.smoothed_rtt = 80
-	m.latest_rtt = 160
-	testing.expect_value(t, loss_delay(m), i64(180))
+	m.smoothed_rtt = 80 * MICROS
+	m.latest_rtt = 160 * MICROS
+	testing.expect_value(t, loss_delay(m), 180 * MICROS)
 	m.latest_rtt = 0
 	m.smoothed_rtt = 0
 	testing.expect_value(t, loss_delay(m), m.granularity)
@@ -282,23 +283,24 @@ update_rtt_follows_appendix_a_7 :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	unit_boot(t, &h, .Client)
 	m := &h.m
-	update_rtt(m, 50, 0, 100)
+	U :: MICROS
+	update_rtt(m, 50 * U, 0, 100 * U)
 	testing.expect(t, !m.has_first_rtt, "a sample from the future is ignored")
-	update_rtt(m, 100, 0, 0)
-	testing.expect_value(t, m.smoothed_rtt, i64(100))
-	testing.expect_value(t, m.rttvar, i64(50))
-	testing.expect_value(t, m.min_rtt, i64(100))
-	update_rtt(m, 300, 40, 100)
+	update_rtt(m, 100 * U, 0, 0)
+	testing.expect_value(t, m.smoothed_rtt, 100 * U)
+	testing.expect_value(t, m.rttvar, 50 * U)
+	testing.expect_value(t, m.min_rtt, 100 * U)
+	update_rtt(m, 300 * U, 40 * U, 100 * U)
 	// latest 200, adjusted 160; rttvar (150+60)/4, smoothed (700+160)/8.
-	testing.expect_value(t, m.latest_rtt, i64(200))
-	testing.expect_value(t, m.rttvar, i64(52))
-	testing.expect_value(t, m.smoothed_rtt, i64(107))
+	testing.expect_value(t, m.latest_rtt, 200 * U)
+	testing.expect_value(t, m.rttvar, i64(52500))
+	testing.expect_value(t, m.smoothed_rtt, i64(107500))
 	m.handshake_confirmed = true
-	update_rtt(m, 500, 1000, 300)
+	update_rtt(m, 500 * U, 1000 * U, 300 * U)
 	// The delay is capped at max_ack_delay 25 once confirmed: adjusted 175.
-	testing.expect_value(t, m.smoothed_rtt, i64((7 * 107 + 175) / 8))
-	update_rtt(m, 550, 0, 500)
-	testing.expect_value(t, m.min_rtt, i64(50))
+	testing.expect_value(t, m.smoothed_rtt, (7 * 107500 + 175 * U) / 8)
+	update_rtt(m, 550 * U, 0, 500 * U)
+	testing.expect_value(t, m.min_rtt, 50 * U)
 }
 
 @(test)
@@ -346,14 +348,14 @@ persistent_congestion_needs_two_eliciting_losses_past_the_duration :: proc(t: ^t
 	m := &h.m
 	m.has_first_rtt = true
 	m.first_rtt_sample = 0
-	m.smoothed_rtt = 100
-	m.rttvar = 10
+	m.smoothed_rtt = 100 * MICROS
+	m.rttvar = 10 * MICROS
 	// (100 + 40 + 25) * 3
-	testing.expect_value(t, persistent_duration(m), i64(495))
-	lost := []Recovery_Packet{{sent_at = 10, ack_eliciting = true}, {sent_at = 600, ack_eliciting = true}}
+	testing.expect_value(t, persistent_duration(m), 495 * MICROS)
+	lost := []Recovery_Packet{{sent_at = 10 * MICROS, ack_eliciting = true}, {sent_at = 600 * MICROS, ack_eliciting = true}}
 	note_persistent(m, lost[:1])
 	testing.expect_value(t, m.congestion_window, 12000) // one packet is not a period
-	short := []Recovery_Packet{{sent_at = 10, ack_eliciting = true}, {sent_at = 400, ack_eliciting = true}}
+	short := []Recovery_Packet{{sent_at = 10 * MICROS, ack_eliciting = true}, {sent_at = 400 * MICROS, ack_eliciting = true}}
 	note_persistent(m, short)
 	testing.expect_value(t, m.congestion_window, 12000)
 	note_persistent(m, lost)
@@ -487,7 +489,7 @@ stream_ownership_by_role :: proc(t: ^testing.T) {
 ack_frame_takes_one_rtt_sample_from_its_largest_packet :: proc(t: ^testing.T) {
 	boot :: proc(t: ^testing.T, h: ^Unit_Hold, eliciting_top: bool) {
 		unit_boot(t, h, .Client)
-		sent := [5]i64{0, 10, 20, 30, 50}
+		sent := [5]i64{0, 10 * MICROS, 20 * MICROS, 30 * MICROS, 50 * MICROS}
 		for at, i in sent {
 			h.ip[i] = {
 				active        = true,
@@ -510,22 +512,22 @@ ack_frame_takes_one_rtt_sample_from_its_largest_packet :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	boot(t, &h, true)
 	ranges := [][2]u64{{3, 4}, {0, 1}}
-	_, err := recovery_acknowledge_ranges(&h.m, 100, .Initial, ranges, 0, false, 0, nil)
+	_, err := recovery_acknowledge_ranges(&h.m, 100 * MICROS, .Initial, ranges, 0, false, 0, nil)
 	testing.expect_value(t, err, Recovery_Error.None)
 	testing.expect(t, h.m.has_first_rtt)
-	testing.expect_value(t, h.m.latest_rtt, i64(50))
-	testing.expect_value(t, h.m.min_rtt, i64(50))
-	testing.expect_value(t, h.m.smoothed_rtt, i64(50))
+	testing.expect_value(t, h.m.latest_rtt, 50 * MICROS)
+	testing.expect_value(t, h.m.min_rtt, 50 * MICROS)
+	testing.expect_value(t, h.m.smoothed_rtt, 50 * MICROS)
 	// Packet 2, sent long before 4, is lost by time.
 	testing.expect_value(t, h.m.live_packets, 0)
 
 	// The largest packet is not ack-eliciting, but a lower range newly acknowledges one.
 	mixed: Unit_Hold
 	boot(t, &mixed, false)
-	_, err = recovery_acknowledge_ranges(&mixed.m, 100, .Initial, ranges, 0, false, 0, nil)
+	_, err = recovery_acknowledge_ranges(&mixed.m, 100 * MICROS, .Initial, ranges, 0, false, 0, nil)
 	testing.expect_value(t, err, Recovery_Error.None)
 	testing.expect(t, mixed.m.has_first_rtt)
-	testing.expect_value(t, mixed.m.latest_rtt, i64(50))
+	testing.expect_value(t, mixed.m.latest_rtt, 50 * MICROS)
 
 	// A repeat whose largest was already acknowledged takes no sample, though
 	// it newly acknowledges an ack-eliciting packet lower down.
@@ -538,14 +540,14 @@ ack_frame_takes_one_rtt_sample_from_its_largest_packet :: proc(t: ^testing.T) {
 	again.m.spaces[0].largest_acked = 4
 	again.m.spaces[0].has_largest_acked = true
 	again.m.has_first_rtt = true
-	again.m.latest_rtt = 77
-	again.m.min_rtt = 77
-	again.m.smoothed_rtt = 77
-	_, err = recovery_acknowledge_ranges(&again.m, 400, .Initial, ranges, 0, false, 0, nil)
+	again.m.latest_rtt = 77 * MICROS
+	again.m.min_rtt = 77 * MICROS
+	again.m.smoothed_rtt = 77 * MICROS
+	_, err = recovery_acknowledge_ranges(&again.m, 400 * MICROS, .Initial, ranges, 0, false, 0, nil)
 	testing.expect_value(t, err, Recovery_Error.None)
 	testing.expect_value(t, again.m.live_packets, 0)
-	testing.expect_value(t, again.m.latest_rtt, i64(77))
-	testing.expect_value(t, again.m.smoothed_rtt, i64(77))
+	testing.expect_value(t, again.m.latest_rtt, 77 * MICROS)
+	testing.expect_value(t, again.m.smoothed_rtt, 77 * MICROS)
 
 	_, err = recovery_acknowledge_ranges(&again.m, 400, .Initial, nil, 0, false, 0, nil)
 	testing.expect_value(t, err, Recovery_Error.Invalid_Input)
@@ -611,10 +613,10 @@ persistent_boot :: proc(t: ^testing.T, h: ^Unit_Hold) {
 	m.handshake_confirmed = true
 	m.has_first_rtt = true
 	m.first_rtt_sample = 0
-	m.smoothed_rtt = 100
-	m.rttvar = 10
-	m.min_rtt = 100
-	m.latest_rtt = 100
+	m.smoothed_rtt = 100 * MICROS
+	m.rttvar = 10 * MICROS
+	m.min_rtt = 100 * MICROS
+	m.latest_rtt = 100 * MICROS
 	sent := [8]i64{10, 210, 410, 610, 810, 1010, 1210, 1400}
 	for at, i in sent {
 		h.ap[i] = {
@@ -622,7 +624,7 @@ persistent_boot :: proc(t: ^testing.T, h: ^Unit_Hold) {
 			number        = u64(i),
 			in_flight     = true,
 			ack_eliciting = true,
-			sent_at       = at,
+			sent_at       = at * MICROS,
 			sent_bytes    = 1200,
 			stream_slot   = -1,
 		}
@@ -644,17 +646,17 @@ persistent_congestion_needs_no_ack_between_the_two_losses :: proc(t: ^testing.T)
 	persistent_boot(t, &h)
 	split := [][2]u64{{7, 7}, {3, 3}}
 	lost: [8]u64
-	n, err := recovery_acknowledge_ranges(&h.m, 1420, .Application, split, 0, false, 0, lost[:])
+	n, err := recovery_acknowledge_ranges(&h.m, 1420 * MICROS, .Application, split, 0, false, 0, lost[:])
 	testing.expect_value(t, err, Recovery_Error.None)
 	testing.expect_value(t, n, 6)
-	testing.expect_value(t, persistent_duration(&h.m), i64(669))
+	testing.expect_value(t, persistent_duration(&h.m), 675 * MICROS)
 	testing.expect_value(t, h.m.congestion_window, 6000) // halved, not collapsed
 
 	// Without the acknowledgment of packet 3, 0-6 span 1200 ms.
 	whole: Unit_Hold
 	persistent_boot(t, &whole)
 	only := [][2]u64{{7, 7}}
-	n, err = recovery_acknowledge_ranges(&whole.m, 1420, .Application, only, 0, false, 0, lost[:])
+	n, err = recovery_acknowledge_ranges(&whole.m, 1420 * MICROS, .Application, only, 0, false, 0, lost[:])
 	testing.expect_value(t, err, Recovery_Error.None)
 	testing.expect_value(t, n, 7)
 	// Collapsed to the minimum, then grown by packet 7, sent after the period.
@@ -664,19 +666,19 @@ persistent_congestion_needs_no_ack_between_the_two_losses :: proc(t: ^testing.T)
 	// With a 1 s RTT estimate the ACK of packet 2 at 420 declares nothing lost.
 	earlier: Unit_Hold
 	persistent_boot(t, &earlier)
-	earlier.m.smoothed_rtt = 1000
+	earlier.m.smoothed_rtt = 1000 * MICROS
 	first := [][2]u64{{2, 2}}
-	n, err = recovery_acknowledge_ranges(&earlier.m, 420, .Application, first, 0, false, 0, lost[:])
+	n, err = recovery_acknowledge_ranges(&earlier.m, 420 * MICROS, .Application, first, 0, false, 0, lost[:])
 	testing.expect_value(t, err, Recovery_Error.None)
 	testing.expect_value(t, n, 0)
 	testing.expect_value(t, earlier.m.congestion_window, 13200)
-	earlier.m.smoothed_rtt = 90
-	earlier.m.rttvar = 27
-	n, err = recovery_acknowledge_ranges(&earlier.m, 1420, .Application, only, 0, false, 0, lost[:])
+	earlier.m.smoothed_rtt = 90 * MICROS
+	earlier.m.rttvar = 27 * MICROS
+	n, err = recovery_acknowledge_ranges(&earlier.m, 1420 * MICROS, .Application, only, 0, false, 0, lost[:])
 	testing.expect_value(t, err, Recovery_Error.None)
 	testing.expect_value(t, n, 6)
-	// 0-1 and 3-6 span 200 and 600 ms; the duration is now 762 ms.
-	testing.expect_value(t, persistent_duration(&earlier.m), i64(762))
+	// 0-1 and 3-6 span 200 and 600 ms; the duration is now 771.75 ms.
+	testing.expect_value(t, persistent_duration(&earlier.m), i64(771750))
 	testing.expect_value(t, earlier.m.congestion_window, 6600)
 }
 
@@ -688,9 +690,9 @@ persistent_congestion_ignores_packets_that_are_not_ack_eliciting :: proc(t: ^tes
 	unit_boot(t, &h, .Client)
 	m := &h.m
 	m.has_first_rtt = true
-	m.smoothed_rtt = 100
-	m.rttvar = 10
-	lost := []Recovery_Packet{{sent_at = 10, ack_eliciting = true}, {sent_at = 600, ack_eliciting = false}}
+	m.smoothed_rtt = 100 * MICROS
+	m.rttvar = 10 * MICROS
+	lost := []Recovery_Packet{{sent_at = 10 * MICROS, ack_eliciting = true}, {sent_at = 600 * MICROS, ack_eliciting = false}}
 	note_persistent(m, lost)
 	testing.expect_value(t, m.congestion_window, 12000)
 	lost[1].ack_eliciting = true
@@ -704,22 +706,22 @@ persistent_congestion_ignores_packets_that_are_not_ack_eliciting :: proc(t: ^tes
 min_rtt_restarts_from_the_newest_sample_after_persistent_congestion :: proc(t: ^testing.T) {
 	h: Unit_Hold
 	persistent_boot(t, &h)
-	h.m.min_rtt = 15
+	h.m.min_rtt = 15 * MICROS
 	only := [][2]u64{{7, 7}}
-	_, err := recovery_acknowledge_ranges(&h.m, 1420, .Application, only, 0, false, 0, nil)
+	_, err := recovery_acknowledge_ranges(&h.m, 1420 * MICROS, .Application, only, 0, false, 0, nil)
 	testing.expect_value(t, err, Recovery_Error.None)
 	testing.expect_value(t, h.m.congestion_window, 2400 + 1200)
-	testing.expect_value(t, h.m.latest_rtt, i64(20))
-	testing.expect_value(t, h.m.min_rtt, i64(20))
+	testing.expect_value(t, h.m.latest_rtt, 20 * MICROS)
+	testing.expect_value(t, h.m.min_rtt, 20 * MICROS)
 
 	// Without persistent congestion min_rtt keeps its lowest sample.
 	kept: Unit_Hold
 	persistent_boot(t, &kept)
-	kept.m.min_rtt = 15
+	kept.m.min_rtt = 15 * MICROS
 	split := [][2]u64{{7, 7}, {3, 3}}
-	_, err = recovery_acknowledge_ranges(&kept.m, 1420, .Application, split, 0, false, 0, nil)
+	_, err = recovery_acknowledge_ranges(&kept.m, 1420 * MICROS, .Application, split, 0, false, 0, nil)
 	testing.expect_value(t, err, Recovery_Error.None)
-	testing.expect_value(t, kept.m.min_rtt, i64(15))
+	testing.expect_value(t, kept.m.min_rtt, 15 * MICROS)
 }
 
 // An ACK that arrives "before" the packet it acknowledges was sent would give
@@ -731,7 +733,7 @@ rtt_sample_from_the_future_is_ignored :: proc(t: ^testing.T) {
 	m := &h.m
 	update_rtt(m, 100, 0, 200)
 	testing.expect(t, !m.has_first_rtt)
-	testing.expect_value(t, m.smoothed_rtt, K_INITIAL_RTT_MS)
+	testing.expect_value(t, m.smoothed_rtt, K_INITIAL_RTT)
 	update_rtt(m, 100, 0, 60)
 	testing.expect(t, m.has_first_rtt)
 	testing.expect_value(t, m.latest_rtt, i64(40))
@@ -795,4 +797,97 @@ pacer_refills_at_five_quarters_of_the_window_per_rtt :: proc(t: ^testing.T) {
 	m.closed = true
 	_, armed = recovery_pacing_timer(m)
 	testing.expect(t, !armed)
+}
+
+// The model counts microseconds: a LAN round trip of 100 us is a sample of
+// 100, where whole milliseconds read it as 0.
+@(test)
+sub_millisecond_rtt_is_estimated_in_microseconds :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	update_rtt(m, 100, 0, 0)
+	testing.expect_value(t, m.latest_rtt, i64(100))
+	testing.expect_value(t, m.smoothed_rtt, i64(100))
+	testing.expect_value(t, m.rttvar, i64(50))
+	testing.expect_value(t, m.min_rtt, i64(100))
+	// Appendix A.7 from there: rttvar (3 * 50 + 20) / 4, smoothed (7 * 100 + 120) / 8.
+	update_rtt(m, 1120, 0, 1000)
+	testing.expect_value(t, m.latest_rtt, i64(120))
+	testing.expect_value(t, m.rttvar, i64(42))
+	testing.expect_value(t, m.smoothed_rtt, i64(102))
+	testing.expect_value(t, m.min_rtt, i64(100))
+	// A peer's ACK delay of 30 us travels as 3 units of 8 us and comes off
+	// the next sample: 130 - 24 = 106, so rttvar (3 * 42 + 4) / 4.
+	delay := ack_delay_micros(ack_delay_field(30), K_ACK_DELAY_EXPONENT)
+	testing.expect_value(t, delay, i64(24))
+	update_rtt(m, 2130, delay, 2000)
+	testing.expect_value(t, m.latest_rtt, i64(130))
+	testing.expect_value(t, m.rttvar, i64(32))
+	testing.expect_value(t, m.smoothed_rtt, i64((7 * 102 + 106) / 8))
+}
+
+// At a 100 us RTT the pacer sends 5/4 of the window per 100 us: 1.5 MB in a
+// millisecond for a 120000-byte window, in bursts of at most one initial window.
+@(test)
+pacer_rate_follows_a_100_microsecond_rtt :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.smoothed_rtt = 100
+	m.congestion_window = 120000
+	m.pacer_tokens = 0
+	m.pacer_at = 0
+	capacity := initial_window(m.max_datagram_size)
+	sent := 0
+	for now in i64(1) ..= 1000 {
+		pacer_refill(m, now)
+		testing.expect(t, m.pacer_tokens <= capacity, "the burst is one initial window at most")
+		for m.pacer_tokens >= m.max_datagram_size {
+			m.pacer_tokens -= m.max_datagram_size
+			sent += m.max_datagram_size
+		}
+	}
+	expected := 5 * 120000 * 1000 / (4 * 100)
+	testing.expectf(t, sent <= expected && sent > expected - m.max_datagram_size, "sent %d in 1 ms, rate %d", sent, expected)
+
+	// A datagram waits under a microsecond for its tokens: 1200 * 4 * 100 / (5 * 120000).
+	m.pacer_tokens = 0
+	m.pacer_blocked = true
+	at, armed := recovery_pacing_timer(m)
+	testing.expect(t, armed && at == m.pacer_at + 1)
+}
+
+// PTO and loss timers at a 100 us RTT: the variation and the loss delay are
+// held to the 1 ms timer granularity, and the peer's max_ack_delay is added in
+// microseconds.
+@(test)
+pto_and_loss_timers_scale_with_a_100_microsecond_rtt :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	testing.expect_value(t, m.granularity, 1000)
+	m.has_first_rtt = true
+	m.smoothed_rtt = 100
+	m.rttvar = 50
+	m.latest_rtt = 100
+	m.min_rtt = 100
+	testing.expect_value(t, pto_duration(m, .Initial), i64(100 + 1000))
+	testing.expect_value(t, pto_duration(m, .Application), i64(100 + 1000 + 25000))
+	testing.expect_value(t, recovery_base_pto(m), i64(100 + 1000 + 25000))
+	testing.expect_value(t, loss_delay(m), i64(1000))
+	m.smoothed_rtt = 2000
+	m.latest_rtt = 2000
+	testing.expect_value(t, loss_delay(m), i64(2250))
+
+	m.smoothed_rtt = 100
+	m.latest_rtt = 100
+	m.spaces[0].ack_eliciting_flight = 1
+	m.spaces[0].last_ack_eliciting_at = 5000
+	timer := recovery_loss_detection_timer(m, 5000)
+	testing.expect(t, timer.armed && timer.kind == .Probe && timer.at == 5000 + 1100)
+	m.spaces[0].has_loss_at = true
+	m.spaces[0].loss_at = 5000 + loss_delay(m)
+	timer = recovery_loss_detection_timer(m, 5000)
+	testing.expect(t, timer.armed && timer.kind == .Loss && timer.at == 6000)
 }

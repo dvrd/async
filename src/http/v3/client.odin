@@ -691,7 +691,7 @@ client_idle_expired :: proc(c: ^Client, now: i64) -> bool {
 			return false
 		}
 
-		return quic.idle_expired(&t.idle, quic.recovery_base_pto(&t.model), now)
+		return quic.idle_expired(&t.idle, quic.recovery_base_pto(&t.model), now * quic.MICROS)
 	}
 
 	return quic.idle_expired(&c.idle, 1000, now)
@@ -724,7 +724,7 @@ client_idle_stale :: proc(c: ^Client, now: i64) -> bool {
 
 	if c.adopted || c.early_started {
 		state = &c.transport.idle
-		margin_ms = max(quic.recovery_base_pto(&c.transport.model), 0)
+		margin_ms = max(transport_ms(quic.recovery_base_pto(&c.transport.model)), 0)
 	}
 
 	negotiated_ms := quic.idle_negotiated(state)
@@ -741,7 +741,7 @@ client_idle_stale :: proc(c: ^Client, now: i64) -> bool {
 	limit_ms := i64(negotiated_ms) - margin_ms
 	assert(limit_ms <= i64(negotiated_ms))
 
-	return now - state.last_activity >= limit_ms
+	return now - state.last_activity / max(state.units_per_ms, 1) >= limit_ms
 }
 
 pool_close :: proc(pool: ^Pool) {
@@ -1196,7 +1196,7 @@ client_result_write :: proc(c: ^Client, result: ^Client_Result) {
 	result.timing = c.last_timing
 
 	if c.adopted || c.early_started {
-		result.timing = quic.timing_stats(&c.transport, transport_now())
+		result.timing = quic.timing_stats(&c.transport, transport_now_us())
 	}
 
 	result.error = c.err
@@ -1262,7 +1262,7 @@ client_fail :: proc(c: ^Client, err: Client_Error, reason: string) -> bool {
 
 	if idle {
 		client_lane_lost(c)
-		c.last_timing = quic.timing_stats(&c.transport, transport_now())
+		c.last_timing = quic.timing_stats(&c.transport, transport_now_us())
 		failure_error = .Deadline
 		failure_reason = "idle timeout"
 	}
@@ -2574,7 +2574,7 @@ client_ingest :: proc(c: ^Client, datagram: []u8) -> bool {
 				// packet it cannot use at this level is simply dropped.
 				_ = quic.ingest_from_ecn(
 					&c.transport,
-					transport_now(),
+					transport_now_us(),
 					from,
 					packet,
 					c.incoming_metadata.ecn,
@@ -2620,7 +2620,7 @@ client_ingest :: proc(c: ^Client, datagram: []u8) -> bool {
 
 			e := quic.ingest_from_ecn(
 				&c.transport,
-				transport_now(),
+				transport_now_us(),
 				from,
 				packet,
 				c.incoming_metadata.ecn,
@@ -2805,7 +2805,7 @@ client_open :: proc(c: ^Client, packet: []u8, level, dcid_len: int) -> bool {
 	quic.idle_received(&c.idle, transport_now())
 
 	if c.early_started {
-		quic.idle_received(&c.transport.idle, transport_now())
+		quic.idle_received(&c.transport.idle, transport_now_us())
 	}
 
 	return client_frames(c, level, plain[:n], true)

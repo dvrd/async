@@ -137,7 +137,7 @@ abuse_connect :: proc(t: ^testing.T, server: ^Abuse_Server, pool: ^Pool, port: i
 // Drives an established client's transport by hand: takes what arrived,
 // optionally queues a PING, sends what the transport has. Never reads streams.
 abuse_drive :: proc(c: ^Client, ping: bool) {
-	now := transport_now()
+	now := transport_now_us()
 	buf: [4096]u8
 	for {
 		n, from, md, e := net.recv_udp_metadata(c.socket, buf[:])
@@ -1246,7 +1246,7 @@ h3_eviction_spares_a_response_in_transit :: proc(t: ^testing.T) {
 			if e != nil || m <= 0 {
 				break
 			}
-			_ = quic.ingest_from_ecn(&c.transport, transport_now(), from, buf[:m], md.ecn, md.ecn_valid)
+			_ = quic.ingest_from_ecn(&c.transport, transport_now_us(), from, buf[:m], md.ecn, md.ecn_valid)
 		}
 		for {
 			k, f, e := quic.read(&c.transport, 4, scratch[:])
@@ -1383,7 +1383,7 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 	out: [1500]u8
 	n, _, e := application_pump(&c.transport, c.migration_ready, c.peer, transport_now(), out[:1200])
 	assert(e == .None && n > 0)
-	testing.expect_value(t, quic.ingest_from_ecn(&p.transport, transport_now(), p.peer, out[:n], .Not_ECT, false), quic.Connection_Error.None)
+	testing.expect_value(t, quic.ingest_from_ecn(&p.transport, transport_now_us(), p.peer, out[:n], .Not_ECT, false), quic.Connection_Error.None)
 	testing.expect(t, live_requests_in_flight(p), "unread request octets are in flight")
 	testing.expect_value(t, listener_evict_candidate(&server.listener, true), -1)
 	// Once answered and acknowledged it is quiet again; a newcomer takes its
@@ -1425,7 +1425,7 @@ h3_unread_request_is_in_flight_and_eviction_sends_goaway :: proc(t: ^testing.T) 
 			if re != nil || m <= 0 {
 				break
 			}
-			_ = quic.ingest_from_ecn(&c.transport, transport_now(), from, buf[:m], md.ecn, md.ecn_valid)
+			_ = quic.ingest_from_ecn(&c.transport, transport_now_us(), from, buf[:m], md.ecn, md.ecn_valid)
 			// Read after each datagram: the close that follows the GOAWAY
 			// ends the client's reads.
 			k, _, _ := quic.read(&c.transport, 3, control[got:])
@@ -1998,7 +1998,7 @@ h3_closed_connection_resends_its_close_until_drained :: proc(t: ^testing.T) {
 		return
 	}
 	// A closing period of about 1.6 s, long enough to watch on loopback.
-	peer.transport.model.smoothed_rtt = 500
+	peer.transport.model.smoothed_rtt = 500 * quic.MICROS
 	peer.transport.model.rttvar = 0
 	die(peer, "test close")
 

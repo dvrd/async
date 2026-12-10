@@ -557,7 +557,7 @@ recovery_pending_ack :: proc(m: ^Recovery, space: Space) -> (smallest, largest: 
 	return sp.recv_base + u64(bot), sp.recv_base + u64(top), true
 }
 
-// pending_ack_delay is the ACK Delay, in milliseconds, of an ACK sent at now for
+// pending_ack_delay is the ACK Delay, in microseconds, of an ACK sent at now for
 // the packets pending_ack names: the time since the largest of them arrived.
 // Initial and Handshake ACKs are sent at once and report 0 (RFC 9000 section
 // 13.2.1, RFC 9002 section 5.3), as does a space whose arrival time is unknown.

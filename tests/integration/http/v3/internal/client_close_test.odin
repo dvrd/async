@@ -469,7 +469,7 @@ h3_client_closed_lane_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	}
 
 	// A closing period of about 1.6 s, long enough to watch on loopback.
-	c.transport.model.smoothed_rtt = 500
+	c.transport.model.smoothed_rtt = 500 * quic.MICROS
 	c.transport.model.rttvar = 0
 	_ = client_fail_code(c, .Protocol, "test close", .H3_Internal_Error)
 	testing.expect(t, client_closing(c), "the closed lane is not closing")
@@ -561,7 +561,7 @@ h3_client_closing_lane_reads_large_datagrams_and_skips_oversized_ones :: proc(t:
 	}
 
 	// A closing period of about 1.6 s, long enough to watch on loopback.
-	c.transport.model.smoothed_rtt = 500
+	c.transport.model.smoothed_rtt = 500 * quic.MICROS
 	c.transport.model.rttvar = 0
 	_ = client_fail_code(c, .Protocol, "test close", .H3_Internal_Error)
 	if !testing.expect(t, client_closing(c), "the closed lane is not closing") {
@@ -655,7 +655,7 @@ h3_standalone_live_resends_its_close_until_drained :: proc(t: ^testing.T) {
 	assert(c != nil && net.set_blocking(c.socket, false) == nil)
 
 	// A closing period of about 1.6 s, long enough to watch on loopback.
-	s.transport.model.smoothed_rtt = 500
+	s.transport.model.smoothed_rtt = 500 * quic.MICROS
 	s.transport.model.rttvar = 0
 	live_die(s, "test close", nil, .H3_Internal_Error)
 
@@ -682,7 +682,7 @@ h3_standalone_live_resends_its_close_until_drained :: proc(t: ^testing.T) {
 			if e != nil || n <= 0 {
 				break
 			}
-			_ = quic.ingest(&c.transport, transport_now(), c.transport.model.path, buf[:n])
+			_ = quic.ingest(&c.transport, transport_now_us(), c.transport.model.path, buf[:n])
 		}
 		_, _, closed = quic.peer_close(&c.transport)
 	}

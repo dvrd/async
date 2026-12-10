@@ -35,11 +35,11 @@ e2e_idle_server_forget :: proc(t: ^testing.T, f: ^E2E) -> bool {
 	for c in f.listener.peers {
 		peer := live_of(c)
 		if peer != nil && !peer.dead {
-			peer.transport.idle.last_activity = transport_now() - 120_000
+			peer.transport.idle.last_activity = transport_now_us() - 120_000 * quic.MICROS
 			peer.idle.last_activity = transport_now() - 120_000
 			if peer.adopted {
 				peer.transport.idle_hold = false
-				expired := quic.idle_tick(&peer.transport, transport_now())
+				expired := quic.idle_tick(&peer.transport, transport_now_us())
 				assert(expired)
 			}
 		}
@@ -63,15 +63,15 @@ e2e_idle_server_forget :: proc(t: ^testing.T, f: ^E2E) -> bool {
 // (and so a PTO) far below the idle timeout. Set just before a request, since
 // a late packet could move either.
 e2e_idle_lane_fresh :: proc(lane: ^Client) {
-	lane.transport.idle.last_activity = transport_now()
-	lane.transport.model.smoothed_rtt = 1
+	lane.transport.idle.last_activity = transport_now_us()
+	lane.transport.model.smoothed_rtt = 1 * quic.MICROS
 	lane.transport.model.rttvar = 0
 }
 
 // Makes the lane idle-expire at its next turn, as its own idle timer would
 // once its server stopped answering.
 e2e_idle_lane_expire :: proc(lane: ^Client) {
-	lane.transport.idle.last_activity = transport_now() - 120_000
+	lane.transport.idle.last_activity = transport_now_us() - 120_000 * quic.MICROS
 }
 
 e2e_idle_reuse_calls :: proc(f: ^E2E) -> int {
@@ -220,9 +220,9 @@ e2e_pool_does_not_reuse_a_lane_near_its_idle_timeout :: proc(t: ^testing.T) {
 
 	lane := pool.slots[0].client
 	timeout_ms := i64(E2E_IDLE_REUSE_TIMEOUT / time.Millisecond)
-	lane.transport.idle.last_activity = transport_now() - (timeout_ms - 325 + 75)
-	lane.transport.model.smoothed_rtt = 100
-	lane.transport.model.rttvar = 50
+	lane.transport.idle.last_activity = transport_now_us() - (timeout_ms - 325 + 75) * quic.MICROS
+	lane.transport.model.smoothed_rtt = 100 * quic.MICROS
+	lane.transport.model.rttvar = 50 * quic.MICROS
 	e2e_exchange(f, pool, {method = "GET", target = "/fix/301"}, result = result)
 	testing.expectf(t, result.error == .None && result.body_len == 301, "after the quiet: %v %q", result.error, e2e_reason(result))
 	testing.expect(t, !result.retried, "the request went to the stale lane first")

@@ -145,7 +145,7 @@ batch_send :: proc(
 		if b.count > 1 && !sync.atomic_load(&udp_segmentation_refused) {
 			switch batch_send_segmented(socket, b) {
 			case .Sent:
-				quic.output_sent(transport, transport_now(), b.eliciting)
+				quic.output_sent(transport, transport_now_us(), b.eliciting)
 				return true
 			case .Would_Block:
 				return udp_submit_as(

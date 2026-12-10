@@ -320,9 +320,34 @@ normal_incremental :: proc(kind: u64) -> bool {
 	return true
 }
 
-// Core QUIC recovery uses milliseconds; wall-clock adjustments must not affect PTO.
+// The monotonic clock of this package's own deadlines, in milliseconds;
+// wall-clock adjustments must not affect them.
 transport_now :: proc() -> i64 {
 	return i64(time.tick_diff({}, quic.turn_clock_tick())) / i64(time.Millisecond)
+}
+
+// The same clock in a QUIC connection's microseconds (quic.MICROS to one of
+// transport_now's milliseconds): every time a quic.Connection is handed or
+// returns.
+transport_now_us :: proc() -> i64 {
+	return i64(time.tick_diff({}, quic.turn_clock_tick())) / i64(time.Microsecond)
+}
+
+// A time of a connection's clock on transport_now's, rounded up: a wait for
+// it never ends before it.
+transport_ms :: proc(at_us: i64) -> i64 {
+	if at_us > max(i64) - quic.MICROS {
+		return max(i64) / quic.MICROS
+	}
+
+	return (max(at_us, 0) + quic.MICROS - 1) / quic.MICROS
+}
+
+// The connection's earliest timer on transport_now's clock.
+transport_timer_ms :: proc(c: ^quic.Connection) -> (at: i64, armed: bool) {
+	timer := quic.connection_timer(c, transport_now_us())
+
+	return transport_ms(timer.at), timer.armed
 }
 
 live_adopt :: proc(s: ^Live) -> bool {
@@ -381,7 +406,7 @@ live_adopt :: proc(s: ^Live) -> bool {
 	}
 
 	s.migration_ready = true
-	quic.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now())
+	quic.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now_us())
 	handshake_ecn_adopt(&s.handshake_ecn, &s.transport)
 
 	return true
@@ -1785,7 +1810,7 @@ live_send_application :: proc(s: ^Live) {
 	}
 
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
-	now := transport_now()
+	now := transport_now_us()
 	timer := quic.connection_timer(&s.transport, now)
 
 	if timer.armed && timer.at <= now {
@@ -2348,7 +2373,7 @@ client_adopt :: proc(c: ^Client) -> bool {
 		return false
 	}
 
-	quic.ecn_enable(&c.transport, c.request.ecn && c.ecn_capable, transport_now())
+	quic.ecn_enable(&c.transport, c.request.ecn && c.ecn_capable, transport_now_us())
 	handshake_ecn_adopt(&c.handshake_ecn, &c.transport)
 
 	if !c.codec_ready {
@@ -2974,7 +2999,7 @@ client_application_drive :: proc(c: ^Client) -> bool {
 	}
 
 	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
-	now := transport_now()
+	now := transport_now_us()
 	timer := quic.connection_timer(&c.transport, now)
 
 	if timer.armed && timer.at <= now {
@@ -3318,7 +3343,7 @@ live_early_ingest :: proc(s: ^Live, packet: []u8) -> bool {
 
 	if e := quic.ingest_early_ecn(
 		&s.transport,
-		transport_now(),
+		transport_now_us(),
 		from,
 		packet,
 		s.incoming_metadata.ecn,
@@ -3355,7 +3380,7 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 		&s.hs,
 		live_adopt_config(s),
 		true,
-		transport_now(),
+		transport_now_us(),
 		s.peer,
 	);
 	   e != .None {
@@ -3391,7 +3416,7 @@ live_early_confirm :: proc(s: ^Live) -> bool {
 	); e != .None {
 		die(s, "early migration config"); return false
 	}; s.migration_ready = true
-	quic.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now())
+	quic.ecn_enable(&s.transport, s.config.ecn && s.ecn_capable, transport_now_us())
 	handshake_ecn_adopt(&s.handshake_ecn, &s.transport)
 
 	return true
@@ -3736,7 +3761,7 @@ live_begin_shutdown :: proc(s: ^Live) -> bool {
 	}
 
 	queued, _ := goaway_queue(&s.shutdown, .Server, GOAWAY_SERVER_MAX)
-	s.shutdown.final_at = transport_now() + quic.recovery_base_pto(&s.transport.model)
+	s.shutdown.final_at = transport_now() + transport_ms(quic.recovery_base_pto(&s.transport.model))
 
 	return queued == nil
 }
@@ -3856,7 +3881,7 @@ client_close_application :: proc(c: ^Client, code: Error_Code) {
 		&c.transport,
 		c.migration_ready,
 		c.peer,
-		transport_now(),
+		transport_now_us(),
 		packet[:],
 	)
 
@@ -3881,7 +3906,7 @@ client_close_transport :: proc(c: ^Client, code: u64, reason: string) {
 		&c.transport,
 		c.migration_ready,
 		c.peer,
-		transport_now(),
+		transport_now_us(),
 		packet[:],
 	)
 
@@ -3911,7 +3936,7 @@ client_closing :: proc(c: ^Client) -> bool {
 		c.have_socket &&
 		(c.dead || c.shutdown.close_started) &&
 		(c.transport.phase == .Draining || c.transport.phase == .Failed) &&
-		!quic.drain_complete(&c.transport, transport_now()) \
+		!quic.drain_complete(&c.transport, transport_now_us()) \
 	)
 }
 
@@ -3968,7 +3993,7 @@ client_closing_service :: proc(c: ^Client) {
 			break
 		}
 
-		_ = quic.ingest(&c.transport, transport_now(), c.transport.model.path, buf[:n])
+		_ = quic.ingest(&c.transport, transport_now_us(), c.transport.model.path, buf[:n])
 	}
 
 	if !udp_flush(c.socket, &c.pending_output) {
@@ -3980,7 +4005,7 @@ client_closing_service :: proc(c: ^Client) {
 		&c.transport,
 		c.migration_ready,
 		c.peer,
-		transport_now(),
+		transport_now_us(),
 		packet[:],
 	)
 
@@ -4140,7 +4165,7 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 					&c.transport,
 					c.migration_ready,
 					c.peer,
-					transport_now(),
+					transport_now_us(),
 					packet[:],
 				)
 
