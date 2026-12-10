@@ -2296,8 +2296,9 @@ h2_server_handler_deadlines_count_from_the_call :: proc(t: ^testing.T) {
 		return .Waiting
 	}
 	d := &o.s._driver
-	d.clock = deadline_after(&o.r, 0)
-	defer d.clock = {}
+	d.passing = true
+	testing.expect(t, h2_driver_now(d) != {}, "the pass's clock")
+	defer d.passing, d.clock = false, {}
 	h2_one_advance(&o, time.Second)
 	called := deadline_after(&o.r, time.Second)
 	o.st.dirty = true
@@ -2370,8 +2371,8 @@ h2_server_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	testing.expect_value(t, s._rated, 0)
 }
 
-// Within a pass the driver's deadlines are set and judged on the clock read
-// when the pass began; outside one they read the clock.
+// Within a pass the driver's deadlines are set and judged on the clock it
+// first read, read only when one is; outside one they read the clock.
 @(test)
 h2_driver_judges_a_pass_on_its_clock :: proc(t: ^testing.T) {
 	r: Runtime
@@ -2382,6 +2383,9 @@ h2_driver_judges_a_pass_on_its_clock :: proc(t: ^testing.T) {
 	before := deadline_after(&r, 0)
 	testing.expect(t, h2_driver_now(&d).at >= before.at, "no pass: the clock is read")
 
+	d.passing = true
+	testing.expect_value(t, d.clock, Deadline{})
+	testing.expect(t, h2_driver_now(&d).at >= before.at, "read when first used")
 	d.clock = before
 	testing.expect_value(t, h2_driver_now(&d), d.clock)
 	testing.expect_value(t, h2_driver_after(&d, time.Second).at, d.clock.at + i64(time.Second))
@@ -2395,7 +2399,10 @@ h2_driver_judges_a_pass_on_its_clock :: proc(t: ^testing.T) {
 	testing.expect(t, !h2_driver_expired(&d, {}), "no deadline")
 	testing.expect(t, h2_driver_expired(&d, {at = 1, epoch = r.epoch + 1}), "another runtime's")
 
-	d.clock = {}
+	h2_driver_forget_clock(&d)
+	testing.expect_value(t, d.clock, Deadline{})
+	testing.expect(t, h2_driver_expired(&d, later), "forgotten: the clock is read again")
+	d.passing, d.clock = false, before
 	testing.expect(t, h2_driver_expired(&d, later), "no pass: the clock is read")
 }
 

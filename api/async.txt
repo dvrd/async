@@ -1581,6 +1581,7 @@ internal	H2_Driver.peer_goaway	field	bool
 internal	H2_Driver.bytes_sent	field	u64
 internal	H2_Driver.writes	field	u64
 internal	H2_Driver.clock	field	Deadline
+internal	H2_Driver.passing	field	bool
 internal	H2_Driver_Config	struct	struct
 internal	H2_Driver_Config.role	field	http2.Role
 internal	H2_Driver_Config.limits	field	H2_Limits
@@ -3372,6 +3373,7 @@ internal	h2_driver_expired	proc	proc(d: ^H2_Driver, deadline: Deadline) -> bool
 internal	h2_driver_fatal	proc	proc(error: http2.Error) -> bool
 internal	h2_driver_feed	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_finished	proc	proc(d: ^H2_Driver) -> bool
+internal	h2_driver_forget_clock	proc	proc(d: ^H2_Driver)
 internal	h2_driver_frame_progress	proc	proc(d: ^H2_Driver)
 internal	h2_driver_free	proc	proc(d: ^H2_Driver)
 internal	h2_driver_grow	proc	proc(d: ^H2_Driver) -> bool

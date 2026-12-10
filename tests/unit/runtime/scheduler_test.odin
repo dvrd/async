@@ -878,4 +878,6 @@ worker_clock_reuses_the_last_clock_read_of_the_callback :: proc(t: ^testing.T) {
 	read := _worker_clock
 	testing.expect(t, read != {})
 	testing.expect_value(t, worker_clock(), read)
+	worker_clock_forget()
+	testing.expect_value(t, _worker_clock, time.Tick{})
 }

@@ -867,6 +867,12 @@ _scheduler_destroy :: proc(s: ^Scheduler) -> Scheduler_Error {
 	return .None
 }
 
+// Drops the thread's last clock read (worker_clock): the next operation
+// reads the clock again, as when a callback begins.
+worker_clock_forget :: proc() {
+	_worker_clock = {}
+}
+
 // The clock as this thread last read it through runtime_now since
 // _worker_clock was cleared (in a callback, or in the reactor's poll), else
 // read now. The poll budget and socket operations (operation_now) use it.

@@ -31,6 +31,7 @@ import http "http"
 import hpack "http/hpack"
 import http2 "http/v2"
 import owned "owned"
+import rt "runtime"
 
 // The limits h2_server_begin uses when H2_Server_Config.limits is nil, from
 // Saba's h2_make_limits (core/http2.odin:19-84). Where they differ from
@@ -508,10 +509,11 @@ h2_server_resume :: proc(s: ^H2_Server) -> Resume_Result {
 	// yields, so other tasks run in between.
 	progressed := false
 
-	defer d.clock = {}
+	d.passing = true
+	defer d.passing, d.clock = false, {}
 
 	for pass in 0 ..< H2_PASSES {
-		d.clock = deadline_after(d.runtime, 0)
+		d.clock = {}
 		progressed = h2_server_pass(s, pass == H2_PASSES - 1)
 		intrinsics.atomic_add_explicit(&s._stats.passes, 1, .Relaxed)
 		if d.closing {
@@ -1545,9 +1547,12 @@ H2_Driver :: struct {
 	// Octets the Stream took (h2_driver_write), and the writes that took
 	// them; h2_server_stats reads them from any thread.
 	bytes_sent, writes:                         u64,
-	// The clock of the server's pass under way (h2_driver_now), zero outside
-	// one.
+	// In a pass of the server's resume loop, the clock h2_driver_now read
+	// first and keeps; zero until it reads it, and again after a handler ran
+	// (h2_driver_forget_clock).
 	clock:                                      Deadline,
+	// A pass of the server's resume loop is under way.
+	passing:                                    bool,
 }
 
 // A stream's received body: the engine holds the octets in the stream's
@@ -1834,16 +1839,31 @@ h2_driver_lost :: proc(d: ^H2_Driver, error: Error) {
 }
 
 // The connection's clock. In a pass of the server's resume loop it is the
-// read taken when the pass began, and again after its handlers ran, so the
-// deadlines a pass sets and judges share one read of the system clock: a
-// deadline is judged late by at most the pass's own time, as the runtime's
-// timers already wait for the callback to end. Elsewhere it reads the clock.
+// pass's first read, until a handler runs and again after, so the deadlines
+// a pass sets and judges share one read of the system clock: a deadline is
+// judged late by at most the pass's own time, as the runtime's timers already
+// wait for the callback to end. A pass that sets and judges none reads none.
+// Elsewhere it reads the clock.
 h2_driver_now :: proc(d: ^H2_Driver) -> Deadline {
-	if d.clock != {} {
-		return d.clock
+	if !d.passing {
+		return deadline_after(d.runtime, 0)
 	}
 
-	return deadline_after(d.runtime, 0)
+	if d.clock == {} {
+		d.clock = deadline_after(d.runtime, 0)
+	}
+
+	return d.clock
+}
+
+// Drops the pass's clock read, and the worker's that socket operations use
+// (rt.operation_now): the next deadline set counts from a read after this
+// point, never from an earlier one.
+h2_driver_forget_clock :: proc(d: ^H2_Driver) {
+	if d.passing {
+		d.clock = {}
+		rt.worker_clock_forget()
+	}
 }
 
 // The deadline duration after h2_driver_now, as deadline_after makes it.
@@ -3975,8 +3995,8 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 	// clock read after them when one ran.
 	h2_server_rate_accounts(s, false)
 	defer {
-		if progress && s._driver.clock != {} {
-			s._driver.clock = deadline_after(s._driver.runtime, 0)
+		if progress {
+			h2_driver_forget_clock(&s._driver)
 		}
 
 		h2_server_rate_accounts(s, true)
@@ -4019,9 +4039,7 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 			// A deadline the handler sets (a read's, a response's) counts
 			// from its call, never from the pass's start: the handlers
 			// before it may have taken any time.
-			if s._driver.clock != {} {
-				s._driver.clock = deadline_after(s._driver.runtime, 0)
-			}
+			h2_driver_forget_clock(&s._driver)
 
 			result := s._handler(s, &st.request, s._user)
 
