@@ -3912,6 +3912,7 @@ internal	stream_tls_flush	proc	proc(s: ^Stream)
 internal	stream_tls_free	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
 internal	stream_tls_new	proc	proc(s: ^Stream) -> Error
 internal	stream_tls_outgoing_give	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
+internal	stream_tls_outgoing_grant	proc	proc(s: ^Stream, class: int) -> ([^]u8, bool)
 internal	stream_tls_outgoing_take	proc	proc(s: ^Stream, size: int) -> Error
 internal	stream_tls_submit_read	proc	proc(s: ^Stream) -> Error
 internal	stream_tls_submit_write	proc	proc(s: ^Stream, n: int) -> (int, Error)

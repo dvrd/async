@@ -2264,10 +2264,11 @@ server_async_batches_a_writes_records_into_one_send :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// A batch buffer the source refuses fails the write and the connection, as a
-// failed allocation would; nothing of the batch is sent.
+// A batch buffer the source refuses (the connection's scope has no room for
+// it) does not fail the write: its records go one at a time, as a write
+// always could.
 @(test)
-server_async_refused_batch_buffer_fails_the_write :: proc(t: ^testing.T) {
+server_async_refused_batch_buffer_sends_one_record_at_a_time :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
 	defer certificate_destroy(store)
 	stream: TCP_Test_Stream
@@ -2280,21 +2281,66 @@ server_async_refused_batch_buffer_fails_the_write :: proc(t: ^testing.T) {
 	config: Server_Async_Config
 	config.records = { take = records_test_take, give = records_test_give, user = records }
 	s: Server_Async_Conn
-	tcp_test_establish(t, &s, &stream, &a, store, config = config)
+	_, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store, config = config)
 	records.refuse_batch = true
 
-	input: [2 * MAX_PLAINTEXT_SIZE]u8
+	tcp_test_write_by_record(t, &s, &stream, &receiver)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// A connection whose max_owned_bytes has no room for a batch buffer sends a
+// write's records one at a time.
+@(test)
+server_async_owned_bytes_short_of_a_batch_send_one_record_at_a_time :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	_, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	// Room for the record buffer the connection holds and two more: less
+	// than a batch's.
+	s._config.max_owned_bytes = s._stats.live_bytes + 2 * SERVER_ASYNC_RECORD_BYTES
+
+	tcp_test_write_by_record(t, &s, &stream, &receiver)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// Writes a batch's worth of plaintext to s and expects it to go out whole,
+// one record a transport write.
+tcp_test_write_by_record :: proc(
+	t: ^testing.T,
+	s: ^Server_Async_Conn,
+	stream: ^TCP_Test_Stream,
+	receiver: ^Record_Protection,
+) {
+	input := make([]u8, SERVER_ASYNC_BATCH_RECORDS * MAX_PLAINTEXT_SIZE)
+	defer delete(input)
+	for &b, i in input {
+		b = u8(i * 5)
+	}
 	result: TCP_Test_Result
 	op := tcp_test_op(&result)
+	before := server_async_stats(s)
 	start := len(stream.output)
-	testing.expect_value(t, net.async_write(server_async_connection(&s), &op, input[:]), nil)
-	tcp_test_run(&stream)
+	testing.expect_value(t, net.async_write(server_async_connection(s), &op, input), nil)
+	tcp_test_run(stream)
 	testing.expect_value(t, result.calls, 1)
-	testing.expect(t, result.error != nil, "the write failed")
-	testing.expect_value(t, result.count, 0)
-	// An encrypted alert: a header, two octets, the content type and the tag.
-	testing.expect(t, len(stream.output) - start <= 5 + 2 + 1 + 16, "at most an alert went out")
-	tcp_test_close(t, &s, &stream, &a)
+	testing.expect_value(t, result.error, nil)
+	testing.expect_value(t, result.count, len(input))
+	after := server_async_stats(s)
+	testing.expect_value(t, after.writes - before.writes, SERVER_ASYNC_BATCH_RECORDS)
+	plain := make([dynamic]u8)
+	defer delete(plain)
+	testing.expect_value(
+		t,
+		tcp_test_open_all(t, receiver, stream.output[:], start, &plain),
+		SERVER_ASYNC_BATCH_RECORDS,
+	)
+	testing.expect(t, string(plain[:]) == string(input), "the plaintext in order")
 }
 
 // A batch ends before the write key's rekey bound: the KeyUpdate goes out at

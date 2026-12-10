@@ -6,6 +6,7 @@ import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:time"
+import budget "budget"
 import rt "runtime"
 import tls_api "tls"
 
@@ -375,6 +376,45 @@ stream_tls_outgoing_is_taken_per_write :: proc(t: ^testing.T) {
 	testing.expect_value(t, records.held, 0)
 	testing.expect(t, buffer[0] == 0 && buffer[2 * TLS_MAX_PLAINTEXT - 1] == 0, "zeroed")
 	tls.records = {}
+}
+
+// A batch's outgoing buffer the pool refuses (the connection's scope has no
+// room for it) falls back to one record's, so the write still goes out, a
+// record at a time; only a refused record's fails the write.
+@(test)
+stream_tls_outgoing_falls_back_to_one_record :: proc(t: ^testing.T) {
+	scope, created := budget.create_root({ bytes = TLS_RECORD_BYTES })
+	testing.expect_value(t, created, budget.Scope_Error.None)
+	defer budget.release_scope(&scope)
+	binding, bound := budget.create(scope)
+	testing.expect_value(t, bound, nil)
+	defer budget.binding_release(&binding)
+	allocator := budget.allocator(binding)
+
+	gauge: Load_Gauge
+	pool: TLS_Record_Pool
+	testing.expect_value(t, tls_record_pool_init(&pool, &gauge, 1, context.allocator), nil)
+	defer tls_record_pool_destroy(&pool)
+	records: TLS_Record_Source
+	stream: Stream
+	stream._allocator = context.allocator
+	stream._config.staging_bytes = 16
+	testing.expect_value(t, stream_tls_new(&stream), nil)
+	defer stream_tls_free(stream._tls, context.allocator)
+	tls := stream._tls
+	tls.records = tls_record_source_init(&records, &pool, allocator)
+	defer tls.records = {}
+
+	testing.expect_value(t, stream_tls_outgoing_take(&stream, 1 << 20), nil)
+	testing.expect_value(t, len(tls.outgoing), TLS_MAX_PLAINTEXT)
+	testing.expect_value(t, tls.outgoing_class, TLS_RECORD_BYTES)
+	held := tls.outgoing
+	tls.outgoing = nil
+	error := stream_tls_outgoing_take(&stream, 1 << 20)
+	testing.expect(t, error == Error(mem.Allocator_Error.Out_Of_Memory), "a record refused")
+	tls.outgoing = held
+	stream_tls_outgoing_give(tls, context.allocator)
+	testing.expect_value(t, records.held, 0)
 }
 
 // A read the TLS engine refuses because its transport closed is the Stream's

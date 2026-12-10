@@ -292,12 +292,14 @@ stream_write :: proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error)
 // length, which may end inside a part; empty parts are skipped. One call
 // sends what it can at once: over TCP one system call (write_parts, sendmsg
 // with up to WRITE_PARTS_MAX parts, nothing copied), so a frame's header and
-// its payload leave together; over TLS the parts are copied into the
-// Stream's staging buffer (Stream_Config.staging_bytes) up to its size and go
-// out as one write, so small parts share a record with their neighbours
-// instead of each ending one. Otherwise as stream_write: .Pending means no
-// byte could be accepted yet, the parts are borrowed only during the call,
-// and after stream_connection it returns .Not_Initialized.
+// its payload leave together; over TLS the parts are copied into a buffer
+// taken for the write (stream_tls_outgoing_take) and go out as one write, so
+// small parts share a record with their neighbours instead of each ending
+// one: up to one record, or past it whole records up to
+// STREAM_TLS_WRITE_BYTES (a batch), the rest left for the next call.
+// Otherwise as stream_write: .Pending means no byte could be accepted yet,
+// the parts are borrowed only during the call, and after stream_connection
+// it returns .Not_Initialized.
 stream_write_parts :: proc(s: ^Stream, parts: [][]u8, deadline: Deadline) -> (int, Error) {
 	if error := stream_io_check(s, deadline); error != nil {
 		return 0, error
@@ -376,7 +378,8 @@ stream_tls_write_ready :: proc(s: ^Stream, size: int, deadline: Deadline) -> Err
 // Takes outgoing for a write of size bytes: one record's buffer, or a batch's
 // past it. Past one record it takes whole records, at most
 // STREAM_TLS_WRITE_BYTES, and leaves the rest for the next write, so every
-// record but a write's last one is full.
+// record but a write's last one is full. A batch's buffer refused (the
+// pool's scope, the allocator) falls back to one record's.
 stream_tls_outgoing_take :: proc(s: ^Stream, size: int) -> Error {
 	t := s._tls
 	assert(t.outgoing == nil)
@@ -386,27 +389,38 @@ stream_tls_outgoing_take :: proc(s: ^Stream, size: int) -> Error {
 		n -= n % TLS_MAX_PLAINTEXT
 	}
 
-	class := tls_api.server_async_record_class(n)
+	if n > TLS_MAX_PLAINTEXT {
+		if buffer, ok := stream_tls_outgoing_grant(s, TLS_BATCH_BYTES); ok {
+			t.outgoing, t.outgoing_class = buffer[:n], TLS_BATCH_BYTES
+			return nil
+		}
+
+		n = TLS_MAX_PLAINTEXT
+	}
+
+	buffer, ok := stream_tls_outgoing_grant(s, TLS_RECORD_BYTES)
+
+	if !ok {
+		return mem.Allocator_Error.Out_Of_Memory
+	}
+
+	t.outgoing, t.outgoing_class = buffer[:n], TLS_RECORD_BYTES
+	return nil
+}
+
+// A buffer of class octets from the Stream's records, else its allocator.
+stream_tls_outgoing_grant :: proc(s: ^Stream, class: int) -> ([^]u8, bool) {
+	t := s._tls
 
 	if t.records.take != nil {
 		buffer := t.records.take(t.records.user, class)
 
-		if buffer == nil {
-			return mem.Allocator_Error.Out_Of_Memory
-		}
-
-		t.outgoing, t.outgoing_class = buffer[:n], class
-		return nil
+		return buffer, buffer != nil
 	}
 
 	buffer, allocation := mem.alloc_bytes_non_zeroed(class, 16, s._allocator)
 
-	if allocation != nil {
-		return allocation
-	}
-
-	t.outgoing, t.outgoing_class = raw_data(buffer)[:n], class
-	return nil
+	return raw_data(buffer), allocation == nil
 }
 
 // Gives outgoing back, zeroed: it held plaintext.

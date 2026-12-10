@@ -536,10 +536,23 @@ server_async_record_class :: proc(size: int) -> int {
 	return SERVER_ASYNC_BATCH_BYTES
 }
 
+// Takes a record buffer of size octets into slot, unless slot holds one, or
+// fails the connection as a failed allocation does (server_async_record_try).
+server_async_record_take :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) -> bool {
+	if !server_async_record_try(s, slot, size) {
+		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
+		return false
+	}
+
+	return true
+}
+
 // Takes a record buffer of size octets into slot, unless slot holds one:
 // from the configured source (Server_Async_Records), else from the
-// connection's allocator. The buffer is server_async_record_class(size) octets.
-server_async_record_take :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) -> bool {
+// connection's allocator. The buffer is server_async_record_class(size)
+// octets. False, the connection untouched, when max_owned_bytes has no room
+// for it or the source or the allocator refuses it.
+server_async_record_try :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) -> bool {
 	if len(slot^) != 0 {
 		assert(len(slot^) >= size)
 		return true
@@ -549,25 +562,25 @@ server_async_record_take :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) 
 	records := s._config.records
 
 	if records.take == nil {
-		if !server_async_grant(s, slot, class) {
+		grant, e := server_async_allocator(s, .Alloc, class, 1, nil, 0)
+
+		if e != nil {
 			return false
 		}
 
-		slot^ = slot^[:size]
+		slot^ = grant[:size]
 		return true
 	}
 
 	s._stats.allocation_attempts += 1
 	s._stats.requested_bytes += class
 	if class > s._config.max_owned_bytes - s._stats.live_bytes {
-		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
 		return false
 	}
 
 	buffer := records.take(records.user, class)
 
 	if buffer == nil {
-		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
 		return false
 	}
 
@@ -2032,6 +2045,14 @@ server_async_send_data :: proc(
 	if len(s._tx_wire) != 0 && len(s._tx_wire) < size {
 		// A handshake record's buffer, zeroed when it was sent.
 		server_async_record_give(s, &s._tx_wire, 0)
+	}
+
+	body := body
+
+	if records > 1 && !server_async_record_try(s, &s._tx_wire, size) {
+		// No room for a batch (max_owned_bytes, the source's scope): one
+		// record at a time, as a write always could.
+		body, records, size = body[:MAX_PLAINTEXT_SIZE], 1, SERVER_ASYNC_RECORD_BYTES
 	}
 
 	if !server_async_record_take(s, &s._tx_wire, size) {
