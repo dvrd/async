@@ -7,10 +7,15 @@ import "core:time"
 
 SERVER_ASYNC_MAX_OWNED_BYTES :: 256 * 1024
 
-// The record buffers (_rx_wire, _rx_plain, _tx_wire) are all this size. A
-// connection holds one only while a record uses it (server_async_record_take):
-// an idle connection holds none.
+// The record buffers (_rx_wire, _rx_plain, _tx_wire) are this size, or
+// _tx_wire SERVER_ASYNC_BATCH_BYTES for a batch. A connection holds one only
+// while a record uses it (server_async_record_take): an idle connection holds
+// none.
 SERVER_ASYNC_RECORD_BYTES :: RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE
+// The most application data records one write seals and sends at once: one
+// system call for up to 64 KiB, as rustls and Go write theirs.
+SERVER_ASYNC_BATCH_RECORDS :: 4
+SERVER_ASYNC_BATCH_BYTES :: SERVER_ASYNC_BATCH_RECORDS * SERVER_ASYNC_RECORD_BYTES
 
 // The TCP server never accepts 0-RTT. A ClientHello that offers early_data
 // gets a full 1-RTT answer without early_data, and the client's 0-RTT records
@@ -58,13 +63,15 @@ Server_Async_Config :: struct {
 	records:    Server_Async_Records,
 }
 
-// A source of record buffers (SERVER_ASYNC_RECORD_BYTES each) for the
-// connection's records, such as a pool its host keeps: take returns one, or
-// nil to refuse it as an allocation failure would; give takes one back. The
-// connection zeroes what may hold plaintext before it gives a buffer back.
+// A source of record buffers for the connection's records, such as a pool its
+// host keeps. take returns one of size octets (SERVER_ASYNC_RECORD_BYTES or
+// SERVER_ASYNC_BATCH_BYTES), or nil to refuse it as an allocation failure
+// would; give takes one back with the size it was taken with. The connection
+// zeroes what may hold plaintext before it gives a buffer back. Both are set,
+// or neither.
 Server_Async_Records :: struct {
-	take: proc(user: rawptr) -> [^]u8,
-	give: proc(user: rawptr, buffer: [^]u8),
+	take: proc(user: rawptr, size: int) -> [^]u8,
+	give: proc(user: rawptr, buffer: [^]u8, size: int),
 	user: rawptr,
 }
 
@@ -79,6 +86,8 @@ Server_Async_Handshake_Operation :: struct {
 Server_Async_Stats :: struct {
 	live_bytes, peak_bytes, requested_bytes, allocation_attempts:          int,
 	read_records, written_records, received_key_updates, sent_key_updates: int,
+	// The writes submitted to the transport: a batch of records is one.
+	writes:                                                                int,
 	engine: Server_Handshake_Stats, // Subset of owned bytes, not additional bytes.
 }
 
@@ -154,7 +163,8 @@ Server_Async_Conn :: struct {
 	_application_secrets:                                               u8,
 	_cipher:                                                            Cipher_Suite,
 	_tx_kind:                                                           Server_Async_Send,
-	_tx_size, _tx_plain_count:                                          int,
+	// The send in flight: its octets, the plaintext and the records it holds.
+	_tx_size, _tx_plain_count, _tx_records:                             int,
 	_tx_done:                                                           bool,
 	_engine_event:                                                      u64,
 	_plain_at, _plain_size:                                             int,
@@ -515,20 +525,31 @@ server_async_free :: proc(s: ^Server_Async_Conn, slot: ^[]u8, alignment := 1) {
 	slot^ = nil
 }
 
+// The buffer size that holds size octets: SERVER_ASYNC_RECORD_BYTES, or
+// SERVER_ASYNC_BATCH_BYTES past it.
+server_async_record_class :: proc(size: int) -> int {
+	assert(size <= SERVER_ASYNC_BATCH_BYTES)
+	if size <= SERVER_ASYNC_RECORD_BYTES {
+		return SERVER_ASYNC_RECORD_BYTES
+	}
+
+	return SERVER_ASYNC_BATCH_BYTES
+}
+
 // Takes a record buffer of size octets into slot, unless slot holds one:
 // from the configured source (Server_Async_Records), else from the
-// connection's allocator.
+// connection's allocator. The buffer is server_async_record_class(size) octets.
 server_async_record_take :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) -> bool {
-	assert(size <= SERVER_ASYNC_RECORD_BYTES)
-
 	if len(slot^) != 0 {
+		assert(len(slot^) >= size)
 		return true
 	}
 
+	class := server_async_record_class(size)
 	records := s._config.records
 
 	if records.take == nil {
-		if !server_async_grant(s, slot, SERVER_ASYNC_RECORD_BYTES) {
+		if !server_async_grant(s, slot, class) {
 			return false
 		}
 
@@ -537,13 +558,13 @@ server_async_record_take :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) 
 	}
 
 	s._stats.allocation_attempts += 1
-	s._stats.requested_bytes += SERVER_ASYNC_RECORD_BYTES
-	if SERVER_ASYNC_RECORD_BYTES > s._config.max_owned_bytes - s._stats.live_bytes {
+	s._stats.requested_bytes += class
+	if class > s._config.max_owned_bytes - s._stats.live_bytes {
 		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
 		return false
 	}
 
-	buffer := records.take(records.user)
+	buffer := records.take(records.user, class)
 
 	if buffer == nil {
 		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
@@ -551,7 +572,7 @@ server_async_record_take :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) 
 	}
 
 	slot^ = buffer[:size]
-	s._stats.live_bytes += SERVER_ASYNC_RECORD_BYTES
+	s._stats.live_bytes += class
 	s._stats.peak_bytes = max(s._stats.peak_bytes, s._stats.live_bytes)
 	return true
 }
@@ -564,22 +585,23 @@ server_async_record_give :: proc(s: ^Server_Async_Conn, slot: ^[]u8, dirty: int)
 		return
 	}
 
+	class := server_async_record_class(len(slot^))
 	records := s._config.records
 
 	if records.give == nil {
-		slot^ = raw_data(slot^)[:SERVER_ASYNC_RECORD_BYTES]
+		slot^ = raw_data(slot^)[:class]
 		server_async_free(s, slot)
 		return
 	}
 
 	buffer := raw_data(slot^)
 	slot^ = nil
-	s._stats.live_bytes -= SERVER_ASYNC_RECORD_BYTES
+	s._stats.live_bytes -= class
 	if dirty > 0 {
-		crypto.zero_explicit(buffer, min(dirty, SERVER_ASYNC_RECORD_BYTES))
+		crypto.zero_explicit(buffer, min(dirty, class))
 	}
 
-	records.give(records.user, buffer)
+	records.give(records.user, buffer, class)
 }
 
 server_async_keys :: proc(s: ^Server_Async_Conn) -> ^Server_Async_Keys {
@@ -834,10 +856,10 @@ server_async_cleanup :: proc(s: ^Server_Async_Conn) {
 	_ = engine_server_handshake_destroy(&s._engine)
 	server_async_free(s, &s._key_grant, align_of(Server_Async_Keys))
 	// What a failed record left in any of them is unknown: each is zeroed.
-	server_async_record_give(s, &s._rx_wire, SERVER_ASYNC_RECORD_BYTES)
-	server_async_record_give(s, &s._rx_plain, SERVER_ASYNC_RECORD_BYTES)
+	server_async_record_give(s, &s._rx_wire, SERVER_ASYNC_BATCH_BYTES)
+	server_async_record_give(s, &s._rx_plain, SERVER_ASYNC_BATCH_BYTES)
 	s._plain_dirty = 0
-	server_async_record_give(s, &s._tx_wire, SERVER_ASYNC_RECORD_BYTES)
+	server_async_record_give(s, &s._tx_wire, SERVER_ASYNC_BATCH_BYTES)
 	crypto.zero_explicit(&s._rx_header, size_of(s._rx_header))
 	crypto.zero_explicit(&s._post, size_of(s._post))
 	crypto.zero_explicit(&s._alpn, size_of(s._alpn))
@@ -1618,6 +1640,7 @@ server_async_send_wire :: proc(
 	deadline: time.Time,
 ) {
 	s._tx_kind, s._tx_size = kind, n
+	s._stats.writes += 1
 	e := net.async_write(s._transport, &s._tx, s._tx_wire[:n], deadline_tick(deadline))
 
 	if e != nil {
@@ -1674,8 +1697,8 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 		return
 	}
 
-	if s._stats.written_records < max(int) {
-		s._stats.written_records += 1
+	if s._stats.written_records < max(int) - SERVER_ASYNC_BATCH_RECORDS {
+		s._stats.written_records += max(s._tx_records, 1)
 	}
 
 	if kind == .Data {
@@ -1713,7 +1736,7 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 	case .None:
 	}
 
-	s._tx_size, s._tx_plain_count = 0, 0
+	s._tx_size, s._tx_plain_count, s._tx_records = 0, 0, 0
 }
 
 // Installs a handshake traffic secret of suite for one direction.
@@ -1978,13 +2001,53 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 		return
 	}
 
-	count := min(MAX_PLAINTEXT_SIZE, len(s._write_buffer) - written)
-	s._tx_plain_count = count
-	_ = server_async_send_record(
-		s,
-		.Application_Data,
-		s._write_buffer[written:written + count],
-		.Data,
-		s._write_deadline,
-	)
+	count := min(SERVER_ASYNC_BATCH_RECORDS * MAX_PLAINTEXT_SIZE, len(s._write_buffer) - written)
+	_ = server_async_send_data(s, s._write_buffer[written:written + count], s._write_deadline)
+}
+
+// Seals body into application data records, MAX_PLAINTEXT_SIZE octets each
+// but the last, at consecutive sequence numbers into one buffer, and sends
+// them as one write. A record that fails to seal fails the connection: none
+// of the batch is sent, and no later record follows a missing one.
+server_async_send_data :: proc(
+	s: ^Server_Async_Conn,
+	body: []u8,
+	deadline: time.Time,
+) -> bool {
+	assert(s._write_keys)
+	assert(len(body) > 0 && len(body) <= SERVER_ASYNC_BATCH_RECORDS * MAX_PLAINTEXT_SIZE)
+	records := (len(body) + MAX_PLAINTEXT_SIZE - 1) / MAX_PLAINTEXT_SIZE
+	size := records * SERVER_ASYNC_RECORD_BYTES
+
+	if len(s._tx_wire) != 0 && len(s._tx_wire) < size {
+		// A handshake record's buffer, zeroed when it was sent.
+		server_async_record_give(s, &s._tx_wire, 0)
+	}
+
+	if !server_async_record_take(s, &s._tx_wire, size) {
+		return false
+	}
+
+	n := 0
+
+	for at := 0; at < len(body); at += MAX_PLAINTEXT_SIZE {
+		part := body[at:min(at + MAX_PLAINTEXT_SIZE, len(body))]
+		sealed, e := engine_record_seal(
+			&server_async_keys(s).write,
+			s._tx_wire[n:n + SERVER_ASYNC_RECORD_BYTES],
+			.Application_Data,
+			part,
+		)
+
+		if e != nil {
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Seal_Failed)
+			return false
+		}
+
+		n += sealed
+	}
+
+	s._tx_plain_count, s._tx_records = len(body), records
+	server_async_send_wire(s, n, .Data, deadline)
+	return true
 }

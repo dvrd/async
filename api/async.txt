@@ -2814,6 +2814,12 @@ internal	TLS_Async_Handshake_Operation.user_data	field	rawptr
 internal	TLS_Async_Handshake_Operation.pending	field	bool
 internal	TLS_Async_Handshake_Operation.err	field	trans.Network_Error
 internal	TLS_Async_Handshake_Operation.result	field	Error
+internal	TLS_BATCH_BYTES	alias	tls_api.SERVER_ASYNC_BATCH_BYTES
+internal	TLS_BATCH_BYTES	target	type_of(SERVER_ASYNC_BATCH_RECORDS)
+internal	TLS_BATCH_RECORDS	alias	tls_api.SERVER_ASYNC_BATCH_RECORDS
+internal	TLS_BATCH_RECORDS	target	untyped integer
+internal	TLS_MAX_PLAINTEXT	alias	tls_api.MAX_PLAINTEXT_SIZE
+internal	TLS_MAX_PLAINTEXT	target	alias TLS13_MAX_RECORD_SIZE
 internal	TLS_RECORD_BYTES	alias	tls_api.SERVER_ASYNC_RECORD_BYTES
 internal	TLS_RECORD_BYTES	target	type_of(RECORD_HEADER_SIZE)
 internal	TLS_Record_Pool	struct	struct
@@ -2826,13 +2832,16 @@ internal	TLS_Record_Source.scope	field	budget.Scope
 internal	TLS_Record_Source.lease	field	budget.Lease
 internal	TLS_Record_Source.held	field	int
 internal	TLS_Record_Spares	struct	struct #align (64)
-internal	TLS_Record_Spares.buffers	field	[TLS_SPARE_RECORDS][^]u8
-internal	TLS_Record_Spares.count	field	int
+internal	TLS_Record_Spares.records	field	[TLS_SPARE_RECORDS][^]u8
+internal	TLS_Record_Spares.batches	field	[TLS_SPARE_BATCHES][^]u8
+internal	TLS_Record_Spares.record_count	field	int
+internal	TLS_Record_Spares.batch_count	field	int
 internal	TLS_Records	alias	tls_api.Server_Async_Records
 internal	TLS_Records	target	struct
-internal	TLS_Records.take	field	proc(user: rawptr) -> [^]u8
-internal	TLS_Records.give	field	proc(user: rawptr, buffer: [^]u8)
+internal	TLS_Records.take	field	proc(user: rawptr, size: int) -> [^]u8
+internal	TLS_Records.give	field	proc(user: rawptr, buffer: [^]u8, size: int)
 internal	TLS_Records.user	field	rawptr
+internal	TLS_SPARE_BATCHES	const	untyped integer
 internal	TLS_SPARE_RECORDS	const	untyped integer
 internal	TLS_Server_Async_Conn	alias	tls_api.Server_Async_Conn
 internal	TLS_Server_Async_Conn	target	struct
@@ -3911,14 +3920,15 @@ internal	task_state	alias	rt.task_state
 internal	task_state	target	proc(r: ^Runtime, task: ^Task) -> (Task_State, Error)
 internal	tls_cause	proc	proc(e: TLS_Error) -> Error
 internal	tls_record_charge	proc	proc(source: ^TLS_Record_Source, held: int) -> bool
-internal	tls_record_free	proc	proc(pool: ^TLS_Record_Pool, buffer: [^]u8)
-internal	tls_record_give	proc	proc(user: rawptr, buffer: [^]u8)
+internal	tls_record_free	proc	proc(pool: ^TLS_Record_Pool, buffer: [^]u8, size: int)
+internal	tls_record_give	proc	proc(user: rawptr, buffer: [^]u8, size: int)
 internal	tls_record_pool_destroy	proc	proc(pool: ^TLS_Record_Pool)
 internal	tls_record_pool_init	proc	proc(pool: ^TLS_Record_Pool, gauge: ^Load_Gauge, workers: int, allocator: mem.Allocator) -> mem.Allocator_Error
 internal	tls_record_pooled	proc	proc(allocator: mem.Allocator) -> bool
+internal	tls_record_shelf	proc	proc(spares: ^TLS_Record_Spares, size: int) -> ([][^]u8, ^int)
 internal	tls_record_source_init	proc	proc(source: ^TLS_Record_Source, pool: ^TLS_Record_Pool, allocator: mem.Allocator) -> tls_api.Server_Async_Records
 internal	tls_record_spares	proc	proc(pool: ^TLS_Record_Pool) -> ^TLS_Record_Spares
-internal	tls_record_take	proc	proc(user: rawptr) -> [^]u8
+internal	tls_record_take	proc	proc(user: rawptr, size: int) -> [^]u8
 internal	unregister	alias	rt.unregister
 internal	unregister	target	proc(r: ^Runtime, task: ^Task) -> Error
 internal	wait_datagram	alias	rt.wait_datagram

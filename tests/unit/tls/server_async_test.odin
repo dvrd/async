@@ -347,12 +347,13 @@ tcp_test_establish :: proc(
 	early: []u8 = nil,
 	// legacy_record_version of the record that carries the ClientHello.
 	hello_version: u16 = 0x0303,
+	config := Server_Async_Config{},
 ) -> (
 	write: Record_Protection,
 	read: Record_Protection,
 	secrets: Application_Secrets,
 ) {
-	tcp_test_init(t, s, stream, a, store)
+	tcp_test_init(t, s, stream, a, store, config)
 	storage: [1024]u8
 	hello, private := flight_test_hello(storage[:])
 	if offer_early {
@@ -2079,24 +2080,33 @@ server_async_reports_no_read_keys_for_an_application_record_before_the_keys :: p
 	tcp_test_close(t, &s, &stream, &a)
 }
 
+// Hands out its three buffers in turn; sizes holds the size of each take.
 Records_Test :: struct {
-	buffers:      [2][SERVER_ASYNC_RECORD_BYTES]u8,
+	buffers:      [3][SERVER_ASYNC_BATCH_BYTES]u8,
 	taken, given: int,
+	sizes:        [8]int,
 	refuse:       bool,
+	// Refuses a batch-sized buffer only.
+	refuse_batch: bool,
 }
 
-records_test_take :: proc(user: rawptr) -> [^]u8 {
+records_test_take :: proc(user: rawptr, size: int) -> [^]u8 {
 	r := cast(^Records_Test)user
 
-	if r.refuse || r.taken - r.given == len(r.buffers) {
+	if r.refuse || r.refuse_batch && size == SERVER_ASYNC_BATCH_BYTES {
 		return nil
 	}
 
+	if r.taken - r.given == len(r.buffers) {
+		return nil
+	}
+
+	r.sizes[r.taken % len(r.sizes)] = size
 	r.taken += 1
 	return raw_data(r.buffers[(r.taken - 1) % len(r.buffers)][:])
 }
 
-records_test_give :: proc(user: rawptr, buffer: [^]u8) {
+records_test_give :: proc(user: rawptr, buffer: [^]u8, size: int) {
 	r := cast(^Records_Test)user
 	r.given += 1
 }
@@ -2106,10 +2116,11 @@ records_test_give :: proc(user: rawptr, buffer: [^]u8) {
 // connection's allocator is not used.
 @(test)
 server_async_record_buffers_come_from_the_source :: proc(t: ^testing.T) {
-	records: Records_Test
+	records := new(Records_Test)
+	defer free(records)
 	s: Server_Async_Conn
 	s._config.max_owned_bytes = max(int)
-	s._config.records = { take = records_test_take, give = records_test_give, user = &records }
+	s._config.records = { take = records_test_take, give = records_test_give, user = records }
 
 	slot: []u8
 	testing.expect(t, server_async_record_take(&s, &slot, MAX_CIPHERTEXT_SIZE))
@@ -2143,12 +2154,12 @@ server_async_refused_record_buffer_fails_the_handshake :: proc(t: ^testing.T) {
 	a := TCP_Test_Audit {
 		backing = context.allocator,
 	}
-	records := Records_Test {
-		refuse = true,
-	}
+	records := new(Records_Test)
+	defer free(records)
+	records.refuse = true
 	s: Server_Async_Conn
 	config: Server_Async_Config
-	config.records = { take = records_test_take, give = records_test_give, user = &records }
+	config.records = { take = records_test_take, give = records_test_give, user = records }
 	tcp_test_init(t, &s, &stream, &a, store, config)
 	storage: [1024]u8
 	hello, _ := flight_test_hello(storage[:])
@@ -2164,5 +2175,124 @@ server_async_refused_record_buffer_fails_the_handshake :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.detail, Error(.Limit_Exceeded))
 	testing.expect_value(t, records.taken, records.given)
 	tcp_test_clean(t, &s, &a)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// Opens the application data records in output from at, in order (each at the
+// next sequence number), and returns their plaintext and count.
+tcp_test_open_all :: proc(
+	t: ^testing.T,
+	receiver: ^Record_Protection,
+	output: []u8,
+	at: int,
+	plain: ^[dynamic]u8,
+) -> int {
+	records := 0
+	for at := at; at < len(output); {
+		n := 5 + (int(output[at + 3]) << 8 | int(output[at + 4]))
+		buffer: [MAX_CIPHERTEXT_SIZE]u8
+		kind, body, e := engine_record_open(receiver, buffer[:], output[at:at + n])
+		testing.expect_value(t, e, nil)
+		testing.expect_value(t, kind, TLS_Content_Type.Application_Data)
+		append(plain, ..body)
+		records += 1
+		at += n
+	}
+	return records
+}
+
+// A write of several records seals them at consecutive sequence numbers and
+// sends them as one transport write, up to SERVER_ASYNC_BATCH_RECORDS a
+// write, from a buffer of one batch; a write of one record or less takes one
+// record's buffer.
+@(test)
+server_async_batches_a_writes_records_into_one_send :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	records := new(Records_Test)
+	defer free(records)
+	config: Server_Async_Config
+	config.records = { take = records_test_take, give = records_test_give, user = records }
+	s: Server_Async_Conn
+	_, receiver, _ := tcp_test_establish(t, &s, &stream, &a, store, config = config)
+
+	SIZE :: (SERVER_ASYNC_BATCH_RECORDS + 1) * MAX_PLAINTEXT_SIZE + 100
+	input := make([]u8, SIZE)
+	defer delete(input)
+	for &b, i in input {
+		b = u8(i * 7)
+	}
+	cases := [?]struct {
+		size, writes, records: int,
+		buffer:                int,
+	} {
+		{200, 1, 1, SERVER_ASYNC_RECORD_BYTES},
+		{3 * MAX_PLAINTEXT_SIZE + 1, 1, 4, SERVER_ASYNC_BATCH_BYTES},
+		{SIZE, 2, SERVER_ASYNC_BATCH_RECORDS + 2, SERVER_ASYNC_BATCH_BYTES},
+	}
+	for c in cases {
+		result: TCP_Test_Result
+		op := tcp_test_op(&result)
+		before := server_async_stats(&s)
+		taken, held := records.taken, records.taken - records.given
+		start := len(stream.output)
+		testing.expect_value(t, net.async_write(server_async_connection(&s), &op, input[:c.size]), nil)
+		tcp_test_run(&stream)
+		testing.expect_value(t, result.calls, 1)
+		testing.expect_value(t, result.count, c.size)
+		after := server_async_stats(&s)
+		testing.expectf(t, after.writes - before.writes == c.writes, "%d: %d writes", c.size, after.writes - before.writes)
+		testing.expect_value(t, after.written_records - before.written_records, c.records)
+		if c.buffer == SERVER_ASYNC_BATCH_BYTES {
+			testing.expect_value(t, records.sizes[taken % len(records.sizes)], c.buffer)
+		} else {
+			for i in taken ..< records.taken {
+				testing.expect_value(t, records.sizes[i % len(records.sizes)], c.buffer)
+			}
+		}
+		testing.expect(t, records.taken - records.given <= held, "the write's buffer given back")
+		plain := make([dynamic]u8)
+		defer delete(plain)
+		testing.expect_value(t, tcp_test_open_all(t, &receiver, stream.output[:], start, &plain), c.records)
+		testing.expect(t, string(plain[:]) == string(input[:c.size]), "the plaintext in order")
+	}
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// A batch buffer the source refuses fails the write and the connection, as a
+// failed allocation would; nothing of the batch is sent.
+@(test)
+server_async_refused_batch_buffer_fails_the_write :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	records := new(Records_Test)
+	defer free(records)
+	config: Server_Async_Config
+	config.records = { take = records_test_take, give = records_test_give, user = records }
+	s: Server_Async_Conn
+	tcp_test_establish(t, &s, &stream, &a, store, config = config)
+	records.refuse_batch = true
+
+	input: [2 * MAX_PLAINTEXT_SIZE]u8
+	result: TCP_Test_Result
+	op := tcp_test_op(&result)
+	start := len(stream.output)
+	testing.expect_value(t, net.async_write(server_async_connection(&s), &op, input[:]), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, result.calls, 1)
+	testing.expect(t, result.error != nil, "the write failed")
+	testing.expect_value(t, result.count, 0)
+	// An encrypted alert: a header, two octets, the content type and the tag.
+	testing.expect(t, len(stream.output) - start <= 5 + 2 + 1 + 16, "at most an alert went out")
 	tcp_test_close(t, &s, &stream, &a)
 }

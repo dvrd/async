@@ -6,8 +6,9 @@ import "budget"
 import rt "runtime"
 
 // A buffer counts on the gauge from its take until it is freed: held or
-// spare. One given back on a worker joins its spares, and the next take there
-// reuses it; past TLS_SPARE_RECORDS, and off the workers, it is freed.
+// spare. One given back on a worker joins its spares of its size, and the
+// next take of that size there reuses it; past the cap, and off the workers,
+// it is freed.
 @(test)
 tls_record_gauge_counts_held_and_spare_buffers :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
@@ -19,37 +20,46 @@ tls_record_gauge_counts_held_and_spare_buffers :: proc(t: ^testing.T) {
 	rt._worker_number = 1
 	defer rt._worker_number = saved
 
-	buffer := records.take(records.user)
+	buffer := records.take(records.user, TLS_RECORD_BYTES)
 	testing.expect(t, buffer != nil, "taken")
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(TLS_RECORD_BYTES))
-	records.give(records.user, buffer)
-	testing.expect_value(t, pool.spares[0].count, 1)
+	records.give(records.user, buffer, TLS_RECORD_BYTES)
+	testing.expect_value(t, pool.spares[0].record_count, 1)
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(TLS_RECORD_BYTES))
-	testing.expect(t, records.take(records.user) == buffer, "the spare reused")
-	records.give(records.user, buffer)
+	testing.expect(t, records.take(records.user, TLS_RECORD_BYTES) == buffer, "the spare reused")
+	batch := records.take(records.user, TLS_BATCH_BYTES)
+	testing.expect(t, batch != nil && batch != buffer, "a batch is its own size")
+	total := i64(TLS_RECORD_BYTES + TLS_BATCH_BYTES)
+	testing.expect_value(t, load_gauge_bytes(&gauge), total)
+	records.give(records.user, buffer, TLS_RECORD_BYTES)
+	records.give(records.user, batch, TLS_BATCH_BYTES)
+	testing.expect_value(t, pool.spares[0].batch_count, 1)
+	testing.expect(t, records.take(records.user, TLS_BATCH_BYTES) == batch, "the batch reused")
+	records.give(records.user, batch, TLS_BATCH_BYTES)
 
 	held: [TLS_SPARE_RECORDS + 1][^]u8
 	for &taken in held {
-		taken = records.take(records.user)
+		taken = records.take(records.user, TLS_RECORD_BYTES)
 	}
-	testing.expect_value(t, load_gauge_bytes(&gauge), i64(len(held) * TLS_RECORD_BYTES))
 	for taken in held {
-		records.give(records.user, taken)
+		records.give(records.user, taken, TLS_RECORD_BYTES)
 	}
-	testing.expect_value(t, pool.spares[0].count, TLS_SPARE_RECORDS)
-	testing.expect_value(t, load_gauge_bytes(&gauge), i64(TLS_SPARE_RECORDS * TLS_RECORD_BYTES))
+	testing.expect_value(t, pool.spares[0].record_count, TLS_SPARE_RECORDS)
+	spare := i64(TLS_SPARE_RECORDS * TLS_RECORD_BYTES + TLS_BATCH_BYTES)
+	testing.expect_value(t, load_gauge_bytes(&gauge), spare)
 
 	rt._worker_number = 0
-	buffer = records.take(records.user)
-	records.give(records.user, buffer)
-	testing.expect_value(t, pool.spares[0].count, TLS_SPARE_RECORDS)
+	buffer = records.take(records.user, TLS_RECORD_BYTES)
+	records.give(records.user, buffer, TLS_RECORD_BYTES)
+	testing.expect_value(t, load_gauge_bytes(&gauge), spare)
 
 	tls_record_pool_destroy(&pool)
 	testing.expect_value(t, load_gauge_bytes(&gauge), 0)
 }
 
-// A buffer held is charged to the scope of the connection's budget allocator
-// until it is given back, and a scope at its limit refuses the take.
+// The bytes held are charged to the scope of the connection's budget
+// allocator until they are given back, and a scope at its limit refuses the
+// take: a batch the scope has no room for while a record still fits.
 @(test)
 tls_record_take_charges_the_connections_scope :: proc(t: ^testing.T) {
 	scope, created := budget.create_root({ bytes = 2 * TLS_RECORD_BYTES })
@@ -66,17 +76,18 @@ tls_record_take_charges_the_connections_scope :: proc(t: ^testing.T) {
 	source: TLS_Record_Source
 	records := tls_record_source_init(&source, &pool, budget.allocator(binding))
 
-	first := records.take(records.user)
-	second := records.take(records.user)
+	testing.expect(t, records.take(records.user, TLS_BATCH_BYTES) == nil, "no room for a batch")
+	first := records.take(records.user, TLS_RECORD_BYTES)
+	second := records.take(records.user, TLS_RECORD_BYTES)
 	testing.expect(t, first != nil && second != nil, "within the limit")
 	used, _ := budget.snapshot(scope)
 	testing.expect_value(t, used.used.bytes, u64(2 * TLS_RECORD_BYTES))
-	testing.expect(t, records.take(records.user) == nil, "the scope refuses a third")
-	testing.expect_value(t, source.held, 2)
+	testing.expect(t, records.take(records.user, TLS_RECORD_BYTES) == nil, "the scope refuses a third")
+	testing.expect_value(t, source.held, 2 * TLS_RECORD_BYTES)
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(2 * TLS_RECORD_BYTES))
 
-	records.give(records.user, first)
-	records.give(records.user, second)
+	records.give(records.user, first, TLS_RECORD_BYTES)
+	records.give(records.user, second, TLS_RECORD_BYTES)
 	used, _ = budget.snapshot(scope)
 	testing.expect_value(t, used.used.bytes, 0)
 	testing.expect(t, source.lease == {}, "the lease released")
