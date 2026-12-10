@@ -3007,3 +3007,65 @@ server_websocket_destroyed_in_on_close_ends_cleanly :: proc(t: ^testing.T) {
 	async.cert_pool_destroy(roots)
 	us_end(t, app)
 }
+
+// Counts the allocations of a TLS record buffer's size (with room for a
+// counting allocator's header) on the heap.
+US_Record_Counter :: struct {
+	records: int,
+}
+
+us_record_counter :: proc(c: ^US_Record_Counter) -> mem.Allocator {
+	return {
+		procedure = proc(
+			data: rawptr,
+			mode: mem.Allocator_Mode,
+			size, alignment: int,
+			old: rawptr,
+			old_size: int,
+			loc := #caller_location,
+		) -> ([]byte, mem.Allocator_Error) {
+			c := cast(^US_Record_Counter)data
+			extra := size - async.TLS_RECORD_BYTES
+			if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && extra >= 0 && extra <= 128 {
+				sync.atomic_add(&c.records, 1)
+			}
+			heap := runtime.heap_allocator()
+			return heap.procedure(heap.data, mode, size, alignment, old, old_size, loc)
+		},
+		data = c,
+	}
+}
+
+// A host that sets its own TLS stream allocator gets the connections' record
+// buffers from it, as from any allocation of theirs; the server's pool serves
+// only the default and budget allocators.
+@(test)
+server_tls_record_buffers_come_from_the_hosts_allocator :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	curl, has_curl := interop_curl(t, .Curl)
+	if !has_curl {
+		return
+	}
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	counter: US_Record_Counter
+	options := us_tls(app)
+	options.stream.allocator = us_record_counter(&counter)
+	if !us_start(t, app, &r, {tls = options, protocols = {.HTTP1}}) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	hello := [?]string {
+		curl, "--http1.1", "-k", "-sS", "--max-time", "60", "-o", "/dev/null",
+		fmt.tprintf("https://127.0.0.1:%d/hello", app.port),
+	}
+	code, output, ok := h3e_execute(hello[:])
+	testing.expectf(t, ok && code == 0, "GET: %d %s", code, output)
+	us_stop(t, app)
+	testing.expect(t, sync.atomic_load(&counter.records) > 0, "the record buffers from the host's")
+	us_end(t, app)
+}

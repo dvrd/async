@@ -2360,12 +2360,21 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 			if options, secure := s._config.tls.?; secure {
 				options.next_protos = s._alpn[:s._alpn_count]
 				options.require_alpn = .HTTP1 not_in s._config.protocols
+				pooled := tls_record_pooled(options.stream.allocator)
+
 				if options.stream.allocator.procedure != nil {
 					conn._load.backing = options.stream.allocator
 				}
 
 				options.stream.allocator = load_allocator(&conn._load)
-				records := tls_record_source_init(&conn._records, &s._records, conn._load.backing)
+				records: TLS_Records
+				if pooled {
+					records = tls_record_source_init(
+						&conn._records,
+						&s._records,
+						conn._load.backing,
+					)
+				}
 
 				if error := accept_tls_begin_records(
 					&conn.stream,

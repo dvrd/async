@@ -1,5 +1,6 @@
 package async
 
+import "core:mem"
 import "core:testing"
 import "budget"
 import rt "runtime"
@@ -79,4 +80,24 @@ tls_record_take_charges_the_connections_scope :: proc(t: ^testing.T) {
 	used, _ = budget.snapshot(scope)
 	testing.expect_value(t, used.used.bytes, 0)
 	testing.expect(t, source.lease == {}, "the lease released")
+}
+
+// The pool serves a stream whose host set no allocator or a budget one; a
+// host's own allocator keeps its record buffers.
+@(test)
+tls_record_pool_leaves_a_hosts_allocator_alone :: proc(t: ^testing.T) {
+	scope, created := budget.create_root({ bytes = 1024 })
+	testing.expect_value(t, created, budget.Scope_Error.None)
+	defer budget.release_scope(&scope)
+	binding, bound := budget.create(scope)
+	testing.expect_value(t, bound, nil)
+	defer budget.binding_release(&binding)
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	testing.expect(t, tls_record_pooled({}), "no allocator set")
+	testing.expect(t, tls_record_pooled(budget.allocator(binding)), "a budget allocator")
+	testing.expect(t, !tls_record_pooled(mem.tracking_allocator(&track)), "the host's own")
 }

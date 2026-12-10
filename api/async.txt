@@ -3912,6 +3912,7 @@ internal	tls_record_free	proc	proc(pool: ^TLS_Record_Pool, buffer: [^]u8)
 internal	tls_record_give	proc	proc(user: rawptr, buffer: [^]u8)
 internal	tls_record_pool_destroy	proc	proc(pool: ^TLS_Record_Pool)
 internal	tls_record_pool_init	proc	proc(pool: ^TLS_Record_Pool, gauge: ^Load_Gauge, workers: int, allocator: mem.Allocator) -> mem.Allocator_Error
+internal	tls_record_pooled	proc	proc(allocator: mem.Allocator) -> bool
 internal	tls_record_source_init	proc	proc(source: ^TLS_Record_Source, pool: ^TLS_Record_Pool, allocator: mem.Allocator) -> tls_api.Server_Async_Records
 internal	tls_record_spares	proc	proc(pool: ^TLS_Record_Pool) -> ^TLS_Record_Spares
 internal	tls_record_take	proc	proc(user: rawptr) -> [^]u8

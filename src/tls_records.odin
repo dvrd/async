@@ -75,6 +75,14 @@ tls_record_pool_destroy :: proc(pool: ^TLS_Record_Pool) {
 	pool^ = {}
 }
 
+// Whether a TLS stream whose host set allocator (Accept_TLS_Config's
+// stream.allocator) takes its record buffers from the pool: when the host
+// set none, or a budget allocator, whose scope the pool charges. A host's own
+// allocator gives them as before.
+tls_record_pooled :: proc(allocator: mem.Allocator) -> bool {
+	return allocator.procedure == nil || budget.is_managed_allocator(allocator)
+}
+
 // The records of a connection whose TLS stream allocates from allocator.
 tls_record_source_init :: proc(
 	source: ^TLS_Record_Source,
