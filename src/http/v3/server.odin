@@ -3586,7 +3586,7 @@ listener_next_wait :: proc(s: ^Server) -> (wait: time.Duration, armed, write: bo
 			return
 		}
 
-		left := i64(time.diff(wall, at) / time.Microsecond)
+		left := duration_us(time.diff(wall, at))
 		note(earliest, now + max(left, 0))
 	}
 
@@ -3920,7 +3920,7 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 	   p.config.max_connection_duration > 0 &&
 	   p.admitted_at != (time.Time{}) {
 		left := p.config.max_connection_duration - time.diff(p.admitted_at, quic.turn_clock_wall())
-		due = min(due, now + max(i64(left / time.Microsecond), 0))
+		due = min(due, now + max(duration_us(left), 0))
 	}
 
 	if p.config.request_phases.enabled {
@@ -3943,8 +3943,8 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 // http.RATE_TICK), the request deadline of a request without phases that the
 // peer has not finished or its handler has not answered
 // (live_prepare_response), and the closing deadline of a tunnel whose handler
-// is done (extended_server_step). A wall-clock deadline is taken a
-// microsecond early rather than late. The tick falls on the next whole
+// is done (extended_server_step). A wall-clock deadline is rounded up to the
+// microsecond, never early. The tick falls on the next whole
 // LISTENER_MAX_WAIT of transport_now_us, so every held connection is due at
 // the same wake of the listener, not each at its own.
 live_held_due :: proc(p: ^Live, now: i64) -> i64 {
@@ -3953,7 +3953,7 @@ live_held_due :: proc(p: ^Live, now: i64) -> i64 {
 	wall := quic.turn_clock_wall()
 
 	at :: proc(now: i64, wall, deadline: time.Time) -> i64 {
-		return now + max(i64(time.diff(wall, deadline) / time.Microsecond), 0)
+		return now + max(duration_us(time.diff(wall, deadline)), 0)
 	}
 
 	for &slot in p.in_streams {

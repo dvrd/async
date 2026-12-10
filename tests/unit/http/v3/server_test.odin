@@ -1374,3 +1374,51 @@ h3_listener_wakes_a_paced_connection_within_the_millisecond :: proc(t: ^testing.
 	sent := pace_one_millisecond(t, &p.transport.model, wait_of, s)
 	testing.expectf(t, sent >= 12, "sent %d datagrams in 1 ms, want 12", sent)
 }
+
+// A wall-clock deadline 300 ms and 500 ns away is due at 300.001 ms, never at
+// 300 ms: live_held_due, live_next_due's duration limit and listener_next_wait
+// round it up to the microsecond.
+@(test)
+h3_wall_clock_deadlines_are_rounded_up_to_the_microsecond :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	outer_tick, outer_wall := quic.turn_begin()
+	defer quic.turn_end(outer_tick, outer_wall)
+	wall := quic.turn_clock_wall()
+	quic.turn_end(time.Tick{ _nsec = 5 * i64(time.Second) }, wall)
+	now := transport_now_us()
+	away := 300 * time.Millisecond + 500
+
+	ts := test_server_open()
+	defer test_server_close(ts)
+	s := &ts.server
+	s.have_socket = true
+	p := new(Live)
+	defer free(p)
+	defer {
+		for &slot in p.in_streams {
+			live_slot_free(p, &slot)
+		}
+	}
+	p.config = s.config
+	p.config.request_idle_timeout = -1
+	p.adopted = true
+	p.complete = true
+	p.transport.initialized = true
+	p.transport.phase = .Established
+
+	slot := live_in_stream(p, 0)
+	slot.opened = true
+	slot.request.deadline = time.time_add(wall, away)
+	testing.expect_value(t, live_held_due(p, now), now + 300_001)
+
+	ts.peers[0] = &p.conn
+	defer ts.peers[0] = nil
+	wait, armed, _ := listener_next_wait(s)
+	testing.expect(t, armed)
+	testing.expect_value(t, wait, 300_001 * time.Microsecond)
+	live_release(p, slot, .Completed)
+
+	p.config.max_connection_duration = away
+	p.admitted_at = wall
+	testing.expect_value(t, live_next_due(p, now), now + 300_001)
+}

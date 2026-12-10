@@ -3208,3 +3208,14 @@ transport_clock_hands_connections_microseconds :: proc(t: ^testing.T) {
 	testing.expect_value(t, transport_ms(-5), i64(0))
 	testing.expect_value(t, transport_ms(max(i64)), max(i64) / quic.MICROS)
 }
+
+// A duration becomes microseconds rounded up, so a deadline is never early.
+@(test)
+duration_us_rounds_up_to_the_microsecond :: proc(t: ^testing.T) {
+	testing.expect_value(t, duration_us(0), i64(0))
+	testing.expect_value(t, duration_us(1), i64(1))
+	testing.expect_value(t, duration_us(time.Microsecond), i64(1))
+	testing.expect_value(t, duration_us(300 * time.Millisecond + 500), i64(300_001))
+	testing.expect_value(t, duration_us(-1), i64(0))
+	testing.expect_value(t, duration_us(-time.Microsecond - 1), i64(-1))
+}

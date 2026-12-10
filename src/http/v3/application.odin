@@ -333,6 +333,18 @@ transport_now_us :: proc() -> i64 {
 	return i64(time.tick_diff({}, quic.turn_clock_tick())) / i64(time.Microsecond)
 }
 
+// A duration in transport_now_us's microseconds, rounded up: a deadline taken
+// from a wall clock or a tick is never judged early.
+duration_us :: proc(d: time.Duration) -> i64 {
+	us := i64(d / time.Microsecond)
+
+	if d % time.Microsecond > 0 {
+		us += 1
+	}
+
+	return us
+}
+
 // A time of a connection's clock on transport_now's, rounded up: a wait for
 // it never ends before it.
 transport_ms :: proc(at_us: i64) -> i64 {
