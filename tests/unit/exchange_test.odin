@@ -588,7 +588,8 @@ charged_rebind_is_exact_and_local_backpressure_preserves_the_source_scope :: pro
 	before = budget_view(root).used.bytes
 	assert(exchange_submit(&item, &second) == .Accepted)
 	testing.expect_value(t, budget_view(root).used.bytes, before)
-	testing.expect_value(t, budget_view(sender).used.bytes, u64(0))
+	// What stays on sender is from's spare: at most one charge block.
+	testing.expect_value(t, budget_view(sender).used.bytes, budget.stats(from).spare_bytes)
 	assert(exchange_release_body(&item))
 	exchange_destroy(&item)
 	budget.binding_release(&from)
@@ -637,8 +638,9 @@ custom_reusable_backing_stays_charged_until_the_producer_physically_frees_it :: 
 	exchange_destroy(&item)
 	testing.expect(t, budget_view(root).used.bytes > 0)
 	delete(producer, allocator)
-	testing.expect_value(t, budget_view(root).used, budget.Usage{})
+	testing.expect_value(t, budget_view(root).used.bytes, budget.stats(binding).spare_bytes)
 	budget.binding_release(&binding)
+	testing.expect_value(t, budget_view(root).used, budget.Usage{})
 	budget.release_scope(&root)
 }
 
@@ -656,7 +658,12 @@ header_budget_rejection_frees_partial_allocations_and_preserves_head_state :: pr
 	error := exchange_respond(&item, {status = 200, headers = fields, content_length = 0})
 	_, budget_rejected := error.(Budget_Scope_Error)
 	testing.expect(t, budget_rejected)
-	testing.expect_value(t, budget_view(root).used, before)
+	// The exchange's Binding keeps what it charged for the refused head as
+	// spare, at most one charge block, until the exchange ends.
+	after := budget_view(root).used
+	testing.expect(t, after.bytes >= before.bytes)
+	testing.expect(t, after.bytes - before.bytes <= budget.DEFAULT_CHARGE_BLOCK)
+	testing.expect_value(t, after.streams, before.streams)
 	testing.expect_value(t, item.state, .Awaiting_Head)
 	assert(exchange_respond(&item, {status = 200, content_length = 0}) == nil)
 	assert(exchange_finish(&item) == nil)
@@ -697,8 +704,9 @@ covered_arena_annotation_avoids_duplicate_backing_charge :: proc(t: ^testing.T) 
 	exchange_destroy(&item)
 	testing.expect(t, budget_view(root).used.bytes > 0)
 	mem.dynamic_arena_destroy(&arena)
-	testing.expect_value(t, budget_view(root).used, budget.Usage{})
+	testing.expect_value(t, budget_view(root).used.bytes, budget.stats(binding).spare_bytes)
 	budget.binding_release(&binding)
+	testing.expect_value(t, budget_view(root).used, budget.Usage{})
 	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
 }
@@ -913,8 +921,9 @@ last_old_scope_release_can_destroy_the_accepted_exchange_after_source_move :: pr
 	assert(exchange_submit(item, &chunk) == .Accepted)
 	testing.expect_value(t, callback.calls, 1)
 	testing.expect_value(t, callback.item, nil)
-	testing.expect_value(t, budget_view(root).used, budget.Usage{})
+	testing.expect_value(t, budget_view(root).used.bytes, budget.stats(binding).spare_bytes)
 	budget.binding_release(&binding)
+	testing.expect_value(t, budget_view(root).used, budget.Usage{})
 	budget.release_scope(&destination)
 	budget.release_scope(&root)
 	testing.expect_value(t, track.current_memory_allocated, i64(0))

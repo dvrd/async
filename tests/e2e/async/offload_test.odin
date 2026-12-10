@@ -1034,10 +1034,15 @@ implicit_scoped_result_allocator_survives_call_and_scope_owner_retirement :: pro
 	info, valid := budget.allocation_info(result.allocator, raw_data(result.bytes))
 	testing.expect(t, valid && info.backing_bytes > u64(len(result.bytes)))
 	testing.expect(t, result.bytes[0] == 42 && result.bytes[1023] == 43)
+	// The result's Binding charges in blocks: its spare stays charged with it.
+	binding, retained := budget.retain_allocator(result.allocator)
+	assert(retained == nil)
+	spare := budget.stats(binding).spare_bytes
+	budget.binding_release(&binding)
 	testing.expect_value(
 		t,
 		resource_usage(f.observer),
-		budget.Usage{bytes = bytes + info.backing_bytes, jobs = 1, held = 1},
+		budget.Usage{bytes = bytes + info.backing_bytes + spare, jobs = 1, held = 1},
 	)
 	assert(async.offload_release(&handle) == nil)
 	resource_fixture_finish(t, &f)

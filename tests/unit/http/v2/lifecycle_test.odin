@@ -1482,7 +1482,7 @@ h2_owned_managed_rebind :: proc(t: ^testing.T) {
 	info, valid := budget.allocation_info(allocator, raw_data(q._slots[0].chunk.storage))
 	testing.expect(t, valid && budget.covers(info.scope, b))
 	after_a, _ := budget.snapshot(a)
-	testing.expect_value(t, after_a.used.bytes, u64(0))
+	testing.expect_value(t, after_a.used.bytes, budget.stats(binding).spare_bytes)
 	buffer, ok := owned_queue_take(&q)
 	assert(ok)
 	owned_queue_close(&q)

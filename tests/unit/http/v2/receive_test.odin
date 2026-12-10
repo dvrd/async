@@ -3981,7 +3981,8 @@ h2_receive_budget_retry_and_close :: proc(t: ^testing.T) {
 			assert(budget.close(root) == .None)
 		} else {
 			view, _ := budget.snapshot(root)
-			available := view.limits.bytes - view.used.bytes
+			// The binding's spare is charged already and serves the filler too.
+			available := view.limits.bytes - view.used.bytes + budget.stats(binding).spare_bytes
 			one, _ := budget.allocation_cost(1, mem.DEFAULT_ALIGNMENT)
 			overhead := one - 1
 			assert(available > overhead + 16)
