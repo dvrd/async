@@ -603,11 +603,7 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 		}
 	}
 
-	for st in s._spare[:s._spares] {
-		free(st, d.allocator)
-	}
-
-	s._spares = 0
+	h2_server_free_spares(s)
 	allocator := s._config.allocator
 	h2_driver_destroy(d)
 	delete(s._requests, allocator)
@@ -3959,6 +3955,16 @@ h2_server_free_stream :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	}
 
 	free(st, d.allocator)
+}
+
+// Frees the request records the connection kept for its next requests.
+h2_server_free_spares :: proc(s: ^H2_Server) {
+	for &st in s._spare[:s._spares] {
+		free(st, s._driver.allocator)
+		st = nil
+	}
+
+	s._spares = 0
 }
 
 // A zero request record: a spare one when the connection kept any, else a new

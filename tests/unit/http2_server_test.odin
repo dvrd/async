@@ -2369,6 +2369,11 @@ h2_server_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	h2_server_release(s, s._requests[1])
 	testing.expect_value(t, len(h2_server_slots(s)), 0)
 	testing.expect_value(t, s._rated, 0)
+	// The released records were kept for the next requests; h2_server_destroy
+	// would free them.
+	testing.expect_value(t, s._spares, 3)
+	h2_server_free_spares(s)
+	testing.expect_value(t, s._spares, 0)
 }
 
 // Within a pass the driver's deadlines are set and judged on the clock it
