@@ -301,7 +301,7 @@ h2_server_shutdown_keeps_the_first_deadline :: proc(t: ^testing.T) {
 	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer destroy(&r)
 	s := new(H2_Server)
-	defer free(s)
+	defer h2_test_server_free(s, context.allocator)
 	s._self = s
 	s._driver.runtime = &r
 	first := Deadline {
@@ -320,7 +320,7 @@ h2_server_shutdown_keeps_the_first_deadline :: proc(t: ^testing.T) {
 @(test)
 h2_server_reports_a_reset_tunnel_as_peer_reset :: proc(t: ^testing.T) {
 	s := new(H2_Server)
-	defer free(s)
+	defer h2_test_server_free(s, context.allocator)
 	s._self = s
 	d := &s._driver
 	tunnels: [1]^H2_Tunnel_State
@@ -362,7 +362,7 @@ h2_server_reports_the_engines_own_reset_by_its_cause :: proc(t: ^testing.T) {
 			reason: Error,
 		}{{.Cancel, true, .Peer_Reset}, {.Enhance_Your_Calm, false, .Capacity}, {.Protocol_Error, false, protocol_failed()}}) {
 		s := new(H2_Server)
-		defer free(s)
+		defer h2_test_server_free(s, context.allocator)
 		s._self = s
 		reap: [2]http2.Stream_Handle
 		s._driver.reap = reap[:]
@@ -391,7 +391,7 @@ h2_server_stream_deadline_follows_the_response_phases :: proc(t: ^testing.T) {
 	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer destroy(&r)
 	s := new(H2_Server)
-	defer free(s)
+	defer h2_test_server_free(s, context.allocator)
 	s._self = s
 	s._driver.runtime = &r
 	s._config.body_timeout = time.Hour
@@ -436,7 +436,7 @@ h2_server_shutdown_without_a_deadline_waits_for_the_requests :: proc(t: ^testing
 	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer destroy(&r)
 	s := new(H2_Server)
-	defer free(s)
+	defer h2_test_server_free(s, context.allocator)
 	s._self = s
 	s._driver.runtime = &r
 	s._config.response_timeout = time.Nanosecond
@@ -717,7 +717,7 @@ h2_driver_wait_closing_survives_a_failed_wait :: proc(t: ^testing.T) {
 h2_server_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 	_, error, peer := run_on_task(t, proc(p: ^Wait_Probe) {
 		s := new(H2_Server)
-		defer free(s)
+		defer h2_test_server_free(s, context.allocator)
 		d := &s._driver
 		d.task = &p.task
 		state := new(H2_Tunnel_State)
@@ -1077,7 +1077,7 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 	defer testing.expect(t, destroy(&r) == nil)
 
 	s := new(H2_Server)
-	defer free(s)
+	defer h2_test_server_free(s, context.allocator)
 	s._self = s
 	s._driver.runtime = &r
 	s._driver.allocator = heap
@@ -1514,7 +1514,7 @@ h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
 	defer testing.expect(t, destroy(&r) == nil)
 
 	s := new(H2_Server)
-	defer free(s)
+	defer h2_test_server_free(s, context.allocator)
 	s._self = s
 	s._driver.runtime = &r
 	s._driver.allocator = heap
@@ -1654,7 +1654,7 @@ h2_host_cancelled_case :: proc(t: ^testing.T, failed: bool) {
 	defer testing.expect(t, destroy(&r) == nil)
 
 	s := new(H2_Server)
-	defer free(s)
+	defer h2_test_server_free(s, context.allocator)
 	s._self = s
 	s._driver.runtime = &r
 	s._driver.allocator = heap
@@ -1765,7 +1765,7 @@ h2_server_open_answers_a_plain_connect_501 :: proc(t: ^testing.T) {
 	defer testing.expect(t, destroy(&r) == nil)
 	for protocol in ([]string{"", "websocket"}) {
 		s := new(H2_Server, heap)
-		defer free(s, heap)
+		defer h2_test_server_free(s, heap)
 		s._self = s
 		s._driver.runtime = &r
 		s._driver.allocator = heap
@@ -1808,7 +1808,7 @@ h2_server_answers_oversized_trailers_431_before_the_head :: proc(t: ^testing.T) 
 	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer testing.expect(t, destroy(&r) == nil)
 	s := new(H2_Server, heap)
-	defer free(s, heap)
+	defer h2_test_server_free(s, heap)
 	s._self = s
 	s._driver.runtime = &r
 	s._driver.allocator = heap
@@ -1848,7 +1848,7 @@ h2_server_open_drops_the_length_of_an_oversized_head :: proc(t: ^testing.T) {
 	defer testing.expect(t, destroy(&r) == nil)
 	for oversized in ([]bool{true, false}) {
 		s := new(H2_Server, heap)
-		defer free(s, heap)
+		defer h2_test_server_free(s, heap)
 		s._self = s
 		s._driver.runtime = &r
 		s._driver.allocator = heap
@@ -1990,7 +1990,7 @@ h2_one_destroy :: proc(o: ^H2_One) {
 	free(o.st, heap)
 	delete(o.s._requests, heap)
 	assert(http2.connection_destroy(&o.s._driver.engine) == nil)
-	free(o.s, heap)
+	h2_test_server_free(o.s, heap)
 	delete(o.fields, heap)
 	delete(o.names, heap)
 	delete(o.wire)
@@ -2348,7 +2348,7 @@ h2_limits_send_pool_holds_one_chunk :: proc(t: ^testing.T) {
 @(test)
 h2_server_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	s := new(H2_Server)
-	defer free(s)
+	defer h2_test_server_free(s, context.allocator)
 	slots: [4]^H2_Server_Stream
 	s._requests = slots[:]
 	s._high = len(s._requests)
@@ -2372,8 +2372,6 @@ h2_server_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	// The released records were kept for the next requests; h2_server_destroy
 	// would free them.
 	testing.expect_value(t, s._spares, 3)
-	h2_server_free_spares(s)
-	testing.expect_value(t, s._spares, 0)
 }
 
 // Within a pass the driver's deadlines are set and judged on the clock it
@@ -2416,7 +2414,7 @@ h2_driver_judges_a_pass_on_its_clock :: proc(t: ^testing.T) {
 @(test)
 h2_server_keeps_freed_request_records :: proc(t: ^testing.T) {
 	s := new(H2_Server)
-	defer free(s)
+	defer h2_test_server_free(s, context.allocator)
 	s._driver.allocator = context.allocator
 	records: [H2_SPARE_STREAMS + 1]^H2_Server_Stream
 	for &st in records {
@@ -2435,9 +2433,6 @@ h2_server_keeps_freed_request_records :: proc(t: ^testing.T) {
 	testing.expect(t, again == last, "the record kept last")
 	testing.expect(t, !again.dirty && again.offset == 0, "a zero record")
 	h2_server_free_stream(s, again)
-	for st in s._spare[:s._spares] {
-		free(st)
-	}
 }
 
 // The walks over a driver's tunnels stop at the last slot in use: a tunnel
@@ -2469,4 +2464,11 @@ h2_tunnel_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(h2_driver_tunnel_slots(&d)), 1)
 	h2_tunnel_release(&d, again)
 	testing.expect_value(t, len(h2_driver_tunnel_slots(&d)), 0)
+}
+
+// Frees an H2_Server a test made with new, not through h2_server_destroy:
+// the request records it kept for its next requests, then itself.
+h2_test_server_free :: proc(s: ^H2_Server, allocator: mem.Allocator) {
+	h2_server_free_spares(s)
+	free(s, allocator)
 }
