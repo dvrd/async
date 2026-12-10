@@ -7,6 +7,11 @@ import "core:time"
 
 SERVER_ASYNC_MAX_OWNED_BYTES :: 256 * 1024
 
+// The record buffers (_rx_wire, _rx_plain, _tx_wire) are all this size. A
+// connection holds one only while a record uses it (server_async_record_take):
+// an idle connection holds none.
+SERVER_ASYNC_RECORD_BYTES :: RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE
+
 // The TCP server never accepts 0-RTT. A ClientHello that offers early_data
 // gets a full 1-RTT answer without early_data, and the client's 0-RTT records
 // are skipped unread (RFC 8446 section 4.2.10): the records that fail to
@@ -48,6 +53,19 @@ Server_Async_Config :: struct {
 	handshake: Server_Handshake_Config,
 	// TCP only; preferences borrow until handshake completion.
 	parameters: Server_Handshake_Parameters_Config,
+	// Where the record buffers come from. Zero: the connection's allocator,
+	// each one zeroed when it is granted and when it is freed.
+	records:    Server_Async_Records,
+}
+
+// A source of record buffers (SERVER_ASYNC_RECORD_BYTES each) for the
+// connection's records, such as a pool its host keeps: take returns one, or
+// nil to refuse it as an allocation failure would; give takes one back. The
+// connection zeroes what may hold plaintext before it gives a buffer back.
+Server_Async_Records :: struct {
+	take: proc(user: rawptr) -> [^]u8,
+	give: proc(user: rawptr, buffer: [^]u8),
+	user: rawptr,
 }
 
 Server_Async_Handshake_Operation :: struct {
@@ -129,6 +147,9 @@ Server_Async_Conn :: struct {
 	_rx_dry:                                                            bool,
 	_rx_error:                                                          net.Network_Error,
 	_rx_wire, _rx_plain, _tx_wire, _key_grant:                          []u8,
+	// The octets of _rx_plain a record was opened into since it was taken:
+	// what may hold plaintext when it is given back.
+	_plain_dirty:                                                       int,
 	_read_keys, _write_keys:                                            bool,
 	_application_secrets:                                               u8,
 	_cipher:                                                            Cipher_Suite,
@@ -493,6 +514,73 @@ server_async_free :: proc(s: ^Server_Async_Conn, slot: ^[]u8, alignment := 1) {
 	slot^ = nil
 }
 
+// Takes a record buffer of size octets into slot, unless slot holds one:
+// from the configured source (Server_Async_Records), else from the
+// connection's allocator.
+server_async_record_take :: proc(s: ^Server_Async_Conn, slot: ^[]u8, size: int) -> bool {
+	assert(size <= SERVER_ASYNC_RECORD_BYTES)
+
+	if len(slot^) != 0 {
+		return true
+	}
+
+	records := s._config.records
+
+	if records.take == nil {
+		if !server_async_grant(s, slot, SERVER_ASYNC_RECORD_BYTES) {
+			return false
+		}
+
+		slot^ = slot^[:size]
+		return true
+	}
+
+	s._stats.allocation_attempts += 1
+	s._stats.requested_bytes += SERVER_ASYNC_RECORD_BYTES
+	if SERVER_ASYNC_RECORD_BYTES > s._config.max_owned_bytes - s._stats.live_bytes {
+		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
+		return false
+	}
+
+	buffer := records.take(records.user)
+
+	if buffer == nil {
+		server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
+		return false
+	}
+
+	slot^ = buffer[:size]
+	s._stats.live_bytes += SERVER_ASYNC_RECORD_BYTES
+	s._stats.peak_bytes = max(s._stats.peak_bytes, s._stats.live_bytes)
+	return true
+}
+
+// Gives slot's record buffer back. Its first dirty octets may hold plaintext:
+// a source's buffer is zeroed there first, so no other connection reads them;
+// the allocator's free zeroes the whole of one.
+server_async_record_give :: proc(s: ^Server_Async_Conn, slot: ^[]u8, dirty: int) {
+	if raw_data(slot^) == nil {
+		return
+	}
+
+	records := s._config.records
+
+	if records.give == nil {
+		slot^ = raw_data(slot^)[:SERVER_ASYNC_RECORD_BYTES]
+		server_async_free(s, slot)
+		return
+	}
+
+	buffer := raw_data(slot^)
+	slot^ = nil
+	s._stats.live_bytes -= SERVER_ASYNC_RECORD_BYTES
+	if dirty > 0 {
+		crypto.zero_explicit(buffer, min(dirty, SERVER_ASYNC_RECORD_BYTES))
+	}
+
+	records.give(records.user, buffer)
+}
+
 server_async_keys :: proc(s: ^Server_Async_Conn) -> ^Server_Async_Keys {
 	return cast(^Server_Async_Keys)raw_data(s._key_grant)
 }
@@ -744,9 +832,11 @@ server_async_cleanup :: proc(s: ^Server_Async_Conn) {
 	s._cleaned = true
 	_ = engine_server_handshake_destroy(&s._engine)
 	server_async_free(s, &s._key_grant, align_of(Server_Async_Keys))
-	server_async_free(s, &s._rx_wire)
-	server_async_free(s, &s._rx_plain)
-	server_async_free(s, &s._tx_wire)
+	// What a failed record left in any of them is unknown: each is zeroed.
+	server_async_record_give(s, &s._rx_wire, SERVER_ASYNC_RECORD_BYTES)
+	server_async_record_give(s, &s._rx_plain, SERVER_ASYNC_RECORD_BYTES)
+	s._plain_dirty = 0
+	server_async_record_give(s, &s._tx_wire, SERVER_ASYNC_RECORD_BYTES)
 	crypto.zero_explicit(&s._rx_header, size_of(s._rx_header))
 	crypto.zero_explicit(&s._post, size_of(s._post))
 	crypto.zero_explicit(&s._alpn, size_of(s._alpn))
@@ -1135,10 +1225,11 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 			} else if kind == .Application_Data && s._early_skip {
 				// Records that fail under the handshake key are 0-RTT data;
 				// the first one that decrypts starts the client's flight.
-				if !server_async_grant(s, &s._rx_plain, MAX_CIPHERTEXT_SIZE) {
+				if !server_async_record_take(s, &s._rx_plain, MAX_CIPHERTEXT_SIZE) {
 					return
 				}
 
+				s._plain_dirty = max(s._plain_dirty, s._rx_expected)
 				k, b, e := record_trial_open(
 					&server_async_keys(s).read,
 					s._rx_plain,
@@ -1334,7 +1425,7 @@ server_async_receive_record :: proc(
 			}
 		}
 
-		if !server_async_grant(s, &s._rx_wire, RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE) {
+		if !server_async_record_take(s, &s._rx_wire, SERVER_ASYNC_RECORD_BYTES) {
 			return {}, false
 		}
 
@@ -1402,16 +1493,18 @@ server_async_receive_record :: proc(
 	return {}, false
 }
 
-// release: the buffers are given back (an established connection holds them
-// only while it uses them); the free zeroes them, so they are not zeroed here
-// first. Otherwise they are zeroed and kept.
+// release: the buffers go back to the thread's spares (an established
+// connection holds them only while it uses them): _rx_wire holds ciphertext
+// only, and _rx_plain is zeroed where a record was opened into it. Otherwise
+// they are zeroed and kept.
 server_async_record_consumed :: proc(s: ^Server_Async_Conn, keep_plain := false, release := false) {
 	if s._stats.read_records < max(int) {
 		s._stats.read_records += 1
 	}
 
 	if release {
-		server_async_free(s, &s._rx_wire)
+		// Ciphertext only: its plaintext was opened into _rx_plain.
+		server_async_record_give(s, &s._rx_wire, 0)
 	} else if len(s._rx_wire) > 0 {
 		crypto.zero_explicit(raw_data(s._rx_wire), len(s._rx_wire))
 	}
@@ -1425,7 +1518,8 @@ server_async_record_consumed :: proc(s: ^Server_Async_Conn, keep_plain := false,
 
 server_async_plain_consumed :: proc(s: ^Server_Async_Conn, release := false) {
 	if release {
-		server_async_free(s, &s._rx_plain)
+		server_async_record_give(s, &s._rx_plain, s._plain_dirty)
+		s._plain_dirty = 0
 	} else if len(s._rx_plain) > 0 {
 		crypto.zero_explicit(raw_data(s._rx_plain), len(s._rx_plain))
 	}
@@ -1434,10 +1528,11 @@ server_async_plain_consumed :: proc(s: ^Server_Async_Conn, release := false) {
 }
 
 server_async_open :: proc(s: ^Server_Async_Conn) -> (TLS_Content_Type, []u8, bool) {
-	if !server_async_grant(s, &s._rx_plain, MAX_CIPHERTEXT_SIZE) {
+	if !server_async_record_take(s, &s._rx_plain, MAX_CIPHERTEXT_SIZE) {
 		return {}, nil, false
 	}
 
+	s._plain_dirty = max(s._plain_dirty, s._rx_expected)
 	kind, body, e := engine_record_open(
 		&server_async_keys(s).read,
 		s._rx_plain,
@@ -1459,7 +1554,7 @@ server_async_send_record :: proc(
 	kind: Server_Async_Send,
 	deadline: time.Time,
 ) -> bool {
-	if !server_async_grant(s, &s._tx_wire, RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE) {
+	if !server_async_record_take(s, &s._tx_wire, SERVER_ASYNC_RECORD_BYTES) {
 		return false
 	}
 
@@ -1506,7 +1601,7 @@ server_async_send_raw :: proc(
 	kind: Server_Async_Send,
 	deadline: time.Time,
 ) -> bool {
-	if !server_async_grant(s, &s._tx_wire, RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE) {
+	if !server_async_record_take(s, &s._tx_wire, SERVER_ASYNC_RECORD_BYTES) {
 		return false
 	}
 
@@ -1585,7 +1680,8 @@ server_async_send_process :: proc(s: ^Server_Async_Conn) {
 	if kind == .Data {
 		// As the receive buffers: the next record takes it again (the free
 		// zeroes it).
-		server_async_free(s, &s._tx_wire)
+		// The sealed record: ciphertext only.
+		server_async_record_give(s, &s._tx_wire, 0)
 	} else if len(s._tx_wire) > 0 {
 		crypto.zero_explicit(raw_data(s._tx_wire), len(s._tx_wire))
 	}

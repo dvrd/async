@@ -303,6 +303,8 @@ Server :: struct {
 	_coding:      Coding_Limit,
 	// Uncharged bytes. Atomic. Connections and the HTTP/3 listener add to it.
 	_gauge:       Load_Gauge,
+	// The TLS connections' record buffers, counted on _gauge.
+	_records:     TLS_Record_Pool,
 	// The HTTP/3 listener's counting allocator. A connection keeps its own.
 	_load:        Load_Source,
 	_accepted:    bool,
@@ -385,6 +387,8 @@ Server_Connection :: struct {
 	// Counts the stream's and, when the scope is unmanaged, the HTTP/2
 	// facade's allocations. Points at the server's gauge.
 	_load:     Load_Source,
+	// The TLS stream's record buffers, from the server's _records.
+	_records:  TLS_Record_Source,
 	serving:  bool,
 	aborted:  bool,
 	closing:  Deadline,
@@ -488,10 +492,20 @@ server_begin :: proc(
 
 	s._alpn, s._alpn_count = server_alpn(settings.protocols)
 	s._connections = make([dynamic]^Server_Connection, settings.allocator)
+	workers := rt.worker_count(r)
+
+	if error := tls_record_pool_init(&s._records, &s._gauge, workers, settings.allocator);
+	   error != nil {
+		delete(s._connections)
+		s^ = {}
+		return error
+	}
+
 	signal_error: Error
 	s._signal, signal_error = signal_create(r, task)
 	if signal_error != nil {
 		delete(s._connections)
+		tls_record_pool_destroy(&s._records)
 		s^ = {}
 		return signal_error
 	}
@@ -2299,6 +2313,7 @@ server_release :: proc(s: ^Server) {
 	}
 
 	delete(s._connections)
+	tls_record_pool_destroy(&s._records)
 	any_thread_zero(s, offset_of(Server, _gate))
 }
 
@@ -2350,7 +2365,15 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 				}
 
 				options.stream.allocator = load_allocator(&conn._load)
-				if error := accept_tls_begin(&conn.stream, &conn.task, conn.socket, options);
+				records := tls_record_source_init(&conn._records, &s._records, conn._load.backing)
+
+				if error := accept_tls_begin_records(
+					&conn.stream,
+					&conn.task,
+					conn.socket,
+					options,
+					records,
+				);
 				   error != nil {
 					_ = close(conn.socket)
 					conn.phase = .Finished

@@ -92,6 +92,20 @@ accept_tls_begin :: proc(
 	config: Accept_TLS_Config,
 	deadline: Deadline = {},
 ) -> Error {
+	return accept_tls_begin_records(s, task, socket, config, {}, deadline)
+}
+
+// accept_tls_begin with the TLS record buffers from records, such as a
+// server's TLS_Record_Pool (tls_record_source_init). Zero records: from
+// config.stream.allocator.
+accept_tls_begin_records :: proc(
+	s: ^Stream,
+	task: ^Task,
+	socket: Socket,
+	config: Accept_TLS_Config,
+	records: TLS_Records,
+	deadline: Deadline = {},
+) -> Error {
 	if error := stream_begin_check(s, task); error != nil {
 		return error
 	}
@@ -161,6 +175,7 @@ accept_tls_begin :: proc(
 		),
 		parameters = { next_protos = config.next_protos, require_alpn = config.require_alpn },
 		handshake = { client_auth = config.client_auth, tickets = config.tickets },
+		records = records,
 	}
 
 	if failure := tls_api.server_async_server(

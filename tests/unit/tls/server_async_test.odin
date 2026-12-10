@@ -2075,3 +2075,91 @@ server_async_reports_no_read_keys_for_an_application_record_before_the_keys :: p
 	tcp_test_clean(t, &s, &a)
 	tcp_test_close(t, &s, &stream, &a)
 }
+
+Records_Test :: struct {
+	buffers:      [2][SERVER_ASYNC_RECORD_BYTES]u8,
+	taken, given: int,
+	refuse:       bool,
+}
+
+records_test_take :: proc(user: rawptr) -> [^]u8 {
+	r := cast(^Records_Test)user
+
+	if r.refuse || r.taken - r.given == len(r.buffers) {
+		return nil
+	}
+
+	r.taken += 1
+	return raw_data(r.buffers[(r.taken - 1) % len(r.buffers)][:])
+}
+
+records_test_give :: proc(user: rawptr, buffer: [^]u8) {
+	r := cast(^Records_Test)user
+	r.given += 1
+}
+
+// With a source of records, a record buffer comes from it, counts in the
+// connection's stats and goes back to it with the plaintext zeroed; the
+// connection's allocator is not used.
+@(test)
+server_async_record_buffers_come_from_the_source :: proc(t: ^testing.T) {
+	records: Records_Test
+	s: Server_Async_Conn
+	s._config.max_owned_bytes = max(int)
+	s._config.records = { take = records_test_take, give = records_test_give, user = &records }
+
+	slot: []u8
+	testing.expect(t, server_async_record_take(&s, &slot, MAX_CIPHERTEXT_SIZE))
+	testing.expect_value(t, len(slot), MAX_CIPHERTEXT_SIZE)
+	testing.expect(t, raw_data(slot) == raw_data(records.buffers[0][:]), "the source's buffer")
+	testing.expect_value(t, s._stats.live_bytes, SERVER_ASYNC_RECORD_BYTES)
+	testing.expect(t, server_async_record_take(&s, &slot, MAX_CIPHERTEXT_SIZE))
+	testing.expect_value(t, records.taken, 1)
+
+	for &b in slot {
+		b = 0xab
+	}
+	server_async_record_give(&s, &slot, 100)
+	testing.expect(t, slot == nil, "given back")
+	testing.expect_value(t, records.given, 1)
+	testing.expect_value(t, s._stats.live_bytes, 0)
+	testing.expect(t, records.buffers[0][0] == 0 && records.buffers[0][99] == 0, "zeroed")
+	testing.expect_value(t, records.buffers[0][100], 0xab)
+	server_async_record_give(&s, &slot, 100)
+	testing.expect_value(t, records.given, 1)
+}
+
+// A source that refuses a record buffer fails the handshake as a failed
+// allocation would, and the connection holds nothing after.
+@(test)
+server_async_refused_record_buffer_fails_the_handshake :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	records := Records_Test {
+		refuse = true,
+	}
+	s: Server_Async_Conn
+	config: Server_Async_Config
+	config.records = { take = records_test_take, give = records_test_give, user = &records }
+	tcp_test_init(t, &s, &stream, &a, store, config)
+	storage: [1024]u8
+	hello, _ := flight_test_hello(storage[:])
+	tcp_test_plain(&stream, .Handshake, hello)
+	r: TCP_Test_Result
+	op := Server_Async_Handshake_Operation {
+		callback  = tcp_test_handshake,
+		user_data = &r,
+	}
+	engine_server_async_handshake(&s, &op)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.detail, Error(.Limit_Exceeded))
+	testing.expect_value(t, records.taken, records.given)
+	tcp_test_clean(t, &s, &a)
+	tcp_test_close(t, &s, &stream, &a)
+}

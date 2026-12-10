@@ -2813,6 +2813,26 @@ internal	TLS_Async_Handshake_Operation.user_data	field	rawptr
 internal	TLS_Async_Handshake_Operation.pending	field	bool
 internal	TLS_Async_Handshake_Operation.err	field	trans.Network_Error
 internal	TLS_Async_Handshake_Operation.result	field	Error
+internal	TLS_RECORD_BYTES	alias	tls_api.SERVER_ASYNC_RECORD_BYTES
+internal	TLS_RECORD_BYTES	target	type_of(RECORD_HEADER_SIZE)
+internal	TLS_Record_Pool	struct	struct
+internal	TLS_Record_Pool.gauge	field	^Load_Gauge
+internal	TLS_Record_Pool.spares	field	[]TLS_Record_Spares
+internal	TLS_Record_Pool.allocator	field	mem.Allocator
+internal	TLS_Record_Source	struct	struct
+internal	TLS_Record_Source.pool	field	^TLS_Record_Pool
+internal	TLS_Record_Source.scope	field	budget.Scope
+internal	TLS_Record_Source.lease	field	budget.Lease
+internal	TLS_Record_Source.held	field	int
+internal	TLS_Record_Spares	struct	struct #align (64)
+internal	TLS_Record_Spares.buffers	field	[TLS_SPARE_RECORDS][^]u8
+internal	TLS_Record_Spares.count	field	int
+internal	TLS_Records	alias	tls_api.Server_Async_Records
+internal	TLS_Records	target	struct
+internal	TLS_Records.take	field	proc(user: rawptr) -> [^]u8
+internal	TLS_Records.give	field	proc(user: rawptr, buffer: [^]u8)
+internal	TLS_Records.user	field	rawptr
+internal	TLS_SPARE_RECORDS	const	untyped integer
 internal	TLS_Server_Async_Conn	alias	tls_api.Server_Async_Conn
 internal	TLS_Server_Async_Conn	target	struct
 internal	TLS_Server_Async_Handshake_Operation	alias	tls_api.Server_Async_Handshake_Operation
@@ -2957,6 +2977,7 @@ internal	accept	target	proc(listener: Socket, deadline: Deadline = {}) -> (net.T
 internal	accept_default	proc	proc(value, fallback: $T) -> T
 internal	accept_tcp	proc	proc(s: ^Stream, task: ^Task, socket: Socket, config: Stream_Config) -> Error
 internal	accept_tls_begin	proc	proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept_TLS_Config, deadline: Deadline = {}) -> Error
+internal	accept_tls_begin_records	proc	proc(s: ^Stream, task: ^Task, socket: Socket, config: Accept_TLS_Config, records: TLS_Records, deadline: Deadline = {}) -> Error
 internal	accept_tls_finish	proc	proc(s: ^Stream) -> Error
 internal	accept_tls_wait	proc	proc(s: ^Stream) -> Error
 internal	address_public_only	proc	proc(host: string, addresses: []net.Endpoint, user: rawptr) -> bool
@@ -3886,6 +3907,14 @@ internal	task_check	proc	proc(task: ^Task) -> Error
 internal	task_state	alias	rt.task_state
 internal	task_state	target	proc(r: ^Runtime, task: ^Task) -> (Task_State, Error)
 internal	tls_cause	proc	proc(e: TLS_Error) -> Error
+internal	tls_record_charge	proc	proc(source: ^TLS_Record_Source, held: int) -> bool
+internal	tls_record_free	proc	proc(pool: ^TLS_Record_Pool, buffer: [^]u8)
+internal	tls_record_give	proc	proc(user: rawptr, buffer: [^]u8)
+internal	tls_record_pool_destroy	proc	proc(pool: ^TLS_Record_Pool)
+internal	tls_record_pool_init	proc	proc(pool: ^TLS_Record_Pool, gauge: ^Load_Gauge, workers: int, allocator: mem.Allocator) -> mem.Allocator_Error
+internal	tls_record_source_init	proc	proc(source: ^TLS_Record_Source, pool: ^TLS_Record_Pool, allocator: mem.Allocator) -> tls_api.Server_Async_Records
+internal	tls_record_spares	proc	proc(pool: ^TLS_Record_Pool) -> ^TLS_Record_Spares
+internal	tls_record_take	proc	proc(user: rawptr) -> [^]u8
 internal	unregister	alias	rt.unregister
 internal	unregister	target	proc(r: ^Runtime, task: ^Task) -> Error
 internal	wait_datagram	alias	rt.wait_datagram
