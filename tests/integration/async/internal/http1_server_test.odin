@@ -1458,6 +1458,16 @@ h1_server_cancel_ends_a_held_request :: proc(t: ^testing.T) {
 		for !sync.atomic_load(&fixture.holding) {
 			time.sleep(time.Millisecond)
 		}
+		// Cancelled while the resume that holds still runs, the task ends
+		// there (h1_server_resume sees the cancel) and on_cancel never runs:
+		// cancel once it waits.
+		for {
+			state, _ := task_state(fixture.r, &fixture.task)
+			if state == .Waiting {
+				break
+			}
+			time.sleep(time.Millisecond)
+		}
 		testing.expect_value(t, cancel(fixture.r, &fixture.task), nil)
 		buffer: [16]u8
 		testing.expect_value(t, read_to_end(client, buffer[:]), "")
