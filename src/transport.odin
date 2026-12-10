@@ -17,6 +17,7 @@ package async
 //   Stream or let the task retire.
 
 import "base:runtime"
+import "core:crypto"
 import "core:io"
 import "core:mem"
 import "core:net"
@@ -33,6 +34,10 @@ ALPN_MAX :: 255
 
 // Bytes of TLS plaintext a Stream stages when Stream_Config.staging_bytes is zero.
 STREAM_DEFAULT_STAGING :: 16 * mem.Kilobyte
+
+// The most plaintext one TLS write of a Stream takes: a batch of records,
+// which a TLS server seals and sends as one write.
+STREAM_TLS_WRITE_BYTES :: TLS_BATCH_RECORDS * TLS_MAX_PLAINTEXT
 
 Stream_Kind :: enum {
 	TCP,
@@ -138,9 +143,14 @@ Stream_TLS :: struct {
 	server_handshake: tls_api.Server_Async_Handshake_Operation,
 	read, write:      net.Async_Operation,
 	// Owned plaintext buffers: [staged_at, staged_end) of staging is unread,
-	// outgoing holds the write in flight.
+	// outgoing holds the write in flight, taken for it and given back when it
+	// completes (stream_tls_outgoing_take), so an idle Stream holds none.
 	staging:          []u8,
 	outgoing:         []u8,
+	outgoing_class:   int,
+	// Where outgoing comes from: a server's pool (accept_tls_begin_records),
+	// else the Stream's allocator.
+	records:          TLS_Records,
 	staged_at:        int,
 	staged_end:       int,
 	read_started:     bool,
@@ -271,10 +281,11 @@ stream_write :: proc(s: ^Stream, data: []u8, deadline: Deadline) -> (int, Error)
 		return 0, error
 	}
 
-	t := s._tls
-	n := copy(t.outgoing, data)
+	if error := stream_tls_outgoing_take(s, len(data)); error != nil {
+		return 0, error
+	}
 
-	return stream_tls_submit_write(s, n)
+	return stream_tls_submit_write(s, copy(s._tls.outgoing, data))
 }
 
 // Writes a prefix of the concatenation of parts, in order, and returns its
@@ -309,6 +320,10 @@ stream_write_parts :: proc(s: ^Stream, parts: [][]u8, deadline: Deadline) -> (in
 	}
 
 	if error := stream_tls_write_ready(s, total, deadline); error != nil || total == 0 {
+		return 0, error
+	}
+
+	if error := stream_tls_outgoing_take(s, total); error != nil {
 		return 0, error
 	}
 
@@ -358,11 +373,67 @@ stream_tls_write_ready :: proc(s: ^Stream, size: int, deadline: Deadline) -> Err
 	return {}
 }
 
+// Takes outgoing for a write of size bytes: one record's buffer, or a batch's
+// past it. Past one record it takes whole records, at most
+// STREAM_TLS_WRITE_BYTES, and leaves the rest for the next write, so every
+// record but a write's last one is full.
+stream_tls_outgoing_take :: proc(s: ^Stream, size: int) -> Error {
+	t := s._tls
+	assert(t.outgoing == nil)
+	n := min(size, STREAM_TLS_WRITE_BYTES)
+
+	if n > TLS_MAX_PLAINTEXT {
+		n -= n % TLS_MAX_PLAINTEXT
+	}
+
+	class := tls_api.server_async_record_class(n)
+
+	if t.records.take != nil {
+		buffer := t.records.take(t.records.user, class)
+
+		if buffer == nil {
+			return mem.Allocator_Error.Out_Of_Memory
+		}
+
+		t.outgoing, t.outgoing_class = buffer[:n], class
+		return nil
+	}
+
+	buffer, allocation := mem.alloc_bytes_non_zeroed(class, 16, s._allocator)
+
+	if allocation != nil {
+		return allocation
+	}
+
+	t.outgoing, t.outgoing_class = raw_data(buffer)[:n], class
+	return nil
+}
+
+// Gives outgoing back, zeroed: it held plaintext.
+stream_tls_outgoing_give :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
+	if t.outgoing == nil {
+		return
+	}
+
+	class := t.outgoing_class
+	buffer := raw_data(t.outgoing)
+	crypto.zero_explicit(buffer, len(t.outgoing))
+	t.outgoing, t.outgoing_class = nil, 0
+
+	if t.records.give != nil {
+		t.records.give(t.records.user, buffer, class)
+	} else {
+		mem.free_bytes(buffer[:class], allocator)
+	}
+}
+
 // Submits the first n bytes of the TLS Stream's outgoing buffer as one write.
 stream_tls_submit_write :: proc(s: ^Stream, n: int) -> (int, Error) {
 	t := s._tls
+	t.outgoing = t.outgoing[:n]
 
-	if error := net.async_write(stream_engine(s), &t.write, t.outgoing[:n]); error != nil {
+	if error := net.async_write(stream_engine(s), &t.write, t.outgoing); error != nil {
+		stream_tls_outgoing_give(t, s._allocator)
 		t.write_error = error
 		stream_note_tls(s)
 		return 0, stream_net_error(s, error)
@@ -1293,9 +1364,6 @@ stream_tls_new :: proc(s: ^Stream) -> Error {
 	}
 
 	t.staging, allocation = make([]u8, s._config.staging_bytes, allocator)
-	if allocation == nil {
-		t.outgoing, allocation = make([]u8, s._config.staging_bytes, allocator)
-	}
 
 	if allocation != nil {
 		stream_tls_free(t, allocator)
@@ -1328,7 +1396,7 @@ stream_tls_free :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
 	}
 
 	delete(t.staging, allocator)
-	delete(t.outgoing, allocator)
+	stream_tls_outgoing_give(t, allocator)
 	free(t, allocator)
 }
 
@@ -1719,6 +1787,7 @@ stream_read_done :: proc(op: ^net.Async_Operation) {
 stream_write_done :: proc(op: ^net.Async_Operation) {
 	s := cast(^Stream)op.user_data
 	s._tls.write_done = true
+	stream_tls_outgoing_give(s._tls, s._allocator)
 }
 
 // Keeps the negotiated ALPN protocol in the Stream's own storage.

@@ -2605,6 +2605,7 @@ internal	SERVER_SEND_BUFFER	const	untyped integer
 internal	STREAM_CLOSE_LINGER	alias	time.Second
 internal	STREAM_DEFAULT_STAGING	const	type_of(mem.Kilobyte)
 internal	STREAM_TEARDOWN_TIMEOUT	alias	time.Second
+internal	STREAM_TLS_WRITE_BYTES	const	type_of(TLS_BATCH_RECORDS)
 internal	Scope_Tree	alias	budget.Scope_Tree
 internal	Scope_Tree	target	struct
 internal	Scope_Tree.connection	field	Scope
@@ -2747,6 +2748,8 @@ internal	Stream_TLS.read	field	net.Async_Operation
 internal	Stream_TLS.write	field	net.Async_Operation
 internal	Stream_TLS.staging	field	[]u8
 internal	Stream_TLS.outgoing	field	[]u8
+internal	Stream_TLS.outgoing_class	field	int
+internal	Stream_TLS.records	field	TLS_Records
 internal	Stream_TLS.staged_at	field	int
 internal	Stream_TLS.staged_end	field	int
 internal	Stream_TLS.read_started	field	bool
@@ -3908,6 +3911,8 @@ internal	stream_tls_failure	proc	proc(s: ^Stream) -> TLS_Error
 internal	stream_tls_flush	proc	proc(s: ^Stream)
 internal	stream_tls_free	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
 internal	stream_tls_new	proc	proc(s: ^Stream) -> Error
+internal	stream_tls_outgoing_give	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
+internal	stream_tls_outgoing_take	proc	proc(s: ^Stream, size: int) -> Error
 internal	stream_tls_submit_read	proc	proc(s: ^Stream) -> Error
 internal	stream_tls_submit_write	proc	proc(s: ^Stream, n: int) -> (int, Error)
 internal	stream_tls_write_ready	proc	proc(s: ^Stream, size: int, deadline: Deadline) -> Error

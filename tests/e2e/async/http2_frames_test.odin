@@ -546,8 +546,9 @@ h2_unified_transfers_fill_data_frames :: proc(t: ^testing.T) {
 	// Over TLS the proxy counts records instead: each carries at most 16384
 	// bytes of plaintext, and each write the Stream submits ends one. The
 	// driver writes the queued frames together and the Stream packs them into
-	// its 16 KiB staging buffer, so a frame's header rides in the record of the
-	// payload before it: about one full record per 16 KiB (see H2F_RECORDS).
+	// whole records, up to a batch of them a write, so a frame's header rides
+	// in the record of the payload before it: about one full record per
+	// 16 KiB (see H2F_RECORDS).
 	// That needs frames queued behind the one being written, which the
 	// receiver's batched WINDOW_UPDATEs and the facades' one frame of
 	// lookahead give.

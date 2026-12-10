@@ -6,6 +6,7 @@ import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:time"
+import rt "runtime"
 import tls_api "tls"
 
 // A deadline converts to a tick and to wall time and back within one runtime,
@@ -289,8 +290,8 @@ stream_net_error_returns_the_kept_cause :: proc(t: ^testing.T) {
 	testing.expect_value(t, stream_net_error(&s, net.TCP_Recv_Error.Timeout), .Deadline_Exceeded)
 }
 
-// Creating a Stream counts its record and its two staging buffers, and
-// destroying it gives those bytes back.
+// Creating a Stream counts its record and its staging buffer, and destroying
+// it gives those bytes back. It holds no outgoing buffer until it writes.
 @(test)
 server_gauge_counts_a_streams_staging :: proc(t: ^testing.T) {
 	gauge: Load_Gauge
@@ -305,12 +306,75 @@ server_gauge_counts_a_streams_staging :: proc(t: ^testing.T) {
 	stream._config.staging_bytes = staging
 	error := stream_tls_new(&stream)
 	testing.expect_value(t, error, nil)
-	want := i64(size_of(Stream_TLS) + 2 * staging)
+	want := i64(size_of(Stream_TLS) + staging)
 	testing.expect_value(t, load_gauge_bytes(&gauge), want)
 	if stream._tls != nil {
+		testing.expect(t, stream._tls.outgoing == nil, "no outgoing while idle")
 		stream_tls_free(stream._tls, allocator)
 	}
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
+}
+
+// A write's outgoing buffer is one record's for a write up to it and a
+// batch's past it, whole records of the write up to STREAM_TLS_WRITE_BYTES;
+// it comes from the Stream's records when it has them, else its allocator,
+// and goes back zeroed.
+@(test)
+stream_tls_outgoing_is_taken_per_write :: proc(t: ^testing.T) {
+	gauge: Load_Gauge
+	source := Load_Source {
+		gauge   = &gauge,
+		backing = context.allocator,
+	}
+	allocator := load_allocator(&source)
+	stream: Stream
+	stream._allocator = allocator
+	stream._config.staging_bytes = 16
+	testing.expect_value(t, stream_tls_new(&stream), nil)
+	defer stream_tls_free(stream._tls, allocator)
+	tls := stream._tls
+	idle := load_gauge_bytes(&gauge)
+
+	cases := [?]struct {
+		size, length, class: int,
+	} {
+		{200, 200, TLS_RECORD_BYTES},
+		{40000, 2 * TLS_MAX_PLAINTEXT, TLS_BATCH_BYTES},
+		{TLS_MAX_PLAINTEXT + 1, TLS_MAX_PLAINTEXT, TLS_RECORD_BYTES},
+		{1 << 20, STREAM_TLS_WRITE_BYTES, TLS_BATCH_BYTES},
+	}
+	for c in cases {
+		testing.expect_value(t, stream_tls_outgoing_take(&stream, c.size), nil)
+		testing.expect_value(t, len(tls.outgoing), c.length)
+		testing.expect_value(t, tls.outgoing_class, c.class)
+		testing.expect(t, load_gauge_bytes(&gauge) - idle >= i64(c.class), "from the allocator")
+		stream_tls_outgoing_give(tls, allocator)
+		testing.expect(t, tls.outgoing == nil, "given back")
+		testing.expect_value(t, load_gauge_bytes(&gauge), idle)
+	}
+
+	pool_gauge: Load_Gauge
+	pool: TLS_Record_Pool
+	testing.expect_value(t, tls_record_pool_init(&pool, &pool_gauge, 1, context.allocator), nil)
+	defer tls_record_pool_destroy(&pool)
+	records: TLS_Record_Source
+	tls.records = tls_record_source_init(&records, &pool, context.allocator)
+	// On a worker, so the buffer stays a spare to look at.
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+	testing.expect_value(t, stream_tls_outgoing_take(&stream, 40000), nil)
+	testing.expect_value(t, len(tls.outgoing), 2 * TLS_MAX_PLAINTEXT)
+	testing.expect_value(t, records.held, TLS_BATCH_BYTES)
+	testing.expect_value(t, load_gauge_bytes(&gauge), idle)
+	for &b in tls.outgoing {
+		b = 0xab
+	}
+	buffer := raw_data(tls.outgoing)
+	stream_tls_outgoing_give(tls, allocator)
+	testing.expect_value(t, records.held, 0)
+	testing.expect(t, buffer[0] == 0 && buffer[2 * TLS_MAX_PLAINTEXT - 1] == 0, "zeroed")
+	tls.records = {}
 }
 
 // A read the TLS engine refuses because its transport closed is the Stream's

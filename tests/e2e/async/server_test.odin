@@ -3069,3 +3069,49 @@ server_tls_record_buffers_come_from_the_hosts_allocator :: proc(t: ^testing.T) {
 	testing.expect(t, sync.atomic_load(&counter.records) > 0, "the record buffers from the host's")
 	us_end(t, app)
 }
+
+// A large response over TLS to a client that reads slowly: the kernel takes
+// part of each batch of records the server sends, and the rest follows from
+// where it stopped, no record sealed twice, so the client reads the body
+// whole and in order, over HTTP/1.1 and HTTP/2.
+@(test)
+server_tls_batches_survive_partial_sends :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 120 * time.Second)
+	defer free_all(context.temp_allocator)
+	curl, has_curl := interop_curl(t, .Curl)
+	if !has_curl {
+		return
+	}
+	work, made := os.make_directory_temp("", "async-server-batch-*", context.temp_allocator)
+	if !testing.expect(t, made == nil, "work directory") {
+		return
+	}
+	defer os.remove_all(work)
+
+	r: async.Runtime
+	us_runtime(&r)
+	app := new(US_App, runtime.heap_allocator())
+	defer free(app, runtime.heap_allocator())
+	app.handler = ub_handler
+	app.big = ub_fill(UB_BIG)
+	defer delete(app.big, runtime.heap_allocator())
+	if !us_start(t, app, &r, {tls = us_tls(app), protocols = {.HTTP1, .HTTP2}}) {
+		us_stop(t, app)
+		us_end(t, app)
+		return
+	}
+	for flag in ([]string{"--http1.1", "--http2"}) {
+		path := strings.concatenate({work, "/big"}, context.temp_allocator)
+		get := [?]string {
+			curl, flag, "-k", "-sS", "--max-time", "90", "--limit-rate", "4M",
+			"-o", path, fmt.tprintf("https://127.0.0.1:%d/big", app.port),
+		}
+		code, output, ok := h3e_execute(get[:])
+		testing.expectf(t, ok && code == 0, "%s GET: %d %s", flag, code, output)
+		body, read_error := os.read_entire_file_from_path(path, context.temp_allocator)
+		testing.expectf(t, read_error == nil && len(body) == len(app.big), "%s: %d bytes", flag, len(body))
+		testing.expectf(t, string(body) == string(app.big), "%s: the body in order", flag)
+	}
+	us_stop(t, app)
+	us_end(t, app)
+}

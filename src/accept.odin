@@ -147,6 +147,8 @@ accept_tls_begin_records :: proc(
 		return stream_unwind(s, error)
 	}
 
+	s._tls.records = records
+
 	if error := stream_bind(s); error != nil {
 		return stream_unwind(s, error)
 	}
