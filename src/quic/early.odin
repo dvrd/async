@@ -110,7 +110,7 @@ confirm_early :: proc(
 	if !accepted {
 		c.early_state.rejected_end = c.model.spaces[2].next_send
 		_ = recovery_reject_early_packets(&c.model)
-		for &sent in c.tx {sent = {}}
+		journal_clear(c)
 		retransmit_unacknowledged(c)
 	}
 

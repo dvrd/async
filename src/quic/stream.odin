@@ -527,12 +527,14 @@ sync_tx :: proc(c: ^Connection) {
 		}
 	}
 
-	for &t in c.tx {
+	for &t in journal(c) {
 		if t.active && !packet_set_has(&held, t.pn) {
 			mark_retry(c, t)
-			t.active = false
+			journal_drop(c, &t)
 		}
 	}
+
+	journal_trim(c)
 }
 
 PACKET_SET_SLOTS :: 2 * CONNECTION_PACKETS
@@ -574,13 +576,13 @@ packet_set_has :: proc(set: ^Packet_Set, pn: u64) -> bool {
 retry_oldest :: proc(c: ^Connection) {
 	best := max(u64)
 
-	for t in c.tx {
+	for t in journal(c) {
 		if t.active && t.pn < best {
 			best = t.pn
 		}
 	}
 
-	for t in c.tx {
+	for t in journal(c) {
 		if t.active && t.pn == best {
 			mark_retry(c, t)
 		}
@@ -592,7 +594,7 @@ acknowledge_tx :: proc(c: ^Connection, p: Parsed) {
 		return
 	}
 
-	for &t in c.tx {
+	for &t in journal(c) {
 		if !t.active {
 			continue
 		}
@@ -640,21 +642,63 @@ acknowledge_tx :: proc(c: ^Connection, p: Parsed) {
 				compact_send(c, b)
 			}
 
-			t.active = false
+			journal_drop(c, &t)
 		}
 	}
+
+	journal_trim(c)
 }
 
+// Takes the lowest free entry, so that the entries in use stay below tx_end
+// and the walks over journal stay short.
 record_tx :: proc(c: ^Connection, t: Tx_Packet) -> bool {
-	for &slot in c.tx {
+	if c.tx_used == len(c.tx) {
+		return false
+	}
+
+	for &slot, i in c.tx {
 		if !slot.active {
 			slot = t
 			slot.active = true
+			c.tx_used += 1
+			c.tx_end = max(c.tx_end, i + 1)
 			return true
 		}
 	}
 
-	return false
+	unreachable()
+}
+
+// At most this many frames share a packet, and the journal holds this many
+// for every packet in flight.
+PACKET_STREAM_FRAMES :: 4
+TX_FRAMES :: CONNECTION_PACKETS * PACKET_STREAM_FRAMES
+
+// The journal's entries that may be in use.
+journal :: proc(c: ^Connection) -> []Tx_Packet {
+	return c.tx[:c.tx_end]
+}
+
+journal_drop :: proc(c: ^Connection, t: ^Tx_Packet) {
+	assert(t.active)
+	t.active = false
+	c.tx_used -= 1
+}
+
+// Lowers tx_end past the free entries at its top.
+journal_trim :: proc(c: ^Connection) {
+	for c.tx_end > 0 && !c.tx[c.tx_end - 1].active {
+		c.tx_end -= 1
+	}
+}
+
+journal_clear :: proc(c: ^Connection) {
+	for &t in c.tx {
+		t = {}
+	}
+
+	c.tx_end = 0
+	c.tx_used = 0
 }
 
 send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error, bool) {
@@ -921,8 +965,6 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 	return 0, .None, false
 }
 
-// At most this many STREAM frames share a packet (send_owned_stream).
-PACKET_STREAM_FRAMES :: 16
 // The smallest piece of a stream's data that joins a packet another stream
 // started; a smaller one waits for its own packet.
 PACKET_STREAM_PIECE :: 64
@@ -1020,24 +1062,13 @@ send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connect
 
 // The journal's free entries.
 journal_free :: proc(c: ^Connection) -> int {
-	free := 0
-
-	for t in c.tx {
-		free += int(!t.active)
-	}
-
-	return free
+	return len(c.tx) - c.tx_used
 }
 
 journal_room :: proc(c: ^Connection) -> bool {
 	sync_tx(c)
-	for t in c.tx {
-		if !t.active {
-			return true
-		}
-	}
 
-	return false
+	return c.tx_used < len(c.tx)
 }
 
 // STREAM payload bytes that fit one packet after the frames already encoded.

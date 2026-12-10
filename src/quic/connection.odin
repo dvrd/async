@@ -266,7 +266,11 @@ Connection :: struct {
 	udp_hold_eliciting:                          bool,
 	udp_hold_peer:                               net.Endpoint,
 	udp_hold_ecn:                                net.ECN_Codepoint,
-	tx:                                          [CONNECTION_PACKETS]Tx_Packet,
+	// The frames of the application packets in flight, an entry each
+	// (record_tx): up to PACKET_STREAM_FRAMES for every packet the recovery
+	// model holds. Entries past tx_end are all free; tx_used are in use.
+	tx:                                          [TX_FRAMES]Tx_Packet,
+	tx_end, tx_used:                             int,
 	path_response_pending:                       bool,
 	path_response_token:                         [8]u8,
 	path_response_queue:                         [PATH_RESPONSE_SLOTS][8]u8,
@@ -3513,6 +3517,8 @@ reset_terminal :: proc(c: ^Connection) {
 	crypto.zero_explicit(&c.crypto_mem, size_of(c.crypto_mem))
 	crypto.zero_explicit(&c.udp_hold, size_of(c.udp_hold))
 	crypto.zero_explicit(&c.tx, size_of(c.tx))
+	c.tx_end = 0
+	c.tx_used = 0
 	crypto.zero_explicit(&c.material.shared, size_of(c.material.shared))
 	c.stateless_reset = true
 }

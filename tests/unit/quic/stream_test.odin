@@ -561,6 +561,36 @@ lost_blocked_frames_are_due_only_while_the_limit_holds :: proc(t: ^testing.T) {
 	testing.expect(t, c.max_data_dirty && !c.data_blocked_dirty)
 }
 
+// The journal takes the lowest free entry, counts the entries in use, and
+// its walks end at the last entry in use; a full journal refuses.
+@(test)
+journal_keeps_its_entries_low_and_counted :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+
+	for pn in 0 ..< 3 {
+		testing.expect(t, record_tx(c, {pn = u64(pn)}))
+	}
+
+	testing.expect_value(t, c.tx_end, 3)
+	journal_drop(c, &c.tx[1])
+	journal_drop(c, &c.tx[2])
+	journal_trim(c)
+	testing.expect_value(t, c.tx_end, 1)
+	testing.expect_value(t, c.tx_used, 1)
+	testing.expect_value(t, journal_free(c), TX_FRAMES - 1)
+
+	for pn in 3 ..< u64(TX_FRAMES + 2) {
+		_ = record_tx(c, {pn = pn})
+	}
+
+	testing.expect_value(t, c.tx_used, TX_FRAMES)
+	testing.expect_value(t, c.tx_end, TX_FRAMES)
+	testing.expect(t, !record_tx(c, {pn = 99}))
+	journal_clear(c)
+	testing.expect(t, c.tx_end == 0 && c.tx_used == 0 && len(journal(c)) == 0)
+}
+
 // A probe timeout sends again every frame of the oldest packet, which may
 // carry several streams' frames, and nothing of later packets.
 @(test)

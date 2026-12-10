@@ -3723,3 +3723,45 @@ conn_multi_stream_fins_survive_loss :: proc(t: ^testing.T) {
 		testing.expectf(t, b == nil || b.fin_acked, "stream %d: FIN not acknowledged", id)
 	}
 }
+
+// Small responses of many streams fill packets with several frames each: the
+// journal, one entry per frame, holds as many as the packets in flight can
+// carry, so the window, not the journal, decides what goes out before an ACK.
+@(test)
+conn_journal_holds_the_frames_of_every_packet_in_flight :: proc(t: ^testing.T) {
+	limits := wide_limits()
+	limits.max_streams = 128
+	limits.recv_max_streams = 128
+	p := open_pair(t, limits, false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	STREAMS :: 100
+	body: [40]u8
+
+	for s in 0 ..< STREAMS {
+		n, e := quic.write(p.client, u64(4 * s), body[:], true)
+		testing.expect(t, n == len(body) && e == .None)
+	}
+
+	window := p.client.model.congestion_window - p.client.model.bytes_in_flight
+	testing.expectf(t, window > STREAMS * (len(body) + 8), "a window of %d", window)
+
+	for _ in 0 ..< 64 {
+		sent, e := post(p, p.client, {drop = true})
+		testing.expect(t, e == .None || e == .Congestion)
+
+		if sent == 0 {
+			break
+		}
+	}
+
+	waiting := 0
+
+	for s in 0 ..< STREAMS {
+		if b := quic.find_buf(p.client, u64(4 * s)); b != nil && !b.fin_sent {
+			waiting += 1
+		}
+	}
+
+	testing.expectf(t, waiting == 0, "%d streams wait for an ACK", waiting)
+}
