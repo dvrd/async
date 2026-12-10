@@ -2001,7 +2001,17 @@ server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 		return
 	}
 
-	count := min(SERVER_ASYNC_BATCH_RECORDS * MAX_PLAINTEXT_SIZE, len(s._write_buffer) - written)
+	// The KeyUpdate goes out at the record before the write key's bound
+	// (above): a batch ends before it.
+	records := SERVER_ASYNC_BATCH_RECORDS
+
+	if limit := record_protection_limit(&keys.write); limit != 0 {
+		records = int(min(u64(records), limit - 1 - keys.write.seq))
+	}
+
+	assert(records >= 1)
+
+	count := min(records * MAX_PLAINTEXT_SIZE, len(s._write_buffer) - written)
 	_ = server_async_send_data(s, s._write_buffer[written:written + count], s._write_deadline)
 }
 

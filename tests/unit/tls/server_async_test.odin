@@ -2296,3 +2296,73 @@ server_async_refused_batch_buffer_fails_the_write :: proc(t: ^testing.T) {
 	testing.expect(t, len(stream.output) - start <= 5 + 2 + 1 + 16, "at most an alert went out")
 	tcp_test_close(t, &s, &stream, &a)
 }
+
+// A batch ends before the write key's rekey bound: the KeyUpdate goes out at
+// the record before it, and the rest of the write follows under the new key.
+@(test)
+server_async_batch_stops_at_the_rekey_bound :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	_, receiver, secrets := tcp_test_establish(t, &s, &stream, &a, store)
+	LIMIT := AEAD_REKEY_SEQ[.AES_GCM_128]
+	server_async_keys(&s).write.seq = LIMIT - 3
+	receiver.seq = LIMIT - 3
+
+	input := make([]u8, SERVER_ASYNC_BATCH_RECORDS * MAX_PLAINTEXT_SIZE)
+	defer delete(input)
+	for &b, i in input {
+		b = u8(i * 3)
+	}
+	result: TCP_Test_Result
+	op := tcp_test_op(&result)
+	start := len(stream.output)
+	testing.expect_value(t, net.async_write(server_async_connection(&s), &op, input), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, result.calls, 1)
+	testing.expect_value(t, result.error, nil)
+	testing.expect_value(t, result.count, len(input))
+
+	// Two records at LIMIT - 3 and LIMIT - 2, the KeyUpdate at LIMIT - 1, then
+	// the last two under the updated key.
+	plain := make([dynamic]u8)
+	defer delete(plain)
+	kinds: [dynamic]TLS_Content_Type
+	defer delete(kinds)
+	output := stream.output[:]
+	for at := start; at < len(output); {
+		n := 5 + (int(output[at + 3]) << 8 | int(output[at + 4]))
+		buffer: [MAX_CIPHERTEXT_SIZE]u8
+		kind, body, e := engine_record_open(&receiver, buffer[:], output[at:at + n])
+		testing.expect_value(t, e, nil)
+		append(&kinds, kind)
+		if kind == .Handshake {
+			testing.expect_value(t, string(body), "\x18\x00\x00\x01\x00")
+			secret := traffic_secret_update(secrets.server_traffic_secret)
+			key, iv := traffic_key_iv(secret)
+			record_protection_init(&receiver, key, iv)
+		} else {
+			append(&plain, ..body)
+		}
+		at += n
+	}
+	testing.expect_value(t, len(kinds), 5)
+	if len(kinds) == 5 {
+		testing.expect_value(t, kinds[2], TLS_Content_Type.Handshake)
+	}
+	testing.expect(t, string(plain[:]) == string(input), "the plaintext in order")
+
+	// The connection lives on.
+	again: TCP_Test_Result
+	op = tcp_test_op(&again)
+	testing.expect_value(t, net.async_write(server_async_connection(&s), &op, input[:10]), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, again.error, nil)
+	testing.expect_value(t, again.count, 10)
+	tcp_test_close(t, &s, &stream, &a)
+}
