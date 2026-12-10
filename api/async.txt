@@ -1157,7 +1157,7 @@ internal	Budget_Block_Pool.block_bytes	field	int
 internal	Budget_Block_Pool.keep	field	int
 internal	Budget_Block_Pool.backing	field	mem.Allocator
 internal	Budget_Block_Pool.gauge	field	^i64
-internal	Budget_Block_Pool.owner	field	int
+internal	Budget_Block_Pool.owner	field	uintptr
 internal	Budget_Block_Pool.spare	field	^Block_Link
 internal	Budget_Block_Pool.spares	field	int
 internal	Budget_Block_Pool.returned	field	^Block_Link

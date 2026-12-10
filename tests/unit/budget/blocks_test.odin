@@ -135,3 +135,15 @@ a_pool_counts_where_its_blocks_came_from_and_went :: proc(t: ^testing.T) {
 	testing.expect_value(t, pool.stats, Block_Pool_Stats{fresh = 2, reused = 1, given_home = 3, freed = 1})
 	block_pool_destroy(&pool)
 }
+
+@(test)
+each_thread_has_its_own_block_identity :: proc(t: ^testing.T) {
+	@(static) other: uintptr
+	mine := block_thread_identity()
+	testing.expect(t, mine != 0)
+	testing.expect_value(t, block_thread_identity(), mine)
+	worker := thread.create_and_start(proc() { other = block_thread_identity() })
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect(t, other != 0 && other != mine)
+}

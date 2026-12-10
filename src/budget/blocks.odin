@@ -22,8 +22,9 @@ Block_Pool :: struct {
 	keep:        int,
 	backing:     mem.Allocator,
 	gauge:       ^i64,
-	// The owner's thread id; zero until the first take. Atomic.
-	owner:       int,
+	// The owner thread's block_thread_identity; zero until the first take.
+	// Atomic.
+	owner:       uintptr,
 	spare:       ^Block_Link,
 	spares:      int,
 	// Pushed by other threads, drained by the owner. Atomic.
@@ -131,7 +132,7 @@ block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
 	// out drops only once the block is back, so a pool that reads zero out
 	// holds every block it took.
 	defer sync.atomic_sub(&pool.out, 1)
-	if sync.atomic_load(&pool.owner) == sync.current_thread_id() {
+	if sync.atomic_load(&pool.owner) == block_thread_identity() {
 		pool.stats.given_home += 1
 		if pool.spares < pool.keep {
 			link.next = pool.spare
@@ -162,7 +163,7 @@ block_pool_out :: proc(pool: ^Block_Pool) -> int {
 }
 
 block_claim :: proc(pool: ^Block_Pool) {
-	thread := sync.current_thread_id()
+	thread := block_thread_identity()
 
 	if sync.atomic_load(&pool.owner) == thread do return
 	_, claimed := sync.atomic_compare_exchange_strong(&pool.owner, 0, thread)
@@ -195,6 +196,16 @@ block_free :: proc(pool: ^Block_Pool, link: ^Block_Link) {
 	pool.stats.freed += 1
 	_ = mem.free_bytes((cast([^]u8)link)[:pool.block_bytes], pool.backing)
 	gauge_add(pool.gauge, -i64(pool.block_bytes))
+}
+
+@(thread_local)
+block_thread_mark: u8
+
+// A number unique to the calling thread while it lives: the address of a
+// thread-local. sync.current_thread_id is a system call on Linux, and a
+// pool asks on every take and give.
+block_thread_identity :: proc "contextless" () -> uintptr {
+	return uintptr(&block_thread_mark)
 }
 
 gauge_add :: proc(gauge: ^i64, n: i64) {
