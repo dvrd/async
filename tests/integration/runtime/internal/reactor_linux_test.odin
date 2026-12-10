@@ -2,6 +2,7 @@
 package async_runtime
 
 import "core:net"
+import "core:slice"
 import linux "core:sys/linux"
 import "core:testing"
 import "core:time"
@@ -142,4 +143,50 @@ epoll_detach_lets_a_reused_dup_number_attach_again :: proc(t: ^testing.T) {
 	// Detaching twice, or a descriptor never attached, is harmless.
 	reactor_kernel_detach(&r, net.TCP_Socket(duplicate))
 	reactor_kernel_detach(&r, net.TCP_Socket(duplicate))
+}
+
+// A 200 us timeout ends a wait with nothing to report under the millisecond.
+// The kernel's hrtimer never fires before its expiry, so no wait is shorter
+// than 200 us. Late is bounded from the fast end: the fastest tenth of 51 waits
+// ends within 700 us of the deadline. An idle machine adds the thread's timer
+// slack (50 us) and the wakeup, about 100 us in all; a loaded one (the bench VM
+// under a host load of 30) moves the median past 700 us at times, but a
+// tenth of the waits stays near 300 us. Through epoll_pwait, which counts whole
+// milliseconds, no wait is under 1 ms; that fallback is checked too.
+@(test)
+epoll_waits_under_the_millisecond :: proc(t: ^testing.T) {
+	r := Reactor {
+		kernel  = -1,
+		wake_fd = -1,
+	}
+
+	if !testing.expect_value(t, reactor_kernel_init(&r), nil) {
+		return
+	}
+
+	defer reactor_kernel_destroy(&r)
+	events: [128]Ready_Event
+	WAITS :: 51
+	took: [WAITS]time.Duration
+
+	measure :: proc(t: ^testing.T, r: ^Reactor, events: []Ready_Event, took: []time.Duration) {
+		for &d in took {
+			began := time.tick_now()
+			count, error := reactor_kernel_wait(r, events, 200 * time.Microsecond)
+			d = time.tick_since(began)
+			testing.expect_value(t, count, 0)
+			testing.expect_value(t, error, nil)
+		}
+
+		slice.sort(took)
+	}
+
+	measure(t, &r, events[:], took[:])
+	testing.expect(t, !r.pwait2_refused, "this kernel has epoll_pwait2")
+	testing.expectf(t, took[0] >= 200 * time.Microsecond, "a wait ended early: %v", took[0])
+	testing.expectf(t, took[WAITS / 10] < 900 * time.Microsecond, "the fastest tenth: %v", took[WAITS / 10])
+
+	r.pwait2_refused = true
+	measure(t, &r, events[:], took[:])
+	testing.expectf(t, took[0] >= time.Millisecond, "epoll_pwait waits whole milliseconds: %v", took[0])
 }

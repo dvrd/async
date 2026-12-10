@@ -67,6 +67,9 @@ Reactor :: struct #align(128) {
 	// time it asked to wake by (max(i64) without a deadline); 0 otherwise. A
 	// new deadline interrupts the poller only when it is earlier.
 	poll_until:       i64,
+	// Linux: the kernel refused epoll_pwait2 (ENOSYS or EPERM), so waits go
+	// through epoll_pwait, to the millisecond.
+	pwait2_refused:   bool,
 }
 
 Ready_Event :: struct {

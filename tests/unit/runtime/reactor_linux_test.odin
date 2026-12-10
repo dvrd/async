@@ -47,3 +47,36 @@ clocks_read_the_clocks_of_core_time :: proc(t: ^testing.T) {
 	testing.expect(t, time.diff(earlier, wall) >= 0)
 	testing.expect(t, time.diff(wall, later) >= 0)
 }
+
+// epoll_pwait2's timeout: rounded up to the microsecond, never down, so a
+// deadline is never early; zero still polls; a negative timeout is no
+// timespec at all, a wait without end. epoll_pwait's fallback rounds up to the
+// millisecond.
+@(test)
+kernel_timespec_rounds_the_timeout_up_to_the_microsecond :: proc(t: ^testing.T) {
+	ts, bounded := reactor_kernel_timespec(0)
+	testing.expect(t, bounded && ts.time_sec == 0 && ts.time_nsec == 0, "zero polls")
+
+	_, bounded = reactor_kernel_timespec(-1)
+	testing.expect(t, !bounded, "a negative timeout waits without end")
+
+	ts, bounded = reactor_kernel_timespec(1)
+	testing.expect(t, bounded && ts.time_sec == 0 && ts.time_nsec == 1000, "a nanosecond waits a microsecond")
+
+	ts, _ = reactor_kernel_timespec(200 * time.Microsecond)
+	testing.expect_value(t, ts.time_nsec, uint(200_000))
+
+	ts, _ = reactor_kernel_timespec(200 * time.Microsecond + 1)
+	testing.expect_value(t, ts.time_nsec, uint(201_000))
+
+	ts, _ = reactor_kernel_timespec(time.Second + 500 * time.Millisecond + 1)
+	testing.expect(t, ts.time_sec == 1 && ts.time_nsec == 500_001_000, "seconds and the rest")
+
+	ts, bounded = reactor_kernel_timespec(max(time.Duration))
+	testing.expect(t, bounded && ts.time_sec == uint(max(time.Duration) / time.Second), "the longest")
+
+	testing.expect_value(t, reactor_kernel_wait_ms(-1), i32(-1))
+	testing.expect_value(t, reactor_kernel_wait_ms(0), i32(0))
+	testing.expect_value(t, reactor_kernel_wait_ms(200 * time.Microsecond), i32(1))
+	testing.expect_value(t, reactor_kernel_wait_ms(max(time.Duration)), max(i32))
+}

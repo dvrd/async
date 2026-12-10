@@ -119,33 +119,86 @@ reactor_kernel_interrupt :: proc(r: ^Reactor) -> Error {
 	}
 }
 
+// The kernel wait's timeout as epoll_pwait2 takes it, rounded up to the next
+// microsecond so a deadline is never woken early. Zero polls; a negative
+// timeout is unbounded (a nil timespec), a wait for an event without end.
+reactor_kernel_timespec :: proc(timeout: time.Duration) -> (ts: linux.Time_Spec, bounded: bool) {
+	if timeout < 0 {
+		return {}, false
+	}
+
+	rounded := timeout
+
+	part := timeout % time.Microsecond
+
+	if part != 0 && timeout <= max(time.Duration) - time.Microsecond {
+		rounded += time.Microsecond - part
+	}
+
+	return { time_sec = uint(rounded / time.Second), time_nsec = uint(rounded % time.Second) }, true
+}
+
+// epoll_pwait's timeout in whole milliseconds, rounded up: the wait of a
+// kernel or seccomp profile that refuses epoll_pwait2.
+reactor_kernel_wait_ms :: proc(timeout: time.Duration) -> i32 {
+	if timeout < 0 {
+		return -1
+	}
+
+	ms := timeout / time.Millisecond
+
+	if timeout % time.Millisecond != 0 {
+		ms += 1
+	}
+
+	return i32(min(ms, time.Duration(max(i32))))
+}
+
+// Waits for events up to timeout. epoll_pwait2 takes the timeout to the
+// nanosecond, so a sub-millisecond deadline (a QUIC pacer's) is kept;
+// epoll_pwait, which counts whole milliseconds, serves a kernel older than
+// 5.11 (ENOSYS) or a seccomp profile that does not know the call (EPERM, as
+// older Docker profiles answer), remembered in pwait2_refused so the call is
+// not tried again.
 reactor_kernel_wait :: proc(
 	r: ^Reactor,
 	output: []Ready_Event,
 	timeout: time.Duration,
 ) -> (int, Error) {
 	events: [128]linux.EPoll_Event
-	ms :=
-		i32(-1) if \
-			timeout < 0 else \
-			i32(min((timeout + time.Millisecond - 1) / time.Millisecond, time.Duration(max(i32))))
-	result := linux.syscall(
-		linux.SYS_epoll_pwait,
-		linux.Fd(r.kernel),
-		raw_data(events[:]),
-		i32(len(events)),
-		ms,
-		rawptr(nil),
-		uintptr(8),
-	)
+	result: i32
+	err: linux.Errno
 
-	if result < 0 {
-		err := linux.Errno(-result)
+	if !r.pwait2_refused {
+		ts, bounded := reactor_kernel_timespec(timeout)
+		result, err = linux.epoll_pwait2(
+			linux.Fd(r.kernel),
+			raw_data(events[:]),
+			i32(len(events)),
+			&ts if bounded else nil,
+			nil,
+		)
+		r.pwait2_refused = err == .ENOSYS || err == .EPERM
+	}
 
-		if err == .EINTR {
-			return 0, {}
-		}
+	if r.pwait2_refused {
+		raw := linux.syscall(
+			linux.SYS_epoll_pwait,
+			linux.Fd(r.kernel),
+			raw_data(events[:]),
+			i32(len(events)),
+			reactor_kernel_wait_ms(timeout),
+			rawptr(nil),
+			uintptr(8),
+		)
+		result, err = i32(max(raw, 0)), linux.Errno(-min(raw, 0))
+	}
 
+	if err == .EINTR {
+		return 0, {}
+	}
+
+	if err != nil {
 		return 0, err
 	}
 
