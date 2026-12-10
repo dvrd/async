@@ -698,9 +698,13 @@ Parked_Writer :: struct {
 		Finished,
 	},
 	written:  int,
+	// The most one stream_write call is offered, 0 for the whole message.
+	piece:    int,
 	error:    async.Error,
 	// What a read wait returned once the message was written: the write's
-	// own completion, which nothing waits for, is no reason to resume.
+	// own completion, which nothing waits for, is no reason to resume. Not
+	// made with a piece size: the wait drives the Stream, which would send
+	// what the writes left behind.
 	read_wait: async.Error,
 	// Posted once stream_write took the whole message, before the task
 	// parks; the task leaves its park once released is set and it is woken.
@@ -756,7 +760,11 @@ parked_writer_resume :: proc(data: rawptr) -> async.Resume_Result {
 		case .Write:
 			message := transmute([]u8)string(PARKED_MESSAGE)
 			for w.written < len(message) {
-				n, error := async.stream_write(&w.stream, message[w.written:], {})
+				end := len(message)
+				if w.piece > 0 {
+					end = min(end, w.written + w.piece)
+				}
+				n, error := async.stream_write(&w.stream, message[w.written:end], {})
 				w.written += n
 				switch error {
 				case nil:
@@ -773,7 +781,9 @@ parked_writer_resume :: proc(data: rawptr) -> async.Resume_Result {
 				}
 				return parked_writer_fail(w, error)
 			}
-			w.read_wait = async.stream_wait(&w.stream, true, false, {})
+			if w.piece == 0 {
+				w.read_wait = async.stream_wait(&w.stream, true, false, {})
+			}
 			w.step = .Parked
 			sync.post(&w.parked)
 		case .Parked:
@@ -824,6 +834,20 @@ parked_writer_resume :: proc(data: rawptr) -> async.Resume_Result {
 @(test)
 stream_write_sends_a_tls_record_before_it_returns :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
+	parked_writer_run(t, 0)
+}
+
+// The same with the message in two writes, the second made in the same resume
+// as the first, while the first may still be in flight, and no other call on
+// the Stream before the task parks: what the second call took is on the
+// socket too, not held for the task's next drive.
+@(test)
+stream_write_sends_each_write_before_the_task_parks :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	parked_writer_run(t, len(PARKED_MESSAGE) / 2)
+}
+
+parked_writer_run :: proc(t: ^testing.T, piece: int) {
 	allocator := runtime.heap_allocator()
 	store, store_error := async.certificate_from_pem(CHAIN, KEY, allocator)
 	assert(store_error == nil)
@@ -834,6 +858,7 @@ stream_write_sends_a_tls_record_before_it_returns :: proc(t: ^testing.T) {
 	w := new(Parked_Writer, allocator)
 	defer free(w, allocator)
 	w.r = &r
+	w.piece = piece
 	w.accept = {certificates = {store}, next_protos = ALPN_OFFER}
 	w.task = {
 		data      = w,
@@ -878,7 +903,9 @@ stream_write_sends_a_tls_record_before_it_returns :: proc(t: ^testing.T) {
 	testing.expectf(t, handshake == nil, "client handshake: %v", handshake)
 	parked := sync.sema_wait_with_timeout(&w.parked, 10 * time.Second)
 	testing.expectf(t, parked, "the server wrote its message (%d bytes, %v)", w.written, w.error)
-	testing.expect_value(t, w.read_wait, async.Error(.Pending))
+	if piece == 0 {
+		testing.expect_value(t, w.read_wait, async.Error(.Pending))
+	}
 	if handshake == nil && parked {
 		// The server task is parked: only what stream_write already sent can
 		// arrive. The read deadline only bounds the failure.
