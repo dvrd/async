@@ -398,6 +398,18 @@ admit_chunk :: proc(
 		return {}, {}, .None, .None
 	}
 
+	if !has_release && is_arena_allocator(allocator) {
+		// Arena storage is charged per block to the arena's scope, and lives
+		// until the arena resets: accepted where that scope covers.
+		charged, _ := arena_allocator_scope(allocator)
+
+		if modes != 0 || !managed(charged) || !covers(charged, scope) {
+			return {}, {}, .Invalid, .None
+		}
+
+		return {}, {}, .None, .None
+	}
+
 	if backing.allocator_scope != (Scope{}) {
 		// A managed allocation carries its own scope; it cannot also claim one.
 		if is_managed_allocator(allocator) || !covers(backing.allocator_scope, scope) {
@@ -457,7 +469,8 @@ is_cached_allocator :: proc(allocator: mem.Allocator) -> bool {
 		allocator.procedure == mem.arena_allocator_proc ||
 		allocator.procedure == mem.dynamic_arena_allocator_proc ||
 		allocator.procedure == mem.scratch_allocator_proc ||
-		allocator.procedure == mem.stack_allocator_proc \
+		allocator.procedure == mem.stack_allocator_proc ||
+		allocator.procedure == arena_allocator_proc \
 	)
 }
 
@@ -506,6 +519,10 @@ allocate_pinned :: proc(
 	if allocator.procedure == nil { return nil, Allocator_Error.Invalid_Argument }
 
 	if size == 0 do return nil, {}
+	if is_arena_allocator(allocator) {
+		return arena_alloc(cast(^Arena)allocator.data, size, alignment)
+	}
+
 	if is_managed_allocator(allocator) {
 		binding, error := retain_allocator(allocator)
 

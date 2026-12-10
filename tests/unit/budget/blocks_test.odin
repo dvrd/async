@@ -1,0 +1,119 @@
+package budget
+
+import rt "base:runtime"
+import "core:mem"
+import "core:sync"
+import "core:testing"
+import "core:thread"
+
+@(test)
+a_pool_reuses_its_blocks_and_calls_the_allocator_once_per_new_block :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	gauge: i64
+	pool: Block_Pool
+	config := Block_Pool_Config {
+		block_bytes = 4096,
+		keep        = 2,
+		backing     = mem.tracking_allocator(&track),
+		gauge       = &gauge,
+	}
+	assert(block_pool_init(&pool, config) == .None)
+	a, ae := block_take(&pool)
+	assert(ae == nil)
+	testing.expect_value(t, uintptr(a) % BLOCK_ALIGNMENT, uintptr(0))
+	testing.expect_value(t, gauge, i64(4096))
+	block_give(&pool, a)
+	// Kept as a spare: still on the gauge, and the next take reuses it.
+	testing.expect_value(t, gauge, i64(4096))
+	allocations := track.total_allocation_count
+	for _ in 0 ..< 1000 {
+		b, be := block_take(&pool)
+		assert(be == nil)
+		testing.expect(t, b == a)
+		block_give(&pool, b)
+	}
+	testing.expect_value(t, track.total_allocation_count, allocations)
+	testing.expect_value(t, block_pool_out(&pool), 0)
+	// Past keep, a given block goes back to the backing and off the gauge.
+	blocks: [4][^]u8
+	for &block in blocks {
+		taken, error := block_take(&pool)
+		assert(error == nil)
+		block = taken
+	}
+	testing.expect_value(t, gauge, i64(4 * 4096))
+	for block in blocks do block_give(&pool, block)
+	testing.expect_value(t, pool.spares, 2)
+	testing.expect_value(t, gauge, i64(2 * 4096))
+	block_pool_destroy(&pool)
+	testing.expect_value(t, gauge, i64(0))
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+}
+
+@(test)
+a_pool_rejects_blocks_it_cannot_align :: proc(t: ^testing.T) {
+	pool: Block_Pool
+	testing.expect_value(t, block_pool_init(&pool, {block_bytes = 100}), Allocator_Error.Invalid_Argument)
+	testing.expect_value(t, block_pool_init(&pool, {block_bytes = 0}), Allocator_Error.Invalid_Argument)
+	testing.expect_value(t, block_pool_init(&pool, {block_bytes = 128, keep = -1}), Allocator_Error.Invalid_Argument)
+}
+
+Giver :: struct {
+	pool:   ^Block_Pool,
+	blocks: [][^]u8,
+	start:  ^sync.Sema,
+}
+
+@(test)
+blocks_given_back_on_other_threads_return_to_the_owner :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, rt.heap_allocator(), rt.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	gauge: i64
+	pool: Block_Pool
+	config := Block_Pool_Config {
+		block_bytes = 256,
+		keep        = 64,
+		backing     = mem.tracking_allocator(&track),
+		gauge       = &gauge,
+	}
+	assert(block_pool_init(&pool, config) == .None)
+	blocks: [32][^]u8
+	for &block in blocks {
+		taken, error := block_take(&pool)
+		assert(error == nil)
+		block = taken
+	}
+	start: sync.Sema
+	givers: [4]Giver
+	threads: [4]^thread.Thread
+	for &giver, i in givers {
+		giver = {&pool, blocks[i * 8:][:8], &start}
+		threads[i] = thread.create_and_start_with_poly_data(&giver, proc(giver: ^Giver) {
+			sync.wait(giver.start)
+			for block in giver.blocks do block_give(giver.pool, block)
+		})
+	}
+	for _ in threads do sync.post(&start)
+	for handle in threads {
+		thread.join(handle)
+		thread.destroy(handle)
+	}
+	testing.expect_value(t, block_pool_out(&pool), 0)
+	testing.expect_value(t, pool.spares, 0)
+	allocations := track.total_allocation_count
+	// The owner takes all 32 back from the returned stack, allocating none.
+	for &block in blocks {
+		taken, error := block_take(&pool)
+		assert(error == nil)
+		block = taken
+	}
+	testing.expect_value(t, track.total_allocation_count, allocations)
+	for block in blocks do block_give(&pool, block)
+	testing.expect_value(t, gauge, i64(32 * 256))
+	block_pool_destroy(&pool)
+	testing.expect_value(t, gauge, i64(0))
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+}

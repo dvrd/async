@@ -78,11 +78,29 @@ scope_tree_open_operation :: proc(
 	return allocator(binding), {}
 }
 
+// Opens operation as a child of connection with limits, with no Binding: for
+// an operation whose storage an Arena on that scope charges per block. An
+// unmanaged tree opens nothing and returns .None. .Invalid_Config if an
+// operation is already open.
+scope_tree_open_operation_scope :: proc(t: ^Scope_Tree, limits: Limits) -> Scope_Error {
+	if t == nil do return .Invalid_Handle
+	if operation_open(t) do return .Invalid_Config
+	if !managed(t.connection) do return .None
+	child, error := create_child(t.connection, limits)
+
+	if error != .None do return error
+	t.operation, t._owns_operation = child, true
+	return .None
+}
+
 // Uses a caller-owned scope as the operation (retained, never closed) and
 // charges backing (zero = process heap) to it:
 // - backing is itself a Binding's allocator: its scope must cover scope; if
 //   not, .Invalid_Config with budget = .Foreign_Root (different root) or
 //   .Invalid_Config. The Binding is retained and its allocator returned.
+// - backing is an Arena's allocator: the arena's scope must cover scope, as
+//   for a Binding's; backing is returned and charges per block (an unmanaged
+//   arena with a nonzero scope is .Invalid_Config).
 // - Otherwise, for a nonzero scope, backing must support .Free and not be an
 //   aggregating allocator; a new Binding is created over it.
 // A zero scope with a managed backing still retains that Binding. A zero scope
@@ -97,6 +115,7 @@ scope_tree_adopt_operation :: proc(
 	source := tree_backing(backing)
 
 	if operation_open(t) do return {}, Allocator_Error.Invalid_Config
+	if is_arena_allocator(source) do return tree_adopt_arena(t, scope, source)
 	inherited := is_managed_allocator(source)
 
 	if !inherited && !managed(scope) do return source, {}
@@ -182,6 +201,30 @@ scope_tree_close :: proc(t: ^Scope_Tree) {
 	binding_release(&t.connection_binding)
 	release_scope(&t.connection)
 	t^ = {}
+}
+
+// An arena allocator as the operation's: the arena already charges its own
+// scope per block, which must cover scope. The operation retains scope and
+// allocates from the arena; no Binding is made.
+tree_adopt_arena :: proc(
+	t: ^Scope_Tree,
+	scope: Scope,
+	source: mem.Allocator,
+) -> (mem.Allocator, Error) {
+	if !managed(scope) do return source, {}
+	charged, _ := arena_allocator_scope(source)
+
+	if !managed(charged) do return {}, Allocator_Error.Invalid_Config
+	if !covers(charged, scope) {
+		if !same_root(charged, scope) do return {}, Scope_Error.Foreign_Root
+		return {}, Scope_Error.Invalid_Config
+	}
+
+	retained, refused := retain_scope(scope)
+
+	if refused != .None do return {}, refused
+	t.operation, t._owns_operation = retained, false
+	return source, {}
 }
 
 tree_backing :: proc(backing: mem.Allocator) -> mem.Allocator {

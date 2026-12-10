@@ -1,0 +1,182 @@
+package budget
+
+import "core:mem"
+import "core:sync"
+
+// A thread's spare blocks of one size, taken from backing and kept for reuse,
+// so the arenas that draw on the pool call no allocator in the steady state.
+//
+// One thread owns a pool: the first to take from it. Only the owner takes. A
+// block given back on the owner joins its spares; one given back on another
+// thread goes onto returned, a lock-free stack the owner drains when its
+// spares run out. Spares past keep go back to backing, so a pool does not
+// stay at its peak.
+//
+// gauge, when set, counts every block the pool took from backing that no
+// scope charges: its spares, the returned ones and those an unmanaged arena
+// holds. An arena that charges a scope for a block takes it off the gauge
+// for as long as it holds it. The pool adds to it atomically, from any
+// thread.
+Block_Pool :: struct {
+	block_bytes: int,
+	keep:        int,
+	backing:     mem.Allocator,
+	gauge:       ^i64,
+	// The owner's thread id; zero until the first take. Atomic.
+	owner:       int,
+	spare:       ^Block_Link,
+	spares:      int,
+	// Pushed by other threads, drained by the owner. Atomic.
+	returned:    ^Block_Link,
+	// Blocks taken and not given back. Atomic.
+	out:         int,
+}
+
+Block_Link :: struct {
+	next: ^Block_Link,
+}
+
+// Every block's alignment: a cache line.
+BLOCK_ALIGNMENT :: 64
+
+// The most spares a pool keeps when its config says zero.
+DEFAULT_BLOCK_KEEP :: 64
+
+Block_Pool_Config :: struct {
+	block_bytes: int,
+	// The most spare blocks kept; zero selects DEFAULT_BLOCK_KEEP.
+	keep:        int,
+	// Zero selects the process heap. Must free from any thread.
+	backing:     mem.Allocator,
+	gauge:       ^i64,
+}
+
+// .Invalid_Argument for a block smaller than a Block_Link or not a multiple
+// of BLOCK_ALIGNMENT, or a negative keep.
+block_pool_init :: proc(pool: ^Block_Pool, config: Block_Pool_Config) -> Allocator_Error {
+	if pool == nil do return .Invalid_Handle
+	if config.block_bytes < BLOCK_ALIGNMENT || config.block_bytes % BLOCK_ALIGNMENT != 0 {
+		return .Invalid_Argument
+	}
+
+	if config.keep < 0 do return .Invalid_Argument
+	pool^ = {
+		block_bytes = config.block_bytes,
+		keep        = config.keep if config.keep != 0 else DEFAULT_BLOCK_KEEP,
+		backing     = tree_backing(config.backing),
+		gauge       = config.gauge,
+	}
+
+	return .None
+}
+
+// Frees every spare and returned block. No block may be out.
+block_pool_destroy :: proc(pool: ^Block_Pool) {
+	assert(sync.atomic_load(&pool.out) == 0)
+	block_pool_drain(pool)
+	for pool.spare != nil {
+		link := pool.spare
+		pool.spare = link.next
+		block_free(pool, link)
+	}
+
+	pool^ = {}
+}
+
+// A block of block_bytes, not zeroed: a spare, or a new one from backing.
+// On the owner thread only.
+block_take :: proc(pool: ^Block_Pool) -> ([^]u8, mem.Allocator_Error) {
+	block_claim(pool)
+	if pool.spare == nil do block_pool_drain(pool)
+	if pool.spare != nil {
+		link := pool.spare
+		pool.spare = link.next
+		pool.spares -= 1
+		sync.atomic_add(&pool.out, 1)
+		return cast([^]u8)link, nil
+	}
+
+	storage, error := mem.alloc_bytes_non_zeroed(pool.block_bytes, BLOCK_ALIGNMENT, pool.backing)
+
+	if error != nil || len(storage) != pool.block_bytes || raw_data(storage) == nil {
+		if raw_data(storage) != nil do _ = mem.free_bytes(storage, pool.backing)
+		if error == nil do error = .Out_Of_Memory
+		return nil, error
+	}
+
+	gauge_add(pool.gauge, i64(pool.block_bytes))
+	sync.atomic_add(&pool.out, 1)
+	return raw_data(storage), nil
+}
+
+// Gives back a block block_take returned, from any thread.
+block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
+	assert(block != nil)
+	sync.atomic_sub(&pool.out, 1)
+	link := cast(^Block_Link)block
+
+	if sync.atomic_load(&pool.owner) == sync.current_thread_id() {
+		if pool.spares < pool.keep {
+			link.next = pool.spare
+			pool.spare = link
+			pool.spares += 1
+			return
+		}
+
+		block_free(pool, link)
+		return
+	}
+
+	head := sync.atomic_load(&pool.returned)
+
+	for {
+		link.next = head
+		previous, swapped := sync.atomic_compare_exchange_weak(&pool.returned, head, link)
+
+		if swapped do return
+		head = previous
+	}
+}
+
+// Blocks taken and not given back.
+block_pool_out :: proc(pool: ^Block_Pool) -> int {
+	return sync.atomic_load(&pool.out)
+}
+
+block_claim :: proc(pool: ^Block_Pool) {
+	thread := sync.current_thread_id()
+	owner := sync.atomic_load(&pool.owner)
+
+	if owner == thread do return
+	// One thread owns a pool; a second thread taking from it is a caller bug.
+	assert(owner == 0)
+	sync.atomic_store(&pool.owner, thread)
+}
+
+// Moves the returned blocks to the spares, freeing what passes keep.
+block_pool_drain :: proc(pool: ^Block_Pool) {
+	link := sync.atomic_exchange(&pool.returned, nil)
+
+	for link != nil {
+		next := link.next
+
+		if pool.spares < pool.keep {
+			link.next = pool.spare
+			pool.spare = link
+			pool.spares += 1
+		} else {
+			block_free(pool, link)
+		}
+
+		link = next
+	}
+}
+
+block_free :: proc(pool: ^Block_Pool, link: ^Block_Link) {
+	_ = mem.free_bytes((cast([^]u8)link)[:pool.block_bytes], pool.backing)
+	gauge_add(pool.gauge, -i64(pool.block_bytes))
+}
+
+gauge_add :: proc(gauge: ^i64, n: i64) {
+	if gauge != nil && n != 0 do sync.atomic_add(gauge, n)
+}
