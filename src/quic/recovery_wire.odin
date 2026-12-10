@@ -377,6 +377,11 @@ recovery_emit :: proc(
 				m.pacer_need = target
 			}
 
+			if req.urgent {
+				m.pacer_need = min(m.pacer_need, target)
+				m.pacer_urgent = true
+			}
+
 			m.pacer_blocked = true
 			return 0, .Congestion_Limited
 		}
@@ -488,6 +493,7 @@ recovery_emit :: proc(
 		m.bytes_in_flight += target
 		m.pacer_tokens = max(m.pacer_tokens - target, 0)
 		m.pacer_blocked = false
+		m.pacer_urgent = false
 		if eliciting {
 			sp.ack_eliciting_flight += 1
 			sp.last_ack_eliciting_at = now

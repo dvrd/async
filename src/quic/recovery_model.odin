@@ -203,6 +203,7 @@ Recovery :: struct {
 	pacer_at:                 i64,
 	pacer_blocked:            bool,
 	pacer_need:               int,
+	pacer_urgent:             bool,
 	ssthresh:                 i64,
 	in_recovery:              bool,
 	recovery_start:           i64,
@@ -272,6 +273,10 @@ Recovery_Emit :: struct {
 	reset:               bool,
 	reset_final:         u64,
 	stop_sending:        bool,
+	// The packet carries a frame the peer may be waiting on (flow control
+	// credit, HANDSHAKE_DONE, PATH_RESPONSE, NEW_CONNECTION_ID): held by the
+	// pacer, it waits only for its own tokens, never for a batch.
+	urgent:              bool,
 	max_data:            bool,
 	max_data_value:      u64,
 	connection_close:    bool,

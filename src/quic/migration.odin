@@ -538,7 +538,12 @@ migration_control :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			c,
 			now,
 			dst,
-			Recovery_Emit{ space = .Application, ping = true, probe = c.force_probe },
+			Recovery_Emit {
+				space = .Application,
+				ping = true,
+				probe = c.force_probe,
+				urgent = true,
+			},
 			frame[:at],
 			0,
 		)
@@ -569,7 +574,12 @@ migration_control :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			c,
 			now,
 			dst,
-			Recovery_Emit{ space = .Application, ping = true, probe = c.force_probe },
+			Recovery_Emit {
+				space = .Application,
+				ping = true,
+				probe = c.force_probe,
+				urgent = true,
+			},
 			frame[:at],
 			0,
 		)
@@ -1077,7 +1087,12 @@ pump_to :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, net.Endpoint, Conn
 			c,
 			now,
 			dst,
-			Recovery_Emit{ space = .Application, ping = true, probe = c.force_probe },
+			Recovery_Emit {
+				space = .Application,
+				ping = true,
+				probe = c.force_probe,
+				urgent = true,
+			},
 			frame[:9],
 			0,
 		)

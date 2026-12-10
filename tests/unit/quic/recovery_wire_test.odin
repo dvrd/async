@@ -194,3 +194,35 @@ emit_waits_for_the_pacer_but_not_probes_or_close :: proc(t: ^testing.T) {
 	n, perr = recovery_emit(m, 51, buf[:], {space = .Initial, connection_close = true})
 	testing.expect(t, perr == .None && n == 1200)
 }
+
+// A packet carrying a frame the peer may be waiting on (urgent: flow control
+// credit, HANDSHAKE_DONE, PATH_RESPONSE, NEW_CONNECTION_ID) waits only for its
+// own tokens, even behind a batch other packets were waiting for.
+@(test)
+urgent_packets_do_not_wait_for_a_batch :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.congestion_window = 100 * 1200
+	m.smoothed_rtt = 100
+	m.pacer_tokens = 0
+	m.pacer_at = 50
+	buf: [1200]u8
+
+	_, err := recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, more_data = true})
+	testing.expect_value(t, err, Recovery_Error.Congestion_Limited)
+	pacer_batch(m, max(int))
+	testing.expect_value(t, m.pacer_need, PACER_BATCH * 1200)
+
+	_, err = recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, urgent = true})
+	testing.expect_value(t, err, Recovery_Error.Congestion_Limited)
+	pacer_batch(m, max(int))
+	testing.expect_value(t, m.pacer_need, 1200)
+	at, armed := recovery_pacing_timer(m)
+	// 1200 bytes at 5/4 * 120000 bytes per 100 us: under a microsecond.
+	testing.expect(t, armed && at == 51)
+
+	n, perr := recovery_emit(m, 51, buf[:], {space = .Initial, ping = true, urgent = true})
+	testing.expect(t, perr == .None && n == 1200)
+	testing.expect(t, !m.pacer_urgent && !m.pacer_blocked)
+}

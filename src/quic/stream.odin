@@ -777,6 +777,7 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 				ping      = true,
 				more_data = true,
 				probe     = c.force_probe,
+				urgent    = true,
 			}
 
 			attach_ack(c, &req, .Application, now)
@@ -1031,9 +1032,10 @@ stream_frame_put :: proc(
 
 send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 	req := Recovery_Emit {
-		space = .Application,
-		ping  = true,
-		probe = c.force_probe,
+		space  = .Application,
+		ping   = true,
+		probe  = c.force_probe,
+		urgent = true,
 	}
 
 	attach_ack(c, &req, .Application, now)
@@ -1132,6 +1134,7 @@ send_connection_limits :: proc(
 		ping      = true,
 		more_data = true,
 		probe     = c.force_probe,
+		urgent    = true,
 	}
 
 	attach_ack(c, &req, .Application, now)

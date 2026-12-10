@@ -802,6 +802,8 @@ cancel :: proc(c: ^Connection) {
 
 	id_index_clear(&c.buf_index)
 	c.used_count = 0
+	c.reap_count = 0
+	c.reap_listed = {}
 	pool_reset(c)
 }
 
@@ -1799,19 +1801,13 @@ stream_limit_exceeded :: proc(c: ^Connection, parsed: ^Parsed) -> bool {
 // bytes and the FIN or RESET_STREAM acknowledged, and the received end handed
 // to the application or abandoned by it with STOP_SENDING.
 reap :: proc(c: ^Connection) {
-	// A record compacted here is listed again behind the others and looked at
-	// once more.
-	for i := 0; i < c.reap_count; i += 1 {
+	for i in 0 ..< c.reap_count {
 		slot := c.reap_slots[i]
 		c.reap_listed[slot] = false
 		b := &c.bufs[slot]
 
 		if !b.used {
 			continue
-		}
-
-		if b.fin && b.fin_acked && (!(b.id & 2 != 0) || b.id % 2 == u64(c.role)) {
-			compact_send(c, b)
 		}
 
 		if !reap_ready(c, b) {
@@ -1855,6 +1851,7 @@ reap_mark :: proc(c: ^Connection, b: ^Buf) {
 	slot := buf_index(c, b)
 
 	if !c.reap_listed[slot] {
+		assert(c.reap_count < CONNECTION_STREAMS)
 		c.reap_listed[slot] = true
 		c.reap_slots[c.reap_count] = u8(slot)
 		c.reap_count += 1
@@ -2754,6 +2751,7 @@ send_done :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error
 		space               = .Application,
 		handshake_confirmed = true,
 		probe               = c.force_probe,
+		urgent              = true,
 	}
 
 	attach_ack(c, &req, .Application, now)

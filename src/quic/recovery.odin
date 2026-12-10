@@ -746,7 +746,7 @@ PACER_BATCH :: 10
 // long-run rate is unchanged; the sender wakes once per batch instead of once
 // per datagram.
 pacer_batch :: proc(m: ^Recovery, ready: int) {
-	if !m.pacer_blocked {
+	if !m.pacer_blocked || m.pacer_urgent {
 		return
 	}
 
@@ -756,6 +756,13 @@ pacer_batch :: proc(m: ^Recovery, ready: int) {
 		m.congestion_window - m.bytes_in_flight,
 		ready,
 	)
+
+	// Before the address is validated no more may be sent than the
+	// anti-amplification limit allows.
+	if m.role == .Server && !m.address_validated {
+		batch = min(batch, recovery_amplification_budget(m))
+	}
+
 	m.pacer_need = max(m.pacer_need, batch)
 }
 

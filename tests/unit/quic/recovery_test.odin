@@ -981,3 +981,25 @@ pacer_does_not_wait_for_a_batch_that_cannot_fill :: proc(t: ^testing.T) {
 	pacer_batch(m, max(int))
 	testing.expect_value(t, m.pacer_need, 2 * m.max_datagram_size)
 }
+
+// Before its address is validated, a server waits for no larger batch than
+// the anti-amplification limit lets it send: three times what it received
+// less what it sent.
+@(test)
+pacer_batch_is_capped_by_the_amplification_limit :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Server)
+	m := &h.m
+	m.congestion_window = 120000
+	m.address_validated = false
+	m.path_received = 1000
+	m.path_sent = 600
+	m.pacer_blocked = true
+	m.pacer_need = 1200
+	pacer_batch(m, max(int))
+	testing.expect_value(t, m.pacer_need, 2400)
+
+	m.address_validated = true
+	pacer_batch(m, max(int))
+	testing.expect_value(t, m.pacer_need, PACER_BATCH * m.max_datagram_size)
+}
