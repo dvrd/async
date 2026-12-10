@@ -189,7 +189,7 @@ arena_alloc_checks_its_arguments :: proc(t: ^testing.T) {
 }
 
 @(test)
-budget_callers_take_an_arena_allocator_for_storage_it_already_charges :: proc(t: ^testing.T) {
+arena_storage_is_never_admitted_where_it_could_outlive_the_arena :: proc(t: ^testing.T) {
 	f: Arena_Fixture
 	arena_fixture_init(&f)
 	defer arena_fixture_destroy(t, &f)
@@ -199,9 +199,6 @@ budget_callers_take_an_arena_allocator_for_storage_it_already_charges :: proc(t:
 	request, ce := create_child(root, {bytes = 1 << 20})
 	assert(ce == .None)
 	defer release_scope(&request)
-	other, oe := create_root({bytes = 1 << 20})
-	assert(oe == .None)
-	defer release_scope(&other)
 	arena: Arena
 	assert(arena_init(&arena, &f.pool, request) == .None)
 	alloc := arena_allocator(&arena)
@@ -211,25 +208,21 @@ budget_callers_take_an_arena_allocator_for_storage_it_already_charges :: proc(t:
 	bytes, error := allocate_pinned(alloc, 100)
 	assert(error == nil)
 	testing.expect_value(t, len(bytes), 100)
-	// Storage charged to request also counts for its ancestors: accepted
-	// uncharged.
-	_, _, admitted, _ := admit_chunk(root, bytes, alloc, false, {})
-	testing.expect_value(t, admitted, Admission_Error.None)
-	_, _, elsewhere, _ := admit_chunk(other, bytes, alloc, false, {})
-	testing.expect_value(t, elsewhere, Admission_Error.Invalid)
-	// The scope tree adopts it as the operation's allocator, with no Binding.
+	// The proxy case: request's arena storage handed to an exchange charged
+	// to an ancestor (another request's response, say). The scope covers it,
+	// but the arena clears when its request ends, under that exchange.
+	_, _, covered, _ := admit_chunk(root, bytes, alloc, false, {})
+	testing.expect_value(t, covered, Admission_Error.Invalid)
+	_, _, own, _ := admit_chunk(request, bytes, alloc, false, {})
+	testing.expect_value(t, own, Admission_Error.Invalid)
+	_, _, unmanaged, _ := admit_chunk({}, bytes, alloc, false, {})
+	testing.expect_value(t, unmanaged, Admission_Error.Invalid)
+	_, _, released, _ := admit_chunk(root, bytes, {}, true, {allocator = alloc})
+	testing.expect_value(t, released, Admission_Error.Invalid)
+	// Nor is an arena an operation's allocator.
 	tree: Scope_Tree
-	adopted, failure := scope_tree_adopt_operation(&tree, root, alloc)
-	testing.expect(t, failure == nil && adopted == alloc)
-	testing.expect_value(t, tree.binding._state, nil)
-	scope_tree_close(&tree)
-	_, refused := scope_tree_adopt_operation(&tree, other, alloc)
-	testing.expect_value(t, refused, Error(Scope_Error.Foreign_Root))
-	arena_destroy(&arena)
-	// An unmanaged arena cannot back a managed operation.
-	assert(arena_init(&arena, &f.pool) == .None)
-	_, unmanaged := scope_tree_adopt_operation(&tree, request, arena_allocator(&arena))
-	testing.expect_value(t, unmanaged, Error(Allocator_Error.Invalid_Config))
+	_, refused := scope_tree_adopt_operation(&tree, root, alloc)
+	testing.expect_value(t, refused, Error(Allocator_Error.Invalid_Config))
 	arena_destroy(&arena)
 	testing.expect_value(t, usage(root).used.bytes, u64(0))
 }

@@ -126,9 +126,11 @@ block_take :: proc(pool: ^Block_Pool) -> ([^]u8, mem.Allocator_Error) {
 // Gives back a block block_take returned, from any thread.
 block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
 	assert(block != nil)
-	sync.atomic_sub(&pool.out, 1)
 	link := cast(^Block_Link)block
 
+	// out drops only once the block is back, so a pool that reads zero out
+	// holds every block it took.
+	defer sync.atomic_sub(&pool.out, 1)
 	if sync.atomic_load(&pool.owner) == sync.current_thread_id() {
 		pool.stats.given_home += 1
 		if pool.spares < pool.keep {
@@ -161,12 +163,12 @@ block_pool_out :: proc(pool: ^Block_Pool) -> int {
 
 block_claim :: proc(pool: ^Block_Pool) {
 	thread := sync.current_thread_id()
-	owner := sync.atomic_load(&pool.owner)
 
-	if owner == thread do return
+	if sync.atomic_load(&pool.owner) == thread do return
+	_, claimed := sync.atomic_compare_exchange_strong(&pool.owner, 0, thread)
+
 	// One thread owns a pool; a second thread taking from it is a caller bug.
-	assert(owner == 0)
-	sync.atomic_store(&pool.owner, thread)
+	assert(claimed)
 }
 
 // Moves the returned blocks to the spares, freeing what passes keep.

@@ -82,7 +82,8 @@ arena_destroy :: proc(arena: ^Arena) {
 }
 
 // Frees every allocation and every block but the first, which the arena
-// keeps, still charged, for its next use.
+// keeps, still charged or counted, for its next use: a reset arena holds one
+// block, or one large block, while it waits. arena_clear gives that back too.
 arena_reset :: proc(arena: ^Arena) {
 	if arena.first == nil do return
 	arena_release_after(arena, arena.first)

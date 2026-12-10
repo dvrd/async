@@ -1146,3 +1146,37 @@ a_binding_filled_byte_by_byte_refuses_at_the_per_allocation_offset :: proc(t: ^t
 		release_scope(&root)
 	}
 }
+
+// A header that names the Binding but was not written by it (forged, or the
+// bytes in front of an interior pointer) fails the check that free and
+// resize assert, so it cannot free storage it does not own.
+@(test)
+only_headers_the_binding_wrote_pass_its_check :: proc(t: ^testing.T) {
+	root, re := create_root({bytes = 1 << 20})
+	assert(re == .None)
+	defer release_scope(&root)
+	binding, be := create(root)
+	assert(be == nil)
+	defer binding_release(&binding)
+	bytes, error := allocate(binding, 64)
+	assert(error == nil)
+	state := binding._state
+	real := header_of(state, raw_data(bytes))
+	testing.expect(t, real != nil && header_valid(state, real, raw_data(bytes)))
+	forged := real^
+	testing.expect(t, header_valid(state, &forged, raw_data(bytes)))
+	forged.size += 1
+	testing.expect(t, !header_valid(state, &forged, raw_data(bytes)))
+	forged = real^
+	forged.storage = bytes
+	testing.expect(t, !header_valid(state, &forged, raw_data(bytes)))
+	forged = real^
+	forged.check ~= 1
+	testing.expect(t, !header_valid(state, &forged, raw_data(bytes)))
+	// Another Binding's cookie does not validate this one's header.
+	other, oe := create(root)
+	assert(oe == nil)
+	defer binding_release(&other)
+	testing.expect(t, !header_valid(other._state, real, raw_data(bytes)))
+	assert(deallocate(binding, raw_data(bytes)) == nil)
+}

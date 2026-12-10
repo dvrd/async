@@ -1,6 +1,7 @@
 package budget
 
 import rt "base:runtime"
+import "core:math/rand"
 import "core:mem"
 import "core:sync"
 
@@ -111,6 +112,9 @@ State :: struct {
 	stats:                       Stats,
 	credit:                      Lease,
 	spare, block:                u64,
+	// Mixed into every header's check, so a header the Binding did not write
+	// (a forged one, or bytes in front of a wrong pointer) fails header_of.
+	cookie:                      uintptr,
 }
 
 // Sits immediately before the pointer the caller sees, so free and resize
@@ -127,6 +131,8 @@ Header :: struct {
 	cost:            u64,
 	// Zero when the allocation is charged through the Binding's credit.
 	lease:           Lease,
+	// header_check of the fields above.
+	check:           uintptr,
 }
 
 create :: proc(scope: Scope, config: Config = {}) -> (Binding, Error) {
@@ -153,6 +159,7 @@ create :: proc(scope: Scope, config: Config = {}) -> (Binding, Error) {
 	state.default_scope = retained
 	state.block = config.charge_block
 	if state.block == 0 do state.block = DEFAULT_CHARGE_BLOCK
+	state.cookie = uintptr(rand.uint64()) | 1
 	state.stats.metadata_bytes = u64(size_of(State))
 	return { state }, {}
 }
@@ -259,13 +266,33 @@ give_credit :: proc(state: ^State, cost: u64) {
 }
 
 // The header in front of pointer when pointer is a live allocation of
-// state's; nil otherwise. pointer must come from a Binding's allocator.
+// state's; nil for one of another Binding's, or one being freed. pointer
+// must come from a Binding's allocator. Bytes that name state but were not
+// written by it (a forged header, an interior pointer into an allocation
+// whose data looks like one) fail the check: that is memory corruption, and
+// asserts.
 header_of :: proc(state: ^State, pointer: rawptr) -> ^Header {
 	if pointer == nil do return nil
 	header := cast(^Header)(uintptr(pointer) - size_of(Header))
 
-	if header.binding != state || header.data != pointer do return nil
+	if header.binding != state do return nil
+	assert(header_valid(state, header, pointer))
 	return header
+}
+
+// Whether header is one state wrote for pointer.
+header_valid :: proc(state: ^State, header: ^Header, pointer: rawptr) -> bool {
+	return header.data == pointer && header.check == header_check(state, header)
+}
+
+header_check :: proc(state: ^State, header: ^Header) -> uintptr {
+	return(
+		state.cookie ~
+		uintptr(header.data) ~
+		uintptr(raw_data(header.storage)) ~
+		uintptr(header.size) * 31 ~
+		uintptr(header.cost) * 131 \
+	)
 }
 
 header_scope :: proc(state: ^State, header: ^Header) -> Scope {
@@ -370,7 +397,8 @@ Admission_Error :: enum {
 	Budget_Rejected,
 }
 
-// Decides how a chunk's whole storage is charged to scope. An unscoped caller
+// Decides how a chunk's whole storage is charged to scope. Arena storage
+// is never admitted: an exchange could outlive the arena's next clear. An unscoped caller
 // or empty storage is accepted without charge, as is storage already charged
 // within a scope that covers scope. A managed whole allocation is rebound to
 // scope: previous is its old scope, retained so the caller can release it once
@@ -394,19 +422,14 @@ admit_chunk :: proc(
 	if backing.allocator_scope != (Scope{}) do modes += 1
 	if backing.release_frees_storage do modes += 1
 	if modes > 1 do return {}, {}, .Invalid, .None
-	if scope == (Scope{}) || (len(storage) == 0 && raw_data(storage) == nil) {
-		return {}, {}, .None, .None
+	// Arena storage lives until the arena clears, to which no exchange's
+	// lifetime is tied: a chunk could outlive it, whatever scope charges it,
+	// managed or not. Never admitted.
+	if is_arena_allocator(allocator) || is_arena_allocator(backing.allocator) {
+		return {}, {}, .Invalid, .None
 	}
 
-	if !has_release && is_arena_allocator(allocator) {
-		// Arena storage is charged per block to the arena's scope, and lives
-		// until the arena resets: accepted where that scope covers.
-		charged, _ := arena_allocator_scope(allocator)
-
-		if modes != 0 || !managed(charged) || !covers(charged, scope) {
-			return {}, {}, .Invalid, .None
-		}
-
+	if scope == (Scope{}) || (len(storage) == 0 && raw_data(storage) == nil) {
 		return {}, {}, .None, .None
 	}
 
@@ -746,6 +769,8 @@ allocate_in_scope :: proc(
 		cost      = cost,
 		lease     = lease,
 	}
+
+	header.check = header_check(state, header)
 
 	register_header(state, header, cost)
 	result := (cast([^]u8)data)[:size]
