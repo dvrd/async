@@ -207,10 +207,10 @@ reactor_kernel_wait :: proc(
 	for event in events[:int(result)] {
 		if event.data.u64 == 0 {
 			value: u64
-			_, err := linux.read(linux.Fd(r.wake_fd), (cast(^[8]byte)&value)[:])
+			_, read_err := linux.read(linux.Fd(r.wake_fd), (cast(^[8]byte)&value)[:])
 
-			if err != nil && err != .EAGAIN && err != .EINTR {
-				return 0, err
+			if read_err != nil && read_err != .EAGAIN && read_err != .EINTR {
+				return 0, read_err
 			}
 
 			continue
