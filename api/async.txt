@@ -1162,6 +1162,15 @@ internal	Budget_Block_Pool.spare	field	^Block_Link
 internal	Budget_Block_Pool.spares	field	int
 internal	Budget_Block_Pool.returned	field	^Block_Link
 internal	Budget_Block_Pool.out	field	int
+internal	Budget_Block_Pool.stats	field	Block_Pool_Stats
+internal	Budget_Block_Pool_Stats	alias	budget.Block_Pool_Stats
+internal	Budget_Block_Pool_Stats	target	struct
+internal	Budget_Block_Pool_Stats.fresh	field	int
+internal	Budget_Block_Pool_Stats.reused	field	int
+internal	Budget_Block_Pool_Stats.given_home	field	int
+internal	Budget_Block_Pool_Stats.given_away	field	int
+internal	Budget_Block_Pool_Stats.drained	field	int
+internal	Budget_Block_Pool_Stats.freed	field	int
 internal	Budget_Cost	alias	budget.Cost
 internal	Budget_Cost	target	struct
 internal	Budget_Cost.bytes	field	u64

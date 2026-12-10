@@ -90,6 +90,13 @@ arena_reset :: proc(arena: ^Arena) {
 	arena_poison(arena.first, ARENA_BLOCK_HEADER)
 }
 
+// Frees every allocation and gives every block back, the first too, keeping
+// the arena's pool and scope for its next use: an arena idle between uses
+// holds no memory. The next allocation takes a block from the pool again.
+arena_clear :: proc(arena: ^Arena) {
+	arena_release_after(arena, nil)
+}
+
 arena_mark :: proc(arena: ^Arena) -> Arena_Mark {
 	return { arena.current, arena.offset }
 }

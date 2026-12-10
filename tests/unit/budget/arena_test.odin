@@ -259,3 +259,27 @@ the_sanitizer_sees_reset_arena_memory_as_freed :: proc(t: ^testing.T) {
 	testing.expect(t, !sanitizer.address_is_poisoned(raw_data(again)))
 	arena_destroy(&arena)
 }
+
+@(test)
+a_cleared_arena_holds_no_block_and_keeps_its_scope :: proc(t: ^testing.T) {
+	f: Arena_Fixture
+	arena_fixture_init(&f, 1024)
+	defer arena_fixture_destroy(t, &f)
+	root, re := create_root({bytes = 1 << 20})
+	assert(re == .None)
+	defer release_scope(&root)
+	arena: Arena
+	assert(arena_init(&arena, &f.pool, root) == .None)
+	for _ in 0 ..< 3 {
+		_, error := arena_alloc(&arena, 500)
+		assert(error == nil)
+		testing.expect_value(t, usage(root).used.bytes, u64(1024))
+		arena_clear(&arena)
+		testing.expect_value(t, arena.stats.blocks, 0)
+		testing.expect_value(t, usage(root).used.bytes, u64(0))
+		// The blocks wait in the pool, counted on its gauge.
+		testing.expect_value(t, block_pool_out(&f.pool), 0)
+		testing.expect_value(t, f.pool.spares, 1)
+	}
+	arena_destroy(&arena)
+}

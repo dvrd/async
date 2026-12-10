@@ -111,9 +111,27 @@ blocks_given_back_on_other_threads_return_to_the_owner :: proc(t: ^testing.T) {
 		block = taken
 	}
 	testing.expect_value(t, track.total_allocation_count, allocations)
+	testing.expect_value(t, pool.stats.given_away, 32)
+	testing.expect_value(t, pool.stats.drained, 32)
+	testing.expect_value(t, pool.stats.fresh, 32)
+	testing.expect_value(t, pool.stats.reused, 32)
 	for block in blocks do block_give(&pool, block)
 	testing.expect_value(t, gauge, i64(32 * 256))
 	block_pool_destroy(&pool)
 	testing.expect_value(t, gauge, i64(0))
 	testing.expect_value(t, track.current_memory_allocated, i64(0))
+}
+
+@(test)
+a_pool_counts_where_its_blocks_came_from_and_went :: proc(t: ^testing.T) {
+	pool: Block_Pool
+	assert(block_pool_init(&pool, {block_bytes = 128, keep = 1}) == .None)
+	a, _ := block_take(&pool)
+	b, _ := block_take(&pool)
+	block_give(&pool, a)
+	block_give(&pool, b)
+	again, _ := block_take(&pool)
+	block_give(&pool, again)
+	testing.expect_value(t, pool.stats, Block_Pool_Stats{fresh = 2, reused = 1, given_home = 3, freed = 1})
+	block_pool_destroy(&pool)
 }

@@ -616,9 +616,10 @@ h1_request_arenas_follow_the_request_limits :: proc(t: ^testing.T) {
 			h1_arena_end(&c)
 			budget.scope_tree_close_operation(&c._tree)
 			view, _ = budget.snapshot(root)
-			// The shared arena keeps its first block, charged; a request's
-			// own gives it back.
-			testing.expect_value(t, view.used.bytes, u64(REQUEST_BLOCK_BYTES) if shared else 0)
+			// Either way the block went back to the pool: an idle connection
+			// holds none.
+			testing.expect_value(t, view.used.bytes, u64(0))
+			testing.expect_value(t, c._arena.stats.blocks, 0)
 		}
 		h1_server_free(&c)
 		view, _ := budget.snapshot(root)

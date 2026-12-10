@@ -30,6 +30,18 @@ Block_Pool :: struct {
 	returned:    ^Block_Link,
 	// Blocks taken and not given back. Atomic.
 	out:         int,
+	stats:       Block_Pool_Stats,
+}
+
+// Where a pool's blocks came from and went, since it began. The owner's
+// counts are plain; given_away is atomic.
+Block_Pool_Stats :: struct {
+	// Taken from the backing, or from the spares.
+	fresh, reused: int,
+	// Given back on the owner thread, or on another (onto returned).
+	given_home, given_away: int,
+	// Drained from returned into the spares, and freed to the backing.
+	drained, freed: int,
 }
 
 Block_Link :: struct {
@@ -92,6 +104,7 @@ block_take :: proc(pool: ^Block_Pool) -> ([^]u8, mem.Allocator_Error) {
 		link := pool.spare
 		pool.spare = link.next
 		pool.spares -= 1
+		pool.stats.reused += 1
 		sync.atomic_add(&pool.out, 1)
 		return cast([^]u8)link, nil
 	}
@@ -105,6 +118,7 @@ block_take :: proc(pool: ^Block_Pool) -> ([^]u8, mem.Allocator_Error) {
 	}
 
 	gauge_add(pool.gauge, i64(pool.block_bytes))
+	pool.stats.fresh += 1
 	sync.atomic_add(&pool.out, 1)
 	return raw_data(storage), nil
 }
@@ -116,6 +130,7 @@ block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
 	link := cast(^Block_Link)block
 
 	if sync.atomic_load(&pool.owner) == sync.current_thread_id() {
+		pool.stats.given_home += 1
 		if pool.spares < pool.keep {
 			link.next = pool.spare
 			pool.spare = link
@@ -127,6 +142,7 @@ block_give :: proc(pool: ^Block_Pool, block: [^]u8) {
 		return
 	}
 
+	sync.atomic_add(&pool.stats.given_away, 1)
 	head := sync.atomic_load(&pool.returned)
 
 	for {
@@ -159,6 +175,7 @@ block_pool_drain :: proc(pool: ^Block_Pool) {
 
 	for link != nil {
 		next := link.next
+		pool.stats.drained += 1
 
 		if pool.spares < pool.keep {
 			link.next = pool.spare
@@ -173,6 +190,7 @@ block_pool_drain :: proc(pool: ^Block_Pool) {
 }
 
 block_free :: proc(pool: ^Block_Pool, link: ^Block_Link) {
+	pool.stats.freed += 1
 	_ = mem.free_bytes((cast([^]u8)link)[:pool.block_bytes], pool.backing)
 	gauge_add(pool.gauge, -i64(pool.block_bytes))
 }

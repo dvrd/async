@@ -271,9 +271,9 @@ H1_Server :: struct {
 	_out_used:      int,
 	_request:       H1_Request,
 	_headers:       []http.Header,
-	// The requests' storage: reset when a request ends and kept with its
-	// first block for the next one, or, with request_limits, opened on each
-	// request's scope and destroyed with it (_arena_per_request).
+	// The requests' storage: cleared when a request ends, its blocks back in
+	// the pool, or, with request_limits, opened on each request's scope and
+	// destroyed with it (_arena_per_request).
 	_arena:         budget.Arena,
 	_arena_per_request: bool,
 	// _arena's pool: config.blocks, or _own_blocks.
@@ -2412,8 +2412,8 @@ h1_request_arena :: proc(c: ^H1_Server) -> (mem.Allocator, budget.Error) {
 	return budget.arena_allocator(&c._arena), nil
 }
 
-// Frees the request's storage: resets the shared arena, keeping its first
-// block, or destroys the request's own.
+// Frees the request's storage: clears the shared arena, or destroys the
+// request's own.
 h1_arena_end :: proc(c: ^H1_Server) {
 	if c._arena_per_request {
 		budget.arena_destroy(&c._arena)
@@ -2421,7 +2421,9 @@ h1_arena_end :: proc(c: ^H1_Server) {
 		return
 	}
 
-	budget.arena_reset(&c._arena)
+	// An idle connection holds no request block: it goes back to the
+	// worker's pool, from which the next request takes it again.
+	budget.arena_clear(&c._arena)
 }
 
 // Replaces buffer with size octets from the connection's allocator that begin
