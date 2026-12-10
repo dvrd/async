@@ -498,6 +498,36 @@ h3_peer_ack_delay_exponent_scales_its_ack_delay :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.transport.model.peer_ack_delay_exponent, 5)
 }
 
+// A connection adopted again (0-RTT confirmed) keeps its last activity to the
+// microsecond: rounded down to the millisecond, its idle deadline would come
+// up to 999 microseconds early.
+@(test)
+h3_timing_adopt_keeps_last_activity_in_microseconds :: proc(t: ^testing.T) {
+	activity := i64(5_000_999)
+
+	c := new(Client)
+	defer free(c)
+	_ = quic.idle_configure(&c.idle, 30_000, 30_000, 4_000)
+	c.transport.initialized = true
+	c.transport.idle = c.idle
+	c.transport.idle.last_activity = activity
+	c.transport.idle.units_per_ms = quic.MICROS
+	testing.expect(t, client_timing_adopt(c))
+	testing.expect_value(t, c.transport.idle.last_activity, activity)
+	testing.expect_value(t, c.transport.idle.units_per_ms, quic.MICROS)
+
+	s := new(Live)
+	defer free(s)
+	_ = quic.idle_configure(&s.idle, 30_000, 30_000, 4_000)
+	s.transport.initialized = true
+	s.transport.idle = s.idle
+	s.transport.idle.last_activity = activity
+	s.transport.idle.units_per_ms = quic.MICROS
+	testing.expect(t, live_timing_adopt(s))
+	testing.expect_value(t, s.transport.idle.last_activity, activity)
+	testing.expect_value(t, s.transport.idle.units_per_ms, quic.MICROS)
+}
+
 @(test)
 h3_reset_key_retention_must_cover_retry_token_lifetime :: proc(t: ^testing.T) {
 	key: [32]u8

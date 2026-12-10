@@ -40,3 +40,19 @@ idle_saturation_and_backwards_clock :: proc(t: ^testing.T) {
 	at, armed := idle_deadline(&s, max(i64))
 	testing.expect(t, armed && at == max(i64) && !idle_expired(&s, max(i64), max(i64) - 1))
 }
+
+// A rescale keeps every unit it can: to the same unit or a finer one it is
+// exact, and only a coarser unit drops what is below it.
+@(test)
+idle_rescaled_keeps_the_microseconds :: proc(t: ^testing.T) {
+	state := Idle_State {
+		initialized   = true,
+		last_activity = 5_000_999,
+		units_per_ms  = MICROS,
+	}
+
+	testing.expect_value(t, idle_rescaled(state, MICROS).last_activity, i64(5_000_999))
+	testing.expect_value(t, idle_rescaled(state, 1).last_activity, i64(5_000))
+	coarse := idle_rescaled(state, 1)
+	testing.expect_value(t, idle_rescaled(coarse, MICROS).last_activity, i64(5_000_000))
+}

@@ -17,7 +17,7 @@ Idle_State :: struct {
 idle_rescaled :: proc(state: Idle_State, units_per_ms: i64) -> Idle_State {
 	result := state
 	from := max(state.units_per_ms, 1)
-	result.last_activity = state.last_activity / from * units_per_ms
+	result.last_activity = state.last_activity * units_per_ms / from
 	result.units_per_ms = units_per_ms
 	return result
 }

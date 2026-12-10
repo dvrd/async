@@ -1475,17 +1475,27 @@ idle_expired :: proc(
 	return quic.idle_expired(idle, 1000, now)
 }
 
-client_timing_adopt :: proc(c: ^Client) -> bool {
-	if c.transport.idle.initialized {
-		c.idle.last_activity = quic.idle_rescaled(c.transport.idle, 1).last_activity
-		c.idle.sent_after_receive = c.transport.idle.sent_after_receive
+// The idle state a connection adopts: the wire driver's timeouts, with the
+// activity the connection already counted, if any, kept in its own units so it
+// is not rounded to the millisecond.
+timing_idle :: proc(idle, transport: quic.Idle_State) -> quic.Idle_State {
+	result := idle
+
+	if transport.initialized {
+		result.last_activity = transport.last_activity
+		result.units_per_ms = transport.units_per_ms
+		result.sent_after_receive = transport.sent_after_receive
 	}
 
+	return result
+}
+
+client_timing_adopt :: proc(c: ^Client) -> bool {
 	quic.pmtu_configure(&c.transport, c.peer_max_udp_payload)
 
 	return quic.configure_timing(
 		&c.transport,
-		c.idle,
+		timing_idle(c.idle, c.transport.idle),
 		c.peer_ack_delay_ms,
 		c.peer_ack_delay_exponent,
 	) == .None
@@ -1641,16 +1651,11 @@ live_request_idle_tick :: proc(s: ^Live, now: i64) -> bool {
 }
 
 live_timing_adopt :: proc(s: ^Live) -> bool {
-	if s.transport.idle.initialized {
-		s.idle.last_activity = quic.idle_rescaled(s.transport.idle, 1).last_activity
-		s.idle.sent_after_receive = s.transport.idle.sent_after_receive
-	}
-
 	quic.pmtu_configure(&s.transport, s.peer_max_udp_payload)
 
 	return quic.configure_timing(
 		&s.transport,
-		s.idle,
+		timing_idle(s.idle, s.transport.idle),
 		s.peer_ack_delay_ms,
 		s.peer_ack_delay_exponent,
 	) == .None

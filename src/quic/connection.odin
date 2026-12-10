@@ -3405,8 +3405,8 @@ Timing_Stats :: struct {
 }
 
 // Transfer the wire driver's clock without restarting activity at TLS adoption.
-// state counts milliseconds, as the wire driver does; the connection takes it
-// in microseconds.
+// state counts its times in state.units_per_ms (milliseconds, as the wire
+// driver does, or microseconds); the connection takes it in microseconds.
 configure_timing :: proc(
 	c: ^Connection,
 	state: Idle_State,
