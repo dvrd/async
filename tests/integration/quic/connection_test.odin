@@ -3765,3 +3765,27 @@ conn_journal_holds_the_frames_of_every_packet_in_flight :: proc(t: ^testing.T) {
 
 	testing.expectf(t, waiting == 0, "%d streams wait for an ACK", waiting)
 }
+
+// A packet that took the last frames of every stream with data leaves the
+// sender application-limited (RFC 9002 section 7.8), even when it carries as
+// many frames as a packet may; one that left a stream with data due does not.
+@(test)
+conn_full_packet_of_every_stream_is_application_limited :: proc(t: ^testing.T) {
+	for streams in ([]int{quic.PACKET_STREAM_FRAMES, quic.PACKET_STREAM_FRAMES + 1}) {
+		p := open_pair(t, wide_limits(), false, bulk_windows())
+		defer close_pair(p)
+		settle(t, p)
+		body: [40]u8
+
+		for s in 0 ..< streams {
+			n, e := quic.write(p.client, u64(4 * s), body[:], true)
+			testing.expect(t, n == len(body) && e == .None)
+		}
+
+		p.client.model.app_limited = false
+		sent, e := post(p, p.client, {drop = true})
+		testing.expect(t, sent > 0 && e == .None)
+		limited := streams == quic.PACKET_STREAM_FRAMES
+		testing.expectf(t, p.client.model.app_limited == limited, "%d streams: application-limited %v", streams, p.client.model.app_limited)
+	}
+}

@@ -861,11 +861,6 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			free := journal_free(c)
 
 			for step in 1 ..< len(c.bufs) {
-				if count == len(frames) || count >= free {
-					full = true
-					break
-				}
-
 				j := (i + step) % len(c.bufs)
 				other := &c.bufs[j]
 
@@ -877,6 +872,13 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 
 				if !o_due {
 					continue
+				}
+
+				// Another stream has something due: once the packet holds
+				// all the frames it may, that stream waits for the next one.
+				if count == len(frames) || count >= free {
+					full = true
+					break
 				}
 
 				room := stream_frame_room(c, len(dst), at, other.id, other.send_base + u64(o_off))
