@@ -4,10 +4,11 @@ package async
 // the origin's connections on one task, picks the protocol for each request
 // and falls back from HTTP/3 to TCP when nothing was sent.
 //
-// HTTP/3 is attempted with half the remaining deadline, with a fallback rule
-// for TCP, and the ALPN result after the TLS handshake picks the protocol, as
-// surf does. Cross-origin pooling, redirects, retries other than the one
-// below, cookies and the blocking buffered path stay surf's.
+// HTTP/3 is attempted with half the remaining deadline when the request may
+// fall back to TCP, the whole of it otherwise, and the ALPN result after the
+// TLS handshake picks the protocol, as surf does. Cross-origin pooling,
+// redirects, retries other than the one below, cookies and the blocking
+// buffered path stay surf's.
 //
 // Lifetime:
 //
@@ -22,10 +23,12 @@ package async
 //   anything else HTTP/1.1), at most max_connections of them. Until the first
 //   connection says which protocol the origin speaks only one is dialed.
 // - HTTP/3 (.HTTP3 in protocols, an https URL): the request goes to h3_pool
-//   first, with half the remaining deadline. When HTTP/3 fails before any of
-//   the request reached the wire, the request is a GET or HEAD without a body
-//   or trailers, it was not cancelled and its deadline has not passed, it is
-//   sent once more over TCP.
+//   first. When HTTP/3 fails before any of the request reached the wire, the
+//   request is a GET or HEAD without a body or trailers, it was not cancelled
+//   and its deadline has not passed, it is sent once more over TCP
+//   (client_fallback_allowed). Such a request gets half the remaining
+//   deadline for HTTP/3, and keeps the rest for TCP; any other gets the whole
+//   of it (client_h3_attempt_deadline).
 // - Retry (client_retry): a request whose caller pushed no body octet yet is
 //   sent once more on another connection when the server cannot have
 //   processed it: an idempotent request on a reused HTTP/1.1 connection that
@@ -1769,9 +1772,22 @@ client_h3_deadline :: proc(r: ^Runtime, deadline: Deadline) -> Deadline {
 	return deadline_after(r, remaining / 2)
 }
 
+// The HTTP/3 attempt's deadline for x. Half of what remains is kept for TCP
+// only when x may fall back to it: a request that cannot (a client without
+// TCP, a method other than GET or HEAD, a body) would otherwise fail at half
+// the deadline its caller gave, with the other half unused. Without a
+// caller's deadline the attempt has CLIENT_H3_TIMEOUT.
+client_h3_attempt_deadline :: proc(c: ^Client, x: ^Client_Exchange) -> Deadline {
+	if x._deadline == {} || client_fallback_allowed(c, x, false) {
+		return client_h3_deadline(c._runtime, x._deadline)
+	}
+
+	return x._deadline
+}
+
 client_h3_begin :: proc(c: ^Client, x: ^Client_Exchange) -> Error {
 	dial := c._config.dial
-	dial.deadline = client_h3_deadline(c._runtime, x._deadline)
+	dial.deadline = client_h3_attempt_deadline(c, x)
 	if options, secure := dial.tls.?; secure {
 		options.next_protos = nil
 		dial.tls = options

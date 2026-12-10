@@ -297,6 +297,58 @@ client_h3_gets_half_the_deadline :: proc(t: ^testing.T) {
 	testing.expectf(t, left >= CLIENT_H3_TIMEOUT - time.Second, "no deadline: %v", left)
 }
 
+// HTTP/3 keeps half of the request's deadline for TCP only when the request
+// may fall back to it; a request that cannot (no TCP in the protocols, a
+// POST, a body) gets the whole deadline, which then bounds its exchange as
+// client_exchange_begin says. It used to get half in every case and failed
+// with .Deadline_Exceeded at half the deadline its caller gave.
+@(test)
+client_h3_keeps_half_for_tcp_only_when_it_may_fall_back :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	both := Client {
+		_runtime = &r,
+		_config  = {protocols = {.HTTP1, .HTTP3}},
+	}
+	only := Client {
+		_runtime = &r,
+		_config  = {protocols = {.HTTP3}},
+	}
+	get := HTTP_Request {
+		method = .GET,
+	}
+	post := HTTP_Request {
+		method = .POST,
+	}
+	now := deadline_after(&r, 0)
+	deadline := deadline_after(&r, 10 * time.Second)
+
+	x := Client_Exchange {
+		_request        = &get,
+		_content_length = -1,
+		_deadline       = deadline,
+	}
+	half := time.Duration(client_h3_attempt_deadline(&both, &x).at - now.at)
+	testing.expectf(t, half > 4 * time.Second && half <= 5 * time.Second + 100 * time.Millisecond, "a GET that may fall back: %v", half)
+	testing.expect(t, client_h3_attempt_deadline(&only, &x) == deadline, "a GET without TCP to fall back to")
+	x._content_length = 5
+	testing.expect(t, client_h3_attempt_deadline(&both, &x) == deadline, "a GET with a body")
+	x = {
+		_request        = &post,
+		_content_length = 5,
+		_deadline       = deadline,
+	}
+	testing.expect(t, client_h3_attempt_deadline(&both, &x) == deadline, "a POST")
+
+	x = {
+		_request        = &post,
+		_content_length = 5,
+	}
+	none := time.Duration(client_h3_attempt_deadline(&only, &x).at - now.at)
+	testing.expectf(t, none >= CLIENT_H3_TIMEOUT - time.Second, "no deadline: %v", none)
+}
+
 // A request without a deadline keeps the client's head_timeout over HTTP/1.1
 // and HTTP/2, CLIENT_DEFAULT_TIMEOUT unless set, as HTTP/3 keeps its own; one
 // with a deadline keeps it. A negative head_timeout is refused.

@@ -3169,6 +3169,7 @@ internal	client_fail_queued	proc	proc(c: ^Client, error: Error, tls: TLS_Error =
 internal	client_failure_cause	proc	proc(f: Client_Failure_Detail) -> Error
 internal	client_fallback_allowed	proc	proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) -> bool
 internal	client_h1_wait	proc	proc(c: ^Client, x: ^Client_Exchange) -> Resume_Result
+internal	client_h3_attempt_deadline	proc	proc(c: ^Client, x: ^Client_Exchange) -> Deadline
 internal	client_h3_begin	proc	proc(c: ^Client, x: ^Client_Exchange) -> Error
 internal	client_h3_deadline	proc	proc(r: ^Runtime, deadline: Deadline) -> Deadline
 internal	client_h3_fallback	proc	proc(c: ^Client, x: ^Client_Exchange) -> bool
