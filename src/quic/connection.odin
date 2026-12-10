@@ -1263,7 +1263,12 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 			pmtu_ack(c, &parsed)
 		}
 
-		acknowledge_tx(c, parsed)
+		// The journal holds application packets (0-RTT and 1-RTT) by
+		// number; an Initial or Handshake ACK numbers other packets.
+		if space == .Application {
+			acknowledge_tx(c, parsed)
+		}
+
 		peer_delay := ack_sample_delay(c, space, parsed)
 
 		if parsed.ack_n > 0 {

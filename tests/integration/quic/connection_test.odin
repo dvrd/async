@@ -1935,6 +1935,41 @@ server_handshake_packet :: proc(p: ^Pair, dst, plain: []u8) -> int {
 	return hn + n
 }
 
+// Packet numbers are per space (RFC 9000 section 12.3): a Handshake ACK of
+// number 0 says nothing of the application packet numbered 0, such as one
+// that carried 0-RTT data. Its stream frames stay unacknowledged, to be sent
+// again if that packet is lost.
+@(test)
+conn_handshake_ack_leaves_application_frames_unacknowledged :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), false)
+	defer close_pair(p)
+	half_handshake(t, p)
+	_, ce := post(p, p.client, {drop = true})
+	testing.expect_value(t, ce, .None)
+	testing.expect(t, p.client.model.spaces[1].next_send > 0, "the client sent no Handshake packet")
+	// Application packet 0, as the model holds one it sent: the journal keeps
+	// only the frames of packets the model holds (sync_tx).
+	testing.expect_value(t, p.client.model.spaces[2].next_send, 0)
+	p.client.app_pkts[0] = {
+		active      = true,
+		number      = 0,
+		stream_slot = -1,
+	}
+	testing.expect(t, quic.record_tx(p.client, {pn = 0, id = 0, n = 4, fin = true}))
+
+	ack := []u8{0x02, 0, 0, 0, 0}
+	packet: [256]u8
+	n := server_handshake_packet(p, packet[:], ack)
+	testing.expect_value(t, quic.ingest(p.client, i64(p.link.now), 2, packet[:n]), .None)
+	held := false
+
+	for tx in p.client.tx {
+		held = held || tx.active && tx.pn == 0 && tx.n == 4
+	}
+
+	testing.expect(t, held, "a Handshake ACK acknowledged an application packet")
+}
+
 // HANDSHAKE_DONE, NEW_TOKEN and an application CONNECTION_CLOSE (0x1d) may
 // only appear in 1-RTT packets (RFC 9000 section 12.4, Table 3). In a
 // Handshake packet each is a PROTOCOL_VIOLATION (section 12.5): the client
