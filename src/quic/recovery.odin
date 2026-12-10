@@ -734,6 +734,31 @@ pacer_refill :: proc(m: ^Recovery, now: i64) {
 	m.pacer_at = now
 }
 
+// The most datagrams one pacer release lets go, as one GSO train: quinn's
+// MAX_TRANSMIT_SEGMENTS.
+PACER_BATCH :: 10
+
+// Lets the packet the pacer holds wait for a batch rather than its own
+// tokens: as many of the ready bytes as one release may send, at most
+// PACER_BATCH datagrams, the bucket (one initial window, the burst bound) and
+// what the congestion window has room for. A batch that cannot fill is not
+// waited for: with fewer bytes ready, the release waits only for those. The
+// long-run rate is unchanged; the sender wakes once per batch instead of once
+// per datagram.
+pacer_batch :: proc(m: ^Recovery, ready: int) {
+	if !m.pacer_blocked {
+		return
+	}
+
+	batch := min(
+		PACER_BATCH * m.max_datagram_size,
+		initial_window(m.max_datagram_size),
+		m.congestion_window - m.bytes_in_flight,
+		ready,
+	)
+	m.pacer_need = max(m.pacer_need, batch)
+}
+
 // When a packet the pacer held back may go: once a full datagram's worth of
 // tokens has come in. Not armed while nothing waits for the pacer.
 recovery_pacing_timer :: proc(m: ^Recovery) -> (at: i64, armed: bool) {
@@ -741,7 +766,7 @@ recovery_pacing_timer :: proc(m: ^Recovery) -> (at: i64, armed: bool) {
 		return 0, false
 	}
 
-	need := i64(m.max_datagram_size - m.pacer_tokens)
+	need := i64(max(m.pacer_need, m.max_datagram_size) - m.pacer_tokens)
 
 	if need <= 0 {
 		return m.pacer_at, true

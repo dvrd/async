@@ -197,10 +197,12 @@ Recovery :: struct {
 	// most the initial window, so no burst is larger, and refills at 5/4 of
 	// the congestion window per smoothed RTT. pacer_at is when it was last
 	// refilled (-1 before the first packet); pacer_blocked is set while a
-	// packet waits for it.
+	// packet waits for it, and pacer_need is how many tokens it waits for:
+	// the packet itself, or a batch of the packets ready (pacer_batch).
 	pacer_tokens:             int,
 	pacer_at:                 i64,
 	pacer_blocked:            bool,
+	pacer_need:               int,
 	ssthresh:                 i64,
 	in_recovery:              bool,
 	recovery_start:           i64,

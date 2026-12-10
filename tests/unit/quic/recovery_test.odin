@@ -891,3 +891,93 @@ pto_and_loss_timers_scale_with_a_100_microsecond_rtt :: proc(t: ^testing.T) {
 	timer = recovery_loss_detection_timer(m, 5000)
 	testing.expect(t, timer.armed && timer.kind == .Loss && timer.at == 6000)
 }
+
+// Paces a sender with ready bytes always waiting for duration microseconds,
+// waking only at the pacing timer (at least a microsecond apart): returns the
+// datagrams sent, the wakes, and the largest burst one wake sent.
+pace_batches :: proc(m: ^Recovery, ready: int, duration: i64) -> (sent, wakes, burst: int) {
+	start := m.pacer_at
+	now := start
+
+	for now < start + duration {
+		at, armed := recovery_pacing_timer(m)
+		now = max(at if armed else now, now + 1)
+		pacer_refill(m, now)
+		wakes += 1
+		this := 0
+
+		for m.pacer_tokens >= m.max_datagram_size {
+			m.pacer_tokens -= m.max_datagram_size
+			m.pacer_blocked = false
+			this += 1
+		}
+
+		sent += this
+		burst = max(burst, this * m.max_datagram_size)
+		m.pacer_blocked = true
+		m.pacer_need = m.max_datagram_size
+		pacer_batch(m, ready)
+	}
+
+	return
+}
+
+// A paced sender with more than a batch ready wakes once per PACER_BATCH
+// datagrams, never sends more than the bucket in one burst, and keeps the
+// pacing rate of 5/4 of the window per RTT.
+@(test)
+pacer_releases_a_batch_per_wake :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.smoothed_rtt = 10 * MICROS
+	m.congestion_window = 120000
+	m.pacer_tokens = 0
+	m.pacer_at = 1000
+	m.pacer_blocked = true
+	m.pacer_need = m.max_datagram_size
+	pacer_batch(m, max(int))
+
+	duration := i64(100 * MICROS)
+	sent, wakes, burst := pace_batches(m, max(int), duration)
+	testing.expectf(t, burst <= initial_window(m.max_datagram_size), "a burst of %d bytes", burst)
+	testing.expectf(t, sent >= 9 * wakes, "%d datagrams over %d wakes", sent, wakes)
+
+	rate := 5 * i64(m.congestion_window) * duration / (4 * m.smoothed_rtt)
+	bytes := i64(sent * m.max_datagram_size)
+	testing.expectf(t, bytes <= rate + i64(initial_window(m.max_datagram_size)) && bytes >= rate * 95 / 100, "sent %d bytes, rate %d", bytes, rate)
+}
+
+// Fewer bytes ready than a batch are waited for alone: three datagrams of a
+// response's tail go once three datagrams of tokens are in, not ten; and with
+// those tokens already in, at once.
+@(test)
+pacer_does_not_wait_for_a_batch_that_cannot_fill :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.smoothed_rtt = 10 * MICROS
+	m.congestion_window = 120000
+	m.pacer_tokens = 0
+	m.pacer_at = 1000
+	m.pacer_blocked = true
+	m.pacer_need = m.max_datagram_size
+	tail := 3 * m.max_datagram_size
+	pacer_batch(m, tail)
+	testing.expect_value(t, m.pacer_need, tail)
+	at, armed := recovery_pacing_timer(m)
+	// 3600 bytes at 5/4 * 120000 bytes per 10 ms: 240 us.
+	testing.expect(t, armed)
+	testing.expect_value(t, at, i64(1000 + 240))
+
+	m.pacer_tokens = tail
+	at, armed = recovery_pacing_timer(m)
+	testing.expect(t, armed && at == m.pacer_at, "already in: due now")
+
+	// Nor a batch larger than the window leaves room for.
+	m.pacer_tokens = 0
+	m.pacer_need = m.max_datagram_size
+	m.bytes_in_flight = m.congestion_window - 2 * m.max_datagram_size
+	pacer_batch(m, max(int))
+	testing.expect_value(t, m.pacer_need, 2 * m.max_datagram_size)
+}

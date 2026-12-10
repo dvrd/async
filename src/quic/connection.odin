@@ -1368,7 +1368,42 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	return .None
 }
 
+// Seals the next datagram the connection owes. One the pacer holds back waits
+// for a batch of the stream bytes ready (pacer_batch), so a paced sender is
+// woken once per batch.
 pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
+	blocked := c.model.pacer_blocked
+	n, e := pump_next(c, now, dst)
+
+	if c.initialized && c.model.pacer_blocked && !blocked {
+		pacer_batch(&c.model, send_ready_bytes(c, PACER_BATCH * c.model.max_datagram_size))
+	}
+
+	return n, e
+}
+
+// The stream bytes ready to send, fresh ones only, counted up to limit.
+send_ready_bytes :: proc(c: ^Connection, limit: int) -> int {
+	ready := 0
+
+	for slot in used_records(c) {
+		b := &c.bufs[slot]
+
+		if b.reset {
+			continue
+		}
+
+		ready += b.n - b.sent
+
+		if ready >= limit {
+			return limit
+		}
+	}
+
+	return ready
+}
+
+pump_next :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 	if idle_tick(c, now) {
 		return 0, .Closed
 	}

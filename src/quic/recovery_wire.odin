@@ -372,6 +372,11 @@ recovery_emit :: proc(
 	if in_flight && !req.probe && !req.connection_close {
 		pacer_refill(m, now)
 		if target > m.pacer_tokens {
+			// A batch already waited for (pacer_batch) stands.
+			if !m.pacer_blocked {
+				m.pacer_need = target
+			}
+
 			m.pacer_blocked = true
 			return 0, .Congestion_Limited
 		}
