@@ -654,16 +654,19 @@ header_budget_rejection_frees_partial_allocations_and_preserves_head_state :: pr
 	item: Exchange_Body
 	assert(exchange_init(&item, .GET, {chunk_capacity = 1, scope = root}, rt.heap_allocator()) == nil)
 	before := budget_view(root).used
+	binding_before := budget.stats(item._tree.binding)
 	fields := []http.Header{{"X", "abc"}}
 	error := exchange_respond(&item, {status = 200, headers = fields, content_length = 0})
 	_, budget_rejected := error.(Budget_Scope_Error)
 	testing.expect(t, budget_rejected)
-	// The exchange's Binding keeps what it charged for the refused head as
-	// spare, at most one charge block, until the exchange ends.
+	// The partial allocation was freed: the Binding holds what it held, and
+	// the scope moved only by the Binding's spare, which it keeps charged.
+	binding_after := budget.stats(item._tree.binding)
+	testing.expect_value(t, binding_after.allocations, binding_before.allocations)
+	testing.expect_value(t, binding_after.backing_bytes, binding_before.backing_bytes)
+	spare_moved := binding_after.spare_bytes - binding_before.spare_bytes
 	after := budget_view(root).used
-	testing.expect(t, after.bytes >= before.bytes)
-	testing.expect(t, after.bytes - before.bytes <= budget.DEFAULT_CHARGE_BLOCK)
-	testing.expect_value(t, after.streams, before.streams)
+	testing.expect_value(t, after, budget.Usage{bytes = before.bytes + spare_moved, streams = before.streams})
 	testing.expect_value(t, item.state, .Awaiting_Head)
 	assert(exchange_respond(&item, {status = 200, content_length = 0}) == nil)
 	assert(exchange_finish(&item) == nil)
