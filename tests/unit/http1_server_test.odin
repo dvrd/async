@@ -604,15 +604,18 @@ h1_request_arenas_follow_the_request_limits :: proc(t: ^testing.T) {
 		shared := limits == {}
 		testing.expect_value(t, c._arena.pool != nil, shared)
 		for _ in 0 ..< 3 {
-			allocator, error := h1_request_arena(&c)
-			assert(error == nil)
-			charged, is_arena := budget.arena_allocator_scope(allocator)
+			request, opened := h1_server_open_request(&c._tree, limits, c._backing)
+			assert(opened == nil)
+			// The handler's allocator is the request's Binding, not the arena.
+			testing.expect(t, budget.is_managed_allocator(request))
+			assert(h1_request_arena(&c) == .None)
+			charged, is_arena := budget.arena_allocator_scope(budget.arena_allocator(&c._arena))
 			testing.expect(t, is_arena)
 			testing.expect_value(t, budget.same_scope(charged, root), shared)
-			_, allocated := make([]u8, 100, allocator)
+			_, allocated := make([]u8, 100, budget.arena_allocator(&c._arena))
 			assert(allocated == nil)
 			view, _ := budget.snapshot(root)
-			testing.expect_value(t, view.used.bytes, u64(REQUEST_BLOCK_BYTES))
+			testing.expect(t, view.used.bytes >= u64(REQUEST_BLOCK_BYTES))
 			h1_arena_end(&c)
 			budget.scope_tree_close_operation(&c._tree)
 			view, _ = budget.snapshot(root)
@@ -621,6 +624,7 @@ h1_request_arenas_follow_the_request_limits :: proc(t: ^testing.T) {
 			testing.expect_value(t, view.used.bytes, u64(0))
 			testing.expect_value(t, c._arena.stats.blocks, 0)
 		}
+
 		h1_server_free(&c)
 		view, _ := budget.snapshot(root)
 		testing.expect_value(t, view.used.bytes, u64(0))

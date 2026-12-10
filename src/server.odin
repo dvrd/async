@@ -1055,11 +1055,9 @@ request_body_read :: proc(r: ^Server_Request, buffer: []u8) -> (int, Error) {
 	return 0, .Not_Initialized
 }
 
-// Allocates the handler's per-request memory: HTTP/1.1's request arena
-// (H1_Request.allocator: freed all at once when the request ends, free
-// releases nothing before), HTTP/2's stream scope, HTTP/3's listener
-// allocator (uncharged). Nothing from it outlives the request; on HTTP/2 and
-// HTTP/3 the handler frees what it allocates before it returns .Done.
+// Allocates the handler's per-request memory: HTTP/1.1's request scope,
+// HTTP/2's stream scope, HTTP/3's listener allocator (uncharged). The handler
+// frees what it allocates before it returns .Done.
 request_allocator :: proc(r: ^Server_Request) -> mem.Allocator {
 	if r == nil {
 		return {}
