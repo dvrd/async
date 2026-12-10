@@ -6,6 +6,7 @@ import "core:thread"
 import "core:testing"
 import "core:time"
 import "core:strings"
+import "budget"
 import "http"
 import v1 "http/v1"
 import "owned"
@@ -583,4 +584,44 @@ h1_response_take_frames_the_next_chunk_behind_the_head :: proc(t: ^testing.T) {
 	testing.expect(t, !taken && skipped && h._view == nil)
 	_, queued := exchange_body(&y)
 	testing.expect(t, !queued, "the chunk was released")
+}
+
+// The requests of a connection with no request_limits share one arena on the
+// connection's scope, reset after each; with request_limits each request
+// opens an arena on its own scope and destroys it at the end.
+@(test)
+h1_request_arenas_follow_the_request_limits :: proc(t: ^testing.T) {
+	root, created := budget.create_root({bytes = 1 << 20, streams = 8, jobs = 8})
+	assert(created == .None)
+	defer budget.release_scope(&root)
+	for limits in ([2]Budget_Limits{{}, {bytes = 8192, streams = 1, jobs = 1}}) {
+		c: H1_Server
+		c._config.request_limits = limits
+		c._backing = context.allocator
+		assert(h1_server_open_connection(&c._tree, root, {}) == .None)
+		testing.expect_value(t, h1_arena_begin(&c), nil)
+		testing.expect(t, c._blocks == &c._own_blocks)
+		shared := limits == {}
+		testing.expect_value(t, c._arena.pool != nil, shared)
+		for _ in 0 ..< 3 {
+			allocator, error := h1_request_arena(&c)
+			assert(error == nil)
+			charged, is_arena := budget.arena_allocator_scope(allocator)
+			testing.expect(t, is_arena)
+			testing.expect_value(t, budget.same_scope(charged, root), shared)
+			_, allocated := make([]u8, 100, allocator)
+			assert(allocated == nil)
+			view, _ := budget.snapshot(root)
+			testing.expect_value(t, view.used.bytes, u64(REQUEST_BLOCK_BYTES))
+			h1_arena_end(&c)
+			budget.scope_tree_close_operation(&c._tree)
+			view, _ = budget.snapshot(root)
+			// The shared arena keeps its first block, charged; a request's
+			// own gives it back.
+			testing.expect_value(t, view.used.bytes, u64(REQUEST_BLOCK_BYTES) if shared else 0)
+		}
+		h1_server_free(&c)
+		view, _ := budget.snapshot(root)
+		testing.expect_value(t, view.used.bytes, u64(0))
+	}
 }

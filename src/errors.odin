@@ -361,11 +361,17 @@ budget_allocator_failure :: proc(error: budget.Error) -> Error {
 // counts that thread's refusals too, which would make its out-of-memory read
 // as a refusal here.
 budget_rejections :: proc(allocator: mem.Allocator) -> u64 {
-	if !budget.is_managed_allocator(allocator) {
+	if !budget_charging_allocator(allocator) {
 		return 0
 	}
 
 	return budget.thread_rejections().count
+}
+
+// Whether a scope's refusal can fail allocator's allocations: a Binding's or
+// an Arena's allocator.
+budget_charging_allocator :: proc(allocator: mem.Allocator) -> bool {
+	return budget.is_managed_allocator(allocator) || budget.is_arena_allocator(allocator)
 }
 
 // An allocation through allocator that failed with cause: .Capacity when a
@@ -396,7 +402,7 @@ allocation_failure_budget :: proc(
 	Error,
 	budget.Scope_Error,
 ) {
-	if budget.is_managed_allocator(allocator) {
+	if budget_charging_allocator(allocator) {
 		refusals := budget.thread_rejections()
 
 		if refusals.count > before {

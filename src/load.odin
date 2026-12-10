@@ -14,6 +14,7 @@ package async
 
 import "core:mem"
 import "core:sync"
+import "budget"
 import rt "runtime"
 
 // Shards of a Load_Gauge: one per worker up to this many, each on a cache
@@ -293,4 +294,77 @@ load_allocator_proc :: proc(
 	}
 
 	return nil, .Mode_Not_Implemented
+}
+
+// A request's first arena block, and the size of every block of the request
+// pools. Measured per request (plan 138, A.1): HTTP/1.1 holds its header
+// table (175 B for curl's 6 fields; about 700 B for a browser's 20) and its
+// path; HTTP/2 about 1.6 KiB of records, fields and exchange slots; HTTP/3
+// about 1.7 KiB once its response field array is sized to the fields sent.
+// A page holds all of them with room for a small response body, and at 100k
+// idle-between-requests connections it is 400 MiB only while each holds a
+// request; a request that needs more spills into further blocks.
+REQUEST_BLOCK_BYTES :: 4096
+
+// The most spare request blocks one worker keeps: 1 MiB.
+REQUEST_BLOCK_KEEP :: 256
+
+// A server's request block pools, one per worker: pools[w - 1] is worker
+// w's. Each counts its blocks on the gauge shard of its worker, so the
+// gauge sees every block no scope charges, once per block.
+Block_Pools :: struct {
+	pools:     []budget.Block_Pool,
+	allocator: mem.Allocator,
+}
+
+block_pools_init :: proc(
+	p: ^Block_Pools,
+	gauge: ^Load_Gauge,
+	workers: int,
+	backing: mem.Allocator,
+	allocator: mem.Allocator,
+) -> mem.Allocator_Error {
+	pools, error := make([]budget.Block_Pool, workers, allocator)
+
+	if error != nil {
+		return error
+	}
+
+	for &pool, i in pools {
+		config := budget.Block_Pool_Config {
+			block_bytes = REQUEST_BLOCK_BYTES,
+			keep        = REQUEST_BLOCK_KEEP,
+			backing     = backing,
+			gauge       = &gauge.shards[(i + 1) % LOAD_GAUGE_SHARDS].bytes,
+		}
+
+		// The constants make a valid config.
+		initialized := budget.block_pool_init(&pool, config)
+
+		assert(initialized == .None)
+	}
+
+	p^ = { pools = pools, allocator = allocator }
+	return nil
+}
+
+// Frees every pool's spares. No block may be out.
+block_pools_destroy :: proc(p: ^Block_Pools) {
+	for &pool in p.pools {
+		budget.block_pool_destroy(&pool)
+	}
+
+	delete(p.pools, p.allocator)
+	p^ = {}
+}
+
+// The calling worker's pool; nil on a thread that is no worker.
+block_pools_current :: proc(p: ^Block_Pools) -> ^budget.Block_Pool {
+	worker := int(rt.current_worker())
+
+	if worker < 1 || worker > len(p.pools) {
+		return nil
+	}
+
+	return &p.pools[worker - 1]
 }

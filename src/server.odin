@@ -305,6 +305,9 @@ Server :: struct {
 	_gauge:       Load_Gauge,
 	// The TLS connections' record buffers, counted on _gauge.
 	_records:     TLS_Record_Pool,
+	// The HTTP/1.1 requests' arena blocks, one pool per worker, counted on
+	// _gauge.
+	_blocks:      Block_Pools,
 	// The HTTP/3 listener's counting allocator. A connection keeps its own.
 	_load:        Load_Source,
 	_accepted:    bool,
@@ -501,11 +504,26 @@ server_begin :: proc(
 		return error
 	}
 
+	backing := settings.allocator
+
+	if backing.procedure == nil {
+		backing = context.allocator
+	}
+
+	if error := block_pools_init(&s._blocks, &s._gauge, workers, backing, settings.allocator);
+	   error != nil {
+		delete(s._connections)
+		tls_record_pool_destroy(&s._records)
+		s^ = {}
+		return error
+	}
+
 	signal_error: Error
 	s._signal, signal_error = signal_create(r, task)
 	if signal_error != nil {
 		delete(s._connections)
 		tls_record_pool_destroy(&s._records)
+		block_pools_destroy(&s._blocks)
 		s^ = {}
 		return signal_error
 	}
@@ -1037,9 +1055,11 @@ request_body_read :: proc(r: ^Server_Request, buffer: []u8) -> (int, Error) {
 	return 0, .Not_Initialized
 }
 
-// Allocates the handler's per-request memory: HTTP/1.1's request scope,
-// HTTP/2's stream scope, HTTP/3's listener allocator (uncharged). The handler
-// frees what it allocates before it returns .Done.
+// Allocates the handler's per-request memory: HTTP/1.1's request arena
+// (H1_Request.allocator: freed all at once when the request ends, free
+// releases nothing before), HTTP/2's stream scope, HTTP/3's listener
+// allocator (uncharged). Nothing from it outlives the request; on HTTP/2 and
+// HTTP/3 the handler frees what it allocates before it returns .Done.
 request_allocator :: proc(r: ^Server_Request) -> mem.Allocator {
 	if r == nil {
 		return {}
@@ -2314,6 +2334,7 @@ server_release :: proc(s: ^Server) {
 
 	delete(s._connections)
 	tls_record_pool_destroy(&s._records)
+	block_pools_destroy(&s._blocks)
 	any_thread_zero(s, offset_of(Server, _gate))
 }
 
@@ -2460,11 +2481,14 @@ server_connection_serve :: proc(conn: ^Server_Connection) -> Resume_Result {
 				}
 
 			} else {
+				http1 := s._config.http1
+				// The task stays on this worker, and with it the requests.
+				http1.blocks = block_pools_current(&s._blocks)
 				if h1_server_begin(
 					&conn.h1,
 					&conn.task,
 					&conn.stream,
-					s._config.http1,
+					http1,
 					server_h1_handler,
 					conn,
 				) != nil {

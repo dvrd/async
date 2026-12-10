@@ -1111,6 +1111,9 @@ internal	BODY_DECODER_GZIP_MEMBERS	alias	compress_api.GZIP_DECODER_MEMBERS_MAX
 internal	BODY_DECODER_GZIP_MEMBERS	target	untyped integer
 internal	BUDGET_MAX_DEPTH	alias	budget.MAX_DEPTH
 internal	BUDGET_MAX_DEPTH	target	untyped integer
+internal	Block_Pools	struct	struct
+internal	Block_Pools.pools	field	[]budget.Block_Pool
+internal	Block_Pools.allocator	field	mem.Allocator
 internal	Body_Decoder	struct	struct
 internal	Body_Decoder_Config	struct	struct
 internal	Body_Decoder_Config.coding	field	Coding
@@ -1148,6 +1151,17 @@ internal	Budget_Binding_Config	target	struct
 internal	Budget_Binding_Config.backing	field	mem.Allocator
 internal	Budget_Binding_Config.metadata_allocator	field	mem.Allocator
 internal	Budget_Binding_Config.charge_block	field	u64
+internal	Budget_Block_Pool	alias	budget.Block_Pool
+internal	Budget_Block_Pool	target	struct
+internal	Budget_Block_Pool.block_bytes	field	int
+internal	Budget_Block_Pool.keep	field	int
+internal	Budget_Block_Pool.backing	field	mem.Allocator
+internal	Budget_Block_Pool.gauge	field	^i64
+internal	Budget_Block_Pool.owner	field	int
+internal	Budget_Block_Pool.spare	field	^Block_Link
+internal	Budget_Block_Pool.spares	field	int
+internal	Budget_Block_Pool.returned	field	^Block_Link
+internal	Budget_Block_Pool.out	field	int
 internal	Budget_Cost	alias	budget.Cost
 internal	Budget_Cost	target	struct
 internal	Budget_Cost.bytes	field	u64
@@ -1472,6 +1486,7 @@ internal	H1_Server_Config.write_timeout	field	time.Duration
 internal	H1_Server_Config.min_transfer_rate	field	int
 internal	H1_Server_Config.no_continue	field	bool
 internal	H1_Server_Config.allocator	field	mem.Allocator
+internal	H1_Server_Config.blocks	field	^Budget_Block_Pool
 internal	H1_Server_Phase	enum	enum u8
 internal	H1_Server_Phase.Empty	member	-
 internal	H1_Server_Phase.Head	member	-
@@ -2558,6 +2573,8 @@ internal	QUIC_Retry_Token_Error.Clock	member	-
 internal	QUIC_Retry_Token_Error.Limited	member	-
 internal	QUIC_Retry_Tokens	alias	quic_api.Retry_Tokens
 internal	QUIC_Retry_Tokens	target	struct
+internal	REQUEST_BLOCK_BYTES	const	untyped integer
+internal	REQUEST_BLOCK_KEEP	const	untyped integer
 internal	Reserve_Metrics	alias	rt.Reserve_Metrics
 internal	Reserve_Metrics	target	struct
 internal	Reserve_Metrics.before	field	Capacity
@@ -3012,6 +3029,9 @@ internal	begin_dns	alias	rt.begin_dns
 internal	begin_dns	target	proc(r: ^Runtime, owner: ^Task, q: ^DNS_Query, host: string, port: int, family: DNS_Family, config: DNS_Config, work: DNS_Workspace, deadline: Deadline) -> DNS_Error
 internal	begin_dns_connect	alias	rt.begin_dns_connect
 internal	begin_dns_connect	target	proc(d: ^DNS_Connect, q: ^DNS_Query, attempt_delay: time.Duration = 0) -> DNS_Error
+internal	block_pools_current	proc	proc(p: ^Block_Pools) -> ^budget.Block_Pool
+internal	block_pools_destroy	proc	proc(p: ^Block_Pools)
+internal	block_pools_init	proc	proc(p: ^Block_Pools, gauge: ^Load_Gauge, workers: int, backing: mem.Allocator, allocator: mem.Allocator) -> mem.Allocator_Error
 internal	body_decoder_brotli_begin	proc	proc(d: ^Body_Decoder, input: []u8) -> Coding_Decode_Error
 internal	body_decoder_destroy	proc	proc(d: ^Body_Decoder)
 internal	body_decoder_identity	proc	proc(d: ^Body_Decoder, input, output: []u8, final_input: bool, work_limit: int) -> (r: Coding_Decode_Result)
@@ -3043,6 +3063,7 @@ internal	budget_binding_create	alias	budget.create
 internal	budget_binding_create	target	proc(scope: Scope, config: Config = {}) -> (Binding, Error)
 internal	budget_binding_release	alias	budget.binding_release
 internal	budget_binding_release	target	proc(owner: ^Binding)
+internal	budget_charging_allocator	proc	proc(allocator: mem.Allocator) -> bool
 internal	budget_close	alias	budget.close
 internal	budget_close	target	proc(scope: Scope) -> Scope_Error
 internal	budget_cost_of	alias	budget.cost_of
@@ -3238,6 +3259,8 @@ internal	finish_dns	target	proc(q: ^DNS_Query) -> (Resume_Result, DNS_Error)
 internal	finish_dns_connect	alias	rt.finish_dns_connect
 internal	finish_dns_connect	target	proc(d: ^DNS_Connect) -> (Socket, Resume_Result, DNS_Error)
 internal	h1_answer	proc	proc(c: ^H1_Server, status: http.HTTP_Status, error: Error, failure: http.Error)
+internal	h1_arena_begin	proc	proc(c: ^H1_Server) -> budget.Error
+internal	h1_arena_end	proc	proc(c: ^H1_Server)
 internal	h1_body_fail	proc	proc(c: ^H1_Server, error: Error, status: http.HTTP_Status, failure: http.Error) -> Error
 internal	h1_body_read	proc	proc(c: ^H1_Server, buffer: []u8) -> (int, Error)
 internal	h1_buffer_resize	proc	proc(c: ^H1_Server, buffer: ^[]u8, size, keep: int) -> (cause: mem.Allocator_Error, failure: Error, refusal: budget.Scope_Error)
@@ -3292,6 +3315,7 @@ internal	h1_out_room	proc	proc(c: ^H1_Server, fields: []http.Header) -> Error
 internal	h1_peer_left	proc	proc(c: ^H1_Server) -> (bool, Error)
 internal	h1_peer_watched	proc	proc(c: ^H1_Server) -> bool
 internal	h1_read_pending	proc	proc(c: ^H1_Server) -> Error
+internal	h1_request_arena	proc	proc(c: ^H1_Server) -> (mem.Allocator, budget.Error)
 internal	h1_request_begin	proc	proc(c: ^H1_Server, length: int)
 internal	h1_request_body_min_rate	proc	proc(c: ^H1_Server, rate: int) -> Error
 internal	h1_request_defer	proc	proc(c: ^H1_Server) -> (Deferred_Producer, Error)

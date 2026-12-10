@@ -1273,7 +1273,14 @@ h1_server_head_growth_refused_by_the_budget_answers_503 :: proc(t: ^testing.T) {
 	f := new(Fixture, runtime.heap_allocator())
 	defer free(f, runtime.heap_allocator())
 	f.status, f.length, f.body = 200, -2, "hello"
-	f.config = {scope = scope, connection_limits = {bytes = H1_HEAD_START_BYTES + H1_OUT_START_BYTES + 512, streams = 4, jobs = 4}}
+	// The buffers' Binding charges them as one block; the request arena
+	// takes one block. 128 bytes past those leave the Binding's spare short
+	// of a longer head's buffer and of a chunked body's decoder.
+	input, _ := budget.allocation_cost(H1_HEAD_START_BYTES, mem.DEFAULT_ALIGNMENT)
+	output, _ := budget.allocation_cost(H1_OUT_START_BYTES, mem.DEFAULT_ALIGNMENT)
+	assert(input + output <= budget.DEFAULT_CHARGE_BLOCK)
+	room := budget.DEFAULT_CHARGE_BLOCK + REQUEST_BLOCK_BYTES + 128
+	f.config = {scope = scope, connection_limits = {bytes = u64(room), streams = 4, jobs = 4}}
 	with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 		send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\n\r\n")
 		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
@@ -2949,4 +2956,69 @@ h1_server_client_reset_during_the_response :: proc(t: ^testing.T) {
 	testing.expect(t, f.streamed < f.stream_total, "the whole response went out")
 	testing.expect_value(t, f.closed_calls, 1)
 	testing.expect(t, f.ended != nil, "the connection ended without an error")
+}
+
+// Counts the allocations made through it, from any thread.
+Counting :: struct {
+	allocations: int,
+}
+
+counting_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	counting := cast(^Counting)data
+	if mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed {
+		sync.atomic_add(&counting.allocations, 1)
+	}
+
+	heap := runtime.heap_allocator()
+	return heap.procedure(heap.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+// A kept-alive connection serves its requests from the arena it reset after
+// the first: no allocator call per request, managed or not.
+@(test)
+h1_server_requests_allocate_nothing_in_the_steady_state :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	for managed in ([2]bool{false, true}) {
+		@(static) counting: Counting
+		counting = {}
+		scope: budget.Scope
+		if managed {
+			root, created := budget.create_root({bytes = 1 << 20, streams = 64, jobs = 64})
+			assert(created == .None)
+			scope = root
+		}
+
+		f := new(Fixture, runtime.heap_allocator())
+		f.status, f.length, f.body = 200, -2, "hello"
+		f.config = {scope = scope, allocator = {counting_proc, &counting}}
+		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
+			request := "GET /a?q=1 HTTP/1.1\r\nHost: a\r\nAccept: */*\r\nUser-Agent: test\r\n\r\n"
+			answer := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+			send_all(client, request)
+			expect_bytes(t, client, answer)
+			before := sync.atomic_load(&counting.allocations)
+			for _ in 0 ..< 50 {
+				send_all(client, request)
+				expect_bytes(t, client, answer)
+			}
+			testing.expect_value(t, sync.atomic_load(&counting.allocations), before)
+		})
+		testing.expect_value(t, f.requests, 51)
+		free(f, runtime.heap_allocator())
+		if managed {
+			view, _ := budget.snapshot(scope)
+			testing.expect_value(t, view.used.bytes, u64(0))
+			budget.release_scope(&scope)
+		}
+	}
 }

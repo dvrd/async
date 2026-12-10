@@ -3,6 +3,7 @@ package async
 import "core:mem"
 import "core:sync"
 import "core:testing"
+import "budget"
 import http2 "http/v2"
 import rt "runtime"
 
@@ -137,5 +138,34 @@ load_allocator_zeroes_a_reused_block :: proc(t: ^testing.T) {
 	}
 
 	mem.free_bytes(grown, allocator)
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
+}
+
+// Each worker's request pool counts its blocks on the gauge, once per block,
+// and the gauge returns to zero when the pools go.
+@(test)
+block_pools_count_their_blocks_on_the_gauge :: proc(t: ^testing.T) {
+	gauge: Load_Gauge
+	pools: Block_Pools
+	assert(block_pools_init(&pools, &gauge, 3, context.allocator, context.allocator) == nil)
+	testing.expect_value(t, len(pools.pools), 3)
+	// The test thread is no worker.
+	testing.expect(t, block_pools_current(&pools) == nil)
+	pool := &pools.pools[1]
+	testing.expect_value(t, pool.block_bytes, REQUEST_BLOCK_BYTES)
+	block, error := budget.block_take(pool)
+	assert(error == nil)
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(REQUEST_BLOCK_BYTES))
+	// Worker 2's pool counts on worker 2's shard.
+	testing.expect_value(t, gauge.shards[2].bytes, i64(REQUEST_BLOCK_BYTES))
+	budget.block_give(pool, block)
+	arena: budget.Arena
+	assert(budget.arena_init(&arena, pool) == .None)
+	_, allocated := budget.arena_alloc(&arena, 100)
+	assert(allocated == nil)
+	// The spare block went to the arena: counted once.
+	testing.expect_value(t, load_gauge_bytes(&gauge), i64(REQUEST_BLOCK_BYTES))
+	budget.arena_destroy(&arena)
+	block_pools_destroy(&pools)
 	testing.expect_value(t, load_gauge_bytes(&gauge), i64(0))
 }

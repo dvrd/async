@@ -167,10 +167,15 @@ H1_Server_Config :: struct {
 	// Never send 100 Continue. The zero value sends it before the first body read
 	// of a request that expects it, as Saba does.
 	no_continue:                        bool,
-	// Backs the connection's buffers and each request's storage, charged to
-	// the budget scopes when scope is managed. Zero is context.allocator at
-	// h1_server_begin.
+	// Backs the connection's buffers, charged to the budget scopes when scope
+	// is managed. Zero is context.allocator at h1_server_begin.
 	allocator:                          mem.Allocator,
+	// The pool each request's arena (H1_Request.allocator) takes its blocks
+	// from: the worker's, when the connection's task stays on one worker
+	// (the unified Server passes its own). nil gives the connection a pool of
+	// its own over allocator, of REQUEST_BLOCK_BYTES blocks. The pool's
+	// owner thread is the connection task's.
+	blocks:                             ^Budget_Block_Pool,
 }
 
 // One request as the handler sees it. Strings borrow the connection's storage
@@ -194,7 +199,11 @@ H1_Request :: struct {
 	// The Upgrade field's value when Connection lists "upgrade", "" otherwise;
 	// never for HTTP/1.0, whose Upgrade field is ignored (RFC 9110 section 7.8).
 	upgrade:                         string,
-	// The request's operation scope; valid until the request ends.
+	// The request's arena: the request's head and every allocation made
+	// from it live until the request ends, and are freed together then;
+	// free releases nothing before. Charged per block to the request's
+	// scope (the connection's for zero request_limits), or, unmanaged,
+	// counted by the pool's backing or gauge.
 	allocator:                       mem.Allocator,
 	// Free for the handler: its per-request state, zero for each request.
 	user:                            rawptr,
@@ -262,8 +271,14 @@ H1_Server :: struct {
 	_out_used:      int,
 	_request:       H1_Request,
 	_headers:       []http.Header,
-	// _request.path came from the request's allocator (h1_request_target).
-	_path_allocated: bool,
+	// The requests' storage: reset when a request ends and kept with its
+	// first block for the next one, or, with request_limits, opened on each
+	// request's scope and destroyed with it (_arena_per_request).
+	_arena:         budget.Arena,
+	_arena_per_request: bool,
+	// _arena's pool: config.blocks, or _own_blocks.
+	_blocks:        ^budget.Block_Pool,
+	_own_blocks:    budget.Block_Pool,
 	// Request body.
 	_framing:       H1_Body_Framing,
 	_remaining:     u64,
@@ -470,6 +485,13 @@ h1_server_begin :: proc(
 
 	c^ = candidate
 	c._self = c
+	if error := h1_arena_begin(c); error != nil {
+		failure := budget_allocator_failure(error)
+		h1_server_free(c)
+		c^ = { _error = failure, _budget_failure = error.(budget.Scope_Error) or_else .None }
+		return failure
+	}
+
 	c._phase = .Head
 	c._idle = deadline_after(c._runtime, resolved.idle_timeout)
 	if resolved.max_connection_duration > 0 {
@@ -1413,7 +1435,7 @@ h1_head_not_started :: proc(raw: string) -> bool {
 h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	raw := string(c._input[:length])
 	intrinsics.atomic_add_explicit(&c._stats.requests, 1, .Relaxed)
-	allocator, allocation := h1_server_open_request(&c._tree, c._config.request_limits, c._backing)
+	allocator, allocation := h1_request_arena(c)
 
 	if allocation != nil {
 		if c._budget_failure == .None {
@@ -1442,6 +1464,7 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 
 	if error != nil {
 		failure, refusal := allocation_failure_budget(allocator, error, rejected)
+		h1_arena_end(c)
 		budget.scope_tree_close_operation(&c._tree)
 		if c._budget_failure == .None {
 			c._budget_failure = refusal
@@ -1483,10 +1506,11 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 		return
 	}
 
-	path, path_allocated, path_error := h1_request_target(raw, allocator)
+	path, _, path_error := h1_request_target(raw, allocator)
 
 	if path_error != nil {
 		failure, refusal := allocation_failure_budget(allocator, path_error, rejected)
+		h1_arena_end(c)
 		budget.scope_tree_close_operation(&c._tree)
 		if c._budget_failure == .None {
 			c._budget_failure = refusal
@@ -1508,8 +1532,6 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 		upgrade          = h1_request_upgrade(head.version, head.headers),
 		allocator        = allocator,
 	}
-
-	c._path_allocated = path_allocated
 
 	c._at = length
 	c._body_done = false
@@ -2057,21 +2079,12 @@ h1_request_release :: proc(c: ^H1_Server) {
 		c._deferred_on = false
 	}
 
-	if c._headers != nil {
-		delete(
-			c._headers,
-			c._request.allocator if c._request.allocator.procedure != nil else c._backing,
-		)
-	}
-
-	if c._path_allocated {
-		delete(c._request.path, c._request.allocator)
-	}
-
+	// The headers, the path and whatever the handler took from the request's
+	// allocator go with the arena.
+	h1_arena_end(c)
 	budget.scope_tree_close_operation(&c._tree)
 	c._request = {}
 	c._headers = nil
-	c._path_allocated = false
 	c._framing = .None
 	c._remaining = 0
 	if c._chunk != nil {
@@ -2339,7 +2352,76 @@ h1_server_free :: proc(c: ^H1_Server) {
 	}
 
 	c._input, c._staging, c._out, c._prefetched = nil, nil, nil, nil
+	budget.arena_destroy(&c._arena)
+	c._arena_per_request = false
+	if c._blocks == &c._own_blocks {
+		budget.block_pool_destroy(&c._own_blocks)
+	}
+
+	c._blocks = nil
 	budget.scope_tree_close(&c._tree)
+}
+
+// Chooses the requests' pool and, for zero request_limits, opens the arena
+// they share on the connection's scope.
+h1_arena_begin :: proc(c: ^H1_Server) -> budget.Error {
+	c._blocks = c._config.blocks
+	if c._blocks == nil {
+		config := budget.Block_Pool_Config {
+			block_bytes = REQUEST_BLOCK_BYTES,
+			keep        = 1,
+			backing     = c._backing,
+		}
+
+		if error := budget.block_pool_init(&c._own_blocks, config); error != .None {
+			return error
+		}
+
+		c._blocks = &c._own_blocks
+	}
+
+	if c._config.request_limits != {} && budget.managed(c._tree.connection) {
+		return nil
+	}
+
+	if error := budget.arena_init(&c._arena, c._blocks, c._tree.connection); error != .None {
+		return error
+	}
+
+	return nil
+}
+
+// The arena of the request that begins: the connection's, or one on a new
+// operation scope with request_limits.
+h1_request_arena :: proc(c: ^H1_Server) -> (mem.Allocator, budget.Error) {
+	if c._arena.pool != nil {
+		return budget.arena_allocator(&c._arena), nil
+	}
+
+	if error := budget.scope_tree_open_operation_scope(&c._tree, c._config.request_limits);
+	   error != .None {
+		return {}, error
+	}
+
+	if error := budget.arena_init(&c._arena, c._blocks, c._tree.operation); error != .None {
+		budget.scope_tree_close_operation(&c._tree)
+		return {}, error
+	}
+
+	c._arena_per_request = true
+	return budget.arena_allocator(&c._arena), nil
+}
+
+// Frees the request's storage: resets the shared arena, keeping its first
+// block, or destroys the request's own.
+h1_arena_end :: proc(c: ^H1_Server) {
+	if c._arena_per_request {
+		budget.arena_destroy(&c._arena)
+		c._arena_per_request = false
+		return
+	}
+
+	budget.arena_reset(&c._arena)
 }
 
 // Replaces buffer with size octets from the connection's allocator that begin
