@@ -2277,9 +2277,9 @@ server_handler_cancels_after_answering :: proc(t: ^testing.T) {
 		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
 	jobs := [?]UC_Job {
-		{client = 0, method = .GET, path = "/x", timeout = 5 * time.Second},
-		{client = 1, method = .GET, path = "/x", timeout = 5 * time.Second},
-		{client = 2, method = .GET, path = "/x", timeout = 5 * time.Second},
+		{client = 0, method = .GET, path = "/x", timeout = UC_GUARD},
+		{client = 1, method = .GET, path = "/x", timeout = UC_GUARD},
+		{client = 2, method = .GET, path = "/x", timeout = UC_GUARD},
 	}
 	run := UC_Runner {
 		port    = port,
@@ -2424,7 +2424,7 @@ server_response_send_refuses_an_oversized_head_at_once :: proc(t: ^testing.T) {
 			// One at a time per client: an HTTP/3 pool's lanes are fewer
 			// than the heads.
 			n := client * len(UH_PATHS) + i
-			jobs[n] = {client = client, method = .GET, path = path, timeout = 10 * time.Second, after = n if i > 0 else 0}
+			jobs[n] = {client = client, method = .GET, path = path, timeout = UC_GUARD, after = n if i > 0 else 0}
 		}
 	}
 	run := UC_Runner {
@@ -2574,9 +2574,9 @@ server_ws_accept_without_on_message_is_invalid_config :: proc(t: ^testing.T) {
 		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
 	jobs := [?]UC_Job {
-		{client = 0, method = .GET, path = "/x", timeout = 5 * time.Second},
-		{client = 1, method = .GET, path = "/x", timeout = 5 * time.Second},
-		{client = 2, method = .GET, path = "/x", timeout = 5 * time.Second},
+		{client = 0, method = .GET, path = "/x", timeout = UC_GUARD},
+		{client = 1, method = .GET, path = "/x", timeout = UC_GUARD},
+		{client = 2, method = .GET, path = "/x", timeout = UC_GUARD},
 	}
 	run := UC_Runner {
 		port    = port,
@@ -2670,10 +2670,10 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 			{dial = anonymous, protocols = {.HTTP1}},
 		}
 		jobs := [?]UC_Job {
-			{client = 0, method = .GET, path = "/certified", timeout = 10 * time.Second},
-			{client = 1, method = .GET, path = "/certified", timeout = 10 * time.Second},
-			{client = 2, method = .GET, path = "/certified", timeout = 10 * time.Second},
-			{client = 3, method = .GET, path = "/anonymous", timeout = 10 * time.Second},
+			{client = 0, method = .GET, path = "/certified", timeout = UC_GUARD},
+			{client = 1, method = .GET, path = "/certified", timeout = UC_GUARD},
+			{client = 2, method = .GET, path = "/certified", timeout = UC_GUARD},
+			{client = 3, method = .GET, path = "/anonymous", timeout = UC_GUARD},
 		}
 		run := UC_Runner {
 			port    = port,
@@ -2793,9 +2793,9 @@ server_handler_abandons_after_answering :: proc(t: ^testing.T) {
 		{dial = dial, protocols = {.HTTP3}, h3_pool = &site.pool},
 	}
 	jobs := [?]UC_Job {
-		{client = 0, method = .GET, path = "/x", timeout = 5 * time.Second},
-		{client = 1, method = .GET, path = "/x", timeout = 5 * time.Second},
-		{client = 2, method = .GET, path = "/x", timeout = 5 * time.Second},
+		{client = 0, method = .GET, path = "/x", timeout = UC_GUARD},
+		{client = 1, method = .GET, path = "/x", timeout = UC_GUARD},
+		{client = 2, method = .GET, path = "/x", timeout = UC_GUARD},
 	}
 	run := UC_Runner {
 		port    = port,

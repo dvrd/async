@@ -20,6 +20,18 @@ import http3 "shared:async/http/v3"
 
 UC_MAX_CLIENTS :: 4
 
+// The deadline of an exchange whose outcome is not about time: a hang guard
+// only, which must not end an exchange that is merely starved of CPU.
+// Budget: alone under the address sanitizer the slowest such HTTP/3
+// exchange (client_picks_the_protocol's POST /echo, its QUIC handshake
+// included) takes 1.1 s, nearly all of it CPU on the client's and the
+// server's workers. With three sanitized e2e suites at once on a 10-core
+// host a runnable thread got as little as 5 % of a core (a spinning probe's
+// CPU time over each half second of wall time), so that exchange may take
+// 22 s. A GET or HEAD a client may also send over TCP has half of its
+// deadline for HTTP/3 (client_h3_attempt_deadline): twice that, rounded up.
+UC_GUARD :: 45 * time.Second
+
 UC_Job :: struct {
 	client:   int,
 	method:   async.HTTP_Method,
@@ -426,8 +438,8 @@ client_picks_the_protocol :: proc(t: ^testing.T) {
 	body := uc_payload(US_ECHO_BYTES)
 	jobs: [len(configs) * 2]UC_Job
 	for i in 0 ..< len(configs) {
-		jobs[2 * i] = {client = i, method = .GET, path = "/hello"}
-		jobs[2 * i + 1] = {client = i, method = .POST, path = "/echo", body = body}
+		jobs[2 * i] = {client = i, method = .GET, path = "/hello", timeout = UC_GUARD}
+		jobs[2 * i + 1] = {client = i, method = .POST, path = "/echo", body = body, timeout = UC_GUARD}
 	}
 	run := UC_Runner {
 		port    = port,
