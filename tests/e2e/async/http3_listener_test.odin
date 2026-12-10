@@ -244,7 +244,14 @@ h3e_resume :: proc(data: rawptr) -> async.Resume_Result {
 		return .Done
 	}
 
-	return async.h3_server_resume(&app.listener)
+	// A listener that closed on its own (a shutdown, a failed socket) is
+	// destroyed by its owner like a cancelled one.
+	result := async.h3_server_resume(&app.listener)
+	if result == .Done {
+		async.h3_server_destroy(&app.listener)
+	}
+
+	return result
 }
 
 h3e_done :: proc(data: rawptr) {

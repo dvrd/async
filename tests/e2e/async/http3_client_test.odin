@@ -11,6 +11,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:log"
+import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -1149,13 +1150,17 @@ h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
 H3C_SHUTDOWN_GUARD :: 120 * time.Second
 
 // h3_server_shutdown with a request open: that request completes, a new
-// connection is refused, and the listener ends before the deadline.
+// connection is refused, and the listener ends before the deadline. Its owner
+// then destroys it, which returns everything it took from its allocator.
 @(test)
 h3_server_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 180 * time.Second)
 	r: async.Runtime
 	app: H3E_App
-	if !h3e_start(t, &app, &r, {}) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, runtime.heap_allocator())
+	defer mem.tracking_allocator_destroy(&track)
+	if !h3e_start(t, &app, &r, {allocator = mem.tracking_allocator(&track)}) {
 		return
 	}
 	roots: async.Cert_Pool
@@ -1207,6 +1212,9 @@ h3_server_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.closed, app.requests)
 	testing.expect_value(t, app.open_seen, 1)
 	testing.expect(t, app.allocator, "the request carries the listener's allocator")
+	if ended {
+		testing.expectf(t, len(track.allocation_map) == 0, "the listener left %d allocations", len(track.allocation_map))
+	}
 
 	async.h3_pool_destroy(first_pool)
 	async.h3_pool_destroy(second_pool)
