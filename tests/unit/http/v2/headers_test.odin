@@ -5,6 +5,7 @@ import rt "base:runtime"
 import "core:testing"
 import "shared:async/http/hpack"
 import "shared:async/budget"
+import "shared:async/http"
 
 @(test)
 h2_headers_requests :: proc(t: ^testing.T) {
@@ -1220,5 +1221,32 @@ h2_headers_path_follows_the_request_target_rule :: proc(t: ^testing.T) {
 	for path in refused {
 		fields[3].value = path; _, error := headers_validate(fields[:], .Request)
 		testing.expectf(t, error == Error_Code.Protocol_Error, "%q: %v", path, error)
+	}
+}
+
+// Every octet: a name octet is a tchar that is no upper case letter, and a
+// value refuses the controls but HTAB, and DEL; a request with each octet in
+// a field's name and value passes exactly when the tables say so.
+@(test)
+h2_headers_name_and_value_octets :: proc(t: ^testing.T) {
+	for c in 0 ..< 256 {
+		octet := u8(c)
+		name_ok := http.is_token_char(rune(octet)) && !(octet >= 'A' && octet <= 'Z')
+		value_ok := octet >= 32 && octet != 127 || octet == '\t'
+		testing.expectf(t, headers_name_octets[octet] == name_ok, "name octet %d", c)
+		testing.expectf(t, headers_value_refused[octet] == !value_ok, "value octet %d", c)
+
+		name := [3]u8{'x', octet, 'y'}
+		value := [3]u8{'v', octet, 'w'}
+		fields := []hpack.Field {
+			{name = ":method", value = "GET"},
+			{name = ":scheme", value = "https"},
+			{name = ":authority", value = "example.com"},
+			{name = ":path", value = "/"},
+			{name = string(name[:]), value = "v"},
+			{name = "x-value", value = string(value[:])},
+		}
+		_, error := headers_validate(fields, .Request)
+		testing.expectf(t, (error == nil) == (name_ok && value_ok), "octet %d: %v", c, error)
 	}
 }

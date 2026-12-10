@@ -69,6 +69,38 @@ headers_token :: proc(s: string) -> bool {
 	return http.header_name_valid(s)
 }
 
+// A field name's octets after an optional leading ':': RFC 9110 tchar
+// without the upper case letters RFC 9113 section 8.2.1 refuses.
+@(rodata)
+headers_name_octets := [256]bool {
+	'0' ..= '9' = true,
+	'a' ..= 'z' = true,
+	'!'         = true,
+	'#'         = true,
+	'$'         = true,
+	'%'         = true,
+	'&'         = true,
+	'\''        = true,
+	'*'         = true,
+	'+'         = true,
+	'-'         = true,
+	'.'         = true,
+	'^'         = true,
+	'_'         = true,
+	'`'         = true,
+	'|'         = true,
+	'~'         = true,
+}
+
+// The octets a field value may not hold (RFC 9113 section 8.2.1): the
+// controls but HTAB, and DEL.
+@(rodata)
+headers_value_refused := [256]bool {
+	0x00 ..= 0x08 = true,
+	0x0a ..= 0x1f = true,
+	0x7f          = true,
+}
+
 // One Content-Length value: decimal digits, optionally between blanks. A
 // list ("42, 42") or a second field line (prior present) is malformed, as on
 // HTTP/1 and HTTP/3: the framing of a message has one length, so the
@@ -153,12 +185,12 @@ headers_validate_internal :: proc(
 			token = name[1:]
 		}
 
-		if !headers_token(token) {
+		if len(token) == 0 {
 			return {}, headers_protocol_error()
 		}
 
 		for i in 0 ..< len(token) {
-			if token[i] >= 'A' && token[i] <= 'Z' {
+			if !headers_name_octets[token[i]] {
 				return {}, headers_protocol_error()
 			}
 		}
@@ -168,7 +200,7 @@ headers_validate_internal :: proc(
 		}
 
 		for i in 0 ..< len(value) {
-			if value[i] < 32 && value[i] != '\t' || value[i] == 127 {
+			if headers_value_refused[value[i]] {
 				return {}, headers_protocol_error()
 			}
 		}
