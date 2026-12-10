@@ -99,7 +99,12 @@ server_resume :: proc(data: rawptr) -> async.Resume_Result {
 		async.h3_server_shutdown(&s.listener, async.deadline_after(&s.runtime, time.Second))
 	}
 
-	return async.h3_server_resume(&s.listener)
+	// The listener ends on its own after the shutdown; its owner destroys it.
+	result := async.h3_server_resume(&s.listener)
+	if result == .Done {
+		async.h3_server_destroy(&s.listener)
+	}
+	return result
 }
 
 server_done :: proc(data: rawptr) {

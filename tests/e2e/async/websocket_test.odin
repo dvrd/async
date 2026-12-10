@@ -17,6 +17,7 @@ import "base:runtime"
 import "core:bytes"
 import "core:fmt"
 import "core:log"
+import "core:mem"
 import "core:net"
 import "core:os"
 import "core:strings"
@@ -1443,6 +1444,10 @@ WSE_H3_Server :: struct {
 	begun:       bool,
 	begin_error: async.Error,
 	stop:        bool,
+	// Ends the listener with h3_server_shutdown instead of the stop flag, so
+	// it ends on its own and h3_server_resume answers .Done.
+	shut:        bool,
+	allocator:   runtime.Allocator,
 	seen:        WSE_Seen,
 	accepts:     int,
 	released:    int,
@@ -1466,6 +1471,7 @@ wse_h3_server_resume :: proc(data: rawptr) -> async.Resume_Result {
 			get_certificate         = e2e_certificate,
 			get_certificate_user    = s.store,
 			enable_connect_protocol = true,
+			allocator               = s.allocator,
 		}
 		s.begin_error = async.h3_server_begin(&s.listener, &s.task, config, wse_h3_handler, s)
 		if s.begin_error == nil {
@@ -1481,7 +1487,13 @@ wse_h3_server_resume :: proc(data: rawptr) -> async.Resume_Result {
 		return .Done
 	}
 
-	return async.h3_server_resume(&s.listener)
+	// A listener that ended on its own is destroyed by its owner too
+	// (src/http3.odin, "Lifetime").
+	result := async.h3_server_resume(&s.listener)
+	if result == .Done {
+		async.h3_server_destroy(&s.listener)
+	}
+	return result
 }
 
 wse_h3_handler :: proc(l: ^async.H3_Server, request: ^async.H3_Request, user: rawptr) -> async.Resume_Result {
@@ -1609,7 +1621,11 @@ wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, cli
 		free(pool, runtime.heap_allocator())
 		async.cert_pool_destroy(&roots)
 	}
-	sync.atomic_store(&server.stop, true)
+	if server.shut {
+		async.h3_server_shutdown(&server.listener, async.deadline_after(r, 5 * time.Second))
+	} else {
+		sync.atomic_store(&server.stop, true)
+	}
 	async.h3_server_wake(&server.listener)
 	testing.expect(t, sync.sema_wait_with_timeout(&server.done, 10 * time.Second), "the listener retired")
 	end_runtime(t, r)
@@ -1643,6 +1659,36 @@ ws_h3_facade_client_against_facade_server :: proc(t: ^testing.T) {
 	testing.expectf(t, client.error == nil, "the client ran: %v", client.error)
 	testing.expect_value(t, server.accepts, 1)
 	wse_expect_script(t, "HTTP/3", &client.seen, &server.seen)
+	wse_seen_free(&client.seen)
+	wse_seen_free(&server.seen)
+}
+
+// A listener shut down after its WebSocket session ends on its own, and its
+// owner destroys it: everything it took from its allocator comes back.
+@(test)
+ws_h3_listener_ended_by_shutdown_is_destroyed :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	allocator := runtime.heap_allocator()
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	r: async.Runtime
+	wse_h3_runtime(&r)
+	server := new(WSE_H3_Server, allocator)
+	defer free(server, allocator)
+	server.config = {max_frame_bytes = WSE_FRAME}
+	server.shut = true
+	server.allocator = mem.tracking_allocator(&track)
+	client := new(WSE_H3_Client, allocator)
+	defer free(client, allocator)
+	client.config = {max_frame_bytes = WSE_FRAME, events = wse_client_events(&client.seen)}
+	client.seen.close_after = 3
+	client.script = true
+	client.size = WSE_BIG
+	wse_h3_run(t, &r, server, client)
+
+	testing.expectf(t, client.error == nil, "the client ran: %v", client.error)
+	testing.expectf(t, len(track.allocation_map) == 0, "the listener left %d allocations", len(track.allocation_map))
 	wse_seen_free(&client.seen)
 	wse_seen_free(&server.seen)
 }
