@@ -31,6 +31,8 @@ TCP_Test_Stream :: struct {
 	fragment, max_write:             int,
 	read_error, write_error:         net.Network_Error,
 	close_calls:                     int,
+	// Reads submitted.
+	reads:                           int,
 	// The server's certificates, which the connection borrows.
 	certificates:                    [1]^Certificate,
 }
@@ -186,6 +188,7 @@ tcp_test_submit :: proc(
 	switch kind {
 	case .Read:
 		assert(s.read == nil)
+		s.reads += 1
 		s.read, s.destination, s.read_deadline = op, buffer, deadline
 		tcp_test_wake(s)
 	case .Write:
@@ -784,12 +787,7 @@ server_async_peer_records_past_the_rekey_bound_are_accepted :: proc(t: ^testing.
 	tcp_test_run(&stream)
 	testing.expect_value(t, r.calls, 1)
 	testing.expect_value(t, r.error, nil)
-	testing.expect_value(t, string(buffer[:r.count]), "\x01\x02")
-	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
-	tcp_test_run(&stream)
-	testing.expect_value(t, r.calls, 2)
-	testing.expect_value(t, r.error, nil)
-	testing.expect_value(t, string(buffer[:r.count]), "\x03\x04")
+	testing.expect_value(t, string(buffer[:r.count]), "\x01\x02\x03\x04")
 	testing.expect_value(t, server_async_keys(&s).read.seq, AEAD_REKEY_SEQ[.AES_GCM_128] + 1)
 	tcp_test_close(t, &s, &stream, &a)
 }
@@ -2410,5 +2408,48 @@ server_async_batch_stops_at_the_rekey_bound :: proc(t: ^testing.T) {
 	tcp_test_run(&stream)
 	testing.expect_value(t, again.error, nil)
 	testing.expect_value(t, again.count, 10)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// The records that came together are read at once: one transport read takes
+// what the socket holds, and one read of the connection returns the
+// plaintext of every whole record among it that fits, as rustls' reader
+// decrypts every whole record it holds. A record cut short waits for its
+// rest.
+@(test)
+server_async_reads_the_records_that_came_together_at_once :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	before := stream.reads
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [64]u8
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{1, 2})
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{3, 4, 5})
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{6})
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, nil)
+	testing.expect_value(t, string(buffer[:r.count]), "\x01\x02\x03\x04\x05\x06")
+	testing.expect_value(t, stream.reads - before, 1)
+
+	// A short read stops at what fits; the rest comes with the next one.
+	small: [2]u8
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{7, 8})
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{9})
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, small[:]), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, string(small[:r.count]), "\x07\x08")
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, small[:]), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, string(small[:r.count]), "\x09")
 	tcp_test_close(t, &s, &stream, &a)
 }
