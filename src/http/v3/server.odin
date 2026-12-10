@@ -3600,7 +3600,7 @@ listener_next_due :: proc(s: ^Server) -> (due: i64, armed, write: bool) {
 		}
 
 		left := duration_us(time.diff(wall, at))
-		note(earliest, now + max(left, 0))
+		note(earliest, now + left)
 	}
 
 	for c in s.peers {
@@ -3933,7 +3933,7 @@ live_next_due :: proc(p: ^Live, now: i64) -> i64 {
 	   p.config.max_connection_duration > 0 &&
 	   p.admitted_at != (time.Time{}) {
 		left := p.config.max_connection_duration - time.diff(p.admitted_at, quic.turn_clock_wall())
-		due = min(due, now + max(duration_us(left), 0))
+		due = min(due, now + duration_us(left))
 	}
 
 	if p.config.request_phases.enabled {
@@ -3966,7 +3966,7 @@ live_held_due :: proc(p: ^Live, now: i64) -> i64 {
 	wall := quic.turn_clock_wall()
 
 	at :: proc(now: i64, wall, deadline: time.Time) -> i64 {
-		return now + max(duration_us(time.diff(wall, deadline)), 0)
+		return now + duration_us(time.diff(wall, deadline))
 	}
 
 	for &slot in p.in_streams {

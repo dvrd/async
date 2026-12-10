@@ -1097,7 +1097,7 @@ h3_live_held_due_counts_every_held_timer :: proc(t: ^testing.T) {
 	slot.cancel_pending = false
 
 	slot.request.deadline = time.time_add(time.now(), -time.Second)
-	testing.expect_value(t, live_held_due(p, now), now)
+	testing.expectf(t, live_held_due(p, now) <= now - 999_000, "a passed deadline keeps its time: %d", live_held_due(p, now) - now)
 	p.config.request_phases.enabled = true
 	testing.expect_value(t, live_held_due(p, now), tick)
 	p.config.request_phases.enabled = false
@@ -1421,4 +1421,52 @@ h3_wall_clock_deadlines_are_rounded_up_to_the_microsecond :: proc(t: ^testing.T)
 	p.config.max_connection_duration = away
 	p.admitted_at = wall
 	testing.expect_value(t, live_next_due(p, now), now + 300_001)
+}
+
+// A wall-clock deadline already passed is due at its own time, not at the
+// moment it is asked about: asked again a millisecond later, the listener
+// reports the same due time, so h3_server_resume sees a timer left due rather
+// than one that moves on each resume.
+@(test)
+h3_passed_wall_clock_deadline_keeps_its_due_time :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	outer_tick, outer_wall := quic.turn_begin()
+	defer quic.turn_end(outer_tick, outer_wall)
+	wall := quic.turn_clock_wall()
+	start := time.Tick{ _nsec = 5 * i64(time.Second) }
+	quic.turn_end(start, wall)
+	now := transport_now_us()
+
+	ts := test_server_open()
+	defer test_server_close(ts)
+	s := &ts.server
+	s.have_socket = true
+	p := new(Live)
+	defer free(p)
+	defer {
+		for &slot in p.in_streams {
+			live_slot_free(p, &slot)
+		}
+	}
+	p.config = s.config
+	p.config.request_idle_timeout = -1
+	p.adopted = true
+	p.complete = true
+	p.transport.initialized = true
+	p.transport.phase = .Established
+	slot := live_in_stream(p, 0)
+	slot.opened = true
+	slot.request.deadline = time.time_add(wall, -300 * time.Millisecond)
+	testing.expect_value(t, live_held_due(p, now), now - 300_000)
+
+	ts.peers[0] = &p.conn
+	defer ts.peers[0] = nil
+	due, armed, _ := listener_next_due(s)
+	testing.expect(t, armed)
+	testing.expect_value(t, due, now - 300_000)
+
+	quic.turn_end(time.tick_add(start, time.Millisecond), time.time_add(wall, time.Millisecond))
+	due, armed, _ = listener_next_due(s)
+	testing.expect_value(t, due, now - 300_000)
+	live_release(p, slot, .Completed)
 }
