@@ -1630,14 +1630,18 @@ server_async_record_consumed :: proc(s: ^Server_Async_Conn, keep_plain := false,
 	}
 }
 
+// The plaintext was read. release gives _rx_plain back unless a whole record
+// was read ahead, which opens into it next: it is kept for that one rather
+// than given back and taken again. Otherwise, or when kept, it is zeroed
+// where a record was opened into it.
 server_async_plain_consumed :: proc(s: ^Server_Async_Conn, release := false) {
-	if release {
+	if release && !server_async_ahead_complete(s) {
 		server_async_record_give(s, &s._rx_plain, s._plain_dirty)
-		s._plain_dirty = 0
-	} else if len(s._rx_plain) > 0 {
-		crypto.zero_explicit(raw_data(s._rx_plain), len(s._rx_plain))
+	} else if s._plain_dirty > 0 && len(s._rx_plain) > 0 {
+		crypto.zero_explicit(raw_data(s._rx_plain), min(s._plain_dirty, len(s._rx_plain)))
 	}
 
+	s._plain_dirty = 0
 	s._plain_at, s._plain_size = 0, 0
 }
 

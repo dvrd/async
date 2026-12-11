@@ -2531,6 +2531,37 @@ server_async_idle_read_holds_no_record_buffer :: proc(t: ^testing.T) {
 	tcp_test_close(t, &s, &stream, &a)
 }
 
+// Records that came in one read are opened into one plaintext buffer, kept
+// from one to the next rather than given back and taken again for each: the
+// read takes its ciphertext buffer and its plaintext buffer once.
+@(test)
+server_async_read_ahead_keeps_the_plaintext_buffer :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit {
+		backing = context.allocator,
+	}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store)
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [16]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_run(&stream)
+	attempts := s._stats.allocation_attempts
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{1, 2})
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{3})
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{4, 5, 6})
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, string(buffer[:r.count]), "\x01\x02\x03\x04\x05\x06")
+	testing.expect_value(t, s._stats.allocation_attempts - attempts, 2)
+	testing.expect_value(t, len(s._rx_plain), 0)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
 // Reading ahead takes no buffer beyond the ones a record always took (its
 // ciphertext and its plaintext): a max_owned_bytes that fits exactly those
 // still serves two records that came in one read.
