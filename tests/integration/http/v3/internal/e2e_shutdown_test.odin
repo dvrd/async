@@ -681,3 +681,56 @@ e2e_server_closes_a_pto_after_an_unacknowledged_second_goaway :: proc(t: ^testin
 		testing.expectf(t, waited >= watch.second_pto * 9 / 10, "the close came %v after the second GOAWAY, its PTO %v", waited, watch.second_pto)
 	}
 }
+
+// A draining pool's lane sends its CONNECTION_CLOSE in the pool_maintain call
+// that starts the close, as the server's connection does; it used to go out
+// only at the next call.
+@(test)
+e2e_client_sends_its_close_in_the_call_that_starts_it :: proc(t: ^testing.T) {
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	result := new(Client_Result)
+	defer free(result)
+	e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
+
+	if !testing.expectf(t, result.error == .None, "warm-up: %v", result.error) {
+		return
+	}
+
+	pool_drain(pool)
+	unsent := 0
+	closed := false
+	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+
+	for !closed && time.diff(time.now(), until) > 0 {
+		_ = pool_maintain(pool, time.time_add(time.now(), 50 * time.Millisecond))
+
+		for slot in pool.slots {
+			c := slot.client
+
+			if c == nil || !c.shutdown.close_started {
+				continue
+			}
+
+			closed = true
+
+			if !c.dead && c.transport.phase == .Established && c.pending_output.n == 0 {
+				unsent += 1
+			}
+		}
+
+		time.sleep(2 * time.Millisecond)
+	}
+
+	testing.expect(t, closed, "the lane began its close")
+	testing.expectf(t, unsent == 0, "%d pool_maintain calls ended with the close started and not sent", unsent)
+}

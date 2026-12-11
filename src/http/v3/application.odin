@@ -4227,38 +4227,8 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 		}
 
 		if c.shutdown.close_started {
-			if !udp_flush(c.socket, &c.pending_output) {
-				return .Network
-			}
-
-			if c.pending_output.n == 0 &&
-			   c.transport.phase != .Draining &&
-			   c.transport.phase != .Closed {
-				packet: [quic.CONNECTION_MAX_DATAGRAM]u8
-				n, to, e := application_pump(
-					&c.transport,
-					c.migration_ready,
-					c.peer,
-					transport_now_us(),
-					packet[:],
-				)
-
-				if n > 0 {
-					if !udp_submit(
-						c.socket,
-						&c.pending_output,
-						packet[:n],
-						to,
-						quic.output_ecn(&c.transport),
-						&c.transport,
-					) {
-						return .Network
-					}
-				}
-
-				if e != .None && e != .Closed && !transport_output_wait(e) {
-					return .Protocol
-				}
+			if e := client_close_send(c); e != .None {
+				return e
 			}
 
 			continue
@@ -4308,9 +4278,56 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 					u64(Error_Code.H3_No_Error),
 				) == .None {
 					c.shutdown.close_started = true
+
+					// The CONNECTION_CLOSE goes now, not at the next
+					// pool_maintain, as the server's does
+					// (live_send_application).
+					if e := client_close_send(c); e != .None {
+						return e
+					}
 				}
 			}
 		}
+	}
+
+	return .None
+}
+
+// Sends a draining lane's CONNECTION_CLOSE: what the socket held back first,
+// then the close itself while the transport has not sent it.
+client_close_send :: proc(c: ^Client) -> Client_Error {
+	if !udp_flush(c.socket, &c.pending_output) {
+		return .Network
+	}
+
+	if c.pending_output.n > 0 { return .None }
+	if c.transport.phase == .Draining { return .None }
+	if c.transport.phase == .Closed { return .None }
+
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	n, to, e := application_pump(
+		&c.transport,
+		c.migration_ready,
+		c.peer,
+		transport_now_us(),
+		packet[:],
+	)
+
+	if n > 0 {
+		if !udp_submit(
+			c.socket,
+			&c.pending_output,
+			packet[:n],
+			to,
+			quic.output_ecn(&c.transport),
+			&c.transport,
+		) {
+			return .Network
+		}
+	}
+
+	if e != .None && e != .Closed && !transport_output_wait(e) {
+		return .Protocol
 	}
 
 	return .None
