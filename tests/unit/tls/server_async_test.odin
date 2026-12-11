@@ -2490,9 +2490,10 @@ server_async_data_before_a_fatal_alert_reaches_the_reader :: proc(t: ^testing.T)
 	tcp_test_close(t, &s, &stream, &a)
 }
 
-// A connection that waits for a record holds no record buffer: the header is
-// read alone, and the read ahead starts only once it came. A read that times
-// out leaves none held either.
+// A connection that waits for a record holds no record buffer: the
+// handshake's go back when it completes, the header is read alone, and the
+// read ahead starts only once it came. A read that times out leaves none held
+// either.
 @(test)
 server_async_idle_read_holds_no_record_buffer :: proc(t: ^testing.T) {
 	store := flight_test_store(t)
@@ -2504,6 +2505,10 @@ server_async_idle_read_holds_no_record_buffer :: proc(t: ^testing.T) {
 	}
 	s: Server_Async_Conn
 	tcp_test_establish(t, &s, &stream, &a, store)
+	held :: proc(s: ^Server_Async_Conn) -> int {
+		return len(s._rx_wire) + len(s._rx_plain) + len(s._tx_wire)
+	}
+	testing.expect_value(t, held(&s), 0)
 	live := s._stats.live_bytes
 
 	r: TCP_Test_Result
@@ -2512,6 +2517,7 @@ server_async_idle_read_holds_no_record_buffer :: proc(t: ^testing.T) {
 	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
 	tcp_test_run(&stream)
 	testing.expect_value(t, r.calls, 0)
+	testing.expect_value(t, held(&s), 0)
 	testing.expect_value(t, s._stats.live_bytes, live)
 
 	stream.read_error = net.TCP_Recv_Error.Timeout
@@ -2519,6 +2525,7 @@ server_async_idle_read_holds_no_record_buffer :: proc(t: ^testing.T) {
 	tcp_test_run(&stream)
 	testing.expect_value(t, r.calls, 1)
 	testing.expect_value(t, r.error, net.Network_Error(net.TCP_Recv_Error.Timeout))
+	testing.expect_value(t, held(&s), 0)
 	testing.expect_value(t, s._stats.live_bytes, live)
 	stream.read_error = {}
 	tcp_test_close(t, &s, &stream, &a)

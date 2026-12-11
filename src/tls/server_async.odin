@@ -1225,6 +1225,7 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 
 			server_async_application_install(s, .Read)
 			_ = engine_server_handshake_destroy(&s._engine)
+			server_async_handshake_buffers_give(s)
 			s._phase = .Established
 			s._ccs_allowed = false
 			s._early_skip = false
@@ -1345,6 +1346,29 @@ server_async_handshake_drive :: proc(s: ^Server_Async_Conn) {
 	}
 
 	server_async_queue(s) // Bound one pump's in-memory work without losing progress.
+}
+
+// Gives back the record buffers the handshake used, as an established
+// connection holds them only while it uses them: a connection that completes
+// its handshake and then idles (a browser's preconnect, or a client that
+// never sends) would otherwise keep about 50 KiB until its first record or
+// write. _rx_wire stays while it holds octets read past the client's Finished
+// (the next records), _rx_plain while it holds plaintext not yet read, and
+// _tx_wire while a write is in flight. Each was zeroed when its record was
+// consumed or sent; _rx_plain is zeroed again where a record was opened.
+server_async_handshake_buffers_give :: proc(s: ^Server_Async_Conn) {
+	if s._rx_used == 0 && s._rx_expected == 0 {
+		server_async_record_give(s, &s._rx_wire, 0)
+	}
+
+	if s._plain_size == 0 {
+		server_async_record_give(s, &s._rx_plain, s._plain_dirty)
+		s._plain_dirty = 0
+	}
+
+	if s._tx_kind == .None {
+		server_async_record_give(s, &s._tx_wire, 0)
+	}
 }
 
 // Drops the received record as skipped 0-RTT data. Past
