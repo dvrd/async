@@ -596,6 +596,7 @@ h1_request_arenas_follow_the_request_limits :: proc(t: ^testing.T) {
 	defer budget.release_scope(&root)
 	for limits in ([2]Budget_Limits{{}, {bytes = 8192, streams = 1, jobs = 1}}) {
 		c: H1_Server
+		c._self = &c
 		c._config.request_limits = limits
 		c._backing = context.allocator
 		assert(h1_server_open_connection(&c._tree, root, {}) == .None)
@@ -652,6 +653,7 @@ h1_request_allocator_opens_once_for_racing_threads :: proc(t: ^testing.T) {
 	defer budget.release_scope(&root)
 	for limits in ([2]Budget_Limits{{}, {bytes = 8192, streams = 1, jobs = 1}}) {
 		c: H1_Server
+		c._self = &c
 		c._config.request_limits = limits
 		c._backing = context.allocator
 		assert(h1_server_open_connection(&c._tree, root, {}) == .None)
@@ -697,6 +699,7 @@ h1_request_allocator_after_the_request_refuses_and_opens_nothing :: proc(t: ^tes
 	assert(created == .None)
 	defer budget.release_scope(&root)
 	c: H1_Server
+	c._self = &c
 	c._backing = context.allocator
 	assert(h1_server_open_connection(&c._tree, root, {}) == .None)
 	assert(h1_arena_begin(&c) == nil)
@@ -714,4 +717,40 @@ h1_request_allocator_after_the_request_refuses_and_opens_nothing :: proc(t: ^tes
 	c._request_live, c._request_allocator = false, {}
 	budget.scope_tree_close_operation(&c._tree)
 	h1_server_free(&c)
+}
+
+// A call racing h1_server_destroy goes through the gate: once it is closed,
+// the call opens nothing, even for a request that was in progress.
+@(test)
+h1_request_allocator_refuses_once_the_gate_is_closed :: proc(t: ^testing.T) {
+	root, created := budget.create_root({bytes = 1 << 20, streams = 64, jobs = 64})
+	assert(created == .None)
+	defer budget.release_scope(&root)
+	c: H1_Server
+	c._self = &c
+	c._backing = context.allocator
+	assert(h1_server_open_connection(&c._tree, root, {}) == .None)
+	assert(h1_arena_begin(&c) == nil)
+	assert(h1_request_arena(&c) == .None)
+	c._request_live = true
+	any_thread_close(&c._gate)
+	allocator := h1_request_allocator(&c)
+	testing.expect(t, !budget.is_managed_allocator(allocator))
+	testing.expect_value(t, c._tree.binding._state, nil)
+	h1_arena_end(&c)
+	c._request_live = false
+	h1_server_free(&c)
+}
+
+// The refusing allocator gave nothing: freeing anything but nil through it
+// is an error, not a silent leak.
+@(test)
+h1_refusing_allocator_reports_a_foreign_free :: proc(t: ^testing.T) {
+	refusing := h1_refusing_allocator()
+	_, refused := mem.alloc(8, allocator = refusing)
+	testing.expect_value(t, refused, mem.Allocator_Error.Out_Of_Memory)
+	testing.expect_value(t, mem.free(nil, refusing), nil)
+	other, _ := mem.alloc(8)
+	defer mem.free(other)
+	testing.expect_value(t, mem.free(other, refusing), mem.Allocator_Error.Invalid_Pointer)
 }

@@ -1065,9 +1065,14 @@ request_body_read :: proc(r: ^Server_Request, buffer: []u8) -> (int, Error) {
 	return 0, .Not_Initialized
 }
 
-// Allocates the handler's per-request memory: HTTP/1.1's request scope,
-// HTTP/2's stream scope, HTTP/3's listener allocator (uncharged). The handler
-// frees what it allocates before it returns .Done.
+// Allocates the handler's per-request memory: HTTP/1.1's request scope
+// (h1_request_allocator), HTTP/2's stream scope, HTTP/3's listener allocator
+// (uncharged). Allocate through it only while the request is in progress,
+// before the handler's final .Done, from any thread; what it gave stays valid
+// until freed, and may be freed through it from any thread at any time. An
+// allocator kept past its request is not the next request's: allocating
+// through it then breaks the rule (test and debug builds stop it). The
+// handler frees what it allocates before it returns .Done.
 request_allocator :: proc(r: ^Server_Request) -> mem.Allocator {
 	if r == nil {
 		return {}

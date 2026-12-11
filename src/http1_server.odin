@@ -1484,9 +1484,6 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	}
 
 	c._headers = headers
-	sync.lock(&c._request_mu)
-	c._request_live = true
-	sync.unlock(&c._request_mu)
 	head, status := v1.request_head_decode_framed(raw, headers, true)
 
 	if status == .None && c._config.max_header_value_bytes > 0 {
@@ -1544,6 +1541,10 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	}
 
 	c._at = length
+	// The request is set: from here h1_request_allocator may open its Binding.
+	sync.lock(&c._request_mu)
+	c._request_live = true
+	sync.unlock(&c._request_mu)
 	c._body_done = false
 
 	switch {
@@ -2438,16 +2439,31 @@ h1_request_arena :: proc(c: ^H1_Server) -> budget.Scope_Error {
 // The request's allocator, for the handler's per-request memory: the
 // request's Binding on its operation scope (the connection's scope for zero
 // request_limits), or the connection's backing allocator when unmanaged.
-// Thread-safe; memory from it stays valid until freed, after the request
-// too. The Binding is opened on the first call of the request, so a request
-// whose handler never asks costs none. When the budget refuses to open it,
-// the allocator refuses every allocation and the refusal is the
-// connection's budget failure (h1_server_failure). Safe from any thread
-// while the request is in progress: the first call opens the Binding once,
-// and every caller gets the same allocator. After the request ended it
-// returns an allocator that refuses every allocation, and leaves the
-// connection's scopes alone.
+// - Allocate through it only while the request is in progress, before the
+//   handler's final .Done; from any thread. The first call opens the Binding
+//   once, so a request whose handler never asks costs none, and every caller
+//   gets the same allocator.
+// - Memory it gave stays valid until freed, and may be freed through it from
+//   any thread at any time, after the request too: each allocation holds its
+//   Binding.
+// - Allocating through it after the request ended breaks that rule: the
+//   Binding is closed (test and debug builds stop it with ensure), and an
+//   allocator kept from one request is not the next request's. A call after
+//   the request ended, or after h1_server_destroy, returns an allocator
+//   that refuses every allocation and leaves the connection's scopes alone.
+// When the budget refuses to open the Binding, the allocator refuses every
+// allocation and the refusal is the connection's budget failure
+// (h1_server_failure).
 h1_request_allocator :: proc(c: ^H1_Server) -> mem.Allocator {
+	if c == nil || !any_thread_enter(&c._gate) {
+		return h1_refusing_allocator()
+	}
+
+	defer any_thread_leave(&c._gate)
+	if c._self != c {
+		return h1_refusing_allocator()
+	}
+
 	sync.lock(&c._request_mu)
 	defer sync.unlock(&c._request_mu)
 	if !c._request_live {
@@ -2481,7 +2497,9 @@ h1_request_allocator :: proc(c: ^H1_Server) -> mem.Allocator {
 	return allocator
 }
 
-// An allocator that refuses every allocation with .Out_Of_Memory.
+// An allocator that refuses every allocation with .Out_Of_Memory. It gave
+// nothing, so a free of anything but nil is .Invalid_Pointer: free through
+// the allocator that made the memory.
 h1_refusing_allocator :: proc() -> mem.Allocator {
 	return { h1_refusing_allocator_proc, nil }
 }
@@ -2498,7 +2516,9 @@ h1_refusing_allocator_proc :: proc(
 	mem.Allocator_Error,
 ) {
 	#partial switch mode {
-	case .Free, .Free_All:
+	case .Free:
+		return nil, nil if old_memory == nil else .Invalid_Pointer
+	case .Free_All:
 		return nil, nil
 	case .Query_Features:
 		return nil, .Mode_Not_Implemented
