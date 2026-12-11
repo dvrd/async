@@ -2029,6 +2029,27 @@ h3_exchange_free :: proc(x: ^H3_Exchange) {
 	x^ = {}
 }
 
+// Moves the exchange's deadline to deadline: its lane's request bound, and
+// the bound of a lane it has yet to begin. The Client gives an attempt that
+// kept part of its deadline for TCP the rest once it can no longer fall back
+// (client_h3_extend).
+h3_exchange_deadline :: proc(x: ^H3_Exchange, deadline: Deadline) {
+	if h3_exchange_check(x) != nil {
+		return
+	}
+
+	x._target.deadline = deadline
+
+	if !x._begun {
+		return
+	}
+
+	p := x._pool
+	sync.lock(&p._mutex)
+	http3.pool_exchange_deadline(&x._px, deadline_to_time(x._runtime, deadline))
+	sync.unlock(&p._mutex)
+}
+
 // Copies the response head out of the lane, and sets up decoding.
 h3_exchange_on_head :: proc(x: ^H3_Exchange, c: ^http3.Client, status: int) {
 	headers, storage, ok := h3_lane_fields(c, http3.client_response_field, x._allocator)

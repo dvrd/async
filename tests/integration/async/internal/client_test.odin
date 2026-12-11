@@ -998,3 +998,158 @@ client_retries_a_request_http3_did_not_process :: proc(t: ^testing.T) {
 	thread.destroy(worker)
 	http3.listener_close(&server.listener)
 }
+
+// An HTTP/3 server on a thread of its own that takes every request and never
+// answers it.
+H3_Hold_Server :: struct {
+	listener: http3.Server,
+	stop:     bool,
+}
+
+H3_Whole_Run :: struct {
+	task:     Task,
+	client:   Client,
+	pool:     H3_Pool,
+	roots:    Cert_Pool,
+	port:     int,
+	begun:    bool,
+	url:      [64]u8,
+	request:  HTTP_Request,
+	x:        Client_Exchange,
+	// What was left of the lane's deadline, and of the caller's, once the
+	// request was on the wire.
+	left:     time.Duration,
+	whole:    time.Duration,
+	measured: bool,
+	error:    Error,
+	done:     sync.Sema,
+}
+
+H3_WHOLE_DEADLINE :: 60 * time.Second
+
+h3_whole_resume :: proc(data: rawptr) -> Resume_Result {
+	run := cast(^H3_Whole_Run)data
+	c := &run.client
+	if !run.begun {
+		run.begun = true
+		dial := Dial_Config {
+			host = "127.0.0.1",
+			port = run.port,
+			tls  = Dial_TLS{server_name = "synthetic.invalid", root_cas = &run.roots},
+		}
+		// HTTP/1.1 besides HTTP/3: the GET may fall back to TCP until it is on
+		// the wire, so its attempt begins with half the deadline.
+		assert(client_begin(c, &run.task, {dial = dial, protocols = {.HTTP1, .HTTP3}, h3_pool = &run.pool}) == nil)
+		run.request = {method = .GET, url = fmt.bprintf(run.url[:], "https://synthetic.invalid:%d/", run.port)}
+		config := Client_Exchange_Config {
+			deadline = deadline_after(run.task.runtime, H3_WHOLE_DEADLINE),
+		}
+		if error := client_exchange_begin(c, &run.x, &run.request, -1, config); error != nil {
+			run.error = error
+			_ = client_shutdown(c, {})
+			return client_resume(c)
+		}
+		_ = client_exchange_finish(&run.x)
+	}
+	if !run.measured && run.error == nil {
+		on_wire, _ := client_exchange_sent(&run.x)
+		if lane := run.x._h3._px.client; on_wire && lane != nil {
+			run.left = time.tick_diff(time.tick_now(), lane.deadline)
+			run.whole = time.Duration(run.x._deadline.at - deadline_after(run.task.runtime, 0).at)
+			run.measured = true
+			client_exchange_destroy(&run.x)
+			_ = client_shutdown(c, {})
+		} else if _, error := client_exchange_head(&run.x); error != .Pending {
+			run.error = error
+			client_exchange_destroy(&run.x)
+			_ = client_shutdown(c, {})
+		}
+	}
+
+	return client_resume(c)
+}
+
+// A GET that may fall back to TCP goes to HTTP/3 with half its deadline; once
+// it is on the wire it can no longer fall back, and its lane gets the whole
+// deadline, which bounds the exchange, body included (client_h3_extend). The
+// lane used to keep half, so a download running well over HTTP/3 failed at
+// half the caller's deadline.
+@(test)
+client_h3_attempt_gets_the_whole_deadline_once_on_the_wire :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store, loaded := certificate_from_pem(
+		#load("../tests/testdata/credentials/rsa2048-valid.pem"),
+		#load("../tests/testdata/credentials/rsa2048.pem"),
+		context.allocator,
+	)
+	testing.expectf(t, loaded == nil, "credentials: %v", loaded)
+	defer certificate_destroy(store)
+
+	server := new(H3_Hold_Server)
+	defer free(server)
+	server.listener.config = http3.listener_config_default()
+	server.listener.config.endpoint = {net.IP4_Loopback, 0}
+	server.listener.config.get_certificate = proc(hello: ^Client_Hello_Info, user: rawptr) -> ^Certificate {
+		return cast(^Certificate)user
+	}
+	server.listener.config.get_certificate_user = store
+	server.listener.config.on_request = proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.Server_Response) -> http3.Response_Status {
+		return .Pending
+	}
+	port, listening := http3.listener_listen(&server.listener)
+	testing.expect(t, listening, "the listener began")
+	if !listening {
+		return
+	}
+	worker := thread.create_and_start_with_poly_data(server, proc(s: ^H3_Hold_Server) {
+		for !sync.atomic_load(&s.stop) {
+			http3.listener_step(&s.listener)
+			thread.yield()
+		}
+	})
+
+	r: Runtime
+	assert(init(&r, {workers = 2, task_capacity = 8, io_capacity = 16}) == nil)
+	assert(start(&r) == nil)
+	run := new(H3_Whole_Run)
+	defer free(run)
+	run.port = port
+	if added, roots_error := cert_pool_parse(&run.roots, #load("../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	assert(h3_pool_init(&run.pool, {}) == nil)
+	run.task = {
+		data = run,
+		resume = h3_whole_resume,
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			return client_cancel(&(cast(^H3_Whole_Run)data).client)
+		},
+		on_done = proc(data: rawptr) {
+			run := cast(^H3_Whole_Run)data
+			client_destroy(&run.client)
+			sync.post(&run.done)
+		},
+	}
+	assert(spawn(&r, &run.task) == nil)
+	finished := sync.sema_wait_with_timeout(&run.done, 40 * time.Second)
+	testing.expect(t, finished, "the client finished")
+	if !finished {
+		_ = cancel(&r, &run.task)
+		_ = sync.sema_wait_with_timeout(&run.done, 5 * time.Second)
+	}
+	testing.expect_value(t, run.error, nil)
+	testing.expect(t, run.measured, "the request reached the wire")
+	// Half would leave the lane half of what the caller has left.
+	testing.expectf(t, run.left > run.whole * 3 / 4, "the lane's deadline once on the wire: %v left, the caller's %v", run.left, run.whole)
+
+	testing.expect_value(t, wait_idle(&r), nil)
+	shutdown(&r)
+	testing.expect_value(t, join(&r), nil)
+	testing.expect_value(t, destroy(&r), nil)
+	_ = h3_pool_destroy(&run.pool)
+	cert_pool_destroy(&run.roots)
+	sync.atomic_store(&server.stop, true)
+	thread.join(worker)
+	thread.destroy(worker)
+	http3.listener_close(&server.listener)
+}

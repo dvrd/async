@@ -27,8 +27,9 @@ package async
 //   request is a GET or HEAD without a body or trailers, it was not cancelled
 //   and its deadline has not passed, it is sent once more over TCP
 //   (client_fallback_allowed). Such a request gets half the remaining
-//   deadline for HTTP/3, and keeps the rest for TCP; any other gets the whole
-//   of it (client_h3_attempt_deadline).
+//   deadline for HTTP/3, and keeps the rest for TCP, until it can no longer
+//   fall back (client_h3_extend); any other gets the whole of it
+//   (client_h3_attempt_deadline).
 // - Retry (client_retry): a request whose caller pushed no body octet yet is
 //   sent once more on another connection when the server cannot have
 //   processed it: an idempotent request on a reused HTTP/1.1 connection that
@@ -282,6 +283,10 @@ Client_Exchange :: struct {
 	_deadline:       Deadline,
 	_tcp_deadline:   Deadline,
 	_head_bound:     bool,
+	// The HTTP/3 attempt keeps half of _deadline for a fallback to TCP
+	// (client_h3_attempt_deadline) until it can no longer fall back
+	// (client_h3_extend).
+	_h3_halved:      bool,
 	_conn:           ^Client_Connection,
 	_h1:             H1_Exchange,
 	_h2:             H2_Exchange,
@@ -426,6 +431,8 @@ client_resume :: proc(c: ^Client) -> Resume_Result {
 			changed = true
 			continue
 		}
+
+		client_h3_extend(c, x)
 
 		if x._state == .H3 && x._replay && x._error == nil {
 			if h3_exchange_finish(&x._h3) != .Pending {
@@ -1785,9 +1792,31 @@ client_h3_attempt_deadline :: proc(c: ^Client, x: ^Client_Exchange) -> Deadline 
 	return x._deadline
 }
 
+// The request's whole deadline for an HTTP/3 attempt that kept half of it
+// for TCP, once it can no longer fall back (its request reached the wire, or
+// the fallback rule refuses it otherwise): from then on the deadline the
+// caller passed bounds the exchange, body included, as client_exchange_begin
+// says. Without this a download running well over HTTP/3 failed at half that
+// deadline.
+client_h3_extend :: proc(c: ^Client, x: ^Client_Exchange) {
+	if x._state != .H3 || !x._h3_halved {
+		return
+	}
+
+	on_wire, _ := h3_exchange_sent(&x._h3)
+
+	if client_fallback_allowed(c, x, on_wire) {
+		return
+	}
+
+	x._h3_halved = false
+	h3_exchange_deadline(&x._h3, x._deadline)
+}
+
 client_h3_begin :: proc(c: ^Client, x: ^Client_Exchange) -> Error {
 	dial := c._config.dial
 	dial.deadline = client_h3_attempt_deadline(c, x)
+	x._h3_halved = x._deadline != {} && dial.deadline != x._deadline
 	if options, secure := dial.tls.?; secure {
 		options.next_protos = nil
 		dial.tls = options

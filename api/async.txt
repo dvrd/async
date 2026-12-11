@@ -3172,6 +3172,7 @@ internal	client_h1_wait	proc	proc(c: ^Client, x: ^Client_Exchange) -> Resume_Res
 internal	client_h3_attempt_deadline	proc	proc(c: ^Client, x: ^Client_Exchange) -> Deadline
 internal	client_h3_begin	proc	proc(c: ^Client, x: ^Client_Exchange) -> Error
 internal	client_h3_deadline	proc	proc(r: ^Runtime, deadline: Deadline) -> Deadline
+internal	client_h3_extend	proc	proc(c: ^Client, x: ^Client_Exchange)
 internal	client_h3_fallback	proc	proc(c: ^Client, x: ^Client_Exchange) -> bool
 internal	client_h3_retry	proc	proc(c: ^Client, x: ^Client_Exchange) -> bool
 internal	client_h3_retry_cause	proc	proc(x: ^Client_Exchange) -> bool
@@ -3631,6 +3632,7 @@ internal	h3_exchange_begin	proc	proc(p: ^H3_Pool, x: ^H3_Exchange, task: ^Task, 
 internal	h3_exchange_begin_failed	proc	proc(x: ^H3_Exchange, error: Error, failure: H3_Failure_Detail) -> Error
 internal	h3_exchange_cancel	proc	proc(x: ^H3_Exchange)
 internal	h3_exchange_check	proc	proc(x: ^H3_Exchange) -> Error
+internal	h3_exchange_deadline	proc	proc(x: ^H3_Exchange, deadline: Deadline)
 internal	h3_exchange_decode	proc	proc(x: ^H3_Exchange, buffer: []u8) -> (int, Error)
 internal	h3_exchange_destroy	proc	proc(x: ^H3_Exchange)
 internal	h3_exchange_detail	proc	proc(x: ^H3_Exchange, name: string) -> H3_Failure_Detail
