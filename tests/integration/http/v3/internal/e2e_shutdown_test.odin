@@ -665,3 +665,19 @@ e2e_server_writes_its_first_goaway_in_the_step_it_begins :: proc(t: ^testing.T) 
 		testing.expectf(t, watch.unwritten == 0, "%d listener steps ended with a GOAWAY queued and not written", watch.unwritten)
 	}
 }
+
+// A client that acknowledges nothing (its datagram with the second GOAWAY
+// lost, or it no longer reads) gets the close one PTO after that GOAWAY, not
+// with it: a client that sees the close with only the first GOAWAY cannot
+// tell which of its requests went unprocessed (RFC 9114 section 5.2). The
+// close used to follow the second GOAWAY in the same batch.
+@(test)
+e2e_server_closes_a_pto_after_an_unacknowledged_second_goaway :: proc(t: ^testing.T) {
+	watch, closed := e2e_close_run(t, .Hook, false)
+
+	if closed {
+		testing.expect(t, watch.second_at != {}, "the second GOAWAY went out")
+		waited := time.tick_diff(watch.second_at, watch.closed_at)
+		testing.expectf(t, waited >= watch.second_pto * 9 / 10, "the close came %v after the second GOAWAY, its PTO %v", waited, watch.second_pto)
+	}
+}

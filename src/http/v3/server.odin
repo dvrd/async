@@ -3681,6 +3681,12 @@ listener_next_due :: proc(s: ^Server) -> (due: i64, armed, write: bool) {
 			note(&earliest, transport_us(p.shutdown.final_at))
 		}
 
+		// The close after it, when the peer has not acknowledged it
+		// (live_close_due).
+		if p.draining && !p.shutdown.close_started {
+			note(&earliest, transport_us(p.shutdown.close_at))
+		}
+
 		if p.adopted &&
 		   !p.duration_closing &&
 		   p.config.max_connection_duration > 0 &&

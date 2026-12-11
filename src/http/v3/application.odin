@@ -1850,8 +1850,9 @@ live_send_application :: proc(s: ^Live) {
 
 	live_pump_application(s)
 
-	// Sending the second GOAWAY may have made the close due, which the pass
-	// judged before it sent: it starts now, for the same reason.
+	// The peer's acknowledgment of the second GOAWAY, or its PTO having
+	// passed, may have made the close due after the pass judged it: it starts
+	// now, for the same reason.
 	if !s.dead && live_close_due(s) {
 		if quic.close_with_application_error(&s.transport, u64(Error_Code.H3_No_Error)) == .None {
 			s.shutdown.close_started = true
@@ -3704,6 +3705,10 @@ Goaway_State :: struct {
 	// Server: when the GOAWAY with the real boundary follows the first one
 	// (transport_now milliseconds; live_goaway_tick).
 	final_at:                                i64,
+	// Server: when the close may follow the second GOAWAY although the peer
+	// has not acknowledged it, one PTO after it was queued (transport_now
+	// milliseconds; live_close_due).
+	close_at:                                i64,
 }
 
 GOAWAY_SERVER_MAX :: MAX_VARINT - 3
@@ -3858,6 +3863,8 @@ live_goaway_tick :: proc(s: ^Live, now: i64) -> bool {
 		live_die(s, "goaway", queued, error_code(queued, scope))
 		return false
 	}
+
+	s.shutdown.close_at = now + transport_ms(quic.recovery_base_pto(&s.transport.model))
 
 	return true
 }
@@ -4355,9 +4362,17 @@ live_close_due :: proc(s: ^Live) -> bool {
 
 	for &b in s.transport.bufs {
 		// The control stream's last frame is the second GOAWAY, sent a PTO
-		// after the first: a client whose requests are all answered may no
-		// longer read, so its acknowledgment is not awaited once it is sent.
-		if b.used && b.id == s.control.id && b.sent >= b.n && !b.fin {
+		// after the first. The close waits for its acknowledgment, so that a
+		// client whose datagram with it was lost does not see the close with
+		// only the first GOAWAY and cannot tell which requests went
+		// unprocessed; but a client whose requests are all answered may no
+		// longer read, so it waits one PTO from when the GOAWAY was queued at
+		// most (close_at, which listener_next_due names).
+		if b.used &&
+		   b.id == s.control.id &&
+		   b.sent >= b.n &&
+		   !b.fin &&
+		   transport_now() >= s.shutdown.close_at {
 			continue
 		}
 
