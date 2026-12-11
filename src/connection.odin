@@ -94,7 +94,9 @@ Connection_Transport :: struct {
 Connection_Readable_Wait :: struct {
 	done:     proc(user: rawptr, error: net.Network_Error),
 	user:     rawptr,
-	deadline: time.Tick,
+	// On the runtime's clock, as an operation's (connection_monotonic_deadline);
+	// zero is none.
+	deadline: i64,
 	active:   bool,
 }
 
@@ -120,7 +122,18 @@ connection_wait_readable :: proc(
 		return net.Connection_Error.Closed
 	}
 
-	s._readable = { done = done, user = user, deadline = deadline, active = true }
+	sample := Connection_Clock_Sample {
+		at = rt.deadline_after(s._executor._runtime, 0).at,
+	}
+
+	sample.tick = rt.clock_tick()
+	s._readable = {
+		done     = done,
+		user     = user,
+		deadline = connection_monotonic_deadline(s._executor, deadline, sample),
+		active   = true,
+	}
+
 	return nil
 }
 
@@ -140,8 +153,8 @@ connection_readable_progress :: proc(s: ^Connection_Transport) {
 
 	error: net.Network_Error
 	expired :=
-		wait.deadline != {} &&
-		time.tick_diff(wait.deadline, time.tick_now()) >= 0
+		wait.deadline > 0 &&
+		rt.deadline_after(s._executor._runtime, 0).at >= wait.deadline
 
 	if expired {
 		error = net.TCP_Recv_Error.Timeout
@@ -942,7 +955,9 @@ connection_local_work :: proc(e: ^Connection_Executor) -> bool {
 }
 
 connection_suspend :: proc(s: ^Connection_Transport) -> rt.Resume_Result {
-	read := s._read.op != nil && !s._read.done
+	// A readability wait is a read interest too: a write blocked meanwhile
+	// must not hide the peer's next record.
+	read := (s._read.op != nil && !s._read.done) || s._readable.active
 	write := s._write.op != nil && !s._write.done
 
 	if !read && !write {
@@ -951,8 +966,13 @@ connection_suspend :: proc(s: ^Connection_Transport) -> rt.Resume_Result {
 
 	deadline := i64(0)
 
-	if read {
+	if s._read.op != nil && !s._read.done {
 		deadline = s._read.deadline
+	}
+
+	if s._readable.active && s._readable.deadline > 0 &&
+	   (deadline == 0 || s._readable.deadline < deadline) {
+		deadline = s._readable.deadline
 	}
 
 	if write && s._write.deadline > 0 && (deadline == 0 || s._write.deadline < deadline) {

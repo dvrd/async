@@ -738,3 +738,169 @@ an_input_first_read_past_its_deadline_takes_what_the_socket_holds :: proc(t: ^te
 	read = late_read_run(t, false, true)
 	testing.expectf(t, read.err == net.TCP_Recv_Error.Timeout, "without input first the deadline wins: %v", read)
 }
+
+// A readability wait (connection_wait_readable) beside a write the socket
+// holds back, or alone with a deadline.
+READABLE_HELD_BYTES :: 2 << 20
+Readable_Probe :: struct {
+	task:          rt.Task,
+	loop:          Connection_Executor,
+	backend:       Connection_Transport,
+	socket:        rt.Socket,
+	write_op:      net.Async_Operation,
+	close_op:      net.Async_Operation,
+	output:        []u8,
+	// The wait's deadline after its start; zero for none. With write: a
+	// large write goes out first and waits on the peer.
+	deadline:      time.Duration,
+	write:         bool,
+	began:         bool,
+	readable:      bool,
+	readable_error: net.Network_Error,
+	// When the wait began and ended, and whether the write was done then.
+	waited_at, readable_at: time.Tick,
+	write_done_at_readable: bool,
+	write_done, closing, closed: bool,
+	finished:      sync.Sema,
+}
+
+readable_probe_done :: proc(user: rawptr, error: net.Network_Error) {
+	s := cast(^Readable_Probe)user
+	s.readable, s.readable_error = true, error
+	s.readable_at = time.tick_now()
+	s.write_done_at_readable = s.write_done
+}
+
+readable_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
+	s := cast(^Readable_Probe)p
+	r := s.task.runtime
+	if !s.began {
+		s.began = true
+		assert(connection_init_executor(&s.loop, r, &s.task) == nil)
+		assert(connection_init_transport(&s.backend, &s.loop, s.socket) == nil)
+		s.write_op = {
+			callback = proc(op: ^net.Async_Operation) {
+				(cast(^Readable_Probe)op.user_data).write_done = true
+			},
+			user_data = s,
+		}
+		s.close_op = {
+			callback = proc(op: ^net.Async_Operation) {
+				(cast(^Readable_Probe)op.user_data).closed = true
+			},
+			user_data = s,
+		}
+		if s.write {
+			assert(net.async_write(connection_stream(&s.backend), &s.write_op, s.output) == nil)
+		}
+		deadline: time.Tick
+		if s.deadline > 0 {
+			deadline = time.tick_add(time.tick_now(), s.deadline)
+		}
+		s.waited_at = time.tick_now()
+		assert(connection_wait_readable(&s.backend, deadline, readable_probe_done, s) == nil)
+	}
+	if s.readable && (!s.write || s.write_done) && !s.closing {
+		s.closing = true
+		assert(net.async_close(connection_stream(&s.backend), &s.close_op) == nil)
+	}
+	result := connection_drive(&s.loop)
+	if s.closed {
+		return .Done
+	}
+	if s.readable && (!s.write || s.write_done) && !s.closing {
+		return .Yield
+	}
+
+	return result
+}
+
+readable_fixture :: proc(f: ^Linger_Fixture, s: ^Readable_Probe) {
+	assert(rt.init(&f.r, {workers = 1, task_capacity = 2, io_capacity = 2}) == nil)
+	listener, error := net.listen_tcp({net.IP4_Loopback, 0})
+	assert(error == nil)
+	endpoint, cause := net.bound_endpoint(listener)
+	assert(cause == .None)
+	client, dial_error := net.dial_tcp(endpoint)
+	assert(dial_error == nil)
+	accept_error: net.Accept_Error
+	f.peer, _, accept_error = net.accept_tcp(listener)
+	assert(accept_error == .None)
+	net.close(listener)
+	assert(net.set_option(f.peer, .Receive_Timeout, 10 * time.Second) == .None)
+	_ = net.set_option(client, .Send_Buffer_Size, 16 * 1024)
+	_ = net.set_option(f.peer, .Receive_Buffer_Size, 16 * 1024)
+	s.task = {
+		data      = s,
+		resume    = readable_probe_resume,
+		on_cancel = proc(_: rawptr) -> rt.Resume_Result {return .Done},
+		on_done   = proc(p: rawptr) {sync.post(&(cast(^Readable_Probe)p).finished)},
+	}
+	assert(rt.register(&f.r, &s.task) == nil)
+	adopted: rt.Error
+	s.socket, adopted = rt.adopt(&f.r, &s.task, client)
+	assert(adopted == nil)
+	assert(rt.start(&f.r) == nil)
+	assert(rt.wake(&f.r, &s.task))
+}
+
+// The peer's next octet ends a readability wait while a write waits on a full
+// send buffer: the wait is a read interest of its own, and the peer, which
+// reads only after it sent, would otherwise never be read.
+@(test)
+a_readable_wait_wakes_on_input_while_a_write_is_held_back :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	f := new(Linger_Fixture)
+	defer free(f)
+	s := new(Readable_Probe)
+	defer free(s)
+	s.write = true
+	// Enough to fill both small socket buffers; more only slows Linux's
+	// paced loopback.
+	s.output = make([]u8, READABLE_HELD_BYTES)
+	defer delete(s.output)
+	readable_fixture(f, s)
+	// The write fills the send buffer and waits on the peer, which reads
+	// nothing yet; once it stalls, no write readiness comes to wake the task.
+	time.sleep(500 * time.Millisecond)
+	testing.expect(t, !s.write_done)
+	sent, send_error := net.send_tcp(f.peer, transmute([]u8)string("x"))
+	testing.expect(t, send_error == nil && sent == 1, "the peer sent")
+	for _ in 0 ..< 200 {
+		if sync.atomic_load(&s.readable) do break
+		time.sleep(10 * time.Millisecond)
+	}
+	testing.expect(t, sync.atomic_load(&s.readable), "the wait ended on the peer's octet")
+	testing.expect_value(t, s.readable_error, nil)
+	testing.expect(t, !s.write_done_at_readable, "before the write drained")
+	// Now the peer reads, and the write goes out.
+	buffer: [64 * 1024]u8
+	received := 0
+	for received < READABLE_HELD_BYTES {
+		n, recv_error := net.recv_tcp(f.peer, buffer[:])
+		if recv_error != nil || n <= 0 do break
+		received += n
+	}
+	testing.expect_value(t, received, READABLE_HELD_BYTES)
+	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second), "the probe finished")
+	linger_fixture_end(t, f)
+}
+
+// A readability wait with a deadline on a socket that gets nothing ends at
+// its deadline: the deadline wakes the task.
+@(test)
+a_readable_wait_ends_at_its_deadline :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	f := new(Linger_Fixture)
+	defer free(f)
+	s := new(Readable_Probe)
+	defer free(s)
+	s.deadline = 200 * time.Millisecond
+	readable_fixture(f, s)
+	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second), "the probe finished")
+	testing.expect(t, s.readable)
+	testing.expect_value(t, s.readable_error, net.Network_Error(net.TCP_Recv_Error.Timeout))
+	waited := time.tick_diff(s.waited_at, s.readable_at)
+	testing.expectf(t, waited >= 200 * time.Millisecond && waited < 2 * time.Second, "ended after %v", waited)
+	linger_fixture_end(t, f)
+}

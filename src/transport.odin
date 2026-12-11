@@ -191,14 +191,6 @@ stream_drive :: proc(s: ^Stream) -> Error {
 	return error
 }
 
-// Reads at most len(buffer) bytes. .Pending means nothing is available yet:
-// call stream_wait and return .Waiting from the resume. .EOF means
-// the peer finished sending (for TLS, close_notify). A zero deadline is none.
-// The buffer is borrowed only during the call.
-//
-// After stream_connection the byte stream belongs to the returned connection
-// and this returns .Not_Initialized. A deadline of another runtime is
-// .Invalid_Config.
 // The TLS engine's read at once (tls_api.Server_Async_Try_Read): the
 // runtime's own socket read, so a short read drains the socket's readiness
 // and a would-block arms the wait the engine's asynchronous read then takes,
@@ -221,7 +213,7 @@ stream_tls_try_read :: proc(
 		return 0, .Unavailable, nil
 	}
 
-	return 0, .Failed, connection_translate(error, false)
+	return 0, .Failed, connection_translate_kept(&s._bridge.transport, error, false)
 }
 
 // The TLS engine's readability wait (tls_api.Server_Async_Try_Read): the
@@ -243,6 +235,14 @@ stream_tls_cancel_readable :: proc(user: rawptr) {
 	connection_cancel_readable(&s._bridge.transport)
 }
 
+// Reads at most len(buffer) bytes. .Pending means nothing is available yet:
+// call stream_wait and return .Waiting from the resume. .EOF means
+// the peer finished sending (for TLS, close_notify). A zero deadline is none.
+// The buffer is borrowed only during the call.
+//
+// After stream_connection the byte stream belongs to the returned connection
+// and this returns .Not_Initialized. A deadline of another runtime is
+// .Invalid_Config.
 stream_read :: proc(s: ^Stream, buffer: []u8, deadline: Deadline) -> (int, Error) {
 	if error := stream_io_check(s, deadline); error != nil {
 		return 0, error

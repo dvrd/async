@@ -1337,7 +1337,7 @@ internal	Connection_Operation.error	field	net.Network_Error
 internal	Connection_Readable_Wait	struct	struct
 internal	Connection_Readable_Wait.done	field	proc(user: rawptr, error: net.Network_Error)
 internal	Connection_Readable_Wait.user	field	rawptr
-internal	Connection_Readable_Wait.deadline	field	time.Tick
+internal	Connection_Readable_Wait.deadline	field	i64
 internal	Connection_Readable_Wait.active	field	bool
 internal	Connection_Transport	struct	struct
 internal	Connection_Transport.close_error	field	net.Network_Error

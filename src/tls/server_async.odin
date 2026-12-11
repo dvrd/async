@@ -962,6 +962,9 @@ engine_server_async_abandon :: proc(s: ^Server_Async_Conn) {
 	}
 
 	s._abandoned = true
+	// The transport's readability wait would call back into what cleanup
+	// frees.
+	server_async_cancel_wait(s)
 	server_async_cleanup(s)
 	closed := net.Network_Error(net.Connection_Error.Closed)
 
