@@ -1,6 +1,8 @@
 package async
 
 import "base:intrinsics"
+import "base:runtime"
+import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -57,6 +59,9 @@ H2S_Client :: struct {
 	// The stream whose DATA last ended it, and whether a PING was answered.
 	ended_on: u32,
 	pong:     bool,
+	// With keep, the DATA payloads read, in order.
+	keep:     bool,
+	payload:  [dynamic]u8,
 }
 
 // Reads once and walks the whole frames read.
@@ -85,6 +90,9 @@ h2s_read :: proc(c: ^H2S_Client) {
 		switch b[3] {
 		case 0:
 			c.data += length
+			if c.keep {
+				append(&c.payload, ..b[9:9 + length])
+			}
 			if b[4] & 1 != 0 {
 				c.ended = true
 				c.ended_on = u32(b[5]) << 24 | u32(b[6]) << 16 | u32(b[7]) << 8 | u32(b[8])
@@ -476,4 +484,141 @@ h2_server_writes_while_a_handler_keeps_yielding :: proc(t: ^testing.T) {
 	short := H2_SERVER_DEFAULT_LIMITS
 	short.control_frames = 8
 	h2s_yield_case(t, short)
+}
+
+// A body the size of no other allocation of the connection, within one
+// frame's payload.
+H2S_MOVED_BODY :: 12345
+
+H2S_Moved_Run :: struct {
+	r:        Runtime,
+	s:        Server,
+	task:     Task,
+	begin:    Error,
+	port:     int,
+	ready:    sync.Sema,
+	begun:    bool,
+	// Allocations the connection made for H2S_MOVED_BODY octets.
+	bodies:   int,
+	answered: bool,
+}
+
+h2s_moved_allocator_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	run := cast(^H2S_Moved_Run)data
+	// The server's load gauge puts a header of its own before each one.
+	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) &&
+	   size >= H2S_MOVED_BODY &&
+	   size < H2S_MOVED_BODY + 256 {
+		intrinsics.atomic_add(&run.bodies, 1)
+	}
+	return runtime.heap_allocator_proc(nil, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// A 12345-octet response fits one DATA frame: response_bytes copies the
+// handler's body once, and that copy goes to the engine itself instead of
+// being copied again for the frame. The handler fills its own buffer, answers
+// from it, then overwrites and frees it at once: the client still reads the
+// body as it was when response_bytes was called.
+@(test)
+h2_server_sends_a_one_frame_body_without_a_second_copy :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	run := new(H2S_Moved_Run)
+	defer free(run)
+	testing.expect(t, init(&run.r, {workers = 1, task_capacity = 16, io_capacity = 32}) == nil)
+	testing.expect(t, start(&run.r) == nil)
+	run.task = {
+		data = run,
+		resume = proc(data: rawptr) -> Resume_Result {
+			run := cast(^H2S_Moved_Run)data
+			if !run.begun {
+				run.begun = true
+				handler :: proc(request: ^Server_Request, response: ^Server_Response, user: rawptr) -> Resume_Result {
+					run := cast(^H2S_Moved_Run)user
+					body := make([]u8, H2S_MOVED_BODY + 1, runtime.heap_allocator())
+					for &octet, i in body {
+						octet = u8('a' + i % 26)
+					}
+					_ = response_bytes(response, 200, body[:H2S_MOVED_BODY])
+					for &octet in body {
+						octet = 'X'
+					}
+					delete(body, runtime.heap_allocator())
+					intrinsics.atomic_store(&run.answered, true)
+					return .Done
+				}
+				config := Server_Config {
+					endpoint  = {net.IP4_Loopback, 0},
+					protocols = {.HTTP2},
+					http2     = {allocator = {h2s_moved_allocator_proc, run}},
+				}
+				run.begin = server_begin(&run.s, &run.task, config, handler, run)
+				if run.begin != nil {
+					sync.post(&run.ready)
+					return .Done
+				}
+				run.port = server_port(&run.s)
+				sync.post(&run.ready)
+			}
+			return server_resume(&run.s)
+		},
+		on_cancel = proc(data: rawptr) -> Resume_Result {
+			return server_cancel(&(cast(^H2S_Moved_Run)data).s)
+		},
+		on_done = proc(data: rawptr) {
+			server_destroy(&(cast(^H2S_Moved_Run)data).s)
+		},
+	}
+	testing.expect(t, spawn(&run.r, &run.task) == nil)
+	defer {
+		shutdown(&run.r)
+		testing.expect(t, join(&run.r) == nil)
+		testing.expect(t, destroy(&run.r) == nil)
+	}
+	if !testing.expect(t, sync.sema_wait_with_timeout(&run.ready, 10 * time.Second), "the server began") ||
+	   !testing.expectf(t, run.begin == nil, "server_begin: %v", run.begin) {
+		return
+	}
+
+	c := H2S_Client {
+		keep = true,
+	}
+	socket, dialed := net.dial_tcp(net.Endpoint{net.IP4_Loopback, run.port})
+	if !testing.expectf(t, dialed == nil, "dial: %v", dialed) {
+		return
+	}
+	c.socket = socket
+	defer net.close(c.socket)
+	defer delete(c.buffer)
+	defer delete(c.payload)
+	_ = net.set_option(c.socket, .Receive_Timeout, 100 * time.Millisecond)
+	request := H2S_REQUEST
+	_, sent := net.send_tcp(c.socket, transmute([]u8)request)
+	testing.expect(t, sent == nil, "sent the request")
+	began := time.tick_now()
+	for !c.ended && !c.gone && time.tick_since(began) < 30 * time.Second {
+		h2s_read(&c)
+	}
+	testing.expect(t, c.ended && !c.gone, "the response ended")
+	testing.expect(t, intrinsics.atomic_load(&run.answered), "the handler answered")
+	testing.expect_value(t, len(c.payload), H2S_MOVED_BODY)
+	whole := len(c.payload) == H2S_MOVED_BODY
+	for octet, i in c.payload {
+		if octet != u8('a' + i % 26) {
+			whole = false
+			break
+		}
+	}
+	testing.expect(t, whole, "the body arrived as the handler gave it")
+	// response_bytes' copy, and no copy of it for the frame.
+	testing.expect_value(t, intrinsics.atomic_load(&run.bodies), 1)
 }

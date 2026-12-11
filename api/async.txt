@@ -3248,6 +3248,7 @@ internal	exchange_admission_error	proc	proc(item: ^Exchange_Body) -> budget.Scop
 internal	exchange_admit_backing	proc	proc(item: ^Exchange_Body, chunk: ^owned.Chunk, backing: Exchange_Backing) -> (Exchange_Chunk_Admission, Exchange_Submit_Result)
 internal	exchange_allocate_slice	proc	proc(item: ^Exchange_Body, $T: typeid, count: int) -> ([]T, Error)
 internal	exchange_body	proc	proc(exchange: ^Exchange_Body) -> ([]u8, bool)
+internal	exchange_body_chunk	proc	proc(exchange: ^Exchange_Body) -> (^owned.Chunk, bool)
 internal	exchange_cancel	proc	proc(exchange: ^Exchange_Body) -> bool
 internal	exchange_complete	proc	proc(exchange: ^Exchange_Body) -> Error
 internal	exchange_fail	proc	proc(exchange: ^Exchange_Body, reason: Error) -> bool
@@ -3258,8 +3259,10 @@ internal	exchange_release_body	proc	proc(exchange: ^Exchange_Body) -> bool
 internal	exchange_release_storage	proc	proc(exchange: ^Exchange_Body)
 internal	exchange_resource_error	proc	proc(error: budget.Error) -> Error
 internal	exchange_retained_bytes	proc	proc(exchange: ^Exchange_Body) -> int
+internal	exchange_return_body	proc	proc(exchange: ^Exchange_Body, source: ^owned.Chunk, charge: budget.Lease)
 internal	exchange_serving	proc	proc(exchange: ^Exchange_Body) -> bool
 internal	exchange_submit_backing	proc	proc(exchange: ^Exchange_Body, chunk: ^owned.Chunk, backing: Exchange_Backing) -> Exchange_Submit_Result
+internal	exchange_take_body	proc	proc(exchange: ^Exchange_Body, destination: ^owned.Chunk) -> (charge: budget.Lease, ok: bool)
 internal	finish_connect	alias	rt.finish_connect
 internal	finish_connect	target	proc(connecting: Connecting_Socket, deadline: Deadline = {}) -> (Socket, Error)
 internal	finish_dns	alias	rt.finish_dns
@@ -3501,6 +3504,7 @@ internal	h2_response_min_rate	proc	proc(s: ^H2_Server, id: H2_Stream_Id, rate: i
 internal	h2_scope_streams	proc	proc(scope: Budget_Scope, limits: Budget_Limits) -> (streams: u64, managed: bool, ok: bool)
 internal	h2_server_any_request	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_begin	proc	proc(s: ^H2_Server, task: ^Task, stream: ^Stream, config: H2_Server_Config, handler: H2_Handler, user: rawptr) -> Error
+internal	h2_server_body_movable	proc	proc(s: ^H2_Server, chunk: ^owned.Chunk) -> bool
 internal	h2_server_body_rate	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> bool
 internal	h2_server_busy	proc	proc(owner: rawptr) -> bool
 internal	h2_server_cancel	proc	proc(s: ^H2_Server) -> Resume_Result

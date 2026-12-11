@@ -4277,6 +4277,33 @@ h2_server_output_failed :: proc(s: ^H2_Server, st: ^H2_Server_Stream, sent: http
 	h2_server_close(s, st, true)
 }
 
+// Whether a response body chunk may go to the engine itself instead of a
+// copy of it. Its storage must be no larger than a frame's payload, and its
+// allocator must outlive the connection: the engine frees the chunk once the
+// frame is written or the stream reset, which may be after the request ended
+// and the handler freed what it had. An allocation of a budget allocator holds
+// its own reference to the allocator's Binding; the server's allocator is the
+// one the engine's copies come from. A chunk with a custom release, or from
+// any other allocator, is copied: its owner may expect it back once the
+// request ends.
+h2_server_body_movable :: proc(s: ^H2_Server, chunk: ^owned.Chunk) -> bool {
+	// The send pool keeps room for a frame's payload, and charges a chunk's
+	// whole storage.
+	if chunk.release != nil || len(chunk.storage) > s._driver.limits.frame_payload_bytes {
+		return false
+	}
+
+	allocator := chunk.allocator
+
+	if budget.is_managed_allocator(allocator) {
+		return true
+	}
+
+	own := s._driver.allocator
+
+	return allocator.procedure == own.procedure && allocator.data == own.data
+}
+
 // One step of one stream's response. True on progress. refused is set when
 // DATA was not queued because the send pool is full: the caller stops
 // scheduling and resumes at this stream. A HEADERS refusal is not that. The
@@ -4440,14 +4467,30 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 
 		source := body[st.offset:]
 		amount := min(len(source), d.limits.frame_payload_bytes)
-		chunk, copied := owned.copy_bounded(source[:amount], amount, d.allocator)
+		chunk: owned.Chunk
+		charge: budget.Lease
+		taken := false
 
-		if copied != nil {
-			// The allocator refused the frame's copy. Retrying would yield on
-			// every pass for as long as it refuses: the stream ends here.
-			_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
-			h2_server_close(s, st, true)
-			return true
+		if st.offset == 0 && amount == len(body) {
+			// A chunk that is one frame whole goes to the engine itself,
+			// uncopied, when its storage outlives the connection
+			// (h2_server_body_movable).
+			if front, waits := exchange_body_chunk(x); waits && h2_server_body_movable(s, front) {
+				charge, taken = exchange_take_body(x, &chunk)
+			}
+		}
+
+		if !taken {
+			copied: owned.Error
+			chunk, copied = owned.copy_bounded(source[:amount], amount, d.allocator)
+
+			if copied != nil {
+				// The allocator refused the frame's copy. Retrying would yield
+				// on every pass for as long as it refuses: the stream ends here.
+				_ = http2.connection_reset(&d.engine, st.handle, .Internal_Error)
+				h2_server_close(s, st, true)
+				return true
+			}
 		}
 
 		// The frame that carries the last octet of a finished body without
@@ -4462,7 +4505,13 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		sent := http2.connection_send_data(&d.engine, st.handle, &chunk, last)
 
 		if sent != nil {
-			owned.destroy(&chunk)
+			if taken {
+				// The engine refused it as it was: the exchange keeps it.
+				exchange_return_body(x, &chunk, charge)
+			} else {
+				owned.destroy(&chunk)
+			}
+
 			if sent == http2.HTTP2_Error.Limit_Exceeded {
 				d.yield = true
 				refused^ = true
@@ -4474,9 +4523,14 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 			return true
 		}
 
+		// The engine charged the chunk it took to its own send pool.
+		budget.release(&charge)
 		st.offset += amount
 		st.sent += i64(amount)
-		if st.offset == len(body) {
+		if taken {
+			st.offset = 0
+			st.dirty = true
+		} else if st.offset == len(body) {
 			st.offset = 0
 			_ = exchange_release_body(x)
 			// Room in the exchange: the handler may submit more.

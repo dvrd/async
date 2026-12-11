@@ -2472,3 +2472,32 @@ h2_test_server_free :: proc(s: ^H2_Server, allocator: mem.Allocator) {
 	h2_server_free_spares(s)
 	free(s, allocator)
 }
+
+@(test)
+h2_server_body_movable_takes_storage_that_outlives_the_connection :: proc(t: ^testing.T) {
+	s: H2_Server
+	s._driver.allocator = runtime.heap_allocator()
+	s._driver.limits.frame_payload_bytes = 16
+	storage: [32]u8
+	// The server's own allocator, within a frame's payload.
+	chunk := owned.Chunk {
+		data      = storage[:8],
+		storage   = storage[:16],
+		allocator = runtime.heap_allocator(),
+	}
+	testing.expect(t, h2_server_body_movable(&s, &chunk))
+	// Storage past a frame's payload, though its data is shorter.
+	chunk.storage = storage[:17]
+	testing.expect(t, !h2_server_body_movable(&s, &chunk))
+	chunk.storage = storage[:16]
+	// A budget allocator's allocation holds its Binding.
+	marker: u8
+	chunk.allocator = {budget.allocator_proc, &marker}
+	testing.expect(t, h2_server_body_movable(&s, &chunk))
+	// Any other allocator, or a custom release, is its owner's.
+	chunk.allocator = context.temp_allocator
+	testing.expect(t, !h2_server_body_movable(&s, &chunk))
+	chunk.allocator = {}
+	chunk.release = proc(storage: []u8, user_data: rawptr) {}
+	testing.expect(t, !h2_server_body_movable(&s, &chunk))
+}

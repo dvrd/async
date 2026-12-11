@@ -408,6 +408,62 @@ exchange_release_body :: proc(exchange: ^Exchange_Body) -> bool {
 	return released
 }
 
+// The front body chunk itself, borrowed as exchange_body's view is: for a
+// consumer that decides by its storage and allocator whether to take it
+// (exchange_take_body). False when no chunk waits.
+exchange_body_chunk :: proc(exchange: ^Exchange_Body) -> (^owned.Chunk, bool) {
+	if !exchange_serving(exchange) || exchange._body.count == 0 {
+		return nil, false
+	}
+
+	return &exchange._body.slots[exchange._body.head], true
+}
+
+// Moves the front body chunk into destination, which must hold none, instead
+// of releasing it: the consumer sends the chunk's own storage and frees it
+// when sent. charge is the exchange's charge for it, now the caller's: release
+// it once the chunk is charged elsewhere, or give it back with
+// exchange_return_body. False, nothing moved, when no chunk waits.
+exchange_take_body :: proc(
+	exchange: ^Exchange_Body,
+	destination: ^owned.Chunk,
+) -> (
+	charge: budget.Lease,
+	ok: bool,
+) {
+	if !exchange_serving(exchange) || exchange._body.count == 0 {
+		return {}, false
+	}
+
+	index := exchange._body.head
+
+	if !owned.queue_take_front(&exchange._body, destination) {
+		return {}, false
+	}
+
+	if exchange._managed {
+		charge = exchange._charges[index]
+		exchange._charges[index] = {}
+	}
+
+	return charge, true
+}
+
+// Puts back a chunk exchange_take_body took, with its charge, in front of the
+// body: the consumer could not send it. Always room, as the chunk left it.
+exchange_return_body :: proc(
+	exchange: ^Exchange_Body,
+	source: ^owned.Chunk,
+	charge: budget.Lease,
+) {
+	returned := owned.queue_return_front(&exchange._body, source)
+	assert(returned == .Accepted)
+
+	if exchange._managed {
+		exchange._charges[exchange._body.head] = charge
+	}
+}
+
 exchange_serving :: proc(exchange: ^Exchange_Body) -> bool {
 	return exchange != nil && (exchange.state == .Producing || exchange.state == .Finishing)
 }

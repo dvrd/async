@@ -1117,3 +1117,41 @@ managed_cancel_failure_and_length_mismatch_release_retained_bytes_and_stream :: 
 		mem.tracking_allocator_destroy(&track)
 	}
 }
+
+@(test)
+take_body_moves_the_front_chunk_and_return_body_puts_it_back :: proc(t: ^testing.T) {
+	item: Exchange_Body
+	testing.expect_value(t, exchange_init(&item, .GET, {chunk_capacity = 2}), nil)
+	defer exchange_destroy(&item)
+	taken: owned.Chunk
+	_, none := exchange_take_body(&item, &taken)
+	testing.expect(t, !none, "nothing to take before the head")
+	testing.expect_value(t, exchange_respond(&item, {status = 200, content_length = -1}), nil)
+	a, b: Slot
+	first, second := chunk_from(&a, "abc"), chunk_from(&b, "de")
+	testing.expect_value(t, exchange_submit(&item, &first), .Accepted)
+	testing.expect_value(t, exchange_submit(&item, &second), .Accepted)
+	front, waits := exchange_body_chunk(&item)
+	testing.expect(t, waits && string(front.data) == "abc")
+	charge, ok := exchange_take_body(&item, &taken)
+	testing.expect(t, ok && string(taken.data) == "abc" && a.releases == 0)
+	data, _ := exchange_body(&item)
+	testing.expect_value(t, string(data), "de")
+	exchange_return_body(&item, &taken, charge)
+	testing.expect(t, !owned.valid(&taken))
+	data, _ = exchange_body(&item)
+	testing.expect_value(t, string(data), "abc")
+	charge, ok = exchange_take_body(&item, &taken)
+	testing.expect(t, ok)
+	budget.release(&charge)
+	// The taker owns it now: the exchange neither releases nor counts it.
+	testing.expect_value(t, exchange_finish(&item), nil)
+	wire := make([dynamic]u8)
+	defer delete(wire)
+	write_body(t, &item, &wire)
+	testing.expect_value(t, string(wire[:]), "de")
+	testing.expect_value(t, exchange_complete(&item), nil)
+	testing.expect(t, a.releases == 0 && b.releases == 1)
+	owned.destroy(&taken)
+	testing.expect_value(t, a.releases, 1)
+}

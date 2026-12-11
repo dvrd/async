@@ -132,3 +132,42 @@ negative_slice_lengths_cannot_be_valid_or_consume_queue_credit :: proc(t: ^testi
 		destroy(&source)
 	}
 }
+
+@(test)
+take_front_moves_the_owner_and_return_front_puts_it_back :: proc(t: ^testing.T) {
+	queue: Queue
+	testing.expect_value(t, queue_init(&queue, 2, 32), nil)
+	defer queue_destroy(&queue)
+	first, second: Pool_Slot
+	a := pooled(&first, "body")
+	b := pooled(&second, "next")
+	testing.expect_value(t, queue_submit(&queue, &a), .Accepted)
+	testing.expect_value(t, queue_submit(&queue, &b), .Accepted)
+	taken: Chunk
+	testing.expect(t, queue_take_front(&queue, &taken))
+	testing.expect(t, valid(&taken) && string(taken.data) == "body")
+	testing.expect_value(t, first.returned, 0)
+	testing.expect_value(t, queue.count, 1)
+	testing.expect_value(t, queue.retained_bytes, 16)
+	data, ok := queue_front(&queue)
+	testing.expect(t, ok && string(data) == "next")
+	// An occupied destination is refused, the queue unchanged.
+	testing.expect(t, !queue_take_front(&queue, &taken))
+	testing.expect_value(t, queue.count, 1)
+	testing.expect_value(t, queue_return_front(&queue, &taken), .Accepted)
+	testing.expect(t, !valid(&taken))
+	data, ok = queue_front(&queue)
+	testing.expect(t, ok && string(data) == "body")
+	testing.expect_value(t, queue.retained_bytes, 32)
+	// A full queue has no room for another in front.
+	c := pooled(&first, "late")
+	testing.expect_value(t, queue_return_front(&queue, &c), .Backpressure)
+	testing.expect(t, valid(&c))
+	destroy(&c)
+	testing.expect_value(t, first.returned, 1)
+	queue_close(&queue)
+	testing.expect_value(t, first.returned, 2)
+	testing.expect_value(t, second.returned, 1)
+	empty: Chunk
+	testing.expect(t, !queue_take_front(&queue, &empty))
+}

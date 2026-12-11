@@ -83,6 +83,48 @@ queue_release_front :: proc(queue: ^Queue) -> bool {
 	return true
 }
 
+// Moves the front owner into destination, which must hold none: the consumer
+// takes the backing storage itself instead of releasing it, and frees it when
+// it no longer needs it. False, the queue unchanged, when there is no front or
+// destination is occupied.
+queue_take_front :: proc(queue: ^Queue, destination: ^Chunk) -> bool {
+	if queue == nil || queue.count == 0 { return false }
+
+	index := queue.head
+	cost := len(queue.slots[index].storage)
+
+	if !move(destination, &queue.slots[index]) { return false }
+
+	queue.head = (index + 1) % len(queue.slots)
+	queue.count -= 1
+	queue.retained_bytes -= cost
+	return true
+}
+
+// Puts source back in front of the queue, as queue_take_front's undo: the
+// consumer that took the front could not use it. Rejected, source intact,
+// when the queue is closed or has no slot or bytes for it.
+queue_return_front :: proc(queue: ^Queue, source: ^Chunk) -> Submit_Result {
+	if queue == nil || source == nil { return .Invalid }
+	if queue.closed || len(queue.slots) == 0 { return .Closed }
+	if !valid(source) { return .Invalid }
+
+	cost := len(source.storage)
+
+	if queue.count == len(queue.slots) || cost > queue.byte_limit - queue.retained_bytes {
+		return .Backpressure
+	}
+
+	index := (queue.head + len(queue.slots) - 1) % len(queue.slots)
+
+	if !move(&queue.slots[index], source) { return .Invalid }
+
+	queue.head = index
+	queue.count += 1
+	queue.retained_bytes += cost
+	return .Accepted
+}
+
 // Cancels/discards pending owners while preserving the queue's allocated slots
 // and open/closed state. Reusable queues can accept new work after a clear.
 queue_clear :: proc(queue: ^Queue) {
