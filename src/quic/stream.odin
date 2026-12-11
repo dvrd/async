@@ -2027,6 +2027,12 @@ bit_bytes_next :: proc(it: ^Bit_Bytes) -> (k: int, mask: u64, width: int, ok: bo
 	k = it.at >> 3
 	low := uint(it.at & 7)
 
+	// The common inner piece: a whole word of the range.
+	if low == 0 && it.end - it.at >= 64 && k + 8 <= it.size {
+		it.at += 64
+		return k, max(u64), 8, true
+	}
+
 	if k + 8 <= it.size {
 		take := uint(min(64 - int(low), it.end - it.at))
 		mask = (max(u64) >> (64 - take)) << low
