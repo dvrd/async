@@ -3421,6 +3421,14 @@ live_early_ingest :: proc(s: ^Live, packet: []u8) -> bool {
 		return false
 	}
 
+	// A client that gives up before its handshake completed closes in 0-RTT
+	// (RFC 9000 section 10.2.3): the connection ends with what it said, its
+	// early requests unanswered.
+	if code, application, closed := quic.peer_close(&s.transport); closed {
+		live_peer_closed(s, code, application)
+		return false
+	}
+
 	live_receive_application(s)
 
 	if s.dead {
@@ -4195,7 +4203,12 @@ pool_pending :: proc(pool: ^Pool) -> bool {
 	return false
 }
 
-// Owner-serialized drain progress; it never retries an application request.
+// Serves the lanes no exchange holds: on a non-blocking pool their input,
+// their timers and their output; on any pool drain progress for a draining
+// lane. It never retries an application request. A non-blocking pool whose
+// owner does not call it between exchanges (when pool_next_wait says) leaves
+// an idle lane's timers unserved: its acknowledgments wait, its losses are not
+// probed and its idle timeout is found only at its next use. Owner-serialized.
 // An expired deadline leaves the pool intact for explicit caller close/abort.
 pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 	if pool == nil {
@@ -4207,6 +4220,9 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 	if tick_passed(deadline_tick(deadline)) {
 		return .Deadline
 	}
+
+	// The first lane failure of the pass; the pass serves every lane.
+	first := Client_Error.None
 
 	for slot in pool.slots {
 		c := slot.client
@@ -4222,13 +4238,32 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 			continue
 		}
 
-		if !client_timing_tick(c) || !c.shutdown.local_draining {
+		// A non-blocking lane no exchange or tunnel holds before its handshake
+		// completed was abandoned by its holder, whose roots, certificates and
+		// session cache it borrowed: it is closed, never driven on.
+		if c.nonblocking && !c.adopted {
+			client_abandon_handshake(c)
+			continue
+		}
+
+		// An idle lane of a non-blocking pool, draining or not, is served
+		// here: what it received is taken in, its timers (delayed ACK, PTO,
+		// idle, key update) are served and what it owes is sent. Nothing else
+		// drives a lane no exchange holds. A blocking pool's lane is served
+		// only while it drains: its pump would wait out the socket's receive
+		// timeout (40 ms) on every idle lane of every pass, and its owner
+		// waits in its exchanges, not between them.
+		if !client_timing_tick(c) || !c.nonblocking && !c.shutdown.local_draining {
 			continue
 		}
 
 		if c.shutdown.close_started {
+			// A lane whose socket fails ends; the pass goes on to the
+			// others, which a return here would leave unserved while their
+			// due timers kept the keeper busy.
 			if e := client_close_send(c); e != .None {
-				return e
+				_ = client_fail(c, e, "close")
+				first = first if first != .None else e
 			}
 
 			continue
@@ -4243,8 +4278,8 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 		c.response_ready = ready || c.response_ready
 
 		if !ok {
-			if pool.draining && client_has_tunnels(c) {
-				return c.err
+			if pool.draining && client_has_tunnels(c) && first == .None {
+				first = c.err
 			}
 
 			continue
@@ -4283,14 +4318,15 @@ pool_maintain :: proc(pool: ^Pool, deadline: time.Time) -> Client_Error {
 					// pool_maintain, as the server's does
 					// (live_send_application).
 					if e := client_close_send(c); e != .None {
-						return e
+						_ = client_fail(c, e, "close")
+						first = first if first != .None else e
 					}
 				}
 			}
 		}
 	}
 
-	return .None
+	return first
 }
 
 // Sends a draining lane's CONNECTION_CLOSE: what the socket held back first,

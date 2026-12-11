@@ -172,6 +172,66 @@ client_next_wait :: proc(c: ^Client) -> (wait: time.Duration, armed, write: bool
 	return time.Duration(max(earliest - now, 0)) * time.Microsecond, true, write
 }
 
+// Closes a lane whose handshake did not complete, for good: nothing drives it
+// on with what its last request lent it. A lane that sent a request in 0-RTT
+// tells its server (CONNECTION_CLOSE with APPLICATION_ERROR, which RFC 9000
+// section 10.2.3 has a client send before the handshake completes), so the
+// server drops the request instead of answering it into the void.
+client_abandon_handshake :: proc(c: ^Client) {
+	assert(!c.adopted)
+
+	if c.early_started && c.have_socket && !c.dead {
+		client_close_transport(c, CLIENT_APPLICATION_ERROR, "abandoned")
+		_ = udp_flush(c.socket, &c.pending_output)
+	}
+
+	client_close(c)
+	_ = client_fail(c, .Cancelled, "handshake abandoned")
+}
+
+// The transport code a client closes with before its handshake completed:
+// APPLICATION_ERROR (RFC 9000 section 20.1).
+CLIENT_APPLICATION_ERROR :: 0x0c
+
+// A lane gives the request's session cache back when its exchange or tunnel
+// ends: tickets the server sends later go to the pool's own cache, which
+// lives as long as the lane.
+client_session_cache_return :: proc(c: ^Client) {
+	c.session_cache = c.pool_sessions
+}
+
+// How long the owner of a non-blocking pool may wait before pool_maintain
+// must serve the lanes no exchange holds again: their earliest timer
+// (client_next_wait, so at most CLIENT_MAX_WAIT while one is open), or now
+// for a lane whose handshake was abandoned (pool_maintain closes it). armed
+// is false when no such lane is open: nothing needs serving until the next
+// exchange. Datagrams an idle lane receives meanwhile are taken in at that
+// pass.
+pool_next_wait :: proc(pool: ^Pool) -> (wait: time.Duration, armed: bool) {
+	if pool == nil {
+		return 0, false
+	}
+
+	for slot in pool.slots {
+		c := slot.client
+
+		if c == nil || c.dead || slot.holds > 0 {
+			continue
+		}
+
+		if !c.adopted {
+			wait, armed = 0, true
+			continue
+		}
+
+		if lane, lane_armed, _ := client_next_wait(c); lane_armed && (!armed || lane < wait) {
+			wait, armed = lane, true
+		}
+	}
+
+	return
+}
+
 // The final response status of the lane's request, once its head arrived.
 client_response_status :: proc(c: ^Client) -> (status: int, ready: bool) {
 	if c == nil || !c.have_status {
@@ -321,6 +381,8 @@ pool_exchange_begin :: proc(
 			return error
 		}
 
+		c.pool_sessions = &pool.sessions
+
 		x.phase = EXCHANGE_HANDSHAKE
 		return .None
 	}
@@ -408,6 +470,13 @@ pool_exchange_end :: proc(x: ^Pool_Exchange) {
 
 	c := x.client
 
+	if c != nil && !c.dead && !c.adopted {
+		// The lane's handshake borrowed the request's roots, certificates
+		// and session cache, which its owner may free once the exchange
+		// ended: the lane closes with it.
+		client_abandon_handshake(c)
+	}
+
 	if c != nil && !c.dead {
 		if c.request_queued && !c.response_ready && (c.adopted || c.early_started) {
 			if stream := client_stream(c, c.want_id); stream != nil {
@@ -422,6 +491,7 @@ pool_exchange_end :: proc(x: ^Pool_Exchange) {
 	if c != nil {
 		c.request_queued = false
 		c.request = {}
+		client_session_cache_return(c)
 	}
 
 	if slot := x.slot; slot != nil && x.holder != nil && slot.holder == x.holder && slot.holds > 0 {
@@ -522,6 +592,7 @@ pool_connect_begin :: proc(
 			return error
 		}
 
+		c.pool_sessions = &pool.sessions
 	} else if !c.request_queued {
 		// An exchange in flight on the lane keeps its own deadline.
 		c.deadline = deadline_tick(deadline)

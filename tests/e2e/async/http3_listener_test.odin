@@ -260,6 +260,18 @@ h3e_done :: proc(data: rawptr) {
 }
 
 // Stops the listener task, waits for it to retire and ends the runtime.
+// h3_pool_destroy until it returns nil: while a lane is open the pool's
+// keeper serves it, and the first try cancels the keeper and is refused with
+// .Task_Busy.
+h3e_pool_destroy :: proc(t: ^testing.T, pool: ^async.H3_Pool) {
+	error := async.h3_pool_destroy(pool)
+	for tries := 0; error == .Task_Busy && tries < 10000; tries += 1 {
+		time.sleep(time.Millisecond)
+		error = async.h3_pool_destroy(pool)
+	}
+	testing.expect_value(t, error, nil)
+}
+
 h3e_stop :: proc(t: ^testing.T, app: ^H3E_App) {
 	intrinsics.atomic_store(&app.stop, true)
 	async.h3_server_wake(&app.listener)

@@ -200,7 +200,7 @@ server_h3_max_connection_duration :: proc(t: ^testing.T) {
 	testing.expectf(t, jobs[0].error == nil && string(jobs[0].received[:]) == "slow\n", "the open request finished after the GOAWAY: %v %q (%v)", jobs[0].error, string(jobs[0].received[:]), jobs[0].failure)
 	testing.expectf(t, jobs[1].error == nil && string(jobs[1].received[:]) == "hello\n", "the later request: %v %q (%v)", jobs[1].error, string(jobs[1].received[:]), jobs[1].failure)
 	uc_free(&run)
-	testing.expect_value(t, async.h3_pool_destroy(pool), nil)
+	h3e_pool_destroy(t, pool)
 	async.cert_pool_destroy(roots)
 	h3e_stop(t, app)
 	testing.expect_value(t, app.requests, 2)

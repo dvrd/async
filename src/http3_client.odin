@@ -32,6 +32,7 @@ import "core:sync"
 import "core:time"
 import http "http"
 import http3 "http/v3"
+import rt "runtime"
 
 // The lanes an H3_Pool keeps when H3_Pool_Config.max_lanes is zero.
 H3_DEFAULT_LANES :: http3.DEFAULT_POOL_LANES
@@ -99,7 +100,19 @@ H3_Pool_Config :: struct {
 }
 
 // A pool of HTTP/3 lanes shared by the tasks that run exchanges and tunnels
-// on it. Never copy or move it after h3_pool_init.
+// on it. Never copy or move it after h3_pool_init. A lane no exchange or
+// tunnel holds is served by the pool's keeper, a task of its own on the
+// runtime of the exchange or tunnel that gave the lane back: it acknowledges
+// what the server sent, probes for losses and closes the lane at its idle
+// timeout. It runs from the first lane given back until h3_pool_destroy or
+// its runtime stops, parked with nothing armed while no lane is idle, and
+// takes one task of that runtime's task_capacity meanwhile, and one of its
+// io_capacity per idle lane, whose socket it waits on so that what the lane
+// receives is read when it arrives. A runtime that has no task to spare
+// leaves its idle lanes to their next exchange; one with no io slot to spare
+// leaves a lane's input to its next timer. A lane
+// whose handshake did not complete is closed when its exchange or tunnel
+// ends: it borrowed their roots, certificates and session cache.
 H3_Pool :: struct {
 	_pool:              http3.Pool,
 	_mutex:             sync.Mutex,
@@ -114,6 +127,47 @@ H3_Pool :: struct {
 	// Exchanges and tunnels begun on the pool and not freed yet; atomic, as
 	// they run on other tasks' workers.
 	_users:             int,
+	// The keeper: a task that serves the lanes no exchange or tunnel holds
+	// (http3.pool_maintain) at their earliest timer, started on the runtime
+	// of the exchange or tunnel that gave a lane back (h3_keeper_arm). Two
+	// records, so a new keeper can start while the last one ends (its
+	// runtime stopping): _keeper is the current one, nil before the first.
+	// Under _mutex, but _keepers.
+	_keeper:            ^H3_Keeper,
+	_keeper_records:    [2]H3_Keeper,
+	// Keeper tasks registered whose on_done has not returned; atomic. A
+	// keeper's last touch of the pool is its decrement, so h3_pool_destroy
+	// frees the pool only at zero.
+	_keepers:           int,
+}
+
+// One keeper task of an H3_Pool and what it owns. Under the pool's _mutex.
+H3_Keeper :: struct {
+	_task:    Task,
+	_pool:    ^H3_Pool,
+	_runtime: ^Runtime,
+	// Registered: from its spawn until its on_done.
+	_busy:    bool,
+	// Registered and not cancelled: it looks at the pool again by _at.
+	_live:    bool,
+	_at:      time.Tick,
+	// It parks: no lane is idle and open, so nothing is armed.
+	_parked:  bool,
+	// Its resumes, for the tests that bound how often it runs.
+	_passes:  int,
+	// The idle lanes' sockets it waits on, by pool slot, so it reads what
+	// they receive when it arrives: an acknowledgment read at the next timer
+	// instead would give an RTT sample late by that much.
+	_watches: [http3.POOL_CAP]H3_Keeper_Watch,
+}
+
+// A close-on-exec duplicate of an idle lane's socket, adopted by its keeper.
+H3_Keeper_Watch :: struct {
+	// The lane's number in its pool (Pool_Slot.lane): neither the client's
+	// address nor its socket's descriptor tells one lane from the next.
+	_lane:    u64,
+	_socket:  Datagram_Socket,
+	_watched: bool,
 }
 
 // A response head. headers (lowercase, without pseudo-headers) live until
@@ -343,7 +397,26 @@ h3_pool_init :: proc(p: ^H3_Pool, config: H3_Pool_Config) -> Error {
 // Closes every lane (each says so to its server) and frees the system roots.
 // p is zero after it. Every exchange and tunnel on the pool must have ended
 // first (h3_exchange_destroy, or a tunnel closed): while one has not, nothing is
-// closed and the result is .Task_Busy.
+// closed and the result is .Task_Busy. While the pool's keeper (the task that
+// serves its idle lanes, see H3_Pool) runs, the call cancels it and returns
+// .Task_Busy with nothing closed: retry until it returns nil. A retry is safe
+// from any thread, one call at a time. On a task, retry on a later resume,
+// since the keeper may need the same worker to end:
+//
+//	if async.h3_pool_destroy(pool) == .Task_Busy {
+//		return .Yield
+//	}
+//
+// From a thread outside the runtime, sleep between tries:
+//
+//	for async.h3_pool_destroy(pool) == .Task_Busy {
+//		time.sleep(time.Millisecond)
+//	}
+//
+// An on_done runs once, so it cannot retry: destroy the pool from a task as
+// above, or from a thread once the runtime stopped (the keeper has ended then
+// and the first call closes the pool). A caller that ignores .Task_Busy and
+// frees p leaves the keeper using freed memory.
 h3_pool_destroy :: proc(p: ^H3_Pool) -> Error {
 	if p == nil || p._self != p {
 		return .Not_Initialized
@@ -354,6 +427,17 @@ h3_pool_destroy :: proc(p: ^H3_Pool) -> Error {
 	}
 
 	sync.lock(&p._mutex)
+	if sync.atomic_load(&p._keepers) > 0 {
+		for &k in p._keeper_records {
+			if k._live {
+				_ = cancel(k._runtime, &k._task)
+			}
+		}
+
+		sync.unlock(&p._mutex)
+		return .Task_Busy
+	}
+
 	http3.pool_close(&p._pool)
 	if p._have_system_roots {
 		cert_pool_destroy(&p._system_roots)
@@ -363,6 +447,265 @@ h3_pool_destroy :: proc(p: ^H3_Pool) -> Error {
 	p^ = {}
 
 	return {}
+}
+
+// Under p._mutex, after a lane was given back, or an exchange or tunnel
+// began: the keeper serves the lanes no exchange or tunnel holds by their
+// earliest timer (http3.pool_next_wait). It is woken (it parks while no lane
+// is idle, so a wake always reaches it) and so watches a lane given back.
+// When none runs, or the current one ends (cancelled, or its runtime stops
+// and refuses the wake), a new one is started on r, the runtime the caller
+// runs on, in a record the last keeper does not hold.
+h3_keeper_arm :: proc(p: ^H3_Pool, r: ^Runtime) {
+	h3_keeper_drop_held(p)
+	wait, armed := http3.pool_next_wait(&p._pool)
+
+	if !armed {
+		return
+	}
+
+	at := time.tick_add(rt.clock_tick(), wait)
+
+	if k := p._keeper; k != nil && k._live && !rt.cancelled(&k._task) {
+		// It keeps its own time unless this lane's is earlier.
+		if k._parked || time.tick_diff(at, k._at) > 0 {
+			k._at = at
+		}
+
+		if wake(k._runtime, &k._task) {
+			return
+		}
+	}
+
+	for &k in p._keeper_records {
+		if !k._busy {
+			h3_keeper_spawn(p, &k, r, at)
+			return
+		}
+	}
+
+	// Both records are ending keepers: the idle lanes wait for their next
+	// exchange, or the next lane given back.
+}
+
+// Under p._mutex: registers keeper k on r and makes it the current one. A
+// runtime that refuses it (stopping, or at its task capacity) leaves the
+// idle lanes to their next exchange, as before the keeper existed.
+h3_keeper_spawn :: proc(p: ^H3_Pool, k: ^H3_Keeper, r: ^Runtime, at: time.Tick) {
+	assert(!k._busy)
+	k^ = {
+		_task = {
+			data      = k,
+			resume    = h3_keeper_resume,
+			on_cancel = h3_keeper_cancel,
+			on_done   = h3_keeper_done,
+		},
+		_pool = p,
+		_runtime = r,
+		_at = at,
+	}
+
+	sync.atomic_add(&p._keepers, 1)
+	if spawn(r, &k._task) != nil {
+		sync.atomic_sub(&p._keepers, 1)
+		return
+	}
+
+	k._busy, k._live = true, true
+	p._keeper = k
+}
+
+// Under p._mutex, as an exchange or tunnel takes a lane: every keeper drops
+// its watch of each held lane now, so the holder's own watch never needs a
+// second io slot. A keeper's socket closes from another task unless that
+// task runs; a keeper never waits for the pool's lock while it runs
+// (h3_keeper_resume), so it is between its unlock and its return, a moment,
+// and the close is tried again.
+h3_keeper_drop_held :: proc(p: ^H3_Pool) {
+	for &slot, i in p._pool.slots {
+		if slot.holds == 0 {
+			continue
+		}
+
+		for &k in p._keeper_records {
+			h3_keeper_watch_close(&k._watches[i])
+		}
+	}
+}
+
+// Closes a keeper's watch from any task, retrying while its keeper runs.
+h3_keeper_watch_close :: proc(w: ^H3_Keeper_Watch) {
+	for w._watched {
+		error := close(w._socket)
+
+		if error == .Task_Busy {
+			sync.cpu_relax()
+			continue
+		}
+
+		w^ = {}
+	}
+}
+
+// One pass of a keeper: once its time came, or one of the idle lanes' sockets
+// it waits on is readable, pool_maintain serves the idle lanes (their input,
+// timers and output); then it waits on their sockets until the earliest
+// timer among them. While no lane is idle and open it parks, with nothing
+// armed, until a lane given back wakes it (h3_keeper_arm): it never ends by
+// itself. It ends when cancelled (h3_pool_destroy, or its runtime stopping).
+h3_keeper_resume :: proc(data: rawptr) -> Resume_Result {
+	k := cast(^H3_Keeper)data
+	p := k._pool
+
+	// Never blocked on the pool's lock while running: a holder of the lock
+	// may be closing this keeper's watches (h3_keeper_drop_held), which a
+	// running keeper refuses.
+	if !sync.try_lock(&p._mutex) {
+		return .Yield
+	}
+
+	k._passes += 1
+
+	if p._keeper != k {
+		// A newer keeper serves the pool: this one only waits for its
+		// cancel.
+		h3_keeper_unwatch(k)
+		sync.unlock(&p._mutex)
+		return .Waiting
+	}
+
+	now := rt.clock_tick()
+	served := false
+	input := h3_keeper_watch(k)
+
+	if input || time.tick_diff(k._at, now) >= 0 {
+		bound := time.time_add(rt.clock_wall(), http3.CLIENT_MAX_WAIT)
+		// A lane that fails in it ends; the pass serves the others.
+		_ = http3.pool_maintain(&p._pool, bound)
+		served = true
+	}
+
+	wait, armed := http3.pool_next_wait(&p._pool)
+	k._parked = !armed
+
+	if !armed {
+		h3_keeper_unwatch(k)
+		sync.unlock(&p._mutex)
+		return .Waiting
+	}
+
+	if input && h3_keeper_watch(k) {
+		// More arrived while the pass ran.
+		sync.unlock(&p._mutex)
+		return .Yield
+	}
+
+	if served && wait <= 0 {
+		// A timer is due right after the pass that served it: nothing the
+		// pass could do moved it. The keeper looks again a millisecond
+		// later rather than at once, which would spin.
+		wait = time.Millisecond
+	}
+
+	k._at = time.tick_add(now, wait)
+	r := k._runtime
+	sync.unlock(&p._mutex)
+
+	error := sleep_until(r, deadline_after(r, wait))
+
+	if error == .Pending {
+		return .Waiting
+	}
+
+	assert(error == nil, "the keeper sleeps on its own runtime")
+
+	return .Yield
+}
+
+// Under p._mutex, on keeper k: watches the socket of every open lane no
+// exchange or tunnel holds whose handshake completed, and of no other, and
+// waits for each to be readable, and writable too while the lane holds a
+// datagram its socket refused. True when one is ready now. A lane whose
+// socket cannot be watched (the runtime's io_capacity is spent) is served at
+// its timers only.
+h3_keeper_watch :: proc(k: ^H3_Keeper) -> (ready: bool) {
+	p := k._pool
+
+	for &slot, i in p._pool.slots {
+		w := &k._watches[i]
+		c := slot.client
+		_, open := http3.client_socket(c)
+		want := open && slot.holds == 0 && c.adopted
+
+		if w._watched && (!want || w._lane != slot.lane) {
+			h3_keeper_watch_close(w)
+		}
+
+		if !want {
+			continue
+		}
+
+		if !w._watched {
+			if h3_watch_open(&w._socket, &w._watched, &k._task, c) != nil {
+				continue
+			}
+
+			w._lane = slot.lane
+		}
+
+		switch wait_datagram(w._socket, true, c.pending_output.n > 0) {
+		case nil:
+			ready = true
+		case .Pending:
+		case:
+			// A watch that cannot wait is dropped; the lane's timers serve
+			// it.
+			h3_keeper_watch_close(w)
+		}
+	}
+
+	return
+}
+
+// Under p._mutex, on keeper k: closes every watch it holds.
+h3_keeper_unwatch :: proc(k: ^H3_Keeper) {
+	for &w in k._watches {
+		h3_keeper_watch_close(&w)
+	}
+}
+
+// The keeper was cancelled: it closes its watches and ends without another
+// pass.
+h3_keeper_cancel :: proc(data: rawptr) -> Resume_Result {
+	k := cast(^H3_Keeper)data
+	p := k._pool
+
+	// As h3_keeper_resume: never blocked on the pool's lock while running.
+	if !sync.try_lock(&p._mutex) {
+		return .Yield
+	}
+
+	h3_keeper_unwatch(k)
+	k._live = false
+	sync.unlock(&p._mutex)
+
+	return .Done
+}
+
+// The keeper's last callback: its record is free again. Its last touch of the
+// pool is the count h3_pool_destroy waits on.
+h3_keeper_done :: proc(data: rawptr) {
+	k := cast(^H3_Keeper)data
+	p := k._pool
+	sync.lock(&p._mutex)
+	assert(!k._live)
+	k._busy = false
+	if p._keeper == k {
+		p._keeper = nil
+	}
+
+	sync.unlock(&p._mutex)
+	sync.atomic_sub(&p._keepers, 1)
 }
 
 // Begins request on p from task, which then owns x. content_length is the
@@ -511,6 +854,9 @@ h3_exchange_begin :: proc(
 			true,
 			x,
 		)
+		// The lane taken leaves the keeper's watch; a begin that took none
+		// may have closed or opened one.
+		h3_keeper_arm(p, x._runtime)
 		if e == .None {
 			x._begun = true
 			x._state = .Running
@@ -590,6 +936,9 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 			false,
 			x,
 		)
+		// The lane taken leaves the keeper's watch; a begin that took none
+		// may have closed or opened one.
+		h3_keeper_arm(p, x._runtime)
 		sync.unlock(&p._mutex)
 		if e != .None {
 			h3_exchange_fail(x, h3_client_error(e), e)
@@ -625,6 +974,7 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 		// h3_exchange_on_head failed: the exchange ended, so it gives its lane
 		// back now rather than at h3_exchange_destroy.
 		http3.pool_exchange_end(&x._px)
+		h3_keeper_arm(p, x._runtime)
 		x._begun = false
 		sync.unlock(&p._mutex)
 		h3_watch_close(&x._watch, &x._watched)
@@ -642,6 +992,7 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 		too_many := e == .Capacity && http3.client_informational_exceeded(c)
 		lane_lost := e != .None && c != nil && h3_exchange_lane_lost(x, c)
 		http3.pool_exchange_end(&x._px)
+		h3_keeper_arm(p, x._runtime)
 		x._begun = false
 		sync.unlock(&p._mutex)
 		h3_watch_close(&x._watch, &x._watched)
@@ -688,6 +1039,7 @@ h3_exchange_resume :: proc(x: ^H3_Exchange) -> Resume_Result {
 		if error := h3_watch_open(&x._watch, &x._watched, x._task, c); error != nil {
 			if x._begun {
 				http3.pool_exchange_end(&x._px)
+				h3_keeper_arm(p, x._runtime)
 				x._begun = false
 			}
 
@@ -1122,6 +1474,9 @@ h3_tunnel_open :: proc(
 			true,
 			t,
 		)
+		// The lane taken leaves the keeper's watch; a begin that took none
+		// may have closed or opened one.
+		h3_keeper_arm(p, t._runtime)
 		if e == .None {
 			t._state = .Running
 		} else if e != .Capacity {
@@ -1204,6 +1559,9 @@ h3_tunnel_resume :: proc(t: ^H3_Client_Tunnel) -> Resume_Result {
 			false,
 			t,
 		)
+		// The lane taken leaves the keeper's watch; a begin that took none
+		// may have closed or opened one.
+		h3_keeper_arm(p, t._runtime)
 		sync.unlock(&p._mutex)
 		if e != .None {
 			h3_tunnel_close(t, h3_client_error(e), e)
@@ -1991,6 +2349,7 @@ h3_exchange_release :: proc(x: ^H3_Exchange) {
 		p := x._pool
 		sync.lock(&p._mutex)
 		http3.pool_exchange_end(&x._px)
+		h3_keeper_arm(p, x._runtime)
 		sync.unlock(&p._mutex)
 		x._begun = false
 	}
@@ -2504,6 +2863,7 @@ h3_tunnel_close :: proc(t: ^H3_Client_Tunnel, error: Error, client: http3.Client
 			http3.client_connect_release(t._connect)
 		}
 
+		h3_keeper_arm(p, t._runtime)
 		sync.unlock(&p._mutex)
 	}
 

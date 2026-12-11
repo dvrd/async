@@ -491,7 +491,14 @@ consumer_serves_and_fetches_over_each_protocol :: proc(t: ^testing.T) {
 		testing.expectf(t, intrinsics.atomic_load(&site.closed[p]) == 2, "%v: both requests closed after their answer", p)
 		testing.expectf(t, intrinsics.atomic_load(&site.ws_closed[p]) == 1, "%v: the server's websocket session closed cleanly", p)
 	}
-	async.h3_pool_destroy(pool)
+	// While a lane is open the pool's keeper serves it: the first destroy
+	// cancels the keeper and is refused, a later one closes the pool.
+	destroyed := async.h3_pool_destroy(pool)
+	for tries := 0; destroyed == .Task_Busy && tries < 10000; tries += 1 {
+		time.sleep(time.Millisecond)
+		destroyed = async.h3_pool_destroy(pool)
+	}
+	testing.expect_value(t, destroyed, nil)
 	async.cert_pool_destroy(roots)
 	testing.expect_value(t, async.wait_idle(&r), nil)
 	async.shutdown(&r)

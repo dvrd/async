@@ -1684,7 +1684,7 @@ server_accepts_websockets_over_each_protocol :: proc(t: ^testing.T) {
 	// HTTP/1.1 reports the end of its session itself: clean, so not reset.
 	testing.expect_value(t, us_count(&app.ws_resets, .HTTP1), 0)
 	log.infof("websocket requests reset per protocol: %v", app.ws_resets)
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	async.cert_pool_destroy(roots)
 	us_end(t, app)
 }
@@ -1743,7 +1743,7 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 			usw_wait(t, &c)
 		}
 		us_stop(t, app)
-		async.h3_pool_destroy(pool)
+		h3e_pool_destroy(t, pool)
 		async.cert_pool_destroy(roots)
 		us_end(t, app)
 		return
@@ -1768,7 +1768,7 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 		testing.expectf(t, us_count(&app.ws_closed, p) == 1, "%v: the server's session closed cleanly (%d)", p, us_count(&app.ws_closed, p))
 		testing.expectf(t, us_count(&app.ws_resets, p) == 0, "%v: the session's request was not reset (%d)", p, us_count(&app.ws_resets, p))
 	}
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	async.cert_pool_destroy(roots)
 	us_end(t, app)
 }
@@ -2698,7 +2698,7 @@ server_request_peer_names_the_client_certificate :: proc(t: ^testing.T) {
 		testing.expectf(t, app.peers[p][0].certificate_sha256 == expected, "%v: request_peer_identity names the client certificate", p)
 	}
 	testing.expect(t, app.peers[.HTTP1][1] == {}, "without a certificate request_peer_identity is the zero identity")
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	async.cert_pool_destroy(roots)
 	testing.expect(t, async.certificate_destroy(client_store) == nil, "client store destroyed")
 	us_end(t, app)
@@ -2925,7 +2925,7 @@ server_cancel_ends_a_handler_that_keeps_waiting :: proc(t: ^testing.T) {
 		testing.expectf(t, j.error != nil, "%v: the cancelled request is not a success (status %d)", p, j.status)
 	}
 	uc_free(run)
-	async.h3_pool_destroy(&site.pool)
+	h3e_pool_destroy(t, &site.pool)
 	us_end(t, app)
 	async.cert_pool_destroy(&site.roots)
 	for p in protocols {
@@ -3009,7 +3009,7 @@ server_websocket_destroyed_in_on_close_ends_cleanly :: proc(t: ^testing.T) {
 	testing.expect_value(t, us_count(&app.closed, .HTTP1), 1)
 	testing.expectf(t, app.failure[.HTTP1] == nil, "HTTP1: request_failure of a clean close: %v", app.failure[.HTTP1])
 	log.infof("websocket requests reset per protocol: %v", app.ws_resets)
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	async.cert_pool_destroy(roots)
 	us_end(t, app)
 }

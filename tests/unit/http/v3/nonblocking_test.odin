@@ -121,6 +121,45 @@ client_next_wait_bounds_the_sleep :: proc(t: ^testing.T) {
 	testing.expect(t, wait == 0 && !armed && !write)
 }
 
+// The earliest wait among the lanes no exchange holds: a held lane is its
+// holder's, a dead lane or an empty slot has none, and an abandoned handshake
+// is due now; nothing armed without an idle open lane.
+@(test)
+pool_next_wait_takes_the_earliest_idle_lane :: proc(t: ^testing.T) {
+	wait, armed := pool_next_wait(nil)
+	testing.expect(t, wait == 0 && !armed)
+
+	pool := new(Pool)
+	defer free(pool)
+	wait, armed = pool_next_wait(pool)
+	testing.expect(t, wait == 0 && !armed)
+
+	// Adopted, with nothing armed by its transport: the ceiling.
+	idle := new(Client)
+	defer free(idle)
+	idle.have_socket, idle.adopted = true, true
+	pool.slots[3].client = idle
+	wait, armed = pool_next_wait(pool)
+	testing.expect(t, wait == CLIENT_MAX_WAIT && armed)
+
+	// A lane no exchange holds before its handshake completed was abandoned:
+	// it is due now, for pool_maintain to close it.
+	early := new(Client)
+	defer free(early)
+	early.have_socket = true
+	pool.slots[7].client = early
+	wait, armed = pool_next_wait(pool)
+	testing.expect(t, wait == 0 && armed)
+
+	pool.slots[7].holds = 1
+	wait, armed = pool_next_wait(pool)
+	testing.expect(t, wait == CLIENT_MAX_WAIT && armed)
+
+	idle.dead = true
+	wait, armed = pool_next_wait(pool)
+	testing.expect(t, wait == 0 && !armed)
+}
+
 @(test)
 client_response_status_once_the_head_arrived :: proc(t: ^testing.T) {
 	status, ready := client_response_status(nil)

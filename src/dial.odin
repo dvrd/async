@@ -25,6 +25,9 @@ Dial_TLS :: struct {
 	next_protos:                 []string,
 	// Resumption: a ticket to offer and, with remember_tickets, where new
 	// tickets are stored (Go's ClientSessionCache). Both borrowed and optional.
+	// Over HTTP/3 the cache is borrowed until the exchange or tunnel that
+	// opened the lane ends: tickets the server sends later go to the pool's
+	// own cache.
 	session:                     ^Session,
 	client_session_cache:        ^Session_Cache,
 	remember_tickets:            bool,

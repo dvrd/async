@@ -289,7 +289,7 @@ h3_client_pushes_a_body_and_reuses_its_lane :: proc(t: ^testing.T) {
 		testing.expect_value(t, intrinsics.atomic_load(&client.policy), 2)
 	}
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -345,7 +345,7 @@ h3_exchange_cancel_mid_response_keeps_the_lane :: proc(t: ^testing.T) {
 		testing.expect_value(t, intrinsics.atomic_load(&client.policy), 1)
 	}
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -396,7 +396,7 @@ h3_exchange_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 		testing.expect_value(t, hello.peer_code, u64(0))
 	}
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -448,7 +448,7 @@ h3_client_two_tasks_share_a_pool :: proc(t: ^testing.T) {
 		free(clients[i])
 	}
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -493,7 +493,7 @@ h3_pool_zero_config_bounds_the_response :: proc(t: ^testing.T) {
 		testing.expect(t, len(j.received) <= async.HTTP_DEFAULT_MAX_BODY_SIZE, "no more than the default was read")
 	}
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -529,7 +529,7 @@ h3_client_bounds_the_decoded_body :: proc(t: ^testing.T) {
 		testing.expect(t, len(j.received) <= 20, "no more than max_decoded_bytes was read")
 	}
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -563,7 +563,7 @@ h3_client_decodes_gzip :: proc(t: ^testing.T) {
 		testing.expectf(t, string(j.received[:]) == H3E_GZIP_TEXT, "decoded %q", string(j.received[:]))
 	}
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -599,7 +599,7 @@ h3_client_reads_an_empty_coded_body :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(j.received), 0)
 	}
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -634,7 +634,7 @@ h3_client_range_offers_no_coding_and_206_passes_through :: proc(t: ^testing.T) {
 		testing.expectf(t, len(j.received) > 2 && j.received[0] == 0x1f && j.received[1] == 0x8b, "%d bytes as sent", len(j.received))
 	}
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -679,7 +679,7 @@ h3_client_caller_accept_encoding_and_stacked_codings_pass_through :: proc(t: ^te
 		}
 	}
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -776,7 +776,7 @@ h3_exchange_failed_head_releases_the_lane :: proc(t: ^testing.T) {
 		testing.expect(t, !c.held, "the failed exchange gave its lane back")
 	}
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -975,7 +975,7 @@ h3_client_tunnel_both_ways :: proc(t: ^testing.T) {
 		testing.expect_value(t, c.off_task, 0)
 	}
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -1014,7 +1014,7 @@ h3_tunnel_peer_reset_is_peer_reset :: proc(t: ^testing.T) {
 		testing.expectf(t, c.error == .Peer_Reset, "the tunnel's Error: %v", c.error)
 	}
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -1047,7 +1047,7 @@ h3_tunnel_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 		testing.expectf(t, c.failure == .Handle_Closed, "h3_tunnel_failure(...): %v", c.failure)
 	}
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -1094,7 +1094,7 @@ h3_tunnel_echoes_256_kib_without_polling :: proc(t: ^testing.T) {
 		testing.expect(t, c.finished, "the client finished")
 	}
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -1129,7 +1129,7 @@ h3_server_tunnel_wakes_at_its_deadline :: proc(t: ^testing.T) {
 	finished := sync.sema_wait_with_timeout(&c.done, 90 * time.Second)
 	testing.expect(t, finished, "the tunnel task finished")
 
-	async.h3_pool_destroy(pool)
+	h3e_pool_destroy(t, pool)
 	free(pool)
 	async.cert_pool_destroy(&roots)
 	h3e_stop(t, &app)
@@ -1216,8 +1216,8 @@ h3_server_shutdown_finishes_open_requests :: proc(t: ^testing.T) {
 		testing.expectf(t, len(track.allocation_map) == 0, "the listener left %d allocations", len(track.allocation_map))
 	}
 
-	async.h3_pool_destroy(first_pool)
-	async.h3_pool_destroy(second_pool)
+	h3e_pool_destroy(t, first_pool)
+	h3e_pool_destroy(t, second_pool)
 	free(first_pool)
 	free(second_pool)
 	async.cert_pool_destroy(&roots)

@@ -218,11 +218,17 @@ live_idle_stall_run :: proc(t: ^testing.T, ask: bool) -> (answered, server_close
 	// its socket empty (a step that finds nothing waits out the socket's
 	// 40 ms receive timeout), then is not stepped again: its idle deadline
 	// is at most LIVE_IDLE_TIMEOUT from now, and nothing of the client's
-	// waits in its socket unless the client sends its second request.
-	for _ in 0 ..< 64 {
-		_ = live_step(s)
-		if s.receive_run == 0 {
-			break
+	// waits in its socket unless the client sends its second request. The
+	// client's owner serves the idle lane in between (pool_maintain), as its
+	// contract asks, so the lane has answered what the server sent last and
+	// takes nothing in late after the gap.
+	for _ in 0 ..< 2 {
+		_ = pool_maintain(pool, time.time_add(time.now(), time.Second))
+		for _ in 0 ..< 64 {
+			_ = live_step(s)
+			if s.receive_run == 0 {
+				break
+			}
 		}
 	}
 	testing.expect(t, s.receive_run == 0, "the server took every datagram of the first exchange")

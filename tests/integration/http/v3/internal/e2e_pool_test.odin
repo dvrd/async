@@ -115,6 +115,55 @@ e2e_more_origins_than_lanes :: proc(t: ^testing.T) {
 	testing.expectf(t, held <= 2, "the servers still hold %d open connections for a pool of 2 lanes", held)
 }
 
+// pool_maintain does not wait on a blocking pool's idle lanes: it serves them
+// only while they drain. A pump that waited out the 40 ms receive timeout on
+// every idle lane made each pass of a waiting admission that much slower, and
+// the lane a new origin waits for closed later than its server's own close.
+@(test)
+pool_maintain_does_not_wait_on_an_idle_blocking_lane :: proc(t: ^testing.T) {
+	servers: [2]^E2E
+
+	for &f in servers {
+		f = new(E2E)
+
+		if !e2e_start(t, f) {
+			return
+		}
+	}
+
+	defer for f in servers {
+		e2e_stop(f)
+		free(f)
+	}
+
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	assert(pool_init(pool, {max_lanes = 2}, context.allocator) == .None)
+	testing.expect(t, !pool.config.nonblocking, "the pool blocks")
+	result := new(Client_Result)
+	defer free(result)
+
+	for f, index in servers {
+		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
+		testing.expectf(t, result.error == .None && result.body_len == 300, "origin %d: %v %q", index, result.error, e2e_reason(result))
+	}
+
+	used, _ := e2e_lanes(pool)
+	testing.expect_value(t, used, 2)
+	passes :: 10
+	started := time.tick_now()
+
+	for _ in 0 ..< passes {
+		testing.expect_value(t, pool_maintain(pool, time.time_add(time.now(), time.Second)), Client_Error.None)
+	}
+
+	took := time.tick_since(started)
+	// Two lanes waiting out 40 ms each would take 800 ms over ten passes.
+	testing.expectf(t, took < 200 * time.Millisecond, "%d passes over two idle lanes took %v", passes, took)
+	testing.expect(t, e2e_live_lane(pool) != nil, "the lanes stayed open")
+}
+
 // Scenario 7b: the server closed the pooled connection on its idle timeout.
 @(test)
 e2e_lane_is_replaced_after_the_server_idle_timeout :: proc(t: ^testing.T) {

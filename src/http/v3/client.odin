@@ -114,6 +114,10 @@ Pool_Slot :: struct {
 	origin:                [256]u8,
 	origin_len:            int,
 	client:                ^Client,
+	// The lane's number in its pool (Pool.lanes), new for every lane the
+	// slot takes: a client's address and its socket's descriptor are reused,
+	// so they do not tell one lane from the next.
+	lane:                  u64,
 	// Who holds the lane, and how many times (pool_admit with a holder):
 	// a held lane is used, drained and maintained only by its holder, and
 	// never freed while held; pool_lookup skips it. Released by
@@ -143,6 +147,7 @@ Pool :: struct {
 	draining:       bool,
 	sessions:       tls.Session_Cache,
 	slots:          [POOL_CAP]Pool_Slot,
+	lanes:          u64,
 	evict:          int,
 }
 
@@ -186,7 +191,12 @@ Client :: struct {
 	initial_at:              int,
 	received_bytes:          u64,
 	shutdown:                Goaway_State,
+	// Where the lane stores the tickets its server sends: the opening
+	// request's cache while its exchange or tunnel runs, then the pool's own
+	// (pool_sessions), so a cache the caller frees after the exchange is
+	// never written.
 	session_cache:           ^tls.Session_Cache,
+	pool_sessions:           ^tls.Session_Cache,
 	roots_identity:          [32]u8,
 	offered_session:         tls.Session,
 	have_session, early_offered, early_started, early_request_queued, early_sent: bool,
@@ -875,6 +885,9 @@ pool_admit :: proc(
 		if slot.client == nil {
 			return nil, false, .Network
 		}
+
+		pool.lanes += 1
+		slot.lane = pool.lanes
 
 		slot.holder = nil
 		slot.holds = 0
@@ -3543,6 +3556,16 @@ client_connect_draining :: proc(t: ^Client_Connect) -> bool {
 
 // Gives back the tunnel's hold on its lane.
 client_connect_release :: proc(t: ^Client_Connect) {
+	if c := t.slot.client if t.slot != nil else nil; c != nil && !c.dead {
+		// As pool_exchange_end: a handshake that did not complete closes the
+		// lane, and the request's session cache goes back.
+		if !c.adopted {
+			client_abandon_handshake(c)
+		}
+
+		client_session_cache_return(c)
+	}
+
 	if t.slot != nil && t.holder != nil && t.slot.holder == t.holder && t.slot.holds > 0 {
 		t.slot.holds -= 1
 		if t.slot.holds == 0 {
@@ -4005,6 +4028,8 @@ pool_connect_open :: proc(
 		if !client_start(c, address, name, roots, deadline, &open_request, pool.config.idle) {
 			return c.err
 		}
+
+		c.pool_sessions = &pool.sessions
 	}
 
 	c.deadline = deadline_tick(deadline)

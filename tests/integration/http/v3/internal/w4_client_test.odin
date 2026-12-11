@@ -584,10 +584,13 @@ w4_client_early_data_carries_safe_methods_only :: proc(t: ^testing.T) {
 	}
 }
 
-// An exchange sent in 0-RTT and ended before the handshake completed cancels
-// its request: the next exchange on the lane gets its own response.
+// An exchange sent in 0-RTT and ended before the handshake completed closes
+// its lane and tells the server, which drops the request: the handshake
+// borrowed the exchange's roots and session cache, which its owner may free
+// once it ended. The next exchange opens a lane of its own and gets its own
+// response.
 @(test)
-w4_client_early_exchange_ended_before_the_handshake_is_cancelled :: proc(t: ^testing.T) {
+w4_client_early_exchange_ended_before_the_handshake_closes_its_lane :: proc(t: ^testing.T) {
 	keys: tls.Server_Ticket_Keys
 	assert(tls.server_ticket_keys_init(&keys) == nil)
 	defer tls.server_ticket_keys_close(&keys)
@@ -655,20 +658,25 @@ w4_client_early_exchange_ended_before_the_handshake_is_cancelled :: proc(t: ^tes
 		return
 	}
 	pool_exchange_end(&a)
-
-	until = time.time_add(time.now(), E2E_EXCHANGE_WAIT)
-	for !lane.adopted && time.diff(time.now(), until) > 0 {
-		alive, idle := client_pump_once(lane)
-		if !alive {
-			break
+	testing.expectf(t, lane.dead && lane.err == .Cancelled, "the abandoned lane closed: %v %q", lane.err, string(lane.reason_buf[:lane.reason_len]))
+	// The server is told (CONNECTION_CLOSE, APPLICATION_ERROR), so it drops
+	// the 0-RTT request instead of answering it.
+	// Well under the server's 30 s handshake deadline, which would let the
+	// connection go without the close.
+	told := false
+	until = time.time_add(time.now(), 10 * time.Second)
+	for !told && time.diff(time.now(), until) > 0 {
+		sync.lock(&f.lock)
+		told = true
+		for c in f.listener.peers {
+			if peer := live_of(c); peer != nil && !peer.dead && !peer.complete {
+				told = false
+			}
 		}
-		if idle {
-			time.sleep(time.Millisecond)
-		}
+		sync.unlock(&f.lock)
+		time.sleep(2 * time.Millisecond)
 	}
-	if !testing.expectf(t, lane.adopted && !lane.dead, "the lane completed its handshake: %q", string(lane.reason_buf[:lane.reason_len])) {
-		return
-	}
+	testing.expect(t, told, "the server let the abandoned lane's connection go")
 
 	b: Pool_Exchange
 	request.target = "/fix/7"
@@ -678,9 +686,10 @@ w4_client_early_exchange_ended_before_the_handshake_is_cancelled :: proc(t: ^tes
 		return
 	}
 	defer pool_exchange_end(&b)
-	testing.expect(t, b.client == lane, "the second exchange reuses the lane")
+	// The first lane is dead, so the second exchange runs on a lane of its
+	// own (its memory may be the first's, freed and taken again).
 	finished, error := nb_run(&b)
-	testing.expectf(t, finished && error == .None, "second exchange: %v %v %q", finished, error, string(lane.reason_buf[:lane.reason_len]))
+	testing.expectf(t, finished && error == .None, "second exchange: %v %v %q", finished, error, string(b.client.reason_buf[:b.client.reason_len]))
 	testing.expect_value(t, b.client.body_len, 7)
 }
 

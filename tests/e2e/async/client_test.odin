@@ -412,7 +412,7 @@ uc_site_start :: proc(t: ^testing.T, site: ^UC_Site, r: ^async.Runtime, protocol
 
 uc_site_stop :: proc(t: ^testing.T, site: ^UC_Site) {
 	us_stop(t, &site.app)
-	async.h3_pool_destroy(&site.pool)
+	h3e_pool_destroy(t, &site.pool)
 	us_end(t, &site.app)
 	async.cert_pool_destroy(&site.roots)
 }
@@ -997,7 +997,7 @@ client_cancel_mid_response_frees_everything :: proc(t: ^testing.T) {
 		testing.expectf(t, run.cancelled[i][1] == .Host_Cancelled, "%v: read after cancel: %v", config.protocols, run.cancelled[i][1])
 		testing.expectf(t, run.cancelled[i][2] == .Host_Cancelled, "%v: write after cancel: %v", config.protocols, run.cancelled[i][2])
 	}
-	testing.expect_value(t, async.h3_pool_destroy(pool), nil)
+	h3e_pool_destroy(t, pool)
 	sync.mutex_lock(&track.mutex)
 	left := len(track.allocation_map)
 	sync.mutex_unlock(&track.mutex)
@@ -1051,7 +1051,7 @@ client_destroy_keeps_heads_until_the_exchange_is_destroyed :: proc(t: ^testing.T
 		testing.expectf(t, run.live[i], "%v: the head's fields are live after client_destroy", config.protocols)
 		testing.expectf(t, run.same[i], "%v: and read as they did (%s)", config.protocols, string(run.field[i][:run.field_len[i]]))
 	}
-	testing.expect_value(t, async.h3_pool_destroy(pool), nil)
+	h3e_pool_destroy(t, pool)
 	sync.mutex_lock(&track.mutex)
 	left := len(track.allocation_map)
 	sync.mutex_unlock(&track.mutex)
@@ -1558,7 +1558,7 @@ client_trailers_follow_the_response_over_http3 :: proc(t: ^testing.T) {
 	testing.expect_value(t, j.trailer_count, 1)
 	testing.expectf(t, string(j.trailer_text[:j.trailer_len]) == "x-checksum: abc", "trailer %q", string(j.trailer_text[:j.trailer_len]))
 	uc_free(&run)
-	testing.expect_value(t, async.h3_pool_destroy(pool), nil)
+	h3e_pool_destroy(t, pool)
 	async.cert_pool_destroy(roots)
 	uc_h3_stop(peer)
 	end_runtime(t, &r)

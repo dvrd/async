@@ -1936,6 +1936,7 @@ internal	H3_Client.initial_at	field	int
 internal	H3_Client.received_bytes	field	u64
 internal	H3_Client.shutdown	field	Goaway_State
 internal	H3_Client.session_cache	field	^tls.Session_Cache
+internal	H3_Client.pool_sessions	field	^tls.Session_Cache
 internal	H3_Client.roots_identity	field	[32]u8
 internal	H3_Client.offered_session	field	tls.Session
 internal	H3_Client.have_session	field	bool
@@ -2222,6 +2223,8 @@ internal	H3_HANDLER_YIELDS	const	untyped integer
 internal	H3_Handler	type	#type proc(l: ^H3_Server, request: ^H3_Request, user: rawptr) -> Resume_Result
 internal	H3_Idle_Config.timeout	field	time.Duration
 internal	H3_Idle_Config.disable	field	bool
+internal	H3_Keeper	struct	struct
+internal	H3_Keeper_Watch	struct	struct
 internal	H3_Live_Config	alias	http3_api.Live_Config
 internal	H3_Live_Config	target	struct
 internal	H3_Live_Config.request_phases	field	Request_Phase_Policy
@@ -3661,6 +3664,15 @@ internal	h3_failure_cause	proc	proc(f: H3_Failure_Detail) -> Error
 internal	h3_forward	proc	proc(user: rawptr, shard: int, packet: []u8, from: net.Endpoint, metadata: net.UDP_Metadata) -> bool
 internal	h3_handler_finished	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_handler_started	proc	proc(l: ^H3_Server, rec: ^H3_Record)
+internal	h3_keeper_arm	proc	proc(p: ^H3_Pool, r: ^Runtime)
+internal	h3_keeper_cancel	proc	proc(data: rawptr) -> Resume_Result
+internal	h3_keeper_done	proc	proc(data: rawptr)
+internal	h3_keeper_drop_held	proc	proc(p: ^H3_Pool)
+internal	h3_keeper_resume	proc	proc(data: rawptr) -> Resume_Result
+internal	h3_keeper_spawn	proc	proc(p: ^H3_Pool, k: ^H3_Keeper, r: ^Runtime, at: time.Tick)
+internal	h3_keeper_unwatch	proc	proc(k: ^H3_Keeper)
+internal	h3_keeper_watch	proc	proc(k: ^H3_Keeper) -> (ready: bool)
+internal	h3_keeper_watch_close	proc	proc(w: ^H3_Keeper_Watch)
 internal	h3_lane_fields	proc	proc(c: ^http3.Client, field: proc(c: ^http3.Client, index: int) -> (http3.Field, bool), allocator: mem.Allocator) -> ([]http.Header, []u8, bool)
 internal	h3_listen_config_resolve	proc	proc(config: H3_Server_Config) -> (http3.Live_Config, bool)
 internal	h3_listener_count	proc	proc(settings: H3_Server_Config, runtime: ^Runtime) -> int

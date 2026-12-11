@@ -1617,7 +1617,7 @@ wse_h3_run :: proc(t: ^testing.T, r: ^async.Runtime, server: ^WSE_H3_Server, cli
 		}
 		released, accepts := sync.atomic_load(&server.released), sync.atomic_load(&server.accepts)
 		testing.expectf(t, released >= accepts, "the listener released the request: %d of %d", released, accepts)
-		async.h3_pool_destroy(pool)
+		h3e_pool_destroy(t, pool)
 		free(pool, runtime.heap_allocator())
 		async.cert_pool_destroy(&roots)
 	}
