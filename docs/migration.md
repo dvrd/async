@@ -6,9 +6,9 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
-### An HTTP/3 retry that cannot begin goes to TCP only by the fallback rule
+### One rule sends a request from HTTP/3 to TCP: surf's, or not processed and replayable
 
-A request HTTP/3 did not process (H3_REQUEST_REJECTED, above a GOAWAY's id, or a lost lane) is sent again over HTTP/3. When that second begin failed, the `Client` sent the request over TCP whenever it spoke TCP, a POST or a request with a body included. It now goes to TCP only when the fallback rule allows it (a GET or HEAD without a body, nothing on the wire, as after any HTTP/3 failure); otherwise the exchange fails with the begin's error and `client_exchange_failure` still names the HTTP/3 failure. **Hosts check:** a host that relied on a rejected POST reaching TCP sends it again itself.
+Each path from HTTP/3 to TCP now asks `client_tcp_allowed`: a request goes to TCP when surf's rule allows it (a GET or HEAD without a body or trailers, none of it on the wire), or when the server cannot have processed it and its body can be sent again. It was not processed when the server rejected it (H3_REQUEST_REJECTED, or above a GOAWAY's id) or when none of it reached the wire (RFC 9114 sections 4.1.1 and 5.2), whatever its method; its body can be sent again while the caller pushed none of it. Before, a failed HTTP/3 begin sent only surf's requests to TCP, and a retry whose second begin failed sent any request there, a POST whose body had been pushed included. **Hosts check:** a POST that HTTP/3 could not begin, or that the server rejected, now goes to TCP on a client that also speaks it, before the caller pushed its body.
 
 ### An HTTP/3 connection's graceful shutdown no longer waits for a wake between its steps
 
@@ -20,7 +20,7 @@ After a graceful shutdown, an HTTP/3 connection closes without waiting for the c
 
 ### An HTTP/3 request that cannot fall back to TCP gets its whole deadline
 
-The `Client` gave HTTP/3 half of what remained of a request's deadline in every case, keeping the other half for the fallback to TCP. A request that can never fall back (a client whose `protocols` hold no TCP protocol, a method other than GET or HEAD, a body) failed with `.Deadline_Exceeded` at half the deadline its caller passed, the other half unused, though `client_exchange_begin` says the deadline bounds the whole exchange. Such a request now gets the whole deadline over HTTP/3; a GET or HEAD without a body on a client that also speaks HTTP/1.1 or HTTP/2 gets half while it may still fall back, and the whole deadline from the moment it can no longer fall back (its request reached the wire): it used to keep the half for its whole exchange, so a download running well over HTTP/3 failed at half the deadline. **Hosts check:** none; an HTTP/3-only request that used to fail at half its deadline now runs to it.
+The `Client` gave HTTP/3 half of what remained of a request's deadline in every case, keeping the other half for the fallback to TCP. A request that can never fall back (a client whose `protocols` hold no TCP protocol) failed with `.Deadline_Exceeded` at half the deadline its caller passed, the other half unused, though `client_exchange_begin` says the deadline bounds the whole exchange. Such a request now gets the whole deadline over HTTP/3; a request on a client that also speaks HTTP/1.1 or HTTP/2 gets half while it may still go to TCP (`client_tcp_allowed`), and the whole deadline from the moment it no longer may (its request reached the wire): it used to keep the half for its whole exchange, so a download running well over HTTP/3 failed at half the deadline. **Hosts check:** none; an HTTP/3-only request that used to fail at half its deadline now runs to it.
 
 ### HTTP/1.1 takes a request's head from per-worker blocks, with no allocation per request
 

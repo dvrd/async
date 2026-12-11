@@ -23,13 +23,14 @@ package async
 //   anything else HTTP/1.1), at most max_connections of them. Until the first
 //   connection says which protocol the origin speaks only one is dialed.
 // - HTTP/3 (.HTTP3 in protocols, an https URL): the request goes to h3_pool
-//   first. When HTTP/3 fails before any of the request reached the wire, the
-//   request is a GET or HEAD without a body or trailers, it was not cancelled
-//   and its deadline has not passed, it is sent once more over TCP
-//   (client_fallback_allowed). Such a request gets half the remaining
-//   deadline for HTTP/3, and keeps the rest for TCP, until it can no longer
-//   fall back (client_h3_extend); any other gets the whole of it
-//   (client_h3_attempt_deadline).
+//   first. When HTTP/3 fails without a response, the request is sent once
+//   more over TCP when it was not cancelled, its deadline has not passed, and
+//   either it is a GET or HEAD without a body or trailers none of which
+//   reached the wire, or the server cannot have processed it (it rejected it,
+//   or none of it reached the wire) and its body can be sent again
+//   (client_tcp_allowed). While that may still happen it has half the
+//   remaining deadline for HTTP/3, the rest kept for TCP, then the whole of
+//   it (client_h3_attempt_deadline, client_h3_extend).
 // - Retry (client_retry): a request whose caller pushed no body octet yet is
 //   sent once more on another connection when the server cannot have
 //   processed it: an idempotent request on a reused HTTP/1.1 connection that
@@ -836,7 +837,7 @@ client_exchange_begin :: proc(
 			return {}
 		}
 
-		if !client_fallback_allowed(c, x, false) {
+		if !client_tcp_allowed(c, x, false) {
 			failure := Client_Failure_Detail {
 				protocol = .HTTP3,
 				h3       = h3_exchange_detail(&x._h3, "client_exchange_begin"),
@@ -1780,12 +1781,12 @@ client_h3_deadline :: proc(r: ^Runtime, deadline: Deadline) -> Deadline {
 }
 
 // The HTTP/3 attempt's deadline for x. Half of what remains is kept for TCP
-// only when x may fall back to it: a request that cannot (a client without
-// TCP, a method other than GET or HEAD, a body) would otherwise fail at half
-// the deadline its caller gave, with the other half unused. Without a
-// caller's deadline the attempt has CLIENT_H3_TIMEOUT.
+// only when x may go there (client_tcp_allowed): a request that cannot (a
+// client without TCP, a body the caller already pushed) would otherwise fail
+// at half the deadline its caller gave, with the other half unused. Without
+// a caller's deadline the attempt has CLIENT_H3_TIMEOUT.
 client_h3_attempt_deadline :: proc(c: ^Client, x: ^Client_Exchange) -> Deadline {
-	if x._deadline == {} || client_fallback_allowed(c, x, false) {
+	if x._deadline == {} || client_tcp_allowed(c, x, false) {
 		return client_h3_deadline(c._runtime, x._deadline)
 	}
 
@@ -1793,8 +1794,8 @@ client_h3_attempt_deadline :: proc(c: ^Client, x: ^Client_Exchange) -> Deadline 
 }
 
 // The request's whole deadline for an HTTP/3 attempt that kept half of it
-// for TCP, once it can no longer fall back (its request reached the wire, or
-// the fallback rule refuses it otherwise): from then on the deadline the
+// for TCP, once it can no longer go there (its request reached the wire, or
+// client_tcp_allowed refuses it otherwise): from then on the deadline the
 // caller passed bounds the exchange, body included, as client_exchange_begin
 // says. Without this a download running well over HTTP/3 failed at half that
 // deadline.
@@ -1805,7 +1806,7 @@ client_h3_extend :: proc(c: ^Client, x: ^Client_Exchange) {
 
 	on_wire, _ := h3_exchange_sent(&x._h3)
 
-	if client_fallback_allowed(c, x, on_wire) {
+	if client_tcp_allowed(c, x, on_wire) {
 		return
 	}
 
@@ -1843,8 +1844,33 @@ client_h3_begin :: proc(c: ^Client, x: ^Client_Exchange) -> Error {
 	return {}
 }
 
-// surf's rule for sending a request again over TCP after HTTP/3 failed. A
-// request without a caller's deadline gets head_timeout afresh for TCP
+// Whether a request HTTP/3 ended without a response may be sent over TCP
+// instead: by surf's rule (client_fallback_allowed), or because the server
+// cannot have processed it and its body can be sent again. A request the
+// server rejected (H3_REQUEST_REJECTED, or above its GOAWAY's id: http3
+// Client_Error.Request_Rejected), or one none of which reached the wire, was
+// not processed (RFC 9114 sections 4.1.1 and 5.2), whatever its method; its
+// body can be sent again while the caller pushed none of it and finished it
+// without trailers. Every path to TCP asks this, and the HTTP/3 attempt keeps
+// half its deadline while it holds (client_h3_attempt_deadline).
+client_tcp_allowed :: proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) -> bool {
+	if client_fallback_allowed(c, x, on_wire) {
+		return true
+	}
+
+	// The HTTP/3 exchange's failure, or the one a retry kept when its new
+	// exchange could not begin (client_h3_retry).
+	rejected :=
+		x._h3._failure.client == .Request_Rejected ||
+		x._failure.h3.client == .Request_Rejected
+	replayable := x._written == 0 && !x._trailers
+
+	return client_tcp_open(c, x) && (rejected || !on_wire) && replayable
+}
+
+// surf's rule for sending a request again over TCP after HTTP/3 failed: a
+// GET or HEAD without a body or trailers, none of it on the wire. A request
+// without a caller's deadline gets head_timeout afresh for TCP
 // (client_h3_fallback), so its first one having passed does not refuse it.
 client_fallback_allowed :: proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) -> bool {
 	method := x._request.method
@@ -1855,6 +1881,14 @@ client_fallback_allowed :: proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) 
 		x._content_length <= 0 &&
 		x._written == 0 &&
 		!x._trailers &&
+		client_tcp_open(c, x) \
+	)
+}
+
+// Whether TCP can take x at all: the client speaks it and is not closing,
+// x was not cancelled, has not fallen back before, and has time left.
+client_tcp_open :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
+	return(
 		!x._cancelled &&
 		!x._fell_back &&
 		!c._cancelled &&
@@ -1900,9 +1934,9 @@ client_h3_retry_cause :: proc(x: ^Client_Exchange) -> bool {
 // lets such a request be treated "as though [it] had never been sent at
 // all", and section 5.2 says the same of one
 // above a GOAWAY. It goes to the pool again, which opens a new lane when the
-// old one is going away. When HTTP/3 cannot begin it goes to TCP only as the
-// fallback rule allows (client_fallback_allowed), as after any HTTP/3
-// failure; otherwise it fails with the error of that begin. True when it was
+// old one is going away. When HTTP/3 cannot begin it goes to TCP when
+// client_tcp_allowed says so, as after any HTTP/3 failure; otherwise it fails
+// with the error of that begin. True when it was
 // sent again (or failed trying).
 client_h3_retry :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 	h3 := &x._h3
@@ -1926,7 +1960,7 @@ client_h3_retry :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 	if error := client_h3_begin(c, x); error != nil {
 		x._h3 = {}
 		x._failure.h3 = failure
-		if client_fallback_allowed(c, x, on_wire) {
+		if client_tcp_allowed(c, x, on_wire) {
 			client_queue_for_tcp(c, x)
 		} else {
 			client_exchange_fail(x, error)
@@ -1962,7 +1996,7 @@ client_h3_fallback :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 
 	on_wire, _ := h3_exchange_sent(h3)
 
-	if !client_fallback_allowed(c, x, on_wire) {
+	if !client_tcp_allowed(c, x, on_wire) {
 		return false
 	}
 

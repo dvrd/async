@@ -298,13 +298,15 @@ client_h3_gets_half_the_deadline :: proc(t: ^testing.T) {
 	testing.expectf(t, left >= CLIENT_H3_TIMEOUT - time.Second, "no deadline: %v", left)
 }
 
-// HTTP/3 keeps half of the request's deadline for TCP only when the request
-// may fall back to it; a request that cannot (no TCP in the protocols, a
-// POST, a body) gets the whole deadline, which then bounds its exchange as
-// client_exchange_begin says. It used to get half in every case and failed
-// with .Deadline_Exceeded at half the deadline its caller gave.
+// HTTP/3 keeps half of the request's deadline for TCP only while the request
+// may go there (client_tcp_allowed): at its begin any request on a client
+// that speaks TCP may, since none of it reached the wire; a request that
+// cannot (no TCP in the protocols, a body the caller already pushed) gets the
+// whole deadline, which then bounds its exchange as client_exchange_begin
+// says. It used to get half in every case and failed with
+// .Deadline_Exceeded at half the deadline its caller gave.
 @(test)
-client_h3_keeps_half_for_tcp_only_when_it_may_fall_back :: proc(t: ^testing.T) {
+client_h3_keeps_half_for_tcp_only_when_it_may_go_there :: proc(t: ^testing.T) {
 	r: Runtime
 	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer destroy(&r)
@@ -324,23 +326,27 @@ client_h3_keeps_half_for_tcp_only_when_it_may_fall_back :: proc(t: ^testing.T) {
 	}
 	now := deadline_after(&r, 0)
 	deadline := deadline_after(&r, 10 * time.Second)
+	halved :: proc(attempt, now: Deadline) -> bool {
+		left := time.Duration(attempt.at - now.at)
+		return left > 4 * time.Second && left <= 5 * time.Second + 100 * time.Millisecond
+	}
 
 	x := Client_Exchange {
 		_request        = &get,
 		_content_length = -1,
 		_deadline       = deadline,
 	}
-	half := time.Duration(client_h3_attempt_deadline(&both, &x).at - now.at)
-	testing.expectf(t, half > 4 * time.Second && half <= 5 * time.Second + 100 * time.Millisecond, "a GET that may fall back: %v", half)
-	testing.expect(t, client_h3_attempt_deadline(&only, &x) == deadline, "a GET without TCP to fall back to")
-	x._content_length = 5
-	testing.expect(t, client_h3_attempt_deadline(&both, &x) == deadline, "a GET with a body")
+	testing.expect(t, halved(client_h3_attempt_deadline(&both, &x), now), "a GET that may fall back")
+	testing.expect(t, client_h3_attempt_deadline(&only, &x) == deadline, "a GET without TCP to go to")
 	x = {
 		_request        = &post,
 		_content_length = 5,
 		_deadline       = deadline,
 	}
-	testing.expect(t, client_h3_attempt_deadline(&both, &x) == deadline, "a POST")
+	testing.expect(t, halved(client_h3_attempt_deadline(&both, &x), now), "a POST none of which was sent")
+	testing.expect(t, client_h3_attempt_deadline(&only, &x) == deadline, "a POST without TCP to go to")
+	x._written = 1
+	testing.expect(t, client_h3_attempt_deadline(&both, &x) == deadline, "a POST whose body was pushed")
 
 	x = {
 		_request        = &post,
@@ -1126,12 +1132,16 @@ client_exchange_config_deadline_is_checked :: proc(t: ^testing.T) {
 	testing.expect_value(t, destroy(&r), nil)
 }
 
-// A request HTTP/3 did not process is sent again; when HTTP/3 cannot begin
-// for it (here: the client has no h3_pool), it goes to TCP only as the
-// fallback rule allows. A POST fails with the begin's error instead of
-// going to TCP: it used to go there whenever the client spoke TCP.
+// A request HTTP/3 ended without a response goes to TCP when surf's rule
+// allows it (a GET or HEAD without a body, none of it on the wire), or when
+// the server cannot have processed it (it rejected it, or none of it reached
+// the wire) and its body can be sent again (none of it pushed): RFC 9114
+// sections 4.1.1 and 5.2 let such a request be retried whatever its method.
+// A retry whose HTTP/3 begin fails (here: the client has no h3_pool) asks the
+// same: a rejected POST with nothing pushed goes to TCP; a POST that failed
+// once on the wire without a rejection, or whose body was pushed, does not.
 @(test)
-client_h3_retry_goes_to_tcp_only_by_the_fallback_rule :: proc(t: ^testing.T) {
+client_h3_goes_to_tcp_when_unprocessed_and_replayable :: proc(t: ^testing.T) {
 	r: Runtime
 	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer destroy(&r)
@@ -1139,7 +1149,7 @@ client_h3_retry_goes_to_tcp_only_by_the_fallback_rule :: proc(t: ^testing.T) {
 		_runtime = &r,
 		_config  = {protocols = {.HTTP1, .HTTP3}},
 	}
-	rejected :: proc(c: ^Client, request: ^HTTP_Request, length: i64) -> Client_Exchange {
+	failed :: proc(c: ^Client, request: ^HTTP_Request, length: i64, rejected: bool) -> Client_Exchange {
 		x := Client_Exchange {
 			_client         = c,
 			_state          = .H3,
@@ -1148,7 +1158,9 @@ client_h3_retry_goes_to_tcp_only_by_the_fallback_rule :: proc(t: ^testing.T) {
 			_head_bound     = true,
 		}
 		x._h3._error = .Peer_Reset
-		x._h3._failure.client = .Request_Rejected
+		if rejected {
+			x._h3._failure.client = .Request_Rejected
+		}
 
 		return x
 	}
@@ -1156,16 +1168,32 @@ client_h3_retry_goes_to_tcp_only_by_the_fallback_rule :: proc(t: ^testing.T) {
 	post := HTTP_Request {
 		method = .POST,
 	}
-	x := rejected(&c, &post, 5)
+	x := failed(&c, &post, 5, true)
 	testing.expect(t, client_h3_retry(&c, &x), "the rejected POST is retried")
-	testing.expectf(t, x._state == .Failed && !x._fell_back, "the POST went to TCP: state %v", x._state)
-	testing.expect(t, x._error != nil, "the POST failed")
+	testing.expectf(t, x._state == .Queued && x._fell_back, "the rejected POST goes to TCP: state %v", x._state)
 	testing.expect_value(t, x._failure.h3.client, http3.Client_Error.Request_Rejected)
+
+	x = failed(&c, &post, 5, false)
+	testing.expect(t, !client_tcp_allowed(&c, &x, true), "a POST that failed on the wire without a rejection")
+	testing.expect(t, client_tcp_allowed(&c, &x, false), "a POST none of which reached the wire")
+	x = failed(&c, &post, 5, true)
+	x._written = 5
+	testing.expect(t, !client_tcp_allowed(&c, &x, true), "a rejected POST whose body was pushed")
 
 	get := HTTP_Request {
 		method = .GET,
 	}
-	x = rejected(&c, &get, -1)
+	x = failed(&c, &get, -1, true)
 	testing.expect(t, client_h3_retry(&c, &x), "the rejected GET is retried")
 	testing.expectf(t, x._state == .Queued && x._fell_back, "the GET falls back to TCP: state %v", x._state)
+	x = failed(&c, &get, -1, false)
+	testing.expect(t, client_tcp_allowed(&c, &x, false), "a GET none of which reached the wire")
+	testing.expect(t, !client_tcp_allowed(&c, &x, true), "a GET that failed on the wire without a rejection")
+
+	only := Client {
+		_runtime = &r,
+		_config  = {protocols = {.HTTP3}},
+	}
+	x = failed(&only, &post, 5, true)
+	testing.expect(t, !client_tcp_allowed(&only, &x, true), "a rejected POST on a client without TCP")
 }

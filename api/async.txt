@@ -3192,7 +3192,9 @@ internal	client_retry_waiting	proc	proc(c: ^Client) -> bool
 internal	client_shed_served	proc	proc(c: ^Client) -> bool
 internal	client_stale	proc	proc(conn: ^Client_Connection) -> bool
 internal	client_tcp	proc	proc(c: ^Client) -> bool
+internal	client_tcp_allowed	proc	proc(c: ^Client, x: ^Client_Exchange, on_wire: bool) -> bool
 internal	client_tcp_deadline	proc	proc(c: ^Client, deadline: Deadline) -> Deadline
+internal	client_tcp_open	proc	proc(c: ^Client, x: ^Client_Exchange) -> bool
 internal	client_unregister	proc	proc(c: ^Client, x: ^Client_Exchange)
 internal	client_valid	proc	proc(c: ^Client) -> bool
 internal	client_waiting	proc	proc(c: ^Client) -> bool
