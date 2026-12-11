@@ -1837,7 +1837,11 @@ live_send_application :: proc(s: ^Live) {
 	now := transport_now_us()
 	timer := quic.connection_timer(&s.transport, now)
 
-	if timer.armed && timer.at <= now {
+	// A pacer's release is not served here, a datagram on its own: the pump
+	// below sends what the pacer's tokens allow, in one batch with the rest.
+	if timer.armed && timer.at <= now && timer.kind == .Pacing {
+		quic.pacer_wake(&s.transport, now)
+	} else if timer.armed && timer.at <= now {
 		n, e := quic.connection_on_timeout(&s.transport, now, packet[:])
 
 		if e != .None && !transport_output_wait(e) {
@@ -3026,7 +3030,10 @@ client_application_drive :: proc(c: ^Client) -> bool {
 	now := transport_now_us()
 	timer := quic.connection_timer(&c.transport, now)
 
-	if timer.armed && timer.at <= now {
+	// A pacer's release is left to the pump below, as on the server.
+	if timer.armed && timer.at <= now && timer.kind == .Pacing {
+		quic.pacer_wake(&c.transport, now)
+	} else if timer.armed && timer.at <= now {
 		n, e := quic.connection_on_timeout(&c.transport, now, packet[:])
 
 		if e != .None && !transport_output_wait(e) {

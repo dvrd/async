@@ -958,3 +958,29 @@ reap_releases_the_marked_records_that_are_done :: proc(t: ^testing.T) {
 	reap(c)
 	testing.expect(t, find_buf(c, 12) == nil, "marked again once done, released")
 }
+
+// pacer_wake lets the held packet go once the pacer's timer is due: the
+// timer disarms whether or not the pump that follows sends (a congestion
+// window that is full holds it then, and its own timers take over).
+@(test)
+pacer_wake_disarms_a_due_pacing_timer :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	c.model.initialized = true
+	c.model.max_datagram_size = 1200
+	c.model.congestion_window = 120000
+	c.model.smoothed_rtt = 100
+	c.model.pacer_at = 50
+	c.model.pacer_tokens = 0
+	c.model.pacer_blocked = true
+	c.model.pacer_need = 1200
+
+	pacer_wake(c, 50)
+	testing.expect(t, c.model.pacer_blocked, "not due yet")
+	at, armed := recovery_pacing_timer(&c.model)
+	testing.expect(t, armed && at == 51)
+	pacer_wake(c, 51)
+	testing.expect(t, !c.model.pacer_blocked, "due: released")
+	_, armed = recovery_pacing_timer(&c.model)
+	testing.expect(t, !armed, "and disarmed")
+}

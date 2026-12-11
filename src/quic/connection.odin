@@ -807,6 +807,16 @@ cancel :: proc(c: ^Connection) {
 	pool_reset(c)
 }
 
+// The pacer's timer is due: the packet it held back may go, and the timer is
+// disarmed until a packet waits for the pacer again. For a caller that pumps
+// next, so the release goes out with whatever else is ready rather than as a
+// datagram of its own (connection_on_timeout).
+pacer_wake :: proc(c: ^Connection, now: i64) {
+	if at, armed := recovery_pacing_timer(&c.model); armed && now >= at {
+		c.model.pacer_blocked = false
+	}
+}
+
 connection_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
 	if c != nil && c.initialized && !c.cancelled && c.phase == .Failed && c.closing_len > 0 {
 		return { armed = now < c.draining_until, at = c.draining_until }
