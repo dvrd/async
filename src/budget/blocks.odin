@@ -7,11 +7,14 @@ import "core:sync"
 // A thread's spare blocks of one size, taken from backing and kept for reuse,
 // so the arenas that draw on the pool call no allocator in the steady state.
 //
-// One thread owns a pool: the first to take from it. Only the owner takes. A
-// block given back on the owner joins its spares; one given back on another
-// thread goes onto returned, a lock-free stack the owner drains when its
-// spares run out. Spares past keep go back to backing, so a pool does not
-// stay at its peak.
+// A pool is bound to one thread: the first to take from it owns it for good,
+// and only the owner takes (a worker's pool, used by that worker's tasks). A
+// take from another thread would race the owner's spare list without a
+// lock, so block_claim stops it with ensure, deliberately kept under
+// -disable-assert. A block given back on the owner joins its spares; one
+// given back on another thread goes onto returned, a lock-free stack the
+// owner drains when its spares run out. Spares past keep go back to
+// backing, so a pool does not stay at its peak.
 //
 // gauge, when set, counts every block the pool took from backing that no
 // scope charges: its spares, the returned ones and those an unmanaged arena

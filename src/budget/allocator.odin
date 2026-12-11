@@ -161,7 +161,7 @@ create :: proc(scope: Scope, config: Config = {}) -> (Binding, Error) {
 	state.default_scope = retained
 	state.block = config.charge_block
 	if state.block == 0 do state.block = DEFAULT_CHARGE_BLOCK
-	rt.rand_bytes(mem.slice_to_bytes(state.cookie[:]))
+	state.cookie = binding_key(state)
 	state.stats.metadata_bytes = u64(size_of(State))
 	return { state }, {}
 }
@@ -287,6 +287,46 @@ header_of :: proc(state: ^State, pointer: rawptr) -> ^Header {
 // Whether header is one state sealed for pointer.
 header_valid :: proc(state: ^State, header: ^Header, pointer: rawptr) -> bool {
 	return header.data == pointer && header.check == header_check(state, header)
+}
+
+// The process's secret, from the system's entropy source once, and how many
+// times it was drawn (once).
+binding_secret: [2]u64
+binding_secret_once: sync.Once
+binding_secret_draws: int
+// Counts Bindings, so no two derive the same key.
+binding_serial: u64
+
+// A Binding's header key: a keyed mix of the process secret with the
+// Binding's serial number and address. No system call after the first, so a
+// Binding per request or stream costs none; unpredictable to a peer, who
+// sees neither the secret nor the inputs mixed with it.
+binding_key :: proc(state: ^State) -> [2]u64 {
+	sync.once_do(&binding_secret_once, proc() {
+		rt.rand_bytes(mem.slice_to_bytes(binding_secret[:]))
+		binding_secret_draws += 1
+	})
+	serial := sync.atomic_add(&binding_serial, 1)
+	address := u64(uintptr(state))
+
+	return {
+		key_mix(binding_secret[0], serial, address),
+		key_mix(binding_secret[1], address, serial),
+	}
+}
+
+// Folds a and b into key with multiplies, shifts and a rotate.
+key_mix :: proc(key, a, b: u64) -> u64 {
+	h := key
+
+	for word in ([2]u64{ a, b }) {
+		h = (h ~ word) * 0x9e3779b97f4a7c15
+		h ~= h >> 29
+		h = (h << 23) | (h >> 41)
+	}
+
+	h *= 0xbf58476d1ce4e5b9
+	return h ~ (h >> 31)
 }
 
 header_seal :: proc(state: ^State, header: ^Header) {
@@ -968,7 +1008,9 @@ resize_header :: proc(
 		// A backing allocator that cannot release valid storage is unsuitable
 		// for transactional resize. Failure to discard this temporary is fatal.
 		temporary := header_of(state, raw_data(result))
-		assert(free_header(state, temporary) == nil)
+		discarded := free_header(state, temporary)
+
+		ensure(discarded == nil, "budget: a backing that cannot free a fresh allocation")
 		return nil, freed
 	}
 

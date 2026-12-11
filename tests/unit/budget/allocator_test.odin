@@ -1237,3 +1237,24 @@ the_header_key_does_not_come_from_the_context_generator :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, keys[0] != keys[1])
 }
+
+// Bindings derive their keys from one process secret drawn once, without a
+// system call per Binding, and no two get the same key.
+@(test)
+bindings_derive_distinct_keys_from_one_secret_draw :: proc(t: ^testing.T) {
+	root, re := create_root({bytes = 1 << 20})
+	assert(re == .None)
+	defer release_scope(&root)
+	keys: [64][2]u64
+	for &key in keys {
+		binding, be := create(root)
+		assert(be == nil)
+		key = binding._state.cookie
+		binding_release(&binding)
+	}
+	testing.expect_value(t, binding_secret_draws, 1)
+	for a, i in keys {
+		testing.expect(t, a[0] != 0 || a[1] != 0)
+		for b in keys[i + 1:] do testing.expect(t, a != b)
+	}
+}
