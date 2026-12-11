@@ -490,6 +490,16 @@ h2_server_writes_while_a_handler_keeps_yielding :: proc(t: ^testing.T) {
 // frame's payload.
 H2S_MOVED_BODY :: 12345
 
+H2S_Moved_End :: enum {
+	// The client reads the whole response.
+	Read,
+	// The client gives no credit, so the body waits in the engine, then resets
+	// the stream.
+	Reset,
+	// The same, then the client closes the connection.
+	Close,
+}
+
 H2S_Moved_Run :: struct {
 	r:        Runtime,
 	s:        Server,
@@ -498,9 +508,17 @@ H2S_Moved_Run :: struct {
 	port:     int,
 	ready:    sync.Sema,
 	begun:    bool,
-	// Allocations the connection made for H2S_MOVED_BODY octets.
-	bodies:   int,
 	answered: bool,
+	mutex:    sync.Mutex,
+	// Allocations the connection made for H2S_MOVED_BODY octets, and those
+	// of them not freed yet.
+	bodies:   int,
+	live:     [dynamic]rawptr,
+}
+
+h2s_moved_live :: proc(run: ^H2S_Moved_Run) -> int {
+	sync.guard(&run.mutex)
+	return len(run.live)
 }
 
 h2s_moved_allocator_proc :: proc(
@@ -515,25 +533,37 @@ h2s_moved_allocator_proc :: proc(
 	mem.Allocator_Error,
 ) {
 	run := cast(^H2S_Moved_Run)data
+	result, error := runtime.heap_allocator_proc(nil, mode, size, alignment, old_memory, old_size, loc)
+	sync.guard(&run.mutex)
 	// The server's load gauge puts a header of its own before each one.
 	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) &&
+	   error == nil &&
 	   size >= H2S_MOVED_BODY &&
 	   size < H2S_MOVED_BODY + 256 {
-		intrinsics.atomic_add(&run.bodies, 1)
+		run.bodies += 1
+		append(&run.live, raw_data(result))
 	}
-	return runtime.heap_allocator_proc(nil, mode, size, alignment, old_memory, old_size, loc)
+	if mode == .Free {
+		for pointer, i in run.live {
+			if pointer == old_memory {
+				unordered_remove(&run.live, i)
+				break
+			}
+		}
+	}
+	return result, error
 }
 
-// A 12345-octet response fits one DATA frame: response_bytes copies the
-// handler's body once, and that copy goes to the engine itself instead of
-// being copied again for the frame. The handler fills its own buffer, answers
-// from it, then overwrites and frees it at once: the client still reads the
-// body as it was when response_bytes was called.
-@(test)
-h2_server_sends_a_one_frame_body_without_a_second_copy :: proc(t: ^testing.T) {
-	testing.set_fail_timeout(t, 60 * time.Second)
+// The preface, SETTINGS with SETTINGS_INITIAL_WINDOW_SIZE 0, so the stream
+// may send no DATA, and the server's SETTINGS acknowledged.
+H2S_NO_CREDIT :: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + "\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00"
+// RST_STREAM on stream 1 with CANCEL.
+H2S_RESET :: "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x08"
+
+h2s_moved_case :: proc(t: ^testing.T, end: H2S_Moved_End) {
 	run := new(H2S_Moved_Run)
 	defer free(run)
+	defer delete(run.live)
 	testing.expect(t, init(&run.r, {workers = 1, task_capacity = 16, io_capacity = 32}) == nil)
 	testing.expect(t, start(&run.r) == nil)
 	run.task = {
@@ -583,6 +613,7 @@ h2_server_sends_a_one_frame_body_without_a_second_copy :: proc(t: ^testing.T) {
 		shutdown(&run.r)
 		testing.expect(t, join(&run.r) == nil)
 		testing.expect(t, destroy(&run.r) == nil)
+		testing.expect_value(t, len(run.live), 0)
 	}
 	if !testing.expect(t, sync.sema_wait_with_timeout(&run.ready, 10 * time.Second), "the server began") ||
 	   !testing.expectf(t, run.begin == nil, "server_begin: %v", run.begin) {
@@ -597,28 +628,91 @@ h2_server_sends_a_one_frame_body_without_a_second_copy :: proc(t: ^testing.T) {
 		return
 	}
 	c.socket = socket
-	defer net.close(c.socket)
+	closed := false
+	defer if !closed {
+		net.close(c.socket)
+	}
 	defer delete(c.buffer)
 	defer delete(c.payload)
 	_ = net.set_option(c.socket, .Receive_Timeout, 100 * time.Millisecond)
-	request := H2S_REQUEST
+	began := time.tick_now()
+	if end == .Read {
+		request := H2S_REQUEST
+		_, sent := net.send_tcp(c.socket, transmute([]u8)request)
+		testing.expect(t, sent == nil, "sent the request")
+		for !c.ended && !c.gone && time.tick_since(began) < 30 * time.Second {
+			h2s_read(&c)
+		}
+		testing.expect(t, c.ended && !c.gone, "the response ended")
+		testing.expect(t, intrinsics.atomic_load(&run.answered), "the handler answered")
+		testing.expect_value(t, len(c.payload), H2S_MOVED_BODY)
+		whole := len(c.payload) == H2S_MOVED_BODY
+		for octet, i in c.payload {
+			if octet != u8('a' + i % 26) {
+				whole = false
+				break
+			}
+		}
+		testing.expect(t, whole, "the body arrived as the handler gave it")
+		// response_bytes' copy, and no copy of it for the frame.
+		testing.expect_value(t, intrinsics.atomic_load(&run.bodies), 1)
+		return
+	}
+
+	request := H2S_NO_CREDIT + H2S_GET
 	_, sent := net.send_tcp(c.socket, transmute([]u8)request)
 	testing.expect(t, sent == nil, "sent the request")
-	began := time.tick_now()
-	for !c.ended && !c.gone && time.tick_since(began) < 30 * time.Second {
+	for !c.settings && !c.gone && time.tick_since(began) < 30 * time.Second {
 		h2s_read(&c)
 	}
-	testing.expect(t, c.ended && !c.gone, "the response ended")
+	ack := H2S_SETTINGS_ACK
+	_, sent = net.send_tcp(c.socket, transmute([]u8)ack)
+	testing.expect(t, sent == nil, "acknowledged the server's SETTINGS")
+	// The body waits in the engine for credit that never comes.
+	for !intrinsics.atomic_load(&run.answered) && time.tick_since(began) < 30 * time.Second {
+		h2s_read(&c)
+	}
 	testing.expect(t, intrinsics.atomic_load(&run.answered), "the handler answered")
-	testing.expect_value(t, len(c.payload), H2S_MOVED_BODY)
-	whole := len(c.payload) == H2S_MOVED_BODY
-	for octet, i in c.payload {
-		if octet != u8('a' + i % 26) {
-			whole = false
-			break
+	h2s_read(&c)
+	testing.expect_value(t, c.data, 0)
+	testing.expect_value(t, h2s_moved_live(run), 1)
+	if end == .Reset {
+		reset := H2S_RESET
+		_, sent = net.send_tcp(c.socket, transmute([]u8)reset)
+		testing.expect(t, sent == nil, "reset the stream")
+	} else {
+		net.close(c.socket)
+		closed = true
+	}
+	// The engine frees the body it held, with the stream or the connection.
+	for h2s_moved_live(run) > 0 && time.tick_since(began) < 30 * time.Second {
+		if !closed {
+			h2s_read(&c)
+		} else {
+			time.sleep(time.Millisecond)
 		}
 	}
-	testing.expect(t, whole, "the body arrived as the handler gave it")
-	// response_bytes' copy, and no copy of it for the frame.
+	testing.expect_value(t, h2s_moved_live(run), 0)
 	testing.expect_value(t, intrinsics.atomic_load(&run.bodies), 1)
+}
+
+// A 12345-octet response fits one DATA frame: response_bytes copies the
+// handler's body once, and that copy goes to the engine itself instead of
+// being copied again for the frame. The handler fills its own buffer, answers
+// from it, then overwrites and frees it at once: the client still reads the
+// body as it was when response_bytes was called.
+@(test)
+h2_server_sends_a_one_frame_body_without_a_second_copy :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	h2s_moved_case(t, .Read)
+}
+
+// The engine holds the moved body while the client gives the stream no
+// credit, and frees it when the client resets the stream, or closes the
+// connection: once, through the allocator it came from, with nothing left.
+@(test)
+h2_server_frees_a_moved_body_on_reset_and_close :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	h2s_moved_case(t, .Reset)
+	h2s_moved_case(t, .Close)
 }
