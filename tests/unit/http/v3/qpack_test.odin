@@ -1508,3 +1508,27 @@ qpack_decodes_the_qifs_corpus :: proc(t: ^testing.T) {
 		qifs_decode(t, run, lists[:])
 	}
 }
+
+// A string measured first decodes into a destination of exactly its measured
+// length in one pass, Huffman-coded or not; a plain string whose length is not
+// the destination's is refused, and nothing is written.
+@(test)
+string_decode_measured_writes_the_measured_string :: proc(t: ^testing.T) {
+	wire: [32]u8
+	size, encoded := string_encode(wire[:], "www.example.com", 7, 0, true, DEFAULT_LIMITS)
+	testing.expect(t, encoded == nil)
+	plain, measured_n, measured := string_measure_valid(wire[:size], 7, DEFAULT_LIMITS)
+	testing.expect(t, measured == nil && measured_n == size && plain == 15)
+	back: [32]u8
+	value, consumed, decoded := string_decode_measured(back[:plain], wire[:size], 7, DEFAULT_LIMITS)
+	testing.expect(t, decoded == nil && consumed == size && value == "www.example.com")
+
+	size, encoded = string_encode(wire[:], "plain", 7, 0, false, DEFAULT_LIMITS)
+	testing.expect(t, encoded == nil)
+	value, consumed, decoded = string_decode_measured(back[:5], wire[:size], 7, DEFAULT_LIMITS)
+	testing.expect(t, decoded == nil && value == "plain")
+	short: [4]u8
+	_, _, decoded = string_decode_measured(short[:], wire[:size], 7, DEFAULT_LIMITS)
+	testing.expect_value(t, decoded, Error(.Destination_Undersized))
+	testing.expect(t, short == {}, "nothing written")
+}

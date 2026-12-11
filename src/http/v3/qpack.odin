@@ -640,7 +640,7 @@ represent :: proc(
 
 	name, value: string
 	if name_from == .Literal {
-		decoded, _, decoded_error := string_decode_valid(
+		decoded, _, decoded_error := string_decode_measured(
 			storage[at:at + name_len],
 			src[name_at:],
 			3,
@@ -663,7 +663,7 @@ represent :: proc(
 	}
 
 	if value_literal {
-		decoded, _, decoded_error := string_decode_valid(
+		decoded, _, decoded_error := string_decode_measured(
 			storage[at + name_len:at + name_len + value_len],
 			src[value_at:],
 			7,
@@ -1453,7 +1453,7 @@ encoder_one :: proc(
 			copy(scratch[:len(name)], name_bytes)
 		}
 
-		value, _, value_error := string_decode_valid(
+		value, _, value_error := string_decode_measured(
 			scratch[len(name):len(name) + plain],
 			src[n:],
 			7,
@@ -1490,13 +1490,13 @@ encoder_one :: proc(
 			return 0, .Destination_Undersized, .None
 		}
 
-		name, _, decoded_name := string_decode_valid(scratch[:name_plain], src, 5, limits)
+		name, _, decoded_name := string_decode_measured(scratch[:name_plain], src, 5, limits)
 
 		if decoded_name != nil {
 			return 0, decoded_name, .None
 		}
 
-		value, _, decoded_value := string_decode_valid(
+		value, _, decoded_value := string_decode_measured(
 			scratch[name_plain:name_plain + value_plain],
 			src[name_n:],
 			7,
@@ -2534,31 +2534,12 @@ string_parse_valid :: proc(
 	plain, consumed: int,
 	error: Error,
 ) {
-	if length_prefix < 1 || length_prefix > 7 {
-		return nil, false, 0, 0, .Invalid_Config
+	payload, huffman, consumed, error = string_header_valid(src, length_prefix, limits)
+
+	if error != nil {
+		return nil, false, 0, 0, error
 	}
 
-	wire, prefix, decoded := integer_decode(
-		src,
-		length_prefix,
-		u64(limits.max_encoded_block_bytes),
-		limits.max_integer_octets,
-	)
-	if decoded != nil {
-		return nil, false, 0, 0, decoded
-	}
-
-	if wire > u64(len(src) - prefix) {
-		return nil, false, 0, 0, .Need_Input
-	}
-
-	consumed = prefix + int(wire)
-	if u64(consumed) > u64(limits.max_encoded_block_bytes) {
-		return nil, false, 0, 0, .Limit_Exceeded
-	}
-
-	payload = src[prefix:consumed]
-	huffman = (src[0] >> uint(length_prefix)) & 1 == 1
 	plain = len(payload)
 	if huffman {
 		size, validation := hpack.huffman_decoded_size(payload, limits.max_string_bytes)
@@ -2571,6 +2552,47 @@ string_parse_valid :: proc(
 	} else if u64(plain) > u64(limits.max_string_bytes) {
 		return nil, false, 0, 0, .Limit_Exceeded
 	}
+
+	return
+}
+
+// A string literal's length prefix and payload, without the Huffman pass that
+// validates and sizes a Huffman payload (string_parse_valid).
+string_header_valid :: proc(
+	src: []u8,
+	length_prefix: u8,
+	limits: Limits,
+) -> (
+	payload: []u8,
+	huffman: bool,
+	consumed: int,
+	error: Error,
+) {
+	if length_prefix < 1 || length_prefix > 7 {
+		return nil, false, 0, .Invalid_Config
+	}
+
+	wire, prefix, decoded := integer_decode(
+		src,
+		length_prefix,
+		u64(limits.max_encoded_block_bytes),
+		limits.max_integer_octets,
+	)
+	if decoded != nil {
+		return nil, false, 0, decoded
+	}
+
+	if wire > u64(len(src) - prefix) {
+		return nil, false, 0, .Need_Input
+	}
+
+	consumed = prefix + int(wire)
+	if u64(consumed) > u64(limits.max_encoded_block_bytes) {
+		return nil, false, 0, .Limit_Exceeded
+	}
+
+	payload = src[prefix:consumed]
+	huffman = (src[0] >> uint(length_prefix)) & 1 == 1
 
 	return
 }
@@ -2609,18 +2631,57 @@ string_decode_valid :: proc(
 		return "", 0, .Overlapping_Buffers
 	}
 
+	// string_parse_valid validated and sized the payload.
 	if huffman {
-		_, wrote := hpack.huffman_decode(dst[:plain], payload, limits.max_string_bytes)
-
-		if wrote != nil {
-			return "", 0, huffman_error(wrote)
-		}
-
+		hpack.huffman_decode_write(dst[:plain], payload)
 	} else {
 		copy(dst[:plain], payload)
 	}
 
 	return string(dst[:plain]), total, {}
+}
+
+// string_decode_valid for a string the caller measured first with
+// string_measure_valid, which validates a Huffman payload, into dst of
+// exactly the measured length: the payload is decoded in one pass, without
+// validating or sizing it again. Errors write nothing and consume nothing.
+string_decode_measured :: proc(
+	dst, src: []u8,
+	length_prefix: u8,
+	limits: Limits,
+) -> (
+	value: string,
+	consumed: int,
+	error: Error,
+) {
+	payload, huffman, total, parsed := string_header_valid(src, length_prefix, limits)
+
+	if parsed != nil {
+		return "", 0, parsed
+	}
+
+	if !huffman && len(dst) != len(payload) {
+		return "", 0, .Destination_Undersized
+	}
+
+	if len(dst) > 0 && bytes.alias(dst, src[:total]) {
+		return "", 0, .Overlapping_Buffers
+	}
+
+	when ODIN_TEST {
+		if huffman {
+			size, validation := hpack.huffman_decoded_size(payload, limits.max_string_bytes)
+			assert(validation == nil && size == len(dst), "a string decoded before it was measured")
+		}
+	}
+
+	if huffman {
+		hpack.huffman_decode_write(dst, payload)
+	} else {
+		copy(dst, payload)
+	}
+
+	return string(dst), total, {}
 }
 
 // Wire layout of one literal: prefix octets, then payload octets. Callers
