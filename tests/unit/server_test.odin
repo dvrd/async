@@ -694,6 +694,44 @@ server_h3_handshakes_share_the_cap_and_the_memory_limit :: proc(t: ^testing.T) {
 	testing.expect(t, sync.atomic_load(&idle.h1._shutdown), "an idle connection was shed for the Initial")
 }
 
+// Under max_handshakes the accept task has room; at the cap, with no
+// handshake to evict, it has none and is held until a slot is given back,
+// TCP or HTTP/3. Cleartext and the cap off always have room.
+@(test)
+server_holds_its_accepts_at_the_handshake_cap :: proc(t: ^testing.T) {
+	s := new(Server)
+	defer free(s)
+	s._config.tls = Accept_TLS_Config{}
+	s._config.max_handshakes = 2
+	s._handshakes = 1
+	testing.expect(t, server_handshake_room(s), "a slot is free")
+	testing.expect(t, !s._held, "held under the cap")
+
+	s._handshakes = 2
+	testing.expect(t, !server_handshake_room(s), "room at the cap")
+	testing.expect(t, s._held, "the accept task is held at the cap")
+	conn := new(Server_Connection)
+	defer free(conn)
+	conn.server = s
+	conn.handshake = true
+	server_handshake_release(conn)
+	testing.expect_value(t, s._handshakes, 1)
+	testing.expect(t, !s._held, "a TCP slot given back ends the hold")
+
+	s._handshakes = 2
+	testing.expect(t, !server_handshake_room(s), "room at the cap again")
+	server_h3_handshake_release(s)
+	testing.expect_value(t, s._handshakes, 1)
+	testing.expect(t, !s._held, "an HTTP/3 slot given back ends the hold")
+
+	s._handshakes = 2
+	s._config.max_handshakes = SERVER_HANDSHAKES_OFF
+	testing.expect(t, server_handshake_room(s), "the cap off")
+	s._config.max_handshakes = 2
+	s._config.tls = nil
+	testing.expect(t, server_handshake_room(s), "cleartext holds no slot")
+}
+
 // A newcomer at a full cap may take the slot of the TCP handshake that has
 // waited longest on its client: one that holds a slot, has not delivered a
 // complete TLS record, first waited for one at least

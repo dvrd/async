@@ -944,9 +944,10 @@ Changed after v0.10.0:
   call that races the destroy, or comes after it, does nothing; they return
   no `Error`.
 - **Server admission:** a TCP socket past `max_connections`,
-  `max_connections_per_address`, `max_handshakes` or `memory_limit`'s stop
-  line (98%) is closed at accept, and an HTTP/3 Initial past `max_handshakes`
-  or the stop line is refused. These are load decisions, not failures: no
+  `max_connections_per_address` or `memory_limit`'s stop line (98%) is
+  closed at accept; at `max_handshakes` the server accepts no TCP socket
+  until a slot is given back, so new connections wait in the listen queue.
+  An HTTP/3 Initial past `max_handshakes` or the stop line is refused. These are load decisions, not failures: no
   handler runs, no `Error` is returned, and `server_failure` stays zero. At
   95% of `memory_limit` idle connections are shut down as
   `h1_server_shutdown`/`h2_server_shutdown` do. A negative `memory_limit` is

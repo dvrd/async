@@ -119,8 +119,9 @@ Server_Config :: struct {
 	// balancer sees one address for every client. max_connections still
 	// bounds them all.
 	max_connections_per_address: int,
-	// TLS handshakes in progress. One more TCP connection is closed as soon as
-	// it is accepted, and a new HTTP/3 Initial is refused, unless a TCP
+	// TLS handshakes in progress. At the cap the server stops accepting TCP
+	// connections, which wait in the listen queue (backlog) until a slot is
+	// given back, and a new HTTP/3 Initial is refused, unless a TCP
 	// handshake has waited on its client for SERVER_HANDSHAKE_EVICT_QUIET,
 	// counted from the first time it found no complete TLS record to read,
 	// and is still waiting: that connection is closed and the newcomer takes
@@ -300,6 +301,10 @@ Server :: struct {
 	// finishes, fails, or the connection retires first. HTTP/3's unfinished
 	// handshakes share it. Under _mutex.
 	_handshakes:  int,
+	// The accept task stopped accepting at the handshake cap
+	// (server_handshake_room): the next slot given back wakes it. Under
+	// _mutex.
+	_held:        bool,
 	// The handlers' encoders (max_encoders), handed out by
 	// request_coding_limit.
 	_coding:      Coding_Limit,
@@ -1879,6 +1884,19 @@ server_accept :: proc(s: ^Server) -> Resume_Result {
 	}
 
 	for _ in 0 ..< SERVER_ACCEPT_BATCH {
+		if !server_handshake_room(s) {
+			// The newcomers wait in the listen queue, as actix holds its
+			// accept loop while its workers are at their TLS cap: closing
+			// one would fail a client the server could serve a moment later.
+			again := deadline_after(s._runtime, SERVER_ACCEPT_RETRY)
+
+			if sleep_until_earlier(s._runtime, again) == .Pending {
+				return .Waiting
+			}
+
+			return .Yield
+		}
+
 		socket, error := accept(s._listener)
 
 		switch error {
@@ -2079,7 +2097,39 @@ server_h3_handshake_release :: proc(user: rawptr) {
 
 	sync.lock(&s._mutex)
 	s._handshakes -= 1
+	held := s._held
+	s._held = false
 	sync.unlock(&s._mutex)
+	if held {
+		_ = signal_wake(s._signal)
+	}
+}
+
+// Whether the accept task may take one more connection under max_handshakes:
+// a slot is free, or a handshake waiting on its client can be evicted
+// (server_handshake_victim). Without either the accept task stops accepting
+// until a slot is given back, which wakes it, or SERVER_ACCEPT_RETRY passes,
+// after which it looks for a victim again. Only the accept task takes slots,
+// so the room it finds is still there when server_admit runs.
+server_handshake_room :: proc(s: ^Server) -> bool {
+	_, secure := s._config.tls.?
+	cap := s._config.max_handshakes
+
+	if !secure || cap == SERVER_HANDSHAKES_OFF {
+		return true
+	}
+
+	sync.lock(&s._mutex)
+	defer sync.unlock(&s._mutex)
+	if s._handshakes < cap || server_handshake_victim(s, rt.clock_tick()) != nil {
+		s._held = false
+
+		return true
+	}
+
+	s._held = true
+
+	return false
 }
 
 // Gives back one handshake slot reserved at accept. Safe to call again, and
@@ -2090,13 +2140,19 @@ server_handshake_release :: proc(conn: ^Server_Connection) {
 	}
 
 	s := conn.server
+	held := false
 	sync.lock(&s._mutex)
 	if conn.handshake {
 		conn.handshake = false
 		s._handshakes -= 1
+		held = s._held
+		s._held = false
 	}
 
 	sync.unlock(&s._mutex)
+	if held && conn.signal != {} {
+		_ = signal_wake(conn.signal)
+	}
 }
 
 // The TCP handshake a newcomer at a full cap may take the slot of: the one
@@ -2153,7 +2209,9 @@ server_handshake_evict :: proc(s: ^Server, victim: ^Server_Connection) {
 
 // Gives an accepted socket a connection task, or closes it when the server is
 // full, its peer's address has max_connections_per_address already, its TLS
-// handshake would pass max_handshakes, or the task cannot be made.
+// handshake would pass max_handshakes, or the task cannot be made. The accept
+// loop takes no socket at the handshake cap (server_handshake_room), so the
+// last case is for a caller that skipped that check.
 server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 	per_address := s._config.max_connections_per_address
 	peer: net.Address

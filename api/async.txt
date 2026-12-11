@@ -3939,6 +3939,7 @@ internal	server_h3_handshake_admit	proc	proc(user: rawptr) -> bool
 internal	server_h3_handshake_release	proc	proc(user: rawptr)
 internal	server_handshake_evict	proc	proc(s: ^Server, victim: ^Server_Connection)
 internal	server_handshake_release	proc	proc(conn: ^Server_Connection)
+internal	server_handshake_room	proc	proc(s: ^Server) -> bool
 internal	server_handshake_victim	proc	proc(s: ^Server, now: time.Tick) -> ^Server_Connection
 internal	server_handshake_waits	proc	proc(conn: ^Server_Connection)
 internal	server_limit_send_buffer	proc	proc(socket: net.TCP_Socket)
