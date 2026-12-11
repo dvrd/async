@@ -15,6 +15,7 @@ arena_fixture_init :: proc(f: ^Arena_Fixture, block_bytes := 4096) {
 	mem.tracking_allocator_init(&f.track, rt.heap_allocator(), rt.heap_allocator())
 	config := Block_Pool_Config {
 		block_bytes = block_bytes,
+		keep        = 16,
 		backing     = mem.tracking_allocator(&f.track),
 		gauge       = &f.gauge,
 	}
@@ -250,6 +251,11 @@ the_sanitizer_sees_reset_arena_memory_as_freed :: proc(t: ^testing.T) {
 	again, _ := arena_alloc(&arena, 64)
 	testing.expect(t, raw_data(again) == raw_data(kept))
 	testing.expect(t, !sanitizer.address_is_poisoned(raw_data(again)))
+	// A block a clear gives back to the pool stays poisoned while it waits
+	// there, so a request string kept past its request fails.
+	arena_clear(&arena)
+	testing.expect(t, sanitizer.address_is_poisoned(raw_data(again)))
+	testing.expect_value(t, f.pool.spares, 1)
 	arena_destroy(&arena)
 }
 

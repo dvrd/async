@@ -1,5 +1,6 @@
 package budget
 
+import "base:sanitizer"
 import "core:mem"
 import "core:sync"
 
@@ -52,12 +53,10 @@ Block_Link :: struct {
 // Every block's alignment: a cache line.
 BLOCK_ALIGNMENT :: 64
 
-// The most spares a pool keeps when its config says zero.
-DEFAULT_BLOCK_KEEP :: 64
-
 Block_Pool_Config :: struct {
 	block_bytes: int,
-	// The most spare blocks kept; zero selects DEFAULT_BLOCK_KEEP.
+	// The most spare blocks kept; zero keeps none, so every block given back
+	// returns to the backing at once.
 	keep:        int,
 	// Zero selects the process heap. Must free from any thread.
 	backing:     mem.Allocator,
@@ -75,7 +74,7 @@ block_pool_init :: proc(pool: ^Block_Pool, config: Block_Pool_Config) -> Allocat
 	if config.keep < 0 do return .Invalid_Argument
 	pool^ = {
 		block_bytes = config.block_bytes,
-		keep        = config.keep if config.keep != 0 else DEFAULT_BLOCK_KEEP,
+		keep        = config.keep,
 		backing     = tree_backing(config.backing),
 		gauge       = config.gauge,
 	}
@@ -85,7 +84,7 @@ block_pool_init :: proc(pool: ^Block_Pool, config: Block_Pool_Config) -> Allocat
 
 // Frees every spare and returned block. No block may be out.
 block_pool_destroy :: proc(pool: ^Block_Pool) {
-	assert(sync.atomic_load(&pool.out) == 0)
+	ensure(sync.atomic_load(&pool.out) == 0, "budget: a block pool destroyed with blocks out")
 	block_pool_drain(pool)
 	for pool.spare != nil {
 		link := pool.spare
@@ -168,8 +167,9 @@ block_claim :: proc(pool: ^Block_Pool) {
 	if sync.atomic_load(&pool.owner) == thread do return
 	_, claimed := sync.atomic_compare_exchange_strong(&pool.owner, 0, thread)
 
-	// One thread owns a pool; a second thread taking from it is a caller bug.
-	assert(claimed)
+	// One thread owns a pool; a second thread taking from it would race the
+	// owner's spare list.
+	ensure(claimed, "budget: a block pool taken from by a second thread")
 }
 
 // Moves the returned blocks to the spares, freeing what passes keep.
@@ -194,6 +194,8 @@ block_pool_drain :: proc(pool: ^Block_Pool) {
 
 block_free :: proc(pool: ^Block_Pool, link: ^Block_Link) {
 	pool.stats.freed += 1
+	// An arena poisons what it gives back; the backing takes it whole.
+	sanitizer.address_unpoison((cast([^]u8)link)[:pool.block_bytes])
 	_ = mem.free_bytes((cast([^]u8)link)[:pool.block_bytes], pool.backing)
 	gauge_add(pool.gauge, -i64(pool.block_bytes))
 }

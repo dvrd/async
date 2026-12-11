@@ -260,14 +260,19 @@ arena_release_after :: proc(arena: ^Arena, keep: ^Arena_Block) {
 		next := block.next
 		bytes := block.bytes
 
-		// Back to the pool or the backing with nothing poisoned.
-		sanitizer.address_unpoison((cast([^]u8)block)[:bytes])
 		if block.large {
+			// To the backing whole.
+			sanitizer.address_unpoison((cast([^]u8)block)[:bytes])
 			_ = mem.free_bytes((cast([^]u8)block)[:bytes], pool.backing)
 			if !managed(arena.scope) do gauge_add(pool.gauge, -i64(bytes))
 			arena.stats.large_blocks -= 1
 		} else {
 			if managed(arena.scope) do gauge_add(pool.gauge, i64(bytes))
+			// Spare in the pool, whose link sits in the header's place: what
+			// the arena's allocations held stays poisoned, so a pointer kept
+			// past the clear fails under the sanitizer.
+			sanitizer.address_unpoison((cast([^]u8)block)[:ARENA_BLOCK_HEADER])
+			arena_poison(block, ARENA_BLOCK_HEADER)
 			block_give(pool, cast([^]u8)block)
 		}
 

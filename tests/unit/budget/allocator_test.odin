@@ -2,6 +2,7 @@ package budget
 
 import "base:intrinsics"
 import rt "base:runtime"
+import "core:math/rand"
 import "core:mem"
 import "core:sync"
 import "core:testing"
@@ -1179,4 +1180,60 @@ only_headers_the_binding_wrote_pass_its_check :: proc(t: ^testing.T) {
 	defer binding_release(&other)
 	testing.expect(t, !header_valid(other._state, real, raw_data(bytes)))
 	assert(deallocate(binding, raw_data(bytes)) == nil)
+}
+
+// Every field the free path trusts is under the seal: links, owner, storage,
+// sizes, cost and lease.
+@(test)
+the_header_seal_covers_every_field_free_trusts :: proc(t: ^testing.T) {
+	root, re := create_root({bytes = 1 << 20})
+	assert(re == .None)
+	defer release_scope(&root)
+	binding, be := create(root)
+	assert(be == nil)
+	defer binding_release(&binding)
+	first, _ := allocate(binding, 64)
+	second, _ := allocate(binding, 64)
+	state := binding._state
+	real := header_of(state, raw_data(first))
+	pointer := raw_data(first)
+	other := header_of(state, raw_data(second))
+	changes := [?]proc(h: ^Header, other: ^Header){
+		proc(h: ^Header, other: ^Header) { h.previous = h },
+		proc(h: ^Header, other: ^Header) { h.next = other },
+		proc(h: ^Header, other: ^Header) { h.binding = nil },
+		proc(h: ^Header, other: ^Header) { h.storage = other.storage },
+		proc(h: ^Header, other: ^Header) { h.storage = h.storage[:len(h.storage) - 1] },
+		proc(h: ^Header, other: ^Header) { h.size += 1 },
+		proc(h: ^Header, other: ^Header) { h.alignment *= 2 },
+		proc(h: ^Header, other: ^Header) { h.cost += 1 },
+		proc(h: ^Header, other: ^Header) { h.lease = other.lease; h.lease._cost.bytes += 1 },
+		proc(h: ^Header, other: ^Header) { h.lease._phase = .Held },
+	}
+	for change, i in changes {
+		forged := real^
+		change(&forged, other)
+		testing.expectf(t, !header_valid(state, &forged, pointer), "change %d passed the seal", i)
+	}
+	assert(deallocate(binding, raw_data(second)) == nil)
+	assert(deallocate(binding, raw_data(first)) == nil)
+}
+
+// The key comes from the system's entropy source: a host that makes
+// context.random_generator deterministic does not make it predictable.
+@(test)
+the_header_key_does_not_come_from_the_context_generator :: proc(t: ^testing.T) {
+	root, re := create_root({bytes = 1 << 20})
+	assert(re == .None)
+	defer release_scope(&root)
+	keys: [2][2]u64
+	for &key in keys {
+		state: rand.Default_Random_State = rand.create(42)
+		context.random_generator = rand.default_random_generator(&state)
+		binding, be := create(root)
+		assert(be == nil)
+		key = binding._state.cookie
+		binding_release(&binding)
+	}
+	testing.expect(t, keys[0] != keys[1])
 }

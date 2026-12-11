@@ -1,7 +1,6 @@
 package budget
 
 import rt "base:runtime"
-import "core:math/rand"
 import "core:mem"
 import "core:sync"
 
@@ -112,9 +111,11 @@ State :: struct {
 	stats:                       Stats,
 	credit:                      Lease,
 	spare, block:                u64,
-	// Mixed into every header's check, so a header the Binding did not write
-	// (a forged one, or bytes in front of a wrong pointer) fails header_of.
-	cookie:                      uintptr,
+	// The key of every header's check, from the system's entropy source, so
+	// a header the Binding did not write (forged, or the bytes in front of a
+	// wrong pointer) fails header_of, and one leaked header does not give the
+	// key away.
+	cookie:                      [2]u64,
 }
 
 // Sits immediately before the pointer the caller sees, so free and resize
@@ -131,8 +132,9 @@ Header :: struct {
 	cost:            u64,
 	// Zero when the allocation is charged through the Binding's credit.
 	lease:           Lease,
-	// header_check of the fields above.
-	check:           uintptr,
+	// header_check of every field above; header_seal rewrites it after each
+	// change, under the Binding's mu.
+	check:           u64,
 }
 
 create :: proc(scope: Scope, config: Config = {}) -> (Binding, Error) {
@@ -159,7 +161,7 @@ create :: proc(scope: Scope, config: Config = {}) -> (Binding, Error) {
 	state.default_scope = retained
 	state.block = config.charge_block
 	if state.block == 0 do state.block = DEFAULT_CHARGE_BLOCK
-	state.cookie = uintptr(rand.uint64()) | 1
+	rt.rand_bytes(mem.slice_to_bytes(state.cookie[:]))
 	state.stats.metadata_bytes = u64(size_of(State))
 	return { state }, {}
 }
@@ -268,31 +270,61 @@ give_credit :: proc(state: ^State, cost: u64) {
 // The header in front of pointer when pointer is a live allocation of
 // state's; nil for one of another Binding's, or one being freed. pointer
 // must come from a Binding's allocator. Bytes that name state but were not
-// written by it (a forged header, an interior pointer into an allocation
-// whose data looks like one) fail the check: that is memory corruption, and
-// asserts.
+// sealed by it (a forged header, an interior pointer into an allocation whose
+// data looks like one, a header overwritten since) fail the check: memory
+// corruption, which ensure stops even with assertions off. Read under mu,
+// because registering a neighbour rewrites a header's links and seal.
 header_of :: proc(state: ^State, pointer: rawptr) -> ^Header {
 	if pointer == nil do return nil
 	header := cast(^Header)(uintptr(pointer) - size_of(Header))
-
+	sync.lock(&state.mu)
+	defer sync.unlock(&state.mu)
 	if header.binding != state do return nil
-	assert(header_valid(state, header, pointer))
+	ensure(header_valid(state, header, pointer), "budget: a corrupt allocation header")
 	return header
 }
 
-// Whether header is one state wrote for pointer.
+// Whether header is one state sealed for pointer.
 header_valid :: proc(state: ^State, header: ^Header, pointer: rawptr) -> bool {
 	return header.data == pointer && header.check == header_check(state, header)
 }
 
-header_check :: proc(state: ^State, header: ^Header) -> uintptr {
-	return(
-		state.cookie ~
-		uintptr(header.data) ~
-		uintptr(raw_data(header.storage)) ~
-		uintptr(header.size) * 31 ~
-		uintptr(header.cost) * 131 \
-	)
+header_seal :: proc(state: ^State, header: ^Header) {
+	header.check = header_check(state, header)
+}
+
+// A keyed, non-linear mix of every field of header but check: each word is
+// folded in with a multiply and shifts, between the two halves of the
+// Binding's key.
+header_check :: proc(state: ^State, header: ^Header) -> u64 {
+	words := [?]u64{
+		u64(uintptr(header.previous)),
+		u64(uintptr(header.next)),
+		u64(uintptr(header.binding)),
+		u64(uintptr(raw_data(header.storage))),
+		u64(len(header.storage)),
+		u64(uintptr(header.data)),
+		u64(header.size),
+		u64(header.alignment),
+		header.cost,
+		u64(uintptr(header.lease._node)),
+		header.lease._cost.bytes,
+		header.lease._cost.streams,
+		header.lease._cost.jobs,
+		u64(header.lease._phase),
+	}
+
+	h := state.cookie[0]
+
+	for word in words {
+		h = (h ~ word) * 0x9e3779b97f4a7c15
+		h ~= h >> 29
+		h = (h << 23) | (h >> 41)
+	}
+
+	h ~= state.cookie[1]
+	h *= 0xbf58476d1ce4e5b9
+	return h ~ (h >> 31)
 }
 
 header_scope :: proc(state: ^State, header: ^Header) -> Scope {
@@ -359,6 +391,9 @@ rebind_allocation :: proc(
 	if header.lease._node != nil {
 		error := rebind(&header.lease, destination)
 
+		sync.lock(&state.mu)
+		header_seal(state, header)
+		sync.unlock(&state.mu)
 		if error != .None do return error
 		return {}
 	}
@@ -379,6 +414,7 @@ rebind_allocation :: proc(
 	}
 
 	header.lease = own
+	header_seal(state, header)
 	return {}
 }
 
@@ -770,8 +806,6 @@ allocate_in_scope :: proc(
 		lease     = lease,
 	}
 
-	header.check = header_check(state, header)
-
 	register_header(state, header, cost)
 	result := (cast([^]u8)data)[:size]
 
@@ -796,7 +830,12 @@ register_header :: proc(state: ^State, header: ^Header, cost: u64) {
 	defer sync.unlock(&state.mu)
 	assert(state.registered < max(int))
 	header.next = state.first
-	if state.first != nil do state.first.previous = header
+	if state.first != nil {
+		state.first.previous = header
+		header_seal(state, state.first)
+	}
+
+	header_seal(state, header)
 	state.first = header
 	state.registered += 1
 	state.stats.allocations += 1
@@ -855,10 +894,20 @@ free_header :: proc(state: ^State, header: ^Header) -> Error {
 unregister_header :: proc(state: ^State, header: ^Header) {
 	sync.lock(&state.mu)
 	defer sync.unlock(&state.mu)
-	if header.previous != nil do header.previous.next = header.next
-	else do state.first = header.next
-	if header.next != nil do header.next.previous = header.previous
+	if header.previous != nil {
+		header.previous.next = header.next
+		header_seal(state, header.previous)
+	} else {
+		state.first = header.next
+	}
+
+	if header.next != nil {
+		header.next.previous = header.previous
+		header_seal(state, header.next)
+	}
+
 	header.previous, header.next, header.binding = nil, nil, nil
+	header_seal(state, header)
 	state.registered -= 1
 }
 
@@ -867,7 +916,12 @@ reregister_header :: proc(state: ^State, header: ^Header) {
 	defer sync.unlock(&state.mu)
 	header.binding = state
 	header.next = state.first
-	if state.first != nil do state.first.previous = header
+	if state.first != nil {
+		state.first.previous = header
+		header_seal(state, state.first)
+	}
+
+	header_seal(state, header)
 	state.first = header
 	state.registered += 1
 }
