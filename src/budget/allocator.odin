@@ -1,6 +1,8 @@
 package budget
 
 import rt "base:runtime"
+import "core:crypto/siphash"
+import "core:encoding/endian"
 import "core:mem"
 import "core:sync"
 
@@ -111,6 +113,10 @@ State :: struct {
 	stats:                       Stats,
 	credit:                      Lease,
 	spare, block:                u64,
+	// Set when the Binding's owner closed it (binding_close): allocating from
+	// it after that breaks the owner's contract, which test and debug builds
+	// stop. Atomic.
+	closed:                      bool,
 	// The key of every header's check, from the system's entropy source, so
 	// a header the Binding did not write (forged, or the bytes in front of a
 	// wrong pointer) fails header_of, and one leaked header does not give the
@@ -164,6 +170,13 @@ create :: proc(scope: Scope, config: Config = {}) -> (Binding, Error) {
 	state.cookie = binding_key(state)
 	state.stats.metadata_bytes = u64(size_of(State))
 	return { state }, {}
+}
+
+// Marks the Binding closed by its owner: no allocation may come from it
+// after this, from any holder of its allocator, though what it gave may
+// still be freed. Test and debug builds stop a later allocation with ensure.
+binding_close :: proc(source: Binding) {
+	if source._state != nil do sync.atomic_store(&source._state.closed, true)
 }
 
 retain :: proc(source: Binding) -> (Binding, Error) {
@@ -290,43 +303,40 @@ header_valid :: proc(state: ^State, header: ^Header, pointer: rawptr) -> bool {
 }
 
 // The process's secret, from the system's entropy source once, and how many
-// times it was drawn (once).
-binding_secret: [2]u64
+// times it was drawn (once). A process that forks shares it with its child:
+// the child's Bindings still get keys of their own (serial and address), and
+// neither process learns the other's keys without the secret.
+binding_secret: [siphash.KEY_SIZE]u8
 binding_secret_once: sync.Once
 binding_secret_draws: int
 // Counts Bindings, so no two derive the same key.
 binding_serial: u64
 
-// A Binding's header key: a keyed mix of the process secret with the
-// Binding's serial number and address. No system call after the first, so a
-// Binding per request or stream costs none; unpredictable to a peer, who
-// sees neither the secret nor the inputs mixed with it.
+// A Binding's header key: SipHash-2-4 keyed by the process secret over the
+// Binding's serial number, address and the key half. A keyed PRF, so a
+// leaked key with a guess of its inputs does not give the secret away; no
+// system call after the first draw, so a Binding per request or stream
+// costs none.
 binding_key :: proc(state: ^State) -> [2]u64 {
 	sync.once_do(&binding_secret_once, proc() {
-		rt.rand_bytes(mem.slice_to_bytes(binding_secret[:]))
+		rt.rand_bytes(binding_secret[:])
 		binding_secret_draws += 1
 	})
 	serial := sync.atomic_add(&binding_serial, 1)
-	address := u64(uintptr(state))
 
 	return {
-		key_mix(binding_secret[0], serial, address),
-		key_mix(binding_secret[1], address, serial),
+		binding_prf(binding_secret, serial, u64(uintptr(state)), 0),
+		binding_prf(binding_secret, serial, u64(uintptr(state)), 1),
 	}
 }
 
-// Folds a and b into key with multiplies, shifts and a rotate.
-key_mix :: proc(key, a, b: u64) -> u64 {
-	h := key
-
-	for word in ([2]u64{ a, b }) {
-		h = (h ~ word) * 0x9e3779b97f4a7c15
-		h ~= h >> 29
-		h = (h << 23) | (h >> 41)
-	}
-
-	h *= 0xbf58476d1ce4e5b9
-	return h ~ (h >> 31)
+binding_prf :: proc(secret: [siphash.KEY_SIZE]u8, serial, address: u64, half: u8) -> u64 {
+	secret := secret
+	message: [17]u8
+	endian.unchecked_put_u64le(message[0:8], serial)
+	endian.unchecked_put_u64le(message[8:16], address)
+	message[16] = half
+	return siphash.sum_bytes_2_4(message[:], secret[:])
 }
 
 header_seal :: proc(state: ^State, header: ^Header) {
@@ -793,6 +803,10 @@ allocate_in_scope :: proc(
 	cost, validation := allocation_cost(size, alignment)
 
 	if validation != nil || cost == 0 do return nil, validation
+	when ODIN_DEBUG || ODIN_TEST {
+		ensure(!sync.atomic_load(&state.closed), "budget: an allocation from a closed Binding")
+	}
+
 	credited := same_scope(scope, state.default_scope)
 	lease: Lease
 	admission: Scope_Error

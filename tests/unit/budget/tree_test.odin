@@ -2,6 +2,7 @@ package budget
 
 import rt "base:runtime"
 import "core:mem"
+import "core:sync"
 import "core:testing"
 
 @(test)
@@ -245,3 +246,31 @@ scope_tree_refused_operation_leaves_the_tree_as_it_was :: proc(t: ^testing.T) {
 		release_scope(&chain[depth])
 	}
 }
+
+// Closing an operation closes the Binding the tree made for it, and only that:
+// one adopted from the caller's allocator stays open for its owner.
+@(test)
+scope_tree_closes_the_operation_binding_it_made :: proc(t: ^testing.T) {
+	root, re := create_root({bytes = 1 << 20})
+	assert(re == .None)
+	defer release_scope(&root)
+	made: Scope_Tree
+	assert(scope_tree_share_connection(&made, root) == .None)
+	allocator, error := scope_tree_adopt_operation(&made, root, {})
+	assert(error == nil)
+	kept, _ := retain_allocator(allocator)
+	scope_tree_close_operation(&made)
+	testing.expect(t, sync.atomic_load(&kept._state.closed))
+	binding_release(&kept)
+	scope_tree_close(&made)
+	caller, ce := create(root)
+	assert(ce == nil)
+	defer binding_release(&caller)
+	adopted: Scope_Tree
+	_, adopt_error := scope_tree_adopt_operation(&adopted, root, budget_allocator(caller))
+	assert(adopt_error == nil)
+	scope_tree_close(&adopted)
+	testing.expect(t, !sync.atomic_load(&caller._state.closed))
+}
+
+budget_allocator :: proc(b: Binding) -> mem.Allocator { return allocator(b) }

@@ -2,6 +2,7 @@ package budget
 
 import "base:intrinsics"
 import rt "base:runtime"
+import "core:crypto/siphash"
 import "core:math/rand"
 import "core:mem"
 import "core:sync"
@@ -1257,4 +1258,21 @@ bindings_derive_distinct_keys_from_one_secret_draw :: proc(t: ^testing.T) {
 		testing.expect(t, a[0] != 0 || a[1] != 0)
 		for b in keys[i + 1:] do testing.expect(t, a != b)
 	}
+}
+
+// The key PRF is SipHash-2-4: the reference vector of its paper (key 00..0f,
+// message 00..0e), and the Binding keys built on it.
+@(test)
+the_binding_key_prf_is_siphash_2_4 :: proc(t: ^testing.T) {
+	key: [siphash.KEY_SIZE]u8
+	for &b, i in key do b = u8(i)
+	message: [15]u8
+	for &b, i in message do b = u8(i)
+	testing.expect_value(t, siphash.sum_bytes_2_4(message[:], key[:]), u64(0xa129ca6149be45e5))
+	// binding_prf feeds serial, address and half to it as 17 bytes.
+	bytes: [17]u8
+	bytes[0], bytes[8], bytes[16] = 7, 9, 1
+	testing.expect_value(t, binding_prf(key, 7, 9, 1), siphash.sum_bytes_2_4(bytes[:], key[:]))
+	testing.expect(t, binding_prf(key, 7, 9, 0) != binding_prf(key, 7, 9, 1))
+	testing.expect(t, binding_prf(key, 7, 9, 0) != binding_prf(key, 8, 9, 0))
 }

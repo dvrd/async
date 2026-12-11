@@ -17,8 +17,10 @@ Scope_Tree :: struct {
 	// scope_tree_connection_allocator on first use.
 	connection_binding:               Binding,
 	// Created (open) rather than retained (share, adopt). The tree closes only
-	// the scopes it created.
+	// the scopes it created, and the operation's Binding only when it created
+	// it (not one adopted from the caller's allocator).
 	_owns_connection, _owns_operation: bool,
+	_owns_binding:                     bool,
 }
 
 // Opens connection as a child of server with limits. A zero server leaves the
@@ -74,7 +76,7 @@ scope_tree_open_operation :: proc(
 		return {}, created
 	}
 
-	t.operation, t.binding, t._owns_operation = child, binding, true
+	t.operation, t.binding, t._owns_operation, t._owns_binding = child, binding, true, true
 	return allocator(binding), {}
 }
 
@@ -108,7 +110,7 @@ scope_tree_bind_operation :: proc(
 	binding, error := create(t.operation, { backing = tree_backing(backing) })
 
 	if error != nil do return {}, error
-	t.binding = binding
+	t.binding, t._owns_binding = binding, true
 	return allocator(binding), {}
 }
 
@@ -171,6 +173,7 @@ scope_tree_adopt_operation :: proc(
 	}
 
 	t.operation, t.binding, t._owns_operation = retained, binding, false
+	t._owns_binding = !inherited
 	return allocator(binding), {}
 }
 
@@ -202,9 +205,11 @@ scope_tree_connection_allocator :: proc(
 scope_tree_close_operation :: proc(t: ^Scope_Tree) {
 	if t == nil do return
 	if t._owns_operation do _ = close(t.operation)
+	// The operation is over: no allocation from a Binding it made after this.
+	if t._owns_binding do binding_close(t.binding)
 	binding_release(&t.binding)
 	release_scope(&t.operation)
-	t._owns_operation = false
+	t._owns_operation, t._owns_binding = false, false
 }
 
 // scope_tree_close_operation, then the same for the connection and
