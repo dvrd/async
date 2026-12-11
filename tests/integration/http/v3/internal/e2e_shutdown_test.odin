@@ -502,3 +502,93 @@ e2e_pool_close_with_tunnels_open_releases_the_server :: proc(t: ^testing.T) {
 	testing.expectf(t, x.f.tunnel_drops == 2, "the server dropped %d of 2 tunnels after pool_close", x.f.tunnel_drops)
 	sync.unlock(&x.f.lock)
 }
+
+E2E_Close_Watch :: struct {
+	begun:         bool,
+	closed:        bool,
+	// Listener steps after which the connection was draining (its second
+	// GOAWAY due) but its close had not started.
+	draining_open: int,
+}
+
+// Runs on the listener's thread after every step: begins the shutdown of
+// every connection once, then watches them.
+e2e_close_watch :: proc(f: ^E2E) {
+	w := cast(^E2E_Close_Watch)f.hook_data
+
+	for c in f.listener.peers {
+		peer := live_of(c)
+
+		if peer == nil || peer.dead {
+			continue
+		}
+
+		if !w.begun {
+			_ = live_begin_shutdown(peer)
+			continue
+		}
+
+		if peer.shutdown.close_started {
+			w.closed = true
+		} else if peer.draining {
+			w.draining_open += 1
+		}
+	}
+
+	w.begun = true
+}
+
+// The graceful shutdown of an idle connection goes from its second GOAWAY to
+// its close within one step of the listener: the GOAWAY falls due a PTO after
+// the first, is written and sent, and the close starts, with nothing else to
+// wait for. Each of those steps used to wait for the next wake of the
+// listener (a datagram, a transport timer, or LISTENER_MAX_WAIT), since the
+// pass that made one due had passed the point that acts on it; under load,
+// where the PTO had grown past a second, each took LISTENER_MAX_WAIT.
+@(test)
+e2e_server_closes_in_the_step_its_second_goaway_falls_due :: proc(t: ^testing.T) {
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	result := new(Client_Result)
+	defer free(result)
+	e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
+
+	if !testing.expectf(t, result.error == .None, "warm-up: %v", result.error) {
+		return
+	}
+
+	watch: E2E_Close_Watch
+	sync.lock(&f.lock)
+	f.hook_data = &watch
+	f.hook = e2e_close_watch
+	sync.unlock(&f.lock)
+	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+
+	for time.diff(time.now(), until) > 0 {
+		e2e_pump(pool)
+		sync.lock(&f.lock)
+		closed := watch.closed
+		sync.unlock(&f.lock)
+
+		if closed {
+			break
+		}
+
+		time.sleep(2 * time.Millisecond)
+	}
+
+	sync.lock(&f.lock)
+	f.hook = nil
+	testing.expect(t, watch.closed, "the connection closed")
+	testing.expectf(t, watch.draining_open == 0, "%d listener steps ended with the second GOAWAY due and the close not started", watch.draining_open)
+	sync.unlock(&f.lock)
+}

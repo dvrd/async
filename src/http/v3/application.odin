@@ -1817,7 +1817,21 @@ live_send_application :: proc(s: ^Live) {
 		}
 	}
 
+	// The pass wrote the control stream before it judged the shutdown: a
+	// second GOAWAY that fell due just now is written here, or it would wait
+	// for the next wake of the connection (a datagram, a transport timer, or
+	// LISTENER_MAX_WAIT; listener_next_due names no time for it).
+	draining := s.draining
 	server_shutdown_progress(s)
+
+	if s.draining && !draining {
+		if !goaway_write_pending(&s.shutdown, .Server, &s.control) {
+			die(s, "goaway queue")
+			return
+		}
+
+		live_write_out(s, &s.control)
+	}
 
 	if !udp_flush(s.socket, &s.pending_output) {
 		die(s, "pending send")
@@ -1830,6 +1844,25 @@ live_send_application :: proc(s: ^Live) {
 
 	if s.shutdown.close_started &&
 	   (s.transport.phase == .Draining || s.transport.phase == .Closed) {
+		return
+	}
+
+	live_pump_application(s)
+
+	// Sending the second GOAWAY may have made the close due, which the pass
+	// judged before it sent: it starts now, for the same reason.
+	if !s.dead && live_close_due(s) {
+		if quic.close_with_application_error(&s.transport, u64(Error_Code.H3_No_Error)) == .None {
+			s.shutdown.close_started = true
+			live_pump_application(s)
+		}
+	}
+}
+
+// Sends what the transport has for the connection: a due timer's packet,
+// then up to 64 datagrams in one batch.
+live_pump_application :: proc(s: ^Live) {
+	if s.pending_output.n > 0 {
 		return
 	}
 
@@ -4288,12 +4321,25 @@ server_shutdown_progress :: proc(s: ^Live) {
 		return
 	}
 
-	if !s.draining { return }
-	if !s.adopted { return }
-	if s.shutdown.pending { return }
-	if !s.shutdown.sent { return }
-	if s.shutdown.close_started { return }
-	if s.control.sent < s.control.n { return }
+	if !live_close_due(s) {
+		return
+	}
+
+	if quic.close_with_application_error(&s.transport, u64(Error_Code.H3_No_Error)) == .None {
+		s.shutdown.close_started = true
+	}
+}
+
+// Whether a connection draining after its second GOAWAY may close: that
+// GOAWAY went out, no request is open, and the transport holds nothing the
+// peer has yet to acknowledge but that GOAWAY.
+live_close_due :: proc(s: ^Live) -> bool {
+	if !s.draining { return false }
+	if !s.adopted { return false }
+	if s.shutdown.pending { return false }
+	if !s.shutdown.sent { return false }
+	if s.shutdown.close_started { return false }
+	if s.control.sent < s.control.n { return false }
 
 	for &slot in s.in_streams {
 		if slot.used &&
@@ -4302,7 +4348,7 @@ server_shutdown_progress :: proc(s: ^Live) {
 			slot.opened && slot.msg.class == .Request ||
 				s.config.request_phases.enabled && slot.phase != .None
 		) {
-			return
+			return false
 		}
 	}
 
@@ -4321,11 +4367,9 @@ server_shutdown_progress :: proc(s: ^Live) {
 		           b.reset && !b.reset_sent ||
 		           b.want_stop && !b.stop_acked
 		   ) {
-			return
+			return false
 		}
 	}
 
-	if quic.close_with_application_error(&s.transport, u64(Error_Code.H3_No_Error)) == .None {
-		s.shutdown.close_started = true
-	}
+	return true
 }

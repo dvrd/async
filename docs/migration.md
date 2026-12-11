@@ -10,6 +10,10 @@ The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed
 
 A request HTTP/3 did not process (H3_REQUEST_REJECTED, above a GOAWAY's id, or a lost lane) is sent again over HTTP/3. When that second begin failed, the `Client` sent the request over TCP whenever it spoke TCP, a POST or a request with a body included. It now goes to TCP only when the fallback rule allows it (a GET or HEAD without a body, nothing on the wire, as after any HTTP/3 failure); otherwise the exchange fails with the begin's error and `client_exchange_failure` still names the HTTP/3 failure. **Hosts check:** a host that relied on a rejected POST reaching TCP sends it again itself.
 
+### An HTTP/3 connection's graceful shutdown no longer waits for a wake between its steps
+
+After the first GOAWAY and one PTO, the second GOAWAY, its sending and the close each waited for the listener's next wake (a datagram, a transport timer, or the listener's one-second cap), because the pass that made one due had passed the point that acts on it. The pass now writes a second GOAWAY that falls due and starts a close that sending it made due. A server shut down with a zero deadline retired its HTTP/3 listener in 80 to 225 ms with an idle websocket client; it now takes 27 to 38 ms, about one PTO. Under load the steps took a second each. **Hosts check:** none.
+
 ### A draining HTTP/3 listener no longer waits out the closing period of a closed connection
 
 After a graceful shutdown, an HTTP/3 connection closes without waiting for the client to acknowledge the last GOAWAY, but the listener counted those unacknowledged bytes as pending until the connection's closing period (three PTOs) ended, so `server_resume` and `h3_server_resume` returned `.Done` that much later; a peer with a long RTT stretched it past ten seconds. The listener now stops counting a connection once it closed. **Hosts check:** none; a server shut down with a zero deadline retires sooner.
