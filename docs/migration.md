@@ -6,6 +6,10 @@ Each section lists the changes a consumer such as Saba or surf must make when it
 
 The last release is `v0.13.2`. The sections down to the `v0.13.0` heading landed after it, so a consumer moving its pin from `v0.13.2` to the next release needs those.
 
+### An HTTP/3 retry that cannot begin goes to TCP only by the fallback rule
+
+A request HTTP/3 did not process (H3_REQUEST_REJECTED, above a GOAWAY's id, or a lost lane) is sent again over HTTP/3. When that second begin failed, the `Client` sent the request over TCP whenever it spoke TCP, a POST or a request with a body included. It now goes to TCP only when the fallback rule allows it (a GET or HEAD without a body, nothing on the wire, as after any HTTP/3 failure); otherwise the exchange fails with the begin's error and `client_exchange_failure` still names the HTTP/3 failure. **Hosts check:** a host that relied on a rejected POST reaching TCP sends it again itself.
+
 ### A draining HTTP/3 listener no longer waits out the closing period of a closed connection
 
 After a graceful shutdown, an HTTP/3 connection closes without waiting for the client to acknowledge the last GOAWAY, but the listener counted those unacknowledged bytes as pending until the connection's closing period (three PTOs) ended, so `server_resume` and `h3_server_resume` returned `.Done` that much later; a peer with a long RTT stretched it past ten seconds. The listener now stops counting a connection once it closed. **Hosts check:** none; a server shut down with a zero deadline retires sooner.

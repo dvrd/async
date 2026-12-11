@@ -1871,8 +1871,10 @@ client_h3_retry_cause :: proc(x: ^Client_Exchange) -> bool {
 // lets such a request be treated "as though [it] had never been sent at
 // all", and section 5.2 says the same of one
 // above a GOAWAY. It goes to the pool again, which opens a new lane when the
-// old one is going away, or to TCP when HTTP/3 cannot begin. True when it
-// was sent again (or failed trying).
+// old one is going away. When HTTP/3 cannot begin it goes to TCP only as the
+// fallback rule allows (client_fallback_allowed), as after any HTTP/3
+// failure; otherwise it fails with the error of that begin. True when it was
+// sent again (or failed trying).
 client_h3_retry :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 	h3 := &x._h3
 
@@ -1888,13 +1890,14 @@ client_h3_retry :: proc(c: ^Client, x: ^Client_Exchange) -> bool {
 	if c._cancelled { return false }
 
 	failure := h3_exchange_detail(h3, "client_exchange_begin")
+	on_wire, _ := h3_exchange_sent(h3)
 	h3_exchange_destroy(h3)
 	x._retried = true
 	x._replay = x._finished
 	if error := client_h3_begin(c, x); error != nil {
 		x._h3 = {}
 		x._failure.h3 = failure
-		if client_tcp(c) {
+		if client_fallback_allowed(c, x, on_wire) {
 			client_queue_for_tcp(c, x)
 		} else {
 			client_exchange_fail(x, error)

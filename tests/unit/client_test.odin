@@ -5,6 +5,7 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 import http "http"
+import http3 "http/v3"
 
 // One rule for a request's connection-specific fields, applied at begin so
 // the outcome does not depend on the protocol the connection ends up on
@@ -1123,4 +1124,48 @@ client_exchange_config_deadline_is_checked :: proc(t: ^testing.T) {
 	shutdown(&r)
 	testing.expect_value(t, join(&r), nil)
 	testing.expect_value(t, destroy(&r), nil)
+}
+
+// A request HTTP/3 did not process is sent again; when HTTP/3 cannot begin
+// for it (here: the client has no h3_pool), it goes to TCP only as the
+// fallback rule allows. A POST fails with the begin's error instead of
+// going to TCP: it used to go there whenever the client spoke TCP.
+@(test)
+client_h3_retry_goes_to_tcp_only_by_the_fallback_rule :: proc(t: ^testing.T) {
+	r: Runtime
+	testing.expect(t, init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	c := Client {
+		_runtime = &r,
+		_config  = {protocols = {.HTTP1, .HTTP3}},
+	}
+	rejected :: proc(c: ^Client, request: ^HTTP_Request, length: i64) -> Client_Exchange {
+		x := Client_Exchange {
+			_client         = c,
+			_state          = .H3,
+			_request        = request,
+			_content_length = length,
+			_head_bound     = true,
+		}
+		x._h3._error = .Peer_Reset
+		x._h3._failure.client = .Request_Rejected
+
+		return x
+	}
+
+	post := HTTP_Request {
+		method = .POST,
+	}
+	x := rejected(&c, &post, 5)
+	testing.expect(t, client_h3_retry(&c, &x), "the rejected POST is retried")
+	testing.expectf(t, x._state == .Failed && !x._fell_back, "the POST went to TCP: state %v", x._state)
+	testing.expect(t, x._error != nil, "the POST failed")
+	testing.expect_value(t, x._failure.h3.client, http3.Client_Error.Request_Rejected)
+
+	get := HTTP_Request {
+		method = .GET,
+	}
+	x = rejected(&c, &get, -1)
+	testing.expect(t, client_h3_retry(&c, &x), "the rejected GET is retried")
+	testing.expectf(t, x._state == .Queued && x._fell_back, "the GET falls back to TCP: state %v", x._state)
 }
