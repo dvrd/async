@@ -200,8 +200,6 @@ H1_Request :: struct {
 	// The Upgrade field's value when Connection lists "upgrade", "" otherwise;
 	// never for HTTP/1.0, whose Upgrade field is ignored (RFC 9110 section 7.8).
 	upgrade:                         string,
-	// The request's operation scope; valid until the request ends.
-	allocator:                       mem.Allocator,
 	// Free for the handler: its per-request state, zero for each request.
 	user:                            rawptr,
 	// The connection ended while the handler held the request: cancelled
@@ -268,6 +266,8 @@ H1_Server :: struct {
 	_out_used:      int,
 	_request:       H1_Request,
 	_headers:       []http.Header,
+	// h1_request_allocator's, once opened for the request.
+	_request_allocator: mem.Allocator,
 	// The requests' storage: cleared when a request ends, its blocks back in
 	// the pool, or, with request_limits, opened on each request's scope and
 	// destroyed with it (_arena_per_request).
@@ -1432,13 +1432,10 @@ h1_head_not_started :: proc(raw: string) -> bool {
 h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	raw := string(c._input[:length])
 	intrinsics.atomic_add_explicit(&c._stats.requests, 1, .Relaxed)
-	allocator, allocation := h1_server_open_request(&c._tree, c._config.request_limits, c._backing)
+	allocation: budget.Error
 
-	if allocation == nil {
-		if refusal := h1_request_arena(c); refusal != .None {
-			budget.scope_tree_close_operation(&c._tree)
-			allocation = refusal
-		}
+	if refusal := h1_request_arena(c); refusal != .None {
+		allocation = refusal
 	}
 
 	if allocation != nil {
@@ -1482,7 +1479,6 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	}
 
 	c._headers = headers
-	c._request.allocator = allocator
 	head, status := v1.request_head_decode_framed(raw, headers, true)
 
 	if status == .None && c._config.max_header_value_bytes > 0 {
@@ -1537,7 +1533,6 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 		content_length   = i64(head.content_length),
 		expects_continue = head.expect_continue,
 		upgrade          = h1_request_upgrade(head.version, head.headers),
-		allocator        = allocator,
 	}
 
 	c._at = length
@@ -2091,6 +2086,7 @@ h1_request_release :: proc(c: ^H1_Server) {
 	h1_arena_end(c)
 	budget.scope_tree_close_operation(&c._tree)
 	c._request = {}
+	c._request_allocator = {}
 	c._headers = nil
 	c._framing = .None
 	c._remaining = 0
@@ -2398,20 +2394,93 @@ h1_arena_begin :: proc(c: ^H1_Server) -> budget.Error {
 	return nil
 }
 
-// Opens the arena of the request that begins, on the operation scope that
-// h1_server_open_request opened with request_limits; the connection's arena
-// serves every request without them.
+// Opens the arena of the request that begins: with request_limits, the
+// request's operation scope and an arena on it; without, the connection's
+// arena serves every request.
 h1_request_arena :: proc(c: ^H1_Server) -> budget.Scope_Error {
 	if c._arena.pool != nil {
 		return .None
 	}
 
+	limits := c._config.request_limits
+
+	if error := budget.scope_tree_open_operation_scope(&c._tree, limits); error != .None {
+		return error
+	}
+
 	if error := budget.arena_init(&c._arena, c._blocks, c._tree.operation); error != .None {
+		budget.scope_tree_close_operation(&c._tree)
 		return error
 	}
 
 	c._arena_per_request = true
 	return .None
+}
+
+// The request's allocator, for the handler's per-request memory: the
+// request's Binding on its operation scope (the connection's scope for zero
+// request_limits), or the connection's backing allocator when unmanaged.
+// Thread-safe; memory from it stays valid until freed, after the request
+// too. The Binding is opened on the first call of the request, so a request
+// whose handler never asks costs none. When the budget refuses to open it,
+// the allocator refuses every allocation and the refusal is the
+// connection's budget failure (h1_server_failure). Call it from the
+// handler, on the connection's task.
+h1_request_allocator :: proc(c: ^H1_Server) -> mem.Allocator {
+	if c._request_allocator.procedure != nil {
+		return c._request_allocator
+	}
+
+	allocator: mem.Allocator
+	error: budget.Error
+	if !budget.managed(c._tree.connection) {
+		allocator = c._backing
+	} else if budget.managed(c._tree.operation) {
+		allocator, error = budget.scope_tree_bind_operation(&c._tree, c._backing)
+	} else {
+		allocator, error = budget.scope_tree_adopt_operation(
+			&c._tree,
+			c._tree.connection,
+			c._backing,
+		)
+	}
+
+	if error != nil {
+		if c._budget_failure == .None {
+			c._budget_failure = error.(budget.Scope_Error) or_else .None
+		}
+
+		allocator = h1_refusing_allocator()
+	}
+
+	c._request_allocator = allocator
+	return allocator
+}
+
+// An allocator that refuses every allocation with .Out_Of_Memory.
+h1_refusing_allocator :: proc() -> mem.Allocator {
+	return { h1_refusing_allocator_proc, nil }
+}
+
+h1_refusing_allocator_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	#partial switch mode {
+	case .Free, .Free_All:
+		return nil, nil
+	case .Query_Features:
+		return nil, .Mode_Not_Implemented
+	}
+
+	return nil, .Out_Of_Memory
 }
 
 // Frees the request's storage: clears the shared arena, or destroys the
@@ -2745,21 +2814,4 @@ h1_server_open_connection :: proc(
 	}
 
 	return budget.scope_tree_open_connection(tree, server, limits)
-}
-
-// A request's operation scope: a child of the connection's with limits, or,
-// for zero limits, the connection's scope itself.
-h1_server_open_request :: proc(
-	tree: ^budget.Scope_Tree,
-	limits: Budget_Limits,
-	backing: mem.Allocator,
-) -> (
-	mem.Allocator,
-	Budget_Error,
-) {
-	if limits == {} {
-		return budget.scope_tree_adopt_operation(tree, tree.connection, backing)
-	}
-
-	return budget.scope_tree_open_operation(tree, limits, backing)
 }

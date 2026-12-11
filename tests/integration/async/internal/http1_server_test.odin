@@ -132,9 +132,11 @@ Fixture :: struct {
 	deferred:    bool,
 	defer_error: Error,
 	user_kept:   bool,
-	// Per request: 64 bytes the handler took from request.allocator, filled
+	// Per request: 64 bytes the handler took from h1_request_allocator, filled
 	// with the request's number, and kept past the request.
 	keep_alloc:  bool,
+	// Calls in which the request had a Binding open for the handler.
+	bound:       int,
 	kept:        [4][]u8,
 	kept_allocator: [4]mem.Allocator,
 	cancel_done: bool,
@@ -154,13 +156,18 @@ fixture_handler :: proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Re
 		sync.atomic_add(&f.hold_calls, 1)
 		return .Done if sync.atomic_load(&f.hold_release) else .Waiting
 	}
+	if c._tree.binding._state != nil {
+		f.bound += 1
+	}
+
 	if !f.in_request {
 		f.in_request = true
 		if f.keep_alloc && f.requests < len(f.kept) {
-			bytes, error := make([]u8, 64, request.allocator)
+			allocator := h1_request_allocator(c)
+			bytes, error := make([]u8, 64, allocator)
 			assert(error == nil)
 			for &b in bytes do b = u8(f.requests + 1)
-			f.kept[f.requests], f.kept_allocator[f.requests] = bytes, request.allocator
+			f.kept[f.requests], f.kept_allocator[f.requests] = bytes, allocator
 		}
 		f.body_read, f.received_n, f.read_error = false, 0, {}
 		exchange_destroy(&f.x)
@@ -2996,9 +3003,8 @@ counting_proc :: proc(
 }
 
 // A kept-alive connection takes its requests' heads from the worker's
-// blocks: no call to the connection's allocator per request, managed or
-// not. (A managed request's Binding state comes from the metadata heap,
-// which this does not count.)
+// blocks and opens no Binding for a handler that never asks for
+// h1_request_allocator: no allocation per request, managed or not.
 @(test)
 h1_server_requests_allocate_nothing_in_the_steady_state :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 30 * time.Second)
@@ -3028,6 +3034,9 @@ h1_server_requests_allocate_nothing_in_the_steady_state :: proc(t: ^testing.T) {
 			testing.expect_value(t, sync.atomic_load(&counting.allocations), before)
 		})
 		testing.expect_value(t, f.requests, 51)
+		// A Binding's state would come from the metadata heap, which the
+		// counting allocator does not see: none was opened.
+		testing.expect_value(t, f.bound, 0)
 		free(f, runtime.heap_allocator())
 		if managed {
 			view, _ := budget.snapshot(scope)
@@ -3037,7 +3046,7 @@ h1_server_requests_allocate_nothing_in_the_steady_state :: proc(t: ^testing.T) {
 	}
 }
 
-// Memory a handler takes from request.allocator stays valid until the
+// Memory a handler takes from h1_request_allocator stays valid until the
 // handler frees it, from any thread, after its request ended and while
 // later requests of the connection run: it is the request's Binding, or the
 // backing when unmanaged, never storage the connection reuses.

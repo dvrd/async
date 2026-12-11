@@ -1065,7 +1065,7 @@ request_allocator :: proc(r: ^Server_Request) -> mem.Allocator {
 
 	switch via in r._via {
 	case Server_H1:
-		return via.request.allocator
+		return h1_request_allocator(via.connection)
 	case Server_H2:
 		return via.request.allocator
 	case Server_H3:

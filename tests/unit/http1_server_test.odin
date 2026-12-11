@@ -604,11 +604,14 @@ h1_request_arenas_follow_the_request_limits :: proc(t: ^testing.T) {
 		shared := limits == {}
 		testing.expect_value(t, c._arena.pool != nil, shared)
 		for _ in 0 ..< 3 {
-			request, opened := h1_server_open_request(&c._tree, limits, c._backing)
-			assert(opened == nil)
-			// The handler's allocator is the request's Binding, not the arena.
-			testing.expect(t, budget.is_managed_allocator(request))
 			assert(h1_request_arena(&c) == .None)
+			// The handler's Binding opens on its first request for it.
+			testing.expect_value(t, c._tree.binding._state, nil)
+			request := h1_request_allocator(&c)
+			testing.expect(t, budget.is_managed_allocator(request))
+			testing.expect(t, h1_request_allocator(&c) == request)
+			bound, _ := budget.allocator_scope(request)
+			testing.expect_value(t, budget.same_scope(bound, root), shared)
 			charged, is_arena := budget.arena_allocator_scope(budget.arena_allocator(&c._arena))
 			testing.expect(t, is_arena)
 			testing.expect_value(t, budget.same_scope(charged, root), shared)
@@ -618,6 +621,7 @@ h1_request_arenas_follow_the_request_limits :: proc(t: ^testing.T) {
 			testing.expect(t, view.used.bytes >= u64(REQUEST_BLOCK_BYTES))
 			h1_arena_end(&c)
 			budget.scope_tree_close_operation(&c._tree)
+			c._request_allocator = {}
 			view, _ = budget.snapshot(root)
 			// Either way the block went back to the pool: an idle connection
 			// holds none.

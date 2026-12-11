@@ -78,6 +78,40 @@ scope_tree_open_operation :: proc(
 	return allocator(binding), {}
 }
 
+// Opens operation as a child of connection with limits, without a Binding:
+// scope_tree_bind_operation adds one when the operation first needs it. An
+// unmanaged tree opens nothing and returns .None. .Invalid_Config if an
+// operation is already open.
+scope_tree_open_operation_scope :: proc(t: ^Scope_Tree, limits: Limits) -> Scope_Error {
+	if t == nil do return .Invalid_Handle
+	if operation_open(t) do return .Invalid_Config
+	if !managed(t.connection) do return .None
+	child, error := create_child(t.connection, limits)
+
+	if error != .None do return error
+	t.operation, t._owns_operation = child, true
+	return .None
+}
+
+// A Binding on the operation scope_tree_open_operation_scope opened, over
+// backing (zero = process heap), and its allocator. .Invalid_Config when no
+// such operation is open or it has a Binding already.
+scope_tree_bind_operation :: proc(
+	t: ^Scope_Tree,
+	backing: mem.Allocator = {},
+) -> (mem.Allocator, Error) {
+	if t == nil do return {}, Allocator_Error.Invalid_Handle
+	if !managed(t.operation) || t.binding._state != nil {
+		return {}, Allocator_Error.Invalid_Config
+	}
+
+	binding, error := create(t.operation, { backing = tree_backing(backing) })
+
+	if error != nil do return {}, error
+	t.binding = binding
+	return allocator(binding), {}
+}
+
 // Uses a caller-owned scope as the operation (retained, never closed) and
 // charges backing (zero = process heap) to it:
 // - backing is itself a Binding's allocator: its scope must cover scope; if

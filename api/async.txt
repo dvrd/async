@@ -1461,7 +1461,6 @@ internal	H1_Request.content_length	field	i64
 internal	H1_Request.version	field	string
 internal	H1_Request.expects_continue	field	bool
 internal	H1_Request.upgrade	field	string
-internal	H1_Request.allocator	field	mem.Allocator
 internal	H1_Request.user	field	rawptr
 internal	H1_Request.closed	field	bool
 internal	H1_Request.reset	field	bool
@@ -3324,6 +3323,9 @@ internal	h1_out_room	proc	proc(c: ^H1_Server, fields: []http.Header) -> Error
 internal	h1_peer_left	proc	proc(c: ^H1_Server) -> (bool, Error)
 internal	h1_peer_watched	proc	proc(c: ^H1_Server) -> bool
 internal	h1_read_pending	proc	proc(c: ^H1_Server) -> Error
+internal	h1_refusing_allocator	proc	proc() -> mem.Allocator
+internal	h1_refusing_allocator_proc	proc	proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]u8, mem.Allocator_Error)
+internal	h1_request_allocator	proc	proc(c: ^H1_Server) -> mem.Allocator
 internal	h1_request_arena	proc	proc(c: ^H1_Server) -> budget.Scope_Error
 internal	h1_request_begin	proc	proc(c: ^H1_Server, length: int)
 internal	h1_request_body_min_rate	proc	proc(c: ^H1_Server, rate: int) -> Error
@@ -3360,7 +3362,6 @@ internal	h1_server_failure	proc	proc(c: ^H1_Server) -> Error
 internal	h1_server_free	proc	proc(c: ^H1_Server)
 internal	h1_server_more_requests	proc	proc(max_requests, served: int) -> bool
 internal	h1_server_open_connection	proc	proc(tree: ^budget.Scope_Tree, server: Budget_Scope, limits: Budget_Limits) -> Budget_Scope_Error
-internal	h1_server_open_request	proc	proc(tree: ^budget.Scope_Tree, limits: Budget_Limits, backing: mem.Allocator) -> (mem.Allocator, Budget_Error)
 internal	h1_server_record	proc	proc(c: ^H1_Server, error: Error, failure: http.Error)
 internal	h1_server_resume	proc	proc(c: ^H1_Server) -> Resume_Result
 internal	h1_server_reusable	proc	proc(c: ^H1_Server) -> bool
