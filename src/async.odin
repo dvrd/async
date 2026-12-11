@@ -165,6 +165,8 @@ Client_Auth_Type :: tls_api.Client_Auth_Type
 Client_Auth_Config :: tls_api.Client_Auth_Config
 Server_Ticket_Config :: tls_api.Server_Ticket_Config
 TLS_Records :: tls_api.Server_Async_Records
+TLS_Try_Read :: tls_api.Server_Async_Try_Read
+TLS_Try_Read_Result :: tls_api.Server_Async_Try_Read_Result
 TLS_Server_Early_Data_Config :: tls_api.Server_Early_Data_Config
 Server_Ticket_Keys :: tls_api.Server_Ticket_Keys
 server_ticket_keys_init :: tls_api.server_ticket_keys_init

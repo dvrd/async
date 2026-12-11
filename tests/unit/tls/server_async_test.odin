@@ -33,6 +33,16 @@ TCP_Test_Stream :: struct {
 	close_calls:                     int,
 	// Reads submitted.
 	reads:                           int,
+	// The try_read shim (tcp_test_try): its calls, the octets it returned,
+	// its readability waits and their cancels; the peer ended its side; the
+	// octets that arrive right after a would-block, before the wait.
+	try_calls, try_bytes:            int,
+	waits, wait_cancels:             int,
+	waiting, peer_ended:             bool,
+	wait_done:                       proc(user: rawptr, error: net.Network_Error),
+	wait_user:                       rawptr,
+	wait_error:                      net.Network_Error,
+	arrive_on_block:                 [dynamic]u8,
 	// The server's certificates, which the connection borrows.
 	certificates:                    [1]^Certificate,
 }
@@ -148,6 +158,11 @@ tcp_test_receive :: proc(data: rawptr) {
 }
 
 tcp_test_wake :: proc(s: ^TCP_Test_Stream) {
+	if s.waiting && (s.input_at < len(s.input) || s.peer_ended || s.wait_error != nil) {
+		s.waiting = false
+		tcp_test_schedule(s, tcp_test_readable, s)
+	}
+
 	if s.read != nil && !s.read_queued && (s.input_at < len(s.input) || s.read_error != nil) {
 		s.read_queued = true
 		tcp_test_schedule(s, tcp_test_receive, s)
@@ -219,11 +234,82 @@ tcp_test_cancel :: proc(data: rawptr, op: ^net.Async_Operation) -> net.Network_E
 	return {}
 }
 
+// The readability wait's end, from the schedule.
+tcp_test_readable :: proc(data: rawptr) {
+	s := cast(^TCP_Test_Stream)data
+	error := s.wait_error
+	s.wait_error = nil
+	s.wait_done(s.wait_user, error)
+}
+
+tcp_test_try_read :: proc(
+	user: rawptr,
+	dst: []u8,
+) -> (int, Server_Async_Try_Read_Result, net.Network_Error) {
+	s := cast(^TCP_Test_Stream)user
+	s.try_calls += 1
+	if s.input_at < len(s.input) {
+		n := min(len(dst), len(s.input) - s.input_at)
+		if s.fragment > 0 {
+			n = min(n, s.fragment)
+		}
+		copy(dst, s.input[s.input_at:s.input_at + n])
+		s.input_at += n
+		s.try_bytes += n
+		return n, .Read, nil
+	}
+	if s.peer_ended {
+		return 0, .End, nil
+	}
+	// What arrives now, after the would-block and before the wait, must
+	// still end the wait.
+	if len(s.arrive_on_block) > 0 {
+		append(&s.input, ..s.arrive_on_block[:])
+		clear(&s.arrive_on_block)
+	}
+	return 0, .Would_Block, nil
+}
+
+tcp_test_wait_readable :: proc(
+	user: rawptr,
+	deadline: time.Tick,
+	done: proc(done_user: rawptr, error: net.Network_Error),
+	done_user: rawptr,
+) -> net.Network_Error {
+	s := cast(^TCP_Test_Stream)user
+	if s.waiting {
+		return net.Connection_Error.Operation_Pending
+	}
+	s.waits += 1
+	s.waiting, s.wait_done, s.wait_user = true, done, done_user
+	tcp_test_wake(s)
+	return nil
+}
+
+tcp_test_cancel_readable :: proc(user: rawptr) {
+	s := cast(^TCP_Test_Stream)user
+	s.waiting = false
+	s.wait_cancels += 1
+}
+
+// A server config whose transport also reads at once and waits for
+// readability (Server_Async_Try_Read), through the shim on stream.
+tcp_test_try_config :: proc(stream: ^TCP_Test_Stream) -> Server_Async_Config {
+	return {
+		try_read = {
+			read = tcp_test_try_read,
+			wait = tcp_test_wait_readable,
+			cancel = tcp_test_cancel_readable,
+			user = stream,
+		},
+	}
+}
+
 tcp_test_run :: proc(s: ^TCP_Test_Stream) {
 	for s.at < len(s.work) {assert(s.at < 100000); w := s.work[s.at]; s.at += 1; w.callback(w.data)}
 }
 
-tcp_test_destroy :: proc(s: ^TCP_Test_Stream) {delete(s.work); delete(s.input); delete(s.output)}
+tcp_test_destroy :: proc(s: ^TCP_Test_Stream) {delete(s.work); delete(s.input); delete(s.output); delete(s.arrive_on_block)}
 
 tcp_test_io :: proc(op: ^net.Async_Operation) {
 	r := cast(^TCP_Test_Result)op.user_data
@@ -2597,5 +2683,210 @@ server_async_read_ahead_fits_the_records_own_buffers :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.calls, 1)
 	testing.expect_value(t, r.error, nil)
 	testing.expect_value(t, string(buffer[:r.count]), "\x01\x02\x03")
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// With try_read, an established connection reads each record with one read
+// of what the socket holds, and waits for the next without a read or a
+// buffer: no asynchronous read of the transport in the steady state, one
+// try that returns octets per record, and no record buffer held while it
+// waits.
+@(test)
+server_async_try_read_reads_a_record_at_once_and_waits_without_a_buffer :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit{backing = context.allocator}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+	reads := stream.reads
+	// What the established connection holds besides record buffers.
+	held := server_async_stats(&s).live_bytes
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [64]u8
+	for i in 0 ..< 5 {
+		tries := stream.try_calls
+		testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+		tcp_test_run(&stream)
+		// Nothing yet: one try found nothing, and the wait holds no buffer.
+		testing.expect_value(t, stream.try_calls - tries, 1)
+		testing.expect(t, stream.waiting)
+		testing.expect_value(t, server_async_stats(&s).live_bytes, held)
+		tcp_test_record(&stream, &peer, .Application_Data, []u8{u8(i), 2, 3})
+		tcp_test_run(&stream)
+		testing.expect_value(t, r.calls, i + 1)
+		testing.expect_value(t, r.error, nil)
+		testing.expect_value(t, string(buffer[:r.count]), string([]u8{u8(i), 2, 3}))
+		testing.expect_value(t, stream.try_calls - tries, 2)
+	}
+	testing.expect_value(t, stream.reads - reads, 0)
+	testing.expect_value(t, stream.waits, 5)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// What arrives between the would-block and the wait ends the wait: the
+// shim delivers the record at exactly that point.
+@(test)
+server_async_try_read_misses_no_record_that_arrives_before_the_wait :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit{backing = context.allocator}
+	s: Server_Async_Conn
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+	wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
+	n, e := engine_record_seal(&peer, wire[:], .Application_Data, []u8{7, 8, 9})
+	assert(e == nil)
+	append(&stream.arrive_on_block, ..wire[:n])
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [64]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, string(buffer[:r.count]), "\x07\x08\x09")
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// A deadline or a cancel during the readability wait ends the read and
+// gives back nothing: the wait held no buffer.
+@(test)
+server_async_try_read_wait_ends_on_deadline_and_cancel_holding_nothing :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit{backing = context.allocator}
+	s: Server_Async_Conn
+	tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+	held := server_async_stats(&s).live_bytes
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [64]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_run(&stream)
+	assert(stream.waiting)
+	// The transport's wait reports its deadline.
+	stream.wait_error = net.TCP_Recv_Error.Timeout
+	tcp_test_wake(&stream)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.error, net.Network_Error(net.TCP_Recv_Error.Timeout))
+	testing.expect_value(t, server_async_stats(&s).live_bytes, held)
+	// A cancel ends the next wait without its done.
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_run(&stream)
+	assert(stream.waiting)
+	testing.expect_value(t, net.async_cancel(server_async_connection(&s), &op), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 2)
+	testing.expect_value(t, r.error, net.Network_Error(net.Connection_Error.Cancelled))
+	testing.expect_value(t, stream.wait_cancels, 1)
+	testing.expect(t, !stream.waiting)
+	testing.expect_value(t, server_async_stats(&s).live_bytes, held)
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// The peer's end while the connection waits is the transport's end, as on
+// the asynchronous path, never a record of no octets.
+@(test)
+server_async_try_read_reports_the_peers_end_as_the_async_path_does :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	results: [2]TCP_Test_Result
+	for with_try, i in ([2]bool{false, true}) {
+		stream: TCP_Test_Stream
+		defer tcp_test_destroy(&stream)
+		a := TCP_Test_Audit{backing = context.allocator}
+		s: Server_Async_Conn
+		config := tcp_test_try_config(&stream) if with_try else Server_Async_Config{}
+		tcp_test_establish(t, &s, &stream, &a, store, config = config)
+		held := server_async_stats(&s).live_bytes
+		op := tcp_test_op(&results[i])
+		buffer: [64]u8
+		testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+		tcp_test_run(&stream)
+		// The end: the async read completes with no octets, the try reports it.
+		stream.peer_ended = true
+		stream.read_error = net.Connection_Error.Peer_Closed if !with_try else nil
+		tcp_test_wake(&stream)
+		tcp_test_run(&stream)
+		testing.expect_value(t, results[i].calls, 1)
+		testing.expect(t, results[i].error != nil)
+		testing.expect(t, server_async_stats(&s).live_bytes <= held)
+	}
+	testing.expect_value(t, results[1].error, results[0].error)
+}
+
+// A record split at every offset across reads opens the same, with try_read
+// and without.
+@(test)
+server_async_reads_a_record_split_at_every_offset_on_both_paths :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	for with_try in ([2]bool{false, true}) {
+		stream: TCP_Test_Stream
+		defer tcp_test_destroy(&stream)
+		a := TCP_Test_Audit{backing = context.allocator}
+		s: Server_Async_Conn
+		config := tcp_test_try_config(&stream) if with_try else Server_Async_Config{}
+		peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = config)
+		body := [?]u8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+		wire: [RECORD_HEADER_SIZE + MAX_CIPHERTEXT_SIZE]u8
+		r: TCP_Test_Result
+		op := tcp_test_op(&r)
+		buffer: [64]u8
+		// The sealed record's size: header, body, content type, tag.
+		probe := RECORD_HEADER_SIZE + len(body) + 1 + GCM_TAG_SIZE
+		for cut in 1 ..< probe {
+			n, e := engine_record_seal(&peer, wire[:], .Application_Data, body[:])
+			assert(e == nil && n == probe)
+			calls := r.calls
+			testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+			append(&stream.input, ..wire[:cut])
+			tcp_test_wake(&stream)
+			tcp_test_run(&stream)
+			testing.expect_value(t, r.calls, calls)
+			append(&stream.input, ..wire[cut:n])
+			tcp_test_wake(&stream)
+			tcp_test_run(&stream)
+			testing.expectf(t, r.calls == calls + 1 && r.error == nil, "cut %d: %v", cut, r.error)
+			testing.expect_value(t, string(buffer[:r.count]), string(body[:]))
+		}
+		tcp_test_close(t, &s, &stream, &a)
+	}
+}
+
+// A connection without room for a record buffer while it waits reads the
+// header alone, as without try_read.
+@(test)
+server_async_try_read_without_room_reads_the_header_alone :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit{backing = context.allocator}
+	s: Server_Async_Conn
+	config := tcp_test_try_config(&stream)
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = config)
+	// No room left for a record buffer.
+	s._config.max_owned_bytes = s._stats.live_bytes
+	reads := stream.reads
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	buffer: [64]u8
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, buffer[:]), nil)
+	tcp_test_run(&stream)
+	testing.expect(t, !stream.waiting)
+	testing.expect_value(t, stream.reads - reads, 1)
+	testing.expect_value(t, len(stream.destination), 5)
+	s._config.max_owned_bytes = 1 << 30
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{5})
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, string(buffer[:r.count]), "\x05")
 	tcp_test_close(t, &s, &stream, &a)
 }

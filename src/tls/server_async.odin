@@ -61,6 +61,49 @@ Server_Async_Config :: struct {
 	// Where the record buffers come from. Zero: the connection's allocator,
 	// each one zeroed when it is granted and when it is freed.
 	records:    Server_Async_Records,
+	// A read the transport makes at once, without waiting. Zero: every read
+	// is the transport's asynchronous one.
+	try_read:   Server_Async_Try_Read,
+}
+
+// A non-blocking read of the transport the connection runs over, for an
+// established connection waiting for its next record: it takes a record
+// buffer, reads what the socket holds into it at once, and keeps the buffer
+// only with octets in hand. On would-block it gives the buffer back and
+// waits for readability with wait (no read, no buffer), then reads again:
+// one read per record instead of a header read and a body read, and a
+// connection waiting for a record holds no buffer.
+// - read must leave the transport armed for readiness when it returns
+//   .Would_Block, so the wait that follows sees what arrives after it.
+// - wait calls done once: nil when the transport is readable, its read's
+//   error otherwise (TCP_Recv_Error.Timeout at deadline); it never reads.
+//   cancel ends a wait without its done.
+// All three are set, or none: then every read is the transport's
+// asynchronous one, the header first.
+Server_Async_Try_Read :: struct {
+	read:   proc(user: rawptr, dst: []u8) -> (int, Server_Async_Try_Read_Result, net.Network_Error),
+	wait:   proc(
+		user: rawptr,
+		deadline: time.Tick,
+		done: proc(done_user: rawptr, error: net.Network_Error),
+		done_user: rawptr,
+	) -> net.Network_Error,
+	cancel: proc(user: rawptr),
+	user:   rawptr,
+}
+
+Server_Async_Try_Read_Result :: enum {
+	// Octets were read (count > 0).
+	Read,
+	// Nothing to read now; the transport waits for readiness.
+	Would_Block,
+	// The peer ended its side.
+	End,
+	// The transport failed; the error says how.
+	Failed,
+	// The transport cannot read now (not on its task): take the
+	// asynchronous path.
+	Unavailable,
 }
 
 // A source of record buffers for the connection's records, such as a pool its
@@ -150,6 +193,8 @@ Server_Async_Conn :: struct {
 	_rx_header:                                  [5]u8,
 	_rx_header_used, _rx_used, _rx_expected:     int,
 	_rx_into_header:                             bool,
+	// A readability wait (Server_Async_Try_Read.wait) is in progress.
+	_rx_waiting:                                 bool,
 	// The octets the pending read asked for. An established connection
 	// reads a record's body into the rest of _rx_wire, past the record: the
 	// records that came with it (_rx_used past _rx_expected) stay there,
@@ -265,6 +310,11 @@ engine_server_async_server :: proc(
 	if config.max_handshake_records < 1 { return .Invalid_Config }
 	if config.max_handshake_records > 65536 { return .Invalid_Config }
 	if (config.records.take == nil) != (config.records.give == nil) { return .Invalid_Config }
+
+	try_read := config.try_read
+
+	if (try_read.read == nil) != (try_read.wait == nil) { return .Invalid_Config }
+	if (try_read.read == nil) != (try_read.cancel == nil) { return .Invalid_Config }
 
 	if config.parameters.require_alpn && len(config.parameters.next_protos) == 0 {
 		return .Invalid_Config
@@ -817,6 +867,10 @@ server_async_cancel :: proc(data: rawptr, op: ^net.Async_Operation) -> net.Netwo
 			_ = net.async_cancel(s._transport, &s._rx)
 		}
 
+		if server_async_cancel_wait(s) {
+			server_async_queue(s)
+		}
+
 	} else if op == s._write_op {
 		s._write_cancel = true
 		if s._tx.pending && s._tx_kind == .Data {
@@ -950,6 +1004,7 @@ server_async_shutdown_drive :: proc(s: ^Server_Async_Conn) {
 		_ = net.async_cancel(s._transport, &s._rx)
 	}
 
+	server_async_cancel_wait(s)
 	if s._tx.pending {
 		if s._tx_kind != .Notify && s._tx_kind != .Fatal_Alert {
 			_ = net.async_cancel(s._transport, &s._tx)
@@ -1448,7 +1503,7 @@ server_async_receive_record :: proc(
 	s: ^Server_Async_Conn,
 	deadline: time.Time,
 ) -> (Record_Header, bool) {
-	if s._rx.pending {
+	if s._rx.pending || s._rx_waiting {
 		return {}, false
 	}
 
@@ -1555,6 +1610,32 @@ server_async_receive_record :: proc(
 		return {}, false
 	}
 
+	if s._phase == .Established && s._rx_header_used < 5 && s._rx_used == 0 {
+		switch server_async_try_record(s) {
+		case .Read:
+			// The octets read go through the same framing as any read's.
+			return server_async_receive_record(s, deadline)
+		case .Ended:
+			return {}, false
+		case .Fallback:
+		case .Wait:
+			e := s._config.try_read.wait(
+				s._config.try_read.user,
+				deadline_tick(deadline),
+				server_async_readable,
+				s,
+			)
+
+			if e == nil {
+				s._rx_waiting = true
+				return {}, false
+			}
+
+			// The wait is refused (a read already in progress): read as
+			// without try_read.
+		}
+	}
+
 	s._rx_into_header = s._rx_header_used < 5
 	dst := s._rx_header[s._rx_header_used:]
 
@@ -1578,6 +1659,88 @@ server_async_receive_record :: proc(
 	}
 
 	return {}, false
+}
+
+// The readability wait's end: readable (error nil), or the read's error.
+server_async_readable :: proc(user: rawptr, error: net.Network_Error) {
+	s := cast(^Server_Async_Conn)user
+
+	if !s._rx_waiting {
+		return
+	}
+
+	s._rx_waiting = false
+	if error != nil {
+		s._rx_error = error
+	}
+
+	server_async_queue(s)
+}
+
+// Ends a readability wait in progress; true when there was one. It held
+// nothing: no buffer goes back.
+server_async_cancel_wait :: proc(s: ^Server_Async_Conn) -> bool {
+	if !s._rx_waiting {
+		return false
+	}
+
+	s._rx_waiting = false
+	s._config.try_read.cancel(s._config.try_read.user)
+	return true
+}
+
+Server_Async_Try_Outcome :: enum {
+	// Octets came, and the record buffer holds them.
+	Read,
+	// The read ended the connection's read side or failed it (reported).
+	Ended,
+	// Nothing to read now: the buffer went back; wait for readability.
+	Wait,
+	// No try_read, no room for a buffer, or the transport cannot read now:
+	// the header-only asynchronous read, as without try_read.
+	Fallback,
+}
+
+// The established read with try_read: takes a record buffer, moves the
+// header octets already held into it, and reads what the socket holds after
+// them.
+server_async_try_record :: proc(s: ^Server_Async_Conn) -> Server_Async_Try_Outcome {
+	try_read := s._config.try_read
+
+	if try_read.read == nil {
+		return .Fallback
+	}
+
+	if !server_async_record_try(s, &s._rx_wire, SERVER_ASYNC_RECORD_BYTES) {
+		return .Fallback
+	}
+
+	held := copy(s._rx_wire, s._rx_header[:s._rx_header_used])
+	n, result, e := try_read.read(try_read.user, s._rx_wire[held:])
+
+	switch result {
+	case .Read:
+		assert(n > 0 && n <= len(s._rx_wire) - held)
+		s._rx_used = held + n
+		// The header octets now live in the wire buffer as well.
+		return .Read
+	case .Would_Block:
+		server_async_record_give(s, &s._rx_wire, held)
+		return .Wait
+	case .Unavailable:
+		server_async_record_give(s, &s._rx_wire, held)
+		return .Fallback
+	case .End:
+		// The transport's end, as an asynchronous read reports it.
+		server_async_record_give(s, &s._rx_wire, held)
+		s._rx_error = net.Connection_Error.Peer_Closed
+	case .Failed:
+		server_async_record_give(s, &s._rx_wire, held)
+		s._rx_error = e if e != nil else net.Connection_Error.Protocol_Failed
+	}
+
+	server_async_receive_error(s)
+	return .Ended
 }
 
 // Whether the octets the last read took past a record hold the next whole

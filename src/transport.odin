@@ -199,6 +199,50 @@ stream_drive :: proc(s: ^Stream) -> Error {
 // After stream_connection the byte stream belongs to the returned connection
 // and this returns .Not_Initialized. A deadline of another runtime is
 // .Invalid_Config.
+// The TLS engine's read at once (tls_api.Server_Async_Try_Read): the
+// runtime's own socket read, so a short read drains the socket's readiness
+// and a would-block arms the wait the engine's asynchronous read then takes,
+// exactly as that read's would.
+stream_tls_try_read :: proc(
+	user: rawptr,
+	dst: []u8,
+) -> (int, tls_api.Server_Async_Try_Read_Result, net.Network_Error) {
+	s := cast(^Stream)user
+	n, error := read(s._socket, dst)
+
+	switch {
+	case error == nil:
+		return n, .Read, nil
+	case error == .Pending:
+		return 0, .Would_Block, nil
+	case error == .EOF:
+		return 0, .End, nil
+	case error == .Wrong_Task || error == .Handle_Closed:
+		return 0, .Unavailable, nil
+	}
+
+	return 0, .Failed, connection_translate(error, false)
+}
+
+// The TLS engine's readability wait (tls_api.Server_Async_Try_Read): the
+// bridge's, on the Stream's socket.
+stream_tls_wait_readable :: proc(
+	user: rawptr,
+	deadline: time.Tick,
+	done: proc(done_user: rawptr, error: net.Network_Error),
+	done_user: rawptr,
+) -> net.Network_Error {
+	s := cast(^Stream)user
+
+	return connection_wait_readable(&s._bridge.transport, deadline, done, done_user)
+}
+
+stream_tls_cancel_readable :: proc(user: rawptr) {
+	s := cast(^Stream)user
+
+	connection_cancel_readable(&s._bridge.transport)
+}
+
 stream_read :: proc(s: ^Stream, buffer: []u8, deadline: Deadline) -> (int, Error) {
 	if error := stream_io_check(s, deadline); error != nil {
 		return 0, error

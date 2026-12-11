@@ -82,6 +82,85 @@ Connection_Transport :: struct {
 	// read readiness, and no readiness has been consumed since without a recv
 	// (see connection_progress).
 	_read_parked:          bool,
+	// A wait for the socket to become readable, without a read
+	// (connection_wait_readable).
+	_readable:             Connection_Readable_Wait,
+}
+
+// A wait for readability: done runs once, from a drive, with nil when the
+// socket is readable (data, the peer's end or an error to read), or the
+// read's error at deadline (TCP_Recv_Error.Timeout) or failure. It never
+// carries bytes, and a read's zero count keeps its meaning of an end.
+Connection_Readable_Wait :: struct {
+	done:     proc(user: rawptr, error: net.Network_Error),
+	user:     rawptr,
+	deadline: time.Tick,
+	active:   bool,
+}
+
+// Waits, from the drives that follow, until the socket is readable or
+// deadline (a zero Tick is none) passes, and then calls done. No read is
+// made and no buffer is held. Operation_Pending while a wait or a read is
+// already in progress.
+connection_wait_readable :: proc(
+	s: ^Connection_Transport,
+	deadline: time.Tick,
+	done: proc(user: rawptr, error: net.Network_Error),
+	user: rawptr,
+) -> net.Network_Error {
+	if !connection_owns(s) {
+		return net.Connection_Error.Invalid_Connection
+	}
+
+	if s._readable.active || s._read.op != nil {
+		return net.Connection_Error.Operation_Pending
+	}
+
+	if s._closing || s._closed {
+		return net.Connection_Error.Closed
+	}
+
+	s._readable = { done = done, user = user, deadline = deadline, active = true }
+	return nil
+}
+
+// Ends a wait connection_wait_readable began, without calling its done.
+connection_cancel_readable :: proc(s: ^Connection_Transport) {
+	s._readable = {}
+}
+
+// From a drive: completes the readable wait when the socket is readable or
+// its deadline passed.
+connection_readable_progress :: proc(s: ^Connection_Transport) {
+	wait := s._readable
+
+	if !wait.active {
+		return
+	}
+
+	error: net.Network_Error
+	expired :=
+		wait.deadline != {} &&
+		time.tick_diff(wait.deadline, time.tick_now()) >= 0
+
+	if expired {
+		error = net.TCP_Recv_Error.Timeout
+	} else {
+		ready := rt.wait_socket(s._socket, .Read, {})
+
+		if ready == .Pending {
+			return
+		}
+
+		if ready != nil {
+			error = connection_translate(ready, false)
+		}
+
+		s._read_parked = false
+	}
+
+	s._readable = {}
+	wait.done(wait.user, error)
 }
 
 // Lingering reads per drive before it yields to other tasks.
@@ -719,6 +798,7 @@ connection_drive :: proc(e: ^Connection_Executor) -> rt.Resume_Result {
 	s := e._active
 
 	if s != nil {
+		connection_readable_progress(s)
 		read_ready := s._read.op != nil && s._read.done
 		write_ready := s._write.op != nil && s._write.done
 

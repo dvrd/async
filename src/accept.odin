@@ -178,6 +178,12 @@ accept_tls_begin_records :: proc(
 		parameters = { next_protos = config.next_protos, require_alpn = config.require_alpn },
 		handshake = { client_auth = config.client_auth, tickets = config.tickets },
 		records = records,
+		try_read = {
+			read = stream_tls_try_read,
+			wait = stream_tls_wait_readable,
+			cancel = stream_tls_cancel_readable,
+			user = s,
+		},
 	}
 
 	if failure := tls_api.server_async_server(

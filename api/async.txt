@@ -1334,6 +1334,11 @@ internal	Connection_Operation.deadline	field	i64
 internal	Connection_Operation.count	field	int
 internal	Connection_Operation.done	field	bool
 internal	Connection_Operation.error	field	net.Network_Error
+internal	Connection_Readable_Wait	struct	struct
+internal	Connection_Readable_Wait.done	field	proc(user: rawptr, error: net.Network_Error)
+internal	Connection_Readable_Wait.user	field	rawptr
+internal	Connection_Readable_Wait.deadline	field	time.Tick
+internal	Connection_Readable_Wait.active	field	bool
 internal	Connection_Transport	struct	struct
 internal	Connection_Transport.close_error	field	net.Network_Error
 internal	Connection_Transport.cause	field	rt.Error
@@ -2891,6 +2896,19 @@ internal	TLS_Server_Early_Data_Config.replay	field	^Anti_Replay
 internal	TLS_Server_Early_Data_Config.profile	field	[]u8
 internal	TLS_Server_Early_Data_Config.compatible	field	proc(previous, current: []u8) -> bool
 internal	TLS_Server_Early_Data_Config.max_age	field	time.Duration
+internal	TLS_Try_Read	alias	tls_api.Server_Async_Try_Read
+internal	TLS_Try_Read	target	struct
+internal	TLS_Try_Read.read	field	proc(user: rawptr, dst: []u8) -> (int, Server_Async_Try_Read_Result, net.Network_Error)
+internal	TLS_Try_Read.wait	field	proc(user: rawptr, deadline: time.Tick, done: proc(done_user: rawptr, error: net.Network_Error), done_user: rawptr) -> net.Network_Error
+internal	TLS_Try_Read.cancel	field	proc(user: rawptr)
+internal	TLS_Try_Read.user	field	rawptr
+internal	TLS_Try_Read_Result	alias	tls_api.Server_Async_Try_Read_Result
+internal	TLS_Try_Read_Result	target	enum
+internal	TLS_Try_Read_Result.Read	member	-
+internal	TLS_Try_Read_Result.Would_Block	member	-
+internal	TLS_Try_Read_Result.End	member	-
+internal	TLS_Try_Read_Result.Failed	member	-
+internal	TLS_Try_Read_Result.Unavailable	member	-
 internal	Task.resume	field	proc(data: rawptr) -> Resume_Result
 internal	Task.data	field	rawptr
 internal	Task.on_done	field	proc(data: rawptr)
@@ -3198,6 +3216,7 @@ internal	connect_bound_endpoint	target	proc(connecting: Connecting_Socket) -> (n
 internal	connection_abort	proc	proc(e: ^Connection_Executor)
 internal	connection_budget_error	proc	proc(s: ^Connection_Executor) -> net.Network_Error
 internal	connection_cancel	proc	proc(p: rawptr, op: ^net.Async_Operation) -> net.Network_Error
+internal	connection_cancel_readable	proc	proc(s: ^Connection_Transport)
 internal	connection_drive	proc	proc(e: ^Connection_Executor) -> rt.Resume_Result
 internal	connection_effective_budget	proc	proc(e: ^Connection_Executor) -> rt.Deadline
 internal	connection_emit	proc	proc(s: ^Connection_Executor, channel: ^Connection_Operation)
@@ -3218,6 +3237,7 @@ internal	connection_probe_stream	proc	proc(s: ^Connection_Transport) -> (rt.Stre
 internal	connection_progress	proc	proc(s: ^Connection_Transport, channel: ^Connection_Operation, write: bool)
 internal	connection_quiescent	proc	proc(e: ^Connection_Executor) -> bool
 internal	connection_raise	proc	proc(e: ^Connection_Executor, kind: Connection_Fault)
+internal	connection_readable_progress	proc	proc(s: ^Connection_Transport)
 internal	connection_retired	proc	proc(e: ^Connection_Executor) -> bool
 internal	connection_schedule	proc	proc(p: rawptr, callback: proc(_: rawptr), data: rawptr)
 internal	connection_set_request_budget	proc	proc(e: ^Connection_Executor, budget: rt.Deadline) -> rt.Error
@@ -3230,6 +3250,7 @@ internal	connection_timed_out	proc	proc(write: bool) -> net.Network_Error
 internal	connection_translate	proc	proc(error: rt.Error, write: bool) -> net.Network_Error
 internal	connection_translate_kept	proc	proc(s: ^Connection_Transport, error: rt.Error, write: bool) -> net.Network_Error
 internal	connection_try_schedule	proc	proc(s: ^Connection_Executor, callback: proc(_: rawptr), data: rawptr) -> rt.Error
+internal	connection_wait_readable	proc	proc(s: ^Connection_Transport, deadline: time.Tick, done: proc(user: rawptr, error: net.Network_Error), user: rawptr) -> net.Network_Error
 internal	connection_wall_budget	proc	proc(s: ^Connection_Executor) -> time.Time
 internal	decode_failure	proc	proc(failure: Coding_Decode_Error) -> Error
 internal	deferred_begin	proc	proc(d: ^Deferred, r: ^Runtime, task: ^Task) -> Error
@@ -3955,6 +3976,7 @@ internal	stream_set_protocol	proc	proc(s: ^Stream, protocol: string)
 internal	stream_sleep	proc	proc(s: ^Stream, wake: Deadline) -> Error
 internal	stream_submit_close	proc	proc(s: ^Stream)
 internal	stream_teardown	proc	proc(s: ^Stream) -> Resume_Result
+internal	stream_tls_cancel_readable	proc	proc(user: rawptr)
 internal	stream_tls_error	proc	proc(s: ^Stream, e: TLS_Error) -> Error
 internal	stream_tls_failure	proc	proc(s: ^Stream) -> TLS_Error
 internal	stream_tls_flush	proc	proc(s: ^Stream)
@@ -3965,6 +3987,8 @@ internal	stream_tls_outgoing_grant	proc	proc(s: ^Stream, class: int) -> ([^]u8, 
 internal	stream_tls_outgoing_take	proc	proc(s: ^Stream, size: int) -> Error
 internal	stream_tls_submit_read	proc	proc(s: ^Stream) -> Error
 internal	stream_tls_submit_write	proc	proc(s: ^Stream, n: int) -> (int, Error)
+internal	stream_tls_try_read	proc	proc(user: rawptr, dst: []u8) -> (int, tls_api.Server_Async_Try_Read_Result, net.Network_Error)
+internal	stream_tls_wait_readable	proc	proc(user: rawptr, deadline: time.Tick, done: proc(done_user: rawptr, error: net.Network_Error), done_user: rawptr) -> net.Network_Error
 internal	stream_tls_write_ready	proc	proc(s: ^Stream, size: int, deadline: Deadline) -> Error
 internal	stream_unwind	proc	proc(s: ^Stream, error: Error, failure: TLS_Error = nil) -> Error
 internal	stream_valid	proc	proc(s: ^Stream) -> bool
