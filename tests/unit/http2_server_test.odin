@@ -1910,7 +1910,14 @@ H2_One :: struct {
 // block: the request's header block, sent with END_HEADERS, and END_STREAM
 // when ended. settings: more of the peer's SETTINGS entries, sent in a second
 // SETTINGS frame.
-h2_one_init :: proc(o: ^H2_One, block: []u8, ended: bool, settings: []u8 = nil) {
+// scope: the connection's budget scope, the engine's and the driver's.
+h2_one_init :: proc(
+	o: ^H2_One,
+	block: []u8,
+	ended: bool,
+	settings: []u8 = nil,
+	scope: budget.Scope = {},
+) {
 	heap := runtime.heap_allocator()
 	assert(init(&o.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	s := new(H2_Server, heap)
@@ -1938,7 +1945,9 @@ h2_one_init :: proc(o: ^H2_One, block: []u8, ended: bool, settings: []u8 = nil) 
 		role                    = .Server,
 		limits                  = limits,
 		initial_stream_capacity = 2,
+		scope                   = scope,
 	}
+	s._driver.scope = scope
 	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
 	o.fields = make([]hpack.Field, 32, heap)
 	o.names = make([]u8, 4096, heap)
@@ -2483,13 +2492,33 @@ h2_test_server_free :: proc(s: ^H2_Server, allocator: mem.Allocator) {
 	free(s, allocator)
 }
 
+// A Binding on scope and one allocation of size octets from it.
+H2_Movable_Source :: struct {
+	binding: budget.Binding,
+	storage: []u8,
+}
+
+h2_movable_source :: proc(scope: budget.Scope, size: int) -> H2_Movable_Source {
+	binding, created := budget.create(scope)
+	assert(created == nil)
+	storage, allocated := mem.alloc_bytes(size, allocator = budget.allocator(binding))
+	assert(allocated == nil)
+	return {binding, storage}
+}
+
+h2_movable_source_free :: proc(source: ^H2_Movable_Source) {
+	_ = mem.free_bytes(source.storage, budget.allocator(source.binding))
+	budget.binding_release(&source.binding)
+}
+
+// Without a connection scope only the server's own allocator's chunks move:
+// the engine's copies come from it, and its charge is nobody's.
 @(test)
-h2_server_body_movable_takes_storage_that_outlives_the_connection :: proc(t: ^testing.T) {
+h2_server_body_movable_unscoped_takes_the_servers_allocations :: proc(t: ^testing.T) {
 	s: H2_Server
 	s._driver.allocator = runtime.heap_allocator()
 	s._driver.limits.frame_payload_bytes = 16
 	storage: [32]u8
-	// The server's own allocator, within a frame's payload.
 	chunk := owned.Chunk {
 		data      = storage[:8],
 		storage   = storage[:16],
@@ -2499,17 +2528,85 @@ h2_server_body_movable_takes_storage_that_outlives_the_connection :: proc(t: ^te
 	// Storage past a frame's payload, though its data is shorter.
 	chunk.storage = storage[:17]
 	testing.expect(t, !h2_server_body_movable(&s, &chunk))
-	chunk.storage = storage[:16]
-	// A budget allocator's allocation holds its Binding.
-	marker: u8
-	chunk.allocator = {budget.allocator_proc, &marker}
-	testing.expect(t, h2_server_body_movable(&s, &chunk))
+	// A budget allocation: the engine would charge it to no scope.
+	root, rooted := budget.create_root({bytes = 1 << 20})
+	assert(rooted == .None)
+	defer budget.release_scope(&root)
+	source := h2_movable_source(root, 16)
+	defer h2_movable_source_free(&source)
+	managed := owned.Chunk {
+		data      = source.storage[:8],
+		storage   = source.storage,
+		allocator = budget.allocator(source.binding),
+	}
+	testing.expect(t, !h2_server_body_movable(&s, &managed))
 	// Any other allocator, or a custom release, is its owner's.
+	chunk.storage = storage[:16]
 	chunk.allocator = context.temp_allocator
 	testing.expect(t, !h2_server_body_movable(&s, &chunk))
 	chunk.allocator = {}
 	chunk.release = proc(storage: []u8, user_data: rawptr) {}
 	testing.expect(t, !h2_server_body_movable(&s, &chunk))
+}
+
+// With a connection scope a chunk moves only when it is a whole allocation a
+// scope within the connection's charges (a request's, or the connection's
+// own): the engine then keeps it as it is charged. One a sibling scope (a
+// tenant) or another root charges would be rebound to the connection or
+// refused; one that is part of an allocation would be refused; one of an
+// unmanaged allocator would be charged anew.
+@(test)
+h2_server_body_movable_scoped_takes_what_the_connection_covers :: proc(t: ^testing.T) {
+	root, rooted := budget.create_root({bytes = 1 << 20})
+	assert(rooted == .None)
+	defer budget.release_scope(&root)
+	connection, made := budget.create_child(root, {bytes = 1 << 16})
+	assert(made == .None)
+	defer budget.release_scope(&connection)
+	request, child := budget.create_child(connection, {bytes = 1 << 16})
+	assert(child == .None)
+	defer budget.release_scope(&request)
+	sibling, sibling_made := budget.create_child(root, {bytes = 1 << 16})
+	assert(sibling_made == .None)
+	defer budget.release_scope(&sibling)
+	other_root, other_made := budget.create_root({bytes = 1 << 20})
+	assert(other_made == .None)
+	defer budget.release_scope(&other_root)
+
+	s: H2_Server
+	s._driver.allocator = runtime.heap_allocator()
+	s._driver.limits.frame_payload_bytes = 16
+	s._driver.scope = connection
+	Case :: struct {
+		scope:   budget.Scope,
+		size:    int,
+		movable: bool,
+	}
+	cases := []Case {
+		{request, 16, true},
+		{connection, 16, true},
+		{sibling, 16, false},
+		{other_root, 16, false},
+		// Part of an allocation.
+		{request, 32, false},
+	}
+	for c in cases {
+		source := h2_movable_source(c.scope, c.size)
+		chunk := owned.Chunk {
+			data      = source.storage[:8],
+			storage   = source.storage[:16],
+			allocator = budget.allocator(source.binding),
+		}
+		testing.expectf(t, h2_server_body_movable(&s, &chunk) == c.movable, "%v", c)
+		h2_movable_source_free(&source)
+	}
+	storage: [16]u8
+	unmanaged := owned.Chunk {
+		data      = storage[:8],
+		storage   = storage[:],
+		allocator = runtime.heap_allocator(),
+	}
+	testing.expect(t, !h2_server_body_movable(&s, &unmanaged))
 }
 
 // The dirty list keeps the streams in the order they were marked, once each
@@ -2566,4 +2663,66 @@ h2_server_run_handlers_calls_marked_streams_once_a_pass :: proc(t: ^testing.T) {
 	testing.expect(t, o.st.queued && o.st.dirty, "marked for the next pass")
 	testing.expect(t, h2_server_run_handlers(o.s))
 	testing.expect_value(t, calls, 2 * H2_HANDLER_YIELDS)
+}
+
+// A response body chunk the connection's scope does not cover goes out as a
+// copy, as it did before chunks moved to the engine: one of another root's
+// Binding, and one that is part of an allocation of the request's own, are
+// both sent whole, the stream not reset (the engine refuses to take either
+// as it is). A sibling scope's chunk keeps its own charge: it is copied,
+// never rebound to the connection (h2_server_body_movable).
+@(test)
+h2_server_sends_a_body_its_scope_does_not_cover :: proc(t: ^testing.T) {
+	root, rooted := budget.create_root({bytes = 1 << 22, streams = 64, jobs = 64})
+	assert(rooted == .None)
+	defer budget.release_scope(&root)
+	connection, made := budget.create_child(root, {bytes = 1 << 21, streams = 64, jobs = 64})
+	assert(made == .None)
+	defer budget.release_scope(&connection)
+	other_root, other_made := budget.create_root({bytes = 1 << 20})
+	assert(other_made == .None)
+	defer budget.release_scope(&other_root)
+	request, child := budget.create_child(connection, {bytes = 1 << 16})
+	assert(child == .None)
+	defer budget.release_scope(&request)
+
+	Case :: struct {
+		scope:         budget.Scope,
+		size, storage: int,
+	}
+	for c in ([]Case{{other_root, 12, 12}, {request, 12, 32}}) {
+		o: H2_One
+		block := H2_ONE_GET
+		h2_one_init(&o, block[:], true, nil, connection)
+		source := h2_movable_source(c.scope, c.storage)
+		for &octet, i in source.storage {
+			octet = u8('a' + i % 26)
+		}
+		// The whole allocation, or the first 16 octets of a larger one.
+		chunk := owned.Chunk {
+			data      = source.storage[:c.size],
+			storage   = source.storage[:min(c.storage, 16)],
+			allocator = budget.allocator(source.binding),
+		}
+		assert(exchange_respond(o.x, {status = 200, content_length = i64(c.size)}) == nil)
+		assert(exchange_submit(o.x, &chunk) == .Accepted)
+		assert(exchange_finish(o.x) == nil)
+		for passes := 0; passes < 8 && !o.st.final_sent && !o.st.request.closed; passes += 1 {
+			h2_server_outputs(o.s)
+			h2_pool_drain(&o.s._driver.engine, &o.peer, 1 << 30)
+		}
+		testing.expectf(t, o.st.final_sent && !o.st.request.closed, "%v: the response was not sent whole", c)
+		frames := h2_wire_frames(o.peer.out[:], runtime.heap_allocator())
+		data := 0
+		for frame in frames {
+			testing.expectf(t, frame.kind != 3, "%v: the stream was reset", c)
+			if frame.kind == 0 && frame.stream == 1 {
+				data += frame.length
+			}
+		}
+		testing.expect_value(t, data, c.size)
+		delete(frames, runtime.heap_allocator())
+		h2_one_destroy(&o)
+		budget.binding_release(&source.binding)
+	}
 }

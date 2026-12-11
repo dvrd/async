@@ -4393,30 +4393,43 @@ h2_server_output_failed :: proc(s: ^H2_Server, st: ^H2_Server_Stream, sent: http
 }
 
 // Whether a response body chunk may go to the engine itself instead of a
-// copy of it. Its storage must be no larger than a frame's payload, and its
-// allocator must outlive the connection: the engine frees the chunk once the
-// frame is written or the stream reset, which may be after the request ended
-// and the handler freed what it had. An allocation of a budget allocator holds
-// its own reference to the allocator's Binding; the server's allocator is the
-// one the engine's copies come from. A chunk with a custom release, or from
-// any other allocator, is copied: its owner may expect it back once the
-// request ends.
+// copy of it. Its storage must be no larger than a frame's payload, its
+// allocator must outlive the connection, since the engine frees the chunk once
+// the frame is written or the stream reset, which may be after the request
+// ended and the handler freed what it had, and its charge must stay where it
+// is, since the engine charges what it takes to the connection's scope:
+// - with a scoped connection, an allocation of a budget allocator, whole, that
+//   a scope within the connection's already charges (a request's): the
+//   engine takes it as it is charged, and the allocation holds its own
+//   reference to the allocator's Binding. One a sibling scope or another root
+//   charges would be rebound to the connection or refused, and one that is
+//   not a whole allocation refused;
+// - with an unscoped connection, an allocation of the server's own allocator,
+//   which the engine's copies come from.
+// Anything else is copied, a chunk with a custom release among it: its owner
+// may expect it back once the request ends.
 h2_server_body_movable :: proc(s: ^H2_Server, chunk: ^owned.Chunk) -> bool {
+	d := &s._driver
+
 	// The send pool keeps room for a frame's payload, and charges a chunk's
 	// whole storage.
-	if chunk.release != nil || len(chunk.storage) > s._driver.limits.frame_payload_bytes {
+	if chunk.release != nil || len(chunk.storage) > d.limits.frame_payload_bytes {
 		return false
 	}
 
 	allocator := chunk.allocator
 
-	if budget.is_managed_allocator(allocator) {
-		return true
+	if d.scope != (budget.Scope{}) {
+		info, valid := budget.allocation_info(allocator, raw_data(chunk.storage))
+
+		return valid && info.size == len(chunk.storage) && budget.covers(info.scope, d.scope)
 	}
 
-	own := s._driver.allocator
-
-	return allocator.procedure == own.procedure && allocator.data == own.data
+	return(
+		!budget.is_managed_allocator(allocator) &&
+		allocator.procedure == d.allocator.procedure &&
+		allocator.data == d.allocator.data \
+	)
 }
 
 // One step of one stream's response. True on progress. refused is set when
