@@ -5,6 +5,7 @@ import "shared:async/quic"
 import "base:runtime"
 import "core:fmt"
 import "core:log"
+import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:sys/posix"
@@ -589,4 +590,141 @@ pool_exchange_request_fits_a_small_thread_stack :: proc(t: ^testing.T) {
 	}
 
 	testing.expectf(t, result.requests == 2, "the second exchange reused the lane: %d requests on it", result.requests)
+}
+
+// A listener holding quiet connections visits only those that a datagram, a
+// mark or a due timer touched: exchanges on one of eight connections visit
+// that one, not all eight, on each service pass. Before, every pass walked
+// every connection (the ready set, Server.ready).
+@(test)
+listener_services_only_the_connections_touched :: proc(t: ^testing.T) {
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pools: [8]^Pool
+	result := new(Client_Result)
+	defer free(result)
+
+	for &pool in pools {
+		pool = new(Pool)
+		e2e_exchange(f, pool, {method = "GET", target = "/fix/300"}, result = result)
+		testing.expectf(t, result.error == .None && result.body_len == 300, "%v %q", result.error, e2e_reason(result))
+	}
+
+	defer for pool in pools {
+		pool_close(pool)
+		free(pool)
+	}
+
+	// The connections settle: their acknowledgments are exchanged and every
+	// one is quiet.
+	time.sleep(300 * time.Millisecond)
+	sync.lock(&f.lock)
+	passes, visits := f.listener.passes, f.listener.visits
+	sync.unlock(&f.lock)
+
+	for _ in 0 ..< 5 {
+		e2e_exchange(f, pools[0], {method = "GET", target = "/fix/300"}, result = result)
+		testing.expectf(t, result.error == .None && result.body_len == 300, "%v %q", result.error, e2e_reason(result))
+	}
+
+	sync.lock(&f.lock)
+	passes = f.listener.passes - passes
+	visits = f.listener.visits - visits
+	sync.unlock(&f.lock)
+	// A pass visits the busy connection, and now and then one whose timer
+	// came due; walking all eight would make it 8.
+	testing.expectf(t, passes > 0 && visits < 3 * passes, "%d visits in %d passes over 8 connections", visits, passes)
+}
+
+// Fails every allocation and resize once refuse is set.
+Ready_Gate :: struct {
+	backing: mem.Allocator,
+	refuse:  bool,
+	refused: int,
+}
+
+ready_gate_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> (
+	[]u8,
+	mem.Allocator_Error,
+) {
+	gate := cast(^Ready_Gate)data
+
+	if gate.refuse && (mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed) {
+		gate.refused += 1
+		return nil, .Out_Of_Memory
+	}
+
+	return gate.backing.procedure(gate.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+// A listening listener's ready set never allocates: the serial map takes a
+// connection in every slot and the due heap any number of pushes with every
+// allocation refused. Before, the map was sized to the slots and grew at
+// three quarters full (an assert then aborted the server), and the heap grew
+// on push, a refused growth losing the connection's entry for good.
+@(test)
+listener_ready_set_never_allocates_after_listen :: proc(t: ^testing.T) {
+	gate := Ready_Gate{ backing = context.allocator }
+	s := new(Server)
+	defer free(s)
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	s.config = listener_config_default()
+	s.config.endpoint = {net.IP4_Loopback, 0}
+	s.config.max_connections = 32
+	s.config.get_certificate = h3_test_get_certificate
+	s.config.get_certificate_user = store
+	s.config.on_request = e2e_handler
+	_, listening := listener_listen_with(s, mem.Allocator{ ready_gate_proc, &gate })
+	if !testing.expect(t, listening, "the listener began") {
+		return
+	}
+
+	p := new(Live)
+	defer free(p)
+	gate.refuse = true
+
+	for i in 0 ..< len(s.peers) {
+		_, error := map_insert(&s.by_serial, u64(1000 + i), i)
+		testing.expectf(t, error == nil, "slot %d: %v", i, error)
+	}
+
+	p.conn.index = 0
+	s.peers[0] = &p.conn
+
+	for round in 0 ..< 3 * server_due_bound(s) {
+		p.next_due_us = i64(round)
+		server_due_push(s, p)
+		found := false
+		for entry in s.due {
+			found = found || entry.token == p.due_token
+		}
+		if !testing.expectf(t, found, "push %d kept its entry", round) {
+			break
+		}
+	}
+
+	testing.expect_value(t, gate.refused, 0)
+	gate.refuse = false
+	s.peers[0] = nil
+	listener_close(s)
+}
+
+// listener_listen on context.allocator set to allocator.
+listener_listen_with :: proc(s: ^Server, allocator: mem.Allocator) -> (int, bool) {
+	context.allocator = allocator
+	return listener_listen(s)
 }

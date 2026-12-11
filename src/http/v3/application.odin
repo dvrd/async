@@ -3842,6 +3842,9 @@ live_begin_shutdown :: proc(s: ^Live) -> bool {
 
 	queued, _ := goaway_queue(&s.shutdown, .Server, GOAWAY_SERVER_MAX)
 	s.shutdown.final_at = transport_now() + transport_ms(quic.recovery_base_pto(&s.transport.model))
+	// Called from outside a service pass too (a host's own shutdown of one
+	// connection): the listener's next pass sends the GOAWAY.
+	server_ready_enter(s)
 
 	return queued == nil
 }

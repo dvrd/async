@@ -101,6 +101,8 @@ Server_Conn :: struct {
 	bytes_in:                                      int,
 	socket:                                        net.UDP_Socket,
 	serial:                                        u64,
+	// Its slot in Listener.peers, set before hooks.bound.
+	index:                                         int,
 }
 
 // HTTP (or any other user of the connection) fills these before stepping.
@@ -1426,6 +1428,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 							conn.admitted_at = now
 							s.serials += 1
 							conn.serial = s.serials
+							conn.index = index
 
 							if s.hooks.bound != nil {
 								s.hooks.bound(conn)

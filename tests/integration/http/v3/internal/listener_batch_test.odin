@@ -213,7 +213,7 @@ batch_test_due_peer :: proc(t: ^testing.T, queued: int) {
 	_ = live_in_stream(peer, 0)
 	peer.in_streams[0].dispatched = true
 	peer.conn.user = peer
-	listener.peers[0] = &peer.conn
+	listener_place(listener, 0, peer)
 	batch_test_queue(sender, port, queued)
 
 	if queued > 0 {
@@ -352,7 +352,7 @@ h3_server_receive_batch_yields_after_failed_authenticated_setup :: proc(t: ^test
 	_ = live_in_stream(peer, 0)
 	peer.in_streams[0].dispatched = true
 	peer.conn.user = peer
-	listener.peers[len(listener.peers) - 1] = &peer.conn
+	listener_place(listener, len(listener.peers) - 1, peer)
 
 	for original in ([]string{"original", "another!"}) {
 		id := transmute([]u8)original
@@ -450,4 +450,13 @@ h3_server_survives_a_failed_connection_allocation :: proc(t: ^testing.T) {
 	batch_test_ready(listener.socket)
 	testing.expect(t, listener_step(listener))
 	testing.expect_value(t, listener.admitted, u64(1))
+}
+
+// Puts a Live a test built by hand into slot index of a listening listener,
+// as admission does: the slot, the listener and the ready set know it.
+listener_place :: proc(s: ^Server, index: int, p: ^Live) {
+	s.peers[index] = &p.conn
+	p.conn.index = index
+	p.server = s
+	server_ready_enter(p)
 }

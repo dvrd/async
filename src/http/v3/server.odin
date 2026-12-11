@@ -1,5 +1,6 @@
 package http3
 
+import "base:intrinsics"
 import "core:crypto"
 import "shared:async/tls"
 import "core:fmt"
@@ -616,6 +617,11 @@ Live :: struct {
 	quiet:                                                     bool,
 	marked:                                                    bool,
 	next_due_us:                                               i64,
+	// The listener that holds it (nil for one stepped alone, live_step), and
+	// while it is out of the listener's ready set the token of its entry in
+	// the listener's due heap (Server.due); zero while it is in the set.
+	server:                                                    ^Server,
+	due_token:                                                 u64,
 	// The glitch budget (unproductive_frames): tokens left, when it was last
 	// refilled (transport_now), and whether it was filled.
 	unproductive_left:                                         int,
@@ -3119,8 +3125,36 @@ LISTENER_RECEIVE_BUFFER_OFF :: -1
 Server :: struct {
 	using ln:    quic.Listener,
 	config:      Live_Config,
-	// Datagrams the consecutive receives just made gave (Live.phase_hold).
+	// Datagrams the consecutive receives just made gave (Live.phase_hold),
+	// and whether they hold the timers of the connections they reach
+	// (live_hold): every connection in the ready set has that hold, every
+	// other none.
 	receive_run: int,
+	hold:        bool,
+	// The ready set: the connections server_service and listener_next_due
+	// look at, a bit per slot of peers. A connection enters it with a
+	// datagram, a mark (listener_mark), its admission or its due time, and
+	// leaves it when a pass finds nothing for it to do until its next due
+	// time (live_service_skips); that time then waits in due, a min-heap, so
+	// a listener holding many quiet connections walks none of them for a
+	// datagram of another.
+	ready:       []u64,
+	due:         [dynamic]Server_Due,
+	due_tokens:  u64,
+	// Each connection's slot in peers by its serial (listener_mark), sized
+	// for every slot at listen so it never grows.
+	by_serial:   map[u64]int,
+	// server_service's passes, and the connections they visited.
+	passes:      u64,
+	visits:      u64,
+}
+
+// When a connection out of the ready set is due again. Stale once its
+// connection entered the set or left the listener (Live.due_token differs).
+Server_Due :: struct {
+	at:    i64,
+	index: int,
+	token: u64,
 }
 
 // The Live an accepted connection belongs to. The listener stores the QUIC
@@ -3249,12 +3283,14 @@ listener_refuse :: proc(
 
 // The listener counted the eviction and nils the slot. An established
 // connection is told it is over with H3_NO_ERROR (it had no request open).
-server_evict :: proc(_: rawptr, conn: ^quic.Server_Conn) {
+server_evict :: proc(user: rawptr, conn: ^quic.Server_Conn) {
 	p := live_of(conn)
 
 	if p == nil {
 		return
 	}
+
+	server_ready_forget(cast(^Server)user, p)
 
 	if !p.dead && p.adopted {
 		live_goaway_now(p)
@@ -3336,10 +3372,204 @@ server_received :: proc(user: rawptr, consumed: bool) {
 	s.receive_run = s.receive_run + 1 if consumed else 0
 	hold := consumed && s.receive_run <= PHASE_RECEIVE_BACKLOG
 
+	// Only the connections in the ready set have the hold: a datagram or a
+	// pass gives it to each connection it reaches (server_ingest,
+	// server_service), and one leaving the set drops it.
+	if len(s.ready) == 0 {
+		// A Server stepped without listen has no set: every connection has
+		// the hold.
+		for c in s.peers {
+			if p := live_of(c); p != nil {
+				live_hold(p, hold)
+			}
+		}
+
+	} else if s.hold != hold {
+		for word, w in s.ready {
+			for bits := word; bits != 0; bits &= bits - 1 {
+				i := w * 64 + int(intrinsics.count_trailing_zeros(bits))
+
+				if p := live_of(s.peers[i]); p != nil {
+					live_hold(p, hold)
+				}
+			}
+		}
+	}
+
+	s.hold = hold
+}
+
+// Puts the connection in its listener's ready set; its due entry goes stale.
+server_ready_enter :: proc(p: ^Live) {
+	s := p.server
+
+	if s == nil || len(s.ready) == 0 {
+		return
+	}
+
+	i := p.conn.index
+	assert(i >= 0 && i < len(s.peers))
+	s.ready[i >> 6] |= u64(1) << uint(i & 63)
+	p.due_token = 0
+}
+
+// Takes the connection out of the ready set: nothing is due for it before
+// next_due_us, when the due heap gives it back.
+server_ready_leave :: proc(s: ^Server, p: ^Live) {
+	// A Server stepped without listen has no set: every connection stays
+	// in it.
+	if len(s.ready) == 0 {
+		return
+	}
+
+	i := p.conn.index
+	s.ready[i >> 6] &~= u64(1) << uint(i & 63)
+	live_hold(p, false)
+	server_due_push(s, p)
+}
+
+// The connection leaves its listener: out of the ready set and the serial
+// map. Its due entry goes stale with it.
+server_ready_forget :: proc(s: ^Server, p: ^Live) {
+	server_ready_clear(s, p.conn.index)
+	delete_key(&s.by_serial, p.serial)
+}
+
+// Takes a slot out of the ready set: its connection is gone.
+server_ready_clear :: proc(s: ^Server, i: int) {
+	if len(s.ready) > 0 {
+		s.ready[i >> 6] &~= u64(1) << uint(i & 63)
+	}
+}
+
+server_ready_has :: proc(s: ^Server, i: int) -> bool {
+	return len(s.ready) > 0 && s.ready[i >> 6] & (u64(1) << uint(i & 63)) != 0
+}
+
+// Every connection enters the ready set: something that no datagram or
+// mark tells of may have changed any of them (a drain, a wake).
+server_ready_all :: proc(s: ^Server) {
 	for c in s.peers {
 		if p := live_of(c); p != nil {
-			live_hold(p, hold)
+			server_ready_enter(p)
 		}
+	}
+}
+
+server_due_push :: proc(s: ^Server, p: ^Live) {
+	// Entries made stale by connections that came back into the set before
+	// they were due are dropped once they fill the heap: at most one entry
+	// per connection is current, so a compaction always leaves room.
+	if len(s.due) == server_due_bound(s) {
+		server_due_compact(s)
+	}
+
+	assert(len(s.due) < cap(s.due), "the due heap was sized at listen and never grows")
+	s.due_tokens += 1
+	p.due_token = s.due_tokens
+	append(&s.due, Server_Due{ at = p.next_due_us, index = p.conn.index, token = p.due_token })
+	server_due_up(s, len(s.due) - 1)
+}
+
+// The entries the due heap holds at most, reserved at listen.
+server_due_bound :: proc(s: ^Server) -> int {
+	return 4 * len(s.peers) + 64
+}
+
+// The capacity a map needs to hold n entries without growing: the runtime
+// grows a map once it is three quarters full.
+server_serial_capacity :: proc(n: int) -> int {
+	return n * 4 / 3 + 2
+}
+
+// The due entry is its connection's current one.
+server_due_valid :: proc(s: ^Server, entry: Server_Due) -> bool {
+	p := live_of(s.peers[entry.index])
+
+	return p != nil && p.due_token == entry.token
+}
+
+// Moves every connection whose due time came back into the ready set.
+server_due_take :: proc(s: ^Server, now: i64) {
+	for len(s.due) > 0 && s.due[0].at <= now {
+		entry := server_due_pop(s)
+
+		if server_due_valid(s, entry) {
+			server_ready_enter(live_of(s.peers[entry.index]))
+		}
+	}
+}
+
+// The earliest due time out of the ready set, dropping stale entries.
+server_due_earliest :: proc(s: ^Server) -> (at: i64, ok: bool) {
+	for len(s.due) > 0 {
+		if server_due_valid(s, s.due[0]) {
+			return s.due[0].at, true
+		}
+
+		_ = server_due_pop(s)
+	}
+
+	return 0, false
+}
+
+server_due_pop :: proc(s: ^Server) -> Server_Due {
+	top := s.due[0]
+	last := pop(&s.due)
+
+	if len(s.due) > 0 {
+		s.due[0] = last
+		server_due_down(s, 0)
+	}
+
+	return top
+}
+
+server_due_compact :: proc(s: ^Server) {
+	kept := 0
+
+	for entry in s.due {
+		if server_due_valid(s, entry) {
+			s.due[kept] = entry
+			kept += 1
+		}
+	}
+
+	resize(&s.due, kept)
+
+	for i := kept / 2 - 1; i >= 0; i -= 1 {
+		server_due_down(s, i)
+	}
+}
+
+server_due_up :: proc(s: ^Server, at: int) {
+	i := at
+
+	for i > 0 {
+		parent := (i - 1) / 2
+
+		if s.due[parent].at <= s.due[i].at {
+			break
+		}
+
+		s.due[parent], s.due[i] = s.due[i], s.due[parent]
+		i = parent
+	}
+}
+
+server_due_down :: proc(s: ^Server, at: int) {
+	i := at
+
+	for {
+		least := i
+		left, right := 2 * i + 1, 2 * i + 2
+
+		if left < len(s.due) && s.due[left].at < s.due[least].at { least = left }
+		if right < len(s.due) && s.due[right].at < s.due[least].at { least = right }
+		if least == i { break }
+
+		s.due[least], s.due[i] = s.due[i], s.due[least]
+		i = least
 	}
 }
 
@@ -3369,6 +3599,7 @@ server_accept :: proc(
 	}
 
 	p.conn.user = p
+	p.server = s
 	p.handshake_held = reserved
 	p.cid_shard = quic.listener_cid_shard(&s.ln)
 	p.config = s.config
@@ -3398,10 +3629,24 @@ server_accept :: proc(
 server_bound :: proc(conn: ^quic.Server_Conn) {
 	p := live_of(conn)
 	handshake_ecn_init(&p.handshake_ecn, p.config.ecn, p.ecn_capable)
+
+	if s := p.server; s != nil && s.by_serial != nil {
+		// Never more connections than slots, for which the map was sized.
+		_, error := map_insert(&s.by_serial, p.serial, conn.index)
+		assert(error == nil, "the serial map holds a slot for each connection")
+	}
+
+	server_ready_enter(p)
 }
 
 server_ingest :: proc(conn: ^quic.Server_Conn, datagram: []u8) {
-	live_ingest(live_of(conn), datagram)
+	p := live_of(conn)
+	server_ready_enter(p)
+	if p.server != nil {
+		live_hold(p, p.server.hold)
+	}
+
+	live_ingest(p, datagram)
 }
 
 server_refuse :: proc(
@@ -3438,6 +3683,8 @@ server_reset_terminal :: proc(conn: ^quic.Server_Conn) {
 	p := live_of(conn)
 
 	if p != nil {
+		// No datagram of its own reached it: the next pass frees it.
+		server_ready_enter(p)
 		live_reset_terminal(p)
 	}
 }
@@ -3457,8 +3704,28 @@ listener_listen :: proc(s: ^Server) -> (int, bool) {
 	s.reset = s.config.reset
 	s.receive_wanted = listener_receive_buffer(s.config)
 	server_install(s)
+	port, listening := quic.listener_listen(&s.ln)
 
-	return quic.listener_listen(&s.ln)
+	if !listening {
+		return port, false
+	}
+
+	words := (len(s.peers) + 63) / 64
+	ready, ready_error := make([]u64, words, s.allocator)
+	due, due_error := make([dynamic]Server_Due, 0, server_due_bound(s), s.allocator)
+	by_serial, serial_error := make(
+		map[u64]int,
+		server_serial_capacity(len(s.peers)),
+		s.allocator,
+	)
+	s.ready, s.due, s.by_serial = ready, due, by_serial
+
+	if ready_error != nil || due_error != nil || serial_error != nil {
+		listener_close(s)
+		return 0, false
+	}
+
+	return port, true
 }
 
 // The UDP receive buffer a listener with config asks for, in bytes; zero when
@@ -3479,6 +3746,8 @@ listener_drain :: proc(s: ^Server) {
 			_ = live_begin_shutdown(p)
 		}
 	}
+
+	server_ready_all(s)
 }
 
 listener_close :: proc(s: ^Server) {
@@ -3507,6 +3776,10 @@ listener_close :: proc(s: ^Server) {
 		c = nil
 	}
 
+	delete(s.ready, s.allocator)
+	delete(s.due)
+	delete(s.by_serial)
+	s.ready, s.due, s.by_serial = nil, nil, nil
 	quic.listener_close(&s.ln)
 }
 
@@ -3603,118 +3876,32 @@ listener_next_due :: proc(s: ^Server) -> (due: i64, armed, write: bool) {
 		note(earliest, now + left)
 	}
 
-	for c in s.peers {
-		p := live_of(c)
-
-		if p == nil {
-			continue
-		}
-
+	// A connection out of the ready set is due at its entry in the due
+	// heap and holds no datagram (live_service_skips).
+	if at, out := server_due_earliest(s); out {
 		held = true
+		note(&earliest, at)
+	}
 
-		if p.pending_output.n > 0 {
-			write = true
-		}
+	for word, w in s.ready {
+		for bits := word; bits != 0; bits &= bits - 1 {
+			p := live_of(s.peers[w * 64 + int(intrinsics.count_trailing_zeros(bits))])
 
-		// A connection server_service passes by changed nothing since it last
-		// serviced it whole, so the due time it recorded then still stands. A
-		// listener holding many quiet connections pays one check for each
-		// instead of a walk of its stream slots.
-		if live_service_skips(p, now) {
-			note(&earliest, p.next_due_us)
-			continue
-		}
-
-		// A connection in its closing state wakes the listener when that ends.
-		if live_closing(p) {
-			if at, timer_armed := transport_timer_us(&p.transport); timer_armed {
-				note(&earliest, at)
-			}
-
-			continue
-		}
-
-		if p.dead {
-			note(&earliest, now)
-			continue
-		}
-
-		established := p.adopted || p.early_started
-
-		if p.timeout_closing && !p.adopted {
-			note(&earliest, transport_us(p.timeout_until))
-			if p.timeout_sent {
-				note(&earliest, transport_us(p.timeout_last_sent + 1000))
-			}
-		}
-
-		// A connection holding a refused datagram serves no QUIC timer until
-		// the socket takes it (live_send_application), so it waits on write
-		// readiness instead of a timer that is already due.
-		if established && p.pending_output.n == 0 {
-			if at, timer_armed := transport_timer_us(&p.transport); timer_armed {
-				note(&earliest, at)
-			}
-
-		} else if !established && p.idle.initialized {
-			if at, idle_armed := quic.idle_deadline(&p.idle, 1000); idle_armed {
-				note(&earliest, transport_us(at))
-			}
-		}
-
-		// Past it, the connection is closing (timeout_until above).
-		if !p.complete && p.idle.initialized && !p.timeout_closing {
-			note(&earliest, transport_us(p.handshake_deadline))
-		}
-
-		if !p.adopted && p.validated && p.flight_at != 0 {
-			note(&earliest, transport_us(p.flight_at + p.flight_pto))
-		}
-
-		if limit := request_idle_ms(p.config); p.adopted && limit > 0 && p.request_quiet_at != 0 {
-			quiet_until := p.request_quiet_at + (2 * limit if p.request_idle_closing else limit)
-			note(&earliest, transport_us(quiet_until))
-		}
-
-		// The second GOAWAY of a graceful shutdown (live_goaway_tick).
-		if p.shutdown.local_draining && !p.draining {
-			note(&earliest, transport_us(p.shutdown.final_at))
-		}
-
-		// The close after it, when the peer has not acknowledged it
-		// (live_close_due).
-		if p.draining && !p.shutdown.close_started {
-			note(&earliest, transport_us(p.shutdown.close_at))
-		}
-
-		if p.adopted &&
-		   !p.duration_closing &&
-		   p.config.max_connection_duration > 0 &&
-		   p.admitted_at != (time.Time{}) {
-			note_time(
-				&earliest,
-				now,
-				wall,
-				time.time_add(p.admitted_at, p.config.max_connection_duration),
-			)
-		}
-
-		for &slot in p.in_streams {
-			if !slot.used || slot.released {
+			if p == nil {
 				continue
 			}
 
-			if p.config.request_phases.enabled {
-				if slot.phase != .None && slot.phase != .Tunnel && slot.phase != .Terminal {
-					note(&earliest, transport_us(slot.phase_until))
-				}
+			held = true
+			listener_note_due(p, now, wall, &earliest, &write)
+		}
+	}
 
-			} else if slot.opened && !slot.extended {
-				note_time(&earliest, now, wall, slot.request.deadline)
-			}
-
-			if slot.connect != nil {
-				note_time(&earliest, now, wall, slot.connect.closing_deadline)
+	// A Server stepped without listen has no set: every connection is in it.
+	if len(s.ready) == 0 {
+		for c in s.peers {
+			if p := live_of(c); p != nil {
+				held = true
+				listener_note_due(p, now, wall, &earliest, &write)
 			}
 		}
 	}
@@ -3728,6 +3915,138 @@ listener_next_due :: proc(s: ^Server) -> (due: i64, armed, write: bool) {
 	}
 
 	return earliest, true, write
+}
+
+// listener_next_due for one connection of the ready set: lowers earliest to
+// its earliest timer and sets write when it holds a datagram.
+listener_note_due :: proc(p: ^Live, now: i64, wall: time.Time, earliest: ^i64, write: ^bool) {
+	note :: proc(earliest: ^i64, at: i64) {
+		if at < earliest^ {
+			earliest^ = at
+		}
+	}
+
+	note_time :: proc(earliest: ^i64, now: i64, wall, at: time.Time) {
+		if at == (time.Time{}) {
+			return
+		}
+
+		left := duration_us(time.diff(wall, at))
+		note(earliest, now + left)
+	}
+
+	if p.pending_output.n > 0 {
+		write^ = true
+	}
+
+	// Its transport ended at its idle timeout while its timers were read:
+	// the next pass retires it.
+	if p.transport.idle_expired {
+		note(earliest, now)
+		return
+	}
+
+	// A connection server_service passes by changed nothing since it last
+	// serviced it whole, so the due time it recorded then still stands. A
+	// listener holding many quiet connections pays one check for each
+	// instead of a walk of its stream slots.
+	if live_service_skips(p, now) {
+		note(earliest, p.next_due_us)
+		return
+	}
+
+	// A connection in its closing state wakes the listener when that ends.
+	if live_closing(p) {
+		if at, timer_armed := transport_timer_us(&p.transport); timer_armed {
+			note(earliest, at)
+		}
+
+		return
+	}
+
+	if p.dead {
+		note(earliest, now)
+		return
+	}
+
+	established := p.adopted || p.early_started
+
+	if p.timeout_closing && !p.adopted {
+		note(earliest, transport_us(p.timeout_until))
+		if p.timeout_sent {
+			note(earliest, transport_us(p.timeout_last_sent + 1000))
+		}
+	}
+
+	// A connection holding a refused datagram serves no QUIC timer until
+	// the socket takes it (live_send_application), so it waits on write
+	// readiness instead of a timer that is already due.
+	if established && p.pending_output.n == 0 {
+		if at, timer_armed := transport_timer_us(&p.transport); timer_armed {
+			note(earliest, at)
+		}
+
+	} else if !established && p.idle.initialized {
+		if at, idle_armed := quic.idle_deadline(&p.idle, 1000); idle_armed {
+			note(earliest, transport_us(at))
+		}
+	}
+
+	// Past it, the connection is closing (timeout_until above).
+	if !p.complete && p.idle.initialized && !p.timeout_closing {
+		note(earliest, transport_us(p.handshake_deadline))
+	}
+
+	if !p.adopted && p.validated && p.flight_at != 0 {
+		note(earliest, transport_us(p.flight_at + p.flight_pto))
+	}
+
+	if limit := request_idle_ms(p.config); p.adopted && limit > 0 && p.request_quiet_at != 0 {
+		quiet_until := p.request_quiet_at + (2 * limit if p.request_idle_closing else limit)
+		note(earliest, transport_us(quiet_until))
+	}
+
+	// The second GOAWAY of a graceful shutdown (live_goaway_tick).
+	if p.shutdown.local_draining && !p.draining {
+		note(earliest, transport_us(p.shutdown.final_at))
+	}
+
+	// The close after it, when the peer has not acknowledged it
+	// (live_close_due).
+	if p.draining && !p.shutdown.close_started {
+		note(earliest, transport_us(p.shutdown.close_at))
+	}
+
+	if p.adopted &&
+	   !p.duration_closing &&
+	   p.config.max_connection_duration > 0 &&
+	   p.admitted_at != (time.Time{}) {
+		note_time(
+			earliest,
+			now,
+			wall,
+			time.time_add(p.admitted_at, p.config.max_connection_duration),
+		)
+	}
+
+	for &slot in p.in_streams {
+		if !slot.used || slot.released {
+			continue
+		}
+
+		if p.config.request_phases.enabled {
+			if slot.phase != .None && slot.phase != .Tunnel && slot.phase != .Terminal {
+				note(earliest, transport_us(slot.phase_until))
+			}
+
+		} else if slot.opened && !slot.extended {
+			note_time(earliest, now, wall, slot.request.deadline)
+		}
+
+		if slot.connect != nil {
+			note_time(earliest, now, wall, slot.connect.closing_deadline)
+		}
+	}
 }
 
 // True when a new connection may be allocated. Nil admit allows it and
@@ -3779,69 +4098,130 @@ listener_release_reservation :: proc(s: ^Server, reserved: bool) {
 // the turn ends), so one ACK covers every packet the turn took in for it, where
 // a send per datagram would acknowledge each alone. A connection still in its
 // handshake is served on every step, and any whose timer is due.
-server_service :: proc(s: ^quic.Listener, complete: bool) {
-	context.allocator = s.allocator
+server_service :: proc(l: ^quic.Listener, complete: bool) {
+	context.allocator = l.allocator
+	s := cast(^Server)l
 	now := transport_now_us()
+	server_due_take(s, now)
+	s.passes += 1
 
-	for &c, i in s.peers {
+	// A Server stepped without listen has no set: every connection is in it.
+	if len(s.ready) == 0 {
+		for i in 0 ..< len(s.peers) {
+			s.visits += 1
+			server_service_one(s, i, now, complete)
+		}
+
+		return
+	}
+
+	// A connection that enters the set during the pass (a handler that
+	// marks another) is taken in it when its slot comes later, else at the
+	// next pass.
+	for w in 0 ..< len(s.ready) {
+		for bits := s.ready[w]; bits != 0; bits &= bits - 1 {
+			i := w * 64 + int(intrinsics.count_trailing_zeros(bits))
+			s.visits += 1
+			server_service_one(s, i, now, complete)
+		}
+	}
+
+	when ODIN_TEST {
+		server_ready_check(s, now)
+	}
+}
+
+// server_service for the connection in slot i of the ready set.
+server_service_one :: proc(s: ^Server, i: int, now: i64, complete: bool) {
+	c := &s.peers[i]
+	p := live_of(c^)
+
+	if p == nil {
+		server_ready_clear(s, i)
+		return
+	}
+
+	live_hold(p, s.hold)
+
+	if live_service_skips(p, now) && !p.transport.idle_expired {
+		server_ready_leave(s, p)
+		return
+	}
+
+	ready := complete || !p.adopted
+
+	if !p.dead && !ready {
+		at, armed := transport_timer_us(&p.transport)
+		ready = armed && at <= now
+	}
+
+	serviced := !p.dead && ready
+
+	// A mark made while the connection is serviced (a handler that
+	// answers another of its requests, a tunnel written from a step)
+	// stays for the next pass: this one may have passed that request.
+	if serviced {
+		p.marked = false
+		live_send(p)
+		p.sent_bytes_in = p.bytes_in
+	}
+
+	if live_closing(p) {
+		live_release_application(p)
+		live_closing_send(p)
+		return
+	}
+
+	// Within a burst (more datagrams wait) an established connection with
+	// nothing due has its request timers and its quiet state looked at in
+	// the complete pass at the burst's end: both walk its slots, which
+	// would otherwise happen for every datagram of the burst.
+	if ready && !live_timing_tick(p) ||
+	   p.dead ||
+	   p.adopted && quic.drain_complete(&p.transport, transport_now_us()) {
+		server_ready_forget(s, p)
+		quic.listener_cid_forget(&s.ln, i)
+		live_close(p)
+		free(p)
+		c^ = nil
+		quic.listener_peer_gone(&s.ln, i)
+		return
+	}
+
+	if !ready {
+		return
+	}
+
+	p.quiet = live_quiet(p)
+
+	if p.quiet {
+		p.next_due_us = live_next_due(p, transport_now_us())
+	} else if serviced && p.config.marks_changes {
+		at := transport_now_us()
+		p.next_due_us = min(live_next_due(p, at), live_held_due(p, at))
+		p.marked = p.marked || live_service_unfinished(p)
+	}
+
+	// live_next_due may have found the transport's idle period over
+	// (quic.connection_timer ends it there): the connection stays for the
+	// next pass, which retires it.
+	if live_service_skips(p, transport_now_us()) && !p.transport.idle_expired {
+		server_ready_leave(s, p)
+	}
+}
+
+// Under ODIN_TEST, after each pass: a connection out of the ready set has
+// nothing to do before its due time, and that time waits in the due heap.
+server_ready_check :: proc(s: ^Server, now: i64) {
+	for c, i in s.peers {
 		p := live_of(c)
 
-		if p == nil || live_service_skips(p, now) {
+		if p == nil || server_ready_has(s, i) {
 			continue
 		}
 
-		ready := complete || !p.adopted
-
-		if !p.dead && !ready {
-			at, armed := transport_timer_us(&p.transport)
-			ready = armed && at <= now
-		}
-
-		serviced := !p.dead && ready
-
-		// A mark made while the connection is serviced (a handler that
-		// answers another of its requests, a tunnel written from a step)
-		// stays for the next pass: this one may have passed that request.
-		if serviced {
-			p.marked = false
-			live_send(p)
-			p.sent_bytes_in = p.bytes_in
-		}
-
-		if live_closing(p) {
-			live_release_application(p)
-			live_closing_send(p)
-			continue
-		}
-
-		// Within a burst (more datagrams wait) an established connection with
-		// nothing due has its request timers and its quiet state looked at in
-		// the complete pass at the burst's end: both walk its slots, which
-		// would otherwise happen for every datagram of the burst.
-		if ready && !live_timing_tick(p) ||
-		   p.dead ||
-		   p.adopted && quic.drain_complete(&p.transport, transport_now_us()) {
-			quic.listener_cid_forget(s, i)
-			live_close(p)
-			free(p)
-			c = nil
-			quic.listener_peer_gone(s, i)
-			continue
-		}
-
-		if !ready {
-			continue
-		}
-
-		p.quiet = live_quiet(p)
-
-		if p.quiet {
-			p.next_due_us = live_next_due(p, transport_now_us())
-		} else if serviced && p.config.marks_changes {
-			at := transport_now_us()
-			p.next_due_us = min(live_next_due(p, at), live_held_due(p, at))
-			p.marked = p.marked || live_service_unfinished(p)
-		}
+		assert(live_service_skips(p, now), "a connection with due work is out of the ready set")
+		assert(p.due_token != 0, "a connection out of the ready set has no due entry")
 	}
 }
 
@@ -3886,6 +4266,18 @@ listener_mark :: proc(s: ^Server, connection: u64) {
 		return
 	}
 
+	if s.by_serial != nil {
+		if i, found := s.by_serial[connection]; found {
+			p := live_of(s.peers[i])
+			assert(p != nil && p.serial == connection)
+			p.marked = true
+			server_ready_enter(p)
+		}
+
+		return
+	}
+
+	// A listener that does not listen keeps no map.
 	for c in s.peers {
 		if p := live_of(c); p != nil && p.serial == connection {
 			p.marked = true
@@ -3904,6 +4296,7 @@ listener_mark_all :: proc(s: ^Server) {
 	for c in s.peers {
 		if p := live_of(c); p != nil {
 			p.marked = true
+			server_ready_enter(p)
 		}
 	}
 }
