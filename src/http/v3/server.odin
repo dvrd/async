@@ -4030,9 +4030,15 @@ listener_pending :: proc(s: ^Server) -> bool {
 			return true
 		}
 
-		if p.shutdown.close_started &&
-		   p.transport.phase != .Draining &&
-		   p.transport.phase != .Closed {
+		// A connection that closed, or failed and sent its CONNECTION_CLOSE
+		// (fail_close_pending), sends and delivers nothing more, and none of
+		// its stream data is acknowledged.
+		closed :=
+			p.transport.phase == .Draining ||
+			p.transport.phase == .Closed ||
+			p.transport.phase == .Failed && !p.transport.fail_close_pending
+
+		if p.shutdown.close_started && !closed {
 			return true
 		}
 
@@ -4054,13 +4060,10 @@ listener_pending :: proc(s: ^Server) -> bool {
 			}
 		}
 
-		// A connection that closed delivers no more stream data, and none of
-		// it is acknowledged: what its buffers still hold, such as the second
+		// What a closed connection's buffers still hold, such as the second
 		// GOAWAY whose acknowledgment the close does not wait for
 		// (server_shutdown_progress), would hold the listener until the
 		// closing period of three PTOs ended.
-		closed := p.transport.phase == .Draining || p.transport.phase == .Closed
-
 		if p.adopted && !closed {
 			for &b in p.transport.bufs {
 				if b.used && (b.n > 0 || b.fin && !b.fin_acked || b.reset && !b.reset_sent) {

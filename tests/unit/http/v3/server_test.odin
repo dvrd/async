@@ -1501,4 +1501,9 @@ listener_pending_ends_when_the_connection_closed :: proc(t: ^testing.T) {
 	testing.expect(t, !listener_pending(&listener), "a closed connection's unacknowledged data")
 	state.transport.phase = .Closed
 	testing.expect(t, !listener_pending(&listener), "a connection past its closing period")
+	state.transport.phase = .Failed
+	state.transport.fail_close_pending = true
+	testing.expect(t, listener_pending(&listener), "a failed connection with its CONNECTION_CLOSE to send")
+	state.transport.fail_close_pending = false
+	testing.expect(t, !listener_pending(&listener), "a failed connection that sent its CONNECTION_CLOSE")
 }
