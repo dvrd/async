@@ -453,6 +453,7 @@ h2_client_resume :: proc(c: ^H2_Client) -> Resume_Result {
 	progressed, moved := false, false
 
 	for _ in 0 ..< H2_PASSES {
+		d.fed_yield = false
 		progressed = h2_client_pass(c)
 		moved = moved || progressed
 		if d.closing {

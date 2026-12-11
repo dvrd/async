@@ -1800,6 +1800,7 @@ internal	H2_Role.Client	member	-
 internal	H2_Role.Server	member	-
 internal	H2_SERVER_DEFAULT_LIMITS	const	H2_Limits
 internal	H2_SPARE_STREAMS	const	untyped integer
+internal	H2_STEPS	const	untyped integer
 internal	H2_Server	struct	struct
 internal	H2_Server_Config.limits	field	H2_Limits
 internal	H2_Server_Config.scope	field	Budget_Scope
@@ -3484,6 +3485,7 @@ internal	h2_driver_tunnel_slots	proc	proc(d: ^H2_Driver) -> []^H2_Tunnel_State
 internal	h2_driver_tunnels	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_wait	proc	proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result
 internal	h2_driver_wait_closing	proc	proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result
+internal	h2_driver_wait_step	proc	proc(d: ^H2_Driver, deadline: Deadline) -> (Resume_Result, bool)
 internal	h2_driver_write	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_write_lost	proc	proc(d: ^H2_Driver, error: Error)
 internal	h2_driver_write_stall	proc	proc(d: ^H2_Driver) -> bool
@@ -3578,6 +3580,7 @@ internal	h2_server_run_handlers	proc	proc(s: ^H2_Server) -> bool
 internal	h2_server_shutdown	proc	proc(s: ^H2_Server, deadline: Deadline)
 internal	h2_server_slots	proc	proc(s: ^H2_Server) -> []^H2_Server_Stream
 internal	h2_server_stats	proc	proc(s: ^H2_Server) -> H2_Server_Stats
+internal	h2_server_step	proc	proc(s: ^H2_Server) -> (result: Resume_Result, more: bool, finished: bool)
 internal	h2_server_stream	proc	proc(s: ^H2_Server, id: H2_Stream_Id) -> (^H2_Server_Stream, Error)
 internal	h2_server_stream_deadline	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Deadline
 internal	h2_server_stream_new	proc	proc(s: ^H2_Server) -> ^H2_Server_Stream

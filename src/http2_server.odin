@@ -506,26 +506,56 @@ h2_server_resume :: proc(s: ^H2_Server) -> Resume_Result {
 
 	d := &s._driver
 	intrinsics.atomic_add_explicit(&s._stats.resumes, 1, .Relaxed)
-	d.yield, d.fed_yield = false, false
 
 	if error := stream_drive(d.stream); error != nil && !d.closing {
 		h2_driver_lost(d, error)
 	}
 
+	d.passing = true
+	defer d.passing, d.clock = false, {}
+
+	// A resume steps on while the Stream makes progress (a record read or
+	// written, readiness recorded): the next step reads, answers and writes
+	// in this resume instead of yielding the task to look at its socket
+	// again. A step ends on a wait without progress (the socket's interest
+	// armed: the reactor wakes the task), on work it leaves (a yield), or at
+	// H2_STEPS. Each step's passes judge the deadlines, the shutdown's
+	// among them.
+	for _ in 0 ..< H2_STEPS {
+		result, more, finished := h2_server_step(s)
+
+		if finished {
+			return result
+		}
+
+		if !more {
+			h2_server_publish_stats(s)
+			return result
+		}
+	}
+
+	h2_server_publish_stats(s)
+	return .Yield
+}
+
+// One step of h2_server_resume: passes while they make progress, then the
+// wait. more: the wait found progress the next step can use now. finished:
+// result ends the connection's resume as it is (the close is done).
+h2_server_step :: proc(s: ^H2_Server) -> (result: Resume_Result, more: bool, finished: bool) {
+	d := &s._driver
+	d.yield, d.fed_yield = false, false
 	// Passes run while they make progress; a budget spent with progress left
 	// yields, so other tasks run in between.
 	progressed := false
 
-	d.passing = true
-	defer d.passing, d.clock = false, {}
-
 	for pass in 0 ..< H2_PASSES {
 		d.clock = {}
+		d.fed_yield = false
 		progressed = h2_server_pass(s, pass == H2_PASSES - 1)
 		intrinsics.atomic_add_explicit(&s._stats.passes, 1, .Relaxed)
 		if d.closing {
-			if result, finished := h2_server_close_step(s); finished {
-				return result
+			if closed, done := h2_server_close_step(s); done {
+				return closed, false, true
 			}
 
 			progressed = false
@@ -537,21 +567,16 @@ h2_server_resume :: proc(s: ^H2_Server) -> Resume_Result {
 		}
 	}
 
-	if progressed {
-		d.yield = true
-	}
-
-	h2_server_publish_stats(s)
-
-	if d.yield {
-		return .Yield
+	if progressed || d.yield {
+		return .Yield, false, false
 	}
 
 	if d.closing {
-		return h2_driver_wait_closing(d, h2_server_next_deadline(s))
+		return h2_driver_wait_closing(d, h2_server_next_deadline(s)), false, false
 	}
 
-	return h2_driver_wait(d, h2_server_next_deadline(s))
+	result, more = h2_driver_wait_step(d, h2_server_next_deadline(s))
+	return result, more, false
 }
 
 // The task's on_cancel: aborts the Stream and the engine, closes every request
@@ -1398,6 +1423,9 @@ h2_tunnel_wake_at :: proc(t: ^H2_Tunnel, deadline: Deadline) {
 // waits. A role plugs in through H2_Driver_Hooks.
 
 H2_PASSES :: 8
+// The steps of one h2_server_resume: each runs passes and then waits, and the
+// resume steps on while the wait finds progress (h2_driver_wait_step).
+H2_STEPS :: 8
 // The steps of one response h2_server_outputs takes in a row: its head, a
 // DATA frame and its end.
 H2_OUTPUT_STEPS :: 3
@@ -1526,8 +1554,10 @@ H2_Driver :: struct {
 	stream_settled:                             bool,
 	// An engine call or handler asked to run again in this resume.
 	yield:                                      bool,
-	// The feed yielded in this resume: the engine took part of the input
-	// read and wants the rest after a pass.
+	// The feed yielded in this pass: the engine took part of the input read
+	// and wants the rest in the next pass. A pass that fed is progress, so
+	// the next pass runs in this resume; with the passes spent, the resume
+	// yields.
 	fed_yield:                                  bool,
 	// The resumes in a row that ended on the feed's yield without a write
 	// (h2_driver_output_held).
@@ -2070,7 +2100,9 @@ h2_driver_feed :: proc(d: ^H2_Driver) -> bool {
 	}
 
 	if fed.status == .Yield {
-		d.yield, d.fed_yield = true, true
+		// The rest of the input is the next pass's: that pass is progress,
+		// not a reason to yield the task.
+		d.fed_yield = true
 	}
 
 	if fed.status == .Backpressure && fed.reason == .Metadata && h2_driver_grow(d) {
@@ -2210,8 +2242,9 @@ h2_driver_event_tunnel :: proc(d: ^H2_Driver, payload: http2.Event_Payload) -> ^
 // driver reap. Both calls count a visit of every open stream as work, even
 // with nothing to send or retire, so their work_used alone would keep a
 // connection with one quiet stream yielding forever. More work left over
-// (.Yield) asks for another resume through d.yield; events the work queued
-// are the next pump's progress.
+// (.Yield) is progress: the next pass runs it, and a resume whose passes are
+// spent with progress left yields. Events the work queued are the next
+// pump's progress.
 h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 	if !d.engine_ready {
 		return false
@@ -2232,9 +2265,9 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 		)
 	}
 
-	if flushed.status == .Yield || life.status == .Yield {
-		d.yield = true
-	}
+	// Work left over is the next pass's, in this resume: the pass loop runs
+	// it, and yields the task only once its passes are spent.
+	more := flushed.status == .Yield || life.status == .Yield
 
 	after, _ := http2.connection_output_status(&d.engine)
 	settings_after, _ := http2.connection_settings_pending(&d.engine)
@@ -2248,7 +2281,7 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 		progress = true
 	}
 
-	return progress
+	return progress || more
 }
 
 // Whether a stream may queue its next chunk, its end or its trailers: nothing
@@ -2651,19 +2684,30 @@ h2_driver_tunnels :: proc(d: ^H2_Driver) -> bool {
 // progress is possible now. Never a fixed sleep: only the Stream's readiness,
 // the earliest deadline and the connection's signal wake the task.
 h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
+	result, _ := h2_driver_wait_step(d, deadline)
+
+	return result
+}
+
+// h2_driver_wait, and whether the Stream made progress the connection can use
+// in this resume (a completion, staged data, readiness recorded): the caller
+// steps on then, rather than yielding the task to look at its socket again.
+// A nil without progress (a deadline that passed, a cancelled task's sleep, a
+// requested yield) yields once, so the next resume's checks run.
+h2_driver_wait_step :: proc(d: ^H2_Driver, deadline: Deadline) -> (Resume_Result, bool) {
 	read := d.ingress_len < len(d.ingress) && !d.peer_gone && !d.failed
 	write := !d.peer_gone && !d.write_failed && h2_driver_output_pending(d)
 
 	if read || write || d.stream._bridge != nil {
-		error := stream_wait(d.stream, read, write, {})
+		error, progressed := stream_wait_progress(d.stream, read, write, {})
 
 		switch error {
 		case .Pending:
 		case nil:
-			return .Yield
+			return .Yield, progressed
 		case:
 			h2_driver_lost(d, error)
-			return .Yield
+			return .Yield, false
 		}
 	}
 
@@ -2671,11 +2715,11 @@ h2_driver_wait :: proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result {
 
 	if wake != {} {
 		if error := sleep_until_earlier(d.runtime, wake); error == nil {
-			return .Yield
+			return .Yield, false
 		}
 	}
 
-	return .Waiting
+	return .Waiting, false
 }
 
 // Arms the waits of a closing connection: the Stream's own close (whose linger
