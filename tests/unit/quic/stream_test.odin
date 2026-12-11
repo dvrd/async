@@ -1011,9 +1011,9 @@ readable_ids_lists_what_next_readable_gives :: proc(t: ^testing.T) {
 	testing.expect(t, find_buf(c, 4) == nil && find_buf(c, 40) != nil, "4 released")
 }
 
-// bit_bytes walks a bit range in pieces: a whole word where the range
-// covers one from a byte boundary, else a byte, each with the mask of the
-// range's bits in it.
+// bit_bytes walks a bit range in pieces: a word from the range's first byte
+// wherever eight bytes fit in the bitmap, whatever the alignment, else a byte,
+// each with the mask of the range's bits in it.
 @(test)
 bit_bytes_masks_each_touched_piece :: proc(t: ^testing.T) {
 	Want :: struct {
@@ -1023,20 +1023,24 @@ bit_bytes_masks_each_touched_piece :: proc(t: ^testing.T) {
 	}
 
 	cases := [?]struct {
-		at, count: int,
-		want:      []Want,
+		at, count, size: int,
+		want:            []Want,
 	} {
-		{0, 0, {}},
-		{0, 8, {{0, 0xff, 1}}},
-		{3, 2, {{0, 0x18, 1}}},
-		{5, 12, {{0, 0xe0, 1}, {1, 0xff, 1}, {2, 0x01, 1}}},
-		{16, 9, {{2, 0xff, 1}, {3, 0x01, 1}}},
-		{8, 64, {{1, max(u64), 8}}},
-		{4, 140, {{0, 0xf0, 1}, {1, max(u64), 8}, {9, max(u64), 8}, {17, 0xff, 1}}},
+		{0, 0, 32, {}},
+		{0, 8, 32, {{0, 0xff, 8}}},
+		{3, 2, 32, {{0, 0x18, 8}}},
+		{5, 12, 32, {{0, 0x1ffe0, 8}}},
+		{16, 9, 32, {{2, 0x1ff, 8}}},
+		{8, 64, 32, {{1, max(u64), 8}}},
+		{4, 140, 32, {{0, max(u64) &~ 0xf, 8}, {8, max(u64), 8}, {16, 0xffff, 8}}},
+		// Near the bitmap's end a word would not fit: bytes.
+		{5, 12, 3, {{0, 0xe0, 1}, {1, 0xff, 1}, {2, 0x01, 1}}},
+		{60, 20, 10, {{7, 0xf0, 1}, {8, 0xff, 1}, {9, 0xff, 1}}},
+		{4, 70, 10, {{0, max(u64) &~ 0xf, 8}, {8, 0xff, 1}, {9, 0x03, 1}}},
 	}
 
 	for c in cases {
-		span := bit_bytes(c.at, c.count)
+		span := bit_bytes(c.at, c.count, c.size)
 		got := 0
 
 		for k, mask, width in bit_bytes_next(&span) {

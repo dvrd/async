@@ -1895,7 +1895,7 @@ win_run :: proc(
 		}
 
 		bits := win_bitmap(c, block, which)
-		span := bit_bytes(at, count)
+		span := bit_bytes(at, count, len(bits))
 
 		for k, mask, width in bit_bytes_next(&span) {
 			v := bits_load(bits, k, width)
@@ -1944,7 +1944,7 @@ win_set :: proc(
 		if block != nil {
 			bits := win_bitmap(c, block, which)
 
-			span := bit_bytes(at, count)
+			span := bit_bytes(at, count, len(bits))
 
 			for k, mask, width in bit_bytes_next(&span) {
 				v := bits_load(bits, k, width)
@@ -1965,21 +1965,22 @@ win_set :: proc(
 	return changed
 }
 
-// The pieces of a bitmap that bits [at, at + count) touch, for a loop that
-// works a piece at a time: span := bit_bytes(at, count); for k, mask, width
-// in bit_bytes_next(&span). A piece is width bytes from byte k (eight bytes
-// where whole words of the range are, else one), with mask the range's bits
-// in it, read and written with bits_load and bits_store.
+// The pieces of a bitmap of size bytes that bits [at, at + count) touch, for
+// a loop that works a piece at a time: span := bit_bytes(at, count, size);
+// for k, mask, width in bit_bytes_next(&span). A piece is width bytes from
+// byte k: eight wherever a word from k fits in the bitmap, whatever the
+// range's alignment, else one; mask is the range's bits in it. Pieces are read
+// and written with bits_load and bits_store.
 Bit_Bytes :: struct {
-	at, end: int,
+	at, end, size: int,
 }
 
 #assert(ODIN_ENDIAN == .Little)
 
-bit_bytes :: proc(at, count: int) -> Bit_Bytes {
-	assert(at >= 0 && count >= 0)
+bit_bytes :: proc(at, count, size: int) -> Bit_Bytes {
+	assert(at >= 0 && count >= 0 && at + count <= size * 8)
 
-	return { at = at, end = at + count }
+	return { at = at, end = at + count, size = size }
 }
 
 bit_bytes_next :: proc(it: ^Bit_Bytes) -> (k: int, mask: u64, width: int, ok: bool) {
@@ -1988,16 +1989,18 @@ bit_bytes_next :: proc(it: ^Bit_Bytes) -> (k: int, mask: u64, width: int, ok: bo
 	}
 
 	k = it.at >> 3
+	low := uint(it.at & 7)
 
-	if it.at & 7 == 0 && it.end - it.at >= 64 {
-		it.at += 64
-		return k, max(u64), 8, true
+	if k + 8 <= it.size {
+		take := uint(min(64 - int(low), it.end - it.at))
+		mask = (max(u64) >> (64 - take)) << low
+		it.at += int(take)
+		return k, mask, 8, true
 	}
 
-	low := it.at & 7
-	high := min(8, low + it.end - it.at)
-	mask = ((u64(1) << uint(high)) - 1) &~ ((u64(1) << uint(low)) - 1)
-	it.at += high - low
+	high := min(8, int(low) + it.end - it.at)
+	mask = ((u64(1) << uint(high)) - 1) &~ ((u64(1) << low) - 1)
+	it.at += high - int(low)
 
 	return k, mask, 1, true
 }
@@ -2030,7 +2033,7 @@ win_retry :: proc(c: ^Connection, b: ^Buf, off: u64, n: int) {
 			acked := win_bitmap(c, block, .Acked)
 			retry := win_bitmap(c, block, .Retry)
 
-			span := bit_bytes(at, count)
+			span := bit_bytes(at, count, len(acked))
 
 			for k, mask, width in bit_bytes_next(&span) {
 				unacked := ~bits_load(acked, k, width) & mask
@@ -2057,7 +2060,7 @@ win_ack :: proc(c: ^Connection, b: ^Buf, off: u64, n: int) -> int {
 			acked := win_bitmap(c, block, .Acked)
 			retry := win_bitmap(c, block, .Retry)
 
-			span := bit_bytes(at, count)
+			span := bit_bytes(at, count, len(acked))
 
 			for k, mask, width in bit_bytes_next(&span) {
 				old := bits_load(acked, k, width)
@@ -2065,8 +2068,12 @@ win_ack :: proc(c: ^Connection, b: ^Buf, off: u64, n: int) -> int {
 
 				if newly != 0 {
 					bits_store(acked, k, width, old | newly)
-					bits_store(retry, k, width, bits_load(retry, k, width) &~ newly)
 					fresh += int(intrinsics.count_ones(newly))
+
+					// Bytes marked for retry are rare: most words have none.
+					if r := bits_load(retry, k, width); r & newly != 0 {
+						bits_store(retry, k, width, r &~ newly)
+					}
 				}
 			}
 		}
