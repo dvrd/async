@@ -317,8 +317,14 @@ optimal_parse_takes_a_long_recent_copy_whole :: proc(t: ^testing.T) {
 	control := long_copy_input(12_000, false)
 	defer delete(control)
 
-	long_time := min(timed(t, long), timed(t, long))
-	control_time := min(timed(t, control), timed(t, control))
+	// Each kind's fastest of three, taken in turn: a burst of load from the
+	// tests running beside this one, or from the host, slows one run of a
+	// kind, not every run of one kind and none of the other.
+	long_time, control_time := max(time.Duration), max(time.Duration)
+	for _ in 0 ..< 3 {
+		long_time = min(long_time, timed(t, long))
+		control_time = min(control_time, timed(t, control))
+	}
 	testing.expectf(t, long_time < 2 * control_time, "long copy %v, control %v", long_time, control_time)
 }
 
