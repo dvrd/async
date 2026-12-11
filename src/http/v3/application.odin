@@ -1818,13 +1818,14 @@ live_send_application :: proc(s: ^Live) {
 	}
 
 	// The pass wrote the control stream before it judged the shutdown: a
-	// second GOAWAY that fell due just now is written here, or it would wait
-	// for the next wake of the connection (a datagram, a transport timer, or
-	// LISTENER_MAX_WAIT; listener_next_due names no time for it).
-	draining := s.draining
+	// GOAWAY queued just now (the first, when the shutdown began here, or
+	// the second, which fell due) is written here, or it would wait for the
+	// next wake of the connection (a datagram, a transport timer, or
+	// LISTENER_MAX_WAIT; listener_next_due names no time for it). A closing
+	// connection writes nothing more.
 	server_shutdown_progress(s)
 
-	if s.draining && !draining {
+	if !s.dead && s.shutdown.pending && !s.shutdown.close_started {
 		if !goaway_write_pending(&s.shutdown, .Server, &s.control) {
 			die(s, "goaway queue")
 			return

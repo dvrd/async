@@ -503,16 +503,36 @@ e2e_pool_close_with_tunnels_open_releases_the_server :: proc(t: ^testing.T) {
 	sync.unlock(&x.f.lock)
 }
 
-E2E_Close_Watch :: struct {
-	begun:         bool,
-	closed:        bool,
-	// Listener steps after which the connection was draining (its second
-	// GOAWAY due) but its close had not started.
-	draining_open: int,
+// How a test begins the shutdown it watches.
+E2E_Close_Begin :: enum {
+	// live_begin_shutdown from the hook, between two steps.
+	Hook,
+	// The connection begins it in a step: the hook leaves it four free stream
+	// records, as a peer holding nearly all of them would
+	// (server_shutdown_progress).
+	Records,
 }
 
-// Runs on the listener's thread after every step: begins the shutdown of
-// every connection once, then watches them.
+E2E_Close_Watch :: struct {
+	begin:          E2E_Close_Begin,
+	begun:          bool,
+	// The connection's live stream count before the hook raised it.
+	streams:        int,
+	// Listener steps after which a GOAWAY was queued and not yet written.
+	unwritten:      int,
+	// Steps after which the connection had begun its shutdown, and whether
+	// its first GOAWAY was then still unwritten.
+	draining_seen:  bool,
+	first_unwritten: bool,
+	// When a step first ended with the second GOAWAY sent, the PTO then, and
+	// when one first ended with the close started.
+	second_at:      time.Tick,
+	second_pto:     time.Duration,
+	closed_at:      time.Tick,
+	closed:         bool,
+}
+
+// Runs on the listener's thread after every step.
 e2e_close_watch :: proc(f: ^E2E) {
 	w := cast(^E2E_Close_Watch)f.hook_data
 
@@ -524,29 +544,46 @@ e2e_close_watch :: proc(f: ^E2E) {
 		}
 
 		if !w.begun {
-			_ = live_begin_shutdown(peer)
+			w.begun = true
+
+			switch w.begin {
+			case .Hook:
+				_ = live_begin_shutdown(peer)
+			case .Records:
+				m := &peer.transport.model
+				w.streams = m.live_streams
+				m.live_streams = len(m.streams) - 4
+			}
+
 			continue
 		}
 
-		if peer.shutdown.close_started {
+		if w.begin == .Records && peer.shutdown.local_draining && !w.draining_seen {
+			w.draining_seen = true
+			w.first_unwritten = peer.shutdown.pending
+			peer.transport.model.live_streams = w.streams
+		}
+
+		if peer.shutdown.pending && !peer.shutdown.close_started {
+			w.unwritten += 1
+		}
+
+		if peer.draining && !peer.shutdown.pending && w.second_at == {} {
+			w.second_at = time.tick_now()
+			pto := quic.recovery_base_pto(&peer.transport.model)
+			w.second_pto = time.Duration(pto) * time.Microsecond
+		}
+
+		if peer.shutdown.close_started && !w.closed {
 			w.closed = true
-		} else if peer.draining {
-			w.draining_open += 1
+			w.closed_at = time.tick_now()
 		}
 	}
-
-	w.begun = true
 }
 
-// The graceful shutdown of an idle connection goes from its second GOAWAY to
-// its close within one step of the listener: the GOAWAY falls due a PTO after
-// the first, is written and sent, and the close starts, with nothing else to
-// wait for. Each of those steps used to wait for the next wake of the
-// listener (a datagram, a transport timer, or LISTENER_MAX_WAIT), since the
-// pass that made one due had passed the point that acts on it; under load,
-// where the PTO had grown past a second, each took LISTENER_MAX_WAIT.
-@(test)
-e2e_server_closes_in_the_step_its_second_goaway_falls_due :: proc(t: ^testing.T) {
+// Watches one connection's graceful shutdown to its close; the client is
+// pumped (it acknowledges what the server sends) unless pumped is false.
+e2e_close_run :: proc(t: ^testing.T, begin: E2E_Close_Begin, pumped: bool) -> (watch: E2E_Close_Watch, ok: bool) {
 	f := new(E2E)
 	defer free(f)
 
@@ -566,7 +603,7 @@ e2e_server_closes_in_the_step_its_second_goaway_falls_due :: proc(t: ^testing.T)
 		return
 	}
 
-	watch: E2E_Close_Watch
+	watch.begin = begin
 	sync.lock(&f.lock)
 	f.hook_data = &watch
 	f.hook = e2e_close_watch
@@ -574,7 +611,10 @@ e2e_server_closes_in_the_step_its_second_goaway_falls_due :: proc(t: ^testing.T)
 	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
 
 	for time.diff(time.now(), until) > 0 {
-		e2e_pump(pool)
+		if pumped {
+			e2e_pump(pool)
+		}
+
 		sync.lock(&f.lock)
 		closed := watch.closed
 		sync.unlock(&f.lock)
@@ -588,7 +628,40 @@ e2e_server_closes_in_the_step_its_second_goaway_falls_due :: proc(t: ^testing.T)
 
 	sync.lock(&f.lock)
 	f.hook = nil
-	testing.expect(t, watch.closed, "the connection closed")
-	testing.expectf(t, watch.draining_open == 0, "%d listener steps ended with the second GOAWAY due and the close not started", watch.draining_open)
+	result_watch := watch
 	sync.unlock(&f.lock)
+	testing.expect(t, result_watch.closed, "the connection closed")
+
+	return result_watch, result_watch.closed
+}
+
+// A GOAWAY a connection queues in a step goes out in that step: the second,
+// which falls due a PTO after the first, used to wait for the next wake of
+// the listener (a datagram, a transport timer, or LISTENER_MAX_WAIT), since
+// the pass that made it due had written the control stream already; under
+// load, where the PTO had grown past a second, it took LISTENER_MAX_WAIT.
+@(test)
+e2e_server_writes_its_second_goaway_in_the_step_it_falls_due :: proc(t: ^testing.T) {
+	watch, closed := e2e_close_run(t, .Hook, true)
+
+	if closed {
+		// The first GOAWAY, queued from the hook between two steps, is
+		// unwritten until the next step; no step leaves one unwritten.
+		testing.expectf(t, watch.unwritten <= 1, "%d listener steps ended with a GOAWAY queued and not written", watch.unwritten)
+	}
+}
+
+// A shutdown the connection begins itself, when its peer holds nearly every
+// stream record (server_shutdown_progress), writes its first GOAWAY in the
+// step that began it. It used to wait for the next wake, and then went out
+// with the second at once, with no grace between them.
+@(test)
+e2e_server_writes_its_first_goaway_in_the_step_it_begins :: proc(t: ^testing.T) {
+	watch, closed := e2e_close_run(t, .Records, true)
+
+	if closed {
+		testing.expect(t, watch.draining_seen, "the connection began its shutdown")
+		testing.expect(t, !watch.first_unwritten, "the step that began the shutdown left its first GOAWAY unwritten")
+		testing.expectf(t, watch.unwritten == 0, "%d listener steps ended with a GOAWAY queued and not written", watch.unwritten)
+	}
 }
