@@ -158,11 +158,12 @@ server_caps_an_accepted_sockets_send_buffer :: proc(t: ^testing.T) {
 	}
 }
 
-// The handshake cap closes a TLS connection at accept once max_handshakes are
-// in progress, and gives the slot back when the connection is not started.
-// Cleartext does not take a slot.
+// The handshake cap holds a TLS connection at admit once max_handshakes are
+// in progress: the socket is left open for the caller and the accept task is
+// marked held. A reserved slot is given back when the connection is not
+// started. Cleartext does not take a slot.
 @(test)
-server_closes_a_handshake_past_the_cap :: proc(t: ^testing.T) {
+server_holds_a_handshake_past_the_cap :: proc(t: ^testing.T) {
 	s := new(Server)
 	defer free(s)
 	s._allocator = context.allocator
@@ -174,8 +175,17 @@ server_closes_a_handshake_past_the_cap :: proc(t: ^testing.T) {
 	if !ok {
 		return
 	}
-	testing.expect(t, server_admit_closed(s, past, past_client), "a handshake past the cap was closed")
+	testing.expect(t, server_admit(s, past), "a handshake past the cap is held")
+	testing.expect(t, s._held, "the accept task is held")
 	testing.expect_value(t, s._handshakes, 1)
+	// The held socket is still open: its client reads no end.
+	_ = net.set_option(past_client, .Receive_Timeout, 100 * time.Millisecond)
+	buffer: [1]u8
+	read, read_error := net.recv_tcp(past_client, buffer[:])
+	testing.expectf(t, read_error != nil && read_error != .Connection_Closed, "the held socket was closed (%d, %v)", read, read_error)
+	net.close(past)
+	net.close(past_client)
+	s._held = false
 
 	s._handshakes = 0
 	taken, taken_client: net.TCP_Socket
@@ -404,6 +414,186 @@ server_accept_backs_off_without_accepting_then_resumes :: proc(t: ^testing.T) {
 	testing.expectf(t, p.resumes <= 4, "%d resumes during the pause", p.resumes)
 	testing.expect(t, p.listening, "the pause was cleared")
 	testing.expect(t, p.s._failure == nil, "the backoff closed the listener")
+}
+
+// A held accept task is woken by the first handshake slot given back, not by
+// its SERVER_ACCEPT_RETRY timer: it resumes before that timer could fire. A
+// test thread slow enough to give the slot back after the timer leaves that
+// sample inconclusive and the hold is tried again; a release that did not
+// wake the task never resumes it early, so every sample would be.
+@(test)
+server_wakes_a_held_accept_when_a_slot_is_given_back :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	ATTEMPTS :: 20
+	Probe :: struct {
+		r:        Runtime,
+		task:     Task,
+		s:        Server,
+		held_at:  time.Tick,
+		holds:    int,
+		early:    int,
+		bad:      bool,
+		result:   Resume_Result,
+		finished: bool,
+		held:     sync.Sema,
+		done:     sync.Sema,
+	}
+	p := new(Probe)
+	defer free(p)
+	assert(init(&p.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&p.r)
+	p.s._runtime = &p.r
+	p.s._config.tls = Accept_TLS_Config{}
+	p.s._config.max_handshakes = 1
+	p.task = {
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^Probe)data
+			if p.holds > 0 && time.tick_since(p.held_at) < SERVER_ACCEPT_RETRY - time.Millisecond {
+				p.early += 1
+				return .Done
+			}
+			if p.holds == ATTEMPTS {
+				return .Done
+			}
+			sync.lock(&p.s._mutex)
+			p.s._handshakes = 1
+			sync.unlock(&p.s._mutex)
+			p.held_at = time.tick_now()
+			p.holds += 1
+			result := server_accept(&p.s)
+			if result != .Waiting {
+				p.bad, p.result = true, result
+				return .Done
+			}
+			sync.sema_post(&p.held)
+			return result
+		},
+		on_done = proc(data: rawptr) {
+			p := cast(^Probe)data
+			sync.atomic_store(&p.finished, true)
+			sync.sema_post(&p.held)
+			sync.sema_post(&p.done)
+		},
+	}
+	signal, signal_error := signal_create(&p.r, &p.task)
+	assert(signal_error == nil)
+	p.s._signal = signal
+	conn := new(Server_Connection)
+	defer free(conn)
+	conn.server = &p.s
+	retained, retain_error := signal_retain(p.s._signal)
+	assert(retain_error == nil)
+	conn.signal = retained
+	assert(register(&p.r, &p.task) == nil)
+	assert(wake(&p.r, &p.task) && start(&p.r) == nil)
+	for _ in 0 ..= ATTEMPTS {
+		if !sync.sema_wait_with_timeout(&p.held, 10 * time.Second) || sync.atomic_load(&p.finished) {
+			break
+		}
+		conn.handshake = true
+		server_handshake_release(conn)
+	}
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 10 * time.Second), "the accept task ended")
+	assert(wait_idle(&p.r) == nil)
+	signal_release(&conn.signal)
+	signal_detach(p.s._signal)
+	signal_release(&p.s._signal)
+	testing.expectf(t, !p.bad, "a hold returned %v", p.result)
+	testing.expectf(t, p.early == 1, "no hold of %d was ended by its release before the timer", p.holds)
+}
+
+// A socket server_admit held (the cap filled after server_handshake_room
+// found room) stays parked while the cap is full: server_accept takes nothing
+// from the listen queue. Once a slot is free the parked socket is admitted
+// before the queued client. The probe refuses each connection's allocation,
+// so each admitted socket counts one allocation and is closed.
+@(test)
+server_admits_a_parked_socket_first_once_a_slot_is_free :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	Probe :: struct {
+		r:            Runtime,
+		task:         Task,
+		s:            Server,
+		probe:        Server_Admit_Probe,
+		first, again: Resume_Result,
+		after_first:  int,
+		parked_first: bool,
+		after_again:  int,
+		parked_again: bool,
+		done:         sync.Sema,
+	}
+	p := new(Probe)
+	defer free(p)
+	assert(init(&p.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&p.r)
+	p.s._runtime = &p.r
+	p.s._allocator = {procedure = server_admit_probe, data = &p.probe}
+	p.s._max = 16
+	p.s._config.tls = Accept_TLS_Config{}
+	p.s._config.max_handshakes = 1
+	p.s._handshakes = 1
+	parked, parked_client, ok := server_accepted(t)
+	if !ok {
+		return
+	}
+	defer net.close(parked_client)
+	p.s._parked = parked
+	p.s._parked_on = true
+	p.task = {
+		data = p,
+		resume = proc(data: rawptr) -> Resume_Result {
+			p := cast(^Probe)data
+			p.first = server_accept(&p.s)
+			p.after_first = p.probe.allocs
+			p.parked_first = p.s._parked_on
+			sync.lock(&p.s._mutex)
+			p.s._handshakes = 0
+			sync.unlock(&p.s._mutex)
+			p.again = server_accept(&p.s)
+			p.after_again = p.probe.allocs
+			p.parked_again = p.s._parked_on
+			_ = close(p.s._listener)
+			return .Done
+		},
+		on_done = proc(data: rawptr) {sync.sema_post(&(cast(^Probe)data).done)},
+	}
+	assert(register(&p.r, &p.task) == nil)
+	listener, error := listen(&p.r, &p.task, {net.IP4_Loopback, 0}, backlog = 4)
+	if !testing.expect_value(t, error, nil) {
+		return
+	}
+	p.s._listener = listener
+	endpoint, bound := bound_endpoint(listener)
+	if !testing.expect_value(t, bound, nil) {
+		return
+	}
+	client, dial_error := net.dial_tcp(endpoint)
+	if !testing.expectf(t, dial_error == nil, "dial: %v", dial_error) {
+		return
+	}
+	defer net.close(client)
+	native := p.r.reactors[listener._worker].slots[int(u32(listener._token)) - 1].socket
+	queued := 0
+	for start := time.tick_now(); time.tick_since(start) < 10 * time.Second; {
+		queued = server_test_listen_queued(native)
+		if queued >= 1 {
+			break
+		}
+		time.sleep(time.Millisecond)
+	}
+	if !testing.expect_value(t, queued, 1) {
+		return
+	}
+	assert(wake(&p.r, &p.task) && start(&p.r) == nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&p.done, 10 * time.Second), "the accept task ended")
+	assert(wait_idle(&p.r) == nil)
+	testing.expect_value(t, p.first, Resume_Result.Waiting)
+	testing.expect_value(t, p.after_first, 0)
+	testing.expect(t, p.parked_first, "the parked socket stays parked while the cap is full")
+	testing.expect_value(t, p.again, Resume_Result.Waiting)
+	testing.expect_value(t, p.after_again, 2)
+	testing.expect(t, !p.parked_again, "the parked socket was admitted")
 }
 
 // memory_limit zero does not shed and does not refuse. At 95% an idle

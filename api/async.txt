@@ -3904,13 +3904,15 @@ internal	scope_tree_share_connection	alias	budget.scope_tree_share_connection
 internal	scope_tree_share_connection	target	proc(t: ^Scope_Tree, connection: Scope) -> Scope_Error
 internal	server_accept	proc	proc(s: ^Server) -> Resume_Result
 internal	server_accept_action	proc	proc(error: Error, accepted: bool) -> Server_Accept_Action
+internal	server_accept_hold	proc	proc(s: ^Server) -> Resume_Result
 internal	server_accounted_bytes	proc	proc(s: ^Server) -> i64
-internal	server_admit	proc	proc(s: ^Server, socket: net.TCP_Socket)
+internal	server_admit	proc	proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool)
 internal	server_alpn	proc	proc(protocols: bit_set[Protocol]) -> (alpn: [2]string, count: int)
 internal	server_answer_fill	proc	proc(r: ^Server_Request, x: ^Exchange_Body, status: int, body: []u8, headers: []HTTP_Header) -> Error
 internal	server_answer_release	proc	proc(rec: ^Server_Request)
 internal	server_call	proc	proc(s: ^Server, rec: ^Server_Request) -> Resume_Result
 internal	server_choose	proc	proc(protocols: bit_set[Protocol], secure: bool, negotiated: string) -> Protocol
+internal	server_close_parked	proc	proc(s: ^Server)
 internal	server_combine	proc	proc(a, b: Resume_Result) -> Resume_Result
 internal	server_config_resolve	proc	proc(r: ^Runtime, config: Server_Config) -> (Server_Config, bool)
 internal	server_connection_cancel	proc	proc(data: rawptr) -> Resume_Result

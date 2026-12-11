@@ -126,7 +126,11 @@ Server_Config :: struct {
 	// counted from the first time it found no complete TLS record to read,
 	// and is still waiting: that connection is closed and the newcomer takes
 	// its slot. Time a connection spends queued behind busy workers is never
-	// counted against its client. Zero is SERVER_DEFAULT_HANDSHAKES.
+	// counted against its client. A client that sent a complete TLS record and
+	// then stalls is never evicted: it holds its slot, and with the cap full
+	// it holds the accept, until tls.handshake_timeout
+	// (ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT, 10 s from accept) ends it. Lowering
+	// handshake_timeout bounds that. Zero is SERVER_DEFAULT_HANDSHAKES.
 	// SERVER_HANDSHAKES_OFF turns the cap off; any other negative value is
 	// .Invalid_Config. Cleartext is not counted: it has no handshake. An
 	// established connection does not hold a slot. HTTP/3's own table still
@@ -302,9 +306,14 @@ Server :: struct {
 	// handshakes share it. Under _mutex.
 	_handshakes:  int,
 	// The accept task stopped accepting at the handshake cap
-	// (server_handshake_room): the next slot given back wakes it. Under
-	// _mutex.
+	// (server_handshake_room, server_admit): the next slot given back wakes
+	// it. Under _mutex.
 	_held:        bool,
+	// A socket accepted after server_handshake_room found room that was gone
+	// by server_admit (_parked_on): kept, not closed, and admitted before any
+	// other once a slot is given back. Accept task only.
+	_parked:      net.TCP_Socket,
+	_parked_on:   bool,
 	// The handlers' encoders (max_encoders), handed out by
 	// request_coding_limit.
 	_coding:      Coding_Limit,
@@ -778,6 +787,8 @@ server_cancel :: proc(s: ^Server) -> Resume_Result {
 			_ = close(s._listener)
 			s._listening = false
 		}
+
+		server_close_parked(s)
 	}
 
 	// The HTTP/3 listener waits for its listeners on other workers; the last
@@ -1884,17 +1895,16 @@ server_accept :: proc(s: ^Server) -> Resume_Result {
 	}
 
 	for _ in 0 ..< SERVER_ACCEPT_BATCH {
-		if !server_handshake_room(s) {
-			// The newcomers wait in the listen queue, as actix holds its
-			// accept loop while its workers are at their TLS cap: closing
-			// one would fail a client the server could serve a moment later.
-			again := deadline_after(s._runtime, SERVER_ACCEPT_RETRY)
-
-			if sleep_until_earlier(s._runtime, again) == .Pending {
-				return .Waiting
+		if s._parked_on {
+			if server_admit(s, s._parked) {
+				return server_accept_hold(s)
 			}
 
-			return .Yield
+			s._parked_on = false
+		}
+
+		if !server_handshake_room(s) {
+			return server_accept_hold(s)
 		}
 
 		socket, error := accept(s._listener)
@@ -1902,7 +1912,13 @@ server_accept :: proc(s: ^Server) -> Resume_Result {
 		switch error {
 		case nil:
 			s._accepted = true
-			server_admit(s, socket)
+			if server_admit(s, socket) {
+				s._parked = socket
+				s._parked_on = true
+
+				return server_accept_hold(s)
+			}
+
 			continue
 		case .Pending:
 			return .Waiting
@@ -1915,6 +1931,7 @@ server_accept :: proc(s: ^Server) -> Resume_Result {
 		case .Fatal:
 			_ = close(s._listener)
 			s._listening = false
+			server_close_parked(s)
 			if s._failure == nil {
 				s._failure = error_from_runtime(error)
 			}
@@ -1933,6 +1950,29 @@ server_accept :: proc(s: ^Server) -> Resume_Result {
 	}
 
 	return .Yield
+}
+
+// The accept task stops accepting at the handshake cap. Newcomers wait in the
+// listen queue, as actix holds its accept loop while its workers are at their
+// TLS cap: closing one would fail a client the server could serve a moment
+// later. A slot given back wakes the task; SERVER_ACCEPT_RETRY bounds the wait
+// for a handshake to become evictable.
+server_accept_hold :: proc(s: ^Server) -> Resume_Result {
+	again := deadline_after(s._runtime, SERVER_ACCEPT_RETRY)
+
+	if sleep_until_earlier(s._runtime, again) == .Pending {
+		return .Waiting
+	}
+
+	return .Yield
+}
+
+// Closes the socket the accept task parked, once it stops accepting for good.
+server_close_parked :: proc(s: ^Server) {
+	if s._parked_on {
+		net.close(s._parked)
+		s._parked_on = false
+	}
 }
 
 // What an accepted TCP socket asks for as its send buffer, before adopt.
@@ -2109,8 +2149,10 @@ server_h3_handshake_release :: proc(user: rawptr) {
 // a slot is free, or a handshake waiting on its client can be evicted
 // (server_handshake_victim). Without either the accept task stops accepting
 // until a slot is given back, which wakes it, or SERVER_ACCEPT_RETRY passes,
-// after which it looks for a victim again. Only the accept task takes slots,
-// so the room it finds is still there when server_admit runs.
+// after which it looks for a victim again. The answer can be stale by the
+// time server_admit runs: an HTTP/3 listener on another worker may take the
+// last slot, and the victim may wake or receive its ClientHello. server_admit
+// then holds the socket instead of closing it.
 server_handshake_room :: proc(s: ^Server) -> bool {
 	_, secure := s._config.tls.?
 	cap := s._config.max_handshakes
@@ -2208,11 +2250,12 @@ server_handshake_evict :: proc(s: ^Server, victim: ^Server_Connection) {
 }
 
 // Gives an accepted socket a connection task, or closes it when the server is
-// full, its peer's address has max_connections_per_address already, its TLS
-// handshake would pass max_handshakes, or the task cannot be made. The accept
-// loop takes no socket at the handshake cap (server_handshake_room), so the
-// last case is for a caller that skipped that check.
-server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
+// full, its peer's address has max_connections_per_address already, or the
+// task cannot be made. held: its TLS handshake would pass max_handshakes with
+// no handshake to evict, so the socket is left open for the caller to admit
+// again once a slot is given back, and the next slot given back wakes the
+// accept task.
+server_admit :: proc(s: ^Server, socket: net.TCP_Socket) -> (held: bool) {
 	per_address := s._config.max_connections_per_address
 	peer: net.Address
 	if per_address > 0 {
@@ -2263,7 +2306,8 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 				server_handshake_evict(s, victim)
 				handshake = true
 			} else {
-				full = true
+				s._held = true
+				held = true
 			}
 
 		} else {
@@ -2273,6 +2317,10 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 	}
 
 	sync.unlock(&s._mutex)
+	if held {
+		return true
+	}
+
 	if full {
 		net.close(socket)
 		return
@@ -2345,6 +2393,8 @@ server_admit :: proc(s: ^Server, socket: net.TCP_Socket) {
 	}
 
 	_ = wake(s._runtime, &conn.task)
+
+	return
 }
 
 // The accept task saw the shutdown (or lost its listener): it stops
@@ -2360,6 +2410,7 @@ server_drain :: proc(s: ^Server) {
 		s._listening = false
 	}
 
+	server_close_parked(s)
 	if s._h3_on {
 		h3_server_shutdown(&s._h3, s._stop)
 	}
@@ -2395,6 +2446,7 @@ server_release :: proc(s: ^Server) {
 		s._listening = false
 	}
 
+	server_close_parked(s)
 	if s._h3_on {
 		h3_server_destroy(&s._h3)
 		s._h3_on = false
