@@ -1024,10 +1024,17 @@ stream_frame_put :: proc(
 	f: ^Packet_Stream_Frame,
 ) -> (int, bool) {
 	b := &c.bufs[f.slot]
-	payload: [CONNECTION_MAX_DATAGRAM]u8 = ---
-	win_read(c, b, .Send, b.send_base + u64(f.off), payload[:f.n])
+	offset := b.send_base + u64(f.off)
+	start, ok := encode_stream_header(frame, at, b.id, offset, f.n, f.fin)
 
-	return encode_stream(frame, at, b.id, b.send_base + u64(f.off), payload[:f.n], f.fin)
+	if !ok {
+		return start, false
+	}
+
+	// The data is read from the stream's window straight into the frame.
+	win_read(c, b, .Send, offset, frame[start:start + f.n])
+
+	return start + f.n, true
 }
 
 send_path_response :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
@@ -2374,6 +2381,26 @@ encode_stream :: proc(
 	data: []u8,
 	fin: bool,
 ) -> (int, bool) {
+	at, ok := encode_stream_header(dst, start, id, offset, len(data), fin)
+
+	if !ok {
+		return at, false
+	}
+
+	copy(dst[at:], data)
+	return at + len(data), true
+}
+
+// A STREAM frame's header for n bytes of data, which the caller writes at the
+// returned position: dst must have room for them.
+encode_stream_header :: proc(
+	dst: []u8,
+	start: int,
+	id,
+	offset: u64,
+	n: int,
+	fin: bool,
+) -> (int, bool) {
 	at := start
 
 	if at >= len(dst) {
@@ -2398,13 +2425,12 @@ encode_stream :: proc(
 		return at, false
 	}
 
-	at, ok = put_varint(dst, at, u64(len(data)))
-	if !ok || at > len(dst) - len(data) {
+	at, ok = put_varint(dst, at, u64(n))
+	if !ok || at > len(dst) - n {
 		return at, false
 	}
 
-	copy(dst[at:], data)
-	return at + len(data), true
+	return at, true
 }
 
 encode_reset :: proc(dst: []u8, start: int, id, final_size: u64, code: u64 = 0) -> (int, bool) {

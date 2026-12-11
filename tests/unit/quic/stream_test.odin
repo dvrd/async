@@ -1184,3 +1184,25 @@ parsed_walk_reads_past_a_full_list_in_place :: proc(t: ^testing.T) {
 	testing.expect_value(t, parsed.retire_id_n, listed)
 	testing.expect_value(t, parsed.retire_ids[0], u64(0))
 }
+
+// A STREAM frame written as its header and then its data in place is the
+// frame encode_stream writes whole; a header with no room for its data is
+// refused.
+@(test)
+encode_stream_header_leaves_room_for_the_data :: proc(t: ^testing.T) {
+	data := [?]u8{1, 2, 3, 4, 5}
+	whole: [64]u8
+	n, ok := encode_stream(whole[:], 2, 8, 1000, data[:], true)
+	testing.expect(t, ok)
+
+	split: [64]u8
+	at, hok := encode_stream_header(split[:], 2, 8, 1000, len(data), true)
+	testing.expect(t, hok)
+	copy(split[at:], data[:])
+	testing.expect_value(t, at + len(data), n)
+	testing.expect(t, string(split[:n]) == string(whole[:n]), "the same frame")
+
+	short: [10]u8
+	_, sok := encode_stream_header(short[:], 0, 8, 1000, 8, false)
+	testing.expect(t, !sok, "no room for the data")
+}
