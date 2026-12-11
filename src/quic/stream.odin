@@ -1734,6 +1734,32 @@ win_missing :: proc(c: ^Connection, b: ^Buf, d: Direction, lo, hi: u64) -> int {
 		return int(last - first + 1)
 	}
 
+	if d == .Send {
+		held_lo, held_hi := win_send_held(c, b)
+		overlap := max(i64(min(last + 1, held_hi)) - i64(max(first, held_lo)), 0)
+		missing := int(i64(last - first + 1) - overlap)
+
+		when ODIN_TEST {
+			assert(missing == win_missing_walk(c, b, d, first, last), "send blocks not contiguous")
+		}
+
+		return missing
+	}
+
+	return win_missing_walk(c, b, d, first, last)
+}
+
+// The send window's blocks, by number: [lo, hi). Writes only append and
+// compaction only frees from the base, so the blocks a stream holds to send
+// are the b.held[.Send] from the one its base is in.
+win_send_held :: proc(c: ^Connection, b: ^Buf) -> (lo, hi: u64) {
+	lo = b.send_base >> c.streams.shift
+
+	return lo, lo + u64(b.held[.Send])
+}
+
+// win_missing, block by block: blocks first through last.
+win_missing_walk :: proc(c: ^Connection, b: ^Buf, d: Direction, first, last: u64) -> int {
 	ring := win_ring(c, b, d)
 	missing := 0
 
@@ -1761,8 +1787,15 @@ win_reserve :: proc(c: ^Connection, b: ^Buf, d: Direction, lo, hi: u64) -> bool 
 	}
 
 	ring := win_ring_claim(c, b, d)
+	from := lo >> p.shift
 
-	for k := lo >> p.shift; k <= (hi - 1) >> p.shift; k += 1 {
+	// The send blocks below the first one missing are all held.
+	if d == .Send {
+		_, held_hi := win_send_held(c, b)
+		from = max(from, held_hi)
+	}
+
+	for k := from; k <= (hi - 1) >> p.shift; k += 1 {
 		slot := win_slot(c, b, d, ring, k)
 
 		if slot < 0 {

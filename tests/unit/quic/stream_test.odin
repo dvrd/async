@@ -1210,3 +1210,49 @@ encode_stream_header_leaves_room_for_the_data :: proc(t: ^testing.T) {
 	_, sok := encode_stream_header(short[:], 0, 8, 1000, 8, false)
 	testing.expect(t, !sok, "no room for the data")
 }
+
+// A stream's send blocks are one run from the block its base is in: writes
+// append, compaction frees from the base. win_missing counts what a range
+// needs beyond that run without walking it (a test build checks it against
+// the walk), through writes, compaction and a reset.
+@(test)
+send_blocks_are_one_run_from_the_base :: proc(t: ^testing.T) {
+	c := new(Connection)
+	defer free(c)
+	windows := Stream_Windows {
+		send      = 8 * POOL_BLOCK,
+		recv      = 4096,
+		send_pool = 8 * POOL_BLOCK,
+		recv_pool = 4096,
+		allocator = context.allocator,
+	}
+	testing.expect_value(t, pool_setup(c, windows, 1 << 20), Connection_Error.None)
+	defer pool_release(c)
+	block := u64(POOL_BLOCK)
+	b := &c.bufs[2]
+	b.used = true
+	b.send_base = 3 * block + 100
+
+	testing.expect_value(t, win_missing(c, b, .Send, b.send_base, b.send_base + 2 * block), 3)
+	testing.expect(t, win_reserve(c, b, .Send, b.send_base, b.send_base + 2 * block))
+	testing.expect_value(t, b.held[.Send], 3)
+	lo, hi := win_send_held(c, b)
+	testing.expect(t, lo == 3 && hi == 6, "blocks 3, 4 and 5")
+
+	// The next write needs only the blocks past the run.
+	testing.expect_value(t, win_missing(c, b, .Send, b.send_base + block, b.send_base + 4 * block), 2)
+	testing.expect(t, win_reserve(c, b, .Send, b.send_base + block, b.send_base + 4 * block))
+	testing.expect_value(t, b.held[.Send], 5)
+
+	// Compaction frees the run's first blocks; the run starts at the new base.
+	to := b.send_base + 2 * block
+	win_advance(c, b, .Send, to)
+	b.send_base = to
+	testing.expect_value(t, b.held[.Send], 3)
+	lo, hi = win_send_held(c, b)
+	testing.expect(t, lo == 5 && hi == 8, "blocks 5, 6 and 7")
+	testing.expect_value(t, win_missing(c, b, .Send, to, to + 3 * block), 1)
+
+	win_clear(c, b, .Send)
+	testing.expect_value(t, win_missing(c, b, .Send, to, to + block), 2)
+}
