@@ -1390,7 +1390,7 @@ h1_head_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 			c._head = deadline_after(c._runtime, c._config.head_timeout)
 		}
 
-		return h1_server_wait(c, true, false, h1_head_deadline(c, idle)), false
+		return h1_server_wait_step(c, true, false, h1_head_deadline(c, idle))
 	case .Deadline_Exceeded:
 		if idle {
 			// An idle connection that times out has no request to answer.
@@ -1715,7 +1715,7 @@ h1_request_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 		deadline = c._deadline
 	}
 
-	return h1_server_wait(c, c._want_read || h1_peer_watched(c), write, deadline), false
+	return h1_server_wait_step(c, c._want_read || h1_peer_watched(c), write, deadline)
 }
 
 // Whether the connection watches the peer while the handler holds a request:
@@ -1806,7 +1806,7 @@ h1_final_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 
 			deadline := h1_transfer_wait(c, &c._write, h1_transfer_rate(c, c._write_rate))
 
-			return h1_server_wait(c, false, true, deadline), false
+			return h1_server_wait_step(c, false, true, deadline)
 		}
 
 		return h1_server_fail(c, error), false
@@ -2029,7 +2029,7 @@ h1_drain_step :: proc(c: ^H1_Server) -> (result: Resume_Result, more: bool) {
 	case .Pending:
 		deadline := h1_transfer_wait(c, &c._read, h1_transfer_rate(c, c._read_rate))
 
-		return h1_server_wait(c, true, false, deadline), false
+		return h1_server_wait_step(c, true, false, deadline)
 	}
 
 	c._error, c._failure = error, failure
@@ -2277,6 +2277,21 @@ h1_body_fail :: proc(
 
 // Arms the Stream's wait, ending it by the shutdown deadline while a request
 // is open. A failure finishes the connection.
+// h1_server_wait as a step's result: when the Stream made progress (a read or
+// write completed, so the operation is to be retried now), the step loop
+// goes on in this resume rather than yielding the task, so a connection
+// yields only for work it still has, and otherwise waits on its socket's
+// readiness. H1_STEP_LIMIT still bounds the resume.
+h1_server_wait_step :: proc(
+	c: ^H1_Server,
+	read, write: bool,
+	deadline: Deadline,
+) -> (Resume_Result, bool) {
+	result := h1_server_wait(c, read, write, deadline)
+
+	return result, result == .Yield
+}
+
 h1_server_wait :: proc(c: ^H1_Server, read, write: bool, deadline: Deadline) -> Resume_Result {
 	deadline := deadline
 

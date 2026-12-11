@@ -140,6 +140,8 @@ Fixture :: struct {
 	kept:        [4][]u8,
 	kept_allocator: [4]mem.Allocator,
 	cancel_done: bool,
+	// The connection task's resumes while serving.
+	resumes:     int,
 	finished:    sync.Sema,
 }
 
@@ -385,6 +387,7 @@ fixture_resume :: proc(data: rawptr) -> Resume_Result {
 		f.step = .Serve
 		fallthrough
 	case .Serve:
+		sync.atomic_add(&f.resumes, 1)
 		result := h1_server_resume(&f.conn)
 		if result != .Done {
 			return result
@@ -3154,4 +3157,34 @@ h1_server_standalone_idle_connection_keeps_no_spare_block :: proc(t: ^testing.T)
 
 block_pool_out_for_test :: proc(pool: ^budget.Block_Pool) -> int {
 	return budget.block_pool_out(pool)
+}
+
+// A kept-alive connection whose client pauses between requests waits on its
+// socket's readiness: it is not resumed while the client sends nothing, and
+// the next request wakes it. A burst of pipelined requests is served whole.
+@(test)
+h1_server_waits_on_readiness_between_requests_and_serves_a_burst :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	@(static) fixture: ^Fixture
+	fixture = new(Fixture, runtime.heap_allocator())
+	defer free(fixture, runtime.heap_allocator())
+	fixture.status, fixture.length, fixture.body = 200, -2, "hello"
+	with_server(t, fixture, proc(t: ^testing.T, client: net.TCP_Socket) {
+		request := "GET /a HTTP/1.1\r\nHost: a\r\n\r\n"
+		answer := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+		send_all(client, request)
+		expect_bytes(t, client, answer)
+		time.sleep(50 * time.Millisecond)
+		before := sync.atomic_load(&fixture.resumes)
+		time.sleep(300 * time.Millisecond)
+		// Asleep on readiness: no resume while the client says nothing.
+		testing.expect_value(t, sync.atomic_load(&fixture.resumes), before)
+		send_all(client, request)
+		expect_bytes(t, client, answer)
+		// A burst of pipelined requests in one write.
+		burst := strings.repeat(request, 3, context.temp_allocator)
+		send_all(client, burst)
+		for _ in 0 ..< 3 do expect_bytes(t, client, answer)
+	})
+	testing.expect_value(t, fixture.requests, 5)
 }

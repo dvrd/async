@@ -3400,6 +3400,7 @@ internal	h1_server_stop	proc	proc(c: ^H1_Server) -> Deadline
 internal	h1_server_task	proc	proc(c: ^H1_Server) -> ^Task
 internal	h1_server_valid	proc	proc(c: ^H1_Server) -> bool
 internal	h1_server_wait	proc	proc(c: ^H1_Server, read, write: bool, deadline: Deadline) -> Resume_Result
+internal	h1_server_wait_step	proc	proc(c: ^H1_Server, read, write: bool, deadline: Deadline) -> (Resume_Result, bool)
 internal	h1_staging_open	proc	proc(c: ^H1_Server) -> Error
 internal	h1_transfer_begin	proc	proc(t: ^H1_Transfer, stall: time.Duration)
 internal	h1_transfer_expired	proc	proc(t: ^H1_Transfer, rate: i64) -> bool
