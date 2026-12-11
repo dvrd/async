@@ -843,7 +843,12 @@ request_protocol :: proc(r: ^Server_Request) -> Protocol {
 	return .HTTP1
 }
 
-// The request method, such as "GET".
+// The request's strings (method, authority, path, upgrade, header names and
+// values, trailers) borrow the request's storage: they are valid until the
+// request ends (request_closed, or the handler's .Done for an answer it
+// owns). Clone what must outlive the request.
+
+// The request method, such as "GET". Valid until the request ends.
 request_method :: proc(r: ^Server_Request) -> string {
 	if r == nil {
 		return ""
@@ -881,6 +886,7 @@ request_scheme :: proc(r: ^Server_Request) -> string {
 
 // The authority: HTTP/1.1's Host (or an absolute-form target's), HTTP/2's and
 // HTTP/3's :authority (HTTP/2's Host when the request carried no :authority).
+// Valid until the request ends.
 request_authority :: proc(r: ^Server_Request) -> string {
 	if r == nil {
 		return ""
@@ -900,7 +906,8 @@ request_authority :: proc(r: ^Server_Request) -> string {
 
 // The request target's path and query as received: HTTP/1.1's origin-form
 // (an absolute-form target's path and query, "/" when it has none, its
-// authority going to request_authority), HTTP/2's and HTTP/3's :path.
+// authority going to request_authority), HTTP/2's and HTTP/3's :path. Valid
+// until the request ends.
 request_path :: proc(r: ^Server_Request) -> string {
 	if r == nil {
 		return ""
@@ -983,6 +990,7 @@ request_peer_identity :: proc(r: ^Server_Request) -> Peer_Identity {
 // The value of the first field named name, compared without case. Over
 // HTTP/2 and HTTP/3 the cookie fields a client split arrive as one, joined
 // with "; " as RFC 9113 section 8.2.3 and RFC 9114 section 4.2.1 require.
+// The value is valid until the request ends.
 request_header :: proc(r: ^Server_Request, name: string) -> (string, bool) {
 	for header in server_request_headers(r) {
 		if http_api.ascii_equal_fold(header.name, name) {
@@ -994,7 +1002,8 @@ request_header :: proc(r: ^Server_Request, name: string) -> (string, bool) {
 }
 
 // The request's fields one at a time: iter starts at zero. HTTP/2 and HTTP/3
-// names are lowercase; HTTP/1.1 names are as received.
+// names are lowercase; HTTP/1.1 names are as received. Names and values are
+// valid until the request ends.
 request_headers_next :: proc(r: ^Server_Request, iter: ^int) -> (HTTP_Header, bool) {
 	headers := server_request_headers(r)
 
@@ -1009,7 +1018,8 @@ request_headers_next :: proc(r: ^Server_Request, iter: ^int) -> (HTTP_Header, bo
 }
 
 // The request's trailer fields once they arrived; nil before, without any,
-// and for HTTP/1.1 (chunked trailers are not offered).
+// and for HTTP/1.1 (chunked trailers are not offered). Valid until the
+// request ends.
 request_trailers :: proc(r: ^Server_Request) -> []HTTP_Header {
 	if r == nil {
 		return nil
