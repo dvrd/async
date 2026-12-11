@@ -1852,6 +1852,11 @@ internal	H2_Server_Stream.rate_check	field	Deadline
 internal	H2_Server_Stream.rate_override	field	int
 internal	H2_Server_Stream.response_rate	field	int
 internal	H2_Server_Stream.dirty	field	bool
+internal	H2_Server_Stream.queued	field	bool
+internal	H2_Server_Stream.dirty_next	field	^H2_Server_Stream
+internal	H2_Server_Stream.slot	field	int
+internal	H2_Server_Stream.visited	field	u64
+internal	H2_Server_Stream.server	field	^H2_Server
 internal	H2_Server_Stream.expects_continue	field	bool
 internal	H2_Server_Stream.deferred	field	Deferred
 internal	H2_Server_Stream.deferred_begun	field	bool
@@ -3517,12 +3522,14 @@ internal	h2_server_config_resolve	proc	proc(config: H2_Server_Config) -> (H2_Ser
 internal	h2_server_continue	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Error
 internal	h2_server_copy_request	proc	proc(st: ^H2_Server_Stream, summary: http2.Header_Summary) -> bool
 internal	h2_server_destroy	proc	proc(s: ^H2_Server)
+internal	h2_server_dirty_remove	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_event	proc	proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outcome
 internal	h2_server_failure	proc	proc(s: ^H2_Server) -> Error
 internal	h2_server_find	proc	proc(s: ^H2_Server, handle: http2.Stream_Handle) -> ^H2_Server_Stream
 internal	h2_server_free_spares	proc	proc(s: ^H2_Server)
 internal	h2_server_free_stream	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_has_streams	proc	proc(owner: rawptr) -> bool
+internal	h2_server_mark	proc	proc(st: ^H2_Server_Stream)
 internal	h2_server_next_deadline	proc	proc(s: ^H2_Server) -> Deadline
 internal	h2_server_open	proc	proc(s: ^H2_Server, event: http2.Headers_Event) -> bool
 internal	h2_server_output	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -> bool
@@ -3550,6 +3557,7 @@ internal	h2_server_trailers_oversized	proc	proc(s: ^H2_Server, st: ^H2_Server_St
 internal	h2_server_tunnel_changed	proc	proc(owner: rawptr, state: ^H2_Tunnel_State)
 internal	h2_server_tunnel_closed_step	proc	proc(s: ^H2_Server, st: ^H2_Server_Stream)
 internal	h2_server_tunnel_reason	proc	proc(st: ^H2_Server_Stream)
+internal	h2_server_unmark	proc	proc(s: ^H2_Server) -> ^H2_Server_Stream
 internal	h2_server_valid	proc	proc(s: ^H2_Server) -> bool
 internal	h2_terminal_error	proc	proc(error: http2.Error) -> Error
 internal	h2_tunnel_accept	proc	proc(s: ^H2_Server, id: H2_Stream_Id, status: int, headers: []http.Header, out: ^H2_Tunnel) -> Error

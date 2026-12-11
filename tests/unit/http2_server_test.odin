@@ -327,6 +327,7 @@ h2_server_reports_a_reset_tunnel_as_peer_reset :: proc(t: ^testing.T) {
 	d.tunnels = tunnels[:]
 	d.tunnels_high = len(d.tunnels)
 	st := new(H2_Server_Stream)
+	st.server = s
 	defer free(st)
 	st.handle = {stream_id = 1}
 	requests := [1]^H2_Server_Stream{st}
@@ -367,6 +368,7 @@ h2_server_reports_the_engines_own_reset_by_its_cause :: proc(t: ^testing.T) {
 		reap: [2]http2.Stream_Handle
 		s._driver.reap = reap[:]
 		st := new(H2_Server_Stream)
+		st.server = s
 		defer free(st)
 		st.handle = {stream_id = 1}
 		requests := [1]^H2_Server_Stream{st}
@@ -398,6 +400,7 @@ h2_server_stream_deadline_follows_the_response_phases :: proc(t: ^testing.T) {
 	s._config.response_timeout = time.Second
 	s._config.response_idle_timeout = time.Minute
 	st := new(H2_Server_Stream)
+	st.server = s
 	defer free(st)
 
 	near :: proc(r: ^Runtime, deadline: Deadline, after: time.Duration) -> bool {
@@ -728,6 +731,7 @@ h2_server_local_reset_is_not_a_peer_reset :: proc(t: ^testing.T) {
 		d.tunnels = tunnels
 		d.tunnels_high = len(d.tunnels)
 		st := new(H2_Server_Stream)
+		st.server = s
 		defer free(st)
 		st.tunnel = state
 		st.handle = state.handle
@@ -1186,6 +1190,7 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 		assert(exchange_submit(x, &chunk) == .Accepted)
 		assert(exchange_finish(x) == nil)
 		st := new(H2_Server_Stream, heap)
+		st.server = s
 		st.handle = handles[i]
 		st.exchange = x
 		st.head_sent = true
@@ -1286,6 +1291,7 @@ h2_respond_trailers_names_a_budget_refusal :: proc(t: ^testing.T) {
 		s._self = &s
 		s._driver.task = &p.task
 		st := new(H2_Server_Stream)
+		st.server = &s
 		defer free(st)
 		st.handle = {stream_id = 1}
 		st.request.allocator = budget.allocator(binding)
@@ -1597,6 +1603,7 @@ h2_server_sends_no_data_on_a_head_response :: proc(t: ^testing.T) {
 	assert(exchange_submit(x, &chunk) == .Accepted)
 	assert(exchange_finish(x) == nil)
 	st := new(H2_Server_Stream, heap)
+	st.server = s
 	defer free(st, heap)
 	st.handle = handle
 	st.exchange = x
@@ -1739,6 +1746,7 @@ h2_host_cancelled_case :: proc(t: ^testing.T, failed: bool) {
 			assert(exchange_cancel(x))
 		}
 		st := new(H2_Server_Stream, heap)
+		st.server = s
 		defer free(st, heap)
 		st.handle = handle
 		st.exchange = x
@@ -1974,6 +1982,7 @@ h2_one_init :: proc(o: ^H2_One, block: []u8, ended: bool, settings: []u8 = nil) 
 	o.x = new(Exchange_Body, heap)
 	assert(exchange_init(o.x, .GET, {max_retained_bytes = 1 << 20}, heap) == nil)
 	o.st = new(H2_Server_Stream, heap)
+	o.st.server = s
 	o.st.handle = handle
 	o.st.exchange = o.x
 	o.st.input.end = ended
@@ -2260,7 +2269,7 @@ h2_server_rate_accounts_skip_handler_time :: proc(t: ^testing.T) {
 	for _ in 0 ..< 4 {
 		// 200 ms waited on the client, then a handler call.
 		h2_one_advance(&o, 200 * time.Millisecond)
-		o.st.dirty = true
+		h2_server_mark(o.st)
 		h2_server_run_handlers(o.s)
 		testing.expect(t, h2_server_body_rate(o.s, o.st), "the body's account failed")
 		h2_driver_output_tick(d)
@@ -2301,7 +2310,7 @@ h2_server_handler_deadlines_count_from_the_call :: proc(t: ^testing.T) {
 	defer d.passing, d.clock = false, {}
 	h2_one_advance(&o, time.Second)
 	called := deadline_after(&o.r, time.Second)
-	o.st.dirty = true
+	h2_server_mark(o.st)
 	h2_server_run_handlers(o.s)
 	testing.expectf(t, probe.deadline.at >= called.at, "the deadline came %v early", time.Duration(called.at - probe.deadline.at))
 }
@@ -2355,6 +2364,7 @@ h2_server_release_lowers_the_slots_in_use :: proc(t: ^testing.T) {
 	s._driver.allocator = context.allocator
 	for i in 0 ..< 3 {
 		s._requests[i] = new(H2_Server_Stream)
+		s._requests[i].slot = i
 	}
 	s._high = 3
 	s._requests[1].rate_begun = true
@@ -2500,4 +2510,60 @@ h2_server_body_movable_takes_storage_that_outlives_the_connection :: proc(t: ^te
 	chunk.allocator = {}
 	chunk.release = proc(storage: []u8, user_data: rawptr) {}
 	testing.expect(t, !h2_server_body_movable(&s, &chunk))
+}
+
+// The dirty list keeps the streams in the order they were marked, once each
+// however often they are marked, and lets one go from anywhere on it.
+@(test)
+h2_server_dirty_list_keeps_mark_order :: proc(t: ^testing.T) {
+	s: H2_Server
+	streams: [4]H2_Server_Stream
+	for &st in streams {
+		st.server = &s
+	}
+	h2_server_mark(&streams[2])
+	h2_server_mark(&streams[0])
+	h2_server_mark(&streams[2])
+	h2_server_mark(&streams[1])
+	h2_server_mark(&streams[3])
+	h2_server_dirty_remove(&s, &streams[1])
+	testing.expect(t, !streams[1].queued && streams[1].dirty, "removed, still dirty")
+	h2_server_dirty_remove(&s, &streams[3])
+	order: [dynamic]int
+	defer delete(order)
+	for st := h2_server_unmark(&s); st != nil; st = h2_server_unmark(&s) {
+		append(&order, int(uintptr(st) - uintptr(&streams[0])) / size_of(H2_Server_Stream))
+	}
+	testing.expect_value(t, len(order), 2)
+	testing.expect(t, len(order) == 2 && order[0] == 2 && order[1] == 0, "mark order")
+	testing.expect(t, s._dirty_head == nil && s._dirty_tail == nil, "empty")
+	// A stream taken off is marked again at the end.
+	h2_server_mark(&streams[3])
+	h2_server_mark(&streams[1])
+	testing.expect(t, h2_server_unmark(&s) == &streams[3])
+	testing.expect(t, h2_server_unmark(&s) == &streams[1])
+}
+
+// A handler pass calls only the handlers of marked streams, and one that
+// keeps yielding H2_HANDLER_YIELDS times, then waits for the next pass.
+@(test)
+h2_server_run_handlers_calls_marked_streams_once_a_pass :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], false)
+	defer h2_one_destroy(&o)
+	calls := 0
+	o.s._user = &calls
+	o.s._handler = proc(s: ^H2_Server, request: ^H2_Request, user: rawptr) -> Resume_Result {
+		(cast(^int)user)^ += 1
+		return .Yield
+	}
+	testing.expect(t, !h2_server_run_handlers(o.s), "nothing marked")
+	testing.expect_value(t, calls, 0)
+	h2_server_mark(o.st)
+	testing.expect(t, h2_server_run_handlers(o.s))
+	testing.expect_value(t, calls, H2_HANDLER_YIELDS)
+	testing.expect(t, o.st.queued && o.st.dirty, "marked for the next pass")
+	testing.expect(t, h2_server_run_handlers(o.s))
+	testing.expect_value(t, calls, 2 * H2_HANDLER_YIELDS)
 }

@@ -262,7 +262,14 @@ H2_Server :: struct {
 	// a connection that serves one request after another allocates none.
 	_spare:       [H2_SPARE_STREAMS]^H2_Server_Stream,
 	_spares:      int,
-	_cursor:      int,
+	// The streams h2_server_mark queued for the handlers, first to last, and
+	// the handler passes so far.
+	_dirty_head:  ^H2_Server_Stream,
+	_dirty_tail:  ^H2_Server_Stream,
+	_passes:      u64,
+	// Requests with a Deferred (h2_request_defer), which each handler pass
+	// polls.
+	_deferred:    int,
 	// Where the next output pass starts. A stream whose DATA the send pool
 	// refused keeps it: the chunk a written frame gives back is offered there,
 	// not to the slots at the front, which would take it again. With more
@@ -603,6 +610,7 @@ h2_server_destroy :: proc(s: ^H2_Server) {
 		}
 	}
 
+	s._dirty_head, s._dirty_tail = nil, nil
 	h2_server_free_spares(s)
 	allocator := s._config.allocator
 	h2_driver_destroy(d)
@@ -908,6 +916,7 @@ h2_request_defer :: proc(s: ^H2_Server, id: H2_Stream_Id) -> (Deferred_Producer,
 		}
 
 		st.deferred_begun = true
+		s._deferred += 1
 	}
 
 	return deferred_producer(&st.deferred)
@@ -1104,7 +1113,7 @@ h2_tunnel_accept :: proc(
 	sent := http2.connection_send_headers(&d.engine, st.handle, fields, false)
 
 	if sent == http2.HTTP2_Error.Limit_Exceeded {
-		st.dirty = true
+		h2_server_mark(st)
 		return .Pending
 	}
 
@@ -3032,8 +3041,17 @@ H2_Server_Stream :: struct {
 	// h2_response_min_rate: negative exempts the connection's output rule
 	// while this request is open.
 	response_rate:            int,
-	// Call the handler at the next handler pass.
+	// Call the handler at the next handler pass (h2_server_mark).
 	dirty:                    bool,
+	// On the server's dirty list, in mark order: h2_server_run_handlers
+	// visits only the streams on it. visited is the handler pass that last
+	// called the handler.
+	queued:                   bool,
+	dirty_next:               ^H2_Server_Stream,
+	// Its index in the server's _requests.
+	slot:                     int,
+	visited:                  u64,
+	server:                   ^H2_Server,
 	// The request carries expect: 100-continue and its body has not begun:
 	// the first h2_request_read sends a 100 (Continue) head.
 	expects_continue:         bool,
@@ -3264,7 +3282,7 @@ h2_server_any_request :: proc(s: ^H2_Server) -> bool {
 
 h2_server_tunnel_changed :: proc(owner: rawptr, state: ^H2_Tunnel_State) {
 	st := cast(^H2_Server_Stream)state.owner
-	st.dirty = true
+	h2_server_mark(st)
 }
 
 // The server's engine events (Saba h2_pump_events 337-402).
@@ -3303,7 +3321,8 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 					break
 				}
 
-				st.input.end, st.dirty = true, true
+				st.input.end = true
+				h2_server_mark(st)
 			}
 		case .Response:
 		}
@@ -3321,7 +3340,7 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 
 		h2_input_push(&st.input, value)
 		st.received += i64(value.octets)
-		st.dirty = true
+		h2_server_mark(st)
 		// DATA moves the body for body_timeout only while the handler keeps
 		// up (nothing of it was unread before): DATA into a request whose
 		// handler is not reading is the handler's wait, which its reads end,
@@ -3335,7 +3354,8 @@ h2_server_event :: proc(owner: rawptr, view: http2.Event_View) -> H2_Event_Outco
 		return .Taken
 	case http2.Stream_End_Event:
 		if st := h2_server_find(s, value.stream); st != nil && !st.request.closed {
-			st.input.end, st.dirty = true, true
+			st.input.end = true
+			h2_server_mark(st)
 			st.deadline = h2_server_stream_deadline(s, st)
 		}
 	case http2.Reset_Event:
@@ -3418,6 +3438,7 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 		return false
 	}
 
+	st.server = s
 	st.handle = event.stream
 	st.request.id = { event.stream }
 	st.request.content_length = -1
@@ -3431,7 +3452,7 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 			!event.end_stream &&
 			st.request.protocol == "" &&
 			h2_expects_continue(st.request.headers)
-	st.dirty = true
+	h2_server_mark(st)
 	st.deadline = h2_server_stream_deadline(s, st)
 	if event.oversized {
 		// The head passed limits.header_list_bytes or limits.header_fields
@@ -3454,6 +3475,7 @@ h2_server_open :: proc(s: ^H2_Server, event: http2.Headers_Event) -> bool {
 		h2_server_oversized(s, st)
 	}
 
+	st.slot = slot
 	s._requests[slot] = st
 	s._high = max(s._high, slot + 1)
 	intrinsics.atomic_add_explicit(&s._stats.streams_total, 1, .Relaxed)
@@ -3536,7 +3558,7 @@ h2_server_continue :: proc(s: ^H2_Server, st: ^H2_Server_Stream) -> Error {
 	sent := http2.connection_send_headers(&d.engine, st.handle, fields, false)
 
 	if sent == http2.HTTP2_Error.Limit_Exceeded {
-		st.dirty = true
+		h2_server_mark(st)
 		return .Pending
 	}
 
@@ -3841,7 +3863,7 @@ h2_server_close :: proc(s: ^H2_Server, st: ^H2_Server_Stream, reset: bool) {
 
 	d := &s._driver
 	st.request.closed, st.request.reset = true, reset
-	st.dirty = true
+	h2_server_mark(st)
 	st.exchange = nil
 	st.deadline = {}
 	h2_input_discard(d, &st.input)
@@ -3903,11 +3925,8 @@ h2_server_slots :: proc(s: ^H2_Server) -> []^H2_Server_Stream {
 // Frees a request's resources and its slot (Saba h2_request_release
 // 1497-1524). The handler is not called again.
 h2_server_release :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
-	for &slot in h2_server_slots(s) {
-		if slot == st {
-			slot = nil
-		}
-	}
+	assert(s._requests[st.slot] == st)
+	s._requests[st.slot] = nil
 
 	for s._high > 0 && s._requests[s._high - 1] == nil {
 		s._high -= 1
@@ -3927,6 +3946,7 @@ h2_server_free_stream :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	if st.deferred_begun {
 		deferred_destroy(&st.deferred)
 		st.deferred_begun = false
+		s._deferred -= 1
 	}
 
 	h2_input_discard(d, &st.input)
@@ -3987,12 +4007,54 @@ h2_server_stream_new :: proc(s: ^H2_Server) -> ^H2_Server_Stream {
 	return st
 }
 
-// Calls the handlers of requests that changed (round robin over the slots).
+// Asks for the stream's handler at the next handler pass: the stream joins
+// the end of the server's dirty list unless it waits there already.
+h2_server_mark :: proc(st: ^H2_Server_Stream) {
+	st.dirty = true
+
+	if st.queued {
+		return
+	}
+
+	s := st.server
+	st.queued = true
+	st.dirty_next = nil
+
+	if s._dirty_tail == nil {
+		s._dirty_head = st
+	} else {
+		s._dirty_tail.dirty_next = st
+	}
+
+	s._dirty_tail = st
+}
+
+// Takes the first stream off the dirty list; nil when it is empty.
+h2_server_unmark :: proc(s: ^H2_Server) -> ^H2_Server_Stream {
+	st := s._dirty_head
+
+	if st == nil {
+		return nil
+	}
+
+	s._dirty_head = st.dirty_next
+
+	if s._dirty_head == nil {
+		s._dirty_tail = nil
+	}
+
+	st.queued, st.dirty_next = false, nil
+	return st
+}
+
+// Calls the handlers of requests that changed, in the order they changed
+// (the dirty list), each at most once a pass: a stream marked again after its
+// handler ran in this pass waits for the next one, as one that kept yielding
+// does. A pass costs the streams that changed, not every stream open.
 h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 	progress := false
-	count := s._high
 
-	if count == 0 {
+	if s._high == 0 {
 		return false
 	}
 
@@ -4008,13 +4070,29 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 		h2_server_rate_accounts(s, true)
 	}
 
-	start := s._cursor
-	s._cursor = (s._cursor + 1) % count
+	if s._deferred > 0 {
+		for st in h2_server_slots(s) {
+			if st != nil && st.deferred_begun && deferred_poll(&st.deferred) {
+				h2_server_mark(st)
+			}
+		}
+	}
 
-	for i in 0 ..< count {
-		st := s._requests[(start + i) % count]
+	s._passes += 1
+	pass := s._passes
+	// Streams whose handler already ran in this pass, for the next one.
+	later_head, later_tail: ^H2_Server_Stream
 
-		if st == nil {
+	for st := h2_server_unmark(s); st != nil; st = h2_server_unmark(s) {
+		if st.visited == pass {
+			if later_tail == nil {
+				later_head = st
+			} else {
+				later_tail.dirty_next = st
+			}
+
+			later_tail = st
+			st.queued = true
 			continue
 		}
 
@@ -4027,15 +4105,12 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 			continue
 		}
 
-		if st.deferred_begun && deferred_poll(&st.deferred) {
-			st.dirty = true
-		}
-
 		if !st.dirty {
 			continue
 		}
 
 		st.dirty = false
+		st.visited = pass
 		progress = true
 		if st.request.closed {
 			h2_server_tunnel_closed_step(s, st)
@@ -4059,6 +4134,8 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 					h2_server_close(s, st, true)
 				}
 
+				// h2_server_close marked it again: it leaves the list first.
+				h2_server_dirty_remove(s, st)
 				h2_server_release(s, st)
 				break
 			}
@@ -4068,13 +4145,51 @@ h2_server_run_handlers :: proc(s: ^H2_Server) -> bool {
 			}
 
 			if call == H2_HANDLER_YIELDS - 1 {
-				st.dirty = true
+				h2_server_mark(st)
 				s._driver.yield = true
 			}
 		}
 	}
 
+	if later_head != nil {
+		later_tail.dirty_next = s._dirty_head
+		s._dirty_head = later_head
+
+		if s._dirty_tail == nil {
+			s._dirty_tail = later_tail
+		}
+	}
+
 	return progress
+}
+
+// Takes st off the dirty list wherever it is on it.
+h2_server_dirty_remove :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
+	if !st.queued {
+		return
+	}
+
+	prior: ^H2_Server_Stream
+
+	for at := s._dirty_head; at != nil; at = at.dirty_next {
+		if at == st {
+			if prior == nil {
+				s._dirty_head = at.dirty_next
+			} else {
+				prior.dirty_next = at.dirty_next
+			}
+
+			if s._dirty_tail == at {
+				s._dirty_tail = prior
+			}
+
+			break
+		}
+
+		prior = at
+	}
+
+	st.queued, st.dirty_next = false, nil
 }
 
 // A request closed under a tunnel whose step had not seen the close (a reset,
@@ -4450,7 +4565,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 			// reset the stream (this library's own does).
 			st.offset = 0
 			_ = exchange_release_body(x)
-			st.dirty = true
+			h2_server_mark(st)
 			return true
 		}
 
@@ -4529,12 +4644,12 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 		st.sent += i64(amount)
 		if taken {
 			st.offset = 0
-			st.dirty = true
+			h2_server_mark(st)
 		} else if st.offset == len(body) {
 			st.offset = 0
 			_ = exchange_release_body(x)
 			// Room in the exchange: the handler may submit more.
-			st.dirty = true
+			h2_server_mark(st)
 		}
 
 		if last {
@@ -4550,7 +4665,7 @@ h2_server_output :: proc(s: ^H2_Server, st: ^H2_Server_Stream, refused: ^bool) -
 	} else if have && len(body) == 0 {
 		// An empty chunk carries nothing.
 		_ = exchange_release_body(x)
-		st.dirty = true
+		h2_server_mark(st)
 		return true
 	}
 
@@ -5041,7 +5156,7 @@ h2_server_oversized :: proc(s: ^H2_Server, st: ^H2_Server_Stream) {
 	st.oversized = true
 	st.reason = .Capacity
 	h2_input_discard(d, &st.input)
-	st.dirty = true
+	h2_server_mark(st)
 	if st.head_sent {
 		_ = http2.connection_reset(&d.engine, st.handle, .Cancel)
 		st.reset_sent = true
