@@ -3804,3 +3804,58 @@ conn_full_packet_of_every_stream_is_application_limited :: proc(t: ^testing.T) {
 		testing.expectf(t, p.client.model.app_limited == limited, "%d streams: application-limited %v", streams, p.client.model.app_limited)
 	}
 }
+
+// A PTO that has come due is served even when the pacer's time came first:
+// after a slow turn both are past, connection_timer reports the PTO,
+// pacer_wake declines, and connection_on_timeout counts the PTO and sends its
+// probe before any paced data goes (RFC 9002 section 6.2).
+@(test)
+conn_due_pto_is_served_before_a_paced_release :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 10 * time.Second)
+	p := open_pair(t, wide_limits(), false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+
+	// As much as the stream's send window takes.
+	chunk: [1000]u8
+	written := 0
+	for _ in 0 ..< 256 {
+		wn, we := quic.write(p.client, 0, chunk[:], false)
+		if we != .None {
+			break
+		}
+		written += wn
+	}
+	testing.expect(t, written >= 64000, "data written")
+
+	// Everything the window and the pacer let out is lost.
+	sent := 0
+	for _ in 0 ..< 256 {
+		n, e := post(p, p.client, {drop = true})
+		if e != .None || n == 0 {
+			break
+		}
+		sent += 1
+	}
+	testing.expect(t, sent > 0, "data went out")
+	testing.expect(t, p.client.model.pacer_blocked, "the pacer holds the rest")
+
+	now := us(p.link.now)
+	pto := quic.recovery_loss_detection_timer(&p.client.model, now)
+	pacing, paced := quic.recovery_pacing_timer(&p.client.model)
+	testing.expect(t, pto.armed && paced && pacing < pto.at, "the pacer's time comes first")
+
+	// A slow turn: both have passed.
+	late := pto.at + 1000
+	timer := quic.connection_timer(p.client, late)
+	testing.expect(t, timer.armed && timer.kind != .Pacing, "the PTO is reported")
+	testing.expect_value(t, timer.at, pto.at)
+	testing.expect(t, !quic.pacer_wake(p.client, late), "the pacer declines")
+
+	before := quic.connection_stats(p.client).pto_count
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+	n, te := quic.connection_on_timeout(p.client, late, buf[:])
+	testing.expect_value(t, te, quic.Connection_Error.None)
+	testing.expect(t, n > 0, "a probe is sent")
+	testing.expect_value(t, quic.connection_stats(p.client).pto_count, before + 1)
+}

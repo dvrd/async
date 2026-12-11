@@ -1827,6 +1827,9 @@ win_advance :: proc(c: ^Connection, b: ^Buf, d: Direction, to: u64) {
 
 	steps := (to >> p.shift) - (base >> p.shift)
 
+	// The ring holds blocks base through base + len(ring) - 1 only (win_slot
+	// refuses any other), so a move of len(ring) blocks or more leaves every
+	// held block below to: all of them go, none above to.
 	if steps >= u64(len(ring)) {
 		win_clear(c, b, d)
 		return

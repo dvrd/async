@@ -975,11 +975,11 @@ pacer_wake_disarms_a_due_pacing_timer :: proc(t: ^testing.T) {
 	c.model.pacer_blocked = true
 	c.model.pacer_need = 1200
 
-	pacer_wake(c, 50)
+	testing.expect(t, pacer_wake(c, 50))
 	testing.expect(t, c.model.pacer_blocked, "not due yet")
 	at, armed := recovery_pacing_timer(&c.model)
 	testing.expect(t, armed && at == 51)
-	pacer_wake(c, 51)
+	testing.expect(t, pacer_wake(c, 51))
 	testing.expect(t, !c.model.pacer_blocked, "due: released")
 	_, armed = recovery_pacing_timer(&c.model)
 	testing.expect(t, !armed, "and disarmed")

@@ -810,11 +810,19 @@ cancel :: proc(c: ^Connection) {
 // The pacer's timer is due: the packet it held back may go, and the timer is
 // disarmed until a packet waits for the pacer again. For a caller that pumps
 // next, so the release goes out with whatever else is ready rather than as a
-// datagram of its own (connection_on_timeout).
-pacer_wake :: proc(c: ^Connection, now: i64) {
+// datagram of its own. False, and nothing changed, when a loss or PTO timer
+// is due as well: the caller serves it with connection_on_timeout first.
+pacer_wake :: proc(c: ^Connection, now: i64) -> bool {
+	if due := recovery_loss_detection_timer(&c.model, now, connection_confirmed(c));
+	   due.armed && due.at <= now {
+		return false
+	}
+
 	if at, armed := recovery_pacing_timer(&c.model); armed && now >= at {
 		c.model.pacer_blocked = false
 	}
+
+	return true
 }
 
 connection_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
@@ -836,7 +844,13 @@ connection_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
 
 	got := recovery_loss_detection_timer(&c.model, now, connection_confirmed(c))
 
-	if at, armed := recovery_pacing_timer(&c.model); armed && (!got.armed || at < got.at) {
+	// A loss or PTO timer already due is reported as itself even when the
+	// pacer's time came first: the caller serves it (connection_on_timeout)
+	// before any paced data goes.
+	loss_due := got.armed && got.at <= now
+
+	if at, armed := recovery_pacing_timer(&c.model);
+	   armed && !loss_due && (!got.armed || at < got.at) {
 		got = { armed = true, at = at, kind = .Pacing, space = .Application }
 	}
 
