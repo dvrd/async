@@ -531,25 +531,41 @@ stream_tls_flush :: proc(s: ^Stream) {
 // waits for what it needs itself. On an open TCP Stream with read = write =
 // false only the deadline (and whatever else wakes the task) ends the wait.
 stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error {
+	error, _ := stream_wait_progress(s, read, write, deadline)
+
+	return error
+}
+
+// stream_wait, and whether the Stream made progress the caller can use now:
+// a read or write completed, data is staged, the drive ran work that queued
+// more, or the socket reported the readiness asked for. A nil without
+// progress (a deadline that passed, a cancelled task's sleep, a requested
+// yield) asks the caller to yield, not to retry at once: a caller that
+// retries in the same resume only on progress cannot spin on nothing.
+stream_wait_progress :: proc(
+	s: ^Stream,
+	read, write: bool,
+	deadline: Deadline,
+) -> (Error, bool) {
 	if !stream_valid(s) {
-		return .Not_Initialized
+		return .Not_Initialized, false
 	}
 
 	if error := task_check(s._task); error != nil {
-		return error
+		return error, false
 	}
 
 	if !deadline_valid(s._runtime, deadline) {
-		return General_Error.Invalid_Config
+		return General_Error.Invalid_Config, false
 	}
 
 	if s._yield {
 		s._yield = false
-		return {}
+		return {}, false
 	}
 
 	if stream_quiescent(s) && s._phase != .Open {
-		return {}
+		return {}, false
 	}
 
 	open := s._phase == .Open && !s._handed
@@ -566,21 +582,24 @@ stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error 
 
 	if s._bridge == nil {
 		if open && (read || write) {
-			return error_from_runtime(wait_stream(s._socket, read, write, deadline))
+			// nil: the readiness asked for is recorded; retry the operation.
+			error := error_from_runtime(wait_stream(s._socket, read, write, deadline))
+
+			return error, error == nil
 		}
 
 		if open {
 			// Neither direction on an open TCP Stream: the socket has nothing
 			// to wake the task for, only the deadline does (or the task's own
 			// wakes, such as a Deferred's). As on TLS, not a yield.
-			return stream_sleep(s, wake)
+			return stream_sleep(s, wake), false
 		}
 
 		if s._resume != .Waiting {
-			return {}
+			return {}, false
 		}
 
-		return stream_sleep(s, wake)
+		return stream_sleep(s, wake), false
 	}
 
 	t := s._tls
@@ -588,16 +607,16 @@ stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error 
 	if open && t != nil {
 		if read {
 			if t.staged_at < t.staged_end || t.read_done || t.read_error != nil {
-				return {}
+				return {}, true
 			}
 
 			if error := stream_tls_submit_read(s); error != nil {
-				return error
+				return error, false
 			}
 		}
 
 		if write && (!t.write_started || t.write_done) {
-			return {}
+			return {}, true
 		}
 	}
 
@@ -605,7 +624,7 @@ stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error 
 	result, error := stream_pump(s)
 
 	if error != nil {
-		return error
+		return error, false
 	}
 
 	after := stream_progress(s)
@@ -627,11 +646,15 @@ stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error 
 	}
 
 	if result == .Yield || after != before || s._yield {
+		// A completion, or work the drive ran and queued more of (.Yield: the
+		// next step of a record's chain), is progress; a requested yield
+		// alone is not.
+		progressed := after != before || result == .Yield
 		s._yield = false
-		return {}
+		return {}, progressed
 	}
 
-	return stream_sleep(s, wake)
+	return stream_sleep(s, wake), false
 }
 
 // Closes gracefully. A TLS Stream sends close_notify first. Then the write

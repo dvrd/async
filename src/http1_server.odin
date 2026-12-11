@@ -218,7 +218,10 @@ H1_Request :: struct {
 // exchange pushed back, or the handler waits for something that wakes the
 // task. .Yield: call again in this resume (bounded). .Done: the handler is
 // finished with the request; one that never responded gets a 500 (or the 400,
-// 408 or 413 its body read failed with) and the connection closes.
+// 408 or 413 its body read failed with) and the connection closes. One
+// resume may call it several times as the Stream makes progress, so the
+// task's temp allocator (context.temp_allocator, freed after each resume)
+// may span several of its steps: do not keep what it gave past the call.
 H1_Handler :: #type proc(c: ^H1_Server, request: ^H1_Request, user: rawptr) -> Resume_Result
 
 // A connection taken out of HTTP/1 by a 101: the Stream, and the bytes already
@@ -520,22 +523,16 @@ h1_server_resume :: proc(c: ^H1_Server) -> Resume_Result {
 		return h1_server_fail(c, error)
 	}
 
-	if c._phase == .Request && !(c._handler_done && c._response_done) {
-		// A request whose response was served and whose handler returned
-		// is only draining its unread body: the drain ends at once under a
-		// shutdown (h1_drain_step) and the connection closes, so the
-		// deadline passing is no failure of a request that is done, and an
-		// abort here could reset the socket under a response the client
-		// has not read to its end (RFC 9112 section 9.6).
-		if stop := h1_server_stop(c); stop != {} && deadline_expired(c._runtime, stop) {
+	for _ in 0 ..< H1_STEP_LIMIT {
+		// Checked before every step, since a resume steps on while the
+		// Stream makes progress.
+		if h1_server_stop_passed(c) {
 			// The shutdown deadline passed with the request still open.
 			h1_server_record(c, .Deadline_Exceeded, .Deadline_Failed)
 			h1_server_abort(c)
 			return .Done
 		}
-	}
 
-	for _ in 0 ..< H1_STEP_LIMIT {
 		result: Resume_Result
 		more: bool
 
@@ -2275,24 +2272,36 @@ h1_body_fail :: proc(
 	return error
 }
 
+// Whether the shutdown deadline passed while a request is still open. A
+// request whose response was served and whose handler returned is only
+// draining its unread body: the drain ends at once under a shutdown
+// (h1_drain_step) and the connection closes, so the deadline passing is no
+// failure of a request that is done, and an abort here could reset the
+// socket under a response the client has not read to its end (RFC 9112
+// section 9.6).
+h1_server_stop_passed :: proc(c: ^H1_Server) -> bool {
+	if c._phase != .Request || (c._handler_done && c._response_done) {
+		return false
+	}
+
+	stop := h1_server_stop(c)
+
+	return stop != {} && deadline_expired(c._runtime, stop)
+}
+
 // Arms the Stream's wait, ending it by the shutdown deadline while a request
-// is open. A failure finishes the connection.
-// h1_server_wait as a step's result: when the Stream made progress (a read or
-// write completed, so the operation is to be retried now), the step loop
-// goes on in this resume rather than yielding the task, so a connection
-// yields only for work it still has, and otherwise waits on its socket's
-// readiness. H1_STEP_LIMIT still bounds the resume.
+// is open. A failure finishes the connection. When the Stream made progress
+// (a read or write completed, data staged, readiness recorded) the step loop
+// goes on in this resume (more), rather than yielding the task: a connection
+// yields only for work it still has and otherwise waits on its socket's
+// readiness. A nil without progress (a passed deadline, a cancelled task's
+// sleep) yields once, so the next resume's checks run, as before.
+// H1_STEP_LIMIT bounds the resume.
 h1_server_wait_step :: proc(
 	c: ^H1_Server,
 	read, write: bool,
 	deadline: Deadline,
 ) -> (Resume_Result, bool) {
-	result := h1_server_wait(c, read, write, deadline)
-
-	return result, result == .Yield
-}
-
-h1_server_wait :: proc(c: ^H1_Server, read, write: bool, deadline: Deadline) -> Resume_Result {
 	deadline := deadline
 
 	if c._phase == .Request {
@@ -2301,16 +2310,16 @@ h1_server_wait :: proc(c: ^H1_Server, read, write: bool, deadline: Deadline) -> 
 		}
 	}
 
-	error := stream_wait(c._stream, read, write, deadline)
+	error, progressed := stream_wait_progress(c._stream, read, write, deadline)
 
 	switch error {
 	case nil:
-		return .Yield
+		return .Yield, progressed
 	case .Pending:
-		return .Waiting
+		return .Waiting, false
 	}
 
-	return h1_server_fail(c, error)
+	return h1_server_fail(c, error), false
 }
 
 h1_server_fail :: proc(c: ^H1_Server, error: Error) -> Resume_Result {

@@ -142,6 +142,7 @@ Fixture :: struct {
 	cancel_done: bool,
 	// The connection task's resumes while serving.
 	resumes:     int,
+
 	finished:    sync.Sema,
 }
 
@@ -3187,4 +3188,65 @@ h1_server_waits_on_readiness_between_requests_and_serves_a_burst :: proc(t: ^tes
 		for _ in 0 ..< 3 do expect_bytes(t, client, answer)
 	})
 	testing.expect_value(t, fixture.requests, 5)
+}
+
+// A burst of pipelined requests that arrives in one write is served in one
+// resume: each step's progress (the response written, the next head
+// buffered) goes on in the same resume instead of yielding the task. A
+// regression guard: plain TCP writes complete in the call and a passed
+// deadline is an error there, so TCP never yielded per step; the change is
+// pinned over TLS (h1_over_tls_serves_a_pipelined_burst_in_about_one_resume).
+@(test)
+h1_server_serves_a_pipelined_burst_in_one_resume :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	@(static) fixture: ^Fixture
+	fixture = new(Fixture, runtime.heap_allocator())
+	defer free(fixture, runtime.heap_allocator())
+	fixture.status, fixture.length, fixture.body = 200, -2, "hello"
+	with_server(t, fixture, proc(t: ^testing.T, client: net.TCP_Socket) {
+		request := "GET /a HTTP/1.1\r\nHost: a\r\n\r\n"
+		answer := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
+		send_all(client, request)
+		expect_bytes(t, client, answer)
+		time.sleep(50 * time.Millisecond)
+		before := sync.atomic_load(&fixture.resumes)
+		send_all(client, strings.repeat(request, 8, context.temp_allocator))
+		for _ in 0 ..< 8 do expect_bytes(t, client, answer)
+		time.sleep(50 * time.Millisecond)
+		// The readiness of the burst wakes the task once; at most one more
+		// resume when the socket reports its write side.
+		testing.expectf(t, sync.atomic_load(&fixture.resumes) - before <= 2, "%d resumes", sync.atomic_load(&fixture.resumes) - before)
+	})
+	testing.expect_value(t, fixture.requests, 9)
+}
+
+// A cancelled connection task with a held request finishes promptly: its
+// cancel ends the request, and no resume spins on a sleep the cancel ended.
+// A regression guard: a cancel goes through on_cancel (h1_server_cancel),
+// which steps no request, so it held before stepping on as well; the burn
+// of a wait without progress is pinned over TLS
+// (h1_over_tls_past_the_shutdown_deadline_calls_the_handler_at_most_once_more).
+@(test)
+h1_server_cancelled_with_a_held_request_finishes_without_spinning :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	@(static) fixture: ^Fixture
+	@(static) resumes_at_cancel: int
+	fixture = new(Fixture, runtime.heap_allocator())
+	defer free(fixture, runtime.heap_allocator())
+	fixture.hold, fixture.use_cancel = true, true
+	fixture.config = h1_server_test_far_timeouts({})
+	with_server(t, fixture, proc(t: ^testing.T, client: net.TCP_Socket) {
+		h1_server_test_guard_reads(client)
+		send_all(client, "GET /held HTTP/1.1\r\nHost: a\r\n\r\n")
+		for !sync.atomic_load(&fixture.holding) {
+			time.sleep(time.Millisecond)
+		}
+		resumes_at_cancel = sync.atomic_load(&fixture.resumes)
+		assert(cancel(fixture.r, &fixture.task) == nil)
+		buffer: [16]u8
+		_ = read_to_end(client, buffer[:])
+	})
+	testing.expect(t, fixture.closed_seen)
+	testing.expectf(t, fixture.resumes - resumes_at_cancel <= 4, "%d resumes after the cancel", fixture.resumes - resumes_at_cancel)
+	testing.expect(t, fixture.hold_calls <= 3)
 }

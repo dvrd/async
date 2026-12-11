@@ -261,7 +261,9 @@ Server_Response :: struct {
 // for trailers that arrive once the response head left, HTTP/2 and HTTP/3
 // reset the stream and HTTP/1.1 closes the connection after the response.
 // A handler that was already reading the body sees its reads fail with
-// .Capacity.
+// .Capacity. One resume of the connection may call the handler several
+// times as its Stream makes progress, so context.temp_allocator (freed after
+// each resume) may span several calls: keep nothing it gave past a call.
 Handler :: #type proc(
 	request: ^Server_Request,
 	response: ^Server_Response,
