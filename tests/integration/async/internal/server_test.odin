@@ -420,7 +420,9 @@ server_accept_backs_off_without_accepting_then_resumes :: proc(t: ^testing.T) {
 // its SERVER_ACCEPT_RETRY timer: it resumes before that timer could fire. A
 // test thread slow enough to give the slot back after the timer leaves that
 // sample inconclusive and the hold is tried again; a release that did not
-// wake the task never resumes it early, so every sample would be.
+// wake the task never resumes it early, so every sample would be. The
+// listener is real and its queue empty: a late release that leaves room
+// makes server_accept wait on the listener, and the task then holds again.
 @(test)
 server_wakes_a_held_accept_when_a_slot_is_given_back :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, 60 * time.Second)
@@ -451,23 +453,34 @@ server_wakes_a_held_accept_when_a_slot_is_given_back :: proc(t: ^testing.T) {
 			p := cast(^Probe)data
 			if p.holds > 0 && time.tick_since(p.held_at) < SERVER_ACCEPT_RETRY - time.Millisecond {
 				p.early += 1
+				_ = close(p.s._listener)
 				return .Done
 			}
 			if p.holds == ATTEMPTS {
+				_ = close(p.s._listener)
 				return .Done
 			}
-			sync.lock(&p.s._mutex)
-			p.s._handshakes = 1
-			sync.unlock(&p.s._mutex)
-			p.held_at = time.tick_now()
 			p.holds += 1
-			result := server_accept(&p.s)
-			if result != .Waiting {
-				p.bad, p.result = true, result
-				return .Done
+			for {
+				sync.lock(&p.s._mutex)
+				p.s._handshakes = 1
+				sync.unlock(&p.s._mutex)
+				p.held_at = time.tick_now()
+				result := server_accept(&p.s)
+				if result != .Waiting {
+					p.bad, p.result = true, result
+					_ = close(p.s._listener)
+					return .Done
+				}
+				sync.lock(&p.s._mutex)
+				held := p.s._held
+				sync.unlock(&p.s._mutex)
+				if held {
+					break
+				}
 			}
 			sync.sema_post(&p.held)
-			return result
+			return .Waiting
 		},
 		on_done = proc(data: rawptr) {
 			p := cast(^Probe)data
@@ -486,6 +499,12 @@ server_wakes_a_held_accept_when_a_slot_is_given_back :: proc(t: ^testing.T) {
 	assert(retain_error == nil)
 	conn.signal = retained
 	assert(register(&p.r, &p.task) == nil)
+	listener, listen_error := listen(&p.r, &p.task, {net.IP4_Loopback, 0})
+	if !testing.expect_value(t, listen_error, nil) {
+		return
+	}
+	p.s._listener = listener
+	p.s._listening = true
 	assert(wake(&p.r, &p.task) && start(&p.r) == nil)
 	for _ in 0 ..= ATTEMPTS {
 		if !sync.sema_wait_with_timeout(&p.held, 10 * time.Second) || sync.atomic_load(&p.finished) {
@@ -521,6 +540,9 @@ server_admits_a_parked_socket_first_once_a_slot_is_free :: proc(t: ^testing.T) {
 		parked_first: bool,
 		after_again:  int,
 		parked_again: bool,
+		// At each connection allocation, whether the parked socket was the one
+		// being admitted.
+		order:        [4]bool,
 		done:         sync.Sema,
 	}
 	p := new(Probe)
@@ -528,7 +550,26 @@ server_admits_a_parked_socket_first_once_a_slot_is_free :: proc(t: ^testing.T) {
 	assert(init(&p.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
 	defer destroy(&p.r)
 	p.s._runtime = &p.r
-	p.s._allocator = {procedure = server_admit_probe, data = &p.probe}
+	p.s._allocator = {
+		procedure = proc(
+			data: rawptr,
+			mode: mem.Allocator_Mode,
+			size, alignment: int,
+			old_memory: rawptr,
+			old_size: int,
+			loc := #caller_location,
+		) -> (
+			[]u8,
+			mem.Allocator_Error,
+		) {
+			p := cast(^Probe)data
+			if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && p.probe.allocs < len(p.order) {
+				p.order[p.probe.allocs] = p.s._parked_on
+			}
+			return server_admit_probe(&p.probe, mode, size, alignment, old_memory, old_size, loc)
+		},
+		data      = p,
+	}
 	p.s._max = 16
 	p.s._config.tls = Accept_TLS_Config{}
 	p.s._config.max_handshakes = 1
@@ -594,6 +635,7 @@ server_admits_a_parked_socket_first_once_a_slot_is_free :: proc(t: ^testing.T) {
 	testing.expect_value(t, p.again, Resume_Result.Waiting)
 	testing.expect_value(t, p.after_again, 2)
 	testing.expect(t, !p.parked_again, "the parked socket was admitted")
+	testing.expect(t, p.order[0] && !p.order[1], "the parked socket was admitted before the queued client")
 }
 
 // memory_limit zero does not shed and does not refuse. At 95% an idle

@@ -129,7 +129,8 @@ Server_Config :: struct {
 	// counted against its client. A client that sent a complete TLS record and
 	// then stalls is never evicted: it holds its slot, and with the cap full
 	// it holds the accept, until tls.handshake_timeout
-	// (ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT, 10 s from accept) ends it. Lowering
+	// (ACCEPT_DEFAULT_HANDSHAKE_TIMEOUT, 10 s from when the server starts the
+	// connection, after any wait in the listen queue or parked) ends it. Lowering
 	// handshake_timeout bounds that. Zero is SERVER_DEFAULT_HANDSHAKES.
 	// SERVER_HANDSHAKES_OFF turns the cap off; any other negative value is
 	// .Invalid_Config. Cleartext is not counted: it has no handshake. An
@@ -1924,6 +1925,7 @@ server_accept :: proc(s: ^Server) -> Resume_Result {
 			return .Waiting
 		case .Host_Cancelled, .Handle_Closed:
 			s._listening = false
+			server_close_parked(s)
 			return .Yield
 		}
 
