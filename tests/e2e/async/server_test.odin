@@ -1749,8 +1749,11 @@ server_shutdown_closes_open_websocket_sessions :: proc(t: ^testing.T) {
 		return
 	}
 
+	// A hang guard (UC_GUARD): the HTTP/3 connection's second GOAWAY goes out
+	// one PTO after the first, and a starved peer's RTT samples stretched the
+	// PTO past 13 s with three sanitized suites at once.
 	async.server_shutdown(&app.server, {})
-	retired := sync.sema_wait_with_timeout(&app.done, 15 * time.Second)
+	retired := sync.sema_wait_with_timeout(&app.done, UC_GUARD)
 	testing.expect(t, retired, "the server retired after a shutdown with a zero deadline")
 	if !retired {
 		_ = async.cancel(&r, &app.task)
