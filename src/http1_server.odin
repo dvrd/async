@@ -2372,7 +2372,7 @@ h1_arena_begin :: proc(c: ^H1_Server) -> budget.Error {
 	if c._blocks == nil {
 		config := budget.Block_Pool_Config {
 			block_bytes = REQUEST_BLOCK_BYTES,
-			keep        = 1,
+			keep        = 0,
 			backing     = c._backing,
 		}
 

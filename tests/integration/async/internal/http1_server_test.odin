@@ -3002,8 +3002,8 @@ counting_proc :: proc(
 	return heap.procedure(heap.data, mode, size, alignment, old_memory, old_size, location)
 }
 
-// A kept-alive connection takes its requests' heads from the worker's
-// blocks and opens no Binding for a handler that never asks for
+// A kept-alive connection takes its requests' heads from its worker's pool
+// of blocks and opens no Binding for a handler that never asks for
 // h1_request_allocator: no allocation per request, managed or not.
 @(test)
 h1_server_requests_allocate_nothing_in_the_steady_state :: proc(t: ^testing.T) {
@@ -3020,7 +3020,17 @@ h1_server_requests_allocate_nothing_in_the_steady_state :: proc(t: ^testing.T) {
 
 		f := new(Fixture, runtime.heap_allocator())
 		f.status, f.length, f.body = 200, -2, "hello"
-		f.config = {scope = scope, allocator = {counting_proc, &counting}}
+		// A worker's pool, as the unified Server passes: its spares serve the
+		// requests. (A connection without one frees its block per request.)
+		blocks: budget.Block_Pool
+		pool_config := budget.Block_Pool_Config {
+			block_bytes = REQUEST_BLOCK_BYTES,
+			keep        = REQUEST_BLOCK_KEEP,
+			backing     = {counting_proc, &counting},
+		}
+		assert(budget.block_pool_init(&blocks, pool_config) == .None)
+		defer budget.block_pool_destroy(&blocks)
+		f.config = {scope = scope, allocator = {counting_proc, &counting}, blocks = &blocks}
 		with_server(t, f, proc(t: ^testing.T, client: net.TCP_Socket) {
 			request := "GET /a?q=1 HTTP/1.1\r\nHost: a\r\nAccept: */*\r\nUser-Agent: test\r\n\r\n"
 			answer := "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello"
@@ -3113,4 +3123,35 @@ h1_server_idle_connection_holds_no_request_block :: proc(t: ^testing.T) {
 		testing.expect_value(t, sync.atomic_load(&arena.stats.held_bytes), u64(0))
 	})
 	testing.expect_value(t, fixture.requests, 1)
+}
+
+// A connection begun without H1_Server_Config.blocks keeps a pool of its own,
+// which no scope or gauge counts: it keeps no spare, so an idle connection
+// holds no block there either, after an ordinary request.
+@(test)
+h1_server_standalone_idle_connection_keeps_no_spare_block :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	@(static) fixture: ^Fixture
+	fixture = new(Fixture, runtime.heap_allocator())
+	defer free(fixture, runtime.heap_allocator())
+	fixture.status, fixture.length, fixture.body = 200, -2, "hello"
+	with_server(t, fixture, proc(t: ^testing.T, client: net.TCP_Socket) {
+		send_all(client, "GET /a HTTP/1.1\r\nHost: a\r\nAccept: */*\r\n\r\n")
+		expect_bytes(t, client, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello")
+		pool := &fixture.conn._own_blocks
+		for _ in 0 ..< 200 {
+			if sync.atomic_load(&pool.stats.freed) > 0 do break
+			time.sleep(10 * time.Millisecond)
+		}
+		testing.expect(t, fixture.conn._blocks == pool)
+		testing.expect_value(t, sync.atomic_load(&pool.spares), 0)
+		testing.expect_value(t, block_pool_out_for_test(pool), 0)
+		testing.expect_value(t, sync.atomic_load(&pool.stats.freed), 1)
+		testing.expect_value(t, sync.atomic_load(&fixture.conn._arena.stats.blocks), 0)
+	})
+	testing.expect_value(t, fixture.requests, 1)
+}
+
+block_pool_out_for_test :: proc(pool: ^budget.Block_Pool) -> int {
+	return budget.block_pool_out(pool)
 }
