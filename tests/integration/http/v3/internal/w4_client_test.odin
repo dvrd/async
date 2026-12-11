@@ -845,3 +845,64 @@ w4_client_tunnel_open_given_up_at_once_keeps_the_lane :: proc(t: ^testing.T) {
 		free(f)
 	}
 }
+
+// An exchange that ends before its lane's first handshake flight was
+// answered closes the lane with CONNECTION_CLOSE in an Initial packet (RFC
+// 9000 section 10.2.3), so the server frees the half-open connection at once
+// instead of holding it to its 30 s handshake deadline.
+@(test)
+w4_client_abandoned_handshake_tells_the_server :: proc(t: ^testing.T) {
+	f := new(E2E)
+	defer free(f)
+
+	if !e2e_start(t, f) {
+		return
+	}
+
+	defer e2e_stop(f)
+	pool := new(Pool)
+	defer free(pool)
+	assert(pool_init(pool, {nonblocking = true}, context.allocator) == .None)
+	defer pool_close(pool)
+	roots := f.roots.roots[:f.roots.count]
+	request := Client_Request {
+		method    = "GET",
+		target    = "/fix/300",
+		authority = "synthetic.invalid",
+	}
+	x: Pool_Exchange
+	begun := pool_exchange_begin(pool, &x, e2e_endpoint(f), "synthetic.invalid", request, roots, time.time_add(time.now(), E2E_EXCHANGE_WAIT), false, nil)
+	if !testing.expectf(t, begun == .None, "begin: %v", begun) {
+		return
+	}
+
+	// The server takes the Initial and holds the half-open connection.
+	admitted := false
+	until := time.time_add(time.now(), E2E_EXCHANGE_WAIT)
+	for !admitted && time.diff(time.now(), until) > 0 {
+		sync.lock(&f.lock)
+		admitted = f.listener.admitted > 0
+		sync.unlock(&f.lock)
+		time.sleep(time.Millisecond)
+	}
+	testing.expect(t, admitted, "the server admitted the connection")
+	lane := x.client
+	pool_exchange_end(&x)
+	testing.expect(t, lane.dead, "the lane closed with its exchange")
+
+	// Well under the server's 30 s handshake deadline.
+	freed := false
+	until = time.time_add(time.now(), 10 * time.Second)
+	for !freed && time.diff(time.now(), until) > 0 {
+		sync.lock(&f.lock)
+		freed = true
+		for c in f.listener.peers {
+			if peer := live_of(c); peer != nil && !peer.dead {
+				freed = false
+			}
+		}
+		sync.unlock(&f.lock)
+		time.sleep(2 * time.Millisecond)
+	}
+	testing.expect(t, freed, "the server freed the half-open connection")
+}

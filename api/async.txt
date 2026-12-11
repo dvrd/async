@@ -3669,6 +3669,7 @@ internal	h3_handler_finished	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_handler_started	proc	proc(l: ^H3_Server, rec: ^H3_Record)
 internal	h3_keeper_arm	proc	proc(p: ^H3_Pool, r: ^Runtime)
 internal	h3_keeper_cancel	proc	proc(data: rawptr) -> Resume_Result
+internal	h3_keeper_contended	proc	proc(k: ^H3_Keeper) -> Resume_Result
 internal	h3_keeper_done	proc	proc(data: rawptr)
 internal	h3_keeper_drop_held	proc	proc(p: ^H3_Pool)
 internal	h3_keeper_resume	proc	proc(data: rawptr) -> Resume_Result
@@ -3676,6 +3677,7 @@ internal	h3_keeper_spawn	proc	proc(p: ^H3_Pool, k: ^H3_Keeper, r: ^Runtime, at: 
 internal	h3_keeper_unwatch	proc	proc(k: ^H3_Keeper)
 internal	h3_keeper_watch	proc	proc(k: ^H3_Keeper) -> (ready: bool)
 internal	h3_keeper_watch_close	proc	proc(w: ^H3_Keeper_Watch)
+internal	h3_keeper_watch_drop	proc	proc(w: ^H3_Keeper_Watch) -> (busy: bool)
 internal	h3_lane_fields	proc	proc(c: ^http3.Client, field: proc(c: ^http3.Client, index: int) -> (http3.Field, bool), allocator: mem.Allocator) -> ([]http.Header, []u8, bool)
 internal	h3_listen_config_resolve	proc	proc(config: H3_Server_Config) -> (http3.Live_Config, bool)
 internal	h3_listener_count	proc	proc(settings: H3_Server_Config, runtime: ^Runtime) -> int
@@ -3683,6 +3685,7 @@ internal	h3_on_early	proc	proc(data: rawptr, r: ^http3.Server_Request) -> bool
 internal	h3_on_release	proc	proc(user: rawptr, r: ^http3.Server_Request)
 internal	h3_on_request	proc	proc(user: rawptr, r: ^http3.Server_Request, response: ^http3.Server_Response) -> http3.Response_Status
 internal	h3_pool_config_resolve	proc	proc(config: H3_Pool_Config) -> (H3_Pool_Config, bool)
+internal	h3_pool_unlock	proc	proc(p: ^H3_Pool)
 internal	h3_record_closed	proc	proc(rec: ^H3_Record, reset: bool)
 internal	h3_record_closed_error	proc	proc(rec: ^H3_Record) -> Error
 internal	h3_record_fields	proc	proc(rec: ^H3_Record, headers: []http.Header, content_length: i64, status: int, method: string, with_length: bool) -> Error

@@ -1185,3 +1185,108 @@ h3_tunnel_abandon_resume :: proc(data: rawptr) -> Resume_Result {
 
 	return .Done
 }
+
+// A keeper that finds the pool's lock held sleeps, backing off, instead of
+// returning to its worker at once: a lock held for 200 ms costs a few dozen
+// of its runs, not one per scheduling round.
+@(test)
+h3_pool_keeper_sleeps_while_the_lock_is_held :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 2 * H3_KEEPER_GUARD)
+	server := new(H3_Keeper_Server)
+	defer free(server)
+	port, listening := h3_keeper_server_start(t, server)
+	if !listening {
+		return
+	}
+	defer h3_keeper_server_stop(server)
+
+	site := new(H3_Keeper_Site)
+	defer free(site)
+	h3_keeper_site_start(t, site)
+	defer h3_keeper_site_stop(t, site)
+	if !h3_keeper_site_get(t, site, port) || !h3_keeper_watched(site, port) {
+		return
+	}
+
+	sync.lock(&site.pool._mutex)
+	k := site.pool._keeper
+	before := sync.atomic_load(&k._contended)
+	_ = wake(k._runtime, &k._task)
+	time.sleep(200 * time.Millisecond)
+	runs := sync.atomic_load(&k._contended) - before
+	sync.unlock(&site.pool._mutex)
+	// 50 µs doubling to 5 ms: about 47 runs over 200 ms.
+	testing.expect(t, runs > 0, "the keeper found the lock held")
+	testing.expectf(t, runs < 100, "the keeper ran %d times while the lock was held", runs)
+}
+
+// A lane a timer pass ends gives its watch back in that pass: its duplicate
+// socket, port and io slot go at once, not at the keeper's next pass, which
+// another idle lane's timer may put a second away.
+@(test)
+h3_pool_keeper_drops_the_watch_of_a_lane_its_pass_ended :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 2 * H3_KEEPER_GUARD)
+	servers: [2]^H3_Keeper_Server
+	ports: [2]int
+	for &server, i in servers {
+		server = new(H3_Keeper_Server)
+		listening: bool
+		ports[i], listening = h3_keeper_server_start(t, server)
+		if !listening {
+			return
+		}
+	}
+	defer for server in servers {
+		h3_keeper_server_stop(server)
+		free(server)
+	}
+
+	site := new(H3_Keeper_Site)
+	defer free(site)
+	h3_keeper_site_start(t, site, {max_lanes = 2})
+	defer h3_keeper_site_stop(t, site)
+	if !h3_keeper_site_get(t, site, ports[0]) || !h3_keeper_site_get(t, site, ports[1]) {
+		return
+	}
+	if !h3_keeper_watched(site, ports[0]) || !h3_keeper_watched(site, ports[1]) {
+		return
+	}
+	// The lanes' acknowledgment timers settle: the second lane's next timer
+	// is its idle check, up to a second away.
+	time.sleep(300 * time.Millisecond)
+
+	// The first lane starts its close on a socket that refuses every send,
+	// and the next pass runs on the keeper's timer, with no input.
+	sync.lock(&site.pool._mutex)
+	failing := h3_keeper_lane(site, ports[0])
+	if failing != nil {
+		null := posix.open("/dev/null", {.WRONLY})
+		testing.expect(t, posix.dup2(null, posix.FD(failing.socket)) >= 0, "the lane's socket is replaced")
+		posix.close(null)
+		failing.pending_output.n = 1
+		failing.pending_output.peer = failing.peer
+		failing.shutdown.close_started = true
+	}
+	site.pool._keeper._at = rt.clock_tick()
+	_ = wake(site.pool._keeper._runtime, &site.pool._keeper._task)
+	sync.unlock(&site.pool._mutex)
+	if !testing.expect(t, failing != nil, "the first lane is open") {
+		return
+	}
+
+	failed, watched := false, false
+	start := time.tick_now()
+	for !failed && time.tick_since(start) < H3_KEEPER_GUARD {
+		time.sleep(time.Millisecond)
+		sync.lock(&site.pool._mutex)
+		failed = failing.dead
+		if failed {
+			for &k in site.pool._keeper_records {
+				watched = watched || k._watches[0]._watched
+			}
+		}
+		sync.unlock(&site.pool._mutex)
+	}
+	testing.expect(t, failed, "the lane that cannot send ended")
+	testing.expect(t, !watched, "the pass that ended it dropped its watch")
+}

@@ -173,16 +173,20 @@ client_next_wait :: proc(c: ^Client) -> (wait: time.Duration, armed, write: bool
 }
 
 // Closes a lane whose handshake did not complete, for good: nothing drives it
-// on with what its last request lent it. A lane that sent a request in 0-RTT
-// tells its server (CONNECTION_CLOSE with APPLICATION_ERROR, which RFC 9000
-// section 10.2.3 has a client send before the handshake completes), so the
-// server drops the request instead of answering it into the void.
+// on with what its last request lent it. It tells its server with
+// CONNECTION_CLOSE and APPLICATION_ERROR, which RFC 9000 section 10.2.3 has a
+// client send before its handshake completes: in 0-RTT for a lane that sent
+// a request there, so the server drops the request; in an Initial or
+// Handshake packet otherwise, so the server frees the half-open connection
+// instead of waiting out its handshake deadline.
 client_abandon_handshake :: proc(c: ^Client) {
 	assert(!c.adopted)
 
 	if c.early_started && c.have_socket && !c.dead {
 		client_close_transport(c, CLIENT_APPLICATION_ERROR, "abandoned")
 		_ = udp_flush(c.socket, &c.pending_output)
+	} else if !c.dead {
+		client_send_close(c, CLIENT_APPLICATION_ERROR, 0)
 	}
 
 	client_close(c)
