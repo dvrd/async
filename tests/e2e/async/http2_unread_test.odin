@@ -41,6 +41,8 @@ H2U_State :: struct {
 	read:      [H2U_MAX_UNREAD]int,
 	// /ignore requests answered.
 	ignored:   int,
+	// Requests that closed while their producer was held.
+	abandoned: int,
 }
 
 h2u_state: ^H2U_State
@@ -67,6 +69,14 @@ h2u_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 	req := cast(^H2U_Req)r.user
 	if async.request_closed(r) {
 		if req != nil {
+			// A request that closes while it waits (its client gave up, or
+			// the connection ended) gives its producer back: nothing will
+			// complete it now.
+			if req.index >= 0 && s.waiting[req.index] {
+				async.deferred_producer_release(&s.later[req.index])
+				s.waiting[req.index] = false
+				s.abandoned += 1
+			}
 			free(req, runtime.heap_allocator())
 			r.user = nil
 		}
@@ -96,12 +106,12 @@ h2u_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 		req = new(H2U_Req, runtime.heap_allocator())
 		r.user = req
 		req.index = -1
-		if path == "/later" {
+		if path == "/later" || path == "/abandon" {
 			req.index = s.later_n
 			s.later_n += 1
 		}
 	}
-	later := path == "/later"
+	later := path == "/later" || path == "/abandon"
 	if later && !s.sink_done && !s.released {
 		if !s.waiting[req.index] {
 			producer, error := async.request_defer(r)
@@ -122,6 +132,10 @@ h2u_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 			return .Waiting
 		case .EOF:
 		case:
+			// The read failed (the stream was reset, the connection ended):
+			// the request is done, and its record goes with it.
+			free(req, runtime.heap_allocator())
+			r.user = nil
 			return .Done
 		}
 		break
@@ -188,7 +202,7 @@ h2u_run :: proc(t: ^testing.T, tls: bool, jobs: []UC_Job, state: ^H2U_State) {
 	for &j, i in jobs {
 		// The client of an /ignore request learns of the early answer from a
 		// write (.Peer_Closed): h2u_ignored_case checks the server's side.
-		if j.path == "/ignore" {
+		if j.path == "/ignore" || j.path == "/abandon" {
 			continue
 		}
 		testing.expectf(t, j.error == nil && j.status == 200, "job %d (%s): %v %d (%v)", i, j.path, j.error, j.status, j.failure)
@@ -336,4 +350,24 @@ h2_reads_one_stream_while_others_stay_unread :: proc(t: ^testing.T) {
 		}
 	}
 	h2u_ignored_case(t)
+	h2u_abandoned_case(t)
+}
+
+// A request whose client gives up while its handler holds the request's
+// producer (request_defer) closes: the handler gives the producer back on its
+// closed call, as each producer must be released. Run under the leak
+// sanitizer, a producer kept leaks the Deferred's state.
+h2u_abandoned_case :: proc(t: ^testing.T) {
+	body := ub_fill(1024)
+	defer delete(body, runtime.heap_allocator())
+	state := new(H2U_State, runtime.heap_allocator())
+	defer free(state, runtime.heap_allocator())
+	for tls in ([2]bool{false, true}) {
+		state^ = {body = body}
+		jobs := [1]UC_Job{{method = .POST, path = "/abandon", body = body, timeout = 300 * time.Millisecond}}
+		h2u_run(t, tls, jobs[:], state)
+		uc_free(&UC_Runner{jobs = jobs[:]})
+		testing.expectf(t, jobs[0].error != nil, "tls %v: the abandoned request was answered", tls)
+		testing.expectf(t, state.abandoned == 1, "tls %v: %d requests closed while waiting", tls, state.abandoned)
+	}
 }
