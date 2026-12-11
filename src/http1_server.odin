@@ -266,8 +266,13 @@ H1_Server :: struct {
 	_out_used:      int,
 	_request:       H1_Request,
 	_headers:       []http.Header,
-	// h1_request_allocator's, once opened for the request.
+	// h1_request_allocator's state, under _request_mu: from any thread, so
+	// the first callers race to open it. _request_live while a request is
+	// in progress; the allocator once opened; why opening it was refused.
+	_request_mu:        sync.Mutex,
+	_request_live:      bool,
 	_request_allocator: mem.Allocator,
+	_request_refusal:   budget.Scope_Error,
 	// The requests' storage: cleared when a request ends, its blocks back in
 	// the pool, or, with request_limits, opened on each request's scope and
 	// destroyed with it (_arena_per_request).
@@ -1479,6 +1484,9 @@ h1_request_begin :: proc(c: ^H1_Server, length: int) {
 	}
 
 	c._headers = headers
+	sync.lock(&c._request_mu)
+	c._request_live = true
+	sync.unlock(&c._request_mu)
 	head, status := v1.request_head_decode_framed(raw, headers, true)
 
 	if status == .None && c._config.max_header_value_bytes > 0 {
@@ -2084,9 +2092,19 @@ h1_request_release :: proc(c: ^H1_Server) {
 	// The headers, the path and whatever the handler took from the request's
 	// allocator go with the arena.
 	h1_arena_end(c)
+	// No caller opens the Binding from here on: a late one is refused.
+	sync.lock(&c._request_mu)
+	c._request_live = false
+	c._request_allocator = {}
+	refusal := c._request_refusal
+	c._request_refusal = .None
+	sync.unlock(&c._request_mu)
+	if c._budget_failure == .None {
+		c._budget_failure = refusal
+	}
+
 	budget.scope_tree_close_operation(&c._tree)
 	c._request = {}
-	c._request_allocator = {}
 	c._headers = nil
 	c._framing = .None
 	c._remaining = 0
@@ -2424,9 +2442,18 @@ h1_request_arena :: proc(c: ^H1_Server) -> budget.Scope_Error {
 // too. The Binding is opened on the first call of the request, so a request
 // whose handler never asks costs none. When the budget refuses to open it,
 // the allocator refuses every allocation and the refusal is the
-// connection's budget failure (h1_server_failure). Call it from the
-// handler, on the connection's task.
+// connection's budget failure (h1_server_failure). Safe from any thread
+// while the request is in progress: the first call opens the Binding once,
+// and every caller gets the same allocator. After the request ended it
+// returns an allocator that refuses every allocation, and leaves the
+// connection's scopes alone.
 h1_request_allocator :: proc(c: ^H1_Server) -> mem.Allocator {
+	sync.lock(&c._request_mu)
+	defer sync.unlock(&c._request_mu)
+	if !c._request_live {
+		return h1_refusing_allocator()
+	}
+
 	if c._request_allocator.procedure != nil {
 		return c._request_allocator
 	}
@@ -2446,10 +2473,7 @@ h1_request_allocator :: proc(c: ^H1_Server) -> mem.Allocator {
 	}
 
 	if error != nil {
-		if c._budget_failure == .None {
-			c._budget_failure = error.(budget.Scope_Error) or_else .None
-		}
-
+		c._request_refusal = error.(budget.Scope_Error) or_else .None
 		allocator = h1_refusing_allocator()
 	}
 

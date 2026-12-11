@@ -605,6 +605,7 @@ h1_request_arenas_follow_the_request_limits :: proc(t: ^testing.T) {
 		testing.expect_value(t, c._arena.pool != nil, shared)
 		for _ in 0 ..< 3 {
 			assert(h1_request_arena(&c) == .None)
+			c._request_live = true
 			// The handler's Binding opens on its first request for it.
 			testing.expect_value(t, c._tree.binding._state, nil)
 			request := h1_request_allocator(&c)
@@ -621,7 +622,7 @@ h1_request_arenas_follow_the_request_limits :: proc(t: ^testing.T) {
 			testing.expect(t, view.used.bytes >= u64(REQUEST_BLOCK_BYTES))
 			h1_arena_end(&c)
 			budget.scope_tree_close_operation(&c._tree)
-			c._request_allocator = {}
+			c._request_allocator, c._request_live = {}, false
 			view, _ = budget.snapshot(root)
 			// Either way the block went back to the pool: an idle connection
 			// holds none.
@@ -633,4 +634,84 @@ h1_request_arenas_follow_the_request_limits :: proc(t: ^testing.T) {
 		view, _ := budget.snapshot(root)
 		testing.expect_value(t, view.used.bytes, u64(0))
 	}
+}
+
+H1_Allocator_Racer :: struct {
+	c:      ^H1_Server,
+	start:  ^sync.Sema,
+	result: mem.Allocator,
+}
+
+// Threads racing the first h1_request_allocator call of a request open one
+// Binding between them and all get its allocator, with request_limits or
+// without.
+@(test)
+h1_request_allocator_opens_once_for_racing_threads :: proc(t: ^testing.T) {
+	root, created := budget.create_root({bytes = 1 << 20, streams = 64, jobs = 64})
+	assert(created == .None)
+	defer budget.release_scope(&root)
+	for limits in ([2]Budget_Limits{{}, {bytes = 8192, streams = 1, jobs = 1}}) {
+		c: H1_Server
+		c._config.request_limits = limits
+		c._backing = context.allocator
+		assert(h1_server_open_connection(&c._tree, root, {}) == .None)
+		assert(h1_arena_begin(&c) == nil)
+		for _ in 0 ..< 20 {
+			assert(h1_request_arena(&c) == .None)
+			c._request_live = true
+			start: sync.Sema
+			racers: [16]H1_Allocator_Racer
+			threads: [16]^thread.Thread
+			for &racer, i in racers {
+				racer = {c = &c, start = &start}
+				threads[i] = thread.create_and_start_with_poly_data(&racer, proc(racer: ^H1_Allocator_Racer) {
+					sync.wait(racer.start)
+					racer.result = h1_request_allocator(racer.c)
+				})
+			}
+			for _ in threads do sync.post(&start)
+			for handle in threads {
+				thread.join(handle)
+				thread.destroy(handle)
+			}
+			testing.expect(t, budget.is_managed_allocator(racers[0].result))
+			testing.expect_value(t, racers[0].result.data, rawptr(c._tree.binding._state))
+			for racer in racers do testing.expect(t, racer.result == racers[0].result)
+			testing.expect_value(t, c._request_refusal, budget.Scope_Error.None)
+			h1_arena_end(&c)
+			c._request_live, c._request_allocator = false, {}
+			budget.scope_tree_close_operation(&c._tree)
+		}
+
+		h1_server_free(&c)
+		view, _ := budget.snapshot(root)
+		testing.expect_value(t, view.used.bytes, u64(0))
+	}
+}
+
+// A call that comes after its request ended leaves the connection's scopes
+// alone, so the next request opens its own, and refuses every allocation.
+@(test)
+h1_request_allocator_after_the_request_refuses_and_opens_nothing :: proc(t: ^testing.T) {
+	root, created := budget.create_root({bytes = 1 << 20, streams = 64, jobs = 64})
+	assert(created == .None)
+	defer budget.release_scope(&root)
+	c: H1_Server
+	c._backing = context.allocator
+	assert(h1_server_open_connection(&c._tree, root, {}) == .None)
+	assert(h1_arena_begin(&c) == nil)
+	// No request in progress: the stale caller of a request that ended.
+	stale := h1_request_allocator(&c)
+	testing.expect(t, !budget.managed(c._tree.operation))
+	testing.expect_value(t, c._tree.binding._state, nil)
+	_, refused := mem.alloc(16, allocator = stale)
+	testing.expect_value(t, refused, mem.Allocator_Error.Out_Of_Memory)
+	// The next request opens its Binding as usual.
+	assert(h1_request_arena(&c) == .None)
+	c._request_live = true
+	testing.expect(t, budget.is_managed_allocator(h1_request_allocator(&c)))
+	h1_arena_end(&c)
+	c._request_live, c._request_allocator = false, {}
+	budget.scope_tree_close_operation(&c._tree)
+	h1_server_free(&c)
 }
