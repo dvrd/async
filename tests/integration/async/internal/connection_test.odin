@@ -761,6 +761,10 @@ Readable_Probe :: struct {
 	waited_at, readable_at: time.Tick,
 	write_done_at_readable: bool,
 	write_done, closing, closed: bool,
+	// With take: the first resume after the wait began runs a suspend before
+	// any drive, as a drive whose wait took the readiness does, and it is
+	// done (took).
+	take, took:    bool,
 	finished:      sync.Sema,
 }
 
@@ -799,6 +803,12 @@ readable_probe_resume :: proc(p: rawptr) -> rt.Resume_Result {
 		}
 		s.waited_at = time.tick_now()
 		assert(connection_wait_readable(&s.backend, deadline, readable_probe_done, s) == nil)
+	} else if s.take && !s.took {
+		// Woken by the peer's octet: the socket's readiness is recorded, and
+		// a suspend takes it (its wait reports it), as one does when the
+		// readiness comes after the drive's own check.
+		s.took = true
+		return connection_suspend(&s.backend)
 	}
 	if s.readable && (!s.write || s.write_done) && !s.closing {
 		s.closing = true
@@ -882,6 +892,40 @@ a_readable_wait_wakes_on_input_while_a_write_is_held_back :: proc(t: ^testing.T)
 		received += n
 	}
 	testing.expect_value(t, received, READABLE_HELD_BYTES)
+	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second), "the probe finished")
+	linger_fixture_end(t, f)
+}
+
+// A suspend whose wait takes the socket's readiness while a readability wait
+// is active leaves that wait readable: the next drive ends it, though the edge
+// is gone and no new octet comes. It used to ask for the readiness again and
+// wait for an edge the peer never sent, with the octet in the socket: an
+// HTTP/2 connection over TLS stopped reading until a deadline reset its
+// streams (h2_reads_one_stream_while_others_stay_unread, under load).
+@(test)
+a_readable_wait_ends_when_a_suspend_took_the_readiness :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	f := new(Linger_Fixture)
+	defer free(f)
+	s := new(Readable_Probe)
+	defer free(s)
+	s.take = true
+	readable_fixture(f, s)
+	time.sleep(100 * time.Millisecond)
+	sent, send_error := net.send_tcp(f.peer, transmute([]u8)string("x"))
+	testing.expect(t, send_error == nil && sent == 1, "the peer sent")
+	for _ in 0 ..< 200 {
+		if sync.atomic_load(&s.readable) do break
+		time.sleep(10 * time.Millisecond)
+	}
+	testing.expect(t, sync.atomic_load(&s.took), "a suspend took the readiness")
+	testing.expect(t, sync.atomic_load(&s.readable), "the wait ended though its edge was taken")
+	testing.expect_value(t, s.readable_error, nil)
+	if !sync.atomic_load(&s.readable) {
+		// Before the fix the probe waits on: a second octet, a new edge,
+		// lets it finish.
+		_, _ = net.send_tcp(f.peer, transmute([]u8)string("y"))
+	}
 	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second), "the probe finished")
 	linger_fixture_end(t, f)
 }

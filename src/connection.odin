@@ -98,6 +98,11 @@ Connection_Readable_Wait :: struct {
 	// zero is none.
 	deadline: i64,
 	active:   bool,
+	// A suspend's wait took the socket's readiness while this wait was
+	// active (connection_suspend): the readable edge may be gone with it, so
+	// the next drive ends the wait as readable instead of waiting for an edge
+	// that may never come.
+	taken:    bool,
 }
 
 // Waits, from the drives that follow, until the socket is readable or
@@ -158,7 +163,7 @@ connection_readable_progress :: proc(s: ^Connection_Transport) {
 
 	if expired {
 		error = net.TCP_Recv_Error.Timeout
-	} else {
+	} else if !wait.taken {
 		ready := rt.wait_socket(s._socket, .Read, {})
 
 		if ready == .Pending {
@@ -985,8 +990,15 @@ connection_suspend :: proc(s: ^Connection_Transport) -> rt.Resume_Result {
 
 	if error == nil {
 		// The readiness it consumed may be the read's: the next drive tries
-		// recv again rather than waiting for an edge already taken.
+		// recv again rather than waiting for an edge already taken, and a
+		// readable wait ends as readable (a read that finds nothing waits
+		// again).
 		s._read_parked = false
+
+		if s._readable.active {
+			s._readable.taken = true
+		}
+
 		s._executor.queue_hops += 1
 		return .Yield
 	}
