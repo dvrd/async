@@ -1003,3 +1003,28 @@ pacer_batch_is_capped_by_the_amplification_limit :: proc(t: ^testing.T) {
 	pacer_batch(m, max(int))
 	testing.expect_value(t, m.pacer_need, PACER_BATCH * m.max_datagram_size)
 }
+
+// A path MTU probe waits for the congestion window to have room for it and
+// for a full bucket, a pause of the sender's; then it may go however large
+// it is. Asking changes nothing the pacer holds: other packets never wait
+// for a probe's tokens.
+@(test)
+mtu_probe_waits_for_room_and_a_full_bucket :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.smoothed_rtt = 10 * MICROS
+	m.congestion_window = 120000
+	m.pacer_at = 1000
+	m.pacer_tokens = initial_window(m.max_datagram_size) - 1
+	testing.expect(t, !recovery_mtu_probe_ready(m, 1000, 30000), "the bucket is not full")
+	testing.expect(t, !m.pacer_blocked)
+	testing.expect_value(t, m.pacer_need, 0)
+
+	// A pause refills it: a probe larger than the bucket may go.
+	testing.expect(t, recovery_mtu_probe_ready(m, 1000 + 10 * MICROS, 30000))
+
+	// A window without room for the probe holds it.
+	m.bytes_in_flight = m.congestion_window - 29999
+	testing.expect(t, !recovery_mtu_probe_ready(m, 1000 + 10 * MICROS, 30000))
+}

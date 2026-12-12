@@ -226,3 +226,28 @@ urgent_packets_do_not_wait_for_a_batch :: proc(t: ^testing.T) {
 	testing.expect(t, perr == .None && n == 1200)
 	testing.expect(t, !m.pacer_urgent && !m.pacer_blocked)
 }
+
+// A path MTU probe is not held by the pacer (it goes once the bucket is
+// full, recovery_mtu_probe_ready): larger than the tokens left, it goes and
+// takes them all, so whatever follows it waits for tokens of its own.
+@(test)
+mtu_probe_is_not_paced_and_empties_the_bucket :: proc(t: ^testing.T) {
+	h: Unit_Hold
+	unit_boot(t, &h, .Client)
+	m := &h.m
+	m.congestion_window = 100 * 1200
+	m.smoothed_rtt = 100
+	m.pacer_at = 50
+	m.pacer_tokens = 2000
+	m.max_datagram_size = 3000
+	buf: [3000]u8
+
+	_, err := recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, bytes = 3000})
+	testing.expect_value(t, err, Recovery_Error.Congestion_Limited)
+	m.pacer_blocked = false
+
+	n, perr := recovery_emit(m, 50, buf[:], {space = .Initial, ping = true, bytes = 3000, mtu_probe = true})
+	testing.expect(t, perr == .None && n == 3000)
+	testing.expect_value(t, m.pacer_tokens, 0)
+	testing.expect(t, !m.pacer_blocked)
+}

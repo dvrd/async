@@ -2,6 +2,7 @@ package http3
 
 import "core:crypto"
 import "core:fmt"
+import "core:mem"
 import "core:net"
 import "core:testing"
 import "core:time"
@@ -736,4 +737,85 @@ client_early_permission_allows_safe_methods_only :: proc(t: ^testing.T) {
 	for method in ([]string{"POST", "PUT", "DELETE", "PATCH", "CONNECT", "FOO", "get", ""}) {
 		testing.expectf(t, !client_early_permission(method), "%q is not sent early", method)
 	}
+}
+
+// A datagram larger than PENDING_INLINE that has to wait (a path that
+// carries large datagrams, a socket with no room) waits in a buffer taken
+// then from the owner's allocator, and kept for the next one until
+// pending_release. A connection that never needed it holds none. When the
+// allocator refuses, or none was set, the datagram is lost, as one the
+// socket dropped.
+@(test)
+h3_pending_holds_a_large_datagram_in_a_buffer_taken_when_needed :: proc(t: ^testing.T) {
+	tracker: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracker, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracker)
+	context.allocator = mem.tracking_allocator(&tracker)
+
+	pending := Pending_Datagram {
+		allocator = context.allocator,
+	}
+	small := [?]u8{1, 2, 3}
+	pending.n = len(small)
+	udp_keep_pending(&pending, small[:])
+	testing.expect(t, pending.large == nil, "a small datagram waits inline")
+	testing.expect_value(t, string(pending_datagram(&pending)), string(small[:]))
+
+	large: [PENDING_INLINE + 100]u8
+	for &octet, i in large {
+		octet = u8(i)
+	}
+	pending.n = len(large)
+	udp_keep_pending(&pending, large[:])
+	testing.expect(t, pending.large != nil)
+	testing.expect_value(t, string(pending_datagram(&pending)), string(large[:]))
+	testing.expect_value(t, len(tracker.allocation_map), 1)
+
+	// Kept where it waits: nothing is copied or taken again.
+	udp_keep_pending(&pending, pending_datagram(&pending))
+	testing.expect_value(t, len(tracker.allocation_map), 1)
+
+	pending_release(&pending)
+	pending_release(&pending)
+	testing.expect(t, pending.large == nil)
+	testing.expect_value(t, len(tracker.allocation_map), 0)
+
+	refused := Pending_Datagram {
+		n         = len(large),
+		allocator = {procedure = proc(_: rawptr, _: mem.Allocator_Mode, _, _: int, _: rawptr, _: int, _ := #caller_location) -> ([]byte, mem.Allocator_Error) {
+				return nil, .Out_Of_Memory
+			}},
+	}
+	udp_keep_pending(&refused, large[:])
+	testing.expect_value(t, refused.n, 0)
+	testing.expect(t, refused.large == nil)
+
+	unset := Pending_Datagram {
+		n = len(large),
+	}
+	udp_keep_pending(&unset, large[:])
+	testing.expect_value(t, unset.n, 0)
+}
+
+// A path MTU probe the socket has no room for is lost, not kept to send
+// again: a socket whose buffer is smaller than the probe would never take
+// it, and the connection would wait on it for good. An ordinary datagram
+// waits in pending.
+@(test)
+h3_probe_the_socket_has_no_room_for_is_lost :: proc(t: ^testing.T) {
+	datagram: [2000]u8
+	probe := Pending_Datagram {
+		n         = len(datagram),
+		mtu_probe = true,
+		allocator = context.allocator,
+	}
+	testing.expect(t, udp_sent(&probe, datagram[:], 0, .Would_Block))
+	testing.expect_value(t, probe.n, 0)
+
+	data := Pending_Datagram {
+		n         = len(datagram),
+		allocator = context.allocator,
+	}
+	testing.expect(t, udp_sent(&data, datagram[:], 0, .Would_Block))
+	testing.expect_value(t, data.n, len(datagram))
 }

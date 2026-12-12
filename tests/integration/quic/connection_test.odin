@@ -3491,9 +3491,15 @@ pmtu_drive :: proc(t: ^testing.T, p: ^Pair, rounds: int, silent := false) {
 }
 
 // Opens a pair over a link that carries datagrams of up to mtu bytes, with
-// both sides searching toward 65527.
+// both sides searching toward 65527, their congestion windows and stream
+// windows wide enough for a few datagrams that large.
 pmtu_pair :: proc(t: ^testing.T, mtu: int) -> ^Pair {
-	p := open_pair(t, wide_limits(), false, bulk_windows())
+	windows := quic.Stream_Windows {
+		send      = 4 * quic.CONNECTION_MAX_DATAGRAM,
+		recv      = 4 * quic.CONNECTION_MAX_DATAGRAM,
+		allocator = context.allocator,
+	}
+	p := open_pair(t, wide_limits(), false, windows)
 	settle(t, p)
 	sim.destroy(&p.link)
 	delete(p.payloads)
@@ -3501,7 +3507,29 @@ pmtu_pair :: proc(t: ^testing.T, mtu: int) -> ^Pair {
 	testing.expect_value(t, sim.init(&p.link, p.slots, p.payloads, mtu, p.timers), sim.Error.None)
 	quic.pmtu_configure(p.client, 65527)
 	quic.pmtu_configure(p.server, 65527)
+	p.client.model.congestion_window = 4 * quic.CONNECTION_MAX_DATAGRAM
+	p.server.model.congestion_window = 4 * quic.CONNECTION_MAX_DATAGRAM
 	return p
+}
+
+// A probe is no larger than the congestion window has room for: with the
+// initial window, the first probe is the window's size, not the ceiling.
+@(test)
+conn_pmtu_probe_fits_the_congestion_window :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	p := pmtu_pair(t, quic.CONNECTION_MAX_DATAGRAM)
+	defer close_pair(p)
+	p.client.model.congestion_window = 12000
+	// A sender that paused: its bucket is full.
+	p.client.model.pacer_tokens = quic.initial_window(p.client.model.max_datagram_size)
+	room := p.client.model.congestion_window - p.client.model.bytes_in_flight
+	testing.expect(t, room > quic.K_MIN_INITIAL_DATAGRAM + quic.PMTU_STEP)
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
+	size, e := quic.pump(p.client, us(p.link.now), buf[:])
+	testing.expect_value(t, e, quic.Connection_Error.None)
+	testing.expect(t, quic.output_mtu_probe(p.client), "a probe")
+	testing.expect_value(t, size, room)
+	testing.expect_value(t, p.client.pmtu.probe, room)
 }
 
 // Over a link that carries the largest datagram, one acknowledged probe
@@ -3518,10 +3546,90 @@ conn_pmtu_raises_to_what_the_link_carries :: proc(t: ^testing.T) {
 	body: [3 * quic.CONNECTION_MAX_DATAGRAM]u8
 	n, we := quic.write(p.client, 0, body[:], true)
 	testing.expect(t, we == .None && n == len(body))
+	// Written after a pause of an RTT, which refills the pacer's bucket.
+	p.link.now += tick_of(p.client.model.smoothed_rtt) + 1
 	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
 	size, _ := quic.pump(p.client, us(p.link.now), buf[:])
 	// Frame headers can leave a few bytes of the datagram unused.
 	testing.expectf(t, size > quic.CONNECTION_MAX_DATAGRAM - 16, "a datagram of %d", size)
+}
+
+// A path MTU probe waits for a pause that fills the pacer's bucket, and
+// meanwhile holds nothing back: a sender with data and a bucket short of
+// full sends its data, and the pacer then waits for the data's tokens, not
+// for the probe's 65527.
+@(test)
+conn_pmtu_probe_waits_without_holding_data :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	p := pmtu_pair(t, quic.CONNECTION_MAX_DATAGRAM)
+	defer close_pair(p)
+	testing.expect_value(t, quic.pmtu_next(p.client), quic.CONNECTION_MAX_DATAGRAM)
+	body: [20000]u8
+	n, we := quic.write(p.client, 0, body[:], true)
+	testing.expect(t, we == .None && n == len(body))
+	p.client.model.congestion_window = 1 << 20
+	p.client.model.pacer_at = us(p.link.now)
+	p.client.model.pacer_tokens = quic.initial_window(p.client.model.max_datagram_size) - 1
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
+	sent := 0
+
+	for {
+		size, e := quic.pump(p.client, us(p.link.now), buf[:])
+
+		if e == .Congestion || size == 0 {
+			break
+		}
+
+		testing.expect_value(t, e, quic.Connection_Error.None)
+		testing.expect(t, size <= p.client.max_datagram, "no probe")
+		sent += 1
+	}
+
+	testing.expect(t, sent > 0, "the data went")
+	testing.expect_value(t, p.client.pmtu.probe, 0)
+	testing.expect(t, p.client.model.pacer_blocked)
+	testing.expectf(t, p.client.model.pacer_need <= quic.PACER_BATCH * p.client.max_datagram, "waits for %d bytes", p.client.model.pacer_need)
+}
+
+// A connection that pads its 1-RTT packets to max_datagram (full_size) still
+// sends its CONNECTION_CLOSE at its natural size, which the closing state
+// keeps to send again (CLOSING_DATAGRAM_MAX), whatever the path carries.
+@(test)
+conn_full_size_close_is_not_padded :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	p := open_pair(t, wide_limits(), true)
+	defer close_pair(p)
+	settle(t, p)
+	testing.expect_value(t, quic.close(p.client), quic.Connection_Error.None)
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
+	size, e := quic.pump(p.client, us(p.link.now), buf[:])
+	testing.expect_value(t, e, quic.Connection_Error.None)
+	testing.expectf(t, size > 0 && size < p.client.max_datagram, "a close of %d bytes", size)
+	testing.expect_value(t, p.client.closing_len, size)
+}
+
+// A packet the recovery model holds back is never sealed, a cost that grows
+// with the datagram: with the congestion window full the pump reports
+// congestion before it touches the keys, which here could not seal.
+@(test)
+conn_refused_packet_is_not_sealed :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	p := open_pair(t, wide_limits(), false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	body: [4000]u8
+	n, we := quic.write(p.client, 0, body[:], false)
+	testing.expect(t, we == .None && n > 0)
+	window := p.client.model.congestion_window
+	p.client.model.congestion_window = p.client.model.bytes_in_flight
+	p.client.hs.failed = true
+	buf: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
+	size, e := quic.pump(p.client, us(p.link.now), buf[:])
+	p.client.hs.failed = false
+	p.client.model.congestion_window = window
+	testing.expect_value(t, e, quic.Connection_Error.Congestion)
+	testing.expect_value(t, size, 0)
+	testing.expect_value(t, p.client.phase, quic.Connection_Phase.Established)
 }
 
 // Over a link of 1500 bytes the probes above it are lost without shrinking

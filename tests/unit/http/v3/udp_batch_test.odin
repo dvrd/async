@@ -37,6 +37,21 @@ batch_joins_follows_segmentation_rules :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(batch_slot(full)), quic.CONNECTION_MAX_DATAGRAM)
 }
 
+// A datagram larger than UDP_BATCH_BYTES, which a path that carries large
+// datagrams gives, takes an empty batch alone, and the next datagram still
+// has a whole slot after it.
+@(test)
+batch_takes_a_largest_datagram_alone :: proc(t: ^testing.T) {
+	b := new(Datagram_Batch)
+	defer free(b)
+	peer := net.Endpoint{net.IP4_Loopback, 4433}
+
+	testing.expect(t, batch_joins(b, quic.CONNECTION_MAX_DATAGRAM, peer, .Not_ECT))
+	batch_add(b, quic.CONNECTION_MAX_DATAGRAM, peer, .Not_ECT, true)
+	testing.expect(t, !batch_joins(b, 1200, peer, .Not_ECT), "nothing joins it")
+	testing.expect_value(t, len(batch_slot(b)), quic.CONNECTION_MAX_DATAGRAM)
+}
+
 // A failed segmented send: EMSGSIZE is segments too large for the path,
 // EINVAL above the floor may be either that or a kernel without
 // segmentation, and EINVAL at the floor can only be the kernel.

@@ -148,3 +148,20 @@ pmtu_falls_back_when_the_path_shrinks :: proc(t: ^testing.T) {
 	pmtu_black_hole(c)
 	testing.expect_value(t, c.max_datagram, K_MIN_INITIAL_DATAGRAM)
 }
+
+// The search may reach the largest UDP payload there is (RFC 9000 section
+// 18.2): a peer that takes 65527 bytes is probed at 65527, and a peer that
+// advertises more is held to it. On a path that carries large datagrams,
+// such as loopback, a response then leaves in a datagram or two, not one per
+// few kilobytes.
+@(test)
+pmtu_search_reaches_the_largest_udp_payload :: proc(t: ^testing.T) {
+	c := pmtu_test_connection()
+	defer free(c)
+	pmtu_configure(c, 65527)
+	testing.expect_value(t, c.pmtu.ceiling, 65527)
+	testing.expect_value(t, pmtu_next(c), 65527)
+
+	pmtu_configure(c, 1 << 62)
+	testing.expect_value(t, c.pmtu.ceiling, 65527)
+}

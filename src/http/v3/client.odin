@@ -1258,6 +1258,7 @@ client_close :: proc(c: ^Client) {
 	crypto.zero_explicit(&c.private_key, size_of(c.private_key))
 	ecdh.private_key_clear(&c.retry_key)
 	tls.session_clear(&c.offered_session)
+	pending_release(&c.pending_output)
 	c.pending_output = {}
 	c.dead = true
 }
@@ -1456,7 +1457,9 @@ client_start_open :: proc(
 	idle_config: Idle_Config,
 	nonblocking: bool,
 ) -> bool {
+	pending_release(&c.pending_output)
 	c^ = {}
+	c.pending_output.allocator = context.allocator
 	c.nonblocking = nonblocking
 	if !idle_config_valid(idle_config) {
 		return client_fail(c, .Invalid_Request, "idle config")
@@ -1804,7 +1807,7 @@ client_pump :: proc(c: ^Client) -> bool {
 	// then arrive faster than the turns take them, and what the peer sends
 	// after them (a reset, a STOP_SENDING, a GOAWAY) waits behind a backlog
 	// that keeps growing while the upload goes on.
-	buf: [4096]u8
+	buf: [RECEIVE_DATAGRAM_CAP]u8
 	unblocked := false
 	// A lane that closed during the batch keeps the socket as its closing
 	// state found it (client_closing_service).
@@ -1944,7 +1947,7 @@ client_take_queued :: proc(c: ^Client) -> bool {
 
 	c.transport.idle_hold = true
 	defer c.transport.idle_hold = false
-	buf: [4096]u8
+	buf: [RECEIVE_DATAGRAM_CAP]u8
 
 	for _ in 0 ..< PHASE_RECEIVE_BACKLOG {
 		n, from, metadata, rerr := net.recv_udp_metadata(c.socket, buf[:])

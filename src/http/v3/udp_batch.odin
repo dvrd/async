@@ -19,10 +19,14 @@ import "shared:async/quic"
 UDP_BATCH_BYTES :: 65000
 UDP_BATCH_SEGMENTS :: 32
 
+// A datagram larger than the bound takes an empty batch alone, so used never
+// passes the largest datagram.
+#assert(UDP_BATCH_BYTES <= quic.CONNECTION_MAX_DATAGRAM)
+
 Datagram_Batch :: struct {
-	// Room for one datagram past the bound: the pump writes the next one at
-	// used before the batch knows whether it joins.
-	bytes:     [UDP_BATCH_BYTES + quic.CONNECTION_MAX_DATAGRAM]u8,
+	// Room for one datagram past the most used holds: the pump writes the
+	// next one at used before the batch knows whether it joins.
+	bytes:     [2 * quic.CONNECTION_MAX_DATAGRAM]u8,
 	sizes:     [UDP_BATCH_SEGMENTS]int,
 	// Whether each datagram is ack-eliciting; a path MTU probe never joins.
 	elicits:   [UDP_BATCH_SEGMENTS]bool,
@@ -79,6 +83,7 @@ batch_add :: proc(
 	eliciting: bool,
 ) {
 	assert(batch_joins(b, n, peer, ecn))
+	assert(b.used + n <= quic.CONNECTION_MAX_DATAGRAM)
 	b.sizes[b.count] = n
 	b.elicits[b.count] = eliciting
 	b.count += 1

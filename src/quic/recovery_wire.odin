@@ -166,7 +166,10 @@ recovery_emit :: proc(
 
 	eliciting := ack_eliciting_emit(req)
 	in_flight := eliciting || req.padding
-	body: [K_MAX_DATAGRAM]u8
+	// Every byte of body[:at] and of wire[:target] is written below: neither
+	// is cleared first, a cost that would grow with K_MAX_DATAGRAM, not with
+	// the packet.
+	body: [K_MAX_DATAGRAM]u8 = ---
 	flags: u8
 	at := 6
 	put_u32(body[:], RECOVERY_WIRE_MAGIC)
@@ -246,6 +249,7 @@ recovery_emit :: proc(
 
 			put_u16(body[at + 16:], u16(req.stream_len))
 			body[at + 18] = 1 if req.fin else 0
+			mem.zero_slice(body[at + 19:at + 19 + req.stream_len])
 			at += 19 + req.stream_len
 		}
 	}
@@ -367,14 +371,17 @@ recovery_emit :: proc(
 		return 0, .Congestion_Limited
 	}
 
-	// A probe and the CONNECTION_CLOSE are not paced; every other packet in
-	// flight waits for the pacer.
-	if in_flight && !req.probe && !req.connection_close {
+	// A probe, the CONNECTION_CLOSE and a path MTU probe (which waits for a
+	// full bucket instead, recovery_mtu_probe_ready) are not paced; every
+	// other packet in flight waits for the pacer.
+	if in_flight && !req.probe && !req.connection_close && !req.mtu_probe {
 		pacer_refill(m, now)
 		if target > m.pacer_tokens {
-			// A batch already waited for (pacer_batch) stands.
-			if !m.pacer_blocked {
+			// A batch already waited for (pacer_batch) stands; a probe's
+			// wait does not.
+			if !m.pacer_blocked || m.pacer_probe {
 				m.pacer_need = target
+				m.pacer_probe = false
 			}
 
 			if req.urgent {
@@ -409,7 +416,7 @@ recovery_emit :: proc(
 		}
 	}
 
-	wire: [K_MAX_DATAGRAM]u8
+	wire: [K_MAX_DATAGRAM]u8 = ---
 	dcid := m.peer_cid[:m.peer_cid_len]
 	scid := m.local_cid[:m.local_cid_len]
 
@@ -494,6 +501,7 @@ recovery_emit :: proc(
 		m.pacer_tokens = max(m.pacer_tokens - target, 0)
 		m.pacer_blocked = false
 		m.pacer_urgent = false
+		m.pacer_probe = false
 		if eliciting {
 			sp.ack_eliciting_flight += 1
 			sp.last_ack_eliciting_at = now

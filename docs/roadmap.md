@@ -308,7 +308,7 @@ Items that change the unified server (`Server`) on every protocol are listed her
 
 ### D2-94 Path MTU discovery
 
-**Today:** datagrams are the configured `max_datagram` (default 1200, maximum 4096; `src/quic/connection.odin`); set 1452 for known paths.
+**Today:** datagrams start at the configured `max_datagram` (default 1200), and DPLPMTUD (`src/quic/pmtu.odin`) raises them toward the peer's `max_udp_payload_size`, at most 65527 (`K_MAX_DATAGRAM`); endpoints advertise 4096 (`CONNECTION_MAX_RECEIVE`).
 
 **Decision (2026-12):** "DPLPMTUD (probe upward, quic-go style)".
 

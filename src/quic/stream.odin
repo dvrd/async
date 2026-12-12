@@ -1104,7 +1104,14 @@ stream_frame_room :: proc(c: ^Connection, dst, used: int, id, offset: u64) -> in
 		(1 + id_n + offset_n + 2) -
 		16
 
-	return min(room, 16383)
+	// A length above 16383 takes a four-byte varint: a datagram larger than
+	// that carries one frame of a stream, not one of 16383 bytes and a
+	// packet of its own for the rest.
+	if room > 16383 {
+		return max(room - 2, 16383)
+	}
+
+	return room
 }
 
 // MAX_DATA and MAX_STREAMS that are due, in one packet. Each is retained in the

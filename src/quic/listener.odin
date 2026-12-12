@@ -36,7 +36,7 @@ LISTENER_INBOX :: 16
 #assert(LISTENER_SHARD_BYTE < SERVER_CID_LEN)
 
 Listener_Datagram :: struct {
-	bytes:    [CONNECTION_MAX_DATAGRAM]u8,
+	bytes:    [CONNECTION_MAX_RECEIVE]u8,
 	n:        int,
 	from:     net.Endpoint,
 	metadata: net.UDP_Metadata,
@@ -249,7 +249,7 @@ listener_deliver :: proc(
 ) -> bool {
 	assert(s.inbox != nil)
 
-	if len(packet) > CONNECTION_MAX_DATAGRAM {
+	if len(packet) > CONNECTION_MAX_RECEIVE {
 		return false
 	}
 
@@ -1153,7 +1153,7 @@ listener_step_once :: proc(s: ^Listener, finish: bool) -> (alive, consumed, atte
 	}
 
 	context.allocator = s.allocator
-	packet: [4096]u8 = ---
+	packet: [CONNECTION_MAX_RECEIVE]u8 = ---
 	n, from, metadata, e := listener_receive(s, packet[:])
 	outer_tick, outer_wall := turn_begin()
 	defer turn_end(outer_tick, outer_wall)

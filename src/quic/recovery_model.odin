@@ -34,7 +34,10 @@ K_MINIMUM_WINDOW_PACKETS :: 2
 K_INITIAL_WINDOW_BYTE_CAP :: 14720
 K_MAX_PACKETS_PER_SPACE :: 64
 K_MAX_STREAMS :: CONNECTION_STREAMS
-K_MAX_DATAGRAM :: 4096
+// The largest UDP payload (RFC 9000 section 18.2, max_udp_payload_size): the
+// most a datagram may carry, sent or received. Path MTU discovery (pmtu.odin)
+// finds how much of it a path carries; on loopback that is nearly all of it.
+K_MAX_DATAGRAM :: 65527
 K_RECV_WINDOW :: 64
 
 // Linux has no independent QUIC peer in this tree. The Darwin-vs-Linux gate
@@ -204,6 +207,10 @@ Recovery :: struct {
 	pacer_blocked:            bool,
 	pacer_need:               int,
 	pacer_urgent:             bool,
+	// pacer_need is a path MTU probe's, which waits for a full bucket
+	// (recovery_mtu_probe_wait): a packet the pacer holds takes the wait over
+	// with its own need.
+	pacer_probe:              bool,
 	ssthresh:                 i64,
 	in_recovery:              bool,
 	recovery_start:           i64,
@@ -281,6 +288,10 @@ Recovery_Emit :: struct {
 	max_data_value:      u64,
 	connection_close:    bool,
 	handshake_confirmed: bool,
+	// A path MTU probe (pmtu_send): sent only once recovery_mtu_probe_ready
+	// allows it, so the pacer does not hold it back, though it takes its
+	// tokens.
+	mtu_probe:           bool,
 }
 
 Recovery_Timer_Kind :: enum u8 {

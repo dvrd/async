@@ -24,6 +24,7 @@ package quic
 import "core:bytes"
 import "core:crypto"
 import "core:crypto/x509"
+import "core:mem"
 import "core:net"
 import "core:time"
 import "shared:async/tls"
@@ -39,7 +40,17 @@ CONNECTION_STREAMS :: 152
 CONNECTION_STREAM_BYTES :: 256
 CONNECTION_PACKETS :: 64
 CONNECTION_CRYPTO_BYTES :: 2048
+// The largest datagram a connection seals or opens. What it sends is held to
+// the peer's max_udp_payload_size and to what the path carries (pmtu.odin).
 CONNECTION_MAX_DATAGRAM :: K_MAX_DATAGRAM
+// The largest datagram an endpoint's socket takes in, which it advertises as
+// its max_udp_payload_size: a receive buffer of this size holds any datagram
+// a peer may send it.
+CONNECTION_MAX_RECEIVE :: 4096
+// The largest datagram that carries a CONNECTION_CLOSE, which the closing
+// state keeps to send again: an Initial padded to the floor. A close is never
+// padded further (seal_and_emit).
+CLOSING_DATAGRAM_MAX :: K_MIN_INITIAL_DATAGRAM
 CID_CAP :: 20
 PATH_RESPONSE_SLOTS :: 16
 
@@ -106,7 +117,8 @@ Connection_Config :: struct {
 	raise_stream_limits: bool,
 	max_datagram:        int,
 	// Pad 1-RTT packets to max_datagram. Handshake packets stay natural size,
-	// except Initial datagrams, which stay at the 1200-byte floor.
+	// except Initial datagrams, which stay at the 1200-byte floor, and so
+	// does a CONNECTION_CLOSE (CLOSING_DATAGRAM_MAX).
 	full_size:           bool,
 }
 
@@ -249,7 +261,7 @@ Connection :: struct {
 	// this endpoint's CONNECTION_CLOSE, sent again in answer to the peer's
 	// packets until draining_until; the datagrams received since it went
 	// out; and whether an answer is owed.
-	closing_packet:                              [CONNECTION_MAX_DATAGRAM]u8,
+	closing_packet:                              [CLOSING_DATAGRAM_MAX]u8,
 	closing_len:                                 int,
 	closing_received:                            int,
 	closing_due:                                 bool,
@@ -266,7 +278,7 @@ Connection :: struct {
 	aead_sealed:                                 u64,
 	aead_sealed_phase:                           u8,
 	aead_failed:                                 u64,
-	udp_hold:                                    [CONNECTION_MAX_DATAGRAM]u8,
+	udp_hold:                                    [UDP_HOLD_BYTES]u8,
 	udp_hold_len:                                int,
 	udp_hold_eliciting:                          bool,
 	udp_hold_peer:                               net.Endpoint,
@@ -820,6 +832,7 @@ pacer_wake :: proc(c: ^Connection, now: i64) -> bool {
 
 	if at, armed := recovery_pacing_timer(&c.model); armed && now >= at {
 		c.model.pacer_blocked = false
+		c.model.pacer_probe = false
 	}
 
 	return true
@@ -901,6 +914,7 @@ connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Conn
 	if at, armed := recovery_pacing_timer(&c.model);
 	   armed && now >= at && (!due.armed || now < due.at) {
 		c.model.pacer_blocked = false
+		c.model.pacer_probe = false
 		return pump(c, now, dst)
 	}
 
@@ -1248,7 +1262,7 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		parsed.max_stream_data ||
 		parsed.max_streams_bidi ||
 		parsed.max_streams_uni
-	shadow: [CONNECTION_MAX_DATAGRAM]u8
+	shadow: [CONNECTION_MAX_DATAGRAM]u8 = ---
 	if len(datagram) > len(shadow) ||
 	   !shadow_packet(
 			   c,
@@ -1398,10 +1412,10 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 // for a batch of the stream bytes ready (pacer_batch), so a paced sender is
 // woken once per batch.
 pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
-	blocked := c.model.pacer_blocked
+	blocked := c.model.pacer_blocked && !c.model.pacer_probe
 	n, e := pump_next(c, now, dst)
 
-	if c.initialized && c.model.pacer_blocked && !blocked {
+	if c.initialized && c.model.pacer_blocked && !c.model.pacer_probe && !blocked {
 		pacer_batch(&c.model, send_ready_bytes(c, PACER_BATCH * c.model.max_datagram_size))
 	}
 
@@ -2072,10 +2086,19 @@ closing_resend :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, bool) {
 	return copy(dst, c.closing_packet[:c.closing_len]), true
 }
 
+// Clears the retained datagram. The bytes past closing_len are already zero,
+// so only those it used are wiped: the buffer is as large as any datagram.
 closing_end :: proc(c: ^Connection) {
-	crypto.zero_explicit(&c.closing_packet, size_of(c.closing_packet))
-	c.closing_len = 0
+	closing_wipe(c)
 	c.closing_due = false
+}
+
+closing_wipe :: proc(c: ^Connection) {
+	if c.closing_len > 0 {
+		crypto.zero_explicit(&c.closing_packet, c.closing_len)
+	}
+
+	c.closing_len = 0
 }
 
 rewind :: proc(c: ^Connection, space: Space) {
@@ -2725,7 +2748,7 @@ send_crypto :: proc(
 	}
 
 	attach_ack(c, &req, space, now)
-	frame: [CONNECTION_MAX_DATAGRAM]u8
+	frame: [CONNECTION_MAX_DATAGRAM]u8 = ---
 	at := 0
 	aok: bool
 	at, aok = encode_ack_if(c, frame[:], at, req)
@@ -2909,6 +2932,8 @@ send_close_with :: proc(
 
 	c.close_sent = true
 	// Kept for the closing state, which a failed connection enters too.
+	closing_wipe(c)
+	assert(n <= len(c.closing_packet))
 	c.closing_len = copy(c.closing_packet[:], dst[:n])
 	c.closing_received = 0
 	c.closing_due = false
@@ -3074,7 +3099,7 @@ seal_and_emit :: proc(
 
 	goal := max(natural, req.bytes)
 
-	if req.space == .Application && c.full_size && c.max_datagram > goal {
+	if req.space == .Application && c.full_size && !req.connection_close && c.max_datagram > goal {
 		goal = c.max_datagram
 	}
 
@@ -3132,13 +3157,6 @@ seal_and_emit :: proc(
 		return 0, .Protocol
 	}
 
-	plain: [CONNECTION_MAX_DATAGRAM]u8 = ---
-	packet: [CONNECTION_MAX_DATAGRAM]u8 = ---
-	copy(plain[:len(content)], content)
-	for i in len(content) ..< plain_len {
-		plain[i] = 0
-	}
-
 	level := Encryption_Level.Initial
 	full := c.model.spaces[int(req.space)].next_send
 
@@ -3148,61 +3166,9 @@ seal_and_emit :: proc(
 		level = .One_RTT
 	}
 
-	if req.space == .Application {
-		hn, _, herr := short_header_encode_v1(
-			packet[:],
-			{
-				destination_id = c.peer_cid[:c.peer_cid_len],
-				packet_number = u32(trunc),
-				packet_number_length = pn_len,
-				key_phase = c.hs.one_rtt_write.phase != 0,
-			},
-		)
-		if herr != .None || hn != header {
-			c.reason = "short header"
-			return 0, .Protocol
-		}
-
-	} else {
-		kind := Packet_Kind.Initial
-
-		if req.space == .Handshake {
-			kind = .Handshake
-		}
-
-		hn, _, herr := long_header_encode_v1(
-			packet[:],
-			{
-				kind = kind,
-				destination_id = c.peer_cid[:c.peer_cid_len],
-				source_id = c.local_cid[:c.local_cid_len],
-				packet_number = u32(trunc),
-				packet_number_length = pn_len,
-				ciphertext_length = u64(plain_len + 16),
-			},
-		)
-		if herr != .None || hn != header {
-			c.reason = "long header"
-			return 0, .Protocol
-		}
-	}
-
-	sealed, serr := handshake_payload_seal(
-		&c.hs,
-		packet[header:],
-		packet[:header],
-		plain[:plain_len],
-		level,
-		full,
-	)
-	if serr != .None || sealed != plain_len + 16 {
-		return 0, .Handshake
-	}
-
-	if handshake_header_protection_apply(&c.hs, packet[:total], level, c.peer_cid_len) != .None {
-		return 0, .Handshake
-	}
-
+	// The recovery model admits the packet first: one the congestion window,
+	// the pacer or the anti-amplification limit holds back is never sealed,
+	// a cost that grows with the datagram.
 	sent := req
 	sent.bytes = total
 	discard: [CONNECTION_MAX_DATAGRAM]u8 = ---
@@ -3228,6 +3194,76 @@ seal_and_emit :: proc(
 		return 0, .Protocol
 	}
 
+	// The packet is sealed into dst. Its plaintext is content, padded with
+	// zeros to plain_len in a copy only when it is shorter.
+	plaintext := content
+
+	plain: [CONNECTION_MAX_DATAGRAM]u8 = ---
+	if plain_len != len(content) {
+		copy(plain[:len(content)], content)
+		mem.zero_slice(plain[len(content):plain_len])
+		plaintext = plain[:plain_len]
+	}
+
+	packet := dst[:total]
+
+	if req.space == .Application {
+		hn, _, herr := short_header_encode_v1(
+			packet,
+			{
+				destination_id = c.peer_cid[:c.peer_cid_len],
+				packet_number = u32(trunc),
+				packet_number_length = pn_len,
+				key_phase = c.hs.one_rtt_write.phase != 0,
+			},
+		)
+		if herr != .None || hn != header {
+			fail(c, "short header")
+			return 0, .Protocol
+		}
+
+	} else {
+		kind := Packet_Kind.Initial
+
+		if req.space == .Handshake {
+			kind = .Handshake
+		}
+
+		hn, _, herr := long_header_encode_v1(
+			packet,
+			{
+				kind = kind,
+				destination_id = c.peer_cid[:c.peer_cid_len],
+				source_id = c.local_cid[:c.local_cid_len],
+				packet_number = u32(trunc),
+				packet_number_length = pn_len,
+				ciphertext_length = u64(plain_len + 16),
+			},
+		)
+		if herr != .None || hn != header {
+			fail(c, "long header")
+			return 0, .Protocol
+		}
+	}
+
+	sealed, serr := handshake_payload_seal(
+		&c.hs,
+		packet[header:],
+		packet[:header],
+		plaintext,
+		level,
+		full,
+	)
+	if serr != .None || sealed != plain_len + 16 {
+		fail(c, "seal")
+		return 0, .Handshake
+	}
+
+	if handshake_header_protection_apply(&c.hs, packet, level, c.peer_cid_len) != .None {
+		fail(c, "header protection")
+		return 0, .Handshake
+	}
+
 	c.output_mtu_probe = false
 	c.ecn.output = ecn_mark(&c.ecn.sender)
 	ecn_sent(&c.ecn.sender, int(req.space), c.ecn.output)
@@ -3246,7 +3282,6 @@ seal_and_emit :: proc(
 		aead_packet_sealed(c)
 	}
 
-	copy(dst[:total], packet[:total])
 	_ = stream_off
 	return total, .None
 }
@@ -3684,7 +3719,7 @@ observe_unrouted_reset :: proc(c: ^Connection, packet: []u8) -> bool {
 reset_packet_authenticated :: proc(c: ^Connection, packet: []u8) -> bool {
 	keys := c.hs.one_rtt_read
 	defer packet_keys_clear(&keys)
-	buf: [CONNECTION_MAX_DATAGRAM]u8
+	buf: [CONNECTION_MAX_DATAGRAM]u8 = ---
 	copy(buf[:], packet)
 	raw := buf[:len(packet)]
 
@@ -3719,7 +3754,7 @@ reset_packet_authenticated :: proc(c: ^Connection, packet: []u8) -> bool {
 		return false
 	}
 
-	plain: [CONNECTION_MAX_DATAGRAM]u8
+	plain: [CONNECTION_MAX_DATAGRAM]u8 = ---
 	defer crypto.zero_explicit(&plain, size_of(plain))
 	_, oe := payload_open(plain[:], raw[:end], raw[end:], &keys, pn)
 
@@ -4342,7 +4377,7 @@ post_handshake_pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connec
 	}
 
 	attach_ack(c, &request, .Application, now)
-	frame: [CONNECTION_MAX_DATAGRAM]u8
+	frame: [CONNECTION_MAX_DATAGRAM]u8 = ---
 	at, ok := encode_ack_if(c, frame[:], 0, request)
 
 	if !ok {

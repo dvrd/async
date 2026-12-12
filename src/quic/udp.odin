@@ -10,6 +10,11 @@ import async "shared:async/runtime"
 // A different peer endpoint is a new path and restarts anti-amplification.
 // That restart is not connection migration.
 
+// The largest datagram exchange_udp holds while its send is pending: a
+// connection it drives keeps its datagrams this small (a larger one is
+// .Capacity).
+UDP_HOLD_BYTES :: 4096
+
 exchange_udp :: proc(
 	c: ^Connection,
 	socket: async.Datagram_Socket,

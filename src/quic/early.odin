@@ -1,6 +1,7 @@
 package quic
 
 import "core:crypto"
+import "core:mem"
 import "core:net"
 
 Early_State :: struct {
@@ -257,9 +258,10 @@ early_seal_and_emit :: proc(
 		return 0, .Capacity
 	}
 
-	plain: [CONNECTION_MAX_DATAGRAM]u8
+	plain: [CONNECTION_MAX_DATAGRAM]u8 = ---
 	copy(plain[:], content)
-	packet: [CONNECTION_MAX_DATAGRAM]u8
+	mem.zero_slice(plain[len(content):plain_n])
+	packet: [CONNECTION_MAX_DATAGRAM]u8 = ---
 	hn, _, he := long_header_encode_v1(
 		packet[:],
 		{
@@ -294,7 +296,7 @@ early_seal_and_emit :: proc(
 
 	req := request
 	req.bytes = total
-	discard: [CONNECTION_MAX_DATAGRAM]u8
+	discard: [CONNECTION_MAX_DATAGRAM]u8 = ---
 	written, err := recovery_emit(&c.model, now, discard[:], req)
 
 	if err != .None {
@@ -349,7 +351,7 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 		return .Discarded
 	}
 
-	packet: [CONNECTION_MAX_DATAGRAM]u8
+	packet: [CONNECTION_MAX_DATAGRAM]u8 = ---
 	copy(packet[:], datagram)
 	if handshake_zero_rtt_header_protection_remove(&c.hs, packet[:size]) != .None {
 		c.reason = "early header protection"
@@ -384,7 +386,7 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 		return .Discarded
 	}
 
-	plain: [CONNECTION_MAX_DATAGRAM]u8
+	plain: [CONNECTION_MAX_DATAGRAM]u8 = ---
 	n, oe := handshake_zero_rtt_payload_open(
 		&c.hs,
 		plain[:],
@@ -462,7 +464,7 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 		parsed.max_stream_data ||
 		parsed.max_streams_bidi ||
 		parsed.max_streams_uni
-	shadow: [CONNECTION_MAX_DATAGRAM]u8
+	shadow: [CONNECTION_MAX_DATAGRAM]u8 = ---
 	if !shadow_packet(
 		c,
 		shadow[:size],

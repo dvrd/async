@@ -84,7 +84,8 @@ pmtu_next :: proc(c: ^Connection) -> int {
 }
 
 // Sends the next probe when one is due. sent is false when none is, or when
-// the congestion window has no room for it now.
+// the congestion window or the pacer has no room for it now
+// (recovery_mtu_probe_ready).
 pmtu_send :: proc(
 	c: ^Connection,
 	now: i64,
@@ -101,13 +102,30 @@ pmtu_send :: proc(
 		return 0, .None, false
 	}
 
+	// A probe is never larger than the congestion window has room for: while
+	// the window is small the search steps up through the sizes it allows,
+	// and goes on as it grows.
+	if room := c.model.congestion_window - c.model.bytes_in_flight; room < size {
+		if room - c.max_datagram <= PMTU_STEP {
+			return 0, .None, false
+		}
+
+		size = room
+	}
+
+	if !recovery_mtu_probe_ready(&c.model, now, size) {
+		recovery_mtu_probe_wait(&c.model)
+		return 0, .None, false
+	}
+
 	pn := c.model.spaces[2].next_send
 	floor := c.max_datagram
 	pmtu_set(c, size)
 	probe := Recovery_Emit {
-		space = .Application,
-		ping  = true,
-		bytes = size,
+		space     = .Application,
+		ping      = true,
+		bytes     = size,
+		mtu_probe = true,
 	}
 
 	// A PING, padded to size (seal_and_emit pads to probe.bytes).

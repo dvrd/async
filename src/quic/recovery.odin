@@ -734,6 +734,37 @@ pacer_refill :: proc(m: ^Recovery, now: i64) {
 	m.pacer_at = now
 }
 
+// Whether a path MTU probe of size bytes may go now: the congestion window
+// has room for it, and the pacer's bucket is full, the sender having paused
+// long enough to refill it. The probe then goes whatever its size against
+// the bucket, which a probe above the initial window could never wait for,
+// and takes its tokens, all of them when it is the larger: it is the burst
+// one bucket allows. Until then it is not tried at all, so it neither costs
+// a sealing nor makes other packets wait for its tokens.
+recovery_mtu_probe_ready :: proc(m: ^Recovery, now: i64, size: int) -> bool {
+	if m.bytes_in_flight > m.congestion_window - size {
+		return false
+	}
+
+	pacer_refill(m, now)
+
+	return m.pacer_tokens >= initial_window(m.max_datagram_size)
+}
+
+// A probe that recovery_mtu_probe_ready holds waits for the bucket to fill
+// while nothing else waits for the pacer: the pacing timer then wakes the
+// sender for it, so an idle connection goes on with its search. A packet the
+// pacer holds later replaces the wait with its own (recovery_emit).
+recovery_mtu_probe_wait :: proc(m: ^Recovery) {
+	if m.pacer_blocked {
+		return
+	}
+
+	m.pacer_blocked = true
+	m.pacer_need = initial_window(m.max_datagram_size)
+	m.pacer_probe = true
+}
+
 // The most datagrams one pacer release lets go, as one GSO train: quinn's
 // MAX_TRANSMIT_SEGMENTS.
 PACER_BATCH :: 10
@@ -746,7 +777,7 @@ PACER_BATCH :: 10
 // long-run rate is unchanged; the sender wakes once per batch instead of once
 // per datagram.
 pacer_batch :: proc(m: ^Recovery, ready: int) {
-	if !m.pacer_blocked || m.pacer_urgent {
+	if !m.pacer_blocked || m.pacer_urgent || m.pacer_probe {
 		return
 	}
 

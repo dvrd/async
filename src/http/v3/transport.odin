@@ -2,6 +2,7 @@ package http3
 
 import "shared:async/quic"
 import "core:crypto"
+import "core:mem"
 import "core:net"
 import "shared:async/tls"
 import "core:time"
@@ -1009,7 +1010,7 @@ initial_packet_authenticated :: proc(packet: []u8, datagram_size: int) -> bool {
 
 // Scan independently complete packets before peer allocation. A failed tag on
 // one Initial must not hide a later authenticated Initial in the same datagram.
-RECEIVE_DATAGRAM_CAP :: 4096
+RECEIVE_DATAGRAM_CAP :: quic.CONNECTION_MAX_RECEIVE
 // RFC 9000's max_udp_payload_size for a peer that does not advertise one.
 PEER_MAX_UDP_PAYLOAD :: 65527
 initial_datagram_authenticated :: proc(datagram: []u8) -> (quic.Packet_View, bool) {
@@ -1122,8 +1123,15 @@ client_decline_preferred_address :: proc(c: ^Client) -> bool {
 
 // A UDP write can wait after Core has emitted a retained packet. Keep its
 // endpoint and codepoint with the bytes so path changes cannot redirect it.
+// A datagram of up to PENDING_INLINE bytes waits in bytes; a larger one, which
+// only a path that carries large datagrams gives, in large: taken from
+// allocator (the owner's, which it sets) the first time one waits and kept
+// until pending_release, so a connection holds no buffer for the largest
+// datagram unless it needed one.
 Pending_Datagram :: struct {
-	bytes:     [quic.CONNECTION_MAX_DATAGRAM]u8,
+	bytes:     [PENDING_INLINE]u8,
+	large:     []u8,
+	allocator: mem.Allocator,
 	n:         int,
 	peer:      net.Endpoint,
 	ecn:       net.ECN_Codepoint,
@@ -1179,21 +1187,67 @@ udp_ask_receive_buffer :: proc(socket: net.UDP_Socket, wanted: int) {
 	}
 }
 
+PENDING_INLINE :: quic.CONNECTION_MAX_RECEIVE
+
+// The datagram that waits, n bytes.
+pending_datagram :: proc(pending: ^Pending_Datagram) -> []u8 {
+	if pending.n > len(pending.bytes) {
+		return pending.large[:pending.n]
+	}
+
+	return pending.bytes[:pending.n]
+}
+
+// Frees the buffer a large datagram waited in. Safe to call again.
+pending_release :: proc(pending: ^Pending_Datagram) {
+	if pending.large != nil {
+		delete(pending.large, pending.allocator)
+		pending.large = nil
+	}
+}
+
 udp_flush :: proc(socket: net.UDP_Socket, pending: ^Pending_Datagram) -> bool {
 	if pending.n == 0 {
 		return true
 	}
 
-	n, send_error := net.send_udp_ecn(socket, pending.bytes[:pending.n], pending.peer, pending.ecn)
+	return udp_send_pending(socket, pending, pending_datagram(pending))
+}
 
-	if send_error == .Would_Block {
+// Sends the datagram pending describes, its bytes in datagram: the pending
+// bytes, or a packet not yet copied there. Only a datagram the socket has no
+// room for is copied into pending, to wait for the next flush.
+udp_send_pending :: proc(
+	socket: net.UDP_Socket,
+	pending: ^Pending_Datagram,
+	datagram: []u8,
+) -> bool {
+	assert(pending.n == len(datagram))
+	n, send_error := net.send_udp_ecn(socket, datagram, pending.peer, pending.ecn)
+
+	return udp_sent(pending, datagram, n, send_error)
+}
+
+// What a send of the datagram pending describes came to: n bytes sent or
+// send_error. False when the socket failed.
+udp_sent :: proc(
+	pending: ^Pending_Datagram,
+	datagram: []u8,
+	n: int,
+	send_error: net.UDP_Send_Error,
+) -> bool {
+	// A path MTU probe the socket refuses (larger than the interface allows),
+	// or has no room for, is lost, and found so by recovery: the connection
+	// goes on. It never waits in pending: a socket whose buffer holds less
+	// than the probe (macOS's 9216-byte default) would never take it, and
+	// the connection would wait for it for good.
+	if send_error != nil && pending.mtu_probe {
+		pending.n = 0
 		return true
 	}
 
-	// A path MTU probe the socket refuses (larger than the interface allows)
-	// is lost, and found so by recovery: the connection goes on.
-	if send_error != nil && pending.mtu_probe {
-		pending.n = 0
+	if send_error == .Would_Block {
+		udp_keep_pending(pending, datagram)
 		return true
 	}
 
@@ -1212,6 +1266,7 @@ udp_flush :: proc(socket: net.UDP_Socket, pending: ^Pending_Datagram) -> bool {
 	}
 
 	if send_error != nil || n != pending.n {
+		udp_keep_pending(pending, datagram)
 		return false
 	}
 
@@ -1222,6 +1277,44 @@ udp_flush :: proc(socket: net.UDP_Socket, pending: ^Pending_Datagram) -> bool {
 	pending.n = 0
 
 	return true
+}
+
+// Copies a datagram that stays pending into pending, unless it is already
+// there. One larger than bytes goes to large, taken from pending.allocator
+// the first time; when that fails (or no allocator was set) the datagram is
+// lost, as one the socket dropped would be, and recovery sends its frames
+// again.
+udp_keep_pending :: proc(pending: ^Pending_Datagram, datagram: []u8) {
+	if raw_data(datagram) == raw_data(pending.bytes[:]) {
+		return
+	}
+
+	if pending.large != nil && raw_data(datagram) == raw_data(pending.large) {
+		return
+	}
+
+	if len(datagram) <= len(pending.bytes) {
+		copy(pending.bytes[:], datagram)
+		return
+	}
+
+	if pending.large == nil {
+		if pending.allocator.procedure == nil {
+			pending.n = 0
+			return
+		}
+
+		large, failed := make([]u8, quic.CONNECTION_MAX_DATAGRAM, pending.allocator)
+
+		if failed != nil {
+			pending.n = 0
+			return
+		}
+
+		pending.large = large
+	}
+
+	copy(pending.large, datagram)
 }
 
 udp_submit :: proc(
@@ -1255,17 +1348,17 @@ udp_submit_as :: proc(
 	transport: ^quic.Connection,
 	eliciting, mtu_probe: bool,
 ) -> bool {
-	if pending.n != 0 || len(packet) > len(pending.bytes) {
+	if pending.n != 0 || len(packet) > quic.CONNECTION_MAX_DATAGRAM {
 		return false
 	}
 
-	pending.n = copy(pending.bytes[:], packet)
+	pending.n = len(packet)
 	pending.peer = peer
 	pending.ecn = mark
 	pending.transport = transport
 	pending.eliciting = eliciting
 	pending.mtu_probe = mtu_probe
-	return udp_flush(socket, pending)
+	return udp_send_pending(socket, pending, packet)
 }
 
 application_destination :: proc(
@@ -1700,7 +1793,7 @@ live_deadline_send :: proc(s: ^Live) {
 			return
 		}
 
-		packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+		packet: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
 		n, to, e := application_pump(
 			&s.transport,
 			s.migration_ready,
@@ -2513,7 +2606,7 @@ client_early_drive :: proc(c: ^Client) -> bool {
 		return client_fail(c, .Network, "early pending")
 	}
 
-	packet: [quic.CONNECTION_MAX_DATAGRAM]u8
+	packet: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
 
 	if c.pending_output.n == 0 {
 		now := transport_now_us()

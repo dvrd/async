@@ -217,7 +217,7 @@ listener_inbox_keeps_order_and_drops_when_full :: proc(t: ^testing.T) {
 	}
 
 	testing.expect(t, !listener_deliver(&s, []u8{9}, {}, {}))
-	too_big: [CONNECTION_MAX_DATAGRAM + 1]u8
+	too_big: [CONNECTION_MAX_RECEIVE + 1]u8
 	_, _, _, taken = listener_inbox_take(&s, buf[:])
 	testing.expect(t, taken)
 	testing.expect(t, !listener_deliver(&s, too_big[:], {}, {}))

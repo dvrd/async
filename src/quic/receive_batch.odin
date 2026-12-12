@@ -18,7 +18,7 @@ Received_Datagram :: struct {
 }
 
 Receive_Batch :: struct {
-	storage:     [RECEIVE_BATCH][CONNECTION_MAX_DATAGRAM]u8,
+	storage:     [RECEIVE_BATCH][CONNECTION_MAX_RECEIVE]u8,
 	slots:       [RECEIVE_BATCH]Received_Datagram,
 	count, next: int,
 }

@@ -907,6 +907,7 @@ live_close :: proc(state: ^Live) {
 		state.early_started = false
 	}
 
+	pending_release(&state.pending_output)
 	live_reset_release(state)
 }
 
@@ -1040,6 +1041,7 @@ live_prepare :: proc(state: ^Live) -> bool {
 	// RFC 9000's default, for a peer that does not advertise one.
 	state.peer_ack_delay_exponent = 3
 	state.peer_max_udp_payload = PEER_MAX_UDP_PAYLOAD
+	state.pending_output.allocator = live_allocator(state)
 
 	if state.config.on_request != nil {
 		state.on_request = state.config.on_request
@@ -1258,7 +1260,7 @@ live_step :: proc(state: ^Live) -> bool {
 			return false
 		}
 
-		buf: [4096]u8
+		buf: [RECEIVE_DATAGRAM_CAP]u8
 		n, from, rerr := net.recv_udp(state.socket, buf[:])
 
 		if rerr == nil && n > 0 && from == state.peer {
@@ -1275,7 +1277,7 @@ live_step :: proc(state: ^Live) -> bool {
 	// only once it holds nothing more, or after PHASE_RECEIVE_BACKLOG
 	// datagrams in a row. A step that takes a datagram holds them
 	// (phase_hold): more of the peer's may wait behind it.
-	buf: [4096]u8
+	buf: [RECEIVE_DATAGRAM_CAP]u8
 	n, from, metadata, rerr := udp_receive(state.socket, buf[:])
 
 	if receive_idle(rerr) {
