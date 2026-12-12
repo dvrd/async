@@ -166,7 +166,13 @@ h2u_handler :: proc(r: ^async.Server_Request, w: ^async.Server_Response, user: r
 // The unified server on the handler and a unified client to it, both
 // speaking HTTP/2 only, over TLS or cleartext; runs jobs and stops both. The
 // caller frees what the jobs received (uc_free) once it checked it.
-h2u_run :: proc(t: ^testing.T, tls: bool, jobs: []UC_Job, state: ^H2U_State) {
+h2u_run :: proc(
+	t: ^testing.T,
+	tls: bool,
+	jobs: []UC_Job,
+	state: ^H2U_State,
+	http2: async.H2_Server_Config = {},
+) {
 	r: async.Runtime
 	site := new(UC_Site, runtime.heap_allocator())
 	defer free(site, runtime.heap_allocator())
@@ -175,14 +181,14 @@ h2u_run :: proc(t: ^testing.T, tls: bool, jobs: []UC_Job, state: ^H2U_State) {
 	site.app.handler = h2u_handler
 	started := false
 	if tls {
-		started = uc_site_start(t, site, &r, {.HTTP2})
+		started = uc_site_start(t, site, &r, {.HTTP2}, http2 = http2)
 	} else {
 		us_runtime(&r)
 		if added, roots_error := async.cert_pool_parse(&site.roots, H3E_CERT); !added || roots_error != nil {
 			panic("the trust roots did not load")
 		}
 		assert(async.h3_pool_init(&site.pool, {}) == nil)
-		started = us_start(t, &site.app, &r, {protocols = {.HTTP2}})
+		started = us_start(t, &site.app, &r, {protocols = {.HTTP2}, http2 = http2})
 	}
 	if !started {
 		uc_site_stop(t, site)
@@ -353,9 +359,12 @@ h2_reads_one_stream_while_others_stay_unread :: proc(t: ^testing.T) {
 	h2u_abandoned_case(t)
 }
 
-// A request whose client gives up while its handler holds the request's
-// producer (request_defer) closes: the handler gives the producer back on its
-// closed call, as each producer must be released. Run under the leak
+// A request that closes while its handler holds the request's producer
+// (request_defer) gives the producer back on its closed call, as each
+// producer must be released. The server's own response_timeout ends the
+// request, so it closes only once its handler waits: a client that gave up
+// first could do so before the request even reached the server (a TLS
+// handshake under load), and then nothing was held. Run under the leak
 // sanitizer, a producer kept leaks the Deferred's state.
 h2u_abandoned_case :: proc(t: ^testing.T) {
 	body := ub_fill(1024)
@@ -364,8 +373,8 @@ h2u_abandoned_case :: proc(t: ^testing.T) {
 	defer free(state, runtime.heap_allocator())
 	for tls in ([2]bool{false, true}) {
 		state^ = {body = body}
-		jobs := [1]UC_Job{{method = .POST, path = "/abandon", body = body, timeout = 300 * time.Millisecond}}
-		h2u_run(t, tls, jobs[:], state)
+		jobs := [1]UC_Job{{method = .POST, path = "/abandon", body = body, timeout = H2U_READ_DEADLINE}}
+		h2u_run(t, tls, jobs[:], state, {response_timeout = 300 * time.Millisecond})
 		uc_free(&UC_Runner{jobs = jobs[:]})
 		testing.expectf(t, jobs[0].error != nil, "tls %v: the abandoned request was answered", tls)
 		testing.expectf(t, state.abandoned == 1, "tls %v: %d requests closed while waiting", tls, state.abandoned)
