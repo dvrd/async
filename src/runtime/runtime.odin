@@ -410,9 +410,11 @@ operation_now :: proc(r: ^Runtime) -> i64 {
 // to judge whether a deadline passed, the read's age only makes it later.
 operation_clock :: proc(r: ^Runtime) -> (at: i64, tick: time.Tick) {
 	if _current_task == nil || _worker_runtime != r || _worker_clock == {} {
+		// runtime_now may poll first (worker_catch_up), and the poll reads the
+		// clock again: the tick is the one of at's own read, not the last.
 		at = runtime_now(r)
 
-		return at, _worker_clock
+		return at, time.tick_add(r.started, time.Duration(at))
 	}
 
 	return i64(time.tick_diff(r.started, _worker_clock)), _worker_clock

@@ -579,13 +579,14 @@ worker_loop :: proc(s: ^Scheduler, w: ^Worker) {
 		// Bound time between polls after callbacks return; this does not
 		// preempt a callback, which is what a dedicated poller is for.
 		// CPU-only runtimes never sample this clock, and nothing samples it
-		// under the lock. The callback's last clock read stands for its end
-		// when it made one (worker_clock).
+		// under the lock. The clock is read here, at the callback's end: a
+		// callback's own reads may all be from its start (operation_clock),
+		// and would count a long callback as a short one.
 		poll_due :=
 			polls &&
 			dispatched > 0 &&
 			(dispatched >= 32 ||
-				time.tick_diff(poll_started, worker_clock()) >= SCHEDULER_POLL_BUDGET)
+				time.tick_diff(poll_started, clock_tick()) >= SCHEDULER_POLL_BUDGET)
 		sync.lock(&w.mu)
 
 		if poll_due {

@@ -861,6 +861,36 @@ operation_clock_is_one_read_that_judges_late_never_early :: proc(t: ^testing.T) 
 	testing.expect_value(t, from_old, from_new)
 }
 
+// operation_clock's first read in a callback pairs the time with the tick of
+// that same read, though runtime_now polls the worker's reactor first when it
+// is overdue (worker_catch_up) and the poll reads the clock again.
+@(test)
+operation_clock_pairs_its_own_read_when_a_catch_up_poll_reads_again :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	task := Task {
+		owner           = &r.scheduler,
+		affinity_worker = 1,
+		io_head         = -1,
+	}
+	previous_task, previous_runtime := _current_task, _worker_runtime
+	previous_polling, previous_polled := _worker_polling, _worker_polled
+	_current_task, _worker_runtime = &task, &r
+	_worker_polling, _worker_polled = &r.scheduler.workers[0], {}
+	_worker_clock = {}
+	defer {
+		_current_task, _worker_runtime = previous_task, previous_runtime
+		_worker_polling, _worker_polled = previous_polling, previous_polled
+		_worker_clock = {}
+	}
+
+	at, tick := operation_clock(&r)
+	testing.expect(t, _worker_polled != {}, "the read polled the overdue worker first")
+	testing.expect_value(t, tick, time.tick_add(r.started, time.Duration(at)))
+	testing.expect_value(t, i64(time.tick_diff(r.started, tick)), at)
+}
+
 // is_error is err == value for a General_Error value, without comparing the
 // whole union: another variant, nil and another member are not it.
 @(test)
