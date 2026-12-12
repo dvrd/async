@@ -210,3 +210,63 @@ stream_close_linger_ends_on_the_peer_end_in_a_loop :: proc(t: ^testing.T) {
 	testing.expect_value(t, join(r), nil)
 	testing.expect_value(t, destroy(r), nil)
 }
+
+// A completion a write's flush saw (s._yield, set by stream_tls_flush) is
+// progress the caller can use now: stream_wait_progress reports it as such, so
+// a caller that steps on after progress does not yield a resume for it.
+Flush_Seen_Probe :: struct {
+	task:       Task,
+	socket:     Socket,
+	stream:     Stream,
+	error:      Error,
+	progressed: bool,
+	finished:   sync.Sema,
+}
+
+@(test)
+stream_wait_progress_counts_a_completion_a_flush_saw :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 4, io_capacity = 8}) == nil)
+	listener, listen_error := net.listen_tcp({net.IP4_Loopback, 0})
+	assert(listen_error == nil)
+	endpoint, _ := net.bound_endpoint(listener)
+	client, dial_error := net.dial_tcp(endpoint)
+	assert(dial_error == nil)
+	peer, _, accept_error := net.accept_tcp(listener)
+	assert(accept_error == .None)
+	net.close(listener)
+	defer net.close(peer)
+	p := new(Flush_Seen_Probe)
+	defer free(p)
+	p.task = {
+		data      = p,
+		resume    = proc(data: rawptr) -> Resume_Result {
+			p := cast(^Flush_Seen_Probe)data
+			if error := accept_tcp(&p.stream, &p.task, p.socket, {}); error != nil {
+				p.error = error
+				_ = close(p.socket)
+				return .Done
+			}
+			p.stream._yield = true
+			p.error, p.progressed = stream_wait_progress(&p.stream, true, false, {})
+			stream_abort(&p.stream)
+			stream_destroy(&p.stream)
+			return .Done
+		},
+		on_cancel = proc(_: rawptr) -> Resume_Result {return .Done},
+		on_done   = proc(data: rawptr) {sync.post(&(cast(^Flush_Seen_Probe)data).finished)},
+	}
+	assert(register(&r, &p.task) == nil)
+	adopted: Runtime_Error
+	p.socket, adopted = adopt(&r, &p.task, client)
+	assert(adopted == nil)
+	assert(start(&r) == nil)
+	assert(wake(&r, &p.task))
+	testing.expect(t, sync.sema_wait_with_timeout(&p.finished, 10 * time.Second), "the probe finished")
+	testing.expect_value(t, p.error, nil)
+	testing.expect(t, p.progressed, "the flush's completion is progress")
+	shutdown(&r)
+	testing.expect(t, join(&r) == nil)
+	testing.expect(t, destroy(&r) == nil)
+}

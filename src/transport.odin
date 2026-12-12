@@ -537,11 +537,12 @@ stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error 
 }
 
 // stream_wait, and whether the Stream made progress the caller can use now:
-// a read or write completed, data is staged, the drive ran work that queued
-// more, or the socket reported the readiness asked for. A nil without
-// progress (a deadline that passed, a cancelled task's sleep, a requested
-// yield) asks the caller to yield, not to retry at once: a caller that
-// retries in the same resume only on progress cannot spin on nothing.
+// a read or write completed (also one a write's flush saw, stream_tls_flush),
+// data is staged, the drive ran work that queued more, or the socket reported
+// the readiness asked for. A nil without progress (a deadline that passed, a
+// cancelled task's sleep) asks the caller to yield, not to retry at once: a
+// caller that retries in the same resume only on progress cannot spin on
+// nothing.
 stream_wait_progress :: proc(
 	s: ^Stream,
 	read, write: bool,
@@ -560,8 +561,10 @@ stream_wait_progress :: proc(
 	}
 
 	if s._yield {
+		// A completion a flush saw (stream_tls_flush): progress the caller
+		// can use now, as one its own pump sees.
 		s._yield = false
-		return {}, false
+		return {}, true
 	}
 
 	if stream_quiescent(s) && s._phase != .Open {
@@ -646,10 +649,10 @@ stream_wait_progress :: proc(
 	}
 
 	if result == .Yield || after != before || s._yield {
-		// A completion, or work the drive ran and queued more of (.Yield: the
-		// next step of a record's chain), is progress; a requested yield
-		// alone is not.
-		progressed := after != before || result == .Yield
+		// A completion, this drive's or one a flush saw (s._yield), or work
+		// the drive ran and queued more of (.Yield: the next step of a
+		// record's chain), is progress.
+		progressed := after != before || result == .Yield || s._yield
 		s._yield = false
 		return {}, progressed
 	}
