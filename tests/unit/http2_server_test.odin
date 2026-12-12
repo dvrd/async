@@ -2772,4 +2772,9 @@ h2_driver_more_bounds_leftover_engine_work :: proc(t: ^testing.T) {
 	testing.expect(t, h2_driver_more(&d, false, &engine_only))
 	testing.expect(t, h2_driver_more(&d, true, &engine_only), "real progress resets the streak")
 	testing.expect(t, !engine_only)
+	// Output the Stream refuses: the work waits on writability, neither a
+	// pass nor a yield.
+	d.output_blocked = true
+	testing.expect(t, !h2_driver_more(&d, false, &engine_only))
+	testing.expect(t, !d.yield && !engine_only)
 }

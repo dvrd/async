@@ -213,13 +213,18 @@ stream_close_linger_ends_on_the_peer_end_in_a_loop :: proc(t: ^testing.T) {
 
 // A completion a write's flush saw (s._yield, set by stream_tls_flush) is
 // progress the caller can use now: stream_wait_progress reports it as such, so
-// a caller that steps on after progress does not yield a resume for it.
+// a caller that steps on after progress does not yield a resume for it. A
+// yield the Stream requested (s._yield_requested: a dial's next step, a budget
+// it cannot change yet) is not: the caller yields once.
 Flush_Seen_Probe :: struct {
 	task:       Task,
 	socket:     Socket,
 	stream:     Stream,
 	error:      Error,
 	progressed: bool,
+	// What a yield the Stream requested (s._yield_requested) reports.
+	requested_error:      Error,
+	requested_progressed: bool,
 	finished:   sync.Sema,
 }
 
@@ -250,6 +255,8 @@ stream_wait_progress_counts_a_completion_a_flush_saw :: proc(t: ^testing.T) {
 			}
 			p.stream._yield = true
 			p.error, p.progressed = stream_wait_progress(&p.stream, true, false, {})
+			p.stream._yield_requested = true
+			p.requested_error, p.requested_progressed = stream_wait_progress(&p.stream, true, false, {})
 			stream_abort(&p.stream)
 			stream_destroy(&p.stream)
 			return .Done
@@ -266,6 +273,8 @@ stream_wait_progress_counts_a_completion_a_flush_saw :: proc(t: ^testing.T) {
 	testing.expect(t, sync.sema_wait_with_timeout(&p.finished, 10 * time.Second), "the probe finished")
 	testing.expect_value(t, p.error, nil)
 	testing.expect(t, p.progressed, "the flush's completion is progress")
+	testing.expect_value(t, p.requested_error, nil)
+	testing.expect(t, !p.requested_progressed, "a requested yield is not progress")
 	shutdown(&r)
 	testing.expect(t, join(&r) == nil)
 	testing.expect(t, destroy(&r) == nil)

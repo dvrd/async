@@ -2316,8 +2316,11 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 // Whether a pass that left engine work over (d.engine_more) runs another:
 // the next pass runs that work in this resume. A pass where nothing else moved
 // gets one more pass for it; a second such pass in a row yields the task
-// (d.yield), as work that waits on something outside the connection (its
-// socket taking the output, the peer) must not cost a pass loop each resume.
+// (d.yield), as work that waits on something outside the connection (the
+// peer) must not cost a pass loop each resume. While the Stream refuses the
+// output (d.output_blocked) the work waits on the socket taking it: the
+// resume waits for writability instead of yielding to look again (the
+// output's room is what a GOAWAY or a reset's RST_STREAM waits for).
 // engine_only carries the streak between the passes of one resume.
 h2_driver_more :: proc(d: ^H2_Driver, progressed: bool, engine_only: ^bool) -> bool {
 	if progressed {
@@ -2325,7 +2328,7 @@ h2_driver_more :: proc(d: ^H2_Driver, progressed: bool, engine_only: ^bool) -> b
 		return true
 	}
 
-	if !d.engine_more || d.yield {
+	if !d.engine_more || d.yield || d.output_blocked {
 		return false
 	}
 

@@ -765,6 +765,8 @@ Readable_Probe :: struct {
 	// any drive, as a drive whose wait took the readiness does, and it is
 	// done (took).
 	take, took:    bool,
+	// The drives the task's on_cancel made before the wait ended.
+	cancel_drives: int,
 	finished:      sync.Sema,
 }
 
@@ -946,5 +948,39 @@ a_readable_wait_ends_at_its_deadline :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.readable_error, net.Network_Error(net.TCP_Recv_Error.Timeout))
 	waited := time.tick_diff(s.waited_at, s.readable_at)
 	testing.expectf(t, waited >= 200 * time.Millisecond && waited < 2 * time.Second, "ended after %v", waited)
+	linger_fixture_end(t, f)
+}
+
+// A cancelled task whose readability wait is still open: its on_cancel drives
+// the bridge, whose suspend cannot wait any more (a cancelled task's wait
+// fails), and the readable wait ends with that failure at once. It used to
+// stay open, and each drive yielded again, until the on_cancel gave up.
+@(test)
+a_readable_wait_ends_when_its_task_is_cancelled :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	f := new(Linger_Fixture)
+	defer free(f)
+	s := new(Readable_Probe)
+	defer free(s)
+	readable_fixture(f, s)
+	s.task.on_cancel = proc(p: rawptr) -> rt.Resume_Result {
+		s := cast(^Readable_Probe)p
+		if s.readable || s.cancel_drives >= 64 {
+			return .Done
+		}
+		s.cancel_drives += 1
+		_ = connection_drive(&s.loop)
+		if s.readable {
+			return .Done
+		}
+		return .Yield
+	}
+	// The wait is armed, and nothing comes.
+	time.sleep(100 * time.Millisecond)
+	testing.expect_value(t, rt.cancel(&f.r, &s.task), nil)
+	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second), "the probe finished")
+	testing.expect(t, s.readable, "the wait ended")
+	testing.expect(t, s.readable_error != nil, "with the cancelled wait's failure")
+	testing.expectf(t, s.cancel_drives <= 2, "%d drives", s.cancel_drives)
 	linger_fixture_end(t, f)
 }

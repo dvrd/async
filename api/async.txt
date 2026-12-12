@@ -3234,6 +3234,7 @@ internal	connection_executor	proc	proc(s: ^Connection_Executor) -> net.Async_Exe
 internal	connection_fail	proc	proc(e: ^Connection_Executor) -> rt.Resume_Result
 internal	connection_fault	proc	proc(e: ^Connection_Executor) -> Connection_Fault
 internal	connection_finish_pending	proc	proc(op: ^Connection_Operation, error: net.Network_Error)
+internal	connection_finish_readable	proc	proc(s: ^Connection_Transport, error: net.Network_Error)
 internal	connection_init_executor	proc	proc(e: ^Connection_Executor, r: ^rt.Runtime, task: ^rt.Task, budget: rt.Deadline = {}) -> rt.Error
 internal	connection_init_transport	proc	proc(s: ^Connection_Transport, e: ^Connection_Executor, socket: rt.Socket) -> rt.Error
 internal	connection_keep_cause	proc	proc(s: ^Connection_Transport, error: rt.Error)

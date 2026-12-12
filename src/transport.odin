@@ -86,8 +86,13 @@ Stream :: struct {
 	_deadline:  Deadline,
 	// What the last unbridged step asked of the task, for stream_wait.
 	_resume:    Resume_Result,
-	// Something completed that the caller has not seen yet: stream_wait yields.
+	// A completion a write's flush saw (stream_tls_flush) that the caller has
+	// not seen yet: stream_wait returns at once, with progress.
 	_yield:     bool,
+	// The Stream asked to run again: a step it cannot take yet (a budget it
+	// cannot change while an operation is out, a dial's next step).
+	// stream_wait returns at once, without progress, so the caller yields.
+	_yield_requested: bool,
 	// stream_connection handed the byte stream out.
 	_handed:    bool,
 	_protocol:  [ALPN_MAX]u8,
@@ -540,9 +545,9 @@ stream_wait :: proc(s: ^Stream, read, write: bool, deadline: Deadline) -> Error 
 // a read or write completed (also one a write's flush saw, stream_tls_flush),
 // data is staged, the drive ran work that queued more, or the socket reported
 // the readiness asked for. A nil without progress (a deadline that passed, a
-// cancelled task's sleep) asks the caller to yield, not to retry at once: a
-// caller that retries in the same resume only on progress cannot spin on
-// nothing.
+// cancelled task's sleep, a yield the Stream requested) asks the caller to
+// yield, not to retry at once: a caller that retries in the same resume only
+// on progress cannot spin on nothing.
 stream_wait_progress :: proc(
 	s: ^Stream,
 	read, write: bool,
@@ -565,6 +570,11 @@ stream_wait_progress :: proc(
 		// can use now, as one its own pump sees.
 		s._yield = false
 		return {}, true
+	}
+
+	if s._yield_requested {
+		s._yield_requested = false
+		return {}, false
 	}
 
 	if stream_quiescent(s) && s._phase != .Open {
@@ -648,13 +658,10 @@ stream_wait_progress :: proc(
 		}
 	}
 
-	if result == .Yield || after != before || s._yield {
-		// A completion, this drive's or one a flush saw (s._yield), or work
-		// the drive ran and queued more of (.Yield: the next step of a
-		// record's chain), is progress.
-		progressed := after != before || result == .Yield || s._yield
-		s._yield = false
-		return {}, progressed
+	if result == .Yield || after != before {
+		// A completion, or work the drive ran and queued more of (.Yield:
+		// the next step of a record's chain), is progress.
+		return {}, true
 	}
 
 	return stream_sleep(s, wake), false

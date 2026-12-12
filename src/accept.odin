@@ -301,7 +301,7 @@ accept_tls_finish :: proc(s: ^Stream) -> Error {
 	// only change between operations; until then, run again.
 	if error := connection_set_request_budget(&b.executor, {}); error != nil {
 		if error == .Task_Busy {
-			s._yield = true
+			s._yield_requested = true
 			return .Pending
 		}
 

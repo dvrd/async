@@ -181,6 +181,20 @@ connection_readable_progress :: proc(s: ^Connection_Transport) {
 	wait.done(wait.user, error)
 }
 
+// Ends a readable wait with error, from a drive: the wait for readiness
+// failed (a cancelled task's wait, a socket gone), and asking again would
+// only fail again, a drive and a yield each time.
+connection_finish_readable :: proc(s: ^Connection_Transport, error: net.Network_Error) {
+	wait := s._readable
+
+	if !wait.active {
+		return
+	}
+
+	s._readable = {}
+	wait.done(wait.user, error)
+}
+
 // Lingering reads per drive before it yields to other tasks.
 CONNECTION_LINGER_ROUNDS :: 16
 
@@ -1006,6 +1020,7 @@ connection_suspend :: proc(s: ^Connection_Transport) -> rt.Resume_Result {
 	if error != .Pending {
 		connection_finish_pending(&s._read, connection_translate_kept(s, error, false))
 		connection_finish_pending(&s._write, connection_translate_kept(s, error, true))
+		connection_finish_readable(s, connection_translate_kept(s, error, false))
 		return .Yield
 	}
 

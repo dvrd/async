@@ -298,7 +298,7 @@ dial_finish :: proc(s: ^Stream) -> Error {
 			return error
 		}
 
-		s._yield = true
+		s._yield_requested = true
 		return .Pending
 	}
 
