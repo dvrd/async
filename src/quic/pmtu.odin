@@ -11,7 +11,10 @@ package quic
 // probe is not a congestion signal (RFC 8899 section 3), and a probe the
 // socket refuses (a size above the interface's MTU) is taken as lost. A path
 // that stops carrying the size reached falls back to the floor
-// (pmtu_too_large, pmtu_black_hole).
+// (pmtu_too_large, pmtu_black_hole). A probe goes only when the congestion
+// window has room for it and the pacer's bucket is full
+// (recovery_mtu_probe_ready): under a bulk send that never pauses, the
+// search moves on only in the sender's pauses.
 PMTU_MAX_PROBES :: 3
 // Datagrams above K_MIN_INITIAL_DATAGRAM lost with none of them acknowledged
 // that take the path for a black hole: it no longer carries max_datagram
@@ -38,11 +41,39 @@ Path_MTU :: struct {
 // transport parameters are known; a peer that sent none allows 65527.
 pmtu_configure :: proc(c: ^Connection, peer_max_udp_payload: u64) {
 	ceiling := int(min(peer_max_udp_payload, u64(CONNECTION_MAX_DATAGRAM)))
+	ceiling = max(ceiling, K_MIN_INITIAL_DATAGRAM)
 	c.pmtu = {
 		enabled = ceiling > c.max_datagram,
 		ceiling = ceiling,
 		high    = ceiling + 1,
 	}
+
+	// A configured max_datagram above what the peer takes comes down to it.
+	pmtu_cap(c, ceiling)
+}
+
+// Holds the connection's datagrams to size bytes: max_datagram and the
+// search's ceiling come down to it, and a larger probe in flight is
+// forgotten. For the peer's max_udp_payload_size, and for a sender that can
+// hold no larger datagram (exchange_udp, UDP_HOLD_BYTES).
+pmtu_cap :: proc(c: ^Connection, size: int) {
+	assert(size >= K_MIN_INITIAL_DATAGRAM)
+	p := &c.pmtu
+
+	if c.max_datagram > size {
+		pmtu_set(c, size)
+	}
+
+	if p.ceiling > size {
+		p.ceiling = size
+		p.high = min(p.high, size + 1)
+	}
+
+	if p.probe > size {
+		p.probe = 0
+	}
+
+	p.enabled = p.enabled && p.ceiling > c.max_datagram
 }
 
 // Back to the floor after the path changed: what the old path carried says
@@ -197,6 +228,21 @@ pmtu_lost :: proc(c: ^Connection) {
 	}
 
 	p.probe = 0
+}
+
+// The socket refused the probe in flight as larger than the path carries
+// (EMSGSIZE): its size is too large at once, without waiting for
+// PMTU_MAX_PROBES losses that would say the same.
+pmtu_refused :: proc(c: ^Connection, size: int) {
+	p := &c.pmtu
+
+	if p.probe == 0 {
+		return
+	}
+
+	p.high = min(p.high, size)
+	p.probe = 0
+	p.lost = 0
 }
 
 // The path no longer carries datagrams of size: the socket refused one

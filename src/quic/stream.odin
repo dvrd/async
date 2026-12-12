@@ -781,7 +781,13 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 			}
 
 			attach_ack(c, &req, .Application, now)
-			frame: [CONNECTION_MAX_DATAGRAM]u8 = ---
+			frame := scratch_take()
+
+			if frame == nil {
+				return 0, .Capacity, true
+			}
+
+			defer scratch_give(frame)
 			at, ok := encode_ack_if(c, frame[:], 0, req)
 
 			if ok {
@@ -824,7 +830,13 @@ send_owned_stream :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connecti
 		}
 
 		attach_ack(c, &req, .Application, now)
-		frame: [CONNECTION_MAX_DATAGRAM]u8 = ---
+		frame := scratch_take()
+
+		if frame == nil {
+			return 0, .Capacity, true
+		}
+
+		defer scratch_give(frame)
 		at, ok := encode_ack_if(c, frame[:], 0, req)
 
 		if !ok {

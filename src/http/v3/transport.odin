@@ -1236,17 +1236,29 @@ udp_sent :: proc(
 	n: int,
 	send_error: net.UDP_Send_Error,
 ) -> bool {
-	// A path MTU probe the socket refuses (larger than the interface allows),
-	// or has no room for, is lost, and found so by recovery: the connection
-	// goes on. It never waits in pending: a socket whose buffer holds less
-	// than the probe (macOS's 9216-byte default) would never take it, and
-	// the connection would wait for it for good.
+	// The socket has no room now: its buffer is full (EAGAIN), or the
+	// kernel's queue or buffers are (ENOBUFS, which the fork reports as
+	// .Insufficient_Resources).
+	full := send_error == .Would_Block || send_error == .Insufficient_Resources
+
+	// A path MTU probe never waits in pending, so the connection never waits
+	// on it. One the socket had no room for says nothing of the path: the
+	// search tries it again (pmtu_unsent). One the socket refused as larger
+	// than the path carries (EMSGSIZE, .Invalid_Argument) marks its size too
+	// large at once (pmtu_refused). Any other failure loses it, as recovery
+	// finds.
 	if send_error != nil && pending.mtu_probe {
+		if pending.transport != nil && full {
+			quic.pmtu_unsent(pending.transport)
+		} else if pending.transport != nil && send_error == .Invalid_Argument {
+			quic.pmtu_refused(pending.transport, pending.n)
+		}
+
 		pending.n = 0
 		return true
 	}
 
-	if send_error == .Would_Block {
+	if full {
 		udp_keep_pending(pending, datagram)
 		return true
 	}
@@ -1793,7 +1805,14 @@ live_deadline_send :: proc(s: ^Live) {
 			return
 		}
 
-		packet: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
+		packet := quic.scratch_take()
+
+		if packet == nil {
+			die(s, "send scratch")
+			return
+		}
+
+		defer quic.scratch_give(packet)
 		n, to, e := application_pump(
 			&s.transport,
 			s.migration_ready,
@@ -2606,7 +2625,13 @@ client_early_drive :: proc(c: ^Client) -> bool {
 		return client_fail(c, .Network, "early pending")
 	}
 
-	packet: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
+	packet := quic.scratch_take()
+
+	if packet == nil {
+		return client_fail(c, .Network, "send scratch")
+	}
+
+	defer quic.scratch_give(packet)
 
 	if c.pending_output.n == 0 {
 		now := transport_now_us()

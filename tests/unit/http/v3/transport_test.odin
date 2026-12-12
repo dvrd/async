@@ -797,25 +797,48 @@ h3_pending_holds_a_large_datagram_in_a_buffer_taken_when_needed :: proc(t: ^test
 	testing.expect_value(t, unset.n, 0)
 }
 
-// A path MTU probe the socket has no room for is lost, not kept to send
-// again: a socket whose buffer is smaller than the probe would never take
-// it, and the connection would wait on it for good. An ordinary datagram
-// waits in pending.
+// A path MTU probe never waits in the pending output. One the socket had no
+// room for (EAGAIN, or ENOBUFS) says nothing of the path: the search tries it
+// again, none of its losses counted. One the socket refused as larger than
+// the path carries (EMSGSIZE) marks its size too large at once. An ordinary
+// datagram the socket had no room for, for either reason, waits.
 @(test)
-h3_probe_the_socket_has_no_room_for_is_lost :: proc(t: ^testing.T) {
+h3_probe_send_failures_tell_room_from_size :: proc(t: ^testing.T) {
 	datagram: [2000]u8
-	probe := Pending_Datagram {
+	transport := new(quic.Connection)
+	defer free(transport)
+	quic.pmtu_configure(transport, 65527)
+
+	for no_room in ([?]net.UDP_Send_Error{.Would_Block, .Insufficient_Resources}) {
+		transport.pmtu.probe = len(datagram)
+		probe := Pending_Datagram {
+			n         = len(datagram),
+			mtu_probe = true,
+			transport = transport,
+			allocator = context.allocator,
+		}
+		testing.expect(t, udp_sent(&probe, datagram[:], 0, no_room))
+		testing.expect_value(t, probe.n, 0)
+		testing.expect_value(t, transport.pmtu.probe, 0)
+		testing.expect_value(t, transport.pmtu.lost, 0)
+		testing.expect_value(t, transport.pmtu.high, 65528)
+
+		data := Pending_Datagram {
+			n         = len(datagram),
+			allocator = context.allocator,
+		}
+		testing.expect(t, udp_sent(&data, datagram[:], 0, no_room))
+		testing.expect_value(t, data.n, len(datagram))
+	}
+
+	transport.pmtu.probe = len(datagram)
+	refused := Pending_Datagram {
 		n         = len(datagram),
 		mtu_probe = true,
-		allocator = context.allocator,
+		transport = transport,
 	}
-	testing.expect(t, udp_sent(&probe, datagram[:], 0, .Would_Block))
-	testing.expect_value(t, probe.n, 0)
-
-	data := Pending_Datagram {
-		n         = len(datagram),
-		allocator = context.allocator,
-	}
-	testing.expect(t, udp_sent(&data, datagram[:], 0, .Would_Block))
-	testing.expect_value(t, data.n, len(datagram))
+	testing.expect(t, udp_sent(&refused, datagram[:], 0, .Invalid_Argument))
+	testing.expect_value(t, refused.n, 0)
+	testing.expect_value(t, transport.pmtu.high, len(datagram))
+	testing.expect_value(t, transport.pmtu.probe, 0)
 }

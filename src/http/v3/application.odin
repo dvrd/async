@@ -1868,7 +1868,13 @@ live_pump_application :: proc(s: ^Live) {
 		return
 	}
 
-	packet: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
+	batch := udp_batch_take()
+
+	if batch == nil {
+		die(s, "send batch")
+		return
+	}
+
 	now := transport_now_us()
 	timer := quic.connection_timer(&s.transport, now)
 
@@ -1878,7 +1884,10 @@ live_pump_application :: proc(s: ^Live) {
 	released := paced && quic.pacer_wake(&s.transport, now)
 
 	if !released && timer.armed && timer.at <= now {
-		n, e := quic.connection_on_timeout(&s.transport, now, packet[:])
+		// The timer's packet is written where the batch's first one goes,
+		// and sent before the batch starts.
+		packet := batch_slot(batch)
+		n, e := quic.connection_on_timeout(&s.transport, now, packet)
 
 		if e != .None && !transport_output_wait(e) {
 			die(s, "application timeout")
@@ -1899,9 +1908,6 @@ live_pump_application :: proc(s: ^Live) {
 			}
 		}
 	}
-
-	batch := &udp_batch
-	assert(batch.count == 0)
 
 	for _ in 0 ..< 64 {
 		if s.pending_output.n > 0 {
@@ -1936,7 +1942,14 @@ live_pump_application :: proc(s: ^Live) {
 
 		// A path MTU probe goes alone: the socket may refuse it.
 		if quic.output_mtu_probe(&s.transport) {
-			probe: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
+			probe := quic.scratch_take()
+
+			if probe == nil {
+				die(s, "send scratch")
+				return
+			}
+
+			defer quic.scratch_give(probe)
 			copy(probe[:n], slot[:n])
 
 			if !batch_send_probe(
@@ -3062,7 +3075,13 @@ client_application_drive :: proc(c: ^Client) -> bool {
 		return true
 	}
 
-	packet: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
+	packet := quic.scratch_take()
+
+	if packet == nil {
+		return client_fail(c, .Network, "send scratch")
+	}
+
+	defer quic.scratch_give(packet)
 	now := transport_now_us()
 	timer := quic.connection_timer(&c.transport, now)
 
@@ -3961,7 +3980,13 @@ client_close_application :: proc(c: ^Client, code: Error_Code) {
 		return
 	}
 
-	packet: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
+	packet := quic.scratch_take()
+
+	if packet == nil {
+		return
+	}
+
+	defer quic.scratch_give(packet)
 	n, to, _ := application_pump(
 		&c.transport,
 		c.migration_ready,
@@ -3986,7 +4011,13 @@ client_close_application :: proc(c: ^Client, code: Error_Code) {
 // packet that says so.
 client_close_transport :: proc(c: ^Client, code: u64, reason: string) {
 	quic.fail(&c.transport, reason, code)
-	packet: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
+	packet := quic.scratch_take()
+
+	if packet == nil {
+		return
+	}
+
+	defer quic.scratch_give(packet)
 	n, to, _ := application_pump(
 		&c.transport,
 		c.migration_ready,
@@ -4085,7 +4116,13 @@ client_closing_service :: proc(c: ^Client) {
 		return
 	}
 
-	packet: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
+	packet := quic.scratch_take()
+
+	if packet == nil {
+		return
+	}
+
+	defer quic.scratch_give(packet)
 	n, to, _ := application_pump(
 		&c.transport,
 		c.migration_ready,
@@ -4343,7 +4380,13 @@ client_close_send :: proc(c: ^Client) -> Client_Error {
 	if c.transport.phase == .Draining { return .None }
 	if c.transport.phase == .Closed { return .None }
 
-	packet: [quic.CONNECTION_MAX_DATAGRAM]u8 = ---
+	packet := quic.scratch_take()
+
+	if packet == nil {
+		return .Network
+	}
+
+	defer quic.scratch_give(packet)
 	n, to, e := application_pump(
 		&c.transport,
 		c.migration_ready,

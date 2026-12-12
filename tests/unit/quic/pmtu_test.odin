@@ -165,3 +165,44 @@ pmtu_search_reaches_the_largest_udp_payload :: proc(t: ^testing.T) {
 	pmtu_configure(c, 1 << 62)
 	testing.expect_value(t, c.pmtu.ceiling, 65527)
 }
+
+// A max_datagram above what the peer takes comes down to its
+// max_udp_payload_size; pmtu_cap holds datagrams and the search to a size,
+// and forgets a larger probe in flight.
+@(test)
+pmtu_holds_datagrams_to_the_peer_and_to_a_cap :: proc(t: ^testing.T) {
+	c := pmtu_test_connection()
+	defer free(c)
+	pmtu_set(c, 3000)
+	pmtu_configure(c, 1500)
+	testing.expect_value(t, c.max_datagram, 1500)
+	testing.expect_value(t, c.model.max_datagram_size, 1500)
+	testing.expect(t, !c.pmtu.enabled)
+
+	pmtu_configure(c, 65527)
+	pmtu_set(c, 8000)
+	pmtu_test_probe(c, 9000, 4)
+	pmtu_cap(c, 4096)
+	testing.expect_value(t, c.max_datagram, 4096)
+	testing.expect_value(t, c.pmtu.ceiling, 4096)
+	testing.expect_value(t, c.pmtu.probe, 0)
+	testing.expect_value(t, pmtu_next(c), 0)
+}
+
+// A probe the socket refuses as larger than the path carries marks its size
+// too large at once, not after PMTU_MAX_PROBES losses; with no probe in
+// flight a refusal changes nothing.
+@(test)
+pmtu_refused_probe_is_too_large_at_once :: proc(t: ^testing.T) {
+	c := pmtu_test_connection()
+	defer free(c)
+	pmtu_configure(c, 65527)
+	pmtu_test_probe(c, 65527, 3)
+	pmtu_refused(c, 65527)
+	testing.expect_value(t, c.pmtu.high, 65527)
+	testing.expect_value(t, c.pmtu.probe, 0)
+	testing.expect_value(t, pmtu_next(c), (K_MIN_INITIAL_DATAGRAM + 65527) / 2)
+
+	pmtu_refused(c, 2000)
+	testing.expect_value(t, c.pmtu.high, 65527)
+}

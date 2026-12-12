@@ -1,9 +1,12 @@
 package http3
+import "base:runtime"
 import "shared:async/tls"
+import "shared:async/quic"
 import "core:crypto/x509"
 import "core:mem"
 import "core:net"
 import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -517,4 +520,97 @@ h3_fresh_connection_footprint_is_bounded_and_returned :: proc(t: ^testing.T) {
 	listener_close(&server.listener)
 	closed = true
 	testing.expect_value(t, tracker.current_memory_allocated, i64(0))
+}
+
+// The stack of a macOS secondary thread by default. The address sanitizer
+// pads every frame with redzones, so a sanitized build gets four times as
+// much.
+CLIENT_THREAD_STACK :: 4 * 512 * 1024 when .Address in ODIN_SANITIZER_FLAGS else 512 * 1024
+
+Client_Thread_Job :: struct {
+	ctx:    runtime.Context,
+	port:   int,
+	roots:  []^x509.Certificate,
+	pool:   ^Pool,
+	result: Client_Error,
+	done:   bool,
+}
+
+// A request through a pool on a thread with the stack a macOS secondary
+// thread gets by default: the client's send and receive paths take their
+// datagram buffers (64 KiB each) from the thread's scratch, so they fit
+// beside the exchange's own result.
+@(test)
+h3_client_exchange_fits_a_default_thread_stack :: proc(t: ^testing.T) {
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	probe: Retry_Probe
+	server := new(Retry_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = retry_test_handler,
+		on_request_user      = &probe,
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	worker := thread.create_and_start_with_poly_data(
+		server,
+		proc(s: ^Retry_Server) {for !sync.atomic_load(&s.stop) {listener_step(&s.listener); thread.yield()}},
+	)
+	defer thread.destroy(worker)
+	defer {
+		sync.atomic_store(&server.stop, true)
+		thread.join(worker)
+	}
+
+	roots: tls.Cert_Pool
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer tls.cert_pool_destroy(&roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	job := Client_Thread_Job {
+		ctx   = context,
+		port  = port,
+		roots = roots.roots[:roots.count],
+		pool  = pool,
+	}
+	attributes: posix.pthread_attr_t
+	testing.expect_value(t, posix.pthread_attr_init(&attributes), posix.Errno.NONE)
+	defer posix.pthread_attr_destroy(&attributes)
+	testing.expect_value(t, posix.pthread_attr_setstacksize(&attributes, CLIENT_THREAD_STACK), posix.Errno.NONE)
+	client: posix.pthread_t
+	started := posix.pthread_create(
+		&client,
+		&attributes,
+		proc "c" (data: rawptr) -> rawptr {
+			job := cast(^Client_Thread_Job)data
+			context = job.ctx
+			result := pool_exchange_request(
+				job.pool,
+				{net.IP4_Loopback, job.port},
+				"synthetic.invalid",
+				{method = "GET", target = "/", authority = "synthetic.invalid"},
+				job.roots,
+				time.time_add(time.now(), E2E_EXCHANGE_WAIT),
+			)
+			job.result = result.error
+			// Not a thread of core:thread: its scratch is freed here.
+			quic.scratch_release()
+			job.done = true
+			return nil
+		},
+		&job,
+	)
+	testing.expect_value(t, started, posix.Errno.NONE)
+	posix.pthread_join(client, nil)
+	testing.expect(t, job.done)
+	testing.expect_value(t, job.result, Client_Error.None)
+	testing.expect_value(t, probe.calls, 1)
 }

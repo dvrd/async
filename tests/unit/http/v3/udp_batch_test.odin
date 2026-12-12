@@ -58,6 +58,7 @@ batch_takes_a_largest_datagram_alone :: proc(t: ^testing.T) {
 @(test)
 segmented_failure_tells_the_path_from_the_kernel :: proc(t: ^testing.T) {
 	testing.expect_value(t, segmented_failure(.EAGAIN, 4096), Segmented_Result.Would_Block)
+	testing.expect_value(t, segmented_failure(.ENOBUFS, 4096), Segmented_Result.Would_Block)
 	testing.expect_value(t, segmented_failure(.EMSGSIZE, 4096), Segmented_Result.Too_Large)
 	testing.expect_value(t, segmented_failure(.EINVAL, 4096), Segmented_Result.Invalid)
 	testing.expect_value(t, segmented_failure(.EINVAL, quic.K_MIN_INITIAL_DATAGRAM), Segmented_Result.Refused)

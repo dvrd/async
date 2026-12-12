@@ -258,12 +258,35 @@ early_seal_and_emit :: proc(
 		return 0, .Capacity
 	}
 
-	plain: [CONNECTION_MAX_DATAGRAM]u8 = ---
-	copy(plain[:], content)
+	// The recovery model admits the packet first, its encoding written to
+	// dst, which the sealed packet then overwrites: one it holds back is
+	// never sealed.
+	req := request
+	req.bytes = total
+	written, err := recovery_emit(&c.model, now, dst, req)
+
+	if err != .None {
+		return 0, map_recovery(err)
+	}
+
+	if written != total {
+		fail(c, "size")
+		return 0, .Protocol
+	}
+
+	plain := scratch_take()
+
+	if plain == nil {
+		fail(c, "seal scratch")
+		return 0, .Capacity
+	}
+
+	defer scratch_give(plain)
+	copy(plain, content)
 	mem.zero_slice(plain[len(content):plain_n])
-	packet: [CONNECTION_MAX_DATAGRAM]u8 = ---
+	packet := dst[:total]
 	hn, _, he := long_header_encode_v1(
-		packet[:],
+		packet,
 		{
 			kind = .Zero_RTT,
 			destination_id = c.peer_cid[:c.peer_cid_len],
@@ -275,6 +298,7 @@ early_seal_and_emit :: proc(
 		},
 	)
 	if he != .None || hn != header_n {
+		fail(c, "long header")
 		return 0, .Protocol
 	}
 
@@ -287,24 +311,13 @@ early_seal_and_emit :: proc(
 	)
 
 	if e != .None || n != plain_n + 16 {
+		fail(c, "seal")
 		return 0, .Handshake
 	}
 
-	if handshake_zero_rtt_header_protection_apply(&c.hs, packet[:total]) != .None {
+	if handshake_zero_rtt_header_protection_apply(&c.hs, packet) != .None {
+		fail(c, "header protection")
 		return 0, .Handshake
-	}
-
-	req := request
-	req.bytes = total
-	discard: [CONNECTION_MAX_DATAGRAM]u8 = ---
-	written, err := recovery_emit(&c.model, now, discard[:], req)
-
-	if err != .None {
-		return 0, map_recovery(err)
-	}
-
-	if written != total {
-		return 0, .Protocol
 	}
 
 	c.output_eliciting = false
@@ -315,7 +328,6 @@ early_seal_and_emit :: proc(
 		}
 	}
 
-	copy(dst, packet[:total])
 	return total, .None
 }
 
@@ -351,8 +363,14 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 		return .Discarded
 	}
 
-	packet: [CONNECTION_MAX_DATAGRAM]u8 = ---
-	copy(packet[:], datagram)
+	packet := scratch_take()
+
+	if packet == nil {
+		return .Capacity
+	}
+
+	defer scratch_give(packet)
+	copy(packet, datagram)
 	if handshake_zero_rtt_header_protection_remove(&c.hs, packet[:size]) != .None {
 		c.reason = "early header protection"
 		return .Discarded
@@ -386,10 +404,16 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 		return .Discarded
 	}
 
-	plain: [CONNECTION_MAX_DATAGRAM]u8 = ---
+	plain := scratch_take()
+
+	if plain == nil {
+		return .Capacity
+	}
+
+	defer scratch_give(plain)
 	n, oe := handshake_zero_rtt_payload_open(
 		&c.hs,
-		plain[:],
+		plain,
 		packet[:header],
 		packet[header:size],
 		full,
@@ -464,7 +488,13 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 		parsed.max_stream_data ||
 		parsed.max_streams_bidi ||
 		parsed.max_streams_uni
-	shadow: [CONNECTION_MAX_DATAGRAM]u8 = ---
+	shadow := scratch_take()
+
+	if shadow == nil {
+		return .Capacity
+	}
+
+	defer scratch_give(shadow)
 	if !shadow_packet(
 		c,
 		shadow[:size],

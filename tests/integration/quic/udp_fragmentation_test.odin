@@ -38,3 +38,42 @@ conn_udp_facade_configures_each_borrowed_socket_generation :: proc(t: ^testing.T
 	assert(async.unregister(&r, &owner) == nil)
 	assert(async.destroy(&r) == nil)
 }
+
+// A connection that exchange_udp drives keeps its datagrams within the hold
+// that takes them while a send is pending (UDP_HOLD_BYTES), even one whose
+// max_datagram had grown past it and that pads every packet to it: no packet
+// the recovery model admitted is then refused as .Capacity.
+@(test)
+conn_udp_exchange_holds_datagrams_to_its_hold :: proc(t: ^testing.T) {
+	p := open_pair(t, wide_limits(), true)
+	defer close_pair(p)
+	settle(t, p)
+	quic.pmtu_set(p.client, 8000)
+	p.client.model.congestion_window = 1 << 20
+	n, we := quic.write(p.client, 0, []u8{1, 2, 3}, false)
+	testing.expect(t, we == .None && n == 3)
+	r: async.Runtime
+	assert(async.init(&r, {workers = 1, task_capacity = 1, io_capacity = 2}) == nil)
+	owner := async.Task {
+		resume = proc(_: rawptr) -> async.Resume_Result {return .Waiting},
+	}
+	assert(async.register(&r, &owner) == nil)
+	socket, error := rt.bind_udp(&r, &owner, {net.IP4_Loopback, 0})
+	assert(error == nil)
+	peer, pe := rt.bind_udp(&r, &owner, {net.IP4_Loopback, 0})
+	assert(pe == nil)
+	peer_endpoint, be := rt.udp_bound_endpoint(peer)
+	assert(be == nil)
+	send_buf := make([]u8, quic.CONNECTION_MAX_DATAGRAM)
+	defer delete(send_buf)
+	// Outside a task the send itself does not complete; what matters is the
+	// datagram the hold took.
+	_, _, cause := quic.exchange_udp(p.client, socket, peer_endpoint, nil, send_buf, us(p.link.now))
+	testing.expect(t, cause != .Capacity, "an admitted packet the hold refused")
+	testing.expectf(t, p.client.udp_hold_len > 0 && p.client.udp_hold_len <= quic.UDP_HOLD_BYTES, "a hold of %d bytes", p.client.udp_hold_len)
+	testing.expect_value(t, p.client.max_datagram, quic.UDP_HOLD_BYTES)
+	assert(async.close(socket) == nil)
+	assert(async.close(peer) == nil)
+	assert(async.unregister(&r, &owner) == nil)
+	assert(async.destroy(&r) == nil)
+}

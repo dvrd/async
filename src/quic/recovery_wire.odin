@@ -168,8 +168,14 @@ recovery_emit :: proc(
 	in_flight := eliciting || req.padding
 	// Every byte of body[:at] and of wire[:target] is written below: neither
 	// is cleared first, a cost that would grow with K_MAX_DATAGRAM, not with
-	// the packet.
-	body: [K_MAX_DATAGRAM]u8 = ---
+	// the packet. Both are the thread's (scratch_take), off the stack.
+	body := scratch_take()
+
+	if body == nil {
+		return 0, .Allocation
+	}
+
+	defer scratch_give(body)
 	flags: u8
 	at := 6
 	put_u32(body[:], RECOVERY_WIRE_MAGIC)
@@ -416,7 +422,13 @@ recovery_emit :: proc(
 		}
 	}
 
-	wire: [K_MAX_DATAGRAM]u8 = ---
+	wire := scratch_take()
+
+	if wire == nil {
+		return 0, .Allocation
+	}
+
+	defer scratch_give(wire)
 	dcid := m.peer_cid[:m.peer_cid_len]
 	scid := m.local_cid[:m.local_cid_len]
 

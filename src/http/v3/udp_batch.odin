@@ -1,5 +1,7 @@
 package http3
 
+import "base:runtime"
+import "core:mem"
 import "core:net"
 @(require) import "core:sync"
 @(require) import "core:sys/posix"
@@ -37,9 +39,46 @@ Datagram_Batch :: struct {
 	eliciting: bool,
 }
 
-// One per thread: a pass fills and sends it before it returns.
+// One per thread: a pass fills and sends it before it returns. Taken from the
+// heap the first time a thread sends a pass (udp_batch_take), not static
+// thread-local storage, which glibc carves out of every thread's stack; a
+// thread of core:thread frees it when it ends (udp_batch_release).
 @(thread_local)
-udp_batch: Datagram_Batch
+udp_batch: ^Datagram_Batch
+
+@(init)
+udp_batch_init :: proc "contextless" () {
+	runtime.add_thread_local_cleaner(udp_batch_release)
+}
+
+// The thread's batch, empty. Nil when the heap cannot give one.
+udp_batch_take :: proc() -> ^Datagram_Batch {
+	if udp_batch == nil {
+		memory, failed := mem.alloc_bytes_non_zeroed(
+			size_of(Datagram_Batch),
+			align_of(Datagram_Batch),
+			runtime.heap_allocator(),
+		)
+
+		if failed != nil {
+			return nil
+		}
+
+		udp_batch = cast(^Datagram_Batch)raw_data(memory)
+		udp_batch.count = 0
+		udp_batch.used = 0
+		udp_batch.eliciting = false
+	}
+
+	assert(udp_batch.count == 0)
+
+	return udp_batch
+}
+
+udp_batch_release :: proc() {
+	free(udp_batch, runtime.heap_allocator())
+	udp_batch = nil
+}
 
 // Set once a kernel refused UDP_SEGMENT: every batch then goes out a
 // datagram at a time.
@@ -222,6 +261,8 @@ batch_send_each :: proc(
 
 Segmented_Result :: enum {
 	Sent,
+	// No room in the socket's buffer or the kernel's (EAGAIN, ENOBUFS): the
+	// first datagram waits in the pending output.
 	Would_Block,
 	// The kernel does not segment UDP: send a datagram at a time.
 	Refused,
@@ -238,7 +279,7 @@ Segmented_Result :: enum {
 // refusing segmentation.
 segmented_failure :: proc(errno: posix.Errno, segment: int) -> Segmented_Result {
 	#partial switch errno {
-	case .EAGAIN:
+	case .EAGAIN, .ENOBUFS:
 		return .Would_Block
 	case .EIO, .ENOPROTOOPT, .EOPNOTSUPP:
 		return .Refused

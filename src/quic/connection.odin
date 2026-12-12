@@ -21,6 +21,7 @@
 
 package quic
 
+import "base:runtime"
 import "core:bytes"
 import "core:crypto"
 import "core:crypto/x509"
@@ -52,6 +53,98 @@ CONNECTION_MAX_RECEIVE :: 4096
 // padded further (seal_and_emit).
 CLOSING_DATAGRAM_MAX :: K_MIN_INITIAL_DATAGRAM
 CID_CAP :: 20
+
+// The buffers of the largest datagram that building, sealing and opening a
+// packet work in, taken from the thread rather than the stack. On the stack
+// they took about 450 KiB on the send path, more than a small thread's stack
+// holds (512 KiB on macOS). A thread takes a buffer from the heap the first
+// time it needs that many at once and keeps it for the next packet; a thread
+// of core:thread frees them when it ends (scratch_release). A send path holds
+// at most SCRATCH_BUFFERS at once: the HTTP/3 pass's own datagram, the
+// frames, the padded plaintext and the recovery model's two (the receive
+// path, the packet, its plaintext, its model encoding and a reset check's
+// two).
+SCRATCH_BUFFERS :: 5
+
+Datagram_Scratch :: struct {
+	buffers: [SCRATCH_BUFFERS][]u8,
+	taken:   bit_set[0 ..< SCRATCH_BUFFERS],
+	// Where each taken buffer was taken, which the assertion names.
+	holders: [SCRATCH_BUFFERS]runtime.Source_Code_Location,
+}
+
+@(thread_local)
+thread_scratch: Datagram_Scratch
+
+@(init)
+scratch_init :: proc "contextless" () {
+	runtime.add_thread_local_cleaner(scratch_release)
+}
+
+// A buffer of CONNECTION_MAX_DATAGRAM bytes, the thread's until
+// scratch_give. Nil when the heap cannot give one. More than SCRATCH_BUFFERS
+// taken at once is a path that holds more than it was counted for: an
+// assertion.
+scratch_take :: proc(location := #caller_location) -> []u8 {
+	s := &thread_scratch
+
+	for &buffer, i in s.buffers {
+		if i in s.taken {
+			continue
+		}
+
+		if buffer == nil {
+			made, failed := mem.alloc_bytes_non_zeroed(
+				CONNECTION_MAX_DATAGRAM,
+				allocator = runtime.heap_allocator(),
+			)
+
+			if failed != nil {
+				return nil
+			}
+
+			buffer = made
+		}
+
+		s.taken += { i }
+		s.holders[i] = location
+
+		return buffer
+	}
+
+	for holder in s.holders {
+		runtime.print_caller_location(holder)
+		runtime.print_string("\n")
+	}
+
+	panic("more scratch buffers taken at once than SCRATCH_BUFFERS", location)
+}
+
+scratch_give :: proc(buffer: []u8) {
+	s := &thread_scratch
+
+	for b, i in s.buffers {
+		if raw_data(b) == raw_data(buffer) {
+			assert(i in s.taken)
+			s.taken -= { i }
+			return
+		}
+	}
+
+	panic("a scratch buffer this thread did not give")
+}
+
+// Frees the thread's buffers, none of which may still be taken.
+scratch_release :: proc() {
+	s := &thread_scratch
+	assert(s.taken == {})
+
+	for &buffer in s.buffers {
+		delete(buffer, runtime.heap_allocator())
+		buffer = nil
+	}
+}
+
 PATH_RESPONSE_SLOTS :: 16
 
 // AEAD limits (RFC 9001 section 6.6). A connection seals at most
@@ -1076,8 +1169,14 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	}
 
 	previous_keys_tick(c, now)
-	packet: [CONNECTION_MAX_DATAGRAM]u8 = ---
-	copy(packet[:], datagram)
+	packet := scratch_take()
+
+	if packet == nil {
+		return .Capacity
+	}
+
+	defer scratch_give(packet)
+	copy(packet, datagram)
 	if handshake_header_protection_remove(
 		&c.hs,
 		packet[:consumed],
@@ -1126,10 +1225,16 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		return discard_reset(c, datagram)
 	}
 
-	plain: [CONNECTION_MAX_DATAGRAM]u8 = ---
+	plain := scratch_take()
+
+	if plain == nil {
+		return .Capacity
+	}
+
+	defer scratch_give(plain)
 	pn, oerr := handshake_payload_open(
 		&c.hs,
-		plain[:],
+		plain,
 		packet[:header_end],
 		packet[header_end:consumed],
 		level,
@@ -1262,7 +1367,13 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 		parsed.max_stream_data ||
 		parsed.max_streams_bidi ||
 		parsed.max_streams_uni
-	shadow: [CONNECTION_MAX_DATAGRAM]u8 = ---
+	shadow := scratch_take()
+
+	if shadow == nil {
+		return .Capacity
+	}
+
+	defer scratch_give(shadow)
 	if len(datagram) > len(shadow) ||
 	   !shadow_packet(
 			   c,
@@ -2748,7 +2859,13 @@ send_crypto :: proc(
 	}
 
 	attach_ack(c, &req, space, now)
-	frame: [CONNECTION_MAX_DATAGRAM]u8 = ---
+	frame := scratch_take()
+
+	if frame == nil {
+		return 0, .Capacity
+	}
+
+	defer scratch_give(frame)
 	at := 0
 	aok: bool
 	at, aok = encode_ack_if(c, frame[:], at, req)
@@ -3171,8 +3288,9 @@ seal_and_emit :: proc(
 	// a cost that grows with the datagram.
 	sent := req
 	sent.bytes = total
-	discard: [CONNECTION_MAX_DATAGRAM]u8 = ---
-	n, err := recovery_emit(&c.model, now, discard[:], sent)
+	// The model's encoding goes to dst, which the sealed packet then
+	// overwrites.
+	n, err := recovery_emit(&c.model, now, dst, sent)
 
 	if err != .None {
 		c.reason = "harness emit"
@@ -3198,8 +3316,19 @@ seal_and_emit :: proc(
 	// zeros to plain_len in a copy only when it is shorter.
 	plaintext := content
 
-	plain: [CONNECTION_MAX_DATAGRAM]u8 = ---
+	plain: []u8
+	defer if plain != nil {
+		scratch_give(plain)
+	}
+
 	if plain_len != len(content) {
+		plain = scratch_take()
+
+		if plain == nil {
+			fail(c, "seal scratch")
+			return 0, .Capacity
+		}
+
 		copy(plain[:len(content)], content)
 		mem.zero_slice(plain[len(content):plain_len])
 		plaintext = plain[:plain_len]
@@ -3719,8 +3848,14 @@ observe_unrouted_reset :: proc(c: ^Connection, packet: []u8) -> bool {
 reset_packet_authenticated :: proc(c: ^Connection, packet: []u8) -> bool {
 	keys := c.hs.one_rtt_read
 	defer packet_keys_clear(&keys)
-	buf: [CONNECTION_MAX_DATAGRAM]u8 = ---
-	copy(buf[:], packet)
+	buf := scratch_take()
+
+	if buf == nil {
+		return false
+	}
+
+	defer scratch_give(buf)
+	copy(buf, packet)
 	raw := buf[:len(packet)]
 
 	if header_protection_remove(raw, &keys, .One_RTT, c.local_cid_len) != .None {
@@ -3754,9 +3889,15 @@ reset_packet_authenticated :: proc(c: ^Connection, packet: []u8) -> bool {
 		return false
 	}
 
-	plain: [CONNECTION_MAX_DATAGRAM]u8 = ---
-	defer crypto.zero_explicit(&plain, size_of(plain))
-	_, oe := payload_open(plain[:], raw[:end], raw[end:], &keys, pn)
+	plain := scratch_take()
+
+	if plain == nil {
+		return false
+	}
+
+	defer scratch_give(plain)
+	defer crypto.zero_explicit(raw_data(plain), len(plain))
+	_, oe := payload_open(plain, raw[:end], raw[end:], &keys, pn)
 
 	return oe == .None || oe == .Invalid_Header && fields.reserved_bits != 0
 }
@@ -4377,7 +4518,13 @@ post_handshake_pump :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connec
 	}
 
 	attach_ack(c, &request, .Application, now)
-	frame: [CONNECTION_MAX_DATAGRAM]u8 = ---
+	frame := scratch_take()
+
+	if frame == nil {
+		return 0, .Capacity, true
+	}
+
+	defer scratch_give(frame)
 	at, ok := encode_ack_if(c, frame[:], 0, request)
 
 	if !ok {

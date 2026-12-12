@@ -11,8 +11,7 @@ import async "shared:async/runtime"
 // That restart is not connection migration.
 
 // The largest datagram exchange_udp holds while its send is pending: a
-// connection it drives keeps its datagrams this small (a larger one is
-// .Capacity).
+// connection it drives keeps its datagrams this small (pmtu_cap).
 UDP_HOLD_BYTES :: 4096
 
 exchange_udp :: proc(
@@ -113,6 +112,10 @@ flush_udp :: proc(
 		return n, err != .None, err
 	}
 
+	// The hold takes the datagram while its send is pending: none may be
+	// larger, so a packet the recovery model admitted always fits it.
+	pmtu_cap(c, UDP_HOLD_BYTES)
+
 	// A closing connection sends only the CONNECTION_CLOSE it owes.
 	if len(send_buf) == 0 { return 0, false, .None }
 	if c.phase == .Closed { return 0, false, .None }
@@ -140,10 +143,7 @@ flush_udp :: proc(
 		return 0, !soft, err
 	}
 
-	if n > len(c.udp_hold) {
-		return 0, true, .Capacity
-	}
-
+	assert(n <= len(c.udp_hold))
 	copy(c.udp_hold[:n], send_buf[:n])
 	c.udp_hold_len = n
 	c.udp_hold_peer = target

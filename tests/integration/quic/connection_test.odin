@@ -8,8 +8,10 @@ import "core:crypto/sha2"
 import "core:crypto/x509"
 import "core:encoding/pem"
 import "core:fmt"
+import "base:runtime"
 import "core:mem"
 import "core:net"
+import "core:sys/posix"
 import "core:testing"
 import "core:time"
 import "shared:async"
@@ -358,7 +360,9 @@ tick_of :: proc(at: i64) -> sim.Tick {
 }
 
 post :: proc(p: ^Pair, c: ^quic.Connection, plan: sim.Plan) -> (int, quic.Connection_Error) {
-	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+	// On the heap: small_stack_run drives a pair on a small stack.
+	buf := make([]u8, quic.CONNECTION_MAX_DATAGRAM)
+	defer delete(buf)
 	n, err := quic.pump(c, us(p.link.now), buf[:])
 	if err != .None || n == 0 {
 		return n, err
@@ -371,7 +375,9 @@ post :: proc(p: ^Pair, c: ^quic.Connection, plan: sim.Plan) -> (int, quic.Connec
 }
 
 deliver :: proc(p: ^Pair, until: i64) -> quic.Connection_Error {
-	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+	// On the heap: small_stack_run drives a pair on a small stack.
+	buf := make([]u8, quic.CONNECTION_MAX_DATAGRAM)
+	defer delete(buf)
 	for {
 		ev, ok, err := sim.step(&p.link, sim.Tick(until), buf[:])
 		if err != .None {
@@ -438,7 +444,9 @@ pace :: proc(p: ^Pair) -> bool {
 		return false
 	}
 	p.link.now = max(p.link.now, tick_of(at))
-	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+	// On the heap: small_stack_run drives a pair on a small stack.
+	buf := make([]u8, quic.CONNECTION_MAX_DATAGRAM)
+	defer delete(buf)
 	n, e := quic.connection_on_timeout(first, us(p.link.now), buf[:])
 	if e == .None && n > 0 {
 		src, dst := endpoint(first, p)
@@ -3437,7 +3445,9 @@ conn_stateless_reset_with_a_zero_length_local_cid :: proc(t: ^testing.T) {
 // Sends what c has, dropping a datagram the link is too small for as a path
 // that refuses it would. A probe is the only datagram that can be too large.
 pmtu_post :: proc(t: ^testing.T, p: ^Pair, c: ^quic.Connection, silent := false) -> int {
-	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+	// On the heap: small_stack_run drives a pair on a small stack.
+	buf := make([]u8, quic.CONNECTION_MAX_DATAGRAM)
+	defer delete(buf)
 	n, err := quic.pump(c, us(p.link.now), buf[:])
 
 	if err != .None || n == 0 {
@@ -3455,7 +3465,9 @@ pmtu_post :: proc(t: ^testing.T, p: ^Pair, c: ^quic.Connection, silent := false)
 // With silent, a datagram larger than the link carries is lost without a
 // word, as over a path whose ICMP messages are filtered.
 pmtu_drive :: proc(t: ^testing.T, p: ^Pair, rounds: int, silent := false) {
-	buf: [quic.CONNECTION_MAX_DATAGRAM]u8
+	// On the heap: small_stack_run drives a pair on a small stack.
+	buf := make([]u8, quic.CONNECTION_MAX_DATAGRAM)
+	defer delete(buf)
 
 	for _ in 0 ..< rounds {
 		sent := pmtu_post(t, p, p.client, silent) + pmtu_post(t, p, p.server, silent)
@@ -3510,6 +3522,83 @@ pmtu_pair :: proc(t: ^testing.T, mtu: int) -> ^Pair {
 	p.client.model.congestion_window = 4 * quic.CONNECTION_MAX_DATAGRAM
 	p.server.model.congestion_window = 4 * quic.CONNECTION_MAX_DATAGRAM
 	return p
+}
+
+// The stack a thread is given for small_stack_run: well under the 512 KiB
+// of a macOS secondary thread, which the buffers of the largest datagram
+// (64 KiB each) used to fill on the send path alone. The address sanitizer
+// pads every frame with redzones, so a sanitized build gets four times as
+// much.
+SMALL_STACK :: 4 * 256 * 1024 when .Address in ODIN_SANITIZER_FLAGS else 256 * 1024
+
+Small_Stack_Job :: struct {
+	ctx:  runtime.Context,
+	work: proc(job: ^Small_Stack_Job),
+	t:    ^testing.T,
+	done: bool,
+}
+
+// Runs job.work on a thread whose stack is SMALL_STACK bytes: a path that
+// needs more overflows it, and the test crashes.
+small_stack_run :: proc(t: ^testing.T, job: ^Small_Stack_Job) {
+	job.ctx = context
+	job.t = t
+	attributes: posix.pthread_attr_t
+	testing.expect_value(t, posix.pthread_attr_init(&attributes), posix.Errno.NONE)
+	defer posix.pthread_attr_destroy(&attributes)
+	testing.expect_value(t, posix.pthread_attr_setstacksize(&attributes, SMALL_STACK), posix.Errno.NONE)
+	thread: posix.pthread_t
+	started := posix.pthread_create(
+		&thread,
+		&attributes,
+		proc "c" (data: rawptr) -> rawptr {
+			job := cast(^Small_Stack_Job)data
+			context = job.ctx
+			job.work(job)
+			// Not a thread of core:thread: its scratch is freed here.
+			quic.scratch_release()
+			job.done = true
+			return nil
+		},
+		job,
+	)
+	testing.expect_value(t, started, posix.Errno.NONE)
+	posix.pthread_join(thread, nil)
+	testing.expect(t, job.done)
+}
+
+// A pair raises its datagrams to the largest, carries data in them and
+// acknowledges it, all on a thread with a small stack: building, sealing
+// and opening a datagram take their buffers from the thread's scratch, not
+// from the stack.
+@(test)
+conn_largest_datagrams_fit_a_small_stack :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	job := Small_Stack_Job {
+		work = proc(job: ^Small_Stack_Job) {
+			t := job.t
+			p := pmtu_pair(t, quic.CONNECTION_MAX_DATAGRAM)
+			defer close_pair(p)
+			pmtu_drive(t, p, 64)
+			testing.expect_value(t, p.client.max_datagram, quic.CONNECTION_MAX_DATAGRAM)
+			body := make([]u8, 3 * quic.CONNECTION_MAX_DATAGRAM)
+			defer delete(body)
+
+			for &octet, i in body {
+				octet = u8(i * 7)
+			}
+
+			n, we := quic.write(p.client, 0, body, true)
+			testing.expect(t, we == .None && n == len(body))
+			pmtu_drive(t, p, 400)
+			got := make([]u8, len(body) + 1)
+			defer delete(got)
+			read, fin, re := quic.read(p.server, 0, got)
+			testing.expect(t, re == .None && fin && read == len(body))
+			testing.expect(t, string(got[:read]) == string(body))
+		},
+	}
+	small_stack_run(t, &job)
 }
 
 // A probe is no larger than the congestion window has room for: with the

@@ -984,3 +984,29 @@ pacer_wake_disarms_a_due_pacing_timer :: proc(t: ^testing.T) {
 	_, armed = recovery_pacing_timer(&c.model)
 	testing.expect(t, !armed, "and disarmed")
 }
+
+// A thread's scratch gives each taker its own buffer of the largest
+// datagram, taken from the heap only when that many are held at once, and
+// the same one again once it is given back; released, it holds none.
+@(test)
+scratch_takes_buffers_only_as_needed :: proc(t: ^testing.T) {
+	scratch_release()
+	frame := scratch_take()
+	plain := scratch_take()
+	testing.expect_value(t, len(frame), CONNECTION_MAX_DATAGRAM)
+	testing.expect_value(t, len(plain), CONNECTION_MAX_DATAGRAM)
+	testing.expect(t, raw_data(frame) != raw_data(plain))
+	testing.expect(t, thread_scratch.buffers[2] == nil, "a third was never needed")
+	scratch_give(frame)
+	again := scratch_take()
+	testing.expect(t, raw_data(again) == raw_data(frame))
+	scratch_give(again)
+	scratch_give(plain)
+	testing.expect(t, thread_scratch.taken == {})
+
+	scratch_release()
+
+	for buffer in thread_scratch.buffers {
+		testing.expect(t, buffer == nil)
+	}
+}
