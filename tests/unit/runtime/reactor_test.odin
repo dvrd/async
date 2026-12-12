@@ -126,8 +126,76 @@ composed_timer_preserves_earlier_cutoff_and_io_state :: proc(t: ^testing.T) {
 	testing.expect_value(t, task.timer_deadline, first + 50)
 	reactor_prepare_task(&r.reactors[0], &task)
 	testing.expect(t, !task.timer_active)
+	// The disarmed entry stays until it comes due, then goes unwoken.
+	testing.expect_value(t, r.reactors[0].timer_heap[0], &task)
+	sync.lock(&r.reactors[0].mu)
+	expire_timers_locked(&r.reactors[0], first)
+	sync.unlock(&r.reactors[0].mu)
 	testing.expect_value(t, task.timer_heap_index, u32(0))
 	testing.expect_value(t, r.reactors[0].timer_heap[0], &other)
+	testing.expect_value(t, r.reactors[0].timer_count, 1)
+}
+
+// A task that re-arms its timer on every resume keeps one heap entry. A
+// later deadline moves nothing: when the entry's earlier key comes due, the
+// entry is re-sorted by the later deadline and the task is not woken, and it
+// is woken when that deadline comes. An earlier deadline moves the entry up
+// at once and fires then. A disarmed entry is dropped unwoken.
+@(test)
+task_timer_entry_follows_a_later_and_an_earlier_deadline :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 2, io_capacity = 1}) == nil)
+	defer destroy(&r)
+	rx := &r.reactors[0]
+	task, other: Task
+	task.io_head, other.io_head = -1, -1
+	base := reactor_now(rx) + i64(time.Hour)
+	expire :: proc(rx: ^Reactor, now: i64) {
+		sync.lock(&rx.mu)
+		expire_timers_locked(rx, now)
+		sync.unlock(&rx.mu)
+	}
+
+	// Extended: armed at base + 10, then (a new resume) at base + 30.
+	assert(reactor_sleep(rx, &task, base + 10) == .Pending)
+	assert(reactor_sleep(rx, &other, base + 20) == .Pending)
+	index := task.timer_heap_index
+	reactor_prepare_task(rx, &task)
+	assert(reactor_sleep(rx, &task, base + 30) == .Pending)
+	testing.expect_value(t, task.timer_heap_index, index)
+	testing.expect_value(t, task.timer_key, base + 10)
+	testing.expect_value(t, rx.timer_count, 2)
+	expire(rx, base + 10)
+	testing.expect(t, task.timer_active, "not woken at the key it moved past")
+	testing.expect_value(t, task.timer_key, base + 30)
+	testing.expect_value(t, rx.timer_heap[0], &other)
+	expire(rx, base + 29)
+	testing.expect(t, task.timer_active, "not woken before its deadline")
+	testing.expect(t, !other.timer_active, "the other timer fired at its own deadline")
+	expire(rx, base + 30)
+	testing.expect(t, !task.timer_active, "woken at its deadline")
+	testing.expect_value(t, task.timer_heap_index, u32(0))
+	testing.expect_value(t, rx.timer_count, 0)
+
+	// Shortened: armed at base + 100, then (a new resume) at base + 50.
+	assert(reactor_sleep(rx, &other, base + 70) == .Pending)
+	assert(reactor_sleep(rx, &task, base + 100) == .Pending)
+	reactor_prepare_task(rx, &task)
+	assert(reactor_sleep(rx, &task, base + 50) == .Pending)
+	testing.expect_value(t, task.timer_key, base + 50)
+	testing.expect_value(t, rx.timer_heap[0], &task)
+	expire(rx, base + 49)
+	testing.expect(t, task.timer_active, "not woken before its deadline")
+	expire(rx, base + 50)
+	testing.expect(t, !task.timer_active, "woken at the earlier deadline")
+	testing.expect(t, other.timer_active)
+
+	// Disarmed: the entry is dropped when it comes due, without a wake.
+	reactor_prepare_task(rx, &other)
+	testing.expect_value(t, rx.timer_count, 1)
+	expire(rx, base + 70)
+	testing.expect_value(t, rx.timer_count, 0)
+	testing.expect_value(t, other.timer_heap_index, u32(0))
 }
 
 @(test)

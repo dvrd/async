@@ -711,7 +711,8 @@ group_capacity_counts_registration_retiring_inside_on_done :: proc(t: ^testing.T
 @(test)
 affinity_retains_existing_hot_task_offsets_and_adds_one_pointer :: proc(t: ^testing.T) {
 	when size_of(rawptr) == 8 {
-		testing.expect_value(t, size_of(Task), 120)
+		// The timer's heap key (timer_key) came last: 120 bytes before it.
+		testing.expect_value(t, size_of(Task), 128)
 		testing.expect_value(t, offset_of(Task, state), uintptr(24))
 		testing.expect_value(t, offset_of(Task, affinity_worker), uintptr(36))
 		testing.expect_value(t, offset_of(Task, cancel_requested), uintptr(56))

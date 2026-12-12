@@ -231,7 +231,7 @@ sift_timer_heap_up_locked :: proc(r: ^Reactor, index: int) -> int {
 	for i > 0 {
 		parent := (i - 1) / 2
 
-		if r.timer_heap[parent].timer_deadline <= r.timer_heap[i].timer_deadline {
+		if r.timer_heap[parent].timer_key <= r.timer_heap[i].timer_key {
 			break
 		}
 
@@ -256,11 +256,11 @@ sift_timer_heap_down_locked :: proc(r: ^Reactor, index: int) {
 		right := left + 1
 
 		if right < r.timer_count &&
-		   r.timer_heap[right].timer_deadline < r.timer_heap[left].timer_deadline {
+		   r.timer_heap[right].timer_key < r.timer_heap[left].timer_key {
 			soonest = right
 		}
 
-		if r.timer_heap[i].timer_deadline <= r.timer_heap[soonest].timer_deadline {
+		if r.timer_heap[i].timer_key <= r.timer_heap[soonest].timer_key {
 			break
 		}
 
@@ -317,7 +317,10 @@ reactor_prepare_task :: proc(r: ^Reactor, task: ^Task) {
 		clear_wait_locked(r, &r.slots[index])
 	}
 
-	remove_timer_locked(r, task)
+	// The heap entry stays: a callback that arms the timer again, as most do,
+	// moves nothing, and one that does not leaves an entry that is dropped
+	// unwoken when it comes due.
+	intrinsics.atomic_store_explicit(&task.timer_active, false, .Relaxed)
 }
 
 // Whether task armed a timer or an I/O wait since reactor_prepare_task cleared
@@ -490,17 +493,26 @@ reactor_sleep :: proc(
 		return .Pending
 	}
 
-	remove_timer_locked(r, task)
 	task.timer_deadline = deadline_ns
-	assert(
-		r.timer_count < len(r.timer_heap),
-		"more sleeping tasks than the runtime's task capacity",
-	)
-	r.timer_heap[r.timer_count] = task
-	r.timer_count += 1
-	task.timer_heap_index = u32(r.timer_count)
-	_ = sift_timer_heap_up_locked(r, r.timer_count - 1)
 	intrinsics.atomic_store_explicit(&task.timer_active, true, .Relaxed)
+	if task.timer_heap_index == 0 {
+		assert(
+			r.timer_count < len(r.timer_heap),
+			"more sleeping tasks than the runtime's task capacity",
+		)
+		r.timer_heap[r.timer_count] = task
+		r.timer_count += 1
+		task.timer_heap_index = u32(r.timer_count)
+		task.timer_key = deadline_ns
+		_ = sift_timer_heap_up_locked(r, r.timer_count - 1)
+	} else if deadline_ns < task.timer_key {
+		// Earlier than the entry is sorted by: it moves up now. A later
+		// deadline leaves the entry where it is, to be re-sorted when the
+		// earlier key comes due.
+		task.timer_key = deadline_ns
+		_ = sift_timer_heap_up_locked(r, int(task.timer_heap_index) - 1)
+	}
+
 	interrupt := reactor_deadline_needs_interrupt_locked(r, deadline_ns)
 	sync.unlock(&r.mu)
 
@@ -567,7 +579,7 @@ reactor_poll :: proc(data: rawptr, block: bool) {
 
 		if r.timer_count > 0 {
 			task := r.timer_heap[0]
-			left := time.Duration(max(task.timer_deadline - now, 0))
+			left := time.Duration(max(task.timer_key - now, 0))
 
 			if timeout < 0 || left < timeout {
 				timeout = left
@@ -682,11 +694,25 @@ reactor_publish_locked :: proc(r: ^Reactor, slot: ^Waiter, event: Ready_Event) -
 	return true
 }
 
+// Wakes the tasks whose timer is due. An entry due by its key whose task
+// moved the deadline later is re-sorted by that deadline, and one whose task
+// disarmed it (reactor_prepare_task, then no reactor_sleep) is dropped
+// unwoken: as tokio's and netty's timers re-check a deadline that moved.
 expire_timers_locked :: proc(r: ^Reactor, now: i64) {
-	for r.timer_count > 0 && r.timer_heap[0].timer_deadline <= now {
+	for r.timer_count > 0 && r.timer_heap[0].timer_key <= now {
 		task := r.timer_heap[0]
+
+		if task.timer_active && task.timer_deadline > now {
+			task.timer_key = task.timer_deadline
+			sift_timer_heap_down_locked(r, 0)
+			continue
+		}
+
+		armed := task.timer_active
 		remove_timer_locked(r, task)
-		wake(r.runtime, task)
+		if armed {
+			wake(r.runtime, task)
+		}
 	}
 }
 

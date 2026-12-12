@@ -954,6 +954,9 @@ Task :: struct {
 	// Under the reactor's lock, read without it by reactor_prepare_task: how
 	// many of the task's slots wait (Waiter.waiting), and whether its timer is.
 	io_waiting:                 u32,
+	// The timer (reactor_sleep): timer_active while the task's last callback
+	// armed it, timer_deadline when it fires. Its heap entry (timer_heap_index,
+	// ordered by timer_key, below) outlives a disarm and a later deadline.
 	timer_active:               bool,
 	timer_deadline:             i64,
 	timer_heap_index:            u32,
@@ -966,6 +969,11 @@ Task :: struct {
 	// Optional bounded cancellation drain, immutable while registered.
 	// Called instead of resume until Done; release accepted callback borrows.
 	on_cancel:                  proc(data: rawptr) -> Resume_Result,
+	// The deadline the timer's heap entry is sorted by: a task that re-arms
+	// on every resume moves nothing in the heap. Never later than
+	// timer_deadline while armed; the entry is re-sorted when it comes due
+	// (expire_timers_locked). Last, so the hot fields keep their offsets.
+	timer_key:                  i64,
 }
 
 Capacity :: struct {

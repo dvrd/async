@@ -2933,6 +2933,7 @@ internal	Task.read_emptied	field	u32
 internal	Task.previous	field	^Task
 internal	Task.next	field	^Task
 internal	Task.on_cancel	field	proc(data: rawptr) -> Resume_Result
+internal	Task.timer_key	field	i64
 internal	Task_State	alias	rt.Task_State
 internal	Task_State	target	enum
 internal	Task_State.Waiting	member	-
