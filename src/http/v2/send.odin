@@ -1223,7 +1223,8 @@ connection_flush :: proc(c: ^Connection, work: u32 = 0) -> Flush_Result {
 
 	c._busy = true
 	result, dispose, has_dispose := output_flush(c._state, budget)
-	c._busy = false
+	lifecycle_retire_closed(c._state, false)
+	lifecycle_disposal_finish(c)
 
 	if has_dispose {
 		owned_buffer_destroy(&dispose)

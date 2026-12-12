@@ -2376,6 +2376,102 @@ h2_lifecycle_sweep_walks_only_closed_streams :: proc(t: ^testing.T) {
 	testing.expect(t, life.work_used >= 1 && life.work_used < 32, "the closed stream alone")
 }
 
+// Streams that ended and released their lifetimes wait for their reap, and
+// the sweep no longer visits them: a lifecycle call after that does no work
+// for them, however many wait (each cost a visit on every call before).
+@(test)
+h2_lifecycle_skips_settled_streams_awaiting_their_reap :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, crossing_config(.Client), {}, rt.heap_allocator()) == nil)
+	test_send_start(t, &c, .Client)
+	test_local_ack(t, &c)
+	fields := test_send_fields()
+	tape: Test_Send_Tape
+	handles: [6]Stream_Handle
+	wire: Test_Receive_Wire
+	for i in 0 ..< len(handles) {
+		h, e := connection_open(&c, fields[:], true)
+		assert(e == nil)
+		handles[i] = h
+		test_send_output(t, &c, &tape)
+		// :status 200, END_STREAM | END_HEADERS.
+		test_receive_frame(&wire, 1, 5, h.stream_id, []u8{0x88})
+	}
+	capture: Test_Receive_Capture
+	fed := test_receive_drive(t, &c, &capture, wire.bytes[:wire.n])
+	assert(fed.error == nil)
+	settled := false
+	for _ in 0 ..< 16 {
+		result := connection_lifecycle(&c, 64)
+		assert(result.error == nil)
+		test_send_output(t, &c, &tape)
+		if result.work_used == 0 && result.status == .Ready {
+			settled = true
+			break
+		}
+	}
+	testing.expect(t, settled, "the lifecycle came to rest")
+	testing.expect_value(t, c._state._streams._closed_count, len(handles))
+	testing.expect_value(t, c._state._streams._sweep_count, 0)
+	idle := connection_lifecycle(&c, 64)
+	testing.expect_value(t, idle.work_used, 0)
+	for h in handles {
+		testing.expect_value(t, connection_reap(&c, h), nil)
+	}
+	testing.expect_value(t, c._state._streams._closed_count, 0)
+	_ = connection_destroy(&c)
+}
+
+// Streams that both sides ended cleanly retire inline, in the next public
+// call: here the flush that frames each response's last DATA, as a server's
+// answer to a GET ends its stream. Their lifetimes are released, the sweep
+// never visits them, and they reap at once, with no lifecycle call between.
+@(test)
+h2_cleanly_ended_streams_retire_in_the_flush_that_ends_them :: proc(t: ^testing.T) {
+	c: Connection
+	assert(connection_init(&c, crossing_config(.Server), {}, rt.heap_allocator()) == nil)
+	capture: Test_Receive_Capture
+	wire: Test_Receive_Wire
+	test_receive_preface(&wire, .Server)
+	test_receive_frame(&wire, 4, FLAG_ACK, 0, nil)
+	ids := [3]u32{1, 3, 5}
+	for id in ids {
+		// GET with END_STREAM and END_HEADERS.
+		test_receive_frame(&wire, 1, FLAG_END_HEADERS | FLAG_END_STREAM, id, []u8{0x82, 0x87, 0x84, 0x01, 1, 'h'})
+	}
+	consumed, fed := crossing_feed(&c, &capture, wire.bytes[:wire.n], 50)
+	testing.expect(t, consumed == wire.n && fed.error == nil)
+	_ = test_receive_events(&c, &capture)
+	handles: [3]Stream_Handle
+	response := [1]hpack.Field{{name = ":status", value = "200"}}
+	for id, i in ids {
+		handle, found := stream_map_find(&c._state._streams, id)
+		assert(found)
+		handles[i] = handle
+		testing.expect_value(t, connection_send_headers(&c, handle, response[:], false), nil)
+		body := []u8{'h', 'i'}
+		source, made := owned.copy_bounded(body, len(body), rt.heap_allocator())
+		assert(made == nil)
+		testing.expect_value(t, connection_send_data(&c, handle, &source, true), nil)
+		for _ in 0 ..< 4 {
+			_ = connection_flush(&c, 64)
+			_ = test_receive_output(&c, &capture)
+		}
+	}
+	for _ in 0 ..< 8 {
+		flushed := connection_flush(&c, 64)
+		assert(flushed.error == nil)
+		_ = test_receive_output(&c, &capture)
+	}
+	testing.expect_value(t, c._state._streams._closed_count, len(ids))
+	testing.expect_value(t, c._state._streams._sweep_count, 0)
+	for h in handles {
+		testing.expect(t, receive_runtime(c._state, h)._lifetime == nil, "released at close")
+		testing.expect_value(t, connection_reap(&c, h), nil)
+	}
+	_ = connection_destroy(&c)
+}
+
 // A final DATA frame with END_STREAM closes its stream when the parser
 // takes it, before its payload is committed: that waits for room in the
 // event queue. With the queue full the parser stops inside the frame and the

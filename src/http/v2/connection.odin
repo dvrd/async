@@ -1435,6 +1435,13 @@ Stream_Slot :: struct {
 	info:              Stream_Info,
 	generation:        u64,
 	occupied, retired: bool,
+	// Closed, and the lifecycle has nothing left to do for it but its reap
+	// (lifecycle_closed_settled): the sweep no longer visits it.
+	settled:           bool,
+	// Closed cleanly and done but for its retirement (its last frames still
+	// to be written): off the sweep's list, waiting on the fresh list for the
+	// lifecycle to see it retired (lifecycle_retire_closed).
+	parked:            bool,
 }
 
 // Stable-address, serialized, single owner; copying does not create ownership.
@@ -1451,6 +1458,17 @@ Stream_Map :: struct {
 	// streams, which give it nothing to do.
 	_closed:                       []u32,
 	_closed_count:                 int,
+	// The closed streams the sweep still visits, sorted by id as _closed is:
+	// those not settled (stream_map_settle). A stream that only waits for its
+	// reap costs the sweep nothing.
+	_sweep:                        []u32,
+	_sweep_count:                  int,
+	// The streams that closed since the last public call that retires them
+	// inline (lifecycle_retire_closed): handles, since a stream may be reaped
+	// before. Bounded by the slots; one that does not fit is left to the
+	// sweep.
+	_fresh:                        []Stream_Handle,
+	_fresh_count:                  int,
 	_allocator:                    mem.Allocator,
 	_config:                       Stream_Map_Config,
 	_active, _reserved, _occupied: int,
@@ -1548,6 +1566,27 @@ stream_map_init :: proc(
 		return ce
 	}
 
+	sweep, se := stream_metadata_allocate(u32, config.initial_capacity, allocator)
+
+	if se != nil {
+		delete(closed, allocator)
+		delete(free, allocator)
+		delete(index, allocator)
+		delete(slots, allocator)
+		return se
+	}
+
+	fresh, re := stream_metadata_allocate(Stream_Handle, config.initial_capacity, allocator)
+
+	if re != nil {
+		delete(sweep, allocator)
+		delete(closed, allocator)
+		delete(free, allocator)
+		delete(index, allocator)
+		delete(slots, allocator)
+		return re
+	}
+
 	for i in 0 ..< len(free) {
 		free[i] = u32(len(free) - 1 - i)
 	}
@@ -1556,6 +1595,8 @@ stream_map_init :: proc(
 
 	if stream_owner_serial == max(u64) {
 		sync.mutex_unlock(&stream_owner_mutex)
+		delete(fresh, allocator)
+		delete(sweep, allocator)
 		delete(closed, allocator)
 		delete(free, allocator)
 		delete(index, allocator)
@@ -1574,6 +1615,8 @@ stream_map_init :: proc(
 		_free       = free,
 		_free_count = len(free),
 		_closed     = closed,
+		_sweep      = sweep,
+		_fresh      = fresh,
 		_allocator  = allocator,
 		_config     = config,
 	}
@@ -1588,8 +1631,10 @@ stream_map_destroy :: proc(registry: ^Stream_Map) {
 
 	slots, index, free, allocator := registry._slots, registry._index, registry._free,
 		registry._allocator
-	closed := registry._closed
+	closed, sweep, fresh := registry._closed, registry._sweep, registry._fresh
 	registry^ = {}
+	delete(fresh, allocator)
+	delete(sweep, allocator)
 	delete(closed, allocator)
 	delete(free, allocator)
 	delete(index, allocator)
@@ -1640,10 +1685,33 @@ stream_map_reserve :: proc(registry: ^Stream_Map, capacity: int) -> Error {
 		return ce
 	}
 
+	sweep, se := stream_metadata_allocate(u32, capacity, allocator)
+
+	if se != nil {
+		delete(closed, allocator)
+		delete(free, allocator)
+		delete(index, allocator)
+		delete(next, allocator)
+		return se
+	}
+
+	fresh, re := stream_metadata_allocate(Stream_Handle, capacity, allocator)
+
+	if re != nil {
+		delete(sweep, allocator)
+		delete(closed, allocator)
+		delete(free, allocator)
+		delete(index, allocator)
+		delete(next, allocator)
+		return re
+	}
+
 	copy(next, registry._slots)
 	copy(index, registry._index[:registry._occupied])
 	copy(free, registry._free[:registry._free_count])
 	copy(closed, registry._closed[:registry._closed_count])
+	copy(sweep, registry._sweep[:registry._sweep_count])
+	copy(fresh, registry._fresh[:registry._fresh_count])
 	old_capacity := len(registry._slots)
 
 	for i in old_capacity ..< capacity {
@@ -1651,10 +1719,12 @@ stream_map_reserve :: proc(registry: ^Stream_Map, capacity: int) -> Error {
 	}
 
 	old_slots, old_index, old_free := registry._slots, registry._index, registry._free
-	old_closed := registry._closed
+	old_closed, old_sweep, old_fresh := registry._closed, registry._sweep, registry._fresh
 	registry._slots, registry._index, registry._free = next, index, free
-	registry._closed = closed
+	registry._closed, registry._sweep, registry._fresh = closed, sweep, fresh
 	registry._free_count += capacity - old_capacity
+	delete(old_fresh, allocator)
+	delete(old_sweep, allocator)
 	delete(old_closed, allocator)
 	delete(old_free, allocator)
 	delete(old_index, allocator)
@@ -2003,6 +2073,12 @@ stream_map_step :: proc(
 		copy(registry._closed[position + 1:count + 1], registry._closed[position:count])
 		registry._closed[position] = handle.slot
 		registry._closed_count += 1
+		stream_map_sweep_insert(registry, handle.slot)
+
+		if registry._fresh_count < len(registry._fresh) {
+			registry._fresh[registry._fresh_count] = handle
+			registry._fresh_count += 1
+		}
 	}
 
 	return next.disposition, {}, .Local
@@ -2044,7 +2120,13 @@ stream_map_reap :: proc(registry: ^Stream_Map, handle: Stream_Handle) -> Error {
 	count := registry._closed_count
 	copy(registry._closed[closed:count - 1], registry._closed[closed + 1:count])
 	registry._closed_count -= 1
+
+	if !slot.settled && !slot.parked {
+		stream_map_sweep_remove(registry, slot.info.id)
+	}
+
 	slot.occupied = false
+	slot.settled, slot.parked = false, false
 	slot.info = {}
 
 	if slot.generation == max(u64) {
@@ -2211,6 +2293,92 @@ stream_map_closed_after :: proc(registry: ^Stream_Map, cursor: u32) -> (Stream_H
 	slot := registry._slots[index]
 
 	return { registry._owner_id, index, slot.generation, slot.info.id }, true
+}
+
+// Where id is, or would go, in the sweep's list (_sweep).
+stream_map_sweep_position :: proc(registry: ^Stream_Map, id: u32) -> (int, bool) {
+	low, high := 0, registry._sweep_count
+
+	for low < high {
+		middle := low + (high - low) / 2
+
+		if registry._slots[registry._sweep[middle]].info.id < id {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+
+	found := low < registry._sweep_count && registry._slots[registry._sweep[low]].info.id == id
+
+	return low, found
+}
+
+stream_map_sweep_insert :: proc(registry: ^Stream_Map, index: u32) {
+	position, found := stream_map_sweep_position(registry, registry._slots[index].info.id)
+	assert(!found)
+	count := registry._sweep_count
+	copy(registry._sweep[position + 1:count + 1], registry._sweep[position:count])
+	registry._sweep[position] = index
+	registry._sweep_count += 1
+}
+
+stream_map_sweep_remove :: proc(registry: ^Stream_Map, id: u32) {
+	position, found := stream_map_sweep_position(registry, id)
+	assert(found)
+	count := registry._sweep_count
+	copy(registry._sweep[position:count - 1], registry._sweep[position + 1:count])
+	registry._sweep_count -= 1
+}
+
+// The closed stream the sweep still visits with the lowest id above cursor:
+// stream_map_closed_after over the streams not settled.
+stream_map_sweep_after :: proc(registry: ^Stream_Map, cursor: u32) -> (Stream_Handle, bool) {
+	if cursor == max(u32) {
+		return {}, false
+	}
+
+	position, _ := stream_map_sweep_position(registry, cursor + 1)
+
+	if position == registry._sweep_count {
+		return {}, false
+	}
+
+	index := registry._sweep[position]
+	slot := registry._slots[index]
+
+	return { registry._owner_id, index, slot.generation, slot.info.id }, true
+}
+
+// Takes a closed stream out of the sweep: the lifecycle has nothing left to
+// do for it but its reap (lifecycle_closed_settled).
+stream_map_settle :: proc(registry: ^Stream_Map, handle: Stream_Handle) {
+	slot := stream_map_slot(registry, handle)
+	assert(slot != nil && slot.info.state == .Closed)
+
+	if slot.settled {
+		return
+	}
+
+	if !slot.parked {
+		stream_map_sweep_remove(registry, slot.info.id)
+	}
+
+	slot.settled, slot.parked = true, false
+}
+
+// Takes a closed stream off the sweep's list until its retirement, which the
+// lifecycle checks itself (lifecycle_retire_closed).
+stream_map_park :: proc(registry: ^Stream_Map, handle: Stream_Handle) {
+	slot := stream_map_slot(registry, handle)
+	assert(slot != nil && slot.info.state == .Closed && !slot.settled)
+
+	if slot.parked {
+		return
+	}
+
+	stream_map_sweep_remove(registry, slot.info.id)
+	slot.parked = true
 }
 
 stream_map_index :: proc(registry: ^Stream_Map, id: u32) -> (int, bool) {

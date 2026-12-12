@@ -1980,3 +1980,48 @@ h2_stream_map_lists_its_closed_streams :: proc(t: ^testing.T) {
 	testing.expect(t, found && first == handles[2], "5 is the first closed stream left")
 	testing.expect_value(t, registry._closed_count, 2)
 }
+
+// A closed stream is on the sweep's list (stream_map_sweep_after) until it is
+// settled or reaped: settling takes it off that list but leaves it closed and
+// reapable, through a reserve that moves the storage.
+@(test)
+h2_stream_map_sweeps_only_unsettled_closed_streams :: proc(t: ^testing.T) {
+	registry: Stream_Map
+	testing.expect_value(t, stream_map_init(&registry, {.Server, 4, 8, 0}, rt.heap_allocator()), nil)
+	defer stream_map_destroy(&registry)
+	handles: [4]Stream_Handle
+	for &h, i in handles {
+		opened, error, _ := stream_map_remote(&registry, u32(2 * i + 1))
+		assert(error == nil)
+		h = opened
+	}
+	for i in ([]int{3, 0, 2, 1}) {
+		_, error, _ := stream_map_step(&registry, handles[i], .Receive_Reset)
+		assert(error == nil)
+	}
+	testing.expect_value(t, registry._sweep_count, 4)
+	stream_map_settle(&registry, handles[1])
+	stream_map_settle(&registry, handles[1])
+	testing.expect_value(t, registry._sweep_count, 3)
+	testing.expect_value(t, registry._closed_count, 4)
+	testing.expect_value(t, stream_map_reserve(&registry, 16), nil)
+	ids: [dynamic]u32
+	defer delete(ids)
+	cursor: u32
+	for {
+		h, found := stream_map_sweep_after(&registry, cursor)
+		if !found {
+			break
+		}
+		append(&ids, h.stream_id)
+		cursor = h.stream_id
+	}
+	testing.expectf(t, len(ids) == 3 && ids[0] == 1 && ids[1] == 5 && ids[2] == 7, "%v", ids[:])
+	// A settled stream and an unsettled one both reap, each leaving both lists.
+	testing.expect_value(t, stream_map_reap(&registry, handles[1]), nil)
+	testing.expect_value(t, stream_map_reap(&registry, handles[2]), nil)
+	testing.expect_value(t, registry._sweep_count, 2)
+	testing.expect_value(t, registry._closed_count, 2)
+	first, found := stream_map_sweep_after(&registry, 0)
+	testing.expect(t, found && first == handles[0], "1 is the first left to sweep")
+}

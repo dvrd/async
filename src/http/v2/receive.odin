@@ -201,6 +201,8 @@ connection_feed :: proc(c: ^Connection, src: []u8, work: u32 = 0) -> Feed_Result
 		s._send.wake = true
 	}
 
+	lifecycle_retire_closed(s, false)
+
 	lifecycle_disposal_finish(c)
 
 	return result
