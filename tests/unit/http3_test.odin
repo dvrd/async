@@ -1243,3 +1243,22 @@ h3_due_again_sleeps_only_on_a_timer_left_due :: proc(t: ^testing.T) {
 	testing.expect(t, !h3_due_again(&l, 5000), "the same timer still due: sleep")
 	testing.expect(t, h3_due_again(&l, 5100), "a later timer: step again")
 }
+
+// h3_thread_buffers_release frees what the calling thread took for HTTP/3:
+// its datagram scratch and its UDP batch, which a thread not of core:thread
+// keeps until then.
+@(test)
+h3_thread_buffers_release_frees_the_scratch_and_the_batch :: proc(t: ^testing.T) {
+	buffer := quic.scratch_take()
+	testing.expect(t, buffer != nil)
+	quic.scratch_give(buffer)
+	testing.expect(t, http3.udp_batch_take() != nil)
+	h3_thread_buffers_release()
+	h3_thread_buffers_release()
+
+	for b in quic.thread_scratch.buffers {
+		testing.expect(t, b == nil)
+	}
+
+	testing.expect(t, http3.udp_batch == nil)
+}

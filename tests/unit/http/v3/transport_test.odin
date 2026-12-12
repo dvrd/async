@@ -829,6 +829,13 @@ h3_probe_send_failures_tell_room_from_size :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, udp_sent(&data, datagram[:], 0, no_room))
 		testing.expect_value(t, data.n, len(datagram))
+		// A full socket announces room by write readiness; a kernel short of
+		// buffers announces nothing, so the datagram is tried on a timer.
+		if no_room == .Insufficient_Resources {
+			testing.expect(t, data.retry_at > transport_now_us())
+		} else {
+			testing.expect_value(t, data.retry_at, i64(0))
+		}
 	}
 
 	transport.pmtu.probe = len(datagram)

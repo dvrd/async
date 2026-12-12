@@ -3748,6 +3748,7 @@ internal	h3_target_fields	proc	proc(target: ^H3_Target, request: http.Request, c
 internal	h3_target_free	proc	proc(target: ^H3_Target, allocator: mem.Allocator)
 internal	h3_target_init	proc	proc(target: ^H3_Target, p: ^H3_Pool, r: ^Runtime, dial: Dial_Config) -> (Error, TLS_Error)
 internal	h3_target_request	proc	proc(target: ^H3_Target, request: ^http3.Client_Request)
+internal	h3_thread_buffers_release	proc	proc()
 internal	h3_tunnel_accept	proc	proc(l: ^H3_Server, id: H3_Stream_Id, status: int, headers: []http.Header, out: ^H3_Server_Tunnel) -> Error
 internal	h3_tunnel_attach	group	proc
 internal	h3_tunnel_attach	procedure	h3_server_tunnel_attach

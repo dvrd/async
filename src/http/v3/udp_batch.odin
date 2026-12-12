@@ -261,8 +261,9 @@ batch_send_each :: proc(
 
 Segmented_Result :: enum {
 	Sent,
-	// No room in the socket's buffer or the kernel's (EAGAIN, ENOBUFS): the
-	// first datagram waits in the pending output.
+	// No room in the socket's buffer or the kernel's (EAGAIN, ENOBUFS,
+	// ENOMEM): the first datagram is sent alone (udp_submit_as), and waits
+	// in the pending output if that fails too.
 	Would_Block,
 	// The kernel does not segment UDP: send a datagram at a time.
 	Refused,
@@ -279,7 +280,7 @@ Segmented_Result :: enum {
 // refusing segmentation.
 segmented_failure :: proc(errno: posix.Errno, segment: int) -> Segmented_Result {
 	#partial switch errno {
-	case .EAGAIN, .ENOBUFS:
+	case .EAGAIN, .ENOBUFS, .ENOMEM:
 		return .Would_Block
 	case .EIO, .ENOPROTOOPT, .EOPNOTSUPP:
 		return .Refused

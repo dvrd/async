@@ -1138,6 +1138,23 @@ Pending_Datagram :: struct {
 	transport: ^quic.Connection,
 	eliciting: bool,
 	mtu_probe: bool,
+	// When to send it again (transport_now_us) after the kernel was short
+	// of buffers (ENOBUFS, ENOMEM), which no write readiness announces; zero
+	// while it waits for the socket to have room (EAGAIN).
+	retry_at:  i64,
+}
+
+// How long a datagram the kernel had no buffers for waits before the next
+// try.
+PENDING_RETRY_US :: 1000
+
+when ODIN_TEST {
+	// A send failure a test injects on its own thread: the next
+	// send_fault_sends datagram sends fail with send_fault.
+	@(thread_local)
+	send_fault: net.UDP_Send_Error
+	@(thread_local)
+	send_fault_sends: int
 }
 
 // udp_socket_open creates an unbound UDP socket of family. core:net creates
@@ -1223,6 +1240,14 @@ udp_send_pending :: proc(
 	datagram: []u8,
 ) -> bool {
 	assert(pending.n == len(datagram))
+
+	when ODIN_TEST {
+		if send_fault_sends > 0 {
+			send_fault_sends -= 1
+			return udp_sent(pending, datagram, 0, send_fault)
+		}
+	}
+
 	n, send_error := net.send_udp_ecn(socket, datagram, pending.peer, pending.ecn)
 
 	return udp_sent(pending, datagram, n, send_error)
@@ -1237,15 +1262,23 @@ udp_sent :: proc(
 	send_error: net.UDP_Send_Error,
 ) -> bool {
 	// The socket has no room now: its buffer is full (EAGAIN), or the
-	// kernel's queue or buffers are (ENOBUFS, which the fork reports as
-	// .Insufficient_Resources).
+	// kernel's queue or buffers are (ENOBUFS or ENOMEM, which the fork
+	// reports as .Insufficient_Resources). Only the first is announced by
+	// write readiness: the second is tried again after PENDING_RETRY_US.
 	full := send_error == .Would_Block || send_error == .Insufficient_Resources
+	pending.retry_at = 0
+
+	if send_error == .Insufficient_Resources {
+		pending.retry_at = transport_now_us() + PENDING_RETRY_US
+	}
 
 	// A path MTU probe never waits in pending, so the connection never waits
 	// on it. One the socket had no room for says nothing of the path: the
-	// search tries it again (pmtu_unsent). One the socket refused as larger
-	// than the path carries (EMSGSIZE, .Invalid_Argument) marks its size too
-	// large at once (pmtu_refused). Any other failure loses it, as recovery
+	// search tries it again (pmtu_unsent). One the socket refused with
+	// .Invalid_Argument marks its size too large at once (pmtu_refused): the
+	// fork reports EMSGSIZE so, together with EACCES, EBADF, EFAULT and the
+	// like, which it does not tell apart, but those fail every send of the
+	// socket, not a probe alone. Any other failure loses it, as recovery
 	// finds.
 	if send_error != nil && pending.mtu_probe {
 		if pending.transport != nil && full {

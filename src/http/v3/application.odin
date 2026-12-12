@@ -374,6 +374,48 @@ transport_timer_us :: proc(c: ^quic.Connection) -> (at: i64, armed: bool) {
 	return timer.at, timer.armed
 }
 
+// When a connection holding pending output is next due: the time to try
+// the datagram again after the kernel was short of buffers (none while it
+// waits for write readiness), and its idle, loss and PTO timers, which stay
+// armed (quic.connection_held_timer).
+pending_due_us :: proc(c: ^quic.Connection, pending: ^Pending_Datagram) -> (at: i64, armed: bool) {
+	at = max(i64)
+
+	if pending.retry_at > 0 {
+		at, armed = pending.retry_at, true
+	}
+
+	if timer := quic.connection_held_timer(c, transport_now_us()); timer.armed && timer.at < at {
+		at, armed = timer.at, true
+	}
+
+	return
+}
+
+// Serves a due idle, loss or PTO timer of a connection that holds pending
+// output. The idle timeout ends the transport (connection_held_timer); a
+// PTO's probe cannot go while the datagram waits, so it is sealed and
+// dropped, and recovery finds it lost. False when the transport failed.
+pending_timers_serve :: proc(c: ^quic.Connection) -> bool {
+	now := transport_now_us()
+	timer := quic.connection_held_timer(c, now)
+
+	if !timer.armed || timer.at > now || timer.idle {
+		return true
+	}
+
+	packet := quic.scratch_take()
+
+	if packet == nil {
+		return false
+	}
+
+	defer quic.scratch_give(packet)
+	_, e := quic.connection_on_timeout(c, now, packet)
+
+	return e == .None || transport_output_wait(e)
+}
+
 live_adopt :: proc(s: ^Live) -> bool {
 	if s.early_started && s.complete {
 		return live_early_confirm(s)
@@ -1840,6 +1882,10 @@ live_send_application :: proc(s: ^Live) {
 	}
 
 	if s.pending_output.n > 0 {
+		if !pending_timers_serve(&s.transport) {
+			die(s, "held timeout")
+		}
+
 		return
 	}
 
@@ -1945,6 +1991,7 @@ live_pump_application :: proc(s: ^Live) {
 			probe := quic.scratch_take()
 
 			if probe == nil {
+				batch.count, batch.used = 0, 0
 				die(s, "send scratch")
 				return
 			}
@@ -3072,6 +3119,10 @@ client_application_drive :: proc(c: ^Client) -> bool {
 	}
 
 	if c.pending_output.n > 0 {
+		if !pending_timers_serve(&c.transport) {
+			return client_fail(c, .Protocol, "held timeout")
+		}
+
 		return true
 	}
 

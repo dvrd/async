@@ -309,6 +309,9 @@ early_seal_and_emit :: proc(
 		plain[:plain_n],
 		space.next_send,
 	)
+	// The plaintext is wiped once sealed: the buffers are the thread's.
+	crypto.zero_explicit(raw_data(plain), plain_n)
+	crypto.zero_explicit(raw_data(content), len(content))
 
 	if e != .None || n != plain_n + 16 {
 		fail(c, "seal")
@@ -411,6 +414,9 @@ early_ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Con
 	}
 
 	defer scratch_give(plain)
+	// The plaintext is wiped before the buffer goes back: it stays the
+	// thread's, held on the heap.
+	defer crypto.zero_explicit(raw_data(plain), size - header)
 	n, oe := handshake_zero_rtt_payload_open(
 		&c.hs,
 		plain,

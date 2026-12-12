@@ -59,11 +59,13 @@ CID_CAP :: 20
 // they took about 450 KiB on the send path, more than a small thread's stack
 // holds (512 KiB on macOS). A thread takes a buffer from the heap the first
 // time it needs that many at once and keeps it for the next packet; a thread
-// of core:thread frees them when it ends (scratch_release). A send path holds
-// at most SCRATCH_BUFFERS at once: the HTTP/3 pass's own datagram, the
-// frames, the padded plaintext and the recovery model's two (the receive
-// path, the packet, its plaintext, its model encoding and a reset check's
-// two).
+// of core:thread frees them when it ends (scratch_release). No path holds
+// more than four at once: on the send path the frames, the padded plaintext
+// and the recovery model's two, or a client's own datagram with the frames
+// and the model's two; on the receive path the packet and its plaintext with
+// a reset check's two, or with the model's encoding. SCRATCH_BUFFERS keeps
+// one to spare; a path that took more would be one counted wrong
+// (scratch_take asserts it).
 SCRATCH_BUFFERS :: 5
 
 Datagram_Scratch :: struct {
@@ -968,6 +970,34 @@ connection_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
 	return { armed = got.armed, at = got.at, kind = got.kind, space = got.space }
 }
 
+// The timer of a connection whose owner holds a datagram the socket did not
+// take: connection_timer without the pacer's, which waits for the socket as
+// the held datagram does. Its idle timeout and its loss and PTO timers stay
+// armed, so a socket that never takes the datagram does not keep the
+// connection alive for good.
+connection_held_timer :: proc(c: ^Connection, now: i64) -> Connection_Timer {
+	timer := connection_timer(c, now)
+
+	if !timer.armed || timer.kind != .Pacing {
+		return timer
+	}
+
+	got := recovery_loss_detection_timer(&c.model, now, connection_confirmed(c))
+	held := Connection_Timer {
+		armed = got.armed,
+		at    = got.at,
+		kind  = got.kind,
+		space = got.space,
+	}
+
+	if at, armed := idle_deadline(&c.idle, recovery_base_pto(&c.model));
+	   armed && (!held.armed || at < held.at) {
+		return { armed = true, at = at, idle = true }
+	}
+
+	return held
+}
+
 connection_on_timeout :: proc(c: ^Connection, now: i64, dst: []u8) -> (int, Connection_Error) {
 	if c == nil || !c.initialized {
 		return 0, .Invalid
@@ -1232,6 +1262,9 @@ ingest :: proc(c: ^Connection, now: i64, path: u32, datagram: []u8) -> Connectio
 	}
 
 	defer scratch_give(plain)
+	// The plaintext is wiped before the buffer goes back: it stays the
+	// thread's, held on the heap.
+	defer crypto.zero_explicit(raw_data(plain), consumed - header_end)
 	pn, oerr := handshake_payload_open(
 		&c.hs,
 		plain,
@@ -3383,6 +3416,11 @@ seal_and_emit :: proc(
 		level,
 		full,
 	)
+	// The plaintext, in the caller's frames or the padded copy, is wiped once
+	// sealed: those buffers are the thread's, held on the heap.
+	crypto.zero_explicit(raw_data(plaintext), len(plaintext))
+	crypto.zero_explicit(raw_data(content), len(content))
+
 	if serr != .None || sealed != plain_len + 16 {
 		fail(c, "seal")
 		return 0, .Handshake
@@ -3896,7 +3934,7 @@ reset_packet_authenticated :: proc(c: ^Connection, packet: []u8) -> bool {
 	}
 
 	defer scratch_give(plain)
-	defer crypto.zero_explicit(raw_data(plain), len(plain))
+	defer crypto.zero_explicit(raw_data(plain), len(raw) - end)
 	_, oe := payload_open(plain, raw[:end], raw[end:], &keys, pn)
 
 	return oe == .None || oe == .Invalid_Header && fields.reserved_bits != 0

@@ -148,7 +148,8 @@ client_next_wait :: proc(c: ^Client) -> (wait: time.Duration, armed, write: bool
 		return 0, false, false
 	}
 
-	write = c.pending_output.n > 0
+	write = c.pending_output.n > 0 && c.pending_output.retry_at == 0
+	held := c.pending_output.n > 0
 
 	if !c.adopted {
 		return CLIENT_HANDSHAKE_WAIT, true, write
@@ -157,11 +158,15 @@ client_next_wait :: proc(c: ^Client) -> (wait: time.Duration, armed, write: bool
 	now := transport_now_us()
 	earliest := now + i64(CLIENT_MAX_WAIT / time.Microsecond)
 
-	// A held datagram blocks the transport's timers until the socket takes it.
-	if !write {
+	// A held datagram keeps the transport's idle, loss and PTO timers, and its
+	// retry timer when the kernel was short of buffers (pending_due_us).
+	if !held {
 		if at, timer_armed := transport_timer_us(&c.transport); timer_armed && at < earliest {
 			earliest = at
 		}
+
+	} else if at, due := pending_due_us(&c.transport, &c.pending_output); due && at < earliest {
+		earliest = at
 	}
 
 	if c.request_queued && !c.response_ready && c.deadline != (time.Tick{}) {

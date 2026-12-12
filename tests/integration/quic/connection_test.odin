@@ -12,6 +12,7 @@ import "base:runtime"
 import "core:mem"
 import "core:net"
 import "core:sys/posix"
+import "core:strings"
 import "core:testing"
 import "core:time"
 import "shared:async"
@@ -4055,4 +4056,30 @@ conn_due_pto_is_served_before_a_paced_release :: proc(t: ^testing.T) {
 	testing.expect_value(t, te, quic.Connection_Error.None)
 	testing.expect(t, n > 0, "a probe is sent")
 	testing.expect_value(t, quic.connection_stats(p.client).pto_count, before + 1)
+}
+
+// The buffers a thread seals and opens packets in stay the thread's, held on
+// the heap: no plaintext is left in them once a packet is sealed or opened.
+@(test)
+conn_scratch_keeps_no_plaintext :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	p := open_pair(t, wide_limits(), false, bulk_windows())
+	defer close_pair(p)
+	settle(t, p)
+	MARKER :: "plaintext-marker-that-must-not-linger"
+	n, we := quic.write(p.client, 0, transmute([]u8)string(MARKER), true)
+	testing.expect(t, we == .None && n == len(MARKER))
+	// One packet sealed with it and opened, nothing else in between.
+	sent, pe := post(p, p.client, {})
+	testing.expect(t, pe == .None && sent > 0)
+	testing.expect_value(t, deliver(p, i64(p.link.now)), quic.Connection_Error.None)
+	got: [64]u8
+	read, _, re := quic.read(p.server, 0, got[:])
+	testing.expect(t, re == .None && string(got[:read]) == MARKER, "the marker went through")
+
+	for buffer in quic.thread_scratch.buffers {
+		if buffer != nil {
+			testing.expect(t, !strings.contains(string(buffer), MARKER), "plaintext left in a scratch buffer")
+		}
+	}
 }

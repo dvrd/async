@@ -382,6 +382,18 @@ H3_Server_Tunnel :: struct {
 // and detaches it; .Yield runs it again in this resume.
 H3_Server_Tunnel_Step :: #type proc(t: ^H3_Server_Tunnel, user: rawptr) -> Resume_Result
 
+// Frees the buffers HTTP/3 takes for the calling thread the first time the
+// thread sends or receives a QUIC datagram: the datagram scratch
+// (quic.scratch_release, up to five of 64 KiB) and the UDP batch
+// (http3.udp_batch_release, 131 KiB). A thread of core:thread, the runtime's
+// workers included, frees them by itself when it ends; a thread made some
+// other way that ran an HTTP/3 client or listener calls this before it ends,
+// with no HTTP/3 call of its own in progress. Safe to call again.
+h3_thread_buffers_release :: proc() {
+	quic.scratch_release()
+	http3.udp_batch_release()
+}
+
 // Binds the listener and starts serving HTTP/3. task runs this call and owns
 // the listener; handler runs on task for every request, with user. On error
 // nothing was kept: .Invalid_Config for a configuration the capsule refuses,

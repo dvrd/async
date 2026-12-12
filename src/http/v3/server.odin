@@ -3937,7 +3937,7 @@ listener_note_due :: proc(p: ^Live, now: i64, wall: time.Time, earliest: ^i64, w
 		note(earliest, now + left)
 	}
 
-	if p.pending_output.n > 0 {
+	if p.pending_output.n > 0 && p.pending_output.retry_at == 0 {
 		write^ = true
 	}
 
@@ -3980,11 +3980,17 @@ listener_note_due :: proc(p: ^Live, now: i64, wall: time.Time, earliest: ^i64, w
 		}
 	}
 
-	// A connection holding a refused datagram serves no QUIC timer until
-	// the socket takes it (live_send_application), so it waits on write
-	// readiness instead of a timer that is already due.
+	// A connection holding a datagram the socket did not take waits on
+	// write readiness, or on a retry timer when the kernel was short of
+	// buffers, and keeps its idle, loss and PTO timers, not the pacer's,
+	// which waits for the socket (live_send_application).
 	if established && p.pending_output.n == 0 {
 		if at, timer_armed := transport_timer_us(&p.transport); timer_armed {
+			note(earliest, at)
+		}
+
+	} else if established {
+		if at, due := pending_due_us(&p.transport, &p.pending_output); due {
 			note(earliest, at)
 		}
 

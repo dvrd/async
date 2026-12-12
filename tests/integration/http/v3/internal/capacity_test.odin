@@ -614,3 +614,130 @@ h3_client_exchange_fits_a_default_thread_stack :: proc(t: ^testing.T) {
 	testing.expect_value(t, job.result, Client_Error.None)
 	testing.expect_value(t, probe.calls, 1)
 }
+
+Enobufs_Server :: struct {
+	listener: Server,
+	stop:     bool,
+	// Set by the test: every send of the server's thread fails from then on.
+	starve:   bool,
+	// The connections the listener holds, as its thread last saw them.
+	occupied: int,
+	// Turns, while starved, at which a connection held a datagram, and those
+	// at which the listener then asked to wait for write readiness, which
+	// ENOBUFS never brings: it would wake at once, again and again.
+	held:     int,
+	write:    int,
+}
+
+// A kernel short of buffers (ENOBUFS, .Insufficient_Resources) announces no
+// write readiness. A datagram it refused is tried again on a short timer,
+// so a few such failures only delay an exchange; and while it waits, the
+// connection keeps its idle timer, so a kernel that stays short of buffers
+// ends the connection at its idle timeout instead of holding it, and the
+// listener spinning on it, for good.
+@(test)
+h3_server_waits_out_a_kernel_short_of_buffers :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 60 * time.Second)
+	store := retry_test_store(t)
+	defer tls.certificate_destroy(store)
+	probe: Retry_Probe
+	server := new(Enobufs_Server)
+	defer free(server)
+	server.listener.config = {
+		endpoint             = {net.IP4_Loopback, 0},
+		get_certificate      = h3_test_get_certificate,
+		get_certificate_user = store,
+		on_request           = retry_test_handler,
+		on_request_user      = &probe,
+		idle                 = {timeout = time.Second},
+	}
+	port, ok := listener_listen(&server.listener)
+	assert(ok)
+	defer listener_close(&server.listener)
+	worker := thread.create_and_start_with_poly_data(server, proc(s: ^Enobufs_Server) {
+		// The first sends fail: the handshake goes on once they are retried.
+		send_fault, send_fault_sends = .Insufficient_Resources, 4
+		starved := false
+
+		for !sync.atomic_load(&s.stop) {
+			if !starved && sync.atomic_load(&s.starve) {
+				send_fault_sends = max(int) / 2
+				starved = true
+			}
+
+			listener_step(&s.listener)
+			sync.atomic_store(&s.occupied, listener_occupied(&s.listener))
+
+			if starved {
+				for c in s.listener.peers {
+					if p := live_of(c); p != nil && p.pending_output.n > 0 {
+						_, _, write := listener_next_due(&s.listener)
+						sync.atomic_add(&s.held, 1)
+						sync.atomic_add(&s.write, 1 if write else 0)
+						break
+					}
+				}
+			}
+
+			thread.yield()
+		}
+
+		send_fault_sends = 0
+	})
+	defer thread.destroy(worker)
+	defer {
+		sync.atomic_store(&server.stop, true)
+		thread.join(worker)
+	}
+
+	roots: tls.Cert_Pool
+	if added, roots_error := tls.cert_pool_parse(&roots, #load("../../../tests/testdata/credentials/rsa2048-valid.pem")); !added || roots_error != nil {
+		panic("the trust roots did not load")
+	}
+	defer tls.cert_pool_destroy(&roots)
+	pool := new(Pool)
+	defer free(pool)
+	defer pool_close(pool)
+	request := Client_Request {
+		method    = "GET",
+		target    = "/",
+		authority = "synthetic.invalid",
+	}
+	result := pool_exchange_request(pool, {net.IP4_Loopback, port}, "synthetic.invalid", request, roots.roots[:roots.count], time.time_add(time.now(), E2E_EXCHANGE_WAIT))
+	testing.expect_value(t, result.error, Client_Error.None)
+	testing.expect_value(t, probe.calls, 1)
+
+	// From now on the kernel never has buffers: the response to the next
+	// request waits for good. The client, on a thread of its own, waits for
+	// it long past the server's idle timeout and closes nothing meanwhile;
+	// its retransmissions thin out (PTO backoff), and the server's
+	// connection ends at its idle timeout.
+	sync.atomic_store(&server.starve, true)
+	Second_Request :: struct {
+		pool:    ^Pool,
+		port:    int,
+		roots:   []^x509.Certificate,
+		request: Client_Request,
+	}
+	second := Second_Request {
+		pool    = pool,
+		port    = port,
+		roots   = roots.roots[:roots.count],
+		request = request,
+	}
+	client := thread.create_and_start_with_poly_data(&second, proc(r: ^Second_Request) {
+		_ = pool_exchange_request(r.pool, {net.IP4_Loopback, r.port}, "synthetic.invalid", r.request, r.roots, time.time_add(time.now(), 8 * time.Second))
+	})
+	defer thread.destroy(client)
+	started := time.tick_now()
+
+	for sync.atomic_load(&server.occupied) > 0 && time.tick_since(started) < 6 * time.Second {
+		time.sleep(10 * time.Millisecond)
+	}
+
+	held := time.tick_since(started)
+	testing.expectf(t, sync.atomic_load(&server.occupied) == 0, "still held %v after the idle timeout", held)
+	thread.join(client)
+	testing.expect(t, sync.atomic_load(&server.held) > 0, "no datagram was ever held")
+	testing.expect_value(t, sync.atomic_load(&server.write), 0)
+}
