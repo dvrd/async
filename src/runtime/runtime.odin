@@ -110,6 +110,16 @@ Error :: union #shared_nil {
 	Platform_Error,
 }
 
+// Whether err is General_Error value, which must not be .None (that is the
+// nil Error, never a General_Error variant). A tag check and one compare, where
+// err == value compares the whole union through a generated procedure: the
+// hot paths ask this of every socket call's result.
+is_error :: #force_inline proc "contextless" (err: Error, value: General_Error) -> bool {
+	general, ok := err.(General_Error)
+
+	return ok && general == value
+}
+
 // A core:net error as the runtime's: the per-call enum it holds, as it is.
 // Variants the runtime's calls never produce (a resolver's, an interface
 // listing's) report what a caller can act on: a name that did not resolve, or

@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "core:bytes"
 import "core:fmt"
 import "core:mem"
+import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -858,4 +859,23 @@ operation_clock_is_one_read_that_judges_late_never_early :: proc(t: ^testing.T) 
 	now_at, now_tick := operation_clock(&r)
 	from_new := i128(now_tick._nsec) + i128(later.at) - i128(now_at)
 	testing.expect_value(t, from_old, from_new)
+}
+
+// is_error is err == value for a General_Error value, without comparing the
+// whole union: another variant, nil and another member are not it.
+@(test)
+is_error_matches_one_general_error :: proc(t: ^testing.T) {
+	testing.expect(t, is_error(General_Error.Pending, .Pending))
+	testing.expect(t, !is_error(General_Error.EOF, .Pending))
+	testing.expect(t, !is_error(nil, .Pending))
+	testing.expect(t, !is_error(net.TCP_Recv_Error.Timeout, .Pending))
+	// The zero member is the nil Error (#shared_nil), which no member is.
+	testing.expect(t, !is_error(nil, .None))
+	for value in General_Error {
+		if value == .None {
+			continue
+		}
+		err: Error = value
+		testing.expect_value(t, is_error(err, value), err == value)
+	}
 }

@@ -207,15 +207,19 @@ stream_tls_try_read :: proc(
 	s := cast(^Stream)user
 	n, error := read(s._socket, dst)
 
-	switch {
-	case error == nil:
+	if error == nil {
 		return n, .Read, nil
-	case error == .Pending:
-		return 0, .Would_Block, nil
-	case error == .EOF:
-		return 0, .End, nil
-	case error == .Wrong_Task || error == .Handle_Closed:
-		return 0, .Unavailable, nil
+	}
+
+	if general, ok := error.(rt.General_Error); ok {
+		#partial switch general {
+		case .Pending:
+			return 0, .Would_Block, nil
+		case .EOF:
+			return 0, .End, nil
+		case .Wrong_Task, .Handle_Closed:
+			return 0, .Unavailable, nil
+		}
 	}
 
 	return 0, .Failed, connection_translate_kept(&s._bridge.transport, error, false)

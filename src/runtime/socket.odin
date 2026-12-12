@@ -424,12 +424,12 @@ socket_wait_locked :: proc(
 ) {
 	err := reactor_wait_locked(r, slot, direction, deadline_ns, now)
 
-	if err == .Pending {
+	if is_error(err, .Pending) {
 		err = arm_write_locked(r, slot, { direction })
 	}
 
 	interrupt :=
-		err == .Pending &&
+		is_error(err, .Pending) &&
 		deadline_ns > 0 &&
 		reactor_deadline_needs_interrupt_locked(r, deadline_ns)
 
@@ -531,7 +531,7 @@ write :: proc(socket: Socket, src: []byte, deadline: Deadline = {}) -> (int, Err
 	for {
 		n, send_error := socket_send_once(fd, src)
 
-		if send_error == .Pending {
+		if is_error(send_error, .Pending) {
 			pending := operation_wait(socket, .Write, deadline)
 
 			if pending == nil {
@@ -579,7 +579,7 @@ write_parts :: proc(socket: Socket, parts: [][]byte, deadline: Deadline = {}) ->
 	for {
 		n, send_error := socket_send_parts_once(fd, parts)
 
-		if send_error == .Pending {
+		if is_error(send_error, .Pending) {
 			pending := operation_wait(socket, .Write, deadline)
 
 			if pending == nil {
@@ -1391,13 +1391,13 @@ wait_directions :: proc(
 			error = stream_wait_locked(rx, slot, directions, deadline.at)
 		}
 
-		if error == .Pending {
+		if is_error(error, .Pending) {
 			error = arm_write_locked(rx, slot, directions)
 		}
 	}
 
 	interrupt :=
-		error == .Pending &&
+		is_error(error, .Pending) &&
 		deadline.at > 0 &&
 		reactor_deadline_needs_interrupt_locked(rx, deadline.at)
 	sync.unlock(&rx.mu)

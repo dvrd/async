@@ -163,7 +163,7 @@ connection_readable_progress :: proc(s: ^Connection_Transport) {
 	} else if !wait.taken {
 		ready := rt.wait_socket(s._socket, .Read, {})
 
-		if ready == .Pending {
+		if rt.is_error(ready, .Pending) {
 			return
 		}
 
@@ -631,7 +631,7 @@ connection_progress :: proc(s: ^Connection_Transport, channel: ^Connection_Opera
 		// recv would only find the socket empty again: this wait is the
 		// check, a lock and no system call. Pending re-arms the read
 		// interest; anything else (the edge, consumed now) is a recv.
-		if rt.wait_socket(s._socket, .Read, {}) == .Pending {
+		if rt.is_error(rt.wait_socket(s._socket, .Read, {}), .Pending) {
 			if expired {
 				connection_finish_pending(channel, connection_timed_out(write))
 			}
@@ -667,7 +667,7 @@ connection_progress :: proc(s: ^Connection_Transport, channel: ^Connection_Opera
 
 		channel.count += n
 
-		if error == .Pending {
+		if rt.is_error(error, .Pending) {
 			if write {
 				s._executor.write_waits += 1
 			} else {
@@ -1010,7 +1010,7 @@ connection_suspend :: proc(s: ^Connection_Transport) -> rt.Resume_Result {
 		return .Yield
 	}
 
-	if error != .Pending {
+	if !rt.is_error(error, .Pending) {
 		connection_finish_pending(&s._read, connection_translate_kept(s, error, false))
 		connection_finish_pending(&s._write, connection_translate_kept(s, error, true))
 		connection_finish_readable(s, connection_translate_kept(s, error, false))
@@ -1022,7 +1022,7 @@ connection_suspend :: proc(s: ^Connection_Transport) -> rt.Resume_Result {
 			s._executor._runtime,
 			{ epoch = s._executor._anchor.epoch, at = deadline },
 		)
-		if error != .Pending {
+		if !rt.is_error(error, .Pending) {
 			return .Yield
 		}
 	}
