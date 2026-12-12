@@ -1601,6 +1601,7 @@ internal	H2_Driver.budget_failure	field	budget.Scope_Error
 internal	H2_Driver.goaway_code	field	u32
 internal	H2_Driver.stream_settled	field	bool
 internal	H2_Driver.yield	field	bool
+internal	H2_Driver.engine_more	field	bool
 internal	H2_Driver.fed_yield	field	bool
 internal	H2_Driver.held_resumes	field	int
 internal	H2_Driver.deferred	field	bool
@@ -3467,8 +3468,10 @@ internal	h2_driver_grow	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_idle	proc	proc(d: ^H2_Driver) -> Deadline
 internal	h2_driver_init	proc	proc(d: ^H2_Driver, task: ^Task, stream: ^Stream, config: H2_Driver_Config, hooks: H2_Driver_Hooks) -> Error
 internal	h2_driver_lost	proc	proc(d: ^H2_Driver, error: Error)
+internal	h2_driver_more	proc	proc(d: ^H2_Driver, progressed: bool, engine_only: ^bool) -> bool
 internal	h2_driver_next_deadline	proc	proc(d: ^H2_Driver) -> Deadline
 internal	h2_driver_now	proc	proc(d: ^H2_Driver) -> Deadline
+internal	h2_driver_output_control	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_output_full	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_output_held	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_driver_output_pending	proc	proc(d: ^H2_Driver) -> bool
@@ -3488,6 +3491,7 @@ internal	h2_driver_wait	proc	proc(d: ^H2_Driver, deadline: Deadline) -> Resume_R
 internal	h2_driver_wait_closing	proc	proc(d: ^H2_Driver, deadline: Deadline) -> Resume_Result
 internal	h2_driver_wait_step	proc	proc(d: ^H2_Driver, deadline: Deadline) -> (Resume_Result, bool)
 internal	h2_driver_write	proc	proc(d: ^H2_Driver) -> bool
+internal	h2_driver_write_due	proc	proc(d: ^H2_Driver, progress, ends: bool) -> bool
 internal	h2_driver_write_lost	proc	proc(d: ^H2_Driver, error: Error)
 internal	h2_driver_write_stall	proc	proc(d: ^H2_Driver) -> bool
 internal	h2_earlier	proc	proc(a, b: Deadline) -> Deadline

@@ -2726,3 +2726,50 @@ h2_server_sends_a_body_its_scope_does_not_cover :: proc(t: ^testing.T) {
 		budget.binding_release(&source.binding)
 	}
 }
+
+// A pass that ends its resume while a burst of input holds the output writes
+// nothing, unless a control frame waits: a PING's acknowledgement (or a
+// WINDOW_UPDATE the peer may be blocked on) goes out in the pass that queued
+// it.
+@(test)
+h2_driver_write_due_never_holds_a_control_frame :: proc(t: ^testing.T) {
+	o: H2_One
+	block := H2_ONE_GET
+	h2_one_init(&o, block[:], true)
+	defer h2_one_destroy(&o)
+	d := &o.s._driver
+	status, _ := http2.connection_output_status(&d.engine)
+	testing.expect_value(t, status.count, 0)
+	// The feed left input over: the output is held.
+	d.fed_yield, d.ingress_len, d.held_resumes = true, 1, 0
+	defer d.ingress_len = 0
+	testing.expect(t, h2_driver_output_held(d))
+	testing.expect(t, !h2_driver_write_due(d, true, true), "held, with no control frame")
+	ping: [dynamic]u8
+	defer delete(ping)
+	h2_pool_frame(&ping, 6, 0, 0, []u8{1, 2, 3, 4, 5, 6, 7, 8})
+	fed := http2.connection_feed(&d.engine, ping[:], 1 << 20)
+	testing.expect_value(t, fed.consumed, len(ping))
+	status, _ = http2.connection_output_status(&d.engine)
+	testing.expect_value(t, status.control, 1)
+	testing.expect(t, h2_driver_write_due(d, true, true), "the PING's acknowledgement")
+}
+
+// Engine work left over gets one more pass when nothing else moved, and a
+// second such pass in a row yields the task (h2_driver_more).
+@(test)
+h2_driver_more_bounds_leftover_engine_work :: proc(t: ^testing.T) {
+	d: H2_Driver
+	engine_only := false
+	testing.expect(t, h2_driver_more(&d, true, &engine_only), "progress stays progress")
+	testing.expect(t, !h2_driver_more(&d, false, &engine_only), "nothing left over")
+	d.engine_more = true
+	testing.expect(t, h2_driver_more(&d, false, &engine_only), "one more pass")
+	testing.expect(t, engine_only && !d.yield)
+	testing.expect(t, !h2_driver_more(&d, false, &engine_only), "a second one yields")
+	testing.expect(t, d.yield)
+	d.yield, engine_only = false, false
+	testing.expect(t, h2_driver_more(&d, false, &engine_only))
+	testing.expect(t, h2_driver_more(&d, true, &engine_only), "real progress resets the streak")
+	testing.expect(t, !engine_only)
+}

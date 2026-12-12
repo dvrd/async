@@ -5942,3 +5942,29 @@ h2_long_method_round_trips_within_raised_limits :: proc(t: ^testing.T) {
 		_ = headers_owner_destroy(&capture.header_owner)
 	}
 }
+
+// Output_Status.control counts the control frames queued (here the initial
+// SETTINGS, and a client's connection WINDOW_UPDATE), and drops to zero as
+// they are written.
+@(test)
+h2_output_status_counts_control_frames :: proc(t: ^testing.T) {
+	for role in Role {
+		connection: Connection
+		assert(connection_init(&connection, connection_fixture_config(role), {}, rt.heap_allocator()) == nil)
+		status, ok := connection_output_status(&connection)
+		testing.expect(t, ok && status.count > 0)
+		testing.expectf(t, status.control == status.count, "%v: %d control of %d", role, status.control, status.count)
+		for {
+			view, pending := connection_output_front(&connection)
+			if !pending {
+				break
+			}
+			assert(connection_output_advance(&connection, view.token, len(view.bytes)) == nil)
+		}
+		status, ok = connection_output_status(&connection)
+		testing.expect(t, ok)
+		testing.expect_value(t, status.count, 0)
+		testing.expect_value(t, status.control, 0)
+		assert(connection_destroy(&connection) == nil)
+	}
+}

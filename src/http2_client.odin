@@ -452,9 +452,12 @@ h2_client_resume :: proc(c: ^H2_Client) -> Resume_Result {
 
 	progressed, moved := false, false
 
+	engine_only := false
+
 	for _ in 0 ..< H2_PASSES {
-		d.fed_yield = false
+		d.fed_yield, d.engine_more = false, false
 		progressed = h2_client_pass(c)
+		progressed = h2_driver_more(d, progressed, &engine_only)
 		moved = moved || progressed
 		if d.closing {
 			if result, finished := h2_client_close_step(c); finished {

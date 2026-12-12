@@ -956,9 +956,11 @@ control_submit_settings_state :: proc(
 		header = { length = u32(len(entries) * 6), kind = .Settings },
 		payload = wire[FRAME_HEADER_SIZE:n],
 		group = output._group,
+		control = true,
 	}
 
 	output._count += 1
+	output._control += 1
 	output._queued += 1
 	output._submission.settings_marks[at] = { generation, output._group }
 	control_issue_commit(s, generation, output._group)

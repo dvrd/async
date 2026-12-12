@@ -1983,6 +1983,9 @@ Output_Entry :: struct {
 	stream:                Stream_Handle,
 	related_stream:        Stream_Handle,
 	compression_committed: bool,
+	// A control frame (control_enqueue_state, a SETTINGS): output_control
+	// counts it while it is queued.
+	control:               bool,
 }
 
 Output_State :: struct {
@@ -1998,6 +2001,8 @@ Output_State :: struct {
 	// Frames queued, ever: with _count, what tells a caller that the queue
 	// moved (connection_output_status).
 	_queued:                          u64,
+	// The control frames among the _count queued (Output_Entry.control).
+	_control:                         int,
 	_generation, _group:              u64,
 	_borrowed, _generation_exhausted: bool,
 	_token:                           Output_Token,
@@ -2153,9 +2158,11 @@ control_initial :: proc(s: ^Connection_State) -> Error {
 		header = { kind = .Settings, length = u32(count * 6) },
 		payload = wire[at + FRAME_HEADER_SIZE:at + n],
 		group = 1,
+		control = true,
 	}
 
 	output._count = 1
+	output._control = 1
 	output._queued += 1
 	output._submission.settings_marks[0] = { 1, 1 }
 	control_issue_commit(s, 1, 1)
@@ -2210,6 +2217,10 @@ Output_Status :: struct {
 	borrowed: bool,
 	// The most frames the queue holds (Limits.control_frames).
 	limit:    int,
+	// The control frames among count: WINDOW_UPDATE, SETTINGS, PING,
+	// RST_STREAM, GOAWAY and the like, none of them a stream's HEADERS or
+	// DATA.
+	control:  int,
 }
 
 connection_output_status :: proc(c: ^Connection) -> (Output_Status, bool) {
@@ -2219,7 +2230,7 @@ connection_output_status :: proc(c: ^Connection) -> (Output_Status, bool) {
 
 	output := &c._state._output
 
-	return { output._count, output._queued, output._borrowed, output._limit }, true
+	return { output._count, output._queued, output._borrowed, output._limit, output._control }, true
 }
 
 // bytes moved from the slot source to the slot target when it lies in source;
@@ -2444,6 +2455,10 @@ connection_output_advance :: proc(c: ^Connection, token: Output_Token, n: int) -
 
 		left -= rest
 		output_entry_note(c._state, entry, -1)
+		if entry.control {
+			output._control -= 1
+		}
+
 		done[completed] = { entry.backing, entry._lifetime, entry.related_lifetime }
 		completed += 1
 		entry^ = {}
@@ -2510,9 +2525,11 @@ control_enqueue_state :: proc(s: ^Connection_State, header: Frame_Header, payloa
 		header  = header,
 		payload = wire[FRAME_HEADER_SIZE:FRAME_HEADER_SIZE + len(payload)],
 		group   = output._group,
+		control = true,
 	}
 
 	output._count += 1
+	output._control += 1
 	output._queued += 1
 
 	return {}

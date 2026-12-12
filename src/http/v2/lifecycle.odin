@@ -1351,6 +1351,10 @@ lifecycle_abort_output :: proc(s: ^Connection_State) -> Receive_Step {
 
 	entry := output._entries[output._head]
 	output_entry_note(s, &entry, -1)
+	if entry.control {
+		output._control -= 1
+	}
+
 	output._entries[output._head] = {}
 	output._head = (output._head + 1) % len(output._entries)
 	output._count -= 1

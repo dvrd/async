@@ -548,10 +548,13 @@ h2_server_step :: proc(s: ^H2_Server) -> (result: Resume_Result, more: bool, fin
 	// yields, so other tasks run in between.
 	progressed := false
 
+	engine_only := false
+
 	for pass in 0 ..< H2_PASSES {
 		d.clock = {}
-		d.fed_yield = false
+		d.fed_yield, d.engine_more = false, false
 		progressed = h2_server_pass(s, pass == H2_PASSES - 1)
+		progressed = h2_driver_more(d, progressed, &engine_only)
 		intrinsics.atomic_add_explicit(&s._stats.passes, 1, .Relaxed)
 		if d.closing {
 			if closed, done := h2_server_close_step(s); done {
@@ -1552,8 +1555,16 @@ H2_Driver :: struct {
 	goaway_code:                                u32,
 	// The closed Stream settled, or stream_teardown gave up waiting for it.
 	stream_settled:                             bool,
-	// An engine call or handler asked to run again in this resume.
+	// Work is left that this resume will not do: a handler kept yielding
+	// (H2_HANDLER_YIELDS), a tunnel's step did, or the engine refused a frame
+	// for a full queue (Limit_Exceeded). The pass loop stops and the resume
+	// ends with .Yield, so other tasks run before the task does again. The
+	// engine's own leftover work (its feed, flush and lifecycle budgets) is
+	// not this: it is progress for the next pass (fed_yield, h2_driver_engine).
 	yield:                                      bool,
+	// The engine's flush or lifecycle left work over in this pass
+	// (h2_driver_more).
+	engine_more:                                bool,
 	// The feed yielded in this pass: the engine took part of the input read
 	// and wants the rest in the next pass. A pass that fed is progress, so
 	// the next pass runs in this resume; with the passes spent, the resume
@@ -1995,6 +2006,26 @@ h2_driver_output_held :: proc(d: ^H2_Driver) -> bool {
 	return d.fed_yield && d.ingress_len > 0 && d.held_resumes < H2_HELD_RESUMES
 }
 
+// Whether a pass writes the queued output now (h2_server_pass): when it
+// found nothing else to do, when it ends the resume and no burst of input
+// holds the output (h2_driver_output_held), when a whole write's worth waits,
+// or when a control frame does.
+h2_driver_write_due :: proc(d: ^H2_Driver, progress, ends: bool) -> bool {
+	return(
+		!progress ||
+		ends && !h2_driver_output_held(d) ||
+		h2_driver_output_full(d) ||
+		h2_driver_output_control(d) \
+	)
+}
+
+// Whether a control frame waits in the output (Output_Status.control).
+h2_driver_output_control :: proc(d: ^H2_Driver) -> bool {
+	status, ok := http2.connection_output_status(&d.engine)
+
+	return ok && status.control > 0
+}
+
 // Whether the queued output fills a write (connection_output_gather's parts).
 h2_driver_output_full :: proc(d: ^H2_Driver) -> bool {
 	status, _ := http2.connection_output_status(&d.engine)
@@ -2242,9 +2273,8 @@ h2_driver_event_tunnel :: proc(d: ^H2_Driver, payload: http2.Event_Payload) -> ^
 // driver reap. Both calls count a visit of every open stream as work, even
 // with nothing to send or retire, so their work_used alone would keep a
 // connection with one quiet stream yielding forever. More work left over
-// (.Yield) is progress: the next pass runs it, and a resume whose passes are
-// spent with progress left yields. Events the work queued are the next
-// pump's progress.
+// (.Yield) sets d.engine_more: the next pass runs it (h2_driver_more). Events
+// the work queued are the next pump's progress.
 h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 	if !d.engine_ready {
 		return false
@@ -2265,9 +2295,8 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 		)
 	}
 
-	// Work left over is the next pass's, in this resume: the pass loop runs
-	// it, and yields the task only once its passes are spent.
-	more := flushed.status == .Yield || life.status == .Yield
+	// Work left over (engine_more): the pass loop runs it in the next pass.
+	d.engine_more = flushed.status == .Yield || life.status == .Yield
 
 	after, _ := http2.connection_output_status(&d.engine)
 	settings_after, _ := http2.connection_settings_pending(&d.engine)
@@ -2281,7 +2310,32 @@ h2_driver_engine :: proc(d: ^H2_Driver) -> bool {
 		progress = true
 	}
 
-	return progress || more
+	return progress
+}
+
+// Whether a pass that left engine work over (d.engine_more) runs another:
+// the next pass runs that work in this resume. A pass where nothing else moved
+// gets one more pass for it; a second such pass in a row yields the task
+// (d.yield), as work that waits on something outside the connection (its
+// socket taking the output, the peer) must not cost a pass loop each resume.
+// engine_only carries the streak between the passes of one resume.
+h2_driver_more :: proc(d: ^H2_Driver, progressed: bool, engine_only: ^bool) -> bool {
+	if progressed {
+		engine_only^ = false
+		return true
+	}
+
+	if !d.engine_more || d.yield {
+		return false
+	}
+
+	if engine_only^ {
+		d.yield = true
+		return false
+	}
+
+	engine_only^ = true
+	return true
 }
 
 // Whether a stream may queue its next chunk, its end or its trailers: nothing
@@ -4939,10 +4993,13 @@ h2_server_pass :: proc(s: ^H2_Server, last: bool) -> bool {
 		// every request the input carried share one write. A handler that
 		// keeps yielding ends every resume on a yield: its connection's
 		// other output must not wait for it. Only the rest of a burst of
-		// input may hold it, for a few resumes (h2_driver_output_held).
+		// input may hold it, for a few resumes (h2_driver_output_held). A
+		// control frame (a WINDOW_UPDATE, a SETTINGS or PING acknowledgement)
+		// never waits: the peer may be blocked on it, and nothing it holds
+		// back would come to fill the write.
 		ends := last || d.yield
 
-		if !progress || ends && !h2_driver_output_held(d) || h2_driver_output_full(d) {
+		if h2_driver_write_due(d, progress, ends) {
 			d.held_resumes = 0
 
 			if h2_driver_write(d) {
