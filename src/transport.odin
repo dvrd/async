@@ -1011,13 +1011,12 @@ deadline_to_tick :: proc(r: ^Runtime, d: Deadline) -> time.Tick {
 		return {}
 	}
 
-	now := rt.clock_tick()
-
 	if r == nil || d.epoch != r.epoch {
-		return time.tick_add(now, -time.Nanosecond)
+		return time.tick_add(rt.clock_tick(), -time.Nanosecond)
 	}
 
-	at := i128(now._nsec) + i128(d.at) - i128(deadline_after(r, 0).at)
+	now_at, now := rt.operation_clock(r)
+	at := i128(now._nsec) + i128(d.at) - i128(now_at)
 	tick := time.Tick {
 		_nsec = i64(clamp(at, i128(min(i64)), i128(max(i64)))),
 	}
@@ -1054,8 +1053,8 @@ deadline_from_tick :: proc(r: ^Runtime, t: time.Tick) -> Deadline {
 		return {}
 	}
 
-	now := rt.clock_tick()
-	at := i128(deadline_after(r, 0).at) + i128(t._nsec) - i128(now._nsec)
+	now_at, now := rt.operation_clock(r)
+	at := i128(now_at) + i128(t._nsec) - i128(now._nsec)
 
 	return { at = i64(clamp(at, 1, i128(max(i64)))), epoch = r.epoch }
 }
@@ -1087,7 +1086,7 @@ deadline_expired :: proc(r: ^Runtime, d: Deadline) -> bool {
 		return true
 	}
 
-	return deadline_after(r, 0).at >= d.at
+	return rt.operation_now(r) >= d.at
 }
 
 // A core:net error as the root's Error: its per-call enum, as core:net

@@ -127,11 +127,8 @@ connection_wait_readable :: proc(
 		return net.Connection_Error.Closed
 	}
 
-	sample := Connection_Clock_Sample {
-		at = rt.deadline_after(s._executor._runtime, 0).at,
-	}
-
-	sample.tick = rt.clock_tick()
+	sample: Connection_Clock_Sample
+	sample.at, sample.tick = rt.operation_clock(s._executor._runtime)
 	s._readable = {
 		done     = done,
 		user     = user,
@@ -159,7 +156,7 @@ connection_readable_progress :: proc(s: ^Connection_Transport) {
 	error: net.Network_Error
 	expired :=
 		wait.deadline > 0 &&
-		rt.deadline_after(s._executor._runtime, 0).at >= wait.deadline
+		rt.operation_now(s._executor._runtime) >= wait.deadline
 
 	if expired {
 		error = net.TCP_Recv_Error.Timeout
@@ -424,11 +421,9 @@ connection_wall_budget :: proc(s: ^Connection_Executor) -> time.Time {
 // net.async_write take. Zero when there is no budget. Outside the owning task
 // this is a fault and the result is already expired.
 connection_tick_budget :: proc(s: ^Connection_Executor) -> time.Tick {
-	now := rt.clock_tick()
-
 	if !connection_owns_executor(s) {
 		connection_raise(s, .Wrong_Owner)
-		return time.tick_add(now, -time.Nanosecond)
+		return time.tick_add(rt.clock_tick(), -time.Nanosecond)
 	}
 
 	budget := connection_effective_budget(s)
@@ -437,7 +432,8 @@ connection_tick_budget :: proc(s: ^Connection_Executor) -> time.Tick {
 		return {}
 	}
 
-	left := budget.at - rt.deadline_after(s._runtime, 0).at
+	at, now := rt.operation_clock(s._runtime)
+	left := budget.at - at
 	tick := time.tick_add(now, time.Duration(left))
 
 	// Zero means no deadline: a budget that lands exactly there stays a deadline.
@@ -487,7 +483,7 @@ connection_budget_error :: proc(s: ^Connection_Executor) -> net.Network_Error {
 
 	budget := connection_effective_budget(s)
 
-	if budget.epoch != 0 && rt.deadline_after(s._runtime, 0).at >= budget.at {
+	if budget.epoch != 0 && rt.operation_now(s._runtime) >= budget.at {
 		return net.TCP_Recv_Error.Timeout
 	}
 
@@ -535,11 +531,8 @@ connection_submit :: proc(
 		return net.Connection_Error.Operation_Pending
 	}
 
-	sample := Connection_Clock_Sample {
-		at = rt.deadline_after(s._executor._runtime, 0).at,
-	}
-
-	sample.tick = rt.clock_tick()
+	sample: Connection_Clock_Sample
+	sample.at, sample.tick = rt.operation_clock(s._executor._runtime)
 	channel^ = {
 		op       = op,
 		buffer   = buffer,
@@ -617,7 +610,7 @@ connection_progress :: proc(s: ^Connection_Transport, channel: ^Connection_Opera
 
 	expired :=
 		channel.deadline > 0 &&
-		rt.deadline_after(s._executor._runtime, 0).at >= channel.deadline
+		rt.operation_now(s._executor._runtime) >= channel.deadline
 
 	if expired && !s._executor._input_first {
 		connection_finish_pending(channel, connection_timed_out(write))
@@ -1112,7 +1105,7 @@ connection_linger_step :: proc(s: ^Connection_Transport) -> Connection_Linger_St
 		until = budget
 	}
 
-	if rt.deadline_after(e._runtime, 0).at >= until.at {
+	if rt.operation_now(e._runtime) >= until.at {
 		s._linger = {}
 		s.linger_ended = .Deadline
 		return .Done

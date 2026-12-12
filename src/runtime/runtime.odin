@@ -392,6 +392,22 @@ operation_now :: proc(r: ^Runtime) -> i64 {
 	return i64(time.tick_diff(r.started, _worker_clock))
 }
 
+// The running callback's clock as one reading: the runtime's time, as
+// operation_now gives it, and the monotonic tick of the same instant. In a
+// callback that read the clock already it is that read, else a new one. The
+// pair converts a deadline between the runtime's clock and monotonic ticks
+// exactly however old the read is, since both halves are the same instant;
+// to judge whether a deadline passed, the read's age only makes it later.
+operation_clock :: proc(r: ^Runtime) -> (at: i64, tick: time.Tick) {
+	if _current_task == nil || _worker_runtime != r || _worker_clock == {} {
+		at = runtime_now(r)
+
+		return at, _worker_clock
+	}
+
+	return i64(time.tick_diff(r.started, _worker_clock)), _worker_clock
+}
+
 // The reactor of a registered task's worker, or nil.
 task_reactor :: proc(r: ^Runtime, task: ^Task) -> ^Reactor {
 	w := task_worker(&r.scheduler, task)

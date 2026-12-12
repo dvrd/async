@@ -811,3 +811,51 @@ current_worker_is_zero_off_a_worker :: proc(t: ^testing.T) {
 	_worker_number = 2
 	testing.expect_value(t, current_worker(), u32(2))
 }
+
+// In a callback, operation_clock is the callback's one clock read: the
+// runtime's time and the tick of the same instant. Its age makes a deadline
+// judged by it late, never early: a deadline that passed after the read is
+// not expired by it, and is once the clock is read again. Converting a
+// deadline through the pair gives the same tick as a fresh pair would.
+@(test)
+operation_clock_is_one_read_that_judges_late_never_early :: proc(t: ^testing.T) {
+	r: Runtime
+	assert(init(&r, {workers = 1, task_capacity = 1, io_capacity = 0}) == nil)
+	defer destroy(&r)
+	task := Task {
+		owner           = &r.scheduler,
+		affinity_worker = 1,
+		io_head         = -1,
+	}
+	previous_task, previous_runtime := _current_task, _worker_runtime
+	_current_task, _worker_runtime = &task, &r
+	_worker_clock = {}
+	defer {
+		_current_task, _worker_runtime = previous_task, previous_runtime
+		_worker_clock = {}
+	}
+
+	at, tick := operation_clock(&r)
+	testing.expect_value(t, _worker_clock, tick)
+	testing.expect_value(t, at, i64(time.tick_diff(r.started, tick)))
+	soon := Deadline{ at = at + i64(time.Millisecond), epoch = r.epoch }
+	time.sleep(5 * time.Millisecond)
+	again, again_tick := operation_clock(&r)
+	testing.expect_value(t, again, at)
+	testing.expect_value(t, again_tick, tick)
+	testing.expect_value(t, operation_now(&r), at)
+	testing.expect(t, operation_now(&r) < soon.at, "the cached read judges the passed deadline late")
+
+	// A fresh read moves the callback's clock: the deadline has passed.
+	fresh := runtime_now(&r)
+	testing.expect(t, fresh >= soon.at, "a fresh read sees the deadline passed")
+	testing.expect_value(t, operation_now(&r), fresh)
+
+	// The pair converts exactly: the tick of a deadline is the same from the
+	// old pair as from the new one.
+	later := Deadline{ at = fresh + i64(time.Second), epoch = r.epoch }
+	from_old := i128(tick._nsec) + i128(later.at) - i128(at)
+	now_at, now_tick := operation_clock(&r)
+	from_new := i128(now_tick._nsec) + i128(later.at) - i128(now_at)
+	testing.expect_value(t, from_old, from_new)
+}
