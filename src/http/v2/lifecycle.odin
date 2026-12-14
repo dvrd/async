@@ -1038,6 +1038,13 @@ LIFECYCLE_RETIRE_STEPS :: 4
 // clean, is the sweep's, as before. The caller holds the busy flag and
 // finishes the disposal after.
 lifecycle_retire_closed :: proc(s: ^Connection_State, recheck: bool) -> u32 {
+	// The sweep's own guards: it takes no step during a SETTINGS
+	// transaction, and an aborted connection's streams are
+	// lifecycle_abort_stream's. The fresh list waits for the next call.
+	if control_settings_active(s) || s._lifecycle.aborted {
+		return 0
+	}
+
 	registry := &s._streams
 	kept := 0
 	work: u32
