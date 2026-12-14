@@ -1,6 +1,8 @@
 package quic
 
+import "base:runtime"
 import "core:math/rand"
+import "core:mem"
 import "core:testing"
 
 Index_Model_Key :: struct {
@@ -53,7 +55,17 @@ index_agrees_with_a_model_through_its_grows :: proc(t: ^testing.T) {
 			}
 
 			slot := u32(rand.int_max(1 << 20))
-			testing.expect(t, index_insert(&ix, k.kind, k.key[:k.len], slot))
+			held := len(model[k]) if k in model else 0
+			most := INDEX_TOKEN_SLOTS if k.kind == .Reset_Token else INDEX_KEY_SLOTS
+			error := index_insert(&ix, k.kind, k.key[:k.len], slot)
+
+			// A key names at most its most slots.
+			if held >= most {
+				testing.expect_value(t, error, Index_Error.Crowded)
+				continue
+			}
+
+			testing.expect_value(t, error, Index_Error.None)
 
 			if k not_in model {
 				model[k] = make([dynamic]u32)
@@ -156,7 +168,7 @@ index_resists_client_chosen_collisions :: proc(t: ^testing.T) {
 			}
 		}
 
-		testing.expect(t, index_insert(&ix, .Connection_Id, cid[:], u32(i)))
+		testing.expect_value(t, index_insert(&ix, .Connection_Id, cid[:], u32(i)), Index_Error.None)
 	}
 
 	colliding := 0
@@ -191,7 +203,7 @@ index_resists_client_chosen_collisions :: proc(t: ^testing.T) {
 	other: Listener_Index
 	index_init(&other, context.allocator)
 	defer index_destroy(&other)
-	testing.expect(t, index_hash(&ix, .Connection_Id, crafted[0][:]) != index_hash(&other, .Connection_Id, crafted[0][:]))
+	testing.expect(t, index_hash(&ix.current, .Connection_Id, crafted[0][:]) != index_hash(&other.current, .Connection_Id, crafted[0][:]))
 }
 
 // A grow moves at most INDEX_MIGRATE_STEP positions per operation, and the
@@ -208,7 +220,7 @@ index_grows_a_few_entries_at_a_time :: proc(t: ^testing.T) {
 		(^u64)(&key[0])^ = u64(i)
 		old_cursor := ix.cursor
 		was_growing := ix.old.entries != nil
-		testing.expect(t, index_insert(&ix, .Connection_Id, key[:], u32(i)))
+		testing.expect_value(t, index_insert(&ix, .Connection_Id, key[:], u32(i)), Index_Error.None)
 
 		if was_growing && ix.old.entries != nil {
 			testing.expect(t, ix.cursor - old_cursor <= INDEX_MIGRATE_STEP)
@@ -218,4 +230,187 @@ index_grows_a_few_entries_at_a_time :: proc(t: ^testing.T) {
 	}
 
 	testing.expect_value(t, index_count(&ix), 100000)
+}
+
+// A peer may give one reset token on many connections, and clients may
+// share an original id: equal keys would form one run that every lookup
+// and removal of the key walks. The index holds one slot under a reset
+// token and a few under a connection id, so neither grows with the
+// connections that share it. Before, 1,000 connections sharing a token made
+// a lookup compare 1,000 entries.
+@(test)
+index_bounds_the_slots_under_one_key :: proc(t: ^testing.T) {
+	COUNT :: 1000
+	ix: Listener_Index
+	index_init(&ix, context.allocator)
+	defer index_destroy(&ix)
+	token := [16]u8{0 = 7, 15 = 9}
+	cid := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
+
+	for i in 0 ..< COUNT {
+		_ = index_insert(&ix, .Reset_Token, token[:], u32(i))
+		_ = index_insert(&ix, .Connection_Id, cid[:], u32(i))
+	}
+
+	found: [16]u32
+	index_probes = 0
+	testing.expect_value(t, index_lookup(&ix, .Reset_Token, token[:], found[:]), 1)
+	testing.expectf(t, index_probes <= 32, "a token's lookup compared %d entries", index_probes)
+	index_probes = 0
+	testing.expect_value(t, index_lookup(&ix, .Connection_Id, cid[:], found[:]), 8)
+	testing.expectf(t, index_probes <= 40, "an id's lookup compared %d entries", index_probes)
+	index_probes = 0
+
+	for i in 0 ..< COUNT {
+		_ = index_remove(&ix, .Reset_Token, token[:], u32(i))
+		_ = index_remove(&ix, .Connection_Id, cid[:], u32(i))
+	}
+
+	testing.expect_value(t, index_count(&ix), 0)
+	testing.expectf(t, index_probes <= 64 * COUNT, "removals compared %d entries", index_probes)
+}
+
+// While a grow moves entries, a lookup or removal whose key's home in the
+// old table is below the cursor (moved, empty) goes on at the cursor: it
+// never walks the moved positions. Before, a probe walked from the home up
+// to the cursor, as many positions as the grow had moved. Keys are chosen
+// so that runs wrap from the end of the old table to its start.
+@(test)
+index_skips_moved_positions_during_a_grow :: proc(t: ^testing.T) {
+	ix: Listener_Index
+	index_init(&ix, context.allocator)
+	defer index_destroy(&ix)
+	keys: [dynamic][8]u8
+	defer delete(keys)
+	key: [8]u8
+
+	// Fill until a grow starts.
+	for i := 0; ix.old.entries == nil || len(keys) < 1000; i += 1 {
+		(^u64)(&key[0])^ = u64(i) * 0x9e3779b97f4a7c15
+		_ = index_insert(&ix, .Connection_Id, key[:], u32(i))
+		append(&keys, key)
+
+		if ix.old.entries != nil && len(keys) >= 1000 {
+			break
+		}
+	}
+
+	if !testing.expect(t, ix.old.entries != nil, "a grow is under way") {
+		return
+	}
+
+	// The grow moves up to three quarters of the old table; nothing else
+	// moves it while lookups run.
+	for ix.old.entries != nil && ix.cursor < 3 * len(ix.old.entries) / 4 {
+		index_migrate(&ix)
+	}
+
+	worst := 0
+	found: [8]u32
+
+	for &k in keys {
+		index_probes = 0
+		testing.expect(t, index_lookup(&ix, .Connection_Id, k[:], found[:]) == 1)
+		worst = max(worst, index_probes)
+	}
+
+	testing.expectf(t, worst <= 64, "a lookup during a grow compared %d entries", worst)
+
+	// Removals during the grow, which they also move on, find every key.
+	worst = 0
+
+	for &k, i in keys {
+		index_probes = 0
+		testing.expect(t, index_remove(&ix, .Connection_Id, k[:], u32(i)))
+		worst = max(worst, index_probes)
+	}
+
+	testing.expect_value(t, index_count(&ix), 0)
+	testing.expectf(t, worst <= 128, "a removal during a grow compared %d entries", worst)
+}
+
+@(thread_local)
+index_freed_secrets: int
+
+// Counts the nonzero octets of each block freed: the index's tables hold
+// peers' reset tokens, and are zeroed before they go back.
+index_zero_check :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	if mode == .Free && old != nil {
+		for b in ([^]u8)(old)[:old_size] {
+			index_freed_secrets += int(b != 0)
+		}
+	}
+
+	return runtime.heap_allocator_proc(data, mode, size, alignment, old, old_size, location)
+}
+
+// Reset tokens leave the index's memory zeroed: the tables a grow drains
+// and those freed at the end. Before, both went back as they were.
+@(test)
+index_frees_its_tables_zeroed :: proc(t: ^testing.T) {
+	ix: Listener_Index
+	index_init(&ix, mem.Allocator{ index_zero_check, nil })
+	index_freed_secrets = 0
+	token: [16]u8
+
+	for i in 0 ..< 500 {
+		token[0], token[1], token[15] = u8(i), u8(i >> 8), 0xff
+		_ = index_insert(&ix, .Reset_Token, token[:], u32(i))
+	}
+
+	index_destroy(&ix)
+	testing.expect_value(t, index_freed_secrets, 0)
+}
+
+// A run longer than INDEX_PROBE_LIMIT, which only someone who knew the key
+// could build, makes the index move its entries to a table under a new key:
+// once moved, the same keys take a few probes each.
+@(test)
+index_rehashes_a_long_run_under_a_new_key :: proc(t: ^testing.T) {
+	ix: Listener_Index
+	index_init(&ix, context.allocator)
+	defer index_destroy(&ix)
+	assert(index_grow(&ix, 1024))
+	known := [16]u8{0 = 1, 15 = 2}
+	ix.current.key = known
+	crafted: [dynamic][8]u8
+	defer delete(crafted)
+	key: [8]u8
+
+	for i := u64(0); len(crafted) < INDEX_PROBE_LIMIT + 8; i += 1 {
+		(^u64)(&key[0])^ = i
+
+		if index_hash(&ix.current, .Connection_Id, key[:]) & 1023 == 0 {
+			append(&crafted, key)
+		}
+	}
+
+	for &k, i in crafted {
+		_ = index_insert(&ix, .Connection_Id, k[:], u32(i))
+	}
+
+	testing.expect(t, ix.current.key != known, "a new key")
+	testing.expect_value(t, len(ix.current.entries), 1024)
+
+	for ix.old.entries != nil {
+		index_migrate(&ix)
+	}
+
+	worst := 0
+	found: [8]u32
+
+	for &k in crafted {
+		index_probes = 0
+		testing.expect_value(t, index_lookup(&ix, .Connection_Id, k[:], found[:]), 1)
+		worst = max(worst, index_probes)
+	}
+
+	testing.expectf(t, worst <= 16, "a lookup compared %d entries", worst)
 }

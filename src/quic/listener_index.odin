@@ -8,17 +8,21 @@ import "core:mem"
 // of the connections they name: the connection ids a connection accepts (the
 // ones this endpoint issued, and the client's original destination id for
 // its Initial and 0-RTT packets) and the stateless reset tokens of the ids
-// its peer gave (listener_observe_reset). A key may name several
-// connections (a client may reuse another's original id), so a lookup
-// returns every slot under it.
+// its peer gave (listener_observe_reset). A connection id may name a few
+// connections (clients may reuse another's original id), at most
+// INDEX_KEY_SLOTS; a reset token one, since a peer that gives one token on
+// many connections would make them all one run of equal keys.
 //
 // Open addressing with linear probing over a keyed hash (SipHash-1-3, a
-// random key per index): a client chooses its original destination id, and
+// random key per table): a client chooses its original destination id, and
 // with a hash it could compute it could make every lookup walk one long
 // chain. The table doubles at half load. Growing moves the entries a few at
 // a time, on each later operation (INDEX_MIGRATE_STEP), so no operation pays
 // for a whole table: while it moves, lookups and removals look in both
-// tables and insertions go to the new one.
+// tables and insertions go to the new one. An insertion that probes past
+// INDEX_PROBE_LIMIT starts the same move into a table of the same size under
+// a new key: a run that long is chance, which a new key undoes, never a
+// client's choice.
 Index_Kind :: enum u8 {
 	Connection_Id,
 	Reset_Token,
@@ -32,6 +36,23 @@ INDEX_MIN_ENTRIES :: 64
 // add at most L / 32 entries to the new table of 2L: it stays under half load
 // until the old one is gone. No operation visits more than 32 positions.
 INDEX_MIGRATE_STEP :: 32
+// The connections one connection id may name, and one reset token.
+INDEX_KEY_SLOTS :: 8
+INDEX_TOKEN_SLOTS :: 1
+// The probe distance past which an insertion rehashes under a new key. At
+// half load a distance past 64 is rare (well under one in a million
+// insertions); 128 is past it.
+INDEX_PROBE_LIMIT :: 128
+
+// Why index_insert added nothing.
+Index_Error :: enum u8 {
+	None,
+	// The key already names its most connections (INDEX_KEY_SLOTS,
+	// INDEX_TOKEN_SLOTS).
+	Crowded,
+	// The allocator refused a grow.
+	Out_Of_Memory,
+}
 
 Index_Entry :: struct {
 	// The key's hash, never zero; zero marks an empty entry.
@@ -48,10 +69,11 @@ Index_Entry :: struct {
 Index_Table :: struct {
 	entries: []Index_Entry,
 	count:   int,
+	// The hash key of its entries.
+	key:     [16]u8,
 }
 
 Listener_Index :: struct {
-	key:       [16]u8,
 	allocator: mem.Allocator,
 	// current takes insertions; old, while not nil, holds the entries a grow
 	// has not moved yet, from cursor on.
@@ -62,15 +84,23 @@ Listener_Index :: struct {
 
 index_init :: proc(ix: ^Listener_Index, allocator: mem.Allocator) {
 	ix^ = { allocator = allocator }
-	crypto.rand_bytes(ix.key[:])
+	crypto.rand_bytes(ix.current.key[:])
 }
 
+// Frees the tables, zeroed first: they hold the reset tokens peers gave.
 index_destroy :: proc(ix: ^Listener_Index) {
-	delete(ix.current.entries, ix.allocator)
-	delete(ix.old.entries, ix.allocator)
-	ix.current = {}
-	ix.old = {}
-	crypto.zero_explicit(&ix.key, size_of(ix.key))
+	table_free(ix, &ix.current)
+	table_free(ix, &ix.old)
+	ix.cursor = 0
+}
+
+table_free :: proc(ix: ^Listener_Index, t: ^Index_Table) {
+	if t.entries != nil {
+		crypto.zero_explicit(raw_data(t.entries), len(t.entries) * size_of(Index_Entry))
+		delete(t.entries, ix.allocator)
+	}
+
+	crypto.zero_explicit(t, size_of(t^))
 }
 
 // The entries the index holds.
@@ -78,12 +108,13 @@ index_count :: proc(ix: ^Listener_Index) -> int {
 	return ix.current.count + ix.old.count
 }
 
-index_hash :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8) -> u32 {
+// The hash of kind and key in table t (under its key), never zero.
+index_hash :: proc(t: ^Index_Table, kind: Index_Kind, key: []u8) -> u32 {
 	assert(len(key) <= INDEX_KEY_BYTES)
 	message: [INDEX_KEY_BYTES + 1]u8
 	message[0] = u8(kind)
 	copy(message[1:], key)
-	hash := u32(siphash.sum_bytes_1_3(message[:len(key) + 1], ix.key[:]))
+	hash := u32(siphash.sum_bytes_1_3(message[:len(key) + 1], t.key[:]))
 
 	return max(hash, 1)
 }
@@ -96,32 +127,39 @@ index_matches :: proc(e: ^Index_Entry, hash: u32, kind: Index_Kind, key: []u8) -
 	return string(e.key[:e.len]) == string(key)
 }
 
-// Adds key → slot. False when the allocator refused a grow; the index is
+// Adds key → slot, unless the key names its most connections already
+// (.Crowded) or the allocator refused a grow (.Out_Of_Memory); the index is
 // then unchanged.
-index_insert :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8, slot: u32) -> bool {
-	if len(key) == 0 || len(key) > INDEX_KEY_BYTES {
-		return false
+index_insert :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8, slot: u32) -> Index_Error {
+	assert(len(key) > 0 && len(key) <= INDEX_KEY_BYTES)
+	index_migrate(ix)
+	most := INDEX_TOKEN_SLOTS if kind == .Reset_Token else INDEX_KEY_SLOTS
+
+	if index_lookup(ix, kind, key, nil) >= most {
+		return .Crowded
 	}
 
-	index_migrate(ix)
-
 	if 2 * (ix.current.count + 1) > len(ix.current.entries) {
-		if !index_grow(ix) {
-			return false
+		if !index_grow(ix, 2 * len(ix.current.entries)) {
+			return .Out_Of_Memory
 		}
 	}
 
 	e := Index_Entry {
-		hash = index_hash(ix, kind, key),
+		hash = index_hash(&ix.current, kind, key),
 		slot = slot,
 		len  = u8(len(key)),
 		kind = kind,
 	}
 
 	copy(e.key[:], key)
-	table_put(&ix.current, e)
 
-	return true
+	// A refused rehash leaves the run as it is: still correct, only longer.
+	if table_put(&ix.current, e) > INDEX_PROBE_LIMIT && ix.old.entries == nil {
+		_ = index_grow(ix, len(ix.current.entries))
+	}
+
+	return .None
 }
 
 // Removes key → slot. False when the index does not hold it.
@@ -131,13 +169,12 @@ index_remove :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8, slot: u32
 	}
 
 	index_migrate(ix)
-	hash := index_hash(ix, kind, key)
 
-	if table_take(&ix.current, hash, kind, key, slot) {
+	if table_take(&ix.current, index_hash(&ix.current, kind, key), kind, key, slot) {
 		return true
 	}
 
-	return ix.old.entries != nil && old_take(ix, hash, kind, key, slot)
+	return ix.old.entries != nil && old_take(ix, index_hash(&ix.old, kind, key), kind, key, slot)
 }
 
 // The slots under key, at most len(dst) of them. Their number, which may be
@@ -147,38 +184,42 @@ index_lookup :: proc(ix: ^Listener_Index, kind: Index_Kind, key: []u8, dst: []u3
 		return 0
 	}
 
-	hash := index_hash(ix, kind, key)
+	hash := index_hash(&ix.current, kind, key)
 	found := table_find(&ix.current, hash, kind, key, dst, 0, 0)
 
 	if ix.old.entries != nil {
+		hash = index_hash(&ix.old, kind, key)
 		found = table_find(&ix.old, hash, kind, key, dst, found, ix.cursor)
 	}
 
 	return found
 }
 
-// Starts moving the entries to a table twice as large. A grow already under
-// way is finished first. False when the allocator refused.
-index_grow :: proc(ix: ^Listener_Index) -> bool {
+// Starts moving the entries to a table of size positions (at least
+// INDEX_MIN_ENTRIES) under a new key. A move already under way is finished
+// first. False when the allocator refused.
+index_grow :: proc(ix: ^Listener_Index, size: int) -> bool {
 	for ix.old.entries != nil {
 		index_migrate(ix)
 	}
 
-	size := max(INDEX_MIN_ENTRIES, 2 * len(ix.current.entries))
-	entries, failed := make([]Index_Entry, size, ix.allocator)
+	entries, failed := make([]Index_Entry, max(INDEX_MIN_ENTRIES, size), ix.allocator)
 
 	if failed != nil {
 		return false
 	}
 
+	next := Index_Table { entries = entries }
+	crypto.rand_bytes(next.key[:])
+
 	if ix.current.count == 0 {
-		delete(ix.current.entries, ix.allocator)
-		ix.current = { entries = entries }
+		table_free(ix, &ix.current)
+		ix.current = next
 		return true
 	}
 
 	ix.old = ix.current
-	ix.current = { entries = entries }
+	ix.current = next
 	ix.cursor = 0
 
 	return true
@@ -201,7 +242,9 @@ index_migrate :: proc(ix: ^Listener_Index) {
 
 		if e.hash != 0 {
 			if !e.dead {
-				table_put(&ix.current, e^)
+				moved := e^
+				moved.hash = index_hash(&ix.current, e.kind, e.key[:e.len])
+				table_put(&ix.current, moved)
 				ix.old.count -= 1
 			}
 
@@ -211,22 +254,37 @@ index_migrate :: proc(ix: ^Listener_Index) {
 
 	if ix.cursor == len(ix.old.entries) {
 		assert(ix.old.count == 0)
-		delete(ix.old.entries, ix.allocator)
-		ix.old = {}
+		table_free(ix, &ix.old)
 		ix.cursor = 0
 	}
 }
 
-table_put :: proc(t: ^Index_Table, e: Index_Entry) {
+// Puts e at the first empty position from its home. The positions it
+// passed: its distance from home.
+table_put :: proc(t: ^Index_Table, e: Index_Entry) -> int {
 	mask := len(t.entries) - 1
 	at := int(e.hash) & mask
+	distance := 0
 
 	for t.entries[at].hash != 0 {
 		at = (at + 1) & mask
+		distance += 1
 	}
 
 	t.entries[at] = e
 	t.count += 1
+
+	return distance
+}
+
+// The next position of a probe in the old table of a move under way, whose
+// positions below cursor moved: empty because their entries left, not
+// because a run ended there. A probe that reaches them goes on at cursor,
+// where the rest of its run still is; it never walks the moved positions.
+old_next :: proc(at, mask, cursor: int) -> int {
+	next := (at + 1) & mask
+
+	return cursor if next < cursor else next
 }
 
 // Adds the slots under key to dst from found on. Positions below moved are
@@ -246,8 +304,13 @@ table_find :: proc(
 
 	found := found
 	mask := len(t.entries) - 1
+	at := int(hash) & mask
 
-	for at := int(hash) & mask; t.entries[at].hash != 0 || at < moved; at = (at + 1) & mask {
+	if at < moved {
+		at = moved
+	}
+
+	for ; t.entries[at].hash != 0; at = old_next(at, mask, moved) {
 		when ODIN_TEST {
 			index_probes += 1
 		}
@@ -276,6 +339,10 @@ table_take :: proc(t: ^Index_Table, hash: u32, kind: Index_Kind, key: []u8, slot
 	at := int(hash) & mask
 
 	for t.entries[at].hash != 0 {
+		when ODIN_TEST {
+			index_probes += 1
+		}
+
 		e := &t.entries[at]
 
 		if e.slot == slot && index_matches(e, hash, kind, key) {
@@ -317,8 +384,17 @@ table_take :: proc(t: ^Index_Table, hash: u32, kind: Index_Kind, key: []u8, slot
 old_take :: proc(ix: ^Listener_Index, hash: u32, kind: Index_Kind, key: []u8, slot: u32) -> bool {
 	t := &ix.old
 	mask := len(t.entries) - 1
+	at := int(hash) & mask
 
-	for at := int(hash) & mask; t.entries[at].hash != 0 || at < ix.cursor; at = (at + 1) & mask {
+	if at < ix.cursor {
+		at = ix.cursor
+	}
+
+	for ; t.entries[at].hash != 0; at = old_next(at, mask, ix.cursor) {
+		when ODIN_TEST {
+			index_probes += 1
+		}
+
 		e := &t.entries[at]
 
 		if !e.dead && e.slot == slot && index_matches(e, hash, kind, key) {
@@ -332,7 +408,8 @@ old_take :: proc(ix: ^Listener_Index, hash: u32, kind: Index_Kind, key: []u8, sl
 }
 
 when ODIN_TEST {
-	// Entries lookups compared on this thread: tests bound a lookup's cost.
+	// Entries lookups and removals compared on this thread: tests bound
+	// their cost.
 	@(thread_local)
 	index_probes: int
 }

@@ -670,3 +670,67 @@ listener_slot_update_hashes_an_address_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, listener_address_count(&s, conn.peer), 1)
 	testing.expect_value(t, listener_address_count(&s, {net.IP4_Address{10, 0, 0, 1}, 1000}), 0)
 }
+
+// Connections whose peers gave the same reset token: the index holds the
+// token for the first, and for the next once the first left. A reset with
+// it ends the one it names only.
+@(test)
+listener_indexes_a_shared_reset_token_once :: proc(t: ^testing.T) {
+	s: Listener
+	s.max_connections = 50
+	listener_table_init(&s)
+	defer listener_table_destroy(&s)
+	token := [16]u8{0 = 77, 15 = 123}
+	conns := make([]Server_Conn, 50)
+	defer delete(conns)
+
+	for &c, i in conns {
+		c.scid[0], c.scid[1] = u8(i), 0xee
+		c.adopted = true
+		c.transport.initialized = true
+		c.transport.migration.peer[0] = {used = true, bound = true, has_token = true, token = token}
+		listener_test_place(&s, &c)
+	}
+
+	found: [INDEX_KEY_SLOTS]u32
+	testing.expect_value(t, index_lookup(&s.index, .Reset_Token, token[:], found[:]), 1)
+	testing.expect_value(t, int(found[0]), 0)
+	listener_slot_leave(&s, 0)
+	listener_slot_update(&s, 1)
+	testing.expect_value(t, index_lookup(&s.index, .Reset_Token, token[:], found[:]), 1)
+	testing.expect_value(t, int(found[0]), 1)
+	testing.expect_value(t, s.unindexed, 0)
+}
+
+// A connection id the index has no room for (the allocator refused its
+// grow) is counted, so that no stateless reset answers a datagram that may
+// be the connection's, and is indexed at a later update once it can be.
+@(test)
+listener_counts_ids_the_index_lacks :: proc(t: ^testing.T) {
+	s: Listener
+	{
+		context.allocator = mem.Allocator{ table_gate, nil }
+		listener_table_init(&s)
+	}
+	defer listener_table_destroy(&s)
+	conn: Server_Conn
+	copy(conn.scid[:], "peer-a-scid-0001")
+	table_refuse = true
+	at := listener_slot_take(&s)
+	table_refuse = false
+	testing.expect(t, at < 0, "no slot without the allocator")
+	at = listener_slot_take(&s)
+	// The table grew; the index, still empty, cannot.
+	table_refuse = true
+	listener_slot_fill(&s, at, &conn)
+	testing.expect_value(t, s.unindexed, 1)
+	index, owned := listener_route(&s, conn.scid[:], .Handshake, {})
+	testing.expect(t, !owned && index == -1)
+	table_refuse = false
+	listener_slot_update(&s, at)
+	testing.expect_value(t, s.unindexed, 0)
+	index, owned = listener_route(&s, conn.scid[:], .Handshake, {})
+	testing.expect(t, owned && index == at)
+	listener_slot_leave(&s, at)
+	testing.expect_value(t, s.unindexed, 0)
+}

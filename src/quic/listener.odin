@@ -58,9 +58,15 @@ Listener_Inbox :: struct {
 LISTENER_KEYS :: 3 + 2 * CID_SLOTS
 
 Listener_Key :: struct {
-	kind: Index_Kind,
-	len:  u8,
-	key:  [INDEX_KEY_BYTES]u8,
+	kind:    Index_Kind,
+	len:     u8,
+	key:     [INDEX_KEY_BYTES]u8,
+	// In the index. A key it would not take (.Crowded, .Out_Of_Memory) is
+	// tried again at each listener_index_sync.
+	indexed: bool,
+	// A connection id left out because the allocator refused: counted in
+	// Listener.unindexed.
+	missing: bool,
 }
 
 // What a slot of the table holds, for the lists and counters that keep the
@@ -264,6 +270,9 @@ Listener :: struct {
 	// Dead).
 	lists:                 [Slot_Class]Slot_List,
 	occupied:              int,
+	// Connection ids of connections here that the index lacks because the
+	// allocator refused it room (listener_index_sync).
+	unindexed:             int,
 	// The connections at each address (by mark), and the lock other
 	// listeners of the port take to read it (hooks.address_count).
 	addresses:             map[u32]Listener_Address,
@@ -475,29 +484,55 @@ listener_keys_of :: proc(p: ^Server_Conn, dst: ^[LISTENER_KEYS]Listener_Key) -> 
 }
 
 // Brings the index up to the keys the connection in slot i has now: those
-// it dropped (retired ids, ended paths) leave it, those it gained join it.
-// A key the index could not take (the allocator refused a grow) is left
-// out: datagrams under it find no connection, as if it was lost.
+// it dropped (retired ids, ended paths) leave it, those it gained join it,
+// and those the index would not take before are tried again. A connection
+// id the index would not take (the allocator refused a grow) counts in
+// Listener.unindexed: while any does, an unknown short header is answered
+// with no stateless reset (listener_reset_reply), since it may be one of
+// that connection's. A reset token it would not take (another connection
+// has it, .Crowded) is only not looked for (listener_observe_reset).
 listener_index_sync :: proc(s: ^Listener, i: int) {
 	p := s.peers[i]
 	now: [LISTENER_KEYS]Listener_Key
+	defer crypto.zero_explicit(&now, size_of(now))
 	n := listener_keys_of(p, &now)
 
-	same := n == p.keys_n
-	same = same && mem.compare(mem.slice_to_bytes(now[:n]), mem.slice_to_bytes(p.keys[:n])) == 0
-
-	if same {
-		return
+	if !listener_keys_same(now[:n], p.keys[:p.keys_n]) {
+		listener_index_forget(s, i)
+		copy(p.keys[:], now[:n])
+		p.keys_n = n
 	}
 
-	listener_index_forget(s, i)
+	for &k in p.keys[:p.keys_n] {
+		if k.indexed {
+			continue
+		}
 
-	for &k in now[:n] {
-		if index_insert(&s.index, k.kind, k.key[:k.len], u32(i)) {
-			p.keys[p.keys_n] = k
-			p.keys_n += 1
+		error := index_insert(&s.index, k.kind, k.key[:k.len], u32(i))
+		k.indexed = error == nil
+		missing := k.kind == .Connection_Id && error == .Out_Of_Memory
+
+		if missing != k.missing {
+			s.unindexed += 1 if missing else -1
+			k.missing = missing
 		}
 	}
+}
+
+// Whether two lists of keys name the same keys in the same order, indexed
+// or not.
+listener_keys_same :: proc(a, b: []Listener_Key) -> bool {
+	if len(a) != len(b) {
+		return false
+	}
+
+	for &k, i in a {
+		if k.kind != b[i].kind || string(k.key[:k.len]) != string(b[i].key[:b[i].len]) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // Removes the connection in slot i from the index.
@@ -505,11 +540,17 @@ listener_index_forget :: proc(s: ^Listener, i: int) {
 	p := s.peers[i]
 
 	for &k in p.keys[:p.keys_n] {
-		removed := index_remove(&s.index, k.kind, k.key[:k.len], u32(i))
-		assert(removed)
+		if k.indexed {
+			removed := index_remove(&s.index, k.kind, k.key[:k.len], u32(i))
+			assert(removed)
+		}
+
+		if k.missing {
+			s.unindexed -= 1
+		}
 	}
 
-	p.keys = {}
+	crypto.zero_explicit(&p.keys, size_of(p.keys))
 	p.keys_n = 0
 }
 
@@ -523,7 +564,7 @@ listener_route :: proc(
 	kind: Packet_Kind,
 	from: net.Endpoint,
 ) -> (index: int, owned: bool) {
-	candidates: [8]u32
+	candidates: [INDEX_KEY_SLOTS]u32
 	n := index_lookup(&s.index, .Connection_Id, cid, candidates[:])
 
 	for slot in candidates[:min(n, len(candidates))] {
@@ -949,6 +990,7 @@ listener_table_init :: proc(s: ^Listener) {
 	s.addresses = make(map[u32]Listener_Address, 16, s.allocator)
 	index_init(&s.index, s.allocator)
 	s.occupied = 0
+	s.unindexed = 0
 
 	for &l in s.lists {
 		l = { head = -1, tail = -1 }
@@ -965,6 +1007,7 @@ listener_table_destroy :: proc(s: ^Listener) {
 	s.addresses = nil
 	index_destroy(&s.index)
 	s.occupied = 0
+	s.unindexed = 0
 
 	for &l in s.lists {
 		l = { head = -1, tail = -1 }
@@ -1764,7 +1807,7 @@ listener_observe_reset :: proc(s: ^Listener, packet: []u8) -> bool {
 	// The index names the connections whose peer gave the token the
 	// datagram ends with; each checks it as before, in constant time.
 	detected := false
-	candidates: [8]u32
+	candidates: [INDEX_KEY_SLOTS]u32
 	n := index_lookup(&s.index, .Reset_Token, packet[len(packet) - 16:], candidates[:])
 
 	for slot in candidates[:min(n, len(candidates))] {
@@ -1793,11 +1836,16 @@ listener_reset_reply :: proc(s: ^Listener, packet: []u8, peer: net.Endpoint) {
 		return
 	}
 
+	// The id may be one the index lacks: a reset would end its connection.
+	if s.unindexed > 0 {
+		return
+	}
+
 	inv, ie := invariant_decode(packet, SERVER_CID_LEN)
 
 	if ie == .None {
 		cid := inv.destination_id
-		candidates: [8]u32
+		candidates: [INDEX_KEY_SLOTS]u32
 		n := index_lookup(&s.index, .Connection_Id, cid, candidates[:])
 
 		for slot in candidates[:min(n, len(candidates))] {
