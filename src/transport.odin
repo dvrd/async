@@ -150,7 +150,13 @@ Stream_TLS :: struct {
 	// Owned plaintext buffers: [staged_at, staged_end) of staging is unread,
 	// outgoing holds the write in flight, taken for it and given back when it
 	// completes (stream_tls_outgoing_take), so an idle Stream holds none.
+	// A server Stream takes staging the same way when its engine has
+	// plaintext for a read and gives it back once the plaintext is read
+	// (staging_class, stream_tls_staging_take): one waiting for its peer
+	// holds none either. Otherwise staging is the Stream's own, for its life.
 	staging:          []u8,
+	staging_class:    int,
+	staging_lazy:     bool,
 	outgoing:         []u8,
 	outgoing_class:   int,
 	// Where outgoing comes from: a server's pool (accept_tls_begin_records),
@@ -277,6 +283,10 @@ stream_read :: proc(s: ^Stream, buffer: []u8, deadline: Deadline) -> (int, Error
 		if t.staged_at < t.staged_end {
 			n := copy(buffer, t.staging[t.staged_at:t.staged_end])
 			t.staged_at += n
+			if t.staged_at == t.staged_end && t.staging_lazy {
+				stream_tls_staging_give(t, s._allocator)
+			}
+
 			return n, {}
 		}
 
@@ -285,6 +295,10 @@ stream_read :: proc(s: ^Stream, buffer: []u8, deadline: Deadline) -> (int, Error
 			t.staged_at, t.staged_end = 0, clamp(t.read.result.count, 0, len(t.staging))
 			if t.read.result.err != nil {
 				t.read_error = t.read.result.err
+			}
+
+			if t.staged_end == 0 && t.staging_lazy {
+				stream_tls_staging_give(t, s._allocator)
 			}
 
 			continue
@@ -459,6 +473,52 @@ stream_tls_outgoing_take :: proc(s: ^Stream, size: int) -> Error {
 
 	t.outgoing, t.outgoing_class = buffer[:n], TLS_RECORD_BYTES
 	return nil
+}
+
+// The engine's take of a lazy server Stream's staging (tls_api.Server_Async_Read_Buffer):
+// a record buffer from the Stream's records, charged and counted as its
+// records are, else from its allocator; empty when neither has one.
+stream_tls_staging_take :: proc(user: rawptr) -> []u8 {
+	s := cast(^Stream)user
+	t := s._tls
+	assert(t.staging == nil, "a lazy Stream's staging is taken once per read")
+	buffer, ok := stream_tls_outgoing_grant(s, TLS_RECORD_BYTES)
+
+	if !ok {
+		return nil
+	}
+
+	t.staging, t.staging_class = buffer[:s._config.staging_bytes], TLS_RECORD_BYTES
+	return t.staging
+}
+
+// Gives a lazy Stream's staging back once it was read, zeroing what the read
+// wrote into it, so no plaintext goes to the next connection that takes it.
+// A Stream's own staging (not lazy) is freed whole.
+stream_tls_staging_give :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
+	if t.staging == nil {
+		return
+	}
+
+	if t.staging_class == 0 {
+		delete(t.staging, allocator)
+		t.staging = nil
+		return
+	}
+
+	// What the read that took it wrote, whether read yet or not.
+	written := max(t.staged_end, clamp(t.read.result.count, 0, len(t.staging)))
+	buffer := raw_data(t.staging)
+	crypto.zero_explicit(buffer, written)
+	class := t.staging_class
+	t.staging, t.staging_class = nil, 0
+	t.staged_at, t.staged_end = 0, 0
+
+	if t.records.give != nil {
+		t.records.give(t.records.user, buffer, class)
+	} else {
+		mem.free_bytes(buffer[:class], allocator)
+	}
 }
 
 // A buffer of class octets from the Stream's records, else its allocator.
@@ -1448,8 +1508,9 @@ stream_bind :: proc(s: ^Stream) -> Error {
 	return {}
 }
 
-// Allocates the TLS state and its two plaintext buffers.
-stream_tls_new :: proc(s: ^Stream) -> Error {
+// Allocates the TLS state and, unless it is lazy (taken per read,
+// stream_tls_staging_take), its staging buffer.
+stream_tls_new :: proc(s: ^Stream, lazy_staging := false) -> Error {
 	allocator := s._allocator
 	t, allocation := new(Stream_TLS, allocator)
 
@@ -1457,11 +1518,15 @@ stream_tls_new :: proc(s: ^Stream) -> Error {
 		return allocation
 	}
 
-	t.staging, allocation = make([]u8, s._config.staging_bytes, allocator)
+	t.staging_lazy = lazy_staging
 
-	if allocation != nil {
-		stream_tls_free(t, allocator)
-		return allocation
+	if !lazy_staging {
+		t.staging, allocation = make([]u8, s._config.staging_bytes, allocator)
+
+		if allocation != nil {
+			stream_tls_free(t, allocator)
+			return allocation
+		}
 	}
 
 	t.read = {
@@ -1489,7 +1554,7 @@ stream_tls_free :: proc(t: ^Stream_TLS, allocator: mem.Allocator) {
 		free(t.client, allocator)
 	}
 
-	delete(t.staging, allocator)
+	stream_tls_staging_give(t, allocator)
 	stream_tls_outgoing_give(t, allocator)
 	free(t, allocator)
 }
@@ -1666,6 +1731,8 @@ stream_tls_submit_read :: proc(s: ^Stream) -> Error {
 
 	t.staged_at, t.staged_end = 0, 0
 
+	// A lazy Stream holds no staging here (stream_read gave it back once read):
+	// the engine takes it when it has plaintext (stream_tls_staging_take).
 	if error := net.async_read(stream_engine(s), &t.read, t.staging); error != nil {
 		t.read_error = error
 		stream_note_tls(s)

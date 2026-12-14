@@ -64,6 +64,19 @@ Server_Async_Config :: struct {
 	// A read the transport makes at once, without waiting. Zero: every read
 	// is the transport's asynchronous one.
 	try_read:   Server_Async_Try_Read,
+	// Where a read submitted without a buffer gets one (Server_Async_Read_Buffer).
+	// Zero: a read with a zero-length buffer completes at once, with nothing.
+	read_buffer: Server_Async_Read_Buffer,
+}
+
+// The buffer of a read submitted with none. Such a read waits for plaintext
+// as any read does, and calls take only when it has plaintext to hand over,
+// then copies it into what take returned and completes: a connection waiting
+// for its peer's next record holds no read buffer. An empty result from take
+// fails the connection as a record buffer that could not be taken does.
+Server_Async_Read_Buffer :: struct {
+	take: proc(user: rawptr) -> []u8,
+	user: rawptr,
 }
 
 // A non-blocking read of the transport the connection runs over, for an
@@ -996,7 +1009,10 @@ engine_server_async_abandon :: proc(s: ^Server_Async_Conn) {
 server_async_shutdown_drive :: proc(s: ^Server_Async_Conn) {
 	// Plaintext opened before the failure goes to the reader first; the next
 	// read gets the failure from server_async_submit.
-	if !s._closing && s._read_op != nil && len(s._read_buffer) > 0 && s._plain_at < s._plain_size {
+	if !s._closing &&
+	   s._read_op != nil &&
+	   s._plain_at < s._plain_size &&
+	   server_async_read_buffer_ready(s) {
 		n := copy(s._read_buffer, s._rx_plain[s._plain_at:s._plain_size])
 		s._plain_at += n
 		s._read_op.result.count = n
@@ -2100,10 +2116,37 @@ server_async_post_handshake :: proc(s: ^Server_Async_Conn, body: []u8) -> bool {
 	return true
 }
 
+// Whether the read in progress has a buffer for the plaintext in hand: its
+// own, or one a read submitted without a buffer takes now
+// (Server_Async_Read_Buffer). False when that take came back empty.
+server_async_read_buffer_ready :: proc(s: ^Server_Async_Conn) -> bool {
+	if len(s._read_buffer) > 0 {
+		return true
+	}
+
+	take := s._config.read_buffer.take
+
+	if take == nil {
+		return false
+	}
+
+	s._read_buffer = take(s._config.read_buffer.user)
+
+	return len(s._read_buffer) > 0
+}
+
+// A read with no buffer that waits for plaintext (Server_Async_Read_Buffer).
+server_async_read_waits :: proc(s: ^Server_Async_Conn) -> bool {
+	return len(s._read_buffer) == 0 && s._config.read_buffer.take != nil
+}
+
 server_async_application_drive :: proc(s: ^Server_Async_Conn) {
 	if s._read_op != nil {
-		if len(s._read_buffer) == 0 {
+		if len(s._read_buffer) == 0 && !server_async_read_waits(s) {
 			server_async_emit(s, .Read, {})
+		} else if s._plain_at < s._plain_size && !server_async_read_buffer_ready(s) {
+			server_async_fail(s, net.Connection_Error.Protocol_Failed, .Limit_Exceeded)
+			return
 		} else if s._plain_at < s._plain_size {
 			count := s._read_op.result.count
 			n := copy(s._read_buffer[count:], s._rx_plain[s._plain_at:s._plain_size])

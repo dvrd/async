@@ -493,3 +493,97 @@ stream_linger_records_why_it_ended :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, stream_linger_end(&bridged), Linger_End.Peer_Closed)
 }
+
+// A lazy Stream (an accepted TLS server's) holds no staging until its engine
+// has plaintext for a read: then it takes a record buffer from its records,
+// counted and charged as they are, falling back to its allocator, counted on
+// the gauge, when it has none. It gives the buffer back once read, with what
+// the read wrote zeroed, so the next connection to take it sees none of it.
+@(test)
+stream_tls_lazy_staging_is_held_only_while_unread :: proc(t: ^testing.T) {
+	gauge: Load_Gauge
+	source := Load_Source {
+		gauge   = &gauge,
+		backing = context.allocator,
+	}
+	allocator := load_allocator(&source)
+	stream: Stream
+	stream._allocator = allocator
+	stream._config.staging_bytes = STREAM_DEFAULT_STAGING
+	testing.expect_value(t, stream_tls_new(&stream, lazy_staging = true), nil)
+	defer stream_tls_free(stream._tls, allocator)
+	tls := stream._tls
+	idle := load_gauge_bytes(&gauge)
+	testing.expect(t, tls.staging == nil, "no staging until a read has plaintext")
+
+	// No records: the Stream's allocator, counted on the gauge.
+	staging := stream_tls_staging_take(&stream)
+	testing.expect_value(t, len(staging), STREAM_DEFAULT_STAGING)
+	testing.expect(t, load_gauge_bytes(&gauge) - idle >= i64(TLS_RECORD_BYTES), "counted on the gauge")
+	tls.staged_end = 5
+	stream_tls_staging_give(tls, allocator)
+	testing.expect(t, tls.staging == nil, "given back")
+	testing.expect_value(t, load_gauge_bytes(&gauge), idle)
+
+	// From the records, on a worker, so the buffer stays a spare to look at.
+	pool_gauge: Load_Gauge
+	pool: TLS_Record_Pool
+	testing.expect_value(t, tls_record_pool_init(&pool, &pool_gauge, 1, context.allocator), nil)
+	defer tls_record_pool_destroy(&pool)
+	records: TLS_Record_Source
+	tls.records = tls_record_source_init(&records, &pool, context.allocator)
+	defer tls.records = {}
+	saved := rt._worker_number
+	rt._worker_number = 1
+	defer rt._worker_number = saved
+	staging = stream_tls_staging_take(&stream)
+	testing.expect_value(t, records.held, TLS_RECORD_BYTES)
+	testing.expect_value(t, load_gauge_bytes(&gauge), idle)
+	// A read the engine completed and the Stream has not read yet: zeroed
+	// too when the Stream goes before it reads it.
+	copy(staging, "secret request")
+	tls.read.result.count = len("secret request")
+	buffer := raw_data(staging)
+	stream_tls_staging_give(tls, allocator)
+	testing.expect_value(t, records.held, 0)
+	for i in 0 ..< len("secret request") {
+		testing.expectf(t, buffer[i] == 0, "byte %d not zeroed", i)
+	}
+
+	// Taken again, it is the spare, still zero.
+	again := stream_tls_staging_take(&stream)
+	testing.expect(t, raw_data(again) == buffer, "the spare is reused")
+	testing.expect(t, again[0] == 0, "nothing of the last read")
+	tls.read.result.count = 0
+	stream_tls_staging_give(tls, allocator)
+}
+
+// A records scope with no room refuses the staging: the take comes back
+// empty, which fails the connection as a refused record buffer does, and
+// leaves nothing counted.
+@(test)
+stream_tls_lazy_staging_refused_by_the_scope_takes_nothing :: proc(t: ^testing.T) {
+	scope, created := budget.create_root({ bytes = 1024 })
+	testing.expect_value(t, created, budget.Scope_Error.None)
+	defer budget.release_scope(&scope)
+	binding, bound := budget.create(scope)
+	testing.expect_value(t, bound, nil)
+	defer budget.binding_release(&binding)
+	gauge: Load_Gauge
+	pool: TLS_Record_Pool
+	testing.expect_value(t, tls_record_pool_init(&pool, &gauge, 1, context.allocator), nil)
+	defer tls_record_pool_destroy(&pool)
+	records: TLS_Record_Source
+	stream: Stream
+	stream._allocator = context.allocator
+	stream._config.staging_bytes = STREAM_DEFAULT_STAGING
+	testing.expect_value(t, stream_tls_new(&stream, lazy_staging = true), nil)
+	defer stream_tls_free(stream._tls, context.allocator)
+	tls := stream._tls
+	tls.records = tls_record_source_init(&records, &pool, budget.allocator(binding))
+	defer tls.records = {}
+	testing.expect(t, len(stream_tls_staging_take(&stream)) == 0, "refused")
+	testing.expect(t, tls.staging == nil)
+	testing.expect_value(t, records.held, 0)
+	testing.expect_value(t, load_gauge_bytes(&gauge), 0)
+}

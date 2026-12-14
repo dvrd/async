@@ -143,7 +143,10 @@ accept_tls_begin_records :: proc(
 		_resume    = .Yield,
 	}
 
-	if error := stream_tls_new(s); error != nil {
+	// The staging is taken per read from the records when it fits one.
+	lazy := settings.staging_bytes <= TLS_RECORD_BYTES
+
+	if error := stream_tls_new(s, lazy); error != nil {
 		return stream_unwind(s, error)
 	}
 
@@ -184,6 +187,7 @@ accept_tls_begin_records :: proc(
 			cancel = stream_tls_cancel_readable,
 			user = s,
 		},
+		read_buffer = { take = stream_tls_staging_take, user = s } if lazy else {},
 	}
 
 	if failure := tls_api.server_async_server(

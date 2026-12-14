@@ -2790,6 +2790,8 @@ internal	Stream_TLS.server_handshake	field	tls_api.Server_Async_Handshake_Operat
 internal	Stream_TLS.read	field	net.Async_Operation
 internal	Stream_TLS.write	field	net.Async_Operation
 internal	Stream_TLS.staging	field	[]u8
+internal	Stream_TLS.staging_class	field	int
+internal	Stream_TLS.staging_lazy	field	bool
 internal	Stream_TLS.outgoing	field	[]u8
 internal	Stream_TLS.outgoing_class	field	int
 internal	Stream_TLS.records	field	TLS_Records
@@ -4016,10 +4018,12 @@ internal	stream_tls_error	proc	proc(s: ^Stream, e: TLS_Error) -> Error
 internal	stream_tls_failure	proc	proc(s: ^Stream) -> TLS_Error
 internal	stream_tls_flush	proc	proc(s: ^Stream)
 internal	stream_tls_free	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
-internal	stream_tls_new	proc	proc(s: ^Stream) -> Error
+internal	stream_tls_new	proc	proc(s: ^Stream, lazy_staging := false) -> Error
 internal	stream_tls_outgoing_give	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
 internal	stream_tls_outgoing_grant	proc	proc(s: ^Stream, class: int) -> ([^]u8, bool)
 internal	stream_tls_outgoing_take	proc	proc(s: ^Stream, size: int) -> Error
+internal	stream_tls_staging_give	proc	proc(t: ^Stream_TLS, allocator: mem.Allocator)
+internal	stream_tls_staging_take	proc	proc(user: rawptr) -> []u8
 internal	stream_tls_submit_read	proc	proc(s: ^Stream) -> Error
 internal	stream_tls_submit_write	proc	proc(s: ^Stream, n: int) -> (int, Error)
 internal	stream_tls_try_read	proc	proc(user: rawptr, dst: []u8) -> (int, tls_api.Server_Async_Try_Read_Result, net.Network_Error)

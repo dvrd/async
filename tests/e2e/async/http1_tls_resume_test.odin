@@ -24,6 +24,9 @@ TLS_H1_Counter :: struct {
 	// connection down with a deadline that passes within that call.
 	hold, shut:       bool,
 	calls, closed:    int,
+	// Handler calls that found the Stream holding a TLS staging buffer: one
+	// that read all its plaintext holds none (lazy staging).
+	staging_held:     int,
 	finished: sync.Sema,
 }
 
@@ -41,6 +44,9 @@ tls_h1_counter_handler :: proc(c: ^async.H1_Server, request: ^async.H1_Request, 
 			time.sleep(5 * time.Millisecond)
 		}
 		return .Waiting
+	}
+	if s.stream._tls != nil && s.stream._tls.staging != nil {
+		s.staging_held += 1
 	}
 	s.requests += 1
 	_, _ = async.h1_respond_bytes(c, 200, nil, transmute([]u8)string("hello"))
@@ -158,6 +164,8 @@ h1_over_tls_serves_a_pipelined_burst_in_about_one_resume :: proc(t: ^testing.T) 
 	tls.conn_close(conn)
 	testing.expect(t, sync.sema_wait_with_timeout(&s.finished, 10 * time.Second))
 	testing.expect_value(t, s.requests, BURST + 1)
+	// The burst came in one record and was read whole before the handlers ran.
+	testing.expect_value(t, s.staging_held, 0)
 	end_runtime(t, &r)
 }
 

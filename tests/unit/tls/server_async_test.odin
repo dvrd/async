@@ -2890,3 +2890,82 @@ server_async_try_read_without_room_reads_the_header_alone :: proc(t: ^testing.T)
 	testing.expect_value(t, string(buffer[:r.count]), "\x05")
 	tcp_test_close(t, &s, &stream, &a)
 }
+
+// The read buffer a test's read_buffer.take hands out, and how often.
+Read_Buffer_Shim :: struct {
+	buffer: [64]u8,
+	takes:  int,
+	refuse: bool,
+}
+
+read_buffer_shim_take :: proc(user: rawptr) -> []u8 {
+	shim := cast(^Read_Buffer_Shim)user
+	shim.takes += 1
+	if shim.refuse {
+		return nil
+	}
+	return shim.buffer[:]
+}
+
+// A read submitted without a buffer, with read_buffer set, waits for
+// plaintext as any read does and takes its buffer only when a record has
+// some: none while it waits, one take per record, the plaintext in the
+// taken buffer. Without read_buffer such a read completes at once. A take
+// that comes back empty fails the connection as a refused record buffer does.
+@(test)
+server_async_bufferless_read_takes_its_buffer_only_with_plaintext :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit{backing = context.allocator}
+	s: Server_Async_Conn
+	shim: Read_Buffer_Shim
+	config := tcp_test_try_config(&stream)
+	config.read_buffer = {take = read_buffer_shim_take, user = &shim}
+	peer, _, _ := tcp_test_establish(t, &s, &stream, &a, store, config = config)
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	for i in 0 ..< 3 {
+		testing.expect_value(t, net.async_read(server_async_connection(&s), &op, nil), nil)
+		tcp_test_run(&stream)
+		testing.expect_value(t, r.calls, i)
+		testing.expect_value(t, shim.takes, i)
+		testing.expect(t, stream.waiting, "waits for the record without a buffer")
+		tcp_test_record(&stream, &peer, .Application_Data, []u8{u8(i), 5, 6})
+		tcp_test_run(&stream)
+		testing.expect_value(t, r.calls, i + 1)
+		testing.expect_value(t, shim.takes, i + 1)
+		testing.expect_value(t, r.error, nil)
+		testing.expect_value(t, string(shim.buffer[:r.count]), string([]u8{u8(i), 5, 6}))
+	}
+
+	shim.refuse = true
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, nil), nil)
+	tcp_test_record(&stream, &peer, .Application_Data, []u8{9})
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 4)
+	testing.expect(t, r.error != nil, "a refused take fails the read")
+	testing.expect(t, server_async_failure(&s) != nil, "and the connection")
+	tcp_test_close(t, &s, &stream, &a)
+}
+
+// Without read_buffer a read with no buffer completes at once, as before.
+@(test)
+server_async_bufferless_read_without_read_buffer_completes_at_once :: proc(t: ^testing.T) {
+	store := flight_test_store(t)
+	defer certificate_destroy(store)
+	stream: TCP_Test_Stream
+	defer tcp_test_destroy(&stream)
+	a := TCP_Test_Audit{backing = context.allocator}
+	s: Server_Async_Conn
+	_, _, _ = tcp_test_establish(t, &s, &stream, &a, store, config = tcp_test_try_config(&stream))
+	r: TCP_Test_Result
+	op := tcp_test_op(&r)
+	testing.expect_value(t, net.async_read(server_async_connection(&s), &op, nil), nil)
+	tcp_test_run(&stream)
+	testing.expect_value(t, r.calls, 1)
+	testing.expect_value(t, r.count, 0)
+	testing.expect_value(t, r.error, nil)
+	tcp_test_close(t, &s, &stream, &a)
+}
