@@ -1238,6 +1238,226 @@ h2_outputs_give_every_stream_a_first_frame :: proc(t: ^testing.T) {
 	log.infof("first frame on pass %v", first)
 }
 
+// A server with requests open on streams 1, 3 and 5 behind a send pool of one
+// chunk, fed through a peer in memory (H2_Pool_Peer) that reads nothing until
+// the test drains it. Streams 1 and 3 sent their heads and hold a chunk of
+// body each: on the first pass stream 1's DATA frame takes the pool's chunk
+// and stream 3 is refused one, and from then every pass ends its scheduling
+// at stream 3 (h2_server_outputs), so stream 5, whose request ended, cannot
+// have its head queued until the peer reads. response_timeout is a second and
+// response_idle_timeout a minute. The runtime's clock moves only when the test
+// moves it (h2_queued_advance).
+H2_Queued :: struct {
+	r:         Runtime,
+	s:         ^H2_Server,
+	peer:      H2_Pool_Peer,
+	wire:      [dynamic]u8,
+	fields:    []hpack.Field,
+	names:     []u8,
+	streams:   [3]^H2_Server_Stream,
+	exchanges: [3]^Exchange_Body,
+}
+
+h2_queued_init :: proc(q: ^H2_Queued) {
+	CHUNK :: 16384
+	heap := runtime.heap_allocator()
+	assert(init(&q.r, {workers = 1, task_capacity = 1, io_capacity = 1}) == nil)
+	s := new(H2_Server, heap)
+	q.s = s
+	s._self = s
+	s._driver.runtime = &q.r
+	s._driver.allocator = heap
+	s._driver.engine_ready = true
+	s._driver.role = .Server
+	limits := H2_SERVER_DEFAULT_LIMITS
+	limits.body_chunks = 1
+	limits.streams = len(q.streams)
+	s._driver.limits = limits
+	s._config.allocator = heap
+	s._config.body_timeout = time.Hour
+	s._config.response_timeout = time.Second
+	s._config.response_idle_timeout = time.Minute
+	s._config.body_min_rate = -1
+	options := http2.Engine_Options {
+		max_stream_capacity = 2 * len(q.streams),
+		control_frame_bytes = 256,
+		header_sections     = 4,
+		enable_push         = false,
+		promise_policy      = .Decline,
+	}
+	config := http2.Config {
+		role                    = .Server,
+		limits                  = limits,
+		initial_stream_capacity = 2 * len(q.streams),
+	}
+	assert(http2.connection_init(&s._driver.engine, config, options, heap) == nil)
+	q.fields = make([]hpack.Field, 32, heap)
+	q.names = make([]u8, 4096, heap)
+	s._driver.fields, s._driver.names = q.fields, q.names
+
+	q.wire = make([dynamic]u8, heap)
+	q.peer.out.allocator, q.peer.inbox.allocator = heap, heap
+	append(&q.wire, http2.CLIENT_PREFACE)
+	h2_pool_frame(&q.wire, 4, 0, 0, []u8{0, 4, 0x7f, 0xff, 0xff, 0xff})
+	h2_pool_frame(&q.wire, 8, 0, 0, []u8{0x7f, 0xff, 0, 0})
+	block := H2_ONE_GET
+	for i in 0 ..< len(q.streams) {
+		h2_pool_frame(&q.wire, 1, 5, u32(1 + 2 * i), block[:])
+	}
+	handles: [len(q.streams)]http2.Stream_Handle
+	opened := 0
+	at := 0
+	for _ in 0 ..< 1000 {
+		fed := http2.connection_feed(&s._driver.engine, q.wire[at:], 1 << 20)
+		assert(fed.error == nil)
+		at += fed.consumed
+		for {
+			view, ok := http2.connection_poll(&s._driver.engine)
+			if !ok {
+				break
+			}
+			if event, is_headers := view.payload.(http2.Headers_Event); is_headers {
+				handles[(event.wire_stream_id - 1) / 2] = event.stream
+				opened += 1
+			}
+			assert(http2.connection_event_release(&s._driver.engine, view.token) == nil)
+		}
+		h2_pool_drain(&s._driver.engine, &q.peer, 1 << 30)
+		if at == len(q.wire) && opened == len(q.streams) && fed.status != .Yield {
+			break
+		}
+	}
+	assert(opened == len(q.streams))
+
+	body := make([]u8, CHUNK, heap)
+	defer delete(body, heap)
+	status := [1]hpack.Field{{":status", "200", false}}
+	for i in 0 ..< len(q.streams) {
+		x := new(Exchange_Body, heap)
+		assert(exchange_init(x, .GET, {}, heap) == nil)
+		st := new(H2_Server_Stream, heap)
+		st.server = s
+		st.handle = handles[i]
+		st.exchange = x
+		st.input.end = true
+		st.request.method = "GET"
+		q.streams[i], q.exchanges[i] = st, x
+		if i == len(q.streams) - 1 {
+			// The request ended: response_timeout runs for its handler.
+			st.deadline = h2_server_stream_deadline(s, st)
+			continue
+		}
+		assert(exchange_respond(x, {status = 200, content_length = -1}) == nil)
+		chunk, made := owned.copy_bounded(body, CHUNK, heap)
+		assert(made == nil)
+		assert(exchange_submit(x, &chunk) == .Accepted)
+		assert(http2.connection_send_headers(&s._driver.engine, st.handle, status[:], false) == nil)
+		st.head_sent = true
+	}
+	h2_pool_drain(&s._driver.engine, &q.peer, 1 << 30)
+	clear(&q.peer.out)
+	q.peer.parsed = 0
+	s._requests = make([]^H2_Server_Stream, len(q.streams), heap)
+	copy(s._requests, q.streams[:])
+	s._high = len(s._requests)
+}
+
+h2_queued_destroy :: proc(q: ^H2_Queued) {
+	heap := runtime.heap_allocator()
+	for x in q.exchanges {
+		exchange_destroy(x)
+		free(x, heap)
+	}
+	for st in q.streams {
+		free(st, heap)
+	}
+	delete(q.s._requests, heap)
+	assert(http2.connection_destroy(&q.s._driver.engine) == nil)
+	h2_test_server_free(q.s, heap)
+	delete(q.fields, heap)
+	delete(q.names, heap)
+	delete(q.wire)
+	delete(q.peer.out)
+	delete(q.peer.inbox)
+	assert(destroy(&q.r) == nil)
+}
+
+// Moves the runtime's clock d on.
+h2_queued_advance :: proc(q: ^H2_Queued, d: time.Duration) {
+	q.r.started._nsec -= i64(d)
+}
+
+// response_timeout is the wait for the handler's answer, not for the server
+// to queue its head (3e8a1db1): a stream whose handler answered while its
+// head waits behind the send pool for the other streams' output is bounded by
+// response_idle_timeout from the pass that saw the answer, and its head goes
+// out once the peer reads, past response_timeout. A handler that never answers
+// is still reset after response_timeout. No load is needed: the peer reading
+// nothing holds the head, and the test moves the runtime's clock.
+@(test)
+h2_server_response_timeout_ends_when_the_handler_answers :: proc(t: ^testing.T) {
+	for answers in ([]bool{true, false}) {
+		q: H2_Queued
+		h2_queued_init(&q)
+		defer h2_queued_destroy(&q)
+		s := q.s
+		waiting := q.streams[2]
+
+		for _ in 0 ..< 4 {
+			h2_server_outputs(s)
+		}
+		testing.expectf(t, q.streams[0].sent > 0 && q.streams[1].sent == 0, "answers %v: stream 1 holds the pool's chunk and stream 3 waits for it", answers)
+		testing.expect_value(t, s._output_cursor, 1)
+
+		if answers {
+			assert(exchange_respond(q.exchanges[2], {status = 204, content_length = 0}) == nil)
+			assert(exchange_finish(q.exchanges[2]) == nil)
+		}
+		h2_server_outputs(s)
+		testing.expectf(t, !waiting.head_sent && !waiting.request.closed, "answers %v: the head waits behind the pool", answers)
+
+		// Past response_timeout, short of response_idle_timeout. Two passes:
+		// an expired deadline is judged once more on the next pass.
+		h2_queued_advance(&q, 2 * time.Second)
+		for _ in 0 ..< 4 {
+			h2_server_outputs(s)
+		}
+		testing.expect_value(t, waiting.head_sent, false)
+		if !answers {
+			testing.expectf(t, waiting.request.closed && waiting.request.reset, "the unanswered stream was not reset after response_timeout")
+			testing.expect_value(t, waiting.reason, Error(.Deadline_Exceeded))
+			continue
+		}
+		testing.expectf(t, !waiting.request.closed, "the answered stream was reset (%v) while its head waited for the pool", waiting.reason)
+
+		// The peer reads: the pool's chunk comes back and the head leaves.
+		for _ in 0 ..< 8 {
+			if waiting.head_sent {
+				break
+			}
+			h2_pool_drain(&s._driver.engine, &q.peer, 1 << 30)
+			h2_server_outputs(s)
+		}
+		h2_pool_drain(&s._driver.engine, &q.peer, 1 << 30)
+		testing.expectf(t, waiting.head_sent && waiting.reason == nil, "answered: head sent %v, reason %v", waiting.head_sent, waiting.reason)
+
+		heap := runtime.heap_allocator()
+		frames := h2_wire_frames(q.peer.out[:], heap)
+		defer delete(frames, heap)
+		heads, resets := 0, 0
+		for frame in frames {
+			if frame.stream == 5 && frame.kind == 1 {
+				heads += 1
+			}
+			if frame.stream == 5 && frame.kind == 3 {
+				resets += 1
+			}
+		}
+		testing.expect_value(t, heads, 1)
+		testing.expect_value(t, resets, 0)
+	}
+}
+
 // h2_server_stats is safe from another thread up to h2_server_destroy, which
 // waits for a read in progress before it zeroes the counters. bytes_sent is
 // what the driver counted (h2_driver_write).
