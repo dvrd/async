@@ -209,6 +209,10 @@ connection_feed :: proc(c: ^Connection, src: []u8, work: u32 = 0) -> Feed_Result
 
 	lifecycle_disposal_finish(c)
 
+	when ODIN_TEST {
+		lifecycle_check_settled(s)
+	}
+
 	return result
 }
 

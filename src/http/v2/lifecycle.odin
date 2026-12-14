@@ -1185,23 +1185,78 @@ lifecycle_quiescent :: proc(s: ^Connection_State) -> bool {
 	return true
 }
 
-// Test builds: every settled closed stream is still settled, at the end of
-// each sweep. A stream whose state changed after the sweep stopped visiting
-// it would otherwise wait for a step nothing takes.
+// Test builds, at the end of every public call that takes lifecycle steps:
+// every settled closed stream is still settled and every parked one still
+// parkable (a stream whose state changed after the sweep stopped visiting it
+// would wait for a step nothing takes); the sweep's list holds exactly the
+// closed streams neither settled nor parked, in id order; every parked
+// stream is on the fresh list (where the lifecycle looks for its
+// retirement); and the quiescence of an open connection, taken from the
+// sweep's list and the parked streams, is that of every stream.
 lifecycle_check_settled :: proc(s: ^Connection_State) {
 	registry := &s._streams
+	on_sweep := 0
+	off_sweep := 0
 
 	for index in registry._closed[:registry._closed_count] {
 		slot := registry._slots[index]
 		handle := Stream_Handle{ registry._owner_id, index, slot.generation, slot.info.id }
+		assert(!(slot.settled && slot.parked))
 
-		if slot.settled {
+		// An aborted connection's sweep visits every stream again
+		// (lifecycle_abort_stream), whatever it is marked.
+		if slot.settled && !s._lifecycle.aborted {
 			assert(lifecycle_closed_settled(s, handle), "a settled stream has a step again")
 		}
 
-		if slot.parked {
+		if slot.parked && !s._lifecycle.aborted {
 			assert(lifecycle_closed_parkable(s, handle), "a parked stream has a step again")
 		}
+
+		if slot.parked {
+			listed := false
+
+			for fresh in registry._fresh[:registry._fresh_count] {
+				if fresh == handle {
+					listed = true
+					break
+				}
+			}
+
+			assert(listed, "a parked stream is not on the fresh list")
+		}
+
+		if slot.settled || slot.parked {
+			off_sweep += 1
+		} else {
+			_, found := stream_map_sweep_position(registry, slot.info.id)
+			assert(found, "a closed stream neither settled nor parked is off the sweep's list")
+			on_sweep += 1
+		}
+	}
+
+	assert(on_sweep == registry._sweep_count, "the sweep's list holds other streams")
+	assert(off_sweep == registry._off_sweep)
+
+	for i in 1 ..< max(registry._sweep_count, 1) {
+		previous := registry._slots[registry._sweep[i - 1]].info.id
+		next := registry._slots[registry._sweep[i]].info.id
+		assert(previous < next, "the sweep's list is out of order")
+	}
+
+	if !s._lifecycle.aborted {
+		every := registry._occupied == registry._closed_count
+
+		for index in registry._closed[:registry._closed_count] {
+			slot := registry._slots[index]
+			handle := Stream_Handle{ registry._owner_id, index, slot.generation, slot.info.id }
+
+			if !lifecycle_stream_quiescent(s, handle) {
+				every = false
+			}
+		}
+
+		assert(lifecycle_quiescent(s) == every, "quiescence disagrees with every stream's")
 	}
 }
 
@@ -1743,10 +1798,6 @@ lifecycle_step :: proc(s: ^Connection_State, work: u32) -> Receive_Step {
 		}
 
 		if !found {
-			when ODIN_TEST {
-				lifecycle_check_settled(s)
-			}
-
 			s._lifecycle.cursor_id = 0
 
 			if s._streams._occupied == 0 {
@@ -1956,6 +2007,10 @@ connection_lifecycle :: proc(c: ^Connection, work: u32 = 0) -> Lifecycle_Result 
 
 	result := Lifecycle_Result{ used, step.status, step.reason, step.error }
 	lifecycle_disposal_finish(c)
+
+	when ODIN_TEST {
+		lifecycle_check_settled(s)
+	}
 
 	return result
 }

@@ -1234,6 +1234,10 @@ connection_flush :: proc(c: ^Connection, work: u32 = 0) -> Flush_Result {
 		owned_buffer_destroy(&dispose)
 	}
 
+	when ODIN_TEST {
+		lifecycle_check_settled(c._state)
+	}
+
 	return result
 }
 
